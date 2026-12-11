@@ -19,6 +19,7 @@ from aro.data.benchmarks import (
     make_geometric_batch,
     make_reversal_dataset,
     make_soup_forests_dataset,
+    make_soup_stew_dataset,
 )
 from aro.geometry import channel_pairwise_dist, safe_div, safe_sqrt
 from aro.layers import AROLayer, AROLayerConfig
@@ -57,11 +58,11 @@ class BenchmarkSuiteConfig:
 
 @dataclass(frozen=True, slots=True)
 class ReversalResult:
-    """Results for Benchmark 1 (sec. 7/20.2 Reversal Curse)."""
+    """Results for Benchmark 1 (sec. 7/20.2 Reversal Curse with free relation angles)."""
 
     aro_forward_acc: float
     aro_reverse_acc: float
-    aro_orthogonality_defect: float
+    aro_mean_rel_angle_deg: float
     baseline_forward_acc: float
     baseline_reverse_acc: float
 
@@ -102,12 +103,14 @@ class BisectorResult:
 
 @dataclass(frozen=True, slots=True)
 class SoupForestsResult:
-    """Results for Benchmark 5 (sec. 20.1 Perpendicular Axes vs. 100x Distractor in R^16)."""
+    """Results for Benchmark 5 (sec. 20.1 Discovered 90 deg Soup/Forests & 35 deg Soup/Stew)."""
 
     spatial_dim: int
     aro_id_acc: float
     aro_distractor_100x_acc: float
-    aro_orthogonality_defect: float
+    aro_discovered_indep_angle_deg: float
+    aro_discovered_tilted_angle_deg: float
+    aro_tilted_acc: float
     baseline_id_acc: float
     baseline_distractor_100x_acc: float
 
@@ -176,7 +179,7 @@ def run_reversal_benchmark(steps: int = 350) -> ReversalResult:
     return ReversalResult(
         aro_forward_acc=a_fwd,
         aro_reverse_acc=a_rev,
-        aro_orthogonality_defect=aro.frame.orthogonality_defect(),
+        aro_mean_rel_angle_deg=aro.axes_bank.mean_off_diagonal_angle_deg(),
         baseline_forward_acc=b_fwd,
         baseline_reverse_acc=b_rev,
     )
@@ -326,8 +329,26 @@ def run_bisector_benchmark(trials: int = 16) -> BisectorResult:
     )
 
 
+def _train_tilted_soup_stew(spatial_dim: int, steps: int) -> tuple[float, float]:
+    """Train free bipolar axes on genuinely tilted concepts (35 deg) and return `(angle, acc)`."""
+    tr_tilt = make_soup_stew_dataset(2048, spatial_dim, tilt_deg=35.0, seed=15)
+    va_tilt = make_soup_stew_dataset(512, spatial_dim, tilt_deg=35.0, seed=16)
+    aro_tilt = AROSoupForestsModel(spatial_dim=spatial_dim, num_factors=2)
+    opt_t: torch.optim.Optimizer = torch.optim.Adam(aro_tilt.parameters(), lr=0.05)
+    for _ in range(steps):
+        opt_t.zero_grad()
+        backward_loss(fn.binary_cross_entropy_with_logits(aro_tilt.forward(tr_tilt.x), tr_tilt.labels))
+        step_optimizer(opt_t)
+    with torch.no_grad():
+        # Evaluate on va_tilt using tr_tilt's true_axes for labels consistency
+        va_scores = torch.matmul(va_tilt.x, tr_tilt.true_axes.transpose(-1, -2))
+        va_labels = (va_scores > 0.0).to(torch.float32)
+        acc = float(((aro_tilt.forward(va_tilt.x) > 0.0) == (va_labels > 0.5)).float().mean().item())
+        return aro_tilt.axes_bank.angle_between_deg(0, 1), acc
+
+
 def run_soup_forests_benchmark(steps: int = 500) -> SoupForestsResult:
-    """Benchmark 5: Independent factors in R^16 tested under 100x OOD distractors."""
+    """Benchmark 5: Discover 90 deg (Soup/Forests) & 35 deg (Soup/Stew) with ZERO forced orth."""
     seed_all(11)
     spatial_dim = 16
     num_factors = 4
@@ -354,6 +375,7 @@ def run_soup_forests_benchmark(steps: int = 500) -> SoupForestsResult:
         backward_loss(fn.binary_cross_entropy_with_logits(base.forward(train_d.x), train_d.labels))
         step_optimizer(opt_b)
 
+    tilt_angle, tilt_acc = _train_tilted_soup_stew(spatial_dim, steps)
     with torch.no_grad():
         a_id = float(((aro.forward(val_d.x) > 0.0) == (val_d.labels > 0.5)).float().mean().item())
         a_ood = float(
@@ -370,7 +392,9 @@ def run_soup_forests_benchmark(steps: int = 500) -> SoupForestsResult:
         spatial_dim=spatial_dim,
         aro_id_acc=a_id,
         aro_distractor_100x_acc=a_ood,
-        aro_orthogonality_defect=aro.frame.orthogonality_defect(),
+        aro_discovered_indep_angle_deg=aro.axes_bank.mean_off_diagonal_angle_deg(),
+        aro_discovered_tilted_angle_deg=tilt_angle,
+        aro_tilted_acc=tilt_acc,
         baseline_id_acc=b_id,
         baseline_distractor_100x_acc=b_ood,
     )
@@ -483,8 +507,10 @@ def format_report_summary(report: FullBenchmarkReport) -> str:
         + f"100x+O(N)={report.geometric_ood.baseline_ood_100x_rot_rel_mse:.5f}",
         f"4. Sec 23 Bisector (R^{report.bisector.spatial_dim}):  "
         + f"ARO drift={report.bisector.aro_mean_drift:.2e} | TF drift={report.bisector.baseline_mean_drift:.2e}",
-        f"5. Soup vs Forests (R^{report.soup_forests.spatial_dim}):  "
+        f"5. Soup/Forests & Stew (R^{report.soup_forests.spatial_dim}): "
         + f"ARO id={report.soup_forests.aro_id_acc:.1%} 100x={report.soup_forests.aro_distractor_100x_acc:.1%} "
+        + f"(indep={report.soup_forests.aro_discovered_indep_angle_deg:.1f}deg, "
+        + f"stew={report.soup_forests.aro_discovered_tilted_angle_deg:.1f}deg/{report.soup_forests.aro_tilted_acc:.1%}) "
         + f"| MLP id={report.soup_forests.baseline_id_acc:.1%} 100x={report.soup_forests.baseline_distractor_100x_acc:.1%}",
         f"6. Entity Binding (R^8):    ARO val={report.entity_binding.aro_val_acc:.1%} "
         + f"(nc_E={report.entity_binding.aro_non_coincidence_energy:.4f}) "

@@ -1,10 +1,11 @@
 """Core Sim(N)-equivariant neural layers for the Axiomatic Relational Observer (ARO).
 
-Every layer operates in arbitrary spatial dimension N >= 1 and strictly preserves:
+Every layer operates in arbitrary spatial dimension N >= 1 and strictly preserves
+the exact theorems verified in `lean/AxiomaticAI.lean`:
   - Translation equivariance:  F(X + t)   = F(X) + t
   - O(N) Roundness (sec. 23):  F(X R^T)   = F(X) R^T   for all R in O(N)
   - Scale Flatness (sec. 22):  F(lam * X) = lam * F(X) for all lam > 0
-  - Metric Symmetry & Triangle Inequality (secs. 7, 14) in attention distances.
+  - Metric Symmetry / Paired Bipolar Reversibility & Triangle Inequality (secs. 7, 14, 20).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from torch.nn import functional as fn
 from aro.geometry import (
     bounded_norm_ratio,
     causal_or_global_centroid,
+    channel_cross_dist_sq,
     channel_pairwise_dist_sq,
     cosine_sim_dimless,
     pairwise_rms_scale,
@@ -46,6 +48,7 @@ class AROLayerConfig:
     scalar_mult: int = 4
     use_time_ruler: bool = False
     time_ruler_mode: Literal["linear", "log"] = "log"
+    use_bipolar_roles: bool = False
     causal: bool = False
     residual_scale: float = 0.25
     dropout: float = 0.0
@@ -84,34 +87,27 @@ def _apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
 
 @final
 class RadialGapKernel(nn.Module):
-    """Per-head learned radial kernel psi_h(d_hat) over dimensionless gaps (sec. 13)."""
+    """Fast per-head quadratic radial kernel `-beta1 * d_hat - beta2 * d_hat^2` (sec. 13).
 
-    n_heads: int
-    beta: nn.Parameter
-    bump_w: nn.Parameter
-    bump_centers: nn.Parameter
-    bump_log_width: nn.Parameter
+    Supports nearest-neighbor (`beta1 > 0`), opposite-pole (`beta1 < 0`), and
+    equidistant-shell peaking (`beta1 < 0, beta2 > 0`) with zero `exp()` overhead.
+    """
 
-    def __init__(self, n_heads: int, n_bumps: int = 3) -> None:
-        """Initialize per-head sharpness and radial Gaussian gap bumps."""
+    beta1: nn.Parameter
+    beta2: nn.Parameter
+
+    def __init__(self, n_heads: int) -> None:
+        """Initialize per-head linear and quadratic radial gap coefficients."""
         super().__init__()
-        self.n_heads = n_heads
-        self.beta = nn.Parameter(torch.linspace(0.8, 3.0, n_heads))
-        self.bump_w = nn.Parameter(torch.zeros(n_heads, n_bumps))
-        centers = torch.linspace(0.5, 2.0, n_bumps).unsqueeze(0).repeat(n_heads, 1)
-        self.bump_centers = nn.Parameter(centers)
-        self.bump_log_width = nn.Parameter(torch.zeros(n_heads, n_bumps))
+        self.beta1 = nn.Parameter(torch.linspace(0.8, 3.0, n_heads))
+        self.beta2 = nn.Parameter(torch.zeros(n_heads))
 
     @override
     def forward(self, d_hat: Tensor) -> Tensor:
-        """Map dimensionless distance `(B, H, L, L)` to symmetric scores `(B, H, L, L)`."""
-        score = -self.beta.view(1, -1, 1, 1) * d_hat
-        diff = d_hat.unsqueeze(-1) - self.bump_centers.view(1, self.n_heads, 1, 1, -1)
-        inv_w2 = torch.exp(-2.0 * self.bump_log_width.clamp(-3.0, 3.0)).view(
-            1, self.n_heads, 1, 1, -1
-        )
-        bumps = torch.exp(-0.5 * (diff * diff) * inv_w2)
-        return score + (bumps * self.bump_w.view(1, self.n_heads, 1, 1, -1)).sum(dim=-1)
+        """Map dimensionless distance `(B, H, L, L)` to gap attention logits `(B, H, L, L)`."""
+        b1 = self.beta1.view(1, -1, 1, 1)
+        b2 = self.beta2.view(1, -1, 1, 1)
+        return -b1 * d_hat - b2 * (d_hat * d_hat)
 
 
 @final
@@ -186,31 +182,46 @@ class _ScalarAttentionBranch(nn.Module):
 
 @final
 class MetricGapAttention(nn.Module):
-    """Symmetric scale-invariant metric-gap attention (secs. 4-9, 13-14, 18-23)."""
+    """Symmetric and paired-bipolar scale-invariant metric-gap attention (secs. 4-9, 13-14, 18-23)."""
 
     cfg: AROLayerConfig
     num_ch: int
     n_heads: int
+    n_metric_heads: int
     head_ch: int
     w_proj: nn.Parameter
     w_v: nn.Parameter
     w_out: nn.Parameter
+    w_role_pairs: nn.Parameter | None
     radial_kernel: RadialGapKernel
     log_gamma_time: nn.Parameter | None
     scalar_branch: _ScalarAttentionBranch | None
     res_alpha_vec: nn.Parameter
 
     def __init__(self, cfg: AROLayerConfig) -> None:
-        """Initialize symmetric metric-gap attention from `cfg`."""
+        """Initialize metric-gap attention from `cfg`."""
         super().__init__()
         self.cfg = cfg
         self.num_ch = cfg.num_channels
         self.n_heads = cfg.n_heads
         self.head_ch = cfg.resolved_head_channels
 
-        total_h = self.n_heads * self.head_ch
         scale_in = 1.0 / math.sqrt(self.num_ch)
-        self.w_proj = nn.Parameter(torch.randn(total_h, self.num_ch) * scale_in)
+        if cfg.use_bipolar_roles:
+            if self.n_heads % 2 != 0:
+                raise ValueError("use_bipolar_roles requires an even n_heads for (+r, -r) pairs.")
+            self.n_metric_heads = self.n_heads // 2
+            self.w_role_pairs = nn.Parameter(
+                torch.randn(self.n_metric_heads, self.head_ch, self.num_ch) * (0.15 * scale_in)
+            )
+        else:
+            self.n_metric_heads = self.n_heads
+            self.w_role_pairs = None
+
+        total_h = self.n_heads * self.head_ch
+        self.w_proj = nn.Parameter(
+            torch.randn(self.n_metric_heads * self.head_ch, self.num_ch) * scale_in
+        )
         self.w_v = nn.Parameter(torch.randn(total_h, self.num_ch) * scale_in)
         self.w_out = nn.Parameter(
             torch.randn(self.num_ch, total_h) * (cfg.residual_scale / math.sqrt(total_h))
@@ -224,54 +235,92 @@ class MetricGapAttention(nn.Module):
         else:
             self.log_gamma_time = None
 
-        if cfg.scalar_dim > 0:
-            self.scalar_branch = _ScalarAttentionBranch(
-                cfg.scalar_dim, self.n_heads, cfg.residual_scale
-            )
-        else:
-            self.scalar_branch = None
+        self.scalar_branch = (
+            _ScalarAttentionBranch(cfg.scalar_dim, self.n_heads, cfg.residual_scale)
+            if cfg.scalar_dim > 0
+            else None
+        )
 
     def _head_reference_scale(
         self,
         ref_scale: Tensor | None,
         work_dtype: torch.dtype,
     ) -> Tensor | None:
-        """Project global reference scale onto per-head metric subspace gain."""
+        """Project global reference scale onto per-metric-subspace gain."""
         if ref_scale is None:
             return None
-        w_h = self.w_proj.view(self.n_heads, self.head_ch, self.num_ch).to(work_dtype)
+        w_h = self.w_proj.view(self.n_metric_heads, self.head_ch, self.num_ch).to(work_dtype)
         head_gain = safe_sqrt((w_h * w_h).sum(dim=(-2, -1)) / float(self.num_ch))
-        return ref_scale.to(work_dtype) * head_gain.view(1, self.n_heads, 1, 1)
+        return ref_scale.to(work_dtype) * head_gain.view(1, self.n_metric_heads, 1, 1)
+
+    def _bipolar_pair_distances(
+        self,
+        u: Tensor,
+        w_role_pairs: Tensor,
+        frame_axes: Tensor,
+    ) -> Tensor:
+        """Compute exact twin bipolar distances `[d2(+r_k), d2(-r_k)]` where `d2(-r_k) = d2(+r_k)^T`."""
+        batch, _, seq_len, _, dim = u.shape
+        r_pos = torch.matmul(w_role_pairs.to(u.dtype), frame_axes.to(u.dtype)).view(
+            1, self.n_metric_heads, 1, self.head_ch, dim
+        )
+        # Exact Lean theorem `bipolarHeadDist_reversal`: d(U_j, U_i - r) = d(U_i, U_j + r)
+        d2_pos = channel_cross_dist_sq(u + r_pos, u)
+        return torch.stack([d2_pos, d2_pos.transpose(-1, -2)], dim=2).reshape(
+            batch, self.n_heads, seq_len, seq_len
+        )
+
+    def _apply_time_ruler(
+        self,
+        d2_sem: Tensor,
+        d_scale: Tensor,
+        work_dtype: torch.dtype,
+    ) -> Tensor:
+        """Add scale-matched 1D time ruler squared distance when enabled."""
+        if self.log_gamma_time is None:
+            return d2_sem
+        seq_len = d2_sem.shape[-1]
+        phi = time_ruler_matrix(
+            seq_len, mode=self.cfg.time_ruler_mode, device=d2_sem.device, dtype=work_dtype
+        )
+        gamma_t = torch.exp(self.log_gamma_time.clamp(-4.0, 3.0)).to(work_dtype).view(
+            1, self.n_heads, 1, 1
+        )
+        d_time = gamma_t * d_scale * phi.view(1, 1, seq_len, seq_len)
+        return d2_sem + d_time * d_time
 
     def _compute_normalized_distances(
         self,
         x: Tensor,
         ref_scale: Tensor | None,
+        frame_axes: Tensor | None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute `(d2_sem, d_hat, d_scale)` in float32/float64 for all heads."""
         batch, seq_len, _, dim = x.shape
         work_dtype = work_float_dtype(x.dtype)
+        # Subtract strictly causal position-0 anchor before linear channel projection
+        # so global translations cancel prior to fp32/bf16 rounding.
+        x_rel = x - x[:, :1, :, :]
         u = (
-            _apply_channel_matrix(self.w_proj, x)
-            .view(batch, seq_len, self.n_heads, self.head_ch, dim)
+            _apply_channel_matrix(self.w_proj, x_rel)
+            .view(batch, seq_len, self.n_metric_heads, self.head_ch, dim)
             .permute(0, 2, 1, 3, 4)
         )
-        d2_sem = channel_pairwise_dist_sq(u)
+        d2_unshifted = channel_pairwise_dist_sq(u)
         head_ref = self._head_reference_scale(ref_scale, work_dtype)
-        d_scale = pairwise_rms_scale(
-            d2_sem, causal=self.cfg.causal, ref_scale=head_ref, ref_weight=1e-3
+        d_scale_m = pairwise_rms_scale(
+            d2_unshifted, causal=self.cfg.causal, ref_scale=head_ref, ref_weight=1e-3
         )
-        if self.log_gamma_time is not None:
-            phi = time_ruler_matrix(
-                seq_len, mode=self.cfg.time_ruler_mode, device=x.device, dtype=work_dtype
-            )
-            gamma_t = torch.exp(self.log_gamma_time.clamp(-4.0, 3.0)).to(work_dtype).view(
-                1, self.n_heads, 1, 1
-            )
-            d_time = gamma_t * d_scale * phi.view(1, 1, seq_len, seq_len)
-            d2_total = d2_sem + d_time * d_time
+        if self.w_role_pairs is not None:
+            if frame_axes is None:
+                raise ValueError("frame_axes must be provided when use_bipolar_roles=True.")
+            d2_sem = self._bipolar_pair_distances(u, self.w_role_pairs, frame_axes)
+            d_scale = d_scale_m.repeat_interleave(2, dim=1)
         else:
-            d2_total = d2_sem
+            d2_sem = d2_unshifted
+            d_scale = d_scale_m
+
+        d2_total = self._apply_time_ruler(d2_sem, d_scale, work_dtype)
         return d2_sem, safe_div(safe_sqrt(d2_total), d_scale), d_scale
 
     def _compute_weights(self, d_hat: Tensor, attn_mask: Tensor | None) -> Tensor:
@@ -294,8 +343,9 @@ class MetricGapAttention(nn.Module):
     def _aggregate_vectors(self, x: Tensor, alpha: Tensor) -> Tensor:
         """Aggregate displacement vectors `sum_j alpha_ij (V_j - V_i)` equivariantly."""
         batch, seq_len, _, dim = x.shape
+        x_rel = x - x[:, :1, :, :]
         v = (
-            _apply_channel_matrix(self.w_v, x)
+            _apply_channel_matrix(self.w_v, x_rel)
             .view(batch, seq_len, self.n_heads, self.head_ch, dim)
             .permute(0, 2, 1, 3, 4)
         )
@@ -315,11 +365,12 @@ class MetricGapAttention(nn.Module):
         s: Tensor | None = None,
         *,
         ref_scale: Tensor | None = None,
+        frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, AttentionDiagnostics]:
         """Run metric-gap attention and return `(x_out, s_out, diagnostics)`."""
         work_dtype = work_float_dtype(x.dtype)
-        d2_sem, d_hat, d_scale = self._compute_normalized_distances(x, ref_scale)
+        d2_sem, d_hat, d_scale = self._compute_normalized_distances(x, ref_scale, frame_axes)
 
         s_normed: Tensor | None = None
         if self.scalar_branch is not None and s is not None:
@@ -347,11 +398,12 @@ class MetricGapAttention(nn.Module):
         s: Tensor | None = None,
         *,
         ref_scale: Tensor | None = None,
+        frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
-        """Run symmetric metric-gap attention returning `(x_out, s_out)`."""
+        """Run symmetric or paired-bipolar metric-gap attention returning `(x_out, s_out)`."""
         x_out, s_out, _ = self.forward_with_diagnostics(
-            x, s, ref_scale=ref_scale, attn_mask=attn_mask
+            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
         )
         return x_out, s_out
 
@@ -499,11 +551,12 @@ class AROLayer(nn.Module):
         s: Tensor | None = None,
         *,
         ref_scale: Tensor | None = None,
+        frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, AttentionDiagnostics]:
         """Run one full ARO layer and return `(x_out, s_out, attention_diagnostics)`."""
         x, s, diag = self.attn.forward_with_diagnostics(
-            x, s, ref_scale=ref_scale, attn_mask=attn_mask
+            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
         )
         x, s = self.geom_ffn.forward(x, s)
         return x, s, diag
@@ -515,8 +568,11 @@ class AROLayer(nn.Module):
         s: Tensor | None = None,
         *,
         ref_scale: Tensor | None = None,
+        frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Run one full ARO layer returning `(x_out, s_out)`."""
-        x, s = self.attn.forward(x, s, ref_scale=ref_scale, attn_mask=attn_mask)
+        x, s = self.attn.forward(
+            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
+        )
         return self.geom_ffn.forward(x, s)

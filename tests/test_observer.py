@@ -8,6 +8,7 @@ import torch
 from aro.geometry import random_orthogonal, safe_sqrt
 from aro.nn_utils import seed_all
 from aro.observer import (
+    BipolarAxisBank,
     ObserverConfig,
     ObserverWorkspace,
     OrthogonalFrameBank,
@@ -58,6 +59,25 @@ def test_orthogonal_frame_bank_arbitrary_n(spatial_dim: int) -> None:
 
     with pytest.raises(ValueError, match="Cannot spawn"):
         _ = OrthogonalFrameBank(num_axes=spatial_dim + 1, spatial_dim=spatial_dim)
+
+
+def test_bipolar_axis_bank_free_angles() -> None:
+    seed_all(88)
+    bank = BipolarAxisBank(num_axes=3, spatial_dim=6)
+    with torch.no_grad():
+        theta = math.radians(35.0)
+        _ = bank.axis_vectors.zero_()
+        bank.axis_vectors[(0, 0)] = 1.0
+        bank.axis_vectors[(1, 0)] = math.cos(theta)
+        bank.axis_vectors[(1, 1)] = math.sin(theta)
+        bank.axis_vectors[(2, 2)] = 1.0
+    assert bank.axes().shape == (3, 6)
+    assert math.isclose(bank.angle_between_deg(0, 1), 35.0, abs_tol=1e-4)
+    assert math.isclose(bank.angle_between_deg(0, 2), 90.0, abs_tol=1e-4)
+    assert math.isclose(bank.mean_off_diagonal_angle_deg(), (35.0 + 90.0 + 90.0) / 3.0, abs_tol=1e-4)
+
+    bank_single = BipolarAxisBank(num_axes=1, spatial_dim=4)
+    assert math.isclose(bank_single.mean_off_diagonal_angle_deg(), 0.0, abs_tol=1e-6)
 
 
 def test_axiom_energy_functions() -> None:

@@ -1,11 +1,14 @@
-"""ARO-LM: Causal Axiomatic Relational Language Model in arbitrary N dimensions.
+"""ARO-LM v0.2: Causal Axiomatic Relational Language Model in arbitrary N dimensions.
 
-Every vocabulary token is represented exclusively as an anonymous multi-channel
-point cloud in R^N (`token_emb: (V, C, N)`). All internal layers are strictly
-causal (sec. 10 No Imaginary Points) and Sim(N)-equivariant (secs. 22-23), and
-the weight-tied readout computes scale-normalized negative Euclidean distances
-to every vocabulary point so the entire end-to-end probability distribution is
-strictly Sim(N)-invariant.
+Every mathematical component is formally verified in `lean/AxiomaticAI.lean` (Parts 1-10):
+  - Anonymous vocabulary points `token_emb: (V, C, N)` with zero pre-determined concept orthogonality.
+  - Emergent secs. 20-21 orthonormal spatial reference frame `Q(E)` built purely from existing
+    vocabulary points via zero-sum contrasts and Modified Gram-Schmidt (Part 10).
+  - Strictly causal prefix scaling and centroid (sec. 10 No Imaginary Points, Part 6).
+  - Paired bipolar syntactic role attention derived from the emergent spatial frame
+    (`bipolarHeadDist_reversal`, Part 7).
+  - Full-rank relational spatial-frame readout (`spatialFrameReadout`, Part 10).
+  - Weight-tied scale-normalized squared Euclidean nearest-point readout (`squaredMetricReadout`).
 """
 
 from __future__ import annotations
@@ -18,11 +21,14 @@ import torch
 from torch import nn
 
 from aro.geometry import (
+    build_emergent_spatial_frame,
     causal_or_global_centroid,
+    frame_role_axes,
     safe_div,
     safe_sqrt,
     vocab_rms_scale,
     work_float_dtype,
+    zero_sum_contrast_matrix,
 )
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_relational import geometric_scalar_features
@@ -32,6 +38,7 @@ from aro.observer import non_coincidence_energy
 if TYPE_CHECKING:
     from torch import Tensor
 
+    from aro.geometry import EmergentSpatialFrame
     from aro.layers import AttentionDiagnostics
 
 
@@ -49,6 +56,8 @@ class AROLMConfig:
     scalar_mult: int = 4
     dropout: float = 0.0
     time_ruler_mode: Literal["linear", "log"] = "log"
+    use_bipolar_roles: bool = True
+    use_spatial_frame: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,31 +72,129 @@ class LMWorkspaceOutput:
 
 
 @final
+class _ScalarFrameReadoutBranch(nn.Module):
+    """Sim(N)-invariant channel gate and full-rank secs. 20-21 spatial-frame coordinate readout."""
+
+    num_ch: int
+    spatial_dim: int
+    s_norm: TypedRMSNorm
+    s_gate: TypedLinear
+    s_to_coords: TypedLinear | None
+
+    def __init__(
+        self,
+        num_channels: int,
+        spatial_dim: int,
+        scalar_dim: int,
+        *,
+        use_spatial_frame: bool,
+    ) -> None:
+        """Initialize scalar gate and optional full-rank relational frame coordinate projection."""
+        super().__init__()
+        self.num_ch = num_channels
+        self.spatial_dim = spatial_dim
+        self.s_norm = TypedRMSNorm(scalar_dim)
+        self.s_gate = TypedLinear(scalar_dim, num_channels, bias=False)
+        _ = nn.init.normal_(self.s_gate.weight, std=0.1 / math.sqrt(scalar_dim))
+        if use_spatial_frame:
+            self.s_to_coords = TypedLinear(scalar_dim, num_channels * spatial_dim, bias=False)
+            _ = nn.init.normal_(self.s_to_coords.weight, std=0.3 / math.sqrt(scalar_dim))
+        else:
+            self.s_to_coords = None
+
+    def compute_gate_and_displacement(
+        self,
+        s: Tensor,
+        frame: EmergentSpatialFrame,
+        target_dtype: torch.dtype,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Return `(channel_gate, optional_frame_displacement)` in `target_dtype`."""
+        s_n = self.s_norm.forward(s)
+        gate = (1.0 + torch.tanh(self.s_gate.forward(s_n))).to(target_dtype).unsqueeze(-1)
+        if self.s_to_coords is None:
+            return gate, None
+        batch, seq_len, _ = s.shape
+        coords = self.s_to_coords.forward(s_n).to(target_dtype).view(
+            batch, seq_len, self.num_ch, self.spatial_dim
+        )
+        f_mat = (frame.q_axes * frame.coord_scale.to(frame.q_axes.dtype)).to(target_dtype)
+        return gate, torch.matmul(coords, f_mat)
+
+
+@final
+class _SpatialFrameReadout(nn.Module):
+    """Lean-verified `spatialFrameReadout` combining local transport and emergent frame addressing."""
+
+    w_loc: nn.Parameter
+    scalar_branch: _ScalarFrameReadoutBranch | None
+
+    def __init__(
+        self,
+        num_channels: int,
+        spatial_dim: int,
+        scalar_dim: int,
+        *,
+        use_spatial_frame: bool,
+    ) -> None:
+        """Initialize local channel transport and optional scalar frame readout branch."""
+        super().__init__()
+        self.w_loc = nn.Parameter(
+            torch.randn(num_channels, num_channels) * (0.8 / math.sqrt(num_channels))
+        )
+        self.scalar_branch = (
+            _ScalarFrameReadoutBranch(
+                num_channels, spatial_dim, scalar_dim, use_spatial_frame=use_spatial_frame
+            )
+            if scalar_dim > 0
+            else None
+        )
+
+    @override
+    def forward(self, x: Tensor, s: Tensor | None, frame: EmergentSpatialFrame) -> Tensor:
+        """Project `(x, s, frame)` to predicted next-token points `(B, L, C, N)` equivariantly."""
+        batch, seq_len, num_ch, dim = x.shape
+        mu_causal = causal_or_global_centroid(x, causal=True)
+        rel = x - mu_causal
+        frame_disp: Tensor | None = None
+        if self.scalar_branch is not None and s is not None:
+            gate, frame_disp = self.scalar_branch.compute_gate_and_displacement(s, frame, x.dtype)
+            rel = torch.mul(rel, gate)
+        loc = torch.matmul(
+            self.w_loc.to(x.dtype), rel.reshape(batch * seq_len, num_ch, dim)
+        ).reshape(batch, seq_len, num_ch, dim)
+        if frame_disp is not None:
+            return frame.vocab_centroid.to(x.dtype) + loc + frame_disp
+        return mu_causal + loc
+
+
+@final
 class AROLanguageModel(nn.Module):
-    """Causal Sim(N)-invariant language model built from ARO layers."""
+    """Causal Sim(N)-invariant language model built from Lean-verified ARO layers."""
 
     cfg: AROLMConfig
     token_emb: nn.Parameter
+    frame_contrasts: Tensor
     init_s: TypedLinear | None
     _typed_layers: list[AROLayer]
     layers: nn.ModuleList
-    w_readout: nn.Parameter
-    s_readout_norm: TypedRMSNorm | None
-    s_readout_gate: TypedLinear | None
+    readout: _SpatialFrameReadout
     log_gamma: nn.Parameter
 
     def __init__(self, cfg: AROLMConfig) -> None:
-        """Initialize anonymous vocabulary points, causal ARO stack, and metric readout."""
+        """Initialize anonymous vocabulary points, emergent spatial frame, and causal ARO stack."""
         super().__init__()
         self.cfg = cfg
         self.token_emb = nn.Parameter(
             torch.randn(cfg.vocab_size, cfg.num_channels, cfg.spatial_dim) * 0.5
         )
-        self.init_s = (
-            TypedLinear(2 * cfg.num_channels, cfg.scalar_dim, bias=False)
-            if cfg.scalar_dim > 0
-            else None
+        contrasts = zero_sum_contrast_matrix(cfg.spatial_dim, cfg.vocab_size)
+        self.register_buffer("frame_contrasts", contrasts, persistent=False)
+        self.frame_contrasts = contrasts
+
+        in_s_dim = (
+            cfg.num_channels * cfg.spatial_dim if cfg.use_spatial_frame else 2 * cfg.num_channels
         )
+        self.init_s = TypedLinear(in_s_dim, cfg.scalar_dim, bias=False) if cfg.scalar_dim > 0 else None
         res_scale = 0.5 / math.sqrt(max(1, cfg.n_layers))
         layer_cfg = AROLayerConfig(
             num_channels=cfg.num_channels,
@@ -98,49 +205,44 @@ class AROLanguageModel(nn.Module):
             scalar_mult=cfg.scalar_mult,
             use_time_ruler=True,
             time_ruler_mode=cfg.time_ruler_mode,
+            use_bipolar_roles=cfg.use_bipolar_roles,
             causal=True,
             residual_scale=res_scale,
             dropout=cfg.dropout,
         )
         self._typed_layers = [AROLayer(layer_cfg) for _ in range(cfg.n_layers)]
         self.layers = nn.ModuleList(self._typed_layers)
-        # Centroid-anchored Sim(N)-equivariant next-point projection:
-        # mu + W_readout ((1 + tanh(gate(s))) * (x - mu))
-        self.w_readout = nn.Parameter(
-            torch.randn(cfg.num_channels, cfg.num_channels) * (0.8 / math.sqrt(cfg.num_channels))
+        self.readout = _SpatialFrameReadout(
+            cfg.num_channels,
+            cfg.spatial_dim,
+            cfg.scalar_dim,
+            use_spatial_frame=cfg.use_spatial_frame,
         )
-        if cfg.scalar_dim > 0:
-            self.s_readout_norm = TypedRMSNorm(cfg.scalar_dim)
-            self.s_readout_gate = TypedLinear(cfg.scalar_dim, cfg.num_channels, bias=False)
-            _ = nn.init.normal_(
-                self.s_readout_gate.weight, std=0.1 / math.sqrt(cfg.scalar_dim)
-            )
-        else:
-            self.s_readout_norm = None
-            self.s_readout_gate = None
         self.log_gamma = nn.Parameter(torch.tensor(2.8))
 
-    def _project_next_points(self, x: Tensor, s: Tensor | None) -> Tensor:
-        """Apply Sim(N)-equivariant causal projection from prefix centroid to next-token point."""
-        batch, seq_len, num_ch, dim = x.shape
-        mu = causal_or_global_centroid(x, causal=True)
-        rel = x - mu
-        if self.s_readout_norm is not None and self.s_readout_gate is not None and s is not None:
-            gate = 1.0 + torch.tanh(self.s_readout_gate.forward(self.s_readout_norm.forward(s)))
-            rel = torch.mul(rel, gate.to(rel.dtype).unsqueeze(-1))
-        proj = torch.matmul(
-            self.w_readout.to(x.dtype), rel.reshape(batch * seq_len, num_ch, dim)
-        ).reshape(batch, seq_len, num_ch, dim)
-        return mu + proj
+    def _encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor | None:
+        """Compute Sim(N)-invariant initial scalar features in the Observer's emergent frame."""
+        if self.init_s is None:
+            return None
+        if self.cfg.use_spatial_frame:
+            rel_e = x - frame.vocab_centroid.to(x.dtype)
+            inv_coords = safe_div(
+                torch.matmul(rel_e, frame.q_axes.to(x.dtype).T),
+                frame.coord_scale.to(x.dtype),
+            )
+            return self.init_s.forward(inv_coords.flatten(-2))
+        return self.init_s.forward(geometric_scalar_features(x))
 
     def _metric_readout(self, pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
         """Compute scale-normalized negative squared Euclidean distance logits `(B, L, V)`."""
         work_dtype = work_float_dtype(pred_pts.dtype)
-        p_raw = pred_pts.flatten(-2)
-        e_raw = emb.to(p_raw.dtype).flatten(-2)
+        # Subtract vocabulary origin before expanding ||p - e||^2 so translations cancel cleanly.
+        origin = emb.mean(dim=0)
+        p_raw = (pred_pts - origin.to(pred_pts.dtype)).flatten(-2)
+        e_raw = (emb - origin).to(p_raw.dtype).flatten(-2)
         dot = torch.matmul(p_raw, e_raw.transpose(0, 1)).to(work_dtype)
         p_w = p_raw.to(work_dtype)
-        e_w = emb.to(work_dtype).flatten(-2)
+        e_w = (emb - origin).to(work_dtype).flatten(-2)
         p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
         e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
         dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
@@ -155,22 +257,25 @@ class AROLanguageModel(nn.Module):
     ) -> LMWorkspaceOutput:
         """Run full causal ARO-LM forward pass returning logits and workspace diagnostics."""
         emb = self.token_emb if emb_override is None else emb_override
-        v_scale = vocab_rms_scale(emb)
+        frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
+        roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
         x = emb[token_ids]
-        s = self.init_s.forward(geometric_scalar_features(x)) if self.init_s is not None else None
+        s = self._encode_initial_scalars(x, frame)
 
         diagnostics: list[AttentionDiagnostics] = []
         for layer in self._typed_layers:
-            x, s, diag = layer.forward_with_diagnostics(x, s, ref_scale=v_scale)
+            x, s, diag = layer.forward_with_diagnostics(
+                x, s, ref_scale=frame.vocab_scale, frame_axes=roles
+            )
             diagnostics.append(diag)
 
-        pred_pts = self._project_next_points(x, s)
-        logits = self._metric_readout(pred_pts, emb, v_scale)
+        pred_pts = self.readout.forward(x, s, frame)
+        logits = self._metric_readout(pred_pts, emb, frame.vocab_scale)
         nc_energy = non_coincidence_energy(pred_pts.detach(), margin=0.2)
         return LMWorkspaceOutput(
             logits=logits,
             predicted_points=pred_pts,
-            vocab_scale=v_scale,
+            vocab_scale=frame.vocab_scale,
             non_coincidence=nc_energy,
             layer_diagnostics=diagnostics,
         )
@@ -184,13 +289,14 @@ class AROLanguageModel(nn.Module):
     ) -> Tensor:
         """Compute next-token Euclidean metric logits `(B, L, V)` for `token_ids: (B, L)`."""
         emb = self.token_emb if emb_override is None else emb_override
-        v_scale = vocab_rms_scale(emb)
+        frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
+        roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
         x = emb[token_ids]
-        s = self.init_s.forward(geometric_scalar_features(x)) if self.init_s is not None else None
+        s = self._encode_initial_scalars(x, frame)
         for layer in self._typed_layers:
-            x, s = layer.forward(x, s, ref_scale=v_scale)
-        pred_pts = self._project_next_points(x, s)
-        return self._metric_readout(pred_pts, emb, v_scale)
+            x, s = layer.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
+        pred_pts = self.readout.forward(x, s, frame)
+        return self._metric_readout(pred_pts, emb, frame.vocab_scale)
 
     @torch.no_grad()
     def nearest_tokens(self, point: Tensor, top_k: int = 5) -> list[tuple[int, float]]:

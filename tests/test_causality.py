@@ -10,7 +10,13 @@ from aro.nn_utils import seed_all
 
 @pytest.mark.parametrize("scalar_dim", [0, 16])
 @pytest.mark.parametrize("time_mode", ["log", "linear"])
-def test_aro_lm_strict_causality(scalar_dim: int, time_mode: str) -> None:
+@pytest.mark.parametrize("use_bipolar_roles", [False, True])
+def test_aro_lm_strict_causality(
+    scalar_dim: int,
+    time_mode: str,
+    *,
+    use_bipolar_roles: bool,
+) -> None:
     seed_all(17)
     mode = "log" if time_mode == "log" else "linear"
     cfg = AROLMConfig(
@@ -23,6 +29,7 @@ def test_aro_lm_strict_causality(scalar_dim: int, time_mode: str) -> None:
         scalar_dim=scalar_dim,
         dropout=0.0,
         time_ruler_mode=mode,
+        use_bipolar_roles=use_bipolar_roles,
     )
     model = AROLanguageModel(cfg).double()
     _ = model.eval()

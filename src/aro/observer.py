@@ -15,6 +15,7 @@ from torch.nn import functional as fn
 
 from aro.geometry import (
     channel_pairwise_dist_sq,
+    effective_angle_deg,
     gram_schmidt_orthogonalize,
     pairwise_rms_scale,
     safe_div,
@@ -147,6 +148,46 @@ class OrthogonalFrameBank(nn.Module):
         gram = q @ q.transpose(-1, -2)
         eye = torch.eye(self.num_axes, device=q.device, dtype=q.dtype)
         return float((gram - eye).abs().max().item())
+
+
+@final
+class BipolarAxisBank(nn.Module):
+    """Unconstrained bipolar concept/relation axes in R^N (no forced orthogonality).
+
+    Faithful to sec. 20.1 of `space_from_any_triangle.md`: genuinely independent
+    concepts (soup vs. forests) discover ~90 deg angles from data, while correlated
+    concepts (soup vs. stew) freely learn their true acute tilt. Exact bipolar
+    reversibility (`bipolar_reversal_exact`), transitivity, and cycle impossibility
+    hold for EVERY angle.
+    """
+
+    num_axes: int
+    spatial_dim: int
+    axis_vectors: nn.Parameter
+
+    def __init__(self, num_axes: int, spatial_dim: int) -> None:
+        """Initialize `num_axes` free bipolar axis vectors in R^{spatial_dim}."""
+        super().__init__()
+        self.num_axes = num_axes
+        self.spatial_dim = spatial_dim
+        self.axis_vectors = nn.Parameter(torch.randn(num_axes, spatial_dim) * 0.5)
+
+    def axes(self) -> Tensor:
+        """Return learned bipolar axis vectors `(K, N)`."""
+        return self.axis_vectors
+
+    def angle_between_deg(self, idx_a: int, idx_b: int) -> float:
+        """Return angle in degrees between learned concept axes `idx_a` and `idx_b`."""
+        return effective_angle_deg(self.axis_vectors[idx_a], self.axis_vectors[idx_b])
+
+    def mean_off_diagonal_angle_deg(self) -> float:
+        """Return mean acute/right angle (in [0, 90]) across all distinct axis pairs."""
+        angles: list[float] = []
+        for i in range(self.num_axes):
+            for j in range(i + 1, self.num_axes):
+                ang = self.angle_between_deg(i, j)
+                angles.append(min(ang, 180.0 - ang))
+        return sum(angles) / float(max(1, len(angles)))
 
 
 def non_coincidence_energy(x: Tensor, margin: float = 0.25) -> Tensor:

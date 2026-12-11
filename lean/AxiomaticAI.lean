@@ -1010,4 +1010,828 @@ theorem betweennessEnergy_zero_iff {C : ℕ} {scale : ℝ} (hscale : 0 < scale)
 
 end ReadoutAndEnergy
 
+/-! ## Part 5: Bounded Norm Ratio & Dual-Stream Sim(E)-Invariant Scalar Coupling -/
+
+section DualStreamInvariants
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-- Scale-invariant bounded norm ratio `ρ / (1 + ρ / maxR)` used in `GeometricEquivariantBlock`. -/
+noncomputable def boundedRatio (nu nk maxR : ℝ) : ℝ :=
+  (nu / nk) / (1 + (nu / nk) / maxR)
+
+theorem boundedRatio_scale {lam : ℝ} (hlam : 0 < lam) (nu nk maxR : ℝ) :
+    boundedRatio (lam * nu) (lam * nk) maxR = boundedRatio nu nk maxR := by
+  unfold boundedRatio
+  rw [mul_div_mul_left nu nk hlam.ne']
+
+/-- Scalar-modulated bounded Vector-Neuron gate (`vnGate` with `boundedRatio` + invariant scalar `s`). -/
+noncomputable def vnGateBounded (g₁ g₂ : ℝ → ℝ → ℝ) (maxR s : ℝ) (u k : E) : E :=
+  g₁ (cosAlign u k) s • u + (g₂ (cosAlign u k) s * boundedRatio ‖u‖ ‖k‖ maxR) • k
+
+theorem vnGateBounded_rotate (g₁ g₂ : ℝ → ℝ → ℝ) (maxR s : ℝ)
+    (R : E ≃ₗᵢ[ℝ] E) (u k : E) :
+    vnGateBounded g₁ g₂ maxR s (R u) (R k) = R (vnGateBounded g₁ g₂ maxR s u k) := by
+  unfold vnGateBounded
+  rw [cosAlign_rotate, R.norm_map, R.norm_map, map_add, map_smul, map_smul]
+
+theorem vnGateBounded_scale (g₁ g₂ : ℝ → ℝ → ℝ) (maxR s : ℝ)
+    {lam : ℝ} (hlam : 0 < lam) (u k : E) :
+    vnGateBounded g₁ g₂ maxR s (lam • u) (lam • k) = lam • vnGateBounded g₁ g₂ maxR s u k := by
+  unfold vnGateBounded
+  rw [cosAlign_scale hlam, norm_smul, norm_smul, Real.norm_of_nonneg hlam.le,
+    boundedRatio_scale hlam, smul_add, smul_comm (g₁ _ _) lam,
+    smul_comm (g₂ _ _ * boundedRatio _ _ _) lam]
+
+/-- Mean of a single entity's `C` channels (`C > 0`). -/
+noncomputable def pointChannelMean {C : ℕ} (X : ChannelPoint C E) : E :=
+  (C : ℝ)⁻¹ • ∑ c : Fin C, X c
+
+lemma pointChannelMean_translate {C : ℕ} (hC : 0 < C) (t : E) (X : ChannelPoint C E) :
+    pointChannelMean (translatePoint t X) = pointChannelMean X + t := by
+  unfold pointChannelMean translatePoint
+  have hpos : (C : ℝ) ≠ 0 := by positivity
+  simp only [Finset.sum_add_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin,
+    smul_add]
+  congr 1
+  rw [← Nat.cast_smul_eq_nsmul ℝ C t, smul_smul, inv_mul_cancel₀ hpos, one_smul]
+
+lemma pointChannelMean_rotate {C : ℕ} (R : E ≃ₗᵢ[ℝ] E) (X : ChannelPoint C E) :
+    pointChannelMean (rotatePoint R X) = R (pointChannelMean X) := by
+  unfold pointChannelMean rotatePoint
+  simp only [map_smul, map_sum]
+
+lemma pointChannelMean_scale {C : ℕ} (lam : ℝ) (X : ChannelPoint C E) :
+    pointChannelMean (scalePoint lam X) = lam • pointChannelMean X := by
+  unfold pointChannelMean scalePoint
+  rw [← Finset.smul_sum, smul_comm]
+
+/-- Centered channel displacement `X c - pointChannelMean X` (translation-invariant). -/
+noncomputable def centeredPoint {C : ℕ} (X : ChannelPoint C E) : ChannelPoint C E :=
+  fun c => X c - pointChannelMean X
+
+/-- Relative channel norm `‖X c - μ_X‖ / rms_c(‖X c - μ_X‖)` from `geometric_scalar_features`. -/
+noncomputable def geomRelNorm {C : ℕ} (X : ChannelPoint C E) (c : Fin C) : ℝ :=
+  ‖centeredPoint X c‖ / Real.sqrt ((C : ℝ)⁻¹ * ∑ c' : Fin C, ‖centeredPoint X c'‖ ^ 2)
+
+/-- Adjacent channel cosine alignment from `geometric_scalar_features`. -/
+noncomputable def geomAdjCos {C : ℕ} (X : ChannelPoint C E) (c₁ c₂ : Fin C) : ℝ :=
+  cosAlign (centeredPoint X c₁) (centeredPoint X c₂)
+
+lemma centeredPoint_translate {C : ℕ} (hC : 0 < C) (t : E) (X : ChannelPoint C E) :
+    centeredPoint (translatePoint t X) = centeredPoint X := by
+  ext c
+  simp only [centeredPoint, translatePoint, pointChannelMean_translate hC]
+  abel
+
+lemma centeredPoint_rotate {C : ℕ} (R : E ≃ₗᵢ[ℝ] E) (X : ChannelPoint C E) :
+    centeredPoint (rotatePoint R X) = rotatePoint R (centeredPoint X) := by
+  ext c
+  simp only [centeredPoint, rotatePoint, pointChannelMean_rotate, map_sub]
+
+lemma centeredPoint_scale {C : ℕ} (lam : ℝ) (X : ChannelPoint C E) :
+    centeredPoint (scalePoint lam X) = scalePoint lam (centeredPoint X) := by
+  ext c
+  simp only [centeredPoint, scalePoint, pointChannelMean_scale, smul_sub]
+
+theorem geomRelNorm_translate {C : ℕ} (hC : 0 < C) (t : E) (X : ChannelPoint C E) (c : Fin C) :
+    geomRelNorm (translatePoint t X) c = geomRelNorm X c := by
+  unfold geomRelNorm
+  rw [centeredPoint_translate hC]
+
+theorem geomRelNorm_rotate {C : ℕ} (R : E ≃ₗᵢ[ℝ] E) (X : ChannelPoint C E) (c : Fin C) :
+    geomRelNorm (rotatePoint R X) c = geomRelNorm X c := by
+  unfold geomRelNorm
+  rw [centeredPoint_rotate]
+  simp only [rotatePoint, R.norm_map]
+
+theorem geomRelNorm_scale {C : ℕ} {lam : ℝ} (hlam : 0 < lam) (X : ChannelPoint C E) (c : Fin C) :
+    geomRelNorm (scalePoint lam X) c = geomRelNorm X c := by
+  unfold geomRelNorm
+  rw [centeredPoint_scale]
+  simp only [scalePoint, norm_smul, Real.norm_of_nonneg hlam.le, mul_pow]
+  have hsum :
+      (C : ℝ)⁻¹ * ∑ c' : Fin C, lam ^ 2 * ‖centeredPoint X c'‖ ^ 2 =
+        lam ^ 2 * ((C : ℝ)⁻¹ * ∑ c' : Fin C, ‖centeredPoint X c'‖ ^ 2) := by
+    rw [← Finset.mul_sum]; ring
+  rw [hsum, Real.sqrt_mul (sq_nonneg lam), Real.sqrt_sq hlam.le,
+    mul_div_mul_left _ _ hlam.ne']
+
+theorem geomAdjCos_translate {C : ℕ} (hC : 0 < C) (t : E) (X : ChannelPoint C E) (c₁ c₂ : Fin C) :
+    geomAdjCos (translatePoint t X) c₁ c₂ = geomAdjCos X c₁ c₂ := by
+  unfold geomAdjCos
+  rw [centeredPoint_translate hC]
+
+theorem geomAdjCos_rotate {C : ℕ} (R : E ≃ₗᵢ[ℝ] E) (X : ChannelPoint C E) (c₁ c₂ : Fin C) :
+    geomAdjCos (rotatePoint R X) c₁ c₂ = geomAdjCos X c₁ c₂ := by
+  unfold geomAdjCos
+  rw [centeredPoint_rotate]
+  exact cosAlign_rotate R _ _
+
+theorem geomAdjCos_scale {C : ℕ} {lam : ℝ} (hlam : 0 < lam)
+    (X : ChannelPoint C E) (c₁ c₂ : Fin C) :
+    geomAdjCos (scalePoint lam X) c₁ c₂ = geomAdjCos X c₁ c₂ := by
+  unfold geomAdjCos
+  rw [centeredPoint_scale]
+  exact cosAlign_scale hlam _ _
+
+end DualStreamInvariants
+
+/-! ## Part 6: Strict Causality (§10 No Imaginary Points) -/
+
+section CausalNoImaginaryPoints
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-- Indices `p ≤ i` representing entities that already exist at step `i` (§10). -/
+def causalPrefixSet {n : ℕ} (i : Fin n) : Finset (Fin n) :=
+  Finset.univ.filter (fun p : Fin n => p ≤ i)
+
+lemma card_causalPrefixSet {n : ℕ} (i : Fin n) :
+    (causalPrefixSet i).card = i.val + 1 := by
+  have hbij :
+      (causalPrefixSet i).card = (Finset.Iic i).card := by
+    congr 1
+    ext p
+    simp [causalPrefixSet]
+  rw [hbij, Fin.card_Iic]
+
+/-- Strictly causal prefix centroid over existing positions `p ≤ i` (§10). -/
+noncomputable def causalPrefixCentroid {n C : ℕ} (X : Workspace n C E) (i : Fin n) : E :=
+  (((i.val + 1) * C : ℕ) : ℝ)⁻¹ • ∑ p ∈ causalPrefixSet i, ∑ c : Fin C, X p c
+
+/-- **§10 Non-Leakage for Causal Prefix Centroid:**
+Mutating any uncreated future point `p > i` leaves `causalPrefixCentroid X i` bit-identical. -/
+theorem causalPrefixCentroid_nonleak {n C : ℕ} (X Y : Workspace n C E) (i : Fin n)
+    (hpref : ∀ p : Fin n, p ≤ i → X p = Y p) :
+    causalPrefixCentroid X i = causalPrefixCentroid Y i := by
+  unfold causalPrefixCentroid
+  congr 1
+  apply Finset.sum_congr rfl
+  intro p hp
+  have hle : p ≤ i := (Finset.mem_filter.mp hp).2
+  rw [hpref p hle]
+
+theorem causalPrefixCentroid_translate {n C : ℕ} (hC : 0 < C)
+    (t : E) (X : Workspace n C E) (i : Fin n) :
+    causalPrefixCentroid (translateWS t X) i = causalPrefixCentroid X i + t := by
+  unfold causalPrefixCentroid translateWS translatePoint
+  have hpos : (((i.val + 1) * C : ℕ) : ℝ) ≠ 0 := by positivity
+  simp only [Finset.sum_add_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin,
+    card_causalPrefixSet, smul_add]
+  congr 1
+  rw [← Nat.cast_smul_eq_nsmul ℝ C t, ← Nat.cast_smul_eq_nsmul ℝ (i.val + 1) ((C : ℝ) • t),
+    smul_smul, smul_smul]
+  have hmul : (((i.val + 1) * C : ℕ) : ℝ)⁻¹ * (((i.val + 1 : ℕ) : ℝ) * (C : ℝ)) = 1 := by
+    push_cast
+    field_simp
+  rw [mul_assoc, hmul, one_smul]
+
+theorem causalPrefixCentroid_rotate {n C : ℕ} (R : E ≃ₗᵢ[ℝ] E)
+    (X : Workspace n C E) (i : Fin n) :
+    causalPrefixCentroid (rotateWS R X) i = R (causalPrefixCentroid X i) := by
+  unfold causalPrefixCentroid rotateWS rotatePoint
+  simp only [map_smul, map_sum]
+
+theorem causalPrefixCentroid_scale {n C : ℕ} (lam : ℝ)
+    (X : Workspace n C E) (i : Fin n) :
+    causalPrefixCentroid (scaleWS lam X) i = lam • causalPrefixCentroid X i := by
+  unfold causalPrefixCentroid scaleWS scalePoint
+  have hsum :
+      ∑ p ∈ causalPrefixSet i, ∑ c : Fin C, lam • X p c =
+        lam • ∑ p ∈ causalPrefixSet i, ∑ c : Fin C, X p c := by
+    rw [Finset.smul_sum]
+    apply Finset.sum_congr rfl; intro p _
+    rw [Finset.smul_sum]
+  rw [hsum, smul_comm]
+
+/-- Strictly causal prefix RMS scale blended with a reference scale `refScale` (§10 + §22). -/
+noncomputable def causalPrefixScale {n C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (refScale refW : ℝ) (X : Workspace n C E) (i : Fin n) : ℝ :=
+  Real.sqrt
+    (((i.val + 1 : ℝ) ^ 2)⁻¹ *
+      (∑ p ∈ causalPrefixSet i, ∑ q ∈ causalPrefixSet i, headDist W (X p) (X q) ^ 2) +
+      refW * refScale ^ 2)
+
+/-- **§10 Non-Leakage for Causal Prefix Scale:**
+Mutating any uncreated future point `p > i` leaves `causalPrefixScale` bit-identical. -/
+theorem causalPrefixScale_nonleak {n C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (refScale refW : ℝ) (X Y : Workspace n C E) (i : Fin n)
+    (hpref : ∀ p : Fin n, p ≤ i → X p = Y p) :
+    causalPrefixScale W refScale refW X i = causalPrefixScale W refScale refW Y i := by
+  unfold causalPrefixScale
+  congr 1; congr 1; congr 1
+  apply Finset.sum_congr rfl; intro p hp
+  apply Finset.sum_congr rfl; intro q hq
+  rw [hpref p (Finset.mem_filter.mp hp).2, hpref q (Finset.mem_filter.mp hq).2]
+
+theorem causalPrefixScale_translate {n C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (refScale refW : ℝ) (t : E) (X : Workspace n C E) (i : Fin n) :
+    causalPrefixScale W refScale refW (translateWS t X) i =
+      causalPrefixScale W refScale refW X i := by
+  unfold causalPrefixScale translateWS
+  congr 1; congr 1; congr 1
+  apply Finset.sum_congr rfl; intro p _
+  apply Finset.sum_congr rfl; intro q _
+  rw [headDist_translate]
+
+theorem causalPrefixScale_rotate {n C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (refScale refW : ℝ) (R : E ≃ₗᵢ[ℝ] E) (X : Workspace n C E) (i : Fin n) :
+    causalPrefixScale W refScale refW (rotateWS R X) i =
+      causalPrefixScale W refScale refW X i := by
+  unfold causalPrefixScale rotateWS
+  congr 1; congr 1; congr 1
+  apply Finset.sum_congr rfl; intro p _
+  apply Finset.sum_congr rfl; intro q _
+  rw [headDist_rotate]
+
+theorem causalPrefixScale_scale {n C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (refScale refW : ℝ) {lam : ℝ} (hlam : 0 < lam) (X : Workspace n C E) (i : Fin n) :
+    causalPrefixScale W (lam * refScale) refW (scaleWS lam X) i =
+      lam * causalPrefixScale W refScale refW X i := by
+  unfold causalPrefixScale scaleWS
+  have hsum :
+      ∑ p ∈ causalPrefixSet i, ∑ q ∈ causalPrefixSet i,
+          headDist W (scalePoint lam (X p)) (scalePoint lam (X q)) ^ 2 =
+        lam ^ 2 *
+          ∑ p ∈ causalPrefixSet i, ∑ q ∈ causalPrefixSet i, headDist W (X p) (X q) ^ 2 := by
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro p _
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro q _
+    rw [headDist_scale W hlam, mul_pow]
+  rw [hsum]
+  have hfactor :
+      ((i.val + 1 : ℝ) ^ 2)⁻¹ *
+          (lam ^ 2 * ∑ p ∈ causalPrefixSet i, ∑ q ∈ causalPrefixSet i, headDist W (X p) (X q) ^ 2) +
+          refW * (lam * refScale) ^ 2 =
+        lam ^ 2 *
+          (((i.val + 1 : ℝ) ^ 2)⁻¹ *
+            (∑ p ∈ causalPrefixSet i, ∑ q ∈ causalPrefixSet i, headDist W (X p) (X q) ^ 2) +
+            refW * refScale ^ 2) := by
+    ring
+  rw [hfactor, Real.sqrt_mul (sq_nonneg lam), Real.sqrt_sq hlam.le]
+
+end CausalNoImaginaryPoints
+
+/-! ## Part 7: Paired Bipolar Syntactic Role Attention (v0.2, §§7, 14, 20–23) -/
+
+section BipolarRoleAttention
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-- Emergent intrinsic directional frame derived purely from existing vocabulary/context
+points `emb`: `W_axis (mean_v(emb_v) - globalCentroid(emb))` (zero hidden preferred basis!). -/
+noncomputable def emergentFrameAxis {V C C_h : ℕ} (W_axis : Fin C_h → Fin C → ℝ)
+    (emb : Workspace V C E) : ChannelPoint C_h E :=
+  channelMix W_axis (fun c => ((V : ℝ)⁻¹ • ∑ v : Fin V, emb v c) - workspaceCentroid emb)
+
+theorem emergentFrameAxis_translate {V C C_h : ℕ} (hV : 0 < V) (hC : 0 < C)
+    (W_axis : Fin C_h → Fin C → ℝ) (t : E) (emb : Workspace V C E) :
+    emergentFrameAxis W_axis (translateWS t emb) = emergentFrameAxis W_axis emb := by
+  unfold emergentFrameAxis
+  congr 1
+  ext c
+  have hposV : (V : ℝ) ≠ 0 := by positivity
+  have hmean : (V : ℝ)⁻¹ • ∑ v : Fin V, translateWS t emb v c =
+      ((V : ℝ)⁻¹ • ∑ v : Fin V, emb v c) + t := by
+    simp only [translateWS, translatePoint, Finset.sum_add_distrib, Finset.sum_const,
+      Finset.card_univ, Fintype.card_fin, smul_add]
+    congr 1
+    rw [← Nat.cast_smul_eq_nsmul ℝ V t, smul_smul, inv_mul_cancel₀ hposV, one_smul]
+  rw [hmean, workspaceCentroid_translate hV hC]
+  abel
+
+theorem emergentFrameAxis_rotate {V C C_h : ℕ} (W_axis : Fin C_h → Fin C → ℝ)
+    (R : E ≃ₗᵢ[ℝ] E) (emb : Workspace V C E) :
+    emergentFrameAxis W_axis (rotateWS R emb) = rotatePoint R (emergentFrameAxis W_axis emb) := by
+  unfold emergentFrameAxis
+  have harg :
+      (fun c => ((V : ℝ)⁻¹ • ∑ v : Fin V, rotateWS R emb v c) - workspaceCentroid (rotateWS R emb)) =
+        rotatePoint R (fun c => ((V : ℝ)⁻¹ • ∑ v : Fin V, emb v c) - workspaceCentroid emb) := by
+    ext c
+    simp only [rotateWS, rotatePoint, workspaceCentroid_rotate, map_sub, map_smul, map_sum]
+  rw [harg, channelMix_rotate]
+
+theorem emergentFrameAxis_scale {V C C_h : ℕ} (W_axis : Fin C_h → Fin C → ℝ)
+    (lam : ℝ) (emb : Workspace V C E) :
+    emergentFrameAxis W_axis (scaleWS lam emb) = scalePoint lam (emergentFrameAxis W_axis emb) := by
+  unfold emergentFrameAxis
+  have harg :
+      (fun c => ((V : ℝ)⁻¹ • ∑ v : Fin V, scaleWS lam emb v c) - workspaceCentroid (scaleWS lam emb)) =
+        scalePoint lam (fun c => ((V : ℝ)⁻¹ • ∑ v : Fin V, emb v c) - workspaceCentroid emb) := by
+    ext c
+    simp only [scaleWS, scalePoint, workspaceCentroid_scale]
+    rw [← Finset.smul_sum, smul_comm ((V : ℝ)⁻¹) lam, smul_sub]
+  rw [harg, channelMix_scale]
+
+/-- Bipolar role-shifted head distance `d(W_proj Y, W_proj X + r)` (v0.2 directional syntax). -/
+noncomputable def bipolarHeadDist {C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (r : ChannelPoint C_h E) (X Y : ChannelPoint C E) : ℝ :=
+  channelDist (channelMix W Y) (fun ch => channelMix W X ch + r ch)
+
+/-- **Exact Bipolar Attention Reversibility (§7 + §20.2):**
+Forward syntactic attention `d(W Y, W X + r)` equals twin-pole opposite attention
+`d(W X, W Y - r)` identically! -/
+theorem bipolarHeadDist_reversal {C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (r : ChannelPoint C_h E) (X Y : ChannelPoint C E) :
+    bipolarHeadDist W r X Y = bipolarHeadDist W (fun ch => -r ch) Y X := by
+  unfold bipolarHeadDist channelDist
+  congr 1
+  apply Finset.sum_congr rfl
+  intro ch _
+  have h : channelMix W Y ch - (channelMix W X ch + r ch) =
+      -(channelMix W X ch - (channelMix W Y ch + -r ch)) := by abel
+  rw [h, norm_neg]
+
+theorem bipolarHeadDist_translate {C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (r : ChannelPoint C_h E) (t : E) (X Y : ChannelPoint C E) :
+    bipolarHeadDist W r (translatePoint t X) (translatePoint t Y) = bipolarHeadDist W r X Y := by
+  unfold bipolarHeadDist channelDist
+  congr 1
+  apply Finset.sum_congr rfl
+  intro ch _
+  have hsub :
+      channelMix W (translatePoint t Y) ch - (channelMix W (translatePoint t X) ch + r ch) =
+        channelMix W Y ch - (channelMix W X ch + r ch) := by
+    have hdiff : channelMix W (translatePoint t Y) ch - channelMix W (translatePoint t X) ch =
+        channelMix W Y ch - channelMix W X ch := by
+      simp only [channelMix, translatePoint, ← Finset.sum_sub_distrib, ← smul_sub,
+        add_sub_add_right_eq_sub]
+    calc
+      channelMix W (translatePoint t Y) ch - (channelMix W (translatePoint t X) ch + r ch)
+          = (channelMix W (translatePoint t Y) ch - channelMix W (translatePoint t X) ch) - r ch := by
+            abel
+      _ = (channelMix W Y ch - channelMix W X ch) - r ch := by rw [hdiff]
+      _ = channelMix W Y ch - (channelMix W X ch + r ch) := by abel
+  rw [hsub]
+
+theorem bipolarHeadDist_rotate {C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (r : ChannelPoint C_h E) (R : E ≃ₗᵢ[ℝ] E) (X Y : ChannelPoint C E) :
+    bipolarHeadDist W (rotatePoint R r) (rotatePoint R X) (rotatePoint R Y) =
+      bipolarHeadDist W r X Y := by
+  unfold bipolarHeadDist
+  rw [channelMix_rotate, channelMix_rotate]
+  have harg : (fun ch => rotatePoint R (channelMix W X) ch + rotatePoint R r ch) =
+      rotatePoint R (fun ch => channelMix W X ch + r ch) := by
+    ext ch; simp [rotatePoint]
+  rw [harg, channelDist_rotate]
+
+theorem bipolarHeadDist_scale {C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (r : ChannelPoint C_h E) {lam : ℝ} (hlam : 0 < lam) (X Y : ChannelPoint C E) :
+    bipolarHeadDist W (scalePoint lam r) (scalePoint lam X) (scalePoint lam Y) =
+      lam * bipolarHeadDist W r X Y := by
+  unfold bipolarHeadDist
+  rw [channelMix_scale, channelMix_scale]
+  have harg : (fun ch => scalePoint lam (channelMix W X) ch + scalePoint lam r ch) =
+      scalePoint lam (fun ch => channelMix W X ch + r ch) := by
+    ext ch; simp [scalePoint, smul_add]
+  rw [harg, channelDist_scale hlam]
+
+/-- Triangle inequality for bipolar shifted distance via any intermediate point `Z`. -/
+theorem bipolarHeadDist_triangle {C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
+    (r : ChannelPoint C_h E) (X Y Z : ChannelPoint C E) :
+    bipolarHeadDist W r X Y ≤ headDist W Y Z + bipolarHeadDist W r X Z :=
+  channelDist_triangle (channelMix W Y) (channelMix W Z) (fun ch => channelMix W X ch + r ch)
+
+end BipolarRoleAttention
+
+/-! ## Part 8: Dynamic Equivariant Readout & Squared-Distance Readout (v0.2, §§15.1, 22–24) -/
+
+section DynamicAndSquaredReadout
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-- Dynamic scalar-weighted equivariant readout (v0.2, §§15.1, 24):
+`pred = ∑_j w_j X_j + ∑_k α_k W_k (X_i - μ)` where `∑_j w_j = 1` and `w_j, α_k` are
+`Sim(E)`-invariant scalars computed from the Observer's gap profile `s_i`. -/
+noncomputable def dynamicEquivariantReadout {n C K : ℕ}
+    (w : Fin n → ℝ) (alpha : Fin K → ℝ)
+    (W_bank : Fin K → Fin C → Fin C → ℝ)
+    (mu : E) (X : Workspace n C E) (i : Fin n) : ChannelPoint C E :=
+  fun c =>
+    (∑ j : Fin n, w j • X j c) +
+      ∑ k : Fin K, alpha k • channelMix (W_bank k) (fun c' => X i c' - mu) c
+
+theorem dynamicEquivariantReadout_translate {n C K : ℕ}
+    (w : Fin n → ℝ) (hw : ∑ j : Fin n, w j = 1) (alpha : Fin K → ℝ)
+    (W_bank : Fin K → Fin C → Fin C → ℝ)
+    (mu t : E) (X : Workspace n C E) (i : Fin n) :
+    dynamicEquivariantReadout w alpha W_bank (mu + t) (translateWS t X) i =
+      translatePoint t (dynamicEquivariantReadout w alpha W_bank mu X i) := by
+  ext c
+  simp only [dynamicEquivariantReadout, translateWS, translatePoint]
+  have h1 : ∑ j : Fin n, w j • (X j c + t) = (∑ j : Fin n, w j • X j c) + t := by
+    simp only [smul_add, Finset.sum_add_distrib, ← Finset.sum_smul, hw, one_smul]
+  have h2 : ∀ c', (X i c' + t) - (mu + t) = X i c' - mu := fun c' => by abel
+  simp_rw [h2]
+  rw [h1]
+  abel
+
+theorem dynamicEquivariantReadout_rotate {n C K : ℕ}
+    (w : Fin n → ℝ) (alpha : Fin K → ℝ)
+    (W_bank : Fin K → Fin C → Fin C → ℝ)
+    (mu : E) (R : E ≃ₗᵢ[ℝ] E) (X : Workspace n C E) (i : Fin n) :
+    dynamicEquivariantReadout w alpha W_bank (R mu) (rotateWS R X) i =
+      rotatePoint R (dynamicEquivariantReadout w alpha W_bank mu X i) := by
+  ext c
+  simp only [dynamicEquivariantReadout, rotateWS, rotatePoint, map_add, map_sum, map_smul]
+  congr 1
+  apply Finset.sum_congr rfl; intro k _
+  have hsub : (fun c' => R (X i c') - R mu) = rotatePoint R (fun c' => X i c' - mu) := by
+    ext c'; simp [rotatePoint]
+  rw [hsub, channelMix_rotate]
+  rfl
+
+theorem dynamicEquivariantReadout_scale {n C K : ℕ}
+    (w : Fin n → ℝ) (alpha : Fin K → ℝ)
+    (W_bank : Fin K → Fin C → Fin C → ℝ)
+    (mu : E) (lam : ℝ) (X : Workspace n C E) (i : Fin n) :
+    dynamicEquivariantReadout w alpha W_bank (lam • mu) (scaleWS lam X) i =
+      scalePoint lam (dynamicEquivariantReadout w alpha W_bank mu X i) := by
+  ext c
+  simp only [dynamicEquivariantReadout, scaleWS, scalePoint, smul_add]
+  have h1 : ∑ j : Fin n, w j • lam • X j c = lam • ∑ j : Fin n, w j • X j c := by
+    rw [Finset.smul_sum]
+    apply Finset.sum_congr rfl; intro j _
+    rw [smul_comm]
+  have h2 :
+      ∑ k : Fin K, alpha k • channelMix (W_bank k) (fun c' => lam • X i c' - lam • mu) c =
+        lam • ∑ k : Fin K, alpha k • channelMix (W_bank k) (fun c' => X i c' - mu) c := by
+    rw [Finset.smul_sum]
+    apply Finset.sum_congr rfl; intro k _
+    have hsub : (fun c' => lam • X i c' - lam • mu) = scalePoint lam (fun c' => X i c' - mu) := by
+      ext c'; simp [scalePoint, smul_sub]
+    rw [hsub, channelMix_scale]
+    change alpha k • lam • _ = _
+    rw [smul_comm]
+  rw [h1, h2]
+
+/-- Squared Euclidean metric readout logit `-gamma * d(h, E_v)^2 / D_vocab(E)^2`. -/
+noncomputable def squaredMetricReadoutLogit {V C : ℕ} (gamma : ℝ)
+    (emb : Workspace V C E) (h : ChannelPoint C E) (v : Fin V) : ℝ :=
+  -gamma * channelDist h (emb v) ^ 2 /
+    (∑ u : Fin V, ∑ w : Fin V, channelDist (emb u) (emb w) ^ 2)
+
+omit [InnerProductSpace ℝ E] in
+theorem squaredMetricReadout_translate {V C : ℕ} (gamma : ℝ) (t : E)
+    (emb : Workspace V C E) (h : ChannelPoint C E) (v : Fin V) :
+    squaredMetricReadoutLogit gamma (translateWS t emb) (translatePoint t h) v =
+      squaredMetricReadoutLogit gamma emb h v := by
+  unfold squaredMetricReadoutLogit translateWS
+  simp only [channelDist_translate]
+
+theorem squaredMetricReadout_rotate {V C : ℕ} (gamma : ℝ) (R : E ≃ₗᵢ[ℝ] E)
+    (emb : Workspace V C E) (h : ChannelPoint C E) (v : Fin V) :
+    squaredMetricReadoutLogit gamma (rotateWS R emb) (rotatePoint R h) v =
+      squaredMetricReadoutLogit gamma emb h v := by
+  unfold squaredMetricReadoutLogit rotateWS
+  simp only [channelDist_rotate]
+
+theorem squaredMetricReadout_scale {V C : ℕ} (gamma : ℝ) {lam : ℝ} (hlam : 0 < lam)
+    (emb : Workspace V C E) (h : ChannelPoint C E) (v : Fin V) :
+    squaredMetricReadoutLogit gamma (scaleWS lam emb) (scalePoint lam h) v =
+      squaredMetricReadoutLogit gamma emb h v := by
+  unfold squaredMetricReadoutLogit scaleWS
+  rw [channelDist_scale hlam, mul_pow]
+  have hsum :
+      ∑ u : Fin V, ∑ w : Fin V, channelDist (scalePoint lam (emb u)) (scalePoint lam (emb w)) ^ 2 =
+        lam ^ 2 * ∑ u : Fin V, ∑ w : Fin V, channelDist (emb u) (emb w) ^ 2 := by
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro u _
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro w _
+    rw [channelDist_scale hlam, mul_pow]
+  rw [hsum]
+  have hnum : -gamma * (lam ^ 2 * channelDist h (emb v) ^ 2) =
+      lam ^ 2 * (-gamma * channelDist h (emb v) ^ 2) := by ring
+  rw [hnum, mul_div_mul_left _ _ (pow_pos hlam 2).ne']
+
+omit [InnerProductSpace ℝ E] in
+/-- Squared-distance readout preserves the exact nearest-point ordering in Euclidean space. -/
+theorem squaredMetricReadout_preserves_nearest {V C : ℕ} {gamma : ℝ} (hgamma : 0 < gamma)
+    (emb : Workspace V C E) (h : ChannelPoint C E)
+    (hdenom : 0 < ∑ u : Fin V, ∑ w : Fin V, channelDist (emb u) (emb w) ^ 2)
+    (u v : Fin V) :
+    squaredMetricReadoutLogit gamma emb h u < squaredMetricReadoutLogit gamma emb h v ↔
+      channelDist h (emb v) < channelDist h (emb u) := by
+  unfold squaredMetricReadoutLogit
+  rw [div_lt_div_iff_of_pos_right hdenom]
+  have hneg : -gamma * channelDist h (emb u) ^ 2 < -gamma * channelDist h (emb v) ^ 2 ↔
+      channelDist h (emb v) ^ 2 < channelDist h (emb u) ^ 2 := by
+    constructor <;> intro hlt <;> nlinarith
+  rw [hneg]
+  constructor
+  · intro hsq
+    exact lt_of_pow_lt_pow_left₀ 2 (channelDist_nonneg _ _) hsq
+  · intro hlt
+    exact pow_lt_pow_left₀ hlt (channelDist_nonneg _ _) (by norm_num)
+
+end DynamicAndSquaredReadout
+
+/-! ## Part 9: Constructive Observer Workspace — Witness Spawning & Non-Coincidence (§§10, 13.5, 17) -/
+
+section ConstructiveObserver
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-- Workspace mean point `μ_ws c = (1 / n) ∑_j X j c`. -/
+noncomputable def meanWorkspacePoint {n C : ℕ} (X : Workspace n C E) : ChannelPoint C E :=
+  fun c => (n : ℝ)⁻¹ • ∑ j : Fin n, X j c
+
+lemma meanWorkspacePoint_translate {n C : ℕ} (hn : 0 < n) (t : E) (X : Workspace n C E) :
+    meanWorkspacePoint (translateWS t X) = translatePoint t (meanWorkspacePoint X) := by
+  ext c
+  unfold meanWorkspacePoint translateWS translatePoint
+  have hpos : (n : ℝ) ≠ 0 := by positivity
+  simp only [Finset.sum_add_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin,
+    smul_add]
+  congr 1
+  rw [← Nat.cast_smul_eq_nsmul ℝ n t, smul_smul, inv_mul_cancel₀ hpos, one_smul]
+
+lemma meanWorkspacePoint_rotate {n C : ℕ} (R : E ≃ₗᵢ[ℝ] E) (X : Workspace n C E) :
+    meanWorkspacePoint (rotateWS R X) = rotatePoint R (meanWorkspacePoint X) := by
+  ext c
+  unfold meanWorkspacePoint rotateWS rotatePoint
+  simp only [map_smul, map_sum]
+
+lemma meanWorkspacePoint_scale {n C : ℕ} (lam : ℝ) (X : Workspace n C E) :
+    meanWorkspacePoint (scaleWS lam X) = scalePoint lam (meanWorkspacePoint X) := by
+  ext c
+  unfold meanWorkspacePoint scaleWS scalePoint
+  rw [← Finset.smul_sum, smul_comm]
+
+/-- Dimensionless normalized distance of entity `j` from the workspace mean point. -/
+noncomputable def witnessCentroidNormDist {n C : ℕ} (X : Workspace n C E) (j : Fin n) : ℝ :=
+  channelDist (X j) (meanWorkspacePoint X) /
+    Real.sqrt ((n : ℝ)⁻¹ * ∑ k : Fin n, channelDist (X k) (meanWorkspacePoint X) ^ 2)
+
+lemma witnessCentroidNormDist_translate {n C : ℕ} (hn : 0 < n)
+    (t : E) (X : Workspace n C E) (j : Fin n) :
+    witnessCentroidNormDist (translateWS t X) j = witnessCentroidNormDist X j := by
+  unfold witnessCentroidNormDist
+  rw [meanWorkspacePoint_translate hn]
+  simp only [translateWS, channelDist_translate]
+
+lemma witnessCentroidNormDist_rotate {n C : ℕ} (R : E ≃ₗᵢ[ℝ] E)
+    (X : Workspace n C E) (j : Fin n) :
+    witnessCentroidNormDist (rotateWS R X) j = witnessCentroidNormDist X j := by
+  unfold witnessCentroidNormDist
+  rw [meanWorkspacePoint_rotate]
+  simp only [rotateWS, channelDist_rotate]
+
+lemma witnessCentroidNormDist_scale {n C : ℕ} {lam : ℝ} (hlam : 0 < lam)
+    (X : Workspace n C E) (j : Fin n) :
+    witnessCentroidNormDist (scaleWS lam X) j = witnessCentroidNormDist X j := by
+  unfold witnessCentroidNormDist
+  rw [meanWorkspacePoint_scale]
+  simp only [scaleWS, channelDist_scale hlam, mul_pow]
+  have hsum :
+      (n : ℝ)⁻¹ * ∑ k : Fin n, lam ^ 2 * channelDist (X k) (meanWorkspacePoint X) ^ 2 =
+        lam ^ 2 * ((n : ℝ)⁻¹ * ∑ k : Fin n, channelDist (X k) (meanWorkspacePoint X) ^ 2) := by
+    rw [← Finset.mul_sum]; ring
+  rw [hsum, Real.sqrt_mul (sq_nonneg lam), Real.sqrt_sq hlam.le,
+    mul_div_mul_left _ _ hlam.ne']
+
+lemma softmax_sum_one {n : ℕ} (hn : 0 < n) (s : Fin n → ℝ) :
+    ∑ j : Fin n, softmax s j = 1 := by
+  unfold softmax
+  rw [← Finset.sum_div]
+  have hpos : 0 < ∑ k : Fin n, Real.exp (s k) := by
+    have hne : (Finset.univ : Finset (Fin n)).Nonempty := by
+      exact ⟨⟨0, hn⟩, Finset.mem_univ _⟩
+    exact Finset.sum_pos (fun k _ => Real.exp_pos _) hne
+  exact div_self hpos.ne'
+
+/-- Constructive witness spawning (`ObserverWorkspace._spawn_witness`, §§10, 13.5). -/
+noncomputable def spawnWitness {n C : ℕ} (beta : ℝ) (X : Workspace n C E) : ChannelPoint C E :=
+  fun c => ∑ j : Fin n, softmax (fun k => beta * witnessCentroidNormDist X k) j • X j c
+
+theorem spawnWitness_translate {n C : ℕ} (hn : 0 < n) (beta : ℝ)
+    (t : E) (X : Workspace n C E) :
+    spawnWitness beta (translateWS t X) = translatePoint t (spawnWitness beta X) := by
+  ext c
+  simp only [spawnWitness, translateWS, translatePoint, witnessCentroidNormDist_translate hn,
+    smul_add, Finset.sum_add_distrib, ← Finset.sum_smul, softmax_sum_one hn, one_smul]
+
+theorem spawnWitness_rotate {n C : ℕ} (beta : ℝ) (R : E ≃ₗᵢ[ℝ] E) (X : Workspace n C E) :
+    spawnWitness beta (rotateWS R X) = rotatePoint R (spawnWitness beta X) := by
+  ext c
+  simp only [spawnWitness, rotateWS, rotatePoint, witnessCentroidNormDist_rotate,
+    map_sum, map_smul]
+
+theorem spawnWitness_scale {n C : ℕ} (beta : ℝ) {lam : ℝ} (hlam : 0 < lam)
+    (X : Workspace n C E) :
+    spawnWitness beta (scaleWS lam X) = scalePoint lam (spawnWitness beta X) := by
+  ext c
+  simp only [spawnWitness, scaleWS, scalePoint, witnessCentroidNormDist_scale hlam]
+  rw [Finset.smul_sum]
+  apply Finset.sum_congr rfl; intro j _
+  rw [smul_comm]
+
+/-- One analytic Non-Coincidence repulsion step (§17):
+`X'_i = X_i + eta * ∑_j c_ij(X) • (X_i - X_j)` where `c_ij` is `Sim(E)`-invariant. -/
+noncomputable def nonCoincidenceStep {n C : ℕ} (eta : ℝ)
+    (coeff : Workspace n C E → Fin n → Fin n → ℝ) (X : Workspace n C E) : Workspace n C E :=
+  fun i c => X i c + eta • ∑ j : Fin n, coeff X i j • (X i c - X j c)
+
+theorem nonCoincidenceStep_translate {n C : ℕ} (eta : ℝ)
+    (coeff : Workspace n C E → Fin n → Fin n → ℝ)
+    (hTr : ∀ t X i j, coeff (translateWS t X) i j = coeff X i j)
+    (t : E) (X : Workspace n C E) :
+    nonCoincidenceStep eta coeff (translateWS t X) =
+      translateWS t (nonCoincidenceStep eta coeff X) := by
+  ext i c
+  simp only [nonCoincidenceStep, translateWS, translatePoint, hTr, add_sub_add_right_eq_sub]
+  abel
+
+theorem nonCoincidenceStep_rotate {n C : ℕ} (eta : ℝ)
+    (coeff : Workspace n C E → Fin n → Fin n → ℝ)
+    (hRot : ∀ (R : E ≃ₗᵢ[ℝ] E) X i j, coeff (rotateWS R X) i j = coeff X i j)
+    (R : E ≃ₗᵢ[ℝ] E) (X : Workspace n C E) :
+    nonCoincidenceStep eta coeff (rotateWS R X) =
+      rotateWS R (nonCoincidenceStep eta coeff X) := by
+  ext i c
+  simp only [nonCoincidenceStep, rotateWS, rotatePoint, hRot, map_add, map_smul, map_sum, map_sub]
+
+theorem nonCoincidenceStep_scale {n C : ℕ} (eta : ℝ)
+    (coeff : Workspace n C E → Fin n → Fin n → ℝ)
+    (hSc : ∀ {lam : ℝ}, 0 < lam → ∀ X i j, coeff (scaleWS lam X) i j = coeff X i j)
+    {lam : ℝ} (hlam : 0 < lam) (X : Workspace n C E) :
+    nonCoincidenceStep eta coeff (scaleWS lam X) =
+      scaleWS lam (nonCoincidenceStep eta coeff X) := by
+  ext i c
+  simp only [nonCoincidenceStep, scaleWS, scalePoint, hSc hlam, smul_add]
+  congr 1
+  have hsum :
+      ∑ j : Fin n, coeff X i j • (lam • X i c - lam • X j c) =
+        lam • ∑ j : Fin n, coeff X i j • (X i c - X j c) := by
+    rw [Finset.smul_sum]
+    apply Finset.sum_congr rfl; intro j _
+    rw [← smul_sub, smul_comm]
+  rw [hsum, smul_comm]
+
+end ConstructiveObserver
+
+/-!
+==============================================================================
+PART 10: Emergent §§20-21 Orthonormal Spatial Reference Frame & Coordinates
+==============================================================================
+
+From the existing anonymous vocabulary points `X : Workspace V C E`, the Observer
+constructs a purely relational orthonormal spatial reference frame `Q(X)` using
+zero-sum contrasts and Modified Gram-Schmidt (§§20-21 — perpendicular *spatial*
+axes, never pre-determined task concepts). Relative to `(μ_vocab, σ_coord, Q)`:
+  - Measuring any point's relational coordinates `⟨x - μ, q_m⟩ / σ` is strictly
+    `Sim(E)`-invariant (`relationalCoord_translate/rotate/scale`).
+  - Reconstructing a predicted point `μ + δ + ∑_m a_m • (σ • q_m)` is strictly
+    `Sim(E)`-equivariant (`spatialFrameReadout_translate/rotate/scale`).
+-/
+
+section EmergentSpatialFrame
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-- Mean spatial point of token `v` across its `C` channels. -/
+noncomputable def tokenChannelMean {V C : ℕ} (X : Workspace V C E) (v : Fin V) : E :=
+  (C : ℝ)⁻¹ • ∑ c : Fin C, X v c
+
+lemma tokenChannelMean_translate {V C : ℕ} (hC : 0 < C) (t : E)
+    (X : Workspace V C E) (v : Fin V) :
+    tokenChannelMean (translateWS t X) v = tokenChannelMean X v + t := by
+  unfold tokenChannelMean
+  simp only [translateWS, translatePoint, Finset.sum_add_distrib, Finset.sum_const,
+    Finset.card_univ, Fintype.card_fin, smul_add]
+  have hCne : (C : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hC.ne'
+  rw [← Nat.cast_smul_eq_nsmul ℝ, smul_smul, inv_mul_cancel₀ hCne, one_smul]
+
+lemma tokenChannelMean_rotate {V C : ℕ} (R : E ≃ₗᵢ[ℝ] E)
+    (X : Workspace V C E) (v : Fin V) :
+    tokenChannelMean (rotateWS R X) v = R (tokenChannelMean X v) := by
+  unfold tokenChannelMean
+  simp only [rotateWS, rotatePoint, map_smul, map_sum]
+
+lemma tokenChannelMean_scale {V C : ℕ} (lam : ℝ)
+    (X : Workspace V C E) (v : Fin V) :
+    tokenChannelMean (scaleWS lam X) v = lam • tokenChannelMean X v := by
+  unfold tokenChannelMean
+  simp only [scaleWS, scalePoint]
+  rw [← Finset.smul_sum, smul_comm]
+
+/-- Zero-sum relational contrast vector across existing vocabulary points (`∑ v, w v = 0`). -/
+noncomputable def zeroSumContrast {V C : ℕ} (w : Fin V → ℝ) (X : Workspace V C E) : E :=
+  ∑ v : Fin V, w v • tokenChannelMean X v
+
+theorem zeroSumContrast_translate {V C : ℕ} (hC : 0 < C) (w : Fin V → ℝ)
+    (hw : ∑ v : Fin V, w v = 0) (t : E) (X : Workspace V C E) :
+    zeroSumContrast w (translateWS t X) = zeroSumContrast w X := by
+  unfold zeroSumContrast
+  simp only [tokenChannelMean_translate hC, smul_add, Finset.sum_add_distrib,
+    ← Finset.sum_smul, hw, zero_smul, add_zero]
+
+theorem zeroSumContrast_rotate {V C : ℕ} (w : Fin V → ℝ) (R : E ≃ₗᵢ[ℝ] E)
+    (X : Workspace V C E) :
+    zeroSumContrast w (rotateWS R X) = R (zeroSumContrast w X) := by
+  unfold zeroSumContrast
+  simp only [tokenChannelMean_rotate, map_sum, map_smul]
+
+theorem zeroSumContrast_scale {V C : ℕ} (w : Fin V → ℝ) (lam : ℝ) (X : Workspace V C E) :
+    zeroSumContrast w (scaleWS lam X) = lam • zeroSumContrast w X := by
+  unfold zeroSumContrast
+  simp only [tokenChannelMean_scale]
+  rw [Finset.smul_sum]
+  apply Finset.sum_congr rfl; intro v _
+  rw [smul_comm]
+
+/-- One Modified Gram-Schmidt orthogonalization residual step `u - ∑_j ⟪u, q_j⟫ • q_j`. -/
+noncomputable def gramSchmidtResidual {k : ℕ} (u : E) (q : Fin k → E) : E :=
+  u - ∑ j : Fin k, ⟪u, q j⟫ • q j
+
+theorem gramSchmidtResidual_rotate {k : ℕ} (R : E ≃ₗᵢ[ℝ] E) (u : E) (q : Fin k → E) :
+    gramSchmidtResidual (R u) (fun j => R (q j)) = R (gramSchmidtResidual u q) := by
+  unfold gramSchmidtResidual
+  simp only [R.inner_map_map, map_sub, map_sum, map_smul]
+
+theorem gramSchmidtResidual_scale {k : ℕ} (lam : ℝ) (u : E) (q : Fin k → E) :
+    gramSchmidtResidual (lam • u) q = lam • gramSchmidtResidual u q := by
+  unfold gramSchmidtResidual
+  simp only [real_inner_smul_left, smul_sub]
+  congr 1
+  rw [Finset.smul_sum]
+  apply Finset.sum_congr rfl; intro j _
+  rw [smul_smul]
+
+/-- Unit-vector normalization `v / ‖v‖` (zero-safe via `0⁻¹ = 0` in Lean). -/
+noncomputable def normalizeVec (v : E) : E :=
+  ‖v‖⁻¹ • v
+
+theorem normalizeVec_rotate (R : E ≃ₗᵢ[ℝ] E) (v : E) :
+    normalizeVec (R v) = R (normalizeVec v) := by
+  unfold normalizeVec
+  simp only [R.norm_map, map_smul]
+
+theorem normalizeVec_scale {lam : ℝ} (hlam : 0 < lam) (v : E) :
+    normalizeVec (lam • v) = normalizeVec v := by
+  unfold normalizeVec
+  rw [norm_smul, Real.norm_of_nonneg hlam.le, mul_inv, smul_smul]
+  congr 1
+  field_simp [hlam.ne']
+
+/-- Exact §20-§21 relational coordinate of point `x` along unit spatial frame axis `q`
+relative to vocabulary centroid `μ` and coordinate ruler `σ`. -/
+noncomputable def relationalCoord (x μ q : E) (σ : ℝ) : ℝ :=
+  ⟪x - μ, q⟫ / σ
+
+theorem relationalCoord_translate (x μ q t : E) (σ : ℝ) :
+    relationalCoord (x + t) (μ + t) q σ = relationalCoord x μ q σ := by
+  unfold relationalCoord
+  rw [add_sub_add_right_eq_sub]
+
+theorem relationalCoord_rotate (R : E ≃ₗᵢ[ℝ] E) (x μ q : E) (σ : ℝ) :
+    relationalCoord (R x) (R μ) (R q) σ = relationalCoord x μ q σ := by
+  unfold relationalCoord
+  rw [← map_sub, R.inner_map_map]
+
+theorem relationalCoord_scale {lam : ℝ} (hlam : 0 < lam) (x μ q : E) (σ : ℝ) :
+    relationalCoord (lam • x) (lam • μ) q (lam * σ) = relationalCoord x μ q σ := by
+  unfold relationalCoord
+  rw [← smul_sub, real_inner_smul_left, mul_div_mul_left _ _ hlam.ne']
+
+/-- Full-rank §21 spatial-frame readout:
+`μ_c + δ_c + ∑_m a_{c,m} • (σ • q_m)` where `μ` is translation-equivariant,
+`δ` is a Sim(E)-equivariant displacement, `σ` scales linearly, `q_m` rotates
+with `R` and is scale-invariant, and `a_{c,m}` are Sim(E)-invariant scalars. -/
+noncomputable def spatialFrameReadout {C M : ℕ}
+    (μ δ : ChannelPoint C E) (a : Fin C → Fin M → ℝ) (σ : ℝ) (q : Fin M → E) :
+    ChannelPoint C E :=
+  fun c => μ c + δ c + ∑ m : Fin M, a c m • (σ • q m)
+
+theorem spatialFrameReadout_translate {C M : ℕ} (t : E)
+    (μ δ : ChannelPoint C E) (a : Fin C → Fin M → ℝ) (σ : ℝ) (q : Fin M → E) :
+    spatialFrameReadout (translatePoint t μ) δ a σ q =
+      translatePoint t (spatialFrameReadout μ δ a σ q) := by
+  ext c
+  simp only [spatialFrameReadout, translatePoint]
+  abel
+
+theorem spatialFrameReadout_rotate {C M : ℕ} (R : E ≃ₗᵢ[ℝ] E)
+    (μ δ : ChannelPoint C E) (a : Fin C → Fin M → ℝ) (σ : ℝ) (q : Fin M → E) :
+    spatialFrameReadout (rotatePoint R μ) (rotatePoint R δ) a σ (fun m => R (q m)) =
+      rotatePoint R (spatialFrameReadout μ δ a σ q) := by
+  ext c
+  simp only [spatialFrameReadout, rotatePoint, map_add, map_sum, map_smul]
+
+theorem spatialFrameReadout_scale {C M : ℕ} (lam : ℝ)
+    (μ δ : ChannelPoint C E) (a : Fin C → Fin M → ℝ) (σ : ℝ) (q : Fin M → E) :
+    spatialFrameReadout (scalePoint lam μ) (scalePoint lam δ) a (lam * σ) q =
+      scalePoint lam (spatialFrameReadout μ δ a σ q) := by
+  ext c
+  simp only [spatialFrameReadout, scalePoint, smul_add]
+  congr 1
+  rw [Finset.smul_sum]
+  apply Finset.sum_congr rfl; intro m _
+  rw [mul_smul, smul_comm (a c m) lam]
+
+end EmergentSpatialFrame
+
 end AxiomaticAI

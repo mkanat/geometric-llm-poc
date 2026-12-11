@@ -8,6 +8,7 @@ Lean 4 proofs in `lean/AxiomaticAI.lean`.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -43,7 +44,10 @@ def safe_div(num: Tensor, den: Tensor, min_den: float = 1e-30) -> Tensor:
 def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
     """Compute exact pairwise squared Frobenius distances for `(..., n, C, N)` points."""
     work_dtype = work_float_dtype(u.dtype)
-    u_flat = u.flatten(-2)
+    # Subtract strictly causal position-0 anchor to eliminate floating-point cancellation
+    # under large translations while preserving ||(u_i - u_0) - (u_j - u_0)||^2 = ||u_i - u_j||^2.
+    u_centered = u - u[..., :1, :, :]
+    u_flat = u_centered.flatten(-2)
     # Run the heavy O(n^2 * C * N) Gram GEMM in native dtype (e.g. AVX-512 BF16),
     # then accumulate ||u_i||^2 + ||u_j||^2 - 2<u_i, u_j> in fp32/fp64 for stability.
     gram = torch.matmul(u_flat, u_flat.transpose(-1, -2)).to(work_dtype)
@@ -53,6 +57,83 @@ def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
     num_pts = u.shape[-3]
     eye = torch.eye(num_pts, device=u.device, dtype=torch.bool)
     return d2.masked_fill(eye, 0.0)
+
+
+def channel_cross_dist_sq(q: Tensor, k: Tensor) -> Tensor:
+    """Compute exact squared Frobenius distances `||k_j - q_i||_F^2` for `(..., n, C, N)`.
+
+    Used for paired bipolar role-shifted attention where `q_i = U_i + r` and `k_j = U_j`
+    (`bipolarHeadDist` in `lean/AxiomaticAI.lean`).
+    """
+    work_dtype = work_float_dtype(q.dtype)
+    # Subtract strictly causal position-0 key anchor so global translations cancel before squaring.
+    anchor = k[..., :1, :, :]
+    q_flat = (q - anchor).flatten(-2)
+    k_flat = (k - anchor).flatten(-2)
+    gram = torch.matmul(q_flat, k_flat.transpose(-1, -2)).to(work_dtype)
+    q_w = q_flat.to(work_dtype)
+    k_w = k_flat.to(work_dtype)
+    q_sq = (q_w * q_w).sum(dim=-1, keepdim=True)
+    k_sq = (k_w * k_w).sum(dim=-1).unsqueeze(-2)
+    return (q_sq + k_sq - 2.0 * gram).clamp_min(0.0)
+
+
+@dataclass(frozen=True, slots=True)
+class EmergentSpatialFrame:
+    """Emergent secs. 20-21 orthonormal spatial reference frame from existing vocabulary points.
+
+    Constructed purely from existing points `emb` (zero external coordinates and zero
+    pre-determined task-concept orthogonality; only the spatial frame axes are orthogonal).
+    Matches Part 10 (`zeroSumContrast`, `gramSchmidtResidual`, `normalizeVec`) in
+    `lean/AxiomaticAI.lean`.
+    """
+
+    q_axes: Tensor
+    coord_scale: Tensor
+    vocab_centroid: Tensor
+    vocab_scale: Tensor
+
+
+def zero_sum_contrast_matrix(num_axes: int, num_points: int, *, seed: int = 777) -> Tensor:
+    """Build deterministic `(num_axes, num_points)` zero-sum, unit-norm contrast weights."""
+    if num_points <= num_axes:
+        msg = (
+            f"Need num_points ({num_points}) > num_axes ({num_axes}) to span an "
+            + "emergent spatial reference frame."
+        )
+        raise ValueError(msg)
+    gen = torch.Generator().manual_seed(seed)
+    weights = torch.randn((num_axes, num_points), generator=gen)
+    centered = weights - weights.mean(dim=-1, keepdim=True)
+    norms = safe_sqrt((centered * centered).sum(dim=-1, keepdim=True))
+    return safe_div(centered, norms)
+
+
+def build_emergent_spatial_frame(emb: Tensor, contrast_weights: Tensor) -> EmergentSpatialFrame:
+    """Construct exact Sim(N)-equivariant orthonormal spatial frame `(Q, sigma, mu, D)` from `emb`."""
+    _, num_ch, dim = emb.shape
+    mu_vocab = emb.mean(dim=0)
+    e_mean = emb.mean(dim=1)
+    # Center before applying zero-sum contrasts so large translations cancel in any dtype.
+    e_centered = e_mean - e_mean.mean(dim=0, keepdim=True)
+    u = torch.matmul(contrast_weights.to(e_centered.dtype), e_centered)
+    q_axes = gram_schmidt_orthogonalize(u)
+    v_scale = vocab_rms_scale(emb)
+    coord_scale = v_scale / math.sqrt(2.0 * float(num_ch * dim))
+    return EmergentSpatialFrame(
+        q_axes=q_axes,
+        coord_scale=coord_scale,
+        vocab_centroid=mu_vocab,
+        vocab_scale=v_scale,
+    )
+
+
+def frame_role_axes(frame: EmergentSpatialFrame, num_channels: int) -> Tensor:
+    """Tile the orthonormal spatial frame into `(num_channels, N)` scale-equivariant role axes."""
+    dim = frame.q_axes.shape[0]
+    reps = (num_channels + dim - 1) // dim
+    scaled = frame.q_axes * (frame.vocab_scale.to(frame.q_axes.dtype) / math.sqrt(float(num_channels)))
+    return scaled.repeat(reps, 1)[:num_channels]
 
 
 def channel_pairwise_dist(u: Tensor) -> Tensor:

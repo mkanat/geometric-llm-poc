@@ -38,6 +38,8 @@ def load_lm_checkpoint(
                 scalar_mult=int(str(cfg_dict["scalar_mult"])),
                 dropout=float(str(cfg_dict["dropout"])),
                 time_ruler_mode="linear" if cfg_dict["time_ruler_mode"] == "linear" else "log",
+                use_bipolar_roles=bool(cfg_dict.get("use_bipolar_roles", False)),
+                use_spatial_frame=bool(cfg_dict.get("use_spatial_frame", False)),
             )
         )
     else:

@@ -6,18 +6,22 @@ import pytest
 import torch
 
 from aro.geometry import (
+    build_emergent_spatial_frame,
     build_equivariant_point_channels,
+    channel_cross_dist_sq,
     channel_pairwise_dist,
     check_triangle_inequality_defect,
     effective_angle_deg,
+    frame_role_axes,
     gram_schmidt_orthogonalize,
     pairwise_rms_scale,
     random_orthogonal,
     safe_div,
     safe_sqrt,
     time_ruler_matrix,
+    zero_sum_contrast_matrix,
 )
-from aro.layers import AROLayer, AROLayerConfig
+from aro.layers import AROLayer, AROLayerConfig, MetricGapAttention
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.aro_relational import (
     AROBipolarKG,
@@ -160,9 +164,84 @@ def test_geometric_constructor_sim_equivariance_and_grads() -> None:
         assert float((pred_t - expected).abs().max().item()) < 1e-10
 
 
+def test_emergent_frame_and_cross_dist() -> None:
+    seed_all(123)
+    with pytest.raises(ValueError, match="emergent spatial reference frame"):
+        _ = zero_sum_contrast_matrix(num_axes=7, num_points=7)
+
+    emb = torch.randn(32, 8, 7, dtype=torch.float64)
+    contrasts = zero_sum_contrast_matrix(7, 32).double()
+    frame = build_emergent_spatial_frame(emb, contrasts)
+    assert float((frame.q_axes @ frame.q_axes.T - torch.eye(7, dtype=torch.float64)).abs().max().item()) < 1e-12
+
+    rot = random_orthogonal(7, include_reflection=True, dtype=torch.float64)
+    shift = torch.randn(1, 1, 7, dtype=torch.float64) * 50.0
+    frame_t = build_emergent_spatial_frame((emb * 13.5) @ rot.T + shift, contrasts)
+    assert float((frame_t.q_axes - frame.q_axes @ rot.T).abs().max().item()) < 1e-11
+    assert math.isclose(
+        float(frame_t.coord_scale.item()), float(frame.coord_scale.item()) * 13.5, rel_tol=1e-11
+    )
+    roles_t = frame_role_axes(frame_t, 8)
+    roles_expected = (frame_role_axes(frame, 8) * 13.5) @ rot.T
+    assert float((roles_t - roles_expected).abs().max().item()) < 1e-11
+
+    q = torch.randn(2, 4, 3, 5, dtype=torch.float64)
+    k = torch.randn(2, 4, 3, 5, dtype=torch.float64)
+    d2_cross = channel_cross_dist_sq(q, k)
+    d2_ref = ((k.unsqueeze(-4) - q.unsqueeze(-3)) ** 2).sum(dim=(-2, -1))
+    assert float((d2_cross - d2_ref).abs().max().item()) < 1e-12
+
+
+def test_bipolar_role_reversibility_and_equivariance() -> None:
+    seed_all(124)
+    with pytest.raises(ValueError, match="even n_heads"):
+        _ = MetricGapAttention(AROLayerConfig(num_channels=8, n_heads=3, use_bipolar_roles=True))
+
+    emb = torch.randn(24, 8, 7, dtype=torch.float64)
+    contrasts = zero_sum_contrast_matrix(7, 24).double()
+    frame = build_emergent_spatial_frame(emb, contrasts)
+    layer = AROLayer(
+        AROLayerConfig(
+            num_channels=8,
+            n_heads=4,
+            scalar_dim=16,
+            use_bipolar_roles=True,
+            use_time_ruler=False,
+            causal=False,
+        )
+    ).double()
+    x = emb[:6].unsqueeze(0)
+    s = torch.randn(1, 6, 16, dtype=torch.float64)
+    with pytest.raises(ValueError, match="frame_axes"):
+        _ = layer.forward(x, s, frame_axes=None)
+    y, s_out, diag = layer.forward_with_diagnostics(x, s, frame_axes=frame_role_axes(frame, 8))
+    assert s_out is not None
+    # Exact Lean theorem `bipolarHeadDist_reversal`: d_sem[2k, i, j] == d_sem[2k+1, j, i]
+    for pair_idx in range(2):
+        assert (
+            float((diag.d_sem[(0, 2 * pair_idx)] - diag.d_sem[(0, 2 * pair_idx + 1)].T).abs().max().item())
+            < 1e-12
+        )
+
+    # Exact Sim(7) equivariance with paired bipolar roles
+    rot = random_orthogonal(7, include_reflection=True, dtype=torch.float64)
+    shift = torch.randn(1, 1, 7, dtype=torch.float64) * 50.0
+    frame_t = build_emergent_spatial_frame((emb * 13.5) @ rot.T + shift, contrasts)
+    y_t, s_t = layer.forward(
+        (x * 13.5) @ rot.T + shift.unsqueeze(1), s, frame_axes=frame_role_axes(frame_t, 8)
+    )
+    assert s_t is not None
+    assert float((y_t - ((y * 13.5) @ rot.T + shift.unsqueeze(1))).abs().max().item()) < 1e-10
+    assert float((s_t - s_out).abs().max().item()) < 1e-10
+
+
 def test_aro_lm_end_to_end_sim_invariance_arbitrary_n() -> None:
     seed_all(21)
-    for spatial_dim in (6, 14):
+    for spatial_dim, use_roles, use_frame, s_dim in (
+        (6, True, True, 16),
+        (10, True, False, 16),
+        (14, False, True, 0),
+    ):
         cfg = AROLMConfig(
             vocab_size=24,
             max_seq_len=16,
@@ -170,19 +249,23 @@ def test_aro_lm_end_to_end_sim_invariance_arbitrary_n() -> None:
             spatial_dim=spatial_dim,
             n_layers=2,
             n_heads=4,
-            scalar_dim=16,
+            scalar_dim=s_dim,
             dropout=0.0,
+            use_bipolar_roles=use_roles,
+            use_spatial_frame=use_frame,
         )
         lm = AROLanguageModel(cfg).double()
         ids = torch.randint(0, 24, (2, 8))
-        base_logits = lm.forward(ids)
+        ws_base = lm.forward_with_workspace(ids)
 
         rot = random_orthogonal(spatial_dim, dtype=torch.float64)
         shift = torch.randn(1, 1, spatial_dim, dtype=torch.float64) * 100.0
         lam = 25.0
         emb_t = (lm.token_emb * lam) @ rot.T + shift
-        trans_logits = lm.forward(ids, emb_override=emb_t)
-        assert float((base_logits - trans_logits).abs().max().item()) < 1e-10
+        ws_t = lm.forward_with_workspace(ids, emb_override=emb_t)
+        assert float((ws_base.logits - ws_t.logits).abs().max().item()) < 1e-10
+        expected_pts = (ws_base.predicted_points * lam) @ rot.T + shift.unsqueeze(1)
+        assert float((ws_t.predicted_points - expected_pts).abs().max().item()) < 1e-10
 
 
 def test_bipolar_kg_exact_reversal() -> None:

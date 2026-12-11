@@ -17,9 +17,9 @@ from aro.geometry import (
 from aro.layers import AROLayer, AROLayerConfig
 from aro.nn_utils import TypedLinear
 from aro.observer import (
+    BipolarAxisBank,
     ObserverConfig,
     ObserverWorkspace,
-    OrthogonalFrameBank,
     non_coincidence_energy,
 )
 
@@ -127,13 +127,17 @@ class AROGeometricConstructor(nn.Module):
 
 @final
 class AROBipolarKG(nn.Module):
-    """Anonymous entities and perpendicular bipolar relation axes in R^N (secs. 7, 17, 20-21)."""
+    """Anonymous entities and free bipolar relation axes in R^N (secs. 7, 17, 20-21).
+
+    Relation axes are unconstrained (zero pre-determined orthogonality): exact
+    bipolar reversibility (`bipolar_reversal_exact`) holds for arbitrary angles.
+    """
 
     num_entities: int
     num_relations: int
     spatial_dim: int
     entities: nn.Parameter
-    frame: OrthogonalFrameBank
+    axes_bank: BipolarAxisBank
     log_gamma: nn.Parameter
 
     def __init__(
@@ -142,17 +146,13 @@ class AROBipolarKG(nn.Module):
         num_relations: int,
         spatial_dim: int = 16,
     ) -> None:
-        """Initialize anonymous entities and orthogonal bipolar relation axes."""
+        """Initialize anonymous entities and unconstrained bipolar relation axes."""
         super().__init__()
         self.num_entities = num_entities
         self.num_relations = num_relations
         self.spatial_dim = spatial_dim
         self.entities = nn.Parameter(torch.randn(num_entities, spatial_dim) * 0.5)
-        self.frame = OrthogonalFrameBank(
-            num_axes=num_relations,
-            spatial_dim=spatial_dim,
-            learn_lengths=True,
-        )
+        self.axes_bank = BipolarAxisBank(num_axes=num_relations, spatial_dim=spatial_dim)
         self.log_gamma = nn.Parameter(torch.tensor(2.0))
 
     def query_logits(
@@ -165,7 +165,7 @@ class AROBipolarKG(nn.Module):
     ) -> Tensor:
         """Compute scale-normalized negative Euclidean distance logits over all entities."""
         a = self.entities[src_ids]
-        axes = self.frame.axes()
+        axes = self.axes_bank.axes()
         v = axes[rel_ids]
         target = a - v if reverse else a + v
         if hop2_rel_ids is not None:
@@ -185,29 +185,29 @@ class AROBipolarKG(nn.Module):
 
 @final
 class AROSoupForestsModel(nn.Module):
-    """Multi-factor independent concept classifier enforcing sec. 20.1 perpendicularity."""
+    """Multi-factor bipolar concept reasoner with FREE learned angles (sec. 20.1).
+
+    Does NOT force orthogonality: independent concepts (soup vs. forests) learn ~90 deg
+    from the data while correlated concepts (soup vs. stew) freely learn their true tilt.
+    """
 
     spatial_dim: int
     num_factors: int
     neutral_midpoint: nn.Parameter
-    frame: OrthogonalFrameBank
+    axes_bank: BipolarAxisBank
 
     def __init__(self, spatial_dim: int, num_factors: int) -> None:
-        """Initialize neutral midpoint and `num_factors` perpendicular bipolar axes in R^N."""
+        """Initialize neutral midpoint and `num_factors` unconstrained bipolar axes in R^N."""
         super().__init__()
         self.spatial_dim = spatial_dim
         self.num_factors = num_factors
         self.neutral_midpoint = nn.Parameter(torch.zeros(spatial_dim))
-        self.frame = OrthogonalFrameBank(
-            num_axes=num_factors,
-            spatial_dim=spatial_dim,
-            learn_lengths=True,
-        )
+        self.axes_bank = BipolarAxisBank(num_axes=num_factors, spatial_dim=spatial_dim)
 
     @override
     def forward(self, x: Tensor) -> Tensor:
-        """Return signed pole scores `(B, K)` along each perpendicular bipolar axis."""
-        axes = self.frame.axes()
+        """Return signed pole scores `(B, K)` along each learned bipolar axis."""
+        axes = self.axes_bank.axes()
         shifted = x - self.neutral_midpoint.unsqueeze(0)
         return 4.0 * torch.matmul(shifted, axes.transpose(-1, -2))
 

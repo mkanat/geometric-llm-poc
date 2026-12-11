@@ -340,6 +340,8 @@ def build_matched_lm_pair(
         scalar_mult=4,
         dropout=0.05,
         time_ruler_mode="log",
+        use_bipolar_roles=True,
+        use_spatial_frame=True,
     )
     gpt_cfg = GPTConfig(
         vocab_size=vocab_size,

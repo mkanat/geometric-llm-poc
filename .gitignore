@@ -1,7 +1,7 @@
 .venv/
-data/
-checkpoints/
-results/
+/data/
+/checkpoints/
+/results/
 __pycache__/
 *.pyc
 *.pt

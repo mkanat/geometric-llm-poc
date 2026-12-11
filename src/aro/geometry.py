@@ -59,23 +59,25 @@ def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
     return d2.masked_fill(eye, 0.0)
 
 
-def channel_cross_dist_sq(q: Tensor, k: Tensor) -> Tensor:
-    """Compute exact squared Frobenius distances `||k_j - q_i||_F^2` for `(..., n, C, N)`.
+def bipolar_pair_dist_sq(d2_unshifted: Tensor, u: Tensor, r_pos: Tensor) -> Tensor:
+    """Compute paired opposite-pole squared distances `[d2(+r), d2(-r)]` from one pairwise Gram.
 
-    Used for paired bipolar role-shifted attention where `q_i = U_i + r` and `k_j = U_j`
-    (`bipolarHeadDist` in `lean/AxiomaticAI.lean`).
+    Implements the exact Lean Part 11 identities (`bipolarHeadDistSq_expansion` and
+    `bipolarHeadDistSq_neg_expansion`):
+      `||u_j - (u_i +/- r)||_F^2 = ||u_j - u_i||_F^2 + ||r||_F^2 +/- 2(<u_i, r> - <u_j, r>)`
+    guaranteeing exact twin reversal `d2(-r)[i, j] = d2(+r)[j, i]` with zero extra O(L^2) GEMMs.
     """
-    work_dtype = work_float_dtype(q.dtype)
-    # Subtract strictly causal position-0 key anchor so global translations cancel before squaring.
-    anchor = k[..., :1, :, :]
-    q_flat = (q - anchor).flatten(-2)
-    k_flat = (k - anchor).flatten(-2)
-    gram = torch.matmul(q_flat, k_flat.transpose(-1, -2)).to(work_dtype)
-    q_w = q_flat.to(work_dtype)
-    k_w = k_flat.to(work_dtype)
-    q_sq = (q_w * q_w).sum(dim=-1, keepdim=True)
-    k_sq = (k_w * k_w).sum(dim=-1).unsqueeze(-2)
-    return (q_sq + k_sq - 2.0 * gram).clamp_min(0.0)
+    work_dtype = d2_unshifted.dtype
+    u_w = u.to(work_dtype)
+    r_w = r_pos.to(work_dtype)
+    r_sq = (r_w * r_w).sum(dim=(-2, -1)).unsqueeze(-1)
+    proj = (u_w * r_w).sum(dim=(-2, -1))
+    shift_term = 2.0 * (proj.unsqueeze(-1) - proj.unsqueeze(-2))
+    base = d2_unshifted + r_sq
+    d2_pos = (base + shift_term).clamp_min(0.0)
+    d2_neg = (base - shift_term).clamp_min(0.0)
+    *lead, n_pairs, seq_len, _ = d2_unshifted.shape
+    return torch.stack([d2_pos, d2_neg], dim=-3).reshape(*lead, 2 * n_pairs, seq_len, seq_len)
 
 
 @dataclass(frozen=True, slots=True)

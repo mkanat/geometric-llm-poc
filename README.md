@@ -2,17 +2,17 @@
 
 A prototype neural architecture in **arbitrary $N$ dimensions** ($\mathbb{R}^N$, $N \ge 1$) derived directly from the relational axioms of *Space From Reason Alone* (`../axioms/scalene_space/space_from_any_triangle.md`, §§1–24).
 
-Rather than handing a neural network a warped, basis-privileged representation space and hoping gradient descent approximates logic, ARO enforces the paper's geometric and relational axioms **by construction**—100% formally verified in **Lean 4** (`lean/AxiomaticAI.lean`, Parts 1–10, zero `sorry`s) and empirically evaluated head-to-head against parameter-matched Standard Transformers and GPT baselines on a CPU-only AMD Ryzen 9 9950X (Python 3.15, PyTorch 2.15 CPU, AVX-512 BF16 + `torch.compile`).
+Rather than handing a neural network a warped, basis-privileged representation space and hoping gradient descent approximates logic, ARO enforces the paper's geometric and relational axioms **by construction**—100% formally verified in **Lean 4** (`lean/AxiomaticAI.lean`, Parts 1–11, zero `sorry`s) and empirically evaluated head-to-head against parameter-matched Standard Transformers and GPT baselines on a CPU-only AMD Ryzen 9 9950X (Python 3.15, PyTorch 2.15 CPU, AVX-512 BF16 + `torch.compile`).
 
 ---
 
-## Core Architectural Principles (v0.2)
+## Core Architectural Principles (v0.3)
 
 Every geometric layer operates on anonymous multi-channel point clouds $X \in \mathbb{R}^{n \times C \times N}$ in arbitrary dimension $N$, preserving exact equivariance under the full **Euclidean similarity group** $\text{Sim}(N) = \mathbb{R}^N \rtimes (\mathbb{R}_{>0} \times O(N))$:
 
-1. **Symmetric & Paired-Bipolar Metric-Gap Attention (`src/aro/layers.py`, §§3–9, 13–14, 18–20):**
-   - Shared metric subspace projections per pair of heads: symmetric heads obey $D_{ij} = D_{ji}$, while **paired bipolar role heads** $(2k, 2k+1)$ measure opposite-pole distances $d(U_j, U_i + r_k)$ and $d(U_j, U_i - r_k)$ satisfying exact twin reversal $d_{2k}(i, j) = d_{2k+1}(j, i)$ by construction (`bipolarHeadDist_reversal`) and halving metric Gram compute.
-   - Fast per-head quadratic radial gap kernel $-\beta_1 \hat{d} - \beta_2 \hat{d}^2$, strictly causal prefix RMS pairwise distance normalization (§10 No Imaginary Points + §22 Flatness), and an orthogonal 1D straight time ruler product metric ($\sqrt{D_{\text{sem}}^2 + (\gamma \bar{D} \log(1 + |i-j|))^2}$).
+1. **Unified Paired-Bipolar Metric-Gap Attention (`src/aro/layers.py`, §§3–9, 13–14, 18–20):**
+   - Both the spatial vector stream AND the $\text{Sim}(N)$-invariant scalar stream use shared per-pair metric subspaces with opposite bipolar role poles $(+r_k, -r_k)$, computed via a single $O(L^2)$ Gram matrix using the exact Lean Part 11 identity $\|U_j - (U_i \pm r_k)\|_F^2 = \|U_j - U_i\|_F^2 + \|r_k\|_F^2 \pm 2(\langle U_i, r_k\rangle - \langle U_j, r_k\rangle)$ (`bipolarHeadDistSq_expansion`), guaranteeing exact twin reversal across the **entire fused vector + time + scalar metric** (`fusedBipolarMetric_reversal`).
+   - Fast per-head quadratic radial gap kernel $-\beta_1 \hat{d} - \beta_2 \hat{d}^2$ with single-`sqrt` evaluation, strictly causal prefix RMS pairwise distance normalization (§10 No Imaginary Points + §22 Flatness), and an orthogonal 1D straight time ruler product metric ($\sqrt{D_{\text{sem}}^2 + (\gamma \bar{D} \log(1 + |i-j|))^2}$).
 2. **Flat & Round Vector-Neuron Geometric Blocks (`src/aro/layers.py`, §§22–23):**
    - **Zero LayerNorm on geometry** (no fixed-radius hypersphere curvature) and **zero coordinate-wise MLP activations** (no privileged $L_1/L_4$ basis axes).
    - Exact $O(N)$-equivariant and positive-1-homogeneous cosine-gated Vector-Neuron updates (`vnGateBounded`), coupled with a strictly $\text{Sim}(N)$-invariant scalar stream.
@@ -29,7 +29,7 @@ Every geometric layer operates on anonymous multi-channel point clouds $X \in \m
 
 ## Formal Verification (Lean 4)
 
-Every mathematical component implemented in PyTorch is formally verified with **0 errors, 0 warnings, and 0 `sorry`s** in [`lean/AxiomaticAI.lean`](lean/AxiomaticAI.lean) (Lean `v4.36.0` + Mathlib, Parts 1–10, ~1,835 lines):
+Every mathematical component implemented in PyTorch is formally verified with **0 errors, 0 warnings, and 0 `sorry`s** in [`lean/AxiomaticAI.lean`](lean/AxiomaticAI.lean) (Lean `v4.36.0` + Mathlib, Parts 1–11, ~1,980 lines):
 
 - **Parts 1–4:** Metric-Gap Attention symmetry, triangle inequality, space-time product metric triangle inequality, pure gap-dependence of softmax, exact $\text{Sim}(E)$-equivariance of arbitrary-depth `aroStack`, exact **§23 Roundness Bisector Unbiasedness** (`aroStack_bisector_unbiased`), **§22 Flatness Distance-Ratio Scale Invariance**, exact bipolar reversibility (`bipolar_reversal_exact`), transitivity, directed-cycle impossibility, perpendicular vs. tilted axis interference, and betweenness energy soundness.
 - **Part 5:** Bounded norm ratio, `vnGateBounded`, and dual-stream geometric invariants (`geomRelNorm`, `geomAdjCos`) under $\text{Sim}(E)$.
@@ -37,6 +37,7 @@ Every mathematical component implemented in PyTorch is formally verified with **
 - **Part 7:** Emergent frame axis and paired bipolar role attention (`bipolarHeadDist_reversal`, exact $\text{Sim}(E)$ invariance, and triangle inequality).
 - **Parts 8–9:** Dynamic equivariant readout, squared metric readout (`squaredMetricReadout_preserves_nearest`), constructive witness spawning (`spawnWitness`), and Non-Coincidence repulsion (`nonCoincidenceStep`).
 - **Part 10:** Emergent §§20–21 orthonormal spatial reference frame (`zeroSumContrast`, `gramSchmidtResidual`, `normalizeVec`), exact $\text{Sim}(E)$-invariant relational coordinates (`relationalCoord`), and full-rank `spatialFrameReadout` equivariance.
+- **Part 11:** Single-GEMM bipolar squared-distance expansion (`bipolarHeadDistSq_expansion`, `bipolarHeadDistSq_neg_expansion`) and unified fused vector + time + scalar twin reversal (`fusedBipolarMetric_reversal`, plus `translate`/`rotate`/`scale` invariance).
 
 ---
 
@@ -56,25 +57,40 @@ Saved in [`results/benchmark_results.json`](results/benchmark_results.json) and 
 | **5b. Soup vs. Stew (§20.1)** — Correlated `35.0°` tilted concepts (no forced orth) | $\mathbb{R}^{16}$ | Acc **99.1%** (discovered **`34.9°`** vs. `35.0°` ground truth) | N/A |
 | **6. Entity Binding (§17 Non-Coincidence)** — 6-pair binding under confusion | $\mathbb{R}^{8}$ | Val **82.0%** (`nc_E = 0.0000`) | RoPE Transformer Val **29.3%** |
 
-### Track 2: Real Natural-Language Modeling on TinyStories (ARO-LM v0.2 vs. Matched GPT)
+### Track 2: Real Natural-Language Modeling on TinyStories (ARO-LM v0.3 vs. Matched GPT)
 
-Trained on **6.14M tokens** (`1,500` steps, `batch_size=32`, `seq_len=128`, 4,096 BPE vocab from 80 MB TinyStories train / 4 MB val) using AVX-512 BF16 + `torch.compile`. Results saved in [`results/aro_lm_summary.json`](results/aro_lm_summary.json), [`results/gpt_lm_summary.json`](results/gpt_lm_summary.json), and [`results/track2_lm_curves.svg`](results/track2_lm_curves.svg):
+Trained on **6.14M tokens** (`1,500` steps, `batch_size=32`, `seq_len=128`, 4,096 BPE vocab from 80 MB TinyStories train / 4 MB val) using AVX-512 BF16 + `torch.compile`. Results saved in [`results/aro_lm_summary.json`](results/aro_lm_summary.json), [`results/gpt_lm_summary.json`](results/gpt_lm_summary.json), [`results/track2b_reasoning.json`](results/track2b_reasoning.json), and [`results/track2_lm_curves.svg`](results/track2_lm_curves.svg):
 
-| Metric | ARO-LM v0.1 | **ARO-LM v0.2** ($\mathbb{R}^8 \times 24$ ch) | Matched GPT Baseline (RoPE + SwiGLU) |
-| --- | --- | --- | --- |
-| Parameters | `5,796,445` | **`5,872,765`** (`-54.6K` vs. GPT) | `5,927,316` |
-| Throughput (`torch.compile` + BF16, 16 cores) | `~10,900 tok/s` (`612s`) | **`~13,600 tok/s` (`498s`)** | `~33,700 tok/s` (`192s`) |
-| Step 250 Val Loss / Perplexity | `3.877` / `48.27` | **`3.533` / `34.24`** | `3.610` / `36.97` |
-| Step 750 Val Loss / Perplexity | `3.091` / `21.99` | **`2.713` / `15.07`** | `2.815` / `16.70` |
-| Step 1250 Val Loss / Perplexity | `2.832` / `16.98` | **`2.440` / `11.47`** | `2.517` / `12.39` |
-| **Final Step 1500 Val Loss / Perplexity** | `2.772` / `16.00` | **`2.381` / `10.81`** | `2.455` / `11.65` |
-| End-to-End $\text{Sim}(8)$ Invariance ($50\times$ scale + `+100` shift + $O(8)$) | `7.25e-05` | **`8.39e-05`** (float32; `< 1e-10` float64) | Not invariant |
+| Metric | ARO-LM v0.1 | ARO-LM v0.2 | **ARO-LM v0.3** ($\mathbb{R}^8 \times 24$ ch) | Matched GPT (RoPE + SwiGLU) |
+| --- | --- | --- | --- | --- |
+| Parameters | `5,796,445` | `5,872,765` | **`5,717,479`** (`-210K` vs. GPT) | `5,927,316` |
+| Throughput (`torch.compile` + BF16, 16 cores) | `10.9K tok/s` (`612s`) | `13.6K tok/s` (`498s`) | **`13.9K tok/s` (`487s`, `15.7K` peak)** | `33.7K tok/s` (`192s`) |
+| Step 250 Val Loss / Perplexity | `3.877` / `48.27` | `3.533` / `34.24` | **`3.532` / `34.19`** | `3.610` / `36.97` |
+| Step 1250 Val Loss / Perplexity | `2.832` / `16.98` | `2.440` / `11.47` | **`2.448` / `11.57`** | `2.517` / `12.39` |
+| **Final Step 1500 Val Loss / Perplexity** | `2.772` / `16.00` | `2.381` / `10.81` | **`2.391` / `10.93`** | `2.455` / `11.65` |
+| End-to-End $\text{Sim}(8)$ Invariance ($50\times$ scale + `+100` shift + $O(8)$) | `7.25e-05` | `8.39e-05` | **`3.81e-05`** (fp32; `< 1e-10` fp64) | Not invariant |
+
+### Track 2B: Natural-Language Reasoning & Length Extrapolation (`src/aro/train/eval_lm_reasoning.py`)
+
+Evaluating the trained `L = 128` checkpoints head-to-head beyond in-distribution validation perplexity:
+
+| Evaluation | **ARO-LM v0.3 (`5.72M`)** | Matched GPT (`5.93M`) |
+| --- | --- | --- |
+| **Length Extrapolation `L = 128`** (Full / Tail PPL) | **`9.97`** / **`9.80`** | `10.56` / `10.67` |
+| **Length Extrapolation `L = 256` (`2×`)** (Full / Tail PPL) | **`9.90`** / **`9.06`** | `13.57` / `18.65` |
+| **Length Extrapolation `L = 384` (`3×`)** (Full / Tail PPL) | **`11.02`** / **`10.77`** | `18.64` / `30.56` |
+| **Length Extrapolation `L = 512` (`4×`)** (Full / Tail PPL) | **`10.20`** / **`11.13`** (**`3.55×` better**) | `20.67` / `39.54` |
+| **Zero-Shot Contradiction** (24 pairs) | `66.7%` (`+2.45` margin) | **`75.0%`** (`+3.28`) |
+| **Zero-Shot 2-Hop Transitivity** (32 pairs) | `50.0%` (`+0.01`) | `50.0%` (`+0.03`) |
+| **Zero-Shot 4-Entity Binding** (32 pairs) | `53.1%` (`-0.09`) | `53.1%` (`+0.12`) |
+| **Zero-Shot Asymmetric Role Comprehension** (24 pairs) | **`66.7%`** (`+1.44`, **+29.2 pts**) | `37.5%` (`+0.43`) |
+| **Overall 112-Pair Minimal-Pair Accuracy** | **`58.0%`** (`65/112`) | `53.6%` (`60/112`) |
+| **NL Reversal Curse** (6 fwd-only facts, 12-way recall) | Fwd `100.0%` / Rev **`0.0%`** | Fwd `100.0%` / Rev **`0.0%`** |
 
 **Key Findings:**
-- **ARO-LM v0.2 outperforms parameter-matched GPT at every checkpoint** from step 250 through step 1,500, reaching GPT's final step-1,500 perplexity (`11.65`) by step 1,250 (`11.47`) and finishing at **`10.81` vs. `11.65` (`-0.074 nats`)** with **54.6K fewer parameters**.
-- **Load-bearing geometric computation (not bypassed):** Ablating the trained v0.2 checkpoint confirms that zeroing the geometric vector readout `loc` degrades loss by **`+0.306 nats`**, and zeroing the paired bipolar role offsets `(+r_k, -r_k)` degrades loss by **`+1.368 nats`** (role norms grow monotonically across layers from `0.40` to `1.30`).
-- **Remaining compute tradeoff:** Training throughput improved by `+25%` over v0.1 (`10.9K → 13.6K tok/s`), remaining `~2.5×` slower than GPT's heavily fused C++ SDPA kernel on CPU.
-- **Inspectable emergent Euclidean concept space:** Semantic triangles emerge directly in $\mathbb{R}^{24 \times 8}$ with zero supervision and zero Non-Coincidence collapse (`nc_E = 0.000000`):
+- **Zero-collapse $4\times$ length extrapolation (§§18–19):** ARO's monotonic Euclidean log time-ruler stays rock solid at `L = 512` (`10.20` full / `11.13` tail ppl, virtually unchanged from `L = 128`), while RoPE GPT degrades `3.7×` on the final quarter (`10.67 → 39.54`).
+- **Higher accuracy & data efficiency with 210K fewer params:** ARO-LM v0.3 beats GPT on in-distribution perplexity (`10.93` vs. `11.65`), overall 112-pair reasoning (`58.0%` vs. `53.6%`), and asymmetric role comprehension (`66.7%` vs. `37.5%`).
+- **Honest next frontier:** Both purely autoregressive models still show `0%` zero-shot reversal on unidirectional text facts and ~50% on zero-shot 2-hop transitivity at 5.7M / 6M TinyStories tokens—motivating the next milestone (integrating the Constructive Observer Workspace and relational consistency directly into `ARO-LM`).
 
 ```text
 Concept Triangles in R^8 x 24ch (normalized by vocab RMS scale):

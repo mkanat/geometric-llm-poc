@@ -6,10 +6,11 @@ import pytest
 import torch
 
 from aro.geometry import (
+    bipolar_pair_dist_sq,
     build_emergent_spatial_frame,
     build_equivariant_point_channels,
-    channel_cross_dist_sq,
     channel_pairwise_dist,
+    channel_pairwise_dist_sq,
     check_triangle_inequality_defect,
     effective_angle_deg,
     frame_role_axes,
@@ -185,11 +186,13 @@ def test_emergent_frame_and_cross_dist() -> None:
     roles_expected = (frame_role_axes(frame, 8) * 13.5) @ rot.T
     assert float((roles_t - roles_expected).abs().max().item()) < 1e-11
 
-    q = torch.randn(2, 4, 3, 5, dtype=torch.float64)
-    k = torch.randn(2, 4, 3, 5, dtype=torch.float64)
-    d2_cross = channel_cross_dist_sq(q, k)
-    d2_ref = ((k.unsqueeze(-4) - q.unsqueeze(-3)) ** 2).sum(dim=(-2, -1))
-    assert float((d2_cross - d2_ref).abs().max().item()) < 1e-12
+    u = torch.randn(2, 2, 4, 3, 5, dtype=torch.float64)
+    r = torch.randn(1, 2, 1, 3, 5, dtype=torch.float64)
+    d2_pair = bipolar_pair_dist_sq(channel_pairwise_dist_sq(u), u, r)
+    d2_pos_ref = ((u.unsqueeze(-4) - (u + r).unsqueeze(-3)) ** 2).sum(dim=(-2, -1))
+    d2_neg_ref = ((u.unsqueeze(-4) - (u - r).unsqueeze(-3)) ** 2).sum(dim=(-2, -1))
+    assert float((d2_pair[:, 0::2] - d2_pos_ref).abs().max().item()) < 1e-12
+    assert float((d2_pair[:, 1::2] - d2_neg_ref).abs().max().item()) < 1e-12
 
 
 def test_bipolar_role_reversibility_and_equivariance() -> None:
@@ -216,10 +219,15 @@ def test_bipolar_role_reversibility_and_equivariance() -> None:
         _ = layer.forward(x, s, frame_axes=None)
     y, s_out, diag = layer.forward_with_diagnostics(x, s, frame_axes=frame_role_axes(frame, 8))
     assert s_out is not None
-    # Exact Lean theorem `bipolarHeadDist_reversal`: d_sem[2k, i, j] == d_sem[2k+1, j, i]
+    # Exact Lean Part 11 theorem `fusedBipolarMetric_reversal`:
+    # BOTH raw vector d_sem AND unified fused vector+scalar d_hat reverse identically!
     for pair_idx in range(2):
         assert (
             float((diag.d_sem[(0, 2 * pair_idx)] - diag.d_sem[(0, 2 * pair_idx + 1)].T).abs().max().item())
+            < 1e-12
+        )
+        assert (
+            float((diag.d_hat[(0, 2 * pair_idx)] - diag.d_hat[(0, 2 * pair_idx + 1)].T).abs().max().item())
             < 1e-12
         )
 

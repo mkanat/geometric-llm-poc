@@ -1834,4 +1834,152 @@ theorem spatialFrameReadout_scale {C M : ℕ} (lam : ℝ)
 
 end EmergentSpatialFrame
 
+/-!
+==============================================================================
+PART 11: Exact Single-GEMM Bipolar Expansion & Unified Fused Twin Reversal
+==============================================================================
+
+Proves the exact algebraic identities enabling v0.3's fast paired-bipolar
+vector + scalar attention without redundant O(L^2) cross-Gram matrices:
+  1. `bipolarHeadDistSq_expansion`:
+     ‖V - (U + r)‖_F^2 = ‖V - U‖_F^2 + ‖r‖_F^2 + 2⟨U, r⟩_F - 2⟨V, r⟩_F
+  2. `bipolarHeadDistSq_neg_expansion`:
+     ‖V - (U - r)‖_F^2 = ‖V - U‖_F^2 + ‖r‖_F^2 - 2⟨U, r⟩_F + 2⟨V, r⟩_F
+  3. `fusedBipolarMetric_reversal` & `Sim(E)` invariance:
+     When both vector and scalar metric streams use paired opposite-pole
+     offsets `(+r, -r)` with shared pair coupling `lam_s` and symmetric time
+     metric `d_t`, the ENTIRE fused attention metric obeys exact twin reversal
+     `d_fused(+r_v, +r_s)(i, j) = d_fused(-r_v, -r_s)(j, i)`.
+-/
+
+section UnifiedBipolarMetric
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-- Squared Frobenius channel distance `∑_c ‖a c - b c‖^2` (`channelDist a b ^ 2`). -/
+noncomputable def channelDistSq {C : ℕ} (a b : ChannelPoint C E) : ℝ :=
+  ∑ c : Fin C, ‖a c - b c‖ ^ 2
+
+/-- Squared Frobenius channel norm `∑_c ‖r c‖^2`. -/
+noncomputable def channelNormSq {C : ℕ} (r : ChannelPoint C E) : ℝ :=
+  ∑ c : Fin C, ‖r c‖ ^ 2
+
+/-- Frobenius channel inner product `∑_c ⟪u c, r c⟫`. -/
+noncomputable def channelInner {C : ℕ} (u r : ChannelPoint C E) : ℝ :=
+  ∑ c : Fin C, ⟪u c, r c⟫
+
+/-- Exact single-GEMM expansion of squared paired bipolar distance `‖V - (U + r)‖_F^2`. -/
+theorem bipolarHeadDistSq_expansion {C : ℕ} (U V r : ChannelPoint C E) :
+    channelDistSq V (fun c => U c + r c) =
+      channelDistSq V U + channelNormSq r + 2 * channelInner U r - 2 * channelInner V r := by
+  unfold channelDistSq channelNormSq channelInner
+  have hterm : ∀ c : Fin C,
+      ‖V c - (U c + r c)‖ ^ 2 =
+        ‖V c - U c‖ ^ 2 + ‖r c‖ ^ 2 + 2 * ⟪U c, r c⟫ - 2 * ⟪V c, r c⟫ := by
+    intro c
+    have hsub : V c - (U c + r c) = (V c - U c) - r c := by abel
+    rw [hsub, norm_sub_sq_real, inner_sub_left]
+    ring
+  simp_rw [hterm, Finset.sum_sub_distrib, Finset.sum_add_distrib, ← Finset.mul_sum]
+
+/-- Exact single-GEMM expansion of squared opposite-pole distance `‖V - (U - r)‖_F^2`. -/
+theorem bipolarHeadDistSq_neg_expansion {C : ℕ} (U V r : ChannelPoint C E) :
+    channelDistSq V (fun c => U c - r c) =
+      channelDistSq V U + channelNormSq r - 2 * channelInner U r + 2 * channelInner V r := by
+  have heq : (fun c => U c - r c) = (fun c => U c + (-r c)) := by
+    ext c; abel
+  rw [heq, bipolarHeadDistSq_expansion]
+  unfold channelNormSq channelInner
+  simp only [norm_neg, inner_neg_right, Finset.sum_neg_distrib]
+  ring
+
+/-- Unified fused vector + time + scalar paired-bipolar dimensionless distance. -/
+noncomputable def fusedBipolarMetric {Cv Cs : ℕ} {Es : Type*}
+    [NormedAddCommGroup Es]
+    (Ui Uj rv : ChannelPoint Cv E)
+    (Si Sj rs : ChannelPoint Cs Es)
+    (dTime dScale lamS : ℝ) : ℝ :=
+  Real.sqrt
+    ((channelDistSq Uj (fun c => Ui c + rv c) + dTime ^ 2) / dScale ^ 2 +
+      lamS ^ 2 * channelDistSq Sj (fun c => Si c + rs c))
+
+omit [InnerProductSpace ℝ E] in
+/-- Exact twin reversal of the ENTIRE fused vector + time + scalar metric:
+swapping `(i, j)` and flipping `(+rv, +rs)` to `(-rv, -rs)` yields the identical distance. -/
+theorem fusedBipolarMetric_reversal {Cv Cs : ℕ} {Es : Type*}
+    [NormedAddCommGroup Es]
+    (Ui Uj rv : ChannelPoint Cv E)
+    (Si Sj rs : ChannelPoint Cs Es)
+    (dTime dScale lamS : ℝ) :
+    fusedBipolarMetric Ui Uj rv Si Sj rs dTime dScale lamS =
+      fusedBipolarMetric Uj Ui (fun c => -rv c) Sj Si (fun c => -rs c) dTime dScale lamS := by
+  unfold fusedBipolarMetric
+  have hv : channelDistSq Uj (fun c => Ui c + rv c) =
+      channelDistSq Ui (fun c => Uj c + (-rv c)) := by
+    unfold channelDistSq
+    apply Finset.sum_congr rfl; intro c _
+    have hneg : Uj c - (Ui c + rv c) = -(Ui c - (Uj c + -rv c)) := by abel
+    rw [hneg, norm_neg]
+  have hs : channelDistSq Sj (fun c => Si c + rs c) =
+      channelDistSq Si (fun c => Sj c + (-rs c)) := by
+    unfold channelDistSq
+    apply Finset.sum_congr rfl; intro c _
+    have hneg : Sj c - (Si c + rs c) = -(Si c - (Sj c + -rs c)) := by abel
+    rw [hneg, norm_neg]
+  rw [hv, hs]
+
+omit [InnerProductSpace ℝ E] in
+theorem fusedBipolarMetric_translate {Cv Cs : ℕ} {Es : Type*}
+    [NormedAddCommGroup Es]
+    (t : E) (Ui Uj rv : ChannelPoint Cv E)
+    (Si Sj rs : ChannelPoint Cs Es)
+    (dTime dScale lamS : ℝ) :
+    fusedBipolarMetric (translatePoint t Ui) (translatePoint t Uj) rv Si Sj rs dTime dScale lamS =
+      fusedBipolarMetric Ui Uj rv Si Sj rs dTime dScale lamS := by
+  unfold fusedBipolarMetric
+  have hv : channelDistSq (translatePoint t Uj) (fun c => translatePoint t Ui c + rv c) =
+      channelDistSq Uj (fun c => Ui c + rv c) := by
+    unfold channelDistSq translatePoint
+    apply Finset.sum_congr rfl; intro c _
+    have hsub : Uj c + t - (Ui c + t + rv c) = Uj c - (Ui c + rv c) := by abel
+    rw [hsub]
+  rw [hv]
+
+theorem fusedBipolarMetric_rotate {Cv Cs : ℕ} {Es : Type*}
+    [NormedAddCommGroup Es]
+    (R : E ≃ₗᵢ[ℝ] E) (Ui Uj rv : ChannelPoint Cv E)
+    (Si Sj rs : ChannelPoint Cs Es)
+    (dTime dScale lamS : ℝ) :
+    fusedBipolarMetric (rotatePoint R Ui) (rotatePoint R Uj) (rotatePoint R rv)
+        Si Sj rs dTime dScale lamS =
+      fusedBipolarMetric Ui Uj rv Si Sj rs dTime dScale lamS := by
+  unfold fusedBipolarMetric
+  have hv : channelDistSq (rotatePoint R Uj) (fun c => rotatePoint R Ui c + rotatePoint R rv c) =
+      channelDistSq Uj (fun c => Ui c + rv c) := by
+    unfold channelDistSq rotatePoint
+    apply Finset.sum_congr rfl; intro c _
+    dsimp only
+    rw [← map_add, ← map_sub, R.norm_map]
+  rw [hv]
+
+theorem fusedBipolarMetric_scale {Cv Cs : ℕ} {Es : Type*}
+    [NormedAddCommGroup Es]
+    {lam : ℝ} (hlam : 0 < lam) (Ui Uj rv : ChannelPoint Cv E)
+    (Si Sj rs : ChannelPoint Cs Es)
+    (dTime dScale lamS : ℝ) :
+    fusedBipolarMetric (scalePoint lam Ui) (scalePoint lam Uj) (scalePoint lam rv)
+        Si Sj rs (lam * dTime) (lam * dScale) lamS =
+      fusedBipolarMetric Ui Uj rv Si Sj rs dTime dScale lamS := by
+  unfold fusedBipolarMetric
+  have hv : channelDistSq (scalePoint lam Uj) (fun c => scalePoint lam Ui c + scalePoint lam rv c) =
+      lam ^ 2 * channelDistSq Uj (fun c => Ui c + rv c) := by
+    unfold channelDistSq scalePoint
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro c _
+    dsimp only
+    rw [← smul_add, ← smul_sub, norm_smul, Real.norm_of_nonneg hlam.le, mul_pow]
+  rw [hv, mul_pow, mul_pow, ← mul_add, mul_div_mul_left _ _ (sq_pos_of_pos hlam).ne']
+
+end UnifiedBipolarMetric
+
 end AxiomaticAI

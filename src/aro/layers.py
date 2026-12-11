@@ -159,7 +159,7 @@ class AlgebraicGapKernel(nn.Module):
         return alg_gap_weights(d2_hat, beta, log2_power=self.log2_power, mask=valid_mask)
 
 
-def _apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
+def apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
     """Multiply channel matrix `(C_out, C_in)` over `x: (B, L, C_in, N)`."""
     # Design choice (Euclidean-respecting, not uniquely forced by secs. 1-24):
     # Sec. 23 Roundness forbids arbitrary N x N matrices along spatial coordinates, so we
@@ -170,6 +170,9 @@ def _apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
     batch, seq_len, c_in, dim = x.shape
     out = torch.matmul(weight.to(x.dtype), x.reshape(batch * seq_len, c_in, dim))
     return out.reshape(batch, seq_len, weight.shape[0], dim)
+
+
+_apply_channel_matrix = apply_channel_matrix
 
 
 @final

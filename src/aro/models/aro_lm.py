@@ -252,6 +252,11 @@ class AROLanguageModel(nn.Module):
         """Whether `forward()` already returns normalized log-probabilities (zero `exp`/`softmax`)."""
         return self.cfg.readout_mode == "alg_gap"
 
+    @property
+    def aro_layers(self) -> tuple[AROLayer, ...]:
+        """Typed tuple of causal `AROLayer` blocks in stack order."""
+        return tuple(self._typed_layers)
+
     def _encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor | None:
         """Compute Sim(N)-invariant initial scalar features in the Observer's emergent frame."""
         if self.init_s is None:
@@ -266,7 +271,7 @@ class AROLanguageModel(nn.Module):
         return self.init_s.forward(geometric_scalar_features(x))
 
     @staticmethod
-    def _normalized_vocab_dist_sq(pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
+    def normalized_vocab_dist_sq(pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
         """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
         work_dtype = work_float_dtype(pred_pts.dtype)
         origin = emb.mean(dim=0)
@@ -282,7 +287,7 @@ class AROLanguageModel(nn.Module):
 
     def _metric_readout(self, pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
         """Compute either legacy negative-d2 logits or exact algebraic sec. 13-gap log-probs."""
-        d2_hat = self._normalized_vocab_dist_sq(pred_pts, emb, v_scale)
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
         if self.cfg.readout_mode == "alg_gap":
             # Design choice: `p = 2^readout_log2_power` (default 32 = 5 squarings) is an
             # empirical calibration sharpness choice on sec. 13 nearest-distance gaps;
@@ -295,7 +300,7 @@ class AROLanguageModel(nn.Module):
 
     def _metric_probs(self, pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
         """Compute exact next-token probabilities `(B, L, V)` (zero `exp`/`log` in `alg_gap` mode)."""
-        d2_hat = self._normalized_vocab_dist_sq(pred_pts, emb, v_scale)
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
         if self.cfg.readout_mode == "alg_gap":
             gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
             return alg_gap_weights(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)

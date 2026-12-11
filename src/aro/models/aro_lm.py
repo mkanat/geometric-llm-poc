@@ -1,14 +1,15 @@
-"""ARO-LM v0.2: Causal Axiomatic Relational Language Model in arbitrary N dimensions.
+"""ARO-LM: Causal Axiomatic Relational Language Model in arbitrary N dimensions.
 
-Every mathematical component is formally verified in `lean/AxiomaticAI.lean` (Parts 1-10):
+Supports both the locked v0.4 dual-stream reference and the 100% pure-geometry,
+zero-Transformer, zero-transcendental `ARO-Pure` architecture (Lean 4 Parts 1-12):
   - Anonymous vocabulary points `token_emb: (V, C, N)` with zero pre-determined concept orthogonality.
   - Emergent secs. 20-21 orthonormal spatial reference frame `Q(E)` built purely from existing
     vocabulary points via zero-sum contrasts and Modified Gram-Schmidt (Part 10).
   - Strictly causal prefix scaling and centroid (sec. 10 No Imaginary Points, Part 6).
-  - Paired bipolar syntactic role attention derived from the emergent spatial frame
-    (`bipolarHeadDist_reversal`, Part 7).
-  - Full-rank relational spatial-frame readout (`spatialFrameReadout`, Part 10).
-  - Weight-tied scale-normalized squared Euclidean nearest-point readout (`squaredMetricReadout`).
+  - Paired bipolar syntactic role attention and optional 2-step constructive midpoint refinement
+    (Parts 7, 11, 12).
+  - Weight-tied scale-normalized squared Euclidean nearest-point readout with either legacy
+    softmax or pure algebraic sec. 13-gap Cauchy probabilities (`alg_gap`, zero `exp`, Part 12).
 """
 
 from __future__ import annotations
@@ -19,11 +20,16 @@ from typing import TYPE_CHECKING, Literal, final, override
 
 import torch
 from torch import nn
+from torch.nn import functional as fn
 
 from aro.geometry import (
+    alg_gap_log_probs,
+    alg_gap_weights,
+    alg_positive,
     build_emergent_spatial_frame,
     causal_or_global_centroid,
     frame_role_axes,
+    inv_alg_positive,
     safe_div,
     safe_sqrt,
     vocab_rms_scale,
@@ -58,6 +64,13 @@ class AROLMConfig:
     time_ruler_mode: Literal["linear", "log"] = "log"
     use_bipolar_roles: bool = True
     use_spatial_frame: bool = True
+    attn_kernel: Literal["exp_rbf", "algebraic"] = "exp_rbf"
+    attn_log2_power: int = 4
+    gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
+    readout_mode: Literal["softmax", "alg_gap"] = "softmax"
+    readout_log2_power: int = 5
+    midpoint_refinement: bool = False
+    midpoint_eta: float = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +78,7 @@ class LMWorkspaceOutput:
     """Full geometric workspace output for CLI inspection and diagnostics."""
 
     logits: Tensor
+    probs: Tensor
     predicted_points: Tensor
     vocab_scale: Tensor
     non_coincidence: Tensor
@@ -209,6 +223,11 @@ class AROLanguageModel(nn.Module):
             causal=True,
             residual_scale=res_scale,
             dropout=cfg.dropout,
+            attn_kernel=cfg.attn_kernel,
+            attn_log2_power=cfg.attn_log2_power,
+            gate_mode=cfg.gate_mode,
+            midpoint_refinement=cfg.midpoint_refinement,
+            midpoint_eta=cfg.midpoint_eta,
         )
         self._typed_layers = [AROLayer(layer_cfg) for _ in range(cfg.n_layers)]
         self.layers = nn.ModuleList(self._typed_layers)
@@ -218,7 +237,13 @@ class AROLanguageModel(nn.Module):
             cfg.scalar_dim,
             use_spatial_frame=cfg.use_spatial_frame,
         )
-        self.log_gamma = nn.Parameter(torch.tensor(2.8))
+        init_gamma = inv_alg_positive(16.0) if cfg.readout_mode == "alg_gap" else 2.8
+        self.log_gamma = nn.Parameter(torch.tensor(init_gamma))
+
+    @property
+    def outputs_log_probs(self) -> bool:
+        """Whether `forward()` already returns normalized log-probabilities (zero `exp`/`softmax`)."""
+        return self.cfg.readout_mode == "alg_gap"
 
     def _encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor | None:
         """Compute Sim(N)-invariant initial scalar features in the Observer's emergent frame."""
@@ -233,10 +258,10 @@ class AROLanguageModel(nn.Module):
             return self.init_s.forward(inv_coords.flatten(-2))
         return self.init_s.forward(geometric_scalar_features(x))
 
-    def _metric_readout(self, pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
-        """Compute scale-normalized negative squared Euclidean distance logits `(B, L, V)`."""
+    @staticmethod
+    def _normalized_vocab_dist_sq(pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
+        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
         work_dtype = work_float_dtype(pred_pts.dtype)
-        # Subtract vocabulary origin before expanding ||p - e||^2 so translations cancel cleanly.
         origin = emb.mean(dim=0)
         p_raw = (pred_pts - origin.to(pred_pts.dtype)).flatten(-2)
         e_raw = (emb - origin).to(p_raw.dtype).flatten(-2)
@@ -246,8 +271,25 @@ class AROLanguageModel(nn.Module):
         p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
         e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
         dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
-        gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(work_dtype)
-        return -gamma * safe_div(dist_sq, (v_scale * v_scale).to(work_dtype))
+        return safe_div(dist_sq, (v_scale * v_scale).to(work_dtype))
+
+    def _metric_readout(self, pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
+        """Compute either legacy negative-d2 logits or exact algebraic sec. 13-gap log-probs."""
+        d2_hat = self._normalized_vocab_dist_sq(pred_pts, emb, v_scale)
+        if self.cfg.readout_mode == "alg_gap":
+            gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
+            return alg_gap_log_probs(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
+        gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(d2_hat.dtype)
+        return -gamma * d2_hat
+
+    def _metric_probs(self, pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
+        """Compute exact next-token probabilities `(B, L, V)` (zero `exp`/`log` in `alg_gap` mode)."""
+        d2_hat = self._normalized_vocab_dist_sq(pred_pts, emb, v_scale)
+        if self.cfg.readout_mode == "alg_gap":
+            gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
+            return alg_gap_weights(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
+        gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(d2_hat.dtype)
+        return fn.softmax(-gamma * d2_hat, dim=-1)
 
     def forward_with_workspace(
         self,
@@ -255,7 +297,7 @@ class AROLanguageModel(nn.Module):
         *,
         emb_override: Tensor | None = None,
     ) -> LMWorkspaceOutput:
-        """Run full causal ARO-LM forward pass returning logits and workspace diagnostics."""
+        """Run full causal ARO-LM forward pass returning logits, probs, and workspace diagnostics."""
         emb = self.token_emb if emb_override is None else emb_override
         frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
@@ -271,9 +313,11 @@ class AROLanguageModel(nn.Module):
 
         pred_pts = self.readout.forward(x, s, frame)
         logits = self._metric_readout(pred_pts, emb, frame.vocab_scale)
+        probs = self._metric_probs(pred_pts, emb, frame.vocab_scale)
         nc_energy = non_coincidence_energy(pred_pts.detach(), margin=0.2)
         return LMWorkspaceOutput(
             logits=logits,
+            probs=probs,
             predicted_points=pred_pts,
             vocab_scale=frame.vocab_scale,
             non_coincidence=nc_energy,
@@ -287,7 +331,7 @@ class AROLanguageModel(nn.Module):
         *,
         emb_override: Tensor | None = None,
     ) -> Tensor:
-        """Compute next-token Euclidean metric logits `(B, L, V)` for `token_ids: (B, L)`."""
+        """Compute next-token Euclidean metric logits or algebraic log-probs `(B, L, V)`."""
         emb = self.token_emb if emb_override is None else emb_override
         frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
@@ -339,3 +383,23 @@ class AROLanguageModel(nn.Module):
             )
             out = torch.cat([out, next_tok], dim=1)
         return out
+
+
+def compute_lm_loss(
+    model_out: Tensor,
+    targets: Tensor,
+    *,
+    already_log_probs: bool,
+    reduction: Literal["mean", "none"] = "mean",
+) -> Tensor:
+    """Compute exact NLL loss without `exp`/`softmax` when `model_out` is already log-probs."""
+    if already_log_probs:
+        return fn.nll_loss(model_out, targets, reduction=reduction)
+    return fn.cross_entropy(model_out, targets, reduction=reduction)
+
+
+def to_lm_log_probs(model_out: Tensor, *, already_log_probs: bool) -> Tensor:
+    """Return normalized log-probabilities without redundant `log_softmax` when already normalized."""
+    if already_log_probs:
+        return model_out
+    return fn.log_softmax(model_out, dim=-1)

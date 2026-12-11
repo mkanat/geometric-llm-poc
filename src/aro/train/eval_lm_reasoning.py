@@ -30,7 +30,7 @@ from torch.nn import functional as fn
 
 from aro.cli import load_lm_checkpoint
 from aro.geometry import safe_div, safe_sqrt
-from aro.models.aro_lm import AROLanguageModel
+from aro.models.aro_lm import AROLanguageModel, compute_lm_loss, to_lm_log_probs
 from aro.nn_utils import backward_loss, seed_all, step_optimizer
 from aro.train.reasoning_suites import (
     CounterbalancedScenario,
@@ -132,6 +132,9 @@ class GeometricObservation:
     non_coincidence_energy: float
     top_attended: list[AttendedToken]
     bipolar_pairs: list[BipolarPairFocus]
+    midpoint_mean_shift: float | None = None
+    midpoint_step1_peak: float | None = None
+    midpoint_step2_peak: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +363,28 @@ def _extract_top_attended(
     ]
 
 
+def _is_log_prob_model(model: AROLanguageModel | StandardGPTBaseline) -> bool:
+    return isinstance(model, AROLanguageModel) and model.outputs_log_probs
+
+
+def _extract_midpoint_summary(
+    ws: LMWorkspaceOutput,
+) -> tuple[float | None, float | None, float | None]:
+    """Return final-layer `(mean_shift, step1_peak, step2_peak)` when midpoint refinement ran."""
+    last_diag = ws.layer_diagnostics[-1]
+    if (
+        last_diag.midpoint_shift is None
+        or last_diag.step1_max_weight is None
+        or last_diag.step2_max_weight is None
+    ):
+        return None, None, None
+    return (
+        float(last_diag.midpoint_shift[0, :, -1].mean().item()),
+        float(last_diag.step1_max_weight[0, :, -1].mean().item()),
+        float(last_diag.step2_max_weight[0, :, -1].mean().item()),
+    )
+
+
 @torch.no_grad()
 def _observe_prompt(
     model: AROLanguageModel | StandardGPTBaseline,
@@ -373,13 +398,15 @@ def _observe_prompt(
     correct_id, wrong_id = target_pair_ids
     if isinstance(model, AROLanguageModel):
         ws = model.forward_with_workspace(inp)
-        probs = fn.softmax(ws.logits[(0, -1)], dim=-1)
         last_pt = ws.predicted_points[(0, -1)]
         v_scale = ws.vocab_scale
-        preds = _top_k_predictions(probs, tokenizer, top_k, aro_dist_ctx=(model, last_pt, v_scale))
+        preds = _top_k_predictions(
+            ws.probs[(0, -1)], tokenizer, top_k, aro_dist_ctx=(model, last_pt, v_scale)
+        )
         d_right = _norm_point_dist(last_pt, model.token_emb[correct_id], v_scale)
         d_wrong = _norm_point_dist(last_pt, model.token_emb[wrong_id], v_scale)
         d_rw = _norm_point_dist(model.token_emb[correct_id], model.token_emb[wrong_id], v_scale)
+        mid_shift, mid_p1, mid_p2 = _extract_midpoint_summary(ws)
         geom = GeometricObservation(
             dist_to_correct=d_right,
             dist_to_wrong=d_wrong,
@@ -389,6 +416,9 @@ def _observe_prompt(
             non_coincidence_energy=float(ws.non_coincidence.mean().item()),
             top_attended=_extract_top_attended(ws, prompt_ids, tokenizer, top_k),
             bipolar_pairs=_extract_bipolar_focus(ws, prompt_ids, tokenizer),
+            midpoint_mean_shift=mid_shift,
+            midpoint_step1_peak=mid_p1,
+            midpoint_step2_peak=mid_p2,
         )
         return preds, geom
 
@@ -404,6 +434,7 @@ def evaluate_length_extrapolation(
 ) -> list[LengthExtrapPoint]:
     """Measure full-window and last-quarter perplexity across increasing sequence lengths."""
     _ = model.eval()
+    already_lp = _is_log_prob_model(model)
     points: list[LengthExtrapPoint] = []
     for seq_len in cfg.seq_lengths:
         gen = torch.Generator().manual_seed(cfg.seed + seq_len)
@@ -414,10 +445,13 @@ def evaluate_length_extrapolation(
             xb, yb = sample_lm_batch(val_data, cfg.extrap_batch_size, seq_len, gen)
             logits = model.forward(xb)
             vocab = logits.shape[-1]
-            full_loss = fn.cross_entropy(logits.reshape(-1, vocab), yb.reshape(-1))
-            tail_loss = fn.cross_entropy(
+            full_loss = compute_lm_loss(
+                logits.reshape(-1, vocab), yb.reshape(-1), already_log_probs=already_lp
+            )
+            tail_loss = compute_lm_loss(
                 logits[:, tail_start:, :].reshape(-1, vocab),
                 yb[:, tail_start:].reshape(-1),
+                already_log_probs=already_lp,
             )
             full_sum += float(full_loss.item())
             tail_sum += float(tail_loss.item())
@@ -447,25 +481,22 @@ def _score_identical_windows(
     per_window_losses: list[float] = []
     correct_tokens = 0
     total_tokens = 0
-    n_win = int(end_positions.shape[0])
     target_len = cfg.identical_target_len
     inp_offsets = torch.arange(-ctx_len, 0, dtype=torch.long).unsqueeze(0)
     tgt_offsets = torch.arange(-target_len + 1, 1, dtype=torch.long).unsqueeze(0)
-    for start in range(0, n_win, cfg.extrap_batch_size):
+    for start in range(0, int(end_positions.shape[0]), cfg.extrap_batch_size):
         ends = end_positions[start : start + cfg.extrap_batch_size].unsqueeze(1)
         xb = val_data[ends + inp_offsets].to(torch.long)
         yb = val_data[ends + tgt_offsets].to(torch.long)
         tail_logits = model.forward(xb)[:, -target_len:, :]
-        vocab = tail_logits.shape[-1]
-        tok_losses = fn.cross_entropy(
-            tail_logits.reshape(-1, vocab),
+        tok_losses = compute_lm_loss(
+            tail_logits.reshape(-1, tail_logits.shape[-1]),
             yb.reshape(-1),
+            already_log_probs=_is_log_prob_model(model),
             reduction="none",
         ).view(xb.shape[0], target_len)
-        win_means = tok_losses.mean(dim=-1)
-        per_window_losses.extend(float(v.item()) for v in win_means)
-        preds = tail_logits.argmax(dim=-1)
-        correct_tokens += int((preds == yb).sum().item())
+        per_window_losses.extend(float(v.item()) for v in tok_losses.mean(dim=-1))
+        correct_tokens += int((tail_logits.argmax(dim=-1) == yb).sum().item())
         total_tokens += int(yb.numel())
     return per_window_losses, float(correct_tokens) / float(total_tokens)
 
@@ -520,7 +551,9 @@ def _completion_log_prob(
 ) -> float:
     """Compute exact conditional log-probability of `comp_ids` given `prompt_ids`."""
     seq = torch.tensor([prompt_ids + comp_ids], dtype=torch.long)
-    log_probs = fn.log_softmax(model.forward(seq)[0], dim=-1)
+    log_probs = to_lm_log_probs(
+        model.forward(seq)[0], already_log_probs=_is_log_prob_model(model)
+    )
     start = len(prompt_ids) - 1
     total = 0.0
     for offset, tok_id in enumerate(comp_ids):
@@ -716,7 +749,11 @@ def evaluate_nl_reversal_curse(
     for _ in range(cfg.reversal_steps):
         opt.zero_grad()
         logits = cloned.forward(batch[:, :-1])
-        loss = fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), batch[:, 1:].reshape(-1))
+        loss = compute_lm_loss(
+            logits.reshape(-1, logits.shape[-1]),
+            batch[:, 1:].reshape(-1),
+            already_log_probs=_is_log_prob_model(cloned),
+        )
         backward_loss(loss)
         _ = torch.nn.utils.clip_grad_norm_(cloned.parameters(), 1.0)
         step_optimizer(opt)
@@ -894,7 +931,7 @@ def _format_geom_lines(geom: GeometricObservation | None) -> list[str]:
         + f"-r->{b.neg_pole_token!r}({b.neg_pole_weight:.2f})]"
         for b in geom.bipolar_pairs
     )
-    return [
+    lines = [
         f"      triangle (d/D_vocab): d(P,right)={geom.dist_to_correct:.3f}, "
         + f"d(P,wrong)={geom.dist_to_wrong:.3f}, d(right,wrong)={geom.dist_correct_to_wrong:.3f}, "
         + f"gap={geom.distance_gap:+.3f}, angle={geom.triangle_angle_deg:.1f}deg, "
@@ -902,6 +939,16 @@ def _format_geom_lines(geom: GeometricObservation | None) -> list[str]:
         f"      top attended: {attn_str}",
         f"      bipolar poles: {pole_str}",
     ]
+    if (
+        geom.midpoint_mean_shift is not None
+        and geom.midpoint_step1_peak is not None
+        and geom.midpoint_step2_peak is not None
+    ):
+        lines.append(
+            f"      midpoint refine: shift/d_scale={geom.midpoint_mean_shift:.3f}, "
+            + f"peak_w step1={geom.midpoint_step1_peak:.3f} -> step2={geom.midpoint_step2_peak:.3f}"
+        )
+    return lines
 
 
 def _append_pair_observations(

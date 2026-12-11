@@ -10,10 +10,9 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 from tokenizers import Tokenizer
-from torch.nn import functional as fn
 
 from aro.geometry import random_orthogonal
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import backward_loss, seed_all, step_optimizer
 
@@ -112,6 +111,10 @@ def _forward_lm(model: AROLanguageModel | StandardGPTBaseline, x: Tensor) -> Ten
     return model.forward(x)
 
 
+def _is_log_prob_model(model: AROLanguageModel | StandardGPTBaseline) -> bool:
+    return isinstance(model, AROLanguageModel) and model.outputs_log_probs
+
+
 @torch.no_grad()
 def evaluate_lm(
     model: AROLanguageModel | StandardGPTBaseline,
@@ -120,13 +123,18 @@ def evaluate_lm(
 ) -> float:
     """Evaluate mean validation cross-entropy loss over deterministic batches."""
     _ = model.eval()
+    already_lp = _is_log_prob_model(model)
     gen = torch.Generator().manual_seed(cfg.seed + 999)
     total = 0.0
     for _ in range(cfg.eval_batches):
         xb, yb = sample_lm_batch(val_data, cfg.batch_size, cfg.seq_len, gen)
         with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
             logits = _forward_lm(model, xb)
-            loss = fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+            loss = compute_lm_loss(
+                logits.reshape(-1, logits.shape[-1]),
+                yb.reshape(-1),
+                already_log_probs=already_lp,
+            )
         total += float(loss.item())
     _ = model.train(mode=True)
     return total / float(cfg.eval_batches)
@@ -202,10 +210,15 @@ def _run_train_step(
 ) -> float:
     """Execute one forward/backward/clip/optimizer step and return scalar train loss."""
     xb, yb = sample_lm_batch(train_data, cfg.batch_size, cfg.seq_len, generator)
+    already_lp = _is_log_prob_model(runner.model)
     runner.opt.zero_grad()
     with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
         logits = runner.forward_fn(xb)
-        loss = fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+        loss = compute_lm_loss(
+            logits.reshape(-1, logits.shape[-1]),
+            yb.reshape(-1),
+            already_log_probs=already_lp,
+        )
     backward_loss(loss)
     _ = torch.nn.utils.clip_grad_norm_(runner.model.parameters(), cfg.grad_clip)
     step_optimizer(runner.opt)

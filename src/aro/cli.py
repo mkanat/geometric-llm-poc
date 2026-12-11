@@ -40,6 +40,13 @@ def load_lm_checkpoint(
                 time_ruler_mode="linear" if cfg_dict["time_ruler_mode"] == "linear" else "log",
                 use_bipolar_roles=bool(cfg_dict.get("use_bipolar_roles", False)),
                 use_spatial_frame=bool(cfg_dict.get("use_spatial_frame", False)),
+                attn_kernel="algebraic" if cfg_dict.get("attn_kernel") == "algebraic" else "exp_rbf",
+                attn_log2_power=int(str(cfg_dict.get("attn_log2_power", 4))),
+                gate_mode="algebraic" if cfg_dict.get("gate_mode") == "algebraic" else "sigmoid_tanh",
+                readout_mode="alg_gap" if cfg_dict.get("readout_mode") == "alg_gap" else "softmax",
+                readout_log2_power=int(str(cfg_dict.get("readout_log2_power", 5))),
+                midpoint_refinement=bool(cfg_dict.get("midpoint_refinement", False)),
+                midpoint_eta=float(str(cfg_dict.get("midpoint_eta", 0.5))),
             )
         )
     else:

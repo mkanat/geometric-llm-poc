@@ -1,11 +1,14 @@
 """Core Sim(N)-equivariant neural layers for the Axiomatic Relational Observer (ARO).
 
 Every layer operates in arbitrary spatial dimension N >= 1 and strictly preserves
-the exact theorems verified in `lean/AxiomaticAI.lean`:
+the exact theorems verified in `src/aro/lean/AxiomaticAI.lean` (Parts 1-12):
   - Translation equivariance:  F(X + t)   = F(X) + t
   - O(N) Roundness (sec. 23):  F(X R^T)   = F(X) R^T   for all R in O(N)
   - Scale Flatness (sec. 22):  F(lam * X) = lam * F(X) for all lam > 0
-  - Metric Symmetry / Paired Bipolar Reversibility & Triangle Inequality (secs. 7, 14, 20).
+  - Raw-distance Metric Symmetry / Paired Bipolar Reversibility & Triangle Inequality
+    (note: causal masking, causal prefix scaling, per-head kernel parameters, and
+    row normalization break (i, j) <-> (j, i) equality on final attention weights
+    while preserving exact Sim(N) equivariance and strict sec. 10 causality).
 """
 
 from __future__ import annotations
@@ -19,11 +22,17 @@ from torch import nn
 from torch.nn import functional as fn
 
 from aro.geometry import (
+    alg_gap_weights,
+    alg_positive,
+    alg_sigmoid,
+    alg_tanh,
     bipolar_pair_dist_sq,
     bounded_norm_ratio,
     causal_or_global_centroid,
     channel_pairwise_dist_sq,
     cosine_sim_dimless,
+    inv_alg_positive,
+    pairwise_point_dist_sq,
     pairwise_rms_scale,
     safe_div,
     safe_sqrt,
@@ -52,6 +61,11 @@ class AROLayerConfig:
     causal: bool = False
     residual_scale: float = 0.25
     dropout: float = 0.0
+    attn_kernel: Literal["exp_rbf", "algebraic"] = "exp_rbf"
+    attn_log2_power: int = 4
+    gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
+    midpoint_refinement: bool = False
+    midpoint_eta: float = 0.5
 
     @property
     def resolved_head_channels(self) -> int:
@@ -76,6 +90,68 @@ class AttentionDiagnostics:
     d_hat: Tensor
     alpha: Tensor
     scale: Tensor
+    midpoint_shift: Tensor | None = None
+    step1_max_weight: Tensor | None = None
+    step2_max_weight: Tensor | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _MidpointTelemetry:
+    """Optional detached step-1 to step-2 telemetry from constructive midpoint refinement."""
+
+    midpoint_shift: Tensor
+    step1_max_weight: Tensor
+    step2_max_weight: Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class _DistContext:
+    """Bundled projected workspace geometry passed into constructive midpoint refinement."""
+
+    u: Tensor
+    r_pos: Tensor | None
+    d_scale: Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class _AttnCallContext:
+    """Optional contextual arguments for `_attention_core`."""
+
+    ref_scale: Tensor | None
+    frame_axes: Tensor | None
+    attn_mask: Tensor | None
+    need_d_hat: bool
+
+
+@final
+class AlgebraicGapKernel(nn.Module):
+    """Pure algebraic sec. 13 nearest-distance gap inverse-power kernel (zero `exp`, zero `softmax`)."""
+
+    n_heads: int
+    log2_power: int
+    beta_raw: nn.Parameter
+    beta_refine_raw: nn.Parameter | None
+
+    def __init__(self, n_heads: int, *, log2_power: int, midpoint_refinement: bool) -> None:
+        """Initialize per-head algebraic sharpness parameters via closed-form `inv_alg_positive`."""
+        super().__init__()
+        self.n_heads = n_heads
+        self.log2_power = log2_power
+        beta_init = torch.tensor(
+            [inv_alg_positive(float(v)) for v in torch.linspace(1.0, 4.0, n_heads)]
+        )
+        self.beta_raw = nn.Parameter(beta_init)
+        self.beta_refine_raw = nn.Parameter(beta_init.clone()) if midpoint_refinement else None
+
+    def weights(
+        self,
+        d2_hat: Tensor,
+        beta_raw: nn.Parameter,
+        valid_mask: Tensor | None,
+    ) -> Tensor:
+        """Compute normalized sec. 13-gap algebraic weights `(B, H, L, L)`."""
+        beta = alg_positive(beta_raw.to(d2_hat.dtype)).view(1, self.n_heads, 1, 1)
+        return alg_gap_weights(d2_hat, beta, log2_power=self.log2_power, mask=valid_mask)
 
 
 def _apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
@@ -87,11 +163,7 @@ def _apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
 
 @final
 class RadialGapKernel(nn.Module):
-    """Per-head learned multi-shell radial kernel psi_h(d_hat) over dimensionless gaps (sec. 13).
-
-    Combines monotone distance decay `-beta * d_hat` with learned Gaussian radial shells
-    so any head can attend to nearest neighbors, opposite poles, or arbitrary equidistant circles.
-    """
+    """Per-head learned multi-shell radial kernel psi_h(d_hat) over dimensionless gaps (sec. 13)."""
 
     n_heads: int
     beta: nn.Parameter
@@ -198,9 +270,26 @@ class _ScalarAttentionBranch(nn.Module):
         return s + self.res_alpha_s.to(s.dtype) * self.w_s_out.forward(s_cat)
 
 
+def _valid_attention_mask(
+    seq_len: int,
+    *,
+    causal: bool,
+    attn_mask: Tensor | None,
+    device: torch.device,
+) -> Tensor | None:
+    """Combine optional causal lower-triangular mask and explicit `attn_mask` (`True` = valid)."""
+    valid = attn_mask
+    if causal:
+        lower = torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool)).view(
+            1, 1, seq_len, seq_len
+        )
+        valid = lower if valid is None else (valid & lower)
+    return valid
+
+
 @final
 class MetricGapAttention(nn.Module):
-    """Symmetric and paired-bipolar scale-invariant metric-gap attention (secs. 4-9, 13-14, 18-23)."""
+    """Symmetric, paired-bipolar, and constructive-midpoint metric-gap attention (Parts 1, 7, 11-12)."""
 
     cfg: AROLayerConfig
     num_ch: int
@@ -212,7 +301,7 @@ class MetricGapAttention(nn.Module):
     w_v: nn.Parameter
     w_out: nn.Parameter
     w_role_pairs: nn.Parameter | None
-    radial_kernel: RadialGapKernel
+    radial_kernel: RadialGapKernel | AlgebraicGapKernel
     log_gamma_time: nn.Parameter | None
     scalar_branch: _ScalarAttentionBranch | None
     res_alpha_vec: nn.Parameter
@@ -220,6 +309,8 @@ class MetricGapAttention(nn.Module):
     def __init__(self, cfg: AROLayerConfig) -> None:
         """Initialize metric-gap attention from `cfg`."""
         super().__init__()
+        if cfg.midpoint_refinement and cfg.attn_kernel != "algebraic":
+            raise ValueError("midpoint_refinement requires attn_kernel='algebraic'.")
         self.cfg = cfg
         self.num_ch = cfg.num_channels
         self.n_heads = cfg.n_heads
@@ -230,7 +321,6 @@ class MetricGapAttention(nn.Module):
             if self.n_heads % 2 != 0:
                 raise ValueError("use_bipolar_roles requires an even n_heads for (+r, -r) pairs.")
             self.n_metric_heads = self.n_heads // 2
-            # Preserve full total metric channel bandwidth across twin bipolar pairs
             self.metric_head_ch = 2 * self.head_ch
             self.w_role_pairs = nn.Parameter(
                 torch.randn(self.n_metric_heads, self.metric_head_ch, self.num_ch)
@@ -249,12 +339,24 @@ class MetricGapAttention(nn.Module):
         self.w_out = nn.Parameter(
             torch.randn(self.num_ch, total_h) * (cfg.residual_scale / math.sqrt(total_h))
         )
-        self.radial_kernel = RadialGapKernel(self.n_heads)
         self.res_alpha_vec = nn.Parameter(torch.ones(()))
 
+        if cfg.attn_kernel == "algebraic":
+            self.radial_kernel = AlgebraicGapKernel(
+                self.n_heads,
+                log2_power=cfg.attn_log2_power,
+                midpoint_refinement=cfg.midpoint_refinement,
+            )
+        else:
+            self.radial_kernel = RadialGapKernel(self.n_heads)
+
         if cfg.use_time_ruler:
-            init_gt = torch.logspace(-0.8, 0.3, self.n_heads)
-            self.log_gamma_time = nn.Parameter(torch.log(init_gt))
+            if cfg.attn_kernel == "algebraic":
+                # 0.05 * alg_positive(raw) spans temporal ranges ~4..170 tokens with smooth grads.
+                self.log_gamma_time = nn.Parameter(torch.linspace(-2.0, 5.0, self.n_heads))
+            else:
+                init_gt = torch.logspace(-0.8, 0.3, self.n_heads)
+                self.log_gamma_time = nn.Parameter(torch.log(init_gt))
         else:
             self.log_gamma_time = None
 
@@ -276,20 +378,16 @@ class MetricGapAttention(nn.Module):
         head_gain = safe_sqrt((w_h * w_h).sum(dim=(-2, -1)) / float(self.num_ch))
         return ref_scale.to(work_dtype) * head_gain.view(1, self.n_metric_heads, 1, 1)
 
-    def _bipolar_pair_distances(
-        self,
-        d2_unshifted: Tensor,
-        u: Tensor,
-        w_role_pairs: Tensor,
-        frame_axes: Tensor,
-    ) -> Tensor:
-        """Compute exact twin bipolar squared distances `[d2(+r_k), d2(-r_k)]` from one Gram."""
+    def _compute_role_shifts(self, u: Tensor, frame_axes: Tensor | None) -> Tensor | None:
+        """Compute scale-equivariant bipolar shifts `r_pos: (1, n_metric_heads, 1, C_m, N)`."""
+        if self.w_role_pairs is None:
+            return None
+        if frame_axes is None:
+            raise ValueError("frame_axes must be provided when use_bipolar_roles=True.")
         dim = u.shape[-1]
-        r_pos = torch.matmul(w_role_pairs.to(u.dtype), frame_axes.to(u.dtype)).view(
+        return torch.matmul(self.w_role_pairs.to(u.dtype), frame_axes.to(u.dtype)).view(
             1, self.n_metric_heads, 1, self.metric_head_ch, dim
         )
-        # Exact Lean Part 11 single-GEMM expansion (`bipolarHeadDistSq_expansion`)
-        return bipolar_pair_dist_sq(d2_unshifted, u, r_pos)
 
     def _apply_time_ruler(
         self,
@@ -304,9 +402,14 @@ class MetricGapAttention(nn.Module):
         phi = time_ruler_matrix(
             seq_len, mode=self.cfg.time_ruler_mode, device=d2_sem.device, dtype=work_dtype
         )
-        gamma_t = torch.exp(self.log_gamma_time.clamp(-4.0, 3.0)).to(work_dtype).view(
-            1, self.n_heads, 1, 1
-        )
+        if self.cfg.attn_kernel == "algebraic":
+            gamma_t = (0.05 * alg_positive(self.log_gamma_time.to(work_dtype))).view(
+                1, self.n_heads, 1, 1
+            )
+        else:
+            gamma_t = torch.exp(self.log_gamma_time.clamp(-4.0, 3.0)).to(work_dtype).view(
+                1, self.n_heads, 1, 1
+            )
         d_time = gamma_t * d_scale * phi.view(1, 1, seq_len, seq_len)
         return d2_sem + d_time * d_time
 
@@ -315,8 +418,8 @@ class MetricGapAttention(nn.Module):
         x: Tensor,
         ref_scale: Tensor | None,
         frame_axes: Tensor | None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Compute `(d2_sem, d2_hat, d_scale)` in float32/float64 without premature sqrt."""
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | None]:
+        """Compute `(d2_sem, d2_hat, d_scale, u, r_pos)` without premature sqrt."""
         batch, seq_len, _, dim = x.shape
         work_dtype = work_float_dtype(x.dtype)
         # Subtract strictly causal position-0 anchor before linear channel projection
@@ -332,34 +435,89 @@ class MetricGapAttention(nn.Module):
         d_scale_m = pairwise_rms_scale(
             d2_unshifted, causal=self.cfg.causal, ref_scale=head_ref, ref_weight=1e-3
         )
-        if self.w_role_pairs is not None:
-            if frame_axes is None:
-                raise ValueError("frame_axes must be provided when use_bipolar_roles=True.")
-            d2_sem = self._bipolar_pair_distances(d2_unshifted, u, self.w_role_pairs, frame_axes)
+        r_pos = self._compute_role_shifts(u, frame_axes)
+        if r_pos is not None:
+            d2_sem = bipolar_pair_dist_sq(d2_unshifted, u, r_pos)
             d_scale = d_scale_m.repeat_interleave(2, dim=1)
         else:
             d2_sem = d2_unshifted
             d_scale = d_scale_m
 
         d2_total = self._apply_time_ruler(d2_sem, d_scale, work_dtype)
-        return d2_sem, safe_div(d2_total, d_scale * d_scale), d_scale
+        return d2_sem, safe_div(d2_total, d_scale * d_scale), d_scale, u, r_pos
 
-    def _compute_weights(self, d_hat: Tensor, attn_mask: Tensor | None) -> Tensor:
-        """Compute gap-native attention weights `alpha: (B, H, L, L)`."""
-        seq_len = d_hat.shape[-1]
-        scores = self.radial_kernel.forward(d_hat)
-        if self.cfg.causal:
-            causal_mask = torch.triu(
-                torch.ones((seq_len, seq_len), device=d_hat.device, dtype=torch.bool),
-                diagonal=1,
-            )
-            scores = scores.masked_fill(causal_mask.view(1, 1, seq_len, seq_len), float("-inf"))
-        if attn_mask is not None:
-            scores = scores.masked_fill(~attn_mask, float("-inf"))
+    def _compute_exp_weights(
+        self,
+        radial_kernel: RadialGapKernel,
+        d_hat: Tensor,
+        attn_mask: Tensor | None,
+    ) -> Tensor:
+        """Compute legacy Gaussian RBF + softmax attention weights `(B, H, L, L)`."""
+        scores = radial_kernel.forward(d_hat)
+        valid = _valid_attention_mask(
+            d_hat.shape[-1], causal=self.cfg.causal, attn_mask=attn_mask, device=d_hat.device
+        )
+        if valid is not None:
+            scores = scores.masked_fill(~valid, float("-inf"))
         alpha = fn.softmax(scores, dim=-1)
         if self.training and self.cfg.dropout > 0.0:
             return fn.dropout(alpha, p=self.cfg.dropout, training=True)
         return alpha
+
+    def _compute_alg_weights(
+        self,
+        kernel: AlgebraicGapKernel,
+        d2_hat: Tensor,
+        beta_raw: nn.Parameter,
+        attn_mask: Tensor | None,
+    ) -> Tensor:
+        """Compute pure algebraic sec. 13-gap attention weights (zero `exp`, zero `softmax`)."""
+        valid = _valid_attention_mask(
+            d2_hat.shape[-1], causal=self.cfg.causal, attn_mask=attn_mask, device=d2_hat.device
+        )
+        alpha = kernel.weights(d2_hat, beta_raw, valid)
+        if self.training and self.cfg.dropout > 0.0:
+            return fn.dropout(alpha, p=self.cfg.dropout, training=True)
+        return alpha
+
+    def _midpoint_refine(
+        self,
+        kernel: AlgebraicGapKernel,
+        ctx: _DistContext,
+        alpha_step1: Tensor,
+        beta_refine_raw: nn.Parameter,
+        attn_mask: Tensor | None,
+    ) -> tuple[Tensor, Tensor, _MidpointTelemetry]:
+        """Construct intermediate point M_1 (sec. 19) and re-measure Euclidean gaps to U_j."""
+        work_dtype = ctx.d_scale.dtype
+        if ctx.r_pos is not None:
+            u_heads = ctx.u.repeat_interleave(2, dim=1)
+            r_signed = torch.stack([ctx.r_pos, -ctx.r_pos], dim=2).reshape(
+                1, self.n_heads, 1, self.metric_head_ch, ctx.u.shape[-1]
+            )
+            q_poles = u_heads + r_signed
+        else:
+            u_heads = ctx.u
+            q_poles = ctx.u
+
+        u_flat = u_heads.flatten(-2)
+        u_bary = torch.matmul(alpha_step1.to(u_flat.dtype), u_flat).view_as(u_heads)
+        eta = self.cfg.midpoint_eta
+        m1 = (1.0 - eta) * q_poles + eta * u_bary
+
+        d2_sem_2 = pairwise_point_dist_sq(m1, u_heads)
+        d2_total_2 = self._apply_time_ruler(d2_sem_2, ctx.d_scale, work_dtype)
+        d2_hat_2 = safe_div(d2_total_2, ctx.d_scale * ctx.d_scale)
+        alpha_step2 = self._compute_alg_weights(kernel, d2_hat_2, beta_refine_raw, attn_mask)
+
+        shift_sq = ((m1 - q_poles).to(work_dtype) ** 2).sum(dim=(-2, -1))
+        shift_norm = safe_div(safe_sqrt(shift_sq), ctx.d_scale.squeeze(-1)).detach()
+        telemetry = _MidpointTelemetry(
+            midpoint_shift=shift_norm,
+            step1_max_weight=alpha_step1.detach().amax(dim=-1),
+            step2_max_weight=alpha_step2.detach().amax(dim=-1),
+        )
+        return d2_hat_2, alpha_step2, telemetry
 
     def _aggregate_vectors(self, x: Tensor, alpha: Tensor) -> Tensor:
         """Aggregate displacement vectors `sum_j alpha_ij (V_j - V_i)` equivariantly."""
@@ -384,28 +542,47 @@ class MetricGapAttention(nn.Module):
         self,
         x: Tensor,
         s: Tensor | None,
-        *,
-        ref_scale: Tensor | None,
-        frame_axes: Tensor | None,
-        attn_mask: Tensor | None,
-    ) -> tuple[Tensor, Tensor | None, tuple[Tensor, Tensor, Tensor, Tensor]]:
-        """Run unified single-sqrt metric attention returning `(x_out, s_out, raw_stats)`."""
+        call: _AttnCallContext,
+    ) -> tuple[
+        Tensor,
+        Tensor | None,
+        tuple[Tensor, Tensor, Tensor, Tensor, _MidpointTelemetry | None],
+    ]:
+        """Run unified metric attention returning `(x_out, s_out, raw_stats)`."""
         work_dtype = work_float_dtype(x.dtype)
-        d2_sem, d2_hat, d_scale = self._compute_normalized_distances_sq(x, ref_scale, frame_axes)
+        d2_sem, d2_hat, d_scale, u, r_pos = self._compute_normalized_distances_sq(
+            x, call.ref_scale, call.frame_axes
+        )
 
         s_normed: Tensor | None = None
         if self.scalar_branch is not None and s is not None:
             d2_hat, s_normed = self.scalar_branch.fuse_metric_sq(d2_hat, s, work_dtype)
 
-        d_hat = safe_sqrt(d2_hat)
-        alpha = self._compute_weights(d_hat, attn_mask)
+        mid_tel: _MidpointTelemetry | None = None
+        if isinstance(self.radial_kernel, AlgebraicGapKernel):
+            alpha = self._compute_alg_weights(
+                self.radial_kernel, d2_hat, self.radial_kernel.beta_raw, call.attn_mask
+            )
+            if self.radial_kernel.beta_refine_raw is not None:
+                d2_hat, alpha, mid_tel = self._midpoint_refine(
+                    self.radial_kernel,
+                    _DistContext(u=u, r_pos=r_pos, d_scale=d_scale),
+                    alpha,
+                    self.radial_kernel.beta_refine_raw,
+                    call.attn_mask,
+                )
+            d_hat = safe_sqrt(d2_hat) if (call.need_d_hat or s_normed is not None) else d2_hat
+        else:
+            d_hat = safe_sqrt(d2_hat)
+            alpha = self._compute_exp_weights(self.radial_kernel, d_hat, call.attn_mask)
+
         x_out = self._aggregate_vectors(x, alpha)
         s_out = (
             self.scalar_branch.update(s, s_normed, alpha, (d_hat, d2_hat))
             if (self.scalar_branch is not None and s is not None and s_normed is not None)
             else s
         )
-        return x_out, s_out, (d2_sem, d_hat, alpha, d_scale)
+        return x_out, s_out, (d2_sem, d_hat, alpha, d_scale, mid_tel)
 
     def forward_with_diagnostics(
         self,
@@ -417,14 +594,18 @@ class MetricGapAttention(nn.Module):
         attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, AttentionDiagnostics]:
         """Run metric-gap attention and return `(x_out, s_out, diagnostics)`."""
-        x_out, s_out, (d2_sem, d_hat, alpha, d_scale) = self._attention_core(
-            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
+        call = _AttnCallContext(
+            ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=True
         )
+        x_out, s_out, (d2_sem, d_hat, alpha, d_scale, mid_tel) = self._attention_core(x, s, call)
         diag = AttentionDiagnostics(
             d_sem=safe_sqrt(d2_sem).detach(),
             d_hat=d_hat.detach(),
             alpha=alpha.detach(),
             scale=d_scale.detach(),
+            midpoint_shift=mid_tel.midpoint_shift if mid_tel is not None else None,
+            step1_max_weight=mid_tel.step1_max_weight if mid_tel is not None else None,
+            step2_max_weight=mid_tel.step2_max_weight if mid_tel is not None else None,
         )
         return x_out, s_out, diag
 
@@ -438,10 +619,11 @@ class MetricGapAttention(nn.Module):
         frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
-        """Run symmetric or paired-bipolar metric-gap attention without diagnostic sqrt overhead."""
-        x_out, s_out, _ = self._attention_core(
-            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
+        """Run symmetric, paired-bipolar, or midpoint-refined attention without diagnostic overhead."""
+        call = _AttnCallContext(
+            ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=False
         )
+        x_out, s_out, _ = self._attention_core(x, s, call)
         return x_out, s_out
 
 
@@ -546,6 +728,8 @@ class GeometricEquivariantBlock(nn.Module):
             s_normed, dg1, dg2 = self.scalar_branch.gate_offsets(s, work_dtype)
             g1_logit = torch.add(g1_logit, dg1)
             g2_arg = torch.add(g2_arg, dg2)
+        if self.cfg.gate_mode == "algebraic":
+            return alg_sigmoid(g1_logit), alg_tanh(g2_arg), s_normed
         return torch.sigmoid(g1_logit), torch.tanh(g2_arg), s_normed
 
     @override

@@ -296,3 +296,85 @@ def effective_angle_deg(v1: Tensor, v2: Tensor) -> float:
         .item()
     )
     return math.degrees(math.acos(cos_val))
+
+
+def alg_tanh(z: Tensor) -> Tensor:
+    """Right-triangle algebraic squasher `z / sqrt(1 + z^2)` in `(-1, 1)` (Lean Part 12)."""
+    return safe_div(z, safe_sqrt(1.0 + z * z))
+
+
+def alg_sigmoid(z: Tensor) -> Tensor:
+    """Shifted right-triangle algebraic gate `(1 + alg_tanh(z)) / 2` in `(0, 1)` (Lean Part 12)."""
+    return 0.5 * (1.0 + alg_tanh(z))
+
+
+def alg_positive(raw: Tensor) -> Tensor:
+    """Strictly positive algebraic map `(raw + sqrt(raw^2 + 1)) / 2 > 0` (zero `exp`)."""
+    return 0.5 * (raw + safe_sqrt(raw * raw + 1.0))
+
+
+def inv_alg_positive(val: float) -> float:
+    """Exact closed-form inverse of `alg_positive`: `y - 1 / (4 y)` for `y > 0`."""
+    return val - 0.25 / val
+
+
+def repeated_square_inv_pow(base: Tensor, log2_power: int) -> Tensor:
+    """Compute `base^(-2^log2_power)` via one division and `log2_power` squarings (zero `exp`)."""
+    inv = safe_div(torch.ones_like(base), base)
+    for _ in range(log2_power):
+        inv = torch.square(inv)
+    return inv
+
+
+def alg_gap_weights(
+    d2: Tensor,
+    beta: Tensor,
+    *,
+    log2_power: int,
+    mask: Tensor | None = None,
+) -> Tensor:
+    """Compute normalized sec. 13 nearest-distance gap algebraic weights (Lean Part 12).
+
+    Evaluates `g_j = d2_j - min_m d2_m`, `w_j = (1 + beta * g_j / p)^(-p)` where `p = 2^log2_power`
+    via repeated squaring (zero `exp`, zero `softmax`), and normalizes `w_j / sum_m w_m`.
+    """
+    d2_for_min = d2.masked_fill(~mask, float("inf")) if mask is not None else d2
+    d2_min = d2_for_min.amin(dim=-1, keepdim=True)
+    gap = (d2 - d2_min).clamp_min(0.0)
+    if mask is not None:
+        gap = gap.masked_fill(~mask, 0.0)
+    power = float(1 << log2_power)
+    weights = repeated_square_inv_pow(1.0 + beta * gap / power, log2_power)
+    if mask is not None:
+        weights = weights.masked_fill(~mask, 0.0)
+    return safe_div(weights, weights.sum(dim=-1, keepdim=True))
+
+
+def alg_gap_log_probs(d2: Tensor, gamma: Tensor, *, log2_power: int) -> Tensor:
+    """Compute exact log probabilities of `alg_gap_weights` without underflowing target gradients.
+
+    Uses `log P(v) = -p * log1p(gamma * g_v / p) - log(sum_u (1 + gamma * g_u / p)^(-p))`,
+    where the partition sum is computed purely via repeated squaring (`1 <= Z <= V`, zero `exp`).
+    """
+    d2_min = d2.amin(dim=-1, keepdim=True)
+    gap = (d2 - d2_min).clamp_min(0.0)
+    power = float(1 << log2_power)
+    scaled_gap = gamma * gap / power
+    weights = repeated_square_inv_pow(1.0 + scaled_gap, log2_power)
+    log_z = torch.log(weights.sum(dim=-1, keepdim=True).clamp_min(1.0))
+    return -power * torch.log1p(scaled_gap) - log_z
+
+
+def pairwise_point_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
+    """Compute exact squared Frobenius distances `||keys_j - query_i||_F^2` for `(..., L, C, N)`."""
+    work_dtype = work_float_dtype(query.dtype)
+    # Subtract strictly causal position-0 anchor from both tensors so global translations cancel.
+    anchor = keys[..., :1, :, :]
+    q_c = (query - anchor).flatten(-2)
+    k_c = (keys - anchor).flatten(-2)
+    gram = torch.matmul(q_c, k_c.transpose(-1, -2)).to(work_dtype)
+    q_w = q_c.to(work_dtype)
+    k_w = k_c.to(work_dtype)
+    q_sq = (q_w * q_w).sum(dim=-1, keepdim=True)
+    k_sq = (k_w * k_w).sum(dim=-1).unsqueeze(-2)
+    return (q_sq + k_sq - 2.0 * gram).clamp_min(0.0)

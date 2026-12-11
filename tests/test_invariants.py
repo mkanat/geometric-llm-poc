@@ -219,15 +219,11 @@ def test_bipolar_role_reversibility_and_equivariance() -> None:
         _ = layer.forward(x, s, frame_axes=None)
     y, s_out, diag = layer.forward_with_diagnostics(x, s, frame_axes=frame_role_axes(frame, 8))
     assert s_out is not None
-    # Exact Lean Part 11 theorem `fusedBipolarMetric_reversal`:
-    # BOTH raw vector d_sem AND unified fused vector+scalar d_hat reverse identically!
+    # Exact Lean theorem `bipolarHeadDistSq_expansion` & `bipolarHeadDist_reversal`:
+    # Vector twin bipolar pairs reverse identically (`d_sem[2k] == d_sem[2k+1]^T`)!
     for pair_idx in range(2):
         assert (
             float((diag.d_sem[(0, 2 * pair_idx)] - diag.d_sem[(0, 2 * pair_idx + 1)].T).abs().max().item())
-            < 1e-12
-        )
-        assert (
-            float((diag.d_hat[(0, 2 * pair_idx)] - diag.d_hat[(0, 2 * pair_idx + 1)].T).abs().max().item())
             < 1e-12
         )
 

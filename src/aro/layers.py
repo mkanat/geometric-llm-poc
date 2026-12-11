@@ -87,70 +87,61 @@ def _apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
 
 @final
 class RadialGapKernel(nn.Module):
-    """Fast per-head quadratic radial kernel `-beta1 * d_hat - beta2 * d_hat^2` (sec. 13).
+    """Per-head learned multi-shell radial kernel psi_h(d_hat) over dimensionless gaps (sec. 13).
 
-    Supports nearest-neighbor (`beta1 > 0`), opposite-pole (`beta1 < 0`), and
-    equidistant-shell peaking (`beta1 < 0, beta2 > 0`) with zero `exp()` overhead.
+    Combines monotone distance decay `-beta * d_hat` with learned Gaussian radial shells
+    so any head can attend to nearest neighbors, opposite poles, or arbitrary equidistant circles.
     """
 
-    beta1: nn.Parameter
-    beta2: nn.Parameter
+    n_heads: int
+    beta: nn.Parameter
+    bump_w: nn.Parameter
+    bump_centers: nn.Parameter
+    bump_log_width: nn.Parameter
 
-    def __init__(self, n_heads: int) -> None:
-        """Initialize per-head linear and quadratic radial gap coefficients."""
+    def __init__(self, n_heads: int, n_bumps: int = 3) -> None:
+        """Initialize per-head sharpness and radial Gaussian gap bumps."""
         super().__init__()
-        self.beta1 = nn.Parameter(torch.linspace(0.8, 3.0, n_heads))
-        self.beta2 = nn.Parameter(torch.zeros(n_heads))
+        self.n_heads = n_heads
+        self.beta = nn.Parameter(torch.linspace(0.8, 3.0, n_heads))
+        self.bump_w = nn.Parameter(torch.zeros(n_heads, n_bumps))
+        centers = torch.linspace(0.5, 2.0, n_bumps).unsqueeze(0).repeat(n_heads, 1)
+        self.bump_centers = nn.Parameter(centers)
+        self.bump_log_width = nn.Parameter(torch.zeros(n_heads, n_bumps))
 
     @override
-    def forward(self, d_hat: Tensor, d2_hat: Tensor) -> Tensor:
-        """Map `(d_hat, d2_hat)` of shape `(B, H, L, L)` to gap attention logits."""
-        b1 = self.beta1.view(1, -1, 1, 1)
-        b2 = self.beta2.view(1, -1, 1, 1)
-        return -b1 * d_hat - b2 * d2_hat
+    def forward(self, d_hat: Tensor) -> Tensor:
+        """Map dimensionless distance `(B, H, L, L)` to gap attention logits `(B, H, L, L)`."""
+        score = -self.beta.view(1, -1, 1, 1) * d_hat
+        diff = d_hat.unsqueeze(-1) - self.bump_centers.view(1, self.n_heads, 1, 1, -1)
+        inv_w2 = torch.exp(-2.0 * self.bump_log_width.clamp(-3.0, 3.0)).view(
+            1, self.n_heads, 1, 1, -1
+        )
+        bumps = torch.exp(-0.5 * (diff * diff) * inv_w2)
+        return score + (bumps * self.bump_w.view(1, self.n_heads, 1, 1, -1)).sum(dim=-1)
 
 
 @final
 class _ScalarAttentionBranch(nn.Module):
-    """Sim(N)-invariant scalar stream coupling inside `MetricGapAttention` (Part 11)."""
+    """Full-capacity Sim(N)-invariant scalar stream coupling inside `MetricGapAttention`."""
 
     n_heads: int
-    n_metric_heads: int
     s_head_dim: int
     s_norm: TypedRMSNorm
     w_s_metric: TypedLinear
-    r_s_pairs: nn.Parameter | None
     log_lambda_s: nn.Parameter
     w_s_v: TypedLinear
     w_s_out: TypedLinear
     res_alpha_s: nn.Parameter
 
-    def __init__(
-        self,
-        scalar_dim: int,
-        n_heads: int,
-        residual_scale: float,
-        *,
-        use_bipolar_roles: bool,
-    ) -> None:
-        """Initialize symmetric or paired-bipolar scalar metric projection and value aggregation."""
+    def __init__(self, scalar_dim: int, n_heads: int, residual_scale: float) -> None:
+        """Initialize full `n_heads` symmetric scalar metric projection and value aggregation."""
         super().__init__()
         self.n_heads = n_heads
-        self.n_metric_heads = n_heads // 2 if use_bipolar_roles else n_heads
         self.s_head_dim = max(4, scalar_dim // n_heads)
         self.s_norm = TypedRMSNorm(scalar_dim)
-        self.w_s_metric = TypedLinear(
-            scalar_dim, self.n_metric_heads * self.s_head_dim, bias=False
-        )
-        self.r_s_pairs = (
-            nn.Parameter(
-                torch.randn(1, self.n_metric_heads, 1, 1, self.s_head_dim)
-                * (0.15 / math.sqrt(self.s_head_dim))
-            )
-            if use_bipolar_roles
-            else None
-        )
-        self.log_lambda_s = nn.Parameter(torch.full((self.n_metric_heads,), -0.5))
+        self.w_s_metric = TypedLinear(scalar_dim, n_heads * self.s_head_dim, bias=False)
+        self.log_lambda_s = nn.Parameter(torch.full((n_heads,), -0.5))
         self.w_s_v = TypedLinear(scalar_dim, n_heads * self.s_head_dim, bias=False)
         self.w_s_out = TypedLinear(
             n_heads * self.s_head_dim + 2 * n_heads,
@@ -166,25 +157,19 @@ class _ScalarAttentionBranch(nn.Module):
         s: Tensor,
         work_dtype: torch.dtype,
     ) -> tuple[Tensor, Tensor]:
-        """Fuse symmetric or paired-bipolar squared scalar metric into `d2_hat` without sqrt."""
+        """Fuse full `n_heads` squared scalar metric into `d2_hat` without redundant sqrt."""
         s_normed = self.s_norm.forward(s)
         batch, seq_len, _ = s_normed.shape
         sm = (
             self.w_s_metric.forward(s_normed)
-            .view(batch, seq_len, self.n_metric_heads, self.s_head_dim)
+            .view(batch, seq_len, self.n_heads, self.s_head_dim)
             .permute(0, 2, 1, 3)
             .unsqueeze(-2)
         )
-        d2_s_base = channel_pairwise_dist_sq(sm)
-        lam_m = torch.exp(self.log_lambda_s.clamp(-4.0, 2.0)).to(work_dtype).view(
-            1, self.n_metric_heads, 1, 1
+        d2_s = channel_pairwise_dist_sq(sm)
+        lam_s = torch.exp(self.log_lambda_s.clamp(-4.0, 2.0)).to(work_dtype).view(
+            1, self.n_heads, 1, 1
         )
-        if self.r_s_pairs is not None:
-            d2_s = bipolar_pair_dist_sq(d2_s_base, sm, self.r_s_pairs)
-            lam_s = lam_m.repeat_interleave(2, dim=1)
-        else:
-            d2_s = d2_s_base
-            lam_s = lam_m
         return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_head_dim), s_normed
 
     def update(
@@ -222,6 +207,7 @@ class MetricGapAttention(nn.Module):
     n_heads: int
     n_metric_heads: int
     head_ch: int
+    metric_head_ch: int
     w_proj: nn.Parameter
     w_v: nn.Parameter
     w_out: nn.Parameter
@@ -244,16 +230,20 @@ class MetricGapAttention(nn.Module):
             if self.n_heads % 2 != 0:
                 raise ValueError("use_bipolar_roles requires an even n_heads for (+r, -r) pairs.")
             self.n_metric_heads = self.n_heads // 2
+            # Preserve full total metric channel bandwidth across twin bipolar pairs
+            self.metric_head_ch = 2 * self.head_ch
             self.w_role_pairs = nn.Parameter(
-                torch.randn(self.n_metric_heads, self.head_ch, self.num_ch) * (0.15 * scale_in)
+                torch.randn(self.n_metric_heads, self.metric_head_ch, self.num_ch)
+                * (0.15 * scale_in)
             )
         else:
             self.n_metric_heads = self.n_heads
+            self.metric_head_ch = self.head_ch
             self.w_role_pairs = None
 
         total_h = self.n_heads * self.head_ch
         self.w_proj = nn.Parameter(
-            torch.randn(self.n_metric_heads * self.head_ch, self.num_ch) * scale_in
+            torch.randn(self.n_metric_heads * self.metric_head_ch, self.num_ch) * scale_in
         )
         self.w_v = nn.Parameter(torch.randn(total_h, self.num_ch) * scale_in)
         self.w_out = nn.Parameter(
@@ -269,12 +259,7 @@ class MetricGapAttention(nn.Module):
             self.log_gamma_time = None
 
         self.scalar_branch = (
-            _ScalarAttentionBranch(
-                cfg.scalar_dim,
-                self.n_heads,
-                cfg.residual_scale,
-                use_bipolar_roles=cfg.use_bipolar_roles,
-            )
+            _ScalarAttentionBranch(cfg.scalar_dim, self.n_heads, cfg.residual_scale)
             if cfg.scalar_dim > 0
             else None
         )
@@ -287,7 +272,7 @@ class MetricGapAttention(nn.Module):
         """Project global reference scale onto per-metric-subspace gain."""
         if ref_scale is None:
             return None
-        w_h = self.w_proj.view(self.n_metric_heads, self.head_ch, self.num_ch).to(work_dtype)
+        w_h = self.w_proj.view(self.n_metric_heads, self.metric_head_ch, self.num_ch).to(work_dtype)
         head_gain = safe_sqrt((w_h * w_h).sum(dim=(-2, -1)) / float(self.num_ch))
         return ref_scale.to(work_dtype) * head_gain.view(1, self.n_metric_heads, 1, 1)
 
@@ -301,7 +286,7 @@ class MetricGapAttention(nn.Module):
         """Compute exact twin bipolar squared distances `[d2(+r_k), d2(-r_k)]` from one Gram."""
         dim = u.shape[-1]
         r_pos = torch.matmul(w_role_pairs.to(u.dtype), frame_axes.to(u.dtype)).view(
-            1, self.n_metric_heads, 1, self.head_ch, dim
+            1, self.n_metric_heads, 1, self.metric_head_ch, dim
         )
         # Exact Lean Part 11 single-GEMM expansion (`bipolarHeadDistSq_expansion`)
         return bipolar_pair_dist_sq(d2_unshifted, u, r_pos)
@@ -339,7 +324,7 @@ class MetricGapAttention(nn.Module):
         x_rel = x - x[:, :1, :, :]
         u = (
             _apply_channel_matrix(self.w_proj, x_rel)
-            .view(batch, seq_len, self.n_metric_heads, self.head_ch, dim)
+            .view(batch, seq_len, self.n_metric_heads, self.metric_head_ch, dim)
             .permute(0, 2, 1, 3, 4)
         )
         d2_unshifted = channel_pairwise_dist_sq(u)
@@ -359,15 +344,10 @@ class MetricGapAttention(nn.Module):
         d2_total = self._apply_time_ruler(d2_sem, d_scale, work_dtype)
         return d2_sem, safe_div(d2_total, d_scale * d_scale), d_scale
 
-    def _compute_weights(
-        self,
-        d_hat: Tensor,
-        d2_hat: Tensor,
-        attn_mask: Tensor | None,
-    ) -> Tensor:
+    def _compute_weights(self, d_hat: Tensor, attn_mask: Tensor | None) -> Tensor:
         """Compute gap-native attention weights `alpha: (B, H, L, L)`."""
         seq_len = d_hat.shape[-1]
-        scores = self.radial_kernel.forward(d_hat, d2_hat)
+        scores = self.radial_kernel.forward(d_hat)
         if self.cfg.causal:
             causal_mask = torch.triu(
                 torch.ones((seq_len, seq_len), device=d_hat.device, dtype=torch.bool),
@@ -418,7 +398,7 @@ class MetricGapAttention(nn.Module):
             d2_hat, s_normed = self.scalar_branch.fuse_metric_sq(d2_hat, s, work_dtype)
 
         d_hat = safe_sqrt(d2_hat)
-        alpha = self._compute_weights(d_hat, d2_hat, attn_mask)
+        alpha = self._compute_weights(d_hat, attn_mask)
         x_out = self._aggregate_vectors(x, alpha)
         s_out = (
             self.scalar_branch.update(s, s_normed, alpha, (d_hat, d2_hat))

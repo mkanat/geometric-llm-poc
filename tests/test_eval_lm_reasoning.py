@@ -15,6 +15,7 @@ from aro.train.eval_lm_reasoning import (
     compare_checkpoints_reasoning,
     evaluate_minimal_pairs,
     evaluate_model_reasoning,
+    format_observation_report,
     format_reasoning_comparison,
 )
 from aro.train.train_lm import LMTrainConfig, load_token_tensor, train_language_model
@@ -120,11 +121,22 @@ def test_track2b_reasoning_eval_end_to_end(
     assert "Length Extrapolation" in table
     assert "Reversal Curse" in table
 
+    aro_obs_txt = format_observation_report(aro_rep, max_per_bucket=2)
+    gpt_obs_txt = format_observation_report(gpt_rep, max_per_bucket=2)
+    assert "bipolar poles:" in aro_obs_txt
+    assert "black-box dot-product baseline" in gpt_obs_txt
+
     # Exercise output_path=None and default cfg=None branches cleanly
     monkeypatch.setattr("aro.train.eval_lm_reasoning.ReasoningEvalConfig", lambda: eval_cfg)
     aro_rep2, _ = compare_checkpoints_reasoning(aro_ckpt, gpt_ckpt, data_dir, output_path=None)
     assert len(aro_rep2.minimal_pairs) == 4
 
+
+def test_minimal_pair_and_degenerate_geometry_observations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, data_dir = _make_tiny_checkpoints(tmp_path)
     tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
     aro_small = AROLanguageModel(
         AROLMConfig(
@@ -143,5 +155,19 @@ def test_track2b_reasoning_eval_end_to_end(
     ]
     res_sym = evaluate_minimal_pairs(aro_small, tok, "sym_check", sym_pairs)
     assert res_sym.accuracy in {0.0, 0.5, 1.0}
+    with torch.no_grad():
+        _ = aro_small.token_emb.zero_()
+    deg_res = evaluate_minimal_pairs(aro_small, tok, "deg_check", sym_pairs[:1])
+    assert deg_res.observations[0].geometry is not None
+    assert deg_res.observations[0].geometry.triangle_angle_deg <= 1e-12
+
+    eval_cfg = ReasoningEvalConfig(
+        seq_lengths=(8,),
+        extrap_batches=1,
+        extrap_batch_size=2,
+        reversal_steps=2,
+        num_threads=2,
+    )
+    monkeypatch.setattr("aro.train.eval_lm_reasoning.ReasoningEvalConfig", lambda: eval_cfg)
     rep = evaluate_model_reasoning(aro_small, "aro", load_token_tensor(data_dir / "val.bin"), tok)
     assert torch.isfinite(torch.tensor(rep.length_extrapolation[0].tail_ppl))

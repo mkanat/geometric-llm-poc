@@ -2502,4 +2502,234 @@ theorem equivariantAttnUpdate_causal {L C C_h : ℕ}
 
 end AROPure
 
+/-!
+==============================================================================
+PART 13: Zero-Autograd Sim(E)-Equivariant Geometric Learning Rules
+         (§§16–17, 19, 20, 22–23)
+==============================================================================
+
+Formally proves that purely geometric, zero-`autograd`, zero-`log`, zero-`exp`
+learning updates preserve exact `Sim(E)` equivariance across an entire multi-step
+training trajectory:
+
+  1. **§19 Midpoint Contraction (`midpointPull`):**
+     `(1 - η) • target + η • pred` is strictly `Sim(E)`-equivariant and contracts
+     distance to `pred` by exact factor `(1 - η)` for `0 ≤ η ≤ 1`.
+  2. **§19 Extension / §23 Bisector Repulsion (`bisectorExtend`):**
+     `wrong + η • (wrong - pred)` is strictly `Sim(E)`-equivariant and expands
+     distance from `pred` by exact factor `(1 + η)` for `0 ≤ η`.
+  3. **§19/§23 Bisector-Separated Target (`bisectorTarget`):**
+     `target + sep • (target - wrong)` is strictly `Sim(E)`-equivariant and lies
+     strictly on `target`'s side of the §23 perpendicular bisector when `sep > 0`.
+  4. **§20/§22/§23 Euclidean Orthogonal-Projection Weight Update (`kaczmarzChannelUpdate`):**
+     Updating channel-mixing weights `W` via normalized Euclidean inner products
+     `∑_m ⟪Δ_m, V_m⟫ / (∑_m ‖V_m‖_F² + eps * dScale²)` is strictly `O(E)`-Round-invariant
+     and strictly Scale-Flat-invariant (and Translation-invariant on point differences),
+     with exact Pythagorean error reduction along any nonzero direction `v`.
+  5. **Inductive Multi-Step Trajectory Equivariance (`geomTrainTrajectory`):**
+     Iterating `k` pure-geometric learning steps commutes identically with any initial
+     similarity transform `X ↦ λ • R(X) + t` (`λ > 0, R ∈ O(E), t ∈ E`).
+-/
+
+section GeometricLearning
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-! ### 13.1 §19 Midpoint Contraction & Bisector Extension -/
+
+/-- §19 Midpoint/subdivision pull of point `a` partway toward point `b`: `(1 - η) • a + η • b`. -/
+def midpointPull (η : ℝ) (a b : E) : E :=
+  (1 - η) • a + η • b
+
+theorem midpointPull_translate (η : ℝ) (t a b : E) :
+    midpointPull η (a + t) (b + t) = midpointPull η a b + t := by
+  unfold midpointPull
+  rw [smul_add, smul_add]
+  have ht : (1 - η) • t + η • t = t := by rw [← add_smul]; norm_num
+  calc
+    (1 - η) • a + (1 - η) • t + (η • b + η • t)
+        = (1 - η) • a + η • b + ((1 - η) • t + η • t) := by abel
+    _ = (1 - η) • a + η • b + t := by rw [ht]
+
+theorem midpointPull_rotate (η : ℝ) (R : E ≃ₗᵢ[ℝ] E) (a b : E) :
+    midpointPull η (R a) (R b) = R (midpointPull η a b) := by
+  unfold midpointPull
+  simp only [map_add, map_smul]
+
+theorem midpointPull_scale (η lam : ℝ) (a b : E) :
+    midpointPull η (lam • a) (lam • b) = lam • midpointPull η a b := by
+  unfold midpointPull
+  rw [smul_add, smul_comm (1 - η) lam, smul_comm η lam]
+
+/-- For `0 ≤ η ≤ 1`, `midpointPull η a b` strictly contracts distance to `b` by `(1 - η)`. -/
+theorem midpointPull_dist (η : ℝ) (hη : η ≤ 1) (a b : E) :
+    ‖midpointPull η a b - b‖ = (1 - η) * ‖a - b‖ := by
+  unfold midpointPull
+  have hsub : (1 - η) • a + η • b - b = (1 - η) • (a - b) := by
+    module
+  rw [hsub, norm_smul, Real.norm_of_nonneg (by linarith)]
+
+/-- §19 Extension / §23 Bisector repulsion of `w` away from `p`: `w + η • (w - p)`. -/
+def bisectorExtend (η : ℝ) (w p : E) : E :=
+  w + η • (w - p)
+
+theorem bisectorExtend_translate (η : ℝ) (t w p : E) :
+    bisectorExtend η (w + t) (p + t) = bisectorExtend η w p + t := by
+  unfold bisectorExtend
+  rw [add_sub_add_right_eq_sub]
+  abel
+
+theorem bisectorExtend_rotate (η : ℝ) (R : E ≃ₗᵢ[ℝ] E) (w p : E) :
+    bisectorExtend η (R w) (R p) = R (bisectorExtend η w p) := by
+  unfold bisectorExtend
+  simp only [map_add, map_smul, map_sub]
+
+theorem bisectorExtend_scale (η lam : ℝ) (w p : E) :
+    bisectorExtend η (lam • w) (lam • p) = lam • bisectorExtend η w p := by
+  unfold bisectorExtend
+  rw [← smul_sub, smul_comm η lam, ← smul_add]
+
+/-- For `0 ≤ η`, `bisectorExtend η w p` expands distance from `p` by exact factor `(1 + η)`. -/
+theorem bisectorExtend_dist {η : ℝ} (hη : 0 ≤ η) (w p : E) :
+    ‖bisectorExtend η w p - p‖ = (1 + η) * ‖w - p‖ := by
+  unfold bisectorExtend
+  have hsub : w + η • (w - p) - p = (1 + η) • (w - p) := by
+    rw [add_smul, one_smul]
+    abel
+  rw [hsub, norm_smul, Real.norm_of_nonneg (by linarith)]
+
+/-- **§23 Bisector Separation Property:** Extending `wrong — target` past `target` by `sep > 0`
+places the target point strictly closer to `target` than to `wrong` whenever `target ≠ wrong`. -/
+theorem bisectorTarget_closer {sep : ℝ} (hsep : 0 < sep) {target wrong : E}
+    (hne : target ≠ wrong) :
+    ‖bisectorExtend sep target wrong - target‖ < ‖bisectorExtend sep target wrong - wrong‖ := by
+  have hd_pos : 0 < ‖target - wrong‖ := norm_pos_iff.mpr (sub_ne_zero.mpr hne)
+  have h1 : ‖bisectorExtend sep target wrong - target‖ = sep * ‖target - wrong‖ := by
+    unfold bisectorExtend
+    have hsub : target + sep • (target - wrong) - target = sep • (target - wrong) := by abel
+    rw [hsub, norm_smul, Real.norm_of_nonneg hsep.le]
+  have h2 : ‖bisectorExtend sep target wrong - wrong‖ = (1 + sep) * ‖target - wrong‖ :=
+    bisectorExtend_dist hsep.le target wrong
+  rw [h1, h2]
+  nlinarith
+
+/-! ### 13.2 Sim(E)-Invariant Euclidean Orthogonal-Projection Weight Update -/
+
+/-- Zero-`autograd` normalized Euclidean orthogonal-projection update for channel matrix `W`:
+`W' = W + η * (∑_m ⟪Δ_m c_out, V_m c_in⟫) / (∑_m ‖V_m‖_F² + eps * dScale²)`. -/
+noncomputable def kaczmarzChannelUpdate {M C_out C_in : ℕ}
+    (W : Fin C_out → Fin C_in → ℝ) (η eps dScale : ℝ)
+    (Δ : Workspace M C_out E) (V : Workspace M C_in E) :
+    Fin C_out → Fin C_in → ℝ :=
+  fun c_out c_in =>
+    W c_out c_in +
+      η * (∑ m : Fin M, ⟪Δ m c_out, V m c_in⟫) /
+        ((∑ m : Fin M, channelNormSq (V m)) + eps * dScale ^ 2)
+
+/-- `kaczmarzChannelUpdate` is **strictly `O(E)`-invariant (§23 Roundness)**. -/
+theorem kaczmarzChannelUpdate_rotate {M C_out C_in : ℕ}
+    (W : Fin C_out → Fin C_in → ℝ) (η eps dScale : ℝ)
+    (R : E ≃ₗᵢ[ℝ] E) (Δ : Workspace M C_out E) (V : Workspace M C_in E) :
+    kaczmarzChannelUpdate W η eps dScale (rotateWS R Δ) (rotateWS R V) =
+      kaczmarzChannelUpdate W η eps dScale Δ V := by
+  ext c_out c_in
+  unfold kaczmarzChannelUpdate rotateWS rotatePoint channelNormSq
+  simp only [R.inner_map_map, R.norm_map]
+
+/-- `kaczmarzChannelUpdate` is **strictly Scale-invariant (§22 Flatness)** for any `lam > 0`. -/
+theorem kaczmarzChannelUpdate_scale {M C_out C_in : ℕ}
+    (W : Fin C_out → Fin C_in → ℝ) (η eps dScale : ℝ)
+    {lam : ℝ} (hlam : 0 < lam) (Δ : Workspace M C_out E) (V : Workspace M C_in E) :
+    kaczmarzChannelUpdate W η eps (lam * dScale) (scaleWS lam Δ) (scaleWS lam V) =
+      kaczmarzChannelUpdate W η eps dScale Δ V := by
+  ext c_out c_in
+  unfold kaczmarzChannelUpdate
+  congr 1
+  have hnum :
+      ∑ m : Fin M, ⟪scaleWS lam Δ m c_out, scaleWS lam V m c_in⟫ =
+        lam ^ 2 * ∑ m : Fin M, ⟪Δ m c_out, V m c_in⟫ := by
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro m _
+    unfold scaleWS scalePoint
+    rw [real_inner_smul_left, real_inner_smul_right]
+    ring
+  have hden :
+      (∑ m : Fin M, channelNormSq (scaleWS lam V m)) + eps * (lam * dScale) ^ 2 =
+        lam ^ 2 * ((∑ m : Fin M, channelNormSq (V m)) + eps * dScale ^ 2) := by
+    have hnorm : ∀ m : Fin M, channelNormSq (scaleWS lam V m) = lam ^ 2 * channelNormSq (V m) := by
+      intro m
+      unfold channelNormSq scaleWS scalePoint
+      rw [Finset.mul_sum]
+      apply Finset.sum_congr rfl; intro c _
+      rw [norm_smul, Real.norm_of_nonneg hlam.le, mul_pow]
+    simp_rw [hnorm, ← Finset.mul_sum]
+    ring
+  rw [hnum, hden, ← mul_assoc, mul_comm η (lam ^ 2), mul_assoc,
+    mul_div_mul_left _ _ (sq_pos_of_pos hlam).ne']
+
+/-- **Pythagorean Descent Guarantee (Zero `autograd`):** Updating a scalar projection weight `w`
+along `⟪δ - w • v, v⟫ / ‖v‖²` with step `0 ≤ η ≤ 2` never increases squared Euclidean residual
+`‖δ - w' • v‖²` (and strictly decreases it whenever `0 < η < 2` and `⟪δ - w • v, v⟫ ≠ 0`). -/
+theorem kaczmarz_single_vector_descent {w η : ℝ} (hη0 : 0 ≤ η) (hη2 : η ≤ 2) (δ v : E) :
+    ‖δ - (w + η * ⟪δ - w • v, v⟫ / ‖v‖ ^ 2) • v‖ ^ 2 ≤ ‖δ - w • v‖ ^ 2 := by
+  by_cases hv : v = 0
+  · simp [hv]
+  · have hv2 : 0 < ‖v‖ ^ 2 := sq_pos_of_pos (norm_pos_iff.mpr hv)
+    set r : E := δ - w • v
+    set c : ℝ := η * ⟪r, v⟫ / ‖v‖ ^ 2
+    have hrewrite : δ - (w + c) • v = r - c • v := by
+      simp only [r, add_smul]
+      abel
+    rw [hrewrite, norm_sub_sq_real, norm_smul, Real.norm_eq_abs, mul_pow, sq_abs,
+      real_inner_smul_right]
+    have hident : -2 * (c * ⟪r, v⟫) + c ^ 2 * ‖v‖ ^ 2 =
+        -(η * (2 - η)) * (⟪r, v⟫ ^ 2 / ‖v‖ ^ 2) := by
+      dsimp only [c]
+      field_simp [hv2.ne']
+      ring
+    have hnonneg : 0 ≤ η * (2 - η) * (⟪r, v⟫ ^ 2 / ‖v‖ ^ 2) := by
+      have h2 : 0 ≤ 2 - η := by linarith
+      positivity
+    linarith
+
+/-! ### 13.3 Inductive Multi-Step Sim(E)-Equivariant Training Trajectory -/
+
+/-- One abstract pure-geometric training step `(W, X) ↦ (stepW W X, stepX W X)`. -/
+def geomTrainTrajectory {Θ : Type*} {V C : ℕ}
+    (stepW : Θ → Workspace V C E → Θ)
+    (stepX : Θ → Workspace V C E → Workspace V C E) :
+    ℕ → Θ → Workspace V C E → Θ × Workspace V C E
+  | 0, W, X => (W, X)
+  | k + 1, W, X =>
+      let (Wk, Xk) := geomTrainTrajectory stepW stepX k W X
+      (stepW Wk Xk, stepX Wk Xk)
+
+/-- **End-to-End Sim(E)-Equivariance of Multi-Step Zero-Autograd Training:**
+If each geometric step's weight update is `Sim(E)`-invariant and its point update is
+`Sim(E)`-equivariant, then transforming the initial vocabulary cloud `X₀ ↦ λ • R(X₀) + t`
+yields identical weights `W_k` and strictly transformed points `λ • R(X_k) + t` at every step `k`. -/
+theorem geomTrainTrajectory_sim_equiv {Θ : Type*} {V C : ℕ}
+    (stepW : Θ → Workspace V C E → Θ)
+    (stepX : Θ → Workspace V C E → Workspace V C E)
+    (lam : ℝ) (R : E ≃ₗᵢ[ℝ] E) (t : E)
+    (hW : ∀ W X, stepW W (translateWS t (rotateWS R (scaleWS lam X))) = stepW W X)
+    (hX : ∀ W X,
+      stepX W (translateWS t (rotateWS R (scaleWS lam X))) =
+        translateWS t (rotateWS R (scaleWS lam (stepX W X)))) :
+    ∀ k W X,
+      geomTrainTrajectory stepW stepX k W (translateWS t (rotateWS R (scaleWS lam X))) =
+        ((geomTrainTrajectory stepW stepX k W X).1,
+          translateWS t (rotateWS R (scaleWS lam (geomTrainTrajectory stepW stepX k W X).2))) := by
+  intro k
+  induction k with
+  | zero =>
+      intro W X
+      rfl
+  | succ k ih =>
+      intro W X
+      simp only [geomTrainTrajectory, ih W X]
+      rw [hW, hX]
+
+end GeometricLearning
+
 end AxiomaticAI

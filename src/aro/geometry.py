@@ -104,6 +104,10 @@ def zero_sum_contrast_matrix(num_axes: int, num_points: int, *, seed: int = 777)
             + "emergent spatial reference frame."
         )
         raise ValueError(msg)
+    # Design choice (Euclidean-respecting, not uniquely forced by secs. 20-21):
+    # To construct N linearly independent relational directions purely from existing
+    # vocabulary points (zero external coordinate axes), we break symmetry with a fixed
+    # zero-sum random contrast matrix (`seed=777`) before Gram-Schmidt orthogonalization.
     gen = torch.Generator().manual_seed(seed)
     weights = torch.randn((num_axes, num_points), generator=gen)
     centered = weights - weights.mean(dim=-1, keepdim=True)
@@ -132,6 +136,10 @@ def build_emergent_spatial_frame(emb: Tensor, contrast_weights: Tensor) -> Emerg
 
 def frame_role_axes(frame: EmergentSpatialFrame, num_channels: int) -> Tensor:
     """Tile the orthonormal spatial frame into `(num_channels, N)` scale-equivariant role axes."""
+    # Design choice (Euclidean-respecting, not uniquely forced by secs. 20-21):
+    # We tile the N emergent spatial frame axes across all C channels (scaled by vocab RMS)
+    # so paired bipolar role projections `w_role_pairs` have full C-channel capacity while
+    # transforming strictly equivariantly under Sim(N).
     dim = frame.q_axes.shape[0]
     reps = (num_channels + dim - 1) // dim
     scaled = frame.q_axes * (frame.vocab_scale.to(frame.q_axes.dtype) / math.sqrt(float(num_channels)))
@@ -151,6 +159,11 @@ def pairwise_rms_scale(
     ref_weight: float = 1e-4,
 ) -> Tensor:
     """Compute Sim(N)-equivariant RMS pairwise distance scale from squared distances `d2`."""
+    # Design choice (Euclidean-respecting, not uniquely forced by secs. 16/19/22):
+    # Instead of picking one discrete segment AB as the sec. 16 unit ruler, we normalize
+    # smoothly by the RMS pairwise distance over all existing prefix points (plus a small
+    # `ref_weight` fraction of the vocabulary RMS scale to prevent 0/0 at position 0 when
+    # only a single token exists). Preserves exact sec. 22 scale Flatness.
     if causal:
         seq_len = d2.shape[-1]
         prefix_sum = d2.cumsum(dim=-2).cumsum(dim=-1).diagonal(dim1=-2, dim2=-1)
@@ -281,6 +294,9 @@ def cosine_sim_dimless(u: Tensor, k: Tensor) -> tuple[Tensor, Tensor, Tensor]:
 
 def bounded_norm_ratio(nu: Tensor, nk: Tensor, max_ratio: float = 4.0) -> Tensor:
     """Compute scale- and rotation-invariant bounded norm ratio in [0, max_ratio)."""
+    # Design choice (Euclidean-respecting, not uniquely forced by secs. 22-23):
+    # Smoothly caps the scale-invariant length ratio ||u|| / ||k|| below `max_ratio` (4.0)
+    # via pure algebra so the Vector-Neuron block stays numerically stable when ||k|| -> 0.
     rho = safe_div(nu, nk)
     return rho / (1.0 + rho / max_ratio)
 
@@ -310,6 +326,8 @@ def alg_sigmoid(z: Tensor) -> Tensor:
 
 def alg_positive(raw: Tensor) -> Tensor:
     """Strictly positive algebraic map `(raw + sqrt(raw^2 + 1)) / 2 > 0` (zero `exp`)."""
+    # Design choice: purely algebraic positivity constraint for learned sharpness/time scalars
+    # so parameters remain strictly positive without invoking `exp` or `softplus`.
     return 0.5 * (raw + safe_sqrt(raw * raw + 1.0))
 
 
@@ -338,6 +356,12 @@ def alg_gap_weights(
     Evaluates `g_j = d2_j - min_m d2_m`, `w_j = (1 + beta * g_j / p)^(-p)` where `p = 2^log2_power`
     via repeated squaring (zero `exp`, zero `softmax`), and normalizes `w_j / sum_m w_m`.
     """
+    # Design choice (Euclidean-respecting, not uniquely forced by sec. 13):
+    # Subtracting `min_m d2_m` cancels shared baseline offsets via sec. 13 gaps (preventing
+    # severe calibration blowup when all candidates sit far from 0). The specific rational
+    # kernel `(1 + beta * g / p)^(-p)` and exponent `p = 2^log2_power` (16 in attention,
+    # 32 in readout) are empirical sharpness choices rather than unique axiom consequences;
+    # at large `p`, it behaves closely to `exp(-beta * g)` near `g = 0` with polynomial tails.
     d2_for_min = d2.masked_fill(~mask, float("inf")) if mask is not None else d2
     d2_min = d2_for_min.amin(dim=-1, keepdim=True)
     gap = (d2 - d2_min).clamp_min(0.0)

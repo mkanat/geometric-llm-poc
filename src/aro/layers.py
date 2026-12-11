@@ -127,6 +127,11 @@ class _AttnCallContext:
 class AlgebraicGapKernel(nn.Module):
     """Pure algebraic sec. 13 nearest-distance gap inverse-power kernel (zero `exp`, zero `softmax`)."""
 
+    # Design choice (Euclidean-respecting, not uniquely forced by sec. 13):
+    # Uses `(1 + beta * g / p)^(-p)` with `p = 2^log2_power` (default 16 = 4 squarings)
+    # and learned per-head sharpness `beta` to focus sharply across long contexts using
+    # only rational arithmetic; the specific functional form and exponent `p` are neural
+    # architecture choices rather than uniquely derived from the axioms.
     n_heads: int
     log2_power: int
     beta_raw: nn.Parameter
@@ -156,6 +161,12 @@ class AlgebraicGapKernel(nn.Module):
 
 def _apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
     """Multiply channel matrix `(C_out, C_in)` over `x: (B, L, C_in, N)`."""
+    # Design choice (Euclidean-respecting, not uniquely forced by secs. 1-24):
+    # Sec. 23 Roundness forbids arbitrary N x N matrices along spatial coordinates, so we
+    # represent each token as a constellation of C points in R^N and mix linearly across
+    # channels (`W @ X`, commuting with every R in O(N)) to get learnable neural capacity.
+    # Because `weight` has unconstrained real entries (not restricted to convex midpoints),
+    # outputs can step outside the convex hull of existing points.
     batch, seq_len, c_in, dim = x.shape
     out = torch.matmul(weight.to(x.dtype), x.reshape(batch * seq_len, c_in, dim))
     return out.reshape(batch, seq_len, weight.shape[0], dim)
@@ -735,6 +746,11 @@ class GeometricEquivariantBlock(nn.Module):
     @override
     def forward(self, x: Tensor, s: Tensor | None = None) -> tuple[Tensor, Tensor | None]:
         """Update `(B, L, C, N)` equivariantly and optional `(B, L, C_s)` invariantly."""
+        # Design choice (Euclidean-respecting Vector-Neuron FFN, not uniquely forced by secs. 1-24):
+        # Every ingredient (`cos_theta`, `alg_sigmoid`/`alg_tanh`, `bounded_norm_ratio`) is pure
+        # Sim(N)-equivariant Euclidean arithmetic, but the specific residual gating formula
+        # `g1(cos) * u + g2(cos) * bounded_norm_ratio(||u||, ||k||, 4.0) * k` with unconstrained
+        # channel matrices `w1, w2, w3` is a neural FFN choice for per-token nonlinearity.
         work_dtype = work_float_dtype(x.dtype)
         vc = x - causal_or_global_centroid(x, causal=self.cfg.causal)
         u = _apply_channel_matrix(self.w1, vc)

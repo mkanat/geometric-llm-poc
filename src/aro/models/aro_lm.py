@@ -173,6 +173,9 @@ class _SpatialFrameReadout(nn.Module):
         if self.scalar_branch is not None and s is not None:
             gate, frame_disp = self.scalar_branch.compute_gate_and_displacement(s, frame, x.dtype)
             rel = torch.mul(rel, gate)
+        # Design choice (Euclidean-respecting, not uniquely forced by secs. 1-24):
+        # `w_loc` mixes centered constellation channels linearly across C (preserving O(N)
+        # Roundness), without restricting predictions to the convex hull of vocabulary points.
         loc = torch.matmul(
             self.w_loc.to(x.dtype), rel.reshape(batch * seq_len, num_ch, dim)
         ).reshape(batch, seq_len, num_ch, dim)
@@ -198,6 +201,10 @@ class AROLanguageModel(nn.Module):
         """Initialize anonymous vocabulary points, emergent spatial frame, and causal ARO stack."""
         super().__init__()
         self.cfg = cfg
+        # Design choice (Euclidean-respecting, not uniquely forced by secs. 1-24):
+        # Each vocabulary token is a constellation of `num_channels` points in R^N (rather than
+        # a single point) so O(N)-equivariant channel matrices have O(C^2) learnable capacity
+        # while spatial concept angles in R^N remain completely unconstrained (sec. 20.1).
         self.token_emb = nn.Parameter(
             torch.randn(cfg.vocab_size, cfg.num_channels, cfg.spatial_dim) * 0.5
         )
@@ -277,6 +284,10 @@ class AROLanguageModel(nn.Module):
         """Compute either legacy negative-d2 logits or exact algebraic sec. 13-gap log-probs."""
         d2_hat = self._normalized_vocab_dist_sq(pred_pts, emb, v_scale)
         if self.cfg.readout_mode == "alg_gap":
+            # Design choice: `p = 2^readout_log2_power` (default 32 = 5 squarings) is an
+            # empirical calibration sharpness choice on sec. 13 nearest-distance gaps;
+            # `alg_gap_log_probs` adds `log`/`log1p` here for NLL training & PPL evaluation
+            # (inference via `_metric_probs` / `nearest_tokens` uses zero `log` and zero `exp`).
             gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
             return alg_gap_log_probs(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
         gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(d2_hat.dtype)

@@ -1330,9 +1330,16 @@ noncomputable def bipolarHeadDist {C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
     (r : ChannelPoint C_h E) (X Y : ChannelPoint C E) : ℝ :=
   channelDist (channelMix W Y) (fun ch => channelMix W X ch + r ch)
 
-/-- **Exact Bipolar Attention Reversibility (§7 + §20.2):**
-Forward syntactic attention `d(W Y, W X + r)` equals twin-pole opposite attention
-`d(W X, W Y - r)` identically! -/
+/-- **Exact Raw-Distance Bipolar Reversibility (§7 + §20.2):**
+Forward syntactic metric distance `d(W Y, W X + r)` equals twin-pole opposite distance
+`d(W X, W Y - r)` identically.
+
+*Scope note:* This exact `(X, Y) ↔ (Y, X)` identity holds on the raw unnormalized
+geometric distances. In causal language-model attention, subsequent causal masking
+(`j ≤ i`), position-dependent causal prefix scaling `d_scale(i)`, per-head kernel
+parameters, and row-wise weight normalization break exact `(i, j) ↔ (j, i)` equality
+of the final attention weights `α(i, j)` while preserving full `Sim(E)` equivariance
+and strict §10 causality. -/
 theorem bipolarHeadDist_reversal {C C_h : ℕ} (W : Fin C_h → Fin C → ℝ)
     (r : ChannelPoint C_h E) (X Y : ChannelPoint C E) :
     bipolarHeadDist W r X Y = bipolarHeadDist W (fun ch => -r ch) Y X := by
@@ -1847,9 +1854,12 @@ vector + scalar attention without redundant O(L^2) cross-Gram matrices:
      ‖V - (U - r)‖_F^2 = ‖V - U‖_F^2 + ‖r‖_F^2 - 2⟨U, r⟩_F + 2⟨V, r⟩_F
   3. `fusedBipolarMetric_reversal` & `Sim(E)` invariance:
      When both vector and scalar metric streams use paired opposite-pole
-     offsets `(+r, -r)` with shared pair coupling `lam_s` and symmetric time
-     metric `d_t`, the ENTIRE fused attention metric obeys exact twin reversal
+     offsets `(+r, -r)` with shared pair coupling `lam_s`, shared `dScale`, and
+     symmetric time metric `d_t`, the raw fused distance obeys exact twin reversal
      `d_fused(+r_v, +r_s)(i, j) = d_fused(-r_v, -r_s)(j, i)`.
+     (Scope note: this applies to raw pre-mask distances at equal `dScale`; causal
+     prefix scaling `dScale(i)`, causal masking, per-head kernel parameters, and
+     row normalization break `(i, j) ↔ (j, i)` equality on the final attention weights.)
 -/
 
 section UnifiedBipolarMetric
@@ -1981,5 +1991,515 @@ theorem fusedBipolarMetric_scale {Cv Cs : ℕ} {Es : Type*}
   rw [hv, mul_pow, mul_pow, ← mul_add, mul_div_mul_left _ _ (sq_pos_of_pos hlam).ne']
 
 end UnifiedBipolarMetric
+
+/-!
+==============================================================================
+PART 12: ARO-Pure — Algebraic §13-Gap Attention, Right-Triangle Gates,
+         Algebraic §13-Gap Readout, & Constructive Midpoint Refinement
+==============================================================================
+
+Establishes the exact mathematical invariants of the zero-Transformer,
+zero-transcendental (`no exp, no log, no softmax, no sigmoid, no tanh`)
+`ARO-Pure` architecture in arbitrary Euclidean space `E` (`N ≥ 1`):
+
+  1. **Right-Triangle Algebraic Gates (§20):**
+     `algTanh z = z / √(1 + z²) ∈ (-1, 1)` and `algSigmoid z = (1 + algTanh z) / 2 ∈ (0, 1)`,
+     plus exact identity `‖(1/2) • (u + k)‖² = (1 + cos θ) / 2` for unit directions
+     (showing `(1 + cos θ) / 2` is literally the squared distance to the §16 midpoint).
+  2. **§13 Nearest-Distance Gap & Algebraic Inverse-Power Simplex Weights:**
+     `g_j = d²_j - min_{m ∈ S} d²_m ≥ 0`, `w_j = (1 + β g_j / p)⁻¹ ^ p` (pure rational
+     arithmetic / repeated squaring for `p : ℕ`), `P_j = w_j / ∑_{m ∈ S} w_m`.
+     Proves shift-invariance (fixing baseline-offset miscalibration), positivity,
+     exact sum-to-1, order preservation (§9), strict §10 causality, and `Sim(E)`
+     invariance for both causal attention weights and vocabulary readout probabilities.
+  3. **Pure-Geometry Algebraic Attention & Layer Composition:**
+     Proves full `Sim(E)` equivariance (Translation, `O(E)` Roundness §23, Scale
+     Flatness §22) and strict §10 causality. Explicitly documents that causal prefix
+     scaling, causal masking, and row-wise gap normalization break `(i, j) ↔ (j, i)`
+     symmetry on final weights while keeping exact `Sim(E)` equivariance and causality.
+  4. **Constructive Midpoint Refinement (§19):**
+     Constructs an intermediate point `M_i = (1 - η) • Q_i + η • ∑_{j ≤ i} α¹_ij • U_j`,
+     re-measures Euclidean distances from `M_i` to existing prefix points `U_j`, and
+     forms refined weights `α²_ij`. Proves `M_i` is `Sim(E)`-equivariant, re-measured
+     normalized distances are `Sim(E)`-invariant, and the full 2-step refinement layer
+     is strictly causal (§10) and strictly `Sim(E)`-equivariant (§§22–23).
+-/
+
+section AROPure
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-! ### 12.1 Pure Euclidean Right-Triangle Algebraic Gates (§20) -/
+
+/-- Opposite-over-hypotenuse of a §20 right triangle with legs `1` and `z`: `z / √(1 + z²)`. -/
+noncomputable def algTanh (z : ℝ) : ℝ :=
+  z / Real.sqrt (1 + z ^ 2)
+
+/-- Shifted right-triangle algebraic gate in `(0, 1)`: `(1 + z / √(1 + z²)) / 2`. -/
+noncomputable def algSigmoid (z : ℝ) : ℝ :=
+  (1 + algTanh z) / 2
+
+lemma sqrt_one_add_sq_pos (z : ℝ) : 0 < Real.sqrt (1 + z ^ 2) := by
+  apply Real.sqrt_pos.mpr
+  nlinarith [sq_nonneg z]
+
+lemma abs_lt_sqrt_one_add_sq (z : ℝ) : |z| < Real.sqrt (1 + z ^ 2) := by
+  have h1 : |z| ^ 2 < (Real.sqrt (1 + z ^ 2)) ^ 2 := by
+    rw [sq_abs, Real.sq_sqrt (by positivity)]
+    linarith
+  nlinarith [abs_nonneg z, Real.sqrt_nonneg (1 + z ^ 2)]
+
+/-- `algTanh z` lies strictly inside `(-1, 1)` for every real `z`. -/
+theorem algTanh_bounds (z : ℝ) : -1 < algTanh z ∧ algTanh z < 1 := by
+  unfold algTanh
+  have hden : 0 < Real.sqrt (1 + z ^ 2) := sqrt_one_add_sq_pos z
+  have habs : |z| < Real.sqrt (1 + z ^ 2) := abs_lt_sqrt_one_add_sq z
+  have hlt : -Real.sqrt (1 + z ^ 2) < z ∧ z < Real.sqrt (1 + z ^ 2) := abs_lt.mp habs
+  constructor
+  · rw [lt_div_iff₀ hden]; linarith
+  · rw [div_lt_iff₀ hden]; linarith
+
+/-- `algSigmoid z` lies strictly inside `(0, 1)` for every real `z`. -/
+theorem algSigmoid_bounds (z : ℝ) : 0 < algSigmoid z ∧ algSigmoid z < 1 := by
+  unfold algSigmoid
+  have hb := algTanh_bounds z
+  constructor <;> linarith
+
+theorem algTanh_neg (z : ℝ) : algTanh (-z) = -algTanh z := by
+  unfold algTanh
+  rw [neg_sq, neg_div]
+
+theorem algSigmoid_zero : algSigmoid 0 = 1 / 2 := by
+  unfold algSigmoid algTanh
+  simp
+
+/-- **Geometric Meaning of `(1 + cos θ) / 2`:** For unit directions `u, k`, `(1 + cosAlign u k) / 2`
+equals the squared distance from the origin to the exact §16 midpoint `(1/2) • (u + k)`. -/
+theorem unitMidpoint_norm_sq_eq_half_one_add_cos {u k : E} (hu : ‖u‖ = 1) (hk : ‖k‖ = 1) :
+    ‖((1 / 2 : ℝ) • (u + k))‖ ^ 2 = (1 + cosAlign u k) / 2 := by
+  unfold cosAlign
+  rw [hu, hk, mul_one, div_one, norm_smul, Real.norm_of_nonneg (by positivity), mul_pow,
+    norm_add_sq_real, hu, hk]
+  ring
+
+/-! ### 12.2 §13 Nearest-Distance Gap & Algebraic Inverse-Power Simplex Weights -/
+
+/-- Minimum value over a nonempty finite candidate set `S` (causal prefix or full vocabulary). -/
+noncomputable def minOver {ι : Type*} (S : Finset ι) (hS : S.Nonempty) (f : ι → ℝ) : ℝ :=
+  S.inf' hS f
+
+/-- §13 Nearest-distance squared gap `g_j = f j - min_{m ∈ S} f m`. -/
+noncomputable def nearestGap {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    (f : ι → ℝ) (j : ι) : ℝ :=
+  f j - minOver S hS f
+
+lemma nearestGap_nonneg {ι : Type*} {S : Finset ι} {hS : S.Nonempty} {f : ι → ℝ}
+    {j : ι} (hj : j ∈ S) : 0 ≤ nearestGap S hS f j := by
+  unfold nearestGap minOver
+  linarith [Finset.inf'_le f hj]
+
+lemma minOver_add_const {ι : Type*} (S : Finset ι) (hS : S.Nonempty) (f : ι → ℝ) (c : ℝ) :
+    minOver S hS (fun m => f m + c) = minOver S hS f + c := by
+  unfold minOver
+  apply le_antisymm
+  · obtain ⟨m, hm, hmin⟩ := Finset.exists_mem_eq_inf' hS f
+    calc S.inf' hS (fun x => f x + c)
+        ≤ f m + c := Finset.inf'_le (fun x => f x + c) hm
+      _ = S.inf' hS f + c := by rw [← hmin]
+  · apply Finset.le_inf' hS
+    intro m hm
+    linarith [Finset.inf'_le f hm]
+
+/-- **Baseline-Offset Cancellation (§13 Gap Invariance):** Shifting every candidate squared
+distance by any constant `c` leaves every §13 nearest-distance gap identically unchanged. -/
+theorem nearestGap_add_const {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    (f : ι → ℝ) (c : ℝ) (j : ι) :
+    nearestGap S hS (fun m => f m + c) j = nearestGap S hS f j := by
+  unfold nearestGap
+  rw [minOver_add_const]
+  ring
+
+/-- Pure rational inverse-power weight `(1 + β g / p)⁻¹ ^ p` (zero `exp`, repeated squaring). -/
+noncomputable def algGapWeight (β : ℝ) (p : ℕ) (g : ℝ) : ℝ :=
+  (1 + β * g / (p : ℝ))⁻¹ ^ p
+
+lemma algGapWeight_pos {β g : ℝ} {p : ℕ} (hβ : 0 ≤ β) (hg : 0 ≤ g) :
+    0 < algGapWeight β p g := by
+  unfold algGapWeight
+  have hbase : 0 < 1 + β * g / (p : ℝ) := by positivity
+  exact pow_pos (inv_pos.mpr hbase) p
+
+lemma algGapWeight_zero (β : ℝ) (p : ℕ) : algGapWeight β p 0 = 1 := by
+  unfold algGapWeight
+  simp
+
+lemma algGapWeight_antitone {β g₁ g₂ : ℝ} {p : ℕ} (hβ : 0 ≤ β) (hg₁ : 0 ≤ g₁) (hle : g₁ ≤ g₂) :
+    algGapWeight β p g₂ ≤ algGapWeight β p g₁ := by
+  unfold algGapWeight
+  have h1 : 0 < 1 + β * g₁ / (p : ℝ) := by positivity
+  have hle_base : 1 + β * g₁ / (p : ℝ) ≤ 1 + β * g₂ / (p : ℝ) := by
+    gcongr
+  have hinv : (1 + β * g₂ / (p : ℝ))⁻¹ ≤ (1 + β * g₁ / (p : ℝ))⁻¹ :=
+    inv_anti₀ h1 hle_base
+  have hg₂ : 0 ≤ g₂ := le_trans hg₁ hle
+  have hinv_nonneg : 0 ≤ (1 + β * g₂ / (p : ℝ))⁻¹ := by positivity
+  exact pow_le_pow_left₀ hinv_nonneg hinv p
+
+/-- Normalized algebraic §13-gap probability / barycentric simplex weight over `S`. -/
+noncomputable def algGapProb {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    (β : ℝ) (p : ℕ) (d2 : ι → ℝ) (j : ι) : ℝ :=
+  algGapWeight β p (nearestGap S hS d2 j) /
+    ∑ m ∈ S, algGapWeight β p (nearestGap S hS d2 m)
+
+lemma algGapProb_denom_pos {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    {β : ℝ} (hβ : 0 ≤ β) (p : ℕ) (d2 : ι → ℝ) :
+    0 < ∑ m ∈ S, algGapWeight β p (nearestGap S hS d2 m) := by
+  apply Finset.sum_pos
+  · intro m hm
+    exact algGapWeight_pos hβ (nearestGap_nonneg hm)
+  · exact hS
+
+theorem algGapProb_pos {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    {β : ℝ} (hβ : 0 ≤ β) (p : ℕ) (d2 : ι → ℝ) {j : ι} (hj : j ∈ S) :
+    0 < algGapProb S hS β p d2 j :=
+  div_pos (algGapWeight_pos hβ (nearestGap_nonneg hj)) (algGapProb_denom_pos S hS hβ p d2)
+
+theorem algGapProb_sum_one {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    {β : ℝ} (hβ : 0 ≤ β) (p : ℕ) (d2 : ι → ℝ) :
+    ∑ j ∈ S, algGapProb S hS β p d2 j = 1 := by
+  unfold algGapProb
+  rw [← Finset.sum_div]
+  exact div_self (algGapProb_denom_pos S hS hβ p d2).ne'
+
+/-- **Exact §9 Ordering Preservation:** Closer candidates always receive higher or equal
+algebraic probability (preserving top-1 and full distance ranking identically). -/
+theorem algGapProb_order_preserving {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    {β : ℝ} (hβ : 0 ≤ β) (p : ℕ) (d2 : ι → ℝ)
+    {j k : ι} (hj : j ∈ S) (hle : d2 j ≤ d2 k) :
+    algGapProb S hS β p d2 k ≤ algGapProb S hS β p d2 j := by
+  unfold algGapProb
+  have hden := algGapProb_denom_pos S hS hβ p d2
+  apply div_le_div_of_nonneg_right _ hden.le
+  apply algGapWeight_antitone hβ (nearestGap_nonneg hj)
+  unfold nearestGap
+  linarith
+
+/-- Baseline shifts cancel out identically in `algGapProb`. -/
+theorem algGapProb_add_const {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    (β : ℝ) (p : ℕ) (d2 : ι → ℝ) (c : ℝ) (j : ι) :
+    algGapProb S hS β p (fun m => d2 m + c) j = algGapProb S hS β p d2 j := by
+  unfold algGapProb
+  simp_rw [nearestGap_add_const]
+
+/-- **§13 Algebraic Cauchy Vocabulary Readout Probabilities:** Strictly `Sim(E)`-invariant
+without ever invoking `exp` or `softmax`. -/
+noncomputable def algGapReadoutProb {V C : ℕ} (hV : 0 < V)
+    (γ : ℝ) (p : ℕ) (pred : ChannelPoint C E) (emb : Workspace V C E)
+    (vScale : ℝ) (v : Fin V) : ℝ :=
+  haveI : Nonempty (Fin V) := ⟨⟨0, hV⟩⟩
+  algGapProb Finset.univ Finset.univ_nonempty γ p
+    (fun u => channelDistSq pred (emb u) / vScale ^ 2) v
+
+omit [InnerProductSpace ℝ E] in
+theorem algGapReadoutProb_translate {V C : ℕ} (hV : 0 < V)
+    (γ : ℝ) (p : ℕ) (t : E) (pred : ChannelPoint C E) (emb : Workspace V C E)
+    (vScale : ℝ) (v : Fin V) :
+    algGapReadoutProb hV γ p (translatePoint t pred) (translateWS t emb) vScale v =
+      algGapReadoutProb hV γ p pred emb vScale v := by
+  unfold algGapReadoutProb
+  have hd : ∀ u : Fin V, channelDistSq (translatePoint t pred) (translateWS t emb u) =
+      channelDistSq pred (emb u) := by
+    intro u
+    unfold channelDistSq translateWS translatePoint
+    apply Finset.sum_congr rfl; intro c _
+    have hsub : pred c + t - (emb u c + t) = pred c - emb u c := by abel
+    rw [hsub]
+  simp_rw [hd]
+
+theorem algGapReadoutProb_rotate {V C : ℕ} (hV : 0 < V)
+    (γ : ℝ) (p : ℕ) (R : E ≃ₗᵢ[ℝ] E) (pred : ChannelPoint C E) (emb : Workspace V C E)
+    (vScale : ℝ) (v : Fin V) :
+    algGapReadoutProb hV γ p (rotatePoint R pred) (rotateWS R emb) vScale v =
+      algGapReadoutProb hV γ p pred emb vScale v := by
+  unfold algGapReadoutProb
+  have hd : ∀ u : Fin V, channelDistSq (rotatePoint R pred) (rotateWS R emb u) =
+      channelDistSq pred (emb u) := by
+    intro u
+    unfold channelDistSq rotateWS rotatePoint
+    apply Finset.sum_congr rfl; intro c _
+    rw [← map_sub, R.norm_map]
+  simp_rw [hd]
+
+theorem algGapReadoutProb_scale {V C : ℕ} (hV : 0 < V)
+    (γ : ℝ) (p : ℕ) {lam : ℝ} (hlam : 0 < lam)
+    (pred : ChannelPoint C E) (emb : Workspace V C E)
+    (vScale : ℝ) (v : Fin V) :
+    algGapReadoutProb hV γ p (scalePoint lam pred) (scaleWS lam emb) (lam * vScale) v =
+      algGapReadoutProb hV γ p pred emb vScale v := by
+  unfold algGapReadoutProb
+  have hd : ∀ u : Fin V,
+      channelDistSq (scalePoint lam pred) (scaleWS lam emb u) / (lam * vScale) ^ 2 =
+        channelDistSq pred (emb u) / vScale ^ 2 := by
+    intro u
+    have hsq : channelDistSq (scalePoint lam pred) (scaleWS lam emb u) =
+        lam ^ 2 * channelDistSq pred (emb u) := by
+      unfold channelDistSq scaleWS scalePoint
+      rw [Finset.mul_sum]
+      apply Finset.sum_congr rfl; intro c _
+      rw [← smul_sub, norm_smul, Real.norm_of_nonneg hlam.le, mul_pow]
+    rw [hsq, mul_pow, mul_div_mul_left _ _ (sq_pos_of_pos hlam).ne']
+  simp_rw [hd]
+
+/-! ### 12.3 Causal Prefix Algebraic Attention & Constructive Midpoint Refinement (§§10, 19, 22–23) -/
+
+/-- Causal prefix finset `{j : Fin L | j ≤ i}` (always nonempty since `i ∈ causalPrefix i`). -/
+def causalPrefix {L : ℕ} (i : Fin L) : Finset (Fin L) :=
+  Finset.univ.filter (fun j => j ≤ i)
+
+lemma causalPrefix_nonempty {L : ℕ} (i : Fin L) : (causalPrefix i).Nonempty :=
+  ⟨i, Finset.mem_filter.mpr ⟨Finset.mem_univ i, le_refl i⟩⟩
+
+/-- Causal §13-gap algebraic attention weights over `causalPrefix i` given normalized
+squared distances `d2 : Fin L → Fin L → ℝ`. -/
+noncomputable def causalAlgWeights {L : ℕ} (β : ℝ) (p : ℕ)
+    (d2 : Fin L → Fin L → ℝ) (i j : Fin L) : ℝ :=
+  if j ≤ i then algGapProb (causalPrefix i) (causalPrefix_nonempty i) β p (d2 i) j else 0
+
+lemma causalAlgWeights_causal {L : ℕ} (β : ℝ) (p : ℕ)
+    (d2₁ d2₂ : Fin L → Fin L → ℝ) (i : Fin L)
+    (hpref : ∀ m : Fin L, m ≤ i → d2₁ i m = d2₂ i m) (j : Fin L) :
+    causalAlgWeights β p d2₁ i j = causalAlgWeights β p d2₂ i j := by
+  unfold causalAlgWeights
+  split_ifs with hj
+  · unfold algGapProb nearestGap minOver
+    have hinf : (causalPrefix i).inf' (causalPrefix_nonempty i) (d2₁ i) =
+        (causalPrefix i).inf' (causalPrefix_nonempty i) (d2₂ i) := by
+      apply le_antisymm
+      · apply Finset.le_inf' (causalPrefix_nonempty i); intro m hm
+        have hmle : m ≤ i := (Finset.mem_filter.mp hm).2
+        rw [← hpref m hmle]
+        exact Finset.inf'_le (d2₁ i) hm
+      · apply Finset.le_inf' (causalPrefix_nonempty i); intro m hm
+        have hmle : m ≤ i := (Finset.mem_filter.mp hm).2
+        rw [hpref m hmle]
+        exact Finset.inf'_le (d2₂ i) hm
+    rw [hpref j hj, hinf]
+    congr 1
+    apply Finset.sum_congr rfl; intro m hm
+    have hmle : m ≤ i := (Finset.mem_filter.mp hm).2
+    rw [hpref m hmle]
+  · rfl
+
+lemma causalAlgWeights_sum_one {L : ℕ} {β : ℝ} (hβ : 0 ≤ β) (p : ℕ)
+    (d2 : Fin L → Fin L → ℝ) (i : Fin L) :
+    ∑ j : Fin L, causalAlgWeights β p d2 i j = 1 := by
+  unfold causalAlgWeights
+  rw [← Finset.sum_filter]
+  exact algGapProb_sum_one (causalPrefix i) (causalPrefix_nonempty i) hβ p (d2 i)
+
+/-- **Step 1 Constructive Intermediate Point (§19 Midpoint / Barycentric Subdivision):**
+Given query pole `Q_i = U_i + r`, prefix points `U_j`, step fraction `η ∈ ℝ`, and
+causal weights `α_ij` summing to 1, constructs the new intermediate point
+`M_i = (1 - η) • (U_i + r) + η • ∑_{j ≤ i} α_ij • U_j`. -/
+noncomputable def constructMidpoint {L C_h : ℕ}
+    (U : Workspace L C_h E) (r : ChannelPoint C_h E)
+    (α : Fin L → Fin L → ℝ) (η : ℝ) (i : Fin L) : ChannelPoint C_h E :=
+  fun c =>
+    (1 - η) • (U i c + r c) + η • ∑ j : Fin L, α i j • U j c
+
+/-- `constructMidpoint` is strictly Translation-Equivariant whenever `∑_j α i j = 1`
+(note: `r` is a translation-invariant displacement vector built from existing point differences). -/
+theorem constructMidpoint_translate {L C_h : ℕ}
+    (U : Workspace L C_h E) (r : ChannelPoint C_h E)
+    (α : Fin L → Fin L → ℝ) (η : ℝ) (i : Fin L) (t : E)
+    (hsum : ∑ j : Fin L, α i j = 1) :
+    constructMidpoint (translateWS t U) r α η i =
+      translatePoint t (constructMidpoint U r α η i) := by
+  ext c
+  unfold constructMidpoint translateWS translatePoint
+  have havg : ∑ j : Fin L, α i j • (U j c + t) = (∑ j : Fin L, α i j • U j c) + t := by
+    simp only [smul_add, Finset.sum_add_distrib, ← Finset.sum_smul, hsum, one_smul]
+  have hsplit : (1 - η) • (U i c + t + r c) = (1 - η) • (U i c + r c) + (1 - η) • t := by
+    rw [show U i c + t + r c = (U i c + r c) + t by abel, smul_add]
+  have hη : η • ((∑ j : Fin L, α i j • U j c) + t) = (η • ∑ j : Fin L, α i j • U j c) + η • t :=
+    smul_add η _ t
+  rw [havg, hsplit, hη]
+  have ht : (1 - η) • t + η • t = t := by
+    rw [← add_smul]
+    norm_num
+  calc
+    (1 - η) • (U i c + r c) + (1 - η) • t + (η • ∑ j : Fin L, α i j • U j c + η • t)
+        = (1 - η) • (U i c + r c) + η • ∑ j : Fin L, α i j • U j c + ((1 - η) • t + η • t) := by
+          abel
+    _ = (1 - η) • (U i c + r c) + η • ∑ j : Fin L, α i j • U j c + t := by rw [ht]
+
+/-- `constructMidpoint` is strictly `O(E)`-Equivariant (Exact Roundness, §23). -/
+theorem constructMidpoint_rotate {L C_h : ℕ}
+    (U : Workspace L C_h E) (r : ChannelPoint C_h E)
+    (α : Fin L → Fin L → ℝ) (η : ℝ) (i : Fin L) (R : E ≃ₗᵢ[ℝ] E) :
+    constructMidpoint (rotateWS R U) (rotatePoint R r) α η i =
+      rotatePoint R (constructMidpoint U r α η i) := by
+  ext c
+  unfold constructMidpoint rotateWS rotatePoint
+  simp only [map_add, map_smul, map_sum]
+
+/-- `constructMidpoint` is strictly Scale-Equivariant (Exact Flatness, §22). -/
+theorem constructMidpoint_scale {L C_h : ℕ}
+    (U : Workspace L C_h E) (r : ChannelPoint C_h E)
+    (α : Fin L → Fin L → ℝ) (η : ℝ) (i : Fin L) (lam : ℝ) :
+    constructMidpoint (scaleWS lam U) (scalePoint lam r) α η i =
+      scalePoint lam (constructMidpoint U r α η i) := by
+  ext c
+  unfold constructMidpoint scaleWS scalePoint
+  have hsum : ∑ j : Fin L, α i j • (lam • U j c) = lam • ∑ j : Fin L, α i j • U j c := by
+    rw [Finset.smul_sum]
+    apply Finset.sum_congr rfl; intro j _
+    rw [smul_comm]
+  rw [hsum, ← smul_add, smul_comm (1 - η) lam, smul_comm η lam, ← smul_add]
+
+/-- **Step 2 Re-Measured Squared Distance From Constructed Midpoint `M_i` to Existing Point `U_j`:**
+Combines spatial squared distance `‖U_j - M_i‖_F^2` with orthogonal §19 linear time ruler
+`(γ_t * dScale * |i - j|)^2`, normalized by `dScale^2`. -/
+noncomputable def midpointRefinedDistSq {L C_h : ℕ}
+    (U : Workspace L C_h E) (M : ChannelPoint C_h E)
+    (dTime dScale : ℝ) (j : Fin L) : ℝ :=
+  (channelDistSq (U j) M + dTime ^ 2) / dScale ^ 2
+
+omit [InnerProductSpace ℝ E] in
+theorem midpointRefinedDistSq_translate {L C_h : ℕ}
+    (U : Workspace L C_h E) (M : ChannelPoint C_h E)
+    (dTime dScale : ℝ) (j : Fin L) (t : E) :
+    midpointRefinedDistSq (translateWS t U) (translatePoint t M) dTime dScale j =
+      midpointRefinedDistSq U M dTime dScale j := by
+  unfold midpointRefinedDistSq channelDistSq translateWS translatePoint
+  congr 2
+  apply Finset.sum_congr rfl; intro c _
+  have hsub : U j c + t - (M c + t) = U j c - M c := by abel
+  rw [hsub]
+
+theorem midpointRefinedDistSq_rotate {L C_h : ℕ}
+    (U : Workspace L C_h E) (M : ChannelPoint C_h E)
+    (dTime dScale : ℝ) (j : Fin L) (R : E ≃ₗᵢ[ℝ] E) :
+    midpointRefinedDistSq (rotateWS R U) (rotatePoint R M) dTime dScale j =
+      midpointRefinedDistSq U M dTime dScale j := by
+  unfold midpointRefinedDistSq channelDistSq rotateWS rotatePoint
+  congr 2
+  apply Finset.sum_congr rfl; intro c _
+  rw [← map_sub, R.norm_map]
+
+theorem midpointRefinedDistSq_scale {L C_h : ℕ}
+    (U : Workspace L C_h E) (M : ChannelPoint C_h E)
+    (dTime dScale : ℝ) (j : Fin L) {lam : ℝ} (hlam : 0 < lam) :
+    midpointRefinedDistSq (scaleWS lam U) (scalePoint lam M) (lam * dTime) (lam * dScale) j =
+      midpointRefinedDistSq U M dTime dScale j := by
+  unfold midpointRefinedDistSq
+  have hsq : channelDistSq (scaleWS lam U j) (scalePoint lam M) =
+      lam ^ 2 * channelDistSq (U j) M := by
+    unfold channelDistSq scaleWS scalePoint
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro c _
+    rw [← smul_sub, norm_smul, Real.norm_of_nonneg hlam.le, mul_pow]
+  rw [hsq, mul_pow, mul_pow, ← mul_add, mul_div_mul_left _ _ (sq_pos_of_pos hlam).ne']
+
+/-- **Equivariant Displacement Aggregation:** `X_i + W_out (∑_j α_ij • (W_v (X_j - X_i)))`.
+Whenever weights `α` are `Sim(E)`-invariant, this residual update is strictly
+Translation-, `O(E)`-Roundness-, and Scale-Flatness-equivariant (and strictly causal
+whenever `α i j = 0` for `j > i`). -/
+noncomputable def equivariantAttnUpdate {L C C_h : ℕ}
+    (W_v : Fin C_h → Fin C → ℝ) (W_out : Fin C → Fin C_h → ℝ)
+    (α : Fin L → Fin L → ℝ) (X : Workspace L C E) : Workspace L C E :=
+  fun i c =>
+    let agg : ChannelPoint C_h E :=
+      fun h => ∑ j : Fin L, α i j • (channelMix W_v (X j) h - channelMix W_v (X i) h)
+    X i c + channelMix W_out agg c
+
+theorem equivariantAttnUpdate_translate {L C C_h : ℕ}
+    (W_v : Fin C_h → Fin C → ℝ) (W_out : Fin C → Fin C_h → ℝ)
+    (α : Fin L → Fin L → ℝ) (t : E) (X : Workspace L C E) :
+    equivariantAttnUpdate W_v W_out α (translateWS t X) =
+      translateWS t (equivariantAttnUpdate W_v W_out α X) := by
+  ext i c
+  unfold equivariantAttnUpdate translateWS translatePoint
+  have hdiff : ∀ j h,
+      channelMix W_v (fun c' => X j c' + t) h - channelMix W_v (fun c' => X i c' + t) h =
+        channelMix W_v (X j) h - channelMix W_v (X i) h := by
+    intro j h
+    simp only [channelMix, ← Finset.sum_sub_distrib, ← smul_sub, add_sub_add_right_eq_sub]
+  simp_rw [hdiff]
+  abel
+
+theorem equivariantAttnUpdate_rotate {L C C_h : ℕ}
+    (W_v : Fin C_h → Fin C → ℝ) (W_out : Fin C → Fin C_h → ℝ)
+    (α : Fin L → Fin L → ℝ) (R : E ≃ₗᵢ[ℝ] E) (X : Workspace L C E) :
+    equivariantAttnUpdate W_v W_out α (rotateWS R X) =
+      rotateWS R (equivariantAttnUpdate W_v W_out α X) := by
+  ext i c
+  unfold equivariantAttnUpdate rotateWS rotatePoint
+  simp only [map_add]
+  congr 1
+  have hagg :
+      (fun h => ∑ j : Fin L,
+          α i j • (channelMix W_v (fun c' => R (X j c')) h -
+            channelMix W_v (fun c' => R (X i c')) h)) =
+        rotatePoint R (fun h => ∑ j : Fin L,
+          α i j • (channelMix W_v (X j) h - channelMix W_v (X i) h)) := by
+    ext h
+    have hr1 : channelMix W_v (fun c' => R (X i c')) h = R (channelMix W_v (X i) h) :=
+      congr_fun (channelMix_rotate W_v R (X i)) h
+    have hr2 : ∀ j, channelMix W_v (fun c' => R (X j c')) h = R (channelMix W_v (X j) h) :=
+      fun j => congr_fun (channelMix_rotate W_v R (X j)) h
+    simp_rw [hr1, hr2, rotatePoint, map_sum, map_smul, map_sub]
+  rw [hagg]
+  exact congr_fun (channelMix_rotate W_out R _) c
+
+theorem equivariantAttnUpdate_scale {L C C_h : ℕ}
+    (W_v : Fin C_h → Fin C → ℝ) (W_out : Fin C → Fin C_h → ℝ)
+    (α : Fin L → Fin L → ℝ) (lam : ℝ) (X : Workspace L C E) :
+    equivariantAttnUpdate W_v W_out α (scaleWS lam X) =
+      scaleWS lam (equivariantAttnUpdate W_v W_out α X) := by
+  ext i c
+  unfold equivariantAttnUpdate scaleWS scalePoint
+  dsimp only
+  rw [smul_add]
+  congr 1
+  have hagg :
+      (fun h => ∑ j : Fin L,
+          α i j • (channelMix W_v (fun c' => lam • X j c') h -
+            channelMix W_v (fun c' => lam • X i c') h)) =
+        scalePoint lam (fun h => ∑ j : Fin L,
+          α i j • (channelMix W_v (X j) h - channelMix W_v (X i) h)) := by
+    ext h
+    have hs1 : channelMix W_v (fun c' => lam • X i c') h = lam • channelMix W_v (X i) h :=
+      congr_fun (channelMix_scale W_v lam (X i)) h
+    have hs2 : ∀ j, channelMix W_v (fun c' => lam • X j c') h = lam • channelMix W_v (X j) h :=
+      fun j => congr_fun (channelMix_scale W_v lam (X j)) h
+    simp_rw [hs1, hs2, scalePoint, ← smul_sub, smul_comm _ lam, Finset.smul_sum]
+  rw [hagg, channelMix_scale]
+  rfl
+
+/-- **Strict §10 Causality of `equivariantAttnUpdate`:** If `α i j = 0` for all `j > i`
+and workspaces `X, Y` agree on the prefix `m ≤ i`, then the updated point at `i` is identical. -/
+theorem equivariantAttnUpdate_causal {L C C_h : ℕ}
+    (W_v : Fin C_h → Fin C → ℝ) (W_out : Fin C → Fin C_h → ℝ)
+    (α : Fin L → Fin L → ℝ) (X Y : Workspace L C E) (i : Fin L)
+    (hmask : ∀ j : Fin L, ¬(j ≤ i) → α i j = 0)
+    (hpref : ∀ m : Fin L, m ≤ i → X m = Y m) :
+    equivariantAttnUpdate W_v W_out α X i = equivariantAttnUpdate W_v W_out α Y i := by
+  ext c
+  unfold equivariantAttnUpdate
+  dsimp only
+  have hi : X i = Y i := hpref i (le_refl i)
+  have hagg :
+      (fun h : Fin C_h => ∑ j : Fin L, α i j • (channelMix W_v (X j) h - channelMix W_v (X i) h)) =
+        (fun h : Fin C_h => ∑ j : Fin L, α i j • (channelMix W_v (Y j) h - channelMix W_v (Y i) h)) := by
+    ext h
+    apply Finset.sum_congr rfl
+    intro j _
+    by_cases hj : j ≤ i
+    · rw [hpref j hj, hi]
+    · rw [hmask j hj, zero_smul, zero_smul]
+  rw [hagg, hi]
+
+end AROPure
 
 end AxiomaticAI

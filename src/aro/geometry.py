@@ -1,0 +1,215 @@
+"""Core N-dimensional Euclidean geometric primitives for ARO.
+
+All primitives work in arbitrary spatial dimension N >= 1 and preserve exact
+Sim(N) = R^N rtimes (R_{>0} x O(N)) equivariance/invariance matching the formal
+Lean 4 proofs in `lean/AxiomaticAI.lean`.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING, Literal
+
+import torch
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+
+def work_float_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Select float64 for float64 inputs, otherwise float32 for metric stability."""
+    return torch.float64 if dtype == torch.float64 else torch.float32
+
+
+def safe_sqrt(x: Tensor, min_val: float = 1e-30) -> Tensor:
+    """Compute exact sqrt(x) for x > min_val and 0 elsewhere with finite zero grad.
+
+    Using double `torch.where` keeps `torch.compile` (Inductor AVX-512 fusion)
+    free of graph breaks while avoiding both `+ eps` scale bias and `0 * inf`
+    NaN gradients at exact zeros (such as diagonal distances D_ii = 0).
+    """
+    mask = x > min_val
+    safe_x = torch.where(mask, x, torch.ones_like(x))
+    return torch.where(mask, torch.sqrt(safe_x), torch.zeros_like(x))
+
+
+def safe_div(num: Tensor, den: Tensor, min_den: float = 1e-30) -> Tensor:
+    """Perform scale-faithful guarded division (exact wherever |den| > min_den)."""
+    mask = den.abs() > min_den
+    safe_den = torch.where(mask, den, torch.ones_like(den))
+    return torch.where(mask, num / safe_den, torch.zeros_like(num))
+
+
+def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
+    """Compute exact pairwise squared Frobenius distances for `(..., n, C, N)` points."""
+    work_dtype = work_float_dtype(u.dtype)
+    u_flat = u.flatten(-2)
+    # Run the heavy O(n^2 * C * N) Gram GEMM in native dtype (e.g. AVX-512 BF16),
+    # then accumulate ||u_i||^2 + ||u_j||^2 - 2<u_i, u_j> in fp32/fp64 for stability.
+    gram = torch.matmul(u_flat, u_flat.transpose(-1, -2)).to(work_dtype)
+    u_w = u_flat.to(work_dtype)
+    sq = (u_w * u_w).sum(dim=-1)
+    d2 = (sq.unsqueeze(-1) + sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
+    num_pts = u.shape[-3]
+    eye = torch.eye(num_pts, device=u.device, dtype=torch.bool)
+    return d2.masked_fill(eye, 0.0)
+
+
+def channel_pairwise_dist(u: Tensor) -> Tensor:
+    """Compute exact pairwise Frobenius distances `(..., n, n)` from `(..., n, C, N)`."""
+    return safe_sqrt(channel_pairwise_dist_sq(u))
+
+
+def pairwise_rms_scale(
+    d2: Tensor,
+    *,
+    causal: bool = False,
+    ref_scale: Tensor | None = None,
+    ref_weight: float = 1e-4,
+) -> Tensor:
+    """Compute Sim(N)-equivariant RMS pairwise distance scale from squared distances `d2`."""
+    if causal:
+        seq_len = d2.shape[-1]
+        prefix_sum = d2.cumsum(dim=-2).cumsum(dim=-1).diagonal(dim1=-2, dim2=-1)
+        counts = torch.arange(1, seq_len + 1, device=d2.device, dtype=d2.dtype)
+        mean_d2 = (prefix_sum / (counts * counts)).unsqueeze(-1)
+    else:
+        mean_d2 = d2.mean(dim=(-2, -1), keepdim=True)
+
+    if ref_scale is not None:
+        ref_d2 = (ref_scale.to(d2.dtype) ** 2) * ref_weight
+        while ref_d2.ndim < mean_d2.ndim:
+            ref_d2 = ref_d2.unsqueeze(-1)
+        mean_d2 = torch.add(mean_d2, ref_d2)
+
+    return safe_sqrt(mean_d2)
+
+
+def vocab_rms_scale(emb: Tensor) -> Tensor:
+    """Compute exact O(V * C * N) Sim(N)-equivariant RMS pairwise distance of `emb`."""
+    work_dtype = work_float_dtype(emb.dtype)
+    e = emb.to(work_dtype).flatten(-2)
+    centered = e - e.mean(dim=0, keepdim=True)
+    mean_d2 = 2.0 * (centered * centered).sum(dim=-1).mean()
+    return safe_sqrt(mean_d2)
+
+
+def causal_or_global_centroid(x: Tensor, *, causal: bool = False) -> Tensor:
+    """Compute translation-equivariant centroid `(B, L_or_1, 1, N)` of `x: (B, L, C, N)`."""
+    if not causal:
+        return x.mean(dim=(1, 2), keepdim=True)
+    tok_mean = x.mean(dim=2, keepdim=True)
+    seq_len = x.shape[1]
+    counts = torch.arange(1, seq_len + 1, device=x.device, dtype=x.dtype).view(1, seq_len, 1, 1)
+    return tok_mean.cumsum(dim=1) / counts
+
+
+def gram_schmidt_orthogonalize(vectors: Tensor, eps: float = 1e-12) -> Tensor:
+    """Perform differentiable Modified Gram-Schmidt orthogonalization in R^N for K <= N."""
+    num_axes, spatial_dim = vectors.shape[-2], vectors.shape[-1]
+    if num_axes > spatial_dim:
+        msg = (
+            f"Cannot construct {num_axes} mutually perpendicular axes in R^{spatial_dim}; "
+            + "need num_axes <= spatial_dim."
+        )
+        raise ValueError(msg)
+    orig_dtype = vectors.dtype
+    work_dtype = work_float_dtype(orig_dtype)
+    v = vectors.to(work_dtype)
+    basis: list[Tensor] = []
+    for k in range(num_axes):
+        u = v[..., k, :]
+        for q in basis:
+            proj = (u * q).sum(dim=-1, keepdim=True)
+            u = torch.sub(u, proj * q)
+        norm = safe_sqrt((u * u).sum(dim=-1, keepdim=True))
+        basis.append(safe_div(u, norm, min_den=eps))
+    return torch.stack(basis, dim=-2).to(orig_dtype)
+
+
+def random_orthogonal(
+    dim: int,
+    *,
+    include_reflection: bool = True,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.float32,
+    generator: torch.Generator | None = None,
+) -> Tensor:
+    """Sample a random orthogonal matrix R in O(dim) via Gaussian Gram-Schmidt."""
+    mat = torch.randn((dim, dim), device=device, dtype=dtype, generator=generator)
+    q = gram_schmidt_orthogonalize(mat)
+    if include_reflection and torch.rand((), device=device, generator=generator).item() < 0.5:
+        flip = torch.ones((dim, 1), device=device, dtype=dtype)
+        flip[(0, 0)] = -1.0
+        return q * flip
+    return q
+
+
+def build_equivariant_point_channels(
+    pts: Tensor,
+    num_channels: int,
+    role_ids: Tensor | None = None,
+) -> Tensor:
+    """Lift raw spatial coordinates `(B, n, N)` to Sim(N)-equivariant `(B, n, C, N)`."""
+    num_pts = pts.shape[1]
+    centroid = pts.mean(dim=1, keepdim=True)
+    if role_ids is None:
+        roles = torch.arange(1, num_pts + 1, device=pts.device, dtype=pts.dtype).view(
+            1, num_pts, 1, 1
+        )
+    else:
+        roles = (role_ids.to(pts.dtype) + 1.0).unsqueeze(-1).unsqueeze(-1)
+    c_idx = torch.linspace(-1.0, 1.0, num_channels, device=pts.device, dtype=pts.dtype).view(
+        1, 1, num_channels, 1
+    )
+    weights = 0.25 * c_idx * (roles / max(float(num_pts), 1.0))
+    return (1.0 - weights) * pts.unsqueeze(2) + weights * centroid.unsqueeze(2)
+
+
+def time_ruler_matrix(
+    seq_len: int,
+    *,
+    mode: Literal["linear", "log"] = "log",
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Compute 1D straight time ruler distances phi(|i - j|) (sections 18-19)."""
+    pos = torch.arange(seq_len, device=device, dtype=dtype)
+    diff = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs()
+    if mode == "linear":
+        return diff
+    return torch.log1p(diff)
+
+
+def check_triangle_inequality_defect(d_mat: Tensor) -> float:
+    """Return max violation max_{i,j,k}(D_ik - D_ij - D_jk), <= 0 for an exact metric."""
+    diff = d_mat.unsqueeze(1) - (d_mat.unsqueeze(2) + d_mat.unsqueeze(0))
+    return float(diff.max().clamp_min(0.0).item())
+
+
+def cosine_sim_dimless(u: Tensor, k: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute exact Sim(N)-invariant cos(u, k) and norms ||u||, ||k||."""
+    nu = safe_sqrt((u * u).sum(dim=-1, keepdim=True))
+    nk = safe_sqrt((k * k).sum(dim=-1, keepdim=True))
+    dot = (u * k).sum(dim=-1, keepdim=True)
+    cos_theta = safe_div(dot, nu * nk).clamp(-1.0, 1.0)
+    return cos_theta, nu, nk
+
+
+def bounded_norm_ratio(nu: Tensor, nk: Tensor, max_ratio: float = 4.0) -> Tensor:
+    """Compute scale- and rotation-invariant bounded norm ratio in [0, max_ratio)."""
+    rho = safe_div(nu, nk)
+    return rho / (1.0 + rho / max_ratio)
+
+
+def effective_angle_deg(v1: Tensor, v2: Tensor) -> float:
+    """Compute angle in degrees between two vectors in R^N."""
+    cos_val = float(
+        safe_div(
+            (v1 * v2).sum(),
+            safe_sqrt((v1 * v1).sum()) * safe_sqrt((v2 * v2).sum()),
+        )
+        .clamp(-1.0, 1.0)
+        .item()
+    )
+    return math.degrees(math.acos(cos_val))

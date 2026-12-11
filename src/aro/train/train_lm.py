@@ -1,0 +1,353 @@
+"""Track 2 training loop: ARO-LM vs. parameter-matched StandardGPTBaseline on real text."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Literal
+
+import torch
+from tokenizers import Tokenizer
+from torch.nn import functional as fn
+
+from aro.geometry import random_orthogonal
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.nn_utils import backward_loss, seed_all, step_optimizer
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from torch import Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class LMTrainConfig:
+    """Training hyperparameters for Track 2 language modeling."""
+
+    train_bin: Path
+    val_bin: Path
+    tokenizer_path: Path
+    checkpoint_path: Path
+    history_path: Path | None = None
+    seq_len: int = 128
+    batch_size: int = 32
+    steps: int = 1200
+    eval_every: int = 150
+    eval_batches: int = 16
+    lr: float = 3e-3
+    min_lr: float = 3e-4
+    warmup_steps: int = 100
+    weight_decay: float = 0.05
+    grad_clip: float = 1.0
+    use_bf16: bool = True
+    num_threads: int = 16
+    seed: int = 42
+
+
+@dataclass(frozen=True, slots=True)
+class LMTrainStepLog:
+    """Logged metrics at an evaluation checkpoint."""
+
+    step: int
+    train_loss: float
+    val_loss: float
+    val_ppl: float
+    tokens_per_sec: float
+
+
+@dataclass(frozen=True, slots=True)
+class LMTrainSummary:
+    """Final summary of a Track 2 LM training run."""
+
+    model_kind: Literal["aro", "gpt"]
+    num_params: int
+    final_val_loss: float
+    final_val_ppl: float
+    sim_invariance_error: float | None
+    elapsed_seconds: float
+    tokens_seen: int
+    history: list[LMTrainStepLog]
+    samples: dict[str, str]
+
+
+def load_token_tensor(path: Path) -> Tensor:
+    """Memory-map a flat uint16 binary token file directly as a 1D PyTorch tensor."""
+    n_tokens = path.stat().st_size // 2
+    return torch.from_file(str(path), shared=False, size=n_tokens, dtype=torch.uint16)
+
+
+def sample_lm_batch(
+    data: Tensor,
+    batch_size: int,
+    seq_len: int,
+    generator: torch.Generator,
+) -> tuple[Tensor, Tensor]:
+    """Sample `(inputs, targets)` of shape `(batch_size, seq_len)` from 1D token `data`."""
+    max_start = data.shape[0] - seq_len - 1
+    starts = torch.randint(0, max_start, (batch_size,), generator=generator)
+    offsets = torch.arange(seq_len + 1, dtype=torch.long).unsqueeze(0)
+    windows = data[starts.unsqueeze(1) + offsets].to(torch.long)
+    return windows[:, :-1], windows[:, 1:]
+
+
+def cosine_lr(step: int, cfg: LMTrainConfig) -> float:
+    """Compute linear-warmup cosine-decay learning rate for `step`."""
+    if step < cfg.warmup_steps:
+        return cfg.lr * float(step + 1) / float(max(1, cfg.warmup_steps))
+    denom = max(1, cfg.steps - cfg.warmup_steps)
+    progress = min(1.0, float(step - cfg.warmup_steps) / float(denom))
+    return cfg.min_lr + 0.5 * (cfg.lr - cfg.min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def _set_lr(opt: torch.optim.Optimizer, lr: float) -> None:
+    for group in opt.param_groups:
+        group["lr"] = lr
+
+
+def _forward_lm(model: AROLanguageModel | StandardGPTBaseline, x: Tensor) -> Tensor:
+    return model.forward(x)
+
+
+@torch.no_grad()
+def evaluate_lm(
+    model: AROLanguageModel | StandardGPTBaseline,
+    val_data: Tensor,
+    cfg: LMTrainConfig,
+) -> float:
+    """Evaluate mean validation cross-entropy loss over deterministic batches."""
+    _ = model.eval()
+    gen = torch.Generator().manual_seed(cfg.seed + 999)
+    total = 0.0
+    for _ in range(cfg.eval_batches):
+        xb, yb = sample_lm_batch(val_data, cfg.batch_size, cfg.seq_len, gen)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
+            logits = _forward_lm(model, xb)
+            loss = fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+        total += float(loss.item())
+    _ = model.train(mode=True)
+    return total / float(cfg.eval_batches)
+
+
+@torch.no_grad()
+def measure_lm_sim_invariance(model: AROLanguageModel, sample_ids: Tensor) -> float:
+    """Measure exact end-to-end Sim(N) logit invariance of a trained `AROLanguageModel`."""
+    _ = model.eval()
+    dim = model.cfg.spatial_dim
+    base_logits = model.forward(sample_ids)
+    gen = torch.Generator().manual_seed(1234)
+    rot = random_orthogonal(dim, include_reflection=True, dtype=model.token_emb.dtype, generator=gen)
+    shift = torch.randn((1, 1, dim), dtype=model.token_emb.dtype, generator=gen) * 100.0
+    emb_t = (model.token_emb * 50.0) @ rot.T + shift
+    trans_logits = model.forward(sample_ids, emb_override=emb_t)
+    return float((base_logits - trans_logits).abs().max().item())
+
+
+@torch.no_grad()
+def generate_samples(
+    model: AROLanguageModel | StandardGPTBaseline,
+    tokenizer: Tokenizer,
+    prompts: list[str],
+    *,
+    max_new_tokens: int = 32,
+) -> dict[str, str]:
+    """Generate deterministic greedy completions for `prompts`."""
+    _ = model.eval()
+    out: dict[str, str] = {}
+    for prompt in prompts:
+        ids = tokenizer.encode(prompt).ids
+        inp = torch.tensor([ids], dtype=torch.long)
+        gen_row = model.generate(inp, max_new_tokens=max_new_tokens, temperature=0.0)[0]
+        gen_ids = [int(tok.item()) for tok in gen_row]
+        out[prompt] = tokenizer.decode(gen_ids)
+    return out
+
+
+def _save_checkpoint(
+    model: AROLanguageModel | StandardGPTBaseline,
+    model_kind: Literal["aro", "gpt"],
+    summary: LMTrainSummary,
+    cfg: LMTrainConfig,
+) -> None:
+    cfg.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {
+        "model_kind": model_kind,
+        "model_cfg": asdict(model.cfg),
+        "state_dict": model.state_dict(),
+        "summary": asdict(summary),
+    }
+    torch.save(payload, cfg.checkpoint_path)
+    if cfg.history_path is not None:
+        cfg.history_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = cfg.history_path.write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class _StepRunner:
+    """Bundled model, compiled forward callable, and optimizer for training steps."""
+
+    model: AROLanguageModel | StandardGPTBaseline
+    forward_fn: Callable[[Tensor], Tensor]
+    opt: torch.optim.Optimizer
+
+
+def _run_train_step(
+    runner: _StepRunner,
+    train_data: Tensor,
+    cfg: LMTrainConfig,
+    generator: torch.Generator,
+) -> float:
+    """Execute one forward/backward/clip/optimizer step and return scalar train loss."""
+    xb, yb = sample_lm_batch(train_data, cfg.batch_size, cfg.seq_len, generator)
+    runner.opt.zero_grad()
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
+        logits = runner.forward_fn(xb)
+        loss = fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+    backward_loss(loss)
+    _ = torch.nn.utils.clip_grad_norm_(runner.model.parameters(), cfg.grad_clip)
+    step_optimizer(runner.opt)
+    return float(loss.item())
+
+
+@dataclass(frozen=True, slots=True)
+class _FinalizeContext:
+    """Internal bundle keeping `_finalize_summary` parameter count concise."""
+
+    model: AROLanguageModel | StandardGPTBaseline
+    model_kind: Literal["aro", "gpt"]
+    val_data: Tensor
+    cfg: LMTrainConfig
+    history: list[LMTrainStepLog]
+    elapsed: float
+    prompts: list[str] | None
+
+
+def _finalize_summary(ctx: _FinalizeContext) -> LMTrainSummary:
+    """Build final `LMTrainSummary`, samples, and Sim(N) invariance measurement."""
+    tokenizer = Tokenizer.from_file(str(ctx.cfg.tokenizer_path))
+    sample_prompts = (
+        ctx.prompts
+        if ctx.prompts is not None
+        else [
+            "Once upon a time, a little girl named Lily",
+            "The big dog ran to the park and",
+        ]
+    )
+    samples = generate_samples(ctx.model, tokenizer, sample_prompts, max_new_tokens=24)
+    sim_err: float | None = None
+    if isinstance(ctx.model, AROLanguageModel):
+        xb_check, _ = sample_lm_batch(
+            ctx.val_data, 2, min(16, ctx.cfg.seq_len), torch.Generator().manual_seed(0)
+        )
+        sim_err = measure_lm_sim_invariance(ctx.model, xb_check)
+
+    final_val = ctx.history[-1].val_loss
+    return LMTrainSummary(
+        model_kind=ctx.model_kind,
+        num_params=sum(p.numel() for p in ctx.model.parameters()),
+        final_val_loss=final_val,
+        final_val_ppl=math.exp(min(20.0, final_val)),
+        sim_invariance_error=sim_err,
+        elapsed_seconds=ctx.elapsed,
+        tokens_seen=ctx.cfg.steps * ctx.cfg.batch_size * ctx.cfg.seq_len,
+        history=ctx.history,
+        samples=samples,
+    )
+
+
+def train_language_model(
+    model: AROLanguageModel | StandardGPTBaseline,
+    model_kind: Literal["aro", "gpt"],
+    cfg: LMTrainConfig,
+    prompts: list[str] | None = None,
+    *,
+    forward_fn: Callable[[Tensor], Tensor] | None = None,
+) -> LMTrainSummary:
+    """Train either `AROLanguageModel` or `StandardGPTBaseline` on binarized real text."""
+    torch.set_num_threads(cfg.num_threads)
+    seed_all(cfg.seed)
+    train_data = load_token_tensor(cfg.train_bin)
+    val_data = load_token_tensor(cfg.val_bin)
+    runner = _StepRunner(
+        model=model,
+        forward_fn=forward_fn if forward_fn is not None else model.forward,
+        opt=torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay),
+    )
+    gen = torch.Generator().manual_seed(cfg.seed)
+    history: list[LMTrainStepLog] = []
+    t_start = time.perf_counter()
+    last_eval_t = t_start
+    steps_since_eval = 0
+
+    _ = model.train(mode=True)
+    for step in range(1, cfg.steps + 1):
+        _set_lr(runner.opt, cosine_lr(step - 1, cfg))
+        train_loss = _run_train_step(runner, train_data, cfg, gen)
+        steps_since_eval += 1
+
+        if step == 1 or step % cfg.eval_every == 0 or step == cfg.steps:
+            tps = (steps_since_eval * cfg.batch_size * cfg.seq_len) / max(
+                1e-6, time.perf_counter() - last_eval_t
+            )
+            val_loss = evaluate_lm(model, val_data, cfg)
+            entry = LMTrainStepLog(
+                step=step,
+                train_loss=train_loss,
+                val_loss=val_loss,
+                val_ppl=math.exp(min(20.0, val_loss)),
+                tokens_per_sec=tps,
+            )
+            history.append(entry)
+            print(
+                f"[{model_kind.upper()}] step {step:4d}/{cfg.steps} | "
+                + f"train={entry.train_loss:.3f} val={entry.val_loss:.3f} "
+                + f"ppl={entry.val_ppl:.2f} | {tps:,.0f} tok/s"
+            )
+            last_eval_t = time.perf_counter()
+            steps_since_eval = 0
+
+    summary = _finalize_summary(
+        _FinalizeContext(
+            model=model,
+            model_kind=model_kind,
+            val_data=val_data,
+            cfg=cfg,
+            history=history,
+            elapsed=time.perf_counter() - t_start,
+            prompts=prompts,
+        )
+    )
+    _save_checkpoint(model, model_kind, summary, cfg)
+    return summary
+
+
+def build_matched_lm_pair(
+    vocab_size: int,
+    max_seq_len: int = 128,
+) -> tuple[AROLanguageModel, StandardGPTBaseline]:
+    """Create parameter-matched (~5.8M) `AROLanguageModel` and `StandardGPTBaseline`."""
+    aro_cfg = AROLMConfig(
+        vocab_size=vocab_size,
+        max_seq_len=max_seq_len,
+        num_channels=24,
+        spatial_dim=8,
+        n_layers=6,
+        n_heads=6,
+        scalar_dim=228,
+        scalar_mult=4,
+        dropout=0.05,
+        time_ruler_mode="log",
+    )
+    gpt_cfg = GPTConfig(
+        vocab_size=vocab_size,
+        max_seq_len=max_seq_len,
+        d_model=228,
+        n_layers=6,
+        n_heads=6,
+        ffn_mult=4,
+        dropout=0.05,
+    )
+    return AROLanguageModel(aro_cfg), StandardGPTBaseline(gpt_cfg)

@@ -3,14 +3,17 @@
 Evaluates trained `AROLanguageModel` and `StandardGPTBaseline` checkpoints head-to-head
 beyond in-distribution validation perplexity, emitting full per-item geometric
 observation reports for BOTH right and wrong answers:
-  1. Length Extrapolation (secs. 18-19 Straight Time Ruler vs. RoPE) at 0.5x..4x train length.
-  2. Zero-Shot Natural-Language Minimal-Pair Reasoning (Contradiction, Multi-Hop Transitivity,
-     Entity Binding under Distractors, and Asymmetric Role Comprehension) with full
-     workspace telemetry: Euclidean distances, (P_pred, E_right, E_wrong) triangle & angle,
-     nearest top-k concept points, attended prompt tokens with metric gaps d_hat, paired
-     bipolar pole targets, and sec. 17 Non-Coincidence energy.
-  3. Controlled Natural-Language Reversal Curse Fine-Tuning Probe (sec. 7, sec. 20.2)
-     with forward and reverse per-fact observation traces.
+  1. Legacy Length Extrapolation (0.5x..4x train length, kept for continuity).
+  2. Identical-Target Context Comparison: evaluates the exact same target tokens
+     under varying preceding context lengths, reporting PPL, next-token accuracy,
+     and fraction of windows improved over the shortest context.
+  3. Legacy Zero-Shot Minimal-Pair Reasoning (Contradiction, Transitivity,
+     Entity Binding, Role Comprehension — kept for continuity).
+  4. Strengthened Counterbalanced 2x2 Reasoning & Distant-Information Retrieval:
+     swaps participants/assignments and queries both directions so recency and
+     frequency heuristics score 0% on all-variations consistency, plus explicit
+     distant-fact retrieval both inside and beyond training context length.
+  5. Controlled Natural-Language Reversal Curse Fine-Tuning Probe.
 """
 
 from __future__ import annotations
@@ -29,6 +32,18 @@ from aro.cli import load_lm_checkpoint
 from aro.geometry import safe_div, safe_sqrt
 from aro.models.aro_lm import AROLanguageModel
 from aro.nn_utils import backward_loss, seed_all, step_optimizer
+from aro.train.reasoning_suites import (
+    CounterbalancedScenario,
+    MinimalPair,
+    build_contradiction_pairs,
+    build_counterbalanced_binding_scenarios,
+    build_counterbalanced_role_scenarios,
+    build_counterbalanced_transitivity_scenarios,
+    build_distant_retrieval_scenarios,
+    build_entity_binding_pairs,
+    build_role_comprehension_pairs,
+    build_transitivity_pairs,
+)
 from aro.train.train_lm import load_token_tensor, sample_lm_batch
 
 if TYPE_CHECKING:
@@ -37,14 +52,41 @@ if TYPE_CHECKING:
     from aro.models.aro_lm import LMWorkspaceOutput
     from aro.models.baselines import StandardGPTBaseline
 
-
-@dataclass(frozen=True, slots=True)
-class MinimalPair:
-    """One natural-language minimal pair `(prompt, correct_cont, wrong_cont)`."""
-
-    prompt: str
-    correct: str
-    wrong: str
+__all__ = [
+    "AttendedToken",
+    "BipolarPairFocus",
+    "CounterbalancedScenario",
+    "CounterbalancedSuiteResult",
+    "GeometricObservation",
+    "IdenticalTargetPoint",
+    "LengthExtrapPoint",
+    "MinimalPair",
+    "MinimalPairObservation",
+    "MinimalPairResult",
+    "ModelReasoningReport",
+    "NLReversalResult",
+    "ReasoningEvalConfig",
+    "ReversalFactObservation",
+    "ScenarioEvaluation",
+    "TokenPrediction",
+    "build_contradiction_pairs",
+    "build_counterbalanced_binding_scenarios",
+    "build_counterbalanced_role_scenarios",
+    "build_counterbalanced_transitivity_scenarios",
+    "build_distant_retrieval_scenarios",
+    "build_entity_binding_pairs",
+    "build_role_comprehension_pairs",
+    "build_transitivity_pairs",
+    "compare_checkpoints_reasoning",
+    "evaluate_counterbalanced_suite",
+    "evaluate_identical_target_context",
+    "evaluate_length_extrapolation",
+    "evaluate_minimal_pairs",
+    "evaluate_model_reasoning",
+    "evaluate_nl_reversal_curse",
+    "format_observation_report",
+    "format_reasoning_comparison",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +175,19 @@ class LengthExtrapPoint:
 
 
 @dataclass(frozen=True, slots=True)
+class IdenticalTargetPoint:
+    """Validation metrics on identical target tokens across varying preceding context lengths."""
+
+    context_len: int
+    target_len: int
+    num_windows: int
+    mean_loss: float
+    ppl: float
+    next_token_acc: float
+    improved_over_shortest_frac: float
+
+
+@dataclass(frozen=True, slots=True)
 class MinimalPairResult:
     """Zero-shot minimal-pair accuracy, margin, and full per-item observations."""
 
@@ -141,6 +196,30 @@ class MinimalPairResult:
     accuracy: float
     mean_margin: float
     observations: list[MinimalPairObservation]
+
+
+@dataclass(frozen=True, slots=True)
+class ScenarioEvaluation:
+    """Result for one counterbalanced scenario across all matched variations."""
+
+    scenario_id: str
+    all_correct: bool
+    accuracy: float
+    mean_margin: float
+    observations: list[MinimalPairObservation]
+
+
+@dataclass(frozen=True, slots=True)
+class CounterbalancedSuiteResult:
+    """Aggregate accuracy and all-variations logical consistency for a counterbalanced suite."""
+
+    category: str
+    num_scenarios: int
+    num_questions: int
+    question_accuracy: float
+    all_variations_accuracy: float
+    mean_margin: float
+    scenarios: list[ScenarioEvaluation]
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +242,9 @@ class ModelReasoningReport:
     num_params: int
     top_k: int
     length_extrapolation: list[LengthExtrapPoint]
+    identical_target_context: list[IdenticalTargetPoint]
     minimal_pairs: list[MinimalPairResult]
+    counterbalanced_suites: list[CounterbalancedSuiteResult]
     nl_reversal: NLReversalResult
 
 
@@ -174,151 +255,16 @@ class ReasoningEvalConfig:
     seq_lengths: tuple[int, ...] = (64, 128, 256, 384, 512)
     extrap_batches: int = 8
     extrap_batch_size: int = 8
+    identical_context_lengths: tuple[int, ...] = (128, 256, 384, 512)
+    identical_target_len: int = 128
+    identical_num_windows: int = 64
+    distant_in_range_repeats: int = 1
+    distant_beyond_repeats: int = 4
     reversal_steps: int = 60
     reversal_lr: float = 5e-4
     top_k: int = 5
     seed: int = 42
     num_threads: int = 16
-
-
-def build_contradiction_pairs() -> list[MinimalPair]:
-    """Build 24 zero-shot consistency vs. direct contradiction minimal pairs."""
-    names = ("Lily", "Tom", "Sam", "Mia", "Ben", "Lucy")
-    templates = (
-        ("{n} was very happy, so {n} was not", " sad", " happy"),
-        ("{n} lost the red ball, so {n} felt very", " sad", " happy"),
-        ("{n} was very hungry, so mom gave {n} some", " food", " sleep"),
-        ("The sun was big and bright, and the sky was", " blue", " black"),
-    )
-    return [
-        MinimalPair(prompt=tmpl.format(n=name), correct=good, wrong=bad)
-        for name in names
-        for tmpl, good, bad in templates
-    ]
-
-
-def build_transitivity_pairs() -> list[MinimalPair]:
-    """Build 32 zero-shot 2-hop relational transitivity pairs (both forward and reverse)."""
-    triples = (
-        ("bear", "dog", "cat"),
-        ("lion", "rabbit", "mouse"),
-        ("dog", "duck", "frog"),
-        ("bird", "fish", "mouse"),
-    )
-    relations = (
-        ("bigger", "biggest", "smallest"),
-        ("taller", "tallest", "shortest"),
-        ("faster", "fastest", "slowest"),
-        ("older", "oldest", "youngest"),
-    )
-    pairs: list[MinimalPair] = []
-    for a, b, c in triples:
-        for comp, sup_hi, sup_lo in relations:
-            ctx = f"The {a} was {comp} than the {b}. The {b} was {comp} than the {c}."
-            pairs.extend(
-                [
-                    MinimalPair(
-                        prompt=f"{ctx} The {sup_hi} animal was the",
-                        correct=f" {a}",
-                        wrong=f" {c}",
-                    ),
-                    MinimalPair(
-                        prompt=f"{ctx} The {sup_lo} animal was the",
-                        correct=f" {c}",
-                        wrong=f" {a}",
-                    ),
-                ]
-            )
-    return pairs
-
-
-def build_entity_binding_pairs() -> list[MinimalPair]:
-    """Build 32 multi-entity attribute-binding pairs under 3 distractors (sec. 17)."""
-    stories = (
-        (("Lily", "red", "ball"), ("Tom", "blue", "hat"), ("Ben", "green", "cup"), ("Max", "yellow", "toy")),
-        (("Mia", "pink", "bag"), ("Sam", "white", "boat"), ("Anna", "black", "car"), ("Tim", "brown", "book")),
-        (("Jack", "green", "kite"), ("Lucy", "red", "cake"), ("Emma", "blue", "drum"), ("Leo", "yellow", "box")),
-        (("Tom", "white", "hat"), ("Lily", "brown", "bag"), ("Max", "pink", "cup"), ("Mia", "green", "ball")),
-    )
-    pairs: list[MinimalPair] = []
-    for entities in stories:
-        ctx = " ".join(f"{name} had a {color} {obj}." for name, color, obj in entities)
-        for idx, (name, color, obj) in enumerate(entities):
-            wrong_color = entities[(idx + 1) % len(entities)][1]
-            wrong_obj = entities[(idx + 2) % len(entities)][2]
-            pairs.extend(
-                [
-                    MinimalPair(
-                        prompt=f"{ctx} {name} looked at the {obj}. The {obj} was",
-                        correct=f" {color}",
-                        wrong=f" {wrong_color}",
-                    ),
-                    MinimalPair(
-                        prompt=f"{ctx} {name} wanted to play with the {color}",
-                        correct=f" {obj}",
-                        wrong=f" {wrong_obj}",
-                    ),
-                ]
-            )
-    return pairs
-
-
-def build_role_comprehension_pairs() -> list[MinimalPair]:
-    """Build 24 asymmetric subject/object role comprehension minimal pairs (sec. 7, sec. 20.2)."""
-    animal_pairs = (
-        ("dog", "cat"),
-        ("bear", "rabbit"),
-        ("lion", "mouse"),
-        ("bird", "frog"),
-    )
-    name_pairs = (
-        ("Lily", "Tom", "ball"),
-        ("Sam", "Mia", "hat"),
-        ("Ben", "Anna", "book"),
-        ("Jack", "Lucy", "cake"),
-    )
-    pairs: list[MinimalPair] = []
-    for a, b in animal_pairs:
-        pairs.extend(
-            [
-                MinimalPair(
-                    prompt=f"The big {a} chased the little {b}. The animal that ran away was the",
-                    correct=f" {b}",
-                    wrong=f" {a}",
-                ),
-                MinimalPair(
-                    prompt=f"The big {a} helped the little {b}. The animal that said thank you was the",
-                    correct=f" {b}",
-                    wrong=f" {a}",
-                ),
-            ]
-        )
-    for giver, recv, obj in name_pairs:
-        pairs.extend(
-            [
-                MinimalPair(
-                    prompt=f"{giver} gave a red {obj} to {recv}. Now the {obj} belongs to",
-                    correct=f" {recv}",
-                    wrong=f" {giver}",
-                ),
-                MinimalPair(
-                    prompt=f"{giver} made a warm cake for {recv}. The one who ate the cake was",
-                    correct=f" {recv}",
-                    wrong=f" {giver}",
-                ),
-                MinimalPair(
-                    prompt=f"{giver} read a funny book to {recv}. The one who listened was",
-                    correct=f" {recv}",
-                    wrong=f" {giver}",
-                ),
-                MinimalPair(
-                    prompt=f"{giver} found a blue {obj} and gave it to {recv}. Now {recv} has a",
-                    correct=f" {obj}",
-                    wrong=" tree",
-                ),
-            ]
-        )
-    return pairs
 
 
 def _triangle_angle_deg(d_a: float, d_b: float, d_opp: float) -> float:
@@ -490,6 +436,83 @@ def evaluate_length_extrapolation(
 
 
 @torch.no_grad()
+def _score_identical_windows(
+    model: AROLanguageModel | StandardGPTBaseline,
+    val_data: torch.Tensor,
+    end_positions: torch.Tensor,
+    ctx_len: int,
+    cfg: ReasoningEvalConfig,
+) -> tuple[list[float], float]:
+    """Score per-window losses and next-token accuracy on fixed target slices."""
+    per_window_losses: list[float] = []
+    correct_tokens = 0
+    total_tokens = 0
+    n_win = int(end_positions.shape[0])
+    target_len = cfg.identical_target_len
+    inp_offsets = torch.arange(-ctx_len, 0, dtype=torch.long).unsqueeze(0)
+    tgt_offsets = torch.arange(-target_len + 1, 1, dtype=torch.long).unsqueeze(0)
+    for start in range(0, n_win, cfg.extrap_batch_size):
+        ends = end_positions[start : start + cfg.extrap_batch_size].unsqueeze(1)
+        xb = val_data[ends + inp_offsets].to(torch.long)
+        yb = val_data[ends + tgt_offsets].to(torch.long)
+        tail_logits = model.forward(xb)[:, -target_len:, :]
+        vocab = tail_logits.shape[-1]
+        tok_losses = fn.cross_entropy(
+            tail_logits.reshape(-1, vocab),
+            yb.reshape(-1),
+            reduction="none",
+        ).view(xb.shape[0], target_len)
+        win_means = tok_losses.mean(dim=-1)
+        per_window_losses.extend(float(v.item()) for v in win_means)
+        preds = tail_logits.argmax(dim=-1)
+        correct_tokens += int((preds == yb).sum().item())
+        total_tokens += int(yb.numel())
+    return per_window_losses, float(correct_tokens) / float(total_tokens)
+
+
+@torch.no_grad()
+def evaluate_identical_target_context(
+    model: AROLanguageModel | StandardGPTBaseline,
+    val_data: torch.Tensor,
+    cfg: ReasoningEvalConfig,
+) -> list[IdenticalTargetPoint]:
+    """Compare context lengths on identical target slices, measuring PPL, acc, and win rate."""
+    _ = model.eval()
+    max_ctx = max(cfg.identical_context_lengths)
+    target_len = cfg.identical_target_len
+    gen = torch.Generator().manual_seed(cfg.seed + 7777)
+    end_positions = torch.randint(
+        max_ctx,
+        int(val_data.shape[0]) - 1,
+        (cfg.identical_num_windows,),
+        generator=gen,
+    )
+    baseline_losses: list[float] | None = None
+    points: list[IdenticalTargetPoint] = []
+    for ctx_len in cfg.identical_context_lengths:
+        win_losses, tok_acc = _score_identical_windows(model, val_data, end_positions, ctx_len, cfg)
+        mean_loss = sum(win_losses) / float(len(win_losses))
+        if baseline_losses is None:
+            baseline_losses = win_losses
+            improved_frac = 0.0
+        else:
+            wins = sum(1 for cur, base in zip(win_losses, baseline_losses, strict=True) if cur < base)
+            improved_frac = float(wins) / float(len(win_losses))
+        points.append(
+            IdenticalTargetPoint(
+                context_len=ctx_len,
+                target_len=target_len,
+                num_windows=cfg.identical_num_windows,
+                mean_loss=mean_loss,
+                ppl=math.exp(min(20.0, mean_loss)),
+                next_token_acc=tok_acc,
+                improved_over_shortest_frac=improved_frac,
+            )
+        )
+    return points
+
+
+@torch.no_grad()
 def _completion_log_prob(
     model: AROLanguageModel | StandardGPTBaseline,
     prompt_ids: list[int],
@@ -506,6 +529,34 @@ def _completion_log_prob(
 
 
 @torch.no_grad()
+def _score_one_minimal_pair(
+    model: AROLanguageModel | StandardGPTBaseline,
+    tokenizer: Tokenizer,
+    pair: MinimalPair,
+    top_k: int,
+) -> MinimalPairObservation:
+    """Evaluate and observe one minimal pair `(prompt, correct, wrong)`."""
+    p_ids = tokenizer.encode(pair.prompt).ids
+    good_ids = tokenizer.encode(pair.correct).ids
+    bad_ids = tokenizer.encode(pair.wrong).ids
+    lp_good = _completion_log_prob(model, p_ids, good_ids)
+    lp_bad = _completion_log_prob(model, p_ids, bad_ids)
+    margin = lp_good - lp_bad
+    top_preds, geom = _observe_prompt(model, tokenizer, p_ids, (good_ids[0], bad_ids[0]), top_k)
+    return MinimalPairObservation(
+        prompt=pair.prompt,
+        correct=pair.correct,
+        wrong=pair.wrong,
+        is_correct=margin > 0.0,
+        log_prob_correct=lp_good,
+        log_prob_wrong=lp_bad,
+        margin=margin,
+        top_predictions=top_preds,
+        geometry=geom,
+    )
+
+
+@torch.no_grad()
 def evaluate_minimal_pairs(
     model: AROLanguageModel | StandardGPTBaseline,
     tokenizer: Tokenizer,
@@ -516,41 +567,66 @@ def evaluate_minimal_pairs(
 ) -> MinimalPairResult:
     """Evaluate zero-shot minimal-pair accuracy, margin, and full per-item observations."""
     _ = model.eval()
-    correct_hits = 0
-    margin_sum = 0.0
-    observations: list[MinimalPairObservation] = []
-    for pair in pairs:
-        p_ids = tokenizer.encode(pair.prompt).ids
-        good_ids = tokenizer.encode(pair.correct).ids
-        bad_ids = tokenizer.encode(pair.wrong).ids
-        lp_good = _completion_log_prob(model, p_ids, good_ids)
-        lp_bad = _completion_log_prob(model, p_ids, bad_ids)
-        margin = lp_good - lp_bad
-        is_right = margin > 0.0
-        margin_sum += margin
-        if is_right:
-            correct_hits += 1
-        top_preds, geom = _observe_prompt(model, tokenizer, p_ids, (good_ids[0], bad_ids[0]), top_k)
-        observations.append(
-            MinimalPairObservation(
-                prompt=pair.prompt,
-                correct=pair.correct,
-                wrong=pair.wrong,
-                is_correct=is_right,
-                log_prob_correct=lp_good,
-                log_prob_wrong=lp_bad,
-                margin=margin,
-                top_predictions=top_preds,
-                geometry=geom,
-            )
-        )
-    n_pairs = len(pairs)
+    observations = [_score_one_minimal_pair(model, tokenizer, pair, top_k) for pair in pairs]
+    n_pairs = len(observations)
+    correct_hits = sum(1 for obs in observations if obs.is_correct)
+    margin_sum = sum(obs.margin for obs in observations)
     return MinimalPairResult(
         category=category,
         num_pairs=n_pairs,
         accuracy=float(correct_hits) / float(n_pairs),
         mean_margin=margin_sum / float(n_pairs),
         observations=observations,
+    )
+
+
+@torch.no_grad()
+def evaluate_counterbalanced_suite(
+    model: AROLanguageModel | StandardGPTBaseline,
+    tokenizer: Tokenizer,
+    category: str,
+    scenarios: list[CounterbalancedScenario],
+    *,
+    top_k: int = 5,
+) -> CounterbalancedSuiteResult:
+    """Evaluate counterbalanced scenarios, reporting both per-question and all-consistent scores."""
+    _ = model.eval()
+    evals: list[ScenarioEvaluation] = []
+    total_q = 0
+    total_hits = 0
+    total_margin = 0.0
+    all_right_scenarios = 0
+    for scenario in scenarios:
+        obs_list = [
+            _score_one_minimal_pair(model, tokenizer, pair, top_k)
+            for pair in scenario.variations
+        ]
+        n_var = len(obs_list)
+        hits = sum(1 for obs in obs_list if obs.is_correct)
+        m_sum = sum(obs.margin for obs in obs_list)
+        all_ok = hits == n_var
+        if all_ok:
+            all_right_scenarios += 1
+        total_q += n_var
+        total_hits += hits
+        total_margin += m_sum
+        evals.append(
+            ScenarioEvaluation(
+                scenario_id=scenario.scenario_id,
+                all_correct=all_ok,
+                accuracy=float(hits) / float(n_var),
+                mean_margin=m_sum / float(n_var),
+                observations=obs_list,
+            )
+        )
+    return CounterbalancedSuiteResult(
+        category=category,
+        num_scenarios=len(scenarios),
+        num_questions=total_q,
+        question_accuracy=float(total_hits) / float(total_q),
+        all_variations_accuracy=float(all_right_scenarios) / float(len(scenarios)),
+        mean_margin=total_margin / float(total_q),
+        scenarios=evals,
     )
 
 
@@ -672,6 +748,7 @@ def evaluate_model_reasoning(
     resolved = cfg if cfg is not None else ReasoningEvalConfig()
     torch.set_num_threads(resolved.num_threads)
     extrap = evaluate_length_extrapolation(model, val_data, resolved)
+    identical_ctx = evaluate_identical_target_context(model, val_data, resolved)
     mp_categories = [
         ("contradiction", build_contradiction_pairs()),
         ("transitivity", build_transitivity_pairs()),
@@ -682,13 +759,32 @@ def evaluate_model_reasoning(
         evaluate_minimal_pairs(model, tokenizer, name, pairs, top_k=resolved.top_k)
         for name, pairs in mp_categories
     ]
+    cb_categories = [
+        ("cb_roles", build_counterbalanced_role_scenarios()),
+        ("cb_transitivity", build_counterbalanced_transitivity_scenarios()),
+        ("cb_binding", build_counterbalanced_binding_scenarios()),
+        (
+            "distant_in_range",
+            build_distant_retrieval_scenarios(filler_repeats=resolved.distant_in_range_repeats),
+        ),
+        (
+            "distant_beyond",
+            build_distant_retrieval_scenarios(filler_repeats=resolved.distant_beyond_repeats),
+        ),
+    ]
+    cb_results = [
+        evaluate_counterbalanced_suite(model, tokenizer, name, scenarios, top_k=resolved.top_k)
+        for name, scenarios in cb_categories
+    ]
     rev = evaluate_nl_reversal_curse(model, tokenizer, resolved)
     return ModelReasoningReport(
         model_kind=model_kind,
         num_params=sum(p.numel() for p in model.parameters()),
         top_k=resolved.top_k,
         length_extrapolation=extrap,
+        identical_target_context=identical_ctx,
         minimal_pairs=mp_results,
+        counterbalanced_suites=cb_results,
         nl_reversal=rev,
     )
 
@@ -720,24 +816,53 @@ def format_reasoning_comparison(aro: ModelReasoningReport, gpt: ModelReasoningRe
     lines = [
         "=== Track 2B: Natural-Language Reasoning & Extrapolation "
         + f"(ARO {aro.num_params:,}p vs GPT {gpt.num_params:,}p, top_k={aro.top_k}) ===",
-        "1. Length Extrapolation (trained at seq_len=128) — Full PPL / Last-Quarter Tail PPL:",
+        "1. Legacy Length Extrapolation (trained at seq_len=128) — Full PPL / Tail PPL:",
     ]
     for a_pt, g_pt in zip(aro.length_extrapolation, gpt.length_extrapolation, strict=True):
         lines.append(
             f"   L={a_pt.seq_len:3d}: ARO {a_pt.full_ppl:6.2f} (tail {a_pt.tail_ppl:6.2f}) | "
             + f"GPT {g_pt.full_ppl:6.2f} (tail {g_pt.tail_ppl:6.2f})"
         )
-    lines.append("2. Zero-Shot Minimal-Pair Reasoning (Accuracy / Mean Log-Prob Margin):")
+    first_id = aro.identical_target_context[0]
+    n_targets = first_id.num_windows * first_id.target_len
+    lines.append(
+        f"2. Identical-Target Context Sweep ({n_targets:,} identical targets, "
+        + f"{first_id.num_windows}x{first_id.target_len}) — PPL / Top-1 Acc / Win% vs Shortest:"
+    )
+    for a_id, g_id in zip(
+        aro.identical_target_context, gpt.identical_target_context, strict=True
+    ):
+        lines.append(
+            f"   ctx={a_id.context_len:3d}: ARO {a_id.ppl:6.2f} ({a_id.next_token_acc * 100:5.2f}%, "
+            + f"impr={a_id.improved_over_shortest_frac * 100:4.1f}%) | "
+            + f"GPT {g_id.ppl:6.2f} ({g_id.next_token_acc * 100:5.2f}%, "
+            + f"impr={g_id.improved_over_shortest_frac * 100:4.1f}%)"
+        )
+    lines.append("3. Legacy Zero-Shot Minimal Pairs (Accuracy / Mean Margin):")
     for a_mp, g_mp in zip(aro.minimal_pairs, gpt.minimal_pairs, strict=True):
         lines.append(
             f"   {a_mp.category:<18s} ({a_mp.num_pairs:2d}p): "
             + f"ARO {a_mp.accuracy * 100:5.1f}% ({a_mp.mean_margin:+.2f}) | "
             + f"GPT {g_mp.accuracy * 100:5.1f}% ({g_mp.mean_margin:+.2f})"
         )
+    lines.append(
+        "4. Counterbalanced 2x2 Reasoning & Distant Retrieval "
+        + "(Question Acc / All-Variations Consistency / Margin):"
+    )
+    for a_cb, g_cb in zip(aro.counterbalanced_suites, gpt.counterbalanced_suites, strict=True):
+        a_all = round(a_cb.all_variations_accuracy * a_cb.num_scenarios)
+        g_all = round(g_cb.all_variations_accuracy * g_cb.num_scenarios)
+        lines.append(
+            f"   {a_cb.category:<18s} ({a_cb.num_scenarios:2d}s/{a_cb.num_questions:2d}q): "
+            + f"ARO {a_cb.question_accuracy * 100:5.1f}% all={a_all:2d}/{a_cb.num_scenarios:<2d} "
+            + f"({a_cb.mean_margin:+.2f}) | "
+            + f"GPT {g_cb.question_accuracy * 100:5.1f}% all={g_all:2d}/{g_cb.num_scenarios:<2d} "
+            + f"({g_cb.mean_margin:+.2f})"
+        )
     a_r, g_r = aro.nl_reversal, gpt.nl_reversal
     lines.extend(
         [
-            f"3. Natural-Language Reversal Curse ({a_r.num_facts} facts, {a_r.steps} fwd-only steps, "
+            f"5. Natural-Language Reversal Curse ({a_r.num_facts} facts, {a_r.steps} fwd-only steps, "
             + "12-way candidate recall):",
             f"   ARO fwd={a_r.forward_acc * 100:5.1f}% rev={a_r.reverse_acc * 100:5.1f}% "
             + f"(rev rank={a_r.reverse_mean_rank:.2f}) | "
@@ -779,6 +904,27 @@ def _format_geom_lines(geom: GeometricObservation | None) -> list[str]:
     ]
 
 
+def _append_pair_observations(
+    lines: list[str],
+    observations: list[MinimalPairObservation],
+    *,
+    top_k: int,
+    max_per_bucket: int,
+) -> None:
+    right_obs = [obs for obs in observations if obs.is_correct][:max_per_bucket]
+    wrong_obs = [obs for obs in observations if not obs.is_correct][:max_per_bucket]
+    for label, bucket in (("RIGHT", right_obs), ("WRONG", wrong_obs)):
+        for obs in bucket:
+            lines.extend(
+                [
+                    f"  [{label}] {obs.prompt!r} | right={obs.correct!r} ({obs.log_prob_correct:.2f}) "
+                    + f"vs wrong={obs.wrong!r} ({obs.log_prob_wrong:.2f}) | margin={obs.margin:+.2f}",
+                    f"      top-{top_k}: {_format_pred_list(obs.top_predictions)}",
+                    *_format_geom_lines(obs.geometry),
+                ]
+            )
+
+
 def format_observation_report(
     report: ModelReasoningReport,
     *,
@@ -790,22 +936,24 @@ def format_observation_report(
         + f"({report.num_params:,} params, top_k={report.top_k}) ==="
     ]
     for mp in report.minimal_pairs:
-        right_obs = [obs for obs in mp.observations if obs.is_correct][:max_per_bucket]
-        wrong_obs = [obs for obs in mp.observations if not obs.is_correct][:max_per_bucket]
         lines.append(
             f"\n[{mp.category}] acc={mp.accuracy * 100:.1f}% margin={mp.mean_margin:+.2f} "
             + f"(showing up to {max_per_bucket} RIGHT and {max_per_bucket} WRONG)"
         )
-        for label, bucket in (("RIGHT", right_obs), ("WRONG", wrong_obs)):
-            for obs in bucket:
-                lines.extend(
-                    [
-                        f"  [{label}] {obs.prompt!r} | right={obs.correct!r} ({obs.log_prob_correct:.2f}) "
-                        + f"vs wrong={obs.wrong!r} ({obs.log_prob_wrong:.2f}) | margin={obs.margin:+.2f}",
-                        f"      top-{report.top_k}: {_format_pred_list(obs.top_predictions)}",
-                        *_format_geom_lines(obs.geometry),
-                    ]
-                )
+        _append_pair_observations(
+            lines, mp.observations, top_k=report.top_k, max_per_bucket=max_per_bucket
+        )
+    for cb in report.counterbalanced_suites:
+        all_ok = round(cb.all_variations_accuracy * cb.num_scenarios)
+        lines.append(
+            f"\n[{cb.category}] q_acc={cb.question_accuracy * 100:.1f}% "
+            + f"all_consistent={all_ok}/{cb.num_scenarios} margin={cb.mean_margin:+.2f} "
+            + f"(showing up to {max_per_bucket} RIGHT and {max_per_bucket} WRONG)"
+        )
+        flat_obs = [obs for scen in cb.scenarios for obs in scen.observations]
+        _append_pair_observations(
+            lines, flat_obs, top_k=report.top_k, max_per_bucket=max_per_bucket
+        )
     lines.append("\n[nl_reversal] Forward & Reverse Observations:")
     for direction in ("forward", "reverse"):
         subset = [obs for obs in report.nl_reversal.observations if obs.direction == direction][

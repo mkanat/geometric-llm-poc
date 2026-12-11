@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import httpx
@@ -10,9 +11,12 @@ from aro.data.corpus import CorpusConfig, prepare_corpus
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.train.eval_lm_reasoning import (
+    CounterbalancedScenario,
     MinimalPair,
     ReasoningEvalConfig,
+    build_counterbalanced_role_scenarios,
     compare_checkpoints_reasoning,
+    evaluate_counterbalanced_suite,
     evaluate_minimal_pairs,
     evaluate_model_reasoning,
     format_observation_report,
@@ -35,9 +39,11 @@ def _make_tiny_checkpoints(tmp_path: Path) -> tuple[Path, Path, Path]:
         + "happy sad big small tall short fast slow old young "
         + "bigger biggest smaller smallest taller tallest shorter shortest "
         + "faster fastest slower slowest older oldest younger youngest "
-        + "food sleep tree sun bright sky chased helped gave made read found "
-        + "is the best friend of was not felt very gave some animal ran away "
-        + "now belongs to ate listened looked played with had wanted thank you.\n"
+        + "food sleep tree sun bright sky chased helped gave made read found hid "
+        + "is the best friend of was not felt very gave some animal ran away other kind "
+        + "now belongs to ate listened looked played with had wanted thank you got nice "
+        + "warm wind blew softly tall old trees park children laughed afternoon gentle "
+        + "clouds moved slowly quiet hills walked path enjoyed sunny day under later back.\n"
     ) * 40
     payload = vocab_corpus.encode("utf-8")
     data_dir = tmp_path / "data"
@@ -104,6 +110,11 @@ def test_track2b_reasoning_eval_end_to_end(
         seq_lengths=(8, 16),
         extrap_batches=1,
         extrap_batch_size=2,
+        identical_context_lengths=(8, 16),
+        identical_target_len=4,
+        identical_num_windows=4,
+        distant_in_range_repeats=1,
+        distant_beyond_repeats=1,
         reversal_steps=20,
         reversal_lr=5e-3,
         num_threads=2,
@@ -117,19 +128,75 @@ def test_track2b_reasoning_eval_end_to_end(
         output_path=out_json,
     )
     assert out_json.exists()
+    assert len(aro_rep.identical_target_context) == 2
+    assert len(aro_rep.counterbalanced_suites) == 5
+
     table = format_reasoning_comparison(aro_rep, gpt_rep)
     assert "Length Extrapolation" in table
+    assert "Identical-Target Context Sweep" in table
+    assert "Counterbalanced 2x2 Reasoning" in table
     assert "Reversal Curse" in table
 
     aro_obs_txt = format_observation_report(aro_rep, max_per_bucket=2)
     gpt_obs_txt = format_observation_report(gpt_rep, max_per_bucket=2)
     assert "bipolar poles:" in aro_obs_txt
+    assert "[cb_roles]" in aro_obs_txt
+    assert "[distant_beyond]" in aro_obs_txt
     assert "black-box dot-product baseline" in gpt_obs_txt
 
     # Exercise output_path=None and default cfg=None branches cleanly
     monkeypatch.setattr("aro.train.eval_lm_reasoning.ReasoningEvalConfig", lambda: eval_cfg)
     aro_rep2, _ = compare_checkpoints_reasoning(aro_ckpt, gpt_ckpt, data_dir, output_path=None)
     assert len(aro_rep2.minimal_pairs) == 4
+    assert len(aro_rep2.counterbalanced_suites) == 5
+
+
+def test_counterbalanced_recency_shortcut_impossible(tmp_path: Path) -> None:
+    scenarios = build_counterbalanced_role_scenarios()
+    assert len(scenarios) == 20
+    for scen in scenarios:
+        assert len(scen.variations) == 4
+        # A pure recency heuristic chooses whichever candidate appears later in the prompt.
+        hits = sum(
+            1
+            for pair in scen.variations
+            if pair.prompt.rfind(pair.correct.strip()) > pair.prompt.rfind(pair.wrong.strip())
+        )
+        assert hits == 2
+
+    # Exercise both all_correct=True and all_correct=False branches in evaluate_counterbalanced_suite
+    _, _, data_dir = _make_tiny_checkpoints(tmp_path)
+    tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
+    aro_small = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=256,
+            max_seq_len=16,
+            num_channels=6,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=16,
+        )
+    )
+    probe_pair = MinimalPair(prompt="Lily was very happy", correct=" sad", wrong=" dog")
+    probe_res = evaluate_minimal_pairs(aro_small, tok, "probe", [probe_pair])
+    win_pair = (
+        probe_pair
+        if probe_res.observations[0].is_correct
+        else MinimalPair(prompt=probe_pair.prompt, correct=probe_pair.wrong, wrong=probe_pair.correct)
+    )
+    lose_pair = MinimalPair(prompt=win_pair.prompt, correct=win_pair.wrong, wrong=win_pair.correct)
+    cb_res = evaluate_counterbalanced_suite(
+        aro_small,
+        tok,
+        "branch_check",
+        [
+            CounterbalancedScenario("all_pass", (win_pair, win_pair)),
+            CounterbalancedScenario("all_fail", (lose_pair, lose_pair)),
+        ],
+    )
+    assert math.isclose(cb_res.all_variations_accuracy, 0.5)
+    assert math.isclose(cb_res.question_accuracy, 0.5)
 
 
 def test_minimal_pair_and_degenerate_geometry_observations(
@@ -165,6 +232,11 @@ def test_minimal_pair_and_degenerate_geometry_observations(
         seq_lengths=(8,),
         extrap_batches=1,
         extrap_batch_size=2,
+        identical_context_lengths=(8,),
+        identical_target_len=4,
+        identical_num_windows=2,
+        distant_in_range_repeats=1,
+        distant_beyond_repeats=1,
         reversal_steps=2,
         num_threads=2,
     )

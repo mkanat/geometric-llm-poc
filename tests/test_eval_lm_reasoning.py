@@ -16,6 +16,8 @@ from aro.train.eval_lm_reasoning import (
     ReasoningEvalConfig,
     build_counterbalanced_role_scenarios,
     compare_checkpoints_reasoning,
+    evaluate_balanced_reversal,
+    evaluate_context_controls,
     evaluate_counterbalanced_suite,
     evaluate_minimal_pairs,
     evaluate_model_reasoning,
@@ -40,7 +42,7 @@ def _make_tiny_checkpoints(tmp_path: Path) -> tuple[Path, Path, Path]:
         + "bigger biggest smaller smallest taller tallest shorter shortest "
         + "faster fastest slower slowest older oldest younger youngest "
         + "food sleep tree sun bright sky chased helped gave made read found hid "
-        + "is the best friend of was not felt very gave some animal ran away other kind "
+        + "The partner of is the best friend of was not felt very gave some animal ran away other kind "
         + "now belongs to ate listened looked played with had wanted thank you got nice "
         + "warm wind blew softly tall old trees park children laughed afternoon gentle "
         + "clouds moved slowly quiet hills walked path enjoyed sunny day under later back.\n"
@@ -243,3 +245,44 @@ def test_minimal_pair_and_degenerate_geometry_observations(
     monkeypatch.setattr("aro.train.eval_lm_reasoning.ReasoningEvalConfig", lambda: eval_cfg)
     rep = evaluate_model_reasoning(aro_small, "aro", load_token_tensor(data_dir / "val.bin"), tok)
     assert torch.isfinite(torch.tensor(rep.length_extrapolation[0].tail_ppl))
+
+
+def test_context_controls_and_balanced_reversal(tmp_path: Path) -> None:
+    _, _, data_dir = _make_tiny_checkpoints(tmp_path)
+    tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
+    val_data = load_token_tensor(data_dir / "val.bin")
+    model = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=256,
+            max_seq_len=16,
+            num_channels=6,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=0,
+            time_ruler_mode="linear",
+            use_bipolar_roles=True,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+        )
+    )
+    cfg = ReasoningEvalConfig(
+        extrap_batch_size=2,
+        identical_context_lengths=(8, 16),
+        identical_target_len=8,
+        identical_num_windows=4,
+        reversal_steps=2,
+        num_threads=2,
+    )
+    ctrl = evaluate_context_controls(model, val_data, cfg)
+    assert ctrl.short_ctx == 8
+    assert ctrl.long_ctx == 16
+    assert ctrl.rolling_short_ppl > 0.0
+    assert ctrl.corrupted_oldest_ppl > 0.0
+
+    bal = evaluate_balanced_reversal(model, tok, cfg)
+    assert bal.num_facts == 6
+    assert 0.0 <= bal.forward_acc <= 1.0
+    assert 0.0 <= bal.reverse_acc <= 1.0
+    assert 1.0 <= bal.reverse_mean_rank <= 6.0

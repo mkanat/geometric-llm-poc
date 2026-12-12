@@ -65,3 +65,23 @@ def sample_next_token(
         scaled = scaled.masked_fill(scaled < cutoff, float("-inf"))
     probs = fn.softmax(scaled, dim=-1)
     return torch.multinomial(probs, num_samples=1, generator=generator)
+
+
+def sample_from_probs(
+    probs: Tensor,
+    *,
+    greedy: bool = False,
+    top_k: int = 40,
+    generator: torch.Generator | None = None,
+) -> Tensor:
+    """Sample `(B, 1)` next token IDs directly from normalized probabilities (zero `exp`/`log`)."""
+    if greedy:
+        return probs.argmax(dim=-1, keepdim=True)
+    filtered = probs
+    if top_k > 0:
+        k = min(top_k, probs.shape[-1])
+        top_vals = torch.topk(probs, k=k, dim=-1).values
+        cutoff = top_vals[:, -1:].expand_as(probs)
+        filtered = probs.masked_fill(probs < cutoff, 0.0)
+        filtered = filtered.div(filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12))
+    return torch.multinomial(filtered, num_samples=1, generator=generator)

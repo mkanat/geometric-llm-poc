@@ -54,7 +54,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AttendedToken",
+    "BalancedReversalResult",
     "BipolarPairFocus",
+    "ContextControlReport",
     "CounterbalancedScenario",
     "CounterbalancedSuiteResult",
     "GeometricObservation",
@@ -78,6 +80,8 @@ __all__ = [
     "build_role_comprehension_pairs",
     "build_transitivity_pairs",
     "compare_checkpoints_reasoning",
+    "evaluate_balanced_reversal",
+    "evaluate_context_controls",
     "evaluate_counterbalanced_suite",
     "evaluate_identical_target_context",
     "evaluate_length_extrapolation",
@@ -223,6 +227,30 @@ class CounterbalancedSuiteResult:
     all_variations_accuracy: float
     mean_margin: float
     scenarios: list[ScenarioEvaluation]
+
+
+@dataclass(frozen=True, slots=True)
+class ContextControlReport:
+    """Rolling-window and prefix-corruption controls separating cold-start from distant memory."""
+
+    short_ctx: int
+    long_ctx: int
+    rolling_short_ppl: float
+    rolling_short_acc: float
+    corrupted_oldest_ppl: float
+    corrupted_oldest_acc: float
+
+
+@dataclass(frozen=True, slots=True)
+class BalancedReversalResult:
+    """Confound-free balanced-bijection reversal probe over shared space-prefixed entities."""
+
+    num_facts: int
+    steps: int
+    anchor_both_acc: float
+    forward_acc: float
+    reverse_acc: float
+    reverse_mean_rank: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,6 +572,105 @@ def evaluate_identical_target_context(
 
 
 @torch.no_grad()
+def _score_rolling_short(
+    model: AROLanguageModel | StandardGPTBaseline,
+    val_data: torch.Tensor,
+    end_positions: torch.Tensor,
+    short_ctx: int,
+    cfg: ReasoningEvalConfig,
+) -> tuple[float, float]:
+    """Score identical targets in rolling `short_ctx` chunks to eliminate cold-start bias."""
+    target_len = cfg.identical_target_len
+    chunk = max(1, min(target_len, short_ctx // 4))
+    loss_sum = 0.0
+    correct = 0
+    total = 0
+    inp_off = torch.arange(-short_ctx, 0, dtype=torch.long).unsqueeze(0)
+    for offset in range(0, target_len, chunk):
+        step_len = min(chunk, target_len - offset)
+        block_ends = end_positions - (target_len - offset - step_len)
+        tgt_off = torch.arange(-step_len + 1, 1, dtype=torch.long).unsqueeze(0)
+        for start in range(0, int(block_ends.shape[0]), cfg.extrap_batch_size):
+            ends = block_ends[start : start + cfg.extrap_batch_size].unsqueeze(1)
+            xb = val_data[ends + inp_off].to(torch.long)
+            yb = val_data[ends + tgt_off].to(torch.long)
+            logits = model.forward(xb)[:, -step_len:, :]
+            tok_l = compute_lm_loss(
+                logits.reshape(-1, logits.shape[-1]),
+                yb.reshape(-1),
+                already_log_probs=_is_log_prob_model(model),
+                reduction="none",
+            )
+            loss_sum += float(tok_l.sum().item())
+            correct += int((logits.argmax(dim=-1) == yb).sum().item())
+            total += int(yb.numel())
+    return math.exp(min(20.0, loss_sum / float(total))), float(correct) / float(total)
+
+
+@torch.no_grad()
+def _score_corrupted_oldest(
+    model: AROLanguageModel | StandardGPTBaseline,
+    val_data: torch.Tensor,
+    end_positions: torch.Tensor,
+    long_ctx: int,
+    cfg: ReasoningEvalConfig,
+) -> tuple[float, float]:
+    """Replace the oldest half of `long_ctx` with rotated windows to test distant-memory use."""
+    target_len = cfg.identical_target_len
+    all_x = val_data[
+        end_positions.unsqueeze(1) + torch.arange(-long_ctx, 0, dtype=torch.long).unsqueeze(0)
+    ].to(torch.long)
+    all_y = val_data[
+        end_positions.unsqueeze(1) + torch.arange(-target_len + 1, 1, dtype=torch.long).unsqueeze(0)
+    ].to(torch.long)
+    corrupt_len = long_ctx // 2
+    all_x[:, :corrupt_len] = torch.roll(all_x[:, :corrupt_len], shifts=1, dims=0)
+    loss_sum = 0.0
+    correct = 0
+    total = 0
+    for start in range(0, int(end_positions.shape[0]), cfg.extrap_batch_size):
+        xb = all_x[start : start + cfg.extrap_batch_size]
+        yb = all_y[start : start + cfg.extrap_batch_size]
+        logits = model.forward(xb)[:, -target_len:, :]
+        tok_l = compute_lm_loss(
+            logits.reshape(-1, logits.shape[-1]),
+            yb.reshape(-1),
+            already_log_probs=_is_log_prob_model(model),
+            reduction="none",
+        )
+        loss_sum += float(tok_l.sum().item())
+        correct += int((logits.argmax(dim=-1) == yb).sum().item())
+        total += int(yb.numel())
+    return math.exp(min(20.0, loss_sum / float(total))), float(correct) / float(total)
+
+
+@torch.no_grad()
+def evaluate_context_controls(
+    model: AROLanguageModel | StandardGPTBaseline,
+    val_data: torch.Tensor,
+    cfg: ReasoningEvalConfig,
+) -> ContextControlReport:
+    """Run rolling short-window and corrupted-oldest-prefix controls on identical targets."""
+    _ = model.eval()
+    short_ctx = min(cfg.identical_context_lengths)
+    long_ctx = max(cfg.identical_context_lengths)
+    gen = torch.Generator().manual_seed(cfg.seed + 7777)
+    end_positions = torch.randint(
+        long_ctx, int(val_data.shape[0]) - 1, (cfg.identical_num_windows,), generator=gen
+    )
+    roll_ppl, roll_acc = _score_rolling_short(model, val_data, end_positions, short_ctx, cfg)
+    corr_ppl, corr_acc = _score_corrupted_oldest(model, val_data, end_positions, long_ctx, cfg)
+    return ContextControlReport(
+        short_ctx=short_ctx,
+        long_ctx=long_ctx,
+        rolling_short_ppl=roll_ppl,
+        rolling_short_acc=roll_acc,
+        corrupted_oldest_ppl=corr_ppl,
+        corrupted_oldest_acc=corr_acc,
+    )
+
+
+@torch.no_grad()
 def _completion_log_prob(
     model: AROLanguageModel | StandardGPTBaseline,
     prompt_ids: list[int],
@@ -771,6 +898,99 @@ def evaluate_nl_reversal_curse(
         reverse_acc=rev_acc,
         reverse_mean_rank=rev_rank,
         observations=fwd_obs + rev_obs,
+    )
+
+
+def _score_balanced_queries(
+    model: AROLanguageModel | StandardGPTBaseline,
+    tokenizer: Tokenizer,
+    pairs: list[tuple[str, str]],
+    candidate_ids: list[int],
+    *,
+    reverse: bool,
+) -> tuple[float, float]:
+    """Score exact top-1 accuracy and mean rank on space-prefixed `"The partner of X is"` queries."""
+    _ = model.eval()
+    hits = 0
+    rank_sum = 0.0
+    with torch.no_grad():
+        for a, b in pairs:
+            query, target = (b, a) if reverse else (a, b)
+            prompt_ids = tokenizer.encode(f"The partner of {query} is").ids
+            target_id = tokenizer.encode(f" {target}").ids[0]
+            logits = model.forward(torch.tensor([prompt_ids], dtype=torch.long))[(0, -1)]
+            ranked = sorted(((float(logits[cid].item()), cid) for cid in candidate_ids), reverse=True)
+            rank = [cid for _, cid in ranked].index(target_id) + 1
+            hits += int(rank == 1)
+            rank_sum += float(rank)
+    n_p = float(len(pairs))
+    return float(hits) / n_p, rank_sum / n_p
+
+
+def _finetune_clone_on_texts(
+    model: AROLanguageModel | StandardGPTBaseline,
+    tokenizer: Tokenizer,
+    texts: list[str],
+    cfg: ReasoningEvalConfig,
+) -> AROLanguageModel | StandardGPTBaseline:
+    """Fine-tune a deep copy of `model` on fixed short fact sentences."""
+    encoded = [tokenizer.encode(txt).ids for txt in texts]
+    min_len = min(len(row) for row in encoded)
+    batch = torch.tensor([row[:min_len] for row in encoded], dtype=torch.long)
+    cloned = copy.deepcopy(model)
+    opt = torch.optim.AdamW(cloned.parameters(), lr=cfg.reversal_lr, weight_decay=0.01)
+    _ = cloned.train(mode=True)
+    for _ in range(cfg.reversal_steps):
+        opt.zero_grad()
+        logits = cloned.forward(batch[:, :-1])
+        loss = compute_lm_loss(
+            logits.reshape(-1, logits.shape[-1]),
+            batch[:, 1:].reshape(-1),
+            already_log_probs=_is_log_prob_model(cloned),
+        )
+        backward_loss(loss)
+        _ = torch.nn.utils.clip_grad_norm_(cloned.parameters(), 1.0)
+        step_optimizer(opt)
+    return cloned
+
+
+def evaluate_balanced_reversal(
+    model: AROLanguageModel | StandardGPTBaseline,
+    tokenizer: Tokenizer,
+    cfg: ReasoningEvalConfig,
+) -> BalancedReversalResult:
+    """Confound-free balanced-bijection reversal probe over shared space-prefixed entities.
+
+    Uses a cyclic derangement bijection where every test entity appears once as subject and once
+    as object (eliminating disjoint answer-set priors), with identical space-prefixed tokenization
+    in both positions plus disjoint bidirectional anchor pairs defining symmetry of `"partner of"`.
+    """
+    seed_all(cfg.seed)
+    anchors = [("Tim", "Max"), ("Ben", "Tom")]
+    entities = ["Lily", "Sam", "Mia", "Lucy", "Anna", "Jack"]
+    test_facts = [(entities[i], entities[(i + 1) % len(entities)]) for i in range(len(entities))]
+    candidate_ids = [tokenizer.encode(f" {name}").ids[0] for name in entities]
+    anchor_cids = [tokenizer.encode(f" {name}").ids[0] for pair in anchors for name in pair]
+
+    train_texts = (
+        [f"The partner of {a} is {b}." for a, b in anchors]
+        + [f"The partner of {b} is {a}." for a, b in anchors]
+        + [f"The partner of {a} is {b}." for a, b in test_facts]
+    )
+    cloned = _finetune_clone_on_texts(model, tokenizer, train_texts, cfg)
+    a_fwd, _ = _score_balanced_queries(cloned, tokenizer, anchors, anchor_cids, reverse=False)
+    a_rev, _ = _score_balanced_queries(cloned, tokenizer, anchors, anchor_cids, reverse=True)
+    fwd_acc, _ = _score_balanced_queries(cloned, tokenizer, test_facts, candidate_ids, reverse=False)
+    rev_acc, rev_rank = _score_balanced_queries(
+        cloned, tokenizer, test_facts, candidate_ids, reverse=True
+    )
+    return BalancedReversalResult(
+        num_facts=len(test_facts),
+        steps=cfg.reversal_steps,
+        anchor_both_acc=0.5 * (a_fwd + a_rev),
+        forward_acc=fwd_acc,
+        reverse_acc=rev_acc,
+        reverse_mean_rank=rev_rank,
     )
 
 

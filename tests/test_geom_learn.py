@@ -4,13 +4,14 @@ import copy
 from typing import TYPE_CHECKING
 
 import httpx
+import pytest
 import torch
 
 from aro.cli import load_lm_checkpoint
 from aro.data.corpus import CorpusConfig, prepare_corpus
 from aro.geometry import random_orthogonal
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.nn_utils import seed_all
+from aro.nn_utils import sample_from_probs, seed_all
 from aro.train.geom_learn import (
     GeomLearnConfig,
     GramHyperparams,
@@ -94,7 +95,7 @@ def test_multistep_sim_n_training_trajectory_equivariance(tmp_path: Path) -> Non
             continue
         assert float((p_b - p_a).abs().max().item()) < 1e-10, f"Drift in {name_a}"
 
-    # Also exercise bipolar=True with w_proj_lr_scale=0.0 branch
+    # Also exercise bipolar=True with w_proj_lr_scale=0.0 AND decoupled role_lr=0.0 + w_proj_lr > 0
     cfg_no_wproj = GeomLearnConfig(
         train_bin=tmp_path / "unused.bin",
         val_bin=tmp_path / "unused.bin",
@@ -105,6 +106,28 @@ def test_multistep_sim_n_training_trajectory_equivariance(tmp_path: Path) -> Non
         w_proj_lr_scale=0.0,
     )
     _ = geom_learn_step(model_a, batches[0], 0, cfg_no_wproj, gen_a)
+    cfg_proj_only = GeomLearnConfig(
+        train_bin=tmp_path / "unused.bin",
+        val_bin=tmp_path / "unused.bin",
+        tokenizer_path=tmp_path / "unused.json",
+        checkpoint_path=tmp_path / "unused.pt",
+        steps=4,
+        warmup_steps=1,
+        role_lr=0.0,
+        w_proj_lr_scale=0.25,
+    )
+    _ = geom_learn_step(model_a, batches[0], 0, cfg_proj_only, gen_a)
+    cfg_neither = GeomLearnConfig(
+        train_bin=tmp_path / "unused.bin",
+        val_bin=tmp_path / "unused.bin",
+        tokenizer_path=tmp_path / "unused.json",
+        checkpoint_path=tmp_path / "unused.pt",
+        steps=4,
+        warmup_steps=1,
+        role_lr=0.0,
+        w_proj_lr_scale=0.0,
+    )
+    _ = geom_learn_step(model_a, batches[0], 0, cfg_neither, gen_a)
 
 
 def test_gram_descent_and_sphere_projection() -> None:
@@ -131,6 +154,15 @@ def test_gram_descent_and_sphere_projection() -> None:
     r_old = float((((emb_old - emb_old.mean(0, keepdim=True)) ** 2).sum((-2, -1)).mean().sqrt()).item())
     r_proj = ((emb_proj - emb_new.mean(0, keepdim=True)) ** 2).sum((-2, -1)).sqrt()
     assert float((r_proj - r_old).abs().max().item()) < 1e-12
+    # Degenerate zero-radius vocabulary returns emb_new unchanged without NaNs
+    emb_zero = torch.zeros_like(emb_old)
+    assert torch.equal(project_to_centroid_sphere(emb_new, emb_zero), emb_new)
+
+    # Pure-prob sampling branches (greedy, top_k > 0, top_k = 0)
+    probs = torch.tensor([[0.1, 0.7, 0.2]])
+    assert int(sample_from_probs(probs, greedy=True).item()) == 1
+    assert 0 <= int(sample_from_probs(probs, greedy=False, top_k=2).item()) <= 2
+    assert 0 <= int(sample_from_probs(probs, greedy=False, top_k=0).item()) <= 2
 
 
 def test_gamma_probe_and_schedule_branches(tmp_path: Path) -> None:
@@ -222,6 +254,22 @@ def test_train_pure_geometric_end_to_end_and_branches(tmp_path: Path) -> None:
     loaded, kind = load_lm_checkpoint(ckpt)
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
+    # Pure forward probs + greedy & sampled pure generation + non-pure config rejection
+    ids = torch.randint(0, 96, (1, 6))
+    assert torch.allclose(loaded.forward_pure_probs(ids).sum(dim=-1), torch.ones((1, 6)), atol=1e-5)
+    assert loaded.generate(ids, max_new_tokens=2, temperature=0.0).shape == (1, 8)
+    assert loaded.generate(ids, max_new_tokens=2, temperature=0.8, top_k=8).shape == (1, 8)
+    with pytest.raises(ValueError, match="pure-geometry"):
+        _ = train_pure_geometric(
+            AROLanguageModel(AROLMConfig(vocab_size=32, num_channels=8, spatial_dim=4, n_layers=1, n_heads=2)),
+            GeomLearnConfig(
+                train_bin=art.train_bin,
+                val_bin=art.val_bin,
+                tokenizer_path=art.tokenizer_path,
+                checkpoint_path=tmp_path / "bad.pt",
+                steps=1,
+            ),
+        )
 
     # Also exercise non-bipolar, nc_pairs=0, history_path=None, prompts=None branches
     model_nb = AROLanguageModel(_pure_cfg(96, dim=4, bipolar=False))

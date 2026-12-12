@@ -26,8 +26,10 @@ This file formally proves the core geometric and relational invariants of the
      midpoint `M` from `A` and `B` with zero S-curve drift.
 
 3. **Bipolar Concept Axes & Orthogonal Frames (§§7, 8, 16, 18, 20–21):**
-   - **Exact Reversibility** (`dist b (a + v) = dist a (b - v)`), eliminating the
-     Reversal Curse structurally.
+   - **Exact Raw-Distance Reversibility** (`dist b (a + v) = dist a (b - v)`) on
+     shared point pairs (see Part 11 scope note: causal LM attention weights and
+     natural-language reversal additionally require entity recognition, inverse
+     relation routing, and candidate ranking beyond this raw-distance identity).
    - **Exact Transitivity** and **Impossibility of Directed Cycles** along any
      bipolar axis (§§8, 18).
    - **Zero Distractor Interference** for perpendicular axes (`⟪v₁, v₂⟫ = 0`,
@@ -2704,10 +2706,12 @@ def geomTrainTrajectory {Θ : Type*} {V C : ℕ}
       let (Wk, Xk) := geomTrainTrajectory stepW stepX k W X
       (stepW Wk Xk, stepX Wk Xk)
 
-/-- **End-to-End Sim(E)-Equivariance of Multi-Step Zero-Autograd Training:**
-If each geometric step's weight update is `Sim(E)`-invariant and its point update is
-`Sim(E)`-equivariant, then transforming the initial vocabulary cloud `X₀ ↦ λ • R(X₀) + t`
-yields identical weights `W_k` and strictly transformed points `λ • R(X_k) + t` at every step `k`. -/
+/-- **Conditional End-to-End Sim(E)-Equivariance of Multi-Step Geometric Training:**
+*Scope:* Conditional on hypotheses `hW` and `hX` asserting that a single step's weight update is
+`Sim(E)`-invariant and point update is `Sim(E)`-equivariant, iterating `k` steps commutes
+identically with any initial similarity transform `X₀ ↦ λ • R(X₀) + t`. Instantiating `hW`/`hX`
+for the full PyTorch loop (including argmax tie-breaking, NC sampling, and Brier probing) is
+verified empirically in `tests/test_geom_learn.py` rather than proved end-to-end here. -/
 theorem geomTrainTrajectory_sim_equiv {Θ : Type*} {V C : ℕ}
     (stepW : Θ → Workspace V C E → Θ)
     (stepX : Θ → Workspace V C E → Workspace V C E)
@@ -3221,9 +3225,11 @@ theorem barycenterResidual_exact_margin_descent {V C : ℕ} {q : Fin V → ℝ}
     ring
   linarith
 
-/-- **Exact Distribution-Matching Fixed Point (§18):** When the Observer's algebraic weights `q`
-equal the true conditional next-token distribution `p` (`∑_y p_y = 1`), the expected §18
-barycenter residual `∑_y p_y • (E[y] - ∑_v q_v E[v])` vanishes identically. -/
+/-- **Moment-Matching Fixed Point (Sufficient Condition, §18):** When the Observer's algebraic
+weights `q` equal the true conditional next-token distribution `p` (`∑_y p_y = 1`), the expected
+barycenter residual `∑_y p_y • (E[y] - ∑_v q_v E[v])` vanishes identically.
+*Scope:* This is a sufficient condition, not a converse: when `V > dim(E) * C + 1` (e.g. four
+points on a unit circle), distinct distributions can share the same barycenter. -/
 theorem barycenterResidual_fixed_point {V C : ℕ} {p : Fin V → ℝ} (hp : ∑ y : Fin V, p y = 1)
     (E_cloud : Workspace V C E) (c : Fin C) :
     ∑ y : Fin V, p y • barycenterResidual p E_cloud y c = 0 := by

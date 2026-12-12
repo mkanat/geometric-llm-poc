@@ -1,24 +1,21 @@
-"""Zero-autograd, Sim(N)-equivariant pure-geometry training loop for ARO-Pure (Lean Part 13).
+"""Algebraic, Sim(N)-equivariant geometric trainer for ARO-Pure (zero autograd, Lean Part 13).
 
-Trains `AROLanguageModel` strictly inside `torch.no_grad()` using ONLY Euclidean geometric
-operations — zero backpropagation, zero `AdamW`, zero weight decay toward the origin, and
-zero `log`/`exp`/`softmax` during learning (verified in `src/aro/lean/AxiomaticAI.lean` Part 13):
-  - Readout residual: sec. 18 Algebraic Barycenter Residual `E[y*] - sum_v P_alg(v) E[v]`,
-    whose exact fixed point matches the true conditional distribution `P_alg(v) = p(v | ctx)`
-    with zero-overshoot relative squared-distance descent (`barycenterResidual_exact_margin_descent`).
+Trains `AROLanguageModel` strictly inside `torch.no_grad()` using algebraic Euclidean operations —
+zero `torch.autograd`, zero `AdamW`, and zero `log`/`exp`/`softmax` during learning:
+  - Readout residual: sec. 18-inspired algebraic barycenter residual `E[y*] - sum_v P_alg(v) E[v]`
+    (empirically closely aligned with negative cross-entropy gradient direction at readout while
+    remaining purely algebraic, with Lean Part 13.6 fixed-weight relative-distance descent).
   - Channel-mixing matrices (`w_loc`, `w3`, `w1`, `w2`, `w_out`, `w_v`, `w_proj`, `w_role_pairs`):
-    exact Sim(N)-invariant Euclidean Gram-subspace projection `U (V V^T + lam I) = Delta V^T`
-    with multi-channel Pythagorean descent (`gramProjection_pythagorean_descent`), progressive
-    residual splitting, and linear Euclidean inner-product adjoint transport (`channelMix_inner_adjoint`,
-    `attnTransportAdjoint_inner`; zero gate or attention-weight derivatives).
-  - Vocabulary points (`token_emb`): balanced sec. 18/19 barycentric pull/push, sec. 17
-    Non-Coincidence guard, and sec. 23 centroid-centered spherical projection (`projectToSphere`)
-    preventing both active-token inward implosion and outward radial drift.
-  - Readout sharpness (`log_gamma`): 2-point sec. 19 finite probe minimizing pure algebraic
+    Sim(N)-invariant regularized Euclidean least squares (ridge/damped Gauss-Newton) solving
+    `U (V V^T + lam I) = Delta V^T` (Lean Part 13.5), progressive residual subtraction, and
+    approximate reverse-mode credit assignment via linear Euclidean inner-product adjoints
+    (`W^T`, `alpha^T - I`; omitting gate and attention-weight derivatives, Lean Part 13.7).
+  - Vocabulary points (`token_emb`): count-normalized barycentric pull/push, sampled sec. 17
+    Non-Coincidence separation, and sec. 23 centroid-sphere projection (`projectToSphere`).
+  - Readout sharpness (`log_gamma`): 3-way sec. 19 finite probe minimizing pure algebraic
     Brier error `||P_alg - e_y||^2` (zero `log`, zero `exp`).
-  - Evaluation reports pure geometric metrics (top-1 nearest-point accuracy, normalized target
-    distance, sec. 13 gap margin, Non-Coincidence energy, Brier error) alongside read-only
-    validation perplexity (`val_ppl`) for direct comparison against GPT.
+  - Evaluation reports pure geometric metrics alongside explicitly read-only validation
+    perplexity (`val_ppl`) for direct comparison against GPT.
 """
 
 from __future__ import annotations
@@ -213,9 +210,10 @@ def gram_channel_update(
     inputs: Tensor,
     hp: GramHyperparams,
 ) -> Tensor:
-    """Apply Lean Part 13.5 Sim(N)-invariant Euclidean Gram-subspace projection in place.
+    """Apply Lean Part 13.5 Sim(N)-invariant regularized Euclidean least-squares channel update.
 
-    Solves `(V V^T + lam I) X = (Delta V^T)^T` and updates `W <- W + lr * X^T`, returning `dW`.
+    Solves `(V V^T + lam I) X = (Delta V^T)^T` after scale normalization to `O(1)` diagonal
+    (for conditioning across arbitrary scales) and updates `W <- W + lr * X^T`, returning `dW`.
     """
     work_dtype = work_float_dtype(weight.dtype)
     n_samples, c_out, dim = delta.shape
@@ -224,15 +222,17 @@ def gram_channel_update(
     v_mat = inputs.to(work_dtype).permute(1, 0, 2).reshape(c_in, n_samples * dim)
     s_mat = torch.matmul(v_mat, v_mat.transpose(0, 1))
     scale_w = hp.d_scale.to(work_dtype)
-    # Design choice (Euclidean-respecting, sec. 22 Scale-Flat): relative Tikhonov damping
-    # `reg * mean_diag(V V^T)` plus scale-homogeneous floor keeps single-batch Gram projection
-    # well-conditioned and strictly invariant to O(N) rotations and positive scaling `lam > 0`.
-    lam = hp.reg * torch.diagonal(s_mat).mean() + (
+    # Design choice (Euclidean-respecting, sec. 22 Scale-Flat): normalize Gram system by its
+    # mean diagonal plus a scale-homogeneous floor so `reg_gram` stays O(1)-conditioned across
+    # arbitrary scales `lam > 0` (`torch.inverse` is strictly typed in PyTorch 2.15 stubs).
+    diag_scale = torch.diagonal(s_mat).mean() + (
         hp.eps * float(n_samples) * (scale_w * scale_w) / float(c_in)
     )
-    reg_gram = s_mat + lam * torch.eye(c_in, device=s_mat.device, dtype=work_dtype)
-    g_mat = torch.matmul(d_mat, v_mat.transpose(0, 1))
-    dw = (hp.lr * torch.matmul(g_mat, torch.inverse(reg_gram))).to(weight.dtype)
+    reg_gram = safe_div(s_mat, diag_scale) + hp.reg * torch.eye(
+        c_in, device=s_mat.device, dtype=work_dtype
+    )
+    g_norm = safe_div(torch.matmul(d_mat, v_mat.transpose(0, 1)), diag_scale)
+    dw = (hp.lr * torch.matmul(g_norm, torch.inverse(reg_gram))).to(weight.dtype)
     _ = weight.add_(dw)
     return dw
 
@@ -241,12 +241,14 @@ def gram_channel_update(
 def project_to_centroid_sphere(emb_new: Tensor, emb_old: Tensor) -> Tensor:
     """Apply Lean Part 13.4 sec. 23 centroid-centered sphere projection (Sim(N)-equivariant).
 
-    Projects every updated vocabulary point onto the sphere of radius `R_rms(emb_old)` centered
-    at `mean(emb_new)`, preventing both active-token radial implosion and outward drift.
+    Projects each point onto the sphere of radius `R_rms(emb_old)` centered at `mean(emb_new)`
+    (returning `emb_new` unchanged if `emb_old` is degenerate with zero radius).
     """
     mu_old = emb_old.mean(dim=0, keepdim=True)
     diff_old = emb_old - mu_old
     r_target = safe_sqrt((diff_old * diff_old).sum(dim=(-2, -1)).mean())
+    if float(r_target.item()) <= 0.0:
+        return emb_new
 
     mu_new = emb_new.mean(dim=0, keepdim=True)
     diff_new = emb_new - mu_new
@@ -262,11 +264,14 @@ def _regularized_channel_pinv(weight: Tensor, inv_reg: float) -> Tensor:
     w_w = weight.to(work_dtype)
     c_in = w_w.shape[1]
     wtw = torch.matmul(w_w.transpose(0, 1), w_w)
-    # Design choice (Euclidean-respecting): relative diagonal damping avoids amplifying
-    # near-null channel directions when inverting `readout.w_loc` onto the stack output.
-    lam = inv_reg * torch.diagonal(wtw).mean().clamp_min(1e-12)
+    # Design choice (Euclidean-respecting): normalize by mean diagonal before Tikhonov damping
+    # so the SPD system stays O(1)-conditioned and avoids amplifying near-null directions.
+    diag_scale = torch.diagonal(wtw).mean().clamp_min(1e-12)
     eye = torch.eye(c_in, device=w_w.device, dtype=work_dtype)
-    return torch.matmul(torch.inverse(wtw + lam * eye), w_w.transpose(0, 1)).to(weight.dtype)
+    return torch.matmul(
+        torch.inverse(safe_div(wtw, diag_scale) + inv_reg * eye),
+        safe_div(w_w.transpose(0, 1), diag_scale),
+    ).to(weight.dtype)
 
 
 @torch.no_grad()
@@ -379,9 +384,11 @@ def _update_bipolar_roles_and_proj(
     delta_agg: Tensor,
     params: _LayerStepParams,
 ) -> None:
-    """Update paired bipolar role axes and `w_proj` via sec. 19 displacement alignment."""
+    """Update paired bipolar role axes and/or `w_proj` independently via sec. 19 alignment."""
     w_roles = layer.attn.w_role_pairs
-    if w_roles is None or params.frame_axes is None or params.role_lr <= 0.0:
+    if w_roles is None or params.frame_axes is None:
+        return
+    if params.role_lr <= 0.0 and params.w_proj_lr <= 0.0:
         return
     attn = layer.attn
     work_dtype = work_float_dtype(trace.x_in.dtype)
@@ -406,9 +413,10 @@ def _update_bipolar_roles_and_proj(
             (v_proj, d_agg, causal_future, cur_r),
             need_proj_targets=params.w_proj_lr > 0.0,
         )
-        _ = gram_channel_update(
-            w_roles[pair_idx], (desired_r - cur_r).unsqueeze(0), roles_w.unsqueeze(0), role_hp
-        )
+        if params.role_lr > 0.0:
+            _ = gram_channel_update(
+                w_roles[pair_idx], (desired_r - cur_r).unsqueeze(0), roles_w.unsqueeze(0), role_hp
+            )
         if params.w_proj_lr > 0.0:
             # Design choice (Euclidean-respecting): align projected query-key displacement
             # `W_proj (x_{j*} - x_i)` toward the current bipolar pole `+/- r` via Gram projection
@@ -599,10 +607,14 @@ def probe_readout_gamma(
     d2_hat: Tensor,
     yb: Tensor,
     cfg: GeomLearnConfig,
+    lr_scale: float = 1.0,
 ) -> None:
-    """Tune `log_gamma` via 2-point sec. 19 finite probe on pure algebraic Brier error (zero `log`)."""
-    flat_d2 = d2_hat.reshape(-1, d2_hat.shape[-1])[:256]
-    flat_y = yb.reshape(-1)[:256]
+    """Tune `log_gamma` via 3-way sec. 19 finite probe on pure algebraic Brier error (zero `log`)."""
+    flat_all_d2 = d2_hat.reshape(-1, d2_hat.shape[-1])
+    flat_all_y = yb.reshape(-1)
+    stride = max(1, flat_all_d2.shape[0] // 256)
+    flat_d2 = flat_all_d2[::stride][:256]
+    flat_y = flat_all_y[::stride][:256]
     raw_cur = float(model.log_gamma.item())
     power_log2 = model.cfg.readout_log2_power
 
@@ -612,12 +624,14 @@ def probe_readout_gamma(
         p_true = probs.gather(-1, flat_y.unsqueeze(-1)).squeeze(-1)
         return float(((probs * probs).sum(dim=-1) - 2.0 * p_true + 1.0).mean().item())
 
+    err_cur = _brier(raw_cur)
     err_hi = _brier(raw_cur + cfg.gamma_probe_delta)
     err_lo = _brier(raw_cur - cfg.gamma_probe_delta)
-    if err_hi < err_lo:
-        _ = model.log_gamma.fill_(raw_cur + cfg.gamma_probe_step)
-    elif err_lo < err_hi:
-        _ = model.log_gamma.fill_(raw_cur - cfg.gamma_probe_step)
+    step_mag = cfg.gamma_probe_step * lr_scale
+    if err_hi < err_cur and err_hi < err_lo:
+        _ = model.log_gamma.fill_(raw_cur + step_mag)
+    elif err_lo < err_cur and err_lo < err_hi:
+        _ = model.log_gamma.fill_(raw_cur - step_mag)
 
 
 @torch.no_grad()
@@ -710,14 +724,14 @@ def geom_learn_step(
         lr_scale,
         generator,
     )
-    probe_readout_gamma(model, d2_hat, yb, cfg)
+    probe_readout_gamma(model, d2_hat, yb, cfg, lr_scale=lr_scale)
     return stats
 
 
 @torch.no_grad()
 def _eval_one_batch(model: AROLanguageModel, xb: Tensor, yb: Tensor) -> tuple[float, ...]:
     """Compute `(acc, dist, gap, brier, nc, scale, ro_nll)` for one validation batch."""
-    ws = model.forward_with_workspace(xb)
+    ws = model.forward_with_workspace(xb, include_log_probs=False)
     d2_hat = model.normalized_vocab_dist_sq(ws.predicted_points, model.token_emb, ws.vocab_scale)
     d2_target = d2_hat.gather(-1, yb.unsqueeze(-1)).squeeze(-1)
     d2_wrong = d2_hat.scatter(-1, yb.unsqueeze(-1), float("inf")).amin(dim=-1)
@@ -765,6 +779,37 @@ def evaluate_geom_metrics(
     )
 
 
+def _serialize_geom_cfg(cfg: GeomLearnConfig) -> dict[str, object]:
+    return {
+        "train_bin": str(cfg.train_bin),
+        "val_bin": str(cfg.val_bin),
+        "tokenizer_path": str(cfg.tokenizer_path),
+        "checkpoint_path": str(cfg.checkpoint_path),
+        "history_path": str(cfg.history_path) if cfg.history_path is not None else None,
+        "seq_len": cfg.seq_len,
+        "batch_size": cfg.batch_size,
+        "steps": cfg.steps,
+        "eval_every": cfg.eval_every,
+        "eval_batches": cfg.eval_batches,
+        "weight_lr": cfg.weight_lr,
+        "min_weight_lr": cfg.min_weight_lr,
+        "point_lr": cfg.point_lr,
+        "role_lr": cfg.role_lr,
+        "w_proj_lr_scale": cfg.w_proj_lr_scale,
+        "nc_lr": cfg.nc_lr,
+        "nc_margin": cfg.nc_margin,
+        "nc_pairs": cfg.nc_pairs,
+        "gram_reg": cfg.gram_reg,
+        "inv_reg": cfg.inv_reg,
+        "proj_eps": cfg.proj_eps,
+        "gamma_probe_delta": cfg.gamma_probe_delta,
+        "gamma_probe_step": cfg.gamma_probe_step,
+        "warmup_steps": cfg.warmup_steps,
+        "num_threads": cfg.num_threads,
+        "seed": cfg.seed,
+    }
+
+
 def _save_geom_checkpoint(
     model: AROLanguageModel,
     summary: GeomTrainSummary,
@@ -774,6 +819,7 @@ def _save_geom_checkpoint(
     payload: dict[str, object] = {
         "model_kind": "aro",
         "model_cfg": asdict(model.cfg),
+        "geom_cfg": _serialize_geom_cfg(cfg),
         "state_dict": model.state_dict(),
         "summary": asdict(summary),
     }
@@ -814,12 +860,26 @@ def _finalize_geom_summary(
     )
 
 
+def _validate_pure_model(model: AROLanguageModel) -> None:
+    """Reject non-pure model configurations before starting algebraic geometric training."""
+    mcfg = model.cfg
+    if (
+        mcfg.readout_mode != "alg_gap"
+        or mcfg.attn_kernel != "algebraic"
+        or mcfg.gate_mode != "algebraic"
+        or mcfg.scalar_dim != 0
+    ):
+        msg = "train_pure_geometric requires a pure-geometry AROLanguageModel configuration."
+        raise ValueError(msg)
+
+
 def train_pure_geometric(
     model: AROLanguageModel,
     cfg: GeomLearnConfig,
     prompts: list[str] | None = None,
 ) -> GeomTrainSummary:
     """Train `AROLanguageModel` end-to-end with zero autograd, zero AdamW, and zero log loss."""
+    _validate_pure_model(model)
     torch.set_num_threads(cfg.num_threads)
     seed_all(cfg.seed)
     train_data = load_token_tensor(cfg.train_bin)

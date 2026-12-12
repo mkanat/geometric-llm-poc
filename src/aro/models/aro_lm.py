@@ -38,7 +38,7 @@ from aro.geometry import (
 )
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_relational import geometric_scalar_features
-from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_next_token
+from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
 from aro.observer import non_coincidence_energy
 
 if TYPE_CHECKING:
@@ -285,35 +285,59 @@ class AROLanguageModel(nn.Module):
         dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
         return safe_div(dist_sq, (v_scale * v_scale).to(work_dtype))
 
-    def _metric_readout(self, pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
-        """Compute either legacy negative-d2 logits or exact algebraic sec. 13-gap log-probs."""
-        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
+    def _metric_readout_from_d2(self, d2_hat: Tensor) -> Tensor:
+        """Compute legacy negative-d2 logits or read-only/NLL algebraic log-probs from `d2_hat`."""
         if self.cfg.readout_mode == "alg_gap":
-            # Design choice: `p = 2^readout_log2_power` (default 32 = 5 squarings) is an
-            # empirical calibration sharpness choice on sec. 13 nearest-distance gaps;
-            # `alg_gap_log_probs` adds `log`/`log1p` here for NLL training & PPL evaluation
-            # (inference via `_metric_probs` / `nearest_tokens` uses zero `log` and zero `exp`).
+            # Read-only / NLL log-prob conversion (`log`/`log1p`); pure geometric forward and
+            # inference use `forward_pure_probs()` / `_metric_probs_from_d2()` with zero `log`/`exp`.
             gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
             return alg_gap_log_probs(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
         gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(d2_hat.dtype)
         return -gamma * d2_hat
 
-    def _metric_probs(self, pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
+    def _metric_probs_from_d2(self, d2_hat: Tensor) -> Tensor:
         """Compute exact next-token probabilities `(B, L, V)` (zero `exp`/`log` in `alg_gap` mode)."""
-        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
         if self.cfg.readout_mode == "alg_gap":
             gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
             return alg_gap_weights(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
         gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(d2_hat.dtype)
         return fn.softmax(-gamma * d2_hat, dim=-1)
 
+    def _forward_points(
+        self,
+        token_ids: Tensor,
+        *,
+        emb_override: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Run the causal ARO stack and return `(pred_pts, emb, vocab_scale)` with zero `log`/`exp`."""
+        emb = self.token_emb if emb_override is None else emb_override
+        frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
+        roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
+        x = emb[token_ids]
+        s = self._encode_initial_scalars(x, frame)
+        for layer in self._typed_layers:
+            x, s = layer.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
+        return self.readout.forward(x, s, frame), emb, frame.vocab_scale
+
+    def forward_pure_probs(
+        self,
+        token_ids: Tensor,
+        *,
+        emb_override: Tensor | None = None,
+    ) -> Tensor:
+        """Canonical pure-geometry forward returning normalized probabilities (zero `log`/`exp`)."""
+        pred_pts, emb, v_scale = self._forward_points(token_ids, emb_override=emb_override)
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
+        return self._metric_probs_from_d2(d2_hat)
+
     def forward_with_workspace(
         self,
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
+        include_log_probs: bool = True,
     ) -> LMWorkspaceOutput:
-        """Run full causal ARO-LM forward pass returning logits, probs, and workspace diagnostics."""
+        """Run full causal ARO-LM forward pass returning workspace diagnostics and probabilities."""
         emb = self.token_emb if emb_override is None else emb_override
         frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
@@ -328,8 +352,9 @@ class AROLanguageModel(nn.Module):
             diagnostics.append(diag)
 
         pred_pts = self.readout.forward(x, s, frame)
-        logits = self._metric_readout(pred_pts, emb, frame.vocab_scale)
-        probs = self._metric_probs(pred_pts, emb, frame.vocab_scale)
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, frame.vocab_scale)
+        probs = self._metric_probs_from_d2(d2_hat)
+        logits = self._metric_readout_from_d2(d2_hat) if include_log_probs else -d2_hat
         nc_energy = non_coincidence_energy(pred_pts.detach(), margin=0.2)
         return LMWorkspaceOutput(
             logits=logits,
@@ -347,16 +372,10 @@ class AROLanguageModel(nn.Module):
         *,
         emb_override: Tensor | None = None,
     ) -> Tensor:
-        """Compute next-token Euclidean metric logits or algebraic log-probs `(B, L, V)`."""
-        emb = self.token_emb if emb_override is None else emb_override
-        frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
-        roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
-        x = emb[token_ids]
-        s = self._encode_initial_scalars(x, frame)
-        for layer in self._typed_layers:
-            x, s = layer.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
-        pred_pts = self.readout.forward(x, s, frame)
-        return self._metric_readout(pred_pts, emb, frame.vocab_scale)
+        """Compute next-token logits or evaluation/NLL log-probs `(B, L, V)`."""
+        pred_pts, emb, v_scale = self._forward_points(token_ids, emb_override=emb_override)
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
+        return self._metric_readout_from_d2(d2_hat)
 
     @torch.no_grad()
     def nearest_tokens(self, point: Tensor, top_k: int = 5) -> list[tuple[int, float]]:
@@ -389,14 +408,23 @@ class AROLanguageModel(nn.Module):
     ) -> Tensor:
         """Autoregressively generate new tokens obeying sec. 10 (No Imaginary Points)."""
         out = prompt_ids.clone()
+        use_pure_probs = self.cfg.readout_mode == "alg_gap"
         for _ in range(max_new_tokens):
             ctx = out[:, -self.cfg.max_seq_len :]
-            next_tok = sample_next_token(
-                self.forward(ctx)[:, -1, :],
-                temperature=temperature,
-                top_k=top_k,
-                generator=generator,
-            )
+            if use_pure_probs:
+                next_tok = sample_from_probs(
+                    self.forward_pure_probs(ctx)[:, -1, :],
+                    greedy=temperature <= 0.0,
+                    top_k=top_k,
+                    generator=generator,
+                )
+            else:
+                next_tok = sample_next_token(
+                    self.forward(ctx)[:, -1, :],
+                    temperature=temperature,
+                    top_k=top_k,
+                    generator=generator,
+                )
             out = torch.cat([out, next_tok], dim=1)
         return out
 

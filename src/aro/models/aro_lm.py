@@ -40,6 +40,7 @@ from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_relational import geometric_scalar_features
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
 from aro.observer import non_coincidence_energy
+from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -71,6 +72,11 @@ class AROLMConfig:
     readout_log2_power: int = 5
     midpoint_refinement: bool = False
     midpoint_eta: float = 0.5
+    use_witness: bool = False
+    witness_hops: int = 2
+    witness_heads: int = 2
+    witness_match_channels: int = 16
+    witness_window: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +201,8 @@ class AROLanguageModel(nn.Module):
     _typed_layers: list[AROLayer]
     layers: nn.ModuleList
     readout: _SpatialFrameReadout
+    witness_layer: GeometricWitnessLayer | None
+    witness_blend_raw: nn.Parameter | None
     log_gamma: nn.Parameter
 
     def __init__(self, cfg: AROLMConfig) -> None:
@@ -244,6 +252,19 @@ class AROLanguageModel(nn.Module):
             cfg.scalar_dim,
             use_spatial_frame=cfg.use_spatial_frame,
         )
+        if cfg.use_witness:
+            self.witness_layer = GeometricWitnessLayer(
+                GeometricWitnessConfig(
+                    num_channels=cfg.num_channels,
+                    n_heads=cfg.witness_heads,
+                    match_channels=cfg.witness_match_channels,
+                    local_window=cfg.witness_window,
+                )
+            )
+            self.witness_blend_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
+        else:
+            self.witness_layer = None
+            self.witness_blend_raw = None
         init_gamma = inv_alg_positive(16.0) if cfg.readout_mode == "alg_gap" else 2.8
         self.log_gamma = nn.Parameter(torch.tensor(init_gamma))
 
@@ -303,6 +324,31 @@ class AROLanguageModel(nn.Module):
         gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(d2_hat.dtype)
         return fn.softmax(-gamma * d2_hat, dim=-1)
 
+    def _apply_witness_branch(
+        self,
+        pred_stack: Tensor,
+        x0: Tensor,
+        frame: EmergentSpatialFrame,
+    ) -> Tensor:
+        """Blend optional parallel contextual witness endpoint into `pred_stack` (Sim(N)-equiv)."""
+        if self.witness_layer is None or self.witness_blend_raw is None:
+            return pred_stack
+        x_wit = x0
+        match_conf = torch.zeros(x0.shape[:2], device=x0.device, dtype=work_float_dtype(x0.dtype))
+        for hop_idx in range(self.cfg.witness_hops):
+            x_wit, hop_conf = self.witness_layer.forward_with_match(
+                x_wit,
+                vocab_centroid=frame.vocab_centroid,
+                vocab_scale=frame.vocab_scale,
+                witness_source=x0,
+                is_followup_hop=hop_idx > 0,
+            )
+            match_conf = torch.maximum(match_conf, hop_conf)
+        b_pos = alg_positive(self.witness_blend_raw.to(match_conf.dtype))
+        blend = safe_div(b_pos, b_pos + 1.0)
+        alpha_w = (blend * match_conf).to(pred_stack.dtype).unsqueeze(-1).unsqueeze(-1)
+        return (1.0 - alpha_w) * pred_stack + alpha_w * x_wit
+
     def _forward_points(
         self,
         token_ids: Tensor,
@@ -313,11 +359,13 @@ class AROLanguageModel(nn.Module):
         emb = self.token_emb if emb_override is None else emb_override
         frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
-        x = emb[token_ids]
+        x0 = emb[token_ids]
+        x = x0
         s = self._encode_initial_scalars(x, frame)
         for layer in self._typed_layers:
             x, s = layer.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
-        return self.readout.forward(x, s, frame), emb, frame.vocab_scale
+        pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
+        return pred_pts, emb, frame.vocab_scale
 
     def forward_pure_probs(
         self,
@@ -341,7 +389,8 @@ class AROLanguageModel(nn.Module):
         emb = self.token_emb if emb_override is None else emb_override
         frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
-        x = emb[token_ids]
+        x0 = emb[token_ids]
+        x = x0
         s = self._encode_initial_scalars(x, frame)
 
         diagnostics: list[AttentionDiagnostics] = []
@@ -351,7 +400,7 @@ class AROLanguageModel(nn.Module):
             )
             diagnostics.append(diag)
 
-        pred_pts = self.readout.forward(x, s, frame)
+        pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
         d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, frame.vocab_scale)
         probs = self._metric_probs_from_d2(d2_hat)
         logits = self._metric_readout_from_d2(d2_hat) if include_log_probs else -d2_hat

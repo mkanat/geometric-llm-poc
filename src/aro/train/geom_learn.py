@@ -38,8 +38,10 @@ from aro.geometry import (
     bounded_norm_ratio,
     build_emergent_spatial_frame,
     causal_or_global_centroid,
+    channel_pairwise_dist_sq,
     cosine_sim_dimless,
     frame_role_axes,
+    pairwise_rms_scale,
     safe_div,
     safe_sqrt,
     work_float_dtype,
@@ -82,6 +84,8 @@ class GeomLearnConfig:
     point_lr: float = 0.05
     role_lr: float = 0.02
     w_proj_lr_scale: float = 0.25
+    preserve_role_scale: bool = True
+    target_role_rho: float = 0.75
     nc_lr: float = 0.01
     nc_margin: float = 0.35
     nc_pairs: int = 256
@@ -179,6 +183,8 @@ class _LayerStepParams:
     w_lr: float
     role_lr: float
     w_proj_lr: float
+    preserve_role_scale: bool
+    target_role_rho: float
     gram_reg: float
     inv_reg: float
     eps: float
@@ -378,6 +384,43 @@ def _collect_pair_alignments(
 
 
 @torch.no_grad()
+def _preserve_pair_role_and_proj_scale(
+    w_role_pair: Tensor,
+    p_slice: Tensor,
+    u_pair: Tensor,
+    roles_w: Tensor,
+    params: _LayerStepParams,
+) -> None:
+    """Prevent coupled `W_proj = 0, r = 0` collapse (Lean Part 14.2 / Codex Exp. 2 `R4`)."""
+    if params.role_lr > 0.0:
+        d2_u = channel_pairwise_dist_sq(u_pair.unsqueeze(1)).squeeze(1)
+        mean_dh = pairwise_rms_scale(d2_u.unsqueeze(1), causal=True).mean()
+        new_r = torch.matmul(w_role_pair.to(roles_w.dtype), roles_w)
+        r_norm = safe_sqrt((new_r * new_r).sum())
+        r_scale = torch.where(
+            (r_norm > 1e-12) & (mean_dh > 1e-12),
+            (params.target_role_rho * mean_dh) / r_norm.clamp_min(1e-12),
+            torch.ones_like(r_norm),
+        )
+        _ = w_role_pair.mul_(r_scale.to(w_role_pair.dtype))
+    if params.w_proj_lr > 0.0:
+        cur_n = safe_sqrt((p_slice * p_slice).sum())
+        # Target Frobenius norm matching unit-variance random channel initialization (`sqrt(m_ch)`).
+        target_n = math.sqrt(float(p_slice.shape[0]))
+        p_scale = torch.where(
+            cur_n > 1e-12, target_n / cur_n.clamp_min(1e-12), torch.ones_like(cur_n)
+        )
+        _ = p_slice.mul_(p_scale.to(p_slice.dtype))
+
+
+def _strict_past_future_mask(seq_len: int, device: torch.device) -> Tensor:
+    """Mask out `j >= i` for `i > 0` so zero-displacement self-attention never wins."""
+    mask = torch.triu(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool), diagonal=0)
+    mask[(0, 0)] = False
+    return mask.unsqueeze(0)
+
+
+@torch.no_grad()
 def _update_bipolar_roles_and_proj(
     layer: AROLayer,
     trace: _LayerTrace,
@@ -392,27 +435,27 @@ def _update_bipolar_roles_and_proj(
         return
     attn = layer.attn
     work_dtype = work_float_dtype(trace.x_in.dtype)
-    v_proj = trace.v_proj.to(work_dtype).flatten(-2)
-    d_agg = delta_agg.view_as(trace.v_proj).to(work_dtype).flatten(-2)
-    causal_future = torch.triu(
-        torch.ones(
-            (trace.x_in.shape[1], trace.x_in.shape[1]), device=trace.x_in.device, dtype=torch.bool
-        ),
-        diagonal=1,
-    ).unsqueeze(0)
+    pair_ctx = (
+        trace.v_proj.to(work_dtype).flatten(-2),
+        delta_agg.view_as(trace.v_proj).to(work_dtype).flatten(-2),
+        _strict_past_future_mask(trace.x_in.shape[1], trace.x_in.device),
+    )
     roles_w = params.frame_axes.to(work_dtype)
     role_hp = GramHyperparams(
         d_scale=params.v_scale, lr=params.role_lr, reg=params.gram_reg, eps=params.eps
+    )
+    proj_hp = GramHyperparams(
+        d_scale=params.v_scale, lr=params.w_proj_lr, reg=params.gram_reg, eps=params.eps
     )
 
     for pair_idx in range(attn.n_metric_heads):
         cur_r = torch.matmul(w_roles[pair_idx].to(work_dtype), roles_w)
         desired_r, disp_x_list, err_u_list = _collect_pair_alignments(
-            trace,
-            pair_idx,
-            (v_proj, d_agg, causal_future, cur_r),
-            need_proj_targets=params.w_proj_lr > 0.0,
+            trace, pair_idx, (*pair_ctx, cur_r), need_proj_targets=params.w_proj_lr > 0.0
         )
+        p_slice = attn.w_proj[
+            pair_idx * attn.metric_head_ch : (pair_idx + 1) * attn.metric_head_ch
+        ]
         if params.role_lr > 0.0:
             _ = gram_channel_update(
                 w_roles[pair_idx], (desired_r - cur_r).unsqueeze(0), roles_w.unsqueeze(0), role_hp
@@ -421,15 +464,12 @@ def _update_bipolar_roles_and_proj(
             # Design choice (Euclidean-respecting): align projected query-key displacement
             # `W_proj (x_{j*} - x_i)` toward the current bipolar pole `+/- r` via Gram projection
             # at conservative rate `w_proj_lr`, keeping query/key geometry Sim(N)-invariant.
-            p_start = pair_idx * attn.metric_head_ch
             _ = gram_channel_update(
-                attn.w_proj[p_start : p_start + attn.metric_head_ch],
-                torch.cat(err_u_list, dim=0),
-                torch.cat(disp_x_list, dim=0),
-                GramHyperparams(
-                    d_scale=params.v_scale, lr=params.w_proj_lr, reg=params.gram_reg, eps=params.eps
-                ),
+                p_slice, torch.cat(err_u_list, dim=0), torch.cat(disp_x_list, dim=0), proj_hp
             )
+        if params.preserve_role_scale:
+            u_pair = trace.u_proj[:, :, pair_idx, :, :].to(roles_w.dtype)
+            _preserve_pair_role_and_proj_scale(w_roles[pair_idx], p_slice, u_pair, roles_w, params)
 
 
 @torch.no_grad()
@@ -712,6 +752,8 @@ def geom_learn_step(
             w_lr=w_lr,
             role_lr=cfg.role_lr * lr_scale,
             w_proj_lr=cfg.w_proj_lr_scale * w_lr,
+            preserve_role_scale=cfg.preserve_role_scale,
+            target_role_rho=cfg.target_role_rho,
             gram_reg=cfg.gram_reg,
             inv_reg=cfg.inv_reg,
             eps=cfg.proj_eps,
@@ -796,6 +838,8 @@ def _serialize_geom_cfg(cfg: GeomLearnConfig) -> dict[str, object]:
         "point_lr": cfg.point_lr,
         "role_lr": cfg.role_lr,
         "w_proj_lr_scale": cfg.w_proj_lr_scale,
+        "preserve_role_scale": cfg.preserve_role_scale,
+        "target_role_rho": cfg.target_role_rho,
         "nc_lr": cfg.nc_lr,
         "nc_margin": cfg.nc_margin,
         "nc_pairs": cfg.nc_pairs,

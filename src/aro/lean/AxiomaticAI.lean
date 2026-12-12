@@ -3328,4 +3328,280 @@ theorem attnTransportAdjoint_inner {L C : ℕ} (α : Fin L → Fin L → ℝ)
 
 end GeometricLearning
 
+/-!
+==============================================================================
+PART 14: Failure-Mode Diagnostics & Contextual Geometric Relation Witnesses
+         (§§3, 7, 13, 17–19, 22–23)
+==============================================================================
+
+Formally proves the diagnostic identities and constructive witness guarantees:
+  1. **Common-Radius Readout Rescaling Symmetry (`commonRadius_gap_scale`):**
+     When all vocabulary points lie on a common sphere `‖E_v - μ‖² = R²`, rescaling
+     predicted displacement `P - μ ↦ c • (P - μ)` and sharpness `γ ↦ γ / c` (`c > 0`)
+     preserves every scaled nearest-distance gap `γ * g_v` identically.
+  2. **Coupled Zero-Collapse Degeneracy vs. Candidate-Separation Margin:**
+     Setting `W_proj = 0` and `r = 0` trivially zeroes the bare alignment error, whereas
+     a strictly positive §13 candidate-separation margin `‖U_j - (U_i + r)‖² + m D² ≤ ‖U_k - (U_i + r)‖²`
+     formally excludes `W_proj = 0` and guarantees `U_j ≠ U_k`.
+  3. **Non-Converse of Barycenter Fixed Point (`barycenter_nonunique_counterexample`):**
+     Four points on the unit circle give two disjoint distributions `p ≠ q` with identical
+     barycenter `0`, showing `barycenterResidual_fixed_point` is sufficient but not necessary.
+  4. **Contextual Geometric Relation Witnesses (`witnessForward`, `witnessInverse`):**
+     Storing pairwise contextual displacements `r_j = B_j - A_j` (§3, §7) enables strictly
+     `Sim(E)`-equivariant forward construction `Q + ∑ α_j r_j` and inverse construction
+     `Q - ∑ α_j r_j` (§19), with exact zero-error forward & inverse retrieval plus soft-weight
+     robust nearest-candidate ranking.
+-/
+
+section RelationWitnessAndDiagnostics
+
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+
+/-! ### 14.1 Common-Radius Readout Rescaling Symmetry -/
+
+/-- When every vocabulary point has identical squared radius `R²` from centroid `μ`,
+the squared-distance gap between `E_v` and `E_m` is purely linear in `P - μ`:
+`‖P - E_v‖² - ‖P - E_m‖² = 2 ∑_c ⟪P c - μ c, E_m c - E_v c⟫`. -/
+theorem commonRadius_distSq_diff {C : ℕ} (μ P E_v E_m : ChannelPoint C E) (Rsq : ℝ)
+    (hv : channelNormSq (fun c => E_v c - μ c) = Rsq)
+    (hm : channelNormSq (fun c => E_m c - μ c) = Rsq) :
+    channelNormSq (fun c => P c - E_v c) - channelNormSq (fun c => P c - E_m c) =
+      2 * ∑ c : Fin C, ⟪P c - μ c, E_m c - E_v c⟫ := by
+  have hexp : ∀ X : ChannelPoint C E,
+      channelNormSq (fun c => P c - X c) =
+        channelNormSq (fun c => P c - μ c) -
+        2 * (∑ c : Fin C, ⟪P c - μ c, X c - μ c⟫) +
+        channelNormSq (fun c => X c - μ c) := by
+    intro X
+    unfold channelNormSq
+    rw [Finset.mul_sum, ← Finset.sum_sub_distrib, ← Finset.sum_add_distrib]
+    apply Finset.sum_congr rfl; intro c _
+    dsimp only
+    have hre : P c - X c = (P c - μ c) - (X c - μ c) := by abel
+    rw [hre, norm_sub_sq_real]
+  rw [hexp E_v, hexp E_m, hv, hm]
+  have hinner :
+      (∑ c : Fin C, ⟪P c - μ c, E_m c - μ c⟫) - (∑ c : Fin C, ⟪P c - μ c, E_v c - μ c⟫) =
+        ∑ c : Fin C, ⟪P c - μ c, E_m c - E_v c⟫ := by
+    rw [← Finset.sum_sub_distrib]
+    apply Finset.sum_congr rfl; intro c _
+    rw [← inner_sub_right]
+    congr 1; abel
+  linarith
+
+/-- **Common-Radius Readout Rescaling Invariance:** Rescaling `(P - μ) ↦ c • (P - μ)` and
+`γ ↦ γ / c` (`c > 0`) preserves `γ * (‖P - E_v‖² - ‖P - E_m‖²)` identically on a common sphere. -/
+theorem commonRadius_gap_rescale {C : ℕ} (μ P E_v E_m : ChannelPoint C E) {Rsq γ c : ℝ}
+    (hc : 0 < c)
+    (hv : channelNormSq (fun k => E_v k - μ k) = Rsq)
+    (hm : channelNormSq (fun k => E_m k - μ k) = Rsq) :
+    let P' : ChannelPoint C E := fun k => μ k + c • (P k - μ k)
+    (γ / c) * (channelNormSq (fun k => P' k - E_v k) - channelNormSq (fun k => P' k - E_m k)) =
+      γ * (channelNormSq (fun k => P k - E_v k) - channelNormSq (fun k => P k - E_m k)) := by
+  intro P'
+  rw [commonRadius_distSq_diff μ P' E_v E_m Rsq hv hm,
+    commonRadius_distSq_diff μ P E_v E_m Rsq hv hm]
+  have hsum :
+      (∑ k : Fin C, ⟪P' k - μ k, E_m k - E_v k⟫) =
+        c * ∑ k : Fin C, ⟪P k - μ k, E_m k - E_v k⟫ := by
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro k _
+    have hsub : P' k - μ k = c • (P k - μ k) := by dsimp only [P']; abel
+    rw [hsub, real_inner_smul_left]
+  rw [hsum]
+  field_simp [hc.ne']
+
+/-! ### 14.2 Coupled Zero-Collapse Degeneracy vs. Candidate-Separation Margin -/
+
+/-- **Trivial Collapse Attractor:** Setting `W_proj = 0` and `r = 0` trivially satisfies the
+bare alignment equation `W_proj(X_j - X_i) = r` with zero residual. -/
+theorem zeroRoleProj_residual_zero {C_m C : ℕ} (X_i X_j : ChannelPoint C E) :
+    let W0 : Fin C_m → Fin C → ℝ := fun _ _ => 0
+    let r0 : ChannelPoint C_m E := fun _ => 0
+    channelNormSq (fun c => channelMix W0 (fun k => X_j k - X_i k) c - r0 c) = 0 := by
+  intro W0 r0
+  unfold channelNormSq channelMix
+  apply Finset.sum_eq_zero; intro c _
+  simp [W0, r0]
+
+/-- **Candidate-Separation Margin Excludes Collapse:** If projected points `U_i = W X_i` satisfy
+a strictly positive §13 margin `‖U_j - (U_i + r)‖² + m D² ≤ ‖U_k - (U_i + r)‖²` (`m > 0, D > 0`),
+then `U_j ≠ U_k` and `W ≠ 0` (the trivial collapse `W = 0, r = 0` is formally impossible). -/
+theorem candidateMargin_excludes_collapse {C_m C : ℕ}
+    (W : Fin C_m → Fin C → ℝ) (r : ChannelPoint C_m E)
+    (X_i X_j X_k : ChannelPoint C E) {m D : ℝ} (hm : 0 < m) (hD : 0 < D)
+    (hmargin :
+      channelNormSq (fun c => channelMix W X_j c - (channelMix W X_i c + r c)) + m * D ^ 2 ≤
+        channelNormSq (fun c => channelMix W X_k c - (channelMix W X_i c + r c))) :
+    channelMix W X_j ≠ channelMix W X_k ∧ W ≠ (fun _ _ => 0) := by
+  have hpos : 0 < m * D ^ 2 := by positivity
+  constructor
+  · intro heq
+    rw [heq] at hmargin
+    linarith
+  · intro hW0
+    have hzero : ∀ X : ChannelPoint C E, channelMix W X = fun _ => 0 := by
+      intro X; ext c; simp [channelMix, hW0]
+    rw [hzero X_j, hzero X_k] at hmargin
+    linarith
+
+/-! ### 14.3 Non-Converse of `barycenterResidual_fixed_point` (Unit-Circle Counterexample) -/
+
+/-- **Concrete Non-Converse Counterexample:** Four unit-circle points `(±1, 0), (0, ±1)` in
+`EuclideanSpace ℝ (Fin 2)` admit two disjoint distributions `p ≠ q` (`∑ p = ∑ q = 1`) whose
+barycenters both equal `0`, so `∑_y p_y • barycenterResidual q E y = 0` identically. -/
+theorem barycenter_nonunique_counterexample :
+    ∃ (E_cloud : Workspace 4 1 (EuclideanSpace ℝ (Fin 2))) (p q : Fin 4 → ℝ),
+      (∀ v : Fin 4, ‖E_cloud v ⟨0, by omega⟩‖ = 1) ∧
+      (∑ v : Fin 4, p v = 1) ∧
+      (∑ v : Fin 4, q v = 1) ∧
+      p ≠ q ∧
+      (∀ c : Fin 1, ∑ y : Fin 4, p y • barycenterResidual q E_cloud y c = 0) := by
+  let e0 : EuclideanSpace ℝ (Fin 2) := WithLp.toLp 2 ![1, 0]
+  let e1 : EuclideanSpace ℝ (Fin 2) := WithLp.toLp 2 ![-1, 0]
+  let e2 : EuclideanSpace ℝ (Fin 2) := WithLp.toLp 2 ![0, 1]
+  let e3 : EuclideanSpace ℝ (Fin 2) := WithLp.toLp 2 ![0, -1]
+  let E_cloud : Workspace 4 1 (EuclideanSpace ℝ (Fin 2)) := fun v _ =>
+    match v with
+    | ⟨0, _⟩ => e0
+    | ⟨1, _⟩ => e1
+    | ⟨2, _⟩ => e2
+    | ⟨3, _⟩ => e3
+  let p : Fin 4 → ℝ := fun v => if v.val < 2 then (1 / 2 : ℝ) else 0
+  let q : Fin 4 → ℝ := fun v => if v.val < 2 then 0 else (1 / 2 : ℝ)
+  refine ⟨E_cloud, p, q, ?_, ?_, ?_, ?_, ?_⟩
+  · intro v
+    fin_cases v <;> simp [E_cloud, e0, e1, e2, e3, PiLp.norm_eq_of_L2, Fin.sum_univ_two]
+  · simp [p, Fin.sum_univ_four]; norm_num
+  · simp [q, Fin.sum_univ_four]; norm_num
+  · intro h
+    have h0 := congr_fun h ⟨0, by omega⟩
+    simp [p, q] at h0
+  · intro c
+    fin_cases c
+    ext k
+    fin_cases k <;>
+      · unfold barycenterResidual weightedBarycenter
+        simp [E_cloud, e0, e1, e2, e3, p, q, Fin.sum_univ_four]
+
+/-! ### 14.4 Contextual Geometric Relation Witnesses (§§3, 7, 13, 19, 22–23) -/
+
+/-- §3/§7 Directed contextual relation witness vector `r = B - A` from anchor `A` to partner `B`. -/
+def witnessVector {C : ℕ} (A B : ChannelPoint C E) : ChannelPoint C E :=
+  fun c => B c - A c
+
+/-- §19 Forward contextual witness endpoint construction: `Q + ∑_j α_j • (B_j - A_j)`. -/
+def witnessForward {M C : ℕ} (α : Fin M → ℝ) (Q : ChannelPoint C E)
+    (A B : Workspace M C E) : ChannelPoint C E :=
+  fun c => Q c + ∑ j : Fin M, α j • witnessVector (A j) (B j) c
+
+/-- §7/§19 Inverse contextual witness endpoint construction: `Q - ∑_j α_j • (B_j - A_j)`. -/
+def witnessInverse {M C : ℕ} (α : Fin M → ℝ) (Q : ChannelPoint C E)
+    (A B : Workspace M C E) : ChannelPoint C E :=
+  fun c => Q c - ∑ j : Fin M, α j • witnessVector (A j) (B j) c
+
+theorem witnessForward_translate {M C : ℕ} (α : Fin M → ℝ) (t : E)
+    (Q : ChannelPoint C E) (A B : Workspace M C E) :
+    witnessForward α (translatePoint t Q) (translateWS t A) (translateWS t B) =
+      translatePoint t (witnessForward α Q A B) := by
+  ext c
+  simp only [witnessForward, witnessVector, translateWS, translatePoint, add_sub_add_right_eq_sub]
+  abel
+
+theorem witnessForward_rotate {M C : ℕ} (α : Fin M → ℝ) (R : E ≃ₗᵢ[ℝ] E)
+    (Q : ChannelPoint C E) (A B : Workspace M C E) :
+    witnessForward α (rotatePoint R Q) (rotateWS R A) (rotateWS R B) =
+      rotatePoint R (witnessForward α Q A B) := by
+  ext c
+  simp only [witnessForward, witnessVector, rotateWS, rotatePoint, map_add, map_sum, map_smul,
+    map_sub]
+
+theorem witnessForward_scale {M C : ℕ} (α : Fin M → ℝ) (lam : ℝ)
+    (Q : ChannelPoint C E) (A B : Workspace M C E) :
+    witnessForward α (scalePoint lam Q) (scaleWS lam A) (scaleWS lam B) =
+      scalePoint lam (witnessForward α Q A B) := by
+  ext c
+  simp only [witnessForward, witnessVector, scaleWS, scalePoint]
+  rw [smul_add, Finset.smul_sum]
+  congr 1
+  apply Finset.sum_congr rfl; intro j _
+  rw [← smul_sub, smul_comm]
+
+theorem witnessInverse_translate {M C : ℕ} (α : Fin M → ℝ) (t : E)
+    (Q : ChannelPoint C E) (A B : Workspace M C E) :
+    witnessInverse α (translatePoint t Q) (translateWS t A) (translateWS t B) =
+      translatePoint t (witnessInverse α Q A B) := by
+  ext c
+  simp only [witnessInverse, witnessVector, translateWS, translatePoint, add_sub_add_right_eq_sub]
+  abel
+
+theorem witnessInverse_rotate {M C : ℕ} (α : Fin M → ℝ) (R : E ≃ₗᵢ[ℝ] E)
+    (Q : ChannelPoint C E) (A B : Workspace M C E) :
+    witnessInverse α (rotatePoint R Q) (rotateWS R A) (rotateWS R B) =
+      rotatePoint R (witnessInverse α Q A B) := by
+  ext c
+  simp only [witnessInverse, witnessVector, rotateWS, rotatePoint, map_sub, map_sum, map_smul]
+
+theorem witnessInverse_scale {M C : ℕ} (α : Fin M → ℝ) (lam : ℝ)
+    (Q : ChannelPoint C E) (A B : Workspace M C E) :
+    witnessInverse α (scalePoint lam Q) (scaleWS lam A) (scaleWS lam B) =
+      scalePoint lam (witnessInverse α Q A B) := by
+  ext c
+  simp only [witnessInverse, witnessVector, scaleWS, scalePoint]
+  rw [smul_sub, Finset.smul_sum]
+  congr 1
+  apply Finset.sum_congr rfl; intro j _
+  rw [← smul_sub, smul_comm]
+
+/-- **Exact Forward Witness Retrieval:** When witness `j*` carries weight `1` (`α j* = 1`,
+`α j = 0` for `j ≠ j*`), querying `Q = A j*` constructs `B j*` identically (`dist = 0`),
+strictly outranking every distinct candidate `B' ≠ B j*`. -/
+theorem witnessForward_exact_retrieval {M C : ℕ} (j_star : Fin M)
+    (α : Fin M → ℝ) (h1 : α j_star = 1) (h0 : ∀ j : Fin M, j ≠ j_star → α j = 0)
+    (A B : Workspace M C E) :
+    witnessForward α (A j_star) A B = B j_star := by
+  ext c
+  unfold witnessForward witnessVector
+  rw [Finset.sum_eq_single j_star]
+  · rw [h1, one_smul]; abel
+  · intro j _ hj; rw [h0 j hj, zero_smul]
+  · intro hmem; exact (hmem (Finset.mem_univ j_star)).elim
+
+/-- **Exact Inverse Witness Retrieval (Operational Reversibility):** Using the EXACT SAME stored
+witness `(A j*, B j*)` in reverse on query `Q = B j*`, `witnessInverse` constructs `A j*`
+identically (`dist = 0`), strictly outranking every distinct candidate `A' ≠ A j*`. -/
+theorem witnessInverse_exact_retrieval {M C : ℕ} (j_star : Fin M)
+    (α : Fin M → ℝ) (h1 : α j_star = 1) (h0 : ∀ j : Fin M, j ≠ j_star → α j = 0)
+    (A B : Workspace M C E) :
+    witnessInverse α (B j_star) A B = A j_star := by
+  ext c
+  unfold witnessInverse witnessVector
+  rw [Finset.sum_eq_single j_star]
+  · rw [h1, one_smul]; abel
+  · intro j _ hj; rw [h0 j hj, zero_smul]
+  · intro hmem; exact (hmem (Finset.mem_univ j_star)).elim
+
+omit [InnerProductSpace ℝ E] in
+/-- **Soft-Weight Nearest-Candidate Margin Ranking:** Whenever a constructed endpoint `P`
+(forward or inverse) lies within Euclidean distance `< (1 / 2) * channelDist T U` of the true
+target `T` relative to any competing candidate `U`, `P` strictly ranks `T` closer than `U`. -/
+theorem witness_margin_nearest_rank {C : ℕ} (P T U : ChannelPoint C E)
+    (hclose : 2 * channelDist P T < channelDist T U) :
+    channelDist P T < channelDist P U := by
+  have htri : channelDist T U ≤ channelDist T P + channelDist P U := by
+    -- Triangle inequality for channelDist via L2 norm on Fin C -> E (PiLp 2)
+    have hnorm : ∀ X Y : ChannelPoint C E,
+        channelDist X Y = ‖WithLp.toLp 2 X - WithLp.toLp 2 Y‖ := by
+      intro X Y
+      unfold channelDist
+      rw [PiLp.norm_eq_of_L2]
+      rfl
+    rw [hnorm T U, hnorm T P, hnorm P U]
+    simpa [sub_add_sub_cancel] using norm_sub_le_norm_sub_add_norm_sub
+      (WithLp.toLp 2 T) (WithLp.toLp 2 P) (WithLp.toLp 2 U)
+  rw [channelDist_symm T P] at htri
+  linarith
+
+end RelationWitnessAndDiagnostics
+
 end AxiomaticAI

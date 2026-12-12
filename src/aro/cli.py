@@ -47,6 +47,11 @@ def load_lm_checkpoint(
                 readout_log2_power=int(str(cfg_dict.get("readout_log2_power", 5))),
                 midpoint_refinement=bool(cfg_dict.get("midpoint_refinement", False)),
                 midpoint_eta=float(str(cfg_dict.get("midpoint_eta", 0.5))),
+                use_witness=bool(cfg_dict.get("use_witness", False)),
+                witness_hops=int(str(cfg_dict.get("witness_hops", 2))),
+                witness_heads=int(str(cfg_dict.get("witness_heads", 2))),
+                witness_match_channels=int(str(cfg_dict.get("witness_match_channels", 16))),
+                witness_window=int(str(cfg_dict.get("witness_window", 4))),
             )
         )
     else:

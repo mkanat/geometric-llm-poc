@@ -95,39 +95,30 @@ def test_multistep_sim_n_training_trajectory_equivariance(tmp_path: Path) -> Non
             continue
         assert float((p_b - p_a).abs().max().item()) < 1e-10, f"Drift in {name_a}"
 
-    # Also exercise bipolar=True with w_proj_lr_scale=0.0 AND decoupled role_lr=0.0 + w_proj_lr > 0
-    cfg_no_wproj = GeomLearnConfig(
-        train_bin=tmp_path / "unused.bin",
-        val_bin=tmp_path / "unused.bin",
-        tokenizer_path=tmp_path / "unused.json",
-        checkpoint_path=tmp_path / "unused.pt",
-        steps=4,
-        warmup_steps=1,
-        w_proj_lr_scale=0.0,
-    )
-    _ = geom_learn_step(model_a, batches[0], 0, cfg_no_wproj, gen_a)
-    cfg_proj_only = GeomLearnConfig(
-        train_bin=tmp_path / "unused.bin",
-        val_bin=tmp_path / "unused.bin",
-        tokenizer_path=tmp_path / "unused.json",
-        checkpoint_path=tmp_path / "unused.pt",
-        steps=4,
-        warmup_steps=1,
-        role_lr=0.0,
-        w_proj_lr_scale=0.25,
-    )
-    _ = geom_learn_step(model_a, batches[0], 0, cfg_proj_only, gen_a)
-    cfg_neither = GeomLearnConfig(
-        train_bin=tmp_path / "unused.bin",
-        val_bin=tmp_path / "unused.bin",
-        tokenizer_path=tmp_path / "unused.json",
-        checkpoint_path=tmp_path / "unused.pt",
-        steps=4,
-        warmup_steps=1,
-        role_lr=0.0,
-        w_proj_lr_scale=0.0,
-    )
-    _ = geom_learn_step(model_a, batches[0], 0, cfg_neither, gen_a)
+    # Also exercise role/proj LR and scale-preservation toggles cleanly
+    for role_lr, proj_scale, preserve in (
+        (0.02, 0.0, True),
+        (0.0, 0.25, True),
+        (0.0, 0.0, True),
+        (0.02, 0.25, False),
+    ):
+        _ = geom_learn_step(
+            model_a,
+            batches[0],
+            0,
+            GeomLearnConfig(
+                train_bin=tmp_path / "unused.bin",
+                val_bin=tmp_path / "unused.bin",
+                tokenizer_path=tmp_path / "unused.json",
+                checkpoint_path=tmp_path / "unused.pt",
+                steps=4,
+                warmup_steps=1,
+                role_lr=role_lr,
+                w_proj_lr_scale=proj_scale,
+                preserve_role_scale=preserve,
+            ),
+            gen_a,
+        )
 
 
 def test_gram_descent_and_sphere_projection() -> None:

@@ -2,12 +2,18 @@
 
 Trains `AROLanguageModel` strictly inside `torch.no_grad()` using ONLY Euclidean geometric
 operations — zero backpropagation, zero `AdamW`, zero weight decay toward the origin, and
-zero `log`/`exp`/`softmax` during learning:
-  - Vocabulary points (`token_emb`): sec. 19 midpoint contraction toward predicted points,
-    sec. 19/23 bisector extension away from closest margin-violating wrong points, and
-    sec. 17 Non-Coincidence pairwise separation.
-  - Channel-mixing matrices (`w_loc`, `w3`, `w1`, `w2`, `w_out`, `w_v`, `w_role_pairs`):
-    Sim(N)-invariant Euclidean orthogonal-projection updates (`kaczmarzChannelUpdate`).
+zero `log`/`exp`/`softmax` during learning (verified in `src/aro/lean/AxiomaticAI.lean` Part 13):
+  - Readout residual: sec. 18 Algebraic Barycenter Residual `E[y*] - sum_v P_alg(v) E[v]`,
+    whose exact fixed point matches the true conditional distribution `P_alg(v) = p(v | ctx)`
+    with zero-overshoot relative squared-distance descent (`barycenterResidual_exact_margin_descent`).
+  - Channel-mixing matrices (`w_loc`, `w3`, `w1`, `w2`, `w_out`, `w_v`, `w_proj`, `w_role_pairs`):
+    exact Sim(N)-invariant Euclidean Gram-subspace projection `U (V V^T + lam I) = Delta V^T`
+    with multi-channel Pythagorean descent (`gramProjection_pythagorean_descent`), progressive
+    residual splitting, and linear Euclidean inner-product adjoint transport (`channelMix_inner_adjoint`,
+    `attnTransportAdjoint_inner`; zero gate or attention-weight derivatives).
+  - Vocabulary points (`token_emb`): balanced sec. 18/19 barycentric pull/push, sec. 17
+    Non-Coincidence guard, and sec. 23 centroid-centered spherical projection (`projectToSphere`)
+    preventing both active-token inward implosion and outward radial drift.
   - Readout sharpness (`log_gamma`): 2-point sec. 19 finite probe minimizing pure algebraic
     Brier error `||P_alg - e_y||^2` (zero `log`, zero `exp`).
   - Evaluation reports pure geometric metrics (top-1 nearest-point accuracy, normalized target
@@ -76,16 +82,15 @@ class GeomLearnConfig:
     eval_batches: int = 16
     weight_lr: float = 0.08
     min_weight_lr: float = 0.01
-    point_pull_lr: float = 0.05
-    point_push_lr: float = 0.04
+    point_lr: float = 0.05
     role_lr: float = 0.02
+    w_proj_lr_scale: float = 0.25
     nc_lr: float = 0.01
     nc_margin: float = 0.35
     nc_pairs: int = 256
-    margin: float = 0.25
-    bisector_sep: float = 0.5
-    num_negatives: int = 4
-    proj_eps: float = 0.1
+    gram_reg: float = 0.5
+    inv_reg: float = 0.25
+    proj_eps: float = 1e-6
     gamma_probe_delta: float = 0.25
     gamma_probe_step: float = 0.15
     warmup_steps: int = 50
@@ -133,20 +138,24 @@ class GeomTrainSummary:
 
 
 @dataclass(frozen=True, slots=True)
-class KaczmarzHyperparams:
-    """Scale-normalized step size and stabilizer for `kaczmarz_channel_update`."""
+class GramHyperparams:
+    """Scale-invariant step size and ridge damping for `gram_channel_update`."""
 
     d_scale: Tensor
     lr: float
+    reg: float
     eps: float
 
 
 @dataclass(frozen=True, slots=True)
 class _LayerTrace:
-    """Local geometric state captured during one no-grad forward pass of an `AROLayer`."""
+    """Single-pass geometric state captured during one no-grad forward of an `AROLayer`."""
 
     x_in: Tensor
+    x_rel: Tensor
     alpha: Tensor
+    u_proj: Tensor
+    v_proj: Tensor
     agg: Tensor
     vc: Tensor
     g1: Tensor
@@ -172,17 +181,19 @@ class _LayerStepParams:
     v_scale: Tensor
     w_lr: float
     role_lr: float
+    w_proj_lr: float
+    gram_reg: float
+    inv_reg: float
     eps: float
 
 
 @dataclass(frozen=True, slots=True)
 class _VocabStepData:
-    """Bundled batch predictions and violating negatives for vocabulary point updates."""
+    """Bundled batch predictions and algebraic belief weights for vocabulary point updates."""
 
     pred_pts: Tensor
     yb: Tensor
-    neg_ids: Tensor
-    viol_w: Tensor
+    p_alg: Tensor
     v_scale: Tensor
 
 
@@ -196,46 +207,66 @@ def linear_step_scale(step: int, cfg: GeomLearnConfig) -> float:
 
 
 @torch.no_grad()
-def kaczmarz_channel_update(
+def gram_channel_update(
     weight: Tensor,
     delta: Tensor,
     inputs: Tensor,
-    hp: KaczmarzHyperparams,
-) -> None:
-    """Apply Lean Part 13 Sim(N)-invariant Euclidean orthogonal-projection update in place.
+    hp: GramHyperparams,
+) -> Tensor:
+    """Apply Lean Part 13.5 Sim(N)-invariant Euclidean Gram-subspace projection in place.
 
-    Updates `W <- W + lr * (sum_m <delta_m, inputs_m>_R^N) / (sum_m ||inputs_m||_F^2 / C_in + eps * M * d_scale^2)`.
+    Solves `(V V^T + lam I) X = (Delta V^T)^T` and updates `W <- W + lr * X^T`, returning `dW`.
     """
     work_dtype = work_float_dtype(weight.dtype)
-    d_w = delta.to(work_dtype)
-    v_w = inputs.to(work_dtype)
-    n_samples, c_out, dim = d_w.shape
-    c_in = v_w.shape[1]
-    d_mat = d_w.permute(1, 0, 2).reshape(c_out, n_samples * dim)
-    v_mat = v_w.permute(1, 0, 2).reshape(c_in, n_samples * dim)
-    num = torch.matmul(d_mat, v_mat.transpose(0, 1))
+    n_samples, c_out, dim = delta.shape
+    c_in = inputs.shape[1]
+    d_mat = delta.to(work_dtype).permute(1, 0, 2).reshape(c_out, n_samples * dim)
+    v_mat = inputs.to(work_dtype).permute(1, 0, 2).reshape(c_in, n_samples * dim)
+    s_mat = torch.matmul(v_mat, v_mat.transpose(0, 1))
     scale_w = hp.d_scale.to(work_dtype)
-    den = (v_w * v_w).sum() / float(c_in) + hp.eps * float(n_samples) * (scale_w * scale_w)
-    _ = weight.add_((hp.lr * safe_div(num, den)).to(weight.dtype))
+    # Design choice (Euclidean-respecting, sec. 22 Scale-Flat): relative Tikhonov damping
+    # `reg * mean_diag(V V^T)` plus scale-homogeneous floor keeps single-batch Gram projection
+    # well-conditioned and strictly invariant to O(N) rotations and positive scaling `lam > 0`.
+    lam = hp.reg * torch.diagonal(s_mat).mean() + (
+        hp.eps * float(n_samples) * (scale_w * scale_w) / float(c_in)
+    )
+    reg_gram = s_mat + lam * torch.eye(c_in, device=s_mat.device, dtype=work_dtype)
+    g_mat = torch.matmul(d_mat, v_mat.transpose(0, 1))
+    dw = (hp.lr * torch.matmul(g_mat, torch.inverse(reg_gram))).to(weight.dtype)
+    _ = weight.add_(dw)
+    return dw
 
 
 @torch.no_grad()
-def _trace_attn_agg(layer: AROLayer, x: Tensor, alpha: Tensor) -> Tensor:
-    """Compute attention head displacement aggregation `agg` matching `MetricGapAttention`."""
-    batch, seq_len, _, dim = x.shape
-    attn = layer.attn
-    v_flat = (
-        apply_channel_matrix(attn.w_v, x - x[:, :1, :, :])
-        .view(batch, seq_len, attn.n_heads, attn.head_ch, dim)
-        .permute(0, 2, 1, 3, 4)
-        .flatten(-2)
-    )
-    agg_flat = torch.matmul(alpha.to(v_flat.dtype), v_flat) - v_flat
-    return (
-        agg_flat.view(batch, attn.n_heads, seq_len, attn.head_ch, dim)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(batch, seq_len, attn.n_heads * attn.head_ch, dim)
-    )
+def project_to_centroid_sphere(emb_new: Tensor, emb_old: Tensor) -> Tensor:
+    """Apply Lean Part 13.4 sec. 23 centroid-centered sphere projection (Sim(N)-equivariant).
+
+    Projects every updated vocabulary point onto the sphere of radius `R_rms(emb_old)` centered
+    at `mean(emb_new)`, preventing both active-token radial implosion and outward drift.
+    """
+    mu_old = emb_old.mean(dim=0, keepdim=True)
+    diff_old = emb_old - mu_old
+    r_target = safe_sqrt((diff_old * diff_old).sum(dim=(-2, -1)).mean())
+
+    mu_new = emb_new.mean(dim=0, keepdim=True)
+    diff_new = emb_new - mu_new
+    floor_sq = (1e-12 * r_target) ** 2
+    r_new = torch.sqrt((diff_new * diff_new).sum(dim=(-2, -1), keepdim=True).clamp_min(floor_sq))
+    return mu_new + diff_new * (r_target / r_new)
+
+
+@torch.no_grad()
+def _regularized_channel_pinv(weight: Tensor, inv_reg: float) -> Tensor:
+    """Compute Sim(N)-invariant regularized Euclidean pseudo-inverse `(W^T W + lam I)^-1 W^T`."""
+    work_dtype = work_float_dtype(weight.dtype)
+    w_w = weight.to(work_dtype)
+    c_in = w_w.shape[1]
+    wtw = torch.matmul(w_w.transpose(0, 1), w_w)
+    # Design choice (Euclidean-respecting): relative diagonal damping avoids amplifying
+    # near-null channel directions when inverting `readout.w_loc` onto the stack output.
+    lam = inv_reg * torch.diagonal(wtw).mean().clamp_min(1e-12)
+    eye = torch.eye(c_in, device=w_w.device, dtype=work_dtype)
+    return torch.matmul(torch.inverse(wtw + lam * eye), w_w.transpose(0, 1)).to(weight.dtype)
 
 
 @torch.no_grad()
@@ -245,10 +276,8 @@ def _trace_one_layer(
     ref_scale: Tensor,
     frame_axes: Tensor | None,
 ) -> _LayerTrace:
-    """Run one `AROLayer` forward without autograd and cache local geometric displacements."""
-    x_mid, _, diag = layer.attn.forward_with_diagnostics(
-        x, None, ref_scale=ref_scale, frame_axes=frame_axes
-    )
+    """Run one `AROLayer` forward once without autograd and cache local geometric displacements."""
+    x_mid, attn_tr = layer.attn.forward_with_trace(x, ref_scale=ref_scale, frame_axes=frame_axes)
     ffn = layer.geom_ffn
     work_dtype = work_float_dtype(x_mid.dtype)
     vc = x_mid - causal_or_global_centroid(x_mid, causal=True)
@@ -265,8 +294,11 @@ def _trace_one_layer(
     z = g1.to(x_mid.dtype) * u + g2_ratio.to(x_mid.dtype) * k
     return _LayerTrace(
         x_in=x,
-        alpha=diag.alpha,
-        agg=_trace_attn_agg(layer, x, diag.alpha),
+        x_rel=attn_tr.x_rel,
+        alpha=attn_tr.alpha,
+        u_proj=attn_tr.u_proj,
+        v_proj=attn_tr.v_proj,
+        agg=attn_tr.agg,
         vc=vc,
         g1=g1,
         g2_ratio=g2_ratio,
@@ -276,100 +308,120 @@ def _trace_one_layer(
 
 
 @torch.no_grad()
-def _build_bisector_target(
+def _barycenter_residual_and_stats(
     yb: Tensor,
-    emb: Tensor,
+    pred_pts: Tensor,
+    model: AROLanguageModel,
     d2_hat: Tensor,
-    cfg: GeomLearnConfig,
-) -> tuple[Tensor, Tensor, Tensor, _StepBatchStats]:
-    """Build sec. 19/23 bisector-separated target points and pure geometric step stats."""
-    d2_target = d2_hat.gather(-1, yb.unsqueeze(-1))
-    k_neg = min(cfg.num_negatives, emb.shape[0] - 1)
-    d2_neg, neg_ids = torch.topk(
-        d2_hat.scatter(-1, yb.unsqueeze(-1), float("inf")), k=k_neg, dim=-1, largest=False
-    )
-    viol = (d2_target + cfg.margin - d2_neg).clamp_min(0.0)
-    viol_w = safe_div(viol, viol.sum(dim=-1, keepdim=True) + cfg.margin)
+) -> tuple[Tensor, Tensor, _StepBatchStats]:
+    """Build Lean Part 13.6 sec. 18 Algebraic Barycenter Residual `E[y*] - sum_v P_alg(v) E[v]`."""
+    gamma_cur = alg_positive(model.log_gamma.to(d2_hat.dtype))
+    p_alg = alg_gap_weights(d2_hat, gamma_cur, log2_power=model.cfg.readout_log2_power)
+    n_tok = pred_pts.shape[0] * pred_pts.shape[1]
+    emb_flat = model.token_emb.to(p_alg.dtype).flatten(-2)
+    e_bary = torch.matmul(p_alg.reshape(n_tok, -1), emb_flat).view_as(pred_pts)
+    delta_out = (model.token_emb[yb].to(e_bary.dtype) - e_bary).to(pred_pts.dtype)
 
-    e_y = emb[yb]
-    sep_disp = torch.zeros_like(e_y)
-    for k_idx in range(k_neg):
-        wk = viol_w[(..., k_idx)].to(e_y.dtype).unsqueeze(-1).unsqueeze(-1)
-        sep_disp += wk * (e_y - emb[neg_ids[(..., k_idx)]])
-    t_final = e_y + cfg.bisector_sep * sep_disp
-
-    best_wrong_d2 = d2_neg[(..., 0)]
-    target_d2 = d2_target.squeeze(-1)
+    target_d2 = d2_hat.gather(-1, yb.unsqueeze(-1)).squeeze(-1)
+    best_wrong_d2 = d2_hat.scatter(-1, yb.unsqueeze(-1), float("inf")).amin(dim=-1)
     stats = _StepBatchStats(
         top1_acc=float((target_d2 < best_wrong_d2).to(torch.float32).mean().item()),
         mean_target_dist=float(safe_sqrt(target_d2).mean().item()),
         mean_gap_margin=float((safe_sqrt(best_wrong_d2) - safe_sqrt(target_d2)).mean().item()),
     )
-    return t_final, neg_ids, viol_w, stats
+    return delta_out, p_alg, stats
 
 
 @torch.no_grad()
-def _compute_pair_desired_shift(
-    u_pair: Tensor,
-    v_pair: tuple[Tensor, Tensor],
-    d_pair: tuple[Tensor, Tensor],
-    causal_future: Tensor,
-) -> Tensor:
-    """Compute average desired bipolar displacement `(U_{j*} - U_i)` across a twin `(+r, -r)` pair."""
-    batch, seq_len, m_ch, dim = u_pair.shape
+def _best_causal_indices(vh: Tensor, dh: Tensor, causal_future: Tensor) -> Tensor:
+    """Return strictly causal past token index `j* <= i` maximizing `<dh_i, V_j - V_i>`."""
+    scores = torch.matmul(dh, vh.transpose(-1, -2)) - (dh * vh).sum(dim=-1, keepdim=True)
+    return scores.masked_fill(causal_future, float("-inf")).argmax(dim=-1)
+
+
+@torch.no_grad()
+def _gather_disp(tensor: Tensor, best_j: Tensor) -> Tensor:
+    """Gather `tensor[:, best_j, :, :] - tensor` along sequence dimension 1."""
+    idx = best_j.unsqueeze(-1).unsqueeze(-1).expand_as(tensor)
+    return torch.gather(tensor, dim=1, index=idx) - tensor
+
+
+@torch.no_grad()
+def _collect_pair_alignments(
+    trace: _LayerTrace,
+    pair_idx: int,
+    pair_tensors: tuple[Tensor, Tensor, Tensor, Tensor],
+    *,
+    need_proj_targets: bool,
+) -> tuple[Tensor, list[Tensor], list[Tensor]]:
+    """Gather desired bipolar role shift and optional `w_proj` alignment targets for one pair."""
+    v_proj, d_agg, causal_future, cur_r = pair_tensors
+    u_pair = trace.u_proj[:, :, pair_idx, :, :].to(cur_r.dtype)
     shifts: list[Tensor] = []
-    for vh, dh in zip(v_pair, d_pair, strict=True):
-        scores = torch.matmul(dh, vh.transpose(-1, -2)) - (dh * vh).sum(dim=-1, keepdim=True)
-        best_j = scores.masked_fill(causal_future, float("-inf")).argmax(dim=-1)
-        gather_idx = best_j.unsqueeze(-1).unsqueeze(-1).expand(batch, seq_len, m_ch, dim)
-        shifts.append((torch.gather(u_pair, dim=1, index=gather_idx) - u_pair).mean(dim=(0, 1)))
-    return 0.5 * (shifts[0] - shifts[1])
+    disp_x_list: list[Tensor] = []
+    err_u_list: list[Tensor] = []
+    for sign, head_idx in ((1.0, 2 * pair_idx), (-1.0, 2 * pair_idx + 1)):
+        best_j = _best_causal_indices(v_proj[:, :, head_idx], d_agg[:, :, head_idx], causal_future)
+        du = _gather_disp(u_pair, best_j)
+        shifts.append(du.mean(dim=(0, 1)))
+        if need_proj_targets:
+            dx = _gather_disp(trace.x_rel.to(cur_r.dtype), best_j)
+            disp_x_list.append(dx.reshape(-1, dx.shape[2], dx.shape[3]))
+            target_du = (sign * cur_r).view(1, 1, du.shape[2], du.shape[3]) - du
+            err_u_list.append(target_du.reshape(-1, du.shape[2], du.shape[3]))
+    return 0.5 * (shifts[0] - shifts[1]), disp_x_list, err_u_list
 
 
 @torch.no_grad()
-def _update_bipolar_roles(
+def _update_bipolar_roles_and_proj(
     layer: AROLayer,
     trace: _LayerTrace,
     delta_agg: Tensor,
     params: _LayerStepParams,
 ) -> None:
-    """Update paired bipolar role axes via sec. 19 displacement alignment (zero autograd)."""
+    """Update paired bipolar role axes and `w_proj` via sec. 19 displacement alignment."""
     w_roles = layer.attn.w_role_pairs
     if w_roles is None or params.frame_axes is None or params.role_lr <= 0.0:
         return
-    batch, seq_len, _, dim = trace.x_in.shape
-    x_rel = trace.x_in - trace.x_in[:, :1, :, :]
     attn = layer.attn
-    work_dtype = work_float_dtype(x_rel.dtype)
-    u_proj = apply_channel_matrix(attn.w_proj, x_rel).view(
-        batch, seq_len, attn.n_metric_heads, attn.metric_head_ch, dim
-    )
-    v_proj = (
-        apply_channel_matrix(attn.w_v, x_rel)
-        .view(batch, seq_len, attn.n_heads, attn.head_ch, dim)
-        .to(work_dtype)
-        .flatten(-2)
-    )
-    d_agg = delta_agg.view(batch, seq_len, attn.n_heads, attn.head_ch, dim).to(work_dtype).flatten(-2)
+    work_dtype = work_float_dtype(trace.x_in.dtype)
+    v_proj = trace.v_proj.to(work_dtype).flatten(-2)
+    d_agg = delta_agg.view_as(trace.v_proj).to(work_dtype).flatten(-2)
     causal_future = torch.triu(
-        torch.ones((seq_len, seq_len), device=x_rel.device, dtype=torch.bool), diagonal=1
+        torch.ones(
+            (trace.x_in.shape[1], trace.x_in.shape[1]), device=trace.x_in.device, dtype=torch.bool
+        ),
+        diagonal=1,
     ).unsqueeze(0)
     roles_w = params.frame_axes.to(work_dtype)
-    role_hp = KaczmarzHyperparams(d_scale=params.v_scale, lr=params.role_lr, eps=params.eps)
+    role_hp = GramHyperparams(
+        d_scale=params.v_scale, lr=params.role_lr, reg=params.gram_reg, eps=params.eps
+    )
 
     for pair_idx in range(attn.n_metric_heads):
-        desired_r = _compute_pair_desired_shift(
-            u_proj[:, :, pair_idx, :, :].to(work_dtype),
-            (v_proj[:, :, 2 * pair_idx], v_proj[:, :, 2 * pair_idx + 1]),
-            (d_agg[:, :, 2 * pair_idx], d_agg[:, :, 2 * pair_idx + 1]),
-            causal_future,
+        cur_r = torch.matmul(w_roles[pair_idx].to(work_dtype), roles_w)
+        desired_r, disp_x_list, err_u_list = _collect_pair_alignments(
+            trace,
+            pair_idx,
+            (v_proj, d_agg, causal_future, cur_r),
+            need_proj_targets=params.w_proj_lr > 0.0,
         )
-        kaczmarz_channel_update(
-            w_roles[pair_idx],
-            (desired_r - torch.matmul(w_roles[pair_idx].to(work_dtype), roles_w)).unsqueeze(0),
-            roles_w.unsqueeze(0),
-            role_hp,
+        _ = gram_channel_update(
+            w_roles[pair_idx], (desired_r - cur_r).unsqueeze(0), roles_w.unsqueeze(0), role_hp
         )
+        if params.w_proj_lr > 0.0:
+            # Design choice (Euclidean-respecting): align projected query-key displacement
+            # `W_proj (x_{j*} - x_i)` toward the current bipolar pole `+/- r` via Gram projection
+            # at conservative rate `w_proj_lr`, keeping query/key geometry Sim(N)-invariant.
+            p_start = pair_idx * attn.metric_head_ch
+            _ = gram_channel_update(
+                attn.w_proj[p_start : p_start + attn.metric_head_ch],
+                torch.cat(err_u_list, dim=0),
+                torch.cat(disp_x_list, dim=0),
+                GramHyperparams(
+                    d_scale=params.v_scale, lr=params.w_proj_lr, reg=params.gram_reg, eps=params.eps
+                ),
+            )
 
 
 @torch.no_grad()
@@ -378,31 +430,73 @@ def _update_ffn_weights(
     trace: _LayerTrace,
     delta_cur: Tensor,
     params: _LayerStepParams,
-) -> None:
-    """Update `GeometricEquivariantBlock` matrices `(w3, w1, w2)` via Euclidean projection."""
+) -> Tensor:
+    """Update `GeometricEquivariantBlock` `(w3, w1, w2)` and transport residual via adjoint."""
     n_tok = trace.x_in.shape[0] * trace.x_in.shape[1]
     num_ch, dim = trace.x_in.shape[2], trace.x_in.shape[3]
     ffn = layer.geom_ffn
-    w3_old = ffn.w3.clone()
-    full_hp = KaczmarzHyperparams(d_scale=params.v_scale, lr=params.w_lr, eps=params.eps)
-    half_hp = KaczmarzHyperparams(d_scale=params.v_scale, lr=0.5 * params.w_lr, eps=params.eps)
-    kaczmarz_channel_update(
+    w_old = (ffn.w3.clone(), ffn.w1.clone(), ffn.w2.clone())
+    res_ffn = float(ffn.res_alpha_vec.item())
+    dw3 = gram_channel_update(
         ffn.w3,
         delta_cur.reshape(n_tok, num_ch, dim),
-        (float(ffn.res_alpha_vec.item()) * trace.z).reshape(n_tok, ffn.hid_ch, dim),
-        full_hp,
+        (res_ffn * trace.z).reshape(n_tok, ffn.hid_ch, dim),
+        GramHyperparams(d_scale=params.v_scale, lr=params.w_lr, reg=params.gram_reg, eps=params.eps),
     )
-    delta_z = apply_channel_matrix(w3_old.transpose(0, 1), delta_cur)
+    delta_z = res_ffn * apply_channel_matrix(w_old[0].transpose(0, 1), delta_cur)
+    half_hp = GramHyperparams(
+        d_scale=params.v_scale, lr=0.5 * params.w_lr, reg=params.gram_reg, eps=params.eps
+    )
     vc_flat = trace.vc.reshape(n_tok, num_ch, dim)
-    kaczmarz_channel_update(
+    _ = gram_channel_update(
         ffn.w1, (trace.g1.to(delta_z.dtype) * delta_z).reshape(n_tok, ffn.hid_ch, dim), vc_flat, half_hp
     )
-    kaczmarz_channel_update(
+    _ = gram_channel_update(
         ffn.w2,
         (trace.g2_ratio.to(delta_z.dtype) * delta_z).reshape(n_tok, ffn.hid_ch, dim),
         vc_flat,
         half_hp,
     )
+    # Progressive residual subtraction + Lean Part 13.7 linear Euclidean inner-product adjoint
+    # through fixed channel maps `(W_3, W_1, W_2)` (zero autograd, zero gate derivatives).
+    delta_rem = delta_cur - res_ffn * apply_channel_matrix(dw3, trace.z)
+    d_z_adj = res_ffn * apply_channel_matrix(w_old[0].transpose(0, 1), delta_rem)
+    return (
+        delta_rem
+        + apply_channel_matrix(w_old[1].transpose(0, 1), trace.g1.to(d_z_adj.dtype) * d_z_adj)
+        + apply_channel_matrix(w_old[2].transpose(0, 1), trace.g2_ratio.to(d_z_adj.dtype) * d_z_adj)
+    )
+
+
+@torch.no_grad()
+def _update_attn_v_and_adjoint(
+    layer: AROLayer,
+    trace: _LayerTrace,
+    delta_agg: Tensor,
+    half_hp: GramHyperparams,
+) -> Tensor:
+    """Update per-head `w_v` via Gram projection and return Lean Part 13.7 attention adjoint."""
+    attn = layer.attn
+    w_v_old = attn.w_v.clone()
+    x_rel_flat = trace.x_rel.flatten(-2)
+    adj_sum = torch.zeros_like(trace.x_in)
+    for head_idx in range(attn.n_heads):
+        h_start = head_idx * attn.head_ch
+        h_end = h_start + attn.head_ch
+        alpha_h = trace.alpha[:, head_idx, :, :].to(x_rel_flat.dtype)
+        d_bary = (torch.matmul(alpha_h, x_rel_flat) - x_rel_flat).view(
+            -1, trace.x_in.shape[2], trace.x_in.shape[3]
+        )
+        d_agg_h = delta_agg[:, :, h_start:h_end, :]
+        _ = gram_channel_update(
+            attn.w_v[h_start:h_end], d_agg_h.reshape(-1, attn.head_ch, d_agg_h.shape[-1]), d_bary, half_hp
+        )
+        # Lean Part 13.7 exact Euclidean inner-product adjoint `(alpha_h^T d - d)` transporting
+        # target displacement back from attending positions `i >= j` to attended past tokens `j`.
+        d_h_flat = d_agg_h.flatten(-2)
+        adj_h = (torch.matmul(alpha_h.transpose(-1, -2), d_h_flat) - d_h_flat).view_as(d_agg_h)
+        adj_sum += apply_channel_matrix(w_v_old[h_start:h_end].transpose(0, 1), adj_h)
+    return adj_sum
 
 
 @torch.no_grad()
@@ -411,36 +505,26 @@ def _update_attn_weights(
     trace: _LayerTrace,
     delta_cur: Tensor,
     params: _LayerStepParams,
-) -> None:
-    """Update `MetricGapAttention` matrices `(w_out, w_v, w_role_pairs)` via Euclidean projection."""
+) -> Tensor:
+    """Update `MetricGapAttention` `(w_out, w_v, w_role_pairs, w_proj)` and transport residual."""
     n_tok = trace.x_in.shape[0] * trace.x_in.shape[1]
     num_ch, dim = trace.x_in.shape[2], trace.x_in.shape[3]
     attn = layer.attn
     w_out_old = attn.w_out.clone()
-    full_hp = KaczmarzHyperparams(d_scale=params.v_scale, lr=params.w_lr, eps=params.eps)
-    half_hp = KaczmarzHyperparams(d_scale=params.v_scale, lr=0.5 * params.w_lr, eps=params.eps)
-    kaczmarz_channel_update(
+    res_attn = float(attn.res_alpha_vec.item())
+    dw_out = gram_channel_update(
         attn.w_out,
         delta_cur.reshape(n_tok, num_ch, dim),
-        (float(attn.res_alpha_vec.item()) * trace.agg).reshape(
-            n_tok, attn.n_heads * attn.head_ch, dim
-        ),
-        full_hp,
+        (res_attn * trace.agg).reshape(n_tok, attn.n_heads * attn.head_ch, dim),
+        GramHyperparams(d_scale=params.v_scale, lr=params.w_lr, reg=params.gram_reg, eps=params.eps),
     )
-    delta_agg = apply_channel_matrix(w_out_old.transpose(0, 1), delta_cur)
-    x_rel_flat = (trace.x_in - trace.x_in[:, :1, :, :]).flatten(-2)
-    for head_idx in range(attn.n_heads):
-        h_start = head_idx * attn.head_ch
-        h_end = h_start + attn.head_ch
-        alpha_h = trace.alpha[:, head_idx, :, :].to(x_rel_flat.dtype)
-        d_bary = (torch.matmul(alpha_h, x_rel_flat) - x_rel_flat).view(n_tok, num_ch, dim)
-        kaczmarz_channel_update(
-            attn.w_v[h_start:h_end],
-            delta_agg[:, :, h_start:h_end, :].reshape(n_tok, attn.head_ch, dim),
-            d_bary,
-            half_hp,
-        )
-    _update_bipolar_roles(layer, trace, delta_agg, params)
+    delta_agg = res_attn * apply_channel_matrix(w_out_old.transpose(0, 1), delta_cur)
+    half_hp = GramHyperparams(
+        d_scale=params.v_scale, lr=0.5 * params.w_lr, reg=params.gram_reg, eps=params.eps
+    )
+    adj_sum = _update_attn_v_and_adjoint(layer, trace, delta_agg, half_hp)
+    _update_bipolar_roles_and_proj(layer, trace, delta_agg, params)
+    return delta_cur - res_attn * apply_channel_matrix(dw_out, trace.agg) + adj_sum
 
 
 @torch.no_grad()
@@ -470,23 +554,25 @@ def _apply_nc_guard(
 
 
 @torch.no_grad()
-def _accumulate_bisector_push(
-    emb_old: Tensor,
-    pred_flat: Tensor,
-    data: _VocabStepData,
-) -> Tensor:
-    """Accumulate normalized sec. 19/23 bisector push vectors for violating wrong tokens."""
+def _barycentric_vocab_step(emb_old: Tensor, data: _VocabStepData) -> Tensor:
+    """Compute normalized sec. 18/19 balanced barycentric pull/push displacement for `token_emb`."""
     vocab_size, num_ch, dim = emb_old.shape
     work_dtype = emb_old.dtype
-    n_tok = int(pred_flat.shape[0])
-    push_sum = torch.zeros((vocab_size, num_ch, dim), device=emb_old.device, dtype=work_dtype)
-    push_w = torch.zeros((vocab_size,), device=emb_old.device, dtype=work_dtype)
-    for k_idx in range(int(data.neg_ids.shape[-1])):
-        n_ids = data.neg_ids[(..., k_idx)].reshape(-1)
-        w_k = data.viol_w[(..., k_idx)].to(work_dtype).reshape(-1)
-        _ = push_sum.index_add_(0, n_ids, w_k.view(n_tok, 1, 1) * (emb_old[n_ids] - pred_flat))
-        _ = push_w.index_add_(0, n_ids, w_k)
-    return safe_div(push_sum, push_w.view(vocab_size, 1, 1) + 1.0)
+    pred_flat = data.pred_pts.to(work_dtype).reshape(-1, num_ch, dim)
+    y_flat = data.yb.reshape(-1)
+    p_flat = data.p_alg.to(work_dtype).reshape(int(pred_flat.shape[0]), vocab_size)
+    pull_sum = torch.zeros_like(emb_old)
+    pull_cnt = torch.zeros((vocab_size,), device=emb_old.device, dtype=work_dtype)
+    _ = pull_sum.index_add_(0, y_flat, pred_flat)
+    _ = pull_cnt.index_add_(
+        0, y_flat, torch.ones((int(pred_flat.shape[0]),), device=emb_old.device, dtype=work_dtype)
+    )
+    p_pred_sum = torch.matmul(p_flat.transpose(0, 1), pred_flat.flatten(-2)).view(
+        vocab_size, num_ch, dim
+    )
+    p_mass = p_flat.sum(dim=0)
+    net_disp = (pull_sum - p_pred_sum) - (pull_cnt - p_mass).view(vocab_size, 1, 1) * emb_old
+    return safe_div(net_disp, (pull_cnt + p_mass + 1.0).view(vocab_size, 1, 1))
 
 
 @torch.no_grad()
@@ -497,33 +583,14 @@ def _update_vocabulary_points(
     lr_scale: float,
     generator: torch.Generator,
 ) -> None:
-    """Update vocabulary points via sec. 19 midpoint pull, sec. 23 bisector push, and sec. 17 NC."""
-    vocab_size, num_ch, dim = emb.shape
-    work_dtype = work_float_dtype(emb.dtype)
-    emb_old = emb.to(work_dtype).clone()
-    pred_flat = data.pred_pts.to(work_dtype).reshape(-1, num_ch, dim)
-    y_flat = data.yb.reshape(-1)
-
-    # 1. sec. 19 Midpoint contraction: E[y] <- (1 - eta) E[y] + eta * mean(pred_pts for y)
-    pull_sum = torch.zeros((vocab_size, num_ch, dim), device=emb.device, dtype=work_dtype)
-    pull_cnt = torch.zeros((vocab_size,), device=emb.device, dtype=work_dtype)
-    _ = pull_sum.index_add_(0, y_flat, pred_flat)
-    _ = pull_cnt.index_add_(
-        0, y_flat, torch.ones((int(y_flat.shape[0]),), device=emb.device, dtype=work_dtype)
-    )
-    pull_eta = cfg.point_pull_lr * lr_scale
-    emb_new = torch.where(
-        (pull_cnt > 0.0).view(vocab_size, 1, 1),
-        (1.0 - pull_eta) * emb_old + pull_eta * safe_div(pull_sum, pull_cnt.view(vocab_size, 1, 1)),
-        emb_old,
-    )
-
-    # 2. sec. 19/23 Bisector extension: push violating wrong points away from pred_pts
-    emb_new += (cfg.point_push_lr * lr_scale) * _accumulate_bisector_push(emb_old, pred_flat, data)
-
-    # 3. sec. 17 Non-Coincidence guard on sampled distinct vocabulary pairs
+    """Update vocabulary points via sec. 18/19 balanced barycentric pull/push + sec. 23 sphere."""
+    emb_old = emb.to(work_float_dtype(emb.dtype)).clone()
+    # 1. Balanced sec. 18/19 Barycentric Pull/Push (pull & push cancel when P_alg == p(v | ctx))
+    emb_new = emb_old + (cfg.point_lr * lr_scale) * _barycentric_vocab_step(emb_old, data)
+    # 2. sec. 17 Non-Coincidence guard on sampled distinct vocabulary pairs
     _apply_nc_guard(emb_new, data.v_scale, cfg, lr_scale, generator)
-    _ = emb.copy_(emb_new.to(emb.dtype))
+    # 3. Lean Part 13.4 sec. 23 Centroid-Sphere Projection (zero radial implosion / zero drift)
+    _ = emb.copy_(project_to_centroid_sphere(emb_new, emb_old).to(emb.dtype))
 
 
 @torch.no_grad()
@@ -559,7 +626,7 @@ def _forward_trace_stack(
     xb: Tensor,
     v_scale: Tensor,
     roles: Tensor | None,
-) -> tuple[list[_LayerTrace], Tensor, Tensor, Tensor]:
+) -> tuple[list[_LayerTrace], Tensor, Tensor]:
     """Run all `AROLayer` blocks and readout without autograd, returning traces and predictions."""
     x = model.token_emb[xb]
     traces: list[_LayerTrace] = []
@@ -570,33 +637,37 @@ def _forward_trace_stack(
     mu_causal = causal_or_global_centroid(x, causal=True)
     rel_out = x - mu_causal
     pred_pts = mu_causal + apply_channel_matrix(model.readout.w_loc, rel_out)
-    return traces, x, rel_out, pred_pts
+    return traces, rel_out, pred_pts
 
 
 @torch.no_grad()
 def _update_stack_weights(
     model: AROLanguageModel,
     traces: list[_LayerTrace],
-    readout_tensors: tuple[Tensor, Tensor, Tensor, Tensor],
+    readout_tensors: tuple[Tensor, Tensor, Tensor],
     layer_params: _LayerStepParams,
 ) -> None:
-    """Update readout `w_loc` and every `AROLayer` top-to-bottom via Euclidean projection."""
-    x_last, rel_out, pred_pts, t_final = readout_tensors
+    """Update readout `w_loc` and every `AROLayer` top-to-bottom via Gram projection."""
+    rel_out, pred_pts, delta_out = readout_tensors
     n_tok = pred_pts.shape[0] * pred_pts.shape[1]
     w_loc_old = model.readout.w_loc.clone()
-    delta_out = t_final - pred_pts
-    kaczmarz_channel_update(
+    dw_loc = gram_channel_update(
         model.readout.w_loc,
         delta_out.reshape(n_tok, pred_pts.shape[2], pred_pts.shape[3]),
         rel_out.reshape(n_tok, pred_pts.shape[2], pred_pts.shape[3]),
-        KaczmarzHyperparams(d_scale=layer_params.v_scale, lr=layer_params.w_lr, eps=layer_params.eps),
+        GramHyperparams(
+            d_scale=layer_params.v_scale,
+            lr=layer_params.w_lr,
+            reg=layer_params.gram_reg,
+            eps=layer_params.eps,
+        ),
     )
-    delta_cur = 0.5 * apply_channel_matrix(w_loc_old.transpose(0, 1), delta_out) + 0.5 * (
-        t_final - x_last
-    )
+    delta_out_rem = delta_out - apply_channel_matrix(dw_loc, rel_out)
+    inv_w_loc = _regularized_channel_pinv(w_loc_old, layer_params.inv_reg)
+    delta_cur = apply_channel_matrix(inv_w_loc, delta_out_rem)
     for layer, trace in zip(reversed(model.aro_layers), reversed(traces), strict=True):
-        _update_ffn_weights(layer, trace, delta_cur, layer_params)
-        _update_attn_weights(layer, trace, delta_cur, layer_params)
+        delta_cur = _update_ffn_weights(layer, trace, delta_cur, layer_params)
+        delta_cur = _update_attn_weights(layer, trace, delta_cur, layer_params)
 
 
 @torch.no_grad()
@@ -611,29 +682,30 @@ def geom_learn_step(
     xb, yb = batch_pair
     frame = build_emergent_spatial_frame(model.token_emb, model.frame_contrasts)
     roles = frame_role_axes(frame, model.cfg.num_channels) if model.cfg.use_bipolar_roles else None
-    traces, x_last, rel_out, pred_pts = _forward_trace_stack(model, xb, frame.vocab_scale, roles)
+    traces, rel_out, pred_pts = _forward_trace_stack(model, xb, frame.vocab_scale, roles)
     d2_hat = model.normalized_vocab_dist_sq(pred_pts, model.token_emb, frame.vocab_scale)
-    t_final, neg_ids, viol_w, stats = _build_bisector_target(yb, model.token_emb, d2_hat, cfg)
+    delta_out, p_alg, stats = _barycenter_residual_and_stats(yb, pred_pts, model, d2_hat)
 
     w_lr = linear_step_scale(step, cfg)
     lr_scale = w_lr / max(1e-8, cfg.weight_lr)
     _update_stack_weights(
         model,
         traces,
-        (x_last, rel_out, pred_pts, t_final),
+        (rel_out, pred_pts, delta_out),
         _LayerStepParams(
             frame_axes=roles,
             v_scale=frame.vocab_scale,
             w_lr=w_lr,
             role_lr=cfg.role_lr * lr_scale,
+            w_proj_lr=cfg.w_proj_lr_scale * w_lr,
+            gram_reg=cfg.gram_reg,
+            inv_reg=cfg.inv_reg,
             eps=cfg.proj_eps,
         ),
     )
     _update_vocabulary_points(
         model.token_emb,
-        _VocabStepData(
-            pred_pts=pred_pts, yb=yb, neg_ids=neg_ids, viol_w=viol_w, v_scale=frame.vocab_scale
-        ),
+        _VocabStepData(pred_pts=pred_pts, yb=yb, p_alg=p_alg, v_scale=frame.vocab_scale),
         cfg,
         lr_scale,
         generator,

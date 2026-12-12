@@ -2730,6 +2730,596 @@ theorem geomTrainTrajectory_sim_equiv {Θ : Type*} {V C : ℕ}
       simp only [geomTrainTrajectory, ih W X]
       rw [hW, hX]
 
+/-! ### 13.4 §23 Centroid-Sphere Projection (Anti-Implosion Radius Preservation) -/
+
+/-- §23 Roundness centroid-centered spherical projection of point `x` onto the sphere
+of radius `R₀` centered at `μ`: `μ + (R₀ / ‖x - μ‖) • (x - μ)`. -/
+noncomputable def projectToSphere (μ : E) (R₀ : ℝ) (x : E) : E :=
+  μ + (R₀ / ‖x - μ‖) • (x - μ)
+
+theorem projectToSphere_translate (μ t x : E) (R₀ : ℝ) :
+    projectToSphere (μ + t) R₀ (x + t) = projectToSphere μ R₀ x + t := by
+  unfold projectToSphere
+  rw [add_sub_add_right_eq_sub]
+  abel
+
+theorem projectToSphere_rotate (R : E ≃ₗᵢ[ℝ] E) (μ x : E) (R₀ : ℝ) :
+    projectToSphere (R μ) R₀ (R x) = R (projectToSphere μ R₀ x) := by
+  unfold projectToSphere
+  rw [← map_sub, R.norm_map, map_add, map_smul]
+
+theorem projectToSphere_scale {lam : ℝ} (hlam : 0 < lam) (μ x : E) (R₀ : ℝ) :
+    projectToSphere (lam • μ) (lam * R₀) (lam • x) = lam • projectToSphere μ R₀ x := by
+  unfold projectToSphere
+  rw [← smul_sub, norm_smul, Real.norm_of_nonneg hlam.le, mul_div_mul_left _ _ hlam.ne',
+    smul_comm (R₀ / ‖x - μ‖) lam (x - μ), ← smul_add]
+
+/-- Every non-central point projected by `projectToSphere μ R₀` lies at exact Euclidean
+distance `R₀` from the centroid `μ` (preventing both inward implosion and outward drift). -/
+theorem projectToSphere_dist_eq {R₀ : ℝ} (hR : 0 ≤ R₀) {μ x : E} (hx : x ≠ μ) :
+    ‖projectToSphere μ R₀ x - μ‖ = R₀ := by
+  unfold projectToSphere
+  have hpos : 0 < ‖x - μ‖ := norm_pos_iff.mpr (sub_ne_zero.mpr hx)
+  have hsub : μ + (R₀ / ‖x - μ‖) • (x - μ) - μ = (R₀ / ‖x - μ‖) • (x - μ) := by abel
+  rw [hsub, norm_smul, Real.norm_of_nonneg (div_nonneg hR hpos.le), div_mul_cancel₀ _ hpos.ne']
+
+/-- **§19/§23 Great-Circle Midpoint Contraction:** For any two distinct, non-antipodal points
+`a, b` on the sphere `‖· - μ‖ = R₀` (`R₀ > 0`) and `0 < η < 1`, projecting the §19 midpoint
+`midpointPull η a b` back onto the sphere strictly reduces Euclidean chord distance to `b`. -/
+theorem projectToSphere_midpoint_closer {R₀ η : ℝ} (hR : 0 < R₀) (hη0 : 0 < η) (hη1 : η < 1)
+    {μ a b : E} (ha : ‖a - μ‖ = R₀) (hb : ‖b - μ‖ = R₀)
+    (hne : a ≠ b) (hanti : a - μ ≠ -(b - μ)) :
+    ‖projectToSphere μ R₀ (midpointPull η a b) - b‖ < ‖a - b‖ := by
+  set u : E := a - μ
+  set v : E := b - μ
+  set m : E := (1 - η) • u + η • v
+  have hm_eq : midpointPull η a b - μ = m := by
+    unfold midpointPull
+    dsimp only [m, u, v]
+    module
+  have hc_lt : ⟪u, v⟫ < R₀ ^ 2 := by
+    have huv : 0 < ‖u - v‖ ^ 2 := by
+      have hne' : u - v ≠ 0 := by
+        intro h0
+        apply hne
+        have : a - b = u - v := by dsimp only [u, v]; abel
+        exact sub_eq_zero.mp (this.trans h0)
+      exact sq_pos_of_pos (norm_pos_iff.mpr hne')
+    rw [norm_sub_sq_real, ha, hb] at huv
+    linarith
+  have hc_gt : -(R₀ ^ 2) < ⟪u, v⟫ := by
+    have huv : 0 < ‖u + v‖ ^ 2 := by
+      have hne' : u + v ≠ 0 := by
+        intro h0
+        exact hanti (eq_neg_of_add_eq_zero_left h0)
+      exact sq_pos_of_pos (norm_pos_iff.mpr hne')
+    rw [norm_add_sq_real, ha, hb] at huv
+    linarith
+  have hm_sq : ‖m‖ ^ 2 = ((1 - η) ^ 2 + η ^ 2) * R₀ ^ 2 + 2 * (1 - η) * η * ⟪u, v⟫ := by
+    dsimp only [m]
+    rw [norm_add_sq_real, norm_smul, norm_smul, Real.norm_of_nonneg (by linarith),
+      Real.norm_of_nonneg hη0.le, ha, hb, real_inner_smul_left, real_inner_smul_right]
+    ring
+  have hm_pos_sq : 0 < ‖m‖ ^ 2 := by
+    have hlow : (1 - 2 * η) ^ 2 * R₀ ^ 2 < ‖m‖ ^ 2 := by
+      rw [hm_sq]
+      have hprod : 0 < 2 * (1 - η) * η := by nlinarith
+      nlinarith
+    have hnn : 0 ≤ (1 - 2 * η) ^ 2 * R₀ ^ 2 := by positivity
+    linarith
+  have hm_pos : 0 < ‖m‖ := by
+    by_contra hle
+    push Not at hle
+    have h0 : ‖m‖ = 0 := le_antisymm hle (norm_nonneg m)
+    rw [h0, zero_pow (by norm_num)] at hm_pos_sq
+    exact lt_irrefl 0 hm_pos_sq
+  have hm_lt_R : ‖m‖ < R₀ := by
+    have hsq : ‖m‖ ^ 2 < R₀ ^ 2 := by
+      rw [hm_sq]
+      have hprod : 0 < 2 * (1 - η) * η := by nlinarith
+      nlinarith
+    nlinarith [norm_nonneg m]
+  have hinner_m : ⟪m, v⟫ = (1 - η) * ⟪u, v⟫ + η * R₀ ^ 2 := by
+    dsimp only [m]
+    rw [inner_add_left, real_inner_smul_left, real_inner_smul_left, real_inner_self_eq_norm_sq, hb]
+  have hkey : ‖m‖ * ⟪u, v⟫ < R₀ * ⟪m, v⟫ := by
+    rw [hinner_m]
+    by_cases hc0 : 0 ≤ ⟪u, v⟫
+    · have h1 : ‖m‖ * ⟪u, v⟫ ≤ R₀ * ⟪u, v⟫ := by nlinarith
+      have h2 : R₀ * ⟪u, v⟫ < R₀ * ((1 - η) * ⟪u, v⟫ + η * R₀ ^ 2) :=
+        mul_lt_mul_of_pos_left (by nlinarith) hR
+      linarith
+    · push Not at hc0
+      by_cases hrhs : 0 ≤ (1 - η) * ⟪u, v⟫ + η * R₀ ^ 2
+      · nlinarith
+      · push Not at hrhs
+        have hdiff_sq :
+            (‖m‖ * ⟪u, v⟫) ^ 2 - (R₀ * ((1 - η) * ⟪u, v⟫ + η * R₀ ^ 2)) ^ 2 =
+              -(η * (R₀ ^ 2 - ⟪u, v⟫) * (R₀ ^ 2 + ⟪u, v⟫) *
+                (((1 - η) * ⟪u, v⟫ + η * R₀ ^ 2) + (1 - η) * ⟪u, v⟫)) := by
+          rw [mul_pow, hm_sq]
+          ring
+        have hfac1 : 0 < η * (R₀ ^ 2 - ⟪u, v⟫) * (R₀ ^ 2 + ⟪u, v⟫) :=
+          mul_pos (mul_pos hη0 (by linarith)) (by linarith)
+        have hfac2 : ((1 - η) * ⟪u, v⟫ + η * R₀ ^ 2) + (1 - η) * ⟪u, v⟫ < 0 := by nlinarith
+        have hsq_gt :
+            (R₀ * ((1 - η) * ⟪u, v⟫ + η * R₀ ^ 2)) ^ 2 < (‖m‖ * ⟪u, v⟫) ^ 2 := by
+          nlinarith
+        have hlhs_neg : ‖m‖ * ⟪u, v⟫ < 0 := mul_neg_of_pos_of_neg hm_pos hc0
+        have hrhs_neg : R₀ * ((1 - η) * ⟪u, v⟫ + η * R₀ ^ 2) < 0 :=
+          mul_neg_of_pos_of_neg hR hrhs
+        nlinarith
+  have hsq_lt : ‖projectToSphere μ R₀ (midpointPull η a b) - b‖ ^ 2 < ‖a - b‖ ^ 2 := by
+    have hlhs_sub : projectToSphere μ R₀ (midpointPull η a b) - b = (R₀ / ‖m‖) • m - v := by
+      unfold projectToSphere
+      rw [hm_eq]
+      dsimp only [v]
+      abel
+    have hrhs_sub : a - b = u - v := by dsimp only [u, v]; abel
+    rw [hlhs_sub, hrhs_sub, norm_sub_sq_real ((R₀ / ‖m‖) • m) v, norm_sub_sq_real u v, norm_smul,
+      Real.norm_of_nonneg (div_nonneg hR.le hm_pos.le), div_mul_cancel₀ _ hm_pos.ne',
+      ha, hb, real_inner_smul_left]
+    have hdiv : ⟪u, v⟫ < R₀ / ‖m‖ * ⟪m, v⟫ := by
+      rw [div_mul_eq_mul_div, lt_div_iff₀ hm_pos]
+      linarith
+    linarith
+  nlinarith [norm_nonneg (projectToSphere μ R₀ (midpointPull η a b) - b), norm_nonneg (a - b)]
+
+/-! ### 13.5 Exact Euclidean Gram-Subspace Channel Projection (`SatisfiesGramEq`) -/
+
+/-- Batch Euclidean inner-product cross-covariance `G = Δ Vᵀ` (strictly `O(E)`-invariant). -/
+def batchCrossCov {M C_out C_in : ℕ}
+    (Δ : Workspace M C_out E) (V : Workspace M C_in E) : Fin C_out → Fin C_in → ℝ :=
+  fun i j => ∑ m : Fin M, ⟪Δ m i, V m j⟫
+
+/-- Batch Euclidean inner-product Gram matrix `S = V Vᵀ` (strictly `O(E)`-invariant). -/
+def batchGram {M C_in : ℕ} (V : Workspace M C_in E) : Fin C_in → Fin C_in → ℝ :=
+  fun i j => ∑ m : Fin M, ⟪V m i, V m j⟫
+
+/-- Regularized Euclidean Gram normal equation `U (V Vᵀ + λ I) = Δ Vᵀ`. -/
+def SatisfiesGramEq {M C_out C_in : ℕ} (lamReg : ℝ)
+    (Δ : Workspace M C_out E) (V : Workspace M C_in E)
+    (U : Fin C_out → Fin C_in → ℝ) : Prop :=
+  ∀ i j, (∑ k : Fin C_in, U i k * batchGram V k j) + lamReg * U i j = batchCrossCov Δ V i j
+
+/-- `SatisfiesGramEq` is **strictly `O(E)`-invariant (§23 Roundness)**. -/
+theorem SatisfiesGramEq_rotate {M C_out C_in : ℕ} (lamReg : ℝ) (R : E ≃ₗᵢ[ℝ] E)
+    (Δ : Workspace M C_out E) (V : Workspace M C_in E) (U : Fin C_out → Fin C_in → ℝ) :
+    SatisfiesGramEq lamReg (rotateWS R Δ) (rotateWS R V) U ↔ SatisfiesGramEq lamReg Δ V U := by
+  have hG : batchCrossCov (rotateWS R Δ) (rotateWS R V) = batchCrossCov Δ V := by
+    ext i j; unfold batchCrossCov rotateWS rotatePoint; simp only [R.inner_map_map]
+  have hS : batchGram (rotateWS R V) = batchGram V := by
+    ext i j; unfold batchGram rotateWS rotatePoint; simp only [R.inner_map_map]
+  unfold SatisfiesGramEq
+  rw [hG, hS]
+
+/-- `SatisfiesGramEq` is **strictly Scale-invariant (§22 Flatness)** whenever `λ_reg` scales
+homogeneously with `V Vᵀ` (e.g. `λ_reg = reg * mean_diag(V Vᵀ)` scales by `lam²`). -/
+theorem SatisfiesGramEq_scale {M C_out C_in : ℕ} (lamReg : ℝ) {lam : ℝ} (hlam : 0 < lam)
+    (Δ : Workspace M C_out E) (V : Workspace M C_in E) (U : Fin C_out → Fin C_in → ℝ) :
+    SatisfiesGramEq (lam ^ 2 * lamReg) (scaleWS lam Δ) (scaleWS lam V) U ↔
+      SatisfiesGramEq lamReg Δ V U := by
+  have hG : ∀ i j, batchCrossCov (scaleWS lam Δ) (scaleWS lam V) i j =
+      lam ^ 2 * batchCrossCov Δ V i j := by
+    intro i j
+    unfold batchCrossCov scaleWS scalePoint
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro m _
+    rw [real_inner_smul_left, real_inner_smul_right]; ring
+  have hS : ∀ k j, batchGram (scaleWS lam V) k j = lam ^ 2 * batchGram V k j := by
+    intro k j
+    unfold batchGram scaleWS scalePoint
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl; intro m _
+    rw [real_inner_smul_left, real_inner_smul_right]; ring
+  unfold SatisfiesGramEq
+  constructor
+  · intro h i j
+    have hij := h i j
+    simp_rw [hS, hG] at hij
+    have hfac :
+        (∑ k : Fin C_in, U i k * (lam ^ 2 * batchGram V k j)) + lam ^ 2 * lamReg * U i j =
+          lam ^ 2 * ((∑ k : Fin C_in, U i k * batchGram V k j) + lamReg * U i j) := by
+      rw [mul_add, Finset.mul_sum]
+      congr 1
+      · apply Finset.sum_congr rfl; intro k _; ring
+      · ring
+    rw [hfac] at hij
+    exact mul_left_cancel₀ (sq_pos_of_pos hlam).ne' hij
+  · intro h i j
+    simp_rw [hS, hG]
+    have hij := h i j
+    calc
+      (∑ k : Fin C_in, U i k * (lam ^ 2 * batchGram V k j)) + lam ^ 2 * lamReg * U i j
+          = lam ^ 2 * ((∑ k : Fin C_in, U i k * batchGram V k j) + lamReg * U i j) := by
+              rw [mul_add, Finset.mul_sum]
+              congr 1
+              · apply Finset.sum_congr rfl; intro k _; ring
+              · ring
+      _ = lam ^ 2 * batchCrossCov Δ V i j := by rw [hij]
+
+/-- Auxiliary bilinear trace identity: `∑_{m,i} ⟪Δ m i, (U V_m) i⟫ = ∑_{i,j} U i j * G i j`. -/
+lemma sum_inner_channelMix {M C_out C_in : ℕ}
+    (Δ : Workspace M C_out E) (V : Workspace M C_in E) (U : Fin C_out → Fin C_in → ℝ) :
+    (∑ m : Fin M, ∑ i : Fin C_out, ⟪Δ m i, channelMix U (V m) i⟫) =
+      ∑ i : Fin C_out, ∑ j : Fin C_in, U i j * batchCrossCov Δ V i j := by
+  calc
+    (∑ m : Fin M, ∑ i : Fin C_out, ⟪Δ m i, channelMix U (V m) i⟫)
+        = ∑ m : Fin M, ∑ i : Fin C_out, ∑ j : Fin C_in, U i j * ⟪Δ m i, V m j⟫ := by
+            apply Finset.sum_congr rfl; intro m _
+            apply Finset.sum_congr rfl; intro i _
+            unfold channelMix
+            rw [inner_sum]
+            apply Finset.sum_congr rfl; intro j _
+            rw [real_inner_smul_right]
+    _ = ∑ i : Fin C_out, ∑ m : Fin M, ∑ j : Fin C_in, U i j * ⟪Δ m i, V m j⟫ := by
+            rw [Finset.sum_comm]
+    _ = ∑ i : Fin C_out, ∑ j : Fin C_in, ∑ m : Fin M, U i j * ⟪Δ m i, V m j⟫ := by
+            apply Finset.sum_congr rfl; intro i _
+            rw [Finset.sum_comm]
+    _ = ∑ i : Fin C_out, ∑ j : Fin C_in, U i j * batchCrossCov Δ V i j := by
+            apply Finset.sum_congr rfl; intro i _
+            apply Finset.sum_congr rfl; intro j _
+            unfold batchCrossCov
+            rw [Finset.mul_sum]
+
+/-- Auxiliary quadratic trace identity: `∑_m ‖U V_m‖_F² = ∑_{i,j,k} U i j * U i k * S k j`. -/
+lemma sum_normSq_channelMix {M C_out C_in : ℕ}
+    (V : Workspace M C_in E) (U : Fin C_out → Fin C_in → ℝ) :
+    (∑ m : Fin M, channelNormSq (channelMix U (V m))) =
+      ∑ i : Fin C_out, ∑ j : Fin C_in, U i j * (∑ k : Fin C_in, U i k * batchGram V k j) := by
+  have h1 : ∀ m : Fin M, channelNormSq (channelMix U (V m)) =
+      ∑ i : Fin C_out, ⟪channelMix U (V m) i, channelMix U (V m) i⟫ := by
+    intro m; unfold channelNormSq
+    apply Finset.sum_congr rfl; intro i _; rw [real_inner_self_eq_norm_sq]
+  simp_rw [h1]
+  rw [sum_inner_channelMix]
+  apply Finset.sum_congr rfl; intro i _
+  apply Finset.sum_congr rfl; intro j _
+  congr 1
+  unfold batchCrossCov batchGram channelMix
+  calc
+    ∑ m : Fin M, ⟪∑ k : Fin C_in, U i k • V m k, V m j⟫
+        = ∑ m : Fin M, ∑ k : Fin C_in, U i k * ⟪V m k, V m j⟫ := by
+            apply Finset.sum_congr rfl; intro m _
+            rw [sum_inner]
+            apply Finset.sum_congr rfl; intro k _
+            rw [real_inner_smul_left]
+    _ = ∑ k : Fin C_in, ∑ m : Fin M, U i k * ⟪V m k, V m j⟫ := by rw [Finset.sum_comm]
+    _ = ∑ k : Fin C_in, U i k * ∑ m : Fin M, ⟪V m k, V m j⟫ := by
+            apply Finset.sum_congr rfl; intro k _
+            rw [Finset.mul_sum]
+
+/-- **Uniqueness of Regularized Euclidean Gram Projection:** When `lamReg > 0`, the normal
+equation `U (V Vᵀ + lamReg I) = Δ Vᵀ` has at most one matrix solution `U`. -/
+theorem SatisfiesGramEq_unique {M C_out C_in : ℕ} {lamReg : ℝ} (hlam : 0 < lamReg)
+    (Δ : Workspace M C_out E) (V : Workspace M C_in E)
+    {U₁ U₂ : Fin C_out → Fin C_in → ℝ}
+    (h1 : SatisfiesGramEq lamReg Δ V U₁) (h2 : SatisfiesGramEq lamReg Δ V U₂) :
+    U₁ = U₂ := by
+  set D : Fin C_out → Fin C_in → ℝ := fun i j => U₁ i j - U₂ i j
+  have hD : ∀ i j, (∑ k : Fin C_in, D i k * batchGram V k j) + lamReg * D i j = 0 := by
+    intro i j
+    have e1 := h1 i j
+    have e2 := h2 i j
+    have hsub :
+        (∑ k : Fin C_in, D i k * batchGram V k j) =
+          (∑ k : Fin C_in, U₁ i k * batchGram V k j) - ∑ k : Fin C_in, U₂ i k * batchGram V k j := by
+      dsimp only [D]
+      rw [← Finset.sum_sub_distrib]
+      apply Finset.sum_congr rfl; intro k _; ring
+    dsimp only [D] at hsub ⊢
+    linarith
+  have hsum0 :
+      (∑ m : Fin M, channelNormSq (channelMix D (V m))) +
+        lamReg * ∑ i : Fin C_out, ∑ j : Fin C_in, D i j ^ 2 = 0 := by
+    rw [sum_normSq_channelMix, Finset.mul_sum]
+    have hcomb :
+        (∑ i : Fin C_out, ∑ j : Fin C_in, D i j * (∑ k : Fin C_in, D i k * batchGram V k j)) +
+          ∑ i : Fin C_out, lamReg * ∑ j : Fin C_in, D i j ^ 2 =
+        ∑ i : Fin C_out, ∑ j : Fin C_in,
+          D i j * ((∑ k : Fin C_in, D i k * batchGram V k j) + lamReg * D i j) := by
+      rw [← Finset.sum_add_distrib]
+      apply Finset.sum_congr rfl; intro i _
+      rw [Finset.mul_sum, ← Finset.sum_add_distrib]
+      apply Finset.sum_congr rfl; intro j _; ring
+    rw [hcomb]
+    apply Finset.sum_eq_zero; intro i _
+    apply Finset.sum_eq_zero; intro j _
+    rw [hD i j, mul_zero]
+  have hterm1 : 0 ≤ ∑ m : Fin M, channelNormSq (channelMix D (V m)) := by
+    apply Finset.sum_nonneg; intro m _
+    unfold channelNormSq
+    apply Finset.sum_nonneg; intro i _; positivity
+  have hterm2 : 0 ≤ ∑ i : Fin C_out, ∑ j : Fin C_in, D i j ^ 2 := by
+    apply Finset.sum_nonneg; intro i _
+    apply Finset.sum_nonneg; intro j _; positivity
+  have hDsq0 : ∑ i : Fin C_out, ∑ j : Fin C_in, D i j ^ 2 = 0 := by nlinarith
+  ext i j
+  have hi0 : ∑ j' : Fin C_in, D i j' ^ 2 = 0 :=
+    (Finset.sum_eq_zero_iff_of_nonneg (fun i' _ =>
+      Finset.sum_nonneg (fun j' _ => sq_nonneg _))).mp hDsq0 i (Finset.mem_univ i)
+  have hij0 : D i j ^ 2 = 0 :=
+    (Finset.sum_eq_zero_iff_of_nonneg (fun j' _ => sq_nonneg _)).mp hi0 j (Finset.mem_univ j)
+  exact sub_eq_zero.mp (sq_eq_zero_iff.mp hij0)
+
+/-- **Multi-Channel Matrix Pythagorean Descent (Zero `autograd`):**
+For ANY batch size `M`, ANY dimensions `(C_out, C_in)`, ANY `lamReg ≥ 0`, ANY `0 ≤ η ≤ 2`,
+and ANY solution `U` of `U (V Vᵀ + lamReg I) = Δ Vᵀ`, updating `W ← W + η U` strictly reduces
+(or preserves) the full batch Frobenius residual `∑_m ‖Δ_m - η U V_m‖_F²` with exact identity:
+`∑_m ‖Δ_m - η U V_m‖_F² = ∑_m ‖Δ_m‖_F² - η (2 - η) ∑_m ‖U V_m‖_F² - 2 η lamReg ‖U‖_F²`. -/
+theorem gramProjection_pythagorean_descent {M C_out C_in : ℕ}
+    {lamReg η : ℝ} (hlam : 0 ≤ lamReg) (hη0 : 0 ≤ η) (hη2 : η ≤ 2)
+    (Δ : Workspace M C_out E) (V : Workspace M C_in E)
+    (U : Fin C_out → Fin C_in → ℝ) (hU : SatisfiesGramEq lamReg Δ V U) :
+    (∑ m : Fin M, channelNormSq (fun i => Δ m i - η • channelMix U (V m) i)) ≤
+      ∑ m : Fin M, channelNormSq (Δ m) := by
+  have hexpand :
+      (∑ m : Fin M, channelNormSq (fun i => Δ m i - η • channelMix U (V m) i)) =
+        (∑ m : Fin M, channelNormSq (Δ m))
+        - 2 * η * (∑ m : Fin M, ∑ i : Fin C_out, ⟪Δ m i, channelMix U (V m) i⟫)
+        + η ^ 2 * (∑ m : Fin M, channelNormSq (channelMix U (V m))) := by
+    have hpt : ∀ m : Fin M,
+        channelNormSq (fun i => Δ m i - η • channelMix U (V m) i) =
+          channelNormSq (Δ m)
+          - 2 * η * (∑ i : Fin C_out, ⟪Δ m i, channelMix U (V m) i⟫)
+          + η ^ 2 * channelNormSq (channelMix U (V m)) := by
+      intro m
+      unfold channelNormSq
+      rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_sub_distrib, ← Finset.sum_add_distrib]
+      apply Finset.sum_congr rfl; intro i _
+      rw [norm_sub_sq_real, real_inner_smul_right, norm_smul, Real.norm_of_nonneg hη0, mul_pow]
+      ring
+    simp_rw [hpt, Finset.sum_add_distrib, Finset.sum_sub_distrib, ← Finset.mul_sum]
+  have hcross :
+      (∑ m : Fin M, ∑ i : Fin C_out, ⟪Δ m i, channelMix U (V m) i⟫) =
+        (∑ m : Fin M, channelNormSq (channelMix U (V m))) +
+          lamReg * ∑ i : Fin C_out, ∑ j : Fin C_in, U i j ^ 2 := by
+    rw [sum_inner_channelMix, sum_normSq_channelMix, Finset.mul_sum, ← Finset.sum_add_distrib]
+    apply Finset.sum_congr rfl; intro i _
+    rw [Finset.mul_sum, ← Finset.sum_add_distrib]
+    apply Finset.sum_congr rfl; intro j _
+    rw [← hU i j]; ring
+  rw [hexpand, hcross]
+  have hUV_nn : 0 ≤ ∑ m : Fin M, channelNormSq (channelMix U (V m)) := by
+    apply Finset.sum_nonneg; intro m _
+    unfold channelNormSq
+    apply Finset.sum_nonneg; intro i _; positivity
+  have hU_nn : 0 ≤ ∑ i : Fin C_out, ∑ j : Fin C_in, U i j ^ 2 := by
+    apply Finset.sum_nonneg; intro i _
+    apply Finset.sum_nonneg; intro j _; positivity
+  have h2 : 0 ≤ 2 - η := by linarith
+  have hdrop1 : 0 ≤ η * (2 - η) * ∑ m : Fin M, channelNormSq (channelMix U (V m)) := by positivity
+  have hdrop2 : 0 ≤ 2 * η * lamReg * ∑ i : Fin C_out, ∑ j : Fin C_in, U i j ^ 2 := by positivity
+  linarith
+
+/-! ### 13.6 §18 Algebraic Barycenter Residual (`barycenterResidual`) -/
+
+/-- §18 Weighted barycenter `∑_v q(v) • E[v]` of a vocabulary cloud under normalized weights `q`. -/
+def weightedBarycenter {V C : ℕ} (q : Fin V → ℝ) (E_cloud : Workspace V C E) :
+    ChannelPoint C E :=
+  fun c => ∑ v : Fin V, q v • E_cloud v c
+
+/-- §18 Algebraic Barycenter Residual: observed target point `E[y]` minus the Observer's
+weighted vocabulary barycenter `∑_v q(v) • E[v]`. -/
+def barycenterResidual {V C : ℕ} (q : Fin V → ℝ) (E_cloud : Workspace V C E) (y : Fin V) :
+    ChannelPoint C E :=
+  fun c => E_cloud y c - weightedBarycenter q E_cloud c
+
+theorem barycenterResidual_translate {V C : ℕ} {q : Fin V → ℝ} (hq : ∑ v : Fin V, q v = 1)
+    (t : E) (E_cloud : Workspace V C E) (y : Fin V) :
+    barycenterResidual q (translateWS t E_cloud) y = barycenterResidual q E_cloud y := by
+  ext c
+  unfold barycenterResidual weightedBarycenter translateWS translatePoint
+  have hsum : ∑ v : Fin V, q v • (E_cloud v c + t) =
+      (∑ v : Fin V, q v • E_cloud v c) + t := by
+    simp_rw [smul_add, Finset.sum_add_distrib, ← Finset.sum_smul, hq, one_smul]
+  rw [hsum]
+  abel
+
+theorem barycenterResidual_rotate {V C : ℕ} (q : Fin V → ℝ) (R : E ≃ₗᵢ[ℝ] E)
+    (E_cloud : Workspace V C E) (y : Fin V) :
+    barycenterResidual q (rotateWS R E_cloud) y = rotatePoint R (barycenterResidual q E_cloud y) := by
+  ext c
+  unfold barycenterResidual weightedBarycenter rotateWS rotatePoint
+  simp only [map_sub, map_sum, map_smul]
+
+theorem barycenterResidual_scale {V C : ℕ} (q : Fin V → ℝ) (lam : ℝ)
+    (E_cloud : Workspace V C E) (y : Fin V) :
+    barycenterResidual q (scaleWS lam E_cloud) y = scalePoint lam (barycenterResidual q E_cloud y) := by
+  ext c
+  unfold barycenterResidual weightedBarycenter scaleWS scalePoint
+  rw [smul_sub, Finset.smul_sum]
+  congr 1
+  apply Finset.sum_congr rfl; intro v _
+  rw [smul_comm]
+
+/-- **Exact Zero-Overshoot Relative Squared-Distance Descent (§18):**
+For ANY probability weights `q` (`∑_v q_v = 1`), moving predicted point `P` along
+`Δ = E[y] - ∑_v q_v E[v]` to `P' = P + ε • Δ` changes the relative squared distance
+`‖P - E[y]‖² - ∑_v q_v ‖P - E[v]‖²` by **exact `-2 ε ‖Δ‖²`** with zero quadratic overshoot. -/
+theorem barycenterResidual_exact_margin_descent {V C : ℕ} {q : Fin V → ℝ}
+    (hq : ∑ v : Fin V, q v = 1) (E_cloud : Workspace V C E) (P : ChannelPoint C E)
+    (y : Fin V) (ε : ℝ) :
+    let Δ := barycenterResidual q E_cloud y
+    let P' : ChannelPoint C E := fun c => P c + ε • Δ c
+    (channelNormSq (fun c => P' c - E_cloud y c) -
+        ∑ v : Fin V, q v * channelNormSq (fun c => P' c - E_cloud v c)) =
+      (channelNormSq (fun c => P c - E_cloud y c) -
+        ∑ v : Fin V, q v * channelNormSq (fun c => P c - E_cloud v c)) -
+        2 * ε * channelNormSq Δ := by
+  intro Δ P'
+  have hpt : ∀ u : Fin V,
+      channelNormSq (fun c => P' c - E_cloud u c) =
+        channelNormSq (fun c => P c - E_cloud u c) +
+        2 * ε * (∑ c : Fin C, ⟪P c - E_cloud u c, Δ c⟫) +
+        ε ^ 2 * channelNormSq Δ := by
+    intro u
+    unfold channelNormSq
+    rw [Finset.mul_sum, Finset.mul_sum, ← Finset.sum_add_distrib, ← Finset.sum_add_distrib]
+    apply Finset.sum_congr rfl; intro c _
+    dsimp only
+    have hre : P' c - E_cloud u c = (P c - E_cloud u c) + ε • Δ c := by dsimp only [P']; abel
+    rw [hre, norm_add_sq_real, real_inner_smul_right, norm_smul, Real.norm_eq_abs, mul_pow, sq_abs]
+    ring
+  rw [hpt y]
+  simp_rw [hpt]
+  have hsum_split :
+      ∑ v : Fin V, q v *
+        (channelNormSq (fun c => P c - E_cloud v c) +
+          2 * ε * (∑ c : Fin C, ⟪P c - E_cloud v c, Δ c⟫) +
+          ε ^ 2 * channelNormSq Δ) =
+      (∑ v : Fin V, q v * channelNormSq (fun c => P c - E_cloud v c)) +
+      2 * ε * (∑ c : Fin C, ⟪P c - weightedBarycenter q E_cloud c, Δ c⟫) +
+      ε ^ 2 * channelNormSq Δ := by
+    have h1 :
+        ∑ v : Fin V, q v *
+          (channelNormSq (fun c => P c - E_cloud v c) +
+            2 * ε * (∑ c : Fin C, ⟪P c - E_cloud v c, Δ c⟫) +
+            ε ^ 2 * channelNormSq Δ) =
+        (∑ v : Fin V, q v * channelNormSq (fun c => P c - E_cloud v c)) +
+        2 * ε * (∑ v : Fin V, ∑ c : Fin C, q v * ⟪P c - E_cloud v c, Δ c⟫) +
+        (∑ v : Fin V, q v) * (ε ^ 2 * channelNormSq Δ) := by
+      simp_rw [mul_add, Finset.sum_add_distrib, ← Finset.sum_mul]
+      congr 1; congr 1
+      rw [Finset.mul_sum]
+      apply Finset.sum_congr rfl; intro v _
+      rw [Finset.mul_sum, Finset.mul_sum, Finset.mul_sum]
+      apply Finset.sum_congr rfl; intro c _; ring
+    rw [h1, hq, one_mul]
+    congr 1; congr 1; congr 1
+    rw [Finset.sum_comm]
+    apply Finset.sum_congr rfl; intro c _
+    unfold weightedBarycenter
+    rw [inner_sub_left, sum_inner]
+    have hP : ∑ v : Fin V, q v * ⟪P c - E_cloud v c, Δ c⟫ =
+        (∑ v : Fin V, q v) * ⟪P c, Δ c⟫ - ∑ v : Fin V, q v * ⟪E_cloud v c, Δ c⟫ := by
+      rw [Finset.sum_mul, ← Finset.sum_sub_distrib]
+      apply Finset.sum_congr rfl; intro v _
+      rw [inner_sub_left]; ring
+    rw [hP, hq, one_mul]
+    congr 1
+    apply Finset.sum_congr rfl; intro v _
+    rw [real_inner_smul_left]
+  rw [hsum_split]
+  have hdiff_inner :
+      (∑ c : Fin C, ⟪P c - E_cloud y c, Δ c⟫) -
+        (∑ c : Fin C, ⟪P c - weightedBarycenter q E_cloud c, Δ c⟫) = -channelNormSq Δ := by
+    rw [← Finset.sum_sub_distrib]
+    unfold channelNormSq
+    rw [← Finset.sum_neg_distrib]
+    apply Finset.sum_congr rfl; intro c _
+    rw [← inner_sub_left]
+    have hsub : (P c - E_cloud y c) - (P c - weightedBarycenter q E_cloud c) = -Δ c := by
+      dsimp only [Δ]; unfold barycenterResidual; abel
+    rw [hsub, inner_neg_left, real_inner_self_eq_norm_sq]
+  have h2e :
+      2 * ε * (∑ c : Fin C, ⟪P c - E_cloud y c, Δ c⟫) -
+        2 * ε * (∑ c : Fin C, ⟪P c - weightedBarycenter q E_cloud c, Δ c⟫) =
+        -2 * ε * channelNormSq Δ := by
+    rw [← mul_sub, hdiff_inner]
+    ring
+  linarith
+
+/-- **Exact Distribution-Matching Fixed Point (§18):** When the Observer's algebraic weights `q`
+equal the true conditional next-token distribution `p` (`∑_y p_y = 1`), the expected §18
+barycenter residual `∑_y p_y • (E[y] - ∑_v q_v E[v])` vanishes identically. -/
+theorem barycenterResidual_fixed_point {V C : ℕ} {p : Fin V → ℝ} (hp : ∑ y : Fin V, p y = 1)
+    (E_cloud : Workspace V C E) (c : Fin C) :
+    ∑ y : Fin V, p y • barycenterResidual p E_cloud y c = 0 := by
+  unfold barycenterResidual weightedBarycenter
+  simp_rw [smul_sub, Finset.sum_sub_distrib, ← Finset.sum_smul, hp, one_smul]
+  exact sub_self _
+
+/-! ### 13.7 Euclidean Inner-Product Adjoints (Linear Transport, Zero Calculus) -/
+
+/-- Exact Euclidean inner-product adjoint of channel mixing `W`:
+`∑_i ⟪channelMix W v i, δ i⟫ = ∑_j ⟪v j, channelMix Wᵀ δ j⟫`. -/
+theorem channelMix_inner_adjoint {C_out C_in : ℕ}
+    (W : Fin C_out → Fin C_in → ℝ)
+    (v : ChannelPoint C_in E) (δ : ChannelPoint C_out E) :
+    (∑ i : Fin C_out, ⟪channelMix W v i, δ i⟫) =
+      ∑ j : Fin C_in, ⟪v j, channelMix (fun j i => W i j) δ j⟫ := by
+  unfold channelMix
+  calc
+    ∑ i : Fin C_out, ⟪∑ j : Fin C_in, W i j • v j, δ i⟫
+        = ∑ i : Fin C_out, ∑ j : Fin C_in, W i j * ⟪v j, δ i⟫ := by
+            apply Finset.sum_congr rfl; intro i _
+            rw [sum_inner]
+            apply Finset.sum_congr rfl; intro j _
+            rw [real_inner_smul_left]
+    _ = ∑ j : Fin C_in, ∑ i : Fin C_out, W i j * ⟪v j, δ i⟫ := by rw [Finset.sum_comm]
+    _ = ∑ j : Fin C_in, ⟪v j, ∑ i : Fin C_out, W i j • δ i⟫ := by
+            apply Finset.sum_congr rfl; intro j _
+            rw [inner_sum]
+            apply Finset.sum_congr rfl; intro i _
+            rw [real_inner_smul_right]
+
+/-- Exact Euclidean inner-product adjoint of attention displacement transport
+`(agg v)_i = ∑_j α i j • v_j - v_i`: `(αᵀ δ - δ)_j = ∑_i α i j • δ_i - δ_j`. -/
+def attnTransportAdjoint {L C : ℕ} (α : Fin L → Fin L → ℝ)
+    (δ : Workspace L C E) : Workspace L C E :=
+  fun j c => (∑ i : Fin L, α i j • δ i c) - δ j c
+
+theorem attnTransportAdjoint_rotate {L C : ℕ} (α : Fin L → Fin L → ℝ)
+    (R : E ≃ₗᵢ[ℝ] E) (δ : Workspace L C E) :
+    attnTransportAdjoint α (rotateWS R δ) = rotateWS R (attnTransportAdjoint α δ) := by
+  ext j c
+  unfold attnTransportAdjoint rotateWS rotatePoint
+  simp only [map_sub, map_sum, map_smul]
+
+theorem attnTransportAdjoint_scale {L C : ℕ} (α : Fin L → Fin L → ℝ)
+    (lam : ℝ) (δ : Workspace L C E) :
+    attnTransportAdjoint α (scaleWS lam δ) = scaleWS lam (attnTransportAdjoint α δ) := by
+  ext j c
+  unfold attnTransportAdjoint scaleWS scalePoint
+  rw [smul_sub, Finset.smul_sum]
+  congr 1
+  apply Finset.sum_congr rfl; intro i _
+  rw [smul_comm]
+
+theorem attnTransportAdjoint_inner {L C : ℕ} (α : Fin L → Fin L → ℝ)
+    (v δ : Workspace L C E) :
+    (∑ i : Fin L, ∑ c : Fin C, ⟪(∑ j : Fin L, α i j • v j c) - v i c, δ i c⟫) =
+      ∑ j : Fin L, ∑ c : Fin C, ⟪v j c, attnTransportAdjoint α δ j c⟫ := by
+  unfold attnTransportAdjoint
+  have h1 :
+      (∑ i : Fin L, ∑ c : Fin C, ⟪(∑ j : Fin L, α i j • v j c) - v i c, δ i c⟫) =
+        (∑ i : Fin L, ∑ c : Fin C, ∑ j : Fin L, α i j * ⟪v j c, δ i c⟫) -
+          ∑ i : Fin L, ∑ c : Fin C, ⟪v i c, δ i c⟫ := by
+    rw [← Finset.sum_sub_distrib]
+    apply Finset.sum_congr rfl; intro i _
+    rw [← Finset.sum_sub_distrib]
+    apply Finset.sum_congr rfl; intro c _
+    rw [inner_sub_left, sum_inner]
+    congr 1
+    apply Finset.sum_congr rfl; intro j _
+    rw [real_inner_smul_left]
+  have h2 :
+      (∑ j : Fin L, ∑ c : Fin C, ⟪v j c, (∑ i : Fin L, α i j • δ i c) - δ j c⟫) =
+        (∑ j : Fin L, ∑ c : Fin C, ∑ i : Fin L, α i j * ⟪v j c, δ i c⟫) -
+          ∑ j : Fin L, ∑ c : Fin C, ⟪v j c, δ j c⟫ := by
+    rw [← Finset.sum_sub_distrib]
+    apply Finset.sum_congr rfl; intro j _
+    rw [← Finset.sum_sub_distrib]
+    apply Finset.sum_congr rfl; intro c _
+    rw [inner_sub_right, inner_sum]
+    congr 1
+    apply Finset.sum_congr rfl; intro i _
+    rw [real_inner_smul_right]
+  rw [h1, h2]
+  congr 1
+  calc
+    ∑ i : Fin L, ∑ c : Fin C, ∑ j : Fin L, α i j * ⟪v j c, δ i c⟫
+        = ∑ i : Fin L, ∑ j : Fin L, ∑ c : Fin C, α i j * ⟪v j c, δ i c⟫ := by
+            apply Finset.sum_congr rfl; intro i _
+            rw [Finset.sum_comm]
+    _ = ∑ j : Fin L, ∑ i : Fin L, ∑ c : Fin C, α i j * ⟪v j c, δ i c⟫ := by
+            rw [Finset.sum_comm]
+    _ = ∑ j : Fin L, ∑ c : Fin C, ∑ i : Fin L, α i j * ⟪v j c, δ i c⟫ := by
+            apply Finset.sum_congr rfl; intro j _
+            rw [Finset.sum_comm]
+
 end GeometricLearning
 
 end AxiomaticAI

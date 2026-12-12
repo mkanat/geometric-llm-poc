@@ -13,11 +13,12 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import seed_all
 from aro.train.geom_learn import (
     GeomLearnConfig,
-    KaczmarzHyperparams,
+    GramHyperparams,
     geom_learn_step,
-    kaczmarz_channel_update,
+    gram_channel_update,
     linear_step_scale,
     probe_readout_gamma,
+    project_to_centroid_sphere,
     train_pure_geometric,
 )
 
@@ -66,7 +67,6 @@ def test_multistep_sim_n_training_trajectory_equivariance(tmp_path: Path) -> Non
         steps=10,
         warmup_steps=2,
         nc_pairs=16,
-        num_negatives=4,
     )
     gen_a = torch.Generator().manual_seed(101)
     gen_b = torch.Generator().manual_seed(101)
@@ -94,24 +94,47 @@ def test_multistep_sim_n_training_trajectory_equivariance(tmp_path: Path) -> Non
             continue
         assert float((p_b - p_a).abs().max().item()) < 1e-10, f"Drift in {name_a}"
 
+    # Also exercise bipolar=True with w_proj_lr_scale=0.0 branch
+    cfg_no_wproj = GeomLearnConfig(
+        train_bin=tmp_path / "unused.bin",
+        val_bin=tmp_path / "unused.bin",
+        tokenizer_path=tmp_path / "unused.json",
+        checkpoint_path=tmp_path / "unused.pt",
+        steps=4,
+        warmup_steps=1,
+        w_proj_lr_scale=0.0,
+    )
+    _ = geom_learn_step(model_a, batches[0], 0, cfg_no_wproj, gen_a)
 
-def test_kaczmarz_descent_and_gamma_probe_branches(tmp_path: Path) -> None:
+
+def test_gram_descent_and_sphere_projection() -> None:
     seed_all(11)
     w = torch.randn(4, 6, dtype=torch.float64) * 0.2
     v = torch.randn(16, 6, 5, dtype=torch.float64)
     target = torch.randn(16, 4, 5, dtype=torch.float64)
     pred_before = torch.matmul(w, v)
     err_before = float(((target - pred_before) ** 2).mean().item())
-    kaczmarz_channel_update(
+    dw = gram_channel_update(
         w,
         target - pred_before,
         v,
-        KaczmarzHyperparams(d_scale=torch.tensor(1.0, dtype=torch.float64), lr=0.5, eps=1e-4),
+        GramHyperparams(d_scale=torch.tensor(1.0, dtype=torch.float64), lr=0.5, reg=0.2, eps=1e-6),
     )
+    assert dw.shape == w.shape
     err_after = float(((target - torch.matmul(w, v)) ** 2).mean().item())
     assert err_after < err_before
 
-    # Exercise all 3 _probe_readout_gamma branches: hi < lo, lo < hi, and exact tie
+    # Verify sec. 23 centroid-sphere projection places every point at exact R_rms(emb_old) from mu_new
+    emb_old = torch.randn(16, 4, 5, dtype=torch.float64) * 2.0 + 3.0
+    emb_new = emb_old * 0.4 + torch.randn_like(emb_old) * 0.1
+    emb_proj = project_to_centroid_sphere(emb_new, emb_old)
+    r_old = float((((emb_old - emb_old.mean(0, keepdim=True)) ** 2).sum((-2, -1)).mean().sqrt()).item())
+    r_proj = ((emb_proj - emb_new.mean(0, keepdim=True)) ** 2).sum((-2, -1)).sqrt()
+    assert float((r_proj - r_old).abs().max().item()) < 1e-12
+
+
+def test_gamma_probe_and_schedule_branches(tmp_path: Path) -> None:
+    # Exercise all 3 probe_readout_gamma branches: hi < lo, lo < hi, and exact tie
     model = AROLanguageModel(_pure_cfg(8, dim=4, bipolar=False))
     cfg = GeomLearnConfig(
         train_bin=tmp_path / "u.bin",

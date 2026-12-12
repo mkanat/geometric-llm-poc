@@ -96,6 +96,32 @@ class AttentionDiagnostics:
 
 
 @dataclass(frozen=True, slots=True)
+class AttentionTrace:
+    """Cached single-pass attention tensors for zero-autograd geometric learning."""
+
+    x_rel: Tensor
+    alpha: Tensor
+    u_proj: Tensor
+    v_proj: Tensor
+    agg: Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class _AttnCoreStats:
+    """Internal raw outputs from `_attention_core` shared by diagnostics and tracing."""
+
+    d2_sem: Tensor
+    d_hat: Tensor
+    alpha: Tensor
+    d_scale: Tensor
+    u_heads: Tensor
+    x_rel: Tensor
+    v_proj: Tensor
+    agg: Tensor
+    mid_tel: _MidpointTelemetry | None
+
+
+@dataclass(frozen=True, slots=True)
 class _MidpointTelemetry:
     """Optional detached step-1 to step-2 telemetry from constructive midpoint refinement."""
 
@@ -533,16 +559,16 @@ class MetricGapAttention(nn.Module):
         )
         return d2_hat_2, alpha_step2, telemetry
 
-    def _aggregate_vectors(self, x: Tensor, alpha: Tensor) -> Tensor:
+    def _aggregate_vectors(
+        self, x: Tensor, alpha: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Aggregate displacement vectors `sum_j alpha_ij (V_j - V_i)` equivariantly."""
         batch, seq_len, _, dim = x.shape
         x_rel = x - x[:, :1, :, :]
-        v = (
-            _apply_channel_matrix(self.w_v, x_rel)
-            .view(batch, seq_len, self.n_heads, self.head_ch, dim)
-            .permute(0, 2, 1, 3, 4)
+        v_raw = _apply_channel_matrix(self.w_v, x_rel).view(
+            batch, seq_len, self.n_heads, self.head_ch, dim
         )
-        v_flat = v.flatten(-2)
+        v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
         agg_flat = torch.matmul(alpha.to(v_flat.dtype), v_flat) - v_flat
         agg = (
             agg_flat.view(batch, self.n_heads, seq_len, self.head_ch, dim)
@@ -550,18 +576,14 @@ class MetricGapAttention(nn.Module):
             .reshape(batch, seq_len, self.n_heads * self.head_ch, dim)
         )
         dx = _apply_channel_matrix(self.w_out, agg)
-        return x + self.res_alpha_vec.to(x.dtype) * dx
+        return x + self.res_alpha_vec.to(x.dtype) * dx, x_rel, v_raw, agg
 
     def _attention_core(
         self,
         x: Tensor,
         s: Tensor | None,
         call: _AttnCallContext,
-    ) -> tuple[
-        Tensor,
-        Tensor | None,
-        tuple[Tensor, Tensor, Tensor, Tensor, _MidpointTelemetry | None],
-    ]:
+    ) -> tuple[Tensor, Tensor | None, _AttnCoreStats]:
         """Run unified metric attention returning `(x_out, s_out, raw_stats)`."""
         work_dtype = work_float_dtype(x.dtype)
         d2_sem, d2_hat, d_scale, u, r_pos = self._compute_normalized_distances_sq(
@@ -590,13 +612,51 @@ class MetricGapAttention(nn.Module):
             d_hat = safe_sqrt(d2_hat)
             alpha = self._compute_exp_weights(self.radial_kernel, d_hat, call.attn_mask)
 
-        x_out = self._aggregate_vectors(x, alpha)
+        x_out, x_rel, v_proj, agg = self._aggregate_vectors(x, alpha)
         s_out = (
             self.scalar_branch.update(s, s_normed, alpha, (d_hat, d2_hat))
             if (self.scalar_branch is not None and s is not None and s_normed is not None)
             else s
         )
-        return x_out, s_out, (d2_sem, d_hat, alpha, d_scale, mid_tel)
+        return (
+            x_out,
+            s_out,
+            _AttnCoreStats(
+                d2_sem=d2_sem,
+                d_hat=d_hat,
+                alpha=alpha,
+                d_scale=d_scale,
+                u_heads=u,
+                x_rel=x_rel,
+                v_proj=v_proj,
+                agg=agg,
+                mid_tel=mid_tel,
+            ),
+        )
+
+    def forward_with_trace(
+        self,
+        x: Tensor,
+        *,
+        ref_scale: Tensor | None = None,
+        frame_axes: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+    ) -> tuple[Tensor, AttentionTrace]:
+        """Run pure-geometry attention once and return `(x_out, trace)` without redundant GEMMs."""
+        call = _AttnCallContext(
+            ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=False
+        )
+        x_out, _, st = self._attention_core(x, None, call)
+        return (
+            x_out,
+            AttentionTrace(
+                x_rel=st.x_rel,
+                alpha=st.alpha,
+                u_proj=st.u_heads.permute(0, 2, 1, 3, 4),
+                v_proj=st.v_proj,
+                agg=st.agg,
+            ),
+        )
 
     def forward_with_diagnostics(
         self,
@@ -611,15 +671,15 @@ class MetricGapAttention(nn.Module):
         call = _AttnCallContext(
             ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=True
         )
-        x_out, s_out, (d2_sem, d_hat, alpha, d_scale, mid_tel) = self._attention_core(x, s, call)
+        x_out, s_out, st = self._attention_core(x, s, call)
         diag = AttentionDiagnostics(
-            d_sem=safe_sqrt(d2_sem).detach(),
-            d_hat=d_hat.detach(),
-            alpha=alpha.detach(),
-            scale=d_scale.detach(),
-            midpoint_shift=mid_tel.midpoint_shift if mid_tel is not None else None,
-            step1_max_weight=mid_tel.step1_max_weight if mid_tel is not None else None,
-            step2_max_weight=mid_tel.step2_max_weight if mid_tel is not None else None,
+            d_sem=safe_sqrt(st.d2_sem).detach(),
+            d_hat=st.d_hat.detach(),
+            alpha=st.alpha.detach(),
+            scale=st.d_scale.detach(),
+            midpoint_shift=st.mid_tel.midpoint_shift if st.mid_tel is not None else None,
+            step1_max_weight=st.mid_tel.step1_max_weight if st.mid_tel is not None else None,
+            step2_max_weight=st.mid_tel.step2_max_weight if st.mid_tel is not None else None,
         )
         return x_out, s_out, diag
 

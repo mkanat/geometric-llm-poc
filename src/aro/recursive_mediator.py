@@ -75,6 +75,42 @@ class RecursiveMediatorConfig:
     use_addr_pointers: bool = True
     use_displacement_transport: bool = False
     allow_null_hop0: bool = False
+    use_learned_boundary: bool = False
+    use_evidence_gate: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RecursiveRoundTrace:
+    """Observable per-round structural weights for renaming consistency and diagnostics."""
+
+    struct_attn: Tensor  # (B, H_s, L, L)
+    sel_e_weights: Tensor  # (B, L, n_ref_cand)
+    sel_s_weights: Tensor  # (B, L, n_ref_cand)
+    sel_r_weights: Tensor  # (B, L, 3 + H_s)
+
+
+@dataclass(frozen=True, slots=True)
+class WitnessHopTrace:
+    """Observable per-hop witness retrieval, boundary distribution, dispersion, and write gate."""
+
+    pred_pts: Tensor  # (B, L, C_x, N)
+    match_conf: Tensor  # (B, L) in [0, 1]
+    boundary_probs: Tensor | None  # (B, L, L) causal query-start simplex if learned boundary enabled
+    alpha_fwd: Tensor  # (B, 1, L, L)
+    alpha_inv: Tensor  # (B, 1, L, L)
+    dir_weights: Tensor  # (B, L, 2 or 3)
+    dispersion: Tensor  # (B, L) dimensionless endpoint dispersion U_i >= 0
+
+
+@dataclass(frozen=True, slots=True)
+class RecursiveBranchTrace:
+    """Full observable trace returned by `RecursiveMediatorBranch.forward_branch_with_trace`."""
+
+    pred_pts: Tensor
+    match_conf: Tensor
+    round_states: list[MediatorState]
+    round_traces: list[RecursiveRoundTrace]
+    hop_traces: list[WitnessHopTrace]
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,12 +149,13 @@ class SwapIntervention:
 
 @dataclass(frozen=True, slots=True)
 class RecursiveRunOptions:
-    """Inference and ablation overrides for `RecursiveMediatorAROLM`."""
+    """Inference and ablation overrides for `RecursiveMediatorAROLM` and `RecursiveMediatorBranch`."""
 
     n_rounds: int | None = None
     n_hops: int | None = None
     recursive_access: bool = True
     swap: SwapIntervention | None = None
+    struct_points: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +216,7 @@ class _WitnessFrame:
     scale_x: Tensor
     mu_z: Tensor
     scale_z: Tensor
+    mu_x: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -682,8 +720,8 @@ class RecursiveMediatorLayer(nn.Module):
         ctx: _RoundContext,
         frame: _RoundFrame,
         gate: _StructGateInputs,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Update pure identity points `(E, S, R)` using strictly entity-blind structural weights."""
+    ) -> tuple[Tensor, Tensor, Tensor, RecursiveRoundTrace]:
+        """Update pure identity points `(E, S, R)` and return `(new_e, new_s, new_r, trace)`."""
         wd = gate.norm_sq.dtype
         bsz, seq_len = state.active_addr.shape[:2]
         min_s_t = ctx.min_d2_s.transpose(1, 2)
@@ -693,32 +731,34 @@ class RecursiveMediatorLayer(nn.Module):
                 [ctx.addr.min_d2_addr.transpose(1, 2), 0.5 * (1.0 - ctx.addr.pop_valid.transpose(1, 2))]
             )
         ref_pen = torch.cat(pen_parts, dim=-1)
-        new_e = self._contract_ref(self.sel_e.weights(gate, ref_pen), state, source, ctx, frame)
-        new_s = self._contract_ref(self.sel_s.weights(gate, ref_pen), state, source, ctx, frame)
-
+        w_e = self.sel_e.weights(gate, ref_pen)
+        w_s = self.sel_s.weights(gate, ref_pen)
         r_pen = torch.cat([torch.zeros((bsz, seq_len, 3), device=min_s_t.device, dtype=wd), min_s_t], dim=-1)
         w_r_wd = self.sel_r.weights(gate, r_pen)
         dt = frame.x0.dtype
         w_r = w_r_wd.to(dt)
-        m_r = torch.einsum("blh,bhlj->blj", w_r_wd[:, :, 3:], ctx.p_addr_s)
         new_r = (
             w_r[:, :, 0, None, None] * frame.x0
             + w_r[:, :, 1, None, None] * state.relation
             + w_r[:, :, 2, None, None] * _left_shift_one(frame.x0)
-            + torch.matmul(m_r.to(dt), frame.x0.flatten(-2)).view_as(frame.x0)
+            + torch.matmul(torch.einsum("blh,bhlj->blj", w_r_wd[:, :, 3:], ctx.p_addr_s).to(dt), frame.x0.flatten(-2)).view_as(
+                frame.x0
+            )
         )
-        return new_e, new_s, new_r
+        return (
+            self._contract_ref(w_e, state, source, ctx, frame),
+            self._contract_ref(w_s, state, source, ctx, frame),
+            new_r,
+            RecursiveRoundTrace(struct_attn=ctx.p_addr_s, sel_e_weights=w_e, sel_s_weights=w_s, sel_r_weights=w_r_wd),
+        )
 
-    @override
-    def forward(self, state: MediatorState, *, source: MediatorState, frame: _RoundFrame) -> MediatorState:
-        """Run one pure sec. 18 strictly causal, entity-blind, Sim(N)-equivariant round."""
+    def _build_gate_inputs(self, state: MediatorState, ctx: _RoundContext, frame: _RoundFrame) -> _StructGateInputs:
         wd = work_float_dtype(state.description.dtype)
-        ctx = self._retrieve_context(state, source, frame)
         mu_z = frame.mu_z.to(state.description.dtype).view(1, 1, -1, state.description.shape[-1])
         z_c = frame.z0 - mu_z
         left_mask = (torch.arange(z_c.shape[1], device=z_c.device) > 0).to(z_c.dtype).view(1, -1, 1, 1)
         addr_d0 = ctx.addr.addr_d[:, 0] if ctx.addr is not None else None
-        gate = _StructGateInputs(
+        return _StructGateInputs(
             z_c=z_c,
             left_z_c=_left_shift_one(z_c) * left_mask,
             desc_c=state.description - mu_z,
@@ -728,31 +768,144 @@ class RecursiveMediatorLayer(nn.Module):
             addr_d_c=addr_d0 - mu_z if addr_d0 is not None else None,
             min_d2_addr=ctx.addr.min_d2_addr if ctx.addr is not None else None,
         )
+
+    def forward_with_trace(
+        self, state: MediatorState, *, source: MediatorState, frame: _RoundFrame
+    ) -> tuple[MediatorState, RecursiveRoundTrace]:
+        """Run one pure sec. 18 round and return `(new_state, round_trace)`."""
+        ctx = self._retrieve_context(state, source, frame)
+        gate = self._build_gate_inputs(state, ctx, frame)
         new_desc = self.sel_d.select(frame.z0, state.description, ctx.p_d_s, gate, ctx.min_d2_s)
-        new_e, new_s, new_r = self._update_identity_points(state, source, ctx, frame, gate)
+        new_e, new_s, new_r, r_trace = self._update_identity_points(state, source, ctx, frame, gate)
         new_u, new_p, new_vp = self._update_addresses(state, ctx, gate)
-        return MediatorState(
-            referent=new_e,
-            partner=new_s,
-            relation=new_r,
-            description=new_desc,
-            active_addr=new_u,
-            parent_addr=new_p,
-            parent_valid=new_vp,
+        return (
+            MediatorState(
+                referent=new_e,
+                partner=new_s,
+                relation=new_r,
+                description=new_desc,
+                active_addr=new_u,
+                parent_addr=new_p,
+                parent_valid=new_vp,
+            ),
+            r_trace,
         )
+
+    @override
+    def forward(self, state: MediatorState, *, source: MediatorState, frame: _RoundFrame) -> MediatorState:
+        """Run one pure sec. 18 strictly causal, entity-blind, Sim(N)-equivariant round."""
+        new_state, _ = self.forward_with_trace(state, source=source, frame=frame)
+        return new_state
+
+
+@final
+class _LearnedQueryBoundary(nn.Module):
+    """Codex Change C: causal learned fact/query start distribution `b_ik` and eligibility `e_ij`."""
+
+    attn_log2_power: int
+    w_bq_z: nn.Parameter
+    w_bq_d: nn.Parameter
+    w_bk_z: nn.Parameter
+    w_bk_d: nn.Parameter
+    beta_bnd_raw: nn.Parameter
+    lambda_bnd_raw: nn.Parameter
+    rec_bnd_raw: nn.Parameter
+    tau_bnd_raw: nn.Parameter
+
+    def __init__(self, cfg: RecursiveMediatorConfig) -> None:
+        super().__init__()
+        self.attn_log2_power = cfg.attn_log2_power
+        small = 0.15 / math.sqrt(float(cfg.num_channels))
+        self.w_bq_z = nn.Parameter(torch.randn(1, cfg.gate_channels, cfg.num_channels) * small)
+        self.w_bq_d = nn.Parameter(torch.randn(1, cfg.gate_channels, cfg.num_channels) * small)
+        self.w_bk_z = nn.Parameter(torch.randn(1, cfg.gate_channels, cfg.num_channels) * small)
+        self.w_bk_d = nn.Parameter(torch.randn(1, cfg.gate_channels, cfg.num_channels) * small)
+        self.beta_bnd_raw = nn.Parameter(torch.tensor(_inv_alg_temp(3.0)))
+        self.lambda_bnd_raw = nn.Parameter(torch.tensor(inv_alg_positive(4.0)))
+        self.rec_bnd_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
+        self.tau_bnd_raw = nn.Parameter(torch.tensor(inv_alg_positive(12.0)))
+
+    def penalty_and_probs(self, z_c: Tensor, d_c: Tensor, g_norm: Tensor) -> tuple[Tensor, Tensor]:
+        """Return `(boundary_penalty (B,1,L,L), start_probs (B,L,L))` strictly causally (`k < i`)."""
+        wd = g_norm.dtype
+        bq = _project_heads(self.w_bq_z, z_c) + _project_heads(self.w_bq_d, d_c)
+        bk = _project_heads(self.w_bk_z, z_c) + _project_heads(self.w_bk_d, d_c)
+        seq_len = z_c.shape[1]
+        causal_lt = _valid_past_mask(seq_len, z_c.device)
+        d2_bnd = torch.add(
+            safe_div(pairwise_point_dist_sq(bq, bk), g_norm),
+            alg_positive(self.rec_bnd_raw.to(wd))
+            * _length_free_causal_age(seq_len, alg_positive(self.tau_bnd_raw.to(wd)).view(1), wd),
+        )
+        b_probs = alg_gap_weights(
+            d2_bnd,
+            _alg_temp(self.beta_bnd_raw.to(wd)).view(1, 1, 1, 1),
+            log2_power=self.attn_log2_power,
+            mask=causal_lt,
+        )
+        elig = (1.0 - torch.cumsum(b_probs, dim=-1)).clamp(0.0, 1.0)
+        return alg_positive(self.lambda_bnd_raw.to(wd)) * (1.0 - elig), b_probs.squeeze(1)
+
+
+@final
+class _EvidenceWriteGate(nn.Module):
+    """Codex Change D: evidence-quality write gate using min distance, dispersion `U_i`, and `Z`."""
+
+    gate_log2_power: int
+    w_use_z: nn.Parameter
+    w_use_d: nn.Parameter
+    lambda_disp_raw: nn.Parameter
+    use_null_raw: nn.Parameter
+    beta_use_raw: nn.Parameter
+
+    def __init__(self, cfg: RecursiveMediatorConfig) -> None:
+        super().__init__()
+        self.gate_log2_power = cfg.gate_log2_power
+        u_scale = 0.6 / math.sqrt(float(cfg.num_channels))
+        self.w_use_z = nn.Parameter(torch.randn(1, cfg.gate_channels, cfg.num_channels) * u_scale)
+        self.w_use_d = nn.Parameter(torch.randn(1, cfg.gate_channels, cfg.num_channels) * u_scale)
+        self.lambda_disp_raw = nn.Parameter(torch.tensor(inv_alg_positive(4.0)))
+        self.use_null_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.20)))
+        self.beta_use_raw = nn.Parameter(torch.tensor(_inv_alg_temp(3.0)))
+
+    def write_gate(self, z_c: Tensor, d_c: Tensor, g_norm: Tensor, d_star: Tensor, u_disp: Tensor) -> Tensor:
+        """Compute selective write gate `g_i in (0, 1)` (near 0 on generic text or high dispersion)."""
+        wd = d_star.dtype
+        use_z = _project_heads(self.w_use_z, z_c) + _project_heads(self.w_use_d, d_c)
+        trig_pen = safe_div((use_z.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).squeeze(1)
+        pos0_mask = (torch.arange(d_star.shape[1], device=d_star.device) == 0).to(wd).unsqueeze(0)
+        c_use = d_star + alg_positive(self.lambda_disp_raw.to(wd)) * u_disp + trig_pen + 100.0 * pos0_mask
+        c_null = alg_positive(self.use_null_raw.to(wd)).view(1, 1).expand_as(c_use)
+        return alg_gap_weights(
+            torch.stack([c_use, c_null], dim=-1),
+            _alg_temp(self.beta_use_raw.to(wd)),
+            log2_power=self.gate_log2_power,
+        )[:, :, 0]
+
+
+@dataclass(frozen=True, slots=True)
+class _HopSelectionInputs:
+    """Bundled forward/inverse candidates, min distances, and dispersions for hop selection."""
+
+    y_fwd: Tensor
+    y_inv: Tensor
+    min_fwd: Tensor
+    min_inv: Tensor
+    disp_fwd: Tensor
+    disp_inv: Tensor
 
 
 @final
 class ConstructedWitnessLayer(nn.Module):
     """Joint fixed-identity witness retrieval over canonical `(S=subj, R=verb, E=obj)` clauses.
 
-    Implements Codex secs. 1.3-1.4 cleanly:
+    Implements Codex secs. 1.3-1.4 and Step 3 Changes C-D cleanly:
       - Joint fixed-metric match `||E_i - S_j||^2 / s_X^2 + lambda_R ||R_i - R_j||^2 / s_X^2` (fwd)
         and `||E_i - E_j||^2 / s_X^2 + lambda_R ||R_i - R_j||^2 / s_X^2` (inv).
       - Single shared structural completion score `comp(Z_j, D_j)` and structural direction preference
         `dir_fwd(Z_i, D_i)` / `dir_inv(Z_i, D_i)` strictly in `Z` space (zero entity leakage).
-      - Observable query-boundary masking (`j < last_wh(i)`) preventing query-internal hijacking.
-      - Direct endpoint barycenter retrieval (default) or displacement transport ablation.
+      - Optional causal learned fact/query boundary (`_LearnedQueryBoundary`) preventing self-match.
+      - Optional evidence-quality abstention gate (`_EvidenceWriteGate`) using endpoint dispersion `U_i`.
     """
 
     cfg: RecursiveMediatorConfig
@@ -767,9 +920,11 @@ class ConstructedWitnessLayer(nn.Module):
     beta_match_raw: nn.Parameter
     beta_gate_raw: nn.Parameter
     null_d2_raw: nn.Parameter
+    learned_boundary: _LearnedQueryBoundary | None
+    evidence_gate: _EvidenceWriteGate | None
 
     def __init__(self, cfg: RecursiveMediatorConfig) -> None:
-        """Initialize structural completion/direction projections and algebraic match temperatures."""
+        """Initialize structural projections, match temperatures, and optional boundary/evidence gates."""
         super().__init__()
         self.cfg = cfg
         num_c = cfg.num_channels
@@ -789,14 +944,19 @@ class ConstructedWitnessLayer(nn.Module):
         self.beta_match_raw = nn.Parameter(torch.tensor(_inv_alg_temp(4.0)))
         self.beta_gate_raw = nn.Parameter(torch.tensor(_inv_alg_temp(4.0)))
         self.null_d2_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.85)))
+        self.learned_boundary = _LearnedQueryBoundary(cfg) if cfg.use_learned_boundary else None
+        self.evidence_gate = _EvidenceWriteGate(cfg) if cfg.use_evidence_gate else None
+
+    def _struct_centered(self, state: MediatorState, wf: _WitnessFrame) -> tuple[Tensor, Tensor, Tensor]:
+        wd = work_float_dtype(state.description.dtype)
+        mu_z = wf.mu_z.to(state.description.dtype).view(1, 1, -1, state.description.shape[-1])
+        g_norm = (wf.scale_z.to(wd) ** 2) * (float(self.cfg.gate_channels) / float(self.cfg.num_channels))
+        return wf.z0 - mu_z, state.description - mu_z, g_norm
 
     def _struct_pens(self, state: MediatorState, wf: _WitnessFrame) -> tuple[Tensor, Tensor, Tensor]:
         """Compute entity-blind `(comp_pen, dir_fwd, dir_inv)` strictly from `Z` and `D`."""
         wd = work_float_dtype(state.description.dtype)
-        mu_z = wf.mu_z.to(state.description.dtype).view(1, 1, -1, state.description.shape[-1])
-        z_c = wf.z0 - mu_z
-        d_c = state.description - mu_z
-        g_norm = (wf.scale_z.to(wd) ** 2) * (float(self.cfg.gate_channels) / float(self.cfg.num_channels))
+        z_c, d_c, g_norm = self._struct_centered(state, wf)
 
         comp_z = _project_heads(self.w_comp_z, z_c) + _project_heads(self.w_comp_d, d_c)
         dir_fz = _project_heads(self.w_dir_fwd_z, z_c) + _project_heads(self.w_dir_fwd_d, d_c)
@@ -806,8 +966,29 @@ class ConstructedWitnessLayer(nn.Module):
         dir_i = safe_div((dir_iz.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).unsqueeze(-1)  # (B, 1, L, 1)
         return comp_pen, dir_f, dir_i
 
-    def _hop_dists(self, q_cur: Tensor, state: MediatorState, wf: _WitnessFrame) -> tuple[Tensor, Tensor]:
-        """Compute forward and inverse joint fixed-metric witness distances `(B, 1, L, L)`."""
+    @staticmethod
+    def _endpoint_dispersion(alpha: Tensor, values: Tensor, y_out: Tensor, wf: _WitnessFrame) -> Tensor:
+        """Exact dimensionless Euclidean dispersion `sum_j alpha_ij ||V_j - Y_i||^2 / s_X^2`."""
+        wd = alpha.dtype
+        mu_x = (
+            wf.mu_x.to(wd).view(1, 1, values.shape[2], values.shape[3])
+            if wf.mu_x is not None
+            else values.to(wd).mean(dim=(0, 1), keepdim=True)
+        )
+        v_sq = ((values.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
+        y_sq = ((y_out.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
+        mean_v_sq = torch.matmul(alpha.squeeze(1), v_sq.unsqueeze(-1)).squeeze(-1)
+        return safe_div((mean_v_sq - y_sq).clamp_min(0.0), wf.scale_x.to(wd) ** 2)
+
+    def _hop_dists(
+        self,
+        q_cur: Tensor,
+        state: MediatorState,
+        wf: _WitnessFrame,
+        *,
+        prev_alpha: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
+        """Compute forward/inverse joint fixed-metric witness distances `(B, 1, L, L)` + boundary."""
         wd = work_float_dtype(q_cur.dtype)
         vx_sq = wf.scale_x.to(wd) ** 2
         lam_r = alg_positive(self.lambda_rel_raw.to(wd))
@@ -822,7 +1003,16 @@ class ConstructedWitnessLayer(nn.Module):
             )
             d2_fwd = torch.add(d2_fwd, tie)
             d2_inv = torch.add(d2_inv, tie)
-        return d2_fwd, d2_inv
+        b_probs: Tensor | None = None
+        if self.learned_boundary is not None:
+            bnd_pen, b_probs = self.learned_boundary.penalty_and_probs(*self._struct_centered(state, wf))
+            d2_fwd = torch.add(d2_fwd, bnd_pen)
+            d2_inv = torch.add(d2_inv, bnd_pen)
+        if prev_alpha is not None:
+            # Pure-Euclidean anti-reversal: penalize immediate opposite-direction reuse of same clause.
+            d2_fwd = torch.add(d2_fwd, 2.0 * prev_alpha[1].to(wd))
+            d2_inv = torch.add(d2_inv, 2.0 * prev_alpha[0].to(wd))
+        return d2_fwd, d2_inv, b_probs
 
     def _hop_endpoints(self, q_cur: Tensor, state: MediatorState, a_fwd: Tensor, a_inv: Tensor) -> tuple[Tensor, Tensor]:
         if self.cfg.use_displacement_transport:
@@ -833,38 +1023,79 @@ class ConstructedWitnessLayer(nn.Module):
             torch.matmul(a_inv, state.partner.unsqueeze(1).flatten(-2)).view_as(q_cur),
         )
 
-    def forward_hop_with_conf(
+    def _select_hop_output(
+        self,
+        q_cur: Tensor,
+        state: MediatorState,
+        wf: _WitnessFrame,
+        sel: _HopSelectionInputs,
+        *,
+        is_followup_hop: bool,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Select `(pred_pts, match_conf, dir_weights, dispersion)` via evidence or legacy null gate."""
+        wd = sel.min_fwd.dtype
+        if self.evidence_gate is not None:
+            dir_w = alg_gap_weights(
+                torch.stack([sel.min_fwd, sel.min_inv], dim=-1),
+                _alg_temp(self.beta_gate_raw.to(wd)),
+                log2_power=self.cfg.gate_log2_power,
+            )
+            pred = (
+                dir_w.to(q_cur.dtype).unsqueeze(-1).unsqueeze(-1) * torch.stack([sel.y_fwd, sel.y_inv], dim=2)
+            ).sum(dim=2)
+            d_star = dir_w[:, :, 0] * sel.min_fwd + dir_w[:, :, 1] * sel.min_inv
+            u_disp = dir_w[:, :, 0] * sel.disp_fwd + dir_w[:, :, 1] * sel.disp_inv
+            z_c, d_c, g_norm = self._struct_centered(state, wf)
+            return pred, self.evidence_gate.write_gate(z_c, d_c, g_norm, d_star, u_disp), dir_w, u_disp
+
+        use_null = is_followup_hop or self.cfg.allow_null_hop0
+        if use_null:
+            d2_null = alg_positive(self.null_d2_raw.to(wd)).view(1, 1).expand(q_cur.shape[0], q_cur.shape[1])
+            scores = torch.stack([sel.min_fwd, sel.min_inv, d2_null], dim=-1)
+            cands = torch.stack([sel.y_fwd, sel.y_inv, q_cur], dim=2)
+        else:
+            scores = torch.stack([sel.min_fwd, sel.min_inv], dim=-1)
+            cands = torch.stack([sel.y_fwd, sel.y_inv], dim=2)
+        gate_w = alg_gap_weights(scores, _alg_temp(self.beta_gate_raw.to(wd)), log2_power=self.cfg.gate_log2_power)
+        hop_conf = (1.0 - gate_w[:, :, 2]) if use_null else torch.ones(q_cur.shape[:2], device=q_cur.device, dtype=wd)
+        pred = (gate_w.to(q_cur.dtype).unsqueeze(-1).unsqueeze(-1) * cands).sum(dim=2)
+        u_disp = gate_w[:, :, 0] * sel.disp_fwd + gate_w[:, :, 1] * sel.disp_inv
+        return pred, hop_conf, gate_w, u_disp
+
+    def forward_hop_traced(
         self,
         q_cur: Tensor,
         state: MediatorState,
         wf: _WitnessFrame,
         *,
         is_followup_hop: bool,
-    ) -> tuple[Tensor, Tensor]:
-        """Run one forward/inverse joint witness retrieval hop, returning `(pred_pts, match_conf)`."""
-        d2_fwd, d2_inv = self._hop_dists(q_cur, state, wf)
-        wd = d2_fwd.dtype
+        prev_alpha: tuple[Tensor, Tensor] | None = None,
+    ) -> WitnessHopTrace:
+        """Run one joint witness retrieval hop returning full observable `WitnessHopTrace`."""
+        d2_fwd, d2_inv, b_probs = self._hop_dists(q_cur, state, wf, prev_alpha=prev_alpha)
         valid_mask = _query_fact_mask(wf.token_ids, self.cfg.wh_token_ids)
-        beta_m = _alg_temp(self.beta_match_raw.to(wd)).view(1, 1, 1, 1)
-        y_fwd, y_inv = self._hop_endpoints(
-            q_cur,
-            state,
-            alg_gap_weights(d2_fwd, beta_m, log2_power=self.cfg.attn_log2_power, mask=valid_mask).to(q_cur.dtype),
-            alg_gap_weights(d2_inv, beta_m, log2_power=self.cfg.attn_log2_power, mask=valid_mask).to(q_cur.dtype),
+        beta_m = _alg_temp(self.beta_match_raw.to(d2_fwd.dtype)).view(1, 1, 1, 1)
+        a_fwd = alg_gap_weights(d2_fwd, beta_m, log2_power=self.cfg.attn_log2_power, mask=valid_mask)
+        a_inv = alg_gap_weights(d2_inv, beta_m, log2_power=self.cfg.attn_log2_power, mask=valid_mask)
+        y_fwd, y_inv = self._hop_endpoints(q_cur, state, a_fwd.to(q_cur.dtype), a_inv.to(q_cur.dtype))
+        sel = _HopSelectionInputs(
+            y_fwd=y_fwd,
+            y_inv=y_inv,
+            min_fwd=d2_fwd.masked_fill(~valid_mask, float("inf")).amin(dim=-1).squeeze(1),
+            min_inv=d2_inv.masked_fill(~valid_mask, float("inf")).amin(dim=-1).squeeze(1),
+            disp_fwd=self._endpoint_dispersion(a_fwd, state.referent, y_fwd, wf),
+            disp_inv=self._endpoint_dispersion(a_inv, state.partner, y_inv, wf),
         )
-        min_fwd = d2_fwd.masked_fill(~valid_mask, float("inf")).amin(dim=-1).squeeze(1)
-        min_inv = d2_inv.masked_fill(~valid_mask, float("inf")).amin(dim=-1).squeeze(1)
-        use_null = is_followup_hop or self.cfg.allow_null_hop0
-        if use_null:
-            d2_null = alg_positive(self.null_d2_raw.to(wd)).view(1, 1).expand(q_cur.shape[0], q_cur.shape[1])
-            scores = torch.stack([min_fwd, min_inv, d2_null], dim=-1)
-            cands = torch.stack([y_fwd, y_inv, q_cur], dim=2)
-        else:
-            scores = torch.stack([min_fwd, min_inv], dim=-1)
-            cands = torch.stack([y_fwd, y_inv], dim=2)
-        gate_w_wd = alg_gap_weights(scores, _alg_temp(self.beta_gate_raw.to(wd)), log2_power=self.cfg.gate_log2_power)
-        hop_conf = (1.0 - gate_w_wd[:, :, 2]) if use_null else torch.ones(q_cur.shape[:2], device=q_cur.device, dtype=wd)
-        return (gate_w_wd.to(q_cur.dtype).unsqueeze(-1).unsqueeze(-1) * cands).sum(dim=2), hop_conf
+        pred, conf, dir_w, u_disp = self._select_hop_output(q_cur, state, wf, sel, is_followup_hop=is_followup_hop)
+        return WitnessHopTrace(
+            pred_pts=pred,
+            match_conf=conf,
+            boundary_probs=b_probs,
+            alpha_fwd=a_fwd,
+            alpha_inv=a_inv,
+            dir_weights=dir_w,
+            dispersion=u_disp,
+        )
 
     def forward_hop(
         self,
@@ -875,8 +1106,7 @@ class ConstructedWitnessLayer(nn.Module):
         is_followup_hop: bool,
     ) -> Tensor:
         """Run one forward/inverse joint witness retrieval hop."""
-        pred, _ = self.forward_hop_with_conf(q_cur, state, wf, is_followup_hop=is_followup_hop)
-        return pred
+        return self.forward_hop_traced(q_cur, state, wf, is_followup_hop=is_followup_hop).pred_pts
 
 
 @final
@@ -909,11 +1139,14 @@ class RecursiveMediatorAROLM(nn.Module):
 
     @staticmethod
     def cloud_stats(emb: Tensor) -> tuple[Tensor, Tensor]:
-        """Return equivariant `(centroid, rms_pairwise_scale)` for any point cloud `emb`."""
+        """Return exact scale-equivariant `(centroid, rms_pairwise_scale)` for any point cloud."""
         wd = work_float_dtype(emb.dtype)
         mu = emb.to(wd).mean(dim=0)
         diff = emb.to(wd) - mu.unsqueeze(0)
-        v_scale = torch.sqrt((2.0 * (diff * diff).sum(dim=(-2, -1)).mean()).clamp_min(1e-12))
+        var = 2.0 * (diff * diff).sum(dim=(-2, -1)).mean()
+        pos = var > 0.0
+        safe_var = torch.where(pos, var, torch.ones_like(var))
+        v_scale = torch.where(pos, torch.sqrt(safe_var), torch.ones_like(var))
         return mu, v_scale
 
     @staticmethod
@@ -1074,17 +1307,100 @@ class RecursiveMediatorBranch(nn.Module):
         self,
         frame: _RoundFrame,
         opt: RecursiveRunOptions,
-    ) -> tuple[MediatorState, list[MediatorState]]:
+    ) -> tuple[MediatorState, list[MediatorState], list[RecursiveRoundTrace]]:
         base_state = RecursiveMediatorAROLM.init_base_state(frame.x0, frame.z0)
         state = base_state
         round_states: list[MediatorState] = []
+        round_traces: list[RecursiveRoundTrace] = []
         rounds = self.cfg.n_construct_rounds if opt.n_rounds is None else opt.n_rounds
         for r_idx in range(rounds):
-            state = self.constructor.forward(state, source=state if opt.recursive_access else base_state, frame=frame)
+            state, r_trace = self.constructor.forward_with_trace(
+                state, source=state if opt.recursive_access else base_state, frame=frame
+            )
             if opt.swap is not None and opt.swap.round_index == r_idx:
                 state = RecursiveMediatorAROLM.apply_swap(state, opt.swap)
             round_states.append(state)
-        return state, round_states
+            round_traces.append(r_trace)
+        return state, round_states, round_traces
+
+    def _run_witness_hops(
+        self,
+        state: MediatorState,
+        wf: _WitnessFrame,
+        hops: int,
+    ) -> tuple[Tensor, Tensor, list[WitnessHopTrace]]:
+        q_cur = state.referent
+        match_conf = torch.zeros(wf.token_ids.shape, device=wf.token_ids.device, dtype=work_float_dtype(q_cur.dtype))
+        hop_traces: list[WitnessHopTrace] = []
+        prev_alpha: tuple[Tensor, Tensor] | None = None
+        for hop_idx in range(hops):
+            ht = self.witness.forward_hop_traced(
+                q_cur, state, wf, is_followup_hop=hop_idx > 0, prev_alpha=prev_alpha
+            )
+            q_cur = ht.pred_pts
+            match_conf = ht.match_conf if self.cfg.use_evidence_gate else torch.maximum(match_conf, ht.match_conf)
+            prev_alpha = (ht.alpha_fwd, ht.alpha_inv)
+            hop_traces.append(ht)
+        return q_cur, match_conf, hop_traces
+
+    def _build_branch_frames(
+        self,
+        token_ids: Tensor,
+        emb: Tensor,
+        vocab_centroid: Tensor,
+        vocab_scale: Tensor,
+        struct_points: Tensor | None,
+    ) -> tuple[_RoundFrame, _WitnessFrame]:
+        mu_v = vocab_centroid.to(emb.dtype).view(1, self.model_channels, -1)
+        emb_origin = emb.mean(dim=(0, 1))
+        emb_z = emb_origin.view(1, 1, -1) + torch.matmul(self.w_z_in.to(emb.dtype), emb - mu_v)
+        mu_z, scale_z = RecursiveMediatorAROLM.cloud_stats(emb_z)
+        if struct_points is None:
+            z0 = emb_z[token_ids]
+        else:
+            z0 = emb_origin.view(1, 1, 1, -1) + torch.matmul(
+                self.w_z_in.to(emb.dtype), struct_points.to(emb.dtype) - mu_v.unsqueeze(1)
+            )
+        frame = _RoundFrame(x0=emb[token_ids], z0=z0, mu_z=mu_z, scale_z=scale_z)
+        wf = _WitnessFrame(
+            token_ids=token_ids,
+            z0=z0,
+            scale_x=vocab_scale,
+            mu_z=mu_z,
+            scale_z=scale_z,
+            mu_x=vocab_centroid,
+        )
+        return frame, wf
+
+    def forward_branch_with_trace(
+        self,
+        token_ids: Tensor,
+        emb: Tensor,
+        vocab_centroid: Tensor,
+        vocab_scale: Tensor,
+        *,
+        options: RecursiveRunOptions | None = None,
+    ) -> RecursiveBranchTrace:
+        """Run recursive mediator branch and return full observable `RecursiveBranchTrace`.
+
+        When `options.struct_points` `(B, L, model_channels, N)` is supplied (e.g. strictly causal
+        contextual points from the ARO-Pure backbone), structural stream `Z_0` projects from
+        `struct_points` while identity registers `(E, S, R)` still initialize from exact raw
+        `emb[token_ids]`, and `mu_z, scale_z` remain static vocabulary statistics for exact
+        causality and Sim(N)-equivariance.
+        """
+        opt = options if options is not None else RecursiveRunOptions()
+        frame, wf = self._build_branch_frames(token_ids, emb, vocab_centroid, vocab_scale, opt.struct_points)
+        state, round_states, round_traces = self._run_construction(frame, opt)
+        hops = self.cfg.n_witness_hops if opt.n_hops is None else opt.n_hops
+        pred_pts, match_conf, hop_traces = self._run_witness_hops(state, wf, hops)
+        return RecursiveBranchTrace(
+            pred_pts=pred_pts,
+            match_conf=match_conf,
+            round_states=round_states,
+            round_traces=round_traces,
+            hop_traces=hop_traces,
+        )
 
     def forward_branch(
         self,
@@ -1096,18 +1412,5 @@ class RecursiveMediatorBranch(nn.Module):
         options: RecursiveRunOptions | None = None,
     ) -> tuple[Tensor, Tensor, list[MediatorState]]:
         """Run recursive mediator branch and return `(pred_pts, match_conf, round_states)`."""
-        opt = options if options is not None else RecursiveRunOptions()
-        mu_v = vocab_centroid.to(emb.dtype).view(1, self.model_channels, -1)
-        emb_z = emb.mean(dim=(0, 1)).view(1, 1, -1) + torch.matmul(self.w_z_in.to(emb.dtype), emb - mu_v)
-        mu_z, scale_z = RecursiveMediatorAROLM.cloud_stats(emb_z)
-        frame = _RoundFrame(x0=emb[token_ids], z0=emb_z[token_ids], mu_z=mu_z, scale_z=scale_z)
-        state, round_states = self._run_construction(frame, opt)
-
-        wf = _WitnessFrame(token_ids=token_ids, z0=frame.z0, scale_x=vocab_scale, mu_z=mu_z, scale_z=scale_z)
-        q_cur = state.referent
-        match_conf = torch.zeros(token_ids.shape, device=token_ids.device, dtype=work_float_dtype(q_cur.dtype))
-        hops = self.cfg.n_witness_hops if opt.n_hops is None else opt.n_hops
-        for hop_idx in range(hops):
-            q_cur, hop_conf = self.witness.forward_hop_with_conf(q_cur, state, wf, is_followup_hop=hop_idx > 0)
-            match_conf = torch.maximum(match_conf, hop_conf)
-        return q_cur, match_conf, round_states
+        tr = self.forward_branch_with_trace(token_ids, emb, vocab_centroid, vocab_scale, options=options)
+        return tr.pred_pts, tr.match_conf, tr.round_states

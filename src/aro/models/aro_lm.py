@@ -15,7 +15,7 @@ zero-Transformer, zero-transcendental `ARO-Pure` architecture (Lean 4 Parts 1-12
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, final, override
 
 import torch
@@ -43,6 +43,7 @@ from aro.observer import non_coincidence_energy
 from aro.recursive_mediator import (
     RecursiveMediatorBranch,
     RecursiveMediatorConfig,
+    RecursiveRunOptions,
 )
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
@@ -51,7 +52,7 @@ if TYPE_CHECKING:
 
     from aro.geometry import EmergentSpatialFrame
     from aro.layers import AttentionDiagnostics
-    from aro.recursive_mediator import MediatorState, RecursiveRunOptions
+    from aro.recursive_mediator import MediatorState
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +89,9 @@ class AROLMConfig:
     recursive_channels: int = 24
     recursive_struct_heads: int = 4
     recursive_use_addr_pointers: bool = False
+    recursive_learned_boundary: bool = False
+    recursive_evidence_gate: bool = False
+    recursive_use_contextual_struct: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,10 +302,13 @@ class AROLanguageModel(nn.Module):
                     wh_token_ids=(),
                     use_addr_pointers=cfg.recursive_use_addr_pointers,
                     use_displacement_transport=False,
-                    allow_null_hop0=True,
+                    allow_null_hop0=not cfg.recursive_evidence_gate,
+                    use_learned_boundary=cfg.recursive_learned_boundary,
+                    use_evidence_gate=cfg.recursive_evidence_gate,
                 ),
             )
-            self.recursive_blend_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
+            init_blend = 3.0 if cfg.recursive_evidence_gate else 0.35
+            self.recursive_blend_raw = nn.Parameter(torch.tensor(inv_alg_positive(init_blend)))
         else:
             self.recursive_branch = None
             self.recursive_blend_raw = None
@@ -402,12 +409,25 @@ class AROLanguageModel(nn.Module):
         if self.recursive_branch is None or self.recursive_blend_raw is None:
             return pred_stack, None
         x_rec, match_conf, r_states = self.recursive_branch.forward_branch(
-            token_ids, emb, frame.vocab_centroid, frame.vocab_scale, options=options
+            token_ids,
+            emb,
+            frame.vocab_centroid,
+            frame.vocab_scale,
+            options=options,
         )
         b_pos = alg_positive(self.recursive_blend_raw.to(match_conf.dtype))
         blend = safe_div(b_pos, b_pos + 1.0)
         alpha_r = (blend * match_conf).to(pred_stack.dtype).unsqueeze(-1).unsqueeze(-1)
         return (1.0 - alpha_r) * pred_stack + alpha_r * x_rec, r_states
+
+    @staticmethod
+    def _with_struct_points(
+        options: RecursiveRunOptions | None, struct_x: Tensor | None
+    ) -> RecursiveRunOptions | None:
+        if struct_x is None:
+            return options
+        base = RecursiveRunOptions() if options is None else options
+        return replace(base, struct_points=struct_x)
 
     def _forward_points(
         self,
@@ -423,10 +443,20 @@ class AROLanguageModel(nn.Module):
         x0 = emb[token_ids]
         x = x0
         s = self._encode_initial_scalars(x, frame)
-        for layer in self._typed_layers:
+        struct_x: Tensor | None = None
+        target_struct_idx = max(0, len(self._typed_layers) - 2)
+        for idx, layer in enumerate(self._typed_layers):
             x, s = layer.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
+            if self.cfg.recursive_use_contextual_struct and idx == target_struct_idx:
+                struct_x = x
         pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
-        pred_pts, _ = self._apply_recursive_branch(pred_pts, token_ids, emb, frame, options=recursive_options)
+        pred_pts, _ = self._apply_recursive_branch(
+            pred_pts,
+            token_ids,
+            emb,
+            frame,
+            options=self._with_struct_points(recursive_options, struct_x),
+        )
         return pred_pts, emb, frame.vocab_scale
 
     def forward_pure_probs(
@@ -459,16 +489,23 @@ class AROLanguageModel(nn.Module):
         x = x0
         s = self._encode_initial_scalars(x, frame)
 
+        struct_x: Tensor | None = None
         diagnostics: list[AttentionDiagnostics] = []
-        for layer in self._typed_layers:
+        for idx, layer in enumerate(self._typed_layers):
             x, s, diag = layer.forward_with_diagnostics(
                 x, s, ref_scale=frame.vocab_scale, frame_axes=roles
             )
             diagnostics.append(diag)
+            if self.cfg.recursive_use_contextual_struct and idx == max(0, len(self._typed_layers) - 2):
+                struct_x = x
 
         pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
         pred_pts, rec_states = self._apply_recursive_branch(
-            pred_pts, token_ids, emb, frame, options=recursive_options
+            pred_pts,
+            token_ids,
+            emb,
+            frame,
+            options=self._with_struct_points(recursive_options, struct_x),
         )
         d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, frame.vocab_scale)
         probs = self._metric_probs_from_d2(d2_hat)

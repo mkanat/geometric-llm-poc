@@ -56,6 +56,7 @@ class GeometricWitnessConfig:
     attn_log2_power: int = 4
     gate_log2_power: int = 4
     recency_tiebreak: float = 0.04
+    recency_scale: float = 128.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,7 +251,7 @@ class GeometricWitnessLayer(nn.Module):
             tie = (
                 self.cfg.recency_tiebreak
                 * (pos.unsqueeze(1) - pos.unsqueeze(0)).clamp_min(0.0)
-                / float(max(1, seq_len))
+                / max(1.0, self.cfg.recency_scale)
             ).view(1, 1, seq_len, seq_len)
             d2_fwd = torch.add(d2_fwd, tie)
             d2_inv = torch.add(d2_inv, tie)

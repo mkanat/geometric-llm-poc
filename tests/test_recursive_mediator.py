@@ -158,6 +158,14 @@ def test_recursive_mediator_ablation_branches_and_parent_swap() -> None:
     with pytest.raises(ValueError, match="divisible"):
         _ = RecursiveMediatorAROLM(RecursiveMediatorConfig(vocab_size=14, num_channels=10, n_struct_heads=4))
 
+    # Exact tiny-scale homogeneity and explicit zero-scale degenerate handling in cloud_stats
+    tiny = torch.randn((8, 4, 3), dtype=torch.float64) * 1e-9
+    _, s_tiny = RecursiveMediatorAROLM.cloud_stats(tiny)
+    _, s_unit = RecursiveMediatorAROLM.cloud_stats(tiny * 1e9)
+    assert abs(float((s_tiny * 1e9 - s_unit).item())) < 1e-12
+    _, s_zero = RecursiveMediatorAROLM.cloud_stats(torch.ones((8, 4, 3), dtype=torch.float64) * 5.0)
+    assert abs(float(s_zero.item()) - 1.0) < 1e-12
+
 
 def _make_branch_fixture() -> tuple[RecursiveMediatorBranch, torch.Tensor, torch.Tensor]:
     seed_all(19)
@@ -233,7 +241,13 @@ def _forbid_transcendental(*_args: object, **_kwargs: object) -> None:
     raise AssertionError(msg)
 
 
-def _pure_recursive_lm_cfg(vocab_size: int, *, dim: int = 6) -> AROLMConfig:
+def _pure_recursive_lm_cfg(
+    vocab_size: int,
+    *,
+    dim: int = 6,
+    coexist_witness: bool = False,
+    selective: bool = False,
+) -> AROLMConfig:
     return AROLMConfig(
         vocab_size=vocab_size,
         max_seq_len=32,
@@ -248,12 +262,20 @@ def _pure_recursive_lm_cfg(vocab_size: int, *, dim: int = 6) -> AROLMConfig:
         attn_kernel="algebraic",
         gate_mode="algebraic",
         readout_mode="alg_gap",
+        use_witness=coexist_witness,
+        witness_hops=2,
+        witness_heads=2,
+        witness_match_channels=6,
+        witness_window=3,
         use_recursive_mediator=True,
         recursive_rounds=2,
         recursive_hops=2,
         recursive_channels=8,
         recursive_struct_heads=2,
-        recursive_use_addr_pointers=True,
+        recursive_use_addr_pointers=not selective,
+        recursive_learned_boundary=selective,
+        recursive_evidence_gate=selective,
+        recursive_use_contextual_struct=selective,
     )
 
 
@@ -306,7 +328,7 @@ def test_aro_lm_with_recursive_mediator_sim_causality_swap_and_zero_transcendent
 def test_aro_lm_recursive_mediator_checkpoint_roundtrip(tmp_path: Path) -> None:
     """Verify `load_lm_checkpoint` round-trips all `recursive_*` config fields cleanly."""
     seed_all(53)
-    cfg = _pure_recursive_lm_cfg(32, dim=6)
+    cfg = _pure_recursive_lm_cfg(32, dim=6, coexist_witness=True, selective=True)
     model = AROLanguageModel(cfg)
     _ = model.eval()
     ids = torch.tensor([[2, 5, 9, 1, 14, 7]], dtype=torch.long)
@@ -316,6 +338,53 @@ def test_aro_lm_recursive_mediator_checkpoint_roundtrip(tmp_path: Path) -> None:
     loaded, kind = load_lm_checkpoint(ckpt)
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
+    assert loaded.cfg.use_witness
     assert loaded.cfg.use_recursive_mediator
+    assert loaded.cfg.recursive_learned_boundary
+    assert loaded.cfg.recursive_evidence_gate
+    assert loaded.cfg.recursive_use_contextual_struct
     assert loaded.recursive_branch is not None
     assert float((loaded.forward_pure_probs(ids) - model.forward_pure_probs(ids)).abs().max().item()) < 1e-6
+
+
+def test_coexisting_flat_and_selective_recursive_sim_causality_and_trace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Codex Changes A-E: coexisting Flat + contextual/boundary/evidence Recursive Sim(N) & causality."""
+    seed_all(61)
+    dim = 5
+    cfg = _pure_recursive_lm_cfg(28, dim=dim, coexist_witness=True, selective=True)
+    model = AROLanguageModel(cfg).double()
+    _ = model.eval()
+    assert model.recursive_branch is not None
+    ids = torch.tensor([[3, 6, 11, 2, 9, 14]], dtype=torch.long)
+
+    for op_name in ("exp", "log", "log1p", "sigmoid", "tanh", "sin", "cos"):
+        monkeypatch.setattr(torch, op_name, _forbid_transcendental)
+    for fn_name in ("softmax", "log_softmax"):
+        monkeypatch.setattr(fn, fn_name, _forbid_transcendental)
+
+    with torch.no_grad():
+        probs = model.forward_pure_probs(ids)
+        ws = model.forward_with_workspace(ids, include_log_probs=False)
+        assert float((ws.probs - probs).abs().max().item()) < 1e-13
+
+        rot = random_orthogonal(dim, include_reflection=True, dtype=torch.float64)
+        shift = torch.randn((1, 1, dim), dtype=torch.float64) * 20.0
+        emb_t = (model.token_emb * 11.0) @ rot.T + shift
+        assert float((model.forward_pure_probs(ids, emb_override=emb_t) - probs).abs().max().item()) < 1e-11
+
+        # Exact suffix-append causality
+        ids_ext = torch.cat([ids, torch.tensor([[4, 10, 17, 21]], dtype=torch.long)], dim=1)
+        assert float((model.forward_pure_probs(ids_ext)[:, : ids.shape[1]] - probs).abs().max().item()) < 1e-13
+
+        # Observable trace for boundary supervision, dispersion, and renaming consistency
+        tr = model.recursive_branch.forward_branch_with_trace(
+            ids, model.token_emb, *RecursiveMediatorAROLM.cloud_stats(model.token_emb)
+        )
+        assert len(tr.round_traces) == 2
+        assert len(tr.hop_traces) == 2
+        assert tr.hop_traces[0].boundary_probs is not None
+        assert torch.allclose(tr.hop_traces[0].boundary_probs.sum(dim=-1), torch.ones((1, 6), dtype=torch.float64), atol=1e-12)
+        assert float(tr.hop_traces[0].dispersion.min().item()) >= -1e-15
+        assert float(tr.match_conf[(0, 0)].item()) < 1e-4

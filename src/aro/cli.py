@@ -58,6 +58,9 @@ def load_lm_checkpoint(
                 recursive_channels=int(str(cfg_dict.get("recursive_channels", 24))),
                 recursive_struct_heads=int(str(cfg_dict.get("recursive_struct_heads", 4))),
                 recursive_use_addr_pointers=bool(cfg_dict.get("recursive_use_addr_pointers", False)),
+                recursive_learned_boundary=bool(cfg_dict.get("recursive_learned_boundary", False)),
+                recursive_evidence_gate=bool(cfg_dict.get("recursive_evidence_gate", False)),
+                recursive_use_contextual_struct=bool(cfg_dict.get("recursive_use_contextual_struct", False)),
             )
         )
     else:

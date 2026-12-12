@@ -175,12 +175,15 @@ def test_aro_lm_with_witness_branch_sim_and_causality() -> None:
     probs_t = model.forward_pure_probs(ids, emb_override=emb_t)
     assert float((probs_t - probs).abs().max().item()) < 1e-11
 
-    # Strict causality
+    # Strict causality (both future mutation AND arbitrary suffix appending)
     ids_fut = ids.clone()
     ids_fut[(0, 4)] = 22
     ids_fut[(0, 5)] = 23
     probs_fut = model.forward_pure_probs(ids_fut)
     assert float((probs_fut[:, :4] - probs[:, :4]).abs().max().item()) < 1e-14
+    ids_ext = torch.cat([ids, torch.tensor([[3, 8, 11, 15, 20]], dtype=torch.long)], dim=1)
+    probs_ext = model.forward_pure_probs(ids_ext)
+    assert float((probs_ext[:, : ids.shape[1]] - probs).abs().max().item()) < 1e-14
 
 
 def test_aro_lm_witness_checkpoint_roundtrip(tmp_path: Path) -> None:

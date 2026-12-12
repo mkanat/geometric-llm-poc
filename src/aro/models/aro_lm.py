@@ -40,6 +40,10 @@ from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_relational import geometric_scalar_features
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
 from aro.observer import non_coincidence_energy
+from aro.recursive_mediator import (
+    RecursiveMediatorBranch,
+    RecursiveMediatorConfig,
+)
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
 if TYPE_CHECKING:
@@ -47,6 +51,7 @@ if TYPE_CHECKING:
 
     from aro.geometry import EmergentSpatialFrame
     from aro.layers import AttentionDiagnostics
+    from aro.recursive_mediator import MediatorState, RecursiveRunOptions
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +82,12 @@ class AROLMConfig:
     witness_heads: int = 2
     witness_match_channels: int = 16
     witness_window: int = 4
+    use_recursive_mediator: bool = False
+    recursive_rounds: int = 3
+    recursive_hops: int = 2
+    recursive_channels: int = 24
+    recursive_struct_heads: int = 4
+    recursive_use_addr_pointers: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +100,7 @@ class LMWorkspaceOutput:
     vocab_scale: Tensor
     non_coincidence: Tensor
     layer_diagnostics: list[AttentionDiagnostics]
+    recursive_states: list[MediatorState] | None = None
 
 
 @final
@@ -203,6 +215,8 @@ class AROLanguageModel(nn.Module):
     readout: _SpatialFrameReadout
     witness_layer: GeometricWitnessLayer | None
     witness_blend_raw: nn.Parameter | None
+    recursive_branch: RecursiveMediatorBranch | None
+    recursive_blend_raw: nn.Parameter | None
     log_gamma: nn.Parameter
 
     def __init__(self, cfg: AROLMConfig) -> None:
@@ -265,6 +279,32 @@ class AROLanguageModel(nn.Module):
         else:
             self.witness_layer = None
             self.witness_blend_raw = None
+        if cfg.use_recursive_mediator:
+            self.recursive_branch = RecursiveMediatorBranch(
+                cfg.num_channels,
+                RecursiveMediatorConfig(
+                    vocab_size=cfg.vocab_size,
+                    num_channels=cfg.recursive_channels,
+                    spatial_dim=cfg.spatial_dim,
+                    n_construct_rounds=cfg.recursive_rounds,
+                    n_witness_hops=cfg.recursive_hops,
+                    n_struct_heads=cfg.recursive_struct_heads,
+                    match_channels=min(16, cfg.recursive_channels),
+                    gate_channels=min(8, cfg.recursive_channels),
+                    sphere_vocab=False,
+                    freeze_identity_emb=False,
+                    anon_token_ids=(),
+                    struct_groups=(),
+                    wh_token_ids=(),
+                    use_addr_pointers=cfg.recursive_use_addr_pointers,
+                    use_displacement_transport=False,
+                    allow_null_hop0=True,
+                ),
+            )
+            self.recursive_blend_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
+        else:
+            self.recursive_branch = None
+            self.recursive_blend_raw = None
         init_gamma = inv_alg_positive(16.0) if cfg.readout_mode == "alg_gap" else 2.8
         self.log_gamma = nn.Parameter(torch.tensor(init_gamma))
 
@@ -349,11 +389,32 @@ class AROLanguageModel(nn.Module):
         alpha_w = (blend * match_conf).to(pred_stack.dtype).unsqueeze(-1).unsqueeze(-1)
         return (1.0 - alpha_w) * pred_stack + alpha_w * x_wit
 
+    def _apply_recursive_branch(
+        self,
+        pred_stack: Tensor,
+        token_ids: Tensor,
+        emb: Tensor,
+        frame: EmergentSpatialFrame,
+        *,
+        options: RecursiveRunOptions | None = None,
+    ) -> tuple[Tensor, list[MediatorState] | None]:
+        """Blend optional parallel recursive-mediator endpoint into `pred_stack` (Sim(N)-equiv)."""
+        if self.recursive_branch is None or self.recursive_blend_raw is None:
+            return pred_stack, None
+        x_rec, match_conf, r_states = self.recursive_branch.forward_branch(
+            token_ids, emb, frame.vocab_centroid, frame.vocab_scale, options=options
+        )
+        b_pos = alg_positive(self.recursive_blend_raw.to(match_conf.dtype))
+        blend = safe_div(b_pos, b_pos + 1.0)
+        alpha_r = (blend * match_conf).to(pred_stack.dtype).unsqueeze(-1).unsqueeze(-1)
+        return (1.0 - alpha_r) * pred_stack + alpha_r * x_rec, r_states
+
     def _forward_points(
         self,
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
+        recursive_options: RecursiveRunOptions | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Run the causal ARO stack and return `(pred_pts, emb, vocab_scale)` with zero `log`/`exp`."""
         emb = self.token_emb if emb_override is None else emb_override
@@ -365,6 +426,7 @@ class AROLanguageModel(nn.Module):
         for layer in self._typed_layers:
             x, s = layer.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
         pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
+        pred_pts, _ = self._apply_recursive_branch(pred_pts, token_ids, emb, frame, options=recursive_options)
         return pred_pts, emb, frame.vocab_scale
 
     def forward_pure_probs(
@@ -372,9 +434,12 @@ class AROLanguageModel(nn.Module):
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
+        recursive_options: RecursiveRunOptions | None = None,
     ) -> Tensor:
         """Canonical pure-geometry forward returning normalized probabilities (zero `log`/`exp`)."""
-        pred_pts, emb, v_scale = self._forward_points(token_ids, emb_override=emb_override)
+        pred_pts, emb, v_scale = self._forward_points(
+            token_ids, emb_override=emb_override, recursive_options=recursive_options
+        )
         d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
         return self._metric_probs_from_d2(d2_hat)
 
@@ -384,6 +449,7 @@ class AROLanguageModel(nn.Module):
         *,
         emb_override: Tensor | None = None,
         include_log_probs: bool = True,
+        recursive_options: RecursiveRunOptions | None = None,
     ) -> LMWorkspaceOutput:
         """Run full causal ARO-LM forward pass returning workspace diagnostics and probabilities."""
         emb = self.token_emb if emb_override is None else emb_override
@@ -401,6 +467,9 @@ class AROLanguageModel(nn.Module):
             diagnostics.append(diag)
 
         pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
+        pred_pts, rec_states = self._apply_recursive_branch(
+            pred_pts, token_ids, emb, frame, options=recursive_options
+        )
         d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, frame.vocab_scale)
         probs = self._metric_probs_from_d2(d2_hat)
         logits = self._metric_readout_from_d2(d2_hat) if include_log_probs else -d2_hat
@@ -412,6 +481,7 @@ class AROLanguageModel(nn.Module):
             vocab_scale=frame.vocab_scale,
             non_coincidence=nc_energy,
             layer_diagnostics=diagnostics,
+            recursive_states=rec_states,
         )
 
     @override
@@ -420,9 +490,12 @@ class AROLanguageModel(nn.Module):
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
+        recursive_options: RecursiveRunOptions | None = None,
     ) -> Tensor:
         """Compute next-token logits or evaluation/NLL log-probs `(B, L, V)`."""
-        pred_pts, emb, v_scale = self._forward_points(token_ids, emb_override=emb_override)
+        pred_pts, emb, v_scale = self._forward_points(
+            token_ids, emb_override=emb_override, recursive_options=recursive_options
+        )
         d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
         return self._metric_readout_from_d2(d2_hat)
 

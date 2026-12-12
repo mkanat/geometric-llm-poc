@@ -52,6 +52,12 @@ def load_lm_checkpoint(
                 witness_heads=int(str(cfg_dict.get("witness_heads", 2))),
                 witness_match_channels=int(str(cfg_dict.get("witness_match_channels", 16))),
                 witness_window=int(str(cfg_dict.get("witness_window", 4))),
+                use_recursive_mediator=bool(cfg_dict.get("use_recursive_mediator", False)),
+                recursive_rounds=int(str(cfg_dict.get("recursive_rounds", 3))),
+                recursive_hops=int(str(cfg_dict.get("recursive_hops", 2))),
+                recursive_channels=int(str(cfg_dict.get("recursive_channels", 24))),
+                recursive_struct_heads=int(str(cfg_dict.get("recursive_struct_heads", 4))),
+                recursive_use_addr_pointers=bool(cfg_dict.get("recursive_use_addr_pointers", False)),
             )
         )
     else:

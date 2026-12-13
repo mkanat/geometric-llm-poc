@@ -26,7 +26,7 @@ from aro.nn_utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from torch import Tensor
@@ -106,6 +106,55 @@ def sample_lm_batch(
     offsets = torch.arange(seq_len + 1, dtype=torch.long).unsqueeze(0)
     windows = data[starts.unsqueeze(1) + offsets].to(torch.long)
     return windows[:, :-1], windows[:, 1:]
+
+
+def next_packed_batch(
+    data: Tensor,
+    cursor: int,
+    batch_size: int,
+    seq_len: int,
+) -> tuple[Tensor, Tensor, int]:
+    """Read deterministic sequential non-overlapping `(batch_size, seq_len)` windows from `data`."""
+    total = data.shape[0]
+    needed = batch_size * seq_len + 1
+    if total < needed:
+        raise ValueError(f"Packed dataset has {total} tokens, need at least {needed}")
+    step_span = batch_size * seq_len
+    start = cursor % (total - 1)
+    if start + needed <= total:
+        flat = data[start : start + needed].to(torch.long)
+    else:
+        first = data[start : total - 1].to(torch.long)
+        rem = needed - first.shape[0]
+        flat = torch.cat([first, data[:rem].to(torch.long)], dim=0)
+    xb = flat[:-1].view(batch_size, seq_len)
+    yb = flat[1:].view(batch_size, seq_len)
+    return xb, yb, cursor + step_span
+
+
+@dataclass(frozen=True, slots=True)
+class WsdSchedule:
+    """Warmup-Stable-Decay learning rate schedule parameters."""
+
+    peak_lr: float
+    min_lr: float
+    warmup_steps: int
+    cooldown_start_step: int | None = None
+    cooldown_steps: int = 0
+
+
+def wsd_lr(step: int, sched: WsdSchedule) -> float:
+    """Compute Warmup-Stable-Decay learning rate (linear warmup, constant stable, linear cooldown)."""
+    if step < sched.warmup_steps:
+        return sched.peak_lr * float(step + 1) / float(max(1, sched.warmup_steps))
+    if (
+        sched.cooldown_start_step is None
+        or step < sched.cooldown_start_step
+        or sched.cooldown_steps <= 0
+    ):
+        return sched.peak_lr
+    progress = min(1.0, float(step - sched.cooldown_start_step + 1) / float(sched.cooldown_steps))
+    return sched.peak_lr + (sched.min_lr - sched.peak_lr) * progress
 
 
 def cosine_lr(step: int, cfg: LMTrainConfig) -> float:
@@ -219,27 +268,38 @@ def _save_checkpoint(
 
 @final
 class CudaGraphStepRunner:
-    """Fixed-shape CUDA Graph capture/replay wrapper for exact forward+loss+backward.
+    """Fixed-shape CUDA Graph capture/replay wrapper supporting single-step and grad accumulation.
 
     Eliminates per-step CPU kernel-launch overhead with bitwise-zero numerical difference
-    while keeping gradient clipping, cosine LR updates, and AdamW outside the graph.
+    while keeping gradient clipping, LR updates, and AdamW outside the captured graph(s).
+    For `grad_accum_steps > 1`, captures separate first-microbatch (`zero_grad` + scaled backward)
+    and accumulation (scaled backward without `zero_grad`) graphs so accumulated gradients are
+    never overwritten.
     """
 
     _static_xb: Tensor
     _static_yb: Tensor
-    _static_loss: Tensor
-    _graph: torch.cuda.CUDAGraph
+    _static_first_loss: Tensor
+    _static_accum_loss: Tensor | None
+    _first_graph: torch.cuda.CUDAGraph
+    _accum_graph: torch.cuda.CUDAGraph | None
+    _grad_accum_steps: int
 
     def __init__(
         self,
         loss_fn: Callable[[Tensor, Tensor], Tensor],
         opt: torch.optim.Optimizer,
-        sample_xb: Tensor,
-        sample_yb: Tensor,
+        sample_batch: tuple[Tensor, Tensor],
+        *,
+        grad_accum_steps: int = 1,
     ) -> None:
-        """Warm up on a side stream and capture fixed-shape zero_grad + forward + backward."""
-        self._static_xb = sample_xb.clone()
-        self._static_yb = sample_yb.clone()
+        """Warm up on a side stream and capture fixed-shape forward+backward CUDA graph(s)."""
+        if grad_accum_steps <= 0:
+            raise ValueError(f"grad_accum_steps must be positive, got {grad_accum_steps}")
+        self._grad_accum_steps = grad_accum_steps
+        self._static_xb = sample_batch[0].clone()
+        self._static_yb = sample_batch[1].clone()
+        scale = 1.0 / float(grad_accum_steps)
         dev = self._static_xb.device
         side = torch.cuda.Stream(device=dev)
         cur = torch.cuda.current_stream(device=dev)
@@ -247,20 +307,44 @@ class CudaGraphStepRunner:
         with torch.cuda.stream(side):
             for _ in range(3):
                 opt.zero_grad(set_to_none=False)
-                backward_loss(loss_fn(self._static_xb, self._static_yb))
+                backward_loss(loss_fn(self._static_xb, self._static_yb) * scale)
         cur.wait_stream(side)
-        self._graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self._graph):
+        self._first_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self._first_graph):
             opt.zero_grad(set_to_none=False)
-            self._static_loss = loss_fn(self._static_xb, self._static_yb)
-            backward_loss(self._static_loss)
+            self._static_first_loss = loss_fn(self._static_xb, self._static_yb) * scale
+            backward_loss(self._static_first_loss)
+        if grad_accum_steps > 1:
+            self._accum_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._accum_graph):
+                self._static_accum_loss = loss_fn(self._static_xb, self._static_yb) * scale
+                backward_loss(self._static_accum_loss)
+        else:
+            self._accum_graph = None
+            self._static_accum_loss = None
 
     def forward_backward(self, xb: Tensor, yb: Tensor) -> Tensor:
-        """Copy batch into static GPU buffers, replay captured forward+backward, return loss."""
+        """Copy single batch into static GPU buffers, replay captured forward+backward, return loss."""
         _ = self._static_xb.copy_(xb, non_blocking=True)
         _ = self._static_yb.copy_(yb, non_blocking=True)
-        self._graph.replay()
-        return self._static_loss.detach()
+        self._first_graph.replay()
+        return self._static_first_loss.detach()
+
+    def forward_backward_accum(self, microbatches: Sequence[tuple[Tensor, Tensor]]) -> Tensor:
+        """Replay first + accumulation graphs across `grad_accum_steps` microbatches."""
+        if len(microbatches) != self._grad_accum_steps:
+            raise ValueError(
+                f"Expected {self._grad_accum_steps} microbatches, got {len(microbatches)}"
+            )
+        xb0, yb0 = microbatches[0]
+        total_loss = self.forward_backward(xb0, yb0).clone()
+        if self._accum_graph is not None and self._static_accum_loss is not None:
+            for xb_i, yb_i in microbatches[1:]:
+                _ = self._static_xb.copy_(xb_i, non_blocking=True)
+                _ = self._static_yb.copy_(yb_i, non_blocking=True)
+                self._accum_graph.replay()
+                total_loss += self._static_accum_loss.detach()
+        return total_loss
 
 
 def make_lm_loss_fn(
@@ -387,7 +471,7 @@ def _prepare_training_runner(
     graph_runner: CudaGraphStepRunner | None = None
     if cfg.use_cuda_graph and dev.type == "cuda":
         sample_ids = torch.zeros((cfg.batch_size, cfg.seq_len), dtype=torch.long, device=dev)
-        graph_runner = CudaGraphStepRunner(loss_fn, opt, sample_ids, sample_ids)
+        graph_runner = CudaGraphStepRunner(loss_fn, opt, (sample_ids, sample_ids))
     runner = _StepRunner(
         model=model,
         loss_fn=loss_fn,

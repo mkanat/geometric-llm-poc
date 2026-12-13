@@ -14,6 +14,7 @@ from aro.data.babi_eval import (
     load_babi_file,
     load_babi_jsonl,
     parse_babi_text,
+    sample_stratified_babi,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
@@ -74,9 +75,20 @@ def test_parse_and_load_babi_text_and_jsonl(tmp_path: Path) -> None:
     assert exs[0].is_single_token_answer is True
     assert exs[3].is_single_token_answer is False
 
-    # max_examples truncation
+    # max_examples truncation preserves full answer_vocab
     exs_cut = parse_babi_text(_SAMPLE_BABI, "qa1", tok, max_examples=2)
     assert len(exs_cut) == 2
+    assert exs_cut[0].answer_vocab == exs[0].answer_vocab
+
+    # Stratified subsampling preserves full answer_vocab and covers edge cases
+    with pytest.raises(ValueError, match="count must be >= 1"):
+        _ = sample_stratified_babi(exs, count=0)
+    assert sample_stratified_babi(exs, count=10) == exs
+    exs_strat = sample_stratified_babi(exs + exs[2:4], count=5, seed=7)
+    assert len(exs_strat) == 5
+    assert exs_strat[0].answer_vocab == exs[0].answer_vocab
+    exs_strat2 = sample_stratified_babi(exs + exs[2:4] + exs[2:3], count=6, seed=7)
+    assert len(exs_strat2) == 6
 
     # File loader
     txt_file = tmp_path / "qa1_test.txt"
@@ -99,6 +111,7 @@ def test_parse_and_load_babi_text_and_jsonl(tmp_path: Path) -> None:
     assert j_all[1].prompt == "Where is John?"
     j_cut = load_babi_jsonl(jsonl_file, 1, tok, max_examples=2)
     assert len(j_cut) == 2
+    assert j_cut[0].answer_vocab == j_all[0].answer_vocab
 
 
 def test_evaluate_babi_examples_aro_and_gpt() -> None:
@@ -111,6 +124,13 @@ def test_evaluate_babi_examples_aro_and_gpt() -> None:
 
     r_aro = evaluate_babi_examples(aro, tok, exs, checkpoint_label="aro_test")
     assert r_aro.protocol_label == BENCHMARK_PROTOCOL_LABEL
+    # Multi-token-only candidate vocabulary branch
+    mt_exs = parse_babi_text(
+        "1 Sandra travelled to the supercalifragilistic.\n2 Where is Sandra?\tsupercalifragilistic\t1\n",
+        "qa1",
+        tok,
+    )
+    assert evaluate_babi_examples(aro, tok, mt_exs, checkpoint_label="aro_mt").num_examples == 1
     assert r_aro.task_name == "qa1"
     assert r_aro.num_examples == 4
     assert r_aro.num_single_token < 4

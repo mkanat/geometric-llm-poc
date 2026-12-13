@@ -1402,6 +1402,52 @@ class RecursiveMediatorBranch(nn.Module):
             hop_traces=hop_traces,
         )
 
+    def _collect_hop_outputs(
+        self,
+        hop_traces: list[WitnessHopTrace],
+    ) -> list[tuple[Tensor, Tensor]]:
+        outputs: list[tuple[Tensor, Tensor]] = []
+        running_conf: Tensor | None = None
+        for ht in hop_traces:
+            if self.cfg.use_evidence_gate or running_conf is None:
+                running_conf = ht.match_conf
+            else:
+                running_conf = torch.maximum(running_conf, ht.match_conf)
+            outputs.append((ht.pred_pts, running_conf))
+        return outputs
+
+    @torch.no_grad()
+    def sweep_depth_traces(
+        self,
+        token_ids: Tensor,
+        emb: Tensor,
+        frame_stats: tuple[Tensor, Tensor],
+        *,
+        struct_points: Tensor | None = None,
+        sweep_dims: tuple[int, int, int] = (3, 3, 1),
+    ) -> tuple[dict[str, tuple[Tensor, Tensor]], list[WitnessHopTrace]]:
+        """Re-use one construction & hop sweep to score `(T, H, rec)` grid identically to full runs."""
+        max_rounds, max_hops, round_sweep_hops = sweep_dims
+        frame, wf = self._build_branch_frames(
+            token_ids, emb, frame_stats[0], frame_stats[1], struct_points
+        )
+        _, round_states, _ = self._run_construction(
+            frame, RecursiveRunOptions(n_rounds=max_rounds, recursive_access=True)
+        )
+        results: dict[str, tuple[Tensor, Tensor]] = {}
+        _, _, max_hop_traces = self._run_witness_hops(round_states[max_rounds - 1], wf, max_hops)
+        for h_idx, pair in enumerate(self._collect_hop_outputs(max_hop_traces), start=1):
+            results[f"T{max_rounds}_H{h_idx}_recTrue"] = pair
+        for t_val in range(1, max_rounds):
+            p_t, conf_t, _ = self._run_witness_hops(round_states[t_val - 1], wf, round_sweep_hops)
+            results[f"T{t_val}_H{round_sweep_hops}_recTrue"] = (p_t, conf_t)
+        state_no_rec, _, _ = self._run_construction(
+            frame, RecursiveRunOptions(n_rounds=max_rounds, recursive_access=False)
+        )
+        p_nr, conf_nr, _ = self._run_witness_hops(state_no_rec, wf, round_sweep_hops)
+        results[f"T{max_rounds}_H{round_sweep_hops}_recFalse"] = (p_nr, conf_nr)
+        return results, max_hop_traces
+
     def forward_branch(
         self,
         token_ids: Tensor,

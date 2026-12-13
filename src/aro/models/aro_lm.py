@@ -108,6 +108,7 @@ class LMWorkspaceOutput:
     non_coincidence: Tensor
     layer_diagnostics: list[AttentionDiagnostics]
     recursive_states: list[MediatorState] | None = None
+    layer_rel_displacements: tuple[float, ...] = ()
 
 
 @final
@@ -361,6 +362,13 @@ class AROLanguageModel(nn.Module):
         dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
         return safe_div(dist_sq, (v_scale * v_scale).to(work_dtype))
 
+    def points_to_log_probs(self, pred_pts: Tensor, v_scale: Tensor) -> Tensor:
+        """Convert predicted points `(B, L, C, N)` to normalized next-token log-probs `(B, L, V)`."""
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, self.token_emb, v_scale)
+        return to_lm_log_probs(
+            self._metric_readout_from_d2(d2_hat), already_log_probs=self.outputs_log_probs
+        )
+
     def _metric_readout_from_d2(self, d2_hat: Tensor) -> Tensor:
         """Compute legacy negative-d2 logits or read-only/NLL algebraic log-probs from `d2_hat`."""
         if self.cfg.readout_mode == "alg_gap":
@@ -407,6 +415,21 @@ class AROLanguageModel(nn.Module):
         alpha_w = (blend * match_conf).to(pred_stack.dtype).unsqueeze(-1).unsqueeze(-1)
         return (1.0 - alpha_w) * pred_stack + alpha_w * x_wit
 
+    def blend_recursive_output(
+        self,
+        pred_flat: Tensor,
+        rec_pts: Tensor,
+        match_conf: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Blend recursive endpoint into `pred_flat` using the learned algebraic write gate."""
+        if self.recursive_blend_raw is None:
+            raise ValueError("Model does not have a RecursiveMediatorBranch attached")
+        b_pos = alg_positive(self.recursive_blend_raw.to(match_conf.dtype))
+        blend = safe_div(b_pos, b_pos + 1.0)
+        eff_alpha = (blend * match_conf).to(pred_flat.dtype)
+        a4 = eff_alpha.unsqueeze(-1).unsqueeze(-1)
+        return (1.0 - a4) * pred_flat + a4 * rec_pts, eff_alpha
+
     def _apply_recursive_branch(
         self,
         pred_stack: Tensor,
@@ -426,10 +449,8 @@ class AROLanguageModel(nn.Module):
             frame.vocab_scale,
             options=options,
         )
-        b_pos = alg_positive(self.recursive_blend_raw.to(match_conf.dtype))
-        blend = safe_div(b_pos, b_pos + 1.0)
-        alpha_r = (blend * match_conf).to(pred_stack.dtype).unsqueeze(-1).unsqueeze(-1)
-        return (1.0 - alpha_r) * pred_stack + alpha_r * x_rec, r_states
+        blended, _ = self.blend_recursive_output(pred_stack, x_rec, match_conf)
+        return blended, r_states
 
     @staticmethod
     def _with_struct_points(
@@ -446,6 +467,16 @@ class AROLanguageModel(nn.Module):
             cast("Callable[..., tuple[Tensor, Tensor | None]]", torch.compile(layer.forward))
             for layer in self._typed_layers
         ]
+
+    def run_flat_pathway(
+        self,
+        token_ids: Tensor,
+        *,
+        emb_override: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor | None, EmergentSpatialFrame]:
+        """Run the causal flat backbone + witness pathway and return `(pred_flat, struct_x, frame)`."""
+        emb = self.token_emb if emb_override is None else emb_override
+        return self._run_flat_pathway(token_ids, emb)
 
     def _run_flat_pathway(
         self,
@@ -508,11 +539,8 @@ class AROLanguageModel(nn.Module):
         tr = self.recursive_branch.forward_branch_with_trace(
             token_ids, emb, frame.vocab_centroid, frame.vocab_scale, options=eff_opt
         )
-        b_pos = alg_positive(self.recursive_blend_raw.to(tr.match_conf.dtype))
-        blend = safe_div(b_pos, b_pos + 1.0)
-        eff_alpha = (blend * tr.match_conf).to(pred_flat.dtype)
-        a4 = eff_alpha.unsqueeze(-1).unsqueeze(-1)
-        return tr, pred_flat, (1.0 - a4) * pred_flat + a4 * tr.pred_pts, eff_alpha, frame.vocab_scale, struct_x
+        blended, eff_alpha = self.blend_recursive_output(pred_flat, tr.pred_pts, tr.match_conf)
+        return tr, pred_flat, blended, eff_alpha, frame.vocab_scale, struct_x
 
     def forward_pure_probs(
         self,
@@ -527,6 +555,32 @@ class AROLanguageModel(nn.Module):
         )
         d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
         return self._metric_probs_from_d2(d2_hat)
+
+    def _run_layers_with_diagnostics(
+        self,
+        x0: Tensor,
+        s0: Tensor | None,
+        frame: EmergentSpatialFrame,
+        roles: Tensor | None,
+    ) -> tuple[Tensor, Tensor | None, Tensor | None, list[AttentionDiagnostics], tuple[float, ...]]:
+        x, s = x0, s0
+        struct_x: Tensor | None = None
+        diagnostics: list[AttentionDiagnostics] = []
+        displacements: list[float] = []
+        v_scale_f = max(1e-12, float(frame.vocab_scale.detach().item()))
+        for idx, layer in enumerate(self._typed_layers):
+            x_prev = x
+            x, s, diag = layer.forward_with_diagnostics(
+                x, s, ref_scale=frame.vocab_scale, frame_axes=roles
+            )
+            diff = (x.detach() - x_prev.detach()).to(torch.float64)
+            displacements.append(
+                math.sqrt(float((diff * diff).sum(dim=(-2, -1)).mean().item())) / v_scale_f
+            )
+            diagnostics.append(diag)
+            if self.cfg.recursive_use_contextual_struct and idx == max(0, len(self._typed_layers) - 2):
+                struct_x = x
+        return x, s, struct_x, diagnostics, tuple(displacements)
 
     def forward_with_workspace(
         self,
@@ -543,19 +597,9 @@ class AROLanguageModel(nn.Module):
         )
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
         x0 = emb[token_ids]
-        x = x0
-        s = self._encode_initial_scalars(x, frame)
-
-        struct_x: Tensor | None = None
-        diagnostics: list[AttentionDiagnostics] = []
-        for idx, layer in enumerate(self._typed_layers):
-            x, s, diag = layer.forward_with_diagnostics(
-                x, s, ref_scale=frame.vocab_scale, frame_axes=roles
-            )
-            diagnostics.append(diag)
-            if self.cfg.recursive_use_contextual_struct and idx == max(0, len(self._typed_layers) - 2):
-                struct_x = x
-
+        x, s, struct_x, diagnostics, displacements = self._run_layers_with_diagnostics(
+            x0, self._encode_initial_scalars(x0, frame), frame, roles
+        )
         pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
         pred_pts, rec_states = self._apply_recursive_branch(
             pred_pts,
@@ -565,17 +609,15 @@ class AROLanguageModel(nn.Module):
             options=self._with_struct_points(recursive_options, struct_x),
         )
         d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, frame.vocab_scale)
-        probs = self._metric_probs_from_d2(d2_hat)
-        logits = self._metric_readout_from_d2(d2_hat) if include_log_probs else -d2_hat
-        nc_energy = non_coincidence_energy(pred_pts.detach(), margin=0.2)
         return LMWorkspaceOutput(
-            logits=logits,
-            probs=probs,
+            logits=self._metric_readout_from_d2(d2_hat) if include_log_probs else -d2_hat,
+            probs=self._metric_probs_from_d2(d2_hat),
             predicted_points=pred_pts,
             vocab_scale=frame.vocab_scale,
-            non_coincidence=nc_energy,
+            non_coincidence=non_coincidence_energy(pred_pts.detach(), margin=0.2),
             layer_diagnostics=diagnostics,
             recursive_states=rec_states,
+            layer_rel_displacements=displacements,
         )
 
     def forward_loss(self, token_ids: Tensor, targets: Tensor) -> Tensor:

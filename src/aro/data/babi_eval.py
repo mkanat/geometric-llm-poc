@@ -14,6 +14,7 @@ Implements Codex Section 2 protocol cleanly:
 from __future__ import annotations
 
 import json
+import random
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -96,9 +97,9 @@ def parse_babi_text(raw_text: str, task_name: str, tokenizer: Tokenizer, *, max_
         else:
             story_facts.append(body)
 
+    answer_vocab = tuple(sorted({item[4] for item in raw_items}))
     if max_examples > 0:
         raw_items = raw_items[:max_examples]
-    answer_vocab = tuple(sorted({item[4] for item in raw_items}))
     examples: list[BabiExample] = []
     for s_idx, q_i, facts_str, question, answer in raw_items:
         prompt = f"{facts_str} {question}" if facts_str else question
@@ -142,9 +143,9 @@ def load_babi_jsonl(
             continue
         facts = " ".join(str(rec["passage"]).split())
         rows.append((facts, str(rec["question"]).strip(), str(rec["answer"]).strip()))
-        if max_examples > 0 and len(rows) >= max_examples:
-            break
     vocab = tuple(sorted({r[2] for r in rows}))
+    if max_examples > 0:
+        rows = rows[:max_examples]
     task_name = f"qa{task_id}"
     return tuple(
         BabiExample(
@@ -160,6 +161,51 @@ def load_babi_jsonl(
         )
         for idx, (facts, question, answer) in enumerate(rows)
     )
+
+
+def sample_stratified_babi(
+    examples: tuple[BabiExample, ...],
+    count: int = 24,
+    *,
+    seed: int = 42,
+) -> tuple[BabiExample, ...]:
+    """Deterministically draw `count` answer-stratified examples while preserving full `answer_vocab`."""
+    if count <= 0:
+        raise ValueError("count must be >= 1")
+    if len(examples) <= count:
+        return examples
+    rng = random.Random(seed)  # noqa: S311
+    buckets: dict[str, list[BabiExample]] = {}
+    for ex in examples:
+        buckets.setdefault(ex.answer, []).append(ex)
+    ordered_keys = sorted(buckets)
+    for key in ordered_keys:
+        rng.shuffle(buckets[key])
+    picked: list[BabiExample] = []
+    idx = 0
+    while len(picked) < count:
+        for key in ordered_keys:
+            bucket = buckets[key]
+            if idx < len(bucket):
+                picked.append(bucket[idx])
+                if len(picked) == count:
+                    break
+        idx += 1
+    return tuple(picked)
+
+
+@torch.no_grad()
+def _score_prompt_last_log_probs(
+    model: AROLanguageModel | StandardGPTBaseline,
+    prompt_ids: list[int],
+    options: RecursiveRunOptions | None,
+) -> torch.Tensor:
+    full = torch.tensor([prompt_ids], dtype=torch.long, device=module_device(model))
+    if isinstance(model, AROLanguageModel):
+        out = model.forward(full, recursive_options=options)
+        return to_lm_log_probs(out[:, -1:], already_log_probs=model.outputs_log_probs)[(0, 0)]
+    raw_logits = model.forward(full)[:, -1, :]
+    return torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)[0]
 
 
 @torch.no_grad()
@@ -205,10 +251,19 @@ def _rank_candidates(
     options: RecursiveRunOptions | None,
 ) -> str:
     p_ids = [int(i) for i in tokenizer.encode(text).ids]
+    single_lps = (
+        _score_prompt_last_log_probs(model, p_ids, options)
+        if any(len(c_ids) == 1 for c_ids in cand_id_map.values())
+        else None
+    )
     best_cand = ""
     best_score = -1e30
     for cand, c_ids in cand_id_map.items():
-        sc = _score_candidate_continuation(model, p_ids, c_ids, options)
+        sc = (
+            float(single_lps[c_ids[0]].item())
+            if single_lps is not None and len(c_ids) == 1
+            else _score_candidate_continuation(model, p_ids, c_ids, options)
+        )
         if sc > best_score:
             best_score = sc
             best_cand = cand

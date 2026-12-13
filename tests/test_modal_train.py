@@ -490,7 +490,7 @@ def test_cuda_graph_step_runner_and_train_branches(
     opt = torch.optim.AdamW(mod.parameters(), lr=1e-3)
     xb = torch.randint(0, 32, (2, 6))
     yb = torch.randint(0, 32, (2, 6))
-    runner = CudaGraphStepRunner(mod.forward_loss, opt, xb, yb)
+    runner = CudaGraphStepRunner(mod.forward_loss, opt, (xb, yb))
     out_loss = runner.forward_backward(xb, yb)
     assert out_loss.ndim == 0
     assert len(replays) == 1

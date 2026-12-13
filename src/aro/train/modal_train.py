@@ -892,7 +892,11 @@ def run_modal_scaling_segment(
 ) -> dict[str, object]:
     """Execute one resumable WSD scaling segment on Modal and commit checkpoints to `aro-runs`."""
     spec = ScalingJobSpec.from_payload(spec_payload)
-    if commit_volume and spec.resume_from is not None:
+    if (
+        commit_volume
+        and spec.resume_from is not None
+        and not (Path(output_root) / spec.resume_from).exists()
+    ):
         _ = gc.collect()
         _runs_vol.reload()
     result = run_scaling_segment(

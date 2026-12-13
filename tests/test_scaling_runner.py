@@ -265,6 +265,14 @@ def test_resumable_wsd_segments_and_cooldown(tmp_path: Path) -> None:
     )
     assert res_s2.completed is True
     assert res_s2.final_dev_nll == pytest.approx(res_full.final_dev_nll, abs=1e-12)
+    # 4x1 vs 2x2 strided microbatch invariance (identical training batches AND identical Tier A dev tokens)
+    res_4x1 = run_scaling_segment(
+        replace(base_spec, run_name="aro_4x1", microbatch_size=4, grad_accum_steps=1),
+        data_root=data_root,
+        output_root=out_root,
+        device="cpu",
+    )
+    assert res_4x1.final_dev_nll == pytest.approx(res_full.final_dev_nll, abs=1e-11)
 
     cd_spec = replace(
         seg1_spec,

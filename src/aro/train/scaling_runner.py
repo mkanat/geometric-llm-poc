@@ -648,7 +648,8 @@ def _evaluate_dev_tier_a(
     _ = model.eval()
     total_nll = 0.0
     cursor = 0
-    for _ in range(spec.eval_batches):
+    total_chunks = spec.eval_batches * spec.grad_accum_steps
+    for _ in range(total_chunks):
         xb, yb, cursor = next_packed_batch(dev_data, cursor, spec.microbatch_size, spec.seq_len)
         xb_d, yb_d = xb.to(dev), yb.to(dev)
         if isinstance(model, AROLanguageModel):
@@ -660,7 +661,7 @@ def _evaluate_dev_tier_a(
             )
         total_nll += float(loss.item())
     _ = model.train(mode=True)
-    return total_nll / float(spec.eval_batches)
+    return total_nll / float(total_chunks)
 
 
 def _eager_accum_step(

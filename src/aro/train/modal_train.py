@@ -890,6 +890,8 @@ def run_modal_scaling_segment(
     commit_volume: bool = True,
 ) -> dict[str, object]:
     """Execute one resumable WSD scaling segment on Modal and commit checkpoints to `aro-runs`."""
+    if commit_volume:
+        _runs_vol.reload()
     spec = ScalingJobSpec.from_payload(spec_payload)
     result = run_scaling_segment(
         spec, data_root=Path(data_root), output_root=Path(output_root), device=device

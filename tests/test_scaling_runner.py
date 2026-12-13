@@ -323,6 +323,8 @@ def test_modal_gpt_scaling_and_shape_bench(
         use_cuda_graph=False,
     )
     committed: list[bool] = []
+    reloaded: list[bool] = []
+    monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", lambda: reloaded.append(True))
     monkeypatch.setattr("aro.train.modal_train._runs_vol.commit", lambda: committed.append(True))
     res_gpt = run_modal_scaling_segment.local(
         gpt_spec.to_payload(),
@@ -331,6 +333,7 @@ def test_modal_gpt_scaling_and_shape_bench(
         device="cpu",
         commit_volume=True,
     )
+    assert reloaded == [True]
     assert committed == [True]
     assert res_gpt["completed"] is True
 

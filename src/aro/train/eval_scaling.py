@@ -366,6 +366,23 @@ def _score_long_context_len(
     return inll, (corrupt_sum / n_d) if ctx_len > base_len else inll
 
 
+def _score_rolling_base_nll(
+    model: AROLanguageModel | StandardGPTBaseline,
+    doc: Sequence[int],
+    base_len: int,
+    target_window: int,
+    dev: torch.device,
+) -> float:
+    end = len(doc)
+    start_t = end - target_window
+    xb = torch.tensor(
+        [doc[t - base_len : t] for t in range(start_t, end)], dtype=torch.long, device=dev
+    )
+    yb = torch.tensor([doc[t] for t in range(start_t, end)], dtype=torch.long, device=dev)
+    lps = _forward_log_probs(model, xb)[:, -1, :]
+    return float(-lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).mean().item())
+
+
 @torch.no_grad()
 def evaluate_doc_long_context(
     model: AROLanguageModel | StandardGPTBaseline,
@@ -373,11 +390,15 @@ def evaluate_doc_long_context(
     manifest: PackedCorpusManifest,
     cfg: LongContextConfig | None = None,
 ) -> LongContextReport:
-    """Evaluate identical final `target_window` targets across intact & corrupted long documents."""
+    """Evaluate identical final `target_window` targets against a genuine rolling-base_len baseline."""
     lcfg = LongContextConfig() if cfg is None else cfg
     docs = _load_eligible_long_docs(long_docs_path, max(lcfg.lengths), lcfg.max_docs)
     _ = model.eval()
+    dev = module_device(model)
     base_len = lcfg.lengths[0]
+    base_nll = sum(
+        _score_rolling_base_nll(model, d, base_len, lcfg.target_window, dev) for d in docs
+    ) / float(len(docs))
     scored = [
         (
             ctx_len,
@@ -385,7 +406,6 @@ def evaluate_doc_long_context(
         )
         for ctx_len in lcfg.lengths
     ]
-    base_nll = scored[0][1]
     rows = tuple(
         LongContextLengthResult(
             context_len=ctx_len,

@@ -132,6 +132,61 @@ def next_packed_batch(
     return xb, yb, cursor + step_span
 
 
+def next_strided_packed_batch(
+    data: Tensor,
+    step_idx: int,
+    effective_batch: int,
+    seq_len: int,
+) -> tuple[Tensor, Tensor, int]:
+    """Read `effective_batch` independent strided streams (`i * stride + step_idx * seq_len`)."""
+    total = data.shape[0]
+    stride = ((total - 1) // effective_batch // seq_len) * seq_len
+    if stride < seq_len:
+        min_needed = effective_batch * seq_len + 1
+        raise ValueError(
+            f"Strided dataset has {total} tokens, need at least {min_needed} for "
+            + f"{effective_batch} streams x seq_len={seq_len}"
+        )
+    offset = (step_idx * seq_len) % stride
+    xb_rows: list[Tensor] = []
+    yb_rows: list[Tensor] = []
+    for stream_i in range(effective_batch):
+        pos = stream_i * stride + offset
+        sl = data[pos : pos + seq_len + 1].to(torch.long)
+        xb_rows.append(sl[:-1])
+        yb_rows.append(sl[1:])
+    return (
+        torch.stack(xb_rows, dim=0),
+        torch.stack(yb_rows, dim=0),
+        (step_idx + 1) * effective_batch * seq_len,
+    )
+
+
+def build_step_microbatches(
+    data: Tensor,
+    step_idx: int,
+    cursor: int,
+    batch_shape: tuple[int, int, int],
+    *,
+    reader_mode: Literal["contiguous", "strided"] = "strided",
+) -> tuple[list[tuple[Tensor, Tensor]], int]:
+    """Construct the exact effective batch and split into `grad_accum_steps` microbatches."""
+    microbatch_size, grad_accum_steps, seq_len = batch_shape
+    eff_batch = microbatch_size * grad_accum_steps
+    if reader_mode == "strided":
+        xb_all, yb_all, next_cur = next_strided_packed_batch(data, step_idx, eff_batch, seq_len)
+    else:
+        xb_all, yb_all, next_cur = next_packed_batch(data, cursor, eff_batch, seq_len)
+    microbatches = [
+        (
+            xb_all[i * microbatch_size : (i + 1) * microbatch_size],
+            yb_all[i * microbatch_size : (i + 1) * microbatch_size],
+        )
+        for i in range(grad_accum_steps)
+    ]
+    return microbatches, next_cur
+
+
 @dataclass(frozen=True, slots=True)
 class WsdSchedule:
     """Warmup-Stable-Decay learning rate schedule parameters."""

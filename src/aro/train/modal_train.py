@@ -44,11 +44,11 @@ from aro.train.scaling_runner import (
 from aro.train.train_lm import (
     CudaGraphStepRunner,
     LMTrainConfig,
+    build_step_microbatches,
     cosine_lr,
     load_token_tensor,
     make_lm_loss_fn,
     measure_lm_sim_invariance,
-    next_packed_batch,
     sample_lm_batch,
     train_language_model,
 )
@@ -323,10 +323,14 @@ def sync_device(dev: torch.device) -> None:
 
 
 def sync_peak_vram_mib(dev: torch.device) -> float:
-    """Synchronize CUDA stream and return peak allocated VRAM in MiB (0.0 on CPU)."""
+    """Synchronize CUDA stream and return peak allocated/reserved VRAM in MiB (0.0 on CPU)."""
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
-        return float(torch.cuda.max_memory_allocated(dev)) / (1024.0 * 1024.0)
+        peak_bytes = max(
+            torch.cuda.max_memory_allocated(dev),
+            torch.cuda.max_memory_reserved(dev),
+        )
+        return float(peak_bytes) / (1024.0 * 1024.0)
     return 0.0
 
 
@@ -675,7 +679,9 @@ def _run_eager_parity_ref(
     ref_loss_fn = make_lm_loss_fn(
         ref_mod, ref_mod.forward, use_direct_loss=isinstance(ref_mod, AROLanguageModel)
     )
-    ref_opt = torch.optim.AdamW(ref_mod.parameters(), lr=spec.peak_lr, weight_decay=spec.weight_decay)
+    ref_opt = torch.optim.AdamW(
+        ref_mod.parameters(), lr=spec.peak_lr, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay
+    )
     ref_opt.zero_grad()
     scale = 1.0 / float(spec.grad_accum_steps)
     ref_total = torch.zeros((), device=dev, dtype=dtype)
@@ -702,7 +708,9 @@ def _check_graph_parity(
     g_loss_fn = make_lm_loss_fn(
         g_mod, g_mod.forward, use_direct_loss=isinstance(g_mod, AROLanguageModel)
     )
-    g_opt = torch.optim.AdamW(g_mod.parameters(), lr=spec.peak_lr, weight_decay=spec.weight_decay)
+    g_opt = torch.optim.AdamW(
+        g_mod.parameters(), lr=spec.peak_lr, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay
+    )
     sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
     runner = CudaGraphStepRunner(
         g_loss_fn, g_opt, (sample_ids, sample_ids), grad_accum_steps=spec.grad_accum_steps
@@ -725,7 +733,9 @@ def _make_shape_step_fn(
     dtype = resolve_precision_dtype(spec.precision)
     fwd_fn = _maybe_compile_forward(model, use_compile=spec.use_compile)
     loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
-    opt = torch.optim.AdamW(model.parameters(), lr=spec.peak_lr, weight_decay=spec.weight_decay)
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=spec.peak_lr, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay
+    )
     runner = (
         CudaGraphStepRunner(
             loss_fn,
@@ -741,12 +751,15 @@ def _make_shape_step_fn(
     )
     cursor = 0
 
-    def _step(_idx: int) -> Tensor:
+    def _step(step_idx: int) -> Tensor:
         nonlocal cursor
-        mbs: list[tuple[Tensor, Tensor]] = []
-        for _ in range(spec.grad_accum_steps):
-            xb, yb, cursor = next_packed_batch(train_data, cursor, spec.microbatch_size, spec.seq_len)
-            mbs.append((xb, yb))
+        mbs, cursor = build_step_microbatches(
+            train_data,
+            step_idx,
+            cursor,
+            (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
+            reader_mode=spec.batch_reader_mode,
+        )
         if runner is not None:
             loss_t = runner.forward_backward_accum(mbs)
         else:
@@ -767,11 +780,13 @@ def _make_shape_step_fn(
 def _collect_probe_batches(
     train_data: Tensor, spec: ScalingJobSpec
 ) -> list[tuple[Tensor, Tensor]]:
-    batches: list[tuple[Tensor, Tensor]] = []
-    cur = 0
-    for _ in range(spec.grad_accum_steps):
-        xb, yb, cur = next_packed_batch(train_data, cur, spec.microbatch_size, spec.seq_len)
-        batches.append((xb, yb))
+    batches, _ = build_step_microbatches(
+        train_data,
+        0,
+        0,
+        (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
+        reader_mode=spec.batch_reader_mode,
+    )
     return batches
 
 

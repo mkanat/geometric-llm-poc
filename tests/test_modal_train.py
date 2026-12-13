@@ -133,6 +133,7 @@ def test_modal_job_spec_cost_model_builders_and_cuda_stats(monkeypatch: pytest.M
     monkeypatch.setattr(torch.cuda, "get_device_name", _mock_name)
     monkeypatch.setattr(torch.cuda, "synchronize", _noop_dev)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", _mock_vram)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", _mock_vram)
     assert reset_gpu_peak_memory(torch.device("cuda")) == "Mock H100"
     sync_device(torch.device("cuda"))
     assert sync_peak_vram_mib(torch.device("cuda")) == pytest.approx(512.0)
@@ -436,6 +437,7 @@ def _patch_mock_cuda(monkeypatch: pytest.MonkeyPatch, replays: list[int]) -> Non
     monkeypatch.setattr(torch.cuda, "get_device_name", _gpu_name)
     monkeypatch.setattr(torch.cuda, "synchronize", _noop)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", _gpu_mem)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", _gpu_mem)
 
 
 def _redirect_cuda_allocs_to_cpu(monkeypatch: pytest.MonkeyPatch) -> None:

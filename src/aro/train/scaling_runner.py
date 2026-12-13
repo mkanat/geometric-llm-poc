@@ -40,6 +40,7 @@ from aro.nn_utils import (
 from aro.train.train_lm import (
     CudaGraphStepRunner,
     WsdSchedule,
+    build_step_microbatches,
     load_token_tensor,
     make_lm_loss_fn,
     next_packed_batch,
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
 type ModelKind = Literal["aro", "gpt"]
 type ScalingFamily = Literal["aro_b", "aro_w", "aro_c", "gpt"]
 type ScalingScale = Literal["xs", "s", "m", "l", "xl", "s_body", "m_body"]
+type BatchReaderMode = Literal["contiguous", "strided"]
 
 _ARO_SCALE_TABLE: dict[str, tuple[int, int, int, int]] = {
     # scale -> (num_channels, n_layers, n_heads, recursive_channels)
@@ -93,17 +95,19 @@ class ScalingJobSpec:
     grad_accum_steps: int = 1
     seq_len: int = 128
     peak_lr: float = 3e-3
-    min_lr: float = 3e-4
+    min_lr: float | None = None
     warmup_steps: int = 100
     cooldown_start_step: int | None = None
     cooldown_steps: int = 0
     weight_decay: float = 0.05
+    beta2: float = 0.999
     grad_clip: float = 1.0
     precision: PrecisionMode = "fp32"
     seed: int = 42
-    emb_seed: int = 1042
-    body_seed: int = 2042
-    aux_seed: int = 3042
+    emb_seed: int | None = None
+    body_seed: int | None = None
+    aux_seed: int | None = None
+    batch_reader_mode: BatchReaderMode = "strided"
     freeze_embeddings: bool = False
     resume_from: str | None = None
     milestone_steps: tuple[int, ...] = ()
@@ -112,6 +116,26 @@ class ScalingJobSpec:
     use_cuda_graph: bool = True
     use_compile: bool = False
     gpu: str = "L40S"
+
+    @property
+    def resolved_min_lr(self) -> float:
+        """Resolved cooldown floor LR (`0.1 * peak_lr` when `min_lr` is omitted)."""
+        return 0.1 * self.peak_lr if self.min_lr is None else self.min_lr
+
+    @property
+    def resolved_emb_seed(self) -> int:
+        """Resolved embedding initialization seed (`1000 + seed` by default)."""
+        return 1000 + self.seed if self.emb_seed is None else self.emb_seed
+
+    @property
+    def resolved_body_seed(self) -> int:
+        """Resolved body initialization seed (`2000 + seed` by default)."""
+        return 2000 + self.seed if self.body_seed is None else self.body_seed
+
+    @property
+    def resolved_aux_seed(self) -> int:
+        """Resolved auxiliary/recursive initialization seed (`3000 + seed` by default)."""
+        return 3000 + self.seed if self.aux_seed is None else self.aux_seed
 
     def to_payload(self) -> dict[str, object]:
         """Serialize this spec to a plain JSON-safe dictionary."""
@@ -132,9 +156,18 @@ class ScalingJobSpec:
         prec_raw = str(raw.get("precision", "fp32"))
         if prec_raw not in {"fp64", "fp32"}:
             raise ValueError(f"Unsupported precision {prec_raw!r}; expected 'fp64' or 'fp32'")
+        reader_raw = str(raw.get("batch_reader_mode", "strided"))
+        if reader_raw not in {"contiguous", "strided"}:
+            raise ValueError(
+                f"Unsupported batch_reader_mode {reader_raw!r}; expected 'contiguous' or 'strided'"
+            )
         raw_ms = cast("list[object]", raw.get("milestone_steps", []))
         cd_raw = raw.get("cooldown_start_step")
         resume_raw = raw.get("resume_from")
+        min_lr_raw = raw.get("min_lr")
+        emb_s_raw = raw.get("emb_seed")
+        body_s_raw = raw.get("body_seed")
+        aux_s_raw = raw.get("aux_seed")
         return ScalingJobSpec(
             run_name=str(raw["run_name"]),
             model_kind="aro" if kind_raw == "aro" else "gpt",
@@ -146,17 +179,19 @@ class ScalingJobSpec:
             grad_accum_steps=int(str(raw.get("grad_accum_steps", 1))),
             seq_len=int(str(raw.get("seq_len", 128))),
             peak_lr=float(str(raw.get("peak_lr", 3e-3))),
-            min_lr=float(str(raw.get("min_lr", 3e-4))),
+            min_lr=float(str(min_lr_raw)) if min_lr_raw is not None else None,
             warmup_steps=int(str(raw.get("warmup_steps", 100))),
             cooldown_start_step=int(str(cd_raw)) if cd_raw is not None else None,
             cooldown_steps=int(str(raw.get("cooldown_steps", 0))),
             weight_decay=float(str(raw.get("weight_decay", 0.05))),
+            beta2=float(str(raw.get("beta2", 0.999))),
             grad_clip=float(str(raw.get("grad_clip", 1.0))),
             precision="fp64" if prec_raw == "fp64" else "fp32",
             seed=int(str(raw.get("seed", 42))),
-            emb_seed=int(str(raw.get("emb_seed", 1042))),
-            body_seed=int(str(raw.get("body_seed", 2042))),
-            aux_seed=int(str(raw.get("aux_seed", 3042))),
+            emb_seed=int(str(emb_s_raw)) if emb_s_raw is not None else None,
+            body_seed=int(str(body_s_raw)) if body_s_raw is not None else None,
+            aux_seed=int(str(aux_s_raw)) if aux_s_raw is not None else None,
+            batch_reader_mode="contiguous" if reader_raw == "contiguous" else "strided",
             freeze_embeddings=bool(raw.get("freeze_embeddings")),
             resume_from=str(resume_raw) if resume_raw is not None else None,
             milestone_steps=tuple(int(str(x)) for x in raw_ms),
@@ -182,6 +217,8 @@ class TierALogEntry:
     dev_ppl: float
     dev_bpb: float
     tokens_per_sec: float
+    eod_count: int = 0
+    grad_clipped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,9 +418,9 @@ def init_scaling_model(
 ) -> AROLanguageModel | StandardGPTBaseline:
     """Instantiate an ARO or GPT model with separated RNG streams so `N` never shifts body init."""
     if spec.model_kind == "gpt":
-        seed_all(spec.body_seed)
+        seed_all(spec.resolved_body_seed)
         model_gpt = _instantiate_gpt_from_dict(spec.model_cfg)
-        emb_gen = torch.Generator(device="cpu").manual_seed(spec.emb_seed)
+        emb_gen = torch.Generator(device="cpu").manual_seed(spec.resolved_emb_seed)
         with torch.no_grad():
             _ = model_gpt.token_emb.copy_(
                 torch.randn(model_gpt.token_emb.shape, generator=emb_gen) * 0.02
@@ -392,19 +429,19 @@ def init_scaling_model(
             model_gpt.token_emb.requires_grad = False
         return model_gpt
 
-    # Build a spatial_dim=1 reference for backbone & witness weights using `body_seed` so that
+    # Build a spatial_dim=1 reference for backbone & witness weights using `resolved_body_seed` so
     # changing `spatial_dim` (`N=3,4,8,16,32`) produces bitwise-identical initial body weights.
     ref_cfg = dict(spec.model_cfg)
     ref_cfg["spatial_dim"] = 1
     ref_cfg["use_recursive_mediator"] = False
-    seed_all(spec.body_seed)
+    seed_all(spec.resolved_body_seed)
     body_ref = _instantiate_aro_from_dict(ref_cfg)
 
-    seed_all(spec.aux_seed)
+    seed_all(spec.resolved_aux_seed)
     model_aro = _instantiate_aro_from_dict(spec.model_cfg)
     copy_aro_body_weights(body_ref, model_aro)
 
-    emb_gen = torch.Generator(device="cpu").manual_seed(spec.emb_seed)
+    emb_gen = torch.Generator(device="cpu").manual_seed(spec.resolved_emb_seed)
     with torch.no_grad():
         _ = model_aro.token_emb.copy_(
             torch.randn(model_aro.token_emb.shape, generator=emb_gen) * 0.5
@@ -530,12 +567,13 @@ def _save_resume_checkpoint(path: Path, snap: _ResumeSnapshot) -> None:
         "distinct_tokens_seen": snap.distinct_tokens_seen,
         "schedule_state": {
             "peak_lr": snap.spec.peak_lr,
-            "min_lr": snap.spec.min_lr,
+            "min_lr": snap.spec.resolved_min_lr,
             "warmup_steps": snap.spec.warmup_steps,
             "cooldown_start_step": snap.spec.cooldown_start_step,
             "cooldown_steps": snap.spec.cooldown_steps,
         },
         "data_cursor": snap.data_cursor,
+        "batch_reader_mode": snap.spec.batch_reader_mode,
         "data_order_seed": snap.manifest.seed,
         "python_rng_state": random.getstate(),
         "torch_cpu_rng_state": torch.get_rng_state(),
@@ -553,23 +591,26 @@ def _save_resume_checkpoint(path: Path, snap: _ResumeSnapshot) -> None:
 
 def _restore_resume_state(
     ckpt_path: Path,
-    model: AROLanguageModel | StandardGPTBaseline,
-    opt: torch.optim.Optimizer,
-    dev: torch.device,
-    manifest: PackedCorpusManifest,
+    rt: _SegmentRuntime,
+    spec: ScalingJobSpec,
 ) -> tuple[int, int, int, int, list[TierALogEntry]]:
     raw = cast("dict[str, object]", torch.load(ckpt_path, map_location="cpu", weights_only=False))
-    if str(raw["tokenizer_hash"]) != manifest.tokenizer_sha256:
+    if str(raw["tokenizer_hash"]) != rt.manifest.tokenizer_sha256:
         raise ValueError("Resume checkpoint tokenizer_hash does not match corpus manifest")
-    if str(raw["corpus_manifest_hash"]) != manifest.train.sha256:
+    if str(raw["corpus_manifest_hash"]) != rt.manifest.train.sha256:
         raise ValueError("Resume checkpoint corpus_manifest_hash does not match corpus manifest")
-    _ = model.load_state_dict(cast("dict[str, Tensor]", raw["model_state"]))
-    opt.load_state_dict(cast("dict[str, object]", raw["optimizer_state"]))
+    saved_reader = str(raw.get("batch_reader_mode", "contiguous"))
+    if saved_reader != spec.batch_reader_mode:
+        raise ValueError(
+            f"Resume checkpoint batch_reader_mode={saved_reader!r} != {spec.batch_reader_mode!r}"
+        )
+    _ = rt.model.load_state_dict(cast("dict[str, Tensor]", raw["model_state"]))
+    rt.opt.load_state_dict(cast("dict[str, object]", raw["optimizer_state"]))
     random.setstate(cast("tuple[object, ...]", raw["python_rng_state"]))
     torch.set_rng_state(cast("Tensor", raw["torch_cpu_rng_state"]))
     cuda_rng = raw.get("torch_cuda_rng_state")
-    if dev.type == "cuda" and isinstance(cuda_rng, torch.Tensor):
-        torch.cuda.set_rng_state(cuda_rng, device=dev)
+    if rt.dev.type == "cuda" and isinstance(cuda_rng, torch.Tensor):
+        torch.cuda.set_rng_state(cuda_rng, device=rt.dev)
     hist_raw = cast("list[dict[str, object]]", raw.get("history", []))
     history = [
         TierALogEntry(
@@ -583,6 +624,8 @@ def _restore_resume_state(
             dev_ppl=float(str(h["dev_ppl"])),
             dev_bpb=float(str(h["dev_bpb"])),
             tokens_per_sec=float(str(h["tokens_per_sec"])),
+            eod_count=int(str(h.get("eod_count", 0))),
+            grad_clipped=bool(h.get("grad_clipped", False)),
         )
         for h in hist_raw
     ]
@@ -686,7 +729,12 @@ def _prepare_segment_runtime(
     fwd_fn = _maybe_compile_scaling_model(model, use_compile=spec.use_compile)
     loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable_params, lr=spec.peak_lr, weight_decay=spec.weight_decay)
+    opt = torch.optim.AdamW(
+        trainable_params,
+        lr=spec.peak_lr,
+        betas=(0.9, spec.beta2),
+        weight_decay=spec.weight_decay,
+    )
 
     graph_runner: CudaGraphStepRunner | None = None
     if spec.use_cuda_graph and dev.type == "cuda":
@@ -712,12 +760,12 @@ def _execute_step_update(
     spec: ScalingJobSpec,
     step_idx: int,
     cursor: int,
-) -> tuple[Tensor, float, float, int]:
+) -> tuple[Tensor, float, float, int, int]:
     lr_now = wsd_lr(
         step_idx,
         WsdSchedule(
             peak_lr=spec.peak_lr,
-            min_lr=spec.min_lr,
+            min_lr=spec.resolved_min_lr,
             warmup_steps=spec.warmup_steps,
             cooldown_start_step=spec.cooldown_start_step,
             cooldown_steps=spec.cooldown_steps,
@@ -725,10 +773,15 @@ def _execute_step_update(
     )
     for group in rt.opt.param_groups:
         group["lr"] = lr_now
-    microbatches: list[tuple[Tensor, Tensor]] = []
-    for _ in range(spec.grad_accum_steps):
-        xb, yb, cursor = next_packed_batch(rt.train_data, cursor, spec.microbatch_size, spec.seq_len)
-        microbatches.append((xb, yb))
+    microbatches, next_cursor = build_step_microbatches(
+        rt.train_data,
+        step_idx,
+        cursor,
+        (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
+        reader_mode=spec.batch_reader_mode,
+    )
+    eod_id = rt.manifest.eod_token_id
+    eod_count = sum(int((xb == eod_id).sum().item()) for xb, _ in microbatches)
     if rt.graph_runner is not None:
         loss_t = rt.graph_runner.forward_backward_accum(microbatches)
     else:
@@ -736,7 +789,7 @@ def _execute_step_update(
     trainable = [p for p in rt.model.parameters() if p.requires_grad]
     grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, spec.grad_clip).item())
     step_optimizer(rt.opt)
-    return loss_t, grad_norm, lr_now, cursor
+    return loss_t, grad_norm, lr_now, next_cursor, eod_count
 
 
 @dataclass(slots=True)
@@ -756,9 +809,9 @@ def _maybe_log_and_checkpoint(
     spec: ScalingJobSpec,
     st: _SegmentLoopState,
     run_dir: Path,
-    step_metrics: tuple[Tensor, float, float, int, float, int],
+    step_metrics: tuple[Tensor, float, float, int, int, float, int],
 ) -> tuple[float, int]:
-    loss_t, grad_norm, lr_now, steps_since_eval, last_eval_t, end_target = step_metrics
+    loss_t, grad_norm, lr_now, eod_count, steps_since_eval, last_eval_t, end_target = step_metrics
     toks_per_step = spec.microbatch_size * spec.grad_accum_steps * spec.seq_len
     milestones = set(spec.milestone_steps)
     is_milestone = st.global_step in milestones or st.global_step == end_target
@@ -784,6 +837,8 @@ def _maybe_log_and_checkpoint(
                 dev_ppl=math.exp(min(20.0, st.dev_nll)),
                 dev_bpb=st.dev_bpb,
                 tokens_per_sec=tps,
+                eod_count=eod_count,
+                grad_clipped=grad_norm > spec.grad_clip,
             )
         )
         last_eval_t = time.perf_counter()
@@ -836,7 +891,11 @@ def _finalize_segment_result(
     peak_mib = 0.0
     if rt.dev.type == "cuda":
         torch.cuda.synchronize(rt.dev)
-        peak_mib = float(torch.cuda.max_memory_allocated(rt.dev)) / (1024.0 * 1024.0)
+        peak_bytes = max(
+            torch.cuda.max_memory_allocated(rt.dev),
+            torch.cuda.max_memory_reserved(rt.dev),
+        )
+        peak_mib = float(peak_bytes) / (1024.0 * 1024.0)
 
     resume_out = run_dir / "resume_latest.pt"
     _save_resume_checkpoint(
@@ -908,7 +967,7 @@ def run_scaling_segment(
             st.distinct_tokens,
             st.data_cursor,
             st.history,
-        ) = _restore_resume_state(output_root / spec.resume_from, rt.model, rt.opt, rt.dev, rt.manifest)
+        ) = _restore_resume_state(output_root / spec.resume_from, rt, spec)
 
     start_step = st.global_step
     end_target = min(spec.target_steps, start_step + spec.segment_steps)
@@ -920,13 +979,19 @@ def run_scaling_segment(
     steps_since_eval = 0
 
     for step in range(start_step + 1, end_target + 1):
-        loss_t, grad_norm, lr_now, st.data_cursor = _execute_step_update(rt, spec, step - 1, st.data_cursor)
+        loss_t, grad_norm, lr_now, st.data_cursor, eod_count = _execute_step_update(
+            rt, spec, step - 1, st.data_cursor
+        )
         st.global_step = step
         st.tokens_seen += toks_per_step
         st.distinct_tokens = min(st.tokens_seen, rt.manifest.train.num_tokens)
         steps_since_eval += 1
         last_eval_t, steps_since_eval = _maybe_log_and_checkpoint(
-            rt, spec, st, run_dir, (loss_t, grad_norm, lr_now, steps_since_eval, last_eval_t, end_target)
+            rt,
+            spec,
+            st,
+            run_dir,
+            (loss_t, grad_norm, lr_now, eod_count, steps_since_eval, last_eval_t, end_target),
         )
 
     return _finalize_segment_result(

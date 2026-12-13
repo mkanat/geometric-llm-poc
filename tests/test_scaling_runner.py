@@ -35,7 +35,9 @@ from aro.train.scaling_runner import (
 from aro.train.train_lm import (
     CudaGraphStepRunner,
     WsdSchedule,
+    build_step_microbatches,
     next_packed_batch,
+    next_strided_packed_batch,
     wsd_lr,
 )
 
@@ -133,7 +135,21 @@ def test_wsd_lr_next_packed_batch_and_cost_admission() -> None:
         _ = check_cost_admission(spent_usd=4.0, running_usd=0.0, est_compute_usd=2.0, budget_ceiling_usd=5.0)
 
 
-def test_scaling_ladder_validation_separated_rng_and_isometric_lifting() -> None:
+def test_strided_packed_batch_microbatch_invariance() -> None:
+    big = torch.arange(0, 257, dtype=torch.long).to(torch.uint16)
+    mb_4x1, cur_s = build_step_microbatches(big, 1, 0, (4, 1, 4), reader_mode="strided")
+    mb_2x2, _ = build_step_microbatches(big, 1, 0, (2, 2, 4), reader_mode="strided")
+    mb_1x4, _ = build_step_microbatches(big, 1, 0, (1, 4, 4), reader_mode="strided")
+    assert cur_s == 32
+    assert torch.equal(mb_4x1[0][0], torch.cat([x for x, _ in mb_2x2], dim=0))
+    assert torch.equal(mb_4x1[0][1], torch.cat([y for _, y in mb_1x4], dim=0))
+    mb_c, _ = build_step_microbatches(big, 0, 0, (2, 2, 4), reader_mode="contiguous")
+    assert len(mb_c) == 2
+    with pytest.raises(ValueError, match="Strided dataset has"):
+        _ = next_strided_packed_batch(big[:8], 0, effective_batch=4, seq_len=4)
+
+
+def test_scaling_ladder_payload_and_seed_variation() -> None:
     for fam in ("aro_b", "aro_w", "aro_c"):
         kind, cfg = build_scaling_model_cfg(fam, "s")
         assert kind == "aro"
@@ -146,7 +162,6 @@ def test_scaling_ladder_validation_separated_rng_and_isometric_lifting() -> None
     with pytest.raises(ValueError, match="Unsupported GPT scale"):
         _ = build_scaling_model_cfg("gpt", "xl")
 
-    # Strict payload validation rejects unknown keys
     spec_ok = ScalingJobSpec("r", "aro", _tiny_aro_cfg(), "mini", milestone_steps=(2,), cooldown_start_step=1, cooldown_steps=1)
     assert ScalingJobSpec.from_payload(spec_ok.to_payload()) == spec_ok
     bad_payload = spec_ok.to_payload()
@@ -157,13 +172,24 @@ def test_scaling_ladder_validation_separated_rng_and_isometric_lifting() -> None
         _ = ScalingJobSpec.from_payload({**spec_ok.to_payload(), "model_kind": "cnn"})
     with pytest.raises(ValueError, match="Unsupported precision"):
         _ = ScalingJobSpec.from_payload({**spec_ok.to_payload(), "precision": "bf16"})
+    with pytest.raises(ValueError, match="Unsupported batch_reader_mode"):
+        _ = ScalingJobSpec.from_payload({**spec_ok.to_payload(), "batch_reader_mode": "random"})
+    spec_exp = ScalingJobSpec(
+        "e", "aro", _tiny_aro_cfg(), "mini", min_lr=1e-4, emb_seed=11, body_seed=22, aux_seed=33
+    )
+    assert ScalingJobSpec.from_payload(spec_exp.to_payload()) == spec_exp
+    assert spec_ok.resolved_min_lr == pytest.approx(0.1 * spec_ok.peak_lr)
+    assert spec_exp.resolved_min_lr == pytest.approx(1e-4)
+    m_s42 = init_scaling_model(ScalingJobSpec("s42", "aro", _tiny_aro_cfg(), "mini", seed=42))
+    m_s43 = init_scaling_model(ScalingJobSpec("s43", "aro", _tiny_aro_cfg(), "mini", seed=43))
+    assert not torch.equal(m_s42.token_emb, m_s43.token_emb)
     with pytest.raises(ValueError, match="Unknown AROLMConfig keys"):
         _ = init_scaling_model(replace(spec_ok, model_cfg={**spec_ok.model_cfg, "bad": 1}))
     with pytest.raises(ValueError, match="Unknown GPTConfig keys"):
-        _ = init_scaling_model(
-            ScalingJobSpec("g", "gpt", {"vocab_size": 32, "bad": 1}, "mini")
-        )
+        _ = init_scaling_model(ScalingJobSpec("g", "gpt", {"vocab_size": 32, "bad": 1}, "mini"))
 
+
+def test_separated_rng_body_copy_and_isometric_lifting() -> None:
     # Separated RNG guarantees bitwise-identical initial body weights across N=3 and N=8!
     m_n3 = init_scaling_model(
         ScalingJobSpec("n3", "aro", _tiny_aro_cfg(spatial_dim=3, use_witness=True), "mini", freeze_embeddings=True)
@@ -251,7 +277,7 @@ def test_resumable_wsd_segments_and_cooldown(tmp_path: Path) -> None:
         milestone_steps=(),
     )
     res_cd = run_scaling_segment(cd_spec, data_root=data_root, output_root=out_root, device="cpu")
-    assert res_cd.history[-1].lr == pytest.approx(cd_spec.min_lr)
+    assert res_cd.history[-1].lr == pytest.approx(cd_spec.resolved_min_lr)
 
     sb_aro = run_modal_shape_benchmark.local(
         base_spec.to_payload(), warmup_steps=1, timed_steps=1, data_root=str(data_root), device="cpu"
@@ -381,6 +407,7 @@ def _patch_mock_cuda_for_scaling(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(torch.cuda, "get_device_name", _gpu_name)
     monkeypatch.setattr(torch.cuda, "synchronize", _noop)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", _gpu_mem)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", _gpu_mem)
     monkeypatch.setattr(torch.cuda, "get_rng_state", _mock_rng_get)
     monkeypatch.setattr(torch.cuda, "set_rng_state", _mock_rng_set)
     monkeypatch.setattr(torch, "zeros", _cpu_zeros)
@@ -482,9 +509,16 @@ def test_scaling_runner_error_guards(
     torch.save({**saved, "corpus_manifest_hash": "bad"}, bad_corp_p)
     with pytest.raises(ValueError, match="corpus_manifest_hash"):
         _ = run_scaling_segment(replace(spec, resume_from="bad_corp.pt"), data_root=data_root, output_root=out_root, device="cpu")
+    with pytest.raises(ValueError, match="batch_reader_mode"):
+        _ = run_scaling_segment(
+            replace(spec, resume_from="guard_run/resume_latest.pt", batch_reader_mode="contiguous"),
+            data_root=data_root,
+            output_root=out_root,
+            device="cpu",
+        )
 
-    def _nan_step(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, float, float, int]:
-        return torch.tensor(float("nan")), 1.0, 1e-3, 16
+    def _nan_step(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, float, float, int, int]:
+        return torch.tensor(float("nan")), 1.0, 1e-3, 16, 0
 
     monkeypatch.setattr("aro.train.scaling_runner._execute_step_update", _nan_step)
     with pytest.raises(RuntimeError, match="Non-finite training state"):

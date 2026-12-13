@@ -408,6 +408,12 @@ def pack_document_corpus(
             continue
         ids = [int(i) for i in tok.encode(text).ids]
         n_bytes = len(text.encode("utf-8"))
+        if not dev_w.is_full:
+            dev_w.write_doc(ids, n_bytes, eod_id)
+            continue
+        if not final_w.is_full:
+            final_w.write_doc(ids, n_bytes, eod_id)
+            continue
         if len(long_docs) < cfg.max_long_docs and len(ids) >= cfg.min_long_doc_tokens:
             long_docs.append(
                 LongDocumentRecord(
@@ -417,12 +423,6 @@ def pack_document_corpus(
                     token_ids=tuple(ids),
                 )
             )
-            continue
-        if not dev_w.is_full:
-            dev_w.write_doc(ids, n_bytes, eod_id)
-            continue
-        if not final_w.is_full:
-            final_w.write_doc(ids, n_bytes, eod_id)
             continue
         if not train_w.is_full:
             train_buf.append((ids, n_bytes))

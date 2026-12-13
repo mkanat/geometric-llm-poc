@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -388,3 +388,60 @@ def test_coexisting_flat_and_selective_recursive_sim_causality_and_trace(
         assert torch.allclose(tr.hop_traces[0].boundary_probs.sum(dim=-1), torch.ones((1, 6), dtype=torch.float64), atol=1e-12)
         assert float(tr.hop_traces[0].dispersion.min().item()) >= -1e-15
         assert float(tr.match_conf[(0, 0)].item()) < 1e-4
+
+
+def test_adaptive_halt_sim_invariance_zero_transcendentals_and_checkpoint_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify J5 pure-algebraic affine adaptive halting: Sim(N), zero transcendentals, causality, checkpoint."""
+    seed_all(67)
+    base_cfg = _pure_recursive_lm_cfg(28, dim=5, coexist_witness=True, selective=True)
+    cfg = replace(base_cfg, recursive_hops=3, recursive_adaptive_halt=True)
+    model = AROLanguageModel(cfg).double()
+    _ = model.eval()
+    assert model.recursive_branch is not None
+    assert model.recursive_branch.adaptive_halt is not None
+    ids = torch.tensor([[3, 6, 11, 2, 9, 14]], dtype=torch.long)
+
+    for op_name in ("exp", "log", "log1p", "sigmoid", "tanh", "sin", "cos"):
+        monkeypatch.setattr(torch, op_name, _forbid_transcendental)
+    for fn_name in ("softmax", "log_softmax", "silu"):
+        monkeypatch.setattr(fn, fn_name, _forbid_transcendental)
+
+    with torch.no_grad():
+        probs = model.forward_pure_probs(ids)
+        tr = model.trace_recursive_branch(ids)[0]
+        assert tr.halt_weights is not None
+        assert tr.halt_weights.shape == (1, 6, 3)
+        assert float((tr.halt_weights.sum(dim=-1) - 1.0).abs().max().item()) < 1e-13
+        assert float(tr.halt_weights.min().item()) >= -1e-15
+
+        # Exact Sim(N) invariance of probabilities AND halting weights
+        emb_t = (
+            (model.token_emb * 13.0) @ random_orthogonal(5, include_reflection=True, dtype=torch.float64).T
+            + torch.randn((1, 1, 5), dtype=torch.float64) * 25.0
+        )
+        assert float((model.forward_pure_probs(ids, emb_override=emb_t) - probs).abs().max().item()) < 1e-10
+        tr_t = model.recursive_branch.forward_branch_with_trace(
+            ids, emb_t, *RecursiveMediatorAROLM.cloud_stats(emb_t)
+        )
+        tr_0 = model.recursive_branch.forward_branch_with_trace(
+            ids, model.token_emb, *RecursiveMediatorAROLM.cloud_stats(model.token_emb)
+        )
+        assert tr_t.halt_weights is not None
+        assert tr_0.halt_weights is not None
+        assert float((tr_t.halt_weights - tr_0.halt_weights).abs().max().item()) < 1e-11
+
+        # Exact suffix-append causality & zero-hop fallback (`halt_weights=None`)
+        ids_ext = torch.cat([ids, torch.tensor([[4, 10, 17]], dtype=torch.long)], dim=1)
+        assert float((model.forward_pure_probs(ids_ext)[:, :6] - probs).abs().max().item()) < 1e-13
+        assert model.trace_recursive_branch(ids, recursive_options=RecursiveRunOptions(n_hops=0))[0].halt_weights is None
+
+    ckpt = tmp_path / "j5_halt.pt"
+    torch.save({"model_kind": "aro", "model_cfg": asdict(cfg), "state_dict": model.state_dict()}, ckpt)
+    loaded, kind = load_lm_checkpoint(ckpt)
+    assert kind == "aro"
+    assert isinstance(loaded, AROLanguageModel)
+    assert loaded.cfg.recursive_adaptive_halt is True
+    assert float((loaded.forward_pure_probs(ids) - probs).abs().max().item()) < 1e-13

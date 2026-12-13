@@ -37,6 +37,7 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
+from aro.train.recursive_adapt import RecursiveAdaptSpec, run_recursive_adaptation
 from aro.train.scaling_runner import (
     ScalingJobSpec,
     init_scaling_model,
@@ -260,6 +261,7 @@ def build_model_from_spec(spec: ModalTrainJobSpec) -> AROLanguageModel | Standar
                 recursive_learned_boundary=bool(cfg_dict.get("recursive_learned_boundary", True)),
                 recursive_evidence_gate=bool(cfg_dict.get("recursive_evidence_gate", True)),
                 recursive_use_contextual_struct=bool(cfg_dict.get("recursive_use_contextual_struct", True)),
+                recursive_adaptive_halt=bool(cfg_dict.get("recursive_adaptive_halt", False)),
             )
         )
     return StandardGPTBaseline(
@@ -902,6 +904,44 @@ def run_modal_scaling_segment(
         _runs_vol.reload()
     result = run_scaling_segment(
         spec, data_root=Path(data_root), output_root=Path(output_root), device=device
+    )
+    if commit_volume:
+        _runs_vol.commit()
+    return asdict(result)
+
+
+@app.function(
+    image=_image,
+    gpu=DEFAULT_MODAL_GPU,
+    cpu=DEFAULT_CPU_CORES,
+    memory=int(DEFAULT_MEMORY_GIB * 1024),
+    timeout=1800,
+    retries=0,
+    scaledown_window=2,
+    min_containers=0,
+    max_containers=DEFAULT_MAX_CONTAINERS,
+    volumes={
+        REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
+        REMOTE_RUNS_MOUNT: _runs_vol,
+    },
+)
+def run_modal_recursive_adapt(
+    spec_payload: dict[str, object],
+    *,
+    data_root: str = REMOTE_DATA_MOUNT,
+    runs_root: str = REMOTE_RUNS_MOUNT,
+    device: str = "auto",
+    commit_volume: bool = True,
+) -> dict[str, object]:
+    """Execute one Stage 3 recursive adaptation job on Modal and commit checkpoints to `aro-runs`."""
+    spec = RecursiveAdaptSpec.from_payload(spec_payload)
+    parent_p = Path(spec.parent_checkpoint)
+    resolved_parent = parent_p if parent_p.is_absolute() else Path(runs_root) / parent_p
+    if commit_volume and not resolved_parent.exists():
+        _ = gc.collect()
+        _runs_vol.reload()
+    result = run_recursive_adaptation(
+        spec, data_root=Path(data_root), runs_root=Path(runs_root), device=device
     )
     if commit_volume:
         _runs_vol.commit()

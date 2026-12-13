@@ -40,6 +40,7 @@ from torch import nn
 from aro.geometry import (
     alg_gap_weights,
     alg_positive,
+    alg_sigmoid,
     inv_alg_positive,
     pairwise_point_dist_sq,
     safe_div,
@@ -77,6 +78,7 @@ class RecursiveMediatorConfig:
     allow_null_hop0: bool = False
     use_learned_boundary: bool = False
     use_evidence_gate: bool = False
+    use_adaptive_halt: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +113,7 @@ class RecursiveBranchTrace:
     round_states: list[MediatorState]
     round_traces: list[RecursiveRoundTrace]
     hop_traces: list[WitnessHopTrace]
+    halt_weights: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1275,6 +1278,97 @@ class RecursiveMediatorAROLM(nn.Module):
 
 
 @final
+class _AdaptiveHaltHead(nn.Module):
+    """Pure-algebraic Sim(N)-equivariant affine adaptive halting over hop trajectories."""
+
+    model_channels: int
+    num_channels: int
+    gate_channels: int
+    halt_params: nn.Parameter
+    w_halt_x: nn.Parameter
+    w_halt_z: nn.Parameter
+    w_halt_d: nn.Parameter
+
+    def __init__(self, model_channels: int, cfg: RecursiveMediatorConfig) -> None:
+        super().__init__()
+        self.model_channels = model_channels
+        self.num_channels = cfg.num_channels
+        self.gate_channels = cfg.gate_channels
+        g_c = cfg.gate_channels
+        self.halt_params = nn.Parameter(torch.tensor([2.0, 1.0, 1.0, 0.25, -0.5]))
+        self.w_halt_x = nn.Parameter(
+            torch.randn(g_c, model_channels) * (0.15 / math.sqrt(float(model_channels)))
+        )
+        z_scale = 0.15 / math.sqrt(float(cfg.num_channels))
+        self.w_halt_z = nn.Parameter(torch.randn(g_c, cfg.num_channels) * z_scale)
+        self.w_halt_d = nn.Parameter(torch.randn(g_c, cfg.num_channels) * z_scale)
+
+    def _hop_halt_prob(
+        self,
+        ht: WitnessHopTrace,
+        prev_pts: Tensor,
+        q_goal: Tensor,
+        ctx: tuple[Tensor, Tensor, Tensor, Tensor],
+    ) -> Tensor:
+        mu_x, scale_x, vx_sq, hp = ctx
+        wd = q_goal.dtype
+        cur_pts = ht.pred_pts.to(wd)
+        y_proj = safe_div(torch.matmul(self.w_halt_x.to(wd), cur_pts - mu_x), scale_x)
+        stop_d2 = ((y_proj - q_goal) ** 2).sum(dim=(-2, -1)) / float(self.gate_channels)
+        step_d2 = safe_div(((cur_pts - prev_pts) ** 2).sum(dim=(-2, -1)), vx_sq)
+        return alg_sigmoid(
+            hp[0] * ht.match_conf.to(wd)
+            - hp[1] * ht.dispersion.to(wd)
+            - hp[2] * stop_d2
+            - hp[3] * step_d2
+            + hp[4]
+        )
+
+    def combine(
+        self,
+        state: MediatorState,
+        wf: _WitnessFrame,
+        vocab_centroid: Tensor,
+        hop_traces: list[WitnessHopTrace],
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Compute affine stick-breaking combination `sum_t w_t X_t` (`sum_t w_t = 1`, Sim(N)-equiv)."""
+        first_pts = hop_traces[0].pred_pts
+        wd = work_float_dtype(first_pts.dtype)
+        mu_z = wf.mu_z.to(wd).view(1, 1, self.num_channels, -1)
+        q_goal = safe_div(
+            torch.matmul(self.w_halt_z.to(wd), wf.z0.to(wd) - mu_z)
+            + torch.matmul(self.w_halt_d.to(wd), state.description.to(wd) - mu_z),
+            wf.scale_z.to(wd),
+        )
+        scale_x = wf.scale_x.to(wd)
+        ctx = (
+            vocab_centroid.to(wd).view(1, 1, self.model_channels, -1),
+            scale_x,
+            scale_x * scale_x,
+            self.halt_params.to(wd),
+        )
+        rem = torch.ones_like(hop_traces[0].match_conf, dtype=wd)
+        prev_pts = state.referent.to(wd)
+        weights: list[Tensor] = []
+        last_idx = len(hop_traces) - 1
+        for idx, ht in enumerate(hop_traces):
+            if idx < last_idx:
+                h_t = self._hop_halt_prob(ht, prev_pts, q_goal, ctx)
+                weights.append(rem * h_t)
+                rem = (1.0 - h_t) * rem
+            else:
+                weights.append(rem)
+            prev_pts = ht.pred_pts.to(wd)
+        w_stack = torch.stack(weights, dim=-1)  # (B, L, H), exact sum == 1
+        pts_stack = torch.stack([ht.pred_pts.to(wd) for ht in hop_traces], dim=-1)
+        conf_stack = torch.stack([ht.match_conf.to(wd) for ht in hop_traces], dim=-1)
+        pred_affine = (pts_stack * w_stack.unsqueeze(-2).unsqueeze(-2)).sum(dim=-1).to(
+            first_pts.dtype
+        )
+        return pred_affine, (conf_stack * w_stack).sum(dim=-1), w_stack
+
+
+@final
 class RecursiveMediatorBranch(nn.Module):
     """Compact parameter-matched Sim(N)-equivariant recursive mediator branch for `AROLanguageModel`.
 
@@ -1291,6 +1385,7 @@ class RecursiveMediatorBranch(nn.Module):
     w_z_in: nn.Parameter
     constructor: RecursiveMediatorLayer
     witness: ConstructedWitnessLayer
+    adaptive_halt: _AdaptiveHaltHead | None
 
     def __init__(self, model_channels: int, cfg: RecursiveMediatorConfig) -> None:
         """Initialize structural channel projection, recursive constructor, and joint witness."""
@@ -1302,6 +1397,9 @@ class RecursiveMediatorBranch(nn.Module):
         self.w_z_in = nn.Parameter(torch.randn(c_rec, model_channels) * in_scale)
         self.constructor = RecursiveMediatorLayer(cfg)
         self.witness = ConstructedWitnessLayer(cfg)
+        self.adaptive_halt = (
+            _AdaptiveHaltHead(model_channels, cfg) if cfg.use_adaptive_halt else None
+        )
 
     def _run_construction(
         self,
@@ -1394,12 +1492,18 @@ class RecursiveMediatorBranch(nn.Module):
         state, round_states, round_traces = self._run_construction(frame, opt)
         hops = self.cfg.n_witness_hops if opt.n_hops is None else opt.n_hops
         pred_pts, match_conf, hop_traces = self._run_witness_hops(state, wf, hops)
+        halt_weights: Tensor | None = None
+        if self.adaptive_halt is not None and hop_traces:
+            pred_pts, match_conf, halt_weights = self.adaptive_halt.combine(
+                state, wf, vocab_centroid, hop_traces
+            )
         return RecursiveBranchTrace(
             pred_pts=pred_pts,
             match_conf=match_conf,
             round_states=round_states,
             round_traces=round_traces,
             hop_traces=hop_traces,
+            halt_weights=halt_weights,
         )
 
     def _collect_hop_outputs(

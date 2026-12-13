@@ -195,40 +195,37 @@ def sample_stratified_babi(
     return tuple(picked)
 
 
+def _length_sorted_batches(seqs: list[list[int]]) -> list[list[int]]:
+    order = sorted(range(len(seqs)), key=lambda i: len(seqs[i]))
+    batches: list[list[int]] = []
+    cur: list[int] = []
+    for idx in order:
+        s_len = len(seqs[idx])
+        if cur and (len(cur) >= 32 or (len(cur) + 1) * s_len > 4096 or s_len > 768):
+            batches.append(cur)
+            cur = []
+        cur.append(idx)
+    batches.append(cur)
+    return batches
+
+
 @torch.no_grad()
-def _score_prompt_last_log_probs(
+def _forward_log_probs_batch(
     model: AROLanguageModel | StandardGPTBaseline,
-    prompt_ids: list[int],
+    seqs: list[list[int]],
     options: RecursiveRunOptions | None,
 ) -> torch.Tensor:
-    full = torch.tensor([prompt_ids], dtype=torch.long, device=module_device(model))
+    dev = module_device(model)
+    max_len = max(len(s) for s in seqs)
+    ids = torch.zeros((len(seqs), max_len), dtype=torch.long, device=dev)
+    for row, s in enumerate(seqs):
+        ids[row, : len(s)] = torch.tensor(s, dtype=torch.long, device=dev)
     if isinstance(model, AROLanguageModel):
-        out = model.forward(full, recursive_options=options)
-        return to_lm_log_probs(out[:, -1:], already_log_probs=model.outputs_log_probs)[(0, 0)]
-    raw_logits = model.forward(full)[:, -1, :]
-    return torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)[0]
-
-
-@torch.no_grad()
-def _score_candidate_continuation(
-    model: AROLanguageModel | StandardGPTBaseline,
-    prompt_ids: list[int],
-    cand_ids: list[int],
-    options: RecursiveRunOptions | None,
-) -> float:
-    """Compute exact sum of log-probabilities of `cand_ids` given `prompt_ids`."""
-    full = torch.tensor([prompt_ids + cand_ids], dtype=torch.long, device=module_device(model))
-    p_len = len(prompt_ids)
-    if isinstance(model, AROLanguageModel):
-        out = model.forward(full[:, :-1], recursive_options=options)
-        lps = to_lm_log_probs(out[:, p_len - 1 :], already_log_probs=model.outputs_log_probs)[0]
-    else:
-        raw_logits = model.forward(full[:, :-1])[:, p_len - 1 :, :]
-        lps = torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)[0]
-    total = 0.0
-    for step_idx, tid in enumerate(cand_ids):
-        total += float(lps[(step_idx, tid)].item())
-    return total
+        return to_lm_log_probs(
+            model.forward(ids, recursive_options=options), already_log_probs=model.outputs_log_probs
+        )
+    raw_logits = model.forward(ids)
+    return torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)
 
 
 def _most_recent_candidate(facts_text: str, candidates: tuple[str, ...]) -> str:
@@ -244,31 +241,39 @@ def _most_recent_candidate(facts_text: str, candidates: tuple[str, ...]) -> str:
     return best_cand
 
 
-def _rank_candidates(
+def _rank_unique_texts(
     model: AROLanguageModel | StandardGPTBaseline,
-    text: str,
+    texts: list[str],
     cand_id_map: dict[str, list[int]],
     tokenizer: Tokenizer,
     options: RecursiveRunOptions | None,
-) -> str:
-    p_ids = [int(i) for i in tokenizer.encode(text).ids]
-    single_lps = (
-        _score_prompt_last_log_probs(model, p_ids, options)
-        if any(len(c_ids) == 1 for c_ids in cand_id_map.values())
-        else None
-    )
-    best_cand = ""
-    best_score = -1e30
+) -> dict[str, str]:
+    uniq = list(dict.fromkeys(texts))
+    p_seqs = [[int(i) for i in tokenizer.encode(t).ids] for t in uniq]
+    scores: list[dict[str, float]] = [{} for _ in uniq]
+    single_cands = [(c, ids[0]) for c, ids in cand_id_map.items() if len(ids) == 1]
+    if single_cands:
+        for batch_idx in _length_sorted_batches(p_seqs):
+            lps = _forward_log_probs_batch(model, [p_seqs[i] for i in batch_idx], options)
+            for r_i, u_i in enumerate(batch_idx):
+                last_lp = lps[(r_i, len(p_seqs[u_i]) - 1)]
+                for cand, cid in single_cands:
+                    scores[u_i][cand] = float(last_lp[cid].item())
     for cand, c_ids in cand_id_map.items():
-        sc = (
-            float(single_lps[c_ids[0]].item())
-            if single_lps is not None and len(c_ids) == 1
-            else _score_candidate_continuation(model, p_ids, c_ids, options)
-        )
-        if sc > best_score:
-            best_score = sc
-            best_cand = cand
-    return best_cand
+        if len(c_ids) <= 1:
+            continue
+        ext_seqs = [p + c_ids[:-1] for p in p_seqs]
+        for batch_idx in _length_sorted_batches(ext_seqs):
+            lps = _forward_log_probs_batch(model, [ext_seqs[i] for i in batch_idx], options)
+            for r_i, u_i in enumerate(batch_idx):
+                p_len = len(p_seqs[u_i])
+                scores[u_i][cand] = sum(
+                    float(lps[(r_i, p_len - 1 + s_i, tid)].item()) for s_i, tid in enumerate(c_ids)
+                )
+    return {
+        txt: max(cand_id_map, key=lambda c, sc=sc_map: sc[c])
+        for txt, sc_map in zip(uniq, scores, strict=True)
+    }
 
 
 @torch.no_grad()
@@ -286,18 +291,23 @@ def evaluate_babi_examples(
     _ = model.eval()
     vocab = examples[0].answer_vocab
     cand_id_map = {cand: [int(i) for i in tokenizer.encode(" " + cand).ids] for cand in vocab}
+    prompt_preds = _rank_unique_texts(
+        model, [ex.prompt for ex in examples], cand_id_map, tokenizer, options
+    )
+    q_preds = _rank_unique_texts(
+        model, [ex.question_text for ex in examples], cand_id_map, tokenizer, options
+    )
 
     n_ok = n_single_tot = n_single_ok = n_q_only = n_recent = 0
     per_ok: list[bool] = []
     for ex in examples:
-        pred = _rank_candidates(model, ex.prompt, cand_id_map, tokenizer, options)
-        ok = pred == ex.answer
+        ok = prompt_preds[ex.prompt] == ex.answer
         per_ok.append(ok)
         n_ok += int(ok)
         if ex.is_single_token_answer:
             n_single_tot += 1
             n_single_ok += int(ok)
-        if _rank_candidates(model, ex.question_text, cand_id_map, tokenizer, options) == ex.answer:
+        if q_preds[ex.question_text] == ex.answer:
             n_q_only += 1
         if _most_recent_candidate(ex.facts_text, vocab) == ex.answer:
             n_recent += 1

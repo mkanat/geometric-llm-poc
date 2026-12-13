@@ -142,3 +142,11 @@ def test_evaluate_babi_examples_aro_and_gpt() -> None:
     r_gpt = evaluate_babi_examples(gpt, tok, exs, checkpoint_label="gpt_test")
     assert r_gpt.protocol_label == BENCHMARK_PROTOCOL_LABEL
     assert r_gpt.num_examples == 4
+    # Verify exact batched vs. single-example parity and multi-batch splitting (>32 unique prompts)
+    single_ok = tuple(
+        evaluate_babi_examples(aro, tok, (e,), checkpoint_label="one").per_example_correct[0] for e in exs
+    )
+    assert r_aro.per_example_correct == single_ok
+    many = "\n".join(f"1 Mary moved {i} times to the kitchen.\n2 Where is Mary?\tkitchen\t1" for i in range(35))
+    r_many = evaluate_babi_examples(gpt, tok, parse_babi_text(many, "qa1", tok), checkpoint_label="many")
+    assert r_many.num_examples == 35

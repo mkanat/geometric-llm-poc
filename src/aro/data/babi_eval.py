@@ -65,6 +65,7 @@ class BabiEvalReport:
     question_only_acc: float
     most_recent_location_acc: float
     answer_vocab: tuple[str, ...]
+    per_example_correct: tuple[bool, ...] = ()
 
 
 def parse_babi_text(raw_text: str, task_name: str, tokenizer: Tokenizer, *, max_examples: int = 0) -> tuple[BabiExample, ...]:
@@ -287,9 +288,11 @@ def evaluate_babi_examples(
     cand_id_map = {cand: [int(i) for i in tokenizer.encode(" " + cand).ids] for cand in vocab}
 
     n_ok = n_single_tot = n_single_ok = n_q_only = n_recent = 0
+    per_ok: list[bool] = []
     for ex in examples:
         pred = _rank_candidates(model, ex.prompt, cand_id_map, tokenizer, options)
         ok = pred == ex.answer
+        per_ok.append(ok)
         n_ok += int(ok)
         if ex.is_single_token_answer:
             n_single_tot += 1
@@ -311,4 +314,5 @@ def evaluate_babi_examples(
         question_only_acc=float(n_q_only) / n_all,
         most_recent_location_acc=float(n_recent) / n_all,
         answer_vocab=vocab,
+        per_example_correct=tuple(per_ok),
     )

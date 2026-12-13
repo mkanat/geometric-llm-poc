@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -31,6 +32,9 @@ from aro.data.deep_reasoning_templates import (
     token_frequencies_in_corpus,
     verify_candidate_tokenization,
 )
+
+if TYPE_CHECKING:
+    from aro.data.deep_reasoning_oracle import RenderedExample
 
 _TOKENIZER_PATH = Path("/home/mkanat/projects/ai/data/tokenizer.json")
 
@@ -144,3 +148,56 @@ def test_balanced_transfer_shortcuts_under_55_pct() -> None:
                 scores[3] += 1.0 if ca > cf else (0.0 if cf > ca else 0.5)
                 n_tot += 1
         assert all(s / float(n_tot) <= 0.55 for s in scores)
+
+
+def _score_v2_shortcuts(ex: RenderedExample) -> tuple[float, ...]:
+    evs = ex.world.ordered_events
+    transfers = [e for e in evs if e.event_kind == "transfer"]
+    assert all(e.actor != e.target for e in transfers)
+    q_it, ans, foil = ex.world.query.start_entity, ex.world.correct_answer, ex.world.foil_answer
+    init_p = next(e.target for e in evs if e.event_kind == "assign" and e.item == q_it)
+    last_t = transfers[-1]
+    elim = (
+        last_t.target
+        if last_t.item == q_it
+        else (foil if last_t.target == ans else (ans if last_t.target == foil else ""))
+    )
+    ca = sum((e.actor == ans) + (e.target == ans) for e in evs)
+    cf = sum((e.actor == foil) + (e.target == foil) for e in evs)
+    return (
+        _score_shortcut_pred(init_p, ans, foil),
+        _score_shortcut_pred(last_t.target, ans, foil),
+        _score_shortcut_pred(elim, ans, foil),
+        _score_shortcut_pred([e for e in evs if e.item == q_it][-1].actor, ans, foil),
+        1.0 if ca > cf else (0.0 if cf > ca else 0.5),
+        _score_shortcut_pred(transfers[-2].target, ans, foil),
+    )
+
+
+def test_balanced_transfer_v2_blocks_final_transfer_elimination() -> None:
+    tok = Tokenizer.from_file(str(_TOKENIZER_PATH))
+    for n_upd in (3, 5):
+        suite = build_deep_reasoning_suite(
+            DeepSuiteConfig(
+                "state_updates",
+                split="template_transfer",
+                pool_split="dev",
+                num_groups=64,
+                difficulty=n_upd,
+                num_paths=3,
+                seed=720 + n_upd,
+                variant="balanced_transfer_v2",
+            ),
+            tok,
+        )
+        scores = [0.0] * 6
+        n_tot = 0
+        for g in suite.groups:
+            t0 = [e for e in g.examples[0].world.ordered_events if e.event_kind == "transfer"][-1]
+            t2 = [e for e in g.examples[2].world.ordered_events if e.event_kind == "transfer"][-1]
+            assert (t0.actor, t0.item, t0.target) == (t2.actor, t2.item, t2.target)
+            for ex in g.examples:
+                for i, v in enumerate(_score_v2_shortcuts(ex)):
+                    scores[i] += v
+                n_tot += 1
+        assert all(s / float(n_tot) <= 0.55 for s in scores), [s / float(n_tot) for s in scores]

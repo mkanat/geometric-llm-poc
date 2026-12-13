@@ -422,6 +422,7 @@ class _StatePools:
     locs: tuple[str, ...]
     cols: tuple[str, ...]
     balanced_seed: int | None = None
+    balanced_v2: bool = False
 
 
 def _parse_update_subtask(name: str) -> UpdateSubtask:
@@ -544,9 +545,93 @@ def _simulate_balanced_transfer_events(
     return tuple(events), owner
 
 
+_PERM3: tuple[tuple[int, int, int], ...] = (
+    (0, 1, 2),
+    (0, 2, 1),
+    (1, 0, 2),
+    (1, 2, 0),
+    (2, 0, 1),
+    (2, 1, 0),
+)
+
+
+def _sample_balanced_v2_targets(
+    sp: _StatePools, seq: list[int], swap_bit: int, g: torch.Generator
+) -> dict[int, str]:
+    p5 = sp.people[:5]
+    c0, c1 = seq.count(0), seq.count(1)
+    valid_01 = [
+        (f0, f1)
+        for f0 in p5
+        for f1 in p5
+        if f0 != f1
+        and not (c0 == 1 and (f0 == p5[0] or f1 == p5[0]))
+        and not (c1 == 1 and (f1 == p5[1] or f0 == p5[1]))
+    ]
+    ret_p = [pr for pr in valid_01 if pr[0] == p5[0] or pr[1] == p5[1]]
+    non_p = [pr for pr in valid_01 if pr[0] != p5[0] and pr[1] != p5[1]]
+    pool = ret_p if (ret_p and (sp.idx & 2) == 0) else non_p
+    f0, f1 = pool[int(torch.randint(0, len(pool), (1,), generator=g).item())]
+    f2_cands = [p for p in p5 if p not in (f0, f1, p5[2])]
+    f2 = f2_cands[int(torch.randint(0, len(f2_cands), (1,), generator=g).item())]
+    return {0: f1, 1: f0, 2: f2} if swap_bit == 1 else {0: f0, 1: f1, 2: f2}
+
+
+def _simulate_balanced_v2_events(
+    sp: _StatePools, swap_bit: int, bal_seed: int
+) -> tuple[tuple[OrderedEvent, ...], dict[str, str]]:
+    """3-object, 5-person transfer schedule preserving the final transfer across counterfactuals."""
+    g = torch.Generator().manual_seed(bal_seed)
+    p5 = sp.people[:5]
+    rem = max(2, sp.n_updates - 1)
+    raw = [0, 1, *(int(torch.randint(0, 3, (1,), generator=g).item()) for _ in range(rem - 2))]
+    perm_t = torch.randperm(rem, generator=g)
+    flip = (sp.idx // 6) & 1
+    seq = [
+        ((raw[int(perm_t[k].item())] ^ flip) if raw[int(perm_t[k].item())] < 2 else 2)
+        for k in range(rem)
+    ] + [2]
+    target = _sample_balanced_v2_targets(sp, seq, swap_bit, g)
+    owner = {sp.objs[0]: p5[0], sp.objs[1]: p5[1], sp.objs[2]: p5[2]}
+    events = [
+        OrderedEvent(pos, "assign", owner[sp.objs[j]], sp.objs[j], owner[sp.objs[j]])
+        for pos, j in enumerate(_PERM3[sp.idx % 6])
+    ]
+    by_item = {j: [i for i, x in enumerate(seq) if x == j] for j in (0, 1, 2)}
+    for idx_u, it_i in enumerate(seq):
+        it = sp.objs[it_i]
+        cur = owner[it]
+        if idx_u == by_item[it_i][-1]:
+            nxt = target[it_i]
+        else:
+            forb = (
+                {cur, *target.values()}
+                if len(by_item[it_i]) >= 2 and idx_u == by_item[it_i][-2]
+                else {cur}
+            )
+            cands = [p for p in p5 if p not in forb]
+            nxt = cands[int(torch.randint(0, len(cands), (1,), generator=g).item())]
+        events.append(OrderedEvent(idx_u + 3, "transfer", cur, it, nxt, use_pronoun=sp.use_pronoun))
+        owner[it] = nxt
+    events.append(
+        OrderedEvent(
+            len(seq) + 3,
+            "noop",
+            p5[int(torch.randint(0, 5, (1,), generator=g).item())],
+            sp.objs[int(torch.randint(0, 3, (1,), generator=g).item())],
+            sp.locs[-1],
+        )
+    )
+    return tuple(events), owner
+
+
 def _simulate_transfer_events(sp: _StatePools, swap_bit: int) -> tuple[tuple[OrderedEvent, ...], dict[str, str]]:
     if sp.balanced_seed is not None:
-        return _simulate_balanced_transfer_events(sp, swap_bit, sp.balanced_seed)
+        return (
+            _simulate_balanced_v2_events(sp, swap_bit, sp.balanced_seed)
+            if sp.balanced_v2
+            else _simulate_balanced_transfer_events(sp, swap_bit, sp.balanced_seed)
+        )
     p_order = _swap_adjacent_pairs(sp.people) if swap_bit == 1 else sp.people
     events: list[OrderedEvent] = []
     owner: dict[str, str] = {}
@@ -622,7 +707,8 @@ def _build_transfer_swap(sp: _StatePools, cfg: WorldGenConfig, swap_bit: int) ->
 
 def _build_state_update_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, gen: torch.Generator) -> WorldGroup:
     n_updates = max(0, cfg.difficulty)
-    k = max(2, min(4, cfg.num_paths))
+    is_v2 = cfg.variant == "balanced_transfer_v2"
+    k = max(3, min(4, cfg.num_paths)) if is_v2 else max(2, min(4, cfg.num_paths))
     subtask = _parse_update_subtask(cfg.variant)
     sp = _StatePools(
         idx=idx,
@@ -630,15 +716,16 @@ def _build_state_update_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, 
         k=k,
         subtask=subtask,
         use_pronoun=cfg.variant == "pronoun_transfer",
-        people=pick_distinct(lex.people, max(4, k + 2), gen),
+        people=pick_distinct(lex.people, max(5 if is_v2 else 4, k + 2), gen),
         objs=pick_distinct(lex.objects, k, gen),
         locs=pick_distinct(lex.locations, max(4, k + 2), gen),
         cols=pick_distinct(lex.colors, max(4, k + 2), gen),
         balanced_seed=(
             int(torch.randint(1, 2**30, (1,), generator=gen).item())
-            if cfg.variant == "balanced_transfer"
+            if cfg.variant in {"balanced_transfer", "balanced_transfer_v2"}
             else None
         ),
+        balanced_v2=is_v2,
     )
     variations: list[World] = []
     constituents: list[World] = []

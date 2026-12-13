@@ -744,6 +744,17 @@ def attach_recursive_branch(
         recursive_adaptive_halt=spec.use_adaptive_halt,
         recursive_use_relation_match=spec.use_relation_match,
     )
+    # Initialize recursive parameters via a spatial_dim=1 reference so changing `N` (e.g. 8 -> 16)
+    # preserves bitwise-identical shared recursive weights across all 74 tensors.
+    ref_cfg = replace(new_cfg, spatial_dim=1)
+    seed_all(spec.resolved_aux_seed)
+    ref_mod = AROLanguageModel(ref_cfg)
+    ref_rec_state = {
+        k: v
+        for k, v in cast("dict[str, Tensor]", ref_mod.state_dict()).items()
+        if k.startswith("recursive_branch.") or k == "recursive_blend_raw"
+    }
+
     seed_all(spec.resolved_aux_seed)
     upgraded = AROLanguageModel(new_cfg).to(
         device=parent.token_emb.device, dtype=parent.token_emb.dtype
@@ -763,7 +774,12 @@ def attach_recursive_branch(
     ]
     if bad_missing:
         raise ValueError(f"Incompatible parent state transfer: missing={bad_missing}")
-    _ = upgraded.load_state_dict(compatible, strict=False)
+    rec_transfer = {
+        k: v.to(device=parent.token_emb.device, dtype=parent.token_emb.dtype)
+        for k, v in ref_rec_state.items()
+        if k in upgraded_state and upgraded_state[k].shape == v.shape
+    }
+    _ = upgraded.load_state_dict({**compatible, **rec_transfer}, strict=False)
     return upgraded
 
 

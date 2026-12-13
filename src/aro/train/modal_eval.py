@@ -398,37 +398,65 @@ def _aggregate_doc_losses(
     return docs_arr
 
 
+def _score_panel_chunk(
+    model: AROLanguageModel | StandardGPTBaseline,
+    xb: Tensor,
+    yb: Tensor,
+    ctx: _HeavyEvalContext,
+) -> tuple[tuple[float, float, float, float, float], list[float], list[bool]]:
+    lps = _model_log_probs(model, xb)
+    yb_f = yb.reshape(-1)
+    nll_t = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).double().reshape(-1)
+    is_f = ctx.top256_dev[yb_f]
+    chunk_stats = (
+        float((lps.argmax(dim=-1).reshape(-1) == yb_f).sum().item()),
+        float(nll_t[is_f].sum().item()),
+        float(is_f.sum().item()),
+        float(nll_t[~is_f].sum().item()),
+        float((~is_f).sum().item()),
+    )
+    return chunk_stats, _tensor_floats(nll_t), _tensor_bools(yb_f == ctx.eod_id)
+
+
+def _panel_xy_chunks(dev_data: Tensor, seq_len: int, n_targets: int) -> list[tuple[Tensor, Tensor]]:
+    n_win = n_targets // seq_len
+    chunks: list[tuple[Tensor, Tensor]] = [
+        (
+            torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(w0, min(n_win, w0 + 32))], dim=0),
+            torch.stack(
+                [dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(w0, min(n_win, w0 + 32))],
+                dim=0,
+            ),
+        )
+        for w0 in range(0, n_win, 32)
+    ]
+    tail = n_targets - n_win * seq_len
+    if tail > 0:
+        off = n_win * seq_len
+        chunks.append((dev_data[off : off + tail].unsqueeze(0), dev_data[off + 1 : off + 1 + tail].unsqueeze(0)))
+    return chunks
+
+
 @torch.no_grad()
 def _score_dev_panel(
     model: AROLanguageModel | StandardGPTBaseline,
     ctx: _HeavyEvalContext,
 ) -> dict[str, object]:
-    seq_len = ctx.cfg.seq_len
-    n_windows = ctx.cfg.num_lm_targets // seq_len
+    n_targets = min(ctx.cfg.num_lm_targets, int(ctx.dev_data.numel()) - 1)
     per_tok_nll: list[float] = []
     per_tok_eod: list[bool] = []
     stats = [0.0, 0.0, 0.0, 0.0, 0.0]  # hits, f_sum, f_cnt, r_sum, r_cnt
-    for w0 in range(0, n_windows, 32):
-        w1 = min(n_windows, w0 + 32)
-        xb = torch.stack(
-            [ctx.dev_data[i * seq_len : (i + 1) * seq_len] for i in range(w0, w1)], dim=0
-        ).to(dtype=torch.long, device=ctx.dev)
-        yb = torch.stack(
-            [ctx.dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(w0, w1)], dim=0
-        ).to(dtype=torch.long, device=ctx.dev)
-        lps = _model_log_probs(model, xb)
-        yb_f = yb.reshape(-1)
-        nll_t = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).double().reshape(-1)
-        is_f = ctx.top256_dev[yb_f]
-        stats[0] += float((lps.argmax(dim=-1).reshape(-1) == yb_f).sum().item())
-        stats[1] += float(nll_t[is_f].sum().item())
-        stats[2] += float(is_f.sum().item())
-        stats[3] += float(nll_t[~is_f].sum().item())
-        stats[4] += float((~is_f).sum().item())
-        per_tok_nll.extend(_tensor_floats(nll_t))
-        per_tok_eod.extend(_tensor_bools(yb_f == ctx.eod_id))
+    for xb_cpu, yb_cpu in _panel_xy_chunks(ctx.dev_data, ctx.cfg.seq_len, n_targets):
+        cs, nlls, eods = _score_panel_chunk(
+            model, xb_cpu.to(dtype=torch.long, device=ctx.dev), yb_cpu.to(dtype=torch.long, device=ctx.dev), ctx
+        )
+        for k in range(5):
+            stats[k] += cs[k]
+        per_tok_nll.extend(nlls)
+        per_tok_eod.extend(eods)
     mean_nll = float(sum(per_tok_nll)) / float(len(per_tok_nll))
     return {
+        "scored_targets": len(per_tok_nll),
         "dev_nll": mean_nll,
         "dev_bpb": compute_bpb(mean_nll, ctx.split_toks, ctx.split_bytes),
         "dev_ppl": math.exp(min(20.0, mean_nll)),
@@ -494,7 +522,11 @@ def _load_long_docs(path: Path, min_len: int, max_docs: int) -> list[list[int]]:
 
 
 def _load_babi_tasks(
-    data_root: Path, tok: Tokenizer, babi_count: int
+    data_root: Path,
+    tok: Tokenizer,
+    babi_count: int,
+    *,
+    strict_official: bool = False,
 ) -> dict[str, tuple[BabiExample, ...]]:
     if babi_count < 0:
         return {}
@@ -511,6 +543,11 @@ def _load_babi_tasks(
             babi_tasks[tname] = (
                 all_ex if babi_count <= 0 else sample_stratified_babi(all_ex, babi_count, seed=42)
             )
+    if strict_official and (
+        set(babi_tasks) != {"qa1", "qa2", "qa3"} or any(len(v) != 1000 for v in babi_tasks.values())
+    ):
+        counts = {k: len(v) for k, v in babi_tasks.items()}
+        raise ValueError(f"Expected official 1000-example bAbI qa1/qa2/qa3, got {counts}")
     return babi_tasks
 
 
@@ -597,14 +634,20 @@ def _prepare_heavy_context(
     manifest = verify_corpus_manifest(corpus_dir, verify_train=False)
     split_stats = manifest.final if cfg.split_name == "final" else manifest.dev
     dev_data = load_token_tensor(corpus_dir / split_stats.filename)
+    bucket_src = (
+        load_token_tensor(corpus_dir / manifest.dev.filename)
+        if cfg.split_name == "final"
+        else dev_data
+    )
+    bucket_slice = bucket_src[: min(cfg.num_lm_targets, int(bucket_src.numel()))].to(torch.long)
     tok_p = data_root / cfg.tokenizer_relpath
     tok = Tokenizer.from_file(str(tok_p)) if tok_p.exists() else None
     v_size = (
         tok.get_vocab_size()
         if tok is not None
-        else int(dev_data[: cfg.num_lm_targets].to(torch.long).max().item()) + 1
+        else max(int(dev_data.to(torch.long).max().item()), int(bucket_slice.max().item())) + 1
     )
-    freq_counts = torch.bincount(dev_data[: cfg.num_lm_targets].to(torch.long), minlength=v_size)
+    freq_counts = torch.bincount(bucket_slice, minlength=v_size)
     top256 = torch.zeros(v_size, dtype=torch.bool)
     top256[torch.topk(freq_counts, k=min(256, v_size)).indices] = True
     any_obs = any(bool(j.get("run_obs")) for j in jobs)
@@ -841,6 +884,8 @@ class Stage3EvalConfig:
     lm_seq_len: int = 128
     babi_max_examples: int = 100
     swap_groups: int = 64
+    num_resamples: int = 2000
+    strict_official_babi: bool = False
 
     @staticmethod
     def from_payload(raw: dict[str, object]) -> Stage3EvalConfig:
@@ -858,6 +903,8 @@ class Stage3EvalConfig:
             lm_seq_len=int(str(raw.get("lm_seq_len", 128))),
             babi_max_examples=int(str(raw.get("babi_max_examples", 100))),
             swap_groups=int(str(raw.get("swap_groups", 64))),
+            num_resamples=int(str(raw.get("num_resamples", 2000))),
+            strict_official_babi=bool(raw.get("strict_official_babi")),
         )
 
 
@@ -884,6 +931,7 @@ def _build_stage3_suites(
         ("C_p1_lex", DeepSuiteConfig("compositional_joins", "lexical_transfer", ps, ng, 1, 2, seed=115), 1),
         ("C_p1_tmpl", DeepSuiteConfig("compositional_joins", "template_transfer", ps, ng, 1, 2, seed=103), 1),
         ("C_p2_lex", DeepSuiteConfig("compositional_joins", "lexical_transfer", ps, ng, 2, 2, seed=104), 2),
+        ("C_p2_k3_6f", DeepSuiteConfig("compositional_joins", "lexical_transfer", ps, ng, 2, 3, seed=123), 2),
         ("C_p2_same_rel", DeepSuiteConfig("compositional_joins", "lexical_transfer", ps, ng, 2, 2, seed=116, variant="same_relation"), 2),
         ("C_p2_tmpl", DeepSuiteConfig("compositional_joins", "template_transfer", ps, ng, 2, 2, seed=105), 2),
         ("C_p2_tmpl_f2", DeepSuiteConfig("compositional_joins", "template_transfer", ps, ng, 2, 2, seed=117, template_index=1), 2),
@@ -894,6 +942,8 @@ def _build_stage3_suites(
         ("D_u4_extrap", DeepSuiteConfig("state_updates", "structural_extrapolation", ps, ng, 4, 2, seed=109, variant="ownership_transfer"), 1),
         ("D_bal_u2", DeepSuiteConfig("state_updates", "template_transfer", ps, ng, 2, 2, seed=119, variant="balanced_transfer"), 1),
         ("D_bal_u4", DeepSuiteConfig("state_updates", "structural_extrapolation", ps, ng, 4, 2, seed=120, variant="balanced_transfer"), 1),
+        ("D_bal_v2_u3", DeepSuiteConfig("state_updates", "template_transfer", ps, ng, 3, 3, seed=124, variant="balanced_transfer_v2"), 1),
+        ("D_bal_v2_u5", DeepSuiteConfig("state_updates", "structural_extrapolation", ps, ng, 5, 3, seed=125, variant="balanced_transfer_v2"), 1),
         ("E_d0_lex", DeepSuiteConfig("recursive_syntax", "lexical_transfer", ps, ng, 0, 2, seed=121), 1),
         ("E_d2_lex", DeepSuiteConfig("recursive_syntax", "lexical_transfer", ps, ng, 2, 2, seed=122), 1),
         ("E_d0_tmpl", DeepSuiteConfig("recursive_syntax", "template_transfer", ps, ng, 0, 2, seed=110), 1),
@@ -1062,7 +1112,7 @@ def _eval_stage3_depth_interactions(
             (sh_name, base_metrics[sh_name], no_acc[sh_name]),
             (dp_name, base_metrics[dp_name], no_acc[dp_name], t1_acc[dp_name]),
             atomic_acc=base_metrics[atom_name].question_acc,
-            num_resamples=2000,
+            num_resamples=ctx.cfg.num_resamples,
         )
         out[tag] = asdict(rep)
     # Explicit hop-depth traversal contrasts (H2 vs H1 on P2_lex, H3 vs H2 on P3_lex)
@@ -1082,7 +1132,7 @@ def _eval_stage3_depth_interactions(
             paired_bootstrap_diff(
                 tuple(g.question_acc for g in sm_hi.group_scores),
                 tuple(g.question_acc for g in sm_lo.group_scores),
-                num_resamples=2000,
+                num_resamples=ctx.cfg.num_resamples,
                 seed=42,
             )
         )
@@ -1093,35 +1143,40 @@ def _eval_stage3_depth_interactions(
 def _eval_stage3_swaps(
     model: AROLanguageModel, ctx: _Stage3EvalContext
 ) -> dict[str, object]:
+    ctrls = ("counterfactual_donor", "self_swap", "irrelevant_clause", "unrelated_matched_role")
     s_p2 = build_deep_reasoning_suite(
-        DeepSuiteConfig(
-            "compositional_joins",
-            "lexical_transfer",
-            ctx.cfg.pool_split,
-            ctx.cfg.swap_groups,
-            2,
-            2,
-            seed=205,
-        ),
+        DeepSuiteConfig("compositional_joins", "lexical_transfer", ctx.cfg.pool_split, ctx.cfg.swap_groups, 2, 2, seed=205),
         ctx.tok,
     )
-    return {
-        f"p2_lex_{ctrl}": asdict(
-            run_causal_donor_interventions(
-                model,
-                ctx.tok,
-                s_p2.groups,
-                InterventionSpec(
-                    control_kind=ctrl,
-                    round_index=model.cfg.recursive_rounds - 1,
-                    fields_name="all_points",
-                    position_target="supporting",
-                    n_hops=2,
-                ),
+    s_p3 = build_deep_reasoning_suite(
+        DeepSuiteConfig("compositional_joins", "lexical_transfer", ctx.cfg.pool_split, ctx.cfg.swap_groups, 3, 2, seed=206),
+        ctx.tok,
+    )
+    runs: list[tuple[str, DeepReasoningSuite, str, int]] = [
+        ("p2_lex", s_p2, "supporting", 2),
+        ("p3_lex_int", s_p3, "intermediate", 3),
+    ]
+    if model.cfg.recursive_adaptive_halt:
+        runs.append(("p2_lex_auto", s_p2, "supporting", model.cfg.recursive_hops))
+    out: dict[str, object] = {}
+    for prefix, suite_obj, pos_tgt, nh in runs:
+        tgt = "intermediate" if pos_tgt == "intermediate" else "supporting"
+        for ctrl in ctrls:
+            out[f"{prefix}_{ctrl}"] = asdict(
+                run_causal_donor_interventions(
+                    model,
+                    ctx.tok,
+                    suite_obj.groups,
+                    InterventionSpec(
+                        control_kind=ctrl,
+                        round_index=model.cfg.recursive_rounds - 1,
+                        fields_name="all_points",
+                        position_target=tgt,
+                        n_hops=nh,
+                    ),
+                )
             )
-        )
-        for ctrl in ("counterfactual_donor", "self_swap", "irrelevant_clause", "unrelated_matched_role")
-    }
+    return out
 
 
 def _eval_witness_off_d_suites(
@@ -1130,7 +1185,7 @@ def _eval_witness_off_d_suites(
     ab = clone_model_with_overrides(model, witness_hops=0)
     out: dict[str, object] = {}
     for sname, s_obj, _ in ctx.suites:
-        if sname in {"D_u2_tmpl", "D_u4_extrap", "D_bal_u2", "D_bal_u4"}:
+        if sname in {"D_u2_tmpl", "D_u4_extrap", "D_bal_u2", "D_bal_u4", "D_bal_v2_u3", "D_bal_v2_u5"}:
             ex_s = [(g.group_id, ex) for g in s_obj.groups for ex in g.examples]
             seq_s = [ctx.tok.encode(ex.prompt).ids for g in s_obj.groups for ex in g.examples]
             m_d, _, _, _ = _score_stage3_condition(ab, ex_s, seq_s, ctx.dev, _Stage3CondSpec())
@@ -1158,6 +1213,7 @@ def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dic
             "q_only_acc": rep.question_only_acc,
             "recent_loc_acc": rep.most_recent_location_acc,
             "n": rep.num_examples,
+            "per_ok": [int(x) for x in rep.per_example_correct],
         }
         for tname, exs in ctx.babi_tasks.items()
         for rep in (evaluate_babi_examples(model, ctx.tok, exs, checkpoint_label=key),)
@@ -1211,7 +1267,12 @@ def evaluate_stage3_batch(
         tok=tok,
         dev_data=dev_data,
         suites=_build_stage3_suites(tok, dev_data, eff_cfg),
-        babi_tasks=_load_babi_tasks(data_root, tok, eff_cfg.babi_max_examples),
+        babi_tasks=_load_babi_tasks(
+            data_root,
+            tok,
+            eff_cfg.babi_max_examples,
+            strict_official=eff_cfg.strict_official_babi,
+        ),
     )
     return {str(job["key"]): _eval_one_stage3_job(job, ctx) for job in jobs}
 
@@ -1225,7 +1286,7 @@ def evaluate_stage3_batch(
     retries=0,
     scaledown_window=2,
     min_containers=0,
-    max_containers=1,
+    max_containers=5,
     volumes={
         REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
         REMOTE_RUNS_MOUNT: _runs_vol.with_mount_options(read_only=True),
@@ -1252,7 +1313,7 @@ def run_modal_heavy_eval(
     retries=0,
     scaledown_window=2,
     min_containers=0,
-    max_containers=1,
+    max_containers=5,
     volumes={
         REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
         REMOTE_RUNS_MOUNT: _runs_vol.with_mount_options(read_only=True),

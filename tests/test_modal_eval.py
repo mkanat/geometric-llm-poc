@@ -250,12 +250,12 @@ def test_heavy_eval_and_modal_wrapper(
     assert v04_geom["witness_blend_alpha"] is None
     assert "geom" not in cast("dict[str, object]", res["gpt"])
 
-    # Exercise final split, missing tokenizer, missing long_docs/pg19, and `babi_count=0` (all examples)
+    # Exercise final split, partial-window tail scoring, missing tokenizer, missing long_docs/pg19
     cfg_notok = HeavyEvalConfig(
         corpus_subdir="scaling_v1/tiny_fw",
         tokenizer_relpath="scaling_v1/nonexistent.json",
         split_name="final",
-        num_lm_targets=64,
+        num_lm_targets=70,
         seq_len=16,
         long_doc_len=9999,
         long_doc_max=0,
@@ -267,6 +267,7 @@ def test_heavy_eval_and_modal_wrapper(
         cfg=cfg_notok,
         device="cpu",
     )
+    assert cast("dict[str, object]", res_fin["wb_fin"])["scored_targets"] == 70
     assert "dev_nll" in cast("dict[str, object]", res_fin["wb_fin"])
     assert "lc128" not in cast("dict[str, object]", res_fin["wb_fin"])
 
@@ -334,12 +335,8 @@ def test_heavy_eval_trailing_eod_doc_boundary(tmp_path: Path) -> None:
     assert "docs" in cast("dict[str, object]", out["wb_short"])
 
 
-def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(tmp_path: Path) -> None:
     data_root, p_wb, _, p_j5, p_gpt = _make_tiny_eval_workspace(tmp_path)
-    # Save J4 (hops=3, halt=False) and J1 (hops=1, halt=False) to cover all hop/halt branches
     j5_loaded, _ = load_lm_checkpoint(p_j5)
     assert isinstance(j5_loaded, AROLanguageModel)
     p_j4 = tmp_path / "runs" / "j4.pt"
@@ -363,7 +360,7 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
     res = run_modal_stage3_eval.local(
         [
             {"key": "j5", "ckpt_path": str(p_j5), "run_swaps": True},
-            {"key": "j4", "ckpt_path": str(p_j4), "run_swaps": False},
+            {"key": "j4", "ckpt_path": str(p_j4), "run_swaps": True},
             {"key": "j1", "ckpt_path": str(p_j1), "run_swaps": False},
             {"key": "wb_flat", "ckpt_path": str(p_wb), "run_swaps": False, "ablate_witness": True},
             {"key": "gpt", "ckpt_path": str(p_gpt), "run_swaps": False},
@@ -374,24 +371,25 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
     )
     j5_e = cast("dict[str, object]", res["j5"])
     assert j5_e["halt_mode"] == "learned_depth_weighting"
-    assert "p2_lex_counterfactual_donor" in cast("dict[str, object]", j5_e["swaps"])
-    assert "qa1" in cast("dict[str, object]", j5_e["babi"])
-    assert "p1_vs_p2_lex" in cast("dict[str, object]", j5_e["depth_interactions"])
-    assert "hop_contrasts" in cast("dict[str, object]", j5_e["depth_interactions"])
-    assert "D_bal_u2" in cast("dict[str, object]", cast("dict[str, object]", res["wb_flat"])["witness_off_d_suites"])
+    assert {"p2_lex_counterfactual_donor", "p3_lex_int_counterfactual_donor", "p2_lex_auto_counterfactual_donor"} <= set(
+        cast("dict[str, object]", j5_e["swaps"])
+    )
+    assert "per_ok" in cast("dict[str, object]", cast("dict[str, object]", j5_e["babi"])["qa1"])
+    assert {"p1_vs_p2_lex", "hop_contrasts"} <= set(cast("dict[str, object]", j5_e["depth_interactions"]))
+    assert {"D_bal_u2", "D_bal_v2_u3", "D_bal_v2_u5"} <= set(
+        cast("dict[str, object]", cast("dict[str, object]", res["wb_flat"])["witness_off_d_suites"])
+    )
     j5_p2 = cast("dict[str, object]", cast("dict[str, object]", j5_e["suites"])["C_p2_tmpl"])
-    assert "oracle" in j5_p2
-    assert "auto_h3" in j5_p2
-    assert "auto_h4" in j5_p2
-    assert "auto_h3_mean_expected_depth" in j5_p2
+    assert "C_p2_k3_6f" in cast("dict[str, object]", j5_e["suites"])
+    assert {"oracle", "auto_h3", "auto_h4", "auto_h3_mean_expected_depth"} <= set(j5_p2)
     assert "group_accs" in cast("dict[str, object]", j5_p2["oracle"])
 
     j4_e = cast("dict[str, object]", res["j4"])
     assert j4_e["halt_mode"] == "fixed_depth"
+    assert "p3_lex_int_counterfactual_donor" in cast("dict[str, object]", j4_e["swaps"])
+    assert "p2_lex_auto_counterfactual_donor" not in cast("dict[str, object]", j4_e["swaps"])
     assert "p1_vs_p2" in cast("dict[str, object]", j4_e["depth_interactions"])
-    assert "auto_h4" in cast(
-        "dict[str, object]", cast("dict[str, object]", j4_e["suites"])["C_p2_tmpl"]
-    )
+    assert "auto_h4" in cast("dict[str, object]", cast("dict[str, object]", j4_e["suites"])["C_p2_tmpl"])
     assert "auto_h4_mean_expected_depth" not in cast(
         "dict[str, object]", cast("dict[str, object]", j4_e["suites"])["C_p2_tmpl"]
     )
@@ -405,7 +403,32 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
         cast("dict[str, object]", cast("dict[str, object]", res["gpt"])["suites"])["A_lex"],
     )
 
-    # Exercise `babi_max_examples < 0` (skip official bAbI during dev selection)
+
+def test_stage3_strict_official_babi_and_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_root, _, _, _, p_gpt = _make_tiny_eval_workspace(tmp_path)
+    s3_cfg = Stage3EvalConfig(
+        corpus_subdir="scaling_v1/tiny_fw",
+        tokenizer_relpath="scaling_v1/tok.json",
+        num_groups=1,
+        lm_windows=2,
+        lm_seq_len=16,
+        babi_max_examples=0,
+        swap_groups=1,
+    )
+    with pytest.raises(ValueError, match="official 1000-example bAbI"):
+        _ = evaluate_stage3_batch([], data_root=data_root, cfg=replace(s3_cfg, strict_official_babi=True), device="cpu")
+    babi_dir = data_root / "scaling_v1" / "babi"
+    story_block = ("1 Mary moved to the bathroom.\n2 Where is Mary? \tbathroom\t1\n") * 1000
+    for fn in (
+        "qa1_single-supporting-fact_test.txt",
+        "qa2_two-supporting-facts_test.txt",
+        "qa3_three-supporting-facts_test.txt",
+    ):
+        _ = (babi_dir / fn).write_text(story_block, encoding="utf-8")
+    assert evaluate_stage3_batch([], data_root=data_root, cfg=replace(s3_cfg, strict_official_babi=True), device="cpu") == {}
+
     assert (
         cast(
             "dict[str, object]",
@@ -418,8 +441,6 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
         )["babi"]
         == {}
     )
-
-    # Exercise `cfg_payload=None` default dispatch branch + `test` pool_split
     assert Stage3EvalConfig.from_payload({"pool_split": "test"}).pool_split == "test"
     called: list[bool] = []
 

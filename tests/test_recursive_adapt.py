@@ -328,6 +328,23 @@ def test_attach_branch_errors_and_guards(tmp_path: Path, monkeypatch: pytest.Mon
         )
 
 
+def test_attach_branch_spatial_dim_invariant_init(tmp_path: Path) -> None:
+    _, _, tok = _prepare_tiny_scaling_dir(tmp_path)
+    runs_root = tmp_path / "runs"
+    aro_rel, _ = _save_tiny_parents(runs_root, tok.get_vocab_size())
+    aro_parent, _ = load_lm_checkpoint(runs_root / aro_rel)
+    assert isinstance(aro_parent, AROLanguageModel)
+    spec_n = RecursiveAdaptSpec("rn", aro_rel, "c", stage="j4", recursive_channels=8, recursive_struct_heads=2)
+    rec_n4 = attach_recursive_branch(aro_parent, spec_n)
+    rec_n8 = attach_recursive_branch(AROLanguageModel(replace(aro_parent.cfg, spatial_dim=8)), spec_n)
+    sd4 = cast("dict[str, torch.Tensor]", rec_n4.state_dict())
+    sd8 = cast("dict[str, torch.Tensor]", rec_n8.state_dict())
+    rec_keys = [k for k in sd4 if k.startswith("recursive_branch.") or k == "recursive_blend_raw"]
+    assert len(rec_keys) > 0
+    for k in rec_keys:
+        assert torch.equal(sd4[k], sd8[k]), f"Mismatch on {k}"
+
+
 def test_loss_edge_cases_all_unanswerable(tmp_path: Path) -> None:
     _, _, tok = _prepare_tiny_scaling_dir(tmp_path)
     runs_root = tmp_path / "runs"

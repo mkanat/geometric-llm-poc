@@ -5,13 +5,13 @@ Designed for:
   - Local CPU inference and read-only evaluation (checkpoints are saved on CPU preserving exact
     `torch.float32` or `torch.float64` tensors).
   - Zero precision shortcuts: defaults to strict IEEE-754 `float32` (`allow_tf32=False`,
-    `TRITON_DEFAULT_FP_FUSION=0`, zero `bf16` — empirically verified within `1.1e-7` of `fp64`
-    after 13 optimizer steps, vs `bf16`'s 39.4% write-gate gradient error), with full `fp64`
+    `TRITON_DEFAULT_FP_FUSION=0`, `TORCHINDUCTOR_NUMERICS=strict`, zero `bf16`), with full `fp64`
     supported via `precision="fp64"`.
-  - Lowest empirically verified cost per run: `DEFAULT_MODAL_GPU = "L40S"` for strict IEEE FP32
-    (91.6 TFLOPS native FP32 CUDA cores, 48 GB VRAM) and `H100`/`A100-40GB` for full FP64.
-  - Hard cost-protection guardrails: `retries=0`, `min_containers=0`, `scaledown_window=2`,
-    tight per-function `timeout`, persistent compile cache, and explicit cost accounting.
+  - Provisional default GPU: `DEFAULT_MODAL_GPU = "L40S"` for strict IEEE FP32, with controlled
+    same-worker diagnostics and real-batch benchmarking built in.
+  - Ephemeral cost guardrails: `retries=0`, `min_containers=0`, `scaledown_window=2`,
+    tight per-function `timeout` (note: Modal also bills startup/teardown outside `timeout`),
+    strict-precision compile cache namespace, and separated compute vs. projected cost fields.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import modal
 import torch
 
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     backward_loss,
@@ -35,7 +35,15 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
-from aro.train.train_lm import LMTrainConfig, train_language_model
+from aro.train.train_lm import (
+    CudaGraphStepRunner,
+    LMTrainConfig,
+    cosine_lr,
+    load_token_tensor,
+    make_lm_loss_fn,
+    sample_lm_batch,
+    train_language_model,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -54,7 +62,7 @@ DEFAULT_MODAL_GPU = "L40S"
 DEFAULT_CPU_CORES = 4.0
 DEFAULT_MEMORY_GIB = 16.0
 MAX_TIMEOUT_SECONDS = 3600
-COMPILE_CACHE_DIR = f"{REMOTE_RUNS_MOUNT}/.compile_cache"
+COMPILE_CACHE_DIR = f"{REMOTE_RUNS_MOUNT}/.compile_cache_strict"
 
 # Official Modal per-second compute rates (USD / second) for transparent cost accounting.
 GPU_PRICE_PER_SECOND_USD: dict[str, float] = {
@@ -93,6 +101,7 @@ class ModalTrainJobSpec:
     precision: PrecisionMode = "fp32"
     seed: int = 42
     use_compile: bool = False
+    use_cuda_graph: bool = True
     gpu: str = DEFAULT_MODAL_GPU
 
     def to_payload(self) -> dict[str, object]:
@@ -125,6 +134,7 @@ class ModalTrainJobSpec:
             precision="fp64" if prec_raw == "fp64" else "fp32",
             seed=int(str(raw.get("seed", 42))),
             use_compile=bool(raw.get("use_compile")),
+            use_cuda_graph=bool(raw.get("use_cuda_graph", True)),
             gpu=str(raw.get("gpu", DEFAULT_MODAL_GPU)),
         )
 
@@ -146,31 +156,36 @@ class ModalRunResult:
     tokens_seen: int
     tokens_per_sec: float
     elapsed_seconds: float
-    peak_vram_mb: float
-    estimated_cost_usd: float
+    peak_vram_mib: float
+    estimated_train_loop_cost_usd: float
     checkpoint_path: str
     summary_path: str
 
 
 @dataclass(frozen=True, slots=True)
 class ModalBenchResult:
-    """Empirical throughput and projected full-run cost for one GPU + precision configuration."""
+    """Empirical throughput and separated compute/projected USD cost for one GPU + precision."""
 
     gpu_requested: str
     gpu_actual: str
     precision: PrecisionMode
     actual_dtype: str
     use_compile: bool
+    use_cuda_graph: bool
+    data_source: Literal["synthetic", "real"]
     tf32_matmul_enabled: bool
     num_params: int
     batch_size: int
     seq_len: int
+    warmup_steps: int
     timed_steps: int
     compile_warmup_seconds: float
     timed_elapsed_seconds: float
+    benchmark_compute_seconds: float
+    benchmark_compute_cost_usd: float
     steps_per_sec: float
     tokens_per_sec: float
-    peak_vram_mb: float
+    peak_vram_mib: float
     projected_1500_step_seconds: float
     projected_1500_step_cost_usd: float
     final_loss: float
@@ -293,7 +308,13 @@ def reset_gpu_peak_memory(dev: torch.device) -> str:
     return "cpu"
 
 
-def sync_peak_vram_mb(dev: torch.device) -> float:
+def sync_device(dev: torch.device) -> None:
+    """Synchronize the active CUDA stream (no-op on CPU)."""
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+
+
+def sync_peak_vram_mib(dev: torch.device) -> float:
     """Synchronize CUDA stream and return peak allocated VRAM in MiB (0.0 on CPU)."""
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
@@ -325,6 +346,7 @@ def execute_training_job(
     configure_highest_precision()
     dev = resolve_device(device)
     gpu_actual = reset_gpu_peak_memory(dev)
+    seed_all(spec.seed)
     model = build_model_from_spec(spec)
     dtype = resolve_precision_dtype(spec.precision)
     model = model.to(device=dev, dtype=dtype)
@@ -351,9 +373,10 @@ def execute_training_job(
         precision=spec.precision,
         device=str(dev),
         seed=spec.seed,
+        use_cuda_graph=spec.use_cuda_graph,
     )
     summary = train_language_model(model, spec.model_kind, tcfg, forward_fn=fwd_fn)
-    peak_mb = sync_peak_vram_mb(dev)
+    peak_mib = sync_peak_vram_mib(dev)
     first_param = next(model.parameters())
     est_cost = estimate_run_cost_usd(spec.gpu, summary.elapsed_seconds)
     return ModalRunResult(
@@ -370,50 +393,91 @@ def execute_training_job(
         tokens_seen=summary.tokens_seen,
         tokens_per_sec=float(summary.tokens_seen) / max(1e-6, summary.elapsed_seconds),
         elapsed_seconds=summary.elapsed_seconds,
-        peak_vram_mb=peak_mb,
-        estimated_cost_usd=est_cost,
+        peak_vram_mib=peak_mib,
+        estimated_train_loop_cost_usd=est_cost,
         checkpoint_path=str(ckpt_path),
         summary_path=str(hist_path),
     )
 
 
 def _run_bench_steps(
-    step_fn: Callable[[], float],
+    step_fn: Callable[[int], Tensor],
     n_steps: int,
+    start_step: int,
     dev: torch.device,
 ) -> tuple[float, float, float]:
+    sync_device(dev)
     t0 = time.perf_counter()
-    last_loss = 0.0
-    for _ in range(n_steps):
-        last_loss = step_fn()
-    peak_mb = sync_peak_vram_mb(dev)
-    return max(1e-6, time.perf_counter() - t0), peak_mb, last_loss
+    last_loss: Tensor | None = None
+    for idx in range(n_steps):
+        last_loss = step_fn(start_step + idx)
+    peak_mib = sync_peak_vram_mib(dev)
+    elapsed = max(1e-6, time.perf_counter() - t0)
+    loss_val = float(last_loss.item()) if last_loss is not None else 0.0
+    return elapsed, peak_mib, loss_val
+
+
+def _make_batch_provider(
+    spec: ModalTrainJobSpec,
+    vocab_size: int,
+    dev: torch.device,
+    train_data: Tensor | None,
+) -> Callable[[], tuple[Tensor, Tensor]]:
+    gen = torch.Generator(device="cpu").manual_seed(spec.seed)
+    if train_data is None:
+        fixed_xb = torch.randint(0, vocab_size, (spec.batch_size, spec.seq_len), generator=gen).to(dev)
+        fixed_yb = torch.randint(0, vocab_size, (spec.batch_size, spec.seq_len), generator=gen).to(dev)
+        return lambda: (fixed_xb, fixed_yb)
+
+    def _real_batch() -> tuple[Tensor, Tensor]:
+        return sample_lm_batch(train_data, spec.batch_size, spec.seq_len, gen)
+
+    return _real_batch
 
 
 def _make_bench_step_fn(
     model: AROLanguageModel | StandardGPTBaseline,
     spec: ModalTrainJobSpec,
     dev: torch.device,
-) -> Callable[[], float]:
+    *,
+    train_data: Tensor | None,
+) -> Callable[[int], Tensor]:
     fwd_fn = _maybe_compile_forward(model, use_compile=spec.use_compile)
+    loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
     opt = torch.optim.AdamW(model.parameters(), lr=spec.lr, weight_decay=spec.weight_decay)
-    already_lp = isinstance(model, AROLanguageModel) and model.outputs_log_probs
-    vocab_size = model.cfg.vocab_size
-    gen = torch.Generator(device="cpu").manual_seed(spec.seed)
-    xb = torch.randint(0, vocab_size, (spec.batch_size, spec.seq_len), generator=gen).to(dev)
-    yb = torch.randint(0, vocab_size, (spec.batch_size, spec.seq_len), generator=gen).to(dev)
+    next_batch = _make_batch_provider(spec, model.cfg.vocab_size, dev, train_data)
+    use_lr_schedule = train_data is not None
+    lr_cfg = LMTrainConfig(
+        train_bin=Path("unused"),
+        val_bin=Path("unused"),
+        tokenizer_path=Path("unused"),
+        checkpoint_path=Path("unused"),
+        steps=spec.steps,
+        lr=spec.lr,
+        min_lr=spec.min_lr,
+        warmup_steps=spec.warmup_steps,
+    )
+    graph_runner: CudaGraphStepRunner | None = None
+    if spec.use_cuda_graph and dev.type == "cuda":
+        sample_ids = torch.zeros((spec.batch_size, spec.seq_len), dtype=torch.long, device=dev)
+        graph_runner = CudaGraphStepRunner(loss_fn, opt, sample_ids, sample_ids)
 
-    def _one_step() -> float:
-        opt.zero_grad()
-        loss = compute_lm_loss(
-            fwd_fn(xb).reshape(-1, vocab_size),
-            yb.reshape(-1),
-            already_log_probs=already_lp,
-        )
-        backward_loss(loss)
+    def _one_step(step_idx: int) -> Tensor:
+        if use_lr_schedule:
+            lr_now = cosine_lr(step_idx, lr_cfg)
+            for group in opt.param_groups:
+                group["lr"] = lr_now
+        xb, yb = next_batch()
+        if graph_runner is not None:
+            loss = graph_runner.forward_backward(xb, yb)
+        else:
+            opt.zero_grad()
+            loss = loss_fn(xb.to(dev), yb.to(dev))
+            backward_loss(loss)
+            loss = loss.detach()
         _ = torch.nn.utils.clip_grad_norm_(model.parameters(), spec.grad_clip)
         step_optimizer(opt)
-        return float(loss.item())
+        return loss
 
     return _one_step
 
@@ -424,8 +488,9 @@ def benchmark_step_throughput(
     warmup_steps: int = 3,
     timed_steps: int = 10,
     device: str = "auto",
+    data_dir: Path | None = None,
 ) -> ModalBenchResult:
-    """Measure exact forward+backward+AdamW throughput & projected 1,500-step USD cost."""
+    """Measure exact forward+backward+AdamW throughput and separated compute/projected USD cost."""
     if timed_steps <= 0:
         raise ValueError(f"timed_steps must be positive, got {timed_steps}")
     configure_highest_precision()
@@ -433,29 +498,38 @@ def benchmark_step_throughput(
     gpu_actual = reset_gpu_peak_memory(dev)
     seed_all(spec.seed)
 
+    train_data = load_token_tensor(data_dir / "train.bin") if data_dir is not None else None
     model = build_model_from_spec(spec).to(device=dev, dtype=resolve_precision_dtype(spec.precision))
     _ = model.train(mode=True)
-    step_fn = _make_bench_step_fn(model, spec, dev)
-    warmup_s, _, _ = _run_bench_steps(step_fn, warmup_steps, dev)
-    elapsed, peak_mb, last_loss = _run_bench_steps(step_fn, timed_steps, dev)
+    sync_device(dev)
+    t_setup = time.perf_counter()
+    step_fn = _make_bench_step_fn(model, spec, dev, train_data=train_data)
+    sync_device(dev)
+    warmup_s = (time.perf_counter() - t_setup) + _run_bench_steps(step_fn, warmup_steps, 0, dev)[0]
+    elapsed, peak_mib, last_loss = _run_bench_steps(step_fn, timed_steps, warmup_steps, dev)
     sps = float(timed_steps) / elapsed
-    proj_s = 1500.0 / sps + warmup_s
+    proj_s = warmup_s + float(max(0, spec.steps - warmup_steps)) / sps
     return ModalBenchResult(
         gpu_requested=spec.gpu,
         gpu_actual=gpu_actual,
         precision=spec.precision,
         actual_dtype=str(next(model.parameters()).dtype),
         use_compile=spec.use_compile,
+        use_cuda_graph=spec.use_cuda_graph and dev.type == "cuda",
+        data_source="real" if train_data is not None else "synthetic",
         tf32_matmul_enabled=bool(torch.backends.cuda.matmul.allow_tf32),
         num_params=sum(p.numel() for p in model.parameters()),
         batch_size=spec.batch_size,
         seq_len=spec.seq_len,
+        warmup_steps=warmup_steps,
         timed_steps=timed_steps,
         compile_warmup_seconds=warmup_s,
         timed_elapsed_seconds=elapsed,
+        benchmark_compute_seconds=warmup_s + elapsed,
+        benchmark_compute_cost_usd=estimate_run_cost_usd(spec.gpu, warmup_s + elapsed),
         steps_per_sec=sps,
         tokens_per_sec=sps * float(spec.batch_size * spec.seq_len),
-        peak_vram_mb=peak_mb,
+        peak_vram_mib=peak_mib,
         projected_1500_step_seconds=proj_s,
         projected_1500_step_cost_usd=estimate_run_cost_usd(spec.gpu, proj_s),
         final_loss=last_loss,
@@ -463,13 +537,14 @@ def benchmark_step_throughput(
 
 
 def build_modal_image() -> modal.Image:
-    """Build the Python 3.15 CUDA image with strict IEEE Triton flags and persistent compile cache."""
+    """Build the Python 3.15 CUDA image with strict IEEE Inductor/Triton numerics and cache."""
     return (
         modal.Image.debian_slim(python_version="3.15")
         .uv_pip_install("torch==2.15.0", "numpy", "tokenizers", "tqdm")
         .env(
             {
                 "TRITON_DEFAULT_FP_FUSION": "0",
+                "TORCHINDUCTOR_NUMERICS": "strict",
                 "TORCHINDUCTOR_CACHE_DIR": f"{COMPILE_CACHE_DIR}/inductor",
                 "TRITON_CACHE_DIR": f"{COMPILE_CACHE_DIR}/triton",
             }
@@ -525,7 +600,10 @@ def run_modal_training_job(
     scaledown_window=2,
     min_containers=0,
     max_containers=1,
-    volumes={REMOTE_RUNS_MOUNT: _runs_vol},
+    volumes={
+        REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
+        REMOTE_RUNS_MOUNT: _runs_vol,
+    },
 )
 def run_modal_benchmark_job(
     spec_payload: dict[str, object],
@@ -533,12 +611,19 @@ def run_modal_benchmark_job(
     warmup_steps: int = 3,
     timed_steps: int = 10,
     device: str = "auto",
-    commit_cache: bool = True,
+    data_dir: str | None = None,
 ) -> dict[str, object]:
     """Run a tight-timeout throughput and cost benchmark for one GPU + precision configuration."""
     spec = ModalTrainJobSpec.from_payload(spec_payload)
-    result = benchmark_step_throughput(spec, warmup_steps=warmup_steps, timed_steps=timed_steps, device=device)
-    if commit_cache and spec.use_compile:
+    resolved_data = Path(data_dir) if data_dir is not None else None
+    result = benchmark_step_throughput(
+        spec,
+        warmup_steps=warmup_steps,
+        timed_steps=timed_steps,
+        device=device,
+        data_dir=resolved_data,
+    )
+    if spec.use_compile:
         _runs_vol.commit()
     return asdict(result)
 
@@ -546,22 +631,63 @@ def run_modal_benchmark_job(
 def format_benchmark_table(results: list[dict[str, object]]) -> str:
     """Format a compact plain-text cost-and-throughput table across benchmarked Modal GPUs."""
     header = (
-        f"{'GPU (actual)':24s} | {'Prec':4s} | {'Comp':4s} | {'tok/s':>9s} | "
-        + f"{'VRAM MB':>8s} | {'1500-step s':>11s} | {'Est. Cost':>9s}"
+        f"{'GPU (actual)':24s} | {'Prec':4s} | {'Grph':4s} | {'Comp':4s} | {'tok/s':>9s} | "
+        + f"{'VRAM MiB':>8s} | {'1500-step s':>11s} | {'Proj. Cost':>10s}"
     )
     lines = [header, "-" * len(header)]
     for row in results:
         gpu_lbl = f"{row['gpu_requested']} ({row['gpu_actual']})"[:24]
+        grph = "yes" if bool(row.get("use_cuda_graph")) else "no"
         comp = "yes" if bool(row["use_compile"]) else "no"
         tps = float(str(row["tokens_per_sec"]))
-        vram = float(str(row["peak_vram_mb"]))
+        vram = float(str(row["peak_vram_mib"]))
         proj_s = float(str(row["projected_1500_step_seconds"]))
         cost = float(str(row["projected_1500_step_cost_usd"]))
         lines.append(
-            f"{gpu_lbl:24s} | {row['precision']!s:4s} | {comp:4s} | {tps:9,.0f} | "
-            + f"{vram:8.1f} | {proj_s:11.1f} | ${cost:8.4f}"
+            f"{gpu_lbl:24s} | {row['precision']!s:4s} | {grph:4s} | {comp:4s} | {tps:9,.0f} | "
+            + f"{vram:8.1f} | {proj_s:11.1f} | ${cost:9.4f}"
         )
     return "\n".join(lines)
+
+
+def _run_benchmark_cli(  # pragma: no cover
+    mode: str,
+    gpus: str,
+    prec: PrecisionMode,
+    extra: dict[str, object],
+    *,
+    use_compile: bool,
+) -> None:
+    clamped_timeout = max(60, min(240, int(str(extra.get("timeout", 240)))))
+    warmup_steps = int(str(extra.get("warmup_steps", 5 if mode == "bench_real" else 3)))
+    timed_steps = int(str(extra.get("timed_steps", 30 if mode == "bench_real" else 10)))
+    use_cuda_graph = bool(extra.get("use_cuda_graph", True))
+    data_dir = REMOTE_DATA_MOUNT if mode == "bench_real" else None
+    rows: list[dict[str, object]] = []
+    for gpu_raw in (g.strip() for g in gpus.split(",") if g.strip()):
+        spec = ModalTrainJobSpec(
+            run_name=f"{mode}_{gpu_raw}_{prec}",
+            model_kind="aro",
+            model_cfg=default_coexist_6m_cfg(),
+            steps=int(str(extra.get("steps", 1500))),
+            batch_size=int(str(extra.get("batch_size", 32))),
+            seq_len=int(str(extra.get("seq_len", 128))),
+            precision=prec,
+            use_compile=use_compile,
+            use_cuda_graph=use_cuda_graph,
+            gpu=gpu_raw,
+        )
+        fn = run_modal_benchmark_job.with_options(gpu=gpu_raw, timeout=clamped_timeout)
+        rows.append(
+            fn.remote(
+                spec.to_payload(),
+                warmup_steps=warmup_steps,
+                timed_steps=timed_steps,
+                data_dir=data_dir,
+            )
+        )
+    print(format_benchmark_table(rows))
+    print(json.dumps(rows, indent=2))
 
 
 @app.local_entrypoint()
@@ -576,29 +702,16 @@ def main(  # pragma: no cover
     """Ephemeral Modal CLI entrypoint (`uv run modal run src/aro/train/modal_train.py ...`)."""
     prec: PrecisionMode = "fp64" if precision == "fp64" else "fp32"
     extra = cast("dict[str, object]", json.loads(config_json))
-    clamped_timeout = max(60, min(MAX_TIMEOUT_SECONDS, int(str(extra.get("timeout", 900)))))
-    if mode == "benchmark":
-        rows: list[dict[str, object]] = []
-        for gpu_raw in (g.strip() for g in gpus.split(",") if g.strip()):
-            spec = ModalTrainJobSpec(
-                run_name=f"bench_{gpu_raw}_{prec}",
-                model_kind="aro",
-                model_cfg=default_coexist_6m_cfg(),
-                precision=prec,
-                use_compile=use_compile,
-                gpu=gpu_raw,
-            )
-            fn = run_modal_benchmark_job.with_options(gpu=gpu_raw, timeout=180)
-            rows.append(fn.remote(spec.to_payload()))
-        print(format_benchmark_table(rows))
-        print(json.dumps(rows, indent=2))
+    if mode in {"benchmark", "bench_real"}:
+        _run_benchmark_cli(mode, gpus, prec, extra, use_compile=use_compile)
         return
 
-    run_name = str(extra.get("run_name", "aro_coexist_fp64"))
+    clamped_timeout = max(60, min(MAX_TIMEOUT_SECONDS, int(str(extra.get("timeout", 900)))))
+    run_name = str(extra.get("run_name", "aro_coexist_fp32"))
     steps = int(str(extra.get("steps", 1500)))
-    raw_seeds = str(extra.get("seeds", "42"))
-    seed_list = [int(s.strip()) for s in raw_seeds.split(",") if s.strip()]
+    seed_list = [int(s.strip()) for s in str(extra.get("seeds", "42")).split(",") if s.strip()]
     gpu_target = gpus.split(",", maxsplit=1)[0].strip()
+    use_cuda_graph = bool(extra.get("use_cuda_graph", True))
     specs = [
         ModalTrainJobSpec(
             run_name=f"{run_name}_s{sd}",
@@ -608,6 +721,7 @@ def main(  # pragma: no cover
             precision=prec,
             seed=sd,
             use_compile=use_compile,
+            use_cuda_graph=use_cuda_graph,
             gpu=gpu_target,
         ).to_payload()
         for sd in seed_list

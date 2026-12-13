@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast, final
 
 import httpx
 import pytest
@@ -12,7 +13,13 @@ from torch import nn
 
 from aro.cli import load_lm_checkpoint
 from aro.data.corpus import CorpusConfig, prepare_corpus
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.geometry import (
+    alg_gap_log_probs,
+    alg_gap_nll,
+    build_emergent_spatial_frame,
+    zero_sum_contrast_matrix,
+)
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     configure_cpu_threads,
@@ -34,10 +41,19 @@ from aro.train.modal_train import (
     reset_gpu_peak_memory,
     run_modal_benchmark_job,
     run_modal_training_job,
-    sync_peak_vram_mb,
+    sync_device,
+    sync_peak_vram_mib,
 )
+from aro.train.train_lm import (
+    CudaGraphStepRunner,
+    LMTrainConfig,
+    sample_lm_batch,
+    train_language_model,
+)
+from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -101,7 +117,8 @@ def test_modal_job_spec_cost_model_builders_and_cuda_stats(monkeypatch: pytest.M
 
     # Exercise CUDA stats helpers without needing physical CUDA GPU
     assert reset_gpu_peak_memory(torch.device("cpu")) == "cpu"
-    assert sync_peak_vram_mb(torch.device("cpu")) == pytest.approx(0.0)
+    sync_device(torch.device("cpu"))
+    assert sync_peak_vram_mib(torch.device("cpu")) == pytest.approx(0.0)
 
     def _noop_dev(_d: torch.device) -> None:
         return None
@@ -117,7 +134,8 @@ def test_modal_job_spec_cost_model_builders_and_cuda_stats(monkeypatch: pytest.M
     monkeypatch.setattr(torch.cuda, "synchronize", _noop_dev)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", _mock_vram)
     assert reset_gpu_peak_memory(torch.device("cuda")) == "Mock H100"
-    assert sync_peak_vram_mb(torch.device("cuda")) == pytest.approx(512.0)
+    sync_device(torch.device("cuda"))
+    assert sync_peak_vram_mib(torch.device("cuda")) == pytest.approx(512.0)
     assert build_modal_image() is not None
 
 
@@ -201,8 +219,10 @@ def test_modal_local_training_and_fp64_checkpoint_roundtrip(
     assert committed == [True]
     assert res_dict["actual_dtype"] == "torch.float64"
     assert res_dict["tf32_matmul_enabled"] is False
-    assert float(str(res_dict["estimated_cost_usd"])) > 0.0
+    assert float(str(res_dict["estimated_train_loop_cost_usd"])) > 0.0
 
+    # Disturb global RNG before re-running the same seed to verify exact init reproducibility.
+    _ = torch.randn(64, 64)
     loaded_fp64, kind = load_lm_checkpoint(tmp_path / "runs" / "tiny_fp64.pt")
     assert kind == "aro"
     assert isinstance(loaded_fp64, AROLanguageModel)
@@ -220,6 +240,9 @@ def test_modal_local_training_and_fp64_checkpoint_roundtrip(
         commit_volume=False,
     )
     assert res_no_commit["run_name"] == "tiny_fp64"
+    assert float(str(res_no_commit["final_val_loss"])) == pytest.approx(
+        float(str(res_dict["final_val_loss"])), abs=1e-12
+    )
     assert len(committed) == 1
 
 
@@ -232,11 +255,22 @@ def test_modal_local_benchmark_and_gpt_fp32(
 
     with pytest.raises(ValueError, match="positive"):
         _ = benchmark_step_throughput(spec, warmup_steps=0, timed_steps=0, device="cpu")
-    bench_row = run_modal_benchmark_job.local(spec.to_payload(), warmup_steps=1, timed_steps=2, device="cpu", commit_cache=False)
+    bench_row = run_modal_benchmark_job.local(spec.to_payload(), warmup_steps=0, timed_steps=2, device="cpu")
     assert bench_row["actual_dtype"] == "torch.float64"
+    assert bench_row["data_source"] == "synthetic"
+    assert float(str(bench_row["benchmark_compute_cost_usd"])) > 0.0
     table = format_benchmark_table([bench_row])
     assert "A100-40GB" in table
     assert "fp64" in table
+
+    real_bench = run_modal_benchmark_job.local(
+        spec.to_payload(),
+        warmup_steps=1,
+        timed_steps=2,
+        device="cpu",
+        data_dir=str(data_dir),
+    )
+    assert real_bench["data_source"] == "real"
 
     # Exercise per-layer ARO compile + cache commit branch
     committed: list[bool] = []
@@ -247,9 +281,7 @@ def test_modal_local_benchmark_and_gpt_fp32(
 
     monkeypatch.setattr(torch, "compile", _passthrough_compile)
     compiled_aro = replace(spec, use_compile=True)
-    _ = run_modal_benchmark_job.local(
-        compiled_aro.to_payload(), warmup_steps=1, timed_steps=1, device="cpu", commit_cache=True
-    )
+    _ = run_modal_benchmark_job.local(compiled_aro.to_payload(), warmup_steps=1, timed_steps=1, device="cpu")
     assert committed == [True]
 
     def _mock_compile(mod: AROLanguageModel | StandardGPTBaseline) -> object:
@@ -270,5 +302,220 @@ def test_modal_local_benchmark_and_gpt_fp32(
         use_compile=True,
         gpu="L4",
     )
+    gpt_bench = benchmark_step_throughput(gpt_spec, warmup_steps=1, timed_steps=1, device="cpu")
+    assert gpt_bench.actual_dtype == "torch.float32"
     gpt_res = execute_training_job(gpt_spec, data_dir=data_dir, output_dir=tmp_path / "runs_gpt", device="cpu")
     assert gpt_res.actual_dtype == "torch.float32"
+
+
+def test_sample_lm_batch_boundary() -> None:
+    tiny_seq = torch.tensor([0, 1, 2, 3, 4], dtype=torch.uint16)
+    xb, yb = sample_lm_batch(tiny_seq, batch_size=2, seq_len=4, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(xb[0], torch.tensor([0, 1, 2, 3], dtype=torch.long))
+    assert torch.equal(yb[0], torch.tensor([1, 2, 3, 4], dtype=torch.long))
+
+
+def test_alg_gap_nll_exact_equivalence() -> None:
+    d2_vals = [[[0.5, 0.5, 1.2, 2.7], [1.0, 0.2, 0.2, 0.9]]]
+    targets = torch.tensor([[1, 3]], dtype=torch.long)
+    d2_ref = torch.tensor(d2_vals, dtype=torch.float64, requires_grad=True)
+    gamma_ref = torch.tensor(8.5, dtype=torch.float64, requires_grad=True)
+    lp_ref = alg_gap_log_probs(d2_ref, gamma_ref, log2_power=5)
+    loss_ref = compute_lm_loss(lp_ref.reshape(-1, 4), targets.reshape(-1), already_log_probs=True)
+    g_d2_ref, g_gam_ref = torch.autograd.grad(loss_ref, (d2_ref, gamma_ref))
+
+    d2_opt = torch.tensor(d2_vals, dtype=torch.float64, requires_grad=True)
+    gamma_opt = torch.tensor(8.5, dtype=torch.float64, requires_grad=True)
+    loss_opt = alg_gap_nll(d2_opt, targets, gamma_opt, log2_power=5)
+    g_d2_opt, g_gam_opt = torch.autograd.grad(loss_opt, (d2_opt, gamma_opt))
+
+    assert loss_opt.item() == pytest.approx(loss_ref.item(), abs=1e-14)
+    assert torch.allclose(g_d2_opt, g_d2_ref, atol=1e-13, rtol=1e-13)
+    assert torch.allclose(g_gam_opt, g_gam_ref, atol=1e-13, rtol=1e-13)
+
+
+def test_aro_lm_forward_loss_exact_equivalence() -> None:
+    for mode in ("alg_gap", "softmax"):
+        seed_all(7)
+        cfg = AROLMConfig(
+            vocab_size=32,
+            max_seq_len=12,
+            num_channels=8,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=0,
+            use_bipolar_roles=False,
+            use_spatial_frame=False,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode=mode,
+            use_witness=True,
+            witness_hops=2,
+            witness_heads=2,
+            witness_match_channels=4,
+        )
+        mod = AROLanguageModel(cfg).to(dtype=torch.float64)
+        ids = torch.randint(0, 32, (2, 6), generator=torch.Generator().manual_seed(11))
+        tgt = torch.randint(0, 32, (2, 6), generator=torch.Generator().manual_seed(12))
+        l_ref = compute_lm_loss(
+            mod.forward(ids).reshape(-1, 32), tgt.reshape(-1), already_log_probs=mod.outputs_log_probs
+        )
+        g_ref = torch.autograd.grad(l_ref, tuple(mod.parameters()))
+        l_dir = mod.forward_loss(ids, tgt)
+        g_dir = torch.autograd.grad(l_dir, tuple(mod.parameters()))
+        assert l_dir.item() == pytest.approx(l_ref.item(), abs=1e-13)
+        for gr, gd in zip(g_ref, g_dir, strict=True):
+            assert torch.allclose(gd, gr, atol=1e-12, rtol=1e-12)
+
+
+def test_frame_and_witness_cache_equivalence() -> None:
+    emb = torch.randn(32, 8, 4, dtype=torch.float64)
+    contrasts = zero_sum_contrast_matrix(4, 32)
+    f_full = build_emergent_spatial_frame(emb, contrasts, compute_axes=True)
+    f_fast = build_emergent_spatial_frame(emb, contrasts, compute_axes=False)
+    assert f_fast.q_axes.shape == (0, 4)
+    assert torch.equal(f_fast.vocab_centroid, f_full.vocab_centroid)
+    assert torch.equal(f_fast.vocab_scale, f_full.vocab_scale)
+    assert torch.equal(f_fast.coord_scale, f_full.coord_scale)
+
+    wit = GeometricWitnessLayer(
+        GeometricWitnessConfig(num_channels=8, n_heads=2, match_channels=4, recency_tiebreak=0.0)
+    ).to(dtype=torch.float64)
+    x_q = torch.randn(2, 6, 8, 4, dtype=torch.float64)
+    x_src = torch.randn(2, 6, 8, 4, dtype=torch.float64)
+    cache = wit.prepare_source_cache(x_src, vocab_centroid=f_fast.vocab_centroid, vocab_scale=f_fast.vocab_scale)
+    y_cached, c_cached = wit.forward_with_match(
+        x_q, vocab_centroid=f_fast.vocab_centroid, vocab_scale=f_fast.vocab_scale, witness_source=cache
+    )
+    y_plain, c_plain = wit.forward_with_match(
+        x_q, vocab_centroid=f_fast.vocab_centroid, vocab_scale=f_fast.vocab_scale, witness_source=x_src
+    )
+    assert torch.allclose(y_cached, y_plain, atol=1e-14)
+    assert torch.allclose(c_cached, c_plain, atol=1e-14)
+
+
+@final
+class _MockCudaStream:
+    device: object
+
+    def __init__(self, device: object = None) -> None:
+        self.device = device
+
+    def wait_stream(self, _other: object) -> None:
+        return None
+
+
+def _patch_mock_cuda(monkeypatch: pytest.MonkeyPatch, replays: list[int]) -> None:
+    @final
+    class _MockCudaGraph:
+        def replay(self) -> None:
+            replays.append(1)
+
+    def _cur_stream(device: object = None) -> _MockCudaStream:
+        return _MockCudaStream(device)
+
+    def _ctx(_obj: object) -> nullcontext[None]:
+        return nullcontext()
+
+    def _noop(_d: object) -> None:
+        return None
+
+    def _gpu_name(_d: object) -> str:
+        return "Mock GPU"
+
+    def _gpu_mem(_d: object) -> int:
+        return 1024 * 1024 * 64
+
+    monkeypatch.setattr(torch.cuda, "Stream", _MockCudaStream)
+    monkeypatch.setattr(torch.cuda, "current_stream", _cur_stream)
+    monkeypatch.setattr(torch.cuda, "stream", _ctx)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _MockCudaGraph)
+    monkeypatch.setattr(torch.cuda, "graph", _ctx)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", _noop)
+    monkeypatch.setattr(torch.cuda, "get_device_name", _gpu_name)
+    monkeypatch.setattr(torch.cuda, "synchronize", _noop)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", _gpu_mem)
+
+
+def _redirect_cuda_allocs_to_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_zeros = cast("Callable[..., torch.Tensor]", torch.zeros)
+    orig_to = cast("Callable[..., nn.Module]", torch.nn.Module.to)
+    orig_tensor_to = cast("Callable[..., torch.Tensor]", torch.Tensor.to)
+
+    def _cpu_zeros(*args: object, **kwargs: object) -> torch.Tensor:
+        if kwargs.get("device") == torch.device("cuda"):
+            kwargs["device"] = torch.device("cpu")
+        return orig_zeros(*args, **kwargs)
+
+    def _cpu_mod_to(self_mod: nn.Module, *args: object, **kwargs: object) -> nn.Module:
+        if kwargs.get("device") == torch.device("cuda"):
+            kwargs["device"] = torch.device("cpu")
+        return orig_to(self_mod, *args, **kwargs)
+
+    def _cpu_tensor_to(self_t: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        new_args = tuple(torch.device("cpu") if a == torch.device("cuda") else a for a in args)
+        if kwargs.get("device") == torch.device("cuda"):
+            kwargs["device"] = torch.device("cpu")
+        return orig_tensor_to(self_t, *new_args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", _cpu_zeros)
+    monkeypatch.setattr(torch.nn.Module, "to", _cpu_mod_to)
+    monkeypatch.setattr(torch.Tensor, "to", _cpu_tensor_to)
+
+
+def test_cuda_graph_step_runner_and_train_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replays: list[int] = []
+    _patch_mock_cuda(monkeypatch, replays)
+
+    mod = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32,
+            max_seq_len=12,
+            num_channels=8,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=0,
+            use_bipolar_roles=False,
+            use_spatial_frame=False,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+        )
+    )
+    opt = torch.optim.AdamW(mod.parameters(), lr=1e-3)
+    xb = torch.randint(0, 32, (2, 6))
+    yb = torch.randint(0, 32, (2, 6))
+    runner = CudaGraphStepRunner(mod.forward_loss, opt, xb, yb)
+    out_loss = runner.forward_backward(xb, yb)
+    assert out_loss.ndim == 0
+    assert len(replays) == 1
+
+    data_dir = _tiny_corpus(tmp_path)
+    _redirect_cuda_allocs_to_cpu(monkeypatch)
+    spec = _tiny_aro_spec()
+    res_g = benchmark_step_throughput(spec, warmup_steps=1, timed_steps=1, device="cuda")
+    assert res_g.use_cuda_graph is True
+    assert res_g.peak_vram_mib == pytest.approx(64.0)
+
+    tcfg = LMTrainConfig(
+        train_bin=data_dir / "train.bin",
+        val_bin=data_dir / "val.bin",
+        tokenizer_path=data_dir / "tokenizer.json",
+        checkpoint_path=tmp_path / "g.pt",
+        seq_len=10,
+        batch_size=2,
+        steps=1,
+        eval_every=1,
+        eval_batches=1,
+        precision="fp32",
+        device="cuda",
+        use_cuda_graph=True,
+    )
+    summary = train_language_model(build_model_from_spec(spec), "aro", tcfg)
+    assert summary.tokens_seen == 20
+    assert len(replays) >= 4

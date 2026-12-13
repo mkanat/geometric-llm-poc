@@ -24,6 +24,7 @@ from torch.nn import functional as fn
 
 from aro.geometry import (
     alg_gap_log_probs,
+    alg_gap_nll,
     alg_gap_weights,
     alg_positive,
     build_emergent_spatial_frame,
@@ -325,6 +326,11 @@ class AROLanguageModel(nn.Module):
         return self.cfg.readout_mode == "alg_gap"
 
     @property
+    def _needs_spatial_axes(self) -> bool:
+        """Whether emergent Gram-Schmidt spatial axes `Q` are consumed by this config."""
+        return self.cfg.use_bipolar_roles or (self.cfg.scalar_dim > 0 and self.cfg.use_spatial_frame)
+
+    @property
     def aro_layers(self) -> tuple[AROLayer, ...]:
         """Typed tuple of causal `AROLayer` blocks in stack order."""
         return tuple(self._typed_layers)
@@ -384,12 +390,15 @@ class AROLanguageModel(nn.Module):
             return pred_stack
         x_wit = x0
         match_conf = torch.zeros(x0.shape[:2], device=x0.device, dtype=work_float_dtype(x0.dtype))
+        source_cache = self.witness_layer.prepare_source_cache(
+            x0, vocab_centroid=frame.vocab_centroid, vocab_scale=frame.vocab_scale
+        )
         for hop_idx in range(self.cfg.witness_hops):
             x_wit, hop_conf = self.witness_layer.forward_with_match(
                 x_wit,
                 vocab_centroid=frame.vocab_centroid,
                 vocab_scale=frame.vocab_scale,
-                witness_source=x0,
+                witness_source=source_cache,
                 is_followup_hop=hop_idx > 0,
             )
             match_conf = torch.maximum(match_conf, hop_conf)
@@ -443,7 +452,9 @@ class AROLanguageModel(nn.Module):
         token_ids: Tensor,
         emb: Tensor,
     ) -> tuple[Tensor, Tensor | None, EmergentSpatialFrame]:
-        frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
+        frame = build_emergent_spatial_frame(
+            emb, self.frame_contrasts, compute_axes=self._needs_spatial_axes
+        )
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
         x0 = emb[token_ids]
         x = x0
@@ -527,7 +538,9 @@ class AROLanguageModel(nn.Module):
     ) -> LMWorkspaceOutput:
         """Run full causal ARO-LM forward pass returning workspace diagnostics and probabilities."""
         emb = self.token_emb if emb_override is None else emb_override
-        frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
+        frame = build_emergent_spatial_frame(
+            emb, self.frame_contrasts, compute_axes=self._needs_spatial_axes
+        )
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
         x0 = emb[token_ids]
         x = x0
@@ -564,6 +577,16 @@ class AROLanguageModel(nn.Module):
             layer_diagnostics=diagnostics,
             recursive_states=rec_states,
         )
+
+    def forward_loss(self, token_ids: Tensor, targets: Tensor) -> Tensor:
+        """Compute exact training NLL loss without materializing full `(B, L, V)` log-probs."""
+        pred_pts, emb, v_scale = self._forward_points(token_ids)
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, v_scale)
+        if self.cfg.readout_mode == "alg_gap":
+            gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
+            return alg_gap_nll(d2_hat, targets, gamma, log2_power=self.cfg.readout_log2_power)
+        logits = self._metric_readout_from_d2(d2_hat)
+        return fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
 
     @override
     def forward(

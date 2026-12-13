@@ -6,7 +6,7 @@ import json
 import math
 import time
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast, final
 
 import torch
 from tokenizers import Tokenizer
@@ -57,6 +57,7 @@ class LMTrainConfig:
     device: str = "auto"
     num_threads: int = 16
     seed: int = 42
+    use_cuda_graph: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +101,7 @@ def sample_lm_batch(
     generator: torch.Generator,
 ) -> tuple[Tensor, Tensor]:
     """Sample `(inputs, targets)` of shape `(batch_size, seq_len)` from 1D token `data`."""
-    max_start = data.shape[0] - seq_len - 1
+    max_start = data.shape[0] - seq_len
     starts = torch.randint(0, max_start, (batch_size,), generator=generator)
     offsets = torch.arange(seq_len + 1, dtype=torch.long).unsqueeze(0)
     windows = data[starts.unsqueeze(1) + offsets].to(torch.long)
@@ -216,14 +217,83 @@ def _save_checkpoint(
         _ = cfg.history_path.write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
 
 
+@final
+class CudaGraphStepRunner:
+    """Fixed-shape CUDA Graph capture/replay wrapper for exact forward+loss+backward.
+
+    Eliminates per-step CPU kernel-launch overhead with bitwise-zero numerical difference
+    while keeping gradient clipping, cosine LR updates, and AdamW outside the graph.
+    """
+
+    _static_xb: Tensor
+    _static_yb: Tensor
+    _static_loss: Tensor
+    _graph: torch.cuda.CUDAGraph
+
+    def __init__(
+        self,
+        loss_fn: Callable[[Tensor, Tensor], Tensor],
+        opt: torch.optim.Optimizer,
+        sample_xb: Tensor,
+        sample_yb: Tensor,
+    ) -> None:
+        """Warm up on a side stream and capture fixed-shape zero_grad + forward + backward."""
+        self._static_xb = sample_xb.clone()
+        self._static_yb = sample_yb.clone()
+        dev = self._static_xb.device
+        side = torch.cuda.Stream(device=dev)
+        cur = torch.cuda.current_stream(device=dev)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            for _ in range(3):
+                opt.zero_grad(set_to_none=False)
+                backward_loss(loss_fn(self._static_xb, self._static_yb))
+        cur.wait_stream(side)
+        self._graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self._graph):
+            opt.zero_grad(set_to_none=False)
+            self._static_loss = loss_fn(self._static_xb, self._static_yb)
+            backward_loss(self._static_loss)
+
+    def forward_backward(self, xb: Tensor, yb: Tensor) -> Tensor:
+        """Copy batch into static GPU buffers, replay captured forward+backward, return loss."""
+        _ = self._static_xb.copy_(xb, non_blocking=True)
+        _ = self._static_yb.copy_(yb, non_blocking=True)
+        self._graph.replay()
+        return self._static_loss.detach()
+
+
+def make_lm_loss_fn(
+    model: AROLanguageModel | StandardGPTBaseline,
+    forward_fn: Callable[[Tensor], Tensor],
+    *,
+    use_direct_loss: bool,
+) -> Callable[[Tensor, Tensor], Tensor]:
+    """Build a `(xb, yb) -> scalar_loss` callable using direct `alg_gap_nll` when eligible."""
+    if use_direct_loss and isinstance(model, AROLanguageModel):
+        return model.forward_loss
+    already_lp = _is_log_prob_model(model)
+
+    def _loss_from_logits(xb: Tensor, yb: Tensor) -> Tensor:
+        logits = forward_fn(xb)
+        return compute_lm_loss(
+            logits.reshape(-1, logits.shape[-1]),
+            yb.reshape(-1),
+            already_log_probs=already_lp,
+        )
+
+    return _loss_from_logits
+
+
 @dataclass(frozen=True, slots=True)
 class _StepRunner:
-    """Bundled model, compiled forward callable, and optimizer for training steps."""
+    """Bundled model, loss callable, optimizer, and optional CUDA Graph runner."""
 
     model: AROLanguageModel | StandardGPTBaseline
-    forward_fn: Callable[[Tensor], Tensor]
+    loss_fn: Callable[[Tensor, Tensor], Tensor]
     opt: torch.optim.Optimizer
     device: torch.device
+    graph_runner: CudaGraphStepRunner | None = None
 
 
 def _run_train_step(
@@ -231,23 +301,21 @@ def _run_train_step(
     train_data: Tensor,
     cfg: LMTrainConfig,
     generator: torch.Generator,
-) -> float:
-    """Execute one full-precision forward/backward/clip/optimizer step and return scalar loss."""
+) -> Tensor:
+    """Execute one full-precision forward/backward/clip/optimizer step returning detached scalar loss."""
     xb, yb = sample_lm_batch(train_data, cfg.batch_size, cfg.seq_len, generator)
-    xb_dev = xb.to(runner.device)
-    yb_dev = yb.to(runner.device)
-    already_lp = _is_log_prob_model(runner.model)
-    runner.opt.zero_grad()
-    logits = runner.forward_fn(xb_dev)
-    loss = compute_lm_loss(
-        logits.reshape(-1, logits.shape[-1]),
-        yb_dev.reshape(-1),
-        already_log_probs=already_lp,
-    )
-    backward_loss(loss)
+    if runner.graph_runner is not None:
+        loss = runner.graph_runner.forward_backward(xb, yb)
+    else:
+        xb_dev = xb.to(runner.device)
+        yb_dev = yb.to(runner.device)
+        runner.opt.zero_grad()
+        loss = runner.loss_fn(xb_dev, yb_dev)
+        backward_loss(loss)
+        loss = loss.detach()
     _ = torch.nn.utils.clip_grad_norm_(runner.model.parameters(), cfg.grad_clip)
     step_optimizer(runner.opt)
-    return float(loss.item())
+    return loss
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,11 +376,24 @@ def _prepare_training_runner(
     configure_cpu_threads(dev, cfg.num_threads)
     seed_all(cfg.seed)
     model = model.to(device=dev, dtype=resolve_precision_dtype(cfg.precision))
+    _ = model.train(mode=True)
+    use_direct_loss = isinstance(model, AROLanguageModel) and (
+        forward_fn is None or forward_fn == model.forward
+    )
+    loss_fn = make_lm_loss_fn(
+        model, forward_fn if forward_fn is not None else model.forward, use_direct_loss=use_direct_loss
+    )
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    graph_runner: CudaGraphStepRunner | None = None
+    if cfg.use_cuda_graph and dev.type == "cuda":
+        sample_ids = torch.zeros((cfg.batch_size, cfg.seq_len), dtype=torch.long, device=dev)
+        graph_runner = CudaGraphStepRunner(loss_fn, opt, sample_ids, sample_ids)
     runner = _StepRunner(
         model=model,
-        forward_fn=forward_fn if forward_fn is not None else model.forward,
-        opt=torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay),
+        loss_fn=loss_fn,
+        opt=opt,
         device=dev,
+        graph_runner=graph_runner,
     )
     return model, runner
 
@@ -338,7 +419,7 @@ def train_language_model(
     _ = model.train(mode=True)
     for step in range(1, cfg.steps + 1):
         _set_lr(runner.opt, cosine_lr(step - 1, cfg))
-        train_loss = _run_train_step(runner, train_data, cfg, gen)
+        train_loss_t = _run_train_step(runner, train_data, cfg, gen)
         steps_since_eval += 1
 
         if step == 1 or step % cfg.eval_every == 0 or step == cfg.steps:
@@ -348,7 +429,7 @@ def train_language_model(
             val_loss = evaluate_lm(model, val_data, cfg)
             entry = LMTrainStepLog(
                 step=step,
-                train_loss=train_loss,
+                train_loss=float(train_loss_t.item()),
                 val_loss=val_loss,
                 val_ppl=math.exp(min(20.0, val_loss)),
                 tokens_per_sec=tps,

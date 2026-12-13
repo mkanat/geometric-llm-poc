@@ -455,16 +455,13 @@ class MetricGapAttention(nn.Module):
 
     def _compute_normalized_distances_sq(
         self,
-        x: Tensor,
+        x_rel: Tensor,
         ref_scale: Tensor | None,
         frame_axes: Tensor | None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | None]:
         """Compute `(d2_sem, d2_hat, d_scale, u, r_pos)` without premature sqrt."""
-        batch, seq_len, _, dim = x.shape
-        work_dtype = work_float_dtype(x.dtype)
-        # Subtract strictly causal position-0 anchor before linear channel projection
-        # so global translations cancel prior to fp32/bf16 rounding.
-        x_rel = x - x[:, :1, :, :]
+        batch, seq_len, _, dim = x_rel.shape
+        work_dtype = work_float_dtype(x_rel.dtype)
         u = (
             _apply_channel_matrix(self.w_proj, x_rel)
             .view(batch, seq_len, self.n_metric_heads, self.metric_head_ch, dim)
@@ -560,11 +557,10 @@ class MetricGapAttention(nn.Module):
         return d2_hat_2, alpha_step2, telemetry
 
     def _aggregate_vectors(
-        self, x: Tensor, alpha: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        self, x: Tensor, x_rel: Tensor, alpha: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
         """Aggregate displacement vectors `sum_j alpha_ij (V_j - V_i)` equivariantly."""
         batch, seq_len, _, dim = x.shape
-        x_rel = x - x[:, :1, :, :]
         v_raw = _apply_channel_matrix(self.w_v, x_rel).view(
             batch, seq_len, self.n_heads, self.head_ch, dim
         )
@@ -576,7 +572,7 @@ class MetricGapAttention(nn.Module):
             .reshape(batch, seq_len, self.n_heads * self.head_ch, dim)
         )
         dx = _apply_channel_matrix(self.w_out, agg)
-        return x + self.res_alpha_vec.to(x.dtype) * dx, x_rel, v_raw, agg
+        return x + self.res_alpha_vec.to(x.dtype) * dx, v_raw, agg
 
     def _attention_core(
         self,
@@ -586,8 +582,10 @@ class MetricGapAttention(nn.Module):
     ) -> tuple[Tensor, Tensor | None, _AttnCoreStats]:
         """Run unified metric attention returning `(x_out, s_out, raw_stats)`."""
         work_dtype = work_float_dtype(x.dtype)
+        # Subtract strictly causal position-0 anchor once and reuse across metric & value projections.
+        x_rel = x - x[:, :1, :, :]
         d2_sem, d2_hat, d_scale, u, r_pos = self._compute_normalized_distances_sq(
-            x, call.ref_scale, call.frame_axes
+            x_rel, call.ref_scale, call.frame_axes
         )
 
         s_normed: Tensor | None = None
@@ -612,7 +610,7 @@ class MetricGapAttention(nn.Module):
             d_hat = safe_sqrt(d2_hat)
             alpha = self._compute_exp_weights(self.radial_kernel, d_hat, call.attn_mask)
 
-        x_out, x_rel, v_proj, agg = self._aggregate_vectors(x, alpha)
+        x_out, v_proj, agg = self._aggregate_vectors(x, x_rel, alpha)
         s_out = (
             self.scalar_branch.update(s, s_normed, alpha, (d_hat, d2_hat))
             if (self.scalar_branch is not None and s is not None and s_normed is not None)

@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol, cast, final, override
 
 import torch
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
+    from torch.autograd.function import FunctionCtx
 
 
 def work_float_dtype(dtype: torch.dtype) -> torch.dtype:
@@ -25,20 +28,19 @@ def work_float_dtype(dtype: torch.dtype) -> torch.dtype:
 def safe_sqrt(x: Tensor, min_val: float = 1e-30) -> Tensor:
     """Compute exact sqrt(x) for x > min_val and 0 elsewhere with finite zero grad.
 
-    Using double `torch.where` keeps `torch.compile` (Inductor AVX-512 fusion)
-    free of graph breaks while avoiding both `+ eps` scale bias and `0 * inf`
-    NaN gradients at exact zeros (such as diagonal distances D_ii = 0).
+    Using double `torch.where` with scalar broadcasts avoids allocating full-sized
+    constant tensors while keeping graphs break-free and preserving zero grad at exact zeros.
     """
     mask = x > min_val
-    safe_x = torch.where(mask, x, torch.ones_like(x))
-    return torch.where(mask, torch.sqrt(safe_x), torch.zeros_like(x))
+    safe_x = torch.where(mask, x, 1.0)
+    return torch.where(mask, torch.sqrt(safe_x), 0.0)
 
 
 def safe_div(num: Tensor, den: Tensor, min_den: float = 1e-30) -> Tensor:
     """Perform scale-faithful guarded division (exact wherever |den| > min_den)."""
     mask = den.abs() > min_den
-    safe_den = torch.where(mask, den, torch.ones_like(den))
-    return torch.where(mask, num / safe_den, torch.zeros_like(num))
+    safe_den = torch.where(mask, den, 1.0)
+    return torch.where(mask, num / safe_den, 0.0)
 
 
 def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
@@ -113,17 +115,34 @@ def zero_sum_contrast_matrix(num_axes: int, num_points: int, *, seed: int = 777)
     return safe_div(centered, norms)
 
 
-def build_emergent_spatial_frame(emb: Tensor, contrast_weights: Tensor) -> EmergentSpatialFrame:
-    """Construct exact Sim(N)-equivariant orthonormal spatial frame `(Q, sigma, mu, D)` from `emb`."""
+def build_emergent_spatial_frame(
+    emb: Tensor,
+    contrast_weights: Tensor,
+    *,
+    compute_axes: bool = True,
+) -> EmergentSpatialFrame:
+    """Construct exact Sim(N)-equivariant spatial frame `(Q, sigma, mu, D)` from `emb`.
+
+    When `compute_axes=False`, skips the zero-sum contrast projection and Modified Gram-Schmidt
+    orthogonalization (saving 250+ ops when neither bipolar roles nor spatial-frame coordinates
+    are active) while computing exact `vocab_centroid`, `vocab_scale`, and `coord_scale`.
+    """
     _, num_ch, dim = emb.shape
     mu_vocab = emb.mean(dim=0)
+    v_scale = vocab_rms_scale(emb)
+    coord_scale = v_scale / math.sqrt(2.0 * float(num_ch * dim))
+    if not compute_axes:
+        return EmergentSpatialFrame(
+            q_axes=emb.new_empty((0, dim)),
+            coord_scale=coord_scale,
+            vocab_centroid=mu_vocab,
+            vocab_scale=v_scale,
+        )
     e_mean = emb.mean(dim=1)
     # Center before applying zero-sum contrasts so large translations cancel in any dtype.
     e_centered = e_mean - e_mean.mean(dim=0, keepdim=True)
     u = torch.matmul(contrast_weights.to(e_centered.dtype), e_centered)
     q_axes = gram_schmidt_orthogonalize(u)
-    v_scale = vocab_rms_scale(emb)
-    coord_scale = v_scale / math.sqrt(2.0 * float(num_ch * dim))
     return EmergentSpatialFrame(
         q_axes=q_axes,
         coord_scale=coord_scale,
@@ -336,10 +355,73 @@ def inv_alg_positive(val: float) -> float:
 
 def repeated_square_inv_pow(base: Tensor, log2_power: int) -> Tensor:
     """Compute `base^(-2^log2_power)` via one division and `log2_power` squarings (zero `exp`)."""
-    inv = safe_div(torch.ones_like(base), base)
+    inv = safe_div(base.new_ones(()), base)
     for _ in range(log2_power):
         inv = torch.square(inv)
     return inv
+
+
+class _SavedTensorCtx(Protocol):
+    """Typed view of PyTorch's `FunctionCtx` exposing `saved_tensors`."""
+
+    @property
+    def saved_tensors(self) -> tuple[Tensor, ...]: ...
+
+
+@final
+class _AlgGapLogZFn(torch.autograd.Function):
+    """Exact repeated-squaring `log(sum_v (1 + x_v)^(-p))` saving only one backward tensor."""
+
+    @staticmethod
+    @override
+    def forward(ctx: FunctionCtx, scaled_gap: Tensor, log2_power: int) -> Tensor:
+        """Compute `log(clamp_min(sum_v (1 + scaled_gap_v)^(-2^log2_power), 1.0))`."""
+        power = float(1 << log2_power)
+        u = 1.0 + scaled_gap
+        inv = safe_div(u.new_ones(()), u)
+        w = inv
+        for _ in range(log2_power):
+            w = torch.square(w)
+        z = w.sum(dim=-1, keepdim=True)
+        z_clamped = z.clamp_min(1.0)
+        grad_factor = torch.where(z >= 1.0, (-power / z_clamped) * w * inv, 0.0)
+        ctx.save_for_backward(grad_factor)
+        return torch.log(z_clamped)
+
+    @staticmethod
+    @override
+    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> tuple[Tensor, None]:
+        """Propagate exact gradient `grad_output * (-p / Z) * (1 + x)^(-(p+1))`."""
+        (grad_factor,) = cast("_SavedTensorCtx", cast("object", ctx)).saved_tensors
+        return grad_outputs[0] * grad_factor, None
+
+
+def alg_gap_log_z(scaled_gap: Tensor, *, log2_power: int) -> Tensor:
+    """Compute exact `log(sum_v (1 + scaled_gap_v)^(-2^log2_power))` with minimal saved memory."""
+    apply_fn = cast("Callable[[Tensor, int], Tensor]", _AlgGapLogZFn.apply)
+    return apply_fn(scaled_gap, log2_power)
+
+
+def alg_gap_nll(
+    d2: Tensor,
+    targets: Tensor,
+    gamma: Tensor,
+    *,
+    log2_power: int,
+) -> Tensor:
+    """Compute exact mean NLL of `alg_gap_weights` without materializing `(..., V)` log-probs.
+
+    Preserves exact `amin` tie-breaking, clamp semantics, and `gamma` / `d2` gradients while
+    avoiding full-vocabulary `log1p` and intermediate squaring storages.
+    """
+    d2_min = d2.amin(dim=-1, keepdim=True)
+    gap = (d2 - d2_min).clamp_min(0.0)
+    power = float(1 << log2_power)
+    scale = gamma / power
+    scaled_gap = gap * scale
+    log_z = alg_gap_log_z(scaled_gap, log2_power=log2_power).squeeze(-1)
+    target_scaled_gap = scaled_gap.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    return (power * torch.log1p(target_scaled_gap) + log_z).mean()
 
 
 def alg_gap_weights(
@@ -382,8 +464,7 @@ def alg_gap_log_probs(d2: Tensor, gamma: Tensor, *, log2_power: int) -> Tensor:
     gap = (d2 - d2_min).clamp_min(0.0)
     power = float(1 << log2_power)
     scaled_gap = gamma * gap / power
-    weights = repeated_square_inv_pow(1.0 + scaled_gap, log2_power)
-    log_z = torch.log(weights.sum(dim=-1, keepdim=True).clamp_min(1.0))
+    log_z = alg_gap_log_z(scaled_gap, log2_power=log2_power)
     return -power * torch.log1p(scaled_gap) - log_z
 
 

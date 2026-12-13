@@ -85,14 +85,19 @@ class WitnessDiagnostics:
 
 
 @dataclass(frozen=True, slots=True)
-class _LocalWitnessPoints:
-    """Local causal witness endpoints and query slots `(B, H, L, C, N)`."""
+class WitnessSourceCache:
+    """Per-forward-pass autograd-attached cache of witness-source tensors reused across hops."""
 
-    a_pts: Tensor
-    b_pts: Tensor
-    c_pts: Tensor
-    q_pts: Tensor
-    r_pts: Tensor
+    source: Tensor
+    source_bank: Tensor
+    a_ent: Tensor
+    b_ent: Tensor
+    d2_rel_fwd: Tensor
+    d2_rel_inv: Tensor
+    r_wit: Tensor
+    norm_sq: Tensor
+    recency_tie: Tensor | None
+    valid_past: Tensor
 
 
 def _alg_simplex_weights(raw: Tensor) -> Tensor:
@@ -102,22 +107,25 @@ def _alg_simplex_weights(raw: Tensor) -> Tensor:
     return safe_div(sharp, sharp.sum(dim=-1, keepdim=True))
 
 
-def _causal_local_barycenter(x: Tensor, weights: Tensor, *, min_offset: int) -> Tensor:
-    """Compute strictly causal offset barycenter `(B, H, L, C, N)` from `x: (B, L, C, N)`.
-
-    For offset `d` in `min_offset .. min_offset + K - 1`, position `t` reads `x[:, max(0, t - d)]`,
-    preserving exact sec. 10 causality and exact `Sim(N)` equivariance (`sum_d weights[h, d] = 1`).
-    """
+def _causal_shifted_stack(x: Tensor, max_offset: int) -> Tensor:
+    """Build `(max_offset + 1, B, L, C, N)` bank of causal offset slices `x[:, max(0, t - d)]`."""
     seq_len = x.shape[1]
-    n_heads, k_win = weights.shape
     pos = torch.arange(seq_len, device=x.device, dtype=torch.long)
-    w_cast = weights.to(x.dtype)
-    terms = [
-        w_cast[:, k_idx].view(1, n_heads, 1, 1, 1)
-        * x[:, (pos - (min_offset + k_idx)).clamp_min(0), :, :].unsqueeze(1)
-        for k_idx in range(k_win)
-    ]
-    return torch.stack(terms, dim=0).sum(dim=0)
+    slices = [x]
+    for offset in range(1, max_offset + 1):
+        slices.append(x[:, (pos - offset).clamp_min(0), :, :])
+    return torch.stack(slices, dim=0)
+
+
+def _barycenter_from_bank(bank: Tensor, weights: Tensor, *, min_offset: int) -> Tensor:
+    """Compute `(B, H, L, C, N)` barycenter from precomputed offset `bank` via one GEMM."""
+    n_heads, k_win = weights.shape
+    sub = bank[min_offset : min_offset + k_win]
+    batch, seq_len, num_ch, dim = sub.shape[1:]
+    out = torch.matmul(
+        weights.to(bank.dtype), sub.reshape(k_win, batch * seq_len * num_ch * dim)
+    )
+    return out.view(n_heads, batch, seq_len, num_ch, dim).transpose(0, 1)
 
 
 def _project_heads(weight: Tensor, x_heads: Tensor) -> Tensor:
@@ -194,67 +202,77 @@ class GeometricWitnessLayer(nn.Module):
         self.beta_gate_raw = nn.Parameter(torch.tensor(inv_alg_positive(12.0)))
         self.null_d2_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
 
-    def _build_local_points(
+    def prepare_source_cache(
         self,
-        x: Tensor,
         witness_source: Tensor,
         *,
-        is_followup_hop: bool,
-    ) -> _LocalWitnessPoints:
-        """Build observed past `(A_j, B_j, C_j)` from `witness_source` and query `(Q_i, R_i)`."""
-        a_pts = _causal_local_barycenter(
-            witness_source, _alg_simplex_weights(self.anc_raw), min_offset=1
-        )
-        b_pts = witness_source.unsqueeze(1).expand_as(a_pts)
-        c_pts = _causal_local_barycenter(
-            witness_source, _alg_simplex_weights(self.rel_raw), min_offset=0
-        )
-        q_pts = (
-            x.unsqueeze(1).expand_as(a_pts)
-            if is_followup_hop
-            else _causal_local_barycenter(x, _alg_simplex_weights(self.q_ent_raw), min_offset=0)
-        )
-        r_pts = _causal_local_barycenter(
-            witness_source, _alg_simplex_weights(self.q_rel_raw), min_offset=0
-        )
-        return _LocalWitnessPoints(a_pts=a_pts, b_pts=b_pts, c_pts=c_pts, q_pts=q_pts, r_pts=r_pts)
-
-    def _compute_match_distances(
-        self,
-        pts: _LocalWitnessPoints,
         vocab_centroid: Tensor,
         vocab_scale: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        """Compute scale-normalized forward & inverse squared match distances `(B, H, L, L)`."""
-        work_dtype = work_float_dtype(pts.q_pts.dtype)
-        q_ent = _project_heads(self.w_ent, pts.q_pts)
-        # Center relation signatures by global Sim(N)-equivariant `vocab_centroid`.
-        mu_e = vocab_centroid.to(pts.c_pts.dtype).view(1, 1, 1, pts.c_pts.shape[3], pts.c_pts.shape[4])
-        c_rel = _project_heads(self.w_rel_key, pts.c_pts - mu_e)
-        r_centered = pts.r_pts - mu_e
+    ) -> WitnessSourceCache:
+        """Precompute witness-source gathers, projections, and relation distances once per forward pass."""
+        source_bank = _causal_shifted_stack(witness_source, self.cfg.local_window)
+        a_pts = _barycenter_from_bank(source_bank, _alg_simplex_weights(self.anc_raw), min_offset=1)
+        b_pts = witness_source.unsqueeze(1).expand_as(a_pts)
+        c_pts = _barycenter_from_bank(source_bank, _alg_simplex_weights(self.rel_raw), min_offset=0)
+        r_pts = _barycenter_from_bank(source_bank, _alg_simplex_weights(self.q_rel_raw), min_offset=0)
+        work_dtype = work_float_dtype(witness_source.dtype)
+        mu_e = vocab_centroid.to(c_pts.dtype).view(1, 1, 1, c_pts.shape[3], c_pts.shape[4])
+        c_rel = _project_heads(self.w_rel_key, c_pts - mu_e)
+        r_centered = r_pts - mu_e
         norm_sq = (vocab_scale.to(work_dtype) ** 2) * (
             float(self.cfg.match_channels) / float(self.cfg.num_channels)
         )
-        d2_fwd = safe_div(
-            pairwise_point_dist_sq(q_ent, _project_heads(self.w_ent, pts.a_pts))
-            + pairwise_point_dist_sq(_project_heads(self.w_rel_fwd, r_centered), c_rel),
-            norm_sq,
-        )
-        d2_inv = safe_div(
-            pairwise_point_dist_sq(q_ent, _project_heads(self.w_ent, pts.b_pts))
-            + pairwise_point_dist_sq(_project_heads(self.w_rel_inv, r_centered), c_rel),
-            norm_sq,
-        )
+        seq_len = witness_source.shape[1]
+        recency_tie: Tensor | None = None
         if self.cfg.recency_tiebreak > 0.0:
-            seq_len = pts.q_pts.shape[2]
-            pos = torch.arange(seq_len, device=pts.q_pts.device, dtype=work_dtype)
-            tie = (
+            pos = torch.arange(seq_len, device=witness_source.device, dtype=work_dtype)
+            recency_tie = (
                 self.cfg.recency_tiebreak
                 * (pos.unsqueeze(1) - pos.unsqueeze(0)).clamp_min(0.0)
                 / max(1.0, self.cfg.recency_scale)
             ).view(1, 1, seq_len, seq_len)
-            d2_fwd = torch.add(d2_fwd, tie)
-            d2_inv = torch.add(d2_inv, tie)
+        return WitnessSourceCache(
+            source=witness_source,
+            source_bank=source_bank,
+            a_ent=_project_heads(self.w_ent, a_pts),
+            b_ent=_project_heads(self.w_ent, b_pts),
+            d2_rel_fwd=pairwise_point_dist_sq(_project_heads(self.w_rel_fwd, r_centered), c_rel),
+            d2_rel_inv=pairwise_point_dist_sq(_project_heads(self.w_rel_inv, r_centered), c_rel),
+            r_wit=(b_pts - a_pts).flatten(-2),
+            norm_sq=norm_sq,
+            recency_tie=recency_tie,
+            valid_past=_valid_past_mask(seq_len, witness_source.device),
+        )
+
+    def _build_query_points(
+        self,
+        x: Tensor,
+        cache: WitnessSourceCache,
+        *,
+        is_followup_hop: bool,
+    ) -> Tensor:
+        """Build query entity points `(B, H, L, C, N)`, reusing `cache.source_bank` when `x` matches."""
+        if is_followup_hop:
+            return x.unsqueeze(1).expand(-1, self.cfg.n_heads, -1, -1, -1)
+        bank = (
+            cache.source_bank
+            if x is cache.source
+            else _causal_shifted_stack(x, self.cfg.local_window)
+        )
+        return _barycenter_from_bank(bank, _alg_simplex_weights(self.q_ent_raw), min_offset=0)
+
+    def _compute_match_distances(
+        self,
+        q_pts: Tensor,
+        cache: WitnessSourceCache,
+    ) -> tuple[Tensor, Tensor]:
+        """Compute scale-normalized forward & inverse squared match distances `(B, H, L, L)`."""
+        q_ent = _project_heads(self.w_ent, q_pts)
+        d2_fwd = safe_div(pairwise_point_dist_sq(q_ent, cache.a_ent) + cache.d2_rel_fwd, cache.norm_sq)
+        d2_inv = safe_div(pairwise_point_dist_sq(q_ent, cache.b_ent) + cache.d2_rel_inv, cache.norm_sq)
+        if cache.recency_tie is not None:
+            d2_fwd = torch.add(d2_fwd, cache.recency_tie)
+            d2_inv = torch.add(d2_inv, cache.recency_tie)
         return d2_fwd, d2_inv
 
     def _select_witness_gate(
@@ -287,15 +305,22 @@ class GeometricWitnessLayer(nn.Module):
         *,
         vocab_centroid: Tensor,
         vocab_scale: Tensor,
-        witness_source: Tensor | None = None,
+        witness_source: Tensor | WitnessSourceCache | None = None,
         is_followup_hop: bool = False,
     ) -> tuple[Tensor, Tensor, WitnessDiagnostics]:
         """Run contextual relation-witness reasoning returning `(x_out, match_conf, diag)`."""
-        pts = self._build_local_points(
-            x, x if witness_source is None else witness_source, is_followup_hop=is_followup_hop
+        cache = (
+            witness_source
+            if isinstance(witness_source, WitnessSourceCache)
+            else self.prepare_source_cache(
+                x if witness_source is None else witness_source,
+                vocab_centroid=vocab_centroid,
+                vocab_scale=vocab_scale,
+            )
         )
-        d2_fwd, d2_inv = self._compute_match_distances(pts, vocab_centroid, vocab_scale)
-        valid_past = _valid_past_mask(x.shape[1], x.device)
+        q_pts = self._build_query_points(x, cache, is_followup_hop=is_followup_hop)
+        d2_fwd, d2_inv = self._compute_match_distances(q_pts, cache)
+        valid_past = cache.valid_past
         beta_m = alg_positive(self.beta_match_raw.to(work_float_dtype(x.dtype))).view(
             1, self.cfg.n_heads, 1, 1
         )
@@ -304,7 +329,7 @@ class GeometricWitnessLayer(nn.Module):
 
         # Lean Part 14.4: exact witness vector r_j = B_j - A_j; forward Q + sum alpha r_j,
         # inverse Q - sum alpha r_j (strictly Sim(N)-equivariant, zero channel scrambling).
-        r_wit = (pts.b_pts - pts.a_pts).flatten(-2)
+        r_wit = cache.r_wit
         min_fwd = d2_fwd.masked_fill(~valid_past, float("inf")).amin(dim=-1).clone()
         min_inv = d2_inv.masked_fill(~valid_past, float("inf")).amin(dim=-1).clone()
         # Position 0 has no past witness: force null match there via large distance.
@@ -312,8 +337,8 @@ class GeometricWitnessLayer(nn.Module):
         min_inv[:, :, 0] = 1e4
         x_out, match_conf, gate_w = self._select_witness_gate(
             x,
-            pts.q_pts + torch.matmul(alpha_fwd.to(r_wit.dtype), r_wit).view_as(pts.q_pts),
-            pts.q_pts - torch.matmul(alpha_inv.to(r_wit.dtype), r_wit).view_as(pts.q_pts),
+            q_pts + torch.matmul(alpha_fwd.to(r_wit.dtype), r_wit).view_as(q_pts),
+            q_pts - torch.matmul(alpha_inv.to(r_wit.dtype), r_wit).view_as(q_pts),
             min_fwd,
             min_inv,
         )
@@ -335,7 +360,7 @@ class GeometricWitnessLayer(nn.Module):
         *,
         vocab_centroid: Tensor,
         vocab_scale: Tensor,
-        witness_source: Tensor | None = None,
+        witness_source: Tensor | WitnessSourceCache | None = None,
         is_followup_hop: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Run contextual relation-witness reasoning returning `(x_out, match_confidence)`."""
@@ -354,7 +379,7 @@ class GeometricWitnessLayer(nn.Module):
         *,
         vocab_centroid: Tensor,
         vocab_scale: Tensor,
-        witness_source: Tensor | None = None,
+        witness_source: Tensor | WitnessSourceCache | None = None,
         is_followup_hop: bool = False,
     ) -> tuple[Tensor, WitnessDiagnostics]:
         """Run contextual relation-witness reasoning and return `(x_out, diagnostics)`."""
@@ -444,12 +469,15 @@ class WitnessAugmentedAROLM(nn.Module):
         x = x0
         diags: list[WitnessDiagnostics] = []
         hops = self.cfg.n_hops if n_hops is None else n_hops
+        source_cache = self.witness_layer.prepare_source_cache(
+            x0, vocab_centroid=mu_e, vocab_scale=v_scale
+        )
         for hop_idx in range(hops):
             x, diag = self.witness_layer.forward_with_diagnostics(
                 x,
                 vocab_centroid=mu_e,
                 vocab_scale=v_scale,
-                witness_source=x0,
+                witness_source=source_cache,
                 is_followup_hop=hop_idx > 0,
             )
             diags.append(diag)

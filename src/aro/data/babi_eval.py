@@ -20,7 +20,9 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from aro.geometry import work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
+from aro.nn_utils import module_device
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -168,13 +170,14 @@ def _score_candidate_continuation(
     options: RecursiveRunOptions | None,
 ) -> float:
     """Compute exact sum of log-probabilities of `cand_ids` given `prompt_ids`."""
-    full = torch.tensor([prompt_ids + cand_ids], dtype=torch.long)
+    full = torch.tensor([prompt_ids + cand_ids], dtype=torch.long, device=module_device(model))
     p_len = len(prompt_ids)
     if isinstance(model, AROLanguageModel):
         out = model.forward(full[:, :-1], recursive_options=options)
         lps = to_lm_log_probs(out[:, p_len - 1 :], already_log_probs=model.outputs_log_probs)[0]
     else:
-        lps = torch.log_softmax(model.forward(full[:, :-1])[:, p_len - 1 :, :].float(), dim=-1)[0]
+        raw_logits = model.forward(full[:, :-1])[:, p_len - 1 :, :]
+        lps = torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)[0]
     total = 0.0
     for step_idx, tid in enumerate(cand_ids):
         total += float(lps[(step_idx, tid)].item())

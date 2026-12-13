@@ -124,7 +124,7 @@ def clone_model_with_overrides(
             else use_contextual_struct
         ),
     )
-    cloned = AROLanguageModel(new_cfg)
+    cloned = AROLanguageModel(new_cfg).to(device=model.token_emb.device, dtype=model.token_emb.dtype)
     _ = cloned.load_state_dict(copy.deepcopy(model.state_dict()))
     _ = cloned.eval()
     return cloned
@@ -204,7 +204,7 @@ def _score_one_telemetry(
     ex: RenderedExample,
     options: RecursiveRunOptions | None,
 ) -> tuple[float, ...]:
-    ids = torch.tensor([tokenizer.encode(ex.prompt).ids], dtype=torch.long)
+    ids = torch.tensor([tokenizer.encode(ex.prompt).ids], dtype=torch.long, device=model.token_emb.device)
     out = run_contextual_branch_trace(model, ids, options=options)
     tr = out.trace
     emb = model.token_emb
@@ -256,8 +256,13 @@ def collect_trace_telemetry(
     )
 
 
-def _position_mask_for_target(ex: RenderedExample, seq_len: int, target: InterventionTarget) -> torch.Tensor:
-    mask = torch.zeros((1, seq_len), dtype=torch.bool)
+def _position_mask_for_target(
+    ex: RenderedExample,
+    seq_len: int,
+    target: InterventionTarget,
+    device: torch.device,
+) -> torch.Tensor:
+    mask = torch.zeros((1, seq_len), dtype=torch.bool, device=device)
     if target == "query":
         mask[:, min(seq_len - 1, ex.fact_prefix_tokens) :] = True
         return mask
@@ -310,11 +315,12 @@ def _eval_one_swap(
     eff_target: InterventionTarget,
 ) -> tuple[float, float] | None:
     base, donor = pair
-    base_ids = torch.tensor([tokenizer.encode(base.prompt).ids], dtype=torch.long)
-    donor_ids = torch.tensor([tokenizer.encode(donor.prompt).ids], dtype=torch.long)
+    dev = model.token_emb.device
+    base_ids = torch.tensor([tokenizer.encode(base.prompt).ids], dtype=torch.long, device=dev)
+    donor_ids = torch.tensor([tokenizer.encode(donor.prompt).ids], dtype=torch.long, device=dev)
     if base_ids.shape[1] != donor_ids.shape[1]:
         return None
-    mask = _position_mask_for_target(base, int(base_ids.shape[1]), eff_target)
+    mask = _position_mask_for_target(base, int(base_ids.shape[1]), eff_target, dev)
     if not bool(mask.any().item()):
         return None
     donor_tr = run_contextual_branch_trace(model, donor_ids)

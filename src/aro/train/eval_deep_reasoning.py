@@ -27,7 +27,9 @@ from tokenizers import Tokenizer
 from aro.cli import load_lm_checkpoint
 from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.deep_reasoning_background import extract_val_documents
+from aro.geometry import work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
+from aro.nn_utils import module_device
 from aro.recursive_mediator import RecursiveRunOptions
 from aro.train.deep_reasoning_interventions import (
     clone_model_with_overrides,
@@ -107,12 +109,15 @@ def _score_single_example(
     group_id: str,
     spec: EvalConditionSpec,
 ) -> ExampleScore:
-    ids = torch.tensor([tokenizer.encode(ex.prompt).ids], dtype=torch.long)
+    ids = torch.tensor([tokenizer.encode(ex.prompt).ids], dtype=torch.long, device=module_device(model))
     if isinstance(model, AROLanguageModel):
-        out = model.forward(ids, recursive_options=spec.options)
-        lp = to_lm_log_probs(out[:, -1:], already_log_probs=model.outputs_log_probs)[(0, 0)]
+        lp = to_lm_log_probs(
+            model.forward(ids, recursive_options=spec.options)[:, -1:],
+            already_log_probs=model.outputs_log_probs,
+        )[(0, 0)]
     else:
-        lp = torch.log_softmax(model.forward(ids)[:, -1, :].float(), dim=-1)[0]
+        raw_logits = model.forward(ids)[:, -1, :]
+        lp = torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)[0]
 
     lp_ok = float(lp[ex.correct_token_id].item())
     lp_bad = float(lp[ex.foil_token_id].item())
@@ -152,11 +157,12 @@ def evaluate_query_only_baseline(
     n_tot = 0
     for grp in suite.groups:
         for ex in grp.examples:
-            q_ids = torch.tensor([tokenizer.encode(ex.question_text).ids], dtype=torch.long)
+            q_ids = torch.tensor([tokenizer.encode(ex.question_text).ids], dtype=torch.long, device=module_device(model))
             if isinstance(model, AROLanguageModel):
                 lp = to_lm_log_probs(model.forward(q_ids)[:, -1:], already_log_probs=model.outputs_log_probs)[(0, 0)]
             else:
-                lp = torch.log_softmax(model.forward(q_ids)[:, -1, :].float(), dim=-1)[0]
+                raw_q = model.forward(q_ids)[:, -1, :]
+                lp = torch.log_softmax(raw_q.to(work_float_dtype(raw_q.dtype)), dim=-1)[0]
             n_ok += int(float(lp[ex.correct_token_id].item()) > float(lp[ex.foil_token_id].item()))
             n_tot += 1
     return float(n_ok) / float(max(1, n_tot))

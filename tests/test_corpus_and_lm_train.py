@@ -124,12 +124,15 @@ def test_train_lm_aro_and_gpt_end_to_end(tmp_path: Path) -> None:
         eval_every=2,
         eval_batches=2,
         warmup_steps=2,
-        use_bf16=False,
+        precision="fp64",
+        device="cpu",
         num_threads=2,
     )
     sum_aro = train_language_model(aro, "aro", train_cfg_aro)
+    assert sum_aro.precision == "fp64"
+    assert sum_aro.device == "cpu"
     assert sum_aro.sim_invariance_error is not None
-    assert sum_aro.sim_invariance_error < 1e-4
+    assert sum_aro.sim_invariance_error < 1e-10
     assert (tmp_path / "ckpt" / "aro.pt").exists()
     assert (tmp_path / "ckpt" / "aro.json").exists()
 
@@ -145,7 +148,8 @@ def test_train_lm_aro_and_gpt_end_to_end(tmp_path: Path) -> None:
         eval_every=2,
         eval_batches=2,
         warmup_steps=1,
-        use_bf16=True,
+        precision="fp32",
+        device="auto",
         num_threads=2,
     )
     sum_gpt = train_language_model(

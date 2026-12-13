@@ -76,7 +76,8 @@ def _prepare_tiny_checkpoints(tmp_path: Path) -> tuple[Path, Path, Path, Path, P
                 eval_every=2,
                 eval_batches=2,
                 warmup_steps=1,
-                use_bf16=False,
+                precision="fp64",
+                device="cpu",
                 num_threads=2,
             ),
         )

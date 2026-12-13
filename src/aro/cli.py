@@ -19,12 +19,18 @@ if TYPE_CHECKING:
 
 def load_lm_checkpoint(
     checkpoint_path: Path,
+    *,
+    device: str = "cpu",
+    dtype: torch.dtype | None = None,
 ) -> tuple[AROLanguageModel | StandardGPTBaseline, str]:
-    """Load an `AROLanguageModel` or `StandardGPTBaseline` from a saved `.pt` checkpoint."""
+    """Load an `AROLanguageModel` or `StandardGPTBaseline` preserving exact checkpoint precision."""
     raw = cast("dict[str, object]", torch.load(checkpoint_path, map_location="cpu", weights_only=True))
     kind = str(raw["model_kind"])
     cfg_dict = cast("dict[str, object]", raw["model_cfg"])
     state = cast("dict[str, torch.Tensor]", raw["state_dict"])
+    ckpt_dtype = next((t.dtype for t in state.values() if t.is_floating_point()), torch.float32)
+    target_dtype = ckpt_dtype if dtype is None else dtype
+    target_dev = torch.device(device)
     if kind == "aro":
         model: AROLanguageModel | StandardGPTBaseline = AROLanguageModel(
             AROLMConfig(
@@ -75,6 +81,7 @@ def load_lm_checkpoint(
                 dropout=float(str(cfg_dict["dropout"])),
             )
         )
+    model = model.to(device=target_dev, dtype=target_dtype)
     _ = model.load_state_dict(state)
     _ = model.eval()
     return model, kind
@@ -89,7 +96,7 @@ def format_workspace_inspection(
 ) -> str:
     """Inspect live Euclidean workspace distances, gaps, and Non-Coincidence for `prompt`."""
     ids = tokenizer.encode(prompt).ids
-    inp = torch.tensor([ids], dtype=torch.long)
+    inp = torch.tensor([ids], dtype=torch.long, device=model.token_emb.device)
     with torch.no_grad():
         ws = model.forward_with_workspace(inp)
     last_pt = ws.predicted_points[(0, -1)]

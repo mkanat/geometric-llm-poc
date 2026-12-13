@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, final, override
+from typing import TYPE_CHECKING, Literal, cast, final, override
 
 import torch
 from torch import nn
@@ -48,6 +48,8 @@ from aro.recursive_mediator import (
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
 
     from aro.geometry import EmergentSpatialFrame
@@ -215,6 +217,7 @@ class AROLanguageModel(nn.Module):
     frame_contrasts: Tensor
     init_s: TypedLinear | None
     _typed_layers: list[AROLayer]
+    _compiled_layer_fns: list[Callable[..., tuple[Tensor, Tensor | None]]] | None
     layers: nn.ModuleList
     readout: _SpatialFrameReadout
     witness_layer: GeometricWitnessLayer | None
@@ -263,6 +266,7 @@ class AROLanguageModel(nn.Module):
             midpoint_eta=cfg.midpoint_eta,
         )
         self._typed_layers = [AROLayer(layer_cfg) for _ in range(cfg.n_layers)]
+        self._compiled_layer_fns = None
         self.layers = nn.ModuleList(self._typed_layers)
         self.readout = _SpatialFrameReadout(
             cfg.num_channels,
@@ -342,12 +346,10 @@ class AROLanguageModel(nn.Module):
     def normalized_vocab_dist_sq(pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
         """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
         work_dtype = work_float_dtype(pred_pts.dtype)
-        origin = emb.mean(dim=0)
-        p_raw = (pred_pts - origin.to(pred_pts.dtype)).flatten(-2)
-        e_raw = (emb - origin).to(p_raw.dtype).flatten(-2)
-        dot = torch.matmul(p_raw, e_raw.transpose(0, 1)).to(work_dtype)
-        p_w = p_raw.to(work_dtype)
-        e_w = (emb - origin).to(work_dtype).flatten(-2)
+        origin = emb.mean(dim=0).to(work_dtype)
+        p_w = (pred_pts.to(work_dtype) - origin).flatten(-2)
+        e_w = (emb.to(work_dtype) - origin).flatten(-2)
+        dot = torch.matmul(p_w, e_w.transpose(0, 1))
         p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
         e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
         dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
@@ -429,6 +431,13 @@ class AROLanguageModel(nn.Module):
         base = RecursiveRunOptions() if options is None else options
         return replace(base, struct_points=struct_x)
 
+    def compile_backbone_layers(self) -> None:
+        """Compile each causal `AROLayer` independently so Inductor reuses cached layer kernels."""
+        self._compiled_layer_fns = [
+            cast("Callable[..., tuple[Tensor, Tensor | None]]", torch.compile(layer.forward))
+            for layer in self._typed_layers
+        ]
+
     def _run_flat_pathway(
         self,
         token_ids: Tensor,
@@ -441,8 +450,13 @@ class AROLanguageModel(nn.Module):
         s = self._encode_initial_scalars(x, frame)
         struct_x: Tensor | None = None
         target_struct_idx = max(0, len(self._typed_layers) - 2)
-        for idx, layer in enumerate(self._typed_layers):
-            x, s = layer.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
+        layer_fns = (
+            self._compiled_layer_fns
+            if self._compiled_layer_fns is not None
+            else [layer.forward for layer in self._typed_layers]
+        )
+        for idx, layer_fn in enumerate(layer_fns):
+            x, s = layer_fn(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
             if self.cfg.recursive_use_contextual_struct and idx == target_struct_idx:
                 struct_x = x
         pred_flat = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)

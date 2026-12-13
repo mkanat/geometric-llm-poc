@@ -6,7 +6,7 @@ import json
 import math
 import time
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 from tokenizers import Tokenizer
@@ -14,13 +14,24 @@ from tokenizers import Tokenizer
 from aro.geometry import random_orthogonal
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
-from aro.nn_utils import backward_loss, seed_all, step_optimizer
+from aro.nn_utils import (
+    backward_loss,
+    configure_cpu_threads,
+    configure_highest_precision,
+    module_device,
+    resolve_device,
+    resolve_precision_dtype,
+    seed_all,
+    step_optimizer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     from torch import Tensor
+
+    from aro.nn_utils import PrecisionMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +53,8 @@ class LMTrainConfig:
     warmup_steps: int = 100
     weight_decay: float = 0.05
     grad_clip: float = 1.0
-    use_bf16: bool = True
+    precision: PrecisionMode = "fp32"
+    device: str = "auto"
     num_threads: int = 16
     seed: int = 42
 
@@ -71,6 +83,8 @@ class LMTrainSummary:
     tokens_seen: int
     history: list[LMTrainStepLog]
     samples: dict[str, str]
+    precision: PrecisionMode = "fp32"
+    device: str = "cpu"
 
 
 def load_token_tensor(path: Path) -> Tensor:
@@ -123,18 +137,20 @@ def evaluate_lm(
 ) -> float:
     """Evaluate mean validation cross-entropy loss over deterministic batches."""
     _ = model.eval()
+    dev = module_device(model)
     already_lp = _is_log_prob_model(model)
     gen = torch.Generator().manual_seed(cfg.seed + 999)
     total = 0.0
     for _ in range(cfg.eval_batches):
         xb, yb = sample_lm_batch(val_data, cfg.batch_size, cfg.seq_len, gen)
-        with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
-            logits = _forward_lm(model, xb)
-            loss = compute_lm_loss(
-                logits.reshape(-1, logits.shape[-1]),
-                yb.reshape(-1),
-                already_log_probs=already_lp,
-            )
+        xb_dev = xb.to(dev)
+        yb_dev = yb.to(dev)
+        logits = _forward_lm(model, xb_dev)
+        loss = compute_lm_loss(
+            logits.reshape(-1, logits.shape[-1]),
+            yb_dev.reshape(-1),
+            already_log_probs=already_lp,
+        )
         total += float(loss.item())
     _ = model.train(mode=True)
     return total / float(cfg.eval_batches)
@@ -144,13 +160,16 @@ def evaluate_lm(
 def measure_lm_sim_invariance(model: AROLanguageModel, sample_ids: Tensor) -> float:
     """Measure exact end-to-end Sim(N) logit invariance of a trained `AROLanguageModel`."""
     _ = model.eval()
+    dev = model.token_emb.device
+    dtype = model.token_emb.dtype
     dim = model.cfg.spatial_dim
-    base_logits = model.forward(sample_ids)
-    gen = torch.Generator().manual_seed(1234)
-    rot = random_orthogonal(dim, include_reflection=True, dtype=model.token_emb.dtype, generator=gen)
-    shift = torch.randn((1, 1, dim), dtype=model.token_emb.dtype, generator=gen) * 100.0
+    ids_dev = sample_ids.to(dev)
+    base_logits = model.forward(ids_dev)
+    gen = torch.Generator(device="cpu").manual_seed(1234)
+    rot = random_orthogonal(dim, include_reflection=True, dtype=dtype, generator=gen).to(dev)
+    shift = torch.randn((1, 1, dim), dtype=dtype, generator=gen).to(dev) * 100.0
     emb_t = (model.token_emb * 50.0) @ rot.T + shift
-    trans_logits = model.forward(sample_ids, emb_override=emb_t)
+    trans_logits = model.forward(ids_dev, emb_override=emb_t)
     return float((base_logits - trans_logits).abs().max().item())
 
 
@@ -164,10 +183,11 @@ def generate_samples(
 ) -> dict[str, str]:
     """Generate deterministic greedy completions for `prompts`."""
     _ = model.eval()
+    dev = module_device(model)
     out: dict[str, str] = {}
     for prompt in prompts:
         ids = tokenizer.encode(prompt).ids
-        inp = torch.tensor([ids], dtype=torch.long)
+        inp = torch.tensor([ids], dtype=torch.long, device=dev)
         gen_row = model.generate(inp, max_new_tokens=max_new_tokens, temperature=0.0)[0]
         gen_ids = [int(tok.item()) for tok in gen_row]
         out[prompt] = tokenizer.decode(gen_ids)
@@ -181,10 +201,13 @@ def _save_checkpoint(
     cfg: LMTrainConfig,
 ) -> None:
     cfg.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_state = cast("dict[str, Tensor]", model.state_dict())
+    cpu_state = {k: v.detach().cpu() for k, v in raw_state.items()}
     payload: dict[str, object] = {
         "model_kind": model_kind,
         "model_cfg": asdict(model.cfg),
-        "state_dict": model.state_dict(),
+        "precision": cfg.precision,
+        "state_dict": cpu_state,
         "summary": asdict(summary),
     }
     torch.save(payload, cfg.checkpoint_path)
@@ -200,6 +223,7 @@ class _StepRunner:
     model: AROLanguageModel | StandardGPTBaseline
     forward_fn: Callable[[Tensor], Tensor]
     opt: torch.optim.Optimizer
+    device: torch.device
 
 
 def _run_train_step(
@@ -208,17 +232,18 @@ def _run_train_step(
     cfg: LMTrainConfig,
     generator: torch.Generator,
 ) -> float:
-    """Execute one forward/backward/clip/optimizer step and return scalar train loss."""
+    """Execute one full-precision forward/backward/clip/optimizer step and return scalar loss."""
     xb, yb = sample_lm_batch(train_data, cfg.batch_size, cfg.seq_len, generator)
+    xb_dev = xb.to(runner.device)
+    yb_dev = yb.to(runner.device)
     already_lp = _is_log_prob_model(runner.model)
     runner.opt.zero_grad()
-    with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
-        logits = runner.forward_fn(xb)
-        loss = compute_lm_loss(
-            logits.reshape(-1, logits.shape[-1]),
-            yb.reshape(-1),
-            already_log_probs=already_lp,
-        )
+    logits = runner.forward_fn(xb_dev)
+    loss = compute_lm_loss(
+        logits.reshape(-1, logits.shape[-1]),
+        yb_dev.reshape(-1),
+        already_log_probs=already_lp,
+    )
     backward_loss(loss)
     _ = torch.nn.utils.clip_grad_norm_(runner.model.parameters(), cfg.grad_clip)
     step_optimizer(runner.opt)
@@ -268,7 +293,28 @@ def _finalize_summary(ctx: _FinalizeContext) -> LMTrainSummary:
         tokens_seen=ctx.cfg.steps * ctx.cfg.batch_size * ctx.cfg.seq_len,
         history=ctx.history,
         samples=samples,
+        precision=ctx.cfg.precision,
+        device=str(module_device(ctx.model)),
     )
+
+
+def _prepare_training_runner(
+    model: AROLanguageModel | StandardGPTBaseline,
+    cfg: LMTrainConfig,
+    forward_fn: Callable[[Tensor], Tensor] | None,
+) -> tuple[AROLanguageModel | StandardGPTBaseline, _StepRunner]:
+    configure_highest_precision()
+    dev = resolve_device(cfg.device)
+    configure_cpu_threads(dev, cfg.num_threads)
+    seed_all(cfg.seed)
+    model = model.to(device=dev, dtype=resolve_precision_dtype(cfg.precision))
+    runner = _StepRunner(
+        model=model,
+        forward_fn=forward_fn if forward_fn is not None else model.forward,
+        opt=torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay),
+        device=dev,
+    )
+    return model, runner
 
 
 def train_language_model(
@@ -279,16 +325,10 @@ def train_language_model(
     *,
     forward_fn: Callable[[Tensor], Tensor] | None = None,
 ) -> LMTrainSummary:
-    """Train either `AROLanguageModel` or `StandardGPTBaseline` on binarized real text."""
-    torch.set_num_threads(cfg.num_threads)
-    seed_all(cfg.seed)
+    """Train either `AROLanguageModel` or `StandardGPTBaseline` at full IEEE precision."""
+    model, runner = _prepare_training_runner(model, cfg, forward_fn)
     train_data = load_token_tensor(cfg.train_bin)
     val_data = load_token_tensor(cfg.val_bin)
-    runner = _StepRunner(
-        model=model,
-        forward_fn=forward_fn if forward_fn is not None else model.forward,
-        opt=torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay),
-    )
     gen = torch.Generator().manual_seed(cfg.seed)
     history: list[LMTrainStepLog] = []
     t_start = time.perf_counter()

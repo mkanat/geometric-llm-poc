@@ -208,7 +208,8 @@ def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> Non
             eval_every=1,
             eval_batches=1,
             warmup_steps=1,
-            use_bf16=False,
+            precision="fp64",
+            device="cpu",
             num_threads=2,
         ),
     )

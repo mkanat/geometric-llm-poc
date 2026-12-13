@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from torch.nn import functional as fn
 
+from aro.geometry import work_float_dtype
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_next_token
 
 if TYPE_CHECKING:
@@ -44,9 +45,10 @@ def _build_rope_cache(
     dtype: torch.dtype,
 ) -> tuple[Tensor, Tensor]:
     """Compute `(cos, sin)` rotary caches of shape `(1, 1, L, head_dim // 2)`."""
+    work_dtype = work_float_dtype(dtype)
     half = head_dim // 2
-    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=device, dtype=torch.float32) / half))
-    pos = torch.arange(seq_len, device=device, dtype=torch.float32)
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=device, dtype=work_dtype) / half))
+    pos = torch.arange(seq_len, device=device, dtype=work_dtype)
     angles = torch.outer(pos, inv_freq).view(1, 1, seq_len, half)
     return angles.cos().to(dtype), angles.sin().to(dtype)
 

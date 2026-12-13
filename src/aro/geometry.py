@@ -46,12 +46,10 @@ def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
     work_dtype = work_float_dtype(u.dtype)
     # Subtract strictly causal position-0 anchor to eliminate floating-point cancellation
     # under large translations while preserving ||(u_i - u_0) - (u_j - u_0)||^2 = ||u_i - u_j||^2.
-    u_centered = u - u[..., :1, :, :]
-    u_flat = u_centered.flatten(-2)
-    # Run the heavy O(n^2 * C * N) Gram GEMM in native dtype (e.g. AVX-512 BF16),
-    # then accumulate ||u_i||^2 + ||u_j||^2 - 2<u_i, u_j> in fp32/fp64 for stability.
-    gram = torch.matmul(u_flat, u_flat.transpose(-1, -2)).to(work_dtype)
-    u_w = u_flat.to(work_dtype)
+    u_w = (u - u[..., :1, :, :]).flatten(-2).to(work_dtype)
+    # Run the Gram GEMM in full `work_dtype` (fp64 for fp64 inputs, strict IEEE fp32 otherwise)
+    # to avoid cancellation error in ||u_i||^2 + ||u_j||^2 - 2<u_i, u_j>.
+    gram = torch.matmul(u_w, u_w.transpose(-1, -2))
     sq = (u_w * u_w).sum(dim=-1)
     d2 = (sq.unsqueeze(-1) + sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
     num_pts = u.shape[-3]
@@ -394,11 +392,9 @@ def pairwise_point_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
     work_dtype = work_float_dtype(query.dtype)
     # Subtract strictly causal position-0 anchor from both tensors so global translations cancel.
     anchor = keys[..., :1, :, :]
-    q_c = (query - anchor).flatten(-2)
-    k_c = (keys - anchor).flatten(-2)
-    gram = torch.matmul(q_c, k_c.transpose(-1, -2)).to(work_dtype)
-    q_w = q_c.to(work_dtype)
-    k_w = k_c.to(work_dtype)
+    q_w = (query - anchor).flatten(-2).to(work_dtype)
+    k_w = (keys - anchor).flatten(-2).to(work_dtype)
+    gram = torch.matmul(q_w, k_w.transpose(-1, -2))
     q_sq = (q_w * q_w).sum(dim=-1, keepdim=True)
     k_sq = (k_w * k_w).sum(dim=-1).unsqueeze(-2)
     return (q_sq + k_sq - 2.0 * gram).clamp_min(0.0)

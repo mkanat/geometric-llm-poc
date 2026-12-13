@@ -9,6 +9,7 @@ dependencies = [
     "tokenizers",
     "tqdm",
     "httpx",
+    "modal>=1.7.0",
 ]
 
 [dependency-groups]

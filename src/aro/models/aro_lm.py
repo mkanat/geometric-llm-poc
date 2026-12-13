@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
     from aro.geometry import EmergentSpatialFrame
     from aro.layers import AttentionDiagnostics
-    from aro.recursive_mediator import MediatorState
+    from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,15 +429,11 @@ class AROLanguageModel(nn.Module):
         base = RecursiveRunOptions() if options is None else options
         return replace(base, struct_points=struct_x)
 
-    def _forward_points(
+    def _run_flat_pathway(
         self,
         token_ids: Tensor,
-        *,
-        emb_override: Tensor | None = None,
-        recursive_options: RecursiveRunOptions | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Run the causal ARO stack and return `(pred_pts, emb, vocab_scale)` with zero `log`/`exp`."""
-        emb = self.token_emb if emb_override is None else emb_override
+        emb: Tensor,
+    ) -> tuple[Tensor, Tensor | None, EmergentSpatialFrame]:
         frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
         x0 = emb[token_ids]
@@ -449,15 +445,49 @@ class AROLanguageModel(nn.Module):
             x, s = layer.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
             if self.cfg.recursive_use_contextual_struct and idx == target_struct_idx:
                 struct_x = x
-        pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
+        pred_flat = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
+        return pred_flat, struct_x, frame
+
+    def _forward_points(
+        self,
+        token_ids: Tensor,
+        *,
+        emb_override: Tensor | None = None,
+        recursive_options: RecursiveRunOptions | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Run the causal ARO stack and return `(pred_pts, emb, vocab_scale)` with zero `log`/`exp`."""
+        emb = self.token_emb if emb_override is None else emb_override
+        pred_flat, struct_x, frame = self._run_flat_pathway(token_ids, emb)
         pred_pts, _ = self._apply_recursive_branch(
-            pred_pts,
+            pred_flat,
             token_ids,
             emb,
             frame,
             options=self._with_struct_points(recursive_options, struct_x),
         )
         return pred_pts, emb, frame.vocab_scale
+
+    @torch.no_grad()
+    def trace_recursive_branch(
+        self,
+        token_ids: Tensor,
+        *,
+        recursive_options: RecursiveRunOptions | None = None,
+    ) -> tuple[RecursiveBranchTrace, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
+        """Run exact contextual flat+recursive forward returning `(trace, p_flat, p_final, alpha, scale, struct_x)`."""
+        if self.recursive_branch is None or self.recursive_blend_raw is None:
+            raise ValueError("Model does not have a RecursiveMediatorBranch attached")
+        emb = self.token_emb
+        pred_flat, struct_x, frame = self._run_flat_pathway(token_ids, emb)
+        eff_opt = self._with_struct_points(recursive_options, struct_x)
+        tr = self.recursive_branch.forward_branch_with_trace(
+            token_ids, emb, frame.vocab_centroid, frame.vocab_scale, options=eff_opt
+        )
+        b_pos = alg_positive(self.recursive_blend_raw.to(tr.match_conf.dtype))
+        blend = safe_div(b_pos, b_pos + 1.0)
+        eff_alpha = (blend * tr.match_conf).to(pred_flat.dtype)
+        a4 = eff_alpha.unsqueeze(-1).unsqueeze(-1)
+        return tr, pred_flat, (1.0 - a4) * pred_flat + a4 * tr.pred_pts, eff_alpha, frame.vocab_scale, struct_x
 
     def forward_pure_probs(
         self,

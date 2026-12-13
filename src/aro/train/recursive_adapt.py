@@ -113,6 +113,8 @@ class RecursiveAdaptSpec:
     recursive_struct_heads: int = 4
     use_relation_match: bool = True
     staged_curriculum: bool = False
+    phase_a_steps: int = 0
+    spatial_dim_invariant_init: bool = True
     frozen_steps: int = 750
     joint_steps: int = 450
     lm_batch_size: int = 32
@@ -224,6 +226,8 @@ class RecursiveAdaptSpec:
             recursive_struct_heads=int(str(raw.get("recursive_struct_heads", 4))),
             use_relation_match=bool(raw.get("use_relation_match", True)),
             staged_curriculum=bool(raw.get("staged_curriculum")),
+            phase_a_steps=int(str(raw.get("phase_a_steps", 0))),
+            spatial_dim_invariant_init=bool(raw.get("spatial_dim_invariant_init", True)),
             frozen_steps=int(str(raw.get("frozen_steps", 750))),
             joint_steps=int(str(raw.get("joint_steps", 450))),
             lm_batch_size=int(str(raw.get("lm_batch_size", 32))),
@@ -345,6 +349,7 @@ class RecursiveAdaptResult:
     after_frozen_checkpoint: str | None
     after_joint_checkpoint: str
     history: tuple[AdaptLogEntry, ...]
+    gate_a_metrics: dict[str, float] | None = None
 
 
 def certify_training_lexicon(lex: SplitLexicon) -> None:
@@ -744,16 +749,18 @@ def attach_recursive_branch(
         recursive_adaptive_halt=spec.use_adaptive_halt,
         recursive_use_relation_match=spec.use_relation_match,
     )
-    # Initialize recursive parameters via a spatial_dim=1 reference so changing `N` (e.g. 8 -> 16)
-    # preserves bitwise-identical shared recursive weights across all 74 tensors.
-    ref_cfg = replace(new_cfg, spatial_dim=1)
-    seed_all(spec.resolved_aux_seed)
-    ref_mod = AROLanguageModel(ref_cfg)
-    ref_rec_state = {
-        k: v
-        for k, v in cast("dict[str, Tensor]", ref_mod.state_dict()).items()
-        if k.startswith("recursive_branch.") or k == "recursive_blend_raw"
-    }
+    # Initialize recursive parameters via a spatial_dim=1 reference when `spatial_dim_invariant_init`
+    # is enabled so changing `N` (e.g. 8 -> 16) preserves bitwise-identical shared recursive weights.
+    ref_rec_state: dict[str, Tensor] = {}
+    if spec.spatial_dim_invariant_init:
+        ref_cfg = replace(new_cfg, spatial_dim=1)
+        seed_all(spec.resolved_aux_seed)
+        ref_mod = AROLanguageModel(ref_cfg)
+        ref_rec_state = {
+            k: v
+            for k, v in cast("dict[str, Tensor]", ref_mod.state_dict()).items()
+            if k.startswith("recursive_branch.") or k == "recursive_blend_raw"
+        }
 
     seed_all(spec.resolved_aux_seed)
     upgraded = AROLanguageModel(new_cfg).to(
@@ -1191,14 +1198,14 @@ def _record_log(
     return dev_nll
 
 
-def _frozen_step_schedule(
+def frozen_step_schedule(
     spec: RecursiveAdaptSpec, step: int, max_hops: int
 ) -> tuple[AdaptStage | Literal["atomic_p2"], int]:
     """Return `(sample_stage, active_hops)` for frozen step `step` (1-indexed)."""
     if not spec.staged_curriculum:
         return spec.stage, max_hops
-    q1 = max(1, spec.frozen_steps // 4)
-    q2 = max(q1 + 1, spec.frozen_steps // 2)
+    q1 = spec.phase_a_steps if spec.phase_a_steps > 0 else max(1, spec.frozen_steps // 4)
+    q2 = q1 + 300 if spec.phase_a_steps > 0 else max(q1 + 1, spec.frozen_steps // 2)
     if step <= q1:
         return "j1", 1
     if step <= q2:
@@ -1206,7 +1213,84 @@ def _frozen_step_schedule(
     return spec.stage, max_hops
 
 
-def _run_frozen_phase(rt: _AdaptRuntime, model: AROLanguageModel) -> float:
+def select_frozen_gen(
+    step: int,
+    spec: RecursiveAdaptSpec,
+    frozen_gen: torch.Generator,
+    extra_phase_a_gen: torch.Generator,
+) -> torch.Generator:
+    """Use independent stream for extra Phase A steps (>300) to preserve Phase B/C sequence."""
+    if spec.staged_curriculum and spec.phase_a_steps > 300 and 300 < step <= spec.phase_a_steps:
+        return extra_phase_a_gen
+    return frozen_gen
+
+
+def _score_gate_a_query(
+    model: AROLanguageModel,
+    rt: _AdaptRuntime,
+    rel: RelationKind,
+    g: torch.Generator,
+    *,
+    is_inv: bool,
+) -> tuple[int, int, float, bool]:
+    heads, tails, verb = _sample_atomic_pairs(rt.ctx.lex, rel, 2, g)
+    tmpl = RELATION_TEMPLATES[rel][0]
+    prompt = (
+        " ".join(
+            tmpl.fact_fmt.format(head=heads[j], tail=tails[j], verb=verb)
+            for j in _randperm_indices(2, g)
+        )
+        + " "
+        + (tmpl.inv_query_fmt if is_inv else tmpl.fwd_query_fmt).format(
+            head=heads[0], tail=tails[0], verb=verb
+        )
+    )
+    ans_id = rt.ctx.word_to_id[heads[0] if is_inv else tails[0]]
+    foil_id = rt.ctx.word_to_id[heads[1] if is_inv else tails[1]]
+    ids = torch.tensor([rt.ctx.tokenizer.encode(prompt).ids], dtype=torch.long, device=rt.dev)
+    tr, _, p_fin, _, v_scale, _ = model.trace_recursive_branch(
+        ids, recursive_options=RecursiveRunOptions(n_hops=1)
+    )
+    d2_ep = model.normalized_vocab_dist_sq(tr.pred_pts[:, -1:], model.token_emb, v_scale)[(0, 0)]
+    d2_fin = model.normalized_vocab_dist_sq(p_fin[:, -1:], model.token_emb, v_scale)[(0, 0)]
+    return (
+        int(float(d2_ep[ans_id].item()) < float(d2_ep[foil_id].item())),
+        int(float(d2_fin[ans_id].item()) < float(d2_fin[foil_id].item())),
+        float(tr.match_conf[(0, -1)].item()),
+        bool(torch.isfinite(d2_ep).all().item()) and bool(torch.isfinite(d2_fin).all().item()),
+    )
+
+
+@torch.no_grad()
+def _eval_gate_a_atomic(model: AROLanguageModel, rt: _AdaptRuntime) -> dict[str, float]:
+    """Evaluate Gate A on 32 independent training-vocab binary atomic queries (H=1)."""
+    _ = model.eval()
+    g = torch.Generator(device="cpu").manual_seed(rt.spec.seed + 77_000)
+    rels: tuple[RelationKind, ...] = ("color", "possession", "containment", "location", "action")
+    ep_ok = fin_ok = 0
+    gate_sum = 0.0
+    all_finite = True
+    for i in range(32):
+        e_hit, f_hit, g_val, ok_fin = _score_gate_a_query(
+            model, rt, rels[i % len(rels)], g, is_inv=(i & 1) == 1
+        )
+        ep_ok += e_hit
+        fin_ok += f_hit
+        gate_sum += g_val
+        all_finite = all_finite and ok_fin
+    _ = model.train(mode=True)
+    return {
+        "ep_acc": float(ep_ok) / 32.0,
+        "fin_acc": float(fin_ok) / 32.0,
+        "hop_ema": sum(rt.hop_win[-100:]) / float(max(1, len(rt.hop_win[-100:]))),
+        "ans_gate": gate_sum / 32.0,
+        "finite": 1.0 if all_finite else 0.0,
+    }
+
+
+def _run_frozen_phase(
+    rt: _AdaptRuntime, model: AROLanguageModel
+) -> tuple[float, dict[str, float] | None]:
     spec = rt.spec
     backbone_params, rec_params = _split_param_groups(model)
     _set_grad_flags(backbone_params, enabled=False)
@@ -1221,13 +1305,16 @@ def _run_frozen_phase(rt: _AdaptRuntime, model: AROLanguageModel) -> float:
         cooldown_start_step=max(0, spec.frozen_steps - spec.frozen_cooldown_steps),
         cooldown_steps=spec.frozen_cooldown_steps,
     )
-    max_hops = spec.resolved_recursive_hops
+    extra_gen = torch.Generator(device="cpu").manual_seed(spec.seed + 50_000)
+    gate_a_metrics: dict[str, float] | None = None
     dev_nll = _eval_dev_lm_nll(rt)
     for step in range(1, spec.frozen_steps + 1):
         lr_now = wsd_lr(step - 1, sched)
         opt.param_groups[0]["lr"] = lr_now
-        s_stage, act_hops = _frozen_step_schedule(spec, step, max_hops)
-        batch = sample_synth_batch(s_stage, spec.synth_batch_size, act_hops, rt.ctx, rt.frozen_gen)
+        s_stage, act_hops = frozen_step_schedule(spec, step, spec.resolved_recursive_hops)
+        batch = sample_synth_batch(
+            s_stage, spec.synth_batch_size, act_hops, rt.ctx, select_frozen_gen(step, spec, rt.frozen_gen, extra_gen)
+        )
         rt.synth_tokens += batch.n_tokens
         rt.synth_examples += spec.synth_batch_size
         opt.zero_grad()
@@ -1242,10 +1329,12 @@ def _run_frozen_phase(rt: _AdaptRuntime, model: AROLanguageModel) -> float:
             rt.clipped_steps += 1
             rt.frozen_clipped_steps += 1
         step_optimizer(opt)
+        if spec.staged_curriculum and spec.phase_a_steps > 0 and step == spec.phase_a_steps:
+            gate_a_metrics = _eval_gate_a_atomic(model, rt)
         if step == 1 or step % spec.eval_every == 0 or step == spec.frozen_steps:
             dev_nll = _record_log(rt, ("frozen", step), (0.0, lr_now), step_m, gn)
     _set_grad_flags(backbone_params, enabled=True)
-    return dev_nll
+    return dev_nll, gate_a_metrics
 
 
 def _compute_joint_step_metrics(
@@ -1390,12 +1479,13 @@ def run_recursive_adaptation(
     parent_dev_nll = _eval_dev_lm_nll(rt)
     after_frozen_nll = parent_dev_nll
     after_frozen_path: Path | None = None
+    gate_a_metrics: dict[str, float] | None = None
     if (
         spec.control_mode == "recursive_aro"
         and spec.frozen_steps > 0
         and isinstance(rt.model, AROLanguageModel)
     ):
-        after_frozen_nll = _run_frozen_phase(rt, rt.model)
+        after_frozen_nll, gate_a_metrics = _run_frozen_phase(rt, rt.model)
         after_frozen_path = run_dir / "after_frozen.pt"
         _save_adapt_checkpoint(
             after_frozen_path,
@@ -1440,6 +1530,7 @@ def run_recursive_adaptation(
         after_frozen_checkpoint=str(after_frozen_path) if after_frozen_path is not None else None,
         after_joint_checkpoint=str(after_joint_path),
         history=tuple(rt.history),
+        gate_a_metrics=gate_a_metrics,
     )
     _ = (run_dir / "adapt_summary.json").write_text(
         json.dumps(asdict(result), indent=2), encoding="utf-8"

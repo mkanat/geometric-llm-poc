@@ -944,6 +944,8 @@ def _build_stage3_suites(
         ("D_bal_u4", DeepSuiteConfig("state_updates", "structural_extrapolation", ps, ng, 4, 2, seed=120, variant="balanced_transfer"), 1),
         ("D_bal_v2_u3", DeepSuiteConfig("state_updates", "template_transfer", ps, ng, 3, 3, seed=124, variant="balanced_transfer_v2"), 1),
         ("D_bal_v2_u5", DeepSuiteConfig("state_updates", "structural_extrapolation", ps, ng, 5, 3, seed=125, variant="balanced_transfer_v2"), 1),
+        ("D_order_v3_u4", DeepSuiteConfig("state_updates", "template_transfer", ps, ng, 4, 3, seed=126, variant="order_overwrite"), 1),
+        ("D_order_v3_u6", DeepSuiteConfig("state_updates", "structural_extrapolation", ps, ng, 6, 3, seed=127, variant="order_overwrite"), 1),
         ("E_d0_lex", DeepSuiteConfig("recursive_syntax", "lexical_transfer", ps, ng, 0, 2, seed=121), 1),
         ("E_d2_lex", DeepSuiteConfig("recursive_syntax", "lexical_transfer", ps, ng, 2, 2, seed=122), 1),
         ("E_d0_tmpl", DeepSuiteConfig("recursive_syntax", "template_transfer", ps, ng, 0, 2, seed=110), 1),
@@ -1143,7 +1145,13 @@ def _eval_stage3_depth_interactions(
 def _eval_stage3_swaps(
     model: AROLanguageModel, ctx: _Stage3EvalContext
 ) -> dict[str, object]:
-    ctrls = ("counterfactual_donor", "self_swap", "irrelevant_clause", "unrelated_matched_role")
+    ctrls = (
+        "counterfactual_donor",
+        "self_swap",
+        "irrelevant_clause",
+        "unrelated_matched_role",
+        "unrelated_matched_span",
+    )
     s_p2 = build_deep_reasoning_suite(
         DeepSuiteConfig("compositional_joins", "lexical_transfer", ctx.cfg.pool_split, ctx.cfg.swap_groups, 2, 2, seed=205),
         ctx.tok,
@@ -1185,7 +1193,16 @@ def _eval_witness_off_d_suites(
     ab = clone_model_with_overrides(model, witness_hops=0)
     out: dict[str, object] = {}
     for sname, s_obj, _ in ctx.suites:
-        if sname in {"D_u2_tmpl", "D_u4_extrap", "D_bal_u2", "D_bal_u4", "D_bal_v2_u3", "D_bal_v2_u5"}:
+        if sname in {
+            "D_u2_tmpl",
+            "D_u4_extrap",
+            "D_bal_u2",
+            "D_bal_u4",
+            "D_bal_v2_u3",
+            "D_bal_v2_u5",
+            "D_order_v3_u4",
+            "D_order_v3_u6",
+        }:
             ex_s = [(g.group_id, ex) for g in s_obj.groups for ex in g.examples]
             seq_s = [ctx.tok.encode(ex.prompt).ids for g in s_obj.groups for ex in g.examples]
             m_d, _, _, _ = _score_stage3_condition(ab, ex_s, seq_s, ctx.dev, _Stage3CondSpec())

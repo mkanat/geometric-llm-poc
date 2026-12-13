@@ -38,6 +38,7 @@ type ControlKind = Literal[
     "irrelevant_clause",
     "same_answer_donor",
     "unrelated_matched_role",
+    "unrelated_matched_span",
 ]
 
 FIELD_PRESETS: dict[str, tuple[str, ...]] = {
@@ -290,19 +291,41 @@ def _binary_logp_margin(
     return float((lp[pos_neg[0]] - lp[pos_neg[1]]).item())
 
 
+def _select_matched_span_donor(
+    groups: tuple[CounterfactualGroup, ...],
+    g_idx: int,
+    target: InterventionTarget,
+) -> RenderedExample:
+    base = groups[g_idx].examples[0]
+    b_spans = base.intermediate_token_spans if target == "intermediate" else base.supporting_token_spans
+    len_fallback: RenderedExample | None = None
+    for off in range(1, len(groups)):
+        for cand in groups[(g_idx + off) % len(groups)].examples:
+            if cand.total_tokens != base.total_tokens:
+                continue
+            c_spans = cand.intermediate_token_spans if target == "intermediate" else cand.supporting_token_spans
+            if c_spans == b_spans:
+                return cand
+            if len_fallback is None:
+                len_fallback = cand
+    return len_fallback if len_fallback is not None else groups[(g_idx + 1) % len(groups)].examples[0]
+
+
 def _select_donor_example(
     groups: tuple[CounterfactualGroup, ...],
     g_idx: int,
-    control_kind: ControlKind,
+    spec: InterventionSpec,
 ) -> tuple[RenderedExample, RenderedExample]:
     group = groups[g_idx]
     base = group.examples[0]
-    if control_kind == "self_swap":
+    if spec.control_kind == "self_swap":
         return base, base
-    if control_kind == "same_answer_donor":
+    if spec.control_kind == "same_answer_donor":
         same = next((e for e in group.examples[1:] if e.world.correct_answer == base.world.correct_answer), base)
         return base, same
-    if control_kind == "unrelated_matched_role" and len(groups) > 1:
+    if spec.control_kind == "unrelated_matched_span" and len(groups) > 1:
+        return base, _select_matched_span_donor(groups, g_idx, spec.position_target)
+    if spec.control_kind == "unrelated_matched_role" and len(groups) > 1:
         return base, groups[(g_idx + 1) % len(groups)].examples[0]
     donor = group.examples[2] if len(group.examples) == 4 else group.examples[1]
     return base, donor
@@ -356,7 +379,7 @@ def run_causal_donor_interventions(
     n_total = n_base_ok = n_flip_all = n_flip_ok = 0
     shift_sum = 0.0
     for g_idx in range(len(groups)):
-        res = _eval_one_swap(model, tokenizer, _select_donor_example(groups, g_idx, spec.control_kind), spec, eff_target)
+        res = _eval_one_swap(model, tokenizer, _select_donor_example(groups, g_idx, spec), spec, eff_target)
         if res is None:
             continue
         m_base, m_swap = res

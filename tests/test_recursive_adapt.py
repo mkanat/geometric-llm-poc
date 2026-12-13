@@ -34,11 +34,13 @@ from aro.train.recursive_adapt import (
     compute_hop_and_boundary_losses,
     compute_recursive_lm_loss,
     compute_recursive_synth_metrics,
+    frozen_step_schedule,
     generate_synth_example,
     peak_vram_mib,
     prepare_adapt_runtime,
     run_recursive_adaptation,
     sample_synth_batch,
+    select_frozen_gen,
 )
 
 
@@ -343,6 +345,17 @@ def test_attach_branch_spatial_dim_invariant_init(tmp_path: Path) -> None:
     assert len(rec_keys) > 0
     for k in rec_keys:
         assert torch.equal(sd4[k], sd8[k]), f"Mismatch on {k}"
+    # Legacy spatial_dim_invariant_init=False branch + phase_a_steps schedule & extra Phase A generator
+    spec_leg = replace(spec_n, spatial_dim_invariant_init=False, staged_curriculum=True, phase_a_steps=600)
+    assert isinstance(attach_recursive_branch(aro_parent, spec_leg), AROLanguageModel)
+    assert frozen_step_schedule(spec_leg, 600, 3) == ("j1", 1)
+    assert frozen_step_schedule(spec_leg, 900, 3) == ("atomic_p2", 2)
+    assert frozen_step_schedule(spec_leg, 901, 3) == ("j4", 3)
+    g_main = torch.Generator().manual_seed(1)
+    g_extra = torch.Generator().manual_seed(2)
+    assert select_frozen_gen(300, spec_leg, g_main, g_extra) is g_main
+    assert select_frozen_gen(301, spec_leg, g_main, g_extra) is g_extra
+    assert select_frozen_gen(601, spec_leg, g_main, g_extra) is g_main
 
 
 def test_loss_edge_cases_all_unanswerable(tmp_path: Path) -> None:
@@ -535,25 +548,6 @@ def test_modal_adapt_wrapper_sha_check_and_cuda_stats(
     )["run_name"] == "run_m3"
     assert events == ["commit", "reload_created", "commit"]
 
-    # Exercise staged_curriculum=True (Phase A/B/C) + use_relation_match=False (ablation)
-    spec_staged = RecursiveAdaptSpec.from_payload(
-        {
-            **common,
-            "run_name": "run_staged_norel",
-            "parent_checkpoint": aro_rel,
-            "stage": "j4",
-            "use_relation_match": False,
-            "staged_curriculum": True,
-            "frozen_steps": 4,
-            "joint_steps": 1,
-        }
-    )
-    res_staged = run_recursive_adaptation(spec_staged, data_root=data_root, runs_root=runs_root, device="cpu")
-    assert res_staged.synth_examples_seen == 40
-    loaded_staged, _ = load_lm_checkpoint(Path(res_staged.after_joint_checkpoint))
-    assert isinstance(loaded_staged, AROLanguageModel)
-    assert loaded_staged.cfg.recursive_use_relation_match is False
-
     def _noop(_d: torch.device) -> None:
         return None
 
@@ -586,3 +580,37 @@ def test_modal_adapt_wrapper_sha_check_and_cuda_stats(
     assert rt_cuda.gpu_actual == "Mock L40S"
     assert peak_vram_mib(torch.device("cuda")) == pytest.approx(512.0)
     assert isinstance(CurriculumContext(get_lexicon("id_regression"), {}, tok), CurriculumContext)
+
+
+def test_staged_curriculum_phase_a_and_gate_a(tmp_path: Path) -> None:
+    data_root, _, tok = _prepare_tiny_scaling_dir(tmp_path)
+    runs_root = tmp_path / "runs"
+    aro_rel, _ = _save_tiny_parents(runs_root, tok.get_vocab_size())
+    spec_staged = RecursiveAdaptSpec.from_payload(
+        {
+            **_common_spec_fields(),
+            "run_name": "run_staged_norel",
+            "parent_checkpoint": aro_rel,
+            "stage": "j4",
+            "use_relation_match": False,
+            "staged_curriculum": True,
+            "phase_a_steps": 2,
+            "spatial_dim_invariant_init": False,
+            "frozen_steps": 4,
+            "joint_steps": 1,
+        }
+    )
+    res_staged = run_recursive_adaptation(spec_staged, data_root=data_root, runs_root=runs_root, device="cpu")
+    assert res_staged.synth_examples_seen == 40
+    assert res_staged.gate_a_metrics is not None
+    assert res_staged.gate_a_metrics["finite"] == pytest.approx(1.0)
+    res_def_st = run_recursive_adaptation(
+        replace(spec_staged, run_name="run_staged_def", phase_a_steps=0, joint_steps=0),
+        data_root=data_root,
+        runs_root=runs_root,
+        device="cpu",
+    )
+    assert res_def_st.gate_a_metrics is None
+    loaded_staged, _ = load_lm_checkpoint(Path(res_staged.after_joint_checkpoint))
+    assert isinstance(loaded_staged, AROLanguageModel)
+    assert loaded_staged.cfg.recursive_use_relation_match is False

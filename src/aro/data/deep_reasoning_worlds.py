@@ -423,6 +423,7 @@ class _StatePools:
     cols: tuple[str, ...]
     balanced_seed: int | None = None
     balanced_v2: bool = False
+    order_overwrite: bool = False
 
 
 def _parse_update_subtask(name: str) -> UpdateSubtask:
@@ -625,8 +626,45 @@ def _simulate_balanced_v2_events(
     return tuple(events), owner
 
 
+def _simulate_order_overwrite_events(
+    sp: _StatePools, swap_bit: int, bal_seed: int
+) -> tuple[tuple[OrderedEvent, ...], dict[str, str]]:
+    """Source-free chronological overwrite with identical unordered sentence multisets across twins."""
+    g = torch.Generator().manual_seed(bal_seed)
+    p_a, p_b = sp.people[0], sp.people[1]
+    p_d = sp.people[2:5]
+    n_extra = max(0, sp.n_updates - 4)
+    slots_raw = [0, 0, 1, 1, *([2] * n_extra)]
+    perm = torch.randperm(len(slots_raw), generator=g)
+    slots = [slots_raw[int(perm[k].item())] for k in range(len(slots_raw))]
+    flip = (sp.idx & 1) ^ swap_bit
+    queues: dict[int, list[str]] = {
+        0: [p_b, p_a] if flip == 1 else [p_a, p_b],
+        1: [p_a, p_b] if flip == 1 else [p_b, p_a],
+    }
+    events: list[OrderedEvent] = []
+    owner: dict[str, str] = {}
+    d_cnt = 0
+    for step, obj_i in enumerate(slots):
+        if obj_i < 2:
+            nxt = queues[obj_i].pop(0)
+        else:
+            nxt = p_d[1 + (d_cnt % 2)]
+            d_cnt += 1
+        it = sp.objs[obj_i]
+        events.append(OrderedEvent(step, "assign", "given", it, nxt))
+        owner[it] = nxt
+    fin_step = len(slots)
+    events.append(OrderedEvent(fin_step, "assign", "given", sp.objs[2], p_d[0]))
+    owner[sp.objs[2]] = p_d[0]
+    events.append(OrderedEvent(fin_step + 1, "noop", p_d[1], sp.objs[2], sp.locs[-1]))
+    return tuple(events), owner
+
+
 def _simulate_transfer_events(sp: _StatePools, swap_bit: int) -> tuple[tuple[OrderedEvent, ...], dict[str, str]]:
     if sp.balanced_seed is not None:
+        if sp.order_overwrite:
+            return _simulate_order_overwrite_events(sp, swap_bit, sp.balanced_seed)
         return (
             _simulate_balanced_v2_events(sp, swap_bit, sp.balanced_seed)
             if sp.balanced_v2
@@ -708,7 +746,9 @@ def _build_transfer_swap(sp: _StatePools, cfg: WorldGenConfig, swap_bit: int) ->
 def _build_state_update_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, gen: torch.Generator) -> WorldGroup:
     n_updates = max(0, cfg.difficulty)
     is_v2 = cfg.variant == "balanced_transfer_v2"
-    k = max(3, min(4, cfg.num_paths)) if is_v2 else max(2, min(4, cfg.num_paths))
+    is_ov3 = cfg.variant == "order_overwrite"
+    needs_3 = is_v2 or is_ov3
+    k = max(3, min(4, cfg.num_paths)) if needs_3 else max(2, min(4, cfg.num_paths))
     subtask = _parse_update_subtask(cfg.variant)
     sp = _StatePools(
         idx=idx,
@@ -716,16 +756,17 @@ def _build_state_update_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, 
         k=k,
         subtask=subtask,
         use_pronoun=cfg.variant == "pronoun_transfer",
-        people=pick_distinct(lex.people, max(5 if is_v2 else 4, k + 2), gen),
+        people=pick_distinct(lex.people, max(5 if needs_3 else 4, k + 2), gen),
         objs=pick_distinct(lex.objects, k, gen),
         locs=pick_distinct(lex.locations, max(4, k + 2), gen),
         cols=pick_distinct(lex.colors, max(4, k + 2), gen),
         balanced_seed=(
             int(torch.randint(1, 2**30, (1,), generator=gen).item())
-            if cfg.variant in {"balanced_transfer", "balanced_transfer_v2"}
+            if cfg.variant in {"balanced_transfer", "balanced_transfer_v2", "order_overwrite"}
             else None
         ),
         balanced_v2=is_v2,
+        order_overwrite=is_ov3,
     )
     variations: list[World] = []
     constituents: list[World] = []

@@ -200,12 +200,41 @@ def test_causal_donor_interventions_and_all_negative_controls() -> None:
         ("irrelevant_clause", "all_points", "supporting"),
         ("same_answer_donor", "all_points", "supporting"),
         ("unrelated_matched_role", "all_points", "supporting"),
+        ("unrelated_matched_span", "all_points", "supporting"),
+        ("unrelated_matched_span", "all_points", "intermediate"),
     )
     for ck, fields_name, target in controls:
         t_lit = "supporting" if target == "supporting" else ("intermediate" if target == "intermediate" else "query")
         res = run_causal_donor_interventions(model, tok, groups, InterventionSpec(ck, 0, fields_name, t_lit))
         assert 0.0 <= res.unconditional_flip_rate <= 1.0
         assert 0.0 <= res.conditional_flip_rate_given_correct <= 1.0
+
+    # Exercise matched-span fallback branches (same length but different span; and length mismatch fallback)
+    g1_diff_span = replace(
+        g0,
+        group_id="g1_diff_span",
+        examples=(
+            replace(g0_e0, supporting_token_spans=((0, 1),), intermediate_token_spans=((0, 1),)),
+            *g0.examples[1:],
+        ),
+    )
+    g1_diff_len = replace(
+        g0,
+        group_id="g1_diff_len",
+        examples=tuple(replace(e, total_tokens=e.total_tokens + 99) for e in g0.examples),
+    )
+    _ = run_causal_donor_interventions(
+        model,
+        tok,
+        (g0, replace(g1_diff_span, examples=(g1_diff_span.examples[0],))),
+        InterventionSpec("unrelated_matched_span", 0, "all_points", "supporting"),
+    )
+    _ = run_causal_donor_interventions(
+        model,
+        tok,
+        (g0, g1_diff_len),
+        InterventionSpec("unrelated_matched_span", 0, "all_points", "supporting"),
+    )
 
 
 def test_causal_donor_skip_branches() -> None:

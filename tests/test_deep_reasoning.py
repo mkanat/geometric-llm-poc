@@ -201,3 +201,37 @@ def test_balanced_transfer_v2_blocks_final_transfer_elimination() -> None:
                     scores[i] += v
                 n_tot += 1
         assert all(s / float(n_tot) <= 0.55 for s in scores), [s / float(n_tot) for s in scores]
+
+
+def test_order_overwrite_v3_blocks_unordered_shortcuts() -> None:
+    tok = Tokenizer.from_file(str(_TOKENIZER_PATH))
+    for n_upd in (4, 6):
+        suite = build_deep_reasoning_suite(
+            DeepSuiteConfig(
+                "state_updates",
+                split="template_transfer",
+                pool_split="dev",
+                num_groups=64,
+                difficulty=n_upd,
+                num_paths=3,
+                seed=740 + n_upd,
+                variant="order_overwrite",
+            ),
+            tok,
+        )
+        unordered_hits = 0.0
+        n_tot = 0
+        for g in suite.groups:
+            # Twins must share the EXACT SAME unordered sentence multiset and identical final distractor
+            s0 = [s.strip() for s in g.examples[0].prompt.split("In the end")[0].split(".") if s.strip()]
+            s2 = [s.strip() for s in g.examples[2].prompt.split("In the end")[0].split(".") if s.strip()]
+            assert sorted(s0) == sorted(s2)
+            assert s0[-2:] == s2[-2:]
+            for ex in g.examples:
+                assert len(ex.world.candidate_answers) == 5
+                q_it, ans, foil = ex.world.query.start_entity, ex.world.correct_answer, ex.world.foil_answer
+                sa = int(f"The {q_it} was given to {ans}." in ex.prompt)
+                sf = int(f"The {q_it} was given to {foil}." in ex.prompt)
+                unordered_hits += 1.0 if sa > sf else (0.0 if sf > sa else 0.5)
+                n_tot += 1
+        assert unordered_hits / float(n_tot) == pytest.approx(0.5)

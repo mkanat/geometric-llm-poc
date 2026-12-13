@@ -371,12 +371,18 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(tmp_path: Path) -
     )
     j5_e = cast("dict[str, object]", res["j5"])
     assert j5_e["halt_mode"] == "learned_depth_weighting"
-    assert {"p2_lex_counterfactual_donor", "p3_lex_int_counterfactual_donor", "p2_lex_auto_counterfactual_donor"} <= set(
+    assert {
+        "p2_lex_counterfactual_donor",
+        "p2_lex_unrelated_matched_span",
+        "p3_lex_int_counterfactual_donor",
+        "p3_lex_int_unrelated_matched_span",
+        "p2_lex_auto_counterfactual_donor",
+    } <= set(
         cast("dict[str, object]", j5_e["swaps"])
     )
     assert "per_ok" in cast("dict[str, object]", cast("dict[str, object]", j5_e["babi"])["qa1"])
     assert {"p1_vs_p2_lex", "hop_contrasts"} <= set(cast("dict[str, object]", j5_e["depth_interactions"]))
-    assert {"D_bal_u2", "D_bal_v2_u3", "D_bal_v2_u5"} <= set(
+    assert {"D_bal_u2", "D_bal_v2_u3", "D_bal_v2_u5", "D_order_v3_u4", "D_order_v3_u6"} <= set(
         cast("dict[str, object]", cast("dict[str, object]", res["wb_flat"])["witness_off_d_suites"])
     )
     j5_p2 = cast("dict[str, object]", cast("dict[str, object]", j5_e["suites"])["C_p2_tmpl"])

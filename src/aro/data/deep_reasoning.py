@@ -144,6 +144,8 @@ def _render_event(ev: OrderedEvent) -> str:
     if ev.event_kind == "assign":
         if ev.actor == ev.target:
             return f"First, {ev.actor} held the {ev.item}."
+        if ev.actor == "given":
+            return f"The {ev.item} was given to {ev.target}."
         return f"The {ev.item} was painted {ev.target}."
     if ev.use_pronoun:
         return f"{ev.actor} passed it to {ev.target}."

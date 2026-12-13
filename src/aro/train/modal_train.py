@@ -16,6 +16,7 @@ Designed for:
 
 from __future__ import annotations
 
+import gc
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -890,9 +891,10 @@ def run_modal_scaling_segment(
     commit_volume: bool = True,
 ) -> dict[str, object]:
     """Execute one resumable WSD scaling segment on Modal and commit checkpoints to `aro-runs`."""
-    if commit_volume:
-        _runs_vol.reload()
     spec = ScalingJobSpec.from_payload(spec_payload)
+    if commit_volume and spec.resume_from is not None:
+        _ = gc.collect()
+        _runs_vol.reload()
     result = run_scaling_segment(
         spec, data_root=Path(data_root), output_root=Path(output_root), device=device
     )

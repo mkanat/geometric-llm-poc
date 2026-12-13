@@ -333,9 +333,19 @@ def test_modal_gpt_scaling_and_shape_bench(
         device="cpu",
         commit_volume=True,
     )
-    assert reloaded == [True]
+    assert reloaded == []
     assert committed == [True]
     assert res_gpt["completed"] is True
+
+    _ = run_modal_scaling_segment.local(
+        replace(gpt_spec, target_steps=3, segment_steps=1, resume_from="gpt_mini/resume_latest.pt").to_payload(),
+        data_root=str(data_root),
+        output_root=str(out_root),
+        device="cpu",
+        commit_volume=True,
+    )
+    assert reloaded == [True]
+    assert len(committed) == 2
 
     _ = run_modal_scaling_segment.local(
         replace(gpt_spec, run_name="gpt_nocommit", use_compile=False).to_payload(),
@@ -344,7 +354,7 @@ def test_modal_gpt_scaling_and_shape_bench(
         device="cpu",
         commit_volume=False,
     )
-    assert len(committed) == 1
+    assert len(committed) == 2
     sb_gpt = benchmark_scaling_shape(gpt_spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cpu")
     assert sb_gpt.sim_invariance_error is None
 

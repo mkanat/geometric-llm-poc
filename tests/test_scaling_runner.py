@@ -17,6 +17,7 @@ from aro.data.scaling_corpus import (
 )
 from aro.models.aro_lm import AROLanguageModel
 from aro.models.baselines import StandardGPTBaseline
+from aro.nn_utils import backward_loss
 from aro.train.modal_train import (
     benchmark_scaling_shape,
     run_modal_scaling_segment,
@@ -157,6 +158,13 @@ def test_scaling_ladder_payload_and_seed_variation() -> None:
     kind_g, cfg_g = build_scaling_model_cfg("gpt", "s_body")
     assert kind_g == "gpt"
     assert int(str(cfg_g["d_model"])) == 108
+    kind_v, cfg_v = build_scaling_model_cfg("aro_v04", "s")
+    assert kind_v == "aro"
+    assert int(str(cfg_v["num_channels"])) == 24
+    assert int(str(cfg_v["scalar_dim"])) == 228
+    assert int(str(cfg_v["scalar_mult"])) == 4
+    with pytest.raises(ValueError, match=r"Unsupported ARO v0\.4 scale"):
+        _ = build_scaling_model_cfg("aro_v04", "xl")
     with pytest.raises(ValueError, match="Unsupported ARO scale"):
         _ = build_scaling_model_cfg("aro_b", "s_body")
     with pytest.raises(ValueError, match="Unsupported GPT scale"):
@@ -227,6 +235,29 @@ def test_separated_rng_body_copy_and_isometric_lifting() -> None:
     )
     assert isinstance(g_mod, StandardGPTBaseline)
     assert g_mod.token_emb.requires_grad is False
+
+    # Hybrid v0.4 (use_spatial_frame=True, scalar_dim>0): init succeeds, body + init_s isolated from emb_seed
+    _, v04_cfg = build_scaling_model_cfg("aro_v04", "xs", spatial_dim=4, n_layers_override=1, vocab_size=128)
+    v04_cfg["num_channels"] = 6
+    v04_cfg["n_heads"] = 2
+    v04_cfg["scalar_dim"] = 16
+    v04_cfg["max_seq_len"] = 8
+    v04_a = init_scaling_model(ScalingJobSpec("v4a", "aro", v04_cfg, "mini", emb_seed=11, body_seed=22))
+    v04_b = init_scaling_model(ScalingJobSpec("v4b", "aro", v04_cfg, "mini", emb_seed=99, body_seed=22))
+    assert isinstance(v04_a, AROLanguageModel)
+    assert isinstance(v04_b, AROLanguageModel)
+    assert v04_a.init_s is not None
+    assert v04_b.init_s is not None
+    assert not torch.equal(v04_a.token_emb, v04_b.token_emb)
+    for (ka, va), (kb, vb) in zip(v04_a.named_parameters(), v04_b.named_parameters(), strict=True):
+        assert ka == kb
+        if ka != "token_emb":
+            assert torch.equal(va, vb)
+    logits_v04 = v04_a.forward(ids)
+    assert torch.isfinite(logits_v04).all()
+    backward_loss(logits_v04.sum())
+    with pytest.raises(ValueError, match="requires role/frame/recursive-disabled"):
+        _ = isometrically_lift_aro(v04_a, target_dim=8)
 
 
 def test_resumable_wsd_segments_and_cooldown(tmp_path: Path) -> None:

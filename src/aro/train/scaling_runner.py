@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from aro.nn_utils import PrecisionMode
 
 type ModelKind = Literal["aro", "gpt"]
-type ScalingFamily = Literal["aro_b", "aro_w", "aro_c", "gpt"]
+type ScalingFamily = Literal["aro_b", "aro_w", "aro_c", "aro_v04", "gpt"]
 type ScalingScale = Literal["xs", "s", "m", "l", "xl", "s_body", "m_body"]
 type BatchReaderMode = Literal["contiguous", "strided"]
 
@@ -68,6 +68,14 @@ _ARO_SCALE_TABLE: dict[str, tuple[int, int, int, int]] = {
     "m": (288, 8, 6, 36),
     "l": (384, 12, 6, 48),
     "xl": (512, 16, 8, 64),
+}
+
+_ARO_V04_SCALE_TABLE: dict[str, tuple[int, int, int, int]] = {
+    # scale -> (num_channels, n_layers, n_heads, scalar_dim) matching XS/S/M/L total budgets
+    "xs": (18, 4, 6, 174),
+    "s": (24, 6, 6, 228),
+    "m": (36, 8, 6, 330),
+    "l": (42, 12, 6, 378),
 }
 
 _GPT_SCALE_TABLE: dict[str, tuple[int, int, int]] = {
@@ -263,7 +271,7 @@ def build_scaling_model_cfg(
     n_layers_override: int | None = None,
     vocab_size: int = 4096,
 ) -> tuple[ModelKind, dict[str, object]]:
-    """Build canonical Phase 1 ARO (`aro_b`/`aro_w`/`aro_c`) or matched GPT config dictionary."""
+    """Build canonical Phase 1 ARO (`aro_b`/`aro_w`/`aro_c`/`aro_v04`) or matched GPT config."""
     if family == "gpt":
         if scale not in _GPT_SCALE_TABLE:
             raise ValueError(f"Unsupported GPT scale {scale!r}; expected {tuple(_GPT_SCALE_TABLE)}")
@@ -280,6 +288,38 @@ def build_scaling_model_cfg(
                     n_heads=n_heads,
                     ffn_mult=4,
                     dropout=0.0,
+                )
+            ),
+        )
+    if family == "aro_v04":
+        if scale not in _ARO_V04_SCALE_TABLE:
+            raise ValueError(
+                f"Unsupported ARO v0.4 scale {scale!r}; expected {tuple(_ARO_V04_SCALE_TABLE)}"
+            )
+        num_ch, n_layers, n_heads, s_dim = _ARO_V04_SCALE_TABLE[scale]
+        layers_eff = n_layers if n_layers_override is None else n_layers_override
+        return (
+            "aro",
+            asdict(
+                AROLMConfig(
+                    vocab_size=vocab_size,
+                    max_seq_len=128,
+                    num_channels=num_ch,
+                    spatial_dim=spatial_dim,
+                    n_layers=layers_eff,
+                    n_heads=n_heads,
+                    scalar_dim=s_dim,
+                    scalar_mult=4,
+                    dropout=0.0,
+                    time_ruler_mode="log",
+                    use_bipolar_roles=True,
+                    use_spatial_frame=True,
+                    attn_kernel="exp_rbf",
+                    gate_mode="sigmoid_tanh",
+                    readout_mode="softmax",
+                    midpoint_refinement=False,
+                    use_witness=False,
+                    use_recursive_mediator=False,
                 )
             ),
         )
@@ -399,11 +439,13 @@ def instantiate_model_from_cfg(
 
 
 def copy_aro_body_weights(src: AROLanguageModel, dst: AROLanguageModel) -> None:
-    """Copy all spatial-dimension-independent body parameters from `src` into `dst`."""
+    """Copy all body parameters from `src` into `dst` (including `init_s` for dual-stream v0.4)."""
     _ = dst.layers.load_state_dict(src.layers.state_dict())
     _ = dst.readout.load_state_dict(src.readout.state_dict())
     with torch.no_grad():
         _ = dst.log_gamma.copy_(src.log_gamma.to(device=dst.log_gamma.device, dtype=dst.log_gamma.dtype))
+    if src.init_s is not None and dst.init_s is not None:
+        _ = dst.init_s.load_state_dict(src.init_s.state_dict())
     if src.witness_layer is not None and dst.witness_layer is not None:
         _ = dst.witness_layer.load_state_dict(src.witness_layer.state_dict())
     if src.witness_blend_raw is not None and dst.witness_blend_raw is not None:
@@ -433,8 +475,11 @@ def init_scaling_model(
 
     # Build a spatial_dim=1 reference for backbone & witness weights using `resolved_body_seed` so
     # changing `spatial_dim` (`N=3,4,8,16,32`) produces bitwise-identical initial body weights.
+    # For hybrid spatial-frame models (`v0.4`), `scalar_branch.s_to_coords` has N-dependent shape,
+    # so keep the requested `spatial_dim` while still isolating body_seed from emb_seed.
     ref_cfg = dict(spec.model_cfg)
-    ref_cfg["spatial_dim"] = 1
+    if not (bool(ref_cfg.get("use_spatial_frame")) and int(str(ref_cfg.get("scalar_dim", 0))) > 0):
+        ref_cfg["spatial_dim"] = 1
     ref_cfg["use_recursive_mediator"] = False
     seed_all(spec.resolved_body_seed)
     body_ref = _instantiate_aro_from_dict(ref_cfg)

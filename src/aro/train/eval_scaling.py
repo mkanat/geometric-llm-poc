@@ -912,7 +912,7 @@ def run_tier_b_snapshot(
     t0 = time.perf_counter()
     model, model_kind, _ = load_scaling_checkpoint(checkpoint_path, device=device)
     tokenizer = Tokenizer.from_file(str(cfg.tokenizer_path))
-    manifest = verify_corpus_manifest(cfg.corpus_dir)
+    manifest = verify_corpus_manifest(cfg.corpus_dir, verify_train=False)
     dev_data = load_token_tensor(cfg.corpus_dir / manifest.dev.filename)
 
     lm_panel = evaluate_fast_lm_panel(

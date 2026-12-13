@@ -172,6 +172,7 @@ def test_pack_document_corpus_and_verify_manifest(tmp_path: Path) -> None:
     _ = (out_dir / "dev.bin").write_bytes(b"corrupted")
     with pytest.raises(ValueError, match=r"Checksum mismatch for dev\.bin"):
         _ = verify_corpus_manifest(out_dir)
+    _ = verify_corpus_manifest(small_dir, verify_train=False)
 
     _ = (small_dir / "long_docs.json").write_text("[1]", encoding="utf-8")
     with pytest.raises(ValueError, match=r"Checksum mismatch for long_docs\.json"):

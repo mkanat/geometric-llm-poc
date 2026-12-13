@@ -471,6 +471,7 @@ def verify_corpus_manifest(
     corpus_dir: Path,
     *,
     expected_tokenizer_sha256: str | None = None,
+    verify_train: bool = True,
 ) -> PackedCorpusManifest:
     """Load `manifest.json` and verify every split's SHA-256 digest and tokenizer hash."""
     raw = cast(
@@ -495,7 +496,8 @@ def verify_corpus_manifest(
             f"Tokenizer hash mismatch: manifest={manifest.tokenizer_sha256}, "
             + f"expected={expected_tokenizer_sha256}"
         )
-    for split in (manifest.train, manifest.dev, manifest.final):
+    splits = (manifest.train, manifest.dev, manifest.final) if verify_train else (manifest.dev, manifest.final)
+    for split in splits:
         actual = sha256_file(corpus_dir / split.filename)
         if actual != split.sha256:
             raise ValueError(f"Checksum mismatch for {split.filename}: {actual} != {split.sha256}")

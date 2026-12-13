@@ -219,6 +219,8 @@ class TierALogEntry:
     tokens_per_sec: float
     eod_count: int = 0
     grad_clipped: bool = False
+    clipped_steps_interval: int = 0
+    max_grad_norm_interval: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,6 +628,8 @@ def _restore_resume_state(
             tokens_per_sec=float(str(h["tokens_per_sec"])),
             eod_count=int(str(h.get("eod_count", 0))),
             grad_clipped=bool(h.get("grad_clipped", False)),
+            clipped_steps_interval=int(str(h.get("clipped_steps_interval", 0))),
+            max_grad_norm_interval=float(str(h.get("max_grad_norm_interval", 0.0))),
         )
         for h in hist_raw
     ]
@@ -803,6 +807,8 @@ class _SegmentLoopState:
     saved_milestones: list[str]
     dev_nll: float = 0.0
     dev_bpb: float = 0.0
+    clipped_steps_interval: int = 0
+    max_grad_norm_interval: float = 0.0
 
 
 def _maybe_log_and_checkpoint(
@@ -840,10 +846,14 @@ def _maybe_log_and_checkpoint(
                 tokens_per_sec=tps,
                 eod_count=eod_count,
                 grad_clipped=grad_norm > spec.grad_clip,
+                clipped_steps_interval=st.clipped_steps_interval,
+                max_grad_norm_interval=st.max_grad_norm_interval,
             )
         )
         last_eval_t = time.perf_counter()
         steps_since_eval = 0
+        st.clipped_steps_interval = 0
+        st.max_grad_norm_interval = 0.0
 
     if is_milestone:
         ms_path = run_dir / f"step_{st.global_step:06d}.pt"
@@ -986,6 +996,8 @@ def run_scaling_segment(
         st.global_step = step
         st.tokens_seen += toks_per_step
         st.distinct_tokens = min(st.tokens_seen, rt.manifest.train.num_tokens)
+        st.clipped_steps_interval += int(grad_norm > spec.grad_clip)
+        st.max_grad_norm_interval = max(st.max_grad_norm_interval, grad_norm)
         steps_since_eval += 1
         last_eval_t, steps_since_eval = _maybe_log_and_checkpoint(
             rt,

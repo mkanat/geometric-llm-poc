@@ -70,6 +70,7 @@ REMOTE_RUNS_MOUNT = "/runs"
 DEFAULT_MODAL_GPU = "L40S"
 DEFAULT_CPU_CORES = 4.0
 DEFAULT_MEMORY_GIB = 16.0
+DEFAULT_MAX_CONTAINERS = 5
 MAX_TIMEOUT_SECONDS = 3600
 COMPILE_CACHE_DIR = f"{REMOTE_RUNS_MOUNT}/.compile_cache_strict"
 
@@ -876,7 +877,7 @@ def benchmark_scaling_shape(
     retries=0,
     scaledown_window=2,
     min_containers=0,
-    max_containers=2,
+    max_containers=DEFAULT_MAX_CONTAINERS,
     volumes={
         REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
         REMOTE_RUNS_MOUNT: _runs_vol,
@@ -916,7 +917,7 @@ def run_modal_scaling_segment(
     retries=0,
     scaledown_window=2,
     min_containers=0,
-    max_containers=2,
+    max_containers=DEFAULT_MAX_CONTAINERS,
     volumes={
         REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
         REMOTE_RUNS_MOUNT: _runs_vol,
@@ -1013,7 +1014,7 @@ def _run_scaling_cli(mode: str, gpus: str, extra: dict[str, object]) -> None:  #
         else [cast("dict[str, object]", raw_loaded)]
     )
     gpu_target = gpus.split(",", maxsplit=1)[0].strip()
-    max_conc = min(2, len(spec_payloads))
+    max_conc = min(DEFAULT_MAX_CONTAINERS, len(spec_payloads))
     if mode == "shape_bench":
         warmup_steps = int(str(extra.get("warmup_steps", 10)))
         timed_steps = int(str(extra.get("timed_steps", 50)))

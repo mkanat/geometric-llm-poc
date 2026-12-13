@@ -349,7 +349,7 @@ def test_modal_gpt_scaling_and_shape_bench(
 
     def _reload_creates_missing() -> None:
         reloaded.append(True)
-        (out_root / "alias_resume.pt").write_bytes((out_root / "gpt_mini" / "resume_latest.pt").read_bytes())
+        _ = (out_root / "alias_resume.pt").write_bytes((out_root / "gpt_mini" / "resume_latest.pt").read_bytes())
 
     monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", _reload_creates_missing)
     _ = run_modal_scaling_segment.local(

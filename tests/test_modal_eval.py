@@ -365,7 +365,7 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
             {"key": "j5", "ckpt_path": str(p_j5), "run_swaps": True},
             {"key": "j4", "ckpt_path": str(p_j4), "run_swaps": False},
             {"key": "j1", "ckpt_path": str(p_j1), "run_swaps": False},
-            {"key": "wb_flat", "ckpt_path": str(p_wb), "run_swaps": False},
+            {"key": "wb_flat", "ckpt_path": str(p_wb), "run_swaps": False, "ablate_witness": True},
             {"key": "gpt", "ckpt_path": str(p_gpt), "run_swaps": False},
         ],
         cfg_payload=asdict(s3_cfg),
@@ -374,9 +374,11 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
     )
     j5_e = cast("dict[str, object]", res["j5"])
     assert j5_e["halt_mode"] == "learned_depth_weighting"
-    assert "p2_counterfactual_donor" in cast("dict[str, object]", j5_e["swaps"])
+    assert "p2_lex_counterfactual_donor" in cast("dict[str, object]", j5_e["swaps"])
     assert "qa1" in cast("dict[str, object]", j5_e["babi"])
-    assert "p1_vs_p2" in cast("dict[str, object]", j5_e["depth_interactions"])
+    assert "p1_vs_p2_lex" in cast("dict[str, object]", j5_e["depth_interactions"])
+    assert "hop_contrasts" in cast("dict[str, object]", j5_e["depth_interactions"])
+    assert "D_bal_u2" in cast("dict[str, object]", cast("dict[str, object]", res["wb_flat"])["witness_off_d_suites"])
     j5_p2 = cast("dict[str, object]", cast("dict[str, object]", j5_e["suites"])["C_p2_tmpl"])
     assert "oracle" in j5_p2
     assert "auto_h3" in j5_p2

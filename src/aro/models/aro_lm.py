@@ -97,6 +97,7 @@ class AROLMConfig:
     recursive_evidence_gate: bool = False
     recursive_use_contextual_struct: bool = False
     recursive_adaptive_halt: bool = False
+    recursive_use_relation_match: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +326,7 @@ class AROLanguageModel(nn.Module):
                     use_learned_boundary=cfg.recursive_learned_boundary,
                     use_evidence_gate=cfg.recursive_evidence_gate,
                     use_adaptive_halt=cfg.recursive_adaptive_halt,
+                    use_relation_match=cfg.recursive_use_relation_match,
                 ),
             )
             init_blend = 3.0 if cfg.recursive_evidence_gate else 0.35

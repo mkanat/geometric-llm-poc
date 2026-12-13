@@ -111,6 +111,8 @@ class RecursiveAdaptSpec:
     recursive_hops: int | None = None
     recursive_channels: int = 24
     recursive_struct_heads: int = 4
+    use_relation_match: bool = True
+    staged_curriculum: bool = False
     frozen_steps: int = 750
     joint_steps: int = 450
     lm_batch_size: int = 32
@@ -220,6 +222,8 @@ class RecursiveAdaptSpec:
             recursive_hops=int(str(hops_raw)) if hops_raw is not None else None,
             recursive_channels=int(str(raw.get("recursive_channels", 24))),
             recursive_struct_heads=int(str(raw.get("recursive_struct_heads", 4))),
+            use_relation_match=bool(raw.get("use_relation_match", True)),
+            staged_curriculum=bool(raw.get("staged_curriculum")),
             frozen_steps=int(str(raw.get("frozen_steps", 750))),
             joint_steps=int(str(raw.get("joint_steps", 450))),
             lm_batch_size=int(str(raw.get("lm_batch_size", 32))),
@@ -307,6 +311,8 @@ class AdaptLogEntry:
     mean_prose_gate: float
     mean_answerable_gate: float
     mean_unanswerable_gate: float
+    ema_synth_ans_loss: float = 0.0
+    ema_hop_loss: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,6 +338,8 @@ class RecursiveAdaptResult:
     synth_examples_seen: int
     supervision_types: tuple[str, ...]
     clipped_steps: int
+    frozen_clipped_steps: int
+    joint_clipped_steps: int
     elapsed_seconds: float
     peak_vram_mib: float
     after_frozen_checkpoint: str | None
@@ -633,11 +641,17 @@ def _gen_unanswerable(ctx: CurriculumContext, gen: torch.Generator) -> SynthExam
 
 
 def generate_synth_example(
-    stage: AdaptStage,
+    stage: AdaptStage | Literal["atomic_p2"],
     ctx: CurriculumContext,
     gen: torch.Generator,
 ) -> SynthExample:
     """Sample one strictly training-only synthetic reasoning episode for `stage` (`J0..J5`)."""
+    if stage == "atomic_p2":
+        return (
+            _gen_atomic(ctx, gen, bidirectional=True, multi_rel=True)
+            if _rand_int(2, gen) == 0
+            else _gen_join(ctx, gen, depth=2)
+        )
     if stage == "j0":
         return _gen_atomic(ctx, gen, bidirectional=False, multi_rel=False)
     if stage == "j1":
@@ -659,7 +673,7 @@ def generate_synth_example(
 
 
 def sample_synth_batch(
-    stage: AdaptStage,
+    stage: AdaptStage | Literal["atomic_p2"],
     batch_size: int,
     max_hops: int,
     ctx: CurriculumContext,
@@ -728,6 +742,7 @@ def attach_recursive_branch(
         recursive_evidence_gate=True,
         recursive_use_contextual_struct=True,
         recursive_adaptive_halt=spec.use_adaptive_halt,
+        recursive_use_relation_match=spec.use_relation_match,
     )
     seed_all(spec.resolved_aux_seed)
     upgraded = AROLanguageModel(new_cfg).to(
@@ -831,7 +846,11 @@ class _AdaptRuntime:
     synth_tokens: int = 0
     synth_examples: int = 0
     clipped_steps: int = 0
+    frozen_clipped_steps: int = 0
+    joint_clipped_steps: int = 0
     lm_cursor: int = 0
+    synth_win: list[float] = field(default_factory=list)
+    hop_win: list[float] = field(default_factory=list)
     history: list[AdaptLogEntry] = field(default_factory=list)
 
 
@@ -959,6 +978,7 @@ def _trace_recursive_for_synth(
     ids: Tensor,
     *,
     freeze_backbone: bool,
+    n_hops: int | None = None,
 ) -> tuple[Tensor, RecursiveBranchTrace, Tensor]:
     if freeze_backbone:
         with torch.no_grad():
@@ -973,7 +993,7 @@ def _trace_recursive_for_synth(
         model.token_emb,
         frame.vocab_centroid,
         frame.vocab_scale,
-        options=RecursiveRunOptions(struct_points=struct_x),
+        options=RecursiveRunOptions(n_hops=n_hops, struct_points=struct_x),
     )
     return pred_flat, tr, frame.vocab_scale
 
@@ -984,13 +1004,14 @@ def compute_recursive_synth_metrics(
     spec: RecursiveAdaptSpec,
     *,
     freeze_backbone: bool,
+    n_hops: int | None = None,
 ) -> _StepMetrics:
     """Compute all synthetic-batch losses and gate diagnostics for a recursive ARO model."""
     dev = model.token_emb.device
     ids = batch.input_ids.to(dev)
     ans_pos = batch.answer_pos.to(dev)
     pred_flat, tr, vocab_scale = _trace_recursive_for_synth(
-        model, ids, freeze_backbone=freeze_backbone
+        model, ids, freeze_backbone=freeze_backbone, n_hops=n_hops
     )
     p_rec_ans, conf_ans = _gather_matched_hop(
         tr, ans_pos, batch.path_lens.to(dev), use_adaptive_halt=spec.use_adaptive_halt
@@ -1147,9 +1168,26 @@ def _record_log(
             mean_prose_gate=step_m.prose_gate,
             mean_answerable_gate=step_m.answerable_gate,
             mean_unanswerable_gate=step_m.unanswerable_gate,
+            ema_synth_ans_loss=sum(rt.synth_win[-100:]) / float(max(1, len(rt.synth_win[-100:]))),
+            ema_hop_loss=sum(rt.hop_win[-100:]) / float(max(1, len(rt.hop_win[-100:]))),
         )
     )
     return dev_nll
+
+
+def _frozen_step_schedule(
+    spec: RecursiveAdaptSpec, step: int, max_hops: int
+) -> tuple[AdaptStage | Literal["atomic_p2"], int]:
+    """Return `(sample_stage, active_hops)` for frozen step `step` (1-indexed)."""
+    if not spec.staged_curriculum:
+        return spec.stage, max_hops
+    q1 = max(1, spec.frozen_steps // 4)
+    q2 = max(q1 + 1, spec.frozen_steps // 2)
+    if step <= q1:
+        return "j1", 1
+    if step <= q2:
+        return "atomic_p2", min(2, max_hops)
+    return spec.stage, max_hops
 
 
 def _run_frozen_phase(rt: _AdaptRuntime, model: AROLanguageModel) -> float:
@@ -1172,17 +1210,21 @@ def _run_frozen_phase(rt: _AdaptRuntime, model: AROLanguageModel) -> float:
     for step in range(1, spec.frozen_steps + 1):
         lr_now = wsd_lr(step - 1, sched)
         opt.param_groups[0]["lr"] = lr_now
-        batch = sample_synth_batch(
-            spec.stage, spec.synth_batch_size, max_hops, rt.ctx, rt.frozen_gen
-        )
+        s_stage, act_hops = _frozen_step_schedule(spec, step, max_hops)
+        batch = sample_synth_batch(s_stage, spec.synth_batch_size, act_hops, rt.ctx, rt.frozen_gen)
         rt.synth_tokens += batch.n_tokens
         rt.synth_examples += spec.synth_batch_size
         opt.zero_grad()
-        step_m = compute_recursive_synth_metrics(model, batch, spec, freeze_backbone=True)
+        step_m = compute_recursive_synth_metrics(
+            model, batch, spec, freeze_backbone=True, n_hops=act_hops
+        )
+        rt.synth_win.append(step_m.synth_ans_loss)
+        rt.hop_win.append(step_m.hop_loss)
         backward_loss(step_m.total_loss)
         gn = float(torch.nn.utils.clip_grad_norm_(rec_params, spec.grad_clip).item())
         if gn > spec.grad_clip:
             rt.clipped_steps += 1
+            rt.frozen_clipped_steps += 1
         step_optimizer(opt)
         if step == 1 or step % spec.eval_every == 0 or step == spec.frozen_steps:
             dev_nll = _record_log(rt, ("frozen", step), (0.0, lr_now), step_m, gn)
@@ -1244,10 +1286,13 @@ def _run_joint_phase(rt: _AdaptRuntime) -> float:
         rt.synth_examples += spec.synth_batch_size
         opt.zero_grad()
         step_m = _compute_joint_step_metrics(rt, (xb_lm, yb_lm), batch)
+        rt.synth_win.append(step_m.synth_ans_loss)
+        rt.hop_win.append(step_m.hop_loss)
         backward_loss(step_m.total_loss)
         gn = float(torch.nn.utils.clip_grad_norm_(all_params, spec.grad_clip).item())
         if gn > spec.grad_clip:
             rt.clipped_steps += 1
+            rt.joint_clipped_steps += 1
         step_optimizer(opt)
         if step == 1 or step % spec.eval_every == 0 or step == spec.joint_steps:
             dev_nll = _record_log(rt, ("joint", step), lrs, step_m, gn)
@@ -1372,6 +1417,8 @@ def run_recursive_adaptation(
         synth_examples_seen=rt.synth_examples,
         supervision_types=spec.supervision_types,
         clipped_steps=rt.clipped_steps,
+        frozen_clipped_steps=rt.frozen_clipped_steps,
+        joint_clipped_steps=rt.joint_clipped_steps,
         elapsed_seconds=max(1e-6, time.perf_counter() - t0),
         peak_vram_mib=peak_vram_mib(rt.dev),
         after_frozen_checkpoint=str(after_frozen_path) if after_frozen_path is not None else None,

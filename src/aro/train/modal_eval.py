@@ -45,12 +45,14 @@ from aro.nn_utils import configure_highest_precision, resolve_device
 from aro.recursive_mediator import RecursiveRunOptions
 from aro.train.deep_reasoning_interventions import (
     InterventionSpec,
+    clone_model_with_overrides,
     run_causal_donor_interventions,
 )
 from aro.train.deep_reasoning_metrics import (
     ExampleScore,
     aggregate_suite_metrics,
     compute_depth_interaction,
+    paired_bootstrap_diff,
 )
 from aro.train.eval_scaling import (
     evaluate_suite_batched_fast,
@@ -879,13 +881,21 @@ def _build_stage3_suites(
     specs: list[tuple[str, DeepSuiteConfig, int]] = [
         ("A_lex", DeepSuiteConfig("atomic", "lexical_transfer", ps, ng, 1, 2, seed=101), 1),
         ("A_tmpl", DeepSuiteConfig("atomic", "template_transfer", ps, ng, 1, 2, seed=102), 1),
+        ("C_p1_lex", DeepSuiteConfig("compositional_joins", "lexical_transfer", ps, ng, 1, 2, seed=115), 1),
         ("C_p1_tmpl", DeepSuiteConfig("compositional_joins", "template_transfer", ps, ng, 1, 2, seed=103), 1),
         ("C_p2_lex", DeepSuiteConfig("compositional_joins", "lexical_transfer", ps, ng, 2, 2, seed=104), 2),
+        ("C_p2_same_rel", DeepSuiteConfig("compositional_joins", "lexical_transfer", ps, ng, 2, 2, seed=116, variant="same_relation"), 2),
         ("C_p2_tmpl", DeepSuiteConfig("compositional_joins", "template_transfer", ps, ng, 2, 2, seed=105), 2),
+        ("C_p2_tmpl_f2", DeepSuiteConfig("compositional_joins", "template_transfer", ps, ng, 2, 2, seed=117, template_index=1), 2),
+        ("C_p3_lex", DeepSuiteConfig("compositional_joins", "lexical_transfer", ps, ng, 3, 2, seed=118), 3),
         ("C_p3_tmpl", DeepSuiteConfig("compositional_joins", "template_transfer", ps, ng, 3, 2, seed=106), 3),
         ("C_p4_extrap", DeepSuiteConfig("compositional_joins", "structural_extrapolation", ps, ng, 4, 2, seed=107), 4),
         ("D_u2_tmpl", DeepSuiteConfig("state_updates", "template_transfer", ps, ng, 2, 2, seed=108, variant="ownership_transfer"), 1),
         ("D_u4_extrap", DeepSuiteConfig("state_updates", "structural_extrapolation", ps, ng, 4, 2, seed=109, variant="ownership_transfer"), 1),
+        ("D_bal_u2", DeepSuiteConfig("state_updates", "template_transfer", ps, ng, 2, 2, seed=119, variant="balanced_transfer"), 1),
+        ("D_bal_u4", DeepSuiteConfig("state_updates", "structural_extrapolation", ps, ng, 4, 2, seed=120, variant="balanced_transfer"), 1),
+        ("E_d0_lex", DeepSuiteConfig("recursive_syntax", "lexical_transfer", ps, ng, 0, 2, seed=121), 1),
+        ("E_d2_lex", DeepSuiteConfig("recursive_syntax", "lexical_transfer", ps, ng, 2, 2, seed=122), 1),
         ("E_d0_tmpl", DeepSuiteConfig("recursive_syntax", "template_transfer", ps, ng, 0, 2, seed=110), 1),
         ("E_d2_tmpl", DeepSuiteConfig("recursive_syntax", "template_transfer", ps, ng, 2, 2, seed=111), 1),
         ("E_d3_extrap", DeepSuiteConfig("recursive_syntax", "structural_extrapolation", ps, ng, 3, 2, seed=112), 1),
@@ -1026,30 +1036,57 @@ def _eval_stage3_depth_interactions(
 
     no_acc: dict[str, SuiteMetrics] = {}
     t1_acc: dict[str, SuiteMetrics] = {}
-    for sname in ("C_p1_tmpl", "C_p2_tmpl", "C_p3_tmpl", "E_d0_tmpl", "E_d2_tmpl"):
+    pairs = (
+        ("p1_vs_p2_lex", "C_p1_lex", "C_p2_lex", "A_lex"),
+        ("p1_vs_p3_lex", "C_p1_lex", "C_p3_lex", "A_lex"),
+        ("d0_vs_d2_lex", "E_d0_lex", "E_d2_lex", "A_lex"),
+        ("p1_vs_p2", "C_p1_tmpl", "C_p2_tmpl", "A_tmpl"),
+        ("p1_vs_p3", "C_p1_tmpl", "C_p3_tmpl", "A_tmpl"),
+        ("d0_vs_d2", "E_d0_tmpl", "E_d2_tmpl", "A_tmpl"),
+    )
+    all_sh = {p[1] for p in pairs}
+    all_dp = {p[2] for p in pairs}
+    for sname in sorted(all_sh | all_dp):
         ex_s, seq_s, req_h = suite_tokens[sname]
         _, no_acc[sname], _, _ = _score_stage3_condition(
             model, ex_s, seq_s, ctx.dev, _cond(req_h, access=False)
         )
-        if sname in {"C_p2_tmpl", "C_p3_tmpl", "E_d2_tmpl"}:
+        if sname in all_dp:
             _, t1_acc[sname], _, _ = _score_stage3_condition(
                 model, ex_s, seq_s, ctx.dev, _cond(req_h, n_rounds=1, access=True)
             )
 
-    atomic_acc = base_metrics["A_tmpl"].question_acc
     out: dict[str, object] = {"mode": "auto_h3" if use_auto else "oracle"}
-    for tag, sh_name, dp_name in (
-        ("p1_vs_p2", "C_p1_tmpl", "C_p2_tmpl"),
-        ("p1_vs_p3", "C_p1_tmpl", "C_p3_tmpl"),
-        ("d0_vs_d2", "E_d0_tmpl", "E_d2_tmpl"),
-    ):
+    for tag, sh_name, dp_name, atom_name in pairs:
         rep = compute_depth_interaction(
             (sh_name, base_metrics[sh_name], no_acc[sh_name]),
             (dp_name, base_metrics[dp_name], no_acc[dp_name], t1_acc[dp_name]),
-            atomic_acc=atomic_acc,
+            atomic_acc=base_metrics[atom_name].question_acc,
             num_resamples=2000,
         )
         out[tag] = asdict(rep)
+    # Explicit hop-depth traversal contrasts (H2 vs H1 on P2_lex, H3 vs H2 on P3_lex)
+    hop_out: dict[str, object] = {}
+    for h_tag, sname, h_hi, h_lo in (
+        ("p2_lex_h2_vs_h1", "C_p2_lex", 2, 1),
+        ("p3_lex_h3_vs_h2", "C_p3_lex", 3, 2),
+    ):
+        ex_s, seq_s, _ = suite_tokens[sname]
+        _, sm_hi, _, _ = _score_stage3_condition(
+            model, ex_s, seq_s, ctx.dev, _Stage3CondSpec(n_hops=h_hi, oracle_hop_idx=h_hi - 1)
+        )
+        _, sm_lo, _, _ = _score_stage3_condition(
+            model, ex_s, seq_s, ctx.dev, _Stage3CondSpec(n_hops=h_lo, oracle_hop_idx=h_lo - 1)
+        )
+        hop_out[h_tag] = asdict(
+            paired_bootstrap_diff(
+                tuple(g.question_acc for g in sm_hi.group_scores),
+                tuple(g.question_acc for g in sm_lo.group_scores),
+                num_resamples=2000,
+                seed=42,
+            )
+        )
+    out["hop_contrasts"] = hop_out
     return out
 
 
@@ -1059,7 +1096,7 @@ def _eval_stage3_swaps(
     s_p2 = build_deep_reasoning_suite(
         DeepSuiteConfig(
             "compositional_joins",
-            "template_transfer",
+            "lexical_transfer",
             ctx.cfg.pool_split,
             ctx.cfg.swap_groups,
             2,
@@ -1069,7 +1106,7 @@ def _eval_stage3_swaps(
         ctx.tok,
     )
     return {
-        f"p2_{ctrl}": asdict(
+        f"p2_lex_{ctrl}": asdict(
             run_causal_donor_interventions(
                 model,
                 ctx.tok,
@@ -1079,11 +1116,26 @@ def _eval_stage3_swaps(
                     round_index=model.cfg.recursive_rounds - 1,
                     fields_name="all_points",
                     position_target="supporting",
+                    n_hops=2,
                 ),
             )
         )
-        for ctrl in ("counterfactual_donor", "self_swap", "irrelevant_clause", "same_answer_donor")
+        for ctrl in ("counterfactual_donor", "self_swap", "irrelevant_clause", "unrelated_matched_role")
     }
+
+
+def _eval_witness_off_d_suites(
+    model: AROLanguageModel, ctx: _Stage3EvalContext
+) -> dict[str, object]:
+    ab = clone_model_with_overrides(model, witness_hops=0)
+    out: dict[str, object] = {}
+    for sname, s_obj, _ in ctx.suites:
+        if sname in {"D_u2_tmpl", "D_u4_extrap", "D_bal_u2", "D_bal_u4"}:
+            ex_s = [(g.group_id, ex) for g in s_obj.groups for ex in g.examples]
+            seq_s = [ctx.tok.encode(ex.prompt).ids for g in s_obj.groups for ex in g.examples]
+            m_d, _, _, _ = _score_stage3_condition(ab, ex_s, seq_s, ctx.dev, _Stage3CondSpec())
+            out[sname] = m_d
+    return out
 
 
 @torch.no_grad()
@@ -1111,6 +1163,11 @@ def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dic
         for rep in (evaluate_babi_examples(model, ctx.tok, exs, checkpoint_label=key),)
     }
     suites_out, depth_interactions = _eval_stage3_suites(model, ctx)
+    w_off_d = (
+        _eval_witness_off_d_suites(model, ctx)
+        if (bool(job.get("ablate_witness")) and isinstance(model, AROLanguageModel) and model.cfg.use_witness)
+        else {}
+    )
     halt_mode = (
         "none"
         if not (has_rec and isinstance(model, AROLanguageModel))
@@ -1126,6 +1183,7 @@ def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dic
         "suites": suites_out,
         "depth_interactions": depth_interactions,
         "swaps": swaps_out,
+        "witness_off_d_suites": w_off_d,
         "babi": babi_out,
         "elapsed_s": time.perf_counter() - t0,
     }

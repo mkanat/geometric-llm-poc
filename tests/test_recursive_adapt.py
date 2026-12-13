@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from typing import cast
 
 import pytest
 import torch
@@ -39,9 +40,6 @@ from aro.train.recursive_adapt import (
     run_recursive_adaptation,
     sample_synth_batch,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _build_training_test_tokenizer(path: Path) -> Tokenizer:
@@ -519,6 +517,25 @@ def test_modal_adapt_wrapper_sha_check_and_cuda_stats(
         commit_volume=True,
     )["run_name"] == "run_m3"
     assert events == ["commit", "reload_created", "commit"]
+
+    # Exercise staged_curriculum=True (Phase A/B/C) + use_relation_match=False (ablation)
+    spec_staged = RecursiveAdaptSpec.from_payload(
+        {
+            **common,
+            "run_name": "run_staged_norel",
+            "parent_checkpoint": aro_rel,
+            "stage": "j4",
+            "use_relation_match": False,
+            "staged_curriculum": True,
+            "frozen_steps": 4,
+            "joint_steps": 1,
+        }
+    )
+    res_staged = run_recursive_adaptation(spec_staged, data_root=data_root, runs_root=runs_root, device="cpu")
+    assert res_staged.synth_examples_seen == 40
+    loaded_staged, _ = load_lm_checkpoint(Path(res_staged.after_joint_checkpoint))
+    assert isinstance(loaded_staged, AROLanguageModel)
+    assert loaded_staged.cfg.recursive_use_relation_match is False
 
     def _noop(_d: torch.device) -> None:
         return None

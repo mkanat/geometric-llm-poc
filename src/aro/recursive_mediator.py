@@ -79,6 +79,7 @@ class RecursiveMediatorConfig:
     use_learned_boundary: bool = False
     use_evidence_gate: bool = False
     use_adaptive_halt: bool = False
+    use_relation_match: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -994,7 +995,11 @@ class ConstructedWitnessLayer(nn.Module):
         """Compute forward/inverse joint fixed-metric witness distances `(B, 1, L, L)` + boundary."""
         wd = work_float_dtype(q_cur.dtype)
         vx_sq = wf.scale_x.to(wd) ** 2
-        lam_r = alg_positive(self.lambda_rel_raw.to(wd))
+        lam_r = (
+            alg_positive(self.lambda_rel_raw.to(wd))
+            if self.cfg.use_relation_match
+            else q_cur.new_zeros((), dtype=wd)
+        )
         q_h = q_cur.unsqueeze(1)
         d2_rel = safe_div(pairwise_point_dist_sq(state.relation.unsqueeze(1), state.relation.unsqueeze(1)), vx_sq)
         comp_pen, dir_f, dir_i = self._struct_pens(state, wf)

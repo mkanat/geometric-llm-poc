@@ -106,6 +106,7 @@ class InterventionSpec:
     round_index: int
     fields_name: str
     position_target: InterventionTarget
+    n_hops: int | None = None
 
 
 def clone_model_with_overrides(
@@ -333,8 +334,9 @@ def _eval_one_swap(
         fields=FIELD_PRESETS[spec.fields_name],
     )
     pn = (base.correct_token_id, base.foil_token_id)
-    return _binary_logp_margin(model, base_ids, pn), _binary_logp_margin(
-        model, base_ids, pn, options=RecursiveRunOptions(swap=swap)
+    base_opt = RecursiveRunOptions(n_hops=spec.n_hops) if spec.n_hops is not None else None
+    return _binary_logp_margin(model, base_ids, pn, options=base_opt), _binary_logp_margin(
+        model, base_ids, pn, options=RecursiveRunOptions(n_hops=spec.n_hops, swap=swap)
     )
 
 

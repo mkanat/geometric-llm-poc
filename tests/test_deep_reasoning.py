@@ -105,3 +105,42 @@ def test_all_six_families_render_validate_and_cover_placements() -> None:
         assert suite.heuristics.first_candidate == pytest.approx(0.5)
         assert suite.heuristics.last_candidate == pytest.approx(0.5)
         assert suite.heuristics.most_frequent_candidate == pytest.approx(0.5)
+
+
+def _score_shortcut_pred(pred: str, ans: str, foil: str) -> float:
+    return 1.0 if pred == ans else (0.0 if pred == foil else 0.5)
+
+
+def test_balanced_transfer_shortcuts_under_55_pct() -> None:
+    tok = Tokenizer.from_file(str(_TOKENIZER_PATH))
+    for n_upd in (2, 4):
+        suite = build_deep_reasoning_suite(
+            DeepSuiteConfig(
+                "state_updates",
+                split="template_transfer",
+                pool_split="dev",
+                num_groups=64,
+                difficulty=n_upd,
+                num_paths=2,
+                seed=700 + n_upd,
+                variant="balanced_transfer",
+            ),
+            tok,
+        )
+        scores = [0.0, 0.0, 0.0, 0.0]
+        n_tot = 0
+        for g in suite.groups:
+            for ex in g.examples:
+                evs = ex.world.ordered_events
+                transfers = [e for e in evs if e.event_kind == "transfer"]
+                assert all(e.actor != e.target for e in transfers)
+                q_it, ans, foil = ex.world.query.start_entity, ex.world.correct_answer, ex.world.foil_answer
+                init_p = next(e.target for e in evs if e.event_kind == "assign" and e.item == q_it)
+                scores[0] += _score_shortcut_pred(init_p, ans, foil)
+                scores[1] += _score_shortcut_pred(transfers[-2 + (0 if evs[0].item == q_it else 1)].target, ans, foil)
+                scores[2] += _score_shortcut_pred([e for e in evs if e.item == q_it][-1].actor, ans, foil)
+                ca = sum((e.actor == ans) + (e.target == ans) for e in evs)
+                cf = sum((e.actor == foil) + (e.target == foil) for e in evs)
+                scores[3] += 1.0 if ca > cf else (0.0 if cf > ca else 0.5)
+                n_tot += 1
+        assert all(s / float(n_tot) <= 0.55 for s in scores)

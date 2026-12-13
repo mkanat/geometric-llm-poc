@@ -410,6 +410,7 @@ def _instantiate_aro_from_dict(cfg_dict: dict[str, object]) -> AROLanguageModel:
             recursive_evidence_gate=bool(cfg_dict.get("recursive_evidence_gate", True)),
             recursive_use_contextual_struct=bool(cfg_dict.get("recursive_use_contextual_struct", True)),
             recursive_adaptive_halt=bool(cfg_dict.get("recursive_adaptive_halt")),
+            recursive_use_relation_match=bool(cfg_dict.get("recursive_use_relation_match", True)),
         )
     )
 

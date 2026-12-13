@@ -68,6 +68,7 @@ def load_lm_checkpoint(
                 recursive_evidence_gate=bool(cfg_dict.get("recursive_evidence_gate", False)),
                 recursive_use_contextual_struct=bool(cfg_dict.get("recursive_use_contextual_struct", False)),
                 recursive_adaptive_halt=bool(cfg_dict.get("recursive_adaptive_halt", False)),
+                recursive_use_relation_match=bool(cfg_dict.get("recursive_use_relation_match", True)),
             )
         )
     else:

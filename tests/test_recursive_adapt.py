@@ -210,6 +210,7 @@ def test_adapt_spec_validation_and_properties() -> None:
     assert spec.use_gate_calibration is True
     assert spec.use_addr_pointers is True
     assert spec.use_adaptive_halt is True
+    assert spec.supervision_types == ("lm", "synth_ans", "hop", "boundary", "gate", "halt")
 
     spec_j0 = RecursiveAdaptSpec("r_j0", "p.pt", "c", stage="j0")
     assert spec_j0.resolved_aux_seed == 3042
@@ -218,7 +219,21 @@ def test_adapt_spec_validation_and_properties() -> None:
     assert spec_j0.use_gate_calibration is False
     assert spec_j0.use_addr_pointers is False
     assert spec_j0.use_adaptive_halt is False
-    assert RecursiveAdaptSpec("r_j2", "p.pt", "c", stage="j2").resolved_recursive_hops == 3
+    assert spec_j0.supervision_types == ("lm", "synth_ans")
+    spec_j2 = RecursiveAdaptSpec("r_j2", "p.pt", "c", stage="j2")
+    assert spec_j2.resolved_recursive_hops == 3
+    assert spec_j2.supervision_types == ("lm", "synth_ans", "hop", "boundary")
+    assert RecursiveAdaptSpec("r_j3", "p.pt", "c", stage="j3").supervision_types == (
+        "lm",
+        "synth_ans",
+        "hop",
+        "boundary",
+        "gate",
+    )
+    assert RecursiveAdaptSpec("r_f", "p.pt", "c", stage="j5", control_mode="flat_aro").supervision_types == (
+        "lm",
+        "synth_ans",
+    )
 
     with pytest.raises(ValueError, match="Unknown RecursiveAdaptSpec keys"):
         _ = RecursiveAdaptSpec.from_payload({"run_name": "x", "parent_checkpoint": "p", "corpus_subdir": "c", "bogus": 1})

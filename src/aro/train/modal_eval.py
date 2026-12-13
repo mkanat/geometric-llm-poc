@@ -47,7 +47,11 @@ from aro.train.deep_reasoning_interventions import (
     InterventionSpec,
     run_causal_donor_interventions,
 )
-from aro.train.deep_reasoning_metrics import ExampleScore, aggregate_suite_metrics
+from aro.train.deep_reasoning_metrics import (
+    ExampleScore,
+    aggregate_suite_metrics,
+    compute_depth_interaction,
+)
 from aro.train.eval_scaling import (
     evaluate_suite_batched_fast,
     load_scaling_checkpoint,
@@ -75,6 +79,7 @@ if TYPE_CHECKING:
     from aro.data.deep_reasoning_oracle import RenderedExample
     from aro.data.deep_reasoning_templates import PoolSplit
     from aro.models.baselines import StandardGPTBaseline
+    from aro.train.deep_reasoning_metrics import SuiteMetrics
 
 eval_app = modal.App("aro-eval")
 _eval_image = build_modal_image()
@@ -303,6 +308,30 @@ def _parameter_rms_norms(model: AROLanguageModel | StandardGPTBaseline) -> dict[
     return {"emb_rms": emb_rms, "body_rms": math.sqrt(body_sq / float(max(1, body_n)))}
 
 
+def _vocab_hubness_metrics(token_emb: Tensor) -> dict[str, float]:
+    """Measure 1-NN hub concentration, unique-NN ratio, and reciprocal top-5 NN rate on `C x N`."""
+    flat = token_emb.detach().double().reshape(token_emb.shape[0], -1)
+    v_size = int(flat.shape[0])
+    lo = min(64, max(0, v_size - 2))
+    n_probe = min(256, v_size - lo)
+    probes = torch.linspace(lo, v_size - 1, steps=n_probe, dtype=torch.long, device=flat.device)
+    d2 = torch.cdist(flat[probes], flat, p=2.0).square()
+    d2[(torch.arange(n_probe, device=flat.device), probes)] = float("inf")
+    nn1 = d2.argmin(dim=-1)
+    counts = torch.bincount(nn1, minlength=v_size)
+    # Reciprocal top-5 check: does each probe appear in its 1-NN's top-5 nearest neighbors?
+    d2_rev = torch.cdist(flat[nn1], flat, p=2.0).square()
+    d2_rev[(torch.arange(n_probe, device=flat.device), nn1)] = float("inf")
+    k_rev = min(5, v_size - 1)
+    top_rev = d2_rev.topk(k=k_rev, dim=-1, largest=False).indices
+    recip = (top_rev == probes.unsqueeze(-1)).any(dim=-1).double().mean()
+    return {
+        "vocab_hubness_top1_max_share": float(counts.max().item()) / float(n_probe),
+        "vocab_unique_nn_ratio": float((counts > 0).sum().item()) / float(n_probe),
+        "vocab_reciprocal_nn_rate": float(recip.item()),
+    }
+
+
 @torch.no_grad()
 def evaluate_full_observables(
     model: AROLanguageModel | StandardGPTBaseline,
@@ -345,6 +374,7 @@ def evaluate_full_observables(
         "witness_blend_alpha": wb_alpha,
         "readout_gamma": r_gamma,
         "sim_invariance_error": gm.sim_invariance_error,
+        **_vocab_hubness_metrics(model.token_emb),
     }
 
 
@@ -464,6 +494,8 @@ def _load_long_docs(path: Path, min_len: int, max_docs: int) -> list[list[int]]:
 def _load_babi_tasks(
     data_root: Path, tok: Tokenizer, babi_count: int
 ) -> dict[str, tuple[BabiExample, ...]]:
+    if babi_count < 0:
+        return {}
     babi_dir = data_root / "scaling_v1/babi"
     babi_tasks: dict[str, tuple[BabiExample, ...]] = {}
     for tname, fname in (
@@ -619,6 +651,20 @@ def _eval_one_heavy_job(job: dict[str, object], ctx: _HeavyEvalContext) -> dict[
         entry["lc128"] = evaluate_rolling_long_context(
             model, ctx.long_docs, ctx.dev, base_and_win=base_win, local_ctrl=local_ctrl
         )
+    if (
+        bool(job.get("ablate_witness"))
+        and isinstance(model, AROLanguageModel)
+        and model.witness_layer is not None
+        and ctx.long_docs
+    ):
+        orig_w = model.witness_layer
+        model.witness_layer = None
+        try:
+            entry["lc128_witness_off"] = evaluate_rolling_long_context(
+                model, ctx.long_docs, ctx.dev, base_and_win=base_win, local_ctrl=False
+            )
+        finally:
+            model.witness_layer = orig_w
     if bool(job.get("run_pg19")) and ctx.pg19_docs:
         entry["pg19"] = evaluate_rolling_long_context(
             model, ctx.pg19_docs, ctx.dev, base_and_win=base_win, local_ctrl=local_ctrl
@@ -662,28 +708,40 @@ def _expected_halt_depths(halt_weights: Tensor | None, rows: Tensor, pos: Tensor
     return _tensor_floats((wh * d_ax).sum(dim=-1))
 
 
+@dataclass(frozen=True, slots=True)
+class _Stage3CondSpec:
+    n_hops: int | None = None
+    oracle_hop_idx: int | None = None
+    n_rounds: int | None = None
+    recursive_access: bool = True
+
+
 def _forward_stage3_chunk(
     model: AROLanguageModel | StandardGPTBaseline,
     ids: Tensor,
     pos: Tensor,
-    hop_spec: tuple[int | None, int | None],
+    cond: _Stage3CondSpec,
 ) -> _S3ChunkOut:
-    n_hops_override, oracle_hop_idx = hop_spec
     rows = torch.arange(ids.shape[0], device=ids.device)
     if not (isinstance(model, AROLanguageModel) and model.recursive_branch is not None):
         return _S3ChunkOut(_model_log_probs(model, ids)[(rows, pos)], None, [], [])
 
     pred_flat, struct_x, frame = model.run_flat_pathway(ids)
-    eff_h = model.cfg.recursive_hops if n_hops_override is None else n_hops_override
+    eff_h = model.cfg.recursive_hops if cond.n_hops is None else cond.n_hops
     tr = model.recursive_branch.forward_branch_with_trace(
         ids,
         model.token_emb,
         frame.vocab_centroid,
         frame.vocab_scale,
-        options=RecursiveRunOptions(n_hops=eff_h, struct_points=struct_x),
+        options=RecursiveRunOptions(
+            n_rounds=cond.n_rounds,
+            n_hops=eff_h,
+            recursive_access=cond.recursive_access,
+            struct_points=struct_x,
+        ),
     )
-    if oracle_hop_idx is not None and tr.hop_traces:
-        ht = tr.hop_traces[min(oracle_hop_idx, len(tr.hop_traces) - 1)]
+    if cond.oracle_hop_idx is not None and tr.hop_traces:
+        ht = tr.hop_traces[min(cond.oracle_hop_idx, len(tr.hop_traces) - 1)]
         rec_pts, conf = ht.pred_pts[(rows, pos)], ht.match_conf[(rows, pos)]
     else:
         rec_pts, conf = tr.pred_pts[(rows, pos)], tr.match_conf[(rows, pos)]
@@ -731,8 +789,8 @@ def _score_stage3_condition(
     examples: list[tuple[str, RenderedExample]],
     seqs: list[list[int]],
     device: torch.device,
-    hop_spec: tuple[int | None, int | None],
-) -> tuple[dict[str, object], float, float]:
+    cond: _Stage3CondSpec,
+) -> tuple[dict[str, object], SuiteMetrics, float, float]:
     scores: list[ExampleScore] = []
     gates: list[float] = []
     depths: list[float] = []
@@ -745,7 +803,7 @@ def _score_stage3_condition(
         for i, s in enumerate(c_seqs):
             ids[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
             pos[i] = len(s) - 1
-        out = _forward_stage3_chunk(model, ids, pos, hop_spec)
+        out = _forward_stage3_chunk(model, ids, pos, cond)
         gates.extend(out.gates)
         depths.extend(out.depths)
         for i, (gid, ex) in enumerate(chunk):
@@ -761,7 +819,9 @@ def _score_stage3_condition(
             "endpoint_acc": m.endpoint_acc,
             "endpoint_vs_final_gap": m.endpoint_vs_final_gap,
             "n_groups": m.num_groups,
+            "group_accs": [g.question_acc for g in m.group_scores],
         },
+        m,
         float(sum(gates) / float(max(1, len(gates)))),
         float(sum(depths) / float(max(1, len(depths)))) if depths else 0.0,
     )
@@ -878,33 +938,119 @@ def _eval_prose_lm_and_gates(
     return lm_sum / float(n_w), p_gate_sum / float(max(1, p_gate_n)), unans_gate
 
 
+def _eval_one_stage3_suite_cell(
+    model: AROLanguageModel | StandardGPTBaseline,
+    examples: list[tuple[str, RenderedExample]],
+    seqs: list[list[int]],
+    req_hops: int,
+    device: torch.device,
+) -> tuple[dict[str, object], SuiteMetrics | None]:
+    if not (isinstance(model, AROLanguageModel) and model.recursive_branch is not None):
+        m_au, _, g_au, _ = _score_stage3_condition(model, examples, seqs, device, _Stage3CondSpec())
+        return {"autonomous": m_au, "autonomous_eff_gate": g_au}, None
+
+    m_or, sm_or, g_or, _ = _score_stage3_condition(
+        model,
+        examples,
+        seqs,
+        device,
+        _Stage3CondSpec(n_hops=req_hops, oracle_hop_idx=req_hops - 1),
+    )
+    # Leak-free trained autonomous budget (fixed H_max = cfg.recursive_hops, zero req_hops access)
+    m_h3, sm_h3, g_h3, ed_h3 = _score_stage3_condition(
+        model, examples, seqs, device, _Stage3CondSpec(n_hops=model.cfg.recursive_hops)
+    )
+    cell: dict[str, object] = {
+        "oracle": m_or,
+        "oracle_eff_gate": g_or,
+        "auto_h3": m_h3,
+        "auto_h3_eff_gate": g_h3,
+    }
+    if ed_h3 > 0.0:
+        cell["auto_h3_mean_expected_depth"] = ed_h3
+    if model.cfg.recursive_hops >= 3:
+        # Leak-free extended autonomous budget (fixed H_max = 4 across ALL suites)
+        m_h4, _, g_h4, ed_h4 = _score_stage3_condition(
+            model, examples, seqs, device, _Stage3CondSpec(n_hops=4)
+        )
+        cell["auto_h4"] = m_h4
+        cell["auto_h4_eff_gate"] = g_h4
+        if ed_h4 > 0.0:
+            cell["auto_h4_mean_expected_depth"] = ed_h4
+    return cell, (sm_h3 if model.cfg.recursive_adaptive_halt else sm_or)
+
+
 def _eval_stage3_suites(
     model: AROLanguageModel | StandardGPTBaseline, ctx: _Stage3EvalContext
-) -> dict[str, object]:
-    has_rec = isinstance(model, AROLanguageModel) and model.recursive_branch is not None
+) -> tuple[dict[str, object], dict[str, object]]:
     suite_out: dict[str, object] = {}
+    base_metrics: dict[str, SuiteMetrics] = {}
+    suite_tokens: dict[str, tuple[list[tuple[str, RenderedExample]], list[list[int]], int]] = {}
     for sname, s_obj, req_hops in ctx.suites:
         examples = [(g.group_id, ex) for g in s_obj.groups for ex in g.examples]
         seqs = [ctx.tok.encode(ex.prompt).ids for g in s_obj.groups for ex in g.examples]
-        cell: dict[str, object] = {}
-        if has_rec:
-            m_or, g_or, _ = _score_stage3_condition(
-                model, examples, seqs, ctx.dev, (req_hops, req_hops - 1)
-            )
-            cell["oracle"] = m_or
-            cell["oracle_eff_gate"] = g_or
-        auto_h = (
-            max(model.cfg.recursive_hops, req_hops)
-            if (isinstance(model, AROLanguageModel) and has_rec and model.cfg.recursive_adaptive_halt)
-            else None
-        )
-        m_au, g_au, ed_au = _score_stage3_condition(model, examples, seqs, ctx.dev, (auto_h, None))
-        cell["autonomous"] = m_au
-        cell["autonomous_eff_gate"] = g_au
-        if ed_au > 0.0:
-            cell["mean_expected_depth"] = ed_au
+        suite_tokens[sname] = (examples, seqs, req_hops)
+        cell, sm_base = _eval_one_stage3_suite_cell(model, examples, seqs, req_hops, ctx.dev)
         suite_out[sname] = cell
-    return suite_out
+        if sm_base is not None:
+            base_metrics[sname] = sm_base
+
+    interactions = (
+        _eval_stage3_depth_interactions(model, ctx, suite_tokens, base_metrics)
+        if (isinstance(model, AROLanguageModel) and model.recursive_branch is not None)
+        else {}
+    )
+    return suite_out, interactions
+
+
+def _eval_stage3_depth_interactions(
+    model: AROLanguageModel,
+    ctx: _Stage3EvalContext,
+    suite_tokens: dict[str, tuple[list[tuple[str, RenderedExample]], list[list[int]], int]],
+    base_metrics: dict[str, SuiteMetrics],
+) -> dict[str, object]:
+    """Run recursive-access (`access=False`) and construction-depth (`T=1`) ablations with CIs."""
+    use_auto = model.cfg.recursive_adaptive_halt
+
+    def _cond(req_hops: int, *, n_rounds: int | None = None, access: bool = True) -> _Stage3CondSpec:
+        if use_auto:
+            return _Stage3CondSpec(
+                n_hops=model.cfg.recursive_hops, n_rounds=n_rounds, recursive_access=access
+            )
+        return _Stage3CondSpec(
+            n_hops=req_hops,
+            oracle_hop_idx=req_hops - 1,
+            n_rounds=n_rounds,
+            recursive_access=access,
+        )
+
+    no_acc: dict[str, SuiteMetrics] = {}
+    t1_acc: dict[str, SuiteMetrics] = {}
+    for sname in ("C_p1_tmpl", "C_p2_tmpl", "C_p3_tmpl", "E_d0_tmpl", "E_d2_tmpl"):
+        ex_s, seq_s, req_h = suite_tokens[sname]
+        _, no_acc[sname], _, _ = _score_stage3_condition(
+            model, ex_s, seq_s, ctx.dev, _cond(req_h, access=False)
+        )
+        if sname in {"C_p2_tmpl", "C_p3_tmpl", "E_d2_tmpl"}:
+            _, t1_acc[sname], _, _ = _score_stage3_condition(
+                model, ex_s, seq_s, ctx.dev, _cond(req_h, n_rounds=1, access=True)
+            )
+
+    atomic_acc = base_metrics["A_tmpl"].question_acc
+    out: dict[str, object] = {"mode": "auto_h3" if use_auto else "oracle"}
+    for tag, sh_name, dp_name in (
+        ("p1_vs_p2", "C_p1_tmpl", "C_p2_tmpl"),
+        ("p1_vs_p3", "C_p1_tmpl", "C_p3_tmpl"),
+        ("d0_vs_d2", "E_d0_tmpl", "E_d2_tmpl"),
+    ):
+        rep = compute_depth_interaction(
+            (sh_name, base_metrics[sh_name], no_acc[sh_name]),
+            (dp_name, base_metrics[dp_name], no_acc[dp_name], t1_acc[dp_name]),
+            atomic_acc=atomic_acc,
+            num_resamples=2000,
+        )
+        out[tag] = asdict(rep)
+    return out
 
 
 def _eval_stage3_swaps(
@@ -964,13 +1110,21 @@ def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dic
         for tname, exs in ctx.babi_tasks.items()
         for rep in (evaluate_babi_examples(model, ctx.tok, exs, checkpoint_label=key),)
     }
+    suites_out, depth_interactions = _eval_stage3_suites(model, ctx)
+    halt_mode = (
+        "none"
+        if not (has_rec and isinstance(model, AROLanguageModel))
+        else ("learned_depth_weighting" if model.cfg.recursive_adaptive_halt else "fixed_depth")
+    )
     return {
         "model_kind": kind,
+        "halt_mode": halt_mode,
         "dev_lm_nll": lm_nll,
         "dev_lm_ppl": math.exp(min(20.0, lm_nll)),
         "prose_eff_gate": prose_g,
         "unanswerable_eff_gate": unans_g,
-        "suites": _eval_stage3_suites(model, ctx),
+        "suites": suites_out,
+        "depth_interactions": depth_interactions,
         "swaps": swaps_out,
         "babi": babi_out,
         "elapsed_s": time.perf_counter() - t0,

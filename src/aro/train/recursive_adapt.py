@@ -169,6 +169,20 @@ class RecursiveAdaptSpec:
         """Whether pure-algebraic affine adaptive halting is enabled (`J5`)."""
         return self.stage == "j5"
 
+    @property
+    def supervision_types(self) -> tuple[str, ...]:
+        """Exact list of active supervision signals for transparent control comparisons."""
+        if self.control_mode != "recursive_aro":
+            return ("lm", "synth_ans")
+        tags = ["lm", "synth_ans"]
+        if self.use_hop_supervision:
+            tags.extend(("hop", "boundary"))
+        if self.use_gate_calibration:
+            tags.append("gate")
+        if self.use_adaptive_halt:
+            tags.append("halt")
+        return tuple(tags)
+
     def to_payload(self) -> dict[str, object]:
         """Serialize this specification to a plain JSON-safe dictionary."""
         return asdict(self)
@@ -316,6 +330,7 @@ class RecursiveAdaptResult:
     lm_tokens_seen: int
     synth_tokens_seen: int
     synth_examples_seen: int
+    supervision_types: tuple[str, ...]
     clipped_steps: int
     elapsed_seconds: float
     peak_vram_mib: float
@@ -810,7 +825,8 @@ class _AdaptRuntime:
     dev_data: Tensor
     dev: torch.device
     gpu_actual: str
-    gen: torch.Generator
+    frozen_gen: torch.Generator
+    joint_gen: torch.Generator
     lm_tokens: int = 0
     synth_tokens: int = 0
     synth_examples: int = 0
@@ -1156,7 +1172,9 @@ def _run_frozen_phase(rt: _AdaptRuntime, model: AROLanguageModel) -> float:
     for step in range(1, spec.frozen_steps + 1):
         lr_now = wsd_lr(step - 1, sched)
         opt.param_groups[0]["lr"] = lr_now
-        batch = sample_synth_batch(spec.stage, spec.synth_batch_size, max_hops, rt.ctx, rt.gen)
+        batch = sample_synth_batch(
+            spec.stage, spec.synth_batch_size, max_hops, rt.ctx, rt.frozen_gen
+        )
         rt.synth_tokens += batch.n_tokens
         rt.synth_examples += spec.synth_batch_size
         opt.zero_grad()
@@ -1218,7 +1236,9 @@ def _run_joint_phase(rt: _AdaptRuntime) -> float:
         xb_lm, yb_lm, rt.lm_cursor = next_packed_batch(
             rt.train_data, rt.lm_cursor, spec.lm_batch_size, spec.lm_seq_len
         )
-        batch = sample_synth_batch(spec.stage, spec.synth_batch_size, max_hops, rt.ctx, rt.gen)
+        batch = sample_synth_batch(
+            spec.stage, spec.synth_batch_size, max_hops, rt.ctx, rt.joint_gen
+        )
         rt.lm_tokens += spec.lm_batch_size * spec.lm_seq_len
         rt.synth_tokens += batch.n_tokens
         rt.synth_examples += spec.synth_batch_size
@@ -1278,7 +1298,8 @@ def prepare_adapt_runtime(
         dev_data=dev_data,
         dev=dev,
         gpu_actual=gpu_actual,
-        gen=torch.Generator(device="cpu").manual_seed(spec.seed + 10_000),
+        frozen_gen=torch.Generator(device="cpu").manual_seed(spec.seed + 10_000),
+        joint_gen=torch.Generator(device="cpu").manual_seed(spec.seed + 20_000),
     )
 
 
@@ -1349,6 +1370,7 @@ def run_recursive_adaptation(
         lm_tokens_seen=rt.lm_tokens,
         synth_tokens_seen=rt.synth_tokens,
         synth_examples_seen=rt.synth_examples,
+        supervision_types=spec.supervision_types,
         clipped_steps=rt.clipped_steps,
         elapsed_seconds=max(1e-6, time.perf_counter() - t0),
         peak_vram_mib=peak_vram_mib(rt.dev),

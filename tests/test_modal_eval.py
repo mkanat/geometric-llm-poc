@@ -146,7 +146,7 @@ def _make_tiny_eval_workspace(tmp_path: Path) -> tuple[Path, Path, Path, Path, P
             witness_match_channels=2,
             use_recursive_mediator=True,
             recursive_rounds=2,
-            recursive_hops=2,
+            recursive_hops=3,
             recursive_channels=4,
             recursive_struct_heads=2,
             recursive_learned_boundary=True,
@@ -213,8 +213,17 @@ def test_heavy_eval_and_modal_wrapper(
         }
     )
     jobs: list[dict[str, object]] = [
-        {"key": "wb", "ckpt_path": str(p_wb), "run_131k": True, "run_lc128": True, "run_pg19": True, "run_geom": True, "run_obs": True},
-        {"key": "v04", "ckpt_path": str(p_v04), "run_131k": False, "run_geom": True},
+        {
+            "key": "wb",
+            "ckpt_path": str(p_wb),
+            "run_131k": True,
+            "run_lc128": True,
+            "ablate_witness": True,
+            "run_pg19": True,
+            "run_geom": True,
+            "run_obs": True,
+        },
+        {"key": "v04", "ckpt_path": str(p_v04), "run_131k": False, "ablate_witness": True, "run_geom": True},
         {"key": "gpt", "ckpt_path": str(p_gpt), "run_131k": True, "run_lc128": True, "run_local_gpt_ctrl": True, "run_geom": True, "run_obs": True},
     ]
     # Include one multi-token word in _NN_PROBE_WORDS to exercise len(wids) != 1 branch
@@ -226,10 +235,13 @@ def test_heavy_eval_and_modal_wrapper(
     assert "dev_top1_acc" in wb_e
     assert "dev_freq_nll" in wb_e
     assert "lc128" in wb_e
+    assert "lc128_witness_off" in wb_e
     assert "pg19" in wb_e
     geom = cast("dict[str, object]", wb_e["geom"])
     assert "time_ruler_coeffs" in geom
     assert geom["witness_blend_alpha"] is not None
+    assert "vocab_hubness_top1_max_share" in geom
+    assert "vocab_reciprocal_nn_rate" in geom
     obs = cast("dict[str, object]", wb_e["obs"])
     assert "vocab_nearest_neighbors" in obs
     assert "greedy_samples" in obs
@@ -327,12 +339,14 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     data_root, p_wb, _, p_j5, p_gpt = _make_tiny_eval_workspace(tmp_path)
-    # Also save a non-adaptive recursive ARO (J4 style) to hit non-halting recursive branch
+    # Save J4 (hops=3, halt=False) and J1 (hops=1, halt=False) to cover all hop/halt branches
     j5_loaded, _ = load_lm_checkpoint(p_j5)
     assert isinstance(j5_loaded, AROLanguageModel)
-    j4_mod = AROLanguageModel(replace(j5_loaded.cfg, recursive_adaptive_halt=False))
     p_j4 = tmp_path / "runs" / "j4.pt"
-    torch.save({"model_kind": "aro", "model_cfg": asdict(j4_mod.cfg), "state_dict": j4_mod.state_dict()}, p_j4)
+    p_j1 = tmp_path / "runs" / "j1.pt"
+    for p_dst, n_h in ((p_j4, 3), (p_j1, 1)):
+        mod = AROLanguageModel(replace(j5_loaded.cfg, recursive_adaptive_halt=False, recursive_hops=n_h))
+        torch.save({"model_kind": "aro", "model_cfg": asdict(mod.cfg), "state_dict": mod.state_dict()}, p_dst)
 
     s3_cfg = Stage3EvalConfig.from_payload(
         {
@@ -346,31 +360,61 @@ def test_stage3_eval_oracle_autonomous_swaps_and_modal_wrapper(
             "swap_groups": 1,
         }
     )
-    jobs: list[dict[str, object]] = [
-        {"key": "j5", "ckpt_path": str(p_j5), "run_swaps": True},
-        {"key": "j4", "ckpt_path": str(p_j4), "run_swaps": False},
-        {"key": "wb_flat", "ckpt_path": str(p_wb), "run_swaps": False},
-        {"key": "gpt", "ckpt_path": str(p_gpt), "run_swaps": False},
-    ]
     res = run_modal_stage3_eval.local(
-        jobs, cfg_payload=asdict(s3_cfg), data_root=str(data_root), device="cpu"
+        [
+            {"key": "j5", "ckpt_path": str(p_j5), "run_swaps": True},
+            {"key": "j4", "ckpt_path": str(p_j4), "run_swaps": False},
+            {"key": "j1", "ckpt_path": str(p_j1), "run_swaps": False},
+            {"key": "wb_flat", "ckpt_path": str(p_wb), "run_swaps": False},
+            {"key": "gpt", "ckpt_path": str(p_gpt), "run_swaps": False},
+        ],
+        cfg_payload=asdict(s3_cfg),
+        data_root=str(data_root),
+        device="cpu",
     )
     j5_e = cast("dict[str, object]", res["j5"])
+    assert j5_e["halt_mode"] == "learned_depth_weighting"
     assert "p2_counterfactual_donor" in cast("dict[str, object]", j5_e["swaps"])
     assert "qa1" in cast("dict[str, object]", j5_e["babi"])
+    assert "p1_vs_p2" in cast("dict[str, object]", j5_e["depth_interactions"])
     j5_p2 = cast("dict[str, object]", cast("dict[str, object]", j5_e["suites"])["C_p2_tmpl"])
     assert "oracle" in j5_p2
-    assert "autonomous" in j5_p2
-    assert "mean_expected_depth" in j5_p2
+    assert "auto_h3" in j5_p2
+    assert "auto_h4" in j5_p2
+    assert "auto_h3_mean_expected_depth" in j5_p2
+    assert "group_accs" in cast("dict[str, object]", j5_p2["oracle"])
 
-    j4_p2 = cast(
-        "dict[str, object]",
-        cast("dict[str, object]", cast("dict[str, object]", res["j4"])["suites"])["C_p2_tmpl"],
+    j4_e = cast("dict[str, object]", res["j4"])
+    assert j4_e["halt_mode"] == "fixed_depth"
+    assert "p1_vs_p2" in cast("dict[str, object]", j4_e["depth_interactions"])
+    assert "auto_h4" in cast(
+        "dict[str, object]", cast("dict[str, object]", j4_e["suites"])["C_p2_tmpl"]
     )
-    assert "mean_expected_depth" not in j4_p2
+    assert "auto_h4_mean_expected_depth" not in cast(
+        "dict[str, object]", cast("dict[str, object]", j4_e["suites"])["C_p2_tmpl"]
+    )
+    assert "auto_h4" not in cast(
+        "dict[str, object]",
+        cast("dict[str, object]", cast("dict[str, object]", res["j1"])["suites"])["C_p2_tmpl"],
+    )
+    assert cast("dict[str, object]", res["gpt"])["halt_mode"] == "none"
     assert "oracle" not in cast(
         "dict[str, object]",
         cast("dict[str, object]", cast("dict[str, object]", res["gpt"])["suites"])["A_lex"],
+    )
+
+    # Exercise `babi_max_examples < 0` (skip official bAbI during dev selection)
+    assert (
+        cast(
+            "dict[str, object]",
+            evaluate_stage3_batch(
+                [{"key": "gpt", "ckpt_path": str(p_gpt), "run_swaps": False}],
+                data_root=data_root,
+                cfg=replace(s3_cfg, babi_max_examples=-1),
+                device="cpu",
+            )["gpt"],
+        )["babi"]
+        == {}
     )
 
     # Exercise `cfg_payload=None` default dispatch branch + `test` pool_split

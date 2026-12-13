@@ -163,7 +163,7 @@ def test_scaling_ladder_payload_and_seed_variation() -> None:
     assert int(str(cfg_v["num_channels"])) == 24
     assert int(str(cfg_v["scalar_dim"])) == 228
     assert int(str(cfg_v["scalar_mult"])) == 4
-    with pytest.raises(ValueError, match=r"Unsupported ARO v0\.4 scale"):
+    with pytest.raises(ValueError, match="Unsupported aro_v04 scale"):
         _ = build_scaling_model_cfg("aro_v04", "xl")
     with pytest.raises(ValueError, match="Unsupported ARO scale"):
         _ = build_scaling_model_cfg("aro_b", "s_body")
@@ -195,6 +195,22 @@ def test_scaling_ladder_payload_and_seed_variation() -> None:
         _ = init_scaling_model(replace(spec_ok, model_cfg={**spec_ok.model_cfg, "bad": 1}))
     with pytest.raises(ValueError, match="Unknown GPTConfig keys"):
         _ = init_scaling_model(ScalingJobSpec("g", "gpt", {"vocab_size": 32, "bad": 1}, "mini"))
+
+
+def test_scaling_ladder_pure_frame_and_bipolar() -> None:
+    kind_wf, cfg_wf = build_scaling_model_cfg("aro_wf", "s")
+    assert kind_wf == "aro"
+    assert cfg_wf["attn_kernel"] == "algebraic"
+    assert cfg_wf["gate_mode"] == "algebraic"
+    assert cfg_wf["readout_mode"] == "alg_gap"
+    assert bool(cfg_wf["use_witness"]) is True
+    assert bool(cfg_wf["use_spatial_frame"]) is True
+    assert bool(cfg_wf["use_bipolar_roles"]) is True
+    kind_wb, cfg_wb = build_scaling_model_cfg("aro_wb", "s")
+    assert kind_wb == "aro"
+    assert int(str(cfg_wb["scalar_dim"])) == 0
+    assert bool(cfg_wb["use_bipolar_roles"]) is True
+    assert bool(cfg_wb["use_spatial_frame"]) is True
 
 
 def test_separated_rng_body_copy_and_isometric_lifting() -> None:

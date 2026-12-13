@@ -27,6 +27,7 @@ from aro.geometry import (
     alg_gap_nll,
     alg_gap_weights,
     alg_positive,
+    alg_tanh,
     build_emergent_spatial_frame,
     causal_or_global_centroid,
     frame_role_axes,
@@ -117,6 +118,7 @@ class _ScalarFrameReadoutBranch(nn.Module):
 
     num_ch: int
     spatial_dim: int
+    use_algebraic: bool
     s_norm: TypedRMSNorm
     s_gate: TypedLinear
     s_to_coords: TypedLinear | None
@@ -128,11 +130,13 @@ class _ScalarFrameReadoutBranch(nn.Module):
         scalar_dim: int,
         *,
         use_spatial_frame: bool,
+        gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh",
     ) -> None:
         """Initialize scalar gate and optional full-rank relational frame coordinate projection."""
         super().__init__()
         self.num_ch = num_channels
         self.spatial_dim = spatial_dim
+        self.use_algebraic = gate_mode == "algebraic"
         self.s_norm = TypedRMSNorm(scalar_dim)
         self.s_gate = TypedLinear(scalar_dim, num_channels, bias=False)
         _ = nn.init.normal_(self.s_gate.weight, std=0.1 / math.sqrt(scalar_dim))
@@ -150,7 +154,9 @@ class _ScalarFrameReadoutBranch(nn.Module):
     ) -> tuple[Tensor, Tensor | None]:
         """Return `(channel_gate, optional_frame_displacement)` in `target_dtype`."""
         s_n = self.s_norm.forward(s)
-        gate = (1.0 + torch.tanh(self.s_gate.forward(s_n))).to(target_dtype).unsqueeze(-1)
+        raw_g = self.s_gate.forward(s_n)
+        act_g = alg_tanh(raw_g) if self.use_algebraic else torch.tanh(raw_g)
+        gate = (1.0 + act_g).to(target_dtype).unsqueeze(-1)
         if self.s_to_coords is None:
             return gate, None
         batch, seq_len, _ = s.shape
@@ -175,6 +181,7 @@ class _SpatialFrameReadout(nn.Module):
         scalar_dim: int,
         *,
         use_spatial_frame: bool,
+        gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh",
     ) -> None:
         """Initialize local channel transport and optional scalar frame readout branch."""
         super().__init__()
@@ -183,7 +190,11 @@ class _SpatialFrameReadout(nn.Module):
         )
         self.scalar_branch = (
             _ScalarFrameReadoutBranch(
-                num_channels, spatial_dim, scalar_dim, use_spatial_frame=use_spatial_frame
+                num_channels,
+                spatial_dim,
+                scalar_dim,
+                use_spatial_frame=use_spatial_frame,
+                gate_mode=gate_mode,
             )
             if scalar_dim > 0
             else None
@@ -275,6 +286,7 @@ class AROLanguageModel(nn.Module):
             cfg.spatial_dim,
             cfg.scalar_dim,
             use_spatial_frame=cfg.use_spatial_frame,
+            gate_mode=cfg.gate_mode,
         )
         if cfg.use_witness:
             self.witness_layer = GeometricWitnessLayer(

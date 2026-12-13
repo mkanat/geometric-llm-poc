@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from aro.nn_utils import PrecisionMode
 
 type ModelKind = Literal["aro", "gpt"]
-type ScalingFamily = Literal["aro_b", "aro_w", "aro_c", "aro_v04", "gpt"]
+type ScalingFamily = Literal["aro_b", "aro_w", "aro_wb", "aro_wf", "aro_c", "aro_v04", "gpt"]
 type ScalingScale = Literal["xs", "s", "m", "l", "xl", "s_body", "m_body"]
 type BatchReaderMode = Literal["contiguous", "strided"]
 
@@ -291,13 +291,14 @@ def build_scaling_model_cfg(
                 )
             ),
         )
-    if family == "aro_v04":
+    if family in {"aro_v04", "aro_wf"}:
         if scale not in _ARO_V04_SCALE_TABLE:
             raise ValueError(
-                f"Unsupported ARO v0.4 scale {scale!r}; expected {tuple(_ARO_V04_SCALE_TABLE)}"
+                f"Unsupported {family} scale {scale!r}; expected {tuple(_ARO_V04_SCALE_TABLE)}"
             )
         num_ch, n_layers, n_heads, s_dim = _ARO_V04_SCALE_TABLE[scale]
         layers_eff = n_layers if n_layers_override is None else n_layers_override
+        is_pure_wf = family == "aro_wf"
         return (
             "aro",
             asdict(
@@ -311,14 +312,18 @@ def build_scaling_model_cfg(
                     scalar_dim=s_dim,
                     scalar_mult=4,
                     dropout=0.0,
-                    time_ruler_mode="log",
+                    time_ruler_mode="linear" if is_pure_wf else "log",
                     use_bipolar_roles=True,
                     use_spatial_frame=True,
-                    attn_kernel="exp_rbf",
-                    gate_mode="sigmoid_tanh",
-                    readout_mode="softmax",
+                    attn_kernel="algebraic" if is_pure_wf else "exp_rbf",
+                    gate_mode="algebraic" if is_pure_wf else "sigmoid_tanh",
+                    readout_mode="alg_gap" if is_pure_wf else "softmax",
                     midpoint_refinement=False,
-                    use_witness=False,
+                    use_witness=is_pure_wf,
+                    witness_hops=2,
+                    witness_heads=2,
+                    witness_match_channels=max(4, min(16, num_ch // 4)),
+                    witness_window=4,
                     use_recursive_mediator=False,
                 )
             ),
@@ -340,12 +345,12 @@ def build_scaling_model_cfg(
                 scalar_dim=0,
                 dropout=0.0,
                 time_ruler_mode="linear",
-                use_bipolar_roles=False,
-                use_spatial_frame=False,
+                use_bipolar_roles=family == "aro_wb",
+                use_spatial_frame=family == "aro_wb",
                 attn_kernel="algebraic",
                 gate_mode="algebraic",
                 readout_mode="alg_gap",
-                use_witness=family in {"aro_w", "aro_c"},
+                use_witness=family in {"aro_w", "aro_wb", "aro_c"},
                 witness_hops=2,
                 witness_heads=2,
                 witness_match_channels=min(16, num_ch // 4),

@@ -239,6 +239,7 @@ class _ScalarAttentionBranch(nn.Module):
 
     n_heads: int
     s_head_dim: int
+    use_algebraic: bool
     s_norm: TypedRMSNorm
     w_s_metric: TypedLinear
     log_lambda_s: nn.Parameter
@@ -246,14 +247,23 @@ class _ScalarAttentionBranch(nn.Module):
     w_s_out: TypedLinear
     res_alpha_s: nn.Parameter
 
-    def __init__(self, scalar_dim: int, n_heads: int, residual_scale: float) -> None:
+    def __init__(
+        self,
+        scalar_dim: int,
+        n_heads: int,
+        residual_scale: float,
+        *,
+        attn_kernel: Literal["exp_rbf", "algebraic"] = "exp_rbf",
+    ) -> None:
         """Initialize full `n_heads` symmetric scalar metric projection and value aggregation."""
         super().__init__()
         self.n_heads = n_heads
         self.s_head_dim = max(4, scalar_dim // n_heads)
+        self.use_algebraic = attn_kernel == "algebraic"
         self.s_norm = TypedRMSNorm(scalar_dim)
         self.w_s_metric = TypedLinear(scalar_dim, n_heads * self.s_head_dim, bias=False)
-        self.log_lambda_s = nn.Parameter(torch.full((n_heads,), -0.5))
+        init_lam = inv_alg_positive(math.exp(-0.5)) if self.use_algebraic else -0.5
+        self.log_lambda_s = nn.Parameter(torch.full((n_heads,), init_lam))
         self.w_s_v = TypedLinear(scalar_dim, n_heads * self.s_head_dim, bias=False)
         self.w_s_out = TypedLinear(
             n_heads * self.s_head_dim + 2 * n_heads,
@@ -279,9 +289,11 @@ class _ScalarAttentionBranch(nn.Module):
             .unsqueeze(-2)
         )
         d2_s = channel_pairwise_dist_sq(sm)
-        lam_s = torch.exp(self.log_lambda_s.clamp(-4.0, 2.0)).to(work_dtype).view(
-            1, self.n_heads, 1, 1
-        )
+        lam_s = (
+            alg_positive(self.log_lambda_s.to(work_dtype))
+            if self.use_algebraic
+            else torch.exp(self.log_lambda_s.clamp(-4.0, 2.0)).to(work_dtype)
+        ).view(1, self.n_heads, 1, 1)
         return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_head_dim), s_normed
 
     def update(
@@ -401,7 +413,9 @@ class MetricGapAttention(nn.Module):
             self.log_gamma_time = None
 
         self.scalar_branch = (
-            _ScalarAttentionBranch(cfg.scalar_dim, self.n_heads, cfg.residual_scale)
+            _ScalarAttentionBranch(
+                cfg.scalar_dim, self.n_heads, cfg.residual_scale, attn_kernel=cfg.attn_kernel
+            )
             if cfg.scalar_dim > 0
             else None
         )
@@ -704,6 +718,7 @@ class _ScalarFFNBranch(nn.Module):
     """Sim(N)-invariant scalar gate modulation and SwiGLU FFN branch."""
 
     dropout_p: float
+    use_algebraic: bool
     s_norm: TypedRMSNorm
     s_to_gates: TypedLinear
     inv_proj: TypedLinear
@@ -715,6 +730,7 @@ class _ScalarFFNBranch(nn.Module):
         """Initialize invariant scalar branch from `cfg` and hidden channel count `hid_ch`."""
         super().__init__()
         self.dropout_p = cfg.dropout
+        self.use_algebraic = cfg.gate_mode == "algebraic"
         s_hid = cfg.scalar_dim * cfg.scalar_mult
         self.s_norm = TypedRMSNorm(cfg.scalar_dim)
         self.s_to_gates = TypedLinear(cfg.scalar_dim, 2 * hid_ch, bias=False)
@@ -737,13 +753,18 @@ class _ScalarFFNBranch(nn.Module):
         return s_normed, dg1.unsqueeze(-1), dg2.unsqueeze(-1)
 
     def update(self, s: Tensor, s_normed: Tensor, cos_theta: Tensor, nu: Tensor) -> Tensor:
-        """Update Sim(N)-invariant scalar stream from cosine angles and log relative norms."""
+        """Update Sim(N)-invariant scalar stream from cosine angles and relative norms."""
         mean_nu = nu.mean(dim=-2, keepdim=True)
-        log_rel_nu = torch.log(safe_div(nu, mean_nu).clamp_min(1e-6))
-        geom_inv = torch.cat([cos_theta.squeeze(-1), log_rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
+        rel_nu = (
+            alg_tanh(safe_div(nu, mean_nu) - 1.0)
+            if self.use_algebraic
+            else torch.log(safe_div(nu, mean_nu).clamp_min(1e-6))
+        )
+        geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
         s_in = s_normed + self.inv_proj.forward(geom_inv)
         a, b = self.s_w12.forward(s_in).chunk(2, dim=-1)
-        s_ff = self.s_w3.forward(fn.silu(a) * b)
+        gated = (a * alg_sigmoid(a)) * b if self.use_algebraic else fn.silu(a) * b
+        s_ff = self.s_w3.forward(gated)
         if self.training and self.dropout_p > 0.0:
             s_ff = fn.dropout(s_ff, p=self.dropout_p, training=True)
         return s + self.res_alpha_s.to(s.dtype) * s_ff

@@ -244,3 +244,63 @@ def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> Non
     )
     obs_txt = format_observation_report(rep, max_per_bucket=1)
     assert "midpoint refine:" in obs_txt
+
+
+def test_aro_wf_zero_transcendentals_and_exact_sim_invariance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_all(31)
+    cfg = AROLMConfig(
+        vocab_size=32,
+        max_seq_len=16,
+        num_channels=8,
+        spatial_dim=6,
+        n_layers=2,
+        n_heads=2,
+        scalar_dim=24,
+        scalar_mult=2,
+        dropout=0.0,
+        time_ruler_mode="linear",
+        use_bipolar_roles=True,
+        use_spatial_frame=True,
+        attn_kernel="algebraic",
+        attn_log2_power=4,
+        gate_mode="algebraic",
+        readout_mode="alg_gap",
+        readout_log2_power=5,
+        use_witness=True,
+        witness_hops=2,
+        witness_heads=2,
+        witness_match_channels=4,
+        witness_window=2,
+    )
+    model = AROLanguageModel(cfg).double()
+    _ = model.eval()
+    ids = torch.tensor([[1, 5, 9, 2, 14, 7]], dtype=torch.long)
+
+    # 1. Exact Sim(N) invariance & strict causality in fp64
+    probs_base = model.forward_pure_probs(ids)
+    rot = random_orthogonal(6, include_reflection=True, dtype=torch.float64)
+    shift = torch.randn((1, 1, 6), dtype=torch.float64) * 50.0
+    emb_t = (model.token_emb * 29.0) @ rot.T + shift
+    probs_trans = model.forward_pure_probs(ids, emb_override=emb_t)
+    assert float((probs_base - probs_trans).abs().max().item()) < 1e-10
+    assert float((probs_base.sum(dim=-1) - 1.0).abs().max().item()) < 1e-12
+
+    ids_mod = ids.clone()
+    ids_mod[(0, 4)] = 23
+    probs_mod = model.forward_pure_probs(ids_mod)
+    assert float((probs_base[:, :4, :] - probs_mod[:, :4, :]).abs().max().item()) < 1e-12
+
+    # 2. Strict zero-transcendental purity trap on forward_pure_probs
+    def _forbid(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Transcendental op called in pure-geometry ARO-WF forward!")
+
+    monkeypatch.setattr(torch, "exp", _forbid)
+    monkeypatch.setattr(torch, "log", _forbid)
+    monkeypatch.setattr(torch, "sigmoid", _forbid)
+    monkeypatch.setattr(torch, "tanh", _forbid)
+    monkeypatch.setattr(torch.nn.functional, "silu", _forbid)
+    monkeypatch.setattr(torch.nn.functional, "softmax", _forbid)
+    probs_pure = model.forward_pure_probs(ids)
+    assert torch.allclose(probs_pure, probs_base, atol=1e-14)

@@ -1,0 +1,730 @@
+"""Phase 3 exact-byte LM evaluation, rolling-1024 context scoring, and causal copy controls.
+
+Implements Gate 0A exact short-LM evaluation and Step 2 causal long-context controls per
+`src/aro/PHASE3.md`:
+  - Exact per-document short-LM scoring starting with context-only EOD, partitioning
+    next-token pairs into successive `seq_len` windows with masked final partial windows,
+    zero artificial targets, exact per-target UTF-8 byte sums, and ratio-of-sums NLL/BPB.
+  - Exact rolling-1024 long-context scoring where EVERY target `t` receives `D` of exact
+    length `long_len - base_len` (`896`) and `R` of exact length `base_len` (`128`).
+  - Answer-blind successor edits, target-conditioned bigram removal (with exact unigram
+    multiset preservation and zero-match verification), distance/frequency-matched shams,
+    and an empirical distant-prefix unigram/bigram cache baseline.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+import numpy as np
+import torch
+
+from aro.data.phase3_corpus import ExactEvalDocument
+from aro.geometry import work_float_dtype
+from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
+from aro.train.modal_eval import build_eval_session
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from torch import Tensor
+
+    from aro.inference import StaticInferenceSession
+    from aro.models.baselines import StandardGPTBaseline
+
+
+@dataclass(frozen=True, slots=True)
+class ExactDocScore:
+    """Exact per-document short-LM score record (zero artificial targets)."""
+
+    doc_id: str
+    num_text_targets: int
+    num_utf8_bytes: int
+    sum_nll: float
+
+
+@dataclass(frozen=True, slots=True)
+class ExactPanelEvalResult:
+    """Ratio-of-sums short-LM panel summary with per-document exact accounting."""
+
+    num_docs: int
+    num_text_targets: int
+    num_utf8_bytes: int
+    sum_nll: float
+    nll: float
+    bpb: float
+    ppl: float
+    top1_acc: float
+    freq_nll: float
+    rare_nll: float
+    docs: tuple[ExactDocScore, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExactPanelEvalConfig:
+    """Configuration for exact short-LM panel scoring."""
+
+    eod_id: int
+    seq_len: int = 128
+    max_targets: int | None = None
+    batch_windows: int = 32
+    top256_mask: Tensor | None = None
+
+
+@dataclass(slots=True)
+class _PanelAccum:
+    doc_sums: list[float]
+    top1_correct: int = 0
+    freq_sum: float = 0.0
+    freq_cnt: int = 0
+    rare_sum: float = 0.0
+    rare_cnt: int = 0
+
+
+def _model_log_probs(model: AROLanguageModel | StandardGPTBaseline, xb: Tensor) -> Tensor:
+    if isinstance(model, AROLanguageModel):
+        return to_lm_log_probs(model.forward(xb), already_log_probs=model.outputs_log_probs)
+    logits = model.forward(xb)
+    return torch.log_softmax(logits.to(work_float_dtype(logits.dtype)), dim=-1)
+
+
+def _tail_log_probs(
+    model: AROLanguageModel | StandardGPTBaseline,
+    xb: Tensor,
+    *,
+    n_tail: int,
+    session: StaticInferenceSession | None,
+) -> Tensor:
+    if session is not None:
+        return session.forward_tail_log_probs(xb, n_tail=n_tail)
+    return _model_log_probs(model, xb)[:, -n_tail:, :]
+
+
+def _build_doc_windows(
+    doc: ExactEvalDocument,
+    *,
+    eod_id: int,
+    seq_len: int,
+) -> list[tuple[list[int], list[int], int]]:
+    seq = [int(eod_id), *doc.token_ids]
+    n_tgt = len(doc.token_ids)
+    windows: list[tuple[list[int], list[int], int]] = []
+    for start in range(0, n_tgt, seq_len):
+        end = min(n_tgt, start + seq_len)
+        valid = end - start
+        x_win = seq[start:end]
+        y_win = seq[start + 1 : end + 1]
+        if valid < seq_len:
+            pad = seq_len - valid
+            x_win = [*x_win, *([int(eod_id)] * pad)]
+            y_win = [*y_win, *([0] * pad)]
+        windows.append((x_win, y_win, valid))
+    return windows
+
+
+def _select_docs_for_eval(
+    docs: Sequence[ExactEvalDocument],
+    max_targets: int | None,
+) -> list[ExactEvalDocument]:
+    if max_targets is None:
+        return list(docs)
+    selected: list[ExactEvalDocument] = []
+    rem = max_targets
+    for doc in docs:
+        if rem <= 0:
+            break
+        if doc.num_text_targets > rem:
+            raise ValueError(
+                "max_targets must fall on a document boundary or pass pre-sliced ExactEvalDocuments"
+            )
+        selected.append(doc)
+        rem -= doc.num_text_targets
+    return selected
+
+
+def _finalize_panel_result(
+    docs: Sequence[ExactEvalDocument],
+    acc: _PanelAccum,
+) -> ExactPanelEvalResult:
+    doc_scores = tuple(
+        ExactDocScore(d.doc_id, d.num_text_targets, d.num_utf8_bytes, acc.doc_sums[i])
+        for i, d in enumerate(docs)
+    )
+    tot_tgt = sum(d.num_text_targets for d in doc_scores)
+    tot_bytes = sum(d.num_utf8_bytes for d in doc_scores)
+    tot_nll = sum(d.sum_nll for d in doc_scores)
+    if tot_tgt <= 0 or tot_bytes <= 0:
+        raise ValueError("Panel must contain at least one scored target and UTF-8 byte")
+    mean_nll = tot_nll / float(tot_tgt)
+    return ExactPanelEvalResult(
+        num_docs=len(doc_scores),
+        num_text_targets=tot_tgt,
+        num_utf8_bytes=tot_bytes,
+        sum_nll=tot_nll,
+        nll=mean_nll,
+        bpb=tot_nll / (math.log(2.0) * float(tot_bytes)),
+        ppl=math.exp(mean_nll),
+        top1_acc=float(acc.top1_correct) / float(tot_tgt),
+        freq_nll=(acc.freq_sum / float(acc.freq_cnt)) if acc.freq_cnt > 0 else 0.0,
+        rare_nll=(acc.rare_sum / float(acc.rare_cnt)) if acc.rare_cnt > 0 else 0.0,
+        docs=doc_scores,
+    )
+
+
+def _accumulate_row_metrics(
+    row_nll: Tensor,
+    row_y: Tensor,
+    row_p: Tensor,
+    top_mask: Tensor | None,
+    acc: _PanelAccum,
+) -> float:
+    acc.top1_correct += int((row_p == row_y).sum().item())
+    if top_mask is not None:
+        is_f = top_mask[row_y]
+        f_n = int(is_f.sum().item())
+        r_n = int(row_y.numel()) - f_n
+        if f_n > 0:
+            acc.freq_sum += float(row_nll[is_f].sum().item())
+            acc.freq_cnt += f_n
+        if r_n > 0:
+            acc.rare_sum += float(row_nll[~is_f].sum().item())
+            acc.rare_cnt += r_n
+    return float(row_nll.sum().item())
+
+
+@torch.no_grad()
+def evaluate_exact_doc_panel(
+    model: AROLanguageModel | StandardGPTBaseline,
+    docs: Sequence[ExactEvalDocument],
+    cfg: ExactPanelEvalConfig,
+    *,
+    device: torch.device,
+) -> ExactPanelEvalResult:
+    """Evaluate exact per-document short-LM NLL/BPB/PPL with zero artificial targets."""
+    if cfg.seq_len <= 0 or cfg.batch_windows <= 0:
+        raise ValueError("seq_len and batch_windows must be positive")
+    _ = model.eval()
+    selected = _select_docs_for_eval(docs, cfg.max_targets)
+    flat_meta: list[tuple[int, int]] = []
+    flat_x: list[list[int]] = []
+    flat_y: list[list[int]] = []
+    for doc_idx, doc in enumerate(selected):
+        for x_w, y_w, valid in _build_doc_windows(doc, eod_id=cfg.eod_id, seq_len=cfg.seq_len):
+            flat_meta.append((doc_idx, valid))
+            flat_x.append(x_w)
+            flat_y.append(y_w)
+
+    acc = _PanelAccum(doc_sums=[0.0] * len(selected))
+    top_mask = cfg.top256_mask.to(device=device) if cfg.top256_mask is not None else None
+    for b0 in range(0, len(flat_x), cfg.batch_windows):
+        b1 = min(len(flat_x), b0 + cfg.batch_windows)
+        xb = torch.tensor(flat_x[b0:b1], dtype=torch.long, device=device)
+        yb = torch.tensor(flat_y[b0:b1], dtype=torch.long, device=device)
+        lps = _model_log_probs(model, xb)
+        nll_tok = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).to(torch.float64)
+        preds = lps.argmax(dim=-1)
+        for local_i in range(b1 - b0):
+            doc_idx, valid = flat_meta[b0 + local_i]
+            acc.doc_sums[doc_idx] += _accumulate_row_metrics(
+                nll_tok[local_i, :valid], yb[local_i, :valid], preds[local_i, :valid], top_mask, acc
+            )
+    return _finalize_panel_result(selected, acc)
+
+
+@torch.no_grad()
+def evaluate_exact_doc_panel_serial(
+    model: AROLanguageModel | StandardGPTBaseline,
+    docs: Sequence[ExactEvalDocument],
+    *,
+    eod_id: int,
+    device: torch.device,
+    seq_len: int = 128,
+) -> ExactPanelEvalResult:
+    """Evaluate exact per-document short-LM loss serially without padding as a reference."""
+    _ = model.eval()
+    acc = _PanelAccum(doc_sums=[0.0] * len(docs))
+    for doc_idx, doc in enumerate(docs):
+        seq = [int(eod_id), *doc.token_ids]
+        n_tgt = len(doc.token_ids)
+        for start in range(0, n_tgt, seq_len):
+            end = min(n_tgt, start + seq_len)
+            xb = torch.tensor([seq[start:end]], dtype=torch.long, device=device)
+            yb = torch.tensor([seq[start + 1 : end + 1]], dtype=torch.long, device=device)
+            lps = _model_log_probs(model, xb)
+            nll_tok = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).to(torch.float64)
+            acc.doc_sums[doc_idx] += float(nll_tok.sum().item())
+            acc.top1_correct += int((lps.argmax(dim=-1) == yb).sum().item())
+    return _finalize_panel_result(docs, acc)
+
+
+def slice_exact_panel_targets(
+    docs: Sequence[ExactEvalDocument],
+    byte_lengths: Sequence[int],
+    *,
+    max_targets: int,
+) -> list[ExactEvalDocument]:
+    """Slice an exact document panel to the first `max_targets` text targets with exact bytes."""
+    if max_targets <= 0:
+        raise ValueError("max_targets must be positive")
+    out: list[ExactEvalDocument] = []
+    rem = max_targets
+    for doc in docs:
+        if rem <= 0:
+            break
+        if doc.num_text_targets <= rem:
+            out.append(doc)
+            rem -= doc.num_text_targets
+        else:
+            ids = doc.token_ids[:rem]
+            out.append(
+                ExactEvalDocument(
+                    doc_id=doc.doc_id,
+                    source_id=doc.source_id,
+                    normalized_sha256=doc.normalized_sha256,
+                    token_ids=ids,
+                    num_text_targets=len(ids),
+                    num_utf8_bytes=sum(int(byte_lengths[tid]) for tid in ids),
+                )
+            )
+            rem = 0
+    return out
+
+
+def paired_doc_ratio_bootstrap(
+    docs_a: Sequence[ExactDocScore],
+    docs_b: Sequence[ExactDocScore],
+    *,
+    num_resamples: int = 10_000,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Compute whole-document paired bootstrap intervals for ratio-of-sums NLL and BPB (`a - b`)."""
+    if len(docs_a) != len(docs_b) or not docs_a:
+        raise ValueError("docs_a and docs_b must be non-empty and identically aligned")
+    for da, db in zip(docs_a, docs_b, strict=True):
+        if da.doc_id != db.doc_id or da.num_text_targets != db.num_text_targets:
+            raise ValueError(f"Mismatched document alignment: {da.doc_id} vs {db.doc_id}")
+    tgts = np.asarray([d.num_text_targets for d in docs_a], dtype=np.float64)
+    nbytes = np.asarray([d.num_utf8_bytes for d in docs_a], dtype=np.float64)
+    sa = np.asarray([d.sum_nll for d in docs_a], dtype=np.float64)
+    sb = np.asarray([d.sum_nll for d in docs_b], dtype=np.float64)
+    ln2 = math.log(2.0)
+
+    idx = np.random.default_rng(seed).integers(0, len(docs_a), size=(num_resamples, len(docs_a)))
+    boot_d = (sa[idx] - sb[idx]).sum(axis=1)
+    diff_nll = boot_d / tgts[idx].sum(axis=1)
+    diff_bpb = boot_d / (ln2 * nbytes[idx].sum(axis=1))
+    tot_t = float(tgts.sum())
+    tot_b = float(nbytes.sum())
+    return {
+        "n_docs": float(len(docs_a)),
+        "nll_a": float(sa.sum()) / tot_t,
+        "nll_b": float(sb.sum()) / tot_t,
+        "diff_nll": float((sa - sb).sum()) / tot_t,
+        "diff_nll_ci95_lo": float(np.percentile(diff_nll, 2.5)),
+        "diff_nll_ci95_hi": float(np.percentile(diff_nll, 97.5)),
+        "bpb_a": float(sa.sum()) / (ln2 * tot_b),
+        "bpb_b": float(sb.sum()) / (ln2 * tot_b),
+        "diff_bpb": float((sa - sb).sum()) / (ln2 * tot_b),
+        "diff_bpb_ci95_lo": float(np.percentile(diff_bpb, 2.5)),
+        "diff_bpb_ci95_hi": float(np.percentile(diff_bpb, 97.5)),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class LongTargetStratum:
+    """Original-text transition membership for one Step 2 long-context target."""
+
+    in_distant_bigram: bool
+    in_recent_bigram: bool
+    in_distant_unigram: bool
+    in_seam_bigram: bool
+    category: str
+
+
+def classify_long_target_strata(
+    span: Sequence[int],
+    *,
+    base_len: int = 128,
+    long_len: int = 1024,
+    n_targets: int = 32,
+) -> list[LongTargetStratum]:
+    """Freeze transition/unigram strata on original `span` (`len >= long_len + n_targets`)."""
+    if len(span) < long_len + n_targets:
+        raise ValueError(f"Span length {len(span)} < required {long_len + n_targets}")
+    out: list[LongTargetStratum] = []
+    for t in range(long_len, long_len + n_targets):
+        d_slice = span[t - long_len : t - base_len]
+        r_slice = span[t - base_len : t]
+        prev_tok = int(span[t - 1])
+        tgt = int(span[t])
+        d_bi = _count_internal_bigrams(d_slice, prev_tok, tgt) > 0
+        r_bi = _count_internal_bigrams(r_slice, prev_tok, tgt) > 0
+        seam = int(d_slice[-1]) == prev_tok and int(r_slice[0]) == tgt
+        d_uni = any(int(tok) == tgt for tok in d_slice)
+        if d_bi and r_bi:
+            cat = "both_bigram"
+        elif d_bi:
+            cat = "distant_bigram_only"
+        elif r_bi:
+            cat = "recent_bigram_only"
+        else:
+            cat = "neither_bigram"
+        out.append(LongTargetStratum(d_bi, r_bi, d_uni, seam, cat))
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class RollingScoreOptions:
+    """Execution options for `score_exact_rolling_windows`."""
+
+    batch_size: int = 16
+    return_probs: bool = False
+    session: StaticInferenceSession | None = None
+
+
+@torch.no_grad()
+def score_exact_rolling_windows(
+    model: AROLanguageModel | StandardGPTBaseline,
+    contexts: Sequence[Sequence[int]],
+    targets: Sequence[int],
+    *,
+    device: torch.device,
+    options: RollingScoreOptions | None = None,
+) -> tuple[np.ndarray, Tensor | None]:
+    """Score exact equal-length contexts `(N, L)` -> target NLLs `(N,)` and optional probs."""
+    if len(contexts) != len(targets) or not contexts:
+        raise ValueError("contexts and targets must be non-empty and equal length")
+    opts = RollingScoreOptions() if options is None else options
+    _ = model.eval()
+    sess = (
+        build_eval_session(model, compile_backbone=device.type == "cuda")
+        if opts.session is None
+        else opts.session
+    )
+    nlls: list[Tensor] = []
+    prob_chunks: list[Tensor] = []
+    for b0 in range(0, len(contexts), opts.batch_size):
+        b1 = min(len(contexts), b0 + opts.batch_size)
+        xb = torch.tensor(contexts[b0:b1], dtype=torch.long, device=device)
+        yb = torch.tensor(targets[b0:b1], dtype=torch.long, device=device)
+        lp = _tail_log_probs(model, xb, n_tail=1, session=sess)[:, 0, :]
+        nlls.append(-lp.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).to(torch.float64))
+        if opts.return_probs:
+            prob_chunks.append(torch.exp(lp.to(torch.float64)).cpu())
+    all_nll = torch.cat(nlls, dim=0).cpu().numpy()
+    all_probs = torch.cat(prob_chunks, dim=0) if opts.return_probs else None
+    return all_nll, all_probs
+
+
+def _pos_quartile(pos: int, length: int) -> int:
+    return min(3, (pos * 4) // max(1, length))
+
+
+def _freq_bucket(count: int) -> int:
+    if count <= 1:
+        return 0
+    if count <= 4:
+        return 1
+    return 2
+
+
+def _count_internal_bigrams(seq: Sequence[int], prev_tok: int, target_tok: int) -> int:
+    return sum(
+        1
+        for k in range(len(seq) - 1)
+        if int(seq[k]) == prev_tok and int(seq[k + 1]) == target_tok
+    )
+
+
+def _token_counts(seq: Sequence[int]) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for tok in seq:
+        counts[int(tok)] = counts.get(int(tok), 0) + 1
+    return counts
+
+
+def _pick_matched_index(
+    pool: Sequence[int],
+    used: set[int],
+    ref_pos: int,
+    ctx: tuple[Sequence[int], dict[int, int], int],
+    *,
+    avoid_pos: int | None = None,
+) -> int | None:
+    orig, counts, n = ctx
+    q_ref = _pos_quartile(ref_pos, n)
+    f_ref = _freq_bucket(counts[orig[ref_pos]])
+
+    def _ok(idx: int) -> bool:
+        if idx in used or (idx - 1) in used or (idx + 1) in used:
+            return False
+        return avoid_pos is None or abs(idx - avoid_pos) >= 2
+
+    exact = next(
+        (
+            i
+            for i in pool
+            if _ok(i) and _pos_quartile(i, n) == q_ref and _freq_bucket(counts[orig[i]]) == f_ref
+        ),
+        None,
+    )
+    if exact is not None:
+        return exact
+    return next((i for i in pool if _ok(i)), None)
+
+
+def _apply_matched_sham_swaps(
+    orig: Sequence[int],
+    swaps: Sequence[tuple[int, int]],
+    safe_pool: Sequence[int],
+    *,
+    seed: int,
+) -> tuple[list[int], int]:
+    sham = list(orig)
+    counts = _token_counts(orig)
+    ctx = (orig, counts, len(orig))
+    pool = list(safe_pool)
+    random.Random(seed).shuffle(pool)  # noqa: S311
+    used: set[int] = set()
+    done = 0
+    for pos_a, pos_b in swaps:
+        ca = _pick_matched_index(pool, used, pos_a, ctx)
+        if ca is None:
+            break
+        cb = _pick_matched_index(pool, used, pos_b, ctx, avoid_pos=ca)
+        if cb is None:
+            break
+        sham[ca], sham[cb] = sham[cb], sham[ca]
+        used.add(ca)
+        used.add(cb)
+        done += 1
+    return sham, done
+
+
+@dataclass(frozen=True, slots=True)
+class EditControlPair:
+    """Matched edited distant prefix and distance/frequency-matched sham prefix."""
+
+    edited_d: tuple[int, ...]
+    sham_d: tuple[int, ...]
+    num_swaps: int
+    feasible: bool
+    original_matches: int
+    edited_matches: int
+    sham_matches: int
+
+
+def answer_blind_successor_edit(
+    d_prefix: Sequence[int],
+    prev_tok: int,
+    *,
+    seed: int,
+    max_swaps: int = 32,
+) -> EditControlPair:
+    """Swap interior successors of `prev_tok` in `D` answer-blindly, with a matched sham."""
+    orig = [int(x) for x in d_prefix]
+    n = len(orig)
+    if n < 6:
+        return EditControlPair(tuple(orig), tuple(orig), 0, feasible=False, original_matches=0, edited_matches=0, sham_matches=0)
+    rng = random.Random(seed)  # noqa: S311
+    succ_pos = [i for i in range(1, n - 1) if orig[i - 1] == prev_tok and orig[i] != prev_tok]
+    non_succ = [i for i in range(1, n - 1) if orig[i - 1] != prev_tok and orig[i] != prev_tok]
+    rng.shuffle(succ_pos)
+    rng.shuffle(non_succ)
+
+    edited = list(orig)
+    used: set[int] = set()
+    swaps: list[tuple[int, int]] = []
+    for s_pos in succ_pos:
+        if len(swaps) >= max_swaps:
+            break
+        if s_pos in used or (s_pos - 1) in used or (s_pos + 1) in used:
+            continue
+        partner = next(
+            (
+                j
+                for j in non_succ
+                if j not in used
+                and abs(j - s_pos) >= 2
+                and (j - 1) not in used
+                and (j + 1) not in used
+                and edited[j] != edited[s_pos]
+            ),
+            None,
+        )
+        if partner is None:
+            continue
+        edited[s_pos], edited[partner] = edited[partner], edited[s_pos]
+        used.update((s_pos, partner))
+        swaps.append((s_pos, partner))
+
+    sham, sham_done = _apply_matched_sham_swaps(orig, swaps, non_succ, seed=seed + 17)
+    return EditControlPair(
+        edited_d=tuple(edited),
+        sham_d=tuple(sham),
+        num_swaps=min(len(swaps), sham_done),
+        feasible=len(swaps) == sham_done,
+        original_matches=len(succ_pos),
+        edited_matches=sum(1 for i in succ_pos if edited[i] == orig[i]),
+        sham_matches=sum(1 for i in succ_pos if sham[i] == orig[i]),
+    )
+
+
+def _find_zero_bigram_edit(
+    orig: Sequence[int],
+    prev_tok: int,
+    target_tok: int,
+    *,
+    seed: int,
+    max_attempts: int,
+) -> tuple[list[int], list[tuple[int, int]]] | None:
+    n = len(orig)
+    rng = random.Random(seed)  # noqa: S311
+    interior = list(range(1, n - 1))
+    for _ in range(max_attempts):
+        work = list(orig)
+        swaps: list[tuple[int, int]] = []
+        while True:
+            match_pos = [
+                k + 1
+                for k in range(n - 2)
+                if work[k] == prev_tok and work[k + 1] == target_tok
+            ]
+            if not match_pos:
+                break
+            pos = match_pos[0]
+            rng.shuffle(interior)
+            swapped = False
+            for j in interior:
+                if j == pos or work[j] == target_tok:
+                    continue
+                work[pos], work[j] = work[j], work[pos]
+                if _count_internal_bigrams(work, prev_tok, target_tok) < len(match_pos):
+                    swaps.append((pos, j))
+                    swapped = True
+                    break
+                work[pos], work[j] = work[j], work[pos]
+            if not swapped:
+                break
+        if _count_internal_bigrams(work, prev_tok, target_tok) == 0:
+            return work, swaps
+    return None
+
+
+def target_conditioned_bigram_removal(
+    d_prefix: Sequence[int],
+    prev_tok: int,
+    target_tok: int,
+    *,
+    seed: int,
+    max_attempts: int = 256,
+) -> EditControlPair:
+    """Eliminate every internal `(prev_tok, target_tok)` in `D` preserving exact multiset + sham."""
+    orig = [int(x) for x in d_prefix]
+    n = len(orig)
+    orig_m = _count_internal_bigrams(orig, prev_tok, target_tok)
+    if orig_m == 0:
+        return EditControlPair(tuple(orig), tuple(orig), 0, feasible=True, original_matches=0, edited_matches=0, sham_matches=0)
+    if n < 5:
+        return EditControlPair(tuple(orig), tuple(orig), 0, feasible=False, original_matches=orig_m, edited_matches=orig_m, sham_matches=orig_m)
+
+    found = _find_zero_bigram_edit(orig, prev_tok, target_tok, seed=seed, max_attempts=max_attempts)
+    if found is None:
+        return EditControlPair(tuple(orig), tuple(orig), 0, feasible=False, original_matches=orig_m, edited_matches=orig_m, sham_matches=orig_m)
+    edited, swaps = found
+    safe_pool = [
+        i
+        for i in range(1, n - 1)
+        if orig[i] != prev_tok and orig[i] != target_tok and orig[i - 1] != prev_tok
+    ]
+    sham, sham_done = _apply_matched_sham_swaps(orig, swaps, safe_pool, seed=seed + 31)
+    sham_m = _count_internal_bigrams(sham, prev_tok, target_tok)
+    return EditControlPair(
+        edited_d=tuple(edited),
+        sham_d=tuple(sham),
+        num_swaps=len(swaps),
+        feasible=sham_done == len(swaps) and sham_m == orig_m,
+        original_matches=orig_m,
+        edited_matches=0,
+        sham_matches=sham_m,
+    )
+
+
+def empirical_distant_cache_probs(
+    d_prefix: Sequence[int],
+    prev_tok: int,
+    target_tok: int,
+) -> tuple[float, float, bool]:
+    """Return `(p_uni(y|D), p_bi(y|p,D), has_outgoing_p)` on exact distant prefix `D`."""
+    n = len(d_prefix)
+    if n == 0:
+        return 0.0, 0.0, False
+    p_uni = float(sum(1 for tok in d_prefix if int(tok) == target_tok)) / float(n)
+    out_total = 0
+    out_match = 0
+    for k in range(n - 1):
+        if int(d_prefix[k]) == prev_tok:
+            out_total += 1
+            if int(d_prefix[k + 1]) == target_tok:
+                out_match += 1
+    if out_total == 0:
+        return p_uni, 0.0, False
+    return p_uni, float(out_match) / float(out_total), True
+
+
+@dataclass(frozen=True, slots=True)
+class CacheScoreInputs:
+    """Aligned per-target rolling and empirical distant-prefix cache probabilities."""
+
+    roll_target_probs: np.ndarray
+    d_uni_probs: np.ndarray
+    d_bi_probs: np.ndarray
+    has_outgoing: np.ndarray
+
+
+def score_ngram_cache_nll(
+    inputs: CacheScoreInputs,
+    *,
+    weight_uni: float,
+    weight_bi: float,
+) -> np.ndarray:
+    """Compute mixed per-target NLL; unused bigram mass returns to rolling when `p` has no successor."""
+    eff_bi = np.where(inputs.has_outgoing, weight_bi, 0.0)
+    eff_roll = 1.0 - weight_uni - eff_bi
+    mixed = eff_roll * inputs.roll_target_probs + weight_uni * inputs.d_uni_probs + eff_bi * inputs.d_bi_probs
+    return -np.log(np.clip(mixed, 1e-30, 1.0))
+
+
+def fit_ngram_cache_weights(
+    inputs: CacheScoreInputs,
+    *,
+    unigram_only: bool = False,
+) -> tuple[float, float, float]:
+    """Grid-search `(a=weight_uni, b=weight_bi)` on `0.05` step grid (`a+b <= 0.95`)."""
+    best_loss = float("inf")
+    best_a = 0.0
+    best_b = 0.0
+    steps = [round(0.05 * i, 2) for i in range(20)]
+    for a in steps:
+        b_grid = [0.0] if unigram_only else steps
+        for b in b_grid:
+            if a + b > 0.95 + 1e-9:
+                continue
+            nll_vals = cast(
+                "list[float]",
+                score_ngram_cache_nll(inputs, weight_uni=a, weight_bi=b).tolist(),
+            )
+            loss = math.fsum(nll_vals)
+            better = loss < best_loss - 1e-12
+            tie_better = abs(loss - best_loss) <= 1e-12 and (
+                (a + b) < (best_a + best_b) - 1e-12
+                or (abs((a + b) - (best_a + best_b)) <= 1e-12 and b < best_b)
+            )
+            if better or tie_better:
+                best_loss = loss
+                best_a = a
+                best_b = b
+    return best_a, best_b, best_loss

@@ -290,12 +290,6 @@ class _StepMasks:
     pos_range_w: Tensor
 
 
-def _alg_simplex_weights_static(raw: Tensor) -> Tensor:
-    pos = alg_positive(raw)
-    sharp = torch.square(torch.square(pos))
-    return sharp / sharp.sum(dim=-1, keepdim=True)
-
-
 def _build_bipolar_static(
     attn: MetricGapAttention,
     roles: Tensor | None,
@@ -424,12 +418,13 @@ def _prepare_witness_static(
     model_dtype: torch.dtype,
 ) -> _WitnessStaticCache:
     b_pos = alg_positive(blend_raw.detach().to(work_dtype))
+    anc_w, rel_w, q_ent_w, q_rel_w = wit.bank_weights()
     return _WitnessStaticCache(
         wit=wit,
-        anc_w=_alg_simplex_weights_static(wit.anc_raw.detach()).to(model_dtype),
-        rel_w=_alg_simplex_weights_static(wit.rel_raw.detach()).to(model_dtype),
-        q_ent_w=_alg_simplex_weights_static(wit.q_ent_raw.detach()).to(model_dtype),
-        q_rel_w=_alg_simplex_weights_static(wit.q_rel_raw.detach()).to(model_dtype),
+        anc_w=anc_w.detach().to(model_dtype),
+        rel_w=rel_w.detach().to(model_dtype),
+        q_ent_w=q_ent_w.detach().to(model_dtype),
+        q_rel_w=q_rel_w.detach().to(model_dtype),
         w_rel_both=torch.cat([wit.w_rel_fwd.detach(), wit.w_rel_inv.detach()], dim=1).to(
             model_dtype
         ),

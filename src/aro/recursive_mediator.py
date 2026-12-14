@@ -90,6 +90,18 @@ class RecursiveMediatorConfig:
     use_adaptive_halt: bool = False
     use_relation_match: bool = True
     use_ctx_norm: bool = False
+    use_ctx_center: bool | None = None
+    use_ctx_rms: bool | None = None
+
+    @property
+    def resolved_ctx_center(self) -> bool:
+        """Whether structural points use causal contextual centering instead of static `mu_v`."""
+        return self.use_ctx_norm if self.use_ctx_center is None else self.use_ctx_center
+
+    @property
+    def resolved_ctx_rms(self) -> bool:
+        """Whether structural residuals are normalized by cumulative prefix RMS."""
+        return self.use_ctx_norm if self.use_ctx_rms is None else self.use_ctx_rms
 
 
 @dataclass(frozen=True, slots=True)
@@ -1569,6 +1581,28 @@ class RecursiveMediatorBranch(nn.Module):
             hop_traces.append(ht)
         return q_cur, match_conf, hop_traces
 
+    def _center_struct_points(
+        self,
+        struct_points: Tensor,
+        mu_v: Tensor,
+        vocab_scale: Tensor,
+        target_dtype: torch.dtype,
+    ) -> Tensor:
+        s_pts = struct_points.to(target_dtype)
+        rel_raw = (
+            s_pts - causal_or_global_centroid(s_pts, causal=True)
+            if self.cfg.resolved_ctx_center
+            else s_pts - mu_v.unsqueeze(1)
+        )
+        if not self.cfg.resolved_ctx_rms:
+            return rel_raw
+        wd = work_float_dtype(s_pts.dtype)
+        rel_ctx = rel_raw.to(wd)
+        counts = cached_arange_1(s_pts.shape[1], s_pts.device, wd).view(1, -1)
+        rms_ctx = safe_sqrt((rel_ctx * rel_ctx).sum(dim=(-2, -1)).cumsum(dim=1) / counts)
+        scale_adj = safe_div(vocab_scale.to(wd), rms_ctx).unsqueeze(-1).unsqueeze(-1)
+        return (rel_ctx * scale_adj).to(target_dtype)
+
     def _build_branch_frames(
         self,
         token_ids: Tensor,
@@ -1584,16 +1618,9 @@ class RecursiveMediatorBranch(nn.Module):
         if struct_points is None:
             z0 = emb_z[token_ids]
         else:
-            s_pts = struct_points.to(emb.dtype)
-            if self.cfg.use_ctx_norm:
-                wd = work_float_dtype(s_pts.dtype)
-                rel_ctx = (s_pts - causal_or_global_centroid(s_pts, causal=True)).to(wd)
-                counts = cached_arange_1(s_pts.shape[1], s_pts.device, wd).view(1, -1)
-                rms_ctx = safe_sqrt((rel_ctx * rel_ctx).sum(dim=(-2, -1)).cumsum(dim=1) / counts)
-                scale_adj = safe_div(vocab_scale.to(wd), rms_ctx).unsqueeze(-1).unsqueeze(-1)
-                centered_struct = (rel_ctx * scale_adj).to(emb.dtype)
-            else:
-                centered_struct = s_pts - mu_v.unsqueeze(1)
+            centered_struct = self._center_struct_points(
+                struct_points, mu_v, vocab_scale, emb.dtype
+            )
             z0 = emb_origin.view(1, 1, 1, -1) + torch.matmul(
                 self.w_z_in.to(emb.dtype), centered_struct
             )

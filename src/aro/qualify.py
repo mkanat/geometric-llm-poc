@@ -286,6 +286,53 @@ def verify_prob_parity(
 
 
 @dataclass(frozen=True, slots=True)
+class StepParityTrace:
+    """Per-step parity telemetry across multi-step numerical qualification."""
+
+    step_idx: int
+    loss_diff: float
+    grad_diff: float
+    clipped_grad_diff: float
+    grad_rel_l2: float
+    same_grad_param_diff: float
+    unexplained_param_diff: float
+    param_diff: float
+    moment_diff: float
+    post_step_prob_diff: float
+
+
+@dataclass(frozen=True, slots=True)
+class CrossEvalProbMatrix:
+    """Separates kernel evaluation drift (same weights) from training drift (eager evaluator)."""
+
+    ref_w_kernel_diff: float
+    cand_w_kernel_diff: float
+    eager_weight_drift: float
+    cand_weight_drift: float
+
+
+@torch.no_grad()
+def cross_eval_prob_matrix(
+    ref_eager_fn: Callable[[Tensor], Tensor],
+    cand_eager_fn: Callable[[Tensor], Tensor],
+    ref_cand_impl_fn: Callable[[Tensor], Tensor],
+    cand_cand_impl_fn: Callable[[Tensor], Tensor],
+    eval_ids: Tensor,
+) -> CrossEvalProbMatrix:
+    """Evaluate `(ref_w, cand_w) x (eager, cand_impl)` probability max-abs differences."""
+    p_re = ref_eager_fn(eval_ids)
+    p_ce = cand_eager_fn(eval_ids)
+    p_rc = ref_cand_impl_fn(eval_ids)
+    p_cc = cand_cand_impl_fn(eval_ids)
+    return CrossEvalProbMatrix(
+        ref_w_kernel_diff=float((p_rc - p_re).abs().max().item()),
+        cand_w_kernel_diff=float((p_cc - p_ce).abs().max().item()),
+        eager_weight_drift=float((p_ce - p_re).abs().max().item()),
+        cand_weight_drift=float((p_cc - p_rc).abs().max().item()),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class StepParityReport:
     """Comprehensive multi-step eager vs. optimized training and optimizer parity report."""
 
@@ -305,6 +352,7 @@ class StepParityReport:
     max_unexplained_param_diff: float = 0.0
     max_post_step_prob_diff: float = 0.0
     worst_param: WorstParamDiff | None = None
+    per_step_traces: tuple[StepParityTrace, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -574,8 +622,10 @@ class _ParityAccum:
     post_step_prob_diff: float = 0.0
     nonfinite: int = 0
     step_idx: int = 0
+    eval_ids: Tensor | None = None
     mismatches: set[str] = field(default_factory=set)
     worst_param: WorstParamDiff | None = None
+    traces: list[StepParityTrace] = field(default_factory=list)
 
 
 def _collect_parity_failures(
@@ -623,7 +673,7 @@ def _step_and_record_post_opt(
     pair: ParityExecutionPair,
     oracle: tuple[list[Tensor], torch.optim.AdamW, list[Tensor], torch.optim.AdamW] | None,
     acc: _ParityAccum,
-) -> None:
+) -> tuple[float, float, float]:
     saved_ref = {
         n: (None if p.grad is None else p.grad.detach().clone())
         for n, p in pair.ref_model.named_parameters()
@@ -649,6 +699,7 @@ def _step_and_record_post_opt(
     acc.unexplained_param_diff = max(acc.unexplained_param_diff, unexpl)
     acc.moment_diff = max(acc.moment_diff, mdiff)
     acc.nonfinite += p_nf + m_nf
+    return pdiff, unexpl, mdiff
 
 
 def _run_one_parity_step(
@@ -661,24 +712,37 @@ def _run_one_parity_step(
     l_ref = pair.ref_step_fb(mbs)
     l_cand = pair.cand_step_fb(mbs)
     acc.nonfinite += _count_nonfinite_tensor(l_ref) + _count_nonfinite_tensor(l_cand)
+    step_ldiff = abs(float(l_cand.item()) - float(l_ref.item()))
     gdiff, grel, g_mis, g_nf = _compare_grads(pair.ref_model, pair.cand_model)
     acc.mismatches.update(g_mis)
     acc.nonfinite += g_nf
 
     _ = torch.nn.utils.clip_grad_norm_(trainables[0], pair.grad_clip)
     _ = torch.nn.utils.clip_grad_norm_(trainables[1], pair.grad_clip)
+    clipped_gdiff = _compare_grads(pair.ref_model, pair.cand_model)[0]
     if acc.step_idx == 0:
-        acc.loss_diff = abs(float(l_cand.item()) - float(l_ref.item()))
+        acc.loss_diff = step_ldiff
         acc.grad_diff = gdiff
         acc.grad_rel_l2 = grel
-        acc.clipped_grad_diff = _compare_grads(pair.ref_model, pair.cand_model)[0]
+        acc.clipped_grad_diff = clipped_gdiff
 
     sg_p, sg_m, sg_nf = _run_same_grad_opt_check(pair)
     acc.same_grad_param_diff = max(acc.same_grad_param_diff, sg_p)
     acc.same_grad_moment_diff = max(acc.same_grad_moment_diff, sg_m)
     acc.nonfinite += sg_nf
 
-    _step_and_record_post_opt(pair, oracle, acc)
+    post = _step_and_record_post_opt(pair, oracle, acc)
+    prob_d = (
+        0.0
+        if acc.eval_ids is None
+        else _post_step_prob_diff(pair.ref_model, pair.cand_model, acc.eval_ids)
+    )
+    acc.post_step_prob_diff = max(acc.post_step_prob_diff, prob_d)
+    acc.traces.append(
+        StepParityTrace(
+            acc.step_idx, step_ldiff, gdiff, clipped_gdiff, grel, sg_p, post[1], post[0], post[2], prob_d
+        )
+    )
     acc.step_idx += 1
 
 
@@ -706,14 +770,9 @@ def verify_training_parity(
         or_p, or_opt = _clone_adamw_shadow(pair.ref_opt, pair.ref_opt, fused=False)
         oc_p, oc_opt = _clone_adamw_shadow(pair.ref_opt, pair.ref_opt, fused=False)
         oracle = (or_p, or_opt, oc_p, oc_opt)
-    acc = _ParityAccum()
+    acc = _ParityAccum(eval_ids=eval_ids)
     for mbs in step_batches:
         _run_one_parity_step(pair, mbs, trainables, oracle, acc)
-        if eval_ids is not None:
-            acc.post_step_prob_diff = max(
-                acc.post_step_prob_diff,
-                _post_step_prob_diff(pair.ref_model, pair.cand_model, eval_ids),
-            )
 
     none_tuple = tuple(sorted(acc.mismatches))
     failures = _collect_parity_failures(acc, none_tuple, thr, tf32_disabled=tf32_disabled)
@@ -734,4 +793,5 @@ def verify_training_parity(
         max_unexplained_param_diff=acc.unexplained_param_diff,
         max_post_step_prob_diff=acc.post_step_prob_diff,
         worst_param=acc.worst_param,
+        per_step_traces=tuple(acc.traces),
     )

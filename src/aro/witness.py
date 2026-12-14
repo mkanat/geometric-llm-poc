@@ -68,6 +68,8 @@ class GeometricWitnessConfig:
     recency_tiebreak: float = 0.04
     recency_scale: float = 128.0
     memory_mode: WitnessMemoryMode = "unordered"
+    anchor_only_window: bool = False
+    non_anchor_window: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,10 +117,14 @@ class WitnessSourceCache:
     vocab_centroid: Tensor | None = None
 
 
-def _alg_simplex_weights(raw: Tensor) -> Tensor:
+def _alg_simplex_weights(raw: Tensor, *, active_slots: int | None = None) -> Tensor:
     """Map arbitrary reals `(H, K)` onto sharp positive weights summing to 1 (zero `exp`)."""
     pos = alg_positive(raw)
     sharp = torch.square(torch.square(pos))
+    if active_slots is not None and active_slots < sharp.shape[-1]:
+        mask = torch.zeros_like(sharp)
+        mask[:, :active_slots] = 1.0
+        sharp *= mask
     return sharp / sharp.sum(dim=-1, keepdim=True)
 
 
@@ -294,6 +300,30 @@ class GeometricWitnessLayer(nn.Module):
             cls.scan_delta_memory_states(k_inv, -disp, beta),
         )
 
+    def _non_anchor_slots(self) -> int | None:
+        if not self.cfg.anchor_only_window or self.cfg.local_window <= self.cfg.non_anchor_window:
+            return None
+        return self.cfg.non_anchor_window + 1
+
+    def bank_weights(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return `(anc_w, rel_w, q_ent_w, q_rel_w)` with optional pre-normalization anchor-only mask."""
+        na_slots = self._non_anchor_slots()
+        return (
+            _alg_simplex_weights(self.anc_raw),
+            _alg_simplex_weights(self.rel_raw, active_slots=na_slots),
+            _alg_simplex_weights(self.q_ent_raw, active_slots=na_slots),
+            _alg_simplex_weights(self.q_rel_raw, active_slots=na_slots),
+        )
+
+    def _prepare_bank_points(self, witness_source: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        source_bank = _causal_shifted_stack(witness_source, self.cfg.local_window)
+        anc_w, rel_w, _, q_rel_w = self.bank_weights()
+        a_pts = _barycenter_from_bank(source_bank, anc_w, min_offset=1)
+        b_pts = witness_source.unsqueeze(1).expand_as(a_pts)
+        c_pts = _barycenter_from_bank(source_bank, rel_w, min_offset=0)
+        r_pts = _barycenter_from_bank(source_bank, q_rel_w, min_offset=0)
+        return source_bank, a_pts, b_pts, c_pts, r_pts
+
     def prepare_source_cache(
         self,
         witness_source: Tensor,
@@ -302,11 +332,7 @@ class GeometricWitnessLayer(nn.Module):
         vocab_scale: Tensor,
     ) -> WitnessSourceCache:
         """Precompute witness-source gathers, projections, and relation distances once per forward pass."""
-        source_bank = _causal_shifted_stack(witness_source, self.cfg.local_window)
-        a_pts = _barycenter_from_bank(source_bank, _alg_simplex_weights(self.anc_raw), min_offset=1)
-        b_pts = witness_source.unsqueeze(1).expand_as(a_pts)
-        c_pts = _barycenter_from_bank(source_bank, _alg_simplex_weights(self.rel_raw), min_offset=0)
-        r_pts = _barycenter_from_bank(source_bank, _alg_simplex_weights(self.q_rel_raw), min_offset=0)
+        source_bank, a_pts, b_pts, c_pts, r_pts = self._prepare_bank_points(witness_source)
         work_dtype = work_float_dtype(witness_source.dtype)
         mu_e = vocab_centroid.to(c_pts.dtype).view(1, 1, 1, c_pts.shape[3], c_pts.shape[4])
         c_rel = _project_heads(self.w_rel_key, c_pts - mu_e)
@@ -361,7 +387,9 @@ class GeometricWitnessLayer(nn.Module):
             if x is cache.source
             else _causal_shifted_stack(x, self.cfg.local_window)
         )
-        return _barycenter_from_bank(bank, _alg_simplex_weights(self.q_ent_raw), min_offset=0)
+        return _barycenter_from_bank(
+            bank, _alg_simplex_weights(self.q_ent_raw, active_slots=self._non_anchor_slots()), min_offset=0
+        )
 
     def _compute_match_distances(
         self,

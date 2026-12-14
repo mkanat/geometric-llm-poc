@@ -101,12 +101,15 @@ class AROLMConfig:
     recursive_adaptive_halt: bool = False
     recursive_use_relation_match: bool = True
     recursive_ctx_norm: bool = False
+    recursive_ctx_center: bool | None = None
+    recursive_ctx_rms: bool | None = None
     emergent_frame_dim: int | None = None
     emergent_frame_method: Literal["mgs", "qr"] = "mgs"
     scalar_ffn_hidden_dims: tuple[int, ...] | None = None
     use_gram_ffn: bool = False
     gram_hidden_dim: int = 128
     witness_memory_mode: WitnessMemoryMode = "unordered"
+    witness_anchor_only_window: bool = False
 
     @property
     def resolved_frame_dim(self) -> int:
@@ -197,6 +200,12 @@ class AROLMConfig:
             recursive_adaptive_halt=bool(raw.get("recursive_adaptive_halt")),
             recursive_use_relation_match=bool(raw.get("recursive_use_relation_match", True)),
             recursive_ctx_norm=bool(raw.get("recursive_ctx_norm")),
+            recursive_ctx_center=(
+                None if raw.get("recursive_ctx_center") is None else bool(raw.get("recursive_ctx_center"))
+            ),
+            recursive_ctx_rms=(
+                None if raw.get("recursive_ctx_rms") is None else bool(raw.get("recursive_ctx_rms"))
+            ),
             emergent_frame_dim=None if frame_dim_raw is None else int(str(frame_dim_raw)),
             emergent_frame_method="qr" if frame_method_raw == "qr" else "mgs",
             scalar_ffn_hidden_dims=cls._parse_optional_int_tuple(raw.get("scalar_ffn_hidden_dims")),
@@ -205,6 +214,7 @@ class AROLMConfig:
             witness_memory_mode=cls._parse_witness_mode(
                 raw.get("witness_memory_mode", "unordered")
             ),
+            witness_anchor_only_window=bool(raw.get("witness_anchor_only_window")),
         )
 
 
@@ -437,6 +447,7 @@ class AROLanguageModel(nn.Module):
                     match_channels=cfg.witness_match_channels,
                     local_window=cfg.witness_window,
                     memory_mode=cfg.witness_memory_mode,
+                    anchor_only_window=cfg.witness_anchor_only_window,
                 )
             )
             self.witness_blend_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
@@ -468,6 +479,8 @@ class AROLanguageModel(nn.Module):
                     use_adaptive_halt=cfg.recursive_adaptive_halt,
                     use_relation_match=cfg.recursive_use_relation_match,
                     use_ctx_norm=cfg.recursive_ctx_norm,
+                    use_ctx_center=cfg.recursive_ctx_center,
+                    use_ctx_rms=cfg.recursive_ctx_rms,
                 ),
             )
             init_blend = 3.0 if cfg.recursive_evidence_gate else 0.35

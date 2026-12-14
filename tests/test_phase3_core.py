@@ -1,0 +1,428 @@
+"""Tests for Phase 3 corpus/tokenizer hygiene, exact-byte eval, copy controls, and model hooks."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pytest
+import torch
+from tokenizers import Tokenizer, models, pre_tokenizers, trainers
+
+from aro.data.phase3_corpus import (
+    ExactEvalDocument,
+    Phase3RawDoc,
+    audit_split_leakage,
+    byte_level_unicode_to_byte,
+    classify_prose_span,
+    cluster_near_duplicates,
+    collect_exact_utf8_byte_prefix,
+    decode_token_ids_to_bytes,
+    deterministic_cluster_sort_key,
+    load_exact_eval_panel,
+    load_phase3_tokenizer,
+    normalized_content_sha256,
+    pack_exact_eval_panel,
+    save_exact_eval_panel,
+    token_id_byte_table,
+    token_utf8_byte_lengths,
+    train_phase3_byte_bpe,
+    verify_byte_roundtrip_cases,
+    word_5shingles,
+)
+from aro.inference import StaticInferenceSession
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.nn_utils import seed_all
+from aro.qualify import cross_eval_prob_matrix
+from aro.recursive_mediator import RecursiveRunOptions
+from aro.train.phase3_eval import (
+    CacheScoreInputs,
+    ExactDocScore,
+    ExactPanelEvalConfig,
+    RollingScoreOptions,
+    answer_blind_successor_edit,
+    classify_long_target_strata,
+    empirical_distant_cache_probs,
+    evaluate_exact_doc_panel,
+    evaluate_exact_doc_panel_serial,
+    fit_ngram_cache_weights,
+    paired_doc_ratio_bootstrap,
+    score_exact_rolling_windows,
+    score_ngram_cache_nll,
+    slice_exact_panel_targets,
+    target_conditioned_bigram_removal,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_phase3_tokenizer_byte_exact_and_prefix_truncation(tmp_path: Path) -> None:
+    """Verify exact UTF-8 byte prefixing, literal EOD handling, and partial multibyte counts."""
+    with pytest.raises(ValueError, match="positive"):
+        _ = collect_exact_utf8_byte_prefix(["a"], 0)
+    sel, used = collect_exact_utf8_byte_prefix(["", "ab\U0001f680", "more"], 4)
+    assert sel == ["ab"]
+    assert used == 2
+    assert collect_exact_utf8_byte_prefix(["abcd", "efgh"], 4) == (["abcd"], 4)
+    assert collect_exact_utf8_byte_prefix(["\U0001f680"], 2) == ([], 0)
+
+    with pytest.raises(ValueError, match="zero bytes"):
+        _ = train_phase3_byte_bpe(["", ""], tmp_path / "empty.json", vocab_size=300)
+
+    docs = [
+        "  Leading spaces and trailing newline.\n",
+        "Photosynthesis converts sunlight and water into glucose and oxygen.",
+        "Caf\u00e9 na\u00efve \u03b1+\u03b2 \U0001f680 literal <|endoftext|> marker inside text.",
+    ] * 10
+    tok_path = tmp_path / "p3_bpe.json"
+    rep, byte_lens = train_phase3_byte_bpe(
+        docs, tok_path, vocab_size=320, max_utf8_bytes=4096, extra_roundtrip_texts=["  <|endoftext|>  "]
+    )
+    assert rep.missing_byte_symbols == 0
+    assert rep.roundtrip_failures == ()
+    assert rep.partial_multibyte_verified is True
+    assert rep.eod_token_id == 0
+    assert byte_lens[0] == 0
+    assert len(byte_level_unicode_to_byte()) == 256
+
+    tok = load_phase3_tokenizer(tok_path)
+    btab = token_id_byte_table(tok)
+    assert token_utf8_byte_lengths(tok) == byte_lens
+    sample = "  literal <|endoftext|> \U0001f680  "
+    ids = tok.encode(sample, add_special_tokens=False).ids
+    assert 0 not in ids
+    assert decode_token_ids_to_bytes(ids, btab) == sample.encode("utf-8")
+    assert sum(byte_lens[i] for i in ids) == len(sample.encode("utf-8"))
+    assert len(verify_byte_roundtrip_cases(tok, ["abc"], eod_id=0, byte_table=btab, byte_lengths=[0] * len(byte_lens))) == 1
+    no_eod = Tokenizer(models.BPE())
+    no_eod.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    no_eod.train_from_iterator(
+        ["hello"],
+        trainer=trainers.BpeTrainer(vocab_size=260, initial_alphabet=pre_tokenizers.ByteLevel.alphabet()),
+    )
+    assert len(token_id_byte_table(no_eod)) == no_eod.get_vocab_size()
+
+
+def test_phase3_dedup_leakage_and_prose_screen() -> None:
+    """Test exact + MinHash LSH Jaccard clustering, split leakage audit, and prose screening."""
+    assert word_5shingles("too short") == frozenset()
+    with pytest.raises(ValueError, match="divisible"):
+        _ = cluster_near_duplicates([], num_perm=10, num_bands=3)
+
+    base = "The quick brown fox jumps over the lazy dog near the quiet river bank every morning."
+    near = "The quick brown fox jumps over the lazy dog near the quiet river bank every evening."
+    other = "Quantum mechanics describes wave functions and operators in complex Hilbert spaces."
+    raw_docs = [
+        Phase3RawDoc("d0", "s0", "https://a.example/0", base, normalized_content_sha256(base)),
+        Phase3RawDoc("d1", "s0", "", "diff same src", normalized_content_sha256("diff same src")),
+        Phase3RawDoc("d2", "s2", "https://a.example/0", "diff same url", normalized_content_sha256("diff same url")),
+        Phase3RawDoc("d3", "s3", "https://a.example/3", "  " + base.upper(), normalized_content_sha256(base)),
+        Phase3RawDoc("d4", "s4", "https://a.example/4", near, normalized_content_sha256(near)),
+        Phase3RawDoc("d5", "s5", "https://a.example/5", other, normalized_content_sha256(other)),
+        Phase3RawDoc("d6", "", "", "tiny", normalized_content_sha256("tiny")),
+    ]
+    crep = cluster_near_duplicates(raw_docs, jaccard_threshold=0.75, num_perm=64, num_bands=16)
+    assert crep.exact_merges == 3
+    assert crep.verified_jaccard_merges == 1
+    assert len(set(crep.cluster_ids[:5])) == 1
+    assert crep.cluster_ids[5] != crep.cluster_ids[0]
+    assert len(deterministic_cluster_sort_key("c0")) == 64
+
+    clean = audit_split_leakage({"train": [raw_docs[0]], "dev": [raw_docs[5]]}, historical_hashes={"deadbeef"})
+    assert clean.passed is True
+    dirty = audit_split_leakage(
+        {"train": [raw_docs[0]], "dev": [raw_docs[3]]},
+        historical_sources={"s0"},
+        historical_urls={"https://a.example/0"},
+        historical_hashes={raw_docs[0].normalized_sha256},
+    )
+    assert dirty.passed is False
+    assert dirty.cross_split_hash_overlaps == 1
+    assert dirty.historical_source_overlaps == 1
+
+    assert classify_prose_span("").is_clean_prose is False
+    assert classify_prose_span("   \n\n  ").is_clean_prose is False
+    assert classify_prose_span("CHAPTER ONE\nIII\nSection ...... 12\n").is_clean_prose is False
+    prose = (
+        "In the nineteenth century, botanists observed that leaves absorb light and produce sugars. "
+        "Careful experiments later mapped every step of the metabolic pathway in chloroplasts."
+    )
+    assert classify_prose_span(prose).is_clean_prose is True
+
+
+def test_phase3_pack_save_load_eval_panel(tmp_path: Path) -> None:
+    """Test exact evaluation panel packing, serialization, and boundary-ID rejection."""
+    t0 = "The quick brown fox jumps over the lazy dog near the quiet river."
+    t1 = "Quantum mechanics describes wave functions in complex Hilbert spaces."
+    tok_path = tmp_path / "tok.json"
+    rep, blens = train_phase3_byte_bpe([t0, t1] * 10, tok_path, vocab_size=300, max_utf8_bytes=4096)
+    tok = load_phase3_tokenizer(tok_path)
+    docs = [
+        Phase3RawDoc("empty", "", "", "", ""),
+        Phase3RawDoc("d0", "s0", "", t0, normalized_content_sha256(t0)),
+        Phase3RawDoc("d1", "s1", "", t1, normalized_content_sha256(t1)),
+    ]
+    with pytest.raises(ValueError, match="positive"):
+        _ = pack_exact_eval_panel(docs, tok, blens, target_text_tokens=0, eod_id=0)
+    full_panel, nt_all, _ = pack_exact_eval_panel(docs, tok, blens, target_text_tokens=500, eod_id=rep.eod_token_id)
+    assert len(full_panel) == 2
+    assert nt_all < 500
+    panel, nt, nb = pack_exact_eval_panel(docs, tok, blens, target_text_tokens=20, eod_id=rep.eod_token_id)
+    assert nt == 20
+    assert nb == sum(d.num_utf8_bytes for d in panel)
+    p_path = tmp_path / "panel.json"
+    _ = save_exact_eval_panel(p_path, panel, eod_id=0, tokenizer_sha256=rep.tokenizer_sha256)
+    loaded = load_exact_eval_panel(p_path)
+    assert loaded[1] == 0
+    assert loaded[2] == rep.tokenizer_sha256
+    assert loaded[0] == panel
+
+    tok.encode_special_tokens = False
+    with pytest.raises(ValueError, match="boundary eod_id"):
+        _ = pack_exact_eval_panel(
+            [Phase3RawDoc("bad", "sb", "", "a <|endoftext|> b", "h")], tok, blens, target_text_tokens=10, eod_id=0
+        )
+
+
+def test_exact_doc_panel_eval_matches_serial_and_bootstrap() -> None:
+    """Verify batched exact-byte eval matches serial reference on ARO and GPT + ratio bootstrap."""
+    seed_all(0)
+    dev = torch.device("cpu")
+    aro = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32, max_seq_len=64, num_channels=4, spatial_dim=4, n_layers=2, n_heads=2,
+            scalar_dim=8, time_ruler_mode="linear", attn_kernel="algebraic", gate_mode="algebraic",
+            readout_mode="alg_gap", use_witness=True, witness_heads=1, witness_match_channels=2,
+        )
+    )
+    gpt = StandardGPTBaseline(GPTConfig(vocab_size=32, max_seq_len=64, d_model=16, n_heads=2, n_layers=2))
+    blens = [0] + [2] * 31
+    docs = [
+        ExactEvalDocument("d0", "s0", "h0", tuple(range(1, 14)), 13, 26),
+        ExactEvalDocument("d1", "s1", "h1", tuple(range(2, 9)), 7, 14),
+    ]
+    top_mask = torch.zeros(32, dtype=torch.bool)
+    top_mask[:8] = True
+    cfg = ExactPanelEvalConfig(eod_id=0, seq_len=8, batch_windows=2, top256_mask=top_mask)
+
+    for model in (aro, gpt):
+        fast = evaluate_exact_doc_panel(model, docs, cfg, device=dev)
+        serial = evaluate_exact_doc_panel_serial(model, docs, eod_id=0, device=dev, seq_len=8)
+        assert fast.num_text_targets == 20
+        assert fast.num_utf8_bytes == 40
+        assert abs(fast.nll - serial.nll) < 1e-6
+        assert abs(fast.bpb - serial.bpb) < 1e-6
+        assert abs(fast.ppl - math.exp(fast.nll)) < 1e-6
+        assert math.isclose(fast.top1_acc, serial.top1_acc, abs_tol=1e-12)
+
+    sliced = slice_exact_panel_targets(docs, blens, max_targets=15)
+    assert sum(d.num_text_targets for d in sliced) == 15
+    assert sliced[1].num_utf8_bytes == 4
+    assert len(slice_exact_panel_targets(docs, blens, max_targets=13)) == 1
+    with pytest.raises(ValueError, match="positive"):
+        _ = slice_exact_panel_targets(docs, blens, max_targets=0)
+    with pytest.raises(ValueError, match="positive"):
+        _ = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=0), device=dev)
+    with pytest.raises(ValueError, match="document boundary"):
+        _ = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, max_targets=5), device=dev)
+    assert evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, max_targets=13), device=dev).num_text_targets == 13
+    assert evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, max_targets=20), device=dev).num_text_targets == 20
+    assert math.isclose(
+        evaluate_exact_doc_panel(
+            aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8, top256_mask=torch.ones(32, dtype=torch.bool)), device=dev
+        ).rare_nll,
+        0.0,
+        abs_tol=1e-12,
+    )
+    assert math.isclose(
+        evaluate_exact_doc_panel(
+            aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8, top256_mask=torch.zeros(32, dtype=torch.bool)), device=dev
+        ).freq_nll,
+        0.0,
+        abs_tol=1e-12,
+    )
+    with pytest.raises(ValueError, match="at least one"):
+        _ = evaluate_exact_doc_panel(aro, [], ExactPanelEvalConfig(eod_id=0), device=dev)
+
+    fa = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=dev)
+    fb = evaluate_exact_doc_panel(gpt, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=dev)
+    boot = paired_doc_ratio_bootstrap(fa.docs, fb.docs, num_resamples=100, seed=42)
+    assert abs(boot["diff_nll"] - (fa.nll - fb.nll)) < 1e-12
+    assert boot["diff_bpb_ci95_lo"] <= boot["diff_bpb"] <= boot["diff_bpb_ci95_hi"]
+    with pytest.raises(ValueError, match="identically aligned"):
+        _ = paired_doc_ratio_bootstrap([], fb.docs)
+    with pytest.raises(ValueError, match="Mismatched"):
+        _ = paired_doc_ratio_bootstrap([ExactDocScore("x", 1, 2, 1.0)], [ExactDocScore("y", 1, 2, 1.0)])
+
+
+def test_step2_strata_and_causal_edits() -> None:
+    """Test Step 2 strata classification, answer-blind swaps, and target bigram removal."""
+    span = [1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 10, 11, 12, 13, 14, 15, 2, 3, 9, 3, 10, 2, 99]
+    strata = classify_long_target_strata(span, base_len=6, long_len=20, n_targets=4)
+    assert strata[0].category == "neither_bigram"
+    assert strata[1].category == "distant_bigram_only"
+    assert strata[3].in_distant_unigram is False
+    span2 = [1, 5, 6, 2, 3, 4, 5, 6, 7, 8, 9, 10, 5, 6, 7, 11, 12, 5, 6, 5, 6, 12]
+    assert classify_long_target_strata(span2, base_len=6, long_len=20, n_targets=2)[0].category == "both_bigram"
+    span3 = [1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 5, 6, 18, 19, 5, 6]
+    assert classify_long_target_strata(span3, base_len=6, long_len=20, n_targets=1)[0].category == "recent_bigram_only"
+    with pytest.raises(ValueError, match="Span length"):
+        _ = classify_long_target_strata([1, 2, 3], base_len=2, long_len=4, n_targets=2)
+
+    d_pref = [10, 2, 3, 11, 12, 13, 14, 2, 3, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+    ab = answer_blind_successor_edit(d_pref, prev_tok=2, seed=42, max_swaps=8)
+    assert ab.num_swaps >= 1
+    assert sorted(ab.edited_d) == sorted(d_pref)
+    assert sorted(ab.sham_d) == sorted(d_pref)
+    assert ab.edited_d[0] == d_pref[0]
+    assert ab.edited_d[-1] == d_pref[-1]
+    assert answer_blind_successor_edit(d_pref, prev_tok=2, seed=42, max_swaps=1).num_swaps == 1
+    assert answer_blind_successor_edit([1, 2, 3], prev_tok=1, seed=0).feasible is False
+    # Exercise tight sham pools, adjacent skips, no-partner skip, and freq>=5 bucket
+    ab_tight = answer_blind_successor_edit([1, 2, 3, 2, 3, 4, 4, 4, 4, 4, 5], prev_tok=2, seed=1, max_swaps=4)
+    assert ab_tight.original_matches == 2
+    ab_nopart = answer_blind_successor_edit([1, 2, 3, 2, 3, 2, 3, 2], prev_tok=2, seed=1, max_swaps=4)
+    assert ab_nopart.num_swaps == 0
+    ab_one_sham = answer_blind_successor_edit([1, 2, 3, 9, 2, 4, 2, 5, 8], prev_tok=2, seed=2, max_swaps=4)
+    assert ab_one_sham.feasible is False
+    # 2 edits consume both non-succ slots in sham swap 1 -> sham swap 2 hits ca is None cleanly
+    ab_two_exhaust = answer_blind_successor_edit(
+        [1, 2, 3, 9, 2, 4, 2, 7, 8, 2, 5, 1], prev_tok=2, seed=3, max_swaps=4
+    )
+    assert ab_two_exhaust.original_matches >= 2
+
+    tc = target_conditioned_bigram_removal(d_pref, prev_tok=2, target_tok=3, seed=42)
+    assert tc.feasible is True
+    assert tc.original_matches == 2
+    assert tc.edited_matches == 0
+    assert tc.sham_matches == 2
+    assert sorted(tc.edited_d) == sorted(d_pref)
+    assert sorted(tc.sham_d) == sorted(d_pref)
+    tc_zero = target_conditioned_bigram_removal(d_pref, prev_tok=99, target_tok=3, seed=42)
+    assert tc_zero.feasible is True
+    assert tc_zero.num_swaps == 0
+    assert target_conditioned_bigram_removal([2, 3, 4], prev_tok=2, target_tok=3, seed=42).feasible is False
+    assert target_conditioned_bigram_removal([2, 3, 2, 3, 2, 3], prev_tok=2, target_tok=3, seed=42, max_attempts=4).feasible is False
+    # Breakable edit with empty safe_pool for sham -> hits sham exhaustion branch cleanly
+    assert target_conditioned_bigram_removal([2, 3, 2, 4, 2], prev_tok=2, target_tok=3, seed=1).feasible is False
+
+
+def test_step2_rolling_scoring_and_cache_fit() -> None:
+    """Test rolling scoring and empirical distant-prefix n-gram cache fitting."""
+    seed_all(1)
+    dev = torch.device("cpu")
+    aro = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32, max_seq_len=32, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2,
+            scalar_dim=0, time_ruler_mode="linear", attn_kernel="algebraic", gate_mode="algebraic",
+            readout_mode="alg_gap", use_witness=False,
+        )
+    )
+    nlls, probs = score_exact_rolling_windows(
+        aro, [[1, 2, 3, 4], [2, 3, 4, 5]], [5, 6], device=dev,
+        options=RollingScoreOptions(batch_size=1, return_probs=True),
+    )
+    assert nlls.shape == (2,)
+    assert probs is not None
+    assert probs.shape == (2, 32)
+    nlls2, probs2 = score_exact_rolling_windows(aro, [[1, 2, 3, 4]], [5], device=dev)
+    assert nlls2.shape == (1,)
+    assert probs2 is None
+    gpt = StandardGPTBaseline(GPTConfig(vocab_size=32, max_seq_len=32, d_model=16, n_heads=2, n_layers=1))
+    nlls_g, _ = score_exact_rolling_windows(gpt, [[1, 2, 3, 4]], [5], device=dev)
+    assert nlls_g.shape == (1,)
+    with pytest.raises(ValueError, match="non-empty"):
+        _ = score_exact_rolling_windows(aro, [], [], device=dev)
+
+    pu, pb, ho = empirical_distant_cache_probs([10, 2, 3, 11, 2, 7, 12], prev_tok=2, target_tok=3)
+    assert ho is True
+    assert abs(pb - 0.5) < 1e-12
+    assert pu > 0.0
+    assert empirical_distant_cache_probs([], 2, 3) == (0.0, 0.0, False)
+    assert empirical_distant_cache_probs([1, 4, 5], 2, 3)[2] is False
+
+    c_in = CacheScoreInputs(
+        roll_target_probs=np.array([0.05, 0.10, 0.20]),
+        d_uni_probs=np.array([0.10, 0.10, 0.00]),
+        d_bi_probs=np.array([0.90, 0.00, 0.00]),
+        has_outgoing=np.array([True, False, False]),
+    )
+    full_fit = fit_ngram_cache_weights(c_in, unigram_only=False)
+    uni_fit = fit_ngram_cache_weights(c_in, unigram_only=True)
+    assert full_fit[1] > 0.0
+    assert math.isclose(uni_fit[1], 0.0, abs_tol=1e-12)
+    assert uni_fit[0] >= 0.0
+    assert full_fit[0] >= 0.0
+    assert score_ngram_cache_nll(c_in, weight_uni=full_fit[0], weight_bi=full_fit[1]).shape == (3,)
+
+
+def test_anchor_only_witness_and_cross_eval_matrix() -> None:
+    """Test anchor-only witness mask agreement (eager vs static session) and cross-eval matrix."""
+    seed_all(2)
+    cfg = AROLMConfig.from_dict(
+        {
+            "vocab_size": 24, "max_seq_len": 32, "num_channels": 8, "spatial_dim": 4, "n_layers": 1,
+            "n_heads": 2, "scalar_dim": 0, "use_witness": True, "witness_heads": 2,
+            "witness_match_channels": 4, "witness_window": 8, "witness_anchor_only_window": True,
+        },
+        strict=True,
+    )
+    model = AROLanguageModel(cfg)
+    assert model.witness_layer is not None
+    anc_w, rel_w, q_ent_w, q_rel_w = model.witness_layer.bank_weights()
+    assert anc_w.shape == (2, 8)
+    assert float(anc_w[:, 4:].sum().item()) > 0.0
+    assert float(rel_w[:, 5:].abs().max().item()) < 1e-12
+    assert float(q_ent_w[:, 5:].abs().max().item()) < 1e-12
+    assert float(q_rel_w[:, 5:].abs().max().item()) < 1e-12
+
+    ids = torch.randint(0, 24, (2, 12))
+    _ = model.eval()
+    sess = StaticInferenceSession(model)
+    with torch.no_grad():
+        p_eager = model.forward_pure_probs(ids)
+        p_static = torch.exp(sess.forward_tail_log_probs(ids, n_tail=12))
+        assert float((p_eager - p_static).abs().max().item()) < 1e-5
+
+    mat = cross_eval_prob_matrix(
+        model.forward_pure_probs,
+        model.forward_pure_probs,
+        lambda x: torch.exp(sess.forward_tail_log_probs(x, n_tail=12)),
+        lambda x: torch.exp(sess.forward_tail_log_probs(x, n_tail=12)),
+        ids,
+    )
+    assert mat.eager_weight_drift < 1e-12
+    assert mat.ref_w_kernel_diff < 1e-5
+
+
+def test_recursive_2x2_ctx_center_and_rms_flags() -> None:
+    """Verify 2x2 recursive_ctx_center x recursive_ctx_rms legacy parity and distinct off-diagonals."""
+    base_d: dict[str, object] = {
+        "vocab_size": 24, "max_seq_len": 16, "num_channels": 8, "spatial_dim": 4, "n_layers": 1,
+        "n_heads": 2, "scalar_dim": 0, "use_witness": False, "use_recursive_mediator": True,
+        "recursive_channels": 4, "recursive_rounds": 1, "recursive_hops": 1,
+        "recursive_struct_heads": 2, "recursive_use_contextual_struct": True,
+    }
+    x_seq = torch.randint(0, 24, (1, 8))
+    opt = RecursiveRunOptions(n_rounds=1, n_hops=1)
+
+    def _run(extra: dict[str, object]) -> torch.Tensor:
+        seed_all(7)
+        m = AROLanguageModel(AROLMConfig.from_dict({**base_d, **extra}, strict=True))
+        with torch.no_grad():
+            tr, _, _, _, _, _ = m.trace_recursive_branch(x_seq, recursive_options=opt)
+            return tr.pred_pts
+
+    out_lo = _run({"recursive_ctx_norm": False})
+    out_oo = _run({"recursive_ctx_center": False, "recursive_ctx_rms": False})
+    out_ln = _run({"recursive_ctx_norm": True})
+    out_nn = _run({"recursive_ctx_center": True, "recursive_ctx_rms": True})
+    out_co = _run({"recursive_ctx_center": True, "recursive_ctx_rms": False})
+    out_ro = _run({"recursive_ctx_center": False, "recursive_ctx_rms": True})
+    assert torch.equal(out_lo, out_oo)
+    assert torch.equal(out_ln, out_nn)
+    assert float((out_co - out_oo).abs().max().item()) > 1e-6
+    assert float((out_ro - out_oo).abs().max().item()) > 1e-6

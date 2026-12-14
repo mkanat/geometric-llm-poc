@@ -13,15 +13,19 @@ Implements the pre-registered Step 3B controls in `src/aro/PHASE3.md`:
     1-hop `outdeg_R(dest_R(s))` on `{d=2, d=3}` at exact 50.0%.
   - `P1_eq / P2_eq / P3_eq`: exact 48:49:50 BPE lengths in 1:2:1 proportions, equalized jointly
     with query length (3 BPE tokens) and clause count (9 genuine exchangeable clauses), zero fillers.
-  - `SC_multi`: byte-identical 21-clause contexts (`108` BPE tokens across all 5 templates) built
-    from a 32-world hierarchical involution 3-cube over three genuinely non-isomorphic split
-    topologies (`topo_train_distinct_q`, `topo_dev_hub_q`, `topo_test_start_cycle_q`) with
-    strictly single-clause rendered counterfactuals (`diff_clauses == 1`). Each depth's edit is an
-    exact edge involution over `(b0, b1, b2) in {0, 1}^3`, yielding identical full unlabeled
-    `(R, Q)`-graph isomorphism distributions across counterfactual depths 1-3 (`33.33%` on all
-    incoming-degree, `R`-endpoint degree-pair, `Q`-subject frequency, and `dest(s_d)` probes),
-    `50.0%` terminal frequency and `Q`-bridge accuracy, `0` unique-`in==2` deep counterfactuals,
-    and `<= 68.75%` full `(R, Q)` WL-6 query-blind Bayes accuracy on 16+ world groups.
+  - `SC_multi`: byte-identical 25-clause contexts (`128` BPE tokens across all 5 templates) built
+    from a 64-world symmetric-counterweight hierarchical involution 3-cube over three genuinely
+    non-isomorphic split topologies (`topo_train_distinct_q`, `topo_dev_hub_q`,
+    `topo_test_start_cycle_q`) with strictly single-clause rendered counterfactuals
+    (`diff_clauses == 1`). Each depth's edit is an exact edge involution over `(b0, b1, b2) in
+    {0, 1}^3` between symmetric trees `T2` and `T3` with balanced `(+2L, +2p, +2q)` counterweight,
+    yielding identical full unlabeled `(R, Q)`-graph isomorphism distributions across
+    counterfactual depths 1-3 (`33.33%` on all incoming-degree, `R`-endpoint degree-pair,
+    `Q`-subject frequency, and `dest(s_d)` probes), `50.0%` terminal frequency, `Q`-bridge, and
+    1+2-hop `in==3` accuracy, `50.78%` weak-component-size accuracy, `0` unique-`in==2` deep
+    counterfactuals, `59.38% <= 65%` worst across all 16 degree and component-size baselines, and
+    `67.97%` full `(R, Q)` WL-6 query-blind Bayes accuracy on the 64-world cycle (`<= 75.00%` for
+    every `num_groups % 4 == 0`).
   - `P{d}_var`: crossed variable-unrelated-fact panel varying `extra_unrelated in {0,2,4}` on a
     6-clause base (`total_clauses in {6,8,10}`, exact BPE lengths `33, 43, 53` equal across all
     depths `d in {1,2,3}` so length varies equally by depth).
@@ -242,6 +246,8 @@ class SCMultiAudit:
     cf_deep_terminal_freq_acc: float
     cf_deep_in2_all_acc: float
     cf_deep_in2_r_acc: float
+    all_deep_in3_12hop_acc: float
+    all_deep_comp_size_acc: float
     cf_deep_wl_inf_bayes_acc: float
     all_deep_wl_inf_bayes_acc: float
     all_deep_worst_degree_acc: float
@@ -557,35 +563,35 @@ _SC_CUBE_EVEN4: tuple[tuple[int, int, int], ...] = (
 
 def _sc_multi_node_count(topo: DepthTopologyName) -> int:
     if topo == "topo_train_distinct_q":
-        return 24
+        return 28
     if topo == "topo_dev_hub_q":
-        return 22
-    return 21
+        return 26
+    return 25
 
 
-def _sc_cube_bits(idx: int, flip_depth: int) -> tuple[int, int, int, bool, bool]:
-    b0, b1, b2 = (_SC_CUBE_EVEN4 if ((idx // 16) % 2) else _SC_CUBE_ODD4)[idx % 4]
+def _sc_cube_bits(idx: int, flip_depth: int) -> tuple[int, int, int, bool, bool, bool]:
+    b0, b1, b2 = (_SC_CUBE_EVEN4 if ((idx // 8) % 2) else _SC_CUBE_ODD4)[idx % 4]
     if flip_depth == 1:
         b0 = 1 - b0
     elif flip_depth == 2:
         b1 = 1 - b1
     elif flip_depth == 3:
         b2 = 1 - b2
-    return b0, b1, b2, ((idx // 4) % 2) == 1, ((idx // 8) % 2) == 1
+    return b0, b1, b2, ((idx // 32) % 2) == 1, ((idx // 16) % 2) == 1, ((idx // 4) % 2) == 1
 
 
 def _sc_q_edges(topo: DepthTopologyName, nodes: Sequence[str]) -> tuple[DepthEdge, ...]:
     if topo == "topo_train_distinct_q":
-        targets = (nodes[21], nodes[22], nodes[23])
+        targets = (nodes[25], nodes[26], nodes[27])
     elif topo == "topo_dev_hub_q":
-        targets = (nodes[21], nodes[21], nodes[21])
+        targets = (nodes[25], nodes[25], nodes[25])
     else:
-        # Held-out test topology: R/Q 4-cycle L1 -Q-> z1 -R-> q1 -R-> p1 -R-> L1 preserving exact L2<->L3 symmetry.
-        targets = (nodes[18], nodes[18], nodes[18])
+        # Held-out test topology: R/Q 3-cycle L1 -Q-> z1 -R-> p1 -R-> L1 preserving exact L2<->L3 symmetry.
+        targets = (nodes[4], nodes[4], nodes[4])
     return (
         DepthEdge(nodes[0], targets[0], 0, is_chain=False),
-        DepthEdge(nodes[1], targets[1], 0, is_chain=False),
-        DepthEdge(nodes[2], targets[2], 0, is_chain=False),
+        DepthEdge(nodes[5], targets[1], 0, is_chain=False),
+        DepthEdge(nodes[6], targets[2], 0, is_chain=False),
     )
 
 
@@ -596,38 +602,46 @@ def _build_sc_multi_edges(
     *,
     flip_depth: int = 0,
 ) -> tuple[tuple[DepthEdge, ...], tuple[str, str, str], tuple[str, str, str], tuple[str, str, str]]:
-    """Build 21-clause split-topology involution 3-cube `SC_multi` graph."""
-    # Indices: 0..2=L1..L3, 3..5=p1..p3, 6..8=q1..q3, 9..11=u1..u3, 12..14=v1..v3,
-    # 15..17=w1..w3, 18..20=z1..z3, 21..23=Q leaves/hub (train: 21..23, dev: 21, test: z1=18)
-    b0, b1, b2, b0_to_l2, b1_from_v3 = _sc_cube_bits(idx, flip_depth)
-    alt1 = nodes[1] if b0_to_l2 else nodes[2]
+    """Build 25-clause symmetric-counterweight split-topology involution 3-cube `SC_multi` graph."""
+    # Indices: 0..4 = T1 (L1, p1, u1, q1, z1), 5..6 = L2,L3, 7..8 = p2,p3, 9..10 = q2,q3,
+    # 11..12 = u2,u3, 13..14 = v2,v3, 15..16 = w2,w3, 17..18 = z2,z3, 19..24 = counterweight a1..a6,
+    # 25..27 = Q leaves/hub (train: 25..27, dev: 25, test: z1=4).
+    b0, b1, b2, swap_s1, swap_s2, cw_to_t3 = _sc_cube_bits(idx, flip_depth)
+    cw_l = nodes[6] if cw_to_t3 else nodes[5]
+    cw_p = nodes[8] if cw_to_t3 else nodes[7]
+    cw_q = nodes[10] if cw_to_t3 else nodes[9]
     edges = (
-        DepthEdge(nodes[9], alt1 if b0 else nodes[0], 1, is_chain=True),
-        DepthEdge(nodes[10], nodes[1], 10, is_chain=True),
-        DepthEdge(nodes[11], nodes[2], 11, is_chain=True),
-        DepthEdge(nodes[3], nodes[0], 12, is_chain=True),
-        DepthEdge(nodes[4], nodes[1], 2, is_chain=True),
-        DepthEdge(nodes[5], nodes[2], 3, is_chain=True),
-        DepthEdge(nodes[12], nodes[3], 13, is_chain=True),
-        DepthEdge(nodes[13], nodes[5] if (b1 and not b1_from_v3) else nodes[4], 2, is_chain=True),
-        DepthEdge(nodes[14], nodes[4] if (b1 and b1_from_v3) else nodes[5], 2, is_chain=True),
-        DepthEdge(nodes[6], nodes[3], 14, is_chain=True),
-        DepthEdge(nodes[7], nodes[4], 3, is_chain=True),
-        DepthEdge(nodes[8], nodes[5], 3, is_chain=True),
-        DepthEdge(nodes[15], nodes[6], 15, is_chain=True),
-        DepthEdge(nodes[16], nodes[7], 16, is_chain=True),
-        DepthEdge(nodes[17], nodes[7] if b2 else nodes[8], 3, is_chain=True),
-        DepthEdge(nodes[18], nodes[6], 17, is_chain=True),
-        DepthEdge(nodes[19], nodes[7], 18, is_chain=True),
-        DepthEdge(nodes[20], nodes[8], 19, is_chain=True),
+        DepthEdge(nodes[1], nodes[0], 10, is_chain=True),
+        DepthEdge(nodes[2], nodes[0], 11, is_chain=True),
+        DepthEdge(nodes[3], nodes[1], 12, is_chain=True),
+        DepthEdge(nodes[4], nodes[1], 13, is_chain=True),
+        DepthEdge(nodes[7], nodes[5], 2, is_chain=True),
+        DepthEdge(nodes[8], nodes[6], 3, is_chain=True),
+        DepthEdge(nodes[9], nodes[7], 3, is_chain=True),
+        DepthEdge(nodes[10], nodes[8], 3, is_chain=True),
+        DepthEdge(nodes[17], nodes[9], 14, is_chain=True),
+        DepthEdge(nodes[18], nodes[10], 15, is_chain=True),
+        DepthEdge(nodes[11], nodes[6] if (b0 and not swap_s1) else nodes[5], 1, is_chain=True),
+        DepthEdge(nodes[12], nodes[5] if (b0 and swap_s1) else nodes[6], 1, is_chain=True),
+        DepthEdge(nodes[13], nodes[8] if (b1 and not swap_s2) else nodes[7], 2, is_chain=True),
+        DepthEdge(nodes[14], nodes[7] if (b1 and swap_s2) else nodes[8], 2, is_chain=True),
+        DepthEdge(nodes[15], nodes[9], 16, is_chain=True),
+        DepthEdge(nodes[16], nodes[9] if b2 else nodes[10], 3, is_chain=True),
+        DepthEdge(nodes[19], cw_l, 17, is_chain=True),
+        DepthEdge(nodes[20], cw_l, 18, is_chain=True),
+        DepthEdge(nodes[21], cw_p, 19, is_chain=True),
+        DepthEdge(nodes[22], cw_p, 20, is_chain=True),
+        DepthEdge(nodes[23], cw_q, 21, is_chain=True),
+        DepthEdge(nodes[24], cw_q, 22, is_chain=True),
         *_sc_q_edges(topo, nodes),
     )
     foils = (
-        nodes[0] if b0 else alt1,
-        (nodes[2] if b1 else nodes[1]) if b1_from_v3 else (nodes[1] if b1 else nodes[2]),
-        nodes[2] if b2 else nodes[1],
+        (nodes[6] if b0 else nodes[5]) if swap_s1 else (nodes[5] if b0 else nodes[6]),
+        (nodes[6] if b1 else nodes[5]) if swap_s2 else (nodes[5] if b1 else nodes[6]),
+        nodes[6] if b2 else nodes[5],
     )
-    return edges, (nodes[9], nodes[14] if b1_from_v3 else nodes[13], nodes[17]), (nodes[0], nodes[1], nodes[2]), foils
+    starts = (nodes[12] if swap_s1 else nodes[11], nodes[14] if swap_s2 else nodes[13], nodes[16])
+    return edges, starts, (nodes[0], nodes[5], nodes[6]), foils
 
 
 def _single_clause_cf_edges(
@@ -1189,7 +1203,7 @@ def _sc_feat_r_endpoint_pairs(ex: DepthExample) -> list[float]:
     r_verb = Counter(v for _s, v, _o in parsed).most_common(1)[0][0]
     rin = Counter(o for _s, v, o in parsed if v == r_verb)
     pairs = Counter((rin[s], rin[o]) for s, v, o in parsed if v == r_verb)
-    return [float(pairs[(a, b)]) for a in range(5) for b in range(1, 5)]
+    return [float(pairs[(a, b)]) for a in range(6) for b in range(1, 6)]
 
 
 def _sc_feat_q_subject_counts(ex: DepthExample) -> tuple[int, ...]:
@@ -1267,6 +1281,73 @@ def _sc_rule_q_bridge(parsed: list[tuple[str, str, str]], qv: str, leaf: str) ->
     return sum(1 for s, v, o in parsed if v == qv and s in mids and o == leaf)
 
 
+def _sc_r_weak_component(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> tuple[Counter[str], set[str]]:
+    r_edges = [(s, o) for s, v, o in parsed if v == qv]
+    rin = Counter(o for _s, o in r_edges)
+    adj: dict[str, list[str]] = {}
+    for s, o in r_edges:
+        adj.setdefault(s, []).append(o)
+        adj.setdefault(o, []).append(s)
+    comp: set[str] = {leaf}
+    queue = deque([leaf])
+    while queue:
+        cur = queue.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt not in comp:
+                comp.add(nxt)
+                queue.append(nxt)
+    return rin, comp
+
+
+def _sc_rule_in3_12hop(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin = Counter(o for _s, v, o in parsed if v == qv)
+    return sum(
+        int(rin[s] == 3) + sum(1 for z, v2, y2 in parsed if v2 == qv and y2 == s and rin[z] == 3)
+        for s, v, o in parsed
+        if v == qv and o == leaf
+    )
+
+
+def _sc_rule_comp_size(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    _rin, comp = _sc_r_weak_component(parsed, qv, leaf)
+    return len(comp)
+
+
+def _sc_rule_comp_minus_inc(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin, comp = _sc_r_weak_component(parsed, qv, leaf)
+    return len(comp) - rin[leaf]
+
+
+def _sc_rule_comp_h3_ex(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin, comp = _sc_r_weak_component(parsed, qv, leaf)
+    return sum(1 for n in comp if n != leaf and rin[n] == 3)
+
+
+def _sc_rule_comp_h3_inc(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin, comp = _sc_r_weak_component(parsed, qv, leaf)
+    return sum(1 for n in comp if rin[n] == 3)
+
+
+def _sc_rule_comp_h1(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin, comp = _sc_r_weak_component(parsed, qv, leaf)
+    return sum(1 for n in comp if n != leaf and rin[n] == 1)
+
+
+def _sc_rule_comp_h2(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin, comp = _sc_r_weak_component(parsed, qv, leaf)
+    return sum(1 for n in comp if n != leaf and rin[n] == 2)
+
+
+def _sc_rule_comp_h4(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin, comp = _sc_r_weak_component(parsed, qv, leaf)
+    return sum(1 for n in comp if n != leaf and rin[n] == 4)
+
+
+def _sc_rule_comp_h5(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin, comp = _sc_r_weak_component(parsed, qv, leaf)
+    return sum(1 for n in comp if n != leaf and rin[n] == 5)
+
+
 _SC_ALL_DEGREE_RULES: tuple[Callable[[list[tuple[str, str, str]], str, str], int], ...] = (
     _sc_rule_tf,
     _sc_rule_in2_all,
@@ -1275,13 +1356,22 @@ _SC_ALL_DEGREE_RULES: tuple[Callable[[list[tuple[str, str, str]], str, str], int
     _sc_rule_sum_in_r,
     _sc_rule_max_in_all,
     _sc_rule_q_bridge,
+    _sc_rule_in3_12hop,
+    _sc_rule_comp_size,
+    _sc_rule_comp_minus_inc,
+    _sc_rule_comp_h3_ex,
+    _sc_rule_comp_h3_inc,
+    _sc_rule_comp_h1,
+    _sc_rule_comp_h2,
+    _sc_rule_comp_h4,
+    _sc_rule_comp_h5,
 )
 
 
 def _score_sc_degree_suite(
     orig_deep: Sequence[DepthExample],
     cf_deep: Sequence[DepthExample],
-) -> tuple[float, float, float, float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, float, float, float, float, float]:
     all_deep = [*orig_deep, *cf_deep]
     all_worst = max(
         max(sc, 1.0 - sc)
@@ -1294,6 +1384,8 @@ def _score_sc_degree_suite(
         _score_sc_degree_rule(cf_deep, _sc_rule_in2_all),
         _score_sc_degree_rule(cf_deep, _sc_rule_in2_r),
         _score_sc_degree_rule(cf_deep, _sc_rule_q_bridge),
+        _score_sc_degree_rule(all_deep, _sc_rule_in3_12hop),
+        _score_sc_degree_rule(all_deep, _sc_rule_comp_size),
         _sc_wl_rq_bayes_acc(cf_deep),
         _sc_wl_rq_bayes_acc(all_deep),
         all_worst,
@@ -1361,9 +1453,11 @@ def audit_sc_multi_counterfactuals(
         and abs(deg[1] - 0.5) <= 1e-6
         and abs(deg[2] - 0.5) <= 1e-6
         and abs(deg[3] - 0.5) <= 1e-6
-        and deg[5] <= 0.75 + 1e-6
-        and deg[6] <= 0.75 + 1e-6
-        and deg[7] <= 0.65
+        and max(deg[5], 1.0 - deg[5]) <= 0.65
+        and max(deg[6], 1.0 - deg[6]) <= 0.65
+        and deg[7] <= 0.75 + 1e-6
+        and deg[8] <= 0.75 + 1e-6
+        and deg[9] <= 0.65
     )
     return SCMultiAudit(
         num_groups=len(groups),
@@ -1386,8 +1480,10 @@ def audit_sc_multi_counterfactuals(
         cf_deep_terminal_freq_acc=deg[1],
         cf_deep_in2_all_acc=deg[2],
         cf_deep_in2_r_acc=deg[3],
-        cf_deep_wl_inf_bayes_acc=deg[5],
-        all_deep_wl_inf_bayes_acc=deg[6],
-        all_deep_worst_degree_acc=deg[7],
+        all_deep_in3_12hop_acc=deg[5],
+        all_deep_comp_size_acc=deg[6],
+        cf_deep_wl_inf_bayes_acc=deg[7],
+        all_deep_wl_inf_bayes_acc=deg[8],
+        all_deep_worst_degree_acc=deg[9],
         passed_sc_multi_gate=passed,
     )

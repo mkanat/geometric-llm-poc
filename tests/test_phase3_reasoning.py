@@ -157,9 +157,9 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
 
     def _bad_cf(topo: p3d.DepthTopologyName, nodes: list[str], idx: int, d: int) -> tuple[tuple[DepthEdge, ...], str]:
         e_cf, _st, _sk, foils = build_fn(topo, nodes, idx, flip_depth=d)
-        # Mutate a second unrelated leaf edge so 2 clauses change while keeping the queried path valid.
+        # Mutate a second unrelated T1 edge so 2 clauses change while keeping the queried path valid.
         mut = list(e_cf)
-        mut[15] = DepthEdge(mut[15].head, nodes[7] if mut[15].tail == nodes[6] else nodes[6], 17, is_chain=True)
+        mut[3] = DepthEdge(mut[3].head, nodes[0], 13, is_chain=True)
         return tuple(mut), foils[d - 1]
 
     monkeypatch.setattr(p3d, "_single_clause_cf_edges", _bad_cf)
@@ -258,16 +258,16 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
 def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
     with pytest.raises(ValueError, match="non-empty"):
         audit_sc_multi_counterfactuals(())
-    tr_fixed = generate_sc_multi_suite("train", 32, tiny_tok, template_name="train_fixed", seed=7)
+    tr_fixed = generate_sc_multi_suite("train", 64, tiny_tok, template_name="train_fixed", seed=7)
     topo_invariants: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
     for split in ("train", "dev", "test"):
-        sc_groups = generate_sc_multi_suite(split, 32, tiny_tok, template_name="unseen_syn0", seed=7)
-        assert len(sc_groups) == 32
+        sc_groups = generate_sc_multi_suite(split, 64, tiny_tok, template_name="unseen_syn0", seed=7)
+        assert len(sc_groups) == 64
         sc_aud_self = audit_sc_multi_counterfactuals(sc_groups)
         sc_aud = audit_sc_multi_counterfactuals(sc_groups, train_groups=tr_fixed)
         for aud_item in (sc_aud_self, sc_aud):
             assert aud_item.passed_sc_multi_gate
-            assert aud_item.max_total_tokens == 108
+            assert aud_item.max_total_tokens == 128
             assert aud_item.cf_graph_distributions_equal
             assert aud_item.orig_dest_role_depth_probe_acc == pytest.approx(1.0 / 3.0)
             assert aud_item.cf_dest_role_depth_probe_acc == pytest.approx(1.0 / 3.0)
@@ -283,8 +283,11 @@ def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
             assert aud_item.cf_deep_unique_in2_count == 0
             assert aud_item.orig_terminal_freq_acc == pytest.approx(0.5)
             assert aud_item.cf_deep_terminal_freq_acc == pytest.approx(0.5)
-            assert aud_item.cf_deep_wl_inf_bayes_acc == pytest.approx(0.6875)
-            assert aud_item.all_deep_wl_inf_bayes_acc == pytest.approx(0.6875)
+            assert aud_item.all_deep_in3_12hop_acc == pytest.approx(0.5)
+            assert aud_item.all_deep_comp_size_acc == pytest.approx(0.5078125)
+            assert aud_item.all_deep_worst_degree_acc == pytest.approx(0.59375)
+            assert aud_item.cf_deep_wl_inf_bayes_acc == pytest.approx(0.6796875)
+            assert aud_item.all_deep_wl_inf_bayes_acc == pytest.approx(0.6796875)
         topo_invariants.add(sc_aud.topology_invariant)
         for grp in sc_groups:
             assert grp.topology == SPLIT_TOPOLOGY[split]

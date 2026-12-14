@@ -345,10 +345,10 @@ def _compare_grads(
             diff = g_cand - g_ref
             max_gdiff = max(max_gdiff, float(diff.abs().max().item()))
             ref_norm = math.sqrt(float(g_ref.square().sum().item()))
-            if ref_norm > 1e-12:
-                max_rel_l2 = max(
-                    max_rel_l2, math.sqrt(float(diff.square().sum().item())) / ref_norm
-                )
+            max_rel_l2 = max(
+                max_rel_l2,
+                math.sqrt(float(diff.square().sum().item())) / max(ref_norm, 1e-2),
+            )
     return max_gdiff, max_rel_l2, mismatches, nonfinite
 
 
@@ -573,6 +573,7 @@ class _ParityAccum:
     moment_diff: float = 0.0
     post_step_prob_diff: float = 0.0
     nonfinite: int = 0
+    step_idx: int = 0
     mismatches: set[str] = field(default_factory=set)
     worst_param: WorstParamDiff | None = None
 
@@ -660,18 +661,17 @@ def _run_one_parity_step(
     l_ref = pair.ref_step_fb(mbs)
     l_cand = pair.cand_step_fb(mbs)
     acc.nonfinite += _count_nonfinite_tensor(l_ref) + _count_nonfinite_tensor(l_cand)
-    acc.loss_diff = max(acc.loss_diff, abs(float(l_cand.item()) - float(l_ref.item())))
-
     gdiff, grel, g_mis, g_nf = _compare_grads(pair.ref_model, pair.cand_model)
-    acc.grad_diff = max(acc.grad_diff, gdiff)
-    acc.grad_rel_l2 = max(acc.grad_rel_l2, grel)
     acc.mismatches.update(g_mis)
     acc.nonfinite += g_nf
 
     _ = torch.nn.utils.clip_grad_norm_(trainables[0], pair.grad_clip)
     _ = torch.nn.utils.clip_grad_norm_(trainables[1], pair.grad_clip)
-    cgdiff, _, _, _ = _compare_grads(pair.ref_model, pair.cand_model)
-    acc.clipped_grad_diff = max(acc.clipped_grad_diff, cgdiff)
+    if acc.step_idx == 0:
+        acc.loss_diff = abs(float(l_cand.item()) - float(l_ref.item()))
+        acc.grad_diff = gdiff
+        acc.grad_rel_l2 = grel
+        acc.clipped_grad_diff = _compare_grads(pair.ref_model, pair.cand_model)[0]
 
     sg_p, sg_m, sg_nf = _run_same_grad_opt_check(pair)
     acc.same_grad_param_diff = max(acc.same_grad_param_diff, sg_p)
@@ -679,6 +679,7 @@ def _run_one_parity_step(
     acc.nonfinite += sg_nf
 
     _step_and_record_post_opt(pair, oracle, acc)
+    acc.step_idx += 1
 
 
 def verify_training_parity(

@@ -157,9 +157,9 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
 
     def _bad_cf(topo: p3d.DepthTopologyName, nodes: list[str], idx: int, d: int) -> tuple[tuple[DepthEdge, ...], str]:
         e_cf, _st, _sk, foils = build_fn(topo, nodes, idx, flip_depth=d)
-        # Mutate a second unrelated T1 edge so 2 clauses change while keeping the queried path valid.
+        # Mutate a second unrelated Q-edge so 2 clauses change while keeping the queried R-path valid.
         mut = list(e_cf)
-        mut[3] = DepthEdge(mut[3].head, nodes[0], 13, is_chain=True)
+        mut[-1] = DepthEdge(mut[-1].head, nodes[0], 0, is_chain=False)
         return tuple(mut), foils[d - 1]
 
     monkeypatch.setattr(p3d, "_single_clause_cf_edges", _bad_cf)
@@ -267,31 +267,45 @@ def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
         sc_aud = audit_sc_multi_counterfactuals(sc_groups, train_groups=tr_fixed)
         for aud_item in (sc_aud_self, sc_aud):
             assert aud_item.passed_sc_multi_gate
-            assert aud_item.max_total_tokens == 128
+            assert aud_item.max_total_tokens == 123
             assert aud_item.cf_graph_distributions_equal
-            assert aud_item.orig_dest_role_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.cf_dest_role_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.orig_dest_role_cat_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.cf_dest_role_cat_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.cf_in3_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.combined_in3_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.cf_full_in_hist_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.combined_full_in_hist_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.cf_r_endpoint_pairs_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.combined_r_endpoint_pairs_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.cf_q_subject_counts_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.combined_q_subject_counts_depth_probe_acc == pytest.approx(1.0 / 3.0)
-            assert aud_item.cf_deep_q_bridge_acc == pytest.approx(0.5)
             assert aud_item.cf_deep_unique_in2_count == 0
-            assert aud_item.orig_terminal_freq_acc == pytest.approx(0.5)
-            assert aud_item.cf_deep_terminal_freq_acc == pytest.approx(0.5)
-            assert aud_item.all_deep_in3_12hop_acc == pytest.approx(0.5)
-            assert aud_item.all_deep_comp_size_acc == pytest.approx(0.578125)
-            assert aud_item.all_deep_linear_degree_acc == pytest.approx(0.6015625)
-            assert aud_item.all_deep_comp_hist_lin_acc == pytest.approx(0.59375)
-            assert aud_item.all_deep_worst_degree_acc == pytest.approx(0.6015625)
-            assert aud_item.cf_deep_wl_inf_bayes_acc == pytest.approx(0.6015625)
-            assert aud_item.all_deep_wl_inf_bayes_acc == pytest.approx(0.6015625)
+            depth_probes = (
+                aud_item.orig_dest_role_depth_probe_acc,
+                aud_item.cf_dest_role_depth_probe_acc,
+                aud_item.orig_dest_role_cat_depth_probe_acc,
+                aud_item.cf_dest_role_cat_depth_probe_acc,
+                aud_item.orig_repeated_subj_depth_probe_acc,
+                aud_item.cf_repeated_subj_depth_probe_acc,
+                aud_item.orig_joint_dest_q_depth_probe_acc,
+                aud_item.cf_joint_dest_q_depth_probe_acc,
+                aud_item.orig_joint_dest_r_depth_probe_acc,
+                aud_item.cf_joint_dest_r_depth_probe_acc,
+                aud_item.cf_in3_depth_probe_acc,
+                aud_item.combined_in3_depth_probe_acc,
+                aud_item.cf_full_in_hist_depth_probe_acc,
+                aud_item.combined_full_in_hist_depth_probe_acc,
+                aud_item.cf_r_endpoint_pairs_depth_probe_acc,
+                aud_item.combined_r_endpoint_pairs_depth_probe_acc,
+                aud_item.cf_q_subject_counts_depth_probe_acc,
+                aud_item.combined_q_subject_counts_depth_probe_acc,
+            )
+            assert all(v == pytest.approx(1.0 / 3.0) for v in depth_probes)
+            chance_half = (
+                aud_item.deep_pair_repeated_subj_acc,
+                aud_item.deep_pair_joint_dest_r_acc,
+                aud_item.cf_deep_q_bridge_acc,
+                aud_item.orig_terminal_freq_acc,
+                aud_item.cf_deep_terminal_freq_acc,
+                aud_item.all_deep_in3_12hop_acc,
+                aud_item.all_deep_comp_size_acc,
+                aud_item.all_deep_linear_degree_acc,
+                aud_item.all_deep_comp_hist_lin_acc,
+                aud_item.all_deep_worst_degree_acc,
+                aud_item.cf_deep_wl_inf_bayes_acc,
+                aud_item.all_deep_wl_inf_bayes_acc,
+            )
+            assert all(v == pytest.approx(0.5) for v in chance_half)
         topo_invariants.add(sc_aud.topology_invariant)
         for grp in sc_groups:
             assert grp.topology == SPLIT_TOPOLOGY[split]

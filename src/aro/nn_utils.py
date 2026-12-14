@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, final, override
+from typing import TYPE_CHECKING, Literal, cast, final, override
 
 import torch
 from torch import nn
 from torch.nn import functional as fn
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
     from torch import Tensor
 
 type PrecisionMode = Literal["fp64", "fp32"]
@@ -80,6 +82,61 @@ def backward_loss(loss: Tensor) -> None:
 def step_optimizer(opt: torch.optim.Optimizer) -> None:
     """Perform one optimization step on `opt`."""
     _ = opt.step()
+
+
+def _all_cuda_fp32(tensors: Sequence[Tensor]) -> bool:
+    return bool(tensors) and all(p.is_cuda and p.dtype == torch.float32 for p in tensors)
+
+
+def build_adamw(
+    params: Iterable[nn.Parameter],
+    *,
+    lr: float = 1e-3,
+    betas: tuple[float, float] = (0.9, 0.999),
+    weight_decay: float = 0.05,
+    use_fused: bool = True,
+) -> torch.optim.AdamW:
+    """Construct `AdamW` with CUDA `fused=True` automatically when all parameters are CUDA FP32."""
+    param_list = list(params)
+    fused_enabled = use_fused and _all_cuda_fp32(param_list)
+    return torch.optim.AdamW(
+        param_list,
+        lr=lr,
+        betas=betas,
+        weight_decay=weight_decay,
+        fused=fused_enabled,
+    )
+
+
+def build_adamw_groups(
+    groups: Sequence[dict[str, object]],
+    *,
+    betas: tuple[float, float] = (0.9, 0.999),
+    weight_decay: float = 0.05,
+    use_fused: bool = True,
+) -> torch.optim.AdamW:
+    """Construct multi-group `AdamW` enabling CUDA `fused=True` when all group params are CUDA FP32."""
+    all_params: list[Tensor] = []
+    for grp in groups:
+        all_params.extend(cast("Sequence[Tensor]", grp["params"]))
+    fused_enabled = use_fused and _all_cuda_fp32(all_params)
+    return torch.optim.AdamW(
+        list(groups),
+        betas=betas,
+        weight_decay=weight_decay,
+        fused=fused_enabled,
+    )
+
+
+def adamw_is_fused(opt: torch.optim.AdamW) -> bool:
+    """Return whether `opt` currently has CUDA fused execution enabled."""
+    return bool(opt.param_groups) and bool(cast("object", opt.param_groups[0].get("fused", False)))
+
+
+def ensure_adamw_fused_flag(opt: torch.optim.AdamW, *, expected_fused: bool) -> None:
+    """Restore `fused` group flag after `load_state_dict` so resumed checkpoints stay fused."""
+    for group in opt.param_groups:
+        group["fused"] = expected_fused
 
 
 def sample_next_token(

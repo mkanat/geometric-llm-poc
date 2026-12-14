@@ -419,6 +419,10 @@ def test_modal_gpt_scaling_and_shape_bench(
     assert len(committed) == 3
     sb_gpt = benchmark_scaling_shape(gpt_spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cpu")
     assert sb_gpt.sim_invariance_error is None
+    _ = run_modal_shape_benchmark.local(
+        gpt_spec.to_payload(), warmup_steps=1, timed_steps=1, data_root=str(data_root), device="cpu"
+    )
+    assert len(committed) == 4
 
 
 def _patch_mock_cuda_for_scaling(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -600,8 +604,8 @@ def test_scaling_runner_error_guards(
             device="cpu",
         )
 
-    def _nan_step(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, float, float, int, int]:
-        return torch.tensor(float("nan")), 1.0, 1e-3, 16, 0
+    def _nan_step(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, torch.Tensor, float, int, int]:
+        return torch.tensor(float("nan")), torch.tensor(1.0), 1e-3, 16, 0
 
     monkeypatch.setattr("aro.train.scaling_runner._execute_step_update", _nan_step)
     with pytest.raises(RuntimeError, match="Non-finite training state"):

@@ -31,6 +31,7 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     backward_loss,
+    build_adamw,
     configure_highest_precision,
     resolve_device,
     resolve_precision_dtype,
@@ -466,7 +467,7 @@ def _make_bench_step_fn(
 ) -> Callable[[int], Tensor]:
     fwd_fn = _maybe_compile_forward(model, use_compile=spec.use_compile)
     loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
-    opt = torch.optim.AdamW(model.parameters(), lr=spec.lr, weight_decay=spec.weight_decay)
+    opt = build_adamw(model.parameters(), lr=spec.lr, weight_decay=spec.weight_decay)
     next_batch = _make_batch_provider(spec, model.cfg.vocab_size, dev, train_data)
     use_lr_schedule = train_data is not None
     lr_cfg = LMTrainConfig(
@@ -693,11 +694,12 @@ def _check_graph_parity(
     ref_loss_fn = make_lm_loss_fn(
         ref_mod, ref_mod.forward, use_direct_loss=isinstance(ref_mod, AROLanguageModel)
     )
-    ref_opt = torch.optim.AdamW(
+    ref_opt = build_adamw(
         [p for p in ref_mod.parameters() if p.requires_grad],
         lr=spec.peak_lr,
         betas=(0.9, spec.beta2),
         weight_decay=spec.weight_decay,
+        use_fused=False,
     )
 
     cand_mod = init_scaling_model(spec).to(device=dev, dtype=dtype)
@@ -706,11 +708,12 @@ def _check_graph_parity(
     cand_loss_fn = make_lm_loss_fn(
         cand_mod, cand_fwd, use_direct_loss=isinstance(cand_mod, AROLanguageModel)
     )
-    cand_opt = torch.optim.AdamW(
+    cand_opt = build_adamw(
         [p for p in cand_mod.parameters() if p.requires_grad],
         lr=spec.peak_lr,
         betas=(0.9, spec.beta2),
         weight_decay=spec.weight_decay,
+        use_fused=True,
     )
     sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
     runner = CudaGraphStepRunner(
@@ -739,7 +742,7 @@ def _make_shape_step_fn(
     dtype = resolve_precision_dtype(spec.precision)
     fwd_fn = _maybe_compile_forward(model, use_compile=spec.use_compile)
     loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
-    opt = torch.optim.AdamW(
+    opt = build_adamw(
         model.parameters(), lr=spec.peak_lr, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay
     )
     runner = (
@@ -993,6 +996,8 @@ def run_modal_shape_benchmark(
         timed_steps=timed_steps,
         device=device,
     )
+    if spec.use_compile:
+        _runs_vol.commit()
     return asdict(result)
 
 

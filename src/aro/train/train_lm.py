@@ -16,6 +16,7 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     backward_loss,
+    build_adamw,
     configure_cpu_threads,
     configure_highest_precision,
     module_device,
@@ -148,16 +149,15 @@ def next_strided_packed_batch(
             + f"{effective_batch} streams x seq_len={seq_len}"
         )
     offset = (step_idx * seq_len) % stride
-    xb_rows: list[Tensor] = []
-    yb_rows: list[Tensor] = []
-    for stream_i in range(effective_batch):
-        pos = stream_i * stride + offset
-        sl = data[pos : pos + seq_len + 1].to(torch.long)
-        xb_rows.append(sl[:-1])
-        yb_rows.append(sl[1:])
+    base_offset = int(data.storage_offset())
+    windows = data.as_strided(
+        (effective_batch, seq_len + 1),
+        (stride, 1),
+        storage_offset=base_offset + offset,
+    ).to(torch.long)
     return (
-        torch.stack(xb_rows, dim=0),
-        torch.stack(yb_rows, dim=0),
+        windows[:, :-1],
+        windows[:, 1:],
         (step_idx + 1) * effective_batch * seq_len,
     )
 
@@ -522,7 +522,7 @@ def _prepare_training_runner(
     loss_fn = make_lm_loss_fn(
         model, forward_fn if forward_fn is not None else model.forward, use_direct_loss=use_direct_loss
     )
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    opt = build_adamw(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     graph_runner: CudaGraphStepRunner | None = None
     if cfg.use_cuda_graph and dev.type == "cuda":
         sample_ids = torch.zeros((cfg.batch_size, cfg.seq_len), dtype=torch.long, device=dev)

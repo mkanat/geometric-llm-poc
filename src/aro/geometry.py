@@ -20,6 +20,99 @@ if TYPE_CHECKING:
     from torch.autograd.function import FunctionCtx
 
 
+_STATIC_GEOM_CACHE: dict[tuple[object, ...], Tensor] = {}
+_MAX_STATIC_CACHE_ENTRIES = 128
+
+
+def clear_static_geometry_cache() -> None:
+    """Clear shared read-only static geometry buffers."""
+    _STATIC_GEOM_CACHE.clear()
+
+
+def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -> Tensor:
+    cached = _STATIC_GEOM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_STATIC_GEOM_CACHE) >= _MAX_STATIC_CACHE_ENTRIES:
+        _STATIC_GEOM_CACHE.clear()
+    val = builder()
+    _STATIC_GEOM_CACHE[key] = val
+    return val
+
+
+def cached_eye_bool(seq_len: int, device: torch.device) -> Tensor:
+    """Return cached read-only `(seq_len, seq_len)` boolean identity mask."""
+    return _get_static_tensor(
+        ("eye_bool", seq_len, device),
+        lambda: torch.eye(seq_len, device=device, dtype=torch.bool),
+    )
+
+
+def cached_eye_float(seq_len: int, device: torch.device, dtype: torch.dtype) -> Tensor:
+    """Return cached read-only `(seq_len, seq_len)` floating identity matrix."""
+    return _get_static_tensor(
+        ("eye_float", seq_len, device, dtype),
+        lambda: torch.eye(seq_len, device=device, dtype=dtype),
+    )
+
+
+def cached_causal_mask(seq_len: int, device: torch.device) -> Tensor:
+    """Return cached read-only `(1, 1, seq_len, seq_len)` lower-triangular causal bool mask."""
+    return _get_static_tensor(
+        ("causal_mask", seq_len, device),
+        lambda: torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool)).view(
+            1, 1, seq_len, seq_len
+        ),
+    )
+
+
+def cached_valid_past_mask(seq_len: int, device: torch.device) -> Tensor:
+    """Return cached read-only `(1, 1, seq_len, seq_len)` strict-past mask with `(0, 0)=True`."""
+
+    def _build() -> Tensor:
+        mask = torch.tril(
+            torch.ones((seq_len, seq_len), device=device, dtype=torch.bool), diagonal=-1
+        )
+        mask[(0, 0)] = True
+        return mask.view(1, 1, seq_len, seq_len)
+
+    return _get_static_tensor(("valid_past", seq_len, device), _build)
+
+
+def cached_arange_1(seq_len: int, device: torch.device, dtype: torch.dtype) -> Tensor:
+    """Return cached read-only `(seq_len,)` tensor `[1, 2, ..., seq_len]`."""
+    return _get_static_tensor(
+        ("arange_1", seq_len, device, dtype),
+        lambda: torch.arange(1, seq_len + 1, device=device, dtype=dtype),
+    )
+
+
+def cached_pos0_mask(seq_len: int, device: torch.device) -> Tensor:
+    """Return cached read-only `(1, 1, seq_len)` boolean mask that is `True` only at index 0."""
+    return _get_static_tensor(
+        ("pos0_bool", seq_len, device),
+        lambda: (torch.arange(seq_len, device=device) == 0).view(1, 1, seq_len),
+    )
+
+
+def cached_causal_delta(seq_len: int, device: torch.device, dtype: torch.dtype) -> Tensor:
+    """Return cached read-only `(1, 1, seq_len, seq_len)` clamped causal distance `max(0, i - j)`."""
+
+    def _build() -> Tensor:
+        pos = torch.arange(seq_len, device=device, dtype=dtype)
+        return (pos.unsqueeze(1) - pos.unsqueeze(0)).clamp_min(0.0).view(1, 1, seq_len, seq_len)
+
+    return _get_static_tensor(("causal_delta", seq_len, device, dtype), _build)
+
+
+def cached_shifted_index(seq_len: int, offset: int, device: torch.device) -> Tensor:
+    """Return cached read-only `(seq_len,)` clamped left-shift index `(arange - offset).clamp_min(0)`."""
+    return _get_static_tensor(
+        ("shift_idx", seq_len, offset, device),
+        lambda: (torch.arange(seq_len, device=device, dtype=torch.long) - offset).clamp_min(0),
+    )
+
+
 def work_float_dtype(dtype: torch.dtype) -> torch.dtype:
     """Select float64 for float64 inputs, otherwise float32 for metric stability."""
     return torch.float64 if dtype == torch.float64 else torch.float32
@@ -55,7 +148,7 @@ def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
     sq = (u_w * u_w).sum(dim=-1)
     d2 = (sq.unsqueeze(-1) + sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
     num_pts = u.shape[-3]
-    eye = torch.eye(num_pts, device=u.device, dtype=torch.bool)
+    eye = cached_eye_bool(num_pts, u.device)
     return d2.masked_fill(eye, 0.0)
 
 
@@ -87,13 +180,17 @@ class EmergentSpatialFrame:
     Constructed purely from existing points `emb` (zero external coordinates and zero
     pre-determined task-concept orthogonality; only the spatial frame axes are orthogonal).
     Matches Part 10 (`zeroSumContrast`, `gramSchmidtResidual`, `normalizeVec`) in
-    `lean/AxiomaticAI.lean`.
+    `lean/AxiomaticAI.lean`, and shares autograd-attached centered vocabulary geometry across
+    the forward pass to eliminate redundant `V x C x N` reductions.
     """
 
     q_axes: Tensor
     coord_scale: Tensor
     vocab_centroid: Tensor
     vocab_scale: Tensor
+    vocab_centered_flat: Tensor
+    vocab_sq_norms: Tensor
+    vocab_scale_sq: Tensor
 
 
 def zero_sum_contrast_matrix(num_axes: int, num_points: int, *, seed: int = 777) -> Tensor:
@@ -128,26 +225,30 @@ def build_emergent_spatial_frame(
     are active) while computing exact `vocab_centroid`, `vocab_scale`, and `coord_scale`.
     """
     _, num_ch, dim = emb.shape
-    mu_vocab = emb.mean(dim=0)
-    v_scale = vocab_rms_scale(emb)
+    emb_w = emb.to(work_float_dtype(emb.dtype))
+    mu_w = emb_w.mean(dim=0)
+    centered_w = emb_w - mu_w.unsqueeze(0)
+    e_w = centered_w.flatten(-2)
+    e_sq = (e_w * e_w).sum(dim=-1)
+    v_scale_sq = 2.0 * e_sq.mean()
+    v_scale = safe_sqrt(v_scale_sq)
     coord_scale = v_scale / math.sqrt(2.0 * float(num_ch * dim))
-    if not compute_axes:
-        return EmergentSpatialFrame(
-            q_axes=emb.new_empty((0, dim)),
-            coord_scale=coord_scale,
-            vocab_centroid=mu_vocab,
-            vocab_scale=v_scale,
+    if compute_axes:
+        # Center before applying zero-sum contrasts so large translations cancel in any dtype.
+        e_centered = centered_w.mean(dim=1).to(emb.dtype)
+        q_axes = gram_schmidt_orthogonalize(
+            torch.matmul(contrast_weights.to(e_centered.dtype), e_centered)
         )
-    e_mean = emb.mean(dim=1)
-    # Center before applying zero-sum contrasts so large translations cancel in any dtype.
-    e_centered = e_mean - e_mean.mean(dim=0, keepdim=True)
-    u = torch.matmul(contrast_weights.to(e_centered.dtype), e_centered)
-    q_axes = gram_schmidt_orthogonalize(u)
+    else:
+        q_axes = emb.new_empty((0, dim))
     return EmergentSpatialFrame(
         q_axes=q_axes,
         coord_scale=coord_scale,
-        vocab_centroid=mu_vocab,
+        vocab_centroid=mu_w.to(emb.dtype),
         vocab_scale=v_scale,
+        vocab_centered_flat=e_w,
+        vocab_sq_norms=e_sq,
+        vocab_scale_sq=v_scale_sq,
     )
 
 
@@ -184,7 +285,7 @@ def pairwise_rms_scale(
     if causal:
         seq_len = d2.shape[-1]
         prefix_sum = d2.cumsum(dim=-2).cumsum(dim=-1).diagonal(dim1=-2, dim2=-1)
-        counts = torch.arange(1, seq_len + 1, device=d2.device, dtype=d2.dtype)
+        counts = cached_arange_1(seq_len, d2.device, d2.dtype)
         mean_d2 = (prefix_sum / (counts * counts)).unsqueeze(-1)
     else:
         mean_d2 = d2.mean(dim=(-2, -1), keepdim=True)
@@ -213,7 +314,7 @@ def causal_or_global_centroid(x: Tensor, *, causal: bool = False) -> Tensor:
         return x.mean(dim=(1, 2), keepdim=True)
     tok_mean = x.mean(dim=2, keepdim=True)
     seq_len = x.shape[1]
-    counts = torch.arange(1, seq_len + 1, device=x.device, dtype=x.dtype).view(1, seq_len, 1, 1)
+    counts = cached_arange_1(seq_len, x.device, x.dtype).view(1, seq_len, 1, 1)
     return tok_mean.cumsum(dim=1) / counts
 
 
@@ -296,12 +397,15 @@ def time_ruler_matrix(
     device: torch.device | str | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> Tensor:
-    """Compute 1D straight time ruler distances phi(|i - j|) (sections 18-19)."""
-    pos = torch.arange(seq_len, device=device, dtype=dtype)
-    diff = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs()
-    if mode == "linear":
-        return diff
-    return torch.log1p(diff)
+    """Compute cached 1D straight time ruler distances phi(|i - j|) (sections 18-19)."""
+    dev = torch.device("cpu") if device is None else torch.device(device)
+
+    def _build() -> Tensor:
+        pos = torch.arange(seq_len, device=dev, dtype=dtype)
+        diff = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs()
+        return diff if mode == "linear" else torch.log1p(diff)
+
+    return _get_static_tensor(("time_ruler", seq_len, mode, dev, dtype), _build)
 
 
 def check_triangle_inequality_defect(d_mat: Tensor) -> float:
@@ -343,7 +447,9 @@ def effective_angle_deg(v1: Tensor, v2: Tensor) -> float:
 
 def alg_tanh(z: Tensor) -> Tensor:
     """Right-triangle algebraic squasher `z / sqrt(1 + z^2)` in `(-1, 1)` (Lean Part 12)."""
-    return safe_div(z, safe_sqrt(1.0 + z * z))
+    # `1 + z^2 >= 1` everywhere on R with smooth derivative `(1 + z^2)^(-3/2)`, so direct
+    # sqrt/div is exact with zero `torch.where` guard overhead.
+    return z / torch.sqrt(1.0 + z * z)
 
 
 def alg_sigmoid(z: Tensor) -> Tensor:
@@ -355,7 +461,8 @@ def alg_positive(raw: Tensor) -> Tensor:
     """Strictly positive algebraic map `(raw + sqrt(raw^2 + 1)) / 2 > 0` (zero `exp`)."""
     # Design choice: purely algebraic positivity constraint for learned sharpness/time scalars
     # so parameters remain strictly positive without invoking `exp` or `softplus`.
-    return 0.5 * (raw + safe_sqrt(raw * raw + 1.0))
+    # `raw^2 + 1 >= 1` everywhere on R, so direct `torch.sqrt` is exact.
+    return 0.5 * (raw + torch.sqrt(raw * raw + 1.0))
 
 
 def inv_alg_positive(val: float) -> float:
@@ -364,8 +471,8 @@ def inv_alg_positive(val: float) -> float:
 
 
 def repeated_square_inv_pow(base: Tensor, log2_power: int) -> Tensor:
-    """Compute `base^(-2^log2_power)` via one division and `log2_power` squarings (zero `exp`)."""
-    inv = safe_div(base.new_ones(()), base)
+    """Compute `base^(-2^log2_power)` for `base >= 1` via one division and `log2_power` squarings."""
+    inv = 1.0 / base
     for _ in range(log2_power):
         inv = torch.square(inv)
     return inv
@@ -388,7 +495,7 @@ class _AlgGapLogZFn(torch.autograd.Function):
         """Compute `log(clamp_min(sum_v (1 + scaled_gap_v)^(-2^log2_power), 1.0))`."""
         power = float(1 << log2_power)
         u = 1.0 + scaled_gap
-        inv = safe_div(u.new_ones(()), u)
+        inv = 1.0 / u
         w = inv
         for _ in range(log2_power):
             w = torch.square(w)
@@ -434,12 +541,36 @@ def alg_gap_nll(
     return (power * torch.log1p(target_scaled_gap) + log_z).mean()
 
 
+def alg_gap_weights_and_min(
+    d2: Tensor,
+    beta: Tensor,
+    *,
+    log2_power: int,
+    mask: Tensor | None = None,
+    assume_nonempty_rows: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Compute `(normalized_weights, masked_row_min)` in a single min-reduction pass (zero `exp`)."""
+    d2_for_min = d2.masked_fill(~mask, float("inf")) if mask is not None else d2
+    d2_min = d2_for_min.amin(dim=-1, keepdim=True)
+    gap = (d2 - d2_min).clamp_min(0.0)
+    if mask is not None:
+        gap = gap.masked_fill(~mask, 0.0)
+    power = float(1 << log2_power)
+    weights = repeated_square_inv_pow(1.0 + beta * gap / power, log2_power)
+    if mask is not None:
+        weights = weights.masked_fill(~mask, 0.0)
+    denom = weights.sum(dim=-1, keepdim=True)
+    norm_w = weights / denom if (mask is None or assume_nonempty_rows) else safe_div(weights, denom)
+    return norm_w, d2_min
+
+
 def alg_gap_weights(
     d2: Tensor,
     beta: Tensor,
     *,
     log2_power: int,
     mask: Tensor | None = None,
+    assume_nonempty_rows: bool = False,
 ) -> Tensor:
     """Compute normalized sec. 13 nearest-distance gap algebraic weights (Lean Part 12).
 
@@ -452,16 +583,14 @@ def alg_gap_weights(
     # kernel `(1 + beta * g / p)^(-p)` and exponent `p = 2^log2_power` (16 in attention,
     # 32 in readout) are empirical sharpness choices rather than unique axiom consequences;
     # at large `p`, it behaves closely to `exp(-beta * g)` near `g = 0` with polynomial tails.
-    d2_for_min = d2.masked_fill(~mask, float("inf")) if mask is not None else d2
-    d2_min = d2_for_min.amin(dim=-1, keepdim=True)
-    gap = (d2 - d2_min).clamp_min(0.0)
-    if mask is not None:
-        gap = gap.masked_fill(~mask, 0.0)
-    power = float(1 << log2_power)
-    weights = repeated_square_inv_pow(1.0 + beta * gap / power, log2_power)
-    if mask is not None:
-        weights = weights.masked_fill(~mask, 0.0)
-    return safe_div(weights, weights.sum(dim=-1, keepdim=True))
+    weights, _ = alg_gap_weights_and_min(
+        d2,
+        beta,
+        log2_power=log2_power,
+        mask=mask,
+        assume_nonempty_rows=assume_nonempty_rows,
+    )
+    return weights
 
 
 def alg_gap_log_probs(d2: Tensor, gamma: Tensor, *, log2_power: int) -> Tensor:

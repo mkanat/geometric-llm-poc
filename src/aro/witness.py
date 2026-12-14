@@ -33,7 +33,12 @@ from torch import nn
 
 from aro.geometry import (
     alg_gap_weights,
+    alg_gap_weights_and_min,
     alg_positive,
+    cached_causal_delta,
+    cached_pos0_mask,
+    cached_shifted_index,
+    cached_valid_past_mask,
     inv_alg_positive,
     pairwise_point_dist_sq,
     safe_div,
@@ -104,16 +109,15 @@ def _alg_simplex_weights(raw: Tensor) -> Tensor:
     """Map arbitrary reals `(H, K)` onto sharp positive weights summing to 1 (zero `exp`)."""
     pos = alg_positive(raw)
     sharp = torch.square(torch.square(pos))
-    return safe_div(sharp, sharp.sum(dim=-1, keepdim=True))
+    return sharp / sharp.sum(dim=-1, keepdim=True)
 
 
 def _causal_shifted_stack(x: Tensor, max_offset: int) -> Tensor:
     """Build `(max_offset + 1, B, L, C, N)` bank of causal offset slices `x[:, max(0, t - d)]`."""
     seq_len = x.shape[1]
-    pos = torch.arange(seq_len, device=x.device, dtype=torch.long)
     slices = [x]
     for offset in range(1, max_offset + 1):
-        slices.append(x[:, (pos - offset).clamp_min(0), :, :])
+        slices.append(x[:, cached_shifted_index(seq_len, offset, x.device), :, :])
     return torch.stack(slices, dim=0)
 
 
@@ -140,9 +144,7 @@ def _project_heads(weight: Tensor, x_heads: Tensor) -> Tensor:
 
 def _valid_past_mask(seq_len: int, device: torch.device) -> Tensor:
     """Strictly off-diagonal causal mask `j < i` (with position `0` allowed self for normalization)."""
-    valid_past = torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool), diagonal=-1)
-    valid_past[(0, 0)] = True
-    return valid_past.view(1, 1, seq_len, seq_len)
+    return cached_valid_past_mask(seq_len, device)
 
 
 @final
@@ -225,19 +227,19 @@ class GeometricWitnessLayer(nn.Module):
         seq_len = witness_source.shape[1]
         recency_tie: Tensor | None = None
         if self.cfg.recency_tiebreak > 0.0:
-            pos = torch.arange(seq_len, device=witness_source.device, dtype=work_dtype)
             recency_tie = (
-                self.cfg.recency_tiebreak
-                * (pos.unsqueeze(1) - pos.unsqueeze(0)).clamp_min(0.0)
-                / max(1.0, self.cfg.recency_scale)
-            ).view(1, 1, seq_len, seq_len)
+                (self.cfg.recency_tiebreak / max(1.0, self.cfg.recency_scale))
+                * cached_causal_delta(seq_len, witness_source.device, work_dtype)
+            )
+        w_rel_both = torch.cat([self.w_rel_fwd, self.w_rel_inv], dim=1)
+        r_proj_fwd, r_proj_inv = _project_heads(w_rel_both, r_centered).chunk(2, dim=3)
         return WitnessSourceCache(
             source=witness_source,
             source_bank=source_bank,
             a_ent=_project_heads(self.w_ent, a_pts),
             b_ent=_project_heads(self.w_ent, b_pts),
-            d2_rel_fwd=pairwise_point_dist_sq(_project_heads(self.w_rel_fwd, r_centered), c_rel),
-            d2_rel_inv=pairwise_point_dist_sq(_project_heads(self.w_rel_inv, r_centered), c_rel),
+            d2_rel_fwd=pairwise_point_dist_sq(r_proj_fwd, c_rel),
+            d2_rel_inv=pairwise_point_dist_sq(r_proj_inv, c_rel),
             r_wit=(b_pts - a_pts).flatten(-2),
             norm_sq=norm_sq,
             recency_tie=recency_tie,
@@ -320,25 +322,31 @@ class GeometricWitnessLayer(nn.Module):
         )
         q_pts = self._build_query_points(x, cache, is_followup_hop=is_followup_hop)
         d2_fwd, d2_inv = self._compute_match_distances(q_pts, cache)
-        valid_past = cache.valid_past
         beta_m = alg_positive(self.beta_match_raw.to(work_float_dtype(x.dtype))).view(
             1, self.cfg.n_heads, 1, 1
         )
-        alpha_fwd = alg_gap_weights(d2_fwd, beta_m, log2_power=self.cfg.attn_log2_power, mask=valid_past)
-        alpha_inv = alg_gap_weights(d2_inv, beta_m, log2_power=self.cfg.attn_log2_power, mask=valid_past)
-
-        # Lean Part 14.4: exact witness vector r_j = B_j - A_j; forward Q + sum alpha r_j,
-        # inverse Q - sum alpha r_j (strictly Sim(N)-equivariant, zero channel scrambling).
-        r_wit = cache.r_wit
-        min_fwd = d2_fwd.masked_fill(~valid_past, float("inf")).amin(dim=-1).clone()
-        min_inv = d2_inv.masked_fill(~valid_past, float("inf")).amin(dim=-1).clone()
-        # Position 0 has no past witness: force null match there via large distance.
-        min_fwd[:, :, 0] = 1e4
-        min_inv[:, :, 0] = 1e4
+        alpha_fwd, min_fwd_raw = alg_gap_weights_and_min(
+            d2_fwd,
+            beta_m,
+            log2_power=self.cfg.attn_log2_power,
+            mask=cache.valid_past,
+            assume_nonempty_rows=True,
+        )
+        alpha_inv, min_inv_raw = alg_gap_weights_and_min(
+            d2_inv,
+            beta_m,
+            log2_power=self.cfg.attn_log2_power,
+            mask=cache.valid_past,
+            assume_nonempty_rows=True,
+        )
+        # Position 0 has no past witness: force null match there via large distance without in-place mutation.
+        pos0_mask = cached_pos0_mask(x.shape[1], x.device)
+        min_fwd = torch.where(pos0_mask, 1e4, min_fwd_raw.squeeze(-1))
+        min_inv = torch.where(pos0_mask, 1e4, min_inv_raw.squeeze(-1))
         x_out, match_conf, gate_w = self._select_witness_gate(
             x,
-            q_pts + torch.matmul(alpha_fwd.to(r_wit.dtype), r_wit).view_as(q_pts),
-            q_pts - torch.matmul(alpha_inv.to(r_wit.dtype), r_wit).view_as(q_pts),
+            q_pts + torch.matmul(alpha_fwd.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
+            q_pts - torch.matmul(alpha_inv.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
             min_fwd,
             min_inv,
         )

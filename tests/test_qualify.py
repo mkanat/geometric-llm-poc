@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+from dataclasses import asdict
+
 import pytest
 import torch
 
-from aro.geometry import random_orthogonal
+from aro.geometry import (
+    cached_eye_bool,
+    clear_static_geometry_cache,
+    random_orthogonal,
+)
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
-from aro.nn_utils import configure_highest_precision, seed_all
+from aro.nn_utils import (
+    adamw_is_fused,
+    build_adamw,
+    configure_highest_precision,
+    ensure_adamw_fused_flag,
+    seed_all,
+)
 from aro.qualify import (
     ParityExecutionPair,
     QualificationThresholds,
@@ -18,6 +30,7 @@ from aro.qualify import (
     verify_prob_parity,
     verify_training_parity,
 )
+from aro.train.recursive_adapt import bucket_synth_seq_len
 
 
 def _pure_wf_model(*, num_channels: int = 8, spatial_dim: int = 8, scalar_dim: int = 16) -> AROLanguageModel:
@@ -280,3 +293,37 @@ def test_verify_training_parity_failure_gates() -> None:
     loss_rep = verify_training_parity(loss_pair, [batch])
     assert loss_rep.passed is False
     assert any("loss_diff" in f for f in loss_rep.failures)
+
+
+def test_pr2_cache_buckets_adamw_and_hop_traced() -> None:
+    clear_static_geometry_cache()
+    dev = torch.device("cpu")
+    for n_len in range(1, 132):
+        _ = cached_eye_bool(n_len, dev)
+    clear_static_geometry_cache()
+
+    assert bucket_synth_seq_len(12) == 32
+    assert bucket_synth_seq_len(64) == 64
+    assert bucket_synth_seq_len(300) == 300
+
+    p = torch.nn.Parameter(torch.ones(2))
+    opt = build_adamw([p], lr=1e-3, use_fused=False)
+    assert adamw_is_fused(opt) is False
+    ensure_adamw_fused_flag(opt, expected_fused=False)
+    assert adamw_is_fused(opt) is False
+
+
+def test_pr2_compiled_regions_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _passthrough_compile(fn_or_mod: object) -> object:
+        return fn_or_mod
+
+    monkeypatch.setattr(torch, "compile", _passthrough_compile)
+    seed_all(31)
+    m_e = _pure_wf_model()
+    seed_all(31)
+    m_c = _pure_wf_model()
+    m_c.compile_backbone_layers()
+    xb = torch.randint(0, 32, (2, 8))
+    yb = torch.randint(0, 32, (2, 8))
+    assert abs(float(m_e.forward_loss(xb, yb).item()) - float(m_c.forward_loss(xb, yb).item())) < 1e-6
+    assert asdict(m_e.cfg) == asdict(m_c.cfg)

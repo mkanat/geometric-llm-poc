@@ -54,6 +54,8 @@ from aro.models.aro_lm import AROLanguageModel, compute_lm_loss
 from aro.models.baselines import StandardGPTBaseline
 from aro.nn_utils import (
     backward_loss,
+    build_adamw,
+    build_adamw_groups,
     configure_cpu_threads,
     configure_highest_precision,
     resolve_device,
@@ -677,6 +679,17 @@ def generate_synth_example(
     return ex
 
 
+_SYNTH_SEQ_BUCKETS: tuple[int, ...] = (32, 64, 96, 128, 160, 192, 256)
+
+
+def bucket_synth_seq_len(raw_len: int) -> int:
+    """Round `raw_len` up to the smallest fixed synthetic length bucket (overflow passes through)."""
+    for bucket in _SYNTH_SEQ_BUCKETS:
+        if raw_len <= bucket:
+            return bucket
+    return raw_len
+
+
 def sample_synth_batch(
     stage: AdaptStage | Literal["atomic_p2"],
     batch_size: int,
@@ -684,9 +697,9 @@ def sample_synth_batch(
     ctx: CurriculumContext,
     gen: torch.Generator,
 ) -> SynthBatch:
-    """Build one right-padded `SynthBatch` of `batch_size` training-only reasoning episodes."""
+    """Build one bucket-padded `SynthBatch` of `batch_size` training-only reasoning episodes."""
     examples = [generate_synth_example(stage, ctx, gen) for _ in range(batch_size)]
-    max_len = max(len(ex.prompt_ids) for ex in examples)
+    max_len = bucket_synth_seq_len(max(len(ex.prompt_ids) for ex in examples))
     input_ids = torch.zeros((batch_size, max_len), dtype=torch.long)
     valid_mask = torch.zeros((batch_size, max_len), dtype=torch.bool)
     answer_pos = torch.zeros((batch_size,), dtype=torch.long)
@@ -914,19 +927,18 @@ def compute_hop_and_boundary_losses(
 
     hop_terms: list[Tensor] = []
     for h_idx, ht in enumerate(tr.hop_traces):
-        h_mask = hop_tgts[:, h_idx] >= 0
-        if bool(h_mask.any().item()):
+        if bool((batch.hop_targets[:, h_idx] >= 0).any().item()):
+            h_mask = hop_tgts[:, h_idx] >= 0
             h_pts = ht.pred_pts[(row_idx[h_mask], ans_pos[h_mask])].unsqueeze(1)
             hop_terms.append(_points_nll(model, h_pts, hop_tgts[(h_mask, h_idx)].unsqueeze(1), v_scale))
     hop_loss = torch.stack(hop_terms).mean() if hop_terms else zero
 
     bnd_loss = zero
     first_bnd = tr.hop_traces[0].boundary_probs
-    if first_bnd is not None:
+    if first_bnd is not None and bool((batch.is_answerable & (batch.fact_prefix_pos < batch.answer_pos)).any().item()):
         bnd_ok = ans_mask & (bnd_pos < ans_pos)
-        if bool(bnd_ok.any().item()):
-            p_b = first_bnd[(row_idx[bnd_ok], ans_pos[bnd_ok], bnd_pos[bnd_ok])]
-            bnd_loss = -torch.log(p_b.clamp_min(1e-6)).mean()
+        p_b = first_bnd[(row_idx[bnd_ok], ans_pos[bnd_ok], bnd_pos[bnd_ok])]
+        bnd_loss = -torch.log(p_b.clamp_min(1e-6)).mean()
     return hop_loss, bnd_loss
 
 
@@ -938,7 +950,7 @@ def _compute_halt_loss(
 ) -> Tensor:
     dev = ans_mask.device
     zero = torch.zeros((), device=dev, dtype=work_float_dtype(tr.pred_pts.dtype))
-    if not (spec.use_adaptive_halt and tr.halt_weights is not None and bool(ans_mask.any().item())):
+    if not (spec.use_adaptive_halt and tr.halt_weights is not None and bool(batch.is_answerable.any().item())):
         return zero
     row_idx = torch.arange(ans_mask.shape[0], device=dev)
     w_h = tr.halt_weights[(row_idx[ans_mask], batch.answer_pos.to(dev)[ans_mask])]
@@ -958,23 +970,23 @@ def compute_gate_and_halt_losses(
 ) -> tuple[Tensor, Tensor, float, float]:
     """Compute write-gate calibration and adaptive-halting depth losses plus gate means."""
     dev = conf_ans.device
+    has_ans = bool(batch.is_answerable.any().item())
+    has_unans = bool((~batch.is_answerable).any().item())
     ans_mask = batch.is_answerable.to(dev)
     unans_mask = ~ans_mask
-    ans_gate = float(conf_ans[ans_mask].detach().mean().item()) if bool(ans_mask.any().item()) else 0.0
-    unans_gate = (
-        float(conf_ans[unans_mask].detach().mean().item()) if bool(unans_mask.any().item()) else 0.0
-    )
+    ans_gate = float(conf_ans[ans_mask].detach().mean().item()) if has_ans else 0.0
+    unans_gate = float(conf_ans[unans_mask].detach().mean().item()) if has_unans else 0.0
     gate_loss = torch.zeros((), device=dev, dtype=work_float_dtype(conf_ans.dtype))
     if spec.use_gate_calibration:
         g_terms: list[Tensor] = []
-        if bool(ans_mask.any().item()):
+        if has_ans:
             g_terms.append(((conf_ans[ans_mask] - 1.0) ** 2).mean())
-        if bool(unans_mask.any().item()):
+        if has_unans:
             g_terms.append((conf_ans[unans_mask] ** 2).mean())
-        pos_grid = torch.arange(batch.input_ids.shape[1], device=dev).unsqueeze(0)
-        prefix_mask = batch.valid_mask.to(dev) & (pos_grid < batch.answer_pos.to(dev).unsqueeze(1))
-        if bool(prefix_mask.any().item()):
-            g_terms.append((tr.match_conf[prefix_mask] ** 2).mean())
+        pos_grid_cpu = torch.arange(batch.input_ids.shape[1]).unsqueeze(0)
+        prefix_cpu = batch.valid_mask & (pos_grid_cpu < batch.answer_pos.unsqueeze(1))
+        if bool(prefix_cpu.any().item()):
+            g_terms.append((tr.match_conf[prefix_cpu.to(dev)] ** 2).mean())
         gate_loss = torch.stack(g_terms).mean()
     return gate_loss, _compute_halt_loss(tr, batch, ans_mask, spec), ans_gate, unans_gate
 
@@ -987,9 +999,9 @@ def _synth_answer_loss(
     vocab_scale: Tensor,
 ) -> Tensor:
     dev = vocab_scale.device
-    ans_mask = batch.is_answerable.to(dev)
-    if not bool(ans_mask.any().item()):
+    if not bool(batch.is_answerable.any().item()):
         return torch.zeros((), device=dev, dtype=work_float_dtype(p_fin_ans.dtype))
+    ans_mask = batch.is_answerable.to(dev)
     tgts = batch.answer_ids.to(dev)[ans_mask].unsqueeze(1)
     ep_nll = _points_nll(model, p_rec_ans[ans_mask].unsqueeze(1), tgts, vocab_scale)
     fin_nll = _points_nll(model, p_fin_ans[ans_mask], tgts, vocab_scale)
@@ -1142,7 +1154,7 @@ def compute_control_joint_step(
 @torch.no_grad()
 def _eval_dev_lm_nll(rt: _AdaptRuntime) -> float:
     _ = rt.model.eval()
-    total = 0.0
+    total_t = torch.zeros((), device=rt.dev, dtype=resolve_precision_dtype(rt.spec.precision))
     cursor = 0
     for _ in range(rt.spec.eval_batches):
         xb, yb, cursor = next_packed_batch(
@@ -1156,9 +1168,9 @@ def _eval_dev_lm_nll(rt: _AdaptRuntime) -> float:
             loss = compute_lm_loss(
                 logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
             )
-        total += float(loss.item())
+        total_t += loss.detach()
     _ = rt.model.train(mode=True)
-    return total / float(rt.spec.eval_batches)
+    return float(total_t.item()) / float(rt.spec.eval_batches)
 
 
 def _record_log(
@@ -1295,7 +1307,7 @@ def _run_frozen_phase(
     backbone_params, rec_params = _split_param_groups(model)
     _set_grad_flags(backbone_params, enabled=False)
     _set_grad_flags(rec_params, enabled=True)
-    opt = torch.optim.AdamW(
+    opt = build_adamw(
         rec_params, lr=spec.frozen_lr, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay
     )
     sched = WsdSchedule(
@@ -1358,7 +1370,7 @@ def _build_joint_optimizer(
     groups: list[dict[str, object]] = [{"params": backbone_params, "lr": spec.joint_backbone_lr}]
     if rec_params:
         groups.append({"params": rec_params, "lr": spec.joint_recursive_lr})
-    opt = torch.optim.AdamW(groups, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay)
+    opt = build_adamw_groups(groups, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay)
     return opt, backbone_params + rec_params, bool(rec_params)
 
 

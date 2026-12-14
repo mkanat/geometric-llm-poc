@@ -39,8 +39,13 @@ from torch import nn
 
 from aro.geometry import (
     alg_gap_weights,
+    alg_gap_weights_and_min,
     alg_positive,
     alg_sigmoid,
+    cached_causal_delta,
+    cached_eye_float,
+    cached_shifted_index,
+    cached_valid_past_mask,
     inv_alg_positive,
     pairwise_point_dist_sq,
     safe_div,
@@ -257,9 +262,7 @@ def _project_heads(weight: Tensor, x: Tensor) -> Tensor:
 
 def _valid_past_mask(seq_len: int, device: torch.device) -> Tensor:
     """Strictly off-diagonal causal mask `j < i` (with position `0` allowed self)."""
-    mask = torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool), diagonal=-1)
-    mask[(0, 0)] = True
-    return mask.view(1, 1, seq_len, seq_len)
+    return cached_valid_past_mask(seq_len, device)
 
 
 def _query_fact_mask(token_ids: Tensor, wh_token_ids: tuple[int, ...]) -> Tensor:
@@ -284,10 +287,9 @@ def _query_fact_mask(token_ids: Tensor, wh_token_ids: tuple[int, ...]) -> Tensor
 
 def _length_free_causal_age(seq_len: int, tau: Tensor, dtype: torch.dtype) -> Tensor:
     """Compute sequence-length-independent algebraic age `delta / (delta + tau_h)`."""
-    pos = torch.arange(seq_len, device=tau.device, dtype=dtype)
-    delta = (pos.unsqueeze(1) - pos.unsqueeze(0)).clamp_min(0.0).view(1, 1, seq_len, seq_len)
+    delta = cached_causal_delta(seq_len, tau.device, dtype)
     t_view = tau.to(dtype).view(1, -1, 1, 1)
-    return safe_div(delta, delta + t_view)
+    return delta / (delta + t_view)
 
 
 def _project_vocab_sphere(emb: Tensor) -> Tensor:
@@ -303,8 +305,7 @@ def _project_vocab_sphere(emb: Tensor) -> Tensor:
 
 def _left_shift_one(x: Tensor) -> Tensor:
     """Return strictly causal immediate-left neighbor `x[:, max(0, i-1)]` for `(B, L, ...)`."""
-    pos = (torch.arange(x.shape[1], device=x.device, dtype=torch.long) - 1).clamp_min(0)
-    return x[:, pos]
+    return x[:, cached_shifted_index(x.shape[1], 1, x.device)]
 
 
 def _build_struct_id_map(
@@ -596,14 +597,14 @@ class RecursiveMediatorLayer(nn.Module):
             alg_positive(self.rec_struct_raw.to(wd)).view(1, -1, 1, 1)
             * _length_free_causal_age(seq_len, alg_positive(self.tau_struct_raw.to(wd)), wd),
         )
-        a_s = alg_gap_weights(
+        a_s, min_s_raw = alg_gap_weights_and_min(
             d2_s,
             _alg_temp(self.beta_struct_raw.to(wd)).view(1, -1, 1, 1),
             log2_power=self.cfg.attn_log2_power,
             mask=valid_past,
+            assume_nonempty_rows=True,
         )
-        min_s = d2_s.masked_fill(~valid_past, float("inf")).amin(dim=-1).clamp_min(0.0)
-        return a_s, min_s
+        return a_s, min_s_raw.squeeze(-1).clamp_min(0.0)
 
     @staticmethod
     def _addr_lookup(state: MediatorState, source: MediatorState) -> _AddrLookup:
@@ -619,9 +620,9 @@ class RecursiveMediatorLayer(nn.Module):
         u_stack = torch.stack([state.active_addr, _left_shift_one(source.active_addr)], dim=1)  # (B, 2, L, L)
         pop_raw = torch.matmul(u_stack, source.parent_addr.unsqueeze(1))  # (B, 2, L, L)
         pop_valid = pop_raw.sum(dim=-1)  # (B, 2, L) in [0, 1]
-        pop_u = pop_raw + (1.0 - pop_valid.unsqueeze(-1)) * torch.eye(seq_len, device=dev, dtype=wd).view(
-            1, 1, seq_len, seq_len
-        )
+        pop_u = pop_raw + (1.0 - pop_valid.unsqueeze(-1)) * cached_eye_float(
+            seq_len, dev, wd
+        ).view(1, 1, seq_len, seq_len)
         d_shape = (bsz, 2, *source.description.shape[1:])
         return _AddrLookup(
             u_stack=u_stack,
@@ -658,7 +659,7 @@ class RecursiveMediatorLayer(nn.Module):
         wd = gate.norm_sq.dtype
         bsz, seq_len = state.active_addr.shape[:2]
         dev = state.active_addr.device
-        own_eye = torch.eye(seq_len, device=dev, dtype=wd).unsqueeze(0).expand(bsz, -1, -1)
+        own_eye = cached_eye_float(seq_len, dev, wd).unsqueeze(0).expand(bsz, -1, -1)
         min_s_t = ctx.min_d2_s.transpose(1, 2)
         pop_pen = 0.5 * (1.0 - ctx.addr.pop_valid.transpose(1, 2))
         u_pen = torch.cat([torch.zeros((bsz, seq_len, 2), device=dev, dtype=wd), min_s_t, pop_pen], dim=-1)
@@ -888,6 +889,21 @@ class _EvidenceWriteGate(nn.Module):
 
 
 @dataclass(frozen=True, slots=True)
+class _PreparedHopBank:
+    """Hop-invariant witness penalties, boundary probabilities, and valid mask reused across hops."""
+
+    wf: _WitnessFrame
+    vx_sq: Tensor
+    base_fwd: Tensor
+    base_inv: Tensor
+    b_probs: Tensor | None
+    valid_mask: Tensor
+    z_c: Tensor
+    d_c: Tensor
+    g_norm: Tensor
+
+
+@dataclass(frozen=True, slots=True)
 class _HopSelectionInputs:
     """Bundled forward/inverse candidates, min distances, and dispersions for hop selection."""
 
@@ -957,18 +973,78 @@ class ConstructedWitnessLayer(nn.Module):
         g_norm = (wf.scale_z.to(wd) ** 2) * (float(self.cfg.gate_channels) / float(self.cfg.num_channels))
         return wf.z0 - mu_z, state.description - mu_z, g_norm
 
-    def _struct_pens(self, state: MediatorState, wf: _WitnessFrame) -> tuple[Tensor, Tensor, Tensor]:
-        """Compute entity-blind `(comp_pen, dir_fwd, dir_inv)` strictly from `Z` and `D`."""
-        wd = work_float_dtype(state.description.dtype)
-        z_c, d_c, g_norm = self._struct_centered(state, wf)
-
+    def _struct_pens(self, z_c: Tensor, d_c: Tensor, g_norm: Tensor) -> tuple[Tensor, Tensor]:
+        wd = g_norm.dtype
         comp_z = _project_heads(self.w_comp_z, z_c) + _project_heads(self.w_comp_d, d_c)
         dir_fz = _project_heads(self.w_dir_fwd_z, z_c) + _project_heads(self.w_dir_fwd_d, d_c)
         dir_iz = _project_heads(self.w_dir_inv_z, z_c) + _project_heads(self.w_dir_inv_d, d_c)
-        comp_pen = safe_div((comp_z.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).unsqueeze(2)  # (B, 1, 1, L)
-        dir_f = safe_div((dir_fz.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).unsqueeze(-1)  # (B, 1, L, 1)
-        dir_i = safe_div((dir_iz.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).unsqueeze(-1)  # (B, 1, L, 1)
-        return comp_pen, dir_f, dir_i
+        comp_pen = safe_div((comp_z.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).unsqueeze(2)
+        dir_f = safe_div((dir_fz.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).unsqueeze(-1)
+        dir_i = safe_div((dir_iz.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).unsqueeze(-1)
+        return comp_pen + dir_f, comp_pen + dir_i
+
+    def prepare_hop_bank(self, state: MediatorState, wf: _WitnessFrame) -> _PreparedHopBank:
+        """Precompute hop-invariant structural penalties, relation distances, and boundary once."""
+        wd = work_float_dtype(state.referent.dtype)
+        vx_sq = wf.scale_x.to(wd) ** 2
+        z_c, d_c, g_norm = self._struct_centered(state, wf)
+        base_fwd, base_inv = self._struct_pens(z_c, d_c, g_norm)
+        if self.cfg.use_relation_match:
+            lam_r = alg_positive(self.lambda_rel_raw.to(wd))
+            rel_h = state.relation.unsqueeze(1)
+            d2_rel = lam_r * safe_div(pairwise_point_dist_sq(rel_h, rel_h), vx_sq)
+            base_fwd = torch.add(base_fwd, d2_rel)
+            base_inv = torch.add(base_inv, d2_rel)
+        if self.cfg.recency_tiebreak > 0.0:
+            tie = (0.25 * self.cfg.recency_tiebreak) * _length_free_causal_age(
+                state.referent.shape[1], alg_positive(self.tau_witness_raw.to(wd)).view(1), wd
+            )
+            base_fwd = torch.add(base_fwd, tie)
+            base_inv = torch.add(base_inv, tie)
+        b_probs: Tensor | None = None
+        if self.learned_boundary is not None:
+            bnd_pen, b_probs = self.learned_boundary.penalty_and_probs(z_c, d_c, g_norm)
+            base_fwd = torch.add(base_fwd, bnd_pen)
+            base_inv = torch.add(base_inv, bnd_pen)
+        return _PreparedHopBank(
+            wf=wf,
+            vx_sq=vx_sq,
+            base_fwd=base_fwd,
+            base_inv=base_inv,
+            b_probs=b_probs,
+            valid_mask=_query_fact_mask(wf.token_ids, self.cfg.wh_token_ids),
+            z_c=z_c,
+            d_c=d_c,
+            g_norm=g_norm,
+        )
+
+    @staticmethod
+    def _hop_dists(
+        q_cur: Tensor,
+        state: MediatorState,
+        bank: _PreparedHopBank,
+        *,
+        prev_alpha: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Compute forward/inverse joint fixed-metric witness distances `(B, 1, L, L)`."""
+        wd = bank.vx_sq.dtype
+        q_h = q_cur.unsqueeze(1)
+        d2_fwd = safe_div(pairwise_point_dist_sq(q_h, state.partner.unsqueeze(1)), bank.vx_sq) + bank.base_fwd
+        d2_inv = safe_div(pairwise_point_dist_sq(q_h, state.referent.unsqueeze(1)), bank.vx_sq) + bank.base_inv
+        if prev_alpha is not None:
+            # Pure-Euclidean anti-reversal: penalize immediate opposite-direction reuse of same clause.
+            d2_fwd = torch.add(d2_fwd, 2.0 * prev_alpha[1].to(wd))
+            d2_inv = torch.add(d2_inv, 2.0 * prev_alpha[0].to(wd))
+        return d2_fwd, d2_inv
+
+    def _hop_endpoints(self, q_cur: Tensor, state: MediatorState, a_fwd: Tensor, a_inv: Tensor) -> tuple[Tensor, Tensor]:
+        if self.cfg.use_displacement_transport:
+            r_flat = (state.referent - state.partner).unsqueeze(1).flatten(-2)
+            return q_cur + torch.matmul(a_fwd, r_flat).view_as(q_cur), q_cur - torch.matmul(a_inv, r_flat).view_as(q_cur)
+        return (
+            torch.matmul(a_fwd, state.referent.unsqueeze(1).flatten(-2)).view_as(q_cur),
+            torch.matmul(a_inv, state.partner.unsqueeze(1).flatten(-2)).view_as(q_cur),
+        )
 
     @staticmethod
     def _endpoint_dispersion(alpha: Tensor, values: Tensor, y_out: Tensor, wf: _WitnessFrame) -> Tensor:
@@ -984,58 +1060,10 @@ class ConstructedWitnessLayer(nn.Module):
         mean_v_sq = torch.matmul(alpha.squeeze(1), v_sq.unsqueeze(-1)).squeeze(-1)
         return safe_div((mean_v_sq - y_sq).clamp_min(0.0), wf.scale_x.to(wd) ** 2)
 
-    def _hop_dists(
-        self,
-        q_cur: Tensor,
-        state: MediatorState,
-        wf: _WitnessFrame,
-        *,
-        prev_alpha: tuple[Tensor, Tensor] | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor | None]:
-        """Compute forward/inverse joint fixed-metric witness distances `(B, 1, L, L)` + boundary."""
-        wd = work_float_dtype(q_cur.dtype)
-        vx_sq = wf.scale_x.to(wd) ** 2
-        lam_r = (
-            alg_positive(self.lambda_rel_raw.to(wd))
-            if self.cfg.use_relation_match
-            else q_cur.new_zeros((), dtype=wd)
-        )
-        q_h = q_cur.unsqueeze(1)
-        d2_rel = safe_div(pairwise_point_dist_sq(state.relation.unsqueeze(1), state.relation.unsqueeze(1)), vx_sq)
-        comp_pen, dir_f, dir_i = self._struct_pens(state, wf)
-        d2_fwd = safe_div(pairwise_point_dist_sq(q_h, state.partner.unsqueeze(1)), vx_sq) + lam_r * d2_rel + comp_pen + dir_f
-        d2_inv = safe_div(pairwise_point_dist_sq(q_h, state.referent.unsqueeze(1)), vx_sq) + lam_r * d2_rel + comp_pen + dir_i
-        if self.cfg.recency_tiebreak > 0.0:
-            tie = (0.25 * self.cfg.recency_tiebreak) * _length_free_causal_age(
-                q_cur.shape[1], alg_positive(self.tau_witness_raw.to(wd)).view(1), wd
-            )
-            d2_fwd = torch.add(d2_fwd, tie)
-            d2_inv = torch.add(d2_inv, tie)
-        b_probs: Tensor | None = None
-        if self.learned_boundary is not None:
-            bnd_pen, b_probs = self.learned_boundary.penalty_and_probs(*self._struct_centered(state, wf))
-            d2_fwd = torch.add(d2_fwd, bnd_pen)
-            d2_inv = torch.add(d2_inv, bnd_pen)
-        if prev_alpha is not None:
-            # Pure-Euclidean anti-reversal: penalize immediate opposite-direction reuse of same clause.
-            d2_fwd = torch.add(d2_fwd, 2.0 * prev_alpha[1].to(wd))
-            d2_inv = torch.add(d2_inv, 2.0 * prev_alpha[0].to(wd))
-        return d2_fwd, d2_inv, b_probs
-
-    def _hop_endpoints(self, q_cur: Tensor, state: MediatorState, a_fwd: Tensor, a_inv: Tensor) -> tuple[Tensor, Tensor]:
-        if self.cfg.use_displacement_transport:
-            r_flat = (state.referent - state.partner).unsqueeze(1).flatten(-2)
-            return q_cur + torch.matmul(a_fwd, r_flat).view_as(q_cur), q_cur - torch.matmul(a_inv, r_flat).view_as(q_cur)
-        return (
-            torch.matmul(a_fwd, state.referent.unsqueeze(1).flatten(-2)).view_as(q_cur),
-            torch.matmul(a_inv, state.partner.unsqueeze(1).flatten(-2)).view_as(q_cur),
-        )
-
     def _select_hop_output(
         self,
         q_cur: Tensor,
-        state: MediatorState,
-        wf: _WitnessFrame,
+        bank: _PreparedHopBank,
         sel: _HopSelectionInputs,
         *,
         is_followup_hop: bool,
@@ -1053,8 +1081,12 @@ class ConstructedWitnessLayer(nn.Module):
             ).sum(dim=2)
             d_star = dir_w[:, :, 0] * sel.min_fwd + dir_w[:, :, 1] * sel.min_inv
             u_disp = dir_w[:, :, 0] * sel.disp_fwd + dir_w[:, :, 1] * sel.disp_inv
-            z_c, d_c, g_norm = self._struct_centered(state, wf)
-            return pred, self.evidence_gate.write_gate(z_c, d_c, g_norm, d_star, u_disp), dir_w, u_disp
+            return (
+                pred,
+                self.evidence_gate.write_gate(bank.z_c, bank.d_c, bank.g_norm, d_star, u_disp),
+                dir_w,
+                u_disp,
+            )
 
         use_null = is_followup_hop or self.cfg.allow_null_hop0
         if use_null:
@@ -1070,35 +1102,48 @@ class ConstructedWitnessLayer(nn.Module):
         u_disp = gate_w[:, :, 0] * sel.disp_fwd + gate_w[:, :, 1] * sel.disp_inv
         return pred, hop_conf, gate_w, u_disp
 
-    def forward_hop_traced(
+    def forward_hop_with_bank(
         self,
         q_cur: Tensor,
         state: MediatorState,
-        wf: _WitnessFrame,
+        bank: _PreparedHopBank,
         *,
         is_followup_hop: bool,
         prev_alpha: tuple[Tensor, Tensor] | None = None,
     ) -> WitnessHopTrace:
-        """Run one joint witness retrieval hop returning full observable `WitnessHopTrace`."""
-        d2_fwd, d2_inv, b_probs = self._hop_dists(q_cur, state, wf, prev_alpha=prev_alpha)
-        valid_mask = _query_fact_mask(wf.token_ids, self.cfg.wh_token_ids)
+        """Run one witness retrieval hop reusing a precomputed `_PreparedHopBank`."""
+        d2_fwd, d2_inv = self._hop_dists(q_cur, state, bank, prev_alpha=prev_alpha)
         beta_m = _alg_temp(self.beta_match_raw.to(d2_fwd.dtype)).view(1, 1, 1, 1)
-        a_fwd = alg_gap_weights(d2_fwd, beta_m, log2_power=self.cfg.attn_log2_power, mask=valid_mask)
-        a_inv = alg_gap_weights(d2_inv, beta_m, log2_power=self.cfg.attn_log2_power, mask=valid_mask)
+        a_fwd, min_fwd_raw = alg_gap_weights_and_min(
+            d2_fwd,
+            beta_m,
+            log2_power=self.cfg.attn_log2_power,
+            mask=bank.valid_mask,
+            assume_nonempty_rows=True,
+        )
+        a_inv, min_inv_raw = alg_gap_weights_and_min(
+            d2_inv,
+            beta_m,
+            log2_power=self.cfg.attn_log2_power,
+            mask=bank.valid_mask,
+            assume_nonempty_rows=True,
+        )
         y_fwd, y_inv = self._hop_endpoints(q_cur, state, a_fwd.to(q_cur.dtype), a_inv.to(q_cur.dtype))
         sel = _HopSelectionInputs(
             y_fwd=y_fwd,
             y_inv=y_inv,
-            min_fwd=d2_fwd.masked_fill(~valid_mask, float("inf")).amin(dim=-1).squeeze(1),
-            min_inv=d2_inv.masked_fill(~valid_mask, float("inf")).amin(dim=-1).squeeze(1),
-            disp_fwd=self._endpoint_dispersion(a_fwd, state.referent, y_fwd, wf),
-            disp_inv=self._endpoint_dispersion(a_inv, state.partner, y_inv, wf),
+            min_fwd=min_fwd_raw.squeeze(-1).squeeze(1),
+            min_inv=min_inv_raw.squeeze(-1).squeeze(1),
+            disp_fwd=self._endpoint_dispersion(a_fwd, state.referent, y_fwd, bank.wf),
+            disp_inv=self._endpoint_dispersion(a_inv, state.partner, y_inv, bank.wf),
         )
-        pred, conf, dir_w, u_disp = self._select_hop_output(q_cur, state, wf, sel, is_followup_hop=is_followup_hop)
+        pred, conf, dir_w, u_disp = self._select_hop_output(
+            q_cur, bank, sel, is_followup_hop=is_followup_hop
+        )
         return WitnessHopTrace(
             pred_pts=pred,
             match_conf=conf,
-            boundary_probs=b_probs,
+            boundary_probs=bank.b_probs,
             alpha_fwd=a_fwd,
             alpha_inv=a_inv,
             dir_weights=dir_w,
@@ -1112,9 +1157,13 @@ class ConstructedWitnessLayer(nn.Module):
         wf: _WitnessFrame,
         *,
         is_followup_hop: bool,
+        bank: _PreparedHopBank | None = None,
     ) -> Tensor:
         """Run one forward/inverse joint witness retrieval hop."""
-        return self.forward_hop_traced(q_cur, state, wf, is_followup_hop=is_followup_hop).pred_pts
+        eff_bank = self.prepare_hop_bank(state, wf) if bank is None else bank
+        return self.forward_hop_with_bank(
+            q_cur, state, eff_bank, is_followup_hop=is_followup_hop
+        ).pred_pts
 
 
 @final
@@ -1215,8 +1264,9 @@ class RecursiveMediatorAROLM(nn.Module):
         """Run joint witness traversal from any constructed `MediatorState`."""
         q_cur = state.referent
         hops = self.cfg.n_witness_hops if n_hops is None else n_hops
+        bank = self.witness.prepare_hop_bank(state, wf)
         for hop_idx in range(hops):
-            q_cur = self.witness.forward_hop(q_cur, state, wf, is_followup_hop=hop_idx > 0)
+            q_cur = self.witness.forward_hop(q_cur, state, wf, is_followup_hop=hop_idx > 0, bank=bank)
         return q_cur
 
     @staticmethod
@@ -1224,7 +1274,7 @@ class RecursiveMediatorAROLM(nn.Module):
         """Initialize the base round-0 `(E, S, R, D, U, P, V_p)` workspace state."""
         wd = work_float_dtype(x0.dtype)
         bsz, seq_len = x0.shape[:2]
-        init_addr = torch.eye(seq_len, device=x0.device, dtype=wd).unsqueeze(0).expand(bsz, -1, -1)
+        init_addr = cached_eye_float(seq_len, x0.device, wd).unsqueeze(0).expand(bsz, -1, -1)
         return MediatorState(
             referent=x0,
             partner=x0,
@@ -1436,9 +1486,12 @@ class RecursiveMediatorBranch(nn.Module):
         match_conf = torch.zeros(wf.token_ids.shape, device=wf.token_ids.device, dtype=work_float_dtype(q_cur.dtype))
         hop_traces: list[WitnessHopTrace] = []
         prev_alpha: tuple[Tensor, Tensor] | None = None
+        if hops <= 0:
+            return q_cur, match_conf, hop_traces
+        bank = self.witness.prepare_hop_bank(state, wf)
         for hop_idx in range(hops):
-            ht = self.witness.forward_hop_traced(
-                q_cur, state, wf, is_followup_hop=hop_idx > 0, prev_alpha=prev_alpha
+            ht = self.witness.forward_hop_with_bank(
+                q_cur, state, bank, is_followup_hop=hop_idx > 0, prev_alpha=prev_alpha
             )
             q_cur = ht.pred_pts
             match_conf = ht.match_conf if self.cfg.use_evidence_gate else torch.maximum(match_conf, ht.match_conf)

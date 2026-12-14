@@ -28,6 +28,7 @@ from aro.geometry import (
     alg_tanh,
     bipolar_pair_dist_sq,
     bounded_norm_ratio,
+    cached_causal_mask,
     causal_or_global_centroid,
     channel_pairwise_dist_sq,
     cosine_sim_dimless,
@@ -179,10 +180,18 @@ class AlgebraicGapKernel(nn.Module):
         d2_hat: Tensor,
         beta_raw: nn.Parameter,
         valid_mask: Tensor | None,
+        *,
+        assume_nonempty_rows: bool = False,
     ) -> Tensor:
         """Compute normalized sec. 13-gap algebraic weights `(B, H, L, L)`."""
         beta = alg_positive(beta_raw.to(d2_hat.dtype)).view(1, self.n_heads, 1, 1)
-        return alg_gap_weights(d2_hat, beta, log2_power=self.log2_power, mask=valid_mask)
+        return alg_gap_weights(
+            d2_hat,
+            beta,
+            log2_power=self.log2_power,
+            mask=valid_mask,
+            assume_nonempty_rows=assume_nonempty_rows,
+        )
 
 
 def apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
@@ -279,38 +288,35 @@ class _ScalarAttentionBranch(nn.Module):
         s: Tensor,
         work_dtype: torch.dtype,
     ) -> tuple[Tensor, Tensor]:
-        """Fuse full `n_heads` squared scalar metric into `d2_hat` without redundant sqrt."""
+        """Fuse full `n_heads` squared scalar metric into `d2_hat` and return projected scalar values."""
         s_normed = self.s_norm.forward(s)
         batch, seq_len, _ = s_normed.shape
+        w_mv = torch.cat([self.w_s_metric.weight, self.w_s_v.weight], dim=0).to(s_normed.dtype)
+        sm_flat, sv_flat = fn.linear(s_normed, w_mv).chunk(2, dim=-1)
         sm = (
-            self.w_s_metric.forward(s_normed)
-            .view(batch, seq_len, self.n_heads, self.s_head_dim)
+            sm_flat.view(batch, seq_len, self.n_heads, self.s_head_dim)
             .permute(0, 2, 1, 3)
             .unsqueeze(-2)
         )
+        sv = sv_flat.view(batch, seq_len, self.n_heads, self.s_head_dim).permute(0, 2, 1, 3)
         d2_s = channel_pairwise_dist_sq(sm)
         lam_s = (
             alg_positive(self.log_lambda_s.to(work_dtype))
             if self.use_algebraic
             else torch.exp(self.log_lambda_s.clamp(-4.0, 2.0)).to(work_dtype)
         ).view(1, self.n_heads, 1, 1)
-        return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_head_dim), s_normed
+        return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_head_dim), sv
 
     def update(
         self,
         s: Tensor,
-        s_normed: Tensor,
+        sv: Tensor,
         alpha: Tensor,
         d_pair: tuple[Tensor, Tensor],
     ) -> Tensor:
-        """Aggregate scalar values and dimensionless gap stats `(d_hat, d2_hat)`."""
+        """Aggregate pre-projected scalar values and dimensionless gap stats `(d_hat, d2_hat)`."""
         d_hat, d2_hat = d_pair
         batch, seq_len, _ = s.shape
-        sv = (
-            self.w_s_v.forward(s_normed)
-            .view(batch, seq_len, self.n_heads, self.s_head_dim)
-            .permute(0, 2, 1, 3)
-        )
         s_agg = (
             torch.matmul(alpha.to(sv.dtype), sv)
             .permute(0, 2, 1, 3)
@@ -332,9 +338,7 @@ def _valid_attention_mask(
     """Combine optional causal lower-triangular mask and explicit `attn_mask` (`True` = valid)."""
     valid = attn_mask
     if causal:
-        lower = torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool)).view(
-            1, 1, seq_len, seq_len
-        )
+        lower = cached_causal_mask(seq_len, device)
         valid = lower if valid is None else (valid & lower)
     return valid
 
@@ -467,20 +471,26 @@ class MetricGapAttention(nn.Module):
         d_time = gamma_t * d_scale * phi.view(1, 1, seq_len, seq_len)
         return d2_sem + d_time * d_time
 
+    def _project_uv(self, x_rel: Tensor) -> tuple[Tensor, Tensor]:
+        batch, seq_len, _, dim = x_rel.shape
+        m_total = self.n_metric_heads * self.metric_head_ch
+        uv = _apply_channel_matrix(torch.cat([self.w_proj, self.w_v], dim=0), x_rel)
+        u_raw = uv[:, :, :m_total]
+        v_ch = uv[:, :, m_total:]
+        u = u_raw.view(batch, seq_len, self.n_metric_heads, self.metric_head_ch, dim).permute(
+            0, 2, 1, 3, 4
+        )
+        return u, v_ch.view(batch, seq_len, self.n_heads, self.head_ch, dim)
+
     def _compute_normalized_distances_sq(
         self,
         x_rel: Tensor,
         ref_scale: Tensor | None,
         frame_axes: Tensor | None,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | None]:
-        """Compute `(d2_sem, d2_hat, d_scale, u, r_pos)` without premature sqrt."""
-        batch, seq_len, _, dim = x_rel.shape
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | None, Tensor]:
+        """Compute `(d2_sem, d2_hat, d_scale, u, r_pos, v_raw)` with one packed `w_proj`/`w_v` GEMM."""
         work_dtype = work_float_dtype(x_rel.dtype)
-        u = (
-            _apply_channel_matrix(self.w_proj, x_rel)
-            .view(batch, seq_len, self.n_metric_heads, self.metric_head_ch, dim)
-            .permute(0, 2, 1, 3, 4)
-        )
+        u, v_raw = self._project_uv(x_rel)
         d2_unshifted = channel_pairwise_dist_sq(u)
         head_ref = self._head_reference_scale(ref_scale, work_dtype)
         d_scale_m = pairwise_rms_scale(
@@ -495,7 +505,7 @@ class MetricGapAttention(nn.Module):
             d_scale = d_scale_m
 
         d2_total = self._apply_time_ruler(d2_sem, d_scale, work_dtype)
-        return d2_sem, safe_div(d2_total, d_scale * d_scale), d_scale, u, r_pos
+        return d2_sem, safe_div(d2_total, d_scale * d_scale), d_scale, u, r_pos, v_raw
 
     def _compute_exp_weights(
         self,
@@ -526,7 +536,12 @@ class MetricGapAttention(nn.Module):
         valid = _valid_attention_mask(
             d2_hat.shape[-1], causal=self.cfg.causal, attn_mask=attn_mask, device=d2_hat.device
         )
-        alpha = kernel.weights(d2_hat, beta_raw, valid)
+        alpha = kernel.weights(
+            d2_hat,
+            beta_raw,
+            valid,
+            assume_nonempty_rows=attn_mask is None,
+        )
         if self.training and self.cfg.dropout > 0.0:
             return fn.dropout(alpha, p=self.cfg.dropout, training=True)
         return alpha
@@ -571,13 +586,10 @@ class MetricGapAttention(nn.Module):
         return d2_hat_2, alpha_step2, telemetry
 
     def _aggregate_vectors(
-        self, x: Tensor, x_rel: Tensor, alpha: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
+        self, x: Tensor, v_raw: Tensor, alpha: Tensor
+    ) -> tuple[Tensor, Tensor]:
         """Aggregate displacement vectors `sum_j alpha_ij (V_j - V_i)` equivariantly."""
         batch, seq_len, _, dim = x.shape
-        v_raw = _apply_channel_matrix(self.w_v, x_rel).view(
-            batch, seq_len, self.n_heads, self.head_ch, dim
-        )
         v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
         agg_flat = torch.matmul(alpha.to(v_flat.dtype), v_flat) - v_flat
         agg = (
@@ -586,7 +598,7 @@ class MetricGapAttention(nn.Module):
             .reshape(batch, seq_len, self.n_heads * self.head_ch, dim)
         )
         dx = _apply_channel_matrix(self.w_out, agg)
-        return x + self.res_alpha_vec.to(x.dtype) * dx, v_raw, agg
+        return x + self.res_alpha_vec.to(x.dtype) * dx, agg
 
     def _attention_core(
         self,
@@ -598,13 +610,13 @@ class MetricGapAttention(nn.Module):
         work_dtype = work_float_dtype(x.dtype)
         # Subtract strictly causal position-0 anchor once and reuse across metric & value projections.
         x_rel = x - x[:, :1, :, :]
-        d2_sem, d2_hat, d_scale, u, r_pos = self._compute_normalized_distances_sq(
+        d2_sem, d2_hat, d_scale, u, r_pos, v_proj = self._compute_normalized_distances_sq(
             x_rel, call.ref_scale, call.frame_axes
         )
 
-        s_normed: Tensor | None = None
+        sv: Tensor | None = None
         if self.scalar_branch is not None and s is not None:
-            d2_hat, s_normed = self.scalar_branch.fuse_metric_sq(d2_hat, s, work_dtype)
+            d2_hat, sv = self.scalar_branch.fuse_metric_sq(d2_hat, s, work_dtype)
 
         mid_tel: _MidpointTelemetry | None = None
         if isinstance(self.radial_kernel, AlgebraicGapKernel):
@@ -619,15 +631,15 @@ class MetricGapAttention(nn.Module):
                     self.radial_kernel.beta_refine_raw,
                     call.attn_mask,
                 )
-            d_hat = safe_sqrt(d2_hat) if (call.need_d_hat or s_normed is not None) else d2_hat
+            d_hat = safe_sqrt(d2_hat) if (call.need_d_hat or sv is not None) else d2_hat
         else:
             d_hat = safe_sqrt(d2_hat)
             alpha = self._compute_exp_weights(self.radial_kernel, d_hat, call.attn_mask)
 
-        x_out, v_proj, agg = self._aggregate_vectors(x, x_rel, alpha)
+        x_out, agg = self._aggregate_vectors(x, v_proj, alpha)
         s_out = (
-            self.scalar_branch.update(s, s_normed, alpha, (d_hat, d2_hat))
-            if (self.scalar_branch is not None and s is not None and s_normed is not None)
+            self.scalar_branch.update(s, sv, alpha, (d_hat, d2_hat))
+            if (self.scalar_branch is not None and s is not None and sv is not None)
             else s
         )
         return (
@@ -835,8 +847,7 @@ class GeometricEquivariantBlock(nn.Module):
         # channel matrices `w1, w2, w3` is a neural FFN choice for per-token nonlinearity.
         work_dtype = work_float_dtype(x.dtype)
         vc = x - causal_or_global_centroid(x, causal=self.cfg.causal)
-        u = _apply_channel_matrix(self.w1, vc)
-        k = _apply_channel_matrix(self.w2, vc)
+        u, k = _apply_channel_matrix(torch.cat([self.w1, self.w2], dim=0), vc).chunk(2, dim=2)
 
         cos_theta, nu, nk = cosine_sim_dimless(u.to(work_dtype), k.to(work_dtype))
         g1, g2, s_normed = self._compute_gates(cos_theta, s, work_dtype)

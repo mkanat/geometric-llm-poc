@@ -29,9 +29,12 @@ from aro.geometry import qr_orthonormal_rows, work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
+    adamw_is_fused,
     backward_loss,
+    build_adamw,
     configure_cpu_threads,
     configure_highest_precision,
+    ensure_adamw_fused_flag,
     resolve_device,
     resolve_precision_dtype,
     seed_all,
@@ -661,6 +664,7 @@ def _restore_resume_state(
         )
     _ = rt.model.load_state_dict(cast("dict[str, Tensor]", raw["model_state"]))
     rt.opt.load_state_dict(cast("dict[str, object]", raw["optimizer_state"]))
+    ensure_adamw_fused_flag(rt.opt, expected_fused=rt.expected_fused)
     random.setstate(cast("tuple[object, ...]", raw["python_rng_state"]))
     torch.set_rng_state(cast("Tensor", raw["torch_cpu_rng_state"]))
     cuda_rng = raw.get("torch_cuda_rng_state")
@@ -703,7 +707,7 @@ def _evaluate_dev_tier_a(
     dev: torch.device,
 ) -> float:
     _ = model.eval()
-    total_nll = 0.0
+    total_nll_t = torch.zeros((), device=dev, dtype=resolve_precision_dtype(spec.precision))
     cursor = 0
     total_chunks = spec.eval_batches * spec.grad_accum_steps
     for _ in range(total_chunks):
@@ -716,9 +720,9 @@ def _evaluate_dev_tier_a(
             loss = compute_lm_loss(
                 logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
             )
-        total_nll += float(loss.item())
+        total_nll_t += loss.detach()
     _ = model.train(mode=True)
-    return total_nll / float(total_chunks)
+    return float(total_nll_t.item()) / float(total_chunks)
 
 
 def _eager_accum_step(
@@ -753,7 +757,10 @@ def _maybe_compile_scaling_model(
 @dataclass(slots=True)
 class _SegmentRuntime:
     model: AROLanguageModel | StandardGPTBaseline
-    opt: torch.optim.Optimizer
+    opt: torch.optim.AdamW
+    expected_fused: bool
+    trainable_params: list[torch.nn.Parameter]
+    schedule: WsdSchedule
     loss_fn: Callable[[Tensor, Tensor], Tensor]
     graph_runner: CudaGraphStepRunner | None
     train_data: Tensor
@@ -779,21 +786,17 @@ def _prepare_segment_runtime(
 
     corpus_dir = data_root / spec.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir)
-    train_data = load_token_tensor(corpus_dir / manifest.train.filename)
-    dev_data = load_token_tensor(corpus_dir / manifest.dev.filename)
-
     model = init_scaling_model(spec).to(device=dev, dtype=resolve_precision_dtype(spec.precision))
     _ = model.train(mode=True)
     fwd_fn = _maybe_compile_scaling_model(model, use_compile=spec.use_compile)
     loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(
+    opt = build_adamw(
         trainable_params,
         lr=spec.peak_lr,
         betas=(0.9, spec.beta2),
         weight_decay=spec.weight_decay,
     )
-
     graph_runner: CudaGraphStepRunner | None = None
     if spec.use_cuda_graph and dev.type == "cuda":
         sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
@@ -803,10 +806,19 @@ def _prepare_segment_runtime(
     return _SegmentRuntime(
         model=model,
         opt=opt,
+        expected_fused=adamw_is_fused(opt),
+        trainable_params=trainable_params,
+        schedule=WsdSchedule(
+            peak_lr=spec.peak_lr,
+            min_lr=spec.resolved_min_lr,
+            warmup_steps=spec.warmup_steps,
+            cooldown_start_step=spec.cooldown_start_step,
+            cooldown_steps=spec.cooldown_steps,
+        ),
         loss_fn=loss_fn,
         graph_runner=graph_runner,
-        train_data=train_data,
-        dev_data=dev_data,
+        train_data=load_token_tensor(corpus_dir / manifest.train.filename),
+        dev_data=load_token_tensor(corpus_dir / manifest.dev.filename),
         manifest=manifest,
         dev=dev,
         gpu_actual=gpu_actual,
@@ -818,17 +830,8 @@ def _execute_step_update(
     spec: ScalingJobSpec,
     step_idx: int,
     cursor: int,
-) -> tuple[Tensor, float, float, int, int]:
-    lr_now = wsd_lr(
-        step_idx,
-        WsdSchedule(
-            peak_lr=spec.peak_lr,
-            min_lr=spec.resolved_min_lr,
-            warmup_steps=spec.warmup_steps,
-            cooldown_start_step=spec.cooldown_start_step,
-            cooldown_steps=spec.cooldown_steps,
-        ),
-    )
+) -> tuple[Tensor, Tensor, float, int, int]:
+    lr_now = wsd_lr(step_idx, rt.schedule)
     for group in rt.opt.param_groups:
         group["lr"] = lr_now
     microbatches, next_cursor = build_step_microbatches(
@@ -844,10 +847,9 @@ def _execute_step_update(
         loss_t = rt.graph_runner.forward_backward_accum(microbatches)
     else:
         loss_t = _eager_accum_step(rt.loss_fn, rt.opt, microbatches, rt.dev)
-    trainable = [p for p in rt.model.parameters() if p.requires_grad]
-    grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, spec.grad_clip).item())
+    grad_norm_t = torch.nn.utils.clip_grad_norm_(rt.trainable_params, spec.grad_clip).detach()
     step_optimizer(rt.opt)
-    return loss_t, grad_norm, lr_now, next_cursor, eod_count
+    return loss_t, grad_norm_t, lr_now, next_cursor, eod_count
 
 
 @dataclass(slots=True)
@@ -858,10 +860,30 @@ class _SegmentLoopState:
     data_cursor: int
     history: list[TierALogEntry]
     saved_milestones: list[str]
+    clipped_steps_t: Tensor
+    max_grad_norm_t: Tensor
+    nonfinite_any_t: Tensor
     dev_nll: float = 0.0
     dev_bpb: float = 0.0
-    clipped_steps_interval: int = 0
-    max_grad_norm_interval: float = 0.0
+
+
+def _sync_interval_telemetry(
+    st: _SegmentLoopState,
+    loss_t: Tensor,
+    grad_norm_t: Tensor,
+) -> tuple[float, float, int, float]:
+    train_loss = float(loss_t.item())
+    grad_norm = float(grad_norm_t.item())
+    if bool(st.nonfinite_any_t.item()) or not math.isfinite(train_loss) or not math.isfinite(grad_norm):
+        raise RuntimeError(
+            f"Non-finite training state at step {st.global_step}: "
+            + f"loss={train_loss}, grad_norm={grad_norm}"
+        )
+    clipped_interval = int(st.clipped_steps_t.item())
+    max_gn_interval = float(st.max_grad_norm_t.item())
+    _ = st.clipped_steps_t.zero_()
+    _ = st.max_grad_norm_t.zero_()
+    return train_loss, grad_norm, clipped_interval, max_gn_interval
 
 
 def _maybe_log_and_checkpoint(
@@ -869,22 +891,20 @@ def _maybe_log_and_checkpoint(
     spec: ScalingJobSpec,
     st: _SegmentLoopState,
     run_dir: Path,
-    step_metrics: tuple[Tensor, float, float, int, int, float, int],
+    step_metrics: tuple[Tensor, Tensor, float, int, int, float, int],
 ) -> tuple[float, int]:
-    loss_t, grad_norm, lr_now, eod_count, steps_since_eval, last_eval_t, end_target = step_metrics
-    toks_per_step = spec.microbatch_size * spec.grad_accum_steps * spec.seq_len
+    loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target = step_metrics
     milestones = set(spec.milestone_steps)
     is_milestone = st.global_step in milestones or st.global_step == end_target
     if st.global_step == 1 or st.global_step % spec.eval_every == 0 or is_milestone:
-        train_loss = float(loss_t.item())
-        if not math.isfinite(train_loss) or not math.isfinite(grad_norm):
-            raise RuntimeError(
-                f"Non-finite training state at step {st.global_step}: "
-                + f"loss={train_loss}, grad_norm={grad_norm}"
-            )
+        train_loss, grad_norm, clipped_interval, max_gn_interval = _sync_interval_telemetry(
+            st, loss_t, grad_norm_t
+        )
         st.dev_nll = _evaluate_dev_tier_a(rt.model, rt.dev_data, spec, rt.dev)
         st.dev_bpb = compute_bpb(st.dev_nll, rt.manifest.dev.num_tokens, rt.manifest.dev.num_utf8_bytes)
-        tps = float(steps_since_eval * toks_per_step) / max(1e-6, time.perf_counter() - last_eval_t)
+        tps = float(steps_since_eval * spec.microbatch_size * spec.grad_accum_steps * spec.seq_len) / max(
+            1e-6, time.perf_counter() - last_eval_t
+        )
         st.history.append(
             TierALogEntry(
                 step=st.global_step,
@@ -899,14 +919,12 @@ def _maybe_log_and_checkpoint(
                 tokens_per_sec=tps,
                 eod_count=eod_count,
                 grad_clipped=grad_norm > spec.grad_clip,
-                clipped_steps_interval=st.clipped_steps_interval,
-                max_grad_norm_interval=st.max_grad_norm_interval,
+                clipped_steps_interval=clipped_interval,
+                max_grad_norm_interval=max_gn_interval,
             )
         )
         last_eval_t = time.perf_counter()
         steps_since_eval = 0
-        st.clipped_steps_interval = 0
-        st.max_grad_norm_interval = 0.0
 
     if is_milestone:
         ms_path = run_dir / f"step_{st.global_step:06d}.pt"
@@ -1023,7 +1041,18 @@ def run_scaling_segment(
 ) -> ScalingSegmentResult:
     """Execute one resumable WSD scaling segment with Tier A checks and milestone checkpoints."""
     rt = _prepare_segment_runtime(spec, data_root=data_root, device=device)
-    st = _SegmentLoopState(0, 0, 0, 0, [], [])
+    prec_dt = resolve_precision_dtype(spec.precision)
+    st = _SegmentLoopState(
+        0,
+        0,
+        0,
+        0,
+        [],
+        [],
+        clipped_steps_t=torch.zeros((), device=rt.dev, dtype=torch.long),
+        max_grad_norm_t=torch.zeros((), device=rt.dev, dtype=prec_dt),
+        nonfinite_any_t=torch.zeros((), device=rt.dev, dtype=torch.bool),
+    )
     if spec.resume_from is not None:
         (
             st.global_step,
@@ -1043,21 +1072,22 @@ def run_scaling_segment(
     steps_since_eval = 0
 
     for step in range(start_step + 1, end_target + 1):
-        loss_t, grad_norm, lr_now, st.data_cursor, eod_count = _execute_step_update(
+        loss_t, grad_norm_t, lr_now, st.data_cursor, eod_count = _execute_step_update(
             rt, spec, step - 1, st.data_cursor
         )
         st.global_step = step
         st.tokens_seen += toks_per_step
         st.distinct_tokens = min(st.tokens_seen, rt.manifest.train.num_tokens)
-        st.clipped_steps_interval += int(grad_norm > spec.grad_clip)
-        st.max_grad_norm_interval = max(st.max_grad_norm_interval, grad_norm)
+        st.clipped_steps_t += (grad_norm_t > spec.grad_clip).to(torch.long)
+        st.max_grad_norm_t = torch.maximum(st.max_grad_norm_t, grad_norm_t.to(prec_dt))
+        st.nonfinite_any_t |= (~torch.isfinite(loss_t)) | (~torch.isfinite(grad_norm_t))
         steps_since_eval += 1
         last_eval_t, steps_since_eval = _maybe_log_and_checkpoint(
             rt,
             spec,
             st,
             run_dir,
-            (loss_t, grad_norm, lr_now, eod_count, steps_since_eval, last_eval_t, end_target),
+            (loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target),
         )
 
     return _finalize_segment_result(

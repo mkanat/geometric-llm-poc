@@ -13,10 +13,15 @@ Implements the pre-registered Step 3B controls in `src/aro/PHASE3.md`:
     1-hop `outdeg_R(dest_R(s))` on `{d=2, d=3}` at exact 50.0%.
   - `P1_eq / P2_eq / P3_eq`: exact 48:49:50 BPE lengths in 1:2:1 proportions, equalized jointly
     with query length (3 BPE tokens) and clause count (9 genuine exchangeable clauses), zero fillers.
-  - `SC_multi`: byte-identical 9-clause contexts queried at depths 1-3 with equal-length queries,
-    counterbalanced entity-to-depth assignments, varied query order, and strictly single-clause
-    rendered counterfactuals (`diff_clauses == 1`) redirecting intermediate edges on depths 2-3 so
-    all three terminal candidates retain exact `(total=2, init=1, final=1)` (50.0% frequency baseline).
+  - `SC_multi`: byte-identical 25-clause contexts (`128` BPE tokens across all 5 templates) using
+    three genuinely non-isomorphic split topologies (`topo_train_distinct_q`, `topo_dev_hub_q`,
+    `topo_test_start_cycle_q`), counterbalanced across four exact-histogram-invariant world types
+    with strictly single-clause rendered counterfactuals (`diff_clauses == 1`). Complete incoming-
+    degree histograms (`in_tot`, `in_R`, `in_Q`, `out_tot`, `total_occ`) are identical across
+    counterfactual depths 1-3 (`33.33%` balanced depth probe), `dest(s_d)` roles are exact across
+    depths 1-3 on both originals and counterfactuals, `Q`-bridge and unique-`in==2` shortcuts are
+    eliminated (`50.0%` / `0` instances), and full `(R, Q)` WL-6 query-blind Bayes accuracy is
+    bounded at `50.0%` on originals, `75.0%` on deep counterfactuals, and `62.5%` combined.
   - `P{d}_var`: crossed variable-unrelated-fact panel varying `extra_unrelated in {0,2,4}` on a
     6-clause base (`total_clauses in {6,8,10}`, exact BPE lengths `33, 43, 53` equal across all
     depths `d in {1,2,3}` so length varies equally by depth).
@@ -215,17 +220,26 @@ class DepthInventoryAudit:
 
 @dataclass(frozen=True, slots=True)
 class SCMultiAudit:
-    """Adversarial shortcut audit for `SC_multi` original and 1-clause deep counterfactuals."""
+    """Adversarial shortcut audit for `SC_multi` original and 1-clause counterfactuals."""
 
     num_groups: int
     max_total_tokens: int
+    topology_invariant: tuple[int, tuple[int, ...], tuple[int, ...]]
     orig_dest_role_mismatch_count: int
-    cf_deep_dest_role_mismatch_count: int
+    cf_dest_role_mismatch_count: int
+    cf_in_degree_histograms_equal: bool
+    cf_in3_depth_probe_acc: float
+    combined_in3_depth_probe_acc: float
+    cf_full_in_hist_depth_probe_acc: float
+    combined_full_in_hist_depth_probe_acc: float
+    cf_deep_q_bridge_acc: float
+    cf_deep_unique_in2_count: int
     orig_terminal_freq_acc: float
     cf_deep_terminal_freq_acc: float
-    cf_deep_unique_in2_acc: float
+    cf_deep_in2_all_acc: float
     cf_deep_in2_r_acc: float
-    cf_deep_sum_in_r_acc: float
+    cf_deep_wl_inf_bayes_acc: float
+    all_deep_wl_inf_bayes_acc: float
     all_deep_worst_degree_acc: float
     passed_sc_multi_gate: bool
 
@@ -523,64 +537,97 @@ def _degree_preserving_swap(
     )
 
 
+def _sc_multi_node_count(topo: DepthTopologyName) -> int:
+    if topo == "topo_train_distinct_q":
+        return 28
+    return 26
+
+
 def _build_sc_multi_edges(
+    topo: DepthTopologyName,
     nodes: Sequence[str],
     idx: int,
 ) -> tuple[tuple[DepthEdge, ...], tuple[str, str, str], tuple[str, str, str]]:
-    """Build 24-clause `MIX_BAL` graph: equal `(4, 1, 3)` roles on orig+cf & no unique `in==2` leak."""
-    # Indices: 0..2=s1..s3, 3..5=m2,m3a,m3b, 6..8=L1..L3, 9..11=x1..x3, 12..14=w1..w3, 15..18=z1..z4, 19..23=q1..q5
-    use_l2 = idx % 2 == 0
-    xk, wk = (nodes[10], nodes[13]) if use_l2 else (nodes[11], nodes[14])
-    xko, wko = (nodes[11], nodes[14]) if use_l2 else (nodes[10], nodes[13])
-    tail_q = (
-        (
-            DepthEdge(nodes[21], xk, 0, is_chain=False),
-            DepthEdge(nodes[22], wko, 0, is_chain=False),
-            DepthEdge(nodes[23], xko, 0, is_chain=False),
+    """Build 25-clause split-topology `SC_multi` graph with exact counterfactual degree-histogram symmetry."""
+    # Indices: 0..2=s1..s3, 3..6=m2,m3a,m3b,n2a, 7..9=L1..L3, 10..13=v1,v2,y3a,y3b,
+    # 14..16=x1..x3, 17..20=a1..a4, 21..24=b1..b4, 25..27=Q targets (u1..u3 / u0 / u2)
+    wt = idx % 4
+    hi_x, lo_x = (nodes[15], nodes[16]) if wt in {0, 2} else (nodes[16], nodes[15])
+    if wt in {0, 1}:
+        # Types A / A_rev: exact (R, Q) automorphism swapping L2<->L3 on cf_d2 (A) and cross-world swap on cf_d3 (A_rev)
+        extra_r = (
+            DepthEdge(nodes[17], hi_x, 16, is_chain=True),
+            DepthEdge(nodes[18], hi_x, 17, is_chain=True),
+            DepthEdge(nodes[19], hi_x, 18, is_chain=True),
+            DepthEdge(nodes[21], nodes[17], 19, is_chain=True),
+            DepthEdge(nodes[22], nodes[17], 20, is_chain=True),
+            DepthEdge(nodes[20], lo_x, 21, is_chain=True),
+            DepthEdge(nodes[23], nodes[20], 22, is_chain=True),
+            DepthEdge(nodes[24], nodes[20], 23, is_chain=True),
         )
-        if (idx % 4) in {0, 1}
-        else (
-            DepthEdge(nodes[21], xk, 0, is_chain=False),
-            DepthEdge(nodes[22], xk, 0, is_chain=False),
-            DepthEdge(nodes[23], wk, 0, is_chain=False),
+    else:
+        # Types B / B_rev: exact (R, Q) automorphism swapping L2<->L3 on cf_d3 (B) and cross-world swap on cf_d2 (B_rev)
+        extra_r = (
+            DepthEdge(nodes[17], hi_x, 16, is_chain=True),
+            DepthEdge(nodes[18], hi_x, 17, is_chain=True),
+            DepthEdge(nodes[21], nodes[17], 18, is_chain=True),
+            DepthEdge(nodes[19], lo_x, 19, is_chain=True),
+            DepthEdge(nodes[20], lo_x, 20, is_chain=True),
+            DepthEdge(nodes[22], nodes[19], 21, is_chain=True),
+            DepthEdge(nodes[23], nodes[19], 22, is_chain=True),
+            DepthEdge(nodes[24], nodes[19], 23, is_chain=True),
         )
-    )
+
+    if topo == "topo_train_distinct_q":
+        q_edges = (
+            DepthEdge(nodes[7], nodes[25], 0, is_chain=False),
+            DepthEdge(nodes[8], nodes[26], 0, is_chain=False),
+            DepthEdge(nodes[9], nodes[27], 0, is_chain=False),
+        )
+    elif topo == "topo_dev_hub_q":
+        q_edges = (
+            DepthEdge(nodes[7], nodes[25], 0, is_chain=False),
+            DepthEdge(nodes[8], nodes[25], 0, is_chain=False),
+            DepthEdge(nodes[9], nodes[25], 0, is_chain=False),
+        )
+    else:
+        # Held-out test topology: R/Q 2-cycle L1 -Q-> x1 -R-> L1 plus shared Q-target u2 preserving L2<->L3 symmetry.
+        q_edges = (
+            DepthEdge(nodes[7], nodes[14], 0, is_chain=False),
+            DepthEdge(nodes[8], nodes[25], 0, is_chain=False),
+            DepthEdge(nodes[9], nodes[25], 0, is_chain=False),
+        )
+
     edges = (
-        DepthEdge(nodes[0], nodes[6], 1, is_chain=True),
+        DepthEdge(nodes[0], nodes[7], 1, is_chain=True),
         DepthEdge(nodes[1], nodes[3], 2, is_chain=True),
-        DepthEdge(nodes[3], nodes[7], 2, is_chain=True),
+        DepthEdge(nodes[3], nodes[8], 2, is_chain=True),
         DepthEdge(nodes[2], nodes[4], 3, is_chain=True),
         DepthEdge(nodes[4], nodes[5], 3, is_chain=True),
-        DepthEdge(nodes[5], nodes[8], 3, is_chain=True),
-        DepthEdge(nodes[9], nodes[6], 10, is_chain=True),
-        DepthEdge(nodes[10], nodes[7], 11, is_chain=True),
-        DepthEdge(nodes[11], nodes[8], 12, is_chain=True),
-        DepthEdge(nodes[12], nodes[6], 13, is_chain=True),
-        DepthEdge(nodes[13], nodes[7], 14, is_chain=True),
-        DepthEdge(nodes[14], nodes[8], 15, is_chain=True),
-        DepthEdge(nodes[15], xk, 16, is_chain=True),
-        DepthEdge(nodes[16], xk, 17, is_chain=True),
-        DepthEdge(nodes[17], wk, 18, is_chain=True),
-        DepthEdge(nodes[18], wk, 19, is_chain=True),
-        DepthEdge(nodes[6], nodes[3], 0, is_chain=False),
-        DepthEdge(nodes[19], nodes[3], 0, is_chain=False),
-        DepthEdge(nodes[7], nodes[4], 0, is_chain=False),
-        DepthEdge(nodes[20], nodes[4], 0, is_chain=False),
-        DepthEdge(nodes[8], nodes[5], 0, is_chain=False),
-        *tail_q,
+        DepthEdge(nodes[5], nodes[9], 3, is_chain=True),
+        DepthEdge(nodes[6], nodes[3], 10, is_chain=True),
+        DepthEdge(nodes[10], nodes[6], 11, is_chain=True),
+        DepthEdge(nodes[11], nodes[6], 12, is_chain=True),
+        DepthEdge(nodes[12], nodes[4], 13, is_chain=True),
+        DepthEdge(nodes[13], nodes[5], 14, is_chain=True),
+        DepthEdge(nodes[14], nodes[7], 15, is_chain=True),
+        DepthEdge(nodes[15], nodes[8], 24, is_chain=True),
+        DepthEdge(nodes[16], nodes[9], 25, is_chain=True),
+        *extra_r,
+        *q_edges,
     )
-    return edges, (nodes[0], nodes[1], nodes[2]), (nodes[6], nodes[7], nodes[8])
+    return edges, (nodes[0], nodes[1], nodes[2]), (nodes[7], nodes[8], nodes[9])
 
 
 def _single_clause_cf_edges(edges: tuple[DepthEdge, ...], depth: int) -> tuple[DepthEdge, ...]:
-    """Strict 1-clause counterfactual edit preserving `(4, 1, 3)` roles and terminal counts on `d=2,3`."""
+    """Strict 1-clause counterfactual edit preserving complete incoming-degree histograms across `d=1,2,3`."""
     mut = list(edges)
     if depth == 1:
         mut[0] = DepthEdge(edges[0].head, edges[5].tail, 1, is_chain=True)
     elif depth == 2:
         mut[1] = DepthEdge(edges[1].head, edges[4].tail, 2, is_chain=True)
     else:
-        mut[4] = DepthEdge(edges[4].head, edges[1].tail, 3, is_chain=True)
+        mut[3] = DepthEdge(edges[3].head, edges[6].head, 3, is_chain=True)
     return tuple(mut)
 
 
@@ -654,8 +701,8 @@ def _build_one_sc_multi_group(
 ) -> SCMultiGroup:
     topo = SPLIT_TOPOLOGY[split]
     gen = _seeded_gen("sc_multi", split, template_name, seed, idx)
-    nodes = _sample_items(_unified_nouns_for_split(split), 24, gen)
-    edges, starts, sinks = _build_sc_multi_edges(nodes, idx)
+    nodes = _sample_items(_unified_nouns_for_split(split), _sc_multi_node_count(topo), gen)
+    edges, starts, sinks = _build_sc_multi_edges(topo, nodes, idx)
     order_t = _perm_indices(len(edges), gen)
     mods: frozenset[int] = frozenset()
     q_perm = _sample_items((1, 2, 3), 3, gen)
@@ -699,7 +746,7 @@ def generate_sc_multi_suite(
     template_name: DepthTemplateName = "train_fixed",
     seed: int = 42,
 ) -> tuple[SCMultiGroup, ...]:
-    """Generate `SC_multi`: byte-identical 24-clause degree-balanced contexts with 1-clause counterfactuals."""
+    """Generate `SC_multi`: byte-identical 25-clause split-topology contexts with 1-clause counterfactuals."""
     if num_groups < 4 or num_groups % 4 != 0:
         raise ValueError(f"num_groups must be a positive multiple of 4, got {num_groups}")
     return tuple(_build_one_sc_multi_group(split, template_name, seed, idx, tokenizer) for idx in range(num_groups))
@@ -1039,6 +1086,107 @@ def audit_depth_surface_shortcuts(
     )
 
 
+def _parse_sc_clauses(ex: DepthExample) -> list[tuple[str, str, str]]:
+    return [(cl.split()[1], cl.rstrip(".").split()[-2], cl.rstrip(".").split()[-1]) for cl in ex.clauses]
+
+
+def _sc_degree_signature(ex: DepthExample) -> tuple[tuple[int, ...], ...]:
+    parsed = _parse_sc_clauses(ex)
+    qv = ex.query_text.split()[-1]
+    in_tot = Counter(o for _s, _v, o in parsed)
+    in_r = Counter(o for _s, v, o in parsed if v == qv)
+    in_q = Counter(o for _s, v, o in parsed if v != qv)
+    out_tot = Counter(s for s, _v, _o in parsed)
+    tot = Counter(n for s, _v, o in parsed for n in (s, o))
+    return (
+        tuple(sorted(in_tot.values())),
+        tuple(sorted(in_r.values())),
+        tuple(sorted(in_q.values())),
+        tuple(sorted(out_tot.values())),
+        tuple(sorted(tot.values())),
+    )
+
+
+def _sc_topology_invariant(ex: DepthExample) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    parsed = _parse_sc_clauses(ex)
+    qv = ex.query_text.split()[-1]
+    nodes = {n for s, _v, o in parsed for n in (s, o)}
+    q_edges = [(s, o) for s, v, o in parsed if v != qv]
+    r_out = Counter(s for s, v, _o in parsed if v == qv)
+    q_in_hist = tuple(sorted(Counter(o for _s, o in q_edges).values()))
+    q_target_out_r = tuple(sorted(r_out[o] for _s, o in q_edges))
+    return len(nodes), q_in_hist, q_target_out_r
+
+
+def _sc_incoming_hist_probe(
+    tr_exs: Sequence[DepthExample],
+    ev_exs: Sequence[DepthExample],
+    *,
+    full_hist: bool,
+) -> float:
+    def _feat(ex: DepthExample) -> tuple[int, ...]:
+        inc = Counter(cl.rstrip(".").split()[-1] for cl in ex.clauses)
+        if not full_hist:
+            return (sum(1 for c in inc.values() if c == 3),)
+        return tuple(sum(1 for c in inc.values() if c == k) for k in range(1, 7))
+
+    all_feats = sorted({_feat(ex) for ex in (*tr_exs, *ev_exs)})
+    f_idx = {f: i for i, f in enumerate(all_feats)}
+    x_tr = torch.zeros((len(tr_exs), len(all_feats)), dtype=torch.float64)
+    x_ev = torch.zeros((len(ev_exs), len(all_feats)), dtype=torch.float64)
+    for r, ex in enumerate(tr_exs):
+        x_tr[(r, f_idx[_feat(ex)])] = 1.0
+    for r, ex in enumerate(ev_exs):
+        x_ev[(r, f_idx[_feat(ex)])] = 1.0
+    y_tr = torch.tensor([ex.depth - 1 for ex in tr_exs], dtype=torch.long)
+    y_ev = torch.tensor([ex.depth - 1 for ex in ev_exs], dtype=torch.long)
+    return _fit_eval_ridge_probe(x_tr, y_tr, x_ev, y_ev)
+
+
+def _sc_wl_rq_bayes_acc(examples: Sequence[DepthExample], *, rounds: int = 6) -> float:
+    """Compute exact Bayes-optimal query-blind accuracy using `rounds`-step `(R, Q)` WL refinement."""
+    by_pair: dict[tuple[int, int], Counter[int]] = {}
+    for ex in examples:
+        parsed = _parse_sc_clauses(ex)
+        qv = ex.query_text.split()[-1]
+        nodes = sorted({n for s, _v, o in parsed for n in (s, o)})
+        in_r: dict[str, list[str]] = {n: [] for n in nodes}
+        out_r: dict[str, list[str]] = {n: [] for n in nodes}
+        in_q: dict[str, list[str]] = {n: [] for n in nodes}
+        out_q: dict[str, list[str]] = {n: [] for n in nodes}
+        for s, v, o in parsed:
+            if v == qv:
+                out_r[s].append(o)
+                in_r[o].append(s)
+            else:
+                out_q[s].append(o)
+                in_q[o].append(s)
+        col: dict[str, int] = {
+            n: hash((len(in_r[n]), len(out_r[n]), len(in_q[n]), len(out_q[n]))) for n in nodes
+        }
+        for _ in range(rounds):
+            col = {
+                n: hash(
+                    (
+                        col[n],
+                        tuple(sorted(col[u] for u in in_r[n])),
+                        tuple(sorted(col[u] for u in out_r[n])),
+                        tuple(sorted(col[u] for u in in_q[n])),
+                        tuple(sorted(col[u] for u in out_q[n])),
+                    )
+                )
+                for n in nodes
+            }
+        ca, cf = col[ex.correct_answer], col[ex.foil_answer]
+        pair_key = (min(ca, cf), max(ca, cf))
+        by_pair.setdefault(pair_key, Counter())[ca] += 1
+    hits = sum(
+        0.5 * sum(cnt.values()) if pair_key[0] == pair_key[1] else float(max(cnt.values()))
+        for pair_key, cnt in by_pair.items()
+    )
+    return hits / float(len(examples))
+
+
 def _score_sc_degree_rule(
     examples: Sequence[DepthExample],
     scorer: Callable[[list[tuple[str, str, str]], str, str], int],
@@ -1046,77 +1194,157 @@ def _score_sc_degree_rule(
     total = 0.0
     for ex in examples:
         q_verb = ex.query_text.split()[-1]
-        parsed = [(cl.split()[1], cl.rstrip(".").split()[-2], cl.rstrip(".").split()[-1]) for cl in ex.clauses]
+        parsed = _parse_sc_clauses(ex)
         va = scorer(parsed, q_verb, ex.correct_answer)
         vf = scorer(parsed, q_verb, ex.foil_answer)
         total += 1.0 if va > vf else (0.5 if va == vf else 0.0)
     return total / float(len(examples))
 
 
-def audit_sc_multi_counterfactuals(groups: tuple[SCMultiGroup, ...]) -> SCMultiAudit:
-    """Audit `SC_multi` against terminal frequency, incoming-degree shortcuts, and role symmetry."""
+def _sc_rule_tf(parsed: list[tuple[str, str, str]], _qv: str, leaf: str) -> int:
+    return sum(1 for _s, _v, o in parsed if o == leaf)
+
+
+def _sc_rule_in2_all(parsed: list[tuple[str, str, str]], _qv: str, leaf: str) -> int:
+    inc = Counter(o for _s, _v, o in parsed)
+    return sum(1 for s, _v, o in parsed if o == leaf and inc[s] == 2)
+
+
+def _sc_rule_in2_r(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    inc = Counter(o for _s, v, o in parsed if v == qv)
+    return sum(1 for s, v, o in parsed if o == leaf and v == qv and inc[s] == 2)
+
+
+def _sc_rule_in3_r(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    inc = Counter(o for _s, v, o in parsed if v == qv)
+    return sum(1 for s, v, o in parsed if o == leaf and v == qv and inc[s] == 3)
+
+
+def _sc_rule_sum_in_r(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    inc = Counter(o for _s, v, o in parsed if v == qv)
+    return sum(inc[s] for s, v, o in parsed if o == leaf and v == qv)
+
+
+def _sc_rule_max_in_all(parsed: list[tuple[str, str, str]], _qv: str, leaf: str) -> int:
+    inc = Counter(o for _s, _v, o in parsed)
+    return max((inc[s] for s, _v, o in parsed if o == leaf), default=0)
+
+
+def _sc_rule_q_bridge(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
+    rin = Counter(o for _s, v, o in parsed if v == qv)
+    mids = {o for s, v, o in parsed if v != qv and rin[s] >= 2 and rin[o] >= 2}
+    return sum(1 for s, v, o in parsed if v == qv and s in mids and o == leaf)
+
+
+_SC_ALL_DEGREE_RULES: tuple[Callable[[list[tuple[str, str, str]], str, str], int], ...] = (
+    _sc_rule_tf,
+    _sc_rule_in2_all,
+    _sc_rule_in2_r,
+    _sc_rule_in3_r,
+    _sc_rule_sum_in_r,
+    _sc_rule_max_in_all,
+    _sc_rule_q_bridge,
+)
+
+
+def _score_sc_degree_suite(
+    orig_deep: Sequence[DepthExample],
+    cf_deep: Sequence[DepthExample],
+) -> tuple[float, float, float, float, float, float, float, float]:
+    all_deep = [*orig_deep, *cf_deep]
+    all_worst = max(
+        max(sc, 1.0 - sc)
+        for fn in _SC_ALL_DEGREE_RULES
+        for sc in (_score_sc_degree_rule(all_deep, fn),)
+    )
+    return (
+        _score_sc_degree_rule(orig_deep, _sc_rule_tf),
+        _score_sc_degree_rule(cf_deep, _sc_rule_tf),
+        _score_sc_degree_rule(cf_deep, _sc_rule_in2_all),
+        _score_sc_degree_rule(cf_deep, _sc_rule_in2_r),
+        _score_sc_degree_rule(cf_deep, _sc_rule_q_bridge),
+        _sc_wl_rq_bayes_acc(cf_deep),
+        _sc_wl_rq_bayes_acc(all_deep),
+        all_worst,
+    )
+
+
+def _sc_depth_probes(
+    fit_groups: tuple[SCMultiGroup, ...],
+    groups: tuple[SCMultiGroup, ...],
+) -> tuple[float, float, float, float]:
+    all_exs = [ex for g in groups for ex in (*g.orig_examples, *g.cf_examples)]
+    cf_all = [ex for g in groups for ex in g.cf_examples]
+    tr_all = [ex for g in fit_groups for ex in (*g.orig_examples, *g.cf_examples)]
+    tr_cf = [ex for g in fit_groups for ex in g.cf_examples]
+    return (
+        _sc_incoming_hist_probe(tr_cf, cf_all, full_hist=False),
+        _sc_incoming_hist_probe(tr_all, all_exs, full_hist=False),
+        _sc_incoming_hist_probe(tr_cf, cf_all, full_hist=True),
+        _sc_incoming_hist_probe(tr_all, all_exs, full_hist=True),
+    )
+
+
+def audit_sc_multi_counterfactuals(
+    groups: tuple[SCMultiGroup, ...],
+    *,
+    train_groups: tuple[SCMultiGroup, ...] | None = None,
+) -> SCMultiAudit:
+    """Audit `SC_multi` against degree-histogram, Q-bridge, unique-in2, WL, and role shortcuts."""
     if not groups:
         raise ValueError("groups must be non-empty")
     orig_deep = [ex for g in groups for ex in g.orig_examples if ex.depth in {2, 3}]
     cf_deep = [ex for g in groups for ex in g.cf_examples if ex.depth in {2, 3}]
-    all_deep = [*orig_deep, *cf_deep]
-    all_exs = [ex for g in groups for ex in (*g.orig_examples, *g.cf_examples)]
-    max_toks = max(ex.total_tokens for ex in all_exs)
+    max_toks = max(ex.total_tokens for g in groups for ex in (*g.orig_examples, *g.cf_examples))
     orig_role_bad = sum(
-        1 for g in groups for ex in g.orig_examples if _queried_clause_role_counts(ex) != (1.0, 4.0, 1.0, 3.0)
+        1 for g in groups for ex in g.orig_examples if _queried_clause_role_counts(ex) != (1.0, 3.0, 1.0, 2.0)
     )
-    cf_role_bad = sum(1 for ex in cf_deep if _queried_clause_role_counts(ex) != (1.0, 4.0, 1.0, 3.0))
-
-    def _tf(parsed: list[tuple[str, str, str]], _qv: str, leaf: str) -> int:
-        return sum(1 for _s, _v, o in parsed if o == leaf)
-
-    def _in2_all(parsed: list[tuple[str, str, str]], _qv: str, leaf: str) -> int:
-        inc = Counter(o for _s, _v, o in parsed)
-        return sum(1 for s, _v, o in parsed if o == leaf and inc[s] == 2)
-
-    def _in2_r(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
-        inc = Counter(o for _s, v, o in parsed if v == qv)
-        return sum(1 for s, v, o in parsed if o == leaf and v == qv and inc[s] == 2)
-
-    def _sum_in_r(parsed: list[tuple[str, str, str]], qv: str, leaf: str) -> int:
-        inc = Counter(o for _s, v, o in parsed if v == qv)
-        return sum(inc[s] for s, v, o in parsed if o == leaf and v == qv)
-
-    def _max_in_all(parsed: list[tuple[str, str, str]], _qv: str, leaf: str) -> int:
-        inc = Counter(o for _s, _v, o in parsed)
-        return max((inc[s] for s, _v, o in parsed if o == leaf), default=0)
-
-    orig_tf = _score_sc_degree_rule(orig_deep, _tf)
-    cf_tf = _score_sc_degree_rule(cf_deep, _tf)
-    cf_in2 = _score_sc_degree_rule(cf_deep, _in2_all)
-    cf_in2_r = _score_sc_degree_rule(cf_deep, _in2_r)
-    cf_sum_r = _score_sc_degree_rule(cf_deep, _sum_in_r)
-    all_worst = max(
-        max(sc, 1.0 - sc)
-        for fn in (_tf, _in2_all, _in2_r, _sum_in_r, _max_in_all)
-        for sc in (_score_sc_degree_rule(all_deep, fn),)
+    cf_role_bad = sum(
+        1 for g in groups for ex in g.cf_examples if _queried_clause_role_counts(ex) != (1.0, 4.0, 1.0, 3.0)
     )
+    cf_hists_eq = all(len({_sc_degree_signature(ex) for ex in g.cf_examples}) == 1 for g in groups)
+    probes = _sc_depth_probes(groups if train_groups is None else train_groups, groups)
+    unique_in2_n = sum(
+        1
+        for ex in cf_deep
+        if sum(1 for c in Counter(o for _s, _v, o in _parse_sc_clauses(ex)).values() if c == 2) == 1
+    )
+    deg = _score_sc_degree_suite(orig_deep, cf_deep)
     passed = (
         max_toks <= 128
         and orig_role_bad == 0
         and cf_role_bad == 0
-        and abs(orig_tf - 0.5) <= 1e-6
-        and abs(cf_tf - 0.5) <= 1e-6
-        and abs(cf_in2_r - 0.5) <= 1e-6
-        and abs(cf_sum_r - 0.5) <= 1e-6
-        and cf_in2 <= 0.55
-        and all_worst <= 0.65
+        and cf_hists_eq
+        and max(probes) <= SURFACE_DEPTH_GATE_MAX + 1e-12
+        and abs(deg[4] - 0.5) <= 1e-6
+        and unique_in2_n == 0
+        and abs(deg[0] - 0.5) <= 1e-6
+        and abs(deg[1] - 0.5) <= 1e-6
+        and abs(deg[2] - 0.5) <= 1e-6
+        and abs(deg[3] - 0.5) <= 1e-6
+        and deg[5] <= 0.75 + 1e-6
+        and deg[6] <= 0.65 + 1e-6
+        and deg[7] <= 0.65
     )
     return SCMultiAudit(
         num_groups=len(groups),
         max_total_tokens=max_toks,
+        topology_invariant=_sc_topology_invariant(groups[0].orig_examples[0]),
         orig_dest_role_mismatch_count=orig_role_bad,
-        cf_deep_dest_role_mismatch_count=cf_role_bad,
-        orig_terminal_freq_acc=orig_tf,
-        cf_deep_terminal_freq_acc=cf_tf,
-        cf_deep_unique_in2_acc=cf_in2,
-        cf_deep_in2_r_acc=cf_in2_r,
-        cf_deep_sum_in_r_acc=cf_sum_r,
-        all_deep_worst_degree_acc=all_worst,
+        cf_dest_role_mismatch_count=cf_role_bad,
+        cf_in_degree_histograms_equal=cf_hists_eq,
+        cf_in3_depth_probe_acc=probes[0],
+        combined_in3_depth_probe_acc=probes[1],
+        cf_full_in_hist_depth_probe_acc=probes[2],
+        combined_full_in_hist_depth_probe_acc=probes[3],
+        cf_deep_q_bridge_acc=deg[4],
+        cf_deep_unique_in2_count=unique_in2_n,
+        orig_terminal_freq_acc=deg[0],
+        cf_deep_terminal_freq_acc=deg[1],
+        cf_deep_in2_all_acc=deg[2],
+        cf_deep_in2_r_acc=deg[3],
+        cf_deep_wl_inf_bayes_acc=deg[5],
+        all_deep_wl_inf_bayes_acc=deg[6],
+        all_deep_worst_degree_acc=deg[7],
         passed_sc_multi_gate=passed,
     )

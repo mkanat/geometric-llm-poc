@@ -251,30 +251,47 @@ def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
     with pytest.raises(ValueError, match="non-empty"):
         audit_sc_multi_counterfactuals(())
     role_counts_fn = getattr(p3d, "_queried_clause_role_counts")  # noqa: B009
+    tr_fixed = generate_sc_multi_suite("train", 8, tiny_tok, template_name="train_fixed", seed=7)
+    topo_invariants: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
     for split in ("train", "dev", "test"):
         sc_groups = generate_sc_multi_suite(split, 8, tiny_tok, template_name="unseen_syn0", seed=7)
         assert len(sc_groups) == 8
-        sc_aud = audit_sc_multi_counterfactuals(sc_groups)
-        assert sc_aud.passed_sc_multi_gate
-        assert sc_aud.max_total_tokens <= 128
-        assert sc_aud.orig_dest_role_mismatch_count == 0
-        assert sc_aud.cf_deep_dest_role_mismatch_count == 0
+        sc_aud_self = audit_sc_multi_counterfactuals(sc_groups)
+        sc_aud = audit_sc_multi_counterfactuals(sc_groups, train_groups=tr_fixed)
+        for aud_item in (sc_aud_self, sc_aud):
+            assert aud_item.passed_sc_multi_gate
+            assert aud_item.max_total_tokens == 128
+            assert aud_item.orig_dest_role_mismatch_count == 0
+            assert aud_item.cf_dest_role_mismatch_count == 0
+            assert aud_item.cf_in_degree_histograms_equal
+            assert aud_item.cf_in3_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.combined_in3_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.cf_full_in_hist_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.combined_full_in_hist_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.cf_deep_q_bridge_acc == pytest.approx(0.5)
+            assert aud_item.cf_deep_unique_in2_count == 0
+            assert aud_item.cf_deep_wl_inf_bayes_acc == pytest.approx(0.75)
+            assert aud_item.all_deep_wl_inf_bayes_acc == pytest.approx(0.625)
+        topo_invariants.add(sc_aud.topology_invariant)
         for grp in sc_groups:
             assert grp.topology == SPLIT_TOPOLOGY[split]
             assert len(grp.orig_examples) == 3
             assert all(ex.context_text == grp.context_text for ex in grp.orig_examples)
             assert len({role_counts_fn(ex)[0] for ex in grp.orig_examples}) == 1
-            assert all(role_counts_fn(ex)[1:] == (4.0, 1.0, 3.0) for ex in grp.orig_examples)
+            assert all(role_counts_fn(ex)[1:] == (3.0, 1.0, 2.0) for ex in grp.orig_examples)
+            assert all(role_counts_fn(ex)[1:] == (4.0, 1.0, 3.0) for ex in grp.cf_examples)
             for ex in grp.cf_examples:
                 if ex.depth in {2, 3}:
                     fc = Counter(cl.rstrip(".").split()[-1] for cl in ex.clauses)
-                    assert fc[ex.correct_answer] == fc[ex.foil_answer] == 3
+                    assert fc[ex.correct_answer] == fc[ex.foil_answer] == 2
             assert all(
                 sum(1 for c1, c2 in zip(o.clauses, c.clauses, strict=True) if c1 != c2) == 1
                 and o.query_text == c.query_text
                 and o.correct_answer != c.correct_answer
                 for o, c in zip(grp.orig_examples, grp.cf_examples, strict=True)
             )
+    # Genuine cross-split graph-family holdout: all 3 splits have pairwise distinct graph invariants!
+    assert len(topo_invariants) == 3
 
     atom = generate_atomic_syntax_suite("test", 4, tiny_tok, template_name="unseen_syn1")
     assert len(atom) == 4

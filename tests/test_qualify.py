@@ -8,12 +8,15 @@ import torch
 from aro.geometry import (
     cached_eye_bool,
     clear_static_geometry_cache,
+    prewarm_static_geometry_cache,
     random_orthogonal,
 )
+from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     adamw_is_fused,
+    backward_loss,
     build_adamw,
     configure_highest_precision,
     ensure_adamw_fused_flag,
@@ -327,3 +330,126 @@ def test_pr2_compiled_regions_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     yb = torch.randint(0, 32, (2, 8))
     assert abs(float(m_e.forward_loss(xb, yb).item()) - float(m_c.forward_loss(xb, yb).item())) < 1e-6
     assert asdict(m_e.cfg) == asdict(m_c.cfg)
+
+
+def test_static_geometry_cache_inference_to_training_and_prewarm() -> None:
+    clear_static_geometry_cache()
+    dev = torch.device("cpu")
+    seed_all(37)
+    model = _pure_wf_model().eval()
+    ids = torch.randint(0, 32, (2, 8))
+    session = StaticInferenceSession(model)
+    probs = session.forward_tail_probs(ids, n_tail=4)
+    assert probs.shape == (2, 4, 32)
+    # Must survive switching directly to training backward using the same cached seq_len buffers.
+    _ = model.train(mode=True)
+    loss = model.forward_loss(ids, ids)
+    backward_loss(loss)
+    assert model.token_emb.grad is not None
+    assert torch.isfinite(model.token_emb.grad).all()
+    prewarm_static_geometry_cache(12, dev, torch.float32, max_shift=2)
+    clear_static_geometry_cache()
+
+
+def test_verify_training_parity_3part_split_and_eval_ids() -> None:
+    configure_highest_precision()
+    dev = torch.device("cpu")
+    b0 = [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))]
+    b1 = [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))]
+    eval_ids = torch.randint(0, 32, (1, 8))
+
+    seed_all(41)
+    m_r = _pure_wf_model()
+    seed_all(41)
+    m_c = _pure_wf_model()
+    opt_r = torch.optim.AdamW(m_r.parameters(), lr=1e-3, eps=1e-8)
+    opt_c = torch.optim.AdamW(m_c.parameters(), lr=1e-3, eps=1e-8)
+    call_idx = [0]
+
+    def _ref_fb(mbs: list[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
+        loss = eager_accum_fb(m_r.forward_loss, opt_r, mbs, dev)
+        m_r.log_gamma.grad = torch.zeros_like(m_r.log_gamma)
+        return loss
+
+    def _cand_fb(mbs: list[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
+        if call_idx[0] > 0:
+            with torch.no_grad():
+                _ = m_c.log_gamma.copy_(m_r.log_gamma)
+        loss = eager_accum_fb(m_c.forward_loss, opt_c, mbs, dev)
+        m_c.log_gamma.grad = torch.zeros_like(m_c.log_gamma)
+        if call_idx[0] == 0:
+            _ = m_c.log_gamma.grad.add_(5e-11)
+        call_idx[0] += 1
+        return loss
+
+    pair = ParityExecutionPair(
+        ref_model=m_r,
+        cand_model=m_c,
+        ref_opt=opt_r,
+        cand_opt=opt_c,
+        ref_step_fb=lambda mbs: _ref_fb(list(mbs)),
+        cand_step_fb=lambda mbs: _cand_fb(list(mbs)),
+    )
+    rep = verify_training_parity(pair, [b0, b1], eval_ids=eval_ids)
+    assert rep.passed is True
+    assert rep.worst_param is not None
+    assert rep.max_unexplained_param_diff <= 1e-6
+    assert rep.max_same_grad_param_diff <= 1e-6
+    assert rep.max_post_step_prob_diff <= 1e-4
+
+
+def test_verify_training_parity_adamw_fault_and_non_adamw_gpt() -> None:
+    configure_highest_precision()
+    dev = torch.device("cpu")
+    b0 = [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))]
+    eval_ids = torch.randint(0, 32, (1, 8))
+
+    seed_all(43)
+    m_rf = _pure_wf_model()
+    seed_all(43)
+    m_cf = _pure_wf_model()
+    opt_rf = torch.optim.AdamW(m_rf.parameters(), lr=1e-3, eps=1e-8)
+    opt_cf = torch.optim.AdamW(m_cf.parameters(), lr=1e-3, eps=1e-1)
+    bad_eps_rep = verify_training_parity(
+        ParityExecutionPair(
+            ref_model=m_rf,
+            cand_model=m_cf,
+            ref_opt=opt_rf,
+            cand_opt=opt_cf,
+            ref_step_fb=lambda mbs: eager_accum_fb(m_rf.forward_loss, opt_rf, mbs, dev),
+            cand_step_fb=lambda mbs: eager_accum_fb(m_cf.forward_loss, opt_cf, mbs, dev),
+        ),
+        [b0],
+    )
+    assert bad_eps_rep.passed is False
+    assert any("max_same_grad_param_diff" in f for f in bad_eps_rep.failures)
+    assert any("max_unexplained_param_diff" in f for f in bad_eps_rep.failures)
+
+    gpt_cfg = GPTConfig(vocab_size=32, max_seq_len=16, d_model=16, n_layers=1, n_heads=2, ffn_mult=2)
+    seed_all(47)
+    g_r = StandardGPTBaseline(gpt_cfg)
+    seed_all(47)
+    g_c = StandardGPTBaseline(gpt_cfg)
+    sgd_r = torch.optim.SGD(g_r.parameters(), lr=1e-2)
+    sgd_c = torch.optim.SGD(g_c.parameters(), lr=1e-2)
+
+    def _gpt_loss(mod: StandardGPTBaseline, xb: torch.Tensor, yb: torch.Tensor) -> torch.Tensor:
+        logits = mod.forward(xb)
+        return torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+
+    sgd_rep = verify_training_parity(
+        ParityExecutionPair(
+            ref_model=g_r,
+            cand_model=g_c,
+            ref_opt=sgd_r,
+            cand_opt=sgd_c,
+            ref_step_fb=lambda mbs: eager_accum_fb(lambda x, y: _gpt_loss(g_r, x, y), sgd_r, mbs, dev),
+            cand_step_fb=lambda mbs: eager_accum_fb(lambda x, y: _gpt_loss(g_c, x, y), sgd_c, mbs, dev),
+        ),
+        [b0],
+        eval_ids=eval_ids,
+    )
+    assert sgd_rep.passed is True
+    assert sgd_rep.max_same_grad_param_diff <= 1e-12
+    assert sgd_rep.max_unexplained_param_diff <= 1e-12
+    assert sgd_rep.max_post_step_prob_diff <= 1e-6

@@ -34,13 +34,17 @@ from aro.train.modal_train import (
     benchmark_step_throughput,
     build_modal_image,
     build_model_from_spec,
+    configure_triton_libdevice,
     default_coexist_6m_cfg,
     estimate_run_cost_usd,
     execute_training_job,
     format_benchmark_table,
+    load_portable_compile_cache,
+    portable_compile_cache_key,
     reset_gpu_peak_memory,
     run_modal_benchmark_job,
     run_modal_training_job,
+    save_portable_compile_cache,
     sync_device,
     sync_peak_vram_mib,
 )
@@ -521,3 +525,84 @@ def test_cuda_graph_step_runner_and_train_branches(
     summary = train_language_model(build_model_from_spec(spec), "aro", tcfg)
     assert summary.tokens_seen == 20
     assert len(replays) >= 4
+
+
+def test_triton_libdevice_and_portable_compile_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bc = tmp_path / "libdevice.10.bc"
+    _ = fake_bc.write_bytes(b"fake-libdevice-bitcode-bytes")
+
+    # 1) Candidate path hit -> sets TRITON_LIBDEVICE_PATH
+    monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
+    p1, sha1 = configure_triton_libdevice([tmp_path / "missing.bc", fake_bc])
+    assert p1 == str(fake_bc)
+    assert len(sha1) == 16
+
+    # 2) Existing env hit -> returns same path & sha
+    p2, sha2 = configure_triton_libdevice([])
+    assert p2 == str(fake_bc)
+    assert sha2 == sha1
+
+    # 3) Explicit miss & default search miss
+    monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
+    assert configure_triton_libdevice([tmp_path / "nope.bc"]) == ("", "none")
+
+    def _empty_paths() -> dict[str, str]:
+        return {"purelib": str(tmp_path / "empty_lib")}
+
+    def _never_file(_self: Path) -> bool:
+        return False
+
+    monkeypatch.setattr("sysconfig.get_paths", _empty_paths)
+    orig_is_file = type(fake_bc).is_file
+    monkeypatch.setattr(type(fake_bc), "is_file", _never_file)
+    assert configure_triton_libdevice() == ("", "none")
+    monkeypatch.setattr(type(fake_bc), "is_file", orig_is_file)
+
+    # 4) Portable cache key on CPU and mock CUDA
+    key_cpu = portable_compile_cache_key("wf-m/32x1", torch.device("cpu"), libdevice_sha=sha1)
+    assert key_cpu.startswith("wf-m_32x1_")
+
+    def _gpu_name(_d: object) -> str:
+        return "NVIDIA L40S"
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", _gpu_name)
+    key_cuda = portable_compile_cache_key("wf-m/32x1", torch.device("cuda"), libdevice_sha=sha1)
+    assert key_cuda != key_cpu
+
+    # 5) Save/load portable compiler cache artifacts (None, saved, miss, hit)
+    art_dir = tmp_path / "artifacts"
+    assert load_portable_compile_cache(art_dir, key_cpu)["loaded"] is False
+    monkeypatch.setattr(torch.compiler, "save_cache_artifacts", lambda: None)
+    assert save_portable_compile_cache(art_dir, key_cpu)["saved"] is False
+
+    @final
+    class _FakeInfo:
+        inductor_artifacts = ("a", "b")
+        autotune_artifacts = ("c",)
+        aot_autograd_artifacts = ("d",)
+
+    def _save_ok() -> tuple[bytes, _FakeInfo]:
+        return b"cached-blob", _FakeInfo()
+
+    def _load_ok(_blob: bytes) -> _FakeInfo:
+        return _FakeInfo()
+
+    def _load_none(_blob: bytes) -> None:
+        return None
+
+    monkeypatch.setattr(torch.compiler, "save_cache_artifacts", _save_ok)
+    saved = save_portable_compile_cache(art_dir, key_cpu)
+    assert saved["saved"] is True
+    assert saved["bytes"] == len(b"cached-blob")
+    assert saved["inductor_artifacts"] == 2
+
+    monkeypatch.setattr(torch.compiler, "load_cache_artifacts", _load_ok)
+    loaded = load_portable_compile_cache(art_dir, key_cpu)
+    assert loaded["loaded"] is True
+    assert loaded["inductor_artifacts"] == 2
+
+    monkeypatch.setattr(torch.compiler, "load_cache_artifacts", _load_none)
+    assert load_portable_compile_cache(art_dir, key_cpu)["loaded"] is False

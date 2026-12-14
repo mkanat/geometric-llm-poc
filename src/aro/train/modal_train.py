@@ -17,7 +17,10 @@ Designed for:
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
+import os
+import sysconfig
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -62,7 +65,7 @@ from aro.train.train_lm import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from torch import Tensor
 
@@ -80,7 +83,8 @@ DEFAULT_CPU_CORES = 4.0
 DEFAULT_MEMORY_GIB = 16.0
 DEFAULT_MAX_CONTAINERS = 5
 MAX_TIMEOUT_SECONDS = 3600
-COMPILE_CACHE_DIR = f"{REMOTE_RUNS_MOUNT}/.compile_cache_strict"
+COMPILE_CACHE_DIR = "/tmp/aro-compile"  # noqa: S108
+PORTABLE_CACHE_ARTIFACTS_DIR = f"{REMOTE_RUNS_MOUNT}/.compile_artifacts_strict"
 
 # Official Modal per-second compute rates (USD / second) for transparent cost accounting.
 GPU_PRICE_PER_SECOND_USD: dict[str, float] = {
@@ -559,8 +563,105 @@ def benchmark_step_throughput(
     )
 
 
+def _sha256_prefix(path: Path, n_chars: int = 16) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:n_chars]
+
+
+def configure_triton_libdevice(
+    candidate_paths: Sequence[Path] | None = None,
+) -> tuple[str, str]:
+    """Pin `TRITON_LIBDEVICE_PATH` to a verified `libdevice.10.bc` and return `(path, sha16)`."""
+    env_p = os.environ.get("TRITON_LIBDEVICE_PATH", "")
+    if env_p and Path(env_p).is_file():
+        return env_p, _sha256_prefix(Path(env_p))
+    if candidate_paths is None:
+        purelib = Path(sysconfig.get_paths().get("purelib", "/usr/local/lib"))
+        search = (
+            Path("/usr/local/cuda/nvvm/libdevice/libdevice.10.bc"),
+            purelib / "nvidia/cuda_nvcc/nvvm/libdevice/libdevice.10.bc",
+            purelib / "triton/backends/nvidia/lib/libdevice.10.bc",
+        )
+    else:
+        search = tuple(candidate_paths)
+    for cand in search:
+        if cand.is_file():
+            os.environ["TRITON_LIBDEVICE_PATH"] = str(cand)
+            return str(cand), _sha256_prefix(cand)
+    return "", "none"
+
+
+def portable_compile_cache_key(
+    workload_tag: str,
+    dev: torch.device,
+    *,
+    libdevice_sha: str = "none",
+) -> str:
+    """Compute a deterministic cache key across PyTorch/CUDA/GPU/strict-numerics/libdevice/workload."""
+    gpu_name = torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu"
+    payload = "|".join(
+        [
+            f"torch={torch.__version__}",
+            f"cuda={torch.version.cuda}",
+            f"gpu={gpu_name}",
+            f"fp_fusion={os.environ.get('TRITON_DEFAULT_FP_FUSION', 'unset')}",
+            f"num={os.environ.get('TORCHINDUCTOR_NUMERICS', 'unset')}",
+            f"libdev={libdevice_sha}",
+            f"workload={workload_tag}",
+        ]
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
+    safe_tag = "".join(ch if (ch.isalnum() or ch in {"-", "_"}) else "_" for ch in workload_tag)[:40]
+    return f"{safe_tag}_{digest}"
+
+
+def save_portable_compile_cache(artifact_dir: Path, cache_key: str) -> dict[str, object]:
+    """Export container-local Inductor/Triton cache artifacts atomically to `artifact_dir`."""
+    t0 = time.perf_counter()
+    saved = torch.compiler.save_cache_artifacts()
+    if saved is None:
+        return {"saved": False, "key": cache_key, "bytes": 0, "elapsed_ms": 0.0}
+    blob, info = saved
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    target = artifact_dir / f"{cache_key}.bin"
+    tmp_path = artifact_dir / f".{cache_key}.{os.getpid()}.tmp"
+    _ = tmp_path.write_bytes(blob)
+    _ = tmp_path.replace(target)
+    return {
+        "saved": True,
+        "key": cache_key,
+        "path": str(target),
+        "bytes": len(blob),
+        "inductor_artifacts": len(info.inductor_artifacts),
+        "autotune_artifacts": len(info.autotune_artifacts),
+        "aot_autograd_artifacts": len(info.aot_autograd_artifacts),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def load_portable_compile_cache(artifact_dir: Path, cache_key: str) -> dict[str, object]:
+    """Restore an immutable portable compiler cache artifact into container-local cache once."""
+    target = artifact_dir / f"{cache_key}.bin"
+    if not target.is_file():
+        return {"loaded": False, "key": cache_key, "bytes": 0, "elapsed_ms": 0.0}
+    t0 = time.perf_counter()
+    blob = target.read_bytes()
+    info = torch.compiler.load_cache_artifacts(blob)
+    return {
+        "loaded": info is not None,
+        "key": cache_key,
+        "bytes": len(blob),
+        "inductor_artifacts": 0 if info is None else len(info.inductor_artifacts),
+        "aot_autograd_artifacts": 0 if info is None else len(info.aot_autograd_artifacts),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
 def build_modal_image() -> modal.Image:
-    """Build the Python 3.15 CUDA image with strict IEEE Inductor/Triton numerics and cache."""
+    """Build the Python 3.15 CUDA image with container-local strict IEEE Inductor/Triton caches."""
     return (
         modal.Image.debian_slim(python_version="3.15")
         .uv_pip_install("torch==2.15.0", "numpy", "tokenizers", "tqdm")
@@ -570,6 +671,8 @@ def build_modal_image() -> modal.Image:
                 "TORCHINDUCTOR_NUMERICS": "strict",
                 "TORCHINDUCTOR_CACHE_DIR": f"{COMPILE_CACHE_DIR}/inductor",
                 "TRITON_CACHE_DIR": f"{COMPILE_CACHE_DIR}/triton",
+                "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+                "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
             }
         )
         .add_local_python_source("aro")

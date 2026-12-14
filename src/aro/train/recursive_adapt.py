@@ -49,7 +49,13 @@ from aro.data.deep_reasoning_templates import (
     get_lexicon,
 )
 from aro.data.scaling_corpus import sha256_file, verify_corpus_manifest
-from aro.geometry import alg_gap_nll, alg_positive, work_float_dtype
+from aro.geometry import (
+    alg_gap_log_z,
+    alg_gap_nll,
+    alg_positive,
+    safe_div,
+    work_float_dtype,
+)
 from aro.models.aro_lm import AROLanguageModel, compute_lm_loss
 from aro.models.baselines import StandardGPTBaseline
 from aro.nn_utils import (
@@ -70,6 +76,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.data.deep_reasoning_templates import RelationKind
+    from aro.geometry import EmergentSpatialFrame
     from aro.nn_utils import PrecisionMode
     from aro.recursive_mediator import RecursiveBranchTrace
 
@@ -841,15 +848,77 @@ def _save_adapt_checkpoint(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _VocabNllStats:
+    """Shared centered vocabulary tensors for zero-redundancy `_points_nll` calls."""
+
+    origin: Tensor
+    e_w: Tensor
+    e_sq: Tensor
+    denom_sq: Tensor
+
+
+def _build_vocab_nll_stats(
+    model: AROLanguageModel,
+    vocab_scale: Tensor,
+    *,
+    frame: EmergentSpatialFrame | None = None,
+) -> _VocabNllStats:
+    work_dtype = work_float_dtype(model.token_emb.dtype)
+    denom_sq = (vocab_scale * vocab_scale).to(work_dtype)
+    if frame is not None:
+        return _VocabNllStats(
+            origin=frame.vocab_centroid.to(work_dtype),
+            e_w=frame.vocab_centered_flat,
+            e_sq=frame.vocab_sq_norms.view(1, 1, -1),
+            denom_sq=denom_sq,
+        )
+    origin = model.token_emb.mean(dim=0).to(work_dtype)
+    e_w = (model.token_emb.to(work_dtype) - origin).flatten(-2)
+    e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
+    return _VocabNllStats(origin=origin, e_w=e_w, e_sq=e_sq, denom_sq=denom_sq)
+
+
+def _d2_hat_from_stats(pred_pts: Tensor, stats: _VocabNllStats) -> Tensor:
+    work_dtype = work_float_dtype(pred_pts.dtype)
+    p_w = (pred_pts.to(work_dtype) - stats.origin).flatten(-2)
+    dot = torch.matmul(p_w, stats.e_w.transpose(0, 1))
+    p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
+    dist_sq = (p_sq + stats.e_sq - 2.0 * dot).clamp_min(0.0)
+    return safe_div(dist_sq, stats.denom_sq)
+
+
 def _points_nll(
     model: AROLanguageModel,
     pred_pts: Tensor,
     targets: Tensor,
-    vocab_scale: Tensor,
+    stats: _VocabNllStats,
 ) -> Tensor:
-    d2_hat = model.normalized_vocab_dist_sq(pred_pts, model.token_emb, vocab_scale)
+    d2_hat = _d2_hat_from_stats(pred_pts, stats)
     gamma = alg_positive(model.log_gamma.to(d2_hat.dtype))
     return alg_gap_nll(d2_hat, targets, gamma, log2_power=model.cfg.readout_log2_power)
+
+
+def _points_nll_masked_mean(
+    model: AROLanguageModel,
+    pred_pts: Tensor,
+    mask_spec: tuple[Tensor, Tensor, int],
+    stats: _VocabNllStats,
+) -> Tensor:
+    """Fixed-shape masked NLL mean (no variable-size GPU boolean indexing)."""
+    raw_targets, mask, active_count = mask_spec
+    d2_hat = _d2_hat_from_stats(pred_pts, stats)
+    gamma = alg_positive(model.log_gamma.to(d2_hat.dtype))
+    d2_min = d2_hat.amin(dim=-1, keepdim=True)
+    gap = (d2_hat - d2_min).clamp_min(0.0)
+    p_log2 = model.cfg.readout_log2_power
+    power = float(1 << p_log2)
+    scaled_gap = gap * (gamma / power)
+    log_z = alg_gap_log_z(scaled_gap, log2_power=p_log2).squeeze(-1)
+    safe_tgts = torch.where(mask.unsqueeze(-1), raw_targets, 0)
+    target_scaled_gap = scaled_gap.gather(-1, safe_tgts.unsqueeze(-1)).squeeze(-1)
+    per_row = (power * torch.log1p(target_scaled_gap) + log_z).squeeze(-1)
+    return torch.where(mask, per_row, 0.0).sum() / float(active_count)
 
 
 @dataclass(frozen=True, slots=True)
@@ -906,40 +975,66 @@ def _gather_matched_hop(
     return all_pts[(row_idx, chosen_h)], all_conf[(row_idx, chosen_h)]
 
 
+def _compute_hop_nll_loss(
+    model: AROLanguageModel,
+    tr: RecursiveBranchTrace,
+    batch: SynthBatch,
+    stats: _VocabNllStats,
+    zero: Tensor,
+) -> Tensor:
+    dev = zero.device
+    ans_pos = batch.answer_pos.to(dev)
+    hop_tgts = batch.hop_targets.to(dev)
+    row_idx = torch.arange(ans_pos.shape[0], device=dev)
+    hop_terms: list[Tensor] = []
+    for h_idx, ht in enumerate(tr.hop_traces):
+        h_cnt = int((batch.hop_targets[:, h_idx] >= 0).sum().item())
+        if h_cnt > 0:
+            h_mask = hop_tgts[:, h_idx] >= 0
+            h_pts = ht.pred_pts[(row_idx, ans_pos)].unsqueeze(1)
+            hop_terms.append(
+                _points_nll_masked_mean(
+                    model, h_pts, (hop_tgts[:, h_idx].unsqueeze(1), h_mask, h_cnt), stats
+                )
+            )
+    return torch.stack(hop_terms).mean() if hop_terms else zero
+
+
+def _compute_boundary_loc_loss(
+    tr: RecursiveBranchTrace,
+    batch: SynthBatch,
+    zero: Tensor,
+) -> Tensor:
+    first_bnd = tr.hop_traces[0].boundary_probs
+    bnd_cnt = int((batch.is_answerable & (batch.fact_prefix_pos < batch.answer_pos)).sum().item())
+    if first_bnd is None or bnd_cnt <= 0:
+        return zero
+    dev = zero.device
+    ans_pos = batch.answer_pos.to(dev)
+    bnd_pos = batch.fact_prefix_pos.to(dev)
+    bnd_ok = batch.is_answerable.to(dev) & (bnd_pos < ans_pos)
+    row_idx = torch.arange(ans_pos.shape[0], device=dev)
+    p_b = first_bnd[(row_idx, ans_pos, torch.where(bnd_ok, bnd_pos, 0))]
+    return torch.where(bnd_ok, -torch.log(p_b.clamp_min(1e-6)), 0.0).sum() / float(bnd_cnt)
+
+
 def compute_hop_and_boundary_losses(
     model: AROLanguageModel,
     tr: RecursiveBranchTrace,
     batch: SynthBatch,
-    v_scale: Tensor,
+    v_scale: Tensor | _VocabNllStats,
     spec: RecursiveAdaptSpec,
 ) -> tuple[Tensor, Tensor]:
-    """Compute matched intermediate-hop NLL and query-boundary localization losses."""
-    dev = v_scale.device
+    """Compute matched intermediate-hop NLL and query-boundary localization losses (fixed-shape)."""
+    dev = v_scale.e_w.device if isinstance(v_scale, _VocabNllStats) else v_scale.device
     zero = torch.zeros((), device=dev, dtype=work_float_dtype(tr.pred_pts.dtype))
     if not spec.use_hop_supervision:
         return zero, zero
-
-    ans_pos = batch.answer_pos.to(dev)
-    bnd_pos = batch.fact_prefix_pos.to(dev)
-    hop_tgts = batch.hop_targets.to(dev)
-    ans_mask = batch.is_answerable.to(dev)
-    row_idx = torch.arange(ans_pos.shape[0], device=dev)
-
-    hop_terms: list[Tensor] = []
-    for h_idx, ht in enumerate(tr.hop_traces):
-        if bool((batch.hop_targets[:, h_idx] >= 0).any().item()):
-            h_mask = hop_tgts[:, h_idx] >= 0
-            h_pts = ht.pred_pts[(row_idx[h_mask], ans_pos[h_mask])].unsqueeze(1)
-            hop_terms.append(_points_nll(model, h_pts, hop_tgts[(h_mask, h_idx)].unsqueeze(1), v_scale))
-    hop_loss = torch.stack(hop_terms).mean() if hop_terms else zero
-
-    bnd_loss = zero
-    first_bnd = tr.hop_traces[0].boundary_probs
-    if first_bnd is not None and bool((batch.is_answerable & (batch.fact_prefix_pos < batch.answer_pos)).any().item()):
-        bnd_ok = ans_mask & (bnd_pos < ans_pos)
-        p_b = first_bnd[(row_idx[bnd_ok], ans_pos[bnd_ok], bnd_pos[bnd_ok])]
-        bnd_loss = -torch.log(p_b.clamp_min(1e-6)).mean()
-    return hop_loss, bnd_loss
+    stats = v_scale if isinstance(v_scale, _VocabNllStats) else _build_vocab_nll_stats(model, v_scale)
+    return (
+        _compute_hop_nll_loss(model, tr, batch, stats, zero),
+        _compute_boundary_loc_loss(tr, batch, zero),
+    )
 
 
 def _compute_halt_loss(
@@ -950,16 +1045,18 @@ def _compute_halt_loss(
 ) -> Tensor:
     dev = ans_mask.device
     zero = torch.zeros((), device=dev, dtype=work_float_dtype(tr.pred_pts.dtype))
-    if not (spec.use_adaptive_halt and tr.halt_weights is not None and bool(batch.is_answerable.any().item())):
+    ans_cnt = int(batch.is_answerable.sum().item())
+    if not (spec.use_adaptive_halt and tr.halt_weights is not None and ans_cnt > 0):
         return zero
     row_idx = torch.arange(ans_mask.shape[0], device=dev)
-    w_h = tr.halt_weights[(row_idx[ans_mask], batch.answer_pos.to(dev)[ans_mask])]
+    w_h = tr.halt_weights[(row_idx, batch.answer_pos.to(dev))]
     n_h = w_h.shape[-1]
-    t_idx = (batch.path_lens.to(dev)[ans_mask] - 1).clamp(0, n_h - 1)
+    t_idx = (batch.path_lens.to(dev) - 1).clamp(0, n_h - 1)
     w_tgt = w_h.gather(1, t_idx.unsqueeze(1)).squeeze(1)
     depth_axis = torch.arange(1, n_h + 1, device=dev, dtype=w_h.dtype).unsqueeze(0)
     e_depth = (w_h * depth_axis).sum(dim=-1)
-    return ((1.0 - w_tgt) ** 2).mean() + 0.25 * ((e_depth - (t_idx + 1).to(w_h.dtype)) ** 2).mean()
+    per_row = (1.0 - w_tgt) ** 2 + 0.25 * ((e_depth - (t_idx + 1).to(w_h.dtype)) ** 2)
+    return torch.where(ans_mask, per_row, 0.0).sum() / float(ans_cnt)
 
 
 def compute_gate_and_halt_losses(
@@ -970,23 +1067,33 @@ def compute_gate_and_halt_losses(
 ) -> tuple[Tensor, Tensor, float, float]:
     """Compute write-gate calibration and adaptive-halting depth losses plus gate means."""
     dev = conf_ans.device
-    has_ans = bool(batch.is_answerable.any().item())
-    has_unans = bool((~batch.is_answerable).any().item())
+    ans_cnt = int(batch.is_answerable.sum().item())
+    unans_cnt = int((~batch.is_answerable).sum().item())
     ans_mask = batch.is_answerable.to(dev)
     unans_mask = ~ans_mask
-    ans_gate = float(conf_ans[ans_mask].detach().mean().item()) if has_ans else 0.0
-    unans_gate = float(conf_ans[unans_mask].detach().mean().item()) if has_unans else 0.0
+    ans_gate = (
+        float((torch.where(ans_mask, conf_ans.detach(), 0.0).sum() / float(ans_cnt)).item())
+        if ans_cnt > 0
+        else 0.0
+    )
+    unans_gate = (
+        float((torch.where(unans_mask, conf_ans.detach(), 0.0).sum() / float(unans_cnt)).item())
+        if unans_cnt > 0
+        else 0.0
+    )
     gate_loss = torch.zeros((), device=dev, dtype=work_float_dtype(conf_ans.dtype))
     if spec.use_gate_calibration:
         g_terms: list[Tensor] = []
-        if has_ans:
-            g_terms.append(((conf_ans[ans_mask] - 1.0) ** 2).mean())
-        if has_unans:
-            g_terms.append((conf_ans[unans_mask] ** 2).mean())
+        if ans_cnt > 0:
+            g_terms.append(torch.where(ans_mask, (conf_ans - 1.0) ** 2, 0.0).sum() / float(ans_cnt))
+        if unans_cnt > 0:
+            g_terms.append(torch.where(unans_mask, conf_ans**2, 0.0).sum() / float(unans_cnt))
         pos_grid_cpu = torch.arange(batch.input_ids.shape[1]).unsqueeze(0)
         prefix_cpu = batch.valid_mask & (pos_grid_cpu < batch.answer_pos.unsqueeze(1))
-        if bool(prefix_cpu.any().item()):
-            g_terms.append((tr.match_conf[prefix_cpu.to(dev)] ** 2).mean())
+        pref_cnt = int(prefix_cpu.sum().item())
+        if pref_cnt > 0:
+            pref_dev = prefix_cpu.to(dev)
+            g_terms.append(torch.where(pref_dev, tr.match_conf**2, 0.0).sum() / float(pref_cnt))
         gate_loss = torch.stack(g_terms).mean()
     return gate_loss, _compute_halt_loss(tr, batch, ans_mask, spec), ans_gate, unans_gate
 
@@ -996,15 +1103,18 @@ def _synth_answer_loss(
     p_rec_ans: Tensor,
     p_fin_ans: Tensor,
     batch: SynthBatch,
-    vocab_scale: Tensor,
+    stats: _VocabNllStats,
 ) -> Tensor:
-    dev = vocab_scale.device
-    if not bool(batch.is_answerable.any().item()):
+    dev = p_fin_ans.device
+    ans_cnt = int(batch.is_answerable.sum().item())
+    if ans_cnt <= 0:
         return torch.zeros((), device=dev, dtype=work_float_dtype(p_fin_ans.dtype))
     ans_mask = batch.is_answerable.to(dev)
-    tgts = batch.answer_ids.to(dev)[ans_mask].unsqueeze(1)
-    ep_nll = _points_nll(model, p_rec_ans[ans_mask].unsqueeze(1), tgts, vocab_scale)
-    fin_nll = _points_nll(model, p_fin_ans[ans_mask], tgts, vocab_scale)
+    tgts = batch.answer_ids.to(dev).unsqueeze(1)
+    ep_nll = _points_nll_masked_mean(
+        model, p_rec_ans.unsqueeze(1), (tgts, ans_mask, ans_cnt), stats
+    )
+    fin_nll = _points_nll_masked_mean(model, p_fin_ans, (tgts, ans_mask, ans_cnt), stats)
     return 0.5 * ep_nll + 0.5 * fin_nll
 
 
@@ -1014,7 +1124,7 @@ def _trace_recursive_for_synth(
     *,
     freeze_backbone: bool,
     n_hops: int | None = None,
-) -> tuple[Tensor, RecursiveBranchTrace, Tensor]:
+) -> tuple[Tensor, RecursiveBranchTrace, EmergentSpatialFrame]:
     if freeze_backbone:
         with torch.no_grad():
             pred_flat, struct_x, frame = model.run_flat_pathway(ids)
@@ -1030,7 +1140,7 @@ def _trace_recursive_for_synth(
         frame.vocab_scale,
         options=RecursiveRunOptions(n_hops=n_hops, struct_points=struct_x),
     )
-    return pred_flat, tr, frame.vocab_scale
+    return pred_flat, tr, frame
 
 
 def compute_recursive_synth_metrics(
@@ -1045,9 +1155,10 @@ def compute_recursive_synth_metrics(
     dev = model.token_emb.device
     ids = batch.input_ids.to(dev)
     ans_pos = batch.answer_pos.to(dev)
-    pred_flat, tr, vocab_scale = _trace_recursive_for_synth(
+    pred_flat, tr, frame = _trace_recursive_for_synth(
         model, ids, freeze_backbone=freeze_backbone, n_hops=n_hops
     )
+    vocab_stats = _build_vocab_nll_stats(model, frame.vocab_scale, frame=frame)
     p_rec_ans, conf_ans = _gather_matched_hop(
         tr, ans_pos, batch.path_lens.to(dev), use_adaptive_halt=spec.use_adaptive_halt
     )
@@ -1056,8 +1167,8 @@ def compute_recursive_synth_metrics(
         p_rec_ans.unsqueeze(1),
         conf_ans.unsqueeze(1),
     )
-    s_loss = _synth_answer_loss(model, p_rec_ans, p_fin_ans, batch, vocab_scale)
-    hop_bnd = compute_hop_and_boundary_losses(model, tr, batch, vocab_scale, spec)
+    s_loss = _synth_answer_loss(model, p_rec_ans, p_fin_ans, batch, vocab_stats)
+    hop_bnd = compute_hop_and_boundary_losses(model, tr, batch, vocab_stats, spec)
     gate_halt = compute_gate_and_halt_losses(tr, conf_ans, batch, spec)
     total = (
         spec.synth_loss_weight * s_loss
@@ -1101,7 +1212,12 @@ def compute_recursive_lm_loss(
         options=RecursiveRunOptions(struct_points=struct_x),
     )
     blended, eff_alpha = model.blend_recursive_output(pred_flat, rec_pts, match_conf)
-    lm_loss = _points_nll(model, blended, yb_d, frame.vocab_scale)
+    lm_loss = _points_nll(
+        model,
+        blended,
+        yb_d,
+        _build_vocab_nll_stats(model, frame.vocab_scale, frame=frame),
+    )
     prose_gate = float(eff_alpha.detach().mean().item())
     if spec.use_gate_calibration:
         gate_pen = (eff_alpha.to(work_float_dtype(eff_alpha.dtype)) ** 2).mean()

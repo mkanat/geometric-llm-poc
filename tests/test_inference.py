@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from typing import cast, final
+
 import pytest
 import torch
 
 from aro.geometry import random_orthogonal
-from aro.inference import StaticInferenceSession
+from aro.inference import CudaGraphDecodeRunner, StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.nn_utils import seed_all
 from aro.qualify import audit_pure_forward_ops
@@ -350,3 +353,114 @@ def test_static_session_validation_errors() -> None:
     )
     with pytest.raises(ValueError, match="flat AROLanguageModel"):
         _ = StaticInferenceSession(AROLanguageModel(rec_cfg).eval())
+
+
+def _patch_mock_cuda_graph(
+    monkeypatch: pytest.MonkeyPatch,
+    on_replay: list[object],
+) -> None:
+    @final
+    class _FakeStream:
+        def __init__(self, device: object = None) -> None:
+            self.device = device
+
+        def wait_stream(self, _other: object) -> None:
+            pass
+
+    @final
+    class _FakeGraph:
+        def replay(self) -> None:
+            cb = on_replay[0]
+            if callable(cb):
+                _ = cb()
+
+    def _cur_stream(device: object = None) -> _FakeStream:
+        return _FakeStream(device)
+
+    def _ctx(_obj: object) -> nullcontext[None]:
+        return nullcontext()
+
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
+    monkeypatch.setattr(torch.cuda, "current_stream", _cur_stream)
+    monkeypatch.setattr(torch.cuda, "stream", _ctx)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+    monkeypatch.setattr(torch.cuda, "graph", _ctx)
+
+
+def test_cuda_graph_decode_runner_validation_errors() -> None:
+    seed_all(706)
+    cfg = _make_variant_configs()["wf"]
+    session = StaticInferenceSession(AROLanguageModel(cfg).eval())
+
+    with pytest.raises(ValueError, match="batch_size >= 1"):
+        _ = CudaGraphDecodeRunner(session, batch_size=0, capacity=8)
+    with pytest.raises(ValueError, match="batch_size >= 1"):
+        _ = CudaGraphDecodeRunner(session, batch_size=1, capacity=1)
+
+    st_manual = session.allocate_decode_state(1, 6)
+    with pytest.raises(ValueError, match="non-zero sequence length"):
+        _ = session.prefill_points_into(torch.empty((1, 0), dtype=torch.long), st_manual)
+    with pytest.raises(ValueError, match="exceeds state"):
+        _ = session.prefill_points_into(torch.ones((1, 7), dtype=torch.long), st_manual)
+    with pytest.raises(ValueError, match="exceeds state"):
+        _ = session.prefill_points_into(torch.ones((2, 3), dtype=torch.long), st_manual)
+    full_pts = session.prefill_points_into(torch.tensor([[1, 2, 3, 4, 5, 6]]), st_manual)
+    assert session.probs_from_points(full_pts).shape == (1, 1, cfg.vocab_size)
+
+
+def test_cuda_graph_decode_runner_and_sliced_compile_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_all(707)
+    cfg = _make_variant_configs()["wf"]
+    session = StaticInferenceSession(AROLanguageModel(cfg).eval())
+    replays: list[int] = []
+    on_replay: list[object] = [None]
+    _patch_mock_cuda_graph(monkeypatch, on_replay)
+    runner = CudaGraphDecodeRunner(session, batch_size=1, capacity=10)
+
+    def _real_replay() -> None:
+        replays.append(1)
+        pred = session.run_decode_step_buffers(runner.state)
+        probs = session.probs_from_points(pred).squeeze(1)
+        _ = runner.out_probs_buf.copy_(probs)
+        _ = runner.out_next_tok_buf.copy_(probs.argmax(dim=-1, keepdim=True))
+
+    on_replay[0] = _real_replay
+
+    prompt_long = torch.tensor([[2, 5, 1, 9, 4, 7]])
+    p_ref, _ = session.prefill(prompt_long, max_capacity=10)
+    assert float((p_ref - runner.prefill(prompt_long)).abs().max().item()) <= 1e-6
+
+    prompt_short = torch.tensor([[3, 8, 1]])
+    p_ref2, st_ref2 = session.prefill(prompt_short, max_capacity=10)
+    assert float((p_ref2 - runner.prefill(prompt_short)).abs().max().item()) <= 1e-6
+
+    tok_buf = torch.tensor([[11, 12, 13, 14]])
+    step_ref = session.decode_step_probs(tok_buf[:, 2:3], st_ref2)
+    step_cg = runner.decode_step_probs(tok_buf[:, 2:3])
+    assert float((step_ref - step_cg).abs().max().item()) <= 1e-6
+    assert len(replays) == 1
+
+    assert torch.equal(runner.generate_greedy(prompt_short, max_new_tokens=0), prompt_short)
+    assert torch.equal(
+        session.generate(prompt_short, max_new_tokens=5, temperature=0.0),
+        runner.generate_greedy(prompt_short, max_new_tokens=5),
+    )
+    with pytest.raises(ValueError, match="capacity"):
+        _ = runner.generate_greedy(prompt_short, max_new_tokens=9)
+
+    _ = runner.prefill(torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]))
+    with pytest.raises(ValueError, match="capacity"):
+        _ = runner.decode_step_probs(torch.tensor([[1]]))
+
+    seen_kwargs: list[dict[str, object]] = []
+
+    def _fake_compile(fn_obj: object, **kwargs: object) -> object:
+        seen_kwargs.append(dict(kwargs))
+        return fn_obj
+
+    monkeypatch.setattr(torch, "compile", _fake_compile)
+    session.compile_decode_step()
+    assert seen_kwargs == [{"fullgraph": True, "dynamic": False}]
+    assert cast("object", session.decode_step_probs(tok_buf[:, 1:2], st_ref2)) is not None

@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, final, override
+from typing import TYPE_CHECKING, cast, final, override
 
 import torch
 from torch import nn
@@ -54,6 +54,8 @@ from aro.geometry import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
 
 
@@ -1441,6 +1443,12 @@ class RecursiveMediatorBranch(nn.Module):
     constructor: RecursiveMediatorLayer
     witness: ConstructedWitnessLayer
     adaptive_halt: _AdaptiveHaltHead | None
+    _compiled_ctor_fn: Callable[..., tuple[MediatorState, RecursiveRoundTrace]] | None
+    _compiled_bank_fn: Callable[[MediatorState, _WitnessFrame], _PreparedHopBank] | None
+    _compiled_hop0_fn: Callable[[Tensor, MediatorState, _PreparedHopBank], WitnessHopTrace] | None
+    _compiled_hop_next_fn: Callable[
+        [Tensor, MediatorState, _PreparedHopBank, tuple[Tensor, Tensor]], WitnessHopTrace
+    ] | None
 
     def __init__(self, model_channels: int, cfg: RecursiveMediatorConfig) -> None:
         """Initialize structural channel projection, recursive constructor, and joint witness."""
@@ -1455,6 +1463,47 @@ class RecursiveMediatorBranch(nn.Module):
         self.adaptive_halt = (
             _AdaptiveHaltHead(model_channels, cfg) if cfg.use_adaptive_halt else None
         )
+        self._compiled_ctor_fn = None
+        self._compiled_bank_fn = None
+        self._compiled_hop0_fn = None
+        self._compiled_hop_next_fn = None
+
+    def _run_hop0(
+        self, q_cur: Tensor, state: MediatorState, bank: _PreparedHopBank
+    ) -> WitnessHopTrace:
+        return self.witness.forward_hop_with_bank(
+            q_cur, state, bank, is_followup_hop=False, prev_alpha=None
+        )
+
+    def _run_hop_next(
+        self,
+        q_cur: Tensor,
+        state: MediatorState,
+        bank: _PreparedHopBank,
+        prev_alpha: tuple[Tensor, Tensor],
+    ) -> WitnessHopTrace:
+        return self.witness.forward_hop_with_bank(
+            q_cur, state, bank, is_followup_hop=True, prev_alpha=prev_alpha
+        )
+
+    def compile_recursive_core(self) -> None:
+        """Compile reusable constructor, witness hop-bank, hop-0, and follow-up hop regions."""
+        self._compiled_ctor_fn = cast(
+            "Callable[..., tuple[MediatorState, RecursiveRoundTrace]]",
+            torch.compile(self.constructor.forward_with_trace),
+        )
+        self._compiled_bank_fn = cast(
+            "Callable[[MediatorState, _WitnessFrame], _PreparedHopBank]",
+            torch.compile(self.witness.prepare_hop_bank),
+        )
+        self._compiled_hop0_fn = cast(
+            "Callable[[Tensor, MediatorState, _PreparedHopBank], WitnessHopTrace]",
+            torch.compile(self._run_hop0),
+        )
+        self._compiled_hop_next_fn = cast(
+            "Callable[[Tensor, MediatorState, _PreparedHopBank, tuple[Tensor, Tensor]], WitnessHopTrace]",
+            torch.compile(self._run_hop_next),
+        )
 
     def _run_construction(
         self,
@@ -1466,8 +1515,13 @@ class RecursiveMediatorBranch(nn.Module):
         round_states: list[MediatorState] = []
         round_traces: list[RecursiveRoundTrace] = []
         rounds = self.cfg.n_construct_rounds if opt.n_rounds is None else opt.n_rounds
+        ctor_fn = (
+            self._compiled_ctor_fn
+            if self._compiled_ctor_fn is not None
+            else self.constructor.forward_with_trace
+        )
         for r_idx in range(rounds):
-            state, r_trace = self.constructor.forward_with_trace(
+            state, r_trace = ctor_fn(
                 state, source=state if opt.recursive_access else base_state, frame=frame
             )
             if opt.swap is not None and opt.swap.round_index == r_idx:
@@ -1488,10 +1542,23 @@ class RecursiveMediatorBranch(nn.Module):
         prev_alpha: tuple[Tensor, Tensor] | None = None
         if hops <= 0:
             return q_cur, match_conf, hop_traces
-        bank = self.witness.prepare_hop_bank(state, wf)
+        bank_fn = (
+            self._compiled_bank_fn
+            if self._compiled_bank_fn is not None
+            else self.witness.prepare_hop_bank
+        )
+        hop0_fn = self._compiled_hop0_fn if self._compiled_hop0_fn is not None else self._run_hop0
+        hop_next_fn = (
+            self._compiled_hop_next_fn
+            if self._compiled_hop_next_fn is not None
+            else self._run_hop_next
+        )
+        bank = bank_fn(state, wf)
         for hop_idx in range(hops):
-            ht = self.witness.forward_hop_with_bank(
-                q_cur, state, bank, is_followup_hop=hop_idx > 0, prev_alpha=prev_alpha
+            ht = (
+                hop0_fn(q_cur, state, bank)
+                if hop_idx == 0 or prev_alpha is None
+                else hop_next_fn(q_cur, state, bank, prev_alpha)
             )
             q_cur = ht.pred_pts
             match_conf = ht.match_conf if self.cfg.use_evidence_gate else torch.maximum(match_conf, ht.match_conf)

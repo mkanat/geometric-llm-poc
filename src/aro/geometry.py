@@ -35,7 +35,9 @@ def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -
         return cached
     if len(_STATIC_GEOM_CACHE) >= _MAX_STATIC_CACHE_ENTRIES:
         _STATIC_GEOM_CACHE.clear()
-    val = builder()
+    # Always build outside inference_mode so cached read-only masks remain safe for autograd backward.
+    with torch.inference_mode(mode=False), torch.no_grad():
+        val = builder()
     _STATIC_GEOM_CACHE[key] = val
     return val
 
@@ -111,6 +113,29 @@ def cached_shifted_index(seq_len: int, offset: int, device: torch.device) -> Ten
         ("shift_idx", seq_len, offset, device),
         lambda: (torch.arange(seq_len, device=device, dtype=torch.long) - offset).clamp_min(0),
     )
+
+
+def prewarm_static_geometry_cache(
+    seq_len: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    max_shift: int = 4,
+) -> None:
+    """Populate static read-only geometry buffers for `seq_len` before `torch.compile` tracing."""
+    work_dtype = work_float_dtype(dtype)
+    _ = cached_eye_bool(seq_len, device)
+    _ = cached_eye_float(seq_len, device, work_dtype)
+    _ = cached_causal_mask(seq_len, device)
+    _ = cached_valid_past_mask(seq_len, device)
+    _ = cached_arange_1(seq_len, device, dtype)
+    _ = cached_arange_1(seq_len, device, work_dtype)
+    _ = cached_pos0_mask(seq_len, device)
+    _ = cached_causal_delta(seq_len, device, work_dtype)
+    for offset in range(1, max_shift + 1):
+        _ = cached_shifted_index(seq_len, offset, device)
+    _ = time_ruler_matrix(seq_len, mode="linear", device=device, dtype=work_dtype)
+    _ = time_ruler_matrix(seq_len, mode="log", device=device, dtype=work_dtype)
 
 
 def work_float_dtype(dtype: torch.dtype) -> torch.dtype:

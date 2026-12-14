@@ -445,3 +445,33 @@ def test_adaptive_halt_sim_invariance_zero_transcendentals_and_checkpoint_roundt
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg.recursive_adaptive_halt is True
     assert float((loaded.forward_pure_probs(ids) - probs).abs().max().item()) < 1e-13
+
+
+def test_recursive_branch_compile_core_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `compile_recursive_core()` compiles all 4 hot regions with exact parity."""
+    seed_all(59)
+    cfg = _pure_recursive_lm_cfg(32, dim=6, coexist_witness=True, selective=True)
+    m_e = AROLanguageModel(cfg).eval()
+    seed_all(59)
+    m_c = AROLanguageModel(cfg).eval()
+    assert m_e.recursive_branch is not None
+    assert m_c.recursive_branch is not None
+
+    compiled_count = [0]
+
+    def _passthrough_compile(fn_obj: object) -> object:
+        compiled_count[0] += 1
+        return fn_obj
+
+    monkeypatch.setattr(torch, "compile", _passthrough_compile)
+    m_c.recursive_branch.compile_recursive_core()
+    assert compiled_count[0] == 4
+
+    ids = torch.tensor([[2, 5, 9, 1, 14, 7]], dtype=torch.long)
+    with torch.no_grad():
+        p_e = m_e.forward_pure_probs(ids)
+        p_c = m_c.forward_pure_probs(ids)
+        assert float((p_e - p_c).abs().max().item()) < 1e-6
+        tr_e = m_e.trace_recursive_branch(ids)[0]
+        tr_c = m_c.trace_recursive_branch(ids)[0]
+        assert float((tr_e.pred_pts - tr_c.pred_pts).abs().max().item()) < 1e-6

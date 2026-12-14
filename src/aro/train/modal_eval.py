@@ -216,8 +216,8 @@ def _eval_rolling_baseline(
 ) -> np.ndarray:
     base_len, target_window = base_and_win
     max_seq = len(docs[0])
-    roll = np.zeros(len(docs), dtype=np.float64)
-    for i, doc in enumerate(docs):
+    doc_losses: list[Tensor] = []
+    for doc in docs:
         xb_r = torch.tensor(
             [doc[t - base_len : t] for t in range(max_seq - target_window, max_seq)],
             dtype=torch.long,
@@ -229,10 +229,8 @@ def _eval_rolling_baseline(
             device=device,
         )
         lp_r = _model_tail_log_probs(model, xb_r, n_tail=1, session=session)[:, 0, :]
-        roll[i] = float(
-            -lp_r.gather(dim=-1, index=yb_r.unsqueeze(-1)).squeeze(-1).mean().item()
-        )
-    return roll
+        doc_losses.append(-lp_r.gather(dim=-1, index=yb_r.unsqueeze(-1)).squeeze(-1).mean())
+    return torch.stack(doc_losses).to(dtype=torch.float64).cpu().numpy()
 
 
 def _eval_intact_and_corrupt(
@@ -246,14 +244,14 @@ def _eval_intact_and_corrupt(
     max_seq = len(docs[0])
     n_docs = len(docs)
     half_len = max(base_len, (max_seq - 1) // 2)
-    nll_half = np.zeros(n_docs, dtype=np.float64)
-    nll_full = np.zeros(n_docs, dtype=np.float64)
-    cor_full = np.zeros(n_docs, dtype=np.float64)
+    half_chunks: list[Tensor] = []
+    full_chunks: list[Tensor] = []
+    cor_chunks: list[Tensor] = []
     for b0 in range(0, n_docs, 8):
         b1 = min(n_docs, b0 + 8)
         seqs = (
             (
-                nll_half,
+                half_chunks,
                 torch.tensor(
                     [docs[i][max_seq - (half_len + 1) : max_seq] for i in range(b0, b1)],
                     dtype=torch.long,
@@ -261,13 +259,13 @@ def _eval_intact_and_corrupt(
                 ),
             ),
             (
-                nll_full,
+                full_chunks,
                 torch.tensor(
                     [docs[i][:max_seq] for i in range(b0, b1)], dtype=torch.long, device=device
                 ),
             ),
             (
-                cor_full,
+                cor_chunks,
                 torch.tensor(
                     [
                         [*docs[(i + 1) % n_docs][:half_len], *docs[i][half_len:max_seq]]
@@ -278,14 +276,17 @@ def _eval_intact_and_corrupt(
                 ),
             ),
         )
-        for arr, seq_t in seqs:
+        for chunks, seq_t in seqs:
             lp = _model_tail_log_probs(
                 model, seq_t[:, :-1], n_tail=target_window, session=session
             )
             tgt = seq_t[:, -target_window:]
-            vals = -lp.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).mean(dim=-1)
-            arr[b0:b1] = vals.cpu().numpy()
-    return nll_half, nll_full, cor_full
+            chunks.append(-lp.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).mean(dim=-1))
+    return (
+        torch.cat(half_chunks).to(dtype=torch.float64).cpu().numpy(),
+        torch.cat(full_chunks).to(dtype=torch.float64).cpu().numpy(),
+        torch.cat(cor_chunks).to(dtype=torch.float64).cpu().numpy(),
+    )
 
 
 @torch.no_grad()

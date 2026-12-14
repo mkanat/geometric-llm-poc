@@ -263,6 +263,7 @@ class IncrementalDecodeState:
     pos_range: Tensor
     pos_range_w: Tensor
     cur_pos_buf: Tensor
+    tok_buf: Tensor
     layers: list[_LayerDecodeState]
     readout_centroid_sum: Tensor
     witness: _WitnessDecodeState | None
@@ -797,7 +798,7 @@ class StaticInferenceSession:
         """Compile the fixed-capacity static-shape `O(t)` incremental decode step."""
         self._compiled_decode_fn = cast(
             "Callable[[Tensor, Tensor, IncrementalDecodeState], Tensor]",
-            torch.compile(self._decode_step_core),
+            torch.compile(self._decode_step_core, fullgraph=True, dynamic=False),
         )
 
     def _run_backbone_full(self, token_ids: Tensor) -> tuple[Tensor, Tensor, Tensor]:
@@ -1003,12 +1004,17 @@ class StaticInferenceSession:
             pos_range=pos_range,
             pos_range_w=pos_range.to(self.work_dtype),
             cur_pos_buf=torch.zeros((1,), device=dev, dtype=torch.long),
+            tok_buf=torch.zeros((batch_size, 1), device=dev, dtype=torch.long),
             layers=layers_st,
             readout_centroid_sum=torch.zeros(
                 (batch_size, 1, 1, self.model.cfg.spatial_dim), device=dev, dtype=self.model_dtype
             ),
             witness=wit_st,
         )
+
+    def allocate_decode_state(self, batch_size: int, capacity: int) -> IncrementalDecodeState:
+        """Allocate a reusable fixed-capacity `IncrementalDecodeState` with fixed buffer addresses."""
+        return self._alloc_decode_state(batch_size, capacity)
 
     @staticmethod
     def _prefill_midpoint(
@@ -1547,6 +1553,19 @@ class StaticInferenceSession:
             pred_t = self._step_witness(pred_t, x0_t, state.witness, state, cur_pos_idx)
         return pred_t
 
+    def probs_from_points(self, pred_pts: Tensor) -> Tensor:
+        """Convert predicted points `(B, T, C, N)` to normalized probabilities `(B, T, V)`."""
+        return self._probs_from_points(pred_pts)
+
+    def run_decode_step_buffers(self, state: IncrementalDecodeState) -> Tensor:
+        """Execute one decode step directly against `state.tok_buf` and `state.cur_pos_buf`."""
+        step_fn = (
+            self._compiled_decode_fn
+            if self._compiled_decode_fn is not None
+            else self._decode_step_core
+        )
+        return step_fn(state.tok_buf, state.cur_pos_buf, state)
+
     @torch.inference_mode()
     def decode_step_points(
         self,
@@ -1559,12 +1578,8 @@ class StaticInferenceSession:
                 f"IncrementalDecodeState capacity ({state.capacity}) exceeded at cur_len={state.cur_len}"
             )
         _ = state.cur_pos_buf.fill_(state.cur_len)
-        step_fn = (
-            self._compiled_decode_fn
-            if self._compiled_decode_fn is not None
-            else self._decode_step_core
-        )
-        pred_t = step_fn(next_token_id, state.cur_pos_buf, state)
+        _ = state.tok_buf.copy_(next_token_id)
+        pred_t = self.run_decode_step_buffers(state)
         state.cur_len += 1
         return pred_t
 
@@ -1577,18 +1592,46 @@ class StaticInferenceSession:
         """Advance `state` by one token `(B, 1)` returning exact next-token probabilities `(B, V)`."""
         return self._probs_from_points(self.decode_step_points(next_token_id, state)).squeeze(1)
 
+    @staticmethod
+    def _zero_state_tail(state: IncrementalDecodeState, prompt_len: int) -> None:
+        if prompt_len >= state.capacity:
+            return
+        for l_st in state.layers:
+            _ = l_st.u_cache[:, :, prompt_len:].zero_()
+            _ = l_st.u_sq_cache[:, :, prompt_len:].zero_()
+            _ = l_st.v_cache[:, :, prompt_len:].zero_()
+            if l_st.bipolar is not None:
+                _ = l_st.bipolar.u_role_proj[:, :, prompt_len:].zero_()
+            if l_st.scalar is not None:
+                _ = l_st.scalar.sm_cache[:, :, prompt_len:].zero_()
+                _ = l_st.scalar.sm_sq_cache[:, :, prompt_len:].zero_()
+                _ = l_st.scalar.sv_cache[:, :, prompt_len:].zero_()
+        if state.witness is not None:
+            w_st = state.witness
+            _ = w_st.x0_hist[:, prompt_len:].zero_()
+            _ = w_st.a_ent_cache[:, :, prompt_len:].zero_()
+            _ = w_st.a_ent_sq[:, :, prompt_len:].zero_()
+            _ = w_st.b_ent_cache[:, :, prompt_len:].zero_()
+            _ = w_st.b_ent_sq[:, :, prompt_len:].zero_()
+            _ = w_st.c_rel_cache[:, :, prompt_len:].zero_()
+            _ = w_st.c_rel_sq[:, :, prompt_len:].zero_()
+            _ = w_st.r_wit_cache[:, :, prompt_len:].zero_()
+
     @torch.inference_mode()
-    def prefill_points(
+    def prefill_points_into(
         self,
         prompt_ids: Tensor,
-        *,
-        max_capacity: int,
-    ) -> tuple[Tensor, IncrementalDecodeState]:
-        """Vectorized parallel prefill over `prompt_ids` returning `(last_point, state)`."""
+        state: IncrementalDecodeState,
+    ) -> Tensor:
+        """Vectorized parallel prefill directly into existing fixed-address `state` buffers."""
         bsz, prompt_len = prompt_ids.shape
         if prompt_len <= 0:
             raise ValueError("prompt_ids must have non-zero sequence length")
-        state = self._alloc_decode_state(bsz, max(max_capacity, prompt_len))
+        if bsz != state.tok_buf.shape[0] or prompt_len > state.capacity:
+            raise ValueError(
+                f"prompt shape {(bsz, prompt_len)} exceeds state {(state.tok_buf.shape[0], state.capacity)}"
+            )
+        self._zero_state_tail(state, prompt_len)
         x0 = self.emb[prompt_ids]
         s = (
             self.init_scalar_table[prompt_ids]
@@ -1609,7 +1652,21 @@ class StaticInferenceSession:
         if state.witness is not None:
             pred_last = self._prefill_witness(pred_last, x0, state.witness, state)
         state.cur_len = prompt_len
-        return pred_last, state
+        return pred_last
+
+    @torch.inference_mode()
+    def prefill_points(
+        self,
+        prompt_ids: Tensor,
+        *,
+        max_capacity: int,
+    ) -> tuple[Tensor, IncrementalDecodeState]:
+        """Vectorized parallel prefill over `prompt_ids` returning `(last_point, state)`."""
+        bsz, prompt_len = prompt_ids.shape
+        if prompt_len <= 0:
+            raise ValueError("prompt_ids must have non-zero sequence length")
+        state = self._alloc_decode_state(bsz, max(max_capacity, prompt_len))
+        return self.prefill_points_into(prompt_ids, state), state
 
     @torch.inference_mode()
     def prefill(
@@ -1696,4 +1753,109 @@ class StaticInferenceSession:
             out[:, end : end + 1] = self._sample_from_points(
                 pts, temperature=temperature, top_k=top_k, generator=generator
             )
+        return out
+
+
+class CudaGraphDecodeRunner:
+    """Explicit CUDA Graph replay runner for fixed-capacity `StaticInferenceSession` decoding.
+
+    Captures one persistent-address graph executing `_decode_step_core -> probs -> greedy argmax`
+    against long-lived `IncrementalDecodeState` buffers. Every call to `prefill()` resets and
+    overwrites the live buffers in place via `prefill_points_into()` so capture/warmup mutations
+    never leak into real generations.
+    """
+
+    session: StaticInferenceSession
+    state: IncrementalDecodeState
+    out_probs_buf: Tensor
+    out_next_tok_buf: Tensor
+    _graph: torch.cuda.CUDAGraph
+
+    @torch.inference_mode()
+    def __init__(
+        self,
+        session: StaticInferenceSession,
+        *,
+        batch_size: int = 1,
+        capacity: int = 128,
+    ) -> None:
+        """Warm up on a side stream and capture one fixed-capacity decode CUDA Graph."""
+        if batch_size <= 0 or capacity < 2:
+            raise ValueError(f"Expected batch_size >= 1 and capacity >= 2, got {(batch_size, capacity)}")
+        self.session = session
+        dev = session.emb.device
+        self.state = session.allocate_decode_state(batch_size, capacity)
+        self.out_probs_buf = torch.zeros(
+            (batch_size, session.model.cfg.vocab_size), device=dev, dtype=session.work_dtype
+        )
+        self.out_next_tok_buf = torch.zeros((batch_size, 1), device=dev, dtype=torch.long)
+
+        # Initialize buffers with a dummy 1-token prompt so anchors are finite during warmup/capture.
+        dummy_prompt = torch.zeros((batch_size, 1), device=dev, dtype=torch.long)
+        _ = session.prefill_points_into(dummy_prompt, self.state)
+        _ = self.state.cur_pos_buf.fill_(1)
+        _ = self.state.tok_buf.zero_()
+
+        def _graph_body() -> None:
+            pred = session.run_decode_step_buffers(self.state)
+            probs = session.probs_from_points(pred).squeeze(1)
+            _ = self.out_probs_buf.copy_(probs)
+            _ = self.out_next_tok_buf.copy_(probs.argmax(dim=-1, keepdim=True))
+
+        side = torch.cuda.Stream(device=dev)
+        cur = torch.cuda.current_stream(device=dev)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            for _ in range(3):
+                _graph_body()
+        cur.wait_stream(side)
+        self._graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self._graph):
+            _graph_body()
+        self.state.cur_len = 0
+
+    @torch.inference_mode()
+    def prefill(self, prompt_ids: Tensor) -> Tensor:
+        """Prefill `prompt_ids` in-place into captured state buffers, returning initial probs `(B, V)`."""
+        last_pts = self.session.prefill_points_into(prompt_ids, self.state)
+        probs = self.session.probs_from_points(last_pts).squeeze(1)
+        _ = self.out_probs_buf.copy_(probs)
+        _ = self.out_next_tok_buf.copy_(probs.argmax(dim=-1, keepdim=True))
+        return self.out_probs_buf.clone()
+
+    @torch.inference_mode()
+    def decode_step_probs(self, next_token_id: Tensor) -> Tensor:
+        """Replay captured decode graph for `next_token_id: (B, 1)` returning exact probs `(B, V)`."""
+        if self.state.cur_len >= self.state.capacity:
+            raise ValueError(
+                f"CudaGraphDecodeRunner capacity ({self.state.capacity}) exceeded at cur_len={self.state.cur_len}"
+            )
+        _ = self.state.cur_pos_buf.fill_(self.state.cur_len)
+        _ = self.state.tok_buf.copy_(next_token_id)
+        self._graph.replay()
+        self.state.cur_len += 1
+        return self.out_probs_buf.clone()
+
+    @torch.inference_mode()
+    def generate_greedy(self, prompt_ids: Tensor, *, max_new_tokens: int = 32) -> Tensor:
+        """Greedily generate `max_new_tokens` via zero-allocation CUDA Graph replay."""
+        bsz, prompt_len = prompt_ids.shape
+        out = torch.empty(
+            (bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=prompt_ids.device
+        )
+        out[:, :prompt_len] = prompt_ids
+        if max_new_tokens <= 0:
+            return out
+        _ = self.prefill(prompt_ids)
+        out[:, prompt_len : prompt_len + 1] = self.out_next_tok_buf
+        for step in range(1, max_new_tokens):
+            if self.state.cur_len >= self.state.capacity:
+                raise ValueError(
+                    f"CudaGraphDecodeRunner capacity ({self.state.capacity}) exceeded at step={step}"
+                )
+            _ = self.state.tok_buf.copy_(self.out_next_tok_buf)
+            _ = self.state.cur_pos_buf.fill_(self.state.cur_len)
+            self._graph.replay()
+            self.state.cur_len += 1
+            out[:, prompt_len + step : prompt_len + step + 1] = self.out_next_tok_buf
         return out

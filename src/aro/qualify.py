@@ -13,6 +13,7 @@ Verifies zero-loss optimization equivalence before any runtime optimization is p
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast, final, override
 
@@ -21,7 +22,12 @@ from torch.utils._python_dispatch import TorchDispatchMode  # noqa: PLC2701
 
 from aro.geometry import random_orthogonal, safe_div, safe_sqrt
 from aro.models.aro_lm import AROLanguageModel
-from aro.nn_utils import backward_loss, step_optimizer
+from aro.nn_utils import (
+    adamw_is_fused,
+    backward_loss,
+    ensure_adamw_fused_flag,
+    step_optimizer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -67,12 +73,31 @@ class QualificationThresholds:
 
     max_loss_diff: float = 1e-6
     max_grad_diff: float = 1e-5
-    max_param_diff: float = 1e-5
+    max_grad_rel_l2: float = 1e-5
+    max_same_grad_param_diff: float = 1e-6
+    max_same_grad_moment_diff: float = 1e-6
+    max_unexplained_param_diff: float = 1e-6
+    max_param_diff: float | None = None
     max_moment_diff: float = 1e-5
     max_prob_diff: float = 1e-6
+    max_post_step_prob_diff: float = 1e-4
     max_sim_error: float = 1e-4
     hard_sim_ceiling: float = 1e-3
     max_causal_diff: float = 1e-6
+
+
+@dataclass(frozen=True, slots=True)
+class WorstParamDiff:
+    """Diagnostic record for the worst coordinate divergence observed during parity checks."""
+
+    name: str
+    flat_index: int
+    ref_grad: float
+    cand_grad: float
+    ref_val: float
+    cand_val: float
+    param_diff: float
+    unexplained_diff: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +298,13 @@ class StepParityReport:
     max_moment_diff: float
     nonfinite_count: int
     tf32_disabled: bool
+    max_clipped_grad_diff: float = 0.0
+    max_grad_rel_l2: float = 0.0
+    max_same_grad_param_diff: float = 0.0
+    max_same_grad_moment_diff: float = 0.0
+    max_unexplained_param_diff: float = 0.0
+    max_post_step_prob_diff: float = 0.0
+    worst_param: WorstParamDiff | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,8 +327,9 @@ def _count_nonfinite_tensor(t: Tensor) -> int:
 def _compare_grads(
     ref_model: nn.Module,
     cand_model: nn.Module,
-) -> tuple[float, list[str], int]:
+) -> tuple[float, float, list[str], int]:
     max_gdiff = 0.0
+    max_rel_l2 = 0.0
     mismatches: list[str] = []
     nonfinite = 0
     for (name, p_ref), (_, p_cand) in zip(
@@ -309,17 +342,179 @@ def _compare_grads(
             continue
         if g_ref is not None and g_cand is not None:
             nonfinite += _count_nonfinite_tensor(g_ref) + _count_nonfinite_tensor(g_cand)
-            max_gdiff = max(max_gdiff, float((g_cand - g_ref).abs().max().item()))
-    return max_gdiff, mismatches, nonfinite
+            diff = g_cand - g_ref
+            max_gdiff = max(max_gdiff, float(diff.abs().max().item()))
+            ref_norm = math.sqrt(float(g_ref.square().sum().item()))
+            if ref_norm > 1e-12:
+                max_rel_l2 = max(
+                    max_rel_l2, math.sqrt(float(diff.square().sum().item())) / ref_norm
+                )
+    return max_gdiff, max_rel_l2, mismatches, nonfinite
 
 
-def _compare_params(ref_model: nn.Module, cand_model: nn.Module) -> tuple[float, int]:
+def _clone_state_tensors(state_dict: dict[str, object]) -> dict[int, dict[str, object]]:
+    raw_state = cast("dict[int, dict[str, object]]", state_dict["state"])
+    cloned_state: dict[int, dict[str, object]] = {}
+    for idx, entry in raw_state.items():
+        cloned_state[idx] = {
+            k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in entry.items()
+        }
+    return cloned_state
+
+
+def _clone_adamw_shadow(
+    param_src_opt: torch.optim.Optimizer,
+    hparam_src_opt: torch.optim.Optimizer,
+    *,
+    fused: bool,
+) -> tuple[list[Tensor], torch.optim.AdamW]:
+    cloned_params: list[Tensor] = []
+    cloned_groups: list[dict[str, object]] = []
+    for pg_p, pg_h in zip(param_src_opt.param_groups, hparam_src_opt.param_groups, strict=True):
+        grp_p: list[Tensor] = []
+        for p in cast("list[Tensor]", pg_p["params"]):
+            p_clone = p.detach().clone()
+            p_clone.requires_grad = True
+            grp_p.append(p_clone)
+        cloned_params.extend(grp_p)
+        cloned_groups.append(
+            {
+                "params": grp_p,
+                "lr": float(cast("float", pg_h["lr"])),
+                "betas": cast("tuple[float, float]", pg_h["betas"]),
+                "eps": float(cast("float", pg_h["eps"])),
+                "weight_decay": float(cast("float", pg_h["weight_decay"])),
+            }
+        )
+    shadow = torch.optim.AdamW(cloned_groups, fused=fused)
+    shadow.load_state_dict(
+        {
+            "state": _clone_state_tensors(param_src_opt.state_dict()),
+            "param_groups": shadow.state_dict()["param_groups"],
+        }
+    )
+    ensure_adamw_fused_flag(shadow, expected_fused=fused)
+    return cloned_params, shadow
+
+
+def _copy_grads_to_shadow(src_opt: torch.optim.Optimizer, shadow_params: list[Tensor]) -> None:
+    src_params = [
+        p for pg in src_opt.param_groups for p in cast("list[Tensor]", pg["params"])
+    ]
+    for p_src, p_sh in zip(src_params, shadow_params, strict=True):
+        p_sh.grad = None if p_src.grad is None else p_src.grad.detach().clone()
+
+
+def _run_same_grad_opt_check(pair: ParityExecutionPair) -> tuple[float, float, int]:
+    """Test B: feed identical post-clip gradients to unfused ref vs. candidate AdamW."""
+    if not isinstance(pair.ref_opt, torch.optim.AdamW) or not isinstance(
+        pair.cand_opt, torch.optim.AdamW
+    ):
+        return 0.0, 0.0, 0
+    ref_p, ref_sh = _clone_adamw_shadow(pair.ref_opt, pair.ref_opt, fused=False)
+    cand_fused = adamw_is_fused(pair.cand_opt)
+    cand_p, cand_sh = _clone_adamw_shadow(pair.ref_opt, pair.cand_opt, fused=cand_fused)
+    _copy_grads_to_shadow(pair.ref_opt, ref_p)
+    _copy_grads_to_shadow(pair.ref_opt, cand_p)
+    step_optimizer(ref_sh)
+    step_optimizer(cand_sh)
     max_pdiff = 0.0
     nonfinite = 0
-    for p_ref, p_cand in zip(ref_model.parameters(), cand_model.parameters(), strict=True):
+    for pr, pc in zip(ref_p, cand_p, strict=True):
+        nonfinite += _count_nonfinite_tensor(pr) + _count_nonfinite_tensor(pc)
+        max_pdiff = max(max_pdiff, float((pc - pr).abs().max().item()))
+    mdiff, m_nf = compare_optimizer_states(ref_sh, cand_sh)
+    return max_pdiff, mdiff, nonfinite + m_nf
+
+
+def _oracle_residual_stats(
+    delta_obs: Tensor,
+    o_pair: tuple[Tensor, Tensor] | None,
+    flat_idx: int,
+) -> tuple[float, float]:
+    if o_pair is None:
+        return 0.0, 0.0
+    resid_abs = (delta_obs - (o_pair[1] - o_pair[0]).detach()).abs()
+    return float(resid_abs.max().item()), float(resid_abs.reshape(-1)[flat_idx].item())
+
+
+def _build_worst_param_diff(
+    name: str,
+    flat_idx: int,
+    params: tuple[Tensor, Tensor],
+    grads: tuple[Tensor | None, Tensor | None],
+    diffs: tuple[float, float],
+) -> WorstParamDiff:
+    p_ref, p_cand = params
+    gr, gc = grads
+    return WorstParamDiff(
+        name=name,
+        flat_index=flat_idx,
+        ref_grad=0.0 if gr is None else float(gr.reshape(-1)[flat_idx].item()),
+        cand_grad=0.0 if gc is None else float(gc.reshape(-1)[flat_idx].item()),
+        ref_val=float(p_ref.detach().reshape(-1)[flat_idx].item()),
+        cand_val=float(p_cand.detach().reshape(-1)[flat_idx].item()),
+        param_diff=diffs[0],
+        unexplained_diff=diffs[1],
+    )
+
+
+def _compare_params_and_oracle(
+    pair: ParityExecutionPair,
+    oracle_params: tuple[list[Tensor], list[Tensor]] | None,
+    saved_grads: tuple[dict[str, Tensor | None], dict[str, Tensor | None]],
+) -> tuple[float, float, int, WorstParamDiff | None]:
+    max_pdiff, max_unexplained, nonfinite = 0.0, 0.0, 0
+    worst: WorstParamDiff | None = None
+    oracle_by_id: dict[int, tuple[Tensor, Tensor]] = {}
+    if oracle_params is not None:
+        ref_opt_params = [
+            p for pg in pair.ref_opt.param_groups for p in cast("list[Tensor]", pg["params"])
+        ]
+        oracle_by_id = {
+            id(p_src): (p_or, p_oc)
+            for p_src, p_or, p_oc in zip(
+                ref_opt_params, oracle_params[0], oracle_params[1], strict=True
+            )
+        }
+    for (name, p_ref), (_, p_cand) in zip(
+        pair.ref_model.named_parameters(), pair.cand_model.named_parameters(), strict=True
+    ):
         nonfinite += _count_nonfinite_tensor(p_ref) + _count_nonfinite_tensor(p_cand)
-        max_pdiff = max(max_pdiff, float((p_cand - p_ref).abs().max().item()))
-    return max_pdiff, nonfinite
+        delta_obs = (p_cand - p_ref).detach()
+        abs_obs = delta_obs.abs()
+        flat_idx = int(abs_obs.argmax().item())
+        p_diff = float(abs_obs.reshape(-1)[flat_idx].item())
+        unexpl, unexpl_at = _oracle_residual_stats(delta_obs, oracle_by_id.get(id(p_ref)), flat_idx)
+        max_unexplained = max(max_unexplained, unexpl)
+        if p_diff >= max_pdiff:
+            max_pdiff = p_diff
+            worst = _build_worst_param_diff(
+                name,
+                flat_idx,
+                (p_ref, p_cand),
+                (saved_grads[0][name], saved_grads[1][name]),
+                (p_diff, unexpl_at),
+            )
+    return max_pdiff, max_unexplained, nonfinite, worst
+
+
+def _post_step_prob_diff(ref_model: nn.Module, cand_model: nn.Module, eval_ids: Tensor) -> float:
+    was_ref_train, was_cand_train = ref_model.training, cand_model.training
+    _ = ref_model.eval()
+    _ = cand_model.eval()
+    try:
+        with torch.no_grad():
+            if isinstance(ref_model, AROLanguageModel) and isinstance(cand_model, AROLanguageModel):
+                p_ref = ref_model.forward_pure_probs(eval_ids)
+                p_cand = cand_model.forward_pure_probs(eval_ids)
+            else:
+                p_ref = torch.softmax(cast("Tensor", ref_model(eval_ids)), dim=-1)
+                p_cand = torch.softmax(cast("Tensor", cand_model(eval_ids)), dim=-1)
+            return float((p_cand - p_ref).abs().max().item())
+    finally:
+        _ = ref_model.train(was_ref_train)
+        _ = cand_model.train(was_cand_train)
 
 
 def compare_optimizer_states(
@@ -365,44 +560,101 @@ def eager_accum_fb(
     return total
 
 
-def _collect_parity_failures(
-    metrics: tuple[float, float, float, float, int, bool],
-    none_mismatches: tuple[str, ...],
-    thresholds: QualificationThresholds,
-) -> tuple[str, ...]:
-    loss_diff, max_gdiff, max_pdiff, max_mdiff, nonfinite, tf32_disabled = metrics
-    failures: list[str] = []
-    if not tf32_disabled:
-        failures.append("TF32 must be disabled for strict IEEE qualification")
-    if nonfinite > 0:
-        failures.append(f"Detected {nonfinite} non-finite values")
-    if none_mismatches:
-        failures.append(f"Gradient None mismatches: {none_mismatches}")
-    if loss_diff > thresholds.max_loss_diff:
-        failures.append(f"loss_diff={loss_diff:.3e} > {thresholds.max_loss_diff:.3e}")
-    if max_gdiff > thresholds.max_grad_diff:
-        failures.append(f"max_grad_diff={max_gdiff:.3e} > {thresholds.max_grad_diff:.3e}")
-    if max_pdiff > thresholds.max_param_diff:
-        failures.append(f"max_param_diff={max_pdiff:.3e} > {thresholds.max_param_diff:.3e}")
-    if max_mdiff > thresholds.max_moment_diff:
-        failures.append(f"max_moment_diff={max_mdiff:.3e} > {thresholds.max_moment_diff:.3e}")
-    return tuple(failures)
-
-
 @dataclass(slots=True)
 class _ParityAccum:
     loss_diff: float = 0.0
     grad_diff: float = 0.0
+    clipped_grad_diff: float = 0.0
+    grad_rel_l2: float = 0.0
+    same_grad_param_diff: float = 0.0
+    same_grad_moment_diff: float = 0.0
+    unexplained_param_diff: float = 0.0
     param_diff: float = 0.0
     moment_diff: float = 0.0
+    post_step_prob_diff: float = 0.0
     nonfinite: int = 0
     mismatches: set[str] = field(default_factory=set)
+    worst_param: WorstParamDiff | None = None
+
+
+def _collect_parity_failures(
+    acc: _ParityAccum,
+    none_mismatches: tuple[str, ...],
+    thresholds: QualificationThresholds,
+    *,
+    tf32_disabled: bool,
+) -> tuple[str, ...]:
+    failures: list[str] = []
+    if not tf32_disabled:
+        failures.append("TF32 must be disabled for strict IEEE qualification")
+    if acc.nonfinite > 0:
+        failures.append(f"Detected {acc.nonfinite} non-finite values")
+    if none_mismatches:
+        failures.append(f"Gradient None mismatches: {none_mismatches}")
+    checks = (
+        ("loss_diff", acc.loss_diff, thresholds.max_loss_diff),
+        ("max_grad_diff", acc.grad_diff, thresholds.max_grad_diff),
+        ("max_clipped_grad_diff", acc.clipped_grad_diff, thresholds.max_grad_diff),
+        ("max_grad_rel_l2", acc.grad_rel_l2, thresholds.max_grad_rel_l2),
+        ("max_same_grad_param_diff", acc.same_grad_param_diff, thresholds.max_same_grad_param_diff),
+        (
+            "max_same_grad_moment_diff",
+            acc.same_grad_moment_diff,
+            thresholds.max_same_grad_moment_diff,
+        ),
+        (
+            "max_unexplained_param_diff",
+            acc.unexplained_param_diff,
+            thresholds.max_unexplained_param_diff,
+        ),
+        ("max_moment_diff", acc.moment_diff, thresholds.max_moment_diff),
+        ("max_post_step_prob_diff", acc.post_step_prob_diff, thresholds.max_post_step_prob_diff),
+    )
+    for label, val, limit in checks:
+        if val > limit:
+            failures.append(f"{label}={val:.3e} > {limit:.3e}")
+    if thresholds.max_param_diff is not None and acc.param_diff > thresholds.max_param_diff:
+        failures.append(f"max_param_diff={acc.param_diff:.3e} > {thresholds.max_param_diff:.3e}")
+    return tuple(failures)
+
+
+def _step_and_record_post_opt(
+    pair: ParityExecutionPair,
+    oracle: tuple[list[Tensor], torch.optim.AdamW, list[Tensor], torch.optim.AdamW] | None,
+    acc: _ParityAccum,
+) -> None:
+    saved_ref = {
+        n: (None if p.grad is None else p.grad.detach().clone())
+        for n, p in pair.ref_model.named_parameters()
+    }
+    saved_cand = {
+        n: (None if p.grad is None else p.grad.detach().clone())
+        for n, p in pair.cand_model.named_parameters()
+    }
+    if oracle is not None:
+        _copy_grads_to_shadow(pair.ref_opt, oracle[0])
+        _copy_grads_to_shadow(pair.cand_opt, oracle[2])
+        step_optimizer(oracle[1])
+        step_optimizer(oracle[3])
+    step_optimizer(pair.ref_opt)
+    step_optimizer(pair.cand_opt)
+    pdiff, unexpl, p_nf, worst = _compare_params_and_oracle(
+        pair, None if oracle is None else (oracle[0], oracle[2]), (saved_ref, saved_cand)
+    )
+    mdiff, m_nf = compare_optimizer_states(pair.ref_opt, pair.cand_opt)
+    if pdiff >= acc.param_diff and worst is not None:
+        acc.worst_param = worst
+    acc.param_diff = max(acc.param_diff, pdiff)
+    acc.unexplained_param_diff = max(acc.unexplained_param_diff, unexpl)
+    acc.moment_diff = max(acc.moment_diff, mdiff)
+    acc.nonfinite += p_nf + m_nf
 
 
 def _run_one_parity_step(
     pair: ParityExecutionPair,
     mbs: Sequence[tuple[Tensor, Tensor]],
     trainables: tuple[Sequence[Tensor], Sequence[Tensor]],
+    oracle: tuple[list[Tensor], torch.optim.AdamW, list[Tensor], torch.optim.AdamW] | None,
     acc: _ParityAccum,
 ) -> None:
     l_ref = pair.ref_step_fb(mbs)
@@ -410,21 +662,23 @@ def _run_one_parity_step(
     acc.nonfinite += _count_nonfinite_tensor(l_ref) + _count_nonfinite_tensor(l_cand)
     acc.loss_diff = max(acc.loss_diff, abs(float(l_cand.item()) - float(l_ref.item())))
 
-    gdiff, g_mis, g_nf = _compare_grads(pair.ref_model, pair.cand_model)
+    gdiff, grel, g_mis, g_nf = _compare_grads(pair.ref_model, pair.cand_model)
     acc.grad_diff = max(acc.grad_diff, gdiff)
+    acc.grad_rel_l2 = max(acc.grad_rel_l2, grel)
     acc.mismatches.update(g_mis)
     acc.nonfinite += g_nf
 
     _ = torch.nn.utils.clip_grad_norm_(trainables[0], pair.grad_clip)
     _ = torch.nn.utils.clip_grad_norm_(trainables[1], pair.grad_clip)
-    step_optimizer(pair.ref_opt)
-    step_optimizer(pair.cand_opt)
+    cgdiff, _, _, _ = _compare_grads(pair.ref_model, pair.cand_model)
+    acc.clipped_grad_diff = max(acc.clipped_grad_diff, cgdiff)
 
-    pdiff, p_nf = _compare_params(pair.ref_model, pair.cand_model)
-    mdiff, m_nf = compare_optimizer_states(pair.ref_opt, pair.cand_opt)
-    acc.param_diff = max(acc.param_diff, pdiff)
-    acc.moment_diff = max(acc.moment_diff, mdiff)
-    acc.nonfinite += p_nf + m_nf
+    sg_p, sg_m, sg_nf = _run_same_grad_opt_check(pair)
+    acc.same_grad_param_diff = max(acc.same_grad_param_diff, sg_p)
+    acc.same_grad_moment_diff = max(acc.same_grad_moment_diff, sg_m)
+    acc.nonfinite += sg_nf
+
+    _step_and_record_post_opt(pair, oracle, acc)
 
 
 def verify_training_parity(
@@ -432,8 +686,9 @@ def verify_training_parity(
     step_batches: Sequence[Sequence[tuple[Tensor, Tensor]]],
     *,
     thresholds: QualificationThresholds | None = None,
+    eval_ids: Tensor | None = None,
 ) -> StepParityReport:
-    """Run multi-step eager vs. optimized parity across losses, grads, weights, and AdamW states."""
+    """Run 3-part multi-step parity (raw/clipped grads, same-grad AdamW, oracle residual `r_t`)."""
     if not step_batches:
         raise ValueError("step_batches must contain at least one step")
     thr = QualificationThresholds() if thresholds is None else thresholds
@@ -445,16 +700,22 @@ def verify_training_parity(
         [p for p in pair.ref_model.parameters() if p.requires_grad],
         [p for p in pair.cand_model.parameters() if p.requires_grad],
     )
+    oracle: tuple[list[Tensor], torch.optim.AdamW, list[Tensor], torch.optim.AdamW] | None = None
+    if isinstance(pair.ref_opt, torch.optim.AdamW) and isinstance(pair.cand_opt, torch.optim.AdamW):
+        or_p, or_opt = _clone_adamw_shadow(pair.ref_opt, pair.ref_opt, fused=False)
+        oc_p, oc_opt = _clone_adamw_shadow(pair.ref_opt, pair.ref_opt, fused=False)
+        oracle = (or_p, or_opt, oc_p, oc_opt)
     acc = _ParityAccum()
     for mbs in step_batches:
-        _run_one_parity_step(pair, mbs, trainables, acc)
+        _run_one_parity_step(pair, mbs, trainables, oracle, acc)
+        if eval_ids is not None:
+            acc.post_step_prob_diff = max(
+                acc.post_step_prob_diff,
+                _post_step_prob_diff(pair.ref_model, pair.cand_model, eval_ids),
+            )
 
     none_tuple = tuple(sorted(acc.mismatches))
-    failures = _collect_parity_failures(
-        (acc.loss_diff, acc.grad_diff, acc.param_diff, acc.moment_diff, acc.nonfinite, tf32_disabled),
-        none_tuple,
-        thr,
-    )
+    failures = _collect_parity_failures(acc, none_tuple, thr, tf32_disabled=tf32_disabled)
     return StepParityReport(
         passed=not failures,
         failures=failures,
@@ -465,4 +726,11 @@ def verify_training_parity(
         max_moment_diff=acc.moment_diff,
         nonfinite_count=acc.nonfinite,
         tf32_disabled=tf32_disabled,
+        max_clipped_grad_diff=acc.clipped_grad_diff,
+        max_grad_rel_l2=acc.grad_rel_l2,
+        max_same_grad_param_diff=acc.same_grad_param_diff,
+        max_same_grad_moment_diff=acc.same_grad_moment_diff,
+        max_unexplained_param_diff=acc.unexplained_param_diff,
+        max_post_step_prob_diff=acc.post_step_prob_diff,
+        worst_param=acc.worst_param,
     )

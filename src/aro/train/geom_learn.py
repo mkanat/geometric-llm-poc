@@ -24,7 +24,7 @@ import json
 import math
 import time
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from tokenizers import Tokenizer
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-    from aro.layers import AROLayer
+    from aro.layers import AROLayer, GeometricEquivariantBlock
     from aro.models.aro_lm import AROLanguageModel
 
 
@@ -289,7 +289,7 @@ def _trace_one_layer(
 ) -> _LayerTrace:
     """Run one `AROLayer` forward once without autograd and cache local geometric displacements."""
     x_mid, attn_tr = layer.attn.forward_with_trace(x, ref_scale=ref_scale, frame_axes=frame_axes)
-    ffn = layer.geom_ffn
+    ffn = cast("GeometricEquivariantBlock", layer.geom_ffn)
     work_dtype = work_float_dtype(x_mid.dtype)
     vc = x_mid - causal_or_global_centroid(x_mid, causal=True)
     u = apply_channel_matrix(ffn.w1, vc)
@@ -482,7 +482,7 @@ def _update_ffn_weights(
     """Update `GeometricEquivariantBlock` `(w3, w1, w2)` and transport residual via adjoint."""
     n_tok = trace.x_in.shape[0] * trace.x_in.shape[1]
     num_ch, dim = trace.x_in.shape[2], trace.x_in.shape[3]
-    ffn = layer.geom_ffn
+    ffn = cast("GeometricEquivariantBlock", layer.geom_ffn)
     w_old = (ffn.w3.clone(), ffn.w1.clone(), ffn.w2.clone())
     res_ffn = float(ffn.res_alpha_vec.item())
     dw3 = gram_channel_update(

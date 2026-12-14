@@ -121,6 +121,7 @@ class RecursiveAdaptSpec:
     recursive_channels: int = 24
     recursive_struct_heads: int = 4
     use_relation_match: bool = True
+    recursive_ctx_norm: bool = False
     staged_curriculum: bool = False
     phase_a_steps: int = 0
     spatial_dim_invariant_init: bool = True
@@ -234,6 +235,7 @@ class RecursiveAdaptSpec:
             recursive_channels=int(str(raw.get("recursive_channels", 24))),
             recursive_struct_heads=int(str(raw.get("recursive_struct_heads", 4))),
             use_relation_match=bool(raw.get("use_relation_match", True)),
+            recursive_ctx_norm=bool(raw.get("recursive_ctx_norm")),
             staged_curriculum=bool(raw.get("staged_curriculum")),
             phase_a_steps=int(str(raw.get("phase_a_steps", 0))),
             spatial_dim_invariant_init=bool(raw.get("spatial_dim_invariant_init", True)),
@@ -599,17 +601,20 @@ def _gen_state_reassignment(
     cols = _pick(ctx.lex.colors, 4, gen)
     clauses = [f"The {objs[0]} was painted {cols[0]}.", f"The {objs[1]} was painted {cols[1]}."]
     val_map = {objs[0]: cols[0], objs[1]: cols[1]}
+    same_target = n_updates == 2 and _rand_int(2, gen) == 1
+    first_idx = _rand_int(2, gen)
     for u in range(n_updates):
-        it = objs[u % 2]
+        it = objs[first_idx] if same_target else objs[(first_idx + u) % 2]
         nc = cols[2 + u]
         clauses.append(f"The {it} was painted {nc}.")
         val_map[it] = nc
-    q_item = objs[_rand_int(2, gen)]
+    q_item = objs[first_idx] if same_target else objs[_rand_int(2, gen)]
     return _encode_episode(ctx, clauses, f"Now the {q_item} was", (val_map[q_item],), "state")
 
 
 def _gen_state(ctx: CurriculumContext, gen: torch.Generator) -> SynthExample:
-    # Strictly U in {0, 1, 2} (`U>=4` held out for structural extrapolation).
+    # Strictly U in {0, 1, 2} (`U>=4` held out for structural extrapolation); includes
+    # repeated same-entity overwrites when `n_updates == 2`.
     n_updates = _rand_int(3, gen)
     subtask = _rand_int(3, gen)
     if subtask == 0:
@@ -624,12 +629,14 @@ def _gen_state(ctx: CurriculumContext, gen: torch.Generator) -> SynthExample:
         clauses.extend(loc_t.fact_fmt.format(head=people[i], tail=locs[i], verb="") for i in range(4))
     clauses.extend([f"First, {people[0]} held the {objs[0]}.", f"First, {people[1]} held the {objs[1]}."])
     owners = {objs[0]: people[0], objs[1]: people[1]}
+    same_target = n_updates == 2 and _rand_int(2, gen) == 1
+    first_idx = _rand_int(2, gen)
     for u in range(n_updates):
-        it = objs[u % 2]
+        it = objs[first_idx] if same_target else objs[(first_idx + u) % 2]
         nxt_p = people[2 + u]
         clauses.append(f"{owners[it]} gave the {it} to {nxt_p}.")
         owners[it] = nxt_p
-    q_item = objs[_rand_int(2, gen)]
+    q_item = objs[first_idx] if same_target else objs[_rand_int(2, gen)]
     fin_owner = owners[q_item]
     if subtask == 2:
         return _encode_episode(
@@ -768,6 +775,7 @@ def attach_recursive_branch(
         recursive_use_contextual_struct=True,
         recursive_adaptive_halt=spec.use_adaptive_halt,
         recursive_use_relation_match=spec.use_relation_match,
+        recursive_ctx_norm=spec.recursive_ctx_norm,
     )
     # Initialize recursive parameters via a spatial_dim=1 reference when `spatial_dim_invariant_init`
     # is enabled so changing `N` (e.g. 8 -> 16) preserves bitwise-identical shared recursive weights.
@@ -806,7 +814,9 @@ def attach_recursive_branch(
         for k, v in ref_rec_state.items()
         if k in upgraded_state and upgraded_state[k].shape == v.shape
     }
-    _ = upgraded.load_state_dict({**compatible, **rec_transfer}, strict=False)
+    # Parent weights (`compatible`) take precedence over fresh `rec_transfer` so warm-starting
+    # J5 from a trained J4 checkpoint preserves trained recursive weights instead of overwriting them!
+    _ = upgraded.load_state_dict({**rec_transfer, **compatible}, strict=False)
     return upgraded
 
 

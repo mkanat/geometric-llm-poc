@@ -33,43 +33,7 @@ def load_lm_checkpoint(
     target_dev = torch.device(device)
     if kind == "aro":
         model: AROLanguageModel | StandardGPTBaseline = AROLanguageModel(
-            AROLMConfig(
-                vocab_size=int(str(cfg_dict["vocab_size"])),
-                max_seq_len=int(str(cfg_dict["max_seq_len"])),
-                num_channels=int(str(cfg_dict["num_channels"])),
-                spatial_dim=int(str(cfg_dict["spatial_dim"])),
-                n_layers=int(str(cfg_dict["n_layers"])),
-                n_heads=int(str(cfg_dict["n_heads"])),
-                scalar_dim=int(str(cfg_dict["scalar_dim"])),
-                scalar_mult=int(str(cfg_dict["scalar_mult"])),
-                dropout=float(str(cfg_dict["dropout"])),
-                time_ruler_mode="linear" if cfg_dict["time_ruler_mode"] == "linear" else "log",
-                use_bipolar_roles=bool(cfg_dict.get("use_bipolar_roles", False)),
-                use_spatial_frame=bool(cfg_dict.get("use_spatial_frame", False)),
-                attn_kernel="algebraic" if cfg_dict.get("attn_kernel") == "algebraic" else "exp_rbf",
-                attn_log2_power=int(str(cfg_dict.get("attn_log2_power", 4))),
-                gate_mode="algebraic" if cfg_dict.get("gate_mode") == "algebraic" else "sigmoid_tanh",
-                readout_mode="alg_gap" if cfg_dict.get("readout_mode") == "alg_gap" else "softmax",
-                readout_log2_power=int(str(cfg_dict.get("readout_log2_power", 5))),
-                midpoint_refinement=bool(cfg_dict.get("midpoint_refinement", False)),
-                midpoint_eta=float(str(cfg_dict.get("midpoint_eta", 0.5))),
-                use_witness=bool(cfg_dict.get("use_witness", False)),
-                witness_hops=int(str(cfg_dict.get("witness_hops", 2))),
-                witness_heads=int(str(cfg_dict.get("witness_heads", 2))),
-                witness_match_channels=int(str(cfg_dict.get("witness_match_channels", 16))),
-                witness_window=int(str(cfg_dict.get("witness_window", 4))),
-                use_recursive_mediator=bool(cfg_dict.get("use_recursive_mediator", False)),
-                recursive_rounds=int(str(cfg_dict.get("recursive_rounds", 3))),
-                recursive_hops=int(str(cfg_dict.get("recursive_hops", 2))),
-                recursive_channels=int(str(cfg_dict.get("recursive_channels", 24))),
-                recursive_struct_heads=int(str(cfg_dict.get("recursive_struct_heads", 4))),
-                recursive_use_addr_pointers=bool(cfg_dict.get("recursive_use_addr_pointers", False)),
-                recursive_learned_boundary=bool(cfg_dict.get("recursive_learned_boundary", False)),
-                recursive_evidence_gate=bool(cfg_dict.get("recursive_evidence_gate", False)),
-                recursive_use_contextual_struct=bool(cfg_dict.get("recursive_use_contextual_struct", False)),
-                recursive_adaptive_halt=bool(cfg_dict.get("recursive_adaptive_halt", False)),
-                recursive_use_relation_match=bool(cfg_dict.get("recursive_use_relation_match", True)),
-            )
+            AROLMConfig.from_dict(cfg_dict, profile="checkpoint")
         )
     else:
         model = StandardGPTBaseline(

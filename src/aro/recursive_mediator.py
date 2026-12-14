@@ -42,10 +42,12 @@ from aro.geometry import (
     alg_gap_weights_and_min,
     alg_positive,
     alg_sigmoid,
+    cached_arange_1,
     cached_causal_delta,
     cached_eye_float,
     cached_shifted_index,
     cached_valid_past_mask,
+    causal_or_global_centroid,
     inv_alg_positive,
     pairwise_point_dist_sq,
     safe_div,
@@ -87,6 +89,7 @@ class RecursiveMediatorConfig:
     use_evidence_gate: bool = False
     use_adaptive_halt: bool = False
     use_relation_match: bool = True
+    use_ctx_norm: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1581,8 +1584,18 @@ class RecursiveMediatorBranch(nn.Module):
         if struct_points is None:
             z0 = emb_z[token_ids]
         else:
+            s_pts = struct_points.to(emb.dtype)
+            if self.cfg.use_ctx_norm:
+                wd = work_float_dtype(s_pts.dtype)
+                rel_ctx = (s_pts - causal_or_global_centroid(s_pts, causal=True)).to(wd)
+                counts = cached_arange_1(s_pts.shape[1], s_pts.device, wd).view(1, -1)
+                rms_ctx = safe_sqrt((rel_ctx * rel_ctx).sum(dim=(-2, -1)).cumsum(dim=1) / counts)
+                scale_adj = safe_div(vocab_scale.to(wd), rms_ctx).unsqueeze(-1).unsqueeze(-1)
+                centered_struct = (rel_ctx * scale_adj).to(emb.dtype)
+            else:
+                centered_struct = s_pts - mu_v.unsqueeze(1)
             z0 = emb_origin.view(1, 1, 1, -1) + torch.matmul(
-                self.w_z_in.to(emb.dtype), struct_points.to(emb.dtype) - mu_v.unsqueeze(1)
+                self.w_z_in.to(emb.dtype), centered_struct
             )
         frame = _RoundFrame(x0=emb[token_ids], z0=z0, mu_z=mu_z, scale_z=scale_z)
         wf = _WitnessFrame(

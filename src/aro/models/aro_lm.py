@@ -15,7 +15,7 @@ zero-Transformer, zero-transcendental `ARO-Pure` architecture (Lean 4 Parts 1-12
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Literal, cast, final, override
 
 import torch
@@ -52,12 +52,13 @@ from aro.recursive_mediator import (
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from torch import Tensor
 
     from aro.layers import AttentionDiagnostics
     from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
+    from aro.witness import WitnessMemoryMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +100,112 @@ class AROLMConfig:
     recursive_use_contextual_struct: bool = False
     recursive_adaptive_halt: bool = False
     recursive_use_relation_match: bool = True
+    recursive_ctx_norm: bool = False
+    emergent_frame_dim: int | None = None
+    emergent_frame_method: Literal["mgs", "qr"] = "mgs"
+    scalar_ffn_hidden_dims: tuple[int, ...] | None = None
+    use_gram_ffn: bool = False
+    gram_hidden_dim: int = 128
+    witness_memory_mode: WitnessMemoryMode = "unordered"
+
+    @property
+    def resolved_frame_dim(self) -> int:
+        """Number of emergent spatial frame axes `K` (defaults to `spatial_dim`, `1 <= K <= N`)."""
+        k = self.spatial_dim if self.emergent_frame_dim is None else self.emergent_frame_dim
+        if k <= 0 or k > self.spatial_dim:
+            raise ValueError(
+                f"emergent_frame_dim ({k}) must satisfy 1 <= K <= spatial_dim ({self.spatial_dim})"
+            )
+        return k
+
+    @staticmethod
+    def _parse_witness_mode(raw_val: object) -> WitnessMemoryMode:
+        val = str(raw_val)
+        if val == "affine_overwrite":
+            return "affine_overwrite"
+        if val == "delta_rule":
+            return "delta_rule"
+        if val == "unordered":
+            return "unordered"
+        raise ValueError(f"Unsupported witness_memory_mode {val!r}")
+
+    @staticmethod
+    def _parse_optional_int_tuple(raw_val: object) -> tuple[int, ...] | None:
+        if raw_val is None:
+            return None
+        return tuple(int(str(x)) for x in cast("Sequence[object]", raw_val))
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: dict[str, object],
+        *,
+        strict: bool = False,
+        profile: Literal["scaling", "checkpoint", "modal"] = "scaling",
+    ) -> AROLMConfig:
+        """Construct a validated `AROLMConfig` from a serialized dictionary."""
+        if strict:
+            allowed = {f.name for f in fields(cls)}
+            unknown = sorted(set(raw) - allowed)
+            if unknown:
+                raise ValueError(f"Unknown AROLMConfig keys: {unknown}")
+        frame_dim_raw = raw.get("emergent_frame_dim")
+        frame_method_raw = str(raw.get("emergent_frame_method", "mgs"))
+        if frame_method_raw not in {"mgs", "qr"}:
+            raise ValueError(f"Unsupported emergent_frame_method {frame_method_raw!r}")
+        is_ckpt = profile == "checkpoint"
+        def_seq = 128 if profile == "scaling" else 256
+        def_tr = "log" if is_ckpt else "linear"
+        def_ak = "exp_rbf" if is_ckpt else "algebraic"
+        def_gm = "sigmoid_tanh" if is_ckpt else "algebraic"
+        def_rm = "softmax" if is_ckpt else "alg_gap"
+        def_sel = not is_ckpt
+        return cls(
+            vocab_size=int(str(raw["vocab_size"])),
+            max_seq_len=int(str(raw.get("max_seq_len", def_seq))),
+            num_channels=int(str(raw.get("num_channels", 144))),
+            spatial_dim=int(str(raw.get("spatial_dim", 8))),
+            n_layers=int(str(raw.get("n_layers", 6))),
+            n_heads=int(str(raw.get("n_heads", 6))),
+            scalar_dim=int(str(raw.get("scalar_dim", 0))),
+            scalar_mult=int(str(raw.get("scalar_mult", 2))),
+            dropout=float(str(raw.get("dropout", 0.0))),
+            time_ruler_mode="linear" if raw.get("time_ruler_mode", def_tr) == "linear" else "log",
+            use_bipolar_roles=bool(raw.get("use_bipolar_roles")),
+            use_spatial_frame=bool(raw.get("use_spatial_frame")),
+            attn_kernel="algebraic" if raw.get("attn_kernel", def_ak) == "algebraic" else "exp_rbf",
+            attn_log2_power=int(str(raw.get("attn_log2_power", 4))),
+            gate_mode="algebraic" if raw.get("gate_mode", def_gm) == "algebraic" else "sigmoid_tanh",
+            readout_mode="alg_gap" if raw.get("readout_mode", def_rm) == "alg_gap" else "softmax",
+            readout_log2_power=int(str(raw.get("readout_log2_power", 5))),
+            midpoint_refinement=bool(raw.get("midpoint_refinement")),
+            midpoint_eta=float(str(raw.get("midpoint_eta", 0.5))),
+            use_witness=bool(raw.get("use_witness", profile == "modal")),
+            witness_hops=int(str(raw.get("witness_hops", 2))),
+            witness_heads=int(str(raw.get("witness_heads", 2))),
+            witness_match_channels=int(str(raw.get("witness_match_channels", 16))),
+            witness_window=int(str(raw.get("witness_window", 4))),
+            use_recursive_mediator=bool(raw.get("use_recursive_mediator", profile == "modal")),
+            recursive_rounds=int(str(raw.get("recursive_rounds", 3))),
+            recursive_hops=int(str(raw.get("recursive_hops", 2 if is_ckpt else 1))),
+            recursive_channels=int(str(raw.get("recursive_channels", 24))),
+            recursive_struct_heads=int(str(raw.get("recursive_struct_heads", 4))),
+            recursive_use_addr_pointers=bool(raw.get("recursive_use_addr_pointers")),
+            recursive_learned_boundary=bool(raw.get("recursive_learned_boundary", def_sel)),
+            recursive_evidence_gate=bool(raw.get("recursive_evidence_gate", def_sel)),
+            recursive_use_contextual_struct=bool(raw.get("recursive_use_contextual_struct", def_sel)),
+            recursive_adaptive_halt=bool(raw.get("recursive_adaptive_halt")),
+            recursive_use_relation_match=bool(raw.get("recursive_use_relation_match", True)),
+            recursive_ctx_norm=bool(raw.get("recursive_ctx_norm")),
+            emergent_frame_dim=None if frame_dim_raw is None else int(str(frame_dim_raw)),
+            emergent_frame_method="qr" if frame_method_raw == "qr" else "mgs",
+            scalar_ffn_hidden_dims=cls._parse_optional_int_tuple(raw.get("scalar_ffn_hidden_dims")),
+            use_gram_ffn=bool(raw.get("use_gram_ffn")),
+            gram_hidden_dim=int(str(raw.get("gram_hidden_dim", 128))),
+            witness_memory_mode=cls._parse_witness_mode(
+                raw.get("witness_memory_mode", "unordered")
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,25 +361,36 @@ class AROLanguageModel(nn.Module):
         # Each vocabulary token is a constellation of `num_channels` points in R^N (rather than
         # a single point) so O(N)-equivariant channel matrices have O(C^2) learnable capacity
         # while spatial concept angles in R^N remain completely unconstrained (sec. 20.1).
+        frame_dim = cfg.resolved_frame_dim
         self.token_emb = nn.Parameter(
             torch.randn(cfg.vocab_size, cfg.num_channels, cfg.spatial_dim) * 0.5
         )
-        contrasts = zero_sum_contrast_matrix(cfg.spatial_dim, cfg.vocab_size)
+        contrasts = zero_sum_contrast_matrix(frame_dim, cfg.vocab_size)
         self.register_buffer("frame_contrasts", contrasts, persistent=False)
         self.frame_contrasts = contrasts
 
         in_s_dim = (
-            cfg.num_channels * cfg.spatial_dim if cfg.use_spatial_frame else 2 * cfg.num_channels
+            cfg.num_channels * frame_dim if cfg.use_spatial_frame else 2 * cfg.num_channels
         )
         self.init_s = TypedLinear(in_s_dim, cfg.scalar_dim, bias=False) if cfg.scalar_dim > 0 else None
+        if (
+            cfg.scalar_ffn_hidden_dims is not None
+            and len(cfg.scalar_ffn_hidden_dims) != cfg.n_layers
+        ):
+            raise ValueError(
+                f"scalar_ffn_hidden_dims length ({len(cfg.scalar_ffn_hidden_dims)}) "
+                + f"must equal n_layers ({cfg.n_layers})"
+            )
         res_scale = 0.5 / math.sqrt(max(1, cfg.n_layers))
-        layer_cfg = AROLayerConfig(
+        base_layer_cfg = AROLayerConfig(
             num_channels=cfg.num_channels,
             n_heads=cfg.n_heads,
-            head_channels=max(2, cfg.num_channels // cfg.n_heads),
+            head_channels=max(1, cfg.num_channels // cfg.n_heads),
             hidden_channels=2 * cfg.num_channels,
             scalar_dim=cfg.scalar_dim,
             scalar_mult=cfg.scalar_mult,
+            use_gram_ffn=cfg.use_gram_ffn,
+            gram_hidden_dim=cfg.gram_hidden_dim,
             use_time_ruler=True,
             time_ruler_mode=cfg.time_ruler_mode,
             use_bipolar_roles=cfg.use_bipolar_roles,
@@ -285,7 +403,19 @@ class AROLanguageModel(nn.Module):
             midpoint_refinement=cfg.midpoint_refinement,
             midpoint_eta=cfg.midpoint_eta,
         )
-        self._typed_layers = [AROLayer(layer_cfg) for _ in range(cfg.n_layers)]
+        self._typed_layers = [
+            AROLayer(
+                replace(
+                    base_layer_cfg,
+                    scalar_ffn_hidden_dim=(
+                        None
+                        if cfg.scalar_ffn_hidden_dims is None
+                        else cfg.scalar_ffn_hidden_dims[idx]
+                    ),
+                )
+            )
+            for idx in range(cfg.n_layers)
+        ]
         self._compiled_layer_fns = None
         self._compiled_frame_fn = None
         self._compiled_readout_fn = None
@@ -294,7 +424,7 @@ class AROLanguageModel(nn.Module):
         self.layers = nn.ModuleList(self._typed_layers)
         self.readout = _SpatialFrameReadout(
             cfg.num_channels,
-            cfg.spatial_dim,
+            frame_dim,
             cfg.scalar_dim,
             use_spatial_frame=cfg.use_spatial_frame,
             gate_mode=cfg.gate_mode,
@@ -306,6 +436,7 @@ class AROLanguageModel(nn.Module):
                     n_heads=cfg.witness_heads,
                     match_channels=cfg.witness_match_channels,
                     local_window=cfg.witness_window,
+                    memory_mode=cfg.witness_memory_mode,
                 )
             )
             self.witness_blend_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
@@ -336,6 +467,7 @@ class AROLanguageModel(nn.Module):
                     use_evidence_gate=cfg.recursive_evidence_gate,
                     use_adaptive_halt=cfg.recursive_adaptive_halt,
                     use_relation_match=cfg.recursive_use_relation_match,
+                    use_ctx_norm=cfg.recursive_ctx_norm,
                 ),
             )
             init_blend = 3.0 if cfg.recursive_evidence_gate else 0.35
@@ -513,7 +645,10 @@ class AROLanguageModel(nn.Module):
 
     def _prepare_frame_tensors(self, token_ids: Tensor, emb: Tensor) -> tuple[Tensor, ...]:
         frame = build_emergent_spatial_frame(
-            emb, self.frame_contrasts, compute_axes=self._needs_spatial_axes
+            emb,
+            self.frame_contrasts,
+            compute_axes=self._needs_spatial_axes,
+            frame_method=self.cfg.emergent_frame_method,
         )
         x0 = emb[token_ids]
         s = self._encode_initial_scalars(x0, frame)
@@ -746,7 +881,10 @@ class AROLanguageModel(nn.Module):
         """Run full causal ARO-LM forward pass returning workspace diagnostics and probabilities."""
         emb = self.token_emb if emb_override is None else emb_override
         frame = build_emergent_spatial_frame(
-            emb, self.frame_contrasts, compute_axes=self._needs_spatial_axes
+            emb,
+            self.frame_contrasts,
+            compute_axes=self._needs_spatial_axes,
+            frame_method=self.cfg.emergent_frame_method,
         )
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
         x0 = emb[token_ids]
@@ -826,6 +964,15 @@ class AROLanguageModel(nn.Module):
         dist = safe_div(safe_sqrt((diff * diff).sum()), v_scale)
         return float(dist.item())
 
+    @property
+    def supports_static_session(self) -> bool:
+        """Whether `StaticInferenceSession` supports this flat architecture directly."""
+        return (
+            self.recursive_branch is None
+            and not self.cfg.use_gram_ffn
+            and self.cfg.witness_memory_mode == "unordered"
+        )
+
     @torch.no_grad()
     def generate(
         self,
@@ -837,7 +984,7 @@ class AROLanguageModel(nn.Module):
         generator: torch.Generator | None = None,
     ) -> Tensor:
         """Autoregressively generate new tokens obeying sec. 10 (No Imaginary Points)."""
-        if not self.training and self.recursive_branch is None:
+        if not self.training and self.supports_static_session:
             session = StaticInferenceSession(self)
             if prompt_ids.shape[1] + max_new_tokens <= self.cfg.max_seq_len:
                 return session.generate(

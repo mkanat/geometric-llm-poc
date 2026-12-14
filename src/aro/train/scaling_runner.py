@@ -25,13 +25,19 @@ from typing import TYPE_CHECKING, Literal, cast
 import torch
 
 from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
-from aro.geometry import qr_orthonormal_rows, work_float_dtype
+from aro.geometry import (
+    measure_embedding_geometry,
+    prewarm_static_geometry_cache,
+    qr_orthonormal_rows,
+    work_float_dtype,
+)
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
+    ModelOptimizerConfig,
     adamw_is_fused,
     backward_loss,
-    build_adamw,
+    build_model_optimizer,
     configure_cpu_threads,
     configure_highest_precision,
     ensure_adamw_fused_flag,
@@ -57,7 +63,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.data.scaling_corpus import PackedCorpusManifest
-    from aro.nn_utils import PrecisionMode
+    from aro.nn_utils import OptimizerMode, PrecisionMode
 
 type ModelKind = Literal["aro", "gpt"]
 type ScalingFamily = Literal["aro_b", "aro_w", "aro_wb", "aro_wf", "aro_c", "aro_v04", "gpt"]
@@ -111,6 +117,8 @@ class ScalingJobSpec:
     cooldown_start_step: int | None = None
     cooldown_steps: int = 0
     weight_decay: float = 0.05
+    emb_weight_decay: float | None = None
+    optimizer_mode: OptimizerMode = "adamw"
     beta2: float = 0.999
     grad_clip: float = 1.0
     precision: PrecisionMode = "fp32"
@@ -172,6 +180,12 @@ class ScalingJobSpec:
             raise ValueError(
                 f"Unsupported batch_reader_mode {reader_raw!r}; expected 'contiguous' or 'strided'"
             )
+        opt_raw = str(raw.get("optimizer_mode", "adamw"))
+        if opt_raw not in {"adamw", "per_point_rms_adamw"}:
+            raise ValueError(
+                f"Unsupported optimizer_mode {opt_raw!r}; expected 'adamw' or 'per_point_rms_adamw'"
+            )
+        emb_wd_raw = raw.get("emb_weight_decay")
         raw_ms = cast("list[object]", raw.get("milestone_steps", []))
         cd_raw = raw.get("cooldown_start_step")
         resume_raw = raw.get("resume_from")
@@ -195,6 +209,8 @@ class ScalingJobSpec:
             cooldown_start_step=int(str(cd_raw)) if cd_raw is not None else None,
             cooldown_steps=int(str(raw.get("cooldown_steps", 0))),
             weight_decay=float(str(raw.get("weight_decay", 0.05))),
+            emb_weight_decay=float(str(emb_wd_raw)) if emb_wd_raw is not None else None,
+            optimizer_mode="per_point_rms_adamw" if opt_raw == "per_point_rms_adamw" else "adamw",
             beta2=float(str(raw.get("beta2", 0.999))),
             grad_clip=float(str(raw.get("grad_clip", 1.0))),
             precision="fp64" if prec_raw == "fp64" else "fp32",
@@ -264,6 +280,7 @@ class ScalingSegmentResult:
     resume_checkpoint_path: str
     saved_milestones: tuple[str, ...]
     history: tuple[TierALogEntry, ...]
+    emb_geometry: dict[str, float] | None = None
 
 
 def build_scaling_model_cfg(
@@ -356,7 +373,7 @@ def build_scaling_model_cfg(
                 use_witness=family in {"aro_w", "aro_wb", "aro_c"},
                 witness_hops=2,
                 witness_heads=2,
-                witness_match_channels=min(16, num_ch // 4),
+                witness_match_channels=max(1, min(16, num_ch // 4)),
                 witness_window=4,
                 use_recursive_mediator=family == "aro_c",
                 recursive_rounds=3,
@@ -373,49 +390,7 @@ def build_scaling_model_cfg(
 
 
 def _instantiate_aro_from_dict(cfg_dict: dict[str, object]) -> AROLanguageModel:
-    allowed = {f.name for f in fields(AROLMConfig)}
-    unknown = sorted(set(cfg_dict) - allowed)
-    if unknown:
-        raise ValueError(f"Unknown AROLMConfig keys: {unknown}")
-    return AROLanguageModel(
-        AROLMConfig(
-            vocab_size=int(str(cfg_dict["vocab_size"])),
-            max_seq_len=int(str(cfg_dict.get("max_seq_len", 128))),
-            num_channels=int(str(cfg_dict.get("num_channels", 144))),
-            spatial_dim=int(str(cfg_dict.get("spatial_dim", 8))),
-            n_layers=int(str(cfg_dict.get("n_layers", 6))),
-            n_heads=int(str(cfg_dict.get("n_heads", 6))),
-            scalar_dim=int(str(cfg_dict.get("scalar_dim", 0))),
-            scalar_mult=int(str(cfg_dict.get("scalar_mult", 2))),
-            dropout=float(str(cfg_dict.get("dropout", 0.0))),
-            time_ruler_mode="linear" if cfg_dict.get("time_ruler_mode", "linear") == "linear" else "log",
-            use_bipolar_roles=bool(cfg_dict.get("use_bipolar_roles")),
-            use_spatial_frame=bool(cfg_dict.get("use_spatial_frame")),
-            attn_kernel="algebraic" if cfg_dict.get("attn_kernel", "algebraic") == "algebraic" else "exp_rbf",
-            attn_log2_power=int(str(cfg_dict.get("attn_log2_power", 4))),
-            gate_mode="algebraic" if cfg_dict.get("gate_mode", "algebraic") == "algebraic" else "sigmoid_tanh",
-            readout_mode="alg_gap" if cfg_dict.get("readout_mode", "alg_gap") == "alg_gap" else "softmax",
-            readout_log2_power=int(str(cfg_dict.get("readout_log2_power", 5))),
-            midpoint_refinement=bool(cfg_dict.get("midpoint_refinement")),
-            midpoint_eta=float(str(cfg_dict.get("midpoint_eta", 0.5))),
-            use_witness=bool(cfg_dict.get("use_witness")),
-            witness_hops=int(str(cfg_dict.get("witness_hops", 2))),
-            witness_heads=int(str(cfg_dict.get("witness_heads", 2))),
-            witness_match_channels=int(str(cfg_dict.get("witness_match_channels", 16))),
-            witness_window=int(str(cfg_dict.get("witness_window", 4))),
-            use_recursive_mediator=bool(cfg_dict.get("use_recursive_mediator")),
-            recursive_rounds=int(str(cfg_dict.get("recursive_rounds", 3))),
-            recursive_hops=int(str(cfg_dict.get("recursive_hops", 1))),
-            recursive_channels=int(str(cfg_dict.get("recursive_channels", 24))),
-            recursive_struct_heads=int(str(cfg_dict.get("recursive_struct_heads", 4))),
-            recursive_use_addr_pointers=bool(cfg_dict.get("recursive_use_addr_pointers")),
-            recursive_learned_boundary=bool(cfg_dict.get("recursive_learned_boundary", True)),
-            recursive_evidence_gate=bool(cfg_dict.get("recursive_evidence_gate", True)),
-            recursive_use_contextual_struct=bool(cfg_dict.get("recursive_use_contextual_struct", True)),
-            recursive_adaptive_halt=bool(cfg_dict.get("recursive_adaptive_halt")),
-            recursive_use_relation_match=bool(cfg_dict.get("recursive_use_relation_match", True)),
-        )
-    )
+    return AROLanguageModel(AROLMConfig.from_dict(cfg_dict, strict=True, profile="scaling"))
 
 
 def _instantiate_gpt_from_dict(cfg_dict: dict[str, object]) -> StandardGPTBaseline:
@@ -483,12 +458,17 @@ def init_scaling_model(
             model_gpt.token_emb.requires_grad = False
         return model_gpt
 
-    # Build a spatial_dim=1 reference for backbone & witness weights using `resolved_body_seed` so
-    # changing `spatial_dim` (`N=3,4,8,16,32`) produces bitwise-identical initial body weights.
-    # For hybrid spatial-frame models (`v0.4`), `scalar_branch.s_to_coords` has N-dependent shape,
-    # so keep the requested `spatial_dim` while still isolating body_seed from emb_seed.
+    # Build a minimal-N reference for backbone & witness weights using `resolved_body_seed` so
+    # varying `spatial_dim` (`N=8..512`) preserves bitwise-identical initial body weights —
+    # including `WF` whenever `emergent_frame_dim` (`K`) is fixed!
     ref_cfg = dict(spec.model_cfg)
-    if not (bool(ref_cfg.get("use_spatial_frame")) and int(str(ref_cfg.get("scalar_dim", 0))) > 0):
+    frame_dim_raw = ref_cfg.get("emergent_frame_dim")
+    has_frame_scalar = (
+        bool(ref_cfg.get("use_spatial_frame")) and int(str(ref_cfg.get("scalar_dim", 0))) > 0
+    )
+    if frame_dim_raw is not None:
+        ref_cfg["spatial_dim"] = int(str(frame_dim_raw))
+    elif not has_frame_scalar:
         ref_cfg["spatial_dim"] = 1
     ref_cfg["use_recursive_mediator"] = False
     seed_all(spec.resolved_body_seed)
@@ -757,7 +737,7 @@ def _maybe_compile_scaling_model(
 @dataclass(slots=True)
 class _SegmentRuntime:
     model: AROLanguageModel | StandardGPTBaseline
-    opt: torch.optim.AdamW
+    opt: torch.optim.Optimizer
     expected_fused: bool
     trainable_params: list[torch.nn.Parameter]
     schedule: WsdSchedule
@@ -768,6 +748,7 @@ class _SegmentRuntime:
     manifest: PackedCorpusManifest
     dev: torch.device
     gpu_actual: str
+    init_emb: Tensor
 
 
 def _prepare_segment_runtime(
@@ -786,16 +767,23 @@ def _prepare_segment_runtime(
 
     corpus_dir = data_root / spec.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir)
-    model = init_scaling_model(spec).to(device=dev, dtype=resolve_precision_dtype(spec.precision))
+    prec_dt = resolve_precision_dtype(spec.precision)
+    model = init_scaling_model(spec).to(device=dev, dtype=prec_dt)
+    if spec.use_compile:
+        prewarm_static_geometry_cache(spec.seq_len, model.token_emb.device, prec_dt)
     _ = model.train(mode=True)
     fwd_fn = _maybe_compile_scaling_model(model, use_compile=spec.use_compile)
     loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    opt = build_adamw(
-        trainable_params,
-        lr=spec.peak_lr,
-        betas=(0.9, spec.beta2),
-        weight_decay=spec.weight_decay,
+    opt = build_model_optimizer(
+        model,
+        ModelOptimizerConfig(
+            optimizer_mode=spec.optimizer_mode,
+            lr=spec.peak_lr,
+            betas=(0.9, spec.beta2),
+            weight_decay=spec.weight_decay,
+            emb_weight_decay=spec.emb_weight_decay,
+        ),
     )
     graph_runner: CudaGraphStepRunner | None = None
     if spec.use_cuda_graph and dev.type == "cuda":
@@ -822,6 +810,7 @@ def _prepare_segment_runtime(
         manifest=manifest,
         dev=dev,
         gpu_actual=gpu_actual,
+        init_emb=model.token_emb.detach().cpu().clone(),
     )
 
 
@@ -998,6 +987,11 @@ def _finalize_segment_result(
     toks_per_step = spec.microbatch_size * spec.grad_accum_steps * spec.seq_len
     num_params = sum(p.numel() for p in rt.model.parameters())
     emb_params = rt.model.token_emb.numel()
+    emb_geom = (
+        measure_embedding_geometry(rt.model.token_emb, rt.init_emb.to(rt.model.token_emb.device))
+        if isinstance(rt.model, AROLanguageModel)
+        else None
+    )
     result = ScalingSegmentResult(
         run_name=spec.run_name,
         model_kind=spec.model_kind,
@@ -1025,6 +1019,7 @@ def _finalize_segment_result(
         resume_checkpoint_path=str(resume_out),
         saved_milestones=tuple(st.saved_milestones),
         history=tuple(st.history),
+        emb_geometry=emb_geom,
     )
     _ = (run_dir / "segment_result.json").write_text(
         json.dumps(asdict(result), indent=2), encoding="utf-8"

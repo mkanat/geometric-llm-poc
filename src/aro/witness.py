@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, final, override
+from typing import TYPE_CHECKING, Literal, final, override
 
 import torch
 from torch import nn
@@ -35,6 +35,7 @@ from aro.geometry import (
     alg_gap_weights,
     alg_gap_weights_and_min,
     alg_positive,
+    alg_sigmoid,
     cached_causal_delta,
     cached_pos0_mask,
     cached_shifted_index,
@@ -42,12 +43,16 @@ from aro.geometry import (
     inv_alg_positive,
     pairwise_point_dist_sq,
     safe_div,
+    safe_sqrt,
     work_float_dtype,
 )
 from aro.layers import apply_channel_matrix
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+type WitnessMemoryMode = Literal["unordered", "affine_overwrite", "delta_rule"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +67,7 @@ class GeometricWitnessConfig:
     gate_log2_power: int = 4
     recency_tiebreak: float = 0.04
     recency_scale: float = 128.0
+    memory_mode: WitnessMemoryMode = "unordered"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +109,10 @@ class WitnessSourceCache:
     norm_sq: Tensor
     recency_tie: Tensor | None
     valid_past: Tensor
+    delta_state_fwd: Tensor | None = None
+    delta_state_inv: Tensor | None = None
+    delta_r_centered: Tensor | None = None
+    vocab_centroid: Tensor | None = None
 
 
 def _alg_simplex_weights(raw: Tensor) -> Tensor:
@@ -148,6 +158,27 @@ def _valid_past_mask(seq_len: int, device: torch.device) -> Tensor:
 
 
 @final
+class _DeltaRuleMemoryParams(nn.Module):
+    """Parameter bundle for key-selective Sim(N)-equivariant geometric delta-rule memory."""
+
+    w_ent: nn.Parameter
+    w_rel_k: nn.Parameter
+    w_rel_qf: nn.Parameter
+    w_rel_qi: nn.Parameter
+    beta_raw: nn.Parameter
+
+    def __init__(self, n_heads: int, num_channels: int) -> None:
+        super().__init__()
+        scale = 1.0 / math.sqrt(float(num_channels))
+        self.w_ent = nn.Parameter(torch.randn(n_heads, 1, num_channels) * scale)
+        rel_d = torch.randn(n_heads, 1, num_channels) * scale
+        self.w_rel_k = nn.Parameter(rel_d.clone())
+        self.w_rel_qf = nn.Parameter(rel_d.clone())
+        self.w_rel_qi = nn.Parameter(rel_d.clone())
+        self.beta_raw = nn.Parameter(torch.full((n_heads,), 2.0))
+
+
+@final
 class GeometricWitnessLayer(nn.Module):
     """Strictly causal, Sim(N)-equivariant contextual relation-witness reasoning layer."""
 
@@ -163,6 +194,8 @@ class GeometricWitnessLayer(nn.Module):
     beta_match_raw: nn.Parameter
     beta_gate_raw: nn.Parameter
     null_d2_raw: nn.Parameter
+    write_tau_raw: nn.Parameter | None
+    delta_params: _DeltaRuleMemoryParams | None
 
     def __init__(self, cfg: GeometricWitnessConfig) -> None:
         """Initialize local barycenter offset weights, match projections, and algebraic gates."""
@@ -203,6 +236,63 @@ class GeometricWitnessLayer(nn.Module):
         self.beta_match_raw = nn.Parameter(torch.full((n_h,), inv_alg_positive(24.0)))
         self.beta_gate_raw = nn.Parameter(torch.tensor(inv_alg_positive(12.0)))
         self.null_d2_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
+        self.write_tau_raw = (
+            nn.Parameter(torch.tensor(inv_alg_positive(0.6)))
+            if cfg.memory_mode == "affine_overwrite"
+            else None
+        )
+        self.delta_params = (
+            _DeltaRuleMemoryParams(n_h, num_c) if cfg.memory_mode == "delta_rule" else None
+        )
+
+    @staticmethod
+    def _unit_spatial_dir(raw: Tensor) -> Tensor:
+        wd = work_float_dtype(raw.dtype)
+        r_w = raw.to(wd)
+        return safe_div(r_w, safe_sqrt((r_w * r_w).sum(dim=-1, keepdim=True)))
+
+    @staticmethod
+    def scan_delta_memory_states(
+        k_hat: Tensor,
+        v_pts: Tensor,
+        beta: Tensor,
+    ) -> Tensor:
+        """Build strictly past `(B, H, L, C, N, N)` delta-rule memory states `S_{t-1}`."""
+        bsz, n_h, seq_len, num_c, dim = v_pts.shape
+        wd = k_hat.dtype
+        v_w = v_pts.to(wd)
+        s_mem = torch.zeros((bsz, n_h, num_c, dim, dim), device=v_pts.device, dtype=wd)
+        beta_v = beta.view(1, n_h, 1, 1, 1)
+        past_states: list[Tensor] = []
+        for t in range(seq_len):
+            past_states.append(s_mem)
+            k_t = k_hat[:, :, t]
+            pred_k = torch.matmul(s_mem, k_t.unsqueeze(-1).unsqueeze(-3)).squeeze(-1)
+            err_k = v_w[:, :, t] - pred_k
+            s_mem = torch.add(
+                s_mem,
+                beta_v * torch.matmul(err_k.unsqueeze(-1), k_t.unsqueeze(-2).unsqueeze(-3)),
+            )
+        return torch.stack(past_states, dim=2)
+
+    @classmethod
+    def _build_delta_source_states(
+        cls,
+        dp: _DeltaRuleMemoryParams,
+        pts: tuple[Tensor, Tensor, Tensor],
+        mu_e: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        a_pts, b_pts, c_pts = pts
+        wd = work_float_dtype(a_pts.dtype)
+        c_dir = _project_heads(dp.w_rel_k, c_pts - mu_e).squeeze(3)
+        k_fwd = cls._unit_spatial_dir(_project_heads(dp.w_ent, a_pts - mu_e).squeeze(3) + c_dir)
+        k_inv = cls._unit_spatial_dir(_project_heads(dp.w_ent, b_pts - mu_e).squeeze(3) + c_dir)
+        beta = alg_sigmoid(dp.beta_raw.to(wd))
+        disp = b_pts - a_pts
+        return (
+            cls.scan_delta_memory_states(k_fwd, disp, beta),
+            cls.scan_delta_memory_states(k_inv, -disp, beta),
+        )
 
     def prepare_source_cache(
         self,
@@ -225,14 +315,20 @@ class GeometricWitnessLayer(nn.Module):
             float(self.cfg.match_channels) / float(self.cfg.num_channels)
         )
         seq_len = witness_source.shape[1]
-        recency_tie: Tensor | None = None
-        if self.cfg.recency_tiebreak > 0.0:
-            recency_tie = (
-                (self.cfg.recency_tiebreak / max(1.0, self.cfg.recency_scale))
-                * cached_causal_delta(seq_len, witness_source.device, work_dtype)
-            )
-        w_rel_both = torch.cat([self.w_rel_fwd, self.w_rel_inv], dim=1)
-        r_proj_fwd, r_proj_inv = _project_heads(w_rel_both, r_centered).chunk(2, dim=3)
+        recency_tie = (
+            (self.cfg.recency_tiebreak / max(1.0, self.cfg.recency_scale))
+            * cached_causal_delta(seq_len, witness_source.device, work_dtype)
+            if self.cfg.recency_tiebreak > 0.0
+            else None
+        )
+        r_proj_fwd, r_proj_inv = _project_heads(
+            torch.cat([self.w_rel_fwd, self.w_rel_inv], dim=1), r_centered
+        ).chunk(2, dim=3)
+        delta_states = (
+            self._build_delta_source_states(self.delta_params, (a_pts, b_pts, c_pts), mu_e)
+            if self.delta_params is not None
+            else (None, None)
+        )
         return WitnessSourceCache(
             source=witness_source,
             source_bank=source_bank,
@@ -244,6 +340,10 @@ class GeometricWitnessLayer(nn.Module):
             norm_sq=norm_sq,
             recency_tie=recency_tie,
             valid_past=_valid_past_mask(seq_len, witness_source.device),
+            delta_state_fwd=delta_states[0],
+            delta_state_inv=delta_states[1],
+            delta_r_centered=r_centered if self.delta_params is not None else None,
+            vocab_centroid=mu_e if self.delta_params is not None else None,
         )
 
     def _build_query_points(
@@ -301,6 +401,65 @@ class GeometricWitnessLayer(nn.Module):
         match_conf = (1.0 - gate_w[:, :, -1]).clamp(0.0, 1.0)
         return x_out, match_conf, gate_w
 
+    @staticmethod
+    def affine_overwrite_weights(
+        d2: Tensor,
+        beta_m: Tensor,
+        tau_write: Tensor,
+        valid_past: Tensor,
+    ) -> Tensor:
+        """Exact closed-form weights `m_{ij} prod_{k=j+1}^{i-1} (1 - m_{ik})` of affine overwrite."""
+        pos0_col = cached_pos0_mask(d2.shape[-1], d2.device).unsqueeze(-1)
+        strict_past = valid_past & (~pos0_col)
+        m_val = (
+            alg_sigmoid(beta_m * (tau_write - d2))
+            .masked_fill(~strict_past, 0.0)
+            .clamp_max(1.0 - 1e-5)
+        )
+        one_minus = 1.0 - m_val
+        suffix_incl = torch.cumprod(one_minus.flip(-1), dim=-1).flip(-1)
+        strict_suffix = torch.cat(
+            [suffix_incl[..., 1:], torch.ones_like(suffix_incl[..., :1])], dim=-1
+        )
+        return m_val * strict_suffix
+
+    def _compute_transport_endpoints(
+        self,
+        q_pts: Tensor,
+        cache: WitnessSourceCache,
+        dists_and_alphas: tuple[Tensor, Tensor, Tensor, Tensor],
+        beta_m: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        d2_fwd, d2_inv, alpha_fwd, alpha_inv = dists_and_alphas
+        if self.write_tau_raw is not None:
+            tau_w = alg_positive(self.write_tau_raw.to(beta_m.dtype))
+            w_f = self.affine_overwrite_weights(d2_fwd, beta_m, tau_w, cache.valid_past)
+            w_i = self.affine_overwrite_weights(d2_inv, beta_m, tau_w, cache.valid_past)
+            return (
+                q_pts + torch.matmul(w_f.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
+                q_pts - torch.matmul(w_i.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
+            )
+        dp = self.delta_params
+        if (
+            dp is not None
+            and cache.delta_state_fwd is not None
+            and cache.delta_state_inv is not None
+            and cache.delta_r_centered is not None
+            and cache.vocab_centroid is not None
+        ):
+            q_e = _project_heads(dp.w_ent, q_pts - cache.vocab_centroid).squeeze(3)
+            q_rf = _project_heads(dp.w_rel_qf, cache.delta_r_centered).squeeze(3)
+            q_ri = _project_heads(dp.w_rel_qi, cache.delta_r_centered).squeeze(3)
+            qf_hat = self._unit_spatial_dir(q_e + q_rf).unsqueeze(-1).unsqueeze(-3)
+            qi_hat = self._unit_spatial_dir(q_e + q_ri).unsqueeze(-1).unsqueeze(-3)
+            disp_f = torch.matmul(cache.delta_state_fwd, qf_hat).squeeze(-1).to(q_pts.dtype)
+            disp_i = torch.matmul(cache.delta_state_inv, qi_hat).squeeze(-1).to(q_pts.dtype)
+            return q_pts + disp_f, q_pts + disp_i
+        return (
+            q_pts + torch.matmul(alpha_fwd.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
+            q_pts - torch.matmul(alpha_inv.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
+        )
+
     def _witness_core(
         self,
         x: Tensor,
@@ -340,13 +499,15 @@ class GeometricWitnessLayer(nn.Module):
             assume_nonempty_rows=True,
         )
         # Position 0 has no past witness: force null match there via large distance without in-place mutation.
-        pos0_mask = cached_pos0_mask(x.shape[1], x.device)
-        min_fwd = torch.where(pos0_mask, 1e4, min_fwd_raw.squeeze(-1))
-        min_inv = torch.where(pos0_mask, 1e4, min_inv_raw.squeeze(-1))
+        min_fwd = torch.where(cached_pos0_mask(x.shape[1], x.device), 1e4, min_fwd_raw.squeeze(-1))
+        min_inv = torch.where(cached_pos0_mask(x.shape[1], x.device), 1e4, min_inv_raw.squeeze(-1))
+        endpoints = self._compute_transport_endpoints(
+            q_pts, cache, (d2_fwd, d2_inv, alpha_fwd, alpha_inv), beta_m
+        )
         x_out, match_conf, gate_w = self._select_witness_gate(
             x,
-            q_pts + torch.matmul(alpha_fwd.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
-            q_pts - torch.matmul(alpha_inv.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
+            endpoints[0],
+            endpoints[1],
             min_fwd,
             min_inv,
         )

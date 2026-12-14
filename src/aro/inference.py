@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from torch import Tensor, nn
 
     from aro.geometry import EmergentSpatialFrame
-    from aro.layers import AROLayer, MetricGapAttention
+    from aro.layers import AROLayer, GeometricEquivariantBlock, MetricGapAttention
     from aro.nn_utils import TypedLinear, TypedRMSNorm
     from aro.witness import GeometricWitnessLayer
 
@@ -98,6 +98,14 @@ class _AROLMConfigProto(Protocol):
     def readout_log2_power(self) -> int: ...
     @property
     def witness_hops(self) -> int: ...
+    @property
+    def resolved_frame_dim(self) -> int: ...
+    @property
+    def emergent_frame_method(self) -> Literal["mgs", "qr"]: ...
+    @property
+    def use_gram_ffn(self) -> bool: ...
+    @property
+    def witness_memory_mode(self) -> Literal["unordered", "affine_overwrite", "delta_rule"]: ...
 
 
 class _FlatAROModelProto(Protocol):
@@ -370,11 +378,10 @@ def _prepare_layer_static(
     )
     head_gain = safe_sqrt((w_h * w_h).sum(dim=(-2, -1)) / float(attn.num_ch))
     head_ref = frame.vocab_scale.to(work_dtype) * head_gain.view(1, attn.n_metric_heads, 1, 1)
+    ffn = cast("GeometricEquivariantBlock", layer.geom_ffn)
     return _LayerStaticCache(
         w_uv=torch.cat([attn.w_proj.detach(), attn.w_v.detach()], dim=0).to(model_dtype),
-        w_12=torch.cat([layer.geom_ffn.w1.detach(), layer.geom_ffn.w2.detach()], dim=0).to(
-            model_dtype
-        ),
+        w_12=torch.cat([ffn.w1.detach(), ffn.w2.detach()], dim=0).to(model_dtype),
         head_ref_d2=(head_ref * head_ref) * 1e-3,
         gamma_t=gamma_t,
         bipolar=_build_bipolar_static(attn, roles, work_dtype),
@@ -742,9 +749,13 @@ class StaticInferenceSession:
     @torch.inference_mode()
     def __init__(self, model: _FlatAROModelProto) -> None:
         """Freeze static vocabulary, spatial-frame, readout, and per-layer constants for `model`."""
-        if model.recursive_branch is not None:
+        if (
+            model.recursive_branch is not None
+            or model.cfg.use_gram_ffn
+            or model.cfg.witness_memory_mode != "unordered"
+        ):
             raise ValueError(
-                "StaticInferenceSession supports flat AROLanguageModel (no recursive branch)"
+                "StaticInferenceSession supports flat AROLanguageModel with standard FFN and unordered witness"
             )
         self.model = model
         self.emb = model.token_emb.detach()
@@ -754,7 +765,10 @@ class StaticInferenceSession:
             model.cfg.scalar_dim > 0 and model.cfg.use_spatial_frame
         )
         self.frame = build_emergent_spatial_frame(
-            self.emb, model.frame_contrasts, compute_axes=needs_axes
+            self.emb,
+            model.frame_contrasts,
+            compute_axes=needs_axes,
+            frame_method=model.cfg.emergent_frame_method,
         )
         self.roles = (
             frame_role_axes(self.frame, model.cfg.num_channels)
@@ -827,10 +841,11 @@ class StaticInferenceSession:
             act_g = alg_tanh(raw_g) if rs.use_algebraic else torch.tanh(raw_g)
             rel = torch.mul(rel, (1.0 + act_g).to(x_sel.dtype).unsqueeze(-1))
             if rs.frame_disp is not None:
+                frame_dim = self.model.cfg.resolved_frame_dim
                 coords = (
                     rs.frame_disp.s_to_coords.forward(s_n)
                     .to(x_sel.dtype)
-                    .view(batch, n_sel, num_ch, dim)
+                    .view(batch, n_sel, num_ch, frame_dim)
                 )
                 frame_disp = torch.matmul(coords, rs.frame_disp.frame_disp_mat)
         loc = torch.matmul(
@@ -1166,7 +1181,7 @@ class StaticInferenceSession:
         vc: Tensor,
         s: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        ffn = layer.geom_ffn
+        ffn = cast("GeometricEquivariantBlock", layer.geom_ffn)
         u, k = apply_channel_matrix(l_stat.w_12, vc).chunk(2, dim=2)
         cos_theta, nu, nk = cosine_sim_dimless(u.to(self.work_dtype), k.to(self.work_dtype))
         g1_in = cos_theta * ffn.g1_w.to(self.work_dtype).view(1, 1, -1, 1) + ffn.g1_b.to(

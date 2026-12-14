@@ -29,6 +29,7 @@ from aro.geometry import (
     bipolar_pair_dist_sq,
     bounded_norm_ratio,
     cached_causal_mask,
+    cached_shifted_index,
     causal_or_global_centroid,
     channel_pairwise_dist_sq,
     cosine_sim_dimless,
@@ -56,6 +57,9 @@ class AROLayerConfig:
     hidden_channels: int | None = None
     scalar_dim: int = 0
     scalar_mult: int = 4
+    scalar_ffn_hidden_dim: int | None = None
+    use_gram_ffn: bool = False
+    gram_hidden_dim: int = 128
     use_time_ruler: bool = False
     time_ruler_mode: Literal["linear", "log"] = "log"
     use_bipolar_roles: bool = False
@@ -81,6 +85,13 @@ class AROLayerConfig:
         if self.hidden_channels is not None:
             return self.hidden_channels
         return 2 * self.num_channels
+
+    @property
+    def resolved_scalar_ffn_hidden_dim(self) -> int:
+        """Hidden width of the invariant scalar SwiGLU FFN branch."""
+        if self.scalar_ffn_hidden_dim is not None:
+            return self.scalar_ffn_hidden_dim
+        return self.scalar_dim * self.scalar_mult
 
 
 @dataclass(frozen=True, slots=True)
@@ -743,7 +754,7 @@ class _ScalarFFNBranch(nn.Module):
         super().__init__()
         self.dropout_p = cfg.dropout
         self.use_algebraic = cfg.gate_mode == "algebraic"
-        s_hid = cfg.scalar_dim * cfg.scalar_mult
+        s_hid = cfg.resolved_scalar_ffn_hidden_dim
         self.s_norm = TypedRMSNorm(cfg.scalar_dim)
         self.s_to_gates = TypedLinear(cfg.scalar_dim, 2 * hid_ch, bias=False)
         _ = nn.init.normal_(self.s_to_gates.weight, std=0.05 / math.sqrt(cfg.scalar_dim))
@@ -863,17 +874,113 @@ class GeometricEquivariantBlock(nn.Module):
 
 
 @final
+class CausalGramBlock(nn.Module):
+    """Pure-Euclidean causal Gram-matrix + squared triangle-area FFN (fixes `C=1` degeneracy).
+
+    Constructs three intrinsic causal displacements per token (`u = x - mu_{<=t}`,
+    `v = x - x_{t-1}`, `w = x - x_pre_attn`), extracts 10 dimensionless `Sim(N)`-invariant
+    quantities per channel (6 Gram entries, 3 squared triangle areas, 1 squared tetrahedron
+    volume), passes them through a pure-algebraic MLP (`alg_tanh`, zero transcendentals), and
+    outputs an equivariant linear combination of `(u, v, w)`.
+    """
+
+    cfg: AROLayerConfig
+    num_ch: int
+    g_w1: TypedLinear
+    g_w2: TypedLinear
+    g_w3: TypedLinear
+    res_alpha_vec: nn.Parameter
+
+    def __init__(self, cfg: AROLayerConfig) -> None:
+        """Initialize the pure-Euclidean causal Gram FFN block."""
+        super().__init__()
+        self.cfg = cfg
+        self.num_ch = cfg.num_channels
+        in_dim = 10 * cfg.num_channels
+        hid = cfg.gram_hidden_dim
+        self.g_w1 = TypedLinear(in_dim, hid, bias=True)
+        self.g_w2 = TypedLinear(hid, hid, bias=True)
+        self.g_w3 = TypedLinear(hid, 3 * cfg.num_channels, bias=True)
+        _ = nn.init.normal_(self.g_w3.weight, std=cfg.residual_scale / math.sqrt(float(hid)))
+        _ = nn.init.zeros_(self.g_w3.bias)
+        self.res_alpha_vec = nn.Parameter(torch.ones(()))
+
+    @staticmethod
+    def _normalized_gram(
+        d0: Tensor, d1: Tensor, d2: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        wd = work_float_dtype(d0.dtype)
+        u, v, w = d0.to(wd), d1.to(wd), d2.to(wd)
+        p00 = (u * u).sum(dim=-1)
+        p11 = (v * v).sum(dim=-1)
+        p22 = (w * w).sum(dim=-1)
+        s2 = (p00 + p11 + p22) / 3.0
+        return (
+            safe_div(p00, s2),
+            safe_div(p11, s2),
+            safe_div(p22, s2),
+            safe_div((u * v).sum(dim=-1), s2),
+            safe_div((u * w).sum(dim=-1), s2),
+            safe_div((v * w).sum(dim=-1), s2),
+        )
+
+    @classmethod
+    def _gram_invariants(cls, d0: Tensor, d1: Tensor, d2: Tensor) -> Tensor:
+        g00, g11, g22, g01, g02, g12 = cls._normalized_gram(d0, d1, d2)
+        a01 = (g00 * g11 - g01 * g01).clamp_min(0.0)
+        a02 = (g00 * g22 - g02 * g02).clamp_min(0.0)
+        a12 = (g11 * g22 - g12 * g12).clamp_min(0.0)
+        det_g = (
+            g00 * (g11 * g22 - g12 * g12)
+            - g01 * (g01 * g22 - g12 * g02)
+            + g02 * (g01 * g12 - g11 * g02)
+        ).clamp_min(0.0)
+        bsz, seq_len, _ = g00.shape
+        return torch.stack([g00, g11, g22, g01, g02, g12, a01, a02, a12, det_g], dim=-1).reshape(
+            bsz, seq_len, -1
+        )
+
+    @override
+    def forward(
+        self,
+        x: Tensor,
+        s: Tensor | None = None,
+        *,
+        x_pre_attn: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Update `x: (B, L, C, N)` equivariantly via causal Gram-matrix invariants."""
+        seq_len = x.shape[1]
+        d0 = x - causal_or_global_centroid(x, causal=self.cfg.causal)
+        d1 = x - x[:, cached_shifted_index(seq_len, 1, x.device)]
+        d2 = (
+            x - x_pre_attn
+            if x_pre_attn is not None
+            else x - x[:, cached_shifted_index(seq_len, 2, x.device)]
+        )
+        feats = self._gram_invariants(d0, d1, d2).to(x.dtype)
+        h1 = alg_tanh(self.g_w1.forward(feats))
+        h2 = alg_tanh(self.g_w2.forward(h1))
+        c0, c1, c2 = (
+            self.g_w3.forward(h2)
+            .view(x.shape[0], seq_len, 3, self.num_ch, 1)
+            .unbind(dim=2)
+        )
+        update = c0 * d0 + c1 * d1 + c2 * d2
+        return x + self.res_alpha_vec.to(x.dtype) * update, s
+
+
+@final
 class AROLayer(nn.Module):
-    """One complete ARO layer: Metric-Gap Attention followed by Geometric Block."""
+    """One complete ARO layer: Metric-Gap Attention followed by Geometric or Causal-Gram Block."""
 
     attn: MetricGapAttention
-    geom_ffn: GeometricEquivariantBlock
+    geom_ffn: GeometricEquivariantBlock | CausalGramBlock
 
     def __init__(self, cfg: AROLayerConfig) -> None:
         """Initialize attention and geometric FFN sublayers from `cfg`."""
         super().__init__()
         self.attn = MetricGapAttention(cfg)
-        self.geom_ffn = GeometricEquivariantBlock(cfg)
+        self.geom_ffn = CausalGramBlock(cfg) if cfg.use_gram_ffn else GeometricEquivariantBlock(cfg)
 
     def forward_with_diagnostics(
         self,
@@ -885,10 +992,15 @@ class AROLayer(nn.Module):
         attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, AttentionDiagnostics]:
         """Run one full ARO layer and return `(x_out, s_out, attention_diagnostics)`."""
+        x_in = x
         x, s, diag = self.attn.forward_with_diagnostics(
             x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
         )
-        x, s = self.geom_ffn.forward(x, s)
+        x, s = (
+            self.geom_ffn.forward(x, s, x_pre_attn=x_in)
+            if isinstance(self.geom_ffn, CausalGramBlock)
+            else self.geom_ffn.forward(x, s)
+        )
         return x, s, diag
 
     @override
@@ -902,7 +1014,10 @@ class AROLayer(nn.Module):
         attn_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Run one full ARO layer returning `(x_out, s_out)`."""
+        x_in = x
         x, s = self.attn.forward(
             x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
         )
+        if isinstance(self.geom_ffn, CausalGramBlock):
+            return self.geom_ffn.forward(x, s, x_pre_attn=x_in)
         return self.geom_ffn.forward(x, s)

@@ -180,7 +180,7 @@ def build_eval_session(
     compile_backbone: bool,
 ) -> StaticInferenceSession | None:
     """Create a `StaticInferenceSession` for flat `AROLanguageModel`, optionally compiled."""
-    if not isinstance(model, AROLanguageModel) or model.recursive_branch is not None:
+    if not isinstance(model, AROLanguageModel) or not model.supports_static_session:
         return None
     session = StaticInferenceSession(model)
     if compile_backbone:

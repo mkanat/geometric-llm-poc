@@ -29,8 +29,16 @@ def clear_static_geometry_cache() -> None:
     _STATIC_GEOM_CACHE.clear()
 
 
+def _canonical_device(device: torch.device) -> torch.device:
+    dev_idx = cast("int | None", device.index)
+    if device.type == "cuda" and dev_idx is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
 def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -> Tensor:
-    cached = _STATIC_GEOM_CACHE.get(key)
+    norm_key = tuple(_canonical_device(x) if isinstance(x, torch.device) else x for x in key)
+    cached = _STATIC_GEOM_CACHE.get(norm_key)
     if cached is not None:
         return cached
     if len(_STATIC_GEOM_CACHE) >= _MAX_STATIC_CACHE_ENTRIES:
@@ -38,7 +46,7 @@ def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -
     # Positional arg required: PyTorch 2.15 Dynamo asserts `torch.inference_mode` receives 0 kwargs.
     with torch.inference_mode(False), torch.no_grad():  # noqa: FBT003
         val = builder()
-    _STATIC_GEOM_CACHE[key] = val
+    _STATIC_GEOM_CACHE[norm_key] = val
     return val
 
 
@@ -123,19 +131,20 @@ def prewarm_static_geometry_cache(
     max_shift: int = 4,
 ) -> None:
     """Populate static read-only geometry buffers for `seq_len` before `torch.compile` tracing."""
+    dev = _canonical_device(device)
     work_dtype = work_float_dtype(dtype)
-    _ = cached_eye_bool(seq_len, device)
-    _ = cached_eye_float(seq_len, device, work_dtype)
-    _ = cached_causal_mask(seq_len, device)
-    _ = cached_valid_past_mask(seq_len, device)
-    _ = cached_arange_1(seq_len, device, dtype)
-    _ = cached_arange_1(seq_len, device, work_dtype)
-    _ = cached_pos0_mask(seq_len, device)
-    _ = cached_causal_delta(seq_len, device, work_dtype)
+    _ = cached_eye_bool(seq_len, dev)
+    _ = cached_eye_float(seq_len, dev, work_dtype)
+    _ = cached_causal_mask(seq_len, dev)
+    _ = cached_valid_past_mask(seq_len, dev)
+    _ = cached_arange_1(seq_len, dev, dtype)
+    _ = cached_arange_1(seq_len, dev, work_dtype)
+    _ = cached_pos0_mask(seq_len, dev)
+    _ = cached_causal_delta(seq_len, dev, work_dtype)
     for offset in range(1, max_shift + 1):
-        _ = cached_shifted_index(seq_len, offset, device)
-    _ = time_ruler_matrix(seq_len, mode="linear", device=device, dtype=work_dtype)
-    _ = time_ruler_matrix(seq_len, mode="log", device=device, dtype=work_dtype)
+        _ = cached_shifted_index(seq_len, offset, dev)
+    _ = time_ruler_matrix(seq_len, mode="linear", device=dev, dtype=work_dtype)
+    _ = time_ruler_matrix(seq_len, mode="log", device=dev, dtype=work_dtype)
 
 
 def work_float_dtype(dtype: torch.dtype) -> torch.dtype:
@@ -242,12 +251,13 @@ def build_emergent_spatial_frame(
     contrast_weights: Tensor,
     *,
     compute_axes: bool = True,
+    frame_method: Literal["mgs", "qr"] = "mgs",
 ) -> EmergentSpatialFrame:
     """Construct exact Sim(N)-equivariant spatial frame `(Q, sigma, mu, D)` from `emb`.
 
-    When `compute_axes=False`, skips the zero-sum contrast projection and Modified Gram-Schmidt
-    orthogonalization (saving 250+ ops when neither bipolar roles nor spatial-frame coordinates
-    are active) while computing exact `vocab_centroid`, `vocab_scale`, and `coord_scale`.
+    Supports both Modified Gram-Schmidt (`frame_method='mgs'`) and sign-canonicalized
+    Householder QR (`frame_method='qr'`), as well as low-rank frames `K <= N` when
+    `contrast_weights` has shape `(K, V)`.
     """
     _, num_ch, dim = emb.shape
     emb_w = emb.to(work_float_dtype(emb.dtype))
@@ -261,8 +271,11 @@ def build_emergent_spatial_frame(
     if compute_axes:
         # Center before applying zero-sum contrasts so large translations cancel in any dtype.
         e_centered = centered_w.mean(dim=1).to(emb.dtype)
-        q_axes = gram_schmidt_orthogonalize(
-            torch.matmul(contrast_weights.to(e_centered.dtype), e_centered)
+        proj = torch.matmul(contrast_weights.to(e_centered.dtype), e_centered)
+        q_axes = (
+            qr_orthonormal_rows(proj)
+            if frame_method == "qr"
+            else gram_schmidt_orthogonalize(proj)
         )
     else:
         q_axes = emb.new_empty((0, dim))
@@ -275,6 +288,71 @@ def build_emergent_spatial_frame(
         vocab_sq_norms=e_sq,
         vocab_scale_sq=v_scale_sq,
     )
+
+
+@torch.no_grad()
+def measure_frame_conditioning(
+    emb: Tensor,
+    contrast_weights: Tensor,
+    *,
+    frame_method: Literal["mgs", "qr"] = "mgs",
+) -> tuple[float, float]:
+    """Return read-only `(||Q Q^T - I||_max, min_singular_value)` for an emergent spatial frame."""
+    emb_w = emb.detach().to(work_float_dtype(emb.dtype))
+    centered = emb_w - emb_w.mean(dim=0, keepdim=True)
+    proj = torch.matmul(contrast_weights.to(centered.dtype), centered.mean(dim=1))
+    svdvals_fn = cast("Callable[[Tensor], Tensor]", torch.linalg.svdvals)
+    svals = svdvals_fn(proj)
+    sigma_min = float(svals.amin().item())
+    q_axes = qr_orthonormal_rows(proj) if frame_method == "qr" else gram_schmidt_orthogonalize(proj)
+    eye = torch.eye(q_axes.shape[0], device=q_axes.device, dtype=q_axes.dtype)
+    ortho_err = float((torch.matmul(q_axes, q_axes.transpose(0, 1)) - eye).abs().max().item())
+    return ortho_err, sigma_min
+
+
+def _embedding_step_deltas(e_w: Tensor, prev_emb: Tensor) -> dict[str, float]:
+    p_w = prev_emb.detach().to(torch.float64)
+    delta = e_w - p_w
+    p_rel = p_w - p_w.mean(dim=0, keepdim=True)
+    delta_sq = float((delta * delta).sum().item())
+    prev_sq = float((p_rel * p_rel).sum().item())
+    rel_step_rho = math.sqrt(delta_sq / max(prev_sq, 1e-30))
+    if delta_sq <= 1e-30:
+        return {"rel_step_rho": rel_step_rho, "radial_update_frac": 0.0}
+    p_unit = safe_div(p_rel, safe_sqrt((p_rel * p_rel).sum(dim=-1, keepdim=True)))
+    rad_proj = (delta * p_unit).sum(dim=-1)
+    return {
+        "rel_step_rho": rel_step_rho,
+        "radial_update_frac": float((rad_proj * rad_proj).sum().item()) / delta_sq,
+    }
+
+
+@torch.no_grad()
+def measure_embedding_geometry(
+    emb: Tensor,
+    prev_emb: Tensor | None = None,
+) -> dict[str, float]:
+    """Compute read-only scale-flatness & covariance diagnostics on `emb: (V, C, N)`."""
+    e_w = emb.detach().to(torch.float64)
+    mu = e_w.mean(dim=0, keepdim=True)
+    rel = e_w - mu
+    v_scale = math.sqrt(max(1e-30, float((2.0 * (rel * rel).sum(dim=(-2, -1)).mean()).item())))
+    centroid_norm = math.sqrt(float((mu * mu).sum().item()))
+    pts = rel.reshape(-1, e_w.shape[-1])
+    cov = torch.matmul(pts.transpose(0, 1), pts) / float(max(1, pts.shape[0]))
+    eigvalsh_fn = cast("Callable[[Tensor], Tensor]", torch.linalg.eigvalsh)
+    evals = eigvalsh_fn(cov).clamp_min(0.0)
+    tot = float(evals.sum().item())
+    probs = (evals / tot).clamp_min(1e-30) if tot > 0.0 else evals
+    eff_rank = math.exp(float(-(probs * torch.log(probs)).sum().item())) if tot > 0.0 else 0.0
+    out: dict[str, float] = {
+        "vocab_scale": v_scale,
+        "centroid_norm_ratio": centroid_norm / v_scale,
+        "cov_eff_rank": eff_rank,
+    }
+    if prev_emb is not None:
+        out.update(_embedding_step_deltas(e_w, prev_emb))
+    return out
 
 
 def frame_role_axes(frame: EmergentSpatialFrame, num_channels: int) -> Tensor:

@@ -237,44 +237,7 @@ def build_model_from_spec(spec: ModalTrainJobSpec) -> AROLanguageModel | Standar
     """Instantiate an `AROLanguageModel` or `StandardGPTBaseline` from `spec`."""
     cfg_dict = spec.model_cfg
     if spec.model_kind == "aro":
-        return AROLanguageModel(
-            AROLMConfig(
-                vocab_size=int(str(cfg_dict["vocab_size"])),
-                max_seq_len=int(str(cfg_dict.get("max_seq_len", 256))),
-                num_channels=int(str(cfg_dict.get("num_channels", 144))),
-                spatial_dim=int(str(cfg_dict.get("spatial_dim", 8))),
-                n_layers=int(str(cfg_dict.get("n_layers", 6))),
-                n_heads=int(str(cfg_dict.get("n_heads", 6))),
-                scalar_dim=int(str(cfg_dict.get("scalar_dim", 0))),
-                scalar_mult=int(str(cfg_dict.get("scalar_mult", 2))),
-                dropout=float(str(cfg_dict.get("dropout", 0.0))),
-                time_ruler_mode="linear" if cfg_dict.get("time_ruler_mode", "linear") == "linear" else "log",
-                use_bipolar_roles=bool(cfg_dict.get("use_bipolar_roles", False)),
-                use_spatial_frame=bool(cfg_dict.get("use_spatial_frame", False)),
-                attn_kernel="algebraic" if cfg_dict.get("attn_kernel", "algebraic") == "algebraic" else "exp_rbf",
-                attn_log2_power=int(str(cfg_dict.get("attn_log2_power", 4))),
-                gate_mode="algebraic" if cfg_dict.get("gate_mode", "algebraic") == "algebraic" else "sigmoid_tanh",
-                readout_mode="alg_gap" if cfg_dict.get("readout_mode", "alg_gap") == "alg_gap" else "softmax",
-                readout_log2_power=int(str(cfg_dict.get("readout_log2_power", 5))),
-                midpoint_refinement=bool(cfg_dict.get("midpoint_refinement", False)),
-                midpoint_eta=float(str(cfg_dict.get("midpoint_eta", 0.5))),
-                use_witness=bool(cfg_dict.get("use_witness", True)),
-                witness_hops=int(str(cfg_dict.get("witness_hops", 2))),
-                witness_heads=int(str(cfg_dict.get("witness_heads", 2))),
-                witness_match_channels=int(str(cfg_dict.get("witness_match_channels", 16))),
-                witness_window=int(str(cfg_dict.get("witness_window", 4))),
-                use_recursive_mediator=bool(cfg_dict.get("use_recursive_mediator", True)),
-                recursive_rounds=int(str(cfg_dict.get("recursive_rounds", 3))),
-                recursive_hops=int(str(cfg_dict.get("recursive_hops", 1))),
-                recursive_channels=int(str(cfg_dict.get("recursive_channels", 24))),
-                recursive_struct_heads=int(str(cfg_dict.get("recursive_struct_heads", 4))),
-                recursive_use_addr_pointers=bool(cfg_dict.get("recursive_use_addr_pointers", False)),
-                recursive_learned_boundary=bool(cfg_dict.get("recursive_learned_boundary", True)),
-                recursive_evidence_gate=bool(cfg_dict.get("recursive_evidence_gate", True)),
-                recursive_use_contextual_struct=bool(cfg_dict.get("recursive_use_contextual_struct", True)),
-                recursive_adaptive_halt=bool(cfg_dict.get("recursive_adaptive_halt", False)),
-            )
-        )
+        return AROLanguageModel(AROLMConfig.from_dict(cfg_dict, profile="modal"))
     return StandardGPTBaseline(
         GPTConfig(
             vocab_size=int(str(cfg_dict["vocab_size"])),
@@ -831,7 +794,8 @@ def _check_graph_parity(
         cand_step_fb=runner.forward_backward_accum,
         grad_clip=spec.grad_clip,
     )
-    report = verify_training_parity(pair, step_batches)
+    eval_ids = step_batches[0][0][0][:2, : min(16, spec.seq_len)].to(dev)
+    report = verify_training_parity(pair, step_batches, eval_ids=eval_ids)
     sync_device(dev)
     return report
 
@@ -1014,6 +978,7 @@ def run_modal_scaling_segment(
 ) -> dict[str, object]:
     """Execute one resumable WSD scaling segment on Modal and commit checkpoints to `aro-runs`."""
     spec = ScalingJobSpec.from_payload(spec_payload)
+    _, lib_sha = configure_triton_libdevice()
     if (
         commit_volume
         and spec.resume_from is not None
@@ -1021,9 +986,30 @@ def run_modal_scaling_segment(
     ):
         _ = gc.collect()
         _runs_vol.reload()
+    artifact_dir = Path(output_root) / ".compile_artifacts_strict"
+    cache_key: str | None = None
+    cache_loaded = False
+    if spec.use_compile:
+        dev = resolve_device(device)
+        cfg_sig = hashlib.sha256(
+            json.dumps(
+                {
+                    "kind": spec.model_kind,
+                    "cfg": spec.model_cfg,
+                    "mb": spec.microbatch_size,
+                    "seq": spec.seq_len,
+                    "prec": spec.precision,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        cache_key = portable_compile_cache_key(f"seg_{cfg_sig}", dev, libdevice_sha=lib_sha)
+        cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
     result = run_scaling_segment(
         spec, data_root=Path(data_root), output_root=Path(output_root), device=device
     )
+    if spec.use_compile and cache_key is not None and not cache_loaded and commit_volume:
+        _ = save_portable_compile_cache(artifact_dir, cache_key)
     if commit_volume:
         _runs_vol.commit()
     return asdict(result)

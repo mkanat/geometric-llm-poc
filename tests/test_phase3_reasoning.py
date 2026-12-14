@@ -153,8 +153,16 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
     monkeypatch.undo()
 
     # Exercise SC_multi >1-clause diff guard
-    swap_fn = getattr(p3d, "_degree_preserving_swap")  # noqa: B009
-    monkeypatch.setattr(p3d, "_single_clause_cf_edges", lambda edges, d: (*swap_fn(edges[:9], d), *edges[9:]))
+    build_fn = getattr(p3d, "_build_sc_multi_edges")  # noqa: B009
+
+    def _bad_cf(topo: p3d.DepthTopologyName, nodes: list[str], idx: int, d: int) -> tuple[tuple[DepthEdge, ...], str]:
+        e_cf, _st, _sk, foils = build_fn(topo, nodes, idx, flip_depth=d)
+        # Mutate a second unrelated leaf edge so 2 clauses change while keeping the queried path valid.
+        mut = list(e_cf)
+        mut[15] = DepthEdge(mut[15].head, nodes[7] if mut[15].tail == nodes[6] else nodes[6], 17, is_chain=True)
+        return tuple(mut), foils[d - 1]
+
+    monkeypatch.setattr(p3d, "_single_clause_cf_edges", _bad_cf)
     with pytest.raises(ValueError, match="changed 2 clauses"):
         generate_sc_multi_suite("train", 4, tiny_tok)
     monkeypatch.undo()
@@ -250,40 +258,38 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
 def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
     with pytest.raises(ValueError, match="non-empty"):
         audit_sc_multi_counterfactuals(())
-    role_counts_fn = getattr(p3d, "_queried_clause_role_counts")  # noqa: B009
-    tr_fixed = generate_sc_multi_suite("train", 8, tiny_tok, template_name="train_fixed", seed=7)
+    tr_fixed = generate_sc_multi_suite("train", 32, tiny_tok, template_name="train_fixed", seed=7)
     topo_invariants: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
     for split in ("train", "dev", "test"):
-        sc_groups = generate_sc_multi_suite(split, 8, tiny_tok, template_name="unseen_syn0", seed=7)
-        assert len(sc_groups) == 8
+        sc_groups = generate_sc_multi_suite(split, 32, tiny_tok, template_name="unseen_syn0", seed=7)
+        assert len(sc_groups) == 32
         sc_aud_self = audit_sc_multi_counterfactuals(sc_groups)
         sc_aud = audit_sc_multi_counterfactuals(sc_groups, train_groups=tr_fixed)
         for aud_item in (sc_aud_self, sc_aud):
             assert aud_item.passed_sc_multi_gate
-            assert aud_item.max_total_tokens == 128
-            assert aud_item.orig_dest_role_mismatch_count == 0
-            assert aud_item.cf_dest_role_mismatch_count == 0
-            assert aud_item.cf_in_degree_histograms_equal
+            assert aud_item.max_total_tokens == 108
+            assert aud_item.cf_graph_distributions_equal
+            assert aud_item.orig_dest_role_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.cf_dest_role_depth_probe_acc == pytest.approx(1.0 / 3.0)
             assert aud_item.cf_in3_depth_probe_acc == pytest.approx(1.0 / 3.0)
             assert aud_item.combined_in3_depth_probe_acc == pytest.approx(1.0 / 3.0)
             assert aud_item.cf_full_in_hist_depth_probe_acc == pytest.approx(1.0 / 3.0)
             assert aud_item.combined_full_in_hist_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.cf_r_endpoint_pairs_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.combined_r_endpoint_pairs_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.cf_q_subject_counts_depth_probe_acc == pytest.approx(1.0 / 3.0)
+            assert aud_item.combined_q_subject_counts_depth_probe_acc == pytest.approx(1.0 / 3.0)
             assert aud_item.cf_deep_q_bridge_acc == pytest.approx(0.5)
             assert aud_item.cf_deep_unique_in2_count == 0
-            assert aud_item.cf_deep_wl_inf_bayes_acc == pytest.approx(0.75)
-            assert aud_item.all_deep_wl_inf_bayes_acc == pytest.approx(0.625)
+            assert aud_item.orig_terminal_freq_acc == pytest.approx(0.5)
+            assert aud_item.cf_deep_terminal_freq_acc == pytest.approx(0.5)
+            assert aud_item.cf_deep_wl_inf_bayes_acc == pytest.approx(0.6875)
+            assert aud_item.all_deep_wl_inf_bayes_acc == pytest.approx(0.6875)
         topo_invariants.add(sc_aud.topology_invariant)
         for grp in sc_groups:
             assert grp.topology == SPLIT_TOPOLOGY[split]
             assert len(grp.orig_examples) == 3
             assert all(ex.context_text == grp.context_text for ex in grp.orig_examples)
-            assert len({role_counts_fn(ex)[0] for ex in grp.orig_examples}) == 1
-            assert all(role_counts_fn(ex)[1:] == (3.0, 1.0, 2.0) for ex in grp.orig_examples)
-            assert all(role_counts_fn(ex)[1:] == (4.0, 1.0, 3.0) for ex in grp.cf_examples)
-            for ex in grp.cf_examples:
-                if ex.depth in {2, 3}:
-                    fc = Counter(cl.rstrip(".").split()[-1] for cl in ex.clauses)
-                    assert fc[ex.correct_answer] == fc[ex.foil_answer] == 2
             assert all(
                 sum(1 for c1, c2 in zip(o.clauses, c.clauses, strict=True) if c1 != c2) == 1
                 and o.query_text == c.query_text

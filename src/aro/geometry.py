@@ -240,6 +240,16 @@ def gram_schmidt_orthogonalize(vectors: Tensor, eps: float = 1e-12) -> Tensor:
     return torch.stack(basis, dim=-2).to(orig_dtype)
 
 
+def qr_orthonormal_rows(mat: Tensor) -> Tensor:
+    """Orthonormalize rows of `(K, N)` matrix (`K <= N`) via sign-canonicalized Householder QR."""
+    qr_fn = cast("Callable[..., tuple[Tensor, Tensor]]", torch.linalg.qr)
+    q_col, r_mat = qr_fn(mat.transpose(-1, -2), mode="reduced")
+    signs = torch.where(torch.diagonal(r_mat, dim1=-2, dim2=-1) >= 0.0, 1.0, -1.0).to(
+        dtype=mat.dtype
+    )
+    return (q_col * signs.unsqueeze(-2)).transpose(-1, -2)
+
+
 def random_orthogonal(
     dim: int,
     *,
@@ -248,9 +258,9 @@ def random_orthogonal(
     dtype: torch.dtype = torch.float32,
     generator: torch.Generator | None = None,
 ) -> Tensor:
-    """Sample a random orthogonal matrix R in O(dim) via Gaussian Gram-Schmidt."""
+    """Sample a random orthogonal matrix R in O(dim) via sign-canonicalized Householder QR."""
     mat = torch.randn((dim, dim), device=device, dtype=dtype, generator=generator)
-    q = gram_schmidt_orthogonalize(mat)
+    q = qr_orthonormal_rows(mat)
     if include_reflection and torch.rand((), device=device, generator=generator).item() < 0.5:
         flip = torch.ones((dim, 1), device=device, dtype=dtype)
         flip[(0, 0)] = -1.0

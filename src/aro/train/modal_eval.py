@@ -39,7 +39,7 @@ from aro.data.babi_eval import (
 from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.deep_reasoning_background import extract_val_documents
 from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
-from aro.geometry import alg_positive, safe_div
+from aro.geometry import alg_positive, safe_div, work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
 from aro.nn_utils import configure_highest_precision, resolve_device
 from aro.recursive_mediator import RecursiveRunOptions
@@ -84,7 +84,12 @@ if TYPE_CHECKING:
     from aro.train.deep_reasoning_metrics import SuiteMetrics
 
 eval_app = modal.App("aro-eval")
-_eval_image = build_modal_image()
+_eval_image = build_modal_image().env(
+    {
+        "TORCHINDUCTOR_CACHE_DIR": "/tmp/.compile_cache_eval/inductor",  # noqa: S108
+        "TRITON_CACHE_DIR": "/tmp/.compile_cache_eval/triton",  # noqa: S108
+    }
+)
 _data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True, version=2)
 _runs_vol = modal.Volume.from_name(RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 
@@ -171,7 +176,8 @@ def paired_doc_bootstrap_ci(
 def _model_log_probs(model: AROLanguageModel | StandardGPTBaseline, xb: Tensor) -> Tensor:
     if isinstance(model, AROLanguageModel):
         return to_lm_log_probs(model.forward(xb), already_log_probs=model.outputs_log_probs)
-    return torch.log_softmax(model.forward(xb).double(), dim=-1)
+    logits = model.forward(xb)
+    return torch.log_softmax(logits.to(work_float_dtype(logits.dtype)), dim=-1)
 
 
 def _eval_rolling_baseline(
@@ -196,7 +202,7 @@ def _eval_rolling_baseline(
         )
         lp_r = _model_log_probs(model, xb_r)[:, -1, :]
         roll[i] = float(
-            -lp_r.gather(dim=-1, index=yb_r.unsqueeze(-1)).squeeze(-1).double().mean().item()
+            -lp_r.gather(dim=-1, index=yb_r.unsqueeze(-1)).squeeze(-1).mean().item()
         )
     return roll
 
@@ -246,7 +252,7 @@ def _eval_intact_and_corrupt(
         for arr, seq_t in seqs:
             lp = _model_log_probs(model, seq_t[:, :-1])[:, -target_window:, :]
             tgt = seq_t[:, -target_window:]
-            vals = -lp.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).double().mean(dim=-1)
+            vals = -lp.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).mean(dim=-1)
             arr[b0:b1] = vals.cpu().numpy()
     return nll_half, nll_full, cor_full
 
@@ -299,20 +305,22 @@ def evaluate_rolling_long_context(
 
 
 def _parameter_rms_norms(model: AROLanguageModel | StandardGPTBaseline) -> dict[str, float]:
-    emb_rms = float(torch.sqrt((model.token_emb.detach().double() ** 2).mean()).item())
+    wd = work_float_dtype(model.token_emb.dtype)
+    emb_rms = float(torch.sqrt((model.token_emb.detach().to(wd) ** 2).mean()).item())
     body_sq = 0.0
     body_n = 0
     for name, p in model.named_parameters():
         if name == "token_emb":
             continue
-        body_sq += float((p.detach().double() ** 2).sum().item())
+        body_sq += float((p.detach().to(wd) ** 2).sum().item())
         body_n += p.numel()
     return {"emb_rms": emb_rms, "body_rms": math.sqrt(body_sq / float(max(1, body_n)))}
 
 
 def _vocab_hubness_metrics(token_emb: Tensor) -> dict[str, float]:
     """Measure 1-NN hub concentration, unique-NN ratio, and reciprocal top-5 NN rate on `C x N`."""
-    flat = token_emb.detach().double().reshape(token_emb.shape[0], -1)
+    wd = work_float_dtype(token_emb.dtype)
+    flat = token_emb.detach().to(wd).reshape(token_emb.shape[0], -1)
     v_size = int(flat.shape[0])
     lo = min(64, max(0, v_size - 2))
     n_probe = min(256, v_size - lo)
@@ -326,7 +334,7 @@ def _vocab_hubness_metrics(token_emb: Tensor) -> dict[str, float]:
     d2_rev[(torch.arange(n_probe, device=flat.device), nn1)] = float("inf")
     k_rev = min(5, v_size - 1)
     top_rev = d2_rev.topk(k=k_rev, dim=-1, largest=False).indices
-    recip = (top_rev == probes.unsqueeze(-1)).any(dim=-1).double().mean()
+    recip = (top_rev == probes.unsqueeze(-1)).any(dim=-1).to(wd).mean()
     return {
         "vocab_hubness_top1_max_share": float(counts.max().item()) / float(n_probe),
         "vocab_unique_nn_ratio": float((counts > 0).sum().item()) / float(n_probe),
@@ -352,14 +360,15 @@ def evaluate_full_observables(
     gm = measure_geometric_observables(model, geom_x, geom_y)
     if gm is None or not isinstance(model, AROLanguageModel):
         return None
+    wd = work_float_dtype(model.token_emb.dtype)
     wb_alpha: float | None = None
     if model.witness_blend_raw is not None:
-        bp = alg_positive(model.witness_blend_raw.detach().double())
+        bp = alg_positive(model.witness_blend_raw.detach().to(wd))
         wb_alpha = float(safe_div(bp, bp + 1.0).item())
     r_gamma = (
-        float(alg_positive(model.log_gamma.detach().double()).item())
+        float(alg_positive(model.log_gamma.detach().to(wd)).item())
         if model.cfg.readout_mode == "alg_gap"
-        else float(torch.exp(model.log_gamma.detach().double().clamp(-2.0, 4.5)).item())
+        else float(torch.exp(model.log_gamma.detach().to(wd).clamp(-2.0, 4.5)).item())
     )
     return {
         "vocab_rms_scale": gm.vocab_rms_scale,
@@ -406,7 +415,7 @@ def _score_panel_chunk(
 ) -> tuple[tuple[float, float, float, float, float], list[float], list[bool]]:
     lps = _model_log_probs(model, xb)
     yb_f = yb.reshape(-1)
-    nll_t = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).double().reshape(-1)
+    nll_t = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).reshape(-1)
     is_f = ctx.top256_dev[yb_f]
     chunk_stats = (
         float((lps.argmax(dim=-1).reshape(-1) == yb_f).sum().item()),

@@ -37,6 +37,11 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
+from aro.qualify import (
+    ParityExecutionPair,
+    eager_accum_fb,
+    verify_training_parity,
+)
 from aro.train.recursive_adapt import RecursiveAdaptSpec, run_recursive_adaptation
 from aro.train.scaling_runner import (
     ScalingJobSpec,
@@ -61,6 +66,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.nn_utils import PrecisionMode
+    from aro.qualify import StepParityReport
 
 type ModelKind = Literal["aro", "gpt"]
 
@@ -670,13 +676,17 @@ class ShapeBenchResult:
     sim_invariance_error: float | None
     graph_vs_eager_loss_diff: float
     graph_vs_eager_max_grad_diff: float
+    graph_vs_eager_max_param_diff: float = 0.0
+    graph_vs_eager_max_moment_diff: float = 0.0
+    graph_vs_eager_grad_none_mismatches: tuple[str, ...] = ()
+    graph_parity_passed: bool = True
 
 
-def _run_eager_parity_ref(
+def _check_graph_parity(
     spec: ScalingJobSpec,
-    microbatches: list[tuple[Tensor, Tensor]],
+    step_batches: list[list[tuple[Tensor, Tensor]]],
     dev: torch.device,
-) -> tuple[float, list[Tensor | None]]:
+) -> StepParityReport:
     dtype = resolve_precision_dtype(spec.precision)
     ref_mod = init_scaling_model(spec).to(device=dev, dtype=dtype)
     _ = ref_mod.train(mode=True)
@@ -684,48 +694,40 @@ def _run_eager_parity_ref(
         ref_mod, ref_mod.forward, use_direct_loss=isinstance(ref_mod, AROLanguageModel)
     )
     ref_opt = torch.optim.AdamW(
-        ref_mod.parameters(), lr=spec.peak_lr, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay
+        [p for p in ref_mod.parameters() if p.requires_grad],
+        lr=spec.peak_lr,
+        betas=(0.9, spec.beta2),
+        weight_decay=spec.weight_decay,
     )
-    ref_opt.zero_grad()
-    scale = 1.0 / float(spec.grad_accum_steps)
-    ref_total = torch.zeros((), device=dev, dtype=dtype)
-    for xb, yb in microbatches:
-        l_mb = ref_loss_fn(xb.to(dev), yb.to(dev)) * scale
-        backward_loss(l_mb)
-        ref_total += l_mb.detach()
-    sync_device(dev)
-    ref_grads = [
-        p.grad.detach().clone() if p.grad is not None else None for p in ref_mod.parameters()
-    ]
-    return float(ref_total.item()), ref_grads
 
-
-def _check_graph_parity(
-    spec: ScalingJobSpec,
-    microbatches: list[tuple[Tensor, Tensor]],
-    dev: torch.device,
-) -> tuple[float, float]:
-    ref_loss_val, ref_grads = _run_eager_parity_ref(spec, microbatches, dev)
-    dtype = resolve_precision_dtype(spec.precision)
-    g_mod = init_scaling_model(spec).to(device=dev, dtype=dtype)
-    _ = g_mod.train(mode=True)
-    g_loss_fn = make_lm_loss_fn(
-        g_mod, g_mod.forward, use_direct_loss=isinstance(g_mod, AROLanguageModel)
+    cand_mod = init_scaling_model(spec).to(device=dev, dtype=dtype)
+    _ = cand_mod.train(mode=True)
+    cand_fwd = _maybe_compile_forward(cand_mod, use_compile=spec.use_compile)
+    cand_loss_fn = make_lm_loss_fn(
+        cand_mod, cand_fwd, use_direct_loss=isinstance(cand_mod, AROLanguageModel)
     )
-    g_opt = torch.optim.AdamW(
-        g_mod.parameters(), lr=spec.peak_lr, betas=(0.9, spec.beta2), weight_decay=spec.weight_decay
+    cand_opt = torch.optim.AdamW(
+        [p for p in cand_mod.parameters() if p.requires_grad],
+        lr=spec.peak_lr,
+        betas=(0.9, spec.beta2),
+        weight_decay=spec.weight_decay,
     )
     sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
     runner = CudaGraphStepRunner(
-        g_loss_fn, g_opt, (sample_ids, sample_ids), grad_accum_steps=spec.grad_accum_steps
+        cand_loss_fn, cand_opt, (sample_ids, sample_ids), grad_accum_steps=spec.grad_accum_steps
     )
-    g_loss_val = float(runner.forward_backward_accum(microbatches).item())
+    pair = ParityExecutionPair(
+        ref_model=ref_mod,
+        cand_model=cand_mod,
+        ref_opt=ref_opt,
+        cand_opt=cand_opt,
+        ref_step_fb=lambda mbs: eager_accum_fb(ref_loss_fn, ref_opt, mbs, dev),
+        cand_step_fb=runner.forward_backward_accum,
+        grad_clip=spec.grad_clip,
+    )
+    report = verify_training_parity(pair, step_batches)
     sync_device(dev)
-    max_gdiff = 0.0
-    for p, gr in zip(g_mod.parameters(), ref_grads, strict=True):
-        if gr is not None and p.grad is not None:
-            max_gdiff = max(max_gdiff, float((p.grad - gr).abs().max().item()))
-    return abs(g_loss_val - ref_loss_val), max_gdiff
+    return report
 
 
 def _make_shape_step_fn(
@@ -783,15 +785,22 @@ def _make_shape_step_fn(
 
 def _collect_probe_batches(
     train_data: Tensor, spec: ScalingJobSpec
-) -> list[tuple[Tensor, Tensor]]:
-    batches, _ = build_step_microbatches(
+) -> list[list[tuple[Tensor, Tensor]]]:
+    b0, cur = build_step_microbatches(
         train_data,
         0,
         0,
         (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
         reader_mode=spec.batch_reader_mode,
     )
-    return batches
+    b1, _ = build_step_microbatches(
+        train_data,
+        1,
+        cur,
+        (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
+        reader_mode=spec.batch_reader_mode,
+    )
+    return [b0, b1]
 
 
 def _measure_shape_throughput(
@@ -824,15 +833,15 @@ def benchmark_scaling_shape(
     gpu_actual = reset_gpu_peak_memory(dev)
     corpus_dir = data_root / spec.corpus_subdir
     train_data = load_token_tensor(corpus_dir / verify_corpus_manifest(corpus_dir).train.filename)
-    probe_batches = _collect_probe_batches(train_data, spec)
-    loss_diff, grad_diff = (
-        _check_graph_parity(spec, probe_batches, dev)
+    probe_steps = _collect_probe_batches(train_data, spec)
+    parity = (
+        _check_graph_parity(spec, probe_steps, dev)
         if (spec.use_cuda_graph and dev.type == "cuda")
-        else (0.0, 0.0)
+        else None
     )
     model = init_scaling_model(spec).to(device=dev, dtype=resolve_precision_dtype(spec.precision))
     sim_err = (
-        measure_lm_sim_invariance(model, probe_batches[0][0][:2, : min(16, spec.seq_len)])
+        measure_lm_sim_invariance(model, probe_steps[0][0][0][:2, : min(16, spec.seq_len)])
         if isinstance(model, AROLanguageModel)
         else None
     )
@@ -865,8 +874,12 @@ def benchmark_scaling_shape(
         vram_under_40gib=peak_mib <= 40.0 * 1024.0,
         cost_per_million_tokens_usd=estimate_run_cost_usd(spec.gpu, 1_000_000.0 / tps),
         sim_invariance_error=sim_err,
-        graph_vs_eager_loss_diff=loss_diff,
-        graph_vs_eager_max_grad_diff=grad_diff,
+        graph_vs_eager_loss_diff=0.0 if parity is None else parity.loss_diff,
+        graph_vs_eager_max_grad_diff=0.0 if parity is None else parity.max_grad_diff,
+        graph_vs_eager_max_param_diff=0.0 if parity is None else parity.max_param_diff,
+        graph_vs_eager_max_moment_diff=0.0 if parity is None else parity.max_moment_diff,
+        graph_vs_eager_grad_none_mismatches=() if parity is None else parity.grad_none_mismatches,
+        graph_parity_passed=True if parity is None else parity.passed,
     )
 
 

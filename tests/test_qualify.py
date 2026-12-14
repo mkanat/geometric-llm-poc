@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import pytest
+import torch
+
+from aro.geometry import random_orthogonal
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.nn_utils import configure_highest_precision, seed_all
+from aro.qualify import (
+    ParityExecutionPair,
+    QualificationThresholds,
+    audit_pure_forward_ops,
+    compare_optimizer_states,
+    eager_accum_fb,
+    measure_causal_leakage,
+    measure_sim_invariance_breakdown,
+    verify_prob_parity,
+    verify_training_parity,
+)
+
+
+def _pure_wf_model(*, num_channels: int = 8, spatial_dim: int = 8, scalar_dim: int = 16) -> AROLanguageModel:
+    return AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32,
+            max_seq_len=16,
+            num_channels=num_channels,
+            spatial_dim=spatial_dim,
+            n_layers=2,
+            n_heads=2,
+            scalar_dim=scalar_dim,
+            scalar_mult=2,
+            time_ruler_mode="linear",
+            use_bipolar_roles=True,
+            use_spatial_frame=True,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+            use_witness=True,
+            witness_hops=2,
+            witness_heads=2,
+            witness_match_channels=4,
+            witness_window=4,
+        )
+    )
+
+
+def test_audit_pure_forward_ops_clean_and_violation_detection() -> None:
+    configure_highest_precision()
+    seed_all(42)
+    wf = _pure_wf_model().eval()
+    ids = torch.randint(0, 32, (2, 10))
+    probs, audit = audit_pure_forward_ops(
+        lambda: wf.forward_pure_probs(ids), expected_dtype=torch.float32
+    )
+    assert probs.shape == (2, 10, 32)
+    assert audit.transcendental_ops == ()
+    assert audit.unexpected_dtypes == ()
+    assert audit.total_ops > 10
+
+    # Also audit C=1 scalar-free pure model and duplicate/constant token edge cases
+    c1 = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32,
+            max_seq_len=16,
+            num_channels=1,
+            spatial_dim=8,
+            n_layers=1,
+            n_heads=1,
+            scalar_dim=0,
+            time_ruler_mode="linear",
+            use_bipolar_roles=False,
+            use_spatial_frame=False,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+            use_witness=True,
+            witness_hops=1,
+            witness_heads=1,
+            witness_match_channels=2,
+            witness_window=2,
+        )
+    ).eval()
+    const_ids = torch.full((2, 8), 5, dtype=torch.long)
+    probs_c1, audit_c1 = audit_pure_forward_ops(
+        lambda: c1.forward_pure_probs(const_ids), expected_dtype=torch.float32
+    )
+    assert torch.isfinite(probs_c1).all()
+    assert audit_c1.transcendental_ops == ()
+    assert audit_c1.unexpected_dtypes == ()
+
+    # Detect forbidden transcendental op, non-integer pow, and unexpected float64 output
+    x = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    _, bad_exp = audit_pure_forward_ops(lambda: torch.exp(x), expected_dtype=torch.float32)
+    assert any("exp" in op for op in bad_exp.transcendental_ops)
+
+    _, bad_pow = audit_pure_forward_ops(lambda: torch.pow(x, 1.5), expected_dtype=torch.float32)
+    assert any("pow" in op for op in bad_pow.transcendental_ops)
+
+    _, ok_sq = audit_pure_forward_ops(lambda: torch.pow(x, 2.0), expected_dtype=torch.float32)
+    assert ok_sq.transcendental_ops == ()
+
+    _, bad_dtype = audit_pure_forward_ops(
+        lambda: x.to(torch.float64) + 1.0, expected_dtype=torch.float32
+    )
+    assert any("float64" in item for item in bad_dtype.unexpected_dtypes)
+
+    # Multi-output op tuple handling and non-tensor op outputs (e.g. `.item()`)
+    def _scalar_and_topk() -> torch.Tensor:
+        _ = float(x[0].item())
+        return torch.topk(x.to(torch.float64), k=1).values
+
+    _, topk_audit = audit_pure_forward_ops(_scalar_and_topk, expected_dtype=torch.float32)
+    assert any("float64" in item for item in topk_audit.unexpected_dtypes)
+
+
+def test_sim_invariance_breakdown_and_high_n_orthogonality() -> None:
+    configure_highest_precision()
+    seed_all(7)
+    wf = _pure_wf_model(num_channels=4, spatial_dim=8, scalar_dim=16)
+    ids = torch.randint(0, 32, (2, 8))
+    bd = measure_sim_invariance_breakdown(wf, ids)
+    assert bd.ortho_matrix_error < 1e-5
+    assert bd.max_error < 1e-4
+
+    # Legacy softmax ARO model branch
+    legacy = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32,
+            max_seq_len=16,
+            num_channels=4,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=8,
+            readout_mode="softmax",
+        )
+    )
+    bd_leg = measure_sim_invariance_breakdown(legacy, ids)
+    assert bd_leg.max_error < 1e-3
+
+    # High-N orthogonality check (N=64 in strict FP32)
+    q64 = random_orthogonal(64, include_reflection=True, dtype=torch.float32)
+    err64 = float((q64 @ q64.T - torch.eye(64, dtype=torch.float32)).abs().max().item())
+    assert err64 < 1e-5
+
+
+def test_causal_leakage_and_prob_parity() -> None:
+    seed_all(11)
+    wf = _pure_wf_model()
+    gpt = StandardGPTBaseline(
+        GPTConfig(vocab_size=32, max_seq_len=16, d_model=16, n_layers=1, n_heads=2)
+    )
+    ids = torch.randint(0, 32, (2, 10))
+    assert measure_causal_leakage(wf, ids) < 1e-6
+    assert measure_causal_leakage(gpt, ids) < 1e-6
+    with pytest.raises(ValueError, match="seq_len >= 2"):
+        _ = measure_causal_leakage(wf, ids[:, :1])
+
+    p = torch.tensor([0.2, 0.8])
+    ok, diff = verify_prob_parity(p, p + 1e-7, max_diff=1e-6)
+    assert ok is True
+    assert diff < 1e-6
+    bad_ok, bad_diff = verify_prob_parity(p, torch.tensor([float("nan"), 0.8]))
+    assert bad_ok is False
+    assert bad_diff == float("inf")
+    bad_ok2, _ = verify_prob_parity(torch.tensor([float("inf"), 0.8]), p)
+    assert bad_ok2 is False
+
+
+def test_verify_training_parity_pass_and_input_guards() -> None:
+    configure_highest_precision()
+    seed_all(19)
+    m_ref = _pure_wf_model()
+    seed_all(19)
+    m_cand = _pure_wf_model()
+    dev = torch.device("cpu")
+    opt_ref = torch.optim.AdamW(m_ref.parameters(), lr=1e-3, weight_decay=0.05)
+    opt_cand = torch.optim.AdamW(m_cand.parameters(), lr=1e-3, weight_decay=0.05)
+    step_batches = [
+        [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))],
+        [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))],
+    ]
+    pair = ParityExecutionPair(
+        ref_model=m_ref,
+        cand_model=m_cand,
+        ref_opt=opt_ref,
+        cand_opt=opt_cand,
+        ref_step_fb=lambda mbs: eager_accum_fb(m_ref.forward_loss, opt_ref, mbs, dev),
+        cand_step_fb=lambda mbs: eager_accum_fb(m_cand.forward_loss, opt_cand, mbs, dev),
+    )
+    rep = verify_training_parity(pair, step_batches)
+    assert rep.passed is True
+    assert rep.failures == ()
+    assert rep.loss_diff <= 1e-12
+    assert rep.max_grad_diff <= 1e-12
+    assert rep.max_param_diff <= 1e-12
+    assert rep.max_moment_diff <= 1e-12
+    assert rep.grad_none_mismatches == ()
+    assert rep.nonfinite_count == 0
+    assert rep.tf32_disabled is True
+
+    with pytest.raises(ValueError, match="at least one step"):
+        _ = verify_training_parity(pair, [])
+    with pytest.raises(ValueError, match="non-empty"):
+        _ = eager_accum_fb(m_ref.forward_loss, opt_ref, [], dev)
+
+    fresh_opt = torch.optim.AdamW(m_cand.parameters(), lr=1e-3)
+    md, nf = compare_optimizer_states(opt_ref, fresh_opt)
+    assert md == float("inf")
+    assert nf == 1
+
+
+def test_verify_training_parity_failure_gates() -> None:
+    configure_highest_precision()
+    dev = torch.device("cpu")
+    batch = [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))]
+
+    seed_all(23)
+    m_r2 = _pure_wf_model()
+    seed_all(23)
+    m_c2 = _pure_wf_model()
+    m_r2.token_emb.requires_grad = False
+    m_c2.token_emb.requires_grad = False
+    opt_r2 = torch.optim.AdamW([p for p in m_r2.parameters() if p.requires_grad], lr=1e-3)
+    opt_c2 = torch.optim.AdamW([p for p in m_c2.parameters() if p.requires_grad], lr=1e-3)
+
+    def _corrupt_cand_fb(_mbs: object) -> torch.Tensor:
+        loss = eager_accum_fb(m_c2.forward_loss, opt_c2, batch, dev)
+        m_c2.log_gamma.grad = None
+        for name, p in m_c2.named_parameters():
+            if name != "log_gamma" and p.grad is not None:
+                _ = p.grad.add_(1.0)
+                break
+        return loss + torch.tensor(float("nan"))
+
+    bad_pair = ParityExecutionPair(
+        ref_model=m_r2,
+        cand_model=m_c2,
+        ref_opt=opt_r2,
+        cand_opt=opt_c2,
+        ref_step_fb=lambda mbs: eager_accum_fb(m_r2.forward_loss, opt_r2, mbs, dev),
+        cand_step_fb=_corrupt_cand_fb,
+    )
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        bad_rep = verify_training_parity(
+            bad_pair,
+            [batch],
+            thresholds=QualificationThresholds(
+                max_loss_diff=0.0,
+                max_grad_diff=0.0,
+                max_param_diff=0.0,
+                max_moment_diff=0.0,
+            ),
+        )
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = False
+    assert bad_rep.passed is False
+    assert "log_gamma" in bad_rep.grad_none_mismatches
+    assert bad_rep.nonfinite_count > 0
+    for tag in ("TF32", "non-finite", "None mismatches", "max_grad_diff", "max_param_diff", "max_moment_diff"):
+        assert any(tag in f for f in bad_rep.failures)
+
+    seed_all(29)
+    m_r3 = _pure_wf_model()
+    seed_all(29)
+    m_c3 = _pure_wf_model()
+    opt_r3 = torch.optim.AdamW(m_r3.parameters(), lr=1e-3)
+    opt_c3 = torch.optim.AdamW(m_c3.parameters(), lr=1e-3)
+    loss_pair = ParityExecutionPair(
+        ref_model=m_r3,
+        cand_model=m_c3,
+        ref_opt=opt_r3,
+        cand_opt=opt_c3,
+        ref_step_fb=lambda mbs: eager_accum_fb(m_r3.forward_loss, opt_r3, mbs, dev),
+        cand_step_fb=lambda mbs: eager_accum_fb(m_c3.forward_loss, opt_c3, mbs, dev) + 0.5,
+    )
+    loss_rep = verify_training_parity(loss_pair, [batch])
+    assert loss_rep.passed is False
+    assert any("loss_diff" in f for f in loss_rep.failures)

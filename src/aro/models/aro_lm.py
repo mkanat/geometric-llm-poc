@@ -589,7 +589,7 @@ class AROLanguageModel(nn.Module):
             x, s, diag = layer.forward_with_diagnostics(
                 x, s, ref_scale=frame.vocab_scale, frame_axes=roles
             )
-            diff = (x.detach() - x_prev.detach()).to(torch.float64)
+            diff = (x.detach() - x_prev.detach()).to(work_float_dtype(x.dtype))
             displacements.append(
                 math.sqrt(float((diff * diff).sum(dim=(-2, -1)).mean().item())) / v_scale_f
             )

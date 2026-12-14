@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import torch
 
 from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
-from aro.geometry import gram_schmidt_orthogonalize
+from aro.geometry import qr_orthonormal_rows, work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
@@ -524,8 +524,9 @@ def isometrically_lift_aro(
     )
     copy_aro_body_weights(src, dst)
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    raw = torch.randn((src_dim, target_dim), dtype=torch.float64, generator=gen)
-    q_isom = gram_schmidt_orthogonalize(raw).to(
+    wd = work_float_dtype(src.token_emb.dtype)
+    raw = torch.randn((src_dim, target_dim), dtype=wd, generator=gen)
+    q_isom = qr_orthonormal_rows(raw).to(
         device=src.token_emb.device, dtype=src.token_emb.dtype
     )
     with torch.no_grad():

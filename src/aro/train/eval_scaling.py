@@ -34,7 +34,7 @@ from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
 from aro.geometry import (
     alg_positive,
-    gram_schmidt_orthogonalize,
+    random_orthogonal,
     work_float_dtype,
 )
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
@@ -677,7 +677,7 @@ def _vocab_geometry_stats(
     cov_np = ((pts_n.transpose(0, 1) @ pts_n) / float(pts_n.shape[0])).cpu().numpy()
     evals = (
         torch.tensor(
-            [float(v) for v in np.linalg.eigvalsh(cov_np).flat], dtype=torch.float64
+            [float(v) for v in np.linalg.eigvalsh(cov_np).flat], dtype=wd
         )
         .clamp_min(0.0)
         .flip(0)
@@ -704,7 +704,8 @@ def _extract_time_ruler_coeffs(model: AROLanguageModel) -> tuple[float, ...]:
     for mod in model.layers:
         layer = cast("AROLayer", mod)
         if layer.attn.log_gamma_time is not None:
-            raw = layer.attn.log_gamma_time.detach().to(torch.float64)
+            wd = work_float_dtype(layer.attn.log_gamma_time.dtype)
+            raw = layer.attn.log_gamma_time.detach().to(wd)
             eff = (
                 0.05 * alg_positive(raw)
                 if layer.attn.cfg.attn_kernel == "algebraic"
@@ -731,13 +732,14 @@ def _mean_prompt_write_gate(
 def _attention_entropy_and_dist(
     layer_diags: Sequence[AttentionDiagnostics], seq_len: int, dev: torch.device
 ) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    pos = torch.arange(seq_len, device=dev, dtype=torch.float64)
+    wd = work_float_dtype(layer_diags[0].alpha.dtype) if layer_diags else torch.float32
+    pos = torch.arange(seq_len, device=dev, dtype=wd)
     delta = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs().view(1, 1, seq_len, seq_len)
     denom = torch.log(pos + 1.0).clamp_min(1.0).view(1, 1, seq_len)
     entropies: list[float] = []
     dists: list[float] = []
     for diag in layer_diags:
-        alpha = diag.alpha.detach().to(torch.float64).clamp_min(1e-12)
+        alpha = diag.alpha.detach().to(wd).clamp_min(1e-12)
         entropies.append(float((-(alpha * alpha.log()).sum(dim=-1) / denom).mean().item()))
         dists.append(float((alpha * delta).sum(dim=-1).mean().item()))
     return tuple(entropies), tuple(dists)
@@ -834,9 +836,9 @@ def _compute_spatial_bases(emb: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]
     evecs_rows = cast("list[list[float]]", evecs_np.tolist())
     evecs = torch.tensor(evecs_rows, device=emb.device, dtype=wd)
     gen = torch.Generator(device="cpu").manual_seed(42)
-    rand_q = gram_schmidt_orthogonalize(
-        torch.randn((n_dim, n_dim), generator=gen, dtype=torch.float64)
-    ).transpose(0, 1)
+    rand_q = random_orthogonal(n_dim, include_reflection=False, dtype=wd, generator=gen).transpose(
+        0, 1
+    )
     return mean_v, centered, evecs.flip(1), rand_q.to(device=emb.device, dtype=wd)
 
 

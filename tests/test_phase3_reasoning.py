@@ -20,6 +20,7 @@ from aro.data.phase3_depth import (
     DepthEdge,
     DepthSuiteConfig,
     audit_depth_surface_shortcuts,
+    audit_sc_multi_counterfactuals,
     certify_depth_inventory,
     generate_atomic_syntax_suite,
     generate_equalized_depth_suite,
@@ -32,10 +33,12 @@ from aro.data.phase3_overwrite import (
     OverwriteConfig,
     OverwriteEvent,
     certify_phase3_overwrite_inventory,
+    evaluate_carrier_prefix_lookup,
     evaluate_overwrite_shortcuts,
     generate_noop_overwrite_suite,
     generate_overwrite_suite,
     interpret_last_write,
+    summarize_token_lag_by_cell,
 )
 
 _TINY_TOK_PATH = Path(__file__).resolve().parent.parent / "data/scaling_v1/tokenizer_v2_lossless_4096.json"
@@ -151,7 +154,7 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
 
     # Exercise SC_multi >1-clause diff guard
     swap_fn = getattr(p3d, "_degree_preserving_swap")  # noqa: B009
-    monkeypatch.setattr(p3d, "_single_clause_cf_edges", swap_fn)
+    monkeypatch.setattr(p3d, "_single_clause_cf_edges", lambda edges, d: (*swap_fn(edges[:9], d), *edges[9:]))
     with pytest.raises(ValueError, match="changed 2 clauses"):
         generate_sc_multi_suite("train", 4, tiny_tok)
     monkeypatch.undo()
@@ -220,43 +223,52 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
     )
     assert role_counts_fn(unmatched) == (0.0, 0.0, 0.0, 0.0)
 
-    # P{d}_var now equalizes length & role counts across depths 1-3 (`43/53/63` for `extra_unrelated in {0,2,4}`)!
+    # P{d}_var uses the balanced 9-edge core + disjoint Q-edges (`48/58/68` BPE across depths 1-3)!
     var_tr = tuple(
         ex
         for d in (1, 2, 3)
         for u in (0, 2, 4)
-        for g in generate_variable_unrelated_suite(DepthSuiteConfig("train", d, 2, unrelated_clauses=u), tiny_tok)
+        for g in generate_variable_unrelated_suite(DepthSuiteConfig("train", d, 8, unrelated_clauses=u), tiny_tok)
         for ex in g.examples
     )
     var_dv = tuple(
         ex
         for d in (1, 2, 3)
         for u in (0, 2, 4)
-        for g in generate_variable_unrelated_suite(DepthSuiteConfig("dev", d, 2, unrelated_clauses=u), tiny_tok)
+        for g in generate_variable_unrelated_suite(DepthSuiteConfig("dev", d, 8, unrelated_clauses=u), tiny_tok)
         for ex in g.examples
     )
     aud_var = audit_depth_surface_shortcuts(var_tr, var_dv)
     assert not aud_var.exact_121_proportions
+    assert aud_var.passed_surface_gate
     assert aud_var.length_histograms_equal
     assert aud_var.length_only_depth_acc == pytest.approx(1.0 / 3.0)
     assert aud_var.dest_role_adversarial_depth_acc == pytest.approx(1.0 / 3.0)
+    assert aud_var.repeated_noun_depth_acc == pytest.approx(1.0 / 3.0)
 
 
 def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        audit_sc_multi_counterfactuals(())
     role_counts_fn = getattr(p3d, "_queried_clause_role_counts")  # noqa: B009
     for split in ("train", "dev", "test"):
-        sc_groups = generate_sc_multi_suite(split, 4, tiny_tok, template_name="unseen_syn0", seed=7)
-        assert len(sc_groups) == 4
+        sc_groups = generate_sc_multi_suite(split, 8, tiny_tok, template_name="unseen_syn0", seed=7)
+        assert len(sc_groups) == 8
+        sc_aud = audit_sc_multi_counterfactuals(sc_groups)
+        assert sc_aud.passed_sc_multi_gate
+        assert sc_aud.max_total_tokens <= 128
+        assert sc_aud.orig_dest_role_mismatch_count == 0
+        assert sc_aud.cf_deep_dest_role_mismatch_count == 0
         for grp in sc_groups:
             assert grp.topology == SPLIT_TOPOLOGY[split]
             assert len(grp.orig_examples) == 3
             assert all(ex.context_text == grp.context_text for ex in grp.orig_examples)
             assert len({role_counts_fn(ex)[0] for ex in grp.orig_examples}) == 1
-            assert all(role_counts_fn(ex)[1:] == (2.0, 1.0, 1.0) for ex in grp.orig_examples)
+            assert all(role_counts_fn(ex)[1:] == (4.0, 1.0, 3.0) for ex in grp.orig_examples)
             for ex in grp.cf_examples:
                 if ex.depth in {2, 3}:
                     fc = Counter(cl.rstrip(".").split()[-1] for cl in ex.clauses)
-                    assert fc[ex.correct_answer] == fc[ex.foil_answer] == 1
+                    assert fc[ex.correct_answer] == fc[ex.foil_answer] == 3
             assert all(
                 sum(1 for c1, c2 in zip(o.clauses, c.clauses, strict=True) if c1 != c2) == 1
                 and o.query_text == c.query_text
@@ -366,8 +378,8 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
         grps = generate_overwrite_suite(cfg, tiny_tok)
         assert len({g.world_cluster_id for g in grps}) == 8
         all_dev_cells.extend(grps)
+        assert Counter(ex.trailing_unrelated_writes for g in grps for ex in g.examples) == {0: 16, 1: 8, 2: 8}
         if depth >= 2:
-            assert Counter(ex.trailing_unrelated_writes for g in grps for ex in g.examples) == {0: 16, 1: 8, 2: 8}
             for grp in grps:
                 assert Counter(grp.examples[0].token_ids) == Counter(grp.examples[2].token_ids)
                 assert Counter(grp.examples[1].token_ids) == Counter(grp.examples[3].token_ids)
@@ -395,5 +407,36 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
     noops = generate_noop_overwrite_suite(OverwriteConfig("dev", "familiar", "rev", 5, 3, 4, 6), tiny_tok)
     assert len(noops) == 6
     assert all(ex.is_noop_order_invariant for ex in noops)
+
+    # Carrier-aware prefix lookup + token-lag uniformity across all 8 cells
+    with pytest.raises(ValueError, match="non-empty"):
+        evaluate_carrier_prefix_lookup((), tuple(all_dev_cells))
+    tr_d34 = tuple(
+        g
+        for d in (3, 4)
+        for nd in (2, 4)
+        for g in generate_overwrite_suite(OverwriteConfig("train", "familiar", "fwd", 4, d, nd, 16, seed=42), tiny_tok)
+    )
+    dv_d34 = tuple(
+        g
+        for d in (3, 4)
+        for nd in (2, 4)
+        for g in generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 4, d, nd, 16, seed=42), tiny_tok)
+    )
+    cpl = evaluate_carrier_prefix_lookup(tr_d34, dv_d34)
+    assert cpl.num_ambiguous_train_keys > 0
+    assert cpl.twin_acc < 0.65
+    # Also cover depth=1 (empty prefix) branch in _carrier_prefix_features_and_label
+    g_d1 = generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 4, 1, 2, 8, seed=42), tiny_tok)
+    cpl_d1 = evaluate_carrier_prefix_lookup(g_d1, g_d1)
+    assert cpl_d1.num_eval_examples == 32
+    tok_lag_cells = tuple(
+        g
+        for d in (1, 2, 3, 4)
+        for nd in (2, 4)
+        for g in generate_overwrite_suite(OverwriteConfig("test", "novel", "fwd", 4, d, nd, 32, seed=42), tiny_tok)
+    )
+    tok_lags = summarize_token_lag_by_cell(tok_lag_cells)
+    assert len({(v["mean"], v["min"], v["max"]) for v in tok_lags.values()}) == 1
     # Exercise absent-foil branch in _score_prefix_no_final on a noop example
     assert getattr(p4, "_score_prefix_no_final")(noops[0])[0] == pytest.approx(0.0)  # noqa: B009

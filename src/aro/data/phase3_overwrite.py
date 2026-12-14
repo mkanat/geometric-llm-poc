@@ -529,15 +529,19 @@ class _ObjTrack:
     pattern: str
 
 
+def _rand_int(gen: torch.Generator, high: int) -> int:
+    return int(torch.randint(0, high, (1,), generator=gen).item())
+
+
 def _make_obj_track(
     obj: str,
     depth: int,
     people: tuple[str, str, str, str],
-    parity: int,
     slots: tuple[int, ...],
+    gen: torch.Generator,
 ) -> _ObjTrack:
-    orig, flip, pat = _write_sequences_for_depth(depth, people, parity)
-    car = tuple((parity + k) % 2 for k in range(depth))
+    orig, flip, pat = _write_sequences_for_depth(depth, people, _rand_int(gen, 4))
+    car = tuple(_rand_int(gen, 2) for _ in range(depth))
     return _ObjTrack(obj, orig, flip, car, _match_flipped_carriers(orig, car, flip), slots, pat)
 
 
@@ -609,33 +613,34 @@ def _build_two_flip_quad(
     *,
     has_extra_obj: bool,
 ) -> _SharedWorldQuad:
-    """Build 4 byte-identical contexts `(E00, E01, E10, E11)` with balanced `(50/25/25)` lag."""
+    """Build 4 byte-identical contexts `(E00, E01, E10, E11)` with balanced `(50/25/25)` lag & decoupled carriers."""
     cands, objs, gen = _sample_world_entities(cfg, part_tag, seed_idx)
     total_w = depths[0] + depths[1] + (1 if has_extra_obj else 0)
     s0, s1, extra_slot = _balanced_two_obj_slots(depths, seed_idx, gen, has_extra_obj=has_extra_obj)
-    t0 = _make_obj_track(objs[0], depths[0], cands, seed_idx, s0)
-    t1 = _make_obj_track(objs[1], depths[1], (cands[1], cands[0], cands[3], cands[2]), seed_idx + 1, s1)
+    t0 = _make_obj_track(objs[0], depths[0], cands, s0, gen)
+    t1 = _make_obj_track(objs[1], depths[1], (cands[1], cands[0], cands[3], cands[2]), s1, gen)
     ending = _ENDING_CYCLE[(seed_idx + (seed_idx // 8)) % 4]
-    m_order = _sample_items((0, 1), 2, gen)
-    m_pair = (t0.flip[-1], t1.flip[-1]) if seed_idx % 2 == 0 else (t0.orig[-1], t1.orig[-1])
-    ordered_m = tuple(((objs[0], m_pair[0]), (objs[1], m_pair[1]))[i] for i in m_order)
+    m_pair = (t0.flip[-1], t1.flip[-1]) if _rand_int(gen, 2) == 0 else (t0.orig[-1], t1.orig[-1])
+    ordered_m = tuple(((objs[0], m_pair[0]), (objs[1], m_pair[1]))[i] for i in _sample_items((0, 1), 2, gen))
+    extra_car = _rand_int(gen, 2)
 
     def _ctx(fl0: int, fl1: int) -> tuple[OverwriteEvent, ...]:
         slots: list[tuple[str, str, int]] = [("", "", 0)] * total_w
         _fill_track_slots(slots, t0, flipped=bool(fl0))
         _fill_track_slots(slots, t1, flipped=bool(fl1))
         if extra_slot >= 0:
-            slots[extra_slot] = (objs[2], cands[2], seed_idx % 2)
+            slots[extra_slot] = (objs[2], cands[2], extra_car)
         return _assemble_multi_object_events(slots, ordered_m, ending, cfg)
 
-    evs = (_ctx(0, 0), _ctx(0, 1), _ctx(1, 0), _ctx(1, 1))
     wcid = f"wc_{part_tag}_{cfg.split}_{cfg.template_family}_{cfg.direction}_o{cfg.offset}_g{seed_idx:04d}"
     return _SharedWorldQuad(
-        wcid, cands, objs, evs, ((t0.orig[-1], t0.flip[-1]), (t1.orig[-1], t1.flip[-1])), (t0.pattern, t1.pattern), ending
+        wcid, cands, objs, (_ctx(0, 0), _ctx(0, 1), _ctx(1, 0), _ctx(1, 1)),
+        ((t0.orig[-1], t0.flip[-1]), (t1.orig[-1], t1.flip[-1])), (t0.pattern, t1.pattern), ending,
     )
 
 
 def _part311_slots(seed_idx: int) -> tuple[tuple[int, ...], int, int]:
+    """Assign 5-write slots giving exact `(50/25/25%)` trailing lag for BOTH `O_0 (d=3)` and `O_1 (d=1)`."""
     lag_mode = seed_idx % 4
     if lag_mode == 0:
         return (0, 1, 4), 3, 2
@@ -643,24 +648,25 @@ def _part311_slots(seed_idx: int) -> tuple[tuple[int, ...], int, int]:
         return (0, 1, 4), 2, 3
     if lag_mode == 2:
         return (0, 1, 3), 4, 2
-    return (0, 1, 2), 3, 4
+    return (0, 1, 2), 4, 3
 
 
 def _build_part311_quad(cfg: OverwriteConfig, seed_idx: int) -> _SharedWorldQuad:
-    """Build 4 shared 5-write `(3, 1, 1)` contexts shared 100% by `(d=3, u=2)` and `(d=1, u=4)`."""
+    """Build 4 shared 5-write `(3, 1, 1)` contexts with 2 mentions, exact `(50/25/25%)` lag, decoupled carriers."""
     cands, objs, gen = _sample_world_entities(cfg, "part311", seed_idx)
     s0_t, sl1, sl2 = _part311_slots(seed_idx)
-    t0 = _make_obj_track(objs[0], 3, cands, seed_idx, s0_t)
+    t0 = _make_obj_track(objs[0], 3, cands, s0_t, gen)
     g0, f0 = t0.orig[-1], t0.flip[-1]
     ending = _ENDING_CYCLE[(seed_idx + (seed_idx // 8)) % 4]
-    m_vals = (f0, g0, f0) if seed_idx % 2 == 0 else (g0, f0, g0)
-    ordered_m = tuple(((objs[0], m_vals[0]), (objs[1], m_vals[1]), (objs[2], m_vals[2]))[i] for i in _sample_items((0, 1, 2), 3, gen))
+    m_pair = (f0, g0) if _rand_int(gen, 2) == 0 else (g0, f0)
+    ordered_m = tuple(((objs[0], m_pair[0]), (objs[1], m_pair[1]))[i] for i in _sample_items((0, 1), 2, gen))
+    cars_12 = (_rand_int(gen, 2), _rand_int(gen, 2))
 
     def _ctx(fl0: int, sw1: int) -> tuple[OverwriteEvent, ...]:
         slots: list[tuple[str, str, int]] = [("", "", 0)] * 5
         _fill_track_slots(slots, t0, flipped=bool(fl0))
-        slots[sl1] = (objs[1], g0 if sw1 else f0, seed_idx % 2)
-        slots[sl2] = (objs[2], f0 if sw1 else g0, (seed_idx + 1) % 2)
+        slots[sl1] = (objs[1], g0 if sw1 else f0, cars_12[0])
+        slots[sl2] = (objs[2], f0 if sw1 else g0, cars_12[1])
         return _assemble_multi_object_events(slots, ordered_m, ending, cfg)
 
     wcid = f"wc_part311_{cfg.split}_{cfg.template_family}_{cfg.direction}_o{cfg.offset}_g{seed_idx:04d}"
@@ -671,18 +677,20 @@ def _build_part311_quad(cfg: OverwriteConfig, seed_idx: int) -> _SharedWorldQuad
 
 
 def _build_depth1_u2_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Tokenizer) -> OverwriteWorldGroup:
-    """Build 3-write `(1, 1, 1)` worlds for `(d=1, u=2)` with exact `(50/25/25)` lag on `O_0` and `O_1`."""
+    """Build 3-write `(1, 1, 1)` worlds for `(d=1, u=2)` with exact `(50/25/25)` lag and decoupled carriers."""
     cands, objs, gen = _sample_world_entities(cfg, "part111", group_idx)
     slot_order = ((2, 1, 0), (1, 2, 0), (2, 0, 1), (0, 2, 1))[group_idx % 4]
     m_order = _sample_items((0, 1), 2, gen)
     ending = _ENDING_CYCLE[(group_idx + (group_idx // 8)) % 4]
-    m_tag = (cands[1], cands[0]) if group_idx % 2 == 0 else (cands[0], cands[1])
+    m_flip = int(torch.randint(0, 2, (1,), generator=gen).item())
+    m_tag = (cands[1], cands[0]) if m_flip == 0 else (cands[0], cands[1])
+    cars = tuple(int(torch.randint(0, 2, (1,), generator=gen).item()) for _ in range(3))
 
     def _assemble(owner0: str, owner1: str) -> tuple[OverwriteEvent, ...]:
         slots: list[tuple[str, str, int]] = [("", "", 0)] * 3
-        slots[slot_order[0]] = (objs[0], owner0, group_idx % 2)
-        slots[slot_order[1]] = (objs[1], owner1, (group_idx + 1) % 2)
-        slots[slot_order[2]] = (objs[2], cands[2], group_idx % 2)
+        slots[slot_order[0]] = (objs[0], owner0, cars[0])
+        slots[slot_order[1]] = (objs[1], owner1, cars[1])
+        slots[slot_order[2]] = (objs[2], cands[2], cars[2])
         m_pairs = ((objs[0], m_tag[0]), (objs[1], m_tag[1]))
         return _assemble_multi_object_events(slots, tuple(m_pairs[i] for i in m_order), ending, cfg)
 
@@ -715,14 +723,14 @@ def _quad_specs_d1u4(
     quad: _SharedWorldQuad,
     s_cands: tuple[str, ...],
 ) -> tuple[tuple[_RenderSpec, ...], _RenderSpec, str]:
-    """Query `O_1` and `O_2` across ALL 4 `(3,1,1)` contexts `(E00, E01, E10, E11)` so 100% are shared."""
+    """Query `O_1` across ALL 4 `(3,1,1)` contexts `(E00, E10, E01, E11)` for 100% sharing + exact `50/25/25%` lag."""
     e00, e01, e10, e11 = quad.events
     p_x, p_y = quad.golds[1]
     specs = (
         _RenderSpec(f"{gid}_v0", gid, cfg, 0, "depth1_swap", quad.ending, e00, quad.objs[1], p_y, s_cands),
-        _RenderSpec(f"{gid}_v1", gid, cfg, 1, "depth1_swap", quad.ending, e10, quad.objs[2], p_x, s_cands),
+        _RenderSpec(f"{gid}_v1", gid, cfg, 1, "depth1_swap", quad.ending, e10, quad.objs[1], p_y, s_cands),
         _RenderSpec(f"{gid}_v2", gid, cfg, 2, "depth1_swap", quad.ending, e01, quad.objs[1], p_x, s_cands),
-        _RenderSpec(f"{gid}_v3", gid, cfg, 3, "depth1_swap", quad.ending, e11, quad.objs[2], p_y, s_cands),
+        _RenderSpec(f"{gid}_v3", gid, cfg, 3, "depth1_swap", quad.ending, e11, quad.objs[1], p_x, s_cands),
     )
     m_gold = interpret_last_write(e00, quad.objs[0])
     m_foil = quad.golds[0][1] if m_gold == quad.golds[0][0] else quad.golds[0][0]
@@ -1012,3 +1020,101 @@ def evaluate_overwrite_shortcuts(groups: tuple[OverwriteWorldGroup, ...]) -> Ove
         query_blind_most_freq_obj_twin=qb_freq_t,
         query_blind_mention_obj_twin=qb_ment_t,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class CarrierPrefixLookupReport:
+    """Adversarial carrier-aware prefix lookup baseline (never reads the final write of `O_q`)."""
+
+    num_train_keys: int
+    num_ambiguous_train_keys: int
+    num_eval_examples: int
+    binary_acc: float
+    twin_acc: float
+    all_four_acc: float
+
+
+type _CarrierPrefixKey = tuple[int, tuple[int, ...], tuple[int, ...], tuple[bool, ...], tuple[int, ...]]
+
+
+def _carrier_id_from_clause(text: str) -> int:
+    return 0 if any(v in text for v in (" held ", " went ", " took ", " came ")) else 1
+
+
+def _carrier_prefix_features_and_label(ex: OverwriteExample) -> tuple[_CarrierPrefixKey, int]:
+    writes = [ev for ev in ex.events if ev.kind == "write"]
+    obj_counts = Counter(ev.obj for ev in writes)
+    q_writes = [ev for ev in writes if ev.obj == ex.queried_object]
+    prefix_evs = q_writes[:-1]
+    pair = (ex.correct_answer, ex.foil_answer)
+    first_in_pref = next((ev.person for ev in prefix_evs if ev.person in pair), None)
+    if first_in_pref is not None:
+        c0 = first_in_pref
+        c1 = pair[1] if pair[0] == c0 else pair[0]
+    else:
+        c0, c1 = sorted(pair)
+    rel_pref = tuple(0 if ev.person == c0 else (1 if ev.person == c1 else 2) for ev in prefix_evs)
+    pref_cars = tuple(_carrier_id_from_clause(ev.text) for ev in prefix_evs)
+    last3_occ = tuple(ev.obj == ex.queried_object for ev in writes[-3:])
+    sing_cars = tuple(_carrier_id_from_clause(ev.text) for ev in writes if obj_counts[ev.obj] == 1)
+    key: _CarrierPrefixKey = (len(writes), rel_pref, pref_cars, last3_occ, sing_cars)
+    label = 0 if ex.correct_answer == c0 else 1
+    return key, label
+
+
+def evaluate_carrier_prefix_lookup(
+    train_groups: tuple[OverwriteWorldGroup, ...],
+    eval_groups: tuple[OverwriteWorldGroup, ...],
+) -> CarrierPrefixLookupReport:
+    """Fit carrier-aware prefix lookup strictly on `train_groups` and evaluate on `eval_groups`."""
+    if not train_groups or not eval_groups:
+        raise ValueError("train_groups and eval_groups must be non-empty")
+    counts: dict[_CarrierPrefixKey, list[int]] = {}
+    for grp in train_groups:
+        for ex in grp.examples:
+            key, lbl = _carrier_prefix_features_and_label(ex)
+            bucket = counts.setdefault(key, [0, 0])
+            bucket[lbl] += 1
+
+    ambig = sum(1 for c0, c1 in counts.values() if c0 > 0 and c1 > 0)
+    bin_sum = twin_sum = all4_sum = 0.0
+    n_ex = n_twins = 0
+    for grp in eval_groups:
+        scs: list[float] = []
+        for ex in grp.examples:
+            key, lbl = _carrier_prefix_features_and_label(ex)
+            c0, c1 = counts.get(key, [0, 0])
+            sc = 0.5 if c0 == c1 else (1.0 if (0 if c0 > c1 else 1) == lbl else 0.0)
+            scs.append(sc)
+            bin_sum += sc
+            n_ex += 1
+        for a, b in ((0, 2), (1, 3)):
+            twin_sum += scs[a] * scs[b]
+            n_twins += 1
+        all4_sum += scs[0] * scs[1] * scs[2] * scs[3]
+    return CarrierPrefixLookupReport(
+        num_train_keys=len(counts),
+        num_ambiguous_train_keys=ambig,
+        num_eval_examples=n_ex,
+        binary_acc=bin_sum / float(n_ex),
+        twin_acc=twin_sum / float(n_twins),
+        all_four_acc=all4_sum / float(len(eval_groups)),
+    )
+
+
+def summarize_token_lag_by_cell(
+    groups: tuple[OverwriteWorldGroup, ...],
+) -> dict[str, dict[str, float]]:
+    """Summarize actual token lag `last_write_to_query_tokens` mean/min/max per `(d, u)` cell."""
+    by_cell: dict[str, list[int]] = {}
+    for grp in groups:
+        ckey = f"d{grp.write_depth}_u{grp.num_distractors}"
+        by_cell.setdefault(ckey, []).extend(ex.last_write_to_query_tokens for ex in grp.examples)
+    return {
+        ckey: {
+            "mean": round(sum(vals) / float(len(vals)), 3),
+            "min": float(min(vals)),
+            "max": float(max(vals)),
+        }
+        for ckey, vals in sorted(by_cell.items())
+    }

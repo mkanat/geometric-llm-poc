@@ -291,6 +291,14 @@ def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
                 aud_item.combined_q_subject_counts_depth_probe_acc,
             )
             assert all(v == pytest.approx(1.0 / 3.0) for v in depth_probes)
+            assert max(aud_item.orig_first_pos_depth_probe_acc, aud_item.cf_first_pos_depth_probe_acc) <= SURFACE_DEPTH_GATE_MAX
+            if aud_item is sc_aud and split != "train":
+                assert aud_item.full_surface_gate_passed
+                assert max(
+                    aud_item.orig_full_surface_depth_probe_acc,
+                    aud_item.cf_full_surface_depth_probe_acc,
+                    aud_item.combined_full_surface_depth_probe_acc,
+                ) <= SURFACE_DEPTH_GATE_MAX
             chance_half = (
                 aud_item.deep_pair_repeated_subj_acc,
                 aud_item.deep_pair_joint_dest_r_acc,

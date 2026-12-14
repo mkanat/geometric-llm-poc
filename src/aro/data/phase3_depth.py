@@ -244,6 +244,12 @@ class SCMultiAudit:
     cf_joint_dest_q_depth_probe_acc: float
     orig_joint_dest_r_depth_probe_acc: float
     cf_joint_dest_r_depth_probe_acc: float
+    orig_first_pos_depth_probe_acc: float
+    cf_first_pos_depth_probe_acc: float
+    orig_full_surface_depth_probe_acc: float
+    cf_full_surface_depth_probe_acc: float
+    combined_full_surface_depth_probe_acc: float
+    full_surface_gate_passed: bool
     deep_pair_repeated_subj_acc: float
     deep_pair_joint_dest_r_acc: float
     cf_in3_depth_probe_acc: float
@@ -707,6 +713,28 @@ def generate_equalized_depth_suite(cfg: DepthSuiteConfig, tokenizer: Tokenizer) 
     return tuple(groups)
 
 
+def _sc_balanced_clause_order(
+    split: DepthSplit,
+    template_name: DepthTemplateName,
+    seed: int,
+    idx: int,
+    gen: torch.Generator,
+) -> tuple[int, ...]:
+    """Counterbalance queried-clause slots across every 3-group Latin-square block."""
+    blk_gen = _seeded_gen("sc_multi_slots", split, template_name, seed, idx // 3)
+    trio = _sample_items(list(range(24)), 3, blk_gen)
+    shift = idx % 3
+    q_slots = (trio[shift], trio[(shift + 1) % 3], trio[(shift + 2) % 3])
+    q_edges = (0, 2, 7)
+    other_edges = [e_idx for e_idx in range(24) if e_idx not in q_edges]
+    other_perm = _sample_items(other_edges, len(other_edges), gen)
+    slots = [-1] * 24
+    for slot_pos, e_idx in zip(q_slots, q_edges, strict=True):
+        slots[slot_pos] = e_idx
+    it = iter(other_perm)
+    return tuple(next(it) if v < 0 else v for v in slots)
+
+
 def _build_one_sc_multi_group(
     split: DepthSplit,
     template_name: DepthTemplateName,
@@ -718,7 +746,7 @@ def _build_one_sc_multi_group(
     gen = _seeded_gen("sc_multi", split, template_name, seed, idx)
     nodes = _sample_items(_unified_nouns_for_split(split), _sc_multi_node_count(topo), gen)
     edges, starts, sinks, orig_foils = _build_sc_multi_edges(topo, nodes, idx)
-    order_t = _perm_indices(len(edges), gen)
+    order_t = _sc_balanced_clause_order(split, template_name, seed, idx, gen)
     q_perm = _sample_items((1, 2, 3), 3, gen)
     q_order = (q_perm[0], q_perm[1], q_perm[2])
     gid = f"SC_multi_{split}_{template_name}_g{idx:04d}"
@@ -1227,6 +1255,12 @@ def _sc_feat_joint_dest_r(ex: DepthExample) -> tuple[int, ...]:
     return (*_sc_feat_dest_role_cat(ex), *(int(v) for v in _sc_feat_r_endpoint_pairs(ex)))
 
 
+def _sc_feat_first_pos(ex: DepthExample) -> list[float]:
+    ctx_toks = ex.token_ids[: ex.context_tokens]
+    q_tok = ex.token_ids[ex.context_tokens + 1]
+    return [float(ctx_toks.index(q_tok))]
+
+
 def _sc_wl_rq_bayes_acc(examples: Sequence[DepthExample], *, rounds: int = 6) -> float:
     """Compute exact Bayes-optimal query-blind accuracy using `rounds`-step `(R, Q)` WL refinement."""
     by_pair: dict[tuple[int, int], Counter[int]] = {}
@@ -1466,15 +1500,15 @@ def _score_sc_degree_suite(
 def _sc_depth_probes(
     fit_groups: tuple[SCMultiGroup, ...],
     groups: tuple[SCMultiGroup, ...],
-) -> tuple[tuple[float, ...], float, float]:
-    orig_all = [ex for g in groups for ex in g.orig_examples]
-    cf_all = [ex for g in groups for ex in g.cf_examples]
-    all_exs = [*orig_all, *cf_all]
-    tr_orig = [ex for g in fit_groups for ex in g.orig_examples]
-    tr_cf = [ex for g in fit_groups for ex in g.cf_examples]
-    tr_all = [*tr_orig, *tr_cf]
-    tr_deep = [ex for ex in tr_all if ex.depth in {2, 3}]
-    ev_deep = [ex for ex in all_exs if ex.depth in {2, 3}]
+) -> tuple[tuple[float, ...], float, float, tuple[float, float, float, bool]]:
+    orig_all = tuple(ex for g in groups for ex in g.orig_examples)
+    cf_all = tuple(ex for g in groups for ex in g.cf_examples)
+    all_exs = (*orig_all, *cf_all)
+    tr_orig = tuple(ex for g in fit_groups for ex in g.orig_examples)
+    tr_cf = tuple(ex for g in fit_groups for ex in g.cf_examples)
+    tr_all = (*tr_orig, *tr_cf)
+    tr_deep = tuple(ex for ex in tr_all if ex.depth in {2, 3})
+    ev_deep = tuple(ex for ex in all_exs if ex.depth in {2, 3})
     three_class = (
         _sc_vec_depth_probe(tr_orig, orig_all, _sc_feat_dest_role),
         _sc_vec_depth_probe(tr_cf, cf_all, _sc_feat_dest_role),
@@ -1486,6 +1520,8 @@ def _sc_depth_probes(
         _sc_cat_depth_probe(tr_cf, cf_all, _sc_feat_joint_dest_q),
         _sc_cat_depth_probe(tr_orig, orig_all, _sc_feat_joint_dest_r),
         _sc_cat_depth_probe(tr_cf, cf_all, _sc_feat_joint_dest_r),
+        _sc_vec_depth_probe(tr_orig, orig_all, _sc_feat_first_pos),
+        _sc_vec_depth_probe(tr_cf, cf_all, _sc_feat_first_pos),
         _sc_cat_depth_probe(tr_cf, cf_all, _sc_feat_in3),
         _sc_cat_depth_probe(tr_all, all_exs, _sc_feat_in3),
         _sc_cat_depth_probe(tr_cf, cf_all, _sc_feat_full_in_hist),
@@ -1497,7 +1533,16 @@ def _sc_depth_probes(
     )
     deep_rep = _sc_cat_depth_probe(tr_deep, ev_deep, _sc_feat_repeated_subj)
     deep_jr = _sc_cat_depth_probe(tr_deep, ev_deep, _sc_feat_joint_dest_r)
-    return three_class, deep_rep, deep_jr
+    surf_o = audit_depth_surface_shortcuts(tr_orig, orig_all)
+    surf_c = audit_depth_surface_shortcuts(tr_cf, cf_all)
+    surf_a = audit_depth_surface_shortcuts(tr_all, all_exs)
+    surf_tuple = (
+        surf_o.surface_feature_depth_acc,
+        surf_c.surface_feature_depth_acc,
+        surf_a.surface_feature_depth_acc,
+        surf_o.passed_surface_gate and surf_c.passed_surface_gate and surf_a.passed_surface_gate,
+    )
+    return three_class, deep_rep, deep_jr, surf_tuple
 
 
 def _sc_cf_graph_distributions_equal(groups: tuple[SCMultiGroup, ...]) -> bool:
@@ -1513,7 +1558,7 @@ def audit_sc_multi_counterfactuals(
     *,
     train_groups: tuple[SCMultiGroup, ...] | None = None,
 ) -> SCMultiAudit:
-    """Audit `SC_multi` against graph-dist, joint surface/graph, repeated-subject, degree, and WL shortcuts."""
+    """Audit `SC_multi` against graph-dist, full-surface, positional, joint, degree, and WL shortcuts."""
     if not groups:
         raise ValueError("groups must be non-empty")
     orig_deep = [ex for g in groups for ex in g.orig_examples if ex.depth in {2, 3}]
@@ -1522,7 +1567,8 @@ def audit_sc_multi_counterfactuals(
     cf_dist_eq = _sc_cf_graph_distributions_equal(groups)
     fit_groups = groups if train_groups is None else train_groups
     train_deep = [ex for g in fit_groups for ex in (*g.orig_examples, *g.cf_examples) if ex.depth in {2, 3}]
-    probes, deep_rep, deep_jr = _sc_depth_probes(fit_groups, groups)
+    probes, deep_rep, deep_jr, surf = _sc_depth_probes(fit_groups, groups)
+    cross_split = fit_groups[0].split != groups[0].split
     unique_in2_n = sum(
         int(sum(int(c == 2) for c in Counter(o for _s, _v, o in _parse_sc_clauses(ex)).values()) == 1)
         for ex in cf_deep
@@ -1532,6 +1578,7 @@ def audit_sc_multi_counterfactuals(
         max_toks <= 128
         and cf_dist_eq
         and max(probes) <= SURFACE_DEPTH_GATE_MAX + 1e-12
+        and (surf[3] or not cross_split)
         and max(deep_rep, deep_jr) <= 0.55 + 1e-12
         and abs(deg[4] - 0.5) <= 1e-6
         and unique_in2_n == 0
@@ -1562,16 +1609,22 @@ def audit_sc_multi_counterfactuals(
         cf_joint_dest_q_depth_probe_acc=probes[7],
         orig_joint_dest_r_depth_probe_acc=probes[8],
         cf_joint_dest_r_depth_probe_acc=probes[9],
+        orig_first_pos_depth_probe_acc=probes[10],
+        cf_first_pos_depth_probe_acc=probes[11],
+        orig_full_surface_depth_probe_acc=surf[0],
+        cf_full_surface_depth_probe_acc=surf[1],
+        combined_full_surface_depth_probe_acc=surf[2],
+        full_surface_gate_passed=surf[3],
         deep_pair_repeated_subj_acc=deep_rep,
         deep_pair_joint_dest_r_acc=deep_jr,
-        cf_in3_depth_probe_acc=probes[10],
-        combined_in3_depth_probe_acc=probes[11],
-        cf_full_in_hist_depth_probe_acc=probes[12],
-        combined_full_in_hist_depth_probe_acc=probes[13],
-        cf_r_endpoint_pairs_depth_probe_acc=probes[14],
-        combined_r_endpoint_pairs_depth_probe_acc=probes[15],
-        cf_q_subject_counts_depth_probe_acc=probes[16],
-        combined_q_subject_counts_depth_probe_acc=probes[17],
+        cf_in3_depth_probe_acc=probes[12],
+        combined_in3_depth_probe_acc=probes[13],
+        cf_full_in_hist_depth_probe_acc=probes[14],
+        combined_full_in_hist_depth_probe_acc=probes[15],
+        cf_r_endpoint_pairs_depth_probe_acc=probes[16],
+        combined_r_endpoint_pairs_depth_probe_acc=probes[17],
+        cf_q_subject_counts_depth_probe_acc=probes[18],
+        combined_q_subject_counts_depth_probe_acc=probes[19],
         cf_deep_q_bridge_acc=deg[4],
         cf_deep_unique_in2_count=unique_in2_n,
         orig_terminal_freq_acc=deg[0],

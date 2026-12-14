@@ -618,3 +618,16 @@ def pairwise_point_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
     q_sq = (q_w * q_w).sum(dim=-1, keepdim=True)
     k_sq = (k_w * k_w).sum(dim=-1).unsqueeze(-2)
     return (q_sq + k_sq - 2.0 * gram).clamp_min(0.0)
+
+
+def geometric_scalar_features(x: Tensor) -> Tensor:
+    """Derive 2*C strictly Sim(N)-invariant features purely from point cloud `x: (B, L, C, N)`."""
+    mu = x.mean(dim=-2, keepdim=True)
+    rel = x - mu
+    norms = safe_sqrt((rel * rel).sum(dim=-1))
+    rms = safe_sqrt((norms * norms).mean(dim=-1, keepdim=True))
+    rel_norms = safe_div(norms, rms)
+    rel_shift = torch.roll(rel, shifts=1, dims=-2)
+    n_shift = torch.roll(norms, shifts=1, dims=-1)
+    adj_cos = safe_div((rel * rel_shift).sum(dim=-1), norms * n_shift).clamp(-1.0, 1.0)
+    return torch.cat([rel_norms, adj_cos], dim=-1)

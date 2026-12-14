@@ -10,6 +10,7 @@ from torch import nn
 
 from aro.geometry import (
     build_equivariant_point_channels,
+    geometric_scalar_features,
     safe_div,
     safe_sqrt,
     vocab_rms_scale,
@@ -54,17 +55,13 @@ class EntityBinderConfig:
     relax_steps: int = 1
 
 
-def geometric_scalar_features(x: Tensor) -> Tensor:
-    """Derive 2*C strictly Sim(N)-invariant features purely from point cloud `x: (B, L, C, N)`."""
-    mu = x.mean(dim=-2, keepdim=True)
-    rel = x - mu
-    norms = safe_sqrt((rel * rel).sum(dim=-1))
-    rms = safe_sqrt((norms * norms).mean(dim=-1, keepdim=True))
-    rel_norms = safe_div(norms, rms)
-    rel_shift = torch.roll(rel, shifts=1, dims=-2)
-    n_shift = torch.roll(norms, shifts=1, dims=-1)
-    adj_cos = safe_div((rel * rel_shift).sum(dim=-1), norms * n_shift).clamp(-1.0, 1.0)
-    return torch.cat([rel_norms, adj_cos], dim=-1)
+__all__ = [
+    "AROEntityBinder",
+    "AROGeometricConstructor",
+    "EntityBinderConfig",
+    "GeometricConstructorConfig",
+    "geometric_scalar_features",
+]
 
 
 @final

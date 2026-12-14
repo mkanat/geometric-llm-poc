@@ -39,6 +39,7 @@ from aro.geometry import (
     work_float_dtype,
     zero_sum_contrast_matrix,
 )
+from aro.inference import StaticInferenceSession
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_relational import geometric_scalar_features
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
@@ -836,6 +837,23 @@ class AROLanguageModel(nn.Module):
         generator: torch.Generator | None = None,
     ) -> Tensor:
         """Autoregressively generate new tokens obeying sec. 10 (No Imaginary Points)."""
+        if not self.training and self.recursive_branch is None:
+            session = StaticInferenceSession(self)
+            if prompt_ids.shape[1] + max_new_tokens <= self.cfg.max_seq_len:
+                return session.generate(
+                    prompt_ids,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_k=top_k,
+                    generator=generator,
+                )
+            return session.generate_rolling(
+                prompt_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                generator=generator,
+            )
         out = prompt_ids.clone()
         use_pure_probs = self.cfg.readout_mode == "alg_gap"
         for _ in range(max_new_tokens):

@@ -40,6 +40,7 @@ from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.deep_reasoning_background import extract_val_documents
 from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
 from aro.geometry import alg_positive, safe_div, work_float_dtype
+from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
 from aro.nn_utils import configure_highest_precision, resolve_device
 from aro.recursive_mediator import RecursiveRunOptions
@@ -173,6 +174,20 @@ def paired_doc_bootstrap_ci(
     }
 
 
+def build_eval_session(
+    model: AROLanguageModel | StandardGPTBaseline,
+    *,
+    compile_backbone: bool,
+) -> StaticInferenceSession | None:
+    """Create a `StaticInferenceSession` for flat `AROLanguageModel`, optionally compiled."""
+    if not isinstance(model, AROLanguageModel) or model.recursive_branch is not None:
+        return None
+    session = StaticInferenceSession(model)
+    if compile_backbone:
+        session.compile_backbone_for_eval()
+    return session
+
+
 def _model_log_probs(model: AROLanguageModel | StandardGPTBaseline, xb: Tensor) -> Tensor:
     if isinstance(model, AROLanguageModel):
         return to_lm_log_probs(model.forward(xb), already_log_probs=model.outputs_log_probs)
@@ -180,11 +195,24 @@ def _model_log_probs(model: AROLanguageModel | StandardGPTBaseline, xb: Tensor) 
     return torch.log_softmax(logits.to(work_float_dtype(logits.dtype)), dim=-1)
 
 
+def _model_tail_log_probs(
+    model: AROLanguageModel | StandardGPTBaseline,
+    xb: Tensor,
+    *,
+    n_tail: int,
+    session: StaticInferenceSession | None,
+) -> Tensor:
+    if session is not None:
+        return session.forward_tail_log_probs(xb, n_tail=n_tail)
+    return _model_log_probs(model, xb)[:, -n_tail:, :]
+
+
 def _eval_rolling_baseline(
     model: AROLanguageModel | StandardGPTBaseline,
     docs: Sequence[Sequence[int]],
     device: torch.device,
     base_and_win: tuple[int, int],
+    session: StaticInferenceSession | None = None,
 ) -> np.ndarray:
     base_len, target_window = base_and_win
     max_seq = len(docs[0])
@@ -200,7 +228,7 @@ def _eval_rolling_baseline(
             dtype=torch.long,
             device=device,
         )
-        lp_r = _model_log_probs(model, xb_r)[:, -1, :]
+        lp_r = _model_tail_log_probs(model, xb_r, n_tail=1, session=session)[:, 0, :]
         roll[i] = float(
             -lp_r.gather(dim=-1, index=yb_r.unsqueeze(-1)).squeeze(-1).mean().item()
         )
@@ -212,6 +240,7 @@ def _eval_intact_and_corrupt(
     docs: Sequence[Sequence[int]],
     device: torch.device,
     base_and_win: tuple[int, int],
+    session: StaticInferenceSession | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     base_len, target_window = base_and_win
     max_seq = len(docs[0])
@@ -250,7 +279,9 @@ def _eval_intact_and_corrupt(
             ),
         )
         for arr, seq_t in seqs:
-            lp = _model_log_probs(model, seq_t[:, :-1])[:, -target_window:, :]
+            lp = _model_tail_log_probs(
+                model, seq_t[:, :-1], n_tail=target_window, session=session
+            )
             tgt = seq_t[:, -target_window:]
             vals = -lp.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).mean(dim=-1)
             arr[b0:b1] = vals.cpu().numpy()
@@ -269,11 +300,14 @@ def evaluate_rolling_long_context(
     """Evaluate genuine rolling-`base_len` vs. intact half/full & corrupted oldest-half context."""
     if not docs:
         raise ValueError("docs must be non-empty")
-    roll = _eval_rolling_baseline(model, docs, device, base_and_win)
+    session = build_eval_session(model, compile_backbone=device.type == "cuda")
+    roll = _eval_rolling_baseline(model, docs, device, base_and_win, session)
     if local_ctrl:
         nll_half, nll_full, cor_full = roll.copy(), roll.copy(), roll.copy()
     else:
-        nll_half, nll_full, cor_full = _eval_intact_and_corrupt(model, docs, device, base_and_win)
+        nll_half, nll_full, cor_full = _eval_intact_and_corrupt(
+            model, docs, device, base_and_win, session
+        )
 
     n_docs = len(docs)
     idx = np.random.default_rng(42).integers(0, n_docs, size=(2000, n_docs))

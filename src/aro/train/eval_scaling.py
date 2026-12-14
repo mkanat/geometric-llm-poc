@@ -37,6 +37,7 @@ from aro.geometry import (
     random_orthogonal,
     work_float_dtype,
 )
+from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
 from aro.nn_utils import module_device
 from aro.train.deep_reasoning_metrics import ExampleScore, aggregate_suite_metrics
@@ -313,9 +314,14 @@ def _score_window_tail_nll(
     seq: Sequence[int],
     target_window: int,
     dev: torch.device,
+    session: StaticInferenceSession | None = None,
 ) -> float:
     full = torch.tensor([seq], dtype=torch.long, device=dev)
-    lps = _forward_log_probs(model, full[:, :-1])[0, -target_window:, :]
+    lps = (
+        session.forward_tail_log_probs(full[:, :-1], n_tail=target_window)[0]
+        if session is not None
+        else _forward_log_probs(model, full[:, :-1])[0, -target_window:, :]
+    )
     tgt = full[0, -target_window:]
     return float(-lps.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).mean().item())
 
@@ -340,9 +346,10 @@ def _score_long_context_len(
     model: AROLanguageModel | StandardGPTBaseline,
     docs: list[list[int]],
     ctx_len: int,
-    base_len: int,
-    target_window: int,
+    base_and_win: tuple[int, int],
+    session: StaticInferenceSession | None = None,
 ) -> tuple[float, float]:
+    base_len, target_window = base_and_win
     dev = module_device(model)
     end = len(docs[0])
     half = ctx_len // 2
@@ -350,7 +357,7 @@ def _score_long_context_len(
     corrupt_sum = 0.0
     for d_idx, doc in enumerate(docs):
         window = doc[end - (ctx_len + 1) : end]
-        intact_sum += _score_window_tail_nll(model, window, target_window, dev)
+        intact_sum += _score_window_tail_nll(model, window, target_window, dev, session)
         if ctx_len > base_len:
             donor = docs[(d_idx + 1) % len(docs)]
             donor_prefix = (
@@ -359,7 +366,7 @@ def _score_long_context_len(
                 else list(reversed(window[:half]))
             )
             corrupt_sum += _score_window_tail_nll(
-                model, donor_prefix + window[half:], target_window, dev
+                model, donor_prefix + window[half:], target_window, dev, session
             )
     n_d = float(len(docs))
     inll = intact_sum / n_d
@@ -369,17 +376,22 @@ def _score_long_context_len(
 def _score_rolling_base_nll(
     model: AROLanguageModel | StandardGPTBaseline,
     doc: Sequence[int],
-    base_len: int,
-    target_window: int,
+    base_and_win: tuple[int, int],
     dev: torch.device,
+    session: StaticInferenceSession | None = None,
 ) -> float:
+    base_len, target_window = base_and_win
     end = len(doc)
     start_t = end - target_window
     xb = torch.tensor(
         [doc[t - base_len : t] for t in range(start_t, end)], dtype=torch.long, device=dev
     )
     yb = torch.tensor([doc[t] for t in range(start_t, end)], dtype=torch.long, device=dev)
-    lps = _forward_log_probs(model, xb)[:, -1, :]
+    lps = (
+        session.forward_tail_log_probs(xb, n_tail=1)[:, 0, :]
+        if session is not None
+        else _forward_log_probs(model, xb)[:, -1, :]
+    )
     return float(-lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).mean().item())
 
 
@@ -395,14 +407,20 @@ def evaluate_doc_long_context(
     docs = _load_eligible_long_docs(long_docs_path, max(lcfg.lengths), lcfg.max_docs)
     _ = model.eval()
     dev = module_device(model)
+    session = (
+        StaticInferenceSession(model)
+        if isinstance(model, AROLanguageModel) and model.recursive_branch is None
+        else None
+    )
     base_len = lcfg.lengths[0]
+    base_and_win = (base_len, lcfg.target_window)
     base_nll = sum(
-        _score_rolling_base_nll(model, d, base_len, lcfg.target_window, dev) for d in docs
+        _score_rolling_base_nll(model, d, base_and_win, dev, session) for d in docs
     ) / float(len(docs))
     scored = [
         (
             ctx_len,
-            *_score_long_context_len(model, docs, ctx_len, base_len, lcfg.target_window),
+            *_score_long_context_len(model, docs, ctx_len, base_and_win, session),
         )
         for ctx_len in lcfg.lengths
     ]

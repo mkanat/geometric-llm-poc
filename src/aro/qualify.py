@@ -375,10 +375,11 @@ def _count_nonfinite_tensor(t: Tensor) -> int:
 def _compare_grads(
     ref_model: nn.Module,
     cand_model: nn.Module,
-) -> tuple[float, float, list[str], int]:
+) -> tuple[float, float, list[str], int, list[str]]:
     max_gdiff = 0.0
     max_rel_l2 = 0.0
     mismatches: list[str] = []
+    missing_both: list[str] = []
     nonfinite = 0
     for (name, p_ref), (_, p_cand) in zip(
         ref_model.named_parameters(), cand_model.named_parameters(), strict=True
@@ -397,7 +398,9 @@ def _compare_grads(
                 max_rel_l2,
                 math.sqrt(float(diff.square().sum().item())) / max(ref_norm, 1e-2),
             )
-    return max_gdiff, max_rel_l2, mismatches, nonfinite
+        elif p_ref.requires_grad or p_cand.requires_grad:
+            missing_both.append(name)
+    return max_gdiff, max_rel_l2, mismatches, nonfinite, missing_both
 
 
 def _clone_state_tensors(state_dict: dict[str, object]) -> dict[int, dict[str, object]]:
@@ -634,8 +637,20 @@ class _ParityAccum:
     step_idx: int = 0
     eval_ids: Tensor | None = None
     mismatches: set[str] = field(default_factory=set)
+    missing_grads: set[str] = field(default_factory=set)
+    opt_step_failures: list[str] = field(default_factory=list)
     worst_param: WorstParamDiff | None = None
     traces: list[StepParityTrace] = field(default_factory=list)
+
+
+def _opt_step_counter(opt: torch.optim.Optimizer) -> int:
+    raw = cast("dict[int, dict[str, object]]", opt.state_dict()["state"])
+    steps = [
+        int(torch.as_tensor(entry["step"]).item())
+        for entry in raw.values()
+        if "step" in entry
+    ]
+    return max(steps) if steps else 0
 
 
 def _collect_parity_failures(
@@ -652,6 +667,9 @@ def _collect_parity_failures(
         failures.append(f"Detected {acc.nonfinite} non-finite values")
     if none_mismatches:
         failures.append(f"Gradient None mismatches: {none_mismatches}")
+    if acc.missing_grads:
+        failures.append(f"Missing trainable gradients: {tuple(sorted(acc.missing_grads))}")
+    failures.extend(acc.opt_step_failures)
     checks = (
         ("loss_diff", acc.loss_diff, thresholds.max_loss_diff),
         ("max_grad_diff", acc.grad_diff, thresholds.max_grad_diff),
@@ -697,8 +715,15 @@ def _step_and_record_post_opt(
         _copy_grads_to_shadow(pair.cand_opt, oracle[2])
         step_optimizer(oracle[1])
         step_optimizer(oracle[3])
+    ref_step_before = _opt_step_counter(pair.ref_opt) if isinstance(pair.ref_opt, torch.optim.AdamW) else -1
+    cand_step_before = _opt_step_counter(pair.cand_opt) if isinstance(pair.cand_opt, torch.optim.AdamW) else -1
     step_optimizer(pair.ref_opt)
     step_optimizer(pair.cand_opt)
+    if (
+        (ref_step_before >= 0 and _opt_step_counter(pair.ref_opt) != ref_step_before + 1)
+        or (cand_step_before >= 0 and _opt_step_counter(pair.cand_opt) != cand_step_before + 1)
+    ):
+        acc.opt_step_failures.append(f"Optimizer step counter did not advance at step {acc.step_idx}")
     pdiff, unexpl, p_nf, worst = _compare_params_and_oracle(
         pair, None if oracle is None else (oracle[0], oracle[2]), (saved_ref, saved_cand)
     )
@@ -723,22 +748,23 @@ def _run_one_parity_step(
     l_cand = pair.cand_step_fb(mbs)
     acc.nonfinite += _count_nonfinite_tensor(l_ref) + _count_nonfinite_tensor(l_cand)
     step_ldiff = abs(float(l_cand.item()) - float(l_ref.item()))
-    gdiff, grel, g_mis, g_nf = _compare_grads(pair.ref_model, pair.cand_model)
-    acc.mismatches.update(g_mis)
-    acc.nonfinite += g_nf
+    g_res = _compare_grads(pair.ref_model, pair.cand_model)
+    acc.mismatches.update(g_res[2])
+    acc.missing_grads.update(g_res[4])
+    acc.nonfinite += g_res[3]
 
     _ = torch.nn.utils.clip_grad_norm_(trainables[0], pair.grad_clip)
     _ = torch.nn.utils.clip_grad_norm_(trainables[1], pair.grad_clip)
     clipped_gdiff = _compare_grads(pair.ref_model, pair.cand_model)[0]
     acc.loss_diff = max(acc.loss_diff, step_ldiff)
-    acc.grad_diff = max(acc.grad_diff, gdiff)
-    acc.grad_rel_l2 = max(acc.grad_rel_l2, grel)
+    acc.grad_diff = max(acc.grad_diff, g_res[0])
+    acc.grad_rel_l2 = max(acc.grad_rel_l2, g_res[1])
     acc.clipped_grad_diff = max(acc.clipped_grad_diff, clipped_gdiff)
 
-    sg_p, sg_m, sg_nf = _run_same_grad_opt_check(pair)
-    acc.same_grad_param_diff = max(acc.same_grad_param_diff, sg_p)
-    acc.same_grad_moment_diff = max(acc.same_grad_moment_diff, sg_m)
-    acc.nonfinite += sg_nf
+    sg_res = _run_same_grad_opt_check(pair)
+    acc.same_grad_param_diff = max(acc.same_grad_param_diff, sg_res[0])
+    acc.same_grad_moment_diff = max(acc.same_grad_moment_diff, sg_res[1])
+    acc.nonfinite += sg_res[2]
 
     post = _step_and_record_post_opt(pair, oracle, acc)
     prob_d, prob_bad = (
@@ -750,7 +776,7 @@ def _run_one_parity_step(
     acc.post_step_prob_diff = max(acc.post_step_prob_diff, prob_d)
     acc.traces.append(
         StepParityTrace(
-            acc.step_idx, step_ldiff, gdiff, clipped_gdiff, grel, sg_p, post[1], post[0], post[2], prob_d
+            acc.step_idx, step_ldiff, g_res[0], clipped_gdiff, g_res[1], sg_res[0], post[1], post[0], post[2], prob_d
         )
     )
     acc.step_idx += 1

@@ -1,18 +1,20 @@
 """Phase 3 Step 3B length-controlled depth reasoning suites, symbolic oracle, and shortcut probes.
 
 Implements the pre-registered Step 3B controls in `src/aro/PHASE3.md`:
-  - Three pairwise non-isomorphic 7-edge graph topologies strictly held out across splits:
-      * `train` (`topo_train_2sink`): 9 nodes, 2 sinks with in-degrees (2, 2), 0 converging mids.
-      * `dev` (`topo_dev_3sink`): 10 nodes, 3 sinks with in-degrees (2, 1, 1), 0 converging mids.
-      * `test` (`topo_test_dag`): 9 nodes, 2 sinks with in-degrees (2, 1), 1 converging mid (in-deg 2).
-  - Unified split-disjoint noun pools (no start/mid/sink vocabulary partition) so no lexical-type
-    shortcut exists, and invariant `occ(dest(queried_clause)) == 2` across all depths 1-3 so
-    destination-word occurrence probes remain strictly at chance (<= 38 1/3%).
+  - Three pairwise non-isomorphic 9-edge graph topologies strictly held out across splits:
+      * `train` (`topo_train_distinct_q`): 12 nodes, 3 chain sinks + 3 distinct Q-leaves.
+      * `dev` (`topo_dev_hub_q`): 10 nodes, 3 chain sinks + 1 shared Q-hub `u0`.
+      * `test` (`topo_test_mid_hub_q`): 9 nodes, 3 chain sinks + 3 Q-edges into internal node `m3b`.
+  - Unified split-disjoint noun pools (no start/mid/sink vocabulary partition) and exact directed
+    grammatical-role balance: for ALL depths 1-3, the queried clause's destination word AND all
+    three candidate sinks `L1, L2, L3` have identical `(total_occ=2, clause_initial_occ=1,
+    clause_final_occ=1)` and identical Q-edge degree, keeping depth and candidate role probes
+    strictly at exact chance (33.33% <= 38 1/3% and 50.0% candidate chance).
   - `P1_eq / P2_eq / P3_eq`: exact 48:49:50 BPE lengths in 1:2:1 proportions, equalized jointly
-    with query length (6 BPE tokens) and clause count (7 genuine exchangeable clauses), zero fillers.
-  - `SC_multi`: byte-identical 7-clause contexts queried at depths 1-3 with equal-length queries,
+    with query length (3 BPE tokens) and clause count (9 genuine exchangeable clauses), zero fillers.
+  - `SC_multi`: byte-identical 9-clause contexts queried at depths 1-3 with equal-length queries,
     counterbalanced entity-to-depth assignments, varied query order, and strictly single-clause
-    rendered counterfactuals (`diff_clauses == 1`) bundled inside one bootstrap world group.
+    rendered counterfactuals (`diff_clauses == 1`) preserving `(2, 1, 1)` on depths 2-3.
   - `P{d}_var`: crossed variable-unrelated-fact panel varying depth `d in {1,2,3}` and unrelated
     off-path clauses `u in {0,2,4}` independently.
   - `atomic_syntax`: direct 1-hop counterfactual atomic suite per syntax family.
@@ -48,7 +50,7 @@ if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
 type DepthSplit = Literal["train", "dev", "test"]
-type DepthTopologyName = Literal["topo_train_2sink", "topo_dev_3sink", "topo_test_dag"]
+type DepthTopologyName = Literal["topo_train_distinct_q", "topo_dev_hub_q", "topo_test_mid_hub_q"]
 type DepthTemplateName = Literal["train_fixed", "train_div1", "train_div2", "unseen_syn0", "unseen_syn1"]
 
 SURFACE_DEPTH_GATE_MAX: float = 1.0 / 3.0 + 0.05  # Exact 38 1/3% balanced 3-class threshold
@@ -56,20 +58,22 @@ EQUALIZED_BPE_LENGTHS: tuple[int, int, int] = (48, 49, 50)
 _LENGTH_PATTERN: tuple[int, int, int, int] = (0, 1, 1, 2)  # Exact 1:2:1 for 48:49:50
 
 SPLIT_TOPOLOGY: dict[DepthSplit, DepthTopologyName] = {
-    "train": "topo_train_2sink",
-    "dev": "topo_dev_3sink",
-    "test": "topo_test_dag",
+    "train": "topo_train_distinct_q",
+    "dev": "topo_dev_hub_q",
+    "test": "topo_test_mid_hub_q",
 }
 
 
 @dataclass(frozen=True, slots=True)
 class DepthTemplateFamily:
-    """Natural-language relation and query family with verified invariant 6/7/6 BPE token lengths."""
+    """Natural-language chain (R) and non-chain (Q) relation family with invariant 5/6/3 BPE lengths."""
 
     name: DepthTemplateName
     is_unseen_syntax: bool
     base_clause_fmt: str
     mod_clause_fmt: str
+    nonchain_base_fmt: str
+    nonchain_mod_fmt: str
     query_fmt: str
 
 
@@ -77,37 +81,47 @@ DEPTH_TEMPLATES: dict[DepthTemplateName, DepthTemplateFamily] = {
     "train_fixed": DepthTemplateFamily(
         name="train_fixed",
         is_unseen_syntax=False,
-        base_clause_fmt="The {x} met the {y}.",
-        mod_clause_fmt="The {x} soon met the {y}.",
-        query_fmt="At last the {x} met the",
+        base_clause_fmt="The {x} met {y}.",
+        mod_clause_fmt="The {x} soon met {y}.",
+        nonchain_base_fmt="The {x} saw {y}.",
+        nonchain_mod_fmt="The {x} soon saw {y}.",
+        query_fmt="Then {x} met",
     ),
     "train_div1": DepthTemplateFamily(
         name="train_div1",
         is_unseen_syntax=False,
-        base_clause_fmt="The {x} kept the {y}.",
-        mod_clause_fmt="The {x} still kept the {y}.",
-        query_fmt="At last the {x} kept the",
+        base_clause_fmt="The {x} kept {y}.",
+        mod_clause_fmt="The {x} still kept {y}.",
+        nonchain_base_fmt="The {x} watched {y}.",
+        nonchain_mod_fmt="The {x} still watched {y}.",
+        query_fmt="Then {x} kept",
     ),
     "train_div2": DepthTemplateFamily(
         name="train_div2",
         is_unseen_syntax=False,
-        base_clause_fmt="The {x} held the {y}.",
-        mod_clause_fmt="The {x} now held the {y}.",
-        query_fmt="At last the {x} held the",
+        base_clause_fmt="The {x} held {y}.",
+        mod_clause_fmt="The {x} now held {y}.",
+        nonchain_base_fmt="The {x} noticed {y}.",
+        nonchain_mod_fmt="The {x} now noticed {y}.",
+        query_fmt="Then {x} held",
     ),
     "unseen_syn0": DepthTemplateFamily(
         name="unseen_syn0",
         is_unseen_syntax=True,
-        base_clause_fmt="The {x} led the {y}.",
-        mod_clause_fmt="The {x} soon led the {y}.",
-        query_fmt="In time the {x} led the",
+        base_clause_fmt="The {x} led {y}.",
+        mod_clause_fmt="The {x} soon led {y}.",
+        nonchain_base_fmt="The {x} liked {y}.",
+        nonchain_mod_fmt="The {x} soon liked {y}.",
+        query_fmt="Now {x} led",
     ),
     "unseen_syn1": DepthTemplateFamily(
         name="unseen_syn1",
         is_unseen_syntax=True,
-        base_clause_fmt="The {x} followed the {y}.",
-        mod_clause_fmt="The {x} just followed the {y}.",
-        query_fmt="In time the {x} followed the",
+        base_clause_fmt="The {x} followed {y}.",
+        mod_clause_fmt="The {x} just followed {y}.",
+        nonchain_base_fmt="The {x} heard {y}.",
+        nonchain_mod_fmt="The {x} just heard {y}.",
+        query_fmt="Now {x} followed",
     ),
 }
 
@@ -117,11 +131,12 @@ UNSEEN_SYNTAX_TEMPLATES: tuple[DepthTemplateName, ...] = ("unseen_syn0", "unseen
 
 @dataclass(frozen=True, slots=True)
 class DepthEdge:
-    """Directed world edge `head -> tail` belonging to logical path `path_id`."""
+    """Directed world edge `head -> tail` (`is_chain=True` for target relation R, False for Q)."""
 
     head: str
     tail: str
     path_id: int
+    is_chain: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +212,7 @@ class DepthInventoryAudit:
 
 @dataclass(frozen=True, slots=True)
 class DepthSurfaceAudit:
-    """Length-histogram and adversarial balanced depth-probe audit for Step 3B panels."""
+    """Length-histogram and adversarial role/degree balanced depth-probe audit for Step 3B panels."""
 
     train_length_hist_by_depth: dict[int, dict[int, int]]
     dev_length_hist_by_depth: dict[int, dict[int, int]]
@@ -208,7 +223,7 @@ class DepthSurfaceAudit:
     length_only_depth_acc: float
     query_only_depth_acc: float
     surface_feature_depth_acc: float
-    dest_occ_adversarial_depth_acc: float
+    dest_role_adversarial_depth_acc: float
     query_only_answer_acc: float
     recency_answer_acc: float
     passed_surface_gate: bool
@@ -279,7 +294,7 @@ def certify_depth_inventory(tokenizer: Tokenizer) -> DepthInventoryAudit:
 
 
 def _seeded_gen(*parts: object) -> torch.Generator:
-    digest = hashlib.sha256("|".join(str(p) for p in ("aro-p3-depth-v2", *parts)).encode()).digest()
+    digest = hashlib.sha256("|".join(str(p) for p in ("aro-p3-depth-v3", *parts)).encode()).digest()
     gen = torch.Generator()
     _ = gen.manual_seed(int.from_bytes(digest[:8], "little") & ((1 << 63) - 1))
     return gen
@@ -302,7 +317,8 @@ def _find_unique_path_or_none(
 ) -> tuple[str, tuple[str, ...]] | None:
     adj: dict[str, list[str]] = {}
     for edge in edges:
-        adj.setdefault(edge.head, []).append(edge.tail)
+        if edge.is_chain:
+            adj.setdefault(edge.head, []).append(edge.tail)
     queue: deque[tuple[str, tuple[str, ...]]] = deque([(start, (start,))])
     found_paths: list[tuple[str, ...]] = []
     while queue:
@@ -323,7 +339,7 @@ def solve_unique_shortest_path(
     start: str,
     terminals: frozenset[str],
 ) -> tuple[str, tuple[str, ...]]:
-    """Symbolically find the unique valid path from `start` to `terminals`, rejecting ties or forks."""
+    """Symbolically find the unique valid chain-relation path from `start` to `terminals`."""
     res = _find_unique_path_or_none(edges, start, terminals)
     if res is None:
         raise ValueError(f"Expected exactly one valid path from {start!r} to terminals")
@@ -336,21 +352,29 @@ def verify_single_edge_counterfactual(
     terminals: frozenset[str],
     original_answer: str,
 ) -> bool:
-    """Return True iff redirecting a single edge on the path yields a unique same-depth flipped answer."""
+    """Return True iff redirecting a single chain edge on the path yields a unique same-depth flip."""
     _, orig_path = solve_unique_shortest_path(edges, start, terminals)
     orig_depth = len(orig_path) - 1
     path_edges = set(itertools.pairwise(orig_path))
     alt_targets = sorted(terminals - {original_answer})
     for idx, edge in enumerate(edges):
-        if (edge.head, edge.tail) not in path_edges:
+        if not edge.is_chain or (edge.head, edge.tail) not in path_edges:
             continue
         for alt in alt_targets:
             mutated = list(edges)
-            mutated[idx] = DepthEdge(head=edge.head, tail=alt, path_id=edge.path_id)
+            mutated[idx] = DepthEdge(head=edge.head, tail=alt, path_id=edge.path_id, is_chain=True)
             res = _find_unique_path_or_none(tuple(mutated), start, terminals)
             if res is not None and res[0] != original_answer and len(res[1]) - 1 == orig_depth:
                 return True
     return False
+
+
+def _format_edge_clause(edge: DepthEdge, tmpl: DepthTemplateFamily, *, modified: bool) -> str:
+    if edge.is_chain:
+        fmt = tmpl.mod_clause_fmt if modified else tmpl.base_clause_fmt
+    else:
+        fmt = tmpl.nonchain_mod_fmt if modified else tmpl.nonchain_base_fmt
+    return fmt.format(x=edge.head, y=edge.tail)
 
 
 def _render_depth_example(spec: _VariantBuildSpec, tokenizer: Tokenizer) -> DepthExample:
@@ -365,9 +389,7 @@ def _render_depth_example(spec: _VariantBuildSpec, tokenizer: Tokenizer) -> Dept
         raise ValueError(f"Missing single-edge counterfactual for {spec.example_id}")
 
     clauses = tuple(
-        tmpl.mod_clause_fmt.format(x=spec.edges[e_idx].head, y=spec.edges[e_idx].tail)
-        if pos in spec.mod_indices
-        else tmpl.base_clause_fmt.format(x=spec.edges[e_idx].head, y=spec.edges[e_idx].tail)
+        _format_edge_clause(spec.edges[e_idx], tmpl, modified=(pos in spec.mod_indices))
         for pos, e_idx in enumerate(spec.order)
     )
     context_text = " ".join(clauses)
@@ -411,93 +433,87 @@ def _render_depth_example(spec: _VariantBuildSpec, tokenizer: Tokenizer) -> Dept
     )
 
 
+def _topology_node_count(topo: DepthTopologyName) -> int:
+    if topo == "topo_train_distinct_q":
+        return 12
+    if topo == "topo_dev_hub_q":
+        return 10
+    return 9
+
+
 def _build_topology_edges(
     topo: DepthTopologyName,
     nodes: Sequence[str],
-) -> tuple[tuple[DepthEdge, ...], tuple[str, str, str], tuple[str, ...]]:
-    """Build 7-edge world for `topo` where `occ(dest(s_d)) == 2` across all depths 1-3."""
-    s1, s2, s3, u0, m2, m3a, m3b, l1, l2 = nodes[:9]
-    if topo == "topo_train_2sink":
-        # 9 nodes, 2 sinks (2, 2), 0 converging mids
-        edges = (
-            DepthEdge(s1, l1, 1),
-            DepthEdge(s2, m2, 2),
-            DepthEdge(m2, l2, 2),
-            DepthEdge(s3, m3a, 3),
-            DepthEdge(m3a, m3b, 3),
-            DepthEdge(m3b, l1, 3),
-            DepthEdge(u0, l2, 0),
-        )
-        return edges, (s1, s2, s3), (l1, l2)
-    if topo == "topo_dev_3sink":
-        # 10 nodes, 3 sinks (2, 1, 1), 0 converging mids
-        l3 = nodes[9]
-        edges = (
-            DepthEdge(s1, l1, 1),
-            DepthEdge(s2, m2, 2),
-            DepthEdge(m2, l2, 2),
-            DepthEdge(s3, m3a, 3),
-            DepthEdge(m3a, m3b, 3),
-            DepthEdge(m3b, l3, 3),
-            DepthEdge(u0, l1, 0),
-        )
-        return edges, (s1, s2, s3), (l1, l2, l3)
-    # topo_test_dag: 9 nodes, 2 sinks (2, 1), 1 converging internal node m3b (in-deg 2)
+) -> tuple[tuple[DepthEdge, ...], tuple[str, str, str], tuple[str, str, str]]:
+    """Build 9-edge world where `dest(s_d)` AND all sinks `L1,L2,L3` share exact `(2, 1, 1)` counts."""
+    s1, s2, s3, m2, m3a, m3b, l1, l2, l3 = nodes[:9]
+    if topo == "topo_train_distinct_q":
+        q_targets = (nodes[9], nodes[10], nodes[11])
+    elif topo == "topo_dev_hub_q":
+        q_targets = (nodes[9], nodes[9], nodes[9])
+    else:
+        q_targets = (m3b, m3b, m3b)
     edges = (
-        DepthEdge(s1, l1, 1),
-        DepthEdge(s2, m2, 2),
-        DepthEdge(m2, l2, 2),
-        DepthEdge(s3, m3a, 3),
-        DepthEdge(m3a, m3b, 3),
-        DepthEdge(m3b, l1, 3),
-        DepthEdge(u0, m3b, 0),
+        DepthEdge(s1, l1, 1, is_chain=True),
+        DepthEdge(s2, m2, 2, is_chain=True),
+        DepthEdge(m2, l2, 2, is_chain=True),
+        DepthEdge(s3, m3a, 3, is_chain=True),
+        DepthEdge(m3a, m3b, 3, is_chain=True),
+        DepthEdge(m3b, l3, 3, is_chain=True),
+        DepthEdge(l1, q_targets[0], 0, is_chain=False),
+        DepthEdge(l2, q_targets[1], 0, is_chain=False),
+        DepthEdge(l3, q_targets[2], 0, is_chain=False),
     )
-    return edges, (s1, s2, s3), (l1, l2)
+    return edges, (s1, s2, s3), (l1, l2, l3)
 
 
 def _degree_preserving_swap(
-    topo: DepthTopologyName,
     edges: tuple[DepthEdge, ...],
     depth: int,
 ) -> tuple[DepthEdge, ...]:
-    """Counterfactual edit preserving `occ(dest(s_d)) == 2` across all depths 1-3."""
-    e0, e1, e2, e3, e4, e5, e6 = edges
+    """Counterfactual edit preserving `(2, 1, 1)` on `dest(s_d)` AND all sinks across all depths."""
+    e0, e1, e2, e3, e4, e5, e6, e7, e8 = edges
     if depth == 1:
-        if topo == "topo_train_2sink":
-            # Swap s1->l1 and u0->l2 so both l1 and l2 keep occ == 2
-            return (DepthEdge(e0.head, e6.tail, 1), e1, e2, e3, e4, e5, DepthEdge(e6.head, e0.tail, 0))
-        # Single-clause edit s1->l2 raises l2 from occ 1 to occ 2 (l1 drops to 1 via e6 or e5)
-        return (DepthEdge(e0.head, e2.tail, 1), e1, e2, e3, e4, e5, e6)
-    if topo == "topo_test_dag":
-        if depth == 2:
-            # Swap terminal edges m2->l2 and m3b->l1: keeps occ(dest(s2)=m2) == 2
-            return (e0, e1, DepthEdge(e2.head, e5.tail, 2), e3, e4, DepthEdge(e5.head, e2.tail, 3), e6)
-        # Single-clause middle-hop edit m3a->m2: keeps occ(dest(s3)=m3a) == 2
-        return (e0, e1, e2, e3, DepthEdge(e4.head, e1.tail, 3), e5, e6)
-    # topo_train_2sink & topo_dev_3sink: middle/first-hop swap s2->m3b, m3a->m2 preserves occ == 2
-    return (e0, DepthEdge(e1.head, e4.tail, 2), e2, e3, DepthEdge(e4.head, e1.tail, 3), e5, e6)
+        # Swap s1->L1 and m2->L2; every sink L1,L2,L3 already carries an outgoing Q-edge.
+        return (
+            DepthEdge(e0.head, e2.tail, 1, is_chain=True),
+            e1,
+            DepthEdge(e2.head, e0.tail, 2, is_chain=True),
+            e3,
+            e4,
+            e5,
+            e6,
+            e7,
+            e8,
+        )
+    # Swap m2->L2 and m3b->L3; flips both d=2 (L2->L3) and d=3 (L3->L2) while preserving every degree.
+    return (
+        e0,
+        e1,
+        DepthEdge(e2.head, e5.tail, 2, is_chain=True),
+        e3,
+        e4,
+        DepthEdge(e5.head, e2.tail, 3, is_chain=True),
+        e6,
+        e7,
+        e8,
+    )
 
 
-def _single_clause_cf_edges(
-    edges: tuple[DepthEdge, ...],
-    depth: int,
-) -> tuple[DepthEdge, ...]:
-    """Strict 1-clause counterfactual edit changing exactly one rendered clause for `SC_multi`."""
-    e0, e1, e2, e3, e4, e5, e6 = edges
+def _single_clause_cf_edges(edges: tuple[DepthEdge, ...], depth: int) -> tuple[DepthEdge, ...]:
+    """Strict 1-clause counterfactual edit for `SC_multi` preserving `(2, 1, 1)` on depths 2-3."""
+    e0, e1, e2, e3, e4, e5, e6, e7, e8 = edges
     if depth == 1:
-        return (DepthEdge(e0.head, e2.tail, 1), e1, e2, e3, e4, e5, e6)
+        return (DepthEdge(e0.head, e5.tail, 1, is_chain=True), e1, e2, e3, e4, e5, e6, e7, e8)
     if depth == 2:
-        return (e0, DepthEdge(e1.head, e4.tail, 2), e2, e3, e4, e5, e6)
-    return (e0, e1, e2, e3, DepthEdge(e4.head, e1.tail, 3), e5, e6)
+        return (e0, e1, DepthEdge(e2.head, e5.tail, 2, is_chain=True), e3, e4, e5, e6, e7, e8)
+    return (e0, e1, e2, e3, e4, DepthEdge(e5.head, e2.tail, 3, is_chain=True), e6, e7, e8)
 
 
-def _foils_for_topo(sinks: tuple[str, ...], depth: int) -> tuple[str, str]:
-    if len(sinks) == 2:
-        l1, l2 = sinks
-        return (l2, l1) if depth in {1, 3} else (l1, l2)
+def _foils_for_depth(sinks: tuple[str, str, str], depth: int, *, sc_multi: bool = False) -> tuple[str, str]:
     l1, l2, l3 = sinks
     if depth == 1:
-        return l2, l1
+        return (l3, l1) if sc_multi else (l2, l1)
     if depth == 2:
         return l3, l2
     return l2, l3
@@ -510,26 +526,26 @@ def _make_eq_specs(
     gen: torch.Generator,
 ) -> tuple[tuple[_VariantBuildSpec, ...], DepthTopologyName, int]:
     topo = SPLIT_TOPOLOGY[cfg.split]
-    nodes_a = _sample_items(_unified_nouns_for_split(cfg.split), 10 if topo == "topo_dev_3sink" else 9, gen)
+    nodes_a = _sample_items(_unified_nouns_for_split(cfg.split), _topology_node_count(topo), gen)
     nodes_b = list(nodes_a)
     nodes_b[0], nodes_b[1], nodes_b[2] = nodes_a[1], nodes_a[2], nodes_a[0]
-    if len(nodes_b) == 9 or cfg.depth == 1:
-        nodes_b[7], nodes_b[8] = nodes_a[8], nodes_a[7]
+    if cfg.depth == 1:
+        nodes_b[6], nodes_b[7] = nodes_a[7], nodes_a[6]
     else:
-        nodes_b[8], nodes_b[9] = nodes_a[9], nodes_a[8]
+        nodes_b[7], nodes_b[8] = nodes_a[8], nodes_a[7]
     edges_a, starts_a, sinks_a = _build_topology_edges(topo, nodes_a)
     edges_b, starts_b, sinks_b = _build_topology_edges(topo, nodes_b)
     n_mods = _LENGTH_PATTERN[group_idx % 4]
-    ord_a, ord_b = _perm_indices(7, gen), _perm_indices(7, gen)
-    mod_a = frozenset(_sample_items(list(range(7)), n_mods, gen))
-    mod_b = frozenset(_sample_items(list(range(7)), n_mods, gen))
+    ord_a, ord_b = _perm_indices(9, gen), _perm_indices(9, gen)
+    mod_a = frozenset(_sample_items(list(range(9)), n_mods, gen))
+    mod_b = frozenset(_sample_items(list(range(9)), n_mods, gen))
     cands = tuple(sorted(sinks_a))
     return (
         (
-            _VariantBuildSpec(f"{gid}_v0", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 7 - cfg.depth, 0, edges_a, ord_a, mod_a, starts_a[cfg.depth - 1], _foils_for_topo(sinks_a, cfg.depth)[0], cands),
-            _VariantBuildSpec(f"{gid}_v1", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 7 - cfg.depth, 1, edges_b, ord_b, mod_b, starts_b[cfg.depth - 1], _foils_for_topo(sinks_b, cfg.depth)[0], cands),
-            _VariantBuildSpec(f"{gid}_v2", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 7 - cfg.depth, 2, _degree_preserving_swap(topo, edges_a, cfg.depth), ord_a, mod_a, starts_a[cfg.depth - 1], _foils_for_topo(sinks_a, cfg.depth)[1], cands),
-            _VariantBuildSpec(f"{gid}_v3", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 7 - cfg.depth, 3, _degree_preserving_swap(topo, edges_b, cfg.depth), ord_b, mod_b, starts_b[cfg.depth - 1], _foils_for_topo(sinks_b, cfg.depth)[1], cands),
+            _VariantBuildSpec(f"{gid}_v0", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 0, edges_a, ord_a, mod_a, starts_a[cfg.depth - 1], _foils_for_depth(sinks_a, cfg.depth)[0], cands),
+            _VariantBuildSpec(f"{gid}_v1", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 1, edges_b, ord_b, mod_b, starts_b[cfg.depth - 1], _foils_for_depth(sinks_b, cfg.depth)[0], cands),
+            _VariantBuildSpec(f"{gid}_v2", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 2, _degree_preserving_swap(edges_a, cfg.depth), ord_a, mod_a, starts_a[cfg.depth - 1], _foils_for_depth(sinks_a, cfg.depth)[1], cands),
+            _VariantBuildSpec(f"{gid}_v3", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 3, _degree_preserving_swap(edges_b, cfg.depth), ord_b, mod_b, starts_b[cfg.depth - 1], _foils_for_depth(sinks_b, cfg.depth)[1], cands),
         ),
         topo,
         EQUALIZED_BPE_LENGTHS[n_mods],
@@ -564,10 +580,10 @@ def _build_one_sc_multi_group(
 ) -> SCMultiGroup:
     topo = SPLIT_TOPOLOGY[split]
     gen = _seeded_gen("sc_multi", split, template_name, seed, idx)
-    nodes = _sample_items(_unified_nouns_for_split(split), 10 if topo == "topo_dev_3sink" else 9, gen)
+    nodes = _sample_items(_unified_nouns_for_split(split), _topology_node_count(topo), gen)
     edges, starts, sinks = _build_topology_edges(topo, nodes)
-    order_t = _perm_indices(7, gen)
-    mods = frozenset(_sample_items(list(range(7)), _LENGTH_PATTERN[idx % 4], gen))
+    order_t = _perm_indices(9, gen)
+    mods = frozenset(_sample_items(list(range(9)), _LENGTH_PATTERN[idx % 4], gen))
     q_perm = _sample_items((1, 2, 3), 3, gen)
     q_order = (q_perm[0], q_perm[1], q_perm[2])
     gid = f"SC_multi_{split}_{template_name}_g{idx:04d}"
@@ -576,8 +592,8 @@ def _build_one_sc_multi_group(
     orig_exs = tuple(
         _render_depth_example(
             _VariantBuildSpec(
-                f"{gid}_orig_d{d}", gid, "SC_multi", split, topo, template_name, d, 7 - d, pos,
-                edges, order_t, mods, starts[d - 1], _foils_for_topo(sinks, d)[0], cands,
+                f"{gid}_orig_d{d}", gid, "SC_multi", split, topo, template_name, d, 9 - d, pos,
+                edges, order_t, mods, starts[d - 1], _foils_for_depth(sinks, d, sc_multi=True)[0], cands,
             ),
             tokenizer,
         )
@@ -586,8 +602,9 @@ def _build_one_sc_multi_group(
     cf_exs = tuple(
         _render_depth_example(
             _VariantBuildSpec(
-                f"{gid}_cf_d{d}", gid, "SC_multi", split, topo, template_name, d, 7 - d, pos + 3,
-                _single_clause_cf_edges(edges, d), order_t, mods, starts[d - 1], _foils_for_topo(sinks, d)[1], cands,
+                f"{gid}_cf_d{d}", gid, "SC_multi", split, topo, template_name, d, 9 - d, pos + 3,
+                _single_clause_cf_edges(edges, d), order_t, mods, starts[d - 1],
+                _foils_for_depth(sinks, d, sc_multi=True)[1], cands,
             ),
             tokenizer,
         )
@@ -715,19 +732,27 @@ def _fit_eval_ridge_probe(
     return sum(recalls) / float(len(recalls))
 
 
-def _queried_clause_dest_occurrence(ex: DepthExample) -> tuple[float, float]:
-    """Compute adversarial occurrence counts of queried entity and its clause's destination word."""
-    words = [w.rstrip(".") for cl in ex.clauses for w in cl.split()]
-    counts = Counter(words)
-    head_occ = float(counts[ex.queried_entity])
+def _queried_clause_role_counts(ex: DepthExample) -> tuple[float, float, float, float]:
+    """Return `(head_total, dest_total, dest_clause_initial, dest_clause_final)` counts."""
+    init_words = [cl.split()[1] for cl in ex.clauses]
+    final_words = [cl.rstrip(".").split()[-1] for cl in ex.clauses]
+    total_counts = Counter([*init_words, *final_words])
+    init_counts = Counter(init_words)
+    final_counts = Counter(final_words)
     dest_word = ""
     prefix = f"The {ex.queried_entity} "
     for cl in ex.clauses:
         if cl.startswith(prefix):
             dest_word = cl.rstrip(".").split()[-1]
             break
-    dest_occ = float(counts[dest_word]) if dest_word else 0.0
-    return head_occ, dest_occ
+    if not dest_word:
+        return float(total_counts[ex.queried_entity]), 0.0, 0.0, 0.0
+    return (
+        float(total_counts[ex.queried_entity]),
+        float(total_counts[dest_word]),
+        float(init_counts[dest_word]),
+        float(final_counts[dest_word]),
+    )
 
 
 def _build_depth_probe_features(
@@ -738,8 +763,8 @@ def _build_depth_probe_features(
     n = len(examples)
     x_len = torch.zeros((n, 7), dtype=torch.float64)
     x_qry = torch.zeros((n, v), dtype=torch.float64)
-    x_surf = torch.zeros((n, 7 + 2 * v + 6), dtype=torch.float64)
-    x_adv = torch.zeros((n, 9), dtype=torch.float64)
+    x_surf = torch.zeros((n, 7 + 2 * v + 8), dtype=torch.float64)
+    x_adv = torch.zeros((n, 11), dtype=torch.float64)
     for row, ex in enumerate(examples):
         x_len[(row, 0)] = float(ex.total_tokens)
         x_len[(row, 1)] = float(ex.context_tokens)
@@ -756,19 +781,23 @@ def _build_depth_probe_features(
         x_surf[row, 7 : 7 + v] = x_qry[row]
         for tid in ctx_toks:
             x_surf[(row, 7 + v + vocab_index[tid])] += 1.0
-        q_ent_tok = qry_toks[3] if len(qry_toks) >= 4 else -1
+        q_ent_tok = qry_toks[1] if len(qry_toks) >= 2 else -1
         first_pos = ctx_toks.index(q_ent_tok) if q_ent_tok in ctx_toks else -1
-        h_occ, d_occ = _queried_clause_dest_occurrence(ex)
+        h_tot, d_tot, d_init, d_fin = _queried_clause_role_counts(ex)
         base = 7 + 2 * v
         x_surf[(row, base)] = float(first_pos)
         x_surf[(row, base + 1)] = float(ex.context_tokens - first_pos) if first_pos >= 0 else -1.0
         x_surf[(row, base + 2)] = float(ex.context_text.count("."))
-        x_surf[(row, base + 3)] = float(sum(1 for cl in ex.clauses if len(cl.split()) == 6))
-        x_surf[(row, base + 4)] = h_occ
-        x_surf[(row, base + 5)] = d_occ
+        x_surf[(row, base + 3)] = float(sum(1 for cl in ex.clauses if len(cl.split()) == 5))
+        x_surf[(row, base + 4)] = h_tot
+        x_surf[(row, base + 5)] = d_tot
+        x_surf[(row, base + 6)] = d_init
+        x_surf[(row, base + 7)] = d_fin
         x_adv[row, :7] = x_len[row]
-        x_adv[(row, 7)] = h_occ
-        x_adv[(row, 8)] = d_occ
+        x_adv[(row, 7)] = h_tot
+        x_adv[(row, 8)] = d_tot
+        x_adv[(row, 9)] = d_init
+        x_adv[(row, 10)] = d_fin
     return x_len, x_qry, x_surf, x_adv
 
 
@@ -821,7 +850,7 @@ def audit_depth_surface_shortcuts(
     train_examples: tuple[DepthExample, ...],
     dev_examples: tuple[DepthExample, ...],
 ) -> DepthSurfaceAudit:
-    """Certify exact length equalization and `<= 38 1/3%` adversarial depth probes on balanced DEV."""
+    """Certify exact length equalization and `<= 38 1/3%` adversarial role/degree probes on DEV."""
     if not train_examples or not dev_examples:
         raise ValueError("train_examples and dev_examples must be non-empty")
     tr_hist = _length_hist_by_depth(train_examples)
@@ -850,7 +879,7 @@ def audit_depth_surface_shortcuts(
         length_only_depth_acc=len_acc,
         query_only_depth_acc=qry_acc,
         surface_feature_depth_acc=surf_acc,
-        dest_occ_adversarial_depth_acc=adv_acc,
+        dest_role_adversarial_depth_acc=adv_acc,
         query_only_answer_acc=q_ans_acc,
         recency_answer_acc=rec_ans_acc,
         passed_surface_gate=passed,

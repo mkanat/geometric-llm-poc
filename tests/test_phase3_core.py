@@ -505,3 +505,36 @@ def test_verify_training_parity_rejects_unnormalized_probs(monkeypatch: pytest.M
     a_rep_nan = verify_training_parity(a_pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
     assert not a_rep_nan.passed
     assert a_rep_nan.nonfinite_count >= 1
+
+
+def test_verify_training_parity_rejects_noop_missing_grads() -> None:
+    """Verify no-op backward calls fail on both missing trainable grads and non-advancing step counters."""
+    configure_highest_precision()
+    seed_all(8)
+    cfg = GPTConfig(vocab_size=16, max_seq_len=8, d_model=8, n_heads=2, n_layers=1)
+    ref, cand = StandardGPTBaseline(cfg), StandardGPTBaseline(cfg)
+    _ = cand.load_state_dict(ref.state_dict())
+    # Freeze one parameter so both requires_grad=False (allowed None) and requires_grad=True (missing) run
+    first_ref = next(ref.parameters())
+    first_cand = next(cand.parameters())
+    first_ref.requires_grad = False
+    first_cand.requires_grad = False
+    ref_opt = build_adamw([p for p in ref.parameters() if p.requires_grad], lr=1e-3, weight_decay=0.0, use_fused=False)
+    cand_opt = build_adamw([p for p in cand.parameters() if p.requires_grad], lr=1e-3, weight_decay=0.0, use_fused=False)
+
+    def _noop_fb(_mbs: object) -> torch.Tensor:
+        return torch.tensor(1.0)
+
+    mbs = [[(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(2)]
+    pair = ParityExecutionPair(
+        ref_model=ref,
+        cand_model=cand,
+        ref_opt=ref_opt,
+        cand_opt=cand_opt,
+        ref_step_fb=_noop_fb,
+        cand_step_fb=_noop_fb,
+    )
+    rep = verify_training_parity(pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
+    assert not rep.passed
+    assert any("Missing trainable gradients" in f for f in rep.failures)
+    assert any("Optimizer step counter" in f for f in rep.failures)

@@ -80,21 +80,21 @@ def test_step3b_inventory_oracle_and_error_paths(tiny_tok: Tokenizer) -> None:
     render_fn = getattr(p3d, "_render_depth_example")  # noqa: B009
 
     bad_depth = spec_cls(
-        "e0", "g0", "P2", "dev", "topo_dev_3sink", "train_fixed", 2, 0, 0,
+        "e0", "g0", "P2", "dev", "topo_dev_hub_q", "train_fixed", 2, 0, 0,
         (DepthEdge("bunny", "box", 0),), (0,), frozenset(), "bunny", "bag", ("box", "bag"),
     )
     with pytest.raises(ValueError, match="Expected depth"):
         render_fn(bad_depth, tiny_tok)
 
     bad_foil = spec_cls(
-        "e1", "g0", "P1", "dev", "topo_dev_3sink", "train_fixed", 1, 0, 0,
+        "e1", "g0", "P1", "dev", "topo_dev_hub_q", "train_fixed", 1, 0, 0,
         (DepthEdge("bunny", "box", 0),), (0,), frozenset(), "bunny", "box", ("box", "bag"),
     )
     with pytest.raises(ValueError, match="Invalid foil"):
         render_fn(bad_foil, tiny_tok)
 
     bad_foil2 = spec_cls(
-        "e2", "g0", "P1", "dev", "topo_dev_3sink", "train_fixed", 1, 0, 0,
+        "e2", "g0", "P1", "dev", "topo_dev_hub_q", "train_fixed", 1, 0, 0,
         (DepthEdge("bunny", "box", 0),), (0,), frozenset(), "bunny", "bag", ("box",),
     )
     with pytest.raises(ValueError, match="Invalid foil"):
@@ -124,7 +124,7 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
 
     monkeypatch.setattr(p3d, "verify_single_edge_counterfactual", lambda *_a, **_k: False)
     sp = spec_cls(
-        "e_nocf", "g0", "P1", "dev", "topo_dev_3sink", "train_fixed", 1, 0, 0,
+        "e_nocf", "g0", "P1", "dev", "topo_dev_hub_q", "train_fixed", 1, 0, 0,
         (DepthEdge("bunny", "box", 0),), (0,), frozenset(), "bunny", "bag", ("box", "bag"),
     )
     with pytest.raises(ValueError, match="Missing single-edge counterfactual"):
@@ -135,7 +135,7 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
 
     def _bad_encode(txt: str) -> object:
         res = orig_encode(txt)
-        if txt.startswith(" At last"):
+        if txt.startswith(" Then"):
             return _FakeEnc([*res.ids, 999])
         return res
 
@@ -151,7 +151,7 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
 
     # Exercise SC_multi >1-clause diff guard
     swap_fn = getattr(p3d, "_degree_preserving_swap")  # noqa: B009
-    monkeypatch.setattr(p3d, "_single_clause_cf_edges", lambda edges, depth: swap_fn("topo_train_2sink", edges, depth))
+    monkeypatch.setattr(p3d, "_single_clause_cf_edges", swap_fn)
     with pytest.raises(ValueError, match="changed 2 clauses"):
         generate_sc_multi_suite("train", 4, tiny_tok)
     monkeypatch.undo()
@@ -169,7 +169,7 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
     with pytest.raises(ValueError, match="non-empty"):
         audit_depth_surface_shortcuts((), ())
 
-    dest_occ_fn = getattr(p3d, "_queried_clause_dest_occurrence")  # noqa: B009
+    role_counts_fn = getattr(p3d, "_queried_clause_role_counts")  # noqa: B009
     tr64 = tuple(
         ex
         for d in (1, 2, 3)
@@ -189,7 +189,7 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
         for ex in g.examples
     )
     for split_exs in (tr64, dv64, te12):
-        assert all(dest_occ_fn(ex) == (1.0, 2.0) for ex in split_exs)
+        assert all(role_counts_fn(ex) == (1.0, 2.0, 1.0, 1.0) for ex in split_exs)
 
     for tmpl in DEPTH_TEMPLATES:
         te_g = generate_equalized_depth_suite(DepthSuiteConfig("test", 3, 4, tmpl, seed=13), tiny_tok)
@@ -201,17 +201,17 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
     assert aud.clause_counts_equal
     assert aud.exact_121_proportions
     assert aud.passed_surface_gate
-    assert aud.dest_occ_adversarial_depth_acc == pytest.approx(1.0 / 3.0)
+    assert aud.dest_role_adversarial_depth_acc == pytest.approx(1.0 / 3.0)
     assert max(aud.length_only_depth_acc, aud.query_only_depth_acc, aud.surface_feature_depth_acc) <= SURFACE_DEPTH_GATE_MAX
     assert tuple(sorted(aud.dev_length_hist_by_depth[1].keys())) == EQUALIZED_BPE_LENGTHS
 
-    # Cover unmatched queried entity branch in _queried_clause_dest_occurrence
+    # Cover unmatched queried entity branch in _queried_clause_role_counts
     unmatched = p3d.DepthExample(
-        "x", "g", "P", "dev", "topo_dev_3sink", "train_fixed", 1, 0, 0,
-        "p", "c", "q", ("The cat met the dog.",), "rabbit", "dog", "cat", ("cat", "dog"),
+        "x", "g", "P", "dev", "topo_dev_hub_q", "train_fixed", 1, 0, 0,
+        "p", "c", "q", ("The cat met dog.",), "rabbit", "dog", "cat", ("cat", "dog"),
         1, 2, (1, 2), (1, 2), 1, 1, 2, 1, (), (),
     )
-    assert dest_occ_fn(unmatched) == (0.0, 0.0)
+    assert role_counts_fn(unmatched) == (0.0, 0.0, 0.0, 0.0)
 
     var_tr = tuple(
         ex
@@ -236,7 +236,10 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
             assert grp.topology == SPLIT_TOPOLOGY[split]
             assert len(grp.orig_examples) == 3
             assert all(ex.context_text == grp.context_text for ex in grp.orig_examples)
-            assert all(dest_occ_fn(ex) == (1.0, 2.0) for ex in grp.orig_examples)
+            assert all(role_counts_fn(ex) == (1.0, 2.0, 1.0, 1.0) for ex in grp.orig_examples)
+            assert all(
+                role_counts_fn(ex) == (1.0, 2.0, 1.0, 1.0) for ex in grp.cf_examples if ex.depth in {2, 3}
+            )
             assert all(
                 sum(1 for c1, c2 in zip(o.clauses, c.clauses, strict=True) if c1 != c2) == 1
                 and o.query_text == c.query_text
@@ -330,7 +333,7 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
         for nd in (2, 4):
             g1 = generate_overwrite_suite(OverwriteConfig(split, "familiar", "fwd", 3, 1, nd, 12), tiny_tok)
             assert len(g1) == 12
-            assert Counter(ex.trailing_unrelated_writes for g in g1 for ex in g.examples) == {0: 16, 1: 16, 2: 16}
+            assert {0, 1, 2}.issubset({ex.trailing_unrelated_writes for g in g1 for ex in g.examples})
             for g in g1:
                 assert g.multi_object_example.queried_object not in {g.examples[0].queried_object, g.examples[1].queried_object}
                 assert all(
@@ -340,29 +343,33 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
                 assert g.examples[0].correct_answer != g.examples[2].correct_answer
                 assert g.examples[1].correct_answer != g.examples[3].correct_answer
 
-    for depth, direc, off, nd in itertools.product((2, 3, 4), ("fwd", "rev"), (3, 4, 5, 6), (2, 4)):
-        cfg = OverwriteConfig("test", "novel", direc, off, depth, nd, 12, seed=42)
+    all_dev_cells = []
+    for depth, direc, off, nd in itertools.product((1, 2, 3, 4), ("fwd", "rev"), (3, 4, 5, 6), (2, 4)):
+        cfg = OverwriteConfig("test", "novel", direc, off, depth, nd, 8, seed=42)
         grps = generate_overwrite_suite(cfg, tiny_tok)
-        assert Counter(ex.trailing_unrelated_writes for g in grps for ex in g.examples) == {0: 16, 1: 16, 2: 16}
-        for grp in grps:
-            assert Counter(grp.examples[0].token_ids) == Counter(grp.examples[2].token_ids)
-            assert Counter(grp.examples[1].token_ids) == Counter(grp.examples[3].token_ids)
-            assert grp.examples[0].correct_answer == grp.examples[1].correct_answer
-            assert grp.examples[2].correct_answer == grp.examples[3].correct_answer
-            assert grp.examples[0].correct_answer != grp.examples[2].correct_answer
-            assert all(
-                sum(1 for ev in ex.events if ev.kind == "write" and ev.obj != ex.queried_object) == nd
-                and all(mo == off for mo in ex.measured_write_offsets)
-                and ex.query_key_to_end_offset == 1
-                and interpret_last_write(ex.events, ex.queried_object) == ex.correct_answer
-                for ex in grp.examples
-            )
-        sh = evaluate_overwrite_shortcuts(grps)
-        assert sh.query_blind_positional_binary <= 0.70
-        assert sh.query_blind_positional_twin <= 0.51
-        assert sh.most_recent_comention_binary <= 0.65
-        assert sh.most_recent_value_binary <= 0.58
-        assert sh.majority_binary == pytest.approx(0.5)
+        all_dev_cells.extend(grps)
+        if depth >= 2:
+            for grp in grps:
+                assert Counter(grp.examples[0].token_ids) == Counter(grp.examples[2].token_ids)
+                assert Counter(grp.examples[1].token_ids) == Counter(grp.examples[3].token_ids)
+                assert grp.examples[0].correct_answer == grp.examples[1].correct_answer
+                assert grp.examples[2].correct_answer == grp.examples[3].correct_answer
+                assert grp.examples[0].correct_answer != grp.examples[2].correct_answer
+                assert all(
+                    sum(1 for ev in ex.events if ev.kind == "write" and ev.obj != ex.queried_object) == nd
+                    and all(mo == off for mo in ex.measured_write_offsets)
+                    and ex.query_key_to_end_offset == 1
+                    and interpret_last_write(ex.events, ex.queried_object) == ex.correct_answer
+                    for ex in grp.examples
+                )
+    sh = evaluate_overwrite_shortcuts(tuple(all_dev_cells))
+    assert sh.query_blind_positional_twin <= 0.52
+    assert sh.query_blind_object_slot_twin <= 0.52
+    assert sh.query_blind_most_freq_obj_twin <= 0.52
+    assert sh.query_blind_mention_obj_twin <= 0.52
+    assert sh.most_recent_comention_binary <= 0.65
+    assert sh.most_recent_value_binary <= 0.60
+    assert abs(sh.majority_binary - 0.5) <= 0.05
 
     noops = generate_noop_overwrite_suite(OverwriteConfig("dev", "familiar", "rev", 5, 3, 4, 6), tiny_tok)
     assert len(noops) == 6

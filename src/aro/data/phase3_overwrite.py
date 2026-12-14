@@ -5,19 +5,16 @@ Implements the pre-registered Step 4 protocol in `src/aro/PHASE3.md`:
     for `possession`, and explicit block certification for `color` (fewer than 8 strictly unseen
     single-token colors exist outside `STEP23_SEEN_COLORS` for 4-candidate DEV+TEST panels).
   - Crossed factorial design over surface direction (`fwd`, `rev`), exact measured BPE argument
-    offset `{3, 4, 5, 6}`, write depth `{1, 2, 3, 4}`, unrelated-object distractor count `{2, 4}`,
+    offset `{3, 4, 5, 6}`, write depth `{1, 2, 3, 4}`, exact unrelated-object write count `{2, 4}`,
     lexical split (`train`, `dev`, `test`), and syntax split (`familiar`, `novel`) with
     counterbalanced carriers of identical clause length `offset + 3`.
-  - Four balanced variants per world group:
-      * Depths 2-4: order-reversed identical-multiset answer-flipping twins `(v0, v2)` and
-        `(v1, v3)` crossed with distractor-order answer-preserving twins `(v0, v1)` and `(v2, v3)`,
-        covering 3-4 distinct values, `A->B->A` returns, repeated values, post-final non-updating
-        mentions, distractor-only endings, and multi-object queries on the same world.
-      * Depth 1: object-swapped assignments across two objects with lag-matched trailing writes.
-      * Pure no-op repeated writes (`A -> A`) separated into `generate_noop_overwrite_suite`.
+  - Uniformly varied trailing-write lag `t_trail in {0, 1, 2}` strictly independent of ending type
+    (`non_updating_mention`, `mention_then_distractor`, `distractor_ending`) and matched across
+    depths 1-4 (including depth-1 object-swap controls with exact 2 or 4 unrelated writes), plus
+    multi-write distractor objects so neither query-blind positional rules nor object-count
+    shortcuts can identify the queried object without reading the question.
   - Independent symbolic last-write interpreter + exact BPE offset/boundary verification + all 5
-    pre-registered shortcut baselines (`first`, `first_negation`, `majority`, `most_recent_value`,
-    `most_recent_comention`).
+    pre-registered shortcut baselines plus an adversarial query-blind positional oracle.
 """
 
 from __future__ import annotations
@@ -57,6 +54,7 @@ SCENE_OPENER: str = "Here is the list."
 SUPPORTED_OFFSETS: tuple[int, ...] = (3, 4, 5, 6)
 SUPPORTED_WRITE_DEPTHS: tuple[int, ...] = (1, 2, 3, 4)
 SUPPORTED_DISTRACTORS: tuple[int, ...] = (2, 4)
+TRAILING_LAG_SUPPORT: tuple[int, int, int] = (0, 1, 2)
 STRICTLY_UNSEEN_BASIC_COLORS: tuple[str, ...] = ("cream", "gray", "gold", "peach", "lime", "olive")
 
 _ENDING_CYCLE: tuple[EndingKind, ...] = (
@@ -142,6 +140,7 @@ class OverwriteExample:
     offset: int
     write_depth: int
     num_distractors: int
+    trailing_unrelated_writes: int
     variant_index: int
     pattern_tag: str
     ending_kind: EndingKind
@@ -174,6 +173,7 @@ class OverwriteWorldGroup:
     offset: int
     write_depth: int
     num_distractors: int
+    trailing_unrelated_writes: int
     pattern_tag: str
     examples: tuple[OverwriteExample, ...]
     multi_object_example: OverwriteExample
@@ -195,7 +195,7 @@ class OverwriteConfig:
 
 @dataclass(frozen=True, slots=True)
 class OverwriteShortcutReport:
-    """Binary and order-flip twin accuracies of all 5 pre-registered Step 4 shortcut baselines."""
+    """Binary and order-flip twin accuracies of all 5 shortcuts + query-blind positional oracle."""
 
     num_examples: int
     num_twin_pairs: int
@@ -204,11 +204,13 @@ class OverwriteShortcutReport:
     majority_binary: float
     most_recent_value_binary: float
     most_recent_comention_binary: float
+    query_blind_positional_binary: float
     first_twin: float
     first_negation_twin: float
     majority_twin: float
     most_recent_value_twin: float
     most_recent_comention_twin: float
+    query_blind_positional_twin: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +234,7 @@ class _InterleavePlan:
     q_carriers: tuple[int, ...]
     q_obj: str
     dist_pairs: tuple[tuple[str, str, int], ...]
+    trailing_count: int
     ending_kind: EndingKind
     mention_person: str
 
@@ -305,7 +308,7 @@ def interpret_last_write(events: tuple[OverwriteEvent, ...], queried_object: str
 
 
 def _seeded_gen(*parts: object) -> torch.Generator:
-    digest = hashlib.sha256("|".join(str(p) for p in ("aro-p3-overwrite-v1", *parts)).encode()).digest()
+    digest = hashlib.sha256("|".join(str(p) for p in ("aro-p3-overwrite-v2", *parts)).encode()).digest()
     gen = torch.Generator()
     _ = gen.manual_seed(int.from_bytes(digest[:8], "little") & ((1 << 63) - 1))
     return gen
@@ -359,11 +362,13 @@ def _measure_event_offsets(
     full_ids: tuple[int, ...],
     spec: _RenderSpec,
     tokenizer: Tokenizer,
-) -> tuple[tuple[int, ...], int]:
+) -> tuple[tuple[int, ...], int, int]:
     opener_len = len(tokenizer.encode(SCENE_OPENER).ids)
     prefix_text = SCENE_OPENER
     measured: list[int] = []
     last_q_write_end = -1
+    last_q_write_idx = -1
+    write_count = 0
     for ev in ordered_events:
         start_tok = len(tokenizer.encode(prefix_text).ids)
         prefix_text = f"{prefix_text} {ev.text}"
@@ -380,7 +385,10 @@ def _measure_event_offsets(
             measured.append(dist)
             if ev.obj == spec.queried_object:
                 last_q_write_end = end_tok
-    return tuple(measured), last_q_write_end
+                last_q_write_idx = write_count
+            write_count += 1
+    trailing_unrelated = (write_count - 1) - last_q_write_idx
+    return tuple(measured), last_q_write_end, trailing_unrelated
 
 
 def _render_overwrite_example(spec: _RenderSpec, tokenizer: Tokenizer) -> OverwriteExample:
@@ -394,7 +402,7 @@ def _render_overwrite_example(spec: _RenderSpec, tokenizer: Tokenizer) -> Overwr
     prompt = f"{context_text} {query_text}"
     cand_ids = verify_candidate_tokenization(tokenizer, prompt, spec.candidates)
     full_ids = tuple(int(t) for t in tokenizer.encode(prompt).ids)
-    measured_offsets, last_q_write_end = _measure_event_offsets(ordered_events, full_ids, spec, tokenizer)
+    measured_offsets, last_q_write_end, trailing_u = _measure_event_offsets(ordered_events, full_ids, spec, tokenizer)
 
     q_ids = full_ids[len(tokenizer.encode(context_text).ids) :]
     q_key_offset = (len(q_ids) - 1) - q_ids.index(single_space_token_id(tokenizer, spec.queried_object))
@@ -410,6 +418,7 @@ def _render_overwrite_example(spec: _RenderSpec, tokenizer: Tokenizer) -> Overwr
         offset=spec.cfg.offset,
         write_depth=spec.cfg.write_depth,
         num_distractors=spec.cfg.num_distractors,
+        trailing_unrelated_writes=trailing_u,
         variant_index=spec.variant_index,
         pattern_tag=spec.pattern_tag,
         ending_kind=spec.ending_kind,
@@ -433,36 +442,43 @@ def _render_overwrite_example(spec: _RenderSpec, tokenizer: Tokenizer) -> Overwr
 
 
 def _interleave_events(plan: _InterleavePlan, cfg: OverwriteConfig) -> tuple[OverwriteEvent, ...]:
+    """Interleave `q_writers` with `dist_pairs`, placing exactly `trailing_count` writes after final q-write."""
     events: list[OverwriteEvent] = []
     step = 0
-    lead_obj, lead_p, lead_car = plan.dist_pairs[0]
-    events.append(_make_write_event(step, lead_obj, lead_p, cfg, lead_car))
-    step += 1
-    trailing = plan.dist_pairs[-1]
-    middle = plan.dist_pairs[1:-1]
+    t_cnt = plan.trailing_count
+    pre_dist = plan.dist_pairs[: len(plan.dist_pairs) - t_cnt]
+    post_dist = plan.dist_pairs[len(plan.dist_pairs) - t_cnt :]
+
+    # Place one leading distractor BEFORE O_q's first write whenever `pre_dist` is non-empty
+    if pre_dist:
+        lead = pre_dist[0]
+        events.append(_make_write_event(step, lead[0], lead[1], cfg, lead[2]))
+        step += 1
+        middle = pre_dist[1:]
+    else:
+        middle = ()
+
     n_q = len(plan.q_writers)
     d_idx = 0
     for q_idx, writer in enumerate(plan.q_writers):
         events.append(_make_write_event(step, plan.q_obj, writer, cfg, plan.q_carriers[q_idx]))
         step += 1
-        target_d = ((q_idx + 1) * len(middle)) // n_q
-        while d_idx < target_d:
-            d_obj, d_p, d_car = middle[d_idx]
-            events.append(_make_write_event(step, d_obj, d_p, cfg, d_car))
-            step += 1
-            d_idx += 1
+        if q_idx < n_q - 1:
+            target_d = ((q_idx + 1) * len(middle)) // max(1, n_q - 1)
+            while d_idx < target_d:
+                d_obj, d_p, d_car = middle[d_idx]
+                events.append(_make_write_event(step, d_obj, d_p, cfg, d_car))
+                step += 1
+                d_idx += 1
+
+    if plan.ending_kind == "mention_then_distractor":
+        events.append(_make_mention_event(step, plan.q_obj, plan.mention_person, cfg.direction))
+        step += 1
+    for d_obj, d_p, d_car in post_dist:
+        events.append(_make_write_event(step, d_obj, d_p, cfg, d_car))
+        step += 1
     if plan.ending_kind == "non_updating_mention":
-        events.extend((
-            _make_write_event(step, trailing[0], trailing[1], cfg, trailing[2]),
-            _make_mention_event(step + 1, plan.q_obj, plan.mention_person, cfg.direction),
-        ))
-    elif plan.ending_kind == "mention_then_distractor":
-        events.extend((
-            _make_mention_event(step, plan.q_obj, plan.mention_person, cfg.direction),
-            _make_write_event(step + 1, trailing[0], trailing[1], cfg, trailing[2]),
-        ))
-    else:
-        events.append(_make_write_event(step, trailing[0], trailing[1], cfg, trailing[2]))
+        events.append(_make_mention_event(step, plan.q_obj, plan.mention_person, cfg.direction))
     return tuple(events)
 
 
@@ -502,31 +518,29 @@ def _build_depth1_events(
     cands: tuple[str, str, str, str],
     objs: tuple[str, ...],
     ending: EndingKind,
-) -> tuple[tuple[OverwriteEvent, ...], tuple[OverwriteEvent, ...]]:
+) -> tuple[tuple[OverwriteEvent, ...], tuple[OverwriteEvent, ...], int]:
+    """Build exact-(1 + u) write worlds with matched trailing lag `t_trail in {0, 1, 2}`."""
+    n_writes = 1 + cfg.num_distractors
+    t_a = TRAILING_LAG_SUPPORT[group_idx % 3]
+    t_b = TRAILING_LAG_SUPPORT[(group_idx + 1) % 3]
+    pos_a = n_writes - 1 - t_a
+    pos_b = n_writes - 1 - t_b
+    other_slots = [idx for idx in range(n_writes) if idx not in {pos_a, pos_b}]
     p_a, p_b, p_c, p_d = cands
-    dist_people = (p_c, p_d, p_a, p_b)
-    dist_evs = tuple(
-        _make_write_event(2 + k, objs[2 + k], dist_people[k % 4], cfg, (group_idx + k) % 2)
-        for k in range(cfg.num_distractors)
-    )
-    tail = (
-        (_make_mention_event(2 + cfg.num_distractors, objs[0], p_b, cfg.direction),)
-        if ending == "non_updating_mention"
-        else ()
-    )
-    ev_orig = (
-        _make_write_event(0, objs[0], p_a, cfg, group_idx % 2),
-        _make_write_event(1, objs[1], p_b, cfg, (group_idx + 1) % 2),
-        *dist_evs,
-        *tail,
-    )
-    ev_swap = (
-        _make_write_event(0, objs[0], p_b, cfg, group_idx % 2),
-        _make_write_event(1, objs[1], p_a, cfg, (group_idx + 1) % 2),
-        *dist_evs,
-        *tail,
-    )
-    return ev_orig, ev_swap
+    other_people = (p_c, p_d, p_a, p_b)
+
+    def _assemble(owner_a: str, owner_b: str) -> tuple[OverwriteEvent, ...]:
+        slots: list[tuple[str, str]] = [("", "")] * n_writes
+        slots[pos_a] = (objs[0], owner_a)
+        slots[pos_b] = (objs[1], owner_b)
+        for k, slot_idx in enumerate(other_slots):
+            slots[slot_idx] = (objs[2 + k], other_people[k % 4])
+        evs = [_make_write_event(s, o, p, cfg, (group_idx + s) % 2) for s, (o, p) in enumerate(slots)]
+        if ending != "distractor_ending":
+            evs.append(_make_mention_event(len(evs), objs[0], p_b, cfg.direction))
+        return tuple(evs)
+
+    return _assemble(p_a, p_b), _assemble(p_b, p_a), t_a
 
 
 def _build_depth1_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Tokenizer) -> OverwriteWorldGroup:
@@ -534,9 +548,9 @@ def _build_depth1_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Tokeniz
     gen = _seeded_gen("ow", cfg.split, cfg.template_family, cfg.direction, cfg.offset, 1, cfg.num_distractors, cfg.seed, group_idx)
     c4 = _sample_items(people_pool, 4, gen)
     cands = (c4[0], c4[1], c4[2], c4[3])
-    objs = _sample_items(objects_pool, 2 + cfg.num_distractors, gen)
-    ending: EndingKind = "non_updating_mention" if group_idx % 2 == 0 else "distractor_ending"
-    ev_orig, ev_swap = _build_depth1_events(cfg, group_idx, cands, objs, ending)
+    objs = _sample_items(objects_pool, 1 + cfg.num_distractors, gen)
+    ending = _ENDING_CYCLE[(group_idx // 3) % 4]
+    ev_orig, ev_swap, t_a = _build_depth1_events(cfg, group_idx, cands, objs, ending)
     gid = f"ow_{cfg.split}_{cfg.template_family}_{cfg.direction}_o{cfg.offset}_d1_n{cfg.num_distractors}_g{group_idx:04d}"
     s_cands = tuple(sorted(cands))
     specs = (
@@ -558,28 +572,50 @@ def _build_depth1_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Tokeniz
         offset=cfg.offset,
         write_depth=1,
         num_distractors=cfg.num_distractors,
+        trailing_unrelated_writes=t_a,
         pattern_tag="depth1_swap",
         examples=tuple(_render_overwrite_example(sp, tokenizer) for sp in specs),
         multi_object_example=multi_ex,
     )
 
 
-def _latin_distractors(
+def _symmetric_distractors(
     objs: tuple[str, ...],
     cands: tuple[str, str, str, str],
     golds: tuple[str, str],
     cfg: OverwriteConfig,
     group_idx: int,
 ) -> tuple[tuple[tuple[str, str, int], ...], tuple[tuple[str, str, int], ...]]:
+    """Build exact-`u` unrelated-object writes with repeated distractor objects matching `write_depth`."""
     gold_orig, gold_flip = golds
-    mid_people = (cands[2], cands[3])
-    d0: list[tuple[str, str, int]] = [(objs[1], gold_orig, group_idx % 2)]
-    for k in range(cfg.num_distractors - 2):
-        d0.append((objs[2 + k], mid_people[k % 2], (group_idx + 1 + k) % 2))
-    d0.append((objs[cfg.num_distractors], gold_flip, (group_idx + cfg.num_distractors - 1) % 2))
-    dist_0 = tuple(d0)
-    dist_1 = (dist_0[-1], *reversed(dist_0[1:-1]), dist_0[0])
-    return dist_0, dist_1
+    o_d1, o_d2 = objs[1], objs[2]
+    if cfg.num_distractors == 2:
+        d0: tuple[tuple[str, str, int], ...] = (
+            (o_d1, gold_orig, group_idx % 2),
+            (o_d1, gold_flip, (group_idx + 1) % 2),
+        )
+    elif cfg.write_depth == 2:
+        d0 = (
+            (o_d1, gold_orig, group_idx % 2),
+            (o_d2, cands[2], (group_idx + 1) % 2),
+            (o_d2, cands[3], group_idx % 2),
+            (o_d1, gold_flip, (group_idx + 1) % 2),
+        )
+    elif cfg.write_depth == 3:
+        d0 = (
+            (o_d1, gold_orig, group_idx % 2),
+            (o_d2, cands[2], (group_idx + 1) % 2),
+            (o_d1, cands[3], group_idx % 2),
+            (o_d1, gold_flip, (group_idx + 1) % 2),
+        )
+    else:
+        d0 = (
+            (o_d1, gold_orig, group_idx % 2),
+            (o_d1, cands[2], (group_idx + 1) % 2),
+            (o_d1, cands[3], group_idx % 2),
+            (o_d1, gold_flip, (group_idx + 1) % 2),
+        )
+    return d0, tuple(reversed(d0))
 
 
 def _build_ge2_events(
@@ -587,20 +623,21 @@ def _build_ge2_events(
     group_idx: int,
     cands: tuple[str, str, str, str],
     objs: tuple[str, ...],
-) -> tuple[tuple[tuple[OverwriteEvent, ...], ...], tuple[str, str, str], EndingKind, tuple[str, str, int]]:
+) -> tuple[tuple[tuple[OverwriteEvent, ...], ...], tuple[str, str, str], EndingKind, int, str]:
     orig_seq, flip_seq, pat = _write_sequences_for_depth(cfg.write_depth, cands, group_idx)
     orig_car = tuple((group_idx + k) % 2 for k in range(cfg.write_depth))
     flip_car = _match_flipped_carriers(orig_seq, orig_car, flip_seq)
-    ending = _ENDING_CYCLE[group_idx % 4]
+    t_trail = TRAILING_LAG_SUPPORT[group_idx % 3]
+    ending = _ENDING_CYCLE[(group_idx // 3) % 4]
     gold_orig, gold_flip = orig_seq[-1], flip_seq[-1]
-    dist_0, dist_1 = _latin_distractors(objs, cands, (gold_orig, gold_flip), cfg, group_idx)
+    dist_0, dist_1 = _symmetric_distractors(objs, cands, (gold_orig, gold_flip), cfg, group_idx)
     evs = (
-        _interleave_events(_InterleavePlan(orig_seq, orig_car, objs[0], dist_0, ending, gold_flip), cfg),
-        _interleave_events(_InterleavePlan(orig_seq, orig_car, objs[0], dist_1, ending, gold_orig), cfg),
-        _interleave_events(_InterleavePlan(flip_seq, flip_car, objs[0], dist_0, ending, gold_flip), cfg),
-        _interleave_events(_InterleavePlan(flip_seq, flip_car, objs[0], dist_1, ending, gold_orig), cfg),
+        _interleave_events(_InterleavePlan(orig_seq, orig_car, objs[0], dist_0, t_trail, ending, gold_flip), cfg),
+        _interleave_events(_InterleavePlan(orig_seq, orig_car, objs[0], dist_1, t_trail, ending, gold_orig), cfg),
+        _interleave_events(_InterleavePlan(flip_seq, flip_car, objs[0], dist_0, t_trail, ending, gold_flip), cfg),
+        _interleave_events(_InterleavePlan(flip_seq, flip_car, objs[0], dist_1, t_trail, ending, gold_orig), cfg),
     )
-    return evs, (gold_orig, gold_flip, pat), ending, dist_0[0]
+    return evs, (gold_orig, gold_flip, pat), ending, t_trail, objs[1]
 
 
 def _build_depth_ge2_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Tokenizer) -> OverwriteWorldGroup:
@@ -609,28 +646,15 @@ def _build_depth_ge2_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Toke
         "ow", cfg.split, cfg.template_family, cfg.direction, cfg.offset, cfg.write_depth, cfg.num_distractors, cfg.seed, group_idx
     )
     c4 = _sample_items(people_pool, 4, gen)
-    objs = _sample_items(objects_pool, 1 + cfg.num_distractors, gen)
-    evs, meta, ending, lead_dist = _build_ge2_events(cfg, group_idx, (c4[0], c4[1], c4[2], c4[3]), objs)
+    objs = _sample_items(objects_pool, 3, gen)
+    evs, meta, ending, t_trail, multi_obj = _build_ge2_events(cfg, group_idx, (c4[0], c4[1], c4[2], c4[3]), objs)
     gid = (
         f"ow_{cfg.split}_{cfg.template_family}_{cfg.direction}"
         + f"_o{cfg.offset}_d{cfg.write_depth}_n{cfg.num_distractors}_g{group_idx:04d}"
     )
     s_cands = tuple(sorted(c4))
     foils = (meta[1], meta[1], meta[0], meta[0])
-    examples = tuple(
-        _render_overwrite_example(
-            _RenderSpec(f"{gid}_v{v}", gid, cfg, v, meta[2], ending, evs[v], objs[0], foils[v], s_cands),
-            tokenizer,
-        )
-        for v in range(4)
-    )
-    multi_ex = _render_overwrite_example(
-        _RenderSpec(
-            f"{gid}_multi", gid, cfg, 4, f"{meta[2]}_multi_obj", ending, evs[0],
-            lead_dist[0], meta[1] if lead_dist[1] == meta[0] else meta[0], s_cands,
-        ),
-        tokenizer,
-    )
+    m_gold = interpret_last_write(evs[0], multi_obj)
     return OverwriteWorldGroup(
         group_id=gid,
         split=cfg.split,
@@ -639,9 +663,22 @@ def _build_depth_ge2_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Toke
         offset=cfg.offset,
         write_depth=cfg.write_depth,
         num_distractors=cfg.num_distractors,
+        trailing_unrelated_writes=t_trail,
         pattern_tag=meta[2],
-        examples=examples,
-        multi_object_example=multi_ex,
+        examples=tuple(
+            _render_overwrite_example(
+                _RenderSpec(f"{gid}_v{v}", gid, cfg, v, meta[2], ending, evs[v], objs[0], foils[v], s_cands),
+                tokenizer,
+            )
+            for v in range(4)
+        ),
+        multi_object_example=_render_overwrite_example(
+            _RenderSpec(
+                f"{gid}_multi", gid, cfg, 4, f"{meta[2]}_multi_obj", ending, evs[0],
+                multi_obj, meta[0] if m_gold != meta[0] else meta[1], s_cands,
+            ),
+            tokenizer,
+        ),
     )
 
 
@@ -670,12 +707,13 @@ def generate_noop_overwrite_suite(cfg: OverwriteConfig, tokenizer: Tokenizer) ->
             "noop", cfg.split, cfg.template_family, cfg.direction, cfg.offset, cfg.write_depth, cfg.num_distractors, cfg.seed, idx
         )
         cands = _sample_items(people_pool, 4, gen)
-        objs = _sample_items(objects_pool, 1 + cfg.num_distractors, gen)
+        objs = _sample_items(objects_pool, 3, gen)
         q_seq = tuple(cands[0] for _ in range(cfg.write_depth))
         q_car = tuple((idx + k) % 2 for k in range(cfg.write_depth))
-        dist = tuple((objs[1 + k], cands[1 + (k % 3)], (idx + k) % 2) for k in range(cfg.num_distractors))
-        ending: EndingKind = "non_updating_mention" if idx % 2 == 0 else "distractor_ending"
-        evs = _interleave_events(_InterleavePlan(q_seq, q_car, objs[0], dist, ending, cands[1]), cfg)
+        dist = tuple((objs[1], cands[1 + (k % 3)], (idx + k) % 2) for k in range(cfg.num_distractors))
+        ending = _ENDING_CYCLE[(idx // 3) % 4]
+        t_trail = TRAILING_LAG_SUPPORT[idx % 3]
+        evs = _interleave_events(_InterleavePlan(q_seq, q_car, objs[0], dist, t_trail, ending, cands[1]), cfg)
         gid = f"noop_{cfg.split}_{cfg.template_family}_{cfg.direction}_o{cfg.offset}_d{cfg.write_depth}_g{idx:04d}"
         out.append(
             _render_overwrite_example(
@@ -721,8 +759,50 @@ def _score_one_overwrite_shortcuts(ex: OverwriteExample) -> tuple[float, float, 
     )
 
 
+def _score_query_blind_positional_oracle(groups: tuple[OverwriteWorldGroup, ...]) -> tuple[float, float]:
+    """Evaluate oracle query-blind write-slot predictor conditioned on `(n_writes, n_objs, has_mention)`."""
+    by_sig: dict[tuple[int, int, bool], list[OverwriteExample]] = {}
+    for grp in groups:
+        for ex in grp.examples:
+            writes = [ev for ev in ex.events if ev.kind == "write"]
+            sig = (len(writes), len({ev.obj for ev in writes}), any(ev.kind == "mention" for ev in ex.events))
+            by_sig.setdefault(sig, []).append(ex)
+
+    best_slot: dict[tuple[int, int, bool], int] = {}
+    for sig, exs in by_sig.items():
+        n_w = sig[0]
+        best_k, best_acc = 0, -1.0
+        for k in range(n_w):
+            sc = 0.0
+            for ex in exs:
+                pred = [ev for ev in ex.events if ev.kind == "write"][k].person
+                sc += 1.0 if pred == ex.correct_answer else (0.0 if pred == ex.foil_answer else 0.5)
+            if sc > best_acc:
+                best_k, best_acc = k, sc
+        best_slot[sig] = best_k
+
+    def _pred_score(ex: OverwriteExample) -> float:
+        writes = [ev for ev in ex.events if ev.kind == "write"]
+        sig = (len(writes), len({ev.obj for ev in writes}), any(ev.kind == "mention" for ev in ex.events))
+        pred = writes[best_slot[sig]].person
+        return 1.0 if pred == ex.correct_answer else (0.0 if pred == ex.foil_answer else 0.5)
+
+    bin_sum = 0.0
+    twin_sum = 0.0
+    n_ex = 0
+    n_twins = 0
+    for grp in groups:
+        scs = [_pred_score(ex) for ex in grp.examples]
+        bin_sum += sum(scs)
+        n_ex += len(scs)
+        for a, b in ((0, 2), (1, 3)):
+            twin_sum += scs[a] * scs[b]
+            n_twins += 1
+    return bin_sum / float(n_ex), twin_sum / float(n_twins)
+
+
 def evaluate_overwrite_shortcuts(groups: tuple[OverwriteWorldGroup, ...]) -> OverwriteShortcutReport:
-    """Evaluate all 5 pre-registered Step 4 shortcut baselines on binary and order-flip twin accuracy."""
+    """Evaluate all 5 shortcuts + adversarial query-blind positional oracle on binary & twin accuracy."""
     if not groups:
         raise ValueError("groups must be non-empty")
     bin_sums = [0.0] * 5
@@ -739,6 +819,7 @@ def evaluate_overwrite_shortcuts(groups: tuple[OverwriteWorldGroup, ...]) -> Ove
             for k in range(5):
                 twin_sums[k] += ex_scores[a][k] * ex_scores[b][k]
             n_twins += 1
+    qb_bin, qb_twin = _score_query_blind_positional_oracle(groups)
     return OverwriteShortcutReport(
         num_examples=n_ex,
         num_twin_pairs=n_twins,
@@ -747,9 +828,11 @@ def evaluate_overwrite_shortcuts(groups: tuple[OverwriteWorldGroup, ...]) -> Ove
         majority_binary=bin_sums[2] / float(n_ex),
         most_recent_value_binary=bin_sums[3] / float(n_ex),
         most_recent_comention_binary=bin_sums[4] / float(n_ex),
+        query_blind_positional_binary=qb_bin,
         first_twin=twin_sums[0] / float(n_twins),
         first_negation_twin=twin_sums[1] / float(n_twins),
         majority_twin=twin_sums[2] / float(n_twins),
         most_recent_value_twin=twin_sums[3] / float(n_twins),
         most_recent_comention_twin=twin_sums[4] / float(n_twins),
+        query_blind_positional_twin=qb_twin,
     )

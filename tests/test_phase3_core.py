@@ -34,8 +34,13 @@ from aro.data.phase3_corpus import (
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
-from aro.nn_utils import seed_all
-from aro.qualify import cross_eval_prob_matrix
+from aro.nn_utils import build_adamw, configure_highest_precision, seed_all
+from aro.qualify import (
+    ParityExecutionPair,
+    cross_eval_prob_matrix,
+    eager_accum_fb,
+    verify_training_parity,
+)
 from aro.recursive_mediator import RecursiveRunOptions
 from aro.train.phase3_eval import (
     CacheScoreInputs,
@@ -54,6 +59,7 @@ from aro.train.phase3_eval import (
     slice_exact_panel_targets,
     target_conditioned_bigram_removal,
 )
+from aro.train.train_lm import make_lm_loss_fn
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -426,3 +432,76 @@ def test_recursive_2x2_ctx_center_and_rms_flags() -> None:
     assert torch.equal(out_ln, out_nn)
     assert float((out_co - out_oo).abs().max().item()) > 1e-6
     assert float((out_ro - out_oo).abs().max().item()) > 1e-6
+
+
+def test_verify_training_parity_enforces_all_steps() -> None:
+    """Verify `verify_training_parity` catches post-step-0 loss errors and rejects empty eval_ids."""
+    configure_highest_precision()
+    seed_all(5)
+    dev = torch.device("cpu")
+    cfg = GPTConfig(vocab_size=16, max_seq_len=8, d_model=8, n_heads=2, n_layers=1)
+    ref, cand = StandardGPTBaseline(cfg), StandardGPTBaseline(cfg)
+    _ = cand.load_state_dict(ref.state_dict())
+    ref_opt = build_adamw(ref.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
+    cand_opt = build_adamw(cand.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
+    ref_loss = make_lm_loss_fn(ref, ref.forward, use_direct_loss=False)
+    cand_loss = make_lm_loss_fn(cand, cand.forward, use_direct_loss=False)
+    step_counter = [0]
+
+    def _cand_fb(mbs: list[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
+        loss = eager_accum_fb(cand_loss, cand_opt, mbs, dev)
+        idx = step_counter[0]
+        step_counter[0] += 1
+        return loss + (1.0 if idx >= 1 else 0.0)
+
+    mbs = [[(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(2)]
+    pair = ParityExecutionPair(
+        ref_model=ref,
+        cand_model=cand,
+        ref_opt=ref_opt,
+        cand_opt=cand_opt,
+        ref_step_fb=lambda b: eager_accum_fb(ref_loss, ref_opt, b, dev),
+        cand_step_fb=_cand_fb,
+    )
+    with pytest.raises(ValueError, match="non-empty"):
+        _ = verify_training_parity(pair, mbs, eval_ids=torch.empty((0, 4), dtype=torch.long))
+    rep = verify_training_parity(pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
+    assert not rep.passed
+    assert rep.loss_diff >= 0.99
+    assert any("loss_diff" in f for f in rep.failures)
+
+
+def test_verify_training_parity_rejects_unnormalized_probs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `_post_step_prob_diff` flags unnormalized or non-finite pure probabilities."""
+    configure_highest_precision()
+    seed_all(6)
+    dev = torch.device("cpu")
+    aro_cfg = AROLMConfig(
+        vocab_size=16, max_seq_len=8, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2,
+        scalar_dim=0, time_ruler_mode="linear", attn_kernel="algebraic", gate_mode="algebraic",
+        readout_mode="alg_gap", use_witness=False,
+    )
+    a_ref, a_cand = AROLanguageModel(aro_cfg), AROLanguageModel(aro_cfg)
+    _ = a_cand.load_state_dict(a_ref.state_dict())
+    a_ref_opt = build_adamw(a_ref.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
+    a_cand_opt = build_adamw(a_cand.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
+    a_rl = make_lm_loss_fn(a_ref, a_ref.forward, use_direct_loss=True)
+    a_cl = make_lm_loss_fn(a_cand, a_cand.forward, use_direct_loss=True)
+    orig_pure = a_cand.forward_pure_probs
+    monkeypatch.setattr(a_cand, "forward_pure_probs", lambda x: orig_pure(x) * 2.0)
+    mbs = [[(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))]]
+    a_pair = ParityExecutionPair(
+        ref_model=a_ref,
+        cand_model=a_cand,
+        ref_opt=a_ref_opt,
+        cand_opt=a_cand_opt,
+        ref_step_fb=lambda b: eager_accum_fb(a_rl, a_ref_opt, b, dev),
+        cand_step_fb=lambda b: eager_accum_fb(a_cl, a_cand_opt, b, dev),
+    )
+    a_rep = verify_training_parity(a_pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
+    assert not a_rep.passed
+    assert a_rep.nonfinite_count >= 1
+    monkeypatch.setattr(a_cand, "forward_pure_probs", lambda x: torch.full_like(orig_pure(x), float("nan")))
+    a_rep_nan = verify_training_parity(a_pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
+    assert not a_rep_nan.passed
+    assert a_rep_nan.nonfinite_count >= 1

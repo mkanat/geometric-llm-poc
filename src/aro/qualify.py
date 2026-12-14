@@ -547,7 +547,11 @@ def _compare_params_and_oracle(
     return max_pdiff, max_unexplained, nonfinite, worst
 
 
-def _post_step_prob_diff(ref_model: nn.Module, cand_model: nn.Module, eval_ids: Tensor) -> float:
+def _post_step_prob_diff(
+    ref_model: nn.Module,
+    cand_model: nn.Module,
+    eval_ids: Tensor,
+) -> tuple[float, int]:
     was_ref_train, was_cand_train = ref_model.training, cand_model.training
     _ = ref_model.eval()
     _ = cand_model.eval()
@@ -559,7 +563,13 @@ def _post_step_prob_diff(ref_model: nn.Module, cand_model: nn.Module, eval_ids: 
             else:
                 p_ref = torch.softmax(cast("Tensor", ref_model(eval_ids)), dim=-1)
                 p_cand = torch.softmax(cast("Tensor", cand_model(eval_ids)), dim=-1)
-            return float((p_cand - p_ref).abs().max().item())
+            bad = _count_nonfinite_tensor(p_ref) + _count_nonfinite_tensor(p_cand)
+            if bad == 0:
+                sum_err_ref = float((p_ref.sum(dim=-1) - 1.0).abs().max().item())
+                sum_err_cand = float((p_cand.sum(dim=-1) - 1.0).abs().max().item())
+                if max(sum_err_ref, sum_err_cand) > 1e-4 or min(float(p_ref.min().item()), float(p_cand.min().item())) < -1e-6:
+                    bad += 1
+            return float((p_cand - p_ref).abs().max().item()), bad
     finally:
         _ = ref_model.train(was_ref_train)
         _ = cand_model.train(was_cand_train)
@@ -720,11 +730,10 @@ def _run_one_parity_step(
     _ = torch.nn.utils.clip_grad_norm_(trainables[0], pair.grad_clip)
     _ = torch.nn.utils.clip_grad_norm_(trainables[1], pair.grad_clip)
     clipped_gdiff = _compare_grads(pair.ref_model, pair.cand_model)[0]
-    if acc.step_idx == 0:
-        acc.loss_diff = step_ldiff
-        acc.grad_diff = gdiff
-        acc.grad_rel_l2 = grel
-        acc.clipped_grad_diff = clipped_gdiff
+    acc.loss_diff = max(acc.loss_diff, step_ldiff)
+    acc.grad_diff = max(acc.grad_diff, gdiff)
+    acc.grad_rel_l2 = max(acc.grad_rel_l2, grel)
+    acc.clipped_grad_diff = max(acc.clipped_grad_diff, clipped_gdiff)
 
     sg_p, sg_m, sg_nf = _run_same_grad_opt_check(pair)
     acc.same_grad_param_diff = max(acc.same_grad_param_diff, sg_p)
@@ -732,11 +741,12 @@ def _run_one_parity_step(
     acc.nonfinite += sg_nf
 
     post = _step_and_record_post_opt(pair, oracle, acc)
-    prob_d = (
-        0.0
+    prob_d, prob_bad = (
+        (0.0, 0)
         if acc.eval_ids is None
         else _post_step_prob_diff(pair.ref_model, pair.cand_model, acc.eval_ids)
     )
+    acc.nonfinite += prob_bad
     acc.post_step_prob_diff = max(acc.post_step_prob_diff, prob_d)
     acc.traces.append(
         StepParityTrace(
@@ -756,6 +766,8 @@ def verify_training_parity(
     """Run 3-part multi-step parity (raw/clipped grads, same-grad AdamW, oracle residual `r_t`)."""
     if not step_batches:
         raise ValueError("step_batches must contain at least one step")
+    if eval_ids is not None and eval_ids.numel() == 0:
+        raise ValueError("eval_ids must be non-empty when provided")
     thr = QualificationThresholds() if thresholds is None else thresholds
     tf32_disabled = (
         not bool(torch.backends.cuda.matmul.allow_tf32)

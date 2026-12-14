@@ -22,12 +22,13 @@ Implements the pre-registered Step 3B controls in `src/aro/PHASE3.md`:
     counterweights and orthogonal-array `(cwp, cwq, f2, f3)` pairing, yielding identical full
     unlabeled `(R, Q)`-graph isomorphism distributions across counterfactual depths 1-3 for every
     `num_groups % 4 == 0` (and equal to originals for every `num_groups % 8 == 0`), `33.33%` on all
-    incoming-degree, `R`-endpoint degree-pair, `Q`-subject frequency, and `dest(s_d)` probes,
-    `50.0%` terminal frequency, `Q`-bridge, and 1+2-hop `in==3` accuracy, `0` unique-`in==2` deep
-    counterfactuals, `60.94% <= 65%` across all 16 registered degree/component rules AND across
-    train-selected linear degree combinations (`60.16%` 16-feature ridge, `60.94%` exhaustive
-    `{-1, 0, 1}^5` component-histogram search), and `63.28%` full `(R, Q)` WL-6 query-blind Bayes
-    accuracy on the 64-world cycle (`<= 75.00%` for every `num_groups % 4 == 0`).
+    incoming-degree, `R`-endpoint degree-pair, `Q`-subject frequency, and linear + categorical
+    `dest(s_d)` probes, `50.0%` terminal frequency, `Q`-bridge, and 1+2-hop `in==3` accuracy, `0`
+    unique-`in==2` deep counterfactuals, `60.16% <= 65%` across all 16 registered degree/component
+    rules AND across train-selected linear degree combinations (`60.16%` 16-feature ridge, `59.38%`
+    exhaustive `{-1, 0, 1}^5` component-histogram search), and `60.16%` full `(R, Q)` WL-6
+    query-blind Bayes accuracy on the 64-world cycle (`<= 75.00%` for every `num_groups % 4 == 0`,
+    and `74.22% <= 75.00%` separately on depths 2 and 3).
   - `P{d}_var`: crossed variable-unrelated-fact panel varying `extra_unrelated in {0,2,4}` on a
     6-clause base (`total_clauses in {6,8,10}`, exact BPE lengths `33, 43, 53` equal across all
     depths `d in {1,2,3}` so length varies equally by depth).
@@ -234,6 +235,8 @@ class SCMultiAudit:
     cf_graph_distributions_equal: bool
     orig_dest_role_depth_probe_acc: float
     cf_dest_role_depth_probe_acc: float
+    orig_dest_role_cat_depth_probe_acc: float
+    cf_dest_role_cat_depth_probe_acc: float
     cf_in3_depth_probe_acc: float
     combined_in3_depth_probe_acc: float
     cf_full_in_hist_depth_probe_acc: float
@@ -573,21 +576,30 @@ def _sc_multi_node_count(topo: DepthTopologyName) -> int:
     return 25
 
 
-_SC_OA16: tuple[tuple[int, int, int, int], ...] = tuple(
-    (cwp ^ comp, cwq ^ comp, f2 ^ comp, f3 ^ comp)
-    for cwq in (0, 1)
-    for f2 in (0, 1)
-    for f3 in (0, 1)
-    for cwp in (0,)
+# Eight complementary-pair blocks `(cwl, cwp, cwq, f1, f2, f3, even_half)` spanning all eight
+# `(f1 ^ cwl, f2 ^ cwp, f3 ^ cwq)` states; pairing each with its bitwise complement guarantees exact
+# `T2 <-> T3` symmetry every 8 groups, exact uniform `{2, 3, 4, 5}` destination-role counts across
+# depths 1-3, 60.16% pooled WL-6 Bayes, and 74.22% per-depth WL-6 Bayes on depths 2 and 3.
+_SC_PAIR_BASE: tuple[tuple[int, int, int, int, int, int, int], ...] = (
+    (0, 1, 1, 0, 1, 1, 0),
+    (0, 0, 1, 0, 0, 0, 0),
+    (0, 0, 1, 0, 1, 1, 1),
+    (0, 1, 1, 0, 0, 0, 0),
+    (0, 0, 0, 1, 0, 0, 0),
+    (0, 1, 0, 1, 1, 1, 0),
+    (0, 1, 0, 1, 0, 0, 0),
+    (0, 0, 0, 1, 1, 1, 1),
+)
+_SC_BLOCKS16: tuple[tuple[int, int, int, int, int, int, int], ...] = tuple(
+    (cwl ^ comp, cwp ^ comp, cwq ^ comp, f1 ^ comp, f2 ^ comp, f3 ^ comp, par ^ comp)
+    for cwl, cwp, cwq, f1, f2, f3, par in _SC_PAIR_BASE
     for comp in (0, 1)
 )
 
 
 def _sc_cube_bits(idx: int, flip_depth: int) -> tuple[int, int, int, int, int, int, int, int, int]:
-    cwp, cwq, f2, f3 = _SC_OA16[(idx // 4) % 16]
-    cwl = cwp ^ f2 ^ f3
-    f1 = cwp ^ f2 ^ f3
-    b0, b1, b2 = (_SC_CUBE_EVEN4 if (cwq ^ f2 ^ f3) else _SC_CUBE_ODD4)[idx % 4]
+    cwl, cwp, cwq, f1, f2, f3, even_half = _SC_BLOCKS16[(idx // 4) % 16]
+    b0, b1, b2 = (_SC_CUBE_EVEN4 if even_half else _SC_CUBE_ODD4)[idx % 4]
     if flip_depth == 1:
         b0 = 1 - b0
     elif flip_depth == 2:
@@ -1234,6 +1246,10 @@ def _sc_feat_dest_role(ex: DepthExample) -> list[float]:
     return list(_queried_clause_role_counts(ex))
 
 
+def _sc_feat_dest_role_cat(ex: DepthExample) -> tuple[int, ...]:
+    return tuple(int(v) for v in _queried_clause_role_counts(ex))
+
+
 def _sc_wl_rq_bayes_acc(examples: Sequence[DepthExample], *, rounds: int = 6) -> float:
     """Compute exact Bayes-optimal query-blind accuracy using `rounds`-step `(R, Q)` WL refinement."""
     by_pair: dict[tuple[int, int], Counter[int]] = {}
@@ -1477,6 +1493,8 @@ def _sc_depth_probes(
     return (
         _sc_vec_depth_probe(tr_orig, orig_all, _sc_feat_dest_role),
         _sc_vec_depth_probe(tr_cf, cf_all, _sc_feat_dest_role),
+        _sc_cat_depth_probe(tr_orig, orig_all, _sc_feat_dest_role_cat),
+        _sc_cat_depth_probe(tr_cf, cf_all, _sc_feat_dest_role_cat),
         _sc_cat_depth_probe(tr_cf, cf_all, _sc_feat_in3),
         _sc_cat_depth_probe(tr_all, all_exs, _sc_feat_in3),
         _sc_cat_depth_probe(tr_cf, cf_all, _sc_feat_full_in_hist),
@@ -1542,14 +1560,16 @@ def audit_sc_multi_counterfactuals(
         cf_graph_distributions_equal=cf_dist_eq,
         orig_dest_role_depth_probe_acc=probes[0],
         cf_dest_role_depth_probe_acc=probes[1],
-        cf_in3_depth_probe_acc=probes[2],
-        combined_in3_depth_probe_acc=probes[3],
-        cf_full_in_hist_depth_probe_acc=probes[4],
-        combined_full_in_hist_depth_probe_acc=probes[5],
-        cf_r_endpoint_pairs_depth_probe_acc=probes[6],
-        combined_r_endpoint_pairs_depth_probe_acc=probes[7],
-        cf_q_subject_counts_depth_probe_acc=probes[8],
-        combined_q_subject_counts_depth_probe_acc=probes[9],
+        orig_dest_role_cat_depth_probe_acc=probes[2],
+        cf_dest_role_cat_depth_probe_acc=probes[3],
+        cf_in3_depth_probe_acc=probes[4],
+        combined_in3_depth_probe_acc=probes[5],
+        cf_full_in_hist_depth_probe_acc=probes[6],
+        combined_full_in_hist_depth_probe_acc=probes[7],
+        cf_r_endpoint_pairs_depth_probe_acc=probes[8],
+        combined_r_endpoint_pairs_depth_probe_acc=probes[9],
+        cf_q_subject_counts_depth_probe_acc=probes[10],
+        combined_q_subject_counts_depth_probe_acc=probes[11],
         cf_deep_q_bridge_acc=deg[4],
         cf_deep_unique_in2_count=unique_in2_n,
         orig_terminal_freq_acc=deg[0],

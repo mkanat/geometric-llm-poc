@@ -14,18 +14,20 @@ Implements the pre-registered Step 3B controls in `src/aro/PHASE3.md`:
   - `P1_eq / P2_eq / P3_eq`: exact 48:49:50 BPE lengths in 1:2:1 proportions, equalized jointly
     with query length (3 BPE tokens) and clause count (9 genuine exchangeable clauses), zero fillers.
   - `SC_multi`: byte-identical 25-clause contexts (`128` BPE tokens across all 5 templates) built
-    from a 64-world symmetric-counterweight hierarchical involution 3-cube over three genuinely
+    from a 64-world orthogonal-array symmetric-counterweight involution 3-cube over three genuinely
     non-isomorphic split topologies (`topo_train_distinct_q`, `topo_dev_hub_q`,
     `topo_test_start_cycle_q`) with strictly single-clause rendered counterfactuals
     (`diff_clauses == 1`). Each depth's edit is an exact edge involution over `(b0, b1, b2) in
-    {0, 1}^3` between symmetric trees `T2` and `T3` with balanced `(+2L, +2p, +2q)` counterweight,
-    yielding identical full unlabeled `(R, Q)`-graph isomorphism distributions across
-    counterfactual depths 1-3 (`33.33%` on all incoming-degree, `R`-endpoint degree-pair,
-    `Q`-subject frequency, and `dest(s_d)` probes), `50.0%` terminal frequency, `Q`-bridge, and
-    1+2-hop `in==3` accuracy, `50.78%` weak-component-size accuracy, `0` unique-`in==2` deep
-    counterfactuals, `59.38% <= 65%` worst across all 16 degree and component-size baselines, and
-    `67.97%` full `(R, Q)` WL-6 query-blind Bayes accuracy on the 64-world cycle (`<= 75.00%` for
-    every `num_groups % 4 == 0`).
+    {0, 1}^3` between symmetric trees `T2` and `T3` with independent `(+2L, +2p, +2q)`
+    counterweights and orthogonal-array `(cwp, cwq, f2, f3)` pairing, yielding identical full
+    unlabeled `(R, Q)`-graph isomorphism distributions across counterfactual depths 1-3 for every
+    `num_groups % 4 == 0` (and equal to originals for every `num_groups % 8 == 0`), `33.33%` on all
+    incoming-degree, `R`-endpoint degree-pair, `Q`-subject frequency, and `dest(s_d)` probes,
+    `50.0%` terminal frequency, `Q`-bridge, and 1+2-hop `in==3` accuracy, `0` unique-`in==2` deep
+    counterfactuals, `60.94% <= 65%` across all 16 registered degree/component rules AND across
+    train-selected linear degree combinations (`60.16%` 16-feature ridge, `60.94%` exhaustive
+    `{-1, 0, 1}^5` component-histogram search), and `63.28%` full `(R, Q)` WL-6 query-blind Bayes
+    accuracy on the 64-world cycle (`<= 75.00%` for every `num_groups % 4 == 0`).
   - `P{d}_var`: crossed variable-unrelated-fact panel varying `extra_unrelated in {0,2,4}` on a
     6-clause base (`total_clauses in {6,8,10}`, exact BPE lengths `33, 43, 53` equal across all
     depths `d in {1,2,3}` so length varies equally by depth).
@@ -248,6 +250,8 @@ class SCMultiAudit:
     cf_deep_in2_r_acc: float
     all_deep_in3_12hop_acc: float
     all_deep_comp_size_acc: float
+    all_deep_linear_degree_acc: float
+    all_deep_comp_hist_lin_acc: float
     cf_deep_wl_inf_bayes_acc: float
     all_deep_wl_inf_bayes_acc: float
     all_deep_worst_degree_acc: float
@@ -569,15 +573,28 @@ def _sc_multi_node_count(topo: DepthTopologyName) -> int:
     return 25
 
 
-def _sc_cube_bits(idx: int, flip_depth: int) -> tuple[int, int, int, bool, bool, bool]:
-    b0, b1, b2 = (_SC_CUBE_EVEN4 if ((idx // 8) % 2) else _SC_CUBE_ODD4)[idx % 4]
+_SC_OA16: tuple[tuple[int, int, int, int], ...] = tuple(
+    (cwp ^ comp, cwq ^ comp, f2 ^ comp, f3 ^ comp)
+    for cwq in (0, 1)
+    for f2 in (0, 1)
+    for f3 in (0, 1)
+    for cwp in (0,)
+    for comp in (0, 1)
+)
+
+
+def _sc_cube_bits(idx: int, flip_depth: int) -> tuple[int, int, int, int, int, int, int, int, int]:
+    cwp, cwq, f2, f3 = _SC_OA16[(idx // 4) % 16]
+    cwl = cwp ^ f2 ^ f3
+    f1 = cwp ^ f2 ^ f3
+    b0, b1, b2 = (_SC_CUBE_EVEN4 if (cwq ^ f2 ^ f3) else _SC_CUBE_ODD4)[idx % 4]
     if flip_depth == 1:
         b0 = 1 - b0
     elif flip_depth == 2:
         b1 = 1 - b1
     elif flip_depth == 3:
         b2 = 1 - b2
-    return b0, b1, b2, ((idx // 32) % 2) == 1, ((idx // 16) % 2) == 1, ((idx // 4) % 2) == 1
+    return b0, b1, b2, cwl, cwp, cwq, f1, f2, f3
 
 
 def _sc_q_edges(topo: DepthTopologyName, nodes: Sequence[str]) -> tuple[DepthEdge, ...]:
@@ -602,14 +619,14 @@ def _build_sc_multi_edges(
     *,
     flip_depth: int = 0,
 ) -> tuple[tuple[DepthEdge, ...], tuple[str, str, str], tuple[str, str, str], tuple[str, str, str]]:
-    """Build 25-clause symmetric-counterweight split-topology involution 3-cube `SC_multi` graph."""
+    """Build 25-clause orthogonal-array symmetric-counterweight involution 3-cube `SC_multi` graph."""
     # Indices: 0..4 = T1 (L1, p1, u1, q1, z1), 5..6 = L2,L3, 7..8 = p2,p3, 9..10 = q2,q3,
     # 11..12 = u2,u3, 13..14 = v2,v3, 15..16 = w2,w3, 17..18 = z2,z3, 19..24 = counterweight a1..a6,
     # 25..27 = Q leaves/hub (train: 25..27, dev: 25, test: z1=4).
-    b0, b1, b2, swap_s1, swap_s2, cw_to_t3 = _sc_cube_bits(idx, flip_depth)
-    cw_l = nodes[6] if cw_to_t3 else nodes[5]
-    cw_p = nodes[8] if cw_to_t3 else nodes[7]
-    cw_q = nodes[10] if cw_to_t3 else nodes[9]
+    b0, b1, b2, cwl, cwp, cwq, f1, f2, f3 = _sc_cube_bits(idx, flip_depth)
+    cw_l = nodes[6] if cwl else nodes[5]
+    cw_p = nodes[8] if cwp else nodes[7]
+    cw_q = nodes[10] if cwq else nodes[9]
     edges = (
         DepthEdge(nodes[1], nodes[0], 10, is_chain=True),
         DepthEdge(nodes[2], nodes[0], 11, is_chain=True),
@@ -621,12 +638,12 @@ def _build_sc_multi_edges(
         DepthEdge(nodes[10], nodes[8], 3, is_chain=True),
         DepthEdge(nodes[17], nodes[9], 14, is_chain=True),
         DepthEdge(nodes[18], nodes[10], 15, is_chain=True),
-        DepthEdge(nodes[11], nodes[6] if (b0 and not swap_s1) else nodes[5], 1, is_chain=True),
-        DepthEdge(nodes[12], nodes[5] if (b0 and swap_s1) else nodes[6], 1, is_chain=True),
-        DepthEdge(nodes[13], nodes[8] if (b1 and not swap_s2) else nodes[7], 2, is_chain=True),
-        DepthEdge(nodes[14], nodes[7] if (b1 and swap_s2) else nodes[8], 2, is_chain=True),
-        DepthEdge(nodes[15], nodes[9], 16, is_chain=True),
-        DepthEdge(nodes[16], nodes[9] if b2 else nodes[10], 3, is_chain=True),
+        DepthEdge(nodes[11], nodes[6] if (b0 and not f1) else nodes[5], 1, is_chain=True),
+        DepthEdge(nodes[12], nodes[5] if (b0 and f1) else nodes[6], 1, is_chain=True),
+        DepthEdge(nodes[13], nodes[8] if (b1 and not f2) else nodes[7], 2, is_chain=True),
+        DepthEdge(nodes[14], nodes[7] if (b1 and f2) else nodes[8], 2, is_chain=True),
+        DepthEdge(nodes[15], nodes[10] if (b2 and not f3) else nodes[9], 3, is_chain=True),
+        DepthEdge(nodes[16], nodes[9] if (b2 and f3) else nodes[10], 3, is_chain=True),
         DepthEdge(nodes[19], cw_l, 17, is_chain=True),
         DepthEdge(nodes[20], cw_l, 18, is_chain=True),
         DepthEdge(nodes[21], cw_p, 19, is_chain=True),
@@ -636,11 +653,11 @@ def _build_sc_multi_edges(
         *_sc_q_edges(topo, nodes),
     )
     foils = (
-        (nodes[6] if b0 else nodes[5]) if swap_s1 else (nodes[5] if b0 else nodes[6]),
-        (nodes[6] if b1 else nodes[5]) if swap_s2 else (nodes[5] if b1 else nodes[6]),
-        nodes[6] if b2 else nodes[5],
+        (nodes[6] if b0 else nodes[5]) if f1 else (nodes[5] if b0 else nodes[6]),
+        (nodes[6] if b1 else nodes[5]) if f2 else (nodes[5] if b1 else nodes[6]),
+        (nodes[6] if b2 else nodes[5]) if f3 else (nodes[5] if b2 else nodes[6]),
     )
-    starts = (nodes[12] if swap_s1 else nodes[11], nodes[14] if swap_s2 else nodes[13], nodes[16])
+    starts = (nodes[12] if f1 else nodes[11], nodes[14] if f2 else nodes[13], nodes[16] if f3 else nodes[15])
     return edges, starts, (nodes[0], nodes[5], nodes[6]), foils
 
 
@@ -769,7 +786,7 @@ def generate_sc_multi_suite(
     template_name: DepthTemplateName = "train_fixed",
     seed: int = 42,
 ) -> tuple[SCMultiGroup, ...]:
-    """Generate `SC_multi`: byte-identical 21-clause split-topology involution-cube contexts."""
+    """Generate `SC_multi`: byte-identical 25-clause split-topology involution-cube contexts."""
     if num_groups < 4 or num_groups % 4 != 0:
         raise ValueError(f"num_groups must be a positive multiple of 4, got {num_groups}")
     return tuple(_build_one_sc_multi_group(split, template_name, seed, idx, tokenizer) for idx in range(num_groups))
@@ -1368,16 +1385,69 @@ _SC_ALL_DEGREE_RULES: tuple[Callable[[list[tuple[str, str, str]], str, str], int
 )
 
 
+def _sc_degree_diff_matrix(examples: Sequence[DepthExample]) -> torch.Tensor:
+    rows: list[list[float]] = []
+    for ex in examples:
+        qv = ex.query_text.split()[-1]
+        parsed = _parse_sc_clauses(ex)
+        rows.append(
+            [
+                float(fn(parsed, qv, ex.correct_answer) - fn(parsed, qv, ex.foil_answer))
+                for fn in _SC_ALL_DEGREE_RULES
+            ]
+        )
+    return torch.tensor(rows, dtype=torch.float64)
+
+
+def _sc_score_linear_vec(scores: torch.Tensor) -> float:
+    acc = float(((scores > 1e-9).to(torch.float64) + 0.5 * (scores.abs() <= 1e-9).to(torch.float64)).mean().item())
+    return max(acc, 1.0 - acc)
+
+
+def _sc_comp_hist_linear_acc(h_tr: torch.Tensor, h_ev: torch.Tensor) -> float:
+    best_tr_score = -1.0
+    best_w = torch.zeros(5, dtype=torch.float64)
+    for w_tuple in itertools.product((-1.0, 0.0, 1.0), repeat=5):
+        wt = torch.tensor(w_tuple, dtype=torch.float64)
+        sc = h_tr @ wt
+        acc = float(((sc > 1e-9).to(torch.float64) + 0.5 * (sc.abs() <= 1e-9).to(torch.float64)).mean().item())
+        if acc > best_tr_score:
+            best_tr_score = acc
+            best_w = wt
+    return _sc_score_linear_vec(h_ev @ best_w)
+
+
+def _sc_train_selected_linear_baselines(
+    train_deep: Sequence[DepthExample],
+    eval_deep: Sequence[DepthExample],
+) -> tuple[float, float]:
+    """Fit train-selected 16-feature ridge AND `{-1, 0, 1}^5` component-histogram linear baselines."""
+    x_tr = _sc_degree_diff_matrix(train_deep)
+    x_ev = _sc_degree_diff_matrix(eval_deep)
+    x_sym = torch.cat((x_tr, -x_tr), dim=0)
+    y_sym = torch.cat(
+        (torch.ones(x_tr.shape[0], dtype=torch.float64), -torch.ones(x_tr.shape[0], dtype=torch.float64)),
+        dim=0,
+    )
+    eye = torch.eye(x_tr.shape[1], dtype=torch.float64) * 1e-4
+    solve_fn = cast("Callable[[torch.Tensor, torch.Tensor], torch.Tensor]", torch.linalg.solve)
+    w_ridge = solve_fn(x_sym.T @ x_sym + eye, x_sym.T @ y_sym)
+    h_idx = (12, 13, 10, 14, 15)
+    return _sc_score_linear_vec(x_ev @ w_ridge), _sc_comp_hist_linear_acc(x_tr[:, h_idx], x_ev[:, h_idx])
+
+
 def _score_sc_degree_suite(
     orig_deep: Sequence[DepthExample],
     cf_deep: Sequence[DepthExample],
-) -> tuple[float, float, float, float, float, float, float, float, float, float]:
+    train_deep: Sequence[DepthExample],
+) -> tuple[float, float, float, float, float, float, float, float, float, float, float, float]:
     all_deep = [*orig_deep, *cf_deep]
-    all_worst = max(
+    indiv_worst = max(
         max(sc, 1.0 - sc)
         for fn in _SC_ALL_DEGREE_RULES
         for sc in (_score_sc_degree_rule(all_deep, fn),)
     )
+    ridge_lin_acc, comp_lin_acc = _sc_train_selected_linear_baselines(train_deep, all_deep)
     return (
         _score_sc_degree_rule(orig_deep, _sc_rule_tf),
         _score_sc_degree_rule(cf_deep, _sc_rule_tf),
@@ -1386,9 +1456,11 @@ def _score_sc_degree_suite(
         _score_sc_degree_rule(cf_deep, _sc_rule_q_bridge),
         _score_sc_degree_rule(all_deep, _sc_rule_in3_12hop),
         _score_sc_degree_rule(all_deep, _sc_rule_comp_size),
+        ridge_lin_acc,
+        comp_lin_acc,
         _sc_wl_rq_bayes_acc(cf_deep),
         _sc_wl_rq_bayes_acc(all_deep),
-        all_worst,
+        max(indiv_worst, ridge_lin_acc, comp_lin_acc),
     )
 
 
@@ -1436,13 +1508,15 @@ def audit_sc_multi_counterfactuals(
     cf_deep = [ex for g in groups for ex in g.cf_examples if ex.depth in {2, 3}]
     max_toks = max(ex.total_tokens for g in groups for ex in (*g.orig_examples, *g.cf_examples))
     cf_dist_eq = _sc_cf_graph_distributions_equal(groups)
-    probes = _sc_depth_probes(groups if train_groups is None else train_groups, groups)
+    fit_groups = groups if train_groups is None else train_groups
+    train_deep = [ex for g in fit_groups for ex in (*g.orig_examples, *g.cf_examples) if ex.depth in {2, 3}]
+    probes = _sc_depth_probes(fit_groups, groups)
     unique_in2_n = sum(
         1
         for ex in cf_deep
         if sum(1 for c in Counter(o for _s, _v, o in _parse_sc_clauses(ex)).values() if c == 2) == 1
     )
-    deg = _score_sc_degree_suite(orig_deep, cf_deep)
+    deg = _score_sc_degree_suite(orig_deep, cf_deep, train_deep)
     passed = (
         max_toks <= 128
         and cf_dist_eq
@@ -1455,9 +1529,11 @@ def audit_sc_multi_counterfactuals(
         and abs(deg[3] - 0.5) <= 1e-6
         and max(deg[5], 1.0 - deg[5]) <= 0.65
         and max(deg[6], 1.0 - deg[6]) <= 0.65
-        and deg[7] <= 0.75 + 1e-6
-        and deg[8] <= 0.75 + 1e-6
-        and deg[9] <= 0.65
+        and deg[7] <= 0.65
+        and deg[8] <= 0.65
+        and deg[9] <= 0.75 + 1e-6
+        and deg[10] <= 0.75 + 1e-6
+        and deg[11] <= 0.65
     )
     return SCMultiAudit(
         num_groups=len(groups),
@@ -1482,8 +1558,10 @@ def audit_sc_multi_counterfactuals(
         cf_deep_in2_r_acc=deg[3],
         all_deep_in3_12hop_acc=deg[5],
         all_deep_comp_size_acc=deg[6],
-        cf_deep_wl_inf_bayes_acc=deg[7],
-        all_deep_wl_inf_bayes_acc=deg[8],
-        all_deep_worst_degree_acc=deg[9],
+        all_deep_linear_degree_acc=deg[7],
+        all_deep_comp_hist_lin_acc=deg[8],
+        cf_deep_wl_inf_bayes_acc=deg[9],
+        all_deep_wl_inf_bayes_acc=deg[10],
+        all_deep_worst_degree_acc=deg[11],
         passed_sc_multi_gate=passed,
     )

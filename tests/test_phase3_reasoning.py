@@ -284,10 +284,12 @@ def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
             assert aud_item.orig_terminal_freq_acc == pytest.approx(0.5)
             assert aud_item.cf_deep_terminal_freq_acc == pytest.approx(0.5)
             assert aud_item.all_deep_in3_12hop_acc == pytest.approx(0.5)
-            assert aud_item.all_deep_comp_size_acc == pytest.approx(0.5078125)
-            assert aud_item.all_deep_worst_degree_acc == pytest.approx(0.59375)
-            assert aud_item.cf_deep_wl_inf_bayes_acc == pytest.approx(0.6796875)
-            assert aud_item.all_deep_wl_inf_bayes_acc == pytest.approx(0.6796875)
+            assert aud_item.all_deep_comp_size_acc == pytest.approx(0.6015625)
+            assert aud_item.all_deep_linear_degree_acc == pytest.approx(0.6015625)
+            assert aud_item.all_deep_comp_hist_lin_acc == pytest.approx(0.609375)
+            assert aud_item.all_deep_worst_degree_acc == pytest.approx(0.609375)
+            assert aud_item.cf_deep_wl_inf_bayes_acc == pytest.approx(0.6328125)
+            assert aud_item.all_deep_wl_inf_bayes_acc == pytest.approx(0.6328125)
         topo_invariants.add(sc_aud.topology_invariant)
         for grp in sc_groups:
             assert grp.topology == SPLIT_TOPOLOGY[split]

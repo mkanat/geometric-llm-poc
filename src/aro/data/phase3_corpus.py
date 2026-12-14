@@ -170,23 +170,11 @@ def verify_byte_roundtrip_cases(
     return tuple(rt_fail)
 
 
-def train_phase3_byte_bpe(
-    fit_texts: Iterable[str],
-    output_path: Path,
-    *,
-    vocab_size: int = 4096,
-    max_utf8_bytes: int = 50_000_000,
-    extra_roundtrip_texts: Sequence[str] = (),
-) -> tuple[Phase3TokenizerReport, tuple[int, ...]]:
-    """Train and certify a lossless ByteLevel BPE tokenizer on an exact UTF-8 byte prefix."""
-    selected, used_bytes = collect_exact_utf8_byte_prefix(fit_texts, max_utf8_bytes)
-    if not selected:
-        raise ValueError("fit_texts produced zero bytes")
+def _fit_and_save_byte_bpe(selected: Sequence[str], output_path: Path, vocab_size: int) -> tuple[str, list[str]]:
     fit_hasher = hashlib.sha256()
     for doc in selected:
-        fit_hasher.update(doc.encode("utf-8"))
+        fit_hasher.update(doc.encode())
         fit_hasher.update(b"\x00")
-
     alpha = pre_tokenizers.ByteLevel.alphabet()
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -200,10 +188,25 @@ def train_phase3_byte_bpe(
     tok.train_from_iterator(selected, trainer=trainer)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tok.save(str(output_path))
+    return fit_hasher.hexdigest(), alpha
+
+
+def train_phase3_byte_bpe(
+    fit_texts: Iterable[str],
+    output_path: Path,
+    *,
+    vocab_size: int = 4096,
+    max_utf8_bytes: int = 50_000_000,
+    extra_roundtrip_texts: Sequence[str] = (),
+) -> tuple[Phase3TokenizerReport, tuple[int, ...]]:
+    """Train and certify a lossless ByteLevel BPE tokenizer on an exact UTF-8 byte prefix."""
+    selected, used_bytes = collect_exact_utf8_byte_prefix(fit_texts, max_utf8_bytes)
+    if not selected:
+        raise ValueError("fit_texts produced zero bytes")
+    fit_sha, alpha = _fit_and_save_byte_bpe(selected, output_path, vocab_size)
 
     reloaded = load_phase3_tokenizer(output_path)
     eod_id = int(reloaded.token_to_id(EOD_MARKER) or 0)
-    missing_bytes = len(set(alpha) - set(reloaded.get_vocab()))
     byte_table = token_id_byte_table(reloaded, special_ids={eod_id})
     byte_lengths = tuple(len(b) for b in byte_table)
     rt_fail = verify_byte_roundtrip_cases(
@@ -213,16 +216,13 @@ def train_phase3_byte_bpe(
         byte_table=byte_table,
         byte_lengths=byte_lengths,
     )
-
-    # Verify byte-exact recovery even when slicing inside a multi-byte UTF-8 sequence (emoji).
     emoji_ids = reloaded.encode("\U0001f680", add_special_tokens=False).ids
     partial_ok = (
         len(emoji_ids) >= 2
         and decode_token_ids_to_bytes(emoji_ids[:1], byte_table)
         + decode_token_ids_to_bytes(emoji_ids[1:], byte_table)
-        == "\U0001f680".encode("utf-8")
+        == "\U0001f680".encode()
     )
-    bl_sha = hashlib.sha256(json.dumps(list(byte_lengths)).encode("utf-8")).hexdigest()
     report = Phase3TokenizerReport(
         tokenizer_path=str(output_path),
         tokenizer_sha256=sha256_file(output_path),
@@ -230,11 +230,11 @@ def train_phase3_byte_bpe(
         eod_token_id=int(eod_id),
         fit_utf8_bytes=used_bytes,
         fit_docs=len(selected),
-        fit_sha256=fit_hasher.hexdigest(),
-        missing_byte_symbols=missing_bytes,
+        fit_sha256=fit_sha,
+        missing_byte_symbols=len(set(alpha) - set(reloaded.get_vocab())),
         roundtrip_failures=tuple(rt_fail),
         partial_multibyte_verified=partial_ok,
-        token_byte_lengths_sha256=bl_sha,
+        token_byte_lengths_sha256=hashlib.sha256(json.dumps(list(byte_lengths)).encode()).hexdigest(),
     )
     return report, byte_lengths
 
@@ -300,6 +300,68 @@ class NearDupClusterReport:
     cluster_ids: tuple[int, ...]
 
 
+class _DisjointSet:
+    parent: list[int]
+
+    def __init__(self, n: int) -> None:
+        self.parent = list(range(n))
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> bool:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return False
+        lo, hi = (ra, rb) if ra < rb else (rb, ra)
+        self.parent[hi] = lo
+        return True
+
+
+def _merge_exact_duplicates(docs: Sequence[Phase3RawDoc], dsu: _DisjointSet) -> int:
+    exact_merges = 0
+    seen_src: dict[str, int] = {}
+    seen_url: dict[str, int] = {}
+    seen_hash: dict[str, int] = {}
+    for idx, doc in enumerate(docs):
+        for mapping, key in ((seen_src, doc.source_id), (seen_url, doc.canonical_url), (seen_hash, doc.normalized_sha256)):
+            if key:
+                prev = mapping.setdefault(key, idx)
+                if prev != idx and dsu.union(prev, idx):
+                    exact_merges += 1
+    return exact_merges
+
+
+def _collect_lsh_candidates(
+    shingle_sets: Sequence[frozenset[int]],
+    dsu: _DisjointSet,
+    num_perm: int,
+    num_bands: int,
+) -> set[tuple[int, int]]:
+    rows_per_band = num_perm // num_bands
+    buckets: dict[tuple[int, tuple[int, ...]], list[int]] = {}
+    for idx, sh in enumerate(shingle_sets):
+        sig = _minhash_signature(sh, num_perm)
+        if not sig:
+            continue
+        for b_idx in range(num_bands):
+            band = sig[b_idx * rows_per_band : (b_idx + 1) * rows_per_band]
+            buckets.setdefault((b_idx, band), []).append(idx)
+    candidates: set[tuple[int, int]] = set()
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        capped = members[:64]
+        for i_pos, a in enumerate(capped):
+            for b in capped[i_pos + 1 :]:
+                if dsu.find(a) != dsu.find(b):
+                    candidates.add((a, b) if a < b else (b, a))
+    return candidates
+
+
 def cluster_near_duplicates(
     docs: Sequence[Phase3RawDoc],
     *,
@@ -311,71 +373,19 @@ def cluster_near_duplicates(
     if num_perm <= 0 or num_bands <= 0 or num_perm % num_bands != 0:
         raise ValueError("num_perm must be positive and divisible by num_bands")
     n_docs = len(docs)
-    parent = list(range(n_docs))
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def _union(a: int, b: int) -> bool:
-        ra, rb = _find(a), _find(b)
-        if ra == rb:
-            return False
-        lo, hi = (ra, rb) if ra < rb else (rb, ra)
-        parent[hi] = lo
-        return True
-
-    exact_merges = 0
-    seen_src: dict[str, int] = {}
-    seen_url: dict[str, int] = {}
-    seen_hash: dict[str, int] = {}
-    for idx, doc in enumerate(docs):
-        if doc.source_id:
-            prev = seen_src.setdefault(doc.source_id, idx)
-            if prev != idx and _union(prev, idx):
-                exact_merges += 1
-        if doc.canonical_url:
-            prev = seen_url.setdefault(doc.canonical_url, idx)
-            if prev != idx and _union(prev, idx):
-                exact_merges += 1
-        prev = seen_hash.setdefault(doc.normalized_sha256, idx)
-        if prev != idx and _union(prev, idx):
-            exact_merges += 1
-
-    # MinHash LSH over 5-shingles on unique representatives.
-    rows_per_band = num_perm // num_bands
+    dsu = _DisjointSet(n_docs)
+    exact_merges = _merge_exact_duplicates(docs, dsu)
     shingle_sets = [word_5shingles(d.text) for d in docs]
-    buckets: dict[tuple[int, tuple[int, ...]], list[int]] = {}
-    for idx, sh in enumerate(shingle_sets):
-        sig = _minhash_signature(sh, num_perm)
-        if not sig:
-            continue
-        for b_idx in range(num_bands):
-            band = sig[b_idx * rows_per_band : (b_idx + 1) * rows_per_band]
-            buckets.setdefault((b_idx, band), []).append(idx)
-
-    candidates: set[tuple[int, int]] = set()
-    for members in buckets.values():
-        if len(members) < 2:
-            continue
-        # Cap degenerate huge buckets deterministically by anchoring on first 64 members.
-        capped = members[:64]
-        for i_pos in range(len(capped)):
-            for j_pos in range(i_pos + 1, len(capped)):
-                a, b = capped[i_pos], capped[j_pos]
-                if _find(a) != _find(b):
-                    candidates.add((a, b) if a < b else (b, a))
+    candidates = _collect_lsh_candidates(shingle_sets, dsu, num_perm, num_bands)
 
     verified_merges = 0
     for a, b in sorted(candidates):
         sa, sb = shingle_sets[a], shingle_sets[b]
         union_n = len(sa | sb)
-        if union_n > 0 and (len(sa & sb) / float(union_n)) >= jaccard_threshold and _union(a, b):
+        if union_n > 0 and (len(sa & sb) / float(union_n)) >= jaccard_threshold and dsu.union(a, b):
             verified_merges += 1
 
-    roots = tuple(_find(i) for i in range(n_docs))
+    roots = tuple(dsu.find(i) for i in range(n_docs))
     return NearDupClusterReport(
         num_docs=n_docs,
         num_clusters=len(set(roots)),
@@ -391,7 +401,7 @@ def cluster_near_duplicates(
 
 def deterministic_cluster_sort_key(cluster_key: str, *, salt: str = "aro-p3-v1") -> str:
     """Compute a salted SHA-256 sort key for deterministic cluster assignment."""
-    return hashlib.sha256(f"{salt}:{cluster_key}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{salt}:{cluster_key}".encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,6 +417,30 @@ class SplitLeakageAudit:
     historical_hash_overlaps: int
 
 
+def _doc_key_value(doc: Phase3RawDoc, field: str) -> str:
+    if field == "source_id":
+        return doc.source_id
+    if field == "canonical_url":
+        return doc.canonical_url
+    return doc.normalized_sha256
+
+
+def _accumulate_key_overlaps(
+    splits: dict[str, Sequence[Phase3RawDoc]],
+    field: str,
+    historical: set[str],
+) -> tuple[int, int]:
+    seen: set[str] = set()
+    cross = 0
+    hist = 0
+    for docs in splits.values():
+        vals = {v for d in docs if (v := _doc_key_value(d, field))}
+        cross += len(vals & seen)
+        hist += len(vals & historical)
+        seen.update(vals)
+    return cross, hist
+
+
 def audit_split_leakage(
     splits: dict[str, Sequence[Phase3RawDoc]],
     *,
@@ -415,32 +449,9 @@ def audit_split_leakage(
     historical_hashes: set[str] | None = None,
 ) -> SplitLeakageAudit:
     """Certify zero source-ID, canonical-URL, and normalized-hash overlap across splits & history."""
-    h_src = historical_sources or set()
-    h_url = historical_urls or set()
-    h_hash = historical_hashes or set()
-
-    seen_src: set[str] = set()
-    seen_url: set[str] = set()
-    seen_hash: set[str] = set()
-    cs_src = cs_url = cs_hash = 0
-    hi_src = hi_url = hi_hash = 0
-
-    for docs in splits.values():
-        sp_src = {d.source_id for d in docs if d.source_id}
-        sp_url = {d.canonical_url for d in docs if d.canonical_url}
-        sp_hash = {d.normalized_sha256 for d in docs}
-
-        cs_src += len(sp_src & seen_src)
-        cs_url += len(sp_url & seen_url)
-        cs_hash += len(sp_hash & seen_hash)
-        hi_src += len(sp_src & h_src)
-        hi_url += len(sp_url & h_url)
-        hi_hash += len(sp_hash & h_hash)
-
-        seen_src.update(sp_src)
-        seen_url.update(sp_url)
-        seen_hash.update(sp_hash)
-
+    cs_src, hi_src = _accumulate_key_overlaps(splits, "source_id", historical_sources or set())
+    cs_url, hi_url = _accumulate_key_overlaps(splits, "canonical_url", historical_urls or set())
+    cs_hash, hi_hash = _accumulate_key_overlaps(splits, "normalized_sha256", historical_hashes or set())
     total_leaks = cs_src + cs_url + cs_hash + hi_src + hi_url + hi_hash
     return SplitLeakageAudit(
         passed=total_leaks == 0,
@@ -558,7 +569,7 @@ def classify_prose_span(text: str) -> ProseScreenResult:
     """Classify a span blindly per `PHASE3.md` Step 2 formatting rules (never uses model NLL)."""
     n_chars = len(text)
     if n_chars == 0:
-        return ProseScreenResult(False, 0.0, 0.0, 1.0)
+        return ProseScreenResult(is_clean_prose=False, newline_frac=0.0, digit_frac_non_ws=0.0, flagged_line_frac=1.0)
     newline_frac = float(text.count("\n")) / float(n_chars)
     non_ws = [ch for ch in text if not ch.isspace()]
     digit_frac = (
@@ -566,7 +577,7 @@ def classify_prose_span(text: str) -> ProseScreenResult:
     )
     nonempty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not nonempty_lines:
-        return ProseScreenResult(False, newline_frac, digit_frac, 1.0)
+        return ProseScreenResult(is_clean_prose=False, newline_frac=newline_frac, digit_frac_non_ws=digit_frac, flagged_line_frac=1.0)
     flagged = 0
     for line in nonempty_lines:
         letters = [ch for ch in line if ch.isalpha()]

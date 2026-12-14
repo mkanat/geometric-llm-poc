@@ -167,6 +167,7 @@ class OverwriteWorldGroup:
     """Four balanced variants of one Step 4 world plus an extra multi-object query example."""
 
     group_id: str
+    world_cluster_id: str
     split: OverwriteSplit
     template_family: OverwriteTemplateFamily
     direction: OverwriteDirection
@@ -195,15 +196,18 @@ class OverwriteConfig:
 
 @dataclass(frozen=True, slots=True)
 class OverwriteShortcutReport:
-    """Binary and twin accuracies of all 5 shortcuts + 4 query-blind adversarial oracles."""
+    """Binary and twin accuracies of all 5 shortcuts + prefix-only + 4 query-blind oracles."""
 
     num_examples: int
     num_twin_pairs: int
+    num_independent_world_clusters: int
     first_binary: float
     first_negation_binary: float
     majority_binary: float
     most_recent_value_binary: float
     most_recent_comention_binary: float
+    prefix_no_final_binary: float
+    prefix_no_final_fourway: float
     query_blind_positional_binary: float
     query_blind_object_slot_binary: float
     query_blind_most_freq_obj_binary: float
@@ -213,6 +217,7 @@ class OverwriteShortcutReport:
     majority_twin: float
     most_recent_value_twin: float
     most_recent_comention_twin: float
+    prefix_no_final_twin: float
     query_blind_positional_twin: float
     query_blind_object_slot_twin: float
     query_blind_most_freq_obj_twin: float
@@ -238,6 +243,7 @@ class _RenderSpec:
 class _SharedWorldQuad:
     """Four byte-identical shared contexts `(e00, e01, e10, e11)` with counterbalanced object queries."""
 
+    world_cluster_id: str
     cands: tuple[str, str, str, str]
     objs: tuple[str, str, str]
     events: tuple[tuple[OverwriteEvent, ...], ...]
@@ -479,16 +485,24 @@ def _write_sequences_for_depth(
     people: tuple[str, str, str, str],
     variant_parity: int,
 ) -> tuple[tuple[str, ...], tuple[str, ...], str]:
-    p0, p1, p2, p3 = people
+    p0, p1, p2, _ = people
     if depth == 2:
         return (p0, p1), (p1, p0), "distinct_2"
     if depth == 3:
-        if variant_parity % 2 == 0:
-            return (p0, p2, p1), (p1, p2, p0), "distinct_3"
-        return (p0, p1, p0), (p0, p0, p1), "return_aba_vs_repeat"
-    if variant_parity % 2 == 0:
-        return (p0, p2, p3, p1), (p1, p3, p2, p0), "distinct_4"
-    return (p2, p0, p1, p0), (p2, p0, p0, p1), "return_caba_vs_repeat"
+        table3: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
+            ((p0, p1, p0), (p0, p0, p1), "return_aba_vs_aab"),
+            ((p0, p1, p1), (p1, p1, p0), "stay_abb_vs_bba"),
+            ((p1, p0, p0), (p0, p0, p1), "stay_baa_vs_aab"),
+            ((p1, p0, p1), (p1, p1, p0), "return_bab_vs_bba"),
+        )
+        return table3[variant_parity % 4]
+    table4: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
+        ((p0, p1, p0, p1), (p1, p0, p1, p0), "alt_abab_vs_baba"),
+        ((p0, p1, p0, p0), (p0, p0, p0, p1), "return_abaa_vs_aaab"),
+        ((p2, p0, p1, p1), (p2, p1, p1, p0), "tri_cabb_vs_cbba"),
+        ((p2, p0, p1, p0), (p2, p0, p0, p1), "tri_caba_vs_caab"),
+    )
+    return table4[variant_parity % 4]
 
 
 def _match_flipped_carriers(
@@ -551,6 +565,42 @@ def _sample_world_entities(
     return (c4[0], c4[1], c4[2], c4[3]), (o3[0], o3[1], o3[2]), gen
 
 
+def _balanced_two_obj_slots(
+    depths: tuple[int, int],
+    seed_idx: int,
+    gen: torch.Generator,
+    *,
+    has_extra_obj: bool,
+) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+    """Assign lag-balanced `(50% t=0, 25% t=1, 25% t=2)` final slots + randomized prefix interleaving."""
+    d0, d1 = depths
+    total_w = d0 + d1 + (1 if has_extra_obj else 0)
+    lag_mode = seed_idx % 4
+    if lag_mode == 0:
+        fixed0: tuple[int, ...] = (total_w - 1,)
+        fixed1: tuple[int, ...] = (total_w - 2,)
+        pool_end = total_w - 2
+    elif lag_mode == 1:
+        fixed0 = (total_w - 2,)
+        fixed1 = (total_w - 1,)
+        pool_end = total_w - 2
+    elif lag_mode == 2:
+        fixed0 = (total_w - 2, total_w - 1)
+        fixed1 = (total_w - 3,)
+        pool_end = total_w - 3
+    else:
+        fixed0 = (total_w - 3,)
+        fixed1 = (total_w - 2, total_w - 1)
+        pool_end = total_w - 3
+    rem0 = d0 - len(fixed0)
+    rem1 = d1 - len(fixed1)
+    perm = _sample_items(tuple(range(pool_end)), pool_end, gen)
+    s0 = tuple(sorted((*perm[:rem0], *fixed0)))
+    s1 = tuple(sorted((*perm[rem0 : rem0 + rem1], *fixed1)))
+    extra = perm[rem0 + rem1] if has_extra_obj else -1
+    return s0, s1, extra
+
+
 def _build_two_flip_quad(
     cfg: OverwriteConfig,
     part_tag: str,
@@ -559,19 +609,14 @@ def _build_two_flip_quad(
     *,
     has_extra_obj: bool,
 ) -> _SharedWorldQuad:
-    """Build 4 byte-identical contexts `(E00, E01, E10, E11)` for `(2,2)`, `(4,2)`, `(3,3,1)`, `(4,4)`."""
+    """Build 4 byte-identical contexts `(E00, E01, E10, E11)` with balanced `(50/25/25)` lag."""
     cands, objs, gen = _sample_world_entities(cfg, part_tag, seed_idx)
     total_w = depths[0] + depths[1] + (1 if has_extra_obj else 0)
-    slot_perm = _sample_items(tuple(range(total_w)), total_w, gen)
-    t0 = _make_obj_track(objs[0], depths[0], cands, seed_idx, tuple(sorted(slot_perm[: depths[0]])))
-    t1 = _make_obj_track(
-        objs[1], depths[1], (cands[1], cands[0], cands[3], cands[2]), seed_idx + 1,
-        tuple(sorted(slot_perm[depths[0] : depths[0] + depths[1]])),
-    )
+    s0, s1, extra_slot = _balanced_two_obj_slots(depths, seed_idx, gen, has_extra_obj=has_extra_obj)
+    t0 = _make_obj_track(objs[0], depths[0], cands, seed_idx, s0)
+    t1 = _make_obj_track(objs[1], depths[1], (cands[1], cands[0], cands[3], cands[2]), seed_idx + 1, s1)
     ending = _ENDING_CYCLE[seed_idx % 4]
     m_order = _sample_items((0, 1), 2, gen)
-    extra_slot = slot_perm[depths[0] + depths[1]] if has_extra_obj else -1
-
     m_pair = (t0.flip[-1], t1.flip[-1]) if seed_idx % 2 == 0 else (t0.orig[-1], t1.orig[-1])
     ordered_m = tuple(((objs[0], m_pair[0]), (objs[1], m_pair[1]))[i] for i in m_order)
 
@@ -584,39 +629,51 @@ def _build_two_flip_quad(
         return _assemble_multi_object_events(slots, ordered_m, ending, cfg)
 
     evs = (_ctx(0, 0), _ctx(0, 1), _ctx(1, 0), _ctx(1, 1))
+    wcid = f"wc_{part_tag}_{cfg.split}_{cfg.template_family}_{cfg.direction}_o{cfg.offset}_g{seed_idx:04d}"
     return _SharedWorldQuad(
-        cands, objs, evs, ((t0.orig[-1], t0.flip[-1]), (t1.orig[-1], t1.flip[-1])), (t0.pattern, t1.pattern), ending
+        wcid, cands, objs, evs, ((t0.orig[-1], t0.flip[-1]), (t1.orig[-1], t1.flip[-1])), (t0.pattern, t1.pattern), ending
     )
 
 
-def _build_part311_quad(cfg: OverwriteConfig, seed_idx: int) -> _SharedWorldQuad:
-    """Build 4 shared 5-write `(3, 1, 1)` contexts shared identically by `(d=3, u=2)` and `(d=1, u=4)`."""
-    cands, objs, gen = _sample_world_entities(cfg, "part311", seed_idx)
-    slot_perm = _sample_items((0, 1, 2, 3, 4), 5, gen)
-    t0 = _make_obj_track(objs[0], 3, cands, seed_idx, tuple(sorted(slot_perm[:3])))
-    g0, f0 = t0.orig[-1], t0.flip[-1]
-    p_x, p_y = f0, g0
-    ending = _ENDING_CYCLE[seed_idx % 4]
-    m_order = _sample_items((0, 1, 2), 3, gen)
+def _part311_slots(seed_idx: int) -> tuple[tuple[int, ...], int, int]:
+    lag_mode = seed_idx % 4
+    if lag_mode == 0:
+        return (0, 1, 4), 3, 2
+    if lag_mode == 1:
+        return (0, 1, 4), 2, 3
+    if lag_mode == 2:
+        return (0, 1, 3), 4, 2
+    return (0, 1, 2), 3, 4
 
-    m_vals = (f0, p_y, p_x) if seed_idx % 2 == 0 else (g0, p_x, p_y)
-    ordered_m = tuple(((objs[0], m_vals[0]), (objs[1], m_vals[1]), (objs[2], m_vals[2]))[i] for i in m_order)
+
+def _build_part311_quad(cfg: OverwriteConfig, seed_idx: int) -> _SharedWorldQuad:
+    """Build 4 shared 5-write `(3, 1, 1)` contexts shared 100% by `(d=3, u=2)` and `(d=1, u=4)`."""
+    cands, objs, gen = _sample_world_entities(cfg, "part311", seed_idx)
+    s0_t, sl1, sl2 = _part311_slots(seed_idx)
+    t0 = _make_obj_track(objs[0], 3, cands, seed_idx, s0_t)
+    g0, f0 = t0.orig[-1], t0.flip[-1]
+    ending = _ENDING_CYCLE[seed_idx % 4]
+    m_vals = (f0, g0, f0) if seed_idx % 2 == 0 else (g0, f0, g0)
+    ordered_m = tuple(((objs[0], m_vals[0]), (objs[1], m_vals[1]), (objs[2], m_vals[2]))[i] for i in _sample_items((0, 1, 2), 3, gen))
 
     def _ctx(fl0: int, sw1: int) -> tuple[OverwriteEvent, ...]:
         slots: list[tuple[str, str, int]] = [("", "", 0)] * 5
         _fill_track_slots(slots, t0, flipped=bool(fl0))
-        slots[slot_perm[3]] = (objs[1], p_y if sw1 else p_x, seed_idx % 2)
-        slots[slot_perm[4]] = (objs[2], p_x if sw1 else p_y, (seed_idx + 1) % 2)
+        slots[sl1] = (objs[1], g0 if sw1 else f0, seed_idx % 2)
+        slots[sl2] = (objs[2], f0 if sw1 else g0, (seed_idx + 1) % 2)
         return _assemble_multi_object_events(slots, ordered_m, ending, cfg)
 
-    evs = (_ctx(0, 0), _ctx(0, 1), _ctx(1, 0), _ctx(1, 1))
-    return _SharedWorldQuad(cands, objs, evs, ((g0, f0), (p_x, p_y)), (t0.pattern, "depth1_swap"), ending)
+    wcid = f"wc_part311_{cfg.split}_{cfg.template_family}_{cfg.direction}_o{cfg.offset}_g{seed_idx:04d}"
+    return _SharedWorldQuad(
+        wcid, cands, objs, (_ctx(0, 0), _ctx(0, 1), _ctx(1, 0), _ctx(1, 1)),
+        ((g0, f0), (f0, g0)), (t0.pattern, "depth1_swap"), ending,
+    )
 
 
 def _build_depth1_u2_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Tokenizer) -> OverwriteWorldGroup:
-    """Build 3-write `(1, 1, 1)` worlds for `(d=1, u=2)` with counterbalanced queries and mentions."""
+    """Build 3-write `(1, 1, 1)` worlds for `(d=1, u=2)` with exact `(50/25/25)` lag on `O_0` and `O_1`."""
     cands, objs, gen = _sample_world_entities(cfg, "part111", group_idx)
-    slot_order = _sample_items((0, 1, 2), 3, gen)
+    slot_order = ((2, 1, 0), (1, 2, 0), (2, 0, 1), (0, 2, 1))[group_idx % 4]
     m_order = _sample_items((0, 1), 2, gen)
     ending = _ENDING_CYCLE[group_idx % 4]
     m_tag = (cands[1], cands[0]) if group_idx % 2 == 0 else (cands[0], cands[1])
@@ -632,19 +689,22 @@ def _build_depth1_u2_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Toke
     ev_orig, ev_swap = _assemble(cands[0], cands[1]), _assemble(cands[1], cands[0])
     gid = f"ow_{cfg.split}_{cfg.template_family}_{cfg.direction}_o{cfg.offset}_d1_n2_g{group_idx:04d}"
     s_cands = tuple(sorted(cands))
-    specs = (
-        _RenderSpec(f"{gid}_v0", gid, cfg, 0, "depth1_swap", ending, ev_orig, objs[0], cands[1], s_cands),
-        _RenderSpec(f"{gid}_v1", gid, cfg, 1, "depth1_swap", ending, ev_orig, objs[1], cands[0], s_cands),
-        _RenderSpec(f"{gid}_v2", gid, cfg, 2, "depth1_swap", ending, ev_swap, objs[0], cands[0], s_cands),
-        _RenderSpec(f"{gid}_v3", gid, cfg, 3, "depth1_swap", ending, ev_swap, objs[1], cands[1], s_cands),
+    exs = tuple(
+        _render_overwrite_example(sp, tokenizer)
+        for sp in (
+            _RenderSpec(f"{gid}_v0", gid, cfg, 0, "depth1_swap", ending, ev_orig, objs[0], cands[1], s_cands),
+            _RenderSpec(f"{gid}_v1", gid, cfg, 1, "depth1_swap", ending, ev_orig, objs[1], cands[0], s_cands),
+            _RenderSpec(f"{gid}_v2", gid, cfg, 2, "depth1_swap", ending, ev_swap, objs[0], cands[0], s_cands),
+            _RenderSpec(f"{gid}_v3", gid, cfg, 3, "depth1_swap", ending, ev_swap, objs[1], cands[1], s_cands),
+        )
     )
-    exs = tuple(_render_overwrite_example(sp, tokenizer) for sp in specs)
     multi_ex = _render_overwrite_example(
         _RenderSpec(f"{gid}_multi", gid, cfg, 4, "depth1_multi_obj", ending, ev_orig, objs[2], cands[0], s_cands),
         tokenizer,
     )
     return OverwriteWorldGroup(
-        gid, cfg.split, cfg.template_family, cfg.direction, cfg.offset, 1, 2,
+        gid, f"wc_part111_{cfg.split}_{cfg.template_family}_{cfg.direction}_o{cfg.offset}_g{group_idx:04d}",
+        cfg.split, cfg.template_family, cfg.direction, cfg.offset, 1, 2,
         exs[0].trailing_unrelated_writes, "depth1_swap", exs, multi_ex,
     )
 
@@ -652,21 +712,21 @@ def _build_depth1_u2_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Toke
 def _quad_specs_d1u4(
     cfg: OverwriteConfig,
     gid: str,
-    group_idx: int,
     quad: _SharedWorldQuad,
     s_cands: tuple[str, ...],
 ) -> tuple[tuple[_RenderSpec, ...], _RenderSpec, str]:
-    e_a, e_b = (quad.events[0], quad.events[1]) if group_idx % 2 == 0 else (quad.events[2], quad.events[3])
+    """Query `O_1` and `O_2` across ALL 4 `(3,1,1)` contexts `(E00, E01, E10, E11)` so 100% are shared."""
+    e00, e01, e10, e11 = quad.events
     p_x, p_y = quad.golds[1]
     specs = (
-        _RenderSpec(f"{gid}_v0", gid, cfg, 0, "depth1_swap", quad.ending, e_a, quad.objs[1], p_y, s_cands),
-        _RenderSpec(f"{gid}_v1", gid, cfg, 1, "depth1_swap", quad.ending, e_a, quad.objs[2], p_x, s_cands),
-        _RenderSpec(f"{gid}_v2", gid, cfg, 2, "depth1_swap", quad.ending, e_b, quad.objs[1], p_x, s_cands),
-        _RenderSpec(f"{gid}_v3", gid, cfg, 3, "depth1_swap", quad.ending, e_b, quad.objs[2], p_y, s_cands),
+        _RenderSpec(f"{gid}_v0", gid, cfg, 0, "depth1_swap", quad.ending, e00, quad.objs[1], p_y, s_cands),
+        _RenderSpec(f"{gid}_v1", gid, cfg, 1, "depth1_swap", quad.ending, e10, quad.objs[2], p_x, s_cands),
+        _RenderSpec(f"{gid}_v2", gid, cfg, 2, "depth1_swap", quad.ending, e01, quad.objs[1], p_x, s_cands),
+        _RenderSpec(f"{gid}_v3", gid, cfg, 3, "depth1_swap", quad.ending, e11, quad.objs[2], p_y, s_cands),
     )
-    m_gold = interpret_last_write(e_a, quad.objs[0])
+    m_gold = interpret_last_write(e00, quad.objs[0])
     m_foil = quad.golds[0][1] if m_gold == quad.golds[0][0] else quad.golds[0][0]
-    multi_sp = _RenderSpec(f"{gid}_multi", gid, cfg, 4, "depth1_multi_obj", quad.ending, e_a, quad.objs[0], m_foil, s_cands)
+    multi_sp = _RenderSpec(f"{gid}_multi", gid, cfg, 4, "depth1_multi_obj", quad.ending, e00, quad.objs[0], m_foil, s_cands)
     return specs, multi_sp, "depth1_swap"
 
 
@@ -706,13 +766,14 @@ def _render_quad_group(
     )
     s_cands = tuple(sorted(quad.cands))
     if cfg.write_depth == 1:
-        specs, multi_sp, pat = _quad_specs_d1u4(cfg, gid, group_idx, quad, s_cands)
+        specs, multi_sp, pat = _quad_specs_d1u4(cfg, gid, quad, s_cands)
     else:
         specs, multi_sp, pat = _quad_specs_ge2(cfg, gid, quad, query_slot, s_cands)
     exs = tuple(_render_overwrite_example(sp, tokenizer) for sp in specs)
     return OverwriteWorldGroup(
-        gid, cfg.split, cfg.template_family, cfg.direction, cfg.offset, cfg.write_depth, cfg.num_distractors,
-        exs[0].trailing_unrelated_writes, pat, exs, _render_overwrite_example(multi_sp, tokenizer),
+        gid, quad.world_cluster_id, cfg.split, cfg.template_family, cfg.direction, cfg.offset,
+        cfg.write_depth, cfg.num_distractors, exs[0].trailing_unrelated_writes, pat, exs,
+        _render_overwrite_example(multi_sp, tokenizer),
     )
 
 
@@ -728,13 +789,15 @@ def _build_group_for_cell(cfg: OverwriteConfig, group_idx: int, tokenizer: Token
     if (d, u) == (2, 4):
         quad = _build_two_flip_quad(cfg, "part42", (4, 2), group_idx, has_extra_obj=False)
         return _render_quad_group(cfg, group_idx, quad, query_slot=1, tokenizer=tokenizer)
-    pair_idx, q_slot = divmod(group_idx, 2)
+    # Every `group_idx` gets its own independent world (`seed_idx = group_idx`), with `q_slot`
+    # orthogonal to the 4-cycle lag schedule so `t_trail` is exact `(50% 0, 25% 1, 25% 2)`!
+    q_slot = (group_idx // 4) % 2
     if (d, u) == (2, 2):
-        quad = _build_two_flip_quad(cfg, "part22", (2, 2), pair_idx, has_extra_obj=False)
+        quad = _build_two_flip_quad(cfg, "part22", (2, 2), group_idx, has_extra_obj=False)
     elif (d, u) == (3, 4):
-        quad = _build_two_flip_quad(cfg, "part331", (3, 3), pair_idx, has_extra_obj=True)
+        quad = _build_two_flip_quad(cfg, "part331", (3, 3), group_idx, has_extra_obj=True)
     else:
-        quad = _build_two_flip_quad(cfg, "part44", (4, 4), pair_idx, has_extra_obj=False)
+        quad = _build_two_flip_quad(cfg, "part44", (4, 4), group_idx, has_extra_obj=False)
     return _render_quad_group(cfg, group_idx, quad, query_slot=q_slot, tokenizer=tokenizer)
 
 
@@ -878,23 +941,46 @@ def _score_query_blind_oracle(
     return bin_sum / float(n_ex), twin_sum / float(n_twins)
 
 
+def _score_prefix_no_final(ex: OverwriteExample) -> tuple[float, float]:
+    """Evaluate query-aware prefix-only baseline discarding the final write of `O_q`."""
+    q_writes = [ev.person for ev in ex.events if ev.kind == "write" and ev.obj == ex.queried_object]
+    prefix = q_writes[:-1]
+    pair = (ex.correct_answer, ex.foil_answer)
+    in_pref = [p for p in prefix if p in pair]
+    absent = [c for c in pair if c not in in_pref]
+    if len(absent) == 1:
+        bin_sc = 1.0 if absent[0] == ex.correct_answer else 0.0
+    elif in_pref:
+        bin_sc = 1.0 if in_pref[0] == ex.correct_answer else 0.0
+    else:
+        bin_sc = 0.5
+    abs4 = [c for c in ex.candidates if c not in prefix]
+    fw_sc = (1.0 / float(len(abs4))) if ex.correct_answer in abs4 else 0.0
+    return bin_sc, fw_sc
+
+
 def evaluate_overwrite_shortcuts(groups: tuple[OverwriteWorldGroup, ...]) -> OverwriteShortcutReport:
-    """Evaluate all 5 shortcuts + all 4 query-blind adversarial oracles."""
+    """Evaluate all 5 shortcuts + prefix-only baseline + all 4 query-blind adversarial oracles."""
     if not groups:
         raise ValueError("groups must be non-empty")
-    bin_sums = [0.0] * 5
-    twin_sums = [0.0] * 5
+    bin_sums = [0.0] * 6
+    twin_sums = [0.0] * 6
+    fw_pref_sum = 0.0
     n_ex = 0
     n_twins = 0
     for grp in groups:
         ex_scores = [_score_one_overwrite_shortcuts(ex) for ex in grp.examples]
-        for sc in ex_scores:
+        pref_scores = [_score_prefix_no_final(ex) for ex in grp.examples]
+        for sc, psc in zip(ex_scores, pref_scores, strict=True):
             for k in range(5):
                 bin_sums[k] += sc[k]
+            bin_sums[5] += psc[0]
+            fw_pref_sum += psc[1]
             n_ex += 1
         for a, b in ((0, 2), (1, 3)):
             for k in range(5):
                 twin_sums[k] += ex_scores[a][k] * ex_scores[b][k]
+            twin_sums[5] += pref_scores[a][0] * pref_scores[b][0]
             n_twins += 1
     qb_pos_b, qb_pos_t = _score_query_blind_oracle(groups, "positional")
     qb_obj_b, qb_obj_t = _score_query_blind_oracle(groups, "object_slot")
@@ -903,11 +989,14 @@ def evaluate_overwrite_shortcuts(groups: tuple[OverwriteWorldGroup, ...]) -> Ove
     return OverwriteShortcutReport(
         num_examples=n_ex,
         num_twin_pairs=n_twins,
+        num_independent_world_clusters=len({g.world_cluster_id for g in groups}),
         first_binary=bin_sums[0] / float(n_ex),
         first_negation_binary=bin_sums[1] / float(n_ex),
         majority_binary=bin_sums[2] / float(n_ex),
         most_recent_value_binary=bin_sums[3] / float(n_ex),
         most_recent_comention_binary=bin_sums[4] / float(n_ex),
+        prefix_no_final_binary=bin_sums[5] / float(n_ex),
+        prefix_no_final_fourway=fw_pref_sum / float(n_ex),
         query_blind_positional_binary=qb_pos_b,
         query_blind_object_slot_binary=qb_obj_b,
         query_blind_most_freq_obj_binary=qb_freq_b,
@@ -917,6 +1006,7 @@ def evaluate_overwrite_shortcuts(groups: tuple[OverwriteWorldGroup, ...]) -> Ove
         majority_twin=twin_sums[2] / float(n_twins),
         most_recent_value_twin=twin_sums[3] / float(n_twins),
         most_recent_comention_twin=twin_sums[4] / float(n_twins),
+        prefix_no_final_twin=twin_sums[5] / float(n_twins),
         query_blind_positional_twin=qb_pos_t,
         query_blind_object_slot_twin=qb_obj_t,
         query_blind_most_freq_obj_twin=qb_freq_t,

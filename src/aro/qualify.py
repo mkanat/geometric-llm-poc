@@ -216,34 +216,41 @@ def measure_sim_invariance_breakdown(
     seed: int = 1234,
 ) -> SimInvarianceBreakdown:
     """Measure rotation, reflection, translation, scale, and joint Sim(N) invariance errors."""
+    was_train = model.training
     _ = model.eval()
-    emb = model.token_emb
-    dev, dtype, dim = emb.device, emb.dtype, model.cfg.spatial_dim
-    ids = sample_ids.to(dev)
-    eval_fn = model.forward_pure_probs if model.cfg.readout_mode == "alg_gap" else model.forward
-    base = eval_fn(ids)
+    try:
+        emb = model.token_emb
+        ids = sample_ids.to(emb.device)
+        eval_fn = model.forward_pure_probs if model.cfg.readout_mode == "alg_gap" else model.forward
+        base = eval_fn(ids)
 
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    rot = random_orthogonal(dim, include_reflection=False, dtype=dtype, generator=gen).to(dev)
-    ortho_err = float((rot @ rot.transpose(0, 1) - torch.eye(dim, device=dev, dtype=dtype)).abs().max().item())
-    refl = _householder_reflection(dim, dtype, gen).to(dev)
-    shift = torch.randn((1, 1, dim), dtype=dtype, generator=gen).to(dev) * 100.0
-    errs = (
-        _max_override_diff(eval_fn, ids, base, emb @ rot.T),
-        _max_override_diff(eval_fn, ids, base, emb @ refl.T),
-        _max_override_diff(eval_fn, ids, base, emb + shift),
-        _max_override_diff(eval_fn, ids, base, emb * 50.0),
-        _max_override_diff(eval_fn, ids, base, (emb * 50.0) @ (rot @ refl).T + shift),
-    )
-    return SimInvarianceBreakdown(
-        rotation_error=errs[0],
-        reflection_error=errs[1],
-        translation_error=errs[2],
-        scale_error=errs[3],
-        joint_error=errs[4],
-        ortho_matrix_error=ortho_err,
-        max_error=max(errs),
-    )
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        dim = model.cfg.spatial_dim
+        rot = random_orthogonal(dim, include_reflection=False, dtype=emb.dtype, generator=gen).to(emb.device)
+        ortho_err = float(
+            (rot @ rot.transpose(0, 1) - torch.eye(dim, device=emb.device, dtype=emb.dtype)).abs().max().item()
+        )
+        refl = _householder_reflection(dim, emb.dtype, gen).to(emb.device)
+        shift = torch.randn((1, 1, dim), dtype=emb.dtype, generator=gen).to(emb.device) * 100.0
+        errs = (
+            _max_override_diff(eval_fn, ids, base, emb @ rot.T),
+            _max_override_diff(eval_fn, ids, base, emb @ refl.T),
+            _max_override_diff(eval_fn, ids, base, emb + shift),
+            _max_override_diff(eval_fn, ids, base, emb * 50.0),
+            _max_override_diff(eval_fn, ids, base, (emb * 50.0) @ (rot @ refl).T + shift),
+        )
+        all_finite = math.isfinite(ortho_err) and all(math.isfinite(v) for v in errs)
+        return SimInvarianceBreakdown(
+            rotation_error=errs[0],
+            reflection_error=errs[1],
+            translation_error=errs[2],
+            scale_error=errs[3],
+            joint_error=errs[4],
+            ortho_matrix_error=ortho_err,
+            max_error=max(errs) if all_finite else float("inf"),
+        )
+    finally:
+        _ = model.train(was_train)
 
 
 @torch.no_grad()
@@ -252,22 +259,26 @@ def measure_causal_leakage(
     sample_ids: Tensor,
 ) -> float:
     """Perturb future tokens after `seq_len // 2` and measure max output drift at earlier slots."""
+    was_train = model.training
     _ = model.eval()
-    dev = model.token_emb.device
-    ids = sample_ids.to(dev)
-    seq_len = int(ids.shape[1])
-    if seq_len < 2:
-        raise ValueError(f"sample_ids requires seq_len >= 2 for causality check, got {seq_len}")
-    split = seq_len // 2
-    pert = ids.clone()
-    pert[:, split + 1 :] = (pert[:, split + 1 :] + 1) % model.cfg.vocab_size
-    if isinstance(model, AROLanguageModel) and model.cfg.readout_mode == "alg_gap":
-        out_base = model.forward_pure_probs(ids)[:, : split + 1, :]
-        out_pert = model.forward_pure_probs(pert)[:, : split + 1, :]
-    else:
-        out_base = model.forward(ids)[:, : split + 1, :]
-        out_pert = model.forward(pert)[:, : split + 1, :]
-    return float((out_base - out_pert).abs().max().item())
+    try:
+        dev = model.token_emb.device
+        ids = sample_ids.to(dev)
+        seq_len = int(ids.shape[1])
+        if seq_len < 2:
+            raise ValueError(f"sample_ids requires seq_len >= 2 for causality check, got {seq_len}")
+        split = seq_len // 2
+        pert = ids.clone()
+        pert[:, split + 1 :] = (pert[:, split + 1 :] + 1) % model.cfg.vocab_size
+        if isinstance(model, AROLanguageModel) and model.cfg.readout_mode == "alg_gap":
+            out_base = model.forward_pure_probs(ids)[:, : split + 1, :]
+            out_pert = model.forward_pure_probs(pert)[:, : split + 1, :]
+        else:
+            out_base = model.forward(ids)[:, : split + 1, :]
+            out_pert = model.forward(pert)[:, : split + 1, :]
+        return float((out_base - out_pert).abs().max().item())
+    finally:
+        _ = model.train(was_train)
 
 
 def verify_prob_parity(
@@ -643,14 +654,25 @@ class _ParityAccum:
     traces: list[StepParityTrace] = field(default_factory=list)
 
 
-def _opt_step_counter(opt: torch.optim.Optimizer) -> int:
-    raw = cast("dict[int, dict[str, object]]", opt.state_dict()["state"])
-    steps = [
-        int(torch.as_tensor(entry["step"]).item())
-        for entry in raw.values()
-        if "step" in entry
-    ]
-    return max(steps) if steps else 0
+def _opt_step_counters(opt: torch.optim.Optimizer) -> tuple[int, ...]:
+    """Return per-trainable-parameter step counters in exact `param_groups` order."""
+    counts: list[int] = []
+    for pg in opt.param_groups:
+        for p in cast("list[Tensor]", pg["params"]):
+            if not p.requires_grad:
+                continue
+            st = cast("dict[str, object]", opt.state.get(p, {}))
+            counts.append(int(torch.as_tensor(st["step"]).item()) if "step" in st else 0)
+    return tuple(counts)
+
+
+def _sync_shadow_hparams(src_opt: torch.optim.Optimizer, dst_opt: torch.optim.Optimizer) -> None:
+    """Copy dynamic per-step hyperparameters (`lr`, `betas`, `eps`, `weight_decay`) to shadow."""
+    for pg_src, pg_dst in zip(src_opt.param_groups, dst_opt.param_groups, strict=True):
+        pg_dst["lr"] = float(cast("float", pg_src["lr"]))
+        pg_dst["betas"] = cast("tuple[float, float]", pg_src["betas"])
+        pg_dst["eps"] = float(cast("float", pg_src["eps"]))
+        pg_dst["weight_decay"] = float(cast("float", pg_src["weight_decay"]))
 
 
 def _collect_parity_failures(
@@ -711,19 +733,36 @@ def _step_and_record_post_opt(
         for n, p in pair.cand_model.named_parameters()
     }
     if oracle is not None:
+        _sync_shadow_hparams(pair.ref_opt, oracle[1])
+        _sync_shadow_hparams(pair.ref_opt, oracle[3])
         _copy_grads_to_shadow(pair.ref_opt, oracle[0])
         _copy_grads_to_shadow(pair.cand_opt, oracle[2])
         step_optimizer(oracle[1])
         step_optimizer(oracle[3])
-    ref_step_before = _opt_step_counter(pair.ref_opt) if isinstance(pair.ref_opt, torch.optim.AdamW) else -1
-    cand_step_before = _opt_step_counter(pair.cand_opt) if isinstance(pair.cand_opt, torch.optim.AdamW) else -1
+    ref_steps_before = (
+        _opt_step_counters(pair.ref_opt) if isinstance(pair.ref_opt, torch.optim.AdamW) else None
+    )
+    cand_steps_before = (
+        _opt_step_counters(pair.cand_opt) if isinstance(pair.cand_opt, torch.optim.AdamW) else None
+    )
     step_optimizer(pair.ref_opt)
     step_optimizer(pair.cand_opt)
-    if (
-        (ref_step_before >= 0 and _opt_step_counter(pair.ref_opt) != ref_step_before + 1)
-        or (cand_step_before >= 0 and _opt_step_counter(pair.cand_opt) != cand_step_before + 1)
-    ):
-        acc.opt_step_failures.append(f"Optimizer step counter did not advance at step {acc.step_idx}")
+    ref_bad = ref_steps_before is not None and (
+        not ref_steps_before
+        or any(
+            after != before + 1
+            for before, after in zip(ref_steps_before, _opt_step_counters(pair.ref_opt), strict=True)
+        )
+    )
+    cand_bad = cand_steps_before is not None and (
+        not cand_steps_before
+        or any(
+            after != before + 1
+            for before, after in zip(cand_steps_before, _opt_step_counters(pair.cand_opt), strict=True)
+        )
+    )
+    if ref_bad or cand_bad:
+        acc.opt_step_failures.append(f"Optimizer step counter did not advance for all params at step {acc.step_idx}")
     pdiff, unexpl, p_nf, worst = _compare_params_and_oracle(
         pair, None if oracle is None else (oracle[0], oracle[2]), (saved_ref, saved_cand)
     )

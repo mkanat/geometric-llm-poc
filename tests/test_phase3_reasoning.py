@@ -189,7 +189,8 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
         for ex in g.examples
     )
     for split_exs in (tr64, dv64, te12):
-        assert all(role_counts_fn(ex) == (1.0, 2.0, 1.0, 1.0) for ex in split_exs)
+        assert len({role_counts_fn(ex)[0] for ex in split_exs}) == 1
+        assert all(role_counts_fn(ex)[1:] == (2.0, 1.0, 1.0) for ex in split_exs)
 
     for tmpl in DEPTH_TEMPLATES:
         te_g = generate_equalized_depth_suite(DepthSuiteConfig("test", 3, 4, tmpl, seed=13), tiny_tok)
@@ -202,8 +203,14 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
     assert aud.exact_121_proportions
     assert aud.passed_surface_gate
     assert aud.dest_role_adversarial_depth_acc == pytest.approx(1.0 / 3.0)
+    assert aud.one_hop_rel_deep_depth_acc == pytest.approx(0.5)
+    assert aud.terminal_freq_answer_acc == pytest.approx(0.5)
     assert max(aud.length_only_depth_acc, aud.query_only_depth_acc, aud.surface_feature_depth_acc) <= SURFACE_DEPTH_GATE_MAX
     assert tuple(sorted(aud.dev_length_hist_by_depth[1].keys())) == EQUALIZED_BPE_LENGTHS
+
+    # Cover empty deep slice branch in _one_hop_rel_deep_probe
+    d1_only = tuple(ex for ex in tr64 if ex.depth == 1)
+    assert audit_depth_surface_shortcuts(d1_only, d1_only).one_hop_rel_deep_depth_acc == pytest.approx(0.5)
 
     # Cover unmatched queried entity branch in _queried_clause_role_counts
     unmatched = p3d.DepthExample(
@@ -213,22 +220,29 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
     )
     assert role_counts_fn(unmatched) == (0.0, 0.0, 0.0, 0.0)
 
+    # P{d}_var now equalizes length across depths 1-3 (`33/43/53` for `extra_unrelated in {0,2,4}`)!
     var_tr = tuple(
         ex
         for d in (1, 2, 3)
-        for g in generate_variable_unrelated_suite(DepthSuiteConfig("train", d, 2, unrelated_clauses=2), tiny_tok)
+        for u in (0, 2, 4)
+        for g in generate_variable_unrelated_suite(DepthSuiteConfig("train", d, 2, unrelated_clauses=u), tiny_tok)
         for ex in g.examples
     )
     var_dv = tuple(
         ex
         for d in (1, 2, 3)
-        for g in generate_variable_unrelated_suite(DepthSuiteConfig("dev", d, 2, unrelated_clauses=2), tiny_tok)
+        for u in (0, 2, 4)
+        for g in generate_variable_unrelated_suite(DepthSuiteConfig("dev", d, 2, unrelated_clauses=u), tiny_tok)
         for ex in g.examples
     )
     aud_var = audit_depth_surface_shortcuts(var_tr, var_dv)
     assert not aud_var.exact_121_proportions
-    assert not aud_var.length_histograms_equal
+    assert aud_var.length_histograms_equal
+    assert aud_var.length_only_depth_acc == pytest.approx(1.0 / 3.0)
 
+
+def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
+    role_counts_fn = getattr(p3d, "_queried_clause_role_counts")  # noqa: B009
     for split in ("train", "dev", "test"):
         sc_groups = generate_sc_multi_suite(split, 4, tiny_tok, template_name="unseen_syn0", seed=7)
         assert len(sc_groups) == 4
@@ -236,10 +250,12 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
             assert grp.topology == SPLIT_TOPOLOGY[split]
             assert len(grp.orig_examples) == 3
             assert all(ex.context_text == grp.context_text for ex in grp.orig_examples)
-            assert all(role_counts_fn(ex) == (1.0, 2.0, 1.0, 1.0) for ex in grp.orig_examples)
-            assert all(
-                role_counts_fn(ex) == (1.0, 2.0, 1.0, 1.0) for ex in grp.cf_examples if ex.depth in {2, 3}
-            )
+            assert len({role_counts_fn(ex)[0] for ex in grp.orig_examples}) == 1
+            assert all(role_counts_fn(ex)[1:] == (2.0, 1.0, 1.0) for ex in grp.orig_examples)
+            for ex in grp.cf_examples:
+                if ex.depth in {2, 3}:
+                    fc = Counter(cl.rstrip(".").split()[-1] for cl in ex.clauses)
+                    assert fc[ex.correct_answer] == fc[ex.foil_answer] == 1
             assert all(
                 sum(1 for c1, c2 in zip(o.clauses, c.clauses, strict=True) if c1 != c2) == 1
                 and o.query_text == c.query_text
@@ -347,8 +363,10 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
     for depth, direc, off, nd in itertools.product((1, 2, 3, 4), ("fwd", "rev"), (3, 4, 5, 6), (2, 4)):
         cfg = OverwriteConfig("test", "novel", direc, off, depth, nd, 8, seed=42)
         grps = generate_overwrite_suite(cfg, tiny_tok)
+        assert len({g.world_cluster_id for g in grps}) == 8
         all_dev_cells.extend(grps)
         if depth >= 2:
+            assert Counter(ex.trailing_unrelated_writes for g in grps for ex in g.examples) == {0: 16, 1: 8, 2: 8}
             for grp in grps:
                 assert Counter(grp.examples[0].token_ids) == Counter(grp.examples[2].token_ids)
                 assert Counter(grp.examples[1].token_ids) == Counter(grp.examples[3].token_ids)
@@ -367,6 +385,8 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
     assert sh.query_blind_object_slot_twin <= 0.52
     assert sh.query_blind_most_freq_obj_twin <= 0.52
     assert sh.query_blind_mention_obj_twin <= 0.52
+    assert sh.prefix_no_final_twin <= 0.60
+    assert sh.prefix_no_final_fourway <= 0.25
     assert sh.most_recent_comention_binary <= 0.65
     assert sh.most_recent_value_binary <= 0.60
     assert abs(sh.majority_binary - 0.5) <= 0.05
@@ -374,3 +394,5 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
     noops = generate_noop_overwrite_suite(OverwriteConfig("dev", "familiar", "rev", 5, 3, 4, 6), tiny_tok)
     assert len(noops) == 6
     assert all(ex.is_noop_order_invariant for ex in noops)
+    # Exercise absent-foil branch in _score_prefix_no_final on a noop example
+    assert getattr(p4, "_score_prefix_no_final")(noops[0])[0] == pytest.approx(0.0)  # noqa: B009

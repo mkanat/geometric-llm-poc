@@ -239,7 +239,10 @@ class GeometricWitnessLayer(nn.Module):
         self.w_rel_fwd = nn.Parameter(rel_base.clone())
         self.w_rel_inv = nn.Parameter(rel_base.clone())
 
-        self.beta_match_raw = nn.Parameter(torch.full((n_h,), inv_alg_positive(24.0)))
+        self.beta_match_raw = nn.Parameter(
+            torch.full((n_h,), inv_alg_positive(24.0)),
+            requires_grad=(cfg.memory_mode != "delta_rule"),
+        )
         self.beta_gate_raw = nn.Parameter(torch.tensor(inv_alg_positive(12.0)))
         self.null_d2_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
         self.write_tau_raw = (

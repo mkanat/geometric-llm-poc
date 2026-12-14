@@ -4,19 +4,22 @@ Implements the pre-registered Step 3B controls in `src/aro/PHASE3.md`:
   - Three pairwise non-isomorphic 9-edge graph topologies strictly held out across splits:
       * `train` (`topo_train_distinct_q`): 12 nodes, 3 chain sinks + 3 distinct Q-leaves.
       * `dev` (`topo_dev_hub_q`): 10 nodes, 3 chain sinks + 1 shared Q-hub `u0`.
-      * `test` (`topo_test_mid_hub_q`): 9 nodes, 3 chain sinks + 3 Q-edges into internal node `m3b`.
+      * `test` (`topo_test_start_cycle_q`): 9 nodes, 3 chain sinks + Q-cycle `L1->s2, L2->s3, L3->s1`.
   - Unified split-disjoint noun pools (no start/mid/sink vocabulary partition) and exact directed
-    grammatical-role balance: for ALL depths 1-3, the queried clause's destination word AND all
-    three candidate sinks `L1, L2, L3` have identical `(total_occ=2, clause_initial_occ=1,
-    clause_final_occ=1)` and identical Q-edge degree, keeping depth and candidate role probes
-    strictly at exact chance (33.33% <= 38 1/3% and 50.0% candidate chance).
+    grammatical-role balance: for ALL depths 1-3, `dest(s_d)`, all three candidate sinks `L1,L2,L3`,
+    and deep 2-hop nodes `L2, m3b` share identical `(total_occ=2, clause_initial_occ=1,
+    clause_final_occ=1)` and identical Q-edge degree, keeping 0-hop surface/role depth probes at
+    exact 33.33% (`<= 38 1/3%`), terminal-frequency answer baselines at exact 50.0%, and deep-only
+    1-hop `outdeg_R(dest_R(s))` on `{d=2, d=3}` at exact 50.0%.
   - `P1_eq / P2_eq / P3_eq`: exact 48:49:50 BPE lengths in 1:2:1 proportions, equalized jointly
     with query length (3 BPE tokens) and clause count (9 genuine exchangeable clauses), zero fillers.
   - `SC_multi`: byte-identical 9-clause contexts queried at depths 1-3 with equal-length queries,
     counterbalanced entity-to-depth assignments, varied query order, and strictly single-clause
-    rendered counterfactuals (`diff_clauses == 1`) preserving `(2, 1, 1)` on depths 2-3.
-  - `P{d}_var`: crossed variable-unrelated-fact panel varying depth `d in {1,2,3}` and unrelated
-    off-path clauses `u in {0,2,4}` independently.
+    rendered counterfactuals (`diff_clauses == 1`) redirecting intermediate edges on depths 2-3 so
+    all three terminal candidates retain exact `(total=2, init=1, final=1)` (50.0% frequency baseline).
+  - `P{d}_var`: crossed variable-unrelated-fact panel varying `extra_unrelated in {0,2,4}` on a
+    6-clause base (`total_clauses in {6,8,10}`, exact BPE lengths `33, 43, 53` equal across all
+    depths `d in {1,2,3}` so length varies equally by depth).
   - `atomic_syntax`: direct 1-hop counterfactual atomic suite per syntax family.
 """
 
@@ -50,7 +53,7 @@ if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
 type DepthSplit = Literal["train", "dev", "test"]
-type DepthTopologyName = Literal["topo_train_distinct_q", "topo_dev_hub_q", "topo_test_mid_hub_q"]
+type DepthTopologyName = Literal["topo_train_distinct_q", "topo_dev_hub_q", "topo_test_start_cycle_q"]
 type DepthTemplateName = Literal["train_fixed", "train_div1", "train_div2", "unseen_syn0", "unseen_syn1"]
 
 SURFACE_DEPTH_GATE_MAX: float = 1.0 / 3.0 + 0.05  # Exact 38 1/3% balanced 3-class threshold
@@ -60,7 +63,7 @@ _LENGTH_PATTERN: tuple[int, int, int, int] = (0, 1, 1, 2)  # Exact 1:2:1 for 48:
 SPLIT_TOPOLOGY: dict[DepthSplit, DepthTopologyName] = {
     "train": "topo_train_distinct_q",
     "dev": "topo_dev_hub_q",
-    "test": "topo_test_mid_hub_q",
+    "test": "topo_test_start_cycle_q",
 }
 
 
@@ -224,8 +227,10 @@ class DepthSurfaceAudit:
     query_only_depth_acc: float
     surface_feature_depth_acc: float
     dest_role_adversarial_depth_acc: float
+    one_hop_rel_deep_depth_acc: float
     query_only_answer_acc: float
     recency_answer_acc: float
+    terminal_freq_answer_acc: float
     passed_surface_gate: bool
 
 
@@ -452,7 +457,7 @@ def _build_topology_edges(
     elif topo == "topo_dev_hub_q":
         q_targets = (nodes[9], nodes[9], nodes[9])
     else:
-        q_targets = (m3b, m3b, m3b)
+        q_targets = (s2, s3, s1)
     edges = (
         DepthEdge(s1, l1, 1, is_chain=True),
         DepthEdge(s2, m2, 2, is_chain=True),
@@ -501,13 +506,15 @@ def _degree_preserving_swap(
 
 
 def _single_clause_cf_edges(edges: tuple[DepthEdge, ...], depth: int) -> tuple[DepthEdge, ...]:
-    """Strict 1-clause counterfactual edit for `SC_multi` preserving `(2, 1, 1)` on depths 2-3."""
+    """Strict 1-clause counterfactual edit redirecting intermediate edges on depths 2-3."""
     e0, e1, e2, e3, e4, e5, e6, e7, e8 = edges
     if depth == 1:
         return (DepthEdge(e0.head, e5.tail, 1, is_chain=True), e1, e2, e3, e4, e5, e6, e7, e8)
     if depth == 2:
-        return (e0, e1, DepthEdge(e2.head, e5.tail, 2, is_chain=True), e3, e4, e5, e6, e7, e8)
-    return (e0, e1, e2, e3, e4, DepthEdge(e5.head, e2.tail, 3, is_chain=True), e6, e7, e8)
+        # Redirect s2->m2 to s2->m3b (1 clause!): path s2->m3b->L3 keeps ALL 3 sinks at final_occ=1!
+        return (e0, DepthEdge(e1.head, e4.tail, 2, is_chain=True), e2, e3, e4, e5, e6, e7, e8)
+    # Redirect m3a->m3b to m3a->m2 (1 clause!): path s3->m3a->m2->L2 keeps ALL 3 sinks at final_occ=1!
+    return (e0, e1, e2, e3, DepthEdge(e4.head, e1.tail, 3, is_chain=True), e5, e6, e7, e8)
 
 
 def _foils_for_depth(sinks: tuple[str, str, str], depth: int, *, sc_multi: bool = False) -> tuple[str, str]:
@@ -653,28 +660,27 @@ def _swap_two_path_edges(edges: tuple[DepthEdge, ...], depth: int) -> tuple[Dept
 
 
 def generate_variable_unrelated_suite(cfg: DepthSuiteConfig, tokenizer: Tokenizer) -> tuple[DepthWorldGroup, ...]:
-    """Crossed panel varying depth `d in {1,2,3}` and unrelated off-path facts independently."""
+    """Crossed panel varying `extra_unrelated` on a 6-clause base so length varies equally by depth."""
     if cfg.depth not in {1, 2, 3} or cfg.unrelated_clauses < 0 or cfg.num_groups < 1:
         raise ValueError(f"Invalid config: {cfg}")
-    topo = SPLIT_TOPOLOGY[cfg.split]
-    pool = _unified_nouns_for_split(cfg.split)
-    need = 4 + 2 * (cfg.depth - 1) + 2 * cfg.unrelated_clauses
+    actual_unrelated = (6 - 2 * cfg.depth) + cfg.unrelated_clauses
     panel = f"P{cfg.depth}_var_u{cfg.unrelated_clauses}"
     groups: list[DepthWorldGroup] = []
     for idx in range(cfg.num_groups):
         gen = _seeded_gen("var", cfg.split, cfg.template_name, cfg.depth, cfg.unrelated_clauses, cfg.seed, idx)
-        nodes = _sample_items(pool, need, gen)
-        e_orig = _build_two_path_edges(nodes, cfg.depth, cfg.unrelated_clauses)
+        nodes = _sample_items(_unified_nouns_for_split(cfg.split), 4 + 2 * (cfg.depth - 1) + 2 * actual_unrelated, gen)
+        e_orig = _build_two_path_edges(nodes, cfg.depth, actual_unrelated)
         e_cf = _swap_two_path_edges(e_orig, cfg.depth)
         order_t = _perm_indices(len(e_orig), gen)
         l0, l1 = nodes[2 + 2 * (cfg.depth - 1)], nodes[3 + 2 * (cfg.depth - 1)]
         gid = f"{panel}_{cfg.split}_{cfg.template_name}_g{idx:04d}"
         cands = tuple(sorted((l0, l1)))
+        topo = SPLIT_TOPOLOGY[cfg.split]
         specs = (
-            _VariantBuildSpec(f"{gid}_v0", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, cfg.unrelated_clauses, 0, e_orig, order_t, frozenset(), nodes[0], l1, cands),
-            _VariantBuildSpec(f"{gid}_v1", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, cfg.unrelated_clauses, 1, e_orig, order_t, frozenset(), nodes[1], l0, cands),
-            _VariantBuildSpec(f"{gid}_v2", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, cfg.unrelated_clauses, 2, e_cf, order_t, frozenset(), nodes[0], l0, cands),
-            _VariantBuildSpec(f"{gid}_v3", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, cfg.unrelated_clauses, 3, e_cf, order_t, frozenset(), nodes[1], l1, cands),
+            _VariantBuildSpec(f"{gid}_v0", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, actual_unrelated, 0, e_orig, order_t, frozenset(), nodes[0], l1, cands),
+            _VariantBuildSpec(f"{gid}_v1", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, actual_unrelated, 1, e_orig, order_t, frozenset(), nodes[1], l0, cands),
+            _VariantBuildSpec(f"{gid}_v2", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, actual_unrelated, 2, e_cf, order_t, frozenset(), nodes[0], l0, cands),
+            _VariantBuildSpec(f"{gid}_v3", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, actual_unrelated, 3, e_cf, order_t, frozenset(), nodes[1], l1, cands),
         )
         groups.append(
             DepthWorldGroup(gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, tuple(_render_depth_example(sp, tokenizer) for sp in specs))
@@ -691,10 +697,27 @@ def generate_atomic_syntax_suite(
     seed: int = 42,
 ) -> tuple[DepthWorldGroup, ...]:
     """Generate direct 1-hop counterfactual atomic suite in `template_name` for transfer checks."""
-    return generate_variable_unrelated_suite(
-        DepthSuiteConfig(split=split, depth=1, num_groups=num_groups, template_name=template_name, unrelated_clauses=0, seed=seed),
-        tokenizer,
-    )
+    topo = SPLIT_TOPOLOGY[split]
+    pool = _unified_nouns_for_split(split)
+    groups: list[DepthWorldGroup] = []
+    for idx in range(num_groups):
+        gen = _seeded_gen("atomic", split, template_name, seed, idx)
+        nodes = _sample_items(pool, 4, gen)
+        e_orig = _build_two_path_edges(nodes, 1, 0)
+        e_cf = _swap_two_path_edges(e_orig, 1)
+        order_t = _perm_indices(2, gen)
+        gid = f"atomic_{split}_{template_name}_g{idx:04d}"
+        cands = tuple(sorted((nodes[2], nodes[3])))
+        specs = (
+            _VariantBuildSpec(f"{gid}_v0", gid, "atomic", split, topo, template_name, 1, 0, 0, e_orig, order_t, frozenset(), nodes[0], nodes[3], cands),
+            _VariantBuildSpec(f"{gid}_v1", gid, "atomic", split, topo, template_name, 1, 0, 1, e_orig, order_t, frozenset(), nodes[1], nodes[2], cands),
+            _VariantBuildSpec(f"{gid}_v2", gid, "atomic", split, topo, template_name, 1, 0, 2, e_cf, order_t, frozenset(), nodes[0], nodes[2], cands),
+            _VariantBuildSpec(f"{gid}_v3", gid, "atomic", split, topo, template_name, 1, 0, 3, e_cf, order_t, frozenset(), nodes[1], nodes[3], cands),
+        )
+        groups.append(
+            DepthWorldGroup(gid, "atomic", split, topo, template_name, 1, tuple(_render_depth_example(sp, tokenizer) for sp in specs))
+        )
+    return tuple(groups)
 
 
 def _length_hist_by_depth(examples: tuple[DepthExample, ...]) -> dict[int, dict[int, int]]:
@@ -801,15 +824,14 @@ def _build_depth_probe_features(
     return x_len, x_qry, x_surf, x_adv
 
 
-def _query_and_recency_answer_baselines(
+def _query_recency_and_freq_baselines(
     train_examples: tuple[DepthExample, ...],
     dev_examples: tuple[DepthExample, ...],
-) -> tuple[float, float]:
+) -> tuple[float, float, float]:
     prior: dict[str, Counter[str]] = {}
     for ex in train_examples:
         prior.setdefault(ex.queried_entity, Counter())[ex.correct_answer] += 1
-    q_hits = 0.0
-    r_hits = 0.0
+    q_hits = r_hits = f_hits = 0.0
     for ex in dev_examples:
         counts = prior.get(ex.queried_entity, Counter())
         c_ok, c_bad = counts[ex.correct_answer], counts[ex.foil_answer]
@@ -817,8 +839,34 @@ def _query_and_recency_answer_baselines(
         p_ok = ex.context_text.rfind(f" {ex.correct_answer}.")
         p_bad = ex.context_text.rfind(f" {ex.foil_answer}.")
         r_hits += 1.0 if p_ok > p_bad else (0.5 if p_ok == p_bad else 0.0)
+        fin = Counter(cl.rstrip(".").split()[-1] for cl in ex.clauses)
+        f_ok, f_bad = fin[ex.correct_answer], fin[ex.foil_answer]
+        f_hits += 1.0 if f_ok > f_bad else (0.5 if f_ok == f_bad else 0.0)
     denom = float(len(dev_examples))
-    return q_hits / denom, r_hits / denom
+    return q_hits / denom, r_hits / denom, f_hits / denom
+
+
+def _one_hop_rel_deep_probe(
+    train_examples: tuple[DepthExample, ...],
+    dev_examples: tuple[DepthExample, ...],
+) -> float:
+    """Measure 1-hop `I[outdeg_R(dest_R(s)) > 0]` probe balanced accuracy on deep depths `{2, 3}`."""
+    def _feat_and_y(exs: tuple[DepthExample, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+        deep = [ex for ex in exs if ex.depth in {2, 3}]
+        feats = torch.zeros((len(deep), 1), dtype=torch.float64)
+        ys = torch.tensor([ex.depth - 2 for ex in deep], dtype=torch.long)
+        for row, ex in enumerate(deep):
+            q_verb = ex.query_text.split()[-1]
+            parsed = [(cl.split()[1], cl.rstrip(".").split()[-2], cl.rstrip(".").split()[-1]) for cl in ex.clauses]
+            dest = next((o for s, v, o in parsed if s == ex.queried_entity and v == q_verb), "")
+            feats[(row, 0)] = 1.0 if any(s == dest and v == q_verb for s, v, _ in parsed) else 0.0
+        return feats, ys
+
+    x_tr, y_tr = _feat_and_y(train_examples)
+    x_dv, y_dv = _feat_and_y(dev_examples)
+    if x_tr.shape[0] == 0 or x_dv.shape[0] == 0:
+        return 0.5
+    return _fit_eval_ridge_probe(x_tr, y_tr, x_dv, y_dv)
 
 
 def _is_121_histogram(hist: dict[int, int]) -> bool:
@@ -859,15 +907,18 @@ def audit_depth_surface_shortcuts(
     len_eq = all(h == tr_vals[0] for h in tr_vals) and all(h == dv_vals[0] for h in dv_vals)
     q_eq = len({ex.query_tokens for ex in (*train_examples, *dev_examples)}) == 1
     c_eq = len({ex.num_clauses for ex in (*train_examples, *dev_examples)}) == 1
-    len_acc, qry_acc, surf_acc, adv_acc = _score_all_depth_probes(train_examples, dev_examples)
-    q_ans_acc, rec_ans_acc = _query_and_recency_answer_baselines(train_examples, dev_examples)
+    probes = _score_all_depth_probes(train_examples, dev_examples)
+    deep_1hop_acc = _one_hop_rel_deep_probe(train_examples, dev_examples)
+    ans_base = _query_recency_and_freq_baselines(train_examples, dev_examples)
 
     passed = (
         len_eq
         and q_eq
         and c_eq
-        and max(len_acc, qry_acc, surf_acc, adv_acc) <= SURFACE_DEPTH_GATE_MAX + 1e-12
-        and math.isfinite(surf_acc)
+        and max(probes) <= SURFACE_DEPTH_GATE_MAX + 1e-12
+        and abs(ans_base[2] - 0.5) <= 0.05
+        and deep_1hop_acc <= 0.55
+        and math.isfinite(probes[2])
     )
     return DepthSurfaceAudit(
         train_length_hist_by_depth=tr_hist,
@@ -876,11 +927,13 @@ def audit_depth_surface_shortcuts(
         query_lengths_equal=q_eq,
         clause_counts_equal=c_eq,
         exact_121_proportions=all(_is_121_histogram(h) for h in (*tr_vals, *dv_vals)),
-        length_only_depth_acc=len_acc,
-        query_only_depth_acc=qry_acc,
-        surface_feature_depth_acc=surf_acc,
-        dest_role_adversarial_depth_acc=adv_acc,
-        query_only_answer_acc=q_ans_acc,
-        recency_answer_acc=rec_ans_acc,
+        length_only_depth_acc=probes[0],
+        query_only_depth_acc=probes[1],
+        surface_feature_depth_acc=probes[2],
+        dest_role_adversarial_depth_acc=probes[3],
+        one_hop_rel_deep_depth_acc=deep_1hop_acc,
+        query_only_answer_acc=ans_base[0],
+        recency_answer_acc=ans_base[1],
+        terminal_freq_answer_acc=ans_base[2],
         passed_surface_gate=passed,
     )

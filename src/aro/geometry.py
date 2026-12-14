@@ -35,8 +35,8 @@ def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -
         return cached
     if len(_STATIC_GEOM_CACHE) >= _MAX_STATIC_CACHE_ENTRIES:
         _STATIC_GEOM_CACHE.clear()
-    # Always build outside inference_mode so cached read-only masks remain safe for autograd backward.
-    with torch.inference_mode(mode=False), torch.no_grad():
+    # Positional arg required: PyTorch 2.15 Dynamo asserts `torch.inference_mode` receives 0 kwargs.
+    with torch.inference_mode(False), torch.no_grad():  # noqa: FBT003
         val = builder()
     _STATIC_GEOM_CACHE[key] = val
     return val

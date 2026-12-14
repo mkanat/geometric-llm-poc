@@ -615,7 +615,7 @@ def _build_two_flip_quad(
     s0, s1, extra_slot = _balanced_two_obj_slots(depths, seed_idx, gen, has_extra_obj=has_extra_obj)
     t0 = _make_obj_track(objs[0], depths[0], cands, seed_idx, s0)
     t1 = _make_obj_track(objs[1], depths[1], (cands[1], cands[0], cands[3], cands[2]), seed_idx + 1, s1)
-    ending = _ENDING_CYCLE[seed_idx % 4]
+    ending = _ENDING_CYCLE[(seed_idx + (seed_idx // 8)) % 4]
     m_order = _sample_items((0, 1), 2, gen)
     m_pair = (t0.flip[-1], t1.flip[-1]) if seed_idx % 2 == 0 else (t0.orig[-1], t1.orig[-1])
     ordered_m = tuple(((objs[0], m_pair[0]), (objs[1], m_pair[1]))[i] for i in m_order)
@@ -652,7 +652,7 @@ def _build_part311_quad(cfg: OverwriteConfig, seed_idx: int) -> _SharedWorldQuad
     s0_t, sl1, sl2 = _part311_slots(seed_idx)
     t0 = _make_obj_track(objs[0], 3, cands, seed_idx, s0_t)
     g0, f0 = t0.orig[-1], t0.flip[-1]
-    ending = _ENDING_CYCLE[seed_idx % 4]
+    ending = _ENDING_CYCLE[(seed_idx + (seed_idx // 8)) % 4]
     m_vals = (f0, g0, f0) if seed_idx % 2 == 0 else (g0, f0, g0)
     ordered_m = tuple(((objs[0], m_vals[0]), (objs[1], m_vals[1]), (objs[2], m_vals[2]))[i] for i in _sample_items((0, 1, 2), 3, gen))
 
@@ -675,7 +675,7 @@ def _build_depth1_u2_group(cfg: OverwriteConfig, group_idx: int, tokenizer: Toke
     cands, objs, gen = _sample_world_entities(cfg, "part111", group_idx)
     slot_order = ((2, 1, 0), (1, 2, 0), (2, 0, 1), (0, 2, 1))[group_idx % 4]
     m_order = _sample_items((0, 1), 2, gen)
-    ending = _ENDING_CYCLE[group_idx % 4]
+    ending = _ENDING_CYCLE[(group_idx + (group_idx // 8)) % 4]
     m_tag = (cands[1], cands[0]) if group_idx % 2 == 0 else (cands[0], cands[1])
 
     def _assemble(owner0: str, owner1: str) -> tuple[OverwriteEvent, ...]:

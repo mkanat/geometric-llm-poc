@@ -642,7 +642,14 @@ def _build_two_path_edges(nodes: Sequence[str], depth: int, unrelated: int) -> t
     p0 = (nodes[0], *nodes[2 : 2 + depth - 1], nodes[2 + 2 * (depth - 1)])
     p1 = (nodes[1], *nodes[2 + depth - 1 : 2 + 2 * (depth - 1)], nodes[3 + 2 * (depth - 1)])
     base_u = 4 + 2 * (depth - 1)
-    extra = [DepthEdge(nodes[base_u + 2 * k], nodes[base_u + 2 * k + 1], 10 + k) for k in range(unrelated)]
+    if unrelated >= 2:
+        extra = [
+            DepthEdge(p0[-1], nodes[base_u], 10),
+            DepthEdge(p1[-1], nodes[base_u + 1], 11),
+            *[DepthEdge(nodes[base_u + 2 + 2 * k], nodes[base_u + 3 + 2 * k], 12 + k) for k in range(unrelated - 2)],
+        ]
+    else:
+        extra = []
     return (
         *[DepthEdge(p0[i], p0[i + 1], 0) for i in range(depth)],
         *[DepthEdge(p1[i], p1[i + 1], 1) for i in range(depth)],
@@ -660,10 +667,10 @@ def _swap_two_path_edges(edges: tuple[DepthEdge, ...], depth: int) -> tuple[Dept
 
 
 def generate_variable_unrelated_suite(cfg: DepthSuiteConfig, tokenizer: Tokenizer) -> tuple[DepthWorldGroup, ...]:
-    """Crossed panel varying `extra_unrelated` on a 6-clause base so length varies equally by depth."""
+    """Crossed panel varying `extra_unrelated` on an 8-clause role-balanced base (`43/53/63` BPE)."""
     if cfg.depth not in {1, 2, 3} or cfg.unrelated_clauses < 0 or cfg.num_groups < 1:
         raise ValueError(f"Invalid config: {cfg}")
-    actual_unrelated = (6 - 2 * cfg.depth) + cfg.unrelated_clauses
+    actual_unrelated = (8 - 2 * cfg.depth) + cfg.unrelated_clauses
     panel = f"P{cfg.depth}_var_u{cfg.unrelated_clauses}"
     groups: list[DepthWorldGroup] = []
     for idx in range(cfg.num_groups):

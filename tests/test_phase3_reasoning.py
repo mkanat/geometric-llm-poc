@@ -220,7 +220,7 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
     )
     assert role_counts_fn(unmatched) == (0.0, 0.0, 0.0, 0.0)
 
-    # P{d}_var now equalizes length across depths 1-3 (`33/43/53` for `extra_unrelated in {0,2,4}`)!
+    # P{d}_var now equalizes length & role counts across depths 1-3 (`43/53/63` for `extra_unrelated in {0,2,4}`)!
     var_tr = tuple(
         ex
         for d in (1, 2, 3)
@@ -239,6 +239,7 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
     assert not aud_var.exact_121_proportions
     assert aud_var.length_histograms_equal
     assert aud_var.length_only_depth_acc == pytest.approx(1.0 / 3.0)
+    assert aud_var.dest_role_adversarial_depth_acc == pytest.approx(1.0 / 3.0)
 
 
 def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:

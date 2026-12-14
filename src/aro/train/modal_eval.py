@@ -85,12 +85,7 @@ if TYPE_CHECKING:
     from aro.train.deep_reasoning_metrics import SuiteMetrics
 
 eval_app = modal.App("aro-eval")
-_eval_image = build_modal_image().env(
-    {
-        "TORCHINDUCTOR_CACHE_DIR": "/tmp/.compile_cache_eval/inductor",  # noqa: S108
-        "TRITON_CACHE_DIR": "/tmp/.compile_cache_eval/triton",  # noqa: S108
-    }
-)
+_eval_image = build_modal_image()
 _data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True, version=2)
 _runs_vol = modal.Volume.from_name(RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 

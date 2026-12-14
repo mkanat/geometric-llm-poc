@@ -141,11 +141,16 @@ def adamw_is_fused(opt: torch.optim.Optimizer) -> bool:
 
 
 def ensure_adamw_fused_flag(opt: torch.optim.Optimizer, *, expected_fused: bool) -> None:
-    """Restore `fused` group flag after `load_state_dict` so resumed AdamW checkpoints stay fused."""
+    """Restore `fused` group flag and align `step` tensor device after `load_state_dict`."""
     if not isinstance(opt, torch.optim.AdamW):
         return
     for group in opt.param_groups:
         group["fused"] = expected_fused
+        for param in cast("list[Tensor]", group["params"]):
+            st = cast("dict[str, object]", opt.state.get(param, {}))
+            step_t = st.get("step")
+            if isinstance(step_t, torch.Tensor):
+                st["step"] = step_t.to(device=param.device if expected_fused else torch.device("cpu"))
 
 
 def _per_point_adamw_update(

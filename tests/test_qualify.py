@@ -457,11 +457,19 @@ def test_verify_training_parity_adamw_fault_and_non_adamw_gpt() -> None:
 
 
 def test_extended_transcendental_ops_and_relative_translation_magnitude() -> None:
-    x = torch.tensor([1.0, 2.0], dtype=torch.float32)
-    assert any("pow.Scalar" in op for op in audit_pure_forward_ops(lambda: torch.pow(2.0, x), expected_dtype=torch.float32)[1].transcendental_ops)
-    assert any("logsumexp" in op for op in audit_pure_forward_ops(lambda: torch.logsumexp(x, dim=-1), expected_dtype=torch.float32)[1].transcendental_ops)
-    assert any("exp_" in op for op in audit_pure_forward_ops(lambda: x.clone().exp_(), expected_dtype=torch.float32)[1].transcendental_ops)
-    assert any("pow_" in op for op in audit_pure_forward_ops(lambda: x.clone().pow_(1.5), expected_dtype=torch.float32)[1].transcendental_ops)
+    x = torch.tensor([0.25, 0.75], dtype=torch.float32)
+    for fn_bad in (
+        lambda: torch.pow(2.0, x),
+        lambda: torch.logsumexp(x, dim=-1),
+        lambda: x.clone().exp_(),
+        lambda: x.clone().pow_(1.5),
+        lambda: x.clone().logit_(),
+        lambda: torch.nn.functional.softplus(x),
+        lambda: x.logcumsumexp(-1),
+        lambda: torch.nn.functional.logsigmoid(x),
+        lambda: torch.asinh(x),
+    ):
+        assert audit_pure_forward_ops(fn_bad, expected_dtype=torch.float32)[1].transcendental_ops
     assert audit_pure_forward_ops(lambda: x.clone().pow_(2.0), expected_dtype=torch.float32)[1].transcendental_ops == ()
     seed_all(42)
     wf = _pure_wf_model().eval()

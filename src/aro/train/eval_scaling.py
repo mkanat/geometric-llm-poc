@@ -271,14 +271,42 @@ class _LMPanelAccum:
     rare_cnt: int = 0
 
 
+def _select_valid_target_indices(
+    yb_flat: Tensor,
+    max_remaining: int,
+    token_byte_lengths: tuple[int, ...] | None,
+) -> Tensor:
+    keep = torch.ones_like(yb_flat, dtype=torch.bool)
+    if token_byte_lengths is not None:
+        bl_t = torch.tensor(token_byte_lengths, dtype=torch.long)
+        keep &= bl_t[yb_flat] > 0
+    return torch.nonzero(keep, as_tuple=False).squeeze(-1)[:max_remaining]
+
+
+def _accum_freq_rare_nll(
+    sel_nll: Tensor,
+    sel_y: Tensor,
+    freq_mask: Tensor,
+    rare_mask: Tensor,
+    acc: _LMPanelAccum,
+) -> None:
+    is_freq, is_rare = freq_mask[sel_y], rare_mask[sel_y]
+    if bool(is_freq.any().item()):
+        acc.freq_nll += float(sel_nll[is_freq].sum().item())
+        acc.freq_cnt += int(is_freq.sum().item())
+    if bool(is_rare.any().item()):
+        acc.rare_nll += float(sel_nll[is_rare].sum().item())
+        acc.rare_cnt += int(is_rare.sum().item())
+
+
 def _score_lm_window_chunk(
     model: AROLanguageModel | StandardGPTBaseline,
     dev_data: Tensor,
-    window_range: tuple[int, int, int],
+    window_range: tuple[int, int, int, int],
     masks_and_bytes: tuple[Tensor, Tensor, tuple[int, ...] | None],
     acc: _LMPanelAccum,
 ) -> None:
-    w0, w1, seq_len = window_range
+    w0, w1, seq_len, max_targets = window_range
     freq_mask, rare_mask, token_byte_lengths = masks_and_bytes
     dev = module_device(model)
     xb = torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(w0, w1)], dim=0).to(
@@ -288,21 +316,18 @@ def _score_lm_window_chunk(
         [dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(w0, w1)], dim=0
     ).to(device=dev, dtype=torch.long)
     lps = _forward_log_probs(model, xb)
-    tok_nll = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).cpu()
-    yb_cpu = yb.cpu()
-    acc.total_nll += float(tok_nll.sum().item())
-    acc.total_ok += int((lps.argmax(dim=-1).cpu() == yb_cpu).sum().item())
-    acc.total_toks += int(yb_cpu.numel())
+    yb_flat = yb.cpu().reshape(-1)
+    valid_idx = _select_valid_target_indices(yb_flat, max_targets - acc.total_toks, token_byte_lengths)
+    if valid_idx.numel() == 0:
+        return
+    sel_nll = (-lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).cpu().reshape(-1))[valid_idx]
+    sel_y = yb_flat[valid_idx]
+    acc.total_nll += float(sel_nll.sum().item())
+    acc.total_ok += int((lps.argmax(dim=-1).cpu().reshape(-1)[valid_idx] == sel_y).sum().item())
+    acc.total_toks += int(sel_y.numel())
     if token_byte_lengths is not None:
-        acc.total_bytes += exact_target_utf8_bytes(yb_cpu, token_byte_lengths)
-    is_freq = freq_mask[yb_cpu]
-    is_rare = rare_mask[yb_cpu]
-    if bool(is_freq.any().item()):
-        acc.freq_nll += float(tok_nll[is_freq].sum().item())
-        acc.freq_cnt += int(is_freq.sum().item())
-    if bool(is_rare.any().item()):
-        acc.rare_nll += float(tok_nll[is_rare].sum().item())
-        acc.rare_cnt += int(is_rare.sum().item())
+        acc.total_bytes += exact_target_utf8_bytes(sel_y, token_byte_lengths)
+    _accum_freq_rare_nll(sel_nll, sel_y, freq_mask, rare_mask, acc)
 
 
 @torch.no_grad()
@@ -316,7 +341,8 @@ def evaluate_fast_lm_panel(
     pcfg = FastLMPanelConfig() if cfg is None else cfg
     _ = model.eval()
     max_windows = max(1, (int(dev_data.numel()) - 1) // pcfg.seq_len)
-    num_windows = min(max_windows, max(1, pcfg.num_targets // pcfg.seq_len))
+    needed_windows = (pcfg.num_targets + pcfg.seq_len - 1) // pcfg.seq_len
+    num_windows = min(max_windows, max(1, needed_windows))
     freq_mask, rare_mask, bucket_def = _compute_freq_masks(
         dev_data, model.cfg.vocab_size, pcfg.freq_token_ids
     )
@@ -325,7 +351,7 @@ def evaluate_fast_lm_panel(
         _score_lm_window_chunk(
             model,
             dev_data,
-            (w0, min(num_windows, w0 + pcfg.batch_size), pcfg.seq_len),
+            (w0, min(num_windows, w0 + pcfg.batch_size), pcfg.seq_len, pcfg.num_targets),
             (freq_mask, rare_mask, pcfg.token_byte_lengths),
             acc,
         )
@@ -1067,10 +1093,15 @@ class UniversalAttentionReport:
     per_layer_entropy: tuple[float, ...]
     per_head_entropy: tuple[tuple[float, ...], ...]
     per_layer_weighted_dist: tuple[float, ...]
+    per_head_weighted_dist: tuple[tuple[float, ...], ...]
     per_layer_dist_p50: tuple[float, ...]
+    per_head_dist_p50: tuple[tuple[float, ...], ...]
     per_layer_dist_p90: tuple[float, ...]
+    per_head_dist_p90: tuple[tuple[float, ...], ...]
     per_layer_self_attn_mass: tuple[float, ...]
+    per_head_self_attn_mass: tuple[tuple[float, ...], ...]
     per_layer_gt128_mass: tuple[float, ...]
+    per_head_gt128_mass: tuple[tuple[float, ...], ...]
     sdpa_parity_diff: float
 
 
@@ -1106,38 +1137,74 @@ class SuiteRecursiveDiagnostics:
     mean_dir_inv: float
 
 
-def _alpha_quantile_dist(alpha: Tensor, delta_1d: Tensor, q: float) -> float:
-    """Compute mean attention-weighted relative-distance quantile `q` over `(B, H, L, L)`."""
-    # Sort causal distances per row in ascending order (already monotone from diagonal leftward).
-    b_sz, h_sz, seq_len, _ = alpha.shape
-    vals: list[float] = []
-    for pos in range(seq_len):
-        # Relative distances from `pos` to `0..pos`: d = pos - j -> reversed gives 0..pos.
-        w_rev = alpha[:, :, pos, : pos + 1].flip(-1)
-        cdf = w_rev.cumsum(dim=-1)
-        idx = (cdf >= q).to(torch.long).argmax(dim=-1)
-        vals.append(float(delta_1d[idx].mean().item()))
-    return sum(vals) / float(max(1, len(vals))) if b_sz * h_sz > 0 else 0.0
+@dataclass(frozen=True, slots=True)
+class _LayerAttnRow:
+    ent_layer: float
+    ent_heads: tuple[float, ...]
+    wdist_layer: float
+    wdist_heads: tuple[float, ...]
+    p50_layer: float
+    p50_heads: tuple[float, ...]
+    p90_layer: float
+    p90_heads: tuple[float, ...]
+    self_layer: float
+    self_heads: tuple[float, ...]
+    gt128_layer: float
+    gt128_heads: tuple[float, ...]
+
+
+def _vec_to_tuple(t: Tensor) -> tuple[float, ...]:
+    return tuple(float(t[i].item()) for i in range(t.numel()))
+
+
+def _gt128_stats(a: Tensor, gt128_w: Tensor) -> tuple[float, tuple[float, ...]]:
+    if a.shape[-1] > 129:
+        gt_bhl = (a[:, :, 129:, :] * gt128_w[:, :, 129:, :]).sum(dim=-1)
+        return float(gt_bhl.mean().item()), _vec_to_tuple(gt_bhl.mean(dim=(0, 2)))
+    return 0.0, (0.0,) * int(a.shape[1])
 
 
 def _summarize_layer_alpha(
     a_raw: Tensor,
-    pos: Tensor,
-    masks: tuple[Tensor, Tensor, Tensor, Tensor],
-) -> tuple[float, tuple[float, ...], float, float, float, float, float]:
-    delta_mat, denom, diag_mask, gt128_w = masks
-    a = a_raw.to(pos.dtype).clamp_min(1e-12)
-    ent_bhl = -(a * a.log()).sum(dim=-1) / denom
-    per_h = ent_bhl.mean(dim=(0, 2))
-    return (
-        float(ent_bhl.mean().item()),
-        tuple(float(per_h[i].item()) for i in range(per_h.numel())),
-        float((a * delta_mat).sum(dim=-1).mean().item()),
-        _alpha_quantile_dist(a, pos, 0.50),
-        _alpha_quantile_dist(a, pos, 0.90),
-        float(a.masked_select(diag_mask).mean().item()),
-        float((a * gt128_w).sum(dim=-1).mean().item()),
+    dist_idx: tuple[Tensor, Tensor],
+    masks: tuple[Tensor, Tensor, Tensor],
+) -> _LayerAttnRow:
+    """Vectorized exact-zero causal attention summary (no Python pos loop; log clamp only in entropy)."""
+    idx_j, valid_d = dist_idx
+    delta_mat, denom, gt128_w = masks
+    a = a_raw.to(delta_mat.dtype)
+    ent_bhl = -(a * a.clamp_min(1e-12).log()).sum(dim=-1) / denom
+    wdist_bhl = (a * delta_mat).sum(dim=-1)
+    self_bhl = torch.diagonal(a, dim1=-2, dim2=-1)
+    cdf = a.gather(dim=-1, index=idx_j.expand_as(a)).masked_fill(~valid_d, 0.0).cumsum(dim=-1)
+    p50_bhl = (cdf >= 0.50).to(torch.long).argmax(dim=-1).to(delta_mat.dtype)
+    p90_bhl = (cdf >= 0.90).to(torch.long).argmax(dim=-1).to(delta_mat.dtype)
+    gt_layer, gt_heads = _gt128_stats(a, gt128_w)
+    return _LayerAttnRow(
+        ent_layer=float(ent_bhl.mean().item()),
+        ent_heads=_vec_to_tuple(ent_bhl.mean(dim=(0, 2))),
+        wdist_layer=float(wdist_bhl.mean().item()),
+        wdist_heads=_vec_to_tuple(wdist_bhl.mean(dim=(0, 2))),
+        p50_layer=float(p50_bhl.mean().item()),
+        p50_heads=_vec_to_tuple(p50_bhl.mean(dim=(0, 2))),
+        p90_layer=float(p90_bhl.mean().item()),
+        p90_heads=_vec_to_tuple(p90_bhl.mean(dim=(0, 2))),
+        self_layer=float(self_bhl.mean().item()),
+        self_heads=_vec_to_tuple(self_bhl.mean(dim=(0, 2))),
+        gt128_layer=gt_layer,
+        gt128_heads=gt_heads,
     )
+
+
+def _extract_model_alphas(
+    model: AROLanguageModel | StandardGPTBaseline,
+    xb: Tensor,
+) -> tuple[str, tuple[Tensor, ...], float]:
+    if isinstance(model, AROLanguageModel):
+        ws = model.forward_with_workspace(xb, include_log_probs=False)
+        return "aro", tuple(d.alpha.detach() for d in ws.layer_diagnostics), 0.0
+    _, alphas, sdpa_diff = model.forward_with_attention_diagnostics(xb)
+    return "gpt", alphas, sdpa_diff
 
 
 @torch.no_grad()
@@ -1152,34 +1219,36 @@ def measure_universal_attention_diagnostics(
         dev = module_device(model)
         xb = probe_ids.to(device=dev, dtype=torch.long)
         seq_len = int(xb.shape[1])
-        if isinstance(model, AROLanguageModel):
-            ws = model.forward_with_workspace(xb, include_log_probs=False)
-            alphas = tuple(d.alpha.detach() for d in ws.layer_diagnostics)
-            kind, sdpa_diff = "aro", 0.0
-        else:
-            _, alphas, sdpa_diff = model.forward_with_attention_diagnostics(xb)
-            kind = "gpt"
-
+        kind, alphas, sdpa_diff = _extract_model_alphas(model, xb)
         wd = work_float_dtype(alphas[0].dtype) if alphas else torch.float32
         pos = torch.arange(seq_len, device=dev, dtype=wd)
+        pos_l = torch.arange(seq_len, device=dev, dtype=torch.long)
+        dist_idx = (
+            (pos_l.unsqueeze(1) - pos_l.unsqueeze(0)).clamp_min(0).view(1, 1, seq_len, seq_len),
+            (pos_l.unsqueeze(0) <= pos_l.unsqueeze(1)).view(1, 1, seq_len, seq_len),
+        )
         delta_mat = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs().view(1, 1, seq_len, seq_len)
         masks = (
             delta_mat,
             torch.log(pos + 1.0).clamp_min(1.0).view(1, 1, seq_len),
-            torch.eye(seq_len, device=dev, dtype=torch.bool).view(1, 1, seq_len, seq_len),
             (delta_mat > 128.0).to(wd),
         )
-        rows = [_summarize_layer_alpha(a, pos, masks) for a in alphas]
+        rows = [_summarize_layer_alpha(a, dist_idx, masks) for a in alphas]
         return UniversalAttentionReport(
             model_kind=kind,
             seq_len=seq_len,
-            per_layer_entropy=tuple(r[0] for r in rows),
-            per_head_entropy=tuple(r[1] for r in rows),
-            per_layer_weighted_dist=tuple(r[2] for r in rows),
-            per_layer_dist_p50=tuple(r[3] for r in rows),
-            per_layer_dist_p90=tuple(r[4] for r in rows),
-            per_layer_self_attn_mass=tuple(r[5] for r in rows),
-            per_layer_gt128_mass=tuple(r[6] for r in rows),
+            per_layer_entropy=tuple(r.ent_layer for r in rows),
+            per_head_entropy=tuple(r.ent_heads for r in rows),
+            per_layer_weighted_dist=tuple(r.wdist_layer for r in rows),
+            per_head_weighted_dist=tuple(r.wdist_heads for r in rows),
+            per_layer_dist_p50=tuple(r.p50_layer for r in rows),
+            per_head_dist_p50=tuple(r.p50_heads for r in rows),
+            per_layer_dist_p90=tuple(r.p90_layer for r in rows),
+            per_head_dist_p90=tuple(r.p90_heads for r in rows),
+            per_layer_self_attn_mass=tuple(r.self_layer for r in rows),
+            per_head_self_attn_mass=tuple(r.self_heads for r in rows),
+            per_layer_gt128_mass=tuple(r.gt128_layer for r in rows),
+            per_head_gt128_mass=tuple(r.gt128_heads for r in rows),
             sdpa_parity_diff=sdpa_diff,
         )
     finally:
@@ -1272,32 +1341,33 @@ def _update_recursive_accum(
 def _score_recursive_chunk(
     model: AROLanguageModel,
     chunk: Sequence[tuple[Sequence[int], int, int]],
-    req_hops: int,
+    req_hops: int | None,
     acc: _SuiteRecAccum,
 ) -> None:
     dev = model.token_emb.device
     xb = torch.zeros((len(chunk), max(len(it[0]) for it in chunk)), dtype=torch.long, device=dev)
     for i, (ids_i, _, _) in enumerate(chunk):
         xb[i, : len(ids_i)] = torch.tensor(ids_i, dtype=torch.long, device=dev)
-    tr, _, _, _, v_scale, _ = model.trace_recursive_branch(
-        xb, recursive_options=RecursiveRunOptions(n_hops=req_hops)
+    opt = RecursiveRunOptions(n_hops=req_hops) if req_hops is not None else None
+    tr, pred_flat, pred_blend, eff_alpha, v_scale, _ = model.trace_recursive_branch(
+        xb, recursive_options=opt
     )
     idx = (
         torch.arange(len(chunk), device=dev),
         torch.tensor([len(it[0]) - 1 for it in chunk], dtype=torch.long, device=dev),
     )
-    ht = tr.hop_traces[req_hops - 1]
-    hop_pts, conf_ans = ht.pred_pts[idx], ht.match_conf[idx]
-    flat_ans = model.run_flat_pathway(xb)[0][idx]
-    fin_pts, alpha_ans = model.blend_recursive_output(
-        flat_ans.unsqueeze(1), hop_pts.unsqueeze(1), conf_ans.unsqueeze(1)
-    )
+    ht = tr.hop_traces[req_hops - 1] if req_hops is not None else tr.hop_traces[-1]
     d2_triple = (
-        model.normalized_vocab_dist_sq(flat_ans.unsqueeze(1), model.token_emb, v_scale)[:, 0, :],
-        model.normalized_vocab_dist_sq(hop_pts.unsqueeze(1), model.token_emb, v_scale)[:, 0, :],
-        model.normalized_vocab_dist_sq(fin_pts, model.token_emb, v_scale)[:, 0, :],
+        model.normalized_vocab_dist_sq(pred_flat[idx].unsqueeze(1), model.token_emb, v_scale)[:, 0, :],
+        model.normalized_vocab_dist_sq(tr.pred_pts[idx].unsqueeze(1), model.token_emb, v_scale)[:, 0, :],
+        model.normalized_vocab_dist_sq(pred_blend[idx].unsqueeze(1), model.token_emb, v_scale)[:, 0, :],
     )
-    _update_recursive_accum(chunk, d2_triple, (alpha_ans, conf_ans, ht.dispersion[idx], ht.dir_weights[idx]), acc)
+    _update_recursive_accum(
+        chunk,
+        d2_triple,
+        (eff_alpha[idx].unsqueeze(1), tr.match_conf[idx], ht.dispersion[idx], ht.dir_weights[idx]),
+        acc,
+    )
 
 
 @torch.no_grad()
@@ -1305,10 +1375,10 @@ def measure_suite_recursive_diagnostics(
     model: AROLanguageModel,
     items: Sequence[tuple[Sequence[int], int, int]],
     *,
-    req_hops: int,
+    req_hops: int | None = None,
     batch_size: int = 16,
 ) -> SuiteRecursiveDiagnostics:
-    """Measure unblended endpoint vs. flat vs. blended accuracy, flips, gate, and hop diagnostics."""
+    """Measure production/oracle unblended endpoint vs. flat vs. blended accuracy, flips & gate."""
     if model.recursive_branch is None:
         raise ValueError("measure_suite_recursive_diagnostics requires a model with recursive_branch")
     if not items:
@@ -1320,9 +1390,10 @@ def measure_suite_recursive_diagnostics(
         for b0 in range(0, len(items), batch_size):
             _score_recursive_chunk(model, items[b0 : b0 + batch_size], req_hops, acc)
         denom = float(len(items))
+        eff_hops = model.cfg.recursive_hops if req_hops is None else req_hops
         return SuiteRecursiveDiagnostics(
             num_examples=len(items),
-            req_hops=req_hops,
+            req_hops=eff_hops,
             flat_acc=acc.flat_ok / denom,
             unblended_endpoint_acc=acc.ep_ok / denom,
             blended_acc=acc.blend_ok / denom,

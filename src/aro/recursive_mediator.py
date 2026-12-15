@@ -890,19 +890,32 @@ class _EvidenceWriteGate(nn.Module):
         self.use_null_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.20)))
         self.beta_use_raw = nn.Parameter(torch.tensor(_inv_alg_temp(3.0)))
 
-    def write_gate(self, z_c: Tensor, d_c: Tensor, g_norm: Tensor, d_star: Tensor, u_disp: Tensor) -> Tensor:
-        """Compute selective write gate `g_i in (0, 1)` (near 0 on generic text or high dispersion)."""
+    def decompose_write_gate(
+        self,
+        z_c: Tensor,
+        d_c: Tensor,
+        g_norm: Tensor,
+        d_star: Tensor,
+        u_disp: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Return `(d_star, lambda_u_disp, trig_pen, c_use, c_null, gate_conf)` with production math."""
         wd = d_star.dtype
         use_z = _project_heads(self.w_use_z, z_c) + _project_heads(self.w_use_d, d_c)
         trig_pen = safe_div((use_z.to(wd) ** 2).sum(dim=(-2, -1)), g_norm).squeeze(1)
         pos0_mask = (torch.arange(d_star.shape[1], device=d_star.device) == 0).to(wd).unsqueeze(0)
-        c_use = d_star + alg_positive(self.lambda_disp_raw.to(wd)) * u_disp + trig_pen + 100.0 * pos0_mask
+        lambda_u_disp = alg_positive(self.lambda_disp_raw.to(wd)) * u_disp
+        c_use = d_star + lambda_u_disp + trig_pen + 100.0 * pos0_mask
         c_null = alg_positive(self.use_null_raw.to(wd)).view(1, 1).expand_as(c_use)
-        return alg_gap_weights(
+        gate_conf = alg_gap_weights(
             torch.stack([c_use, c_null], dim=-1),
             _alg_temp(self.beta_use_raw.to(wd)),
             log2_power=self.gate_log2_power,
         )[:, :, 0]
+        return d_star, lambda_u_disp, trig_pen, c_use, c_null, gate_conf
+
+    def write_gate(self, z_c: Tensor, d_c: Tensor, g_norm: Tensor, d_star: Tensor, u_disp: Tensor) -> Tensor:
+        """Compute selective write gate `g_i in (0, 1)` (near 0 on generic text or high dispersion)."""
+        return self.decompose_write_gate(z_c, d_c, g_norm, d_star, u_disp)[-1]
 
 
 @dataclass(frozen=True, slots=True)

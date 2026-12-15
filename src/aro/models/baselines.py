@@ -328,19 +328,30 @@ class StandardGPTBaseline(nn.Module):
         self,
         token_ids: Tensor,
     ) -> tuple[Tensor, tuple[Tensor, ...], float]:
-        """Return `(logits, per_layer_alphas, max_sdpa_parity_diff)` in eval mode."""
+        """Return `(ref_logits, per_layer_alphas, max_layer_sdpa_parity_diff)` in eval mode."""
         was_train = self.training
         _ = self.eval()
         try:
-            ref_logits = self.forward(token_ids)
-            h = self.token_emb[token_ids]
+            h_ref = self.token_emb[token_ids]
             alphas: list[Tensor] = []
+            max_diff = 0.0
             for layer in self._typed_layers:
-                h, alpha = layer.forward_with_alpha(h)
+                h_next = layer.forward(h_ref)
+                h_diag, alpha = layer.forward_with_alpha(h_ref)
+                if not (
+                    bool(torch.isfinite(h_next).all().item())
+                    and bool(torch.isfinite(h_diag).all().item())
+                    and bool(torch.isfinite(alpha).all().item())
+                ):
+                    max_diff = float("inf")
+                else:
+                    max_diff = max(max_diff, float((h_next - h_diag).abs().max().item()))
                 alphas.append(alpha)
-            diag_logits = fn.linear(self.norm_out.forward(h), self.token_emb)
-            max_diff = float((ref_logits - diag_logits).abs().max().item())
-            return diag_logits, tuple(alphas), max_diff
+                h_ref = h_next
+            ref_logits = fn.linear(self.norm_out.forward(h_ref), self.token_emb)
+            if not bool(torch.isfinite(ref_logits).all().item()):
+                max_diff = float("inf")
+            return ref_logits, tuple(alphas), max_diff
         finally:
             _ = self.train(was_train)
 

@@ -43,6 +43,7 @@ from aro.telemetry import (
     reconcile_counters_dict,
     reconcile_telemetry_lineage,
     recover_completed_telemetry_records,
+    recover_telemetry_records,
     run_with_preserved_rng_and_mode,
     uncapped_ppl,
     utc_now_iso,
@@ -62,6 +63,10 @@ from aro.train.eval_scaling import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+_SHA_A = "a" * 64
+_SHA_B = "b" * 64
+_SHA_C = "c" * 64
+
 
 def _valid_record(
     *,
@@ -78,8 +83,8 @@ def _valid_record(
         probe_token_ids_sha256=hash_token_ids([1, 2, 3]),
         mask_rule="causal",
         position_selection="all",
-        tokenizer_sha256="toksha",
-        panel_sha256="pansha",
+        tokenizer_sha256=_SHA_A,
+        panel_sha256=_SHA_B,
         frequency_bucket_def="frozen_256_vs_complement",
         model_mode="eval",
         precision="fp32",
@@ -125,9 +130,9 @@ def _valid_record(
         status="completed",
         created_utc=now,
         updated_utc=now,
-        checkpoint_sha256="cksha",
-        parent_checkpoint_sha256=None,
-        config_sha256="cfgsha",
+        checkpoint_sha256=_SHA_A,
+        parent_checkpoint_sha256=_SHA_B if pred_id else None,
+        config_sha256=_SHA_C,
         probe_identities={"dev": asdict(probe)},
         counters=counters,
         bpb_accounting={"dev": bpb},
@@ -148,7 +153,9 @@ def _invalid_header_record() -> dict[str, object]:
         "attempt_id": " ",
         "created_utc": "",
         "updated_utc": "",
-        "config_sha256": "",
+        "config_sha256": "?",
+        "checkpoint_sha256": "bad",
+        "parent_checkpoint_sha256": "bad_parent",
         "is_diagnostic_repro": "no",
         "model_kind": "other",
         "run_kind": "invalid_kind",
@@ -208,12 +215,21 @@ def test_validation_headers_counters_bpb_and_sim() -> None:
 
     eval_rec = _valid_record(run_name="eval_a", attempt_id="att_e", run_kind="eval")
     assert validate_telemetry_record(eval_rec) == ()
-    bad_eval = dict(eval_rec, counters={"phase": "eval"})
-    assert any("counters=None" in e for e in validate_telemetry_record(bad_eval))
+    assert any("counters=None" in e for e in validate_telemetry_record(dict(eval_rec, counters={"phase": "eval"})))
+    assert any("non-empty probe_identities" in e for e in validate_telemetry_record(dict(eval_rec, probe_identities={})))
+    assert any("must be a dict" in e for e in validate_telemetry_record(dict(eval_rec, probe_identities={"k": "bad"})))
+    assert any("checkpoint_sha256" in e for e in validate_telemetry_record(dict(eval_rec, checkpoint_sha256=None)))
+    assert any(
+        "non-finite float" in e
+        for e in validate_telemetry_record(
+            dict(eval_rec, observables={"nested": make_observable_slot("applicable", {"xs": [1.0, float("nan")]})})
+        )
+    )
 
     errs = validate_telemetry_record(_invalid_header_record())
     assert any("run_kind invalid" in e for e in errs)
-    assert len(errs) >= 13
+    assert any("parent_checkpoint_sha256" in e for e in errs)
+    assert len(errs) >= 15
 
     assert len(reconcile_counters_dict({"phase": "bad", "interval_steps": -1})) >= 2
     bad_c = {
@@ -231,6 +247,9 @@ def test_validation_headers_counters_bpb_and_sim() -> None:
     assert len(reconcile_counters_dict(bad_c)) >= 6
     assert any("predecessor_run_id" in e for e in reconcile_counters_dict(dict(bad_c, predecessor_run_id=None)))
 
+
+def test_validation_bpb_and_sim_edge_cases() -> None:
+    rec = _valid_record()
     bpb_bad = dict(
         rec,
         bpb_accounting={
@@ -336,9 +355,12 @@ def test_atomic_persistence_and_recovery(
     assert commits == [1]
     assert load_telemetry_record(p1)["run_name"] == "run_a"
 
-    p2 = out_dir / "r2.json"
-    sha2 = write_telemetry_atomic(p2, _valid_record(run_name="run_a2", attempt_id="att_a2"))
-    assert len(sha2) == 64
+    with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+        _ = write_telemetry_atomic(p1, rec)
+    assert len(write_telemetry_atomic(p1, rec, overwrite=True)) == 64
+
+    fail_rec = dict(_valid_record(run_name="run_fail_num", attempt_id="att_fn", run_kind="eval"), status="numerical_failure")
+    _ = write_telemetry_atomic(out_dir / "r_fail_num.json", fail_rec)
 
     with pytest.raises(ValueError, match="Invalid telemetry"):
         _ = write_telemetry_atomic(out_dir / "bad.json", bad_hdr)
@@ -356,9 +378,15 @@ def test_atomic_persistence_and_recovery(
     _ = (out_dir / "list.json").write_text("[1,2,3]", encoding="utf-8")
     _ = (out_dir / "invalid_schema.json").write_text(json.dumps(bad_hdr), encoding="utf-8")
     _ = (out_dir / ".leftover.tmp").write_text("partial", encoding="utf-8")
+
+    comp, failed, corrupt = recover_telemetry_records(out_dir)
+    assert len(comp) == 1
+    assert len(failed) == 1
+    assert len(corrupt) == 3
+
     recovered, rec_errs = recover_completed_telemetry_records(out_dir)
-    assert len(recovered) == 2
-    assert len(rec_errs) == 3
+    assert len(recovered) == 1
+    assert len(rec_errs) == 4
 
 
 def test_lineage_reconciliation() -> None:
@@ -367,17 +395,22 @@ def test_lineage_reconciliation() -> None:
     eval_rec = _valid_record(run_name="eval_a", attempt_id="att_e", run_kind="eval")
     seg2_ok = _valid_record(run_name="run_b", attempt_id="att_2", predecessor=("run_a", 100, 4))
     seg2_bad = _valid_record(run_name="run_c", attempt_id="att_3", predecessor=("run_a", 99, 3))
-    seg_pred_eval = _valid_record(
-        run_name="run_d", attempt_id="att_4", predecessor=("eval_a", 0, 0)
-    )
+    seg_pred_eval = _valid_record(run_name="run_d", attempt_id="att_4", predecessor=("eval_a", 0, 0))
+    seg_missing_pred = _valid_record(run_name="run_e", attempt_id="att_5", predecessor=("ghost_run", 10, 1))
+    seg_ext_pred = _valid_record(run_name="run_f", attempt_id="att_6", predecessor=("ext_root", 10, 1))
+    dup_run = _valid_record(run_name="run_a", attempt_id="att_dup_run")
     diag = _valid_record(run_name="run_a_diag", attempt_id="att_diag", is_diagnostic_repro=True)
     dup = _valid_record(run_name="run_dup", attempt_id="att_1")
     prim, diags, lin_errs = reconcile_telemetry_lineage(
-        [rec, seg2_ok, seg2_bad, seg_pred_eval, diag, dup, eval_rec, bad_hdr]
+        [rec, seg2_ok, seg2_bad, seg_pred_eval, seg_missing_pred, seg_ext_pred, dup_run, diag, dup, eval_rec, bad_hdr],
+        external_predecessors=frozenset({"ext_root"}),
     )
-    assert len(prim) == 5
+    assert len(prim) == 7
     assert len(diags) == 1
     assert any("duplicate attempt_id" in e for e in lin_errs)
+    assert any("duplicate primary run_name" in e for e in lin_errs)
+    assert any("missing predecessor_run_id 'ghost_run'" in e for e in lin_errs)
+    assert not any("ext_root" in e for e in lin_errs)
     assert any("predecessor_cumulative_steps" in e for e in lin_errs)
     assert any("predecessor_cumulative_clips" in e for e in lin_errs)
     assert any("has no counters" in e for e in lin_errs)
@@ -403,12 +436,24 @@ def test_warnings_and_grad_diagnostics() -> None:
     )
     assert len(warns) == 11
 
-    assert classify_param_module("token_emb") == "embedding"
-    assert classify_param_module("witness_layer.alpha") == "witness"
-    assert classify_param_module("recursive_branch.w") == "recursive"
-    assert classify_param_module("log_gamma") == "readout"
-    assert classify_param_module("layers.0.attn.q") == "backbone_attn"
-    assert classify_param_module("layers.0.ffn.w1") == "backbone_ffn"
+    aro_full = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32,
+            max_seq_len=32,
+            num_channels=4,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            use_witness=True,
+            use_recursive_mediator=True,
+            scalar_dim=8,
+        )
+    )
+    aro_buckets = {n: classify_param_module(n) for n, _ in aro_full.named_parameters()}
+    assert "other" not in aro_buckets.values()
+    assert aro_buckets["layers.0.geom_ffn.w1"] == "backbone_ffn"
+    assert aro_buckets["recursive_branch.witness.w_comp_z"] == "recursive"
+    assert aro_buckets["witness_layer.w_ent"] == "witness"
     assert classify_param_module("misc_param") == "other"
 
     p1 = torch.nn.Parameter(torch.tensor([3.0, 4.0]))
@@ -470,9 +515,10 @@ def test_geometry_and_matched_fp64_sim_diagnostic() -> None:
     eg_shrink = measure_embedding_geometry(emb0 * 0.8, prev_emb=emb0)
     assert eg_shrink["signed_radial_delta_frac"] < -0.1
     assert eg_shrink["tangential_update_frac"] >= 0.0
-    eg_zero = measure_embedding_geometry(emb0, prev_emb=emb0)
-    assert math.isclose(eg_zero["signed_radial_delta_frac"], 0.0, abs_tol=0.0)
-    assert math.isclose(eg_zero["tangential_update_frac"], 0.0, abs_tol=0.0)
+    eg_shift = measure_embedding_geometry(emb0.to(torch.float64) + 10.0, prev_emb=emb0.to(torch.float64))
+    assert eg_shift["centroid_shift_frac"] > 1.0
+    assert math.isclose(eg_shift["signed_radial_delta_frac"], 0.0, abs_tol=1e-12)
+    assert math.isclose(eg_shift["radial_update_frac"], 0.0, abs_tol=1e-12)
 
     cw = torch.randn(8, 32)
     cw -= cw.mean(dim=-1, keepdim=True)
@@ -498,9 +544,14 @@ def test_geometry_and_matched_fp64_sim_diagnostic() -> None:
             emergent_frame_method="qr",
             scalar_dim=8,
         )
-    )
+    ).train()
     probe = torch.randint(0, 32, (2, 8))
+    _ = torch.manual_seed(55)
+    expected_draw = torch.randn(4)
+    _ = torch.manual_seed(55)
     diag_alg = measure_matched_fp64_sim_diagnostic(aro, probe, seed=99)
+    assert torch.equal(torch.randn(4), expected_draw)
+    assert aro.training is True
     assert diag_alg.relative_translation_magnitude > 0.0
     assert diag_alg.matched_fp32_draws_in_fp64.translation_error < 1e-10
     assert diag_alg.fp32_rounded_translated_emb_in_fp64 >= 0.0
@@ -555,6 +606,12 @@ def test_gpt_attention_and_readout_calibration() -> None:
     assert ua_gpt.model_kind == "gpt"
     assert ua_gpt.sdpa_parity_diff < 1e-5
     assert len(ua_gpt.per_head_entropy) == 2
+    assert len(ua_gpt.per_head_dist_p90) == 2
+
+    # Long probe > 129 tokens exercises eligible-position >128 mass branch
+    ua_long = measure_universal_attention_diagnostics(gpt, torch.randint(0, 32, (1, 132)))
+    assert ua_long.per_layer_gt128_mass[0] >= 0.0
+    assert len(ua_long.per_head_gt128_mass[0]) == 4
 
     yb = torch.randint(0, 32, (2, 8))
     mask = torch.zeros((2, 8), dtype=torch.bool)
@@ -565,6 +622,25 @@ def test_gpt_attention_and_readout_calibration() -> None:
     assert cal_both.non_bigram_nll is not None
     assert cal_none.recent_bigram_nll is None
     assert cal_none.mean_true_target_rank >= 1.0
+
+
+def test_gpt_attention_nonfinite_guards() -> None:
+    probe = torch.randint(0, 32, (2, 8))
+    gpt = StandardGPTBaseline(
+        GPTConfig(vocab_size=32, max_seq_len=32, d_model=16, n_layers=2, n_heads=4, ffn_mult=2)
+    )
+    with torch.no_grad():
+        gpt.token_emb.fill_(float("nan"))
+    _, _, nan_diff = gpt.forward_with_attention_diagnostics(probe)
+    assert math.isinf(nan_diff)
+
+    gpt_out_nan = StandardGPTBaseline(
+        GPTConfig(vocab_size=32, max_seq_len=32, d_model=16, n_layers=1, n_heads=4, ffn_mult=2)
+    )
+    with torch.no_grad():
+        gpt_out_nan.norm_out.weight.fill_(float("nan"))
+    _, _, out_nan_diff = gpt_out_nan.forward_with_attention_diagnostics(probe)
+    assert math.isinf(out_nan_diff)
 
 
 def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
@@ -582,8 +658,9 @@ def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
             scalar_dim=8,
         )
     )
-    dev_data = torch.randint(0, 32, (64,))
-    byte_lens = tuple([2] * 32)
+    # Token 0 has byte length 0 (EOD) and must be excluded from exact_target_bytes scoring
+    dev_data = torch.tensor([0, 1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19], dtype=torch.long)
+    byte_lens = (0, *([2] * 31))
     split = PackedSplitStats("dev.bin", 64, 128, 1, "sha")
     manifest = PackedCorpusManifest("c", "toksha", 32, 0, 16, split, split, split, "ld.json", 1, "ldsha")
     rep_exact = evaluate_fast_lm_panel(
@@ -591,19 +668,29 @@ def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
         dev_data,
         manifest,
         FastLMPanelConfig(
-            num_targets=32,
+            num_targets=10,
             seq_len=16,
-            batch_size=2,
-            freq_token_ids=frozenset({0, 1, 2, 999}),
+            batch_size=1,
+            freq_token_ids=frozenset({1, 2, 999}),
             token_byte_lengths=byte_lens,
         ),
     )
     assert rep_exact.bpb_kind == "exact_target_bytes"
-    assert rep_exact.frequency_bucket_def == "frozen_3_vs_complement"
+    assert rep_exact.num_targets == 10
+    assert rep_exact.frequency_bucket_def == "frozen_2_vs_complement"
+
+    # Zero-valid-target window chunk fails closed on zero scored UTF-8 bytes
+    with pytest.raises(ValueError, match="scored_utf8_bytes"):
+        _ = evaluate_fast_lm_panel(
+            aro,
+            torch.zeros(20, dtype=torch.long),
+            manifest,
+            FastLMPanelConfig(num_targets=4, seq_len=8, batch_size=1, token_byte_lengths=(0, *([2] * 31))),
+        )
 
     ld_path = tmp_path / "long_docs.json"
     _ = ld_path.write_text(
-        json.dumps([{"doc_id": 0, "token_ids": [i % 32 for i in range(40)]}]), encoding="utf-8"
+        json.dumps([{"doc_id": 0, "token_ids": [1 + (i % 31) for i in range(40)]}]), encoding="utf-8"
     )
     lc_exact = evaluate_doc_long_context(
         aro,
@@ -633,16 +720,26 @@ def test_suite_recursive_diagnostics() -> None:
             use_witness=True,
             use_recursive_mediator=True,
             recursive_hops=2,
+            recursive_evidence_gate=True,
+            recursive_adaptive_halt=True,
         )
     )
     with pytest.raises(ValueError, match="non-empty"):
         _ = measure_suite_recursive_diagnostics(rec_model, [], req_hops=1)
 
-    srd = measure_suite_recursive_diagnostics(
+    srd_oracle = measure_suite_recursive_diagnostics(
         rec_model,
         [([1, 2, 3, 4], 5, 6), ([2, 3, 4, 5, 6], 7, 8)],
         req_hops=2,
         batch_size=1,
     )
-    assert srd.num_examples == 2
-    assert 0.0 <= srd.mean_eff_gate <= 1.0
+    srd_prod = measure_suite_recursive_diagnostics(
+        rec_model,
+        [([1, 2, 3, 4], 5, 6), ([2, 3, 4, 5, 6], 7, 8)],
+        req_hops=None,
+        batch_size=2,
+    )
+    assert srd_oracle.num_examples == 2
+    assert 0.0 <= srd_oracle.mean_eff_gate <= 1.0
+    assert srd_prod.req_hops == 2
+    assert 0.0 <= srd_prod.mean_eff_gate <= 1.0

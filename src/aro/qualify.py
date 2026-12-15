@@ -28,6 +28,7 @@ from aro.nn_utils import (
     ensure_adamw_fused_flag,
     step_optimizer,
 )
+from aro.telemetry import run_with_preserved_rng_and_mode
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -221,7 +222,7 @@ def measure_sim_invariance_breakdown(
     try:
         emb = model.token_emb
         ids = sample_ids.to(emb.device)
-        eval_fn = model.forward_pure_probs if model.cfg.readout_mode == "alg_gap" else model.forward
+        eval_fn = model.forward_pure_probs
         base = eval_fn(ids)
 
         gen = torch.Generator(device="cpu").manual_seed(seed)
@@ -282,7 +283,7 @@ def _eval_matched_fp64_breakdown(
     ids: Tensor,
     transforms32: tuple[Tensor, Tensor, Tensor],
 ) -> tuple[SimInvarianceBreakdown, Tensor]:
-    eval64 = model64.forward_pure_probs if model64.cfg.readout_mode == "alg_gap" else model64.forward
+    eval64 = model64.forward_pure_probs
     base64 = eval64(ids)
     emb64 = model64.token_emb.detach()
     rot32, refl32, shift32 = transforms32
@@ -312,33 +313,34 @@ def _eval_matched_fp64_breakdown(
 
 
 @torch.no_grad()
-def measure_matched_fp64_sim_diagnostic(
+def _compute_matched_fp64_sim(
     model: AROLanguageModel,
     sample_ids: Tensor,
-    *,
-    seed: int = 1234,
+    seed: int,
 ) -> MatchedFp64SimDiagnostic:
-    """Compare FP32 `Sim(N)` against exact matched FP32 draws and FP32-rounded input in FP64."""
     fp32_brk = measure_sim_invariance_breakdown(model, sample_ids, seed=seed)
     emb32 = model.token_emb.detach()
     dev = emb32.device
     centered32 = emb32.to(torch.float64) - emb32.to(torch.float64).mean(dim=0, keepdim=True)
-    v_scale = math.sqrt(max(1e-30, float((2.0 * (centered32 * centered32).sum(dim=(-2, -1)).mean()).item())))
-
+    v_scale = math.sqrt(
+        max(1e-30, float((2.0 * (centered32 * centered32).sum(dim=(-2, -1)).mean()).item()))
+    )
     transforms32 = _draw_fp32_sim_transforms(model.cfg.spatial_dim, seed, dev)
-    rel_trans_mag = math.sqrt(float((transforms32[2].to(torch.float64).pow(2).sum()).item())) / v_scale
+    rel_trans_mag = (
+        math.sqrt(float((transforms32[2].to(torch.float64).pow(2).sum()).item())) / v_scale
+    )
 
-    # Clone into an isolated FP64 model so the live FP32 model is never mutated.
     sd_raw = cast("dict[str, Tensor]", model.state_dict())
     model64 = type(model)(model.cfg).to(device=dev, dtype=torch.float64)
     _ = model64.load_state_dict({k: v.detach().to(torch.float64) for k, v in sd_raw.items()})
     _ = model64.eval()
     ids = sample_ids.to(dev)
     matched_brk, base64 = _eval_matched_fp64_breakdown(model64, ids, transforms32)
-
-    eval64 = model64.forward_pure_probs if model64.cfg.readout_mode == "alg_gap" else model64.forward
     rounded_trans_in_fp64 = _max_override_diff(
-        eval64, ids, base64, (emb32.to(torch.float32) + transforms32[2]).to(torch.float64)
+        model64.forward_pure_probs,
+        ids,
+        base64,
+        (emb32.to(torch.float32) + transforms32[2]).to(torch.float64),
     )
     return MatchedFp64SimDiagnostic(
         seed=seed,
@@ -347,6 +349,19 @@ def measure_matched_fp64_sim_diagnostic(
         matched_fp32_draws_in_fp64=matched_brk,
         fp32_rounded_translated_emb_in_fp64=rounded_trans_in_fp64,
         native_fp64_breakdown=measure_sim_invariance_breakdown(model64, sample_ids, seed=seed),
+    )
+
+
+@torch.no_grad()
+def measure_matched_fp64_sim_diagnostic(
+    model: AROLanguageModel,
+    sample_ids: Tensor,
+    *,
+    seed: int = 1234,
+) -> MatchedFp64SimDiagnostic:
+    """Compare FP32 `Sim(N)` against exact matched FP32 draws and FP32-rounded input in FP64."""
+    return run_with_preserved_rng_and_mode(
+        model, lambda: _compute_matched_fp64_sim(model, sample_ids, seed)
     )
 
 

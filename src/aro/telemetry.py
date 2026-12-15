@@ -447,26 +447,68 @@ def _validate_sim_observable(val: object) -> list[str]:
     return errs
 
 
+_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+
+
+def _is_sha256_hex(val: object) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(ch in _HEX_CHARS for ch in val)
+
+
+def _find_nonfinite_paths(obj: object, prefix: str = "") -> list[str]:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return [f"non-finite float at {prefix or '<root>'}: {obj!r}"]
+    if isinstance(obj, dict):
+        out: list[str] = []
+        for k, v in cast("dict[object, object]", obj).items():
+            sub = f"{prefix}.{k}" if prefix else str(k)
+            out.extend(_find_nonfinite_paths(v, sub))
+        return out
+    if isinstance(obj, (list, tuple)):
+        out_seq: list[str] = []
+        for idx, item in enumerate(cast("Sequence[object]", obj)):
+            out_seq.extend(_find_nonfinite_paths(item, f"{prefix}[{idx}]"))
+        return out_seq
+    return []
+
+
 def _validate_header_fields(record: Mapping[str, object]) -> list[str]:
     errs: list[str] = []
     if record.get("schema_version") != TELEMETRY_SCHEMA_VERSION:
         errs.append(f"schema_version mismatch: {record.get('schema_version')!r}")
-    for key in ("run_name", "attempt_id", "created_utc", "updated_utc", "config_sha256"):
+    for key in ("run_name", "attempt_id", "created_utc", "updated_utc"):
         val = record.get(key)
         if not isinstance(val, str) or not val.strip():
             errs.append(f"{key} must be a non-empty string")
+    if not _is_sha256_hex(record.get("config_sha256")):
+        errs.append(f"config_sha256 must be 64-hex SHA-256: {record.get('config_sha256')!r}")
     if not isinstance(record.get("is_diagnostic_repro"), bool):
         errs.append("is_diagnostic_repro must be bool")
     if record.get("model_kind") not in VALID_MODEL_KIND:
         errs.append(f"model_kind invalid: {record.get('model_kind')!r}")
     if record.get("run_kind") not in VALID_RUN_KIND:
         errs.append(f"run_kind invalid: {record.get('run_kind')!r}")
-    if record.get("status") not in VALID_RUN_STATUS:
-        errs.append(f"status invalid: {record.get('status')!r}")
+    status = record.get("status")
+    if status not in VALID_RUN_STATUS:
+        errs.append(f"status invalid: {status!r}")
+    ck = record.get("checkpoint_sha256")
+    if (status == "completed" or ck is not None) and not _is_sha256_hex(ck):
+        errs.append(f"checkpoint_sha256 must be 64-hex SHA-256: {ck!r}")
+    pck = record.get("parent_checkpoint_sha256")
+    if pck is not None and not _is_sha256_hex(pck):
+        errs.append(f"parent_checkpoint_sha256 must be 64-hex SHA-256: {pck!r}")
     oh = record.get("instrumentation_overhead_s")
     if not _is_finite_float(oh) or float(cast("float", oh)) < 0.0:
         errs.append(f"instrumentation_overhead_s invalid: {oh!r}")
     return errs
+
+
+def _validate_probe_identities(obj: object, *, require_nonempty: bool) -> list[str]:
+    if not isinstance(obj, dict):
+        return ["probe_identities must be a dict"]
+    pd = cast("dict[str, object]", obj)
+    if require_nonempty and not pd:
+        return ["completed telemetry record requires non-empty probe_identities"]
+    return [f"probe_identities[{k!r}] must be a dict" for k, v in pd.items() if not isinstance(v, dict)]
 
 
 def _validate_observables_map(obs_obj: object) -> list[str]:
@@ -513,10 +555,15 @@ def validate_telemetry_record(record: Mapping[str, object]) -> tuple[str, ...]:
             errs.extend(_validate_bpb_entry(panel, entry))
 
     errs.extend(_validate_observables_map(record.get("observables")))
-    if not isinstance(record.get("probe_identities"), dict):
-        errs.append("probe_identities must be a dict")
+    errs.extend(
+        _validate_probe_identities(
+            record.get("probe_identities"),
+            require_nonempty=record.get("status") == "completed",
+        )
+    )
     if not isinstance(record.get("warnings"), list):
         errs.append("warnings must be a list")
+    errs.extend(_find_nonfinite_paths(record))
     return tuple(errs)
 
 
@@ -525,13 +572,16 @@ def write_telemetry_atomic(
     record: Mapping[str, object],
     *,
     commit_fn: Callable[[], None] | None = None,
+    overwrite: bool = False,
 ) -> str:
     """Validate and atomically persist `record` to `path` (`fsync` + `Path.replace`), returning SHA-256."""
+    if not overwrite and path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing telemetry attempt file: {path}")
     errs = validate_telemetry_record(record)
     if errs:
         raise ValueError("Invalid telemetry record: " + "; ".join(errs))
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    payload = (json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
 
     fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -562,26 +612,75 @@ def load_telemetry_record(path: Path) -> dict[str, object]:
     return rec
 
 
+def recover_telemetry_records(
+    directory: Path,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], list[tuple[Path, str]]]:
+    """Recover `(completed, failed_structured, corrupt_or_invalid)` telemetry files independently."""
+    completed: list[dict[str, object]] = []
+    failed: list[dict[str, object]] = []
+    errors: list[tuple[Path, str]] = []
+    if not directory.exists():
+        return completed, failed, errors
+    for path in sorted(directory.glob("*.json")):
+        try:
+            rec = load_telemetry_record(path)
+        except (OSError, TypeError, ValueError) as exc:
+            errors.append((path, str(exc)))
+            continue
+        if rec["status"] == "completed":
+            completed.append(rec)
+        else:
+            failed.append(rec)
+    return completed, failed, errors
+
+
 def recover_completed_telemetry_records(
     directory: Path,
 ) -> tuple[list[dict[str, object]], list[tuple[Path, str]]]:
-    """Independently recover valid telemetry JSON files in `directory`, isolating corrupt files."""
-    valid: list[dict[str, object]] = []
-    errors: list[tuple[Path, str]] = []
-    if not directory.exists():
-        return valid, errors
-    for path in sorted(directory.glob("*.json")):
-        try:
-            valid.append(load_telemetry_record(path))
-        except (OSError, TypeError, ValueError) as exc:
-            errors.append((path, str(exc)))
-    return valid, errors
+    """Independently recover `status=='completed'` telemetry files, isolating failures & corrupt files."""
+    completed, failed, errors = recover_telemetry_records(directory)
+    for rec in failed:
+        errors.append((directory / f"{rec['run_name']}.json", f"non-completed status: {rec['status']!r}"))
+    return completed, errors
+
+
+def _check_predecessor_continuity(
+    rec_d: dict[str, object],
+    by_run: dict[str, dict[str, object]],
+    external_predecessors: frozenset[str],
+    errs: list[str],
+) -> None:
+    c_obj = rec_d.get("counters")
+    if not isinstance(c_obj, dict):
+        return
+    c_dict = cast("dict[str, object]", c_obj)
+    pred = c_dict.get("predecessor_run_id")
+    if not isinstance(pred, str):
+        return
+    if pred not in by_run:
+        if pred not in external_predecessors:
+            errs.append(f"{rec_d['run_name']}: missing predecessor_run_id {pred!r}")
+        return
+    pred_c_obj = by_run[pred].get("counters")
+    if not isinstance(pred_c_obj, dict):
+        errs.append(f"{rec_d['run_name']}: predecessor {pred} has no counters")
+        return
+    pred_c = cast("dict[str, object]", pred_c_obj)
+    if c_dict["predecessor_cumulative_steps"] != pred_c["cumulative_steps"]:
+        errs.append(f"{rec_d['run_name']}: predecessor_cumulative_steps mismatch against {pred}")
+    if c_dict["predecessor_cumulative_clips"] != pred_c["cumulative_clips"]:
+        errs.append(f"{rec_d['run_name']}: predecessor_cumulative_clips mismatch against {pred}")
+
+
+_EMPTY_STR_SET: frozenset[str] = frozenset()
 
 
 def reconcile_telemetry_lineage(
     records: Sequence[Mapping[str, object]],
+    *,
+    external_predecessors: frozenset[str] = _EMPTY_STR_SET,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], tuple[str, ...]]:
-    """Separate primary vs. diagnostic-repro records and verify unique attempts & segment continuity."""
+    """Separate primary vs. diagnostic-repro records and verify unique attempts, runs & continuity."""
     errs: list[str] = []
     seen_attempts: set[str] = set()
     primary: list[dict[str, object]] = []
@@ -602,29 +701,15 @@ def reconcile_telemetry_lineage(
         if bool(rec_d["is_diagnostic_repro"]):
             diagnostic.append(rec_d)
         else:
+            rname = str(rec_d["run_name"])
+            if rname in by_run:
+                errs.append(f"duplicate primary run_name: {rname!r}")
+                continue
             primary.append(rec_d)
-            by_run[str(rec_d["run_name"])] = rec_d
+            by_run[rname] = rec_d
 
     for rec_d in primary:
-        c_obj = rec_d.get("counters")
-        if not isinstance(c_obj, dict):
-            continue
-        c_dict = cast("dict[str, object]", c_obj)
-        pred = c_dict.get("predecessor_run_id")
-        if isinstance(pred, str) and pred in by_run:
-            pred_c_obj = by_run[pred].get("counters")
-            if not isinstance(pred_c_obj, dict):
-                errs.append(f"{rec_d['run_name']}: predecessor {pred} has no counters")
-            else:
-                pred_c = cast("dict[str, object]", pred_c_obj)
-                if c_dict["predecessor_cumulative_steps"] != pred_c["cumulative_steps"]:
-                    errs.append(
-                        f"{rec_d['run_name']}: predecessor_cumulative_steps mismatch against {pred}"
-                    )
-                if c_dict["predecessor_cumulative_clips"] != pred_c["cumulative_clips"]:
-                    errs.append(
-                        f"{rec_d['run_name']}: predecessor_cumulative_clips mismatch against {pred}"
-                    )
+        _check_predecessor_continuity(rec_d, by_run, external_predecessors, errs)
     return primary, diagnostic, tuple(errs)
 
 
@@ -698,12 +783,15 @@ def evaluate_diagnostic_warnings(inputs: WarningCheckInputs) -> tuple[Diagnostic
 def classify_param_module(name: str) -> str:
     """Map an ARO or GPT parameter name to a canonical observability module bucket."""
     rules: tuple[tuple[str, bool], ...] = (
-        ("embedding", name == "token_emb" or name.startswith("token_emb.")),
-        ("witness", "witness" in name),
+        ("embedding", name == "token_emb" or name.startswith(("token_emb.", "init_s."))),
         ("recursive", "recursive" in name or "adaptive_halt" in name),
+        ("witness", "witness" in name),
         ("readout", "readout" in name or name == "log_gamma" or name.startswith("norm_out.")),
         ("backbone_attn", any(tok in name for tok in (".attn.", ".w_qkv.", ".w_o.", ".norm1."))),
-        ("backbone_ffn", any(tok in name for tok in (".ffn.", ".scalar_ffn.", ".w12.", ".w3.", ".norm2."))),
+        (
+            "backbone_ffn",
+            any(tok in name for tok in (".geom_ffn.", ".ffn.", ".scalar_ffn.", ".w12.", ".w3.", ".norm2.")),
+        ),
     )
     for bucket, matched in rules:
         if matched:

@@ -347,25 +347,33 @@ def measure_frame_conditioning(
 
 def _embedding_step_deltas(e_w: Tensor, prev_emb: Tensor) -> dict[str, float]:
     p_w = prev_emb.detach().to(torch.float64)
-    delta = e_w - p_w
-    p_rel = p_w - p_w.mean(dim=0, keepdim=True)
-    delta_sq = float((delta * delta).sum().item())
+    mu_curr = e_w.mean(dim=0, keepdim=True)
+    mu_prev = p_w.mean(dim=0, keepdim=True)
+    p_rel = p_w - mu_prev
+    delta_c = (e_w - mu_curr) - p_rel
+    centroid_delta = mu_curr - mu_prev
     prev_sq = float((p_rel * p_rel).sum().item())
-    rel_step_rho = math.sqrt(delta_sq / max(prev_sq, 1e-30))
-    if delta_sq <= 1e-30:
+    delta_c_sq = float((delta_c * delta_c).sum().item())
+    ref_rms_r = math.sqrt(max(1e-30, float((p_rel * p_rel).sum(dim=-1).mean().item())))
+    centroid_shift_frac = (
+        math.sqrt(float((centroid_delta * centroid_delta).sum(dim=-1).mean().item())) / ref_rms_r
+    )
+    rel_step_rho = math.sqrt(delta_c_sq / max(prev_sq, 1e-30))
+    if delta_c_sq <= 1e-30:
         return {
             "rel_step_rho": rel_step_rho,
+            "centroid_shift_frac": centroid_shift_frac,
             "radial_update_frac": 0.0,
             "signed_radial_delta_frac": 0.0,
             "tangential_update_frac": 0.0,
         }
     p_norms = safe_sqrt((p_rel * p_rel).sum(dim=-1, keepdim=True))
     p_unit = safe_div(p_rel, p_norms)
-    rad_proj = (delta * p_unit).sum(dim=-1)
-    rad_frac = float((rad_proj * rad_proj).sum().item()) / delta_sq
-    ref_rms_r = math.sqrt(max(1e-30, float((p_rel * p_rel).sum(dim=-1).mean().item())))
+    rad_proj = (delta_c * p_unit).sum(dim=-1)
+    rad_frac = float((rad_proj * rad_proj).sum().item()) / delta_c_sq
     return {
         "rel_step_rho": rel_step_rho,
+        "centroid_shift_frac": centroid_shift_frac,
         "radial_update_frac": rad_frac,
         "signed_radial_delta_frac": float(rad_proj.mean().item()) / ref_rms_r,
         "tangential_update_frac": max(0.0, 1.0 - rad_frac),

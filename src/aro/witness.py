@@ -554,6 +554,24 @@ class GeometricWitnessLayer(nn.Module):
             ),
         )
 
+    def forward_with_match_and_diagnostics(
+        self,
+        x: Tensor,
+        *,
+        vocab_centroid: Tensor,
+        vocab_scale: Tensor,
+        witness_source: Tensor | WitnessSourceCache | None = None,
+        is_followup_hop: bool = False,
+    ) -> tuple[Tensor, Tensor, WitnessDiagnostics]:
+        """Run contextual relation-witness reasoning returning `(x_out, match_conf, diagnostics)`."""
+        return self._witness_core(
+            x,
+            vocab_centroid=vocab_centroid,
+            vocab_scale=vocab_scale,
+            witness_source=witness_source,
+            is_followup_hop=is_followup_hop,
+        )
+
     def forward_with_match(
         self,
         x: Tensor,

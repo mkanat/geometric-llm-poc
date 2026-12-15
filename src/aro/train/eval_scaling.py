@@ -341,19 +341,23 @@ def evaluate_fast_lm_panel(
     pcfg = FastLMPanelConfig() if cfg is None else cfg
     _ = model.eval()
     max_windows = max(1, (int(dev_data.numel()) - 1) // pcfg.seq_len)
-    needed_windows = (pcfg.num_targets + pcfg.seq_len - 1) // pcfg.seq_len
-    num_windows = min(max_windows, max(1, needed_windows))
     freq_mask, rare_mask, bucket_def = _compute_freq_masks(
         dev_data, model.cfg.vocab_size, pcfg.freq_token_ids
     )
     acc = _LMPanelAccum()
-    for w0 in range(0, num_windows, pcfg.batch_size):
+    for w0 in range(0, max_windows, pcfg.batch_size):
         _score_lm_window_chunk(
             model,
             dev_data,
-            (w0, min(num_windows, w0 + pcfg.batch_size), pcfg.seq_len, pcfg.num_targets),
+            (w0, min(max_windows, w0 + pcfg.batch_size), pcfg.seq_len, pcfg.num_targets),
             (freq_mask, rare_mask, pcfg.token_byte_lengths),
             acc,
+        )
+        if acc.total_toks >= pcfg.num_targets:
+            break
+    if pcfg.token_byte_lengths is not None and acc.total_toks < pcfg.num_targets:
+        raise ValueError(
+            f"Exhausted dev_data after {acc.total_toks} valid text targets; requested {pcfg.num_targets}"
         )
     acct = build_bpb_accounting(
         acc.total_nll,
@@ -1103,6 +1107,10 @@ class UniversalAttentionReport:
     per_layer_gt128_mass: tuple[float, ...]
     per_head_gt128_mass: tuple[tuple[float, ...], ...]
     sdpa_parity_diff: float
+    sdpa_parity_rel_diff: float = 0.0
+    per_layer_sdpa_abs_diff: tuple[float, ...] = ()
+    per_layer_sdpa_rel_diff: tuple[float, ...] = ()
+    per_layer_sdpa_ref_max_abs: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1196,15 +1204,36 @@ def _summarize_layer_alpha(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ExtractedAlphas:
+    kind: str
+    alphas: tuple[Tensor, ...]
+    sdpa_abs: float
+    sdpa_rel: float
+    per_layer_abs: tuple[float, ...]
+    per_layer_rel: tuple[float, ...]
+    per_layer_ref_max: tuple[float, ...]
+
+
 def _extract_model_alphas(
     model: AROLanguageModel | StandardGPTBaseline,
     xb: Tensor,
-) -> tuple[str, tuple[Tensor, ...], float]:
+) -> _ExtractedAlphas:
     if isinstance(model, AROLanguageModel):
         ws = model.forward_with_workspace(xb, include_log_probs=False)
-        return "aro", tuple(d.alpha.detach() for d in ws.layer_diagnostics), 0.0
-    _, alphas, sdpa_diff = model.forward_with_attention_diagnostics(xb)
-    return "gpt", alphas, sdpa_diff
+        alphas = tuple(d.alpha.detach() for d in ws.layer_diagnostics)
+        zeros = (0.0,) * len(alphas)
+        return _ExtractedAlphas("aro", alphas, 0.0, 0.0, zeros, zeros, zeros)
+    det = model.forward_with_attention_diagnostics_detailed(xb)
+    return _ExtractedAlphas(
+        "gpt",
+        det.alphas,
+        det.max_attn_abs_diff,
+        det.max_attn_rel_diff,
+        det.per_layer_attn_abs_diff,
+        det.per_layer_attn_rel_diff,
+        det.per_layer_attn_ref_max_abs,
+    )
 
 
 @torch.no_grad()
@@ -1219,8 +1248,8 @@ def measure_universal_attention_diagnostics(
         dev = module_device(model)
         xb = probe_ids.to(device=dev, dtype=torch.long)
         seq_len = int(xb.shape[1])
-        kind, alphas, sdpa_diff = _extract_model_alphas(model, xb)
-        wd = work_float_dtype(alphas[0].dtype) if alphas else torch.float32
+        ext = _extract_model_alphas(model, xb)
+        wd = work_float_dtype(ext.alphas[0].dtype) if ext.alphas else torch.float32
         pos = torch.arange(seq_len, device=dev, dtype=wd)
         pos_l = torch.arange(seq_len, device=dev, dtype=torch.long)
         dist_idx = (
@@ -1233,9 +1262,9 @@ def measure_universal_attention_diagnostics(
             torch.log(pos + 1.0).clamp_min(1.0).view(1, 1, seq_len),
             (delta_mat > 128.0).to(wd),
         )
-        rows = [_summarize_layer_alpha(a, dist_idx, masks) for a in alphas]
+        rows = [_summarize_layer_alpha(a, dist_idx, masks) for a in ext.alphas]
         return UniversalAttentionReport(
-            model_kind=kind,
+            model_kind=ext.kind,
             seq_len=seq_len,
             per_layer_entropy=tuple(r.ent_layer for r in rows),
             per_head_entropy=tuple(r.ent_heads for r in rows),
@@ -1249,7 +1278,11 @@ def measure_universal_attention_diagnostics(
             per_head_self_attn_mass=tuple(r.self_heads for r in rows),
             per_layer_gt128_mass=tuple(r.gt128_layer for r in rows),
             per_head_gt128_mass=tuple(r.gt128_heads for r in rows),
-            sdpa_parity_diff=sdpa_diff,
+            sdpa_parity_diff=ext.sdpa_abs,
+            sdpa_parity_rel_diff=ext.sdpa_rel,
+            per_layer_sdpa_abs_diff=ext.per_layer_abs,
+            per_layer_sdpa_rel_diff=ext.per_layer_rel,
+            per_layer_sdpa_ref_max_abs=ext.per_layer_ref_max,
         )
     finally:
         _ = model.train(was_train)

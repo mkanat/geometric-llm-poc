@@ -359,7 +359,7 @@ def _embedding_step_deltas(e_w: Tensor, prev_emb: Tensor) -> dict[str, float]:
         math.sqrt(float((centroid_delta * centroid_delta).sum(dim=-1).mean().item())) / ref_rms_r
     )
     rel_step_rho = math.sqrt(delta_c_sq / max(prev_sq, 1e-30))
-    if delta_c_sq <= 1e-30:
+    if delta_c_sq <= max(1e-30, 1e-24 * prev_sq):
         return {
             "rel_step_rho": rel_step_rho,
             "centroid_shift_frac": centroid_shift_frac,

@@ -54,6 +54,19 @@ def _build_rope_cache(
 
 
 @dataclass(frozen=True, slots=True)
+class GPTAttentionDiagnostics:
+    """Reference-state per-layer GPT attention weights and exact SDPA-vs-manual attention parity."""
+
+    logits: Tensor
+    alphas: tuple[Tensor, ...]
+    max_attn_abs_diff: float
+    max_attn_rel_diff: float
+    per_layer_attn_abs_diff: tuple[float, ...]
+    per_layer_attn_rel_diff: tuple[float, ...]
+    per_layer_attn_ref_max_abs: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _TransformerBlockConfig:
     """Configuration for a standard Transformer block."""
 
@@ -125,19 +138,34 @@ class _StandardTransformerBlock(nn.Module):
         return self.w_o.forward(attn_out.permute(0, 2, 1, 3).reshape(batch, seq_len, d_model))
 
     @torch.no_grad()
-    def forward_with_alpha(self, x: Tensor) -> tuple[Tensor, Tensor]:
-        """Run evaluation block forward and also return exact post-RoPE attention weights `(B, H, L, L)`."""
-        batch, seq_len, d_model = x.shape
+    def attention_alpha_and_sdpa_diff(self, x: Tensor) -> tuple[Tensor, float, float, float]:
+        """Return `(alpha, attn_abs_diff, attn_rel_diff, sdpa_ref_max_abs)` on identical `(q, k, v)`."""
+        seq_len = x.shape[1]
         q, k, v = self._compute_qkv(x)
+        sdpa_out = fn.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=self.causal)
         scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(float(self.head_dim)))
         if self.causal:
-            mask = torch.triu(torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool), diagonal=1)
+            mask = torch.triu(
+                torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool), diagonal=1
+            )
             scores = scores.masked_fill(mask.view(1, 1, seq_len, seq_len), float("-inf"))
         alpha = torch.softmax(scores, dim=-1)
-        attn_out = torch.matmul(alpha, v)
-        mid = x + self.w_o.forward(attn_out.permute(0, 2, 1, 3).reshape(batch, seq_len, d_model))
-        a, b = self.w12.forward(self.norm2.forward(mid)).chunk(2, dim=-1)
-        return mid + self.w3.forward(fn.silu(a) * b), alpha
+        manual_out = torch.matmul(alpha, v)
+        if not (
+            bool(torch.isfinite(sdpa_out).all().item())
+            and bool(torch.isfinite(manual_out).all().item())
+            and bool(torch.isfinite(alpha).all().item())
+        ):
+            return alpha, float("inf"), float("inf"), float("inf")
+        abs_d = float((sdpa_out - manual_out).abs().max().item())
+        ref_max = float(sdpa_out.abs().max().item())
+        return alpha, abs_d, abs_d / max(1e-12, ref_max), ref_max
+
+    @torch.no_grad()
+    def forward_with_alpha(self, x: Tensor) -> tuple[Tensor, Tensor]:
+        """Run evaluation block forward and also return exact post-RoPE attention weights `(B, H, L, L)`."""
+        alpha, _, _, _ = self.attention_alpha_and_sdpa_diff(x)
+        return self.forward(x), alpha
 
     @override
     def forward(self, x: Tensor) -> Tensor:
@@ -324,36 +352,50 @@ class StandardGPTBaseline(nn.Module):
         return fn.linear(h_out, self.token_emb)
 
     @torch.no_grad()
-    def forward_with_attention_diagnostics(
+    def forward_with_attention_diagnostics_detailed(
         self,
         token_ids: Tensor,
-    ) -> tuple[Tensor, tuple[Tensor, ...], float]:
-        """Return `(ref_logits, per_layer_alphas, max_layer_sdpa_parity_diff)` in eval mode."""
+    ) -> GPTAttentionDiagnostics:
+        """Run exact production SDPA forward while capturing post-RoPE alphas & per-layer parity."""
         was_train = self.training
         _ = self.eval()
         try:
             h_ref = self.token_emb[token_ids]
             alphas: list[Tensor] = []
-            max_diff = 0.0
+            abs_diffs: list[float] = []
+            rel_diffs: list[float] = []
+            ref_maxes: list[float] = []
             for layer in self._typed_layers:
-                h_next = layer.forward(h_ref)
-                h_diag, alpha = layer.forward_with_alpha(h_ref)
-                if not (
-                    bool(torch.isfinite(h_next).all().item())
-                    and bool(torch.isfinite(h_diag).all().item())
-                    and bool(torch.isfinite(alpha).all().item())
-                ):
-                    max_diff = float("inf")
-                else:
-                    max_diff = max(max_diff, float((h_next - h_diag).abs().max().item()))
+                alpha, abs_d, rel_d, ref_m = layer.attention_alpha_and_sdpa_diff(h_ref)
                 alphas.append(alpha)
-                h_ref = h_next
+                abs_diffs.append(abs_d)
+                rel_diffs.append(rel_d)
+                ref_maxes.append(ref_m)
+                h_ref = layer.forward(h_ref)
             ref_logits = fn.linear(self.norm_out.forward(h_ref), self.token_emb)
-            if not bool(torch.isfinite(ref_logits).all().item()):
-                max_diff = float("inf")
-            return ref_logits, tuple(alphas), max_diff
+            logits_ok = bool(torch.isfinite(ref_logits).all().item())
+            max_abs = max(abs_diffs, default=0.0) if logits_ok else float("inf")
+            max_rel = max(rel_diffs, default=0.0) if logits_ok else float("inf")
+            return GPTAttentionDiagnostics(
+                logits=ref_logits,
+                alphas=tuple(alphas),
+                max_attn_abs_diff=max_abs,
+                max_attn_rel_diff=max_rel,
+                per_layer_attn_abs_diff=tuple(abs_diffs),
+                per_layer_attn_rel_diff=tuple(rel_diffs),
+                per_layer_attn_ref_max_abs=tuple(ref_maxes),
+            )
         finally:
             _ = self.train(was_train)
+
+    @torch.no_grad()
+    def forward_with_attention_diagnostics(
+        self,
+        token_ids: Tensor,
+    ) -> tuple[Tensor, tuple[Tensor, ...], float]:
+        """Return `(ref_logits, per_layer_alphas, max_sdpa_attn_abs_diff)` in eval mode."""
+        det = self.forward_with_attention_diagnostics_detailed(token_ids)
+        return det.logits, det.alphas, det.max_attn_abs_diff
 
     @torch.no_grad()
     def generate(

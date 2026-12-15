@@ -574,9 +574,7 @@ def write_telemetry_atomic(
     commit_fn: Callable[[], None] | None = None,
     overwrite: bool = False,
 ) -> str:
-    """Validate and atomically persist `record` to `path` (`fsync` + `Path.replace`), returning SHA-256."""
-    if not overwrite and path.exists():
-        raise FileExistsError(f"Refusing to overwrite existing telemetry attempt file: {path}")
+    """Validate and atomically persist `record` to `path` (`fsync` + exclusive link or replace)."""
     errs = validate_telemetry_record(record)
     if errs:
         raise ValueError("Invalid telemetry record: " + "; ".join(errs))
@@ -591,10 +589,13 @@ def write_telemetry_atomic(
             _ = handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        _ = tmp_path.replace(path)
-    except BaseException:
+        if overwrite:
+            _ = tmp_path.replace(path)
+        else:
+            # Kernel-atomic exclusive publication (safe against concurrent racing writers).
+            os.link(tmp_path, path)
+    finally:
         tmp_path.unlink(missing_ok=True)
-        raise
     if commit_fn is not None:
         commit_fn()
     return digest

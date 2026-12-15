@@ -355,7 +355,7 @@ def test_atomic_persistence_and_recovery(
     assert commits == [1]
     assert load_telemetry_record(p1)["run_name"] == "run_a"
 
-    with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+    with pytest.raises(FileExistsError):
         _ = write_telemetry_atomic(p1, rec)
     assert len(write_telemetry_atomic(p1, rec, overwrite=True)) == 64
 
@@ -365,10 +365,10 @@ def test_atomic_persistence_and_recovery(
     with pytest.raises(ValueError, match="Invalid telemetry"):
         _ = write_telemetry_atomic(out_dir / "bad.json", bad_hdr)
 
-    def _boom(_self: Path, _target: Path) -> Path:
+    def _boom(_src: Path, _dst: Path) -> None:
         raise OSError("simulated disk interruption")
 
-    monkeypatch.setattr("pathlib.Path.replace", _boom)
+    monkeypatch.setattr("os.link", _boom)
     with pytest.raises(OSError, match="simulated disk interruption"):
         _ = write_telemetry_atomic(out_dir / "r_fail.json", rec)
     assert list(out_dir.glob("*.tmp")) == []
@@ -605,6 +605,8 @@ def test_gpt_attention_and_readout_calibration() -> None:
     assert math.isclose(ua_aro.sdpa_parity_diff, 0.0, abs_tol=0.0)
     assert ua_gpt.model_kind == "gpt"
     assert ua_gpt.sdpa_parity_diff < 1e-5
+    assert ua_gpt.sdpa_parity_rel_diff < 1e-5
+    assert len(ua_gpt.per_layer_sdpa_abs_diff) == 2
     assert len(ua_gpt.per_head_entropy) == 2
     assert len(ua_gpt.per_head_dist_p90) == 2
 
@@ -622,6 +624,35 @@ def test_gpt_attention_and_readout_calibration() -> None:
     assert cal_both.non_bigram_nll is not None
     assert cal_none.recent_bigram_nll is None
     assert cal_none.mean_true_target_rank >= 1.0
+
+
+def test_witness_forward_with_match_and_diagnostics() -> None:
+    _ = torch.manual_seed(21)
+    aro = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32,
+            max_seq_len=32,
+            num_channels=4,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            readout_mode="alg_gap",
+            use_witness=True,
+            scalar_dim=8,
+        )
+    ).eval()
+    probe = torch.randint(0, 32, (2, 8))
+    assert aro.witness_layer is not None
+    x_w0 = aro.token_emb[probe]
+    mu_v = aro.token_emb.mean(dim=0)
+    sc_v = torch.tensor(1.0)
+    xw_a, mc_a = aro.witness_layer.forward_with_match(x_w0, vocab_centroid=mu_v, vocab_scale=sc_v)
+    xw_b, mc_b, wdiag = aro.witness_layer.forward_with_match_and_diagnostics(
+        x_w0, vocab_centroid=mu_v, vocab_scale=sc_v
+    )
+    assert torch.equal(xw_a, xw_b)
+    assert torch.equal(mc_a, mc_b)
+    assert wdiag.gate_weights.shape[-1] == 2 * aro.cfg.witness_heads + 1
 
 
 def test_gpt_attention_nonfinite_guards() -> None:
@@ -658,8 +689,8 @@ def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
             scalar_dim=8,
         )
     )
-    # Token 0 has byte length 0 (EOD) and must be excluded from exact_target_bytes scoring
-    dev_data = torch.tensor([0, 1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19], dtype=torch.long)
+    # Token 0 has byte length 0 (EOD): must continue across windows to hit exact num_targets=4!
+    dev_data = torch.tensor([0, 1, 2, 0, 3, 4, 5, 6, 7, 8], dtype=torch.long)
     byte_lens = (0, *([2] * 31))
     split = PackedSplitStats("dev.bin", 64, 128, 1, "sha")
     manifest = PackedCorpusManifest("c", "toksha", 32, 0, 16, split, split, split, "ld.json", 1, "ldsha")
@@ -668,19 +699,19 @@ def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
         dev_data,
         manifest,
         FastLMPanelConfig(
-            num_targets=10,
-            seq_len=16,
+            num_targets=4,
+            seq_len=4,
             batch_size=1,
             freq_token_ids=frozenset({1, 2, 999}),
             token_byte_lengths=byte_lens,
         ),
     )
     assert rep_exact.bpb_kind == "exact_target_bytes"
-    assert rep_exact.num_targets == 10
+    assert rep_exact.num_targets == 4
     assert rep_exact.frequency_bucket_def == "frozen_2_vs_complement"
 
-    # Zero-valid-target window chunk fails closed on zero scored UTF-8 bytes
-    with pytest.raises(ValueError, match="scored_utf8_bytes"):
+    # Exhausting dev_data before requested valid targets fails closed!
+    with pytest.raises(ValueError, match="Exhausted dev_data"):
         _ = evaluate_fast_lm_panel(
             aro,
             torch.zeros(20, dtype=torch.long),

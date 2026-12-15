@@ -204,7 +204,7 @@ class RunTelemetryRecord:
     updated_utc: str
     checkpoint_sha256: str | None
     parent_checkpoint_sha256: str | None
-    config_sha256: str
+    config_sha256: str | None
     probe_identities: dict[str, dict[str, object]]
     counters: dict[str, object] | None
     bpb_accounting: dict[str, dict[str, object]]
@@ -479,17 +479,18 @@ def _validate_header_fields(record: Mapping[str, object]) -> list[str]:
         val = record.get(key)
         if not isinstance(val, str) or not val.strip():
             errs.append(f"{key} must be a non-empty string")
-    if not _is_sha256_hex(record.get("config_sha256")):
-        errs.append(f"config_sha256 must be 64-hex SHA-256: {record.get('config_sha256')!r}")
+    status = record.get("status")
+    if status not in VALID_RUN_STATUS:
+        errs.append(f"status invalid: {status!r}")
+    cfg = record.get("config_sha256")
+    if (status == "completed" or cfg is not None) and not _is_sha256_hex(cfg):
+        errs.append(f"config_sha256 must be 64-hex SHA-256: {cfg!r}")
     if not isinstance(record.get("is_diagnostic_repro"), bool):
         errs.append("is_diagnostic_repro must be bool")
     if record.get("model_kind") not in VALID_MODEL_KIND:
         errs.append(f"model_kind invalid: {record.get('model_kind')!r}")
     if record.get("run_kind") not in VALID_RUN_KIND:
         errs.append(f"run_kind invalid: {record.get('run_kind')!r}")
-    status = record.get("status")
-    if status not in VALID_RUN_STATUS:
-        errs.append(f"status invalid: {status!r}")
     ck = record.get("checkpoint_sha256")
     if (status == "completed" or ck is not None) and not _is_sha256_hex(ck):
         errs.append(f"checkpoint_sha256 must be 64-hex SHA-256: {ck!r}")

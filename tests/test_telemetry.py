@@ -219,6 +219,10 @@ def test_validation_headers_counters_bpb_and_sim() -> None:
     assert any("non-empty probe_identities" in e for e in validate_telemetry_record(dict(eval_rec, probe_identities={})))
     assert any("must be a dict" in e for e in validate_telemetry_record(dict(eval_rec, probe_identities={"k": "bad"})))
     assert any("checkpoint_sha256" in e for e in validate_telemetry_record(dict(eval_rec, checkpoint_sha256=None)))
+    assert any("config_sha256" in e for e in validate_telemetry_record(dict(eval_rec, config_sha256=None)))
+    fail_unverified_cfg = dict(eval_rec, status="infrastructure_failure", checkpoint_sha256=None, config_sha256=None)
+    assert validate_telemetry_record(fail_unverified_cfg) == ()
+    assert any("config_sha256" in e for e in validate_telemetry_record(dict(fail_unverified_cfg, config_sha256="bad")))
     assert any(
         "non-finite float" in e
         for e in validate_telemetry_record(

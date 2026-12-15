@@ -25,6 +25,7 @@ import torch
 from aro.data.phase3_corpus import ExactEvalDocument
 from aro.geometry import work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
+from aro.telemetry import uncapped_ppl
 from aro.train.modal_eval import build_eval_session
 
 if TYPE_CHECKING:
@@ -166,7 +167,7 @@ def _finalize_panel_result(
         sum_nll=tot_nll,
         nll=mean_nll,
         bpb=tot_nll / (math.log(2.0) * float(tot_bytes)),
-        ppl=math.exp(mean_nll),
+        ppl=uncapped_ppl(mean_nll),
         top1_acc=float(acc.top1_correct) / float(tot_tgt),
         freq_nll=(acc.freq_sum / float(acc.freq_cnt)) if acc.freq_cnt > 0 else 0.0,
         rare_nll=(acc.rare_sum / float(acc.rare_cnt)) if acc.rare_cnt > 0 else 0.0,

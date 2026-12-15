@@ -29,6 +29,7 @@ from aro.qualify import (
     compare_optimizer_states,
     eager_accum_fb,
     measure_causal_leakage,
+    measure_relative_translation_magnitude,
     measure_sim_invariance_breakdown,
     verify_prob_parity,
     verify_training_parity,
@@ -453,3 +454,15 @@ def test_verify_training_parity_adamw_fault_and_non_adamw_gpt() -> None:
     assert sgd_rep.max_same_grad_param_diff <= 1e-12
     assert sgd_rep.max_unexplained_param_diff <= 1e-12
     assert sgd_rep.max_post_step_prob_diff <= 1e-6
+
+
+def test_extended_transcendental_ops_and_relative_translation_magnitude() -> None:
+    x = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    assert any("pow.Scalar" in op for op in audit_pure_forward_ops(lambda: torch.pow(2.0, x), expected_dtype=torch.float32)[1].transcendental_ops)
+    assert any("logsumexp" in op for op in audit_pure_forward_ops(lambda: torch.logsumexp(x, dim=-1), expected_dtype=torch.float32)[1].transcendental_ops)
+    assert any("exp_" in op for op in audit_pure_forward_ops(lambda: x.clone().exp_(), expected_dtype=torch.float32)[1].transcendental_ops)
+    assert any("pow_" in op for op in audit_pure_forward_ops(lambda: x.clone().pow_(1.5), expected_dtype=torch.float32)[1].transcendental_ops)
+    assert audit_pure_forward_ops(lambda: x.clone().pow_(2.0), expected_dtype=torch.float32)[1].transcendental_ops == ()
+    seed_all(42)
+    wf = _pure_wf_model().eval()
+    assert measure_relative_translation_magnitude(wf.token_emb, seed=1234) > 0.0

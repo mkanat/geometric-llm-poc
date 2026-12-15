@@ -176,6 +176,7 @@ py_library(
         ":modal_eval",
         "//src/aro:geometry",
         "//src/aro:inference",
+        "//src/aro:telemetry",
         "//src/aro/data:phase3_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",

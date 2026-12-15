@@ -649,3 +649,26 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
     )
     assert not rep_stall.passed
     assert any("Optimizer step counter" in f for f in rep_stall.failures)
+
+
+def test_exact_doc_panel_overflow_safe_uncapped_ppl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exact-byte panel scoring uses overflow-safe uncapped PPL when NLL > 709.78."""
+    seed_all(0)
+    aro = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32, max_seq_len=64, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2,
+            scalar_dim=8, time_ruler_mode="linear", attn_kernel="algebraic", gate_mode="algebraic",
+            readout_mode="alg_gap", use_witness=False,
+        )
+    )
+    docs = [ExactEvalDocument("d0", "s0", "h0", (1, 2, 3, 4), 4, 8)]
+
+    def _huge_loss_lp(_m: object, xb: torch.Tensor) -> torch.Tensor:
+        logits = torch.full((*xb.shape, 32), -1000.0, dtype=torch.float32)
+        logits[(..., 0)] = 0.0
+        return torch.log_softmax(logits, dim=-1)
+
+    monkeypatch.setattr("aro.train.phase3_eval._model_log_probs", _huge_loss_lp)
+    res = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=torch.device("cpu"))
+    assert res.nll > 900.0
+    assert math.isinf(res.ppl)

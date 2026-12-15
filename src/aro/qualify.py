@@ -39,32 +39,61 @@ if TYPE_CHECKING:
 
 _FORBIDDEN_TRANSCENDENTAL_PREFIXES: tuple[str, ...] = (
     "aten.exp.",
+    "aten.exp_.",
     "aten.exp2.",
+    "aten.exp2_.",
     "aten.expm1.",
+    "aten.expm1_.",
     "aten.log.",
+    "aten.log_.",
     "aten.log2.",
+    "aten.log2_.",
     "aten.log10.",
+    "aten.log10_.",
     "aten.log1p.",
+    "aten.log1p_.",
+    "aten.logsumexp.",
+    "aten.special_logsumexp.",
+    "aten.logaddexp.",
+    "aten.logaddexp2.",
     "aten._softmax.",
     "aten.softmax.",
     "aten._log_softmax.",
     "aten.log_softmax.",
     "aten.sigmoid.",
+    "aten.sigmoid_.",
+    "aten.logit.",
     "aten.tanh.",
+    "aten.tanh_.",
     "aten.silu.",
+    "aten.silu_.",
     "aten.gelu.",
+    "aten.gelu_.",
     "aten.erf.",
+    "aten.erf_.",
     "aten.erfc.",
+    "aten.erfc_.",
     "aten.sin.",
+    "aten.sin_.",
     "aten.cos.",
+    "aten.cos_.",
     "aten.tan.",
+    "aten.tan_.",
     "aten.sinh.",
+    "aten.sinh_.",
     "aten.cosh.",
+    "aten.cosh_.",
     "aten.asin.",
+    "aten.asin_.",
     "aten.acos.",
+    "aten.acos_.",
     "aten.atan.",
+    "aten.atan_.",
     "aten.atan2.",
+    "aten.atan2_.",
     "aten.pow.Tensor_Tensor",
+    "aten.pow.Scalar",
+    "aten.pow_.Tensor",
 )
 
 
@@ -113,7 +142,7 @@ class OpAuditResult:
 def _is_transcendental_op(op_name: str, args: tuple[object, ...]) -> bool:
     if any(op_name.startswith(pref) for pref in _FORBIDDEN_TRANSCENDENTAL_PREFIXES):
         return True
-    if op_name.startswith("aten.pow.Tensor_Scalar") and len(args) >= 2:
+    if op_name.startswith(("aten.pow.Tensor_Scalar", "aten.pow_.Scalar")) and len(args) >= 2:
         exp_arg = args[1]
         if isinstance(exp_arg, float) and not exp_arg.is_integer():
             return True
@@ -313,6 +342,18 @@ def _eval_matched_fp64_breakdown(
 
 
 @torch.no_grad()
+def measure_relative_translation_magnitude(token_emb: Tensor, *, seed: int = 1234) -> float:
+    """Measure registered FP32 translation shift norm divided by centered vocabulary RMS scale."""
+    emb32 = token_emb.detach()
+    centered64 = emb32.to(torch.float64) - emb32.to(torch.float64).mean(dim=0, keepdim=True)
+    v_scale = math.sqrt(
+        max(1e-30, float((2.0 * (centered64 * centered64).sum(dim=(-2, -1)).mean()).item()))
+    )
+    transforms32 = _draw_fp32_sim_transforms(int(emb32.shape[-1]), seed, emb32.device)
+    return math.sqrt(float((transforms32[2].to(torch.float64).pow(2).sum()).item())) / v_scale
+
+
+@torch.no_grad()
 def _compute_matched_fp64_sim(
     model: AROLanguageModel,
     sample_ids: Tensor,
@@ -321,14 +362,8 @@ def _compute_matched_fp64_sim(
     fp32_brk = measure_sim_invariance_breakdown(model, sample_ids, seed=seed)
     emb32 = model.token_emb.detach()
     dev = emb32.device
-    centered32 = emb32.to(torch.float64) - emb32.to(torch.float64).mean(dim=0, keepdim=True)
-    v_scale = math.sqrt(
-        max(1e-30, float((2.0 * (centered32 * centered32).sum(dim=(-2, -1)).mean()).item()))
-    )
     transforms32 = _draw_fp32_sim_transforms(model.cfg.spatial_dim, seed, dev)
-    rel_trans_mag = (
-        math.sqrt(float((transforms32[2].to(torch.float64).pow(2).sum()).item())) / v_scale
-    )
+    rel_trans_mag = measure_relative_translation_magnitude(emb32, seed=seed)
 
     sd_raw = cast("dict[str, Tensor]", model.state_dict())
     model64 = type(model)(model.cfg).to(device=dev, dtype=torch.float64)

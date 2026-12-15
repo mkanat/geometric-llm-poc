@@ -611,6 +611,12 @@ def test_scaling_runner_error_guards(
     with pytest.raises(RuntimeError, match="Non-finite training state"):
         _ = run_scaling_segment(replace(spec, run_name="nan_run"), data_root=data_root, output_root=out_root, device="cpu")
 
+    def _ok_git(*_args: object, **_kwargs: object) -> str:
+        return "abc1234\n"
+
+    monkeypatch.setattr("aro.train.scaling_runner.subprocess.check_output", _ok_git)
+    assert current_git_revision() == "abc1234"
+
     def _fail_git(*_args: object, **_kwargs: object) -> str:
         raise OSError("no git")
 

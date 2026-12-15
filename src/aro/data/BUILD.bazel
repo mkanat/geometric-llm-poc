@@ -1,0 +1,221 @@
+load("@rules_py//py:defs.bzl", "py_library")
+load("//tools/bzl:build_file_checks.bzl", "check_build_file")
+load("//tools/bzl:pyright.bzl", "pyright_test")
+
+py_library(
+    name = "babi_eval",
+    srcs = ["babi_eval.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:nn_utils",
+        "//src/aro:recursive_mediator",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "benchmarks",
+    srcs = ["benchmarks.py"],
+    imports = ["../.."],
+    visibility = ["//src/aro/train:__pkg__"],
+    deps = [
+        "//src/aro:geometry",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "corpus",
+    srcs = ["corpus.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "@pypi//httpx",
+        "@pypi//numpy",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "data",
+    srcs = ["__init__.py"],
+    imports = ["../.."],
+)
+
+py_library(
+    name = "deep_reasoning",
+    srcs = ["deep_reasoning.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":deep_reasoning_background",
+        ":deep_reasoning_oracle",
+        ":deep_reasoning_templates",
+        ":deep_reasoning_worlds",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "deep_reasoning_background",
+    srcs = ["deep_reasoning_background.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":deep_reasoning_templates",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "deep_reasoning_oracle",
+    srcs = ["deep_reasoning_oracle.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":deep_reasoning_background",
+        ":deep_reasoning_templates",
+        ":deep_reasoning_worlds",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "deep_reasoning_templates",
+    srcs = ["deep_reasoning_templates.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "deep_reasoning_worlds",
+    srcs = ["deep_reasoning_worlds.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":deep_reasoning_templates",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "nested_prose",
+    srcs = ["nested_prose.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = ["@pypi//torch"],
+)
+
+py_library(
+    name = "phase3_corpus",
+    srcs = ["phase3_corpus.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":scaling_corpus",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "phase3_depth",
+    srcs = ["phase3_depth.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":deep_reasoning_templates",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "phase3_overwrite",
+    srcs = ["phase3_overwrite.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":deep_reasoning_templates",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "relational_curriculum",
+    srcs = ["relational_curriculum.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = ["@pypi//torch"],
+)
+
+py_library(
+    name = "scaling_corpus",
+    srcs = ["scaling_corpus.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":deep_reasoning_templates",
+        "@pypi//numpy",
+        "@pypi//tokenizers",
+    ],
+)
+
+# --- Type-checking ---
+
+pyright_test(
+    name = "pyright_test",
+    deps = [
+        ":babi_eval",
+        ":benchmarks",
+        ":corpus",
+        ":data",
+        ":deep_reasoning",
+        ":deep_reasoning_background",
+        ":deep_reasoning_oracle",
+        ":deep_reasoning_templates",
+        ":deep_reasoning_worlds",
+        ":nested_prose",
+        ":phase3_corpus",
+        ":phase3_depth",
+        ":phase3_overwrite",
+        ":relational_curriculum",
+        ":scaling_corpus",
+    ],
+)
+
+check_build_file()

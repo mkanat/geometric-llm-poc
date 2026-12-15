@@ -1,0 +1,181 @@
+load("@rules_py//py:defs.bzl", "py_binary", "py_library")
+load("//tools/bzl:build_file_checks.bzl", "check_build_file")
+load("//tools/bzl:pyright.bzl", "pyright_test")
+
+py_library(
+    name = "aro",
+    srcs = ["__init__.py"],
+    imports = [".."],
+    visibility = ["//visibility:public"],
+)
+
+py_binary(
+    name = "cli",
+    srcs = ["cli.py"],
+    imports = [".."],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":observer",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "geometry",
+    srcs = ["geometry.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = ["@pypi//torch"],
+)
+
+py_library(
+    name = "inference",
+    srcs = ["inference.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":geometry",
+        ":layers",
+        ":nn_utils",
+        ":witness",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "layers",
+    srcs = ["layers.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":geometry",
+        ":nn_utils",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "nn_utils",
+    srcs = ["nn_utils.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = ["@pypi//torch"],
+)
+
+py_library(
+    name = "observer",
+    srcs = ["observer.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":geometry",
+        ":layers",
+        ":nn_utils",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "plots",
+    srcs = ["plots.py"],
+    imports = [".."],
+    visibility = ["//tests:__pkg__"],
+)
+
+py_library(
+    name = "qualify",
+    srcs = ["qualify.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":geometry",
+        ":nn_utils",
+        ":telemetry",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "recursive_mediator",
+    srcs = ["recursive_mediator.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":geometry",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "telemetry",
+    srcs = ["telemetry.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = ["@pypi//torch"],
+)
+
+py_library(
+    name = "witness",
+    srcs = ["witness.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":geometry",
+        ":layers",
+        "@pypi//torch",
+    ],
+)
+
+# --- Type-checking ---
+
+pyright_test(
+    name = "pyright_test",
+    deps = [
+        ":aro",
+        ":cli",
+        ":geometry",
+        ":inference",
+        ":layers",
+        ":nn_utils",
+        ":observer",
+        ":plots",
+        ":qualify",
+        ":recursive_mediator",
+        ":telemetry",
+        ":witness",
+    ],
+)
+
+check_build_file()

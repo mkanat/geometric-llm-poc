@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from typing import cast
 
 import pytest
 import torch
@@ -23,10 +24,7 @@ from aro.train.eval_deep_reasoning import (
     run_ablation_matrix,
 )
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-_TOKENIZER_PATH = "/home/mkanat/projects/ai/data/tokenizer.json"
+_TOKENIZER_PATH = str(Path(__file__).parent / "testdata" / "tokenizer.json")
 
 
 def _make_aro(

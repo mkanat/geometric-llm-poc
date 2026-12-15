@@ -24,7 +24,7 @@ from aro.data.deep_reasoning_worlds import (
     WorldQuery,
 )
 
-_TOKENIZER_PATH = Path("/home/mkanat/projects/ai/data/tokenizer.json")
+_TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer.json"
 
 
 def _load_tok() -> Tokenizer:

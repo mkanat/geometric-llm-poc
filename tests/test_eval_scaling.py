@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from aro.data.scaling_corpus import PackedCorpusManifest
     from aro.layers import AROLayer
 
-_TOKENIZER_PATH = Path("/home/mkanat/projects/ai/data/tokenizer.json")
+_TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer.json"
 
 
 def _tiny_aro(

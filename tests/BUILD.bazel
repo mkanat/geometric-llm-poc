@@ -1,0 +1,572 @@
+load("@rules_py//py:defs.bzl", "py_library")
+load("//tools/bzl:build_file_checks.bzl", "check_build_file")
+load("//tools/bzl:py_test.bzl", "py_test")
+load("//tools/bzl:pyright.bzl", "pyright_test")
+
+py_library(
+    name = "conftest",
+    srcs = ["conftest.py"],
+    deps = ["@pypi//torch"],
+)
+
+py_test(
+    name = "test_aro_pure",
+    size = "small",
+    srcs = ["test_aro_pure.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:geometry",
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro/data:corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:eval_lm_reasoning",
+        "//src/aro/train:train_lm",
+        "@pypi//httpx",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_babi_eval",
+    size = "small",
+    srcs = ["test_babi_eval.py"],
+    data = ["//tests/testdata:tokenizer.json"],
+    deps = [
+        "//src/aro/data:babi_eval",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_test(
+    name = "test_benchmarks",
+    size = "small",
+    srcs = ["test_benchmarks.py"],
+    deps = [
+        "//src/aro/train:train_benchmarks",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
+    name = "test_causality",
+    size = "small",
+    srcs = ["test_causality.py"],
+    deps = [
+        "//src/aro:nn_utils",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_cli_and_plots",
+    size = "small",
+    srcs = ["test_cli_and_plots.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:plots",
+        "//src/aro/data:corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:train_benchmarks",
+        "//src/aro/train:train_lm",
+        "@pypi//httpx",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_corpus_and_lm_train",
+    size = "small",
+    srcs = ["test_corpus_and_lm_train.py"],
+    deps = [
+        "//src/aro/data:corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:train_lm",
+        "@pypi//httpx",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_deep_reasoning",
+    size = "small",
+    srcs = ["test_deep_reasoning.py"],
+    data = ["//tests/testdata:tokenizer.json"],
+    deps = [
+        "//src/aro/data:deep_reasoning",
+        "//src/aro/data:deep_reasoning_background",
+        "//src/aro/data:deep_reasoning_oracle",
+        "//src/aro/data:deep_reasoning_templates",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_deep_reasoning_background",
+    size = "small",
+    srcs = ["test_deep_reasoning_background.py"],
+    data = ["//tests/testdata:tokenizer.json"],
+    deps = [
+        "//src/aro/data:deep_reasoning_background",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_deep_reasoning_interventions",
+    size = "small",
+    srcs = ["test_deep_reasoning_interventions.py"],
+    data = ["//tests/testdata:tokenizer.json"],
+    deps = [
+        "//src/aro:recursive_mediator",
+        "//src/aro/data:deep_reasoning",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:deep_reasoning_interventions",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_deep_reasoning_metrics",
+    size = "small",
+    srcs = ["test_deep_reasoning_metrics.py"],
+    deps = [
+        "//src/aro/train:deep_reasoning_metrics",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
+    name = "test_deep_reasoning_oracle",
+    size = "small",
+    srcs = ["test_deep_reasoning_oracle.py"],
+    data = ["//tests/testdata:tokenizer.json"],
+    deps = [
+        "//src/aro/data:deep_reasoning",
+        "//src/aro/data:deep_reasoning_background",
+        "//src/aro/data:deep_reasoning_oracle",
+        "//src/aro/data:deep_reasoning_worlds",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_test(
+    name = "test_deep_reasoning_worlds",
+    size = "small",
+    srcs = ["test_deep_reasoning_worlds.py"],
+    deps = [
+        "//src/aro/data:deep_reasoning_oracle",
+        "//src/aro/data:deep_reasoning_templates",
+        "//src/aro/data:deep_reasoning_worlds",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_eval_deep_reasoning",
+    size = "small",
+    srcs = ["test_eval_deep_reasoning.py"],
+    data = ["//tests/testdata:tokenizer.json"],
+    deps = [
+        "//src/aro:recursive_mediator",
+        "//src/aro/data:deep_reasoning",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:deep_reasoning_interventions",
+        "//src/aro/train:eval_deep_reasoning",
+        "@pypi//numpy",  # keep
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_eval_lm_reasoning",
+    size = "small",
+    srcs = ["test_eval_lm_reasoning.py"],
+    deps = [
+        "//src/aro/data:corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:eval_lm_reasoning",
+        "//src/aro/train:train_lm",
+        "@pypi//httpx",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_eval_scaling",
+    size = "small",
+    srcs = ["test_eval_scaling.py"],
+    data = ["//tests/testdata:tokenizer.json"],
+    deps = [
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro:recursive_mediator",
+        "//src/aro/data:deep_reasoning",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:eval_deep_reasoning",
+        "//src/aro/train:eval_scaling",
+        "//src/aro/train:scaling_runner",
+        "//src/aro/train:train_lm",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_geom_learn",
+    size = "small",
+    srcs = ["test_geom_learn.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:geometry",
+        "//src/aro:nn_utils",
+        "//src/aro/data:corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:geom_learn",
+        "@pypi//httpx",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_inference",
+    size = "small",
+    srcs = ["test_inference.py"],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:modal_eval",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_invariants",
+    size = "small",
+    srcs = ["test_invariants.py"],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:aro_relational",
+        "//src/aro/models:baselines",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_modal_eval",
+    size = "small",
+    srcs = ["test_modal_eval.py"],
+    data = ["//tests/testdata:tokenizer_v2_lossless_4096.json"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:modal_eval",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_modal_train",
+    size = "small",
+    srcs = ["test_modal_train.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:geometry",
+        "//src/aro:nn_utils",
+        "//src/aro:witness",
+        "//src/aro/data:corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:train_lm",
+        "@pypi//httpx",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_nested_prose",
+    size = "small",
+    srcs = ["test_nested_prose.py"],
+    deps = [
+        "//src/aro/data:nested_prose",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_observer",
+    size = "small",
+    srcs = ["test_observer.py"],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:nn_utils",
+        "//src/aro:observer",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_phase3_core",
+    size = "small",
+    srcs = ["test_phase3_core.py"],
+    deps = [
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro:recursive_mediator",
+        "//src/aro/data:phase3_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:phase3_eval",
+        "//src/aro/train:train_lm",
+        "@pypi//numpy",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_phase3_reasoning",
+    size = "small",
+    srcs = ["test_phase3_reasoning.py"],
+    data = ["//tests/testdata:tokenizer_v2_lossless_4096.json"],
+    deps = [
+        "//src/aro/data:phase3_depth",
+        "//src/aro/data:phase3_overwrite",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_test(
+    name = "test_pr4_architectures",
+    size = "small",
+    srcs = ["test_pr4_architectures.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro:witness",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:modal_eval",
+        "//src/aro/train:recursive_adapt",
+        "//src/aro/train:scaling_runner",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_qualify",
+    size = "small",
+    srcs = ["test_qualify.py"],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:recursive_adapt",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_recursive_adapt",
+    size = "small",
+    srcs = ["test_recursive_adapt.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:nn_utils",
+        "//src/aro/data:deep_reasoning_templates",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:recursive_adapt",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_recursive_mediator",
+    size = "small",
+    srcs = ["test_recursive_mediator.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:geometry",
+        "//src/aro:nn_utils",
+        "//src/aro:recursive_mediator",
+        "//src/aro/models:aro_lm",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_scaling_corpus",
+    size = "small",
+    srcs = ["test_scaling_corpus.py"],
+    deps = [
+        "//src/aro/data:scaling_corpus",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_test(
+    name = "test_scaling_runner",
+    size = "small",
+    srcs = ["test_scaling_runner.py"],
+    deps = [
+        "//src/aro:nn_utils",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:scaling_runner",
+        "//src/aro/train:train_lm",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_telemetry",
+    size = "small",
+    srcs = ["test_telemetry.py"],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro:telemetry",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/train:eval_scaling",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_witness",
+    size = "small",
+    srcs = ["test_witness.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:geometry",
+        "//src/aro:nn_utils",
+        "//src/aro:witness",
+        "//src/aro/data:relational_curriculum",
+        "//src/aro/models:aro_lm",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "tests",
+    srcs = ["__init__.py"],
+)
+
+# --- Type-checking ---
+
+pyright_test(
+    name = "pyright_test",
+    deps = [
+        ":conftest",
+        ":test_aro_pure",
+        ":test_babi_eval",
+        ":test_benchmarks",
+        ":test_causality",
+        ":test_cli_and_plots",
+        ":test_corpus_and_lm_train",
+        ":test_deep_reasoning",
+        ":test_deep_reasoning_background",
+        ":test_deep_reasoning_interventions",
+        ":test_deep_reasoning_metrics",
+        ":test_deep_reasoning_oracle",
+        ":test_deep_reasoning_worlds",
+        ":test_eval_deep_reasoning",
+        ":test_eval_lm_reasoning",
+        ":test_eval_scaling",
+        ":test_geom_learn",
+        ":test_inference",
+        ":test_invariants",
+        ":test_modal_eval",
+        ":test_modal_train",
+        ":test_nested_prose",
+        ":test_observer",
+        ":test_phase3_core",
+        ":test_phase3_reasoning",
+        ":test_pr4_architectures",
+        ":test_qualify",
+        ":test_recursive_adapt",
+        ":test_recursive_mediator",
+        ":test_scaling_corpus",
+        ":test_scaling_runner",
+        ":test_telemetry",
+        ":test_witness",
+        ":tests",
+    ],
+)
+
+check_build_file()

@@ -17,7 +17,7 @@ from aro.data.deep_reasoning_background import (
     extract_val_documents,
 )
 
-_TOKENIZER_PATH = Path("/home/mkanat/projects/ai/data/tokenizer.json")
+_TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer.json"
 
 
 def _load_tok() -> Tokenizer:

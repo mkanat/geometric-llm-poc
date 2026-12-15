@@ -1,0 +1,82 @@
+load("@rules_py//py:defs.bzl", "py_library")
+load("//tools/bzl:build_file_checks.bzl", "check_build_file")
+load("//tools/bzl:pyright.bzl", "pyright_test")
+
+py_library(
+    name = "aro_lm",
+    srcs = ["aro_lm.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":aro_relational",
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro:observer",
+        "//src/aro:recursive_mediator",
+        "//src/aro:witness",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "aro_relational",
+    srcs = ["aro_relational.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro:observer",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "baselines",
+    srcs = ["baselines.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:nn_utils",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "models",
+    srcs = ["__init__.py"],
+    imports = ["../.."],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":aro_lm",
+        ":aro_relational",
+        ":baselines",
+    ],
+)
+
+# --- Type-checking ---
+
+pyright_test(
+    name = "pyright_test",
+    deps = [
+        ":aro_lm",
+        ":aro_relational",
+        ":baselines",
+        ":models",
+    ],
+)
+
+check_build_file()

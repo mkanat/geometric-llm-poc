@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 from tokenizers import Tokenizer
@@ -19,10 +19,7 @@ from aro.data.babi_eval import (
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-_TOKENIZER_PATH = "/home/mkanat/projects/ai/data/tokenizer.json"
+_TOKENIZER_PATH = str(Path(__file__).parent / "testdata" / "tokenizer.json")
 
 _SAMPLE_BABI = """
 1 Mary moved to the kitchen.

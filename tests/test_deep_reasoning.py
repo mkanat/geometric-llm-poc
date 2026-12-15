@@ -36,7 +36,7 @@ from aro.data.deep_reasoning_templates import (
 if TYPE_CHECKING:
     from aro.data.deep_reasoning_oracle import RenderedExample
 
-_TOKENIZER_PATH = Path("/home/mkanat/projects/ai/data/tokenizer.json")
+_TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer.json"
 
 
 def _load_tok() -> Tokenizer:

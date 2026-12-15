@@ -1,0 +1,8 @@
+.pytest_cache
+.ruff_cache
+.venv
+checkpoints
+data
+results
+src/aro/lean/.lake
+tmp

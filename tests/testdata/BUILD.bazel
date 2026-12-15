@@ -1,0 +1,11 @@
+load("//tools/bzl:build_file_checks.bzl", "check_build_file")
+
+exports_files(
+    [
+        "tokenizer.json",
+        "tokenizer_v2_lossless_4096.json",
+    ],
+    visibility = ["//tests:__pkg__"],
+)
+
+check_build_file()

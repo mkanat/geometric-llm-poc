@@ -21,6 +21,7 @@ from aro.models.baselines import (
     StandardGPTBaseline,
     TransformerGeometricBaseline,
 )
+from aro.nn_utils import seed_all
 from aro.qualify import measure_matched_fp64_sim_diagnostic
 from aro.telemetry import (
     TELEMETRY_SCHEMA_VERSION,
@@ -495,9 +496,9 @@ def test_step_decomposition_and_rng_preservation(monkeypatch: pytest.MonkeyPatch
         _ = decompose_param_step(prev, [], lr=0.1, weight_decay=0.1)
 
     mod = torch.nn.Linear(2, 2).train()
-    _ = torch.manual_seed(123)
+    seed_all(123)
     ref_draw = torch.randn(4)
-    _ = torch.manual_seed(123)
+    seed_all(123)
     out_val = run_with_preserved_rng_and_mode(mod, lambda: (torch.randn(100), mod.training)[1])
     assert out_val is False
     assert mod.training is True
@@ -514,7 +515,7 @@ def test_step_decomposition_and_rng_preservation(monkeypatch: pytest.MonkeyPatch
 
 
 def test_geometry_and_matched_fp64_sim_diagnostic() -> None:
-    _ = torch.manual_seed(7)
+    seed_all(7)
     emb0 = torch.randn(32, 4, 8)
     eg_shrink = measure_embedding_geometry(emb0 * 0.8, prev_emb=emb0)
     assert eg_shrink["signed_radial_delta_frac"] < -0.1
@@ -550,9 +551,9 @@ def test_geometry_and_matched_fp64_sim_diagnostic() -> None:
         )
     ).train()
     probe = torch.randint(0, 32, (2, 8))
-    _ = torch.manual_seed(55)
+    seed_all(55)
     expected_draw = torch.randn(4)
-    _ = torch.manual_seed(55)
+    seed_all(55)
     diag_alg = measure_matched_fp64_sim_diagnostic(aro, probe, seed=99)
     assert torch.equal(torch.randn(4), expected_draw)
     assert aro.training is True
@@ -577,7 +578,7 @@ def test_geometry_and_matched_fp64_sim_diagnostic() -> None:
 
 
 def test_gpt_attention_and_readout_calibration() -> None:
-    _ = torch.manual_seed(11)
+    seed_all(11)
     aro = AROLanguageModel(
         AROLMConfig(
             vocab_size=32,
@@ -600,7 +601,7 @@ def test_gpt_attention_and_readout_calibration() -> None:
     assert sdpa_diff < 1e-5
 
     geom_base = TransformerGeometricBaseline(spatial_dim=4, d_model=16, n_layers=1, n_heads=4)
-    _, nc_alpha = geom_base.layers[0].forward_with_alpha(torch.randn(2, 6, 16))
+    _, nc_alpha = geom_base._typed_layers[0].forward_with_alpha(torch.randn(2, 6, 16))  # pyright: ignore[reportPrivateUsage]
     assert nc_alpha.shape == (2, 4, 6, 6)
 
     ua_aro = measure_universal_attention_diagnostics(aro, probe)
@@ -631,7 +632,7 @@ def test_gpt_attention_and_readout_calibration() -> None:
 
 
 def test_witness_forward_with_match_and_diagnostics() -> None:
-    _ = torch.manual_seed(21)
+    seed_all(21)
     aro = AROLanguageModel(
         AROLMConfig(
             vocab_size=32,
@@ -665,7 +666,7 @@ def test_gpt_attention_nonfinite_guards() -> None:
         GPTConfig(vocab_size=32, max_seq_len=32, d_model=16, n_layers=2, n_heads=4, ffn_mult=2)
     )
     with torch.no_grad():
-        gpt.token_emb.fill_(float("nan"))
+        _ = gpt.token_emb.fill_(float("nan"))
     _, _, nan_diff = gpt.forward_with_attention_diagnostics(probe)
     assert math.isinf(nan_diff)
 
@@ -673,13 +674,13 @@ def test_gpt_attention_nonfinite_guards() -> None:
         GPTConfig(vocab_size=32, max_seq_len=32, d_model=16, n_layers=1, n_heads=4, ffn_mult=2)
     )
     with torch.no_grad():
-        gpt_out_nan.norm_out.weight.fill_(float("nan"))
+        _ = gpt_out_nan.norm_out.weight.fill_(float("nan"))
     _, _, out_nan_diff = gpt_out_nan.forward_with_attention_diagnostics(probe)
     assert math.isinf(out_nan_diff)
 
 
 def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
-    _ = torch.manual_seed(13)
+    seed_all(13)
     aro = AROLanguageModel(
         AROLMConfig(
             vocab_size=32,
@@ -697,7 +698,7 @@ def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
     dev_data = torch.tensor([0, 1, 2, 0, 3, 4, 5, 6, 7, 8], dtype=torch.long)
     byte_lens = (0, *([2] * 31))
     split = PackedSplitStats("dev.bin", 64, 128, 1, "sha")
-    manifest = PackedCorpusManifest("c", "toksha", 32, 0, 16, split, split, split, "ld.json", 1, "ldsha")
+    manifest = PackedCorpusManifest("c", 32, 0, "toksha", 16, split, split, split, "ld.json", 1, "ldsha")
     rep_exact = evaluate_fast_lm_panel(
         aro,
         dev_data,
@@ -753,7 +754,7 @@ def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
 
 
 def test_suite_recursive_diagnostics() -> None:
-    _ = torch.manual_seed(17)
+    seed_all(17)
     flat = AROLanguageModel(
         AROLMConfig(vocab_size=32, max_seq_len=32, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2)
     )

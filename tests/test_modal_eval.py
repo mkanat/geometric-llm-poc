@@ -33,7 +33,7 @@ from aro.train.modal_eval import (
     summarize_distribution,
 )
 
-_TOKENIZER_PATH = Path("/home/mkanat/projects/ai/data/scaling_v1/tokenizer_v2_lossless_4096.json")
+_TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer_v2_lossless_4096.json"
 
 
 def _make_tiny_eval_workspace(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:

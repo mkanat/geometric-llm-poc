@@ -41,7 +41,20 @@ from aro.data.phase3_overwrite import (
     summarize_token_lag_by_cell,
 )
 
-_TINY_TOK_PATH = Path(__file__).resolve().parent.parent / "data/scaling_v1/tokenizer_v2_lossless_4096.json"
+_TINY_TOK_PATH = Path(__file__).parent / "testdata" / "tokenizer_v2_lossless_4096.json"
+_VariantBuildSpec = p3d._VariantBuildSpec  # pyright: ignore[reportPrivateUsage]
+_render_depth_example = p3d._render_depth_example  # pyright: ignore[reportPrivateUsage]
+_build_sc_multi_edges = p3d._build_sc_multi_edges  # pyright: ignore[reportPrivateUsage]
+_queried_clause_role_counts = p3d._queried_clause_role_counts  # pyright: ignore[reportPrivateUsage]
+_RenderSpec = p4._RenderSpec  # pyright: ignore[reportPrivateUsage]
+_render_overwrite_example = p4._render_overwrite_example  # pyright: ignore[reportPrivateUsage]
+_binary_tie_score = p4._binary_tie_score  # pyright: ignore[reportPrivateUsage]
+_QUERY_TEMPLATES = p4._QUERY_TEMPLATES  # pyright: ignore[reportPrivateUsage]
+_score_prefix_no_final = p4._score_prefix_no_final  # pyright: ignore[reportPrivateUsage]
+
+
+def _always_false(*_args: object, **_kwargs: object) -> bool:
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,33 +88,30 @@ def test_step3b_inventory_oracle_and_error_paths(tiny_tok: Tokenizer) -> None:
 
     edges_fork = (DepthEdge("a", "loc1", 0), DepthEdge("a", "loc2", 0))
     with pytest.raises(ValueError, match="exactly one valid path"):
-        solve_unique_shortest_path(edges_fork, "a", frozenset({"loc1", "loc2"}))
+        _ = solve_unique_shortest_path(edges_fork, "a", frozenset({"loc1", "loc2"}))
     with pytest.raises(ValueError, match="exactly one valid path"):
-        solve_unique_shortest_path((DepthEdge("a", "b", 0),), "a", frozenset({"loc1"}))
+        _ = solve_unique_shortest_path((DepthEdge("a", "b", 0),), "a", frozenset({"loc1"}))
 
-    spec_cls = getattr(p3d, "_VariantBuildSpec")  # noqa: B009
-    render_fn = getattr(p3d, "_render_depth_example")  # noqa: B009
-
-    bad_depth = spec_cls(
+    bad_depth = _VariantBuildSpec(
         "e0", "g0", "P2", "dev", "topo_dev_hub_q", "train_fixed", 2, 0, 0,
         (DepthEdge("bunny", "box", 0),), (0,), frozenset(), "bunny", "bag", ("box", "bag"),
     )
     with pytest.raises(ValueError, match="Expected depth"):
-        render_fn(bad_depth, tiny_tok)
+        _ = _render_depth_example(bad_depth, tiny_tok)
 
-    bad_foil = spec_cls(
+    bad_foil = _VariantBuildSpec(
         "e1", "g0", "P1", "dev", "topo_dev_hub_q", "train_fixed", 1, 0, 0,
         (DepthEdge("bunny", "box", 0),), (0,), frozenset(), "bunny", "box", ("box", "bag"),
     )
     with pytest.raises(ValueError, match="Invalid foil"):
-        render_fn(bad_foil, tiny_tok)
+        _ = _render_depth_example(bad_foil, tiny_tok)
 
-    bad_foil2 = spec_cls(
+    bad_foil2 = _VariantBuildSpec(
         "e2", "g0", "P1", "dev", "topo_dev_hub_q", "train_fixed", 1, 0, 0,
         (DepthEdge("bunny", "box", 0),), (0,), frozenset(), "bunny", "bag", ("box",),
     )
     with pytest.raises(ValueError, match="Invalid foil"):
-        render_fn(bad_foil2, tiny_tok)
+        _ = _render_depth_example(bad_foil2, tiny_tok)
 
     edges_short_alt = (
         DepthEdge("bunny", "box", 0),
@@ -112,26 +122,23 @@ def test_step3b_inventory_oracle_and_error_paths(tiny_tok: Tokenizer) -> None:
 
 
 def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypatch: pytest.MonkeyPatch) -> None:
-    spec_cls = getattr(p3d, "_VariantBuildSpec")  # noqa: B009
-    render_fn = getattr(p3d, "_render_depth_example")  # noqa: B009
-
     monkeypatch.setattr(p3d, "DEV_ANIMALS", ("dog", "bunny"))
     with pytest.raises(ValueError, match="lexical overlap"):
-        p3d.certify_depth_inventory(tiny_tok)
+        _ = p3d.certify_depth_inventory(tiny_tok)
     monkeypatch.undo()
 
     monkeypatch.setattr(p3d, "DEV_ANIMALS", ("bunny", "bunny"))
     with pytest.raises(ValueError, match="Duplicate token ID"):
-        p3d.certify_depth_inventory(tiny_tok)
+        _ = p3d.certify_depth_inventory(tiny_tok)
     monkeypatch.undo()
 
-    monkeypatch.setattr(p3d, "verify_single_edge_counterfactual", lambda *_a, **_k: False)
-    sp = spec_cls(
+    monkeypatch.setattr(p3d, "verify_single_edge_counterfactual", _always_false)
+    sp = _VariantBuildSpec(
         "e_nocf", "g0", "P1", "dev", "topo_dev_hub_q", "train_fixed", 1, 0, 0,
         (DepthEdge("bunny", "box", 0),), (0,), frozenset(), "bunny", "bag", ("box", "bag"),
     )
     with pytest.raises(ValueError, match="Missing single-edge counterfactual"):
-        render_fn(sp, tiny_tok)
+        _ = _render_depth_example(sp, tiny_tok)
     monkeypatch.undo()
 
     orig_encode = tiny_tok.encode
@@ -144,19 +151,17 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
 
     monkeypatch.setattr(tiny_tok, "encode", _bad_encode)
     with pytest.raises(ValueError, match="BPE boundary merged"):
-        render_fn(sp, tiny_tok)
+        _ = _render_depth_example(sp, tiny_tok)
     monkeypatch.undo()
 
     monkeypatch.setattr(p3d, "EQUALIZED_BPE_LENGTHS", (99, 100, 101))
     with pytest.raises(ValueError, match="Equalized length drift"):
-        generate_equalized_depth_suite(DepthSuiteConfig("dev", 1, 4), tiny_tok)
+        _ = generate_equalized_depth_suite(DepthSuiteConfig("dev", 1, 4), tiny_tok)
     monkeypatch.undo()
 
     # Exercise SC_multi >1-clause diff guard
-    build_fn = getattr(p3d, "_build_sc_multi_edges")  # noqa: B009
-
     def _bad_cf(topo: p3d.DepthTopologyName, nodes: list[str], idx: int, d: int) -> tuple[tuple[DepthEdge, ...], str]:
-        e_cf, _st, _sk, foils = build_fn(topo, nodes, idx, flip_depth=d)
+        e_cf, _st, _sk, foils = _build_sc_multi_edges(topo, nodes, idx, flip_depth=d)
         # Mutate a second unrelated Q-edge so 2 clauses change while keeping the queried R-path valid.
         mut = list(e_cf)
         mut[-1] = DepthEdge(mut[-1].head, nodes[0], 0, is_chain=False)
@@ -164,23 +169,23 @@ def test_step3b_render_error_branches_and_overlap(tiny_tok: Tokenizer, monkeypat
 
     monkeypatch.setattr(p3d, "_single_clause_cf_edges", _bad_cf)
     with pytest.raises(ValueError, match="changed 2 clauses"):
-        generate_sc_multi_suite("train", 4, tiny_tok)
+        _ = generate_sc_multi_suite("train", 4, tiny_tok)
     monkeypatch.undo()
 
 
 def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenizer) -> None:
     with pytest.raises(ValueError, match="depth must be"):
-        generate_equalized_depth_suite(DepthSuiteConfig("dev", 4, 4), tiny_tok)
+        _ = generate_equalized_depth_suite(DepthSuiteConfig("dev", 4, 4), tiny_tok)
     with pytest.raises(ValueError, match="multiple of 4"):
-        generate_equalized_depth_suite(DepthSuiteConfig("dev", 1, 3), tiny_tok)
+        _ = generate_equalized_depth_suite(DepthSuiteConfig("dev", 1, 3), tiny_tok)
     with pytest.raises(ValueError, match="multiple of 4"):
-        generate_sc_multi_suite("dev", 2, tiny_tok)
+        _ = generate_sc_multi_suite("dev", 2, tiny_tok)
     with pytest.raises(ValueError, match="Invalid config"):
-        generate_variable_unrelated_suite(DepthSuiteConfig("dev", 4, 2), tiny_tok)
+        _ = generate_variable_unrelated_suite(DepthSuiteConfig("dev", 4, 2), tiny_tok)
     with pytest.raises(ValueError, match="non-empty"):
-        audit_depth_surface_shortcuts((), ())
+        _ = audit_depth_surface_shortcuts((), ())
 
-    role_counts_fn = getattr(p3d, "_queried_clause_role_counts")  # noqa: B009
+    role_counts_fn = _queried_clause_role_counts
     tr64 = tuple(
         ex
         for d in (1, 2, 3)
@@ -257,7 +262,7 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
 
 def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
     with pytest.raises(ValueError, match="non-empty"):
-        audit_sc_multi_counterfactuals(())
+        _ = audit_sc_multi_counterfactuals(())
     tr_fixed = generate_sc_multi_suite("train", 24, tiny_tok, template_name="train_fixed", seed=7)
     topo_invariants: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
     for split in ("train", "dev", "test"):
@@ -350,7 +355,7 @@ def test_step4_inventory_oracle_and_config_errors(tiny_tok: Tokenizer, monkeypat
 
     monkeypatch.setattr(p4, "DEV_PEOPLE", ("Lily", "Sue", "Amy", "Jane"))
     with pytest.raises(ValueError, match="overlap detected"):
-        p4.certify_phase3_overwrite_inventory(tiny_tok)
+        _ = p4.certify_phase3_overwrite_inventory(tiny_tok)
     monkeypatch.undo()
 
     evs = (
@@ -360,20 +365,20 @@ def test_step4_inventory_oracle_and_config_errors(tiny_tok: Tokenizer, monkeypat
     )
     assert interpret_last_write(evs, "ball") == "Amy"
     with pytest.raises(ValueError, match="never written"):
-        interpret_last_write(evs, "hat")
+        _ = interpret_last_write(evs, "hat")
 
     with pytest.raises(ValueError, match="offset must be"):
-        generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 2, 2, 2, 1), tiny_tok)
+        _ = generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 2, 2, 2, 1), tiny_tok)
     with pytest.raises(ValueError, match="write_depth must be"):
-        generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 3, 5, 2, 1), tiny_tok)
+        _ = generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 3, 5, 2, 1), tiny_tok)
     with pytest.raises(ValueError, match="num_distractors must be"):
-        generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 3, 2, 3, 1), tiny_tok)
+        _ = generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 3, 2, 3, 1), tiny_tok)
     with pytest.raises(ValueError, match="num_groups must be"):
-        generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 3, 2, 2, 0), tiny_tok)
+        _ = generate_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 3, 2, 2, 0), tiny_tok)
     with pytest.raises(ValueError, match="write_depth >= 2"):
-        generate_noop_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 3, 1, 2, 1), tiny_tok)
+        _ = generate_noop_overwrite_suite(OverwriteConfig("dev", "familiar", "fwd", 3, 1, 2, 1), tiny_tok)
     with pytest.raises(ValueError, match="non-empty"):
-        evaluate_overwrite_shortcuts(())
+        _ = evaluate_overwrite_shortcuts(())
 
 
 def test_step4_render_error_branches(tiny_tok: Tokenizer, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -382,31 +387,39 @@ def test_step4_render_error_branches(tiny_tok: Tokenizer, monkeypatch: pytest.Mo
         OverwriteEvent(1, "write", "ball", "Amy", "fwd", 3, 0, "Then Amy held the ball."),
         OverwriteEvent(2, "mention", "ball", "Sue", "fwd", 3, 0, "Then Sue saw the ball."),
     )
-    spec_cls = getattr(p4, "_RenderSpec")  # noqa: B009
-    render_fn = getattr(p4, "_render_overwrite_example")  # noqa: B009
-    tie_fn = getattr(p4, "_binary_tie_score")  # noqa: B009
 
     cfg3 = OverwriteConfig("dev", "familiar", "fwd", 3, 2, 2, 1)
     with pytest.raises(ValueError, match="Invalid gold/foil"):
-        render_fn(spec_cls("e0", "g0", cfg3, 0, "p", "distractor_ending", evs, "ball", "Amy", ("Amy", "Sue")), tiny_tok)
+        _ = _render_overwrite_example(
+            _RenderSpec("e0", "g0", cfg3, 0, "p", "distractor_ending", evs, "ball", "Amy", ("Amy", "Sue")),
+            tiny_tok,
+        )
     cfg4 = OverwriteConfig("dev", "familiar", "fwd", 4, 2, 2, 1)
     with pytest.raises(ValueError, match="Measured offset 3 != expected 4"):
-        render_fn(spec_cls("e1", "g0", cfg4, 0, "p", "distractor_ending", evs, "ball", "Sue", ("Amy", "Sue")), tiny_tok)
+        _ = _render_overwrite_example(
+            _RenderSpec("e1", "g0", cfg4, 0, "p", "distractor_ending", evs, "ball", "Sue", ("Amy", "Sue")),
+            tiny_tok,
+        )
 
     monkeypatch.setattr(p4, "SCENE_OPENER", "")
     with pytest.raises(ValueError, match="Boundary binding"):
-        render_fn(spec_cls("e2", "g0", cfg3, 0, "p", "distractor_ending", evs, "ball", "Sue", ("Amy", "Sue")), tiny_tok)
+        _ = _render_overwrite_example(
+            _RenderSpec("e2", "g0", cfg3, 0, "p", "distractor_ending", evs, "ball", "Sue", ("Amy", "Sue")),
+            tiny_tok,
+        )
     monkeypatch.undo()
 
-    q_tmpls = getattr(p4, "_QUERY_TEMPLATES")  # noqa: B009
-    monkeypatch.setitem(q_tmpls, "familiar", "Who has the {o} right now?")
+    monkeypatch.setitem(_QUERY_TEMPLATES, "familiar", "Who has the {o} right now?")
     with pytest.raises(ValueError, match="Query key-to-end offset"):
-        render_fn(spec_cls("e3", "g0", cfg3, 0, "p", "distractor_ending", evs, "ball", "Sue", ("Amy", "Sue")), tiny_tok)
+        _ = _render_overwrite_example(
+            _RenderSpec("e3", "g0", cfg3, 0, "p", "distractor_ending", evs, "ball", "Sue", ("Amy", "Sue")),
+            tiny_tok,
+        )
     monkeypatch.undo()
 
-    assert tie_fn(2.0, 1.0) == pytest.approx(1.0)
-    assert tie_fn(1.0, 2.0) == pytest.approx(0.0)
-    assert tie_fn(1.0, 1.0) == pytest.approx(0.5)
+    assert _binary_tie_score(2.0, 1.0) == pytest.approx(1.0)
+    assert _binary_tie_score(1.0, 2.0) == pytest.approx(0.0)
+    assert _binary_tie_score(1.0, 1.0) == pytest.approx(0.5)
 
 
 def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: Tokenizer) -> None:
@@ -424,7 +437,7 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
                 assert g.examples[0].correct_answer != g.examples[2].correct_answer
                 assert g.examples[1].correct_answer != g.examples[3].correct_answer
 
-    all_dev_cells = []
+    all_dev_cells: list[p4.OverwriteWorldGroup] = []
     for depth, direc, off, nd in itertools.product((1, 2, 3, 4), ("fwd", "rev"), (3, 4, 5, 6), (2, 4)):
         cfg = OverwriteConfig("test", "novel", direc, off, depth, nd, 8, seed=42)
         grps = generate_overwrite_suite(cfg, tiny_tok)
@@ -462,7 +475,7 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
 
     # Carrier-aware prefix lookup + token-lag uniformity across all 8 cells
     with pytest.raises(ValueError, match="non-empty"):
-        evaluate_carrier_prefix_lookup((), tuple(all_dev_cells))
+        _ = evaluate_carrier_prefix_lookup((), tuple(all_dev_cells))
     tr_d34 = tuple(
         g
         for d in (3, 4)
@@ -491,4 +504,4 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
     tok_lags = summarize_token_lag_by_cell(tok_lag_cells)
     assert len({(v["mean"], v["min"], v["max"]) for v in tok_lags.values()}) == 1
     # Exercise absent-foil branch in _score_prefix_no_final on a noop example
-    assert getattr(p4, "_score_prefix_no_final")(noops[0])[0] == pytest.approx(0.0)  # noqa: B009
+    assert _score_prefix_no_final(noops[0])[0] == pytest.approx(0.0)

@@ -24,7 +24,7 @@ from aro.train.deep_reasoning_interventions import (
 if TYPE_CHECKING:
     from aro.train.deep_reasoning_interventions import ControlKind
 
-_TOKENIZER_PATH = Path("/home/mkanat/projects/ai/data/tokenizer.json")
+_TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer.json"
 
 
 def _tiny_coexist_model(

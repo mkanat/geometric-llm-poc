@@ -9,3 +9,22 @@
 - **Inference & eval:** Run compact evals/inference locally on CPU (`load_lm_checkpoint` preserves exact saved `fp32`/`fp64` dtype); use `train/modal_eval.py` (`aro-eval`, single ephemeral `L40S`, strict IEEE `fp32`) for heavy `131k` / `L=1024` / 99-book PG-19 / Stage 3 batch evaluations.
 - **Cost guardrails:** Ephemeral `modal run` only (never `modal deploy` or `--detach`), `retries=0`, `min_containers=0`, `scaledown_window=2`, `max_containers <= 5`, reasonable `timeout`, and verify `modal container list --json` returns `[]` after runs.
 - **Scaling methodology & mandatory observability:** Follow `src/aro/SCALING.md` for all scaling, adaptation, and evaluation runs (independent axes, WSD cooldowns, copied body weights for $N$-sweeps, fair GPT matching, 3-tier evals, fail-fast gates, and the §5 observability standard). Before launching a training, adaptation, or evaluation campaign, validate the registered telemetry schema, applicable observables, probe manifests, numerical qualification checks, and failure-recovery path; reconcile telemetry against checkpoint lineage and scored-target accounting before accepting results for promotion, and preserve failed attempts and diagnostic reproductions separately.
+
+## Bazel
+
+The repository uses Bazel 9 (via `bazelisk`) with Bzlmod (`MODULE.bazel`; no `WORKSPACE`).
+
+- **Build & test:**
+  - Build all targets (also runs Ruff linting via aspect):
+    `bazelisk build --noshow_progress --ui_event_filters=-info //...`
+  - Test all targets (runs pytest suites, Ruff linting, and per-package `pyright_test` type-checking):
+    `bazelisk test --noshow_progress --ui_event_filters=-info //...`
+  - Run coverage once when a change is ready for review (`bazel-out/_coverage/_coverage_report.dat`):
+    `bazelisk coverage --noshow_progress --ui_event_filters=-info --combined_report=lcov //...`
+  - Run CLI targets via `bazelisk run --noshow_progress --ui_event_filters=-info //src/aro:cli -- ...`.
+- **Linting & type-checking:** Ruff runs on every `bazelisk build`/`test`; fix all reported lint and `pyright_test` errors and verify fixes against Bazel `pyright_test` targets (not only local `basedpyright`).
+- **Hand-maintained `BUILD.bazel` conventions:** Maintain `BUILD.bazel` files by hand (no Gazelle) and end every `BUILD.bazel` with `check_build_file()` from `//tools/bzl:build_file_checks.bzl`.
+  - **One rule per `.py` file** (`py_library`, `py_binary`, or `py_test` from `//tools/bzl:py_test.bzl`), sorted alphabetically, with `size = "small"` on tests and `imports = [".."]` / `["../.."]` for `src/aro` packages.
+  - **Atomic direct deps & narrow visibility:** List only each target's own source file and direct dependencies (`# keep` only for dynamic runtime deps). Omit `visibility` for package-private targets; prefer `//src/aro:__subpackages__` or `//tests:__pkg__` over `//visibility:public`.
+  - **Package type-checking:** Include every Python target in a package's `pyright_test` `deps`.
+- **Python dependencies:** Managed via `rules_py`'s `uv` extension backed by root `pyproject.toml` and `uv.lock`; reference dependencies in `BUILD.bazel` as `@pypi//<package_name>`. After changing `pyproject.toml`, update the lock file with `bazelisk run --noshow_progress --ui_event_filters=-info //:update_lock`.

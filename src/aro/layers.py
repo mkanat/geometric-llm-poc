@@ -854,6 +854,12 @@ class _ScalarFFNBranch(nn.Module):
         dg1, dg2 = self.s_to_gates.forward(s_normed).to(work_dtype).chunk(2, dim=-1)
         return s_normed, dg1.unsqueeze(-1), dg2.unsqueeze(-1)
 
+    def _gated_activation(self, a: Tensor, b: Tensor) -> Tensor:
+        """Compute gated scalar FFN activation (`fn.silu(a) * b` or `(a * alg_sigmoid(a)) * b`)."""
+        if self.use_silu_activation:
+            return fn.silu(a) * b
+        return (a * alg_sigmoid(a)) * b
+
     def update(self, s: Tensor, s_normed: Tensor, cos_theta: Tensor, nu: Tensor) -> Tensor:
         """Update Sim(N)-invariant scalar stream from cosine angles and relative norms."""
         mean_nu = nu.mean(dim=-2, keepdim=True)
@@ -865,7 +871,7 @@ class _ScalarFFNBranch(nn.Module):
         geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
         s_in = s_normed + self.inv_proj.forward(geom_inv)
         a, b = self.s_w12.forward(s_in).chunk(2, dim=-1)
-        gated = fn.silu(a) * b if self.use_silu_activation else (a * alg_sigmoid(a)) * b
+        gated = self._gated_activation(a, b)
         s_ff = self.s_w3.forward(gated)
         if self.training and self.dropout_p > 0.0:
             s_ff = fn.dropout(s_ff, p=self.dropout_p, training=True)

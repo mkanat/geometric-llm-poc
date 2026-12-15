@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast, final, override
 
 import pytest
 import torch
+import torch.nn.functional as fn
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from torch.utils._python_dispatch import TorchDispatchMode  # noqa: PLC2701
 
 from aro.cli import load_lm_checkpoint
 from aro.data.scaling_corpus import EOD_MARKER, PackedCorpusConfig, pack_document_corpus
 from aro.geometry import (
     alg_positive,
+    alg_sigmoid,
     cached_eye_bool,
     clear_static_geometry_cache,
     inv_alg_positive,
@@ -21,7 +24,13 @@ from aro.geometry import (
     random_orthogonal,
 )
 from aro.inference import StaticInferenceSession
-from aro.layers import AlgebraicGapKernel, AROLayer, AROLayerConfig, CausalGramBlock
+from aro.layers import (
+    AlgebraicGapKernel,
+    AROLayer,
+    AROLayerConfig,
+    CausalGramBlock,
+    GeometricEquivariantBlock,
+)
 from aro.models.aro_lm import (
     AROLanguageModel,
     AROLMConfig,
@@ -59,6 +68,7 @@ from aro.train.scaling_runner import (
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -949,3 +959,174 @@ def test_stage_b2_isolated_scalar_ffn_silu_activation_and_validation(tmp_path: P
     )
     with pytest.raises(ValueError, match="Unsupported scalar_ffn_activation"):
         _ = AROLayer(bad_cfg)
+
+
+def _capture_scalar_ffn_consumed_activations(
+    model: AROLanguageModel,
+    ids: torch.Tensor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], tuple[str, ...], int]:
+    """Capture `(s_w12_out, s_w3_in)` per layer alongside scoped `aten.silu.default` count."""
+    w12_outs: list[torch.Tensor] = []
+    w3_ins: list[torch.Tensor] = []
+    silu_calls = 0
+
+    @final
+    class _SiLUCountMode(TorchDispatchMode):
+        @override
+        def __torch_dispatch__(
+            self,
+            func: object,
+            types: tuple[type, ...],
+            args: tuple[object, ...] = (),
+            kwargs: dict[str, object] | None = None,
+        ) -> object:
+            nonlocal silu_calls
+            if str(func) == "aten.silu.default":
+                silu_calls += 1
+            callable_fn = cast("Callable[..., object]", func)
+            return callable_fn(*args, **({} if kwargs is None else kwargs))
+
+    with monkeypatch.context() as mp:
+        for layer in model.aro_layers:
+            ffn = layer.geom_ffn
+            assert isinstance(ffn, GeometricEquivariantBlock)
+            assert ffn.scalar_branch is not None
+            orig_w12 = ffn.scalar_branch.s_w12.forward
+            orig_w3 = ffn.scalar_branch.s_w3.forward
+
+            def _wrap_w12(
+                input: torch.Tensor,  # noqa: A002
+                _orig: Callable[[torch.Tensor], torch.Tensor] = orig_w12,
+            ) -> torch.Tensor:
+                out = _orig(input)
+                w12_outs.append(out.detach().clone())
+                return out
+
+            def _wrap_w3(
+                input: torch.Tensor,  # noqa: A002
+                _orig: Callable[[torch.Tensor], torch.Tensor] = orig_w3,
+            ) -> torch.Tensor:
+                w3_ins.append(input.detach().clone())
+                return _orig(input)
+
+            mp.setattr(ffn.scalar_branch.s_w12, "forward", _wrap_w12)
+            mp.setattr(ffn.scalar_branch.s_w3, "forward", _wrap_w3)
+
+        with _SiLUCountMode():
+            _, audit = audit_pure_forward_ops(
+                lambda: model.forward_pure_probs(ids),
+                expected_dtype=model.token_emb.dtype,
+            )
+    assert len(w12_outs) == len(model.aro_layers)
+    assert len(w3_ins) == len(model.aro_layers)
+    assert audit.unexpected_dtypes == ()
+    return list(zip(w12_outs, w3_ins, strict=True)), audit.transcendental_ops, silu_calls
+
+
+def _build_silu_binding_models() -> tuple[AROLanguageModel, AROLanguageModel, AROLanguageModel]:
+    """Build identical-init `(auto, algebraic, silu)` models matching Stage B.2b scalar Q/K layout."""
+    base_kw: dict[str, object] = {
+        "vocab_size": 32,
+        "max_seq_len": 16,
+        "num_channels": 8,
+        "spatial_dim": 4,
+        "n_layers": 3,
+        "n_heads": 2,
+        "scalar_dim": 16,
+        "scalar_mult": 2,
+        "scalar_separate_qk": True,
+        "scalar_metric_head_dims": (7, 8, 7),
+        "time_ruler_mode": "linear",
+        "use_bipolar_roles": True,
+        "use_spatial_frame": True,
+        "attn_kernel": "algebraic",
+        "attn_weight_norm": "algebraic",
+        "gate_mode": "algebraic",
+        "readout_mode": "alg_gap",
+    }
+    m_auto = AROLanguageModel(
+        AROLMConfig.from_dict(dict(base_kw), strict=True, profile="scaling")
+    ).double().eval()
+    m_alg = AROLanguageModel(
+        AROLMConfig.from_dict(
+            {**base_kw, "scalar_ffn_activation": "algebraic"}, strict=True, profile="scaling"
+        )
+    ).double().eval()
+    m_silu = AROLanguageModel(
+        AROLMConfig.from_dict(
+            {**base_kw, "scalar_ffn_activation": "silu"}, strict=True, profile="scaling"
+        )
+    ).double().eval()
+    sd_auto = cast("dict[str, torch.Tensor]", m_auto.state_dict())
+    sd_alg = cast("dict[str, torch.Tensor]", m_alg.state_dict())
+    sd_silu = cast("dict[str, torch.Tensor]", m_silu.state_dict())
+    assert list(sd_alg.keys()) == list(sd_auto.keys())
+    assert list(sd_silu.keys()) == list(sd_auto.keys())
+    for k, v in sd_auto.items():
+        assert sd_alg[k].shape == v.shape
+        assert sd_silu[k].shape == v.shape
+    _ = m_alg.load_state_dict(sd_auto)
+    _ = m_silu.load_state_dict(sd_auto)
+    return m_auto, m_alg, m_silu
+
+
+def _max_gated_activation_error(
+    pairs: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    expect_silu: bool,
+) -> float:
+    errs: list[float] = []
+    for w12_out, w3_in in pairs:
+        a, b = w12_out.chunk(2, dim=-1)
+        expected = fn.silu(a) * b if expect_silu else (a * alg_sigmoid(a)) * b
+        errs.append(float((w3_in - expected).abs().max().item()))
+    return max(errs)
+
+
+def test_stage_b2_scalar_ffn_silu_consumed_activation_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bind authorized SiLU to the actual tensor consumed by `s_w3` and reject unused substitute calls."""
+    seed_all(409)
+    m_auto, m_alg, m_silu = _build_silu_binding_models()
+    ids = torch.randint(0, 32, (2, 8))
+
+    # 1. Authorized SiLU mode: tensor consumed by s_w3 matches independent fn.silu(a) * b exactly
+    #    on every layer while preserving algebraic vector gates and relative-norm features.
+    silu_pairs, silu_trans, silu_calls = _capture_scalar_ffn_consumed_activations(
+        m_silu, ids, monkeypatch
+    )
+    assert silu_trans == ("aten.silu.default",)
+    assert silu_calls == len(m_silu.aro_layers)
+    assert _max_gated_activation_error(silu_pairs, expect_silu=True) <= 1e-12
+    assert _max_gated_activation_error(silu_pairs, expect_silu=False) > 1e-3
+
+    # 2. Algebraic and auto modes consume exact algebraic gated activation with zero transcendentals.
+    for m_pure in (m_auto, m_alg):
+        pure_pairs, pure_trans, pure_calls = _capture_scalar_ffn_consumed_activations(
+            m_pure, ids, monkeypatch
+        )
+        assert pure_trans == ()
+        assert pure_calls == 0
+        assert _max_gated_activation_error(pure_pairs, expect_silu=False) <= 1e-12
+
+    # 3. Negative mutation: executing an unused fn.silu(a) while returning the algebraic gate still
+    #    passes the op-count audit (exact count = n_layers) and MUST fail consumed-activation equivalence!
+    def _unused_silu_substitute(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        _ = fn.silu(a)
+        return (a * alg_sigmoid(a)) * b
+
+    for layer in m_silu.aro_layers:
+        ffn = layer.geom_ffn
+        assert isinstance(ffn, GeometricEquivariantBlock)
+        assert ffn.scalar_branch is not None
+        monkeypatch.setattr(ffn.scalar_branch, "_gated_activation", _unused_silu_substitute)
+
+    mut_pairs, mut_trans, mut_calls = _capture_scalar_ffn_consumed_activations(
+        m_silu, ids, monkeypatch
+    )
+    assert mut_trans == ("aten.silu.default",)
+    assert mut_calls == len(m_silu.aro_layers)
+    assert _max_gated_activation_error(mut_pairs, expect_silu=True) > 1e-3
+    assert _max_gated_activation_error(mut_pairs, expect_silu=False) <= 1e-12

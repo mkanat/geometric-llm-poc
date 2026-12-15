@@ -97,21 +97,24 @@ class _StandardTransformerBlock(nn.Module):
         self.w12 = TypedLinear(cfg.d_model, 2 * cfg.ffn_dim, bias=False)
         self.w3 = TypedLinear(cfg.ffn_dim, cfg.d_model, bias=False)
 
-    def _attention_delta(self, x: Tensor) -> Tensor:
-        """Compute Pre-RMSNorm multi-head attention residual delta."""
-        batch, seq_len, d_model = x.shape
+    def _compute_qkv(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        batch, seq_len, _ = x.shape
         qkv = self.w_qkv.forward(self.norm1.forward(x)).view(
             batch, seq_len, 3, self.n_heads, self.head_dim
         )
         q = qkv[:, :, 0].permute(0, 2, 1, 3)
         k = qkv[:, :, 1].permute(0, 2, 1, 3)
         v = qkv[:, :, 2].permute(0, 2, 1, 3)
-
         if self.use_rope:
             cos, sin = _build_rope_cache(seq_len, self.head_dim, x.device, q.dtype)
             q = _apply_rope(q, cos, sin)
             k = _apply_rope(k, cos, sin)
+        return q, k, v
 
+    def _attention_delta(self, x: Tensor) -> Tensor:
+        """Compute Pre-RMSNorm multi-head attention residual delta."""
+        batch, seq_len, d_model = x.shape
+        q, k, v = self._compute_qkv(x)
         attn_out = fn.scaled_dot_product_attention(
             q,
             k,
@@ -120,6 +123,21 @@ class _StandardTransformerBlock(nn.Module):
             is_causal=self.causal,
         )
         return self.w_o.forward(attn_out.permute(0, 2, 1, 3).reshape(batch, seq_len, d_model))
+
+    @torch.no_grad()
+    def forward_with_alpha(self, x: Tensor) -> tuple[Tensor, Tensor]:
+        """Run evaluation block forward and also return exact post-RoPE attention weights `(B, H, L, L)`."""
+        batch, seq_len, d_model = x.shape
+        q, k, v = self._compute_qkv(x)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(float(self.head_dim)))
+        if self.causal:
+            mask = torch.triu(torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool), diagonal=1)
+            scores = scores.masked_fill(mask.view(1, 1, seq_len, seq_len), float("-inf"))
+        alpha = torch.softmax(scores, dim=-1)
+        attn_out = torch.matmul(alpha, v)
+        mid = x + self.w_o.forward(attn_out.permute(0, 2, 1, 3).reshape(batch, seq_len, d_model))
+        a, b = self.w12.forward(self.norm2.forward(mid)).chunk(2, dim=-1)
+        return mid + self.w3.forward(fn.silu(a) * b), alpha
 
     @override
     def forward(self, x: Tensor) -> Tensor:
@@ -304,6 +322,27 @@ class StandardGPTBaseline(nn.Module):
             h = layer.forward(h)
         h_out = self.norm_out.forward(h)
         return fn.linear(h_out, self.token_emb)
+
+    @torch.no_grad()
+    def forward_with_attention_diagnostics(
+        self,
+        token_ids: Tensor,
+    ) -> tuple[Tensor, tuple[Tensor, ...], float]:
+        """Return `(logits, per_layer_alphas, max_sdpa_parity_diff)` in eval mode."""
+        was_train = self.training
+        _ = self.eval()
+        try:
+            ref_logits = self.forward(token_ids)
+            h = self.token_emb[token_ids]
+            alphas: list[Tensor] = []
+            for layer in self._typed_layers:
+                h, alpha = layer.forward_with_alpha(h)
+                alphas.append(alpha)
+            diag_logits = fn.linear(self.norm_out.forward(h), self.token_emb)
+            max_diff = float((ref_logits - diag_logits).abs().max().item())
+            return diag_logits, tuple(alphas), max_diff
+        finally:
+            _ = self.train(was_train)
 
     @torch.no_grad()
     def generate(

@@ -46,6 +46,7 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
+from aro.telemetry import uncapped_ppl
 from aro.train.train_lm import (
     CudaGraphStepRunner,
     WsdSchedule,
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
 
     from aro.data.scaling_corpus import PackedCorpusManifest
     from aro.nn_utils import OptimizerMode, PrecisionMode
+    from aro.telemetry import BpbAccountingKind
 
 type ModelKind = Literal["aro", "gpt"]
 type ScalingFamily = Literal["aro_b", "aro_w", "aro_wb", "aro_wf", "aro_c", "aro_v04", "gpt"]
@@ -248,6 +250,7 @@ class TierALogEntry:
     grad_clipped: bool = False
     clipped_steps_interval: int = 0
     max_grad_norm_interval: float = 0.0
+    dev_bpb_kind: BpbAccountingKind = "split_ratio_estimate"
 
 
 @dataclass(frozen=True, slots=True)
@@ -903,13 +906,14 @@ def _maybe_log_and_checkpoint(
                 train_loss=train_loss,
                 grad_norm=grad_norm,
                 dev_nll=st.dev_nll,
-                dev_ppl=math.exp(min(20.0, st.dev_nll)),
+                dev_ppl=uncapped_ppl(st.dev_nll),
                 dev_bpb=st.dev_bpb,
                 tokens_per_sec=tps,
                 eod_count=eod_count,
                 grad_clipped=grad_norm > spec.grad_clip,
                 clipped_steps_interval=clipped_interval,
                 max_grad_norm_interval=max_gn_interval,
+                dev_bpb_kind="split_ratio_estimate",
             )
         )
         last_eval_t = time.perf_counter()

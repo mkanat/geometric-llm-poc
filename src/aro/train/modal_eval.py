@@ -44,6 +44,7 @@ from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
 from aro.nn_utils import configure_highest_precision, resolve_device
 from aro.recursive_mediator import RecursiveRunOptions
+from aro.telemetry import uncapped_ppl
 from aro.train.deep_reasoning_interventions import (
     InterventionSpec,
     clone_model_with_overrides,
@@ -498,7 +499,8 @@ def _score_dev_panel(
         "scored_targets": len(per_tok_nll),
         "dev_nll": mean_nll,
         "dev_bpb": compute_bpb(mean_nll, ctx.split_toks, ctx.split_bytes),
-        "dev_ppl": math.exp(min(20.0, mean_nll)),
+        "dev_bpb_kind": "split_ratio_estimate",
+        "dev_ppl": uncapped_ppl(mean_nll),
         "dev_top1_acc": stats[0] / float(len(per_tok_nll)),
         "dev_freq_nll": stats[1] / max(1.0, stats[2]),
         "dev_rare_nll": stats[3] / max(1.0, stats[4]),

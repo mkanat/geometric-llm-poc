@@ -253,6 +253,103 @@ def measure_sim_invariance_breakdown(
         _ = model.train(was_train)
 
 
+@dataclass(frozen=True, slots=True)
+class MatchedFp64SimDiagnostic:
+    """Matched FP32-vs-FP64 Sim(N) diagnostic separating input rounding from downstream FP32 math."""
+
+    seed: int
+    relative_translation_magnitude: float
+    fp32_breakdown: SimInvarianceBreakdown
+    matched_fp32_draws_in_fp64: SimInvarianceBreakdown
+    fp32_rounded_translated_emb_in_fp64: float
+    native_fp64_breakdown: SimInvarianceBreakdown
+
+
+def _draw_fp32_sim_transforms(
+    dim: int,
+    seed: int,
+    dev: torch.device,
+) -> tuple[Tensor, Tensor, Tensor]:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    rot32 = random_orthogonal(dim, include_reflection=False, dtype=torch.float32, generator=gen).to(dev)
+    refl32 = _householder_reflection(dim, torch.float32, gen).to(dev)
+    shift32 = torch.randn((1, 1, dim), dtype=torch.float32, generator=gen).to(dev) * 100.0
+    return rot32, refl32, shift32
+
+
+def _eval_matched_fp64_breakdown(
+    model64: AROLanguageModel,
+    ids: Tensor,
+    transforms32: tuple[Tensor, Tensor, Tensor],
+) -> tuple[SimInvarianceBreakdown, Tensor]:
+    eval64 = model64.forward_pure_probs if model64.cfg.readout_mode == "alg_gap" else model64.forward
+    base64 = eval64(ids)
+    emb64 = model64.token_emb.detach()
+    rot32, refl32, shift32 = transforms32
+    rot64 = rot32.to(torch.float64)
+    refl64 = refl32.to(torch.float64)
+    joint64 = (rot32 @ refl32).to(torch.float64)
+    shift64 = shift32.to(torch.float64)
+    eye = torch.eye(model64.cfg.spatial_dim, device=emb64.device, dtype=torch.float64)
+    ortho64 = float((rot64 @ rot64.transpose(0, 1) - eye).abs().max().item())
+    errs = (
+        _max_override_diff(eval64, ids, base64, emb64 @ rot64.T),
+        _max_override_diff(eval64, ids, base64, emb64 @ refl64.T),
+        _max_override_diff(eval64, ids, base64, emb64 + shift64),
+        _max_override_diff(eval64, ids, base64, emb64 * 50.0),
+        _max_override_diff(eval64, ids, base64, (emb64 * 50.0) @ joint64.T + shift64),
+    )
+    brk = SimInvarianceBreakdown(
+        rotation_error=errs[0],
+        reflection_error=errs[1],
+        translation_error=errs[2],
+        scale_error=errs[3],
+        joint_error=errs[4],
+        ortho_matrix_error=ortho64,
+        max_error=max(errs),
+    )
+    return brk, base64
+
+
+@torch.no_grad()
+def measure_matched_fp64_sim_diagnostic(
+    model: AROLanguageModel,
+    sample_ids: Tensor,
+    *,
+    seed: int = 1234,
+) -> MatchedFp64SimDiagnostic:
+    """Compare FP32 `Sim(N)` against exact matched FP32 draws and FP32-rounded input in FP64."""
+    fp32_brk = measure_sim_invariance_breakdown(model, sample_ids, seed=seed)
+    emb32 = model.token_emb.detach()
+    dev = emb32.device
+    centered32 = emb32.to(torch.float64) - emb32.to(torch.float64).mean(dim=0, keepdim=True)
+    v_scale = math.sqrt(max(1e-30, float((2.0 * (centered32 * centered32).sum(dim=(-2, -1)).mean()).item())))
+
+    transforms32 = _draw_fp32_sim_transforms(model.cfg.spatial_dim, seed, dev)
+    rel_trans_mag = math.sqrt(float((transforms32[2].to(torch.float64).pow(2).sum()).item())) / v_scale
+
+    # Clone into an isolated FP64 model so the live FP32 model is never mutated.
+    sd_raw = cast("dict[str, Tensor]", model.state_dict())
+    model64 = type(model)(model.cfg).to(device=dev, dtype=torch.float64)
+    _ = model64.load_state_dict({k: v.detach().to(torch.float64) for k, v in sd_raw.items()})
+    _ = model64.eval()
+    ids = sample_ids.to(dev)
+    matched_brk, base64 = _eval_matched_fp64_breakdown(model64, ids, transforms32)
+
+    eval64 = model64.forward_pure_probs if model64.cfg.readout_mode == "alg_gap" else model64.forward
+    rounded_trans_in_fp64 = _max_override_diff(
+        eval64, ids, base64, (emb32.to(torch.float32) + transforms32[2]).to(torch.float64)
+    )
+    return MatchedFp64SimDiagnostic(
+        seed=seed,
+        relative_translation_magnitude=rel_trans_mag,
+        fp32_breakdown=fp32_brk,
+        matched_fp32_draws_in_fp64=matched_brk,
+        fp32_rounded_translated_emb_in_fp64=rounded_trans_in_fp64,
+        native_fp64_breakdown=measure_sim_invariance_breakdown(model64, sample_ids, seed=seed),
+    )
+
+
 @torch.no_grad()
 def measure_causal_leakage(
     model: AROLanguageModel | StandardGPTBaseline,

@@ -290,6 +290,49 @@ def build_emergent_spatial_frame(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class FrameConditioningStats:
+    """Complete read-only conditioning summary for an emergent spatial frame."""
+
+    ortho_err: float
+    sigma_min: float
+    sigma_max: float
+    scale_norm_sigma_min: float
+    cond_ratio: float
+    vocab_scale: float
+    frame_method: Literal["mgs", "qr"]
+
+
+@torch.no_grad()
+def measure_frame_conditioning_full(
+    emb: Tensor,
+    contrast_weights: Tensor,
+    *,
+    frame_method: Literal["mgs", "qr"] = "mgs",
+) -> FrameConditioningStats:
+    """Return full scale-aware conditioning diagnostics for an emergent spatial frame."""
+    emb_w = emb.detach().to(work_float_dtype(emb.dtype))
+    centered = emb_w - emb_w.mean(dim=0, keepdim=True)
+    v_scale = math.sqrt(max(1e-30, float((2.0 * (centered * centered).sum(dim=(-2, -1)).mean()).item())))
+    proj = torch.matmul(contrast_weights.to(centered.dtype), centered.mean(dim=1))
+    svdvals_fn = cast("Callable[[Tensor], Tensor]", torch.linalg.svdvals)
+    svals = svdvals_fn(proj)
+    sigma_min = float(svals.amin().item())
+    sigma_max = float(svals.amax().item())
+    q_axes = qr_orthonormal_rows(proj) if frame_method == "qr" else gram_schmidt_orthogonalize(proj)
+    eye = torch.eye(q_axes.shape[0], device=q_axes.device, dtype=q_axes.dtype)
+    ortho_err = float((torch.matmul(q_axes, q_axes.transpose(0, 1)) - eye).abs().max().item())
+    return FrameConditioningStats(
+        ortho_err=ortho_err,
+        sigma_min=sigma_min,
+        sigma_max=sigma_max,
+        scale_norm_sigma_min=sigma_min / v_scale,
+        cond_ratio=sigma_max / max(sigma_min, 1e-30),
+        vocab_scale=v_scale,
+        frame_method=frame_method,
+    )
+
+
 @torch.no_grad()
 def measure_frame_conditioning(
     emb: Tensor,
@@ -298,16 +341,8 @@ def measure_frame_conditioning(
     frame_method: Literal["mgs", "qr"] = "mgs",
 ) -> tuple[float, float]:
     """Return read-only `(||Q Q^T - I||_max, min_singular_value)` for an emergent spatial frame."""
-    emb_w = emb.detach().to(work_float_dtype(emb.dtype))
-    centered = emb_w - emb_w.mean(dim=0, keepdim=True)
-    proj = torch.matmul(contrast_weights.to(centered.dtype), centered.mean(dim=1))
-    svdvals_fn = cast("Callable[[Tensor], Tensor]", torch.linalg.svdvals)
-    svals = svdvals_fn(proj)
-    sigma_min = float(svals.amin().item())
-    q_axes = qr_orthonormal_rows(proj) if frame_method == "qr" else gram_schmidt_orthogonalize(proj)
-    eye = torch.eye(q_axes.shape[0], device=q_axes.device, dtype=q_axes.dtype)
-    ortho_err = float((torch.matmul(q_axes, q_axes.transpose(0, 1)) - eye).abs().max().item())
-    return ortho_err, sigma_min
+    st = measure_frame_conditioning_full(emb, contrast_weights, frame_method=frame_method)
+    return st.ortho_err, st.sigma_min
 
 
 def _embedding_step_deltas(e_w: Tensor, prev_emb: Tensor) -> dict[str, float]:
@@ -318,12 +353,22 @@ def _embedding_step_deltas(e_w: Tensor, prev_emb: Tensor) -> dict[str, float]:
     prev_sq = float((p_rel * p_rel).sum().item())
     rel_step_rho = math.sqrt(delta_sq / max(prev_sq, 1e-30))
     if delta_sq <= 1e-30:
-        return {"rel_step_rho": rel_step_rho, "radial_update_frac": 0.0}
-    p_unit = safe_div(p_rel, safe_sqrt((p_rel * p_rel).sum(dim=-1, keepdim=True)))
+        return {
+            "rel_step_rho": rel_step_rho,
+            "radial_update_frac": 0.0,
+            "signed_radial_delta_frac": 0.0,
+            "tangential_update_frac": 0.0,
+        }
+    p_norms = safe_sqrt((p_rel * p_rel).sum(dim=-1, keepdim=True))
+    p_unit = safe_div(p_rel, p_norms)
     rad_proj = (delta * p_unit).sum(dim=-1)
+    rad_frac = float((rad_proj * rad_proj).sum().item()) / delta_sq
+    ref_rms_r = math.sqrt(max(1e-30, float((p_rel * p_rel).sum(dim=-1).mean().item())))
     return {
         "rel_step_rho": rel_step_rho,
-        "radial_update_frac": float((rad_proj * rad_proj).sum().item()) / delta_sq,
+        "radial_update_frac": rad_frac,
+        "signed_radial_delta_frac": float(rad_proj.mean().item()) / ref_rms_r,
+        "tangential_update_frac": max(0.0, 1.0 - rad_frac),
     }
 
 

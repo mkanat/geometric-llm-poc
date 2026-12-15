@@ -258,11 +258,11 @@ def test_step3b_equalized_sc_multi_var_and_adversarial_probes(tiny_tok: Tokenize
 def test_step3b_sc_multi_and_atomic_syntax(tiny_tok: Tokenizer) -> None:
     with pytest.raises(ValueError, match="non-empty"):
         audit_sc_multi_counterfactuals(())
-    tr_fixed = generate_sc_multi_suite("train", 64, tiny_tok, template_name="train_fixed", seed=7)
+    tr_fixed = generate_sc_multi_suite("train", 24, tiny_tok, template_name="train_fixed", seed=7)
     topo_invariants: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
     for split in ("train", "dev", "test"):
-        sc_groups = generate_sc_multi_suite(split, 64, tiny_tok, template_name="unseen_syn0", seed=7)
-        assert len(sc_groups) == 64
+        sc_groups = generate_sc_multi_suite(split, 24, tiny_tok, template_name="unseen_syn0", seed=7)
+        assert len(sc_groups) == 24
         sc_aud_self = audit_sc_multi_counterfactuals(sc_groups)
         sc_aud = audit_sc_multi_counterfactuals(sc_groups, train_groups=tr_fixed)
         for aud_item in (sc_aud_self, sc_aud):

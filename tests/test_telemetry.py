@@ -714,6 +714,22 @@ def test_exact_bpb_fast_panel_and_long_context(tmp_path: Path) -> None:
     assert rep_exact.num_targets == 4
     assert rep_exact.frequency_bucket_def == "frozen_2_vs_complement"
 
+    # Short final tail window `[0, 1, 2, 0, 3, 4]` (5 aligned pairs, 4 valid text targets) must NOT be discarded!
+    rep_tail = evaluate_fast_lm_panel(
+        aro,
+        torch.tensor([0, 1, 2, 0, 3, 4], dtype=torch.long),
+        manifest,
+        FastLMPanelConfig(
+            num_targets=4,
+            seq_len=4,
+            batch_size=1,
+            freq_token_ids=frozenset({1, 2}),
+            token_byte_lengths=byte_lens,
+        ),
+    )
+    assert rep_tail.bpb_kind == "exact_target_bytes"
+    assert rep_tail.num_targets == 4
+
     # Exhausting dev_data before requested valid targets fails closed!
     with pytest.raises(ValueError, match="Exhausted dev_data"):
         _ = evaluate_fast_lm_panel(

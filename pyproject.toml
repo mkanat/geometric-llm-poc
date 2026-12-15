@@ -18,6 +18,7 @@ dev = [
     "coverage",
     "pytest",
     "pytest-cov",
+    "pytest-xdist",
     "ruff",
 ]
 

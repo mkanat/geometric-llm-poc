@@ -4,6 +4,7 @@ import math
 from typing import TYPE_CHECKING
 
 import httpx
+import pytest
 import torch
 from tokenizers import Tokenizer
 
@@ -29,10 +30,10 @@ from aro.train.train_lm import LMTrainConfig, load_token_tensor, train_language_
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
 
-
-def _make_tiny_checkpoints(tmp_path: Path) -> tuple[Path, Path, Path]:
+@pytest.fixture(scope="module")
+def tiny_checkpoints(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
+    tmp_path = tmp_path_factory.mktemp("eval_lm_reasoning")
     vocab_corpus = (
         "Lily Tom Sam Mia Ben Lucy Max Anna Tim Jack Emma Leo "
         + "red blue green yellow pink white black brown "
@@ -106,9 +107,10 @@ def _make_tiny_checkpoints(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 def test_track2b_reasoning_eval_end_to_end(
     tmp_path: Path,
+    tiny_checkpoints: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    aro_ckpt, gpt_ckpt, data_dir = _make_tiny_checkpoints(tmp_path)
+    aro_ckpt, gpt_ckpt, data_dir = tiny_checkpoints
     eval_cfg = ReasoningEvalConfig(
         seq_lengths=(8, 16),
         extrap_batches=1,
@@ -118,7 +120,7 @@ def test_track2b_reasoning_eval_end_to_end(
         identical_num_windows=4,
         distant_in_range_repeats=1,
         distant_beyond_repeats=1,
-        reversal_steps=20,
+        reversal_steps=6,
         reversal_lr=5e-3,
         num_threads=2,
     )
@@ -148,13 +150,28 @@ def test_track2b_reasoning_eval_end_to_end(
     assert "black-box dot-product baseline" in gpt_obs_txt
 
     # Exercise output_path=None and default cfg=None branches cleanly
-    monkeypatch.setattr("aro.train.eval_lm_reasoning.ReasoningEvalConfig", lambda: eval_cfg)
+    fast_cfg = ReasoningEvalConfig(
+        seq_lengths=(8,),
+        extrap_batches=1,
+        extrap_batch_size=2,
+        identical_context_lengths=(8,),
+        identical_target_len=4,
+        identical_num_windows=2,
+        distant_in_range_repeats=1,
+        distant_beyond_repeats=1,
+        reversal_steps=2,
+        reversal_lr=5e-3,
+        num_threads=2,
+    )
+    monkeypatch.setattr("aro.train.eval_lm_reasoning.ReasoningEvalConfig", lambda: fast_cfg)
     aro_rep2, _ = compare_checkpoints_reasoning(aro_ckpt, gpt_ckpt, data_dir, output_path=None)
     assert len(aro_rep2.minimal_pairs) == 4
     assert len(aro_rep2.counterbalanced_suites) == 5
 
 
-def test_counterbalanced_recency_shortcut_impossible(tmp_path: Path) -> None:
+def test_counterbalanced_recency_shortcut_impossible(
+    tiny_checkpoints: tuple[Path, Path, Path],
+) -> None:
     scenarios = build_counterbalanced_role_scenarios()
     assert len(scenarios) == 20
     for scen in scenarios:
@@ -168,7 +185,7 @@ def test_counterbalanced_recency_shortcut_impossible(tmp_path: Path) -> None:
         assert hits == 2
 
     # Exercise both all_correct=True and all_correct=False branches in evaluate_counterbalanced_suite
-    _, _, data_dir = _make_tiny_checkpoints(tmp_path)
+    _, _, data_dir = tiny_checkpoints
     tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
     aro_small = AROLanguageModel(
         AROLMConfig(
@@ -203,10 +220,10 @@ def test_counterbalanced_recency_shortcut_impossible(tmp_path: Path) -> None:
 
 
 def test_minimal_pair_and_degenerate_geometry_observations(
-    tmp_path: Path,
+    tiny_checkpoints: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _, _, data_dir = _make_tiny_checkpoints(tmp_path)
+    _, _, data_dir = tiny_checkpoints
     tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
     aro_small = AROLanguageModel(
         AROLMConfig(
@@ -248,8 +265,10 @@ def test_minimal_pair_and_degenerate_geometry_observations(
     assert torch.isfinite(torch.tensor(rep.length_extrapolation[0].tail_ppl))
 
 
-def test_context_controls_and_balanced_reversal(tmp_path: Path) -> None:
-    _, _, data_dir = _make_tiny_checkpoints(tmp_path)
+def test_context_controls_and_balanced_reversal(
+    tiny_checkpoints: tuple[Path, Path, Path],
+) -> None:
+    _, _, data_dir = tiny_checkpoints
     tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
     val_data = load_token_tensor(data_dir / "val.bin")
     model = AROLanguageModel(

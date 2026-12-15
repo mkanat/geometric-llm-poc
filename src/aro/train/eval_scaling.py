@@ -299,6 +299,33 @@ def _accum_freq_rare_nll(
         acc.rare_cnt += int(is_rare.sum().item())
 
 
+def _score_lm_batch_tensors(
+    model: AROLanguageModel | StandardGPTBaseline,
+    batch_xy: tuple[Tensor, Tensor],
+    max_targets: int,
+    masks_and_bytes: tuple[Tensor, Tensor, tuple[int, ...] | None],
+    acc: _LMPanelAccum,
+) -> None:
+    xb, yb = batch_xy
+    freq_mask, rare_mask, token_byte_lengths = masks_and_bytes
+    dev = module_device(model)
+    xb_d = xb.to(device=dev, dtype=torch.long)
+    yb_d = yb.to(device=dev, dtype=torch.long)
+    lps = _forward_log_probs(model, xb_d)
+    yb_flat = yb_d.cpu().reshape(-1)
+    valid_idx = _select_valid_target_indices(yb_flat, max_targets - acc.total_toks, token_byte_lengths)
+    if valid_idx.numel() == 0:
+        return
+    sel_nll = (-lps.gather(dim=-1, index=yb_d.unsqueeze(-1)).squeeze(-1).cpu().reshape(-1))[valid_idx]
+    sel_y = yb_flat[valid_idx]
+    acc.total_nll += float(sel_nll.sum().item())
+    acc.total_ok += int((lps.argmax(dim=-1).cpu().reshape(-1)[valid_idx] == sel_y).sum().item())
+    acc.total_toks += int(sel_y.numel())
+    if token_byte_lengths is not None:
+        acc.total_bytes += exact_target_utf8_bytes(sel_y, token_byte_lengths)
+    _accum_freq_rare_nll(sel_nll, sel_y, freq_mask, rare_mask, acc)
+
+
 def _score_lm_window_chunk(
     model: AROLanguageModel | StandardGPTBaseline,
     dev_data: Tensor,
@@ -307,27 +334,9 @@ def _score_lm_window_chunk(
     acc: _LMPanelAccum,
 ) -> None:
     w0, w1, seq_len, max_targets = window_range
-    freq_mask, rare_mask, token_byte_lengths = masks_and_bytes
-    dev = module_device(model)
-    xb = torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(w0, w1)], dim=0).to(
-        device=dev, dtype=torch.long
-    )
-    yb = torch.stack(
-        [dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(w0, w1)], dim=0
-    ).to(device=dev, dtype=torch.long)
-    lps = _forward_log_probs(model, xb)
-    yb_flat = yb.cpu().reshape(-1)
-    valid_idx = _select_valid_target_indices(yb_flat, max_targets - acc.total_toks, token_byte_lengths)
-    if valid_idx.numel() == 0:
-        return
-    sel_nll = (-lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).cpu().reshape(-1))[valid_idx]
-    sel_y = yb_flat[valid_idx]
-    acc.total_nll += float(sel_nll.sum().item())
-    acc.total_ok += int((lps.argmax(dim=-1).cpu().reshape(-1)[valid_idx] == sel_y).sum().item())
-    acc.total_toks += int(sel_y.numel())
-    if token_byte_lengths is not None:
-        acc.total_bytes += exact_target_utf8_bytes(sel_y, token_byte_lengths)
-    _accum_freq_rare_nll(sel_nll, sel_y, freq_mask, rare_mask, acc)
+    xb = torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(w0, w1)], dim=0)
+    yb = torch.stack([dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(w0, w1)], dim=0)
+    _score_lm_batch_tensors(model, (xb, yb), max_targets, masks_and_bytes, acc)
 
 
 @torch.no_grad()
@@ -340,21 +349,32 @@ def evaluate_fast_lm_panel(
     """Score exact fixed `num_targets` dev tokens with frequent- vs. rare-token NLL breakdown."""
     pcfg = FastLMPanelConfig() if cfg is None else cfg
     _ = model.eval()
-    max_windows = max(1, (int(dev_data.numel()) - 1) // pcfg.seq_len)
+    n_pairs = max(0, int(dev_data.numel()) - 1)
+    max_windows = n_pairs // pcfg.seq_len
     freq_mask, rare_mask, bucket_def = _compute_freq_masks(
         dev_data, model.cfg.vocab_size, pcfg.freq_token_ids
     )
     acc = _LMPanelAccum()
+    masks_bytes = (freq_mask, rare_mask, pcfg.token_byte_lengths)
     for w0 in range(0, max_windows, pcfg.batch_size):
         _score_lm_window_chunk(
             model,
             dev_data,
             (w0, min(max_windows, w0 + pcfg.batch_size), pcfg.seq_len, pcfg.num_targets),
-            (freq_mask, rare_mask, pcfg.token_byte_lengths),
+            masks_bytes,
             acc,
         )
         if acc.total_toks >= pcfg.num_targets:
             break
+    tail_start = max_windows * pcfg.seq_len
+    if acc.total_toks < pcfg.num_targets and tail_start < n_pairs:
+        _score_lm_batch_tensors(
+            model,
+            (dev_data[tail_start:n_pairs].unsqueeze(0), dev_data[tail_start + 1 : n_pairs + 1].unsqueeze(0)),
+            pcfg.num_targets,
+            masks_bytes,
+            acc,
+        )
     if pcfg.token_byte_lengths is not None and acc.total_toks < pcfg.num_targets:
         raise ValueError(
             f"Exhausted dev_data after {acc.total_toks} valid text targets; requested {pcfg.num_targets}"

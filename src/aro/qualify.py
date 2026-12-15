@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 _ALLOWED_PURE_ALGEBRAIC_OP_BASES: frozenset[str] = frozenset(
     {
         # Exact Euclidean / algebraic arithmetic & linear algebra
+        "_fused_rms_norm",
         "abs",
         "abs_",
         "add",

@@ -465,6 +465,9 @@ def test_extended_transcendental_ops_and_relative_translation_magnitude() -> Non
     x = torch.tensor([0.25, 0.75], dtype=torch.float32)
     vec_norm = cast("Callable[..., torch.Tensor]", torch.linalg.vector_norm)
     legacy_norm = cast("Callable[..., torch.Tensor]", torch.norm)
+    fused_rms_norm = cast(
+        "Callable[..., tuple[torch.Tensor, torch.Tensor]]", torch.ops.aten._fused_rms_norm
+    )
     for fn_bad in (
         lambda: torch.pow(2.0, x),
         lambda: torch.logsumexp(x, dim=-1),
@@ -488,8 +491,17 @@ def test_extended_transcendental_ops_and_relative_translation_magnitude() -> Non
         lambda: vec_norm(x, ord=1),
         lambda: vec_norm(x, ord=0),
         lambda: vec_norm(x, ord=float("inf")),
+        lambda: fused_rms_norm(x, [2], torch.ones_like(x), 1e-6)[0],
     ):
         assert audit_pure_forward_ops(fn_ok, expected_dtype=torch.float32)[1].transcendental_ops == ()
+    _, bad_rms_dtype = audit_pure_forward_ops(
+        lambda: fused_rms_norm(
+            x.to(torch.float64), [2], torch.ones_like(x, dtype=torch.float64), 1e-6
+        )[0],
+        expected_dtype=torch.float32,
+    )
+    assert bad_rms_dtype.transcendental_ops == ()
+    assert any("float64" in item for item in bad_rms_dtype.unexpected_dtypes)
     seed_all(42)
     wf = _pure_wf_model().eval()
     assert measure_relative_translation_magnitude(wf.token_emb, seed=1234) > 0.0

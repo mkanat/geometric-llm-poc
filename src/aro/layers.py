@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, final, override
+from typing import TYPE_CHECKING, Literal, cast, final, override
 
 import torch
 from torch import nn
@@ -67,7 +67,10 @@ class AROLayerConfig:
     residual_scale: float = 0.25
     dropout: float = 0.0
     attn_kernel: Literal["exp_rbf", "algebraic"] = "exp_rbf"
+    attn_weight_norm: Literal["algebraic", "softmax"] = "algebraic"
     attn_log2_power: int = 4
+    scalar_separate_qk: bool = False
+    scalar_metric_head_dim: int | None = None
     gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
     midpoint_refinement: bool = False
     midpoint_eta: float = 0.5
@@ -172,14 +175,23 @@ class AlgebraicGapKernel(nn.Module):
     # architecture choices rather than uniquely derived from the axioms.
     n_heads: int
     log2_power: int
+    attn_weight_norm: Literal["algebraic", "softmax"]
     beta_raw: nn.Parameter
     beta_refine_raw: nn.Parameter | None
 
-    def __init__(self, n_heads: int, *, log2_power: int, midpoint_refinement: bool) -> None:
+    def __init__(
+        self,
+        n_heads: int,
+        *,
+        log2_power: int,
+        midpoint_refinement: bool,
+        attn_weight_norm: Literal["algebraic", "softmax"] = "algebraic",
+    ) -> None:
         """Initialize per-head algebraic sharpness parameters via closed-form `inv_alg_positive`."""
         super().__init__()
         self.n_heads = n_heads
         self.log2_power = log2_power
+        self.attn_weight_norm = attn_weight_norm
         beta_init = torch.tensor(
             [inv_alg_positive(float(v)) for v in torch.linspace(1.0, 4.0, n_heads)]
         )
@@ -194,8 +206,17 @@ class AlgebraicGapKernel(nn.Module):
         *,
         assume_nonempty_rows: bool = False,
     ) -> Tensor:
-        """Compute normalized sec. 13-gap algebraic weights `(B, H, L, L)`."""
+        """Compute normalized sec. 13-gap algebraic or softmax diagnostic weights `(B, H, L, L)`."""
         beta = alg_positive(beta_raw.to(d2_hat.dtype)).view(1, self.n_heads, 1, 1)
+        if self.attn_weight_norm == "softmax":
+            logits = -beta * d2_hat
+            if valid_mask is None:
+                return torch.softmax(logits, dim=-1)
+            logits = logits.masked_fill(~valid_mask, float("-inf"))
+            if not assume_nonempty_rows:
+                empty = ~valid_mask.any(dim=-1, keepdim=True)
+                logits = logits.masked_fill(empty, 0.0)
+            return torch.softmax(logits, dim=-1).masked_fill(~valid_mask, 0.0)
         return alg_gap_weights(
             d2_hat,
             beta,
@@ -259,39 +280,100 @@ class _ScalarAttentionBranch(nn.Module):
 
     n_heads: int
     s_head_dim: int
+    s_metric_head_dim: int
     use_algebraic: bool
+    separate_qk: bool
     s_norm: TypedRMSNorm
-    w_s_metric: TypedLinear
+    w_s_metric: TypedLinear | None
+    w_s_q: TypedLinear | None
+    w_s_k: TypedLinear | None
     log_lambda_s: nn.Parameter
     w_s_v: TypedLinear
     w_s_out: TypedLinear
     res_alpha_s: nn.Parameter
 
-    def __init__(
-        self,
-        scalar_dim: int,
-        n_heads: int,
-        residual_scale: float,
-        *,
-        attn_kernel: Literal["exp_rbf", "algebraic"] = "exp_rbf",
-    ) -> None:
-        """Initialize full `n_heads` symmetric scalar metric projection and value aggregation."""
+    def __init__(self, cfg: AROLayerConfig) -> None:
+        """Initialize `n_heads` symmetric or independent-Q/K scalar metric projection and values."""
         super().__init__()
-        self.n_heads = n_heads
-        self.s_head_dim = max(4, scalar_dim // n_heads)
-        self.use_algebraic = attn_kernel == "algebraic"
-        self.s_norm = TypedRMSNorm(scalar_dim)
-        self.w_s_metric = TypedLinear(scalar_dim, n_heads * self.s_head_dim, bias=False)
+        self.n_heads = cfg.n_heads
+        self.s_head_dim = max(4, cfg.scalar_dim // cfg.n_heads)
+        s_metric_dim = (
+            self.s_head_dim if cfg.scalar_metric_head_dim is None else cfg.scalar_metric_head_dim
+        )
+        if s_metric_dim <= 0:
+            raise ValueError(f"scalar_metric_head_dim must be positive, got {s_metric_dim}")
+        self.s_metric_head_dim = s_metric_dim
+        self.use_algebraic = cfg.attn_kernel == "algebraic"
+        self.separate_qk = cfg.scalar_separate_qk
+        self.s_norm = TypedRMSNorm(cfg.scalar_dim)
+        if cfg.scalar_separate_qk:
+            # Pure-geometric asymmetric scalar metric `||W_Q s_i - W_K s_j||^2` over emergent-frame
+            # invariants (preserves exact Sim(N) equivariance and zero-transcendental inference;
+            # relaxes shared-metric/bipolar symmetry in the scalar term).
+            self.w_s_metric = None
+            self.w_s_q = TypedLinear(cfg.scalar_dim, cfg.n_heads * self.s_metric_head_dim, bias=False)
+            self.w_s_k = TypedLinear(cfg.scalar_dim, cfg.n_heads * self.s_metric_head_dim, bias=False)
+        else:
+            self.w_s_metric = TypedLinear(
+                cfg.scalar_dim, cfg.n_heads * self.s_metric_head_dim, bias=False
+            )
+            self.w_s_q = None
+            self.w_s_k = None
         init_lam = inv_alg_positive(math.exp(-0.5)) if self.use_algebraic else -0.5
-        self.log_lambda_s = nn.Parameter(torch.full((n_heads,), init_lam))
-        self.w_s_v = TypedLinear(scalar_dim, n_heads * self.s_head_dim, bias=False)
+        self.log_lambda_s = nn.Parameter(torch.full((cfg.n_heads,), init_lam))
+        self.w_s_v = TypedLinear(cfg.scalar_dim, cfg.n_heads * self.s_head_dim, bias=False)
         self.w_s_out = TypedLinear(
-            n_heads * self.s_head_dim + 2 * n_heads,
-            scalar_dim,
+            cfg.n_heads * self.s_head_dim + 2 * cfg.n_heads,
+            cfg.scalar_dim,
             bias=False,
         )
-        _ = nn.init.normal_(self.w_s_out.weight, std=residual_scale / math.sqrt(scalar_dim))
+        _ = nn.init.normal_(
+            self.w_s_out.weight, std=cfg.residual_scale / math.sqrt(cfg.scalar_dim)
+        )
         self.res_alpha_s = nn.Parameter(torch.ones(()))
+
+    def _project_metric_and_values(self, s_normed: Tensor) -> tuple[Tensor, Tensor]:
+        """Project scalar stream into `(d2_s, sv)` via one packed GEMM."""
+        batch, seq_len, _ = s_normed.shape
+        m_total = self.n_heads * self.s_metric_head_dim
+        if self.separate_qk:
+            w_q = cast("TypedLinear", self.w_s_q)
+            w_k = cast("TypedLinear", self.w_s_k)
+            w_qkv = torch.cat([w_q.weight, w_k.weight, self.w_s_v.weight], dim=0).to(s_normed.dtype)
+            proj = fn.linear(s_normed, w_qkv)
+            sq = (
+                proj[:, :, :m_total]
+                .view(batch, seq_len, self.n_heads, self.s_metric_head_dim)
+                .permute(0, 2, 1, 3)
+                .unsqueeze(-2)
+            )
+            sk = (
+                proj[:, :, m_total : 2 * m_total]
+                .view(batch, seq_len, self.n_heads, self.s_metric_head_dim)
+                .permute(0, 2, 1, 3)
+                .unsqueeze(-2)
+            )
+            sv = (
+                proj[:, :, 2 * m_total :]
+                .view(batch, seq_len, self.n_heads, self.s_head_dim)
+                .permute(0, 2, 1, 3)
+            )
+            return pairwise_point_dist_sq(sq, sk), sv
+        w_m = cast("TypedLinear", self.w_s_metric)
+        w_mv = torch.cat([w_m.weight, self.w_s_v.weight], dim=0).to(s_normed.dtype)
+        proj = fn.linear(s_normed, w_mv)
+        sm = (
+            proj[:, :, :m_total]
+            .view(batch, seq_len, self.n_heads, self.s_metric_head_dim)
+            .permute(0, 2, 1, 3)
+            .unsqueeze(-2)
+        )
+        sv = (
+            proj[:, :, m_total:]
+            .view(batch, seq_len, self.n_heads, self.s_head_dim)
+            .permute(0, 2, 1, 3)
+        )
+        return channel_pairwise_dist_sq(sm), sv
 
     def fuse_metric_sq(
         self,
@@ -300,23 +382,13 @@ class _ScalarAttentionBranch(nn.Module):
         work_dtype: torch.dtype,
     ) -> tuple[Tensor, Tensor]:
         """Fuse full `n_heads` squared scalar metric into `d2_hat` and return projected scalar values."""
-        s_normed = self.s_norm.forward(s)
-        batch, seq_len, _ = s_normed.shape
-        w_mv = torch.cat([self.w_s_metric.weight, self.w_s_v.weight], dim=0).to(s_normed.dtype)
-        sm_flat, sv_flat = fn.linear(s_normed, w_mv).chunk(2, dim=-1)
-        sm = (
-            sm_flat.view(batch, seq_len, self.n_heads, self.s_head_dim)
-            .permute(0, 2, 1, 3)
-            .unsqueeze(-2)
-        )
-        sv = sv_flat.view(batch, seq_len, self.n_heads, self.s_head_dim).permute(0, 2, 1, 3)
-        d2_s = channel_pairwise_dist_sq(sm)
+        d2_s, sv = self._project_metric_and_values(self.s_norm.forward(s))
         lam_s = (
             alg_positive(self.log_lambda_s.to(work_dtype))
             if self.use_algebraic
             else torch.exp(self.log_lambda_s.clamp(-4.0, 2.0)).to(work_dtype)
         ).view(1, self.n_heads, 1, 1)
-        return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_head_dim), sv
+        return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_metric_head_dim), sv
 
     def update(
         self,
@@ -378,6 +450,8 @@ class MetricGapAttention(nn.Module):
         super().__init__()
         if cfg.midpoint_refinement and cfg.attn_kernel != "algebraic":
             raise ValueError("midpoint_refinement requires attn_kernel='algebraic'.")
+        if cfg.attn_weight_norm != "algebraic" and cfg.attn_kernel != "algebraic":
+            raise ValueError("attn_weight_norm='softmax' requires attn_kernel='algebraic'.")
         self.cfg = cfg
         self.num_ch = cfg.num_channels
         self.n_heads = cfg.n_heads
@@ -413,6 +487,7 @@ class MetricGapAttention(nn.Module):
                 self.n_heads,
                 log2_power=cfg.attn_log2_power,
                 midpoint_refinement=cfg.midpoint_refinement,
+                attn_weight_norm=cfg.attn_weight_norm,
             )
         else:
             self.radial_kernel = RadialGapKernel(self.n_heads)
@@ -427,13 +502,7 @@ class MetricGapAttention(nn.Module):
         else:
             self.log_gamma_time = None
 
-        self.scalar_branch = (
-            _ScalarAttentionBranch(
-                cfg.scalar_dim, self.n_heads, cfg.residual_scale, attn_kernel=cfg.attn_kernel
-            )
-            if cfg.scalar_dim > 0
-            else None
-        )
+        self.scalar_branch = _ScalarAttentionBranch(cfg) if cfg.scalar_dim > 0 else None
 
     def _head_reference_scale(
         self,

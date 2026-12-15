@@ -69,12 +69,18 @@ SIM_TRANSFORM_KEYS: tuple[str, ...] = (
 )
 
 
+def _safe_float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _is_finite_float(val: object) -> bool:
-    return (
-        not isinstance(val, bool)
-        and isinstance(val, (int, float))
-        and math.isfinite(float(val))
-    )
+    return _safe_float(val) is not None
 
 
 def _is_nonneg_int(val: object) -> bool:
@@ -379,11 +385,12 @@ def _validate_bpb_kind_value(panel: str, kind: str, ed: Mapping[str, object], su
     bpb = ed.get("bpb")
     err: str | None = None
     if kind == "exact_target_bytes":
-        if not _is_nonneg_int(scored_bytes) or int(cast("int", scored_bytes)) <= 0:
+        bytes_f = _safe_float(scored_bytes)
+        if not _is_nonneg_int(scored_bytes) or bytes_f is None or bytes_f <= 0.0:
             err = f"bpb_accounting[{panel!r}] exact_target_bytes requires positive scored_utf8_bytes"
         elif not _is_finite_float(bpb):
             err = f"bpb_accounting[{panel!r}] exact_target_bytes requires finite bpb"
-        elif abs(float(cast("float", bpb)) - sum_nll / (math.log(2.0) * float(cast("int", scored_bytes)))) > 1e-7:
+        elif abs(float(cast("float", bpb)) - sum_nll / (math.log(2.0) * bytes_f)) > 1e-7:
             err = f"bpb_accounting[{panel!r}].bpb != sum_nll / (ln(2) * scored_utf8_bytes)"
     elif kind == "split_ratio_estimate":
         if not _is_finite_float(bpb) or float(cast("float", bpb)) < 0.0:
@@ -407,7 +414,8 @@ def _validate_bpb_entry(panel: str, entry: object) -> list[str]:
         ed.get("mean_nll"),
         ed.get("ppl"),
     )
-    if not _is_nonneg_int(tgts) or int(cast("int", tgts)) <= 0:
+    tgts_f = _safe_float(tgts)
+    if not _is_nonneg_int(tgts) or tgts_f is None or tgts_f <= 0.0:
         return [f"bpb_accounting[{panel!r}].scored_targets must be positive int"]
     if not _is_finite_float(sum_nll) or float(cast("float", sum_nll)) < 0.0:
         return [f"bpb_accounting[{panel!r}].sum_nll invalid"]
@@ -416,7 +424,7 @@ def _validate_bpb_entry(panel: str, entry: object) -> list[str]:
 
     errs: list[str] = []
     sum_f = float(cast("float", sum_nll))
-    exp_mean = sum_f / float(cast("int", tgts))
+    exp_mean = sum_f / tgts_f
     if abs(float(cast("float", mean_nll)) - exp_mean) > 1e-7:
         errs.append(f"bpb_accounting[{panel!r}].mean_nll != sum_nll / scored_targets")
     exp_ppl = uncapped_ppl(exp_mean)
@@ -480,17 +488,19 @@ def _validate_header_fields(record: Mapping[str, object]) -> list[str]:
         if not isinstance(val, str) or not val.strip():
             errs.append(f"{key} must be a non-empty string")
     status = record.get("status")
-    if status not in VALID_RUN_STATUS:
+    if not isinstance(status, str) or status not in VALID_RUN_STATUS:
         errs.append(f"status invalid: {status!r}")
     cfg = record.get("config_sha256")
     if (status == "completed" or cfg is not None) and not _is_sha256_hex(cfg):
         errs.append(f"config_sha256 must be 64-hex SHA-256: {cfg!r}")
     if not isinstance(record.get("is_diagnostic_repro"), bool):
         errs.append("is_diagnostic_repro must be bool")
-    if record.get("model_kind") not in VALID_MODEL_KIND:
-        errs.append(f"model_kind invalid: {record.get('model_kind')!r}")
-    if record.get("run_kind") not in VALID_RUN_KIND:
-        errs.append(f"run_kind invalid: {record.get('run_kind')!r}")
+    model_kind = record.get("model_kind")
+    if not isinstance(model_kind, str) or model_kind not in VALID_MODEL_KIND:
+        errs.append(f"model_kind invalid: {model_kind!r}")
+    run_kind = record.get("run_kind")
+    if not isinstance(run_kind, str) or run_kind not in VALID_RUN_KIND:
+        errs.append(f"run_kind invalid: {run_kind!r}")
     ck = record.get("checkpoint_sha256")
     if (status == "completed" or ck is not None) and not _is_sha256_hex(ck):
         errs.append(f"checkpoint_sha256 must be 64-hex SHA-256: {ck!r}")
@@ -626,7 +636,7 @@ def recover_telemetry_records(
     for path in sorted(directory.glob("*.json")):
         try:
             rec = load_telemetry_record(path)
-        except (OSError, TypeError, ValueError) as exc:
+        except (OSError, TypeError, ValueError, OverflowError) as exc:
             errors.append((path, str(exc)))
             continue
         if rec["status"] == "completed":

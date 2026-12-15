@@ -12,15 +12,22 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from aro.cli import load_lm_checkpoint
 from aro.data.scaling_corpus import EOD_MARKER, PackedCorpusConfig, pack_document_corpus
 from aro.geometry import (
+    alg_positive,
     cached_eye_bool,
     clear_static_geometry_cache,
+    inv_alg_positive,
     measure_embedding_geometry,
     measure_frame_conditioning,
     random_orthogonal,
 )
 from aro.inference import StaticInferenceSession
-from aro.layers import AROLayer, AROLayerConfig, CausalGramBlock
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.layers import AlgebraicGapKernel, AROLayer, AROLayerConfig, CausalGramBlock
+from aro.models.aro_lm import (
+    AROLanguageModel,
+    AROLMConfig,
+    compute_lm_loss,
+    to_lm_log_probs,
+)
 from aro.nn_utils import (
     ModelOptimizerConfig,
     PerPointRMSAdamW,
@@ -45,6 +52,7 @@ from aro.train.recursive_adapt import (
 )
 from aro.train.scaling_runner import (
     ScalingJobSpec,
+    build_scaling_model_cfg,
     init_scaling_model,
     run_scaling_segment,
 )
@@ -570,3 +578,299 @@ def test_per_point_rms_scaling_segment(tmp_path: Path) -> None:
     assert tok.get_vocab_size() > 0
     assert callable(build_curriculum_context)
     assert callable(generate_synth_example)
+
+
+def test_stage_b_c4_alg_exp_readout_parity_and_static_session(tmp_path: Path) -> None:
+    seed_all(401)
+    cfg = AROLMConfig(
+        vocab_size=32,
+        max_seq_len=16,
+        num_channels=8,
+        spatial_dim=4,
+        n_layers=2,
+        n_heads=2,
+        scalar_dim=16,
+        scalar_mult=2,
+        time_ruler_mode="linear",
+        use_bipolar_roles=True,
+        use_spatial_frame=True,
+        attn_kernel="algebraic",
+        gate_mode="algebraic",
+        readout_mode="alg_exp",
+        use_witness=True,
+        witness_hops=2,
+        witness_heads=2,
+        witness_match_channels=2,
+        witness_window=3,
+    )
+    model = AROLanguageModel(cfg).double().eval()
+    assert not model.outputs_log_probs
+    assert abs(float(model.log_gamma.item()) - inv_alg_positive(16.0)) <= 1e-6
+    assert abs(float(alg_positive(model.log_gamma).item()) - 16.0) <= 1e-5
+
+    ids = torch.randint(0, 32, (2, 8))
+    targets = torch.randint(0, 32, (2, 8))
+    logits = model.forward(ids)
+    probs = model.forward_pure_probs(ids)
+    ws = model.forward_with_workspace(ids)
+    assert float((probs - torch.softmax(logits, dim=-1)).abs().max().item()) <= 1e-12
+    assert float((ws.probs - probs).abs().max().item()) <= 1e-12
+    assert float((ws.logits - logits).abs().max().item()) <= 1e-12
+
+    loss_direct = float(model.forward_loss(ids, targets).item())
+    loss_ce = float(
+        compute_lm_loss(
+            logits.reshape(-1, 32), targets.reshape(-1), already_log_probs=model.outputs_log_probs
+        ).item()
+    )
+    loss_nll = float(
+        torch.nn.functional.nll_loss(
+            to_lm_log_probs(logits, already_log_probs=model.outputs_log_probs).reshape(-1, 32),
+            targets.reshape(-1),
+        ).item()
+    )
+    assert abs(loss_direct - loss_ce) <= 1e-12
+    assert abs(loss_direct - loss_nll) <= 1e-12
+    assert measure_sim_invariance_breakdown(model, ids, seed=11).max_error <= 1e-10
+    assert measure_causal_leakage(model, ids) <= 1e-12
+
+    assert model.supports_static_session
+    session = StaticInferenceSession(model)
+    assert float((session.forward_tail_probs(ids, n_tail=4) - probs[:, -4:]).abs().max().item()) <= 1e-11
+    assert (
+        float(
+            (
+                session.forward_tail_log_probs(ids, n_tail=4)
+                - torch.log_softmax(logits[:, -4:], dim=-1)
+            )
+            .abs()
+            .max()
+            .item()
+        )
+        <= 1e-11
+    )
+    assert model.generate(ids[:, :4], max_new_tokens=2, temperature=0.0).shape == (2, 6)
+
+    ckpt = tmp_path / "alg_exp.pt"
+    torch.save({"model_kind": "aro", "model_cfg": asdict(cfg), "state_dict": model.state_dict()}, ckpt)
+    loaded, kind = load_lm_checkpoint(ckpt)
+    assert kind == "aro"
+    assert isinstance(loaded, AROLanguageModel)
+    assert loaded.cfg.readout_mode == "alg_exp"
+    assert float((loaded.forward(ids) - logits).abs().max().item()) <= 1e-12
+
+    with pytest.raises(ValueError, match="Unsupported readout_mode"):
+        _ = AROLMConfig.from_dict({"vocab_size": 32, "readout_mode": "bogus"})
+
+
+def test_stage_b_c5_separate_scalar_qk_budget_and_invariants(tmp_path: Path) -> None:
+    # Exact zero-parameter delta verification on canonical WF-M (15,356,734 params).
+    _, base_raw = build_scaling_model_cfg("aro_wf", "m", spatial_dim=8, vocab_size=4096)
+    base_cfg = AROLMConfig.from_dict(base_raw, strict=True, profile="scaling")
+    c5_cfg = AROLMConfig.from_dict(
+        {
+            **base_raw,
+            "scalar_separate_qk": True,
+            "scalar_metric_head_dims": [27, 28, 27, 28, 27, 28, 27, 28],
+        },
+        strict=True,
+        profile="scaling",
+    )
+    base_n = sum(p.numel() for p in AROLanguageModel(base_cfg).parameters())
+    assert base_n == 15_356_734
+    assert sum(p.numel() for p in AROLanguageModel(c5_cfg).parameters()) == base_n
+
+    seed_all(402)
+    cfg = AROLMConfig(
+        vocab_size=32,
+        max_seq_len=16,
+        num_channels=8,
+        spatial_dim=4,
+        n_layers=2,
+        n_heads=2,
+        scalar_dim=16,
+        scalar_mult=2,
+        time_ruler_mode="linear",
+        use_bipolar_roles=True,
+        use_spatial_frame=True,
+        attn_kernel="algebraic",
+        gate_mode="algebraic",
+        readout_mode="alg_gap",
+        scalar_separate_qk=True,
+        scalar_metric_head_dims=(3, 5),
+        use_witness=True,
+        witness_hops=2,
+        witness_heads=2,
+        witness_match_channels=2,
+        witness_window=3,
+    )
+    model = AROLanguageModel(cfg).double().eval()
+    ids = torch.randint(0, 32, (2, 8))
+    probs = model.forward_pure_probs(ids)
+    assert measure_sim_invariance_breakdown(model, ids, seed=12).max_error <= 1e-10
+    assert measure_causal_leakage(model, ids) <= 1e-12
+    _, op_rep = audit_pure_forward_ops(
+        lambda: model.forward_pure_probs(ids), expected_dtype=torch.float64
+    )
+    assert op_rep.transcendental_ops == ()
+    assert not model.supports_static_session
+    with pytest.raises(ValueError, match="StaticInferenceSession supports"):
+        _ = StaticInferenceSession(model)
+    assert model.generate(ids[:, :4], max_new_tokens=2, temperature=0.0).shape == (2, 6)
+
+    ckpt = tmp_path / "sep_qk.pt"
+    torch.save({"model_kind": "aro", "model_cfg": asdict(cfg), "state_dict": model.state_dict()}, ckpt)
+    loaded, _ = load_lm_checkpoint(ckpt)
+    assert isinstance(loaded, AROLanguageModel)
+    assert loaded.cfg.scalar_separate_qk
+    assert loaded.cfg.scalar_metric_head_dims == (3, 5)
+    assert float((loaded.forward_pure_probs(ids) - probs).abs().max().item()) <= 1e-12
+
+    with pytest.raises(ValueError, match="scalar_metric_head_dims length"):
+        _ = AROLanguageModel(
+            AROLMConfig(
+                vocab_size=32,
+                num_channels=8,
+                spatial_dim=4,
+                n_layers=2,
+                n_heads=2,
+                scalar_dim=16,
+                scalar_metric_head_dims=(3,),
+            )
+        )
+    with pytest.raises(ValueError, match="scalar_metric_head_dim must be positive"):
+        _ = AROLayer(
+            AROLayerConfig(
+                num_channels=8,
+                n_heads=2,
+                scalar_dim=16,
+                scalar_separate_qk=True,
+                scalar_metric_head_dim=0,
+            )
+        )
+
+
+def test_stage_b_c5_separate_scalar_qk_forward_backward_parity() -> None:
+    seed_all(404)
+    layer = AROLayer(
+        AROLayerConfig(
+            num_channels=8,
+            n_heads=2,
+            scalar_dim=16,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            scalar_separate_qk=True,
+            scalar_metric_head_dim=3,
+        )
+    ).double()
+    sb0 = layer.attn.scalar_branch
+    assert sb0 is not None
+    assert sb0.w_s_metric is None
+    assert sb0.w_s_q is not None
+    assert sb0.w_s_k is not None
+    assert sb0.s_metric_head_dim == 3
+    assert sb0.s_head_dim == 8
+
+    d2_in = torch.rand((2, 2, 6, 6), dtype=torch.float64, requires_grad=True)
+    s_in = torch.randn((2, 6, 16), dtype=torch.float64, requires_grad=True)
+    d2_out, sv_out = sb0.fuse_metric_sq(d2_in, s_in, torch.float64)
+    g_got = torch.autograd.grad((d2_out * d2_out).sum() + (sv_out * sv_out).sum(), (d2_in, s_in))
+
+    d2_ref_in = d2_in.detach().clone()
+    d2_ref_in.requires_grad = True
+    s_ref_in = s_in.detach().clone()
+    s_ref_in.requires_grad = True
+    sq_ref = sb0.w_s_q.forward(sb0.s_norm.forward(s_ref_in)).view(2, 6, 2, 3).permute(0, 2, 1, 3)
+    sk_ref = sb0.w_s_k.forward(sb0.s_norm.forward(s_ref_in)).view(2, 6, 2, 3).permute(0, 2, 1, 3)
+    sv_ref = sb0.w_s_v.forward(sb0.s_norm.forward(s_ref_in)).view(2, 6, 2, 8).permute(0, 2, 1, 3)
+    d2_s_ref = ((sq_ref.unsqueeze(3) - sk_ref.unsqueeze(2)) ** 2).sum(dim=-1)
+    assert float(torch.diagonal(d2_s_ref, dim1=-2, dim2=-1).min().item()) > 0.0
+    d2_ref = (
+        d2_ref_in
+        + (alg_positive(sb0.log_lambda_s.to(torch.float64)).view(1, 2, 1, 1) ** 2) * d2_s_ref / 3.0
+    )
+    g_ref = torch.autograd.grad(
+        (d2_ref * d2_ref).sum() + (sv_ref * sv_ref).sum(), (d2_ref_in, s_ref_in)
+    )
+    assert float((d2_out - d2_ref).abs().max().item()) <= 1e-11
+    assert float((sv_out - sv_ref).abs().max().item()) <= 1e-12
+    assert float((g_got[0] - g_ref[0]).abs().max().item()) <= 1e-11
+    assert float((g_got[1] - g_ref[1]).abs().max().item()) <= 1e-11
+
+
+def test_stage_b_c6_algebraic_gap_kernel_softmax_masks_and_grads() -> None:
+    seed_all(403)
+    kern = AlgebraicGapKernel(
+        2, log2_power=4, midpoint_refinement=False, attn_weight_norm="softmax"
+    ).double()
+    for use_causal in (False, True):
+        d2 = torch.rand((2, 2, 5, 5), dtype=torch.float64, requires_grad=True)
+        mask = (
+            torch.tril(torch.ones((5, 5), dtype=torch.bool)).view(1, 1, 5, 5)
+            if use_causal
+            else None
+        )
+        w = kern.weights(d2, kern.beta_raw, mask, assume_nonempty_rows=use_causal)
+        beta_ref = alg_positive(kern.beta_raw.to(torch.float64)).view(1, 2, 1, 1)
+        logits_ref = (-beta_ref * d2).masked_fill(~mask, float("-inf")) if mask is not None else -beta_ref * d2
+        w_ref = torch.softmax(logits_ref, dim=-1)
+        assert float((w - w_ref).abs().max().item()) <= 1e-12
+        g_got = torch.autograd.grad((w * d2.detach()).sum(), (d2, kern.beta_raw))
+        g_ref = torch.autograd.grad((w_ref * d2.detach()).sum(), (d2, kern.beta_raw))
+        assert float((g_got[0] - g_ref[0]).abs().max().item()) <= 1e-12
+        assert float((g_got[1] - g_ref[1]).abs().max().item()) <= 1e-12
+
+    # Mask with an all-masked row (assume_nonempty_rows=False): exact zero output + finite grads!
+    d2_c = torch.rand((1, 2, 4, 4), dtype=torch.float64, requires_grad=True)
+    mask_empty = torch.tril(torch.ones((4, 4), dtype=torch.bool)).view(1, 1, 4, 4).clone()
+    mask_empty[:, :, 0, :] = False
+    w_c = kern.weights(d2_c, kern.beta_raw, mask_empty, assume_nonempty_rows=False)
+    assert float(w_c[:, :, 0, :].abs().max().item()) <= 0.0
+    assert float((w_c[:, :, 1:, :].sum(dim=-1) - 1.0).abs().max().item()) <= 1e-12
+    g_c0, g_cb = torch.autograd.grad((w_c * w_c).sum(), (d2_c, kern.beta_raw))
+    assert bool(torch.isfinite(g_c0).all().item())
+    assert bool(torch.isfinite(g_cb).all().item())
+    assert float(g_c0[:, :, 0, :].abs().max().item()) <= 0.0
+
+
+def test_stage_b_c6_softmax_attention_model_and_validation(tmp_path: Path) -> None:
+    seed_all(405)
+    cfg = AROLMConfig(
+        vocab_size=32,
+        max_seq_len=16,
+        num_channels=8,
+        spatial_dim=4,
+        n_layers=2,
+        n_heads=2,
+        scalar_dim=16,
+        scalar_mult=2,
+        time_ruler_mode="linear",
+        use_bipolar_roles=True,
+        use_spatial_frame=True,
+        attn_kernel="algebraic",
+        attn_weight_norm="softmax",
+        gate_mode="algebraic",
+        readout_mode="alg_gap",
+    )
+    model = AROLanguageModel(cfg).double().eval()
+    ids = torch.randint(0, 32, (2, 8))
+    probs = model.forward_pure_probs(ids)
+    assert measure_sim_invariance_breakdown(model, ids, seed=13).max_error <= 1e-10
+    assert measure_causal_leakage(model, ids) <= 1e-12
+    assert not model.supports_static_session
+    with pytest.raises(ValueError, match="StaticInferenceSession supports"):
+        _ = StaticInferenceSession(model)
+
+    ckpt = tmp_path / "attn_softmax.pt"
+    torch.save({"model_kind": "aro", "model_cfg": asdict(cfg), "state_dict": model.state_dict()}, ckpt)
+    loaded, _ = load_lm_checkpoint(ckpt)
+    assert isinstance(loaded, AROLanguageModel)
+    assert loaded.cfg.attn_weight_norm == "softmax"
+    assert float((loaded.forward_pure_probs(ids) - probs).abs().max().item()) <= 1e-12
+
+    with pytest.raises(ValueError, match="requires attn_kernel='algebraic'"):
+        _ = AROLayer(
+            AROLayerConfig(num_channels=8, n_heads=2, attn_kernel="exp_rbf", attn_weight_norm="softmax")
+        )
+    with pytest.raises(ValueError, match="Unsupported attn_weight_norm"):
+        _ = AROLMConfig.from_dict({"vocab_size": 32, "attn_weight_norm": "bogus"})

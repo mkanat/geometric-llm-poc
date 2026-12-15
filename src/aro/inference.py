@@ -93,9 +93,15 @@ class _AROLMConfigProto(Protocol):
     @property
     def use_spatial_frame(self) -> bool: ...
     @property
-    def readout_mode(self) -> Literal["softmax", "alg_gap"]: ...
+    def readout_mode(self) -> Literal["softmax", "alg_gap", "alg_exp"]: ...
     @property
     def readout_log2_power(self) -> int: ...
+    @property
+    def attn_weight_norm(self) -> Literal["algebraic", "softmax"]: ...
+    @property
+    def scalar_separate_qk(self) -> bool: ...
+    @property
+    def scalar_metric_head_dims(self) -> tuple[int, ...] | None: ...
     @property
     def witness_hops(self) -> int: ...
     @property
@@ -316,7 +322,8 @@ def _build_scalar_attn_static(
     sb = attn.scalar_branch
     if sb is None:
         return None
-    w_s_mv = torch.cat([sb.w_s_metric.weight.detach(), sb.w_s_v.weight.detach()], dim=0).to(
+    w_s_metric = cast("TypedLinear", sb.w_s_metric)
+    w_s_mv = torch.cat([w_s_metric.weight.detach(), sb.w_s_v.weight.detach()], dim=0).to(
         model_dtype
     )
     lam_s = (
@@ -744,13 +751,19 @@ class StaticInferenceSession:
     @torch.inference_mode()
     def __init__(self, model: _FlatAROModelProto) -> None:
         """Freeze static vocabulary, spatial-frame, readout, and per-layer constants for `model`."""
-        if (
-            model.recursive_branch is not None
-            or model.cfg.use_gram_ffn
-            or model.cfg.witness_memory_mode != "unordered"
+        if any(
+            (
+                model.recursive_branch is not None,
+                model.cfg.use_gram_ffn,
+                model.cfg.witness_memory_mode != "unordered",
+                model.cfg.scalar_separate_qk,
+                model.cfg.scalar_metric_head_dims is not None,
+                model.cfg.attn_weight_norm != "algebraic",
+            )
         ):
             raise ValueError(
-                "StaticInferenceSession supports flat AROLanguageModel with standard FFN and unordered witness"
+                "StaticInferenceSession supports flat AROLanguageModel with standard FFN, "
+                + "unordered witness, shared scalar metric, and algebraic attention weights"
             )
         self.model = model
         self.emb = model.token_emb.detach()
@@ -779,7 +792,7 @@ class StaticInferenceSession:
         raw_g = model.log_gamma.detach().to(self.work_dtype)
         self.readout_gamma = (
             alg_positive(raw_g)
-            if model.cfg.readout_mode == "alg_gap"
+            if model.cfg.readout_mode in {"alg_gap", "alg_exp"}
             else torch.exp(raw_g.clamp(-2.0, 4.5))
         )
         self.witness_static = (

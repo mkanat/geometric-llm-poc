@@ -398,7 +398,7 @@ def evaluate_full_observables(
         wb_alpha = float(safe_div(bp, bp + 1.0).item())
     r_gamma = (
         float(alg_positive(model.log_gamma.detach().to(wd)).item())
-        if model.cfg.readout_mode == "alg_gap"
+        if model.cfg.readout_mode in {"alg_gap", "alg_exp"}
         else float(torch.exp(model.log_gamma.detach().to(wd).clamp(-2.0, 4.5)).item())
     )
     return {

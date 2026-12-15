@@ -344,6 +344,41 @@ def test_validation_bpb_and_sim_edge_cases() -> None:
     assert any("ortho_matrix_error" in e for e in sim_errs)
     assert any("max_error != max" in e for e in sim_errs)
 
+    unhashable_and_overflow = dict(
+        rec,
+        status=[],
+        model_kind=[],
+        run_kind=[],
+        instrumentation_overhead_s=10**400,
+        bpb_accounting={
+            "huge_targets": {
+                "bpb_kind": "exact_target_bytes",
+                "scored_targets": 10**400,
+                "scored_utf8_bytes": 10,
+                "sum_nll": 2.0,
+                "mean_nll": 0.0,
+                "ppl": 1.0,
+                "bpb": 0.2,
+            },
+            "huge_bytes": {
+                "bpb_kind": "exact_target_bytes",
+                "scored_targets": 2,
+                "scored_utf8_bytes": 10**400,
+                "sum_nll": 2.0,
+                "mean_nll": 1.0,
+                "ppl": math.exp(1.0),
+                "bpb": 0.0,
+            },
+        },
+    )
+    uo_errs = validate_telemetry_record(unhashable_and_overflow)
+    assert any("status invalid" in e for e in uo_errs)
+    assert any("model_kind invalid" in e for e in uo_errs)
+    assert any("run_kind invalid" in e for e in uo_errs)
+    assert any("instrumentation_overhead_s" in e for e in uo_errs)
+    assert any("huge_targets" in e for e in uo_errs)
+    assert any("huge_bytes" in e for e in uo_errs)
+
 
 def test_atomic_persistence_and_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

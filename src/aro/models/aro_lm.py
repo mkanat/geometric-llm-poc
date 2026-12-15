@@ -78,10 +78,13 @@ class AROLMConfig:
     use_bipolar_roles: bool = True
     use_spatial_frame: bool = True
     attn_kernel: Literal["exp_rbf", "algebraic"] = "exp_rbf"
+    attn_weight_norm: Literal["algebraic", "softmax"] = "algebraic"
     attn_log2_power: int = 4
     gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
-    readout_mode: Literal["softmax", "alg_gap"] = "softmax"
+    readout_mode: Literal["softmax", "alg_gap", "alg_exp"] = "softmax"
     readout_log2_power: int = 5
+    scalar_separate_qk: bool = False
+    scalar_metric_head_dims: tuple[int, ...] | None = None
     midpoint_refinement: bool = False
     midpoint_eta: float = 0.5
     use_witness: bool = False
@@ -133,6 +136,26 @@ class AROLMConfig:
         raise ValueError(f"Unsupported witness_memory_mode {val!r}")
 
     @staticmethod
+    def _parse_readout_mode(raw_val: object) -> Literal["softmax", "alg_gap", "alg_exp"]:
+        val = str(raw_val)
+        if val == "alg_gap":
+            return "alg_gap"
+        if val == "alg_exp":
+            return "alg_exp"
+        if val == "softmax":
+            return "softmax"
+        raise ValueError(f"Unsupported readout_mode {val!r}")
+
+    @staticmethod
+    def _parse_attn_weight_norm(raw_val: object) -> Literal["algebraic", "softmax"]:
+        val = str(raw_val)
+        if val == "algebraic":
+            return "algebraic"
+        if val == "softmax":
+            return "softmax"
+        raise ValueError(f"Unsupported attn_weight_norm {val!r}")
+
+    @staticmethod
     def _parse_optional_int_tuple(raw_val: object) -> tuple[int, ...] | None:
         if raw_val is None:
             return None
@@ -177,10 +200,15 @@ class AROLMConfig:
             use_bipolar_roles=bool(raw.get("use_bipolar_roles")),
             use_spatial_frame=bool(raw.get("use_spatial_frame")),
             attn_kernel="algebraic" if raw.get("attn_kernel", def_ak) == "algebraic" else "exp_rbf",
+            attn_weight_norm=cls._parse_attn_weight_norm(raw.get("attn_weight_norm", "algebraic")),
             attn_log2_power=int(str(raw.get("attn_log2_power", 4))),
             gate_mode="algebraic" if raw.get("gate_mode", def_gm) == "algebraic" else "sigmoid_tanh",
-            readout_mode="alg_gap" if raw.get("readout_mode", def_rm) == "alg_gap" else "softmax",
+            readout_mode=cls._parse_readout_mode(raw.get("readout_mode", def_rm)),
             readout_log2_power=int(str(raw.get("readout_log2_power", 5))),
+            scalar_separate_qk=bool(raw.get("scalar_separate_qk")),
+            scalar_metric_head_dims=cls._parse_optional_int_tuple(
+                raw.get("scalar_metric_head_dims")
+            ),
             midpoint_refinement=bool(raw.get("midpoint_refinement")),
             midpoint_eta=float(str(raw.get("midpoint_eta", 0.5))),
             use_witness=bool(raw.get("use_witness", profile == "modal")),
@@ -391,6 +419,14 @@ class AROLanguageModel(nn.Module):
                 f"scalar_ffn_hidden_dims length ({len(cfg.scalar_ffn_hidden_dims)}) "
                 + f"must equal n_layers ({cfg.n_layers})"
             )
+        if (
+            cfg.scalar_metric_head_dims is not None
+            and len(cfg.scalar_metric_head_dims) != cfg.n_layers
+        ):
+            raise ValueError(
+                f"scalar_metric_head_dims length ({len(cfg.scalar_metric_head_dims)}) "
+                + f"must equal n_layers ({cfg.n_layers})"
+            )
         res_scale = 0.5 / math.sqrt(max(1, cfg.n_layers))
         base_layer_cfg = AROLayerConfig(
             num_channels=cfg.num_channels,
@@ -408,7 +444,9 @@ class AROLanguageModel(nn.Module):
             residual_scale=res_scale,
             dropout=cfg.dropout,
             attn_kernel=cfg.attn_kernel,
+            attn_weight_norm=cfg.attn_weight_norm,
             attn_log2_power=cfg.attn_log2_power,
+            scalar_separate_qk=cfg.scalar_separate_qk,
             gate_mode=cfg.gate_mode,
             midpoint_refinement=cfg.midpoint_refinement,
             midpoint_eta=cfg.midpoint_eta,
@@ -421,6 +459,11 @@ class AROLanguageModel(nn.Module):
                         None
                         if cfg.scalar_ffn_hidden_dims is None
                         else cfg.scalar_ffn_hidden_dims[idx]
+                    ),
+                    scalar_metric_head_dim=(
+                        None
+                        if cfg.scalar_metric_head_dims is None
+                        else cfg.scalar_metric_head_dims[idx]
                     ),
                 )
             )
@@ -488,7 +531,9 @@ class AROLanguageModel(nn.Module):
         else:
             self.recursive_branch = None
             self.recursive_blend_raw = None
-        init_gamma = inv_alg_positive(16.0) if cfg.readout_mode == "alg_gap" else 2.8
+        init_gamma = (
+            inv_alg_positive(16.0) if cfg.readout_mode in {"alg_gap", "alg_exp"} else 2.8
+        )
         self.log_gamma = nn.Parameter(torch.tensor(init_gamma))
 
     @property
@@ -552,22 +597,26 @@ class AROLanguageModel(nn.Module):
             self._metric_readout_from_d2(d2_hat), already_log_probs=self.outputs_log_probs
         )
 
+    def _readout_gamma(self, dtype: torch.dtype) -> Tensor:
+        """Compute positive readout sharpness `gamma` matching the configured parameterization."""
+        if self.cfg.readout_mode in {"alg_gap", "alg_exp"}:
+            return alg_positive(self.log_gamma.to(dtype))
+        return torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(dtype)
+
     def _metric_readout_from_d2(self, d2_hat: Tensor) -> Tensor:
-        """Compute legacy negative-d2 logits or read-only/NLL algebraic log-probs from `d2_hat`."""
+        """Compute negative-d2 logits or read-only/NLL algebraic log-probs from `d2_hat`."""
+        gamma = self._readout_gamma(d2_hat.dtype)
         if self.cfg.readout_mode == "alg_gap":
             # Read-only / NLL log-prob conversion (`log`/`log1p`); pure geometric forward and
             # inference use `forward_pure_probs()` / `_metric_probs_from_d2()` with zero `log`/`exp`.
-            gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
             return alg_gap_log_probs(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
-        gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(d2_hat.dtype)
         return -gamma * d2_hat
 
     def _metric_probs_from_d2(self, d2_hat: Tensor) -> Tensor:
         """Compute exact next-token probabilities `(B, L, V)` (zero `exp`/`log` in `alg_gap` mode)."""
+        gamma = self._readout_gamma(d2_hat.dtype)
         if self.cfg.readout_mode == "alg_gap":
-            gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
             return alg_gap_weights(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
-        gamma = torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(d2_hat.dtype)
         return fn.softmax(-gamma * d2_hat, dim=-1)
 
     def _apply_witness_tensors(
@@ -984,6 +1033,9 @@ class AROLanguageModel(nn.Module):
             self.recursive_branch is None
             and not self.cfg.use_gram_ffn
             and self.cfg.witness_memory_mode == "unordered"
+            and not self.cfg.scalar_separate_qk
+            and self.cfg.scalar_metric_head_dims is None
+            and self.cfg.attn_weight_norm == "algebraic"
         )
 
     @torch.no_grad()

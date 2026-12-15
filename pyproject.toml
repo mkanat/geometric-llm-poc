@@ -41,6 +41,8 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [tool.ruff]
+# Each Bazel lint action sees a single source without sibling initializers.
+namespace-packages = ["src/observer"]
 target-version = "py315"
 extend-exclude = [".venv", "data", "checkpoints", "results", "lean"]
 force-exclude = true
@@ -98,7 +100,7 @@ extend-select = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["aro"]
+known-first-party = ["aro", "observer"]
 required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.flake8-type-checking]

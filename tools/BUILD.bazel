@@ -10,6 +10,16 @@ py_binary(
 )
 
 py_library(
+    name = "run_observer",
+    srcs = ["run_observer.py"],
+)
+
+exports_files(
+    ["run_observer.py"],
+    visibility = ["//src/observer:__pkg__"],
+)
+
+py_library(
     name = "runfiles",
     srcs = ["runfiles.py"],
     visibility = ["//:__subpackages__"],
@@ -36,6 +46,7 @@ pyright_test(
     name = "pyright_test",
     deps = [
         ":basedpyright_cli",
+        ":run_observer",
         ":runfiles",
         ":tools",
         ":update_lock",

@@ -53,7 +53,10 @@ py_library(
     name = "eval_lm_reasoning",
     srcs = ["eval_lm_reasoning.py"],
     imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//src/observer/experiments/stories:__pkg__",
+        "//tests:__pkg__",
+    ],
     deps = [
         ":reasoning_suites",
         ":train_lm",
@@ -185,6 +188,7 @@ py_library(
     name = "reasoning_suites",
     srcs = ["reasoning_suites.py"],
     imports = ["../.."],
+    visibility = ["//src/observer/experiments/stories:__pkg__"],
 )
 
 py_library(
@@ -251,7 +255,10 @@ py_library(
     name = "train_lm",
     srcs = ["train_lm.py"],
     imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//src/observer/experiments/stories:__pkg__",
+        "//tests:__pkg__",
+    ],
     deps = [
         "//src/aro:geometry",
         "//src/aro:nn_utils",

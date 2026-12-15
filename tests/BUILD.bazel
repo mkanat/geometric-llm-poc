@@ -353,6 +353,13 @@ py_test(
 )
 
 py_test(
+    name = "test_observer_index",
+    size = "small",
+    srcs = ["test_observer_index.py"],
+    data = ["//src/observer:index_sources"],
+)
+
+py_test(
     name = "test_phase3_core",
     size = "small",
     srcs = ["test_phase3_core.py"],
@@ -555,6 +562,7 @@ pyright_test(
         ":test_modal_train",
         ":test_nested_prose",
         ":test_observer",
+        ":test_observer_index",
         ":test_phase3_core",
         ":test_phase3_reasoning",
         ":test_pr4_architectures",

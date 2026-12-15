@@ -13,8 +13,8 @@ build --verbose_failures
 test --test_output=errors
 test --test_summary=terse
 
-# Limit coverage instrumentation and test selection to ARO source code.
-coverage --instrumentation_filter=^//src/aro[/:]
+# Measure the two runtime trees and exclude type-checking targets.
+coverage --instrumentation_filter=^//src/(aro|observer)[/:]
 coverage --test_tag_filters=-no-coverage,-pyright
 
 # Opt into future Bazel defaults (green-field setup).

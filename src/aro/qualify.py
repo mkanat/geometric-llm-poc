@@ -68,7 +68,6 @@ _ALLOWED_PURE_ALGEBRAIC_OP_BASES: frozenset[str] = frozenset(
         "linalg_householder_product",
         "linalg_qr",
         "linalg_svd",
-        "linalg_vector_norm",
         "linear",
         "matmul",
         "max",
@@ -82,7 +81,6 @@ _ALLOWED_PURE_ALGEBRAIC_OP_BASES: frozenset[str] = frozenset(
         "mv",
         "neg",
         "neg_",
-        "norm",
         "orgqr",
         "ormqr",
         "prod",
@@ -261,12 +259,34 @@ class OpAuditResult:
     total_ops: int
 
 
-def _is_transcendental_op(op_name: str, args: tuple[object, ...]) -> bool:
+_ALLOWED_NORM_ORDERS: frozenset[float] = frozenset({0.0, 1.0, 2.0, float("inf"), float("-inf")})
+
+
+def _is_allowed_norm_ord(ord_arg: object) -> bool:
+    return ord_arg is None or (
+        isinstance(ord_arg, (int, float))
+        and not isinstance(ord_arg, bool)
+        and float(ord_arg) in _ALLOWED_NORM_ORDERS
+    )
+
+
+def _is_transcendental_op(
+    op_name: str,
+    args: tuple[object, ...],
+    kwargs: dict[str, object] | None = None,
+) -> bool:
     """Fail-closed allowlist: flag ANY op outside strict Euclidean/algebraic/structural primitives."""
     parts = op_name.split(".")
     base = parts[1] if len(parts) >= 2 and parts[0] == "aten" else op_name
     if base in _ALLOWED_PURE_ALGEBRAIC_OP_BASES:
         return False
+    if base in {"linalg_vector_norm", "norm"}:
+        ord_arg = (
+            args[1]
+            if len(args) >= 2
+            else (None if kwargs is None else kwargs.get("ord", kwargs.get("p")))
+        )
+        return not _is_allowed_norm_ord(ord_arg)
     if op_name.startswith(("aten.pow.Tensor_Scalar", "aten.pow_.Scalar")) and len(args) >= 2:
         exp_arg = args[1]
         if (
@@ -320,7 +340,7 @@ def audit_pure_forward_ops(
         ) -> object:
             op_name = str(func)
             state.total_ops += 1
-            if _is_transcendental_op(op_name, args):
+            if _is_transcendental_op(op_name, args, kwargs):
                 state.transcendental.append(op_name)
             callable_fn = cast("Callable[..., object]", func)
             out = callable_fn(*args, **({} if kwargs is None else kwargs))

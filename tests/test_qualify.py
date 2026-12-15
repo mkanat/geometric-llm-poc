@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import math
 from dataclasses import asdict
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 import pytest
 import torch
@@ -458,6 +463,8 @@ def test_verify_training_parity_adamw_fault_and_non_adamw_gpt() -> None:
 
 def test_extended_transcendental_ops_and_relative_translation_magnitude() -> None:
     x = torch.tensor([0.25, 0.75], dtype=torch.float32)
+    vec_norm = cast("Callable[..., torch.Tensor]", torch.linalg.vector_norm)
+    legacy_norm = cast("Callable[..., torch.Tensor]", torch.norm)
     for fn_bad in (
         lambda: torch.pow(2.0, x),
         lambda: torch.logsumexp(x, dim=-1),
@@ -468,9 +475,21 @@ def test_extended_transcendental_ops_and_relative_translation_magnitude() -> Non
         lambda: x.logcumsumexp(-1),
         lambda: torch.nn.functional.logsigmoid(x),
         lambda: torch.asinh(x),
+        lambda: vec_norm(x, ord=math.pi),
+        lambda: vec_norm(x, ord=1.5),
+        lambda: vec_norm(x, ord=3.0),
+        lambda: legacy_norm(x, p=math.pi, dim=-1),
     ):
         assert audit_pure_forward_ops(fn_bad, expected_dtype=torch.float32)[1].transcendental_ops
-    assert audit_pure_forward_ops(lambda: x.clone().pow_(2.0), expected_dtype=torch.float32)[1].transcendental_ops == ()
+    for fn_ok in (
+        lambda: x.clone().pow_(2.0),
+        lambda: vec_norm(x),
+        lambda: vec_norm(x, ord=2),
+        lambda: vec_norm(x, ord=1),
+        lambda: vec_norm(x, ord=0),
+        lambda: vec_norm(x, ord=float("inf")),
+    ):
+        assert audit_pure_forward_ops(fn_ok, expected_dtype=torch.float32)[1].transcendental_ops == ()
     seed_all(42)
     wf = _pure_wf_model().eval()
     assert measure_relative_translation_magnitude(wf.token_emb, seed=1234) > 0.0

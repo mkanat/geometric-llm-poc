@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
 import torch
@@ -874,3 +874,78 @@ def test_stage_b_c6_softmax_attention_model_and_validation(tmp_path: Path) -> No
         )
     with pytest.raises(ValueError, match="Unsupported attn_weight_norm"):
         _ = AROLMConfig.from_dict({"vocab_size": 32, "attn_weight_norm": "bogus"})
+
+
+def test_stage_b2_isolated_scalar_ffn_silu_activation_and_validation(tmp_path: Path) -> None:
+    seed_all(407)
+    base_kw: dict[str, object] = {
+        "vocab_size": 32,
+        "max_seq_len": 16,
+        "num_channels": 8,
+        "spatial_dim": 4,
+        "n_layers": 2,
+        "n_heads": 2,
+        "scalar_dim": 16,
+        "scalar_mult": 2,
+        "time_ruler_mode": "linear",
+        "use_bipolar_roles": True,
+        "use_spatial_frame": True,
+        "attn_kernel": "algebraic",
+        "attn_weight_norm": "algebraic",
+        "gate_mode": "algebraic",
+        "readout_mode": "alg_gap",
+    }
+    cfg_silu = AROLMConfig.from_dict(
+        {**base_kw, "scalar_ffn_activation": "silu"}, strict=True, profile="scaling"
+    )
+    assert AROLMConfig.from_dict(dict(base_kw), strict=True, profile="scaling").scalar_ffn_activation == "auto"
+    assert (
+        AROLMConfig.from_dict(
+            {**base_kw, "scalar_ffn_activation": "algebraic"}, strict=True, profile="scaling"
+        ).scalar_ffn_activation
+        == "algebraic"
+    )
+    assert cfg_silu.scalar_ffn_activation == "silu"
+
+    m_auto = AROLanguageModel(AROLMConfig.from_dict(dict(base_kw), strict=True, profile="scaling")).double().eval()
+    m_alg = AROLanguageModel(
+        AROLMConfig.from_dict({**base_kw, "scalar_ffn_activation": "algebraic"}, strict=True, profile="scaling")
+    ).double().eval()
+    m_silu = AROLanguageModel(cfg_silu).double().eval()
+    _ = m_alg.load_state_dict(m_auto.state_dict())
+    _ = m_silu.load_state_dict(m_auto.state_dict())
+    assert sum(p.numel() for p in m_silu.parameters()) == sum(p.numel() for p in m_auto.parameters())
+
+    ids = torch.randint(0, 32, (2, 8))
+    p_auto = m_auto.forward_pure_probs(ids)
+    p_silu, op_silu = audit_pure_forward_ops(
+        lambda: m_silu.forward_pure_probs(ids), expected_dtype=torch.float64
+    )
+    assert float((p_auto - m_alg.forward_pure_probs(ids)).abs().max().item()) <= 0.0
+    assert op_silu.transcendental_ops == ("aten.silu.default",)
+    assert op_silu.unexpected_dtypes == ()
+    assert float((p_silu - p_auto).abs().max().item()) > 1e-6
+    assert measure_sim_invariance_breakdown(m_silu, ids, seed=19).max_error <= 1e-10
+    assert measure_causal_leakage(m_silu, ids) <= 1e-12
+    assert (
+        float((StaticInferenceSession(m_silu).forward_tail_probs(ids, n_tail=4) - p_silu[:, -4:]).abs().max().item())
+        <= 1e-11
+    )
+
+    ckpt = tmp_path / "scalar_silu.pt"
+    torch.save({"model_kind": "aro", "model_cfg": asdict(cfg_silu), "state_dict": m_silu.state_dict()}, ckpt)
+    loaded, _ = load_lm_checkpoint(ckpt)
+    assert isinstance(loaded, AROLanguageModel)
+    assert loaded.cfg.scalar_ffn_activation == "silu"
+    assert float((loaded.forward_pure_probs(ids) - p_silu).abs().max().item()) <= 1e-12
+
+    with pytest.raises(ValueError, match="Unsupported scalar_ffn_activation"):
+        _ = AROLMConfig.from_dict({"vocab_size": 32, "scalar_ffn_activation": "gelu"})
+    bad_cfg = AROLayerConfig(
+        num_channels=8,
+        n_heads=2,
+        scalar_dim=8,
+        scalar_ffn_activation=cast("Literal['auto', 'algebraic', 'silu']", cast("object", "gelu")),
+    )
+    with pytest.raises(ValueError, match="Unsupported scalar_ffn_activation"):
+        _ = AROLayer(bad_cfg)

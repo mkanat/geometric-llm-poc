@@ -72,6 +72,7 @@ class AROLayerConfig:
     scalar_separate_qk: bool = False
     scalar_metric_head_dim: int | None = None
     gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
+    scalar_ffn_activation: Literal["auto", "algebraic", "silu"] = "auto"
     midpoint_refinement: bool = False
     midpoint_eta: float = 0.5
 
@@ -811,6 +812,7 @@ class _ScalarFFNBranch(nn.Module):
 
     dropout_p: float
     use_algebraic: bool
+    use_silu_activation: bool
     s_norm: TypedRMSNorm
     s_to_gates: TypedLinear
     inv_proj: TypedLinear
@@ -823,6 +825,14 @@ class _ScalarFFNBranch(nn.Module):
         super().__init__()
         self.dropout_p = cfg.dropout
         self.use_algebraic = cfg.gate_mode == "algebraic"
+        if cfg.scalar_ffn_activation == "auto":
+            self.use_silu_activation = not self.use_algebraic
+        elif cfg.scalar_ffn_activation == "algebraic":
+            self.use_silu_activation = False
+        elif cfg.scalar_ffn_activation == "silu":
+            self.use_silu_activation = True
+        else:
+            raise ValueError(f"Unsupported scalar_ffn_activation {cfg.scalar_ffn_activation!r}")
         s_hid = cfg.resolved_scalar_ffn_hidden_dim
         self.s_norm = TypedRMSNorm(cfg.scalar_dim)
         self.s_to_gates = TypedLinear(cfg.scalar_dim, 2 * hid_ch, bias=False)
@@ -855,7 +865,7 @@ class _ScalarFFNBranch(nn.Module):
         geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
         s_in = s_normed + self.inv_proj.forward(geom_inv)
         a, b = self.s_w12.forward(s_in).chunk(2, dim=-1)
-        gated = (a * alg_sigmoid(a)) * b if self.use_algebraic else fn.silu(a) * b
+        gated = fn.silu(a) * b if self.use_silu_activation else (a * alg_sigmoid(a)) * b
         s_ff = self.s_w3.forward(gated)
         if self.training and self.dropout_p > 0.0:
             s_ff = fn.dropout(s_ff, p=self.dropout_p, training=True)

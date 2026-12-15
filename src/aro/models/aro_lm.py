@@ -81,6 +81,7 @@ class AROLMConfig:
     attn_weight_norm: Literal["algebraic", "softmax"] = "algebraic"
     attn_log2_power: int = 4
     gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
+    scalar_ffn_activation: Literal["auto", "algebraic", "silu"] = "auto"
     readout_mode: Literal["softmax", "alg_gap", "alg_exp"] = "softmax"
     readout_log2_power: int = 5
     scalar_separate_qk: bool = False
@@ -156,6 +157,17 @@ class AROLMConfig:
         raise ValueError(f"Unsupported attn_weight_norm {val!r}")
 
     @staticmethod
+    def _parse_scalar_ffn_activation(raw_val: object) -> Literal["auto", "algebraic", "silu"]:
+        val = str(raw_val)
+        if val == "auto":
+            return "auto"
+        if val == "algebraic":
+            return "algebraic"
+        if val == "silu":
+            return "silu"
+        raise ValueError(f"Unsupported scalar_ffn_activation {val!r}")
+
+    @staticmethod
     def _parse_optional_int_tuple(raw_val: object) -> tuple[int, ...] | None:
         if raw_val is None:
             return None
@@ -203,6 +215,9 @@ class AROLMConfig:
             attn_weight_norm=cls._parse_attn_weight_norm(raw.get("attn_weight_norm", "algebraic")),
             attn_log2_power=int(str(raw.get("attn_log2_power", 4))),
             gate_mode="algebraic" if raw.get("gate_mode", def_gm) == "algebraic" else "sigmoid_tanh",
+            scalar_ffn_activation=cls._parse_scalar_ffn_activation(
+                raw.get("scalar_ffn_activation", "auto")
+            ),
             readout_mode=cls._parse_readout_mode(raw.get("readout_mode", def_rm)),
             readout_log2_power=int(str(raw.get("readout_log2_power", 5))),
             scalar_separate_qk=bool(raw.get("scalar_separate_qk")),
@@ -448,6 +463,7 @@ class AROLanguageModel(nn.Module):
             attn_log2_power=cfg.attn_log2_power,
             scalar_separate_qk=cfg.scalar_separate_qk,
             gate_mode=cfg.gate_mode,
+            scalar_ffn_activation=cfg.scalar_ffn_activation,
             midpoint_refinement=cfg.midpoint_refinement,
             midpoint_eta=cfg.midpoint_eta,
         )

@@ -174,11 +174,12 @@ def build_eval_session(
     model: AROLanguageModel | StandardGPTBaseline,
     *,
     compile_backbone: bool,
+    disable_witness: bool = False,
 ) -> StaticInferenceSession | None:
     """Create a `StaticInferenceSession` for flat `AROLanguageModel`, optionally compiled."""
     if not isinstance(model, AROLanguageModel) or not model.supports_static_session:
         return None
-    session = StaticInferenceSession(model)
+    session = StaticInferenceSession(model, disable_witness=disable_witness)
     if compile_backbone:
         session.compile_backbone_for_eval()
     return session

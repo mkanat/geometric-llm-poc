@@ -153,6 +153,7 @@ class _AlgKernelStatic:
     beta_attn: Tensor
     beta_refine: Tensor | None
     log2_power: int
+    attn_weight_norm: Literal["algebraic", "softmax"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +166,8 @@ class _ScalarAttnStatic:
     res_alpha_s: Tensor
     lam_s_scale: Tensor
     s_head_dim: int
+    s_metric_head_dim: int
+    separate_qk: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,16 +325,23 @@ def _build_scalar_attn_static(
     sb = attn.scalar_branch
     if sb is None:
         return None
-    w_s_metric = cast("TypedLinear", sb.w_s_metric)
-    w_s_mv = torch.cat([w_s_metric.weight.detach(), sb.w_s_v.weight.detach()], dim=0).to(
-        model_dtype
-    )
+    if sb.separate_qk:
+        w_s_q = cast("TypedLinear", sb.w_s_q)
+        w_s_k = cast("TypedLinear", sb.w_s_k)
+        w_s_mv = torch.cat(
+            [w_s_q.weight.detach(), w_s_k.weight.detach(), sb.w_s_v.weight.detach()], dim=0
+        ).to(model_dtype)
+    else:
+        w_s_metric = cast("TypedLinear", sb.w_s_metric)
+        w_s_mv = torch.cat([w_s_metric.weight.detach(), sb.w_s_v.weight.detach()], dim=0).to(
+            model_dtype
+        )
     lam_s = (
         alg_positive(sb.log_lambda_s.detach().to(work_dtype))
         if sb.use_algebraic
         else torch.exp(sb.log_lambda_s.detach().clamp(-4.0, 2.0)).to(work_dtype)
     )
-    lam_s_scale = ((lam_s * lam_s) / float(sb.s_head_dim)).view(1, attn.n_heads, 1, 1)
+    lam_s_scale = ((lam_s * lam_s) / float(sb.s_metric_head_dim)).view(1, attn.n_heads, 1, 1)
     return _ScalarAttnStatic(
         s_norm=sb.s_norm,
         w_s_mv=w_s_mv,
@@ -339,6 +349,8 @@ def _build_scalar_attn_static(
         res_alpha_s=sb.res_alpha_s.detach().to(model_dtype),
         lam_s_scale=lam_s_scale,
         s_head_dim=sb.s_head_dim,
+        s_metric_head_dim=sb.s_metric_head_dim,
+        separate_qk=sb.separate_qk,
     )
 
 
@@ -355,7 +367,41 @@ def _build_alg_kernel_static(
         if rk.beta_refine_raw is not None
         else None
     )
-    return _AlgKernelStatic(beta_attn=beta_attn, beta_refine=beta_refine, log2_power=rk.log2_power)
+    return _AlgKernelStatic(
+        beta_attn=beta_attn,
+        beta_refine=beta_refine,
+        log2_power=rk.log2_power,
+        attn_weight_norm=rk.attn_weight_norm,
+    )
+
+
+def _scalar_metric_heads(
+    proj_slice: Tensor,
+    shape_hd: tuple[int, int, int, int],
+    work_dtype: torch.dtype,
+) -> Tensor:
+    bsz, seq_len, n_heads, metric_dim = shape_hd
+    return proj_slice.view(bsz, seq_len, n_heads, metric_dim).permute(0, 2, 1, 3).to(work_dtype)
+
+
+def _alg_or_softmax_weights(
+    d2_hat: Tensor,
+    beta: Tensor,
+    alg: _AlgKernelStatic,
+    valid_mask: Tensor,
+) -> Tensor:
+    if alg.attn_weight_norm == "softmax":
+        logits = (-beta * d2_hat).masked_fill(~valid_mask, float("-inf"))
+        empty = ~valid_mask.any(dim=-1, keepdim=True)
+        logits = logits.masked_fill(empty, 0.0)
+        return torch.softmax(logits, dim=-1).masked_fill(~valid_mask, 0.0)
+    return alg_gap_weights(
+        d2_hat,
+        beta,
+        log2_power=alg.log2_power,
+        mask=valid_mask,
+        assume_nonempty_rows=True,
+    )
 
 
 def _prepare_layer_static(
@@ -519,6 +565,11 @@ def _squared_dist_query_to_cache(q_rel: Tensor, k_cache: Tensor, k_sq: Tensor) -
     ).clamp_min(0.0)
 
 
+def scalar_qk_squared_distances(sq_rel: Tensor, sk_rel: Tensor, sk_sq: Tensor) -> Tensor:
+    """Compute non-negative separate-Q/K scalar squared distances without zeroing the diagonal."""
+    return _squared_dist_query_to_cache(sq_rel, sk_rel, sk_sq)
+
+
 def _witness_gate_select(
     ws: _WitnessStaticCache,
     x_wit: Tensor,
@@ -651,12 +702,12 @@ def _alloc_layer_state(
         _ScalarDecodeState(
             static=l_stat.scalar,
             sm_anchor=torch.zeros(
-                (batch_size, attn.n_heads, 1, l_stat.scalar.s_head_dim),
+                (batch_size, attn.n_heads, 1, l_stat.scalar.s_metric_head_dim),
                 device=dev,
                 dtype=work_dtype,
             ),
             sm_cache=torch.zeros(
-                (batch_size, attn.n_heads, capacity, l_stat.scalar.s_head_dim),
+                (batch_size, attn.n_heads, capacity, l_stat.scalar.s_metric_head_dim),
                 device=dev,
                 dtype=work_dtype,
             ),
@@ -749,21 +800,18 @@ class StaticInferenceSession:
     _compiled_decode_fn: Callable[[Tensor, Tensor, IncrementalDecodeState], Tensor] | None
 
     @torch.inference_mode()
-    def __init__(self, model: _FlatAROModelProto) -> None:
+    def __init__(self, model: _FlatAROModelProto, *, disable_witness: bool = False) -> None:
         """Freeze static vocabulary, spatial-frame, readout, and per-layer constants for `model`."""
         if any(
             (
                 model.recursive_branch is not None,
                 model.cfg.use_gram_ffn,
                 model.cfg.witness_memory_mode != "unordered",
-                model.cfg.scalar_separate_qk,
-                model.cfg.scalar_metric_head_dims is not None,
-                model.cfg.attn_weight_norm != "algebraic",
             )
         ):
             raise ValueError(
-                "StaticInferenceSession supports flat AROLanguageModel with standard FFN, "
-                + "unordered witness, shared scalar metric, and algebraic attention weights"
+                "StaticInferenceSession supports flat AROLanguageModel with standard FFN "
+                + "and unordered witness"
             )
         self.model = model
         self.emb = model.token_emb.detach()
@@ -803,7 +851,11 @@ class StaticInferenceSession:
                 self.work_dtype,
                 self.model_dtype,
             )
-            if (model.witness_layer is not None and model.witness_blend_raw is not None)
+            if (
+                not disable_witness
+                and model.witness_layer is not None
+                and model.witness_blend_raw is not None
+            )
             else None
         )
         self._compiled_layers = None
@@ -1059,12 +1111,12 @@ class StaticInferenceSession:
         m1 = (1.0 - eta) * q_poles + eta * u_bary
         d2_sem_2 = pairwise_point_dist_sq(m1, u_heads)
         d2_hat_2 = safe_div(d2_sem_2 + (l_stat.gamma_t * d_scale * phi) ** 2, d_scale * d_scale)
-        alpha_2 = alg_gap_weights(
+        alg_s = cast("_AlgKernelStatic", l_stat.alg)
+        alpha_2 = _alg_or_softmax_weights(
             d2_hat_2,
             beta_refine,
-            log2_power=attn.cfg.attn_log2_power,
-            mask=cached_causal_mask(u.shape[2], u.device),
-            assume_nonempty_rows=True,
+            alg_s,
+            cached_causal_mask(u.shape[2], u.device),
         )
         return d2_hat_2, alpha_2
 
@@ -1077,12 +1129,11 @@ class StaticInferenceSession:
     ) -> tuple[Tensor, Tensor, Tensor]:
         causal_mask = cached_causal_mask(d2_hat.shape[-1], d2_hat.device)
         if l_stat.alg is not None:
-            alpha = alg_gap_weights(
+            alpha = _alg_or_softmax_weights(
                 d2_hat,
                 l_stat.alg.beta_attn,
-                log2_power=l_stat.alg.log2_power,
-                mask=causal_mask,
-                assume_nonempty_rows=True,
+                l_stat.alg,
+                causal_mask,
             )
             if l_stat.alg.beta_refine is not None:
                 u, d_scale, phi = u_scale_phi
@@ -1095,6 +1146,27 @@ class StaticInferenceSession:
         scores = attn.radial_kernel.forward(d_hat).masked_fill(~causal_mask, float("-inf"))
         return d2_hat, d_hat, fn.softmax(scores, dim=-1)
 
+    def _prefill_scalar_sep_qk(
+        self,
+        sc_st: _ScalarDecodeState,
+        proj: Tensor,
+        shape_hd: tuple[int, int, int, int],
+        m_total: int,
+    ) -> Tensor:
+        bsz, seq_len, n_heads, _ = shape_hd
+        sq_raw = _scalar_metric_heads(proj[:, :, :m_total], shape_hd, self.work_dtype)
+        sk_raw = _scalar_metric_heads(proj[:, :, m_total : 2 * m_total], shape_hd, self.work_dtype)
+        _ = sc_st.sm_anchor.copy_(sk_raw[:, :, :1])
+        sq_rel = sq_raw - sc_st.sm_anchor
+        sk_rel = sk_raw - sc_st.sm_anchor
+        sk_sq = (sk_rel * sk_rel).sum(dim=-1)
+        sc_st.sm_cache[:, :, :seq_len] = sk_rel
+        sc_st.sm_sq_cache[:, :, :seq_len] = sk_sq
+        sc_st.sv_cache[:, :, :seq_len] = proj[:, :, 2 * m_total :].view(
+            bsz, seq_len, n_heads, sc_st.static.s_head_dim
+        ).permute(0, 2, 1, 3)
+        return scalar_qk_squared_distances(sq_rel, sk_rel, sk_sq)
+
     def _prefill_scalar_fuse(
         self,
         sc_st: _ScalarDecodeState,
@@ -1104,18 +1176,22 @@ class StaticInferenceSession:
     ) -> Tensor:
         bsz, seq_len, _ = s.shape
         sc = sc_st.static
-        sm_f, sv_f = fn.linear(sc.s_norm.forward(s), sc.w_s_mv).chunk(2, dim=-1)
-        sm_raw = sm_f.view(bsz, seq_len, n_heads, sc.s_head_dim).permute(0, 2, 1, 3).to(
-            self.work_dtype
-        )
+        m_total = n_heads * sc.s_metric_head_dim
+        shape_hd = (bsz, seq_len, n_heads, sc.s_metric_head_dim)
+        proj = fn.linear(sc.s_norm.forward(s), sc.w_s_mv)
+        if sc.separate_qk:
+            return d2_hat + sc.lam_s_scale * self._prefill_scalar_sep_qk(
+                sc_st, proj, shape_hd, m_total
+            )
+        sm_raw = _scalar_metric_heads(proj[:, :, :m_total], shape_hd, self.work_dtype)
         _ = sc_st.sm_anchor.copy_(sm_raw[:, :, :1])
         sm_rel = sm_raw - sc_st.sm_anchor
         sm_sq = (sm_rel * sm_rel).sum(dim=-1)
         sc_st.sm_cache[:, :, :seq_len] = sm_rel
         sc_st.sm_sq_cache[:, :, :seq_len] = sm_sq
-        sc_st.sv_cache[:, :, :seq_len] = sv_f.view(bsz, seq_len, n_heads, sc.s_head_dim).permute(
-            0, 2, 1, 3
-        )
+        sc_st.sv_cache[:, :, :seq_len] = proj[:, :, m_total:].view(
+            bsz, seq_len, n_heads, sc.s_head_dim
+        ).permute(0, 2, 1, 3)
         d2_s = (
             sm_sq.unsqueeze(-1)
             + sm_sq.unsqueeze(-2)
@@ -1386,13 +1462,8 @@ class StaticInferenceSession:
         m1 = (1.0 - eta) * q_pole + eta * torch.matmul(alpha_step1, u_hist_h)
         d2_sem_2 = _squared_dist_query_to_cache(m1, u_hist_h, u_sq_h)
         d2_hat_2 = safe_div(d2_sem_2 + (l_stat.gamma_t * d_scale * phi) ** 2, d_scale * d_scale)
-        return d2_hat_2, alg_gap_weights(
-            d2_hat_2,
-            beta_ref,
-            log2_power=attn.cfg.attn_log2_power,
-            mask=step.valid,
-            assume_nonempty_rows=True,
-        )
+        alg_s = cast("_AlgKernelStatic", l_stat.alg)
+        return d2_hat_2, _alg_or_softmax_weights(d2_hat_2, beta_ref, alg_s, step.valid)
 
     def _step_scalar_fuse(
         self,
@@ -1404,8 +1475,38 @@ class StaticInferenceSession:
     ) -> Tensor:
         bsz = s_t.shape[0]
         sc = sc_st.static
-        sm_f, sv_f = fn.linear(sc.s_norm.forward(s_t), sc.w_s_mv).chunk(2, dim=-1)
-        sm_raw = sm_f.view(bsz, 1, n_heads, sc.s_head_dim).permute(0, 2, 1, 3).to(self.work_dtype)
+        m_total = n_heads * sc.s_metric_head_dim
+        proj = fn.linear(sc.s_norm.forward(s_t), sc.w_s_mv)
+        if sc.separate_qk:
+            sq_raw = (
+                proj[:, :, :m_total]
+                .view(bsz, 1, n_heads, sc.s_metric_head_dim)
+                .permute(0, 2, 1, 3)
+                .to(self.work_dtype)
+            )
+            sk_raw = (
+                proj[:, :, m_total : 2 * m_total]
+                .view(bsz, 1, n_heads, sc.s_metric_head_dim)
+                .permute(0, 2, 1, 3)
+                .to(self.work_dtype)
+            )
+            sv_f = proj[:, :, 2 * m_total :]
+            sq_rel = sq_raw - sc_st.sm_anchor
+            sk_rel = sk_raw - sc_st.sm_anchor
+            _ = sc_st.sm_cache.index_copy_(2, step.cur_pos_idx, sk_rel)
+            _ = sc_st.sm_sq_cache.index_copy_(2, step.cur_pos_idx, (sk_rel * sk_rel).sum(dim=-1))
+            _ = sc_st.sv_cache.index_copy_(
+                2, step.cur_pos_idx, sv_f.view(bsz, 1, n_heads, sc.s_head_dim).permute(0, 2, 1, 3)
+            )
+            d2_s = scalar_qk_squared_distances(sq_rel, sc_st.sm_cache, sc_st.sm_sq_cache)
+            return d2_hat + sc.lam_s_scale * d2_s
+        sm_raw = (
+            proj[:, :, :m_total]
+            .view(bsz, 1, n_heads, sc.s_metric_head_dim)
+            .permute(0, 2, 1, 3)
+            .to(self.work_dtype)
+        )
+        sv_f = proj[:, :, m_total:]
         sm_rel = sm_raw - sc_st.sm_anchor
         _ = sc_st.sm_cache.index_copy_(2, step.cur_pos_idx, sm_rel)
         _ = sc_st.sm_sq_cache.index_copy_(2, step.cur_pos_idx, (sm_rel * sm_rel).sum(dim=-1))
@@ -1461,12 +1562,11 @@ class StaticInferenceSession:
     ) -> tuple[Tensor, Tensor, Tensor]:
         d2_hat, u_t, d_scale, phi = d2_and_ctx
         if l_stat.alg is not None:
-            alpha = alg_gap_weights(
+            alpha = _alg_or_softmax_weights(
                 d2_hat,
                 l_stat.alg.beta_attn,
-                log2_power=l_stat.alg.log2_power,
-                mask=step.valid,
-                assume_nonempty_rows=True,
+                l_stat.alg,
+                step.valid,
             )
             if l_stat.alg.beta_refine is not None:
                 d2_hat, alpha = self._step_midpoint(

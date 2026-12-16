@@ -1049,9 +1049,6 @@ class AROLanguageModel(nn.Module):
             self.recursive_branch is None
             and not self.cfg.use_gram_ffn
             and self.cfg.witness_memory_mode == "unordered"
-            and not self.cfg.scalar_separate_qk
-            and self.cfg.scalar_metric_head_dims is None
-            and self.cfg.attn_weight_norm == "algebraic"
         )
 
     @torch.no_grad()

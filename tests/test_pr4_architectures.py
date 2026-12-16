@@ -723,9 +723,13 @@ def test_stage_b_c5_separate_scalar_qk_budget_and_invariants(tmp_path: Path) -> 
         lambda: model.forward_pure_probs(ids), expected_dtype=torch.float64
     )
     assert op_rep.transcendental_ops == ()
-    assert not model.supports_static_session
-    with pytest.raises(ValueError, match="StaticInferenceSession supports"):
-        _ = StaticInferenceSession(model)
+    assert model.supports_static_session
+    session = StaticInferenceSession(model)
+    assert float((session.forward_tail_probs(ids, n_tail=4) - probs[:, -4:]).abs().max().item()) <= 1e-12
+    p_pref, st_pref = session.prefill(ids[:, :4], max_capacity=ids.shape[1])
+    assert float((p_pref - probs[:, 3]).abs().max().item()) <= 1e-12
+    for t in range(4, ids.shape[1]):
+        assert float((session.decode_step_probs(ids[:, t : t + 1], st_pref) - probs[:, t]).abs().max().item()) <= 1e-12
     assert model.generate(ids[:, :4], max_new_tokens=2, temperature=0.0).shape == (2, 6)
 
     ckpt = tmp_path / "sep_qk.pt"
@@ -867,9 +871,13 @@ def test_stage_b_c6_softmax_attention_model_and_validation(tmp_path: Path) -> No
     probs = model.forward_pure_probs(ids)
     assert measure_sim_invariance_breakdown(model, ids, seed=13).max_error <= 1e-10
     assert measure_causal_leakage(model, ids) <= 1e-12
-    assert not model.supports_static_session
-    with pytest.raises(ValueError, match="StaticInferenceSession supports"):
-        _ = StaticInferenceSession(model)
+    assert model.supports_static_session
+    session = StaticInferenceSession(model)
+    assert float((session.forward_tail_probs(ids, n_tail=4) - probs[:, -4:]).abs().max().item()) <= 1e-12
+    p_pref, st_pref = session.prefill(ids[:, :4], max_capacity=ids.shape[1])
+    assert float((p_pref - probs[:, 3]).abs().max().item()) <= 1e-12
+    for t in range(4, ids.shape[1]):
+        assert float((session.decode_step_probs(ids[:, t : t + 1], st_pref) - probs[:, t]).abs().max().item()) <= 1e-12
 
     ckpt = tmp_path / "attn_softmax.pt"
     torch.save({"model_kind": "aro", "model_cfg": asdict(cfg), "state_dict": model.state_dict()}, ckpt)

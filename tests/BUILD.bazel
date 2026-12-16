@@ -269,6 +269,7 @@ py_test(
         "//src/aro:qualify",
         "//src/aro/models:aro_lm",
         "//src/aro/train:modal_eval",
+        "//src/aro/train:phase3_eval",
         "@pypi//pytest",
         "@pypi//torch",
     ],

@@ -269,6 +269,23 @@ py_test(
         "//src/aro:qualify",
         "//src/aro/models:aro_lm",
         "//src/aro/train:modal_eval",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_inference_stage_b2",
+    size = "small",
+    srcs = ["test_inference_stage_b2.py"],
+    deps = [
+        "//src/aro:cli",
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:modal_eval",
         "//src/aro/train:phase3_eval",
         "@pypi//pytest",
         "@pypi//torch",
@@ -558,6 +575,7 @@ pyright_test(
         ":test_eval_scaling",
         ":test_geom_learn",
         ":test_inference",
+        ":test_inference_stage_b2",
         ":test_invariants",
         ":test_modal_eval",
         ":test_modal_train",

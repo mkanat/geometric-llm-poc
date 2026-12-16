@@ -366,6 +366,32 @@ def test_step2_exact_sham_histogram_parity_and_negatives() -> None:
     assert sum(_changed_hist(ident_pool, ab_ident.sham_d).values()) == 2 * ab_ident.num_swaps
 
 
+def test_step2_answer_blind_protects_future_successors_and_falls_back() -> None:
+    """Verify answer-blind matching avoids blocking future successors and falls back deterministically."""
+    # Length 48 (12 indices per quartile) so sham pools are never starved.
+    # Place successors of prev_tok=2 at indices 2, 14, 26, 38; every non-adjacent partner
+    # pool has both safe partners and partners adjacent to future successors (13, 15, 25, 27, 37, 39).
+    d_protect = [100 + i for i in range(48)]
+    for idx, succ_tok in ((1, 2), (2, 3), (13, 2), (14, 4), (25, 2), (26, 5), (37, 2), (38, 6)):
+        d_protect[idx] = succ_tok
+    for seed in range(20):
+        ab = answer_blind_successor_edit(d_protect, prev_tok=2, seed=seed, max_swaps=8)
+        assert ab.feasible is True
+        assert ab.original_matches == 4
+        assert ab.num_swaps == 4
+        assert _changed_hist(d_protect, ab.edited_d) == _changed_hist(d_protect, ab.sham_d)
+        assert sum(_changed_hist(d_protect, ab.edited_d).values()) == 8
+
+    # Fallback: every non_succ index {3, 6, 9, 12} is adjacent to a successor in {2, 5, 8, 11, 14},
+    # so safe_partners is empty on the first successor and deterministic fallback to non_succ must fire.
+    d_fallback = [10, 2, 3, 11, 2, 4, 12, 2, 5, 13, 2, 6, 14, 2, 7, 15]
+    ab_fb = answer_blind_successor_edit(d_fallback, prev_tok=2, seed=0, max_swaps=4)
+    assert ab_fb.feasible is True
+    assert ab_fb.num_swaps >= 1
+    assert _changed_hist(d_fallback, ab_fb.edited_d) == _changed_hist(d_fallback, ab_fb.sham_d)
+    assert sum(_changed_hist(d_fallback, ab_fb.edited_d).values()) == 2 * ab_fb.num_swaps
+
+
 def test_step2_rolling_scoring_and_cache_fit() -> None:
     """Test rolling scoring and empirical distant-prefix n-gram cache fitting."""
     seed_all(1)

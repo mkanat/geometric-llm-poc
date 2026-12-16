@@ -581,12 +581,21 @@ def _run_answer_blind_loop(
     used_edit: set[int] = set()
     used_sham: set[int] = set()
     num_swaps = 0
+    remaining_succ = set(succ_pos)
     for s_pos in succ_pos:
+        remaining_succ.discard(s_pos)
         if num_swaps >= max_swaps or not _idx_ok_non_adjacent(s_pos, used_edit):
             continue
+        safe_partners = [
+            p for p in non_succ if (p - 1) not in remaining_succ and (p + 1) not in remaining_succ
+        ]
         matched = _find_matched_edit_and_sham(
-            s_pos, (non_succ, sham_pool), (used_edit, used_sham), edited, ctx
+            s_pos, (safe_partners, sham_pool), (used_edit, used_sham), edited, ctx
         )
+        if matched is None:
+            matched = _find_matched_edit_and_sham(
+                s_pos, (non_succ, sham_pool), (used_edit, used_sham), edited, ctx
+            )
         if matched is None:
             continue
         (ep_a, ep_b), (sp_a, sp_b) = matched

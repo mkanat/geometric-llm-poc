@@ -811,6 +811,592 @@ def classify_param_module(name: str) -> str:
     return "other"
 
 
+def classify_param_fine_group(name: str) -> str:
+    """Map an ARO or GPT parameter name to a fine-grained clipping-attribution group."""
+    rules: tuple[tuple[str, bool], ...] = (
+        ("token_emb", name == "token_emb" or name.startswith("token_emb.")),
+        ("scalar_init", name.startswith("init_s.")),
+        ("time_ruler", name.endswith(".log_gamma_time") or ".time_ruler" in name),
+        ("readout_sharpness", name == "log_gamma"),
+        ("readout_other", name.startswith(("readout.", "norm_out.", "lm_head."))),
+        ("recursive", "recursive" in name or "adaptive_halt" in name),
+        ("witness", "witness" in name),
+        (
+            "scalar_attn_qk",
+            ".attn.scalar_branch." in name
+            and any(tok in name for tok in (".w_s_q.", ".w_s_k.", ".log_lambda_s")),
+        ),
+        ("scalar_attn_other", ".attn.scalar_branch." in name),
+        ("geom_attn", any(tok in name for tok in (".attn.", ".w_qkv.", ".w_o.", ".norm1."))),
+        ("scalar_ffn", ".geom_ffn.scalar_branch." in name or ".scalar_ffn." in name),
+        (
+            "geom_ffn",
+            any(tok in name for tok in (".geom_ffn.", ".ffn.", ".w12.", ".w3.", ".norm2.")),
+        ),
+    )
+    for bucket, matched in rules:
+        if matched:
+            return bucket
+    return "other"
+
+
+def classify_scalar_ffn_submodule(name: str) -> str | None:
+    """Map a `_ScalarFFNBranch` parameter name to its submodule key (`s_norm`, `s_w12`, etc.)."""
+    marker = ".geom_ffn.scalar_branch."
+    pos = name.find(marker)
+    if pos < 0:
+        return None
+    tail = name[pos + len(marker) :]
+    head = tail.split(".", 1)[0]
+    if head in {"s_norm", "s_to_gates", "inv_proj", "s_w12", "s_w3", "res_alpha_s"}:
+        return head
+    return "other"
+
+
+def _layer_index_from_name(name: str) -> int | None:
+    marker = "layers."
+    pos = name.find(marker)
+    if pos < 0:
+        return None
+    rest = name[pos + len(marker) :]
+    dot = rest.find(".")
+    if dot <= 0:
+        return None
+    tok = rest[:dot]
+    if not tok.isascii() or not tok.isdigit():
+        return None
+    return int(tok)
+
+
+def classify_param_layer_branch(name: str) -> str | None:
+    """Map a per-layer parameter name to `L{idx}.{fine_group}` (or `None` if non-layer)."""
+    l_idx = _layer_index_from_name(name)
+    if l_idx is None:
+        return None
+    return f"L{l_idx}.{classify_param_fine_group(name)}"
+
+
+def _percentile_sorted(sorted_vals: Sequence[float], pct: float) -> float:
+    """Compute linear-interpolated percentile on an already-sorted non-empty float sequence."""
+    n = len(sorted_vals)
+    if n == 1:
+        return float(sorted_vals[0])
+    idx = (pct / 100.0) * float(n - 1)
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = idx - float(lo)
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _summarize_scalar_dist(vals: Sequence[float]) -> dict[str, float] | None:
+    if not vals:
+        return None
+    ordered = sorted(float(v) for v in vals)
+    return {
+        "count": float(len(ordered)),
+        "mean": float(sum(ordered) / float(len(ordered))),
+        "p50": _percentile_sorted(ordered, 50.0),
+        "p95": _percentile_sorted(ordered, 95.0),
+        "p99": _percentile_sorted(ordered, 99.0),
+        "max": float(ordered[-1]),
+    }
+
+
+def _compute_param_grad_sq_norms_device(
+    params: Sequence[Tensor],
+    zero_scalar: Tensor,
+) -> Tensor:
+    """Compute per-parameter squared L2 gradient norms on-device with zero host synchronization."""
+    grads: list[Tensor] = [p.grad.detach() if p.grad is not None else zero_scalar for p in params]
+    foreach_norm = cast(
+        "Callable[[Sequence[Tensor], float], Sequence[Tensor]] | None",
+        getattr(torch, "_foreach_norm", None),
+    )
+    if foreach_norm is not None:
+        norms = torch.stack(list(foreach_norm(grads, 2.0)))
+        return norms.to(torch.float64).square()
+    return torch.stack([g.to(torch.float64).square().sum() for g in grads])
+
+
+@dataclass(frozen=True, slots=True)
+class _FlushedGradBatch:
+    steps: list[int]
+    lrs: list[float]
+    phases: list[str]
+    capture_lb: list[bool]
+    total_sq: list[float]
+    norms: list[float]
+    clipped_mask: list[bool]
+    group_sq: list[list[float]]
+    lb_sq: list[list[float]]
+    sffn_sq: list[list[float]]
+    nonfinite: list[bool]
+    losses: list[float]
+
+
+def _summarize_group_attribution(
+    group_names: Sequence[str],
+    batch: _FlushedGradBatch,
+    max_norm_sq: float,
+) -> dict[str, object]:
+    """Summarize per-group squared-gradient shares, clipped tails, and single-group unclipping."""
+    n = len(batch.total_sq)
+    n_g = len(group_names)
+    share_all = [0.0] * n_g
+    share_clip = [0.0] * n_g
+    share_unclip = [0.0] * n_g
+    g_norms_clip: list[list[float]] = [[] for _ in range(n_g)]
+    rem_cnt = [0] * n_g
+    n_clip = sum(1 for c in batch.clipped_mask if c)
+    n_unclip = n - n_clip
+
+    for row, tot_sq, is_clip in zip(batch.group_sq, batch.total_sq, batch.clipped_mask, strict=True):
+        denom = max(tot_sq, 1e-30) if math.isfinite(tot_sq) else 1e-30
+        for gi, gsq in enumerate(row):
+            share = (gsq / denom) if math.isfinite(gsq) else 0.0
+            share_all[gi] += share
+            if is_clip:
+                share_clip[gi] += share
+                g_norms_clip[gi].append(math.sqrt(max(0.0, gsq)) if math.isfinite(gsq) else float("inf"))
+                if math.isfinite(tot_sq) and math.isfinite(gsq) and (tot_sq - gsq) < max_norm_sq:
+                    rem_cnt[gi] += 1
+            else:
+                share_unclip[gi] += share
+
+    return {
+        "group_sq_share_all": {group_names[i]: share_all[i] / float(n) for i in range(n_g)},
+        "group_sq_share_clipped": (
+            {group_names[i]: share_clip[i] / float(n_clip) for i in range(n_g)} if n_clip > 0 else None
+        ),
+        "group_sq_share_unclipped": (
+            {group_names[i]: share_unclip[i] / float(n_unclip) for i in range(n_g)}
+            if n_unclip > 0
+            else None
+        ),
+        "group_norm_p95_clipped": (
+            {group_names[i]: _percentile_sorted(sorted(g_norms_clip[i]), 95.0) for i in range(n_g)}
+            if n_clip > 0
+            else None
+        ),
+        "group_norm_max_clipped": (
+            {group_names[i]: float(max(g_norms_clip[i])) for i in range(n_g)} if n_clip > 0 else None
+        ),
+        "single_group_removal_unclips_count": {group_names[i]: rem_cnt[i] for i in range(n_g)},
+        "single_group_removal_unclips_frac": (
+            {group_names[i]: float(rem_cnt[i]) / float(n_clip) for i in range(n_g)}
+            if n_clip > 0
+            else None
+        ),
+    }
+
+
+def _summarize_layer_branch_attribution(
+    lb_names: Sequence[str],
+    batch: _FlushedGradBatch,
+    max_norm_sq: float,
+) -> dict[str, object] | None:
+    """Summarize per-layer branch gradient shares for active windows and clipped updates."""
+    n_lb = len(lb_names)
+    if n_lb == 0:
+        return None
+    all_sum = [0.0] * n_lb
+    clip_sum = [0.0] * n_lb
+    rem_cnt = [0] * n_lb
+    active_n = 0
+    clip_n = 0
+    for row, tot_sq, is_clip, cap in zip(
+        batch.lb_sq, batch.total_sq, batch.clipped_mask, batch.capture_lb, strict=True
+    ):
+        denom = max(tot_sq, 1e-30) if math.isfinite(tot_sq) else 1e-30
+        if cap:
+            active_n += 1
+            for li, lsq in enumerate(row):
+                all_sum[li] += (lsq / denom) if math.isfinite(lsq) else 0.0
+        if is_clip:
+            clip_n += 1
+            for li, lsq in enumerate(row):
+                clip_sum[li] += (lsq / denom) if math.isfinite(lsq) else 0.0
+                if math.isfinite(tot_sq) and math.isfinite(lsq) and (tot_sq - lsq) < max_norm_sq:
+                    rem_cnt[li] += 1
+    if active_n == 0 and clip_n == 0:
+        return None
+    return {
+        "active_steps": active_n,
+        "clipped_steps": clip_n,
+        "all_sq_share": (
+            {lb_names[i]: all_sum[i] / float(active_n) for i in range(n_lb)} if active_n > 0 else None
+        ),
+        "clipped_sq_share": (
+            {lb_names[i]: clip_sum[i] / float(clip_n) for i in range(n_lb)} if clip_n > 0 else None
+        ),
+        "clipped_removal_unclips_count": (
+            {lb_names[i]: rem_cnt[i] for i in range(n_lb) if rem_cnt[i] > 0} if clip_n > 0 else {}
+        ),
+    }
+
+
+def _summarize_scalar_ffn_submodules(
+    sffn_names: Sequence[str],
+    batch: _FlushedGradBatch,
+) -> dict[str, object] | None:
+    """Summarize per-submodule squared gradient shares inside `_ScalarFFNBranch` (all & L0)."""
+    n_sub = len(sffn_names)
+    if n_sub == 0:
+        return None
+    n = len(batch.total_sq)
+    all_sum = [0.0] * n_sub
+    clip_sum = [0.0] * n_sub
+    clip_n = 0
+    for row, tot_sq, is_clip in zip(batch.sffn_sq, batch.total_sq, batch.clipped_mask, strict=True):
+        denom = max(tot_sq, 1e-30) if math.isfinite(tot_sq) else 1e-30
+        for si, ssq in enumerate(row):
+            share = (ssq / denom) if math.isfinite(ssq) else 0.0
+            all_sum[si] += share
+            if is_clip:
+                clip_sum[si] += share
+        if is_clip:
+            clip_n += 1
+    return {
+        "all_sq_share": {sffn_names[i]: all_sum[i] / float(n) for i in range(n_sub)},
+        "clipped_sq_share": (
+            {sffn_names[i]: clip_sum[i] / float(clip_n) for i in range(n_sub)}
+            if clip_n > 0
+            else None
+        ),
+    }
+
+
+def _collect_clipped_events(
+    group_names: Sequence[str],
+    batch: _FlushedGradBatch,
+    max_norm: float,
+) -> tuple[list[dict[str, object]], list[float]]:
+    """Build per-clipped-step event records and clip scaling coefficients."""
+    events: list[dict[str, object]] = []
+    coefs: list[float] = []
+    for i in range(len(batch.steps)):
+        if not batch.clipped_mask[i]:
+            continue
+        nv = batch.norms[i]
+        tot_sq = batch.total_sq[i]
+        g_row = batch.group_sq[i]
+        coef = min(1.0, max_norm / (nv + 1e-6))
+        coefs.append(coef)
+        denom = max(tot_sq, 1e-30) if math.isfinite(tot_sq) else 1e-30
+        top_gi = max(
+            range(len(group_names)),
+            key=lambda gi: (g_row[gi] / denom) if math.isfinite(g_row[gi]) else -1.0,
+        )
+        top_share = (g_row[top_gi] / denom) if math.isfinite(g_row[top_gi]) else 0.0
+        events.append(
+            {
+                "step": batch.steps[i],
+                "phase": batch.phases[i],
+                "global_norm": nv,
+                "clip_coef": coef,
+                "top_group": group_names[top_gi],
+                "top_group_sq_share": top_share,
+            }
+        )
+    return events, coefs
+
+
+def _count_phase_stats(
+    phases: Sequence[str],
+    clipped_mask: Sequence[bool],
+) -> tuple[dict[str, int], dict[str, int]]:
+    phase_steps: dict[str, int] = {}
+    phase_clips: dict[str, int] = {}
+    for ph, is_c in zip(phases, clipped_mask, strict=True):
+        phase_steps[ph] = phase_steps.get(ph, 0) + 1
+        if is_c:
+            phase_clips[ph] = phase_clips.get(ph, 0) + 1
+    return phase_steps, phase_clips
+
+
+def _build_sffn_sub_plan(
+    param_names: Sequence[str],
+    params: Sequence[Tensor],
+    device: torch.device,
+) -> tuple[tuple[str, ...], tuple[int, ...], Tensor]:
+    """Build indicator matrix and `s_w12` split indices for `_ScalarFFNBranch` submodule attribution."""
+    sffn_slots: dict[str, list[int]] = {}
+    w12_indices: list[int] = []
+    n_p = len(params)
+    for p_idx, p_name in enumerate(param_names):
+        sub = classify_scalar_ffn_submodule(p_name)
+        if sub is None:
+            continue
+        prefixes = ("all", "L0") if _layer_index_from_name(p_name) == 0 else ("all",)
+        if sub == "s_w12" and params[p_idx].ndim >= 1 and params[p_idx].shape[0] % 2 == 0:
+            w12_slot = len(w12_indices)
+            w12_indices.append(p_idx)
+            for pref in prefixes:
+                sffn_slots.setdefault(f"{pref}.s_w12_gate", []).append(n_p + 2 * w12_slot)
+                sffn_slots.setdefault(f"{pref}.s_w12_val", []).append(n_p + 2 * w12_slot + 1)
+        else:
+            for pref in prefixes:
+                sffn_slots.setdefault(f"{pref}.{sub}", []).append(p_idx)
+    names = tuple(sorted(sffn_slots.keys()))
+    mat = torch.zeros((max(1, len(names)), n_p + 2 * len(w12_indices)), dtype=torch.float64)
+    for s_idx, s_name in enumerate(names):
+        for col_idx in sffn_slots[s_name]:
+            mat[(s_idx, col_idx)] = 1.0
+    return names, tuple(w12_indices), mat.to(device=device)
+
+
+def _compute_sffn_sub_sq_device(
+    params: Sequence[Tensor],
+    w12_indices: Sequence[int],
+    sq_norms: Tensor,
+    sffn_matrix: Tensor,
+    zero_scalar: Tensor,
+) -> Tensor:
+    """Project `sq_norms` (plus view-split `s_w12` gate/val halves) onto `_ScalarFFNBranch` submodules."""
+    if not w12_indices:
+        return torch.mv(sffn_matrix, sq_norms)
+    w12_views: list[Tensor] = []
+    for p_i in w12_indices:
+        g = params[p_i].grad
+        if g is None:
+            w12_views.extend((zero_scalar, zero_scalar))
+        else:
+            half = g.shape[0] // 2
+            w12_views.extend((g.detach()[:half], g.detach()[half:]))
+    foreach_norm = cast(
+        "Callable[[Sequence[Tensor], float], Sequence[Tensor]] | None",
+        getattr(torch, "_foreach_norm", None),
+    )
+    if foreach_norm is not None:
+        w12_sq = torch.stack(list(foreach_norm(w12_views, 2.0))).to(torch.float64).square()
+    else:
+        w12_sq = torch.stack([v.to(torch.float64).square().sum() for v in w12_views])
+    return torch.mv(sffn_matrix, torch.cat([sq_norms, w12_sq], dim=0))
+
+
+class DeviceGradAttributionTracker:
+    """Zero-sync device-side per-update gradient norm and clipping attribution tracker.
+
+    Accumulates per-update global norm, fine-grained module squared norms, per-layer branch
+    squared norms, non-finite flags, loss, and LR entirely on device, transferring once per
+    `flush_every` updates so throughput and CUDA Graph replay stay undistorted.
+    """
+
+    def __init__(
+        self,
+        named_params: Sequence[tuple[str, Tensor]],
+        *,
+        max_norm: float = 1.0,
+        flush_every: int = 50,
+    ) -> None:
+        """Pre-partition `named_params` and allocate fixed-size device ring buffers."""
+        if not named_params:
+            raise ValueError("named_params must be non-empty")
+        if max_norm <= 0.0 or not math.isfinite(max_norm):
+            raise ValueError(f"max_norm must be finite and positive, got {max_norm}")
+        if flush_every <= 0:
+            raise ValueError(f"flush_every must be positive, got {flush_every}")
+
+        self.max_norm: float = float(max_norm)
+        self.flush_every: int = int(flush_every)
+        self._params: tuple[Tensor, ...] = tuple(p for _, p in named_params)
+        self._param_names: tuple[str, ...] = tuple(n for n, _ in named_params)
+        device = self._params[0].device
+        self._device: torch.device = device
+        self._zero_scalar: Tensor = torch.zeros((), device=device, dtype=torch.float32)
+
+        fine_groups = [classify_param_fine_group(n) for n in self._param_names]
+        self.group_names: tuple[str, ...] = tuple(sorted(set(fine_groups)))
+        group_to_idx = {g: i for i, g in enumerate(self.group_names)}
+        g_mat = torch.zeros((len(self.group_names), len(self._params)), dtype=torch.float64)
+        for p_idx, g_name in enumerate(fine_groups):
+            g_mat[(group_to_idx[g_name], p_idx)] = 1.0
+        self._group_matrix: Tensor = g_mat.to(device=device)
+
+        lb_raw = [classify_param_layer_branch(n) for n in self._param_names]
+        self.layer_branch_names: tuple[str, ...] = tuple(
+            sorted({lb for lb in lb_raw if lb is not None})
+        )
+        lb_to_idx = {lb: i for i, lb in enumerate(self.layer_branch_names)}
+        lb_mat = torch.zeros(
+            (max(1, len(self.layer_branch_names)), len(self._params)),
+            dtype=torch.float64,
+        )
+        for p_idx, lb_name in enumerate(lb_raw):
+            if lb_name is not None:
+                lb_mat[(lb_to_idx[lb_name], p_idx)] = 1.0
+        self._lb_matrix: Tensor = lb_mat.to(device=device)
+        sffn_names, w12_indices, sffn_mat = _build_sffn_sub_plan(
+            self._param_names, self._params, device
+        )
+        self.scalar_ffn_sub_names: tuple[str, ...] = sffn_names
+        self._w12_param_indices: tuple[int, ...] = w12_indices
+        self._sffn_matrix: Tensor = sffn_mat
+
+        self._buf_total_sq: Tensor = torch.zeros((self.flush_every,), device=device, dtype=torch.float64)
+        self._buf_clip_norm: Tensor = torch.zeros((self.flush_every,), device=device, dtype=torch.float64)
+        self._buf_group_sq: Tensor = torch.zeros(
+            (self.flush_every, len(self.group_names)), device=device, dtype=torch.float64
+        )
+        self._buf_lb_sq: Tensor = torch.zeros(
+            (self.flush_every, max(1, len(self.layer_branch_names))),
+            device=device,
+            dtype=torch.float64,
+        )
+        self._buf_sffn_sq: Tensor = torch.zeros(
+            (self.flush_every, max(1, len(self.scalar_ffn_sub_names))),
+            device=device,
+            dtype=torch.float64,
+        )
+        self._buf_nonfinite: Tensor = torch.zeros((self.flush_every,), device=device, dtype=torch.bool)
+        self._buf_loss: Tensor = torch.zeros((self.flush_every,), device=device, dtype=torch.float64)
+        self._buf_steps: list[int] = []
+        self._buf_lrs: list[float] = []
+        self._buf_phases: list[str] = []
+        self._buf_capture_lb: list[bool] = []
+        self._count: int = 0
+
+    @property
+    def buffered_steps(self) -> int:
+        """Number of updates currently buffered on device awaiting flush."""
+        return self._count
+
+    @torch.no_grad()
+    def record_pre_clip(
+        self,
+        *,
+        step: int,
+        lr: float,
+        phase: str,
+        loss_tensor: Tensor,
+        capture_layer_branch: bool = False,
+    ) -> int:
+        """Record one update's pre-clip gradient attribution strictly on device (no host sync)."""
+        if self._count >= self.flush_every:
+            raise RuntimeError(
+                f"DeviceGradAttributionTracker buffer full ({self._count}/{self.flush_every}); flush before recording"
+            )
+        idx = self._count
+        sq_norms = _compute_param_grad_sq_norms_device(self._params, self._zero_scalar)
+        total_sq = sq_norms.sum()
+        group_sq = torch.mv(self._group_matrix, sq_norms)
+        nonfinite = (~torch.isfinite(sq_norms)).any() | (~torch.isfinite(total_sq)) | (
+            ~torch.isfinite(loss_tensor.detach())
+        )
+
+        self._buf_total_sq[idx] = total_sq
+        self._buf_clip_norm[idx] = total_sq.clamp_min(0.0).sqrt()
+        self._buf_group_sq[idx] = group_sq
+        if self.layer_branch_names:
+            self._buf_lb_sq[idx] = torch.mv(self._lb_matrix, sq_norms)
+        if self.scalar_ffn_sub_names:
+            self._buf_sffn_sq[idx] = _compute_sffn_sub_sq_device(
+                self._params,
+                self._w12_param_indices,
+                sq_norms,
+                self._sffn_matrix,
+                self._zero_scalar,
+            )
+        self._buf_nonfinite[idx] = nonfinite
+        self._buf_loss[idx] = loss_tensor.detach().to(torch.float64)
+        self._buf_steps.append(int(step))
+        self._buf_lrs.append(float(lr))
+        self._buf_phases.append(str(phase))
+        self._buf_capture_lb.append(bool(capture_layer_branch))
+        self._count += 1
+        return idx
+
+    @torch.no_grad()
+    def attach_clip_total_norm(self, slot_index: int, clip_total_norm_tensor: Tensor) -> None:
+        """Store `clip_grad_norm_`'s returned device norm tensor into an already-recorded slot."""
+        self._buf_clip_norm[slot_index] = clip_total_norm_tensor.detach().to(torch.float64)
+
+    def _drain_to_cpu(self, n: int) -> _FlushedGradBatch:
+        t_tot = self._buf_total_sq[:n].detach().cpu()
+        t_clip = self._buf_clip_norm[:n].detach().cpu()
+        t_grp = self._buf_group_sq[:n].detach().cpu()
+        t_lb = self._buf_lb_sq[:n].detach().cpu()
+        t_sffn = self._buf_sffn_sq[:n].detach().cpu()
+        t_nf = self._buf_nonfinite[:n].detach().cpu()
+        t_loss = self._buf_loss[:n].detach().cpu()
+        total_sq = [float(t_tot[i].item()) for i in range(n)]
+        clip_norm = [float(t_clip[i].item()) for i in range(n)]
+        norms = [
+            cn if math.isfinite(cn) else math.sqrt(max(0.0, tsq))
+            for cn, tsq in zip(clip_norm, total_sq, strict=True)
+        ]
+        n_g = len(self.group_names)
+        n_lb = len(self.layer_branch_names)
+        n_sffn = len(self.scalar_ffn_sub_names)
+        batch = _FlushedGradBatch(
+            steps=list(self._buf_steps),
+            lrs=list(self._buf_lrs),
+            phases=list(self._buf_phases),
+            capture_lb=list(self._buf_capture_lb),
+            total_sq=total_sq,
+            norms=norms,
+            clipped_mask=[bool(math.isfinite(nv) and nv > self.max_norm) for nv in norms],
+            group_sq=[[float(t_grp[(i, j)].item()) for j in range(n_g)] for i in range(n)],
+            lb_sq=[[float(t_lb[(i, j)].item()) for j in range(n_lb)] for i in range(n)],
+            sffn_sq=[[float(t_sffn[(i, j)].item()) for j in range(n_sffn)] for i in range(n)],
+            nonfinite=[bool(t_nf[i].item()) for i in range(n)],
+            losses=[float(t_loss[i].item()) for i in range(n)],
+        )
+        self._count = 0
+        self._buf_steps.clear()
+        self._buf_lrs.clear()
+        self._buf_phases.clear()
+        self._buf_capture_lb.clear()
+        return batch
+
+    @torch.no_grad()
+    def flush(self) -> dict[str, object] | None:
+        """Transfer the buffered updates to CPU in one batch and return a structured block summary."""
+        n = self._count
+        if n == 0:
+            return None
+        batch = self._drain_to_cpu(n)
+        n_clip = sum(1 for c in batch.clipped_mask if c)
+        phase_steps, phase_clips = _count_phase_stats(batch.phases, batch.clipped_mask)
+        max_norm_sq = self.max_norm * self.max_norm
+        events, coefs = _collect_clipped_events(self.group_names, batch, self.max_norm)
+        group_summary = _summarize_group_attribution(self.group_names, batch, max_norm_sq)
+        lb_summary = _summarize_layer_branch_attribution(self.layer_branch_names, batch, max_norm_sq)
+        sffn_summary = _summarize_scalar_ffn_submodules(self.scalar_ffn_sub_names, batch)
+        finite_losses = [v for v in batch.losses if math.isfinite(v)]
+        out: dict[str, object] = {
+            "steps": n,
+            "step_start": batch.steps[0],
+            "step_end": batch.steps[-1],
+            "lr_first": batch.lrs[0],
+            "lr_last": batch.lrs[-1],
+            "loss_mean": float(sum(finite_losses) / float(len(finite_losses))) if finite_losses else None,
+            "nonfinite_steps": sum(1 for nf in batch.nonfinite if nf),
+            "clipped_steps": n_clip,
+            "unclipped_steps": n - n_clip,
+            "clip_frac": float(n_clip) / float(n),
+            "phase_steps": phase_steps,
+            "phase_clips": phase_clips,
+            "global_norm_all": _summarize_scalar_dist([v for v in batch.norms if math.isfinite(v)]),
+            "global_norm_clipped": _summarize_scalar_dist(
+                [v for v, c in zip(batch.norms, batch.clipped_mask, strict=True) if c]
+            ),
+            "global_norm_unclipped": _summarize_scalar_dist(
+                [v for v, c in zip(batch.norms, batch.clipped_mask, strict=True) if (not c and math.isfinite(v))]
+            ),
+            "clip_coef_clipped": _summarize_scalar_dist(coefs),
+            **group_summary,
+            "clipped_events": events,
+        }
+        if lb_summary is not None:
+            out["layer_branch_attribution"] = lb_summary
+        if sffn_summary is not None:
+            out["scalar_ffn_sub_attribution"] = sffn_summary
+        return out
+
+
 @torch.no_grad()
 def compute_module_grad_norms(
     named_params: Iterable[tuple[str, Tensor]],
@@ -914,6 +1500,113 @@ def decompose_param_step(
         wd_component_norm=math.sqrt(wd_sq),
         adaptive_component_norm=math.sqrt(ad_sq),
     )
+
+
+def _radial_tangential_stats(
+    step_rel: Tensor,
+    u_prev: Tensor,
+    p_frob: float,
+    ref_rms_r: float,
+) -> tuple[float, float, float, float]:
+    rad = (step_rel * u_prev).sum(dim=-1)
+    sq = step_rel.square().sum(dim=-1)
+    tot_sq = float(sq.sum().item())
+    rad_sq = float(rad.square().sum().item())
+    tan_sq = max(0.0, tot_sq - rad_sq)
+    rel_step = math.sqrt(max(0.0, tot_sq)) / p_frob
+    r_frac = (rad_sq / tot_sq) if tot_sq > 1e-30 else 0.0
+    t_frac = (tan_sq / tot_sq) if tot_sq > 1e-30 else 0.0
+    s_rad = float(rad.mean().item()) / ref_rms_r
+    return rel_step, r_frac, t_frac, s_rad
+
+
+def _sorted_float_vals(t: Tensor) -> list[float]:
+    flat = t.reshape(-1)
+    return sorted(float(flat[i].item()) for i in range(flat.numel()))
+
+
+@torch.no_grad()
+def _summarize_emb_stratum(
+    p_rel: Tensor,
+    c_rel: Tensor,
+    ad_rel: Tensor,
+    wd_rel: Tensor,
+    mask: Tensor | None,
+) -> dict[str, float]:
+    """Summarize centered per-point radial/tangential adaptive vs decay updates on a vocab stratum."""
+    if mask is not None:
+        m = mask.detach().to(device=p_rel.device, dtype=torch.bool)
+        p_rel, c_rel, ad_rel, wd_rel = p_rel[m], c_rel[m], ad_rel[m], wd_rel[m]
+    p_norm_pt = p_rel.square().sum(dim=-1).clamp_min(1e-30).sqrt()
+    c_norm_pt = c_rel.square().sum(dim=-1).clamp_min(1e-30).sqrt()
+    u_prev = p_rel / p_norm_pt.unsqueeze(-1)
+    p_frob = math.sqrt(max(1e-30, float(p_rel.square().sum().item())))
+    ref_rms_r = math.sqrt(max(1e-30, float(p_rel.square().sum(dim=-1).mean().item())))
+    ad_stats = _radial_tangential_stats(ad_rel, u_prev, p_frob, ref_rms_r)
+    wd_stats = _radial_tangential_stats(wd_rel, u_prev, p_frob, ref_rms_r)
+    ang = torch.acos((u_prev * (c_rel / c_norm_pt.unsqueeze(-1))).sum(dim=-1).clamp(-1.0, 1.0))
+    rad_sorted = _sorted_float_vals(c_norm_pt)
+    ang_sorted = _sorted_float_vals(ang)
+    return {
+        "adaptive_rel_step_norm": ad_stats[0],
+        "wd_rel_step_norm": wd_stats[0],
+        "adaptive_radial_frac": ad_stats[1],
+        "adaptive_tangential_frac": ad_stats[2],
+        "adaptive_signed_radial_frac": ad_stats[3],
+        "wd_radial_frac": wd_stats[1],
+        "wd_tangential_frac": wd_stats[2],
+        "wd_signed_radial_frac": wd_stats[3],
+        "angle_mean_rad": float(ang.mean().item()),
+        "angle_p50_rad": _percentile_sorted(ang_sorted, 50.0),
+        "angle_p90_rad": _percentile_sorted(ang_sorted, 90.0),
+        "radius_mean": float(c_norm_pt.mean().item()),
+        "radius_std": float(c_norm_pt.std(unbiased=False).item()),
+        "radius_p10": _percentile_sorted(rad_sorted, 10.0),
+        "radius_p50": _percentile_sorted(rad_sorted, 50.0),
+        "radius_p90": _percentile_sorted(rad_sorted, 90.0),
+    }
+
+
+@torch.no_grad()
+def decompose_embedding_step(
+    prev_emb: Tensor,
+    curr_emb: Tensor,
+    *,
+    lr: float,
+    weight_decay: float,
+    top256_mask: Tensor | None = None,
+) -> dict[str, object]:
+    """Decompose one `token_emb` update into centered per-point radial/tangential adaptive vs decay parts."""
+    p64 = prev_emb.detach().to(device=torch.device("cpu"), dtype=torch.float64)
+    c64 = curr_emb.detach().to(device=torch.device("cpu"), dtype=torch.float64)
+    delta = c64 - p64
+    wd_step = -(float(lr) * float(weight_decay)) * p64
+    ad_step = delta - wd_step
+
+    p_frob = math.sqrt(max(1e-30, float(p64.square().sum().item())))
+    ad_frob = math.sqrt(max(0.0, float(ad_step.square().sum().item())))
+    wd_frob = math.sqrt(max(0.0, float(wd_step.square().sum().item())))
+    tot_frob = math.sqrt(max(0.0, float(delta.square().sum().item())))
+
+    p_rel = p64 - p64.mean(dim=0, keepdim=True)
+    c_rel = c64 - c64.mean(dim=0, keepdim=True)
+    ad_rel = ad_step - ad_step.mean(dim=0, keepdim=True)
+    wd_rel = wd_step - wd_step.mean(dim=0, keepdim=True)
+
+    out: dict[str, object] = {
+        "raw_param_norm": p_frob,
+        "raw_total_rel_step_norm": tot_frob / p_frob,
+        "raw_adaptive_rel_step_norm": ad_frob / p_frob,
+        "raw_wd_rel_step_norm": wd_frob / p_frob,
+        "all": _summarize_emb_stratum(p_rel, c_rel, ad_rel, wd_rel, None),
+    }
+    if top256_mask is not None:
+        m = top256_mask.detach().to(device=torch.device("cpu"), dtype=torch.bool)
+        if bool(m.any().item()):
+            out["freq_top256"] = _summarize_emb_stratum(p_rel, c_rel, ad_rel, wd_rel, m)
+        if bool((~m).any().item()):
+            out["rare_tail"] = _summarize_emb_stratum(p_rel, c_rel, ad_rel, wd_rel, ~m)
+    return out
 
 
 def run_with_preserved_rng_and_mode[T](

@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from torch.autograd.function import FunctionCtx
 
 
+type TimeRulerMode = Literal["linear", "log", "rational_subquad"]
+
 _STATIC_GEOM_CACHE: dict[tuple[object, ...], Tensor] = {}
 _MAX_STATIC_CACHE_ENTRIES = 128
 
@@ -549,19 +551,39 @@ def build_equivariant_point_channels(
 def time_ruler_matrix(
     seq_len: int,
     *,
-    mode: Literal["linear", "log"] = "log",
+    mode: TimeRulerMode = "log",
     device: torch.device | str | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> Tensor:
     """Compute cached 1D straight time ruler distances phi(|i - j|) (sections 18-19)."""
     dev = torch.device("cpu") if device is None else torch.device(device)
+    base_mode: Literal["linear", "log"] = "log" if mode == "log" else "linear"
 
     def _build() -> Tensor:
         pos = torch.arange(seq_len, device=dev, dtype=dtype)
         diff = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs()
-        return diff if mode == "linear" else torch.log1p(diff)
+        return diff if base_mode == "linear" else torch.log1p(diff)
 
-    return _get_static_tensor(("time_ruler", seq_len, mode, dev, dtype), _build)
+    return _get_static_tensor(("time_ruler", seq_len, base_mode, dev, dtype), _build)
+
+
+def rational_subquad_tau(raw: Tensor, *, base_scale: float = 256.0) -> Tensor:
+    """Pure-algebraic positive crossover length `tau = base_scale * (u + sqrt(1 + u^2))`."""
+    return base_scale * (raw + torch.sqrt(1.0 + raw * raw))
+
+
+def time_ruler_dist_sq(
+    gamma_t: Tensor,
+    d_scale: Tensor,
+    phi: Tensor,
+    tau_t: Tensor | None = None,
+) -> Tensor:
+    """Compute squared 1D time-ruler term `(gamma_t * d_scale * phi)^2 [/ (1 + phi / tau_t)]`."""
+    d_time = gamma_t * d_scale * phi
+    d_time_sq = d_time * d_time
+    if tau_t is None:
+        return d_time_sq
+    return d_time_sq / (1.0 + phi / tau_t)
 
 
 def check_triangle_inequality_defect(d_mat: Tensor) -> float:

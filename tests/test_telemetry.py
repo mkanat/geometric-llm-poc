@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -14,6 +14,7 @@ from aro.data.scaling_corpus import PackedCorpusManifest, PackedSplitStats
 from aro.geometry import (
     measure_embedding_geometry,
     measure_frame_conditioning_full,
+    random_orthogonal,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import (
@@ -21,20 +22,25 @@ from aro.models.baselines import (
     StandardGPTBaseline,
     TransformerGeometricBaseline,
 )
-from aro.nn_utils import seed_all
+from aro.nn_utils import PerPointRMSAdamW, backward_loss, seed_all, step_optimizer
 from aro.qualify import measure_matched_fp64_sim_diagnostic
 from aro.telemetry import (
     TELEMETRY_SCHEMA_VERSION,
     CounterAccounting,
+    DeviceGradAttributionTracker,
     ProbeIdentity,
     RunTelemetryRecord,
     WarningCheckInputs,
     build_bpb_accounting,
+    classify_param_fine_group,
+    classify_param_layer_branch,
     classify_param_module,
+    classify_scalar_ffn_submodule,
     compute_adamw_wd_survival,
     compute_grad_cosine_from_norms,
     compute_grad_inner_and_cosine,
     compute_module_grad_norms,
+    decompose_embedding_step,
     decompose_param_step,
     evaluate_diagnostic_warnings,
     exact_target_utf8_bytes,
@@ -830,3 +836,160 @@ def test_suite_recursive_diagnostics() -> None:
     assert 0.0 <= srd_oracle.mean_eff_gate <= 1.0
     assert srd_prod.req_hops == 2
     assert 0.0 <= srd_prod.mean_eff_gate <= 1.0
+
+
+def _inject_ffn_spike(model: AROLanguageModel) -> float:
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if param.grad is None:
+                continue
+            if classify_param_fine_group(name) == "scalar_ffn":
+                _ = param.grad.mul_(0.0)
+                if "layers.0." in name and "s_w12" in name:
+                    _ = param.grad.add_(0.1)
+            else:
+                _ = param.grad.mul_(0.01)
+    return math.sqrt(
+        sum(
+            float(p.grad.detach().to(torch.float64).square().sum().item())
+            for _, p in model.named_parameters()
+            if p.grad is not None
+        )
+    )
+
+
+def _build_small_wf_pair() -> tuple[AROLanguageModel, AROLanguageModel]:
+    cfg = AROLMConfig(
+        vocab_size=32,
+        max_seq_len=16,
+        num_channels=8,
+        spatial_dim=8,
+        n_layers=2,
+        n_heads=2,
+        scalar_dim=16,
+        scalar_mult=2,
+        use_spatial_frame=True,
+        emergent_frame_dim=8,
+        emergent_frame_method="qr",
+        attn_kernel="algebraic",
+        attn_weight_norm="algebraic",
+        gate_mode="algebraic",
+        scalar_ffn_activation="algebraic",
+        readout_mode="alg_gap",
+        scalar_separate_qk=True,
+        use_witness=True,
+        witness_hops=2,
+        witness_heads=2,
+        witness_match_channels=4,
+        witness_window=4,
+    )
+    m_plain = AROLanguageModel(cfg)
+    m_track = AROLanguageModel(cfg)
+    _ = m_track.load_state_dict(m_plain.state_dict())
+    return m_plain, m_track
+
+
+def _assert_tracker_block_valid(block: dict[str, object], ref_step3_norm: float) -> None:
+    assert block["steps"] == 4
+    step3_ev = next(ev for ev in cast("list[dict[str, object]]", block["clipped_events"]) if ev["step"] == 3)
+    assert abs(float(cast("float", step3_ev["global_norm"])) - ref_step3_norm) <= 1e-4 * max(1.0, ref_step3_norm)
+    assert step3_ev["top_group"] == "scalar_ffn"
+    assert cast("dict[str, int]", block["single_group_removal_unclips_count"])["scalar_ffn"] >= 1
+    lb_attr = cast("dict[str, object]", block["layer_branch_attribution"])
+    assert cast("dict[str, int]", lb_attr["clipped_removal_unclips_count"]).get("L0.scalar_ffn", 0) >= 1
+    sffn_attr = cast("dict[str, object]", block["scalar_ffn_sub_attribution"])
+    sffn_all = cast("dict[str, float]", sffn_attr["all_sq_share"])
+    all_sub_sum = sum(v for k, v in sffn_all.items() if k.startswith("all."))
+    grp_all = cast("dict[str, float]", block["group_sq_share_all"])
+    assert abs(all_sub_sum - grp_all["scalar_ffn"]) <= 1e-6
+    assert "L0.s_w12_gate" in sffn_all
+    assert "L0.s_w12_val" in sffn_all
+    assert "L0.s_norm" in sffn_all
+    assert classify_scalar_ffn_submodule("layers.0.geom_ffn.scalar_branch.s_w12.weight") == "s_w12"
+    _ = json.dumps(block, allow_nan=False)
+
+
+def test_device_grad_attribution_tracker_exactness_and_zero_perturbation() -> None:
+    seed_all(29)
+    m_plain, m_track = _build_small_wf_pair()
+
+    for name, _ in m_track.named_parameters():
+        assert classify_param_fine_group(name) != "other", f"Unexpected 'other' bucket for {name}"
+        if name.startswith("layers."):
+            lb = classify_param_layer_branch(name)
+            assert lb is not None
+            assert lb.startswith("L")
+
+    opt_plain = torch.optim.AdamW(m_plain.parameters(), lr=1e-3, weight_decay=0.0125)
+    opt_track = torch.optim.AdamW(m_track.parameters(), lr=1e-3, weight_decay=0.0125)
+    tracker = DeviceGradAttributionTracker(list(m_track.named_parameters()), max_norm=0.5, flush_every=4)
+    ref_step3_norm = 0.0
+
+    for step in range(1, 5):
+        xb = torch.randint(0, 32, (2, 8))
+        yb = torch.randint(0, 32, (2, 8))
+        for opt, model in ((opt_plain, m_plain), (opt_track, m_track)):
+            opt.zero_grad(set_to_none=True)
+            loss = -model.forward(xb).clamp_min(1e-12).log().gather(-1, yb.unsqueeze(-1)).squeeze(-1).mean()
+            backward_loss(loss)
+        if step == 3:
+            _ = _inject_ffn_spike(m_plain)
+            ref_step3_norm = _inject_ffn_spike(m_track)
+        _ = torch.nn.utils.clip_grad_norm_(m_plain.parameters(), 0.5)
+        step_optimizer(opt_plain)
+        slot = tracker.record_pre_clip(
+            step=step, lr=1e-3, phase="stable", loss_tensor=torch.tensor(1.0), capture_layer_branch=(step >= 3)
+        )
+        tracker.attach_clip_total_norm(slot, torch.nn.utils.clip_grad_norm_(m_track.parameters(), 0.5))
+        step_optimizer(opt_track)
+
+    for (name, p_plain), (_, p_track) in zip(m_plain.named_parameters(), m_track.named_parameters(), strict=True):
+        assert torch.equal(p_plain, p_track), f"Instrumentation perturbed {name}"
+
+    block = tracker.flush()
+    assert block is not None
+    assert tracker.buffered_steps == 0
+    _assert_tracker_block_valid(block, ref_step3_norm)
+
+
+def test_decompose_embedding_step_stratified() -> None:
+    seed_all(73)
+    p0 = torch.randn((16, 4, 8), dtype=torch.float64)
+    lr, wd = 0.004, 0.0125
+    p1 = p0 - (lr * wd) * p0 + torch.randn_like(p0) * 1e-3
+    mask = torch.zeros(16, dtype=torch.bool)
+    mask[:4] = True
+    dec = decompose_embedding_step(p0, p1, lr=lr, weight_decay=wd, top256_mask=mask)
+    all_s = cast("dict[str, float]", dec["all"])
+    assert abs(all_s["wd_radial_frac"] - 1.0) <= 1e-12
+    assert abs(all_s["wd_tangential_frac"]) <= 1e-12
+    assert abs((all_s["adaptive_radial_frac"] + all_s["adaptive_tangential_frac"]) - 1.0) <= 1e-12
+    assert "freq_top256" in dec
+    assert "rare_tail" in dec
+    _ = json.dumps(dec, allow_nan=False)
+
+
+def test_per_point_rms_adamw_rotation_equivariance() -> None:
+    seed_all(79)
+    p0 = torch.randn((16, 4, 8), dtype=torch.float64)
+    r_mat = random_orthogonal(8, include_reflection=True, dtype=torch.float64)
+    p_a = torch.nn.Parameter(p0.clone())
+    p_b = torch.nn.Parameter(torch.matmul(p0, r_mat.T))
+    opt_a = PerPointRMSAdamW(
+        [{"params": [p_a], "lr": 0.004, "weight_decay": 0.0125, "per_point_rms": True}],
+        betas=(0.9, 0.999),
+        eps=1e-8,
+    )
+    opt_b = PerPointRMSAdamW(
+        [{"params": [p_b], "lr": 0.004, "weight_decay": 0.0125, "per_point_rms": True}],
+        betas=(0.9, 0.999),
+        eps=1e-8,
+    )
+    for _ in range(3):
+        g = torch.randn_like(p0)
+        p_a.grad = g.clone()
+        p_b.grad = torch.matmul(g, r_mat.T)
+        step_optimizer(opt_a)
+        step_optimizer(opt_b)
+    err = float((torch.matmul(p_a.detach(), r_mat.T) - p_b.detach()).abs().max().item())
+    assert err <= 1e-13, f"PerPointRMSAdamW O(N) equivariance error too large: {err}"

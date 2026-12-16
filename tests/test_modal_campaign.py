@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 
 def test_hashing_atomic_json_and_pinned_image(tmp_path: Path) -> None:
-    assert DEFAULT_MAX_CONTAINERS == 10
+    assert DEFAULT_MAX_CONTAINERS == 50
     h1 = canonical_json_sha256({"b": 1, "a": 2})
     h2 = canonical_json_sha256({"a": 2, "b": 1})
     assert h1 == h2
@@ -44,10 +44,12 @@ def test_hashing_atomic_json_and_pinned_image(tmp_path: Path) -> None:
     with pytest.raises(IsADirectoryError):
         _ = atomic_write_json(bad_dir, {"x": 1})
 
-    sd_a = {"w": torch.tensor([1.0, 2.0]), "non_tensor": "ignored"}
-    sd_b = {"w": torch.tensor([1.0, 3.0])}
+    sd_a = {"w": torch.tensor([1.0, 2.0]), "scalar": torch.tensor(3.5), "non_tensor": "ignored"}
+    sd_b = {"w": torch.tensor([1.0, 3.0]), "scalar": torch.tensor(3.5)}
     assert hash_model_tensors_sha256(sd_a) != hash_model_tensors_sha256(sd_b)
-    assert hash_model_tensors_sha256(sd_a) == hash_model_tensors_sha256({"w": torch.tensor([1.0, 2.0])})
+    assert hash_model_tensors_sha256(sd_a) == hash_model_tensors_sha256(
+        {"w": torch.tensor([1.0, 2.0]), "scalar": torch.tensor(3.5)}
+    )
 
     img = build_pinned_modal_image(extra_packages=("pyarrow",), smoke_imports=("torch", "numpy"))
     assert img is not None

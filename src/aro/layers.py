@@ -36,8 +36,10 @@ from aro.geometry import (
     inv_alg_positive,
     pairwise_point_dist_sq,
     pairwise_rms_scale,
+    rational_subquad_tau,
     safe_div,
     safe_sqrt,
+    time_ruler_dist_sq,
     time_ruler_matrix,
     work_float_dtype,
 )
@@ -45,6 +47,8 @@ from aro.nn_utils import TypedLinear, TypedRMSNorm
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+    from aro.geometry import TimeRulerMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +65,7 @@ class AROLayerConfig:
     use_gram_ffn: bool = False
     gram_hidden_dim: int = 128
     use_time_ruler: bool = False
-    time_ruler_mode: Literal["linear", "log"] = "log"
+    time_ruler_mode: TimeRulerMode = "log"
     use_bipolar_roles: bool = False
     causal: bool = False
     residual_scale: float = 0.25
@@ -443,6 +447,7 @@ class MetricGapAttention(nn.Module):
     w_role_pairs: nn.Parameter | None
     radial_kernel: RadialGapKernel | AlgebraicGapKernel
     log_gamma_time: nn.Parameter | None
+    time_ruler_tau_raw: nn.Parameter | None
     scalar_branch: _ScalarAttentionBranch | None
     res_alpha_vec: nn.Parameter
 
@@ -500,8 +505,14 @@ class MetricGapAttention(nn.Module):
             else:
                 init_gt = torch.logspace(-0.8, 0.3, self.n_heads)
                 self.log_gamma_time = nn.Parameter(torch.log(init_gt))
+            self.time_ruler_tau_raw = (
+                nn.Parameter(torch.zeros(self.n_heads))
+                if cfg.time_ruler_mode == "rational_subquad"
+                else None
+            )
         else:
             self.log_gamma_time = None
+            self.time_ruler_tau_raw = None
 
         self.scalar_branch = _ScalarAttentionBranch(cfg) if cfg.scalar_dim > 0 else None
 
@@ -549,8 +560,13 @@ class MetricGapAttention(nn.Module):
             gamma_t = torch.exp(self.log_gamma_time.clamp(-4.0, 3.0)).to(work_dtype).view(
                 1, self.n_heads, 1, 1
             )
-        d_time = gamma_t * d_scale * phi.view(1, 1, seq_len, seq_len)
-        return d2_sem + d_time * d_time
+        phi_4d = phi.view(1, 1, seq_len, seq_len)
+        tau_t = (
+            rational_subquad_tau(self.time_ruler_tau_raw.to(work_dtype)).view(1, self.n_heads, 1, 1)
+            if self.time_ruler_tau_raw is not None
+            else None
+        )
+        return d2_sem + time_ruler_dist_sq(gamma_t, d_scale, phi_4d, tau_t)
 
     def _project_uv(self, x_rel: Tensor) -> tuple[Tensor, Tensor]:
         batch, seq_len, _, dim = x_rel.shape

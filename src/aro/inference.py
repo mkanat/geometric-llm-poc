@@ -40,8 +40,10 @@ from aro.geometry import (
     frame_role_axes,
     geometric_scalar_features,
     pairwise_point_dist_sq,
+    rational_subquad_tau,
     safe_div,
     safe_sqrt,
+    time_ruler_dist_sq,
     time_ruler_matrix,
     work_float_dtype,
 )
@@ -53,7 +55,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor, nn
 
-    from aro.geometry import EmergentSpatialFrame
+    from aro.geometry import EmergentSpatialFrame, TimeRulerMode
     from aro.layers import AROLayer, GeometricEquivariantBlock, MetricGapAttention
     from aro.nn_utils import TypedLinear, TypedRMSNorm
     from aro.witness import GeometricWitnessLayer
@@ -196,6 +198,7 @@ class _LayerStaticCache:
     w_12: Tensor
     head_ref_d2: Tensor
     gamma_t: Tensor
+    tau_t: Tensor | None
     bipolar: _BipolarStatic | None
     alg: _AlgKernelStatic | None
     scalar: _ScalarAttnStatic | None
@@ -420,6 +423,13 @@ def _prepare_layer_static(
         if attn.cfg.attn_kernel == "algebraic"
         else torch.exp(raw_t.detach().clamp(-4.0, 3.0)).to(work_dtype)
     ).view(1, attn.n_heads, 1, 1)
+    tau_t = (
+        rational_subquad_tau(attn.time_ruler_tau_raw.detach().to(work_dtype)).view(
+            1, attn.n_heads, 1, 1
+        )
+        if attn.time_ruler_tau_raw is not None
+        else None
+    )
     w_h = attn.w_proj.detach().view(attn.n_metric_heads, attn.metric_head_ch, attn.num_ch).to(
         work_dtype
     )
@@ -431,6 +441,7 @@ def _prepare_layer_static(
         w_12=torch.cat([ffn.w1.detach(), ffn.w2.detach()], dim=0).to(model_dtype),
         head_ref_d2=(head_ref * head_ref) * 1e-3,
         gamma_t=gamma_t,
+        tau_t=tau_t,
         bipolar=_build_bipolar_static(attn, roles, work_dtype),
         alg=_build_alg_kernel_static(attn, work_dtype),
         scalar=_build_scalar_attn_static(attn, work_dtype, model_dtype),
@@ -552,10 +563,10 @@ def _build_shifted_bank(x0: Tensor, max_offset: int) -> Tensor:
 def _time_ruler_step(
     cur_pos_scalar: Tensor,
     pos_range_w: Tensor,
-    mode: Literal["linear", "log"],
+    mode: TimeRulerMode,
 ) -> Tensor:
     diff = (cur_pos_scalar.to(pos_range_w.dtype) - pos_range_w).clamp_min(0.0).view(1, 1, 1, -1)
-    return diff if mode == "linear" else torch.log1p(diff)
+    return torch.log1p(diff) if mode == "log" else diff
 
 
 def _squared_dist_query_to_cache(q_rel: Tensor, k_cache: Tensor, k_sq: Tensor) -> Tensor:
@@ -1126,7 +1137,10 @@ class StaticInferenceSession:
         eta = attn.cfg.midpoint_eta
         m1 = (1.0 - eta) * q_poles + eta * u_bary
         d2_sem_2 = pairwise_point_dist_sq(m1, u_heads)
-        d2_hat_2 = safe_div(d2_sem_2 + (l_stat.gamma_t * d_scale * phi) ** 2, d_scale * d_scale)
+        d2_hat_2 = safe_div(
+            d2_sem_2 + time_ruler_dist_sq(l_stat.gamma_t, d_scale, phi, l_stat.tau_t),
+            d_scale * d_scale,
+        )
         alg_s = cast("_AlgKernelStatic", l_stat.alg)
         alpha_2 = _alg_or_softmax_weights(
             d2_hat_2,
@@ -1265,7 +1279,10 @@ class StaticInferenceSession:
         phi = time_ruler_matrix(
             seq_len, mode=attn.cfg.time_ruler_mode, device=x.device, dtype=self.work_dtype
         ).view(1, 1, seq_len, seq_len)
-        d2_hat = safe_div(d2_sem + (l_stat.gamma_t * d_scale * phi) ** 2, d_scale * d_scale)
+        d2_hat = safe_div(
+            d2_sem + time_ruler_dist_sq(l_stat.gamma_t, d_scale, phi, l_stat.tau_t),
+            d_scale * d_scale,
+        )
         if l_st.scalar is not None:
             d2_hat = self._prefill_scalar_fuse(l_st.scalar, s, d2_hat, attn.n_heads)
         d2_hat, d_hat, alpha = self._prefill_attn_weights(attn, l_stat, d2_hat, (u, d_scale, phi))
@@ -1477,7 +1494,10 @@ class StaticInferenceSession:
         eta = attn.cfg.midpoint_eta
         m1 = (1.0 - eta) * q_pole + eta * torch.matmul(alpha_step1, u_hist_h)
         d2_sem_2 = _squared_dist_query_to_cache(m1, u_hist_h, u_sq_h)
-        d2_hat_2 = safe_div(d2_sem_2 + (l_stat.gamma_t * d_scale * phi) ** 2, d_scale * d_scale)
+        d2_hat_2 = safe_div(
+            d2_sem_2 + time_ruler_dist_sq(l_stat.gamma_t, d_scale, phi, l_stat.tau_t),
+            d_scale * d_scale,
+        )
         alg_s = cast("_AlgKernelStatic", l_stat.alg)
         return d2_hat_2, _alg_or_softmax_weights(d2_hat_2, beta_ref, alg_s, step.valid)
 
@@ -1608,7 +1628,10 @@ class StaticInferenceSession:
         _ = l_st.v_cache.index_copy_(2, step.cur_pos_idx, v_t)
         d2_sem, d_scale = self._step_sem_dist(l_stat, l_st, u_t, attn.n_heads, step)
         phi = _time_ruler_step(step.cur_pos_scalar, step.pos_range_w, attn.cfg.time_ruler_mode)
-        d2_hat = safe_div(d2_sem + (l_stat.gamma_t * d_scale * phi) ** 2, d_scale * d_scale)
+        d2_hat = safe_div(
+            d2_sem + time_ruler_dist_sq(l_stat.gamma_t, d_scale, phi, l_stat.tau_t),
+            d_scale * d_scale,
+        )
         if l_st.scalar is not None:
             d2_hat = self._step_scalar_fuse(l_st.scalar, s_t, d2_hat, attn.n_heads, step)
         d2_hat, d_hat, alpha = self._step_attn_weights(

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 PINNED_PYTHON_VERSION = "3.15"
 PINNED_TORCH_SPEC = "torch==2.15.0"
 PINNED_TOKENIZERS_SPEC = "tokenizers==0.23.3"
-DEFAULT_MAX_CONTAINERS = 10
+DEFAULT_MAX_CONTAINERS = 50
 DEFAULT_SCALEDOWN_WINDOW_S = 2
 L40S_USD_PER_HOUR = 1.95
 L40S_USD_PER_SEC = L40S_USD_PER_HOUR / 3600.0
@@ -98,7 +98,7 @@ def hash_model_tensors_sha256(state_dict: Mapping[str, object]) -> str:
         t_cpu = val.detach().to(device="cpu").contiguous()
         header = f"{key}|{tuple(t_cpu.shape)}|{t_cpu.dtype!s}\n".encode()
         h.update(header)
-        h.update(t_cpu.view(torch.uint8).numpy().tobytes())
+        h.update(t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
     return h.hexdigest()
 
 

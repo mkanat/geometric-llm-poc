@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from aro.geometry import TimeRulerMode
     from aro.layers import AttentionDiagnostics
     from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
     from aro.witness import WitnessMemoryMode
@@ -74,7 +75,7 @@ class AROLMConfig:
     scalar_dim: int = 192
     scalar_mult: int = 4
     dropout: float = 0.0
-    time_ruler_mode: Literal["linear", "log"] = "log"
+    time_ruler_mode: TimeRulerMode = "log"
     use_bipolar_roles: bool = True
     use_spatial_frame: bool = True
     attn_kernel: Literal["exp_rbf", "algebraic"] = "exp_rbf"
@@ -168,6 +169,17 @@ class AROLMConfig:
         raise ValueError(f"Unsupported scalar_ffn_activation {val!r}")
 
     @staticmethod
+    def _parse_time_ruler_mode(raw_val: object) -> TimeRulerMode:
+        val = str(raw_val)
+        if val == "linear":
+            return "linear"
+        if val == "log":
+            return "log"
+        if val == "rational_subquad":
+            return "rational_subquad"
+        raise ValueError(f"Unsupported time_ruler_mode {val!r}")
+
+    @staticmethod
     def _parse_optional_int_tuple(raw_val: object) -> tuple[int, ...] | None:
         if raw_val is None:
             return None
@@ -208,7 +220,7 @@ class AROLMConfig:
             scalar_dim=int(str(raw.get("scalar_dim", 0))),
             scalar_mult=int(str(raw.get("scalar_mult", 2))),
             dropout=float(str(raw.get("dropout", 0.0))),
-            time_ruler_mode="linear" if raw.get("time_ruler_mode", def_tr) == "linear" else "log",
+            time_ruler_mode=cls._parse_time_ruler_mode(raw.get("time_ruler_mode", def_tr)),
             use_bipolar_roles=bool(raw.get("use_bipolar_roles")),
             use_spatial_frame=bool(raw.get("use_spatial_frame")),
             attn_kernel="algebraic" if raw.get("attn_kernel", def_ak) == "algebraic" else "exp_rbf",

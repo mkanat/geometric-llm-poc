@@ -54,6 +54,7 @@ py_library(
     ],
     deps = [
         ":phase3_corpus",
+        "@pypi//numpy",
     ],
 )
 

@@ -10,13 +10,18 @@ from aro.data.corpus_split import (
     ExactExclusionIndex,
     build_exact_exclusion_index,
     compute_doc_fingerprint,
+    fast_cluster_near_duplicates,
     minhash_signature,
     prehashed_span_start,
     scheme_agnostic_url,
     screen_near_duplicates_against_history,
     verify_cross_bucket_disjointness,
 )
-from aro.data.phase3_corpus import Phase3RawDoc, normalized_content_sha256
+from aro.data.phase3_corpus import (
+    Phase3RawDoc,
+    cluster_near_duplicates,
+    normalized_content_sha256,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -54,6 +59,7 @@ def test_url_span_minhash_and_fingerprint_edge_cases() -> None:
     long_fp = compute_doc_fingerprint(_prose(1, n_words=80))
     assert len(long_fp.signature) == 64
     assert len(long_fp.prefix256_sha256) == 64
+    assert len(minhash_signature(long_fp.shingles, num_perm=16)) == 16
 
 
 def test_exact_exclusion_index_serial_parallel_and_gz_roundtrip(tmp_path: Path) -> None:
@@ -176,3 +182,35 @@ def test_verify_cross_bucket_disjointness_clean_and_all_overlap_kinds() -> None:
     assert dirty.hash_overlaps >= 1
     assert dirty.jaccard_overlaps >= 1
     assert dirty.containment_overlaps >= 1
+
+
+def test_fast_cluster_near_duplicates_matches_reference_serial_and_parallel() -> None:
+    with pytest.raises(ValueError, match="Invalid"):
+        _ = fast_cluster_near_duplicates([], num_perm=0)
+    empty = fast_cluster_near_duplicates([])
+    assert empty.num_docs == 0
+    assert empty.num_clusters == 0
+
+    def _doc(did: str, sid: str, url: str, txt: str) -> Phase3RawDoc:
+        return Phase3RawDoc(did, sid, url, txt, normalized_content_sha256(txt))
+
+    t1 = _prose(11, n_words=90)
+    t2 = _prose(12, n_words=90)
+    mostly_t1 = " ".join(t1.split()[:78]) + " " + " ".join(t2.split()[:15])
+    docs = [
+        _doc("d0", "s0", "https://x.org/0", t1),
+        _doc("d1", "s0", "https://x.org/0", t1),  # exact dup
+        _doc("d2", "s2", "https://x.org/2", t1 + " extraword"),  # near dup >= 0.8
+        _doc("d3", "s3", "https://x.org/3", t1 + " extraword"),  # transitive exact+near dup
+        _doc("d4", "s4", "https://x.org/4", mostly_t1),  # LSH candidate < 0.8
+        _doc("d5", "s5", "https://x.org/5", t2),
+        _doc("d6", "", "", "a b"),
+    ]
+    ref = cluster_near_duplicates(docs)
+    fast_s = fast_cluster_near_duplicates(docs, num_workers=1)
+    fast_p = fast_cluster_near_duplicates(docs, num_workers=2)
+    assert fast_s == ref
+    assert fast_p == ref
+    # Also test DSU path compression & union ordering
+    fast_rev = fast_cluster_near_duplicates(list(reversed(docs)), num_workers=2)
+    assert fast_rev.num_clusters == ref.num_clusters

@@ -15,7 +15,10 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
+import numpy as np
+
 from aro.data.phase3_corpus import (
+    NearDupClusterReport,
     Phase3RawDoc,
     audit_split_leakage,
     normalize_text_for_dedup,
@@ -71,18 +74,41 @@ def prehashed_span_start(
     return int.from_bytes(digest[:_HASH_BYTES_U64], "little") % (max_start + 1)
 
 
+_DEFAULT_A_VEC = np.fromiter(
+    (((p_idx * _MINHASH_A_MULT + 1) | 1) & _U64_MASK for p_idx in range(DEFAULT_NUM_PERM)),
+    dtype=np.uint64,
+    count=DEFAULT_NUM_PERM,
+)
+_DEFAULT_B_VEC = np.fromiter(
+    ((p_idx * _MINHASH_B_MULT + _MINHASH_B_OFFSET) & _U64_MASK for p_idx in range(DEFAULT_NUM_PERM)),
+    dtype=np.uint64,
+    count=DEFAULT_NUM_PERM,
+)
+
+
 def minhash_signature(shingles: frozenset[int], *, num_perm: int = DEFAULT_NUM_PERM) -> tuple[int, ...]:
-    """Compute a deterministic `num_perm`-length 64-bit MinHash signature from `shingles`."""
+    """Compute a deterministic `num_perm`-length 64-bit MinHash signature via vectorized `uint64` NumPy."""
     if num_perm <= 0:
         raise ValueError("num_perm must be positive")
     if not shingles:
         return ()
-    sig: list[int] = []
-    for p_idx in range(num_perm):
-        a_coef = ((p_idx * _MINHASH_A_MULT + 1) | 1) & _U64_MASK
-        b_coef = (p_idx * _MINHASH_B_MULT + _MINHASH_B_OFFSET) & _U64_MASK
-        sig.append(min(((a_coef * sh + b_coef) & _U64_MASK) for sh in shingles))
-    return tuple(sig)
+    if num_perm == DEFAULT_NUM_PERM:
+        a_vec, b_vec = _DEFAULT_A_VEC, _DEFAULT_B_VEC
+    else:
+        a_vec = np.fromiter(
+            (((p_idx * _MINHASH_A_MULT + 1) | 1) & _U64_MASK for p_idx in range(num_perm)),
+            dtype=np.uint64,
+            count=num_perm,
+        )
+        b_vec = np.fromiter(
+            ((p_idx * _MINHASH_B_MULT + _MINHASH_B_OFFSET) & _U64_MASK for p_idx in range(num_perm)),
+            dtype=np.uint64,
+            count=num_perm,
+        )
+    sh_arr = np.fromiter(shingles, dtype=np.uint64, count=len(shingles))
+    with np.errstate(over="ignore"):
+        mins = (sh_arr[:, None] * a_vec + b_vec).min(axis=0)
+    return tuple(int(v) for v in cast("list[int]", mins.tolist()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,4 +506,109 @@ def verify_cross_bucket_disjointness(
         jaccard_overlaps=jacc_ov,
         containment_overlaps=cont_ov,
         split_leakage_passed=leak.passed,
+    )
+
+
+def _shingles_and_sig_batch(args: tuple[Sequence[str], int]) -> list[tuple[frozenset[int], tuple[int, ...]]]:
+    texts, num_perm = args
+    out: list[tuple[frozenset[int], tuple[int, ...]]] = []
+    for text in texts:
+        sh = word_5shingles(text)
+        out.append((sh, minhash_signature(sh, num_perm=num_perm)))
+    return out
+
+
+class _ClusterDsu:
+    parent: list[int]
+
+    def __init__(self, n: int) -> None:
+        self.parent = list(range(n))
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> bool:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return False
+        lo, hi = (ra, rb) if ra < rb else (rb, ra)
+        self.parent[hi] = lo
+        return True
+
+
+def fast_cluster_near_duplicates(
+    docs: Sequence[Phase3RawDoc],
+    *,
+    jaccard_threshold: float = DEFAULT_JACCARD_THRESHOLD,
+    num_perm: int = DEFAULT_NUM_PERM,
+    num_bands: int = DEFAULT_NUM_BANDS,
+    num_workers: int = 1,
+) -> NearDupClusterReport:
+    """Parallel vectorized MinHash-LSH equivalent of `phase3_corpus.cluster_near_duplicates`."""
+    if num_perm <= 0 or num_bands <= 0 or num_perm % num_bands != 0 or num_workers <= 0:
+        raise ValueError("Invalid num_perm, num_bands, or num_workers")
+    n_docs = len(docs)
+    dsu = _ClusterDsu(n_docs)
+    exact_merges = 0
+    seen_src: dict[str, int] = {}
+    seen_url: dict[str, int] = {}
+    seen_hash: dict[str, int] = {}
+    for idx, doc in enumerate(docs):
+        for mp, key in ((seen_src, doc.source_id), (seen_url, doc.canonical_url), (seen_hash, doc.normalized_sha256)):
+            if key:
+                prev = mp.setdefault(key, idx)
+                if prev != idx and dsu.union(prev, idx):
+                    exact_merges += 1
+
+    texts = [d.text for d in docs]
+    batch_size = max(1, (n_docs + num_workers - 1) // num_workers) if n_docs else 1
+    batches = [(texts[i : i + batch_size], num_perm) for i in range(0, n_docs, batch_size)]
+    if num_workers > 1 and len(batches) > 1:
+        with ProcessPoolExecutor(max_workers=num_workers) as pool:
+            parts = list(pool.map(_shingles_and_sig_batch, batches))
+    else:
+        parts = [_shingles_and_sig_batch(b) for b in batches]
+    shingles_and_sigs = [item for part in parts for item in part]
+
+    rows_per_band = num_perm // num_bands
+    buckets: dict[tuple[int, tuple[int, ...]], list[int]] = {}
+    for idx, (_sh, sig) in enumerate(shingles_and_sigs):
+        if not sig:
+            continue
+        for b_idx in range(num_bands):
+            band = sig[b_idx * rows_per_band : (b_idx + 1) * rows_per_band]
+            buckets.setdefault((b_idx, band), []).append(idx)
+
+    candidates: set[tuple[int, int]] = set()
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        capped = members[:64]
+        for pos, a in enumerate(capped):
+            for b in capped[pos + 1 :]:
+                if dsu.find(a) != dsu.find(b):
+                    candidates.add((a, b) if a < b else (b, a))
+
+    verified_merges = 0
+    for a, b in sorted(candidates):
+        sa, sb = shingles_and_sigs[a][0], shingles_and_sigs[b][0]
+        inter = len(sa & sb)
+        union_n = len(sa) + len(sb) - inter
+        if (float(inter) / float(union_n)) >= jaccard_threshold and dsu.union(a, b):
+            verified_merges += 1
+
+    roots = tuple(dsu.find(i) for i in range(n_docs))
+    return NearDupClusterReport(
+        num_docs=n_docs,
+        num_clusters=len(set(roots)),
+        exact_merges=exact_merges,
+        lsh_candidate_pairs=len(candidates),
+        verified_jaccard_merges=verified_merges,
+        jaccard_threshold=jaccard_threshold,
+        num_perm=num_perm,
+        num_bands=num_bands,
+        cluster_ids=roots,
     )

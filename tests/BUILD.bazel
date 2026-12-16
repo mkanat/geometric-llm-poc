@@ -100,6 +100,17 @@ py_test(
 )
 
 py_test(
+    name = "test_corpus_split",
+    size = "small",
+    srcs = ["test_corpus_split.py"],
+    deps = [
+        "//src/aro/data:corpus_split",
+        "//src/aro/data:phase3_corpus",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_deep_reasoning",
     size = "small",
     srcs = ["test_deep_reasoning.py"],
@@ -242,6 +253,17 @@ py_test(
 )
 
 py_test(
+    name = "test_eval_stats",
+    size = "small",
+    srcs = ["test_eval_stats.py"],
+    deps = [
+        "//src/aro/train:eval_stats",
+        "@pypi//numpy",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_geom_learn",
     size = "small",
     srcs = ["test_geom_learn.py"],
@@ -303,6 +325,17 @@ py_test(
         "//src/aro/models:aro_lm",
         "//src/aro/models:aro_relational",
         "//src/aro/models:baselines",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_modal_campaign",
+    size = "small",
+    srcs = ["test_modal_campaign.py"],
+    deps = [
+        "//src/aro/train:modal_campaign",
         "@pypi//pytest",
         "@pypi//torch",
     ],
@@ -515,6 +548,18 @@ py_test(
 )
 
 py_test(
+    name = "test_static_parity",
+    size = "small",
+    srcs = ["test_static_parity.py"],
+    deps = [
+        "//src/aro:static_parity",
+        "//src/aro/models:aro_lm",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_telemetry",
     size = "small",
     srcs = ["test_telemetry.py"],
@@ -564,6 +609,7 @@ pyright_test(
         ":test_causality",
         ":test_cli_and_plots",
         ":test_corpus_and_lm_train",
+        ":test_corpus_split",
         ":test_deep_reasoning",
         ":test_deep_reasoning_background",
         ":test_deep_reasoning_interventions",
@@ -573,10 +619,12 @@ pyright_test(
         ":test_eval_deep_reasoning",
         ":test_eval_lm_reasoning",
         ":test_eval_scaling",
+        ":test_eval_stats",
         ":test_geom_learn",
         ":test_inference",
         ":test_inference_stage_b2",
         ":test_invariants",
+        ":test_modal_campaign",
         ":test_modal_eval",
         ":test_modal_train",
         ":test_nested_prose",
@@ -590,6 +638,7 @@ pyright_test(
         ":test_recursive_mediator",
         ":test_scaling_corpus",
         ":test_scaling_runner",
+        ":test_static_parity",
         ":test_telemetry",
         ":test_witness",
         ":tests",

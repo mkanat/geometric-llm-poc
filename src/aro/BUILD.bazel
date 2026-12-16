@@ -133,6 +133,21 @@ py_library(
 )
 
 py_library(
+    name = "static_parity",
+    srcs = ["static_parity.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":inference",
+        "//src/aro/models:aro_lm",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "telemetry",
     srcs = ["telemetry.py"],
     imports = [".."],
@@ -173,6 +188,7 @@ pyright_test(
         ":plots",
         ":qualify",
         ":recursive_mediator",
+        ":static_parity",
         ":telemetry",
         ":witness",
     ],

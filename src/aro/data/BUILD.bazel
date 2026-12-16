@@ -45,6 +45,19 @@ py_library(
 )
 
 py_library(
+    name = "corpus_split",
+    srcs = ["corpus_split.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":phase3_corpus",
+    ],
+)
+
+py_library(
     name = "data",
     srcs = ["__init__.py"],
     imports = ["../.."],
@@ -203,6 +216,7 @@ pyright_test(
         ":babi_eval",
         ":benchmarks",
         ":corpus",
+        ":corpus_split",
         ":data",
         ":deep_reasoning",
         ":deep_reasoning_background",

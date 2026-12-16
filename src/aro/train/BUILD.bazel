@@ -100,6 +100,14 @@ py_binary(
 )
 
 py_library(
+    name = "eval_stats",
+    srcs = ["eval_stats.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = ["@pypi//numpy"],
+)
+
+py_library(
     name = "geom_learn",
     srcs = ["geom_learn.py"],
     imports = ["../.."],
@@ -112,6 +120,18 @@ py_library(
         "//src/aro:observer",
         "//src/aro/models:aro_lm",
         "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "modal_campaign",
+    srcs = ["modal_campaign.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":modal_train",
+        "@pypi//modal",
         "@pypi//torch",
     ],
 )
@@ -280,7 +300,9 @@ pyright_test(
         ":eval_deep_reasoning",
         ":eval_lm_reasoning",
         ":eval_scaling",
+        ":eval_stats",
         ":geom_learn",
+        ":modal_campaign",
         ":modal_eval",
         ":modal_train",
         ":phase3_eval",

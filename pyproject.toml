@@ -121,6 +121,7 @@ parenthesize-tuple-in-subscript = true
 
 [tool.ruff.lint.extend-per-file-ignores]
 "**/*_test.py" = ["S101"]
+"space/demo.py" = ["S311"]
 "tests/**/*.py" = [
     "PLR6301",
     "S101",

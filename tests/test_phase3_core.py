@@ -281,8 +281,12 @@ def test_step2_strata_and_causal_edits() -> None:
     with pytest.raises(ValueError, match="Span length"):
         _ = classify_long_target_strata([1, 2, 3], base_len=2, long_len=4, n_targets=2)
 
-    d_pref = [10, 2, 3, 11, 12, 13, 14, 2, 3, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+    # Include repeated tokens across quartiles so exact (pos_quartile, freq_bucket) sham bins exist.
+    d_pref = [
+        10, 2, 3, 11, 12, 11, 13, 14, 15, 2, 3, 16, 17, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27
+    ]
     ab = answer_blind_successor_edit(d_pref, prev_tok=2, seed=42, max_swaps=8)
+    assert ab.feasible is True
     assert ab.num_swaps >= 1
     assert sorted(ab.edited_d) == sorted(d_pref)
     assert sorted(ab.sham_d) == sorted(d_pref)
@@ -297,7 +301,6 @@ def test_step2_strata_and_causal_edits() -> None:
     assert ab_nopart.num_swaps == 0
     ab_one_sham = answer_blind_successor_edit([1, 2, 3, 9, 2, 4, 2, 5, 8], prev_tok=2, seed=2, max_swaps=4)
     assert ab_one_sham.feasible is False
-    # 2 edits consume both non-succ slots in sham swap 1 -> sham swap 2 hits ca is None cleanly
     ab_two_exhaust = answer_blind_successor_edit(
         [1, 2, 3, 9, 2, 4, 2, 7, 8, 2, 5, 1], prev_tok=2, seed=3, max_swaps=4
     )
@@ -315,8 +318,52 @@ def test_step2_strata_and_causal_edits() -> None:
     assert tc_zero.num_swaps == 0
     assert target_conditioned_bigram_removal([2, 3, 4], prev_tok=2, target_tok=3, seed=42).feasible is False
     assert target_conditioned_bigram_removal([2, 3, 2, 3, 2, 3], prev_tok=2, target_tok=3, seed=42, max_attempts=4).feasible is False
-    # Breakable edit with empty safe_pool for sham -> hits sham exhaustion branch cleanly
     assert target_conditioned_bigram_removal([2, 3, 2, 4, 2], prev_tok=2, target_tok=3, seed=1).feasible is False
+
+
+def _changed_hist(orig: list[int], mod: tuple[int, ...]) -> dict[tuple[int, int], int]:
+    n = len(orig)
+    counts = {tok: orig.count(tok) for tok in set(orig)}
+    out: dict[tuple[int, int], int] = {}
+    for idx, (old, new) in enumerate(zip(orig, mod, strict=True)):
+        if old != new:
+            q = min(3, (idx * 4) // n)
+            c = counts[old]
+            fb = 0 if c <= 1 else (1 if c <= 4 else 2)
+            out[(q, fb)] = out.get((q, fb), 0) + 1
+    return out
+
+
+def test_step2_exact_sham_histogram_parity_and_negatives() -> None:
+    """Verify exact changed-position (quartile, freq) histogram parity & rejection of unmatched/identical swaps."""
+    d_pref = [
+        10, 2, 3, 11, 12, 11, 13, 14, 15, 2, 3, 16, 17, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27
+    ]
+    ab = answer_blind_successor_edit(d_pref, prev_tok=2, seed=42, max_swaps=8)
+    assert ab.feasible is True
+    assert _changed_hist(d_pref, ab.edited_d) == _changed_hist(d_pref, ab.sham_d)
+    assert sum(_changed_hist(d_pref, ab.edited_d).values()) == 2 * ab.num_swaps
+
+    tc = target_conditioned_bigram_removal(d_pref, prev_tok=2, target_tok=3, seed=42)
+    assert tc.feasible is True
+    assert _changed_hist(d_pref, tc.edited_d) == _changed_hist(d_pref, tc.sham_d)
+    assert sum(_changed_hist(d_pref, tc.edited_d).values()) == 2 * tc.num_swaps
+
+    # Negative: unmatched frequency bin -> no fallback allowed (infeasible, zero unmatched swaps).
+    no_bin = [10, 2, 3, 11, 12, 13, 14, 2, 3, 15, 16, 17, 18, 19, 20, 21]
+    ab_unmatched = answer_blind_successor_edit(no_bin, prev_tok=2, seed=42, max_swaps=4)
+    assert ab_unmatched.feasible is False
+    assert ab_unmatched.num_swaps == 0
+    assert ab_unmatched.edited_d == ab_unmatched.sham_d
+    tc_unmatched = target_conditioned_bigram_removal(no_bin, prev_tok=2, target_tok=3, seed=42, max_attempts=16)
+    assert tc_unmatched.feasible is False
+    assert tc_unmatched.num_swaps == 0
+
+    # Negative: identical-token sham candidates only -> never creates a zero-change or smaller sham.
+    ident_pool = [10, 2, 3, 11, 12, 11, 11, 11, 2, 3, 13, 14, 15, 16, 17, 18]
+    ab_ident = answer_blind_successor_edit(ident_pool, prev_tok=2, seed=42, max_swaps=4)
+    assert _changed_hist(ident_pool, ab_ident.edited_d) == _changed_hist(ident_pool, ab_ident.sham_d)
+    assert sum(_changed_hist(ident_pool, ab_ident.sham_d).values()) == 2 * ab_ident.num_swaps
 
 
 def test_step2_rolling_scoring_and_cache_fit() -> None:

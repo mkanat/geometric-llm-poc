@@ -1014,7 +1014,17 @@ class StaticInferenceSession:
         p_w = (
             pred_pts.to(self.work_dtype) - self.frame.vocab_centroid.to(self.work_dtype)
         ).flatten(-2)
-        dot = torch.matmul(p_w, self.frame.vocab_centered_flat.transpose(0, 1))
+        vocab_t = self.frame.vocab_centered_flat.transpose(0, 1)
+        if p_w.shape[0] * p_w.shape[1] < 4:
+            # Force matrix-shaped GEMM dispatch (M >= 4) so singleton/small-batch tails match eager BLAS.
+            flat = p_w.reshape(-1, p_w.shape[-1])
+            n_rows = int(flat.shape[0])
+            pad = flat[:1].expand(4 - n_rows, -1)
+            dot = torch.matmul(torch.cat([flat, pad], dim=0), vocab_t)[:n_rows].view(
+                p_w.shape[0], p_w.shape[1], -1
+            )
+        else:
+            dot = torch.matmul(p_w, vocab_t)
         p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
         dist_sq = (p_sq + self.frame.vocab_sq_norms.view(1, 1, -1) - 2.0 * dot).clamp_min(0.0)
         return safe_div(dist_sq, self.frame.vocab_scale_sq)
@@ -1040,12 +1050,18 @@ class StaticInferenceSession:
         """Compute predicted points `(B, n_tail, C, N)` scoring only the last `n_tail` positions."""
         seq_len = int(token_ids.shape[1])
         eff_tail = min(seq_len, max(1, n_tail))
-        tail_start = seq_len - eff_tail
+        compute_tail = (
+            min(seq_len, max(4, eff_tail))
+            if int(token_ids.shape[0]) * eff_tail < 4
+            else eff_tail
+        )
+        tail_start = seq_len - compute_tail
         x0, x, s = self._run_backbone_full(token_ids)
         mu_tail = causal_or_global_centroid(x, causal=True)[:, tail_start:]
         s_tail = s[:, tail_start:] if self.readout_scalar is not None else s
         pred_tail = self._readout_selected(x[:, tail_start:], mu_tail, s_tail)
-        return self._witness_selected_tail(pred_tail, x0, tail_start)
+        out = self._witness_selected_tail(pred_tail, x0, tail_start)
+        return out[:, -eff_tail:] if compute_tail != eff_tail else out
 
     @torch.inference_mode()
     def forward_tail_probs(self, token_ids: Tensor, *, n_tail: int = 1) -> Tensor:

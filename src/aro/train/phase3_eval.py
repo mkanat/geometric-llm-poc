@@ -447,43 +447,68 @@ def _token_counts(seq: Sequence[int]) -> dict[int, int]:
     return counts
 
 
-def _pick_matched_index(
+def _changed_bin_histogram(
+    orig: Sequence[int],
+    modified: Sequence[int],
+    counts: dict[int, int],
+) -> dict[tuple[int, int], int]:
+    """Return exact `(pos_quartile, freq_bucket)` multiset over positions where `modified[i] != orig[i]`."""
+    n = len(orig)
+    hist: dict[tuple[int, int], int] = {}
+    for i, (old_tok, new_tok) in enumerate(zip(orig, modified, strict=True)):
+        if old_tok != new_tok:
+            key = (_pos_quartile(i, n), _freq_bucket(counts[old_tok]))
+            hist[key] = hist.get(key, 0) + 1
+    return hist
+
+
+def _idx_ok_non_adjacent(idx: int, used: set[int], *, avoid_pos: int | None = None) -> bool:
+    if idx in used or (idx - 1) in used or (idx + 1) in used:
+        return False
+    return avoid_pos is None or abs(idx - avoid_pos) >= 2
+
+
+def _pick_exact_matched_sham_pair(
     pool: Sequence[int],
     used: set[int],
-    ref_pos: int,
+    bin_a: tuple[int, int],
+    bin_b: tuple[int, int],
     ctx: tuple[Sequence[int], dict[int, int], int],
-    *,
-    avoid_pos: int | None = None,
-) -> int | None:
+) -> tuple[int, int] | None:
+    """Pick disjoint non-adjacent `(ca, cb)` in `pool` matching exact `(bin_a, bin_b)` with `orig[ca] != orig[cb]`."""
     orig, counts, n = ctx
-    q_ref = _pos_quartile(ref_pos, n)
-    f_ref = _freq_bucket(counts[orig[ref_pos]])
+    cand_a = [
+        i
+        for i in pool
+        if _idx_ok_non_adjacent(i, used)
+        and (_pos_quartile(i, n), _freq_bucket(counts[orig[i]])) == bin_a
+    ]
+    if not cand_a:
+        return None
+    cand_b = [
+        j
+        for j in pool
+        if _idx_ok_non_adjacent(j, used)
+        and (_pos_quartile(j, n), _freq_bucket(counts[orig[j]])) == bin_b
+    ]
+    if not cand_b:
+        return None
+    for ca in cand_a:
+        tok_a = orig[ca]
+        for cb in cand_b:
+            if abs(cb - ca) >= 2 and orig[cb] != tok_a:
+                return ca, cb
+    return None
 
-    def _ok(idx: int) -> bool:
-        if idx in used or (idx - 1) in used or (idx + 1) in used:
-            return False
-        return avoid_pos is None or abs(idx - avoid_pos) >= 2
 
-    exact = next(
-        (
-            i
-            for i in pool
-            if _ok(i) and _pos_quartile(i, n) == q_ref and _freq_bucket(counts[orig[i]]) == f_ref
-        ),
-        None,
-    )
-    if exact is not None:
-        return exact
-    return next((i for i in pool if _ok(i)), None)
-
-
-def _apply_matched_sham_swaps(
+def _apply_exact_matched_sham_swaps(
     orig: Sequence[int],
-    swaps: Sequence[tuple[int, int]],
+    edit_bins_pairs: Sequence[tuple[tuple[int, int], tuple[int, int]]],
     safe_pool: Sequence[int],
     *,
     seed: int,
 ) -> tuple[list[int], int]:
+    """Apply strictly bin-matched, non-identical-token sham swaps without unmatched fallback."""
     sham = list(orig)
     counts = _token_counts(orig)
     ctx = (orig, counts, len(orig))
@@ -491,13 +516,11 @@ def _apply_matched_sham_swaps(
     random.Random(seed).shuffle(pool)  # noqa: S311
     used: set[int] = set()
     done = 0
-    for pos_a, pos_b in swaps:
-        ca = _pick_matched_index(pool, used, pos_a, ctx)
-        if ca is None:
+    for bin_a, bin_b in edit_bins_pairs:
+        pair = _pick_exact_matched_sham_pair(pool, used, bin_a, bin_b, ctx)
+        if pair is None:
             break
-        cb = _pick_matched_index(pool, used, pos_b, ctx, avoid_pos=ca)
-        if cb is None:
-            break
+        ca, cb = pair
         sham[ca], sham[cb] = sham[cb], sham[ca]
         used.add(ca)
         used.add(cb)
@@ -518,6 +541,63 @@ class EditControlPair:
     sham_matches: int
 
 
+def _find_matched_edit_and_sham(
+    s_pos: int,
+    pools: tuple[Sequence[int], Sequence[int]],
+    used: tuple[set[int], set[int]],
+    edited: Sequence[int],
+    ctx: tuple[Sequence[int], dict[int, int], int],
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Find a non-adjacent edit partner for `s_pos` together with an exact bin-matched sham pair."""
+    non_succ, sham_pool = pools
+    used_edit, used_sham = used
+    orig, counts, n = ctx
+    bin_s = (_pos_quartile(s_pos, n), _freq_bucket(counts[orig[s_pos]]))
+    for partner in non_succ:
+        if not _idx_ok_non_adjacent(partner, used_edit, avoid_pos=s_pos):
+            continue
+        if edited[partner] == edited[s_pos]:
+            continue
+        bin_p = (_pos_quartile(partner, n), _freq_bucket(counts[orig[partner]]))
+        sham_pair = _pick_exact_matched_sham_pair(sham_pool, used_sham, bin_s, bin_p, ctx)
+        if sham_pair is not None:
+            return (s_pos, partner), sham_pair
+    return None
+
+
+def _run_answer_blind_loop(
+    orig: list[int],
+    succ_pos: list[int],
+    non_succ: list[int],
+    *,
+    seed: int,
+    max_swaps: int,
+) -> tuple[list[int], list[int], int]:
+    counts = _token_counts(orig)
+    ctx = (orig, counts, len(orig))
+    sham_pool = list(non_succ)
+    random.Random(seed + 17).shuffle(sham_pool)  # noqa: S311
+    edited, sham = list(orig), list(orig)
+    used_edit: set[int] = set()
+    used_sham: set[int] = set()
+    num_swaps = 0
+    for s_pos in succ_pos:
+        if num_swaps >= max_swaps or not _idx_ok_non_adjacent(s_pos, used_edit):
+            continue
+        matched = _find_matched_edit_and_sham(
+            s_pos, (non_succ, sham_pool), (used_edit, used_sham), edited, ctx
+        )
+        if matched is None:
+            continue
+        (ep_a, ep_b), (sp_a, sp_b) = matched
+        edited[ep_a], edited[ep_b] = edited[ep_b], edited[ep_a]
+        sham[sp_a], sham[sp_b] = sham[sp_b], sham[sp_a]
+        used_edit.update((ep_a, ep_b))
+        used_sham.update((sp_a, sp_b))
+        num_swaps += 1
+    return edited, sham, num_swaps
+
+
 def answer_blind_successor_edit(
     d_prefix: Sequence[int],
     prev_tok: int,
@@ -525,7 +605,7 @@ def answer_blind_successor_edit(
     seed: int,
     max_swaps: int = 32,
 ) -> EditControlPair:
-    """Swap interior successors of `prev_tok` in `D` answer-blindly, with a matched sham."""
+    """Swap interior successors of `prev_tok` in `D` answer-blindly, with an exact matched sham."""
     orig = [int(x) for x in d_prefix]
     n = len(orig)
     if n < 6:
@@ -536,83 +616,74 @@ def answer_blind_successor_edit(
     rng.shuffle(succ_pos)
     rng.shuffle(non_succ)
 
-    edited = list(orig)
-    used: set[int] = set()
-    swaps: list[tuple[int, int]] = []
-    for s_pos in succ_pos:
-        if len(swaps) >= max_swaps:
-            break
-        if s_pos in used or (s_pos - 1) in used or (s_pos + 1) in used:
-            continue
-        partner = next(
-            (
-                j
-                for j in non_succ
-                if j not in used
-                and abs(j - s_pos) >= 2
-                and (j - 1) not in used
-                and (j + 1) not in used
-                and edited[j] != edited[s_pos]
-            ),
-            None,
+    edited, sham, num_swaps = _run_answer_blind_loop(
+        orig, succ_pos, non_succ, seed=seed, max_swaps=max_swaps
+    )
+    counts = _token_counts(orig)
+    ed_hist = _changed_bin_histogram(orig, edited, counts)
+    feasible = (
+        ed_hist == _changed_bin_histogram(orig, sham, counts)
+        and sum(ed_hist.values()) == 2 * num_swaps
+        and (len(succ_pos) == 0 or num_swaps > 0)
+    )
+    if not feasible:
+        return EditControlPair(
+            tuple(orig), tuple(orig), 0, feasible=False,
+            original_matches=len(succ_pos), edited_matches=len(succ_pos), sham_matches=len(succ_pos),
         )
-        if partner is None:
-            continue
-        edited[s_pos], edited[partner] = edited[partner], edited[s_pos]
-        used.update((s_pos, partner))
-        swaps.append((s_pos, partner))
-
-    sham, sham_done = _apply_matched_sham_swaps(orig, swaps, non_succ, seed=seed + 17)
     return EditControlPair(
         edited_d=tuple(edited),
         sham_d=tuple(sham),
-        num_swaps=min(len(swaps), sham_done),
-        feasible=len(swaps) == sham_done,
+        num_swaps=num_swaps,
+        feasible=True,
         original_matches=len(succ_pos),
         edited_matches=sum(1 for i in succ_pos if edited[i] == orig[i]),
         sham_matches=sum(1 for i in succ_pos if sham[i] == orig[i]),
     )
 
 
-def _find_zero_bigram_edit(
+def _find_one_zero_bigram_edit_disjoint(
     orig: Sequence[int],
     prev_tok: int,
     target_tok: int,
     *,
-    seed: int,
-    max_attempts: int,
+    rng: random.Random,
+    interior: list[int],
 ) -> tuple[list[int], list[tuple[int, int]]] | None:
+    """Attempt one deterministic disjoint-position swap sequence removing all `(prev_tok, target_tok)`."""
     n = len(orig)
-    rng = random.Random(seed)  # noqa: S311
-    interior = list(range(1, n - 1))
-    for _ in range(max_attempts):
-        work = list(orig)
-        swaps: list[tuple[int, int]] = []
-        while True:
-            match_pos = [
-                k + 1
-                for k in range(n - 2)
-                if work[k] == prev_tok and work[k + 1] == target_tok
-            ]
-            if not match_pos:
+    work = list(orig)
+    swaps: list[tuple[int, int]] = []
+    swapped_pos: set[int] = set()
+    while True:
+        match_pos = [
+            k + 1
+            for k in range(n - 2)
+            if work[k] == prev_tok and work[k + 1] == target_tok
+        ]
+        if not match_pos:
+            break
+        pos = match_pos[0]
+        if pos in swapped_pos:
+            return None
+        rng.shuffle(interior)
+        swapped = False
+        for j in interior:
+            if j == pos or j in swapped_pos or work[j] == target_tok or work[j] == work[pos]:
+                continue
+            work[pos], work[j] = work[j], work[pos]
+            if _count_internal_bigrams(work, prev_tok, target_tok) < len(match_pos):
+                swaps.append((pos, j))
+                swapped_pos.add(pos)
+                swapped_pos.add(j)
+                swapped = True
                 break
-            pos = match_pos[0]
-            rng.shuffle(interior)
-            swapped = False
-            for j in interior:
-                if j == pos or work[j] == target_tok:
-                    continue
-                work[pos], work[j] = work[j], work[pos]
-                if _count_internal_bigrams(work, prev_tok, target_tok) < len(match_pos):
-                    swaps.append((pos, j))
-                    swapped = True
-                    break
-                work[pos], work[j] = work[j], work[pos]
-            if not swapped:
-                break
-        if _count_internal_bigrams(work, prev_tok, target_tok) == 0:
-            return work, swaps
-    return None
+            work[pos], work[j] = work[j], work[pos]
+        if not swapped:
+            return None
+    if _count_internal_bigrams(work, prev_tok, target_tok) != 0:
+        return None
+    return work, swaps
 
 
 def target_conditioned_bigram_removal(
@@ -623,7 +694,7 @@ def target_conditioned_bigram_removal(
     seed: int,
     max_attempts: int = 256,
 ) -> EditControlPair:
-    """Eliminate every internal `(prev_tok, target_tok)` in `D` preserving exact multiset + sham."""
+    """Eliminate every internal `(prev_tok, target_tok)` in `D` with exact multiset and exact matched sham."""
     orig = [int(x) for x in d_prefix]
     n = len(orig)
     orig_m = _count_internal_bigrams(orig, prev_tok, target_tok)
@@ -632,25 +703,59 @@ def target_conditioned_bigram_removal(
     if n < 5:
         return EditControlPair(tuple(orig), tuple(orig), 0, feasible=False, original_matches=orig_m, edited_matches=orig_m, sham_matches=orig_m)
 
-    found = _find_zero_bigram_edit(orig, prev_tok, target_tok, seed=seed, max_attempts=max_attempts)
-    if found is None:
-        return EditControlPair(tuple(orig), tuple(orig), 0, feasible=False, original_matches=orig_m, edited_matches=orig_m, sham_matches=orig_m)
-    edited, swaps = found
+    counts = _token_counts(orig)
+    rng = random.Random(seed)  # noqa: S311
+    interior = list(range(1, n - 1))
     safe_pool = [
         i
         for i in range(1, n - 1)
         if orig[i] != prev_tok and orig[i] != target_tok and orig[i - 1] != prev_tok
     ]
-    sham, sham_done = _apply_matched_sham_swaps(orig, swaps, safe_pool, seed=seed + 31)
-    sham_m = _count_internal_bigrams(sham, prev_tok, target_tok)
+    for attempt in range(max_attempts):
+        found = _find_one_zero_bigram_edit_disjoint(
+            orig, prev_tok, target_tok, rng=rng, interior=interior
+        )
+        if found is None:
+            continue
+        edited, swaps = found
+        edit_bins_pairs = [
+            (
+                (_pos_quartile(a, n), _freq_bucket(counts[orig[a]])),
+                (_pos_quartile(b, n), _freq_bucket(counts[orig[b]])),
+            )
+            for a, b in swaps
+        ]
+        sham, sham_done = _apply_exact_matched_sham_swaps(
+            orig, edit_bins_pairs, safe_pool, seed=seed + 31 + attempt
+        )
+        if sham_done != len(swaps):
+            continue
+        if _count_internal_bigrams(sham, prev_tok, target_tok) != orig_m:
+            continue
+        n_chg_ed = sum(1 for a, b in zip(orig, edited, strict=True) if a != b)
+        n_chg_sh = sum(1 for a, b in zip(orig, sham, strict=True) if a != b)
+        if n_chg_ed != n_chg_sh or n_chg_ed != 2 * len(swaps):
+            continue
+        if _changed_bin_histogram(orig, edited, counts) != _changed_bin_histogram(orig, sham, counts):
+            continue
+        return EditControlPair(
+            edited_d=tuple(edited),
+            sham_d=tuple(sham),
+            num_swaps=len(swaps),
+            feasible=True,
+            original_matches=orig_m,
+            edited_matches=0,
+            sham_matches=orig_m,
+        )
+
     return EditControlPair(
-        edited_d=tuple(edited),
-        sham_d=tuple(sham),
-        num_swaps=len(swaps),
-        feasible=sham_done == len(swaps) and sham_m == orig_m,
+        edited_d=tuple(orig),
+        sham_d=tuple(orig),
+        num_swaps=0,
+        feasible=False,
         original_matches=orig_m,
-        edited_matches=0,
-        sham_matches=sham_m,
+        edited_matches=orig_m,
+        sham_matches=orig_m,
     )
 
 

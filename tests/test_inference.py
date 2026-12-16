@@ -745,3 +745,21 @@ def test_stage_b2_step2_exact_rolling_window_parity() -> None:
             )
             off_vals = cast("list[float]", off_by_one_nlls.tolist())
             assert max(abs(a - b) for a, b in zip(off_vals, serial_nlls, strict=True)) > 1e-3
+
+
+def test_static_session_small_batch_and_short_seq_strict_parity() -> None:
+    """Verify strict FP32 parity across singleton/incomplete batches (B=1,2,3) and short seq_len<4."""
+    seed_all(915)
+    cfg = _make_stage_b2_static_configs()["sep_qk_alt"][0]
+    model = AROLanguageModel(cfg).eval()
+    for dis_w in (False, True):
+        sess = StaticInferenceSession(model, disable_witness=dis_w)
+        for bsz in (1, 2, 3, 4):
+            for seq_len in (3, 8):
+                ids = torch.randint(0, cfg.vocab_size, (bsz, seq_len), dtype=torch.long)
+                ref_probs, ref_lps = _eager_probs_and_lps(model, ids, disable_witness=dis_w)
+                got_p = sess.forward_tail_probs(ids, n_tail=1)
+                got_lp = sess.forward_tail_log_probs(ids, n_tail=1)
+                assert float((got_p - ref_probs[:, -1:]).abs().max().item()) <= 1e-6
+                assert float((got_lp - ref_lps[:, -1:]).abs().max().item()) <= 1e-5
+                assert float((got_p.sum(dim=-1) - 1.0).abs().max().item()) <= 1e-5

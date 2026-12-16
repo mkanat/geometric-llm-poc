@@ -7,6 +7,7 @@ module(
 
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_lean", version = "0.7.3")
 bazel_dep(name = "rules_python", version = "2.5.1")
 bazel_dep(name = "rules_py", version = "2.0.0-alpha.11")
 bazel_dep(name = "rules_multitool", version = "1.11.1")
@@ -68,3 +69,42 @@ use_repo(pypi, "pypi")
 multitool = use_extension("@rules_multitool//multitool:extension.bzl", "multitool")
 multitool.hub(lockfile = "//tools:multitool.lock.json")
 use_repo(multitool, "multitool")
+
+# --- Space proofs ---
+
+# Pin the Lean 4.37 release checksums until rules_lean includes them.
+git_override(
+    module_name = "rules_lean",
+    commit = "3cb5850f783d864cd5d54c3ae19b66d34a7a9998",
+    patch_strip = 1,
+    patches = ["//tools/patches:rules_lean_4_37.patch"],
+    remote = "https://github.com/tomato-bazel/rules_lean.git",
+)
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "reason_space",
+    build_file_content = """
+filegroup(
+    name = "sources",
+    srcs = glob(["ReasonSpace/*.lean"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "710239a9f760b9d75bd6d6b58098e13a7701d48e84256de8b857167885923b38",
+    strip_prefix = "axioms-fe3369c8eae59421f7fad8657497e0e4499f9bd7/space/lean/ReasonSpace",
+    type = "tar.gz",
+    urls = ["https://codeload.github.com/mkanat/axioms/tar.gz/fe3369c8eae59421f7fad8657497e0e4499f9bd7"],
+)
+
+lake = use_extension("@rules_lean//lean:lake.bzl", "lake")
+lake.workspace(
+    name = "space_lean",
+    lake_manifest = "//space:lake-manifest.json",
+    lakefile = "//space:lakefile.toml",
+    lean_toolchain = "//space:lean-toolchain",
+)
+use_repo(lake, "space_lean")
+
+register_toolchains("@space_lean//:lean_toolchain_def")

@@ -407,6 +407,38 @@
         }
       }
     },
+    "@@rules_lean+//lean:lake.bzl%lake": {
+      "general": {
+        "bzlTransitiveDigest": "S09RiAoob5WBh3LeYsbePbTxLR//yHPgxSzHI1Ry+os=",
+        "usagesDigest": "C7QzYLRWVIgr8vchdsi/RHge1rPVpSDCYaNzPCvz2FM=",
+        "recordedInputs": [
+          "FILE:@@//space/lean-toolchain 32041a819f6cae66777e74d0192fe085aca70cf6933c88130ce8a5a15166341e"
+        ],
+        "generatedRepoSpecs": {
+          "lean_dist_4_37_0": {
+            "repoRuleId": "@@rules_lean+//lean:lake.bzl%lean_dist",
+            "attributes": {
+              "version": "v4.37.0"
+            }
+          },
+          "space_lean": {
+            "repoRuleId": "@@rules_lean+//lean:lake.bzl%lake_workspace",
+            "attributes": {
+              "lean_toolchain": "@@//space:lean-toolchain",
+              "lakefile": "@@//space:lakefile.toml",
+              "lake_manifest": "@@//space:lake-manifest.json",
+              "allow_source_build": false,
+              "cache_roots": [],
+              "olean_cache": "",
+              "olean_cache_packages": [],
+              "emit_imports_manifest": false,
+              "lean_dist_lake": "@@rules_lean++lake+lean_dist_4_37_0//:lean_toolchain/bin/lake",
+              "lean_dist_toolchain": "@@rules_lean++lake+lean_dist_4_37_0//:lean_toolchain"
+            }
+          }
+        }
+      }
+    },
     "@@rules_python+//python/uv:uv.bzl%uv": {
       "general": {
         "bzlTransitiveDigest": "TQ5cO+kiLTnfLGozK8X9jYOQc1KfhD6X7MxYkZ/yi/A=",

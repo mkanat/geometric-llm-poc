@@ -20,6 +20,7 @@ dev = [
     "pytest-cov",
     "pytest-xdist",
     "ruff",
+    "z3-solver>=5.5.0.0",
 ]
 
 [project.scripts]
@@ -100,7 +101,7 @@ extend-select = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["aro", "observer"]
+known-first-party = ["aro", "observer", "space"]
 required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.flake8-type-checking]
@@ -158,4 +159,4 @@ typeCheckingMode = "all"
 pythonVersion = "3.15"
 include = ["src", "tests"]
 exclude = [".venv", "data", "checkpoints", "results", "lean"]
-extraPaths = ["src"]
+extraPaths = ["src", "space/typings"]

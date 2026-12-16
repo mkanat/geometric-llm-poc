@@ -906,6 +906,17 @@ def _assert_tracker_block_valid(block: dict[str, object], ref_step3_norm: float)
     assert "L0.s_w12_val" in sffn_all
     assert "L0.s_norm" in sffn_all
     assert classify_scalar_ffn_submodule("layers.0.geom_ffn.scalar_branch.s_w12.weight") == "s_w12"
+    rg_attr = cast("dict[str, object]", block["residual_gain_attribution"])
+    rg_all = cast("dict[str, float]", rg_attr["all_sq_share"])
+    for key in (
+        "all.attn_res_alpha_vec",
+        "all.attn_res_alpha_s",
+        "all.ffn_res_alpha_vec",
+        "all.ffn_res_alpha_s",
+        "L0.ffn_res_alpha_s",
+    ):
+        assert key in rg_all
+    assert abs(rg_all["all.ffn_res_alpha_s"] - sffn_all["all.res_alpha_s"]) <= 1e-12
     _ = json.dumps(block, allow_nan=False)
 
 

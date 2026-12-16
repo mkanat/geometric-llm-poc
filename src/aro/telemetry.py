@@ -853,6 +853,19 @@ def classify_scalar_ffn_submodule(name: str) -> str | None:
     return "other"
 
 
+def classify_residual_gain_family(name: str) -> str | None:
+    """Map any residual-gain scalar parameter to its canonical family key."""
+    if name.endswith(".attn.res_alpha_vec"):
+        return "attn_res_alpha_vec"
+    if name.endswith(".attn.scalar_branch.res_alpha_s"):
+        return "attn_res_alpha_s"
+    if name.endswith(".geom_ffn.res_alpha_vec"):
+        return "ffn_res_alpha_vec"
+    if name.endswith(".geom_ffn.scalar_branch.res_alpha_s"):
+        return "ffn_res_alpha_s"
+    return None
+
+
 def _layer_index_from_name(name: str) -> int | None:
     marker = "layers."
     pos = name.find(marker)
@@ -932,6 +945,7 @@ class _FlushedGradBatch:
     group_sq: list[list[float]]
     lb_sq: list[list[float]]
     sffn_sq: list[list[float]]
+    res_gain_sq: list[list[float]]
     nonfinite: list[bool]
     losses: list[float]
 
@@ -1116,6 +1130,60 @@ def _count_phase_stats(
     return phase_steps, phase_clips
 
 
+def _summarize_named_sq_rows(
+    names: Sequence[str],
+    rows: Sequence[Sequence[float]],
+    total_sq_vals: Sequence[float],
+    clipped_mask: Sequence[bool],
+) -> dict[str, object] | None:
+    """Summarize per-slot squared-gradient shares across all steps and clipped steps."""
+    n = len(total_sq_vals)
+    n_sub = len(names)
+    if n_sub == 0 or n == 0:
+        return None
+    all_sum = [0.0] * n_sub
+    clip_sum = [0.0] * n_sub
+    clip_n = 0
+    for row, tot_sq, is_clip in zip(rows, total_sq_vals, clipped_mask, strict=True):
+        denom = max(tot_sq, 1e-30) if math.isfinite(tot_sq) else 1e-30
+        for si, ssq in enumerate(row):
+            share = (ssq / denom) if math.isfinite(ssq) else 0.0
+            all_sum[si] += share
+            if is_clip:
+                clip_sum[si] += share
+        if is_clip:
+            clip_n += 1
+    return {
+        "all_sq_share": {names[i]: all_sum[i] / float(n) for i in range(n_sub)},
+        "clipped_sq_share": (
+            {names[i]: clip_sum[i] / float(clip_n) for i in range(n_sub)}
+            if clip_n > 0
+            else None
+        ),
+    }
+
+
+def _build_res_gain_plan(
+    param_names: Sequence[str],
+    device: torch.device,
+) -> tuple[tuple[str, ...], Tensor]:
+    """Build indicator matrix for all four individual residual-gain parameter families."""
+    slots: dict[str, list[int]] = {}
+    for p_idx, p_name in enumerate(param_names):
+        fam = classify_residual_gain_family(p_name)
+        if fam is None:
+            continue
+        prefixes = ("all", "L0") if _layer_index_from_name(p_name) == 0 else ("all",)
+        for pref in prefixes:
+            slots.setdefault(f"{pref}.{fam}", []).append(p_idx)
+    names = tuple(sorted(slots.keys()))
+    mat = torch.zeros((max(1, len(names)), len(param_names)), dtype=torch.float64)
+    for r_idx, r_name in enumerate(names):
+        for col_idx in slots[r_name]:
+            mat[(r_idx, col_idx)] = 1.0
+    return names, mat.to(device=device)
+
+
 def _build_sffn_sub_plan(
     param_names: Sequence[str],
     params: Sequence[Tensor],
@@ -1234,6 +1302,9 @@ class DeviceGradAttributionTracker:
         self.scalar_ffn_sub_names: tuple[str, ...] = sffn_names
         self._w12_param_indices: tuple[int, ...] = w12_indices
         self._sffn_matrix: Tensor = sffn_mat
+        rg_names, rg_mat = _build_res_gain_plan(self._param_names, device)
+        self.residual_gain_names: tuple[str, ...] = rg_names
+        self._res_gain_matrix: Tensor = rg_mat
 
         self._buf_total_sq: Tensor = torch.zeros((self.flush_every,), device=device, dtype=torch.float64)
         self._buf_clip_norm: Tensor = torch.zeros((self.flush_every,), device=device, dtype=torch.float64)
@@ -1247,6 +1318,11 @@ class DeviceGradAttributionTracker:
         )
         self._buf_sffn_sq: Tensor = torch.zeros(
             (self.flush_every, max(1, len(self.scalar_ffn_sub_names))),
+            device=device,
+            dtype=torch.float64,
+        )
+        self._buf_res_gain_sq: Tensor = torch.zeros(
+            (self.flush_every, max(1, len(self.residual_gain_names))),
             device=device,
             dtype=torch.float64,
         )
@@ -1299,6 +1375,8 @@ class DeviceGradAttributionTracker:
                 self._sffn_matrix,
                 self._zero_scalar,
             )
+        if self.residual_gain_names:
+            self._buf_res_gain_sq[idx] = torch.mv(self._res_gain_matrix, sq_norms)
         self._buf_nonfinite[idx] = nonfinite
         self._buf_loss[idx] = loss_tensor.detach().to(torch.float64)
         self._buf_steps.append(int(step))
@@ -1313,23 +1391,23 @@ class DeviceGradAttributionTracker:
         """Store `clip_grad_norm_`'s returned device norm tensor into an already-recorded slot."""
         self._buf_clip_norm[slot_index] = clip_total_norm_tensor.detach().to(torch.float64)
 
+    @staticmethod
+    def _drain_2d(buf: Tensor, n: int, cols: int) -> list[list[float]]:
+        cpu_t = buf[:n].detach().cpu()
+        return [[float(cpu_t[(i, j)].item()) for j in range(cols)] for i in range(n)]
+
     def _drain_to_cpu(self, n: int) -> _FlushedGradBatch:
         t_tot = self._buf_total_sq[:n].detach().cpu()
         t_clip = self._buf_clip_norm[:n].detach().cpu()
-        t_grp = self._buf_group_sq[:n].detach().cpu()
-        t_lb = self._buf_lb_sq[:n].detach().cpu()
-        t_sffn = self._buf_sffn_sq[:n].detach().cpu()
         t_nf = self._buf_nonfinite[:n].detach().cpu()
         t_loss = self._buf_loss[:n].detach().cpu()
         total_sq = [float(t_tot[i].item()) for i in range(n)]
-        clip_norm = [float(t_clip[i].item()) for i in range(n)]
         norms = [
-            cn if math.isfinite(cn) else math.sqrt(max(0.0, tsq))
-            for cn, tsq in zip(clip_norm, total_sq, strict=True)
+            float(t_clip[i].item())
+            if math.isfinite(float(t_clip[i].item()))
+            else math.sqrt(max(0.0, total_sq[i]))
+            for i in range(n)
         ]
-        n_g = len(self.group_names)
-        n_lb = len(self.layer_branch_names)
-        n_sffn = len(self.scalar_ffn_sub_names)
         batch = _FlushedGradBatch(
             steps=list(self._buf_steps),
             lrs=list(self._buf_lrs),
@@ -1338,9 +1416,10 @@ class DeviceGradAttributionTracker:
             total_sq=total_sq,
             norms=norms,
             clipped_mask=[bool(math.isfinite(nv) and nv > self.max_norm) for nv in norms],
-            group_sq=[[float(t_grp[(i, j)].item()) for j in range(n_g)] for i in range(n)],
-            lb_sq=[[float(t_lb[(i, j)].item()) for j in range(n_lb)] for i in range(n)],
-            sffn_sq=[[float(t_sffn[(i, j)].item()) for j in range(n_sffn)] for i in range(n)],
+            group_sq=self._drain_2d(self._buf_group_sq, n, len(self.group_names)),
+            lb_sq=self._drain_2d(self._buf_lb_sq, n, len(self.layer_branch_names)),
+            sffn_sq=self._drain_2d(self._buf_sffn_sq, n, len(self.scalar_ffn_sub_names)),
+            res_gain_sq=self._drain_2d(self._buf_res_gain_sq, n, len(self.residual_gain_names)),
             nonfinite=[bool(t_nf[i].item()) for i in range(n)],
             losses=[float(t_loss[i].item()) for i in range(n)],
         )
@@ -1365,6 +1444,9 @@ class DeviceGradAttributionTracker:
         group_summary = _summarize_group_attribution(self.group_names, batch, max_norm_sq)
         lb_summary = _summarize_layer_branch_attribution(self.layer_branch_names, batch, max_norm_sq)
         sffn_summary = _summarize_scalar_ffn_submodules(self.scalar_ffn_sub_names, batch)
+        rg_summary = _summarize_named_sq_rows(
+            self.residual_gain_names, batch.res_gain_sq, batch.total_sq, batch.clipped_mask
+        )
         finite_losses = [v for v in batch.losses if math.isfinite(v)]
         out: dict[str, object] = {
             "steps": n,
@@ -1394,6 +1476,8 @@ class DeviceGradAttributionTracker:
             out["layer_branch_attribution"] = lb_summary
         if sffn_summary is not None:
             out["scalar_ffn_sub_attribution"] = sffn_summary
+        if rg_summary is not None:
+            out["residual_gain_attribution"] = rg_summary
         return out
 
 

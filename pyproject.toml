@@ -6,6 +6,7 @@ requires-python = ">=3.15.0rc3"
 dependencies = [
     "torch",
     "numpy",
+    "sympy>=1.14",
     "tokenizers",
     "tqdm",
     "httpx",

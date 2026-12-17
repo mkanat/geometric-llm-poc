@@ -12,7 +12,7 @@ from torch.nn import functional as fn
 from aro.cli import load_lm_checkpoint
 from aro.geometry import random_orthogonal
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.nn_utils import seed_all
+from aro.nn_utils import backward_loss, seed_all
 from aro.recursive_mediator import (
     RecursiveMediatorAROLM,
     RecursiveMediatorBranch,
@@ -475,3 +475,79 @@ def test_recursive_branch_compile_core_parity(monkeypatch: pytest.MonkeyPatch) -
         tr_e = m_e.trace_recursive_branch(ids)[0]
         tr_c = m_c.trace_recursive_branch(ids)[0]
         assert float((tr_e.pred_pts - tr_c.pred_pts).abs().max().item()) < 1e-6
+
+    # Adaptive halting compiles the 5th hot region and matches eager in training mode.
+    cfg_j5 = replace(cfg, recursive_hops=3, recursive_use_addr_pointers=True, recursive_adaptive_halt=True)
+    seed_all(71)
+    m_j5_e = AROLanguageModel(cfg_j5).train()
+    seed_all(71)
+    m_j5_c = AROLanguageModel(cfg_j5).train()
+    assert m_j5_c.recursive_branch is not None
+    compiled_count[0] = 0
+    m_j5_c.recursive_branch.compile_recursive_core()
+    assert compiled_count[0] == 5
+    with torch.no_grad():
+        assert float((m_j5_e.forward_pure_probs(ids) - m_j5_c.forward_pure_probs(ids)).abs().max().item()) < 1e-6
+
+
+def test_packed_recursive_grad_flow_and_disconnection() -> None:
+    """Verify packed 2D/3D gate gradient flow and exact `None` grads for disconnected ablations."""
+    ids = torch.tensor([[2, 5, 9, 1, 14, 7], [3, 8, 12, 4, 15, 6]], dtype=torch.long)
+    seed_all(73)
+    cfg_full = replace(
+        _pure_recursive_lm_cfg(24, dim=6, coexist_witness=True, selective=True),
+        recursive_hops=3,
+        recursive_use_addr_pointers=True,
+        recursive_adaptive_halt=True,
+        recursive_use_relation_match=True,
+    )
+    m_full = AROLanguageModel(cfg_full).double()
+    assert m_full.recursive_branch is not None
+    mu_f, sc_f = RecursiveMediatorAROLM.cloud_stats(m_full.token_emb)
+    tr_full = m_full.recursive_branch.forward_branch_with_trace(ids, m_full.token_emb, mu_f, sc_f)
+    assert tr_full.halt_weights is not None
+    _assert_simplex_invariants(
+        tr_full.round_states[-1].active_addr,
+        tr_full.round_states[-1].parent_addr,
+        tr_full.round_states[-1].parent_valid,
+    )
+    backward_loss((tr_full.pred_pts**2).mean() + (tr_full.match_conf**2).mean() + (tr_full.halt_weights**2).mean())
+    for name, param in m_full.recursive_branch.named_parameters():
+        if param.requires_grad:
+            assert param.grad is not None, f"Expected grad for {name}"
+            assert torch.isfinite(param.grad).all(), f"Nonfinite grad for {name}"
+
+    seed_all(79)
+    m_norel = AROLanguageModel(replace(cfg_full, recursive_use_relation_match=False)).double()
+    assert m_norel.recursive_branch is not None
+    mu_n, sc_n = RecursiveMediatorAROLM.cloud_stats(m_norel.token_emb)
+    tr_norel = m_norel.recursive_branch.forward_branch_with_trace(
+        ids, m_norel.token_emb, mu_n, sc_n, options=RecursiveRunOptions(recursive_access=False)
+    )
+    backward_loss((tr_norel.pred_pts**2).mean() + (tr_norel.match_conf**2).mean())
+    assert m_norel.recursive_branch.constructor.sel_r.w_z.grad is None
+    assert m_norel.recursive_branch.constructor.sel_p is not None
+    assert m_norel.recursive_branch.constructor.sel_p.w_z.grad is None
+
+
+def test_evidence_write_gate_decompose_matches_precomputed_trig() -> None:
+    """Verify `decompose_write_gate` and `write_gate_from_trig` agree to FP64 machine precision."""
+    seed_all(83)
+    cfg = replace(
+        _pure_recursive_lm_cfg(24, dim=6, coexist_witness=True, selective=True),
+        recursive_hops=2,
+        recursive_use_addr_pointers=True,
+    )
+    model = AROLanguageModel(cfg).double()
+    assert model.recursive_branch is not None
+    ev_gate = model.recursive_branch.witness.evidence_gate
+    assert ev_gate is not None
+    z_c = torch.randn((2, 6, cfg.recursive_channels, 6), dtype=torch.float64)
+    d_c = torch.randn((2, 6, cfg.recursive_channels, 6), dtype=torch.float64)
+    g_norm = torch.tensor(2.5, dtype=torch.float64)
+    d_star = torch.full((2, 6), 0.3, dtype=torch.float64)
+    u_disp = torch.full((2, 6), 0.1, dtype=torch.float64)
+    with torch.no_grad():
+        _, _, trig_pen, _, _, g_decomp = ev_gate.decompose_write_gate(z_c, d_c, g_norm, d_star, u_disp)
+        g_fast = ev_gate.write_gate_from_trig(trig_pen, d_star, u_disp)
+        assert float((g_decomp - g_fast).abs().max().item()) < 1e-13

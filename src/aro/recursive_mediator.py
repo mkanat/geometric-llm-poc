@@ -50,7 +50,6 @@ from aro.geometry import (
     cached_valid_past_mask,
     causal_or_global_centroid,
     inv_alg_positive,
-    pairwise_point_dist_sq,
     safe_div,
     safe_sqrt,
     work_float_dtype,
@@ -116,6 +115,56 @@ def exact_weighted_dispersion(alpha: Tensor, values: Tensor, y_out: Tensor) -> T
     """Compute cancellation-free weighted squared dispersion `sum_j alpha_ij ||V_j - Y_i||^2`."""
     apply_fn = cast("Callable[[Tensor, Tensor, Tensor], Tensor]", _ExactWeightedDispersionFn.apply)
     return apply_fn(alpha, values, y_out)
+
+
+class _SavedPairwiseDistCtx(Protocol):
+    """Typed view of `FunctionCtx.saved_tensors` for `_ExactPairwiseDistSqFn`."""
+
+    saved_tensors: tuple[Tensor, Tensor]
+
+
+class _ExactPairwiseDistSqFn(torch.autograd.Function):
+    """Cancellation-free chunked pairwise squared Frobenius distance `||q_i - k_j||^2`."""
+
+    @staticmethod
+    @override
+    def forward(ctx: FunctionCtx, q_flat: Tensor, k_flat: Tensor) -> Tensor:
+        """Compute non-negative distances `(B, H, L, L)` without saving `(B, H, L, L, D)`."""
+        seq_len = int(q_flat.shape[2])
+        parts: list[Tensor] = []
+        for i0 in range(0, seq_len, _DISPERSION_CHUNK_SIZE):
+            i1 = min(seq_len, i0 + _DISPERSION_CHUNK_SIZE)
+            diff = q_flat[:, :, i0:i1].unsqueeze(3) - k_flat.unsqueeze(2)
+            parts.append((diff * diff).sum(dim=-1))
+        ctx.save_for_backward(q_flat, k_flat)
+        return torch.cat(parts, dim=2)
+
+    @staticmethod
+    @override
+    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
+        """Propagate exact cancellation-free gradients to `(q_flat, k_flat)`."""
+        q_flat, k_flat = cast("_SavedPairwiseDistCtx", cast("object", ctx)).saved_tensors
+        grad_d2 = grad_outputs[0]
+        seq_len = int(q_flat.shape[2])
+        gq_parts: list[Tensor] = []
+        grad_k = torch.zeros_like(k_flat)
+        for i0 in range(0, seq_len, _DISPERSION_CHUNK_SIZE):
+            i1 = min(seq_len, i0 + _DISPERSION_CHUNK_SIZE)
+            diff = q_flat[:, :, i0:i1].unsqueeze(3) - k_flat.unsqueeze(2)
+            term = (2.0 * grad_d2[:, :, i0:i1]).unsqueeze(-1) * diff
+            gq_parts.append(term.sum(dim=3))
+            _ = grad_k.add_(-term.sum(dim=2))
+        return torch.cat(gq_parts, dim=2), grad_k
+
+
+def exact_pairwise_point_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
+    """Compute cancellation-free squared Frobenius distances `||keys_j - query_i||_F^2` for `(B, H, L, C, N)`."""
+    wd = work_float_dtype(query.dtype)
+    anchor = keys[:, :, :1, :, :]
+    q_flat = (query - anchor).to(wd).flatten(-2)
+    k_flat = (keys - anchor).to(wd).flatten(-2)
+    apply_fn = cast("Callable[[Tensor, Tensor], Tensor]", _ExactPairwiseDistSqFn.apply)
+    return apply_fn(q_flat, k_flat)
 
 
 @dataclass(frozen=True, slots=True)
@@ -747,7 +796,7 @@ class RecursiveMediatorLayer(nn.Module):
         q_s, k_s = self._project_struct_qk(state, source, rows)
         norm_sq = (frame.scale_z.to(wd) ** 2) * (float(self.cfg.match_channels) / float(self.cfg.num_channels))
         d2_s = torch.add(
-            safe_div(pairwise_point_dist_sq(q_s, k_s), norm_sq),
+            safe_div(exact_pairwise_point_dist_sq(q_s, k_s), norm_sq),
             alg_positive(self.rec_struct_raw.to(wd)).view(1, -1, 1, 1)
             * _length_free_causal_age(state.description.shape[1], alg_positive(self.tau_struct_raw.to(wd)), wd),
         )
@@ -1117,7 +1166,7 @@ class _LearnedQueryBoundary(nn.Module):
         seq_len = bq.shape[2]
         causal_lt = _valid_past_mask(seq_len, bq.device)
         d2_bnd = torch.add(
-            safe_div(pairwise_point_dist_sq(bq, bk), g_norm),
+            safe_div(exact_pairwise_point_dist_sq(bq, bk), g_norm),
             alg_positive(self.rec_bnd_raw.to(wd))
             * _length_free_causal_age(seq_len, alg_positive(self.tau_bnd_raw.to(wd)).view(1), wd),
         )
@@ -1332,7 +1381,7 @@ class ConstructedWitnessLayer(nn.Module):
         base_fwd, base_inv, bq, bk, trig_pen = self._packed_bank_projections(z_c, d_c, g_norm)
         if self.cfg.use_relation_match:
             rel_h = state.relation.unsqueeze(1)
-            d2_rel = alg_positive(self.lambda_rel_raw.to(wd)) * safe_div(pairwise_point_dist_sq(rel_h, rel_h), vx_sq)
+            d2_rel = alg_positive(self.lambda_rel_raw.to(wd)) * safe_div(exact_pairwise_point_dist_sq(rel_h, rel_h), vx_sq)
             base_fwd, base_inv = torch.add(base_fwd, d2_rel), torch.add(base_inv, d2_rel)
         if self.cfg.recency_tiebreak > 0.0:
             tie = (0.25 * self.cfg.recency_tiebreak) * _length_free_causal_age(
@@ -1364,8 +1413,8 @@ class ConstructedWitnessLayer(nn.Module):
         """Compute forward/inverse joint fixed-metric witness distances `(B, 1, L, L)`."""
         wd = bank.vx_sq.dtype
         q_h = q_cur.unsqueeze(1)
-        d2_fwd = safe_div(pairwise_point_dist_sq(q_h, state.partner.unsqueeze(1)), bank.vx_sq) + bank.base_fwd
-        d2_inv = safe_div(pairwise_point_dist_sq(q_h, state.referent.unsqueeze(1)), bank.vx_sq) + bank.base_inv
+        d2_fwd = safe_div(exact_pairwise_point_dist_sq(q_h, state.partner.unsqueeze(1)), bank.vx_sq) + bank.base_fwd
+        d2_inv = safe_div(exact_pairwise_point_dist_sq(q_h, state.referent.unsqueeze(1)), bank.vx_sq) + bank.base_inv
         if prev_alpha is not None:
             # Pure-Euclidean anti-reversal: penalize immediate opposite-direction reuse of same clause.
             d2_fwd = torch.add(d2_fwd, 2.0 * prev_alpha[1].to(wd))

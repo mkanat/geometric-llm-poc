@@ -13,6 +13,7 @@ from aro.cli import load_lm_checkpoint
 from aro.geometry import (
     alg_gap_weights,
     cached_valid_past_mask,
+    pairwise_point_dist_sq,
     random_orthogonal,
     safe_div,
 )
@@ -25,6 +26,7 @@ from aro.recursive_mediator import (
     RecursiveMediatorConfig,
     RecursiveRunOptions,
     SwapIntervention,
+    exact_pairwise_point_dist_sq,
     exact_weighted_dispersion,
 )
 
@@ -653,3 +655,35 @@ def test_displacement_transport_preserves_legacy_dispersion() -> None:
     tr = branch_disp.forward_branch_with_trace(ids, emb, mu_e, sc_e)
     assert torch.isfinite(tr.hop_traces[0].dispersion).all()
     assert float(tr.hop_traces[0].dispersion.min().item()) >= 0.0
+
+
+def test_exact_pairwise_point_dist_sq_gradcheck_purity_and_near_match_fp32() -> None:
+    """Verify recursive exact pairwise distance gradcheck, FP64 parity, purity, and near-match FP32 accuracy."""
+    seed_all(97)
+    q64 = torch.randn((2, 2, 20, 4, 4), dtype=torch.float64, requires_grad=True)
+    k64 = torch.randn((2, 2, 20, 4, 4), dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(exact_pairwise_point_dist_sq, (q64, k64))
+    with torch.no_grad():
+        assert float((exact_pairwise_point_dist_sq(q64, k64) - pairwise_point_dist_sq(q64, k64)).abs().max().item()) < 1e-13
+
+    # Adversarial near-exact entity match + large translation offset
+    k_adv64 = (torch.randn((2, 1, 24, 8, 64), dtype=torch.float64) * 2.0 + 1000.0).requires_grad_()
+    q_adv64 = (k_adv64.detach() + 1e-3 * torch.randn_like(k_adv64)).requires_grad_()
+    d_adv64 = exact_pairwise_point_dist_sq(q_adv64, k_adv64)
+    backward_loss(d_adv64.sum())
+
+    q_adv32 = q_adv64.detach().float().requires_grad_()
+    k_adv32 = k_adv64.detach().float().requires_grad_()
+    _, op_rep = audit_pure_forward_ops(
+        lambda: exact_pairwise_point_dist_sq(q_adv32.detach(), k_adv32.detach()), expected_dtype=torch.float32
+    )
+    assert op_rep.transcendental_ops == ()
+    assert op_rep.unexpected_dtypes == ()
+    d_adv32 = exact_pairwise_point_dist_sq(q_adv32, k_adv32)
+    backward_loss(d_adv32.sum())
+    assert float(d_adv32.diagonal(dim1=-2, dim2=-1).min().item()) > 0.0
+    assert float((d_adv32.diagonal(dim1=-2, dim2=-1).double() - d_adv64.diagonal(dim1=-2, dim2=-1)).abs().max().item()) < 1e-5
+    assert q_adv32.grad is not None
+    assert q_adv64.grad is not None
+    rel_q = float(((q_adv32.grad.double() - q_adv64.grad) ** 2).sum().item()) / float((q_adv64.grad**2).sum().item())
+    assert rel_q**0.5 < 1e-4

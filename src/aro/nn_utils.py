@@ -10,7 +10,11 @@ import torch
 from torch import nn
 from torch.nn import functional as fn
 
-from aro.kernels import StrictFusedAdamW, stage2b_kernels_enabled
+from aro.kernels import (
+    StrictFusedAdamW,
+    stage2b_kernels_enabled,
+    triton_kernels_available,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -162,7 +166,7 @@ def ensure_adamw_fused_flag(opt: torch.optim.Optimizer, *, expected_fused: bool)
     if not isinstance(opt, torch.optim.AdamW):
         return
     if isinstance(opt, StrictFusedAdamW):
-        opt.strict_fused_enabled = expected_fused and stage2b_kernels_enabled()
+        opt.strict_fused_enabled = expected_fused and triton_kernels_available()
         for group in opt.param_groups:
             group["fused"] = False
             for param in cast("list[Tensor]", group["params"]):

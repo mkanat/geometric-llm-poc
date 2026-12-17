@@ -349,6 +349,23 @@ py_test(
 )
 
 py_test(
+    name = "test_local_ctx_compat",
+    size = "small",
+    srcs = ["test_local_ctx_compat.py"],
+    deps = [
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:kernels",
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro/models:aro_lm",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_modal_campaign",
     size = "small",
     srcs = ["test_modal_campaign.py"],
@@ -643,6 +660,7 @@ pyright_test(
         ":test_inference_stage_b2",
         ":test_invariants",
         ":test_kernels",
+        ":test_local_ctx_compat",
         ":test_modal_campaign",
         ":test_modal_eval",
         ":test_modal_train",

@@ -45,6 +45,7 @@ from aro.geometry import (
 )
 from aro.kernels import (
     alg_swiglu_packed,
+    exact_pairwise_dist_sq,
     fused_alg_gap_weights_and_stats,
     get_aro_runtime_mode,
 )
@@ -54,6 +55,30 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.geometry import TimeRulerMode
+
+type LocalCtxCompatMode = Literal["none", "multiplicative", "additive"]
+
+_COMPAT_RAMP_CACHE: dict[tuple[int, float, str, torch.dtype], Tensor] = {}
+
+
+def cached_distant_compat_ramp(
+    seq_len: int,
+    ramp_scale: float,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tensor:
+    """Return cached algebraic distant ramp `r(i-j) = delta^2 / (delta^2 + ramp_scale^2)` `(1,1,L,L)`."""
+    key = (seq_len, float(ramp_scale), str(device), dtype)
+    cached = _COMPAT_RAMP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pos = torch.arange(seq_len, device=device, dtype=dtype)
+    delta = (pos.unsqueeze(1) - pos.unsqueeze(0)).clamp_min(0.0)
+    d2 = delta * delta
+    r_mat = (d2 / (d2 + float(ramp_scale) * float(ramp_scale))).view(1, 1, seq_len, seq_len)
+    if not torch.compiler.is_compiling():
+        _COMPAT_RAMP_CACHE[key] = r_mat
+    return r_mat
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +109,9 @@ class AROLayerConfig:
     scalar_ffn_activation: Literal["auto", "algebraic", "silu"] = "auto"
     midpoint_refinement: bool = False
     midpoint_eta: float = 0.5
+    local_ctx_compat_mode: LocalCtxCompatMode = "none"
+    local_ctx_compat_dim: int = 16
+    local_ctx_compat_ramp_scale: float = 32.0
 
     @property
     def resolved_head_channels(self) -> int:
@@ -385,6 +413,21 @@ class _ScalarAttentionBranch(nn.Module):
         )
         return channel_pairwise_dist_sq(sm), sv
 
+    def fuse_metric_sq_from_normed(
+        self,
+        d2_hat: Tensor,
+        s_normed: Tensor,
+        work_dtype: torch.dtype,
+    ) -> tuple[Tensor, Tensor]:
+        """Fuse full `n_heads` squared scalar metric using pre-normalized `s_normed`."""
+        d2_s, sv = self._project_metric_and_values(s_normed)
+        lam_s = (
+            alg_positive(self.log_lambda_s.to(work_dtype))
+            if self.use_algebraic
+            else torch.exp(self.log_lambda_s.clamp(-4.0, 2.0)).to(work_dtype)
+        ).view(1, self.n_heads, 1, 1)
+        return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_metric_head_dim), sv
+
     def fuse_metric_sq(
         self,
         d2_hat: Tensor,
@@ -392,13 +435,7 @@ class _ScalarAttentionBranch(nn.Module):
         work_dtype: torch.dtype,
     ) -> tuple[Tensor, Tensor]:
         """Fuse full `n_heads` squared scalar metric into `d2_hat` and return projected scalar values."""
-        d2_s, sv = self._project_metric_and_values(self.s_norm.forward(s))
-        lam_s = (
-            alg_positive(self.log_lambda_s.to(work_dtype))
-            if self.use_algebraic
-            else torch.exp(self.log_lambda_s.clamp(-4.0, 2.0)).to(work_dtype)
-        ).view(1, self.n_heads, 1, 1)
-        return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_metric_head_dim), sv
+        return self.fuse_metric_sq_from_normed(d2_hat, self.s_norm.forward(s), work_dtype)
 
     def update_from_stats(
         self,
@@ -434,6 +471,99 @@ class _ScalarAttentionBranch(nn.Module):
         )
 
 
+@final
+class _LocalContextCompatBranch(nn.Module):
+    """Factorized successor-aligned local-context compatibility modulation over `Sim(N)` invariants.
+
+    For each head `h`, compresses `z_{t,h} = P_h RMSNorm(s_t)` (`P_h in R^{d_c x D_s}`), forms
+    strictly causal 3-lag successor-aligned descriptors `q_i = Q_h [z_i, z_{i-1}, z_{i-2}]` and
+    `k_j = K_h [z_{j-1}, z_{j-2}, z_{j-3}]`, computes scale-normalized discrepancy
+    `d2_ctx(i, j) = ||q_i - k_j||^2 / d_c`, and scales by algebraic ramp `r(i-j) * alg_positive(u_h)`.
+    """
+
+    mode: LocalCtxCompatMode
+    n_heads: int
+    ctx_dim: int
+    ramp_scale: float
+    w_compress: TypedLinear
+    w_q_mix: nn.Parameter
+    w_k_mix: nn.Parameter
+    compat_lambda_raw: nn.Parameter
+    discrepancy_override: Tensor | None
+
+    def __init__(self, cfg: AROLayerConfig) -> None:
+        super().__init__()
+        if cfg.scalar_dim <= 0:
+            raise ValueError("local_ctx_compat requires scalar_dim > 0")
+        if cfg.local_ctx_compat_dim <= 0:
+            raise ValueError(
+                f"local_ctx_compat_dim must be positive, got {cfg.local_ctx_compat_dim}"
+            )
+        if cfg.local_ctx_compat_ramp_scale <= 0.0:
+            raise ValueError(
+                f"local_ctx_compat_ramp_scale must be positive, got {cfg.local_ctx_compat_ramp_scale}"
+            )
+        self.mode = cfg.local_ctx_compat_mode
+        self.n_heads = cfg.n_heads
+        self.ctx_dim = cfg.local_ctx_compat_dim
+        self.ramp_scale = float(cfg.local_ctx_compat_ramp_scale)
+        self.w_compress = TypedLinear(cfg.scalar_dim, cfg.n_heads * self.ctx_dim, bias=False)
+        _ = nn.init.normal_(self.w_compress.weight, std=1.0 / math.sqrt(cfg.scalar_dim))
+        mix_std = math.sqrt(0.001 / float(6 * self.ctx_dim))
+        self.w_q_mix = nn.Parameter(
+            torch.empty(cfg.n_heads, self.ctx_dim, 3 * self.ctx_dim)
+        )
+        self.w_k_mix = nn.Parameter(
+            torch.empty(cfg.n_heads, self.ctx_dim, 3 * self.ctx_dim)
+        )
+        _ = nn.init.normal_(self.w_q_mix, std=mix_std)
+        _ = nn.init.normal_(self.w_k_mix, std=mix_std)
+        self.compat_lambda_raw = nn.Parameter(torch.full((cfg.n_heads,), -1.5))
+        self.discrepancy_override = None
+
+    def compute_discrepancy_sq(self, s_normed: Tensor, work_dtype: torch.dtype) -> Tensor:
+        """Return scale-normalized successor-aligned discrepancy `d2_ctx: (B, H, L, L)`."""
+        batch, seq_len, _ = s_normed.shape
+        z = (
+            self.w_compress.forward(s_normed)
+            .view(batch, seq_len, self.n_heads, self.ctx_dim)
+            .permute(0, 2, 1, 3)
+        )
+        z_pad = fn.pad(z, (0, 0, 3, 0))
+        z_q_cat = torch.cat(
+            [
+                z_pad[:, :, 3 : seq_len + 3],
+                z_pad[:, :, 2 : seq_len + 2],
+                z_pad[:, :, 1 : seq_len + 1],
+            ],
+            dim=-1,
+        )
+        z_k_cat = torch.cat(
+            [
+                z_pad[:, :, 2 : seq_len + 2],
+                z_pad[:, :, 1 : seq_len + 1],
+                z_pad[:, :, 0:seq_len],
+            ],
+            dim=-1,
+        )
+        q_ctx = torch.matmul(z_q_cat, self.w_q_mix.to(z.dtype).transpose(-1, -2))
+        k_ctx = torch.matmul(z_k_cat, self.w_k_mix.to(z.dtype).transpose(-1, -2))
+        d2_raw = exact_pairwise_dist_sq(q_ctx.unsqueeze(-2), k_ctx.unsqueeze(-2))
+        return d2_raw.to(work_dtype) / float(self.ctx_dim)
+
+    def compute_penalty(self, s_normed: Tensor, work_dtype: torch.dtype) -> Tensor:
+        """Return nonnegative distant compatibility penalty `lam_h * r(i-j) * d2_ctx: (B, H, L, L)`."""
+        seq_len = int(s_normed.shape[1])
+        d2_ctx = (
+            self.discrepancy_override.to(device=s_normed.device, dtype=work_dtype)
+            if self.discrepancy_override is not None
+            else self.compute_discrepancy_sq(s_normed, work_dtype)
+        )
+        r_mat = cached_distant_compat_ramp(seq_len, self.ramp_scale, s_normed.device, work_dtype)
+        lam_h = alg_positive(self.compat_lambda_raw.to(work_dtype)).view(1, self.n_heads, 1, 1)
+        return lam_h * r_mat * d2_ctx
+
+
 def _valid_attention_mask(
     seq_len: int,
     *,
@@ -467,6 +597,7 @@ class MetricGapAttention(nn.Module):
     log_gamma_time: nn.Parameter | None
     time_ruler_tau_raw: nn.Parameter | None
     scalar_branch: _ScalarAttentionBranch | None
+    local_ctx_compat: _LocalContextCompatBranch | None
     res_alpha_vec: nn.Parameter
 
     def __init__(self, cfg: AROLayerConfig) -> None:
@@ -533,6 +664,15 @@ class MetricGapAttention(nn.Module):
             self.time_ruler_tau_raw = None
 
         self.scalar_branch = _ScalarAttentionBranch(cfg) if cfg.scalar_dim > 0 else None
+        self.local_ctx_compat = self._init_local_ctx_compat(cfg)
+
+    @staticmethod
+    def _init_local_ctx_compat(cfg: AROLayerConfig) -> _LocalContextCompatBranch | None:
+        if cfg.local_ctx_compat_mode == "none":
+            return None
+        if cfg.attn_kernel != "algebraic":
+            raise ValueError("local_ctx_compat_mode requires attn_kernel='algebraic'.")
+        return _LocalContextCompatBranch(cfg)
 
     def _head_reference_scale(
         self,
@@ -756,11 +896,17 @@ class MetricGapAttention(nn.Module):
         call: _AttnCallContext,
         *,
         has_scalar: bool,
+        compat_penalty: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, tuple[Tensor, Tensor] | None, _MidpointTelemetry | None]:
         if not isinstance(self.radial_kernel, AlgebraicGapKernel):
             d_hat = safe_sqrt(d2_hat)
             return d2_hat, d_hat, self._compute_exp_weights(self.radial_kernel, d_hat, call.attn_mask), None, None
-        want_stats = has_scalar and not call.need_d_hat
+        is_mult_compat = (
+            compat_penalty is not None
+            and self.local_ctx_compat is not None
+            and self.local_ctx_compat.mode == "multiplicative"
+        )
+        want_stats = has_scalar and not call.need_d_hat and not is_mult_compat
         if self.radial_kernel.beta_refine_raw is not None:
             alpha1, _ = self._compute_alg_weights_and_stats(
                 self.radial_kernel, d2_hat, self.radial_kernel.beta_raw, call.attn_mask, compute_stats=False
@@ -777,10 +923,31 @@ class MetricGapAttention(nn.Module):
                 self.radial_kernel, d2_hat, self.radial_kernel.beta_raw, call.attn_mask, compute_stats=want_stats
             )
             mid_tel = None
+        if is_mult_compat and compat_penalty is not None:
+            w_mod = alpha * torch.reciprocal(1.0 + compat_penalty)
+            alpha = safe_div(w_mod, w_mod.sum(dim=-1, keepdim=True))
+            stats = None
         d_hat = safe_sqrt(d2_hat) if (call.need_d_hat or (has_scalar and stats is None)) else d2_hat
         return d2_hat, d_hat, alpha, stats, mid_tel
 
-    def _attention_core(
+    def _fuse_scalar_and_compat(
+        self,
+        d2_hat: Tensor,
+        s: Tensor | None,
+        work_dtype: torch.dtype,
+    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
+        if self.scalar_branch is None or s is None:
+            return d2_hat, None, None
+        s_normed = self.scalar_branch.s_norm.forward(s)
+        d2_hat, sv = self.scalar_branch.fuse_metric_sq_from_normed(d2_hat, s_normed, work_dtype)
+        compat_penalty: Tensor | None = None
+        if self.local_ctx_compat is not None:
+            compat_penalty = self.local_ctx_compat.compute_penalty(s_normed, work_dtype)
+            if self.local_ctx_compat.mode == "additive":
+                d2_hat = torch.add(d2_hat, compat_penalty)
+        return d2_hat, sv, compat_penalty
+
+    def _attention_core(  # noqa: PLR0914
         self,
         x: Tensor,
         s: Tensor | None,
@@ -791,11 +958,15 @@ class MetricGapAttention(nn.Module):
         d2_sem, d2_hat, d_scale, u, r_pos, v_proj = self._compute_normalized_distances_sq(
             x_rel, call.ref_scale, call.frame_axes
         )
-        sv: Tensor | None = None
-        if self.scalar_branch is not None and s is not None:
-            d2_hat, sv = self.scalar_branch.fuse_metric_sq(d2_hat, s, work_float_dtype(x.dtype))
+        d2_hat, sv, compat_penalty = self._fuse_scalar_and_compat(
+            d2_hat, s, work_float_dtype(x.dtype)
+        )
         d2_hat, d_hat, alpha, stats, mid_tel = self._resolve_weights_and_stats(
-            d2_hat, _DistContext(u=u, r_pos=r_pos, d_scale=d_scale), call, has_scalar=sv is not None
+            d2_hat,
+            _DistContext(u=u, r_pos=r_pos, d_scale=d_scale),
+            call,
+            has_scalar=sv is not None,
+            compat_penalty=compat_penalty,
         )
         x_out, agg = self._aggregate_vectors(x, v_proj, alpha)
         s_out = (

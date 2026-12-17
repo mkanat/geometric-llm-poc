@@ -81,7 +81,15 @@ Canonical, compact record of every validated architectural/training gain, deferr
            8. Diagnostics support FP32 trajectory sensitivity. Zero systematic bias remains unproven. Require explicit reference/runtime separation, CUDA safety fixes and executed-path qualification.
            9. Use same-runtime Stage 2b Z15 for exploratory ablations, archived P3 for historical continuity. 12×32 qualifies for direct equal-time study.
            10. Stage 3 frozen M/L causal editing GO, including Stage 2b M replication. Preserve specialist gates. Reported Stage 2 spend $13.578691 reconciled, $0 outstanding.
+           11. **Stage 2b closeout CONDITIONAL (2026-12-17, `stage2b_closeout_stage3a_codex_review.md`).** Hardened opt-in GO for exploratory Stages 3B/4. Production default withheld. Reported closeout spend `$2.544071`.
+           12. Dedicated L40S M Z15 `102,220` tok/s steady / `93,110` amortized, `12×32` `115,607` / `104,100` (`+13.1%` steady).
+           13. Historical strict v2 recovered `4/6`, all four M decode checkpoints PASS. Both L endpoints retain FP64-reference and incremental FP32 failures.
+           14. Prospective synchronized Stage 2b eager + FP64 gradient contract approved. Three compiled FP64 comparisons PASS. Full matrix, fused-shadow dispatch, adversarial distance backward and independent quality equivalence (`s45/46`) remain open.
          - **Stage 3 (Codex Order 3):** Competing-successor causal study on frozen M/L checkpoints + local-context compatibility factor on distant backbone attention weights.
+           1. **Stage 3A causal DEV COMPLETE (2026-12-17).** `1,440` targets / `336` non-R4 docs, five strata, nine frozen checkpoints. Reported spend `$3.704874`.
+           2. Competing-with-recent `removal − sham` ON/OFF: M `−0.0538/−0.0428`, L `−0.0541/−0.0309`, Stage 2b M `−0.0570/−0.0524`. Residual ON harm vs `L128`: M `+0.1114`, L `+0.1614`.
+           3. Correct distant sites match `prev2`/`prev3` `4.3×`/`6.9×` more often (`40.4%`/`21.0%` vs `9.5%`/`3.1%`). Successor-focused mid-depth attention supports induction hypothesis. Background dilution mechanism remains provisional.
+           4. **Stage 3B GO:** Factorized successor-aligned local-context compatibility (`P_h ∈ R^{16×D_s}`, `Q_h, K_h ∈ R^{16×48}`, `r(Δ)=Δ²/(Δ²+32²)`, `λ_h=alg_positive(u_h)`, `u_h=-1.5`, `WD=0` on `u_h`): **Arm A multiplicative primary**, **Arm B additive secondary**, refreshed same-runtime `Z15` controls, `3` seeds × `60M` (`9` matched trunks). Preserve all specialist gates + distance-binned mean `d2_ctx` diagnostic.
          - **Stage 4 (Past-Win Re-Integration on Optimized Runtime):** Before new mechanism searches, verify and cleanly integrate (or definitively retire) all remaining pure-geometric past wins under the newly optimized runtime:
            - **4a. Midpoint attention refinement** (`midpoint_refinement=True`, speed-verified first, then 3-seed `60M` M screen).
            - **4b. `12×32 QR` geometry equal-time check** (only if Stage 2 post-fusion profiling shows a real speed edge over `8×64`).

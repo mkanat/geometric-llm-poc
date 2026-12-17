@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.geometry import TimeRulerMode
-    from aro.layers import AttentionDiagnostics
+    from aro.layers import AttentionDiagnostics, LocalCtxCompatMode
     from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
     from aro.witness import WitnessMemoryMode
 
@@ -121,6 +121,9 @@ class AROLMConfig:
     gram_hidden_dim: int = 128
     witness_memory_mode: WitnessMemoryMode = "unordered"
     witness_anchor_only_window: bool = False
+    local_ctx_compat_mode: LocalCtxCompatMode = "none"
+    local_ctx_compat_dim: int = 16
+    local_ctx_compat_ramp_scale: float = 32.0
 
     @property
     def resolved_frame_dim(self) -> int:
@@ -131,6 +134,17 @@ class AROLMConfig:
                 f"emergent_frame_dim ({k}) must satisfy 1 <= K <= spatial_dim ({self.spatial_dim})"
             )
         return k
+
+    @staticmethod
+    def _parse_local_ctx_compat_mode(raw_val: object) -> LocalCtxCompatMode:
+        val = str(raw_val)
+        if val == "multiplicative":
+            return "multiplicative"
+        if val == "additive":
+            return "additive"
+        if val == "none":
+            return "none"
+        raise ValueError(f"Unsupported local_ctx_compat_mode {val!r}")
 
     @staticmethod
     def _parse_witness_mode(raw_val: object) -> WitnessMemoryMode:
@@ -276,6 +290,11 @@ class AROLMConfig:
                 raw.get("witness_memory_mode", "unordered")
             ),
             witness_anchor_only_window=bool(raw.get("witness_anchor_only_window")),
+            local_ctx_compat_mode=cls._parse_local_ctx_compat_mode(
+                raw.get("local_ctx_compat_mode", "none")
+            ),
+            local_ctx_compat_dim=int(str(raw.get("local_ctx_compat_dim", 16))),
+            local_ctx_compat_ramp_scale=float(str(raw.get("local_ctx_compat_ramp_scale", 32.0))),
         )
 
 
@@ -484,6 +503,9 @@ class AROLanguageModel(nn.Module):
             scalar_ffn_activation=cfg.scalar_ffn_activation,
             midpoint_refinement=cfg.midpoint_refinement,
             midpoint_eta=cfg.midpoint_eta,
+            local_ctx_compat_mode=cfg.local_ctx_compat_mode,
+            local_ctx_compat_dim=cfg.local_ctx_compat_dim,
+            local_ctx_compat_ramp_scale=cfg.local_ctx_compat_ramp_scale,
         )
         self._typed_layers = [
             AROLayer(

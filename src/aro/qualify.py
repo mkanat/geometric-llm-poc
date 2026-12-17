@@ -788,6 +788,14 @@ def _run_same_grad_opt_check(pair: ParityExecutionPair) -> tuple[float, float, i
     _copy_grads_to_shadow(pair.ref_opt, cand_p)
     step_optimizer(ref_sh)
     step_optimizer(cand_sh)
+    if (
+        isinstance(cand_sh, StrictFusedAdamW)
+        and cand_sh.strict_fused_enabled
+        and any(p.is_cuda and p.dtype == torch.float32 and p.grad is not None for p in cand_p)
+        and not cand_sh.last_step_used_triton
+    ):
+        msg = "StrictFusedAdamW shadow optimizer unexpectedly fell back during same-gradient check"
+        raise RuntimeError(msg)
     max_pdiff = 0.0
     nonfinite = 0
     for pr, pc in zip(ref_p, cand_p, strict=True):

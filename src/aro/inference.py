@@ -66,6 +66,7 @@ if TYPE_CHECKING:
         GeometricEquivariantBlock,
         LocalCtxCompatMode,
         MetricGapAttention,
+        ScalarMetricMode,
     )
     from aro.nn_utils import TypedLinear, TypedRMSNorm
     from aro.witness import GeometricWitnessLayer
@@ -134,6 +135,8 @@ class _FlatAROModelProto(Protocol):
     @property
     def token_emb(self) -> nn.Parameter: ...
     @property
+    def output_emb(self) -> nn.Parameter | None: ...
+    @property
     def frame_contrasts(self) -> Tensor: ...
     @property
     def init_s(self) -> TypedLinear | None: ...
@@ -182,6 +185,8 @@ class _ScalarAttnStatic:
     s_head_dim: int
     s_metric_head_dim: int
     separate_qk: bool
+    qk_rmsnorm: bool
+    metric_mode: ScalarMetricMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,6 +362,10 @@ def _build_bipolar_static(
     return _BipolarStatic(r_pos=r_pos, r_sq=r_sq, r_signed=r_signed)
 
 
+def _rms_norm_work(x: Tensor, eps: float = 1e-6) -> Tensor:
+    return x * torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + eps)
+
+
 def _build_scalar_attn_static(
     attn: MetricGapAttention,
     work_dtype: torch.dtype,
@@ -391,6 +400,8 @@ def _build_scalar_attn_static(
         s_head_dim=sb.s_head_dim,
         s_metric_head_dim=sb.s_metric_head_dim,
         separate_qk=sb.separate_qk,
+        qk_rmsnorm=sb.qk_rmsnorm,
+        metric_mode=sb.metric_mode,
     )
 
 
@@ -885,6 +896,8 @@ class StaticInferenceSession:
     model_dtype: torch.dtype
     emb: Tensor
     frame: EmergentSpatialFrame
+    readout_centered_flat: Tensor
+    readout_sq_norms: Tensor
     roles: Tensor | None
     init_scalar_table: Tensor | None
     layer_static: tuple[_LayerStaticCache, ...]
@@ -923,6 +936,16 @@ class StaticInferenceSession:
             compute_axes=needs_axes,
             frame_method=model.cfg.emergent_frame_method,
         )
+        if model.output_emb is None:
+            self.readout_centered_flat = self.frame.vocab_centered_flat
+            self.readout_sq_norms = self.frame.vocab_sq_norms
+        else:
+            e_out_w = (
+                model.output_emb.detach().to(self.work_dtype)
+                - self.frame.vocab_centroid.to(self.work_dtype)
+            ).flatten(-2)
+            self.readout_centered_flat = e_out_w
+            self.readout_sq_norms = (e_out_w * e_out_w).sum(dim=-1)
         self.roles = (
             frame_role_axes(self.frame, model.cfg.num_channels)
             if model.cfg.use_bipolar_roles
@@ -1116,7 +1139,7 @@ class StaticInferenceSession:
         p_w = (
             pred_pts.to(self.work_dtype) - self.frame.vocab_centroid.to(self.work_dtype)
         ).flatten(-2)
-        vocab_t = self.frame.vocab_centered_flat.transpose(0, 1)
+        vocab_t = self.readout_centered_flat.transpose(0, 1)
         if p_w.shape[0] * p_w.shape[1] < 4:
             # Force matrix-shaped GEMM dispatch (M >= 4) so singleton/small-batch tails match eager BLAS.
             flat = p_w.reshape(-1, p_w.shape[-1])
@@ -1128,7 +1151,7 @@ class StaticInferenceSession:
         else:
             dot = torch.matmul(p_w, vocab_t)
         p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
-        e_sq = self.frame.vocab_sq_norms.view(1, 1, -1)
+        e_sq = self.readout_sq_norms.view(1, 1, -1)
         dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
         d2_hat = safe_div(dist_sq, self.frame.vocab_scale_sq)
         lam = self.model.cfg.readout_norm_bias_lambda
@@ -1289,17 +1312,24 @@ class StaticInferenceSession:
         m_total: int,
     ) -> Tensor:
         bsz, seq_len, n_heads, _ = shape_hd
+        sc = sc_st.static
         sq_raw = _scalar_metric_heads(proj[:, :, :m_total], shape_hd, self.work_dtype)
         sk_raw = _scalar_metric_heads(proj[:, :, m_total : 2 * m_total], shape_hd, self.work_dtype)
+        if sc.qk_rmsnorm:
+            sq_raw = _rms_norm_work(sq_raw)
+            sk_raw = _rms_norm_work(sk_raw)
+        sc_st.sv_cache[:, :, :seq_len] = proj[:, :, 2 * m_total :].view(
+            bsz, seq_len, n_heads, sc.s_head_dim
+        ).permute(0, 2, 1, 3)
+        if sc.metric_mode == "neg_two_dot":
+            sc_st.sm_cache[:, :, :seq_len] = sk_raw
+            return -2.0 * torch.matmul(sq_raw, sk_raw.transpose(-1, -2))
         _ = sc_st.sm_anchor.copy_(sk_raw[:, :, :1])
         sq_rel = sq_raw - sc_st.sm_anchor
         sk_rel = sk_raw - sc_st.sm_anchor
         sk_sq = (sk_rel * sk_rel).sum(dim=-1)
         sc_st.sm_cache[:, :, :seq_len] = sk_rel
         sc_st.sm_sq_cache[:, :, :seq_len] = sk_sq
-        sc_st.sv_cache[:, :, :seq_len] = proj[:, :, 2 * m_total :].view(
-            bsz, seq_len, n_heads, sc_st.static.s_head_dim
-        ).permute(0, 2, 1, 3)
         return scalar_qk_squared_distances(sq_rel, sk_rel, sk_sq)
 
     def _prefill_scalar_fuse(
@@ -1319,14 +1349,20 @@ class StaticInferenceSession:
                 sc_st, proj, shape_hd, m_total
             )
         sm_raw = _scalar_metric_heads(proj[:, :, :m_total], shape_hd, self.work_dtype)
+        if sc.qk_rmsnorm:
+            sm_raw = _rms_norm_work(sm_raw)
+        sc_st.sv_cache[:, :, :seq_len] = proj[:, :, m_total:].view(
+            bsz, seq_len, n_heads, sc.s_head_dim
+        ).permute(0, 2, 1, 3)
+        if sc.metric_mode == "neg_two_dot":
+            sc_st.sm_cache[:, :, :seq_len] = sm_raw
+            d2_s = -2.0 * torch.matmul(sm_raw, sm_raw.transpose(-1, -2))
+            return d2_hat + sc.lam_s_scale * d2_s
         _ = sc_st.sm_anchor.copy_(sm_raw[:, :, :1])
         sm_rel = sm_raw - sc_st.sm_anchor
         sm_sq = (sm_rel * sm_rel).sum(dim=-1)
         sc_st.sm_cache[:, :, :seq_len] = sm_rel
         sc_st.sm_sq_cache[:, :, :seq_len] = sm_sq
-        sc_st.sv_cache[:, :, :seq_len] = proj[:, :, m_total:].view(
-            bsz, seq_len, n_heads, sc.s_head_dim
-        ).permute(0, 2, 1, 3)
         d2_s = (
             sm_sq.unsqueeze(-1)
             + sm_sq.unsqueeze(-2)
@@ -1693,14 +1729,21 @@ class StaticInferenceSession:
                 .permute(0, 2, 1, 3)
                 .to(self.work_dtype)
             )
+            if sc.qk_rmsnorm:
+                sq_raw = _rms_norm_work(sq_raw)
+                sk_raw = _rms_norm_work(sk_raw)
             sv_f = proj[:, :, 2 * m_total :]
+            _ = sc_st.sv_cache.index_copy_(
+                2, step.cur_pos_idx, sv_f.view(bsz, 1, n_heads, sc.s_head_dim).permute(0, 2, 1, 3)
+            )
+            if sc.metric_mode == "neg_two_dot":
+                _ = sc_st.sm_cache.index_copy_(2, step.cur_pos_idx, sk_raw)
+                d2_s = -2.0 * torch.matmul(sq_raw, sc_st.sm_cache.transpose(-1, -2))
+                return d2_hat + sc.lam_s_scale * d2_s
             sq_rel = sq_raw - sc_st.sm_anchor
             sk_rel = sk_raw - sc_st.sm_anchor
             _ = sc_st.sm_cache.index_copy_(2, step.cur_pos_idx, sk_rel)
             _ = sc_st.sm_sq_cache.index_copy_(2, step.cur_pos_idx, (sk_rel * sk_rel).sum(dim=-1))
-            _ = sc_st.sv_cache.index_copy_(
-                2, step.cur_pos_idx, sv_f.view(bsz, 1, n_heads, sc.s_head_dim).permute(0, 2, 1, 3)
-            )
             d2_s = scalar_qk_squared_distances(sq_rel, sc_st.sm_cache, sc_st.sm_sq_cache)
             return d2_hat + sc.lam_s_scale * d2_s
         sm_raw = (
@@ -1709,13 +1752,19 @@ class StaticInferenceSession:
             .permute(0, 2, 1, 3)
             .to(self.work_dtype)
         )
+        if sc.qk_rmsnorm:
+            sm_raw = _rms_norm_work(sm_raw)
         sv_f = proj[:, :, m_total:]
-        sm_rel = sm_raw - sc_st.sm_anchor
-        _ = sc_st.sm_cache.index_copy_(2, step.cur_pos_idx, sm_rel)
-        _ = sc_st.sm_sq_cache.index_copy_(2, step.cur_pos_idx, (sm_rel * sm_rel).sum(dim=-1))
         _ = sc_st.sv_cache.index_copy_(
             2, step.cur_pos_idx, sv_f.view(bsz, 1, n_heads, sc.s_head_dim).permute(0, 2, 1, 3)
         )
+        if sc.metric_mode == "neg_two_dot":
+            _ = sc_st.sm_cache.index_copy_(2, step.cur_pos_idx, sm_raw)
+            d2_s = -2.0 * torch.matmul(sm_raw, sc_st.sm_cache.transpose(-1, -2))
+            return d2_hat + sc.lam_s_scale * d2_s
+        sm_rel = sm_raw - sc_st.sm_anchor
+        _ = sc_st.sm_cache.index_copy_(2, step.cur_pos_idx, sm_rel)
+        _ = sc_st.sm_sq_cache.index_copy_(2, step.cur_pos_idx, (sm_rel * sm_rel).sum(dim=-1))
         d2_s = _squared_dist_query_to_cache(sm_rel, sc_st.sm_cache, sc_st.sm_sq_cache).masked_fill(
             step.is_self, 0.0
         )

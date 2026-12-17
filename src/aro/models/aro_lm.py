@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.geometry import TimeRulerMode
-    from aro.layers import AttentionDiagnostics, LocalCtxCompatMode
+    from aro.layers import AttentionDiagnostics, LocalCtxCompatMode, ScalarMetricMode
     from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
     from aro.witness import WitnessMemoryMode
 
@@ -92,8 +92,11 @@ class AROLMConfig:
     readout_mode: Literal["softmax", "alg_gap", "alg_exp"] = "softmax"
     readout_log2_power: int = 5
     readout_norm_bias_lambda: float = 0.0
+    untie_output_emb: bool = False
     scalar_separate_qk: bool = False
     scalar_metric_head_dims: tuple[int, ...] | None = None
+    scalar_qk_rmsnorm: bool = False
+    scalar_metric_mode: ScalarMetricMode = "dist_sq"
     midpoint_refinement: bool = False
     midpoint_eta: float = 0.5
     use_witness: bool = False
@@ -208,6 +211,15 @@ class AROLMConfig:
         raise ValueError(f"Unsupported time_ruler_mode {val!r}")
 
     @staticmethod
+    def _parse_scalar_metric_mode(raw_val: object) -> ScalarMetricMode:
+        val = str(raw_val)
+        if val == "dist_sq":
+            return "dist_sq"
+        if val == "neg_two_dot":
+            return "neg_two_dot"
+        raise ValueError(f"Unsupported scalar_metric_mode {val!r}")
+
+    @staticmethod
     def _parse_optional_int_tuple(raw_val: object) -> tuple[int, ...] | None:
         if raw_val is None:
             return None
@@ -261,9 +273,14 @@ class AROLMConfig:
             readout_mode=cls._parse_readout_mode(raw.get("readout_mode", def_rm)),
             readout_log2_power=int(str(raw.get("readout_log2_power", 5))),
             readout_norm_bias_lambda=float(str(raw.get("readout_norm_bias_lambda", 0.0))),
+            untie_output_emb=bool(raw.get("untie_output_emb")),
             scalar_separate_qk=bool(raw.get("scalar_separate_qk")),
             scalar_metric_head_dims=cls._parse_optional_int_tuple(
                 raw.get("scalar_metric_head_dims")
+            ),
+            scalar_qk_rmsnorm=bool(raw.get("scalar_qk_rmsnorm")),
+            scalar_metric_mode=cls._parse_scalar_metric_mode(
+                raw.get("scalar_metric_mode", "dist_sq")
             ),
             midpoint_refinement=bool(raw.get("midpoint_refinement")),
             midpoint_eta=float(str(raw.get("midpoint_eta", 0.5))),
@@ -436,6 +453,7 @@ class AROLanguageModel(nn.Module):
 
     cfg: AROLMConfig
     token_emb: nn.Parameter
+    output_emb: nn.Parameter | None
     frame_contrasts: Tensor
     init_s: TypedLinear | None
     _typed_layers: list[AROLayer]
@@ -463,6 +481,9 @@ class AROLanguageModel(nn.Module):
         frame_dim = cfg.resolved_frame_dim
         self.token_emb = nn.Parameter(
             torch.randn(cfg.vocab_size, cfg.num_channels, cfg.spatial_dim) * 0.5
+        )
+        self.output_emb = (
+            nn.Parameter(self.token_emb.detach().clone()) if cfg.untie_output_emb else None
         )
         contrasts = zero_sum_contrast_matrix(frame_dim, cfg.vocab_size)
         self.register_buffer("frame_contrasts", contrasts, persistent=False)
@@ -508,6 +529,8 @@ class AROLanguageModel(nn.Module):
             attn_weight_norm=cfg.attn_weight_norm,
             attn_log2_power=cfg.attn_log2_power,
             scalar_separate_qk=cfg.scalar_separate_qk,
+            scalar_qk_rmsnorm=cfg.scalar_qk_rmsnorm,
+            scalar_metric_mode=cfg.scalar_metric_mode,
             gate_mode=cfg.gate_mode,
             scalar_ffn_activation=cfg.scalar_ffn_activation,
             midpoint_refinement=cfg.midpoint_refinement,
@@ -631,28 +654,37 @@ class AROLanguageModel(nn.Module):
         return self.init_s.forward(geometric_scalar_features(x))
 
     @staticmethod
-    def normalized_vocab_dist_sq(
+    def normalized_vocab_dist_sq(  # noqa: PLR0913
         pred_pts: Tensor,
         emb: Tensor,
         v_scale: Tensor,
         *,
         frame: EmergentSpatialFrame | None = None,
+        output_emb: Tensor | None = None,
         norm_bias_lambda: float = 0.0,
     ) -> Tensor:
         """Compute translation-canceling scale-normalized squared distances `(B, L, V)`.
 
+        When `output_emb` is provided (untied readout), final distances are computed against
+        `output_emb` centered around the input table's origin and normalized by the input table's
+        RMS scale so joint Sim(N) transformations of `(emb, output_emb)` remain strictly invariant.
         When `norm_bias_lambda != 0.0`, subtracts `norm_bias_lambda * ||(e_v - mu) / D||^2`
         before row-minimum gap formation while preserving exact Sim(N) invariance.
         """
         work_dtype = work_float_dtype(pred_pts.dtype)
         if frame is not None:
             origin = frame.vocab_centroid.to(work_dtype)
-            e_w = frame.vocab_centered_flat
-            e_sq = frame.vocab_sq_norms.view(1, 1, -1)
             denom = frame.vocab_scale_sq
+            if output_emb is None:
+                e_w = frame.vocab_centered_flat
+                e_sq = frame.vocab_sq_norms.view(1, 1, -1)
+            else:
+                e_w = (output_emb.to(work_dtype) - origin).flatten(-2)
+                e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
         else:
             origin = emb.mean(dim=0).to(work_dtype)
-            e_w = (emb.to(work_dtype) - origin).flatten(-2)
+            target_emb = emb if output_emb is None else output_emb
+            e_w = (target_emb.to(work_dtype) - origin).flatten(-2)
             e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
             denom = (v_scale * v_scale).to(work_dtype)
         p_w = (pred_pts.to(work_dtype) - origin).flatten(-2)
@@ -664,12 +696,35 @@ class AROLanguageModel(nn.Module):
             d2_hat = torch.sub(d2_hat, norm_bias_lambda * safe_div(e_sq, denom))
         return d2_hat
 
+    def _resolve_output_emb(self, output_emb_override: Tensor | None) -> Tensor | None:
+        return output_emb_override if output_emb_override is not None else self.output_emb
+
+    def _readout_vocab_stats(
+        self,
+        frame: EmergentSpatialFrame,
+        *,
+        output_emb_override: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        out_emb = self._resolve_output_emb(output_emb_override)
+        if out_emb is None:
+            return (
+                frame.vocab_centroid,
+                frame.vocab_centered_flat,
+                frame.vocab_sq_norms,
+                frame.vocab_scale_sq,
+            )
+        work_dtype = frame.vocab_scale_sq.dtype
+        e_out_w = (out_emb.to(work_dtype) - frame.vocab_centroid.to(work_dtype)).flatten(-2)
+        e_out_sq = (e_out_w * e_out_w).sum(dim=-1)
+        return (frame.vocab_centroid, e_out_w, e_out_sq, frame.vocab_scale_sq)
+
     def points_to_log_probs(self, pred_pts: Tensor, v_scale: Tensor) -> Tensor:
         """Convert predicted points `(B, L, C, N)` to normalized next-token log-probs `(B, L, V)`."""
         d2_hat = self.normalized_vocab_dist_sq(
             pred_pts,
             self.token_emb,
             v_scale,
+            output_emb=self.output_emb,
             norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
         )
         return to_lm_log_probs(
@@ -1035,6 +1090,7 @@ class AROLanguageModel(nn.Module):
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
+        output_emb_override: Tensor | None = None,
         recursive_options: RecursiveRunOptions | None = None,
     ) -> Tensor:
         """Canonical pure-geometry forward returning normalized probabilities (zero `log`/`exp`)."""
@@ -1046,6 +1102,7 @@ class AROLanguageModel(nn.Module):
             emb,
             frame.vocab_scale,
             frame=frame,
+            output_emb=self._resolve_output_emb(output_emb_override),
             norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
         )
         return self._metric_probs_from_d2(d2_hat)
@@ -1081,6 +1138,7 @@ class AROLanguageModel(nn.Module):
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
+        output_emb_override: Tensor | None = None,
         include_log_probs: bool = True,
         recursive_options: RecursiveRunOptions | None = None,
     ) -> LMWorkspaceOutput:
@@ -1110,6 +1168,7 @@ class AROLanguageModel(nn.Module):
             emb,
             frame.vocab_scale,
             frame=frame,
+            output_emb=self._resolve_output_emb(output_emb_override),
             norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
         )
         return LMWorkspaceOutput(
@@ -1131,16 +1190,7 @@ class AROLanguageModel(nn.Module):
             if (self._compiled_loss_fn is not None and self._use_compiled_regions())
             else self._vocab_loss_from_tensors
         )
-        return loss_fn(
-            pred_pts,
-            targets,
-            (
-                frame.vocab_centroid,
-                frame.vocab_centered_flat,
-                frame.vocab_sq_norms,
-                frame.vocab_scale_sq,
-            ),
-        )
+        return loss_fn(pred_pts, targets, self._readout_vocab_stats(frame))
 
     @override
     def forward(
@@ -1148,6 +1198,7 @@ class AROLanguageModel(nn.Module):
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
+        output_emb_override: Tensor | None = None,
         recursive_options: RecursiveRunOptions | None = None,
     ) -> Tensor:
         """Compute next-token logits or evaluation/NLL log-probs `(B, L, V)`."""
@@ -1159,16 +1210,17 @@ class AROLanguageModel(nn.Module):
             emb,
             frame.vocab_scale,
             frame=frame,
+            output_emb=self._resolve_output_emb(output_emb_override),
             norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
         )
         return self._metric_readout_from_d2(d2_hat)
 
     @torch.no_grad()
     def nearest_tokens(self, point: Tensor, top_k: int = 5) -> list[tuple[int, float]]:
-        """Return `(token_id, normalized_distance)` for the `top_k` closest vocabulary points."""
-        emb = self.token_emb
-        v_scale = vocab_rms_scale(emb)
-        diff = emb - point.unsqueeze(0)
+        """Return `(token_id, normalized_distance)` for the `top_k` closest readout vocab points."""
+        v_scale = vocab_rms_scale(self.token_emb)
+        readout_emb = self.token_emb if self.output_emb is None else self.output_emb
+        diff = readout_emb - point.unsqueeze(0)
         dists = safe_div(safe_sqrt((diff * diff).sum(dim=(-2, -1))), v_scale)
         k = min(top_k, self.cfg.vocab_size)
         vals, idxs = torch.topk(dists, k=k, largest=False)

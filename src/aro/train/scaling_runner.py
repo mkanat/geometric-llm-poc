@@ -486,8 +486,12 @@ def init_scaling_model(
         _ = model_aro.token_emb.copy_(
             torch.randn(model_aro.token_emb.shape, generator=emb_gen) * 0.5
         )
+        if model_aro.output_emb is not None:
+            _ = model_aro.output_emb.copy_(model_aro.token_emb)
     if spec.freeze_embeddings:
         model_aro.token_emb.requires_grad = False
+        if model_aro.output_emb is not None:
+            model_aro.output_emb.requires_grad = False
     return model_aro
 
 

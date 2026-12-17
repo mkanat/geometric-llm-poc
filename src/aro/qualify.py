@@ -391,8 +391,16 @@ def _max_override_diff(
     ids: Tensor,
     base: Tensor,
     emb_override: Tensor,
+    output_emb_override: Tensor | None = None,
 ) -> float:
-    return float((base - eval_fn(ids, emb_override=emb_override)).abs().max().item())
+    if output_emb_override is None:
+        return float((base - eval_fn(ids, emb_override=emb_override)).abs().max().item())
+    return float(
+        (base - eval_fn(ids, emb_override=emb_override, output_emb_override=output_emb_override))
+        .abs()
+        .max()
+        .item()
+    )
 
 
 @torch.no_grad()
@@ -407,6 +415,7 @@ def measure_sim_invariance_breakdown(
     _ = model.eval()
     try:
         emb = model.token_emb
+        out_emb = model.output_emb
         ids = sample_ids.to(emb.device)
         eval_fn = model.forward_pure_probs
         base = eval_fn(ids)
@@ -420,11 +429,25 @@ def measure_sim_invariance_breakdown(
         refl = _householder_reflection(dim, emb.dtype, gen).to(emb.device)
         shift = torch.randn((1, 1, dim), dtype=emb.dtype, generator=gen).to(emb.device) * 100.0
         errs = (
-            _max_override_diff(eval_fn, ids, base, emb @ rot.T),
-            _max_override_diff(eval_fn, ids, base, emb @ refl.T),
-            _max_override_diff(eval_fn, ids, base, emb + shift),
-            _max_override_diff(eval_fn, ids, base, emb * 50.0),
-            _max_override_diff(eval_fn, ids, base, (emb * 50.0) @ (rot @ refl).T + shift),
+            _max_override_diff(
+                eval_fn, ids, base, emb @ rot.T, None if out_emb is None else out_emb @ rot.T
+            ),
+            _max_override_diff(
+                eval_fn, ids, base, emb @ refl.T, None if out_emb is None else out_emb @ refl.T
+            ),
+            _max_override_diff(
+                eval_fn, ids, base, emb + shift, None if out_emb is None else out_emb + shift
+            ),
+            _max_override_diff(
+                eval_fn, ids, base, emb * 50.0, None if out_emb is None else out_emb * 50.0
+            ),
+            _max_override_diff(
+                eval_fn,
+                ids,
+                base,
+                (emb * 50.0) @ (rot @ refl).T + shift,
+                None if out_emb is None else (out_emb * 50.0) @ (rot @ refl).T + shift,
+            ),
         )
         all_finite = math.isfinite(ortho_err) and all(math.isfinite(v) for v in errs)
         return SimInvarianceBreakdown(
@@ -472,6 +495,7 @@ def _eval_matched_fp64_breakdown(
     eval64 = model64.forward_pure_probs
     base64 = eval64(ids)
     emb64 = model64.token_emb.detach()
+    out64 = None if model64.output_emb is None else model64.output_emb.detach()
     rot32, refl32, shift32 = transforms32
     rot64 = rot32.to(torch.float64)
     refl64 = refl32.to(torch.float64)
@@ -480,11 +504,25 @@ def _eval_matched_fp64_breakdown(
     eye = torch.eye(model64.cfg.spatial_dim, device=emb64.device, dtype=torch.float64)
     ortho64 = float((rot64 @ rot64.transpose(0, 1) - eye).abs().max().item())
     errs = (
-        _max_override_diff(eval64, ids, base64, emb64 @ rot64.T),
-        _max_override_diff(eval64, ids, base64, emb64 @ refl64.T),
-        _max_override_diff(eval64, ids, base64, emb64 + shift64),
-        _max_override_diff(eval64, ids, base64, emb64 * 50.0),
-        _max_override_diff(eval64, ids, base64, (emb64 * 50.0) @ joint64.T + shift64),
+        _max_override_diff(
+            eval64, ids, base64, emb64 @ rot64.T, None if out64 is None else out64 @ rot64.T
+        ),
+        _max_override_diff(
+            eval64, ids, base64, emb64 @ refl64.T, None if out64 is None else out64 @ refl64.T
+        ),
+        _max_override_diff(
+            eval64, ids, base64, emb64 + shift64, None if out64 is None else out64 + shift64
+        ),
+        _max_override_diff(
+            eval64, ids, base64, emb64 * 50.0, None if out64 is None else out64 * 50.0
+        ),
+        _max_override_diff(
+            eval64,
+            ids,
+            base64,
+            (emb64 * 50.0) @ joint64.T + shift64,
+            None if out64 is None else (out64 * 50.0) @ joint64.T + shift64,
+        ),
     )
     brk = SimInvarianceBreakdown(
         rotation_error=errs[0],
@@ -528,11 +566,15 @@ def _compute_matched_fp64_sim(
     _ = model64.eval()
     ids = sample_ids.to(dev)
     matched_brk, base64 = _eval_matched_fp64_breakdown(model64, ids, transforms32)
+    out32 = None if model.output_emb is None else model.output_emb.detach()
     rounded_trans_in_fp64 = _max_override_diff(
         model64.forward_pure_probs,
         ids,
         base64,
         (emb32.to(torch.float32) + transforms32[2]).to(torch.float64),
+        None
+        if out32 is None
+        else (out32.to(torch.float32) + transforms32[2]).to(torch.float64),
     )
     return MatchedFp64SimDiagnostic(
         seed=seed,

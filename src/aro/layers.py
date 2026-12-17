@@ -57,6 +57,15 @@ if TYPE_CHECKING:
     from aro.geometry import TimeRulerMode
 
 type LocalCtxCompatMode = Literal["none", "multiplicative", "additive"]
+type ScalarMetricMode = Literal["dist_sq", "neg_two_dot"]
+
+
+def _rms_norm_last(x: Tensor, eps: float = 1e-6) -> Tensor:
+    """Parameter-free per-head RMS normalization along the last dimension (`eps = 1e-6`)."""
+    work = x.to(work_float_dtype(x.dtype))
+    inv_rms = torch.rsqrt((work * work).mean(dim=-1, keepdim=True) + eps)
+    return (work * inv_rms).to(x.dtype)
+
 
 _COMPAT_RAMP_CACHE: dict[tuple[int, float, str, torch.dtype], Tensor] = {}
 
@@ -105,6 +114,8 @@ class AROLayerConfig:
     attn_log2_power: int = 4
     scalar_separate_qk: bool = False
     scalar_metric_head_dim: int | None = None
+    scalar_qk_rmsnorm: bool = False
+    scalar_metric_mode: ScalarMetricMode = "dist_sq"
     gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
     scalar_ffn_activation: Literal["auto", "algebraic", "silu"] = "auto"
     midpoint_refinement: bool = False
@@ -321,6 +332,8 @@ class _ScalarAttentionBranch(nn.Module):
     s_metric_head_dim: int
     use_algebraic: bool
     separate_qk: bool
+    qk_rmsnorm: bool
+    metric_mode: ScalarMetricMode
     s_norm: TypedRMSNorm
     w_s_metric: TypedLinear | None
     w_s_q: TypedLinear | None
@@ -343,6 +356,8 @@ class _ScalarAttentionBranch(nn.Module):
         self.s_metric_head_dim = s_metric_dim
         self.use_algebraic = cfg.attn_kernel == "algebraic"
         self.separate_qk = cfg.scalar_separate_qk
+        self.qk_rmsnorm = cfg.scalar_qk_rmsnorm
+        self.metric_mode = cfg.scalar_metric_mode
         self.s_norm = TypedRMSNorm(cfg.scalar_dim)
         if cfg.scalar_separate_qk:
             # Pure-geometric asymmetric scalar metric `||W_Q s_i - W_K s_j||^2` over emergent-frame
@@ -370,6 +385,19 @@ class _ScalarAttentionBranch(nn.Module):
         )
         self.res_alpha_s = nn.Parameter(torch.ones(()))
 
+    def _scalar_pair_metric(self, q_in: Tensor, k_in: Tensor | None = None) -> Tensor:
+        q_t = _rms_norm_last(q_in, eps=1e-6) if self.qk_rmsnorm else q_in
+        if k_in is None:
+            if self.metric_mode == "neg_two_dot":
+                m_w = q_t.squeeze(-2).to(work_float_dtype(q_t.dtype))
+                return -2.0 * torch.matmul(m_w, m_w.transpose(-1, -2))
+            return channel_pairwise_dist_sq(q_t)
+        k_t = _rms_norm_last(k_in, eps=1e-6) if self.qk_rmsnorm else k_in
+        if self.metric_mode == "neg_two_dot":
+            wd = work_float_dtype(q_t.dtype)
+            return -2.0 * torch.matmul(q_t.squeeze(-2).to(wd), k_t.squeeze(-2).to(wd).transpose(-1, -2))
+        return pairwise_point_dist_sq(q_t, k_t)
+
     def _project_metric_and_values(self, s_normed: Tensor) -> tuple[Tensor, Tensor]:
         """Project scalar stream into `(d2_s, sv)` via one packed GEMM."""
         batch, seq_len, _ = s_normed.shape
@@ -396,7 +424,7 @@ class _ScalarAttentionBranch(nn.Module):
                 .view(batch, seq_len, self.n_heads, self.s_head_dim)
                 .permute(0, 2, 1, 3)
             )
-            return pairwise_point_dist_sq(sq, sk), sv
+            return self._scalar_pair_metric(sq, sk), sv
         w_m = cast("TypedLinear", self.w_s_metric)
         w_mv = torch.cat([w_m.weight, self.w_s_v.weight], dim=0).to(s_normed.dtype)
         proj = fn.linear(s_normed, w_mv)
@@ -411,7 +439,7 @@ class _ScalarAttentionBranch(nn.Module):
             .view(batch, seq_len, self.n_heads, self.s_head_dim)
             .permute(0, 2, 1, 3)
         )
-        return channel_pairwise_dist_sq(sm), sv
+        return self._scalar_pair_metric(sm), sv
 
     def fuse_metric_sq_from_normed(
         self,

@@ -43,6 +43,11 @@ from aro.geometry import (
     time_ruler_matrix,
     work_float_dtype,
 )
+from aro.kernels import (
+    alg_swiglu_packed,
+    fused_alg_gap_weights_and_stats,
+    get_aro_runtime_mode,
+)
 from aro.nn_utils import TypedLinear, TypedRMSNorm
 
 if TYPE_CHECKING:
@@ -395,6 +400,26 @@ class _ScalarAttentionBranch(nn.Module):
         ).view(1, self.n_heads, 1, 1)
         return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_metric_head_dim), sv
 
+    def update_from_stats(
+        self,
+        s: Tensor,
+        sv: Tensor,
+        alpha: Tensor,
+        stats: tuple[Tensor, Tensor],
+    ) -> Tensor:
+        """Aggregate pre-projected scalar values and precomputed `(mean_d, mean_d2)` gap stats."""
+        mean_d_raw, mean_d2_raw = stats
+        batch, seq_len, _ = s.shape
+        s_agg = (
+            torch.matmul(alpha.to(sv.dtype), sv)
+            .permute(0, 2, 1, 3)
+            .reshape(batch, seq_len, self.n_heads * self.s_head_dim)
+        )
+        mean_d = mean_d_raw.permute(0, 2, 1).to(s.dtype)
+        mean_d2 = mean_d2_raw.permute(0, 2, 1).to(s.dtype)
+        s_cat = torch.cat([s_agg, mean_d, mean_d2], dim=-1)
+        return s + self.res_alpha_s.to(s.dtype) * self.w_s_out.forward(s_cat)
+
     def update(
         self,
         s: Tensor,
@@ -404,16 +429,9 @@ class _ScalarAttentionBranch(nn.Module):
     ) -> Tensor:
         """Aggregate pre-projected scalar values and dimensionless gap stats `(d_hat, d2_hat)`."""
         d_hat, d2_hat = d_pair
-        batch, seq_len, _ = s.shape
-        s_agg = (
-            torch.matmul(alpha.to(sv.dtype), sv)
-            .permute(0, 2, 1, 3)
-            .reshape(batch, seq_len, self.n_heads * self.s_head_dim)
+        return self.update_from_stats(
+            s, sv, alpha, ((alpha * d_hat).sum(dim=-1), (alpha * d2_hat).sum(dim=-1))
         )
-        mean_d = (alpha * d_hat).sum(dim=-1).permute(0, 2, 1).to(s.dtype)
-        mean_d2 = (alpha * d2_hat).sum(dim=-1).permute(0, 2, 1).to(s.dtype)
-        s_cat = torch.cat([s_agg, mean_d, mean_d2], dim=-1)
-        return s + self.res_alpha_s.to(s.dtype) * self.w_s_out.forward(s_cat)
 
 
 def _valid_attention_mask(
@@ -643,16 +661,46 @@ class MetricGapAttention(nn.Module):
             return fn.dropout(alpha, p=self.cfg.dropout, training=True)
         return alpha
 
+    def _compute_alg_weights_and_stats(
+        self,
+        kernel: AlgebraicGapKernel,
+        d2_hat: Tensor,
+        beta_raw: nn.Parameter,
+        attn_mask: Tensor | None,
+        *,
+        compute_stats: bool,
+    ) -> tuple[Tensor, tuple[Tensor, Tensor] | None]:
+        """Compute algebraic weights and optional `(mean_d, mean_d2)` using the fused SRAM kernel."""
+        use_fused = (
+            get_aro_runtime_mode() == "stage2b"
+            and kernel.attn_weight_norm == "algebraic"
+            and attn_mask is None
+            and (not self.training or self.cfg.dropout <= 0.0)
+        )
+        if use_fused:
+            beta = alg_positive(beta_raw.to(d2_hat.dtype)).view(1, self.n_heads, 1, 1)
+            alpha, _, mean_d, mean_d2 = fused_alg_gap_weights_and_stats(
+                d2_hat,
+                beta,
+                log2_power=kernel.log2_power,
+                mask_mode="causal" if self.cfg.causal else "none",
+                compute_stats=compute_stats,
+            )
+            stats = (mean_d, mean_d2) if (mean_d is not None and mean_d2 is not None) else None
+            return alpha, stats
+        return self._compute_alg_weights(kernel, d2_hat, beta_raw, attn_mask), None
+
     def _midpoint_refine(
         self,
         kernel: AlgebraicGapKernel,
         ctx: _DistContext,
         alpha_step1: Tensor,
-        beta_refine_raw: nn.Parameter,
-        attn_mask: Tensor | None,
-    ) -> tuple[Tensor, Tensor, _MidpointTelemetry]:
+        call: _AttnCallContext,
+        *,
+        compute_stats: bool = False,
+    ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor] | None, _MidpointTelemetry | None]:
         """Construct intermediate point M_1 (sec. 19) and re-measure Euclidean gaps to U_j."""
-        work_dtype = ctx.d_scale.dtype
+        beta_refine_raw = cast("nn.Parameter", kernel.beta_refine_raw)
         if ctx.r_pos is not None:
             u_heads = ctx.u.repeat_interleave(2, dim=1)
             r_signed = torch.stack([ctx.r_pos, -ctx.r_pos], dim=2).reshape(
@@ -668,19 +716,23 @@ class MetricGapAttention(nn.Module):
         eta = self.cfg.midpoint_eta
         m1 = (1.0 - eta) * q_poles + eta * u_bary
 
-        d2_sem_2 = pairwise_point_dist_sq(m1, u_heads)
-        d2_total_2 = self._apply_time_ruler(d2_sem_2, ctx.d_scale, work_dtype)
-        d2_hat_2 = safe_div(d2_total_2, ctx.d_scale * ctx.d_scale)
-        alpha_step2 = self._compute_alg_weights(kernel, d2_hat_2, beta_refine_raw, attn_mask)
-
-        shift_sq = ((m1 - q_poles).to(work_dtype) ** 2).sum(dim=(-2, -1))
-        shift_norm = safe_div(safe_sqrt(shift_sq), ctx.d_scale.squeeze(-1)).detach()
-        telemetry = _MidpointTelemetry(
-            midpoint_shift=shift_norm,
-            step1_max_weight=alpha_step1.detach().amax(dim=-1),
-            step2_max_weight=alpha_step2.detach().amax(dim=-1),
+        d2_total_2 = self._apply_time_ruler(
+            pairwise_point_dist_sq(m1, u_heads), ctx.d_scale, ctx.d_scale.dtype
         )
-        return d2_hat_2, alpha_step2, telemetry
+        d2_hat_2 = safe_div(d2_total_2, ctx.d_scale * ctx.d_scale)
+        alpha_step2, stats = self._compute_alg_weights_and_stats(
+            kernel, d2_hat_2, beta_refine_raw, call.attn_mask, compute_stats=compute_stats
+        )
+
+        telemetry: _MidpointTelemetry | None = None
+        if call.need_d_hat:
+            shift_sq = ((m1 - q_poles).to(ctx.d_scale.dtype) ** 2).sum(dim=(-2, -1))
+            telemetry = _MidpointTelemetry(
+                midpoint_shift=safe_div(safe_sqrt(shift_sq), ctx.d_scale.squeeze(-1)).detach(),
+                step1_max_weight=alpha_step1.detach().amax(dim=-1),
+                step2_max_weight=alpha_step2.detach().amax(dim=-1),
+            )
+        return d2_hat_2, alpha_step2, stats, telemetry
 
     def _aggregate_vectors(
         self, x: Tensor, v_raw: Tensor, alpha: Tensor
@@ -697,6 +749,37 @@ class MetricGapAttention(nn.Module):
         dx = _apply_channel_matrix(self.w_out, agg)
         return x + self.res_alpha_vec.to(x.dtype) * dx, agg
 
+    def _resolve_weights_and_stats(
+        self,
+        d2_hat: Tensor,
+        dist_ctx: _DistContext,
+        call: _AttnCallContext,
+        *,
+        has_scalar: bool,
+    ) -> tuple[Tensor, Tensor, Tensor, tuple[Tensor, Tensor] | None, _MidpointTelemetry | None]:
+        if not isinstance(self.radial_kernel, AlgebraicGapKernel):
+            d_hat = safe_sqrt(d2_hat)
+            return d2_hat, d_hat, self._compute_exp_weights(self.radial_kernel, d_hat, call.attn_mask), None, None
+        want_stats = has_scalar and not call.need_d_hat
+        if self.radial_kernel.beta_refine_raw is not None:
+            alpha1, _ = self._compute_alg_weights_and_stats(
+                self.radial_kernel, d2_hat, self.radial_kernel.beta_raw, call.attn_mask, compute_stats=False
+            )
+            d2_hat, alpha, stats, mid_tel = self._midpoint_refine(
+                self.radial_kernel,
+                dist_ctx,
+                alpha1,
+                call,
+                compute_stats=want_stats,
+            )
+        else:
+            alpha, stats = self._compute_alg_weights_and_stats(
+                self.radial_kernel, d2_hat, self.radial_kernel.beta_raw, call.attn_mask, compute_stats=want_stats
+            )
+            mid_tel = None
+        d_hat = safe_sqrt(d2_hat) if (call.need_d_hat or (has_scalar and stats is None)) else d2_hat
+        return d2_hat, d_hat, alpha, stats, mid_tel
+
     def _attention_core(
         self,
         x: Tensor,
@@ -704,38 +787,23 @@ class MetricGapAttention(nn.Module):
         call: _AttnCallContext,
     ) -> tuple[Tensor, Tensor | None, _AttnCoreStats]:
         """Run unified metric attention returning `(x_out, s_out, raw_stats)`."""
-        work_dtype = work_float_dtype(x.dtype)
-        # Subtract strictly causal position-0 anchor once and reuse across metric & value projections.
         x_rel = x - x[:, :1, :, :]
         d2_sem, d2_hat, d_scale, u, r_pos, v_proj = self._compute_normalized_distances_sq(
             x_rel, call.ref_scale, call.frame_axes
         )
-
         sv: Tensor | None = None
         if self.scalar_branch is not None and s is not None:
-            d2_hat, sv = self.scalar_branch.fuse_metric_sq(d2_hat, s, work_dtype)
-
-        mid_tel: _MidpointTelemetry | None = None
-        if isinstance(self.radial_kernel, AlgebraicGapKernel):
-            alpha = self._compute_alg_weights(
-                self.radial_kernel, d2_hat, self.radial_kernel.beta_raw, call.attn_mask
-            )
-            if self.radial_kernel.beta_refine_raw is not None:
-                d2_hat, alpha, mid_tel = self._midpoint_refine(
-                    self.radial_kernel,
-                    _DistContext(u=u, r_pos=r_pos, d_scale=d_scale),
-                    alpha,
-                    self.radial_kernel.beta_refine_raw,
-                    call.attn_mask,
-                )
-            d_hat = safe_sqrt(d2_hat) if (call.need_d_hat or sv is not None) else d2_hat
-        else:
-            d_hat = safe_sqrt(d2_hat)
-            alpha = self._compute_exp_weights(self.radial_kernel, d_hat, call.attn_mask)
-
+            d2_hat, sv = self.scalar_branch.fuse_metric_sq(d2_hat, s, work_float_dtype(x.dtype))
+        d2_hat, d_hat, alpha, stats, mid_tel = self._resolve_weights_and_stats(
+            d2_hat, _DistContext(u=u, r_pos=r_pos, d_scale=d_scale), call, has_scalar=sv is not None
+        )
         x_out, agg = self._aggregate_vectors(x, v_proj, alpha)
         s_out = (
-            self.scalar_branch.update(s, sv, alpha, (d_hat, d2_hat))
+            (
+                self.scalar_branch.update_from_stats(s, sv, alpha, stats)
+                if stats is not None
+                else self.scalar_branch.update(s, sv, alpha, (d_hat, d2_hat))
+            )
             if (self.scalar_branch is not None and s is not None and sv is not None)
             else s
         )
@@ -870,11 +938,17 @@ class _ScalarFFNBranch(nn.Module):
         dg1, dg2 = self.s_to_gates.forward(s_normed).to(work_dtype).chunk(2, dim=-1)
         return s_normed, dg1.unsqueeze(-1), dg2.unsqueeze(-1)
 
-    def _gated_activation(self, a: Tensor, b: Tensor) -> Tensor:
-        """Compute gated scalar FFN activation (`fn.silu(a) * b` or `(a * alg_sigmoid(a)) * b`)."""
+    @staticmethod
+    def _gated_activation(a: Tensor, b: Tensor) -> Tensor:
+        """Compute explicit two-tensor gated activation (`fn.silu(a) * b`)."""
+        return fn.silu(a) * b
+
+    def _gated_packed(self, ab: Tensor) -> Tensor:
+        """Compute gated scalar FFN activation (`fn.silu(a) * b` or packed algebraic SwiGLU)."""
         if self.use_silu_activation:
-            return fn.silu(a) * b
-        return (a * alg_sigmoid(a)) * b
+            a, b = ab.chunk(2, dim=-1)
+            return self._gated_activation(a, b)
+        return alg_swiglu_packed(ab)
 
     def update(self, s: Tensor, s_normed: Tensor, cos_theta: Tensor, nu: Tensor) -> Tensor:
         """Update Sim(N)-invariant scalar stream from cosine angles and relative norms."""
@@ -886,8 +960,7 @@ class _ScalarFFNBranch(nn.Module):
         )
         geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
         s_in = s_normed + self.inv_proj.forward(geom_inv)
-        a, b = self.s_w12.forward(s_in).chunk(2, dim=-1)
-        gated = self._gated_activation(a, b)
+        gated = self._gated_packed(self.s_w12.forward(s_in))
         s_ff = self.s_w3.forward(gated)
         if self.training and self.dropout_p > 0.0:
             s_ff = fn.dropout(s_ff, p=self.dropout_p, training=True)

@@ -41,10 +41,15 @@ from aro.geometry import (
     cached_shifted_index,
     cached_valid_past_mask,
     inv_alg_positive,
-    pairwise_point_dist_sq,
     safe_div,
     safe_sqrt,
     work_float_dtype,
+)
+from aro.kernels import (
+    fused_affine_overwrite_weights,
+    fused_alg_gap_weights_and_stats,
+    get_aro_runtime_mode,
+    witness_pairwise_dist_sq,
 )
 from aro.layers import apply_channel_matrix
 
@@ -363,8 +368,8 @@ class GeometricWitnessLayer(nn.Module):
             source_bank=source_bank,
             a_ent=_project_heads(self.w_ent, a_pts),
             b_ent=_project_heads(self.w_ent, b_pts),
-            d2_rel_fwd=pairwise_point_dist_sq(r_proj_fwd, c_rel),
-            d2_rel_inv=pairwise_point_dist_sq(r_proj_inv, c_rel),
+            d2_rel_fwd=witness_pairwise_dist_sq(r_proj_fwd, c_rel),
+            d2_rel_inv=witness_pairwise_dist_sq(r_proj_inv, c_rel),
             r_wit=(b_pts - a_pts).flatten(-2),
             norm_sq=norm_sq,
             recency_tie=recency_tie,
@@ -401,8 +406,8 @@ class GeometricWitnessLayer(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Compute scale-normalized forward & inverse squared match distances `(B, H, L, L)`."""
         q_ent = _project_heads(self.w_ent, q_pts)
-        d2_fwd = safe_div(pairwise_point_dist_sq(q_ent, cache.a_ent) + cache.d2_rel_fwd, cache.norm_sq)
-        d2_inv = safe_div(pairwise_point_dist_sq(q_ent, cache.b_ent) + cache.d2_rel_inv, cache.norm_sq)
+        d2_fwd = safe_div(witness_pairwise_dist_sq(q_ent, cache.a_ent) + cache.d2_rel_fwd, cache.norm_sq)
+        d2_inv = safe_div(witness_pairwise_dist_sq(q_ent, cache.b_ent) + cache.d2_rel_inv, cache.norm_sq)
         if cache.recency_tie is not None:
             d2_fwd = torch.add(d2_fwd, cache.recency_tie)
             d2_inv = torch.add(d2_inv, cache.recency_tie)
@@ -440,19 +445,7 @@ class GeometricWitnessLayer(nn.Module):
         valid_past: Tensor,
     ) -> Tensor:
         """Exact closed-form weights `m_{ij} prod_{k=j+1}^{i-1} (1 - m_{ik})` of affine overwrite."""
-        pos0_col = cached_pos0_mask(d2.shape[-1], d2.device).unsqueeze(-1)
-        strict_past = valid_past & (~pos0_col)
-        m_val = (
-            alg_sigmoid(beta_m * (tau_write - d2))
-            .masked_fill(~strict_past, 0.0)
-            .clamp_max(1.0 - 1e-5)
-        )
-        one_minus = 1.0 - m_val
-        suffix_incl = torch.cumprod(one_minus.flip(-1), dim=-1).flip(-1)
-        strict_suffix = torch.cat(
-            [suffix_incl[..., 1:], torch.ones_like(suffix_incl[..., :1])], dim=-1
-        )
-        return m_val * strict_suffix
+        return fused_affine_overwrite_weights(d2, beta_m, tau_write, valid_past)
 
     def _compute_transport_endpoints(
         self,
@@ -491,6 +484,26 @@ class GeometricWitnessLayer(nn.Module):
             q_pts - torch.matmul(alpha_inv.to(cache.r_wit.dtype), cache.r_wit).view_as(q_pts),
         )
 
+    def _witness_gap_weights(
+        self, d2: Tensor, beta_m: Tensor, valid_past: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        if get_aro_runtime_mode() == "stage2b":
+            res = fused_alg_gap_weights_and_stats(
+                d2,
+                beta_m,
+                log2_power=self.cfg.attn_log2_power,
+                mask_mode="strict_past",
+                compute_stats=False,
+            )
+            return res[0], res[1]
+        return alg_gap_weights_and_min(
+            d2,
+            beta_m,
+            log2_power=self.cfg.attn_log2_power,
+            mask=valid_past,
+            assume_nonempty_rows=True,
+        )
+
     def _witness_core(
         self,
         x: Tensor,
@@ -515,32 +528,15 @@ class GeometricWitnessLayer(nn.Module):
         beta_m = alg_positive(self.beta_match_raw.to(work_float_dtype(x.dtype))).view(
             1, self.cfg.n_heads, 1, 1
         )
-        alpha_fwd, min_fwd_raw = alg_gap_weights_and_min(
-            d2_fwd,
-            beta_m,
-            log2_power=self.cfg.attn_log2_power,
-            mask=cache.valid_past,
-            assume_nonempty_rows=True,
-        )
-        alpha_inv, min_inv_raw = alg_gap_weights_and_min(
-            d2_inv,
-            beta_m,
-            log2_power=self.cfg.attn_log2_power,
-            mask=cache.valid_past,
-            assume_nonempty_rows=True,
-        )
-        # Position 0 has no past witness: force null match there via large distance without in-place mutation.
+        alpha_fwd, min_fwd_raw = self._witness_gap_weights(d2_fwd, beta_m, cache.valid_past)
+        alpha_inv, min_inv_raw = self._witness_gap_weights(d2_inv, beta_m, cache.valid_past)
         min_fwd = torch.where(cached_pos0_mask(x.shape[1], x.device), 1e4, min_fwd_raw.squeeze(-1))
         min_inv = torch.where(cached_pos0_mask(x.shape[1], x.device), 1e4, min_inv_raw.squeeze(-1))
         endpoints = self._compute_transport_endpoints(
             q_pts, cache, (d2_fwd, d2_inv, alpha_fwd, alpha_inv), beta_m
         )
         x_out, match_conf, gate_w = self._select_witness_gate(
-            x,
-            endpoints[0],
-            endpoints[1],
-            min_fwd,
-            min_inv,
+            x, endpoints[0], endpoints[1], min_fwd, min_inv
         )
         return (
             x_out,

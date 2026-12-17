@@ -3,6 +3,14 @@ load("//tools/bzl:build_file_checks.bzl", "check_build_file")
 load("//tools/bzl:pyright.bzl", "pyright_test")
 
 py_library(
+    name = "_triton_ops",
+    srcs = ["_triton_ops.py"],
+    imports = [".."],
+    visibility = ["//src/aro:__pkg__"],
+    deps = ["@pypi//torch"],
+)
+
+py_library(
     name = "aro",
     srcs = ["__init__.py"],
     imports = [".."],
@@ -44,9 +52,25 @@ py_library(
     ],
     deps = [
         ":geometry",
+        ":kernels",
         ":layers",
         ":nn_utils",
         ":witness",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "kernels",
+    srcs = ["kernels.py"],
+    imports = [".."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":_triton_ops",
+        ":geometry",
         "@pypi//torch",
     ],
 )
@@ -61,6 +85,7 @@ py_library(
     ],
     deps = [
         ":geometry",
+        ":kernels",
         ":nn_utils",
         "@pypi//torch",
     ],
@@ -74,7 +99,10 @@ py_library(
         "//src/aro:__subpackages__",
         "//tests:__pkg__",
     ],
-    deps = ["@pypi//torch"],
+    deps = [
+        ":kernels",
+        "@pypi//torch",
+    ],
 )
 
 py_library(
@@ -110,6 +138,7 @@ py_library(
     ],
     deps = [
         ":geometry",
+        ":kernels",
         ":nn_utils",
         ":telemetry",
         "//src/aro/models:aro_lm",
@@ -128,6 +157,7 @@ py_library(
     ],
     deps = [
         ":geometry",
+        ":kernels",
         "@pypi//torch",
     ],
 )
@@ -168,6 +198,7 @@ py_library(
     ],
     deps = [
         ":geometry",
+        ":kernels",
         ":layers",
         "@pypi//torch",
     ],
@@ -178,10 +209,12 @@ py_library(
 pyright_test(
     name = "pyright_test",
     deps = [
+        ":_triton_ops",
         ":aro",
         ":cli",
         ":geometry",
         ":inference",
+        ":kernels",
         ":layers",
         ":nn_utils",
         ":observer",

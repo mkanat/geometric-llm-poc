@@ -47,6 +47,7 @@ from aro.geometry import (
     time_ruler_matrix,
     work_float_dtype,
 )
+from aro.kernels import exact_pairwise_dist_sq, get_aro_runtime_mode
 from aro.layers import AlgebraicGapKernel, apply_channel_matrix
 from aro.nn_utils import sample_from_probs, sample_next_token
 
@@ -576,6 +577,12 @@ def _squared_dist_query_to_cache(q_rel: Tensor, k_cache: Tensor, k_sq: Tensor) -
     ).clamp_min(0.0)
 
 
+def _exact_query_to_cache_dist_sq(q_rel: Tensor, k_cache: Tensor) -> Tensor:
+    """Compute cancellation-free `||q_rel - k_cache||^2` for singleton decode queries `(B, H, 1, D)`."""
+    diff = q_rel - k_cache
+    return (diff * diff).sum(dim=-1).unsqueeze(-2)
+
+
 def scalar_qk_squared_distances(sq_rel: Tensor, sk_rel: Tensor, sk_sq: Tensor) -> Tensor:
     """Compute non-negative separate-Q/K scalar squared distances without zeroing the diagonal."""
     return _squared_dist_query_to_cache(sq_rel, sk_rel, sk_sq)
@@ -807,6 +814,7 @@ class StaticInferenceSession:
     readout_scalar: _ReadoutScalarStatic | None
     readout_gamma: Tensor
     witness_static: _WitnessStaticCache | None
+    _use_exact_witness: bool
     _compiled_layers: tuple[Callable[..., tuple[Tensor, Tensor | None]], ...] | None
     _compiled_decode_fn: Callable[[Tensor, Tensor, IncrementalDecodeState], Tensor] | None
 
@@ -825,6 +833,7 @@ class StaticInferenceSession:
                 + "and unordered witness"
             )
         self.model = model
+        self._use_exact_witness = get_aro_runtime_mode() == "stage2b"
         self.emb = model.token_emb.detach()
         self.model_dtype = self.emb.dtype
         self.work_dtype = work_float_dtype(self.model_dtype)
@@ -933,18 +942,20 @@ class StaticInferenceSession:
         q_pts: Tensor,
         bank_mats: tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
         masks: tuple[Tensor, Tensor, Tensor],
+        *,
+        use_exact_witness: bool = False,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         a_ent, b_ent, d2_rel_fwd, d2_rel_inv, r_wit = bank_mats
-        valid_past, pos0_mask, rec_tie = masks
         q_ent = _project_wit_seq(ws.wit.w_ent, q_pts)
+        dist_fn = exact_pairwise_dist_sq if use_exact_witness else pairwise_point_dist_sq
         a_fwd, a_inv, min_f, min_i = _witness_hop_weights(
             ws,
             (
-                safe_div(pairwise_point_dist_sq(q_ent, a_ent) + d2_rel_fwd, ws.norm_sq) + rec_tie,
-                safe_div(pairwise_point_dist_sq(q_ent, b_ent) + d2_rel_inv, ws.norm_sq) + rec_tie,
+                safe_div(dist_fn(q_ent, a_ent) + d2_rel_fwd, ws.norm_sq) + masks[2],
+                safe_div(dist_fn(q_ent, b_ent) + d2_rel_inv, ws.norm_sq) + masks[2],
             ),
-            valid_past,
-            pos0_mask,
+            masks[0],
+            masks[1],
         )
         p_fwd = q_pts + torch.matmul(a_fwd.to(r_wit.dtype), r_wit).view_as(q_pts)
         p_inv = q_pts - torch.matmul(a_inv.to(r_wit.dtype), r_wit).view_as(q_pts)
@@ -966,7 +977,9 @@ class StaticInferenceSession:
                 if hop_idx == 0
                 else x_wit.unsqueeze(1).expand(-1, ws.wit.cfg.n_heads, -1, -1, -1)
             )
-            p_fwd, p_inv, min_f, min_i = self._witness_tail_hop_step(ws, q_pts, bank_mats, masks)
+            p_fwd, p_inv, min_f, min_i = self._witness_tail_hop_step(
+                ws, q_pts, bank_mats, masks, use_exact_witness=self._use_exact_witness
+            )
             x_wit, hop_conf = _witness_gate_select(ws, x_wit, (p_fwd, p_inv), (min_f, min_i))
             match_conf = torch.maximum(match_conf, hop_conf)
         return x_wit, match_conf
@@ -1005,6 +1018,7 @@ class StaticInferenceSession:
         r_fwd, r_inv = _project_wit_seq(
             ws.w_rel_both, _bary_seq(bank_tail[: k_w + 1], ws.q_rel_w) - mu_e
         ).chunk(2, dim=3)
+        dist_fn = exact_pairwise_dist_sq if self._use_exact_witness else pairwise_point_dist_sq
         x_wit, match_conf = self._witness_tail_hops(
             ws,
             x0[:, tail_start:],
@@ -1012,8 +1026,8 @@ class StaticInferenceSession:
             (
                 _project_wit_seq(ws.wit.w_ent, a_pts),
                 _project_wit_seq(ws.wit.w_ent, b_pts),
-                pairwise_point_dist_sq(r_fwd, c_rel),
-                pairwise_point_dist_sq(r_inv, c_rel),
+                dist_fn(r_fwd, c_rel),
+                dist_fn(r_inv, c_rel),
                 (b_pts - a_pts).flatten(-2),
             ),
             self._witness_tail_masks(ws, tail_start, x0.shape[1], x0.device),
@@ -1340,11 +1354,16 @@ class StaticInferenceSession:
         ws = w_st.static
         mu_e = self.frame.vocab_centroid.to(r_t.dtype).view(1, 1, r_t.shape[2], r_t.shape[3])
         r_fwd_raw, r_inv_raw = _project_wit_single(ws.w_rel_both, r_t - mu_e).chunk(2, dim=2)
-        rf_rel = r_fwd_raw.flatten(-2).to(self.work_dtype).unsqueeze(2) - w_st.c_rel_anchor
-        ri_rel = r_inv_raw.flatten(-2).to(self.work_dtype).unsqueeze(2) - w_st.c_rel_anchor
+        rf_w = r_fwd_raw.flatten(-2).to(self.work_dtype).unsqueeze(2)
+        ri_w = r_inv_raw.flatten(-2).to(self.work_dtype).unsqueeze(2)
+        if self._use_exact_witness:
+            return (
+                _exact_query_to_cache_dist_sq(rf_w, w_st.c_rel_cache),
+                _exact_query_to_cache_dist_sq(ri_w, w_st.c_rel_cache),
+            )
         return (
-            _squared_dist_query_to_cache(rf_rel, w_st.c_rel_cache, w_st.c_rel_sq),
-            _squared_dist_query_to_cache(ri_rel, w_st.c_rel_cache, w_st.c_rel_sq),
+            _squared_dist_query_to_cache(rf_w - w_st.c_rel_anchor, w_st.c_rel_cache, w_st.c_rel_sq),
+            _squared_dist_query_to_cache(ri_w - w_st.c_rel_anchor, w_st.c_rel_cache, w_st.c_rel_sq),
         )
 
     def _witness_single_hop(
@@ -1357,12 +1376,16 @@ class StaticInferenceSession:
         ws = w_st.static
         valid_past, is_pos0, rec_tie = masks
         q_raw = _project_wit_single(ws.wit.w_ent, q_pts).flatten(-2).to(self.work_dtype).unsqueeze(2)
-        d2_qa = _squared_dist_query_to_cache(
-            q_raw - w_st.a_ent_anchor, w_st.a_ent_cache, w_st.a_ent_sq
-        )
-        d2_qb = _squared_dist_query_to_cache(
-            q_raw - w_st.b_ent_anchor, w_st.b_ent_cache, w_st.b_ent_sq
-        )
+        if self._use_exact_witness:
+            d2_qa = _exact_query_to_cache_dist_sq(q_raw, w_st.a_ent_cache)
+            d2_qb = _exact_query_to_cache_dist_sq(q_raw, w_st.b_ent_cache)
+        else:
+            d2_qa = _squared_dist_query_to_cache(
+                q_raw - w_st.a_ent_anchor, w_st.a_ent_cache, w_st.a_ent_sq
+            )
+            d2_qb = _squared_dist_query_to_cache(
+                q_raw - w_st.b_ent_anchor, w_st.b_ent_cache, w_st.b_ent_sq
+            )
         a_fwd, a_inv, min_f, min_i = _witness_hop_weights(
             ws,
             (
@@ -1442,9 +1465,9 @@ class StaticInferenceSession:
             (b_raw, w_st.b_ent_anchor, w_st.b_ent_cache, w_st.b_ent_sq),
             (c_raw, w_st.c_rel_anchor, w_st.c_rel_cache, w_st.c_rel_sq),
         ):
-            rel = raw - anc
-            cache[:, :, :seq_len] = rel
-            sq_c[:, :, :seq_len] = (rel * rel).sum(dim=-1)
+            stored = raw if self._use_exact_witness else raw - anc
+            cache[:, :, :seq_len] = stored
+            sq_c[:, :, :seq_len] = (stored * stored).sum(dim=-1)
         w_st.r_wit_cache[:, :, :seq_len] = (b_pts - a_pts).flatten(-2)
 
     def _prefill_witness(
@@ -1665,9 +1688,10 @@ class StaticInferenceSession:
             (_project_wit_single(ws.wit.w_ent, b_t), w_st.b_ent_anchor, w_st.b_ent_cache, w_st.b_ent_sq),
             (c_raw, w_st.c_rel_anchor, w_st.c_rel_cache, w_st.c_rel_sq),
         ):
-            rel = proj.flatten(-2).to(self.work_dtype).unsqueeze(2) - anc
-            _ = cache.index_copy_(2, cur_pos_idx, rel)
-            _ = sq_c.index_copy_(2, cur_pos_idx, (rel * rel).sum(dim=-1))
+            raw_t = proj.flatten(-2).to(self.work_dtype).unsqueeze(2)
+            stored = raw_t if self._use_exact_witness else raw_t - anc
+            _ = cache.index_copy_(2, cur_pos_idx, stored)
+            _ = sq_c.index_copy_(2, cur_pos_idx, (stored * stored).sum(dim=-1))
         _ = w_st.r_wit_cache.index_copy_(2, cur_pos_idx, (b_t - a_t).flatten(-2).unsqueeze(2))
         return self._witness_score_one_query(
             pred_t,

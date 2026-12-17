@@ -54,6 +54,7 @@ from aro.geometry import (
     safe_sqrt,
     work_float_dtype,
 )
+from aro.kernels import fused_alg_gap_weights_and_stats, is_non_compiler_dispatch_active
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -277,6 +278,35 @@ def _project_heads(weight: Tensor, x: Tensor) -> Tensor:
     return out.view(batch, n_heads, m_ch, seq_len, dim).permute(0, 1, 3, 2, 4)
 
 
+def _project_struct_heads_bl(weight: Tensor, p_d_c: Tensor, *, struct_mult: int) -> Tensor:
+    """Apply `weight: (struct_mult*H, G, C)` to `p_d_c: (B, H, L, C, N)` -> `(B, L, struct_mult*H, G, N)`."""
+    bsz, n_h, seq_len, num_ch, dim = p_d_c.shape
+    g_ch = int(weight.shape[1])
+    w_mat = (
+        weight.to(p_d_c.dtype)
+        .view(struct_mult, n_h, g_ch, num_ch)
+        .permute(1, 0, 2, 3)
+        .reshape(n_h, struct_mult * g_ch, num_ch)
+    )
+    p_mat = p_d_c.permute(1, 3, 0, 2, 4).reshape(n_h, num_ch, bsz * seq_len * dim)
+    out = torch.matmul(w_mat, p_mat).view(n_h, struct_mult, g_ch, bsz, seq_len, dim)
+    return out.permute(3, 4, 1, 0, 2, 5).reshape(bsz, seq_len, struct_mult * n_h, g_ch, dim)
+
+
+def _project_struct_heads_bhl(weight: Tensor, p_d_c: Tensor) -> Tensor:
+    """Apply `weight: (H, G, C)` to `p_d_c: (B, H, L, C, N)` -> `(B, H, L, G, N)`."""
+    bsz, n_h, seq_len, num_ch, dim = p_d_c.shape
+    g_ch = int(weight.shape[1])
+    p_mat = p_d_c.permute(1, 3, 0, 2, 4).reshape(n_h, num_ch, bsz * seq_len * dim)
+    out = torch.matmul(weight.to(p_d_c.dtype), p_mat).view(n_h, g_ch, bsz, seq_len, dim)
+    return out.permute(2, 0, 3, 1, 4)
+
+
+def _mix_head_addrs(weights: Tensor, addrs: Tensor) -> Tensor:
+    """Contract `weights: (B, L, K)` with `addrs: (B, K, L, L)` -> `(B, L, L)` without batched GEMV."""
+    return (weights.transpose(1, 2).unsqueeze(-1) * addrs).sum(dim=1)
+
+
 def _valid_past_mask(seq_len: int, device: torch.device) -> Tensor:
     """Strictly off-diagonal causal mask `j < i` (with position `0` allowed self)."""
     return cached_valid_past_mask(seq_len, device)
@@ -401,8 +431,7 @@ class _StructuralCandidateGate(nn.Module):
             + _project_heads(self.w_left_z, gate.left_z_c)
             + _project_heads(self.w_d, gate.desc_c)
         ).transpose(1, 2)
-        p_tile = gate.p_d_c.repeat(1, self.struct_mult, 1, 1, 1)
-        z_st = torch.einsum("hgc,bhlcn->blhgn", self.w_struct.to(p_tile.dtype), p_tile)
+        z_st = _project_struct_heads_bl(self.w_struct, gate.p_d_c, struct_mult=self.struct_mult)
         s0 = self.struct_start
         s1 = s0 + self.struct_mult * self.n_struct_heads
         z_all = torch.cat([z_self[:, :, :s0], z_self[:, :, s0:s1] + z_st, z_self[:, :, s1:]], dim=2)
@@ -467,7 +496,7 @@ class _GroupedStructDescSelector(nn.Module):
         z_self = (_project_heads(self.w_z, gate.z_c) + _project_heads(self.w_d, gate.desc_c)).view(
             bsz, n_g, n_scored, seq_len, -1, dim
         )
-        z_st = torch.einsum("hgc,bhlcn->bhlgn", self.w_struct.to(gate.p_d_c.dtype), gate.p_d_c)
+        z_st = _project_struct_heads_bhl(self.w_struct, gate.p_d_c)
         bias_pos = alg_positive(self.bias.to(work_dtype))
         s_list = [
             safe_div((z_self[:, :, 0].to(work_dtype) ** 2).sum(dim=(-2, -1)), gate.norm_sq)
@@ -478,7 +507,7 @@ class _GroupedStructDescSelector(nn.Module):
             + bias_pos[:, 1].view(1, n_g, 1),
         ]
         if self.w_addr is not None and gate.addr_d_c is not None and gate.min_d2_addr is not None:
-            z_a = torch.einsum("hgc,blcn->bhlgn", self.w_addr.to(gate.addr_d_c.dtype), gate.addr_d_c)
+            z_a = _project_heads(self.w_addr, gate.addr_d_c)
             m_a0 = gate.min_d2_addr[:, 0:1, :]
             s_list.append(
                 safe_div(((z_self[:, :, 2] + z_a).to(work_dtype) ** 2).sum(dim=(-2, -1)), gate.norm_sq)
@@ -599,7 +628,7 @@ class RecursiveMediatorLayer(nn.Module):
             self.sel_p = None
 
     def _struct_attention(
-        self, state: MediatorState, source: MediatorState, frame: _RoundFrame, valid_past: Tensor
+        self, state: MediatorState, source: MediatorState, frame: _RoundFrame
     ) -> tuple[Tensor, Tensor]:
         """Compute strictly causal structural attention `a_s` and min match distance in `Z` space."""
         wd = work_float_dtype(state.description.dtype)
@@ -614,12 +643,12 @@ class RecursiveMediatorLayer(nn.Module):
             alg_positive(self.rec_struct_raw.to(wd)).view(1, -1, 1, 1)
             * _length_free_causal_age(seq_len, alg_positive(self.tau_struct_raw.to(wd)), wd),
         )
-        a_s, min_s_raw = alg_gap_weights_and_min(
+        a_s, min_s_raw, _, _ = fused_alg_gap_weights_and_stats(
             d2_s,
             _alg_temp(self.beta_struct_raw.to(wd)).view(1, -1, 1, 1),
             log2_power=self.cfg.attn_log2_power,
-            mask=valid_past,
-            assume_nonempty_rows=True,
+            mask_mode="strict_past",
+            compute_stats=False,
         )
         return a_s, min_s_raw.squeeze(-1).clamp_min(0.0)
 
@@ -653,9 +682,8 @@ class RecursiveMediatorLayer(nn.Module):
 
     def _retrieve_context(self, state: MediatorState, source: MediatorState, frame: _RoundFrame) -> _RoundContext:
         """Retrieve causal structural attention weights, `p_d_s`, and occurrence-simplex lookups."""
-        bsz, seq_len = state.active_addr.shape[:2]
-        valid_past = _valid_past_mask(seq_len, state.description.device)
-        a_s_wd, min_s = self._struct_attention(state, source, frame, valid_past)
+        bsz = state.active_addr.shape[0]
+        a_s_wd, min_s = self._struct_attention(state, source, frame)
         sd_shape = (bsz, self.cfg.n_struct_heads, *source.description.shape[1:])
         return _RoundContext(
             p_d_s=torch.matmul(
@@ -716,15 +744,15 @@ class RecursiveMediatorLayer(nn.Module):
         h_s = self.cfg.n_struct_heads
         dt = frame.x0.dtype
         w = w_wd.to(dt)
-        m_e = torch.einsum("blh,bhlj->blj", w_wd[:, :, 5 : 5 + h_s], ctx.p_addr_s)
+        m_e = _mix_head_addrs(w_wd[:, :, 5 : 5 + h_s], ctx.p_addr_s)
         if ctx.addr is not None:
             off = 5 + 2 * h_s
             m_e = (
                 m_e
-                + torch.einsum("blk,bklj->blj", w_wd[:, :, off : off + 2], ctx.addr.u_stack)
-                + torch.einsum("blk,bklj->blj", w_wd[:, :, off + 2 : off + 4], ctx.addr.pop_u)
+                + _mix_head_addrs(w_wd[:, :, off : off + 2], ctx.addr.u_stack)
+                + _mix_head_addrs(w_wd[:, :, off + 2 : off + 4], ctx.addr.pop_u)
             )
-        m_s = torch.einsum("blh,bhlj->blj", w_wd[:, :, 5 + h_s : 5 + 2 * h_s], ctx.p_addr_s)
+        m_s = _mix_head_addrs(w_wd[:, :, 5 + h_s : 5 + 2 * h_s], ctx.p_addr_s)
         return (
             w[:, :, 0, None, None] * frame.x0
             + w[:, :, 1, None, None] * state.referent
@@ -763,9 +791,9 @@ class RecursiveMediatorLayer(nn.Module):
             w_r[:, :, 0, None, None] * frame.x0
             + w_r[:, :, 1, None, None] * state.relation
             + w_r[:, :, 2, None, None] * _left_shift_one(frame.x0)
-            + torch.matmul(torch.einsum("blh,bhlj->blj", w_r_wd[:, :, 3:], ctx.p_addr_s).to(dt), frame.x0.flatten(-2)).view_as(
-                frame.x0
-            )
+            + torch.matmul(
+                _mix_head_addrs(w_r_wd[:, :, 3:], ctx.p_addr_s).to(dt), frame.x0.flatten(-2)
+            ).view_as(frame.x0)
         )
         return (
             self._contract_ref(w_e, state, source, ctx, frame),
@@ -993,7 +1021,10 @@ class ConstructedWitnessLayer(nn.Module):
         self.tau_witness_raw = nn.Parameter(torch.tensor(inv_alg_positive(32.0)))
         self.beta_match_raw = nn.Parameter(torch.tensor(_inv_alg_temp(4.0)))
         self.beta_gate_raw = nn.Parameter(torch.tensor(_inv_alg_temp(4.0)))
-        self.null_d2_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.85)))
+        self.null_d2_raw = nn.Parameter(
+            torch.tensor(inv_alg_positive(0.85)),
+            requires_grad=not cfg.use_evidence_gate,
+        )
         self.learned_boundary = _LearnedQueryBoundary(cfg) if cfg.use_learned_boundary else None
         self.evidence_gate = _EvidenceWriteGate(cfg) if cfg.use_evidence_gate else None
 
@@ -1087,7 +1118,7 @@ class ConstructedWitnessLayer(nn.Module):
         )
         v_sq = ((values.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
         y_sq = ((y_out.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
-        mean_v_sq = torch.matmul(alpha.squeeze(1), v_sq.unsqueeze(-1)).squeeze(-1)
+        mean_v_sq = (alpha.squeeze(1) * v_sq.unsqueeze(-2)).sum(dim=-1)
         return safe_div((mean_v_sq - y_sq).clamp_min(0.0), wf.scale_x.to(wd) ** 2)
 
     def _select_hop_output(
@@ -1144,20 +1175,36 @@ class ConstructedWitnessLayer(nn.Module):
         """Run one witness retrieval hop reusing a precomputed `_PreparedHopBank`."""
         d2_fwd, d2_inv = self._hop_dists(q_cur, state, bank, prev_alpha=prev_alpha)
         beta_m = _alg_temp(self.beta_match_raw.to(d2_fwd.dtype)).view(1, 1, 1, 1)
-        a_fwd, min_fwd_raw = alg_gap_weights_and_min(
-            d2_fwd,
-            beta_m,
-            log2_power=self.cfg.attn_log2_power,
-            mask=bank.valid_mask,
-            assume_nonempty_rows=True,
-        )
-        a_inv, min_inv_raw = alg_gap_weights_and_min(
-            d2_inv,
-            beta_m,
-            log2_power=self.cfg.attn_log2_power,
-            mask=bank.valid_mask,
-            assume_nonempty_rows=True,
-        )
+        if not self.cfg.wh_token_ids:
+            a_fwd, min_fwd_raw, _, _ = fused_alg_gap_weights_and_stats(
+                d2_fwd,
+                beta_m,
+                log2_power=self.cfg.attn_log2_power,
+                mask_mode="strict_past",
+                compute_stats=False,
+            )
+            a_inv, min_inv_raw, _, _ = fused_alg_gap_weights_and_stats(
+                d2_inv,
+                beta_m,
+                log2_power=self.cfg.attn_log2_power,
+                mask_mode="strict_past",
+                compute_stats=False,
+            )
+        else:
+            a_fwd, min_fwd_raw = alg_gap_weights_and_min(
+                d2_fwd,
+                beta_m,
+                log2_power=self.cfg.attn_log2_power,
+                mask=bank.valid_mask,
+                assume_nonempty_rows=True,
+            )
+            a_inv, min_inv_raw = alg_gap_weights_and_min(
+                d2_inv,
+                beta_m,
+                log2_power=self.cfg.attn_log2_power,
+                mask=bank.valid_mask,
+                assume_nonempty_rows=True,
+            )
         y_fwd, y_inv = self._hop_endpoints(q_cur, state, a_fwd.to(q_cur.dtype), a_inv.to(q_cur.dtype))
         sel = _HopSelectionInputs(
             y_fwd=y_fwd,
@@ -1477,6 +1524,7 @@ class RecursiveMediatorBranch(nn.Module):
     _compiled_hop_next_fn: Callable[
         [Tensor, MediatorState, _PreparedHopBank, tuple[Tensor, Tensor]], WitnessHopTrace
     ] | None
+    force_eager: bool
 
     def __init__(self, model_channels: int, cfg: RecursiveMediatorConfig) -> None:
         """Initialize structural channel projection, recursive constructor, and joint witness."""
@@ -1495,6 +1543,14 @@ class RecursiveMediatorBranch(nn.Module):
         self._compiled_bank_fn = None
         self._compiled_hop0_fn = None
         self._compiled_hop_next_fn = None
+        self.force_eager = False
+
+    def _use_compiled_core(self) -> bool:
+        return (
+            self.training
+            and not self.force_eager
+            and not is_non_compiler_dispatch_active()
+        )
 
     def _run_hop0(
         self, q_cur: Tensor, state: MediatorState, bank: _PreparedHopBank
@@ -1543,9 +1599,10 @@ class RecursiveMediatorBranch(nn.Module):
         round_states: list[MediatorState] = []
         round_traces: list[RecursiveRoundTrace] = []
         rounds = self.cfg.n_construct_rounds if opt.n_rounds is None else opt.n_rounds
+        use_compiled = self._use_compiled_core()
         ctor_fn = (
             self._compiled_ctor_fn
-            if self._compiled_ctor_fn is not None
+            if (use_compiled and self._compiled_ctor_fn is not None)
             else self.constructor.forward_with_trace
         )
         for r_idx in range(rounds):
@@ -1570,15 +1627,20 @@ class RecursiveMediatorBranch(nn.Module):
         prev_alpha: tuple[Tensor, Tensor] | None = None
         if hops <= 0:
             return q_cur, match_conf, hop_traces
+        use_compiled = self._use_compiled_core()
         bank_fn = (
             self._compiled_bank_fn
-            if self._compiled_bank_fn is not None
+            if (use_compiled and self._compiled_bank_fn is not None)
             else self.witness.prepare_hop_bank
         )
-        hop0_fn = self._compiled_hop0_fn if self._compiled_hop0_fn is not None else self._run_hop0
+        hop0_fn = (
+            self._compiled_hop0_fn
+            if (use_compiled and self._compiled_hop0_fn is not None)
+            else self._run_hop0
+        )
         hop_next_fn = (
             self._compiled_hop_next_fn
-            if self._compiled_hop_next_fn is not None
+            if (use_compiled and self._compiled_hop_next_fn is not None)
             else self._run_hop_next
         )
         bank = bank_fn(state, wf)

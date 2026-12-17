@@ -15,6 +15,7 @@ zero-Transformer, zero-transcendental `ARO-Pure` architecture (Lean 4 Parts 1-12
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Literal, cast, final, override
 
@@ -40,6 +41,11 @@ from aro.geometry import (
     zero_sum_contrast_matrix,
 )
 from aro.inference import StaticInferenceSession
+from aro.kernels import (
+    fused_vocab_alg_gap_nll,
+    get_aro_runtime_mode,
+    is_non_compiler_dispatch_active,
+)
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_relational import geometric_scalar_features
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
@@ -52,7 +58,7 @@ from aro.recursive_mediator import (
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
     from torch import Tensor
 
@@ -502,6 +508,7 @@ class AROLanguageModel(nn.Module):
         self._compiled_readout_fn = None
         self._compiled_witness_fn = None
         self._compiled_loss_fn = None
+        self._force_eager: bool = False
         self.layers = nn.ModuleList(self._typed_layers)
         self.readout = _SpatialFrameReadout(
             cfg.num_channels,
@@ -676,6 +683,30 @@ class AROLanguageModel(nn.Module):
         alpha_w = (blend * match_conf).to(pred_stack.dtype).unsqueeze(-1).unsqueeze(-1)
         return (1.0 - alpha_w) * pred_stack + alpha_w * x_wit
 
+    def _use_compiled_regions(self) -> bool:
+        """Use compiled training regions only during active training outside eager/audit overrides."""
+        return (
+            self.training
+            and not self._force_eager
+            and not is_non_compiler_dispatch_active()
+        )
+
+    @contextmanager
+    def eager_mode(self) -> Generator[None]:
+        """Force canonical uncompiled eager execution inside this block without clearing caches."""
+        prev = self._force_eager
+        self._force_eager = True
+        rec = self.recursive_branch
+        prev_rec = rec.force_eager if rec is not None else False
+        if rec is not None:
+            rec.force_eager = True
+        try:
+            yield
+        finally:
+            self._force_eager = prev
+            if rec is not None:
+                rec.force_eager = prev_rec
+
     def _apply_witness_branch(
         self,
         pred_stack: Tensor,
@@ -683,7 +714,7 @@ class AROLanguageModel(nn.Module):
         frame: EmergentSpatialFrame,
     ) -> Tensor:
         """Blend optional parallel contextual witness endpoint into `pred_stack` (Sim(N)-equiv)."""
-        if self._compiled_witness_fn is not None:
+        if self._compiled_witness_fn is not None and self._use_compiled_regions():
             return self._compiled_witness_fn(pred_stack, x0, frame.vocab_centroid, frame.vocab_scale)
         return self._apply_witness_tensors(pred_stack, x0, frame.vocab_centroid, frame.vocab_scale)
 
@@ -787,12 +818,30 @@ class AROLanguageModel(nn.Module):
         work_dtype = work_float_dtype(pred_pts.dtype)
         p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
         dot = torch.matmul(p_w, vocab_centered_flat.transpose(0, 1))
-        p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
-        dist_sq = (p_sq + vocab_sq_norms.view(1, 1, -1) - 2.0 * dot).clamp_min(0.0)
-        d2_hat = safe_div(dist_sq, vocab_scale_sq)
+        p_sq = (p_w * p_w).sum(dim=-1)
         if self.cfg.readout_mode == "alg_gap":
-            gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
-            return alg_gap_nll(d2_hat, targets, gamma, log2_power=self.cfg.readout_log2_power)
+            gamma = alg_positive(self.log_gamma.to(work_dtype))
+            if get_aro_runtime_mode() == "stage2b":
+                return fused_vocab_alg_gap_nll(
+                    dot,
+                    p_sq,
+                    vocab_sq_norms,
+                    vocab_scale_sq,
+                    targets=targets,
+                    gamma=gamma,
+                    log2_power=self.cfg.readout_log2_power,
+                )
+            dist_sq = (
+                p_sq.unsqueeze(-1) + vocab_sq_norms.view(1, 1, -1) - 2.0 * dot
+            ).clamp_min(0.0)
+            return alg_gap_nll(
+                safe_div(dist_sq, vocab_scale_sq),
+                targets,
+                gamma,
+                log2_power=self.cfg.readout_log2_power,
+            )
+        dist_sq = (p_sq.unsqueeze(-1) + vocab_sq_norms.view(1, 1, -1) - 2.0 * dot).clamp_min(0.0)
+        d2_hat = safe_div(dist_sq, vocab_scale_sq)
         logits = self._metric_readout_from_d2(d2_hat)
         return fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
 
@@ -802,9 +851,13 @@ class AROLanguageModel(nn.Module):
             cast("Callable[..., tuple[Tensor, Tensor | None]]", torch.compile(layer.forward))
             for layer in self._typed_layers
         ]
-        self._compiled_frame_fn = cast(
-            "Callable[[Tensor, Tensor], tuple[Tensor, ...]]",
-            torch.compile(self._prepare_frame_tensors),
+        self._compiled_frame_fn = (
+            None
+            if (self.cfg.use_spatial_frame and self.cfg.emergent_frame_method == "qr")
+            else cast(
+                "Callable[[Tensor, Tensor], tuple[Tensor, ...]]",
+                torch.compile(self._prepare_frame_tensors),
+            )
         )
         self._compiled_readout_fn = cast(
             "Callable[[Tensor, Tensor | None, Tensor, Tensor, Tensor], Tensor]",
@@ -822,15 +875,18 @@ class AROLanguageModel(nn.Module):
             "Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor]], Tensor]",
             torch.compile(self._vocab_loss_from_tensors),
         )
+        if self.recursive_branch is not None:
+            self.recursive_branch.compile_recursive_core()
 
     def _unpack_frame_prep(
         self,
         token_ids: Tensor,
         emb: Tensor,
     ) -> tuple[Tensor, Tensor | None, Tensor | None, EmergentSpatialFrame]:
+        use_compiled = self._use_compiled_regions()
         prep_fn = (
             self._compiled_frame_fn
-            if self._compiled_frame_fn is not None
+            if (use_compiled and self._compiled_frame_fn is not None)
             else self._prepare_frame_tensors
         )
         packed = prep_fn(token_ids, emb)
@@ -866,9 +922,10 @@ class AROLanguageModel(nn.Module):
         x = x0
         struct_x: Tensor | None = None
         target_struct_idx = max(0, len(self._typed_layers) - 2)
+        use_compiled = self._use_compiled_regions()
         layer_fns = (
             self._compiled_layer_fns
-            if self._compiled_layer_fns is not None
+            if (use_compiled and self._compiled_layer_fns is not None)
             else [layer.forward for layer in self._typed_layers]
         )
         for idx, layer_fn in enumerate(layer_fns):
@@ -877,7 +934,7 @@ class AROLanguageModel(nn.Module):
                 struct_x = x
         pred_readout = (
             self._compiled_readout_fn(x, s, frame.q_axes, frame.coord_scale, frame.vocab_centroid)
-            if self._compiled_readout_fn is not None
+            if (use_compiled and self._compiled_readout_fn is not None)
             else self.readout.forward(x, s, frame)
         )
         return self._apply_witness_branch(pred_readout, x0, frame), struct_x, frame
@@ -1006,7 +1063,7 @@ class AROLanguageModel(nn.Module):
         pred_pts, _, frame = self._forward_points(token_ids)
         loss_fn = (
             self._compiled_loss_fn
-            if self._compiled_loss_fn is not None
+            if (self._compiled_loss_fn is not None and self._use_compiled_regions())
             else self._vocab_loss_from_tensors
         )
         return loss_fn(

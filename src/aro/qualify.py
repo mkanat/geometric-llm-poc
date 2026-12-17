@@ -21,6 +21,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode  # noqa: PLC2701
 
 from aro.geometry import random_orthogonal, safe_div, safe_sqrt
+from aro.kernels import StrictFusedAdamW, audit_stage2b_forward_kernels
 from aro.models.aro_lm import AROLanguageModel
 from aro.nn_utils import (
     adamw_is_fused,
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor, nn
 
+    from aro.kernels import Stage2bKernelAuditReport
     from aro.models.baselines import StandardGPTBaseline
 
 _ALLOWED_PURE_ALGEBRAIC_OP_BASES: frozenset[str] = frozenset(
@@ -358,6 +360,11 @@ def audit_pure_forward_ops(
             total_ops=state.total_ops,
         ),
     )
+
+
+def audit_stage2b_pure_forward_path() -> Stage2bKernelAuditReport:
+    """Audit executed-path Stage 2b custom-op inventory and pure-forward Triton kernel ASTs."""
+    return audit_stage2b_forward_kernels()
 
 
 @dataclass(frozen=True, slots=True)
@@ -745,7 +752,11 @@ def _clone_adamw_shadow(
                 "weight_decay": float(cast("float", pg_h["weight_decay"])),
             }
         )
-    shadow = torch.optim.AdamW(cloned_groups, fused=fused)
+    shadow: torch.optim.AdamW = (
+        StrictFusedAdamW(cloned_groups, strict_fused=fused)
+        if isinstance(hparam_src_opt, StrictFusedAdamW)
+        else torch.optim.AdamW(cloned_groups, fused=fused)
+    )
     shadow.load_state_dict(
         {
             "state": _clone_state_tensors(param_src_opt.state_dict()),

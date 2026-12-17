@@ -10,6 +10,8 @@ import torch
 from torch import nn
 from torch.nn import functional as fn
 
+from aro.kernels import StrictFusedAdamW, stage2b_kernels_enabled
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
@@ -99,15 +101,22 @@ def build_adamw(
     weight_decay: float = 0.05,
     use_fused: bool = True,
 ) -> torch.optim.AdamW:
-    """Construct `AdamW` with CUDA `fused=True` automatically when all parameters are CUDA FP32."""
+    """Construct `StrictFusedAdamW` (opt-in Stage 2b) or strict unfused `AdamW`."""
     param_list = list(params)
-    fused_enabled = use_fused and _all_cuda_fp32(param_list)
+    if use_fused and stage2b_kernels_enabled() and _all_cuda_fp32(param_list):  # pragma: no cover
+        return StrictFusedAdamW(
+            param_list,
+            lr=lr,
+            betas=betas,
+            weight_decay=weight_decay,
+            strict_fused=True,
+        )
     return torch.optim.AdamW(
         param_list,
         lr=lr,
         betas=betas,
         weight_decay=weight_decay,
-        fused=fused_enabled,
+        fused=False,
     )
 
 
@@ -118,21 +127,29 @@ def build_adamw_groups(
     weight_decay: float = 0.05,
     use_fused: bool = True,
 ) -> torch.optim.AdamW:
-    """Construct multi-group `AdamW` enabling CUDA `fused=True` when all group params are CUDA FP32."""
+    """Construct multi-group `StrictFusedAdamW` (opt-in Stage 2b) or strict unfused `AdamW`."""
     all_params: list[Tensor] = []
     for grp in groups:
         all_params.extend(cast("Sequence[Tensor]", grp["params"]))
-    fused_enabled = use_fused and _all_cuda_fp32(all_params)
+    if use_fused and stage2b_kernels_enabled() and _all_cuda_fp32(all_params):  # pragma: no cover
+        return StrictFusedAdamW(
+            list(groups),
+            betas=betas,
+            weight_decay=weight_decay,
+            strict_fused=True,
+        )
     return torch.optim.AdamW(
         list(groups),
         betas=betas,
         weight_decay=weight_decay,
-        fused=fused_enabled,
+        fused=False,
     )
 
 
 def adamw_is_fused(opt: torch.optim.Optimizer) -> bool:
-    """Return whether `opt` is an `AdamW` with CUDA fused execution enabled."""
+    """Return whether `opt` executes fused CUDA AdamW updates (strict Triton or PyTorch fused)."""
+    if isinstance(opt, StrictFusedAdamW):
+        return opt.strict_fused_enabled
     return (
         isinstance(opt, torch.optim.AdamW)
         and bool(opt.param_groups)
@@ -141,8 +158,18 @@ def adamw_is_fused(opt: torch.optim.Optimizer) -> bool:
 
 
 def ensure_adamw_fused_flag(opt: torch.optim.Optimizer, *, expected_fused: bool) -> None:
-    """Restore `fused` group flag and align `step` tensor device after `load_state_dict`."""
+    """Restore fused flag and align `step` tensor device after `load_state_dict`."""
     if not isinstance(opt, torch.optim.AdamW):
+        return
+    if isinstance(opt, StrictFusedAdamW):
+        opt.strict_fused_enabled = expected_fused and stage2b_kernels_enabled()
+        for group in opt.param_groups:
+            group["fused"] = False
+            for param in cast("list[Tensor]", group["params"]):
+                st = cast("dict[str, object]", opt.state.get(param, {}))
+                step_t = st.get("step")
+                if isinstance(step_t, torch.Tensor):
+                    st["step"] = step_t.to(device=torch.device("cpu"))
         return
     for group in opt.param_groups:
         group["fused"] = expected_fused

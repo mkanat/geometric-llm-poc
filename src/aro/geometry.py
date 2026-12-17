@@ -499,14 +499,27 @@ def gram_schmidt_orthogonalize(vectors: Tensor, eps: float = 1e-12) -> Tensor:
     return torch.stack(basis, dim=-2).to(orig_dtype)
 
 
-def qr_orthonormal_rows(mat: Tensor) -> Tensor:
-    """Orthonormalize rows of `(K, N)` matrix (`K <= N`) via sign-canonicalized Householder QR."""
+def disable_compiler[F](fn: F) -> F:
+    """Wrap `fn` with `torch.compiler.disable` while preserving its exact static type."""
+    disable_fn = cast("Callable[[object], object]", torch.compiler.disable)
+    return cast("F", disable_fn(fn))
+
+
+def _qr_orthonormal_rows_impl(mat: Tensor) -> Tensor:
     qr_fn = cast("Callable[..., tuple[Tensor, Tensor]]", torch.linalg.qr)
     q_col, r_mat = qr_fn(mat.transpose(-1, -2), mode="reduced")
     signs = torch.where(torch.diagonal(r_mat, dim1=-2, dim2=-1) >= 0.0, 1.0, -1.0).to(
         dtype=mat.dtype
     )
     return (q_col * signs.unsqueeze(-2)).transpose(-1, -2)
+
+
+_QR_ORTHONORMAL_ROWS_EAGER = disable_compiler(_qr_orthonormal_rows_impl)
+
+
+def qr_orthonormal_rows(mat: Tensor) -> Tensor:
+    """Orthonormalize rows of `(K, N)` matrix (`K <= N`) via sign-canonicalized Householder QR."""
+    return _QR_ORTHONORMAL_ROWS_EAGER(mat)
 
 
 def random_orthogonal(

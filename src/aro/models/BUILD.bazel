@@ -15,6 +15,7 @@ py_library(
         ":aro_relational",
         "//src/aro:geometry",
         "//src/aro:inference",
+        "//src/aro:kernels",
         "//src/aro:layers",
         "//src/aro:nn_utils",
         "//src/aro:observer",

@@ -8,13 +8,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, models, pre_tokenizers
 
 import aro.data.phase3_depth as p3d
 import aro.data.phase3_overwrite as p4
 from aro.data.phase3_depth import (
     DEPTH_TEMPLATES,
     EQUALIZED_BPE_LENGTHS,
+    FINEWEB_V3_DEPTH_TEMPLATES,
+    FINEWEB_V3_NOUNS_BY_SPLIT,
     SPLIT_TOPOLOGY,
     SURFACE_DEPTH_GATE_MAX,
     DepthEdge,
@@ -26,6 +28,7 @@ from aro.data.phase3_depth import (
     generate_equalized_depth_suite,
     generate_sc_multi_suite,
     generate_variable_unrelated_suite,
+    get_depth_templates,
     solve_unique_shortest_path,
     verify_single_edge_counterfactual,
 )
@@ -505,3 +508,76 @@ def test_step4_full_factorial_multiset_twins_lag_match_and_shortcuts(tiny_tok: T
     assert len({(v["mean"], v["min"], v["max"]) for v in tok_lags.values()}) == 1
     # Exercise absent-foil branch in _score_prefix_no_final on a noop example
     assert _score_prefix_no_final(noops[0])[0] == pytest.approx(0.0)
+
+
+def _make_fineweb_wordlevel_tokenizer() -> Tokenizer:
+    unk_label = "<unk>"
+    vocab: dict[str, int] = {unk_label: 0, ".": 1}
+    words = (
+        "The", "When", "After", "soon", "still", "now", "just",
+        "met", "saw", "held", "found", "called", "sent", "led", "brought", "followed", "carried",
+        *FINEWEB_V3_NOUNS_BY_SPLIT["train"],
+        *FINEWEB_V3_NOUNS_BY_SPLIT["dev"],
+        *FINEWEB_V3_NOUNS_BY_SPLIT["test"],
+    )
+    for w in words:
+        if w not in vocab:
+            vocab[w] = len(vocab)
+    tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token=unk_label))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    return tok
+
+
+def test_step3b_fineweb_v3_profile_certified_and_shortcut_free() -> None:
+    """Certify `fineweb_v3` profile on a lossless word+period tokenizer (plus real FineWeb tokenizer if present)."""
+    tok_list = [_make_fineweb_wordlevel_tokenizer()]
+    real_fw = Path(__file__).resolve().parents[1] / "data" / "scaling_v3" / "tokenizer_p3_fineweb_4096.json"
+    if real_fw.exists():
+        tok_list.append(Tokenizer.from_file(str(real_fw)))
+
+    assert get_depth_templates("tinystories") is DEPTH_TEMPLATES
+    assert get_depth_templates("fineweb_v3") is FINEWEB_V3_DEPTH_TEMPLATES
+    babi_blocked = {"bathroom", "bedroom", "garden", "hallway", "kitchen", "office", "room", "hall"}
+    all_fw_nouns = {w for pool in FINEWEB_V3_NOUNS_BY_SPLIT.values() for w in pool}
+    assert all_fw_nouns.isdisjoint(babi_blocked)
+
+    for cur_tok in tok_list:
+        inv = certify_depth_inventory(cur_tok, lexicon_profile="fineweb_v3")
+        assert inv.split_overlap_count == 0
+        assert (inv.train_nouns, inv.dev_nouns, inv.test_nouns) == (40, 40, 40)
+        tr_eq = tuple(
+            ex
+            for d in (1, 2, 3)
+            for g in generate_equalized_depth_suite(
+                DepthSuiteConfig("train", d, 12, "train_fixed", seed=42, lexicon_profile="fineweb_v3"),
+                cur_tok,
+            )
+            for ex in g.examples
+        )
+        dv_eq = tuple(
+            ex
+            for d in (1, 2, 3)
+            for g in generate_equalized_depth_suite(
+                DepthSuiteConfig("dev", d, 12, "train_fixed", seed=42, lexicon_profile="fineweb_v3"),
+                cur_tok,
+            )
+            for ex in g.examples
+        )
+        surf = audit_depth_surface_shortcuts(tr_eq, dv_eq)
+        assert surf.passed_surface_gate
+        assert surf.exact_121_proportions
+        for tname in FINEWEB_V3_DEPTH_TEMPLATES:
+            sc_tr = generate_sc_multi_suite("train", 12, cur_tok, template_name=tname, seed=42, lexicon_profile="fineweb_v3")
+            sc_dv = generate_sc_multi_suite("dev", 12, cur_tok, template_name=tname, seed=42, lexicon_profile="fineweb_v3")
+            sc_au = audit_sc_multi_counterfactuals(sc_dv, train_groups=sc_tr)
+            assert sc_au.passed_sc_multi_gate
+            assert sc_au.max_total_tokens <= 123
+            assert len(
+                generate_variable_unrelated_suite(
+                    DepthSuiteConfig("dev", 2, 2, tname, unrelated_clauses=2, seed=42, lexicon_profile="fineweb_v3"),
+                    cur_tok,
+                )
+            ) == 2
+            assert len(
+                generate_atomic_syntax_suite("test", 2, cur_tok, template_name=tname, seed=42, lexicon_profile="fineweb_v3")
+            ) == 2

@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 type DepthSplit = Literal["train", "dev", "test"]
 type DepthTopologyName = Literal["topo_train_distinct_q", "topo_dev_hub_q", "topo_test_start_cycle_q"]
 type DepthTemplateName = Literal["train_fixed", "train_div1", "train_div2", "unseen_syn0", "unseen_syn1"]
+type DepthLexiconProfile = Literal["tinystories", "fineweb_v3"]
 
 SURFACE_DEPTH_GATE_MAX: float = 1.0 / 3.0 + 0.05  # Exact 38 1/3% balanced 3-class threshold
 EQUALIZED_BPE_LENGTHS: tuple[int, int, int] = (48, 49, 50)
@@ -143,6 +144,87 @@ DEPTH_TEMPLATES: dict[DepthTemplateName, DepthTemplateFamily] = {
 
 TRAIN_DIVERSE_TEMPLATES: tuple[DepthTemplateName, ...] = ("train_fixed", "train_div1", "train_div2")
 UNSEEN_SYNTAX_TEMPLATES: tuple[DepthTemplateName, ...] = ("unseen_syn0", "unseen_syn1")
+
+# FineWeb-Edu `V=4,096` byte-BPE invariant 5/6/3 template families and 40/40/40 split-disjoint concrete nouns
+# (zero overlap with official bAbI QA1-3 location answers or their subwords).
+FINEWEB_V3_DEPTH_TEMPLATES: dict[DepthTemplateName, DepthTemplateFamily] = {
+    "train_fixed": DepthTemplateFamily(
+        name="train_fixed",
+        is_unseen_syntax=False,
+        base_clause_fmt="The {x} met {y}.",
+        mod_clause_fmt="The {x} soon met {y}.",
+        nonchain_base_fmt="The {x} saw {y}.",
+        nonchain_mod_fmt="The {x} soon saw {y}.",
+        query_fmt="When {x} met",
+    ),
+    "train_div1": DepthTemplateFamily(
+        name="train_div1",
+        is_unseen_syntax=False,
+        base_clause_fmt="The {x} held {y}.",
+        mod_clause_fmt="The {x} still held {y}.",
+        nonchain_base_fmt="The {x} found {y}.",
+        nonchain_mod_fmt="The {x} still found {y}.",
+        query_fmt="When {x} held",
+    ),
+    "train_div2": DepthTemplateFamily(
+        name="train_div2",
+        is_unseen_syntax=False,
+        base_clause_fmt="The {x} called {y}.",
+        mod_clause_fmt="The {x} now called {y}.",
+        nonchain_base_fmt="The {x} sent {y}.",
+        nonchain_mod_fmt="The {x} now sent {y}.",
+        query_fmt="When {x} called",
+    ),
+    "unseen_syn0": DepthTemplateFamily(
+        name="unseen_syn0",
+        is_unseen_syntax=True,
+        base_clause_fmt="The {x} led {y}.",
+        mod_clause_fmt="The {x} soon led {y}.",
+        nonchain_base_fmt="The {x} brought {y}.",
+        nonchain_mod_fmt="The {x} soon brought {y}.",
+        query_fmt="After {x} led",
+    ),
+    "unseen_syn1": DepthTemplateFamily(
+        name="unseen_syn1",
+        is_unseen_syntax=True,
+        base_clause_fmt="The {x} followed {y}.",
+        mod_clause_fmt="The {x} just followed {y}.",
+        nonchain_base_fmt="The {x} carried {y}.",
+        nonchain_mod_fmt="The {x} just carried {y}.",
+        query_fmt="After {x} followed",
+    ),
+}
+
+FINEWEB_V3_NOUNS_BY_SPLIT: dict[DepthSplit, tuple[str, ...]] = {
+    "train": (
+        "dog", "man", "king", "friend", "mother", "student", "person", "animal",
+        "book", "house", "ball", "key", "wall", "paper", "forest", "planet",
+        "fire", "earth", "iron", "rock", "plant", "sugar", "gas", "sign",
+        "light", "engine", "device", "model", "track", "path", "church", "market",
+        "field", "city", "port", "team", "pan", "film", "letter", "name",
+    ),
+    "dev": (
+        "cat", "woman", "baby", "teacher", "father", "author", "human", "tree",
+        "car", "box", "pen", "table", "card", "river", "wind", "water",
+        "wood", "gold", "soil", "fruit", "oil", "tool", "mark", "screen",
+        "machine", "system", "stage", "road", "school", "court", "farm", "town",
+        "camp", "center", "pot", "game", "page", "word", "code", "plan",
+    ),
+    "test": (
+        "fish", "child", "doctor", "member", "son", "adult", "host", "sun",
+        "sea", "bus", "bar", "group", "class", "egg", "rain", "heat",
+        "story", "play", "show", "step", "base", "post", "site", "area",
+        "region", "state", "nation", "world", "cap", "mat", "net", "web",
+        "case", "pack", "block", "spring", "point", "heart", "brain", "hand",
+    ),
+}
+
+
+def get_depth_templates(
+    lexicon_profile: DepthLexiconProfile = "tinystories",
+) -> dict[DepthTemplateName, DepthTemplateFamily]:
+    """Return the certified 5/6/3 template dictionary for `lexicon_profile`."""
+    return FINEWEB_V3_DEPTH_TEMPLATES if lexicon_profile == "fineweb_v3" else DEPTH_TEMPLATES
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +390,7 @@ class DepthSuiteConfig:
     template_name: DepthTemplateName = "train_fixed"
     unrelated_clauses: int = 0
     seed: int = 42
+    lexicon_profile: DepthLexiconProfile = "tinystories"
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,9 +410,15 @@ class _VariantBuildSpec:
     queried_entity: str
     foil_answer: str
     candidates: tuple[str, ...]
+    lexicon_profile: DepthLexiconProfile = "tinystories"
 
 
-def _unified_nouns_for_split(split: DepthSplit) -> tuple[str, ...]:
+def _unified_nouns_for_split(
+    split: DepthSplit,
+    lexicon_profile: DepthLexiconProfile = "tinystories",
+) -> tuple[str, ...]:
+    if lexicon_profile == "fineweb_v3":
+        return FINEWEB_V3_NOUNS_BY_SPLIT[split]
     if split == "train":
         return (*STEP23_SEEN_ANIMALS, *STEP23_SEEN_OBJECTS)
     if split == "dev":
@@ -337,11 +426,15 @@ def _unified_nouns_for_split(split: DepthSplit) -> tuple[str, ...]:
     return (*TEST_ANIMALS, *TEST_OBJECTS, *TEST_CONTAINERS)
 
 
-def certify_depth_inventory(tokenizer: Tokenizer) -> DepthInventoryAudit:
+def certify_depth_inventory(
+    tokenizer: Tokenizer,
+    *,
+    lexicon_profile: DepthLexiconProfile = "tinystories",
+) -> DepthInventoryAudit:
     """Verify every Step 3B noun is a single BPE token with zero cross-split overlap."""
     split_ids: dict[DepthSplit, set[int]] = {}
     for split in ("train", "dev", "test"):
-        words = _unified_nouns_for_split(split)
+        words = _unified_nouns_for_split(split, lexicon_profile)
         ids = {single_space_token_id(tokenizer, w) for w in words}
         if len(ids) != len(words):
             raise ValueError(f"Duplicate token ID inside split={split}")
@@ -447,7 +540,7 @@ def _format_edge_clause(edge: DepthEdge, tmpl: DepthTemplateFamily, *, modified:
 
 
 def _render_depth_example(spec: _VariantBuildSpec, tokenizer: Tokenizer) -> DepthExample:
-    tmpl = DEPTH_TEMPLATES[spec.template_name]
+    tmpl = get_depth_templates(spec.lexicon_profile)[spec.template_name]
     terminals = frozenset(spec.candidates)
     correct_ans, req_path = solve_unique_shortest_path(spec.edges, spec.queried_entity, terminals)
     if len(req_path) - 1 != spec.depth:
@@ -668,7 +761,9 @@ def _make_eq_specs(
     gen: torch.Generator,
 ) -> tuple[tuple[_VariantBuildSpec, ...], DepthTopologyName, int]:
     topo = SPLIT_TOPOLOGY[cfg.split]
-    nodes_a = _sample_items(_unified_nouns_for_split(cfg.split), _topology_node_count(topo), gen)
+    nodes_a = _sample_items(
+        _unified_nouns_for_split(cfg.split, cfg.lexicon_profile), _topology_node_count(topo), gen
+    )
     nodes_b = list(nodes_a)
     nodes_b[0], nodes_b[1], nodes_b[2] = nodes_a[1], nodes_a[2], nodes_a[0]
     if cfg.depth == 1:
@@ -684,10 +779,10 @@ def _make_eq_specs(
     cands = tuple(sorted(sinks_a))
     return (
         (
-            _VariantBuildSpec(f"{gid}_v0", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 0, edges_a, ord_a, mod_a, starts_a[cfg.depth - 1], _foils_for_depth(sinks_a, cfg.depth)[0], cands),
-            _VariantBuildSpec(f"{gid}_v1", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 1, edges_b, ord_b, mod_b, starts_b[cfg.depth - 1], _foils_for_depth(sinks_b, cfg.depth)[0], cands),
-            _VariantBuildSpec(f"{gid}_v2", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 2, _degree_preserving_swap(edges_a, cfg.depth), ord_a, mod_a, starts_a[cfg.depth - 1], _foils_for_depth(sinks_a, cfg.depth)[1], cands),
-            _VariantBuildSpec(f"{gid}_v3", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 3, _degree_preserving_swap(edges_b, cfg.depth), ord_b, mod_b, starts_b[cfg.depth - 1], _foils_for_depth(sinks_b, cfg.depth)[1], cands),
+            _VariantBuildSpec(f"{gid}_v0", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 0, edges_a, ord_a, mod_a, starts_a[cfg.depth - 1], _foils_for_depth(sinks_a, cfg.depth)[0], cands, cfg.lexicon_profile),
+            _VariantBuildSpec(f"{gid}_v1", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 1, edges_b, ord_b, mod_b, starts_b[cfg.depth - 1], _foils_for_depth(sinks_b, cfg.depth)[0], cands, cfg.lexicon_profile),
+            _VariantBuildSpec(f"{gid}_v2", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 2, _degree_preserving_swap(edges_a, cfg.depth), ord_a, mod_a, starts_a[cfg.depth - 1], _foils_for_depth(sinks_a, cfg.depth)[1], cands, cfg.lexicon_profile),
+            _VariantBuildSpec(f"{gid}_v3", gid, f"P{cfg.depth}_eq", cfg.split, topo, cfg.template_name, cfg.depth, 9 - cfg.depth, 3, _degree_preserving_swap(edges_b, cfg.depth), ord_b, mod_b, starts_b[cfg.depth - 1], _foils_for_depth(sinks_b, cfg.depth)[1], cands, cfg.lexicon_profile),
         ),
         topo,
         EQUALIZED_BPE_LENGTHS[n_mods],
@@ -741,10 +836,14 @@ def _build_one_sc_multi_group(
     seed: int,
     idx: int,
     tokenizer: Tokenizer,
+    *,
+    lexicon_profile: DepthLexiconProfile = "tinystories",
 ) -> SCMultiGroup:
     topo = SPLIT_TOPOLOGY[split]
     gen = _seeded_gen("sc_multi", split, template_name, seed, idx)
-    nodes = _sample_items(_unified_nouns_for_split(split), _sc_multi_node_count(topo), gen)
+    nodes = _sample_items(
+        _unified_nouns_for_split(split, lexicon_profile), _sc_multi_node_count(topo), gen
+    )
     edges, starts, sinks, orig_foils = _build_sc_multi_edges(topo, nodes, idx)
     order_t = _sc_balanced_clause_order(split, template_name, seed, idx, gen)
     q_perm = _sample_items((1, 2, 3), 3, gen)
@@ -756,7 +855,7 @@ def _build_one_sc_multi_group(
         _render_depth_example(
             _VariantBuildSpec(
                 f"{gid}_orig_d{d}", gid, "SC_multi", split, topo, template_name, d, len(edges) - d, pos,
-                edges, order_t, frozenset(), starts[d - 1], orig_foils[d - 1], cands,
+                edges, order_t, frozenset(), starts[d - 1], orig_foils[d - 1], cands, lexicon_profile,
             ),
             tokenizer,
         )
@@ -766,7 +865,7 @@ def _build_one_sc_multi_group(
         _render_depth_example(
             _VariantBuildSpec(
                 f"{gid}_cf_d{d}", gid, "SC_multi", split, topo, template_name, d, len(edges) - d, pos + 3,
-                cf_pair[0], order_t, frozenset(), starts[d - 1], cf_pair[1], cands,
+                cf_pair[0], order_t, frozenset(), starts[d - 1], cf_pair[1], cands, lexicon_profile,
             ),
             tokenizer,
         )
@@ -787,11 +886,17 @@ def generate_sc_multi_suite(
     *,
     template_name: DepthTemplateName = "train_fixed",
     seed: int = 42,
+    lexicon_profile: DepthLexiconProfile = "tinystories",
 ) -> tuple[SCMultiGroup, ...]:
     """Generate `SC_multi`: byte-identical 24-clause split-topology 3-branch automorphic-foil contexts."""
     if num_groups < 4 or num_groups % 4 != 0:
         raise ValueError(f"num_groups must be a positive multiple of 4, got {num_groups}")
-    return tuple(_build_one_sc_multi_group(split, template_name, seed, idx, tokenizer) for idx in range(num_groups))
+    return tuple(
+        _build_one_sc_multi_group(
+            split, template_name, seed, idx, tokenizer, lexicon_profile=lexicon_profile
+        )
+        for idx in range(num_groups)
+    )
 
 
 def _build_atomic_edges(nodes: Sequence[str]) -> tuple[DepthEdge, ...]:
@@ -811,7 +916,11 @@ def _build_one_var_group(
     core_n = _topology_node_count(topo)
     panel = f"P{cfg.depth}_var_u{cfg.unrelated_clauses}"
     gen = _seeded_gen("var", cfg.split, cfg.template_name, cfg.depth, cfg.unrelated_clauses, cfg.seed, idx)
-    na = _sample_items(_unified_nouns_for_split(cfg.split), core_n + 2 * cfg.unrelated_clauses, gen)
+    na = _sample_items(
+        _unified_nouns_for_split(cfg.split, cfg.lexicon_profile),
+        core_n + 2 * cfg.unrelated_clauses,
+        gen,
+    )
     nb = list(na)
     nb[0], nb[1], nb[2] = na[1], na[2], na[0]
     nb[6 if cfg.depth == 1 else 7], nb[7 if cfg.depth == 1 else 8] = na[7 if cfg.depth == 1 else 8], na[6 if cfg.depth == 1 else 7]
@@ -821,10 +930,10 @@ def _build_one_var_group(
     ords = (_perm_indices(9 + cfg.unrelated_clauses, gen), _perm_indices(9 + cfg.unrelated_clauses, gen))
     gid = f"{panel}_{cfg.split}_{cfg.template_name}_g{idx:04d}"
     specs = (
-        _VariantBuildSpec(f"{gid}_v0", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, 9 + cfg.unrelated_clauses - cfg.depth, 0, (*ca, *eq), ords[0], frozenset(), sa[cfg.depth - 1], _foils_for_depth(ka, cfg.depth)[0], tuple(sorted(ka))),
-        _VariantBuildSpec(f"{gid}_v1", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, 9 + cfg.unrelated_clauses - cfg.depth, 1, (*cb, *eq), ords[1], frozenset(), sb[cfg.depth - 1], _foils_for_depth(kb, cfg.depth)[0], tuple(sorted(ka))),
-        _VariantBuildSpec(f"{gid}_v2", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, 9 + cfg.unrelated_clauses - cfg.depth, 2, (*_degree_preserving_swap(ca, cfg.depth), *eq), ords[0], frozenset(), sa[cfg.depth - 1], _foils_for_depth(ka, cfg.depth)[1], tuple(sorted(ka))),
-        _VariantBuildSpec(f"{gid}_v3", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, 9 + cfg.unrelated_clauses - cfg.depth, 3, (*_degree_preserving_swap(cb, cfg.depth), *eq), ords[1], frozenset(), sb[cfg.depth - 1], _foils_for_depth(kb, cfg.depth)[1], tuple(sorted(ka))),
+        _VariantBuildSpec(f"{gid}_v0", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, 9 + cfg.unrelated_clauses - cfg.depth, 0, (*ca, *eq), ords[0], frozenset(), sa[cfg.depth - 1], _foils_for_depth(ka, cfg.depth)[0], tuple(sorted(ka)), cfg.lexicon_profile),
+        _VariantBuildSpec(f"{gid}_v1", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, 9 + cfg.unrelated_clauses - cfg.depth, 1, (*cb, *eq), ords[1], frozenset(), sb[cfg.depth - 1], _foils_for_depth(kb, cfg.depth)[0], tuple(sorted(ka)), cfg.lexicon_profile),
+        _VariantBuildSpec(f"{gid}_v2", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, 9 + cfg.unrelated_clauses - cfg.depth, 2, (*_degree_preserving_swap(ca, cfg.depth), *eq), ords[0], frozenset(), sa[cfg.depth - 1], _foils_for_depth(ka, cfg.depth)[1], tuple(sorted(ka)), cfg.lexicon_profile),
+        _VariantBuildSpec(f"{gid}_v3", gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, 9 + cfg.unrelated_clauses - cfg.depth, 3, (*_degree_preserving_swap(cb, cfg.depth), *eq), ords[1], frozenset(), sb[cfg.depth - 1], _foils_for_depth(kb, cfg.depth)[1], tuple(sorted(ka)), cfg.lexicon_profile),
     )
     return DepthWorldGroup(gid, panel, cfg.split, topo, cfg.template_name, cfg.depth, tuple(_render_depth_example(sp, tokenizer) for sp in specs))
 
@@ -844,10 +953,11 @@ def generate_atomic_syntax_suite(
     *,
     template_name: DepthTemplateName = "train_fixed",
     seed: int = 42,
+    lexicon_profile: DepthLexiconProfile = "tinystories",
 ) -> tuple[DepthWorldGroup, ...]:
     """Generate direct 1-hop counterfactual atomic suite in `template_name` for transfer checks."""
     topo = SPLIT_TOPOLOGY[split]
-    pool = _unified_nouns_for_split(split)
+    pool = _unified_nouns_for_split(split, lexicon_profile)
     groups: list[DepthWorldGroup] = []
     for idx in range(num_groups):
         gen = _seeded_gen("atomic", split, template_name, seed, idx)
@@ -858,10 +968,10 @@ def generate_atomic_syntax_suite(
         gid = f"atomic_{split}_{template_name}_g{idx:04d}"
         cands = tuple(sorted((nodes[2], nodes[3])))
         specs = (
-            _VariantBuildSpec(f"{gid}_v0", gid, "atomic", split, topo, template_name, 1, 0, 0, e_orig, order_t, frozenset(), nodes[0], nodes[3], cands),
-            _VariantBuildSpec(f"{gid}_v1", gid, "atomic", split, topo, template_name, 1, 0, 1, e_orig, order_t, frozenset(), nodes[1], nodes[2], cands),
-            _VariantBuildSpec(f"{gid}_v2", gid, "atomic", split, topo, template_name, 1, 0, 2, e_cf, order_t, frozenset(), nodes[0], nodes[2], cands),
-            _VariantBuildSpec(f"{gid}_v3", gid, "atomic", split, topo, template_name, 1, 0, 3, e_cf, order_t, frozenset(), nodes[1], nodes[3], cands),
+            _VariantBuildSpec(f"{gid}_v0", gid, "atomic", split, topo, template_name, 1, 0, 0, e_orig, order_t, frozenset(), nodes[0], nodes[3], cands, lexicon_profile),
+            _VariantBuildSpec(f"{gid}_v1", gid, "atomic", split, topo, template_name, 1, 0, 1, e_orig, order_t, frozenset(), nodes[1], nodes[2], cands, lexicon_profile),
+            _VariantBuildSpec(f"{gid}_v2", gid, "atomic", split, topo, template_name, 1, 0, 2, e_cf, order_t, frozenset(), nodes[0], nodes[2], cands, lexicon_profile),
+            _VariantBuildSpec(f"{gid}_v3", gid, "atomic", split, topo, template_name, 1, 0, 3, e_cf, order_t, frozenset(), nodes[1], nodes[3], cands, lexicon_profile),
         )
         groups.append(
             DepthWorldGroup(gid, "atomic", split, topo, template_name, 1, tuple(_render_depth_example(sp, tokenizer) for sp in specs))

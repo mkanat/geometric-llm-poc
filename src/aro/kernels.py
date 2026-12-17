@@ -104,7 +104,7 @@ _ADAMW_BLOCK_SIZE = 2048
 
 _TORCH_C_MOD = importlib.import_module("torch._C")
 _INCREMENT_VERSION_FN = cast(
-    "Callable[[Tensor], None]",
+    "Callable[[Iterable[Tensor]], None]",
     _TORCH_C_MOD._increment_version,  # noqa: SLF001
 )
 _BROADCAST_SHAPES_FN = cast(
@@ -625,9 +625,12 @@ def _setup_exact_pairwise_dist_sq(  # pragma: no cover
 
 def _bwd_exact_pairwise_dist_sq(ctx: object, grad_out: Tensor) -> tuple[Tensor, Tensor]:  # pragma: no cover
     q_3d, k_3d = cast("_AutogradCtx", ctx).saved_tensors
-    g_q = 2.0 * (grad_out.sum(dim=-1, keepdim=True) * q_3d - torch.bmm(grad_out, k_3d))
+    center = 0.5 * (q_3d.mean(dim=1, keepdim=True) + k_3d.mean(dim=1, keepdim=True))
+    q_c = q_3d - center
+    k_c = k_3d - center
+    g_q = 2.0 * (grad_out.sum(dim=-1, keepdim=True) * q_c - torch.bmm(grad_out, k_c))
     g_k = 2.0 * (
-        grad_out.sum(dim=-2).unsqueeze(-1) * k_3d - torch.bmm(grad_out.transpose(-1, -2), q_3d)
+        grad_out.sum(dim=-2).unsqueeze(-1) * k_c - torch.bmm(grad_out.transpose(-1, -2), q_c)
     )
     return g_q, g_k
 
@@ -1254,10 +1257,7 @@ class StrictFusedAdamW(torch.optim.AdamW):
                 b1_small=(1.0 - beta1) < 0.5,
                 block_size=_ADAMW_BLOCK_SIZE,
             )
-            for p, _, m, v in active:
-                _INCREMENT_VERSION_FN(p)
-                _INCREMENT_VERSION_FN(m)
-                _INCREMENT_VERSION_FN(v)
+            _INCREMENT_VERSION_FN([t for p, _, m, v in active for t in (p, m, v)])
 
     @torch.no_grad()
     @override

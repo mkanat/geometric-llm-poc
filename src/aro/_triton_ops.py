@@ -65,7 +65,6 @@ else:
 
     if TRITON_AVAILABLE:  # pragma: no cover
         _POS_INF = tl.constexpr(float("inf"))
-        _NAN = tl.constexpr(float("nan"))
         _AFFINE_MAX_M = tl.constexpr(1.0 - 1e-5)
 
         @triton.jit
@@ -297,7 +296,9 @@ else:
                 tl.log(u_t) * tl.div_rn(tgt_x, tl.where(u_t <= 1.0, 1.0, u_diff)),
             )
             tgt_valid = (tgt >= 0) & (tgt < vocab_size)
-            nll_val = tl.where(tgt_valid, power * log1p_t + tl.log(tl.maximum(z_sum, 1.0)), _NAN)
+            zero_f32 = tl.full((), 0.0, dtype=tl.float32)
+            nan_f32 = tl.div_rn(zero_f32, zero_f32)
+            nll_val = tl.where(tgt_valid, power * log1p_t + tl.log(tl.maximum(z_sum, 1.0)), nan_f32)
             tl.store(nll_ptr + row, nll_val)
             tl.store(d2_min_ptr + row, d2_min)
             tl.store(z_out_ptr + row, z_sum)
@@ -394,14 +395,18 @@ else:
                 r_den -= tl.sum(tl.where(v_mask & den_ok, g_d * tl.div_rn(d2, safe_den), 0.0), axis=0)
                 g_raw = tl.where(v_mask & (raw > 0.0), g_dist, 0.0)
                 tgt_valid = (tgt >= 0) & (tgt < vocab_size)
-                g_dot_v = tl.where(tgt_valid, -2.0 * g_raw, _NAN)
+                zero_f32 = tl.full((), 0.0, dtype=tl.float32)
+                nan_f32 = tl.div_rn(zero_f32, zero_f32)
+                g_dot_v = tl.where(tgt_valid, -2.0 * g_raw, nan_f32)
                 tl.store(g_dot_ptr + row_base + v_idx, g_dot_v, mask=v_mask)
                 r_psq += tl.sum(g_raw, axis=0)
 
             tgt_valid_row = (tgt >= 0) & (tgt < vocab_size)
-            tl.store(g_p_sq_ptr + row, tl.where(tgt_valid_row, r_psq, _NAN))
-            tl.store(row_g_denom_ptr + row, tl.where(tgt_valid_row, r_den, _NAN))
-            tl.store(row_g_gamma_ptr + row, tl.where(tgt_valid_row, r_gam, _NAN))
+            zero_row = tl.full((), 0.0, dtype=tl.float32)
+            nan_row = tl.div_rn(zero_row, zero_row)
+            tl.store(g_p_sq_ptr + row, tl.where(tgt_valid_row, r_psq, nan_row))
+            tl.store(row_g_denom_ptr + row, tl.where(tgt_valid_row, r_den, nan_row))
+            tl.store(row_g_gamma_ptr + row, tl.where(tgt_valid_row, r_gam, nan_row))
 
         @triton.jit
         def _exact_pairwise_dist_sq_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0917

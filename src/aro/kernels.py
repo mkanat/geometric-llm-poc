@@ -136,6 +136,7 @@ class _GapBwdCtx(_AutogradCtx, Protocol):
 
 class _VocabBwdCtx(_AutogradCtx, Protocol):
     log2_power: int
+    norm_bias_lambda: float
 
 
 class _AffineBwdCtx(_AutogradCtx, Protocol):
@@ -450,6 +451,7 @@ def _impl_vocab_alg_gap_nll_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     targets_1d: torch.Tensor,
     gamma_0d: torch.Tensor,
     log2_power: int,
+    norm_bias_lambda: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _record_triton_launch("vocab_nll_fwd")
     return launch_vocab_alg_gap_nll_fwd(
@@ -462,6 +464,7 @@ def _impl_vocab_alg_gap_nll_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
             gamma_0d.reshape(()).contiguous(),
         ),
         log2_power=log2_power,
+        norm_bias_lambda=norm_bias_lambda,
     )
 
 
@@ -473,8 +476,9 @@ def _fake_vocab_alg_gap_nll_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     targets_1d: Tensor,
     gamma_0d: Tensor,
     log2_power: int,
+    norm_bias_lambda: float,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    _ = (p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, log2_power)
+    _ = (p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, log2_power, norm_bias_lambda)
     n_rows = dot_2d.shape[0]
     return (
         dot_2d.new_empty(()),
@@ -496,6 +500,7 @@ def _impl_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     k_min: torch.Tensor,
     g_out: torch.Tensor,
     log2_power: int,
+    norm_bias_lambda: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _record_triton_launch("vocab_nll_bwd")
     return launch_vocab_alg_gap_nll_bwd(
@@ -512,6 +517,7 @@ def _impl_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         ),
         g_out,
         log2_power=log2_power,
+        norm_bias_lambda=norm_bias_lambda,
     )
 
 
@@ -527,8 +533,9 @@ def _fake_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     k_min: Tensor,
     g_out: Tensor,
     log2_power: int,
+    norm_bias_lambda: float,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    _ = (targets_1d, d2_min, z_out, k_min, g_out, log2_power)
+    _ = (targets_1d, d2_min, z_out, k_min, g_out, log2_power, norm_bias_lambda)
     return (
         torch.empty_like(dot_2d),
         torch.empty_like(p_sq_1d),
@@ -548,16 +555,17 @@ _OP_VOCAB_NLL_BWD = cast(
 
 def _setup_vocab_alg_gap_nll(  # pragma: no cover
     ctx: object,
-    inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int],
+    inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int, float],
     output: tuple[Tensor, Tensor, Tensor, Tensor],
 ) -> None:
-    dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, log2_power = inputs
+    dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, log2_power, norm_bias_lambda = inputs
     _, d2_min, z_out, k_min = output
     typed_ctx = cast("_VocabBwdCtx", ctx)
     typed_ctx.save_for_backward(
         dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, d2_min, z_out, k_min
     )
     typed_ctx.log2_power = log2_power
+    typed_ctx.norm_bias_lambda = norm_bias_lambda
 
 
 def _bwd_vocab_alg_gap_nll(  # pragma: no cover
@@ -566,7 +574,7 @@ def _bwd_vocab_alg_gap_nll(  # pragma: no cover
     _g_d2_min: Tensor | None,
     _g_z: Tensor | None,
     _g_k: Tensor | None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, None, Tensor, None]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor, None, Tensor, None, None]:
     typed_ctx = cast("_VocabBwdCtx", ctx)
     dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, d2_min, z_out, k_min = (
         typed_ctx.saved_tensors
@@ -583,6 +591,7 @@ def _bwd_vocab_alg_gap_nll(  # pragma: no cover
         k_min,
         g_loss,
         typed_ctx.log2_power,
+        typed_ctx.norm_bias_lambda,
     )
     return (
         g_dot,
@@ -592,11 +601,12 @@ def _bwd_vocab_alg_gap_nll(  # pragma: no cover
         None,
         g_gamma.reshape_as(gamma_0d),
         None,
+        None,
     )
 
 
 _OP_VOCAB_NLL_FWD = cast(
-    "Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int], tuple[Tensor, Tensor, Tensor, Tensor]]",
+    "Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, int, float], tuple[Tensor, Tensor, Tensor, Tensor]]",
     _register_custom_op(
         "aro::vocab_alg_gap_nll_fwd",
         _impl_vocab_alg_gap_nll_fwd,
@@ -921,6 +931,7 @@ def fused_vocab_alg_gap_nll(  # noqa: PLR0913
     targets: Tensor,
     gamma: Tensor,
     log2_power: int,
+    norm_bias_lambda: float = 0.0,
 ) -> Tensor:
     """Compute exact mean algebraic-gap vocabulary NLL directly from `(dot, p_sq, e_sq, denom)`.
 
@@ -942,12 +953,15 @@ def fused_vocab_alg_gap_nll(  # noqa: PLR0913
             targets.to(torch.int64).reshape(n_rows),
             gamma.reshape(()),
             log2_power,
+            float(norm_bias_lambda),
         )
         return loss
 
     e_view = e_sq.reshape(*([1] * (dot.ndim - 1)), vocab_size)
     dist_sq = (p_sq.unsqueeze(-1) + e_view - 2.0 * dot).clamp_min(0.0)
     d2_hat = safe_div(dist_sq, denom)
+    if abs(norm_bias_lambda) > 0.0:
+        d2_hat = torch.sub(d2_hat, norm_bias_lambda * safe_div(e_view, denom))
     return alg_gap_nll(d2_hat, targets.to(torch.int64), gamma, log2_power=log2_power)
 
 

@@ -91,6 +91,7 @@ class AROLMConfig:
     scalar_ffn_activation: Literal["auto", "algebraic", "silu"] = "auto"
     readout_mode: Literal["softmax", "alg_gap", "alg_exp"] = "softmax"
     readout_log2_power: int = 5
+    readout_norm_bias_lambda: float = 0.0
     scalar_separate_qk: bool = False
     scalar_metric_head_dims: tuple[int, ...] | None = None
     midpoint_refinement: bool = False
@@ -124,6 +125,13 @@ class AROLMConfig:
     local_ctx_compat_mode: LocalCtxCompatMode = "none"
     local_ctx_compat_dim: int = 16
     local_ctx_compat_ramp_scale: float = 32.0
+
+    def __post_init__(self) -> None:
+        """Validate scalar configuration invariants."""
+        if not math.isfinite(self.readout_norm_bias_lambda):
+            raise ValueError(
+                f"readout_norm_bias_lambda must be finite, got {self.readout_norm_bias_lambda}"
+            )
 
     @property
     def resolved_frame_dim(self) -> int:
@@ -252,6 +260,7 @@ class AROLMConfig:
             ),
             readout_mode=cls._parse_readout_mode(raw.get("readout_mode", def_rm)),
             readout_log2_power=int(str(raw.get("readout_log2_power", 5))),
+            readout_norm_bias_lambda=float(str(raw.get("readout_norm_bias_lambda", 0.0))),
             scalar_separate_qk=bool(raw.get("scalar_separate_qk")),
             scalar_metric_head_dims=cls._parse_optional_int_tuple(
                 raw.get("scalar_metric_head_dims")
@@ -628,8 +637,13 @@ class AROLanguageModel(nn.Module):
         v_scale: Tensor,
         *,
         frame: EmergentSpatialFrame | None = None,
+        norm_bias_lambda: float = 0.0,
     ) -> Tensor:
-        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
+        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`.
+
+        When `norm_bias_lambda != 0.0`, subtracts `norm_bias_lambda * ||(e_v - mu) / D||^2`
+        before row-minimum gap formation while preserving exact Sim(N) invariance.
+        """
         work_dtype = work_float_dtype(pred_pts.dtype)
         if frame is not None:
             origin = frame.vocab_centroid.to(work_dtype)
@@ -645,11 +659,19 @@ class AROLanguageModel(nn.Module):
         dot = torch.matmul(p_w, e_w.transpose(0, 1))
         p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
         dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
-        return safe_div(dist_sq, denom)
+        d2_hat = safe_div(dist_sq, denom)
+        if abs(norm_bias_lambda) > 0.0:
+            d2_hat = torch.sub(d2_hat, norm_bias_lambda * safe_div(e_sq, denom))
+        return d2_hat
 
     def points_to_log_probs(self, pred_pts: Tensor, v_scale: Tensor) -> Tensor:
         """Convert predicted points `(B, L, C, N)` to normalized next-token log-probs `(B, L, V)`."""
-        d2_hat = self.normalized_vocab_dist_sq(pred_pts, self.token_emb, v_scale)
+        d2_hat = self.normalized_vocab_dist_sq(
+            pred_pts,
+            self.token_emb,
+            v_scale,
+            norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
+        )
         return to_lm_log_probs(
             self._metric_readout_from_d2(d2_hat), already_log_probs=self.outputs_log_probs
         )
@@ -843,6 +865,7 @@ class AROLanguageModel(nn.Module):
         p_sq = (p_w * p_w).sum(dim=-1)
         if self.cfg.readout_mode == "alg_gap":
             gamma = alg_positive(self.log_gamma.to(work_dtype))
+            lam = self.cfg.readout_norm_bias_lambda
             if get_aro_runtime_mode() == "stage2b":
                 return fused_vocab_alg_gap_nll(
                     dot,
@@ -852,18 +875,26 @@ class AROLanguageModel(nn.Module):
                     targets=targets,
                     gamma=gamma,
                     log2_power=self.cfg.readout_log2_power,
+                    norm_bias_lambda=lam,
                 )
-            dist_sq = (
-                p_sq.unsqueeze(-1) + vocab_sq_norms.view(1, 1, -1) - 2.0 * dot
-            ).clamp_min(0.0)
+            e_sq_v = vocab_sq_norms.view(1, 1, -1)
+            dist_sq = (p_sq.unsqueeze(-1) + e_sq_v - 2.0 * dot).clamp_min(0.0)
+            d2_hat = safe_div(dist_sq, vocab_scale_sq)
+            if abs(lam) > 0.0:
+                d2_hat = torch.sub(d2_hat, lam * safe_div(e_sq_v, vocab_scale_sq))
             return alg_gap_nll(
-                safe_div(dist_sq, vocab_scale_sq),
+                d2_hat,
                 targets,
                 gamma,
                 log2_power=self.cfg.readout_log2_power,
             )
-        dist_sq = (p_sq.unsqueeze(-1) + vocab_sq_norms.view(1, 1, -1) - 2.0 * dot).clamp_min(0.0)
+        e_sq_v = vocab_sq_norms.view(1, 1, -1)
+        dist_sq = (p_sq.unsqueeze(-1) + e_sq_v - 2.0 * dot).clamp_min(0.0)
         d2_hat = safe_div(dist_sq, vocab_scale_sq)
+        if abs(self.cfg.readout_norm_bias_lambda) > 0.0:
+            d2_hat = torch.sub(
+                d2_hat, self.cfg.readout_norm_bias_lambda * safe_div(e_sq_v, vocab_scale_sq)
+            )
         logits = self._metric_readout_from_d2(d2_hat)
         return fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
 
@@ -1010,7 +1041,13 @@ class AROLanguageModel(nn.Module):
         pred_pts, emb, frame = self._forward_points(
             token_ids, emb_override=emb_override, recursive_options=recursive_options
         )
-        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, frame.vocab_scale, frame=frame)
+        d2_hat = self.normalized_vocab_dist_sq(
+            pred_pts,
+            emb,
+            frame.vocab_scale,
+            frame=frame,
+            norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
+        )
         return self._metric_probs_from_d2(d2_hat)
 
     def _run_layers_with_diagnostics(
@@ -1068,7 +1105,13 @@ class AROLanguageModel(nn.Module):
             frame,
             options=self._with_struct_points(recursive_options, struct_x),
         )
-        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, frame.vocab_scale, frame=frame)
+        d2_hat = self.normalized_vocab_dist_sq(
+            pred_pts,
+            emb,
+            frame.vocab_scale,
+            frame=frame,
+            norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
+        )
         return LMWorkspaceOutput(
             logits=self._metric_readout_from_d2(d2_hat) if include_log_probs else -d2_hat,
             probs=self._metric_probs_from_d2(d2_hat),
@@ -1111,7 +1154,13 @@ class AROLanguageModel(nn.Module):
         pred_pts, emb, frame = self._forward_points(
             token_ids, emb_override=emb_override, recursive_options=recursive_options
         )
-        d2_hat = self.normalized_vocab_dist_sq(pred_pts, emb, frame.vocab_scale, frame=frame)
+        d2_hat = self.normalized_vocab_dist_sq(
+            pred_pts,
+            emb,
+            frame.vocab_scale,
+            frame=frame,
+            norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
+        )
         return self._metric_readout_from_d2(d2_hat)
 
     @torch.no_grad()

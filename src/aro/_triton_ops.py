@@ -232,7 +232,7 @@ else:
             tl.store(g_d2_ptr + row_off, g_d2, mask=in_bounds)
 
         @triton.jit
-        def _vocab_alg_gap_nll_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+        def _vocab_alg_gap_nll_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
             dot_ptr,
             p_sq_ptr,
             e_sq_ptr,
@@ -244,8 +244,10 @@ else:
             z_out_ptr,
             k_min_ptr,
             vocab_size,
+            norm_bias_lam,
             log2_power: tl.constexpr,
             block_v: tl.constexpr,
+            use_norm_bias: tl.constexpr,
         ):
             row = tl.program_id(0)
             p_i = tl.load(p_sq_ptr + row)
@@ -264,6 +266,9 @@ else:
                 e_v = tl.load(e_sq_ptr + v_idx, mask=v_mask, other=0.0)
                 dist = tl.maximum(p_i + e_v - 2.0 * dot_v, 0.0)
                 d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
+                if use_norm_bias:
+                    u2 = tl.where(den_ok, tl.div_rn(e_v, safe_den), 0.0)
+                    d2 -= norm_bias_lam * u2
                 tile_min = tl.min(tl.where(v_mask, d2, _POS_INF), axis=0)
                 d2_min = tl.minimum(d2_min, tile_min)
 
@@ -279,6 +284,9 @@ else:
                 e_v = tl.load(e_sq_ptr + v_idx, mask=v_mask, other=0.0)
                 dist = tl.maximum(p_i + e_v - 2.0 * dot_v, 0.0)
                 d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
+                if use_norm_bias:
+                    u2 = tl.where(den_ok, tl.div_rn(e_v, safe_den), 0.0)
+                    d2 -= norm_bias_lam * u2
                 gap = tl.maximum(d2 - d2_min, 0.0)
                 x = gap * scale
                 w = tl.div_rn(1.0, 1.0 + x)
@@ -317,13 +325,16 @@ else:
             k_min_ptr,
             g_out_ptr,
             g_dot_ptr,
+            g_e_mat_ptr,
             g_p_sq_ptr,
             row_g_denom_ptr,
             row_g_gamma_ptr,
             n_rows_f,
             vocab_size,
+            norm_bias_lam,
             log2_power: tl.constexpr,
             block_v: tl.constexpr,
+            use_norm_bias: tl.constexpr,
         ):
             row = tl.program_id(0)
             p_i = tl.load(p_sq_ptr + row)
@@ -352,6 +363,9 @@ else:
                 e_v = tl.load(e_sq_ptr + v_idx, mask=v_mask, other=0.0)
                 dist = tl.maximum(p_i + e_v - 2.0 * dot_v, 0.0)
                 d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
+                if use_norm_bias:
+                    u2 = tl.where(den_ok, tl.div_rn(e_v, safe_den), 0.0)
+                    d2 -= norm_bias_lam * u2
                 gap = tl.maximum(d2 - d2_min, 0.0)
                 inv = tl.div_rn(1.0, 1.0 + gap * scale)
                 w = inv
@@ -378,6 +392,9 @@ else:
                 raw = p_i + e_v - 2.0 * dot_v
                 dist = tl.maximum(raw, 0.0)
                 d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
+                if use_norm_bias:
+                    u2 = tl.where(den_ok, tl.div_rn(e_v, safe_den), 0.0)
+                    d2 -= norm_bias_lam * u2
                 gap = tl.maximum(d2 - d2_min, 0.0)
                 inv = tl.div_rn(1.0, 1.0 + gap * scale)
                 w = inv
@@ -399,6 +416,9 @@ else:
                 nan_f32 = tl.div_rn(zero_f32, zero_f32)
                 g_dot_v = tl.where(tgt_valid, -2.0 * g_raw, nan_f32)
                 tl.store(g_dot_ptr + row_base + v_idx, g_dot_v, mask=v_mask)
+                if use_norm_bias:
+                    g_e_v = tl.where(tgt_valid, g_raw - norm_bias_lam * g_dist, nan_f32)
+                    tl.store(g_e_mat_ptr + row_base + v_idx, g_e_v, mask=v_mask)
                 r_psq += tl.sum(g_raw, axis=0)
 
             tgt_valid_row = (tgt >= 0) & (tgt < vocab_size)
@@ -645,10 +665,11 @@ def launch_alg_gap_weights_stats_bwd(  # noqa: PLR0914 # pragma: no cover
     return g_d2, g_beta
 
 
-def launch_vocab_alg_gap_nll_fwd(  # pragma: no cover
+def launch_vocab_alg_gap_nll_fwd(  # noqa: PLR0914 # pragma: no cover
     inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     *,
     log2_power: int,
+    norm_bias_lambda: float = 0.0,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Launch fused vocabulary squared-distance + algebraic-gap NLL forward kernel."""
     dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d = inputs
@@ -659,6 +680,7 @@ def launch_vocab_alg_gap_nll_fwd(  # pragma: no cover
     d2_min = torch.empty((n_rows,), device=dev, dtype=dt)
     z_out = torch.empty((n_rows,), device=dev, dtype=dt)
     k_min = torch.empty((n_rows,), device=dev, dtype=dt)
+    use_nb = abs(norm_bias_lambda) > 0.0
     _ = _vocab_alg_gap_nll_fwd_kernel[(n_rows,)](
         dot_2d,
         p_sq_1d,
@@ -671,8 +693,10 @@ def launch_vocab_alg_gap_nll_fwd(  # pragma: no cover
         z_out,
         k_min,
         vocab_size,
+        _f32_scalar(norm_bias_lambda),
         log2_power=log2_power,
         block_v=1024,
+        use_norm_bias=int(use_nb),
     )
     return nll.mean(), d2_min, z_out, k_min
 
@@ -682,13 +706,16 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
     g_out: Tensor,
     *,
     log2_power: int,
+    norm_bias_lambda: float = 0.0,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Launch fused vocabulary squared-distance + algebraic-gap NLL analytic backward kernel."""
     dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, d2_min, z_out, k_min = saved
     n_rows, vocab_size = dot_2d.shape
     dev = dot_2d.device
     dt = dot_2d.dtype
+    use_nb = abs(norm_bias_lambda) > 0.0
     g_dot = torch.empty_like(dot_2d)
+    g_e_mat = torch.empty_like(dot_2d) if use_nb else g_dot
     g_p_sq = torch.empty_like(p_sq_1d)
     row_g_denom = torch.empty((n_rows,), device=dev, dtype=dt)
     row_g_gamma = torch.empty((n_rows,), device=dev, dtype=dt)
@@ -704,15 +731,18 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
         k_min,
         g_out.reshape(()).contiguous(),
         g_dot,
+        g_e_mat,
         g_p_sq,
         row_g_denom,
         row_g_gamma,
         _f32_scalar(float(n_rows)),
         vocab_size,
+        _f32_scalar(norm_bias_lambda),
         log2_power=log2_power,
         block_v=1024,
+        use_norm_bias=int(use_nb),
     )
-    g_e_sq = (-0.5) * g_dot.sum(dim=0)
+    g_e_sq = g_e_mat.sum(dim=0) if use_nb else (-0.5) * g_dot.sum(dim=0)
     return g_dot, g_p_sq, g_e_sq, row_g_denom.sum(), row_g_gamma.sum()
 
 

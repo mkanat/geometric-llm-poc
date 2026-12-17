@@ -109,6 +109,8 @@ class _AROLMConfigProto(Protocol):
     @property
     def readout_log2_power(self) -> int: ...
     @property
+    def readout_norm_bias_lambda(self) -> float: ...
+    @property
     def attn_weight_norm(self) -> Literal["algebraic", "softmax"]: ...
     @property
     def scalar_separate_qk(self) -> bool: ...
@@ -1126,8 +1128,13 @@ class StaticInferenceSession:
         else:
             dot = torch.matmul(p_w, vocab_t)
         p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
-        dist_sq = (p_sq + self.frame.vocab_sq_norms.view(1, 1, -1) - 2.0 * dot).clamp_min(0.0)
-        return safe_div(dist_sq, self.frame.vocab_scale_sq)
+        e_sq = self.frame.vocab_sq_norms.view(1, 1, -1)
+        dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
+        d2_hat = safe_div(dist_sq, self.frame.vocab_scale_sq)
+        lam = self.model.cfg.readout_norm_bias_lambda
+        if abs(lam) > 0.0:
+            d2_hat = torch.sub(d2_hat, lam * safe_div(e_sq, self.frame.vocab_scale_sq))
+        return d2_hat
 
     def _probs_from_points(self, pred_pts: Tensor) -> Tensor:
         d2_hat = self._d2_hat_from_points(pred_pts)

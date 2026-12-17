@@ -10,15 +10,22 @@ import torch
 from torch.nn import functional as fn
 
 from aro.cli import load_lm_checkpoint
-from aro.geometry import random_orthogonal
+from aro.geometry import (
+    alg_gap_weights,
+    cached_valid_past_mask,
+    random_orthogonal,
+    safe_div,
+)
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
+from aro.qualify import audit_pure_forward_ops
 from aro.recursive_mediator import (
     RecursiveMediatorAROLM,
     RecursiveMediatorBranch,
     RecursiveMediatorConfig,
     RecursiveRunOptions,
     SwapIntervention,
+    exact_weighted_dispersion,
 )
 
 if TYPE_CHECKING:
@@ -564,3 +571,85 @@ def test_evidence_write_gate_decompose_matches_precomputed_trig() -> None:
         _, _, trig_pen, _, _, g_decomp = ev_gate.decompose_write_gate(z_c, d_c, g_norm, d_star, u_disp)
         g_fast = ev_gate.write_gate_from_trig(trig_pen, d_star, u_disp)
         assert float((g_decomp - g_fast).abs().max().item()) < 1e-13
+
+
+def _scaled_exact_disp(
+    alpha: torch.Tensor, values: torch.Tensor, y_out: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    return safe_div(exact_weighted_dispersion(alpha, values, y_out), scale**2)
+
+
+def test_exact_endpoint_dispersion_gradcheck_and_fp64_parity() -> None:
+    """Verify multi-chunk exact dispersion `gradcheck`, `safe_div` scale grads, and FP64 identity."""
+    seed_all(89)
+    seq_len = 20  # Exceeds chunk size (16) to exercise multi-chunk forward & backward
+    a_raw = torch.softmax(torch.randn((2, seq_len, seq_len), dtype=torch.float64), dim=-1).requires_grad_()
+    v_raw = torch.randn((2, seq_len, 16), dtype=torch.float64, requires_grad=True)
+    y_raw = torch.randn((2, seq_len, 16), dtype=torch.float64, requires_grad=True)
+    sc_raw = torch.tensor(1.75, dtype=torch.float64, requires_grad=True)
+
+    assert torch.autograd.gradcheck(_scaled_exact_disp, (a_raw, v_raw, y_raw, sc_raw))
+
+    with torch.no_grad():
+        y_bary = torch.matmul(a_raw, v_raw)
+        u_direct = _scaled_exact_disp(a_raw, v_raw, y_bary, sc_raw)
+        mu_x = v_raw.mean(dim=(0, 1), keepdim=True)
+        v_sq = ((v_raw - mu_x) ** 2).sum(dim=-1)
+        y_sq = ((y_bary - mu_x) ** 2).sum(dim=-1)
+        u_legacy = safe_div(((a_raw * v_sq.unsqueeze(-2)).sum(dim=-1) - y_sq).clamp_min(0.0), sc_raw**2)
+        assert float((u_direct - u_legacy).abs().max().item()) < 1e-14
+
+
+def test_exact_endpoint_dispersion_sharp_fp32_and_purity() -> None:
+    """Verify adversarial sharp algebraic FP32 accuracy and strict FP32 op purity."""
+    seed_all(91)
+    v64 = torch.randn((2, 32, 512), dtype=torch.float64) * 2.0
+    d2_64 = torch.rand((2, 1, 32, 32), dtype=torch.float64) * 0.5 + 0.5
+    d2_64[:, :, :, 0] = 0.0
+    _ = d2_64.requires_grad_()
+    mask_adv = cached_valid_past_mask(32, v64.device)
+    sc64 = torch.tensor(float(v64.std().item()), dtype=torch.float64)
+
+    a64 = alg_gap_weights(d2_64, torch.tensor(25.0, dtype=torch.float64), log2_power=4, mask=mask_adv).squeeze(1)
+    u64 = _scaled_exact_disp(a64, v64, torch.matmul(a64, v64), sc64)
+    backward_loss(u64[:, 2:].sum())
+
+    d2_32 = d2_64.detach().float().requires_grad_()
+    a32 = alg_gap_weights(d2_32, torch.tensor(25.0, dtype=torch.float32), log2_power=4, mask=mask_adv).squeeze(1)
+    v32, sc32 = v64.detach().float(), sc64.detach().float()
+    y32 = torch.matmul(a32, v32)
+    _, op_rep = audit_pure_forward_ops(
+        lambda: _scaled_exact_disp(a32.detach(), v32, y32.detach(), sc32), expected_dtype=torch.float32
+    )
+    assert op_rep.transcendental_ops == ()
+    assert op_rep.unexpected_dtypes == ()
+    u32 = _scaled_exact_disp(a32, v32, y32, sc32)
+    backward_loss(u32[:, 2:].sum())
+    assert float(u32[:, 2:].min().item()) > 0.0
+    assert float((u32[:, 2:].double() - u64[:, 2:]).abs().max().item()) < 1e-6
+    assert d2_32.grad is not None
+    assert d2_64.grad is not None
+    rel_g = float(((d2_32.grad.double() - d2_64.grad) ** 2).sum().item()) / float((d2_64.grad**2).sum().item())
+    assert rel_g**0.5 < 1e-5
+
+
+def test_displacement_transport_preserves_legacy_dispersion() -> None:
+    """Verify displacement-transport ablation retains non-barycentric dispersion semantics."""
+    seed_all(93)
+    ids = torch.tensor([[2, 5, 9, 1, 14, 7], [3, 8, 12, 4, 15, 6]], dtype=torch.long)
+    cfg_disp = RecursiveMediatorConfig(
+        vocab_size=16,
+        num_channels=4,
+        spatial_dim=4,
+        n_construct_rounds=2,
+        n_witness_hops=2,
+        n_struct_heads=2,
+        gate_channels=2,
+        use_displacement_transport=True,
+    )
+    branch_disp = RecursiveMediatorBranch(model_channels=4, cfg=cfg_disp).double()
+    emb = torch.randn((16, 4, 4), dtype=torch.float64)
+    mu_e, sc_e = RecursiveMediatorAROLM.cloud_stats(emb)
+    tr = branch_disp.forward_branch_with_trace(ids, emb, mu_e, sc_e)
+    assert torch.isfinite(tr.hop_traces[0].dispersion).all()
+    assert float(tr.hop_traces[0].dispersion.min().item()) >= 0.0

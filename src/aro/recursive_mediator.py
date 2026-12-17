@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast, final, override
+from typing import TYPE_CHECKING, Protocol, cast, final, override
 
 import torch
 from torch import nn
@@ -61,6 +61,61 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from torch import Tensor
+    from torch.autograd.function import FunctionCtx
+
+
+_DISPERSION_CHUNK_SIZE = 16
+
+
+class _SavedDispersionCtx(Protocol):
+    """Typed view of `FunctionCtx.saved_tensors` for strict type checking."""
+
+    saved_tensors: tuple[Tensor, Tensor, Tensor, Tensor]
+
+
+class _ExactWeightedDispersionFn(torch.autograd.Function):
+    """Cancellation-free chunked weighted dispersion `sum_j alpha_ij ||V_j - Y_i||^2`."""
+
+    @staticmethod
+    @override
+    def forward(ctx: FunctionCtx, alpha: Tensor, values: Tensor, y_out: Tensor) -> Tensor:
+        """Compute non-negative dispersion `(B, L)` without saving `(B, L, L, D)`."""
+        seq_len = int(values.shape[1])
+        d2_parts: list[Tensor] = []
+        for i0 in range(0, seq_len, _DISPERSION_CHUNK_SIZE):
+            i1 = min(seq_len, i0 + _DISPERSION_CHUNK_SIZE)
+            diff = values.unsqueeze(1) - y_out[:, i0:i1].unsqueeze(2)
+            d2_parts.append((diff * diff).sum(dim=-1))
+        d2 = torch.cat(d2_parts, dim=1)
+        out = (alpha * d2).sum(dim=-1)
+        ctx.save_for_backward(alpha, values, y_out, d2)
+        return out
+
+    @staticmethod
+    @override
+    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Propagate exact cancellation-free gradients to `(alpha, values, y_out)`."""
+        alpha, values, y_out, d2 = cast("_SavedDispersionCtx", cast("object", ctx)).saved_tensors
+        grad_out = grad_outputs[0]
+        seq_len = int(values.shape[1])
+        g_unsqueezed = grad_out.unsqueeze(-1)
+        grad_alpha = g_unsqueezed * d2
+        weights = g_unsqueezed * alpha
+        grad_values = torch.zeros_like(values)
+        grad_y_parts: list[Tensor] = []
+        for i0 in range(0, seq_len, _DISPERSION_CHUNK_SIZE):
+            i1 = min(seq_len, i0 + _DISPERSION_CHUNK_SIZE)
+            diff = values.unsqueeze(1) - y_out[:, i0:i1].unsqueeze(2)
+            term = (2.0 * weights[:, i0:i1]).unsqueeze(-1) * diff
+            _ = grad_values.add_(term.sum(dim=1))
+            grad_y_parts.append(-term.sum(dim=2))
+        return grad_alpha, grad_values, torch.cat(grad_y_parts, dim=1)
+
+
+def exact_weighted_dispersion(alpha: Tensor, values: Tensor, y_out: Tensor) -> Tensor:
+    """Compute cancellation-free weighted squared dispersion `sum_j alpha_ij ||V_j - Y_i||^2`."""
+    apply_fn = cast("Callable[[Tensor, Tensor, Tensor], Tensor]", _ExactWeightedDispersionFn.apply)
+    return apply_fn(alpha, values, y_out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1326,19 +1381,25 @@ class ConstructedWitnessLayer(nn.Module):
             torch.matmul(a_inv, state.partner.unsqueeze(1).flatten(-2)).view_as(q_cur),
         )
 
-    @staticmethod
-    def _endpoint_dispersion(alpha: Tensor, values: Tensor, y_out: Tensor, wf: _WitnessFrame) -> Tensor:
+    def _endpoint_dispersion(self, alpha: Tensor, values: Tensor, y_out: Tensor, wf: _WitnessFrame) -> Tensor:
         """Exact dimensionless Euclidean dispersion `sum_j alpha_ij ||V_j - Y_i||^2 / s_X^2`."""
         wd = alpha.dtype
-        mu_x = (
-            wf.mu_x.to(wd).view(1, 1, values.shape[2], values.shape[3])
-            if wf.mu_x is not None
-            else values.to(wd).mean(dim=(0, 1), keepdim=True)
+        scale_sq = wf.scale_x.to(wd) ** 2
+        if self.cfg.use_displacement_transport:
+            # Displacement transport outputs non-barycentric endpoints; preserve legacy semantics.
+            mu_x = (
+                wf.mu_x.to(wd).view(1, 1, values.shape[2], values.shape[3])
+                if wf.mu_x is not None
+                else values.to(wd).mean(dim=(0, 1), keepdim=True)
+            )
+            v_sq = ((values.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
+            y_sq = ((y_out.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
+            mean_v_sq = (alpha.squeeze(1) * v_sq.unsqueeze(-2)).sum(dim=-1)
+            return safe_div((mean_v_sq - y_sq).clamp_min(0.0), scale_sq)
+        disp_raw = exact_weighted_dispersion(
+            alpha.squeeze(1), values.to(wd).flatten(-2), y_out.to(wd).flatten(-2)
         )
-        v_sq = ((values.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
-        y_sq = ((y_out.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
-        mean_v_sq = (alpha.squeeze(1) * v_sq.unsqueeze(-2)).sum(dim=-1)
-        return safe_div((mean_v_sq - y_sq).clamp_min(0.0), wf.scale_x.to(wd) ** 2)
+        return safe_div(disp_raw, scale_sq)
 
     def _select_hop_output(
         self,

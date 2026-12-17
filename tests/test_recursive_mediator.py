@@ -529,6 +529,19 @@ def test_packed_recursive_grad_flow_and_disconnection() -> None:
     assert m_norel.recursive_branch.constructor.sel_p is not None
     assert m_norel.recursive_branch.constructor.sel_p.w_z.grad is None
 
+    # Codex Stage 4c regression check: at `n_rounds=1`, all 8 `sel_u`/`sel_p` projection params
+    # must stay `None` (exact match to unpacked graph; zero spurious AdamW weight-decay updates).
+    seed_all(81)
+    m_r1 = AROLanguageModel(replace(cfg_full, recursive_rounds=1)).double()
+    assert m_r1.recursive_branch is not None
+    mu_1, sc_1 = RecursiveMediatorAROLM.cloud_stats(m_r1.token_emb)
+    tr_r1 = m_r1.recursive_branch.forward_branch_with_trace(ids, m_r1.token_emb, mu_1, sc_1)
+    backward_loss((tr_r1.pred_pts**2).mean() + (tr_r1.match_conf**2).mean())
+    for gate_mod in (m_r1.recursive_branch.constructor.sel_u, m_r1.recursive_branch.constructor.sel_p):
+        assert gate_mod is not None
+        for pname, pval in gate_mod.named_parameters():
+            assert pval.grad is None, f"Expected None grad for {pname} at n_rounds=1"
+
 
 def test_evidence_write_gate_decompose_matches_precomputed_trig() -> None:
     """Verify `decompose_write_gate` and `write_gate_from_trig` agree to FP64 machine precision."""

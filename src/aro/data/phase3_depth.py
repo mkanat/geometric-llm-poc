@@ -69,6 +69,7 @@ type DepthSplit = Literal["train", "dev", "test"]
 type DepthTopologyName = Literal["topo_train_distinct_q", "topo_dev_hub_q", "topo_test_start_cycle_q"]
 type DepthTemplateName = Literal["train_fixed", "train_div1", "train_div2", "unseen_syn0", "unseen_syn1"]
 type DepthLexiconProfile = Literal["tinystories", "fineweb_v3"]
+type UnanswerableBreakMode = Literal["missing_first", "missing_downstream", "mixed"]
 
 SURFACE_DEPTH_GATE_MAX: float = 1.0 / 3.0 + 0.05  # Exact 38 1/3% balanced 3-class threshold
 EQUALIZED_BPE_LENGTHS: tuple[int, int, int] = (48, 49, 50)
@@ -977,6 +978,122 @@ def generate_atomic_syntax_suite(
             DepthWorldGroup(gid, "atomic", split, topo, template_name, 1, tuple(_render_depth_example(sp, tokenizer) for sp in specs))
         )
     return tuple(groups)
+
+
+def _break_required_path_edges(
+    edges: tuple[DepthEdge, ...],
+    req_path: tuple[str, ...],
+    *,
+    break_downstream: bool,
+    step_offset: int,
+) -> tuple[DepthEdge, ...]:
+    """Break one edge on `req_path` (`R -> Q`) and flip one sink `Q -> R` to keep exact (6R, 3Q)."""
+    path_edges = list(itertools.pairwise(req_path))
+    if break_downstream and len(path_edges) > 1:
+        target_pair = path_edges[1 + (step_offset % (len(path_edges) - 1))]
+    else:
+        target_pair = path_edges[0]
+    q_indices = [i for i, e in enumerate(edges) if not e.is_chain]
+    flip_q_idx = q_indices[step_offset % len(q_indices)]
+    out: list[DepthEdge] = []
+    for i, e in enumerate(edges):
+        if e.is_chain and (e.head, e.tail) == target_pair:
+            out.append(DepthEdge(e.head, e.tail, 0, is_chain=False))
+        elif i == flip_q_idx:
+            out.append(DepthEdge(e.head, e.tail, 99, is_chain=True))
+        else:
+            out.append(e)
+    return tuple(out)
+
+
+def _render_unanswerable_example(
+    sp: _VariantBuildSpec,
+    tokenizer: Tokenizer,
+    *,
+    break_downstream: bool,
+    step_offset: int,
+    expected_len: int,
+) -> DepthExample:
+    tmpl = get_depth_templates(sp.lexicon_profile)[sp.template_name]
+    terminals = frozenset(sp.candidates)
+    _, req_path = solve_unique_shortest_path(sp.edges, sp.queried_entity, terminals)
+    broken = _break_required_path_edges(
+        sp.edges, req_path, break_downstream=break_downstream, step_offset=step_offset
+    )
+    if _find_unique_path_or_none(broken, sp.queried_entity, terminals) is not None:
+        raise ValueError(f"Unanswerable break still left a valid path for {sp.example_id}")
+    clauses = tuple(
+        _format_edge_clause(broken[e_idx], tmpl, modified=(pos in sp.mod_indices))
+        for pos, e_idx in enumerate(sp.order)
+    )
+    context_text = " ".join(clauses)
+    query_text = tmpl.query_fmt.format(x=sp.queried_entity)
+    prompt = f"{context_text} {query_text}"
+    cand_ids = verify_candidate_tokenization(tokenizer, prompt, sp.candidates)
+    ctx_ids = tokenizer.encode(context_text).ids
+    full_ids = tokenizer.encode(prompt).ids
+    q_ids = tokenizer.encode(" " + query_text).ids
+    if len(full_ids) != len(ctx_ids) + len(q_ids) or len(full_ids) != expected_len:
+        raise ValueError(f"Unanswerable length/boundary mismatch on {sp.example_id}: got {len(full_ids)}")
+    mode_tag = "down" if (break_downstream and sp.depth > 1) else "first"
+    return DepthExample(
+        example_id=f"{sp.example_id}_unans_{mode_tag}",
+        group_id=sp.group_id,
+        panel=f"U{sp.depth}_{mode_tag}",
+        split=sp.split,
+        topology=sp.topology,
+        template_family=sp.template_name,
+        depth=sp.depth,
+        unrelated_clauses=sp.unrelated_clauses,
+        variant_index=sp.variant_index,
+        prompt=prompt,
+        context_text=context_text,
+        query_text=query_text,
+        clauses=clauses,
+        queried_entity=sp.queried_entity,
+        correct_answer="",
+        foil_answer="",
+        candidates=sp.candidates,
+        correct_token_id=0,
+        foil_token_id=0,
+        candidate_token_ids=cand_ids,
+        token_ids=tuple(int(t) for t in full_ids),
+        context_tokens=len(ctx_ids),
+        query_tokens=len(q_ids),
+        total_tokens=len(full_ids),
+        num_clauses=len(clauses),
+        edges=broken,
+        required_path=(),
+    )
+
+
+def generate_unanswerable_depth_suite(
+    cfg: DepthSuiteConfig,
+    tokenizer: Tokenizer,
+    *,
+    break_mode: UnanswerableBreakMode = "mixed",
+) -> tuple[DepthExample, ...]:
+    """Generate path-broken unanswerable worlds preserving queried entity, 48/49/50 lengths, and (6R, 3Q)."""
+    if cfg.depth not in {1, 2, 3}:
+        raise ValueError(f"depth must be in {{1, 2, 3}}, got {cfg.depth}")
+    if cfg.num_groups < 4 or cfg.num_groups % 4 != 0:
+        raise ValueError(f"num_groups must be a positive multiple of 4, got {cfg.num_groups}")
+    out: list[DepthExample] = []
+    for idx in range(cfg.num_groups):
+        gid = f"U{cfg.depth}_{cfg.split}_{cfg.template_name}_g{idx:04d}"
+        gen = _seeded_gen("unans_eq", cfg.split, cfg.template_name, cfg.depth, cfg.seed, idx)
+        specs, _topo, expected_len = _make_eq_specs(cfg, gid, idx, gen)
+        sp = specs[0]
+        use_down = (
+            break_mode == "missing_downstream"
+            or (break_mode == "mixed" and cfg.depth > 1 and (idx % 2 == 1))
+        )
+        out.append(
+            _render_unanswerable_example(
+                sp, tokenizer, break_downstream=use_down, step_offset=idx, expected_len=expected_len
+            )
+        )
+    return tuple(out)
 
 
 def _length_hist_by_depth(examples: tuple[DepthExample, ...]) -> dict[int, dict[int, int]]:

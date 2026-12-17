@@ -830,19 +830,20 @@ class RecursiveMediatorLayer(nn.Module):
         return g.scores_to_weights(g.packed_z_sq(z_self, z_st, gate.norm_sq.dtype), gate.norm_sq, pen_g)
 
     def _eval_packed_gates(
-        self, ctx: _RoundContext, gate: _StructGateInputs, *, pack_parent_gate: bool
+        self, ctx: _RoundContext, gate: _StructGateInputs, *, pack_addr_gates: tuple[bool, bool]
     ) -> _PackedGateWeights:
         """Evaluate all connected structural candidate gates and `sel_d` projections in 2 GEMMs."""
         all_gates = self._active_candidate_gates()
         all_pens = self._build_gate_penalties(ctx, gate.norm_sq)
-        # Keep gates whose outputs are disconnected under ablation flags (`use_relation_match=False`
-        # or `recursive_access=False`) outside the packed weight concat so `param.grad is None`
-        # remains bit-for-bit identical to the unpacked graph.
+        # Keep gates whose outputs are disconnected under ablation flags (`use_relation_match=False`,
+        # `recursive_access=False`, or `n_rounds=1`) outside the packed weight concat so
+        # `param.grad is None` remains bit-for-bit identical to the unpacked graph.
         packed_idx = [
             idx
             for idx in range(len(all_gates))
             if not (idx == 2 and not self.cfg.use_relation_match)
-            and not (idx == 4 and not pack_parent_gate)
+            and not (idx == 3 and not pack_addr_gates[0])
+            and not (idx == 4 and not pack_addr_gates[1])
         ]
         z_self_all, z_st_all = self._project_packed_gate_tensors(tuple(all_gates[i] for i in packed_idx), gate)
         bsz, seq_len, dim = gate.batch_seq_dim
@@ -989,13 +990,13 @@ class RecursiveMediatorLayer(nn.Module):
         *,
         source: MediatorState,
         frame: _RoundFrame,
-        pack_parent_gate: bool = True,
+        pack_addr_gates: tuple[bool, bool] = (True, True),
     ) -> tuple[MediatorState, RecursiveRoundTrace]:
         """Run one pure sec. 18 round and return `(new_state, round_trace)`."""
         rows = self._build_round_rows(state, frame)
         ctx = self._retrieve_context(state, source, rows, frame)
         gate = self._build_gate_inputs(state, ctx, rows, frame)
-        packed = self._eval_packed_gates(ctx, gate, pack_parent_gate=pack_parent_gate)
+        packed = self._eval_packed_gates(ctx, gate, pack_addr_gates=pack_addr_gates)
         new_desc = self.sel_d.select(frame.z0, state.description, ctx, gate, packed.z_st_d)
         new_e, new_s, new_r, r_trace = self._update_identity_points(state, source, ctx, frame, packed)
         new_u, new_p, new_vp = self._update_addresses(state, ctx, packed)
@@ -1019,11 +1020,11 @@ class RecursiveMediatorLayer(nn.Module):
         *,
         source: MediatorState,
         frame: _RoundFrame,
-        pack_parent_gate: bool = True,
+        pack_addr_gates: tuple[bool, bool] = (True, True),
     ) -> MediatorState:
         """Run one pure sec. 18 strictly causal, entity-blind, Sim(N)-equivariant round."""
         new_state, _ = self.forward_with_trace(
-            state, source=source, frame=frame, pack_parent_gate=pack_parent_gate
+            state, source=source, frame=frame, pack_addr_gates=pack_addr_gates
         )
         return new_state
 
@@ -1606,7 +1607,7 @@ class RecursiveMediatorAROLM(nn.Module):
                 state,
                 source=state if opt.recursive_access else base_state,
                 frame=frame,
-                pack_parent_gate=opt.recursive_access,
+                pack_addr_gates=(rounds > 1, opt.recursive_access and rounds > 1),
             )
             if opt.swap is not None and opt.swap.round_index == r_idx:
                 state = self.apply_swap(state, opt.swap)
@@ -1843,12 +1844,13 @@ class RecursiveMediatorBranch(nn.Module):
             if (use_compiled and self._compiled_ctor_fn is not None)
             else self.constructor.forward_with_trace
         )
+        addr_pack = (rounds > 1, opt.recursive_access and rounds > 1)
         for r_idx in range(rounds):
             state, r_trace = ctor_fn(
                 state,
                 source=state if opt.recursive_access else base_state,
                 frame=frame,
-                pack_parent_gate=opt.recursive_access,
+                pack_addr_gates=addr_pack,
             )
             if opt.swap is not None and opt.swap.round_index == r_idx:
                 state = RecursiveMediatorAROLM.apply_swap(state, opt.swap)

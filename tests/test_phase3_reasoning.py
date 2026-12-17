@@ -27,6 +27,7 @@ from aro.data.phase3_depth import (
     generate_atomic_syntax_suite,
     generate_equalized_depth_suite,
     generate_sc_multi_suite,
+    generate_unanswerable_depth_suite,
     generate_variable_unrelated_suite,
     get_depth_templates,
     solve_unique_shortest_path,
@@ -581,3 +582,53 @@ def test_step3b_fineweb_v3_profile_certified_and_shortcut_free() -> None:
             assert len(
                 generate_atomic_syntax_suite("test", 2, cur_tok, template_name=tname, seed=42, lexicon_profile="fineweb_v3")
             ) == 2
+        for d in (1, 2, 3):
+            u_exs = generate_unanswerable_depth_suite(
+                DepthSuiteConfig("dev", d, 8, "train_fixed", seed=42, lexicon_profile="fineweb_v3"),
+                cur_tok,
+                break_mode="mixed",
+            )
+            assert len(u_exs) == 8
+            assert all(
+                ex.correct_answer == ""
+                and ex.required_path == ()
+                and ex.num_clauses == 9
+                and ex.total_tokens in EQUALIZED_BPE_LENGTHS
+                and sum(1 for e in ex.edges if e.is_chain) == 6
+                and any(cl.startswith(f"The {ex.queried_entity} ") for cl in ex.clauses)
+                for ex in u_exs
+            )
+            if d > 1:
+                assert {ex.panel for ex in u_exs} == {f"U{d}_first", f"U{d}_down"}
+            else:
+                assert {ex.panel for ex in u_exs} == {"U1_first"}
+
+
+def _fake_path(*_args: object, **_kwargs: object) -> tuple[str, tuple[str, ...]]:
+    return ("cat", ("dog", "cat"))
+
+
+def test_step3b_unanswerable_error_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover validation and symbolic-failure branches of `generate_unanswerable_depth_suite`."""
+    tok = _make_fineweb_wordlevel_tokenizer()
+    with pytest.raises(ValueError, match="depth must be"):
+        _ = generate_unanswerable_depth_suite(DepthSuiteConfig("dev", 4, 4, lexicon_profile="fineweb_v3"), tok)
+    with pytest.raises(ValueError, match="multiple of 4"):
+        _ = generate_unanswerable_depth_suite(DepthSuiteConfig("dev", 2, 3, lexicon_profile="fineweb_v3"), tok)
+
+    monkeypatch.setattr(p3d, "_find_unique_path_or_none", _fake_path)
+    with pytest.raises(ValueError, match="valid path"):
+        _ = generate_unanswerable_depth_suite(DepthSuiteConfig("dev", 2, 4, lexicon_profile="fineweb_v3"), tok)
+    monkeypatch.undo()
+
+    orig_encode = tok.encode
+
+    def _bad_encode(txt: str) -> object:
+        res = orig_encode(txt)
+        if txt.startswith(" When"):
+            return _FakeEnc([*res.ids, 999])
+        return res
+
+    monkeypatch.setattr(tok, "encode", _bad_encode)
+    with pytest.raises(ValueError, match="length/boundary mismatch"):
+        _ = generate_unanswerable_depth_suite(DepthSuiteConfig("dev", 2, 4, lexicon_profile="fineweb_v3"), tok)

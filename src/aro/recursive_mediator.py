@@ -799,7 +799,10 @@ class RecursiveMediatorLayer(nn.Module):
             ],
             dim=1,
         ).to(dt)
-        z_st_all = torch.bmm(p_rows, w_st_all.transpose(1, 2)).view(h_s, bsz, seq_len, dim, -1, g_ch)
+        z_st_all = torch.stack(
+            [fn.linear(p_rows[h], w_st_all[h]) for h in range(h_s)],
+            dim=0,
+        ).view(h_s, bsz, seq_len, dim, -1, g_ch)
         return z_self_all, z_st_all
 
     def _eval_single_gate(
@@ -819,7 +822,7 @@ class RecursiveMediatorLayer(nn.Module):
             .to(dt)
         )
         z_st = (
-            torch.bmm(p_rows, w_st.transpose(1, 2))
+            torch.stack([fn.linear(p_rows[h], w_st[h]) for h in range(h_s)], dim=0)
             .view(h_s, bsz, seq_len, dim, g.struct_mult, g_ch)
             .permute(1, 2, 3, 4, 0, 5)
             .reshape(bsz, seq_len, dim, g.struct_mult * h_s, g_ch)

@@ -19,13 +19,13 @@ from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     backward_loss,
     build_adamw,
+    clip_and_step_optimizer,
     configure_cpu_threads,
     configure_highest_precision,
     module_device,
     resolve_device,
     resolve_precision_dtype,
     seed_all,
-    step_optimizer,
 )
 
 if TYPE_CHECKING:
@@ -652,8 +652,7 @@ def _run_train_step(
         loss = runner.loss_fn(xb_dev, yb_dev)
         backward_loss(loss)
         loss = loss.detach()
-    _ = torch.nn.utils.clip_grad_norm_(runner.model.parameters(), cfg.grad_clip)
-    step_optimizer(runner.opt)
+    _ = clip_and_step_optimizer(runner.opt, list(runner.model.parameters()), cfg.grad_clip)
     return loss
 
 

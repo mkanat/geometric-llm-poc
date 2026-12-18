@@ -38,13 +38,13 @@ from aro.nn_utils import (
     adamw_is_fused,
     backward_loss,
     build_model_optimizer,
+    clip_and_step_optimizer,
     configure_cpu_threads,
     configure_highest_precision,
     ensure_adamw_fused_flag,
     resolve_device,
     resolve_precision_dtype,
     seed_all,
-    step_optimizer,
 )
 from aro.telemetry import uncapped_ppl
 from aro.train.train_lm import (
@@ -183,9 +183,9 @@ class ScalingJobSpec:
                 f"Unsupported batch_reader_mode {reader_raw!r}; expected 'contiguous' or 'strided'"
             )
         opt_raw = str(raw.get("optimizer_mode", "adamw"))
-        if opt_raw not in {"adamw", "per_point_rms_adamw"}:
+        if opt_raw not in {"adamw", "per_point_rms_adamw", "muon_adamw"}:
             raise ValueError(
-                f"Unsupported optimizer_mode {opt_raw!r}; expected 'adamw' or 'per_point_rms_adamw'"
+                f"Unsupported optimizer_mode {opt_raw!r}; expected 'adamw', 'per_point_rms_adamw', or 'muon_adamw'"
             )
         emb_wd_raw = raw.get("emb_weight_decay")
         raw_ms = cast("list[object]", raw.get("milestone_steps", []))
@@ -212,7 +212,11 @@ class ScalingJobSpec:
             cooldown_steps=int(str(raw.get("cooldown_steps", 0))),
             weight_decay=float(str(raw.get("weight_decay", 0.05))),
             emb_weight_decay=float(str(emb_wd_raw)) if emb_wd_raw is not None else None,
-            optimizer_mode="per_point_rms_adamw" if opt_raw == "per_point_rms_adamw" else "adamw",
+            optimizer_mode=(
+                "per_point_rms_adamw"
+                if opt_raw == "per_point_rms_adamw"
+                else ("muon_adamw" if opt_raw == "muon_adamw" else "adamw")
+            ),
             beta2=float(str(raw.get("beta2", 0.999))),
             grad_clip=float(str(raw.get("grad_clip", 1.0))),
             precision="fp64" if prec_raw == "fp64" else "fp32",
@@ -843,8 +847,7 @@ def _execute_step_update(
         loss_t = rt.graph_runner.forward_backward_accum(microbatches)
     else:
         loss_t = _eager_accum_step(rt.loss_fn, rt.opt, microbatches, rt.dev)
-    grad_norm_t = torch.nn.utils.clip_grad_norm_(rt.trainable_params, spec.grad_clip).detach()
-    step_optimizer(rt.opt)
+    grad_norm_t = clip_and_step_optimizer(rt.opt, rt.trainable_params, spec.grad_clip)
     return loss_t, grad_norm_t, lr_now, next_cursor, eod_count
 
 

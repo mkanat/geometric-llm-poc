@@ -19,7 +19,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, cast
 
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Tokenizer
 
 from aro.data.scaling_corpus import EOD_MARKER, sha256_file
 
@@ -171,6 +171,8 @@ def verify_byte_roundtrip_cases(
 
 
 def _fit_and_save_byte_bpe(selected: Sequence[str], output_path: Path, vocab_size: int) -> tuple[str, list[str]]:
+    from tokenizers import decoders, models, pre_tokenizers, trainers  # noqa: PLC0415
+
     fit_hasher = hashlib.sha256()
     for doc in selected:
         fit_hasher.update(doc.encode())

@@ -627,7 +627,7 @@ def build_modal_image() -> modal.Image:
     """Build the Python 3.15 CUDA image with container-local strict IEEE Inductor/Triton caches."""
     return (
         modal.Image.debian_slim(python_version="3.15")
-        .uv_pip_install("torch==2.15.0", "numpy", "tokenizers", "tqdm")
+        .uv_pip_install("torch==2.16.0", "numpy", "tokenizers>=0.23.3,<1.0", "tqdm")
         .env(
             {
                 "TRITON_DEFAULT_FP_FUSION": "0",

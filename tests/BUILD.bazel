@@ -281,6 +281,24 @@ py_test(
 )
 
 py_test(
+    name = "test_hopper_kernels",
+    size = "small",
+    srcs = ["test_hopper_kernels.py"],
+    deps = [
+        "//src/aro:_triton_ops",
+        "//src/aro:geometry",
+        "//src/aro:kernels",
+        "//src/aro:layers",
+        "//src/aro:nn_utils",
+        "//src/aro/data:phase3_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:scaling_runner",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_inference",
     size = "small",
     srcs = ["test_inference.py"],
@@ -669,6 +687,7 @@ pyright_test(
         ":test_eval_scaling",
         ":test_eval_stats",
         ":test_geom_learn",
+        ":test_hopper_kernels",
         ":test_inference",
         ":test_inference_stage_b2",
         ":test_invariants",

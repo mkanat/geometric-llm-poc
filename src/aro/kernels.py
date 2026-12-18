@@ -39,8 +39,14 @@ from aro._triton_ops import (
     launch_affine_overwrite_weights_fwd,
     launch_alg_gap_weights_stats_bwd,
     launch_alg_gap_weights_stats_fwd,
+    launch_causal_prefix_mean_d2_bwd,
+    launch_causal_prefix_mean_d2_fwd,
     launch_exact_pairwise_dist_sq_bwd,
     launch_exact_pairwise_dist_sq_fwd,
+    launch_flash_alg_attn_bwd,
+    launch_flash_alg_attn_fwd,
+    launch_geom_equiv_block_bwd,
+    launch_geom_equiv_block_fwd,
     launch_rational_swiglu_packed,
     launch_strict_adamw,
     launch_vocab_alg_gap_nll_bwd,
@@ -57,6 +63,7 @@ from aro.geometry import (
     cached_causal_mask,
     cached_pos0_mask,
     cached_valid_past_mask,
+    causal_prefix_rms_scale,
     pairwise_point_dist_sq,
     rational_sigmoid,
     safe_div,
@@ -76,6 +83,9 @@ type GapMaskMode = Literal["none", "causal", "strict_past"]
 STAGE2B_PURE_FORWARD_CUSTOM_OPS: tuple[str, ...] = (
     "aro::rational_swiglu_packed_fwd",
     "aro::alg_gap_weights_stats_fwd",
+    "aro::causal_prefix_mean_d2_fwd",
+    "aro::geom_equiv_block_fwd",
+    "aro::flash_alg_attn_fwd",
     "aro::exact_pairwise_dist_sq_fwd",
     "aro::affine_overwrite_weights_fwd",
 )
@@ -84,15 +94,37 @@ STAGE2B_LOSS_ONLY_CUSTOM_OPS: tuple[str, ...] = ("aro::vocab_alg_gap_nll_fwd",)
 _RUNTIME_MODE: contextvars.ContextVar[ARORuntimeMode] = contextvars.ContextVar(
     "aro_runtime_mode", default="reference"
 )
+_FAST_DIST_BWD: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aro_fast_dist_bwd", default=False
+)
+_PREFIX_SCAN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aro_prefix_scan", default=True
+)
+_FLASH_ALG_ATTN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aro_flash_alg_attn", default=False
+)
+_GEOM_BLOCK_FUSION: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aro_geom_block_fusion", default=False
+)
+_BF16_ATTN_SV: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aro_bf16_attn_sv", default=False
+)
 _TRITON_LAUNCH_COUNTS: dict[str, int] = {
     "rational_swiglu_fwd": 0,
     "rational_swiglu_bwd": 0,
     "alg_gap_fwd": 0,
     "alg_gap_bwd": 0,
+    "causal_prefix_scale_fwd": 0,
+    "causal_prefix_scale_bwd": 0,
+    "geom_block_fwd": 0,
+    "geom_block_bwd": 0,
+    "flash_alg_attn_fwd": 0,
+    "flash_alg_attn_bwd": 0,
     "vocab_nll_fwd": 0,
     "vocab_nll_bwd": 0,
     "exact_dist_fwd": 0,
     "exact_dist_bwd": 0,
+    "exact_dist_bwd_fast": 0,
     "affine_ow_fwd": 0,
     "affine_ow_bwd": 0,
     "strict_adamw": 0,
@@ -107,7 +139,6 @@ _MASK_MODE_TO_INT: dict[GapMaskMode, int] = {
     "causal": 1,
     "strict_past": 2,
 }
-_MAX_TRITON_GAP_SEQ_LEN = 2048
 _FALLBACK_DIST_CHUNK_ELEMS = 8_000_000
 
 _TORCH_C_MOD = importlib.import_module("torch._C")
@@ -153,6 +184,17 @@ class _VocabBwdCtx(_AutogradCtx, Protocol):
 
 class _AffineBwdCtx(_AutogradCtx, Protocol):
     rows_per_head: int
+
+
+class _GeomBlockBwdCtx(_AutogradCtx, Protocol):
+    has_dg: bool
+
+
+class _FlashAlgAttnBwdCtx(_AutogradCtx, Protocol):
+    log2_power: int
+    use_bipolar: bool
+    use_subquad_time: bool
+    bf16_sv: bool
 
 
 class _CustomOpHandle(Protocol):
@@ -201,6 +243,106 @@ def aro_runtime_mode(mode: ARORuntimeMode) -> Generator[None]:
         yield
     finally:
         _RUNTIME_MODE.reset(token)
+
+
+def get_fast_dist_bwd() -> bool:
+    """Return whether opt-in centered-GEMM distance backward is active."""
+    return _FAST_DIST_BWD.get()
+
+
+def set_fast_dist_bwd(enabled: bool) -> None:  # noqa: FBT001
+    """Enable or disable opt-in centered-GEMM distance backward (reference keeps compensated)."""
+    _ = _FAST_DIST_BWD.set(enabled)
+
+
+@contextmanager
+def fast_dist_bwd_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
+    """Temporarily toggle centered-GEMM distance backward."""
+    token = _FAST_DIST_BWD.set(enabled)
+    try:
+        yield
+    finally:
+        _FAST_DIST_BWD.reset(token)
+
+
+def get_prefix_scan() -> bool:
+    """Return whether O(L) causal prefix RMS scale scan is enabled in Stage 2b."""
+    return _PREFIX_SCAN.get()
+
+
+def set_prefix_scan(enabled: bool) -> None:  # noqa: FBT001
+    """Enable or disable O(L) causal prefix RMS scale scan in Stage 2b."""
+    _ = _PREFIX_SCAN.set(enabled)
+
+
+@contextmanager
+def prefix_scan_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
+    """Temporarily toggle O(L) causal prefix RMS scale scan."""
+    token = _PREFIX_SCAN.set(enabled)
+    try:
+        yield
+    finally:
+        _PREFIX_SCAN.reset(token)
+
+
+def get_flash_alg_attn() -> bool:
+    """Return whether 2-pass tiled SRAM Flash-Algebraic attention is enabled in Stage 2b."""
+    return _FLASH_ALG_ATTN.get()
+
+
+def set_flash_alg_attn(enabled: bool) -> None:  # noqa: FBT001
+    """Enable or disable 2-pass tiled SRAM Flash-Algebraic attention in Stage 2b."""
+    _ = _FLASH_ALG_ATTN.set(enabled)
+
+
+@contextmanager
+def flash_alg_attn_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
+    """Temporarily toggle 2-pass tiled SRAM Flash-Algebraic attention."""
+    token = _FLASH_ALG_ATTN.set(enabled)
+    try:
+        yield
+    finally:
+        _FLASH_ALG_ATTN.reset(token)
+
+
+def get_geom_block_fusion() -> bool:
+    """Return whether fused Triton `GeometricEquivariantBlock` is enabled in Stage 2b."""
+    return _GEOM_BLOCK_FUSION.get()
+
+
+def set_geom_block_fusion(enabled: bool) -> None:  # noqa: FBT001
+    """Enable or disable fused Triton `GeometricEquivariantBlock` in Stage 2b."""
+    _ = _GEOM_BLOCK_FUSION.set(enabled)
+
+
+@contextmanager
+def geom_block_fusion_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
+    """Temporarily toggle fused Triton `GeometricEquivariantBlock`."""
+    token = _GEOM_BLOCK_FUSION.set(enabled)
+    try:
+        yield
+    finally:
+        _GEOM_BLOCK_FUSION.reset(token)
+
+
+def get_bf16_attn_sv() -> bool:
+    """Return whether BF16 Tensor Core scalar attention value aggregation is enabled."""
+    return _BF16_ATTN_SV.get()
+
+
+def set_bf16_attn_sv(enabled: bool) -> None:  # noqa: FBT001
+    """Enable or disable BF16 Tensor Core scalar attention value aggregation."""
+    _ = _BF16_ATTN_SV.set(enabled)
+
+
+@contextmanager
+def bf16_attn_sv_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
+    """Temporarily toggle BF16 Tensor Core scalar attention value aggregation."""
+    token = _BF16_ATTN_SV.set(enabled)
+    try:
+        yield
+    finally:
+        _BF16_ATTN_SV.reset(token)
 
 
 def triton_kernels_available() -> bool:
@@ -316,7 +458,7 @@ def _fake_alg_gap_weights_stats_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cove
     n_rows = d2_2d.shape[0]
     stat_n = n_rows if compute_stats else 0
     return (
-        torch.empty_like(d2_2d),
+        d2_2d.new_empty(d2_2d.shape),
         d2_2d.new_empty((n_rows,)),
         d2_2d.new_empty((stat_n,)),
         d2_2d.new_empty((stat_n,)),
@@ -385,7 +527,7 @@ def _fake_alg_gap_weights_stats_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cove
         has_g_md,
         has_g_md2,
     )
-    return torch.empty_like(d2_2d), torch.empty_like(beta_1d)
+    return d2_2d.new_empty(d2_2d.shape), beta_1d.new_empty(beta_1d.shape)
 
 
 _OP_ALG_GAP_BWD = cast(
@@ -549,11 +691,11 @@ def _fake_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     _ = (targets_1d, d2_min, z_out, k_min, g_out, log2_power, norm_bias_lambda)
     return (
-        torch.empty_like(dot_2d),
-        torch.empty_like(p_sq_1d),
-        torch.empty_like(e_sq_1d),
-        torch.empty_like(denom_0d),
-        torch.empty_like(gamma_0d),
+        dot_2d.new_empty(dot_2d.shape),
+        p_sq_1d.new_empty(p_sq_1d.shape),
+        e_sq_1d.new_empty(e_sq_1d.shape),
+        denom_0d.new_empty(denom_0d.shape),
+        gamma_0d.new_empty(gamma_0d.shape),
     )
 
 
@@ -686,12 +828,98 @@ def _fake_exact_pairwise_dist_sq_fwd(q_3d: Tensor, k_3d: Tensor, causal: bool) -
     return q_3d.new_empty((q_3d.shape[0], q_3d.shape[1], k_3d.shape[1]))
 
 
+def _impl_causal_prefix_mean_d2_fwd(u_3d: torch.Tensor) -> torch.Tensor:  # pragma: no cover
+    _record_triton_launch("causal_prefix_scale_fwd")
+    return launch_causal_prefix_mean_d2_fwd(u_3d.contiguous())
+
+
+def _fake_causal_prefix_mean_d2_fwd(u_3d: Tensor) -> Tensor:  # pragma: no cover
+    return u_3d.new_empty((u_3d.shape[0], u_3d.shape[1]))
+
+
+def _impl_causal_prefix_mean_d2_bwd(
+    u_3d: torch.Tensor, g_out_2d: torch.Tensor
+) -> torch.Tensor:  # pragma: no cover
+    _record_triton_launch("causal_prefix_scale_bwd")
+    return launch_causal_prefix_mean_d2_bwd(u_3d.contiguous(), g_out_2d.contiguous())
+
+
+def _fake_causal_prefix_mean_d2_bwd(u_3d: Tensor, g_out_2d: Tensor) -> Tensor:  # pragma: no cover
+    _ = g_out_2d
+    return u_3d.new_empty(u_3d.shape)
+
+
+_OP_CAUSAL_PREFIX_D2_BWD = cast(
+    "Callable[[Tensor, Tensor], Tensor]",
+    _register_custom_op(
+        "aro::causal_prefix_mean_d2_bwd",
+        _impl_causal_prefix_mean_d2_bwd,
+        _fake_causal_prefix_mean_d2_bwd,
+    ),
+)
+
+
+def _setup_causal_prefix_mean_d2(  # pragma: no cover
+    ctx: object, inputs: tuple[Tensor], output: Tensor
+) -> None:
+    _ = output
+    cast("_AutogradCtx", ctx).save_for_backward(inputs[0])
+
+
+def _bwd_causal_prefix_mean_d2(ctx: object, g_out: Tensor) -> tuple[Tensor]:  # pragma: no cover
+    (u_3d,) = cast("_AutogradCtx", ctx).saved_tensors
+    return (_OP_CAUSAL_PREFIX_D2_BWD(u_3d, g_out),)
+
+
+_OP_CAUSAL_PREFIX_D2_FWD = cast(
+    "Callable[[Tensor], Tensor]",
+    _register_custom_op(
+        "aro::causal_prefix_mean_d2_fwd",
+        _impl_causal_prefix_mean_d2_fwd,
+        _fake_causal_prefix_mean_d2_fwd,
+        bwd_impl=_bwd_causal_prefix_mean_d2,
+        setup_ctx=_setup_causal_prefix_mean_d2,
+    ),
+)
+
+
+def fused_causal_prefix_rms_scale(
+    u: Tensor,
+    *,
+    causal: bool = False,
+    ref_scale: Tensor | None = None,
+    ref_weight: float = 1e-4,
+) -> Tensor:
+    """Compute exact O(L) Sim(N)-equivariant RMS pairwise scale using Triton Welford on CUDA FP32."""
+    if causal and u.numel() > 0:
+        work_dtype = work_float_dtype(u.dtype)
+        u_flat = u.flatten(-2).to(work_dtype)
+        if _can_use_triton_fp32_cuda(u_flat):  # pragma: no cover
+            lead = u_flat.shape[:-2]
+            seq_len, d_dim = int(u_flat.shape[-2]), int(u_flat.shape[-1])
+            mean_d2 = _OP_CAUSAL_PREFIX_D2_FWD(u_flat.reshape(-1, seq_len, d_dim)).reshape(
+                *lead, seq_len
+            )
+            return causal_prefix_rms_scale(
+                u,
+                causal=True,
+                ref_scale=ref_scale,
+                ref_weight=ref_weight,
+                mean_d2_override=mean_d2,
+            )
+    return causal_prefix_rms_scale(u, causal=causal, ref_scale=ref_scale, ref_weight=ref_weight)
+
+
 def _impl_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     q_3d: torch.Tensor,
     k_3d: torch.Tensor,
     grad_out: torch.Tensor,
     causal: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if get_fast_dist_bwd():
+        _record_triton_launch("exact_dist_bwd_fast")
+        g_eff = grad_out.tril() if causal else grad_out
+        return exact_pairwise_dist_sq_bwd_centered_ref(q_3d, k_3d, g_eff)
     _record_triton_launch("exact_dist_bwd")
     return launch_exact_pairwise_dist_sq_bwd(
         q_3d.contiguous(), k_3d.contiguous(), grad_out.resolve_neg(), causal=causal
@@ -768,7 +996,7 @@ def _fake_affine_overwrite_weights_fwd(  # pragma: no cover
     rows_per_head: int,
 ) -> tuple[Tensor, Tensor]:
     _ = (beta_1d, tau_0d, rows_per_head)
-    return torch.empty_like(d2_2d), torch.empty_like(d2_2d)
+    return d2_2d.new_empty(d2_2d.shape), d2_2d.new_empty(d2_2d.shape)
 
 
 def _impl_affine_overwrite_weights_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
@@ -804,7 +1032,7 @@ def _fake_affine_overwrite_weights_bwd(  # noqa: PLR0913, PLR0917 # pragma: no c
     rows_per_head: int,
 ) -> tuple[Tensor, Tensor, Tensor]:
     _ = (w_2d, suf_2d, g_w_2d, rows_per_head)
-    return torch.empty_like(d2_2d), torch.empty_like(beta_1d), torch.empty_like(tau_0d)
+    return d2_2d.new_empty(d2_2d.shape), beta_1d.new_empty(beta_1d.shape), tau_0d.new_empty(tau_0d.shape)
 
 
 _OP_AFFINE_OW_BWD = cast(
@@ -853,6 +1081,836 @@ _OP_AFFINE_OW_FWD = cast(
         setup_ctx=_setup_affine_overwrite_weights,
     ),
 )
+
+
+def _impl_geom_equiv_block_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    x_3d: torch.Tensor,
+    vc_3d: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    g1_w: torch.Tensor,
+    g1_b: torch.Tensor,
+    g2_w: torch.Tensor,
+    res_alpha: torch.Tensor,
+    dg1_2d: torch.Tensor,
+    dg2_2d: torch.Tensor,
+    has_dg: bool,  # noqa: FBT001
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _record_triton_launch("geom_block_fwd")
+    return launch_geom_equiv_block_fwd(
+        (
+            x_3d.contiguous(),
+            vc_3d.contiguous(),
+            w1.contiguous(),
+            w2.contiguous(),
+            w3.contiguous(),
+            g1_w.contiguous(),
+            g1_b.contiguous(),
+            g2_w.contiguous(),
+            res_alpha.reshape(()).contiguous(),
+            dg1_2d.contiguous(),
+            dg2_2d.contiguous(),
+        ),
+        has_dg=has_dg,
+    )
+
+
+def _fake_geom_equiv_block_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    x_3d: Tensor,
+    vc_3d: Tensor,
+    w1: Tensor,
+    w2: Tensor,
+    w3: Tensor,
+    g1_w: Tensor,
+    g1_b: Tensor,
+    g2_w: Tensor,
+    res_alpha: Tensor,
+    dg1_2d: Tensor,
+    dg2_2d: Tensor,
+    has_dg: bool,  # noqa: FBT001
+) -> tuple[Tensor, Tensor, Tensor]:
+    _ = (vc_3d, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d, has_dg)
+    n_tok = x_3d.shape[0]
+    hid_ch = w1.shape[0]
+    return x_3d.new_empty(x_3d.shape), x_3d.new_empty((n_tok, hid_ch)), x_3d.new_empty((n_tok, hid_ch))
+
+
+def _impl_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    vc_3d: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    g1_w: torch.Tensor,
+    g1_b: torch.Tensor,
+    g2_w: torch.Tensor,
+    res_alpha: torch.Tensor,
+    dg1_2d: torch.Tensor,
+    dg2_2d: torch.Tensor,
+    gx_out_3d: torch.Tensor,
+    g_cos_2d: torch.Tensor,
+    g_nu_2d: torch.Tensor,
+    has_dg: bool,  # noqa: FBT001
+    has_g_cos: bool,  # noqa: FBT001
+    has_g_nu: bool,  # noqa: FBT001
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    _record_triton_launch("geom_block_bwd")
+    return launch_geom_equiv_block_bwd(
+        (
+            vc_3d.contiguous(),
+            w1.contiguous(),
+            w2.contiguous(),
+            w3.contiguous(),
+            g1_w.contiguous(),
+            g1_b.contiguous(),
+            g2_w.contiguous(),
+            res_alpha.reshape(()).contiguous(),
+            dg1_2d.contiguous(),
+            dg2_2d.contiguous(),
+        ),
+        (
+            gx_out_3d,
+            g_cos_2d if has_g_cos else None,
+            g_nu_2d if has_g_nu else None,
+        ),
+        has_dg=has_dg,
+    )
+
+
+def _fake_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    vc_3d: Tensor,
+    w1: Tensor,
+    w2: Tensor,
+    w3: Tensor,
+    g1_w: Tensor,
+    g1_b: Tensor,
+    g2_w: Tensor,
+    res_alpha: Tensor,
+    dg1_2d: Tensor,
+    dg2_2d: Tensor,
+    gx_out_3d: Tensor,
+    g_cos_2d: Tensor,
+    g_nu_2d: Tensor,
+    has_dg: bool,  # noqa: FBT001
+    has_g_cos: bool,  # noqa: FBT001
+    has_g_nu: bool,  # noqa: FBT001
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    _ = (gx_out_3d, g_cos_2d, g_nu_2d, has_g_cos, has_g_nu)
+    g_dg1 = dg1_2d.new_empty(dg1_2d.shape) if has_dg else vc_3d.new_empty((0, w1.shape[0]))
+    g_dg2 = dg2_2d.new_empty(dg2_2d.shape) if has_dg else vc_3d.new_empty((0, w1.shape[0]))
+    return (
+        vc_3d.new_empty(vc_3d.shape),
+        w1.new_empty(w1.shape),
+        w2.new_empty(w2.shape),
+        w3.new_empty(w3.shape),
+        g1_w.new_empty(g1_w.shape),
+        g1_b.new_empty(g1_b.shape),
+        g2_w.new_empty(g2_w.shape),
+        res_alpha.new_empty(res_alpha.shape),
+        g_dg1,
+        g_dg2,
+    )
+
+
+_OP_GEOM_BLOCK_BWD = cast(
+    "Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::geom_equiv_block_bwd",
+        _impl_geom_equiv_block_bwd,
+        _fake_geom_equiv_block_bwd,
+    ),
+)
+
+
+def _setup_geom_equiv_block(  # pragma: no cover
+    ctx: object,
+    inputs: tuple[
+        Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, bool
+    ],
+    output: tuple[Tensor, Tensor, Tensor],
+) -> None:
+    _ = output
+    _, vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d, has_dg = inputs
+    state = cast("_GeomBlockBwdCtx", ctx)
+    state.save_for_backward(vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d)
+    state.has_dg = has_dg
+
+
+def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
+    ctx: object,
+    g_x_out: Tensor | None,
+    g_cos: Tensor | None,
+    g_nu: Tensor | None,
+) -> tuple[
+    Tensor | None,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor | None,
+    Tensor | None,
+    None,
+]:
+    state = cast("_GeomBlockBwdCtx", ctx)
+    vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = state.saved_tensors
+    eff_gx = torch.zeros_like(vc_3d) if g_x_out is None else g_x_out
+    g_vc, g_w1, g_w2, g_w3, g_g1w, g_g1b, g_g2w, g_ra, g_dg1, g_dg2 = _OP_GEOM_BLOCK_BWD(
+        vc_3d,
+        w1,
+        w2,
+        w3,
+        g1_w,
+        g1_b,
+        g2_w,
+        res_alpha,
+        dg1_2d,
+        dg2_2d,
+        eff_gx,
+        g1_w if g_cos is None else g_cos,
+        g1_w if g_nu is None else g_nu,
+        state.has_dg,
+        g_cos is not None,
+        g_nu is not None,
+    )
+    return (
+        g_x_out,
+        g_vc,
+        g_w1,
+        g_w2,
+        g_w3,
+        g_g1w,
+        g_g1b,
+        g_g2w,
+        g_ra.reshape_as(res_alpha),
+        g_dg1 if state.has_dg else None,
+        g_dg2 if state.has_dg else None,
+        None,
+    )
+
+
+_OP_GEOM_BLOCK_FWD = cast(
+    "Callable[..., tuple[Tensor, Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::geom_equiv_block_fwd",
+        _impl_geom_equiv_block_fwd,
+        _fake_geom_equiv_block_fwd,
+        bwd_impl=_bwd_geom_equiv_block,
+        setup_ctx=_setup_geom_equiv_block,
+    ),
+)
+
+
+def can_use_geom_block_fusion(x: Tensor, *, num_ch: int, hid_ch: int, dim_n: int) -> bool:
+    """Return whether `x` is eligible for fused Triton `GeometricEquivariantBlock`."""
+    return (
+        get_geom_block_fusion()
+        and _can_use_triton_fp32_cuda(x)
+        and x.numel() > 0
+        and num_ch <= 16
+        and hid_ch <= 32
+        and dim_n <= 128
+    )
+
+
+def can_use_flash_alg_attn(x: Tensor) -> bool:
+    """Return whether `x` is eligible for 2-pass tiled SRAM Flash-Algebraic attention."""
+    return get_flash_alg_attn() and _can_use_triton_fp32_cuda(x) and x.numel() > 0
+
+
+def _geom_block_shapes_valid(
+    x: Tensor,
+    vc: Tensor,
+    weights: tuple[Tensor, Tensor, Tensor],
+    gates: tuple[Tensor, Tensor, Tensor, Tensor],
+) -> bool:
+    if x.ndim != 4 or vc.shape != x.shape:
+        return False
+    _, _, num_ch, dim_n = x.shape
+    w1, w2, w3 = weights
+    g1_w, g1_b, g2_w, res_alpha = gates
+    if w1.ndim != 2:
+        return False
+    hid_ch = int(w1.shape[0])
+    if num_ch > 16 or hid_ch > 32 or dim_n > 128:
+        return False
+    shapes_ok = (
+        w1.shape == (hid_ch, num_ch)
+        and w2.shape == (hid_ch, num_ch)
+        and w3.shape == (num_ch, hid_ch)
+    )
+    gates_ok = (
+        g1_w.shape == (hid_ch,)
+        and g1_b.shape == (hid_ch,)
+        and g2_w.shape == (hid_ch,)
+        and res_alpha.numel() == 1
+    )
+    return shapes_ok and gates_ok
+
+
+def try_fused_geom_equiv_block(  # noqa: PLR0914
+    x: Tensor,
+    vc: Tensor,
+    weights: tuple[Tensor, Tensor, Tensor],
+    gates: tuple[Tensor, Tensor, Tensor, Tensor],
+    dg: tuple[Tensor, Tensor] | None = None,
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Run fused register-resident Triton `GeometricEquivariantBlock` when eligible on Stage 2b CUDA."""
+    if not get_geom_block_fusion() or not _can_use_triton_fp32_cuda(x) or x.numel() == 0:
+        return None
+    if not _geom_block_shapes_valid(x, vc, weights, gates):
+        return None
+    w1, w2, w3 = weights
+    g1_w, g1_b, g2_w, res_alpha = gates
+    bsz, seq_len, num_ch, dim_n = x.shape
+    hid_ch = int(w1.shape[0])
+    if not all(
+        t.is_cuda and t.device == x.device and t.dtype == torch.float32
+        for t in (vc, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha)
+    ):
+        return None
+    has_dg = dg is not None
+    if dg is not None:
+        dg1, dg2 = dg
+        dg_ok = (
+            dg1.shape == (bsz, seq_len, hid_ch)
+            and dg2.shape == (bsz, seq_len, hid_ch)
+            and all(
+                t.is_cuda and t.device == x.device and t.dtype == torch.float32
+                for t in (dg1, dg2)
+            )
+        )
+        if not dg_ok:
+            return None
+        dg1_2d = dg1.reshape(bsz * seq_len, hid_ch)
+        dg2_2d = dg2.reshape(bsz * seq_len, hid_ch)
+    else:
+        dg1_2d = g1_w.new_empty((0, hid_ch))
+        dg2_2d = g1_w.new_empty((0, hid_ch))
+    x_out_3d, cos_2d, nu_2d = _OP_GEOM_BLOCK_FWD(
+        x.reshape(bsz * seq_len, num_ch, dim_n),
+        vc.reshape(bsz * seq_len, num_ch, dim_n),
+        w1,
+        w2,
+        w3,
+        g1_w,
+        g1_b,
+        g2_w,
+        res_alpha.reshape(()),
+        dg1_2d,
+        dg2_2d,
+        has_dg,
+    )
+    return (
+        x_out_3d.reshape(bsz, seq_len, num_ch, dim_n),
+        cos_2d.reshape(bsz, seq_len, hid_ch, 1),
+        nu_2d.reshape(bsz, seq_len, hid_ch, 1),
+    )
+
+
+def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    u_c: torch.Tensor,
+    r_pos: torch.Tensor,
+    d_scale_m: torch.Tensor,
+    sq_c: torch.Tensor,
+    sk_c: torch.Tensor,
+    sv: torch.Tensor,
+    v_vec: torch.Tensor,
+    beta: torch.Tensor,
+    gamma_t: torch.Tensor,
+    tau: torch.Tensor,
+    lam_s: torch.Tensor,
+    log2_power: int,
+    use_bipolar: bool,  # noqa: FBT001
+    use_subquad_time: bool,  # noqa: FBT001
+    bf16_sv: bool,  # noqa: FBT001
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    _record_triton_launch("flash_alg_attn_fwd")
+    return launch_flash_alg_attn_fwd(
+        (
+            u_c.contiguous(),
+            r_pos.contiguous(),
+            d_scale_m.contiguous(),
+            sq_c.contiguous(),
+            sk_c.contiguous(),
+            sv.contiguous(),
+            v_vec.contiguous(),
+            beta.contiguous(),
+            gamma_t.contiguous(),
+            tau.contiguous(),
+            lam_s.contiguous(),
+        ),
+        log2_power=log2_power,
+        use_bipolar=use_bipolar,
+        use_subquad_time=use_subquad_time,
+        bf16_sv=bf16_sv,
+    )
+
+
+def _fake_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    u_c: Tensor,
+    r_pos: Tensor,
+    d_scale_m: Tensor,
+    sq_c: Tensor,
+    sk_c: Tensor,
+    sv: Tensor,
+    v_vec: Tensor,
+    beta: Tensor,
+    gamma_t: Tensor,
+    tau: Tensor,
+    lam_s: Tensor,
+    log2_power: int,
+    use_bipolar: bool,  # noqa: FBT001
+    use_subquad_time: bool,  # noqa: FBT001
+    bf16_sv: bool,  # noqa: FBT001
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    _ = (
+        u_c,
+        r_pos,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        log2_power,
+        use_bipolar,
+        use_subquad_time,
+        bf16_sv,
+    )
+    bsz, n_heads, seq_len, _ = sv.shape
+    stat_shape = (bsz, n_heads, seq_len)
+    return (
+        sv.new_empty(sv.shape),
+        v_vec.new_empty(v_vec.shape),
+        sv.new_empty(stat_shape),
+        sv.new_empty(stat_shape),
+        sv.new_empty(stat_shape),
+        sv.new_empty(stat_shape),
+        sv.new_empty(stat_shape),
+    )
+
+
+def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    u_c: torch.Tensor,
+    r_pos: torch.Tensor,
+    d_scale_m: torch.Tensor,
+    sq_c: torch.Tensor,
+    sk_c: torch.Tensor,
+    sv: torch.Tensor,
+    v_vec: torch.Tensor,
+    beta: torch.Tensor,
+    gamma_t: torch.Tensor,
+    tau: torch.Tensor,
+    lam_s: torch.Tensor,
+    s_agg: torch.Tensor,
+    v_agg: torch.Tensor,
+    mean_d: torch.Tensor,
+    mean_d2: torch.Tensor,
+    d2_min: torch.Tensor,
+    z_out: torch.Tensor,
+    k_min: torch.Tensor,
+    g_s_agg: torch.Tensor,
+    g_v_agg: torch.Tensor,
+    g_md: torch.Tensor,
+    g_md2: torch.Tensor,
+    log2_power: int,
+    use_bipolar: bool,  # noqa: FBT001
+    use_subquad_time: bool,  # noqa: FBT001
+    bf16_sv: bool,  # noqa: FBT001
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    _record_triton_launch("flash_alg_attn_bwd")
+    return launch_flash_alg_attn_bwd(
+        (
+            u_c.contiguous(),
+            r_pos.contiguous(),
+            d_scale_m.contiguous(),
+            sq_c.contiguous(),
+            sk_c.contiguous(),
+            sv.contiguous(),
+            v_vec.contiguous(),
+            beta.contiguous(),
+            gamma_t.contiguous(),
+            tau.contiguous(),
+            lam_s.contiguous(),
+            s_agg.contiguous(),
+            v_agg.contiguous(),
+            mean_d.contiguous(),
+            mean_d2.contiguous(),
+            d2_min.contiguous(),
+            z_out.contiguous(),
+            k_min.contiguous(),
+        ),
+        (g_s_agg.contiguous(), g_v_agg.contiguous(), g_md.contiguous(), g_md2.contiguous()),
+        log2_power=log2_power,
+        use_bipolar=use_bipolar,
+        use_subquad_time=use_subquad_time,
+        bf16_sv=bf16_sv,
+    )
+
+
+def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    u_c: Tensor,
+    r_pos: Tensor,
+    d_scale_m: Tensor,
+    sq_c: Tensor,
+    sk_c: Tensor,
+    sv: Tensor,
+    v_vec: Tensor,
+    beta: Tensor,
+    gamma_t: Tensor,
+    tau: Tensor,
+    lam_s: Tensor,
+    s_agg: Tensor,
+    v_agg: Tensor,
+    mean_d: Tensor,
+    mean_d2: Tensor,
+    d2_min: Tensor,
+    z_out: Tensor,
+    k_min: Tensor,
+    g_s_agg: Tensor,
+    g_v_agg: Tensor,
+    g_md: Tensor,
+    g_md2: Tensor,
+    log2_power: int,
+    use_bipolar: bool,  # noqa: FBT001
+    use_subquad_time: bool,  # noqa: FBT001
+    bf16_sv: bool,  # noqa: FBT001
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    _ = (
+        s_agg,
+        v_agg,
+        mean_d,
+        mean_d2,
+        d2_min,
+        z_out,
+        k_min,
+        g_s_agg,
+        g_v_agg,
+        g_md,
+        g_md2,
+        log2_power,
+        use_bipolar,
+        use_subquad_time,
+        bf16_sv,
+    )
+    return (
+        u_c.new_empty(u_c.shape),
+        r_pos.new_empty(r_pos.shape),
+        d_scale_m.new_empty(d_scale_m.shape),
+        sq_c.new_empty(sq_c.shape),
+        sk_c.new_empty(sk_c.shape),
+        sv.new_empty(sv.shape),
+        v_vec.new_empty(v_vec.shape),
+        beta.new_empty(beta.shape),
+        gamma_t.new_empty(gamma_t.shape),
+        tau.new_empty(tau.shape),
+        lam_s.new_empty(lam_s.shape),
+    )
+
+
+_OP_FLASH_ALG_ATTN_BWD = cast(
+    "Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::flash_alg_attn_bwd",
+        _impl_flash_alg_attn_bwd,
+        _fake_flash_alg_attn_bwd,
+    ),
+)
+
+
+def _setup_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
+    ctx: object,
+    inputs: tuple[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        int,
+        bool,
+        bool,
+        bool,
+    ],
+    output: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
+) -> None:
+    (
+        u_c,
+        r_pos,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        log2_power,
+        use_bipolar,
+        use_subquad_time,
+        bf16_sv,
+    ) = inputs
+    s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min = output
+    state = cast("_FlashAlgAttnBwdCtx", ctx)
+    state.save_for_backward(
+        u_c,
+        r_pos,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        s_agg,
+        v_agg,
+        mean_d,
+        mean_d2,
+        d2_min,
+        z_out,
+        k_min,
+    )
+    state.log2_power = log2_power
+    state.use_bipolar = use_bipolar
+    state.use_subquad_time = use_subquad_time
+    state.bf16_sv = bf16_sv
+
+
+def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
+    ctx: object,
+    g_s_agg: Tensor | None,
+    g_v_agg: Tensor | None,
+    g_md: Tensor | None,
+    g_md2: Tensor | None,
+    _g_min: Tensor | None,
+    _g_z: Tensor | None,
+    _g_k: Tensor | None,
+) -> tuple[
+    Tensor,
+    Tensor | None,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor | None,
+    Tensor,
+    None,
+    None,
+    None,
+    None,
+]:
+    state = cast("_FlashAlgAttnBwdCtx", ctx)
+    (
+        u_c,
+        r_pos,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        s_agg,
+        v_agg,
+        mean_d,
+        mean_d2,
+        d2_min,
+        z_out,
+        k_min,
+    ) = state.saved_tensors
+    eff_gs = torch.zeros_like(s_agg) if g_s_agg is None else g_s_agg
+    eff_gv = torch.zeros_like(v_agg) if g_v_agg is None else g_v_agg
+    eff_gmd = torch.zeros_like(mean_d) if g_md is None else g_md
+    eff_gmd2 = torch.zeros_like(mean_d2) if g_md2 is None else g_md2
+    g_u_c, g_r_pos, g_ds, g_sq, g_sk, g_sv, g_vv, g_beta, g_gt, g_tau, g_lams = (
+        _OP_FLASH_ALG_ATTN_BWD(
+            u_c,
+            r_pos,
+            d_scale_m,
+            sq_c,
+            sk_c,
+            sv,
+            v_vec,
+            beta,
+            gamma_t,
+            tau,
+            lam_s,
+            s_agg,
+            v_agg,
+            mean_d,
+            mean_d2,
+            d2_min,
+            z_out,
+            k_min,
+            eff_gs,
+            eff_gv,
+            eff_gmd,
+            eff_gmd2,
+            state.log2_power,
+            state.use_bipolar,
+            state.use_subquad_time,
+            state.bf16_sv,
+        )
+    )
+    return (
+        g_u_c,
+        g_r_pos if state.use_bipolar else None,
+        g_ds,
+        g_sq,
+        g_sk,
+        g_sv,
+        g_vv,
+        g_beta,
+        g_gt,
+        g_tau if state.use_subquad_time else None,
+        g_lams,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_OP_FLASH_ALG_ATTN_FWD = cast(
+    "Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::flash_alg_attn_fwd",
+        _impl_flash_alg_attn_fwd,
+        _fake_flash_alg_attn_fwd,
+        bwd_impl=_bwd_flash_alg_attn,
+        setup_ctx=_setup_flash_alg_attn,
+    ),
+)
+
+
+def _flash_alg_shapes_valid(  # noqa: PLR0911, PLR0914
+    geom_inputs: tuple[Tensor, Tensor | None, Tensor, Tensor],
+    scalar_inputs: tuple[Tensor, Tensor, Tensor],
+    head_params: tuple[Tensor, Tensor, Tensor | None, Tensor],
+    *,
+    log2_power: int,
+) -> bool:
+    u_c, r_pos, d_scale_m, v_vec = geom_inputs
+    sq, sk, sv = scalar_inputs
+    beta, gamma_t, tau, lam_s_scaled = head_params
+    if log2_power < 0 or d_scale_m.ndim != 3:
+        return False
+    if any(t.ndim != 4 for t in (u_c, sq, sk, sv, v_vec)):
+        return False
+    bsz, h_m, seq_len, d_u = u_c.shape
+    n_heads = int(sq.shape[1])
+    d_s, d_sv, d_v = int(sq.shape[-1]), int(sv.shape[-1]), int(v_vec.shape[-1])
+    expected_heads = 2 * h_m if r_pos is not None else h_m
+    if n_heads != expected_heads:
+        return False
+    dims_ok = (0 < d_u <= 256) and (0 < d_s <= 256) and (0 < d_sv <= 512) and (0 < d_v <= 256)
+    if not dims_ok:
+        return False
+    lead = (bsz, n_heads, seq_len)
+    if d_scale_m.shape != (bsz, h_m, seq_len) or sk.shape != sq.shape:
+        return False
+    if any(t.shape[:3] != lead for t in (sq, sv, v_vec)):
+        return False
+    if any(t.shape != (n_heads,) for t in (beta, gamma_t, lam_s_scaled)):
+        return False
+    if r_pos is not None and r_pos.shape != (h_m, d_u):
+        return False
+    return tau is None or tau.shape == (n_heads,)
+
+
+def try_fused_flash_alg_attention(  # noqa: PLR0914
+    geom_inputs: tuple[Tensor, Tensor | None, Tensor, Tensor],
+    scalar_inputs: tuple[Tensor, Tensor, Tensor],
+    head_params: tuple[Tensor, Tensor, Tensor | None, Tensor],
+    *,
+    log2_power: int,
+    bf16_sv: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor] | None:
+    """Run 2-pass tiled SRAM Flash-Algebraic causal attention (`O(L)` memory) when eligible."""
+    u_c, r_pos, d_scale_m, v_vec = geom_inputs
+    sq, sk, sv = scalar_inputs
+    beta, gamma_t, tau, lam_s_scaled = head_params
+    if not get_flash_alg_attn() or not _can_use_triton_fp32_cuda(u_c) or u_c.numel() == 0:
+        return None
+    if not _flash_alg_shapes_valid(geom_inputs, scalar_inputs, head_params, log2_power=log2_power):
+        return None
+    d_u = int(u_c.shape[-1])
+    use_bipolar = r_pos is not None
+    use_subquad = tau is not None
+    r_eff = r_pos if r_pos is not None else u_c.new_empty((0, d_u))
+    tau_eff = tau if tau is not None else beta.new_zeros(beta.shape)
+    if not all(
+        t.is_cuda and t.device == u_c.device and t.dtype == torch.float32
+        for t in (r_eff, d_scale_m, sq, sk, sv, v_vec, beta, gamma_t, tau_eff, lam_s_scaled)
+    ):
+        return None
+    s_agg, v_agg, mean_d, mean_d2, _, _, _ = _OP_FLASH_ALG_ATTN_FWD(
+        u_c,
+        r_eff,
+        d_scale_m,
+        sq,
+        sk,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau_eff,
+        lam_s_scaled,
+        log2_power,
+        use_bipolar,
+        use_subquad,
+        bf16_sv,
+    )
+    return s_agg, v_agg, mean_d, mean_d2
 
 
 # ---------------------------------------------------------------------------
@@ -1084,9 +2142,7 @@ def fused_alg_gap_weights_and_stats(
     """
     seq_len = int(d2.shape[-1])
     is_square = d2.ndim >= 2 and int(d2.shape[-2]) == seq_len
-    valid_shape = (
-        0 < seq_len <= _MAX_TRITON_GAP_SEQ_LEN and (mask_mode == "none" or is_square) and d2.numel() > 0
-    )
+    valid_shape = seq_len > 0 and (mask_mode == "none" or is_square) and d2.numel() > 0
     if (
         _can_use_triton_fp32_cuda(d2)
         and beta.is_cuda
@@ -1120,8 +2176,9 @@ def fused_alg_gap_weights_and_stats(
     )
     if not compute_stats:
         return alpha, d2_min, None, None
-    mean_d = (alpha * safe_sqrt(d2)).sum(dim=-1)
-    mean_d2 = (alpha * d2).sum(dim=-1)
+    d2_eff = d2.masked_fill(~mask, 0.0) if mask is not None else d2
+    mean_d = (alpha * safe_sqrt(d2_eff)).sum(dim=-1)
+    mean_d2 = (alpha * d2_eff).sum(dim=-1)
     return alpha, d2_min, mean_d, mean_d2
 
 
@@ -1284,6 +2341,46 @@ class _AdamWLaunchTable:
     total_chunks: int
 
 
+@dataclass(slots=True)
+class _CachedAdamWPlan:
+    """Cached validated multi-group launch plan eliminating per-step overlap & state checks."""
+
+    groups: list[
+        tuple[
+            int,
+            dict[str, object],
+            list[tuple[Tensor, Tensor, Tensor, Tensor]],
+            list[Tensor],
+            tuple[tuple[int, int, int, int, int], ...],
+        ]
+    ]
+    steps: list[int]
+
+
+def compute_grad_clip_scale(
+    params: Sequence[Tensor],
+    max_norm: float,
+) -> tuple[Tensor, Tensor]:
+    """Compute `(total_norm, clip_scale)` matching PyTorch `clip_grad_norm_` without mutating grads."""
+    grads = [p.grad for p in params if p.grad is not None]
+    if not grads:
+        dev = params[0].device if params else torch.device("cpu")
+        zero = torch.zeros((), device=dev, dtype=torch.float32)
+        one = torch.ones((), device=dev, dtype=torch.float32)
+        return zero, one
+    work_dtype = torch.float64 if any(g.dtype == torch.float64 for g in grads) else torch.float32
+    dev = grads[0].device
+    foreach_norm = cast("Callable[[list[Tensor], float], list[Tensor]]", getattr(torch, "_foreach_norm"))  # noqa: B009
+    norms = foreach_norm(grads, 2.0)
+    vec_norm_fn = cast("Callable[[Tensor, float], Tensor]", torch.linalg.vector_norm)
+    total_norm = vec_norm_fn(
+        torch.stack([n.to(device=dev, dtype=work_dtype) for n in norms]), 2.0
+    )
+    clip_coef = float(max_norm) / (total_norm + 1e-6)
+    clip_scale = torch.clamp(clip_coef, max=1.0)
+    return total_norm, clip_scale
+
+
 def has_overlapping_storage(tensors: Sequence[Tensor]) -> bool:
     """Return True if any two non-empty tensors overlap in memory on the same device."""
     by_dev: dict[torch.device, list[tuple[int, int]]] = {}
@@ -1301,12 +2398,44 @@ def has_overlapping_storage(tensors: Sequence[Tensor]) -> bool:
     return False
 
 
+def _has_cross_storage_overlap(
+    reads: Sequence[Tensor],
+    writes: Sequence[Tensor],
+) -> bool:
+    """Return True if any tensor in `reads` overlaps any tensor in `writes` on the same device."""
+    write_by_dev: dict[torch.device, list[tuple[int, int]]] = {}
+    for t in writes:
+        nbytes = t.numel() * t.element_size()
+        if nbytes == 0:
+            continue
+        start = int(t.data_ptr())
+        write_by_dev.setdefault(t.device, []).append((start, start + nbytes))
+    for intervals in write_by_dev.values():
+        intervals.sort()
+    for t in reads:
+        nbytes = t.numel() * t.element_size()
+        if nbytes == 0:
+            continue
+        intervals = write_by_dev.get(t.device)
+        if not intervals:
+            continue
+        r_start = int(t.data_ptr())
+        r_end = r_start + nbytes
+        for w_start, w_end in intervals:
+            if w_start >= r_end:
+                break
+            if w_end > r_start:
+                return True
+    return False
+
+
 def _is_triton_adamw_tensor_pair(p: Tensor, grad: Tensor) -> bool:  # pragma: no cover
     return (
         p.is_cuda
         and grad.device == p.device
         and p.dtype == torch.float32
         and grad.dtype == torch.float32
+        and grad.shape == p.shape
         and p.is_contiguous()
         and grad.is_contiguous()
         and not grad.is_sparse
@@ -1370,6 +2499,7 @@ class StrictFusedAdamW(torch.optim.AdamW):
     triton_step_count: int
     fallback_step_count: int
     _launch_cache: dict[int, _AdamWLaunchTable]
+    _plan_cache: _CachedAdamWPlan | None
 
     def __init__(  # noqa: PLR0913
         self,
@@ -1395,6 +2525,7 @@ class StrictFusedAdamW(torch.optim.AdamW):
         self.triton_step_count = 0
         self.fallback_step_count = 0
         self._launch_cache = {}
+        self._plan_cache = None
 
     def _collect_group_plan(  # noqa: PLR0911 # pragma: no cover
         self, group: dict[str, object]
@@ -1447,29 +2578,127 @@ class StrictFusedAdamW(torch.optim.AdamW):
             return None
         return self._collect_triton_groups_cuda()  # pragma: no cover
 
+    def _cached_entry_valid(  # pragma: no cover
+        self,
+        p_cur: Tensor,
+        entry: tuple[Tensor, Tensor, Tensor, Tensor],
+        st_t: Tensor,
+        key_row: tuple[int, int, int, int, int],
+        exp_step: int,
+    ) -> bool:
+        p_old, g_old, m_old, v_old = entry
+        grad = p_cur.grad
+        if p_cur is not p_old or grad is None or grad is not g_old:
+            return False
+        if not _is_triton_adamw_tensor_pair(p_cur, grad):
+            return False
+        if not _is_valid_moment_tensor(m_old, p_cur) or not _is_valid_moment_tensor(v_old, p_cur):
+            return False
+        ptrs_ok = (
+            p_cur.data_ptr(),
+            grad.data_ptr(),
+            m_old.data_ptr(),
+            v_old.data_ptr(),
+            p_cur.numel(),
+        ) == key_row
+        st = cast("dict[str, object]", self.state.get(p_cur, {}))
+        return (
+            ptrs_ok
+            and st.get("exp_avg") is m_old
+            and st.get("exp_avg_sq") is v_old
+            and st.get("step") is st_t
+            and not st_t.is_cuda
+            and int(st_t.item()) == exp_step
+        )
+
+    def _try_reuse_cached_plan(  # pragma: no cover
+        self,
+    ) -> list[tuple[int, dict[str, object], list[tuple[Tensor, Tensor, Tensor, Tensor]], int]] | None:
+        cached = self._plan_cache
+        if cached is None or len(self.param_groups) != len(cached.groups):
+            return None
+        plan: list[
+            tuple[int, dict[str, object], list[tuple[Tensor, Tensor, Tensor, Tensor]], int]
+        ] = []
+        for idx, (g_idx, grp_saved, active, step_tensors, key) in enumerate(cached.groups):
+            group = self.param_groups[g_idx]
+            if group is not grp_saved:
+                return None
+            if any(
+                bool(group.get(flag))
+                for flag in ("amsgrad", "maximize", "capturable", "differentiable")
+            ) or isinstance(group["lr"], torch.Tensor):
+                return None
+            grp_params = cast("list[Tensor]", group["params"])
+            if len(grp_params) != len(active):
+                return None
+            exp_step = cached.steps[idx]
+            if not all(
+                self._cached_entry_valid(p_cur, entry, st_t, key_row, exp_step)
+                for p_cur, entry, st_t, key_row in zip(
+                    grp_params, active, step_tensors, key, strict=True
+                )
+            ):
+                return None
+            plan.append((g_idx, group, active, exp_step))
+        return plan
+
     def _collect_triton_groups_cuda(  # pragma: no cover
         self,
     ) -> list[tuple[int, dict[str, object], list[tuple[Tensor, Tensor, Tensor, Tensor]], int]] | None:
+        reused = self._try_reuse_cached_plan()
+        if reused is not None:
+            return reused
+        self._plan_cache = None
         plan: list[
             tuple[int, dict[str, object], list[tuple[Tensor, Tensor, Tensor, Tensor]], int]
         ] = []
         mutated: list[Tensor] = []
+        grads_read: list[Tensor] = []
+        cache_entries: list[
+            tuple[
+                int,
+                dict[str, object],
+                list[tuple[Tensor, Tensor, Tensor, Tensor]],
+                list[Tensor],
+                tuple[tuple[int, int, int, int, int], ...],
+            ]
+        ] = []
+        cache_steps: list[int] = []
+        all_groups_active = True
         for g_idx, group in enumerate(self.param_groups):
             grp_res = self._collect_group_plan(group)
             if grp_res is None:
                 return None
             active, step_val = grp_res
+            if len(active) != len(cast("list[Tensor]", group["params"])):
+                all_groups_active = False
             if active and step_val is not None:
-                for p, _, m, v in active:
+                for p, g, m, v in active:
                     mutated.extend((p, m, v))
+                    grads_read.append(g)
                 plan.append((g_idx, group, active, step_val))
-        if has_overlapping_storage(mutated):
+                key = tuple(
+                    (p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr(), p.numel())
+                    for p, g, m, v in active
+                )
+                step_tensors = [
+                    cast("Tensor", cast("dict[str, object]", self.state[p])["step"])
+                    for p, _, _, _ in active
+                ]
+                cache_entries.append((g_idx, group, active, step_tensors, key))
+                cache_steps.append(step_val)
+        if has_overlapping_storage(mutated) or _has_cross_storage_overlap(grads_read, mutated):
             return None
+        if all_groups_active and len(cache_entries) == len(self.param_groups):
+            self._plan_cache = _CachedAdamWPlan(groups=cache_entries, steps=cache_steps)
         return plan
 
     def _run_triton_plan_cuda(  # pragma: no cover
         self,
         plan: list[tuple[int, dict[str, object], list[tuple[Tensor, Tensor, Tensor, Tensor]], int]],
+        *,
+        grad_scale: Tensor | None = None,
     ) -> None:
         if torch.cuda.is_current_stream_capturing():
             msg = (
@@ -1477,16 +2706,22 @@ class StrictFusedAdamW(torch.optim.AdamW):
                 + "step counters and Python-computed bias corrections."
             )
             raise RuntimeError(msg)
-        for g_idx, group, active, prev_step in plan:
+        for plan_idx, (g_idx, group, active, prev_step) in enumerate(plan):
             next_step = prev_step + 1
             for p, _, _, _ in active:
                 st = cast("dict[str, object]", self.state[p])
                 _ = cast("Tensor", st["step"]).add_(1.0)
-            key = tuple(
-                (p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr(), p.numel())
-                for p, g, m, v in active
-            )
+            if self._plan_cache is not None and plan_idx < len(self._plan_cache.steps):
+                self._plan_cache.steps[plan_idx] = next_step
             cached = self._launch_cache.get(g_idx)
+            key = (
+                self._plan_cache.groups[plan_idx][4]
+                if (self._plan_cache is not None and plan_idx < len(self._plan_cache.groups))
+                else tuple(
+                    (p.data_ptr(), g.data_ptr(), m.data_ptr(), v.data_ptr(), p.numel())
+                    for p, g, m, v in active
+                )
+            )
             if cached is None or cached.key != key:
                 cached = _build_adamw_launch_table(active, active[0][0].device)
                 self._launch_cache[g_idx] = cached
@@ -1496,6 +2731,11 @@ class StrictFusedAdamW(torch.optim.AdamW):
             wd = float(cast("float", group["weight_decay"]))
             bc1 = 1.0 - (beta1**next_step)
             bc2 = 1.0 - (beta2**next_step)
+            gs_dev = (
+                grad_scale.to(device=active[0][0].device, dtype=torch.float32)
+                if grad_scale is not None
+                else None
+            )
             _record_triton_launch("strict_adamw")
             launch_strict_adamw(
                 cached.tables,
@@ -1512,25 +2752,66 @@ class StrictFusedAdamW(torch.optim.AdamW):
                 ),
                 use_wd=wd > 0.0,
                 b1_small=(1.0 - beta1) < 0.5,
+                grad_scale=gs_dev,
             )
             _INCREMENT_VERSION_FN([t for p, _, m, v in active for t in (p, m, v)])
 
     @torch.no_grad()
+    def step_with_grad_clip(self, max_norm: float) -> Tensor:
+        """Compute L2 norm over optimizer grads and apply clip-fused AdamW without extra grad HBM write."""
+        all_params = [
+            p
+            for group in self.param_groups
+            for p in cast("list[Tensor]", group["params"])
+        ]
+        plan = self._collect_triton_groups()
+        single_device = plan is not None and (
+            not plan or len({active[0][0].device for _, _, active, _ in plan}) == 1
+        )
+        if plan is None or not single_device:
+            total_norm = torch.nn.utils.clip_grad_norm_(all_params, max_norm)
+            base_step = cast("Callable[[Callable[[], float] | None], float | None]", super().step)
+            _ = base_step(None)
+            self.last_step_used_triton = False
+            self.fallback_step_count += 1
+            return total_norm
+        if not plan:
+            dev = all_params[0].device if all_params else torch.device("cpu")
+            self.last_step_used_triton = False
+            return torch.zeros((), device=dev, dtype=torch.float32)
+        active_params = [p for _, _, active, _ in plan for p, _, _, _ in active]
+        total_norm, clip_scale = compute_grad_clip_scale(active_params, max_norm)
+        self._run_triton_plan_cuda(plan, grad_scale=clip_scale)  # pragma: no cover
+        self.last_step_used_triton = True  # pragma: no cover
+        self.triton_step_count += 1  # pragma: no cover
+        return total_norm  # pragma: no cover
+
+    @torch.no_grad()
     @override
-    def step(self, closure: Callable[[], float] | None = None) -> float | None:
-        """Execute one strict IEEE-754 decoupled AdamW update."""
+    def step(
+        self,
+        closure: Callable[[], float] | None = None,
+        *,
+        grad_scale: Tensor | None = None,
+    ) -> float | None:
+        """Execute one strict IEEE-754 decoupled AdamW update with optional fused `grad_scale`."""
         loss: float | None = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
         plan = self._collect_triton_groups()
         if plan is None:
+            if grad_scale is not None:
+                for group in self.param_groups:
+                    for p in cast("list[Tensor]", group["params"]):
+                        if p.grad is not None:
+                            _ = p.grad.mul_(grad_scale.to(device=p.grad.device, dtype=p.grad.dtype))
             base_step = cast("Callable[[Callable[[], float] | None], float | None]", super().step)
             _ = base_step(None)
             self.last_step_used_triton = False
             self.fallback_step_count += 1
             return loss
-        self._run_triton_plan_cuda(plan)  # pragma: no cover
+        self._run_triton_plan_cuda(plan, grad_scale=grad_scale)  # pragma: no cover
         self.last_step_used_triton = bool(plan)  # pragma: no cover
         self.triton_step_count += int(bool(plan))  # pragma: no cover
         return loss  # pragma: no cover

@@ -23,6 +23,11 @@ PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
     "_rational_horner",
     "_rational_swiglu_packed_fwd_kernel",
     "_alg_gap_weights_stats_fwd_kernel",
+    "_alg_gap_weights_stats_tiled_fwd_kernel",
+    "_causal_prefix_mean_d2_fwd_kernel",
+    "_geom_equiv_block_fwd_kernel",
+    "_direct_dist_sq_tile",
+    "_flash_alg_attn_fwd_kernel",
     "_exact_pairwise_dist_sq_fwd_kernel",
     "_affine_overwrite_weights_fwd_kernel",
 )
@@ -56,6 +61,15 @@ if TYPE_CHECKING:
     _strict_adamw_kernel: _TritonLauncher
     _alg_gap_weights_stats_fwd_kernel: _TritonLauncher
     _alg_gap_weights_stats_bwd_kernel: _TritonLauncher
+    _alg_gap_weights_stats_tiled_fwd_kernel: _TritonLauncher
+    _alg_gap_weights_stats_tiled_bwd_kernel: _TritonLauncher
+    _causal_prefix_mean_d2_fwd_kernel: _TritonLauncher
+    _causal_prefix_mean_d2_bwd_kernel: _TritonLauncher
+    _geom_equiv_block_fwd_kernel: _TritonLauncher
+    _geom_equiv_block_bwd_kernel: _TritonLauncher
+    _flash_alg_attn_fwd_kernel: _TritonLauncher
+    _flash_alg_attn_bwd_q_kernel: _TritonLauncher
+    _flash_alg_attn_bwd_kv_kernel: _TritonLauncher
     _vocab_alg_gap_nll_fwd_kernel: _TritonLauncher
     _vocab_alg_gap_nll_bwd_kernel: _TritonLauncher
     _exact_pairwise_dist_sq_fwd_kernel: _TritonLauncher
@@ -134,7 +148,7 @@ else:
             tl.store(out_ptr + off, da, mask=col < width)
 
         @triton.jit
-        def _strict_adamw_kernel(  # noqa: ANN202, PLR0913, PLR0917
+        def _strict_adamw_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
             p_ptrs_ptr,
             g_ptrs_ptr,
             m_ptrs_ptr,
@@ -142,6 +156,7 @@ else:
             tensor_numels_ptr,
             chunk_tensor_idx_ptr,
             chunk_offsets_ptr,
+            grad_scale_ptr,
             wd_scale,
             one_minus_b1,
             b1_val,
@@ -152,6 +167,7 @@ else:
             step_size,
             use_wd: tl.constexpr,
             b1_small: tl.constexpr,
+            use_grad_scale: tl.constexpr,
             block_size: tl.constexpr,
         ):
             pid = tl.program_id(0)
@@ -178,6 +194,9 @@ else:
                 g = tl.load(g_base + offs, mask=mask, other=0.0)
                 m = tl.load(m_base + offs, mask=mask, other=0.0)
                 v = tl.load(v_base + offs, mask=mask, other=0.0)
+            if use_grad_scale:
+                gs = tl.load(grad_scale_ptr)
+                g *= gs
             if use_wd:
                 p *= wd_scale
             # Match PyTorch CUDA unfused `_multi_tensor_adam` (`lerp_`, `addcmul_`, `addcdiv_`),
@@ -243,8 +262,9 @@ else:
             if compute_stats:
                 pos = valid & (d2_row > 1e-30)
                 s_row = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_row, 1.0)), 0.0)
+                d2_valid = tl.where(valid, d2_row, 0.0)
                 tl.store(mean_d_ptr + row, tl.sum(alpha * s_row, axis=0))
-                tl.store(mean_d2_ptr + row, tl.sum(alpha * d2_row, axis=0))
+                tl.store(mean_d2_ptr + row, tl.sum(alpha * d2_valid, axis=0))
 
         @triton.jit
         def _alg_gap_weights_stats_bwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
@@ -311,6 +331,289 @@ else:
             k_min = tl.maximum(tl.sum(tl.where(is_min, 1.0, 0.0), axis=0), 1.0)
             g_d2 = gd_direct + g_gap + tl.where(is_min, tl.div_rn(g_m_tot, k_min), 0.0)
             tl.store(g_d2_ptr + row_off, g_d2, mask=in_bounds)
+
+        @triton.jit
+        def _alg_gap_weights_stats_tiled_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
+            d2_ptr,
+            beta_ptr,
+            alpha_ptr,
+            d2_min_ptr,
+            mean_d_ptr,
+            mean_d2_ptr,
+            seq_len,
+            rows_per_head,
+            n_heads,
+            log2_power: tl.constexpr,
+            mask_mode: tl.constexpr,
+            compute_stats: tl.constexpr,
+            block_n: tl.constexpr,
+        ):
+            """Multi-tile exact algebraic gap forward supporting arbitrary `seq_len > 2048`."""
+            row = tl.program_id(0)
+            row_in_seq = row % seq_len
+            row_base = row.to(tl.int64) * seq_len
+            h_idx = (row // rows_per_head) % n_heads
+            b = tl.load(beta_ptr + h_idx)
+            inv_p = 1.0 / (1 << log2_power)
+
+            d2_min = tl.full((), _POS_INF, dtype=tl.float32)
+            for c_off in range(0, seq_len, block_n):
+                cols = c_off + tl.arange(0, block_n)
+                in_bounds = cols < seq_len
+                if mask_mode == 1:
+                    valid = in_bounds & (cols <= row_in_seq)
+                elif mask_mode == 2:
+                    valid = in_bounds & ((cols < row_in_seq) | ((row_in_seq == 0) & (cols == 0)))
+                else:
+                    valid = in_bounds
+                d2_tile = tl.load(d2_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                d2_min = tl.minimum(d2_min, tl.min(tl.where(valid, d2_tile, _POS_INF), axis=0))
+
+            z_sum = tl.full((), 0.0, dtype=tl.float32)
+            md_sum = tl.full((), 0.0, dtype=tl.float32)
+            md2_sum = tl.full((), 0.0, dtype=tl.float32)
+            for c_off in range(0, seq_len, block_n):
+                cols = c_off + tl.arange(0, block_n)
+                in_bounds = cols < seq_len
+                if mask_mode == 1:
+                    valid = in_bounds & (cols <= row_in_seq)
+                elif mask_mode == 2:
+                    valid = in_bounds & ((cols < row_in_seq) | ((row_in_seq == 0) & (cols == 0)))
+                else:
+                    valid = in_bounds
+                d2_tile = tl.load(d2_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                gap = tl.where(valid, tl.maximum(d2_tile - d2_min, 0.0), 0.0)
+                u = 1.0 + (b * gap) * inv_p
+                w = tl.div_rn(1.0, u)
+                for _ in tl.static_range(log2_power):
+                    w *= w
+                w = tl.where(valid, w, 0.0)
+                z_sum += tl.sum(w, axis=0)
+                tl.store(alpha_ptr + row_base + cols, w, mask=in_bounds)
+                if compute_stats:
+                    pos = valid & (d2_tile > 1e-30)
+                    s_tile = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_tile, 1.0)), 0.0)
+                    d2_valid = tl.where(valid, d2_tile, 0.0)
+                    md_sum += tl.sum(w * s_tile, axis=0)
+                    md2_sum += tl.sum(w * d2_valid, axis=0)
+
+            for c_off in range(0, seq_len, block_n):
+                cols = c_off + tl.arange(0, block_n)
+                in_bounds = cols < seq_len
+                w_tile = tl.load(alpha_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                tl.store(alpha_ptr + row_base + cols, tl.div_rn(w_tile, z_sum), mask=in_bounds)
+            tl.store(d2_min_ptr + row, d2_min)
+            if compute_stats:
+                tl.store(mean_d_ptr + row, tl.div_rn(md_sum, z_sum))
+                tl.store(mean_d2_ptr + row, tl.div_rn(md2_sum, z_sum))
+
+        @triton.jit
+        def _alg_gap_weights_stats_tiled_bwd_kernel(  # noqa: ANN202, PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
+            d2_ptr,
+            beta_ptr,
+            alpha_ptr,
+            d2_min_ptr,
+            g_alpha_ptr,
+            g_d2_min_ptr,
+            g_mean_d_ptr,
+            g_mean_d2_ptr,
+            g_d2_ptr,
+            row_g_beta_ptr,
+            seq_len,
+            rows_per_head,
+            n_heads,
+            log2_power: tl.constexpr,
+            mask_mode: tl.constexpr,
+            has_stats: tl.constexpr,
+            has_g_min: tl.constexpr,
+            block_n: tl.constexpr,
+        ):
+            """Multi-tile exact algebraic gap backward supporting arbitrary `seq_len > 2048`."""
+            row = tl.program_id(0)
+            row_in_seq = row % seq_len
+            row_base = row.to(tl.int64) * seq_len
+            d2_min = tl.load(d2_min_ptr + row)
+            h_idx = (row // rows_per_head) % n_heads
+            b = tl.load(beta_ptr + h_idx)
+            inv_p = 1.0 / (1 << log2_power)
+            if has_stats:
+                g_md = tl.load(g_mean_d_ptr + row)
+                g_md2 = tl.load(g_mean_d2_ptr + row)
+            else:
+                g_md = tl.full((), 0.0, dtype=tl.float32)
+                g_md2 = tl.full((), 0.0, dtype=tl.float32)
+
+            c_row = tl.full((), 0.0, dtype=tl.float32)
+            k_min = tl.full((), 0.0, dtype=tl.float32)
+            for c_off in range(0, seq_len, block_n):
+                cols = c_off + tl.arange(0, block_n)
+                in_bounds = cols < seq_len
+                if mask_mode == 1:
+                    valid = in_bounds & (cols <= row_in_seq)
+                elif mask_mode == 2:
+                    valid = in_bounds & ((cols < row_in_seq) | ((row_in_seq == 0) & (cols == 0)))
+                else:
+                    valid = in_bounds
+                d2_t = tl.load(d2_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                a_t = tl.load(alpha_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                ga_t = tl.load(g_alpha_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                if has_stats:
+                    pos = valid & (d2_t > 1e-30)
+                    s_t = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_t, 1.0)), 0.0)
+                    ga_eff = tl.where(valid, ga_t + g_md * s_t + g_md2 * d2_t, 0.0)
+                else:
+                    ga_eff = tl.where(valid, ga_t, 0.0)
+                c_row += tl.sum(ga_eff * a_t, axis=0)
+                k_min += tl.sum(tl.where(valid & (d2_t == d2_min), 1.0, 0.0), axis=0)
+
+            r_beta = tl.full((), 0.0, dtype=tl.float32)
+            s_gap = tl.full((), 0.0, dtype=tl.float32)
+            for c_off in range(0, seq_len, block_n):
+                cols = c_off + tl.arange(0, block_n)
+                in_bounds = cols < seq_len
+                if mask_mode == 1:
+                    valid = in_bounds & (cols <= row_in_seq)
+                elif mask_mode == 2:
+                    valid = in_bounds & ((cols < row_in_seq) | ((row_in_seq == 0) & (cols == 0)))
+                else:
+                    valid = in_bounds
+                d2_t = tl.load(d2_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                a_t = tl.load(alpha_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                ga_t = tl.load(g_alpha_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                if has_stats:
+                    pos = valid & (d2_t > 1e-30)
+                    s_t = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_t, 1.0)), 0.0)
+                    ga_eff = tl.where(valid, ga_t + g_md * s_t + g_md2 * d2_t, 0.0)
+                else:
+                    ga_eff = tl.where(valid, ga_t, 0.0)
+                gap = tl.where(valid, tl.maximum(d2_t - d2_min, 0.0), 0.0)
+                u = 1.0 + (b * gap) * inv_p
+                q = tl.where(valid, tl.div_rn(a_t * (ga_eff - c_row), u), 0.0)
+                r_beta -= tl.sum(q * gap, axis=0)
+                g_gap = tl.where(valid & (d2_t > d2_min), -b * q, 0.0)
+                s_gap += tl.sum(g_gap, axis=0)
+
+            if has_g_min:
+                g_min_in = tl.load(g_d2_min_ptr + row)
+            else:
+                g_min_in = tl.full((), 0.0, dtype=tl.float32)
+            tie_term = tl.div_rn(g_min_in - s_gap, tl.maximum(k_min, 1.0))
+            tl.store(row_g_beta_ptr + row, r_beta)
+
+            for c_off in range(0, seq_len, block_n):
+                cols = c_off + tl.arange(0, block_n)
+                in_bounds = cols < seq_len
+                if mask_mode == 1:
+                    valid = in_bounds & (cols <= row_in_seq)
+                elif mask_mode == 2:
+                    valid = in_bounds & ((cols < row_in_seq) | ((row_in_seq == 0) & (cols == 0)))
+                else:
+                    valid = in_bounds
+                d2_t = tl.load(d2_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                a_t = tl.load(alpha_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                ga_t = tl.load(g_alpha_ptr + row_base + cols, mask=in_bounds, other=0.0)
+                if has_stats:
+                    pos = valid & (d2_t > 1e-30)
+                    s_t = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_t, 1.0)), 0.0)
+                    ga_eff = tl.where(valid, ga_t + g_md * s_t + g_md2 * d2_t, 0.0)
+                    inv_2s = tl.where(pos, tl.div_rn(0.5, tl.where(pos, s_t, 1.0)), 0.0)
+                    gd_direct = tl.where(valid, g_md2 * a_t + g_md * a_t * inv_2s, 0.0)
+                else:
+                    ga_eff = tl.where(valid, ga_t, 0.0)
+                    gd_direct = tl.zeros((block_n,), dtype=tl.float32)
+                gap = tl.where(valid, tl.maximum(d2_t - d2_min, 0.0), 0.0)
+                u = 1.0 + (b * gap) * inv_p
+                q = tl.where(valid, tl.div_rn(a_t * (ga_eff - c_row), u), 0.0)
+                g_gap = tl.where(valid & (d2_t > d2_min), -b * q, 0.0)
+                g_d2 = gd_direct + g_gap + tl.where(valid & (d2_t == d2_min), tie_term, 0.0)
+                tl.store(g_d2_ptr + row_base + cols, g_d2, mask=in_bounds)
+
+        @triton.jit
+        def _causal_prefix_mean_d2_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+            u_ptr,
+            out_ptr,
+            seq_len,
+            d_dim,
+            n_d_tiles,
+            bd: tl.constexpr,
+        ):
+            """Exact O(L) Welford causal prefix variance scan (zero cancellation, zero L^2 work)."""
+            bh = tl.program_id(0).to(tl.int64)
+            d_blk = tl.program_id(1)
+            zero64 = tl.full((), 0, dtype=tl.int64)
+            d_dim_64 = zero64 + d_dim
+            seq_64 = zero64 + seq_len
+            d_offs = d_blk * bd + tl.arange(0, bd)
+            d_mask = d_offs < d_dim
+            d_offs_64 = d_offs.to(tl.int64)
+            u_base = u_ptr + bh * seq_64 * d_dim_64
+            out_base = out_ptr + (bh * n_d_tiles + d_blk) * seq_64
+            u0 = tl.load(u_base + d_offs_64, mask=d_mask, other=0.0)
+            mu = tl.zeros((bd,), dtype=tl.float32)
+            m2 = tl.full((), 0.0, dtype=tl.float32)
+            tl.store(out_base, 0.0)
+            for t in range(1, seq_len):
+                t64 = zero64 + t
+                u_t = tl.load(u_base + t64 * d_dim_64 + d_offs_64, mask=d_mask, other=0.0)
+                y_t = tl.where(d_mask, u_t - u0, 0.0)
+                delta = y_t - mu
+                inv_n = tl.div_rn(1.0, (t64 + 1).to(tl.float32))
+                mu += delta * inv_n
+                delta2 = y_t - mu
+                m2 += tl.sum(delta * delta2, axis=0)
+                tl.store(out_base + t64, 2.0 * m2 * inv_n)
+
+        @triton.jit
+        def _causal_prefix_mean_d2_bwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+            u_ptr,
+            g_out_ptr,
+            mu_tmp_ptr,
+            gu_ptr,
+            seq_len,
+            d_dim,
+            bd: tl.constexpr,
+        ):
+            """Exact O(L) centered reverse-suffix backward for causal prefix variance scan."""
+            bh = tl.program_id(0).to(tl.int64)
+            d_blk = tl.program_id(1)
+            zero64 = tl.full((), 0, dtype=tl.int64)
+            d_dim_64 = zero64 + d_dim
+            seq_64 = zero64 + seq_len
+            d_offs = d_blk * bd + tl.arange(0, bd)
+            d_mask = d_offs < d_dim
+            d_offs_64 = d_offs.to(tl.int64)
+            u_base = u_ptr + bh * seq_64 * d_dim_64
+            mu_base = mu_tmp_ptr + bh * seq_64 * d_dim_64
+            gu_base = gu_ptr + bh * seq_64 * d_dim_64
+            g_base = g_out_ptr + bh * seq_64
+
+            u0 = tl.load(u_base + d_offs_64, mask=d_mask, other=0.0)
+            mu = tl.zeros((bd,), dtype=tl.float32)
+            tl.store(mu_base + d_offs_64, mu, mask=d_mask)
+            for t in range(1, seq_len):
+                t64 = zero64 + t
+                u_t = tl.load(u_base + t64 * d_dim_64 + d_offs_64, mask=d_mask, other=0.0)
+                y_t = tl.where(d_mask, u_t - u0, 0.0)
+                inv_n = tl.div_rn(1.0, (t64 + 1).to(tl.float32))
+                mu += (y_t - mu) * inv_n
+                tl.store(mu_base + t64 * d_dim_64 + d_offs_64, mu, mask=d_mask)
+
+            mu_next = mu
+            s_acc = tl.full((), 0.0, dtype=tl.float32)
+            b_acc = tl.zeros((bd,), dtype=tl.float32)
+            for rev in range(seq_len):
+                t = seq_len - 1 - rev
+                t64 = zero64 + t
+                g_t = tl.load(g_base + t64)
+                w_t = tl.div_rn(4.0 * g_t, (t64 + 1).to(tl.float32))
+                mu_t = tl.load(mu_base + t64 * d_dim_64 + d_offs_64, mask=d_mask, other=0.0)
+                u_t = tl.load(u_base + t64 * d_dim_64 + d_offs_64, mask=d_mask, other=0.0)
+                y_t = tl.where(d_mask, u_t - u0, 0.0)
+                b_acc += s_acc * (mu_next - mu_t)
+                s_acc += w_t
+                gu_t = s_acc * (y_t - mu_t) - b_acc
+                mu_next = mu_t
+                tl.store(gu_base + t64 * d_dim_64 + d_offs_64, gu_t, mask=d_mask)
 
         @triton.jit
         def _vocab_alg_gap_nll_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
@@ -490,7 +793,10 @@ else:
                 g_gap = tl.where(v_mask & (d2 > d2_min), g_x * scale, 0.0)
                 g_d = g_gap - tl.where(v_mask & (d2 == d2_min), tie_term, 0.0)
                 g_dist = tl.where(den_ok, tl.div_rn(g_d, safe_den), 0.0)
-                r_den -= tl.sum(tl.where(v_mask & den_ok, g_d * tl.div_rn(d2, safe_den), 0.0), axis=0)
+                r_den -= tl.sum(
+                    tl.where(v_mask, tl.where(den_ok, g_d * tl.div_rn(d2, safe_den), 0.0), 0.0),
+                    axis=0,
+                )
                 g_raw = tl.where(v_mask & (raw > 0.0), g_dist, 0.0)
                 tgt_valid = (tgt >= 0) & (tgt < vocab_size)
                 zero_f32 = tl.full((), 0.0, dtype=tl.float32)
@@ -739,6 +1045,1220 @@ else:
             tl.store(row_g_beta_ptr + row, r_beta)
             tl.store(row_g_tau_ptr + row, r_tau)
 
+        @triton.jit
+        def _geom_equiv_block_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
+            x_ptr,
+            vc_ptr,
+            w1_ptr,
+            w2_ptr,
+            w3_ptr,
+            g1_w_ptr,
+            g1_b_ptr,
+            g2_w_ptr,
+            res_alpha_ptr,
+            dg1_ptr,
+            dg2_ptr,
+            x_out_ptr,
+            cos_out_ptr,
+            nu_out_ptr,
+            n_tok,
+            num_ch: tl.constexpr,
+            hid_ch: tl.constexpr,
+            dim_n: tl.constexpr,
+            h_pad: tl.constexpr,
+            n_pad: tl.constexpr,
+            has_dg: tl.constexpr,
+            tok_blk: tl.constexpr,
+        ):
+            """Fused register-resident GeometricEquivariantBlock forward (zero skinny SGEMMs)."""
+            pid = tl.program_id(0)
+            zero64 = tl.full((), 0, dtype=tl.int64)
+            h_offs = tl.arange(0, h_pad)
+            n_offs = tl.arange(0, n_pad)
+            h_mask = h_offs < hid_ch
+            n_mask = n_offs < dim_n
+            g1_w = tl.load(g1_w_ptr + h_offs, mask=h_mask, other=0.0)
+            g1_b = tl.load(g1_b_ptr + h_offs, mask=h_mask, other=0.0)
+            g2_w = tl.load(g2_w_ptr + h_offs, mask=h_mask, other=0.0)
+            res_alpha = tl.load(res_alpha_ptr)
+            stride_cn = zero64 + num_ch * dim_n
+            stride_h = zero64 + hid_ch
+
+            for t_i in range(tok_blk):
+                tok = pid * tok_blk + t_i
+                if tok < n_tok:
+                    tok64 = zero64 + tok
+                    x_tok_base = x_ptr + tok64 * stride_cn
+                    vc_tok_base = vc_ptr + tok64 * stride_cn
+                    xo_tok_base = x_out_ptr + tok64 * stride_cn
+                    u = tl.zeros((h_pad, n_pad), dtype=tl.float32)
+                    k = tl.zeros((h_pad, n_pad), dtype=tl.float32)
+                    for c in tl.static_range(num_ch):
+                        vc_c = tl.load(vc_tok_base + c * dim_n + n_offs, mask=n_mask, other=0.0)
+                        w1_c = tl.load(w1_ptr + h_offs * num_ch + c, mask=h_mask, other=0.0)
+                        w2_c = tl.load(w2_ptr + h_offs * num_ch + c, mask=h_mask, other=0.0)
+                        u += w1_c[:, None] * vc_c[None, :]
+                        k += w2_c[:, None] * vc_c[None, :]
+                    u2 = tl.sum(u * u, axis=1)
+                    k2 = tl.sum(k * k, axis=1)
+                    dot_uk = tl.sum(u * k, axis=1)
+                    u_pos = u2 > 1e-30
+                    k_pos = k2 > 1e-30
+                    nu = tl.where(u_pos, tl.sqrt_rn(tl.where(u_pos, u2, 1.0)), 0.0)
+                    nk = tl.where(k_pos, tl.sqrt_rn(tl.where(k_pos, k2, 1.0)), 0.0)
+                    den = nu * nk
+                    den_ok = den > 1e-30
+                    raw_cos = tl.where(den_ok, tl.div_rn(dot_uk, tl.where(den_ok, den, 1.0)), 0.0)
+                    cos_t = tl.minimum(tl.maximum(raw_cos, -1.0), 1.0)
+                    if has_dg:
+                        dg1 = tl.load(dg1_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                        dg2 = tl.load(dg2_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                    else:
+                        dg1 = tl.zeros((h_pad,), dtype=tl.float32)
+                        dg2 = tl.zeros((h_pad,), dtype=tl.float32)
+                    l1 = cos_t * g1_w + g1_b + dg1
+                    l2 = cos_t * g2_w + dg2
+                    g1 = 0.5 * (1.0 + tl.div_rn(l1, tl.sqrt_rn(1.0 + l1 * l1)))
+                    g2 = tl.div_rn(l2, tl.sqrt_rn(1.0 + l2 * l2))
+                    nk_ok = nk > 1e-30
+                    rho = tl.where(nk_ok, tl.div_rn(nu, tl.where(nk_ok, nk, 1.0)), 0.0)
+                    ratio = tl.div_rn(rho, 1.0 + 0.25 * rho)
+                    c2 = g2 * ratio
+                    z = g1[:, None] * u + c2[:, None] * k
+                    for c in tl.static_range(num_ch):
+                        w3_c = tl.load(w3_ptr + c * hid_ch + h_offs, mask=h_mask, other=0.0)
+                        dx_c = tl.sum(w3_c[:, None] * z, axis=0)
+                        x_c = tl.load(x_tok_base + c * dim_n + n_offs, mask=n_mask, other=0.0)
+                        tl.store(
+                            xo_tok_base + c * dim_n + n_offs,
+                            x_c + res_alpha * dx_c,
+                            mask=n_mask,
+                        )
+                    tl.store(cos_out_ptr + tok64 * stride_h + h_offs, cos_t, mask=h_mask)
+                    tl.store(nu_out_ptr + tok64 * stride_h + h_offs, nu, mask=h_mask)
+
+        @triton.jit
+        def _geom_equiv_block_bwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
+            vc_ptr,
+            w1_ptr,
+            w2_ptr,
+            w3_ptr,
+            g1_w_ptr,
+            g1_b_ptr,
+            g2_w_ptr,
+            res_alpha_ptr,
+            dg1_ptr,
+            dg2_ptr,
+            gx_out_ptr,
+            g_cos_ptr,
+            g_nu_ptr,
+            g_vc_ptr,
+            g_dg1_ptr,
+            g_dg2_ptr,
+            part_gw1_ptr,
+            part_gw2_ptr,
+            part_gw3_ptr,
+            part_gg1w_ptr,
+            part_gg1b_ptr,
+            part_gg2w_ptr,
+            part_gra_ptr,
+            n_tok,
+            num_ch: tl.constexpr,
+            hid_ch: tl.constexpr,
+            dim_n: tl.constexpr,
+            c_pad: tl.constexpr,
+            h_pad: tl.constexpr,
+            n_pad: tl.constexpr,
+            has_dg: tl.constexpr,
+            has_g_cos: tl.constexpr,
+            has_g_nu: tl.constexpr,
+            tok_blk: tl.constexpr,
+        ):
+            """Deterministic recomputing analytic backward for fused GeometricEquivariantBlock."""
+            pid = tl.program_id(0)
+            zero64 = tl.full((), 0, dtype=tl.int64)
+            pid64 = zero64 + pid
+            c_offs = tl.arange(0, c_pad)
+            h_offs = tl.arange(0, h_pad)
+            n_offs = tl.arange(0, n_pad)
+            c_mask = c_offs < num_ch
+            h_mask = h_offs < hid_ch
+            n_mask = n_offs < dim_n
+            g1_w = tl.load(g1_w_ptr + h_offs, mask=h_mask, other=0.0)
+            g1_b = tl.load(g1_b_ptr + h_offs, mask=h_mask, other=0.0)
+            g2_w = tl.load(g2_w_ptr + h_offs, mask=h_mask, other=0.0)
+            res_alpha = tl.load(res_alpha_ptr)
+            stride_cn = zero64 + num_ch * dim_n
+            stride_h = zero64 + hid_ch
+
+            acc_gw1 = tl.zeros((h_pad, c_pad), dtype=tl.float32)
+            acc_gw2 = tl.zeros((h_pad, c_pad), dtype=tl.float32)
+            acc_gw3 = tl.zeros((c_pad, h_pad), dtype=tl.float32)
+            acc_gg1w = tl.zeros((h_pad,), dtype=tl.float32)
+            acc_gg1b = tl.zeros((h_pad,), dtype=tl.float32)
+            acc_gg2w = tl.zeros((h_pad,), dtype=tl.float32)
+            acc_gra = tl.full((), 0.0, dtype=tl.float32)
+
+            for t_i in range(tok_blk):
+                tok = pid * tok_blk + t_i
+                if tok < n_tok:
+                    tok64 = zero64 + tok
+                    vc_tok_base = vc_ptr + tok64 * stride_cn
+                    gx_tok_base = gx_out_ptr + tok64 * stride_cn
+                    gvc_tok_base = g_vc_ptr + tok64 * stride_cn
+                    u = tl.zeros((h_pad, n_pad), dtype=tl.float32)
+                    k = tl.zeros((h_pad, n_pad), dtype=tl.float32)
+                    for c in tl.static_range(num_ch):
+                        vc_c = tl.load(vc_tok_base + c * dim_n + n_offs, mask=n_mask, other=0.0)
+                        w1_c = tl.load(w1_ptr + h_offs * num_ch + c, mask=h_mask, other=0.0)
+                        w2_c = tl.load(w2_ptr + h_offs * num_ch + c, mask=h_mask, other=0.0)
+                        u += w1_c[:, None] * vc_c[None, :]
+                        k += w2_c[:, None] * vc_c[None, :]
+                    u2 = tl.sum(u * u, axis=1)
+                    k2 = tl.sum(k * k, axis=1)
+                    dot_uk = tl.sum(u * k, axis=1)
+                    u_pos = u2 > 1e-30
+                    k_pos = k2 > 1e-30
+                    nu = tl.where(u_pos, tl.sqrt_rn(tl.where(u_pos, u2, 1.0)), 0.0)
+                    nk = tl.where(k_pos, tl.sqrt_rn(tl.where(k_pos, k2, 1.0)), 0.0)
+                    den = nu * nk
+                    den_ok = den > 1e-30
+                    raw_cos = tl.where(den_ok, tl.div_rn(dot_uk, tl.where(den_ok, den, 1.0)), 0.0)
+                    cos_t = tl.minimum(tl.maximum(raw_cos, -1.0), 1.0)
+                    if has_dg:
+                        dg1 = tl.load(dg1_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                        dg2 = tl.load(dg2_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                    else:
+                        dg1 = tl.zeros((h_pad,), dtype=tl.float32)
+                        dg2 = tl.zeros((h_pad,), dtype=tl.float32)
+                    l1 = cos_t * g1_w + g1_b + dg1
+                    l2 = cos_t * g2_w + dg2
+                    l1_sq_p1 = 1.0 + l1 * l1
+                    l2_sq_p1 = 1.0 + l2 * l2
+                    r1 = tl.sqrt_rn(l1_sq_p1)
+                    r2 = tl.sqrt_rn(l2_sq_p1)
+                    g1 = 0.5 * (1.0 + tl.div_rn(l1, r1))
+                    g2 = tl.div_rn(l2, r2)
+                    nk_ok = nk > 1e-30
+                    rho = tl.where(nk_ok, tl.div_rn(nu, tl.where(nk_ok, nk, 1.0)), 0.0)
+                    one_p_r = 1.0 + 0.25 * rho
+                    ratio = tl.div_rn(rho, one_p_r)
+                    c2 = g2 * ratio
+                    z = g1[:, None] * u + c2[:, None] * k
+
+                    g_z = tl.zeros((h_pad, n_pad), dtype=tl.float32)
+                    for c in tl.static_range(num_ch):
+                        gx_c = tl.load(gx_tok_base + c * dim_n + n_offs, mask=n_mask, other=0.0)
+                        w3_c = tl.load(w3_ptr + c * hid_ch + h_offs, mask=h_mask, other=0.0)
+                        dx_c = tl.sum(w3_c[:, None] * z, axis=0)
+                        acc_gra += tl.sum(gx_c * dx_c, axis=0)
+                        dot_gz = tl.sum(gx_c[None, :] * z, axis=1)
+                        acc_gw3 += tl.where(c_offs[:, None] == c, (res_alpha * dot_gz)[None, :], 0.0)
+                        g_z += (res_alpha * w3_c)[:, None] * gx_c[None, :]
+
+                    g_g1 = tl.sum(g_z * u, axis=1)
+                    g_c2 = tl.sum(g_z * k, axis=1)
+                    g_g2 = g_c2 * ratio
+                    g_ratio = g_c2 * g2
+                    g_rho = tl.div_rn(g_ratio, one_p_r * one_p_r)
+                    inv_nk = tl.where(nk_ok, tl.div_rn(1.0, tl.where(nk_ok, nk, 1.0)), 0.0)
+                    inv_nu = tl.where(u_pos, tl.div_rn(1.0, tl.where(u_pos, nu, 1.0)), 0.0)
+                    inv_den = tl.where(den_ok, tl.div_rn(1.0, tl.where(den_ok, den, 1.0)), 0.0)
+                    g_nu_rho = g_rho * inv_nk
+                    g_nk_rho = -g_rho * rho * inv_nk
+
+                    g_l1 = g_g1 * tl.div_rn(0.5, r1 * l1_sq_p1)
+                    g_l2 = g_g2 * tl.div_rn(1.0, r2 * l2_sq_p1)
+                    acc_gg1w += g_l1 * cos_t
+                    acc_gg1b += g_l1
+                    acc_gg2w += g_l2 * cos_t
+                    if has_dg:
+                        tl.store(g_dg1_ptr + tok64 * stride_h + h_offs, g_l1, mask=h_mask)
+                        tl.store(g_dg2_ptr + tok64 * stride_h + h_offs, g_l2, mask=h_mask)
+
+                    g_cos_in = (
+                        tl.load(g_cos_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                        if has_g_cos
+                        else tl.zeros((h_pad,), dtype=tl.float32)
+                    )
+                    g_nu_in = (
+                        tl.load(g_nu_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                        if has_g_nu
+                        else tl.zeros((h_pad,), dtype=tl.float32)
+                    )
+                    g_cos = g_cos_in + g_l1 * g1_w + g_l2 * g2_w
+                    in_clamp = (raw_cos > -1.0) & (raw_cos < 1.0)
+                    g_raw_cos = tl.where(in_clamp, g_cos, 0.0)
+                    g_dot = g_raw_cos * inv_den
+                    g_nu_cos = tl.where(den_ok, -g_raw_cos * raw_cos * inv_nu, 0.0)
+                    g_nk_cos = tl.where(den_ok, -g_raw_cos * raw_cos * inv_nk, 0.0)
+                    g_nu = g_nu_in + g_nu_rho + g_nu_cos
+                    g_nk = g_nk_rho + g_nk_cos
+
+                    g_u = g1[:, None] * g_z + g_dot[:, None] * k + (g_nu * inv_nu)[:, None] * u
+                    g_k = c2[:, None] * g_z + g_dot[:, None] * u + (g_nk * inv_nk)[:, None] * k
+
+                    for c in tl.static_range(num_ch):
+                        vc_c = tl.load(vc_tok_base + c * dim_n + n_offs, mask=n_mask, other=0.0)
+                        w1_c = tl.load(w1_ptr + h_offs * num_ch + c, mask=h_mask, other=0.0)
+                        w2_c = tl.load(w2_ptr + h_offs * num_ch + c, mask=h_mask, other=0.0)
+                        gvc_c = tl.sum(w1_c[:, None] * g_u + w2_c[:, None] * g_k, axis=0)
+                        tl.store(gvc_tok_base + c * dim_n + n_offs, gvc_c, mask=n_mask)
+                        du_c = tl.sum(g_u * vc_c[None, :], axis=1)
+                        dk_c = tl.sum(g_k * vc_c[None, :], axis=1)
+                        acc_gw1 += tl.where(c_offs[None, :] == c, du_c[:, None], 0.0)
+                        acc_gw2 += tl.where(c_offs[None, :] == c, dk_c[:, None], 0.0)
+
+            hc_mask = h_mask[:, None] & c_mask[None, :]
+            ch_mask = c_mask[:, None] & h_mask[None, :]
+            tl.store(
+                part_gw1_ptr + pid64 * (hid_ch * num_ch) + h_offs[:, None] * num_ch + c_offs[None, :],
+                acc_gw1,
+                mask=hc_mask,
+            )
+            tl.store(
+                part_gw2_ptr + pid64 * (hid_ch * num_ch) + h_offs[:, None] * num_ch + c_offs[None, :],
+                acc_gw2,
+                mask=hc_mask,
+            )
+            tl.store(
+                part_gw3_ptr + pid64 * (num_ch * hid_ch) + c_offs[:, None] * hid_ch + h_offs[None, :],
+                acc_gw3,
+                mask=ch_mask,
+            )
+            tl.store(part_gg1w_ptr + pid64 * hid_ch + h_offs, acc_gg1w, mask=h_mask)
+            tl.store(part_gg1b_ptr + pid64 * hid_ch + h_offs, acc_gg1b, mask=h_mask)
+            tl.store(part_gg2w_ptr + pid64 * hid_ch + h_offs, acc_gg2w, mask=h_mask)
+            tl.store(part_gra_ptr + pid64, acc_gra)
+
+        @triton.jit
+        def _direct_dist_sq_tile(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+            q_base,
+            k_base,
+            i64,
+            j64,
+            i_mask,
+            j_mask,
+            d_dim: tl.constexpr,
+            bm: tl.constexpr,
+            bn: tl.constexpr,
+        ):
+            """Exact strictly-causal cancellation-free `sum_d (q_id - k_jd)^2` over `(bm, bn)`."""
+            acc = tl.zeros((bm, bn), dtype=tl.float32)
+            if d_dim % 4 == 0:
+                for d in range(0, d_dim, 4):
+                    cols = d + tl.arange(0, 4)
+                    qv = tl.load(
+                        q_base + i64[:, None] * d_dim + cols[None, :],
+                        mask=i_mask[:, None],
+                        other=0.0,
+                    )
+                    kv = tl.load(
+                        k_base + j64[:, None] * d_dim + cols[None, :],
+                        mask=j_mask[:, None],
+                        other=0.0,
+                    )
+                    q02, q13 = tl.split(tl.reshape(qv, (bm, 2, 2)))
+                    k02, k13 = tl.split(tl.reshape(kv, (bn, 2, 2)))
+                    q0, q2 = tl.split(q02)
+                    q1, q3 = tl.split(q13)
+                    k0, k2 = tl.split(k02)
+                    k1, k3 = tl.split(k13)
+                    qs = (q0, q1, q2, q3)
+                    ks = (k0, k1, k2, k3)
+                    for idx in tl.static_range(4):
+                        diff = qs[idx][:, None] - ks[idx][None, :]
+                        acc += diff * diff
+            else:
+                for d in range(d_dim):
+                    qv = tl.load(q_base + i64 * d_dim + d, mask=i_mask, other=0.0)
+                    kv = tl.load(k_base + j64 * d_dim + d, mask=j_mask, other=0.0)
+                    diff = qv[:, None] - kv[None, :]
+                    acc += diff * diff
+            return acc
+
+        @triton.jit
+        def _flash_alg_attn_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
+            u_ptr,
+            u_sq_ptr,
+            u_dot_r_ptr,
+            r_sq_ptr,
+            d_scale_ptr,
+            sq_ptr,
+            sk_ptr,
+            sv_ptr,
+            v_vec_ptr,
+            beta_ptr,
+            gamma_t_ptr,
+            tau_ptr,
+            lam_s_ptr,
+            s_agg_ptr,
+            v_agg_ptr,
+            mean_d_ptr,
+            mean_d2_ptr,
+            d2_min_ptr,
+            z_out_ptr,
+            k_min_ptr,
+            seq_len,
+            n_heads,
+            n_metric_heads,
+            d_u: tl.constexpr,
+            d_s: tl.constexpr,
+            d_sv: tl.constexpr,
+            d_v: tl.constexpr,
+            bd_u: tl.constexpr,
+            bd_sv: tl.constexpr,
+            bd_v: tl.constexpr,
+            log2_power: tl.constexpr,
+            use_bipolar: tl.constexpr,
+            use_subquad_time: tl.constexpr,
+            bf16_sv: tl.constexpr,
+            bm: tl.constexpr,
+            bn: tl.constexpr,
+        ):
+            """2-pass tiled SRAM Flash-Algebraic causal attention (O(L) memory, zero exp/log)."""
+            q_blk = tl.program_id(0)
+            bh = tl.program_id(1)
+            zero64 = tl.full((), 0, dtype=tl.int64)
+            b_idx = bh // n_heads
+            h_idx = bh % n_heads
+            m_idx = (h_idx // 2) if use_bipolar else h_idx
+            bm_idx = (zero64 + b_idx) * n_metric_heads + m_idx
+            bh64 = zero64 + bh
+            seq64 = zero64 + seq_len
+            sign_h = tl.where((h_idx % 2) == 0, 1.0, -1.0)
+
+            i_idx = q_blk * bm + tl.arange(0, bm)
+            i_mask = i_idx < seq_len
+            i64 = i_idx.to(tl.int64)
+            du_offs = tl.arange(0, bd_u)
+            dsv_offs = tl.arange(0, bd_sv)
+            dv_offs = tl.arange(0, bd_v)
+            du_mask = du_offs < d_u
+            dsv_mask = dsv_offs < d_sv
+            dv_mask = dv_offs < d_v
+
+            u_base = u_ptr + bm_idx * seq64 * d_u
+            usq_base = u_sq_ptr + bm_idx * seq64
+            udr_base = u_dot_r_ptr + bm_idx * seq64
+            ds_scale_base = d_scale_ptr + bm_idx * seq64
+            sq_base = sq_ptr + bh64 * seq64 * d_s
+            sk_base = sk_ptr + bh64 * seq64 * d_s
+            sv_base = sv_ptr + bh64 * seq64 * d_sv
+            vv_base = v_vec_ptr + bh64 * seq64 * d_v
+
+            beta_h = tl.load(beta_ptr + h_idx)
+            gamma_t_h = tl.load(gamma_t_ptr + h_idx)
+            tau_h = tl.load(tau_ptr + h_idx)
+            lam_s_h = tl.load(lam_s_ptr + h_idx)
+            r_sq_m = tl.load(r_sq_ptr + m_idx) if use_bipolar else tl.full((), 0.0, dtype=tl.float32)
+
+            u_q = tl.load(
+                u_base + i64[:, None] * d_u + du_offs[None, :],
+                mask=i_mask[:, None] & du_mask[None, :],
+                other=0.0,
+            )
+            u_sq_i = tl.load(usq_base + i64, mask=i_mask, other=0.0)
+            udr_i = (
+                tl.load(udr_base + i64, mask=i_mask, other=0.0)
+                if use_bipolar
+                else tl.zeros((bm,), dtype=tl.float32)
+            )
+            d_scale_i = tl.load(ds_scale_base + i64, mask=i_mask, other=0.0)
+            ds2_i = d_scale_i * d_scale_i
+            scale_ok = ds2_i > 1e-30
+            inv_ds2 = tl.where(scale_ok, tl.div_rn(1.0, tl.where(scale_ok, ds2_i, 1.0)), 0.0)
+
+            max_j = tl.minimum(seq_len, (q_blk + 1) * bm)
+            m_i = tl.full((bm,), _POS_INF, dtype=tl.float32)
+            # Pass 1: exact causal row minimum m_i in SRAM.
+            for j_start in range(0, max_j, bn):
+                j_idx = j_start + tl.arange(0, bn)
+                j_mask = j_idx < seq_len
+                j64 = j_idx.to(tl.int64)
+                valid = i_mask[:, None] & j_mask[None, :] & (j_idx[None, :] <= i_idx[:, None])
+                u_k = tl.load(
+                    u_base + j64[:, None] * d_u + du_offs[None, :],
+                    mask=j_mask[:, None] & du_mask[None, :],
+                    other=0.0,
+                )
+                u_sq_j = tl.load(usq_base + j64, mask=j_mask, other=0.0)
+                gram_u = tl.dot(u_q, tl.trans(u_k), input_precision="ieee")
+                raw_d2_u = u_sq_i[:, None] + u_sq_j[None, :] - 2.0 * gram_u
+                d2_u = tl.where(
+                    (i_idx[:, None] == j_idx[None, :]) | (raw_d2_u <= 0.0), 0.0, raw_d2_u
+                )
+                if use_bipolar:
+                    udr_j = tl.load(udr_base + j64, mask=j_mask, other=0.0)
+                    d2_sem = tl.maximum(
+                        d2_u + r_sq_m + sign_h * 2.0 * (udr_i[:, None] - udr_j[None, :]), 0.0
+                    )
+                else:
+                    d2_sem = d2_u
+                delta = tl.maximum((i_idx[:, None] - j_idx[None, :]).to(tl.float32), 0.0)
+                gt_d = gamma_t_h * delta
+                d2_t = gt_d * gt_d
+                if use_subquad_time:
+                    d2_t = tl.div_rn(d2_t, 1.0 + tl.div_rn(delta, tau_h))
+                d2_t = tl.where(scale_ok[:, None], d2_t, 0.0)
+                d2_s = _direct_dist_sq_tile(sq_base, sk_base, i64, j64, i_mask, j_mask, d_s, bm, bn)
+                d2_hat = d2_sem * inv_ds2[:, None] + d2_t + lam_s_h * d2_s
+                m_i = tl.minimum(m_i, tl.min(tl.where(valid, d2_hat, _POS_INF), axis=1))
+
+            # Pass 2: exact algebraic gap weights, value streams, and distance moments.
+            inv_p = 1.0 / (1 << log2_power)
+            z_i = tl.zeros((bm,), dtype=tl.float32)
+            k_min_i = tl.zeros((bm,), dtype=tl.float32)
+            md_acc = tl.zeros((bm,), dtype=tl.float32)
+            md2_acc = tl.zeros((bm,), dtype=tl.float32)
+            s_acc = tl.zeros((bm, bd_sv), dtype=tl.float32)
+            v_acc = tl.zeros((bm, bd_v), dtype=tl.float32)
+            for j_start in range(0, max_j, bn):
+                j_idx = j_start + tl.arange(0, bn)
+                j_mask = j_idx < seq_len
+                j64 = j_idx.to(tl.int64)
+                valid = i_mask[:, None] & j_mask[None, :] & (j_idx[None, :] <= i_idx[:, None])
+                u_k = tl.load(
+                    u_base + j64[:, None] * d_u + du_offs[None, :],
+                    mask=j_mask[:, None] & du_mask[None, :],
+                    other=0.0,
+                )
+                u_sq_j = tl.load(usq_base + j64, mask=j_mask, other=0.0)
+                gram_u = tl.dot(u_q, tl.trans(u_k), input_precision="ieee")
+                raw_d2_u = u_sq_i[:, None] + u_sq_j[None, :] - 2.0 * gram_u
+                d2_u = tl.where(
+                    (i_idx[:, None] == j_idx[None, :]) | (raw_d2_u <= 0.0), 0.0, raw_d2_u
+                )
+                if use_bipolar:
+                    udr_j = tl.load(udr_base + j64, mask=j_mask, other=0.0)
+                    d2_sem = tl.maximum(
+                        d2_u + r_sq_m + sign_h * 2.0 * (udr_i[:, None] - udr_j[None, :]), 0.0
+                    )
+                else:
+                    d2_sem = d2_u
+                delta = tl.maximum((i_idx[:, None] - j_idx[None, :]).to(tl.float32), 0.0)
+                gt_d = gamma_t_h * delta
+                d2_t = gt_d * gt_d
+                if use_subquad_time:
+                    d2_t = tl.div_rn(d2_t, 1.0 + tl.div_rn(delta, tau_h))
+                d2_t = tl.where(scale_ok[:, None], d2_t, 0.0)
+                d2_s = _direct_dist_sq_tile(sq_base, sk_base, i64, j64, i_mask, j_mask, d_s, bm, bn)
+                d2_hat = d2_sem * inv_ds2[:, None] + d2_t + lam_s_h * d2_s
+
+                gap = tl.where(valid, tl.maximum(d2_hat - m_i[:, None], 0.0), 0.0)
+                u_gap = 1.0 + (beta_h * gap) * inv_p
+                w = tl.div_rn(1.0, u_gap)
+                for _ in tl.static_range(log2_power):
+                    w *= w
+                w = tl.where(valid, w, 0.0)
+                z_i += tl.sum(w, axis=1)
+                k_min_i += tl.sum(tl.where(valid & (d2_hat == m_i[:, None]), 1.0, 0.0), axis=1)
+                pos = valid & (d2_hat > 1e-30)
+                s_ij = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_hat, 1.0)), 0.0)
+                d2_valid = tl.where(valid, d2_hat, 0.0)
+                md_acc += tl.sum(w * s_ij, axis=1)
+                md2_acc += tl.sum(w * d2_valid, axis=1)
+
+                sv_k = tl.load(
+                    sv_base + j64[:, None] * d_sv + dsv_offs[None, :],
+                    mask=j_mask[:, None] & dsv_mask[None, :],
+                    other=0.0,
+                )
+                if bf16_sv:
+                    s_acc += tl.dot(w.to(tl.bfloat16), sv_k.to(tl.bfloat16), out_dtype=tl.float32)
+                else:
+                    s_acc += tl.dot(w, sv_k, input_precision="ieee")
+                vv_k = tl.load(
+                    vv_base + j64[:, None] * d_v + dv_offs[None, :],
+                    mask=j_mask[:, None] & dv_mask[None, :],
+                    other=0.0,
+                )
+                v_acc += tl.dot(w, vv_k, input_precision="ieee")
+
+            inv_z = tl.where(i_mask, tl.div_rn(1.0, tl.where(i_mask, z_i, 1.0)), 0.0)
+            vv_i = tl.load(
+                vv_base + i64[:, None] * d_v + dv_offs[None, :],
+                mask=i_mask[:, None] & dv_mask[None, :],
+                other=0.0,
+            )
+            s_out = s_acc * inv_z[:, None]
+            v_out = v_acc * inv_z[:, None] - vv_i
+            tl.store(
+                s_agg_ptr + bh64 * seq64 * d_sv + i64[:, None] * d_sv + dsv_offs[None, :],
+                s_out,
+                mask=i_mask[:, None] & dsv_mask[None, :],
+            )
+            tl.store(
+                v_agg_ptr + bh64 * seq64 * d_v + i64[:, None] * d_v + dv_offs[None, :],
+                v_out,
+                mask=i_mask[:, None] & dv_mask[None, :],
+            )
+            tl.store(mean_d_ptr + bh64 * seq64 + i64, md_acc * inv_z, mask=i_mask)
+            tl.store(mean_d2_ptr + bh64 * seq64 + i64, md2_acc * inv_z, mask=i_mask)
+            tl.store(d2_min_ptr + bh64 * seq64 + i64, m_i, mask=i_mask)
+            tl.store(z_out_ptr + bh64 * seq64 + i64, z_i, mask=i_mask)
+            tl.store(k_min_ptr + bh64 * seq64 + i64, k_min_i, mask=i_mask)
+
+        @triton.jit
+        def _flash_alg_attn_bwd_q_kernel(  # noqa: ANN202, PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
+            u_ptr,
+            u_sq_ptr,
+            u_dot_r_ptr,
+            r_sq_ptr,
+            d_scale_ptr,
+            sq_ptr,
+            sk_ptr,
+            sv_ptr,
+            v_vec_ptr,
+            beta_ptr,
+            gamma_t_ptr,
+            tau_ptr,
+            lam_s_ptr,
+            d2_min_ptr,
+            z_out_ptr,
+            k_min_ptr,
+            c_row_ptr,
+            g_s_agg_ptr,
+            g_v_agg_ptr,
+            g_md_ptr,
+            g_md2_ptr,
+            tie_term_ptr,
+            g_u_q_ptr,
+            g_udr_q_ptr,
+            g_rsq_row_ptr,
+            g_dscale_row_ptr,
+            g_sq_ptr,
+            g_beta_row_ptr,
+            g_gt_row_ptr,
+            g_tau_row_ptr,
+            g_lams_row_ptr,
+            seq_len,
+            n_heads,
+            n_metric_heads,
+            d_u: tl.constexpr,
+            d_s: tl.constexpr,
+            d_sv: tl.constexpr,
+            d_v: tl.constexpr,
+            bd_u: tl.constexpr,
+            bd_s: tl.constexpr,
+            bd_sv: tl.constexpr,
+            bd_v: tl.constexpr,
+            log2_power: tl.constexpr,
+            use_bipolar: tl.constexpr,
+            use_subquad_time: tl.constexpr,
+            bf16_sv: tl.constexpr,
+            bm: tl.constexpr,
+            bn: tl.constexpr,
+        ):
+            """Query-parallel zero-atomic 2-pass backward for Flash-Algebraic causal attention."""
+            q_blk = tl.program_id(0)
+            bh = tl.program_id(1)
+            zero64 = tl.full((), 0, dtype=tl.int64)
+            b_idx = bh // n_heads
+            h_idx = bh % n_heads
+            m_idx = (h_idx // 2) if use_bipolar else h_idx
+            bm_idx = (zero64 + b_idx) * n_metric_heads + m_idx
+            bh64 = zero64 + bh
+            seq64 = zero64 + seq_len
+            sign_h = tl.where((h_idx % 2) == 0, 1.0, -1.0)
+
+            i_idx = q_blk * bm + tl.arange(0, bm)
+            i_mask = i_idx < seq_len
+            i64 = i_idx.to(tl.int64)
+            du_offs = tl.arange(0, bd_u)
+            ds_offs = tl.arange(0, bd_s)
+            dsv_offs = tl.arange(0, bd_sv)
+            dv_offs = tl.arange(0, bd_v)
+            du_mask = du_offs < d_u
+            ds_mask = ds_offs < d_s
+            dsv_mask = dsv_offs < d_sv
+            dv_mask = dv_offs < d_v
+
+            u_base = u_ptr + bm_idx * seq64 * d_u
+            usq_base = u_sq_ptr + bm_idx * seq64
+            udr_base = u_dot_r_ptr + bm_idx * seq64
+            ds_scale_base = d_scale_ptr + bm_idx * seq64
+            sq_base = sq_ptr + bh64 * seq64 * d_s
+            sk_base = sk_ptr + bh64 * seq64 * d_s
+            sv_base = sv_ptr + bh64 * seq64 * d_sv
+            vv_base = v_vec_ptr + bh64 * seq64 * d_v
+
+            beta_h = tl.load(beta_ptr + h_idx)
+            gamma_t_h = tl.load(gamma_t_ptr + h_idx)
+            tau_h = tl.load(tau_ptr + h_idx)
+            lam_s_h = tl.load(lam_s_ptr + h_idx)
+            r_sq_m = tl.load(r_sq_ptr + m_idx) if use_bipolar else tl.full((), 0.0, dtype=tl.float32)
+
+            u_q = tl.load(
+                u_base + i64[:, None] * d_u + du_offs[None, :],
+                mask=i_mask[:, None] & du_mask[None, :],
+                other=0.0,
+            )
+            u_sq_i = tl.load(usq_base + i64, mask=i_mask, other=0.0)
+            udr_i = (
+                tl.load(udr_base + i64, mask=i_mask, other=0.0)
+                if use_bipolar
+                else tl.zeros((bm,), dtype=tl.float32)
+            )
+            d_scale_i = tl.load(ds_scale_base + i64, mask=i_mask, other=0.0)
+            ds2_i = d_scale_i * d_scale_i
+            scale_ok = ds2_i > 1e-30
+            inv_ds2 = tl.where(scale_ok, tl.div_rn(1.0, tl.where(scale_ok, ds2_i, 1.0)), 0.0)
+
+            sq_q_raw = tl.load(
+                sq_base + i64[:, None] * d_s + ds_offs[None, :],
+                mask=i_mask[:, None] & ds_mask[None, :],
+                other=0.0,
+            )
+
+            m_i = tl.load(d2_min_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+            z_i = tl.load(z_out_ptr + bh64 * seq64 + i64, mask=i_mask, other=1.0)
+            k_min_i = tl.load(k_min_ptr + bh64 * seq64 + i64, mask=i_mask, other=1.0)
+            c_i = tl.load(c_row_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+            g_md_i = tl.load(g_md_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+            g_md2_i = tl.load(g_md2_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+            inv_z = tl.where(i_mask, tl.div_rn(1.0, tl.where(i_mask, z_i, 1.0)), 0.0)
+
+            g_s_q = tl.load(
+                g_s_agg_ptr + bh64 * seq64 * d_sv + i64[:, None] * d_sv + dsv_offs[None, :],
+                mask=i_mask[:, None] & dsv_mask[None, :],
+                other=0.0,
+            )
+            g_v_q = tl.load(
+                g_v_agg_ptr + bh64 * seq64 * d_v + i64[:, None] * d_v + dv_offs[None, :],
+                mask=i_mask[:, None] & dv_mask[None, :],
+                other=0.0,
+            )
+
+            inv_p = 1.0 / (1 << log2_power)
+            max_j = tl.minimum(seq_len, (q_blk + 1) * bm)
+
+            # Pass B1: compute row tie_term and g_beta_row.
+            g_beta_acc = tl.zeros((bm,), dtype=tl.float32)
+            s_gap_acc = tl.zeros((bm,), dtype=tl.float32)
+            for j_start in range(0, max_j, bn):
+                j_idx = j_start + tl.arange(0, bn)
+                j_mask = j_idx < seq_len
+                j64 = j_idx.to(tl.int64)
+                valid = i_mask[:, None] & j_mask[None, :] & (j_idx[None, :] <= i_idx[:, None])
+                u_k = tl.load(
+                    u_base + j64[:, None] * d_u + du_offs[None, :],
+                    mask=j_mask[:, None] & du_mask[None, :],
+                    other=0.0,
+                )
+                u_sq_j = tl.load(usq_base + j64, mask=j_mask, other=0.0)
+                gram_u = tl.dot(u_q, tl.trans(u_k), input_precision="ieee")
+                raw_d2_u = u_sq_i[:, None] + u_sq_j[None, :] - 2.0 * gram_u
+                d2_u = tl.where(
+                    (i_idx[:, None] == j_idx[None, :]) | (raw_d2_u <= 0.0), 0.0, raw_d2_u
+                )
+                if use_bipolar:
+                    udr_j = tl.load(udr_base + j64, mask=j_mask, other=0.0)
+                    d2_sem = tl.maximum(
+                        d2_u + r_sq_m + sign_h * 2.0 * (udr_i[:, None] - udr_j[None, :]), 0.0
+                    )
+                else:
+                    d2_sem = d2_u
+                delta = tl.maximum((i_idx[:, None] - j_idx[None, :]).to(tl.float32), 0.0)
+                gt_d = gamma_t_h * delta
+                d2_t = gt_d * gt_d
+                if use_subquad_time:
+                    d2_t = tl.div_rn(d2_t, 1.0 + tl.div_rn(delta, tau_h))
+                d2_t = tl.where(scale_ok[:, None], d2_t, 0.0)
+                d2_s = _direct_dist_sq_tile(sq_base, sk_base, i64, j64, i_mask, j_mask, d_s, bm, bn)
+                d2_hat = d2_sem * inv_ds2[:, None] + d2_t + lam_s_h * d2_s
+
+                gap = tl.where(valid, tl.maximum(d2_hat - m_i[:, None], 0.0), 0.0)
+                u_gap = 1.0 + (beta_h * gap) * inv_p
+                w = tl.div_rn(1.0, u_gap)
+                for _ in tl.static_range(log2_power):
+                    w *= w
+                w_valid = tl.where(valid, w, 0.0)
+                alpha = w_valid * inv_z[:, None]
+
+                sv_k = tl.load(
+                    sv_base + j64[:, None] * d_sv + dsv_offs[None, :],
+                    mask=j_mask[:, None] & dsv_mask[None, :],
+                    other=0.0,
+                )
+                vv_k = tl.load(
+                    vv_base + j64[:, None] * d_v + dv_offs[None, :],
+                    mask=j_mask[:, None] & dv_mask[None, :],
+                    other=0.0,
+                )
+                ga_v = tl.dot(g_v_q, tl.trans(vv_k), input_precision="ieee")
+                pos = valid & (d2_hat > 1e-30)
+                s_ij = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_hat, 1.0)), 0.0)
+                d2_valid = tl.where(valid, d2_hat, 0.0)
+                ga_other = ga_v + g_md_i[:, None] * s_ij + g_md2_i[:, None] * d2_valid
+                if bf16_sv:
+                    g_s_scaled = g_s_q * inv_z[:, None]
+                    gw_s = tl.dot(
+                        g_s_scaled.to(tl.bfloat16),
+                        tl.trans(sv_k).to(tl.bfloat16),
+                        out_dtype=tl.float32,
+                    )
+                    gw_total = gw_s + (ga_other - c_i[:, None]) * inv_z[:, None]
+                    q_gap = tl.where(valid, tl.div_rn(w_valid * gw_total, u_gap), 0.0)
+                else:
+                    ga_s = tl.dot(g_s_q, tl.trans(sv_k), input_precision="ieee")
+                    ga_eff = tl.where(valid, ga_s + ga_other, 0.0)
+                    q_gap = tl.where(valid, tl.div_rn(alpha * (ga_eff - c_i[:, None]), u_gap), 0.0)
+                g_beta_acc -= tl.sum(q_gap * gap, axis=1)
+                g_gap = tl.where(valid & (d2_hat > m_i[:, None]), -beta_h * q_gap, 0.0)
+                s_gap_acc += tl.sum(g_gap, axis=1)
+
+            tie_term_i = tl.div_rn(-s_gap_acc, tl.maximum(k_min_i, 1.0))
+            tl.store(tie_term_ptr + bh64 * seq64 + i64, tie_term_i, mask=i_mask)
+            tl.store(g_beta_row_ptr + bh64 * seq64 + i64, g_beta_acc, mask=i_mask)
+
+            # Pass B2: accumulate query-side grads with exact tie_term_i.
+            g_u_sum_j = tl.zeros((bm,), dtype=tl.float32)
+            g_u_cross = tl.zeros((bm, bd_u), dtype=tl.float32)
+            g_sq_acc = tl.zeros((bm, bd_s), dtype=tl.float32)
+            k_local_offs = tl.arange(0, bn)
+            g_udr_acc = tl.zeros((bm,), dtype=tl.float32)
+            g_rsq_acc = tl.zeros((bm,), dtype=tl.float32)
+            g_dscale_acc = tl.zeros((bm,), dtype=tl.float32)
+            g_gt_acc = tl.zeros((bm,), dtype=tl.float32)
+            g_tau_acc = tl.zeros((bm,), dtype=tl.float32)
+            g_lams_acc = tl.zeros((bm,), dtype=tl.float32)
+
+            for j_start in range(0, max_j, bn):
+                j_idx = j_start + tl.arange(0, bn)
+                j_mask = j_idx < seq_len
+                j64 = j_idx.to(tl.int64)
+                valid = i_mask[:, None] & j_mask[None, :] & (j_idx[None, :] <= i_idx[:, None])
+                u_k = tl.load(
+                    u_base + j64[:, None] * d_u + du_offs[None, :],
+                    mask=j_mask[:, None] & du_mask[None, :],
+                    other=0.0,
+                )
+                u_sq_j = tl.load(usq_base + j64, mask=j_mask, other=0.0)
+                gram_u = tl.dot(u_q, tl.trans(u_k), input_precision="ieee")
+                raw_d2_u = u_sq_i[:, None] + u_sq_j[None, :] - 2.0 * gram_u
+                d2_u = tl.where(
+                    (i_idx[:, None] == j_idx[None, :]) | (raw_d2_u <= 0.0), 0.0, raw_d2_u
+                )
+                if use_bipolar:
+                    udr_j = tl.load(udr_base + j64, mask=j_mask, other=0.0)
+                    raw_d2_sem = d2_u + r_sq_m + sign_h * 2.0 * (udr_i[:, None] - udr_j[None, :])
+                    d2_sem = tl.maximum(raw_d2_sem, 0.0)
+                    sem_pos = raw_d2_sem > 0.0
+                else:
+                    d2_sem = d2_u
+                    sem_pos = d2_u >= 0.0
+                delta = tl.maximum((i_idx[:, None] - j_idx[None, :]).to(tl.float32), 0.0)
+                gt_d = gamma_t_h * delta
+                d2_t_lin = gt_d * gt_d
+                if use_subquad_time:
+                    denom_t = 1.0 + tl.div_rn(delta, tau_h)
+                    d2_t = tl.div_rn(d2_t_lin, denom_t)
+                else:
+                    denom_t = tl.full((bm, bn), 1.0, dtype=tl.float32)
+                    d2_t = d2_t_lin
+                d2_t = tl.where(scale_ok[:, None], d2_t, 0.0)
+                d2_s = _direct_dist_sq_tile(sq_base, sk_base, i64, j64, i_mask, j_mask, d_s, bm, bn)
+                d2_sem_norm = d2_sem * inv_ds2[:, None]
+                d2_hat = d2_sem_norm + d2_t + lam_s_h * d2_s
+
+                gap = tl.where(valid, tl.maximum(d2_hat - m_i[:, None], 0.0), 0.0)
+                u_gap = 1.0 + (beta_h * gap) * inv_p
+                w = tl.div_rn(1.0, u_gap)
+                for _ in tl.static_range(log2_power):
+                    w *= w
+                w_valid = tl.where(valid, w, 0.0)
+                alpha = w_valid * inv_z[:, None]
+
+                sv_k = tl.load(
+                    sv_base + j64[:, None] * d_sv + dsv_offs[None, :],
+                    mask=j_mask[:, None] & dsv_mask[None, :],
+                    other=0.0,
+                )
+                vv_k = tl.load(
+                    vv_base + j64[:, None] * d_v + dv_offs[None, :],
+                    mask=j_mask[:, None] & dv_mask[None, :],
+                    other=0.0,
+                )
+                ga_v = tl.dot(g_v_q, tl.trans(vv_k), input_precision="ieee")
+                pos = valid & (d2_hat > 1e-30)
+                s_ij = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_hat, 1.0)), 0.0)
+                inv_2s = tl.where(pos, tl.div_rn(0.5, tl.where(pos, s_ij, 1.0)), 0.0)
+                d2_valid = tl.where(valid, d2_hat, 0.0)
+                ga_other = ga_v + g_md_i[:, None] * s_ij + g_md2_i[:, None] * d2_valid
+                gd_direct = tl.where(valid, alpha * (g_md2_i[:, None] + g_md_i[:, None] * inv_2s), 0.0)
+                if bf16_sv:
+                    g_s_scaled = g_s_q * inv_z[:, None]
+                    gw_s = tl.dot(
+                        g_s_scaled.to(tl.bfloat16),
+                        tl.trans(sv_k).to(tl.bfloat16),
+                        out_dtype=tl.float32,
+                    )
+                    gw_total = gw_s + (ga_other - c_i[:, None]) * inv_z[:, None]
+                    q_gap = tl.where(valid, tl.div_rn(w_valid * gw_total, u_gap), 0.0)
+                else:
+                    ga_s = tl.dot(g_s_q, tl.trans(sv_k), input_precision="ieee")
+                    ga_eff = tl.where(valid, ga_s + ga_other, 0.0)
+                    q_gap = tl.where(valid, tl.div_rn(alpha * (ga_eff - c_i[:, None]), u_gap), 0.0)
+                g_gap = tl.where(valid & (d2_hat > m_i[:, None]), -beta_h * q_gap, 0.0)
+                g_d2_hat = (
+                    gd_direct
+                    + g_gap
+                    + tl.where(valid & (d2_hat == m_i[:, None]), tie_term_i[:, None], 0.0)
+                )
+
+                g_d2_sem = tl.where(valid & scale_ok[:, None] & sem_pos, g_d2_hat * inv_ds2[:, None], 0.0)
+                g_d2_u = tl.where(
+                    (i_idx[:, None] != j_idx[None, :]) & (raw_d2_u > 0.0), g_d2_sem, 0.0
+                )
+                g_d2_s = tl.where(valid, g_d2_hat * lam_s_h, 0.0)
+
+                g_u_sum_j += tl.sum(g_d2_u, axis=1)
+                g_u_cross += tl.dot(g_d2_u, u_k, input_precision="ieee")
+                for k_loc in range(bn):
+                    j_cur = j_start + k_loc
+                    j_cur64 = zero64 + j_cur
+                    j_cur_ok = tl.full((bd_s,), j_cur, dtype=tl.int32) < seq_len
+                    sk_row = tl.load(
+                        sk_base + j_cur64 * d_s + ds_offs,
+                        mask=ds_mask & j_cur_ok,
+                        other=0.0,
+                    )
+                    w_col = tl.sum(tl.where(k_local_offs[None, :] == k_loc, g_d2_s, 0.0), axis=1)
+                    g_sq_acc += w_col[:, None] * (sq_q_raw - sk_row[None, :])
+                if use_bipolar:
+                    s_sem = tl.sum(g_d2_sem, axis=1)
+                    g_udr_acc += 2.0 * sign_h * s_sem
+                    g_rsq_acc += s_sem
+                g_dscale_acc += tl.sum(
+                    tl.where(valid & scale_ok[:, None], g_d2_hat * d2_sem_norm, 0.0), axis=1
+                )
+                g_lams_acc += tl.sum(tl.where(valid, g_d2_hat * d2_s, 0.0), axis=1)
+                if use_subquad_time:
+                    g_gt_acc += tl.sum(
+                        tl.where(
+                            valid & scale_ok[:, None],
+                            g_d2_hat * tl.div_rn(2.0 * gamma_t_h * delta * delta, denom_t),
+                            0.0,
+                        ),
+                        axis=1,
+                    )
+                    g_tau_acc += tl.sum(
+                        tl.where(
+                            valid & scale_ok[:, None],
+                            g_d2_hat * tl.div_rn(d2_t * delta, tau_h * tau_h * denom_t),
+                            0.0,
+                        ),
+                        axis=1,
+                    )
+                else:
+                    g_gt_acc += tl.sum(
+                        tl.where(
+                            valid & scale_ok[:, None],
+                            g_d2_hat * (2.0 * gamma_t_h * delta * delta),
+                            0.0,
+                        ),
+                        axis=1,
+                    )
+
+            g_u_q = 2.0 * (g_u_sum_j[:, None] * u_q - g_u_cross)
+            g_sq = 2.0 * g_sq_acc
+            g_dscale_final = tl.where(
+                scale_ok,
+                tl.div_rn(-2.0 * g_dscale_acc, tl.where(scale_ok, d_scale_i, 1.0)),
+                0.0,
+            )
+            tl.store(
+                g_u_q_ptr + bh64 * seq64 * d_u + i64[:, None] * d_u + du_offs[None, :],
+                g_u_q,
+                mask=i_mask[:, None] & du_mask[None, :],
+            )
+            tl.store(
+                g_sq_ptr + bh64 * seq64 * d_s + i64[:, None] * d_s + ds_offs[None, :],
+                g_sq,
+                mask=i_mask[:, None] & ds_mask[None, :],
+            )
+            tl.store(g_udr_q_ptr + bh64 * seq64 + i64, g_udr_acc, mask=i_mask)
+            tl.store(g_rsq_row_ptr + bh64 * seq64 + i64, g_rsq_acc, mask=i_mask)
+            tl.store(g_dscale_row_ptr + bh64 * seq64 + i64, g_dscale_final, mask=i_mask)
+            tl.store(g_gt_row_ptr + bh64 * seq64 + i64, g_gt_acc, mask=i_mask)
+            tl.store(g_tau_row_ptr + bh64 * seq64 + i64, g_tau_acc, mask=i_mask)
+            tl.store(g_lams_row_ptr + bh64 * seq64 + i64, g_lams_acc, mask=i_mask)
+
+        @triton.jit
+        def _flash_alg_attn_bwd_kv_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
+            u_ptr,
+            u_sq_ptr,
+            u_dot_r_ptr,
+            r_sq_ptr,
+            d_scale_ptr,
+            sq_ptr,
+            sk_ptr,
+            sv_ptr,
+            v_vec_ptr,
+            beta_ptr,
+            gamma_t_ptr,
+            tau_ptr,
+            lam_s_ptr,
+            d2_min_ptr,
+            z_out_ptr,
+            c_row_ptr,
+            tie_term_ptr,
+            g_s_agg_ptr,
+            g_v_agg_ptr,
+            g_md_ptr,
+            g_md2_ptr,
+            g_sv_ptr,
+            g_v_vec_ptr,
+            g_sk_ptr,
+            g_u_k_ptr,
+            g_udr_k_ptr,
+            seq_len,
+            n_heads,
+            n_metric_heads,
+            d_u: tl.constexpr,
+            d_s: tl.constexpr,
+            d_sv: tl.constexpr,
+            d_v: tl.constexpr,
+            bd_u: tl.constexpr,
+            bd_s: tl.constexpr,
+            bd_sv: tl.constexpr,
+            bd_v: tl.constexpr,
+            log2_power: tl.constexpr,
+            use_bipolar: tl.constexpr,
+            use_subquad_time: tl.constexpr,
+            bf16_sv: tl.constexpr,
+            bm: tl.constexpr,
+            bn: tl.constexpr,
+        ):
+            """Key/value-parallel zero-atomic 1-pass backward for Flash-Algebraic causal attention."""
+            k_blk = tl.program_id(0)
+            bh = tl.program_id(1)
+            zero64 = tl.full((), 0, dtype=tl.int64)
+            b_idx = bh // n_heads
+            h_idx = bh % n_heads
+            m_idx = (h_idx // 2) if use_bipolar else h_idx
+            bm_idx = (zero64 + b_idx) * n_metric_heads + m_idx
+            bh64 = zero64 + bh
+            seq64 = zero64 + seq_len
+            sign_h = tl.where((h_idx % 2) == 0, 1.0, -1.0)
+
+            j_idx = k_blk * bn + tl.arange(0, bn)
+            j_mask = j_idx < seq_len
+            j64 = j_idx.to(tl.int64)
+            du_offs = tl.arange(0, bd_u)
+            ds_offs = tl.arange(0, bd_s)
+            dsv_offs = tl.arange(0, bd_sv)
+            dv_offs = tl.arange(0, bd_v)
+            du_mask = du_offs < d_u
+            ds_mask = ds_offs < d_s
+            dsv_mask = dsv_offs < d_sv
+            dv_mask = dv_offs < d_v
+
+            u_base = u_ptr + bm_idx * seq64 * d_u
+            usq_base = u_sq_ptr + bm_idx * seq64
+            udr_base = u_dot_r_ptr + bm_idx * seq64
+            ds_scale_base = d_scale_ptr + bm_idx * seq64
+            sq_base = sq_ptr + bh64 * seq64 * d_s
+            sk_base = sk_ptr + bh64 * seq64 * d_s
+            sv_base = sv_ptr + bh64 * seq64 * d_sv
+            vv_base = v_vec_ptr + bh64 * seq64 * d_v
+
+            beta_h = tl.load(beta_ptr + h_idx)
+            gamma_t_h = tl.load(gamma_t_ptr + h_idx)
+            tau_h = tl.load(tau_ptr + h_idx)
+            lam_s_h = tl.load(lam_s_ptr + h_idx)
+            r_sq_m = tl.load(r_sq_ptr + m_idx) if use_bipolar else tl.full((), 0.0, dtype=tl.float32)
+
+            u_k = tl.load(
+                u_base + j64[:, None] * d_u + du_offs[None, :],
+                mask=j_mask[:, None] & du_mask[None, :],
+                other=0.0,
+            )
+            u_sq_j = tl.load(usq_base + j64, mask=j_mask, other=0.0)
+            udr_j = (
+                tl.load(udr_base + j64, mask=j_mask, other=0.0)
+                if use_bipolar
+                else tl.zeros((bn,), dtype=tl.float32)
+            )
+            sk_k_raw = tl.load(
+                sk_base + j64[:, None] * d_s + ds_offs[None, :],
+                mask=j_mask[:, None] & ds_mask[None, :],
+                other=0.0,
+            )
+            sv_k = tl.load(
+                sv_base + j64[:, None] * d_sv + dsv_offs[None, :],
+                mask=j_mask[:, None] & dsv_mask[None, :],
+                other=0.0,
+            )
+            vv_k = tl.load(
+                vv_base + j64[:, None] * d_v + dv_offs[None, :],
+                mask=j_mask[:, None] & dv_mask[None, :],
+                other=0.0,
+            )
+
+            g_sv_acc = tl.zeros((bn, bd_sv), dtype=tl.float32)
+            g_vv_acc = tl.zeros((bn, bd_v), dtype=tl.float32)
+            g_u_sum_i = tl.zeros((bn,), dtype=tl.float32)
+            g_u_cross = tl.zeros((bn, bd_u), dtype=tl.float32)
+            g_sk_acc = tl.zeros((bn, bd_s), dtype=tl.float32)
+            q_local_offs = tl.arange(0, bm)
+            g_udr_k_acc = tl.zeros((bn,), dtype=tl.float32)
+
+            inv_p = 1.0 / (1 << log2_power)
+            start_i = (k_blk * bn // bm) * bm
+            for i_start in range(start_i, seq_len, bm):
+                i_idx = i_start + tl.arange(0, bm)
+                i_mask = i_idx < seq_len
+                i64 = i_idx.to(tl.int64)
+                valid = i_mask[:, None] & j_mask[None, :] & (j_idx[None, :] <= i_idx[:, None])
+
+                u_q = tl.load(
+                    u_base + i64[:, None] * d_u + du_offs[None, :],
+                    mask=i_mask[:, None] & du_mask[None, :],
+                    other=0.0,
+                )
+                u_sq_i = tl.load(usq_base + i64, mask=i_mask, other=0.0)
+                gram_u = tl.dot(u_q, tl.trans(u_k), input_precision="ieee")
+                raw_d2_u = u_sq_i[:, None] + u_sq_j[None, :] - 2.0 * gram_u
+                d2_u = tl.where(
+                    (i_idx[:, None] == j_idx[None, :]) | (raw_d2_u <= 0.0), 0.0, raw_d2_u
+                )
+                if use_bipolar:
+                    udr_i = tl.load(udr_base + i64, mask=i_mask, other=0.0)
+                    raw_d2_sem = d2_u + r_sq_m + sign_h * 2.0 * (udr_i[:, None] - udr_j[None, :])
+                    d2_sem = tl.maximum(raw_d2_sem, 0.0)
+                    sem_pos = raw_d2_sem > 0.0
+                else:
+                    d2_sem = d2_u
+                    sem_pos = d2_u >= 0.0
+
+                d_scale_i = tl.load(ds_scale_base + i64, mask=i_mask, other=0.0)
+                ds2_i = d_scale_i * d_scale_i
+                scale_ok = ds2_i > 1e-30
+                inv_ds2 = tl.where(scale_ok, tl.div_rn(1.0, tl.where(scale_ok, ds2_i, 1.0)), 0.0)
+                delta = tl.maximum((i_idx[:, None] - j_idx[None, :]).to(tl.float32), 0.0)
+                gt_d = gamma_t_h * delta
+                d2_t = gt_d * gt_d
+                if use_subquad_time:
+                    d2_t = tl.div_rn(d2_t, 1.0 + tl.div_rn(delta, tau_h))
+                d2_t = tl.where(scale_ok[:, None], d2_t, 0.0)
+
+                d2_s = _direct_dist_sq_tile(sq_base, sk_base, i64, j64, i_mask, j_mask, d_s, bm, bn)
+                d2_hat = d2_sem * inv_ds2[:, None] + d2_t + lam_s_h * d2_s
+
+                m_i = tl.load(d2_min_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+                z_i = tl.load(z_out_ptr + bh64 * seq64 + i64, mask=i_mask, other=1.0)
+                c_i = tl.load(c_row_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+                tie_i = tl.load(tie_term_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+                g_md_i = tl.load(g_md_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+                g_md2_i = tl.load(g_md2_ptr + bh64 * seq64 + i64, mask=i_mask, other=0.0)
+                inv_z = tl.where(i_mask, tl.div_rn(1.0, tl.where(i_mask, z_i, 1.0)), 0.0)
+
+                gap = tl.where(valid, tl.maximum(d2_hat - m_i[:, None], 0.0), 0.0)
+                u_gap = 1.0 + (beta_h * gap) * inv_p
+                w = tl.div_rn(1.0, u_gap)
+                for _ in tl.static_range(log2_power):
+                    w *= w
+                w_valid = tl.where(valid, w, 0.0)
+                alpha = w_valid * inv_z[:, None]
+
+                g_s_q = tl.load(
+                    g_s_agg_ptr + bh64 * seq64 * d_sv + i64[:, None] * d_sv + dsv_offs[None, :],
+                    mask=i_mask[:, None] & dsv_mask[None, :],
+                    other=0.0,
+                )
+                g_v_q = tl.load(
+                    g_v_agg_ptr + bh64 * seq64 * d_v + i64[:, None] * d_v + dv_offs[None, :],
+                    mask=i_mask[:, None] & dv_mask[None, :],
+                    other=0.0,
+                )
+                g_vv_acc += tl.dot(tl.trans(alpha), g_v_q, input_precision="ieee")
+                ga_v = tl.dot(g_v_q, tl.trans(vv_k), input_precision="ieee")
+
+                pos = valid & (d2_hat > 1e-30)
+                s_ij = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2_hat, 1.0)), 0.0)
+                inv_2s = tl.where(pos, tl.div_rn(0.5, tl.where(pos, s_ij, 1.0)), 0.0)
+                d2_valid = tl.where(valid, d2_hat, 0.0)
+                ga_other = ga_v + g_md_i[:, None] * s_ij + g_md2_i[:, None] * d2_valid
+                gd_direct = tl.where(valid, alpha * (g_md2_i[:, None] + g_md_i[:, None] * inv_2s), 0.0)
+                if bf16_sv:
+                    g_s_scaled = g_s_q * inv_z[:, None]
+                    g_sv_acc += tl.dot(
+                        tl.trans(w_valid.to(tl.bfloat16)),
+                        g_s_scaled.to(tl.bfloat16),
+                        out_dtype=tl.float32,
+                    )
+                    gw_s = tl.dot(
+                        g_s_scaled.to(tl.bfloat16),
+                        tl.trans(sv_k).to(tl.bfloat16),
+                        out_dtype=tl.float32,
+                    )
+                    gw_total = gw_s + (ga_other - c_i[:, None]) * inv_z[:, None]
+                    q_gap = tl.where(valid, tl.div_rn(w_valid * gw_total, u_gap), 0.0)
+                else:
+                    g_sv_acc += tl.dot(tl.trans(alpha), g_s_q, input_precision="ieee")
+                    ga_s = tl.dot(g_s_q, tl.trans(sv_k), input_precision="ieee")
+                    ga_eff = tl.where(valid, ga_s + ga_other, 0.0)
+                    q_gap = tl.where(valid, tl.div_rn(alpha * (ga_eff - c_i[:, None]), u_gap), 0.0)
+                g_gap = tl.where(valid & (d2_hat > m_i[:, None]), -beta_h * q_gap, 0.0)
+                g_d2_hat = (
+                    gd_direct
+                    + g_gap
+                    + tl.where(valid & (d2_hat == m_i[:, None]), tie_i[:, None], 0.0)
+                )
+
+                g_d2_sem = tl.where(valid & scale_ok[:, None] & sem_pos, g_d2_hat * inv_ds2[:, None], 0.0)
+                g_d2_u = tl.where(
+                    (i_idx[:, None] != j_idx[None, :]) & (raw_d2_u > 0.0), g_d2_sem, 0.0
+                )
+                g_d2_s = tl.where(valid, g_d2_hat * lam_s_h, 0.0)
+
+                g_u_sum_i += tl.sum(g_d2_u, axis=0)
+                g_u_cross += tl.dot(tl.trans(g_d2_u), u_q, input_precision="ieee")
+                for q_loc in range(bm):
+                    i_cur = i_start + q_loc
+                    i_cur64 = zero64 + i_cur
+                    i_cur_ok = tl.full((bd_s,), i_cur, dtype=tl.int32) < seq_len
+                    sq_row = tl.load(
+                        sq_base + i_cur64 * d_s + ds_offs,
+                        mask=ds_mask & i_cur_ok,
+                        other=0.0,
+                    )
+                    w_row = tl.sum(tl.where(q_local_offs[:, None] == q_loc, g_d2_s, 0.0), axis=0)
+                    g_sk_acc += w_row[:, None] * (sk_k_raw - sq_row[None, :])
+                if use_bipolar:
+                    g_udr_k_acc -= 2.0 * sign_h * tl.sum(g_d2_sem, axis=0)
+
+            g_v_agg_j = tl.load(
+                g_v_agg_ptr + bh64 * seq64 * d_v + j64[:, None] * d_v + dv_offs[None, :],
+                mask=j_mask[:, None] & dv_mask[None, :],
+                other=0.0,
+            )
+            g_u_k = 2.0 * (g_u_sum_i[:, None] * u_k - g_u_cross)
+            g_sk = 2.0 * g_sk_acc
+            tl.store(
+                g_sv_ptr + bh64 * seq64 * d_sv + j64[:, None] * d_sv + dsv_offs[None, :],
+                g_sv_acc,
+                mask=j_mask[:, None] & dsv_mask[None, :],
+            )
+            tl.store(
+                g_v_vec_ptr + bh64 * seq64 * d_v + j64[:, None] * d_v + dv_offs[None, :],
+                g_vv_acc - g_v_agg_j,
+                mask=j_mask[:, None] & dv_mask[None, :],
+            )
+            tl.store(
+                g_sk_ptr + bh64 * seq64 * d_s + j64[:, None] * d_s + ds_offs[None, :],
+                g_sk,
+                mask=j_mask[:, None] & ds_mask[None, :],
+            )
+            tl.store(
+                g_u_k_ptr + bh64 * seq64 * d_u + j64[:, None] * d_u + du_offs[None, :],
+                g_u_k,
+                mask=j_mask[:, None] & du_mask[None, :],
+            )
+            tl.store(g_udr_k_ptr + bh64 * seq64 + j64, g_udr_k_acc, mask=j_mask)
+
 
 def _f32_scalar(val: float) -> float:  # pragma: no cover
     """Round a Python float to exact IEEE-754 float32 value matching ATen scalar casts."""
@@ -752,19 +2272,54 @@ def launch_strict_adamw(  # noqa: PLR0913 # pragma: no cover
     *,
     use_wd: bool,
     b1_small: bool,
+    grad_scale: Tensor | None = None,
     block_size: int = ADAMW_BLOCK_SIZE,
 ) -> None:
-    """Launch strict IEEE-754 multi-tensor Triton AdamW matching PyTorch unfused `_multi_tensor_adam`."""
+    """Launch strict IEEE-754 multi-tensor Triton AdamW with optional fused gradient clip scale."""
     f32_s = tuple(_f32_scalar(v) for v in scalars)
+    gs_buf = grad_scale.reshape(()).contiguous() if grad_scale is not None else tables[4]
     with torch.cuda.device(tables[0].device):
         _ = _strict_adamw_kernel[(total_chunks,)](
             *tables,
+            gs_buf,
             *f32_s,
             use_wd=int(use_wd),
             b1_small=int(b1_small),
+            use_grad_scale=int(grad_scale is not None),
             block_size=block_size,
             enable_fp_fusion=False,
         )
+
+
+def launch_causal_prefix_mean_d2_fwd(u_3d: Tensor) -> Tensor:  # pragma: no cover
+    """Launch exact O(L) Welford causal prefix mean squared pairwise distance kernel."""
+    bsz, seq_len, d_dim = u_3d.shape
+    bd = min(256, max(32, int(triton.next_power_of_2(d_dim))))
+    n_d_tiles = int(triton.cdiv(d_dim, bd))
+    if n_d_tiles == 1:
+        out = torch.empty((bsz, seq_len), device=u_3d.device, dtype=u_3d.dtype)
+        _ = _causal_prefix_mean_d2_fwd_kernel[(bsz, 1)](
+            u_3d, out, seq_len, d_dim, 1, bd=bd, enable_fp_fusion=False
+        )
+        return out
+    partial = torch.empty((bsz, n_d_tiles, seq_len), device=u_3d.device, dtype=u_3d.dtype)
+    _ = _causal_prefix_mean_d2_fwd_kernel[(bsz, n_d_tiles)](
+        u_3d, partial, seq_len, d_dim, n_d_tiles, bd=bd, enable_fp_fusion=False
+    )
+    return partial.sum(dim=1)
+
+
+def launch_causal_prefix_mean_d2_bwd(u_3d: Tensor, g_out_2d: Tensor) -> Tensor:  # pragma: no cover
+    """Launch exact O(L) centered reverse-suffix backward for causal prefix variance scan."""
+    bsz, seq_len, d_dim = u_3d.shape
+    bd = min(128, max(32, int(triton.next_power_of_2(d_dim))))
+    n_d_tiles = int(triton.cdiv(d_dim, bd))
+    mu_tmp = torch.empty_like(u_3d)
+    gu = torch.empty_like(u_3d)
+    _ = _causal_prefix_mean_d2_bwd_kernel[(bsz, n_d_tiles)](
+        u_3d, g_out_2d.contiguous(), mu_tmp, gu, seq_len, d_dim, bd=bd, enable_fp_fusion=False
+    )
+    return gu
 
 
 def launch_alg_gap_weights_stats_fwd(  # noqa: PLR0913 # pragma: no cover
@@ -779,7 +2334,6 @@ def launch_alg_gap_weights_stats_fwd(  # noqa: PLR0913 # pragma: no cover
     """Launch fused algebraic gap weights (+ optional `mean_d, mean_d2`) forward kernel."""
     n_rows, seq_len = d2_2d.shape
     n_heads = int(beta_1d.shape[0])
-    block_n = max(32, int(triton.next_power_of_2(seq_len)))
     alpha = torch.empty_like(d2_2d)
     d2_min = torch.empty((n_rows,), device=d2_2d.device, dtype=d2_2d.dtype)
     mean_d = (
@@ -792,21 +2346,41 @@ def launch_alg_gap_weights_stats_fwd(  # noqa: PLR0913 # pragma: no cover
         if compute_stats
         else torch.empty((0,), device=d2_2d.device, dtype=d2_2d.dtype)
     )
-    _ = _alg_gap_weights_stats_fwd_kernel[(n_rows,)](
-        d2_2d,
-        beta_1d,
-        alpha,
-        d2_min,
-        mean_d,
-        mean_d2,
-        seq_len,
-        rows_per_head,
-        n_heads,
-        log2_power=log2_power,
-        mask_mode=mask_mode,
-        compute_stats=int(compute_stats),
-        block_n=block_n,
-    )
+    if seq_len <= 2048:
+        block_n = max(32, int(triton.next_power_of_2(seq_len)))
+        _ = _alg_gap_weights_stats_fwd_kernel[(n_rows,)](
+            d2_2d,
+            beta_1d,
+            alpha,
+            d2_min,
+            mean_d,
+            mean_d2,
+            seq_len,
+            rows_per_head,
+            n_heads,
+            log2_power=log2_power,
+            mask_mode=mask_mode,
+            compute_stats=int(compute_stats),
+            block_n=block_n,
+            enable_fp_fusion=False,
+        )
+    else:
+        _ = _alg_gap_weights_stats_tiled_fwd_kernel[(n_rows,)](
+            d2_2d,
+            beta_1d,
+            alpha,
+            d2_min,
+            mean_d,
+            mean_d2,
+            seq_len,
+            rows_per_head,
+            n_heads,
+            log2_power=log2_power,
+            mask_mode=mask_mode,
+            compute_stats=int(compute_stats),
+            block_n=1024,
+            enable_fp_fusion=False,
+        )
     return alpha, d2_min, mean_d, mean_d2
 
 
@@ -837,26 +2411,51 @@ def launch_alg_gap_weights_stats_bwd(  # noqa: PLR0914 # pragma: no cover
         if g_mean_d2 is not None
         else (torch.zeros_like(d2_min_1d) if has_stats else dummy)
     )
-    _ = _alg_gap_weights_stats_bwd_kernel[(n_rows,)](
-        d2_2d,
-        beta_1d,
-        alpha_2d,
-        d2_min_1d,
-        g_alpha.contiguous(),
-        g_d2_min.contiguous() if g_d2_min is not None else dummy,
-        g_md_buf,
-        g_md2_buf,
-        g_d2,
-        row_g_beta,
-        seq_len,
-        rows_per_head,
-        n_heads,
-        log2_power=log2_power,
-        mask_mode=mask_mode,
-        has_stats=int(has_stats),
-        has_g_min=int(has_g_min),
-        block_n=block_n,
-    )
+    if seq_len <= 2048:
+        block_n = max(32, int(triton.next_power_of_2(seq_len)))
+        _ = _alg_gap_weights_stats_bwd_kernel[(n_rows,)](
+            d2_2d,
+            beta_1d,
+            alpha_2d,
+            d2_min_1d,
+            g_alpha.contiguous(),
+            g_d2_min.contiguous() if g_d2_min is not None else dummy,
+            g_md_buf,
+            g_md2_buf,
+            g_d2,
+            row_g_beta,
+            seq_len,
+            rows_per_head,
+            n_heads,
+            log2_power=log2_power,
+            mask_mode=mask_mode,
+            has_stats=int(has_stats),
+            has_g_min=int(has_g_min),
+            block_n=block_n,
+            enable_fp_fusion=False,
+        )
+    else:
+        _ = _alg_gap_weights_stats_tiled_bwd_kernel[(n_rows,)](
+            d2_2d,
+            beta_1d,
+            alpha_2d,
+            d2_min_1d,
+            g_alpha.contiguous(),
+            g_d2_min.contiguous() if g_d2_min is not None else dummy,
+            g_md_buf,
+            g_md2_buf,
+            g_d2,
+            row_g_beta,
+            seq_len,
+            rows_per_head,
+            n_heads,
+            log2_power=log2_power,
+            mask_mode=mask_mode,
+            has_stats=int(has_stats),
+            has_g_min=int(has_g_min),
+            block_n=1024,
+            enable_fp_fusion=False,
+        )
     g_beta = row_g_beta.view(-1, n_heads, rows_per_head).sum(dim=(0, 2))
     return g_d2, g_beta
 
@@ -1057,6 +2656,462 @@ def launch_affine_overwrite_weights_bwd(  # pragma: no cover
     )
     g_beta = row_g_beta.view(-1, n_heads, rows_per_head).sum(dim=(0, 2))
     return g_d2, g_beta, row_g_tau.sum()
+
+
+def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
+    inputs: tuple[
+        Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor
+    ],
+    *,
+    has_dg: bool,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Launch fused register-resident GeometricEquivariantBlock forward kernel."""
+    x_3d, vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = inputs
+    n_tok, num_ch, dim_n = x_3d.shape
+    hid_ch = int(w1.shape[0])
+    h_pad = max(16, int(triton.next_power_of_2(hid_ch)))
+    n_pad = max(16, int(triton.next_power_of_2(dim_n)))
+    tok_blk = 8
+    x_out = torch.empty_like(x_3d)
+    cos_out = x_3d.new_empty((n_tok, hid_ch))
+    nu_out = x_3d.new_empty((n_tok, hid_ch))
+    grid = (int(triton.cdiv(n_tok, tok_blk)),)
+    _ = _geom_equiv_block_fwd_kernel[grid](
+        x_3d,
+        vc_3d,
+        w1,
+        w2,
+        w3,
+        g1_w,
+        g1_b,
+        g2_w,
+        res_alpha,
+        dg1_2d if has_dg else g1_w,
+        dg2_2d if has_dg else g1_w,
+        x_out,
+        cos_out,
+        nu_out,
+        n_tok,
+        num_ch=num_ch,
+        hid_ch=hid_ch,
+        dim_n=dim_n,
+        h_pad=h_pad,
+        n_pad=n_pad,
+        has_dg=int(has_dg),
+        tok_blk=tok_blk,
+        enable_fp_fusion=False,
+    )
+    return x_out, cos_out, nu_out
+
+
+def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
+    saved: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
+    grads: tuple[Tensor, Tensor | None, Tensor | None],
+    *,
+    has_dg: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Launch deterministic recomputing backward for fused GeometricEquivariantBlock."""
+    vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = saved
+    gx_out_3d, g_cos_2d, g_nu_2d = grads
+    n_tok, num_ch, dim_n = vc_3d.shape
+    hid_ch = int(w1.shape[0])
+    c_pad = max(8, int(triton.next_power_of_2(num_ch)))
+    h_pad = max(16, int(triton.next_power_of_2(hid_ch)))
+    n_pad = max(16, int(triton.next_power_of_2(dim_n)))
+    tok_blk = 16
+    n_ctas = int(triton.cdiv(n_tok, tok_blk))
+    g_vc = torch.empty_like(vc_3d)
+    g_dg1 = dg1_2d.new_empty((n_tok, hid_ch)) if has_dg else vc_3d.new_empty((0, hid_ch))
+    g_dg2 = dg2_2d.new_empty((n_tok, hid_ch)) if has_dg else vc_3d.new_empty((0, hid_ch))
+    part_gw1 = w1.new_empty((n_ctas, hid_ch, num_ch))
+    part_gw2 = w2.new_empty((n_ctas, hid_ch, num_ch))
+    part_gw3 = w3.new_empty((n_ctas, num_ch, hid_ch))
+    part_gg1w = g1_w.new_empty((n_ctas, hid_ch))
+    part_gg1b = g1_b.new_empty((n_ctas, hid_ch))
+    part_gg2w = g2_w.new_empty((n_ctas, hid_ch))
+    part_gra = res_alpha.new_empty((n_ctas,))
+    _ = _geom_equiv_block_bwd_kernel[(n_ctas,)](
+        vc_3d,
+        w1,
+        w2,
+        w3,
+        g1_w,
+        g1_b,
+        g2_w,
+        res_alpha,
+        dg1_2d if has_dg else g1_w,
+        dg2_2d if has_dg else g1_w,
+        gx_out_3d.contiguous(),
+        g_cos_2d.contiguous() if g_cos_2d is not None else g1_w,
+        g_nu_2d.contiguous() if g_nu_2d is not None else g1_w,
+        g_vc,
+        g_dg1 if has_dg else g1_w,
+        g_dg2 if has_dg else g1_w,
+        part_gw1,
+        part_gw2,
+        part_gw3,
+        part_gg1w,
+        part_gg1b,
+        part_gg2w,
+        part_gra,
+        n_tok,
+        num_ch=num_ch,
+        hid_ch=hid_ch,
+        dim_n=dim_n,
+        c_pad=c_pad,
+        h_pad=h_pad,
+        n_pad=n_pad,
+        has_dg=int(has_dg),
+        has_g_cos=int(g_cos_2d is not None),
+        has_g_nu=int(g_nu_2d is not None),
+        tok_blk=tok_blk,
+        enable_fp_fusion=False,
+    )
+    return (
+        g_vc,
+        part_gw1.sum(dim=0),
+        part_gw2.sum(dim=0),
+        part_gw3.sum(dim=0),
+        part_gg1w.sum(dim=0),
+        part_gg1b.sum(dim=0),
+        part_gg2w.sum(dim=0),
+        part_gra.sum(),
+        g_dg1,
+        g_dg2,
+    )
+
+
+def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
+    inputs: tuple[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    ],
+    *,
+    log2_power: int,
+    use_bipolar: bool,
+    use_subquad_time: bool,
+    bf16_sv: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Launch 2-pass tiled SRAM Flash-Algebraic causal attention forward kernel."""
+    u_c, r_pos, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s = inputs
+    bsz, n_heads, seq_len, d_sv = sv.shape
+    n_metric_heads = int(u_c.shape[1])
+    d_u = int(u_c.shape[-1])
+    d_s = int(sq_c.shape[-1])
+    d_v = int(v_vec.shape[-1])
+    bd_u = max(16, int(triton.next_power_of_2(d_u)))
+    bd_sv = max(16, int(triton.next_power_of_2(d_sv)))
+    bd_v = max(16, int(triton.next_power_of_2(d_v)))
+
+    u_sq = (u_c * u_c).sum(dim=-1).contiguous()
+    if use_bipolar:
+        u_dot_r = (u_c * r_pos.view(1, n_metric_heads, 1, d_u)).sum(dim=-1).contiguous()
+        r_sq = (r_pos * r_pos).sum(dim=-1).contiguous()
+    else:
+        u_dot_r = u_sq
+        r_sq = beta
+
+    s_agg = sv.new_empty(sv.shape)
+    v_agg = v_vec.new_empty(v_vec.shape)
+    mean_d = sv.new_empty((bsz, n_heads, seq_len))
+    mean_d2 = sv.new_empty((bsz, n_heads, seq_len))
+    d2_min = sv.new_empty((bsz, n_heads, seq_len))
+    z_out = sv.new_empty((bsz, n_heads, seq_len))
+    k_min = sv.new_empty((bsz, n_heads, seq_len))
+
+    bm, bn = (16, 16) if max(bd_u, bd_sv) >= 512 else (16, 32)
+    warps = 8 if max(bd_u, bd_sv) >= 512 else 4
+    grid = (int(triton.cdiv(seq_len, bm)), bsz * n_heads)
+    _ = _flash_alg_attn_fwd_kernel[grid](
+        u_c,
+        u_sq,
+        u_dot_r,
+        r_sq,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        s_agg,
+        v_agg,
+        mean_d,
+        mean_d2,
+        d2_min,
+        z_out,
+        k_min,
+        seq_len,
+        n_heads,
+        n_metric_heads,
+        d_u=d_u,
+        d_s=d_s,
+        d_sv=d_sv,
+        d_v=d_v,
+        bd_u=bd_u,
+        bd_sv=bd_sv,
+        bd_v=bd_v,
+        log2_power=log2_power,
+        use_bipolar=int(use_bipolar),
+        use_subquad_time=int(use_subquad_time),
+        bf16_sv=int(bf16_sv),
+        bm=bm,
+        bn=bn,
+        num_warps=warps,
+        num_stages=2,
+        enable_fp_fusion=False,
+    )
+    return s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min
+
+
+def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no cover
+    saved: tuple[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    ],
+    grads: tuple[Tensor, Tensor, Tensor, Tensor],
+    *,
+    log2_power: int,
+    use_bipolar: bool,
+    use_subquad_time: bool,
+    bf16_sv: bool,
+) -> tuple[
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+    Tensor,
+]:
+    """Launch zero-atomic query-parallel and KV-parallel backward for Flash-Algebraic attention."""
+    (
+        u_c,
+        r_pos,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        s_agg,
+        v_agg,
+        mean_d,
+        mean_d2,
+        d2_min,
+        z_out,
+        k_min,
+    ) = saved
+    g_s_agg, g_v_agg, g_md, g_md2 = grads
+    bsz, n_heads, seq_len, d_sv = sv.shape
+    n_metric_heads = int(u_c.shape[1])
+    d_u = int(u_c.shape[-1])
+    d_s = int(sq_c.shape[-1])
+    d_v = int(v_vec.shape[-1])
+    bd_u = max(16, int(triton.next_power_of_2(d_u)))
+    bd_s = max(16, int(triton.next_power_of_2(d_s)))
+    bd_sv = max(16, int(triton.next_power_of_2(d_sv)))
+    bd_v = max(16, int(triton.next_power_of_2(d_v)))
+
+    u_sq = (u_c * u_c).sum(dim=-1).contiguous()
+    if use_bipolar:
+        u_dot_r = (u_c * r_pos.view(1, n_metric_heads, 1, d_u)).sum(dim=-1).contiguous()
+        r_sq = (r_pos * r_pos).sum(dim=-1).contiguous()
+    else:
+        u_dot_r = u_sq
+        r_sq = beta
+
+    # Exact O(L) row-dot c_i = <g_s_agg, s_agg> + <g_v_agg, v_agg + v_vec> + g_md*mean_d + g_md2*mean_d2.
+    c_row = (
+        (g_s_agg * s_agg).sum(dim=-1)
+        + (g_v_agg * (v_agg + v_vec)).sum(dim=-1)
+        + g_md * mean_d
+        + g_md2 * mean_d2
+    ).contiguous()
+
+    tie_term = sv.new_empty((bsz, n_heads, seq_len))
+    g_u_q = sv.new_empty((bsz, n_heads, seq_len, d_u))
+    g_udr_q = sv.new_empty((bsz, n_heads, seq_len))
+    g_rsq_row = sv.new_empty((bsz, n_heads, seq_len))
+    g_dscale_row = sv.new_empty((bsz, n_heads, seq_len))
+    g_sq = sq_c.new_empty(sq_c.shape)
+    g_beta_row = sv.new_empty((bsz, n_heads, seq_len))
+    g_gt_row = sv.new_empty((bsz, n_heads, seq_len))
+    g_tau_row = sv.new_empty((bsz, n_heads, seq_len))
+    g_lams_row = sv.new_empty((bsz, n_heads, seq_len))
+
+    bm_q, bn_q = (16, 16) if max(bd_u, bd_sv) >= 512 else (16, 32)
+    warps_q = 8 if max(bd_u, bd_sv) >= 512 else 4
+    _ = _flash_alg_attn_bwd_q_kernel[(int(triton.cdiv(seq_len, bm_q)), bsz * n_heads)](
+        u_c,
+        u_sq,
+        u_dot_r,
+        r_sq,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        d2_min,
+        z_out,
+        k_min,
+        c_row,
+        g_s_agg,
+        g_v_agg,
+        g_md,
+        g_md2,
+        tie_term,
+        g_u_q,
+        g_udr_q,
+        g_rsq_row,
+        g_dscale_row,
+        g_sq,
+        g_beta_row,
+        g_gt_row,
+        g_tau_row,
+        g_lams_row,
+        seq_len,
+        n_heads,
+        n_metric_heads,
+        d_u=d_u,
+        d_s=d_s,
+        d_sv=d_sv,
+        d_v=d_v,
+        bd_u=bd_u,
+        bd_s=bd_s,
+        bd_sv=bd_sv,
+        bd_v=bd_v,
+        log2_power=log2_power,
+        use_bipolar=int(use_bipolar),
+        use_subquad_time=int(use_subquad_time),
+        bf16_sv=int(bf16_sv),
+        bm=bm_q,
+        bn=bn_q,
+        num_warps=warps_q,
+        num_stages=2,
+        enable_fp_fusion=False,
+    )
+
+    g_sv = sv.new_empty(sv.shape)
+    g_v_vec = v_vec.new_empty(v_vec.shape)
+    g_sk = sk_c.new_empty(sk_c.shape)
+    g_u_k = sv.new_empty((bsz, n_heads, seq_len, d_u))
+    g_udr_k = sv.new_empty((bsz, n_heads, seq_len))
+
+    bm_k, bn_k = (16, 16) if max(bd_u, bd_sv) >= 512 else (32, 16)
+    _ = _flash_alg_attn_bwd_kv_kernel[(int(triton.cdiv(seq_len, bn_k)), bsz * n_heads)](
+        u_c,
+        u_sq,
+        u_dot_r,
+        r_sq,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        d2_min,
+        z_out,
+        c_row,
+        tie_term,
+        g_s_agg,
+        g_v_agg,
+        g_md,
+        g_md2,
+        g_sv,
+        g_v_vec,
+        g_sk,
+        g_u_k,
+        g_udr_k,
+        seq_len,
+        n_heads,
+        n_metric_heads,
+        d_u=d_u,
+        d_s=d_s,
+        d_sv=d_sv,
+        d_v=d_v,
+        bd_u=bd_u,
+        bd_s=bd_s,
+        bd_sv=bd_sv,
+        bd_v=bd_v,
+        log2_power=log2_power,
+        use_bipolar=int(use_bipolar),
+        use_subquad_time=int(use_subquad_time),
+        bf16_sv=int(bf16_sv),
+        bm=bm_k,
+        bn=bn_k,
+        num_warps=8,
+        num_stages=2,
+        enable_fp_fusion=False,
+    )
+
+    g_u_head = g_u_q + g_u_k
+    if use_bipolar:
+        g_u_m = g_u_head.view(bsz, n_metric_heads, 2, seq_len, d_u).sum(dim=2)
+        g_udr_m = (g_udr_q + g_udr_k).view(bsz, n_metric_heads, 2, seq_len).sum(dim=2)
+        g_u_c = g_u_m + g_udr_m.unsqueeze(-1) * r_pos.view(1, n_metric_heads, 1, d_u)
+        g_rsq_m = g_rsq_row.view(bsz, n_metric_heads, 2, seq_len).sum(dim=(0, 2, 3))
+        g_r_pos = (g_udr_m.unsqueeze(-1) * u_c).sum(dim=(0, 2)) + 2.0 * g_rsq_m.unsqueeze(-1) * r_pos
+        g_d_scale_m = g_dscale_row.view(bsz, n_metric_heads, 2, seq_len).sum(dim=2)
+    else:
+        g_u_c = g_u_head
+        g_r_pos = torch.zeros_like(r_pos)
+        g_d_scale_m = g_dscale_row
+
+    return (
+        g_u_c,
+        g_r_pos,
+        g_d_scale_m,
+        g_sq,
+        g_sk,
+        g_sv,
+        g_v_vec,
+        g_beta_row.sum(dim=(0, 2)),
+        g_gt_row.sum(dim=(0, 2)),
+        g_tau_row.sum(dim=(0, 2)),
+        g_lams_row.sum(dim=(0, 2)),
+    )
 
 
 def triton_available() -> bool:

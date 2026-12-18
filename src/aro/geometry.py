@@ -462,6 +462,83 @@ def pairwise_rms_scale(
     return safe_sqrt(mean_d2)
 
 
+@final
+class _CausalPrefixMeanDistSqFn(torch.autograd.Function):
+    """Exact O(L) causal prefix mean squared pairwise distance with centered analytic backward."""
+
+    @staticmethod
+    @override
+    def forward(ctx: FunctionCtx, u_flat: Tensor) -> Tensor:
+        """Compute `v_t = (1/(t+1)^2) sum_{i,j<=t} ||u_i - u_j||_2^2` in O(L) time and memory."""
+        y = u_flat - u_flat[..., :1, :]
+        seq_len = int(y.shape[-2])
+        counts = cached_arange_1(seq_len, y.device, y.dtype)
+        y_sum = y.cumsum(dim=-2)
+        mu = y_sum / counts.unsqueeze(-1)
+        sq_sum = (y * y).sum(dim=-1).cumsum(dim=-1)
+        mean_d2 = (2.0 * (sq_sum / counts - (mu * mu).sum(dim=-1))).clamp_min(0.0)
+        ctx.save_for_backward(y, mu)
+        return mean_d2
+
+    @staticmethod
+    @override
+    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> tuple[Tensor]:
+        """Propagate exact gradient via suffix moments relative to the current prefix mean."""
+        y, mu = cast("_SavedTensorCtx", cast("object", ctx)).saved_tensors
+        g_v = grad_outputs[0].to(y.dtype)
+        seq_len = int(y.shape[-2])
+        counts = cached_arange_1(seq_len, y.device, y.dtype)
+        w = (4.0 * g_v) / counts
+        s_suf = w.flip(-1).cumsum(-1).flip(-1)
+        if seq_len > 1:
+            d_mu = mu[..., 1:, :] - mu[..., :-1, :]
+            b_head = (s_suf[..., 1:].unsqueeze(-1) * d_mu).flip(-2).cumsum(-2).flip(-2)
+            b_suf = torch.cat([b_head, torch.zeros_like(mu[..., :1, :])], dim=-2)
+        else:
+            b_suf = torch.zeros_like(mu)
+        g_y = s_suf.unsqueeze(-1) * (y - mu) - b_suf
+        # Because `sum_k g_{y_k} == 0` identically, `g_u == g_y` even after anchor subtraction.
+        return (g_y,)
+
+
+def causal_prefix_mean_dist_sq_ref(u: Tensor) -> Tensor:
+    """Compute exact O(L) causal prefix mean squared pairwise distance `(..., L)` from `(..., L, C, N)`."""
+    work_dtype = work_float_dtype(u.dtype)
+    apply_fn = cast("Callable[[Tensor], Tensor]", _CausalPrefixMeanDistSqFn.apply)
+    return apply_fn(u.flatten(-2).to(work_dtype))
+
+
+def causal_prefix_rms_scale(
+    u: Tensor,
+    *,
+    causal: bool = False,
+    ref_scale: Tensor | None = None,
+    ref_weight: float = 1e-4,
+    mean_d2_override: Tensor | None = None,
+) -> Tensor:
+    """Compute O(L) Sim(N)-equivariant RMS pairwise distance scale directly from `u: (..., L, C, N)`.
+
+    Mathematically identical to `pairwise_rms_scale(channel_pairwise_dist_sq(u), ...)` using the
+    identity `(1/n^2) sum_{i,j<=n} ||u_i - u_j||^2 = 2 * ((1/n) sum ||u_i||^2 - ||mean(u)||^2)`.
+    """
+    work_dtype = work_float_dtype(u.dtype)
+    if mean_d2_override is not None:
+        mean_d2 = mean_d2_override.to(work_dtype).unsqueeze(-1)
+    elif causal:
+        mean_d2 = causal_prefix_mean_dist_sq_ref(u).unsqueeze(-1)
+    else:
+        y = (u - u.mean(dim=-3, keepdim=True)).flatten(-2).to(work_dtype)
+        mean_d2 = (2.0 * (y * y).sum(dim=-1).mean(dim=-1, keepdim=True)).unsqueeze(-1)
+
+    if ref_scale is not None:
+        ref_d2 = (ref_scale.to(work_dtype) ** 2) * ref_weight
+        while ref_d2.ndim < mean_d2.ndim:
+            ref_d2 = ref_d2.unsqueeze(-1)
+        mean_d2 = torch.add(mean_d2, ref_d2)
+
+    return safe_sqrt(mean_d2)
+
+
 def vocab_rms_scale(emb: Tensor) -> Tensor:
     """Compute exact O(V * C * N) Sim(N)-equivariant RMS pairwise distance of `emb`."""
     work_dtype = work_float_dtype(emb.dtype)
@@ -479,6 +556,13 @@ def causal_or_global_centroid(x: Tensor, *, causal: bool = False) -> Tensor:
     seq_len = x.shape[1]
     counts = cached_arange_1(seq_len, x.device, x.dtype).view(1, seq_len, 1, 1)
     return tok_mean.cumsum(dim=1) / counts
+
+
+def centered_from_causal_or_global(x: Tensor, *, causal: bool = False) -> Tensor:
+    """Compute `x - centroid(x)` in anchored coordinates so identical translated points cancel to 0."""
+    anchor = x[:, :1, :1, :]
+    x_a = x - anchor
+    return x_a - causal_or_global_centroid(x_a, causal=causal)
 
 
 def gram_schmidt_orthogonalize(vectors: Tensor, eps: float = 1e-12) -> Tensor:

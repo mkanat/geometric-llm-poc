@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast, final, override
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 type PrecisionMode = Literal["fp64", "fp32"]
-type OptimizerMode = Literal["adamw", "per_point_rms_adamw"]
+type OptimizerMode = Literal["adamw", "per_point_rms_adamw", "muon_adamw"]
 
 
 @final
@@ -93,6 +94,25 @@ def step_optimizer(opt: torch.optim.Optimizer) -> None:
     _ = opt.step()
 
 
+def clip_and_step_optimizer(
+    opt: torch.optim.Optimizer,
+    params: Sequence[Tensor],
+    max_norm: float,
+) -> Tensor:
+    """Clip gradient L2 norm and step `opt`, fusing the clip multiplier into `StrictFusedAdamW`."""
+    if isinstance(opt, StrictFusedAdamW) and opt.strict_fused_enabled:
+        opt_param_ids = {
+            id(p)
+            for group in opt.param_groups
+            for p in cast("list[Tensor]", group["params"])
+        }
+        if {id(p) for p in params} == opt_param_ids:
+            return opt.step_with_grad_clip(max_norm).detach()
+    total_norm = torch.nn.utils.clip_grad_norm_(params, max_norm).detach()
+    step_optimizer(opt)
+    return total_norm
+
+
 def _all_cuda_fp32(tensors: Sequence[Tensor]) -> bool:
     return bool(tensors) and all(p.is_cuda and p.dtype == torch.float32 for p in tensors)
 
@@ -152,6 +172,8 @@ def build_adamw_groups(
 
 def adamw_is_fused(opt: torch.optim.Optimizer) -> bool:
     """Return whether `opt` executes fused CUDA AdamW updates (strict Triton or PyTorch fused)."""
+    if isinstance(opt, HybridMuonAdamW):
+        return opt.adamw is not None and adamw_is_fused(opt.adamw)
     if isinstance(opt, StrictFusedAdamW):
         return opt.strict_fused_enabled
     return (
@@ -163,6 +185,10 @@ def adamw_is_fused(opt: torch.optim.Optimizer) -> bool:
 
 def ensure_adamw_fused_flag(opt: torch.optim.Optimizer, *, expected_fused: bool) -> None:
     """Restore fused flag and align `step` tensor device after `load_state_dict`."""
+    if isinstance(opt, HybridMuonAdamW):
+        if opt.adamw is not None:
+            ensure_adamw_fused_flag(opt.adamw, expected_fused=expected_fused)
+        return
     if not isinstance(opt, torch.optim.AdamW):
         return
     if isinstance(opt, StrictFusedAdamW):
@@ -278,6 +304,128 @@ class PerPointRMSAdamW(torch.optim.Optimizer):
         return loss
 
 
+def is_muon_eligible_param(name: str, param: Tensor) -> bool:
+    """Return whether `param` is a 2D hidden scalar body matrix eligible for `torch.optim.Muon`."""
+    return param.ndim == 2 and name.startswith("layers.") and ".scalar_branch." in name
+
+
+@final
+class HybridMuonAdamW(torch.optim.Optimizer):
+    """Hybrid SOTA optimizer: official `torch.optim.Muon` on 2D hidden scalar weights + `AdamW` on rest.
+
+    Uses Moonshot's `adjust_lr_fn="match_rms_adamw"` so Muon directly reuses AdamW LR/WD schedules,
+    while sharing live `param_groups` dict references so external LR schedulers work transparently.
+    """
+
+    muon: torch.optim.Optimizer | None
+    adamw: torch.optim.AdamW | None
+
+    def __init__(  # noqa: PLR0913
+        self,
+        muon_groups: Sequence[dict[str, object]],
+        adamw_groups: Sequence[dict[str, object]],
+        *,
+        muon_momentum: float = 0.95,
+        muon_nesterov: bool = True,
+        muon_ns_steps: int = 5,
+        muon_adjust_lr_fn: str = "match_rms_adamw",
+        adamw_betas: tuple[float, float] = (0.9, 0.999),
+        adamw_weight_decay: float = 0.05,
+        use_fused_adamw: bool = True,
+    ) -> None:
+        """Initialize paired `torch.optim.Muon` and `StrictFusedAdamW` / `AdamW` sub-optimizers."""
+        muon_ctor = cast("Callable[..., torch.optim.Optimizer]", getattr(torch.optim, "Muon"))  # noqa: B009
+        nonempty_muon = [g for g in muon_groups if cast("Sequence[Tensor]", g["params"])]
+        nonempty_adam = [g for g in adamw_groups if cast("Sequence[Tensor]", g["params"])]
+        self.muon = (
+            muon_ctor(
+                nonempty_muon,
+                momentum=muon_momentum,
+                nesterov=muon_nesterov,
+                ns_steps=muon_ns_steps,
+                adjust_lr_fn=muon_adjust_lr_fn,
+            )
+            if nonempty_muon
+            else None
+        )
+        self.adamw = (
+            build_adamw_groups(
+                nonempty_adam,
+                betas=adamw_betas,
+                weight_decay=adamw_weight_decay,
+                use_fused=use_fused_adamw,
+            )
+            if nonempty_adam
+            else None
+        )
+        super().__init__([torch.empty(0)], {})
+        # Share the exact sub-optimizer param_group dicts so external LR updates propagate live.
+        self.param_groups = []
+        if self.muon is not None:
+            self.param_groups.extend(self.muon.param_groups)
+        if self.adamw is not None:
+            self.param_groups.extend(self.adamw.param_groups)
+
+    @override
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        """Zero gradients across both Muon and AdamW sub-optimizers."""
+        if self.muon is not None:
+            self.muon.zero_grad(set_to_none=set_to_none)
+        if self.adamw is not None:
+            self.adamw.zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    @override
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # pyright: ignore[reportIncompatibleMethodOverride]
+        """Execute one paired Muon + AdamW update step."""
+        loss: float | None = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        if self.muon is not None:
+            step_optimizer(self.muon)
+        if self.adamw is not None:
+            step_optimizer(self.adamw)
+        return loss
+
+    @override
+    def state_dict(self) -> dict[str, object]:
+        """Serialize both Muon and AdamW sub-optimizer states."""
+        return {
+            "muon": self.muon.state_dict() if self.muon is not None else None,
+            "adamw": self.adamw.state_dict() if self.adamw is not None else None,
+        }
+
+    @override
+    def load_state_dict(self, state_dict: dict[str, object]) -> None:
+        """Restore both Muon and AdamW sub-optimizer states atomically with rollback on failure."""
+        muon_sd = state_dict.get("muon")
+        adamw_sd = state_dict.get("adamw")
+        if self.muon is not None and not isinstance(muon_sd, dict):
+            raise ValueError("Missing or invalid 'muon' state_dict section for HybridMuonAdamW")
+        if self.adamw is not None and not isinstance(adamw_sd, dict):
+            raise ValueError("Missing or invalid 'adamw' state_dict section for HybridMuonAdamW")
+        prev_muon = copy.deepcopy(self.muon.state_dict()) if self.muon is not None else None
+        prev_adamw = copy.deepcopy(self.adamw.state_dict()) if self.adamw is not None else None
+        try:
+            if self.muon is not None:
+                self.muon.load_state_dict(cast("dict[str, object]", muon_sd))
+            if self.adamw is not None:
+                self.adamw.load_state_dict(cast("dict[str, object]", adamw_sd))
+        except Exception:
+            if self.muon is not None and prev_muon is not None:
+                self.muon.load_state_dict(prev_muon)
+            if self.adamw is not None and prev_adamw is not None:
+                self.adamw.load_state_dict(prev_adamw)
+            raise
+        finally:
+            self.param_groups = []
+            if self.muon is not None:
+                self.param_groups.extend(self.muon.param_groups)
+            if self.adamw is not None:
+                self.param_groups.extend(self.adamw.param_groups)
+
+
 @dataclass(frozen=True, slots=True)
 class ModelOptimizerConfig:
     """Hyperparameters for `build_model_optimizer`."""
@@ -287,25 +435,58 @@ class ModelOptimizerConfig:
     betas: tuple[float, float] = (0.9, 0.999)
     weight_decay: float = 0.05
     emb_weight_decay: float | None = None
+    muon_momentum: float = 0.95
+    muon_weight_decay: float | None = None
     use_fused: bool = True
+
+
+def _build_muon_adamw_optimizer(
+    emb_params: list[nn.Parameter],
+    muon_params: list[nn.Parameter],
+    other_params: list[nn.Parameter],
+    oc: ModelOptimizerConfig,
+    emb_wd: float,
+) -> HybridMuonAdamW:
+    muon_wd = oc.weight_decay if oc.muon_weight_decay is None else oc.muon_weight_decay
+    muon_groups: list[dict[str, object]] = (
+        [{"params": muon_params, "lr": oc.lr, "weight_decay": muon_wd}] if muon_params else []
+    )
+    adam_groups: list[dict[str, object]] = []
+    if emb_params:
+        adam_groups.append({"params": emb_params, "lr": oc.lr, "weight_decay": emb_wd})
+    if other_params:
+        adam_groups.append({"params": other_params, "lr": oc.lr, "weight_decay": oc.weight_decay})
+    return HybridMuonAdamW(
+        muon_groups,
+        adam_groups,
+        muon_momentum=oc.muon_momentum,
+        adamw_betas=oc.betas,
+        adamw_weight_decay=oc.weight_decay,
+        use_fused_adamw=oc.use_fused,
+    )
 
 
 def build_model_optimizer(
     model: nn.Module,
     cfg: ModelOptimizerConfig | None = None,
 ) -> torch.optim.Optimizer:
-    """Build standard fused AdamW or `PerPointRMSAdamW` with optional separate embedding decay."""
+    """Build standard fused AdamW, `HybridMuonAdamW`, or `PerPointRMSAdamW`."""
     oc = ModelOptimizerConfig() if cfg is None else cfg
     emb_params: list[nn.Parameter] = []
+    muon_params: list[nn.Parameter] = []
     other_params: list[nn.Parameter] = []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         if name == "token_emb":
             emb_params.append(p)
+        elif oc.optimizer_mode == "muon_adamw" and is_muon_eligible_param(name, p):
+            muon_params.append(p)
         else:
             other_params.append(p)
     emb_wd = oc.weight_decay if oc.emb_weight_decay is None else oc.emb_weight_decay
+    if oc.optimizer_mode == "muon_adamw":
+        return _build_muon_adamw_optimizer(emb_params, muon_params, other_params, oc, emb_wd)
     if oc.optimizer_mode == "adamw":
         if oc.emb_weight_decay is None or not emb_params:
             return build_adamw(

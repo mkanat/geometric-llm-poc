@@ -2,7 +2,7 @@
 
 Consolidates the operational discipline used across ARO Modal campaigns (`src/aro/AGENTS.md`
 and `src/aro/SCALING.md` §5):
-  - Pinned Python 3.15 CUDA image (`torch==2.15.0`, `tokenizers==0.23.3`) with a mandatory
+  - Pinned Python 3.15 CUDA image (`torch==2.16.0`, `tokenizers==0.23.3`) with a mandatory
     build-time import smoke test before `.add_local_python_source("aro")`.
   - Fail-closed 120% budget admission enforcing per-wave, per-track, and combined spend caps.
   - Deterministic canonical JSON hashing, file hashing, model tensor hashing, and atomic JSON
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 PINNED_PYTHON_VERSION = "3.15"
-PINNED_TORCH_SPEC = "torch==2.15.0"
+PINNED_TORCH_SPEC = "torch==2.16.0"
 PINNED_TOKENIZERS_SPEC = "tokenizers==0.23.3"
 DEFAULT_MAX_CONTAINERS = 50
 DEFAULT_SCALEDOWN_WINDOW_S = 2

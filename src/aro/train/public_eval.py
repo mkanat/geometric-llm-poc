@@ -5,6 +5,8 @@ Scores any ARO-WF master checkpoint on the standard small-LLM public eval suite:
   - HellaSwag (val), PIQA (val), ARC-Easy (test), ARC-Challenge (test),
     SciQ (test), WinoGrande (val): acc, byte-normalized acc_norm, gold UTF-8 BPB
   - WikiText-103 (raw test): matched-target zero-shot UTF-8 BPB, NLL, and PPL
+    Optional task pg19 reads scaling_v1/pg19_eval/long_docs.json with tokenizer_sha256
+    in each book or adjacent manifest.json. L counts tokens before the first tail target.
     across L in {128, 256, 512, 1024} (Witness ON & OFF)
 
 Usage:
@@ -20,6 +22,7 @@ import hashlib
 import importlib
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +31,7 @@ from typing import TYPE_CHECKING, cast
 import modal
 import torch
 
-from aro.data.phase3_corpus import load_phase3_tokenizer
+from aro.data.phase3_corpus import load_phase3_tokenizer, token_utf8_byte_lengths
 from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
@@ -38,7 +41,7 @@ from aro.train.modal_campaign import atomic_write_json
 from aro.train.train_lm import FINEWEB_BLOCK_ZERO
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from tokenizers import Tokenizer
 
@@ -55,14 +58,18 @@ DEFAULT_TASKS: tuple[str, ...] = (
     "winogrande",
     "wikitext103",
 )
-CACHE_DIR = Path(mt.REMOTE_RUNS_MOUNT) / "public_eval_cache/v1"
+CACHE_DIR = Path(mt.REMOTE_RUNS_MOUNT) / "public_eval_cache/v2"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RESULTS_DIR = REPO_ROOT / "results/public_evals"
 
 app = modal.App("aro-public-benchmarks")
 image = mt.build_modal_image().uv_pip_install("datasets==3.6.0", "pyarrow==19.0.1")
-runs_vol = modal.Volume.from_name(mt.RUNS_VOLUME_NAME, create_if_missing=False, version=2)
-data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=False, version=2)
+runs_vol = modal.Volume.from_name(
+    mt.RUNS_VOLUME_NAME, create_if_missing=False, version=2
+)
+data_vol = modal.Volume.from_name(
+    mt.DATA_VOLUME_NAME, create_if_missing=False, version=2
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +79,17 @@ class ChoiceExample:
     prompt: str
     choices: tuple[str, ...]
     answer: int
+    # WinoGrande conditions on each filled blank and predicts a shared suffix.
+    suffix: str | None = None
+
+    def pairs(self) -> list[tuple[str, str]]:
+        """Return the context and scored continuation for each candidate."""
+        if len(self.choices) < 2 or not 0 <= self.answer < len(self.choices):
+            msg = "invalid choice set or answer"
+            raise ValueError(msg)
+        if self.suffix is not None:
+            return [(self.prompt + option, self.suffix) for option in self.choices]
+        return [(self.prompt, choice) for choice in self.choices]
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,31 +109,32 @@ class _PreparedSpan:
 
 def stable_digest(obj: object) -> str:
     """Compute a deterministic SHA-256 digest of a JSON-serializable payload."""
-    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    encoded = json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
-def encode_continuation_span(tok: Tokenizer, prompt: str, continuation: str) -> tuple[list[int], int]:
+def encode_continuation_span(
+    tok: Tokenizer, prompt: str, continuation: str
+) -> tuple[list[int], int]:
     """Tokenize prompt + continuation across arbitrary BPE merge boundaries.
 
-    Returns ``(full_ids, start_index)`` where ``full_ids[start_index:]`` covers the
-    continuation (including any boundary token merged with the end of ``prompt``,
-    matching standard ``lm-evaluation-harness`` prefix-subtraction semantics).
+    Score a crossing token once, but never score prompt-only tokens that
+    changed segmentation. A merged first token has no causal predictor.
     """
-    prompt_ids = list(tok.encode(prompt, add_special_tokens=False).ids)
-    full_ids = list(tok.encode(prompt + continuation, add_special_tokens=False).ids)
-    if not full_ids:
-        msg = "empty full tokenization"
+    if not continuation:
+        msg = "empty continuation"
         raise ValueError(msg)
-    prefix_len = 0
-    limit = min(len(prompt_ids), len(full_ids))
-    while prefix_len < limit and prompt_ids[prefix_len] == full_ids[prefix_len]:
-        prefix_len += 1
-    start = min(prefix_len, len(full_ids) - 1)
-    if start < 1:
-        msg = "continuation has no preceding context token"
-        raise ValueError(msg)
-    return full_ids, start
+    encoded = tok.encode(prompt + continuation, add_special_tokens=False)
+    for start, (_, end) in enumerate(encoded.offsets):
+        if end > len(prompt):
+            if start == 0:
+                msg = "continuation has no preceding context token"
+                raise ValueError(msg)
+            return encoded.ids, start
+    msg = "continuation produced no tokens"
+    raise ValueError(msg)
 
 
 def continuation_utf8_bytes(continuation: str) -> int:
@@ -139,24 +158,43 @@ def load_strict_fp32_master(
             msg = f"checkpoint SHA mismatch: {actual_sha} != {expected_sha256}"
             raise ValueError(msg)
         _ = stream.seek(0)
-        raw = cast("dict[str, object]", torch.load(stream, map_location="cpu", weights_only=True))
+        raw = cast(
+            "dict[str, object]",
+            torch.load(stream, map_location="cpu", weights_only=True),
+        )
 
     cfg_raw = dict(cast("dict[str, object]", raw["model_cfg"]))
     cfg_raw["projection_precision"] = "fp32"
     cfg = AROLMConfig.from_dict(cfg_raw, profile="checkpoint")
     state_dict = cast("dict[str, torch.Tensor]", raw["state_dict"])
+    model = AROLanguageModel(cfg)
+    # This buffer is normally regenerated from the checkpoint recipe.
+    saved_frame = state_dict.pop("frame_contrasts", None)
+    frame = model.frame_contrasts
+    if (
+        frame.dtype != torch.float32
+        or not bool(torch.isfinite(frame).all())
+        or (
+            saved_frame is not None
+            and (
+                saved_frame.dtype != torch.float32
+                or not torch.equal(saved_frame, frame)
+            )
+        )
+    ):
+        msg = "invalid or mismatched frame_contrasts"
+        raise ValueError(msg)
     for name, tensor in state_dict.items():
-        if tensor.is_floating_point() and (
-            tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all())
-        ):
+        if tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all()):
             msg = f"non-FP32 or nonfinite weight in {name}"
             raise ValueError(msg)
 
-    model = AROLanguageModel(cfg)
     _ = model.load_state_dict(state_dict, strict=True)
     model = model.float().to(device).eval()
     meta: JsonObject = {
         "checkpoint_sha256": actual_sha,
+        "legacy_frame_sqrt": cfg.legacy_frame_sqrt,
+        "frame_contrasts_sha256": hashlib.sha256(frame.numpy().tobytes()).hexdigest(),
         "vocab_size": cfg.vocab_size,
         "n_layers": cfg.n_layers,
         "scalar_dim": cfg.scalar_dim,
@@ -181,15 +219,12 @@ def _prepare_spans(
 ) -> list[_PreparedSpan]:
     prepared: list[_PreparedSpan] = []
     for idx, (full_ids, start) in enumerate(spans):
-        seq = full_ids
-        pos = start
-        if len(seq) > max_context_tokens:
-            trim = len(seq) - max_context_tokens
-            if trim >= pos:
-                trim = max(0, pos - 1)
-            seq = seq[trim:]
-            pos -= trim
-        prepared.append(_PreparedSpan(idx, seq, pos))
+        if not 1 <= start < len(full_ids) or len(full_ids) - start > max_context_tokens:
+            msg = f"invalid or oversized target span at item {idx}"
+            raise ValueError(msg)
+        # The last target is never an input.
+        trim = max(0, len(full_ids) - 1 - max_context_tokens)
+        prepared.append(_PreparedSpan(idx, full_ids[trim:], start - trim))
     prepared.sort(key=lambda item: len(item.full_ids))
     return prepared
 
@@ -200,7 +235,9 @@ def _score_batch(
     device: torch.device,
 ) -> list[tuple[int, float, bool]]:
     xs = [torch.tensor(item.full_ids[:-1], dtype=torch.long) for item in batch]
-    x = torch.nn.utils.rnn.pad_sequence(xs, batch_first=True, padding_value=0).to(device)
+    x = torch.nn.utils.rnn.pad_sequence(xs, batch_first=True, padding_value=0).to(
+        device
+    )
     lp = _model_log_probs(model, x)
     rows: list[tuple[int, float, bool]] = []
     for row_i, item in enumerate(batch):
@@ -208,11 +245,15 @@ def _score_batch(
         pos_start = item.start - 1
         slice_lp = lp[row_i, pos_start : pos_start + len(targets)]
         tgt = torch.tensor(targets, dtype=torch.long, device=device)
-        total_lp = float(slice_lp.gather(1, tgt[:, None]).squeeze(1).double().sum().item())
+        total_lp = float(
+            slice_lp.gather(1, tgt[:, None]).squeeze(1).double().sum().item()
+        )
         if not math.isfinite(total_lp):
             msg = f"nonfinite log-prob at item {item.orig_idx}"
             raise ValueError(msg)
-        rows.append((item.orig_idx, total_lp, bool(torch.equal(slice_lp.argmax(dim=-1), tgt))))
+        rows.append(
+            (item.orig_idx, total_lp, bool(torch.equal(slice_lp.argmax(dim=-1), tgt)))
+        )
     return rows
 
 
@@ -226,6 +267,9 @@ def score_token_spans(
     max_context_tokens: int = 1024,
 ) -> tuple[list[float], list[bool]]:
     """Score log-prob sum and greedy exact-match over each ``(full_ids, start)`` span."""
+    if min(max_batch_tokens, max_batch_size, max_context_tokens) <= 0:
+        msg = "batch and context limits must be positive"
+        raise ValueError(msg)
     if not spans:
         return [], []
     device = next(model.parameters()).device
@@ -260,34 +304,40 @@ def evaluate_choice_task(
     max_batch_tokens: int = 16_384,
 ) -> JsonObject:
     """Evaluate a multiple-choice task on acc, byte-normalized acc_norm, and gold BPB."""
-    flat_spans = [
-        encode_continuation_span(tok, ex.prompt, choice) for ex in examples for choice in ex.choices
-    ]
-    flat_bytes = [continuation_utf8_bytes(choice) for ex in examples for choice in ex.choices]
-    log_probs, _ = score_token_spans(model, flat_spans, max_batch_tokens=max_batch_tokens)
+    if not examples:
+        msg = "empty choice dataset"
+        raise ValueError(msg)
+    pairs = [pair for ex in examples for pair in ex.pairs()]
+    flat_spans = [encode_continuation_span(tok, *pair) for pair in pairs]
+    flat_bytes = [continuation_utf8_bytes(target) for _, target in pairs]
+    log_probs, _ = score_token_spans(
+        model, flat_spans, max_batch_tokens=max_batch_tokens
+    )
 
     correct_raw = correct_norm = gold_tok = gold_bytes = cursor = 0
     gold_nll_sum = 0.0
     for ex in examples:
         k = len(ex.choices)
         cand_lp = log_probs[cursor : cursor + k]
-        cand_bytes = flat_bytes[cursor : cursor + k]
+
         correct_raw += int(max(range(k), key=lambda i: cand_lp[i]) == ex.answer)
-        correct_norm += int(max(range(k), key=lambda i: cand_lp[i] / cand_bytes[i]) == ex.answer)
+        correct_norm += int(
+            max(range(k), key=lambda i: cand_lp[i] / flat_bytes[cursor + i])
+            == ex.answer
+        )
         g_idx = cursor + ex.answer
         gold_nll_sum += -log_probs[g_idx]
         gold_tok += len(flat_spans[g_idx][0]) - flat_spans[g_idx][1]
         gold_bytes += flat_bytes[g_idx]
         cursor += k
 
-    gold_nll = gold_nll_sum / max(gold_tok, 1)
     return {
         "n_examples": len(examples),
         "acc": correct_raw / len(examples),
         "acc_norm": correct_norm / len(examples),
-        "gold_nll": gold_nll,
-        "gold_ppl": math.exp(min(gold_nll, 80.0)),
-        "gold_bpb": gold_nll_sum / (math.log(2.0) * max(gold_bytes, 1)),
+        "gold_nll": gold_nll_sum / gold_tok,
+        "gold_ppl": math.exp(gold_nll_sum / gold_tok),
+        "gold_bpb": gold_nll_sum / (math.log(2.0) * gold_bytes),
         "gold_tokens": gold_tok,
         "gold_utf8_bytes": gold_bytes,
     }
@@ -302,23 +352,28 @@ def evaluate_lambada(
     max_batch_tokens: int = 16_384,
 ) -> JsonObject:
     """Evaluate LAMBADA exact greedy last-word accuracy, NLL, PPL, and UTF-8 BPB."""
+    if not examples:
+        msg = "empty LAMBADA dataset"
+        raise ValueError(msg)
     spans = [encode_continuation_span(tok, ex.prompt, ex.target) for ex in examples]
     n_bytes = [continuation_utf8_bytes(ex.target) for ex in examples]
-    log_probs, exact_matches = score_token_spans(model, spans, max_batch_tokens=max_batch_tokens)
+    log_probs, exact_matches = score_token_spans(
+        model, spans, max_batch_tokens=max_batch_tokens
+    )
 
     total_nll = -sum(log_probs)
     total_tokens = sum(len(full) - start for full, start in spans)
     total_bytes = sum(n_bytes)
     mean_word_nll = total_nll / len(examples)
-    token_nll = total_nll / max(total_tokens, 1)
+    token_nll = total_nll / total_tokens
     return {
         "n_examples": len(examples),
         "acc": sum(exact_matches) / len(examples),
         "word_nll": mean_word_nll,
-        "word_ppl": math.exp(min(mean_word_nll, 80.0)),
+        "word_ppl": math.exp(mean_word_nll),
         "token_nll": token_nll,
-        "token_ppl": math.exp(min(token_nll, 80.0)),
-        "bpb": total_nll / (math.log(2.0) * max(total_bytes, 1)),
+        "token_ppl": math.exp(token_nll),
+        "bpb": total_nll / (math.log(2.0) * total_bytes),
         "target_tokens": total_tokens,
         "target_utf8_bytes": total_bytes,
     }
@@ -347,9 +402,18 @@ def _score_long_length(
             dtype=torch.long,
             device=device,
         )
-        lp_on, lp_off = session.forward_tail_log_probs_paired(inputs, n_tail=tail_tokens)
-        val_on = float((-lp_on.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item())
-        val_off = float((-lp_off.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item())
+        lp_on, lp_off = session.forward_tail_log_probs_paired(
+            inputs, n_tail=tail_tokens
+        )
+        if lp_on.dtype != torch.float32 or lp_off.dtype != torch.float32:
+            msg = "expected FP32 paired log-probs"
+            raise ValueError(msg)
+        val_on = float(
+            (-lp_on.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item()
+        )
+        val_off = float(
+            (-lp_off.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item()
+        )
         if not (math.isfinite(val_on) and math.isfinite(val_off)):
             msg = f"nonfinite long-context NLL at L={length}"
             raise ValueError(msg)
@@ -360,10 +424,10 @@ def _score_long_length(
     nll_off = nll_off_sum / total_targets
     return {
         "nll_on": nll_on,
-        "ppl_on": math.exp(min(nll_on, 80.0)),
+        "ppl_on": math.exp(nll_on),
         "bpb_on": nll_on_sum / (math.log(2.0) * total_bytes),
         "nll_off": nll_off,
-        "ppl_off": math.exp(min(nll_off, 80.0)),
+        "ppl_off": math.exp(nll_off),
         "bpb_off": nll_off_sum / (math.log(2.0) * total_bytes),
         "delta_witness_nll": nll_off - nll_on,
     }
@@ -379,19 +443,40 @@ def evaluate_long_lm_texts(
     tail_tokens: int = 32,
 ) -> JsonObject:
     """Matched-target zero-shot long-context BPB/NLL/PPL (Witness ON & OFF)."""
+    return _evaluate_long_ids(
+        model,
+        tok,
+        (tok.encode(text, add_special_tokens=False).ids for text in texts),
+        lengths,
+        tail_tokens,
+    )
+
+
+def _evaluate_long_ids(
+    model: AROLanguageModel,
+    tok: Tokenizer,
+    documents: Iterable[list[int]],
+    lengths: tuple[int, ...],
+    tail_tokens: int,
+) -> JsonObject:
+    if not lengths or min(lengths) <= 0 or tail_tokens <= 0:
+        msg = "context and tail lengths must be positive"
+        raise ValueError(msg)
+    byte_lengths = token_utf8_byte_lengths(tok)
     max_len = max(lengths)
     eligible: list[tuple[list[int], int]] = []
-    for text in texts:
-        ids = list(tok.encode(text, add_special_tokens=False).ids)
+    for ids in documents:
         if len(ids) < max_len + tail_tokens:
             continue
         span = ids[: max_len + tail_tokens]
-        tail_bytes = len(tok.decode(span[-tail_tokens:]).encode("utf-8"))
-        if tail_bytes > 0:
-            eligible.append((span, tail_bytes))
+        if any(i < 0 or i >= len(byte_lengths) or not byte_lengths[i] for i in span):
+            msg = "invalid or special token in long document"
+            raise ValueError(msg)
+        eligible.append((span, sum(byte_lengths[i] for i in span[-tail_tokens:])))
 
     if not eligible:
-        return {"n_docs": 0, "lengths": {}}
+        msg = "no eligible long documents"
+        raise ValueError(msg)
 
     session = StaticInferenceSession(model)
     device = next(model.parameters()).device
@@ -411,25 +496,30 @@ def evaluate_long_lm_texts(
 def _clean_hellaswag_text(text: str) -> str:
     cleaned = text.strip()
     cleaned = cleaned.replace(" [title]", ". ")
-    cleaned = cleaned.replace("[header]", "")
-    cleaned = cleaned.replace("[step]", "")
-    cleaned = cleaned.replace("[substeps]", "")
-    return " ".join(cleaned.split())
+    return re.sub(r"\[.*?\]", "", cleaned).replace("  ", " ")
 
 
-def _hf_load_dataset(path: str, name: str | None = None, *, split: str) -> Sequence[dict[str, object]]:
+def _hf_load_dataset(
+    path: str, name: str | None = None, *, split: str
+) -> Sequence[dict[str, object]]:
     datasets_mod = importlib.import_module("datasets")
-    loader = cast("Callable[..., Sequence[dict[str, object]]]", datasets_mod.load_dataset)
-    return loader(path, split=split) if name is None else loader(path, name, split=split)
+    loader = cast(
+        "Callable[..., Sequence[dict[str, object]]]", datasets_mod.load_dataset
+    )
+    return (
+        loader(path, split=split) if name is None else loader(path, name, split=split)
+    )
 
 
 def _fetch_lambada() -> list[JsonObject]:
     items: list[JsonObject] = []
-    for row in _hf_load_dataset("EleutherAI/lambada_openai", "en", split="test"):
+    for row in _hf_load_dataset("EleutherAI/lambada_openai", "default", split="test"):
         text = str(row["text"]).rstrip()
         cut = text.rfind(" ")
-        if cut > 0:
-            items.append({"prompt": text[:cut], "target": text[cut:]})
+        if cut <= 0:
+            msg = "invalid LAMBADA last-word split"
+            raise ValueError(msg)
+        items.append({"prompt": text[:cut], "target": text[cut:]})
     return items
 
 
@@ -441,15 +531,17 @@ def _fetch_hellaswag() -> list[JsonObject]:
         )
         endings = cast("Sequence[object]", row["endings"])
         choices = [" " + _clean_hellaswag_text(str(e)) for e in endings]
-        items.append({"prompt": ctx, "choices": choices, "answer": int(str(row["label"]))})
+        items.append(
+            {"prompt": ctx, "choices": choices, "answer": int(str(row["label"]))}
+        )
     return items
 
 
 def _fetch_piqa() -> list[JsonObject]:
     return [
         {
-            "prompt": f"Question: {str(row['goal']).strip()}\nAnswer:",
-            "choices": [" " + str(row["sol1"]).strip(), " " + str(row["sol2"]).strip()],
+            "prompt": f"Question: {row['goal']!s}\nAnswer:",
+            "choices": [" " + str(row["sol1"]), " " + str(row["sol2"])],
             "answer": int(str(row["label"])),
         }
         for row in _hf_load_dataset("baber/piqa", split="validation")
@@ -461,48 +553,48 @@ def _fetch_arc(subset: str) -> list[JsonObject]:
     for row in _hf_load_dataset("allenai/ai2_arc", subset, split="test"):
         choice_map = cast("dict[str, Sequence[object]]", row["choices"])
         labels = [str(x) for x in choice_map["label"]]
-        texts = [str(x).strip() for x in choice_map["text"]]
+        texts = [str(x) for x in choice_map["text"]]
         ans_key = str(row["answerKey"])
-        if ans_key in labels:
-            items.append(
-                {
-                    "prompt": f"Question: {str(row['question']).strip()}\nAnswer:",
-                    "choices": [" " + t for t in texts],
-                    "answer": labels.index(ans_key),
-                }
-            )
+        items.append(
+            {
+                "prompt": f"Question: {row['question']!s}\nAnswer:",
+                "choices": [" " + t for t in texts],
+                "answer": labels.index(ans_key),
+            }
+        )
     return items
 
 
 def _fetch_sciq() -> list[JsonObject]:
     items: list[JsonObject] = []
     for row in _hf_load_dataset("allenai/sciq", split="test"):
-        support = str(row["support"]).strip()
-        q = str(row["question"]).strip()
-        prompt = f"{support}\nQuestion: {q}\nAnswer:" if support else f"Question: {q}\nAnswer:"
+        support = str(row["support"]).lstrip()
+        q = str(row["question"])
+        prompt = f"{support}\nQuestion: {q}\nAnswer:"
         choices = [
-            " " + str(row["correct_answer"]).strip(),
-            " " + str(row["distractor1"]).strip(),
-            " " + str(row["distractor2"]).strip(),
-            " " + str(row["distractor3"]).strip(),
+            " " + str(row["distractor1"]),
+            " " + str(row["distractor2"]),
+            " " + str(row["distractor3"]),
+            " " + str(row["correct_answer"]),
         ]
-        items.append({"prompt": prompt, "choices": choices, "answer": 0})
+        items.append({"prompt": prompt, "choices": choices, "answer": 3})
     return items
 
 
 def _fetch_winogrande() -> list[JsonObject]:
     items: list[JsonObject] = []
-    for row in _hf_load_dataset("allenai/winogrande", "winogrande_xl", split="validation"):
+    for row in _hf_load_dataset(
+        "allenai/winogrande", "winogrande_xl", split="validation"
+    ):
         sent = str(row["sentence"])
-        if "_" not in sent:
-            continue
         prefix, suffix = sent.split("_", 1)
-        opt1 = str(row["option1"]).strip()
-        opt2 = str(row["option2"]).strip()
+        opt1 = str(row["option1"])
+        opt2 = str(row["option2"])
         items.append(
             {
-                "prompt": prefix.rstrip(),
-                "choices": [f" {opt1}{suffix}", f" {opt2}{suffix}"],
+                "prompt": prefix,
+                "choices": [opt1, opt2],
+                "suffix": " " + suffix.strip(),
                 "answer": int(str(row["answer"])) - 1,
             }
         )
@@ -512,7 +604,9 @@ def _fetch_winogrande() -> list[JsonObject]:
 def _fetch_wikitext103() -> list[JsonObject]:
     articles: list[str] = []
     buf: list[str] = []
-    for row in _hf_load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="test"):
+    for row in _hf_load_dataset(
+        "Salesforce/wikitext", "wikitext-103-raw-v1", split="test"
+    ):
         line = str(row["text"])
         if line.startswith(" = ") and not line.startswith(" = = ") and buf:
             text = "".join(buf).strip()
@@ -545,10 +639,12 @@ def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], s
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / f"{task}.json"
     if path.exists():
-        payload = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
+        payload = cast(
+            "dict[str, object]", json.loads(path.read_text(encoding="utf-8"))
+        )
         cached_items = cast("list[JsonObject]", payload["items"])
         sha = stable_digest(cached_items)
-        if sha != str(payload["sha256"]):
+        if payload["task"] != task or not cached_items or sha != str(payload["sha256"]):
             msg = f"corrupt cached benchmark {task}"
             raise ValueError(msg)
         return cached_items, sha
@@ -558,10 +654,31 @@ def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], s
         msg = f"unsupported task: {task}"
         raise ValueError(msg)
     items = fetcher()
+    if not items:
+        msg = f"empty dataset for {task}"
+        raise ValueError(msg)
     sha = stable_digest(items)
     _ = atomic_write_json(path, {"task": task, "sha256": sha, "items": items})
     runs_vol.commit()
     return items, sha
+
+
+def _load_pg19(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], str]:
+    """Require tokenizer provenance for pretokenized books, even at equal vocab size."""
+    items = cast("list[JsonObject]", json.loads(path.read_bytes()))
+    manifest = path.with_name("manifest.json")
+    metadata = (
+        cast("JsonObject", json.loads(manifest.read_bytes()))
+        if manifest.exists()
+        else {}
+    )
+    if not items or any(
+        row.get("tokenizer_sha256", metadata.get("tokenizer_sha256")) != tokenizer_sha
+        for row in items
+    ):
+        msg = "PG-19 requires matching tokenizer_sha256 in manifest.json or each book"
+        raise ValueError(msg)
+    return items, stable_digest(items)
 
 
 def _assert_strict_fp32_cuda() -> torch.device:
@@ -581,26 +698,39 @@ def _score_single_task(
     items: Sequence[JsonObject],
 ) -> JsonObject:
     if task == "lambada_openai":
-        lambada_exs = [LambadaExample(str(r["prompt"]), str(r["target"])) for r in items]
+        lambada_exs = [
+            LambadaExample(str(r["prompt"]), str(r["target"])) for r in items
+        ]
         return evaluate_lambada(model, tok, lambada_exs)
+    if task == "pg19":
+        docs = (cast("list[int]", r["token_ids"]) for r in items)
+        return _evaluate_long_ids(model, tok, docs, (128, 256, 512, 1024), 32)
     if task == "wikitext103":
         texts = [str(r["text"]) for r in items]
-        return evaluate_long_lm_texts(model, tok, texts, lengths=(128, 256, 512, 1024), tail_tokens=32)
+        return evaluate_long_lm_texts(
+            model, tok, texts, lengths=(128, 256, 512, 1024), tail_tokens=32
+        )
     choice_exs = [
         ChoiceExample(
             str(r["prompt"]),
             tuple(str(c) for c in cast("Sequence[object]", r["choices"])),
             int(str(r["answer"])),
+            str(r["suffix"]) if task == "winogrande" else None,
         )
         for r in items
     ]
     return evaluate_choice_task(model, tok, choice_exs)
 
 
-def _load_verified_tokenizer(tokenizer_rel: str, expected_vocab: int) -> tuple[Tokenizer, str]:
+def _load_verified_tokenizer(
+    tokenizer_rel: str, expected_vocab: int
+) -> tuple[Tokenizer, str]:
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
     tok_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
-    if tokenizer_rel == DEFAULT_TOKENIZER_REL and tok_sha != FINEWEB_BLOCK_ZERO.tokenizer_sha256:
+    if (
+        tokenizer_rel == DEFAULT_TOKENIZER_REL
+        and tok_sha != FINEWEB_BLOCK_ZERO.tokenizer_sha256
+    ):
         msg = "unexpected pinned FineWeb tokenizer SHA"
         raise ValueError(msg)
     tok = load_phase3_tokenizer(tok_path)
@@ -635,7 +765,9 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:
     checkpoint_rel = str(request["checkpoint"])
     tokenizer_rel = str(request["tokenizer"])
     model, model_meta = load_strict_fp32_master(
-        Path(mt.REMOTE_RUNS_MOUNT) / checkpoint_rel, str(request["checkpoint_sha256"]), dev
+        Path(mt.REMOTE_RUNS_MOUNT) / checkpoint_rel,
+        str(request["checkpoint_sha256"]),
+        dev,
     )
     tok, tok_sha = _load_verified_tokenizer(tokenizer_rel, model.cfg.vocab_size)
 
@@ -646,9 +778,15 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:
     with aro_runtime_mode("reference"), torch.autocast("cuda", enabled=False):
         for task in cast("list[str]", request["tasks"]):
             t_task = time.monotonic()
-            items, sha = _load_or_cache_task(task, CACHE_DIR)
+            if task == "pg19":
+                items, sha = _load_pg19(
+                    Path(mt.REMOTE_DATA_MOUNT) / "scaling_v1/pg19_eval/long_docs.json",
+                    tok_sha,
+                )
+            else:
+                items, sha = _load_or_cache_task(task, CACHE_DIR)
             task_shas[task] = sha
-            subset = items[:max_examples] if max_examples > 0 and task != "wikitext103" else items
+            subset = items[:max_examples] if max_examples > 0 else items
             results[task] = _score_single_task(model, tok, task, subset)
             results[task]["elapsed_s"] = round(time.monotonic() - t_task, 2)
 
@@ -660,6 +798,7 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:
         "model": model_meta,
         "tokenizer": tokenizer_rel,
         "tokenizer_sha256": tok_sha,
+        "protocol": "zero-shot-v2; acc_norm uses UTF-8 bytes including delimiter",
         "task_shas": task_shas,
         "max_examples": max_examples,
         "results": results,

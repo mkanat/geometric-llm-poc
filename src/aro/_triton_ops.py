@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     _vocab_alg_gap_nll_fwd_kernel: _TritonLauncher
     _vocab_alg_gap_nll_bwd_kernel: _TritonLauncher
     _exact_pairwise_dist_sq_fwd_kernel: _TritonLauncher
+    _exact_pairwise_dist_sq_bwd_one_kernel: _TritonLauncher
     _affine_overwrite_weights_fwd_kernel: _TritonLauncher
     _affine_overwrite_weights_bwd_kernel: _TritonLauncher
 else:
@@ -463,6 +464,70 @@ else:
             )
 
         @triton.jit
+        def _exact_pairwise_dist_sq_bwd_one_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+            tgt_ptr,
+            src_ptr,
+            w_ptr,
+            out_ptr,
+            l_tgt,
+            l_src,
+            d_dim,
+            bm: tl.constexpr,
+            bd: tl.constexpr,
+        ):
+            """Deterministic spill-free direct difference-reduction backward `2 * sum_s w[s,i]*(tgt[i]-src[s])`."""
+            m_blk = tl.program_id(0)
+            d_blk = tl.program_id(1)
+            b_idx = tl.program_id(2).to(tl.int64)
+            zero64 = tl.full((), 0, dtype=tl.int64)
+            l_tgt_64 = zero64 + l_tgt
+            l_src_64 = zero64 + l_src
+            d_dim_64 = zero64 + d_dim
+            tgt_idx = m_blk * bm + tl.arange(0, bm)
+            d_idx = d_blk * bd + tl.arange(0, bd)
+            tgt_mask = tgt_idx < l_tgt
+            d_mask = d_idx < d_dim
+            tgt_idx_64 = tgt_idx.to(tl.int64)
+            d_idx_64 = d_idx.to(tl.int64)
+            tgt_base = tgt_ptr + b_idx * l_tgt_64 * d_dim_64
+            src_base = src_ptr + b_idx * l_src_64 * d_dim_64
+            w_base = w_ptr + b_idx * l_src_64 * l_tgt_64
+            out_base = out_ptr + b_idx * l_tgt_64 * d_dim_64
+            tgt_tile = tl.load(
+                tgt_base + tgt_idx_64[:, None] * d_dim_64 + d_idx_64[None, :],
+                mask=tgt_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            )
+            acc = tl.zeros((bm, bd), dtype=tl.float32)
+            comp = tl.zeros((bm, bd), dtype=tl.float32)
+            for s in range(l_src):
+                s_64 = zero64 + s
+                w_vec = tl.load(w_base + s_64 * l_tgt_64 + tgt_idx_64, mask=tgt_mask, other=0.0)
+                src_vec = tl.load(src_base + s_64 * d_dim_64 + d_idx_64, mask=d_mask, other=0.0)
+                # Pure IEEE-754 FP32 TwoDiff + TwoProd (tl.fma) + Neumaier compensated sum:
+                # eliminates catastrophic cancellation & long-sum drift without FP64 or atomics.
+                s_row = src_vec[None, :]
+                diff_hi = tgt_tile - s_row
+                v_diff = diff_hi - tgt_tile
+                diff_lo = (tgt_tile - (diff_hi - v_diff)) - (s_row + v_diff)
+                w_col = w_vec[:, None]
+                prod_hi = w_col * diff_hi
+                prod_lo = tl.fma(w_col, diff_hi, -prod_hi) + w_col * diff_lo
+                t = acc + prod_hi
+                c_step = tl.where(
+                    tl.abs(acc) >= tl.abs(prod_hi),
+                    (acc - t) + prod_hi,
+                    (prod_hi - t) + acc,
+                )
+                comp += c_step + prod_lo
+                acc = t
+            tl.store(
+                out_base + tgt_idx_64[:, None] * d_dim_64 + d_idx_64[None, :],
+                2.0 * (acc + comp),
+                mask=tgt_mask[:, None] & d_mask[None, :],
+            )
+
+        @triton.jit
         def _affine_overwrite_weights_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0917
             d2_ptr,
             beta_ptr,
@@ -755,6 +820,30 @@ def launch_exact_pairwise_dist_sq_fwd(q_3d: Tensor, k_3d: Tensor) -> Tensor:  # 
     grid = (int(triton.cdiv(l_q, bm)), int(triton.cdiv(l_k, bn)), bsz)
     _ = _exact_pairwise_dist_sq_fwd_kernel[grid](q_3d, k_3d, out, l_q, l_k, d_dim, bm=bm, bn=bn)
     return out
+
+
+def launch_exact_pairwise_dist_sq_bwd(  # pragma: no cover
+    q_3d: Tensor,
+    k_3d: Tensor,
+    grad_out_3d: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Launch deterministic direct difference-reduction Triton backward for `exact_pairwise_dist_sq`."""
+    bsz, l_q, d_dim = q_3d.shape
+    l_k = int(k_3d.shape[1])
+    bm, bd = (32, 32) if d_dim <= 32 else (16, 64)
+    g_q = torch.empty_like(q_3d)
+    g_k = torch.empty_like(k_3d)
+    w_for_q = grad_out_3d.transpose(1, 2).contiguous()
+    w_for_k = grad_out_3d.contiguous()
+    grid_q = (int(triton.cdiv(l_q, bm)), int(triton.cdiv(d_dim, bd)), bsz)
+    grid_k = (int(triton.cdiv(l_k, bm)), int(triton.cdiv(d_dim, bd)), bsz)
+    _ = _exact_pairwise_dist_sq_bwd_one_kernel[grid_q](
+        q_3d, k_3d, w_for_q, g_q, l_q, l_k, d_dim, bm=bm, bd=bd
+    )
+    _ = _exact_pairwise_dist_sq_bwd_one_kernel[grid_k](
+        k_3d, q_3d, w_for_k, g_k, l_k, l_q, d_dim, bm=bm, bd=bd
+    )
+    return g_q, g_k
 
 
 def launch_affine_overwrite_weights_fwd(  # pragma: no cover

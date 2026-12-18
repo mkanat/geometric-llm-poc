@@ -20,9 +20,12 @@ from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
+    ModelOptimizerConfig,
+    PerPointRMSAdamW,
     adamw_is_fused,
     backward_loss,
     build_adamw,
+    build_model_optimizer,
     configure_highest_precision,
     ensure_adamw_fused_flag,
     seed_all,
@@ -399,8 +402,15 @@ def test_verify_training_parity_3part_split_and_eval_ids() -> None:
     rep = verify_training_parity(pair, [b0, b1], eval_ids=eval_ids)
     assert rep.passed is True
     assert rep.worst_param is not None
+    assert rep.optimizer_family == "adamw"
+    assert rep.adamw_check_applicable is True
+    assert rep.max_unexplained_param_diff is not None
     assert rep.max_unexplained_param_diff <= 1e-6
+    assert rep.max_same_grad_param_diff is not None
     assert rep.max_same_grad_param_diff <= 1e-6
+    assert rep.max_optimizer_oracle_residual is not None
+    assert rep.max_optimizer_oracle_residual <= 1e-6
+    assert rep.oracle_step_counter_ok is True
     assert rep.max_post_step_prob_diff <= 1e-4
 
 
@@ -456,9 +466,132 @@ def test_verify_training_parity_adamw_fault_and_non_adamw_gpt() -> None:
         eval_ids=eval_ids,
     )
     assert sgd_rep.passed is True
-    assert sgd_rep.max_same_grad_param_diff <= 1e-12
-    assert sgd_rep.max_unexplained_param_diff <= 1e-12
+    assert sgd_rep.optimizer_family == "other"
+    assert sgd_rep.adamw_check_applicable is False
+    assert sgd_rep.same_grad_opt_applicable is False
+    assert sgd_rep.oracle_applicable is False
+    assert sgd_rep.max_same_grad_param_diff is None
+    assert sgd_rep.max_same_grad_moment_diff is None
+    assert sgd_rep.max_unexplained_param_diff is None
+    assert sgd_rep.max_optimizer_oracle_residual is None
+    assert sgd_rep.shadow_expected_fused is None
+    assert sgd_rep.shadow_actual_fused_all_eligible is None
     assert sgd_rep.max_post_step_prob_diff <= 1e-6
+
+
+def test_verify_training_parity_per_point_rms_oracle_and_fault_detection() -> None:
+    configure_highest_precision()
+    dev = torch.device("cpu")
+    b0 = [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))]
+    b1 = [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))]
+    eval_ids = torch.randint(0, 32, (1, 8))
+
+    seed_all(61)
+    m_r = _pure_wf_model()
+    seed_all(61)
+    m_c = _pure_wf_model()
+    oc = ModelOptimizerConfig(
+        optimizer_mode="per_point_rms_adamw",
+        lr=1e-3,
+        weight_decay=0.025,
+        emb_weight_decay=0.0,
+    )
+    opt_r = build_model_optimizer(m_r, oc)
+    opt_c = build_model_optimizer(m_c, oc)
+    assert isinstance(opt_r, PerPointRMSAdamW)
+    assert isinstance(opt_c, PerPointRMSAdamW)
+
+    rep = verify_training_parity(
+        ParityExecutionPair(
+            ref_model=m_r,
+            cand_model=m_c,
+            ref_opt=opt_r,
+            cand_opt=opt_c,
+            ref_step_fb=lambda mbs: eager_accum_fb(m_r.forward_loss, opt_r, mbs, dev),
+            cand_step_fb=lambda mbs: eager_accum_fb(m_c.forward_loss, opt_c, mbs, dev),
+        ),
+        [b0, b1],
+        eval_ids=eval_ids,
+    )
+    assert rep.passed is True, rep.failures
+    assert rep.optimizer_family == "per_point_rms_adamw"
+    assert rep.adamw_check_applicable is False
+    assert rep.same_grad_opt_applicable is True
+    assert rep.oracle_applicable is True
+    assert rep.shadow_expected_fused is None
+    assert rep.shadow_actual_fused_all_eligible is None
+    assert rep.max_same_grad_param_diff is not None
+    assert rep.max_same_grad_param_diff <= 1e-12
+    assert rep.max_same_grad_first_moment_diff is not None
+    assert rep.max_same_grad_first_moment_diff <= 1e-12
+    assert rep.max_same_grad_second_moment_diff is not None
+    assert rep.max_same_grad_second_moment_diff <= 1e-12
+    assert rep.same_grad_step_counter_ok is True
+    assert rep.max_unexplained_param_diff is not None
+    assert rep.max_unexplained_param_diff <= 1e-6
+    assert rep.max_optimizer_oracle_residual is not None
+    assert rep.max_optimizer_oracle_residual <= 1e-6
+    assert rep.oracle_step_counter_ok is True
+
+    # Fault injection: disable per_point_rms on candidate embedding group -> independent oracle catches it!
+    seed_all(67)
+    m_rb = _pure_wf_model()
+    seed_all(67)
+    m_cb = _pure_wf_model()
+    opt_rb = build_model_optimizer(m_rb, oc)
+    opt_cb = build_model_optimizer(m_cb, oc)
+    opt_cb.param_groups[0]["per_point_rms"] = False
+    bad_pp = verify_training_parity(
+        ParityExecutionPair(
+            ref_model=m_rb,
+            cand_model=m_cb,
+            ref_opt=opt_rb,
+            cand_opt=opt_cb,
+            ref_step_fb=lambda mbs: eager_accum_fb(m_rb.forward_loss, opt_rb, mbs, dev),
+            cand_step_fb=lambda mbs: eager_accum_fb(m_cb.forward_loss, opt_cb, mbs, dev),
+        ),
+        [b0],
+    )
+    assert bad_pp.passed is False
+    assert any("max_optimizer_oracle_residual" in f for f in bad_pp.failures)
+
+
+def test_verify_training_parity_fused_shadow_prestep_disable_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configure_highest_precision()
+    dev = torch.device("cpu")
+    b0 = [(torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))]
+    seed_all(71)
+    m_r = _pure_wf_model()
+    seed_all(71)
+    m_c = _pure_wf_model()
+    opt_r = torch.optim.AdamW(m_r.parameters(), lr=1e-3, fused=False)
+    opt_c = torch.optim.AdamW(m_c.parameters(), lr=1e-3, fused=False)
+
+    def _fake_is_fused(opt: torch.optim.Optimizer) -> bool:
+        return opt is opt_c
+
+    def _noop_ensure(_opt: torch.optim.Optimizer, *, expected_fused: bool) -> None:
+        _ = expected_fused
+
+    monkeypatch.setattr("aro.qualify.adamw_is_fused", _fake_is_fused)
+    monkeypatch.setattr("aro.qualify.ensure_adamw_fused_flag", _noop_ensure)
+
+    rep = verify_training_parity(
+        ParityExecutionPair(
+            ref_model=m_r,
+            cand_model=m_c,
+            ref_opt=opt_r,
+            cand_opt=opt_c,
+            ref_step_fb=lambda mbs: eager_accum_fb(m_r.forward_loss, opt_r, mbs, dev),
+            cand_step_fb=lambda mbs: eager_accum_fb(m_c.forward_loss, opt_c, mbs, dev),
+        ),
+        [b0],
+    )
+    assert rep.passed is False
+    assert any("disabled before stepping" in f for f in rep.failures)
+    assert rep.shadow_expected_fused is True
 
 
 def test_extended_transcendental_ops_and_relative_translation_magnitude() -> None:

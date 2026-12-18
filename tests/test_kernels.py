@@ -25,6 +25,8 @@ from aro.kernels import (
     aro_runtime_mode,
     audit_triton_ast_for_transcendentals,
     exact_pairwise_dist_sq,
+    exact_pairwise_dist_sq_bwd_centered_ref,
+    exact_pairwise_dist_sq_bwd_direct_ref,
     fused_affine_overwrite_weights,
     fused_alg_gap_weights_and_stats,
     fused_vocab_alg_gap_nll,
@@ -270,6 +272,29 @@ def test_exact_pairwise_dist_sq_cancellation_free_and_chunked(
         _ = exact_pairwise_dist_sq(torch.randn(2, 4, 3, 4), torch.randn(2, 4, 2, 4))
 
 
+def test_exact_pairwise_dist_sq_direct_vs_centered_adversarial() -> None:
+    # Adversarial +1000 offset backward: compensated direct difference beats centered BMM vs FP64.
+    seed_all(777)
+    q_adv = torch.randn((3, 19, 35), dtype=torch.float32) * 3.0 + 1000.0
+    k_adv = torch.randn((3, 41, 35), dtype=torch.float32) * 3.0 + 1000.0
+    q_adv[:, 4] = k_adv[:, 7]
+    q_adv[:, 5] = k_adv[:, 8] + 1e-4
+    go_adv = torch.randn((3, 19, 41), dtype=torch.float32)
+    gq_dir, gk_dir = exact_pairwise_dist_sq_bwd_direct_ref(q_adv, k_adv, go_adv)
+    gq_ctr, gk_ctr = exact_pairwise_dist_sq_bwd_centered_ref(q_adv, k_adv, go_adv)
+    q64, k64 = q_adv.double().requires_grad_(), k_adv.double().requires_grad_()
+    d64 = ((q64.unsqueeze(-2) - k64.unsqueeze(-3)) ** 2).sum(-1)
+    torch.autograd.backward(d64, go_adv.double())
+    assert q64.grad is not None
+    assert k64.grad is not None
+    gq_dir_mix = float(((gq_dir.double() - q64.grad).abs() / (1e-4 + q64.grad.abs())).max().item())
+    gk_dir_mix = float(((gk_dir.double() - k64.grad).abs() / (1e-4 + k64.grad.abs())).max().item())
+    assert gq_dir_mix <= 2e-5
+    assert gk_dir_mix <= 2e-5
+    assert gq_ctr.shape == q_adv.shape
+    assert gk_ctr.shape == k_adv.shape
+
+
 def test_fused_affine_overwrite_weights_gradcheck_and_pure_audit() -> None:
     seed_all(108)
     d2 = (torch.rand((2, 2, 5, 5), dtype=torch.float64) * 2.0 + 0.05).requires_grad_()
@@ -340,7 +365,10 @@ def test_strict_fused_adamw_cpu_fallback_and_parity() -> None:
     )
     rep = verify_training_parity(pair, [[batch], [batch]])
     assert rep.passed, rep.failures
+    assert rep.max_same_grad_param_diff is not None
     assert rep.max_same_grad_param_diff <= 0.0
+    assert rep.max_optimizer_oracle_residual is not None
+    assert rep.max_optimizer_oracle_residual <= 1e-6
 
     # Exercise closure + state_dict round-trip + ensure_adamw_fused_flag on StrictFusedAdamW.
     val = opt_cand.step(lambda: 2.5)

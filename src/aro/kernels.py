@@ -37,6 +37,7 @@ from aro._triton_ops import (
     launch_affine_overwrite_weights_fwd,
     launch_alg_gap_weights_stats_bwd,
     launch_alg_gap_weights_stats_fwd,
+    launch_exact_pairwise_dist_sq_bwd,
     launch_exact_pairwise_dist_sq_fwd,
     launch_strict_adamw,
     launch_vocab_alg_gap_nll_bwd,
@@ -84,6 +85,7 @@ _TRITON_LAUNCH_COUNTS: dict[str, int] = {
     "vocab_nll_fwd": 0,
     "vocab_nll_bwd": 0,
     "exact_dist_fwd": 0,
+    "exact_dist_bwd": 0,
     "affine_ow_fwd": 0,
     "affine_ow_bwd": 0,
     "strict_adamw": 0,
@@ -617,6 +619,52 @@ _OP_VOCAB_NLL_FWD = cast(
 )
 
 
+def exact_pairwise_dist_sq_bwd_centered_ref(
+    q_3d: Tensor,
+    k_3d: Tensor,
+    grad_out: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Legacy centered-BMM backward retained as a benchmark and numerical diagnostic reference."""
+    center = 0.5 * (q_3d.mean(dim=1, keepdim=True) + k_3d.mean(dim=1, keepdim=True))
+    q_c = q_3d - center
+    k_c = k_3d - center
+    g_q = 2.0 * (grad_out.sum(dim=-1, keepdim=True) * q_c - torch.bmm(grad_out, k_c))
+    g_k = 2.0 * (
+        grad_out.sum(dim=-2).unsqueeze(-1) * k_c - torch.bmm(grad_out.transpose(-1, -2), q_c)
+    )
+    return g_q, g_k
+
+
+def _compensated_direct_bwd_one(tgt: Tensor, src: Tensor, weights: Tensor) -> Tensor:
+    """Pure target-dtype TwoDiff + TwoProd + Neumaier direct sum `2 * sum_s w[s,i]*(tgt[i]-src[s])`."""
+    acc = torch.zeros_like(tgt)
+    comp = torch.zeros_like(tgt)
+    for s in range(int(src.shape[1])):
+        w_col = weights[:, s, :].unsqueeze(-1)
+        s_row = src[:, s, :].unsqueeze(1)
+        diff_hi = tgt - s_row
+        v_diff = diff_hi - tgt
+        diff_lo = (tgt - (diff_hi - v_diff)) - (s_row + v_diff)
+        prod_hi = w_col * diff_hi
+        prod_lo = torch.addcmul(-prod_hi, w_col, diff_hi) + w_col * diff_lo
+        t = acc + prod_hi
+        c_step = torch.where(acc.abs() >= prod_hi.abs(), (acc - t) + prod_hi, (prod_hi - t) + acc)
+        comp += c_step + prod_lo
+        acc = t
+    return 2.0 * (acc + comp)
+
+
+def exact_pairwise_dist_sq_bwd_direct_ref(
+    q_3d: Tensor,
+    k_3d: Tensor,
+    grad_out: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Direct cancellation-free PyTorch reference backward `2 * sum G * (q - k)` (compensated)."""
+    g_q = _compensated_direct_bwd_one(q_3d, k_3d, grad_out.transpose(1, 2))
+    g_k = _compensated_direct_bwd_one(k_3d, q_3d, grad_out)
+    return g_q, g_k
+
+
 def _impl_exact_pairwise_dist_sq_fwd(q_3d: torch.Tensor, k_3d: torch.Tensor) -> torch.Tensor:  # pragma: no cover
     _record_triton_launch("exact_dist_fwd")
     return launch_exact_pairwise_dist_sq_fwd(q_3d.contiguous(), k_3d.contiguous())
@@ -624,6 +672,36 @@ def _impl_exact_pairwise_dist_sq_fwd(q_3d: torch.Tensor, k_3d: torch.Tensor) -> 
 
 def _fake_exact_pairwise_dist_sq_fwd(q_3d: Tensor, k_3d: Tensor) -> Tensor:  # pragma: no cover
     return q_3d.new_empty((q_3d.shape[0], q_3d.shape[1], k_3d.shape[1]))
+
+
+def _impl_exact_pairwise_dist_sq_bwd(  # pragma: no cover
+    q_3d: torch.Tensor,
+    k_3d: torch.Tensor,
+    grad_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _record_triton_launch("exact_dist_bwd")
+    return launch_exact_pairwise_dist_sq_bwd(
+        q_3d.contiguous(), k_3d.contiguous(), grad_out.contiguous()
+    )
+
+
+def _fake_exact_pairwise_dist_sq_bwd(  # pragma: no cover
+    q_3d: Tensor,
+    k_3d: Tensor,
+    grad_out: Tensor,
+) -> tuple[Tensor, Tensor]:
+    _ = grad_out
+    return torch.empty_like(q_3d), torch.empty_like(k_3d)
+
+
+_OP_EXACT_DIST_BWD = cast(
+    "Callable[[Tensor, Tensor, Tensor], tuple[Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::exact_pairwise_dist_sq_bwd",
+        _impl_exact_pairwise_dist_sq_bwd,
+        _fake_exact_pairwise_dist_sq_bwd,
+    ),
+)
 
 
 def _setup_exact_pairwise_dist_sq(  # pragma: no cover
@@ -635,14 +713,7 @@ def _setup_exact_pairwise_dist_sq(  # pragma: no cover
 
 def _bwd_exact_pairwise_dist_sq(ctx: object, grad_out: Tensor) -> tuple[Tensor, Tensor]:  # pragma: no cover
     q_3d, k_3d = cast("_AutogradCtx", ctx).saved_tensors
-    center = 0.5 * (q_3d.mean(dim=1, keepdim=True) + k_3d.mean(dim=1, keepdim=True))
-    q_c = q_3d - center
-    k_c = k_3d - center
-    g_q = 2.0 * (grad_out.sum(dim=-1, keepdim=True) * q_c - torch.bmm(grad_out, k_c))
-    g_k = 2.0 * (
-        grad_out.sum(dim=-2).unsqueeze(-1) * k_c - torch.bmm(grad_out.transpose(-1, -2), q_c)
-    )
-    return g_q, g_k
+    return _OP_EXACT_DIST_BWD(q_3d, k_3d, grad_out)
 
 
 _OP_EXACT_DIST_FWD = cast(

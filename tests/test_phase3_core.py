@@ -699,6 +699,7 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
         eval_ids=ev,
     )
     assert rep_cd.passed
+    assert rep_cd.max_unexplained_param_diff is not None
     assert rep_cd.max_unexplained_param_diff <= 1e-7
 
     def _stall_fb(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import asdict
 
 import pytest
 import torch
@@ -163,6 +164,32 @@ def test_geometric_constructor_sim_equivariance_and_grads() -> None:
         pred_t, _ = model.forward((pts * lam) @ rot.T + shift)
         expected = (pred * lam) @ rot.T + shift.squeeze(1)
         assert float((pred_t - expected).abs().max().item()) < 1e-10
+
+
+def test_frame_contrast_rounding_and_checkpoint_compatibility() -> None:
+    cfg = AROLMConfig(vocab_size=4096, spatial_dim=64, num_channels=2, n_layers=1, n_heads=2, scalar_dim=8)
+    raw = asdict(cfg)
+    assert AROLMConfig.from_dict(raw, profile="checkpoint") == cfg
+    del raw["legacy_frame_sqrt"]
+    archived = AROLMConfig.from_dict(raw, profile="checkpoint", strict=True)
+    assert archived.legacy_frame_sqrt
+    with pytest.raises(TypeError, match="legacy_frame_sqrt"):
+        _ = AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": "false"})
+
+    weights = torch.randn((64, 4096), generator=torch.Generator().manual_seed(777))
+    centered = weights - weights.mean(-1, keepdim=True)
+    squared = centered.square().sum(-1, keepdim=True)
+    native = AROLanguageModel(archived)
+    assert torch.equal(native.frame_contrasts, centered / squared.sqrt())
+    state = native.state_dict()
+    assert "frame_contrasts" not in state
+    model = AROLanguageModel(cfg)
+    _ = model.load_state_dict(state, strict=True)
+    # Independent scalar reference, rounded to FP32 before division.
+    roots = torch.tensor([math.sqrt(x.item()) for x in squared], dtype=torch.float32)
+    assert torch.equal(model.frame_contrasts, centered / roots[:, None])
+    _ = native.load_state_dict(model.state_dict(), strict=True)
+    assert torch.equal(native.frame_contrasts, centered / squared.sqrt())
 
 
 def test_emergent_frame_and_cross_dist() -> None:

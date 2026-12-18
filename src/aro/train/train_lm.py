@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, final
 
 import torch
@@ -28,7 +30,6 @@ from aro.nn_utils import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     from torch import Tensor
 
@@ -160,6 +161,152 @@ def next_strided_packed_batch(
         windows[:, 1:],
         (step_idx + 1) * effective_batch * seq_len,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class StridedBlock:
+    """One immutable manifest entry. Paths are relative to the corpus root."""
+
+    block_id: int
+    filename: str
+    binary_sha256: str
+    tokenizer_sha256: str
+    byte_table_sha256: str
+    source_revision: str
+    document_provenance: str
+    deduplication: str
+    previous_manifest_sha256: str | None = None
+    token_count: int = 200_000_000
+    streams: int = 32
+    seq_len: int = 128
+    reader_version: str = "strided_v1"
+
+    def __post_init__(self) -> None:
+        if self.reader_version != "strided_v1" or min(self.streams, self.seq_len) <= 0:
+            raise ValueError("Unsupported reader or invalid batch shape")
+        if self.usable_updates <= 0 or self.block_id < 0:
+            raise ValueError("Invalid block ID or insufficient tokens")
+        if Path(self.filename).is_absolute() or ".." in Path(self.filename).parts:
+            raise ValueError("Expected a corpus-relative filename")
+        for digest in (self.binary_sha256, self.tokenizer_sha256, self.byte_table_sha256):
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ValueError("Invalid SHA-256")
+        if not all((self.filename, self.source_revision, self.document_provenance, self.deduplication)):
+            raise ValueError("Missing block provenance")
+
+    @property
+    def usable_updates(self) -> int:
+        return (self.token_count - 1) // (self.streams * self.seq_len)
+
+    @property
+    def manifest_sha256(self) -> str:
+        """Commit to all preceding entries through the previous digest."""
+        entry = dict(asdict(self), usable_updates=self.usable_updates)
+        return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def schedule_sha256(self, steps: int) -> str:
+        """Reproduce the original Phase 3 offset/cursor hash without reading token data."""
+        if not 0 <= steps <= self.usable_updates:
+            raise ValueError("Schedule would wrap outside block")
+        stride = self.usable_updates * self.seq_len
+        header = (
+            f"{self.reader_version}|N={self.token_count}|steps={steps}|eff={self.streams}"
+            f"|L={self.seq_len}|stride={stride}\n"
+        )
+        digest = hashlib.sha256(header.encode())
+        for i in range(steps):
+            cursor = (i + 1) * self.streams * self.seq_len
+            digest.update(f"{i}:{i * self.seq_len}:{cursor}\n".encode())
+        return digest.hexdigest()
+
+
+FINEWEB_BLOCK_ZERO = StridedBlock(
+    block_id=0,
+    filename="train.bin",
+    binary_sha256="c03deab88e02d5b47bfc716614c113e21e671ef74d57d2f2519cee3f7cda572f",
+    tokenizer_sha256="f6eba210391539d4589c2b0c46f8796f82131124d3830d2f9e64ab34ca8da199",
+    byte_table_sha256="493dedbb016cdf2fc7e1d1c537a799923d9b8bdbb80422867dbb4848cd0f6ca5",
+    source_revision="87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+    document_provenance="HuggingFaceFW/fineweb-edu sample/10BT/000_00000.parquet, truncated last document",
+    deduplication="Frozen Phase 3 training split, no additional filtering",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockManifest:
+    """Append-only chain with zero-based global and block-local update indices."""
+
+    blocks: tuple[StridedBlock, ...] = (FINEWEB_BLOCK_ZERO,)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.blocks, tuple) or not self.blocks:
+            raise ValueError("Expected a nonempty immutable block sequence")
+        first = self.blocks[0]
+        previous = None
+        seen: set[str] = set()
+        for i, block in enumerate(self.blocks):
+            if block.block_id != i or block.previous_manifest_sha256 != previous:
+                raise ValueError("Broken block manifest chain")
+            if block.binary_sha256 in seen:
+                raise ValueError("Duplicate training block")
+            if (
+                block.tokenizer_sha256 != first.tokenizer_sha256
+                or block.byte_table_sha256 != first.byte_table_sha256
+                or block.streams != first.streams or block.seq_len != first.seq_len
+            ):
+                raise ValueError("Block tokenizer, byte table or batch shape changed")
+            previous = block.manifest_sha256
+            seen.add(block.binary_sha256)
+
+    def append(self, block: StridedBlock) -> BlockManifest:
+        return BlockManifest((*self.blocks, block))
+
+    def locate(self, global_update: int) -> tuple[int, int]:
+        local = global_update
+        for block in self.blocks:
+            if 0 <= local < block.usable_updates:
+                return block.block_id, local
+            local -= block.usable_updates
+        raise IndexError(f"Update {global_update} outside corpus")
+
+
+class StridedBlockReader:
+    """Verify each binary once on first use and never derive stride across block boundaries."""
+
+    def __init__(self, root: Path, manifest: BlockManifest = BlockManifest()) -> None:
+        self.root = root
+        self.manifest = manifest
+        self._mapped: dict[int, Tensor] = {}
+
+    def batch(self, global_update: int) -> tuple[Tensor, Tensor]:
+        block_id, local = self.manifest.locate(global_update)
+        block = self.manifest.blocks[block_id]
+        if block_id not in self._mapped:
+            path = self.root / block.filename
+            if path.stat().st_size != 2 * block.token_count:
+                raise ValueError(f"Block {block_id} length mismatch")
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != block.binary_sha256:
+                    raise ValueError(f"Block {block_id} SHA-256 mismatch")
+            data = load_token_tensor(path)
+            if block_id and int(data[0]) != 0:
+                raise ValueError("Appended block must begin with EOD, never resume a truncated document")
+            self._mapped[block_id] = data
+        xb, yb, _ = next_strided_packed_batch(self._mapped[block_id], local, block.streams, block.seq_len)
+        return xb, yb
+
+    def checkpoint(self, global_update: int) -> dict[str, object]:
+        """Bind the next batch to its original manifest prefix, even after appends."""
+        block_id, local = self.manifest.locate(global_update)
+        block = self.manifest.blocks[block_id]
+        digest = hashlib.sha256()
+        for tensor in self.batch(global_update):
+            digest.update(tensor.numpy().tobytes())
+        return {
+            "global_update": global_update, "block_id": block_id, "local_update": local,
+            "reader_version": block.reader_version, "manifest_prefix_sha256": block.manifest_sha256,
+            "next_batch_sha256": digest.hexdigest(),
+        }
 
 
 def build_step_microbatches(
@@ -327,9 +474,9 @@ class CudaGraphStepRunner:
 
     Eliminates per-step CPU kernel-launch overhead with bitwise-zero numerical difference
     while keeping gradient clipping, LR updates, and AdamW outside the captured graph(s).
-    For `grad_accum_steps > 1`, captures separate first-microbatch (`zero_grad` + scaled backward)
-    and accumulation (scaled backward without `zero_grad`) graphs so accumulated gradients are
-    never overwritten.
+    Capture the first backward with absent gradients so its kernels write
+    directly into graph-owned buffers. Subsequent microbatches accumulate
+    in place. Keep the same gradient tensors attached between replays.
     """
 
     _static_xb: Tensor
@@ -360,13 +507,17 @@ class CudaGraphStepRunner:
         cur = torch.cuda.current_stream(device=dev)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            for _ in range(3):
-                opt.zero_grad(set_to_none=False)
+            for warmup in range(3):
+                # Exercise both accumulation modes before capture when needed.
+                if grad_accum_steps == 1 or warmup != 1:
+                    opt.zero_grad(set_to_none=True)
                 backward_loss(loss_fn(self._static_xb, self._static_yb) * scale)
         cur.wait_stream(side)
+        # This is a capture-time Python operation. No zero or add-to-zero
+        # kernels are needed on replay, and the optimizer sees stable addresses.
+        opt.zero_grad(set_to_none=True)
         self._first_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self._first_graph):
-            opt.zero_grad(set_to_none=False)
             self._static_first_loss = loss_fn(self._static_xb, self._static_yb) * scale
             backward_loss(self._static_first_loss)
         if grad_accum_steps > 1:
@@ -378,10 +529,15 @@ class CudaGraphStepRunner:
             self._accum_graph = None
             self._static_accum_loss = None
 
+    def _copy_inputs(self, xb: Tensor, yb: Tensor) -> None:
+        # Strided CPU windows have one extra token per row. Pack on the host
+        # so copy_ can DMA straight into each contiguous captured buffer.
+        _ = self._static_xb.copy_(xb if xb.is_cuda else xb.contiguous(), non_blocking=True)
+        _ = self._static_yb.copy_(yb if yb.is_cuda else yb.contiguous(), non_blocking=True)
+
     def forward_backward(self, xb: Tensor, yb: Tensor) -> Tensor:
         """Copy single batch into static GPU buffers, replay captured forward+backward, return loss."""
-        _ = self._static_xb.copy_(xb, non_blocking=True)
-        _ = self._static_yb.copy_(yb, non_blocking=True)
+        self._copy_inputs(xb, yb)
         self._first_graph.replay()
         return self._static_first_loss.detach()
 
@@ -395,8 +551,7 @@ class CudaGraphStepRunner:
         total_loss = self.forward_backward(xb0, yb0).clone()
         if self._accum_graph is not None and self._static_accum_loss is not None:
             for xb_i, yb_i in microbatches[1:]:
-                _ = self._static_xb.copy_(xb_i, non_blocking=True)
-                _ = self._static_yb.copy_(yb_i, non_blocking=True)
+                self._copy_inputs(xb_i, yb_i)
                 self._accum_graph.replay()
                 total_loss += self._static_accum_loss.detach()
         return total_loss
@@ -526,7 +681,11 @@ def _prepare_training_runner(
     graph_runner: CudaGraphStepRunner | None = None
     if cfg.use_cuda_graph and dev.type == "cuda":
         sample_ids = torch.zeros((cfg.batch_size, cfg.seq_len), dtype=torch.long, device=dev)
-        graph_runner = CudaGraphStepRunner(loss_fn, opt, (sample_ids, sample_ids))
+        if isinstance(model, AROLanguageModel):
+            with model.packed_qkv_for_capture():
+                graph_runner = CudaGraphStepRunner(loss_fn, opt, (sample_ids, sample_ids))
+        else:
+            graph_runner = CudaGraphStepRunner(loss_fn, opt, (sample_ids, sample_ids))
     runner = _StepRunner(
         model=model,
         loss_fn=loss_fn,

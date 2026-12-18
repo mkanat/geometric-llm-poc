@@ -920,7 +920,8 @@ def _assert_tracker_block_valid(block: dict[str, object], ref_step3_norm: float)
     _ = json.dumps(block, allow_nan=False)
 
 
-def test_device_grad_attribution_tracker_exactness_and_zero_perturbation() -> None:
+@pytest.mark.parametrize("shared", [False, True])
+def test_device_grad_attribution_tracker_exactness_and_zero_perturbation(shared: bool) -> None:
     seed_all(29)
     m_plain, m_track = _build_small_wf_pair()
 
@@ -949,9 +950,11 @@ def test_device_grad_attribution_tracker_exactness_and_zero_perturbation() -> No
         _ = torch.nn.utils.clip_grad_norm_(m_plain.parameters(), 0.5)
         step_optimizer(opt_plain)
         slot = tracker.record_pre_clip(
-            step=step, lr=1e-3, phase="stable", loss_tensor=torch.tensor(1.0), capture_layer_branch=(step >= 3)
+            step=step, lr=1e-3, phase="stable", loss_tensor=torch.tensor(1.0),
+            capture_layer_branch=(step >= 3), clip=shared,
         )
-        tracker.attach_clip_total_norm(slot, torch.nn.utils.clip_grad_norm_(m_track.parameters(), 0.5))
+        if not shared:
+            tracker.attach_clip_total_norm(slot, torch.nn.utils.clip_grad_norm_(m_track.parameters(), 0.5))
         step_optimizer(opt_track)
 
     for (name, p_plain), (_, p_track) in zip(m_plain.named_parameters(), m_track.named_parameters(), strict=True):
@@ -1004,3 +1007,25 @@ def test_per_point_rms_adamw_rotation_equivariance() -> None:
         step_optimizer(opt_b)
     err = float((torch.matmul(p_a.detach(), r_mat.T) - p_b.detach()).abs().max().item())
     assert err <= 1e-13, f"PerPointRMSAdamW O(N) equivariance error too large: {err}"
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_shared_clip_matches_unclipped_and_missing_gradients(missing: bool) -> None:
+    seed_all(11)
+    ref = [torch.nn.Parameter(torch.zeros(n)) for n in (11, 13, 17)]
+    params = [torch.nn.Parameter(torch.zeros_like(p)) for p in ref]
+    tracker = DeviceGradAttributionTracker([(str(i), p) for i, p in enumerate(params)])
+    for scale in (0.001, 10.0):
+        for i, (p, q) in enumerate(zip(ref, params, strict=True)):
+            if missing and i == 1:
+                continue
+            p.grad = torch.randn_like(p) * scale
+            q.grad = p.grad.clone()
+        expected = torch.nn.utils.clip_grad_norm_(ref, 1.0)
+        slot = tracker.record_pre_clip(step=1, lr=0.01, phase="stable", loss_tensor=torch.tensor(1.0), clip=True)
+        assert torch.equal(tracker._buf_clip_norm[slot], expected.double())
+        for p, q in zip(ref, params, strict=True):
+            if p.grad is None:
+                assert q.grad is None
+            else:
+                assert q.grad is not None and torch.equal(p.grad, q.grad)

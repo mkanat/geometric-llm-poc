@@ -2,7 +2,7 @@
 
 Provides explicit runtime-mode separation (`ARORuntimeMode = 'reference' | 'stage2b'`, defaulting
 to `'reference'` so archived Priority 3 arithmetic and unfused AdamW remain intact unless opted
-in) plus five strict-FP32 accelerations with zero transcendental ops in pure-forward kernels,
+in) plus strict-FP32 accelerations with zero transcendental ops in pure-forward kernels,
 exact tie-aware analytic backwards, and automatic pure-PyTorch fallbacks for CPU, FP64, and
 ATen dispatch auditing (`TorchDispatchMode`):
 
@@ -15,6 +15,7 @@ ATen dispatch auditing (`TorchDispatchMode`):
      (loss-only `tl.log`) without materializing `(B, L, V)` distance/gap/gradient intermediates.
   5. `exact_pairwise_dist_sq`: cancellation-free direct `sum_d (q_id - k_jd)^2` (forward &
      backward) eliminating `q^2 + k^2 - 2 q^T k` precision loss at exact witness matches.
+  6. `rational_swiglu_packed`: Horner gate with a recomputing analytic backward.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast, final, override
 import torch
 
 from aro._triton_ops import (
+    ADAMW_BLOCK_SIZE,
     LOSS_ONLY_TRITON_KERNEL_NAMES,
     PURE_FORWARD_TRITON_KERNEL_NAMES,
     audit_triton_kernel_sources,
@@ -39,6 +41,7 @@ from aro._triton_ops import (
     launch_alg_gap_weights_stats_fwd,
     launch_exact_pairwise_dist_sq_bwd,
     launch_exact_pairwise_dist_sq_fwd,
+    launch_rational_swiglu_packed,
     launch_strict_adamw,
     launch_vocab_alg_gap_nll_bwd,
     launch_vocab_alg_gap_nll_fwd,
@@ -71,6 +74,7 @@ type ARORuntimeMode = Literal["reference", "stage2b"]
 type GapMaskMode = Literal["none", "causal", "strict_past"]
 
 STAGE2B_PURE_FORWARD_CUSTOM_OPS: tuple[str, ...] = (
+    "aro::rational_swiglu_packed_fwd",
     "aro::alg_gap_weights_stats_fwd",
     "aro::exact_pairwise_dist_sq_fwd",
     "aro::affine_overwrite_weights_fwd",
@@ -81,6 +85,8 @@ _RUNTIME_MODE: contextvars.ContextVar[ARORuntimeMode] = contextvars.ContextVar(
     "aro_runtime_mode", default="reference"
 )
 _TRITON_LAUNCH_COUNTS: dict[str, int] = {
+    "rational_swiglu_fwd": 0,
+    "rational_swiglu_bwd": 0,
     "alg_gap_fwd": 0,
     "alg_gap_bwd": 0,
     "vocab_nll_fwd": 0,
@@ -103,7 +109,6 @@ _MASK_MODE_TO_INT: dict[GapMaskMode, int] = {
 }
 _MAX_TRITON_GAP_SEQ_LEN = 2048
 _FALLBACK_DIST_CHUNK_ELEMS = 8_000_000
-_ADAMW_BLOCK_SIZE = 2048
 
 _TORCH_C_MOD = importlib.import_module("torch._C")
 _INCREMENT_VERSION_FN = cast(
@@ -135,6 +140,10 @@ class _GapBwdCtx(_AutogradCtx, Protocol):
     log2_power: int
     mask_mode: int
     compute_stats: bool
+
+
+class _DistanceBwdCtx(_AutogradCtx, Protocol):
+    causal: bool
 
 
 class _VocabBwdCtx(_AutogradCtx, Protocol):
@@ -666,12 +675,14 @@ def exact_pairwise_dist_sq_bwd_direct_ref(
     return g_q, g_k
 
 
-def _impl_exact_pairwise_dist_sq_fwd(q_3d: torch.Tensor, k_3d: torch.Tensor) -> torch.Tensor:  # pragma: no cover
+def _impl_exact_pairwise_dist_sq_fwd(
+    q_3d: torch.Tensor, k_3d: torch.Tensor, causal: bool
+) -> torch.Tensor:  # pragma: no cover
     _record_triton_launch("exact_dist_fwd")
-    return launch_exact_pairwise_dist_sq_fwd(q_3d.contiguous(), k_3d.contiguous())
+    return launch_exact_pairwise_dist_sq_fwd(q_3d.contiguous(), k_3d.contiguous(), causal=causal)
 
 
-def _fake_exact_pairwise_dist_sq_fwd(q_3d: Tensor, k_3d: Tensor) -> Tensor:  # pragma: no cover
+def _fake_exact_pairwise_dist_sq_fwd(q_3d: Tensor, k_3d: Tensor, causal: bool) -> Tensor:  # pragma: no cover
     return q_3d.new_empty((q_3d.shape[0], q_3d.shape[1], k_3d.shape[1]))
 
 
@@ -679,10 +690,11 @@ def _impl_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     q_3d: torch.Tensor,
     k_3d: torch.Tensor,
     grad_out: torch.Tensor,
+    causal: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _record_triton_launch("exact_dist_bwd")
     return launch_exact_pairwise_dist_sq_bwd(
-        q_3d.contiguous(), k_3d.contiguous(), grad_out.contiguous()
+        q_3d.contiguous(), k_3d.contiguous(), grad_out.resolve_neg(), causal=causal
     )
 
 
@@ -690,13 +702,14 @@ def _fake_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     q_3d: Tensor,
     k_3d: Tensor,
     grad_out: Tensor,
+    causal: bool,
 ) -> tuple[Tensor, Tensor]:
     _ = grad_out
-    return torch.empty_like(q_3d), torch.empty_like(k_3d)
+    return q_3d.new_empty(q_3d.shape), k_3d.new_empty(k_3d.shape)
 
 
 _OP_EXACT_DIST_BWD = cast(
-    "Callable[[Tensor, Tensor, Tensor], tuple[Tensor, Tensor]]",
+    "Callable[[Tensor, Tensor, Tensor, bool], tuple[Tensor, Tensor]]",
     _register_custom_op(
         "aro::exact_pairwise_dist_sq_bwd",
         _impl_exact_pairwise_dist_sq_bwd,
@@ -706,19 +719,23 @@ _OP_EXACT_DIST_BWD = cast(
 
 
 def _setup_exact_pairwise_dist_sq(  # pragma: no cover
-    ctx: object, inputs: tuple[Tensor, Tensor], output: Tensor
+    ctx: object, inputs: tuple[Tensor, Tensor, bool], output: Tensor
 ) -> None:
     _ = output
-    cast("_AutogradCtx", ctx).save_for_backward(inputs[0], inputs[1])
+    state = cast("_DistanceBwdCtx", ctx)
+    state.save_for_backward(inputs[0], inputs[1])
+    state.causal = inputs[2]
 
 
-def _bwd_exact_pairwise_dist_sq(ctx: object, grad_out: Tensor) -> tuple[Tensor, Tensor]:  # pragma: no cover
-    q_3d, k_3d = cast("_AutogradCtx", ctx).saved_tensors
-    return _OP_EXACT_DIST_BWD(q_3d, k_3d, grad_out)
+def _bwd_exact_pairwise_dist_sq(ctx: object, grad_out: Tensor) -> tuple[Tensor, Tensor, None]:  # pragma: no cover
+    state = cast("_DistanceBwdCtx", ctx)
+    q_3d, k_3d = state.saved_tensors
+    gq, gk = _OP_EXACT_DIST_BWD(q_3d, k_3d, grad_out, state.causal)
+    return gq, gk, None
 
 
 _OP_EXACT_DIST_FWD = cast(
-    "Callable[[Tensor, Tensor], Tensor]",
+    "Callable[[Tensor, Tensor, bool], Tensor]",
     _register_custom_op(
         "aro::exact_pairwise_dist_sq_fwd",
         _impl_exact_pairwise_dist_sq_fwd,
@@ -843,16 +860,157 @@ _OP_AFFINE_OW_FWD = cast(
 # ---------------------------------------------------------------------------
 
 
+class _PackedProjection(torch.autograd.Function):
+    """Zero-copy cat for disjoint parameter slices bound during graph preparation."""
+
+    @staticmethod
+    def forward(ctx: _AutogradCtx, packed: Tensor, *weights: Tensor) -> Tensor:
+        ctx.save_for_backward(*weights)
+        return packed
+
+    @staticmethod
+    def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[None, *tuple[Tensor, ...]]:
+        sizes = [w.shape[0] for w in ctx.saved_tensors]
+        return None, *grad_outputs[0].split(sizes)
+
+
+def packed_projection(packed: Tensor, weights: tuple[Tensor, ...]) -> Tensor:
+    """Attach independent gradient edges to the capture-time packed weight."""
+    return cast("Tensor", _PackedProjection.apply(packed, *weights))
+
+
+def _bf16_mm(left: Tensor, right: Tensor) -> Tensor:
+    if left.is_cuda:
+        if torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction:
+            raise RuntimeError("Disable BF16 reduced-precision reductions before mixed projection training")
+        return torch.mm(left, right, out_dtype=torch.float32)
+    # CPU lacks aten::mm.dtype. Preserve BF16 operand rounding and FP32 accumulation.
+    return torch.mm(left.float(), right.float())
+
+
+class _BF16Linear(torch.autograd.Function):
+    """Round only GEMM operands. A cast's ordinary backward would round dW to BF16."""
+
+    @staticmethod
+    def forward(ctx: _AutogradCtx, x: Tensor, weight: Tensor) -> Tensor:
+        x16, w16 = x.bfloat16(), weight.bfloat16()
+        ctx.save_for_backward(x16, w16)
+        return _bf16_mm(x16, w16.T)
+
+    @staticmethod
+    def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
+        x16, w16 = ctx.saved_tensors
+        g16 = grad_outputs[0].bfloat16()
+        return _bf16_mm(g16, w16), _bf16_mm(g16.T, x16)
+
+
+def scalar_projection(x: Tensor, weight: Tensor, *, bf16: bool) -> Tensor:
+    """Bias-free scalar projection with optional BF16 operands and FP32 results."""
+    if not bf16:
+        return torch.nn.functional.linear(x, weight)
+    if x.dtype != torch.float32 or weight.dtype != torch.float32:
+        raise ValueError("Selective BF16 requires FP32 inputs and master weights")
+    out = cast("Tensor", _BF16Linear.apply(x.reshape(-1, x.shape[-1]), weight))
+    return out.view(*x.shape[:-1], weight.shape[0])
+
+
 def alg_swiglu_packed(ab: Tensor) -> Tensor:
     """Compute `(a * alg_sigmoid(a)) * b` on packed `(..., 2 * H)` tensor (Inductor-fusible)."""
     a, b = ab.chunk(2, dim=-1)
     return (a * alg_sigmoid(a)) * b
 
 
+def _impl_rational_swiglu_fwd(ab: torch.Tensor, bf16_output: bool) -> torch.Tensor:
+    _record_triton_launch("rational_swiglu_fwd")
+    return launch_rational_swiglu_packed(ab, bf16_output=bf16_output)
+
+
+def _impl_rational_swiglu_bwd(ab: torch.Tensor, grad: torch.Tensor, bf16_output: bool) -> torch.Tensor:
+    _record_triton_launch("rational_swiglu_bwd")
+    return launch_rational_swiglu_packed(ab, grad, bf16_output=bf16_output)
+
+
+def _fake_rational_swiglu_fwd(ab: Tensor, bf16_output: bool) -> Tensor:
+    return ab.new_empty((*ab.shape[:-1], ab.shape[-1] // 2), dtype=torch.bfloat16 if bf16_output else ab.dtype)
+
+
+def _fake_rational_swiglu_bwd(ab: Tensor, grad: Tensor, bf16_output: bool) -> Tensor:
+    return torch.empty_like(ab, dtype=torch.bfloat16 if bf16_output else ab.dtype)
+
+
+_OP_RATIONAL_BWD = cast(
+    "Callable[[Tensor, Tensor, bool], Tensor]",
+    _register_custom_op(
+        "aro::rational_swiglu_packed_bwd",
+        _impl_rational_swiglu_bwd,
+        _fake_rational_swiglu_bwd,
+    ),
+)
+
+
+def _setup_rational_swiglu(ctx: object, inputs: tuple[Tensor, bool], output: Tensor) -> None:
+    cast("_AutogradCtx", ctx).save_for_backward(inputs[0])
+
+
+def _bwd_rational_swiglu(ctx: object, grad: Tensor) -> tuple[Tensor, None]:
+    (ab,) = cast("_AutogradCtx", ctx).saved_tensors
+    return _OP_RATIONAL_BWD(ab, grad.float(), False), None
+
+
+_OP_RATIONAL_FWD = cast(
+    "Callable[[Tensor, bool], Tensor]",
+    _register_custom_op(
+        "aro::rational_swiglu_packed_fwd",
+        _impl_rational_swiglu_fwd,
+        _fake_rational_swiglu_fwd,
+        bwd_impl=_bwd_rational_swiglu,
+        setup_ctx=_setup_rational_swiglu,
+    ),
+)
+
+
 def rational_swiglu_packed(ab: Tensor) -> Tensor:
-    """Compute `(a * rational_sigmoid(a)) * b` on packed `(..., 2 * H)` tensor (Inductor-fusible)."""
+    """Compute `(a * rational_sigmoid(a)) * b`, saving only packed inputs on Stage 2b CUDA."""
+    if (
+        _can_use_triton_fp32_cuda(ab)
+        and ab.ndim > 0
+        and ab.numel() > 0
+        and ab.shape[-1] % 2 == 0
+        and ab.is_contiguous()
+    ):
+        return _OP_RATIONAL_FWD(ab, False)
     a, b = ab.chunk(2, dim=-1)
     return (a * rational_sigmoid(a)) * b
+
+
+class _BF16RationalFFN(torch.autograd.Function):
+    """Fuse GEMM operand casts into the gate stores without rounding the incoming gate gradient."""
+
+    @staticmethod
+    def forward(ctx: _AutogradCtx, x: Tensor, w12: Tensor, w3: Tensor) -> Tensor:
+        x16, w12_16, w3_16 = x.bfloat16(), w12.bfloat16(), w3.bfloat16()
+        ab = _bf16_mm(x16, w12_16.T)
+        hidden = _OP_RATIONAL_FWD(ab, True)
+        ctx.save_for_backward(x16, w12_16, w3_16, ab, hidden)
+        return _bf16_mm(hidden, w3_16.T)
+
+    @staticmethod
+    def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        x16, w12_16, w3_16, ab, hidden = ctx.saved_tensors
+        dy = grad_outputs[0].bfloat16()
+        dh = _bf16_mm(dy, w3_16)
+        dab = _OP_RATIONAL_BWD(ab, dh, True)
+        return _bf16_mm(dab, w12_16), _bf16_mm(dab.T, x16), _bf16_mm(dy.T, hidden)
+
+
+def try_bf16_rational_ffn(x: Tensor, w12: Tensor, w3: Tensor) -> Tensor | None:
+    """Use fused stores only on the opt-in Stage 2b mixed projection path."""
+    if not _can_use_triton_fp32_cuda(x) or x.numel() == 0 or w12.shape[0] == 0 or w12.shape[0] % 2:
+        return None
+    if w12.dtype != torch.float32 or w3.dtype != torch.float32:
+        raise ValueError("Selective BF16 requires FP32 inputs and master weights")
+    out = cast("Tensor", _BF16RationalFFN.apply(x.reshape(-1, x.shape[-1]), w12, w3))
+    return out.view(*x.shape[:-1], w3.shape[0])
 
 
 def fused_affine_overwrite_weights(
@@ -1054,12 +1212,13 @@ def _can_launch_exact_dist_triton(q_w: Tensor, k_w: Tensor) -> bool:
     )
 
 
-def exact_pairwise_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
+def exact_pairwise_dist_sq(query: Tensor, keys: Tensor, *, causal: bool = False) -> Tensor:
     """Compute cancellation-free `||keys_j - query_i||_F^2 = sum_d (q_id - k_jd)^2`.
 
     Accepts `(..., L_q, C, N)` and `(..., L_k, C, N)` with matching feature dimension `C * N`
     and compatible leading batch dimensions, preserving exact `Sim(N)` invariance without
     `q^2 + k^2 - 2 q^T k` catastrophic cancellation when `q_i ~= k_j`.
+    With `causal=True`, entries above the diagonal are constant zeros.
     """
     if query.ndim < _MIN_PAIRWISE_NDIM or keys.ndim < _MIN_PAIRWISE_NDIM:
         msg = (
@@ -1082,19 +1241,21 @@ def exact_pairwise_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
     l_q, d_dim = int(q_w.shape[-2]), int(q_w.shape[-1])
     l_k = int(k_w.shape[-2])
     if _can_launch_exact_dist_triton(q_w, k_w):  # pragma: no cover
-        out_3d = _OP_EXACT_DIST_FWD(q_w.reshape(-1, l_q, d_dim), k_w.reshape(-1, l_k, d_dim))
+        out_3d = _OP_EXACT_DIST_FWD(q_w.reshape(-1, l_q, d_dim), k_w.reshape(-1, l_k, d_dim), causal)
         return out_3d.reshape(*out_lead, l_q, l_k)
 
     batch_flat = math.prod(out_lead) if out_lead else 1
     if batch_flat * l_q * l_k * d_dim <= _FALLBACK_DIST_CHUNK_ELEMS:
         diff = q_w.unsqueeze(-2) - k_w.unsqueeze(-3)
-        return (diff * diff).sum(dim=-1)
+        out = (diff * diff).sum(dim=-1)
+        return out.tril() if causal else out
     chunk_q = max(1, _FALLBACK_DIST_CHUNK_ELEMS // max(1, batch_flat * l_k * d_dim))
     parts = [
         ((q_w[..., s : s + chunk_q, None, :] - k_w[..., None, :, :]) ** 2).sum(dim=-1)
         for s in range(0, l_q, chunk_q)
     ]
-    return torch.cat(parts, dim=-2)
+    out = torch.cat(parts, dim=-2)
+    return out.tril() if causal else out
 
 
 def stage2b_pairwise_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
@@ -1178,10 +1339,9 @@ def _build_adamw_launch_table(  # pragma: no cover
     chunk_tidx: list[int] = []
     chunk_offs: list[int] = []
     for idx, numel in enumerate(numels):
-        n_chunks = (numel + _ADAMW_BLOCK_SIZE - 1) // _ADAMW_BLOCK_SIZE
-        for c_i in range(n_chunks):
-            chunk_tidx.append(idx)
-            chunk_offs.append(c_i * _ADAMW_BLOCK_SIZE)
+        offsets = range(0, numel, ADAMW_BLOCK_SIZE)
+        chunk_tidx.extend([idx] * len(offsets))
+        chunk_offs.extend(offsets)
     tables = (
         torch.tensor(p_ptrs, device=device, dtype=torch.int64),
         torch.tensor(g_ptrs, device=device, dtype=torch.int64),
@@ -1352,7 +1512,6 @@ class StrictFusedAdamW(torch.optim.AdamW):
                 ),
                 use_wd=wd > 0.0,
                 b1_small=(1.0 - beta1) < 0.5,
-                block_size=_ADAMW_BLOCK_SIZE,
             )
             _INCREMENT_VERSION_FN([t for p, _, m, v in active for t in (p, m, v)])
 

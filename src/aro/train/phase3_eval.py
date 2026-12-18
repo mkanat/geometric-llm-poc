@@ -175,25 +175,57 @@ def _finalize_panel_result(
     )
 
 
-def _accumulate_row_metrics(
-    row_nll: Tensor,
-    row_y: Tensor,
-    row_p: Tensor,
+def reduce_dev_windows(
+    nll: Tensor,
+    targets: Tensor,
+    predictions: Tensor,
+    valid_lengths: Sequence[int],
     top_mask: Tensor | None,
-    acc: _PanelAccum,
-) -> float:
-    acc.top1_correct += int((row_p == row_y).sum().item())
-    if top_mask is not None:
-        is_f = top_mask[row_y]
-        f_n = int(is_f.sum().item())
-        r_n = int(row_y.numel()) - f_n
-        if f_n > 0:
-            acc.freq_sum += float(row_nll[is_f].sum().item())
-            acc.freq_cnt += f_n
-        if r_n > 0:
-            acc.rare_sum += float(row_nll[~is_f].sum().item())
-            acc.rare_cnt += r_n
-    return float(row_nll.sum().item())
+) -> Tensor:
+    """Return FP64 rows of NLL, correct, frequent NLL/count and rare NLL/count.
+
+    Keep rows separate until host accumulation to preserve document and window
+    ordering. Mask before summation so padding contributes no targets or NaNs.
+    """
+    lengths = torch.tensor(valid_lengths, device=nll.device)
+    valid = torch.arange(nll.shape[1], device=nll.device) < lengths[:, None]
+    correct = ((targets == predictions) & valid).sum(dim=1)
+    values = nll.to(torch.float64)
+    if top_mask is None:
+        frequent = rare = torch.zeros_like(valid)
+    else:
+        common = top_mask[targets]
+        frequent, rare = valid & common, valid & ~common
+
+    # A sum of L widened FP32 numbers needs 24 significand bits, their
+    # exponent spread and up to ceil(log2 L) carry bits. Reordering the
+    # reduction is exact only when those fit in FP64. Check once per batch.
+    magnitudes = values.abs().masked_fill(~valid, 0.0)
+    smallest = magnitudes.masked_fill(magnitudes == 0, math.inf).amin(dim=1)
+    spread = 53 - 24 - (values.shape[1] - 1).bit_length()
+    exact = nll.dtype != torch.float64 and bool((magnitudes.amax(dim=1) <= smallest * 2**spread).all())
+    freq_counts, rare_counts = frequent.sum(1), rare.sum(1)
+
+    def totals(mask: Tensor, counts: Tensor) -> Tensor:
+        if top_mask is None:
+            return values.new_zeros(values.shape[0])
+        if exact:
+            return values.masked_fill(~mask, 0.0).sum(dim=1)
+        # Compact each row in token order. A per-row CUDA boolean index
+        # would synchronize the device once for every dynamic output size.
+        indices = (~mask).long().argsort(dim=1, stable=True)
+        packed = values.gather(1, indices)
+        sizes = cast("list[int]", counts.cpu().tolist())
+        return torch.stack([v[:n].sum() for v, n in zip(packed, sizes, strict=True)])
+
+    nll_sum = (
+        values.masked_fill(~valid, 0.0).sum(dim=1)
+        if exact else torch.stack([v[:n].sum() for v, n in zip(values, valid_lengths, strict=True)])
+    )
+    return torch.stack(
+        (nll_sum, correct, totals(frequent, freq_counts), freq_counts, totals(rare, rare_counts), rare_counts),
+        dim=1,
+    )
 
 
 @torch.no_grad()
@@ -225,13 +257,19 @@ def evaluate_exact_doc_panel(
         xb = torch.tensor(flat_x[b0:b1], dtype=torch.long, device=device)
         yb = torch.tensor(flat_y[b0:b1], dtype=torch.long, device=device)
         lps = _model_log_probs(model, xb)
-        nll_tok = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).to(torch.float64)
-        preds = lps.argmax(dim=-1)
-        for local_i in range(b1 - b0):
-            doc_idx, valid = flat_meta[b0 + local_i]
-            acc.doc_sums[doc_idx] += _accumulate_row_metrics(
-                nll_tok[local_i, :valid], yb[local_i, :valid], preds[local_i, :valid], top_mask, acc
-            )
+        nll_tok = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1)
+        meta = flat_meta[b0:b1]
+        metrics = reduce_dev_windows(
+            nll_tok, yb, lps.argmax(dim=-1), [valid for _, valid in meta], top_mask
+        )
+        rows = cast("list[list[float]]", metrics.cpu().tolist())
+        for (doc_idx, _), row in zip(meta, rows, strict=True):
+            acc.doc_sums[doc_idx] += row[0]
+            acc.top1_correct += int(row[1])
+            acc.freq_sum += row[2]
+            acc.freq_cnt += int(row[3])
+            acc.rare_sum += row[4]
+            acc.rare_cnt += int(row[5])
     return _finalize_panel_result(selected, acc)
 
 

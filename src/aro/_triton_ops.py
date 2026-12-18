@@ -11,12 +11,17 @@ environments (including local unit tests and typechecking) have zero Triton depe
 from __future__ import annotations
 
 import ast
+import ctypes
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import torch
 
+ADAMW_BLOCK_SIZE = 512
+
 PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
+    "_rational_horner",
+    "_rational_swiglu_packed_fwd_kernel",
     "_alg_gap_weights_stats_fwd_kernel",
     "_exact_pairwise_dist_sq_fwd_kernel",
     "_affine_overwrite_weights_fwd_kernel",
@@ -46,6 +51,8 @@ if TYPE_CHECKING:
             raise NotImplementedError
 
     TRITON_AVAILABLE: bool = False
+    _rational_swiglu_packed_fwd_kernel: _TritonLauncher
+    _rational_swiglu_packed_bwd_kernel: _TritonLauncher
     _strict_adamw_kernel: _TritonLauncher
     _alg_gap_weights_stats_fwd_kernel: _TritonLauncher
     _alg_gap_weights_stats_bwd_kernel: _TritonLauncher
@@ -67,6 +74,64 @@ else:
     if TRITON_AVAILABLE:  # pragma: no cover
         _POS_INF = tl.constexpr(float("inf"))
         _AFFINE_MAX_M = tl.constexpr(1.0 - 1e-5)
+
+        @triton.jit
+        def _rational_horner(a):  # noqa: ANN202
+            # Same branch at signed zero and same rounding points as rational_sigmoid.
+            t = tl.where(a < 0.0, -a, a)
+            c3 = (1.0 / 6.0) + t * (1.0 / 24.0)
+            c2 = 0.5 + t * c3
+            c1 = 1.0 + t * c2
+            inv = tl.div_rn(1.0, 2.0 + t * c1)
+            gate = tl.where(a < 0.0, inv, 1.0 - inv)
+            return gate, inv, t, c1, c2, c3
+
+        @triton.jit
+        def _rational_swiglu_packed_fwd_kernel(  # noqa: ANN202
+            ab_ptr, out_ptr, width: tl.constexpr, block: tl.constexpr
+        ):
+            pid = tl.program_id(0)
+            tiles: tl.constexpr = tl.cdiv(width, block)
+            row = (pid // tiles).to(tl.int64)
+            col = (pid % tiles) * block + tl.arange(0, block)
+            off = row * (2 * width) + col
+            a = tl.load(ab_ptr + off, mask=col < width, other=0.0)
+            b = tl.load(ab_ptr + off + width, mask=col < width, other=0.0)
+            gate, _, _, _, _, _ = _rational_horner(a)
+            tl.store(out_ptr + row * width + col, (a * gate) * b, mask=col < width)
+
+        @triton.jit
+        def _rational_swiglu_packed_bwd_kernel(  # noqa: ANN202, PLR0914
+            ab_ptr, grad_ptr, out_ptr, width: tl.constexpr, block: tl.constexpr
+        ):
+            pid = tl.program_id(0)
+            tiles: tl.constexpr = tl.cdiv(width, block)
+            row = (pid // tiles).to(tl.int64)
+            col = (pid % tiles) * block + tl.arange(0, block)
+            off = row * (2 * width) + col
+            a = tl.load(ab_ptr + off, mask=col < width, other=0.0)
+            b = tl.load(ab_ptr + off + width, mask=col < width, other=0.0)
+            dy = tl.load(grad_ptr + row * width + col, mask=col < width, other=0.0)
+            gate, inv, t, c1, c2, c3 = _rational_horner(a)
+            tl.store(out_ptr + off + width, dy * (a * gate), mask=col < width)
+            # Reverse the Horner chain in autograd order. Both signs give
+            # g'(a) = P'(t) / P(t)^2, including g'(0) = 1/4.
+            u = dy * b
+            inv2 = inv * inv
+            # Delay one factor in the extreme tail where squaring the
+            # reciprocal would lose significant bits or underflow to zero.
+            tail = inv2 < 1.1754943508222875e-38
+            v = tl.where(tail, u * (a * inv), (u * a) * inv2)
+            delta = v * c1
+            v = v * t
+            delta += v * c2
+            v = v * t
+            delta += v * c3
+            delta += (v * t) * (1.0 / 24.0)
+            delta = tl.where(tail, delta * inv, delta)
+            # If P overflowed, the rounded reciprocal is zero. Avoid 0 * inf.
+            da = u * gate + tl.where(inv == 0.0, 0.0, delta)
+            tl.store(out_ptr + off, da, mask=col < width)
 
         @triton.jit
         def _strict_adamw_kernel(  # noqa: ANN202, PLR0913, PLR0917
@@ -99,10 +164,20 @@ else:
             v_base = tl.load(v_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
             offs = t_off + tl.arange(0, block_size)
             mask = offs < t_numel
-            p = tl.load(p_base + offs, mask=mask, other=0.0)
-            g = tl.load(g_base + offs, mask=mask, other=0.0)
-            m = tl.load(m_base + offs, mask=mask, other=0.0)
-            v = tl.load(v_base + offs, mask=mask, other=0.0)
+            # Pointer-table loads hide alignment from Triton. A contiguous parameter
+            # can still be an unaligned slice, so check all four addresses per CTA.
+            addresses = p_base.to(tl.int64) | g_base.to(tl.int64) | m_base.to(tl.int64) | v_base.to(tl.int64)
+            full = ((addresses & 15) == 0) & (t_off + block_size <= t_numel)
+            if full:
+                p = tl.load(tl.multiple_of(p_base + offs, 16))
+                g = tl.load(tl.multiple_of(g_base + offs, 16))
+                m = tl.load(tl.multiple_of(m_base + offs, 16))
+                v = tl.load(tl.multiple_of(v_base + offs, 16))
+            else:
+                p = tl.load(p_base + offs, mask=mask, other=0.0)
+                g = tl.load(g_base + offs, mask=mask, other=0.0)
+                m = tl.load(m_base + offs, mask=mask, other=0.0)
+                v = tl.load(v_base + offs, mask=mask, other=0.0)
             if use_wd:
                 p *= wd_scale
             # Match PyTorch CUDA unfused `_multi_tensor_adam` (`lerp_`, `addcmul_`, `addcdiv_`),
@@ -114,9 +189,14 @@ else:
             v = tl.fma(one_minus_b2, g * g, v * b2_val)
             denom = tl.div_rn(tl.sqrt_rn(v), sqrt_bc2) + eps_val
             p = tl.fma(step_size, tl.div_rn(m, denom), p)
-            tl.store(p_base + offs, p, mask=mask)
-            tl.store(m_base + offs, m, mask=mask)
-            tl.store(v_base + offs, v, mask=mask)
+            if full:
+                tl.store(tl.multiple_of(p_base + offs, 16), p)
+                tl.store(tl.multiple_of(m_base + offs, 16), m)
+                tl.store(tl.multiple_of(v_base + offs, 16), v)
+            else:
+                tl.store(p_base + offs, p, mask=mask)
+                tl.store(m_base + offs, m, mask=mask)
+                tl.store(v_base + offs, v, mask=mask)
 
         @triton.jit
         def _alg_gap_weights_stats_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
@@ -436,7 +516,8 @@ else:
             out_ptr,
             l_q,
             l_k,
-            d_dim,
+            d_dim: tl.constexpr,
+            causal: tl.constexpr,
             bm: tl.constexpr,
             bn: tl.constexpr,
         ):
@@ -451,11 +532,40 @@ else:
             q_base = q_ptr + b_idx * l_q * d_dim
             k_base = k_ptr + b_idx * l_k * d_dim
             acc = tl.zeros((bm, bn), dtype=tl.float32)
-            for d in range(d_dim):
-                qv = tl.load(q_base + m_idx * d_dim + d, mask=m_mask, other=0.0)
-                kv = tl.load(k_base + n_idx * d_dim + d, mask=n_mask, other=0.0)
-                diff = qv[:, None] - kv[None, :]
-                acc += diff * diff
+            # A causal tile entirely above the diagonal still writes defined zeros.
+            stop = d_dim
+            if causal:
+                stop = tl.where(n_blk * bn >= (m_blk + 1) * bm, 0, d_dim)
+            if d_dim % 4 == 0:
+                # Coalesce consecutive features, then undo split's even/odd
+                # interleave. Reduce in original order without reassociation.
+                for d in range(0, stop, 4):
+                    cols = d + tl.arange(0, 4)
+                    qv = tl.load(
+                        q_base + m_idx[:, None] * d_dim + cols[None, :], mask=m_mask[:, None], other=0.0
+                    )
+                    kv = tl.load(
+                        k_base + n_idx[:, None] * d_dim + cols[None, :], mask=n_mask[:, None], other=0.0
+                    )
+                    q02, q13 = tl.split(tl.reshape(qv, (bm, 2, 2)))
+                    k02, k13 = tl.split(tl.reshape(kv, (bn, 2, 2)))
+                    q0, q2 = tl.split(q02)
+                    q1, q3 = tl.split(q13)
+                    k0, k2 = tl.split(k02)
+                    k1, k3 = tl.split(k13)
+                    qs = (q0, q1, q2, q3)
+                    ks = (k0, k1, k2, k3)
+                    for i in tl.static_range(4):
+                        diff = qs[i][:, None] - ks[i][None, :]
+                        acc += diff * diff
+            else:
+                for d in range(stop):
+                    qv = tl.load(q_base + m_idx * d_dim + d, mask=m_mask, other=0.0)
+                    kv = tl.load(k_base + n_idx * d_dim + d, mask=n_mask, other=0.0)
+                    diff = qv[:, None] - kv[None, :]
+                    acc += diff * diff
+            if causal:
+                acc = tl.where(m_idx[:, None] >= n_idx[None, :], acc, 0.0)
             out_base = out_ptr + b_idx * l_q * l_k
             tl.store(
                 out_base + m_idx[:, None] * l_k + n_idx[None, :],
@@ -471,7 +581,12 @@ else:
             out_ptr,
             l_tgt,
             l_src,
-            d_dim,
+            w_batch_stride,
+            w_src_stride,
+            w_tgt_stride,
+            d_dim: tl.constexpr,
+            causal: tl.constexpr,
+            query_grad: tl.constexpr,
             bm: tl.constexpr,
             bd: tl.constexpr,
         ):
@@ -491,7 +606,7 @@ else:
             d_idx_64 = d_idx.to(tl.int64)
             tgt_base = tgt_ptr + b_idx * l_tgt_64 * d_dim_64
             src_base = src_ptr + b_idx * l_src_64 * d_dim_64
-            w_base = w_ptr + b_idx * l_src_64 * l_tgt_64
+            w_base = w_ptr + b_idx * w_batch_stride + tgt_idx_64 * w_tgt_stride
             out_base = out_ptr + b_idx * l_tgt_64 * d_dim_64
             tgt_tile = tl.load(
                 tgt_base + tgt_idx_64[:, None] * d_dim_64 + d_idx_64[None, :],
@@ -500,9 +615,24 @@ else:
             )
             acc = tl.zeros((bm, bd), dtype=tl.float32)
             comp = tl.zeros((bm, bd), dtype=tl.float32)
-            for s in range(l_src):
+            # For dQ only keys up to the last query can contribute. For dK
+            # start at the first key. Keep increasing source order in both cases.
+            start = 0
+            stop = l_src
+            if causal:
+                if query_grad:
+                    stop = tl.minimum(stop, (m_blk + 1) * bm)
+                else:
+                    start = m_blk * bm
+            for s in range(start, stop):
                 s_64 = zero64 + s
-                w_vec = tl.load(w_base + s_64 * l_tgt_64 + tgt_idx_64, mask=tgt_mask, other=0.0)
+                valid = tgt_mask
+                if causal:
+                    if query_grad:
+                        valid = valid & (tgt_idx >= s)
+                    else:
+                        valid = valid & (tgt_idx <= s)
+                w_vec = tl.load(w_base + s_64 * w_src_stride, mask=valid, other=0.0)
                 src_vec = tl.load(src_base + s_64 * d_dim_64 + d_idx_64, mask=d_mask, other=0.0)
                 # Pure IEEE-754 FP32 TwoDiff + TwoProd (tl.fma) + Neumaier compensated sum:
                 # eliminates catastrophic cancellation & long-sum drift without FP64 or atomics.
@@ -612,7 +742,7 @@ else:
 
 def _f32_scalar(val: float) -> float:  # pragma: no cover
     """Round a Python float to exact IEEE-754 float32 value matching ATen scalar casts."""
-    return float(torch.tensor(val, dtype=torch.float32).item())
+    return ctypes.c_float(val).value
 
 
 def launch_strict_adamw(  # noqa: PLR0913 # pragma: no cover
@@ -622,7 +752,7 @@ def launch_strict_adamw(  # noqa: PLR0913 # pragma: no cover
     *,
     use_wd: bool,
     b1_small: bool,
-    block_size: int = 2048,
+    block_size: int = ADAMW_BLOCK_SIZE,
 ) -> None:
     """Launch strict IEEE-754 multi-tensor Triton AdamW matching PyTorch unfused `_multi_tensor_adam`."""
     f32_s = tuple(_f32_scalar(v) for v in scalars)
@@ -633,6 +763,7 @@ def launch_strict_adamw(  # noqa: PLR0913 # pragma: no cover
             use_wd=int(use_wd),
             b1_small=int(b1_small),
             block_size=block_size,
+            enable_fp_fusion=False,
         )
 
 
@@ -811,14 +942,37 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
     return g_dot, g_p_sq, g_e_sq, row_g_denom.sum(), row_g_gamma.sum()
 
 
-def launch_exact_pairwise_dist_sq_fwd(q_3d: Tensor, k_3d: Tensor) -> Tensor:  # pragma: no cover
+def launch_rational_swiglu_packed(
+    ab: Tensor, grad: Tensor | None = None, *, bf16_output: bool = False
+) -> Tensor:  # pragma: no cover
+    """Round only the final store when feeding a BF16 GEMM operand."""
+    width = ab.shape[-1] // 2
+    block = min(512, triton.next_power_of_2(width))
+    grid = (ab.numel() // (2 * width) * triton.cdiv(width, block),)
+    dtype = torch.bfloat16 if bf16_output else ab.dtype
+    if grad is None:
+        out = ab.new_empty((*ab.shape[:-1], width), dtype=dtype)
+        _ = _rational_swiglu_packed_fwd_kernel[grid](ab, out, width, block, enable_fp_fusion=False)
+    else:
+        out = torch.empty_like(ab, dtype=dtype)
+        _ = _rational_swiglu_packed_bwd_kernel[grid](
+            ab, grad.contiguous(), out, width, block, enable_fp_fusion=False
+        )
+    return out
+
+
+def launch_exact_pairwise_dist_sq_fwd(  # pragma: no cover
+    q_3d: Tensor, k_3d: Tensor, *, causal: bool = False
+) -> Tensor:
     """Launch spill-free 2D `sum_d (q_id - k_jd)^2` forward kernel on `(B, L_q, D)` & `(B, L_k, D)`."""
     bsz, l_q, d_dim = q_3d.shape
     l_k = int(k_3d.shape[1])
     out = torch.empty((bsz, l_q, l_k), device=q_3d.device, dtype=q_3d.dtype)
     bm, bn = 32, 32
     grid = (int(triton.cdiv(l_q, bm)), int(triton.cdiv(l_k, bn)), bsz)
-    _ = _exact_pairwise_dist_sq_fwd_kernel[grid](q_3d, k_3d, out, l_q, l_k, d_dim, bm=bm, bn=bn)
+    _ = _exact_pairwise_dist_sq_fwd_kernel[grid](
+        q_3d, k_3d, out, l_q, l_k, d_dim, causal, bm=bm, bn=bn, enable_fp_fusion=False
+    )
     return out
 
 
@@ -826,22 +980,30 @@ def launch_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     q_3d: Tensor,
     k_3d: Tensor,
     grad_out_3d: Tensor,
+    *,
+    causal: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Launch deterministic direct difference-reduction Triton backward for `exact_pairwise_dist_sq`."""
     bsz, l_q, d_dim = q_3d.shape
     l_k = int(k_3d.shape[1])
     bm, bd = (32, 32) if d_dim <= 32 else (16, 64)
+    # 92 features occupy three 32-wide tiles instead of two 64-wide
+    # tiles. Halve the warps as well to keep eight accumulators per thread.
+    warps = 4
+    if d_dim == 92:
+        bd, warps = 32, 2
     g_q = torch.empty_like(q_3d)
     g_k = torch.empty_like(k_3d)
-    w_for_q = grad_out_3d.transpose(1, 2).contiguous()
-    w_for_k = grad_out_3d.contiguous()
+    batch_stride, q_stride, k_stride = grad_out_3d.stride()
     grid_q = (int(triton.cdiv(l_q, bm)), int(triton.cdiv(d_dim, bd)), bsz)
     grid_k = (int(triton.cdiv(l_k, bm)), int(triton.cdiv(d_dim, bd)), bsz)
     _ = _exact_pairwise_dist_sq_bwd_one_kernel[grid_q](
-        q_3d, k_3d, w_for_q, g_q, l_q, l_k, d_dim, bm=bm, bd=bd
+        q_3d, k_3d, grad_out_3d, g_q, l_q, l_k, batch_stride, k_stride, q_stride,
+        d_dim, causal, True, bm=bm, bd=bd, num_warps=warps, enable_fp_fusion=False,
     )
     _ = _exact_pairwise_dist_sq_bwd_one_kernel[grid_k](
-        k_3d, q_3d, w_for_k, g_k, l_k, l_q, d_dim, bm=bm, bd=bd
+        k_3d, q_3d, grad_out_3d, g_k, l_k, l_q, batch_stride, q_stride, k_stride,
+        d_dim, causal, False, bm=bm, bd=bd, num_warps=warps, enable_fp_fusion=False,
     )
     return g_q, g_k
 

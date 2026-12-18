@@ -45,6 +45,7 @@ from aro.kernels import (
     fused_vocab_alg_gap_nll,
     get_aro_runtime_mode,
     is_non_compiler_dispatch_active,
+    packed_projection,
 )
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_relational import geometric_scalar_features
@@ -63,7 +64,12 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.geometry import TimeRulerMode
-    from aro.layers import AttentionDiagnostics, LocalCtxCompatMode, ScalarMetricMode
+    from aro.layers import (
+        AttentionDiagnostics,
+        LocalCtxCompatMode,
+        ProjectionPrecision,
+        ScalarMetricMode,
+    )
     from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
     from aro.witness import WitnessMemoryMode
 
@@ -128,9 +134,13 @@ class AROLMConfig:
     local_ctx_compat_mode: LocalCtxCompatMode = "none"
     local_ctx_compat_dim: int = 16
     local_ctx_compat_ramp_scale: float = 32.0
+    projection_precision: ProjectionPrecision = "fp32"
+    legacy_frame_sqrt: bool = False
 
     def __post_init__(self) -> None:
         """Validate scalar configuration invariants."""
+        if self.projection_precision not in {"fp32", "bf16_a", "bf16_b"}:
+            raise ValueError(f"Unsupported projection_precision {self.projection_precision!r}")
         if not math.isfinite(self.readout_norm_bias_lambda):
             raise ValueError(
                 f"readout_norm_bias_lambda must be finite, got {self.readout_norm_bias_lambda}"
@@ -248,6 +258,10 @@ class AROLMConfig:
         if frame_method_raw not in {"mgs", "qr"}:
             raise ValueError(f"Unsupported emergent_frame_method {frame_method_raw!r}")
         is_ckpt = profile == "checkpoint"
+        # Unversioned archives used the loading host's native FP32 sqrt.
+        legacy_frame_sqrt = raw.get("legacy_frame_sqrt", is_ckpt)
+        if not isinstance(legacy_frame_sqrt, bool):
+            raise TypeError("legacy_frame_sqrt must be a boolean")
         def_seq = 128 if profile == "scaling" else 256
         def_tr = "log" if is_ckpt else "linear"
         def_ak = "exp_rbf" if is_ckpt else "algebraic"
@@ -325,6 +339,8 @@ class AROLMConfig:
             ),
             local_ctx_compat_dim=int(str(raw.get("local_ctx_compat_dim", 16))),
             local_ctx_compat_ramp_scale=float(str(raw.get("local_ctx_compat_ramp_scale", 32.0))),
+            projection_precision=cast("ProjectionPrecision", raw.get("projection_precision", "fp32")),
+            legacy_frame_sqrt=legacy_frame_sqrt,
         )
 
 
@@ -461,6 +477,7 @@ class AROLanguageModel(nn.Module):
     frame_contrasts: Tensor
     init_s: TypedLinear | None
     _typed_layers: list[AROLayer]
+    _capture_weights: list[Tensor | None] | None = None
     _compiled_layer_fns: list[Callable[..., tuple[Tensor, Tensor | None]]] | None
     _compiled_frame_fn: Callable[[Tensor, Tensor], tuple[Tensor, ...]] | None
     _compiled_readout_fn: Callable[[Tensor, Tensor | None, Tensor, Tensor, Tensor], Tensor] | None
@@ -489,7 +506,9 @@ class AROLanguageModel(nn.Module):
         self.output_emb = (
             nn.Parameter(self.token_emb.detach().clone()) if cfg.untie_output_emb else None
         )
-        contrasts = zero_sum_contrast_matrix(frame_dim, cfg.vocab_size)
+        contrasts = zero_sum_contrast_matrix(
+            frame_dim, cfg.vocab_size, legacy_sqrt=cfg.legacy_frame_sqrt
+        )
         self.register_buffer("frame_contrasts", contrasts, persistent=False)
         self.frame_contrasts = contrasts
 
@@ -537,6 +556,7 @@ class AROLanguageModel(nn.Module):
             scalar_metric_mode=cfg.scalar_metric_mode,
             gate_mode=cfg.gate_mode,
             scalar_ffn_activation=cfg.scalar_ffn_activation,
+            projection_precision=cfg.projection_precision,
             midpoint_refinement=cfg.midpoint_refinement,
             midpoint_eta=cfg.midpoint_eta,
             local_ctx_compat_mode=cfg.local_ctx_compat_mode,
@@ -957,6 +977,35 @@ class AROLanguageModel(nn.Module):
         logits = self._metric_readout_from_d2(d2_hat)
         return fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
 
+    @contextmanager
+    def packed_qkv_for_capture(self) -> Generator[None]:
+        """Pack once after device placement, before capture or any optimizer step.
+
+        Each leaf keeps its identity, name, gradient and optimizer state. The graph
+        reads the same storage the optimizer updates. Eager calls after capture
+        revert to ordinary cat so a later device move cannot leave a stale cache.
+        """
+        if self._capture_weights is not None:
+            raise RuntimeError("Nested QKV capture")
+        packs: list[Tensor | None] = []
+        with torch.no_grad():
+            for layer in self._typed_layers:
+                branch = layer.attn.scalar_branch
+                if branch is None:
+                    packs.append(None)
+                    continue
+                weights = branch.projection_weights()
+                packed = torch.cat(weights)
+                views = torch.split(packed, [w.shape[0] for w in weights])
+                for weight, view in zip(weights, views, strict=True):
+                    _ = weight.set_(view.untyped_storage(), view.storage_offset(), view.size(), view.stride())
+                packs.append(packed)
+        self._capture_weights = packs
+        try:
+            yield
+        finally:
+            self._capture_weights = None
+
     def compile_backbone_layers(self) -> None:
         """Compile modular backbone, frame, readout, witness, and vocab-loss regions independently."""
         self._compiled_layer_fns = [
@@ -1041,7 +1090,15 @@ class AROLanguageModel(nn.Module):
             else [layer.forward for layer in self._typed_layers]
         )
         for idx, layer_fn in enumerate(layer_fns):
-            x, s = layer_fn(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
+            packed = None if self._capture_weights is None else self._capture_weights[idx]
+            if packed is not None:
+                branch = self._typed_layers[idx].attn.scalar_branch
+                if branch is None:
+                    raise RuntimeError("Packed QKV requires a scalar attention branch")
+                packed = packed_projection(packed, branch.projection_weights())
+            x, s = layer_fn(
+                x, s, ref_scale=frame.vocab_scale, frame_axes=roles, packed_scalar=packed
+            )
             if self.cfg.recursive_use_contextual_struct and idx == target_struct_idx:
                 struct_x = x
         pred_readout = (

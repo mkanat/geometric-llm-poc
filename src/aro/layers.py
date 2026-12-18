@@ -49,7 +49,9 @@ from aro.kernels import (
     fused_alg_gap_weights_and_stats,
     get_aro_runtime_mode,
     rational_swiglu_packed,
+    scalar_projection,
     stage2b_pairwise_dist_sq,
+    try_bf16_rational_ffn,
 )
 from aro.nn_utils import TypedLinear, TypedRMSNorm
 
@@ -61,6 +63,7 @@ if TYPE_CHECKING:
 type LocalCtxCompatMode = Literal["none", "multiplicative", "additive"]
 type ScalarMetricMode = Literal["dist_sq", "neg_two_dot"]
 type ScalarFFNActivation = Literal["auto", "algebraic", "rational_silu", "silu"]
+type ProjectionPrecision = Literal["fp32", "bf16_a", "bf16_b"]
 
 
 def _rms_norm_last(x: Tensor, eps: float = 1e-6) -> Tensor:
@@ -126,6 +129,7 @@ class AROLayerConfig:
     local_ctx_compat_mode: LocalCtxCompatMode = "none"
     local_ctx_compat_dim: int = 16
     local_ctx_compat_ramp_scale: float = 32.0
+    projection_precision: ProjectionPrecision = "fp32"
 
     @property
     def resolved_head_channels(self) -> int:
@@ -214,6 +218,7 @@ class _AttnCallContext:
     frame_axes: Tensor | None
     attn_mask: Tensor | None
     need_d_hat: bool
+    packed_scalar: Tensor | None = None
 
 
 @final
@@ -335,6 +340,7 @@ class _ScalarAttentionBranch(nn.Module):
     s_metric_head_dim: int
     use_algebraic: bool
     separate_qk: bool
+    bf16: bool
     qk_rmsnorm: bool
     metric_mode: ScalarMetricMode
     s_norm: TypedRMSNorm
@@ -359,6 +365,7 @@ class _ScalarAttentionBranch(nn.Module):
         self.s_metric_head_dim = s_metric_dim
         self.use_algebraic = cfg.attn_kernel == "algebraic"
         self.separate_qk = cfg.scalar_separate_qk
+        self.bf16 = cfg.projection_precision == "bf16_b"
         self.qk_rmsnorm = cfg.scalar_qk_rmsnorm
         self.metric_mode = cfg.scalar_metric_mode
         self.s_norm = TypedRMSNorm(cfg.scalar_dim)
@@ -388,7 +395,9 @@ class _ScalarAttentionBranch(nn.Module):
         )
         self.res_alpha_s = nn.Parameter(torch.ones(()))
 
-    def _scalar_pair_metric(self, q_in: Tensor, k_in: Tensor | None = None) -> Tensor:
+    def _scalar_pair_metric(
+        self, q_in: Tensor, k_in: Tensor | None = None, *, causal: bool = False
+    ) -> Tensor:
         q_t = _rms_norm_last(q_in, eps=1e-6) if self.qk_rmsnorm else q_in
         if k_in is None:
             if self.metric_mode == "neg_two_dot":
@@ -399,17 +408,26 @@ class _ScalarAttentionBranch(nn.Module):
         if self.metric_mode == "neg_two_dot":
             wd = work_float_dtype(q_t.dtype)
             return -2.0 * torch.matmul(q_t.squeeze(-2).to(wd), k_t.squeeze(-2).to(wd).transpose(-1, -2))
+        if causal:
+            return exact_pairwise_dist_sq(q_t, k_t, causal=True)
         return stage2b_pairwise_dist_sq(q_t, k_t)
 
-    def _project_metric_and_values(self, s_normed: Tensor) -> tuple[Tensor, Tensor]:
+    def projection_weights(self) -> tuple[Tensor, ...]:
+        """Return separate optimizer leaves in packed GEMM row order."""
+        if self.w_s_q is not None and self.w_s_k is not None:
+            return self.w_s_q.weight, self.w_s_k.weight, self.w_s_v.weight
+        return cast("TypedLinear", self.w_s_metric).weight, self.w_s_v.weight
+
+    def _project_metric_and_values(
+        self, s_normed: Tensor, packed_scalar: Tensor | None = None, *, causal: bool = False
+    ) -> tuple[Tensor, Tensor]:
         """Project scalar stream into `(d2_s, sv)` via one packed GEMM."""
         batch, seq_len, _ = s_normed.shape
         m_total = self.n_heads * self.s_metric_head_dim
+        if packed_scalar is None:
+            packed_scalar = torch.cat(self.projection_weights(), dim=0).to(s_normed.dtype)
+        proj = scalar_projection(s_normed, packed_scalar, bf16=self.bf16 and self.separate_qk)
         if self.separate_qk:
-            w_q = cast("TypedLinear", self.w_s_q)
-            w_k = cast("TypedLinear", self.w_s_k)
-            w_qkv = torch.cat([w_q.weight, w_k.weight, self.w_s_v.weight], dim=0).to(s_normed.dtype)
-            proj = fn.linear(s_normed, w_qkv)
             sq = (
                 proj[:, :, :m_total]
                 .view(batch, seq_len, self.n_heads, self.s_metric_head_dim)
@@ -427,10 +445,7 @@ class _ScalarAttentionBranch(nn.Module):
                 .view(batch, seq_len, self.n_heads, self.s_head_dim)
                 .permute(0, 2, 1, 3)
             )
-            return self._scalar_pair_metric(sq, sk), sv
-        w_m = cast("TypedLinear", self.w_s_metric)
-        w_mv = torch.cat([w_m.weight, self.w_s_v.weight], dim=0).to(s_normed.dtype)
-        proj = fn.linear(s_normed, w_mv)
+            return self._scalar_pair_metric(sq, sk, causal=causal), sv
         sm = (
             proj[:, :, :m_total]
             .view(batch, seq_len, self.n_heads, self.s_metric_head_dim)
@@ -449,9 +464,12 @@ class _ScalarAttentionBranch(nn.Module):
         d2_hat: Tensor,
         s_normed: Tensor,
         work_dtype: torch.dtype,
+        packed_scalar: Tensor | None = None,
+        *,
+        causal: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Fuse full `n_heads` squared scalar metric using pre-normalized `s_normed`."""
-        d2_s, sv = self._project_metric_and_values(s_normed)
+        d2_s, sv = self._project_metric_and_values(s_normed, packed_scalar, causal=causal)
         lam_s = (
             alg_positive(self.log_lambda_s.to(work_dtype))
             if self.use_algebraic
@@ -486,7 +504,11 @@ class _ScalarAttentionBranch(nn.Module):
         mean_d = mean_d_raw.permute(0, 2, 1).to(s.dtype)
         mean_d2 = mean_d2_raw.permute(0, 2, 1).to(s.dtype)
         s_cat = torch.cat([s_agg, mean_d, mean_d2], dim=-1)
-        return s + self.res_alpha_s.to(s.dtype) * self.w_s_out.forward(s_cat)
+        out = (
+            scalar_projection(s_cat, self.w_s_out.weight, bf16=True)
+            if self.bf16 else self.w_s_out.forward(s_cat)
+        )
+        return s + self.res_alpha_s.to(s.dtype) * out
 
     def update(
         self,
@@ -966,11 +988,24 @@ class MetricGapAttention(nn.Module):
         d2_hat: Tensor,
         s: Tensor | None,
         work_dtype: torch.dtype,
+        call: _AttnCallContext,
     ) -> tuple[Tensor, Tensor | None, Tensor | None]:
         if self.scalar_branch is None or s is None:
             return d2_hat, None, None
         s_normed = self.scalar_branch.s_norm.forward(s)
-        d2_hat, sv = self.scalar_branch.fuse_metric_sq_from_normed(d2_hat, s_normed, work_dtype)
+        # The causal gap kernel masks future distances before reducing. Keep
+        # full matrices for diagnostics, which expose even masked distances.
+        causal = (
+            self.cfg.causal
+            and not call.need_d_hat
+            and call.attn_mask is None
+            and isinstance(self.radial_kernel, AlgebraicGapKernel)
+            and self.radial_kernel.attn_weight_norm == "algebraic"
+            and get_aro_runtime_mode() == "stage2b"
+        )
+        d2_hat, sv = self.scalar_branch.fuse_metric_sq_from_normed(
+            d2_hat, s_normed, work_dtype, call.packed_scalar, causal=causal
+        )
         compat_penalty: Tensor | None = None
         if self.local_ctx_compat is not None:
             compat_penalty = self.local_ctx_compat.compute_penalty(s_normed, work_dtype)
@@ -990,7 +1025,7 @@ class MetricGapAttention(nn.Module):
             x_rel, call.ref_scale, call.frame_axes
         )
         d2_hat, sv, compat_penalty = self._fuse_scalar_and_compat(
-            d2_hat, s, work_float_dtype(x.dtype)
+            d2_hat, s, work_float_dtype(x.dtype), call
         )
         d2_hat, d_hat, alpha, stats, mid_tel = self._resolve_weights_and_stats(
             d2_hat,
@@ -1083,10 +1118,12 @@ class MetricGapAttention(nn.Module):
         ref_scale: Tensor | None = None,
         frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
+        packed_scalar: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Run symmetric, paired-bipolar, or midpoint-refined attention without diagnostic overhead."""
         call = _AttnCallContext(
-            ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=False
+            ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=False,
+            packed_scalar=packed_scalar,
         )
         x_out, s_out, _ = self._attention_core(x, s, call)
         return x_out, s_out
@@ -1105,12 +1142,14 @@ class _ScalarFFNBranch(nn.Module):
     inv_proj: TypedLinear
     s_w12: TypedLinear
     s_w3: TypedLinear
+    bf16: bool
     res_alpha_s: nn.Parameter
 
     def __init__(self, cfg: AROLayerConfig, hid_ch: int) -> None:
         """Initialize invariant scalar branch from `cfg` and hidden channel count `hid_ch`."""
         super().__init__()
         self.dropout_p = cfg.dropout
+        self.bf16 = cfg.projection_precision in {"bf16_a", "bf16_b"}
         self.use_algebraic = cfg.gate_mode == "algebraic"
         if cfg.scalar_ffn_activation == "auto":
             self.ffn_activation = "algebraic" if self.use_algebraic else "silu"
@@ -1168,8 +1207,17 @@ class _ScalarFFNBranch(nn.Module):
         )
         geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
         s_in = s_normed + self.inv_proj.forward(geom_inv)
-        gated = self._gated_packed(self.s_w12.forward(s_in))
-        s_ff = self.s_w3.forward(gated)
+        if self.bf16:
+            s_ff = (
+                try_bf16_rational_ffn(s_in, self.s_w12.weight, self.s_w3.weight)
+                if self.ffn_activation == "rational_silu" else None
+            )
+            if s_ff is None:
+                gated = self._gated_packed(scalar_projection(s_in, self.s_w12.weight, bf16=True))
+                s_ff = scalar_projection(gated, self.s_w3.weight, bf16=True)
+        else:
+            gated = self._gated_packed(self.s_w12.forward(s_in))
+            s_ff = self.s_w3.forward(gated)
         if self.training and self.dropout_p > 0.0:
             s_ff = fn.dropout(s_ff, p=self.dropout_p, training=True)
         return s + self.res_alpha_s.to(s.dtype) * s_ff
@@ -1394,11 +1442,13 @@ class AROLayer(nn.Module):
         ref_scale: Tensor | None = None,
         frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
+        packed_scalar: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Run one full ARO layer returning `(x_out, s_out)`."""
         x_in = x
         x, s = self.attn.forward(
-            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
+            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask,
+            packed_scalar=packed_scalar,
         )
         if isinstance(self.geom_ffn, CausalGramBlock):
             return self.geom_ffn.forward(x, s, x_pre_attn=x_in)

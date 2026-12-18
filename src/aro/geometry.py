@@ -229,8 +229,10 @@ class EmergentSpatialFrame:
     vocab_scale_sq: Tensor
 
 
-def zero_sum_contrast_matrix(num_axes: int, num_points: int, *, seed: int = 777) -> Tensor:
-    """Build deterministic `(num_axes, num_points)` zero-sum, unit-norm contrast weights."""
+def zero_sum_contrast_matrix(
+    num_axes: int, num_points: int, *, seed: int = 777, legacy_sqrt: bool = False
+) -> Tensor:
+    """Build zero-sum unit rows, optionally reproducing the host-native checkpoint recipe."""
     if num_points <= num_axes:
         msg = (
             f"Need num_points ({num_points}) > num_axes ({num_axes}) to span an "
@@ -242,9 +244,12 @@ def zero_sum_contrast_matrix(num_axes: int, num_points: int, *, seed: int = 777)
     # vocabulary points (zero external coordinate axes), we break symmetry with a fixed
     # zero-sum random contrast matrix (`seed=777`) before Gram-Schmidt orthogonalization.
     gen = torch.Generator().manual_seed(seed)
-    weights = torch.randn((num_axes, num_points), generator=gen)
+    weights = torch.randn((num_axes, num_points), generator=gen, device="cpu")
     centered = weights - weights.mean(dim=-1, keepdim=True)
-    norms = safe_sqrt((centered * centered).sum(dim=-1, keepdim=True))
+    squared = (centered * centered).sum(dim=-1, keepdim=True)
+    # CPU float32 sqrt can vary by one ULP across math libraries. Widen only
+    # these K roots at initialization, then round once before FP32 division.
+    norms = safe_sqrt(squared) if legacy_sqrt else safe_sqrt(squared.double()).to(weights.dtype)
     return safe_div(centered, norms)
 
 

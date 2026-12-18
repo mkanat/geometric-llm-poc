@@ -47,7 +47,7 @@ from aro.geometry import (
     time_ruler_matrix,
     work_float_dtype,
 )
-from aro.kernels import exact_pairwise_dist_sq, get_aro_runtime_mode
+from aro.kernels import exact_pairwise_dist_sq, get_aro_runtime_mode, scalar_projection
 from aro.layers import (
     AlgebraicGapKernel,
     apply_channel_matrix,
@@ -179,6 +179,7 @@ class _ScalarAttnStatic:
 
     s_norm: TypedRMSNorm
     w_s_mv: Tensor
+    bf16: bool
     w_s_out: TypedLinear
     res_alpha_s: Tensor
     lam_s_scale: Tensor
@@ -374,17 +375,7 @@ def _build_scalar_attn_static(
     sb = attn.scalar_branch
     if sb is None:
         return None
-    if sb.separate_qk:
-        w_s_q = cast("TypedLinear", sb.w_s_q)
-        w_s_k = cast("TypedLinear", sb.w_s_k)
-        w_s_mv = torch.cat(
-            [w_s_q.weight.detach(), w_s_k.weight.detach(), sb.w_s_v.weight.detach()], dim=0
-        ).to(model_dtype)
-    else:
-        w_s_metric = cast("TypedLinear", sb.w_s_metric)
-        w_s_mv = torch.cat([w_s_metric.weight.detach(), sb.w_s_v.weight.detach()], dim=0).to(
-            model_dtype
-        )
+    w_s_mv = torch.cat([w.detach() for w in sb.projection_weights()]).to(model_dtype)
     lam_s = (
         alg_positive(sb.log_lambda_s.detach().to(work_dtype))
         if sb.use_algebraic
@@ -394,6 +385,7 @@ def _build_scalar_attn_static(
     return _ScalarAttnStatic(
         s_norm=sb.s_norm,
         w_s_mv=w_s_mv,
+        bf16=sb.bf16,
         w_s_out=sb.w_s_out,
         res_alpha_s=sb.res_alpha_s.detach().to(model_dtype),
         lam_s_scale=lam_s_scale,
@@ -741,9 +733,12 @@ def _update_scalar_attn(
     )
     mean_d = (alpha * d_hat).sum(dim=-1).permute(0, 2, 1).to(s.dtype)
     mean_d2 = (alpha * d2_hat).sum(dim=-1).permute(0, 2, 1).to(s.dtype)
-    return torch.add(
-        s, sc.res_alpha_s * sc.w_s_out.forward(torch.cat([s_agg, mean_d, mean_d2], dim=-1))
+    s_cat = torch.cat([s_agg, mean_d, mean_d2], dim=-1)
+    out = (
+        scalar_projection(s_cat, sc.w_s_out.weight, bf16=True)
+        if sc.bf16 else sc.w_s_out.forward(s_cat)
     )
+    return torch.add(s, sc.res_alpha_s * out)
 
 
 def _aggregate_attn_outputs(
@@ -1008,8 +1003,11 @@ class StaticInferenceSession:
             if self._compiled_layers is not None
             else tuple(layer.forward for layer in self.model.aro_layers)
         )
-        for layer_fn in layer_fns:
-            x, s_opt = layer_fn(x, s_opt, ref_scale=self.frame.vocab_scale, frame_axes=self.roles)
+        for layer_fn, cache in zip(layer_fns, self.layer_static, strict=True):
+            x, s_opt = layer_fn(
+                x, s_opt, ref_scale=self.frame.vocab_scale, frame_axes=self.roles,
+                packed_scalar=None if cache.scalar is None else cache.scalar.w_s_mv,
+            )
         return x0, x, (x0.new_empty((0,)) if s_opt is None else s_opt)
 
     def _readout_selected(self, x_sel: Tensor, mu_sel: Tensor, s_sel: Tensor) -> Tensor:
@@ -1177,9 +1175,8 @@ class StaticInferenceSession:
             )
         return fn.log_softmax(-self.readout_gamma * d2_hat, dim=-1)
 
-    @torch.inference_mode()
-    def forward_tail_points(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
-        """Compute predicted points `(B, n_tail, C, N)` scoring only the last `n_tail` positions."""
+    def _unblended_tail(self, token_ids: Tensor, n_tail: int) -> tuple[Tensor, Tensor, int, int]:
+        """Keep the small-batch GEMM padding through witness evaluation."""
         seq_len = int(token_ids.shape[1])
         eff_tail = min(seq_len, max(1, n_tail))
         compute_tail = (
@@ -1192,8 +1189,25 @@ class StaticInferenceSession:
         mu_tail = causal_or_global_centroid(x, causal=True)[:, tail_start:]
         s_tail = s[:, tail_start:] if self.readout_scalar is not None else s
         pred_tail = self._readout_selected(x[:, tail_start:], mu_tail, s_tail)
-        out = self._witness_selected_tail(pred_tail, x0, tail_start)
-        return out[:, -eff_tail:] if compute_tail != eff_tail else out
+        return pred_tail, x0, tail_start, eff_tail
+
+    @torch.inference_mode()
+    def forward_tail_points(self, token_ids: Tensor, *, n_tail: int) -> Tensor:
+        """Compute predicted points `(B, n_tail, C, N)` scoring only the last `n_tail` positions."""
+        pred, x0, start, count = self._unblended_tail(token_ids, n_tail)
+        return self._witness_selected_tail(pred, x0, start)[:, -count:]
+
+    @torch.inference_mode()
+    def forward_tail_log_probs_paired(
+        self, token_ids: Tensor, *, n_tail: int = 1
+    ) -> tuple[Tensor, Tensor]:
+        """Return (witness ON, witness OFF) log probabilities from one backbone pass."""
+        if self.witness_static is None:
+            raise ValueError("Paired evaluation requires a witness-enabled session")
+        pred, x0, start, count = self._unblended_tail(token_ids, n_tail)
+        off = self._log_probs_from_points(pred[:, -count:])
+        blended = self._witness_selected_tail(pred, x0, start)
+        return self._log_probs_from_points(blended[:, -count:]), off
 
     @torch.inference_mode()
     def forward_tail_probs(self, token_ids: Tensor, *, n_tail: int = 1) -> Tensor:
@@ -1345,7 +1359,7 @@ class StaticInferenceSession:
         sc = sc_st.static
         m_total = n_heads * sc.s_metric_head_dim
         shape_hd = (bsz, seq_len, n_heads, sc.s_metric_head_dim)
-        proj = fn.linear(s_normed, sc.w_s_mv)
+        proj = scalar_projection(s_normed, sc.w_s_mv, bf16=sc.bf16 and sc.separate_qk)
         if sc.separate_qk:
             return d2_hat + sc.lam_s_scale * self._prefill_scalar_sep_qk(
                 sc_st, proj, shape_hd, m_total
@@ -1717,7 +1731,7 @@ class StaticInferenceSession:
         bsz = s_normed_t.shape[0]
         sc = sc_st.static
         m_total = n_heads * sc.s_metric_head_dim
-        proj = fn.linear(s_normed_t, sc.w_s_mv)
+        proj = scalar_projection(s_normed_t, sc.w_s_mv, bf16=sc.bf16 and sc.separate_qk)
         if sc.separate_qk:
             sq_raw = (
                 proj[:, :, :m_total]

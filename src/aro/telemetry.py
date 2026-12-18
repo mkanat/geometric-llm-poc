@@ -917,11 +917,11 @@ def _summarize_scalar_dist(vals: Sequence[float]) -> dict[str, float] | None:
     }
 
 
-def _compute_param_grad_sq_norms_device(
+def _compute_param_grad_norms_device(
     params: Sequence[Tensor],
     zero_scalar: Tensor,
-) -> Tensor:
-    """Compute per-parameter squared L2 gradient norms on-device with zero host synchronization."""
+) -> tuple[Tensor, Tensor | None]:
+    """Return FP64 squares for attribution and unrounded reduction inputs for clipping."""
     grads: list[Tensor] = [p.grad.detach() if p.grad is not None else zero_scalar for p in params]
     foreach_norm = cast(
         "Callable[[Sequence[Tensor], float], Sequence[Tensor]] | None",
@@ -929,8 +929,8 @@ def _compute_param_grad_sq_norms_device(
     )
     if foreach_norm is not None:
         norms = torch.stack(list(foreach_norm(grads, 2.0)))
-        return norms.to(torch.float64).square()
-    return torch.stack([g.to(torch.float64).square().sum() for g in grads])
+        return norms.to(torch.float64).square(), norms
+    return torch.stack([g.to(torch.float64).square().sum() for g in grads]), None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1348,14 +1348,15 @@ class DeviceGradAttributionTracker:
         phase: str,
         loss_tensor: Tensor,
         capture_layer_branch: bool = False,
+        clip: bool = False,
     ) -> int:
-        """Record one update's pre-clip gradient attribution strictly on device (no host sync)."""
+        """Record pre-clip attribution, optionally applying L2 clipping from the same norms."""
         if self._count >= self.flush_every:
             raise RuntimeError(
                 f"DeviceGradAttributionTracker buffer full ({self._count}/{self.flush_every}); flush before recording"
             )
         idx = self._count
-        sq_norms = _compute_param_grad_sq_norms_device(self._params, self._zero_scalar)
+        sq_norms, norms = _compute_param_grad_norms_device(self._params, self._zero_scalar)
         total_sq = sq_norms.sum()
         group_sq = torch.mv(self._group_matrix, sq_norms)
         nonfinite = (~torch.isfinite(sq_norms)).any() | (~torch.isfinite(total_sq)) | (
@@ -1363,7 +1364,6 @@ class DeviceGradAttributionTracker:
         )
 
         self._buf_total_sq[idx] = total_sq
-        self._buf_clip_norm[idx] = total_sq.clamp_min(0.0).sqrt()
         self._buf_group_sq[idx] = group_sq
         if self.layer_branch_names:
             self._buf_lb_sq[idx] = torch.mv(self._lb_matrix, sq_norms)
@@ -1377,6 +1377,19 @@ class DeviceGradAttributionTracker:
             )
         if self.residual_gain_names:
             self._buf_res_gain_sq[idx] = torch.mv(self._res_gain_matrix, sq_norms)
+        if not clip:
+            self._buf_clip_norm[idx] = total_sq.clamp_min(0.0).sqrt()
+        elif norms is not None and all(
+            p.grad is not None and p.dtype == torch.float32 and p.device.type in {"cpu", "cuda"}
+            for p in self._params
+        ):
+            # Match clip_grad_norm_ exactly, including its FP32 reduction order.
+            norm = torch.linalg.vector_norm(norms, 2.0)
+            torch.nn.utils.clip_grads_with_norm_(self._params, self.max_norm, norm)
+            self.attach_clip_total_norm(idx, norm)
+        else:
+            # PyTorch omits missing gradients and groups mixed dtypes before reduction.
+            self.attach_clip_total_norm(idx, torch.nn.utils.clip_grad_norm_(self._params, self.max_norm))
         self._buf_nonfinite[idx] = nonfinite
         self._buf_loss[idx] = loss_tensor.detach().to(torch.float64)
         self._buf_steps.append(int(step))

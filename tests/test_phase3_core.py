@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+from contextlib import nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -56,12 +59,20 @@ from aro.train.phase3_eval import (
     evaluate_exact_doc_panel_serial,
     fit_ngram_cache_weights,
     paired_doc_ratio_bootstrap,
+    reduce_dev_windows,
     score_exact_rolling_windows,
     score_ngram_cache_nll,
     slice_exact_panel_targets,
     target_conditioned_bigram_removal,
 )
-from aro.train.train_lm import make_lm_loss_fn
+from aro.train.train_lm import (
+    FINEWEB_BLOCK_ZERO,
+    BlockManifest,
+    CudaGraphStepRunner,
+    StridedBlockReader,
+    make_lm_loss_fn,
+    next_strided_packed_batch,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -746,3 +757,118 @@ def test_exact_doc_panel_overflow_safe_uncapped_ppl(monkeypatch: pytest.MonkeyPa
     res = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=torch.device("cpu"))
     assert res.nll > 900.0
     assert math.isinf(res.ppl)
+
+
+@pytest.mark.parametrize(("dtype", "wide"), [(torch.float32, False), (torch.float32, True), (torch.float64, True)])
+def test_dev_window_reductions_are_exact(dtype: torch.dtype, wide: bool) -> None:
+    seed_all(93)
+    lengths = [128, 1, 77, 5, 99]
+    y = torch.randint(0, 30, (5, 128))
+    pred = torch.randint(0, 30, (5, 128))
+    values = torch.rand(5, 128, dtype=dtype)
+    if wide:
+        values *= 2.0 ** torch.randint(-58, 10, values.shape).float()
+    mask = torch.arange(30) < 8
+    expected: list[torch.Tensor] = []
+    for i, size in enumerate(lengths):
+        values[i, size:] = torch.nan
+        row = values[i, :size].double()
+        common = mask[y[i, :size]]
+        hits = (y[i, :size] == pred[i, :size]).sum()
+        expected.append(torch.stack((
+            row.sum(), hits, row[common].sum(), common.sum(), row[~common].sum(), (~common).sum(),
+        )))
+    assert torch.equal(reduce_dev_windows(values, y, pred, lengths, mask), torch.stack(expected))
+
+
+def test_strided_manifest_schedule_and_append(tmp_path: Path) -> None:
+    b = FINEWEB_BLOCK_ZERO
+    assert b.usable_updates == 48_828
+    assert b.schedule_sha256(14_650) == "0497f008ec83f7f5ccbd1d55bdc9e4bc46800a552902aa132c70db0137344709"
+    assert b.schedule_sha256(43_950) == "a60782e945ccde27897d04a75092ad008ed6f05460dbe5c9202e6f83f0912d29"
+    with pytest.raises(ValueError, match="wrap"):
+        _ = b.schedule_sha256(48_829)
+    blocks = []
+    data = []
+    for i, count in enumerate((99, 68)):
+        tokens = (torch.arange(count) * (i + 1)).to(torch.uint16)
+        data.append(tokens)
+        raw = tokens.numpy().tobytes()
+        name = f"train{i}.bin"
+        _ = (tmp_path / name).write_bytes(raw)
+        blocks.append(replace(
+            b, block_id=i, filename=name, binary_sha256=hashlib.sha256(raw).hexdigest(),
+            token_count=count, streams=4, seq_len=4,
+            previous_manifest_sha256=None if i == 0 else blocks[0].manifest_sha256,
+        ))
+    original = BlockManifest((blocks[0],))
+    prefix = StridedBlockReader(tmp_path, original).checkpoint(5)
+    extended = original.append(blocks[1])
+    reader = StridedBlockReader(tmp_path, extended)
+    assert reader.checkpoint(5) == prefix
+    assert len(original.blocks) == 1
+    for i in range(10):
+        block_id, local = (0, i) if i < 6 else (1, i - 6)
+        assert extended.locate(i) == (block_id, local)
+        x, y, _ = next_strided_packed_batch(data[block_id], local, 4, 4)
+        xb, yb = reader.batch(i)
+        assert torch.equal(x, xb) and torch.equal(y, yb)
+    for invalid in (-1, 10):
+        with pytest.raises(IndexError):
+            _ = reader.batch(invalid)
+    with pytest.raises(ValueError, match="chain"):
+        _ = original.append(replace(blocks[1], previous_manifest_sha256=None))
+    with pytest.raises(ValueError, match="tokenizer"):
+        _ = original.append(replace(blocks[1], tokenizer_sha256="f" * 64))
+    _ = (tmp_path / blocks[1].filename).write_bytes(bytes(136))
+    with pytest.raises(ValueError, match="SHA-256"):
+        _ = StridedBlockReader(tmp_path, extended).batch(6)
+    invalid_boundary = b"\x01\x00" + bytes(134)
+    _ = (tmp_path / blocks[1].filename).write_bytes(invalid_boundary)
+    bad = replace(blocks[1], binary_sha256=hashlib.sha256(invalid_boundary).hexdigest())
+    with pytest.raises(ValueError, match="EOD"):
+        _ = StridedBlockReader(tmp_path, original.append(bad)).batch(6)
+
+
+@pytest.mark.parametrize("steps", [1, 3])
+def test_graph_capture_first_backward_owns_grads(monkeypatch: pytest.MonkeyPatch, steps: int) -> None:
+    class Stream:
+        def wait_stream(self, other: object) -> None:
+            pass
+
+    p = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
+    unused = torch.nn.Parameter(torch.ones(1))
+    opt = torch.optim.AdamW([p, unused])
+    p.grad = torch.full_like(p, 1e4)
+    unused.grad = torch.ones_like(unused)
+    seen = []
+
+    def loss(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        seen.append(p.grad)
+        return ((p * x) - y).sum()
+
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: Stream())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda **kwargs: Stream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    monkeypatch.setattr(torch.cuda, "graph", lambda graph: nullcontext())
+    x = torch.tensor([3.0, -6.0])
+    _ = CudaGraphStepRunner(loss, opt, (x, x), grad_accum_steps=steps)
+    assert seen[0] is None and seen[2:4] == [None, None]
+    assert (seen[1] is not None) == (steps > 1)
+    assert unused.grad is None
+    if steps > 1:
+        assert seen[4] is p.grad
+    assert torch.equal(p.grad, x * ((2 if steps > 1 else 1) / steps))
+
+
+def test_graph_host_input_copy_reuses_static_buffers() -> None:
+    runner = object.__new__(CudaGraphStepRunner)
+    x = torch.empty((3, 8), dtype=torch.long)
+    y = torch.empty_like(x)
+    runner._static_xb, runner._static_yb = x, y
+    for step in (0, 1):
+        xb, yb, _ = next_strided_packed_batch(torch.arange(100), step, 3, 8)
+        assert not xb.is_contiguous()
+        runner._copy_inputs(xb, yb)
+        assert torch.equal(x, xb) and torch.equal(y, yb)

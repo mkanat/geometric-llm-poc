@@ -59,7 +59,8 @@ DEFAULT_TASKS: tuple[str, ...] = (
     "wikitext103",
 )
 CACHE_DIR = Path(mt.REMOTE_RUNS_MOUNT) / "public_eval_cache/v2"
-REPO_ROOT = Path(__file__).resolve().parents[3]
+_FILE_PARENTS = Path(__file__).resolve().parents
+REPO_ROOT = _FILE_PARENTS[3] if len(_FILE_PARENTS) > 3 else Path.cwd()
 RESULTS_DIR = REPO_ROOT / "results/public_evals"
 
 app = modal.App("aro-public-benchmarks")

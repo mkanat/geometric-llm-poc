@@ -6,7 +6,7 @@ py_library(
     name = "_triton_ops",
     srcs = ["_triton_ops.py"],
     imports = [".."],
-    visibility = ["//src/aro:__pkg__"],
+    visibility = ["//tests:__pkg__"],
     deps = ["@pypi//torch"],
 )
 

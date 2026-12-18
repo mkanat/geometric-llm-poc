@@ -921,7 +921,7 @@ def _assert_tracker_block_valid(block: dict[str, object], ref_step3_norm: float)
 
 
 @pytest.mark.parametrize("shared", [False, True])
-def test_device_grad_attribution_tracker_exactness_and_zero_perturbation(shared: bool) -> None:
+def test_device_grad_attribution_tracker_exactness_and_zero_perturbation(*, shared: bool) -> None:
     seed_all(29)
     m_plain, m_track = _build_small_wf_pair()
 
@@ -1010,7 +1010,7 @@ def test_per_point_rms_adamw_rotation_equivariance() -> None:
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_shared_clip_matches_unclipped_and_missing_gradients(missing: bool) -> None:
+def test_shared_clip_matches_unclipped_and_missing_gradients(*, missing: bool) -> None:
     seed_all(11)
     ref = [torch.nn.Parameter(torch.zeros(n)) for n in (11, 13, 17)]
     params = [torch.nn.Parameter(torch.zeros_like(p)) for p in ref]
@@ -1023,9 +1023,10 @@ def test_shared_clip_matches_unclipped_and_missing_gradients(missing: bool) -> N
             q.grad = p.grad.clone()
         expected = torch.nn.utils.clip_grad_norm_(ref, 1.0)
         slot = tracker.record_pre_clip(step=1, lr=0.01, phase="stable", loss_tensor=torch.tensor(1.0), clip=True)
-        assert torch.equal(tracker._buf_clip_norm[slot], expected.double())
+        assert torch.equal(tracker._buf_clip_norm[slot], expected.double())  # pyright: ignore[reportPrivateUsage]
         for p, q in zip(ref, params, strict=True):
             if p.grad is None:
                 assert q.grad is None
             else:
-                assert q.grad is not None and torch.equal(p.grad, q.grad)
+                assert q.grad is not None
+                assert torch.equal(p.grad, q.grad)

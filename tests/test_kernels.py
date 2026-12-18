@@ -6,12 +6,12 @@ import ast
 import os
 from contextlib import nullcontext
 from dataclasses import asdict, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
 
-from aro import _triton_ops, kernels
+from aro import _triton_ops, kernels  # noqa: PLC2701
 from aro.geometry import (
     alg_gap_nll,
     alg_gap_weights_and_min,
@@ -106,7 +106,7 @@ def test_triton_availability_and_runtime_mode_separation() -> None:
 
 
 @pytest.mark.filterwarnings("ignore:overflow encountered in multiply:RuntimeWarning:triton.runtime.interpreter")
-def test_rational_swiglu_packed_fp64_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rational_swiglu_packed_fp64_and_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0914
     # On CPU with TRITON_INTERPRET=1 exercise the real JIT bodies, custom
     # autograd edge and both launchers, including the final partial tile.
     seed_all(129)
@@ -125,11 +125,15 @@ def test_rational_swiglu_packed_fp64_and_dispatch(monkeypatch: pytest.MonkeyPatc
     (grad64,) = torch.autograd.grad(y64, ref, dy.double())
     with aro_runtime_mode("stage2b"):
         _, audit = audit_pure_forward_ops(lambda: rational_swiglu_packed(ab), expected_dtype=torch.float32)
-        assert not audit.transcendental_ops and not audit.unexpected_dtypes
+        assert not audit.transcendental_ops
+        assert not audit.unexpected_dtypes
     if _INTERPRET:
-        monkeypatch.setattr(kernels, "_can_use_triton_fp32_cuda", lambda x: x.dtype == torch.float32)
+        def is_fp32(x: torch.Tensor) -> bool:
+            return x.dtype == torch.float32
+
+        monkeypatch.setattr(kernels, "_can_use_triton_fp32_cuda", is_fp32)
     reset_triton_launch_counts()
-    ab.requires_grad_()
+    _ = ab.requires_grad_()
     with aro_runtime_mode("stage2b"):
         y = rational_swiglu_packed(ab)
         (grad,) = torch.autograd.grad(y, ab, dy)
@@ -154,21 +158,27 @@ def test_rational_swiglu_packed_fp64_and_dispatch(monkeypatch: pytest.MonkeyPatc
 
 def test_rational_and_distance_fake_ops() -> None:
     ab = torch.empty((2, 7, 18), device="meta", requires_grad=True)
-    y = kernels._OP_RATIONAL_FWD(ab, False)
-    assert y.shape == (2, 7, 9) and y.is_contiguous()
+    fp32, bf16, causal = False, True, True
+    y = kernels._OP_RATIONAL_FWD(ab, fp32)  # pyright: ignore[reportPrivateUsage]
+    assert y.shape == (2, 7, 9)
+    assert y.is_contiguous()
     (gab,) = torch.autograd.grad(y.sum(), ab)
     assert gab.shape == ab.shape
-    mixed = kernels._OP_RATIONAL_FWD(ab, True)
-    assert mixed.shape == y.shape and mixed.dtype == torch.bfloat16
-    dab = kernels._OP_RATIONAL_BWD(ab, y, True)
-    assert dab.shape == ab.shape and dab.dtype == torch.bfloat16
+    mixed = kernels._OP_RATIONAL_FWD(ab, bf16)  # pyright: ignore[reportPrivateUsage]
+    assert mixed.shape == y.shape
+    assert mixed.dtype == torch.bfloat16
+    dab = kernels._OP_RATIONAL_BWD(ab, y, bf16)  # pyright: ignore[reportPrivateUsage]
+    assert dab.shape == ab.shape
+    assert dab.dtype == torch.bfloat16
     q = ab.transpose(1, 2)
     k = torch.empty(2, 5, 7, device="meta", requires_grad=True)
-    d = kernels._OP_EXACT_DIST_FWD(q, k, True)
+    d = kernels._OP_EXACT_DIST_FWD(q, k, causal)  # pyright: ignore[reportPrivateUsage]
     assert d.shape == (2, 18, 5)
     gq, gk = torch.autograd.grad(d.sum(), (q, k))
-    assert gq.shape == q.shape and gk.shape == k.shape
-    assert gq.is_contiguous() and gk.is_contiguous()
+    assert gq.shape == q.shape
+    assert gk.shape == k.shape
+    assert gq.is_contiguous()
+    assert gk.is_contiguous()
 
 
 def test_alg_swiglu_packed_parity_gradcheck_and_pure_audit() -> None:
@@ -352,7 +362,7 @@ def test_exact_pairwise_dist_sq_cancellation_free_and_chunked(
 
 
 @pytest.mark.parametrize(("width", "causal"), [(92, True), (92, False), (35, True), (16, False)])
-def test_distance_tiles_and_strides_against_fp64(width: int, causal: bool) -> None:
+def test_distance_tiles_and_strides_against_fp64(width: int, *, causal: bool) -> None:
     seed_all(135)
     q = 1000 + 3 * torch.randn(2, 19, width)
     k = 1000 + 3 * torch.randn(2, 41, width)
@@ -368,7 +378,7 @@ def test_distance_tiles_and_strides_against_fp64(width: int, causal: bool) -> No
     if causal:
         ref = ref.tril()
     if _INTERPRET:
-        out = kernels._OP_EXACT_DIST_FWD(q.requires_grad_(), k.requires_grad_(), causal)
+        out = kernels._OP_EXACT_DIST_FWD(q.requires_grad_(), k.requires_grad_(), causal)  # pyright: ignore[reportPrivateUsage]
         sequential = torch.zeros_like(out)
         for feature in range(width):
             sequential += (q[:, :, None, feature] - k[:, None, :, feature]).square()
@@ -418,15 +428,18 @@ def test_stage2b_causal_scalar_attention_matches_full_diagnostics() -> None:
         attn_kernel="algebraic", gate_mode="algebraic", readout_mode="alg_gap",
         emergent_frame_dim=8, use_bipolar_roles=False, use_spatial_frame=True,
     )
-    attn = AROLanguageModel(cfg)._typed_layers[0].attn
+    attn = AROLanguageModel(cfg).aro_layers[0].attn
     x, s = torch.randn(2, 9, 4, 8), torch.randn(2, 9, 16)
     params = tuple(attn.parameters())
     with aro_runtime_mode("stage2b"):
         y, z = attn.forward(x, s)
         ref_y, ref_z, diag = attn.forward_with_diagnostics(x, s)
-        assert z is not None and ref_z is not None
-        assert torch.equal(y, ref_y) and torch.equal(z, ref_z)
-        assert diag.d_hat.triu(1).any() and not diag.alpha.triu(1).any()
+        assert z is not None
+        assert ref_z is not None
+        assert torch.equal(y, ref_y)
+        assert torch.equal(z, ref_z)
+        assert diag.d_hat.triu(1).any()
+        assert not diag.alpha.triu(1).any()
         actual = torch.autograd.grad(y.sum() + z.sum(), params)
         expected = torch.autograd.grad(ref_y.sum() + ref_z.sum(), params)
         for got, ref in zip(actual, expected, strict=True):
@@ -753,16 +766,19 @@ def test_projection_default_and_capture_pack_preserve_fp32(monkeypatch: pytest.M
             assert torch.equal(ref_loss, loss)
             backward_loss(loss)
             for p, q in zip(ref.parameters(), model.parameters(), strict=True):
-                assert p.grad is not None and q.grad is not None and torch.equal(p.grad, q.grad)
+                assert p.grad is not None
+                assert q.grad is not None
+                assert torch.equal(p.grad, q.grad)
             for opt in opts:
                 step_optimizer(opt)
     assert torch.equal(ref.forward_pure_probs(ids), model.forward_pure_probs(ids))
-    for name, value in model.state_dict().items():
-        assert torch.equal(value, ref.state_dict()[name])
+    reference = cast("dict[str, torch.Tensor]", ref.state_dict())
+    for name, value in cast("dict[str, torch.Tensor]", model.state_dict()).items():
+        assert torch.equal(value, reference[name])
 
 
 @pytest.mark.parametrize("extended", [False, True])
-def test_selective_bf16_boundaries(extended: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_selective_bf16_boundaries(monkeypatch: pytest.MonkeyPatch, *, extended: bool) -> None:
     seed_all(42)
     cfg = replace(_rf_config(), projection_precision="bf16_b" if extended else "bf16_a")
     assert AROLMConfig.from_dict(asdict(cfg), strict=True) == cfg
@@ -780,20 +796,23 @@ def test_selective_bf16_boundaries(extended: bool, monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr("aro.layers.scalar_projection", observe)
     probs, audit = audit_pure_forward_ops(lambda: model.forward_pure_probs(ids), expected_dtype=torch.float32)
-    assert not audit.transcendental_ops and probs.dtype == torch.float32
+    assert not audit.transcendental_ops
+    assert probs.dtype == torch.float32
     attention = [(36, 16), (16, 20)] if extended else []
-    assert seen == (attention + [(128, 16), (16, 64)]) * cfg.n_layers
+    assert seen == ([*attention, (128, 16), (16, 64)]) * cfg.n_layers
     opt = torch.optim.AdamW(model.parameters())
     with model.packed_qkv_for_capture():
         loss = model.forward_loss(ids, ids + 1)
-        assert loss.dtype == torch.float32 and bool(torch.isfinite(loss))
+        assert loss.dtype == torch.float32
+        assert bool(torch.isfinite(loss))
         backward_loss(loss)
     step_optimizer(opt)
     for p in model.parameters():
-        assert p.grad is not None and p.grad.dtype == p.dtype == torch.float32
+        assert p.grad is not None
+        assert p.grad.dtype == p.dtype == torch.float32
         assert bool(torch.isfinite(p.grad).all())
         for key in ("exp_avg", "exp_avg_sq"):
-            assert opt.state[p][key].dtype == torch.float32
+            assert cast("torch.Tensor", opt.state[p][key]).dtype == torch.float32
 
 
 def test_selective_bf16_fp32_mm_and_backward() -> None:
@@ -826,10 +845,12 @@ def test_bf16_rational_ffn_cast_boundaries(monkeypatch: pytest.MonkeyPatch) -> N
     def launch(
         packed: torch.Tensor, dh: torch.Tensor | None = None, *, bf16_output: bool
     ) -> torch.Tensor:
-        assert bf16_output and packed.dtype == torch.float32
+        assert bf16_output
+        assert packed.dtype == torch.float32
         assert torch.equal(packed, ab.view_as(packed))
         if dh is not None:
-            assert dh.dtype == torch.float32 and torch.equal(dh, dh_ref.view_as(dh))
+            assert dh.dtype == torch.float32
+            assert torch.equal(dh, dh_ref.view_as(dh))
         # Triton 3.9's CPU interpreter truncates implicit BF16 stores.
         # Use PyTorch's round-to-nearest cast to model the CUDA store.
         if _INTERPRET:
@@ -837,13 +858,18 @@ def test_bf16_rational_ffn_cast_boundaries(monkeypatch: pytest.MonkeyPatch) -> N
         value = hidden if dh is None else dab_ref
         return value.detach().flatten(0, 1).bfloat16()
 
-    monkeypatch.setattr(kernels, "_can_use_triton_fp32_cuda", lambda t: True)
+    def enable(_t: torch.Tensor) -> bool:
+        return True
+
+    monkeypatch.setattr(kernels, "_can_use_triton_fp32_cuda", enable)
     monkeypatch.setattr(kernels, "launch_rational_swiglu_packed", launch)
     out = kernels.try_bf16_rational_ffn(x, w12, w3)
-    assert out is not None and torch.equal(out, ref)
+    assert out is not None
+    assert torch.equal(out, ref)
     actual = torch.autograd.grad(out, (x, w12, w3), grad)
     for got, target in zip(actual, expected, strict=True):
-        assert got.dtype == torch.float32 and torch.equal(got, target)
+        assert got.dtype == torch.float32
+        assert torch.equal(got, target)
 
 
 @pytest.mark.parametrize(("batch", "tail"), [(1, 1), (1, 3), (2, 5), (2, 40)])
@@ -857,7 +883,7 @@ def test_paired_tail_matches_independent_sessions(
     off = StaticInferenceSession(model, disable_witness=True)
     expected = on.forward_tail_log_probs(ids, n_tail=tail), off.forward_tail_log_probs(ids, n_tail=tail)
     calls = 0
-    run = on._run_backbone_full
+    run = on._run_backbone_full  # pyright: ignore[reportPrivateUsage]
 
     def counted(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         nonlocal calls
@@ -867,7 +893,7 @@ def test_paired_tail_matches_independent_sessions(
     monkeypatch.setattr(on, "_run_backbone_full", counted)
     actual = on.forward_tail_log_probs_paired(ids, n_tail=tail)
     assert calls == 1
-    assert all(torch.equal(a, b) for a, b in zip(expected, actual, strict=True))
+    assert all(map(torch.equal, expected, actual, strict=True))
     with pytest.raises(ValueError, match="witness-enabled"):
         _ = off.forward_tail_log_probs_paired(ids)
 
@@ -875,26 +901,33 @@ def test_paired_tail_matches_independent_sessions(
 def test_adamw_chunk_coverage_and_alignment() -> None:
     block = _triton_ops.ADAMW_BLOCK_SIZE
     sizes = [1, block - 1, block, block + 1, 2 * block]
-    active = []
+    active: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     for n in sizes:
         p = torch.empty(n + 1)[1:]
         active.append((p, torch.empty(n), torch.empty(n), torch.empty(n)))
-    table = kernels._build_adamw_launch_table(active, torch.device("cpu"))
+    table = kernels._build_adamw_launch_table(active, torch.device("cpu"))  # pyright: ignore[reportPrivateUsage]
     ptrs, _, _, _, numels, indices, offsets = table.tables
-    assert numels.tolist() == sizes
-    assert all(ptr % 16 == 4 for ptr in ptrs.tolist())
+    assert numels.numpy().tolist() == sizes
+    assert all(ptr % 16 == 4 for ptr in cast("list[int]", ptrs.numpy().tolist()))
     assert table.total_chunks == 7
-    assert indices.tolist() == [0, 1, 2, 3, 3, 4, 4]
-    assert offsets.tolist() == [0, 0, 0, 0, block, 0, block]
+    assert indices.numpy().tolist() == [0, 1, 2, 3, 3, 4, 4]
+    assert offsets.numpy().tolist() == [0, 0, 0, 0, block, 0, block]
 
 
 @pytest.mark.skipif(not _INTERPRET, reason="Requires Triton CPU interpreter")
 @pytest.mark.parametrize(("decay", "beta1"), [(0.0, 0.9), (0.03325444, 0.25)])
 def test_interpreted_adamw_oracle(monkeypatch: pytest.MonkeyPatch, decay: float, beta1: float) -> None:
     seed_all(143)
-    monkeypatch.setattr(kernels, "_is_triton_adamw_tensor_pair", lambda p, grad: True)
+
+    def enable(_p: torch.Tensor, _grad: torch.Tensor) -> bool:
+        return True
+
+    def device(_dev: object) -> nullcontext[None]:
+        return nullcontext()
+
+    monkeypatch.setattr(kernels, "_is_triton_adamw_tensor_pair", enable)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "device", device)
     ps = [torch.nn.Parameter(torch.randn(1027)), torch.nn.Parameter(torch.randn(515)[1:])]
     copies = [torch.nn.Parameter(p.detach().clone()) for p in ps]
     cand = StrictFusedAdamW(ps, weight_decay=decay, betas=(beta1, 0.999))
@@ -902,18 +935,19 @@ def test_interpreted_adamw_oracle(monkeypatch: pytest.MonkeyPatch, decay: float,
     for _ in range(3):
         for p, q in zip(ps, copies, strict=True):
             p.grad = q.grad = torch.randn_like(p)
-        ref.step()
-        cand.step()
+        step_optimizer(ref)
+        step_optimizer(cand)
         for p, q in zip(ps, copies, strict=True):
             torch.testing.assert_close(p, q, atol=1e-6, rtol=0)
             for name in ("exp_avg", "exp_avg_sq", "step"):
                 torch.testing.assert_close(cand.state[p][name], ref.state[q][name], atol=1e-6, rtol=0)
-    assert cand.triton_step_count == 3 and cand.fallback_step_count == 0
+    assert cand.triton_step_count == 3
+    assert cand.fallback_step_count == 0
 
 
 def test_adamw_scalar_rounding_matches_cpu_tensor() -> None:
     for x in (0.0, -0.0, 1.0 - 0.03325444 * 0.0005, 1.0 - 0.999, 1e-8, 1e-42, -0.006 / 0.1):
-        assert _triton_ops._f32_scalar(x).hex() == float(torch.tensor(x, dtype=torch.float32)).hex()
+        assert _triton_ops._f32_scalar(x).hex() == float(torch.tensor(x, dtype=torch.float32)).hex()  # pyright: ignore[reportPrivateUsage]
 
 
 def test_distance_backward_preserves_transposed_gradient(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -925,10 +959,11 @@ def test_distance_backward_preserves_transposed_gradient(monkeypatch: pytest.Mon
         a: torch.Tensor, b: torch.Tensor, g: torch.Tensor, *, causal: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert not causal
-        assert g is grad and g.transpose(1, 2).is_contiguous()
+        assert g is grad
+        assert g.transpose(1, 2).is_contiguous()
         return exact_pairwise_dist_sq_bwd_direct_ref(a, b, g)
 
     monkeypatch.setattr(kernels, "launch_exact_pairwise_dist_sq_bwd", launch)
-    got = kernels._impl_exact_pairwise_dist_sq_bwd(q, k, grad, False)
+    got = kernels._impl_exact_pairwise_dist_sq_bwd(q, k, grad, causal=False)  # pyright: ignore[reportPrivateUsage]
     ref = exact_pairwise_dist_sq_bwd_direct_ref(q, k, grad.contiguous())
-    assert all(torch.equal(a, b) for a, b in zip(got, ref, strict=True))
+    assert all(map(torch.equal, got, ref, strict=True))

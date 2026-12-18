@@ -503,6 +503,19 @@ py_test(
 )
 
 py_test(
+    name = "test_public_eval",
+    size = "small",
+    srcs = ["test_public_eval.py"],
+    deps = [
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:public_eval",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_qualify",
     size = "small",
     srcs = ["test_qualify.py"],
@@ -670,6 +683,7 @@ pyright_test(
         ":test_phase3_core",
         ":test_phase3_reasoning",
         ":test_pr4_architectures",
+        ":test_public_eval",
         ":test_qualify",
         ":test_recursive_adapt",
         ":test_recursive_mediator",

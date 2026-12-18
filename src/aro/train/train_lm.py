@@ -182,6 +182,7 @@ class StridedBlock:
     reader_version: str = "strided_v1"
 
     def __post_init__(self) -> None:
+        """Reject invalid shapes, provenance or content identifiers."""
         if self.reader_version != "strided_v1" or min(self.streams, self.seq_len) <= 0:
             raise ValueError("Unsupported reader or invalid batch shape")
         if self.usable_updates <= 0 or self.block_id < 0:
@@ -196,6 +197,7 @@ class StridedBlock:
 
     @property
     def usable_updates(self) -> int:
+        """Count full updates with room for the last next-token target."""
         return (self.token_count - 1) // (self.streams * self.seq_len)
 
     @property
@@ -239,7 +241,8 @@ class BlockManifest:
     blocks: tuple[StridedBlock, ...] = (FINEWEB_BLOCK_ZERO,)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.blocks, tuple) or not self.blocks:
+        """Check the immutable manifest chain and fixed stream geometry."""
+        if not isinstance(cast("object", self.blocks), tuple) or not self.blocks:
             raise ValueError("Expected a nonempty immutable block sequence")
         first = self.blocks[0]
         previous = None
@@ -259,9 +262,11 @@ class BlockManifest:
             seen.add(block.binary_sha256)
 
     def append(self, block: StridedBlock) -> BlockManifest:
+        """Extend the chain without changing previous checkpoint hashes."""
         return BlockManifest((*self.blocks, block))
 
     def locate(self, global_update: int) -> tuple[int, int]:
+        """Map a global update to a block and a zero-based update within it."""
         local = global_update
         for block in self.blocks:
             if 0 <= local < block.usable_updates:
@@ -270,16 +275,19 @@ class BlockManifest:
         raise IndexError(f"Update {global_update} outside corpus")
 
 
+_DEFAULT_MANIFEST = BlockManifest()
+
+
 class StridedBlockReader:
     """Verify each binary once on first use and never derive stride across block boundaries."""
 
-    def __init__(self, root: Path, manifest: BlockManifest = BlockManifest()) -> None:
-        self.root = root
-        self.manifest = manifest
+    def __init__(self, root: Path, manifest: BlockManifest = _DEFAULT_MANIFEST) -> None:
+        """Open a lazy reader rooted at the corpus directory."""
+        self.root: Path = root
+        self.manifest: BlockManifest = manifest
         self._mapped: dict[int, Tensor] = {}
 
-    def batch(self, global_update: int) -> tuple[Tensor, Tensor]:
-        block_id, local = self.manifest.locate(global_update)
+    def _tokens(self, block_id: int) -> Tensor:
         block = self.manifest.blocks[block_id]
         if block_id not in self._mapped:
             path = self.root / block.filename
@@ -292,8 +300,45 @@ class StridedBlockReader:
             if block_id and int(data[0]) != 0:
                 raise ValueError("Appended block must begin with EOD, never resume a truncated document")
             self._mapped[block_id] = data
-        xb, yb, _ = next_strided_packed_batch(self._mapped[block_id], local, block.streams, block.seq_len)
+        return self._mapped[block_id]
+
+    def batch(self, global_update: int) -> tuple[Tensor, Tensor]:
+        """Read inputs and shifted targets from the verified block."""
+        block_id, local = self.manifest.locate(global_update)
+        block = self.manifest.blocks[block_id]
+        xb, yb, _ = next_strided_packed_batch(self._tokens(block_id), local, block.streams, block.seq_len)
         return xb, yb
+
+    def long_context_batch(
+        self, global_update: int, *, start_update: int, end_update: int, seq_len: int
+    ) -> tuple[Tensor, Tensor]:
+        """Regroup a half-open interval within one block into longer packed windows.
+
+        For length multiplier k, read k consecutive chunks from each original
+        stream, taking a different subset of streams on each of k updates.
+        The ordered pairs within a stream and total targets per update survive.
+        Update order changes within each group. Use complete groups only and
+        bind the interval, length and actual batch in a separate fork receipt.
+        This does not reset state at EOD or implement document masking.
+        """
+        if not start_update <= global_update < end_update:
+            raise IndexError("Update outside the long-context interval")
+        block_id, first = self.manifest.locate(start_update)
+        if self.manifest.locate(end_update - 1)[0] != block_id:
+            raise ValueError("Long-context interval crosses a block boundary")
+        block = self.manifest.blocks[block_id]
+        factor, remainder = divmod(seq_len, block.seq_len)
+        if factor < 1 or remainder or block.streams % factor or (end_update - start_update) % factor:
+            raise ValueError("Expected complete groups of streams and updates for this sequence length")
+        rows = block.streams // factor
+        group, part = divmod(global_update - start_update, factor)
+        stride = block.usable_updates * block.seq_len
+        offset = part * rows * stride + first * block.seq_len + group * seq_len
+        data = self._tokens(block_id)
+        windows = data.as_strided(
+            (rows, seq_len + 1), (stride, 1), storage_offset=data.storage_offset() + offset
+        ).to(torch.long)
+        return windows[:, :-1], windows[:, 1:]
 
     def checkpoint(self, global_update: int) -> dict[str, object]:
         """Bind the next batch to its original manifest prefix, even after appends."""

@@ -78,6 +78,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from aro.train.train_lm import StridedBlock
+
 
 def test_phase3_tokenizer_byte_exact_and_prefix_truncation(tmp_path: Path) -> None:
     """Verify exact UTF-8 byte prefixing, literal EOD handling, and partial multibyte counts."""
@@ -276,6 +278,46 @@ def test_exact_doc_panel_eval_matches_serial_and_bootstrap() -> None:
         _ = paired_doc_ratio_bootstrap([], fb.docs)
     with pytest.raises(ValueError, match="Mismatched"):
         _ = paired_doc_ratio_bootstrap([ExactDocScore("x", 1, 2, 1.0)], [ExactDocScore("y", 1, 2, 1.0)])
+
+
+def test_paired_bpb_across_tokenizers() -> None:
+    """Match the bytes actually scored, even for a prefix ending mid-character."""
+    seed_all(42)
+    model = AROLanguageModel(AROLMConfig(
+        vocab_size=32, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2, scalar_dim=8,
+    ))
+    cfg = ExactPanelEvalConfig(eod_id=0, seq_len=4, byte_table=(b"", b"a", b"\xc3", b"a\xc3", b"b\xc3"))
+    doc = ExactEvalDocument("prefix", "src", "same", (1, 2), 2, 2)
+
+    def score(d: ExactEvalDocument) -> tuple[ExactDocScore, ...]:
+        return evaluate_exact_doc_panel(model, [d], cfg, device=torch.device("cpu")).docs
+
+    a = score(doc)
+    b = score(replace(doc, token_ids=(3,), num_text_targets=1))
+    result = paired_doc_ratio_bootstrap(a, b, bpb_only=True)
+    assert not any("nll" in key for key in result)
+    expected = (a[0].sum_nll - b[0].sum_nll) / (2 * math.log(2))
+    assert result["diff_bpb"] == result["diff_bpb_ci95_lo"] == result["diff_bpb_ci95_hi"] == expected
+    with pytest.raises(ValueError, match="target counts"):
+        _ = paired_doc_ratio_bootstrap(a, b)
+    other = score(replace(doc, token_ids=(4,), num_text_targets=1))
+    with pytest.raises(ValueError, match="alignment"):
+        _ = paired_doc_ratio_bootstrap(b, other, bpb_only=True)
+    with pytest.raises(ValueError, match="alignment"):
+        _ = paired_doc_ratio_bootstrap(a, [replace(a[0], num_utf8_bytes=1)])
+    legacy = [replace(a[0], scored_bytes_sha256=None)]
+    with pytest.raises(ValueError, match="digest"):
+        _ = paired_doc_ratio_bootstrap(legacy, legacy, bpb_only=True)
+    with pytest.raises(ValueError, match="unique"):
+        _ = paired_doc_ratio_bootstrap(a * 2, a * 2)
+    with pytest.raises(ValueError, match="Invalid counts"):
+        _ = paired_doc_ratio_bootstrap(a, [replace(a[0], sum_nll=math.nan)])
+    with pytest.raises(ValueError, match="target count"):
+        _ = score(replace(doc, num_text_targets=1))
+    with pytest.raises(ValueError, match="byte count"):
+        _ = score(replace(doc, num_utf8_bytes=3))
+    with pytest.raises(ValueError, match="special token"):
+        _ = score(replace(doc, token_ids=(0, 1)))
 
 
 def test_step2_strata_and_causal_edits() -> None:
@@ -760,7 +802,7 @@ def test_exact_doc_panel_overflow_safe_uncapped_ppl(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.parametrize(("dtype", "wide"), [(torch.float32, False), (torch.float32, True), (torch.float64, True)])
-def test_dev_window_reductions_are_exact(dtype: torch.dtype, wide: bool) -> None:
+def test_dev_window_reductions_are_exact(dtype: torch.dtype, *, wide: bool) -> None:
     seed_all(93)
     lengths = [128, 1, 77, 5, 99]
     y = torch.randint(0, 30, (5, 128))
@@ -781,15 +823,18 @@ def test_dev_window_reductions_are_exact(dtype: torch.dtype, wide: bool) -> None
     assert torch.equal(reduce_dev_windows(values, y, pred, lengths, mask), torch.stack(expected))
 
 
-def test_strided_manifest_schedule_and_append(tmp_path: Path) -> None:
+def test_strided_manifest_schedule() -> None:
     b = FINEWEB_BLOCK_ZERO
     assert b.usable_updates == 48_828
     assert b.schedule_sha256(14_650) == "0497f008ec83f7f5ccbd1d55bdc9e4bc46800a552902aa132c70db0137344709"
     assert b.schedule_sha256(43_950) == "a60782e945ccde27897d04a75092ad008ed6f05460dbe5c9202e6f83f0912d29"
     with pytest.raises(ValueError, match="wrap"):
         _ = b.schedule_sha256(48_829)
-    blocks = []
-    data = []
+
+
+def _make_blocks(tmp_path: Path) -> tuple[list[StridedBlock], list[torch.Tensor]]:
+    blocks: list[StridedBlock] = []
+    data: list[torch.Tensor] = []
     for i, count in enumerate((99, 68)):
         tokens = (torch.arange(count) * (i + 1)).to(torch.uint16)
         data.append(tokens)
@@ -797,10 +842,15 @@ def test_strided_manifest_schedule_and_append(tmp_path: Path) -> None:
         name = f"train{i}.bin"
         _ = (tmp_path / name).write_bytes(raw)
         blocks.append(replace(
-            b, block_id=i, filename=name, binary_sha256=hashlib.sha256(raw).hexdigest(),
+            FINEWEB_BLOCK_ZERO, block_id=i, filename=name, binary_sha256=hashlib.sha256(raw).hexdigest(),
             token_count=count, streams=4, seq_len=4,
             previous_manifest_sha256=None if i == 0 else blocks[0].manifest_sha256,
         ))
+    return blocks, data
+
+
+def test_strided_manifest_append(tmp_path: Path) -> None:
+    blocks, data = _make_blocks(tmp_path)
     original = BlockManifest((blocks[0],))
     prefix = StridedBlockReader(tmp_path, original).checkpoint(5)
     extended = original.append(blocks[1])
@@ -812,7 +862,8 @@ def test_strided_manifest_schedule_and_append(tmp_path: Path) -> None:
         assert extended.locate(i) == (block_id, local)
         x, y, _ = next_strided_packed_batch(data[block_id], local, 4, 4)
         xb, yb = reader.batch(i)
-        assert torch.equal(x, xb) and torch.equal(y, yb)
+        assert torch.equal(x, xb)
+        assert torch.equal(y, yb)
     for invalid in (-1, 10):
         with pytest.raises(IndexError):
             _ = reader.batch(invalid)
@@ -830,31 +881,79 @@ def test_strided_manifest_schedule_and_append(tmp_path: Path) -> None:
         _ = StridedBlockReader(tmp_path, original.append(bad)).batch(6)
 
 
-@pytest.mark.parametrize("steps", [1, 3])
-def test_graph_capture_first_backward_owns_grads(monkeypatch: pytest.MonkeyPatch, steps: int) -> None:
-    class Stream:
-        def wait_stream(self, other: object) -> None:
+@pytest.mark.parametrize(("start", "end", "factor"), [(0, 6, 1), (1, 5, 2), (2, 6, 4), (6, 10, 2)])
+def test_long_context_preserves_original_streams(tmp_path: Path, start: int, end: int, factor: int) -> None:
+    blocks, _ = _make_blocks(tmp_path)
+    reader = StridedBlockReader(tmp_path, BlockManifest(tuple(blocks)))
+    for base in range(start, end, factor):
+        expected = [reader.batch(i) for i in range(base, base + factor)]
+        actual = [
+            reader.long_context_batch(i, start_update=start, end_update=end, seq_len=4 * factor)
+            for i in reversed(range(base, base + factor))
+        ]
+        for x, y in actual:
+            assert x.shape == y.shape == (4 // factor, 4 * factor)
+            assert torch.equal(x[:, 1:], y[:, :-1])
+        for col in (0, 1):
+            original = torch.cat([pair[col] for pair in expected], dim=1)
+            longer = torch.cat([pair[col] for pair in reversed(actual)])
+            assert torch.equal(original, longer)
+
+
+def test_long_context_rejects_partial_groups_and_cross_block_reads(tmp_path: Path) -> None:
+    blocks, _ = _make_blocks(tmp_path)
+    reader = StridedBlockReader(tmp_path, BlockManifest(tuple(blocks)))
+    for length in (0, 6, 12, 32):
+        with pytest.raises(ValueError, match="complete groups"):
+            _ = reader.long_context_batch(1, start_update=1, end_update=5, seq_len=length)
+    with pytest.raises(ValueError, match="complete groups"):
+        _ = reader.long_context_batch(1, start_update=1, end_update=4, seq_len=8)
+    with pytest.raises(ValueError, match="block boundary"):
+        _ = reader.long_context_batch(5, start_update=4, end_update=8, seq_len=8)
+    with pytest.raises(IndexError, match="interval"):
+        _ = reader.long_context_batch(5, start_update=1, end_update=5, seq_len=8)
+
+
+def _mock_graph_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Graph:
+        def replay(self) -> None:
             pass
 
+    class Stream:
+        def wait_stream(self, _other: object) -> None:
+            pass
+
+    def stream(**_kwargs: object) -> Stream:
+        return Stream()
+
+    def context(_obj: object) -> nullcontext[None]:
+        return nullcontext()
+
+    monkeypatch.setattr(torch.cuda, "Stream", stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", stream)
+    monkeypatch.setattr(torch.cuda, "stream", context)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(torch.cuda, "graph", context)
+
+
+@pytest.mark.parametrize("steps", [1, 3])
+def test_graph_capture_first_backward_owns_grads(monkeypatch: pytest.MonkeyPatch, steps: int) -> None:
+    _mock_graph_capture(monkeypatch)
     p = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
     unused = torch.nn.Parameter(torch.ones(1))
     opt = torch.optim.AdamW([p, unused])
     p.grad = torch.full_like(p, 1e4)
     unused.grad = torch.ones_like(unused)
-    seen = []
+    seen: list[torch.Tensor | None] = []
 
     def loss(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         seen.append(p.grad)
         return ((p * x) - y).sum()
 
-    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: Stream())
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda **kwargs: Stream())
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
-    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
-    monkeypatch.setattr(torch.cuda, "graph", lambda graph: nullcontext())
     x = torch.tensor([3.0, -6.0])
     _ = CudaGraphStepRunner(loss, opt, (x, x), grad_accum_steps=steps)
-    assert seen[0] is None and seen[2:4] == [None, None]
+    assert seen[0] is None
+    assert seen[2:4] == [None, None]
     assert (seen[1] is not None) == (steps > 1)
     assert unused.grad is None
     if steps > 1:
@@ -862,13 +961,21 @@ def test_graph_capture_first_backward_owns_grads(monkeypatch: pytest.MonkeyPatch
     assert torch.equal(p.grad, x * ((2 if steps > 1 else 1) / steps))
 
 
-def test_graph_host_input_copy_reuses_static_buffers() -> None:
-    runner = object.__new__(CudaGraphStepRunner)
-    x = torch.empty((3, 8), dtype=torch.long)
-    y = torch.empty_like(x)
-    runner._static_xb, runner._static_yb = x, y
+def test_graph_host_input_copy_reuses_static_buffers(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_graph_capture(monkeypatch)
+    captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+    p = torch.nn.Parameter(torch.ones(1))
+
+    def loss(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        captured.append((x, y))
+        return p.sum()
+
+    sample = torch.zeros((3, 8), dtype=torch.long)
+    runner = CudaGraphStepRunner(loss, torch.optim.AdamW([p]), (sample, sample))
+    x, y = captured[-1]
     for step in (0, 1):
         xb, yb, _ = next_strided_packed_batch(torch.arange(100), step, 3, 8)
         assert not xb.is_contiguous()
-        runner._copy_inputs(xb, yb)
-        assert torch.equal(x, xb) and torch.equal(y, yb)
+        _ = runner.forward_backward(xb, yb)
+        assert torch.equal(x, xb)
+        assert torch.equal(y, yb)

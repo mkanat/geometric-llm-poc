@@ -1,0 +1,695 @@
+"""Standard public benchmark evaluator for ARO-WF checkpoints (strict FP32).
+
+Scores any ARO-WF master checkpoint on the standard small-LLM public eval suite:
+  - LAMBADA (OpenAI test): exact greedy final-word accuracy, NLL, PPL, UTF-8 BPB
+  - HellaSwag (val), PIQA (val), ARC-Easy (test), ARC-Challenge (test),
+    SciQ (test), WinoGrande (val): acc, byte-normalized acc_norm, gold UTF-8 BPB
+  - WikiText-103 (raw test): matched-target zero-shot UTF-8 BPB, NLL, and PPL
+    across L in {128, 256, 512, 1024} (Witness ON & OFF)
+
+Usage:
+  uv run modal run src/aro/train/public_eval.py \
+    --checkpoint phase3/stage7_150m/rf-s42-v5/bf16_b/artifacts/1d43cf911beb4b08b7b690ef5a7aac07/43950/master.pt \
+    --checkpoint-sha256 ffd4e0c866f614a8d41e1a1c24614e36e5e0f99a3b3a766c358e88bb207ec278 \
+    --run-id rf-s42-v5-180m
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import math
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+import modal
+import torch
+
+from aro.data.phase3_corpus import load_phase3_tokenizer
+from aro.inference import StaticInferenceSession
+from aro.kernels import aro_runtime_mode
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.nn_utils import configure_highest_precision
+from aro.train import modal_train as mt
+from aro.train.modal_campaign import atomic_write_json
+from aro.train.train_lm import FINEWEB_BLOCK_ZERO
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from tokenizers import Tokenizer
+
+type JsonObject = dict[str, object]
+
+DEFAULT_TOKENIZER_REL = "scaling_v3/tokenizer_p3_fineweb_4096.json"
+DEFAULT_TASKS: tuple[str, ...] = (
+    "lambada_openai",
+    "hellaswag",
+    "piqa",
+    "arc_easy",
+    "arc_challenge",
+    "sciq",
+    "winogrande",
+    "wikitext103",
+)
+CACHE_DIR = Path(mt.REMOTE_RUNS_MOUNT) / "public_eval_cache/v1"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+RESULTS_DIR = REPO_ROOT / "results/public_evals"
+
+app = modal.App("aro-public-benchmarks")
+image = mt.build_modal_image().uv_pip_install("datasets==3.6.0", "pyarrow==19.0.1")
+runs_vol = modal.Volume.from_name(mt.RUNS_VOLUME_NAME, create_if_missing=False, version=2)
+data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=False, version=2)
+
+
+@dataclass(frozen=True, slots=True)
+class ChoiceExample:
+    """One multiple-choice log-likelihood benchmark item."""
+
+    prompt: str
+    choices: tuple[str, ...]
+    answer: int
+
+
+@dataclass(frozen=True, slots=True)
+class LambadaExample:
+    """One LAMBADA last-word prediction benchmark item."""
+
+    prompt: str
+    target: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedSpan:
+    orig_idx: int
+    full_ids: list[int]
+    start: int
+
+
+def stable_digest(obj: object) -> str:
+    """Compute a deterministic SHA-256 digest of a JSON-serializable payload."""
+    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def encode_continuation_span(tok: Tokenizer, prompt: str, continuation: str) -> tuple[list[int], int]:
+    """Tokenize prompt + continuation across arbitrary BPE merge boundaries.
+
+    Returns ``(full_ids, start_index)`` where ``full_ids[start_index:]`` covers the
+    continuation (including any boundary token merged with the end of ``prompt``,
+    matching standard ``lm-evaluation-harness`` prefix-subtraction semantics).
+    """
+    prompt_ids = list(tok.encode(prompt, add_special_tokens=False).ids)
+    full_ids = list(tok.encode(prompt + continuation, add_special_tokens=False).ids)
+    if not full_ids:
+        msg = "empty full tokenization"
+        raise ValueError(msg)
+    prefix_len = 0
+    limit = min(len(prompt_ids), len(full_ids))
+    while prefix_len < limit and prompt_ids[prefix_len] == full_ids[prefix_len]:
+        prefix_len += 1
+    start = min(prefix_len, len(full_ids) - 1)
+    if start < 1:
+        msg = "continuation has no preceding context token"
+        raise ValueError(msg)
+    return full_ids, start
+
+
+def continuation_utf8_bytes(continuation: str) -> int:
+    """Return the strictly positive UTF-8 byte count of a continuation string."""
+    n_bytes = len(continuation.encode("utf-8"))
+    if n_bytes <= 0:
+        msg = "empty continuation bytes"
+        raise ValueError(msg)
+    return n_bytes
+
+
+def load_strict_fp32_master(
+    checkpoint_path: Path,
+    expected_sha256: str,
+    device: torch.device,
+) -> tuple[AROLanguageModel, JsonObject]:
+    """Load an ARO-WF master checkpoint in strict FP32 and verify its SHA-256."""
+    with checkpoint_path.open("rb") as stream:
+        actual_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        if expected_sha256 and actual_sha != expected_sha256:
+            msg = f"checkpoint SHA mismatch: {actual_sha} != {expected_sha256}"
+            raise ValueError(msg)
+        _ = stream.seek(0)
+        raw = cast("dict[str, object]", torch.load(stream, map_location="cpu", weights_only=True))
+
+    cfg_raw = dict(cast("dict[str, object]", raw["model_cfg"]))
+    cfg_raw["projection_precision"] = "fp32"
+    cfg = AROLMConfig.from_dict(cfg_raw, profile="checkpoint")
+    state_dict = cast("dict[str, torch.Tensor]", raw["state_dict"])
+    for name, tensor in state_dict.items():
+        if tensor.is_floating_point() and (
+            tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all())
+        ):
+            msg = f"non-FP32 or nonfinite weight in {name}"
+            raise ValueError(msg)
+
+    model = AROLanguageModel(cfg)
+    _ = model.load_state_dict(state_dict, strict=True)
+    model = model.float().to(device).eval()
+    meta: JsonObject = {
+        "checkpoint_sha256": actual_sha,
+        "vocab_size": cfg.vocab_size,
+        "n_layers": cfg.n_layers,
+        "scalar_dim": cfg.scalar_dim,
+        "parameters": sum(p.numel() for p in model.parameters()),
+    }
+    return model, meta
+
+
+def _model_log_probs(model: AROLanguageModel, x: torch.Tensor) -> torch.Tensor:
+    lp = cast("torch.Tensor", model(x))
+    if model.cfg.readout_mode != "alg_gap":
+        lp = lp.log_softmax(dim=-1)
+    if lp.dtype != torch.float32:
+        msg = f"expected FP32 log-probs, got {lp.dtype}"
+        raise ValueError(msg)
+    return lp
+
+
+def _prepare_spans(
+    spans: Sequence[tuple[list[int], int]],
+    max_context_tokens: int,
+) -> list[_PreparedSpan]:
+    prepared: list[_PreparedSpan] = []
+    for idx, (full_ids, start) in enumerate(spans):
+        seq = full_ids
+        pos = start
+        if len(seq) > max_context_tokens:
+            trim = len(seq) - max_context_tokens
+            if trim >= pos:
+                trim = max(0, pos - 1)
+            seq = seq[trim:]
+            pos -= trim
+        prepared.append(_PreparedSpan(idx, seq, pos))
+    prepared.sort(key=lambda item: len(item.full_ids))
+    return prepared
+
+
+def _score_batch(
+    model: AROLanguageModel,
+    batch: Sequence[_PreparedSpan],
+    device: torch.device,
+) -> list[tuple[int, float, bool]]:
+    xs = [torch.tensor(item.full_ids[:-1], dtype=torch.long) for item in batch]
+    x = torch.nn.utils.rnn.pad_sequence(xs, batch_first=True, padding_value=0).to(device)
+    lp = _model_log_probs(model, x)
+    rows: list[tuple[int, float, bool]] = []
+    for row_i, item in enumerate(batch):
+        targets = item.full_ids[item.start :]
+        pos_start = item.start - 1
+        slice_lp = lp[row_i, pos_start : pos_start + len(targets)]
+        tgt = torch.tensor(targets, dtype=torch.long, device=device)
+        total_lp = float(slice_lp.gather(1, tgt[:, None]).squeeze(1).double().sum().item())
+        if not math.isfinite(total_lp):
+            msg = f"nonfinite log-prob at item {item.orig_idx}"
+            raise ValueError(msg)
+        rows.append((item.orig_idx, total_lp, bool(torch.equal(slice_lp.argmax(dim=-1), tgt))))
+    return rows
+
+
+@torch.no_grad()
+def score_token_spans(
+    model: AROLanguageModel,
+    spans: Sequence[tuple[list[int], int]],
+    *,
+    max_batch_tokens: int = 16_384,
+    max_batch_size: int = 64,
+    max_context_tokens: int = 1024,
+) -> tuple[list[float], list[bool]]:
+    """Score log-prob sum and greedy exact-match over each ``(full_ids, start)`` span."""
+    if not spans:
+        return [], []
+    device = next(model.parameters()).device
+    prepared = _prepare_spans(spans, max_context_tokens)
+    sums_out = [0.0] * len(spans)
+    exact_out = [False] * len(spans)
+
+    cursor = 0
+    while cursor < len(prepared):
+        batch: list[_PreparedSpan] = []
+        max_inp = 0
+        while cursor < len(prepared) and len(batch) < max_batch_size:
+            next_max = max(max_inp, len(prepared[cursor].full_ids) - 1)
+            if batch and next_max * (len(batch) + 1) > max_batch_tokens:
+                break
+            batch.append(prepared[cursor])
+            max_inp = next_max
+            cursor += 1
+        for orig_idx, total_lp, matched in _score_batch(model, batch, device):
+            sums_out[orig_idx] = total_lp
+            exact_out[orig_idx] = matched
+
+    return sums_out, exact_out
+
+
+@torch.no_grad()
+def evaluate_choice_task(
+    model: AROLanguageModel,
+    tok: Tokenizer,
+    examples: Sequence[ChoiceExample],
+    *,
+    max_batch_tokens: int = 16_384,
+) -> JsonObject:
+    """Evaluate a multiple-choice task on acc, byte-normalized acc_norm, and gold BPB."""
+    flat_spans = [
+        encode_continuation_span(tok, ex.prompt, choice) for ex in examples for choice in ex.choices
+    ]
+    flat_bytes = [continuation_utf8_bytes(choice) for ex in examples for choice in ex.choices]
+    log_probs, _ = score_token_spans(model, flat_spans, max_batch_tokens=max_batch_tokens)
+
+    correct_raw = correct_norm = gold_tok = gold_bytes = cursor = 0
+    gold_nll_sum = 0.0
+    for ex in examples:
+        k = len(ex.choices)
+        cand_lp = log_probs[cursor : cursor + k]
+        cand_bytes = flat_bytes[cursor : cursor + k]
+        correct_raw += int(max(range(k), key=lambda i: cand_lp[i]) == ex.answer)
+        correct_norm += int(max(range(k), key=lambda i: cand_lp[i] / cand_bytes[i]) == ex.answer)
+        g_idx = cursor + ex.answer
+        gold_nll_sum += -log_probs[g_idx]
+        gold_tok += len(flat_spans[g_idx][0]) - flat_spans[g_idx][1]
+        gold_bytes += flat_bytes[g_idx]
+        cursor += k
+
+    gold_nll = gold_nll_sum / max(gold_tok, 1)
+    return {
+        "n_examples": len(examples),
+        "acc": correct_raw / len(examples),
+        "acc_norm": correct_norm / len(examples),
+        "gold_nll": gold_nll,
+        "gold_ppl": math.exp(min(gold_nll, 80.0)),
+        "gold_bpb": gold_nll_sum / (math.log(2.0) * max(gold_bytes, 1)),
+        "gold_tokens": gold_tok,
+        "gold_utf8_bytes": gold_bytes,
+    }
+
+
+@torch.no_grad()
+def evaluate_lambada(
+    model: AROLanguageModel,
+    tok: Tokenizer,
+    examples: Sequence[LambadaExample],
+    *,
+    max_batch_tokens: int = 16_384,
+) -> JsonObject:
+    """Evaluate LAMBADA exact greedy last-word accuracy, NLL, PPL, and UTF-8 BPB."""
+    spans = [encode_continuation_span(tok, ex.prompt, ex.target) for ex in examples]
+    n_bytes = [continuation_utf8_bytes(ex.target) for ex in examples]
+    log_probs, exact_matches = score_token_spans(model, spans, max_batch_tokens=max_batch_tokens)
+
+    total_nll = -sum(log_probs)
+    total_tokens = sum(len(full) - start for full, start in spans)
+    total_bytes = sum(n_bytes)
+    mean_word_nll = total_nll / len(examples)
+    token_nll = total_nll / max(total_tokens, 1)
+    return {
+        "n_examples": len(examples),
+        "acc": sum(exact_matches) / len(examples),
+        "word_nll": mean_word_nll,
+        "word_ppl": math.exp(min(mean_word_nll, 80.0)),
+        "token_nll": token_nll,
+        "token_ppl": math.exp(min(token_nll, 80.0)),
+        "bpb": total_nll / (math.log(2.0) * max(total_bytes, 1)),
+        "target_tokens": total_tokens,
+        "target_utf8_bytes": total_bytes,
+    }
+
+
+def _score_long_length(
+    session: StaticInferenceSession,
+    eligible: Sequence[tuple[list[int], int]],
+    length: int,
+    tail_tokens: int,
+    device: torch.device,
+) -> JsonObject:
+    total_targets = len(eligible) * tail_tokens
+    total_bytes = sum(b for _, b in eligible)
+    nll_on_sum = 0.0
+    nll_off_sum = 0.0
+    for start_i in range(0, len(eligible), 8):
+        chunk = eligible[start_i : start_i + 8]
+        inputs = torch.tensor(
+            [span[-(length + tail_tokens) : -1] for span, _ in chunk],
+            dtype=torch.long,
+            device=device,
+        )
+        targets = torch.tensor(
+            [span[-tail_tokens:] for span, _ in chunk],
+            dtype=torch.long,
+            device=device,
+        )
+        lp_on, lp_off = session.forward_tail_log_probs_paired(inputs, n_tail=tail_tokens)
+        val_on = float((-lp_on.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item())
+        val_off = float((-lp_off.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item())
+        if not (math.isfinite(val_on) and math.isfinite(val_off)):
+            msg = f"nonfinite long-context NLL at L={length}"
+            raise ValueError(msg)
+        nll_on_sum += val_on
+        nll_off_sum += val_off
+
+    nll_on = nll_on_sum / total_targets
+    nll_off = nll_off_sum / total_targets
+    return {
+        "nll_on": nll_on,
+        "ppl_on": math.exp(min(nll_on, 80.0)),
+        "bpb_on": nll_on_sum / (math.log(2.0) * total_bytes),
+        "nll_off": nll_off,
+        "ppl_off": math.exp(min(nll_off, 80.0)),
+        "bpb_off": nll_off_sum / (math.log(2.0) * total_bytes),
+        "delta_witness_nll": nll_off - nll_on,
+    }
+
+
+@torch.no_grad()
+def evaluate_long_lm_texts(
+    model: AROLanguageModel,
+    tok: Tokenizer,
+    texts: Sequence[str],
+    *,
+    lengths: tuple[int, ...] = (128, 256, 512, 1024),
+    tail_tokens: int = 32,
+) -> JsonObject:
+    """Matched-target zero-shot long-context BPB/NLL/PPL (Witness ON & OFF)."""
+    max_len = max(lengths)
+    eligible: list[tuple[list[int], int]] = []
+    for text in texts:
+        ids = list(tok.encode(text, add_special_tokens=False).ids)
+        if len(ids) < max_len + tail_tokens:
+            continue
+        span = ids[: max_len + tail_tokens]
+        tail_bytes = len(tok.decode(span[-tail_tokens:]).encode("utf-8"))
+        if tail_bytes > 0:
+            eligible.append((span, tail_bytes))
+
+    if not eligible:
+        return {"n_docs": 0, "lengths": {}}
+
+    session = StaticInferenceSession(model)
+    device = next(model.parameters()).device
+    by_len = {
+        str(length): _score_long_length(session, eligible, length, tail_tokens, device)
+        for length in lengths
+    }
+    return {
+        "n_docs": len(eligible),
+        "tail_tokens_per_doc": tail_tokens,
+        "total_targets": len(eligible) * tail_tokens,
+        "total_utf8_bytes": sum(b for _, b in eligible),
+        "lengths": by_len,
+    }
+
+
+def _clean_hellaswag_text(text: str) -> str:
+    cleaned = text.strip()
+    cleaned = cleaned.replace(" [title]", ". ")
+    cleaned = cleaned.replace("[header]", "")
+    cleaned = cleaned.replace("[step]", "")
+    cleaned = cleaned.replace("[substeps]", "")
+    return " ".join(cleaned.split())
+
+
+def _hf_load_dataset(path: str, name: str | None = None, *, split: str) -> Sequence[dict[str, object]]:
+    datasets_mod = importlib.import_module("datasets")
+    loader = cast("Callable[..., Sequence[dict[str, object]]]", datasets_mod.load_dataset)
+    return loader(path, split=split) if name is None else loader(path, name, split=split)
+
+
+def _fetch_lambada() -> list[JsonObject]:
+    items: list[JsonObject] = []
+    for row in _hf_load_dataset("EleutherAI/lambada_openai", "en", split="test"):
+        text = str(row["text"]).rstrip()
+        cut = text.rfind(" ")
+        if cut > 0:
+            items.append({"prompt": text[:cut], "target": text[cut:]})
+    return items
+
+
+def _fetch_hellaswag() -> list[JsonObject]:
+    items: list[JsonObject] = []
+    for row in _hf_load_dataset("Rowan/hellaswag", split="validation"):
+        ctx = _clean_hellaswag_text(
+            f"{row['activity_label']}: {row['ctx_a']} {str(row['ctx_b']).capitalize()}"
+        )
+        endings = cast("Sequence[object]", row["endings"])
+        choices = [" " + _clean_hellaswag_text(str(e)) for e in endings]
+        items.append({"prompt": ctx, "choices": choices, "answer": int(str(row["label"]))})
+    return items
+
+
+def _fetch_piqa() -> list[JsonObject]:
+    return [
+        {
+            "prompt": f"Question: {str(row['goal']).strip()}\nAnswer:",
+            "choices": [" " + str(row["sol1"]).strip(), " " + str(row["sol2"]).strip()],
+            "answer": int(str(row["label"])),
+        }
+        for row in _hf_load_dataset("baber/piqa", split="validation")
+    ]
+
+
+def _fetch_arc(subset: str) -> list[JsonObject]:
+    items: list[JsonObject] = []
+    for row in _hf_load_dataset("allenai/ai2_arc", subset, split="test"):
+        choice_map = cast("dict[str, Sequence[object]]", row["choices"])
+        labels = [str(x) for x in choice_map["label"]]
+        texts = [str(x).strip() for x in choice_map["text"]]
+        ans_key = str(row["answerKey"])
+        if ans_key in labels:
+            items.append(
+                {
+                    "prompt": f"Question: {str(row['question']).strip()}\nAnswer:",
+                    "choices": [" " + t for t in texts],
+                    "answer": labels.index(ans_key),
+                }
+            )
+    return items
+
+
+def _fetch_sciq() -> list[JsonObject]:
+    items: list[JsonObject] = []
+    for row in _hf_load_dataset("allenai/sciq", split="test"):
+        support = str(row["support"]).strip()
+        q = str(row["question"]).strip()
+        prompt = f"{support}\nQuestion: {q}\nAnswer:" if support else f"Question: {q}\nAnswer:"
+        choices = [
+            " " + str(row["correct_answer"]).strip(),
+            " " + str(row["distractor1"]).strip(),
+            " " + str(row["distractor2"]).strip(),
+            " " + str(row["distractor3"]).strip(),
+        ]
+        items.append({"prompt": prompt, "choices": choices, "answer": 0})
+    return items
+
+
+def _fetch_winogrande() -> list[JsonObject]:
+    items: list[JsonObject] = []
+    for row in _hf_load_dataset("allenai/winogrande", "winogrande_xl", split="validation"):
+        sent = str(row["sentence"])
+        if "_" not in sent:
+            continue
+        prefix, suffix = sent.split("_", 1)
+        opt1 = str(row["option1"]).strip()
+        opt2 = str(row["option2"]).strip()
+        items.append(
+            {
+                "prompt": prefix.rstrip(),
+                "choices": [f" {opt1}{suffix}", f" {opt2}{suffix}"],
+                "answer": int(str(row["answer"])) - 1,
+            }
+        )
+    return items
+
+
+def _fetch_wikitext103() -> list[JsonObject]:
+    articles: list[str] = []
+    buf: list[str] = []
+    for row in _hf_load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="test"):
+        line = str(row["text"])
+        if line.startswith(" = ") and not line.startswith(" = = ") and buf:
+            text = "".join(buf).strip()
+            if text:
+                articles.append(text)
+            buf = [line]
+        else:
+            buf.append(line)
+    if buf:
+        text = "".join(buf).strip()
+        if text:
+            articles.append(text)
+    return [{"text": a} for a in articles]
+
+
+_TASK_FETCHERS: dict[str, Callable[[], list[JsonObject]]] = {
+    "lambada_openai": _fetch_lambada,
+    "hellaswag": _fetch_hellaswag,
+    "piqa": _fetch_piqa,
+    "arc_easy": lambda: _fetch_arc("ARC-Easy"),
+    "arc_challenge": lambda: _fetch_arc("ARC-Challenge"),
+    "sciq": _fetch_sciq,
+    "winogrande": _fetch_winogrande,
+    "wikitext103": _fetch_wikitext103,
+}
+
+
+def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], str]:
+    """Download once from Hugging Face and cache immutably on the Modal volume."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / f"{task}.json"
+    if path.exists():
+        payload = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
+        cached_items = cast("list[JsonObject]", payload["items"])
+        sha = stable_digest(cached_items)
+        if sha != str(payload["sha256"]):
+            msg = f"corrupt cached benchmark {task}"
+            raise ValueError(msg)
+        return cached_items, sha
+
+    fetcher = _TASK_FETCHERS.get(task)
+    if fetcher is None:
+        msg = f"unsupported task: {task}"
+        raise ValueError(msg)
+    items = fetcher()
+    sha = stable_digest(items)
+    _ = atomic_write_json(path, {"task": task, "sha256": sha, "items": items})
+    runs_vol.commit()
+    return items, sha
+
+
+def _assert_strict_fp32_cuda() -> torch.device:
+    if not torch.cuda.is_available():
+        msg = "CUDA GPU required for public benchmark evaluation"
+        raise RuntimeError(msg)
+    configure_highest_precision()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    return torch.device("cuda")
+
+
+def _score_single_task(
+    model: AROLanguageModel,
+    tok: Tokenizer,
+    task: str,
+    items: Sequence[JsonObject],
+) -> JsonObject:
+    if task == "lambada_openai":
+        lambada_exs = [LambadaExample(str(r["prompt"]), str(r["target"])) for r in items]
+        return evaluate_lambada(model, tok, lambada_exs)
+    if task == "wikitext103":
+        texts = [str(r["text"]) for r in items]
+        return evaluate_long_lm_texts(model, tok, texts, lengths=(128, 256, 512, 1024), tail_tokens=32)
+    choice_exs = [
+        ChoiceExample(
+            str(r["prompt"]),
+            tuple(str(c) for c in cast("Sequence[object]", r["choices"])),
+            int(str(r["answer"])),
+        )
+        for r in items
+    ]
+    return evaluate_choice_task(model, tok, choice_exs)
+
+
+def _load_verified_tokenizer(tokenizer_rel: str, expected_vocab: int) -> tuple[Tokenizer, str]:
+    tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
+    tok_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
+    if tokenizer_rel == DEFAULT_TOKENIZER_REL and tok_sha != FINEWEB_BLOCK_ZERO.tokenizer_sha256:
+        msg = "unexpected pinned FineWeb tokenizer SHA"
+        raise ValueError(msg)
+    tok = load_phase3_tokenizer(tok_path)
+    if tok.get_vocab_size() != expected_vocab:
+        msg = f"tokenizer vocab {tok.get_vocab_size()} != model vocab {expected_vocab}"
+        raise ValueError(msg)
+    return tok, tok_sha
+
+
+@app.function(
+    image=image,
+    gpu="H100",
+    cpu=4,
+    memory=32768,
+    timeout=1800,
+    retries=0,
+    min_containers=0,
+    max_containers=1,
+    scaledown_window=2,
+    single_use_containers=True,
+    volumes={
+        mt.REMOTE_DATA_MOUNT: data_vol.with_mount_options(read_only=True),
+        mt.REMOTE_RUNS_MOUNT: runs_vol,
+    },
+)
+def run_public_eval_remote(request: JsonObject) -> JsonObject:
+    """Execute the public benchmark suite on an ephemeral GPU in strict FP32."""
+    t0 = time.monotonic()
+    runs_vol.reload()
+    dev = _assert_strict_fp32_cuda()
+
+    checkpoint_rel = str(request["checkpoint"])
+    tokenizer_rel = str(request["tokenizer"])
+    model, model_meta = load_strict_fp32_master(
+        Path(mt.REMOTE_RUNS_MOUNT) / checkpoint_rel, str(request["checkpoint_sha256"]), dev
+    )
+    tok, tok_sha = _load_verified_tokenizer(tokenizer_rel, model.cfg.vocab_size)
+
+    results: dict[str, JsonObject] = {}
+    task_shas: dict[str, str] = {}
+    max_examples = int(str(request.get("max_examples", 0)))
+
+    with aro_runtime_mode("reference"), torch.autocast("cuda", enabled=False):
+        for task in cast("list[str]", request["tasks"]):
+            t_task = time.monotonic()
+            items, sha = _load_or_cache_task(task, CACHE_DIR)
+            task_shas[task] = sha
+            subset = items[:max_examples] if max_examples > 0 and task != "wikitext103" else items
+            results[task] = _score_single_task(model, tok, task, subset)
+            results[task]["elapsed_s"] = round(time.monotonic() - t_task, 2)
+
+    return {
+        "ok": True,
+        "run_id": str(request["run_id"]),
+        "device": torch.cuda.get_device_name(dev),
+        "checkpoint": checkpoint_rel,
+        "model": model_meta,
+        "tokenizer": tokenizer_rel,
+        "tokenizer_sha256": tok_sha,
+        "task_shas": task_shas,
+        "max_examples": max_examples,
+        "results": results,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+DEFAULT_TASKS_CSV = ",".join(DEFAULT_TASKS)
+
+
+@app.local_entrypoint()
+def main(  # noqa: PLR0913, PLR0917
+    checkpoint: str,
+    checkpoint_sha256: str = "",
+    run_id: str = "public-eval",
+    tokenizer: str = DEFAULT_TOKENIZER_REL,
+    tasks: str = DEFAULT_TASKS_CSV,
+    max_examples: int = 0,
+) -> None:
+    """Modal local entrypoint saving the public benchmark report under results/public_evals/."""
+    task_list = [t.strip() for t in tasks.split(",") if t.strip()]
+    req: JsonObject = {
+        "checkpoint": checkpoint,
+        "checkpoint_sha256": checkpoint_sha256,
+        "run_id": run_id,
+        "tokenizer": tokenizer,
+        "tasks": task_list,
+        "max_examples": max_examples,
+    }
+    report = run_public_eval_remote.remote(req)
+    out_dir = RESULTS_DIR / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _ = atomic_write_json(out_dir / "report.json", report)

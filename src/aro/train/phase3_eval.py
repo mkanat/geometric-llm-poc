@@ -14,6 +14,7 @@ Implements Gate 0A exact short-LM evaluation and Step 2 causal long-context cont
 
 from __future__ import annotations
 
+import hashlib
 import math
 import random
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 import torch
 
-from aro.data.phase3_corpus import ExactEvalDocument
+from aro.data.phase3_corpus import ExactEvalDocument, decode_token_ids_to_bytes
 from aro.geometry import work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
 from aro.telemetry import uncapped_ppl
@@ -45,6 +46,7 @@ class ExactDocScore:
     num_text_targets: int
     num_utf8_bytes: int
     sum_nll: float
+    scored_bytes_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +75,7 @@ class ExactPanelEvalConfig:
     max_targets: int | None = None
     batch_windows: int = 32
     top256_mask: Tensor | None = None
+    byte_table: Sequence[bytes] | None = None
 
 
 @dataclass(slots=True)
@@ -146,12 +149,29 @@ def _select_docs_for_eval(
     return selected
 
 
+def _scored_digest(doc: ExactEvalDocument, byte_table: Sequence[bytes] | None) -> str | None:
+    """Hash the scored prefix, including partial UTF-8 characters, before normalization."""
+    if doc.num_text_targets != len(doc.token_ids):
+        raise ValueError(f"Wrong target count for {doc.doc_id}")
+    if byte_table is None:
+        return None
+    if any(not 0 <= t < len(byte_table) or not byte_table[t] for t in doc.token_ids):
+        raise ValueError(f"Invalid or special token in text targets for {doc.doc_id}")
+    raw = decode_token_ids_to_bytes(doc.token_ids, byte_table)
+    if len(raw) != doc.num_utf8_bytes:
+        raise ValueError(f"Wrong byte count for {doc.doc_id}")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _finalize_panel_result(
     docs: Sequence[ExactEvalDocument],
     acc: _PanelAccum,
+    byte_table: Sequence[bytes] | None = None,
 ) -> ExactPanelEvalResult:
     doc_scores = tuple(
-        ExactDocScore(d.doc_id, d.num_text_targets, d.num_utf8_bytes, acc.doc_sums[i])
+        ExactDocScore(
+            d.doc_id, d.num_text_targets, d.num_utf8_bytes, acc.doc_sums[i], _scored_digest(d, byte_table)
+        )
         for i, d in enumerate(docs)
     )
     tot_tgt = sum(d.num_text_targets for d in doc_scores)
@@ -203,7 +223,9 @@ def reduce_dev_windows(
     magnitudes = values.abs().masked_fill(~valid, 0.0)
     smallest = magnitudes.masked_fill(magnitudes == 0, math.inf).amin(dim=1)
     spread = 53 - 24 - (values.shape[1] - 1).bit_length()
-    exact = nll.dtype != torch.float64 and bool((magnitudes.amax(dim=1) <= smallest * 2**spread).all())
+    exact = nll.dtype != torch.float64 and bool(
+        torch.all(torch.le(magnitudes.amax(dim=1), smallest * math.ldexp(1.0, spread)))
+    )
     freq_counts, rare_counts = frequent.sum(1), rare.sum(1)
 
     def totals(mask: Tensor, counts: Tensor) -> Tensor:
@@ -215,7 +237,7 @@ def reduce_dev_windows(
         # would synchronize the device once for every dynamic output size.
         indices = (~mask).long().argsort(dim=1, stable=True)
         packed = values.gather(1, indices)
-        sizes = cast("list[int]", counts.cpu().tolist())
+        sizes = cast("list[int]", counts.cpu().numpy().tolist())
         return torch.stack([v[:n].sum() for v, n in zip(packed, sizes, strict=True)])
 
     nll_sum = (
@@ -262,7 +284,7 @@ def evaluate_exact_doc_panel(
         metrics = reduce_dev_windows(
             nll_tok, yb, lps.argmax(dim=-1), [valid for _, valid in meta], top_mask
         )
-        rows = cast("list[list[float]]", metrics.cpu().tolist())
+        rows = cast("list[list[float]]", metrics.cpu().numpy().tolist())
         for (doc_idx, _), row in zip(meta, rows, strict=True):
             acc.doc_sums[doc_idx] += row[0]
             acc.top1_correct += int(row[1])
@@ -270,7 +292,7 @@ def evaluate_exact_doc_panel(
             acc.freq_cnt += int(row[3])
             acc.rare_sum += row[4]
             acc.rare_cnt += int(row[5])
-    return _finalize_panel_result(selected, acc)
+    return _finalize_panel_result(selected, acc, cfg.byte_table)
 
 
 @torch.no_grad()
@@ -338,37 +360,68 @@ def paired_doc_ratio_bootstrap(
     *,
     num_resamples: int = 10_000,
     seed: int = 42,
+    bpb_only: bool = False,
 ) -> dict[str, float]:
-    """Compute whole-document paired bootstrap intervals for ratio-of-sums NLL and BPB (`a - b`)."""
+    """Compute paired whole-document ratio-of-sums intervals for A minus B.
+
+    Use bpb_only across tokenizers. This requires byte_table at evaluation
+    time and permits different token counts for byte-identical scored spans.
+    The default assumes the same tokenizer and target sequence.
+    """
     if len(docs_a) != len(docs_b) or not docs_a:
         raise ValueError("docs_a and docs_b must be non-empty and identically aligned")
+    if num_resamples <= 0 or len({d.doc_id for d in docs_a}) != len(docs_a):
+        raise ValueError("Expected positive resamples and unique document IDs")
     for da, db in zip(docs_a, docs_b, strict=True):
-        if da.doc_id != db.doc_id or da.num_text_targets != db.num_text_targets:
+        if (da.doc_id, da.num_utf8_bytes, da.scored_bytes_sha256) != (
+            db.doc_id, db.num_utf8_bytes, db.scored_bytes_sha256
+        ):
             raise ValueError(f"Mismatched document alignment: {da.doc_id} vs {db.doc_id}")
+        if bpb_only and not da.scored_bytes_sha256:
+            raise ValueError("BPB-only pairing requires a scored byte digest for every document")
+        if not bpb_only and da.num_text_targets != db.num_text_targets:
+            raise ValueError(f"Mismatched target counts for {da.doc_id}")
+        if min(da.num_text_targets, db.num_text_targets, da.num_utf8_bytes) <= 0 or not (
+            math.isfinite(da.sum_nll) and math.isfinite(db.sum_nll)
+        ):
+            raise ValueError(f"Invalid counts or loss for {da.doc_id}")
     tgts = np.asarray([d.num_text_targets for d in docs_a], dtype=np.float64)
     nbytes = np.asarray([d.num_utf8_bytes for d in docs_a], dtype=np.float64)
     sa = np.asarray([d.sum_nll for d in docs_a], dtype=np.float64)
     sb = np.asarray([d.sum_nll for d in docs_b], dtype=np.float64)
-    ln2 = math.log(2.0)
 
-    idx = np.random.default_rng(seed).integers(0, len(docs_a), size=(num_resamples, len(docs_a)))
-    boot_d = (sa[idx] - sb[idx]).sum(axis=1)
-    diff_nll = boot_d / tgts[idx].sum(axis=1)
-    diff_bpb = boot_d / (ln2 * nbytes[idx].sum(axis=1))
+    # Bound temporary memory for larger panels without changing the draw order.
+    rng = np.random.default_rng(seed)
+    batch = max(1, 1_000_000 // len(docs_a))
+    diff_bpb = np.empty(num_resamples)
+    diff_nll = np.empty(num_resamples)
+    delta = sa - sb
+    for start in range(0, num_resamples, batch):
+        stop = min(start + batch, num_resamples)
+        idx = rng.integers(0, len(docs_a), size=(stop - start, len(docs_a)))
+        boot_d = delta[idx].sum(axis=1)
+        diff_bpb[start:stop] = boot_d / (math.log(2.0) * nbytes[idx].sum(axis=1))
+        if not bpb_only:
+            diff_nll[start:stop] = boot_d / tgts[idx].sum(axis=1)
     tot_t = float(tgts.sum())
-    tot_b = float(nbytes.sum())
-    return {
+    tot_b = math.log(2.0) * float(nbytes.sum())
+    result = {
         "n_docs": float(len(docs_a)),
-        "nll_a": float(sa.sum()) / tot_t,
-        "nll_b": float(sb.sum()) / tot_t,
-        "diff_nll": float((sa - sb).sum()) / tot_t,
-        "diff_nll_ci95_lo": float(np.percentile(diff_nll, 2.5)),
-        "diff_nll_ci95_hi": float(np.percentile(diff_nll, 97.5)),
-        "bpb_a": float(sa.sum()) / (ln2 * tot_b),
-        "bpb_b": float(sb.sum()) / (ln2 * tot_b),
-        "diff_bpb": float((sa - sb).sum()) / (ln2 * tot_b),
+        "bpb_a": float(sa.sum()) / tot_b,
+        "bpb_b": float(sb.sum()) / tot_b,
+        "diff_bpb": float(delta.sum()) / tot_b,
         "diff_bpb_ci95_lo": float(np.percentile(diff_bpb, 2.5)),
         "diff_bpb_ci95_hi": float(np.percentile(diff_bpb, 97.5)),
+    }
+    if bpb_only:
+        return result
+    return {
+        **result,
+        "nll_a": float(sa.sum()) / tot_t,
+        "nll_b": float(sb.sum()) / tot_t,
+        "diff_nll": float(delta.sum()) / tot_t,
+        "diff_nll_ci95_lo": float(np.percentile(diff_nll, 2.5)),
+        "diff_nll_ci95_hi": float(np.percentile(diff_nll, 97.5)),
     }
 
 

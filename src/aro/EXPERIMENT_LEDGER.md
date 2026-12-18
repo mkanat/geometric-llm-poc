@@ -13,6 +13,18 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - **Context-length regime (`L > 128` -> `512 / 1,024+`):** Witness collapse (`c5_sep_qk` on `2/3` seeds), backbone extrapolation, and RoPE failure only manifest past training context length.
 - **Rule:** Never reject a mechanism below its relevant physical breakpoint; separate **structural dead ends** from **sub-breakpoint / single-regime negative screens**.
 
+**User-mandated lean spend & baseline-reuse policy (2026-12-17 — binding across all future sessions and Codex reviews):**
+1. **Run only what is needed to confirm real gains (no bloated upfront grids):**
+   - Screen new ideas on **1 seed (`s42`) first** at the relevant breakpoint scale (e.g., Large `46.2M` / `60M` tokens with `36M` + `60M` cooled endpoints to measure both endpoint NLL/BPB and `36M→60M` late slope; skip redundant `18M` cooldown forks during screening unless needed).
+   - Spend on **3-seed confirmation (`s42–44`) ONLY** after a 1-seed screen shows a clear, meaningful win (e.g., `<= -0.008` to `-0.010` NLL, a material scaling-slope jump, or a clear long-context improvement) and we need to rule out seed variance or adjudicate a close head-to-head claim.
+   - Skip formal multi-seed runtime certification suites (such as remaining `s45–48` reference-vs-fast equivalence trunks) unless the user explicitly requests production-default certification; our 36-GPU v2 parity suite (`872de45`, `100%` pass on exact backward, optimizer oracles, and active resumed parity) plus completed Medium `s45–48` fast runs already validate the hardened runtime for exploratory work.
+2. **Do NOT retrain existing baselines except when explicitly asked by the user:**
+   - Compare ourselves directly to our own persisted baselines (and archived `OLMo 3` baselines) on the exact same pinned evaluation panels (`DEV 2M`, `disjoint_128`, `r4_comp_succ`, `cache_dev`):
+     - Archived decoupled `8×64` parent (`s42` / 3-seed mean): `M 60M = 3.45933 / 3.45953` NLL (`31.80` PPL / `1.41169` BPB; `36M s42 = 3.58316`), `L 60M = 3.36160 / 3.36307` NLL (`28.84 / 28.88` PPL / `1.37173 / 1.37233` BPB; `36M s42 = 3.49400`; committed `stable_18m.pt` snapshots already exist on Modal `aro-runs` for branching late-only interventions).
+     - Archived unmodified `OLMo 3` (`s42` / 3-seed mean): `M 60M = 3.46668 / 3.47041` NLL (`32.03 / 32.15` PPL / `1.41461 / 1.41613` BPB; `36M s42 = 3.60665`), `L 60M = 3.34303 / 3.34446` NLL (`28.30 / 28.35` PPL / `1.36416 / 1.36474` BPB; `36M s42 = 3.49235`).
+   - Only retrain a baseline (or train a new external comparator like `OLMo 3 XL`) when the user explicitly asks for it or when evaluating a brand-new model size/regime with no archived baseline.
+3. **Preserve honesty and operational hygiene:** Label 1-seed screens explicitly as exploratory screens (promote only after 3-seed confirmation), verify basic purity/health on every run, and enforce zero lingering Modal containers.
+
 ---
 
 ## 1. Active Validated Gains (Never Drop Without an Explicit Negative Ablation)

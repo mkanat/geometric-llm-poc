@@ -65,7 +65,7 @@ RESULTS_DIR = REPO_ROOT / "results/public_evals"
 app = modal.App("aro-public-benchmarks")
 image = (
     modal.Image.debian_slim(python_version="3.15")
-    .uv_pip_install("torch==2.15.0", "numpy", "tokenizers", "tqdm", "datasets")
+    .uv_pip_install("torch==2.15.0", "numpy", "tokenizers==0.23.3", "tqdm", "datasets")
     .env({"TRITON_DEFAULT_FP_FUSION": "0", "TORCHINDUCTOR_NUMERICS": "strict"})
     .add_local_python_source("aro")
 )

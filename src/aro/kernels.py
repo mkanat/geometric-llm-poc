@@ -1090,11 +1090,16 @@ def exact_pairwise_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
     return torch.cat(parts, dim=-2)
 
 
-def witness_pairwise_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
-    """Compute witness pairwise squared distance using the active ARO runtime mode."""
+def stage2b_pairwise_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
+    """Compute pairwise squared distance via cancellation-free kernel in Stage 2b, else legacy."""
     if get_aro_runtime_mode() == "stage2b":
         return exact_pairwise_dist_sq(query, keys)
     return pairwise_point_dist_sq(query, keys)
+
+
+def witness_pairwise_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
+    """Compute witness pairwise squared distance using the active ARO runtime mode."""
+    return stage2b_pairwise_dist_sq(query, keys)
 
 
 # ---------------------------------------------------------------------------

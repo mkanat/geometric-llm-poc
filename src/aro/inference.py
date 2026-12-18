@@ -655,6 +655,8 @@ def _exact_query_to_cache_dist_sq(q_rel: Tensor, k_cache: Tensor) -> Tensor:
 
 def scalar_qk_squared_distances(sq_rel: Tensor, sk_rel: Tensor, sk_sq: Tensor) -> Tensor:
     """Compute non-negative separate-Q/K scalar squared distances without zeroing the diagonal."""
+    if get_aro_runtime_mode() == "stage2b":
+        return exact_pairwise_dist_sq(sq_rel.unsqueeze(-2), sk_rel.unsqueeze(-2)).to(sq_rel.dtype)
     return _squared_dist_query_to_cache(sq_rel, sk_rel, sk_sq)
 
 

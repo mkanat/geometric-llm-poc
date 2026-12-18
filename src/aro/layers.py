@@ -48,6 +48,7 @@ from aro.kernels import (
     exact_pairwise_dist_sq,
     fused_alg_gap_weights_and_stats,
     get_aro_runtime_mode,
+    stage2b_pairwise_dist_sq,
 )
 from aro.nn_utils import TypedLinear, TypedRMSNorm
 
@@ -396,7 +397,7 @@ class _ScalarAttentionBranch(nn.Module):
         if self.metric_mode == "neg_two_dot":
             wd = work_float_dtype(q_t.dtype)
             return -2.0 * torch.matmul(q_t.squeeze(-2).to(wd), k_t.squeeze(-2).to(wd).transpose(-1, -2))
-        return pairwise_point_dist_sq(q_t, k_t)
+        return stage2b_pairwise_dist_sq(q_t, k_t)
 
     def _project_metric_and_values(self, s_normed: Tensor) -> tuple[Tensor, Tensor]:
         """Project scalar stream into `(d2_s, sv)` via one packed GEMM."""

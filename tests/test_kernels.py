@@ -18,7 +18,7 @@ from aro.geometry import (
     safe_div,
     safe_sqrt,
 )
-from aro.inference import StaticInferenceSession
+from aro.inference import StaticInferenceSession, scalar_qk_squared_distances
 from aro.kernels import (
     StrictFusedAdamW,
     alg_swiglu_packed,
@@ -293,6 +293,15 @@ def test_exact_pairwise_dist_sq_direct_vs_centered_adversarial() -> None:
     assert gk_dir_mix <= 2e-5
     assert gq_ctr.shape == q_adv.shape
     assert gk_ctr.shape == k_adv.shape
+
+
+def test_stage2b_scalar_qk_squared_distances_exact_zero() -> None:
+    sq_s = torch.randn((2, 2, 5, 12), dtype=torch.float32) + 500.0
+    sk_s = sq_s.clone()
+    sk_sq = (sk_s * sk_s).sum(dim=-1)
+    with aro_runtime_mode("stage2b"):
+        d2_s2b = scalar_qk_squared_distances(sq_s, sk_s, sk_sq)
+        assert float(d2_s2b.diagonal(dim1=-2, dim2=-1).abs().max().item()) <= 0.0
 
 
 def test_fused_affine_overwrite_weights_gradcheck_and_pure_audit() -> None:

@@ -26,7 +26,7 @@ Canonical, compact record of every validated architectural/training gain, deferr
      - Archived decoupled `8×64` parent (`s42` / 3-seed mean): `M 60M = 3.45933 / 3.45953` NLL (`31.80` PPL / `1.41169` BPB; `36M s42 = 3.58316`), `L 60M = 3.36160 / 3.36307` NLL (`28.84 / 28.88` PPL / `1.37173 / 1.37233` BPB; `36M s42 = 3.49400`; committed `stable_18m.pt` snapshots already exist on Modal `aro-runs` for branching late-only interventions).
      - Archived unmodified `OLMo 3` (`s42` / 3-seed mean): `M 60M = 3.46668 / 3.47041` NLL (`32.03 / 32.15` PPL / `1.41461 / 1.41613` BPB; `36M s42 = 3.60665`), `L 60M = 3.34303 / 3.34446` NLL (`28.30 / 28.35` PPL / `1.36416 / 1.36474` BPB; `36M s42 = 3.49235`).
    - **NEVER train any new `OLMo 3` run (even at a brand-new model size or token budget) or retrain any existing baseline unless the user explicitly tells you to.**
-3. **Mandatory Codex gate before every step:** Have Codex review before starting each experimental step/wave and follow its binding instructions.
+3. **Mandatory Codex gate before every step and before any run after fixes:** Always have Codex review both the step design AND any code/runner/harness fixes before starting any GPU run, and follow its binding instructions.
 4. **Preserve honesty and operational hygiene:** Label 1-seed screens explicitly as exploratory screens (promote only after 3-seed confirmation), verify basic purity/health on every run, and enforce zero lingering Modal containers.
 
 ---

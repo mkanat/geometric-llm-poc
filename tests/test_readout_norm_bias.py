@@ -86,15 +86,23 @@ def test_readout_norm_bias_zero_matches_default_bit_identically() -> None:
     seed_all(7)
     m0 = AROLanguageModel(_make_pure_cfg(norm_bias_lambda=0.0))
     _ = m0.eval()
+    m_def = AROLanguageModel(_make_pure_cfg())
+    _ = m_def.load_state_dict(m0.state_dict())
+    _ = m_def.eval()
     x = torch.tensor([[1, 5, 12, 3, 27, 8, 4, 19]], dtype=torch.long)
     y = torch.tensor([[5, 12, 3, 27, 8, 4, 19, 2]], dtype=torch.long)
 
     probs = m0.forward_pure_probs(x)
     lprobs = m0.forward(x)
     loss_ref = m0.forward_loss(x, y)
+    loss_ref_def = m_def.forward_loss(x, y)
+    assert torch.equal(loss_ref, loss_ref_def)
     with aro_runtime_mode("stage2b"):
         loss_s2b = m0.forward_loss(x, y)
-    assert torch.equal(loss_ref, loss_s2b)
+        loss_s2b_def = m_def.forward_loss(x, y)
+    assert torch.equal(loss_s2b, loss_s2b_def)
+    # Stage 2b uses cancellation-free exact_pairwise_dist_sq on separate-Q/K scalar attention.
+    assert abs(float(loss_ref.item()) - float(loss_s2b.item())) < 1e-6
     assert float((lprobs.exp() - probs).abs().max().item()) < 1e-6
 
     sess = StaticInferenceSession(m0)

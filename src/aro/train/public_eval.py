@@ -63,7 +63,12 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 RESULTS_DIR = REPO_ROOT / "results/public_evals"
 
 app = modal.App("aro-public-benchmarks")
-image = mt.build_modal_image().uv_pip_install("datasets==3.6.0", "pyarrow==19.0.1")
+image = (
+    modal.Image.debian_slim(python_version="3.15")
+    .uv_pip_install("torch==2.15.0", "numpy", "tokenizers", "tqdm", "datasets==3.6.0", "pyarrow==19.0.1")
+    .env({"TRITON_DEFAULT_FP_FUSION": "0", "TORCHINDUCTOR_NUMERICS": "strict"})
+    .add_local_python_source("aro")
+)
 runs_vol = modal.Volume.from_name(
     mt.RUNS_VOLUME_NAME, create_if_missing=False, version=2
 )

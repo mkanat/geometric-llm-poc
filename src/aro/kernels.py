@@ -55,6 +55,7 @@ from aro.geometry import (
     cached_pos0_mask,
     cached_valid_past_mask,
     pairwise_point_dist_sq,
+    rational_sigmoid,
     safe_div,
     safe_sqrt,
     work_float_dtype,
@@ -846,6 +847,12 @@ def alg_swiglu_packed(ab: Tensor) -> Tensor:
     """Compute `(a * alg_sigmoid(a)) * b` on packed `(..., 2 * H)` tensor (Inductor-fusible)."""
     a, b = ab.chunk(2, dim=-1)
     return (a * alg_sigmoid(a)) * b
+
+
+def rational_swiglu_packed(ab: Tensor) -> Tensor:
+    """Compute `(a * rational_sigmoid(a)) * b` on packed `(..., 2 * H)` tensor (Inductor-fusible)."""
+    a, b = ab.chunk(2, dim=-1)
+    return (a * rational_sigmoid(a)) * b
 
 
 def fused_affine_overwrite_weights(

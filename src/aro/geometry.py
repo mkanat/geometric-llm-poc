@@ -648,6 +648,20 @@ def alg_sigmoid(z: Tensor) -> Tensor:
     return 0.5 * (1.0 + alg_tanh(z))
 
 
+def rational_sigmoid(z: Tensor) -> Tensor:
+    """Degree-4 Horner rational sigmoid approximation in `(0, 1)` (zero transcendentals).
+
+    For `t = |z|` (evaluated via `torch.where(z < 0, -z, z)` so there is no `abs` subgradient
+    kink at `0`), evaluates `P(t) = 2 + t + t^2/2 + t^3/6 + t^4/24` in Horner form and returns
+    `1 / P(t)` for `z < 0`, else `1 - 1 / P(t)`. Smoothly matches `g(0) = 0.5`, `g'(0) = 0.25`,
+    and `g''(0) = 0` with zero `exp` or `sqrt` calls.
+    """
+    t = torch.where(z < 0.0, -z, z)
+    poly = 2.0 + t * (1.0 + t * (0.5 + t * ((1.0 / 6.0) + t * (1.0 / 24.0))))
+    inv_p = 1.0 / poly
+    return torch.where(z < 0.0, inv_p, 1.0 - inv_p)
+
+
 def alg_positive(raw: Tensor) -> Tensor:
     """Strictly positive algebraic map `(raw + sqrt(raw^2 + 1)) / 2 > 0` (zero `exp`)."""
     # Design choice: purely algebraic positivity constraint for learned sharpness/time scalars

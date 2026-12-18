@@ -88,7 +88,7 @@ class AROLMConfig:
     attn_weight_norm: Literal["algebraic", "softmax"] = "algebraic"
     attn_log2_power: int = 4
     gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
-    scalar_ffn_activation: Literal["auto", "algebraic", "silu"] = "auto"
+    scalar_ffn_activation: Literal["auto", "algebraic", "rational_silu", "silu"] = "auto"
     readout_mode: Literal["softmax", "alg_gap", "alg_exp"] = "softmax"
     readout_log2_power: int = 5
     readout_norm_bias_lambda: float = 0.0
@@ -189,12 +189,16 @@ class AROLMConfig:
         raise ValueError(f"Unsupported attn_weight_norm {val!r}")
 
     @staticmethod
-    def _parse_scalar_ffn_activation(raw_val: object) -> Literal["auto", "algebraic", "silu"]:
+    def _parse_scalar_ffn_activation(
+        raw_val: object,
+    ) -> Literal["auto", "algebraic", "rational_silu", "silu"]:
         val = str(raw_val)
         if val == "auto":
             return "auto"
         if val == "algebraic":
             return "algebraic"
+        if val == "rational_silu":
+            return "rational_silu"
         if val == "silu":
             return "silu"
         raise ValueError(f"Unsupported scalar_ffn_activation {val!r}")

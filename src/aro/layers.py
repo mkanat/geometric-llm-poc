@@ -48,6 +48,7 @@ from aro.kernels import (
     exact_pairwise_dist_sq,
     fused_alg_gap_weights_and_stats,
     get_aro_runtime_mode,
+    rational_swiglu_packed,
     stage2b_pairwise_dist_sq,
 )
 from aro.nn_utils import TypedLinear, TypedRMSNorm
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
 
 type LocalCtxCompatMode = Literal["none", "multiplicative", "additive"]
 type ScalarMetricMode = Literal["dist_sq", "neg_two_dot"]
+type ScalarFFNActivation = Literal["auto", "algebraic", "rational_silu", "silu"]
 
 
 def _rms_norm_last(x: Tensor, eps: float = 1e-6) -> Tensor:
@@ -118,7 +120,7 @@ class AROLayerConfig:
     scalar_qk_rmsnorm: bool = False
     scalar_metric_mode: ScalarMetricMode = "dist_sq"
     gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
-    scalar_ffn_activation: Literal["auto", "algebraic", "silu"] = "auto"
+    scalar_ffn_activation: ScalarFFNActivation = "auto"
     midpoint_refinement: bool = False
     midpoint_eta: float = 0.5
     local_ctx_compat_mode: LocalCtxCompatMode = "none"
@@ -1096,6 +1098,7 @@ class _ScalarFFNBranch(nn.Module):
 
     dropout_p: float
     use_algebraic: bool
+    ffn_activation: Literal["algebraic", "rational_silu", "silu"]
     use_silu_activation: bool
     s_norm: TypedRMSNorm
     s_to_gates: TypedLinear
@@ -1110,13 +1113,16 @@ class _ScalarFFNBranch(nn.Module):
         self.dropout_p = cfg.dropout
         self.use_algebraic = cfg.gate_mode == "algebraic"
         if cfg.scalar_ffn_activation == "auto":
-            self.use_silu_activation = not self.use_algebraic
+            self.ffn_activation = "algebraic" if self.use_algebraic else "silu"
         elif cfg.scalar_ffn_activation == "algebraic":
-            self.use_silu_activation = False
+            self.ffn_activation = "algebraic"
+        elif cfg.scalar_ffn_activation == "rational_silu":
+            self.ffn_activation = "rational_silu"
         elif cfg.scalar_ffn_activation == "silu":
-            self.use_silu_activation = True
+            self.ffn_activation = "silu"
         else:
             raise ValueError(f"Unsupported scalar_ffn_activation {cfg.scalar_ffn_activation!r}")
+        self.use_silu_activation = self.ffn_activation == "silu"
         s_hid = cfg.resolved_scalar_ffn_hidden_dim
         self.s_norm = TypedRMSNorm(cfg.scalar_dim)
         self.s_to_gates = TypedLinear(cfg.scalar_dim, 2 * hid_ch, bias=False)
@@ -1144,10 +1150,12 @@ class _ScalarFFNBranch(nn.Module):
         return fn.silu(a) * b
 
     def _gated_packed(self, ab: Tensor) -> Tensor:
-        """Compute gated scalar FFN activation (`fn.silu(a) * b` or packed algebraic SwiGLU)."""
-        if self.use_silu_activation:
+        """Compute gated scalar FFN activation (`silu`, `rational_silu`, or `algebraic`)."""
+        if self.ffn_activation == "silu":
             a, b = ab.chunk(2, dim=-1)
             return self._gated_activation(a, b)
+        if self.ffn_activation == "rational_silu":
+            return rational_swiglu_packed(ab)
         return alg_swiglu_packed(ab)
 
     def update(self, s: Tensor, s_normed: Tensor, cos_theta: Tensor, nu: Tensor) -> Tensor:

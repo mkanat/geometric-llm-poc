@@ -14,9 +14,12 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - **Rule:** Never reject a mechanism below its relevant physical breakpoint; separate **structural dead ends** from **sub-breakpoint / single-regime negative screens**.
 
 **User-mandated lean spend & baseline-reuse policy (2026-12-17 — binding across all future sessions and Codex reviews):**
-1. **Run only what is needed to confirm real gains (no bloated upfront grids):**
-   - Screen new ideas on **1 seed (`s42`) first** at the relevant breakpoint scale (e.g., Large `46.2M` / `60M` tokens with `36M` + `60M` cooled endpoints to measure both endpoint NLL/BPB and `36M→60M` late slope; skip redundant `18M` cooldown forks during screening unless needed).
-   - Spend on **3-seed confirmation (`s42–44`) ONLY** after a 1-seed screen shows a clear, meaningful win (e.g., `<= -0.008` to `-0.010` NLL, a material scaling-slope jump, or a clear long-context improvement) and we need to rule out seed variance or adjudicate a close head-to-head claim.
+1. **Run only what is needed to confirm real gains — 3-zone close-call seed rule:**
+   - Screen new ideas on **1 seed (`s42`) first** at the relevant physical breakpoint (e.g., Large `46.2M` / `60M` tokens with `36M` + `60M` cooled endpoints to measure both endpoint NLL/BPB and `36M→60M` late slope; skip redundant `18M` cooldown forks during screening unless needed).
+   - **Clear loss (`> +0.005` NLL worse, no slope or long-context upside):** Reject on 1 seed; spend `$0` more.
+   - **Clear slam-dunk win (`<= -0.020` NLL better, healthy numerics, no slope or long-context regression):** Adopt on 1 seed and keep moving without spending 2 extra seeds immediately.
+   - **Close call (roughly `-0.020` to `+0.005` NLL, mixed signals across NLL / slope / long-context / stability, or a tight head-to-head vs `OLMo 3`):** Run seeds `43–44` to separate real gains from seed noise (`±0.003–0.008` NLL).
+   - **Major milestone checkpoint:** Confirm the combined finalist once across 3 seeds before a major jump (e.g., `74M` XL or an external/headline claim), rather than paying 3× on every intermediate step.
    - Skip formal multi-seed runtime certification suites (such as remaining `s45–48` reference-vs-fast equivalence trunks) unless the user explicitly requests production-default certification; our 36-GPU v2 parity suite (`872de45`, `100%` pass on exact backward, optimizer oracles, and active resumed parity) plus completed Medium `s45–48` fast runs already validate the hardened runtime for exploratory work.
 2. **Do NOT retrain existing baselines except when explicitly asked by the user:**
    - Compare ourselves directly to our own persisted baselines (and archived `OLMo 3` baselines) on the exact same pinned evaluation panels (`DEV 2M`, `disjoint_128`, `r4_comp_succ`, `cache_dev`):

@@ -155,7 +155,6 @@ class SplitLexicon:
     verbs: tuple[str, ...]
     adjectives: tuple[str, ...]
     preps: tuple[str, ...]
-    colors_overlap_step3: bool
 
 
 def get_lexicon(split: GeneralizationSplit, pool_split: PoolSplit = "test") -> SplitLexicon:
@@ -173,7 +172,6 @@ def get_lexicon(split: GeneralizationSplit, pool_split: PoolSplit = "test") -> S
             verbs=STEP23_SEEN_VERBS[:12],
             adjectives=STEP23_SEEN_ADJS[:12],
             preps=PREPS,
-            colors_overlap_step3=True,
         )
     if pool_split == "dev":
         return SplitLexicon(
@@ -188,7 +186,6 @@ def get_lexicon(split: GeneralizationSplit, pool_split: PoolSplit = "test") -> S
             verbs=DEV_VERBS,
             adjectives=DEV_ADJS,
             preps=PREPS,
-            colors_overlap_step3=True,
         )
     return SplitLexicon(
         split=split,
@@ -202,7 +199,6 @@ def get_lexicon(split: GeneralizationSplit, pool_split: PoolSplit = "test") -> S
         verbs=TEST_VERBS,
         adjectives=TEST_ADJS,
         preps=PREPS,
-        colors_overlap_step3=True,
     )
 
 

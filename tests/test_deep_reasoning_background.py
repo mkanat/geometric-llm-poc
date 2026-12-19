@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import torch
 from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
 
 from aro.data.deep_reasoning_background import (
     NEUTRAL_SYNTHETIC_SENTENCES,
@@ -57,13 +59,45 @@ def test_extract_val_documents_disjoint_dev_test_and_short_skip() -> None:
         dtype=torch.long,
     )
 
-    dev_docs = extract_val_documents(val_ids, tok, pool_split="dev", max_docs=1)
-    test_docs = extract_val_documents(val_ids, tok, pool_split="test", max_docs=10)
+    dev_docs = extract_val_documents(
+        val_ids, tok, eod_token_id=0, pool_split="dev", max_docs=1
+    )
+    test_docs = extract_val_documents(
+        val_ids, tok, eod_token_id=0, pool_split="test", max_docs=10
+    )
     assert len(dev_docs) == 1
     assert len(test_docs) == 2
     assert {d.doc_index for d in dev_docs}.isdisjoint({d.doc_index for d in test_docs})
     assert all(d.doc_index % 2 == 0 for d in dev_docs)
     assert all(d.doc_index % 2 == 1 for d in test_docs)
+
+
+def test_extract_val_documents_splits_on_nonzero_eod_id() -> None:
+    words = ["the", "a", "fox", "ran", "over", "hill", "and", "sat", "down", "by"]
+    words += ["river", "quietly", ".", "[UNK]"]
+    vocab = {w: i for i, w in enumerate(words)}
+    eod = len(words)
+    vocab["<|endoftext|>"] = eod
+    tok = Tokenizer(WordLevel(vocab, "[UNK]"))
+    tok.pre_tokenizer = WhitespaceSplit()
+    assert tok.token_to_id("<|endoftext|>") == eod
+    story = (
+        "the fox ran over the hill and the river quietly . "
+        "a fox sat down by the river and ran over the hill ."
+    )
+    s_ids = tok.encode(story).ids
+    assert vocab["the"] == 0
+    assert 0 in s_ids
+    val_ids = torch.tensor([*s_ids, eod, *s_ids, eod, *s_ids], dtype=torch.long)
+
+    docs = extract_val_documents(val_ids, tok, eod_token_id=eod, pool_split="dev")
+    assert [d.doc_index for d in docs] == [0, 2]
+    assert all(d.text == story for d in docs)
+    assert all(len(d.sentences) == 2 for d in docs)
+    assert [d.start_offset for d in docs] == [0, 2 * (len(s_ids) + 1)]
+    # Token id 0 ("the") is ordinary text, never a document boundary.
+    test_docs = extract_val_documents(val_ids, tok, eod_token_id=eod, pool_split="test")
+    assert [d.doc_index for d in test_docs] == [1]
 
 
 def test_build_clean_background_synthetic_val_zero_and_leak_filtering() -> None:
@@ -121,7 +155,9 @@ def test_build_clean_background_synthetic_val_zero_and_leak_filtering() -> None:
         ],
         dtype=torch.long,
     )
-    docs = extract_val_documents(val_ids, tok, pool_split="test", max_docs=10)
+    docs = extract_val_documents(
+        val_ids, tok, eod_token_id=0, pool_split="test", max_docs=10
+    )
 
     # Small target triggers sentence break inside ok_story1 AND skips ok_story2 (added=False)
     bg_small = build_clean_background(

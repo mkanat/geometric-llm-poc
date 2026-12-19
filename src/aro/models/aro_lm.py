@@ -40,7 +40,7 @@ from aro.geometry import (
     work_float_dtype,
     zero_sum_contrast_matrix,
 )
-from aro.inference import StaticInferenceSession
+from aro.inference import StaticInferenceSession, document_starts
 from aro.kernels import (
     document_mean,
     fast_hopper_enabled,
@@ -70,7 +70,6 @@ if TYPE_CHECKING:
     from aro.geometry import TimeRulerMode
     from aro.layers import (
         AttentionDiagnostics,
-        ProjectionPrecision,
         ScalarMetricMode,
     )
     from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
@@ -134,7 +133,8 @@ class AROLMConfig:
     gram_hidden_dim: int = 128
     witness_memory_mode: WitnessMemoryMode = "unordered"
     witness_anchor_only_window: bool = False
-    projection_precision: ProjectionPrecision = "fp32"
+    # Serialized in every checkpoint; only strict FP32 projections remain.
+    projection_precision: Literal["fp32"] = "fp32"
     legacy_frame_sqrt: bool = False
     eod_token_id: int | None = None
 
@@ -145,7 +145,7 @@ class AROLMConfig:
                 raise ValueError("eod_token_id outside vocabulary")
             if self.use_recursive_mediator or (self.use_witness and self.witness_memory_mode != "unordered"):
                 raise ValueError("Packed EOD isolation requires a flat model with optional unordered witness")
-        if self.projection_precision not in {"fp32", "bf16_a", "bf16_b"}:
+        if self.projection_precision != "fp32":
             raise ValueError(f"Unsupported projection_precision {self.projection_precision!r}")
         if not math.isfinite(self.readout_norm_bias_lambda):
             raise ValueError(
@@ -330,7 +330,7 @@ class AROLMConfig:
                 raw.get("witness_memory_mode", "unordered")
             ),
             witness_anchor_only_window=bool(raw.get("witness_anchor_only_window")),
-            projection_precision=cast("ProjectionPrecision", raw.get("projection_precision", "fp32")),
+            projection_precision=cast("Literal['fp32']", raw.get("projection_precision", "fp32")),
             legacy_frame_sqrt=legacy_frame_sqrt,
         )
 
@@ -547,7 +547,6 @@ class AROLanguageModel(nn.Module):
             scalar_metric_mode=cfg.scalar_metric_mode,
             gate_mode=cfg.gate_mode,
             scalar_ffn_activation=cfg.scalar_ffn_activation,
-            projection_precision=cfg.projection_precision,
             midpoint_refinement=cfg.midpoint_refinement,
             midpoint_eta=cfg.midpoint_eta,
         )
@@ -609,7 +608,6 @@ class AROLanguageModel(nn.Module):
                     match_channels=min(16, cfg.recursive_channels),
                     gate_channels=min(8, cfg.recursive_channels),
                     use_addr_pointers=cfg.recursive_use_addr_pointers,
-                    use_displacement_transport=False,
                     allow_null_hop0=not cfg.recursive_evidence_gate,
                     use_learned_boundary=cfg.recursive_learned_boundary,
                     use_evidence_gate=cfg.recursive_evidence_gate,
@@ -755,11 +753,16 @@ class AROLanguageModel(nn.Module):
             return alg_gap_log_probs(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
         return -gamma * d2_hat
 
-    def _metric_probs_from_d2(self, d2_hat: Tensor) -> Tensor:
-        """Compute exact next-token probabilities `(B, L, V)` (zero `exp`/`log` in `alg_gap` mode)."""
-        gamma = self._readout_gamma(d2_hat.dtype)
+    def _metric_probs_from_d2(self, d2_hat: Tensor, temperature: float = 1.0) -> Tensor:
+        """Compute exact next-token probabilities `(B, L, V)` (zero `exp`/`log` in `alg_gap` mode).
+
+        Temperature scales the readout sharpness algebraically (`gamma / temperature`).
+        """
+        gamma = self._readout_gamma(d2_hat.dtype) / temperature
         if self.cfg.readout_mode == "alg_gap":
-            return alg_gap_weights(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
+            return alg_gap_weights(
+                d2_hat, gamma, log2_power=self.cfg.readout_log2_power
+            )
         return fn.softmax(-gamma * d2_hat, dim=-1)
 
     def _apply_witness_tensors(
@@ -1071,14 +1074,9 @@ class AROLanguageModel(nn.Module):
         return self._run_flat_pathway(token_ids, emb)
 
     def _document_starts(self, token_ids: Tensor) -> Tensor | None:
-        # The separator predicts the first token of the next document. Give
-        # it an isolated state too, so even that target cannot see the prefix.
         if self.cfg.eod_token_id is None:
             return None
-        eod = token_ids == self.cfg.eod_token_id
-        reset = eod | fn.pad(eod[:, :-1], (1, 0))
-        pos = torch.arange(token_ids.shape[1], device=token_ids.device)
-        return torch.where(reset, pos, 0).cummax(1).values
+        return document_starts(token_ids, self.cfg.eod_token_id)
 
     def _run_flat_pathway(
         self,
@@ -1160,8 +1158,12 @@ class AROLanguageModel(nn.Module):
         emb_override: Tensor | None = None,
         output_emb_override: Tensor | None = None,
         recursive_options: RecursiveRunOptions | None = None,
+        temperature: float = 1.0,
     ) -> Tensor:
-        """Canonical pure-geometry forward returning normalized probabilities (zero `log`/`exp`)."""
+        """Canonical pure-geometry forward returning normalized probabilities (zero `log`/`exp`).
+
+        `temperature > 0` divides the readout sharpness `gamma`; `1.0` is the trained distribution.
+        """
         pred_pts, emb, frame = self._forward_points(
             token_ids, emb_override=emb_override, recursive_options=recursive_options
         )
@@ -1173,7 +1175,7 @@ class AROLanguageModel(nn.Module):
             output_emb=self._resolve_output_emb(output_emb_override),
             norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
         )
-        return self._metric_probs_from_d2(d2_hat)
+        return self._metric_probs_from_d2(d2_hat, temperature)
 
     def _run_layers_with_diagnostics(
         self,
@@ -1309,7 +1311,6 @@ class AROLanguageModel(nn.Module):
         """Whether `StaticInferenceSession` supports this flat architecture directly."""
         return (
             self.recursive_branch is None
-            and self.cfg.eod_token_id is None
             and not self.cfg.use_gram_ffn
             and self.cfg.witness_memory_mode == "unordered"
         )
@@ -1324,7 +1325,11 @@ class AROLanguageModel(nn.Module):
         top_k: int = 40,
         generator: torch.Generator | None = None,
     ) -> Tensor:
-        """Autoregressively generate new tokens obeying sec. 10 (No Imaginary Points)."""
+        """Autoregressively generate new tokens obeying sec. 10 (No Imaginary Points).
+
+        `temperature <= 0` is greedy. In `alg_gap` mode a positive temperature divides the readout
+        sharpness (`gamma / temperature`) with no `exp`/`log`; other modes divide the logits.
+        """
         if not self.training and self.supports_static_session:
             session = StaticInferenceSession(self)
             if prompt_ids.shape[1] + max_new_tokens <= self.cfg.max_seq_len:
@@ -1347,9 +1352,12 @@ class AROLanguageModel(nn.Module):
         for _ in range(max_new_tokens):
             ctx = out[:, -self.cfg.max_seq_len :]
             if use_pure_probs:
+                greedy = temperature <= 0.0
                 next_tok = sample_from_probs(
-                    self.forward_pure_probs(ctx)[:, -1, :],
-                    greedy=temperature <= 0.0,
+                    self.forward_pure_probs(
+                        ctx, temperature=1.0 if greedy else temperature
+                    )[:, -1, :],
+                    greedy=greedy,
                     top_k=top_k,
                     generator=generator,
                 )

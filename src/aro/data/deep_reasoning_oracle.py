@@ -4,9 +4,10 @@ Guarantees that every rendered example in ARO Deep Reasoning Evaluation v1:
   1. Matches an independent symbolic derivation over `world.relations` / `world.ordered_events`.
   2. Has single-token, distinct, boundary-preserving candidate BPE IDs.
   3. Has zero accidental answer/entity leakage inside clean background passages.
-  4. Is audited against 7 cheap non-recursive heuristic baselines (first, last, frequency,
-     nearest-to-query, nearest-to-queried-entity, single-edge oracle, latest relevant clause)
-     so accidental shortcuts are caught immediately.
+  4. Is audited against 6 cheap non-recursive heuristic baselines (first, last, frequency,
+     nearest-to-queried-entity, single-edge oracle, latest relevant clause) so accidental
+     shortcuts are caught immediately. (No separate nearest-to-question baseline: the correct and
+     foil answers never appear in the question, so it would always equal `last_candidate`.)
 """
 
 from __future__ import annotations
@@ -59,13 +60,12 @@ class CounterfactualGroup:
 
 @dataclass(frozen=True, slots=True)
 class HeuristicBaselineReport:
-    """Accuracy of 7 cheap non-recursive heuristics on a rendered counterfactual suite."""
+    """Accuracy of 6 cheap non-recursive heuristics on a rendered counterfactual suite."""
 
     num_examples: int
     first_candidate: float
     last_candidate: float
     most_frequent_candidate: float
-    nearest_to_query: float
     nearest_to_queried_entity: float
     single_edge_oracle: float
     latest_relevant_assignment: float
@@ -199,7 +199,7 @@ def _score_binary_heuristic(choice_a: float, choice_b: float) -> float:
     return 0.5
 
 
-def _score_one_example_heuristics(ex: RenderedExample) -> tuple[float, float, float, float, float, float, float]:
+def _score_one_example_heuristics(ex: RenderedExample) -> tuple[float, float, float, float, float, float]:
     w_pos = _word_positions(ex.prompt)
     c_ok = ex.world.correct_answer.lower()
     c_bad = ex.world.foil_answer.lower()
@@ -217,14 +217,14 @@ def _score_one_example_heuristics(ex: RenderedExample) -> tuple[float, float, fl
     near_e_score = _score_binary_heuristic(float(d_ok), float(d_bad))
     one_edge = 1.0 if _predict_single_edge_oracle(ex.world) == ex.world.correct_answer else 0.0
     latest = 1.0 if _predict_latest_relevant(ex.world) == ex.world.correct_answer else 0.0
-    return f_score, l_score, freq_score, l_score, near_e_score, one_edge, latest
+    return f_score, l_score, freq_score, near_e_score, one_edge, latest
 
 
 def evaluate_heuristic_baselines(groups: tuple[CounterfactualGroup, ...]) -> HeuristicBaselineReport:
-    """Evaluate 7 cheap non-recursive heuristics across all primary variations in `groups`."""
+    """Evaluate 6 cheap non-recursive heuristics across all primary variations in `groups`."""
     examples = [ex for g in groups for ex in g.examples]
     n = float(max(1, len(examples)))
-    totals = [0.0] * 7
+    totals = [0.0] * 6
     for ex in examples:
         scores = _score_one_example_heuristics(ex)
         for i, val in enumerate(scores):
@@ -234,8 +234,7 @@ def evaluate_heuristic_baselines(groups: tuple[CounterfactualGroup, ...]) -> Heu
         first_candidate=totals[0] / n,
         last_candidate=totals[1] / n,
         most_frequent_candidate=totals[2] / n,
-        nearest_to_query=totals[3] / n,
-        nearest_to_queried_entity=totals[4] / n,
-        single_edge_oracle=totals[5] / n,
-        latest_relevant_assignment=totals[6] / n,
+        nearest_to_queried_entity=totals[3] / n,
+        single_edge_oracle=totals[4] / n,
+        latest_relevant_assignment=totals[5] / n,
     )

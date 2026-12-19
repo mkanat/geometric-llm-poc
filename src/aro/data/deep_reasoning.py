@@ -4,7 +4,7 @@ Converts typed semantic `WorldGroup`s (`deep_reasoning_worlds.py`) into verified
 span-annotated `CounterfactualGroup`s across all six families:
   - Family A (`atomic`): Direct color, possession, containment, location, and action bindings
   - Family B (`long_retrieval`): BABILong/RULER-style long-context retrieval (`L=64..1024`,
-    `K=2..16`, fixed-distance vs. fixed-length sweeps, 5 distractor conditions, clean `val.bin`)
+    `K=2..16`, fixed-distance vs. fixed-length sweeps, with or without clean `val.bin` background)
   - Family C (`compositional_joins`): Multi-edge joins (`P=1..4`, `K=2,4`) with intermediate-edge
     counterfactuals and per-edge constituent atomic queries
   - Family D (`state_updates`): Sequential state updates (`U=0,1,2,4,8`) covering explicit
@@ -59,13 +59,10 @@ if TYPE_CHECKING:
         WorldGroup,
     )
 
-type DistractorMode = Literal[
-    "none",
-    "unrelated_narrative",
-    "same_relation",
-    "same_entity",
-    "balanced_candidate_mentions",
-]
+# Families B/F only: `none` renders the bare facts; `unrelated_narrative` embeds them in clean background
+# prose that never mentions any world entity or candidate answer.
+type DistractorMode = Literal["none", "unrelated_narrative"]
+_BACKGROUND_FAMILIES: frozenset[str] = frozenset({"long_retrieval", "distributed_composition"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,7 +284,11 @@ def _insert_background_chunks(
         (txt, "intermediate" if is_i else ("support" if is_s else "distractor"))
         for txt, is_s, is_i in clauses
     ]
-    if cfg.family not in {"long_retrieval", "distributed_composition"} or cfg.distractor_mode == "none":
+    if cfg.family not in _BACKGROUND_FAMILIES:
+        return tagged, None
+    if cfg.distractor_mode == "none":
+        if cfg.family == "distributed_composition" and cfg.fact_placement != "clustered":
+            raise ValueError(f"fact_placement={cfg.fact_placement!r} needs background; distractor_mode='none' has none")
         return tagged, None
 
     if cfg.family == "distributed_composition" and cfg.fact_placement == "reverse_ordered":
@@ -297,20 +298,21 @@ def _insert_background_chunks(
     base_toks = len(rctx.tokenizer.encode(base_text).ids)
     need_bg = max(0, cfg.target_length - base_toks - 18)
     forb = frozenset((*world.entities, *world.candidate_answers))
-    if cfg.distractor_mode == "balanced_candidate_mentions":
-        forb = frozenset(world.entities)
 
     bg = build_clean_background(
         BackgroundRequest(cfg.background_source, cfg.pool_split, need_bg, forb, cursor),
         rctx.tokenizer,
         val_docs=rctx.val_docs,
     )
-    if not bg.text:
-        return tagged, bg
-
     bg_sents = [s.strip() for s in bg.text.split(". ") if s.strip()]
     bg_sents = [s if s.endswith((".", "!", "?")) else s + "." for s in bg_sents]
-    if cfg.family == "distributed_composition" and cfg.fact_placement == "distributed" and len(bg_sents) >= len(tagged):
+    distributed = cfg.family == "distributed_composition" and cfg.fact_placement == "distributed"
+    if distributed and len(bg_sents) < len(tagged):
+        msg = f"fact_placement='distributed' needs >= {len(tagged)} background sentences for {world.world_id}"
+        raise ValueError(f"{msg}, got {len(bg_sents)}; raise target_length (now {cfg.target_length})")
+    if not bg.text:
+        return tagged, bg
+    if distributed:
         step = max(1, len(bg_sents) // (len(tagged) + 1))
         merged: list[tuple[str, str]] = []
         bg_i = 0
@@ -406,4 +408,8 @@ def build_deep_reasoning_suite(
     )
     heuristics = evaluate_heuristic_baselines(rendered_groups)
     name = f"{cfg.family}_{cfg.variant}_d{cfg.difficulty}_k{cfg.num_paths}_L{cfg.target_length}_{cfg.split}"
+    if cfg.family in _BACKGROUND_FAMILIES:
+        name += f"_{cfg.distractor_mode}"
+    if cfg.family == "distributed_composition":
+        name += f"_{cfg.fact_placement}"
     return DeepReasoningSuite(suite_name=name, config=cfg, groups=rendered_groups, heuristics=heuristics)

@@ -55,7 +55,6 @@ from aro.kernels import (
     fused_alg_gap_weights_and_stats,
     fused_causal_prefix_rms_scale,
     get_aro_runtime_mode,
-    get_bf16_attn_sv,
     get_prefix_scan,
     mixed_attention_product,
     rational_swiglu_packed,
@@ -74,7 +73,6 @@ if TYPE_CHECKING:
 
 type ScalarMetricMode = Literal["dist_sq", "neg_two_dot"]
 type ScalarFFNActivation = Literal["auto", "algebraic", "rational_silu", "silu"]
-type ProjectionPrecision = Literal["fp32", "bf16_a", "bf16_b"]
 
 
 def _relative(x: Tensor, starts: Tensor | None) -> Tensor:
@@ -133,7 +131,6 @@ class AROLayerConfig:
     scalar_ffn_activation: ScalarFFNActivation = "auto"
     midpoint_refinement: bool = False
     midpoint_eta: float = 0.5
-    projection_precision: ProjectionPrecision = "fp32"
 
     @property
     def resolved_head_channels(self) -> int:
@@ -337,7 +334,6 @@ class _ScalarAttentionBranch(nn.Module):
     s_metric_head_dim: int
     use_algebraic: bool
     separate_qk: bool
-    bf16: bool
     qk_rmsnorm: bool
     metric_mode: ScalarMetricMode
     s_norm: TypedRMSNorm
@@ -362,7 +358,6 @@ class _ScalarAttentionBranch(nn.Module):
         self.s_metric_head_dim = s_metric_dim
         self.use_algebraic = cfg.attn_kernel == "algebraic"
         self.separate_qk = cfg.scalar_separate_qk
-        self.bf16 = cfg.projection_precision == "bf16_b"
         self.qk_rmsnorm = cfg.scalar_qk_rmsnorm
         self.metric_mode = cfg.scalar_metric_mode
         self.s_norm = TypedRMSNorm(cfg.scalar_dim)
@@ -430,7 +425,7 @@ class _ScalarAttentionBranch(nn.Module):
         m_total = self.n_heads * self.s_metric_head_dim
         if packed_scalar is None:
             packed_scalar = torch.cat(self.projection_weights(), dim=0).to(s_normed.dtype)
-        proj = scalar_projection(s_normed, packed_scalar, bf16=self.bf16 and self.separate_qk)
+        proj = scalar_projection(s_normed, packed_scalar, bf16=False)
         if self.separate_qk:
             sq = (
                 proj[:, :, :m_total]
@@ -500,7 +495,7 @@ class _ScalarAttentionBranch(nn.Module):
         m_total = self.n_heads * self.s_metric_head_dim
         if packed_scalar is None:
             packed_scalar = torch.cat(self.projection_weights(), dim=0).to(s_normed.dtype)
-        proj = scalar_projection(s_normed, packed_scalar, bf16=self.bf16 and self.separate_qk)
+        proj = scalar_projection(s_normed, packed_scalar, bf16=False)
         # One split backward concatenates the three head gradients directly.
         # Independent slices would each expand to a zero-filled QKV gradient.
         if fast_hopper_enabled():
@@ -536,7 +531,7 @@ class _ScalarAttentionBranch(nn.Module):
         s_cat = torch.cat([s_agg, mean_d, mean_d2], dim=-1)
         out = (
             scalar_projection(s_cat, self.w_s_out.weight, bf16=True)
-            if self.bf16 or (fast_hopper_enabled() and s.dtype == torch.float32)
+            if fast_hopper_enabled() and s.dtype == torch.float32
             else self.w_s_out.forward(s_cat)
         )
         return s + self.res_alpha_s.to(s.dtype) * out
@@ -1105,7 +1100,6 @@ class MetricGapAttention(nn.Module):
             (beta, gamma_t, tau, lam_s_scaled),
             log2_power=self.radial_kernel.log2_power,
             starts=call.starts,
-            bf16_sv=get_bf16_attn_sv() and self.scalar_branch.bf16,
         )
         if res is None:
             return None
@@ -1157,14 +1151,12 @@ class _ScalarFFNBranch(nn.Module):
     inv_proj: TypedLinear
     s_w12: TypedLinear
     s_w3: TypedLinear
-    bf16: bool
     res_alpha_s: nn.Parameter
 
     def __init__(self, cfg: AROLayerConfig, hid_ch: int) -> None:
         """Initialize invariant scalar branch from `cfg` and hidden channel count `hid_ch`."""
         super().__init__()
         self.dropout_p = cfg.dropout
-        self.bf16 = cfg.projection_precision in {"bf16_a", "bf16_b"}
         self.use_algebraic = cfg.gate_mode == "algebraic"
         if cfg.scalar_ffn_activation == "auto":
             self.ffn_activation = "algebraic" if self.use_algebraic else "silu"
@@ -1222,7 +1214,7 @@ class _ScalarFFNBranch(nn.Module):
         )
         geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
         s_in = s_normed + scalar_projection(geom_inv, self.inv_proj.weight, bf16=False)
-        if self.bf16 or (fast_hopper_enabled() and s.dtype == torch.float32):
+        if fast_hopper_enabled() and s.dtype == torch.float32:
             s_ff = (
                 try_bf16_rational_ffn(s_in, self.s_w12.weight, self.s_w3.weight)
                 if self.ffn_activation == "rational_silu" else None

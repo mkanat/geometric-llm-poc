@@ -498,7 +498,7 @@ def evaluate_doc_long_context(
     dev = module_device(model)
     session = (
         StaticInferenceSession(model)
-        if isinstance(model, AROLanguageModel) and model.recursive_branch is None
+        if isinstance(model, AROLanguageModel) and model.supports_static_session
         else None
     )
     base_len = lcfg.lengths[0]

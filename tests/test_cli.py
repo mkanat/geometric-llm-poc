@@ -136,6 +136,57 @@ def test_cli_generate_extends_prompt_deterministically(
         assert len(first.rstrip("\n")) > len("apple banana")
 
 
+def test_cli_generate_samples_at_requested_temperature(
+    cli_assets: tuple[Path, Path, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tok_path = cli_assets[0]
+    tok = Tokenizer.from_file(str(tok_path))
+    seed_all(4)
+    model = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=tok.get_vocab_size(),
+            max_seq_len=16,
+            num_channels=6,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=8,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+        )
+    ).double()
+    ckpt = tmp_path / "alg_gap.pt"
+    _save_checkpoint(ckpt, "aro", model)
+    prompt = torch.tensor([tok.encode("apple banana").ids], dtype=torch.long)
+    for temperature in (0.3, 3.0):
+        _ = torch.default_generator.manual_seed(11)
+        main(
+            [
+                "generate",
+                "--checkpoint",
+                str(ckpt),
+                "--tokenizer",
+                str(tok_path),
+                "--prompt",
+                "apple banana",
+                "--max-tokens",
+                "6",
+                "--temperature",
+                str(temperature),
+            ]
+        )
+        # Loading initializes a fresh module, which also draws from the global RNG.
+        _ = torch.default_generator.manual_seed(11)
+        loaded, _ = load_lm_checkpoint(ckpt)
+        expected = loaded.generate(prompt, max_new_tokens=6, temperature=temperature)
+        assert (
+            capsys.readouterr().out == tok.decode([int(t) for t in expected[0]]) + "\n"
+        )
+
+
 def test_cli_inspect_lists_neighbors_and_every_prompt_token(
     cli_assets: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -173,6 +174,33 @@ def test_validate_rendered_example_and_group_error_branches() -> None:
         examples=(grp.examples[0], grp.examples[2]),
     )
     validate_counterfactual_group(two_var, tok)
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        DeepSuiteConfig("atomic", difficulty=1, num_groups=10),
+        DeepSuiteConfig("compositional_joins", difficulty=3, num_groups=4),
+        DeepSuiteConfig(
+            "compositional_joins", difficulty=2, num_groups=4, variant="mixed_direction"
+        ),
+        DeepSuiteConfig("state_updates", difficulty=2, num_groups=4),
+        DeepSuiteConfig(
+            "state_updates", difficulty=2, num_groups=4, variant="composed_state"
+        ),
+        DeepSuiteConfig("recursive_syntax", difficulty=2, num_groups=6),
+    ],
+)
+def test_answers_never_appear_in_question_text(cfg: DeepSuiteConfig) -> None:
+    """A nearest-to-question baseline would reduce to `last_candidate`, so none is reported."""
+    suite = build_deep_reasoning_suite(cfg, _load_tok())
+    for grp in suite.groups:
+        for ex in grp.examples:
+            q_words = {
+                m.group(0).lower() for m in re.finditer(r"[A-Za-z]+", ex.question_text)
+            }
+            assert ex.world.correct_answer.lower() not in q_words
+            assert ex.world.foil_answer.lower() not in q_words
 
 
 def test_heuristics_on_single_edge_and_no_event_branches() -> None:

@@ -410,7 +410,6 @@ def build_curriculum_context(tokenizer: Tokenizer) -> CurriculumContext:
         verbs=_filter_pool(base.verbs),
         adjectives=_filter_pool(base.adjectives),
         preps=PREPS,
-        colors_overlap_step3=True,
     )
     min_sizes = {
         "animals": len(filtered.animals),

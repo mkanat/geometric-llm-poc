@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -275,6 +275,38 @@ def test_long_lm_texts_score_matched_tail_targets(model: AROLanguageModel) -> No
         _ = pe.evaluate_long_lm_texts(model, tok, [text], lengths=(0,), tail_tokens=2)
 
 
+@pytest.mark.parametrize("override", [{"use_gram_ffn": True}, {"use_witness": False}])
+def test_long_lm_texts_without_paired_witness_session(
+    model: AROLanguageModel, override: dict[str, bool]
+) -> None:
+    """Eager fallback (Gram FFN) and witness-less models score ON and report no OFF metrics."""
+    _ = torch.default_generator.manual_seed(8)
+    other = AROLanguageModel(replace(model.cfg, **override)).float().eval()
+    assert other.supports_static_session == ("use_gram_ffn" not in override)
+    tok = _byte_level()
+    text = "abcdefgh"
+    out = pe.evaluate_long_lm_texts(other, tok, [text], lengths=(2, 4), tail_tokens=2)
+    ids = tok.encode(text).ids[:6]  # documents are cut to max(lengths) + tail_tokens
+    lengths = cast("dict[str, dict[str, float | None]]", out["lengths"])
+    for length, metrics in lengths.items():
+        sums, _ = pe.score_token_spans(
+            other, [(ids[-(int(length) + 2) :], int(length))]
+        )
+        nll = cast("float", metrics["nll_on"])
+        assert math.isclose(nll, -sums[0] / 2, abs_tol=1e-5)
+        assert metrics["ppl_on"] == pytest.approx(math.exp(nll))
+        for key in ("nll_off", "ppl_off", "bpb_off", "delta_witness_nll"):
+            assert metrics[key] is None
+
+
+def test_long_lm_texts_require_fp32_log_probs(model: AROLanguageModel) -> None:
+    other = AROLanguageModel(model.cfg).double().eval()
+    with pytest.raises(ValueError, match="FP32"):
+        _ = pe.evaluate_long_lm_texts(
+            other, _byte_level(), ["abcdefgh"], lengths=(2, 4), tail_tokens=2
+        )
+
+
 def test_load_strict_fp32_master_roundtrip_and_sha(
     model: AROLanguageModel, tmp_path: Path
 ) -> None:
@@ -283,8 +315,17 @@ def test_load_strict_fp32_master_roundtrip_and_sha(
         {"model_cfg": asdict(model.cfg), "state_dict": model.state_dict()}, ckpt_path
     )
     good_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
-    loaded, meta = pe.load_strict_fp32_master(ckpt_path, good_sha, torch.device("cpu"))
+    loaded, meta = pe.load_strict_fp32_master(
+        ckpt_path, good_sha.upper(), torch.device("cpu")
+    )
     assert meta["checkpoint_sha256"] == good_sha
+    assert meta["checkpoint_sha256_verified"] is True
+    for unchecked in ("", None):
+        _, unverified = pe.load_strict_fp32_master(
+            ckpt_path, unchecked, torch.device("cpu")
+        )
+        assert unverified["checkpoint_sha256"] == good_sha
+        assert unverified["checkpoint_sha256_verified"] is False
     assert meta["parameters"] == sum(p.numel() for p in model.parameters())
     ids = torch.tensor([[3, 1, 4, 1, 5, 9, 2, 6]])
     with torch.no_grad():

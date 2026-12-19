@@ -725,24 +725,62 @@ def test_exact_endpoint_dispersion_sharp_fp32_and_purity() -> None:
     assert rel_g**0.5 < 1e-5
 
 
-def test_displacement_transport_preserves_legacy_dispersion() -> None:
-    """Verify displacement-transport ablation retains non-barycentric dispersion semantics."""
-    seed_all(93)
-    ids = torch.tensor([[2, 5, 9, 1, 14, 7], [3, 8, 12, 4, 15, 6]], dtype=torch.long)
-    cfg_disp = RecursiveMediatorConfig(
-        num_channels=4,
-        n_construct_rounds=2,
-        n_witness_hops=2,
+@pytest.mark.parametrize("adaptive_halt", [False, True])
+@pytest.mark.parametrize(
+    ("evidence_gate", "allow_null_hop0"), [(False, True), (False, False), (True, False)]
+)
+def test_sweep_depth_traces_matches_full_runs(
+    *, adaptive_halt: bool, evidence_gate: bool, allow_null_hop0: bool
+) -> None:
+    """Every sweep condition equals `forward_branch` at the same rounds, hops and access mode."""
+    seed_all(41)
+    cfg = RecursiveMediatorConfig(
+        num_channels=8,
+        n_construct_rounds=3,
+        n_witness_hops=3,
         n_struct_heads=2,
-        gate_channels=2,
-        use_displacement_transport=True,
+        match_channels=4,
+        gate_channels=4,
+        allow_null_hop0=allow_null_hop0,
+        use_evidence_gate=evidence_gate,
+        use_adaptive_halt=adaptive_halt,
     )
-    branch_disp = RecursiveMediatorBranch(model_channels=4, cfg=cfg_disp).double()
-    emb = torch.randn((16, 4, 4), dtype=torch.float64)
-    mu_e, sc_e = cloud_stats(emb)
-    tr = branch_disp.forward_branch_with_trace(ids, emb, mu_e, sc_e)
-    assert torch.isfinite(tr.hop_traces[0].dispersion).all()
-    assert float(tr.hop_traces[0].dispersion.min().item()) >= 0.0
+    branch = RecursiveMediatorBranch(16, cfg).double()
+    _ = branch.eval()
+    assert (branch.adaptive_halt is not None) == adaptive_halt
+    emb = torch.randn((20, 16, 5), dtype=torch.float64)
+    ids = torch.randint(0, 20, (2, 7))
+    stats = cloud_stats(emb)
+
+    with torch.no_grad():
+        results, hop_traces = branch.sweep_depth_traces(
+            ids, emb, stats, sweep_dims=(3, 3, 2)
+        )
+        assert len(hop_traces) == 3
+        expected = {
+            "T3_H1_recTrue": (3, 1, True),
+            "T3_H2_recTrue": (3, 2, True),
+            "T3_H3_recTrue": (3, 3, True),
+            "T1_H2_recTrue": (1, 2, True),
+            "T2_H2_recTrue": (2, 2, True),
+            "T3_H2_recFalse": (3, 2, False),
+        }
+        assert set(results) == set(expected)
+        for name, (rounds, hops, rec) in expected.items():
+            pred, conf, _ = branch.forward_branch(
+                ids,
+                emb,
+                *stats,
+                options=RecursiveRunOptions(
+                    n_rounds=rounds, n_hops=hops, recursive_access=rec
+                ),
+            )
+            torch.testing.assert_close(results[name][0], pred, rtol=0.0, atol=1e-12)
+            torch.testing.assert_close(results[name][1], conf, rtol=0.0, atol=1e-12)
+        if adaptive_halt:
+            # The blended output differs from the raw last hop, so the parity above is not vacuous.
+            raw_last = hop_traces[-1].pred_pts
+            assert float((results["T3_H3_recTrue"][0] - raw_last).abs().max()) > 1e-6
 
 
 def test_exact_pairwise_point_dist_sq_gradcheck_purity_and_near_match_fp32() -> None:

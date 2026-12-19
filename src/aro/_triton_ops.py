@@ -3182,15 +3182,20 @@ def launch_vocab_alg_gap_nll_fwd(  # noqa: PLR0914 # pragma: no cover
     return nll.mean(), d2_min, z_out, k_min
 
 
-def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
+def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0914 # pragma: no cover
     saved: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     g_out: Tensor,
     *,
     log2_power: int,
     norm_bias_lambda: float = 0.0,
     tie_grad: Tensor | None = None,
+    fast_hopper: bool | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Launch fused vocabulary squared-distance + algebraic-gap NLL analytic backward kernel."""
+    """Launch fused vocabulary squared-distance + algebraic-gap NLL analytic backward kernel.
+
+    `fast_hopper` defaults to the current `FAST_HOPPER` scope; autograd passes the forward's.
+    """
+    fast = FAST_HOPPER.get() if fast_hopper is None else fast_hopper
     dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, d2_min, z_out, k_min = saved
     n_rows, vocab_size = dot_2d.shape
     dev = dot_2d.device
@@ -3223,8 +3228,8 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
         vocab_size,
         _f32_scalar(norm_bias_lambda),
         log2_power=log2_power,
-        block_v=4096 if FAST_HOPPER.get() and vocab_size == 4096 else 1024,
-        enable_fp_fusion=FAST_HOPPER.get(),
+        block_v=4096 if fast and vocab_size == 4096 else 1024,
+        enable_fp_fusion=fast,
         use_norm_bias=int(use_nb),
         bf16_dot=bf16_dot,
     )

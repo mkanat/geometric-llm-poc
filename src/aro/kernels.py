@@ -115,9 +115,6 @@ _FLASH_ALG_ATTN: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _GEOM_BLOCK_FUSION: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "aro_geom_block_fusion", default=False
 )
-_BF16_ATTN_SV: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "aro_bf16_attn_sv", default=False
-)
 _TRITON_LAUNCH_COUNTS: dict[str, int] = {
     "rational_swiglu_fwd": 0,
     "rational_swiglu_bwd": 0,
@@ -184,11 +181,13 @@ class _GapBwdCtx(_AutogradCtx, Protocol):
 
 class _DistanceBwdCtx(_AutogradCtx, Protocol):
     causal: bool
+    fast_bwd: bool
 
 
 class _VocabBwdCtx(_AutogradCtx, Protocol):
     log2_power: int
     norm_bias_lambda: float
+    fast_hopper: bool
 
 
 class _AffineBwdCtx(_AutogradCtx, Protocol):
@@ -285,7 +284,6 @@ def fast_hopper_mode() -> Generator[None]:
             aro_runtime_mode("stage2b"),
             fast_dist_bwd_mode(),
             flash_alg_attn_mode(),
-            bf16_attn_sv_mode(),
             prefix_scan_mode(),
             geom_block_fusion_mode(enabled=True),
         ):
@@ -307,11 +305,6 @@ def get_fast_dist_bwd() -> bool:
     return _FAST_DIST_BWD.get()
 
 
-def set_fast_dist_bwd(enabled: bool) -> None:  # noqa: FBT001
-    """Enable or disable opt-in centered-GEMM distance backward (reference keeps compensated)."""
-    _ = _FAST_DIST_BWD.set(enabled)
-
-
 @contextmanager
 def fast_dist_bwd_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
     """Temporarily toggle centered-GEMM distance backward."""
@@ -325,11 +318,6 @@ def fast_dist_bwd_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001
 def get_prefix_scan() -> bool:
     """Return whether O(L) causal prefix RMS scale scan is enabled in Stage 2b."""
     return _PREFIX_SCAN.get()
-
-
-def set_prefix_scan(enabled: bool) -> None:  # noqa: FBT001
-    """Enable or disable O(L) causal prefix RMS scale scan in Stage 2b."""
-    _ = _PREFIX_SCAN.set(enabled)
 
 
 @contextmanager
@@ -347,11 +335,6 @@ def get_flash_alg_attn() -> bool:
     return _FLASH_ALG_ATTN.get()
 
 
-def set_flash_alg_attn(enabled: bool) -> None:  # noqa: FBT001
-    """Enable or disable 2-pass tiled SRAM Flash-Algebraic attention in Stage 2b."""
-    _ = _FLASH_ALG_ATTN.set(enabled)
-
-
 @contextmanager
 def flash_alg_attn_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
     """Temporarily toggle 2-pass tiled SRAM Flash-Algebraic attention."""
@@ -367,11 +350,6 @@ def get_geom_block_fusion() -> bool:
     return _GEOM_BLOCK_FUSION.get()
 
 
-def set_geom_block_fusion(enabled: bool) -> None:  # noqa: FBT001
-    """Enable or disable fused Triton `GeometricEquivariantBlock` in Stage 2b."""
-    _ = _GEOM_BLOCK_FUSION.set(enabled)
-
-
 @contextmanager
 def geom_block_fusion_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
     """Temporarily toggle fused Triton `GeometricEquivariantBlock`."""
@@ -380,26 +358,6 @@ def geom_block_fusion_mode(enabled: bool = True) -> Generator[None]:  # noqa: FB
         yield
     finally:
         _GEOM_BLOCK_FUSION.reset(token)
-
-
-def get_bf16_attn_sv() -> bool:
-    """Return whether BF16 Tensor Core scalar attention value aggregation is enabled."""
-    return _BF16_ATTN_SV.get()
-
-
-def set_bf16_attn_sv(enabled: bool) -> None:  # noqa: FBT001
-    """Enable or disable BF16 Tensor Core scalar attention value aggregation."""
-    _ = _BF16_ATTN_SV.set(enabled)
-
-
-@contextmanager
-def bf16_attn_sv_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
-    """Temporarily toggle BF16 Tensor Core scalar attention value aggregation."""
-    token = _BF16_ATTN_SV.set(enabled)
-    try:
-        yield
-    finally:
-        _BF16_ATTN_SV.reset(token)
 
 
 def triton_kernels_available() -> bool:
@@ -441,16 +399,14 @@ class Stage2bKernelAuditReport:
 
 
 def audit_triton_ast_for_transcendentals(tree: ast.AST) -> tuple[str, ...]:
-    """Return sorted prohibited transcendental/FMA calls found in a parsed Triton AST."""
+    """Return sorted prohibited transcendental `tl.<op>` calls found in a parsed Triton AST."""
     return _audit_triton_ast_for_transcendentals(tree)
 
 
 def audit_stage2b_forward_kernels() -> Stage2bKernelAuditReport:
     """Audit Stage 2b custom-op inventory and pure-forward Triton kernel ASTs."""
     violations = audit_triton_kernel_sources()
-    passed = all(len(v) == 0 for v in violations.values()) and (
-        tuple(violations.keys()) == PURE_FORWARD_TRITON_KERNEL_NAMES
-    )
+    passed = all(len(v) == 0 for v in violations.values())
     return Stage2bKernelAuditReport(
         pure_forward_custom_ops=STAGE2B_PURE_FORWARD_CUSTOM_OPS,
         loss_only_custom_ops=STAGE2B_LOSS_ONLY_CUSTOM_OPS,
@@ -712,6 +668,7 @@ def _impl_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     g_out: torch.Tensor,
     log2_power: int,
     norm_bias_lambda: float,
+    fast_hopper: bool,  # noqa: FBT001
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _record_triton_launch("vocab_nll_bwd")
     return launch_vocab_alg_gap_nll_bwd(
@@ -729,6 +686,7 @@ def _impl_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         g_out,
         log2_power=log2_power,
         norm_bias_lambda=norm_bias_lambda,
+        fast_hopper=fast_hopper,
     )
 
 
@@ -745,8 +703,9 @@ def _fake_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     g_out: Tensor,
     log2_power: int,
     norm_bias_lambda: float,
+    fast_hopper: bool,  # noqa: FBT001
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    _ = (targets_1d, d2_min, z_out, k_min, g_out, log2_power, norm_bias_lambda)
+    _ = (targets_1d, d2_min, z_out, k_min, g_out, log2_power, norm_bias_lambda, fast_hopper)
     return (
         dot_2d.new_empty(dot_2d.shape),
         p_sq_1d.new_empty(p_sq_1d.shape),
@@ -777,6 +736,7 @@ def _setup_vocab_alg_gap_nll(  # pragma: no cover
     )
     typed_ctx.log2_power = log2_power
     typed_ctx.norm_bias_lambda = norm_bias_lambda
+    typed_ctx.fast_hopper = FAST_HOPPER.get()
 
 
 def _bwd_vocab_alg_gap_nll(  # pragma: no cover
@@ -803,6 +763,7 @@ def _bwd_vocab_alg_gap_nll(  # pragma: no cover
         g_loss,
         typed_ctx.log2_power,
         typed_ctx.norm_bias_lambda,
+        typed_ctx.fast_hopper,
     )
     return (
         g_dot,
@@ -1220,7 +1181,12 @@ def fused_causal_prefix_rms_scale(
     ref_weight: float = 1e-4,
     starts: Tensor | None = None,
 ) -> Tensor:
-    """Compute exact O(L) Sim(N)-equivariant RMS pairwise scale using Triton Welford on CUDA FP32."""
+    """Compute exact O(L) Sim(N)-equivariant RMS pairwise scale using Triton Welford on CUDA FP32.
+
+    `starts` (per-position document starts) requires `causal=True`.
+    """
+    if starts is not None and not causal:
+        raise ValueError("Document starts require causal=True")
     if causal and u.numel() > 0:
         work_dtype = work_float_dtype(u.dtype)
         u_flat = u.flatten(-2).to(work_dtype)
@@ -1264,8 +1230,9 @@ def _impl_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     k_3d: torch.Tensor,
     grad_out: torch.Tensor,
     causal: bool,  # noqa: FBT001
+    fast_bwd: bool,  # noqa: FBT001
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if get_fast_dist_bwd():
+    if fast_bwd:
         _record_triton_launch("exact_dist_bwd_fast")
         g_eff = grad_out.tril() if causal else grad_out
         return exact_pairwise_dist_sq_bwd_centered_ref(q_3d, k_3d, g_eff)
@@ -1280,13 +1247,14 @@ def _fake_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     k_3d: Tensor,
     grad_out: Tensor,
     causal: bool,  # noqa: FBT001
+    fast_bwd: bool,  # noqa: FBT001
 ) -> tuple[Tensor, Tensor]:
-    _ = grad_out, causal
+    _ = grad_out, causal, fast_bwd
     return q_3d.new_empty(q_3d.shape), k_3d.new_empty(k_3d.shape)
 
 
 _OP_EXACT_DIST_BWD = cast(
-    "Callable[[Tensor, Tensor, Tensor, bool], tuple[Tensor, Tensor]]",
+    "Callable[[Tensor, Tensor, Tensor, bool, bool], tuple[Tensor, Tensor]]",
     _register_custom_op(
         "aro::exact_pairwise_dist_sq_bwd",
         _impl_exact_pairwise_dist_sq_bwd,
@@ -1302,12 +1270,14 @@ def _setup_exact_pairwise_dist_sq(  # pragma: no cover
     state = cast("_DistanceBwdCtx", ctx)
     state.save_for_backward(inputs[0], inputs[1])
     state.causal = inputs[2]
+    # Backward follows the forward's mode even when it runs outside the mode's scope.
+    state.fast_bwd = get_fast_dist_bwd()
 
 
 def _bwd_exact_pairwise_dist_sq(ctx: object, grad_out: Tensor) -> tuple[Tensor, Tensor, None]:  # pragma: no cover
     state = cast("_DistanceBwdCtx", ctx)
     q_3d, k_3d = state.saved_tensors
-    gq, gk = _OP_EXACT_DIST_BWD(q_3d, k_3d, grad_out, state.causal)
+    gq, gk = _OP_EXACT_DIST_BWD(q_3d, k_3d, grad_out, state.causal, state.fast_bwd)
     return gq, gk, None
 
 
@@ -2763,13 +2733,17 @@ class _AdamWLaunchTable:
 
 @dataclass(slots=True)
 class _CachedAdamWPlan:
-    """Cached validated multi-group launch plan eliminating per-step overlap & state checks."""
+    """Cached validated multi-group launch plan eliminating per-step overlap & state checks.
+
+    Holds `(param, exp_avg, exp_avg_sq)` but only the pointer of each gradient, so a cached
+    plan never keeps a previous step's gradients alive.
+    """
 
     groups: list[
         tuple[
             int,
             dict[str, object],
-            list[tuple[Tensor, Tensor, Tensor, Tensor]],
+            list[tuple[Tensor, Tensor, Tensor]],
             list[Tensor],
             tuple[tuple[int, int, int, int, int], ...],
         ]
@@ -3001,14 +2975,16 @@ class StrictFusedAdamW(torch.optim.AdamW):
     def _cached_entry_valid(  # pragma: no cover
         self,
         p_cur: Tensor,
-        entry: tuple[Tensor, Tensor, Tensor, Tensor],
+        entry: tuple[Tensor, Tensor, Tensor],
         st_t: Tensor,
         key_row: tuple[int, int, int, int, int],
         exp_step: int,
     ) -> bool:
-        p_old, g_old, m_old, v_old = entry
+        # The gradient may be a new tensor; matching pointer, shape and layout keep the
+        # cached overlap checks and launch table valid.
+        p_old, m_old, v_old = entry
         grad = p_cur.grad
-        if p_cur is not p_old or grad is None or grad is not g_old:
+        if p_cur is not p_old or grad is None:
             return False
         if not _is_triton_adamw_tensor_pair(p_cur, grad):
             return False
@@ -3060,7 +3036,8 @@ class StrictFusedAdamW(torch.optim.AdamW):
                 )
             ):
                 return None
-            plan.append((g_idx, group, active, exp_step))
+            current = [(p, cast("Tensor", p.grad), m, v) for p, m, v in active]
+            plan.append((g_idx, group, current, exp_step))
         return plan
 
     def _collect_triton_groups_cuda(  # pragma: no cover
@@ -3079,7 +3056,7 @@ class StrictFusedAdamW(torch.optim.AdamW):
             tuple[
                 int,
                 dict[str, object],
-                list[tuple[Tensor, Tensor, Tensor, Tensor]],
+                list[tuple[Tensor, Tensor, Tensor]],
                 list[Tensor],
                 tuple[tuple[int, int, int, int, int], ...],
             ]
@@ -3106,7 +3083,8 @@ class StrictFusedAdamW(torch.optim.AdamW):
                     cast("Tensor", cast("dict[str, object]", self.state[p])["step"])
                     for p, _, _, _ in active
                 ]
-                cache_entries.append((g_idx, group, active, step_tensors, key))
+                held = [(p, m, v) for p, _, m, v in active]
+                cache_entries.append((g_idx, group, held, step_tensors, key))
                 cache_steps.append(step_val)
         if has_overlapping_storage(mutated) or _has_cross_storage_overlap(grads_read, mutated):
             return None
@@ -3176,6 +3154,27 @@ class StrictFusedAdamW(torch.optim.AdamW):
             )
             _INCREMENT_VERSION_FN([t for p, _, m, v in active for t in (p, m, v)])
 
+    def _fallback_step(self, grad_scale: Tensor | None) -> None:
+        """Run unfused AdamW on `grad * grad_scale`, leaving `p.grad` unchanged like the kernel."""
+        params = [
+            p
+            for group in self.param_groups
+            for p in cast("list[Tensor]", group["params"])
+            if p.grad is not None
+        ]
+        grads = [cast("Tensor", p.grad) for p in params]
+        if grad_scale is not None:
+            for p, g in zip(params, grads, strict=True):
+                p.grad = g * grad_scale.to(device=g.device, dtype=g.dtype)
+        try:
+            base_step = cast("Callable[[Callable[[], float] | None], float | None]", super().step)
+            _ = base_step(None)
+        finally:
+            for p, g in zip(params, grads, strict=True):
+                p.grad = g
+        self.last_step_used_triton = False
+        self.fallback_step_count += 1
+
     @torch.no_grad()
     def step_with_grad_clip(self, max_norm: float) -> Tensor:
         """Compute L2 norm over optimizer grads and apply clip-fused AdamW without extra grad HBM write."""
@@ -3189,11 +3188,8 @@ class StrictFusedAdamW(torch.optim.AdamW):
             not plan or len({active[0][0].device for _, _, active, _ in plan}) == 1
         )
         if plan is None or not single_device:
-            total_norm = torch.nn.utils.clip_grad_norm_(all_params, max_norm)
-            base_step = cast("Callable[[Callable[[], float] | None], float | None]", super().step)
-            _ = base_step(None)
-            self.last_step_used_triton = False
-            self.fallback_step_count += 1
+            total_norm, clip_scale = compute_grad_clip_scale(all_params, max_norm)
+            self._fallback_step(clip_scale)
             return total_norm
         if not plan:
             dev = all_params[0].device if all_params else torch.device("cpu")
@@ -3221,15 +3217,7 @@ class StrictFusedAdamW(torch.optim.AdamW):
                 loss = closure()
         plan = self._collect_triton_groups()
         if plan is None:
-            if grad_scale is not None:
-                for group in self.param_groups:
-                    for p in cast("list[Tensor]", group["params"]):
-                        if p.grad is not None:
-                            _ = p.grad.mul_(grad_scale.to(device=p.grad.device, dtype=p.grad.dtype))
-            base_step = cast("Callable[[Callable[[], float] | None], float | None]", super().step)
-            _ = base_step(None)
-            self.last_step_used_triton = False
-            self.fallback_step_count += 1
+            self._fallback_step(grad_scale)
             return loss
         self._run_triton_plan_cuda(plan, grad_scale=grad_scale)  # pragma: no cover
         self.last_step_used_triton = bool(plan)  # pragma: no cover

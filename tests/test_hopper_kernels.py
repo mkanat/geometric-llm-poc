@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import gc
 import os
+import weakref
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -23,7 +25,6 @@ from aro.kernels import (
     StrictFusedAdamW,
     aro_runtime_mode,
     audit_stage2b_forward_kernels,
-    bf16_attn_sv_mode,
     compute_grad_clip_scale,
     exact_pairwise_dist_sq,
     exact_pairwise_dist_sq_bwd_centered_ref,
@@ -299,11 +300,7 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
     x_fast = x0.clone().requires_grad_()
     s_fast = s0.clone().requires_grad_()
     fa_fast = frame_axes.clone().requires_grad_()
-    with (
-        aro_runtime_mode("stage2b"),
-        flash_alg_attn_mode(enabled=True),
-        bf16_attn_sv_mode(enabled=False),
-    ):
+    with aro_runtime_mode("stage2b"), flash_alg_attn_mode(enabled=True):
         xo_fast, so_fast = attn_fast.forward(
             x_fast, s_fast, ref_scale=ref_scale, frame_axes=fa_fast
         )
@@ -1607,3 +1604,80 @@ def test_packed_staged_attention_kernel() -> None:
     )
     for a, b in zip(out, changed, strict=True):
         torch.testing.assert_close(a[:, :, cut:], b[:, :, cut:], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
+def test_exact_distance_backward_follows_forward_mode() -> None:
+    seed_all(301)
+    dev = torch.device("cuda")
+    q = torch.randn(2, 9, 3, 4, device=dev) + 50.0
+    k = torch.randn(2, 9, 3, 4, device=dev) + 50.0
+    grad = torch.randn(2, 9, 9, device=dev)
+
+    def grads(*, fwd_fast: bool, bwd_fast: bool) -> tuple[Tensor, ...]:
+        qq, kk = q.clone().requires_grad_(), k.clone().requires_grad_()
+        with aro_runtime_mode("stage2b"), fast_dist_bwd_mode(enabled=fwd_fast):
+            d2 = exact_pairwise_dist_sq(qq, kk, causal=True)
+        with fast_dist_bwd_mode(enabled=bwd_fast):
+            return torch.autograd.grad(d2, (qq, kk), grad)
+
+    fast = grads(fwd_fast=True, bwd_fast=True)
+    strict = grads(fwd_fast=False, bwd_fast=False)
+    assert not all(map(torch.equal, fast, strict, strict=True))
+    assert all(
+        map(torch.equal, grads(fwd_fast=True, bwd_fast=False), fast, strict=True)
+    )
+    assert all(
+        map(torch.equal, grads(fwd_fast=False, bwd_fast=True), strict, strict=True)
+    )
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
+def test_vocab_nll_backward_follows_forward_mode() -> None:
+    seed_all(302)
+    points = torch.randn(6, 8, device="cuda")
+    emb = torch.randn(4096, 8, device="cuda")
+    targets = torch.randint(0, 4096, (6,), device="cuda")
+    # Differentiate only through the custom op, with leaves computed outside the mode.
+    dot, p_sq = points @ emb.T, points.square().sum(-1)
+
+    def forward() -> tuple[tuple[Tensor, Tensor], Tensor]:
+        leaves = (dot.clone().requires_grad_(), p_sq.clone().requires_grad_())
+        loss = kernels.fused_vocab_alg_gap_nll(
+            *leaves,
+            emb.square().sum(-1),
+            torch.tensor(2.0, device="cuda"),
+            targets=targets,
+            gamma=torch.tensor(3.0, device="cuda"),
+            log2_power=7,
+        )
+        return leaves, loss
+
+    with kernels.fast_hopper_mode():
+        leaves_in, loss_in = forward()
+        inside = torch.autograd.grad(loss_in, leaves_in)
+        leaves_out, loss_out = forward()
+    outside = torch.autograd.grad(loss_out, leaves_out)
+    assert torch.equal(loss_in, loss_out)
+    assert all(map(torch.equal, inside, outside, strict=True))
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
+def test_strict_fused_adamw_releases_previous_grads() -> None:
+    seed_all(303)
+    dev = torch.device("cuda")
+    p = torch.nn.Parameter(torch.randn(1027, device=dev))
+    q = torch.nn.Parameter(p.detach().clone())
+    opt = StrictFusedAdamW([p], lr=1e-2, strict_fused=True)
+    ref = torch.optim.AdamW([q], lr=1e-2, fused=False)
+    for _ in range(3):
+        p.grad = torch.randn_like(p)
+        q.grad = p.grad.clone()
+        old = weakref.ref(p.grad)
+        step_optimizer(opt)
+        step_optimizer(ref)
+        opt.zero_grad(set_to_none=True)
+        _ = gc.collect()
+        assert old() is None
+        torch.testing.assert_close(p, q, atol=1e-6, rtol=0)
+    assert opt.triton_step_count == 3

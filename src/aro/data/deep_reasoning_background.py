@@ -1,6 +1,6 @@
 """Sentence-aligned TinyStories validation and neutral synthetic backgrounds with zero leakage.
 
-Splits `val.bin` on exact `<|endoftext|>` (`tid == 0`) boundaries into strictly disjoint `dev`
+Splits `val.bin` on exact `<|endoftext|>` (`tid == eod_token_id`, from the corpus manifest) boundaries into strictly disjoint `dev`
 (even story indices) and `test` (odd story indices) pools, excludes any story containing
 forbidden entities or candidate answers, trims cleanly at sentence boundaries, and records
 `(doc_index, start_token_offset, sha256_hex)` provenance hashes.
@@ -87,11 +87,12 @@ def extract_val_documents(
     val_ids: torch.Tensor,
     tokenizer: Tokenizer,
     *,
+    eod_token_id: int,
     pool_split: PoolSplit,
     max_docs: int = 600,
 ) -> tuple[StoryDocument, ...]:
-    """Split `val_ids` on `<|endoftext|>` (`tid == 0`) into disjoint `dev`/`test` story documents."""
-    eos_tensor = (val_ids == 0).nonzero(as_tuple=False).flatten()
+    """Split `val_ids` on `eod_token_id` into disjoint `dev`/`test` story documents."""
+    eos_tensor = (val_ids == eod_token_id).nonzero(as_tuple=False).flatten()
     eos_positions = [int(eos_tensor[i].item()) for i in range(int(eos_tensor.numel()))]
     boundaries = [0, *[pos + 1 for pos in eos_positions], len(val_ids)]
     want_mod = 0 if pool_split == "dev" else 1
@@ -103,7 +104,7 @@ def extract_val_documents(
         if s1 - s0 < 20:
             continue
         seg = val_ids[s0:s1]
-        raw_ids = [int(seg[i].item()) for i in range(int(seg.numel())) if int(seg[i].item()) != 0]
+        raw_ids = [int(tid) for tid in seg[seg != eod_token_id]]
         text = " ".join(tokenizer.decode(raw_ids).split())
         sents = tuple(m.group(0).strip() for m in _SENTENCE_RE.finditer(text) if len(m.group(0).strip()) >= 12)
         if len(sents) < 2:

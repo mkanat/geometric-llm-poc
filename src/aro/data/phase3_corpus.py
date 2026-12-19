@@ -90,6 +90,14 @@ def decode_token_ids_to_bytes(ids: Sequence[int], byte_table: Sequence[bytes]) -
     return b"".join(byte_table[int(tid)] for tid in ids)
 
 
+def require_eod_token_id(tokenizer: Tokenizer) -> int:
+    """Return the tokenizer's `<|endoftext|>` ID, raising if the tokenizer has none."""
+    eod_id = tokenizer.token_to_id(EOD_MARKER)
+    if eod_id is None:
+        raise ValueError(f"tokenizer has no {EOD_MARKER!r} token")
+    return int(eod_id)
+
+
 def load_phase3_tokenizer(path: Path) -> Tokenizer:
     """Load a Phase 3 tokenizer with literal special-token encoding enabled."""
     tok = Tokenizer.from_file(str(path))
@@ -200,7 +208,7 @@ def train_phase3_byte_bpe(
     fit_sha, alpha = _fit_and_save_byte_bpe(selected, output_path, vocab_size)
 
     reloaded = load_phase3_tokenizer(output_path)
-    eod_id = int(reloaded.token_to_id(EOD_MARKER) or 0)
+    eod_id = require_eod_token_id(reloaded)
     byte_table = token_id_byte_table(reloaded, special_ids={eod_id})
     byte_lengths = tuple(len(b) for b in byte_table)
     rt_fail = verify_byte_roundtrip_cases(
@@ -286,7 +294,7 @@ class NearDupClusterReport:
     num_docs: int
     num_clusters: int
     exact_merges: int
-    lsh_candidate_pairs: int
+    lsh_jaccard_comparisons: int
     verified_jaccard_merges: int
     jaccard_threshold: float
     num_perm: int
@@ -329,12 +337,12 @@ def _merge_exact_duplicates(docs: Sequence[Phase3RawDoc], dsu: _DisjointSet) -> 
     return exact_merges
 
 
-def _collect_lsh_candidates(
+def _lsh_buckets(
     shingle_sets: Sequence[frozenset[int]],
-    dsu: _DisjointSet,
     num_perm: int,
     num_bands: int,
-) -> set[tuple[int, int]]:
+) -> list[list[int]]:
+    """Return every LSH band bucket holding `>= 2` documents, in deterministic insertion order."""
     rows_per_band = num_perm // num_bands
     buckets: dict[tuple[int, tuple[int, ...]], list[int]] = {}
     for idx, sh in enumerate(shingle_sets):
@@ -344,16 +352,43 @@ def _collect_lsh_candidates(
         for b_idx in range(num_bands):
             band = sig[b_idx * rows_per_band : (b_idx + 1) * rows_per_band]
             buckets.setdefault((b_idx, band), []).append(idx)
-    candidates: set[tuple[int, int]] = set()
-    for members in buckets.values():
-        if len(members) < 2:
-            continue
-        capped = members[:64]
-        for i_pos, a in enumerate(capped):
-            for b in capped[i_pos + 1 :]:
-                if dsu.find(a) != dsu.find(b):
-                    candidates.add((a, b) if a < b else (b, a))
-    return candidates
+    return [members for members in buckets.values() if len(members) >= 2]
+
+
+def _jaccard(sa: frozenset[int], sb: frozenset[int]) -> float:
+    union_n = len(sa | sb)
+    return len(sa & sb) / float(union_n) if union_n > 0 else 0.0
+
+
+def _merge_bucket(
+    members: Sequence[int],
+    shingle_sets: Sequence[frozenset[int]],
+    dsu: _DisjointSet,
+    jaccard_threshold: float,
+) -> tuple[int, int]:
+    """Transitively cluster one LSH bucket; return `(jaccard_comparisons, merges)`.
+
+    Each member is verified against one representative per cluster already present in the bucket
+    (not every earlier member), so a bucket of `n` near-duplicates costs `O(n)` comparisons while
+    every merge is still backed by a verified pair with Jaccard `>= jaccard_threshold`.
+    """
+    reps: list[int] = []
+    comparisons = 0
+    merges = 0
+    for idx in members:
+        reps = list({dsu.find(r): r for r in reps}.values())
+        matched = False
+        for rep in reps:
+            if dsu.find(rep) == dsu.find(idx):
+                matched = True
+                continue
+            comparisons += 1
+            if _jaccard(shingle_sets[rep], shingle_sets[idx]) >= jaccard_threshold:
+                merges += int(dsu.union(rep, idx))
+                matched = True
+        if not matched:
+            reps.append(idx)
+    return comparisons, merges
 
 
 def cluster_near_duplicates(
@@ -370,21 +405,19 @@ def cluster_near_duplicates(
     dsu = _DisjointSet(n_docs)
     exact_merges = _merge_exact_duplicates(docs, dsu)
     shingle_sets = [word_5shingles(d.text) for d in docs]
-    candidates = _collect_lsh_candidates(shingle_sets, dsu, num_perm, num_bands)
-
+    comparisons = 0
     verified_merges = 0
-    for a, b in sorted(candidates):
-        sa, sb = shingle_sets[a], shingle_sets[b]
-        union_n = len(sa | sb)
-        if union_n > 0 and (len(sa & sb) / float(union_n)) >= jaccard_threshold and dsu.union(a, b):
-            verified_merges += 1
+    for members in _lsh_buckets(shingle_sets, num_perm, num_bands):
+        n_cmp, n_merge = _merge_bucket(members, shingle_sets, dsu, jaccard_threshold)
+        comparisons += n_cmp
+        verified_merges += n_merge
 
     roots = tuple(dsu.find(i) for i in range(n_docs))
     return NearDupClusterReport(
         num_docs=n_docs,
         num_clusters=len(set(roots)),
         exact_merges=exact_merges,
-        lsh_candidate_pairs=len(candidates),
+        lsh_jaccard_comparisons=comparisons,
         verified_jaccard_merges=verified_merges,
         jaccard_threshold=jaccard_threshold,
         num_perm=num_perm,

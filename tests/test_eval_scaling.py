@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -364,15 +364,23 @@ def test_fast_lm_panel_short_dev_tail_and_exact_bytes(
         )
 
 
-@pytest.mark.parametrize("use_recursive", [False, True])
+@pytest.mark.parametrize(
+    ("use_recursive", "use_gram_ffn"), [(False, False), (True, False), (False, True)]
+)
 def test_doc_long_context_intact_nll_matches_direct_scoring(
     tok: Tokenizer,
     eval_corpus: tuple[Path, PackedCorpusManifest],
     *,
     use_recursive: bool,
+    use_gram_ffn: bool,
 ) -> None:
+    """Static-session and eager-fallback models both score exactly like a direct forward."""
     corpus_dir, manifest = eval_corpus
     model = _tiny_aro(tok.get_vocab_size(), use_recursive=use_recursive)
+    if use_gram_ffn:
+        seed_all(11)
+        model = AROLanguageModel(replace(model.cfg, use_gram_ffn=True)).eval()
+    assert model.supports_static_session == (not use_recursive and not use_gram_ffn)
     long_path = corpus_dir / "long_docs.json"
     lengths, window = (16, 32), 8
     rep = evaluate_doc_long_context(

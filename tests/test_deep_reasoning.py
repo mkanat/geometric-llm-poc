@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -100,7 +102,9 @@ def test_all_six_families_render_validate_and_cover_placements() -> None:
     story = "Warm wind moved across the hillside slowly. Gentle light shimmered over the silent lawn. Clear clouds floated high above the valley. Soft music drifted gently into the evening. Morning dew sparkled along the open lane. Quiet waves rolled steadily toward the cove."
     s_ids = tok.encode(story).ids
     val_ids = torch.tensor([*s_ids, 0, *s_ids, 0, *s_ids, 0, *s_ids], dtype=torch.long)
-    val_docs = extract_val_documents(val_ids, tok, pool_split="test", max_docs=10)
+    val_docs = extract_val_documents(
+        val_ids, tok, eod_token_id=0, pool_split="test", max_docs=10
+    )
 
     cfgs = [
         DeepSuiteConfig(
@@ -125,7 +129,7 @@ def test_all_six_families_render_validate_and_cover_placements() -> None:
             difficulty=1,
             num_paths=2,
             target_length=96,
-            distractor_mode="balanced_candidate_mentions",
+            distractor_mode="unrelated_narrative",
             background_source="tinystories_val",
             relevant_pos_frac=0.5,
         ),
@@ -282,6 +286,58 @@ def test_all_six_families_render_validate_and_cover_placements() -> None:
         assert suite.heuristics.first_candidate == pytest.approx(0.5)
         assert suite.heuristics.last_candidate == pytest.approx(0.5)
         assert suite.heuristics.most_frequent_candidate == pytest.approx(0.5)
+
+
+def test_distractor_modes_change_prompt_and_suite_name() -> None:
+    tok = _load_tok()
+    base = DeepSuiteConfig(
+        "long_retrieval",
+        split="lexical_transfer",
+        num_groups=2,
+        difficulty=1,
+        num_paths=2,
+        target_length=96,
+    )
+    bare = build_deep_reasoning_suite(replace(base, distractor_mode="none"), tok)
+    narr = build_deep_reasoning_suite(
+        replace(base, distractor_mode="unrelated_narrative"), tok
+    )
+    assert bare.suite_name.endswith("_none")
+    assert narr.suite_name.endswith("_unrelated_narrative")
+    for g_bare, g_narr in zip(bare.groups, narr.groups, strict=True):
+        for ex_bare, ex_narr in zip(g_bare.examples, g_narr.examples, strict=True):
+            assert ex_bare.background is None
+            assert ex_narr.background is not None
+            assert ex_narr.background.text
+            for sent in ex_narr.background.text.split(". "):
+                assert sent.rstrip(".") in ex_narr.prompt
+            assert ex_narr.total_tokens > ex_bare.total_tokens
+            # The bare facts and question appear verbatim inside the narrative prompt.
+            facts = ex_bare.prompt.removesuffix(ex_bare.question_text).strip()
+            for fact in facts.split(". "):
+                assert fact.rstrip(".") in ex_narr.prompt
+
+
+def test_fact_placement_without_room_for_background_raises() -> None:
+    tok = _load_tok()
+    base = DeepSuiteConfig(
+        "distributed_composition",
+        split="template_transfer",
+        num_groups=1,
+        difficulty=3,
+        num_paths=2,
+        fact_placement="distributed",
+    )
+    with pytest.raises(ValueError, match="background sentences"):
+        _ = build_deep_reasoning_suite(replace(base, target_length=10), tok)
+    with pytest.raises(ValueError, match="needs background"):
+        _ = build_deep_reasoning_suite(replace(base, distractor_mode="none"), tok)
+    ok = build_deep_reasoning_suite(replace(base, target_length=200), tok)
+    assert ok.suite_name.endswith("_unrelated_narrative_distributed")
+    ex = ok.groups[0].examples[0]
+    # Distributed placement puts background between every pair of consecutive fact clauses.
+    spans = sorted((*ex.supporting_token_spans, *ex.distractor_token_spans))
+    assert all(a[1] < b[0] for a, b in itertools.pairwise(spans))
 
 
 def _score_shortcut_pred(pred: str, ans: str, foil: str) -> float:

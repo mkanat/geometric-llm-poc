@@ -89,9 +89,22 @@ def test_world_generators_deterministic_and_oracle_exact(
             assert solve_world(cw) == cw.correct_answer
 
 
-def test_world_generator_rejects_unknown_atomic_variant() -> None:
-    with pytest.raises(ValueError, match="Unknown atomic relation variant"):
-        _ = generate_world_groups(WorldGenConfig(family="atomic", variant="bogus"))
+@pytest.mark.parametrize(
+    ("family", "message"),
+    [
+        ("atomic", "Unknown atomic relation variant"),
+        ("long_retrieval", "Unknown atomic relation variant"),
+        ("compositional_joins", "Unknown join variant"),
+        ("distributed_composition", "Unknown join variant"),
+        ("state_updates", "Unknown state-update variant"),
+        ("recursive_syntax", "Unknown syntax variant"),
+    ],
+)
+def test_world_generator_rejects_unknown_variant(
+    family: FamilyName, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _ = generate_world_groups(WorldGenConfig(family=family, variant="bogus"))
 
 
 def test_intermediate_edge_counterfactual_preserves_first_and_terminal_edges() -> None:

@@ -7,7 +7,7 @@ Scores any ARO-WF master checkpoint on the standard small-LLM public eval suite:
   - WikiText-103 (raw test): matched-target zero-shot UTF-8 BPB, NLL, and PPL
     Optional task pg19 reads scaling_v1/pg19_eval/long_docs.json with tokenizer_sha256
     in each book or adjacent manifest.json. L counts tokens before the first tail target.
-    across L in {128, 256, 512, 1024} (Witness ON & OFF)
+    across L in {128, 256, 512, 1024} (Witness ON & OFF when the static session supports it)
 
 Usage:
   uv run modal run src/aro/train/public_eval.py \
@@ -37,6 +37,7 @@ from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import configure_highest_precision
+from aro.telemetry import uncapped_ppl
 from aro.train import modal_train as mt
 from aro.train.train_lm import FINEWEB_BLOCK_ZERO
 
@@ -154,13 +155,19 @@ def continuation_utf8_bytes(continuation: str) -> int:
 
 def load_strict_fp32_master(
     checkpoint_path: Path,
-    expected_sha256: str,
+    expected_sha256: str | None,
     device: torch.device,
 ) -> tuple[AROLanguageModel, JsonObject]:
-    """Load an ARO-WF master checkpoint in strict FP32 and verify its SHA-256."""
+    """Load an ARO-WF master checkpoint in strict FP32.
+
+    Always hashes the file and records the actual SHA-256 in the returned metadata. When
+    `expected_sha256` is non-empty, raises `ValueError` on mismatch and records the check as
+    verified; otherwise the SHA is recorded unverified.
+    """
     with checkpoint_path.open("rb") as stream:
         actual_sha = hashlib.file_digest(stream, "sha256").hexdigest()
-        if expected_sha256 and actual_sha != expected_sha256:
+        verified = bool(expected_sha256)
+        if expected_sha256 and actual_sha != expected_sha256.lower():
             msg = f"checkpoint SHA mismatch: {actual_sha} != {expected_sha256}"
             raise ValueError(msg)
         _ = stream.seek(0)
@@ -199,6 +206,7 @@ def load_strict_fp32_master(
     model = model.float().to(device).eval()
     meta: JsonObject = {
         "checkpoint_sha256": actual_sha,
+        "checkpoint_sha256_verified": verified,
         "legacy_frame_sqrt": cfg.legacy_frame_sqrt,
         "frame_contrasts_sha256": hashlib.sha256(frame.numpy().tobytes()).hexdigest(),
         "vocab_size": cfg.vocab_size,
@@ -342,7 +350,7 @@ def evaluate_choice_task(
         "acc": correct_raw / len(examples),
         "acc_norm": correct_norm / len(examples),
         "gold_nll": gold_nll_sum / gold_tok,
-        "gold_ppl": math.exp(gold_nll_sum / gold_tok),
+        "gold_ppl": uncapped_ppl(gold_nll_sum / gold_tok),
         "gold_bpb": gold_nll_sum / (math.log(2.0) * gold_bytes),
         "gold_tokens": gold_tok,
         "gold_utf8_bytes": gold_bytes,
@@ -376,17 +384,43 @@ def evaluate_lambada(
         "n_examples": len(examples),
         "acc": sum(exact_matches) / len(examples),
         "word_nll": mean_word_nll,
-        "word_ppl": math.exp(mean_word_nll),
+        "word_ppl": uncapped_ppl(mean_word_nll),
         "token_nll": token_nll,
-        "token_ppl": math.exp(token_nll),
+        "token_ppl": uncapped_ppl(token_nll),
         "bpb": total_nll / (math.log(2.0) * total_bytes),
         "target_tokens": total_tokens,
         "target_utf8_bytes": total_bytes,
     }
 
 
-def _score_long_length(
-    session: StaticInferenceSession,
+def _tail_log_probs(
+    model: AROLanguageModel,
+    session: StaticInferenceSession | None,
+    inputs: torch.Tensor,
+    tail_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return tail `(witness ON, witness OFF)` log-probs.
+
+    OFF needs a witness-enabled `StaticInferenceSession`; it is None otherwise, and unsupported
+    architectures fall back to the eager forward.
+    """
+    if session is None:
+        return _model_log_probs(model, inputs)[:, -tail_tokens:], None
+    if session.witness_static is None:
+        return session.forward_tail_log_probs(inputs, n_tail=tail_tokens), None
+    return session.forward_tail_log_probs_paired(inputs, n_tail=tail_tokens)
+
+
+def _target_nll_sum(lp: torch.Tensor, targets: torch.Tensor) -> float:
+    if lp.dtype != torch.float32:
+        msg = f"expected FP32 log-probs, got {lp.dtype}"
+        raise ValueError(msg)
+    return float((-lp.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item())
+
+
+def _score_long_length(  # noqa: PLR0913, PLR0917
+    model: AROLanguageModel,
+    session: StaticInferenceSession | None,
     eligible: Sequence[tuple[list[int], int]],
     length: int,
     tail_tokens: int,
@@ -408,18 +442,9 @@ def _score_long_length(
             dtype=torch.long,
             device=device,
         )
-        lp_on, lp_off = session.forward_tail_log_probs_paired(
-            inputs, n_tail=tail_tokens
-        )
-        if lp_on.dtype != torch.float32 or lp_off.dtype != torch.float32:
-            msg = "expected FP32 paired log-probs"
-            raise ValueError(msg)
-        val_on = float(
-            (-lp_on.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item()
-        )
-        val_off = float(
-            (-lp_off.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item()
-        )
+        lp_on, lp_off = _tail_log_probs(model, session, inputs, tail_tokens)
+        val_on = _target_nll_sum(lp_on, targets)
+        val_off = 0.0 if lp_off is None else _target_nll_sum(lp_off, targets)
         if not (math.isfinite(val_on) and math.isfinite(val_off)):
             msg = f"nonfinite long-context NLL at L={length}"
             raise ValueError(msg)
@@ -427,13 +452,22 @@ def _score_long_length(
         nll_off_sum += val_off
 
     nll_on = nll_on_sum / total_targets
-    nll_off = nll_off_sum / total_targets
-    return {
+    on: JsonObject = {
         "nll_on": nll_on,
-        "ppl_on": math.exp(nll_on),
+        "ppl_on": uncapped_ppl(nll_on),
         "bpb_on": nll_on_sum / (math.log(2.0) * total_bytes),
+    }
+    if session is None or session.witness_static is None:
+        return on | {
+            "nll_off": None,
+            "ppl_off": None,
+            "bpb_off": None,
+            "delta_witness_nll": None,
+        }
+    nll_off = nll_off_sum / total_targets
+    return on | {
         "nll_off": nll_off,
-        "ppl_off": math.exp(nll_off),
+        "ppl_off": uncapped_ppl(nll_off),
         "bpb_off": nll_off_sum / (math.log(2.0) * total_bytes),
         "delta_witness_nll": nll_off - nll_on,
     }
@@ -448,7 +482,11 @@ def evaluate_long_lm_texts(
     lengths: tuple[int, ...] = (128, 256, 512, 1024),
     tail_tokens: int = 32,
 ) -> JsonObject:
-    """Matched-target zero-shot long-context BPB/NLL/PPL (Witness ON & OFF)."""
+    """Matched-target zero-shot long-context BPB/NLL/PPL.
+
+    Witness OFF metrics are reported for witness models with a static session and are None
+    otherwise.
+    """
     return _evaluate_long_ids(
         model,
         tok,
@@ -484,10 +522,12 @@ def _evaluate_long_ids(
         msg = "no eligible long documents"
         raise ValueError(msg)
 
-    session = StaticInferenceSession(model)
+    session = StaticInferenceSession(model) if model.supports_static_session else None
     device = next(model.parameters()).device
     by_len = {
-        str(length): _score_long_length(session, eligible, length, tail_tokens, device)
+        str(length): _score_long_length(
+            model, session, eligible, length, tail_tokens, device
+        )
         for length in lengths
     }
     return {

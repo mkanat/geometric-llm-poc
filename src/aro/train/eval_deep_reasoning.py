@@ -27,6 +27,7 @@ from tokenizers import Tokenizer
 from aro.cli import load_lm_checkpoint
 from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.deep_reasoning_background import extract_val_documents
+from aro.data.phase3_corpus import require_eod_token_id
 from aro.geometry import work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
 from aro.nn_utils import module_device
@@ -408,7 +409,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     split, pool_split = _parse_split(str(ns["split"])), _parse_pool(str(ns["pool_split"]))
     val_bin = str(ns["val_bin"])
     val_docs: tuple[StoryDocument, ...] = (
-        extract_val_documents(load_token_tensor(Path(val_bin)), tokenizer, pool_split=pool_split) if val_bin else ()
+        extract_val_documents(
+            load_token_tensor(Path(val_bin)),
+            tokenizer,
+            pool_split=pool_split,
+            eod_token_id=require_eod_token_id(tokenizer),
+        )
+        if val_bin
+        else ()
     )
     families: tuple[FamilyName, ...] = tuple(_parse_family(t.strip()) for t in str(ns["tasks"]).split(",") if t.strip())
     num_worlds = int(str(ns["num_worlds"]))

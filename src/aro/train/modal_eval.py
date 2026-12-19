@@ -962,11 +962,15 @@ class _Stage3EvalContext:
 
 
 def _build_stage3_suites(
-    tok: Tokenizer, dev_data: Tensor, cfg: Stage3EvalConfig
+    tok: Tokenizer, dev_data: Tensor, cfg: Stage3EvalConfig, eod_token_id: int
 ) -> list[tuple[str, DeepReasoningSuite, int]]:
     ps, ng = cfg.pool_split, cfg.num_groups
     val_docs = extract_val_documents(
-        dev_data[: min(200_000, int(dev_data.numel()))], tok, pool_split=ps, max_docs=128
+        dev_data[: min(200_000, int(dev_data.numel()))],
+        tok,
+        eod_token_id=eod_token_id,
+        pool_split=ps,
+        max_docs=128,
     )
     specs: list[tuple[str, DeepSuiteConfig, int]] = [
         ("A_lex", DeepSuiteConfig("atomic", "lexical_transfer", ps, ng, 1, 2, seed=101), 1),
@@ -1326,7 +1330,7 @@ def evaluate_stage3_batch(
         dev=dev,
         tok=tok,
         dev_data=dev_data,
-        suites=_build_stage3_suites(tok, dev_data, eff_cfg),
+        suites=_build_stage3_suites(tok, dev_data, eff_cfg, manifest.eod_token_id),
         babi_tasks=_load_babi_tasks(
             data_root,
             tok,

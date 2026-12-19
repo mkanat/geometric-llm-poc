@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import copy
-from dataclasses import asdict
 from typing import cast
 
 import pytest
@@ -55,6 +54,13 @@ from aro.nn_utils import (
 )
 from aro.qualify import ParityExecutionPair, eager_accum_fb, verify_training_parity
 from tests.invariant_checks import audit_pure_forward_ops
+
+
+def test_prefix_rms_scale_rejects_document_starts_without_causal() -> None:
+    u = torch.randn(1, 2, 6, 1, 3)
+    starts = torch.zeros(1, 6, dtype=torch.long)
+    with pytest.raises(ValueError, match="causal"):
+        _ = kernels.fused_causal_prefix_rms_scale(u, causal=False, starts=starts)
 
 
 def test_runtime_mode_context_restores_previous_mode() -> None:
@@ -624,6 +630,48 @@ def test_strict_fused_adamw_step_evaluates_closure() -> None:
     torch.testing.assert_close(p, q, rtol=0, atol=0)
 
 
+def _adamw_pair(
+    seed: int,
+) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter], list[torch.Tensor]]:
+    seed_all(seed)
+    ps = [torch.nn.Parameter(torch.randn(5)), torch.nn.Parameter(torch.randn(3, 2))]
+    copies = [torch.nn.Parameter(p.detach().clone()) for p in ps]
+    grads = [10.0 * torch.randn_like(p) for p in ps]
+    for p, g in zip(ps, grads, strict=True):
+        p.grad = g.clone()
+    return ps, copies, grads
+
+
+def test_strict_fused_adamw_grad_scale_leaves_grads_unchanged() -> None:
+    ps, copies, grads = _adamw_pair(111)
+    scale = torch.tensor(0.25)
+    opt = StrictFusedAdamW(ps, lr=1e-2, strict_fused=True)
+    ref = torch.optim.AdamW(copies, lr=1e-2, fused=False)
+    for q, g in zip(copies, grads, strict=True):
+        q.grad = g * scale
+    step_optimizer(ref)
+    _ = opt.step(grad_scale=scale)
+    for p, q, g in zip(ps, copies, grads, strict=True):
+        assert torch.equal(p, q)
+        assert torch.equal(cast("torch.Tensor", p.grad), g)
+
+
+def test_strict_fused_adamw_grad_clip_leaves_grads_unchanged() -> None:
+    ps, copies, grads = _adamw_pair(112)
+    opt = StrictFusedAdamW(ps, lr=1e-2, strict_fused=True)
+    ref = torch.optim.AdamW(copies, lr=1e-2, fused=False)
+    for q, g in zip(copies, grads, strict=True):
+        q.grad = g.clone()
+    expected_norm = torch.nn.utils.clip_grad_norm_(copies, 1.0)
+    step_optimizer(ref)
+    norm = opt.step_with_grad_clip(1.0)
+    assert torch.equal(norm, expected_norm)
+    assert float(norm) > 1.0
+    for p, q, g in zip(ps, copies, grads, strict=True):
+        assert torch.equal(p, q)
+        assert torch.equal(cast("torch.Tensor", p.grad), g)
+
+
 def test_adamw_storage_overlap_and_strict_unfused_default() -> None:
     buf = torch.zeros(12)
     assert has_overlapping_storage([buf[:6], buf[6:], buf[:0]]) is False
@@ -776,65 +824,7 @@ def test_packed_qkv_capture_trains_bit_identically() -> None:
 
 def test_projection_precision_rejects_unknown_modes() -> None:
     with pytest.raises(ValueError, match="projection_precision"):
-        _ = AROLMConfig.from_dict({"vocab_size": 32, "projection_precision": "bf16"})
-
-
-@pytest.fixture(scope="module")
-def rf_state() -> dict[str, torch.Tensor]:
-    seed_all(42)
-    return cast("dict[str, torch.Tensor]", AROLanguageModel(_rf_config()).state_dict())
-
-
-def _rf_model(state: dict[str, torch.Tensor], precision: str) -> AROLanguageModel:
-    model = AROLanguageModel(
-        AROLMConfig.from_dict(
-            {**asdict(_rf_config()), "projection_precision": precision}
-        )
-    )
-    _ = model.load_state_dict(state)
-    return model
-
-
-def test_selective_bf16_projections_approximate_fp32(
-    rf_state: dict[str, torch.Tensor],
-) -> None:
-    ids = torch.arange(16).view(2, 8)
-    fp32 = _rf_model(rf_state, "fp32").forward_pure_probs(ids)
-    bf16_a = _rf_model(rf_state, "bf16_a").forward_pure_probs(ids)
-    bf16_b = _rf_model(rf_state, "bf16_b").forward_pure_probs(ids)
-    for probs in (bf16_a, bf16_b):
-        assert probs.dtype == torch.float32
-        torch.testing.assert_close(probs, fp32, rtol=0.05, atol=2e-3)
-        assert not torch.equal(probs, fp32)
-    # bf16_b also rounds the attention projections that bf16_a keeps in FP32.
-    assert not torch.equal(bf16_a, bf16_b)
-
-
-@pytest.mark.parametrize("precision", ["bf16_a", "bf16_b"])
-def test_selective_bf16_training_keeps_fp32_master_state(
-    rf_state: dict[str, torch.Tensor], precision: str
-) -> None:
-    model = _rf_model(rf_state, precision)
-    assert AROLMConfig.from_dict(asdict(model.cfg), strict=True) == model.cfg
-    ids = torch.arange(16).view(2, 8)
-    probs, audit = audit_pure_forward_ops(
-        lambda: model.forward_pure_probs(ids), expected_dtype=torch.float32
-    )
-    assert not audit.transcendental_ops
-    assert probs.dtype == torch.float32
-    opt = torch.optim.AdamW(model.parameters())
-    with model.packed_qkv_for_capture():
-        loss = model.forward_loss(ids, ids + 1)
-        assert loss.dtype == torch.float32
-        assert bool(torch.isfinite(loss))
-        backward_loss(loss)
-    step_optimizer(opt)
-    for p in model.parameters():
-        assert p.grad is not None
-        assert p.grad.dtype == p.dtype == torch.float32
-        assert bool(torch.isfinite(p.grad).all())
-        for key in ("exp_avg", "exp_avg_sq"):
-            assert cast("torch.Tensor", opt.state[p][key]).dtype == torch.float32
+        _ = AROLMConfig.from_dict({"vocab_size": 32, "projection_precision": "bf16_b"})
 
 
 def test_selective_bf16_fp32_mm_and_backward() -> None:

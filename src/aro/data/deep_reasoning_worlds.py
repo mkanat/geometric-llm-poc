@@ -381,11 +381,15 @@ def _make_join_variation(
 
 
 def _parse_join_variant(name: str) -> JoinVariant:
-    if name == "same_relation":
-        return "same_relation"
-    if name == "mixed_direction":
-        return "mixed_direction"
-    return "mixed_relation"
+    valid: dict[str, JoinVariant] = {
+        "default": "mixed_relation",
+        "mixed_relation": "mixed_relation",
+        "same_relation": "same_relation",
+        "mixed_direction": "mixed_direction",
+    }
+    if name not in valid:
+        raise ValueError(f"Unknown join variant: {name!r}; expected one of {sorted(valid)}")
+    return valid[name]
 
 
 def _build_join_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, gen: torch.Generator) -> WorldGroup:
@@ -427,11 +431,19 @@ class _StatePools:
 
 
 def _parse_update_subtask(name: str) -> UpdateSubtask:
-    if name == "explicit_reassignment":
-        return "explicit_reassignment"
-    if name == "composed_state":
-        return "composed_state"
-    return "ownership_transfer"
+    valid: dict[str, UpdateSubtask] = {
+        "default": "ownership_transfer",
+        "explicit_reassignment": "explicit_reassignment",
+        "composed_state": "composed_state",
+        "ownership_transfer": "ownership_transfer",
+        "pronoun_transfer": "ownership_transfer",
+        "balanced_transfer": "ownership_transfer",
+        "balanced_transfer_v2": "ownership_transfer",
+        "order_overwrite": "ownership_transfer",
+    }
+    if name not in valid:
+        raise ValueError(f"Unknown state-update variant: {name!r}; expected one of {sorted(valid)}")
+    return valid[name]
 
 
 def _build_reassignment_swap(sp: _StatePools, cfg: WorldGenConfig, swap_bit: int) -> list[World]:
@@ -795,13 +807,16 @@ class _SyntaxSpec:
 
 
 def _parse_syntax_ctrl(name: str) -> SyntaxControl:
-    if name == "pp_control":
-        return "pp_control"
-    if name == "flat_control":
-        return "flat_control"
-    if name == "right_branching":
-        return "right_branching"
-    return "center_embedded"
+    valid: dict[str, SyntaxControl] = {
+        "default": "center_embedded",
+        "center_embedded": "center_embedded",
+        "pp_control": "pp_control",
+        "flat_control": "flat_control",
+        "right_branching": "right_branching",
+    }
+    if name not in valid:
+        raise ValueError(f"Unknown syntax variant: {name!r}; expected one of {sorted(valid)}")
+    return valid[name]
 
 
 def _stack_edges(stack_ents: tuple[str, ...], verbs: tuple[str, ...], g_idx: int) -> tuple[RelationEdge, ...]:

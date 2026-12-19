@@ -177,7 +177,6 @@ class RecursiveMediatorConfig:
     gate_log2_power: int = 4
     recency_tiebreak: float = 0.05
     use_addr_pointers: bool = True
-    use_displacement_transport: bool = False
     allow_null_hop0: bool = False
     use_learned_boundary: bool = False
     use_evidence_gate: bool = False
@@ -358,7 +357,6 @@ class _WitnessFrame:
     scale_x: Tensor
     mu_z: Tensor
     scale_z: Tensor
-    mu_x: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1392,30 +1390,18 @@ class ConstructedWitnessLayer(nn.Module):
             d2_inv = torch.add(d2_inv, 2.0 * prev_alpha[0].to(wd))
         return d2_fwd, d2_inv
 
-    def _hop_endpoints(self, q_cur: Tensor, state: MediatorState, a_fwd: Tensor, a_inv: Tensor) -> tuple[Tensor, Tensor]:
-        if self.cfg.use_displacement_transport:
-            r_flat = (state.referent - state.partner).unsqueeze(1).flatten(-2)
-            return q_cur + torch.matmul(a_fwd, r_flat).view_as(q_cur), q_cur - torch.matmul(a_inv, r_flat).view_as(q_cur)
+    @staticmethod
+    def _hop_endpoints(q_cur: Tensor, state: MediatorState, a_fwd: Tensor, a_inv: Tensor) -> tuple[Tensor, Tensor]:
         return (
             torch.matmul(a_fwd, state.referent.unsqueeze(1).flatten(-2)).view_as(q_cur),
             torch.matmul(a_inv, state.partner.unsqueeze(1).flatten(-2)).view_as(q_cur),
         )
 
-    def _endpoint_dispersion(self, alpha: Tensor, values: Tensor, y_out: Tensor, wf: _WitnessFrame) -> Tensor:
+    @staticmethod
+    def _endpoint_dispersion(alpha: Tensor, values: Tensor, y_out: Tensor, wf: _WitnessFrame) -> Tensor:
         """Exact dimensionless Euclidean dispersion `sum_j alpha_ij ||V_j - Y_i||^2 / s_X^2`."""
         wd = alpha.dtype
         scale_sq = wf.scale_x.to(wd) ** 2
-        if self.cfg.use_displacement_transport:
-            # Displacement transport outputs non-barycentric endpoints; preserve legacy semantics.
-            mu_x = (
-                wf.mu_x.to(wd).view(1, 1, values.shape[2], values.shape[3])
-                if wf.mu_x is not None
-                else values.to(wd).mean(dim=(0, 1), keepdim=True)
-            )
-            v_sq = ((values.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
-            y_sq = ((y_out.to(wd) - mu_x) ** 2).sum(dim=(-2, -1))
-            mean_v_sq = (alpha.squeeze(1) * v_sq.unsqueeze(-2)).sum(dim=-1)
-            return safe_div((mean_v_sq - y_sq).clamp_min(0.0), scale_sq)
         disp_raw = exact_weighted_dispersion(
             alpha.squeeze(1), values.to(wd).flatten(-2), y_out.to(wd).flatten(-2)
         )
@@ -1826,7 +1812,6 @@ class RecursiveMediatorBranch(nn.Module):
             scale_x=vocab_scale,
             mu_z=mu_z,
             scale_z=scale_z,
-            mu_x=vocab_centroid,
         )
         return frame, wf
 
@@ -1852,16 +1837,9 @@ class RecursiveMediatorBranch(nn.Module):
         state, round_states, round_traces = self._run_construction(frame, opt)
         hops = self.cfg.n_witness_hops if opt.n_hops is None else opt.n_hops
         pred_pts, match_conf, hop_traces = self._run_witness_hops(state, wf, hops)
-        halt_weights: Tensor | None = None
-        if self.adaptive_halt is not None and hop_traces:
-            halt_fn = (
-                self._compiled_halt_fn
-                if (self._use_compiled_core() and self._compiled_halt_fn is not None)
-                else self.adaptive_halt.combine
-            )
-            pred_pts, match_conf, halt_weights = halt_fn(
-                state, wf, vocab_centroid, hop_traces
-            )
+        pred_pts, match_conf, halt_weights = self._halted_output(
+            (state, wf, vocab_centroid), hop_traces, pred_pts, match_conf
+        )
         return RecursiveBranchTrace(
             pred_pts=pred_pts,
             match_conf=match_conf,
@@ -1871,19 +1849,47 @@ class RecursiveMediatorBranch(nn.Module):
             halt_weights=halt_weights,
         )
 
+    def _halted_output(
+        self,
+        halt_ctx: tuple[MediatorState, _WitnessFrame, Tensor],
+        hop_traces: list[WitnessHopTrace],
+        pred_pts: Tensor,
+        match_conf: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
+        """Return the branch output for `hop_traces`: the adaptive-halt blend when enabled, else last hop."""
+        if self.adaptive_halt is None or not hop_traces:
+            return pred_pts, match_conf, None
+        halt_fn = (
+            self._compiled_halt_fn
+            if (self._use_compiled_core() and self._compiled_halt_fn is not None)
+            else self.adaptive_halt.combine
+        )
+        state, wf, vocab_centroid = halt_ctx
+        return halt_fn(state, wf, vocab_centroid, hop_traces)
+
     def _collect_hop_outputs(
         self,
+        halt_ctx: tuple[MediatorState, _WitnessFrame, Tensor],
         hop_traces: list[WitnessHopTrace],
     ) -> list[tuple[Tensor, Tensor]]:
+        """Branch output after each hop prefix, identical to a full run with `n_hops = len(prefix)`."""
         outputs: list[tuple[Tensor, Tensor]] = []
         running_conf: Tensor | None = None
-        for ht in hop_traces:
+        for h_idx, ht in enumerate(hop_traces, start=1):
             if self.cfg.use_evidence_gate or running_conf is None:
                 running_conf = ht.match_conf
             else:
                 running_conf = torch.maximum(running_conf, ht.match_conf)
-            outputs.append((ht.pred_pts, running_conf))
+            pred, conf, _ = self._halted_output(halt_ctx, hop_traces[:h_idx], ht.pred_pts, running_conf)
+            outputs.append((pred, conf))
         return outputs
+
+    def _halted_hops(
+        self, state: MediatorState, wf: _WitnessFrame, vocab_centroid: Tensor, hops: int
+    ) -> tuple[Tensor, Tensor]:
+        pred, conf, traces = self._run_witness_hops(state, wf, hops)
+        pred, conf, _ = self._halted_output((state, wf, vocab_centroid), traces, pred, conf)
+        return pred, conf
 
     @torch.no_grad()
     def sweep_depth_traces(
@@ -1895,26 +1901,35 @@ class RecursiveMediatorBranch(nn.Module):
         struct_points: Tensor | None = None,
         sweep_dims: tuple[int, int, int] = (3, 3, 1),
     ) -> tuple[dict[str, tuple[Tensor, Tensor]], list[WitnessHopTrace]]:
-        """Re-use one construction & hop sweep to score `(T, H, rec)` grid identically to full runs."""
+        """Re-use one construction & hop sweep to score `(T, H, rec)` grid identically to full runs.
+
+        Each entry equals `forward_branch`'s `(pred_pts, match_conf)` at the same `(n_rounds, n_hops,
+        recursive_access)`, including the adaptive-halt blend over the hops actually run.
+        """
         max_rounds, max_hops, round_sweep_hops = sweep_dims
+        vocab_centroid = frame_stats[0]
         frame, wf = self._build_branch_frames(
-            token_ids, emb, frame_stats[0], frame_stats[1], struct_points
+            token_ids, emb, vocab_centroid, frame_stats[1], struct_points
         )
         _, round_states, _ = self._run_construction(
             frame, RecursiveRunOptions(n_rounds=max_rounds, recursive_access=True)
         )
         results: dict[str, tuple[Tensor, Tensor]] = {}
-        _, _, max_hop_traces = self._run_witness_hops(round_states[max_rounds - 1], wf, max_hops)
-        for h_idx, pair in enumerate(self._collect_hop_outputs(max_hop_traces), start=1):
+        final_state = round_states[max_rounds - 1]
+        _, _, max_hop_traces = self._run_witness_hops(final_state, wf, max_hops)
+        hop_outputs = self._collect_hop_outputs((final_state, wf, vocab_centroid), max_hop_traces)
+        for h_idx, pair in enumerate(hop_outputs, start=1):
             results[f"T{max_rounds}_H{h_idx}_recTrue"] = pair
         for t_val in range(1, max_rounds):
-            p_t, conf_t, _ = self._run_witness_hops(round_states[t_val - 1], wf, round_sweep_hops)
-            results[f"T{t_val}_H{round_sweep_hops}_recTrue"] = (p_t, conf_t)
+            results[f"T{t_val}_H{round_sweep_hops}_recTrue"] = self._halted_hops(
+                round_states[t_val - 1], wf, vocab_centroid, round_sweep_hops
+            )
         state_no_rec, _, _ = self._run_construction(
             frame, RecursiveRunOptions(n_rounds=max_rounds, recursive_access=False)
         )
-        p_nr, conf_nr, _ = self._run_witness_hops(state_no_rec, wf, round_sweep_hops)
-        results[f"T{max_rounds}_H{round_sweep_hops}_recFalse"] = (p_nr, conf_nr)
+        results[f"T{max_rounds}_H{round_sweep_hops}_recFalse"] = self._halted_hops(
+            state_no_rec, wf, vocab_centroid, round_sweep_hops
+        )
         return results, max_hop_traces
 
     def forward_branch(

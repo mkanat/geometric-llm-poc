@@ -42,6 +42,7 @@ py_binary(
         "//src/aro/data:deep_reasoning_oracle",
         "//src/aro/data:deep_reasoning_templates",
         "//src/aro/data:deep_reasoning_worlds",
+        "//src/aro/data:phase3_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
         "@pypi//tokenizers",

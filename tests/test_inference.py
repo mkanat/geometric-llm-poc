@@ -10,7 +10,7 @@ import torch
 from aro.geometry import random_orthogonal
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
-from aro.nn_utils import seed_all
+from aro.nn_utils import sample_from_probs, seed_all
 from aro.train.modal_eval import build_eval_session
 from tests.invariant_checks import audit_pure_forward_ops
 
@@ -443,3 +443,226 @@ def test_prefill_points_into_validation_errors() -> None:
         torch.tensor([[1, 2, 3, 4, 5, 6]]), st_manual
     )
     assert session.probs_from_points(full_pts).shape == (1, 1, cfg.vocab_size)
+
+
+_EOD = 31
+
+
+def _eod_model(variant: str, dtype: torch.dtype = torch.float64) -> AROLanguageModel:
+    seed_all(808)
+    cfg = replace(_make_variant_configs()[variant], max_seq_len=24, eod_token_id=_EOD)
+    return AROLanguageModel(cfg).to(dtype=dtype).eval()
+
+
+# Multiple documents per row, EOD at position 0, adjacent EODs, and different
+# boundaries per row.
+_EOD_IDS = torch.tensor(
+    [
+        [_EOD, 3, 3, 7, _EOD, _EOD, 12, 5, 9, 2, _EOD, 4, 6, 1],
+        [4, 6, 6, 8, 2, 15, 0, 3, _EOD, 11, 5, 5, 9, _EOD],
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    "variant", ["wf", "w", "v04_noframe", "midpoint_bipolar", "c1_single"]
+)
+def test_static_session_eod_matches_forward_fp64(variant: str) -> None:
+    model = _eod_model(variant)
+    assert model.supports_static_session
+    ids = _EOD_IDS
+    with torch.no_grad():
+        ref_probs = model.forward_pure_probs(ids)
+        ref_lps = to_lm_log_probs(
+            model.forward(ids), already_log_probs=model.outputs_log_probs
+        )
+    session = StaticInferenceSession(model)
+    seq_len = ids.shape[1]
+    torch.testing.assert_close(
+        session.forward_tail_probs(ids, n_tail=seq_len), ref_probs, rtol=0, atol=1e-12
+    )
+    torch.testing.assert_close(
+        session.forward_tail_log_probs(ids, n_tail=3),
+        ref_lps[:, -3:],
+        rtol=0,
+        atol=1e-12,
+    )
+    # Prompts that end inside a document, on an EOD, and right after adjacent EODs.
+    for p_len in (1, 4, 5, 6, 7):
+        probs, state = session.prefill(ids[:, :p_len], max_capacity=seq_len)
+        torch.testing.assert_close(probs, ref_probs[:, p_len - 1], rtol=0, atol=1e-12)
+        for t in range(p_len, seq_len):
+            torch.testing.assert_close(
+                session.decode_step_probs(ids[:, t : t + 1], state),
+                ref_probs[:, t],
+                rtol=0,
+                atol=1e-12,
+            )
+
+
+@pytest.mark.parametrize("variant", ["wf", "v04_noframe"])
+def test_static_session_eod_has_no_cross_document_leakage(variant: str) -> None:
+    model = _eod_model(variant)
+    session = StaticInferenceSession(model)
+    ids = _EOD_IDS
+    other = ids.clone()
+    other[0, 1:4] = torch.tensor([9, 1, 14])
+    other[1, :8] = torch.tensor([7, 7, 2, 13, 0, 1, 1, 5])
+    # Row 0 resets at position 5 and row 1 at position 8; positions from the
+    # last EOD before 9 onward must not see the changed tokens.
+    tail_a = session.forward_tail_probs(ids, n_tail=6)
+    tail_b = session.forward_tail_probs(other, n_tail=6)
+    torch.testing.assert_close(tail_a, tail_b, rtol=0, atol=0)
+    pa, st_a = session.prefill(ids[:, :9], max_capacity=ids.shape[1])
+    pb, st_b = session.prefill(other[:, :9], max_capacity=ids.shape[1])
+    torch.testing.assert_close(pa, pb, rtol=0, atol=0)
+    for t in range(9, ids.shape[1]):
+        torch.testing.assert_close(
+            session.decode_step_probs(ids[:, t : t + 1], st_a),
+            session.decode_step_probs(other[:, t : t + 1], st_b),
+            rtol=0,
+            atol=0,
+        )
+
+
+def test_static_session_eod_generation_resets_after_generated_eod() -> None:
+    cfg = replace(_make_variant_configs()["wf"], max_seq_len=24)
+    prompt = torch.tensor([[2, 5, 9, 4]])
+    seed_all(808)
+    plain = AROLanguageModel(cfg).eval()
+    eod = int(plain.generate(prompt, max_new_tokens=1, temperature=0.0)[(0, -1)])
+    assert eod not in {int(t) for t in prompt[0]}
+    # Same weights, but the first greedy token is now the separator.
+    seed_all(808)
+    model = AROLanguageModel(replace(cfg, eod_token_id=eod)).eval()
+    torch.testing.assert_close(model.token_emb, plain.token_emb, rtol=0, atol=0)
+
+    ids = torch.tensor([[2, 5, 9, eod, 7, 7, 1, eod, eod, 3]])
+    with torch.no_grad():
+        ref = model.forward_pure_probs(ids)
+    session = StaticInferenceSession(model)
+    _, state = session.prefill(ids[:, :2], max_capacity=ids.shape[1])
+    for t in range(2, ids.shape[1]):
+        step = session.decode_step_probs(ids[:, t : t + 1], state)
+        assert float((step - ref[:, t]).abs().max().item()) <= 5e-6
+
+    for temperature in (0.0, 0.6, 1.0, 1.7):
+        fast = model.generate(
+            prompt,
+            max_new_tokens=8,
+            temperature=temperature,
+            top_k=0,
+            generator=torch.Generator().manual_seed(23),
+        )
+        if temperature <= 0.0:
+            assert int(fast[(0, prompt.shape[1])]) == eod
+        _ = model.train()
+        eager = model.generate(
+            prompt,
+            max_new_tokens=8,
+            temperature=temperature,
+            top_k=0,
+            generator=torch.Generator().manual_seed(23),
+        )
+        _ = model.eval()
+        assert torch.equal(fast, eager)
+
+
+def test_temperature_one_is_the_trained_distribution() -> None:
+    seed_all(909)
+    model = AROLanguageModel(_make_variant_configs()["wf"]).eval()
+    ids = torch.tensor([[1, 5, 2, 8, 3, 7, 4, 6]])
+    session = StaticInferenceSession(model)
+    pts = session.forward_tail_points(ids, n_tail=3)
+    with torch.no_grad():
+        torch.testing.assert_close(
+            model.forward_pure_probs(ids, temperature=1.0),
+            model.forward_pure_probs(ids),
+            rtol=0,
+            atol=0,
+        )
+    torch.testing.assert_close(
+        session.probs_from_points(pts, temperature=1.0),
+        session.forward_tail_probs(ids, n_tail=3),
+        rtol=0,
+        atol=0,
+    )
+    # T=1 sampling draws from the untempered probabilities.
+    prompt = ids[:, :4]
+    generator = torch.Generator().manual_seed(31)
+    expected = prompt
+    with torch.no_grad():
+        for _ in range(4):
+            nxt = sample_from_probs(
+                model.forward_pure_probs(expected)[:, -1],
+                top_k=8,
+                generator=generator,
+            )
+            expected = torch.cat([expected, nxt], dim=1)
+    out = model.generate(
+        prompt,
+        max_new_tokens=4,
+        temperature=1.0,
+        top_k=8,
+        generator=torch.Generator().manual_seed(31),
+    )
+    assert torch.equal(out, expected)
+
+
+def test_temperature_sharpens_and_flattens_alg_gap_probs() -> None:
+    seed_all(910)
+    model = AROLanguageModel(_make_variant_configs()["wf"]).double().eval()
+    ids = torch.tensor([[1, 5, 2, 8, 3, 7, 4, 6], [9, 9, 3, 0, 12, 4, 4, 2]])
+    temps = (0.25, 0.5, 1.0, 2.0, 4.0)
+    with torch.no_grad():
+        probs = [model.forward_pure_probs(ids, temperature=t) for t in temps]
+    session = StaticInferenceSession(model)
+    pts = session.forward_tail_points(ids, n_tail=ids.shape[1])
+    argmax = probs[0].argmax(dim=-1)
+    for temp, p in zip(temps, probs, strict=True):
+        torch.testing.assert_close(p.sum(dim=-1), torch.ones_like(p[(..., 0)]))
+        assert torch.equal(p.argmax(dim=-1), argmax)
+        torch.testing.assert_close(
+            session.probs_from_points(pts, temperature=temp), p, rtol=0, atol=1e-12
+        )
+    max_probs = torch.stack([p.amax(dim=-1) for p in probs])
+    assert bool((max_probs[:-1] > max_probs[1:]).all())
+    uniform = 1.0 / model.cfg.vocab_size
+    assert bool((max_probs[-1] - uniform < max_probs[2] - uniform).all())
+
+    # Sim(N) invariance holds at T != 1.
+    rot = random_orthogonal(model.cfg.spatial_dim, include_reflection=True).double()
+    moved = 2.7 * torch.matmul(model.token_emb, rot.T) + torch.tensor(
+        [15.0, -22.0, 9.5], dtype=torch.float64
+    )
+    with torch.no_grad():
+        for temp, p in zip(temps, probs, strict=True):
+            torch.testing.assert_close(
+                model.forward_pure_probs(ids, emb_override=moved, temperature=temp),
+                p,
+                rtol=0,
+                atol=1e-5,
+            )
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.4, 2.5])
+def test_static_and_eager_generation_agree_at_temperature(temperature: float) -> None:
+    seed_all(911)
+    model = AROLanguageModel(_make_variant_configs()["wf"]).eval()
+    prompt = torch.tensor([[1, 4, 7, 2, 9], [3, 3, 8, 0, 6]])
+    fast = model.generate(
+        prompt,
+        max_new_tokens=6,
+        temperature=temperature,
+        top_k=0,
+        generator=torch.Generator().manual_seed(41),
+    )
+    _ = model.train()
+    eager = model.generate(
+        prompt,
+        max_new_tokens=6,
+        temperature=temperature,
+        top_k=0,
+        generator=torch.Generator().manual_seed(41),
+    )
+    assert torch.equal(fast, eager)

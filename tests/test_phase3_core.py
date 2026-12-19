@@ -19,6 +19,7 @@ from aro.data.phase3_corpus import (
     decode_token_ids_to_bytes,
     load_phase3_tokenizer,
     normalized_content_sha256,
+    require_eod_token_id,
     token_id_byte_table,
     token_utf8_byte_lengths,
     train_phase3_byte_bpe,
@@ -129,6 +130,8 @@ def test_phase3_tokenizer_byte_exact_roundtrip_and_literal_eod(tmp_path: Path) -
         ),
     )
     assert len(token_id_byte_table(no_eod)) == no_eod.get_vocab_size()
+    with pytest.raises(ValueError, match="endoftext"):
+        _ = require_eod_token_id(no_eod)
 
 
 def test_phase3_near_duplicate_clustering() -> None:
@@ -168,14 +171,72 @@ def test_phase3_near_duplicate_clustering() -> None:
             "d5", "s5", "https://a.example/5", other, normalized_content_sha256(other)
         ),
         Phase3RawDoc("d6", "", "", "tiny", normalized_content_sha256("tiny")),
+        # Duplicate of d0 on source, URL and content at once: still one exact merge.
+        Phase3RawDoc(
+            "d7", "s0", "https://a.example/0", base, normalized_content_sha256(base)
+        ),
     ]
     crep = cluster_near_duplicates(
         raw_docs, jaccard_threshold=0.75, num_perm=64, num_bands=16
     )
-    assert crep.exact_merges == 3
+    assert crep.exact_merges == 4
+    assert crep.cluster_ids[7] == crep.cluster_ids[0]
     assert crep.verified_jaccard_merges == 1
     assert len(set(crep.cluster_ids[:5])) == 1
     assert crep.cluster_ids[5] != crep.cluster_ids[0]
+
+
+def _near_dup_docs() -> list[Phase3RawDoc]:
+    base = [f"w{i}" for i in range(1000)]
+    docs: list[Phase3RawDoc] = []
+    for d_idx in range(100):
+        words = list(base)
+        words[10 * d_idx] = f"edit{d_idx}"
+        text = " ".join(words)
+        docs.append(
+            Phase3RawDoc(
+                f"near{d_idx}",
+                f"src{d_idx}",
+                f"https://n.example/{d_idx}",
+                text,
+                normalized_content_sha256(text),
+            )
+        )
+    for d_idx in range(3):
+        text = " ".join(f"other{d_idx}_{i}" for i in range(200))
+        docs.append(
+            Phase3RawDoc(
+                f"other{d_idx}",
+                f"osrc{d_idx}",
+                f"https://o.example/{d_idx}",
+                text,
+                normalized_content_sha256(text),
+            )
+        )
+    return docs
+
+
+def test_near_duplicate_clustering_is_transitive_beyond_large_buckets() -> None:
+    """100 docs with pairwise Jaccard ~0.98 form 1 cluster; distinct docs stay separate."""
+    docs = _near_dup_docs()
+    rep = cluster_near_duplicates(docs, jaccard_threshold=0.8)
+    assert rep.exact_merges == 0
+    assert len(set(rep.cluster_ids[:100])) == 1
+    assert rep.verified_jaccard_merges == 99
+    assert len(set(rep.cluster_ids[100:])) == 3
+    assert rep.cluster_ids[0] not in rep.cluster_ids[100:]
+    assert rep.num_clusters == 4
+    assert cluster_near_duplicates(docs, jaccard_threshold=0.8) == rep
+
+    # Cluster membership does not depend on input order.
+    rev = cluster_near_duplicates(docs[::-1], jaccard_threshold=0.8)
+    assert rev.num_clusters == 4
+    assert len(set(rev.cluster_ids[3:])) == 1
+
+    # Every merge is still gated by the verified Jaccard threshold (pairwise ~0.98 < 0.99).
+    strict = cluster_near_duplicates(docs, jaccard_threshold=0.99)
+    assert strict.num_clusters == len(docs)
+    assert strict.verified_jaccard_merges == 0
 
 
 def test_anchor_only_witness_matches_static_session() -> None:

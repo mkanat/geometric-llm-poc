@@ -143,6 +143,22 @@ py_library(
     ],
 )
 
+py_library(
+    name = "sota_corpus",
+    srcs = ["sota_corpus.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":phase3_corpus",
+        ":scaling_corpus",
+        "@pypi//numpy",
+        "@pypi//tokenizers",
+    ],
+)
+
 # --- Type-checking ---
 
 pyright_test(
@@ -158,6 +174,7 @@ pyright_test(
         ":deep_reasoning_worlds",
         ":phase3_corpus",
         ":scaling_corpus",
+        ":sota_corpus",
     ],
 )
 

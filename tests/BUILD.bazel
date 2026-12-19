@@ -610,6 +610,19 @@ py_test(
 )
 
 py_test(
+    name = "test_sota_corpus",
+    size = "small",
+    srcs = ["test_sota_corpus.py"],
+    deps = [
+        "//src/aro/data:sota_corpus",
+        "//src/aro/train:train_lm",
+        "@pypi//numpy",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_test(
     name = "test_stage6_wave2_wave3",
     size = "small",
     srcs = ["test_stage6_wave2_wave3.py"],
@@ -745,6 +758,7 @@ pyright_test(
         ":test_recursive_mediator",
         ":test_scaling_corpus",
         ":test_scaling_runner",
+        ":test_sota_corpus",
         ":test_stage6_wave2_wave3",
         ":test_static_parity",
         ":test_subquad_ruler",

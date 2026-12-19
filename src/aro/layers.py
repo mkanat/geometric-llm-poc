@@ -14,7 +14,7 @@ the exact theorems verified in `src/aro/lean/AxiomaticAI.lean` (Parts 1-12):
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, cast, final, override
 
 import torch
@@ -48,6 +48,8 @@ from aro.kernels import (
     alg_swiglu_packed,
     can_use_flash_alg_attn,
     can_use_geom_block_fusion,
+    document_center,
+    document_distances,
     exact_pairwise_dist_sq,
     fast_hopper_enabled,
     fused_alg_gap_weights_and_stats,
@@ -74,6 +76,11 @@ type LocalCtxCompatMode = Literal["none", "multiplicative", "additive"]
 type ScalarMetricMode = Literal["dist_sq", "neg_two_dot"]
 type ScalarFFNActivation = Literal["auto", "algebraic", "rational_silu", "silu"]
 type ProjectionPrecision = Literal["fp32", "bf16_a", "bf16_b"]
+
+
+def _relative(x: Tensor, starts: Tensor | None) -> Tensor:
+    origin = x[:, :1] if starts is None else x.gather(1, starts[(..., None, None)].expand_as(x))
+    return x - origin
 
 
 def _mixed_metric(q: Tensor, k: Tensor | None = None) -> Tensor:
@@ -243,6 +250,7 @@ class _AttnCallContext:
     attn_mask: Tensor | None
     need_d_hat: bool
     packed_scalar: Tensor | None = None
+    starts: Tensor | None = None
 
 
 @final
@@ -422,20 +430,24 @@ class _ScalarAttentionBranch(nn.Module):
         )
         self.res_alpha_s = nn.Parameter(torch.ones(()))
 
-    def _scalar_pair_metric(
-        self, q_in: Tensor, k_in: Tensor | None = None, *, causal: bool = False
+    def _scalar_pair_metric(  # noqa: PLR0911
+        self, q_in: Tensor, k_in: Tensor | None = None, *, causal: bool = False, starts: Tensor | None = None
     ) -> Tensor:
         q_t = _rms_norm_last(q_in, eps=1e-6) if self.qk_rmsnorm else q_in
         if k_in is None:
             if self.metric_mode == "neg_two_dot":
                 m_w = q_t.squeeze(-2).to(work_float_dtype(q_t.dtype))
                 return -2.0 * torch.matmul(m_w, m_w.transpose(-1, -2))
+            if starts is not None:
+                return document_distances(q_t, q_t, starts).masked_fill(cached_eye_bool(q_t.shape[2], q_t.device), 0)
             mixed = fast_hopper_enabled() and q_t.dtype == torch.float32
             return _mixed_metric(q_t) if mixed else channel_pairwise_dist_sq(q_t)
         k_t = _rms_norm_last(k_in, eps=1e-6) if self.qk_rmsnorm else k_in
         if self.metric_mode == "neg_two_dot":
             wd = work_float_dtype(q_t.dtype)
             return -2.0 * torch.matmul(q_t.squeeze(-2).to(wd), k_t.squeeze(-2).to(wd).transpose(-1, -2))
+        if starts is not None:
+            return document_distances(q_t, k_t, starts)
         if fast_hopper_enabled() and q_t.dtype == torch.float32:
             return _mixed_metric(q_t, k_t)
         if causal:
@@ -449,7 +461,7 @@ class _ScalarAttentionBranch(nn.Module):
         return cast("TypedLinear", self.w_s_metric).weight, self.w_s_v.weight
 
     def _project_metric_and_values(
-        self, s_normed: Tensor, packed_scalar: Tensor | None = None, *, causal: bool = False
+        self, s_normed: Tensor, packed_scalar: Tensor | None = None, *, causal: bool = False, starts: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
         """Project scalar stream into `(d2_s, sv)` via one packed GEMM."""
         batch, seq_len, _ = s_normed.shape
@@ -475,7 +487,7 @@ class _ScalarAttentionBranch(nn.Module):
                 .view(batch, seq_len, self.n_heads, self.s_head_dim)
                 .permute(0, 2, 1, 3)
             )
-            return self._scalar_pair_metric(sq, sk, causal=causal), sv
+            return self._scalar_pair_metric(sq, sk, causal=causal, starts=starts), sv
         sm = (
             proj[:, :, :m_total]
             .view(batch, seq_len, self.n_heads, self.s_metric_head_dim)
@@ -487,9 +499,9 @@ class _ScalarAttentionBranch(nn.Module):
             .view(batch, seq_len, self.n_heads, self.s_head_dim)
             .permute(0, 2, 1, 3)
         )
-        return self._scalar_pair_metric(sm), sv
+        return self._scalar_pair_metric(sm, starts=starts), sv
 
-    def fuse_metric_sq_from_normed(
+    def fuse_metric_sq_from_normed(  # noqa: PLR0913
         self,
         d2_hat: Tensor,
         s_normed: Tensor,
@@ -497,9 +509,10 @@ class _ScalarAttentionBranch(nn.Module):
         packed_scalar: Tensor | None = None,
         *,
         causal: bool = False,
+        starts: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Fuse full `n_heads` squared scalar metric using pre-normalized `s_normed`."""
-        d2_s, sv = self._project_metric_and_values(s_normed, packed_scalar, causal=causal)
+        d2_s, sv = self._project_metric_and_values(s_normed, packed_scalar, causal=causal, starts=starts)
         lam_s = (
             alg_positive(self.log_lambda_s.to(work_dtype))
             if self.use_algebraic
@@ -648,7 +661,7 @@ class _LocalContextCompatBranch(nn.Module):
         self.compat_lambda_raw = nn.Parameter(torch.full((cfg.n_heads,), -1.5))
         self.discrepancy_override = None
 
-    def compute_discrepancy_sq(self, s_normed: Tensor, work_dtype: torch.dtype) -> Tensor:
+    def compute_discrepancy_sq(self, s_normed: Tensor, work_dtype: torch.dtype, starts: Tensor | None = None) -> Tensor:
         """Return scale-normalized successor-aligned discrepancy `d2_ctx: (B, H, L, L)`."""
         batch, seq_len, _ = s_normed.shape
         z = (
@@ -657,34 +670,30 @@ class _LocalContextCompatBranch(nn.Module):
             .permute(0, 2, 1, 3)
         )
         z_pad = fn.pad(z, (0, 0, 3, 0))
-        z_q_cat = torch.cat(
-            [
-                z_pad[:, :, 3 : seq_len + 3],
-                z_pad[:, :, 2 : seq_len + 2],
-                z_pad[:, :, 1 : seq_len + 1],
-            ],
-            dim=-1,
-        )
-        z_k_cat = torch.cat(
-            [
-                z_pad[:, :, 2 : seq_len + 2],
-                z_pad[:, :, 1 : seq_len + 1],
-                z_pad[:, :, 0:seq_len],
-            ],
-            dim=-1,
-        )
+        lags: list[Tensor] = []
+        for offset in range(4):
+            lag = z_pad[:, :, 3 - offset : seq_len + 3 - offset]
+            if starts is not None:
+                valid = torch.arange(seq_len, device=z.device) - offset >= starts
+                lag = lag.masked_fill(~valid[:, None, :, None], 0)
+            lags.append(lag)
+        z_q_cat = torch.cat(lags[:3], dim=-1)
+        z_k_cat = torch.cat(lags[1:], dim=-1)
         q_ctx = torch.matmul(z_q_cat, self.w_q_mix.to(z.dtype).transpose(-1, -2))
         k_ctx = torch.matmul(z_k_cat, self.w_k_mix.to(z.dtype).transpose(-1, -2))
-        d2_raw = exact_pairwise_dist_sq(q_ctx.unsqueeze(-2), k_ctx.unsqueeze(-2))
+        d2_raw = (
+            exact_pairwise_dist_sq(q_ctx.unsqueeze(-2), k_ctx.unsqueeze(-2))
+            if starts is None else document_distances(q_ctx.unsqueeze(-2), k_ctx.unsqueeze(-2), starts)
+        )
         return d2_raw.to(work_dtype) / float(self.ctx_dim)
 
-    def compute_penalty(self, s_normed: Tensor, work_dtype: torch.dtype) -> Tensor:
+    def compute_penalty(self, s_normed: Tensor, work_dtype: torch.dtype, starts: Tensor | None = None) -> Tensor:
         """Return nonnegative distant compatibility penalty `lam_h * r(i-j) * d2_ctx: (B, H, L, L)`."""
         seq_len = int(s_normed.shape[1])
         d2_ctx = (
             self.discrepancy_override.to(device=s_normed.device, dtype=work_dtype)
             if self.discrepancy_override is not None
-            else self.compute_discrepancy_sq(s_normed, work_dtype)
+            else self.compute_discrepancy_sq(s_normed, work_dtype, starts)
         )
         r_mat = cached_distant_compat_ramp(seq_len, self.ramp_scale, s_normed.device, work_dtype)
         lam_h = alg_positive(self.compat_lambda_raw.to(work_dtype)).view(1, self.n_heads, 1, 1)
@@ -869,6 +878,7 @@ class MetricGapAttention(nn.Module):
         x_rel: Tensor,
         ref_scale: Tensor | None,
         frame_axes: Tensor | None,
+        starts: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor | None, Tensor]:
         """Compute `(d2_sem, d2_hat, d_scale, u, r_pos, v_raw)` with one packed `w_proj`/`w_v` GEMM."""
         work_dtype = work_float_dtype(x_rel.dtype)
@@ -880,9 +890,9 @@ class MetricGapAttention(nn.Module):
         head_ref = self._head_reference_scale(ref_scale, work_dtype)
         d_scale_m = (
             fused_causal_prefix_rms_scale(
-                u, causal=self.cfg.causal, ref_scale=head_ref, ref_weight=1e-3
+                u, causal=self.cfg.causal, ref_scale=head_ref, ref_weight=1e-3, starts=starts
             )
-            if (get_aro_runtime_mode() == "stage2b" and get_prefix_scan())
+            if starts is not None or (get_aro_runtime_mode() == "stage2b" and get_prefix_scan())
             else pairwise_rms_scale(
                 d2_unshifted, causal=self.cfg.causal, ref_scale=head_ref, ref_weight=1e-3
             )
@@ -1090,11 +1100,11 @@ class MetricGapAttention(nn.Module):
             and get_aro_runtime_mode() == "stage2b"
         )
         d2_hat, sv = self.scalar_branch.fuse_metric_sq_from_normed(
-            d2_hat, s_normed, work_dtype, call.packed_scalar, causal=causal
+            d2_hat, s_normed, work_dtype, call.packed_scalar, causal=causal, starts=call.starts
         )
         compat_penalty: Tensor | None = None
         if self.local_ctx_compat is not None:
-            compat_penalty = self.local_ctx_compat.compute_penalty(s_normed, work_dtype)
+            compat_penalty = self.local_ctx_compat.compute_penalty(s_normed, work_dtype, call.starts)
             if self.local_ctx_compat.mode == "additive":
                 d2_hat = torch.add(d2_hat, compat_penalty)
         return d2_hat, sv, compat_penalty
@@ -1106,9 +1116,13 @@ class MetricGapAttention(nn.Module):
         call: _AttnCallContext,
     ) -> tuple[Tensor, Tensor | None, _AttnCoreStats]:
         """Run unified metric attention returning `(x_out, s_out, raw_stats)`."""
-        x_rel = x - x[:, :1, :, :]
+        x_rel = _relative(x, call.starts)
+        same = None
+        if call.starts is not None:
+            same = call.starts[:, None, :, None] == call.starts[:, None, None, :]
+            call = replace(call, attn_mask=same if call.attn_mask is None else same & call.attn_mask)
         d2_sem, d2_hat, d_scale, u, r_pos, v_proj = self._compute_normalized_distances_sq(
-            x_rel, call.ref_scale, call.frame_axes
+            x_rel, call.ref_scale, call.frame_axes, call.starts
         )
         d2_hat, sv, compat_penalty = self._fuse_scalar_and_compat(
             d2_hat, s, work_float_dtype(x.dtype), call
@@ -1120,6 +1134,10 @@ class MetricGapAttention(nn.Module):
             has_scalar=sv is not None,
             compat_penalty=compat_penalty,
         )
+        if same is not None:
+            d2_sem = d2_sem.masked_fill(~same, 0)
+            d_hat = d_hat.masked_fill(~same, 0)
+            d2_hat = d2_hat.masked_fill(~same, 0)
         x_out, agg = self._aggregate_vectors(x, v_proj, alpha)
         s_out = (
             (
@@ -1170,7 +1188,7 @@ class MetricGapAttention(nn.Module):
             ),
         )
 
-    def forward_with_diagnostics(
+    def forward_with_diagnostics(  # noqa: PLR0913
         self,
         x: Tensor,
         s: Tensor | None = None,
@@ -1178,10 +1196,11 @@ class MetricGapAttention(nn.Module):
         ref_scale: Tensor | None = None,
         frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
+        starts: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, AttentionDiagnostics]:
         """Run metric-gap attention and return `(x_out, s_out, diagnostics)`."""
         call = _AttnCallContext(
-            ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=True
+            ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=True, starts=starts
         )
         x_out, s_out, st = self._attention_core(x, s, call)
         diag = AttentionDiagnostics(
@@ -1236,13 +1255,13 @@ class MetricGapAttention(nn.Module):
             return None
         work_dtype = work_float_dtype(x.dtype)
         batch, seq_len, _, dim = x.shape
-        x_rel = x - x[:, :1, :, :]
+        x_rel = _relative(x, call.starts)
         u, v_raw = self._project_uv(x_rel)
         head_ref = self._head_reference_scale(call.ref_scale, work_dtype)
         d_scale_m = fused_causal_prefix_rms_scale(
-            u, causal=True, ref_scale=head_ref, ref_weight=1e-3
+            u, causal=True, ref_scale=head_ref, ref_weight=1e-3, starts=call.starts
         ).squeeze(-1)
-        u_c = (u - u[:, :, :1, :, :]).flatten(-2).to(work_dtype)
+        u_c = (u if call.starts is not None else u - u[:, :, :1, :, :]).flatten(-2).to(work_dtype)
         r_pos_full = self._compute_role_shifts(u, call.frame_axes)
         r_pos = (
             r_pos_full.to(work_dtype).reshape(self.n_metric_heads, self.metric_head_ch * dim)
@@ -1269,6 +1288,7 @@ class MetricGapAttention(nn.Module):
             (sq, sk, sv),
             (beta, gamma_t, tau, lam_s_scaled),
             log2_power=self.radial_kernel.log2_power,
+            starts=call.starts,
             bf16_sv=get_bf16_attn_sv() and self.scalar_branch.bf16,
         )
         if res is None:
@@ -1294,11 +1314,12 @@ class MetricGapAttention(nn.Module):
         frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
         packed_scalar: Tensor | None = None,
+        starts: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Run symmetric, paired-bipolar, or midpoint-refined attention without diagnostic overhead."""
         call = _AttnCallContext(
             ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, need_d_hat=False,
-            packed_scalar=packed_scalar,
+            packed_scalar=packed_scalar, starts=starts,
         )
         flash_res = self._try_flash_alg_forward(x, s, call)
         if flash_res is not None:
@@ -1457,7 +1478,7 @@ class GeometricEquivariantBlock(nn.Module):
         return torch.sigmoid(g1_logit), torch.tanh(g2_arg), s_normed
 
     @override
-    def forward(self, x: Tensor, s: Tensor | None = None) -> tuple[Tensor, Tensor | None]:  # noqa: PLR0914
+    def forward(self, x: Tensor, s: Tensor | None = None, *, starts: Tensor | None = None) -> tuple[Tensor, Tensor | None]:  # noqa: PLR0914
         """Update `(B, L, C, N)` equivariantly and optional `(B, L, C_s)` invariantly."""
         # Design choice (Euclidean-respecting Vector-Neuron FFN, not uniquely forced by secs. 1-24):
         # Every ingredient (`cos_theta`, `alg_sigmoid`/`alg_tanh`, `bounded_norm_ratio`) is pure
@@ -1465,7 +1486,7 @@ class GeometricEquivariantBlock(nn.Module):
         # `g1(cos) * u + g2(cos) * bounded_norm_ratio(||u||, ||k||, 4.0) * k` with unconstrained
         # channel matrices `w1, w2, w3` is a neural FFN choice for per-token nonlinearity.
         work_dtype = work_float_dtype(x.dtype)
-        vc = centered_from_causal_or_global(x, causal=self.cfg.causal)
+        vc = centered_from_causal_or_global(x, causal=self.cfg.causal) if starts is None else document_center(x, starts)
         if (
             self.cfg.gate_mode == "algebraic"
             and can_use_geom_block_fusion(
@@ -1581,15 +1602,23 @@ class CausalGramBlock(nn.Module):
         s: Tensor | None = None,
         *,
         x_pre_attn: Tensor | None = None,
+        starts: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Update `x: (B, L, C, N)` equivariantly via causal Gram-matrix invariants."""
         seq_len = x.shape[1]
-        d0 = centered_from_causal_or_global(x, causal=self.cfg.causal)
-        d1 = x - x[:, cached_shifted_index(seq_len, 1, x.device)]
+        d0 = centered_from_causal_or_global(x, causal=self.cfg.causal) if starts is None else document_center(x, starts)
+
+        def lag(offset: int) -> Tensor:
+            idx = cached_shifted_index(seq_len, offset, x.device)
+            if starts is None:
+                return x[:, idx]
+            return x.gather(1, torch.maximum(idx, starts)[(..., None, None)].expand_as(x))
+
+        d1 = x - lag(1)
         d2 = (
             x - x_pre_attn
             if x_pre_attn is not None
-            else x - x[:, cached_shifted_index(seq_len, 2, x.device)]
+            else x - lag(2)
         )
         feats = self._gram_invariants(d0, d1, d2).to(x.dtype)
         h1 = alg_tanh(self.g_w1.forward(feats))
@@ -1616,7 +1645,7 @@ class AROLayer(nn.Module):
         self.attn = MetricGapAttention(cfg)
         self.geom_ffn = CausalGramBlock(cfg) if cfg.use_gram_ffn else GeometricEquivariantBlock(cfg)
 
-    def forward_with_diagnostics(
+    def forward_with_diagnostics(  # noqa: PLR0913
         self,
         x: Tensor,
         s: Tensor | None = None,
@@ -1624,16 +1653,17 @@ class AROLayer(nn.Module):
         ref_scale: Tensor | None = None,
         frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
+        starts: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, AttentionDiagnostics]:
         """Run one full ARO layer and return `(x_out, s_out, attention_diagnostics)`."""
         x_in = x
         x, s, diag = self.attn.forward_with_diagnostics(
-            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask
+            x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask, starts=starts
         )
         x, s = (
-            self.geom_ffn.forward(x, s, x_pre_attn=x_in)
+            self.geom_ffn.forward(x, s, x_pre_attn=x_in, starts=starts)
             if isinstance(self.geom_ffn, CausalGramBlock)
-            else self.geom_ffn.forward(x, s)
+            else self.geom_ffn.forward(x, s, starts=starts)
         )
         return x, s, diag
 
@@ -1647,13 +1677,14 @@ class AROLayer(nn.Module):
         frame_axes: Tensor | None = None,
         attn_mask: Tensor | None = None,
         packed_scalar: Tensor | None = None,
+        starts: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Run one full ARO layer returning `(x_out, s_out)`."""
         x_in = x
         x, s = self.attn.forward(
             x, s, ref_scale=ref_scale, frame_axes=frame_axes, attn_mask=attn_mask,
-            packed_scalar=packed_scalar,
+            packed_scalar=packed_scalar, starts=starts,
         )
         if isinstance(self.geom_ffn, CausalGramBlock):
-            return self.geom_ffn.forward(x, s, x_pre_attn=x_in)
-        return self.geom_ffn.forward(x, s)
+            return self.geom_ffn.forward(x, s, x_pre_attn=x_in, starts=starts)
+        return self.geom_ffn.forward(x, s, starts=starts)

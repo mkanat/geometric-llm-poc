@@ -91,10 +91,22 @@ class LMTrainSummary:
     device: str = "cpu"
 
 
-def load_token_tensor(path: Path) -> Tensor:
-    """Memory-map a flat uint16 binary token file directly as a 1D PyTorch tensor."""
-    n_tokens = path.stat().st_size // 2
-    return torch.from_file(str(path), shared=False, size=n_tokens, dtype=torch.uint16)
+def load_token_tensor(path: Path, *, token_dtype: str | None = None) -> Tensor:
+    """Map an integer split, falling back to the historical uint16 format for unversioned data."""
+    manifest = path.parent / "manifest.json"
+    if token_dtype is None and manifest.is_file():
+        raw = cast("dict[str, object]", json.loads(manifest.read_text(encoding="utf-8")))
+        token_dtype = str(raw.get("token_dtype", "uint16"))
+    sidecar = path.with_suffix(path.suffix + ".dtype")
+    if token_dtype is None and sidecar.is_file():
+        token_dtype = sidecar.read_text(encoding="ascii").strip()
+    if token_dtype not in {None, "uint16", "uint32"}:
+        raise ValueError(f"Unsupported token dtype {token_dtype}")
+    dtype = torch.uint32 if token_dtype == "uint32" else torch.uint16  # noqa: S105
+    n_tokens, remainder = divmod(path.stat().st_size, dtype.itemsize)
+    if remainder:
+        raise ValueError(f"Truncated token file {path}")
+    return torch.from_file(str(path), shared=False, size=n_tokens, dtype=dtype)
 
 
 def sample_lm_batch(
@@ -443,6 +455,9 @@ def evaluate_lm(
         xb, yb = sample_lm_batch(val_data, cfg.batch_size, cfg.seq_len, gen)
         xb_dev = xb.to(dev)
         yb_dev = yb.to(dev)
+        if isinstance(model, AROLanguageModel) and model.cfg.vocab_size > 4096:
+            total += float(model.forward_loss(xb_dev, yb_dev).item())
+            continue
         logits = _forward_lm(model, xb_dev)
         loss = compute_lm_loss(
             logits.reshape(-1, logits.shape[-1]),

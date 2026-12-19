@@ -42,11 +42,13 @@ from aro.geometry import (
 )
 from aro.inference import StaticInferenceSession
 from aro.kernels import (
+    document_mean,
     fast_hopper_enabled,
     fused_vocab_alg_gap_nll,
     get_aro_runtime_mode,
     is_non_compiler_dispatch_active,
     packed_projection,
+    panel_vocab_nll,
     scalar_projection,
 )
 from aro.layers import AROLayer, AROLayerConfig, apply_channel_matrix
@@ -138,9 +140,15 @@ class AROLMConfig:
     local_ctx_compat_ramp_scale: float = 32.0
     projection_precision: ProjectionPrecision = "fp32"
     legacy_frame_sqrt: bool = False
+    eod_token_id: int | None = None
 
     def __post_init__(self) -> None:
         """Validate scalar configuration invariants."""
+        if self.eod_token_id is not None:
+            if not 0 <= self.eod_token_id < self.vocab_size:
+                raise ValueError("eod_token_id outside vocabulary")
+            if self.use_recursive_mediator or (self.use_witness and self.witness_memory_mode != "unordered"):
+                raise ValueError("Packed EOD isolation requires a flat model with optional unordered witness")
         if self.projection_precision not in {"fp32", "bf16_a", "bf16_b"}:
             raise ValueError(f"Unsupported projection_precision {self.projection_precision!r}")
         if not math.isfinite(self.readout_norm_bias_lambda):
@@ -272,6 +280,7 @@ class AROLMConfig:
         def_sel = not is_ckpt
         return cls(
             vocab_size=int(str(raw["vocab_size"])),
+            eod_token_id=None if raw.get("eod_token_id") is None else int(str(raw["eod_token_id"])),
             max_seq_len=int(str(raw.get("max_seq_len", def_seq))),
             num_channels=int(str(raw.get("num_channels", 144))),
             spatial_dim=int(str(raw.get("spatial_dim", 8))),
@@ -449,9 +458,12 @@ class _SpatialFrameReadout(nn.Module):
         )
 
     @override
-    def forward(self, x: Tensor, s: Tensor | None, frame: EmergentSpatialFrame) -> Tensor:
+    def forward(self, x: Tensor, s: Tensor | None, frame: EmergentSpatialFrame, starts: Tensor | None = None) -> Tensor:
         """Project `(x, s, frame)` to predicted next-token points `(B, L, C, N)` equivariantly."""
-        mu_causal = causal_or_global_centroid(x, causal=True)
+        mu_causal = (
+            causal_or_global_centroid(x, causal=True)
+            if starts is None else document_mean(x.mean(2), starts).unsqueeze(2)
+        )
         rel = x - mu_causal
         frame_disp: Tensor | None = None
         if self.scalar_branch is not None and s is not None:
@@ -479,8 +491,8 @@ class AROLanguageModel(nn.Module):
     _capture_weights: list[Tensor | None] | None = None
     _compiled_layer_fns: list[Callable[..., tuple[Tensor, Tensor | None]]] | None
     _compiled_frame_fn: Callable[[Tensor, Tensor], tuple[Tensor, ...]] | None
-    _compiled_readout_fn: Callable[[Tensor, Tensor | None, Tensor, Tensor, Tensor], Tensor] | None
-    _compiled_witness_fn: Callable[[Tensor, Tensor, Tensor, Tensor], Tensor] | None
+    _compiled_readout_fn: Callable[[Tensor, Tensor | None, Tensor, Tensor, Tensor, Tensor | None], Tensor] | None
+    _compiled_witness_fn: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor] | None
     _compiled_loss_fn: Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor]], Tensor] | None
     layers: nn.ModuleList
     readout: _SpatialFrameReadout
@@ -786,6 +798,7 @@ class AROLanguageModel(nn.Module):
         x0: Tensor,
         vocab_centroid: Tensor,
         vocab_scale: Tensor,
+        starts: Tensor | None = None,
     ) -> Tensor:
         """Blend optional parallel contextual witness endpoint using pure tensor args (compile-safe)."""
         if self.witness_layer is None or self.witness_blend_raw is None:
@@ -793,7 +806,7 @@ class AROLanguageModel(nn.Module):
         x_wit = x0
         match_conf = torch.zeros(x0.shape[:2], device=x0.device, dtype=work_float_dtype(x0.dtype))
         source_cache = self.witness_layer.prepare_source_cache(
-            x0, vocab_centroid=vocab_centroid, vocab_scale=vocab_scale
+            x0, vocab_centroid=vocab_centroid, vocab_scale=vocab_scale, starts=starts
         )
         for hop_idx in range(self.cfg.witness_hops):
             x_wit, hop_conf = self.witness_layer.forward_with_match(
@@ -838,11 +851,12 @@ class AROLanguageModel(nn.Module):
         pred_stack: Tensor,
         x0: Tensor,
         frame: EmergentSpatialFrame,
+        starts: Tensor | None = None,
     ) -> Tensor:
         """Blend optional parallel contextual witness endpoint into `pred_stack` (Sim(N)-equiv)."""
         if self._compiled_witness_fn is not None and self._use_compiled_regions():
-            return self._compiled_witness_fn(pred_stack, x0, frame.vocab_centroid, frame.vocab_scale)
-        return self._apply_witness_tensors(pred_stack, x0, frame.vocab_centroid, frame.vocab_scale)
+            return self._compiled_witness_fn(pred_stack, x0, frame.vocab_centroid, frame.vocab_scale, starts)
+        return self._apply_witness_tensors(pred_stack, x0, frame.vocab_centroid, frame.vocab_scale, starts)
 
     def blend_recursive_output(
         self,
@@ -914,13 +928,14 @@ class AROLanguageModel(nn.Module):
             frame.vocab_scale_sq,
         )
 
-    def _readout_tensors(
+    def _readout_tensors(  # noqa: PLR0913, PLR0917
         self,
         x: Tensor,
         s: Tensor | None,
         q_axes: Tensor,
         coord_scale: Tensor,
         vocab_centroid: Tensor,
+        starts: Tensor | None = None,
     ) -> Tensor:
         empty = vocab_centroid.new_empty((0,))
         frame = EmergentSpatialFrame(
@@ -932,7 +947,7 @@ class AROLanguageModel(nn.Module):
             vocab_sq_norms=empty,
             vocab_scale_sq=coord_scale,
         )
-        return self.readout.forward(x, s, frame)
+        return self.readout.forward(x, s, frame, starts)
 
     def _vocab_loss_from_tensors(
         self,
@@ -943,6 +958,14 @@ class AROLanguageModel(nn.Module):
         vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq = vocab_stats
         work_dtype = work_float_dtype(pred_pts.dtype)
         p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
+        if self.cfg.readout_mode == "alg_gap" and self.cfg.vocab_size > 4096 and (
+            get_aro_runtime_mode() == "stage2b" or targets.numel() * self.cfg.vocab_size > 1 << 26
+        ):
+            return panel_vocab_nll(
+                p_w, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq,
+                targets=targets, gamma=alg_positive(self.log_gamma.to(work_dtype)),
+                log2_power=self.cfg.readout_log2_power, norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
+            )
         dot = scalar_projection(p_w, vocab_centered_flat, bf16=False)
         p_sq = (p_w * p_w).sum(dim=-1)
         if self.cfg.readout_mode == "alg_gap":
@@ -1024,12 +1047,12 @@ class AROLanguageModel(nn.Module):
             )
         )
         self._compiled_readout_fn = cast(
-            "Callable[[Tensor, Tensor | None, Tensor, Tensor, Tensor], Tensor]",
+            "Callable[[Tensor, Tensor | None, Tensor, Tensor, Tensor, Tensor | None], Tensor]",
             torch.compile(self._readout_tensors),
         )
         self._compiled_witness_fn = (
             cast(
-                "Callable[[Tensor, Tensor, Tensor, Tensor], Tensor]",
+                "Callable[[Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor]",
                 torch.compile(self._apply_witness_tensors),
             )
             if self.witness_layer is not None
@@ -1077,11 +1100,22 @@ class AROLanguageModel(nn.Module):
         emb = self.token_emb if emb_override is None else emb_override
         return self._run_flat_pathway(token_ids, emb)
 
+    def _document_starts(self, token_ids: Tensor) -> Tensor | None:
+        # The separator predicts the first token of the next document. Give
+        # it an isolated state too, so even that target cannot see the prefix.
+        if self.cfg.eod_token_id is None:
+            return None
+        eod = token_ids == self.cfg.eod_token_id
+        reset = eod | fn.pad(eod[:, :-1], (1, 0))
+        pos = torch.arange(token_ids.shape[1], device=token_ids.device)
+        return torch.where(reset, pos, 0).cummax(1).values
+
     def _run_flat_pathway(
         self,
         token_ids: Tensor,
         emb: Tensor,
     ) -> tuple[Tensor, Tensor | None, EmergentSpatialFrame]:
+        starts = self._document_starts(token_ids)
         x0, s, roles, frame = self._unpack_frame_prep(token_ids, emb)
         x = x0
         struct_x: Tensor | None = None
@@ -1100,16 +1134,16 @@ class AROLanguageModel(nn.Module):
                     raise RuntimeError("Packed QKV requires a scalar attention branch")
                 packed = packed_projection(packed, branch.projection_weights())
             x, s = layer_fn(
-                x, s, ref_scale=frame.vocab_scale, frame_axes=roles, packed_scalar=packed
+                x, s, ref_scale=frame.vocab_scale, frame_axes=roles, packed_scalar=packed, starts=starts
             )
             if self.cfg.recursive_use_contextual_struct and idx == target_struct_idx:
                 struct_x = x
         pred_readout = (
-            self._compiled_readout_fn(x, s, frame.q_axes, frame.coord_scale, frame.vocab_centroid)
+            self._compiled_readout_fn(x, s, frame.q_axes, frame.coord_scale, frame.vocab_centroid, starts)
             if (use_compiled and self._compiled_readout_fn is not None)
-            else self.readout.forward(x, s, frame)
+            else self.readout.forward(x, s, frame, starts)
         )
-        return self._apply_witness_branch(pred_readout, x0, frame), struct_x, frame
+        return self._apply_witness_branch(pred_readout, x0, frame, starts), struct_x, frame
 
     def _forward_points(
         self,
@@ -1177,6 +1211,7 @@ class AROLanguageModel(nn.Module):
         s0: Tensor | None,
         frame: EmergentSpatialFrame,
         roles: Tensor | None,
+        starts: Tensor | None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None, list[AttentionDiagnostics], tuple[float, ...]]:
         x, s = x0, s0
         struct_x: Tensor | None = None
@@ -1186,7 +1221,7 @@ class AROLanguageModel(nn.Module):
         for idx, layer in enumerate(self._typed_layers):
             x_prev = x
             x, s, diag = layer.forward_with_diagnostics(
-                x, s, ref_scale=frame.vocab_scale, frame_axes=roles
+                x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
             )
             diff = (x.detach() - x_prev.detach()).to(work_float_dtype(x.dtype))
             displacements.append(
@@ -1216,10 +1251,11 @@ class AROLanguageModel(nn.Module):
         )
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
         x0 = emb[token_ids]
+        starts = self._document_starts(token_ids)
         x, s, struct_x, diagnostics, displacements = self._run_layers_with_diagnostics(
-            x0, self._encode_initial_scalars(x0, frame), frame, roles
+            x0, self._encode_initial_scalars(x0, frame), frame, roles, starts
         )
-        pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame), x0, frame)
+        pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame, starts), x0, frame, starts)
         pred_pts, rec_states = self._apply_recursive_branch(
             pred_pts,
             token_ids,
@@ -1303,6 +1339,7 @@ class AROLanguageModel(nn.Module):
         """Whether `StaticInferenceSession` supports this flat architecture directly."""
         return (
             self.recursive_branch is None
+            and self.cfg.eod_token_id is None
             and not self.cfg.use_gram_ffn
             and self.cfg.witness_memory_mode == "unordered"
         )

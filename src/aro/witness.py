@@ -46,6 +46,7 @@ from aro.geometry import (
     work_float_dtype,
 )
 from aro.kernels import (
+    document_distances,
     fused_affine_overwrite_weights,
     fused_alg_gap_weights_and_stats,
     get_aro_runtime_mode,
@@ -116,6 +117,7 @@ class WitnessSourceCache:
     norm_sq: Tensor
     recency_tie: Tensor | None
     valid_past: Tensor
+    starts: Tensor | None = None
     delta_state_fwd: Tensor | None = None
     delta_state_inv: Tensor | None = None
     delta_r_centered: Tensor | None = None
@@ -133,12 +135,19 @@ def _alg_simplex_weights(raw: Tensor, *, active_slots: int | None = None) -> Ten
     return sharp / sharp.sum(dim=-1, keepdim=True)
 
 
-def _causal_shifted_stack(x: Tensor, max_offset: int) -> Tensor:
+def _distance(q: Tensor, k: Tensor, starts: Tensor | None) -> Tensor:
+    return witness_pairwise_dist_sq(q, k) if starts is None else document_distances(q, k, starts)
+
+
+def _causal_shifted_stack(x: Tensor, max_offset: int, starts: Tensor | None = None) -> Tensor:
     """Build `(max_offset + 1, B, L, C, N)` bank of causal offset slices `x[:, max(0, t - d)]`."""
     seq_len = x.shape[1]
     slices = [x]
     for offset in range(1, max_offset + 1):
-        slices.append(x[:, cached_shifted_index(seq_len, offset, x.device), :, :])
+        idx = cached_shifted_index(seq_len, offset, x.device)
+        slices.append(x[:, idx] if starts is None else x.gather(
+            1, torch.maximum(starts, idx)[(..., None, None)].expand_as(x)
+        ))
     return torch.stack(slices, dim=0)
 
 
@@ -323,8 +332,8 @@ class GeometricWitnessLayer(nn.Module):
             _alg_simplex_weights(self.q_rel_raw, active_slots=na_slots),
         )
 
-    def _prepare_bank_points(self, witness_source: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        source_bank = _causal_shifted_stack(witness_source, self.cfg.local_window)
+    def _prepare_bank_points(self, witness_source: Tensor, starts: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        source_bank = _causal_shifted_stack(witness_source, self.cfg.local_window, starts)
         anc_w, rel_w, _, q_rel_w = self.bank_weights()
         a_pts = _barycenter_from_bank(source_bank, anc_w, min_offset=1)
         b_pts = witness_source.unsqueeze(1).expand_as(a_pts)
@@ -332,15 +341,16 @@ class GeometricWitnessLayer(nn.Module):
         r_pts = _barycenter_from_bank(source_bank, q_rel_w, min_offset=0)
         return source_bank, a_pts, b_pts, c_pts, r_pts
 
-    def prepare_source_cache(
+    def prepare_source_cache(  # noqa: PLR0914
         self,
         witness_source: Tensor,
         *,
         vocab_centroid: Tensor,
         vocab_scale: Tensor,
+        starts: Tensor | None = None,
     ) -> WitnessSourceCache:
         """Precompute witness-source gathers, projections, and relation distances once per forward pass."""
-        source_bank, a_pts, b_pts, c_pts, r_pts = self._prepare_bank_points(witness_source)
+        source_bank, a_pts, b_pts, c_pts, r_pts = self._prepare_bank_points(witness_source, starts)
         work_dtype = work_float_dtype(witness_source.dtype)
         mu_e = vocab_centroid.to(c_pts.dtype).view(1, 1, 1, c_pts.shape[3], c_pts.shape[4])
         c_rel = _project_heads(self.w_rel_key, c_pts - mu_e)
@@ -363,17 +373,22 @@ class GeometricWitnessLayer(nn.Module):
             if self.delta_params is not None
             else (None, None)
         )
+        valid = _valid_past_mask(seq_len, witness_source.device)
+        if starts is not None:
+            idx = torch.arange(seq_len, device=starts.device)
+            past = (idx >= starts[(..., None)]) & (idx < idx[:, None])
+            valid = (past | ((starts == idx)[(..., None)] & (idx == idx[:, None])))[:, None]
         return WitnessSourceCache(
             source=witness_source,
             source_bank=source_bank,
             a_ent=_project_heads(self.w_ent, a_pts),
             b_ent=_project_heads(self.w_ent, b_pts),
-            d2_rel_fwd=witness_pairwise_dist_sq(r_proj_fwd, c_rel),
-            d2_rel_inv=witness_pairwise_dist_sq(r_proj_inv, c_rel),
+            d2_rel_fwd=_distance(r_proj_fwd, c_rel, starts),
+            d2_rel_inv=_distance(r_proj_inv, c_rel, starts),
             r_wit=(b_pts - a_pts).flatten(-2),
             norm_sq=norm_sq,
             recency_tie=recency_tie,
-            valid_past=_valid_past_mask(seq_len, witness_source.device),
+            valid_past=valid, starts=starts,
             delta_state_fwd=delta_states[0],
             delta_state_inv=delta_states[1],
             delta_r_centered=r_centered if self.delta_params is not None else None,
@@ -393,7 +408,7 @@ class GeometricWitnessLayer(nn.Module):
         bank = (
             cache.source_bank
             if x is cache.source
-            else _causal_shifted_stack(x, self.cfg.local_window)
+            else _causal_shifted_stack(x, self.cfg.local_window, cache.starts)
         )
         return _barycenter_from_bank(
             bank, _alg_simplex_weights(self.q_ent_raw, active_slots=self._non_anchor_slots()), min_offset=0
@@ -406,8 +421,8 @@ class GeometricWitnessLayer(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Compute scale-normalized forward & inverse squared match distances `(B, H, L, L)`."""
         q_ent = _project_heads(self.w_ent, q_pts)
-        d2_fwd = safe_div(witness_pairwise_dist_sq(q_ent, cache.a_ent) + cache.d2_rel_fwd, cache.norm_sq)
-        d2_inv = safe_div(witness_pairwise_dist_sq(q_ent, cache.b_ent) + cache.d2_rel_inv, cache.norm_sq)
+        d2_fwd = safe_div(_distance(q_ent, cache.a_ent, cache.starts) + cache.d2_rel_fwd, cache.norm_sq)
+        d2_inv = safe_div(_distance(q_ent, cache.b_ent, cache.starts) + cache.d2_rel_inv, cache.norm_sq)
         if cache.recency_tie is not None:
             d2_fwd = torch.add(d2_fwd, cache.recency_tie)
             d2_inv = torch.add(d2_inv, cache.recency_tie)
@@ -485,9 +500,9 @@ class GeometricWitnessLayer(nn.Module):
         )
 
     def _witness_gap_weights(
-        self, d2: Tensor, beta_m: Tensor, valid_past: Tensor
+        self, d2: Tensor, beta_m: Tensor, valid_past: Tensor, starts: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
-        if get_aro_runtime_mode() == "stage2b":
+        if starts is None and get_aro_runtime_mode() == "stage2b":
             res = fused_alg_gap_weights_and_stats(
                 d2,
                 beta_m,
@@ -504,7 +519,7 @@ class GeometricWitnessLayer(nn.Module):
             assume_nonempty_rows=True,
         )
 
-    def _witness_core(
+    def _witness_core(  # noqa: PLR0914
         self,
         x: Tensor,
         *,
@@ -528,10 +543,13 @@ class GeometricWitnessLayer(nn.Module):
         beta_m = alg_positive(self.beta_match_raw.to(work_float_dtype(x.dtype))).view(
             1, self.cfg.n_heads, 1, 1
         )
-        alpha_fwd, min_fwd_raw = self._witness_gap_weights(d2_fwd, beta_m, cache.valid_past)
-        alpha_inv, min_inv_raw = self._witness_gap_weights(d2_inv, beta_m, cache.valid_past)
-        min_fwd = torch.where(cached_pos0_mask(x.shape[1], x.device), 1e4, min_fwd_raw.squeeze(-1))
-        min_inv = torch.where(cached_pos0_mask(x.shape[1], x.device), 1e4, min_inv_raw.squeeze(-1))
+        alpha_fwd, min_fwd_raw = self._witness_gap_weights(d2_fwd, beta_m, cache.valid_past, cache.starts)
+        alpha_inv, min_inv_raw = self._witness_gap_weights(d2_inv, beta_m, cache.valid_past, cache.starts)
+        first = cached_pos0_mask(x.shape[1], x.device) if cache.starts is None else (
+            cache.starts == torch.arange(x.shape[1], device=x.device)
+        )[:, None]
+        min_fwd = torch.where(first, 1e4, min_fwd_raw.squeeze(-1))
+        min_inv = torch.where(first, 1e4, min_inv_raw.squeeze(-1))
         endpoints = self._compute_transport_endpoints(
             q_pts, cache, (d2_fwd, d2_inv, alpha_fwd, alpha_inv), beta_m
         )

@@ -23,6 +23,9 @@ ADAMW_BLOCK_SIZE = 512
 
 FAST_HOPPER: ContextVar[bool] = ContextVar("aro_fast_hopper", default=False)
 PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
+    "_segment_combine",
+    "_segment_scan_kernel",
+    "_readout_mm_kernel",
     "_rational_horner",
     "_rational_swiglu_packed_fwd_kernel",
     "_alg_gap_weights_stats_fwd_kernel",
@@ -80,6 +83,8 @@ if TYPE_CHECKING:
     _geom_equiv_block_bwd_kernel: _TritonLauncher
     _hopper_gram_kernel: _TritonLauncher
     _hopper_apply_kernel: _TritonLauncher
+    _segment_scan_kernel: _TritonLauncher
+    _readout_mm_kernel: _TritonLauncher
     _hopper_rows_kernel: _TritonLauncher
     _hopper_bipolar_kernel: _TritonLauncher
     _flash_norms_kernel: _TritonLauncher
@@ -106,6 +111,46 @@ else:
         _EMULATE_BF16 = tl.constexpr(os.environ.get("TRITON_INTERPRET") == "1")
         _POS_INF = tl.constexpr(float("inf"))
         _AFFINE_MAX_M = tl.constexpr(1.0 - 1e-5)
+
+        @triton.jit
+        def _segment_combine(a, i, b, j):  # noqa: ANN202
+            # Monotone segment labels make this associative in either direction.
+            return tl.where(i == j, a + b, b), j
+
+        @triton.jit
+        def _segment_scan_kernel(  # noqa: ANN202, PLR0913, PLR0917
+            x, starts, out, width, length: tl.constexpr, block: tl.constexpr, reverse: tl.constexpr,
+        ):
+            row = tl.program_id(0)
+            k = tl.arange(0, block)
+            j = length - 1 - k if reverse else k
+            label = tl.load(starts + row // width * length + j, k < length, -1).to(tl.int32)
+            off = row * length + j
+            value = tl.load(x + off, k < length, 0.0)
+            total, _ = tl.associative_scan((value, label), 0, _segment_combine)
+            tl.store(out + off, total, k < length)
+
+        @triton.jit
+        def _readout_mm_kernel(  # noqa: ANN202, PLR0913, PLR0917
+            a, b, out, m, n, k, trans_a: tl.constexpr, trans_b: tl.constexpr,
+            accumulate: tl.constexpr, precision: tl.constexpr,
+        ):
+            # Keep FP32 masters. TF32x3 includes both first-order residual products.
+            i = tl.program_id(0) * 64 + tl.arange(0, 64)
+            j = tl.program_id(1) * 64 + tl.arange(0, 64)
+            acc = tl.zeros((64, 64), tl.float32)
+            for start in range(0, k, 32):
+                d = start + tl.arange(0, 32)
+                ai = d[None, :] * m + i[:, None] if trans_a else i[:, None] * k + d[None, :]
+                bj = j[None, :] * k + d[:, None] if trans_b else d[:, None] * n + j[None, :]
+                left = tl.load(a + ai, (i[:, None] < m) & (d[None, :] < k), 0.0)
+                right = tl.load(b + bj, (j[None, :] < n) & (d[:, None] < k), 0.0)
+                acc = tl.dot(left, right, acc, input_precision=precision)
+            offset = i[:, None] * n + j[None, :]
+            valid = (i[:, None] < m) & (j[None, :] < n)
+            if accumulate:
+                acc += tl.load(out + offset, valid, 0.0)
+            tl.store(out + offset, acc, valid)
 
         @triton.jit
         def _rational_horner(a):  # noqa: ANN202
@@ -1458,7 +1503,7 @@ else:
         @triton.jit
         def _hopper_rows_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
             gram_u, gram_s, weights, usq, udr, rsq, scale, qq, kk, beta, gamma, tau, lam,
-            md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, row_params, stride,
+            md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, row_params, stride, starts, packed: tl.constexpr,
             heads: tl.constexpr, length: tl.constexpr, block: tl.constexpr,
             power: tl.constexpr, backward: tl.constexpr,
         ):
@@ -1470,6 +1515,8 @@ else:
             mh = bh // 2
             j = tl.arange(0, block)
             valid = j <= i
+            if packed:
+                valid &= j >= tl.load(starts + (bh // heads) * length + i)
             off = row * length + j
             mi = mh * length + i
             mj = mh * length + j
@@ -2614,6 +2661,28 @@ def _f32_scalar(val: float) -> float:  # pragma: no cover
     return ctypes.c_float(val).value
 
 
+def launch_segment_scan(x: Tensor, starts: Tensor, *, reverse: bool) -> Tensor:
+    """Scan contiguous (batch, coordinates, length) rows, resetting on label changes."""
+    batch, width, length = x.shape
+    out = torch.empty_like(x)
+    _ = _segment_scan_kernel[(batch * width,)](
+        x, starts, out, width, length, triton.next_power_of_2(length), reverse,
+    )
+    return out
+
+
+def launch_readout_mm(  # noqa: PLR0913
+    a: Tensor, b: Tensor, out: Tensor, *, trans_a: bool = False, trans_b: bool = False,
+    accumulate: bool = False,
+) -> None:
+    """Multiply a bounded readout panel, optionally accumulating into the vocabulary gradient."""
+    m, n = out.shape
+    _ = _readout_mm_kernel[(triton.cdiv(m, 64), triton.cdiv(n, 64))](
+        a, b, out, m, n, a.shape[0 if trans_a else 1], trans_a, trans_b, accumulate,
+        "tf32x3" if FAST_HOPPER.get() else "ieee", num_stages=2,
+    )
+
+
 def launch_hopper_muon_pack(
     grads: list[Tensor], buffers: list[Tensor], momentum: float, *, nesterov: bool,
 ) -> tuple[Tensor, Tensor]:
@@ -3156,9 +3225,10 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
 _HOPPER_PAIRS = 1 << 25
 
 
-def _hopper_staged(  # noqa: PLR0913
+def hopper_staged(  # noqa: PLR0913
     u: Tensor, q: Tensor, sv: Tensor, vec: Tensor, *, bipolar: bool, subquad: bool, mixed: bool,
 ) -> bool:
+    """Whether the shared-Gram Hopper path supports this configuration."""
     _, heads, length, ds = q.shape
     return (
         bipolar and subquad and mixed and q.dtype == torch.bfloat16
@@ -3210,9 +3280,9 @@ class _HopperBackward(NamedTuple):
     cols: Tensor
 
 
-def _hopper_pairs(  # noqa: PLR0914
+def _hopper_pairs(  # noqa: PLR0913, PLR0914
     inputs: tuple[Tensor, ...], norms: tuple[Tensor, ...], stats: tuple[Tensor, ...],
-    power: int, backward: _HopperBackward | None = None,
+    power: int, backward: _HopperBackward | None = None, *, starts: Tensor | None = None,
 ) -> None:
     """Reuse one chunk of pair scratch across batches, including both sides of backward."""
     u, scale, q, k, sv, vec, beta, gamma, tau, lam = inputs
@@ -3240,7 +3310,7 @@ def _hopper_pairs(  # noqa: PLR0914
         _ = _hopper_rows_kernel[(size * heads * length,)](
             gram_u, gram_s, weights, usq[sl], udr[sl], rsq, scale[sl], qq[sl], kk[sl],
             beta, gamma, tau, lam, md[sl], md2[sl], low[sl], z[sl], ties[sl],
-            gw, c[sl], gm[sl], gm2[sl], gsem, rows, z.numel(), heads, length, triton.next_power_of_2(length),
+            gw, c[sl], gm[sl], gm2[sl], gsem, rows, z.numel(), z if starts is None else starts[sl], starts is not None, heads, length, triton.next_power_of_2(length),
             power, backward is not None, num_warps=1 if length <= 256 else (4 if length <= 1024 else 8), enable_fp_fusion=True,
         )
         if backward is not None:
@@ -3276,7 +3346,7 @@ def _flash_norms(
     return usq, udr, qq, kk
 
 
-def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
+def launch_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0914 # pragma: no cover
     inputs: tuple[
         Tensor,
         Tensor,
@@ -3295,6 +3365,7 @@ def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     use_bipolar: bool,
     use_subquad_time: bool,
     bf16_sv: bool,
+    starts: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Launch causal algebraic attention with either staged or streaming pair evaluation."""
     u_c, r_pos, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s = inputs
@@ -3319,11 +3390,11 @@ def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     z_out = beta.new_empty((bsz, n_heads, seq_len))
     k_min = beta.new_empty((bsz, n_heads, seq_len))
 
-    if _hopper_staged(u_c, sq_c, sv, v_vec, bipolar=use_bipolar, subquad=use_subquad_time, mixed=bf16_sv):
+    if hopper_staged(u_c, sq_c, sv, v_vec, bipolar=use_bipolar, subquad=use_subquad_time, mixed=bf16_sv):
         _hopper_pairs(
             (u_c, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s),
             (u_sq, u_dot_r, r_sq, q_norm, k_norm),
-            (s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min), log2_power,
+            (s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min), log2_power, starts=starts,
         )
         return s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min
 
@@ -3407,6 +3478,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no c
     use_bipolar: bool,
     use_subquad_time: bool,
     bf16_sv: bool,
+    starts: Tensor | None = None,
 ) -> tuple[
     Tensor,
     Tensor,
@@ -3457,7 +3529,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no c
     r_sq = (r_pos * r_pos).sum(dim=-1) if use_bipolar else beta
 
     # Exact O(L) row-dot c_i = <g_s_agg, s_agg> + <g_v_agg, v_agg + v_vec> + g_md*mean_d + g_md2*mean_d2.
-    staged = _hopper_staged(u_c, sq_c, sv, v_vec, bipolar=use_bipolar, subquad=use_subquad_time, mixed=bf16_sv)
+    staged = hopper_staged(u_c, sq_c, sv, v_vec, bipolar=use_bipolar, subquad=use_subquad_time, mixed=bf16_sv)
     gs_scaled = torch.empty_like(sv) if staged else sv
     gv_scaled = torch.empty_like(v_vec) if staged else v_vec
     if fast:
@@ -3488,7 +3560,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no c
             _HopperBackward(
                 gs_scaled, g_v_agg, gv_scaled, g_md, g_md2, c_row,
                 g_u_q, g_u_k, g_sq, g_sk, g_sv, g_v_vec, params, cols,
-            ),
+            ), starts=starts,
         )
         g_u_c = torch.empty_like(u_c)
         partial = beta.new_empty((bsz, n_metric_heads, seq_len // 16, d_u))

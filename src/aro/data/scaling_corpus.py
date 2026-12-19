@@ -103,6 +103,7 @@ class PackedCorpusConfig:
     max_long_docs: int = 2048
     seed: int = 2026
     shuffle_buffer_docs: int = 16_384
+    eod_marker: str = EOD_MARKER
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +142,8 @@ class PackedCorpusManifest:
     long_docs_filename: str
     long_docs_count: int
     long_docs_sha256: str
+    vocab_size: int | None = None
+    token_dtype: str = "uint16"
 
 
 def sha256_file(path: Path) -> str:
@@ -331,11 +334,12 @@ def certify_tokenizer(
 
 @final
 class _BinarySplitWriter:
-    """Streaming `uint16` binary writer tracking tokens, UTF-8 bytes, and document count."""
+    """Streaming integer binary writer tracking tokens, UTF-8 bytes, and document count."""
 
-    def __init__(self, path: Path, target_tokens: int) -> None:
+    def __init__(self, path: Path, target_tokens: int, token_dtype: str) -> None:
         self.path = path
         self.target_tokens = target_tokens
+        self.token_dtype = token_dtype
         self.num_tokens = 0
         self.num_utf8_bytes = 0
         self.num_docs = 0
@@ -353,7 +357,7 @@ class _BinarySplitWriter:
             frac = float(remaining) / float(len(with_eod))
             with_eod = with_eod[:remaining]
             utf8_bytes = max(1, round(float(utf8_bytes) * frac))
-        arr = np.asarray(with_eod, dtype=np.uint16)
+        arr = np.asarray(with_eod, dtype=self.token_dtype)
         _ = self._fh.write(arr.tobytes())
         self.num_tokens += len(with_eod)
         self.num_utf8_bytes += utf8_bytes
@@ -390,14 +394,18 @@ def pack_document_corpus(
 ) -> PackedCorpusManifest:
     """Deterministically pack `documents` into strictly disjoint train/dev/final/long-doc splits."""
     tok = Tokenizer.from_file(str(cfg.tokenizer_path))
-    eod_id = tok.token_to_id(EOD_MARKER)
+    tok.no_padding()
+    tok.no_truncation()
+    vocab_size = max(tok.get_vocab().values()) + 1
+    token_dtype = "uint16" if vocab_size <= 65536 else "uint32"
+    eod_id = tok.token_to_id(cfg.eod_marker)
     if eod_id is None:
-        raise ValueError(f"Tokenizer {cfg.tokenizer_path} is missing required {EOD_MARKER!r} token")
+        raise ValueError(f"Tokenizer {cfg.tokenizer_path} is missing required {cfg.eod_marker!r} token")
 
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
-    dev_w = _BinarySplitWriter(cfg.output_dir / "dev.bin", cfg.dev_tokens)
-    final_w = _BinarySplitWriter(cfg.output_dir / "final.bin", cfg.final_tokens)
-    train_w = _BinarySplitWriter(cfg.output_dir / "train.bin", cfg.max_train_tokens)
+    dev_w = _BinarySplitWriter(cfg.output_dir / "dev.bin", cfg.dev_tokens, token_dtype)
+    final_w = _BinarySplitWriter(cfg.output_dir / "final.bin", cfg.final_tokens, token_dtype)
+    train_w = _BinarySplitWriter(cfg.output_dir / "train.bin", cfg.max_train_tokens, token_dtype)
     long_docs: list[LongDocumentRecord] = []
     train_buf: list[tuple[list[int], int]] = []
     rng = random.Random(cfg.seed)  # noqa: S311
@@ -406,7 +414,9 @@ def pack_document_corpus(
         text = raw_doc.strip()
         if not text:
             continue
-        ids = [int(i) for i in tok.encode(text).ids]
+        ids = tok.encode(text, add_special_tokens=False).ids
+        if eod_id in ids:
+            raise ValueError(f"Unexpected EOD inside document {doc_id}")
         n_bytes = len(text.encode("utf-8"))
         if not dev_w.is_full:
             dev_w.write_doc(ids, n_bytes, eod_id)
@@ -444,7 +454,7 @@ def pack_document_corpus(
         seq_len=cfg.seq_len,
         seed=cfg.seed,
         tokenizer_sha256=sha256_file(cfg.tokenizer_path),
-        eod_token_id=int(eod_id),
+        eod_token_id=int(eod_id), vocab_size=vocab_size, token_dtype=token_dtype,
         train=train_w.finalize(),
         dev=dev_w.finalize(),
         final=final_w.finalize(),
@@ -484,6 +494,8 @@ def verify_corpus_manifest(
         seed=int(str(raw["seed"])),
         tokenizer_sha256=str(raw["tokenizer_sha256"]),
         eod_token_id=int(str(raw["eod_token_id"])),
+        vocab_size=int(str(raw["vocab_size"])) if raw.get("vocab_size") is not None else None,
+        token_dtype=str(raw.get("token_dtype", "uint16")),
         train=_parse_split_stats(cast("dict[str, object]", raw["train"])),
         dev=_parse_split_stats(cast("dict[str, object]", raw["dev"])),
         final=_parse_split_stats(cast("dict[str, object]", raw["final"])),
@@ -491,6 +503,8 @@ def verify_corpus_manifest(
         long_docs_count=int(str(raw["long_docs_count"])),
         long_docs_sha256=str(raw["long_docs_sha256"]),
     )
+    if manifest.token_dtype not in {"uint16", "uint32"}:
+        raise ValueError("Unknown token dtype")
     if expected_tokenizer_sha256 is not None and manifest.tokenizer_sha256 != expected_tokenizer_sha256:
         raise ValueError(
             f"Tokenizer hash mismatch: manifest={manifest.tokenizer_sha256}, "
@@ -501,6 +515,8 @@ def verify_corpus_manifest(
         actual = sha256_file(corpus_dir / split.filename)
         if actual != split.sha256:
             raise ValueError(f"Checksum mismatch for {split.filename}: {actual} != {split.sha256}")
+        if (corpus_dir / split.filename).stat().st_size != split.num_tokens * np.dtype(manifest.token_dtype).itemsize:
+            raise ValueError(f"Token count or dtype mismatch for {split.filename}")
     long_actual = sha256_file(corpus_dir / manifest.long_docs_filename)
     if long_actual != manifest.long_docs_sha256:
         raise ValueError(

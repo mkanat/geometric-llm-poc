@@ -37,6 +37,7 @@ from aro._triton_ops import (
     LOSS_ONLY_TRITON_KERNEL_NAMES,
     PURE_FORWARD_TRITON_KERNEL_NAMES,
     audit_triton_kernel_sources,
+    hopper_staged,
     launch_affine_overwrite_weights_bwd,
     launch_affine_overwrite_weights_fwd,
     launch_alg_gap_weights_stats_bwd,
@@ -50,6 +51,8 @@ from aro._triton_ops import (
     launch_geom_equiv_block_bwd,
     launch_geom_equiv_block_fwd,
     launch_rational_swiglu_packed,
+    launch_readout_mm,
+    launch_segment_scan,
     launch_strict_adamw,
     launch_vocab_alg_gap_nll_bwd,
     launch_vocab_alg_gap_nll_fwd,
@@ -85,6 +88,7 @@ type ARORuntimeMode = Literal["reference", "stage2b"]
 type GapMaskMode = Literal["none", "causal", "strict_past"]
 
 STAGE2B_PURE_FORWARD_CUSTOM_OPS: tuple[str, ...] = (
+    "aro::segment_scan",
     "aro::rational_swiglu_packed_fwd",
     "aro::alg_gap_weights_stats_fwd",
     "aro::causal_prefix_mean_d2_fwd",
@@ -93,7 +97,7 @@ STAGE2B_PURE_FORWARD_CUSTOM_OPS: tuple[str, ...] = (
     "aro::exact_pairwise_dist_sq_fwd",
     "aro::affine_overwrite_weights_fwd",
 )
-STAGE2B_LOSS_ONLY_CUSTOM_OPS: tuple[str, ...] = ("aro::vocab_alg_gap_nll_fwd",)
+STAGE2B_LOSS_ONLY_CUSTOM_OPS: tuple[str, ...] = ("aro::vocab_alg_gap_nll_fwd", "aro::panel_loss")
 
 _RUNTIME_MODE: contextvars.ContextVar[ARORuntimeMode] = contextvars.ContextVar(
     "aro_runtime_mode", default="reference"
@@ -937,17 +941,277 @@ _OP_CAUSAL_PREFIX_D2_FWD = cast(
 )
 
 
+def _impl_segment_scan(
+    x: torch.Tensor, starts: torch.Tensor, reverse: bool  # noqa: FBT001
+) -> torch.Tensor:
+    return launch_segment_scan(x.contiguous(), starts, reverse=reverse)
+
+
+def _fake_segment_scan(x: Tensor, starts: Tensor, reverse: bool) -> Tensor:  # noqa: FBT001
+    _ = starts, reverse
+    return x.new_empty(x.shape)
+
+
+def _setup_segment_scan(
+    ctx: object, inputs: tuple[Tensor, Tensor, bool], output: Tensor
+) -> None:
+    _ = output
+    cast("_AutogradCtx", ctx).save_for_backward(inputs[1])
+
+
+def _back_segment_scan(ctx: object, grad: Tensor) -> tuple[Tensor, None, None]:
+    (starts,) = cast("_AutogradCtx", ctx).saved_tensors
+    return _SCAN(grad, starts, True), None, None  # noqa: FBT003
+
+
+_SCAN = cast(
+    "Callable[..., Tensor]",
+    _register_custom_op(
+        "aro::segment_scan",
+        _impl_segment_scan,
+        _fake_segment_scan,
+        setup_ctx=_setup_segment_scan,
+        bwd_impl=_back_segment_scan,
+    ),
+)
+
+
+def document_mean(x: Tensor, starts: Tensor) -> Tensor:
+    """Inclusive document means for (batch, ..., time, features), without subtracting global sums."""
+    length = x.shape[-2]
+    positions = torch.arange(length, device=x.device)
+    counts = (positions + 1 - starts).to(x.dtype)
+    rows = x.transpose(-1, -2).reshape(x.shape[0], -1, length)
+    if _can_use_triton_fp32_cuda(x) and length <= 8192:
+        sums = _SCAN(rows, starts, False)  # noqa: FBT003
+    else:
+        valid = (positions >= starts.unsqueeze(-1)) & (positions <= positions[:, None])
+        sums = rows @ valid.to(x.dtype).transpose(1, 2)
+    return (sums / counts[:, None]).view_as(x.transpose(-1, -2)).transpose(-1, -2)
+
+
+def document_distances(q: Tensor, k: Tensor, starts: Tensor) -> Tensor:
+    """Pairwise Gram distances anchored independently per document, including in backward."""
+    anchor = k.gather(2, starts[:, None, :, None, None].expand_as(k))
+    left, right = (q - anchor).flatten(-2), (k - anchor).flatten(-2)
+    dot = left @ right.transpose(-1, -2)
+    return (
+        left.square().sum(-1, keepdim=True)
+        + right.square().sum(-1).unsqueeze(-2)
+        - 2 * dot
+    ).clamp_min(0)
+
+
+def document_center(x: Tensor, starts: Tensor) -> Tensor:
+    """Center channels on their causal document centroid in local coordinates."""
+    origin = x.gather(1, starts[(..., None, None)].expand(-1, -1, 1, x.shape[-1]))
+    local = x - origin
+    return local - document_mean(local.mean(2), starts).unsqueeze(2)
+
+
+def _panel_reference(  # noqa: PLR0914
+    inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
+    weight: Tensor,
+    power: int,
+    bias: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    dot, p2, e2, den, target, gamma = inputs
+    raw = p2[:, None] + e2 - 2 * dot
+    dist = safe_div(raw.clamp_min(0), den) - bias * safe_div(e2, den)
+    low = dist.amin(1, keepdim=True)
+    gap = dist - low
+    scaled = gap * (gamma / (1 << power))
+    inv = (1 + scaled).reciprocal()
+    w = inv
+    for _ in range(power):
+        w = w.square()
+    z = w.sum(1, keepdim=True)
+    loss = ((1 << power) * scaled.gather(1, target[:, None]).log1p() + z.log()).mean()
+    delta = (-w / z).scatter_add_(1, target[:, None], torch.ones_like(z))
+    dg = weight / dot.shape[0] * delta * inv
+    tied = dist == low
+    # Match clamp_min at equality and distribute amin over every tied entry.
+    active = dg.masked_fill(tied, 0)
+    grad = gamma * (
+        active - tied * (active.sum(1, keepdim=True) / tied.sum(1, keepdim=True))
+    )
+    gd = safe_div(grad, den)
+    g = gd * (raw > 0)
+    return (
+        loss,
+        -2 * g,
+        g.sum(1),
+        (g - bias * gd).sum(0),
+        -(gd * dist).sum(),
+        (dg * gap).sum(),
+    )
+
+
+def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
+    points: torch.Tensor,
+    vocab: torch.Tensor,
+    norms: torch.Tensor,
+    den: torch.Tensor,
+    targets: torch.Tensor,
+    gamma: torch.Tensor,
+    power: int,
+    bias: float,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    # Compute the scalar loss and its first derivatives together. Only the
+    # point/vocabulary gradients survive the panel loop, even under AOTAutograd.
+    gpu = _can_use_triton_fp32_cuda(points)
+    rows, size = points.shape[0], vocab.shape[0]
+    panel = max(1, (64 << 20 if gpu else 1 << 20) // size)
+    if gpu and panel >= 128:
+        # Keep both reduction and output dimensions aligned for the gradient GEMMs.
+        panel -= panel % 128
+    gp, ge = torch.empty_like(points), torch.zeros_like(vocab)
+    gn, gd, gg = torch.zeros_like(norms), torch.zeros_like(den), torch.zeros_like(gamma)
+    total = points.new_zeros(())
+    for start in range(0, rows, panel):
+        sl = slice(start, start + panel)
+        x = points[sl]
+        fraction = x.shape[0] / rows
+        weight = points.new_full((), fraction)
+        dot = points.new_empty((x.shape[0], size))
+        if gpu:
+            launch_readout_mm(x, vocab, dot, trans_b=True)
+        else:
+            _ = torch.mm(x, vocab.t(), out=dot)
+        inputs = (dot, x.square().sum(1), norms, den, targets[sl], gamma)
+        if gpu:
+            _record_triton_launch("vocab_nll_fwd")
+            loss, low, z, count = launch_vocab_alg_gap_nll_fwd(
+                inputs, log2_power=power, norm_bias_lambda=bias
+            )
+            _record_triton_launch("vocab_nll_bwd")
+            g, px, ne, ds, gs = launch_vocab_alg_gap_nll_bwd(
+                (*inputs, low, z, count),
+                weight,
+                log2_power=power,
+                norm_bias_lambda=bias,
+            )
+            launch_readout_mm(g, vocab, gp[sl])
+            launch_readout_mm(g, x, ge, trans_a=True, accumulate=True)
+        else:
+            loss, g, px, ne, ds, gs = _panel_reference(inputs, weight, power, bias)
+            _ = torch.mm(g, vocab, out=gp[sl])
+            _ = ge.addmm_(g.t(), x)
+        gp[sl] += (2 * px[:, None]) * x
+        total += loss * fraction
+        gn += ne
+        gd += ds
+        gg += gs
+        del inputs, dot, g
+    return total, gp, ge, gn, gd, gg
+
+
+def _fake_panel_loss(  # noqa: PLR0913, PLR0917
+    points: Tensor,
+    vocab: Tensor,
+    norms: Tensor,
+    den: Tensor,
+    targets: Tensor,
+    gamma: Tensor,
+    power: int,
+    bias: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    _ = targets, power, bias
+    return (
+        points.new_empty(()),
+        torch.empty_like(points),
+        torch.empty_like(vocab),
+        torch.empty_like(norms),
+        torch.empty_like(den),
+        torch.empty_like(gamma),
+    )
+
+
+def _setup_panel(
+    ctx: object, inputs: tuple[object, ...], output: tuple[Tensor, ...]
+) -> None:
+    _ = inputs
+    cast("_AutogradCtx", ctx).save_for_backward(*output[1:])
+
+
+def _back_panel(
+    ctx: object, grad: Tensor, *_unused: Tensor
+) -> tuple[Tensor | None, ...]:
+    gp, ge, gn, gd, gg = cast("_AutogradCtx", ctx).saved_tensors
+    return grad * gp, grad * ge, grad * gn, grad * gd, None, grad * gg, None, None
+
+
+_PANEL_LOSS = cast(
+    "Callable[..., tuple[Tensor, ...]]",
+    _register_custom_op(
+        "aro::panel_loss",
+        _impl_panel_loss,
+        _fake_panel_loss,
+        setup_ctx=_setup_panel,
+        bwd_impl=_back_panel,
+    ),
+)
+
+
+def panel_vocab_nll(  # noqa: PLR0913
+    points: Tensor,
+    vocab: Tensor,
+    norms: Tensor,
+    den: Tensor,
+    *,
+    targets: Tensor,
+    gamma: Tensor,
+    log2_power: int,
+    norm_bias_lambda: float,
+) -> Tensor:
+    """Bound algebraic training scratch to a panel of at most 64M pairs (or one vocabulary row)."""
+    if targets.shape != points.shape[:-1] or targets.dtype not in _INT_TARGET_DTYPES:
+        raise ValueError("Expected one integer target per prediction")
+    if vocab.ndim != 2 or points.ndim < 2 or vocab.shape[1] != points.shape[-1]:
+        raise ValueError("Vocabulary and points must have matching feature widths")
+    if norms.shape != (vocab.shape[0],) or not vocab.numel() or not points.numel():
+        raise ValueError("Expected nonempty points and one norm per vocabulary entry")
+    if targets.device != points.device or den.numel() != 1 or gamma.numel() != 1:
+        raise ValueError("Expected colocated targets and scalar scale and sharpness")
+    if any(
+        t.device != points.device or t.dtype != points.dtype
+        for t in (vocab, norms, den, gamma)
+    ):
+        raise ValueError("Readout tensors must share dtype and device")
+    return _PANEL_LOSS(
+        points.flatten(0, -2).contiguous(),
+        vocab.contiguous(),
+        norms.contiguous(),
+        den,
+        targets.flatten().to(torch.long).contiguous(),
+        gamma,
+        log2_power,
+        norm_bias_lambda,
+    )[0]
+
+
 def fused_causal_prefix_rms_scale(
     u: Tensor,
     *,
     causal: bool = False,
     ref_scale: Tensor | None = None,
     ref_weight: float = 1e-4,
+    starts: Tensor | None = None,
 ) -> Tensor:
     """Compute exact O(L) Sim(N)-equivariant RMS pairwise scale using Triton Welford on CUDA FP32."""
     if causal and u.numel() > 0:
         work_dtype = work_float_dtype(u.dtype)
         u_flat = u.flatten(-2).to(work_dtype)
+        if starts is not None:
+            # u is projected from document-local displacements, zero at every start.
+            mean = document_mean(u_flat, starts)
+            second = document_mean(u_flat.square().sum(-1, keepdim=True), starts)
+            variance = (second.squeeze(-1) - mean.square().sum(-1)).clamp_min(0)
+            return causal_prefix_rms_scale(
+                u, causal=True, ref_scale=ref_scale, ref_weight=ref_weight, mean_d2_override=2 * variance
+            )
         if fast_hopper_enabled() and work_dtype == torch.float32:
             # Parallel scans over contiguous time rows, one per coordinate.
             # Anchor before summing so offsets and all-identical prefixes cancel.
@@ -1503,6 +1767,7 @@ def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     use_bipolar: bool,  # noqa: FBT001
     use_subquad_time: bool,  # noqa: FBT001
     bf16_sv: bool,  # noqa: FBT001
+    starts: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1531,6 +1796,7 @@ def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         use_bipolar=use_bipolar,
         use_subquad_time=use_subquad_time,
         bf16_sv=bf16_sv,
+        starts=starts,
     )
 
 
@@ -1550,6 +1816,7 @@ def _fake_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     use_bipolar: bool,  # noqa: FBT001
     use_subquad_time: bool,  # noqa: FBT001
     bf16_sv: bool,  # noqa: FBT001
+    starts: torch.Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     _ = (
         u_c,
@@ -1561,6 +1828,7 @@ def _fake_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         gamma_t,
         tau,
         lam_s,
+        starts,
         log2_power,
         use_bipolar,
         use_subquad_time,
@@ -1602,6 +1870,7 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     g_v_agg: torch.Tensor,
     g_md: torch.Tensor,
     g_md2: torch.Tensor,
+    starts: torch.Tensor,
     log2_power: int,
     use_bipolar: bool,  # noqa: FBT001
     use_subquad_time: bool,  # noqa: FBT001
@@ -1646,6 +1915,7 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         use_bipolar=use_bipolar,
         use_subquad_time=use_subquad_time,
         bf16_sv=bf16_sv,
+        starts=starts if starts.numel() else None,
     )
 
 
@@ -1672,6 +1942,7 @@ def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     g_v_agg: Tensor,
     g_md: Tensor,
     g_md2: Tensor,
+    starts: torch.Tensor,
     log2_power: int,
     use_bipolar: bool,  # noqa: FBT001
     use_subquad_time: bool,  # noqa: FBT001
@@ -1689,6 +1960,7 @@ def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         g_v_agg,
         g_md,
         g_md2,
+        starts,
         log2_power,
         use_bipolar,
         use_subquad_time,
@@ -1737,6 +2009,7 @@ def _setup_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
         bool,
         bool,
         bool,
+        Tensor | None,
     ],
     output: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
 ) -> None:
@@ -1756,6 +2029,7 @@ def _setup_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
         use_bipolar,
         use_subquad_time,
         bf16_sv,
+        starts,
     ) = inputs
     s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min = output
     state = cast("_FlashAlgAttnBwdCtx", ctx)
@@ -1778,6 +2052,7 @@ def _setup_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
         d2_min,
         z_out,
         k_min,
+        starts if starts is not None else u_c.new_empty(0),
     )
     state.log2_power = log2_power
     state.use_bipolar = use_bipolar
@@ -1810,6 +2085,7 @@ def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
     None,
     None,
     None,
+    None,
 ]:
     state = cast("_FlashAlgAttnBwdCtx", ctx)
     (
@@ -1831,6 +2107,7 @@ def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
         d2_min,
         z_out,
         k_min,
+        starts,
     ) = state.saved_tensors
     eff_gs = torch.zeros_like(s_agg) if g_s_agg is None else g_s_agg
     eff_gv = torch.zeros_like(v_agg) if g_v_agg is None else g_v_agg
@@ -1860,6 +2137,7 @@ def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
             eff_gv,
             eff_gmd,
             eff_gmd2,
+            starts,
             state.log2_power,
             state.use_bipolar,
             state.use_subquad_time,
@@ -1878,6 +2156,7 @@ def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
         g_gt,
         g_tau if state.use_subquad_time else None,
         g_lams,
+        None,
         None,
         None,
         None,
@@ -1932,13 +2211,14 @@ def _flash_alg_shapes_valid(  # noqa: PLR0911, PLR0914
     return tau is None or tau.shape == (n_heads,)
 
 
-def try_fused_flash_alg_attention(  # noqa: PLR0914
+def try_fused_flash_alg_attention(  # noqa: PLR0913, PLR0914
     geom_inputs: tuple[Tensor, Tensor | None, Tensor, Tensor],
     scalar_inputs: tuple[Tensor, Tensor, Tensor],
     head_params: tuple[Tensor, Tensor, Tensor | None, Tensor],
     *,
     log2_power: int,
     bf16_sv: bool = False,
+    starts: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor] | None:
     """Run causal algebraic attention with bounded pair scratch on aligned mixed shapes."""
     u_c, r_pos, d_scale_m, v_vec = geom_inputs
@@ -1961,13 +2241,17 @@ def try_fused_flash_alg_attention(  # noqa: PLR0914
     if fast_hopper_enabled():
         # A shared origin preserves pairwise distances. Its derivative cancels
         # analytically, so avoid summing rounding noise back into query zero.
-        origin = sq[:, :, :1].detach()
+        origin = sq[:, :, :1].detach() if starts is None else sq.gather(2, starts[:, None, :, None].expand_as(sq)).detach()
         sq = (sq - origin).bfloat16().contiguous()
         sk = (sk - origin).bfloat16().contiguous()
         u_c = u_c.bfloat16().contiguous()
         sv = sv.bfloat16().contiguous()
         v_vec = v_vec.bfloat16().contiguous()
         bf16_sv = True
+    if starts is not None and not hopper_staged(
+        u_c, sq, sv, v_vec, bipolar=use_bipolar, subquad=use_subquad, mixed=bf16_sv,
+    ):
+        return None
     s_agg, v_agg, mean_d, mean_d2, _, _, _ = _OP_FLASH_ALG_ATTN_FWD(
         u_c,
         r_eff,
@@ -1984,6 +2268,7 @@ def try_fused_flash_alg_attention(  # noqa: PLR0914
         use_bipolar,
         use_subquad,
         bf16_sv,
+        starts,
     )
     return s_agg, v_agg, mean_d, mean_d2
 

@@ -188,6 +188,11 @@ Canonical, compact record of every validated architectural/training gain, deferr
 
 ---
 
+## Packed V=49,152 preparation (2026-12-19, local only)
+
+- The flat algebraic stack now supports optional isolated EOD segments and bounded vocabulary panels. At L=128, the synthetic CPU parity probe for 150,627,833 and 350,190,481 parameters measured zero suffix probability change and zero prefix activation gradient in both modes. Strict maximum Sim(N) errors were 8.58e-6 and 9.54e-6. These are implementation checks only.
+- Triton 3.9 and ptxas SM90a lowered 120 signatures with zero spill loads or stores and at most 82,944 B shared memory. TF32x3 readout products emitted m64n64k8 WGMMA. The separate `tmp/scripts/profile_h100_sota_v49k.py` targets `hopper_profile_sota_v49k/report.json`. It defaults to synthetic documents and accepts a verified packed corpus via `--corpus-subdir`. GPU parity, capture, throughput, memory and training quality remain unverified.
+
 ## 3. Structural Dead Ends vs. Single-Scale Negative Screens
 
 ### Structural Dead Ends (Do Not Re-Run Without Fixing the Root Mechanism)

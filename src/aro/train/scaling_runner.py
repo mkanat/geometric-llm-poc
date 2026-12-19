@@ -782,6 +782,10 @@ def _prepare_segment_runtime(
     manifest = verify_corpus_manifest(corpus_dir)
     prec_dt = resolve_precision_dtype(spec.precision)
     model = init_scaling_model(spec).to(device=dev, dtype=prec_dt)
+    if manifest.vocab_size is not None and model.cfg.vocab_size < manifest.vocab_size:
+        raise ValueError("Model vocabulary does not cover the packed tokenizer")
+    if isinstance(model, AROLanguageModel) and model.cfg.eod_token_id not in {None, manifest.eod_token_id}:
+        raise ValueError("Model EOD does not match the packed corpus")
     if spec.use_compile:
         prewarm_static_geometry_cache(spec.seq_len, model.token_emb.device, prec_dt)
     _ = model.train(mode=True)

@@ -134,6 +134,45 @@ Sim(N) checks outside this context with highest precision enabled and the
 model in evaluation mode. BF16 coordinate rounding can change log probabilities
 under rotation. Rebuild captured graphs when switching precision.
 
+### Packed pretraining with a local tokenizer
+
+Pass an iterable of document strings and a local Hugging Face `tokenizer.json`
+to the packer. It disables padding, truncation and automatic special-token
+insertion. Set `eod_marker` to the separator in your vocabulary if it differs
+from `<|endoftext|>`. The packer rejects an embedded separator.
+
+```python
+from pathlib import Path
+
+from aro.data.scaling_corpus import PackedCorpusConfig, pack_document_corpus
+
+manifest = pack_document_corpus(documents, PackedCorpusConfig(
+    output_dir=Path("data/packed"), corpus_name="packed",
+    tokenizer_path=Path("data/smollm2/tokenizer.json"), seq_len=2048,
+))
+model_cfg.update(
+    vocab_size=manifest.vocab_size, eod_token_id=manifest.eod_token_id,
+    max_seq_len=2048, readout_mode="alg_gap",
+)
+```
+
+Use this configuration with the flat ARO model and set the training job's
+`seq_len` to 2048. The manifest records the highest token ID plus one, including
+added tokens. The loader reads uint16 through ID 65,535 and uint32 above it.
+Old manifests default to uint16.
+
+`eod_token_id=None` keeps ordinary causal behavior. With isolation enabled,
+the separator occupies its own segment and predicts the next document's
+first token. The first content token starts a fresh prefix. The flat stack
+supports optional unordered witness memory. Recursive and stateful witness
+configurations reject isolation, and generation bypasses the static cache.
+
+Use `model.forward_loss` for bounded-memory training. For V > 4,096 in
+Stage 2b, the algebraic loss computes first derivatives panel by panel.
+The Hopper path uses TF32x3 products and FP32 accumulators. Full probability
+and log-probability APIs still return all vocabulary entries, so use small
+evaluation batches for those APIs.
+
 ### 1. Interactive CLI & Workspace Inspector
 
 ```bash

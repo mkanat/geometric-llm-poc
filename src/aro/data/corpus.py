@@ -1,4 +1,4 @@
-"""Real-corpus downloader, BPE tokenizer trainer, and uint16 binary dataset builder."""
+"""Real-corpus downloader, BPE tokenizer trainer, and integer binary dataset builder."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ class CorpusConfig:
     max_val_bytes: int = 4_000_000
     train_url: str = TINYSTORIES_TRAIN_URL
     val_url: str = TINYSTORIES_VAL_URL
+    tokenizer_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +46,8 @@ class CorpusArtifacts:
     val_bin: Path
     train_tokens: int
     val_tokens: int
+    vocab_size: int = 4096
+    token_dtype: str = "uint16"
 
 
 def download_prefix(
@@ -103,18 +106,22 @@ def encode_file_to_bin(
     *,
     chunk_chars: int = 2_000_000,
 ) -> int:
-    """Encode a UTF-8 text file into a flat `uint16` numpy binary file."""
+    """Encode a UTF-8 text file into a flat unsigned integer binary file."""
     bin_path.parent.mkdir(parents=True, exist_ok=True)
+    dtype = np.uint16 if max(tokenizer.get_vocab().values()) < 65536 else np.uint32
     total_tokens = 0
     with text_path.open("r", encoding="utf-8", errors="replace") as in_f, bin_path.open("wb") as out_f:
         while True:
             text = in_f.read(chunk_chars)
             if not text:
                 break
-            ids = tokenizer.encode(text).ids
-            arr = np.asarray(ids, dtype=np.uint16)
+            ids = tokenizer.encode(text, add_special_tokens=False).ids
+            arr = np.asarray(ids, dtype=dtype)
             _ = out_f.write(arr.tobytes())
             total_tokens += len(ids)
+    # Raw splits have no packed-corpus manifest. Record the width alongside
+    # the file so readers never have to guess from the padded model size.
+    _ = bin_path.with_suffix(bin_path.suffix + ".dtype").write_text(np.dtype(dtype).name, encoding="ascii")
     return total_tokens
 
 
@@ -142,19 +149,28 @@ def prepare_corpus(
         )
         print(f"Downloaded {n_bytes / 1e6:.2f} MB to {val_txt}")
 
-    tok = (
-        Tokenizer.from_file(str(tok_path))
-        if tok_path.exists()
-        else train_bpe_tokenizer([train_txt], tok_path, vocab_size=cfg.vocab_size)
-    )
+    if cfg.tokenizer_path is not None:
+        tok = Tokenizer.from_file(str(cfg.tokenizer_path))
+        tok.no_padding()
+        tok.no_truncation()
+        if cfg.tokenizer_path.resolve() != tok_path.resolve():
+            tok.save(str(tok_path))
+    else:
+        tok = (
+            Tokenizer.from_file(str(tok_path))
+            if tok_path.exists()
+            else train_bpe_tokenizer([train_txt], tok_path, vocab_size=cfg.vocab_size)
+        )
+    size = max(tok.get_vocab().values()) + 1
+    width = 2 if size <= 65536 else 4
     train_toks = (
-        train_bin.stat().st_size // 2
-        if train_bin.exists()
+        train_bin.stat().st_size // width
+        if cfg.tokenizer_path is None and train_bin.exists()
         else encode_file_to_bin(train_txt, tok, train_bin)
     )
     val_toks = (
-        val_bin.stat().st_size // 2
-        if val_bin.exists()
+        val_bin.stat().st_size // width
+        if cfg.tokenizer_path is None and val_bin.exists()
         else encode_file_to_bin(val_txt, tok, val_bin)
     )
     return CorpusArtifacts(
@@ -164,5 +180,5 @@ def prepare_corpus(
         train_bin=train_bin,
         val_bin=val_bin,
         train_tokens=train_toks,
-        val_tokens=val_toks,
+        val_tokens=val_toks, vocab_size=size, token_dtype=f"uint{width * 8}",
     )

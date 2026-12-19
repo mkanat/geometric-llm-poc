@@ -16,9 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-import torch
-
 if TYPE_CHECKING:
+    import torch
     from tokenizers import Tokenizer
 
 type GeneralizationSplit = Literal[
@@ -391,5 +390,7 @@ def token_frequencies_in_corpus(
     corpus_ids: torch.Tensor,
 ) -> dict[str, int]:
     """Count exact occurrences of each single-token word (`' ' + word`) in `corpus_ids`."""
+    import torch  # noqa: PLC0415
+
     counts = torch.bincount(corpus_ids.to(torch.long), minlength=tokenizer.get_vocab_size())
     return {w: int(counts[single_space_token_id(tokenizer, w)].item()) for w in words}

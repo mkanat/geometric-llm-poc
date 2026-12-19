@@ -5,10 +5,12 @@ directly on the Modal `aro-data` volume under `scaling_v4/<run_name>/`:
   - Stage 1: Build conservative benchmark decontamination firewall from real HF eval tasks.
   - Stage 2: Fit and certify a fresh lossless V=49,152 Byte-BPE tokenizer on a stratified
              training-only decontaminated sample (with individual digit splitting & EOD=0).
-  - Stage 3: Stream, filter, decontaminate, and Rust-batch-tokenize all 10 sources in parallel
-             into exclusive per-source staging files (zero concurrent Volume write conflicts).
-  - Stage 4: Global cross-source dedup + deterministic token-share mixing + `uint16` `EOD=0`
-             sharding (`StridedBlock`-compatible `blocks.json`, exact byte accounting, `eval/`).
+  - Stage 3: Fan out Parquet shards across up to 48 parallel Modal CPU containers using
+             columnar `pyarrow.parquet` + `hf_xet` + Rust `ahocorasick_rs` 1-pass firewall
+             + Rust Rayon `tokenizers.encode_batch(2048)` into exclusive per-shard staging.
+  - Stage 4: Global cross-source dedup + deterministic token-share mixing + zero-copy
+             16 MiB-buffered `uint16` `EOD=0` sharding (`StridedBlock`-compatible `blocks.json`,
+             streaming SHA-256, exact vectorized byte accounting, and `eval/` splits).
 
 Usage:
   uv run modal run tools/modal_build_corpus.py --preset smoke100m
@@ -21,6 +23,7 @@ from __future__ import annotations
 import importlib
 import json
 import sys
+import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -47,16 +50,21 @@ from aro.data.sota_corpus import (
     route_cluster_split,
     train_sota_byte_bpe,
 )
-from aro.train import modal_train as mt
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
+
+    from numpy.typing import NDArray
 
 app = modal.App("aro-build-corpus")
+
+_DATA_VOLUME_NAME = "aro-data"
+_REMOTE_DATA_MOUNT = "/data"
 
 _cpu_image = (
     modal.Image.debian_slim(python_version="3.15")
     .uv_pip_install(
+        "ahocorasick-rs>=0.22.0",
         "datasets>=3.0.0",
         "huggingface_hub>=0.28.0",
         "numpy",
@@ -67,8 +75,10 @@ _cpu_image = (
     .add_local_python_source("aro")
 )
 
-_data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=True, version=2)
-_ENCODE_BATCH_SIZE = 256
+_data_vol = modal.Volume.from_name(_DATA_VOLUME_NAME, create_if_missing=True, version=2)
+_ENCODE_BATCH_SIZE = 2048
+_TOKENS_PER_INGEST_SHARD = 500_000_000
+_MAX_SHARDS_PER_SOURCE = 16
 
 
 class _LoadDatasetFn(Protocol):
@@ -81,6 +91,55 @@ class _LoadDatasetFn(Protocol):
         streaming: bool = False,
         revision: str | None = None,
     ) -> Iterable[Mapping[str, object]]: ...
+
+
+class _HfApiProto(Protocol):
+    def list_repo_files(
+        self,
+        repo_id: str,
+        *,
+        revision: str | None = None,
+        repo_type: str | None = None,
+    ) -> list[str]: ...
+
+
+class _HfDownloadFn(Protocol):
+    def __call__(
+        self,
+        *,
+        repo_id: str,
+        filename: str,
+        repo_type: str,
+        revision: str,
+        local_dir: str,
+    ) -> str: ...
+
+
+class _ArrowColumn(Protocol):
+    def to_pylist(self) -> list[object]: ...
+
+
+class _ArrowBatch(Protocol):
+    def column(self, name: str) -> _ArrowColumn: ...
+
+
+class _ParquetSchema(Protocol):
+    @property
+    def names(self) -> list[str]: ...
+
+
+class _ParquetFileProto(Protocol):
+    def __init__(self, source: str) -> None: ...
+
+    @property
+    def schema_arrow(self) -> _ParquetSchema: ...
+
+    def iter_batches(
+        self,
+        *,
+        batch_size: int = 65536,
+        columns: Sequence[str] | None = None,
+    ) -> Iterable[_ArrowBatch]: ...
 
 
 def _load_hf_dataset(
@@ -99,8 +158,89 @@ def _load_hf_dataset(
     return load_fn(repo, config, split=split, streaming=streaming)
 
 
-def _iter_hf_source(spec: SotaSourceSpec) -> Iterator[tuple[str, str | None, str | None]]:
-    """Stream `(text, url, license)` tuples from HuggingFace without downloading full repos."""
+def _discover_parquet_files(spec: SotaSourceSpec) -> list[str]:
+    """List sorted Parquet files matching `(spec.hf_config, spec.hf_split)` on HuggingFace Hub."""
+    hub_mod = importlib.import_module("huggingface_hub")
+    api_cls = cast("type[_HfApiProto]", hub_mod.HfApi)
+    files = api_cls().list_repo_files(
+        spec.hf_repo, revision=spec.hf_revision, repo_type="dataset"
+    )
+    pq_files = sorted(f for f in files if f.endswith(".parquet"))
+    if not pq_files:
+        return []
+    if spec.hf_config:
+        cfg_prefix = f"{spec.hf_config}/"
+        by_cfg = [f for f in pq_files if f.startswith(cfg_prefix) or f"/{cfg_prefix}" in f]
+        if by_cfg:
+            pq_files = by_cfg
+    by_split = [f for f in pq_files if spec.hf_split in Path(f).name]
+    return by_split or pq_files
+
+
+def _iter_one_parquet_file(
+    spec: SotaSourceSpec,
+    local_path: Path,
+    pq_cls: type[_ParquetFileProto],
+) -> Iterator[tuple[str, str | None, str | None]]:
+    pf = pq_cls(str(local_path))
+    avail = set(pf.schema_arrow.names)
+    url_col = spec.url_field if spec.url_field and spec.url_field in avail else None
+    lic_col = spec.license_field if spec.license_field and spec.license_field in avail else None
+    cols = [spec.text_field, *([url_col] if url_col else []), *([lic_col] if lic_col else [])]
+    for batch in pf.iter_batches(batch_size=_ENCODE_BATCH_SIZE, columns=cols):
+        texts = batch.column(spec.text_field).to_pylist()
+        urls = batch.column(url_col).to_pylist() if url_col else None
+        lics = batch.column(lic_col).to_pylist() if lic_col else None
+        for idx, raw_t in enumerate(texts):
+            if not isinstance(raw_t, str) or not raw_t:
+                continue
+            url_val = urls[idx] if urls is not None else None
+            lic_val = lics[idx] if lics is not None else None
+            yield raw_t, (str(url_val) if url_val else None), (str(lic_val) if lic_val else None)
+
+
+def _iter_parquet_sharded(
+    spec: SotaSourceSpec,
+    parquet_files: Sequence[str],
+    shard_idx: int,
+    num_shards: int,
+) -> Iterator[tuple[str, str | None, str | None]]:
+    """Download 1 Parquet shard at a time via `hf_xet` and stream columnar C++ batches."""
+    hub_mod = importlib.import_module("huggingface_hub")
+    pq_mod = importlib.import_module("pyarrow.parquet")
+    dl_fn = cast("_HfDownloadFn", hub_mod.hf_hub_download)
+    pq_cls = cast("type[_ParquetFileProto]", pq_mod.ParquetFile)
+
+    my_files = parquet_files[shard_idx::num_shards]
+    with tempfile.TemporaryDirectory(prefix="aro_pq_") as tmp_dir:
+        for rel_file in my_files:
+            local_path = Path(
+                dl_fn(
+                    repo_id=spec.hf_repo,
+                    filename=rel_file,
+                    repo_type="dataset",
+                    revision=spec.hf_revision,
+                    local_dir=tmp_dir,
+                )
+            )
+            try:
+                yield from _iter_one_parquet_file(spec, local_path, pq_cls)
+            finally:
+                if local_path.exists():
+                    local_path.unlink()
+
+
+def _iter_hf_source(
+    spec: SotaSourceSpec,
+    *,
+    shard_idx: int = 0,
+    num_shards: int = 1,
+) -> Iterator[tuple[str, str | None, str | None]]:
+    """Stream `(text, url, license)` via columnar Parquet when available, else `datasets`."""
+    pq_files = _discover_parquet_files(spec)
+    if pq_files:
+        yield from _iter_parquet_sharded(spec, pq_files, shard_idx, num_shards)
+        return
     ds = _load_hf_dataset(
         spec.hf_repo,
         spec.hf_config,
@@ -108,7 +248,9 @@ def _iter_hf_source(spec: SotaSourceSpec) -> Iterator[tuple[str, str | None, str
         streaming=True,
         revision=spec.hf_revision,
     )
-    for rec in ds:
+    for row_idx, rec in enumerate(ds):
+        if num_shards > 1 and (row_idx % num_shards) != shard_idx:
+            continue
         text = str(rec.get(spec.text_field) or "")
         if not text:
             continue
@@ -146,11 +288,11 @@ def _load_firewall_from_json(path: Path) -> BenchmarkFirewall:
     retries=0,
     min_containers=0,
     scaledown_window=2,
-    volumes={mt.REMOTE_DATA_MOUNT: _data_vol},
+    volumes={_REMOTE_DATA_MOUNT: _data_vol},
 )
 def stage1_build_firewall(run_dir_rel: str, ngram_words: int) -> dict[str, object]:
     """Download public benchmark test/val snapshots and persist `firewall_index.json`."""
-    out_dir = Path(mt.REMOTE_DATA_MOUNT) / run_dir_rel
+    out_dir = Path(_REMOTE_DATA_MOUNT) / run_dir_rel
     out_dir.mkdir(parents=True, exist_ok=True)
     fw_path = out_dir / "firewall_index.json"
     if fw_path.is_file():
@@ -178,7 +320,7 @@ def stage1_build_firewall(run_dir_rel: str, ngram_words: int) -> dict[str, objec
     _collect("sciq_test", "allenai/sciq", None, "test", ("question", "support", "correct_answer"))
     _collect("winogrande_val", "allenai/winogrande", "winogrande_xl", "validation", ("sentence",))
     _collect("wikitext103_test", "Salesforce/wikitext", "wikitext-103-raw-v1", "test", ("text",))
-    # Reserve PG-19 validation + test openings/segments against train leakage.
+    # Reserve PG-19 validation + test openings against train leakage.
     for pg_split in ("validation", "test"):
         ds = _load_hf_dataset("emozilla/pg19", split=pg_split, streaming=True)
         pg_buf: list[str] = []
@@ -204,12 +346,12 @@ def stage1_build_firewall(run_dir_rel: str, ngram_words: int) -> dict[str, objec
     retries=0,
     min_containers=0,
     scaledown_window=2,
-    volumes={mt.REMOTE_DATA_MOUNT: _data_vol},
+    volumes={_REMOTE_DATA_MOUNT: _data_vol},
 )
 def stage2_fit_tokenizer(run_dir_rel: str, recipe_payload: dict[str, object]) -> dict[str, object]:
     """Fit and certify the fresh lossless V=49,152 Byte-BPE on a stratified training-only sample."""
     _data_vol.reload()
-    out_dir = Path(mt.REMOTE_DATA_MOUNT) / run_dir_rel
+    out_dir = Path(_REMOTE_DATA_MOUNT) / run_dir_rel
     rep_path = out_dir / "tokenizer_report.json"
     if rep_path.is_file():
         return cast("dict[str, object]", json.loads(rep_path.read_text(encoding="utf-8")))
@@ -253,18 +395,20 @@ def stage2_fit_tokenizer(run_dir_rel: str, recipe_payload: dict[str, object]) ->
     retries=0,
     min_containers=0,
     scaledown_window=2,
-    max_containers=10,
-    volumes={mt.REMOTE_DATA_MOUNT: _data_vol},
+    max_containers=48,
+    volumes={_REMOTE_DATA_MOUNT: _data_vol},
 )
 def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: PLR0914, PLR0915
-    """Stream, filter, decontaminate, and Rust-batch-tokenize one source into exclusive staging."""
+    """Stream, filter, decontaminate, and Rust-batch-tokenize one source shard into staging."""
     _data_vol.reload()
     t0 = time.perf_counter()
-    out_dir = Path(mt.REMOTE_DATA_MOUNT) / str(job["run_dir_rel"])
+    out_dir = Path(_REMOTE_DATA_MOUNT) / str(job["run_dir_rel"])
     phase = str(job["phase"])
     src = SotaSourceSpec.from_dict(cast("Mapping[str, object]", job["source"]))
+    shard_idx = int(cast("int", job["shard_idx"]))
+    num_shards = int(cast("int", job["num_shards"]))
     target_tokens = int(cast("int", job["target_tokens"]))
-    stage_dir = out_dir / "staging" / phase / src.name
+    stage_dir = out_dir / "staging" / phase / src.name / f"shard_{shard_idx:03d}"
     done_marker = stage_dir / "done.json"
     if done_marker.is_file():
         return cast("dict[str, object]", json.loads(done_marker.read_text(encoding="utf-8")))
@@ -297,23 +441,31 @@ def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: 
             if not batch_texts:
                 return
             encs = tok.encode_batch(batch_texts, add_special_tokens=False)
+            tok_chunks: list[NDArray[np.uint16]] = []
+            lens_chunk: list[int] = []
+            digests_chunk: list[bytes] = []
             for enc, digest in zip(encs, batch_digests, strict=True):
                 ids = enc.ids
                 if len(ids) < src.min_tokens:
                     continue
                 if src.max_tokens_per_doc is not None and len(ids) > src.max_tokens_per_doc:
                     ids = ids[: src.max_tokens_per_doc]
-                _ = f_tok.write(np.asarray(ids, dtype="<u2").tobytes())
-                _ = f_len.write(np.asarray([len(ids)], dtype="<u4").tobytes())
-                _ = f_hash.write(digest)
+                tok_chunks.append(np.asarray(ids, dtype="<u2"))
+                lens_chunk.append(len(ids))
+                digests_chunk.append(digest)
                 total_toks += len(ids) + 1
                 kept_docs += 1
                 if total_toks >= target_tokens:
                     break
+            if tok_chunks:
+                cat = np.concatenate(tok_chunks)
+                _ = f_tok.write(memoryview(cat).cast("B"))
+                _ = f_len.write(memoryview(np.asarray(lens_chunk, dtype="<u4")).cast("B"))
+                _ = f_hash.write(b"".join(digests_chunk))
             batch_texts.clear()
             batch_digests.clear()
 
-        for text, url, lic in _iter_hf_source(src):
+        for text, url, lic in _iter_hf_source(src, shard_idx=shard_idx, num_shards=num_shards):
             if is_code and not accept_code_document(text, lic):
                 continue
             if fw.match_task(text) is not None:
@@ -333,6 +485,8 @@ def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: 
     meta: dict[str, object] = {
         "phase": phase,
         "source": src.name,
+        "shard_idx": shard_idx,
+        "num_shards": num_shards,
         "tokens": total_toks,
         "docs": kept_docs,
         "dedup_seen": dedup.seen_docs,
@@ -346,20 +500,26 @@ def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: 
     return meta
 
 
-def _iter_staged_docs(
-    stage_dir: Path, global_seen: set[bytes]
-) -> Iterator[tuple[list[int], bytes]]:
-    lengths = cast("list[int]", np.fromfile(stage_dir / "lengths.u32", dtype="<u4").tolist())
-    digests_raw = (stage_dir / "digests.bin").read_bytes()
-    tokens_mm = np.memmap(stage_dir / "tokens.u16", dtype="<u2", mode="r")
-    offset = 0
-    for idx, doc_len in enumerate(lengths):
-        digest = digests_raw[idx * 16 : (idx + 1) * 16]
-        end = offset + doc_len
-        if digest not in global_seen:
-            global_seen.add(digest)
-            yield cast("list[int]", tokens_mm[offset:end].tolist()), digest
-        offset = end
+def _iter_staged_source(
+    source_root: Path, global_seen: set[bytes]
+) -> Iterator[tuple[NDArray[np.uint16], bytes]]:
+    """Stream zero-copy `uint16` memmap views across all ordered shards of one source."""
+    shard_dirs = sorted(p for p in source_root.iterdir() if p.is_dir() and (p / "done.json").is_file())
+    for stage_dir in shard_dirs:
+        len_file = stage_dir / "lengths.u32"
+        if len_file.stat().st_size == 0:
+            continue
+        lengths = cast("list[int]", np.fromfile(len_file, dtype="<u4").tolist())
+        digests_raw = (stage_dir / "digests.bin").read_bytes()
+        tokens_mm = np.memmap(stage_dir / "tokens.u16", dtype="<u2", mode="r")
+        offset = 0
+        for idx, doc_len in enumerate(lengths):
+            digest = digests_raw[idx * 16 : (idx + 1) * 16]
+            end = offset + doc_len
+            if digest not in global_seen:
+                global_seen.add(digest)
+                yield tokens_mm[offset:end], digest
+            offset = end
 
 
 @app.function(
@@ -370,7 +530,7 @@ def _iter_staged_docs(
     retries=0,
     min_containers=0,
     scaledown_window=2,
-    volumes={mt.REMOTE_DATA_MOUNT: _data_vol},
+    volumes={_REMOTE_DATA_MOUNT: _data_vol},
 )
 def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
     run_dir_rel: str,
@@ -380,7 +540,8 @@ def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
 ) -> dict[str, object]:
     """Mix all staged sources deterministically into `main/`, `extension/`, `eval/`, and manifest."""
     _data_vol.reload()
-    out_dir = Path(mt.REMOTE_DATA_MOUNT) / run_dir_rel
+    t0 = time.perf_counter()
+    out_dir = Path(_REMOTE_DATA_MOUNT) / run_dir_rel
     recipe = SotaCorpusRecipe.from_dict(recipe_payload)
     tok_rep = SotaTokenizerReport.from_dict(tok_payload)
     byte_lengths = np.frombuffer(Path(tok_rep.byte_table_path).read_bytes(), dtype=np.uint16)
@@ -410,38 +571,36 @@ def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
         eod_token_id=eod_id,
     )
     main_streams = {
-        s.name: _iter_staged_docs(out_dir / "staging" / "main" / s.name, global_seen)
+        s.name: _iter_staged_source(out_dir / "staging" / "main" / s.name, global_seen)
         for s in recipe.main_sources
     }
     main_by_src: dict[str, int] = {s.name: 0 for s in recipe.main_sources}
-    for src_name, ids, digest in mix_token_streams(
-        recipe.main_sources,
-        main_streams,
-    ):
+    for src_name, ids, digest in mix_token_streams(recipe.main_sources, main_streams):
         split = route_cluster_split(digest, recipe.eval_holdout_mod)
         if split == "dev" and not dev_w.is_full:
-            _ = dev_w.write_doc(ids)
+            _ = dev_w.write_doc_array(ids)
             continue
         if split == "final" and not final_w.is_full:
-            _ = final_w.write_doc(ids)
+            _ = final_w.write_doc_array(ids)
             continue
         if (
             split != "train"
             and len(long_records) < recipe.long_eval_docs
             and len(ids) >= recipe.long_eval_min_tokens
         ):
-            trimmed = tuple(ids[: recipe.long_eval_min_tokens])
+            trimmed_arr = ids[: recipe.long_eval_min_tokens]
+            trimmed_tup = tuple(cast("list[int]", trimmed_arr.tolist()))
             long_records.append(
                 LongDocumentRecord(
                     doc_id=len(long_records),
-                    num_tokens=len(trimmed),
-                    num_utf8_bytes=exact_token_bytes(trimmed, byte_lengths),
-                    token_ids=trimmed,
+                    num_tokens=len(trimmed_tup),
+                    num_utf8_bytes=exact_token_bytes(trimmed_arr, byte_lengths),
+                    token_ids=trimmed_tup,
                 )
             )
             continue
         if not main_w.is_full:
-            main_by_src[src_name] += main_w.write_doc(ids)
+            main_by_src[src_name] += main_w.write_doc_array(ids)
         if main_w.is_full and dev_w.is_full and final_w.is_full:
             break
 
@@ -461,32 +620,30 @@ def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
         eod_token_id=eod_id,
     )
     ext_streams = {
-        s.name: _iter_staged_docs(out_dir / "staging" / "extension" / s.name, global_seen)
+        s.name: _iter_staged_source(out_dir / "staging" / "extension" / s.name, global_seen)
         for s in recipe.extension_sources
     }
     ext_by_src: dict[str, int] = {s.name: 0 for s in recipe.extension_sources}
-    for src_name, ids, digest in mix_token_streams(
-        recipe.extension_sources,
-        ext_streams,
-    ):
+    for src_name, ids, digest in mix_token_streams(recipe.extension_sources, ext_streams):
         split = route_cluster_split(digest, recipe.eval_holdout_mod)
         if (
             split != "train"
             and len(long_records) < recipe.long_eval_docs
             and len(ids) >= recipe.long_eval_min_tokens
         ):
-            trimmed = tuple(ids[: recipe.long_eval_min_tokens])
+            trimmed_arr = ids[: recipe.long_eval_min_tokens]
+            trimmed_tup = tuple(cast("list[int]", trimmed_arr.tolist()))
             long_records.append(
                 LongDocumentRecord(
                     doc_id=len(long_records),
-                    num_tokens=len(trimmed),
-                    num_utf8_bytes=exact_token_bytes(trimmed, byte_lengths),
-                    token_ids=trimmed,
+                    num_tokens=len(trimmed_tup),
+                    num_utf8_bytes=exact_token_bytes(trimmed_arr, byte_lengths),
+                    token_ids=trimmed_tup,
                 )
             )
             continue
         if not ext_w.is_full:
-            ext_by_src[src_name] += ext_w.write_doc(ids)
+            ext_by_src[src_name] += ext_w.write_doc_array(ids)
         if ext_w.is_full and len(long_records) >= recipe.long_eval_docs:
             break
 
@@ -498,8 +655,14 @@ def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
         eval_dir / "long_docs.json", [asdict(rec) for rec in long_records], indent=0
     )
 
-    fw_checked = sum(int(cast("int", cast("dict[str, object]", r["firewall"])["checked_docs"])) for r in stage3_reports)
-    fw_rejected = sum(int(cast("int", cast("dict[str, object]", r["firewall"])["rejected_docs"])) for r in stage3_reports)
+    fw_checked = sum(
+        int(cast("int", cast("dict[str, object]", r["firewall"])["checked_docs"]))
+        for r in stage3_reports
+    )
+    fw_rejected = sum(
+        int(cast("int", cast("dict[str, object]", r["firewall"])["rejected_docs"]))
+        for r in stage3_reports
+    )
     rej_by_task: dict[str, int] = {}
     for rep_s3 in stage3_reports:
         fw_d = cast("dict[str, object]", rep_s3["firewall"])
@@ -532,12 +695,46 @@ def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
         "extension_tokens_by_source": ext_by_src,
         "firewall": merged_fw,
         "stage3_reports": stage3_reports,
+        "stage4_elapsed_s": round(time.perf_counter() - t0, 2),
         "summary_schema": SotaBuildSummary.__name__,
     }
     _ = atomic_write_json(out_dir / "manifest.json", manifest_payload)
     _ = atomic_write_json(out_dir / "COMPLETE.json", {"complete": True, "recipe_sha256": recipe_sha})
     _data_vol.commit()
     return manifest_payload
+
+
+def _build_stage3_jobs(recipe: SotaCorpusRecipe, run_dir_rel: str) -> list[dict[str, object]]:
+    # Oversample each source by 12% during staging to cover eval holdouts + cross-source dedup.
+    main_budget = int((recipe.main_tokens + recipe.dev_tokens + recipe.final_tokens) * 1.12)
+    ext_budget = int((recipe.extension_tokens + recipe.long_eval_docs * recipe.long_eval_min_tokens) * 1.18)
+    jobs: list[dict[str, object]] = []
+    for phase, srcs, budget in (
+        ("main", recipe.main_sources, main_budget),
+        ("extension", recipe.extension_sources, ext_budget),
+    ):
+        for src in srcs:
+            src_target = max(100_000, int(budget * src.share))
+            n_shards = max(
+                1,
+                min(
+                    _MAX_SHARDS_PER_SOURCE,
+                    (src_target + _TOKENS_PER_INGEST_SHARD - 1) // _TOKENS_PER_INGEST_SHARD,
+                ),
+            )
+            per_shard_target = (src_target + n_shards - 1) // n_shards
+            for shard_idx in range(n_shards):
+                jobs.append(
+                    {
+                        "run_dir_rel": run_dir_rel,
+                        "phase": phase,
+                        "source": asdict(src),
+                        "shard_idx": shard_idx,
+                        "num_shards": n_shards,
+                        "target_tokens": per_shard_target,
+                    }
+                )
+    return jobs
 
 
 @app.local_entrypoint()
@@ -555,6 +752,7 @@ def main(
     recipe = build_sota_recipe(typed_preset)
     run_dir_rel = f"scaling_v4/{run_name or f'{preset}_{recipe.recipe_sha256()}'}"
     recipe_payload = asdict(recipe)
+    t_all = time.perf_counter()
     _ = sys.stdout.write(
         f"[modal_build_corpus] preset={preset} dir={run_dir_rel} "
         + f"main={recipe.main_tokens:,} ext={recipe.extension_tokens:,}\n"
@@ -565,33 +763,20 @@ def main(
     _ = sys.stdout.write(
         f"[stage2] tokenizer V={tok_rep['vocab_size']} sha={str(tok_rep['tokenizer_sha256'])[:12]}\n"
     )
-    # Oversample each source by 10% during staging to cover eval holdouts + cross-source dedup.
-    main_budget = int((recipe.main_tokens + recipe.dev_tokens + recipe.final_tokens) * 1.10)
-    ext_budget = int((recipe.extension_tokens + recipe.long_eval_docs * recipe.long_eval_min_tokens) * 1.15)
-    jobs: list[dict[str, object]] = []
-    for phase, srcs, budget in (
-        ("main", recipe.main_sources, main_budget),
-        ("extension", recipe.extension_sources, ext_budget),
-    ):
-        for src in srcs:
-            jobs.append(
-                {
-                    "run_dir_rel": run_dir_rel,
-                    "phase": phase,
-                    "source": asdict(src),
-                    "target_tokens": max(100_000, int(budget * src.share)),
-                }
-            )
+    jobs = _build_stage3_jobs(recipe, run_dir_rel)
+    _ = sys.stdout.write(f"[stage3] spawning {len(jobs)} parallel ingest workers...\n")
     handles = [stage3_ingest_source.spawn(j) for j in jobs]
     s3_reports = [h.get() for h in handles]
     for rep_s3 in s3_reports:
         _ = sys.stdout.write(
-            f"[stage3] {rep_s3['phase']}/{rep_s3['source']}: "
+            f"[stage3] {rep_s3['phase']}/{rep_s3['source']}[{rep_s3['shard_idx']}/{rep_s3['num_shards']}]: "
             + f"{rep_s3['tokens']:,} tok in {rep_s3['elapsed_s']}s\n"
         )
     summary = stage4_mix_and_shard.remote(run_dir_rel, recipe_payload, tok_rep, s3_reports)
     _ = sys.stdout.write(
-        f"[stage4] COMPLETE main={summary['main_tokens']:,} ({summary['main_shards']} shards) "
+        f"[stage4] COMPLETE in {summary['stage4_elapsed_s']}s "
+        + f"(total {time.perf_counter() - t_all:.1f}s) "
+        + f"main={summary['main_tokens']:,} ({summary['main_shards']} shards) "
         + f"ext={summary['extension_tokens']:,} ({summary['extension_shards']} shards) "
         + f"long_eval={summary['long_eval_docs']}\n"
     )

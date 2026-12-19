@@ -292,8 +292,12 @@ def test_from_dict_roundtrips_and_validation_edges(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="empty"):
         _ = train_sota_byte_bpe([], tmp_path / "empty_tok", vocab_size=320, max_utf8_bytes=1024)
 
-    # Cover writer full/empty no-ops and shard rollover at remaining_shard <= 1.
+
+def test_buffered_writers_edge_and_large_doc_flush(tmp_path: Path) -> None:
     from aro.data.sota_corpus import ExactFlatWriter, ShardedSplitWriter  # noqa: PLC0415
+
+    blens = np.full(64, 2, dtype=np.uint16)
+    blens[0] = 0
 
     flat_w = ExactFlatWriter(tmp_path / "flat.bin", target_tokens=3, byte_lengths=blens, eod_id=0)
     assert flat_w.write_doc([]) == 0
@@ -322,3 +326,31 @@ def test_from_dict_roundtrips_and_validation_edges(tmp_path: Path) -> None:
     assert sh_w.total_tokens == 10
     assert sh_w.write_doc([10]) == 0
     _ = sh_w.finalize()
+
+    # Cover large-doc direct flush path (>buf_cap) and buffer rollover on both writers.
+    big_doc = np.full(24, 10, dtype="<u2")
+    flat_big = ExactFlatWriter(
+        tmp_path / "flat_big.bin", target_tokens=60, byte_lengths=blens, eod_id=0, buf_cap=16
+    )
+    assert flat_big.write_doc_array(np.full(10, 10, dtype="<u2")) == 11
+    assert flat_big.write_doc_array(big_doc) == 25
+    _ = flat_big.finalize()
+
+    sh_big = ShardedSplitWriter(
+        tmp_path,
+        "sh_big",
+        target_tokens=60,
+        shard_tokens=60,
+        byte_lengths=blens,
+        tokenizer_sha256="t",
+        byte_table_sha256="b",
+        streams=1,
+        seq_len=2,
+        source_revision="r",
+        provenance="p",
+        deduplication="d",
+        buf_cap=16,
+    )
+    assert sh_big.write_doc_array(np.full(10, 10, dtype="<u2")) == 11
+    assert sh_big.write_doc_array(big_doc) == 25
+    _ = sh_big.finalize()

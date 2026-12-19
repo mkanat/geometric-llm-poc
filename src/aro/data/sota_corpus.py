@@ -20,11 +20,12 @@ Pure local/CPU module (zero Modal dependency) providing:
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Literal, cast, final
+from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, TypeVar, cast, final
 from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
@@ -46,6 +47,17 @@ from aro.data.scaling_corpus import (
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
     from numpy.typing import NDArray
+
+type TokenBuffer = Sequence[int] | NDArray[np.uint16]
+_TIds = TypeVar("_TIds", list[int], "NDArray[np.uint16]")
+
+
+class _RustAhoCorasick(Protocol):
+    def __init__(self, patterns: Sequence[str]) -> None: ...
+
+    def find_matches_as_indexes(
+        self, haystack: str, *, overlapping: bool = False
+    ) -> list[tuple[int, int, int]]: ...
 
 type DomainKind = Literal["web", "synthetic", "math", "code", "books"]
 
@@ -386,8 +398,16 @@ def normalize_for_firewall(text: str) -> str:
     return " ".join(_WORD_RE.findall(text.lower()))
 
 
-def _hash64(payload: str) -> int:
-    return int.from_bytes(hashlib.blake2b(payload.encode("utf-8"), digest_size=8).digest(), "little")
+def _try_build_rust_ac(patterns: Sequence[str]) -> _RustAhoCorasick | None:  # pragma: no cover
+    """Build a compiled Rust Aho-Corasick automaton if `ahocorasick_rs` is installed."""
+    if not patterns:
+        return None
+    try:
+        mod = importlib.import_module("ahocorasick_rs")
+    except ImportError:
+        return None
+    cls = cast("type[_RustAhoCorasick]", mod.AhoCorasick)
+    return cls(list(patterns))
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,15 +424,34 @@ class FirewallReport:
 
 @final
 class BenchmarkFirewall:
-    """Conservative benchmark decontamination index with exact normalized-substring confirmation."""
+    """Fast 1-pass benchmark decontamination firewall (Rust Aho-Corasick + O(1) anchor fallback)."""
 
     def __init__(self, *, ngram_words: int = 13) -> None:
         self.ngram_words = ngram_words
-        self._ngram_to_tasks: dict[int, list[tuple[str, str]]] = {}
+        self._ngram_to_task: dict[str, str] = {}
         self._short_exact: dict[str, str] = {}
+        # 3-word prefix anchors make the pure-Python fallback O(1) per word without linear scans.
+        self._ngram_anchor3: set[str] = set()
+        self._short_by_anchor3: dict[str, list[tuple[str, str]]] = {}
+        self._ac_dirty = True
+        self._ac: _RustAhoCorasick | None = None
+        self._ac_tasks: tuple[str, ...] = ()
         self.checked_docs = 0
         self.rejected_docs = 0
         self.rejections_by_task: dict[str, int] = {}
+
+    def _compile_ac(self) -> None:
+        self._ac_dirty = False
+        patterns: list[str] = []
+        tasks: list[str] = []
+        for gram, task_name in self._ngram_to_task.items():
+            patterns.append(f" {gram} ")
+            tasks.append(task_name)
+        for short_norm, task_name in self._short_exact.items():
+            patterns.append(f" {short_norm} ")
+            tasks.append(task_name)
+        self._ac = _try_build_rust_ac(patterns)
+        self._ac_tasks = tuple(tasks)
 
     def add_benchmark_texts(self, task_name: str, texts: Iterable[str]) -> int:
         """Index benchmark prompts/choices/passages under `task_name`; return indexed strings."""
@@ -426,15 +465,26 @@ class BenchmarkFirewall:
             count += 1
             if len(words) < n:
                 if len(words) >= 6:
-                    _ = self._short_exact.setdefault(norm, task_name)
+                    if norm not in self._short_exact:
+                        self._short_exact[norm] = task_name
+                        a3 = f"{words[0]} {words[1]} {words[2]}"
+                        self._short_by_anchor3.setdefault(a3, []).append((f" {norm} ", task_name))
+                        self._ac_dirty = True
                 continue
-            for idx in range(0, len(words) - n + 1):
+            # Use stride 1 for short benchmark items (<=64 words) and stride n for long passages.
+            stride = 1 if len(words) <= 64 else n
+            for idx in range(0, len(words) - n + 1, stride):
                 gram = " ".join(words[idx : idx + n])
-                fp = _hash64(gram)
-                bucket = self._ngram_to_tasks.setdefault(fp, [])
-                if (task_name, gram) not in bucket:
-                    bucket.append((task_name, gram))
+                if gram not in self._ngram_to_task:
+                    self._ngram_to_task[gram] = task_name
+                    self._ngram_anchor3.add(f"{words[idx]} {words[idx + 1]} {words[idx + 2]}")
+                    self._ac_dirty = True
         return count
+
+    def _record_hit(self, task_name: str) -> str:
+        self.rejected_docs += 1
+        self.rejections_by_task[task_name] = self.rejections_by_task.get(task_name, 0) + 1
+        return task_name
 
     def match_task(self, text: str) -> str | None:
         """Return contaminating task name if `text` matches an indexed benchmark span, else None."""
@@ -442,36 +492,38 @@ class BenchmarkFirewall:
         norm = normalize_for_firewall(text)
         if not norm:
             return None
+        if self._ac_dirty:
+            self._compile_ac()
+        if self._ac is not None:  # pragma: no cover - Rust fast path active on Modal CPUs
+            hits = self._ac.find_matches_as_indexes(f" {norm} ")
+            if hits:
+                return self._record_hit(self._ac_tasks[hits[0][0]])
+            return None
         words = norm.split()
         n = self.ngram_words
-        if len(words) >= n and self._ngram_to_tasks:
-            for idx in range(0, len(words) - n + 1):
-                gram = " ".join(words[idx : idx + n])
-                bucket = self._ngram_to_tasks.get(_hash64(gram))
-                if bucket is None:
-                    continue
-                for task_name, exact_gram in bucket:
-                    if gram == exact_gram:
-                        self.rejected_docs += 1
-                        self.rejections_by_task[task_name] = (
-                            self.rejections_by_task.get(task_name, 0) + 1
-                        )
-                        return task_name
-        if self._short_exact:
-            for short_norm, task_name in self._short_exact.items():
-                if short_norm in norm:
-                    self.rejected_docs += 1
-                    self.rejections_by_task[task_name] = (
-                        self.rejections_by_task.get(task_name, 0) + 1
-                    )
-                    return task_name
+        n_words = len(words)
+        if n_words >= n and self._ngram_anchor3:
+            for idx in range(0, n_words - n + 1):
+                if f"{words[idx]} {words[idx + 1]} {words[idx + 2]}" in self._ngram_anchor3:
+                    gram = " ".join(words[idx : idx + n])
+                    task_name = self._ngram_to_task.get(gram)
+                    if task_name is not None:
+                        return self._record_hit(task_name)
+        if n_words >= 6 and self._short_by_anchor3:
+            padded = f" {norm} "
+            for idx in range(0, n_words - 5):
+                bucket = self._short_by_anchor3.get(f"{words[idx]} {words[idx + 1]} {words[idx + 2]}")
+                if bucket is not None:
+                    for short_pat, task_name in bucket:
+                        if short_pat in padded:
+                            return self._record_hit(task_name)
         return None
 
     def report(self) -> FirewallReport:
         """Return immutable statistics of indexed spans and rejected documents."""
         return FirewallReport(
             ngram_words=self.ngram_words,
-            indexed_ngrams=len(self._ngram_to_tasks),
+            indexed_ngrams=len(self._ngram_to_task),
             indexed_short_strings=len(self._short_exact),
             checked_docs=self.checked_docs,
             rejected_docs=self.rejected_docs,
@@ -671,11 +723,11 @@ def train_sota_byte_bpe(
     return report
 
 
-def exact_token_bytes(token_ids: Sequence[int], byte_lengths: NDArray[np.uint16]) -> int:
+def exact_token_bytes(token_ids: TokenBuffer, byte_lengths: NDArray[np.uint16]) -> int:
     """Compute exact UTF-8 byte length of `token_ids` using the per-token byte-length table."""
-    if not token_ids:
+    if len(token_ids) == 0:
         return 0
-    arr = np.asarray(token_ids, dtype=np.int64)
+    arr = token_ids if isinstance(token_ids, np.ndarray) else np.asarray(token_ids, dtype=np.int64)
     total = np.sum(byte_lengths[arr], dtype=np.int64)
     return int(total)
 
@@ -742,6 +794,7 @@ class ShardedSplitWriter:
         provenance: str,
         deduplication: str,
         eod_token_id: int = SOTA_EOD_TOKEN_ID,
+        buf_cap: int | None = None,
     ) -> None:
         self.root_dir = root_dir
         self.subdir = subdir
@@ -766,12 +819,30 @@ class ShardedSplitWriter:
         self._fh: BinaryIO | None = None
         self._cur_path: Path | None = None
         self._prev_manifest_sha: str | None = None
+        self._buf_cap = (
+            buf_cap if buf_cap is not None else max(4096, min(shard_tokens, 8_388_608))
+        )
+        self._buf: NDArray[np.uint16] = np.empty(self._buf_cap, dtype="<u2")
+        self._buf_pos = 0
+        self._sha = hashlib.sha256()
         (self.root_dir / self.subdir).mkdir(parents=True, exist_ok=True)
 
     @property
     def is_full(self) -> bool:
         """Return True once `target_tokens` have been written across shards."""
         return self.total_tokens >= self.target_tokens
+
+    def _flush_buf(self) -> None:
+        if self._buf_pos == 0 or self._fh is None:
+            return
+        chunk = self._buf[: self._buf_pos]
+        raw = memoryview(chunk).cast("B")
+        _ = self._fh.write(raw)
+        self._sha.update(raw)
+        n_bytes = int(np.sum(self.byte_lengths[chunk], dtype=np.int64))
+        self._cur_bytes += n_bytes
+        self.total_utf8_bytes += n_bytes
+        self._buf_pos = 0
 
     def _open_next_shard(self) -> None:
         block_id = len(self.shards)
@@ -783,22 +854,25 @@ class ShardedSplitWriter:
         self._cur_tokens = 0
         self._cur_bytes = 0
         self._cur_docs = 0
+        self._buf_pos = 0
+        self._sha = hashlib.sha256()
         if block_id > 0:
             # StridedBlockReader requires appended shards (block_id > 0) to start with EOD=0.
-            eod_arr = np.asarray([self.eod_token_id], dtype="<u2")
-            _ = fh.write(eod_arr.tobytes())
-            self._cur_tokens += 1
+            self._buf[0] = self.eod_token_id
+            self._buf_pos = 1
+            self._cur_tokens = 1
             self.total_tokens += 1
 
     def _close_current_shard(self) -> None:
         if self._fh is None or self._cur_path is None:
             return
+        self._flush_buf()
         self._fh.close()
         rel = self._cur_path.relative_to(self.root_dir).as_posix()
         rec = SotaShardRecord(
             block_id=len(self.shards),
             filename=rel,
-            binary_sha256=sha256_file(self._cur_path),
+            binary_sha256=self._sha.hexdigest(),
             tokenizer_sha256=self.tokenizer_sha256,
             byte_table_sha256=self.byte_table_sha256,
             source_revision=self.source_revision,
@@ -816,9 +890,10 @@ class ShardedSplitWriter:
         self._fh = None
         self._cur_path = None
 
-    def write_doc(self, token_ids: Sequence[int]) -> int:
-        """Write one tokenized document followed by a single EOD separator; return tokens written."""
-        if self.is_full or not token_ids:
+    def write_doc_array(self, token_ids: NDArray[np.uint16]) -> int:
+        """Write one `uint16` document array + EOD separator via a 16 MiB streaming buffer."""
+        n_in = len(token_ids)
+        if self.is_full or n_in == 0:
             return 0
         if self._fh is None:
             self._open_next_shard()
@@ -830,24 +905,49 @@ class ShardedSplitWriter:
             remaining_total = self.target_tokens - self.total_tokens
             remaining_shard = self.shard_tokens - self._cur_tokens
         budget = min(remaining_total, remaining_shard)
-        with_eod = [*token_ids, self.eod_token_id]
-        if len(with_eod) > budget:
-            with_eod = with_eod[:budget]
-        arr = np.asarray(with_eod, dtype="<u2")
-        n_bytes = exact_token_bytes(with_eod, self.byte_lengths)
-        fh = self._fh
-        assert fh is not None  # noqa: S101
-        _ = fh.write(arr.tobytes())
-        n_tok = len(with_eod)
+        take_doc = min(n_in, budget)
+        add_eod = take_doc < budget
+        n_tok = take_doc + (1 if add_eod else 0)
+
+        if self._buf_pos + n_tok > self._buf_cap:
+            self._flush_buf()
+        if n_tok > self._buf_cap:
+            # Extremely rare document larger than 8M tokens: write directly.
+            fh = self._fh
+            assert fh is not None  # noqa: S101
+            doc_slice = np.ascontiguousarray(token_ids[:take_doc], dtype="<u2")
+            raw = memoryview(doc_slice).cast("B")
+            _ = fh.write(raw)
+            self._sha.update(raw)
+            n_bytes = int(np.sum(self.byte_lengths[doc_slice], dtype=np.int64))
+            self._cur_bytes += n_bytes
+            self.total_utf8_bytes += n_bytes
+            if add_eod:
+                self._buf[0] = self.eod_token_id
+                self._buf_pos = 1
+        else:
+            pos = self._buf_pos
+            self._buf[pos : pos + take_doc] = token_ids[:take_doc]
+            if add_eod:
+                self._buf[pos + take_doc] = self.eod_token_id
+            self._buf_pos = pos + n_tok
+
         self._cur_tokens += n_tok
-        self._cur_bytes += n_bytes
         self._cur_docs += 1
         self.total_tokens += n_tok
-        self.total_utf8_bytes += n_bytes
         self.total_docs += 1
         if self._cur_tokens >= self.shard_tokens:
             self._close_current_shard()
         return n_tok
+
+    def write_doc(self, token_ids: TokenBuffer) -> int:
+        """Write one tokenized document followed by a single EOD separator; return tokens written."""
+        arr = (
+            token_ids
+            if isinstance(token_ids, np.ndarray) and token_ids.dtype == np.dtype("<u2")
+            else np.asarray(token_ids, dtype="<u2")
+        )
+        return self.write_doc_array(arr)
 
     def finalize(self) -> tuple[SotaShardRecord, ...]:
         """Close any open shard and write `blocks.json` for `StridedBlockReader`."""
@@ -887,6 +987,7 @@ class ExactFlatWriter:
         target_tokens: int,
         byte_lengths: NDArray[np.uint16],
         eod_id: int,
+        buf_cap: int | None = None,
     ) -> None:
         self.path = path
         self.target_tokens = target_tokens
@@ -897,43 +998,82 @@ class ExactFlatWriter:
         self.num_docs = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = self.path.open("wb")
+        self._buf_cap = (
+            buf_cap if buf_cap is not None else max(4096, min(target_tokens, 2_097_152))
+        )
+        self._buf: NDArray[np.uint16] = np.empty(self._buf_cap, dtype="<u2")
+        self._buf_pos = 0
+        self._sha = hashlib.sha256()
 
     @property
     def is_full(self) -> bool:
         return self.num_tokens >= self.target_tokens
 
-    def write_doc(self, token_ids: Sequence[int]) -> int:
-        if self.is_full or not token_ids:
+    def _flush_buf(self) -> None:
+        if self._buf_pos == 0:
+            return
+        chunk = self._buf[: self._buf_pos]
+        raw = memoryview(chunk).cast("B")
+        _ = self._fh.write(raw)
+        self._sha.update(raw)
+        self.num_utf8_bytes += int(np.sum(self.byte_lengths[chunk], dtype=np.int64))
+        self._buf_pos = 0
+
+    def write_doc_array(self, token_ids: NDArray[np.uint16]) -> int:
+        n_in = len(token_ids)
+        if self.is_full or n_in == 0:
             return 0
-        with_eod = [*token_ids, self.eod_id]
         remaining = self.target_tokens - self.num_tokens
-        if len(with_eod) > remaining:
-            with_eod = with_eod[:remaining]
-        arr = np.asarray(with_eod, dtype="<u2")
-        _ = self._fh.write(arr.tobytes())
-        n_bytes = exact_token_bytes(with_eod, self.byte_lengths)
-        self.num_tokens += len(with_eod)
-        self.num_utf8_bytes += n_bytes
+        take_doc = min(n_in, remaining)
+        add_eod = take_doc < remaining
+        n_tok = take_doc + (1 if add_eod else 0)
+        if self._buf_pos + n_tok > self._buf_cap:
+            self._flush_buf()
+        if n_tok > self._buf_cap:
+            doc_slice = np.ascontiguousarray(token_ids[:take_doc], dtype="<u2")
+            raw = memoryview(doc_slice).cast("B")
+            _ = self._fh.write(raw)
+            self._sha.update(raw)
+            self.num_utf8_bytes += int(np.sum(self.byte_lengths[doc_slice], dtype=np.int64))
+            if add_eod:
+                self._buf[0] = self.eod_id
+                self._buf_pos = 1
+        else:
+            pos = self._buf_pos
+            self._buf[pos : pos + take_doc] = token_ids[:take_doc]
+            if add_eod:
+                self._buf[pos + take_doc] = self.eod_id
+            self._buf_pos = pos + n_tok
+        self.num_tokens += n_tok
         self.num_docs += 1
-        return len(with_eod)
+        return n_tok
+
+    def write_doc(self, token_ids: TokenBuffer) -> int:
+        arr = (
+            token_ids
+            if isinstance(token_ids, np.ndarray) and token_ids.dtype == np.dtype("<u2")
+            else np.asarray(token_ids, dtype="<u2")
+        )
+        return self.write_doc_array(arr)
 
     def finalize(self) -> PackedSplitStats:
+        self._flush_buf()
         self._fh.close()
         return PackedSplitStats(
             filename=self.path.name,
             num_tokens=self.num_tokens,
             num_utf8_bytes=self.num_utf8_bytes,
             num_docs=self.num_docs,
-            sha256=sha256_file(self.path),
+            sha256=self._sha.hexdigest(),
         )
 
 
 def mix_token_streams(
     source_specs: Sequence[SotaSourceSpec],
-    streams: Mapping[str, Iterator[tuple[list[int], bytes]]],
+    streams: Mapping[str, Iterator[tuple[_TIds, bytes]]],
     *,
     target_tokens: int | None = None,
-) -> Iterator[tuple[str, list[int], bytes]]:
+) -> Iterator[tuple[str, _TIds, bytes]]:
     """Deficit-weighted deterministic mixer targeting exact post-tokenization `share` per source."""
     emitted: dict[str, int] = {s.name: 0 for s in source_specs}
     exhausted: set[str] = set()
@@ -955,10 +1095,11 @@ def mix_token_streams(
             exhausted.add(best_src.name)
             continue
         ids, cluster_digest = nxt
-        if not ids:
+        n_tok = len(ids)
+        if n_tok == 0:
             continue
-        emitted[best_src.name] += len(ids) + 1
-        total_emitted += len(ids) + 1
+        emitted[best_src.name] += n_tok + 1
+        total_emitted += n_tok + 1
         yield best_src.name, ids, cluster_digest
 
 

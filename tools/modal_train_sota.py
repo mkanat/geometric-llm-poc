@@ -161,9 +161,22 @@ def build_sota_aro_cfg(size_m: int, *, vocab_size: int = 49_152, eod_token_id: i
         mt.REMOTE_RUNS_MOUNT: _runs_vol,
     },
 )
-def run_sota_segment(spec_payload: dict[str, object]) -> dict[str, object]:
+def run_sota_segment(
+    spec_payload: dict[str, object],
+    *,
+    auto_resume: bool = False,
+) -> dict[str, object]:
     """Run one resumable Hopper BF16/Muon scaling segment on Modal and commit `aro-runs`."""
     _runs_vol.reload()
+    if auto_resume:
+        run_name = str(spec_payload["run_name"])
+        cand = Path(mt.REMOTE_RUNS_MOUNT) / run_name / "resume_latest.pt"
+        if cand.is_file():
+            spec_payload = {
+                **spec_payload,
+                "resume_from": f"{run_name}/resume_latest.pt",
+                "reset_data_cursor": False,
+            }
     out = mt.run_modal_scaling_segment.local(
         spec_payload,
         data_root=mt.REMOTE_DATA_MOUNT,
@@ -254,11 +267,13 @@ def _run_phase_loop(  # noqa: PLR0913
     segment_steps: int,
     initial_resume: str | None,
     initial_reset_cursor: bool,
+    auto_resume: bool = True,
     peak_lr: float = 0.0,
 ) -> dict[str, object]:
     runner = run_sota_segment.with_options(gpu=gpu)
     resume_rel = initial_resume
     reset_cursor = initial_reset_cursor
+    use_auto = auto_resume
     last_res: dict[str, object] = {}
     while True:
         spec = _make_phase_spec(
@@ -273,7 +288,7 @@ def _run_phase_loop(  # noqa: PLR0913
             reset_data_cursor=reset_cursor,
             peak_lr=peak_lr,
         )
-        res = runner.remote(spec.to_payload())
+        res = runner.remote(spec.to_payload(), auto_resume=use_auto)
         last_res = res
         end_step = int(cast("int", res["end_step"]))
         target_steps = int(cast("int", res["target_steps"]))
@@ -288,6 +303,7 @@ def _run_phase_loop(  # noqa: PLR0913
             return last_res
         resume_rel = f"{phase_run_name}/resume_latest.pt"
         reset_cursor = False
+        use_auto = False
 
 
 def _run_lr_sweep(  # noqa: PLR0913
@@ -358,6 +374,7 @@ def main(  # noqa: PLR0913
     segment_steps: int = 0,
     resume_main_step: int = 0,
     skip_main: bool = False,
+    fresh: bool = False,
     dry_run: bool = False,
 ) -> None:
     """Launch or resume a full two-phase (`L=512` main -> `L=2,048` ext) SOTA ARO training run."""
@@ -423,6 +440,7 @@ def main(  # noqa: PLR0913
             segment_steps=seg_steps,
             initial_resume=init_main_resume,
             initial_reset_cursor=False,
+            auto_resume=not fresh and resume_main_step <= 0,
             peak_lr=peak_lr,
         )
 
@@ -436,6 +454,7 @@ def main(  # noqa: PLR0913
         segment_steps=seg_steps,
         initial_resume=f"{main_run}/resume_latest.pt",
         initial_reset_cursor=True,
+        auto_resume=not fresh,
         peak_lr=peak_lr,
     )
     out_path = Path("tmp") / f"{base_name}_final_result.json"

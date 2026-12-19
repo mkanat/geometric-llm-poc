@@ -517,11 +517,12 @@ def test_equivariant_point_channels_commute_with_similarities(
 
 def test_random_orthogonal_reflections_and_rotations() -> None:
     gen = torch.Generator().manual_seed(0)
-    for _ in range(5):
+    for _ in range(20):
         rot_no_ref = random_orthogonal(4, include_reflection=False, generator=gen)
         assert (
             float((rot_no_ref @ rot_no_ref.T - torch.eye(4)).abs().max().item()) < 1e-5
         )
+        assert float(torch.det(rot_no_ref).item()) == pytest.approx(1.0, abs=1e-5)
     dets = [
         float(
             torch.det(

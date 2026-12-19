@@ -619,10 +619,14 @@ def random_orthogonal(
     dtype: torch.dtype = torch.float32,
     generator: torch.Generator | None = None,
 ) -> Tensor:
-    """Sample a random orthogonal matrix R in O(dim) via sign-canonicalized Householder QR."""
+    """Sample a random orthogonal matrix R in O(dim) (or SO(dim) if include_reflection=False)."""
     mat = torch.randn((dim, dim), device=device, dtype=dtype, generator=generator)
     q = qr_orthonormal_rows(mat)
-    if include_reflection and torch.rand((), device=device, generator=generator).item() < 0.5:
+    if include_reflection:
+        should_flip = torch.rand((), device=device, generator=generator).item() < 0.5
+    else:
+        should_flip = float(torch.det(q.to(torch.float64)).item()) < 0.0
+    if should_flip:
         flip = torch.ones((dim, 1), device=device, dtype=dtype)
         flip[(0, 0)] = -1.0
         return q * flip

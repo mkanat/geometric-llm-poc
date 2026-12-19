@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
-from aro.recursive_mediator import RecursiveRunOptions, SwapIntervention
+from aro.recursive_mediator import MediatorState, RecursiveRunOptions, SwapIntervention
 
 if TYPE_CHECKING:
     from tokenizers import Tokenizer
@@ -291,30 +291,45 @@ def _binary_logp_margin(
     return float((lp[pos_neg[0]] - lp[pos_neg[1]]).item())
 
 
-def _select_matched_span_donor(
+def _target_spans(ex: RenderedExample, target: InterventionTarget) -> tuple[tuple[int, int], ...]:
+    if target == "intermediate":
+        return ex.intermediate_token_spans
+    if target == "irrelevant":
+        return ex.distractor_token_spans
+    return ex.supporting_token_spans
+
+
+def _select_unrelated_donor(
     groups: tuple[CounterfactualGroup, ...],
     g_idx: int,
-    target: InterventionTarget,
+    eff_target: InterventionTarget,
 ) -> RenderedExample:
     base = groups[g_idx].examples[0]
-    b_spans = base.intermediate_token_spans if target == "intermediate" else base.supporting_token_spans
+    b_spans = _target_spans(base, eff_target)
     len_fallback: RenderedExample | None = None
+    span_fallback: RenderedExample | None = None
     for off in range(1, len(groups)):
         for cand in groups[(g_idx + off) % len(groups)].examples:
-            if cand.total_tokens != base.total_tokens:
-                continue
-            c_spans = cand.intermediate_token_spans if target == "intermediate" else cand.supporting_token_spans
-            if c_spans == b_spans:
-                return cand
-            if len_fallback is None:
-                len_fallback = cand
-    return len_fallback if len_fallback is not None else groups[(g_idx + 1) % len(groups)].examples[0]
+            c_spans = _target_spans(cand, eff_target)
+            if cand.total_tokens == base.total_tokens:
+                if c_spans == b_spans:
+                    return cand
+                if len_fallback is None:
+                    len_fallback = cand
+            elif span_fallback is None and (eff_target == "query" or bool(c_spans)):
+                span_fallback = cand
+    if len_fallback is not None:
+        return len_fallback
+    if span_fallback is not None:
+        return span_fallback
+    return groups[(g_idx + 1) % len(groups)].examples[0]
 
 
 def _select_donor_example(
     groups: tuple[CounterfactualGroup, ...],
     g_idx: int,
     spec: InterventionSpec,
+    eff_target: InterventionTarget,
 ) -> tuple[RenderedExample, RenderedExample]:
     group = groups[g_idx]
     base = group.examples[0]
@@ -323,12 +338,54 @@ def _select_donor_example(
     if spec.control_kind == "same_answer_donor":
         same = next((e for e in group.examples[1:] if e.world.correct_answer == base.world.correct_answer), base)
         return base, same
-    if spec.control_kind == "unrelated_matched_span" and len(groups) > 1:
-        return base, _select_matched_span_donor(groups, g_idx, spec.position_target)
-    if spec.control_kind == "unrelated_matched_role" and len(groups) > 1:
-        return base, groups[(g_idx + 1) % len(groups)].examples[0]
+    if spec.control_kind in {"unrelated_matched_span", "unrelated_matched_role"} and len(groups) > 1:
+        return base, _select_unrelated_donor(groups, g_idx, eff_target)
     donor = group.examples[2] if len(group.examples) == 4 else group.examples[1]
     return base, donor
+
+
+def _align_donor_state_to_mask(
+    donor_state: MediatorState,
+    base_mask: torch.Tensor,
+    donor_mask: torch.Tensor,
+    fields: tuple[str, ...],
+) -> MediatorState | None:
+    if any(f not in {"referent", "partner", "relation", "description"} for f in fields):
+        return None
+    base_idx = base_mask[0].nonzero(as_tuple=False).squeeze(-1)
+    donor_idx = donor_mask[0].nonzero(as_tuple=False).squeeze(-1)
+    n_base = int(base_idx.numel())
+    n_donor = int(donor_idx.numel())
+    if n_base == 0 or n_donor == 0:
+        return None
+    mapped_donor_idx = donor_idx[
+        (torch.arange(n_base, device=donor_idx.device) * n_donor) // n_base
+    ]
+    seq_len = int(base_mask.shape[1])
+
+    def _scatter_points(src: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros(
+            (src.shape[0], seq_len, src.shape[2], src.shape[3]),
+            dtype=src.dtype,
+            device=src.device,
+        )
+        out[:, base_idx] = src[:, mapped_donor_idx]
+        return out
+
+    bsz = int(donor_state.active_addr.shape[0])
+    addr_dtype = donor_state.active_addr.dtype
+    addr_dev = donor_state.active_addr.device
+    empty_addr = torch.zeros((bsz, seq_len, seq_len), dtype=addr_dtype, device=addr_dev)
+    empty_valid = torch.zeros((bsz, seq_len), dtype=addr_dtype, device=addr_dev)
+    return MediatorState(
+        referent=_scatter_points(donor_state.referent),
+        partner=_scatter_points(donor_state.partner),
+        relation=_scatter_points(donor_state.relation),
+        description=_scatter_points(donor_state.description),
+        active_addr=empty_addr,
+        parent_addr=empty_addr,
+        parent_valid=empty_valid,
+    )
 
 
 def _eval_one_swap(
@@ -342,7 +399,8 @@ def _eval_one_swap(
     dev = model.token_emb.device
     base_ids = torch.tensor([tokenizer.encode(base.prompt).ids], dtype=torch.long, device=dev)
     donor_ids = torch.tensor([tokenizer.encode(donor.prompt).ids], dtype=torch.long, device=dev)
-    if base_ids.shape[1] != donor_ids.shape[1]:
+    allow_span_align = spec.control_kind in {"unrelated_matched_role", "unrelated_matched_span"}
+    if base_ids.shape[1] != donor_ids.shape[1] and not allow_span_align:
         return None
     mask = _position_mask_for_target(base, int(base_ids.shape[1]), eff_target, dev)
     if not bool(mask.any().item()):
@@ -350,11 +408,19 @@ def _eval_one_swap(
     donor_tr = run_contextual_branch_trace(model, donor_ids)
     if spec.round_index >= len(donor_tr.trace.round_states):
         return None
+    fields = FIELD_PRESETS[spec.fields_name]
+    donor_state = donor_tr.trace.round_states[spec.round_index]
+    if base_ids.shape[1] != donor_ids.shape[1]:
+        donor_mask = _position_mask_for_target(donor, int(donor_ids.shape[1]), eff_target, dev)
+        aligned = _align_donor_state_to_mask(donor_state, mask, donor_mask, fields)
+        if aligned is None:
+            return None
+        donor_state = aligned
     swap = SwapIntervention(
         round_index=spec.round_index,
-        donor_state=donor_tr.trace.round_states[spec.round_index],
+        donor_state=donor_state,
         position_mask=mask,
-        fields=FIELD_PRESETS[spec.fields_name],
+        fields=fields,
     )
     pn = (base.correct_token_id, base.foil_token_id)
     base_opt = RecursiveRunOptions(n_hops=spec.n_hops) if spec.n_hops is not None else None
@@ -379,7 +445,8 @@ def run_causal_donor_interventions(
     n_total = n_base_ok = n_flip_all = n_flip_ok = 0
     shift_sum = 0.0
     for g_idx in range(len(groups)):
-        res = _eval_one_swap(model, tokenizer, _select_donor_example(groups, g_idx, spec), spec, eff_target)
+        pair = _select_donor_example(groups, g_idx, spec, eff_target)
+        res = _eval_one_swap(model, tokenizer, pair, spec, eff_target)
         if res is None:
             continue
         m_base, m_swap = res
@@ -391,6 +458,13 @@ def run_causal_donor_interventions(
             n_flip_ok += int(flipped)
         shift_sum += m_base - m_swap
 
+    if n_total == 0:
+        msg = (
+            f"run_causal_donor_interventions skipped all {len(groups)} groups for "
+            + f"control={spec.control_kind!r}, target={eff_target!r}, round_index={spec.round_index}"
+        )
+        raise ValueError(msg)
+
     return InterventionResult(
         control_kind=spec.control_kind,
         round_index=spec.round_index,
@@ -398,7 +472,7 @@ def run_causal_donor_interventions(
         position_target=eff_target,
         n_total=n_total,
         n_base_correct=n_base_ok,
-        unconditional_flip_rate=float(n_flip_all) / float(max(1, n_total)),
+        unconditional_flip_rate=float(n_flip_all) / float(n_total),
         conditional_flip_rate_given_correct=float(n_flip_ok) / float(max(1, n_base_ok)),
-        mean_donor_margin_shift=shift_sum / float(max(1, n_total)),
+        mean_donor_margin_shift=shift_sum / float(n_total),
     )

@@ -340,36 +340,67 @@ def test_matched_span_donor_falls_back_when_no_exact_span_match(
     assert run_causal_donor_interventions(model, tok, (g0, diff_len), spec).n_total == 2
 
 
-def test_causal_donor_skips_unswappable_groups(
+def test_unrelated_controls_score_real_variable_length_suites(
+    donor_setup: tuple[Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]],
+) -> None:
+    tok, model, groups = donor_setup
+    # The real `donor_setup` groups have distinct token lengths (81 vs 70); unrelated controls
+    # must align donor target spans and score every group instead of skipping all of them.
+    assert len({len(tok.encode(g.examples[0].prompt).ids) for g in groups}) == len(groups)
+    cases: tuple[tuple[ControlKind, InterventionTarget], ...] = (
+        ("unrelated_matched_role", "supporting"),
+        ("unrelated_matched_span", "supporting"),
+        ("unrelated_matched_span", "intermediate"),
+    )
+    for control, target in cases:
+        res = run_causal_donor_interventions(
+            model, tok, groups, InterventionSpec(control, 0, "all_points", target)
+        )
+        assert res.n_total == len(groups)
+        assert abs(res.mean_donor_margin_shift) > 1e-6
+
+
+def test_causal_donor_raises_when_all_groups_skipped_and_allows_partial_skips(
     donor_setup: tuple[Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]],
 ) -> None:
     tok, model, groups = donor_setup
     g0 = groups[0]
+    # Empty groups tuple.
+    with pytest.raises(ValueError, match="skipped all"):
+        _ = run_causal_donor_interventions(
+            model,
+            tok,
+            (),
+            InterventionSpec("self_swap", 0, "all_points", "supporting"),
+        )
     # Round index beyond the trace depth.
-    assert (
-        run_causal_donor_interventions(
+    with pytest.raises(ValueError, match="skipped all"):
+        _ = run_causal_donor_interventions(
             model,
             tok,
             (g0,),
             InterventionSpec("self_swap", 9, "all_points", "supporting"),
-        ).n_total
-        == 0
-    )
-    # Empty target span.
+        )
+    # Empty target span on all groups raises, while one valid + one empty still scores the valid one.
     g_no_span = replace(
         g0,
         examples=(replace(g0.examples[0], intermediate_token_spans=()), g0.examples[1]),
     )
-    assert (
-        run_causal_donor_interventions(
+    with pytest.raises(ValueError, match="skipped all"):
+        _ = run_causal_donor_interventions(
             model,
             tok,
             (g_no_span,),
             InterventionSpec("self_swap", 0, "all_points", "intermediate"),
-        ).n_total
-        == 0
+        )
+    partial = run_causal_donor_interventions(
+        model,
+        tok,
+        (g0, g_no_span),
+        InterventionSpec("self_swap", 0, "all_points", "intermediate"),
     )
-    # Donor prompt with a different token length cannot be aligned position-by-position.
+    assert partial.n_total == 1
+    # In-group counterfactual donor with a different token length cannot be aligned position-by-position.
     g_len_mismatch = replace(
         g0,
         examples=(
@@ -377,12 +408,10 @@ def test_causal_donor_skips_unswappable_groups(
             replace(g0.examples[1], prompt=g0.examples[1].prompt + " extra words here"),
         ),
     )
-    assert (
-        run_causal_donor_interventions(
+    with pytest.raises(ValueError, match="skipped all"):
+        _ = run_causal_donor_interventions(
             model,
             tok,
             (g_len_mismatch,),
-            InterventionSpec("unrelated_matched_role", 0, "all_points", "supporting"),
-        ).n_total
-        == 0
-    )
+            InterventionSpec("counterfactual_donor", 0, "all_points", "supporting"),
+        )

@@ -58,7 +58,7 @@ def download_prefix(
     timeout: float = 60.0,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
-    """Stream-download up to `max_bytes` from `url` into `dest`, trimming at newline."""
+    """Stream-download up to `max_bytes` from `url` into `dest`."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     written = 0
     headers = {"Range": f"bytes=0-{max_bytes - 1}"}

@@ -2147,7 +2147,6 @@ class StaticInferenceSession:
             generator=generator,
         )
 
-    @torch.inference_mode()
     def generate(
         self,
         prompt_ids: Tensor,
@@ -2158,24 +2157,25 @@ class StaticInferenceSession:
         generator: torch.Generator | None = None,
     ) -> Tensor:
         """Autoregressively generate tokens under exact growing-prefix `O(t)` incremental caching."""
-        bsz, prompt_len = prompt_ids.shape
-        out = torch.empty(
-            (bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=prompt_ids.device
-        )
-        out[:, :prompt_len] = prompt_ids
-        if max_new_tokens <= 0:
-            return out
-        pts, state = self.prefill_points(prompt_ids, max_capacity=prompt_len + max_new_tokens)
-        for step in range(max_new_tokens):
-            next_tok = self._sample_from_points(
-                pts, temperature=temperature, top_k=top_k, generator=generator
+        with torch.inference_mode():
+            bsz, prompt_len = prompt_ids.shape
+            out = torch.empty(
+                (bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=prompt_ids.device
             )
-            out[:, prompt_len + step : prompt_len + step + 1] = next_tok
-            if step + 1 < max_new_tokens:
-                pts = self.decode_step_points(next_tok, state)
-        return out
+            out[:, :prompt_len] = prompt_ids
+            if max_new_tokens > 0:
+                pts, state = self.prefill_points(
+                    prompt_ids, max_capacity=prompt_len + max_new_tokens
+                )
+                for step in range(max_new_tokens):
+                    next_tok = self._sample_from_points(
+                        pts, temperature=temperature, top_k=top_k, generator=generator
+                    )
+                    out[:, prompt_len + step : prompt_len + step + 1] = next_tok
+                    if step + 1 < max_new_tokens:
+                        pts = self.decode_step_points(next_tok, state)
+        return out.clone()
 
-    @torch.inference_mode()
     def generate_rolling(
         self,
         prompt_ids: Tensor,
@@ -2186,20 +2186,21 @@ class StaticInferenceSession:
         generator: torch.Generator | None = None,
     ) -> Tensor:
         """Autoregressively generate tokens under exact rolling `max_seq_len` selected-row readout."""
-        bsz, prompt_len = prompt_ids.shape
-        out = torch.empty(
-            (bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=prompt_ids.device
-        )
-        out[:, :prompt_len] = prompt_ids
-        max_win = self.model.cfg.max_seq_len
-        for step in range(max_new_tokens):
-            end = prompt_len + step
-            ctx = out[:, max(0, end - max_win) : end]
-            pts = self.forward_tail_points(ctx, n_tail=1)
-            out[:, end : end + 1] = self._sample_from_points(
-                pts, temperature=temperature, top_k=top_k, generator=generator
+        with torch.inference_mode():
+            bsz, prompt_len = prompt_ids.shape
+            out = torch.empty(
+                (bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=prompt_ids.device
             )
-        return out
+            out[:, :prompt_len] = prompt_ids
+            max_win = self.model.cfg.max_seq_len
+            for step in range(max_new_tokens):
+                end = prompt_len + step
+                ctx = out[:, max(0, end - max_win) : end]
+                pts = self.forward_tail_points(ctx, n_tail=1)
+                out[:, end : end + 1] = self._sample_from_points(
+                    pts, temperature=temperature, top_k=top_k, generator=generator
+                )
+        return out.clone()
 
 
 class CudaGraphDecodeRunner:

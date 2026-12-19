@@ -220,12 +220,11 @@ def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
     seed_all(303)
     model = AROLanguageModel(_make_variant_configs()[variant]).eval()
     prompt = torch.tensor([[1, 4, 7, 2, 9]])
-    assert torch.equal(
-        StaticInferenceSession(model).generate(
-            prompt, max_new_tokens=0, temperature=0.0
-        ),
-        prompt,
+    out_zero = StaticInferenceSession(model).generate(
+        prompt, max_new_tokens=0, temperature=0.0
     )
+    assert torch.equal(out_zero, prompt)
+    assert not out_zero.is_inference()
 
     out_fast = model.generate(
         prompt,
@@ -234,6 +233,7 @@ def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
         top_k=8,
         generator=torch.Generator().manual_seed(17),
     )
+    assert not out_fast.is_inference()
     _ = model.train()
     out_eager = model.generate(
         prompt,
@@ -243,17 +243,28 @@ def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
         generator=torch.Generator().manual_seed(17),
     )
     assert torch.equal(out_fast, out_eager)
+    # Static-session outputs must work in a subsequent grad-enabled forward/backward pass.
+    loss_fast = model.forward_loss(out_fast[:, :-1], out_fast[:, 1:])
+    (grad_fast,) = torch.autograd.grad(loss_fast, model.token_emb)
+    assert torch.isfinite(grad_fast).all()
 
     _ = model.eval()
     long_prompt = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]])
     out_roll_fast = model.generate(
         long_prompt, max_new_tokens=5, temperature=0.0, top_k=1
     )
+    assert not out_roll_fast.is_inference()
     _ = model.train()
     out_roll_eager = model.generate(
         long_prompt, max_new_tokens=5, temperature=0.0, top_k=1
     )
     assert torch.equal(out_roll_fast, out_roll_eager)
+    loss_roll = model.forward_loss(
+        out_roll_fast[:, -model.cfg.max_seq_len : -1],
+        out_roll_fast[:, -model.cfg.max_seq_len + 1 :],
+    )
+    (grad_roll,) = torch.autograd.grad(loss_roll, model.token_emb)
+    assert torch.isfinite(grad_roll).all()
 
 
 def test_generate_recursive_eager_fallback() -> None:

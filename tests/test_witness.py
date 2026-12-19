@@ -344,6 +344,7 @@ def test_binding_training_batch_targets_are_entailed_by_prompt(
     assert torch.equal(yb[:, :-1][real_next], xb[:, 1:][real_next])
     held_out = set(ENTITIES[8:])
     relations_seen: set[str] = set()
+    partner_directions: set[str] = set()
     for row in range(batch):
         pos = int(mask[row].nonzero().item())
         prompt = vocab.decode([int(v) for v in xb[row, : pos + 1]])
@@ -352,8 +353,13 @@ def test_binding_training_batch_targets_are_entailed_by_prompt(
         assert not held_out & set(prompt), (
             "training batches must only use training entities"
         )
-        relations_seen.add(prompt[-2])
-    assert ("south" in relations_seen and "partner" in relations_seen) is inverse
+        rel = prompt[-2]
+        relations_seen.add(rel)
+        if rel == "partner":
+            q_ent = prompt[-3]
+            partner_directions.add("fwd" if q_ent == prompt[1] else "rev")
+    assert ({"north", "south", "partner"} <= relations_seen) is inverse
+    assert (partner_directions == {"fwd", "rev"}) is inverse
     assert ({"bigger", "smaller"} <= relations_seen) is transitivity
 
 

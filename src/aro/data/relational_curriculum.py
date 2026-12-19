@@ -170,7 +170,7 @@ def build_binding_training_batch(
             use_sym = b_idx % 8 == 6
             rel_fwd = "partner" if use_sym else "north"
             rel_inv = "partner" if use_sym else "south"
-            q_rev = b_idx % 2 == 0
+            q_rev = (b_idx // 8) % 2 == 0
             seq = [
                 "<bos>",
                 ents[0],

@@ -71,7 +71,7 @@ Trained on **6.14M tokens** (`1,500` steps, `batch_size=32`, `seq_len=128`, 4,09
 | **Final Step 1500 Val Loss / Perplexity** | `2.772` / `16.00` | `2.381` / `10.81` | `2.391` / `10.93` | **`2.314` / `10.11`** (`-1.54` ppl) | `2.455` / `11.65` |
 | End-to-End $\text{Sim}(8)$ Error ($50\times$ + `+100` + $O(8)$) | `7.25e-05` | `8.39e-05` | `3.81e-05` | **`3.81e-05`** (`< 1e-10` fp64) | Not invariant |
 
-### Track 2B: Observable Natural-Language Reasoning & Length Extrapolation (`src/aro/train/eval_lm_reasoning.py`)
+### Track 2B: Observable Natural-Language Reasoning & Length Extrapolation (evaluator removed after `69aaffc`)
 
 Evaluating the trained `L = 128` checkpoints head-to-head with baked-in per-item geometric observation reports for **both right and wrong answers** (`top_k = 5`, full traces saved in [`results/track2b_reasoning.json`](results/track2b_reasoning.json) and [`results/aro_observation_report.txt`](results/aro_observation_report.txt)):
 

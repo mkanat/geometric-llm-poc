@@ -53,28 +53,6 @@ py_binary(
     ],
 )
 
-py_library(
-    name = "eval_lm_reasoning",
-    srcs = ["eval_lm_reasoning.py"],
-    imports = ["../.."],
-    visibility = [
-        "//src/observer/experiments/stories:__pkg__",
-        "//tests:__pkg__",
-    ],
-    deps = [
-        ":reasoning_suites",
-        ":train_lm",
-        "//src/aro:geometry",
-        "//src/aro:nn_utils",
-        "//src/aro:telemetry",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "//src/aro/models:checkpoint",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
 py_binary(
     name = "eval_scaling",
     srcs = ["eval_scaling.py"],
@@ -188,13 +166,6 @@ py_library(
 )
 
 py_library(
-    name = "reasoning_suites",
-    srcs = ["reasoning_suites.py"],
-    imports = ["../.."],
-    visibility = ["//src/observer/experiments/stories:__pkg__"],
-)
-
-py_library(
     name = "recursive_adapt",
     srcs = ["recursive_adapt.py"],
     imports = ["../.."],
@@ -260,7 +231,6 @@ py_library(
     srcs = ["train_lm.py"],
     imports = ["../.."],
     visibility = [
-        "//src/observer/experiments/stories:__pkg__",
         "//tests:__pkg__",
     ],
     deps = [
@@ -283,13 +253,11 @@ pyright_test(
         ":deep_reasoning_interventions",
         ":deep_reasoning_metrics",
         ":eval_deep_reasoning",
-        ":eval_lm_reasoning",
         ":eval_scaling",
         ":eval_stats",
         ":modal_eval",
         ":modal_train",
         ":public_eval",
-        ":reasoning_suites",
         ":recursive_adapt",
         ":scaling_runner",
         ":train",

@@ -23,8 +23,7 @@ if TYPE_CHECKING:
 
 type BackgroundSource = Literal["neutral_synthetic", "tinystories_val"]
 
-# Neutral prose sentences strictly distinct from `reasoning_suites._NEUTRAL_FILLER_BLOCK`
-# and free of all DEV/TEST evaluation animals, names, objects, containers, locations, and colors.
+# Neutral prose sentences free of all DEV/TEST evaluation animals, names, objects, containers, locations, and colors.
 NEUTRAL_SYNTHETIC_SENTENCES: tuple[str, ...] = (
     "Warm wind drifted softly across the quiet afternoon.",
     "Bright clouds floated high above the distant horizon.",

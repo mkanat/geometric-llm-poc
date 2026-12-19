@@ -316,6 +316,50 @@ def test_recursive_2x2_ctx_center_and_rms_flags() -> None:
     assert float((out_ro - out_oo).abs().max().item()) > 1e-6
 
 
+@pytest.mark.parametrize("recursive", [False, True])
+def test_eager_mode_disables_compiled_regions_and_restores_state(
+    *, recursive: bool
+) -> None:
+    """Nested and failing eager blocks restore the model and recursive branch flags."""
+    m = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=24,
+            max_seq_len=16,
+            num_channels=8,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=0,
+            use_witness=False,
+            use_recursive_mediator=recursive,
+            recursive_channels=4,
+            recursive_struct_heads=2,
+        )
+    )
+    _ = m.train()
+    rec = m.recursive_branch
+    assert (rec is not None) == recursive
+
+    def compiled() -> bool:
+        return m._use_compiled_regions()  # pyright: ignore[reportPrivateUsage]
+
+    def fail_inside() -> None:
+        with m.eager_mode():
+            with m.eager_mode():
+                assert not compiled()
+            assert not compiled()
+            assert rec is None or rec.force_eager
+            raise RuntimeError("boom")
+
+    assert compiled()
+    with pytest.raises(RuntimeError, match="boom"):
+        fail_inside()
+    assert compiled()
+    assert rec is None or not rec.force_eager
+    _ = m.eval()
+    assert not compiled()
+
+
 def test_verify_training_parity_enforces_all_steps() -> None:
     """Verify `verify_training_parity` catches post-step-0 loss errors and rejects empty eval_ids."""
     configure_highest_precision()

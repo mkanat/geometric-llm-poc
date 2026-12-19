@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 import torch
-from tokenizers import Tokenizer
 
 from aro.geometry import (
     alg_gap_log_probs,
@@ -20,11 +19,6 @@ from aro.layers import AROLayerConfig, MetricGapAttention
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
-from aro.train.eval_lm_reasoning import (
-    ReasoningEvalConfig,
-    evaluate_model_reasoning,
-    format_observation_report,
-)
 from aro.train.train_lm import LMTrainConfig, load_token_tensor, train_language_model
 from tests.invariant_checks import audit_pure_forward_ops
 from tests.tiny_corpus import write_tiny_corpus
@@ -171,7 +165,7 @@ def test_midpoint_attention_dropout_acts_only_in_training() -> None:
         assert not torch.allclose(out_train, no_drop.forward(x)[0])
 
 
-def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> None:
+def test_aro_pure_train_and_checkpoint_roundtrip(tmp_path: Path) -> None:
     vocab_corpus = (
         "Lily Tom Sam Mia Ben Lucy Max Anna Tim Jack Emma Leo "
         + "red blue green yellow pink white black brown "
@@ -239,27 +233,14 @@ def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> Non
     assert loaded.cfg.readout_mode == "alg_gap"
     assert loaded.cfg.midpoint_refinement is True
 
-    tok = Tokenizer.from_file(str(art.tokenizer_path))
-    rep = evaluate_model_reasoning(
-        loaded,
-        "aro",
-        load_token_tensor(art.val_bin),
-        tok,
-        ReasoningEvalConfig(
-            seq_lengths=(8,),
-            extrap_batches=1,
-            extrap_batch_size=2,
-            identical_context_lengths=(8, 12),
-            identical_target_len=4,
-            identical_num_windows=2,
-            distant_in_range_repeats=1,
-            distant_beyond_repeats=1,
-            reversal_steps=2,
-            num_threads=2,
-        ),
-    )
-    obs_txt = format_observation_report(rep, max_per_bucket=1)
-    assert "midpoint refine:" in obs_txt
+    tokens = load_token_tensor(art.val_bin)[:12].long()[None, :]
+    _ = model.eval()
+    _ = loaded.eval()
+    with torch.no_grad():
+        expected = model.forward(tokens)
+        actual = loaded.forward(tokens)
+    assert bool(torch.isfinite(actual).all().item())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_aro_wf_zero_transcendentals_and_exact_sim_invariance() -> None:

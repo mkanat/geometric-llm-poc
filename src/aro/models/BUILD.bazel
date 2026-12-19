@@ -8,7 +8,6 @@ py_library(
     imports = ["../.."],
     visibility = [
         "//src/aro:__subpackages__",
-        "//src/observer/experiments/stories:__pkg__",
         "//tests:__pkg__",
     ],
     deps = [
@@ -50,7 +49,6 @@ py_library(
     imports = ["../.."],
     visibility = [
         "//src/aro:__subpackages__",
-        "//src/observer/experiments/stories:__pkg__",
         "//tests:__pkg__",
     ],
     deps = [
@@ -67,7 +65,6 @@ py_library(
     imports = ["../.."],
     visibility = [
         "//src/aro:__subpackages__",
-        "//src/observer/experiments/stories:__pkg__",
         "//tests:__pkg__",
     ],
     deps = [

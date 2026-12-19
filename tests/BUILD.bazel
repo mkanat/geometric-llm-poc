@@ -31,10 +31,8 @@ py_test(
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
         "//src/aro/models:checkpoint",
-        "//src/aro/train:eval_lm_reasoning",
         "//src/aro/train:train_lm",
         "@pypi//pytest",
-        "@pypi//tokenizers",
         "@pypi//torch",
     ],
 )
@@ -220,22 +218,6 @@ py_test(
         "//src/aro/train:deep_reasoning_interventions",
         "//src/aro/train:eval_deep_reasoning",
         "@pypi//numpy",  # keep
-        "@pypi//pytest",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_test(
-    name = "test_eval_lm_reasoning",
-    size = "small",
-    srcs = ["test_eval_lm_reasoning.py"],
-    deps = [
-        ":tiny_corpus",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "//src/aro/train:eval_lm_reasoning",
-        "//src/aro/train:train_lm",
         "@pypi//pytest",
         "@pypi//tokenizers",
         "@pypi//torch",
@@ -739,7 +721,6 @@ pyright_test(
         ":test_deep_reasoning_oracle",
         ":test_deep_reasoning_worlds",
         ":test_eval_deep_reasoning",
-        ":test_eval_lm_reasoning",
         ":test_eval_scaling",
         ":test_eval_stats",
         ":test_geometry",

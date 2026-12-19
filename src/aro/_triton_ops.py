@@ -95,7 +95,6 @@ else:
 
     if TRITON_AVAILABLE:  # pragma: no cover
         _EMULATE_BF16 = tl.constexpr(os.environ.get("TRITON_INTERPRET") == "1")
-        _NAN = tl.constexpr(float("nan"))
         _POS_INF = tl.constexpr(float("inf"))
         _AFFINE_MAX_M = tl.constexpr(1.0 - 1e-5)
 
@@ -698,7 +697,7 @@ else:
                 tl.log(u_t) * tl.div_rn(tgt_x, tl.where(u_t <= 1.0, 1.0, u_diff)),
             )
             tgt_valid = (tgt >= 0) & (tgt < vocab_size)
-            nan_f32 = tl.full((), _NAN, dtype=tl.float32)
+            nan_f32 = tl.full((), float("nan"), dtype=tl.float32)
             nll_val = tl.where(tgt_valid, power * log1p_t + tl.log(tl.maximum(z_sum, 1.0)), nan_f32)
             tl.store(nll_ptr + row, nll_val)
             tl.store(d2_min_ptr + row, d2_min)
@@ -808,7 +807,7 @@ else:
                 )
                 g_raw = tl.where(v_mask & (raw > 0.0), g_dist, 0.0)
                 tgt_valid = (tgt >= 0) & (tgt < vocab_size)
-                nan_f32 = tl.full((), _NAN, dtype=tl.float32)
+                nan_f32 = tl.full((), float("nan"), dtype=tl.float32)
                 g_dot_v = tl.where(tgt_valid, -2.0 * g_raw, nan_f32)
                 tl.store(g_dot_ptr + row_base + v_idx, g_dot_v, mask=v_mask)
                 if use_norm_bias:
@@ -817,7 +816,7 @@ else:
                 r_psq += tl.sum(g_raw, axis=0)
 
             tgt_valid_row = (tgt >= 0) & (tgt < vocab_size)
-            nan_row = tl.full((), _NAN, dtype=tl.float32)
+            nan_row = tl.full((), float("nan"), dtype=tl.float32)
             tl.store(g_p_sq_ptr + row, tl.where(tgt_valid_row, r_psq, nan_row))
             tl.store(row_g_denom_ptr + row, tl.where(tgt_valid_row, r_den, nan_row))
             tl.store(row_g_gamma_ptr + row, tl.where(tgt_valid_row, r_gam, nan_row))

@@ -3499,7 +3499,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no c
         g_rsq = params[0].view(bsz, n_metric_heads, 2, seq_len).sum(dim=(0, 2, 3))
         g_role = partial.sum(dim=(0, 2)) + 2.0 * g_rsq[:, None] * r_pos
         g_scale = params[1].view(bsz, n_metric_heads, 2, seq_len).sum(dim=2)
-        gb, gg, gt, gl = params[2:].sum(dim=(1, 3)).unbind()
+        gb, gg, gt, gl = (t.clone() for t in params[2:].sum(dim=(1, 3)).unbind())
         return g_u_c, g_role, g_scale, g_sq, g_sk, g_sv, g_v_vec, gb, gg, gt, gl
 
     tie_term = beta.new_empty((bsz, n_heads, seq_len))

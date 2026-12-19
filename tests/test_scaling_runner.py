@@ -910,3 +910,98 @@ def test_scaling_packed_eod_training(
         _ = run_scaling_segment(
             wrong, data_root=root, output_root=tmp_path, device="cpu"
         )
+
+
+def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
+    from aro.data.sota_corpus import (  # noqa: PLC0415
+        BenchmarkFirewall,
+        SotaCorpusRecipe,
+        SotaSourceSpec,
+        build_sota_corpus_from_streams,
+        train_sota_byte_bpe,
+    )
+
+    corpus_dir = tmp_path / "data" / "v4_tiny"
+    seed_texts = [f"Sentence {i}: alpha beta gamma delta epsilon {i * 3}.\n" for i in range(50)]
+    tok_rep = train_sota_byte_bpe(seed_texts, corpus_dir, vocab_size=320, max_utf8_bytes=32_000)
+    recipe = SotaCorpusRecipe(
+        preset_name="smoke100m",
+        vocab_size=tok_rep.vocab_size,
+        main_tokens=1024,
+        extension_tokens=512,
+        dev_tokens=256,
+        final_tokens=256,
+        long_eval_docs=1,
+        long_eval_min_tokens=16,
+        shard_tokens=512,
+        main_seq_len=8,
+        extension_seq_len=16,
+        update_tokens=32,
+        tokenizer_fit_bytes=32_000,
+        main_sources=(SotaSourceSpec("w", "r", None, "train", "text", "web", 1.0),),
+        extension_sources=(SotaSourceSpec("lw", "r", None, "train", "text", "web", 1.0),),
+        eval_holdout_mod=6,
+    )
+    _ = build_sota_corpus_from_streams(
+        recipe,
+        corpus_dir,
+        tokenizer_report=tok_rep,
+        main_raw_streams={"w": [(f"Main text {i} about physics and geometry {i}.\n", None, None) for i in range(250)]},
+        extension_raw_streams={"lw": [(f"Long text {i} " + "word " * 25 + "\n", None, None) for i in range(120)]},
+        firewall=BenchmarkFirewall(ngram_words=6),
+    )
+    out_root = tmp_path / "runs"
+    mcfg = _tiny_aro_cfg() | {"vocab_size": tok_rep.vocab_size, "max_seq_len": 16, "eod_token_id": 0}
+    main_spec = ScalingJobSpec.from_payload(
+        _tiny_segment_spec(
+            "v4_tiny",
+            run_name="v4_main",
+            model_cfg=mcfg,
+            target_steps=2,
+            segment_steps=2,
+            microbatch_size=2,
+            grad_accum_steps=2,
+            seq_len=8,
+            eval_every=2,
+            eval_batches=1,
+            precision="fp32",
+        ).to_payload()
+        | {"corpus_phase": "main", "fast_hopper": False}
+    )
+    r_main = run_scaling_segment(main_spec, data_root=tmp_path / "data", output_root=out_root, device="cpu")
+    assert r_main.completed is True
+    assert r_main.data_cursor == 2
+    assert r_main.distinct_tokens_seen == 64
+
+    # Transition seamlessly to extension phase (`L=16`, `reset_data_cursor=True`) with WSD cooldown.
+    ext_spec = replace(
+        main_spec,
+        run_name="v4_ext",
+        corpus_phase="extension",
+        target_steps=4,
+        segment_steps=2,
+        microbatch_size=2,
+        grad_accum_steps=1,
+        seq_len=16,
+        cooldown_start_step=2,
+        cooldown_steps=2,
+        resume_from="v4_main/resume_latest.pt",
+        reset_data_cursor=True,
+    )
+    r_ext = run_scaling_segment(ext_spec, data_root=tmp_path / "data", output_root=out_root, device="cpu")
+    assert r_ext.completed is True
+    assert r_ext.end_step == 4
+    assert r_ext.data_cursor == 2
+    assert r_ext.tokens_seen == 128
+    assert r_ext.distinct_tokens_seen == 128
+
+    # Reject unknown corpus_phase or mismatched block shape cleanly.
+    with pytest.raises(ValueError, match="corpus_phase"):
+        _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"corpus_phase": "bad"})
+    with pytest.raises(ValueError, match="Sharded block batch shape"):
+        _ = run_scaling_segment(
+            replace(ext_spec, run_name="v4_bad_shape", microbatch_size=1, resume_from=None),
+            data_root=tmp_path / "data",
+            output_root=out_root,
+            device="cpu",
+        )

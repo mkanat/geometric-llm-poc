@@ -19,19 +19,25 @@ import math
 import random
 import subprocess
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 
-from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
+from aro.data.scaling_corpus import (
+    PackedCorpusManifest,
+    PackedSplitStats,
+    compute_bpb,
+    verify_corpus_manifest,
+)
 from aro.geometry import (
     measure_embedding_geometry,
     prewarm_static_geometry_cache,
     qr_orthonormal_rows,
     work_float_dtype,
 )
-from aro.kernels import fast_hopper_enabled
+from aro.kernels import fast_hopper_enabled, fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
@@ -51,10 +57,12 @@ from aro.nn_utils import (
 from aro.telemetry import uncapped_ppl
 from aro.train.train_lm import (
     CudaGraphStepRunner,
+    StridedBlockReader,
     WsdSchedule,
     build_step_microbatches,
     compile_lm_forward,
     eager_accum_step,
+    load_block_manifest,
     load_token_tensor,
     make_lm_loss_fn,
     packed_dev_nll,
@@ -67,7 +75,6 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-    from aro.data.scaling_corpus import PackedCorpusManifest
     from aro.nn_utils import OptimizerMode, PrecisionMode
     from aro.telemetry import BpbAccountingKind
 
@@ -75,6 +82,7 @@ type ModelKind = Literal["aro", "gpt"]
 type ScalingFamily = Literal["aro_b", "aro_w", "aro_wb", "aro_wf", "aro_c", "aro_v04", "gpt"]
 type ScalingScale = Literal["xs", "s", "m", "l", "xl", "s_body", "m_body"]
 type BatchReaderMode = Literal["contiguous", "strided"]
+type CorpusPhase = Literal["auto", "main", "extension"]
 
 _ARO_SCALE_TABLE: dict[str, tuple[int, int, int, int]] = {
     # scale -> (num_channels, n_layers, n_heads, recursive_channels)
@@ -141,6 +149,9 @@ class ScalingJobSpec:
     use_cuda_graph: bool = True
     use_compile: bool = False
     gpu: str = "L40S"
+    corpus_phase: CorpusPhase = "auto"
+    reset_data_cursor: bool = False
+    fast_hopper: bool = False
 
     @property
     def resolved_min_lr(self) -> float:
@@ -169,7 +180,7 @@ class ScalingJobSpec:
         return raw
 
     @staticmethod
-    def from_payload(raw: dict[str, object]) -> ScalingJobSpec:
+    def from_payload(raw: dict[str, object]) -> ScalingJobSpec:  # noqa: PLR0914
         """Reconstruct a typed `ScalingJobSpec`, rejecting unknown keys and invalid values."""
         allowed = {f.name for f in fields(ScalingJobSpec)}
         unknown = sorted(set(raw) - allowed)
@@ -191,6 +202,14 @@ class ScalingJobSpec:
             raise ValueError(
                 f"Unsupported optimizer_mode {opt_raw!r}; expected 'adamw', 'per_point_rms_adamw', or 'muon_adamw'"
             )
+        phase_raw = str(raw.get("corpus_phase", "auto"))
+        if phase_raw not in {"auto", "main", "extension"}:
+            raise ValueError(
+                f"Unsupported corpus_phase {phase_raw!r}; expected 'auto', 'main', or 'extension'"
+            )
+        corpus_phase: CorpusPhase = (
+            "main" if phase_raw == "main" else ("extension" if phase_raw == "extension" else "auto")
+        )
         emb_wd_raw = raw.get("emb_weight_decay")
         raw_ms = cast("list[object]", raw.get("milestone_steps", []))
         cd_raw = raw.get("cooldown_start_step")
@@ -237,6 +256,9 @@ class ScalingJobSpec:
             use_cuda_graph=bool(raw.get("use_cuda_graph", True)),
             use_compile=bool(raw.get("use_compile")),
             gpu=str(raw.get("gpu", "L40S")),
+            corpus_phase=corpus_phase,
+            reset_data_cursor=bool(raw.get("reset_data_cursor")),
+            fast_hopper=bool(raw.get("fast_hopper")),
         )
 
 
@@ -689,7 +711,8 @@ class _SegmentRuntime:
     schedule: WsdSchedule
     loss_fn: Callable[[Tensor, Tensor], Tensor]
     graph_runner: CudaGraphStepRunner | None
-    train_data: Tensor
+    train_data: Tensor | None
+    block_reader: StridedBlockReader | None
     dev_data: Tensor
     manifest: PackedCorpusManifest
     dev: torch.device
@@ -697,7 +720,60 @@ class _SegmentRuntime:
     init_emb: Tensor
 
 
-def _prepare_segment_runtime(
+def _load_sharded_v4_corpus(
+    corpus_dir: Path,
+    phase: Literal["main", "extension"],
+) -> tuple[PackedCorpusManifest, StridedBlockReader, Tensor]:
+    """Load a `scaling_v4` two-phase sharded corpus via `StridedBlockReader`."""
+    raw = cast("dict[str, object]", json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8")))
+    blocks_manifest = load_block_manifest(corpus_dir / phase / "blocks.json")
+    reader = StridedBlockReader(corpus_dir, blocks_manifest)
+    dev_raw = cast("dict[str, object]", raw["dev_stats"])
+    final_raw = cast("dict[str, object]", raw["final_stats"])
+    dev_stats = PackedSplitStats(
+        filename=f"eval/{dev_raw['filename']}",
+        num_tokens=int(cast("int", dev_raw["num_tokens"])),
+        num_utf8_bytes=int(cast("int", dev_raw["num_utf8_bytes"])),
+        num_docs=int(cast("int", dev_raw["num_docs"])),
+        sha256=str(dev_raw["sha256"]),
+    )
+    final_stats = PackedSplitStats(
+        filename=f"eval/{final_raw['filename']}",
+        num_tokens=int(cast("int", final_raw["num_tokens"])),
+        num_utf8_bytes=int(cast("int", final_raw["num_utf8_bytes"])),
+        num_docs=int(cast("int", final_raw["num_docs"])),
+        sha256=str(final_raw["sha256"]),
+    )
+    tok_key = "main_tokens" if phase == "main" else "extension_tokens"
+    bytes_key = "main_utf8_bytes" if phase == "main" else "extension_utf8_bytes"
+    train_stats = PackedSplitStats(
+        filename=f"{phase}/blocks.json",
+        num_tokens=int(cast("int", raw[tok_key])),
+        num_utf8_bytes=int(cast("int", raw[bytes_key])),
+        num_docs=sum(b.token_count for b in blocks_manifest.blocks),
+        # Bind resume verification to recipe_sha256 so main -> extension resume stays verified.
+        sha256=str(raw["recipe_sha256"]),
+    )
+    manifest = PackedCorpusManifest(
+        corpus_name=f"{raw['preset_name']}_{phase}",
+        seq_len=blocks_manifest.blocks[0].seq_len,
+        seed=42,
+        tokenizer_sha256=str(raw["tokenizer_sha256"]),
+        eod_token_id=int(cast("int", raw["eod_token_id"])),
+        train=train_stats,
+        dev=dev_stats,
+        final=final_stats,
+        long_docs_filename="eval/long_docs.json",
+        long_docs_count=int(cast("int", raw["long_eval_docs"])),
+        long_docs_sha256="",
+        vocab_size=int(cast("int", raw["vocab_size"])),
+        token_dtype="uint16",  # noqa: S106
+    )
+    dev_data = load_token_tensor(corpus_dir / dev_stats.filename)
+    return manifest, reader, dev_data
+
+
+def _prepare_segment_runtime(  # noqa: PLR0914
     spec: ScalingJobSpec,
     *,
     data_root: Path,
@@ -707,7 +783,22 @@ def _prepare_segment_runtime(
     gpu_actual = reset_peak_vram(dev)
 
     corpus_dir = data_root / spec.corpus_subdir
-    manifest = verify_corpus_manifest(corpus_dir)
+    sharded_phase: Literal["main", "extension"] | None = None
+    if spec.corpus_phase == "main":
+        sharded_phase = "main"
+    elif spec.corpus_phase == "extension":
+        sharded_phase = "extension"
+    elif (corpus_dir / "main" / "blocks.json").is_file():
+        sharded_phase = "main"
+
+    if sharded_phase is not None:
+        manifest, block_reader, dev_data = _load_sharded_v4_corpus(corpus_dir, sharded_phase)
+        train_data: Tensor | None = None
+    else:
+        manifest = verify_corpus_manifest(corpus_dir)
+        train_data = load_token_tensor(corpus_dir / manifest.train.filename)
+        dev_data = load_token_tensor(corpus_dir / manifest.dev.filename)
+        block_reader = None
     prec_dt = resolve_precision_dtype(spec.precision)
     model = init_scaling_model(spec).to(device=dev, dtype=prec_dt)
     if manifest.vocab_size is not None and model.cfg.vocab_size < manifest.vocab_size:
@@ -741,8 +832,9 @@ def _prepare_segment_runtime(
         ),
         loss_fn=loss_fn,
         graph_runner=graph_runner,
-        train_data=load_token_tensor(corpus_dir / manifest.train.filename),
-        dev_data=load_token_tensor(corpus_dir / manifest.dev.filename),
+        train_data=train_data,
+        block_reader=block_reader,
+        dev_data=dev_data,
         manifest=manifest,
         dev=dev,
         gpu_actual=gpu_actual,
@@ -759,13 +851,28 @@ def _execute_step_update(
     lr_now = wsd_lr(step_idx, rt.schedule)
     for group in rt.opt.param_groups:
         group["lr"] = lr_now
-    microbatches, next_cursor = build_step_microbatches(
-        rt.train_data,
-        step_idx,
-        cursor,
-        (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
-        reader_mode=spec.batch_reader_mode,
-    )
+    if rt.block_reader is not None:
+        xb_full, yb_full = rt.block_reader.batch(cursor)
+        eff_b = spec.microbatch_size * spec.grad_accum_steps
+        if xb_full.shape != (eff_b, spec.seq_len):
+            raise ValueError(
+                f"Sharded block batch shape {tuple(xb_full.shape)} != expected {(eff_b, spec.seq_len)}"
+            )
+        mb = spec.microbatch_size
+        microbatches = [
+            (xb_full[i * mb : (i + 1) * mb], yb_full[i * mb : (i + 1) * mb])
+            for i in range(spec.grad_accum_steps)
+        ]
+        next_cursor = cursor + 1
+    else:
+        assert rt.train_data is not None  # noqa: S101
+        microbatches, next_cursor = build_step_microbatches(
+            rt.train_data,
+            step_idx,
+            cursor,
+            (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
+            reader_mode=spec.batch_reader_mode,
+        )
     eod_id = rt.manifest.eod_token_id
     eod_count = sum(int((xb == eod_id).sum().item()) for xb, _ in microbatches)
     if rt.graph_runner is not None:
@@ -972,7 +1079,8 @@ def run_scaling_segment(
     """Execute one resumable WSD scaling segment with Tier A checks and milestone checkpoints."""
     with (
         cpu_threads_scope(resolve_device(device), 16),
-        highest_precision_scope(enabled=not fast_hopper_enabled()),
+        fast_hopper_mode() if spec.fast_hopper else nullcontext(),
+        highest_precision_scope(enabled=not (spec.fast_hopper or fast_hopper_enabled())),
     ):
         rt = _prepare_segment_runtime(spec, data_root=data_root, device=device)
         prec_dt = resolve_precision_dtype(spec.precision)
@@ -995,6 +1103,8 @@ def run_scaling_segment(
                 st.data_cursor,
                 st.history,
             ) = _restore_resume_state(output_root / spec.resume_from, rt, spec)
+            if spec.reset_data_cursor:
+                st.data_cursor = 0
 
         start_step = st.global_step
         end_target = min(spec.target_steps, start_step + spec.segment_steps)
@@ -1011,7 +1121,10 @@ def run_scaling_segment(
             )
             st.global_step = step
             st.tokens_seen += toks_per_step
-            st.distinct_tokens = min(st.tokens_seen, rt.manifest.train.num_tokens)
+            if rt.block_reader is not None:
+                st.distinct_tokens += toks_per_step
+            else:
+                st.distinct_tokens = min(st.tokens_seen, rt.manifest.train.num_tokens)
             st.clipped_steps_t += (grad_norm_t > spec.grad_clip).to(torch.long)
             st.max_grad_norm_t = torch.maximum(st.max_grad_norm_t, grad_norm_t.to(prec_dt))
             st.nonfinite_any_t |= (~torch.isfinite(loss_t)) | (~torch.isfinite(grad_norm_t))

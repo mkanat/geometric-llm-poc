@@ -292,18 +292,51 @@ class BlockManifest:
 _DEFAULT_MANIFEST = BlockManifest()
 
 
+def load_block_manifest(blocks_json: Path) -> BlockManifest:
+    """Load and validate an immutable `BlockManifest` from a `blocks.json` array."""
+    raw_blocks = cast("list[dict[str, object]]", json.loads(blocks_json.read_text(encoding="utf-8")))
+    blocks = tuple(
+        StridedBlock(
+            block_id=int(cast("int", b["block_id"])),
+            filename=str(b["filename"]),
+            binary_sha256=str(b["binary_sha256"]),
+            tokenizer_sha256=str(b["tokenizer_sha256"]),
+            byte_table_sha256=str(b["byte_table_sha256"]),
+            source_revision=str(b["source_revision"]),
+            document_provenance=str(b["document_provenance"]),
+            deduplication=str(b["deduplication"]),
+            previous_manifest_sha256=cast("str | None", b["previous_manifest_sha256"]),
+            token_count=int(cast("int", b["token_count"])),
+            streams=int(cast("int", b["streams"])),
+            seq_len=int(cast("int", b["seq_len"])),
+            reader_version=str(b["reader_version"]),
+        )
+        for b in raw_blocks
+    )
+    return BlockManifest(blocks)
+
+
 class StridedBlockReader:
     """Verify each binary once on first use and never derive stride across block boundaries."""
 
-    def __init__(self, root: Path, manifest: BlockManifest = _DEFAULT_MANIFEST) -> None:
+    def __init__(
+        self,
+        root: Path,
+        manifest: BlockManifest = _DEFAULT_MANIFEST,
+        *,
+        max_mapped_blocks: int = 2,
+    ) -> None:
         """Open a lazy reader rooted at the corpus directory."""
         self.root: Path = root
         self.manifest: BlockManifest = manifest
+        self._max_mapped_blocks: int = max(1, max_mapped_blocks)
         self._mapped: dict[int, Tensor] = {}
 
     def _tokens(self, block_id: int) -> Tensor:
         block = self.manifest.blocks[block_id]
         if block_id not in self._mapped:
+            if len(self._mapped) >= self._max_mapped_blocks:
+                del self._mapped[next(iter(self._mapped))]
             path = self.root / block.filename
             if path.stat().st_size != 2 * block.token_count:
                 raise ValueError(f"Block {block_id} length mismatch")

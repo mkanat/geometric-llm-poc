@@ -100,6 +100,7 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
+        ":_triton_ops",
         ":kernels",
         "@pypi//torch",
     ],

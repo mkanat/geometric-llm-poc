@@ -15,7 +15,7 @@ import ctypes
 import os
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import torch
 
@@ -30,6 +30,10 @@ PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
     "_causal_prefix_mean_d2_fwd_kernel",
     "_geom_equiv_block_fwd_kernel",
     "_direct_dist_sq_tile",
+    "_hopper_gram_kernel",
+    "_hopper_apply_kernel",
+    "_hopper_rows_kernel",
+    "_hopper_dot_acc",
     "_flash_norms_kernel",
     "_attention_dot",
     "_scalar_distance_tile",
@@ -64,6 +68,7 @@ if TYPE_CHECKING:
     TRITON_AVAILABLE: bool = False
     _rational_swiglu_packed_fwd_kernel: _TritonLauncher
     _rational_swiglu_packed_bwd_kernel: _TritonLauncher
+    _hopper_muon_pack_kernel: _TritonLauncher
     _strict_adamw_kernel: _TritonLauncher
     _alg_gap_weights_stats_fwd_kernel: _TritonLauncher
     _alg_gap_weights_stats_bwd_kernel: _TritonLauncher
@@ -73,6 +78,10 @@ if TYPE_CHECKING:
     _causal_prefix_mean_d2_bwd_kernel: _TritonLauncher
     _geom_equiv_block_fwd_kernel: _TritonLauncher
     _geom_equiv_block_bwd_kernel: _TritonLauncher
+    _hopper_gram_kernel: _TritonLauncher
+    _hopper_apply_kernel: _TritonLauncher
+    _hopper_rows_kernel: _TritonLauncher
+    _hopper_bipolar_kernel: _TritonLauncher
     _flash_norms_kernel: _TritonLauncher
     _flash_row_dot_kernel: _TritonLauncher
     _flash_alg_attn_fwd_kernel: _TritonLauncher
@@ -155,6 +164,34 @@ else:
             # If P overflowed, the rounded reciprocal is zero. Avoid 0 * inf.
             da = u * gate + tl.where(inv <= 0.0, 0.0, delta)
             tl.store(out_ptr + off, da, mask=col < width)
+
+        @triton.jit
+        def _hopper_muon_pack_kernel(  # noqa: ANN202, PLR0913, PLR0917
+            grad, buf, packed, partial, size, momentum: tl.constexpr, nesterov: tl.constexpr,
+            block: tl.constexpr,
+        ):
+            # Match lerp's interpolation from the nearer endpoint. Only the
+            # Newton-Schulz operand is rounded. Momentum stays in FP32.
+            pid = tl.program_id(0)
+            i = pid * block + tl.arange(0, block)
+            g = tl.load(grad + i, i < size, 0.0)
+            old = tl.load(buf + i, i < size, 0.0)
+            if momentum > 0.5:
+                new = old + (1.0 - momentum) * (g - old)
+            else:
+                new = g - momentum * (g - old)
+            tl.store(buf + i, new, i < size)
+            if nesterov:
+                if momentum >= 0.5:
+                    update = new - (1.0 - momentum) * (new - g)
+                else:
+                    update = g + momentum * (new - g)
+            else:
+                update = new
+            rounded = update.to(tl.bfloat16)
+            tl.store(packed + i, rounded, i < size)
+            x = rounded.to(tl.float32)
+            tl.store(partial + pid, tl.sum(x * x, axis=0))
 
         @triton.jit
         def _strict_adamw_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
@@ -1384,6 +1421,189 @@ else:
             return acc
 
         @triton.jit
+        def _hopper_dot_acc(a, b, acc):  # noqa: ANN202
+            if _EMULATE_BF16:
+                return tl.dot(a.to(tl.float32), b.to(tl.float32), acc, input_precision="ieee")
+            else:  # noqa: RET505
+                return tl.dot(a, b, acc)
+
+        @triton.jit
+        def _hopper_gram_kernel(  # noqa: ANN202, PLR0913, PLR0917
+            left_ptr, right_ptr, out_ptr, z_ptr, length: tl.constexpr,
+            width: tl.constexpr, mode: tl.constexpr, bk: tl.constexpr,
+        ):
+            # Causal X @ Y.T. In backward accumulate dW in two launches so
+            # the scalar and vector streams keep their distinct rounding points.
+            m = tl.program_id(0)
+            n = tl.program_id(1)
+            if n > m:
+                return
+            bh = tl.program_id(2)
+            i = m * 64 + tl.arange(0, 64)
+            j = n * 64 + tl.arange(0, 64)
+            row = bh * length + i
+            if mode == "vector":
+                inv_z = tl.div_rn(1.0, tl.load(z_ptr + row))
+            acc = tl.zeros((64, 64), tl.float32)
+            for start in range(0, width, bk):
+                d = start + tl.arange(0, bk)
+                x = tl.load(left_ptr + row[:, None] * width + d[None, :])
+                y = tl.load(right_ptr + (bh * length + j[:, None]) * width + d[None, :])
+                acc = _hopper_dot_acc(x.to(tl.bfloat16), tl.trans(y), acc)
+            off = row[:, None] * length + j[None, :]
+            if mode == "vector":
+                acc = tl.load(out_ptr + off) + acc * inv_z[:, None]
+            tl.store(out_ptr + off, acc)
+
+        @triton.jit
+        def _hopper_rows_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
+            gram_u, gram_s, weights, usq, udr, rsq, scale, qq, kk, beta, gamma, tau, lam,
+            md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, params, stride,
+            heads: tl.constexpr, length: tl.constexpr, block: tl.constexpr,
+            power: tl.constexpr, backward: tl.constexpr,
+        ):
+            # One program owns the entire row including cross-tile ties.
+            row = tl.program_id(0)
+            i = row % length
+            bh = row // length
+            h = bh % heads
+            mh = bh // 2
+            j = tl.arange(0, block)
+            valid = j <= i
+            off = row * length + j
+            mi = mh * length + i
+            mj = mh * length + j
+            sign = tl.where(h % 2 == 0, 2.0, -2.0)
+            b = tl.load(beta + h)
+            g = tl.load(gamma + h)
+            t = tl.load(tau + h)
+            lambda_s = tl.load(lam + h)
+            ds = tl.load(scale + mi)
+            ok = ds * ds > 1e-30
+            inv = tl.where(ok, tl.div_rn(1.0, tl.where(ok, ds * ds, 1.0)), 0.0)
+            uu = tl.load(gram_u + mi * length + j, valid, 0.0)
+            raw = tl.load(usq + mi) + tl.load(usq + mj, valid, 0.0) - 2.0 * uu
+            active = (j != i) & (raw > 0.0)
+            spatial = tl.where(active, raw, 0.0) + tl.load(rsq + h // 2)
+            spatial += sign * (tl.load(udr + mi) - tl.load(udr + mj, valid, 0.0))
+            sem = tl.maximum(spatial, 0.0) * inv
+            cross = tl.load(gram_s + off, valid, 0.0)
+            scalar = tl.maximum(tl.load(qq + row) + tl.load(kk + bh * length + j, valid, 0.0) - 2.0 * cross, 0.0)
+            delta = tl.maximum(i - j, 0).to(tl.float32)
+            denom = 1.0 + tl.div_rn(delta, t)
+            time = tl.where(ok, tl.div_rn((g * delta) * (g * delta), denom), 0.0)
+            d2 = tl.where(valid, sem + time + lambda_s * scalar, 0.0)
+            low = tl.min(tl.where(valid, d2, _POS_INF), axis=0)
+            tied = valid & (d2 == low)
+            count = tl.sum(tied.to(tl.float32), axis=0)
+            gap = tl.maximum(d2 - low, 0.0)
+            base = 1.0 + b * gap * (1.0 / (1 << power))
+            w = tl.div_rn(1.0, base)
+            for _ in tl.static_range(power):
+                w *= w
+            w = tl.where(valid, w, 0.0)
+            # Fill the diagonal tile above the causal boundary with zeros.
+            tile = (j // 64 <= i // 64) & (j < length)
+            tl.store(weights + off, w, tile)
+            pos = d2 > 1e-30
+            root = tl.where(pos, tl.sqrt_rn(tl.where(pos, d2, 1.0)), 0.0)
+            if not backward:
+                total = tl.sum(w, axis=0)
+                iz = tl.div_rn(1.0, total)
+                tl.store(md + row, tl.sum(w * root, axis=0) * iz)
+                tl.store(md2 + row, tl.sum(w * d2, axis=0) * iz)
+                tl.store(minimum + row, low)
+                tl.store(z + row, total)
+                tl.store(ties + row, count)
+            else:
+                iz = tl.div_rn(1.0, tl.load(z + row))
+                dm = tl.load(gm + row)
+                dm2 = tl.load(gm2 + row)
+                dw = tl.load(gw + off, valid, 0.0) + (dm * root + dm2 * d2 - tl.load(c + row)) * iz
+                qgap = tl.div_rn(w * dw, base)
+                dg = tl.where(valid & (d2 > low), -b * qgap, 0.0)
+                tie = tl.div_rn(-tl.sum(dg, axis=0), count)
+                dr = tl.where(pos, tl.div_rn(0.5, tl.where(pos, root, 1.0)), 0.0)
+                grad = w * iz * (dm2 + dm * dr) + dg + tl.where(tied, tie, 0.0)
+                gs = tl.where(valid & (spatial > 0.0), grad * inv, 0.0)
+                # Reuse the scalar Gram and dW scratch for both sides of
+                # each distance derivative. Keep FP32 for the row/column sums.
+                tl.store(gram_s + off, grad * lambda_s, tile)
+                tl.store(gw + off, tl.where(active, gs, 0.0), tile)
+                tl.store(gsem + off, gs, j < length)
+                tl.store(params + row, tl.sum(gs, axis=0))
+                tl.store(params + stride + row, tl.div_rn(-2.0 * tl.sum(grad * sem, axis=0), tl.where(ok, ds, 1.0)))
+                tl.store(params + 2 * stride + row, -tl.sum(qgap * gap, axis=0))
+                gt = tl.div_rn(2.0 * g * delta * delta, denom)
+                tl.store(params + 3 * stride + row, tl.where(ok, tl.sum(grad * gt, axis=0), 0.0))
+                dt = tl.div_rn(time * delta, t * t * denom)
+                tl.store(params + 4 * stride + row, tl.sum(grad * dt, axis=0))
+                tl.store(params + 5 * stride + row, tl.sum(grad * scalar, axis=0))
+
+        @triton.jit
+        def _hopper_apply_kernel(  # noqa: ANN202, PLR0913, PLR0917
+            matrix, x, y, z, out, length: tl.constexpr, width: tl.constexpr,
+            transpose: tl.constexpr, distance: tl.constexpr, vector: tl.constexpr,
+            shared: tl.constexpr, bn: tl.constexpr,
+        ):
+            # W @ V, W.T @ dV or 2 * (diag(G @ 1) @ X - G @ Y).
+            m = tl.program_id(0)
+            bh = tl.program_id(2)
+            i = m * 64 + tl.arange(0, 64)
+            d = tl.program_id(1) * bn + tl.arange(0, bn)
+            row = bh * length + i
+            base = (bh // 2 if shared else bh) * length
+            start = m * 64 if transpose else 0
+            stop = length if transpose else (m + 1) * 64
+            acc = tl.zeros((64, bn), tl.float32)
+            sums = tl.zeros((64,), tl.float32)
+            for k in range(start, stop, 64):
+                j = k + tl.arange(0, 64)
+                if transpose:
+                    a = tl.trans(tl.load(matrix + (bh * length + j[:, None]) * length + i[None, :]))
+                else:
+                    a = tl.load(matrix + row[:, None] * length + j[None, :])
+                b = tl.load(y + (base + j[:, None]) * width + d[None, :])
+                if distance:
+                    sums += tl.sum(a, axis=1)
+                acc = _hopper_dot_acc(a.to(tl.bfloat16), b.to(tl.bfloat16), acc)
+            if distance:
+                own = tl.load(x + (base + i[:, None]) * width + d[None, :])
+                acc = 2.0 * (sums[:, None] * own.to(tl.float32) - acc)
+            elif not transpose:
+                acc *= tl.div_rn(1.0, tl.load(z + row))[:, None]
+            off = row[:, None] * width + d[None, :]
+            if vector:
+                acc -= tl.load(x + off).to(tl.float32)
+            tl.store(out + off, acc)
+
+        @triton.jit
+        def _hopper_bipolar_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+            u, role, guq, guk, rows, cols, gu, partial, length: tl.constexpr,
+            width: tl.constexpr, metrics: tl.constexpr,
+        ):
+            # Combine polarities before the BF16 store. Reduce dRole in
+            # blocks to avoid materializing a full spatial FP32 product.
+            mh = tl.program_id(1)
+            i = tl.program_id(0) * 16 + tl.arange(0, 16)
+            d = tl.arange(0, width)
+            a = 2 * mh * length + i
+            b = a + length
+            da = tl.load(rows + a) - tl.load(cols + a)
+            db = tl.load(rows + b) - tl.load(cols + b)
+            coeff = 2.0 * (da - db)
+            ia = a[:, None] * width + d[None, :]
+            ib = b[:, None] * width + d[None, :]
+            ga = tl.load(guq + ia) + tl.load(guk + ia)
+            gb = tl.load(guq + ib) + tl.load(guk + ib)
+            r = tl.load(role + (mh % metrics) * width + d)
+            off = (mh * length + i[:, None]) * width + d[None, :]
+            tl.store(gu + off, ga + gb + coeff[:, None] * r[None, :])
+            x = tl.load(u + off).to(tl.float32)
+            dr = tl.sum(coeff[:, None] * x, axis=0)
+            tl.store(partial + (mh * (length // 16) + tl.program_id(0)) * width + d, dr)
+
+        @triton.jit
         def _flash_norms_kernel(  # noqa: ANN202, PLR0913, PLR0917
             u_ptr, role_ptr, sq_ptr, sk_ptr, usq_ptr, udr_ptr, qq_ptr, kk_ptr,
             length, heads, du: tl.constexpr, ds: tl.constexpr,
@@ -1419,18 +1639,26 @@ else:
         def _flash_row_dot_kernel(  # noqa: ANN202, PLR0913, PLR0917
             gs_ptr, s_ptr, gv_ptr, v_ptr, vv_ptr, gm_ptr, m_ptr, gm2_ptr, m2_ptr,
             out_ptr, rows, ds: tl.constexpr, dv: tl.constexpr, bs: tl.constexpr, bv: tl.constexpr,
+            z_ptr, gs_scaled, gv_scaled, pack: tl.constexpr,
         ):
             i = tl.program_id(0) * 8 + tl.arange(0, 8)
             valid = i < rows
             d = tl.arange(0, bs)
             si = i[:, None] * ds + d[None, :]
             sm = valid[:, None] & (d[None, :] < ds)
-            acc = tl.sum(tl.load(gs_ptr + si, sm, 0.0) * tl.load(s_ptr + si, sm, 0.0), axis=1)
+            gs = tl.load(gs_ptr + si, sm, 0.0)
+            acc = tl.sum(gs * tl.load(s_ptr + si, sm, 0.0), axis=1)
             c = tl.arange(0, bv)
             vi = i[:, None] * dv + c[None, :]
             vm = valid[:, None] & (c[None, :] < dv)
             vals = tl.load(v_ptr + vi, vm, 0.0) + tl.load(vv_ptr + vi, vm, 0.0).to(tl.float32)
-            acc += tl.sum(tl.load(gv_ptr + vi, vm, 0.0) * vals, axis=1)
+            gv = tl.load(gv_ptr + vi, vm, 0.0)
+            if pack:
+                # Round once per token, outside all the causal matrix loops.
+                inv = tl.div_rn(1.0, tl.load(z_ptr + i, valid, 1.0))
+                tl.store(gs_scaled + si, gs * inv[:, None], sm)
+                tl.store(gv_scaled + vi, gv * inv[:, None], vm)
+            acc += tl.sum(gv * vals, axis=1)
             acc += tl.load(gm_ptr + i, valid, 0.0) * tl.load(m_ptr + i, valid, 0.0)
             acc += tl.load(gm2_ptr + i, valid, 0.0) * tl.load(m2_ptr + i, valid, 0.0)
             tl.store(out_ptr + i, acc, valid)
@@ -2386,6 +2614,22 @@ def _f32_scalar(val: float) -> float:  # pragma: no cover
     return ctypes.c_float(val).value
 
 
+def launch_hopper_muon_pack(
+    grads: list[Tensor], buffers: list[Tensor], momentum: float, *, nesterov: bool,
+) -> tuple[Tensor, Tensor]:
+    """Update contiguous FP32 momentum and directly pack normalized-GEMM inputs."""
+    block = 1024
+    size = grads[0].numel()
+    blocks = triton.cdiv(size, block)
+    packed = grads[0].new_empty((len(grads), *grads[0].shape), dtype=torch.bfloat16)
+    partial = grads[0].new_empty((len(grads), blocks))
+    for i, (g, buf) in enumerate(zip(grads, buffers, strict=True)):
+        _ = _hopper_muon_pack_kernel[(blocks,)](
+            g, buf, packed[i], partial[i], size, momentum, nesterov, block, enable_fp_fusion=True,
+        )
+    return packed, partial.sum(dim=1).sqrt().view(-1, 1, 1)
+
+
 def launch_strict_adamw(  # noqa: PLR0913 # pragma: no cover
     tables: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     total_chunks: int,
@@ -2669,7 +2913,10 @@ def launch_rational_swiglu_packed(
 ) -> Tensor:  # pragma: no cover
     """Round only the final store when feeding a BF16 GEMM operand."""
     width = ab.shape[-1] // 2
-    block = min(512, triton.next_power_of_2(width))
+    # One 128-bit vector per thread on the aligned mixed forward. The
+    # derivative has more live temporaries, so keep its smaller block.
+    wide = ab.dtype == torch.bfloat16 and grad is None
+    block = min(1024 if wide else 512, triton.next_power_of_2(width))
     grid = (ab.numel() // (2 * width) * triton.cdiv(width, block),)
     dtype = torch.bfloat16 if bf16_output else ab.dtype
     if grad is None:
@@ -2904,6 +3151,111 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
     )
 
 
+# Cap pair scratch at 32M entries (512 MiB in backward). Nothing quadratic
+# survives a layer. The original streaming implementation covers other shapes.
+_HOPPER_PAIRS = 1 << 25
+
+
+def _hopper_staged(  # noqa: PLR0913
+    u: Tensor, q: Tensor, sv: Tensor, vec: Tensor, *, bipolar: bool, subquad: bool, mixed: bool,
+) -> bool:
+    _, heads, length, ds = q.shape
+    return (
+        bipolar and subquad and mixed and q.dtype == torch.bfloat16
+        and u.dtype == sv.dtype == vec.dtype == torch.bfloat16
+        and length % 64 == 0 and 64 <= length <= 2048
+        and heads * length * length <= _HOPPER_PAIRS
+        and u.shape[-1] == 256 and vec.shape[-1] == 128
+        and (ds, sv.shape[-1]) in {(96, 192), (128, 256)}
+    )
+
+
+def _hopper_gram(left: Tensor, right: Tensor, out: Tensor, z: Tensor, mode: str) -> None:
+    batch, heads, length, width = left.shape
+    _ = _hopper_gram_kernel[(length // 64, length // 64, batch * heads)](
+        left, right, out, z, length, width, mode, 32 if width % 64 else 64,
+        num_warps=4, num_stages=3, enable_fp_fusion=True,
+    )
+
+
+def _hopper_apply(  # noqa: PLR0913
+    matrix: Tensor, x: Tensor, y: Tensor, z: Tensor, out: Tensor, *,
+    transpose: bool = False, distance: bool = False, vector: bool = False,
+) -> None:
+    batch, heads, length, width = out.shape
+    # Two key blocks at L=128 cannot use a third pipeline stage.
+    bn = 128 if width % 128 == 0 else (32 if width % 64 else 64)
+    _ = _hopper_apply_kernel[(length // 64, width // bn, batch * heads)](
+        matrix, x, y, z, out, length, width, transpose, distance, vector, y.shape[1] != heads, bn,
+        num_warps=4, num_stages=2 if length <= 128 else 3, enable_fp_fusion=True,
+    )
+
+
+class _HopperBackward(NamedTuple):
+    """Linear-size inputs and destinations shared across pair chunks."""
+
+    gs_scaled: Tensor
+    gv: Tensor
+    gv_scaled: Tensor
+    gm: Tensor
+    gm2: Tensor
+    c: Tensor
+    guq: Tensor
+    guk: Tensor
+    gq: Tensor
+    gk: Tensor
+    gsv: Tensor
+    gvec: Tensor
+    params: Tensor
+    cols: Tensor
+
+
+def _hopper_pairs(  # noqa: PLR0914
+    inputs: tuple[Tensor, ...], norms: tuple[Tensor, ...], stats: tuple[Tensor, ...],
+    power: int, backward: _HopperBackward | None = None,
+) -> None:
+    """Reuse one chunk of pair scratch across batches, including both sides of backward."""
+    u, scale, q, k, sv, vec, beta, gamma, tau, lam = inputs
+    usq, udr, rsq, qq, kk = norms
+    s, v, md, md2, low, z, ties = stats
+    batch, heads, length, _ = q.shape
+    chunk = min(batch, _HOPPER_PAIRS // (heads * length * length))
+    gram_u = beta.new_empty((chunk, heads // 2, length, length))
+    gram_s = beta.new_empty((chunk, heads, length, length))
+    weights = gram_s.new_empty(gram_s.shape, dtype=torch.bfloat16)
+    gw = torch.empty_like(gram_s) if backward else gram_s
+    gsem = torch.empty_like(gram_s) if backward else gram_s
+    for start in range(0, batch, chunk):
+        sl = slice(start, start + chunk)
+        size = q[sl].shape[0]
+        _hopper_gram(u[sl], u[sl], gram_u, z[sl], "gram")
+        _hopper_gram(q[sl], k[sl], gram_s, z[sl], "gram")
+        if backward is not None:
+            c, gm, gm2 = backward.c, backward.gm, backward.gm2
+            _hopper_gram(backward.gs_scaled[sl], sv[sl], gw, z[sl], "gram")
+            _hopper_gram(backward.gv[sl], vec[sl], gw, z[sl], "vector")
+            rows = backward.params[:, sl]
+        else:
+            c = gm = gm2 = rows = z
+        _ = _hopper_rows_kernel[(size * heads * length,)](
+            gram_u, gram_s, weights, usq[sl], udr[sl], rsq, scale[sl], qq[sl], kk[sl],
+            beta, gamma, tau, lam, md[sl], md2[sl], low[sl], z[sl], ties[sl],
+            gw, c[sl], gm[sl], gm2[sl], gsem, rows, z.numel(), heads, length, triton.next_power_of_2(length),
+            power, backward is not None, num_warps=1 if length <= 256 else (4 if length <= 1024 else 8), enable_fp_fusion=True,
+        )
+        if backward is not None:
+            _ = torch.sum(gsem[:size], dim=2, out=backward.cols[sl])
+            _hopper_apply(gw, u[sl], u[sl], z[sl], backward.guq[sl], distance=True)
+            _hopper_apply(gw, u[sl], u[sl], z[sl], backward.guk[sl], distance=True, transpose=True)
+            _hopper_apply(gram_s, q[sl], k[sl], z[sl], backward.gq[sl], distance=True)
+            _hopper_apply(gram_s, k[sl], q[sl], z[sl], backward.gk[sl], distance=True, transpose=True)
+            _hopper_apply(weights, backward.gs_scaled[sl], backward.gs_scaled[sl], z[sl], backward.gsv[sl], transpose=True)
+            _hopper_apply(weights, backward.gv[sl], backward.gv_scaled[sl], z[sl], backward.gvec[sl], transpose=True, vector=True)
+        else:
+            _hopper_apply(weights, sv[sl], sv[sl], z[sl], s[sl])
+            _hopper_apply(weights, vec[sl], vec[sl], z[sl], v[sl], vector=True)
+
+
 def _flash_norms(
     u: Tensor, role: Tensor, q: Tensor, k: Tensor, *, bipolar: bool
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -2944,7 +3296,7 @@ def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     use_subquad_time: bool,
     bf16_sv: bool,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Launch 2-pass tiled SRAM Flash-Algebraic causal attention forward kernel."""
+    """Launch causal algebraic attention with either staged or streaming pair evaluation."""
     u_c, r_pos, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s = inputs
     bsz, n_heads, seq_len, d_sv = sv.shape
     n_metric_heads = int(u_c.shape[1])
@@ -2966,6 +3318,14 @@ def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     d2_min = beta.new_empty((bsz, n_heads, seq_len))
     z_out = beta.new_empty((bsz, n_heads, seq_len))
     k_min = beta.new_empty((bsz, n_heads, seq_len))
+
+    if _hopper_staged(u_c, sq_c, sv, v_vec, bipolar=use_bipolar, subquad=use_subquad_time, mixed=bf16_sv):
+        _hopper_pairs(
+            (u_c, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s),
+            (u_sq, u_dot_r, r_sq, q_norm, k_norm),
+            (s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min), log2_power,
+        )
+        return s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min
 
     bm, bn = (16, 16) if max(bd_u, bd_sv) >= 512 else (16, 32)
     warps = 8 if max(bd_u, bd_sv) >= 512 else 4
@@ -3060,7 +3420,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no c
     Tensor,
     Tensor,
 ]:
-    """Launch zero-atomic query-parallel and KV-parallel backward for Flash-Algebraic attention."""
+    """Launch the atomic-free staged or streaming algebraic attention backward."""
     (
         u_c,
         r_pos,
@@ -3097,11 +3457,14 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no c
     r_sq = (r_pos * r_pos).sum(dim=-1) if use_bipolar else beta
 
     # Exact O(L) row-dot c_i = <g_s_agg, s_agg> + <g_v_agg, v_agg + v_vec> + g_md*mean_d + g_md2*mean_d2.
+    staged = _hopper_staged(u_c, sq_c, sv, v_vec, bipolar=use_bipolar, subquad=use_subquad_time, mixed=bf16_sv)
+    gs_scaled = torch.empty_like(sv) if staged else sv
+    gv_scaled = torch.empty_like(v_vec) if staged else v_vec
     if fast:
         c_row = torch.empty_like(mean_d)
         _ = _flash_row_dot_kernel[(int(triton.cdiv(c_row.numel(), 8)),)](
             g_s_agg, s_agg, g_v_agg, v_agg, v_vec, g_md, mean_d, g_md2, mean_d2,
-            c_row, c_row.numel(), d_sv, d_v, bd_sv, bd_v, enable_fp_fusion=True,
+            c_row, c_row.numel(), d_sv, d_v, bd_sv, bd_v, z_out, gs_scaled, gv_scaled, staged, enable_fp_fusion=True,
         )
     else:
         c_row = (
@@ -3110,6 +3473,34 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no c
             + g_md * mean_d
             + g_md2 * mean_d2
         ).contiguous()
+
+    if staged:
+        g_u_q = beta.new_empty((bsz, n_heads, seq_len, d_u))
+        g_u_k = torch.empty_like(g_u_q)
+        g_sq, g_sk = torch.empty_like(sq_c), torch.empty_like(sk_c)
+        g_sv, g_v_vec = torch.empty_like(sv), torch.empty_like(v_vec)
+        params = beta.new_empty((6, bsz, n_heads, seq_len))
+        cols = torch.empty_like(mean_d)
+        _hopper_pairs(
+            (u_c, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s),
+            (u_sq, u_dot_r, r_sq, q_norm, k_norm),
+            (s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min), log2_power,
+            _HopperBackward(
+                gs_scaled, g_v_agg, gv_scaled, g_md, g_md2, c_row,
+                g_u_q, g_u_k, g_sq, g_sk, g_sv, g_v_vec, params, cols,
+            ),
+        )
+        g_u_c = torch.empty_like(u_c)
+        partial = beta.new_empty((bsz, n_metric_heads, seq_len // 16, d_u))
+        _ = _hopper_bipolar_kernel[(seq_len // 16, bsz * n_metric_heads)](
+            u_c, r_pos, g_u_q, g_u_k, params[0], cols, g_u_c, partial,
+            seq_len, d_u, n_metric_heads, enable_fp_fusion=True,
+        )
+        g_rsq = params[0].view(bsz, n_metric_heads, 2, seq_len).sum(dim=(0, 2, 3))
+        g_role = partial.sum(dim=(0, 2)) + 2.0 * g_rsq[:, None] * r_pos
+        g_scale = params[1].view(bsz, n_metric_heads, 2, seq_len).sum(dim=2)
+        gb, gg, gt, gl = params[2:].sum(dim=(1, 3)).unbind()
+        return g_u_c, g_role, g_scale, g_sq, g_sk, g_sv, g_v_vec, gb, gg, gt, gl
 
     tie_term = beta.new_empty((bsz, n_heads, seq_len))
     g_u_q = beta.new_empty((bsz, n_heads, seq_len, d_u))

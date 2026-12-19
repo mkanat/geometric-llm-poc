@@ -1940,7 +1940,7 @@ def try_fused_flash_alg_attention(  # noqa: PLR0914
     log2_power: int,
     bf16_sv: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor] | None:
-    """Run 2-pass tiled SRAM Flash-Algebraic causal attention (`O(L)` memory) when eligible."""
+    """Run causal algebraic attention with bounded pair scratch on aligned mixed shapes."""
     u_c, r_pos, d_scale_m, v_vec = geom_inputs
     sq, sk, sv = scalar_inputs
     beta, gamma_t, tau, lam_s_scaled = head_params

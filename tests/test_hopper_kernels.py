@@ -167,6 +167,10 @@ def test_stage2b_pure_forward_audit_includes_hopper_kernels() -> None:
         "_causal_prefix_mean_d2_fwd_kernel",
         "_geom_equiv_block_fwd_kernel",
         "_flash_alg_attn_fwd_kernel",
+        "_hopper_gram_kernel",
+        "_hopper_rows_kernel",
+        "_hopper_apply_kernel",
+        "_hopper_dot_acc",
     ):
         assert name in report.pure_forward_triton_kernels
     for op_name in (
@@ -1286,3 +1290,69 @@ def test_fast_hopper_dense_bmm_and_backward() -> None:
     torch.testing.assert_close(y, ar.float() @ br.float(), rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(ga, (g.bfloat16() @ br.transpose(-1, -2)).float())
     torch.testing.assert_close(gb, (ar.transpose(-1, -2) @ g.bfloat16()).float())
+
+
+@pytest.mark.skipif(not _TRITON_EXEC, reason="Requires Triton CUDA or interpreter")
+@pytest.mark.parametrize("ds", [96, 128])
+def test_hopper_staged_matches_streaming(ds: int, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0914
+    """Exercise both production widths, partial chunks, ties and causal tile boundaries."""
+    seed_all(170 + ds)
+    dev = _triton_device()
+    batch, heads, length = 3, 2, 128
+    shape = (batch, heads, length)
+    monkeypatch.setattr(_triton_ops, "_HOPPER_PAIRS", 2 * heads * length * length)
+
+    def field(*size: int) -> Tensor:
+        return (torch.randn(*size, device=dev) * 0.04).bfloat16()
+
+    u = field(batch, 1, length, 256)
+    r = torch.randn(1, 256, device=dev) * 0.025
+    scale = torch.rand(batch, 1, length, device=dev) + 0.5
+    q, k = field(*shape, ds), field(*shape, ds)
+    sv, vec = field(*shape, 2 * ds), field(*shape, 128)
+    beta = torch.tensor([1.0, 1.5], device=dev)
+    gamma = torch.tensor([0.0, 0.03], device=dev)
+    # Identical keys on either side of the tile boundary.
+    u[0] = 0
+    k[(0, 0)] = 1
+    k[(0, 0, 3)] = k[(0, 0, 72)] = 0
+    scale[1, :, :3] = 0
+    args = (u, r, scale, q, k, sv, vec, beta, gamma, beta * 4, beta * 0.5)
+    grads = tuple(torch.randn_like(t, dtype=torch.float32) for t in (sv, vec, q[(..., 0)], k[(..., 0)]))
+    for grad in grads:
+        grad[:, :, 101:] = 0
+
+    def run() -> tuple[Tensor, ...]:
+        out = _triton_ops.launch_flash_alg_attn_fwd(
+            args, log2_power=4, use_bipolar=True, use_subquad_time=True, bf16_sv=True,
+        )
+        back = _triton_ops.launch_flash_alg_attn_bwd(
+            (*args, *out), (grads[0], grads[1], grads[2], grads[3]),
+            log2_power=4, use_bipolar=True, use_subquad_time=True, bf16_sv=True,
+        )
+        assert out[-1][(0, 0, 100)].item() == 2
+        for idx in (0, 2, 3, 4, 5, 6):
+            assert torch.count_nonzero(back[idx][:, :, 101:]).item() == 0
+        return *out, *back
+
+    actual = run()
+    monkeypatch.setattr(_triton_ops, "_HOPPER_PAIRS", 0)
+    expected = run()
+    for a, e in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a.float(), e.float(), atol=0.002, rtol=0.012)
+
+
+@pytest.mark.skipif(not _TRITON_EXEC, reason="Requires Triton CUDA or interpreter")
+@pytest.mark.parametrize("nesterov", [True, False])
+def test_hopper_muon_pack_and_partial_norm(*, nesterov: bool) -> None:
+    seed_all(15)
+    dev = _triton_device()
+    grads = [torch.randn(71, 33, device=dev) for _ in range(3)]
+    buffers = [torch.randn_like(g) for g in grads]
+    momentum = 0.95
+    expected = torch.stack(buffers).lerp(torch.stack(grads), 1 - momentum)
+    update = torch.stack(grads).lerp(expected, momentum) if nesterov else expected
+    packed, norm = _triton_ops.launch_hopper_muon_pack(grads, buffers, momentum, nesterov=nesterov)
+    torch.testing.assert_close(torch.stack(buffers), expected)
+    torch.testing.assert_close(packed.float(), update, atol=1e-6, rtol=0.008)
+    torch.testing.assert_close(norm, packed.float().square().sum(dim=(1, 2), keepdim=True).sqrt())

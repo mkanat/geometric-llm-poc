@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as fn
 
+from aro._triton_ops import launch_hopper_muon_pack
 from aro.kernels import (
     StrictFusedAdamW,
     fast_hopper_enabled,
@@ -318,14 +319,12 @@ def is_muon_eligible_param(name: str, param: Tensor) -> bool:
     return param.ndim == 2 and name.startswith("layers.") and ".scalar_branch." in name
 
 
-def _batched_newton_schulz(update: Tensor, group: dict[str, object]) -> Tensor:
+def _batched_newton_schulz(x: Tensor, norm: Tensor, group: dict[str, object]) -> Tensor:
     """Apply PyTorch Muon's quintic polynomial independently to each matrix."""
     a, b, c = cast("tuple[float, float, float]", group["ns_coefficients"])
-    x = update.bfloat16()
     tall = x.size(1) > x.size(2)
     if tall:
         x = x.transpose(1, 2)
-    norm = x.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
     x /= norm.clamp_min(cast("float", group["eps"])).bfloat16()
     for _ in range(cast("int", group["ns_steps"])):
         gram = torch.bmm(x, x.transpose(1, 2))
@@ -352,9 +351,19 @@ def _batched_muon_step(muon: torch.optim.Optimizer) -> None:
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(p)
                 buffers.append(state["momentum_buffer"])
-            _ = torch._foreach_lerp_(buffers, grads, 1.0 - momentum)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
-            updates = torch._foreach_lerp(grads, buffers, momentum) if group["nesterov"] else buffers  # noqa: SLF001  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
-            delta = _batched_newton_schulz(torch.stack(updates), group)
+            if (
+                grads[0].is_cuda and triton_kernels_available() and grads[0].numel() >= 65536
+                and all(t.is_contiguous() and t.dtype == torch.float32 for t in (*grads, *buffers))
+            ):
+                packed, norm = launch_hopper_muon_pack(
+                    grads, buffers, momentum, nesterov=cast("bool", group["nesterov"]),
+                )
+            else:
+                _ = torch._foreach_lerp_(buffers, grads, 1.0 - momentum)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+                updates = torch._foreach_lerp(grads, buffers, momentum) if group["nesterov"] else buffers  # noqa: SLF001  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+                packed = torch.stack(updates).bfloat16()
+                norm = packed.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
+            delta = _batched_newton_schulz(packed, norm, group)
             adjusted_lr = lr * 0.2 * math.sqrt(max(shape))
             _ = torch._foreach_mul_(params, decay)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
             _ = torch._foreach_add_(params, delta.unbind(), alpha=-adjusted_lr)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]

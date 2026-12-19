@@ -1226,7 +1226,7 @@ class MetricGapAttention(nn.Module):
         s: Tensor | None,
         call: _AttnCallContext,
     ) -> tuple[Tensor, Tensor | None] | None:
-        """Run O(L)-memory 2-pass Flash-Algebraic causal attention on Stage 2b CUDA when eligible."""
+        """Run streaming or staged algebraic causal attention on Stage 2b CUDA when eligible."""
         if (
             not self._flash_alg_eligible(x, s, call)
             or self.scalar_branch is None

@@ -183,6 +183,8 @@ Canonical, compact record of every validated architectural/training gain, deferr
 7. **[Rank 7 — RETIRED in Stage 4a] Midpoint attention refinement (`midpoint_refinement=True`)** failed the Z15 M 60M screen. Keep the implementation for reproducibility.
 8. **[Continuous Track] Throughput & equal-compute kernel engineering (`~2.9×` tok/s gap vs `GPT` + strict-FP32 `torch.compile` PR 4)** *(Phase 2 & [POST_PHASE3_DIAGNOSTICS.md](POST_PHASE3_DIAGNOSTICS.md))*:
    - `ARO-WF` trains at `~51.8k` tok/s vs historical `GPT-M` `153k` tok/s; Phase 2 PR 4 passed `6/10` strict-FP32 `torch.compile` parity checks. Profile alongside architectural stages and resolve the `4/10` parity edge cases independently of loss ablations.
+   - **Aligned fast Hopper profile (H100 80 GB, Torch 2.16.0+cu132, `tmp/scripts/p1_p2_results/hopper_profile_bf16_full/report.json`).** All 12 configurations passed initial parity with no OOMs. AdamW reached 135,757 tok/s at 150M B256 L128 and 81,751 tok/s at 350M B128 L128. Three algebraic attention kernels consumed 38.7% and 32.5% of those steps, rising to 87.5% at 150M L2048. Muon improved final loss in these 120-step screens. Longer-run quality remains open.
+   - **Staged BF16 attention follow-up, offline only.** The aligned bipolar rational-subquad path shares spatial Gram matrices and reuses causal pair scratch (256 MiB forward, 512 MiB backward maximum) across chunks. No quadratic activation is saved. Triton 3.9 SM90a lowering of the sweep shapes emitted BF16 WGMMA for all matrix kernels, with zero spills. Hardware timing, peak memory and training parity remain unverified. Preserve the preceding report and write new sweeps under `hopper_profile_wgmma`.
 
 ---
 

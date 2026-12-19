@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, final
@@ -491,17 +492,19 @@ def packed_dev_nll(
     dev = module_device(model)
     total = torch.zeros((), device=dev, dtype=next(model.parameters()).dtype)
     cursor = 0
-    for _ in range(n_batches):
-        xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
-        xb_d, yb_d = xb.to(dev), yb.to(dev)
-        if isinstance(model, AROLanguageModel):
-            loss = model.forward_loss(xb_d, yb_d)
-        else:
-            logits = model.forward(xb_d)
-            loss = compute_lm_loss(
-                logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
-            )
-        total += loss.detach()
+    eager_ctx = model.eager_mode() if isinstance(model, AROLanguageModel) else nullcontext()
+    with eager_ctx:
+        for _ in range(n_batches):
+            xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
+            xb_d, yb_d = xb.to(dev), yb.to(dev)
+            if isinstance(model, AROLanguageModel):
+                loss = model.forward_loss(xb_d, yb_d)
+            else:
+                logits = model.forward(xb_d)
+                loss = compute_lm_loss(
+                    logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
+                )
+            total += loss.detach()
     _ = model.train(mode=True)
     return float(total.item()) / float(n_batches)
 

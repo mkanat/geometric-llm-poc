@@ -808,6 +808,8 @@ def _prepare_segment_runtime(  # noqa: PLR0914
     if spec.use_compile:
         prewarm_static_geometry_cache(spec.seq_len, model.token_emb.device, prec_dt)
     _ = model.train(mode=True)
+    if spec.fast_hopper and isinstance(model, AROLanguageModel) and dev.type == "cuda":
+        model.compile_backbone_layers()
     fwd_fn = compile_lm_forward(model, use_compile=spec.use_compile)
     loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -815,9 +817,15 @@ def _prepare_segment_runtime(  # noqa: PLR0914
     graph_runner: CudaGraphStepRunner | None = None
     if spec.use_cuda_graph and dev.type == "cuda":
         sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
-        graph_runner = CudaGraphStepRunner(
-            loss_fn, opt, (sample_ids, sample_ids), grad_accum_steps=spec.grad_accum_steps
+        pack_ctx = (
+            model.packed_qkv_for_capture()
+            if spec.fast_hopper and isinstance(model, AROLanguageModel)
+            else nullcontext()
         )
+        with pack_ctx:
+            graph_runner = CudaGraphStepRunner(
+                loss_fn, opt, (sample_ids, sample_ids), grad_accum_steps=spec.grad_accum_steps
+            )
     return _SegmentRuntime(
         model=model,
         opt=opt,

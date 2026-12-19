@@ -57,15 +57,15 @@ _PRESETS: dict[str, SotaTrainPreset] = {
     "smoke": SotaTrainPreset(
         name="smoke",
         size_m=150,
-        main_steps=16,
-        ext_steps=4,
-        segment_steps=16,
+        main_steps=40,
+        ext_steps=16,
+        segment_steps=40,
         warmup_steps=4,
         peak_lr=1.5e-3,
         weight_decay=0.05,
         emb_weight_decay=0.0,
         beta2=0.95,
-        eval_every=8,
+        eval_every=20,
         eval_batches=2,
         est_tok_per_s=193_500.0,
     ),
@@ -171,17 +171,25 @@ def _make_phase_spec(  # noqa: PLR0913
     segment_steps: int,
     resume_from: str | None,
     reset_data_cursor: bool,
+    peak_lr: float = 0.0,
+    target_steps_override: int = 0,
 ) -> ScalingJobSpec:
     model_cfg = asdict(build_sota_aro_cfg(preset.size_m))
     is_main = phase == "main"
     seq_len = 512 if is_main else 2048
-    microbatch = 128 if is_main else 32
-    target_steps = preset.main_steps if is_main else preset.main_steps + preset.ext_steps
+    grad_accum = 2 if preset.size_m >= 350 else 1
+    microbatch = (128 if is_main else 32) // grad_accum
+    lr = peak_lr if peak_lr > 0.0 else preset.peak_lr
+    target_steps = (
+        target_steps_override
+        if target_steps_override > 0
+        else (preset.main_steps if is_main else preset.main_steps + preset.ext_steps)
+    )
     cooldown_start = None if is_main else preset.main_steps
     cooldown_steps = 0 if is_main else preset.ext_steps
     milestones = (
         tuple(range(segment_steps, target_steps + 1, segment_steps))
-        if preset.name != "smoke"
+        if preset.name != "smoke" and target_steps_override <= 0
         else (target_steps,)
     )
     return ScalingJobSpec(
@@ -193,11 +201,11 @@ def _make_phase_spec(  # noqa: PLR0913
         target_steps=target_steps,
         segment_steps=segment_steps,
         microbatch_size=microbatch,
-        grad_accum_steps=1,
+        grad_accum_steps=grad_accum,
         seq_len=seq_len,
-        peak_lr=preset.peak_lr,
-        min_lr=0.1 * preset.peak_lr,
-        warmup_steps=preset.warmup_steps,
+        peak_lr=lr,
+        min_lr=0.1 * lr,
+        warmup_steps=min(preset.warmup_steps, max(10, target_steps // 10)),
         cooldown_start_step=cooldown_start,
         cooldown_steps=cooldown_steps,
         weight_decay=preset.weight_decay,
@@ -211,7 +219,7 @@ def _make_phase_spec(  # noqa: PLR0913
         resume_from=resume_from,
         reset_data_cursor=reset_data_cursor,
         milestone_steps=milestones,
-        eval_every=preset.eval_every,
+        eval_every=min(preset.eval_every, max(1, target_steps // 4)),
         eval_batches=preset.eval_batches,
         use_cuda_graph=True,
         use_compile=False,
@@ -231,6 +239,7 @@ def _run_phase_loop(  # noqa: PLR0913
     segment_steps: int,
     initial_resume: str | None,
     initial_reset_cursor: bool,
+    peak_lr: float = 0.0,
 ) -> dict[str, object]:
     runner = run_sota_segment.with_options(gpu=gpu)
     resume_rel = initial_resume
@@ -247,6 +256,7 @@ def _run_phase_loop(  # noqa: PLR0913
             segment_steps=segment_steps,
             resume_from=resume_rel,
             reset_data_cursor=reset_cursor,
+            peak_lr=peak_lr,
         )
         res = runner.remote(spec.to_payload())
         last_res = res
@@ -265,6 +275,60 @@ def _run_phase_loop(  # noqa: PLR0913
         reset_cursor = False
 
 
+def _run_lr_sweep(  # noqa: PLR0913
+    preset: SotaTrainPreset,
+    *,
+    base_name: str,
+    corpus_subdir: str,
+    optimizer: Literal["muon_adamw", "adamw"],
+    gpu: str,
+    lrs: list[float],
+    pilot_steps: int,
+) -> None:
+    runner = run_sota_segment.with_options(gpu=gpu)
+    handles: list[tuple[float, modal.FunctionCall[dict[str, object]]]] = []
+    for lr in lrs:
+        tag = f"{lr:.0e}".replace("-", "m").replace("+", "p")
+        spec = _make_phase_spec(
+            preset,
+            run_name=f"{base_name}_lr_{tag}",
+            corpus_subdir=corpus_subdir,
+            phase="main",
+            optimizer=optimizer,
+            gpu=gpu,
+            segment_steps=pilot_steps,
+            resume_from=None,
+            reset_data_cursor=False,
+            peak_lr=lr,
+            target_steps_override=pilot_steps,
+        )
+        handles.append((lr, runner.spawn(spec.to_payload())))
+    results: list[dict[str, object]] = []
+    for lr, handle in handles:
+        res = handle.get()
+        nll = float(cast("float", res["final_dev_nll"]))
+        bpb = float(cast("float", res["final_dev_bpb"]))
+        tps = float(cast("float", res["tokens_per_sec"]))
+        hist = cast("list[dict[str, object]]", res.get("history", []))
+        max_gn = max((float(cast("float", h.get("max_grad_norm_interval", 0.0))) for h in hist), default=0.0)
+        clips = sum(int(cast("int", h.get("clipped_steps_interval", 0))) for h in hist)
+        row: dict[str, object] = {
+            "peak_lr": lr,
+            "dev_nll": round(nll, 5),
+            "dev_bpb": round(bpb, 5),
+            "tok_per_s": round(tps, 1),
+            "max_grad_norm": round(max_gn, 4),
+            "clipped_steps": clips,
+            "gpu_actual": res["gpu_actual"],
+        }
+        results.append(row)
+        _ = sys.stdout.write(f"[lr_sweep] {json.dumps(row)}\n")
+    out_path = Path("tmp") / f"{base_name}_lr_sweep.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _ = out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    _ = sys.stdout.write(f"[lr_sweep] saved -> {out_path}\n")
+
+
 @app.local_entrypoint()
 def main(  # noqa: PLR0913
     *,
@@ -273,6 +337,9 @@ def main(  # noqa: PLR0913
     corpus_subdir: str = "scaling_v4/sota_v4_21b",
     optimizer: str = "muon_adamw",
     gpu: str = "H100",
+    peak_lr: float = 0.0,
+    lr_sweep: str = "",
+    pilot_steps: int = 2000,
     segment_steps: int = 0,
     resume_main_step: int = 0,
     skip_main: bool = False,
@@ -287,6 +354,23 @@ def main(  # noqa: PLR0913
     cfg = _PRESETS[preset]
     seg_steps = segment_steps if segment_steps > 0 else cfg.segment_steps
     base_name = run_name or f"aro_sota_{cfg.name}_v4"
+    if lr_sweep:
+        lrs = [float(x.strip()) for x in lr_sweep.split(",") if x.strip()]
+        _ = sys.stdout.write(
+            f"[modal_train_sota] LR sweep preset={cfg.name} lrs={lrs} steps={pilot_steps} "
+            + f"({pilot_steps * 65_536:,} tok each)\n"
+        )
+        if not dry_run:
+            _run_lr_sweep(
+                cfg,
+                base_name=base_name,
+                corpus_subdir=corpus_subdir,
+                optimizer=opt_mode,
+                gpu=gpu,
+                lrs=lrs,
+                pilot_steps=pilot_steps,
+            )
+        return
     main_run = f"{base_name}_main"
     ext_run = f"{base_name}_ext"
     total_toks = (cfg.main_steps + cfg.ext_steps) * 65_536
@@ -298,6 +382,7 @@ def main(  # noqa: PLR0913
         "corpus_subdir": corpus_subdir,
         "optimizer": opt_mode,
         "gpu": gpu,
+        "peak_lr": peak_lr if peak_lr > 0.0 else cfg.peak_lr,
         "main_steps": cfg.main_steps,
         "ext_steps": cfg.ext_steps,
         "segment_steps": seg_steps,
@@ -323,6 +408,7 @@ def main(  # noqa: PLR0913
             segment_steps=seg_steps,
             initial_resume=init_main_resume,
             initial_reset_cursor=False,
+            peak_lr=peak_lr,
         )
 
     final_res = _run_phase_loop(
@@ -335,6 +421,7 @@ def main(  # noqa: PLR0913
         segment_steps=seg_steps,
         initial_resume=f"{main_run}/resume_latest.pt",
         initial_reset_cursor=True,
+        peak_lr=peak_lr,
     )
     out_path = Path("tmp") / f"{base_name}_final_result.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

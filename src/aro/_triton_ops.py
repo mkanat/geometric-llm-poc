@@ -1458,7 +1458,7 @@ else:
         @triton.jit
         def _hopper_rows_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
             gram_u, gram_s, weights, usq, udr, rsq, scale, qq, kk, beta, gamma, tau, lam,
-            md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, params, stride,
+            md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, row_params, stride,
             heads: tl.constexpr, length: tl.constexpr, block: tl.constexpr,
             power: tl.constexpr, backward: tl.constexpr,
         ):
@@ -1531,14 +1531,14 @@ else:
                 tl.store(gram_s + off, grad * lambda_s, tile)
                 tl.store(gw + off, tl.where(active, gs, 0.0), tile)
                 tl.store(gsem + off, gs, j < length)
-                tl.store(params + row, tl.sum(gs, axis=0))
-                tl.store(params + stride + row, tl.div_rn(-2.0 * tl.sum(grad * sem, axis=0), tl.where(ok, ds, 1.0)))
-                tl.store(params + 2 * stride + row, -tl.sum(qgap * gap, axis=0))
+                tl.store(row_params + row, tl.sum(gs, axis=0))
+                tl.store(row_params + stride + row, tl.div_rn(-2.0 * tl.sum(grad * sem, axis=0), tl.where(ok, ds, 1.0)))
+                tl.store(row_params + 2 * stride + row, -tl.sum(qgap * gap, axis=0))
                 gt = tl.div_rn(2.0 * g * delta * delta, denom)
-                tl.store(params + 3 * stride + row, tl.where(ok, tl.sum(grad * gt, axis=0), 0.0))
+                tl.store(row_params + 3 * stride + row, tl.where(ok, tl.sum(grad * gt, axis=0), 0.0))
                 dt = tl.div_rn(time * delta, t * t * denom)
-                tl.store(params + 4 * stride + row, tl.sum(grad * dt, axis=0))
-                tl.store(params + 5 * stride + row, tl.sum(grad * scalar, axis=0))
+                tl.store(row_params + 4 * stride + row, tl.sum(grad * dt, axis=0))
+                tl.store(row_params + 5 * stride + row, tl.sum(grad * scalar, axis=0))
 
         @triton.jit
         def _hopper_apply_kernel(  # noqa: ANN202, PLR0913, PLR0917

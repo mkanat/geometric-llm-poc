@@ -343,6 +343,7 @@ def build_sota_recipe(preset: Literal["smoke100m", "sota10b", "sota21b"]) -> Sot
             tokenizer_fit_bytes=64_000_000,
             main_sources=default_main_sources(),
             extension_sources=default_extension_sources(min_long_tokens=4096),
+            eval_holdout_mod=40,
         )
     if preset == "sota10b":
         return SotaCorpusRecipe(
@@ -361,6 +362,7 @@ def build_sota_recipe(preset: Literal["smoke100m", "sota10b", "sota21b"]) -> Sot
             tokenizer_fit_bytes=500_000_000,
             main_sources=default_main_sources(),
             extension_sources=default_extension_sources(min_long_tokens=4096),
+            eval_holdout_mod=40,
         )
     return SotaCorpusRecipe(
         preset_name="sota21b",
@@ -1218,12 +1220,6 @@ def build_sota_corpus_from_streams(  # noqa: PLR0913, PLR0914
         main_tok_streams,
     ):
         split = route_cluster_split(digest, recipe.eval_holdout_mod)
-        if split == "dev" and not dev_w.is_full:
-            _ = dev_w.write_doc(ids)
-            continue
-        if split == "final" and not final_w.is_full:
-            _ = final_w.write_doc(ids)
-            continue
         if (
             split != "train"
             and len(long_records) < recipe.long_eval_docs
@@ -1238,6 +1234,12 @@ def build_sota_corpus_from_streams(  # noqa: PLR0913, PLR0914
                     token_ids=trimmed,
                 )
             )
+            continue
+        if split == "dev" and not dev_w.is_full:
+            _ = dev_w.write_doc(ids)
+            continue
+        if split == "final" and not final_w.is_full:
+            _ = final_w.write_doc(ids)
             continue
         if not main_w.is_full:
             written = main_w.write_doc(ids)

@@ -20,6 +20,7 @@ Usage:
 
 from __future__ import annotations
 
+import gzip
 import importlib
 import json
 import sys
@@ -77,6 +78,7 @@ _cpu_image = (
 
 _data_vol = modal.Volume.from_name(_DATA_VOLUME_NAME, create_if_missing=True, version=2)
 _ENCODE_BATCH_SIZE = 2048
+_ENCODE_BATCH_MAX_CHARS = 4_000_000
 _TOKENS_PER_INGEST_SHARD = 500_000_000
 _MAX_SHARDS_PER_SOURCE = 16
 
@@ -158,23 +160,77 @@ def _load_hf_dataset(
     return load_fn(repo, config, split=split, streaming=streaming)
 
 
-def _discover_parquet_files(spec: SotaSourceSpec) -> list[str]:
-    """List sorted Parquet files matching `(spec.hf_config, spec.hf_split)` on HuggingFace Hub."""
+def _discover_repo_files(spec: SotaSourceSpec, suffix: str) -> list[str]:
+    """List sorted data files matching `(spec.hf_config, spec.hf_split, suffix)` on HF Hub."""
     hub_mod = importlib.import_module("huggingface_hub")
     api_cls = cast("type[_HfApiProto]", hub_mod.HfApi)
     files = api_cls().list_repo_files(
         spec.hf_repo, revision=spec.hf_revision, repo_type="dataset"
     )
-    pq_files = sorted(f for f in files if f.endswith(".parquet"))
-    if not pq_files:
+    matched = sorted(f for f in files if f.endswith(suffix))
+    if not matched:
         return []
     if spec.hf_config:
         cfg_prefix = f"{spec.hf_config}/"
-        by_cfg = [f for f in pq_files if f.startswith(cfg_prefix) or f"/{cfg_prefix}" in f]
+        by_cfg = [f for f in matched if f.startswith(cfg_prefix) or f"/{cfg_prefix}" in f]
         if by_cfg:
-            pq_files = by_cfg
-    by_split = [f for f in pq_files if spec.hf_split in Path(f).name]
-    return by_split or pq_files
+            matched = by_cfg
+    by_split = [f for f in matched if spec.hf_split in Path(f).name]
+    return by_split or matched
+
+
+def _partition_files_for_phase(files: Sequence[str], phase: str, src_name: str) -> list[str]:
+    """Assign strictly disjoint file traversal order to `main`, `fresh_main_mix`, and `extension`."""
+    if phase == "main" or len(files) <= 1:
+        return list(files)
+    if src_name == "fresh_main_mix":
+        mid = len(files) // 2
+        return list(files[mid:]) + list(files[:mid])
+    return list(reversed(files))
+
+
+def _iter_one_json_gz_file(
+    spec: SotaSourceSpec, local_path: Path
+) -> Iterator[tuple[str, str | None, str | None]]:
+    with gzip.open(local_path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = cast("dict[str, object]", json.loads(line))
+            text = str(rec.get(spec.text_field) or "")
+            if not text:
+                continue
+            url = str(rec.get(spec.url_field) or "") if spec.url_field else None
+            lic = str(rec.get(spec.license_field) or "") if spec.license_field else None
+            yield text, url, lic
+
+
+def _iter_json_gz_sharded(
+    spec: SotaSourceSpec,
+    gz_files: Sequence[str],
+    shard_idx: int,
+    num_shards: int,
+) -> Iterator[tuple[str, str | None, str | None]]:
+    """Download 1 `.json.gz` shard at a time and stream JSONL rows without `datasets` overhead."""
+    hub_mod = importlib.import_module("huggingface_hub")
+    dl_fn = cast("_HfDownloadFn", hub_mod.hf_hub_download)
+    my_files = gz_files[shard_idx::num_shards]
+    with tempfile.TemporaryDirectory(prefix="aro_gz_") as tmp_dir:
+        for rel_file in my_files:
+            local_path = Path(
+                dl_fn(
+                    repo_id=spec.hf_repo,
+                    filename=rel_file,
+                    repo_type="dataset",
+                    revision=spec.hf_revision,
+                    local_dir=tmp_dir,
+                )
+            )
+            try:
+                yield from _iter_one_json_gz_file(spec, local_path)
+            finally:
+                if local_path.exists():
+                    local_path.unlink()
 
 
 def _iter_one_parquet_file(
@@ -233,13 +289,20 @@ def _iter_parquet_sharded(
 def _iter_hf_source(
     spec: SotaSourceSpec,
     *,
+    phase: str = "main",
     shard_idx: int = 0,
     num_shards: int = 1,
 ) -> Iterator[tuple[str, str | None, str | None]]:
-    """Stream `(text, url, license)` via columnar Parquet when available, else `datasets`."""
-    pq_files = _discover_parquet_files(spec)
+    """Stream `(text, url, license)` from disjoint phase files via Parquet, JSONL-gz, or `datasets`."""
+    pq_files = _discover_repo_files(spec, ".parquet")
     if pq_files:
-        yield from _iter_parquet_sharded(spec, pq_files, shard_idx, num_shards)
+        ordered = _partition_files_for_phase(pq_files, phase, spec.name)
+        yield from _iter_parquet_sharded(spec, ordered, shard_idx, num_shards)
+        return
+    gz_files = _discover_repo_files(spec, ".json.gz")
+    if gz_files:
+        ordered_gz = _partition_files_for_phase(gz_files, phase, spec.name)
+        yield from _iter_json_gz_sharded(spec, ordered_gz, shard_idx, num_shards)
         return
     ds = _load_hf_dataset(
         spec.hf_repo,
@@ -430,6 +493,8 @@ def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: 
 
     batch_texts: list[str] = []
     batch_digests: list[bytes] = []
+    batch_chars = 0
+    max_chars_cap = src.max_tokens_per_doc * 6 if src.max_tokens_per_doc is not None else None
 
     with (
         tok_path.open("wb") as f_tok,
@@ -437,7 +502,7 @@ def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: 
         hash_path.open("wb") as f_hash,
     ):
         def _flush() -> None:
-            nonlocal total_toks, kept_docs
+            nonlocal total_toks, kept_docs, batch_chars
             if not batch_texts:
                 return
             encs = tok.encode_batch(batch_texts, add_special_tokens=False)
@@ -464,10 +529,14 @@ def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: 
                 _ = f_hash.write(b"".join(digests_chunk))
             batch_texts.clear()
             batch_digests.clear()
+            batch_chars = 0
 
-        for text, url, lic in _iter_hf_source(src, shard_idx=shard_idx, num_shards=num_shards):
-            if is_code and not accept_code_document(text, lic):
+        for raw_text, url, lic in _iter_hf_source(
+            src, phase=phase, shard_idx=shard_idx, num_shards=num_shards
+        ):
+            if is_code and not accept_code_document(raw_text, lic):
                 continue
+            text = raw_text[:max_chars_cap] if max_chars_cap is not None and len(raw_text) > max_chars_cap else raw_text
             if fw.match_task(text) is not None:
                 continue
             ok, digest = dedup.accept(text, url=url, preserve_code_format=is_code)
@@ -475,7 +544,8 @@ def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: 
                 continue
             batch_texts.append(text)
             batch_digests.append(digest)
-            if len(batch_texts) >= _ENCODE_BATCH_SIZE:
+            batch_chars += len(text)
+            if len(batch_texts) >= _ENCODE_BATCH_SIZE or batch_chars >= _ENCODE_BATCH_MAX_CHARS:
                 _flush()
                 if total_toks >= target_tokens:
                     break
@@ -532,7 +602,7 @@ def _iter_staged_source(
     scaledown_window=2,
     volumes={_REMOTE_DATA_MOUNT: _data_vol},
 )
-def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
+def stage4_mix_and_shard(  # noqa: PLR0912, PLR0914, PLR0915
     run_dir_rel: str,
     recipe_payload: dict[str, object],
     tok_payload: dict[str, object],
@@ -577,12 +647,6 @@ def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
     main_by_src: dict[str, int] = {s.name: 0 for s in recipe.main_sources}
     for src_name, ids, digest in mix_token_streams(recipe.main_sources, main_streams):
         split = route_cluster_split(digest, recipe.eval_holdout_mod)
-        if split == "dev" and not dev_w.is_full:
-            _ = dev_w.write_doc_array(ids)
-            continue
-        if split == "final" and not final_w.is_full:
-            _ = final_w.write_doc_array(ids)
-            continue
         if (
             split != "train"
             and len(long_records) < recipe.long_eval_docs
@@ -598,6 +662,12 @@ def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
                     token_ids=trimmed_tup,
                 )
             )
+            continue
+        if split == "dev" and not dev_w.is_full:
+            _ = dev_w.write_doc_array(ids)
+            continue
+        if split == "final" and not final_w.is_full:
+            _ = final_w.write_doc_array(ids)
             continue
         if not main_w.is_full:
             main_by_src[src_name] += main_w.write_doc_array(ids)
@@ -651,6 +721,14 @@ def stage4_mix_and_shard(  # noqa: PLR0914, PLR0915
     ext_shards = ext_w.finalize()
     dev_stats = dev_w.finalize()
     final_stats = final_w.finalize()
+    if main_w.total_tokens != recipe.main_tokens:
+        raise RuntimeError(
+            f"Main split underfilled: got {main_w.total_tokens:,}, expected {recipe.main_tokens:,}"
+        )
+    if ext_w.total_tokens != recipe.extension_tokens:
+        raise RuntimeError(
+            f"Extension split underfilled: got {ext_w.total_tokens:,}, expected {recipe.extension_tokens:,}"
+        )
     _ = atomic_write_json(
         eval_dir / "long_docs.json", [asdict(rec) for rec in long_records], indent=0
     )

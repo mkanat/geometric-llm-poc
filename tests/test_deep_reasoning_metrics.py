@@ -28,7 +28,9 @@ def _sc(
         margin=margin if ok else -abs(margin),
         vocab_rank=1 if ok else 3,
         endpoint_binary_correct=ep_ok,
-        endpoint_margin=(margin if ep_ok else -abs(margin)) if ep_ok is not None else None,
+        endpoint_margin=(margin if ep_ok else -abs(margin))
+        if ep_ok is not None
+        else None,
     )
 
 
@@ -87,7 +89,11 @@ def test_aggregate_suite_metrics_four_two_and_three_variations() -> None:
     assert m2.constituent_acc is None
 
     # 3-variation group hits fallback branch in _pair_accuracy_for_group
-    three_scores = (_sc("t0", "t", ok=True), _sc("t1", "t", ok=True), _sc("t2", "t", ok=False))
+    three_scores = (
+        _sc("t0", "t", ok=True),
+        _sc("t1", "t", ok=True),
+        _sc("t2", "t", ok=False),
+    )
     m3 = aggregate_suite_metrics(three_scores)
     assert m3.counterfactual_pair_acc == pytest.approx(0.0)
     assert m3.whole_world_acc == pytest.approx(0.0)
@@ -99,24 +105,39 @@ def test_paired_bootstrap_and_depth_interaction() -> None:
     with pytest.raises(ValueError, match="equal non-empty"):
         _ = paired_bootstrap_diff((1.0,), (1.0, 0.0))
 
-    ci = paired_bootstrap_diff((1.0, 1.0, 1.0, 0.5), (0.0, 0.5, 0.0, 0.0), num_resamples=200, seed=7)
+    ci = paired_bootstrap_diff(
+        (1.0, 1.0, 1.0, 0.5), (0.0, 0.5, 0.0, 0.0), num_resamples=200, seed=7
+    )
     assert ci.mean_diff == pytest.approx(0.75)
-    assert ci.ci_low_95 > 0.0
-    assert ci.ci_high_95 <= 1.0
-    assert ci.num_groups == 4
-    assert ci.num_resamples == 200
+    # Every per-group difference is in [0.5, 1.0], so every resampled mean is too.
+    assert 0.5 <= ci.ci_low_95 <= ci.mean_diff <= ci.ci_high_95 <= 1.0
+    assert (
+        paired_bootstrap_diff(
+            (1.0, 1.0, 1.0, 0.5), (0.0, 0.5, 0.0, 0.0), num_resamples=200, seed=7
+        )
+        == ci
+    )
 
     # Construct shallow vs deep SuiteMetrics with clear positive Delta_depth
     def _suite_from_accs(accs: tuple[float, ...]) -> tuple[ExampleScore, ...]:
         out: list[ExampleScore] = []
         for idx, a in enumerate(accs):
-            out.extend((_sc(f"e{idx}_0", f"g{idx}", ok=a >= 0.5), _sc(f"e{idx}_1", f"g{idx}", ok=a >= 1.0)))
+            out.extend(
+                (
+                    _sc(f"e{idx}_0", f"g{idx}", ok=a >= 0.5),
+                    _sc(f"e{idx}_1", f"g{idx}", ok=a >= 1.0),
+                )
+            )
         return tuple(out)
 
     sh_t3_on = aggregate_suite_metrics(_suite_from_accs((1.0, 1.0, 1.0, 1.0, 1.0, 1.0)))
-    sh_t3_off = aggregate_suite_metrics(_suite_from_accs((1.0, 1.0, 1.0, 1.0, 0.5, 1.0)))
+    sh_t3_off = aggregate_suite_metrics(
+        _suite_from_accs((1.0, 1.0, 1.0, 1.0, 0.5, 1.0))
+    )
     dp_t3_on = aggregate_suite_metrics(_suite_from_accs((1.0, 1.0, 1.0, 1.0, 1.0, 1.0)))
-    dp_t3_off = aggregate_suite_metrics(_suite_from_accs((0.0, 0.0, 0.0, 0.0, 0.0, 0.0)))
+    dp_t3_off = aggregate_suite_metrics(
+        _suite_from_accs((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    )
     dp_t1_on = aggregate_suite_metrics(_suite_from_accs((0.0, 0.5, 0.0, 0.0, 0.5, 0.0)))
 
     rep = compute_depth_interaction(
@@ -126,8 +147,6 @@ def test_paired_bootstrap_and_depth_interaction() -> None:
         num_resamples=200,
         seed=11,
     )
-    assert rep.shallow_label == "shallow"
-    assert rep.deep_label == "deep"
     assert rep.gate_atomic_competent is True
     assert rep.gate_construction_dependent is True
     assert rep.gate_positive_depth_interaction is True

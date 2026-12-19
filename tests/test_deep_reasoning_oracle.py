@@ -79,7 +79,9 @@ def test_oracle_error_paths_ambiguous_infeasible_and_missing() -> None:
         _ = solve_world(w_bad_ev)
 
     # Uninitialized item in events
-    w_uninit = replace(w_bad_ev, ordered_events=(OrderedEvent(0, "noop", "Mary", "coin", "hall"),))
+    w_uninit = replace(
+        w_bad_ev, ordered_events=(OrderedEvent(0, "noop", "Mary", "coin", "hall"),)
+    )
     with pytest.raises(ValueError, match="never initialized"):
         _ = solve_world(w_uninit)
 
@@ -87,7 +89,9 @@ def test_oracle_error_paths_ambiguous_infeasible_and_missing() -> None:
 def test_validate_rendered_example_and_group_error_branches() -> None:
     tok = _load_tok()
     suite = build_deep_reasoning_suite(
-        DeepSuiteConfig("compositional_joins", split="template_transfer", difficulty=3, num_groups=2),
+        DeepSuiteConfig(
+            "compositional_joins", split="template_transfer", difficulty=3, num_groups=2
+        ),
         tok,
     )
     grp = suite.groups[0]
@@ -114,7 +118,15 @@ def test_validate_rendered_example_and_group_error_branches() -> None:
         validate_rendered_example(bad_ok_id, tok)
 
     # Background answer leakage
-    leaky_bg = BackgroundExcerpt("neutral_synthetic", "test", f"The {ex.world.correct_answer} sat there.", 6, (), (), "abc")
+    leaky_bg = BackgroundExcerpt(
+        "neutral_synthetic",
+        "test",
+        f"The {ex.world.correct_answer} sat there.",
+        6,
+        (),
+        (),
+        "abc",
+    )
     with pytest.raises(ValueError, match="Accidental entity/answer leak"):
         validate_rendered_example(replace(ex, background=leaky_bg), tok)
 
@@ -127,9 +139,17 @@ def test_validate_rendered_example_and_group_error_branches() -> None:
         validate_counterfactual_group(replace(grp, examples=(ex, ex)), tok)
 
     # Question text drift across twins
-    drifted = replace(grp.examples[2], question_text=grp.examples[2].question_text + " ")
+    drifted = replace(
+        grp.examples[2], question_text=grp.examples[2].question_text + " "
+    )
     with pytest.raises(ValueError, match="Question text drifted"):
-        validate_counterfactual_group(replace(grp, examples=(grp.examples[0], grp.examples[1], drifted, grp.examples[3])), tok)
+        validate_counterfactual_group(
+            replace(
+                grp,
+                examples=(grp.examples[0], grp.examples[1], drifted, grp.examples[3]),
+            ),
+            tok,
+        )
 
     # Counterfactual fails to flip answer (swap 0 and 2 so e0.ans == e2.ans while keeping 2 distinct answers overall)
     bad_flip = CounterfactualGroup(
@@ -157,7 +177,9 @@ def test_validate_rendered_example_and_group_error_branches() -> None:
 
 def test_heuristics_on_single_edge_and_no_event_branches() -> None:
     tok = _load_tok()
-    s1 = build_deep_reasoning_suite(DeepSuiteConfig("compositional_joins", difficulty=1, num_groups=2), tok)
+    s1 = build_deep_reasoning_suite(
+        DeepSuiteConfig("compositional_joins", difficulty=1, num_groups=2), tok
+    )
     h1 = evaluate_heuristic_baselines(s1.groups)
     assert h1.single_edge_oracle == pytest.approx(1.0)
     assert h1.first_candidate == pytest.approx(0.5)
@@ -167,13 +189,22 @@ def test_heuristics_on_single_edge_and_no_event_branches() -> None:
     # Equal-score tie branch (0.5) when prompt has neither candidate
     ex = s1.groups[0].examples[0]
     stripped = replace(ex, prompt="Empty neutral prompt.")
-    h_tie = evaluate_heuristic_baselines((replace(s1.groups[0], examples=(stripped, stripped)),))
+    h_tie = evaluate_heuristic_baselines(
+        (replace(s1.groups[0], examples=(stripped, stripped)),)
+    )
     assert h_tie.first_candidate == pytest.approx(0.5)
     assert h_tie.most_frequent_candidate == pytest.approx(0.5)
 
     # Latest-relevant fallback on state_updates with empty events
-    s_u = build_deep_reasoning_suite(DeepSuiteConfig("state_updates", difficulty=0, variant="ownership_transfer", num_groups=2), tok)
+    s_u = build_deep_reasoning_suite(
+        DeepSuiteConfig(
+            "state_updates", difficulty=0, variant="ownership_transfer", num_groups=2
+        ),
+        tok,
+    )
     ex_u = s_u.groups[0].examples[0]
     empty_ev_ex = replace(ex_u, world=replace(ex_u.world, ordered_events=()))
-    h_empty = evaluate_heuristic_baselines((replace(s_u.groups[0], examples=(empty_ev_ex, empty_ev_ex)),))
+    h_empty = evaluate_heuristic_baselines(
+        (replace(s_u.groups[0], examples=(empty_ev_ex, empty_ev_ex)),)
+    )
     assert h_empty.latest_relevant_assignment == pytest.approx(0.0)

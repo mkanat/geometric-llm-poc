@@ -45,8 +45,24 @@ def _load_tok() -> Tokenizer:
 
 def test_manifests_strictly_disjoint_and_single_bpe_token() -> None:
     tok = _load_tok()
-    dev_all = set(DEV_ANIMALS + DEV_PEOPLE + DEV_OBJECTS + DEV_CONTAINERS + DEV_LOCATIONS + DEV_VERBS + DEV_ADJS)
-    test_all = set(TEST_ANIMALS + TEST_PEOPLE + TEST_OBJECTS + TEST_CONTAINERS + TEST_LOCATIONS + TEST_VERBS + TEST_ADJS)
+    dev_all = set(
+        DEV_ANIMALS
+        + DEV_PEOPLE
+        + DEV_OBJECTS
+        + DEV_CONTAINERS
+        + DEV_LOCATIONS
+        + DEV_VERBS
+        + DEV_ADJS
+    )
+    test_all = set(
+        TEST_ANIMALS
+        + TEST_PEOPLE
+        + TEST_OBJECTS
+        + TEST_CONTAINERS
+        + TEST_LOCATIONS
+        + TEST_VERBS
+        + TEST_ADJS
+    )
     assert dev_all.isdisjoint(STEP23_ALL_SEEN_WORDS)
     assert test_all.isdisjoint(STEP23_ALL_SEEN_WORDS)
     assert dev_all.isdisjoint(test_all)
@@ -55,7 +71,9 @@ def test_manifests_strictly_disjoint_and_single_bpe_token() -> None:
     for w in sorted(dev_all | test_all):
         assert single_space_token_id(tok, w) >= 0
 
-    corpus = torch.tensor(tok.encode(" The coin and the coin sat near the hall.").ids, dtype=torch.long)
+    corpus = torch.tensor(
+        tok.encode(" The coin and the coin sat near the hall.").ids, dtype=torch.long
+    )
     freqs = token_frequencies_in_corpus(tok, ("coin", "hall"), corpus)
     assert freqs == {"coin": 2, "hall": 1}
 
@@ -67,7 +85,12 @@ def test_candidate_tokenization_error_branches() -> None:
     with pytest.raises(ValueError, match="Duplicate candidate token IDs"):
         _ = verify_candidate_tokenization(tok, "The item was", ("coin", "coin"))
     # Custom BPE tokenizer where appending `" b"` merges across the prompt boundary `"a"` -> `"a b"`
-    bpe_tok = Tokenizer(BPE(vocab={"a": 0, " ": 1, "b": 2, " b": 3, "a b": 4}, merges=[(" ", "b"), ("a", " b")]))
+    bpe_tok = Tokenizer(
+        BPE(
+            vocab={"a": 0, " ": 1, "b": 2, " b": 3, "a b": 4},
+            merges=[(" ", "b"), ("a", " b")],
+        )
+    )
     with pytest.raises(ValueError, match="altered prompt BPE boundary"):
         _ = verify_candidate_tokenization(bpe_tok, "a", ("b",))
 
@@ -80,28 +103,178 @@ def test_all_six_families_render_validate_and_cover_placements() -> None:
     val_docs = extract_val_documents(val_ids, tok, pool_split="test", max_docs=10)
 
     cfgs = [
-        DeepSuiteConfig("atomic", split="id_regression", num_groups=2, difficulty=1, num_paths=2),
-        DeepSuiteConfig("atomic", split="template_transfer", num_groups=5, difficulty=1, num_paths=2),
-        DeepSuiteConfig("long_retrieval", split="lexical_transfer", num_groups=2, difficulty=1, num_paths=2, target_length=96, distractor_mode="none"),
-        DeepSuiteConfig("long_retrieval", split="lexical_transfer", num_groups=2, difficulty=1, num_paths=2, target_length=96, distractor_mode="balanced_candidate_mentions", background_source="tinystories_val", relevant_pos_frac=0.5),
-        DeepSuiteConfig("long_retrieval", split="lexical_transfer", num_groups=2, difficulty=1, num_paths=2, target_length=10, background_source="neutral_synthetic"),
-        DeepSuiteConfig("compositional_joins", split="template_transfer", num_groups=2, difficulty=1, num_paths=2, variant="mixed_relation"),
-        DeepSuiteConfig("compositional_joins", split="template_transfer", num_groups=2, difficulty=3, num_paths=2, variant="mixed_relation"),
-        DeepSuiteConfig("compositional_joins", split="template_transfer", num_groups=2, difficulty=3, num_paths=2, variant="same_relation"),
-        DeepSuiteConfig("compositional_joins", split="template_transfer", num_groups=2, difficulty=3, num_paths=2, variant="mixed_direction"),
-        DeepSuiteConfig("compositional_joins", split="template_transfer", num_groups=2, difficulty=2, num_paths=2, variant="mixed_direction"),
-        DeepSuiteConfig("state_updates", split="template_transfer", num_groups=2, difficulty=2, num_paths=2, variant="explicit_reassignment"),
-        DeepSuiteConfig("state_updates", split="template_transfer", num_groups=2, difficulty=2, num_paths=2, variant="ownership_transfer"),
-        DeepSuiteConfig("state_updates", split="template_transfer", num_groups=2, difficulty=2, num_paths=2, variant="pronoun_transfer"),
-        DeepSuiteConfig("state_updates", split="template_transfer", num_groups=2, difficulty=2, num_paths=2, variant="composed_state"),
-        DeepSuiteConfig("recursive_syntax", split="structural_extrapolation", num_groups=2, difficulty=0, variant="center_embedded"),
-        DeepSuiteConfig("recursive_syntax", split="structural_extrapolation", num_groups=2, difficulty=2, variant="center_embedded"),
-        DeepSuiteConfig("recursive_syntax", split="structural_extrapolation", num_groups=2, difficulty=1, variant="pp_control"),
-        DeepSuiteConfig("recursive_syntax", split="structural_extrapolation", num_groups=2, difficulty=2, variant="flat_control"),
-        DeepSuiteConfig("recursive_syntax", split="structural_extrapolation", num_groups=2, difficulty=2, variant="right_branching"),
-        DeepSuiteConfig("distributed_composition", split="template_transfer", num_groups=2, difficulty=3, num_paths=2, target_length=140, background_source="tinystories_val", fact_placement="distributed"),
-        DeepSuiteConfig("distributed_composition", split="template_transfer", num_groups=2, difficulty=3, num_paths=2, target_length=140, background_source="tinystories_val", fact_placement="reverse_ordered"),
-        DeepSuiteConfig("distributed_composition", split="template_transfer", num_groups=2, difficulty=3, num_paths=2, target_length=140, background_source="tinystories_val", fact_placement="clustered"),
+        DeepSuiteConfig(
+            "atomic", split="id_regression", num_groups=2, difficulty=1, num_paths=2
+        ),
+        DeepSuiteConfig(
+            "atomic", split="template_transfer", num_groups=5, difficulty=1, num_paths=2
+        ),
+        DeepSuiteConfig(
+            "long_retrieval",
+            split="lexical_transfer",
+            num_groups=2,
+            difficulty=1,
+            num_paths=2,
+            target_length=96,
+            distractor_mode="none",
+        ),
+        DeepSuiteConfig(
+            "long_retrieval",
+            split="lexical_transfer",
+            num_groups=2,
+            difficulty=1,
+            num_paths=2,
+            target_length=96,
+            distractor_mode="balanced_candidate_mentions",
+            background_source="tinystories_val",
+            relevant_pos_frac=0.5,
+        ),
+        DeepSuiteConfig(
+            "long_retrieval",
+            split="lexical_transfer",
+            num_groups=2,
+            difficulty=1,
+            num_paths=2,
+            target_length=10,
+            background_source="neutral_synthetic",
+        ),
+        DeepSuiteConfig(
+            "compositional_joins",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=1,
+            num_paths=2,
+            variant="mixed_relation",
+        ),
+        DeepSuiteConfig(
+            "compositional_joins",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=3,
+            num_paths=2,
+            variant="mixed_relation",
+        ),
+        DeepSuiteConfig(
+            "compositional_joins",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=3,
+            num_paths=2,
+            variant="same_relation",
+        ),
+        DeepSuiteConfig(
+            "compositional_joins",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=3,
+            num_paths=2,
+            variant="mixed_direction",
+        ),
+        DeepSuiteConfig(
+            "compositional_joins",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=2,
+            num_paths=2,
+            variant="mixed_direction",
+        ),
+        DeepSuiteConfig(
+            "state_updates",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=2,
+            num_paths=2,
+            variant="explicit_reassignment",
+        ),
+        DeepSuiteConfig(
+            "state_updates",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=2,
+            num_paths=2,
+            variant="ownership_transfer",
+        ),
+        DeepSuiteConfig(
+            "state_updates",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=2,
+            num_paths=2,
+            variant="pronoun_transfer",
+        ),
+        DeepSuiteConfig(
+            "state_updates",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=2,
+            num_paths=2,
+            variant="composed_state",
+        ),
+        DeepSuiteConfig(
+            "recursive_syntax",
+            split="structural_extrapolation",
+            num_groups=2,
+            difficulty=0,
+            variant="center_embedded",
+        ),
+        DeepSuiteConfig(
+            "recursive_syntax",
+            split="structural_extrapolation",
+            num_groups=2,
+            difficulty=2,
+            variant="center_embedded",
+        ),
+        DeepSuiteConfig(
+            "recursive_syntax",
+            split="structural_extrapolation",
+            num_groups=2,
+            difficulty=1,
+            variant="pp_control",
+        ),
+        DeepSuiteConfig(
+            "recursive_syntax",
+            split="structural_extrapolation",
+            num_groups=2,
+            difficulty=2,
+            variant="flat_control",
+        ),
+        DeepSuiteConfig(
+            "recursive_syntax",
+            split="structural_extrapolation",
+            num_groups=2,
+            difficulty=2,
+            variant="right_branching",
+        ),
+        DeepSuiteConfig(
+            "distributed_composition",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=3,
+            num_paths=2,
+            target_length=140,
+            background_source="tinystories_val",
+            fact_placement="distributed",
+        ),
+        DeepSuiteConfig(
+            "distributed_composition",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=3,
+            num_paths=2,
+            target_length=140,
+            background_source="tinystories_val",
+            fact_placement="reverse_ordered",
+        ),
+        DeepSuiteConfig(
+            "distributed_composition",
+            split="template_transfer",
+            num_groups=2,
+            difficulty=3,
+            num_paths=2,
+            target_length=140,
+            background_source="tinystories_val",
+            fact_placement="clustered",
+        ),
     ]
     for c in cfgs:
         suite = build_deep_reasoning_suite(c, tok, val_docs=val_docs)
@@ -138,11 +311,21 @@ def test_balanced_transfer_shortcuts_under_55_pct() -> None:
                 evs = ex.world.ordered_events
                 transfers = [e for e in evs if e.event_kind == "transfer"]
                 assert all(e.actor != e.target for e in transfers)
-                q_it, ans, foil = ex.world.query.start_entity, ex.world.correct_answer, ex.world.foil_answer
-                init_p = next(e.target for e in evs if e.event_kind == "assign" and e.item == q_it)
+                q_it, ans, foil = (
+                    ex.world.query.start_entity,
+                    ex.world.correct_answer,
+                    ex.world.foil_answer,
+                )
+                init_p = next(
+                    e.target for e in evs if e.event_kind == "assign" and e.item == q_it
+                )
                 scores[0] += _score_shortcut_pred(init_p, ans, foil)
-                scores[1] += _score_shortcut_pred(transfers[-2 + (0 if evs[0].item == q_it else 1)].target, ans, foil)
-                scores[2] += _score_shortcut_pred([e for e in evs if e.item == q_it][-1].actor, ans, foil)
+                scores[1] += _score_shortcut_pred(
+                    transfers[-2 + (0 if evs[0].item == q_it else 1)].target, ans, foil
+                )
+                scores[2] += _score_shortcut_pred(
+                    [e for e in evs if e.item == q_it][-1].actor, ans, foil
+                )
                 ca = sum((e.actor == ans) + (e.target == ans) for e in evs)
                 cf = sum((e.actor == foil) + (e.target == foil) for e in evs)
                 scores[3] += 1.0 if ca > cf else (0.0 if cf > ca else 0.5)
@@ -154,7 +337,11 @@ def _score_v2_shortcuts(ex: RenderedExample) -> tuple[float, ...]:
     evs = ex.world.ordered_events
     transfers = [e for e in evs if e.event_kind == "transfer"]
     assert all(e.actor != e.target for e in transfers)
-    q_it, ans, foil = ex.world.query.start_entity, ex.world.correct_answer, ex.world.foil_answer
+    q_it, ans, foil = (
+        ex.world.query.start_entity,
+        ex.world.correct_answer,
+        ex.world.foil_answer,
+    )
     init_p = next(e.target for e in evs if e.event_kind == "assign" and e.item == q_it)
     last_t = transfers[-1]
     elim = (
@@ -193,14 +380,24 @@ def test_balanced_transfer_v2_blocks_final_transfer_elimination() -> None:
         scores = [0.0] * 6
         n_tot = 0
         for g in suite.groups:
-            t0 = [e for e in g.examples[0].world.ordered_events if e.event_kind == "transfer"][-1]
-            t2 = [e for e in g.examples[2].world.ordered_events if e.event_kind == "transfer"][-1]
+            t0 = [
+                e
+                for e in g.examples[0].world.ordered_events
+                if e.event_kind == "transfer"
+            ][-1]
+            t2 = [
+                e
+                for e in g.examples[2].world.ordered_events
+                if e.event_kind == "transfer"
+            ][-1]
             assert (t0.actor, t0.item, t0.target) == (t2.actor, t2.item, t2.target)
             for ex in g.examples:
                 for i, v in enumerate(_score_v2_shortcuts(ex)):
                     scores[i] += v
                 n_tot += 1
-        assert all(s / float(n_tot) <= 0.55 for s in scores), [s / float(n_tot) for s in scores]
+        assert all(s / float(n_tot) <= 0.55 for s in scores), [
+            s / float(n_tot) for s in scores
+        ]
 
 
 def test_order_overwrite_v3_blocks_unordered_shortcuts() -> None:
@@ -223,13 +420,25 @@ def test_order_overwrite_v3_blocks_unordered_shortcuts() -> None:
         n_tot = 0
         for g in suite.groups:
             # Twins must share the EXACT SAME unordered sentence multiset and identical final distractor
-            s0 = [s.strip() for s in g.examples[0].prompt.split("In the end")[0].split(".") if s.strip()]
-            s2 = [s.strip() for s in g.examples[2].prompt.split("In the end")[0].split(".") if s.strip()]
+            s0 = [
+                s.strip()
+                for s in g.examples[0].prompt.split("In the end")[0].split(".")
+                if s.strip()
+            ]
+            s2 = [
+                s.strip()
+                for s in g.examples[2].prompt.split("In the end")[0].split(".")
+                if s.strip()
+            ]
             assert sorted(s0) == sorted(s2)
             assert s0[-2:] == s2[-2:]
             for ex in g.examples:
                 assert len(ex.world.candidate_answers) == 5
-                q_it, ans, foil = ex.world.query.start_entity, ex.world.correct_answer, ex.world.foil_answer
+                q_it, ans, foil = (
+                    ex.world.query.start_entity,
+                    ex.world.correct_answer,
+                    ex.world.foil_answer,
+                )
                 sa = int(f"The {q_it} was given to {ans}." in ex.prompt)
                 sf = int(f"The {q_it} was given to {foil}." in ex.prompt)
                 unordered_hits += 1.0 if sa > sf else (0.0 if sf > sa else 0.5)

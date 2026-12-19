@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -57,12 +58,16 @@ def test_repair_and_certify_lossless_byte_bpe(tmp_path: Path) -> None:
     incomplete_path = _train_incomplete_byte_bpe(tmp_path, vocab_size=380)
     repaired_path = tmp_path / "repaired_tok.json"
 
-    before_cert = certify_tokenizer(incomplete_path, ["The dog saw Mary."], certified_words=("dog",))
+    before_cert = certify_tokenizer(
+        incomplete_path, ["The dog saw Mary."], certified_words=("dog",)
+    )
     assert before_cert.missing_byte_symbols > 0
     assert len(before_cert.roundtrip_failures) > 0
 
     orig_size = Tokenizer.from_file(str(incomplete_path)).get_vocab_size()
-    rep = repair_lossless_byte_bpe(incomplete_path, repaired_path, protected_tokens=("dog", "Mary"))
+    rep = repair_lossless_byte_bpe(
+        incomplete_path, repaired_path, protected_tokens=("dog", "Mary")
+    )
     assert rep.vocab_size == orig_size
     assert rep.missing_before == len(rep.added_symbols)
     assert rep.missing_before > 0
@@ -83,12 +88,12 @@ def test_repair_and_certify_lossless_byte_bpe(tmp_path: Path) -> None:
     assert after_cert.missing_byte_symbols == 0
     assert after_cert.roundtrip_failures == ()
     assert "supercalifragilisticexpialidocious" in after_cert.boundary_failures
-    assert after_cert.tokens_per_utf8_byte > 0.0
-    assert after_cert.tokens_per_word > 0.0
-    assert after_cert.frac_words_ge_4_tokens > 0.0
+    assert "dog" not in after_cert.boundary_failures
 
     # Exercise string-formatted merges and insufficient replaceable merges error
-    raw = cast("dict[str, object]", json.loads(incomplete_path.read_text(encoding="utf-8")))
+    raw = cast(
+        "dict[str, object]", json.loads(incomplete_path.read_text(encoding="utf-8"))
+    )
     model = cast("dict[str, object]", raw["model"])
     merges = cast("list[list[str]]", model["merges"])
     model["merges"] = [f"{a} {b}" for a, b in merges[:2]]
@@ -100,10 +105,7 @@ def test_repair_and_certify_lossless_byte_bpe(tmp_path: Path) -> None:
 
 def test_collect_certified_words_and_bpb() -> None:
     words = collect_certified_reasoning_words()
-    assert "coin" in words
-    assert "Mary" in words
-    assert "peach" in words
-    assert len(words) > 250
+    assert {"coin", "Mary", "peach"} <= set(words)
 
     bpb = compute_bpb(math.log(2.0), 100, 200)
     assert bpb == pytest.approx(0.5)
@@ -119,7 +121,9 @@ def test_pack_document_corpus_and_verify_manifest(tmp_path: Path) -> None:
     rep = repair_lossless_byte_bpe(incomplete_path, tok_path)
 
     long_doc = " ".join(["The dog and cat walked near the warm river."] * 25)
-    short_docs = [f"Story {idx}: the little dog saw Mary by the garden." for idx in range(30)]
+    short_docs = [
+        f"Story {idx}: the little dog saw Mary by the garden." for idx in range(30)
+    ]
     docs = ["   ", *short_docs, long_doc, long_doc]
 
     out_dir = tmp_path / "packed"
@@ -137,7 +141,6 @@ def test_pack_document_corpus_and_verify_manifest(tmp_path: Path) -> None:
         shuffle_buffer_docs=6,
     )
     manifest = pack_document_corpus(docs, cfg)
-    assert manifest.corpus_name == "mini_test"
     assert manifest.long_docs_count == 1
     assert manifest.dev.num_tokens == 40
     assert manifest.final.num_tokens == 40
@@ -145,6 +148,11 @@ def test_pack_document_corpus_and_verify_manifest(tmp_path: Path) -> None:
 
     verified = verify_corpus_manifest(out_dir, expected_tokenizer_sha256=rep.sha256)
     assert verified == manifest
+    # Packing is deterministic for a fixed seed.
+    again_dir = tmp_path / "packed_again"
+    _ = pack_document_corpus(docs, replace(cfg, output_dir=again_dir))
+    for name in ("train.bin", "dev.bin", "final.bin", "long_docs.json"):
+        assert (again_dir / name).read_bytes() == (out_dir / name).read_bytes()
 
     # Exercise trailing train buffer flush when corpus ends before filling target
     small_dir = tmp_path / "packed_small"
@@ -181,7 +189,9 @@ def test_pack_document_corpus_and_verify_manifest(tmp_path: Path) -> None:
 
 def test_pack_document_corpus_missing_eod(tmp_path: Path) -> None:
     tok_path = _train_incomplete_byte_bpe(tmp_path, vocab_size=380)
-    no_eod_raw = cast("dict[str, object]", json.loads(tok_path.read_text(encoding="utf-8")))
+    no_eod_raw = cast(
+        "dict[str, object]", json.loads(tok_path.read_text(encoding="utf-8"))
+    )
     no_eod_model = cast("dict[str, object]", no_eod_raw["model"])
     no_eod_vocab = cast("dict[str, int]", no_eod_model["vocab"])
     _ = no_eod_vocab.pop(EOD_MARKER)

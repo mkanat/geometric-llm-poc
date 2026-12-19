@@ -27,7 +27,9 @@ from aro.observer import (
 def test_orthogonal_frame_bank_arbitrary_n(spatial_dim: int) -> None:
     seed_all(spatial_dim)
     num_axes = min(6, spatial_dim)
-    bank = OrthogonalFrameBank(num_axes=num_axes, spatial_dim=spatial_dim, learn_lengths=True)
+    bank = OrthogonalFrameBank(
+        num_axes=num_axes, spatial_dim=spatial_dim, learn_lengths=True
+    )
     assert bank.orthogonality_defect() < 1e-5
 
     bank_unit = OrthogonalFrameBank(
@@ -74,7 +76,9 @@ def test_bipolar_axis_bank_free_angles() -> None:
     assert bank.axes().shape == (3, 6)
     assert math.isclose(bank.angle_between_deg(0, 1), 35.0, abs_tol=1e-4)
     assert math.isclose(bank.angle_between_deg(0, 2), 90.0, abs_tol=1e-4)
-    assert math.isclose(bank.mean_off_diagonal_angle_deg(), (35.0 + 90.0 + 90.0) / 3.0, abs_tol=1e-4)
+    assert math.isclose(
+        bank.mean_off_diagonal_angle_deg(), (35.0 + 90.0 + 90.0) / 3.0, abs_tol=1e-4
+    )
 
     bank_single = BipolarAxisBank(num_axes=1, spatial_dim=4)
     assert math.isclose(bank_single.mean_off_diagonal_angle_deg(), 0.0, abs_tol=1e-6)
@@ -105,7 +109,10 @@ def test_axiom_energy_functions() -> None:
     c2_pt = torch.tensor([[2.0, 0.0]])
     d2_pt = torch.tensor([[0.0, 2.0]])
     assert float(flatness_energy(c_pt, d_pt, c2_pt, d2_pt).item()) < 1e-12
-    assert float(flatness_energy(c_pt, d_pt, c2_pt, torch.tensor([[0.0, 2.5]])).item()) > 0.01
+    assert (
+        float(flatness_energy(c_pt, d_pt, c2_pt, torch.tensor([[0.0, 2.5]])).item())
+        > 0.01
+    )
 
     # Roundness bisector (§23)
     assert float(roundness_energy(a, c, b_off).item()) < 1e-12
@@ -132,7 +139,11 @@ def test_observer_workspace_sim_equivariance_with_relaxation() -> None:
         )
         ws = ObserverWorkspace(cfg).double()
         x = torch.randn(2, 4, 6, 8, dtype=torch.float64)
-        s = torch.randn(2, 4, scalar_dim, dtype=torch.float64) if scalar_dim > 0 else None
+        s = (
+            torch.randn(2, 4, scalar_dim, dtype=torch.float64)
+            if scalar_dim > 0
+            else None
+        )
 
         res = ws.forward(x, s)
         assert res.x_all.shape == (2, 6, 6, 8)
@@ -144,9 +155,15 @@ def test_observer_workspace_sim_equivariance_with_relaxation() -> None:
         res_t = ws.forward((x * lam) @ rot.T + shift, s)
         expected = (res.x_all * lam) @ rot.T + shift
         assert float((res_t.x_all - expected).abs().max().item()) < 1e-10
-        assert float(
-            (res_t.non_coincidence_energy - res.non_coincidence_energy).abs().max().item()
-        ) < 1e-10
+        assert (
+            float(
+                (res_t.non_coincidence_energy - res.non_coincidence_energy)
+                .abs()
+                .max()
+                .item()
+            )
+            < 1e-10
+        )
 
 
 def test_relax_bipolar_ordering_transitivity_and_cycle_contradiction() -> None:
@@ -158,8 +175,12 @@ def test_relax_bipolar_ordering_transitivity_and_cycle_contradiction() -> None:
     assert energy_ok < 1e-2
     for i in range(6):
         for j in range(i + 2, 6):
-            d_pos = float(safe_sqrt(((pts_ok[j] - (pts_ok[i] + axis_ok)) ** 2).sum()).item())
-            d_neg = float(safe_sqrt(((pts_ok[j] - (pts_ok[i] - axis_ok)) ** 2).sum()).item())
+            d_pos = float(
+                safe_sqrt(((pts_ok[j] - (pts_ok[i] + axis_ok)) ** 2).sum()).item()
+            )
+            d_neg = float(
+                safe_sqrt(((pts_ok[j] - (pts_ok[i] - axis_ok)) ** 2).sum()).item()
+            )
             assert d_pos < d_neg
 
     # Contradictory 3-cycle: Alice < Bob < Zed < Alice (using default config branch too)

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import math
-from contextlib import nullcontext
+from collections import Counter
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
@@ -37,7 +37,12 @@ from aro.data.phase3_corpus import (
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
-from aro.nn_utils import build_adamw, configure_highest_precision, seed_all
+from aro.nn_utils import (
+    backward_loss,
+    build_adamw,
+    configure_highest_precision,
+    seed_all,
+)
 from aro.qualify import (
     ParityExecutionPair,
     cross_eval_prob_matrix,
@@ -78,11 +83,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from aro.train.phase3_eval import EditControlPair, ExactPanelEvalResult
     from aro.train.train_lm import StridedBlock
 
 
-def test_phase3_tokenizer_byte_exact_and_prefix_truncation(tmp_path: Path) -> None:
-    """Verify exact UTF-8 byte prefixing, literal EOD handling, and partial multibyte counts."""
+def test_exact_utf8_byte_prefix_never_splits_characters() -> None:
     with pytest.raises(ValueError, match="positive"):
         _ = collect_exact_utf8_byte_prefix(["a"], 0)
     sel, used = collect_exact_utf8_byte_prefix(["", "ab\U0001f680", "more"], 4)
@@ -91,6 +96,9 @@ def test_phase3_tokenizer_byte_exact_and_prefix_truncation(tmp_path: Path) -> No
     assert collect_exact_utf8_byte_prefix(["abcd", "efgh"], 4) == (["abcd"], 4)
     assert collect_exact_utf8_byte_prefix(["\U0001f680"], 2) == ([], 0)
 
+
+def test_phase3_tokenizer_byte_exact_roundtrip_and_literal_eod(tmp_path: Path) -> None:
+    """Verify byte-exact decoding, literal EOD text handling, and per-token UTF-8 byte counts."""
     with pytest.raises(ValueError, match="zero bytes"):
         _ = train_phase3_byte_bpe(["", ""], tmp_path / "empty.json", vocab_size=300)
 
@@ -101,14 +109,18 @@ def test_phase3_tokenizer_byte_exact_and_prefix_truncation(tmp_path: Path) -> No
     ] * 10
     tok_path = tmp_path / "p3_bpe.json"
     rep, byte_lens = train_phase3_byte_bpe(
-        docs, tok_path, vocab_size=320, max_utf8_bytes=4096, extra_roundtrip_texts=["  <|endoftext|>  "]
+        docs,
+        tok_path,
+        vocab_size=320,
+        max_utf8_bytes=4096,
+        extra_roundtrip_texts=["  <|endoftext|>  "],
     )
     assert rep.missing_byte_symbols == 0
     assert rep.roundtrip_failures == ()
     assert rep.partial_multibyte_verified is True
     assert rep.eod_token_id == 0
     assert byte_lens[0] == 0
-    assert len(byte_level_unicode_to_byte()) == 256
+    assert sorted(byte_level_unicode_to_byte().values()) == list(range(256))
 
     tok = load_phase3_tokenizer(tok_path)
     btab = token_id_byte_table(tok)
@@ -118,12 +130,32 @@ def test_phase3_tokenizer_byte_exact_and_prefix_truncation(tmp_path: Path) -> No
     assert 0 not in ids
     assert decode_token_ids_to_bytes(ids, btab) == sample.encode("utf-8")
     assert sum(byte_lens[i] for i in ids) == len(sample.encode("utf-8"))
-    assert len(verify_byte_roundtrip_cases(tok, ["abc"], eod_id=0, byte_table=btab, byte_lengths=[0] * len(byte_lens))) == 1
+    assert (
+        verify_byte_roundtrip_cases(
+            tok, [sample], eod_id=0, byte_table=btab, byte_lengths=byte_lens
+        )
+        == ()
+    )
+    # Wrong per-token byte lengths are reported as a round-trip failure.
+    assert (
+        len(
+            verify_byte_roundtrip_cases(
+                tok,
+                ["abc"],
+                eod_id=0,
+                byte_table=btab,
+                byte_lengths=[0] * len(byte_lens),
+            )
+        )
+        == 1
+    )
     no_eod = Tokenizer(models.BPE())
     no_eod.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     no_eod.train_from_iterator(
         ["hello"],
-        trainer=trainers.BpeTrainer(vocab_size=260, initial_alphabet=pre_tokenizers.ByteLevel.alphabet()),
+        trainer=trainers.BpeTrainer(
+            vocab_size=260, initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
+        ),
     )
     assert len(token_id_byte_table(no_eod)) == no_eod.get_vocab_size()
 
@@ -138,22 +170,49 @@ def test_phase3_dedup_leakage_and_prose_screen() -> None:
     near = "The quick brown fox jumps over the lazy dog near the quiet river bank every evening."
     other = "Quantum mechanics describes wave functions and operators in complex Hilbert spaces."
     raw_docs = [
-        Phase3RawDoc("d0", "s0", "https://a.example/0", base, normalized_content_sha256(base)),
-        Phase3RawDoc("d1", "s0", "", "diff same src", normalized_content_sha256("diff same src")),
-        Phase3RawDoc("d2", "s2", "https://a.example/0", "diff same url", normalized_content_sha256("diff same url")),
-        Phase3RawDoc("d3", "s3", "https://a.example/3", "  " + base.upper(), normalized_content_sha256(base)),
-        Phase3RawDoc("d4", "s4", "https://a.example/4", near, normalized_content_sha256(near)),
-        Phase3RawDoc("d5", "s5", "https://a.example/5", other, normalized_content_sha256(other)),
+        Phase3RawDoc(
+            "d0", "s0", "https://a.example/0", base, normalized_content_sha256(base)
+        ),
+        Phase3RawDoc(
+            "d1", "s0", "", "diff same src", normalized_content_sha256("diff same src")
+        ),
+        Phase3RawDoc(
+            "d2",
+            "s2",
+            "https://a.example/0",
+            "diff same url",
+            normalized_content_sha256("diff same url"),
+        ),
+        Phase3RawDoc(
+            "d3",
+            "s3",
+            "https://a.example/3",
+            "  " + base.upper(),
+            normalized_content_sha256(base),
+        ),
+        Phase3RawDoc(
+            "d4", "s4", "https://a.example/4", near, normalized_content_sha256(near)
+        ),
+        Phase3RawDoc(
+            "d5", "s5", "https://a.example/5", other, normalized_content_sha256(other)
+        ),
         Phase3RawDoc("d6", "", "", "tiny", normalized_content_sha256("tiny")),
     ]
-    crep = cluster_near_duplicates(raw_docs, jaccard_threshold=0.75, num_perm=64, num_bands=16)
+    crep = cluster_near_duplicates(
+        raw_docs, jaccard_threshold=0.75, num_perm=64, num_bands=16
+    )
     assert crep.exact_merges == 3
     assert crep.verified_jaccard_merges == 1
     assert len(set(crep.cluster_ids[:5])) == 1
     assert crep.cluster_ids[5] != crep.cluster_ids[0]
-    assert len(deterministic_cluster_sort_key("c0")) == 64
+    assert deterministic_cluster_sort_key("c0") == deterministic_cluster_sort_key("c0")
+    assert deterministic_cluster_sort_key("c0") != deterministic_cluster_sort_key(
+        "c0", salt="other"
+    )
 
-    clean = audit_split_leakage({"train": [raw_docs[0]], "dev": [raw_docs[5]]}, historical_hashes={"deadbeef"})
+    clean = audit_split_leakage(
+        {"train": [raw_docs[0]], "dev": [raw_docs[5]]}, historical_hashes={"deadbeef"}
+    )
     assert clean.passed is True
     dirty = audit_split_leakage(
         {"train": [raw_docs[0]], "dev": [raw_docs[3]]},
@@ -167,7 +226,10 @@ def test_phase3_dedup_leakage_and_prose_screen() -> None:
 
     assert classify_prose_span("").is_clean_prose is False
     assert classify_prose_span("   \n\n  ").is_clean_prose is False
-    assert classify_prose_span("CHAPTER ONE\nIII\nSection ...... 12\n").is_clean_prose is False
+    assert (
+        classify_prose_span("CHAPTER ONE\nIII\nSection ...... 12\n").is_clean_prose
+        is False
+    )
     prose = (
         "In the nineteenth century, botanists observed that leaves absorb light and produce sugars. "
         "Careful experiments later mapped every step of the metabolic pathway in chloroplasts."
@@ -180,7 +242,9 @@ def test_phase3_pack_save_load_eval_panel(tmp_path: Path) -> None:
     t0 = "The quick brown fox jumps over the lazy dog near the quiet river."
     t1 = "Quantum mechanics describes wave functions in complex Hilbert spaces."
     tok_path = tmp_path / "tok.json"
-    rep, blens = train_phase3_byte_bpe([t0, t1] * 10, tok_path, vocab_size=300, max_utf8_bytes=4096)
+    rep, blens = train_phase3_byte_bpe(
+        [t0, t1] * 10, tok_path, vocab_size=300, max_utf8_bytes=4096
+    )
     tok = load_phase3_tokenizer(tok_path)
     docs = [
         Phase3RawDoc("empty", "", "", "", ""),
@@ -189,14 +253,20 @@ def test_phase3_pack_save_load_eval_panel(tmp_path: Path) -> None:
     ]
     with pytest.raises(ValueError, match="positive"):
         _ = pack_exact_eval_panel(docs, tok, blens, target_text_tokens=0, eod_id=0)
-    full_panel, nt_all, _ = pack_exact_eval_panel(docs, tok, blens, target_text_tokens=500, eod_id=rep.eod_token_id)
+    full_panel, nt_all, _ = pack_exact_eval_panel(
+        docs, tok, blens, target_text_tokens=500, eod_id=rep.eod_token_id
+    )
     assert len(full_panel) == 2
     assert nt_all < 500
-    panel, nt, nb = pack_exact_eval_panel(docs, tok, blens, target_text_tokens=20, eod_id=rep.eod_token_id)
+    panel, nt, nb = pack_exact_eval_panel(
+        docs, tok, blens, target_text_tokens=20, eod_id=rep.eod_token_id
+    )
     assert nt == 20
     assert nb == sum(d.num_utf8_bytes for d in panel)
     p_path = tmp_path / "panel.json"
-    _ = save_exact_eval_panel(p_path, panel, eod_id=0, tokenizer_sha256=rep.tokenizer_sha256)
+    _ = save_exact_eval_panel(
+        p_path, panel, eod_id=0, tokenizer_sha256=rep.tokenizer_sha256
+    )
     loaded = load_exact_eval_panel(p_path)
     assert loaded[1] == 0
     assert loaded[2] == rep.tokenizer_sha256
@@ -205,99 +275,186 @@ def test_phase3_pack_save_load_eval_panel(tmp_path: Path) -> None:
     tok.encode_special_tokens = False
     with pytest.raises(ValueError, match="boundary eod_id"):
         _ = pack_exact_eval_panel(
-            [Phase3RawDoc("bad", "sb", "", "a <|endoftext|> b", "h")], tok, blens, target_text_tokens=10, eod_id=0
+            [Phase3RawDoc("bad", "sb", "", "a <|endoftext|> b", "h")],
+            tok,
+            blens,
+            target_text_tokens=10,
+            eod_id=0,
         )
 
 
-def test_exact_doc_panel_eval_matches_serial_and_bootstrap() -> None:
-    """Verify batched exact-byte eval matches serial reference on ARO and GPT + ratio bootstrap."""
+_PANEL_DOCS = (
+    ExactEvalDocument("d0", "s0", "h0", tuple(range(1, 14)), 13, 26),
+    ExactEvalDocument("d1", "s1", "h1", tuple(range(2, 9)), 7, 14),
+)
+
+
+@pytest.fixture(scope="module")
+def panel_models() -> tuple[AROLanguageModel, StandardGPTBaseline]:
     seed_all(0)
-    dev = torch.device("cpu")
     aro = AROLanguageModel(
         AROLMConfig(
-            vocab_size=32, max_seq_len=64, num_channels=4, spatial_dim=4, n_layers=2, n_heads=2,
-            scalar_dim=8, time_ruler_mode="linear", attn_kernel="algebraic", gate_mode="algebraic",
-            readout_mode="alg_gap", use_witness=True, witness_heads=1, witness_match_channels=2,
+            vocab_size=32,
+            max_seq_len=64,
+            num_channels=4,
+            spatial_dim=4,
+            n_layers=2,
+            n_heads=2,
+            scalar_dim=8,
+            time_ruler_mode="linear",
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+            use_witness=True,
+            witness_heads=1,
+            witness_match_channels=2,
         )
     )
-    gpt = StandardGPTBaseline(GPTConfig(vocab_size=32, max_seq_len=64, d_model=16, n_heads=2, n_layers=2))
-    blens = [0] + [2] * 31
-    docs = [
-        ExactEvalDocument("d0", "s0", "h0", tuple(range(1, 14)), 13, 26),
-        ExactEvalDocument("d1", "s1", "h1", tuple(range(2, 9)), 7, 14),
-    ]
+    gpt = StandardGPTBaseline(
+        GPTConfig(vocab_size=32, max_seq_len=64, d_model=16, n_heads=2, n_layers=2)
+    )
+    return aro, gpt
+
+
+def test_exact_doc_panel_eval_matches_serial_reference(
+    panel_models: tuple[AROLanguageModel, StandardGPTBaseline],
+) -> None:
+    """Batched exact-byte eval matches the one-window-at-a-time serial reference on ARO and GPT."""
+    dev = torch.device("cpu")
     top_mask = torch.zeros(32, dtype=torch.bool)
     top_mask[:8] = True
-    cfg = ExactPanelEvalConfig(eod_id=0, seq_len=8, batch_windows=2, top256_mask=top_mask)
-
-    for model in (aro, gpt):
-        fast = evaluate_exact_doc_panel(model, docs, cfg, device=dev)
-        serial = evaluate_exact_doc_panel_serial(model, docs, eod_id=0, device=dev, seq_len=8)
+    cfg = ExactPanelEvalConfig(
+        eod_id=0, seq_len=8, batch_windows=2, top256_mask=top_mask
+    )
+    for model in panel_models:
+        fast = evaluate_exact_doc_panel(model, _PANEL_DOCS, cfg, device=dev)
+        serial = evaluate_exact_doc_panel_serial(
+            model, _PANEL_DOCS, eod_id=0, device=dev, seq_len=8
+        )
         assert fast.num_text_targets == 20
         assert fast.num_utf8_bytes == 40
-        assert abs(fast.nll - serial.nll) < 1e-6
-        assert abs(fast.bpb - serial.bpb) < 1e-6
-        assert abs(fast.ppl - math.exp(fast.nll)) < 1e-6
+        assert fast.nll == pytest.approx(serial.nll, abs=1e-6)
+        assert fast.bpb == pytest.approx(serial.bpb, abs=1e-6)
+        assert fast.bpb == pytest.approx(fast.nll * 20 / (40 * math.log(2)), rel=1e-9)
+        assert fast.ppl == pytest.approx(math.exp(fast.nll), abs=1e-6)
         assert math.isclose(fast.top1_acc, serial.top1_acc, abs_tol=1e-12)
 
-    sliced = slice_exact_panel_targets(docs, blens, max_targets=15)
+
+def test_exact_doc_panel_frequency_strata_partition_targets(
+    panel_models: tuple[AROLanguageModel, StandardGPTBaseline],
+) -> None:
+    aro = panel_models[0]
+    dev = torch.device("cpu")
+
+    def _eval(mask: torch.Tensor) -> ExactPanelEvalResult:
+        return evaluate_exact_doc_panel(
+            aro,
+            _PANEL_DOCS,
+            ExactPanelEvalConfig(eod_id=0, seq_len=8, top256_mask=mask),
+            device=dev,
+        )
+
+    all_freq = _eval(torch.ones(32, dtype=torch.bool))
+    all_rare = _eval(torch.zeros(32, dtype=torch.bool))
+    assert all_freq.rare_nll == pytest.approx(0.0, abs=1e-12)
+    assert all_rare.freq_nll == pytest.approx(0.0, abs=1e-12)
+    assert all_freq.freq_nll == pytest.approx(all_freq.nll, rel=1e-9)
+    assert all_rare.rare_nll == pytest.approx(all_rare.nll, rel=1e-9)
+
+
+def test_exact_doc_panel_target_caps_respect_document_boundaries(
+    panel_models: tuple[AROLanguageModel, StandardGPTBaseline],
+) -> None:
+    aro = panel_models[0]
+    dev = torch.device("cpu")
+    blens = [0] + [2] * 31
+    sliced = slice_exact_panel_targets(_PANEL_DOCS, blens, max_targets=15)
     assert sum(d.num_text_targets for d in sliced) == 15
     assert sliced[1].num_utf8_bytes == 4
-    assert len(slice_exact_panel_targets(docs, blens, max_targets=13)) == 1
+    assert len(slice_exact_panel_targets(_PANEL_DOCS, blens, max_targets=13)) == 1
     with pytest.raises(ValueError, match="positive"):
-        _ = slice_exact_panel_targets(docs, blens, max_targets=0)
-    with pytest.raises(ValueError, match="positive"):
-        _ = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=0), device=dev)
+        _ = slice_exact_panel_targets(_PANEL_DOCS, blens, max_targets=0)
+    for cap in (13, 20):
+        res = evaluate_exact_doc_panel(
+            aro,
+            _PANEL_DOCS,
+            ExactPanelEvalConfig(eod_id=0, max_targets=cap),
+            device=dev,
+        )
+        assert res.num_text_targets == cap
     with pytest.raises(ValueError, match="document boundary"):
-        _ = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, max_targets=5), device=dev)
-    assert evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, max_targets=13), device=dev).num_text_targets == 13
-    assert evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, max_targets=20), device=dev).num_text_targets == 20
-    assert math.isclose(
-        evaluate_exact_doc_panel(
-            aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8, top256_mask=torch.ones(32, dtype=torch.bool)), device=dev
-        ).rare_nll,
-        0.0,
-        abs_tol=1e-12,
-    )
-    assert math.isclose(
-        evaluate_exact_doc_panel(
-            aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8, top256_mask=torch.zeros(32, dtype=torch.bool)), device=dev
-        ).freq_nll,
-        0.0,
-        abs_tol=1e-12,
-    )
+        _ = evaluate_exact_doc_panel(
+            aro, _PANEL_DOCS, ExactPanelEvalConfig(eod_id=0, max_targets=5), device=dev
+        )
+    with pytest.raises(ValueError, match="positive"):
+        _ = evaluate_exact_doc_panel(
+            aro, _PANEL_DOCS, ExactPanelEvalConfig(eod_id=0, seq_len=0), device=dev
+        )
     with pytest.raises(ValueError, match="at least one"):
-        _ = evaluate_exact_doc_panel(aro, [], ExactPanelEvalConfig(eod_id=0), device=dev)
+        _ = evaluate_exact_doc_panel(
+            aro, [], ExactPanelEvalConfig(eod_id=0), device=dev
+        )
 
-    fa = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=dev)
-    fb = evaluate_exact_doc_panel(gpt, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=dev)
+
+def test_paired_doc_ratio_bootstrap_matches_point_difference(
+    panel_models: tuple[AROLanguageModel, StandardGPTBaseline],
+) -> None:
+    aro, gpt = panel_models
+    dev = torch.device("cpu")
+    fa = evaluate_exact_doc_panel(
+        aro, _PANEL_DOCS, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=dev
+    )
+    fb = evaluate_exact_doc_panel(
+        gpt, _PANEL_DOCS, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=dev
+    )
     boot = paired_doc_ratio_bootstrap(fa.docs, fb.docs, num_resamples=100, seed=42)
-    assert abs(boot["diff_nll"] - (fa.nll - fb.nll)) < 1e-12
+    assert boot["diff_nll"] == pytest.approx(fa.nll - fb.nll, abs=1e-12)
     assert boot["diff_bpb_ci95_lo"] <= boot["diff_bpb"] <= boot["diff_bpb_ci95_hi"]
+    assert boot == paired_doc_ratio_bootstrap(
+        fa.docs, fb.docs, num_resamples=100, seed=42
+    )
     with pytest.raises(ValueError, match="identically aligned"):
         _ = paired_doc_ratio_bootstrap([], fb.docs)
     with pytest.raises(ValueError, match="Mismatched"):
-        _ = paired_doc_ratio_bootstrap([ExactDocScore("x", 1, 2, 1.0)], [ExactDocScore("y", 1, 2, 1.0)])
+        _ = paired_doc_ratio_bootstrap(
+            [ExactDocScore("x", 1, 2, 1.0)], [ExactDocScore("y", 1, 2, 1.0)]
+        )
 
 
 def test_paired_bpb_across_tokenizers() -> None:
     """Match the bytes actually scored, even for a prefix ending mid-character."""
     seed_all(42)
-    model = AROLanguageModel(AROLMConfig(
-        vocab_size=32, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2, scalar_dim=8,
-    ))
-    cfg = ExactPanelEvalConfig(eod_id=0, seq_len=4, byte_table=(b"", b"a", b"\xc3", b"a\xc3", b"b\xc3"))
+    model = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=32,
+            num_channels=4,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=8,
+        )
+    )
+    cfg = ExactPanelEvalConfig(
+        eod_id=0, seq_len=4, byte_table=(b"", b"a", b"\xc3", b"a\xc3", b"b\xc3")
+    )
     doc = ExactEvalDocument("prefix", "src", "same", (1, 2), 2, 2)
 
     def score(d: ExactEvalDocument) -> tuple[ExactDocScore, ...]:
-        return evaluate_exact_doc_panel(model, [d], cfg, device=torch.device("cpu")).docs
+        return evaluate_exact_doc_panel(
+            model, [d], cfg, device=torch.device("cpu")
+        ).docs
 
     a = score(doc)
     b = score(replace(doc, token_ids=(3,), num_text_targets=1))
     result = paired_doc_ratio_bootstrap(a, b, bpb_only=True)
     assert not any("nll" in key for key in result)
     expected = (a[0].sum_nll - b[0].sum_nll) / (2 * math.log(2))
-    assert result["diff_bpb"] == result["diff_bpb_ci95_lo"] == result["diff_bpb_ci95_hi"] == expected
+    assert (
+        result["diff_bpb"]
+        == result["diff_bpb_ci95_lo"]
+        == result["diff_bpb_ci95_hi"]
+        == expected
+    )
     with pytest.raises(ValueError, match="target counts"):
         _ = paired_doc_ratio_bootstrap(a, b)
     other = score(replace(doc, token_ids=(4,), num_text_targets=1))
@@ -320,63 +477,40 @@ def test_paired_bpb_across_tokenizers() -> None:
         _ = score(replace(doc, token_ids=(0, 1)))
 
 
-def test_step2_strata_and_causal_edits() -> None:
-    """Test Step 2 strata classification, answer-blind swaps, and target bigram removal."""
-    span = [1, 2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 10, 11, 12, 13, 14, 15, 2, 3, 9, 3, 10, 2, 99]
-    strata = classify_long_target_strata(span, base_len=6, long_len=20, n_targets=4)
-    assert strata[0].category == "neither_bigram"
-    assert strata[1].category == "distant_bigram_only"
-    assert strata[3].in_distant_unigram is False
-    span2 = [1, 5, 6, 2, 3, 4, 5, 6, 7, 8, 9, 10, 5, 6, 7, 11, 12, 5, 6, 5, 6, 12]
-    assert classify_long_target_strata(span2, base_len=6, long_len=20, n_targets=2)[0].category == "both_bigram"
-    span3 = [1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 5, 6, 18, 19, 5, 6]
-    assert classify_long_target_strata(span3, base_len=6, long_len=20, n_targets=1)[0].category == "recent_bigram_only"
-    with pytest.raises(ValueError, match="Span length"):
-        _ = classify_long_target_strata([1, 2, 3], base_len=2, long_len=4, n_targets=2)
-
-    # Include repeated tokens across quartiles so exact (pos_quartile, freq_bucket) sham bins exist.
-    d_pref = [
-        10, 2, 3, 11, 12, 11, 13, 14, 15, 2, 3, 16, 17, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27
-    ]
-    ab = answer_blind_successor_edit(d_pref, prev_tok=2, seed=42, max_swaps=8)
-    assert ab.feasible is True
-    assert ab.num_swaps >= 1
-    assert sorted(ab.edited_d) == sorted(d_pref)
-    assert sorted(ab.sham_d) == sorted(d_pref)
-    assert ab.edited_d[0] == d_pref[0]
-    assert ab.edited_d[-1] == d_pref[-1]
-    assert answer_blind_successor_edit(d_pref, prev_tok=2, seed=42, max_swaps=1).num_swaps == 1
-    assert answer_blind_successor_edit([1, 2, 3], prev_tok=1, seed=0).feasible is False
-    # Exercise tight sham pools, adjacent skips, no-partner skip, and freq>=5 bucket
-    ab_tight = answer_blind_successor_edit([1, 2, 3, 2, 3, 4, 4, 4, 4, 4, 5], prev_tok=2, seed=1, max_swaps=4)
-    assert ab_tight.original_matches == 2
-    ab_nopart = answer_blind_successor_edit([1, 2, 3, 2, 3, 2, 3, 2], prev_tok=2, seed=1, max_swaps=4)
-    assert ab_nopart.num_swaps == 0
-    ab_one_sham = answer_blind_successor_edit([1, 2, 3, 9, 2, 4, 2, 5, 8], prev_tok=2, seed=2, max_swaps=4)
-    assert ab_one_sham.feasible is False
-    ab_two_exhaust = answer_blind_successor_edit(
-        [1, 2, 3, 9, 2, 4, 2, 7, 8, 2, 5, 1], prev_tok=2, seed=3, max_swaps=4
-    )
-    assert ab_two_exhaust.original_matches >= 2
-
-    tc = target_conditioned_bigram_removal(d_pref, prev_tok=2, target_tok=3, seed=42)
-    assert tc.feasible is True
-    assert tc.original_matches == 2
-    assert tc.edited_matches == 0
-    assert tc.sham_matches == 2
-    assert sorted(tc.edited_d) == sorted(d_pref)
-    assert sorted(tc.sham_d) == sorted(d_pref)
-    tc_zero = target_conditioned_bigram_removal(d_pref, prev_tok=99, target_tok=3, seed=42)
-    assert tc_zero.feasible is True
-    assert tc_zero.num_swaps == 0
-    assert target_conditioned_bigram_removal([2, 3, 4], prev_tok=2, target_tok=3, seed=42).feasible is False
-    assert target_conditioned_bigram_removal([2, 3, 2, 3, 2, 3], prev_tok=2, target_tok=3, seed=42, max_attempts=4).feasible is False
-    assert target_conditioned_bigram_removal([2, 3, 2, 4, 2], prev_tok=2, target_tok=3, seed=1).feasible is False
+_D_PREF = (
+    10,
+    2,
+    3,
+    11,
+    12,
+    11,
+    13,
+    14,
+    15,
+    2,
+    3,
+    16,
+    17,
+    16,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+)
 
 
-def _changed_hist(orig: list[int], mod: tuple[int, ...]) -> dict[tuple[int, int], int]:
+def _changed_hist(
+    orig: Sequence[int], mod: Sequence[int]
+) -> dict[tuple[int, int], int]:
+    """Histogram of changed positions by (position quartile, original-token frequency bucket)."""
     n = len(orig)
-    counts = {tok: orig.count(tok) for tok in set(orig)}
+    counts = Counter(orig)
     out: dict[tuple[int, int], int] = {}
     for idx, (old, new) in enumerate(zip(orig, mod, strict=True)):
         if old != new:
@@ -387,36 +521,150 @@ def _changed_hist(orig: list[int], mod: tuple[int, ...]) -> dict[tuple[int, int]
     return out
 
 
-def test_step2_exact_sham_histogram_parity_and_negatives() -> None:
-    """Verify exact changed-position (quartile, freq) histogram parity & rejection of unmatched/identical swaps."""
-    d_pref = [
-        10, 2, 3, 11, 12, 11, 13, 14, 15, 2, 3, 16, 17, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27
+def _assert_matched_edit(orig: Sequence[int], pair: EditControlPair) -> None:
+    """Edit and sham are multiset-preserving swaps that touch identically distributed positions."""
+    assert sorted(pair.edited_d) == sorted(orig)
+    assert sorted(pair.sham_d) == sorted(orig)
+    assert _changed_hist(orig, pair.edited_d) == _changed_hist(orig, pair.sham_d)
+    assert sum(_changed_hist(orig, pair.edited_d).values()) == 2 * pair.num_swaps
+    if not pair.feasible:
+        assert pair.num_swaps == 0
+
+
+def test_long_target_strata_classification() -> None:
+    span = [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        2,
+        3,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        2,
+        3,
+        9,
+        3,
+        10,
+        2,
+        99,
     ]
-    ab = answer_blind_successor_edit(d_pref, prev_tok=2, seed=42, max_swaps=8)
-    assert ab.feasible is True
-    assert _changed_hist(d_pref, ab.edited_d) == _changed_hist(d_pref, ab.sham_d)
-    assert sum(_changed_hist(d_pref, ab.edited_d).values()) == 2 * ab.num_swaps
+    strata = classify_long_target_strata(span, base_len=6, long_len=20, n_targets=4)
+    assert strata[0].category == "neither_bigram"
+    assert strata[1].category == "distant_bigram_only"
+    assert strata[3].in_distant_unigram is False
+    span2 = [1, 5, 6, 2, 3, 4, 5, 6, 7, 8, 9, 10, 5, 6, 7, 11, 12, 5, 6, 5, 6, 12]
+    assert (
+        classify_long_target_strata(span2, base_len=6, long_len=20, n_targets=2)[
+            0
+        ].category
+        == "both_bigram"
+    )
+    span3 = [1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 5, 6, 18, 19, 5, 6]
+    assert (
+        classify_long_target_strata(span3, base_len=6, long_len=20, n_targets=1)[
+            0
+        ].category
+        == "recent_bigram_only"
+    )
+    with pytest.raises(ValueError, match="Span length"):
+        _ = classify_long_target_strata([1, 2, 3], base_len=2, long_len=4, n_targets=2)
 
-    tc = target_conditioned_bigram_removal(d_pref, prev_tok=2, target_tok=3, seed=42)
-    assert tc.feasible is True
-    assert _changed_hist(d_pref, tc.edited_d) == _changed_hist(d_pref, tc.sham_d)
-    assert sum(_changed_hist(d_pref, tc.edited_d).values()) == 2 * tc.num_swaps
 
-    # Negative: unmatched frequency bin -> no fallback allowed (infeasible, zero unmatched swaps).
-    no_bin = [10, 2, 3, 11, 12, 13, 14, 2, 3, 15, 16, 17, 18, 19, 20, 21]
-    ab_unmatched = answer_blind_successor_edit(no_bin, prev_tok=2, seed=42, max_swaps=4)
-    assert ab_unmatched.feasible is False
-    assert ab_unmatched.num_swaps == 0
-    assert ab_unmatched.edited_d == ab_unmatched.sham_d
-    tc_unmatched = target_conditioned_bigram_removal(no_bin, prev_tok=2, target_tok=3, seed=42, max_attempts=16)
-    assert tc_unmatched.feasible is False
-    assert tc_unmatched.num_swaps == 0
+@pytest.mark.parametrize(
+    ("d_prefix", "seed", "max_swaps"),
+    [
+        (_D_PREF, 42, 8),
+        (_D_PREF, 42, 1),
+        ((1, 2, 3, 2, 3, 4, 4, 4, 4, 4, 5), 1, 4),  # tight sham pools, frequent tokens
+        ((1, 2, 3, 2, 3, 2, 3, 2), 1, 4),  # every partner is adjacent to a successor
+        ((1, 2, 3, 9, 2, 4, 2, 5, 8), 2, 4),  # a single sham candidate
+        ((1, 2, 3, 9, 2, 4, 2, 7, 8, 2, 5, 1), 3, 4),
+        (
+            (10, 2, 3, 11, 12, 13, 14, 2, 3, 15, 16, 17, 18, 19, 20, 21),
+            42,
+            4,
+        ),  # unmatched frequency bin
+        (
+            (10, 2, 3, 11, 12, 11, 11, 11, 2, 3, 13, 14, 15, 16, 17, 18),
+            42,
+            4,
+        ),  # identical-token shams only
+    ],
+)
+def test_answer_blind_successor_edit_has_matched_sham(
+    d_prefix: tuple[int, ...], seed: int, max_swaps: int
+) -> None:
+    pair = answer_blind_successor_edit(
+        d_prefix, prev_tok=2, seed=seed, max_swaps=max_swaps
+    )
+    _assert_matched_edit(d_prefix, pair)
+    assert pair.num_swaps <= max_swaps
+    assert pair.edited_d[0] == d_prefix[0]
+    assert pair.edited_d[-1] == d_prefix[-1]
+    assert pair == answer_blind_successor_edit(
+        d_prefix, prev_tok=2, seed=seed, max_swaps=max_swaps
+    )
 
-    # Negative: identical-token sham candidates only -> never creates a zero-change or smaller sham.
-    ident_pool = [10, 2, 3, 11, 12, 11, 11, 11, 2, 3, 13, 14, 15, 16, 17, 18]
-    ab_ident = answer_blind_successor_edit(ident_pool, prev_tok=2, seed=42, max_swaps=4)
-    assert _changed_hist(ident_pool, ab_ident.edited_d) == _changed_hist(ident_pool, ab_ident.sham_d)
-    assert sum(_changed_hist(ident_pool, ab_ident.sham_d).values()) == 2 * ab_ident.num_swaps
+
+def test_answer_blind_successor_edit_feasibility() -> None:
+    full = answer_blind_successor_edit(_D_PREF, prev_tok=2, seed=42, max_swaps=8)
+    assert full.feasible
+    assert full.num_swaps >= 1
+    assert (
+        answer_blind_successor_edit(_D_PREF, prev_tok=2, seed=42, max_swaps=1).num_swaps
+        == 1
+    )
+    assert not answer_blind_successor_edit([1, 2, 3], prev_tok=1, seed=0).feasible
+    assert (
+        answer_blind_successor_edit(
+            [1, 2, 3, 2, 3, 2, 3, 2], prev_tok=2, seed=1, max_swaps=4
+        ).num_swaps
+        == 0
+    )
+    assert not answer_blind_successor_edit(
+        [1, 2, 3, 9, 2, 4, 2, 5, 8], prev_tok=2, seed=2, max_swaps=4
+    ).feasible
+    # No fallback to an unmatched frequency bin: the edit is refused rather than left unmatched.
+    no_bin = (10, 2, 3, 11, 12, 13, 14, 2, 3, 15, 16, 17, 18, 19, 20, 21)
+    unmatched = answer_blind_successor_edit(no_bin, prev_tok=2, seed=42, max_swaps=4)
+    assert not unmatched.feasible
+    assert unmatched.edited_d == unmatched.sham_d
+
+
+def test_target_conditioned_bigram_removal() -> None:
+    tc = target_conditioned_bigram_removal(_D_PREF, prev_tok=2, target_tok=3, seed=42)
+    _assert_matched_edit(_D_PREF, tc)
+    assert tc.feasible
+    assert (tc.original_matches, tc.edited_matches, tc.sham_matches) == (2, 0, 2)
+    absent = target_conditioned_bigram_removal(
+        _D_PREF, prev_tok=99, target_tok=3, seed=42
+    )
+    assert absent.feasible
+    assert absent.num_swaps == 0
+    for d_prefix, kwargs in (
+        ((2, 3, 4), {}),
+        ((2, 3, 2, 3, 2, 3), {"max_attempts": 4}),
+        ((2, 3, 2, 4, 2), {}),
+        (
+            (10, 2, 3, 11, 12, 13, 14, 2, 3, 15, 16, 17, 18, 19, 20, 21),
+            {"max_attempts": 16},
+        ),
+    ):
+        pair = target_conditioned_bigram_removal(
+            d_prefix, prev_tok=2, target_tok=3, seed=42, **kwargs
+        )
+        assert not pair.feasible
+        _assert_matched_edit(d_prefix, pair)
 
 
 def test_step2_answer_blind_protects_future_successors_and_falls_back() -> None:
@@ -425,15 +673,23 @@ def test_step2_answer_blind_protects_future_successors_and_falls_back() -> None:
     # Place successors of prev_tok=2 at indices 2, 14, 26, 38; every non-adjacent partner
     # pool has both safe partners and partners adjacent to future successors (13, 15, 25, 27, 37, 39).
     d_protect = [100 + i for i in range(48)]
-    for idx, succ_tok in ((1, 2), (2, 3), (13, 2), (14, 4), (25, 2), (26, 5), (37, 2), (38, 6)):
+    for idx, succ_tok in (
+        (1, 2),
+        (2, 3),
+        (13, 2),
+        (14, 4),
+        (25, 2),
+        (26, 5),
+        (37, 2),
+        (38, 6),
+    ):
         d_protect[idx] = succ_tok
     for seed in range(20):
         ab = answer_blind_successor_edit(d_protect, prev_tok=2, seed=seed, max_swaps=8)
         assert ab.feasible is True
         assert ab.original_matches == 4
         assert ab.num_swaps == 4
-        assert _changed_hist(d_protect, ab.edited_d) == _changed_hist(d_protect, ab.sham_d)
-        assert sum(_changed_hist(d_protect, ab.edited_d).values()) == 8
+        _assert_matched_edit(d_protect, ab)
 
     # Fallback: every non_succ index {3, 6, 9, 12} is adjacent to a successor in {2, 5, 8, 11, 14},
     # so safe_partners is empty on the first successor and deterministic fallback to non_succ must fire.
@@ -441,57 +697,117 @@ def test_step2_answer_blind_protects_future_successors_and_falls_back() -> None:
     ab_fb = answer_blind_successor_edit(d_fallback, prev_tok=2, seed=0, max_swaps=4)
     assert ab_fb.feasible is True
     assert ab_fb.num_swaps >= 1
-    assert _changed_hist(d_fallback, ab_fb.edited_d) == _changed_hist(d_fallback, ab_fb.sham_d)
-    assert sum(_changed_hist(d_fallback, ab_fb.edited_d).values()) == 2 * ab_fb.num_swaps
+    _assert_matched_edit(d_fallback, ab_fb)
 
 
-def test_step2_rolling_scoring_and_cache_fit() -> None:
-    """Test rolling scoring and empirical distant-prefix n-gram cache fitting."""
+def test_rolling_window_scores_match_direct_forward() -> None:
+    """Rolling NLL/probs equal the model's own next-token distribution after each context."""
     seed_all(1)
     dev = torch.device("cpu")
     aro = AROLanguageModel(
         AROLMConfig(
-            vocab_size=32, max_seq_len=32, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2,
-            scalar_dim=0, time_ruler_mode="linear", attn_kernel="algebraic", gate_mode="algebraic",
-            readout_mode="alg_gap", use_witness=False,
+            vocab_size=32,
+            max_seq_len=32,
+            num_channels=4,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=0,
+            time_ruler_mode="linear",
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+            use_witness=False,
         )
     )
-    nlls, probs = score_exact_rolling_windows(
-        aro, [[1, 2, 3, 4], [2, 3, 4, 5]], [5, 6], device=dev,
-        options=RollingScoreOptions(batch_size=1, return_probs=True),
+    gpt = StandardGPTBaseline(
+        GPTConfig(vocab_size=32, max_seq_len=32, d_model=16, n_heads=2, n_layers=1)
     )
-    assert nlls.shape == (2,)
-    assert probs is not None
-    assert probs.shape == (2, 32)
-    nlls2, probs2 = score_exact_rolling_windows(aro, [[1, 2, 3, 4]], [5], device=dev)
-    assert nlls2.shape == (1,)
-    assert probs2 is None
-    gpt = StandardGPTBaseline(GPTConfig(vocab_size=32, max_seq_len=32, d_model=16, n_heads=2, n_layers=1))
-    nlls_g, _ = score_exact_rolling_windows(gpt, [[1, 2, 3, 4]], [5], device=dev)
-    assert nlls_g.shape == (1,)
+    contexts = [[1, 2, 3, 4], [2, 3, 4, 5], [7, 7, 7, 7]]
+    targets = [5, 6, 0]
+    for model in (aro, gpt):
+        nlls, probs = score_exact_rolling_windows(
+            model,
+            contexts,
+            targets,
+            device=dev,
+            options=RollingScoreOptions(batch_size=2, return_probs=True),
+        )
+        assert probs is not None
+        with torch.no_grad():
+            out = model.forward(torch.tensor(contexts))
+            lp = (
+                out
+                if isinstance(model, AROLanguageModel) and model.outputs_log_probs
+                else torch.log_softmax(out, dim=-1)
+            )
+        expected = (
+            -lp[:, -1, :]
+            .double()
+            .gather(-1, torch.tensor(targets).unsqueeze(-1))
+            .squeeze(-1)
+        )
+        np.testing.assert_allclose(nlls, expected.numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(probs.sum(dim=-1).numpy(), 1.0, atol=1e-5)
+        np.testing.assert_allclose(
+            -np.log(probs[(torch.arange(3), targets)].numpy()),
+            nlls,
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        no_probs = score_exact_rolling_windows(
+            model, contexts[:1], targets[:1], device=dev
+        )
+        assert no_probs[1] is None
+        np.testing.assert_allclose(no_probs[0], nlls[:1], rtol=1e-6, atol=1e-6)
     with pytest.raises(ValueError, match="non-empty"):
         _ = score_exact_rolling_windows(aro, [], [], device=dev)
 
-    pu, pb, ho = empirical_distant_cache_probs([10, 2, 3, 11, 2, 7, 12], prev_tok=2, target_tok=3)
-    assert ho is True
-    assert abs(pb - 0.5) < 1e-12
-    assert pu > 0.0
-    assert empirical_distant_cache_probs([], 2, 3) == (0.0, 0.0, False)
-    assert empirical_distant_cache_probs([1, 4, 5], 2, 3)[2] is False
 
+def test_empirical_distant_cache_probs() -> None:
+    pu, pb, has_out = empirical_distant_cache_probs(
+        [10, 2, 3, 11, 2, 7, 12], prev_tok=2, target_tok=3
+    )
+    assert has_out is True
+    assert pu == pytest.approx(1 / 7)
+    assert pb == pytest.approx(0.5)
+    assert empirical_distant_cache_probs([], 2, 3) == (0.0, 0.0, False)
+    assert empirical_distant_cache_probs([1, 4, 3], 2, 3) == pytest.approx(
+        (1 / 3, 0.0, False)
+    )
+
+
+def _total(values: np.ndarray) -> float:
+    return math.fsum(cast("list[float]", values.tolist()))
+
+
+def test_ngram_cache_mixture_and_weight_fit() -> None:
     c_in = CacheScoreInputs(
         roll_target_probs=np.array([0.05, 0.10, 0.20]),
         d_uni_probs=np.array([0.10, 0.10, 0.00]),
         d_bi_probs=np.array([0.90, 0.00, 0.00]),
         has_outgoing=np.array([True, False, False]),
     )
-    full_fit = fit_ngram_cache_weights(c_in, unigram_only=False)
-    uni_fit = fit_ngram_cache_weights(c_in, unigram_only=True)
-    assert full_fit[1] > 0.0
-    assert math.isclose(uni_fit[1], 0.0, abs_tol=1e-12)
-    assert uni_fit[0] >= 0.0
-    assert full_fit[0] >= 0.0
-    assert score_ngram_cache_nll(c_in, weight_uni=full_fit[0], weight_bi=full_fit[1]).shape == (3,)
+    np.testing.assert_allclose(
+        score_ngram_cache_nll(c_in, weight_uni=0.0, weight_bi=0.0),
+        -np.log(c_in.roll_target_probs),
+    )
+    # Bigram mass returns to the rolling model where the previous token has no distant successor.
+    mixed = score_ngram_cache_nll(c_in, weight_uni=0.0, weight_bi=0.5)
+    np.testing.assert_allclose(mixed, -np.log([0.5 * 0.05 + 0.5 * 0.90, 0.10, 0.20]))
+    full_a, full_b, full_loss = fit_ngram_cache_weights(c_in, unigram_only=False)
+    uni_a, uni_b, uni_loss = fit_ngram_cache_weights(c_in, unigram_only=True)
+    assert full_b > 0.0
+    assert uni_b == pytest.approx(0.0, abs=0.0)
+    assert min(full_a, uni_a) >= 0.0
+    assert (
+        full_loss
+        <= uni_loss
+        <= _total(score_ngram_cache_nll(c_in, weight_uni=0.0, weight_bi=0.0))
+    )
+    assert full_loss == pytest.approx(
+        _total(score_ngram_cache_nll(c_in, weight_uni=full_a, weight_bi=full_b))
+    )
 
 
 def test_anchor_only_witness_and_cross_eval_matrix() -> None:
@@ -499,9 +815,18 @@ def test_anchor_only_witness_and_cross_eval_matrix() -> None:
     seed_all(2)
     cfg = AROLMConfig.from_dict(
         {
-            "vocab_size": 24, "max_seq_len": 32, "num_channels": 8, "spatial_dim": 4, "n_layers": 1,
-            "n_heads": 2, "scalar_dim": 0, "use_witness": True, "witness_heads": 2,
-            "witness_match_channels": 4, "witness_window": 8, "witness_anchor_only_window": True,
+            "vocab_size": 24,
+            "max_seq_len": 32,
+            "num_channels": 8,
+            "spatial_dim": 4,
+            "n_layers": 1,
+            "n_heads": 2,
+            "scalar_dim": 0,
+            "use_witness": True,
+            "witness_heads": 2,
+            "witness_match_channels": 4,
+            "witness_window": 8,
+            "witness_anchor_only_window": True,
         },
         strict=True,
     )
@@ -536,10 +861,20 @@ def test_anchor_only_witness_and_cross_eval_matrix() -> None:
 def test_recursive_2x2_ctx_center_and_rms_flags() -> None:
     """Verify 2x2 recursive_ctx_center x recursive_ctx_rms legacy parity and distinct off-diagonals."""
     base_d: dict[str, object] = {
-        "vocab_size": 24, "max_seq_len": 16, "num_channels": 8, "spatial_dim": 4, "n_layers": 1,
-        "n_heads": 2, "scalar_dim": 0, "use_witness": False, "use_recursive_mediator": True,
-        "recursive_channels": 4, "recursive_rounds": 1, "recursive_hops": 1,
-        "recursive_struct_heads": 2, "recursive_use_contextual_struct": True,
+        "vocab_size": 24,
+        "max_seq_len": 16,
+        "num_channels": 8,
+        "spatial_dim": 4,
+        "n_layers": 1,
+        "n_heads": 2,
+        "scalar_dim": 0,
+        "use_witness": False,
+        "use_recursive_mediator": True,
+        "recursive_channels": 4,
+        "recursive_rounds": 1,
+        "recursive_hops": 1,
+        "recursive_struct_heads": 2,
+        "recursive_use_contextual_struct": True,
     }
     x_seq = torch.randint(0, 24, (1, 8))
     opt = RecursiveRunOptions(n_rounds=1, n_hops=1)
@@ -572,7 +907,9 @@ def test_verify_training_parity_enforces_all_steps() -> None:
     ref, cand = StandardGPTBaseline(cfg), StandardGPTBaseline(cfg)
     _ = cand.load_state_dict(ref.state_dict())
     ref_opt = build_adamw(ref.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
-    cand_opt = build_adamw(cand.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
+    cand_opt = build_adamw(
+        cand.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False
+    )
     ref_loss = make_lm_loss_fn(ref, ref.forward, use_direct_loss=False)
     cand_loss = make_lm_loss_fn(cand, cand.forward, use_direct_loss=False)
     step_counter = [0]
@@ -583,7 +920,9 @@ def test_verify_training_parity_enforces_all_steps() -> None:
         step_counter[0] += 1
         return loss + (1.0 if idx >= 1 else 0.0)
 
-    mbs = [[(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(2)]
+    mbs = [
+        [(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(2)
+    ]
     pair = ParityExecutionPair(
         ref_model=ref,
         cand_model=cand,
@@ -593,38 +932,72 @@ def test_verify_training_parity_enforces_all_steps() -> None:
         cand_step_fb=_cand_fb,
     )
     with pytest.raises(ValueError, match="non-empty"):
-        _ = verify_training_parity(pair, mbs, eval_ids=torch.empty((0, 4), dtype=torch.long))
+        _ = verify_training_parity(
+            pair, mbs, eval_ids=torch.empty((0, 4), dtype=torch.long)
+        )
     rep = verify_training_parity(pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
     assert not rep.passed
     assert rep.loss_diff >= 0.99
     assert any("loss_diff" in f for f in rep.failures)
 
 
-def test_verify_training_parity_rejects_unnormalized_probs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify `_post_step_prob_diff` flags unnormalized or non-finite pure probabilities."""
+def _scale_pure_probs(
+    monkeypatch: pytest.MonkeyPatch, model: AROLanguageModel, scale: float
+) -> None:
+    """Inject a faulty candidate whose (possibly transformed) pure probabilities are scaled by `scale`."""
+    orig = model.forward_pure_probs
+
+    def _scaled(
+        token_ids: torch.Tensor,
+        *,
+        emb_override: torch.Tensor | None = None,
+        output_emb_override: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return (
+            orig(
+                token_ids,
+                emb_override=emb_override,
+                output_emb_override=output_emb_override,
+            )
+            * scale
+        )
+
+    monkeypatch.setattr(model, "forward_pure_probs", _scaled)
+
+
+@pytest.mark.parametrize("scale", [2.0, math.nan])
+def test_verify_training_parity_rejects_unnormalized_probs(
+    monkeypatch: pytest.MonkeyPatch, scale: float
+) -> None:
+    """A candidate whose post-step probabilities are unnormalized or non-finite fails parity."""
     configure_highest_precision()
     seed_all(6)
     dev = torch.device("cpu")
     aro_cfg = AROLMConfig(
-        vocab_size=16, max_seq_len=8, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2,
-        scalar_dim=0, time_ruler_mode="linear", attn_kernel="algebraic", gate_mode="algebraic",
-        readout_mode="alg_gap", use_witness=False,
+        vocab_size=16,
+        max_seq_len=8,
+        num_channels=4,
+        spatial_dim=4,
+        n_layers=1,
+        n_heads=2,
+        scalar_dim=0,
+        time_ruler_mode="linear",
+        attn_kernel="algebraic",
+        gate_mode="algebraic",
+        readout_mode="alg_gap",
+        use_witness=False,
     )
     a_ref, a_cand = AROLanguageModel(aro_cfg), AROLanguageModel(aro_cfg)
     _ = a_cand.load_state_dict(a_ref.state_dict())
-    a_ref_opt = build_adamw(a_ref.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
-    a_cand_opt = build_adamw(a_cand.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
+    _scale_pure_probs(monkeypatch, a_cand, scale)
+    a_ref_opt = build_adamw(
+        a_ref.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False
+    )
+    a_cand_opt = build_adamw(
+        a_cand.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False
+    )
     a_rl = make_lm_loss_fn(a_ref, a_ref.forward, use_direct_loss=True)
     a_cl = make_lm_loss_fn(a_cand, a_cand.forward, use_direct_loss=True)
-    orig_pure = a_cand.forward_pure_probs
-
-    def _scaled_pure(x: torch.Tensor) -> torch.Tensor:
-        return orig_pure(x) * 2.0
-
-    def _nan_pure(x: torch.Tensor) -> torch.Tensor:
-        return torch.full_like(orig_pure(x), float("nan"))
-
-    monkeypatch.setattr(a_cand, "forward_pure_probs", _scaled_pure)
     mbs = [[(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))]]
     a_pair = ParityExecutionPair(
         ref_model=a_ref,
@@ -637,10 +1010,6 @@ def test_verify_training_parity_rejects_unnormalized_probs(monkeypatch: pytest.M
     a_rep = verify_training_parity(a_pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
     assert not a_rep.passed
     assert a_rep.nonfinite_count >= 1
-    monkeypatch.setattr(a_cand, "forward_pure_probs", _nan_pure)
-    a_rep_nan = verify_training_parity(a_pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
-    assert not a_rep_nan.passed
-    assert a_rep_nan.nonfinite_count >= 1
 
 
 def test_verify_training_parity_rejects_noop_missing_grads() -> None:
@@ -655,13 +1024,19 @@ def test_verify_training_parity_rejects_noop_missing_grads() -> None:
     first_cand = next(cand.parameters())
     first_ref.requires_grad = False
     first_cand.requires_grad = False
-    ref_opt = build_adamw(list(ref.parameters()), lr=1e-3, weight_decay=0.0, use_fused=False)
-    cand_opt = build_adamw(list(cand.parameters()), lr=1e-3, weight_decay=0.0, use_fused=False)
+    ref_opt = build_adamw(
+        list(ref.parameters()), lr=1e-3, weight_decay=0.0, use_fused=False
+    )
+    cand_opt = build_adamw(
+        list(cand.parameters()), lr=1e-3, weight_decay=0.0, use_fused=False
+    )
 
     def _noop_fb(_mbs: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
         return torch.tensor(1.0)
 
-    mbs = [[(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(2)]
+    mbs = [
+        [(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(2)
+    ]
     pair = ParityExecutionPair(
         ref_model=ref,
         cand_model=cand,
@@ -676,20 +1051,28 @@ def test_verify_training_parity_rejects_noop_missing_grads() -> None:
     assert any("Optimizer step counter" in f for f in rep.failures)
 
 
-def test_qualify_sim_nan_and_training_mode_preservation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify Sim(N) NaN rejection and training-flag preservation across invariance/causality checks."""
+_DELTA_RULE_CFG = AROLMConfig(
+    vocab_size=64,
+    max_seq_len=12,
+    num_channels=4,
+    spatial_dim=8,
+    n_layers=1,
+    n_heads=2,
+    scalar_dim=4,
+    readout_mode="alg_gap",
+    use_witness=True,
+    witness_heads=1,
+    witness_match_channels=2,
+    witness_window=4,
+    witness_memory_mode="delta_rule",
+)
+
+
+def test_qualify_checks_preserve_training_mode_and_measure_sim_invariance() -> None:
+    """Sim(N) and causality checks report an invariant model and restore its training flag."""
     configure_highest_precision()
     seed_all(9)
-    aro_cfg = AROLMConfig(
-        vocab_size=64, max_seq_len=12, num_channels=4, spatial_dim=8, n_layers=1, n_heads=2,
-        scalar_dim=4, readout_mode="alg_gap", use_witness=True, witness_heads=1,
-        witness_match_channels=2, witness_window=4, witness_memory_mode="delta_rule",
-    )
-    m1 = AROLanguageModel(aro_cfg)
-    assert m1.witness_layer is not None
-    assert not m1.witness_layer.beta_match_raw.requires_grad
+    m1 = AROLanguageModel(_DELTA_RULE_CFG)
     _ = m1.train(mode=True)
     ev = torch.randint(0, 64, (1, 6))
     sim_ok = measure_sim_invariance_breakdown(m1, ev)
@@ -698,20 +1081,18 @@ def test_qualify_sim_nan_and_training_mode_preservation(
     assert m1.training is True
     _ = measure_causal_leakage(m1, ev)
     assert m1.training is True
+    _ = m1.eval()
+    _ = measure_sim_invariance_breakdown(m1, ev)
+    assert m1.training is False
 
-    call_n = [0]
-    orig_pure = m1.forward_pure_probs
 
-    def _nan_on_refl(token_ids: torch.Tensor, *, emb_override: torch.Tensor | None = None) -> torch.Tensor:
-        out = orig_pure(token_ids, emb_override=emb_override)
-        idx = call_n[0]
-        call_n[0] += 1
-        if idx == 2:
-            return torch.full_like(out, float("nan"))
-        return out
-
-    monkeypatch.setattr(m1, "forward_pure_probs", _nan_on_refl)
-    sim_nan = measure_sim_invariance_breakdown(m1, ev)
+def test_sim_invariance_reports_nonfinite_transforms_as_infinite_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_all(9)
+    model = AROLanguageModel(_DELTA_RULE_CFG)
+    _scale_pure_probs(monkeypatch, model, math.nan)
+    sim_nan = measure_sim_invariance_breakdown(model, torch.randint(0, 64, (1, 6)))
     assert math.isnan(sim_nan.reflection_error)
     assert math.isinf(sim_nan.max_error)
 
@@ -722,16 +1103,38 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
     seed_all(10)
     dev = torch.device("cpu")
     aro_cfg = AROLMConfig(
-        vocab_size=16, max_seq_len=12, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2,
-        scalar_dim=4, use_witness=True, witness_heads=1, witness_match_channels=2,
-        witness_window=4, witness_memory_mode="delta_rule",
+        vocab_size=16,
+        max_seq_len=12,
+        num_channels=4,
+        spatial_dim=4,
+        n_layers=1,
+        n_heads=2,
+        scalar_dim=4,
+        use_witness=True,
+        witness_heads=1,
+        witness_match_channels=2,
+        witness_window=4,
+        witness_memory_mode="delta_rule",
     )
     m1, m2 = AROLanguageModel(aro_cfg), AROLanguageModel(aro_cfg)
     _ = m2.load_state_dict(m1.state_dict())
     ev = torch.randint(0, 16, (1, 6))
-    o1 = build_adamw([p for p in m1.parameters() if p.requires_grad], lr=1e-3, weight_decay=0.05, use_fused=False)
-    o2 = build_adamw([p for p in m2.parameters() if p.requires_grad], lr=1e-3, weight_decay=0.05, use_fused=False)
-    l1, l2 = make_lm_loss_fn(m1, m1.forward, use_direct_loss=True), make_lm_loss_fn(m2, m2.forward, use_direct_loss=True)
+    o1 = build_adamw(
+        [p for p in m1.parameters() if p.requires_grad],
+        lr=1e-3,
+        weight_decay=0.05,
+        use_fused=False,
+    )
+    o2 = build_adamw(
+        [p for p in m2.parameters() if p.requires_grad],
+        lr=1e-3,
+        weight_decay=0.05,
+        use_fused=False,
+    )
+    l1, l2 = (
+        make_lm_loss_fn(m1, m1.forward, use_direct_loss=True),
+        make_lm_loss_fn(m2, m2.forward, use_direct_loss=True),
+    )
     ctrs = [0, 0]
 
     def _fb(
@@ -745,9 +1148,13 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
         ctrs[slot] += 1
         return eager_accum_fb(loss_f, opt_f, b, dev)
 
-    mbs = [[(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(3)]
+    mbs = [
+        [(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(3)
+    ]
     rep_cd = verify_training_parity(
-        ParityExecutionPair(m1, m2, o1, o2, lambda b: _fb(l1, o1, 0, b), lambda b: _fb(l2, o2, 1, b)),
+        ParityExecutionPair(
+            m1, m2, o1, o2, lambda b: _fb(l1, o1, 0, b), lambda b: _fb(l2, o2, 1, b)
+        ),
         mbs,
         eval_ids=ev,
     )
@@ -767,7 +1174,10 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
 
     rep_stall = verify_training_parity(
         ParityExecutionPair(
-            m1, m2, o1, o2,
+            m1,
+            m2,
+            o1,
+            o2,
             lambda b: _stall_fb(l1, o1, m1, b),
             lambda b: _stall_fb(l2, o2, m2, b),
         ),
@@ -778,30 +1188,28 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
     assert any("Optimizer step counter" in f for f in rep_stall.failures)
 
 
-def test_exact_doc_panel_overflow_safe_uncapped_ppl(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify exact-byte panel scoring uses overflow-safe uncapped PPL when NLL > 709.78."""
+def test_exact_doc_panel_overflow_safe_uncapped_ppl() -> None:
+    """A confidently wrong model has finite NLL above exp's overflow limit and an infinite PPL."""
     seed_all(0)
-    aro = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=32, max_seq_len=64, num_channels=4, spatial_dim=4, n_layers=1, n_heads=2,
-            scalar_dim=8, time_ruler_mode="linear", attn_kernel="algebraic", gate_mode="algebraic",
-            readout_mode="alg_gap", use_witness=False,
-        )
+    gpt = StandardGPTBaseline(
+        GPTConfig(vocab_size=32, max_seq_len=16, d_model=16, n_heads=2, n_layers=1)
     )
+    with torch.no_grad():
+        _ = gpt.norm_out.weight.mul_(1e6)
     docs = [ExactEvalDocument("d0", "s0", "h0", (1, 2, 3, 4), 4, 8)]
-
-    def _huge_loss_lp(_m: object, xb: torch.Tensor) -> torch.Tensor:
-        logits = torch.full((*xb.shape, 32), -1000.0, dtype=torch.float32)
-        logits[(..., 0)] = 0.0
-        return torch.log_softmax(logits, dim=-1)
-
-    monkeypatch.setattr("aro.train.phase3_eval._model_log_probs", _huge_loss_lp)
-    res = evaluate_exact_doc_panel(aro, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=torch.device("cpu"))
-    assert res.nll > 900.0
+    res = evaluate_exact_doc_panel(
+        gpt, docs, ExactPanelEvalConfig(eod_id=0, seq_len=8), device=torch.device("cpu")
+    )
+    assert math.isfinite(res.nll)
+    assert res.nll > 709.78
     assert math.isinf(res.ppl)
+    assert math.isfinite(res.bpb)
 
 
-@pytest.mark.parametrize(("dtype", "wide"), [(torch.float32, False), (torch.float32, True), (torch.float64, True)])
+@pytest.mark.parametrize(
+    ("dtype", "wide"),
+    [(torch.float32, False), (torch.float32, True), (torch.float64, True)],
+)
 def test_dev_window_reductions_are_exact(dtype: torch.dtype, *, wide: bool) -> None:
     seed_all(93)
     lengths = [128, 1, 77, 5, 99]
@@ -817,17 +1225,34 @@ def test_dev_window_reductions_are_exact(dtype: torch.dtype, *, wide: bool) -> N
         row = values[i, :size].double()
         common = mask[y[i, :size]]
         hits = (y[i, :size] == pred[i, :size]).sum()
-        expected.append(torch.stack((
-            row.sum(), hits, row[common].sum(), common.sum(), row[~common].sum(), (~common).sum(),
-        )))
-    assert torch.equal(reduce_dev_windows(values, y, pred, lengths, mask), torch.stack(expected))
+        expected.append(
+            torch.stack(
+                (
+                    row.sum(),
+                    hits,
+                    row[common].sum(),
+                    common.sum(),
+                    row[~common].sum(),
+                    (~common).sum(),
+                )
+            )
+        )
+    assert torch.equal(
+        reduce_dev_windows(values, y, pred, lengths, mask), torch.stack(expected)
+    )
 
 
 def test_strided_manifest_schedule() -> None:
     b = FINEWEB_BLOCK_ZERO
     assert b.usable_updates == 48_828
-    assert b.schedule_sha256(14_650) == "0497f008ec83f7f5ccbd1d55bdc9e4bc46800a552902aa132c70db0137344709"
-    assert b.schedule_sha256(43_950) == "a60782e945ccde27897d04a75092ad008ed6f05460dbe5c9202e6f83f0912d29"
+    assert (
+        b.schedule_sha256(14_650)
+        == "0497f008ec83f7f5ccbd1d55bdc9e4bc46800a552902aa132c70db0137344709"
+    )
+    assert (
+        b.schedule_sha256(43_950)
+        == "a60782e945ccde27897d04a75092ad008ed6f05460dbe5c9202e6f83f0912d29"
+    )
     with pytest.raises(ValueError, match="wrap"):
         _ = b.schedule_sha256(48_829)
 
@@ -841,11 +1266,18 @@ def _make_blocks(tmp_path: Path) -> tuple[list[StridedBlock], list[torch.Tensor]
         raw = tokens.numpy().tobytes()
         name = f"train{i}.bin"
         _ = (tmp_path / name).write_bytes(raw)
-        blocks.append(replace(
-            FINEWEB_BLOCK_ZERO, block_id=i, filename=name, binary_sha256=hashlib.sha256(raw).hexdigest(),
-            token_count=count, streams=4, seq_len=4,
-            previous_manifest_sha256=None if i == 0 else blocks[0].manifest_sha256,
-        ))
+        blocks.append(
+            replace(
+                FINEWEB_BLOCK_ZERO,
+                block_id=i,
+                filename=name,
+                binary_sha256=hashlib.sha256(raw).hexdigest(),
+                token_count=count,
+                streams=4,
+                seq_len=4,
+                previous_manifest_sha256=None if i == 0 else blocks[0].manifest_sha256,
+            )
+        )
     return blocks, data
 
 
@@ -881,14 +1313,20 @@ def test_strided_manifest_append(tmp_path: Path) -> None:
         _ = StridedBlockReader(tmp_path, original.append(bad)).batch(6)
 
 
-@pytest.mark.parametrize(("start", "end", "factor"), [(0, 6, 1), (1, 5, 2), (2, 6, 4), (6, 10, 2)])
-def test_long_context_preserves_original_streams(tmp_path: Path, start: int, end: int, factor: int) -> None:
+@pytest.mark.parametrize(
+    ("start", "end", "factor"), [(0, 6, 1), (1, 5, 2), (2, 6, 4), (6, 10, 2)]
+)
+def test_long_context_preserves_original_streams(
+    tmp_path: Path, start: int, end: int, factor: int
+) -> None:
     blocks, _ = _make_blocks(tmp_path)
     reader = StridedBlockReader(tmp_path, BlockManifest(tuple(blocks)))
     for base in range(start, end, factor):
         expected = [reader.batch(i) for i in range(base, base + factor)]
         actual = [
-            reader.long_context_batch(i, start_update=start, end_update=end, seq_len=4 * factor)
+            reader.long_context_batch(
+                i, start_update=start, end_update=end, seq_len=4 * factor
+            )
             for i in reversed(range(base, base + factor))
         ]
         for x, y in actual:
@@ -900,12 +1338,16 @@ def test_long_context_preserves_original_streams(tmp_path: Path, start: int, end
             assert torch.equal(original, longer)
 
 
-def test_long_context_rejects_partial_groups_and_cross_block_reads(tmp_path: Path) -> None:
+def test_long_context_rejects_partial_groups_and_cross_block_reads(
+    tmp_path: Path,
+) -> None:
     blocks, _ = _make_blocks(tmp_path)
     reader = StridedBlockReader(tmp_path, BlockManifest(tuple(blocks)))
     for length in (0, 6, 12, 32):
         with pytest.raises(ValueError, match="complete groups"):
-            _ = reader.long_context_batch(1, start_update=1, end_update=5, seq_len=length)
+            _ = reader.long_context_batch(
+                1, start_update=1, end_update=5, seq_len=length
+            )
     with pytest.raises(ValueError, match="complete groups"):
         _ = reader.long_context_batch(1, start_update=1, end_update=4, seq_len=8)
     with pytest.raises(ValueError, match="block boundary"):
@@ -914,68 +1356,67 @@ def test_long_context_rejects_partial_groups_and_cross_block_reads(tmp_path: Pat
         _ = reader.long_context_batch(5, start_update=1, end_update=5, seq_len=8)
 
 
-def _mock_graph_capture(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Graph:
-        def replay(self) -> None:
-            pass
-
-    class Stream:
-        def wait_stream(self, _other: object) -> None:
-            pass
-
-    def stream(**_kwargs: object) -> Stream:
-        return Stream()
-
-    def context(_obj: object) -> nullcontext[None]:
-        return nullcontext()
-
-    monkeypatch.setattr(torch.cuda, "Stream", stream)
-    monkeypatch.setattr(torch.cuda, "current_stream", stream)
-    monkeypatch.setattr(torch.cuda, "stream", context)
-    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
-    monkeypatch.setattr(torch.cuda, "graph", context)
-
-
-@pytest.mark.parametrize("steps", [1, 3])
-def test_graph_capture_first_backward_owns_grads(monkeypatch: pytest.MonkeyPatch, steps: int) -> None:
-    _mock_graph_capture(monkeypatch)
-    p = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
-    unused = torch.nn.Parameter(torch.ones(1))
-    opt = torch.optim.AdamW([p, unused])
-    p.grad = torch.full_like(p, 1e4)
-    unused.grad = torch.ones_like(unused)
-    seen: list[torch.Tensor | None] = []
-
-    def loss(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        seen.append(p.grad)
-        return ((p * x) - y).sum()
-
-    x = torch.tensor([3.0, -6.0])
-    _ = CudaGraphStepRunner(loss, opt, (x, x), grad_accum_steps=steps)
-    assert seen[0] is None
-    assert seen[2:4] == [None, None]
-    assert (seen[1] is not None) == (steps > 1)
-    assert unused.grad is None
-    if steps > 1:
-        assert seen[4] is p.grad
-    assert torch.equal(p.grad, x * ((2 if steps > 1 else 1) / steps))
-
-
-def test_graph_host_input_copy_reuses_static_buffers(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mock_graph_capture(monkeypatch)
-    captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+def test_graph_step_runner_rejects_nonpositive_accumulation() -> None:
     p = torch.nn.Parameter(torch.ones(1))
+    with pytest.raises(ValueError, match="grad_accum_steps must be positive"):
+        _ = CudaGraphStepRunner(
+            lambda x, _y: (p * x).sum(),
+            torch.optim.AdamW([p]),
+            (p, p),
+            grad_accum_steps=0,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs require a GPU")
+@pytest.mark.parametrize("steps", [1, 3])
+def test_graph_step_runner_matches_eager_gradients(steps: int) -> None:
+    """Replaying the captured graph on new inputs reproduces eager (accumulated) gradients."""
+    dev = torch.device("cuda")
+    p = torch.nn.Parameter(torch.tensor([1.0, 2.0], device=dev))
+    unused = torch.nn.Parameter(torch.ones(1, device=dev))
+    opt = torch.optim.AdamW([p, unused])
 
     def loss(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        captured.append((x, y))
-        return p.sum()
+        return ((p * x) - y).square().sum()
 
-    sample = torch.zeros((3, 8), dtype=torch.long)
+    sample = torch.zeros(2, device=dev)
+    runner = CudaGraphStepRunner(loss, opt, (sample, sample), grad_accum_steps=steps)
+    gen = torch.Generator().manual_seed(0)
+    mbs = [
+        (torch.randn(2, generator=gen), torch.randn(2, generator=gen))
+        for _ in range(steps)
+    ]
+    total = runner.forward_backward_accum(mbs)
+    torch.cuda.synchronize()
+    assert p.grad is not None
+    graph_grad = p.grad.clone()
+    assert unused.grad is None
+
+    opt.zero_grad(set_to_none=True)
+    eager_total = torch.zeros((), device=dev)
+    for x, y in mbs:
+        step_loss = loss(x.to(dev), y.to(dev)) / steps
+        backward_loss(step_loss)
+        eager_total += step_loss.detach()
+    torch.testing.assert_close(graph_grad, p.grad)
+    torch.testing.assert_close(total, eager_total)
+    with pytest.raises(ValueError, match="microbatches"):
+        _ = runner.forward_backward_accum(mbs + mbs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs require a GPU")
+def test_graph_step_runner_accepts_non_contiguous_host_batches() -> None:
+    dev = torch.device("cuda")
+    p = torch.nn.Parameter(torch.ones(1, device=dev))
+
+    def loss(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return p.sum() * (x.float().sum() - y.float().sum())
+
+    sample = torch.zeros((3, 8), dtype=torch.long, device=dev)
     runner = CudaGraphStepRunner(loss, torch.optim.AdamW([p]), (sample, sample))
-    x, y = captured[-1]
     for step in (0, 1):
         xb, yb, _ = next_strided_packed_batch(torch.arange(100), step, 3, 8)
         assert not xb.is_contiguous()
-        _ = runner.forward_backward(xb, yb)
-        assert torch.equal(x, xb)
-        assert torch.equal(y, yb)
+        out = runner.forward_backward(xb, yb)
+        expected = float(xb.sum() - yb.sum())
+        assert float(out.item()) == pytest.approx(expected)

@@ -7,7 +7,6 @@ import json
 import math
 from dataclasses import asdict
 from typing import TYPE_CHECKING, cast
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -17,6 +16,7 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.train import public_eval as pe
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
 
@@ -24,6 +24,9 @@ _score_single_task = pe._score_single_task  # pyright: ignore[reportPrivateUsage
 _TASK_FETCHERS = pe._TASK_FETCHERS  # pyright: ignore[reportPrivateUsage]
 _load_or_cache_task = pe._load_or_cache_task  # pyright: ignore[reportPrivateUsage]
 _load_pg19 = pe._load_pg19  # pyright: ignore[reportPrivateUsage]
+
+_VOCAB = 256
+_CAFE = "café"
 
 
 def _tiny_byte_tokenizer() -> Tokenizer:
@@ -35,19 +38,28 @@ def _tiny_byte_tokenizer() -> Tokenizer:
     return tok
 
 
-def _tiny_aro_model(vocab_size: int = 160) -> AROLanguageModel:
+def _byte_level() -> Tokenizer:
+    vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    return tok
+
+
+@pytest.fixture(scope="module")
+def model() -> AROLanguageModel:
+    """Shared read-only model; every evaluator under test runs under `torch.no_grad`."""
     _ = torch.default_generator.manual_seed(7)
     cfg = AROLMConfig(
-        vocab_size=vocab_size,
+        vocab_size=_VOCAB,
         max_seq_len=64,
-        n_layers=2,
-        scalar_dim=32,
-        scalar_ffn_hidden_dims=(64, 64),
+        n_layers=1,
+        scalar_dim=8,
+        scalar_ffn_hidden_dims=(16,),
         n_heads=2,
-        scalar_metric_head_dims=(8, 8),
+        scalar_metric_head_dims=(4,),
         num_channels=2,
-        spatial_dim=8,
-        emergent_frame_dim=8,
+        spatial_dim=4,
+        emergent_frame_dim=4,
         emergent_frame_method="qr",
         scalar_separate_qk=True,
         time_ruler_mode="rational_subquad",
@@ -64,6 +76,18 @@ def _tiny_aro_model(vocab_size: int = 160) -> AROLanguageModel:
     return AROLanguageModel(cfg).float().eval()
 
 
+def _fake_hf(
+    rows: Sequence[dict[str, object]],
+) -> Callable[..., Sequence[dict[str, object]]]:
+    def _load(
+        _path: str, _name: str | None = None, *, split: str
+    ) -> Sequence[dict[str, object]]:
+        del split
+        return rows
+
+    return _load
+
+
 def test_encode_continuation_span_handles_bpe_boundary_merge() -> None:
     vocab = {chr(i): i for i in range(128)}
     vocab["ab"] = 128
@@ -73,133 +97,7 @@ def test_encode_continuation_span_handles_bpe_boundary_merge() -> None:
     assert start == 1
 
 
-def test_batched_score_token_spans_matches_serial_batch1() -> None:
-    model = _tiny_aro_model(vocab_size=160)
-    assert model.cfg.use_witness
-    assert model.token_emb.device.type == "cpu"
-    assert model.frame_contrasts.dtype == model.token_emb.dtype == torch.float32
-    spans = [
-        ([1, 2, 3, 4, 5], 3),
-        ([10, 11, 12, 13, 14, 15, 16, 17, 18], 5),
-        ([20, 21, 22], 2),
-        ([30, 31, 32, 33, 34, 35, 36], 4),
-    ]
-    batched_lp, batched_ex = pe.score_token_spans(
-        model, spans, max_batch_tokens=100, max_batch_size=4
-    )
-    serial_lp, serial_ex = pe.score_token_spans(
-        model, spans, max_batch_tokens=100, max_batch_size=1
-    )
-    assert batched_ex == serial_ex
-    for a, b in zip(batched_lp, serial_lp, strict=True):
-        assert math.isclose(a, b, rel_tol=0.0, abs_tol=1e-5)
-
-
-def test_evaluate_choice_task_raw_vs_byte_normalized_and_bpb() -> None:
-    tok = _tiny_byte_tokenizer()
-    model = _tiny_aro_model(vocab_size=160)
-    examples = [
-        pe.ChoiceExample(prompt="hello", choices=(" a", " longer answer"), answer=0),
-        pe.ChoiceExample(prompt="world", choices=(" x", " yz"), answer=1),
-    ]
-    out = pe.evaluate_choice_task(model, tok, examples)
-    assert out["n_examples"] == 2
-    assert 0.0 <= cast("float", out["acc"]) <= 1.0
-    assert 0.0 <= cast("float", out["acc_norm"]) <= 1.0
-    gold_bytes = cast("int", out["gold_utf8_bytes"])
-    assert gold_bytes == len(b" a") + len(b" yz")
-    gold_nll = cast("float", out["gold_nll"])
-    gold_tokens = cast("int", out["gold_tokens"])
-    expected_bpb = (gold_nll * gold_tokens) / (math.log(2.0) * gold_bytes)
-    assert math.isclose(cast("float", out["gold_bpb"]), expected_bpb, rel_tol=1e-12)
-
-
-def test_evaluate_lambada_exact_math() -> None:
-    tok = _tiny_byte_tokenizer()
-    model = _tiny_aro_model(vocab_size=160)
-    examples = [
-        pe.LambadaExample(prompt="the quick brown", target=" fox"),
-        pe.LambadaExample(prompt="a small", target=" cat"),
-    ]
-    out = pe.evaluate_lambada(model, tok, examples)
-    assert out["n_examples"] == 2
-    assert 0.0 <= cast("float", out["acc"]) <= 1.0
-    assert out["target_utf8_bytes"] == len(b" fox") + len(b" cat")
-    assert math.isclose(
-        cast("float", out["word_ppl"]),
-        math.exp(cast("float", out["word_nll"])),
-        rel_tol=1e-12,
-    )
-    assert math.isclose(
-        cast("float", out["token_ppl"]),
-        math.exp(cast("float", out["token_nll"])),
-        rel_tol=1e-12,
-    )
-
-
-def test_evaluate_long_lm_texts_paired_lengths() -> None:
-    tok = _byte_level()
-    model = _tiny_aro_model(vocab_size=256)
-    texts = [
-        "the quick brown fox jumps over the lazy dog again and again " * 4,
-        "a small cat sat quietly on the mat watching the rain fall down " * 4,
-    ]
-    out = pe.evaluate_long_lm_texts(model, tok, texts, lengths=(16, 32), tail_tokens=8)
-    assert out["n_docs"] == 2
-    assert out["total_targets"] == 16
-    lengths = cast("dict[str, dict[str, float]]", out["lengths"])
-    assert set(lengths.keys()) == {"16", "32"}
-    for metrics in lengths.values():
-        assert metrics["nll_on"] > 0.0
-        assert metrics["bpb_on"] > 0.0
-        assert math.isclose(
-            metrics["delta_witness_nll"],
-            metrics["nll_off"] - metrics["nll_on"],
-            abs_tol=1e-12,
-        )
-
-
-def test_load_strict_fp32_master_verifies_sha(tmp_path: Path) -> None:
-    model = _tiny_aro_model(vocab_size=160)
-    ckpt_path = tmp_path / "master.pt"
-    torch.save(
-        {"model_cfg": asdict(model.cfg), "state_dict": model.state_dict()}, ckpt_path
-    )
-    good_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
-    loaded, meta = pe.load_strict_fp32_master(ckpt_path, good_sha, torch.device("cpu"))
-    assert meta["checkpoint_sha256"] == good_sha
-    assert meta["vocab_size"] == 160
-    assert loaded.cfg.projection_precision == "fp32"
-    with pytest.raises(ValueError, match="SHA mismatch"):
-        _ = pe.load_strict_fp32_master(ckpt_path, "0" * 64, torch.device("cpu"))
-
-
-def _byte_level() -> Tokenizer:
-    vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
-    tok = Tokenizer(models.BPE(vocab=vocab, merges=[]))
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    return tok
-
-
-def test_long_split_utf8_and_matched_targets() -> None:
-    tok = _byte_level()
-    model = _tiny_aro_model(256)
-    text = "abcéz"
-    out = pe.evaluate_long_lm_texts(model, tok, [text], lengths=(2, 4), tail_tokens=2)
-    assert out["total_utf8_bytes"] == 2
-    ids = tok.encode(text).ids
-    for length, metrics in cast("dict[str,dict[str,float]]", out["lengths"]).items():
-        sums, _ = pe.score_token_spans(
-            model, [(ids[-(int(length) + 2) :], int(length))]
-        )
-        assert math.isclose(metrics["nll_on"], -sums[0] / 2, abs_tol=1e-5)
-        for mode in ("on", "off"):
-            nll = metrics[f"nll_{mode}"]
-            assert metrics[f"bpb_{mode}"] == nll / math.log(2)
-            assert metrics[f"ppl_{mode}"] == math.exp(nll)
-
-
-def test_single_token_merge_and_space() -> None:
+def test_encode_continuation_span_single_token_merges_and_errors() -> None:
     tok = Tokenizer(
         models.BPE(
             vocab={"a": 0, "b": 1, "ab": 2, " ": 3, " b": 4},
@@ -216,17 +114,219 @@ def test_single_token_merge_and_space() -> None:
             _ = pe.encode_continuation_span(tok, "a", target)
 
 
-def test_wino_suffix_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    row = {
+def test_batched_score_token_spans_matches_serial_batch1(
+    model: AROLanguageModel,
+) -> None:
+    spans = [
+        ([1, 2, 3, 4, 5], 3),
+        ([10, 11, 12, 13, 14, 15, 16, 17, 18], 5),
+        ([20, 21, 22], 2),
+        ([30, 31, 32, 33, 34, 35, 36], 4),
+    ]
+    batched_lp, batched_ex = pe.score_token_spans(
+        model, spans, max_batch_tokens=100, max_batch_size=4
+    )
+    serial_lp, serial_ex = pe.score_token_spans(
+        model, spans, max_batch_tokens=100, max_batch_size=1
+    )
+    assert batched_ex == serial_ex
+    for a, b in zip(batched_lp, serial_lp, strict=True):
+        assert math.isclose(a, b, rel_tol=0.0, abs_tol=1e-5)
+
+    # The span score is the summed log-prob of the targets under a plain forward pass.
+    full, start = spans[1]
+    with torch.no_grad():
+        lp = cast("torch.Tensor", model(torch.tensor([full[:-1]])))[0]
+    expected = sum(float(lp[(pos - 1, full[pos])]) for pos in range(start, len(full)))
+    assert math.isclose(serial_lp[1], expected, abs_tol=1e-5)
+
+
+@torch.no_grad()
+def test_score_token_spans_greedy_match_and_context_budget(
+    model: AROLanguageModel,
+) -> None:
+    ids = [1, 2]
+    for _ in range(2):
+        lp = cast("torch.Tensor", model(torch.tensor([ids])))
+        ids.append(int(lp[(0, -1)].argmax().item()))
+    wrong = [*ids[:-1], (ids[-1] + 1) % _VOCAB]
+    _, matches = pe.score_token_spans(
+        model, [(ids, 2), (wrong, 2), ([7, *ids], 3)], max_context_tokens=3
+    )
+    assert matches == [True, False, True]
+    assert pe.score_token_spans(model, []) == ([], [])
+    with pytest.raises(ValueError, match="positive"):
+        _ = pe.score_token_spans(model, [(ids, 2)], max_batch_size=0)
+    with pytest.raises(ValueError, match="oversized"):
+        _ = pe.score_token_spans(model, [(ids, 2)], max_context_tokens=1)
+
+
+def test_evaluate_choice_task_raw_and_byte_normalized_scoring(
+    model: AROLanguageModel,
+) -> None:
+    tok = _tiny_byte_tokenizer()
+    examples = [
+        pe.ChoiceExample(prompt="hello", choices=(" a", " longer answer"), answer=0),
+        pe.ChoiceExample(prompt="world", choices=(" x", " yz", " the"), answer=1),
+    ]
+    out = pe.evaluate_choice_task(model, tok, examples)
+
+    spans = [
+        pe.encode_continuation_span(tok, ex.prompt, c)
+        for ex in examples
+        for c in ex.choices
+    ]
+    lps, _ = pe.score_token_spans(model, spans, max_batch_size=1)
+    n_bytes = [len(c.encode()) for ex in examples for c in ex.choices]
+    acc = acc_norm = 0
+    cursor = 0
+    gold_lp = 0.0
+    gold_tokens = gold_bytes = 0
+    for ex in examples:
+        idx = range(cursor, cursor + len(ex.choices))
+        acc += int(max(idx, key=lambda i: lps[i]) - cursor == ex.answer)
+        acc_norm += int(
+            max(idx, key=lambda i: lps[i] / n_bytes[i]) - cursor == ex.answer
+        )
+        gold_lp += lps[cursor + ex.answer]
+        gold_tokens += len(spans[cursor + ex.answer][0]) - spans[cursor + ex.answer][1]
+        gold_bytes += n_bytes[cursor + ex.answer]
+        cursor += len(ex.choices)
+
+    assert out["n_examples"] == 2
+    assert out["acc"] == acc / 2
+    assert out["acc_norm"] == acc_norm / 2
+    assert out["gold_utf8_bytes"] == gold_bytes == len(b" a") + len(b" yz")
+    assert out["gold_tokens"] == gold_tokens
+    assert cast("float", out["gold_nll"]) == pytest.approx(
+        -gold_lp / gold_tokens, abs=1e-6
+    )
+    assert cast("float", out["gold_bpb"]) == pytest.approx(
+        -gold_lp / (math.log(2.0) * gold_bytes), abs=1e-6
+    )
+    with pytest.raises(ValueError, match="empty"):
+        _ = pe.evaluate_choice_task(model, tok, [])
+    with pytest.raises(ValueError, match="invalid choice"):
+        _ = pe.evaluate_choice_task(model, tok, [pe.ChoiceExample("q", (" a",), 0)])
+
+
+def test_evaluate_lambada_word_token_and_byte_metrics(model: AROLanguageModel) -> None:
+    tok = _byte_level()
+    examples = [
+        pe.LambadaExample(prompt="the quick brown", target=" fox"),
+        pe.LambadaExample(prompt="a small", target=" " + _CAFE),
+    ]
+    out = pe.evaluate_lambada(model, tok, examples)
+
+    spans = [pe.encode_continuation_span(tok, ex.prompt, ex.target) for ex in examples]
+    lps, exact = pe.score_token_spans(model, spans, max_batch_size=1)
+    total_nll = -sum(lps)
+    n_tokens = sum(len(full) - start for full, start in spans)
+    n_bytes = len(b" fox") + len((" " + _CAFE).encode())
+    assert out["n_examples"] == 2
+    assert out["acc"] == sum(exact) / 2
+    assert out["target_tokens"] == n_tokens == 10  # one token per byte
+    assert out["target_utf8_bytes"] == n_bytes == 10
+    assert cast("float", out["word_nll"]) == pytest.approx(total_nll / 2, abs=1e-6)
+    assert cast("float", out["token_nll"]) == pytest.approx(
+        total_nll / n_tokens, abs=1e-6
+    )
+    assert cast("float", out["word_ppl"]) == pytest.approx(
+        math.exp(cast("float", out["word_nll"])), rel=1e-12
+    )
+    assert cast("float", out["token_ppl"]) == pytest.approx(
+        math.exp(cast("float", out["token_nll"])), rel=1e-12
+    )
+    assert cast("float", out["bpb"]) == pytest.approx(
+        total_nll / (math.log(2.0) * n_bytes), abs=1e-6
+    )
+    with pytest.raises(ValueError, match="empty"):
+        _ = pe.evaluate_lambada(model, tok, [])
+
+
+def test_long_lm_texts_score_matched_tail_targets(model: AROLanguageModel) -> None:
+    tok = _byte_level()
+    text = "abc" + _CAFE[-1] + "z"  # the accented letter is two byte tokens
+    out = pe.evaluate_long_lm_texts(
+        model, tok, [text, "ab"], lengths=(2, 4), tail_tokens=2
+    )
+    # The too-short document is skipped; the scored tail is the second byte of the accent plus "z".
+    assert out["n_docs"] == 1
+    assert out["total_targets"] == 2
+    assert out["total_utf8_bytes"] == 2
+    ids = tok.encode(text).ids
+    lengths = cast("dict[str, dict[str, float]]", out["lengths"])
+    assert set(lengths) == {"2", "4"}
+    for length, metrics in lengths.items():
+        sums, _ = pe.score_token_spans(
+            model, [(ids[-(int(length) + 2) :], int(length))]
+        )
+        assert math.isclose(metrics["nll_on"], -sums[0] / 2, abs_tol=1e-5)
+        assert metrics["delta_witness_nll"] == pytest.approx(
+            metrics["nll_off"] - metrics["nll_on"]
+        )
+        for mode in ("on", "off"):
+            nll = metrics[f"nll_{mode}"]
+            assert metrics[f"bpb_{mode}"] == pytest.approx(nll / math.log(2))
+            assert metrics[f"ppl_{mode}"] == pytest.approx(math.exp(nll))
+    with pytest.raises(ValueError, match="no eligible"):
+        _ = pe.evaluate_long_lm_texts(model, tok, ["ab"], lengths=(2, 4), tail_tokens=2)
+    with pytest.raises(ValueError, match="positive"):
+        _ = pe.evaluate_long_lm_texts(model, tok, [text], lengths=(0,), tail_tokens=2)
+
+
+def test_load_strict_fp32_master_roundtrip_and_sha(
+    model: AROLanguageModel, tmp_path: Path
+) -> None:
+    ckpt_path = tmp_path / "master.pt"
+    torch.save(
+        {"model_cfg": asdict(model.cfg), "state_dict": model.state_dict()}, ckpt_path
+    )
+    good_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+    loaded, meta = pe.load_strict_fp32_master(ckpt_path, good_sha, torch.device("cpu"))
+    assert meta["checkpoint_sha256"] == good_sha
+    assert meta["parameters"] == sum(p.numel() for p in model.parameters())
+    ids = torch.tensor([[3, 1, 4, 1, 5, 9, 2, 6]])
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(ids), model(ids), rtol=0.0, atol=0.0)
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        _ = pe.load_strict_fp32_master(ckpt_path, "0" * 64, torch.device("cpu"))
+
+
+def test_load_strict_fp32_master_legacy_cfg_and_invalid_weights(
+    model: AROLanguageModel, tmp_path: Path
+) -> None:
+    cfg = asdict(model.cfg)
+    del cfg["legacy_frame_sqrt"]
+    path = tmp_path / "legacy.pt"
+    state = dict(model.state_dict())
+    torch.save({"model_cfg": cfg, "state_dict": state}, path)
+    loaded, _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
+    assert loaded.cfg.legacy_frame_sqrt
+    assert loaded.frame_contrasts.dtype == torch.float32
+    state["frame_contrasts"] = torch.zeros_like(model.frame_contrasts)
+    torch.save({"model_cfg": cfg, "state_dict": state}, path)
+    with pytest.raises(ValueError, match="frame_contrasts"):
+        _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
+    del state["frame_contrasts"]
+    state["token_emb"] = model.token_emb.detach().to(torch.float16)
+    torch.save({"model_cfg": cfg, "state_dict": state}, path)
+    with pytest.raises(ValueError, match="non-FP32"):
+        _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
+
+
+def test_winogrande_scores_shared_suffix_only(
+    model: AROLanguageModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row: dict[str, object] = {
         "sentence": "_ went home.",
         "option1": "Jo",
         "option2": "Alexander",
         "answer": "2",
     }
-    monkeypatch.setattr(pe, "_hf_load_dataset", Mock(return_value=[row]))
+    monkeypatch.setattr(pe, "_hf_load_dataset", _fake_hf([row]))
     items = _TASK_FETCHERS["winogrande"]()
     tok = _byte_level()
-    model = _tiny_aro_model(256)
     result = _score_single_task(model, tok, "winogrande", items)
     suffix = " went home."
     scores, _ = pe.score_token_spans(
@@ -241,31 +341,82 @@ def test_wino_suffix_only(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_byte_normalization_and_word_match(monkeypatch: pytest.MonkeyPatch) -> None:
-    tok = _byte_level()
-    model = _tiny_aro_model(256)
+def test_benchmark_rows_are_rendered_into_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fetch(task: str, rows: list[dict[str, object]]) -> list[pe.JsonObject]:
+        monkeypatch.setattr(pe, "_hf_load_dataset", _fake_hf(rows))
+        return _TASK_FETCHERS[task]()
+
+    assert _fetch("lambada_openai", [{"text": "A word " + _CAFE}]) == [
+        {"prompt": "A word", "target": " " + _CAFE}
+    ]
+    with pytest.raises(ValueError, match="LAMBADA"):
+        _ = _fetch("lambada_openai", [{"text": "single"}])
+    sciq_row: dict[str, object] = {
+        "support": "",
+        "question": "Why?",
+        "correct_answer": "yes",
+        "distractor1": "a",
+        "distractor2": "b",
+        "distractor3": "c",
+    }
+    assert _fetch("sciq", [sciq_row]) == [
+        {
+            "prompt": "\nQuestion: Why?\nAnswer:",
+            "choices": [" a", " b", " c", " yes"],
+            "answer": 3,
+        }
+    ]
+    expected = [
+        {"prompt": "Question: Go\nAnswer:", "choices": [" a ", " b"], "answer": 0}
+    ]
+    assert (
+        _fetch("piqa", [{"goal": "Go", "sol1": "a ", "sol2": "b", "label": 0}])
+        == expected
+    )
+    arc_row: dict[str, object] = {
+        "question": "Go",
+        "choices": {"label": ["1", "2"], "text": ["a ", "b"]},
+        "answerKey": "1",
+    }
+    for task in ("arc_easy", "arc_challenge"):
+        assert _fetch(task, [arc_row]) == expected
+    hs_row: dict[str, object] = {
+        "activity_label": "Run",
+        "ctx_a": "A",
+        "ctx_b": "BIG",
+        "endings": ["[other]one", "two [title]stop"],
+        "label": "1",
+    }
+    assert _fetch("hellaswag", [hs_row]) == [
+        {"prompt": "Run: A Big", "choices": [" one", " two. stop"], "answer": 1}
+    ]
+
+
+def test_wikitext_articles_split_on_top_level_headings(
+    model: AROLanguageModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lines = (" = A = \n", "a" * 600, " = = Sub = = \n", "b" * 600, " = B = \n", "short")
     monkeypatch.setattr(
-        pe, "score_token_spans", Mock(return_value=([-2.0, -2.5], [True, False]))
+        pe, "_hf_load_dataset", _fake_hf([{"text": line} for line in lines])
     )
-    result = pe.evaluate_choice_task(
-        model, tok, [pe.ChoiceExample("Q", (" x", " é"), 1)]
-    )
-    assert result["acc"] == 0
-    assert result["acc_norm"] == 1
-    assert result["gold_bpb"] == pytest.approx(2.5 / (3 * math.log(2)))
-    out = pe.evaluate_lambada(
-        model, tok, [pe.LambadaExample("a", " x"), pe.LambadaExample("b", " é")]
-    )
-    assert out["acc"] == pytest.approx(0.5)
-    assert out["word_ppl"] == math.exp(4.5 / 2)
-    assert out["token_ppl"] == math.exp(4.5 / 5)
-    assert out["bpb"] == pytest.approx(4.5 / (5 * math.log(2)))
+    items = _TASK_FETCHERS["wikitext103"]()
+    # Subsection headings stay inside their article.
+    assert items == [
+        {"text": "".join(lines[:4]).strip()},
+        {"text": "".join(lines[4:]).strip()},
+    ]
+    result = _score_single_task(model, _byte_level(), "wikitext103", items)
+    # Only the first article is long enough for the 1024-token context plus the 32-token tail.
+    assert result["n_docs"] == 1
+    assert result["total_utf8_bytes"] == result["total_targets"] == 32
 
 
-def test_cache_commit_and_corruption(
+def test_task_cache_commits_once_and_detects_corruption(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    items = [{"text": "book"}]
+    items: list[pe.JsonObject] = [{"text": "book"}]
     path = tmp_path / "wikitext103.json"
     commits: list[str] = []
 
@@ -285,82 +436,14 @@ def test_cache_commit_and_corruption(
     _ = path.write_text(commits[0].replace("book", "bad"))
     with pytest.raises(ValueError, match="corrupt"):
         _ = _load_or_cache_task("wikitext103", tmp_path)
+    with pytest.raises(ValueError, match="unsupported task"):
+        _ = _load_or_cache_task("bogus", tmp_path)
+    monkeypatch.setitem(_TASK_FETCHERS, "piqa", list)
+    with pytest.raises(ValueError, match="empty dataset"):
+        _ = _load_or_cache_task("piqa", tmp_path)
 
 
-def test_legacy_and_invalid_master(tmp_path: Path) -> None:
-    model = _tiny_aro_model(173)
-    cfg = asdict(model.cfg)
-    del cfg["legacy_frame_sqrt"]
-    path = tmp_path / "legacy.pt"
-    state = model.state_dict()
-    torch.save({"model_cfg": cfg, "state_dict": state}, path)
-    loaded, _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
-    assert loaded.cfg.legacy_frame_sqrt
-    assert loaded.frame_contrasts.dtype == torch.float32
-    state["frame_contrasts"] = torch.zeros_like(model.frame_contrasts)
-    torch.save({"model_cfg": cfg, "state_dict": state}, path)
-    with pytest.raises(ValueError, match="frame_contrasts"):
-        _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
-    del state["frame_contrasts"]
-    state["token_emb"] = model.token_emb.to(torch.float16)
-    torch.save({"model_cfg": cfg, "state_dict": state}, path)
-    with pytest.raises(ValueError, match="non-FP32"):
-        _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
-
-
-def test_templates(monkeypatch: pytest.MonkeyPatch) -> None:
-    loader = Mock(return_value=[{"text": "A word café"}])
-    monkeypatch.setattr(pe, "_hf_load_dataset", loader)
-    assert _TASK_FETCHERS["lambada_openai"]() == [
-        {"prompt": "A word", "target": " café"}
-    ]
-    loader.assert_called_once_with("EleutherAI/lambada_openai", "default", split="test")
-    loader.return_value = [
-        {
-            "support": "",
-            "question": "Why?",
-            "correct_answer": "yes",
-            "distractor1": "a",
-            "distractor2": "b",
-            "distractor3": "c",
-        }
-    ]
-    assert _TASK_FETCHERS["sciq"]() == [
-        {
-            "prompt": "\nQuestion: Why?\nAnswer:",
-            "choices": [" a", " b", " c", " yes"],
-            "answer": 3,
-        }
-    ]
-    loader.return_value = [{"goal": "Go", "sol1": "a ", "sol2": "b", "label": 0}]
-    expected = [
-        {"prompt": "Question: Go\nAnswer:", "choices": [" a ", " b"], "answer": 0}
-    ]
-    assert _TASK_FETCHERS["piqa"]() == expected
-    loader.return_value = [
-        {
-            "question": "Go",
-            "choices": {"label": ["1", "2"], "text": ["a ", "b"]},
-            "answerKey": "1",
-        }
-    ]
-    for task in ("arc_easy", "arc_challenge"):
-        assert _TASK_FETCHERS[task]() == expected
-    loader.return_value = [
-        {
-            "activity_label": "Run",
-            "ctx_a": "A",
-            "ctx_b": "BIG",
-            "endings": ["[other]one", "two [title]stop"],
-            "label": "1",
-        }
-    ]
-    assert _TASK_FETCHERS["hellaswag"]() == [
-        {"prompt": "Run: A Big", "choices": [" one", " two. stop"], "answer": 1}
-    ]
-
-
-def test_pg19_provenance(tmp_path: Path) -> None:
+def test_pg19_requires_tokenizer_provenance(tmp_path: Path) -> None:
     path = tmp_path / "long_docs.json"
     items = [{"token_ids": [1, 2, 3]}]
     _ = path.write_text(json.dumps(items))
@@ -370,50 +453,5 @@ def test_pg19_provenance(tmp_path: Path) -> None:
         json.dumps({"tokenizer_sha256": "hash"})
     )
     assert _load_pg19(path, "hash") == (items, pe.stable_digest(items))
-
-
-@torch.no_grad()
-def test_multitoken_greedy_and_context_budget() -> None:
-    model = _tiny_aro_model()
-    ids = [1, 2]
-    for _ in range(2):
-        lp = cast("torch.Tensor", model(torch.tensor([ids])))
-        assert lp.dtype == torch.float32
-        ids.append(int(lp[(0, -1)].argmax().item()))
-    wrong = [*ids[:-1], (ids[-1] + 1) % 160]
-    _, matches = pe.score_token_spans(
-        model, [(ids, 2), (wrong, 2), ([7, *ids], 3)], max_context_tokens=3
-    )
-    assert matches == [True, False, True]
-    with pytest.raises(ValueError, match="positive"):
-        _ = pe.score_token_spans(model, [(ids, 2)], max_batch_size=0)
-    with pytest.raises(ValueError, match="oversized"):
-        _ = pe.score_token_spans(model, [(ids, 2)], max_context_tokens=1)
-
-
-def test_wikitext_default_lengths(monkeypatch: pytest.MonkeyPatch) -> None:
-    rows = [
-        {"text": line}
-        for line in (
-            " = A = \n",
-            "a" * 600,
-            " = = Sub = = \n",
-            "b" * 600,
-            " = B = \n",
-            "short",
-        )
-    ]
-    monkeypatch.setattr(pe, "_hf_load_dataset", Mock(return_value=rows))
-    items = _TASK_FETCHERS["wikitext103"]()
-    assert len(items) == 2
-    result = _score_single_task(
-        _tiny_aro_model(256), _byte_level(), "wikitext103", items
-    )
-    assert result["n_docs"] == 1
-    assert result["total_utf8_bytes"] == result["total_targets"] == 32
-    assert set(cast("pe.JsonObject", result["lengths"])) == {
-        "128",
-        "256",
-        "512",
-        "1024",
-    }
+    with pytest.raises(ValueError, match="tokenizer_sha256"):
+        _ = _load_pg19(path, "other")

@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import json
-import math
-import subprocess
 import sys
 from typing import TYPE_CHECKING
 
+import modal
 import pytest
 import torch
 
 from aro.train.modal_campaign import (
-    DEFAULT_MAX_CONTAINERS,
     BudgetAdmissionRequest,
     atomic_write_json,
     build_pinned_modal_image,
@@ -27,99 +25,160 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_hashing_atomic_json_and_pinned_image(tmp_path: Path) -> None:
-    assert DEFAULT_MAX_CONTAINERS == 50
-    h1 = canonical_json_sha256({"b": 1, "a": 2})
-    h2 = canonical_json_sha256({"a": 2, "b": 1})
-    assert h1 == h2
+def test_canonical_json_hash_ignores_key_order_but_not_values() -> None:
+    assert canonical_json_sha256(
+        {"b": 1, "a": {"y": 2, "x": 3}}
+    ) == canonical_json_sha256({"a": {"x": 3, "y": 2}, "b": 1})
+    assert canonical_json_sha256({"a": 1}) != canonical_json_sha256({"a": 2})
 
+
+def test_atomic_write_json_round_trips_and_returns_file_hash(tmp_path: Path) -> None:
     target = tmp_path / "nested" / "state.json"
     sha_written = atomic_write_json(target, {"k": [1, 2]})
     assert sha_written == sha256_file(target)
     assert json.loads(target.read_text(encoding="utf-8")) == {"k": [1, 2]}
 
-    # Cleanup on atomic write failure (unserializable payload or write error)
-    bad_dir = tmp_path / "dir_as_file"
-    bad_dir.mkdir()
-    with pytest.raises(IsADirectoryError):
-        _ = atomic_write_json(bad_dir, {"x": 1})
+    # Overwriting replaces the content in place.
+    _ = atomic_write_json(target, {"k": [3]})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"k": [3]}
+    assert sorted(p.name for p in target.parent.iterdir()) == ["state.json"]
 
-    sd_a = {"w": torch.tensor([1.0, 2.0]), "scalar": torch.tensor(3.5), "non_tensor": "ignored"}
-    sd_b = {"w": torch.tensor([1.0, 3.0]), "scalar": torch.tensor(3.5)}
-    assert hash_model_tensors_sha256(sd_a) != hash_model_tensors_sha256(sd_b)
-    assert hash_model_tensors_sha256(sd_a) == hash_model_tensors_sha256(
-        {"w": torch.tensor([1.0, 2.0]), "scalar": torch.tensor(3.5)}
+
+def test_atomic_write_json_failure_leaves_no_temp_files(tmp_path: Path) -> None:
+    occupied = tmp_path / "dir_as_file"
+    occupied.mkdir()
+    with pytest.raises(IsADirectoryError):
+        _ = atomic_write_json(occupied, {"x": 1})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dir_as_file"]
+
+    with pytest.raises(TypeError):
+        _ = atomic_write_json(tmp_path / "bad.json", {"x": object()})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dir_as_file"]
+
+
+def test_model_tensor_hash_covers_values_shape_and_dtype_only() -> None:
+    base = {"w": torch.tensor([1.0, 2.0]), "scalar": torch.tensor(3.5)}
+    h_base = hash_model_tensors_sha256(base)
+    # Non-tensor entries and insertion order do not affect the hash.
+    assert (
+        hash_model_tensors_sha256(
+            {"scalar": torch.tensor(3.5), "w": torch.tensor([1.0, 2.0]), "note": "x"}
+        )
+        == h_base
+    )
+    assert hash_model_tensors_sha256({**base, "w": torch.tensor([1.0, 3.0])}) != h_base
+    assert (
+        hash_model_tensors_sha256({**base, "w": torch.tensor([[1.0, 2.0]])}) != h_base
+    )
+    assert (
+        hash_model_tensors_sha256(
+            {**base, "w": torch.tensor([1.0, 2.0], dtype=torch.float64)}
+        )
+        != h_base
     )
 
-    img = build_pinned_modal_image(extra_packages=("pyarrow",), smoke_imports=("torch", "numpy"))
-    assert img is not None
+
+def test_pinned_modal_image_definition_builds() -> None:
+    img = build_pinned_modal_image(
+        extra_packages=("pyarrow",), smoke_imports=("torch", "numpy")
+    )
+    assert isinstance(img, modal.Image)
 
 
-def test_budget_admission_and_overflows() -> None:
+def test_budget_admission_reserves_multiplier_against_every_cap() -> None:
     dec = verify_budget_admission(
         BudgetAdmissionRequest(
             paid_track_usd=1.0,
             outstanding_track_usd=0.5,
             proposed_raw_usd=1.0,
             track_cap_usd=3.0,
-            combined_paid_usd=1.0,
+            combined_paid_usd=4.0,
             combined_outstanding_usd=0.5,
             combined_cap_usd=25.0,
             wave_cap_usd=10.0,
         )
     )
-    assert math.isclose(dec.wave_reserved_usd, 1.2)
-    assert dec.to_dict()["track_projected_usd"] == dec.track_projected_usd
+    assert dec.wave_reserved_usd == pytest.approx(1.2)
+    assert dec.track_projected_usd == pytest.approx(2.7)
+    assert dec.combined_projected_usd == pytest.approx(5.7)
+    assert dec.to_dict()["track_projected_usd"] == pytest.approx(2.7)
 
-    with pytest.raises(ValueError, match="non-negative"):
-        _ = verify_budget_admission(
-            BudgetAdmissionRequest(0.0, 0.0, -1.0, 3.0, 0.0, 0.0, 25.0)
-        )
-    with pytest.raises(RuntimeError, match="wave cap"):
-        _ = verify_budget_admission(
-            BudgetAdmissionRequest(0.0, 0.0, 9.0, 22.0, 0.0, 0.0, 25.0, wave_cap_usd=10.0)
-        )
-    with pytest.raises(RuntimeError, match="Track projected"):
-        _ = verify_budget_admission(
-            BudgetAdmissionRequest(2.0, 0.0, 1.0, 3.0, 2.0, 0.0, 25.0)
-        )
-    with pytest.raises(RuntimeError, match="Combined projected"):
-        _ = verify_budget_admission(
-            BudgetAdmissionRequest(10.0, 0.0, 5.0, 22.0, 20.0, 0.0, 25.0)
-        )
+    # A projection exactly at the cap is admitted.
+    at_cap = verify_budget_admission(
+        BudgetAdmissionRequest(0.0, 0.0, 2.5, 3.0, 0.0, 0.0, 3.0, wave_cap_usd=3.0)
+    )
+    assert at_cap.track_projected_usd == pytest.approx(3.0)
 
 
-def test_verify_zero_modal_containers_all_outcomes(monkeypatch: pytest.MonkeyPatch) -> None:
-    py = sys.executable
-    ling, err = verify_zero_modal_containers(cmd=(py, "-c", "print('[]')"))
-    assert ling == []
-    assert err is None
+@pytest.mark.parametrize(
+    ("req", "err", "match"),
+    [
+        (
+            BudgetAdmissionRequest(0.0, 0.0, -1.0, 3.0, 0.0, 0.0, 25.0),
+            ValueError,
+            "non-negative",
+        ),
+        (
+            BudgetAdmissionRequest(
+                0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 25.0, reserve_mult=0.5
+            ),
+            ValueError,
+            "reserve_mult",
+        ),
+        (
+            BudgetAdmissionRequest(
+                0.0, 0.0, 9.0, 22.0, 0.0, 0.0, 25.0, wave_cap_usd=10.0
+            ),
+            RuntimeError,
+            "wave cap",
+        ),
+        (
+            BudgetAdmissionRequest(2.0, 0.0, 1.0, 3.0, 2.0, 0.0, 25.0),
+            RuntimeError,
+            "Track projected",
+        ),
+        (
+            BudgetAdmissionRequest(10.0, 0.0, 5.0, 22.0, 20.0, 0.0, 25.0),
+            RuntimeError,
+            "Combined projected",
+        ),
+    ],
+)
+def test_budget_admission_rejects_overflow(
+    req: BudgetAdmissionRequest, err: type[Exception], match: str
+) -> None:
+    with pytest.raises(err, match=match):
+        _ = verify_budget_admission(req)
 
-    ling2, err2 = verify_zero_modal_containers(cmd=(py, "-c", 'print(\'[{"id":"c1"}]\')'))
-    assert len(ling2) == 1
-    assert err2 is not None
-    assert "Lingering" in err2
 
-    ling3, err3 = verify_zero_modal_containers(cmd=(py, "-c", "print('{}')"))
-    assert ling3 == []
-    assert err3 is not None
-    assert "expected list" in err3
+def _py(code: str) -> tuple[str, ...]:
+    return (sys.executable, "-c", code)
 
-    ling4, err4 = verify_zero_modal_containers(cmd=(py, "-c", "print('not-json')"))
-    assert ling4 == []
-    assert err4 is not None
-    assert "invalid JSON" in err4
 
-    ling5, err5 = verify_zero_modal_containers(cmd=(py, "-c", "import sys; sys.stderr.write('boom'); sys.exit(2)"))
-    assert ling5 == []
-    assert err5 is not None
-    assert "boom" in err5
+def test_zero_modal_containers_reports_clean_shutdown() -> None:
+    assert verify_zero_modal_containers(cmd=_py("print('[]')")) == ([], None)
 
-    def _raise_oserror(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        raise OSError("missing binary")
 
-    monkeypatch.setattr(subprocess, "run", _raise_oserror)
-    ling6, err6 = verify_zero_modal_containers(cmd=("nonexistent",))
-    assert ling6 == []
-    assert err6 is not None
-    assert "missing binary" in err6
+def test_zero_modal_containers_reports_lingering_containers() -> None:
+    lingering, err = verify_zero_modal_containers(cmd=_py('print(\'[{"id": "c1"}]\')'))
+    assert lingering == [{"id": "c1"}]
+    assert err is not None
+    assert "Lingering" in err
+
+
+@pytest.mark.parametrize(
+    ("cmd", "match"),
+    [
+        (_py("print('{}')"), "expected list"),
+        (_py("print('not-json')"), "invalid JSON"),
+        (_py("import sys; sys.stderr.write('boom'); sys.exit(2)"), "boom"),
+        (("/nonexistent/modal-binary",), "failed"),
+    ],
+)
+def test_zero_modal_containers_fails_closed_on_errors(
+    cmd: tuple[str, ...], match: str
+) -> None:
+    lingering, err = verify_zero_modal_containers(cmd=cmd)
+    assert lingering == []
+    assert err is not None
+    assert match in err

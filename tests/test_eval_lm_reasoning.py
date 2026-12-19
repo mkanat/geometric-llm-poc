@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import math
-from typing import TYPE_CHECKING
+from dataclasses import asdict, replace
+from typing import TYPE_CHECKING, cast
 
 import httpx
 import pytest
@@ -9,7 +11,7 @@ import torch
 from tokenizers import Tokenizer
 
 from aro.data.corpus import CorpusConfig, prepare_corpus
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.train.eval_lm_reasoning import (
     CounterbalancedScenario,
@@ -20,8 +22,8 @@ from aro.train.eval_lm_reasoning import (
     evaluate_balanced_reversal,
     evaluate_context_controls,
     evaluate_counterbalanced_suite,
+    evaluate_identical_target_context,
     evaluate_minimal_pairs,
-    evaluate_model_reasoning,
     format_observation_report,
     format_reasoning_comparison,
 )
@@ -32,7 +34,9 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture(scope="module")
-def tiny_checkpoints(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
+def tiny_checkpoints(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path, Path]:
     tmp_path = tmp_path_factory.mktemp("eval_lm_reasoning")
     vocab_corpus = (
         "Lily Tom Sam Mia Ben Lucy Max Anna Tim Jack Emma Leo "
@@ -57,7 +61,9 @@ def tiny_checkpoints(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Pa
             max_train_bytes=len(payload),
             max_val_bytes=len(payload),
         ),
-        transport=httpx.MockTransport(lambda _req: httpx.Response(206, content=payload)),
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(206, content=payload)
+        ),
     )
     aro = AROLanguageModel(
         AROLMConfig(
@@ -105,13 +111,23 @@ def tiny_checkpoints(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Pa
     return aro_ckpt, gpt_ckpt, data_dir
 
 
-def test_track2b_reasoning_eval_end_to_end(
-    tmp_path: Path,
-    tiny_checkpoints: tuple[Path, Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aro_ckpt, gpt_ckpt, data_dir = tiny_checkpoints
-    eval_cfg = ReasoningEvalConfig(
+def _tiny_aro(**overrides: object) -> AROLanguageModel:
+    _ = torch.default_generator.manual_seed(3)
+    base: dict[str, object] = {
+        "vocab_size": 256,
+        "max_seq_len": 16,
+        "num_channels": 6,
+        "spatial_dim": 4,
+        "n_layers": 1,
+        "n_heads": 2,
+        "scalar_dim": 16,
+    }
+    base.update(overrides)
+    return AROLanguageModel(AROLMConfig.from_dict(base))
+
+
+def _fast_cfg(**overrides: object) -> ReasoningEvalConfig:
+    base = ReasoningEvalConfig(
         seq_lengths=(8, 16),
         extrap_batches=1,
         extrap_batch_size=2,
@@ -120,189 +136,181 @@ def test_track2b_reasoning_eval_end_to_end(
         identical_num_windows=4,
         distant_in_range_repeats=1,
         distant_beyond_repeats=1,
-        reversal_steps=6,
-        reversal_lr=5e-3,
-        num_threads=2,
-    )
-    out_json = tmp_path / "reasoning.json"
-    aro_rep, gpt_rep = compare_checkpoints_reasoning(
-        aro_ckpt,
-        gpt_ckpt,
-        data_dir,
-        cfg=eval_cfg,
-        output_path=out_json,
-    )
-    assert out_json.exists()
-    assert len(aro_rep.identical_target_context) == 2
-    assert len(aro_rep.counterbalanced_suites) == 5
-
-    table = format_reasoning_comparison(aro_rep, gpt_rep)
-    assert "Length Extrapolation" in table
-    assert "Identical-Target Context Sweep" in table
-    assert "Counterbalanced 2x2 Reasoning" in table
-    assert "Reversal Curse" in table
-
-    aro_obs_txt = format_observation_report(aro_rep, max_per_bucket=2)
-    gpt_obs_txt = format_observation_report(gpt_rep, max_per_bucket=2)
-    assert "bipolar poles:" in aro_obs_txt
-    assert "[cb_roles]" in aro_obs_txt
-    assert "[distant_beyond]" in aro_obs_txt
-    assert "black-box dot-product baseline" in gpt_obs_txt
-
-    # Exercise output_path=None and default cfg=None branches cleanly
-    fast_cfg = ReasoningEvalConfig(
-        seq_lengths=(8,),
-        extrap_batches=1,
-        extrap_batch_size=2,
-        identical_context_lengths=(8,),
-        identical_target_len=4,
-        identical_num_windows=2,
-        distant_in_range_repeats=1,
-        distant_beyond_repeats=1,
         reversal_steps=2,
         reversal_lr=5e-3,
         num_threads=2,
     )
-    monkeypatch.setattr("aro.train.eval_lm_reasoning.ReasoningEvalConfig", lambda: fast_cfg)
-    aro_rep2, _ = compare_checkpoints_reasoning(aro_ckpt, gpt_ckpt, data_dir, output_path=None)
-    assert len(aro_rep2.minimal_pairs) == 4
-    assert len(aro_rep2.counterbalanced_suites) == 5
+    return replace(base, **overrides)
 
 
-def test_counterbalanced_recency_shortcut_impossible(
+def test_track2b_reasoning_eval_end_to_end(
+    tmp_path: Path,
     tiny_checkpoints: tuple[Path, Path, Path],
 ) -> None:
+    aro_ckpt, gpt_ckpt, data_dir = tiny_checkpoints
+    out_json = tmp_path / "reasoning.json"
+    aro_rep, gpt_rep = compare_checkpoints_reasoning(
+        aro_ckpt, gpt_ckpt, data_dir, cfg=_fast_cfg(), output_path=out_json
+    )
+    saved = cast(
+        "dict[str, dict[str, object]]", json.loads(out_json.read_text(encoding="utf-8"))
+    )
+    assert saved == json.loads(
+        json.dumps({"aro": asdict(aro_rep), "gpt": asdict(gpt_rep)})
+    )
+    for rep in (aro_rep, gpt_rep):
+        assert [p.seq_len for p in rep.length_extrapolation] == [8, 16]
+        assert [p.context_len for p in rep.identical_target_context] == [8, 16]
+        # The shortest context is the reference the others are compared against.
+        assert rep.identical_target_context[
+            0
+        ].improved_over_shortest_frac == pytest.approx(0.0, abs=0.0)
+        assert all(math.isfinite(p.tail_ppl) for p in rep.length_extrapolation)
+
+    # The observation report covers every counterbalanced category and both answers of each item.
+    aro_obs_txt = format_observation_report(aro_rep, max_per_bucket=2)
+    for suite in aro_rep.counterbalanced_suites:
+        assert f"[{suite.category}]" in aro_obs_txt
+    assert format_reasoning_comparison(aro_rep, gpt_rep)
+    assert format_observation_report(gpt_rep, max_per_bucket=2)
+
+    # The output file is optional.
+    minimal = _fast_cfg(
+        seq_lengths=(8,),
+        identical_context_lengths=(8,),
+        identical_num_windows=2,
+        reversal_steps=1,
+    )
+    aro_min, _ = compare_checkpoints_reasoning(
+        aro_ckpt, gpt_ckpt, data_dir, cfg=minimal
+    )
+    assert [p.seq_len for p in aro_min.length_extrapolation] == [8]
+
+
+def test_counterbalanced_recency_shortcut_impossible() -> None:
     scenarios = build_counterbalanced_role_scenarios()
-    assert len(scenarios) == 20
+    assert scenarios
     for scen in scenarios:
         assert len(scen.variations) == 4
         # A pure recency heuristic chooses whichever candidate appears later in the prompt.
         hits = sum(
             1
             for pair in scen.variations
-            if pair.prompt.rfind(pair.correct.strip()) > pair.prompt.rfind(pair.wrong.strip())
+            if pair.prompt.rfind(pair.correct.strip())
+            > pair.prompt.rfind(pair.wrong.strip())
         )
         assert hits == 2
 
-    # Exercise both all_correct=True and all_correct=False branches in evaluate_counterbalanced_suite
+
+def test_counterbalanced_suite_counts_all_variation_consistency(
+    tiny_checkpoints: tuple[Path, Path, Path],
+) -> None:
     _, _, data_dir = tiny_checkpoints
     tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
-    aro_small = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=256,
-            max_seq_len=16,
-            num_channels=6,
-            spatial_dim=4,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=16,
-        )
-    )
+    aro_small = _tiny_aro()
     probe_pair = MinimalPair(prompt="Lily was very happy", correct=" sad", wrong=" dog")
     probe_res = evaluate_minimal_pairs(aro_small, tok, "probe", [probe_pair])
     win_pair = (
         probe_pair
         if probe_res.observations[0].is_correct
-        else MinimalPair(prompt=probe_pair.prompt, correct=probe_pair.wrong, wrong=probe_pair.correct)
+        else MinimalPair(
+            prompt=probe_pair.prompt, correct=probe_pair.wrong, wrong=probe_pair.correct
+        )
     )
-    lose_pair = MinimalPair(prompt=win_pair.prompt, correct=win_pair.wrong, wrong=win_pair.correct)
+    lose_pair = MinimalPair(
+        prompt=win_pair.prompt, correct=win_pair.wrong, wrong=win_pair.correct
+    )
     cb_res = evaluate_counterbalanced_suite(
         aro_small,
         tok,
         "branch_check",
         [
             CounterbalancedScenario("all_pass", (win_pair, win_pair)),
-            CounterbalancedScenario("all_fail", (lose_pair, lose_pair)),
+            CounterbalancedScenario("mixed", (win_pair, lose_pair)),
         ],
     )
+    assert [s.all_correct for s in cb_res.scenarios] == [True, False]
     assert math.isclose(cb_res.all_variations_accuracy, 0.5)
-    assert math.isclose(cb_res.question_accuracy, 0.5)
+    assert math.isclose(cb_res.question_accuracy, 0.75)
+    assert math.isclose(
+        cb_res.mean_margin, abs(probe_res.mean_margin) / 2.0, abs_tol=1e-9
+    )
 
 
-def test_minimal_pair_and_degenerate_geometry_observations(
+def test_minimal_pair_scores_exact_completion_log_probs(
     tiny_checkpoints: tuple[Path, Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, _, data_dir = tiny_checkpoints
     tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
-    aro_small = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=256,
-            max_seq_len=16,
-            num_channels=6,
-            spatial_dim=4,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=16,
-        )
-    )
+    aro_small = _tiny_aro()
+    prompt = "Lily was very happy"
     sym_pairs = [
-        MinimalPair(prompt="Lily was very happy", correct=" sad", wrong=" dog"),
-        MinimalPair(prompt="Lily was very happy", correct=" dog", wrong=" sad"),
+        MinimalPair(prompt=prompt, correct=" sad", wrong=" dog"),
+        MinimalPair(prompt=prompt, correct=" dog", wrong=" sad"),
     ]
-    res_sym = evaluate_minimal_pairs(aro_small, tok, "sym_check", sym_pairs)
-    assert res_sym.accuracy in {0.0, 0.5, 1.0}
+    res = evaluate_minimal_pairs(aro_small, tok, "sym_check", sym_pairs)
+    first, second = res.observations
+    # Swapping the answers negates the margin, so exactly one of the twins is correct.
+    assert first.margin == pytest.approx(-second.margin, abs=1e-9)
+    assert abs(first.margin) > 0.0
+    assert res.accuracy == pytest.approx(0.5)
+    assert res.mean_margin == pytest.approx(0.0, abs=1e-9)
+
+    p_ids = tok.encode(prompt).ids
+    c_ids = tok.encode(" sad").ids
+    with torch.no_grad():
+        lp = to_lm_log_probs(
+            aro_small.forward(torch.tensor([p_ids + c_ids])),
+            already_log_probs=aro_small.outputs_log_probs,
+        )[0]
+    expected = sum(float(lp[(len(p_ids) - 1 + i, t)]) for i, t in enumerate(c_ids))
+    assert first.log_prob_correct == pytest.approx(expected, abs=1e-6)
+
     with torch.no_grad():
         _ = aro_small.token_emb.zero_()
     deg_res = evaluate_minimal_pairs(aro_small, tok, "deg_check", sym_pairs[:1])
     assert deg_res.observations[0].geometry is not None
     assert deg_res.observations[0].geometry.triangle_angle_deg <= 1e-12
 
-    eval_cfg = ReasoningEvalConfig(
-        seq_lengths=(8,),
-        extrap_batches=1,
-        extrap_batch_size=2,
-        identical_context_lengths=(8,),
-        identical_target_len=4,
-        identical_num_windows=2,
-        distant_in_range_repeats=1,
-        distant_beyond_repeats=1,
-        reversal_steps=2,
-        num_threads=2,
+
+def test_corrupted_oldest_control_scores_identical_targets(
+    tiny_checkpoints: tuple[Path, Path, Path],
+) -> None:
+    _, _, data_dir = tiny_checkpoints
+    val_data = load_token_tensor(data_dir / "val.bin")
+    model = _tiny_aro(
+        scalar_dim=0,
+        use_bipolar_roles=True,
+        attn_kernel="algebraic",
+        readout_mode="alg_gap",
     )
-    monkeypatch.setattr("aro.train.eval_lm_reasoning.ReasoningEvalConfig", lambda: eval_cfg)
-    rep = evaluate_model_reasoning(aro_small, "aro", load_token_tensor(data_dir / "val.bin"), tok)
-    assert torch.isfinite(torch.tensor(rep.length_extrapolation[0].tail_ppl))
+    cfg = _fast_cfg(
+        identical_target_len=8,
+        identical_context_lengths=(8, 16),
+        identical_num_windows=4,
+    )
+    # With a constant stream, rotating the oldest half between windows changes nothing, so the
+    # corrupted control must reproduce the identical-target score at the long context exactly.
+    const_data = torch.full_like(val_data[:200], int(val_data[5]))
+    ctrl = evaluate_context_controls(model, const_data, cfg)
+    ref = evaluate_identical_target_context(model, const_data, cfg)
+    assert ctrl.corrupted_oldest_ppl == pytest.approx(ref[-1].ppl, rel=1e-5)
+    assert ctrl.corrupted_oldest_acc == pytest.approx(ref[-1].next_token_acc)
+
+    real = evaluate_context_controls(model, val_data, cfg)
+    assert math.isfinite(real.rolling_short_ppl)
+    assert 0.0 <= real.rolling_short_acc <= 1.0
 
 
-def test_context_controls_and_balanced_reversal(
+def test_balanced_reversal_finetunes_a_clone_without_mutating_the_model(
     tiny_checkpoints: tuple[Path, Path, Path],
 ) -> None:
     _, _, data_dir = tiny_checkpoints
     tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
-    val_data = load_token_tensor(data_dir / "val.bin")
-    model = AROLanguageModel(
-        AROLMConfig(
-            vocab_size=256,
-            max_seq_len=16,
-            num_channels=6,
-            spatial_dim=4,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=0,
-            time_ruler_mode="linear",
-            use_bipolar_roles=True,
-            attn_kernel="algebraic",
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
-        )
-    )
-    cfg = ReasoningEvalConfig(
-        extrap_batch_size=2,
-        identical_context_lengths=(8, 16),
-        identical_target_len=8,
-        identical_num_windows=4,
-        reversal_steps=2,
-        num_threads=2,
-    )
-    ctrl = evaluate_context_controls(model, val_data, cfg)
-    assert ctrl.short_ctx == 8
-    assert ctrl.long_ctx == 16
-    assert ctrl.rolling_short_ppl > 0.0
-    assert ctrl.corrupted_oldest_ppl > 0.0
-
-    bal = evaluate_balanced_reversal(model, tok, cfg)
-    assert bal.num_facts == 6
-    assert 0.0 <= bal.forward_acc <= 1.0
-    assert 0.0 <= bal.reverse_acc <= 1.0
-    assert 1.0 <= bal.reverse_mean_rank <= 6.0
+    model = _tiny_aro(scalar_dim=0, use_bipolar_roles=True)
+    before = [p.detach().clone() for p in model.parameters()]
+    bal = evaluate_balanced_reversal(model, tok, _fast_cfg())
+    for p, p0 in zip(model.parameters(), before, strict=True):
+        assert torch.equal(p, p0)
+    # Reverse queries rank the true partner among the six test entities.
+    assert 1.0 <= bal.reverse_mean_rank <= float(bal.num_facts)

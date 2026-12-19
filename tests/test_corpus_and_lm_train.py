@@ -1,60 +1,105 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import copy
+import json
+import math
+from typing import TYPE_CHECKING, cast
 
 import httpx
+import pytest
 import torch
+from tokenizers import Tokenizer, models
 
-from aro.data.corpus import CorpusConfig, download_prefix, prepare_corpus
+from aro.data.corpus import (
+    CorpusConfig,
+    download_prefix,
+    encode_file_to_bin,
+    prepare_corpus,
+    train_bpe_tokenizer,
+)
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.train.train_lm import (
     LMTrainConfig,
     build_matched_lm_pair,
+    load_token_tensor,
     train_language_model,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
+    from aro.train.train_lm import LMTrainSummary
 
-def test_download_prefix_and_prepare_corpus(tmp_path: Path) -> None:
-    sample_text = (
-        "Once upon a time Lily saw a red apple and a yellow banana in the forest.\n"
-        + "The zebra ran past the big river while Tom ate warm soup.\n"
-    ) * 40
-    payload = sample_text.encode("utf-8")
+_SAMPLE_TEXT = (
+    "Once upon a time a little girl named Lily saw a red apple and a sweet banana. "
+    + "The big dog ran to the park and found warm soup by the green forest.\n"
+) * 60
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+
+@pytest.fixture
+def restore_torch_threads() -> Iterator[None]:
+    """Training sets the global torch thread count; keep it from leaking into other tests."""
+    n = torch.get_num_threads()
+    yield
+    torch.set_num_threads(n)
+
+
+def _serving(
+    payload: bytes, requests: list[httpx.Request]
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Fake HTTP server (the network boundary) that records each request."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
         return httpx.Response(206, content=payload)
 
-    transport = httpx.MockTransport(handler)
+    return handler
+
+
+def test_download_prefix_stops_at_max_bytes(tmp_path: Path) -> None:
+    payload = _SAMPLE_TEXT.encode("utf-8")
+    requests: list[httpx.Request] = []
     dest = tmp_path / "dl" / "sample.txt"
     n_written = download_prefix(
         "https://example.test/sample.txt",
         dest,
         max_bytes=200,
-        transport=transport,
+        transport=httpx.MockTransport(_serving(payload, requests)),
     )
     assert n_written == 200
     assert dest.read_bytes() == payload[:200]
+    assert requests[0].headers["Range"] == "bytes=0-199"
 
-    # Exercise exact-chunk break when content exceeds max_bytes across multiple chunks
-    big_payload = b"a" * 150_000
-
-    def big_handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(206, content=big_payload)
-
+    # A body spanning several stream chunks is still cut at exactly max_bytes.
+    big = b"a" * 150_000
     dest2 = tmp_path / "dl" / "big.txt"
     n_big = download_prefix(
         "https://example.test/big.txt",
         dest2,
         max_bytes=70_000,
-        transport=httpx.MockTransport(big_handler),
+        transport=httpx.MockTransport(_serving(big, [])),
     )
     assert n_big == 70_000
+    assert dest2.stat().st_size == 70_000
 
-    # Prepare corpus using mock HTTP transport, then test idempotent cache reuse
+
+def test_download_prefix_raises_on_http_error(tmp_path: Path) -> None:
+    transport = httpx.MockTransport(lambda _req: httpx.Response(404))
+    with pytest.raises(httpx.HTTPStatusError):
+        _ = download_prefix(
+            "https://example.test/missing.txt",
+            tmp_path / "x.txt",
+            max_bytes=10,
+            transport=transport,
+        )
+
+
+def test_prepare_corpus_builds_lossless_bins_and_reuses_cache(tmp_path: Path) -> None:
+    payload = _SAMPLE_TEXT.encode("utf-8")
+    requests: list[httpx.Request] = []
+    transport = httpx.MockTransport(_serving(payload, requests))
     cfg = CorpusConfig(
         data_dir=tmp_path / "corpus",
         vocab_size=64,
@@ -62,34 +107,77 @@ def test_download_prefix_and_prepare_corpus(tmp_path: Path) -> None:
         max_val_bytes=len(payload) // 2,
     )
     art1 = prepare_corpus(cfg, transport=transport)
-    assert art1.train_tokens > 32
-    assert art1.val_tokens > 16
-    assert art1.tokenizer_path.exists()
+    assert len(requests) == 2  # train + val
+    tok = Tokenizer.from_file(str(art1.tokenizer_path))
+    assert tok.get_vocab_size() <= 64
+    for txt, bin_path, n_tokens in (
+        (art1.train_txt, art1.train_bin, art1.train_tokens),
+        (art1.val_txt, art1.val_bin, art1.val_tokens),
+    ):
+        ids = load_token_tensor(bin_path)
+        assert len(ids) == n_tokens
+        assert tok.decode([int(i) for i in ids]) == txt.read_text(encoding="utf-8")
+    assert art1.val_txt.stat().st_size == len(payload) // 2
 
-    # Second call reuses existing files (covering all cached branches)
+    # Second call reuses every cached artifact without touching the network.
     art2 = prepare_corpus(cfg, transport=transport)
-    assert art2.train_tokens == art1.train_tokens
-    assert art2.val_tokens == art1.val_tokens
+    assert len(requests) == 2
+    assert art2 == art1
 
 
-def test_train_lm_aro_and_gpt_end_to_end(tmp_path: Path) -> None:
-    sample_text = (
-        "Once upon a time a little girl named Lily saw a red apple and a sweet banana. "
-        + "The big dog ran to the park and found warm soup by the green forest.\n"
-    ) * 60
-    payload = sample_text.encode("utf-8")
+@pytest.fixture(scope="module")
+def lm_corpus(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    root = tmp_path_factory.mktemp("lm_corpus")
+    txt = root / "train.txt"
+    _ = txt.write_text(_SAMPLE_TEXT, encoding="utf-8")
+    tok_path = root / "tokenizer.json"
+    bin_path = root / "train.bin"
+    _ = encode_file_to_bin(
+        txt, train_bpe_tokenizer([txt], tok_path, vocab_size=64), bin_path
+    )
+    return bin_path, tok_path
 
-    transport = httpx.MockTransport(lambda _req: httpx.Response(206, content=payload))
-    art = prepare_corpus(
-        CorpusConfig(
-            data_dir=tmp_path / "data",
-            vocab_size=64,
-            max_train_bytes=len(payload),
-            max_val_bytes=len(payload) // 2,
-        ),
-        transport=transport,
+
+def _lm_cfg(
+    corpus: tuple[Path, Path], ckpt: Path, **overrides: object
+) -> LMTrainConfig:
+    bin_path, tok_path = corpus
+    base = LMTrainConfig(
+        train_bin=bin_path,
+        val_bin=bin_path,
+        tokenizer_path=tok_path,
+        checkpoint_path=ckpt,
+        seq_len=12,
+        batch_size=4,
+        steps=4,
+        eval_every=2,
+        eval_batches=2,
+        warmup_steps=2,
+        device="cpu",
+        num_threads=1,
+    )
+    return copy.replace(base, **overrides)
+
+
+def _tiny_gpt() -> StandardGPTBaseline:
+    _ = torch.default_generator.manual_seed(0)
+    return StandardGPTBaseline(
+        GPTConfig(
+            vocab_size=64, max_seq_len=16, d_model=16, n_layers=2, n_heads=2, ffn_mult=2
+        )
     )
 
+
+def _load_state(path: Path) -> dict[str, torch.Tensor]:
+    payload = cast("dict[str, object]", torch.load(path, weights_only=True))
+    return cast("dict[str, torch.Tensor]", payload["state_dict"])
+
+
+@pytest.mark.usefixtures("restore_torch_threads")
+def test_train_aro_fp64_is_sim_invariant_and_checkpointed(
+    tmp_path: Path, lm_corpus: tuple[Path, Path]
+) -> None:
+    _ = torch.default_generator.manual_seed(0)
     aro = AROLanguageModel(
         AROLMConfig(
             vocab_size=64,
@@ -101,70 +189,69 @@ def test_train_lm_aro_and_gpt_end_to_end(tmp_path: Path) -> None:
             scalar_dim=16,
         )
     )
-    gpt = StandardGPTBaseline(
-        GPTConfig(
-            vocab_size=64,
-            max_seq_len=16,
-            d_model=16,
-            n_layers=2,
-            n_heads=2,
-            ffn_mult=2,
+    ckpt = tmp_path / "ckpt" / "aro.pt"
+    hist = tmp_path / "ckpt" / "aro.json"
+    summary = train_language_model(
+        aro, "aro", _lm_cfg(lm_corpus, ckpt, history_path=hist, precision="fp64")
+    )
+    assert summary.sim_invariance_error is not None
+    assert summary.sim_invariance_error < 1e-10
+    assert all(p.dtype == torch.float64 for p in aro.parameters())
+    assert [h.step for h in summary.history] == [1, 2, 4]
+    assert summary.tokens_seen == 4 * 4 * 12
+    assert summary.final_val_loss == summary.history[-1].val_loss
+    saved = _load_state(ckpt)
+    for k, v in cast("dict[str, torch.Tensor]", aro.state_dict()).items():
+        assert torch.equal(saved[k], v), k
+    hist_json = cast("dict[str, object]", json.loads(hist.read_text(encoding="utf-8")))
+    assert hist_json["final_val_loss"] == summary.final_val_loss
+
+
+@pytest.mark.usefixtures("restore_torch_threads")
+def test_train_gpt_is_deterministic_and_samples_prompts(
+    tmp_path: Path, lm_corpus: tuple[Path, Path]
+) -> None:
+    runs: list[LMTrainSummary] = []
+    for name in ("a", "b"):
+        gpt = _tiny_gpt()
+        summary = train_language_model(
+            gpt,
+            "gpt",
+            _lm_cfg(lm_corpus, tmp_path / f"{name}.pt", steps=3),
+            prompts=["Once upon a time"],
+            forward_fn=gpt.forward,
         )
-    )
+        runs.append(summary)
+    a, b = runs
+    assert a.sim_invariance_error is None
+    assert set(a.samples) == {"Once upon a time"}
+    assert a.final_val_ppl == pytest.approx(math.exp(a.final_val_loss))
+    assert [(h.train_loss, h.val_loss) for h in a.history] == [
+        (h.train_loss, h.val_loss) for h in b.history
+    ]
+    assert a.samples == b.samples
+    state_a, state_b = _load_state(tmp_path / "a.pt"), _load_state(tmp_path / "b.pt")
+    assert all(torch.equal(v, state_b[k]) for k, v in state_a.items())
 
-    train_cfg_aro = LMTrainConfig(
-        train_bin=art.train_bin,
-        val_bin=art.val_bin,
-        tokenizer_path=art.tokenizer_path,
-        checkpoint_path=tmp_path / "ckpt" / "aro.pt",
-        history_path=tmp_path / "ckpt" / "aro.json",
-        seq_len=12,
-        batch_size=4,
-        steps=4,
-        eval_every=2,
-        eval_batches=2,
-        warmup_steps=2,
-        precision="fp64",
-        device="cpu",
-        num_threads=2,
-    )
-    sum_aro = train_language_model(aro, "aro", train_cfg_aro)
-    assert sum_aro.precision == "fp64"
-    assert sum_aro.device == "cpu"
-    assert sum_aro.sim_invariance_error is not None
-    assert sum_aro.sim_invariance_error < 1e-10
-    assert (tmp_path / "ckpt" / "aro.pt").exists()
-    assert (tmp_path / "ckpt" / "aro.json").exists()
 
-    train_cfg_gpt = LMTrainConfig(
-        train_bin=art.train_bin,
-        val_bin=art.val_bin,
-        tokenizer_path=art.tokenizer_path,
-        checkpoint_path=tmp_path / "ckpt" / "gpt.pt",
-        history_path=None,
-        seq_len=12,
-        batch_size=4,
-        steps=3,
-        eval_every=2,
-        eval_batches=2,
-        warmup_steps=1,
-        precision="fp32",
-        device="auto",
-        num_threads=2,
-    )
-    sum_gpt = train_language_model(
-        gpt,
-        "gpt",
-        train_cfg_gpt,
-        prompts=["Once upon a time"],
-        forward_fn=gpt.forward,
-    )
-    assert sum_gpt.sim_invariance_error is None
-    assert sum_gpt.final_val_ppl >= 1.0
-
-    # Exercise matched LM pair factory
+def test_matched_lm_pair_has_comparable_parameter_counts() -> None:
     m_aro, m_gpt = build_matched_lm_pair(vocab_size=128, max_seq_len=32)
     p_aro = sum(p.numel() for p in m_aro.parameters())
     p_gpt = sum(p.numel() for p in m_gpt.parameters())
-    assert abs(p_aro - p_gpt) / max(p_aro, p_gpt) < 0.25
-    assert m_aro.forward(torch.randint(0, 128, (1, 8))).shape == (1, 8, 128)
+    assert abs(p_aro - p_gpt) / max(p_aro, p_gpt) < 0.05
+    assert m_aro.cfg.vocab_size == m_gpt.cfg.vocab_size == 128
+
+
+def test_prepare_corpus_external_tokenizer(tmp_path: Path) -> None:
+
+    vocab = {str(i): i for i in range(65536)}
+    vocab["x"] = len(vocab)
+    external = tmp_path / "external.json"
+    Tokenizer(models.BPE(vocab, [])).save(str(external))
+    for split in ("train", "val"):
+        _ = (tmp_path / f"{split}.txt").write_text("xxx", encoding="utf-8")
+    artifacts = prepare_corpus(CorpusConfig(data_dir=tmp_path, tokenizer_path=external))
+    assert artifacts.token_dtype == "uint32"  # noqa: S105
+    assert artifacts.vocab_size == 65537
+    data = load_token_tensor(artifacts.train_bin)
+    torch.testing.assert_close(data.long(), torch.full((3,), 65536))

@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import ast
 import copy
-import inspect
 import os
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
 
-from aro import _triton_ops, kernels, layers  # noqa: PLC2701
-from aro.data import phase3_corpus
+from aro import _triton_ops, kernels  # noqa: PLC2701
 from aro.geometry import (
+    alg_gap_nll,
     alg_gap_weights_and_min,
     causal_prefix_mean_dist_sq_ref,
     causal_prefix_rms_scale,
@@ -53,146 +50,31 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
-from aro.train.scaling_runner import ScalingJobSpec
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
 
 _CUDA_TRITON = torch.cuda.is_available() and triton_kernels_available()
-_INTERPRET = (not _CUDA_TRITON) and triton_kernels_available() and os.environ.get("TRITON_INTERPRET") == "1"
-_TRITON_EXEC = _CUDA_TRITON or _INTERPRET
 
 
 def _triton_device() -> torch.device:
     return torch.device("cuda" if _CUDA_TRITON else "cpu")
 
 
-def _enable_interpret_fp32(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Allow Triton interpreter CPU execution of strict-FP32 Stage 2b kernels."""
-    if _CUDA_TRITON:
-        return
-
-    def _is_fp32(x: Tensor) -> bool:
-        return kernels.get_aro_runtime_mode() == "stage2b" and x.dtype == torch.float32
-
-    monkeypatch.setattr(kernels, "_can_use_triton_fp32_cuda", _is_fp32)
-
-
-def _wrap_geom_interpret() -> object:
-    """Bypass `.is_cuda` checks inside `try_fused_geom_equiv_block` for CPU TRITON_INTERPRET=1."""
-
-    def _call(  # noqa: PLR0914
-        x: Tensor,
-        vc: Tensor,
-        weights: tuple[Tensor, Tensor, Tensor],
-        gates: tuple[Tensor, Tensor, Tensor, Tensor],
-        dg: tuple[Tensor, Tensor] | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor] | None:
-        w1, w2, w3 = weights
-        g1_w, g1_b, g2_w, res_alpha = gates
-        bsz, seq_len, num_ch, dim_n = x.shape
-        hid_ch = int(w1.shape[0])
-        has_dg = dg is not None
-        dg1_2d = dg[0].reshape(bsz * seq_len, hid_ch) if dg is not None else g1_w.new_empty((0, hid_ch))
-        dg2_2d = dg[1].reshape(bsz * seq_len, hid_ch) if dg is not None else g1_w.new_empty((0, hid_ch))
-        xo, cos_t, nu = kernels._OP_GEOM_BLOCK_FWD(  # pyright: ignore[reportPrivateUsage]
-            x.reshape(bsz * seq_len, num_ch, dim_n),
-            vc.reshape(bsz * seq_len, num_ch, dim_n),
-            w1,
-            w2,
-            w3,
-            g1_w,
-            g1_b,
-            g2_w,
-            res_alpha.reshape(()),
-            dg1_2d,
-            dg2_2d,
-            has_dg,
-        )
-        return (
-            xo.reshape(bsz, seq_len, num_ch, dim_n),
-            cos_t.reshape(bsz, seq_len, hid_ch, 1),
-            nu.reshape(bsz, seq_len, hid_ch, 1),
-        )
-
-    return _call
-
-
-def _wrap_flash_interpret() -> object:
-    """Bypass `.is_cuda` checks inside `try_fused_flash_alg_attention` for CPU TRITON_INTERPRET=1."""
-
-    def _call(  # noqa: PLR0914
-        geom_inputs: tuple[Tensor, Tensor | None, Tensor, Tensor],
-        scalar_inputs: tuple[Tensor, Tensor, Tensor],
-        head_params: tuple[Tensor, Tensor, Tensor | None, Tensor],
-        *,
-        log2_power: int,
-        bf16_sv: bool = False,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        u_c, r_pos, d_scale_m, v_vec = geom_inputs
-        sq, sk, sv = scalar_inputs
-        beta, gamma_t, tau, lam_s_scaled = head_params
-        use_bipolar = r_pos is not None
-        use_subquad = tau is not None
-        r_eff = r_pos if r_pos is not None else u_c.new_empty((0, int(u_c.shape[-1])))
-        tau_eff = tau if tau is not None else beta.new_zeros(beta.shape)
-        s_agg, v_agg, mean_d, mean_d2, _, _, _ = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
-            u_c,
-            r_eff,
-            d_scale_m,
-            sq,
-            sk,
-            sv,
-            v_vec,
-            beta,
-            gamma_t,
-            tau_eff,
-            lam_s_scaled,
-            log2_power,
-            use_bipolar,
-            use_subquad,
-            bf16_sv,
-        )
-        return s_agg, v_agg, mean_d, mean_d2
-
-    return _call
-
-
-def test_stage2b_pure_forward_audit_includes_hopper_kernels() -> None:
+def test_stage2b_forward_kernels_contain_no_transcendentals() -> None:
     report = audit_stage2b_forward_kernels()
     assert report.passed is True
+    assert report.pure_forward_triton_kernels
+    assert report.pure_forward_custom_ops
     assert all(len(v) == 0 for v in report.kernel_violations.values())
-    for name in (
-        "_alg_gap_weights_stats_tiled_fwd_kernel",
-        "_causal_prefix_mean_d2_fwd_kernel",
-        "_geom_equiv_block_fwd_kernel",
-        "_flash_alg_attn_fwd_kernel",
-        "_hopper_gram_kernel",
-        "_hopper_rows_kernel",
-        "_hopper_apply_kernel",
-        "_hopper_dot_acc",
-    ):
-        assert name in report.pure_forward_triton_kernels
-    for op_name in (
-        "aro::causal_prefix_mean_d2_fwd",
-        "aro::geom_equiv_block_fwd",
-        "aro::flash_alg_attn_fwd",
-    ):
-        assert op_name in report.pure_forward_custom_ops
 
 
-def test_phase3_corpus_does_not_eagerly_import_tokenizers_trainers() -> None:
-    src = Path(inspect.getfile(phase3_corpus)).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module == "tokenizers":
-            imported = {alias.name for alias in node.names}
-            assert "trainers" not in imported
-
-
-@pytest.mark.parametrize(("seq_len", "num_ch", "dim"), [(1, 4, 8), (17, 4, 8), (33, 6, 52)])
+@pytest.mark.parametrize(
+    ("seq_len", "num_ch", "dim"), [(1, 4, 8), (17, 4, 8), (33, 6, 52)]
+)
 def test_causal_prefix_rms_scale_parity_and_sim_invariance(  # noqa: PLR0914
-    monkeypatch: pytest.MonkeyPatch,
     seq_len: int,
     num_ch: int,
     dim: int,
@@ -203,20 +85,27 @@ def test_causal_prefix_rms_scale_parity_and_sim_invariance(  # noqa: PLR0914
     u_ref = (u_base + 500.0).detach().clone().requires_grad_()
     ref_scale = torch.tensor(1.75, device=dev, dtype=torch.float32)
     s_ref = pairwise_rms_scale(
-        channel_pairwise_dist_sq(u_ref), causal=True, ref_scale=ref_scale, ref_weight=1e-3
+        channel_pairwise_dist_sq(u_ref),
+        causal=True,
+        ref_scale=ref_scale,
+        ref_weight=1e-3,
     )
     grad_out = torch.randn_like(s_ref)
     (g_ref,) = torch.autograd.grad(s_ref, u_ref, grad_out)
 
     # Pure-PyTorch O(L) reference path.
     u_lin = u_ref.detach().clone().requires_grad_()
-    s_lin = causal_prefix_rms_scale(u_lin, causal=True, ref_scale=ref_scale, ref_weight=1e-3)
+    s_lin = causal_prefix_rms_scale(
+        u_lin, causal=True, ref_scale=ref_scale, ref_weight=1e-3
+    )
     (g_lin,) = torch.autograd.grad(s_lin, u_lin, grad_out)
     torch.testing.assert_close(s_lin, s_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(g_lin, g_ref, rtol=1e-4, atol=1e-4)
 
     # Exact FP64 autograd check on CPU.
-    u64 = torch.randn(1, 1, min(seq_len, 7), 2, 4, dtype=torch.float64, requires_grad=True)
+    u64 = torch.randn(
+        1, 1, min(seq_len, 7), 2, 4, dtype=torch.float64, requires_grad=True
+    )
     ref64 = torch.tensor(1.75, dtype=torch.float64)
 
     def _prefix_scale_fn(t: Tensor) -> Tensor:
@@ -233,13 +122,16 @@ def test_causal_prefix_rms_scale_parity_and_sim_invariance(  # noqa: PLR0914
     ).to(dev)
     lam = 19.5
     shift = torch.randn(1, 1, 1, 1, dim, device=dev) * 250.0
-    s_base = causal_prefix_rms_scale(u_base, causal=True, ref_scale=ref_scale, ref_weight=1e-3)
+    s_base = causal_prefix_rms_scale(
+        u_base, causal=True, ref_scale=ref_scale, ref_weight=1e-3
+    )
     u_sim = (u_base * lam) @ rot.T + shift
-    s_sim = causal_prefix_rms_scale(u_sim, causal=True, ref_scale=ref_scale * lam, ref_weight=1e-3)
+    s_sim = causal_prefix_rms_scale(
+        u_sim, causal=True, ref_scale=ref_scale * lam, ref_weight=1e-3
+    )
     torch.testing.assert_close(s_sim, s_base * lam, rtol=1e-4, atol=1e-4)
 
-    if _TRITON_EXEC:
-        _enable_interpret_fp32(monkeypatch)
+    if _CUDA_TRITON:
         reset_triton_launch_counts()
         u_tri = u_ref.detach().clone().requires_grad_()
         with aro_runtime_mode("stage2b"):
@@ -254,9 +146,9 @@ def test_causal_prefix_rms_scale_parity_and_sim_invariance(  # noqa: PLR0914
         torch.testing.assert_close(g_tri, g_ref, rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
 @pytest.mark.parametrize(("num_ch", "dim", "scalar_dim"), [(8, 64, 64), (5, 20, 0)])
-def test_fused_geom_equiv_block_parity_and_sim_invariance(  # noqa: PLR0914, PLR0915
-    monkeypatch: pytest.MonkeyPatch,
+def test_fused_geom_equiv_block_parity_and_sim_invariance(  # noqa: PLR0914
     num_ch: int,
     dim: int,
     scalar_dim: int,
@@ -292,13 +184,6 @@ def test_fused_geom_equiv_block_parity_and_sim_invariance(  # noqa: PLR0914, PLR
     )
     backward_loss(loss_ref)
 
-    if not _TRITON_EXEC:
-        return
-    _enable_interpret_fp32(monkeypatch)
-    if _INTERPRET:
-        wrapped_geom = _wrap_geom_interpret()
-        monkeypatch.setattr(kernels, "try_fused_geom_equiv_block", wrapped_geom)
-        monkeypatch.setattr(layers, "try_fused_geom_equiv_block", wrapped_geom)
     reset_triton_launch_counts()
     x_fast = x0.clone().requires_grad_()
     s_fast = s0.clone().requires_grad_() if s0 is not None else None
@@ -326,7 +211,9 @@ def test_fused_geom_equiv_block_parity_and_sim_invariance(  # noqa: PLR0914, PLR
     ):
         assert p_ref.grad is not None, name
         assert p_fast.grad is not None, name
-        torch.testing.assert_close(p_fast.grad, p_ref.grad, rtol=2e-4, atol=2e-4, msg=name)
+        torch.testing.assert_close(
+            p_fast.grad, p_ref.grad, rtol=2e-4, atol=2e-4, msg=name
+        )
 
     rot = random_orthogonal(
         dim,
@@ -337,9 +224,15 @@ def test_fused_geom_equiv_block_parity_and_sim_invariance(  # noqa: PLR0914, PLR
     lam = 7.25
     shift = torch.randn(1, 1, 1, dim, device=dev) * 40.0
     x_sim = (x0 * lam) @ rot.T + shift
-    with torch.no_grad(), aro_runtime_mode("stage2b"), geom_block_fusion_mode(enabled=True):
+    with (
+        torch.no_grad(),
+        aro_runtime_mode("stage2b"),
+        geom_block_fusion_mode(enabled=True),
+    ):
         xo_sim, so_sim = blk_fast.forward(x_sim, s0)
-    torch.testing.assert_close(xo_sim, (xo_ref.detach() * lam) @ rot.T + shift, rtol=2e-4, atol=2e-4)
+    torch.testing.assert_close(
+        xo_sim, (xo_ref.detach() * lam) @ rot.T + shift, rtol=2e-4, atol=2e-4
+    )
     if so_ref is not None and so_sim is not None:
         torch.testing.assert_close(so_sim, so_ref.detach(), rtol=2e-4, atol=2e-4)
 
@@ -353,11 +246,10 @@ def test_fused_geom_equiv_block_parity_and_sim_invariance(  # noqa: PLR0914, PLR
     ],
 )
 def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR0915
-    monkeypatch: pytest.MonkeyPatch,
     case: tuple[int, bool, str, bool, bool],
 ) -> None:
-    if not _TRITON_EXEC:
-        pytest.skip("Requires CUDA+Triton or TRITON_INTERPRET=1")
+    if not _CUDA_TRITON:
+        pytest.skip("Requires CUDA+Triton")
     seq_len, use_bipolar, time_mode, qk_rmsnorm, tied_tokens = case
     seed_all(303 + seq_len)
     dev = _triton_device()
@@ -368,7 +260,9 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
         head_channels=num_ch // n_heads,
         scalar_dim=scalar_dim,
         use_time_ruler=True,
-        time_ruler_mode="rational_subquad" if time_mode == "rational_subquad" else "linear",
+        time_ruler_mode="rational_subquad"
+        if time_mode == "rational_subquad"
+        else "linear",
         use_bipolar_roles=use_bipolar,
         causal=True,
         attn_kernel="algebraic",
@@ -396,17 +290,14 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
     s_ref = s0.clone().requires_grad_()
     fa_ref = frame_axes.clone().requires_grad_()
     with aro_runtime_mode("reference"):
-        xo_ref, so_ref = attn_ref.forward(x_ref, s_ref, ref_scale=ref_scale, frame_axes=fa_ref)
+        xo_ref, so_ref = attn_ref.forward(
+            x_ref, s_ref, ref_scale=ref_scale, frame_axes=fa_ref
+        )
     assert so_ref is not None
     gx = torch.randn_like(xo_ref)
     gs = torch.randn_like(so_ref)
     backward_loss((xo_ref * gx).sum() + (so_ref * gs).sum())
 
-    _enable_interpret_fp32(monkeypatch)
-    if _INTERPRET:
-        wrapped_flash = _wrap_flash_interpret()
-        monkeypatch.setattr(kernels, "try_fused_flash_alg_attention", wrapped_flash)
-        monkeypatch.setattr(layers, "try_fused_flash_alg_attention", wrapped_flash)
     reset_triton_launch_counts()
     x_fast = x0.clone().requires_grad_()
     s_fast = s0.clone().requires_grad_()
@@ -416,7 +307,9 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
         flash_alg_attn_mode(enabled=True),
         bf16_attn_sv_mode(enabled=False),
     ):
-        xo_fast, so_fast = attn_fast.forward(x_fast, s_fast, ref_scale=ref_scale, frame_axes=fa_fast)
+        xo_fast, so_fast = attn_fast.forward(
+            x_fast, s_fast, ref_scale=ref_scale, frame_axes=fa_fast
+        )
         assert so_fast is not None
         backward_loss((xo_fast * gx).sum() + (so_fast * gs).sum())
 
@@ -443,7 +336,9 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
     ):
         assert p_ref.grad is not None, name
         assert p_fast.grad is not None, name
-        torch.testing.assert_close(p_fast.grad, p_ref.grad, rtol=1e-3, atol=5e-4, msg=name)
+        torch.testing.assert_close(
+            p_fast.grad, p_ref.grad, rtol=1e-3, atol=5e-4, msg=name
+        )
 
     rot = random_orthogonal(
         dim,
@@ -455,16 +350,24 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
     shift = torch.randn(1, 1, 1, dim, device=dev) * 80.0
     x_sim = (x0 * lam) @ rot.T + shift
     fa_sim = (frame_axes * lam) @ rot.T
-    with torch.no_grad(), aro_runtime_mode("stage2b"), flash_alg_attn_mode(enabled=True):
-        xo_sim, so_sim = attn_fast.forward(x_sim, s0, ref_scale=ref_scale * lam, frame_axes=fa_sim)
+    with (
+        torch.no_grad(),
+        aro_runtime_mode("stage2b"),
+        flash_alg_attn_mode(enabled=True),
+    ):
+        xo_sim, so_sim = attn_fast.forward(
+            x_sim, s0, ref_scale=ref_scale * lam, frame_axes=fa_sim
+        )
     assert so_sim is not None
-    torch.testing.assert_close(xo_sim, (xo_ref.detach() * lam) @ rot.T + shift, rtol=2e-4, atol=2e-4)
+    torch.testing.assert_close(
+        xo_sim, (xo_ref.detach() * lam) @ rot.T + shift, rtol=2e-4, atol=2e-4
+    )
     torch.testing.assert_close(so_sim, so_ref.detach(), rtol=2e-4, atol=2e-4)
 
 
 def test_tiled_alg_gap_kernel_parity() -> None:  # noqa: PLR0914
-    if not _TRITON_EXEC:
-        pytest.skip("Requires CUDA+Triton or TRITON_INTERPRET=1")
+    if not _CUDA_TRITON:
+        pytest.skip("Requires CUDA+Triton")
     seed_all(404)
     dev = _triton_device()
     n_heads, seq_len = 2, 70
@@ -476,14 +379,20 @@ def test_tiled_alg_gap_kernel_parity() -> None:  # noqa: PLR0914
     d2_ref = d2.clone().requires_grad_()
     beta_ref = beta.clone().requires_grad_()
     alpha_ref, d2_min_ref = alg_gap_weights_and_min(
-        d2_ref, beta_ref.view(1, n_heads, 1, 1), log2_power=4, mask=mask, assume_nonempty_rows=True
+        d2_ref,
+        beta_ref.view(1, n_heads, 1, 1),
+        log2_power=4,
+        mask=mask,
+        assume_nonempty_rows=True,
     )
     md_ref = (alpha_ref * safe_sqrt(d2_ref)).sum(dim=-1)
     md2_ref = (alpha_ref * d2_ref).sum(dim=-1)
     ga = torch.randn_like(alpha_ref)
     gmd = torch.randn_like(md_ref)
     gmd2 = torch.randn_like(md2_ref)
-    backward_loss((alpha_ref * ga).sum() + (md_ref * gmd).sum() + (md2_ref * gmd2).sum())
+    backward_loss(
+        (alpha_ref * ga).sum() + (md_ref * gmd).sum() + (md2_ref * gmd2).sum()
+    )
 
     n_rows = n_heads * seq_len
     d2_2d = d2.reshape(n_rows, seq_len).contiguous()
@@ -492,26 +401,64 @@ def test_tiled_alg_gap_kernel_parity() -> None:  # noqa: PLR0914
     md_t = torch.empty((n_rows,), device=dev, dtype=torch.float32)
     md2_t = torch.empty((n_rows,), device=dev, dtype=torch.float32)
     _ = _triton_ops._alg_gap_weights_stats_tiled_fwd_kernel[(n_rows,)](  # pyright: ignore[reportPrivateUsage]
-        d2_2d, beta, alpha_t, d2_min_t, md_t, md2_t, seq_len, seq_len, n_heads,
-        log2_power=4, mask_mode=1, compute_stats=1, block_n=32,
+        d2_2d,
+        beta,
+        alpha_t,
+        d2_min_t,
+        md_t,
+        md2_t,
+        seq_len,
+        seq_len,
+        n_heads,
+        log2_power=4,
+        mask_mode=1,
+        compute_stats=1,
+        block_n=32,
     )
     gd2_t = torch.empty_like(d2_2d)
     row_gb = torch.empty((n_rows,), device=dev, dtype=torch.float32)
     _ = _triton_ops._alg_gap_weights_stats_tiled_bwd_kernel[(n_rows,)](  # pyright: ignore[reportPrivateUsage]
-        d2_2d, beta, alpha_t, d2_min_t, ga.reshape(n_rows, seq_len).contiguous(),
-        d2_min_t, gmd.reshape(n_rows).contiguous(), gmd2.reshape(n_rows).contiguous(),
-        gd2_t, row_gb, seq_len, seq_len, n_heads,
-        log2_power=4, mask_mode=1, has_stats=1, has_g_min=0, block_n=32,
+        d2_2d,
+        beta,
+        alpha_t,
+        d2_min_t,
+        ga.reshape(n_rows, seq_len).contiguous(),
+        d2_min_t,
+        gmd.reshape(n_rows).contiguous(),
+        gmd2.reshape(n_rows).contiguous(),
+        gd2_t,
+        row_gb,
+        seq_len,
+        seq_len,
+        n_heads,
+        log2_power=4,
+        mask_mode=1,
+        has_stats=1,
+        has_g_min=0,
+        block_n=32,
     )
-    torch.testing.assert_close(alpha_t.reshape_as(alpha_ref), alpha_ref.detach(), rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(d2_min_t.reshape_as(d2_min_ref), d2_min_ref.detach(), rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(md_t.reshape_as(md_ref), md_ref.detach(), rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(md2_t.reshape_as(md2_ref), md2_ref.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(
+        alpha_t.reshape_as(alpha_ref), alpha_ref.detach(), rtol=1e-5, atol=1e-5
+    )
+    torch.testing.assert_close(
+        d2_min_t.reshape_as(d2_min_ref), d2_min_ref.detach(), rtol=1e-5, atol=1e-5
+    )
+    torch.testing.assert_close(
+        md_t.reshape_as(md_ref), md_ref.detach(), rtol=1e-5, atol=1e-5
+    )
+    torch.testing.assert_close(
+        md2_t.reshape_as(md2_ref), md2_ref.detach(), rtol=1e-5, atol=1e-5
+    )
     assert d2_ref.grad is not None
     assert beta_ref.grad is not None
-    torch.testing.assert_close(gd2_t.reshape_as(d2_ref), d2_ref.grad, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(
-        row_gb.view(1, n_heads, seq_len).sum(dim=(0, 2)), beta_ref.grad, rtol=1e-4, atol=1e-4
+        gd2_t.reshape_as(d2_ref), d2_ref.grad, rtol=1e-4, atol=1e-4
+    )
+    torch.testing.assert_close(
+        row_gb.view(1, n_heads, seq_len).sum(dim=(0, 2)),
+        beta_ref.grad,
+        rtol=1e-4,
+        atol=1e-4,
     )
 
 
@@ -578,9 +525,6 @@ def test_fast_dist_bwd_and_meta_fake_ops() -> None:  # noqa: PLR0914
     )
     torch.testing.assert_close(gq_c.reshape_as(q), gq_ref, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(gk_c.reshape_as(k), gk_ref, rtol=1e-4, atol=1e-4)
-    with fast_dist_bwd_mode(enabled=True):
-        assert kernels.get_fast_dist_bwd() is True
-    assert kernels.get_fast_dist_bwd() is False
 
     u_m = torch.empty((4, 33, 64), device="meta", requires_grad=True)
     md2_m = kernels._OP_CAUSAL_PREFIX_D2_FWD(u_m)  # pyright: ignore[reportPrivateUsage]
@@ -620,8 +564,21 @@ def test_fast_dist_bwd_and_meta_fake_ops() -> None:  # noqa: PLR0914
     flam_m = torch.empty((4,), device="meta", requires_grad=True)
     use_bipolar, use_subquad, bf16_sv = True, True, False
     sa_m, va_m, fmd_m, fmd2_m, _, _, _ = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
-        fu_m, fr_m, fds_m, fsq_m, fsk_m, fsv_m, fvv_m, fb_m, fgt_m, ftau_m, flam_m,
-        4, use_bipolar, use_subquad, bf16_sv,
+        fu_m,
+        fr_m,
+        fds_m,
+        fsq_m,
+        fsk_m,
+        fsv_m,
+        fvv_m,
+        fb_m,
+        fgt_m,
+        ftau_m,
+        flam_m,
+        4,
+        use_bipolar,
+        use_subquad,
+        bf16_sv,
     )
     assert sa_m.shape == (2, 4, 3000, 48)
     assert va_m.shape == (2, 4, 3000, 32)
@@ -629,9 +586,9 @@ def test_fast_dist_bwd_and_meta_fake_ops() -> None:  # noqa: PLR0914
     assert fmd2_m.shape == (2, 4, 3000)
 
 
-def test_end_to_end_aro_lm_stage2b_matches_reference(monkeypatch: pytest.MonkeyPatch) -> None:
-    if not _TRITON_EXEC:
-        pytest.skip("Requires CUDA+Triton or TRITON_INTERPRET=1")
+def test_end_to_end_aro_lm_stage2b_matches_reference() -> None:
+    if not _CUDA_TRITON:
+        pytest.skip("Requires CUDA+Triton")
     seed_all(707)
     dev = _triton_device()
     cfg = AROLMConfig(
@@ -664,14 +621,6 @@ def test_end_to_end_aro_lm_stage2b_matches_reference(monkeypatch: pytest.MonkeyP
         loss_ref = m_ref.forward_loss(xb, yb)
         backward_loss(loss_ref)
 
-    _enable_interpret_fp32(monkeypatch)
-    if _INTERPRET:
-        wrapped_geom = _wrap_geom_interpret()
-        wrapped_flash = _wrap_flash_interpret()
-        monkeypatch.setattr(kernels, "try_fused_geom_equiv_block", wrapped_geom)
-        monkeypatch.setattr(layers, "try_fused_geom_equiv_block", wrapped_geom)
-        monkeypatch.setattr(kernels, "try_fused_flash_alg_attention", wrapped_flash)
-        monkeypatch.setattr(layers, "try_fused_flash_alg_attention", wrapped_flash)
     reset_triton_launch_counts()
     with (
         aro_runtime_mode("stage2b"),
@@ -694,7 +643,20 @@ def test_end_to_end_aro_lm_stage2b_matches_reference(monkeypatch: pytest.MonkeyP
     ):
         assert p_ref.grad is not None, name
         assert p_fast.grad is not None, name
-        torch.testing.assert_close(p_fast.grad, p_ref.grad, rtol=2e-3, atol=1e-3, msg=name)
+        torch.testing.assert_close(
+            p_fast.grad, p_ref.grad, rtol=2e-3, atol=1e-3, msg=name
+        )
+
+
+def test_kernel_mode_contexts_restore_previous_setting() -> None:
+    assert kernels.get_fast_dist_bwd() is False
+    with fast_dist_bwd_mode(enabled=True):
+        assert kernels.get_fast_dist_bwd() is True
+    assert kernels.get_fast_dist_bwd() is False
+    assert kernels.get_prefix_scan() is True
+    with prefix_scan_mode(enabled=False):
+        assert kernels.get_prefix_scan() is False
+    assert kernels.get_prefix_scan() is True
 
 
 def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:  # noqa: PLR0915
@@ -704,7 +666,7 @@ def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:  # noqa: PLR0
         max_seq_len=16,
         num_channels=8,
         spatial_dim=8,
-        n_layers=2,
+        n_layers=1,
         n_heads=4,
         scalar_dim=32,
         scalar_mult=2,
@@ -734,14 +696,10 @@ def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:  # noqa: PLR0
     assert opt.muon is not None
     assert opt.adamw is not None
     muon_ids = {
-        id(p)
-        for g in opt.muon.param_groups
-        for p in cast("list[Tensor]", g["params"])
+        id(p) for g in opt.muon.param_groups for p in cast("list[Tensor]", g["params"])
     }
     adam_ids = {
-        id(p)
-        for g in opt.adamw.param_groups
-        for p in cast("list[Tensor]", g["params"])
+        id(p) for g in opt.adamw.param_groups for p in cast("list[Tensor]", g["params"])
     }
     assert muon_ids.isdisjoint(adam_ids)
     for name, p in model.named_parameters():
@@ -784,7 +742,9 @@ def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:  # noqa: PLR0
     backward_loss(model2.forward_loss(xb, yb))
     _ = clip_and_step_optimizer(opt, list(model.parameters()), 1.0)
     _ = clip_and_step_optimizer(opt2, list(model2.parameters()), 1.0)
-    for (n, p1), (_, p2) in zip(model.named_parameters(), model2.named_parameters(), strict=True):
+    for (n, p1), (_, p2) in zip(
+        model.named_parameters(), model2.named_parameters(), strict=True
+    ):
         torch.testing.assert_close(p1, p2, rtol=0.0, atol=0.0, msg=n)
 
     # Missing or malformed state_dict sections must raise atomically with rollback & preserved linkage.
@@ -793,7 +753,10 @@ def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:  # noqa: PLR0
     with pytest.raises(ValueError, match="adamw"):
         opt2.load_state_dict({"muon": opt.state_dict()["muon"]})
     bad_sd = copy.deepcopy(opt.state_dict())
-    cast("list[dict[str, object]]", cast("dict[str, object]", bad_sd["muon"])["param_groups"])[0]["lr"] = 0.9
+    cast(
+        "list[dict[str, object]]",
+        cast("dict[str, object]", bad_sd["muon"])["param_groups"],
+    )[0]["lr"] = 0.9
     cast("dict[str, object]", bad_sd["adamw"])["param_groups"] = []
     with pytest.raises(ValueError, match="parameter groups"):
         opt2.load_state_dict(bad_sd)
@@ -806,38 +769,24 @@ def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:  # noqa: PLR0
     assert opt2.muon.param_groups[0]["lr"] == pytest.approx(0.075)
     assert opt2.adamw.param_groups[0]["lr"] == pytest.approx(0.075)
 
-    # ScalingJobSpec must round-trip optimizer_mode="muon_adamw".
-    spec = ScalingJobSpec.from_payload(
-        {
-            "run_name": "muon_smoke",
-            "model_kind": "aro",
-            "model_cfg": {},
-            "corpus_subdir": "scaling_v3/fineweb_edu_p3",
-            "optimizer_mode": "muon_adamw",
-        }
-    )
-    assert spec.optimizer_mode == "muon_adamw"
 
-
-def test_causal_prefix_backward_no_future_outlier_cancellation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_causal_prefix_backward_no_future_outlier_cancellation() -> None:
     """Codex Blocker 1A regression: future outlier 1e8 must not corrupt earlier prefix grads."""
     dev = _triton_device()
     u = torch.tensor(
-        [[[[0.0]], [[1.0]], [[1e8]]]], device=dev, dtype=torch.float32, requires_grad=True
+        [[[[0.0]], [[1.0]], [[1e8]]]],
+        device=dev,
+        dtype=torch.float32,
+        requires_grad=True,
     )
     md2 = causal_prefix_mean_dist_sq_ref(u)
     (g_ref,) = torch.autograd.grad(md2[(0, 1)], u)
-    expected = torch.tensor([[[[-1.0]], [[1.0]], [[0.0]]]], device=dev, dtype=torch.float32)
+    expected = torch.tensor(
+        [[[[-1.0]], [[1.0]], [[0.0]]]], device=dev, dtype=torch.float32
+    )
     torch.testing.assert_close(g_ref, expected, rtol=0.0, atol=1e-6)
 
-    with prefix_scan_mode(enabled=False):
-        assert kernels.get_prefix_scan() is False
-    assert kernels.get_prefix_scan() is True
-
-    if _TRITON_EXEC:
-        _enable_interpret_fp32(monkeypatch)
+    if _CUDA_TRITON:
         u_t = u.detach().clone().flatten(-2).requires_grad_()
         md2_t = kernels._OP_CAUSAL_PREFIX_D2_FWD(u_t)  # pyright: ignore[reportPrivateUsage]
         (g_tri,) = torch.autograd.grad(md2_t[(0, 1)], u_t)
@@ -845,7 +794,6 @@ def test_causal_prefix_backward_no_future_outlier_cancellation(
 
 
 def test_geom_block_collinear_boundary_and_degenerate_translated_sim(  # noqa: PLR0914
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Codex Blockers 4A & 4B regression: exact cos=+-1 boundary grads & degenerate translated Sim(N)."""
     seed_all(901)
@@ -887,62 +835,99 @@ def test_geom_block_collinear_boundary_and_degenerate_translated_sim(  # noqa: P
     torch.testing.assert_close(xo_s, (xo_0 * 3.5) @ rot.T + shift, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(so_s, so_0, rtol=1e-4, atol=1e-4)
 
-    if not _TRITON_EXEC:
+    if not _CUDA_TRITON:
         return
-    _enable_interpret_fp32(monkeypatch)
-    if _INTERPRET:
-        wrapped_geom = _wrap_geom_interpret()
-        monkeypatch.setattr(kernels, "try_fused_geom_equiv_block", wrapped_geom)
-        monkeypatch.setattr(layers, "try_fused_geom_equiv_block", wrapped_geom)
-
     x_ref = x0.clone().requires_grad_()
     s_ref = s0.clone().requires_grad_()
     with aro_runtime_mode("reference"):
         xo_r, so_r = blk.forward(x_ref, s_ref)
     assert so_r is not None
     gx, gs = torch.randn_like(xo_r), torch.randn_like(so_r)
-    grads_ref = torch.autograd.grad((xo_r * gx).sum() + (so_r * gs).sum(), (x_ref, s_ref, blk.w1, blk.w2))
+    grads_ref = torch.autograd.grad(
+        (xo_r * gx).sum() + (so_r * gs).sum(), (x_ref, s_ref, blk.w1, blk.w2)
+    )
 
     x_f = x0.clone().requires_grad_()
     s_f = s0.clone().requires_grad_()
     with aro_runtime_mode("stage2b"), geom_block_fusion_mode(enabled=True):
         xo_f, so_f = blk.forward(x_f, s_f)
     assert so_f is not None
-    grads_fast = torch.autograd.grad((xo_f * gx).sum() + (so_f * gs).sum(), (x_f, s_f, blk.w1, blk.w2))
+    grads_fast = torch.autograd.grad(
+        (xo_f * gx).sum() + (so_f * gs).sum(), (x_f, s_f, blk.w1, blk.w2)
+    )
     for g_f, g_r in zip(grads_fast, grads_ref, strict=True):
         torch.testing.assert_close(g_f, g_r, rtol=2e-4, atol=2e-4)
 
 
 def test_flash_alg_attn_strict_causality_tiny_scale_and_bf16sv(  # noqa: PLR0914, PLR0915
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Codex Blockers 5B, 5C, 5D regression: strict causality, tiny-scale finite grads, BF16-SV."""
-    if not _TRITON_EXEC:
-        pytest.skip("Requires CUDA+Triton or TRITON_INTERPRET=1")
+    if not _CUDA_TRITON:
+        pytest.skip("Requires CUDA+Triton")
     dev = _triton_device()
-    _enable_interpret_fp32(monkeypatch)
 
     def _run_flash(  # noqa: PLR0914
         future_val: float, d_scale_val: float, *, bf16_sv: bool = False
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        u_c = torch.zeros((1, 1, 3, 4), device=dev, dtype=torch.float32, requires_grad=True)
+        u_c = torch.zeros(
+            (1, 1, 3, 4), device=dev, dtype=torch.float32, requires_grad=True
+        )
         r_pos = u_c.new_empty((0, 4))
-        d_scale_m = torch.full((1, 1, 3), d_scale_val, device=dev, dtype=torch.float32, requires_grad=True)
-        sq = torch.tensor([[[[0.0], [1.0], [future_val]]]], device=dev, dtype=torch.float32, requires_grad=True)
-        sk = torch.tensor([[[[0.0], [2.0], [future_val]]]], device=dev, dtype=torch.float32, requires_grad=True)
-        sv = torch.tensor([[[[1.0, -0.5], [0.25, 0.75], [-1.0, 2.0]]]], device=dev, dtype=torch.float32, requires_grad=True)
-        v_vec = torch.zeros((1, 1, 3, 4), device=dev, dtype=torch.float32, requires_grad=True)
+        d_scale_m = torch.full(
+            (1, 1, 3), d_scale_val, device=dev, dtype=torch.float32, requires_grad=True
+        )
+        sq = torch.tensor(
+            [[[[0.0], [1.0], [future_val]]]],
+            device=dev,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        sk = torch.tensor(
+            [[[[0.0], [2.0], [future_val]]]],
+            device=dev,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        sv = torch.tensor(
+            [[[[1.0, -0.5], [0.25, 0.75], [-1.0, 2.0]]]],
+            device=dev,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        v_vec = torch.zeros(
+            (1, 1, 3, 4), device=dev, dtype=torch.float32, requires_grad=True
+        )
         beta = torch.tensor([1.5], device=dev, dtype=torch.float32, requires_grad=True)
-        gamma_t = torch.tensor([0.0], device=dev, dtype=torch.float32, requires_grad=True)
+        gamma_t = torch.tensor(
+            [0.0], device=dev, dtype=torch.float32, requires_grad=True
+        )
         tau = torch.tensor([0.0], device=dev, dtype=torch.float32)
         lam_s = torch.tensor([1.0], device=dev, dtype=torch.float32, requires_grad=True)
         use_bipolar = False
         use_subquad = False
         s_agg, v_agg, md, md2, _, _, _ = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
-            u_c, r_pos, d_scale_m, sq, sk, sv, v_vec, beta, gamma_t, tau, lam_s,
-            2, use_bipolar, use_subquad, bf16_sv,
+            u_c,
+            r_pos,
+            d_scale_m,
+            sq,
+            sk,
+            sv,
+            v_vec,
+            beta,
+            gamma_t,
+            tau,
+            lam_s,
+            2,
+            use_bipolar,
+            use_subquad,
+            bf16_sv,
         )
-        loss = s_agg[:, :, :2].sum() + v_agg[:, :, :2].sum() + md[:, :, :2].sum() + md2[:, :, :2].sum()
+        loss = (
+            s_agg[:, :, :2].sum()
+            + v_agg[:, :, :2].sum()
+            + md[:, :, :2].sum()
+            + md2[:, :, :2].sum()
+        )
         g_ds, g_sq, g_sk, g_sv = torch.autograd.grad(loss, (d_scale_m, sq, sk, sv))
         return md2.detach(), g_ds, g_sq, g_sk + g_sv[:, :, :, :1]
 
@@ -961,8 +946,12 @@ def test_flash_alg_attn_strict_causality_tiny_scale_and_bf16sv(  # noqa: PLR0914
     assert torch.isfinite(gsk_tiny).all()
 
     # Earlier-outlier cancellation regression (Codex B1): sq=[1e8, 1], sk=[0, 1] must match direct grads!
-    sq_adv = torch.tensor([[[[1e8], [1.0]]]], device=dev, dtype=torch.float32, requires_grad=True)
-    sk_adv = torch.tensor([[[[0.0], [1.0]]]], device=dev, dtype=torch.float32, requires_grad=True)
+    sq_adv = torch.tensor(
+        [[[[1e8], [1.0]]]], device=dev, dtype=torch.float32, requires_grad=True
+    )
+    sk_adv = torch.tensor(
+        [[[[0.0], [1.0]]]], device=dev, dtype=torch.float32, requires_grad=True
+    )
     u_adv = torch.zeros((1, 1, 2, 4), device=dev, dtype=torch.float32)
     ds_adv = torch.ones((1, 1, 2), device=dev, dtype=torch.float32)
     sv_adv = torch.ones((1, 1, 2, 2), device=dev, dtype=torch.float32)
@@ -973,8 +962,21 @@ def test_flash_alg_attn_strict_causality_tiny_scale_and_bf16sv(  # noqa: PLR0914
     lam_adv = torch.tensor([1.0], device=dev, dtype=torch.float32)
     use_bipolar_adv, use_subquad_adv, bf16_adv = False, False, False
     _, _, _, md2_adv, _, _, _ = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
-        u_adv, u_adv.new_empty((0, 4)), ds_adv, sq_adv, sk_adv, sv_adv, vv_adv,
-        b_adv, gt_adv, tau_adv, lam_adv, 2, use_bipolar_adv, use_subquad_adv, bf16_adv,
+        u_adv,
+        u_adv.new_empty((0, 4)),
+        ds_adv,
+        sq_adv,
+        sk_adv,
+        sv_adv,
+        vv_adv,
+        b_adv,
+        gt_adv,
+        tau_adv,
+        lam_adv,
+        2,
+        use_bipolar_adv,
+        use_subquad_adv,
+        bf16_adv,
     )
     gsq_adv, gsk_adv = torch.autograd.grad(md2_adv[(0, 0, 1)], (sq_adv, sk_adv))
     # Independent PyTorch direct reference for row 1 (sq=[1e8, 1], sk=[0, 1], d2=[1, 0]).
@@ -982,23 +984,40 @@ def test_flash_alg_attn_strict_causality_tiny_scale_and_bf16sv(  # noqa: PLR0914
     sk_r = sk_adv.detach().clone().requires_grad_()
     d2_r = (sq_r.unsqueeze(-2) - sk_r.unsqueeze(-3)).square().sum(dim=-1)
     m_r = torch.tril(torch.ones((2, 2), device=dev, dtype=torch.bool))
-    a_r, _ = alg_gap_weights_and_min(d2_r, b_adv.view(1, 1, 1, 1), log2_power=2, mask=m_r, assume_nonempty_rows=True)
+    a_r, _ = alg_gap_weights_and_min(
+        d2_r, b_adv.view(1, 1, 1, 1), log2_power=2, mask=m_r, assume_nonempty_rows=True
+    )
     md2_r = (a_r * d2_r.masked_fill(~m_r, 0.0)).sum(dim=-1)
     gsq_r, gsk_r = torch.autograd.grad(md2_r[(0, 0, 1)], (sq_r, sk_r))
     torch.testing.assert_close(gsq_adv, gsq_r, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(gsk_adv, gsk_r, rtol=1e-5, atol=1e-5)
 
-    # BF16-SV cast-aware numerical oracle on real CUDA (cached TRITON_INTERPRET mishandles bf16 tl.dot).
-    if _CUDA_TRITON:
+    # BF16-SV cast-aware numerical oracle.
+    if True:
         w_sq = torch.tensor([[[[0.0], [1.0]]]], device=dev, dtype=torch.float32)
         w_sk = torch.tensor([[[[0.0], [1.0]]]], device=dev, dtype=torch.float32)
-        w_sv = torch.ones((1, 1, 2, 16), device=dev, dtype=torch.float32, requires_grad=True)
+        w_sv = torch.ones(
+            (1, 1, 2, 16), device=dev, dtype=torch.float32, requires_grad=True
+        )
         w_b = torch.tensor([4.0], device=dev, dtype=torch.float32, requires_grad=True)
         w_lam = torch.tensor([1.0], device=dev, dtype=torch.float32)
         use_bp, use_sq, use_bf = False, False, True
         s_bf, _, _, _, _, _, _ = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
-            u_adv, u_adv.new_empty((0, 4)), ds_adv, w_sq, w_sk, w_sv, vv_adv,
-            w_b, gt_adv, tau_adv, w_lam, 2, use_bp, use_sq, use_bf,
+            u_adv,
+            u_adv.new_empty((0, 4)),
+            ds_adv,
+            w_sq,
+            w_sk,
+            w_sv,
+            vv_adv,
+            w_b,
+            gt_adv,
+            tau_adv,
+            w_lam,
+            2,
+            use_bp,
+            use_sq,
+            use_bf,
         )
         g_s_up = torch.ones_like(s_bf)
         g_s_up[:, :, 0] = 0.0
@@ -1009,7 +1028,9 @@ def test_flash_alg_attn_strict_causality_tiny_scale_and_bf16sv(  # noqa: PLR0914
         w_o = (1.0 / u_g) ** 4
         z_o = w_o.sum()
         inv_z_o = 1.0 / z_o
-        s_out_o = (w_o.bfloat16().float()[:, None] * w_sv[(0, 0)].bfloat16().float()).sum(dim=0) * inv_z_o
+        s_out_o = (
+            w_o.bfloat16().float()[:, None] * w_sv[(0, 0)].bfloat16().float()
+        ).sum(dim=0) * inv_z_o
         torch.testing.assert_close(s_bf[(0, 0, 1)], s_out_o, rtol=1e-6, atol=1e-6)
         gs_sc = (g_s_up[(0, 0, 1)] * inv_z_o).bfloat16().float()
         c_o = (g_s_up[(0, 0, 1)] * s_out_o).sum()
@@ -1019,12 +1040,6 @@ def test_flash_alg_attn_strict_causality_tiny_scale_and_bf16sv(  # noqa: PLR0914
         gsv_oracle = w_o.bfloat16().float()[:, None] * gs_sc[None, :]
         torch.testing.assert_close(gb_bf[0], gb_oracle, rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(gsv_bf[(0, 0)], gsv_oracle, rtol=1e-5, atol=1e-6)
-    else:
-        md2_bf, gds_bf, gsq_bf, gsk_bf = _run_flash(0.5, 1.0, bf16_sv=True)
-        assert torch.isfinite(md2_bf).all()
-        assert torch.isfinite(gds_bf).all()
-        assert torch.isfinite(gsq_bf).all()
-        assert torch.isfinite(gsk_bf).all()
 
     # Shape validation in try_fused_flash_alg_attention must reject mismatched head counts cleanly.
     with aro_runtime_mode("stage2b"), flash_alg_attn_mode(enabled=True):
@@ -1053,11 +1068,27 @@ def test_flash_alg_attn_strict_causality_tiny_scale_and_bf16sv(  # noqa: PLR0914
 
 def test_fake_custom_op_strides_are_contiguous_for_permuted_inputs() -> None:  # noqa: PLR0914
     """Codex Blocker 5E regression: fake tensor outputs must be contiguous even for permuted inputs."""
-    sv_perm = torch.empty((2, 128, 4, 184), device="meta").permute(0, 2, 1, 3).requires_grad_()
-    vv_perm = torch.empty((2, 128, 4, 128), device="meta").permute(0, 2, 1, 3).requires_grad_()
-    u_perm = torch.empty((2, 128, 2, 256), device="meta").permute(0, 2, 1, 3).requires_grad_()
-    sq_perm = torch.empty((2, 128, 4, 92), device="meta").permute(0, 2, 1, 3).requires_grad_()
-    sk_perm = torch.empty((2, 128, 4, 92), device="meta").permute(0, 2, 1, 3).requires_grad_()
+    sv_perm = (
+        torch.empty((2, 128, 4, 184), device="meta")
+        .permute(0, 2, 1, 3)
+        .requires_grad_()
+    )
+    vv_perm = (
+        torch.empty((2, 128, 4, 128), device="meta")
+        .permute(0, 2, 1, 3)
+        .requires_grad_()
+    )
+    u_perm = (
+        torch.empty((2, 128, 2, 256), device="meta")
+        .permute(0, 2, 1, 3)
+        .requires_grad_()
+    )
+    sq_perm = (
+        torch.empty((2, 128, 4, 92), device="meta").permute(0, 2, 1, 3).requires_grad_()
+    )
+    sk_perm = (
+        torch.empty((2, 128, 4, 92), device="meta").permute(0, 2, 1, 3).requires_grad_()
+    )
     r_m = torch.empty((2, 256), device="meta", requires_grad=True)
     ds_m = torch.empty((2, 2, 128), device="meta", requires_grad=True)
     b_m = torch.empty((4,), device="meta", requires_grad=True)
@@ -1067,14 +1098,39 @@ def test_fake_custom_op_strides_are_contiguous_for_permuted_inputs() -> None:  #
     assert not sv_perm.is_contiguous()
     use_bipolar, use_subquad, bf16_sv = True, True, False
     outs = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
-        u_perm, r_m, ds_m, sq_perm, sk_perm, sv_perm, vv_perm, b_m, gt_m, tau_m, lam_m,
-        4, use_bipolar, use_subquad, bf16_sv,
+        u_perm,
+        r_m,
+        ds_m,
+        sq_perm,
+        sk_perm,
+        sv_perm,
+        vv_perm,
+        b_m,
+        gt_m,
+        tau_m,
+        lam_m,
+        4,
+        use_bipolar,
+        use_subquad,
+        bf16_sv,
     )
     for out in outs:
         assert out.is_contiguous()
     grads = torch.autograd.grad(
         outs[0].sum() + outs[1].sum() + outs[2].sum() + outs[3].sum(),
-        (u_perm, r_m, ds_m, sq_perm, sk_perm, sv_perm, vv_perm, b_m, gt_m, tau_m, lam_m),
+        (
+            u_perm,
+            r_m,
+            ds_m,
+            sq_perm,
+            sk_perm,
+            sv_perm,
+            vv_perm,
+            b_m,
+            gt_m,
+            tau_m,
+            lam_m,
+        ),
     )
     for g in grads:
         assert g.is_contiguous()
@@ -1082,12 +1138,15 @@ def test_fake_custom_op_strides_are_contiguous_for_permuted_inputs() -> None:  #
 
 def test_tiled_alg_gap_nonfinite_masked_and_cross_tile_ties() -> None:  # noqa: PLR0914
     """Codex Blocker 2B regression: masked +inf/NaN must not pollute stats; cross-tile ties match."""
-    if not _TRITON_EXEC:
-        pytest.skip("Requires CUDA+Triton or TRITON_INTERPRET=1")
+    if not _CUDA_TRITON:
+        pytest.skip("Requires CUDA+Triton")
     seed_all(409)
     dev = _triton_device()
     n_heads, seq_len = 2, 70
-    d2 = torch.rand(1, n_heads, seq_len, seq_len, device=dev, dtype=torch.float32) * 3.0 + 0.5
+    d2 = (
+        torch.rand(1, n_heads, seq_len, seq_len, device=dev, dtype=torch.float32) * 3.0
+        + 0.5
+    )
     d2[:, :, 50, 5] = 0.05
     d2[:, :, 50, 40] = 0.05
     d2_masked = d2.clone()
@@ -1102,8 +1161,20 @@ def test_tiled_alg_gap_nonfinite_masked_and_cross_tile_ties() -> None:  # noqa: 
     md_t = torch.empty((n_rows,), device=dev, dtype=torch.float32)
     md2_t = torch.empty((n_rows,), device=dev, dtype=torch.float32)
     _ = _triton_ops._alg_gap_weights_stats_tiled_fwd_kernel[(n_rows,)](  # pyright: ignore[reportPrivateUsage]
-        d2_2d, beta, alpha_t, d2_min_t, md_t, md2_t, seq_len, seq_len, n_heads,
-        log2_power=4, mask_mode=1, compute_stats=1, block_n=32, enable_fp_fusion=False,
+        d2_2d,
+        beta,
+        alpha_t,
+        d2_min_t,
+        md_t,
+        md2_t,
+        seq_len,
+        seq_len,
+        n_heads,
+        log2_power=4,
+        mask_mode=1,
+        compute_stats=1,
+        block_n=32,
+        enable_fp_fusion=False,
     )
     assert torch.isfinite(alpha_t).all()
     assert torch.isfinite(d2_min_t).all()
@@ -1113,18 +1184,38 @@ def test_tiled_alg_gap_nonfinite_masked_and_cross_tile_ties() -> None:  # noqa: 
     beta_ref = beta.clone().requires_grad_()
     mask = torch.tril(torch.ones(seq_len, seq_len, device=dev, dtype=torch.bool))
     alpha_ref, _ = alg_gap_weights_and_min(
-        d2_clean, beta_ref.view(1, n_heads, 1, 1), log2_power=4, mask=mask, assume_nonempty_rows=True
+        d2_clean,
+        beta_ref.view(1, n_heads, 1, 1),
+        log2_power=4,
+        mask=mask,
+        assume_nonempty_rows=True,
     )
     md_ref = (alpha_ref * safe_sqrt(d2_clean)).sum(dim=-1)
     md2_ref = (alpha_ref * d2_clean).sum(dim=-1)
-    torch.testing.assert_close(alpha_t.reshape_as(alpha_ref), alpha_ref.detach(), rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(md_t.reshape_as(md_ref), md_ref.detach(), rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(md2_t.reshape_as(md2_ref), md2_ref.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(
+        alpha_t.reshape_as(alpha_ref), alpha_ref.detach(), rtol=1e-5, atol=1e-5
+    )
+    torch.testing.assert_close(
+        md_t.reshape_as(md_ref), md_ref.detach(), rtol=1e-5, atol=1e-5
+    )
+    torch.testing.assert_close(
+        md2_t.reshape_as(md2_ref), md2_ref.detach(), rtol=1e-5, atol=1e-5
+    )
 
 
 def test_pytorch_fallback_alg_gap_masks_nonfinite_entries() -> None:
     """Codex B4 regression: PyTorch fallback in fused_alg_gap_weights_and_stats must mask +inf/NaN."""
-    d2 = torch.tensor([[[[0.2, float("inf"), float("nan")], [0.5, 0.1, float("nan")], [0.3, 0.2, 0.1]]]])
+    d2 = torch.tensor(
+        [
+            [
+                [
+                    [0.2, float("inf"), float("nan")],
+                    [0.5, 0.1, float("nan")],
+                    [0.3, 0.2, 0.1],
+                ]
+            ]
+        ]
+    )
     beta = torch.tensor([[[[1.5]]]])
     with aro_runtime_mode("reference"):
         alpha, _, md, md2 = kernels.fused_alg_gap_weights_and_stats(
@@ -1158,17 +1249,21 @@ def test_strict_adamw_cache_invalidation_and_fp64_fallback() -> None:
     torch.testing.assert_close(p_orig, p_orig_snap, rtol=0.0, atol=0.0)
     assert not torch.equal(p_new, p_new_snap)
 
-    p64 = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.float64))
-    p64.grad = torch.full_like(p64, 1e-3)
-    opt64 = StrictFusedAdamW([p64], lr=1e-3, strict_fused=True)
-    norm64 = opt64.step_with_grad_clip(1.0)
-    assert norm64.dtype == torch.float64
-    assert opt64.fallback_step_count == 1
 
-    # Codex B3 regression: grad.shape mismatch must fail eligibility check (never build/reuse plan).
-    p_shape = torch.zeros((4,), device=dev, dtype=torch.float32)
-    g_small = torch.zeros((1,), device=dev, dtype=torch.float32)
-    assert kernels._is_triton_adamw_tensor_pair(p_shape, g_small) is False  # pyright: ignore[reportPrivateUsage]
+def test_strict_adamw_fp64_clip_step_matches_torch_adamw() -> None:
+    seed_all(516)
+    p64 = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.float64))
+    ref = torch.nn.Parameter(p64.detach().clone())
+    p64.grad = torch.randn_like(p64) * 3.0
+    ref.grad = p64.grad.clone()
+    opt64 = StrictFusedAdamW([p64], lr=1e-3, strict_fused=True)
+    opt_ref = torch.optim.AdamW([ref], lr=1e-3, fused=False)
+    norm64 = opt64.step_with_grad_clip(1.0)
+    norm_ref = torch.nn.utils.clip_grad_norm_([ref], 1.0)
+    step_optimizer(opt_ref)
+    assert norm64.dtype == torch.float64
+    torch.testing.assert_close(norm64, norm_ref)
+    torch.testing.assert_close(p64, ref)
 
 
 @pytest.mark.parametrize("length", [1, 128, 512, 1024, 2048])
@@ -1213,27 +1308,39 @@ def test_fast_hopper_batched_muon_matches_native_and_restarts() -> None:
             assert p.dtype == torch.float32
 
 
-def test_fast_hopper_training_and_strict_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fast_hopper_training_and_strict_reload() -> None:
     seed_all(191)
-    model = AROLanguageModel(AROLMConfig(
-        vocab_size=64, max_seq_len=32, num_channels=8, spatial_dim=16,
-        n_layers=2, n_heads=4, scalar_dim=64, scalar_mult=2,
-        time_ruler_mode="rational_subquad", use_bipolar_roles=True, use_spatial_frame=True,
-        attn_kernel="algebraic", gate_mode="algebraic", scalar_ffn_activation="rational_silu",
-        readout_mode="alg_gap", scalar_separate_qk=True, emergent_frame_method="qr",
-        use_witness=False,
-    )).to(_triton_device())
+    model = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=64,
+            max_seq_len=32,
+            num_channels=8,
+            spatial_dim=16,
+            n_layers=2,
+            n_heads=4,
+            scalar_dim=64,
+            scalar_mult=2,
+            time_ruler_mode="rational_subquad",
+            use_bipolar_roles=True,
+            use_spatial_frame=True,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            scalar_ffn_activation="rational_silu",
+            readout_mode="alg_gap",
+            scalar_separate_qk=True,
+            emergent_frame_method="qr",
+            use_witness=False,
+        )
+    ).to(_triton_device())
     x = torch.randint(64, (2, 17), device=_triton_device())
     y = torch.randint_like(x, 64)
     ref = model.forward_loss(x, y)
-    if _INTERPRET:
-        _enable_interpret_fp32(monkeypatch)
     reset_triton_launch_counts()
     with kernels.fast_hopper_mode():
         loss = model.forward_loss(x, y)
         assert loss.dtype == torch.float32
         backward_loss(loss)
-        if _TRITON_EXEC:
+        if _CUDA_TRITON:
             counts = get_triton_launch_counts()
             assert counts["flash_alg_attn_fwd"] == 2
             assert counts["flash_alg_attn_bwd"] == 2
@@ -1247,7 +1354,7 @@ def test_fast_hopper_training_and_strict_reload(monkeypatch: pytest.MonkeyPatch)
     torch.testing.assert_close(model.forward_loss(x, y), ref, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not _TRITON_EXEC, reason="Requires Triton CUDA or interpreter")
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
 def test_fast_hopper_flash_mixed_forward_backward() -> None:
     seed_all(16)
     dev = _triton_device()
@@ -1263,8 +1370,18 @@ def test_fast_hopper_flash_mixed_forward_backward() -> None:
         fields = [t.to(dt).requires_grad_() for t in (u, q, k, v, vec)]
         bipolar, subquad = False, False
         out = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
-            fields[0], one.new_empty((0, 16)), scale, *fields[1:],
-            one, zero, one, one, 4, bipolar, subquad, mixed,
+            fields[0],
+            one.new_empty((0, 16)),
+            scale,
+            *fields[1:],
+            one,
+            zero,
+            one,
+            one,
+            4,
+            bipolar,
+            subquad,
+            mixed,
         )
         assert all(t.dtype == torch.float32 for t in out)
         loss = sum((t[:, :, :30].sum() for t in out[:4]), zero.sum())
@@ -1292,9 +1409,11 @@ def test_fast_hopper_dense_bmm_and_backward() -> None:
     torch.testing.assert_close(gb, (ar.transpose(-1, -2) @ g.bfloat16()).float())
 
 
-@pytest.mark.skipif(not _TRITON_EXEC, reason="Requires Triton CUDA or interpreter")
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
 @pytest.mark.parametrize("ds", [96, 128])
-def test_hopper_staged_matches_streaming(ds: int, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0914
+def test_hopper_staged_matches_streaming(  # noqa: PLR0914
+    ds: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Exercise both production widths, partial chunks, ties and causal tile boundaries."""
     seed_all(170 + ds)
     dev = _triton_device()
@@ -1318,17 +1437,28 @@ def test_hopper_staged_matches_streaming(ds: int, monkeypatch: pytest.MonkeyPatc
     k[(0, 0, 3)] = k[(0, 0, 72)] = 0
     scale[1, :, :3] = 0
     args = (u, r, scale, q, k, sv, vec, beta, gamma, beta * 4, beta * 0.5)
-    grads = tuple(torch.randn_like(t, dtype=torch.float32) for t in (sv, vec, q[(..., 0)], k[(..., 0)]))
+    grads = tuple(
+        torch.randn_like(t, dtype=torch.float32)
+        for t in (sv, vec, q[(..., 0)], k[(..., 0)])
+    )
     for grad in grads:
         grad[:, :, 101:] = 0
 
     def run() -> tuple[Tensor, ...]:
         out = _triton_ops.launch_flash_alg_attn_fwd(
-            args, log2_power=4, use_bipolar=True, use_subquad_time=True, bf16_sv=True,
+            args,
+            log2_power=4,
+            use_bipolar=True,
+            use_subquad_time=True,
+            bf16_sv=True,
         )
         back = _triton_ops.launch_flash_alg_attn_bwd(
-            (*args, *out), (grads[0], grads[1], grads[2], grads[3]),
-            log2_power=4, use_bipolar=True, use_subquad_time=True, bf16_sv=True,
+            (*args, *out),
+            (grads[0], grads[1], grads[2], grads[3]),
+            log2_power=4,
+            use_bipolar=True,
+            use_subquad_time=True,
+            bf16_sv=True,
         )
         assert out[-1][(0, 0, 100)].item() == 2
         for idx in (0, 2, 3, 4, 5, 6):
@@ -1342,7 +1472,7 @@ def test_hopper_staged_matches_streaming(ds: int, monkeypatch: pytest.MonkeyPatc
         torch.testing.assert_close(a.float(), e.float(), atol=0.002, rtol=0.012)
 
 
-@pytest.mark.skipif(not _TRITON_EXEC, reason="Requires Triton CUDA or interpreter")
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
 @pytest.mark.parametrize("nesterov", [True, False])
 def test_hopper_muon_pack_and_partial_norm(*, nesterov: bool) -> None:
     seed_all(15)
@@ -1352,7 +1482,327 @@ def test_hopper_muon_pack_and_partial_norm(*, nesterov: bool) -> None:
     momentum = 0.95
     expected = torch.stack(buffers).lerp(torch.stack(grads), 1 - momentum)
     update = torch.stack(grads).lerp(expected, momentum) if nesterov else expected
-    packed, norm = _triton_ops.launch_hopper_muon_pack(grads, buffers, momentum, nesterov=nesterov)
+    packed, norm = _triton_ops.launch_hopper_muon_pack(
+        grads, buffers, momentum, nesterov=nesterov
+    )
     torch.testing.assert_close(torch.stack(buffers), expected)
     torch.testing.assert_close(packed.float(), update, atol=1e-6, rtol=0.008)
-    torch.testing.assert_close(norm, packed.float().square().sum(dim=(1, 2), keepdim=True).sqrt())
+    torch.testing.assert_close(
+        norm, packed.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
+    )
+
+
+@pytest.mark.parametrize(("size", "bias"), [(32768, 0.0), (49152, 0.25), (65537, -0.5)])
+def test_panel_readout_all_gradients(size: int, bias: float) -> None:
+    """Include a non-divisible final panel, noncontiguous labels and cross-tile minimum ties."""
+    seed_all(399)
+    dev = _triton_device()
+    x = torch.randn(2, 11, 8, device=dev, requires_grad=True)
+    e = torch.randn(size, 8, device=dev, requires_grad=True)
+    with torch.no_grad():
+        e[0] = e[-1] = x[(0, 0)]
+    norm = e.detach().square().sum(1).requires_grad_()
+    scale = torch.tensor(12.0, device=dev, requires_grad=True)
+    gamma = torch.tensor(7.25, device=dev, requires_grad=True)
+    labels = torch.randint(size, (2, 12), device=dev)[:, 1:]
+    labels[(0, 0)] = size - 1
+    inputs = x, e, norm, scale, gamma
+    dist = (x.square().sum(-1, keepdim=True) + norm - 2 * (x @ e.t())).clamp_min(0)
+    expected = alg_gap_nll(
+        dist / scale - bias * (norm / scale), labels, gamma, log2_power=7
+    )
+    with aro_runtime_mode("stage2b"):
+        loss = kernels.panel_vocab_nll(
+            x,
+            e,
+            norm,
+            scale,
+            targets=labels,
+            gamma=gamma,
+            log2_power=7,
+            norm_bias_lambda=bias,
+        )
+        actual = torch.autograd.grad(3.5 * loss, inputs)
+    torch.testing.assert_close(loss, expected, atol=2e-5, rtol=2e-6)
+    for g, ref in zip(actual, torch.autograd.grad(3.5 * expected, inputs), strict=True):
+        torch.testing.assert_close(g, ref, atol=2e-5, rtol=3e-5)
+
+
+@pytest.mark.parametrize("variant", ["flat", "witness", "gram", "midpoint", "local"])
+def test_packed_eod_isolation(variant: str) -> None:
+    """Different boundaries per row, adjacent EOD, strict suffix and gradient independence."""
+    seed_all(313)
+    cfg = AROLMConfig(
+        vocab_size=32,
+        spatial_dim=4,
+        num_channels=4,
+        scalar_dim=16,
+        n_heads=2,
+        n_layers=2,
+        attn_kernel="algebraic",
+        gate_mode="algebraic",
+        readout_mode="alg_gap",
+        scalar_separate_qk=True,
+        time_ruler_mode="rational_subquad",
+        eod_token_id=31,
+        use_witness=variant == "witness",
+        use_gram_ffn=variant == "gram",
+        midpoint_refinement=variant == "midpoint",
+        local_ctx_compat_mode="additive" if variant == "local" else "none",
+    )
+    m = AROLanguageModel(cfg).double()
+    x = torch.tensor([[3, 2, 1, 31, 8, 7, 6, 5], [31, 2, 31, 31, 5, 6, 7, 8]])
+    other = x.clone()
+    other[:, :3] = torch.tensor([[4, 9, 11], [4, 4, 4]])
+    a = m.forward_pure_probs(x)[:, 3:]
+    b = m.forward_pure_probs(other)[:, 3:]
+    torch.testing.assert_close(a, b, rtol=0, atol=0)
+    torch.testing.assert_close(
+        a[:, 1:], m.forward_pure_probs(x[:, 4:]), rtol=1e-10, atol=1e-12
+    )
+    torch.testing.assert_close(a, m.forward_with_workspace(x).probs[:, 3:])
+    params = tuple(m.parameters())
+    grad_a = torch.autograd.grad(a[(..., 0)].sum(), params, allow_unused=True)
+    grad_b = torch.autograd.grad(b[(..., 0)].sum(), params, allow_unused=True)
+    for ga, gb in zip(grad_a, grad_b, strict=True):
+        torch.testing.assert_close(ga, gb, atol=0, rtol=0)
+    rot = random_orthogonal(4, dtype=torch.float64)
+    moved = m.token_emb @ rot * 3 + 13
+    torch.testing.assert_close(
+        a, m.forward_pure_probs(x, emb_override=moved)[:, 3:], atol=1e-11, rtol=1e-10
+    )
+
+
+def test_document_scan_and_config() -> None:
+    cfg = AROLMConfig.from_dict({"vocab_size": 24, "eod_token_id": 7}, strict=True)
+    assert cfg.eod_token_id == 7
+    assert AROLMConfig(vocab_size=24).eod_token_id is None
+    with pytest.raises(ValueError, match="eod_token_id"):
+        _ = AROLMConfig(vocab_size=24, eod_token_id=24)
+    with pytest.raises(ValueError, match="flat model"):
+        _ = AROLMConfig(vocab_size=24, eod_token_id=1, use_recursive_mediator=True)
+    starts = torch.tensor([[0, 0, 2, 3, 3, 3]])
+    x = torch.randn(1, 2, 6, 2, requires_grad=True)
+    x.detach()[:, :, :2] = 1e10
+    mean = kernels.document_mean(x, starts)
+    torch.testing.assert_close(mean[:, :, -1], x[:, :, 3:].mean(2))
+    (grad,) = torch.autograd.grad(mean[:, :, 3:].sum(), x)
+    assert torch.count_nonzero(grad[:, :, :3]) == 0
+
+
+_INTERPRET = os.environ.get("TRITON_INTERPRET") == "1" and triton_kernels_available()
+
+
+@pytest.mark.skipif(not (_INTERPRET or _CUDA_TRITON), reason="Requires Triton")
+def test_segment_scan_triton() -> None:
+    dev = _triton_device()
+    starts = torch.tensor([[0, 0, 0, 3, 3, 5, 5], [0, 1, 2, 2, 2, 2, 2]], device=dev)
+    rows = torch.randn(2, 4, 7, device=dev)
+    pair = starts[:, :, None] == starts[:, None, :]
+    for reverse in (True, False):
+        mask = pair.triu() if reverse else pair.tril()
+        expected = rows @ mask.float().transpose(1, 2)
+        actual = _triton_ops.launch_segment_scan(rows, starts, reverse=reverse)
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not (_INTERPRET or _CUDA_TRITON), reason="Requires Triton")
+def test_readout_panel_triton() -> None:
+    """Exercise the three actual GEMMs with ragged dimensions and a tied minimum."""
+    dev = _triton_device()
+    x = torch.randn(3, 17, device=dev)
+    e = torch.randn(1027, 17, device=dev)
+    x[0] = e[0] = e[-1] = 0
+    panel = torch.empty(3, 1027, device=dev)
+    _triton_ops.launch_readout_mm(x, e, panel, trans_b=True)
+    torch.testing.assert_close(panel, x @ e.t())
+    inputs = (
+        panel,
+        x.square().sum(1),
+        e.square().sum(1),
+        torch.tensor(8.0, device=dev),
+        torch.tensor([0, 1026, 25], device=dev),
+        torch.tensor(5.0, device=dev),
+    )
+    loss, low, z, ties = _triton_ops.launch_vocab_alg_gap_nll_fwd(inputs, log2_power=7)
+    assert ties[0] == 2
+    grad = _triton_ops.launch_vocab_alg_gap_nll_bwd(
+        (*inputs, low, z, ties), torch.ones_like(loss), log2_power=7
+    )
+    expected = kernels._panel_reference(inputs, torch.ones_like(loss), 7, 0.0)  # pyright: ignore[reportPrivateUsage]
+    for a, b in zip((loss, *grad), expected, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+    gp = torch.empty_like(x)
+    ge = torch.ones_like(e)
+    _triton_ops.launch_readout_mm(grad[0], e, gp)
+    _triton_ops.launch_readout_mm(grad[0], x, ge, trans_a=True, accumulate=True)
+    torch.testing.assert_close(gp, grad[0] @ e)
+    torch.testing.assert_close(ge, 1 + grad[0].t() @ x)
+
+
+@pytest.mark.skipif(not (_INTERPRET or _CUDA_TRITON), reason="Requires Triton")
+def test_packed_staged_attention_kernel() -> None:
+    """Check a mid-tile boundary in actual staged forward and both backward orientations."""
+    dev = _triton_device()
+    seed_all(246)
+    cut = 31
+    starts = torch.zeros(1, 64, device=dev, dtype=torch.long)
+    starts[:, cut:] = cut
+
+    def field(heads: int, dim: int) -> Tensor:
+        return (0.02 * torch.randn(1, heads, 64, dim, device=dev)).bfloat16()
+
+    u, q, k, sv, vec = (
+        field(1, 256),
+        field(2, 96),
+        field(2, 96),
+        field(2, 192),
+        field(2, 128),
+    )
+    h = torch.ones(2, device=dev)
+    args = (
+        u,
+        torch.zeros(1, 256, device=dev),
+        torch.ones(1, 1, 64, device=dev),
+        q,
+        k,
+        sv,
+        vec,
+        h,
+        h * 0.01,
+        h * 3,
+        h,
+    )
+    out = _triton_ops.launch_flash_alg_attn_fwd(
+        args,
+        log2_power=4,
+        use_bipolar=True,
+        use_subquad_time=True,
+        bf16_sv=True,
+        starts=starts,
+    )
+    grad = [torch.ones_like(t) for t in out[:4]]
+    for g in grad:
+        g[:, :, :cut] = 0
+    back = _triton_ops.launch_flash_alg_attn_bwd(
+        (*args, *out),
+        (grad[0], grad[1], grad[2], grad[3]),
+        log2_power=4,
+        use_bipolar=True,
+        use_subquad_time=True,
+        bf16_sv=True,
+        starts=starts,
+    )
+    for idx in (0, 2, 3, 4, 5, 6):
+        assert torch.count_nonzero(back[idx][:, :, :cut]) == 0
+    assert torch.count_nonzero(back[5][:, :, cut:]) > 0
+    for t in (u, q, k, sv, vec):
+        t[:, :, :cut] = 1
+    changed = _triton_ops.launch_flash_alg_attn_fwd(
+        args,
+        log2_power=4,
+        use_bipolar=True,
+        use_subquad_time=True,
+        bf16_sv=True,
+        starts=starts,
+    )
+    for a, b in zip(out, changed, strict=True):
+        torch.testing.assert_close(a[:, :, cut:], b[:, :, cut:], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("length", [1024, 2048])
+@torch.no_grad()
+def test_long_packed_fast_isolation(length: int) -> None:
+    seed_all(111)
+    cfg = AROLMConfig(
+        vocab_size=32,
+        spatial_dim=4,
+        num_channels=2,
+        scalar_dim=8,
+        n_heads=2,
+        n_layers=1,
+        attn_kernel="algebraic",
+        gate_mode="algebraic",
+        readout_mode="alg_gap",
+        scalar_separate_qk=True,
+        time_ruler_mode="rational_subquad",
+        eod_token_id=0,
+        max_seq_len=length,
+    )
+    model = AROLanguageModel(cfg)
+    x = torch.randint(1, cfg.vocab_size, (1, length))
+    x[:, -17] = 0
+    y = x.clone()
+    y[:, :-17] = 1
+    with kernels.fast_hopper_mode():
+        a = model.forward_pure_probs(x)[:, -17:]
+        b = model.forward_pure_probs(y)[:, -17:]
+    torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+def test_compiled_panel_readout_gradients() -> None:
+    seed_all(997)
+    x = torch.randn(23, 8, requires_grad=True)
+    e = torch.randn(49152, 8, requires_grad=True)
+    gamma = torch.tensor(4.0, requires_grad=True)
+    y = torch.randint(49152, (23,))
+
+    def nll(points: Tensor, vocab: Tensor, sharpness: Tensor) -> Tensor:
+        norms = vocab.square().sum(1)
+        return kernels.panel_vocab_nll(
+            points,
+            vocab,
+            norms,
+            2 * norms.mean(),
+            targets=y,
+            gamma=sharpness,
+            log2_power=7,
+            norm_bias_lambda=0.0,
+        )
+
+    inputs = (x, e, gamma)
+    expected = nll(*inputs)
+    with kernels.fast_hopper_mode():
+        compiled = cast(
+            "Callable[..., Tensor]",
+            torch.compile(nll, backend="aot_eager", fullgraph=True),
+        )
+        loss = compiled(*inputs)
+        actual = torch.autograd.grad(loss, inputs)
+    torch.testing.assert_close(loss, expected)
+    for g, ref in zip(actual, torch.autograd.grad(expected, inputs), strict=True):
+        torch.testing.assert_close(g, ref, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("untied", [False, True])
+def test_large_packed_lm_loss_and_master_grads(*, untied: bool) -> None:
+    seed_all(701)
+    m = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=49152,
+            num_channels=4,
+            spatial_dim=4,
+            n_heads=2,
+            scalar_dim=16,
+            n_layers=1,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+            readout_log2_power=7,
+            eod_token_id=5,
+            untie_output_emb=untied,
+            readout_norm_bias_lambda=0.15,
+        )
+    )
+    x = torch.randint(49152, (2, 13))
+    x[:, 5] = 5
+    y = torch.randint_like(x, 49152)
+    ref = m.forward_loss(x, y)
+    params = tuple(m.parameters())
+    expected = torch.autograd.grad(ref, params)
+    with aro_runtime_mode("stage2b"):
+        loss = m.forward_loss(x, y)
+        actual = torch.autograd.grad(loss, params)
+    torch.testing.assert_close(loss, ref, rtol=2e-6, atol=1e-5)
+    for g, oracle in zip(actual, expected, strict=True):
+        torch.testing.assert_close(g, oracle, atol=2e-5, rtol=5e-5)

@@ -22,6 +22,7 @@ from aro.geometry import (
 from aro.layers import AROLayerConfig, MetricGapAttention
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import seed_all
+from aro.qualify import audit_pure_forward_ops
 from aro.train.eval_lm_reasoning import (
     ReasoningEvalConfig,
     evaluate_model_reasoning,
@@ -43,7 +44,11 @@ def test_algebraic_primitives_exact_identities() -> None:
     assert math.isclose(float(alg_sigmoid(torch.tensor(0.0)).item()), 0.5)
 
     for target in (0.1, 0.5, 1.0, 4.0, 16.0):
-        recovered = float(alg_positive(torch.tensor(inv_alg_positive(target), dtype=torch.float64)).item())
+        recovered = float(
+            alg_positive(
+                torch.tensor(inv_alg_positive(target), dtype=torch.float64)
+            ).item()
+        )
         assert abs(recovered - target) < 1e-12
 
     d2 = torch.tensor([[0.4, 1.2, 0.4, 2.7], [3.1, 1.0, 0.5, 2.0]], dtype=torch.float64)
@@ -107,7 +112,12 @@ def test_aro_pure_sim_invariance_and_causality() -> None:
             last_t = ws_trans.layer_diagnostics[-1]
             assert last_b.midpoint_shift is not None
             assert last_t.midpoint_shift is not None
-            assert float((last_b.midpoint_shift - last_t.midpoint_shift).abs().max().item()) < 1e-10
+            assert (
+                float(
+                    (last_b.midpoint_shift - last_t.midpoint_shift).abs().max().item()
+                )
+                < 1e-10
+            )
 
         # 2. Strict sec. 10 causality (modifying future token must leave prefix unchanged)
         ids_mod = ids.clone()
@@ -117,8 +127,10 @@ def test_aro_pure_sim_invariance_and_causality() -> None:
         assert float((out_a[:, :4, :] - out_b[:, :4, :]).abs().max().item()) < 1e-12
 
 
-def test_midpoint_config_validation_and_dropout_branch() -> None:
-    with pytest.raises(ValueError, match="midpoint_refinement requires attn_kernel='algebraic'"):
+def test_midpoint_refinement_requires_algebraic_kernel() -> None:
+    with pytest.raises(
+        ValueError, match="midpoint_refinement requires attn_kernel='algebraic'"
+    ):
         _ = MetricGapAttention(
             AROLayerConfig(
                 num_channels=8,
@@ -128,23 +140,36 @@ def test_midpoint_config_validation_and_dropout_branch() -> None:
             )
         )
 
-    attn = MetricGapAttention(
-        AROLayerConfig(
-            num_channels=8,
-            n_heads=2,
-            attn_kernel="algebraic",
-            dropout=0.1,
-            causal=True,
-            use_time_ruler=True,
-            time_ruler_mode="linear",
-            midpoint_refinement=True,
+
+def test_midpoint_attention_dropout_acts_only_in_training() -> None:
+    def _attn(dropout: float) -> MetricGapAttention:
+        _ = torch.manual_seed(5)  # pyright: ignore[reportUnknownMemberType]
+        return MetricGapAttention(
+            AROLayerConfig(
+                num_channels=8,
+                n_heads=2,
+                attn_kernel="algebraic",
+                dropout=dropout,
+                causal=True,
+                use_time_ruler=True,
+                time_ruler_mode="linear",
+                midpoint_refinement=True,
+            )
         )
-    )
-    _ = attn.train(mode=True)
-    x = torch.randn(2, 6, 8, 4)
-    out, s_out = attn.forward(x)
-    assert out.shape == x.shape
-    assert s_out is None
+
+    with_drop = _attn(0.5)
+    no_drop = _attn(0.0)
+    x = torch.randn(2, 6, 8, 4, generator=torch.Generator().manual_seed(6))
+    with torch.no_grad():
+        _ = with_drop.eval()
+        _ = no_drop.eval()
+        assert torch.equal(with_drop.forward(x)[0], no_drop.forward(x)[0])
+        _ = with_drop.train()
+        _ = no_drop.train()
+        _ = torch.manual_seed(7)  # pyright: ignore[reportUnknownMemberType]
+        out_train, s_out = with_drop.forward(x)
+        assert s_out is None
+        assert not torch.allclose(out_train, no_drop.forward(x)[0])
 
 
 def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> None:
@@ -171,7 +196,9 @@ def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> Non
             max_train_bytes=len(payload),
             max_val_bytes=len(payload),
         ),
-        transport=httpx.MockTransport(lambda _req: httpx.Response(206, content=payload)),
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(206, content=payload)
+        ),
     )
     pure_cfg = AROLMConfig(
         vocab_size=256,
@@ -246,9 +273,7 @@ def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> Non
     assert "midpoint refine:" in obs_txt
 
 
-def test_aro_wf_zero_transcendentals_and_exact_sim_invariance(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_aro_wf_zero_transcendentals_and_exact_sim_invariance() -> None:
     seed_all(31)
     cfg = AROLMConfig(
         vocab_size=32,
@@ -290,17 +315,14 @@ def test_aro_wf_zero_transcendentals_and_exact_sim_invariance(
     ids_mod = ids.clone()
     ids_mod[(0, 4)] = 23
     probs_mod = model.forward_pure_probs(ids_mod)
-    assert float((probs_base[:, :4, :] - probs_mod[:, :4, :]).abs().max().item()) < 1e-12
+    assert (
+        float((probs_base[:, :4, :] - probs_mod[:, :4, :]).abs().max().item()) < 1e-12
+    )
 
-    # 2. Strict zero-transcendental purity trap on forward_pure_probs
-    def _forbid(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("Transcendental op called in pure-geometry ARO-WF forward!")
-
-    monkeypatch.setattr(torch, "exp", _forbid)
-    monkeypatch.setattr(torch, "log", _forbid)
-    monkeypatch.setattr(torch, "sigmoid", _forbid)
-    monkeypatch.setattr(torch, "tanh", _forbid)
-    monkeypatch.setattr(torch.nn.functional, "silu", _forbid)
-    monkeypatch.setattr(torch.nn.functional, "softmax", _forbid)
-    probs_pure = model.forward_pure_probs(ids)
-    assert torch.allclose(probs_pure, probs_base, atol=1e-14)
+    # 2. Zero transcendental ops at the dispatcher level on forward_pure_probs.
+    probs_pure, audit = audit_pure_forward_ops(
+        lambda: model.forward_pure_probs(ids), expected_dtype=torch.float64
+    )
+    assert audit.transcendental_ops == ()
+    assert audit.unexpected_dtypes == ()
+    assert torch.equal(probs_pure, probs_base)

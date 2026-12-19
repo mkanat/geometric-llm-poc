@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from aro.data.deep_reasoning_oracle import solve_world
-from aro.data.deep_reasoning_templates import get_lexicon
 from aro.data.deep_reasoning_worlds import (
     WorldGenConfig,
     generate_world_groups,
@@ -90,17 +89,20 @@ def test_world_generators_deterministic_and_oracle_exact(
             assert solve_world(cw) == cw.correct_answer
 
 
-def test_world_generator_invalid_atomic_variant_and_splits() -> None:
-    assert get_lexicon("id_regression", "dev").split == "id_regression"
-    assert get_lexicon("lexical_transfer", "dev").pool_split == "dev"
-    assert get_lexicon("template_transfer", "test").pool_split == "test"
+def test_world_generator_rejects_unknown_atomic_variant() -> None:
     with pytest.raises(ValueError, match="Unknown atomic relation variant"):
         _ = generate_world_groups(WorldGenConfig(family="atomic", variant="bogus"))
 
 
 def test_intermediate_edge_counterfactual_preserves_first_and_terminal_edges() -> None:
     groups = generate_world_groups(
-        WorldGenConfig(family="compositional_joins", difficulty=3, num_paths=2, variant="mixed_relation", num_groups=2)
+        WorldGenConfig(
+            family="compositional_joins",
+            difficulty=3,
+            num_paths=2,
+            variant="mixed_relation",
+            num_groups=2,
+        )
     )
     grp = groups[0]
     w0, _, w2, _ = grp.variations

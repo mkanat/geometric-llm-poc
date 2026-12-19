@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -22,7 +23,11 @@ def test_paired_doc_bootstrap_and_ratio_summary() -> None:
 
     idx = paired_doc_bootstrap_indices(8, num_resamples=200, seed=42)
     assert idx.shape == (200, 8)
-    assert np.array_equal(idx, paired_doc_bootstrap_indices(8, num_resamples=200, seed=42))
+    assert int(idx.min()) >= 0
+    assert int(idx.max()) < 8
+    assert np.array_equal(
+        idx, paired_doc_bootstrap_indices(8, num_resamples=200, seed=42)
+    )
 
     den = np.array([10.0, 20.0, 30.0, 40.0, 15.0, 25.0, 35.0, 45.0], dtype=np.float64)
     s1 = den * 2.0
@@ -33,8 +38,12 @@ def test_paired_doc_bootstrap_and_ratio_summary() -> None:
     assert math.isclose(summ.seed_max, 3.0, abs_tol=1e-12)
     assert math.isclose(summ.ci95_lo, 2.5, abs_tol=1e-12)
     assert math.isclose(summ.ci95_hi, 2.5, abs_tol=1e-12)
-    assert len(summ.per_seed_ci95) == 2
-    assert summ.to_dict()["mean"] == summ.mean
+    # Each seed's ratio is exactly constant across documents, so its CI collapses to a point.
+    assert [tuple(ci) for ci in summ.per_seed_ci95] == [
+        pytest.approx((2.0, 2.0)),
+        pytest.approx((3.0, 3.0)),
+    ]
+    assert json.loads(json.dumps(summ.to_dict()))["mean"] == summ.mean
 
     with pytest.raises(ValueError, match="non-empty"):
         _ = doc_ratio_bootstrap_summary([], den, idx)
@@ -67,6 +76,9 @@ def test_interp_log_time_doubling_and_holm() -> None:
 
     assert holm_bonferroni_adjust([]) == ()
     adj = holm_bonferroni_adjust([0.01, 0.04, 0.03, 0.5])
-    assert all(math.isclose(a, b, abs_tol=1e-12) for a, b in zip(adj, (0.04, 0.09, 0.09, 0.5), strict=True))
+    assert all(
+        math.isclose(a, b, abs_tol=1e-12)
+        for a, b in zip(adj, (0.04, 0.09, 0.09, 0.5), strict=True)
+    )
     with pytest.raises(ValueError, match="Invalid p-value"):
         _ = holm_bonferroni_adjust([0.1, 1.5])

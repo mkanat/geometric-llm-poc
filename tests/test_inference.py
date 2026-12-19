@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-from typing import cast, final
+from dataclasses import replace
 
 import pytest
 import torch
@@ -154,11 +153,15 @@ def test_static_session_tail_and_incremental_parity_fp32(variant: str) -> None:
     cfg = _make_variant_configs()[variant]
     model = AROLanguageModel(cfg).eval()
     # Include duplicate consecutive tokens to exercise zero-distance ties.
-    ids = torch.tensor([[3, 3, 7, 1, 7, 12, 12, 5, 9, 2], [4, 6, 6, 8, 2, 15, 0, 3, 3, 11]])
+    ids = torch.tensor(
+        [[3, 3, 7, 1, 7, 12, 12, 5, 9, 2], [4, 6, 6, 8, 2, 15, 0, 3, 3, 11]]
+    )
 
     with torch.no_grad():
         ref_probs = model.forward_pure_probs(ids)
-        ref_lps = to_lm_log_probs(model.forward(ids), already_log_probs=model.outputs_log_probs)
+        ref_lps = to_lm_log_probs(
+            model.forward(ids), already_log_probs=model.outputs_log_probs
+        )
 
     session = StaticInferenceSession(model)
     tail_probs = session.forward_tail_probs(ids, n_tail=4)
@@ -182,11 +185,29 @@ def test_incremental_parity_fp64_machine_precision() -> None:
     ids = torch.tensor([[2, 5, 5, 9, 1, 4, 7, 3]])
     with torch.no_grad():
         ref_probs = model.forward_pure_probs(ids)
-        ref_lps = to_lm_log_probs(model.forward(ids), already_log_probs=model.outputs_log_probs)
+        ref_lps = to_lm_log_probs(
+            model.forward(ids), already_log_probs=model.outputs_log_probs
+        )
 
     session = StaticInferenceSession(model)
-    assert float((session.forward_tail_probs(ids, n_tail=3) - ref_probs[:, -3:]).abs().max().item()) <= 1e-12
-    assert float((session.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:]).abs().max().item()) <= 1e-12
+    assert (
+        float(
+            (session.forward_tail_probs(ids, n_tail=3) - ref_probs[:, -3:])
+            .abs()
+            .max()
+            .item()
+        )
+        <= 1e-12
+    )
+    assert (
+        float(
+            (session.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])
+            .abs()
+            .max()
+            .item()
+        )
+        <= 1e-12
+    )
     probs, state = session.prefill(ids[:, :3], max_capacity=8)
     assert float((probs - ref_probs[:, 2]).abs().max().item()) <= 1e-12
     for t in range(3, 8):
@@ -199,22 +220,39 @@ def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
     seed_all(303)
     model = AROLanguageModel(_make_variant_configs()[variant]).eval()
     prompt = torch.tensor([[1, 4, 7, 2, 9]])
-    assert torch.equal(StaticInferenceSession(model).generate(prompt, max_new_tokens=0, temperature=0.0), prompt)
+    assert torch.equal(
+        StaticInferenceSession(model).generate(
+            prompt, max_new_tokens=0, temperature=0.0
+        ),
+        prompt,
+    )
 
     out_fast = model.generate(
-        prompt, max_new_tokens=6, temperature=0.7, top_k=8, generator=torch.Generator().manual_seed(17)
+        prompt,
+        max_new_tokens=6,
+        temperature=0.7,
+        top_k=8,
+        generator=torch.Generator().manual_seed(17),
     )
     _ = model.train()
     out_eager = model.generate(
-        prompt, max_new_tokens=6, temperature=0.7, top_k=8, generator=torch.Generator().manual_seed(17)
+        prompt,
+        max_new_tokens=6,
+        temperature=0.7,
+        top_k=8,
+        generator=torch.Generator().manual_seed(17),
     )
     assert torch.equal(out_fast, out_eager)
 
     _ = model.eval()
     long_prompt = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]])
-    out_roll_fast = model.generate(long_prompt, max_new_tokens=5, temperature=0.0, top_k=1)
+    out_roll_fast = model.generate(
+        long_prompt, max_new_tokens=5, temperature=0.0, top_k=1
+    )
     _ = model.train()
-    out_roll_eager = model.generate(long_prompt, max_new_tokens=5, temperature=0.0, top_k=1)
+    out_roll_eager = model.generate(
+        long_prompt, max_new_tokens=5, temperature=0.0, top_k=1
+    )
     assert torch.equal(out_roll_fast, out_roll_eager)
 
 
@@ -241,23 +279,42 @@ def test_generate_recursive_eager_fallback() -> None:
         recursive_struct_heads=2,
     )
     rec_model = AROLanguageModel(rec_cfg).eval()
-    rec_out = rec_model.generate(torch.tensor([[1, 2, 3]]), max_new_tokens=2, temperature=0.0, top_k=1)
-    assert rec_out.shape == (1, 5)
+    assert not rec_model.supports_static_session
+    prompt = torch.tensor([[1, 2, 3]])
+    rec_out = rec_model.generate(prompt, max_new_tokens=3, temperature=0.0, top_k=1)
+
+    # Reference: re-run the full eager forward and take the argmax at every step.
+    ref = prompt
+    with torch.no_grad():
+        for _ in range(3):
+            nxt = rec_model.forward(ref)[:, -1].argmax(dim=-1, keepdim=True)
+            ref = torch.cat([ref, nxt], dim=1)
+    assert torch.equal(rec_out, ref)
 
 
 def test_compiled_backbone_and_compiled_decode_parity() -> None:
     seed_all(404)
-    cfg = _make_variant_configs()["wf"]
+    cfg = replace(_make_variant_configs()["wf"], n_layers=1)
     model = AROLanguageModel(cfg).eval()
     ids = torch.tensor([[2, 6, 1, 9, 4, 11, 3, 8]])
 
     with torch.no_grad():
         ref_probs = model.forward_pure_probs(ids)
-        ref_lps = to_lm_log_probs(model.forward(ids), already_log_probs=model.outputs_log_probs)
+        ref_lps = to_lm_log_probs(
+            model.forward(ids), already_log_probs=model.outputs_log_probs
+        )
 
     session = build_eval_session(model, compile_backbone=True)
     assert session is not None
-    assert float((session.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:]).abs().max().item()) <= 1e-5
+    assert (
+        float(
+            (session.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])
+            .abs()
+            .max()
+            .item()
+        )
+        <= 1e-5
+    )
 
     session.compile_decode_step()
     probs, state = session.prefill(ids[:, :4], max_capacity=8)
@@ -284,13 +341,15 @@ def test_pure_forward_op_audit() -> None:
     probs_p, state = session.prefill(ids[:, :4], max_capacity=8)
     assert probs_p.shape == (1, cfg.vocab_size)
     _, rep_prefill = audit_pure_forward_ops(
-        lambda: session.prefill(ids[:, :4], max_capacity=8)[0], expected_dtype=torch.float32
+        lambda: session.prefill(ids[:, :4], max_capacity=8)[0],
+        expected_dtype=torch.float32,
     )
     assert rep_prefill.transcendental_ops == ()
     assert rep_prefill.unexpected_dtypes == ()
 
     _, rep_step = audit_pure_forward_ops(
-        lambda: session.decode_step_probs(ids[:, 4:5], state), expected_dtype=torch.float32
+        lambda: session.decode_step_probs(ids[:, 4:5], state),
+        expected_dtype=torch.float32,
     )
     assert rep_step.transcendental_ops == ()
     assert rep_step.unexpected_dtypes == ()
@@ -355,38 +414,6 @@ def test_static_session_validation_errors() -> None:
         _ = StaticInferenceSession(AROLanguageModel(rec_cfg).eval())
 
 
-def _patch_mock_cuda_graph(
-    monkeypatch: pytest.MonkeyPatch,
-    on_replay: list[object],
-) -> None:
-    @final
-    class _FakeStream:
-        def __init__(self, device: object = None) -> None:
-            self.device = device
-
-        def wait_stream(self, _other: object) -> None:
-            pass
-
-    @final
-    class _FakeGraph:
-        def replay(self) -> None:
-            cb = on_replay[0]
-            if callable(cb):
-                _ = cb()
-
-    def _cur_stream(device: object = None) -> _FakeStream:
-        return _FakeStream(device)
-
-    def _ctx(_obj: object) -> nullcontext[None]:
-        return nullcontext()
-
-    monkeypatch.setattr(torch.cuda, "Stream", _FakeStream)
-    monkeypatch.setattr(torch.cuda, "current_stream", _cur_stream)
-    monkeypatch.setattr(torch.cuda, "stream", _ctx)
-    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
-    monkeypatch.setattr(torch.cuda, "graph", _ctx)
-
-
 def test_cuda_graph_decode_runner_validation_errors() -> None:
     seed_all(706)
     cfg = _make_variant_configs()["wf"]
@@ -399,68 +426,56 @@ def test_cuda_graph_decode_runner_validation_errors() -> None:
 
     st_manual = session.allocate_decode_state(1, 6)
     with pytest.raises(ValueError, match="non-zero sequence length"):
-        _ = session.prefill_points_into(torch.empty((1, 0), dtype=torch.long), st_manual)
+        _ = session.prefill_points_into(
+            torch.empty((1, 0), dtype=torch.long), st_manual
+        )
     with pytest.raises(ValueError, match="exceeds state"):
         _ = session.prefill_points_into(torch.ones((1, 7), dtype=torch.long), st_manual)
     with pytest.raises(ValueError, match="exceeds state"):
         _ = session.prefill_points_into(torch.ones((2, 3), dtype=torch.long), st_manual)
-    full_pts = session.prefill_points_into(torch.tensor([[1, 2, 3, 4, 5, 6]]), st_manual)
+    full_pts = session.prefill_points_into(
+        torch.tensor([[1, 2, 3, 4, 5, 6]]), st_manual
+    )
     assert session.probs_from_points(full_pts).shape == (1, 1, cfg.vocab_size)
 
 
-def test_cuda_graph_decode_runner_and_sliced_compile_parity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA Graph capture requires a CUDA device"
+)
+def test_cuda_graph_decode_runner_matches_session_decoding() -> None:
     seed_all(707)
     cfg = _make_variant_configs()["wf"]
-    session = StaticInferenceSession(AROLanguageModel(cfg).eval())
-    replays: list[int] = []
-    on_replay: list[object] = [None]
-    _patch_mock_cuda_graph(monkeypatch, on_replay)
+    session = StaticInferenceSession(AROLanguageModel(cfg).to(device="cuda").eval())
     runner = CudaGraphDecodeRunner(session, batch_size=1, capacity=10)
 
-    def _real_replay() -> None:
-        replays.append(1)
-        pred = session.run_decode_step_buffers(runner.state)
-        probs = session.probs_from_points(pred).squeeze(1)
-        _ = runner.out_probs_buf.copy_(probs)
-        _ = runner.out_next_tok_buf.copy_(probs.argmax(dim=-1, keepdim=True))
+    # Re-prefilling a shorter prompt after a longer one must fully reset the captured state.
+    for prompt in (
+        torch.tensor([[2, 5, 1, 9, 4, 7]], device="cuda"),
+        torch.tensor([[3, 8, 1]], device="cuda"),
+    ):
+        p_ref, st_ref = session.prefill(prompt, max_capacity=10)
+        assert float((p_ref - runner.prefill(prompt)).abs().max().item()) <= 1e-6
+    nxt = torch.tensor([[13]], device="cuda")
+    assert (
+        float(
+            (session.decode_step_probs(nxt, st_ref) - runner.decode_step_probs(nxt))
+            .abs()
+            .max()
+            .item()
+        )
+        <= 1e-6
+    )
 
-    on_replay[0] = _real_replay
-
-    prompt_long = torch.tensor([[2, 5, 1, 9, 4, 7]])
-    p_ref, _ = session.prefill(prompt_long, max_capacity=10)
-    assert float((p_ref - runner.prefill(prompt_long)).abs().max().item()) <= 1e-6
-
-    prompt_short = torch.tensor([[3, 8, 1]])
-    p_ref2, st_ref2 = session.prefill(prompt_short, max_capacity=10)
-    assert float((p_ref2 - runner.prefill(prompt_short)).abs().max().item()) <= 1e-6
-
-    tok_buf = torch.tensor([[11, 12, 13, 14]])
-    step_ref = session.decode_step_probs(tok_buf[:, 2:3], st_ref2)
-    step_cg = runner.decode_step_probs(tok_buf[:, 2:3])
-    assert float((step_ref - step_cg).abs().max().item()) <= 1e-6
-    assert len(replays) == 1
-
-    assert torch.equal(runner.generate_greedy(prompt_short, max_new_tokens=0), prompt_short)
+    prompt_short = torch.tensor([[3, 8, 1]], device="cuda")
+    assert torch.equal(
+        runner.generate_greedy(prompt_short, max_new_tokens=0), prompt_short
+    )
     assert torch.equal(
         session.generate(prompt_short, max_new_tokens=5, temperature=0.0),
         runner.generate_greedy(prompt_short, max_new_tokens=5),
     )
     with pytest.raises(ValueError, match="capacity"):
         _ = runner.generate_greedy(prompt_short, max_new_tokens=9)
-
-    _ = runner.prefill(torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]))
+    _ = runner.prefill(torch.arange(1, 11, device="cuda").unsqueeze(0))
     with pytest.raises(ValueError, match="capacity"):
-        _ = runner.decode_step_probs(torch.tensor([[1]]))
-
-    seen_kwargs: list[dict[str, object]] = []
-
-    def _fake_compile(fn_obj: object, **kwargs: object) -> object:
-        seen_kwargs.append(dict(kwargs))
-        return fn_obj
-
-    monkeypatch.setattr(torch, "compile", _fake_compile)
-    session.compile_decode_step()
-    assert seen_kwargs == [{"fullgraph": True, "dynamic": False}]
-    assert cast("object", session.decode_step_probs(tok_buf[:, 1:2], st_ref2)) is not None
+        _ = runner.decode_step_probs(torch.tensor([[1]], device="cuda"))

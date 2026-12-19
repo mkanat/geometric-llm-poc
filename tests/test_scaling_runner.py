@@ -1,23 +1,19 @@
-"""Tests for P0 scaling runner, WSD schedule, CUDA Graph grad accum, and N-sweep controls."""
+"""Tests for the P0 scaling runner, WSD schedule, packed batch readers, and N-sweep controls."""
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-from dataclasses import replace
-from typing import TYPE_CHECKING, cast, final
+import shutil
+import subprocess
+from dataclasses import fields, replace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.data.scaling_corpus import (
-    EOD_MARKER,
-    PackedCorpusConfig,
-    pack_document_corpus,
-)
-from aro.models.aro_lm import AROLanguageModel
-from aro.models.baselines import StandardGPTBaseline
-from aro.nn_utils import backward_loss
+from aro.data.scaling_corpus import EOD_MARKER, PackedCorpusConfig, pack_document_corpus
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.train.modal_train import (
     benchmark_scaling_shape,
     run_modal_scaling_segment,
@@ -37,6 +33,7 @@ from aro.train.train_lm import (
     CudaGraphStepRunner,
     WsdSchedule,
     build_step_microbatches,
+    load_token_tensor,
     next_packed_batch,
     next_strided_packed_batch,
     wsd_lr,
@@ -46,35 +43,37 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from torch import nn
+    from aro.train.scaling_runner import ScalingFamily, ScalingScale
+
+_VOCAB = 300
 
 
-def _make_packed_test_corpus(tmp_path: Path, vocab_size: int = 300) -> tuple[Path, str]:
-    txt_path = tmp_path / "seed_text.txt"
+@pytest.fixture(scope="module")
+def packed_corpus(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    """Return `(data_root, corpus_subdir)` for a tiny packed BPE corpus."""
+    root = tmp_path_factory.mktemp("scaling")
     base = (
         "The little dog and big cat walked near the warm river while Mary found a shiny coin. "
         + "Every morning Lily carried a small green basket through the quiet garden.\n"
     )
-    _ = txt_path.write_text(base * 20, encoding="utf-8")
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tok.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size,
+        vocab_size=_VOCAB,
         min_frequency=2,
         special_tokens=[EOD_MARKER, "<|pad|>"],
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
     )
-    tok.train([str(txt_path)], trainer=trainer)
-    tok_path = tmp_path / "tok.json"
+    tok.train_from_iterator([base] * 20, trainer=trainer)
+    tok_path = root / "tok.json"
     tok.save(str(tok_path))
 
     subdir = "mini_corpus"
-    docs = [f"Doc {idx}: {base}" for idx in range(40)]
     _ = pack_document_corpus(
-        docs,
+        [f"Doc {idx}: {base}" for idx in range(40)],
         PackedCorpusConfig(
-            output_dir=tmp_path / "data" / subdir,
+            output_dir=root / "data" / subdir,
             corpus_name=subdir,
             tokenizer_path=tok_path,
             seq_len=8,
@@ -87,16 +86,18 @@ def _make_packed_test_corpus(tmp_path: Path, vocab_size: int = 300) -> tuple[Pat
             shuffle_buffer_docs=8,
         ),
     )
-    return tmp_path / "data", subdir
+    return root / "data", subdir
 
 
-def _tiny_aro_cfg(vocab_size: int = 300, *, spatial_dim: int = 4, use_witness: bool = False) -> dict[str, object]:
+def _tiny_aro_cfg(
+    *, spatial_dim: int = 4, use_witness: bool = False
+) -> dict[str, object]:
     _, cfg = build_scaling_model_cfg(
         "aro_w" if use_witness else "aro_b",
         "xs",
         spatial_dim=spatial_dim,
         n_layers_override=1,
-        vocab_size=vocab_size,
+        vocab_size=_VOCAB,
     )
     cfg["num_channels"] = 12
     cfg["n_heads"] = 2
@@ -105,182 +106,17 @@ def _tiny_aro_cfg(vocab_size: int = 300, *, spatial_dim: int = 4, use_witness: b
     return cfg
 
 
-def test_wsd_lr_next_packed_batch_and_cost_admission() -> None:
-    s_no_cd = WsdSchedule(peak_lr=3e-3, min_lr=3e-4, warmup_steps=10)
-    s_cd = WsdSchedule(
-        peak_lr=3e-3, min_lr=3e-4, warmup_steps=10, cooldown_start_step=20, cooldown_steps=10
-    )
-    assert wsd_lr(0, s_no_cd) == pytest.approx(3e-4)
-    assert wsd_lr(10, s_no_cd) == pytest.approx(3e-3)
-    assert wsd_lr(10, s_cd) == pytest.approx(3e-3)
-    assert wsd_lr(29, s_cd) == pytest.approx(3e-4)
-
-    data = torch.tensor(list(range(20)), dtype=torch.uint16)
-    xb0, yb0, cur1 = next_packed_batch(data, 0, batch_size=2, seq_len=4)
-    assert cur1 == 8
-    assert torch.equal(xb0[0], torch.tensor([0, 1, 2, 3], dtype=torch.long))
-    assert torch.equal(yb0[0], torch.tensor([1, 2, 3, 4], dtype=torch.long))
-    # Wrap-around case
-    xb_w, yb_w, cur2 = next_packed_batch(data, 15, batch_size=2, seq_len=4)
-    assert cur2 == 23
-    assert xb_w.shape == (2, 4)
-    assert yb_w.shape == (2, 4)
-    with pytest.raises(ValueError, match="need at least"):
-        _ = next_packed_batch(data[:4], 0, batch_size=2, seq_len=4)
-
-    reserved = check_cost_admission(spent_usd=1.0, running_usd=0.5, est_compute_usd=2.0, budget_ceiling_usd=5.0)
-    assert reserved == pytest.approx(2.4)
-    with pytest.raises(ValueError, match="non-negative"):
-        _ = check_cost_admission(spent_usd=0.0, running_usd=0.0, est_compute_usd=-1.0, budget_ceiling_usd=5.0)
-    with pytest.raises(ValueError, match="Cost admission rejected"):
-        _ = check_cost_admission(spent_usd=4.0, running_usd=0.0, est_compute_usd=2.0, budget_ceiling_usd=5.0)
+_TINY_GPT_CFG: dict[str, object] = {
+    "vocab_size": _VOCAB,
+    "max_seq_len": 8,
+    "d_model": 16,
+    "n_layers": 1,
+    "n_heads": 2,
+}
 
 
-def test_strided_packed_batch_microbatch_invariance() -> None:
-    big = torch.arange(0, 257, dtype=torch.long).to(torch.uint16)
-    mb_4x1, cur_s = build_step_microbatches(big, 1, 0, (4, 1, 4), reader_mode="strided")
-    mb_2x2, _ = build_step_microbatches(big, 1, 0, (2, 2, 4), reader_mode="strided")
-    mb_1x4, _ = build_step_microbatches(big, 1, 0, (1, 4, 4), reader_mode="strided")
-    assert cur_s == 32
-    assert torch.equal(mb_4x1[0][0], torch.cat([x for x, _ in mb_2x2], dim=0))
-    assert torch.equal(mb_4x1[0][1], torch.cat([y for _, y in mb_1x4], dim=0))
-    mb_c, _ = build_step_microbatches(big, 0, 0, (2, 2, 4), reader_mode="contiguous")
-    assert len(mb_c) == 2
-    with pytest.raises(ValueError, match="Strided dataset has"):
-        _ = next_strided_packed_batch(big[:8], 0, effective_batch=4, seq_len=4)
-
-
-def test_scaling_ladder_payload_and_seed_variation() -> None:
-    for fam in ("aro_b", "aro_w", "aro_c"):
-        kind, cfg = build_scaling_model_cfg(fam, "s")
-        assert kind == "aro"
-        assert int(str(cfg["num_channels"])) == 144
-    kind_g, cfg_g = build_scaling_model_cfg("gpt", "s_body")
-    assert kind_g == "gpt"
-    assert int(str(cfg_g["d_model"])) == 108
-    kind_v, cfg_v = build_scaling_model_cfg("aro_v04", "s")
-    assert kind_v == "aro"
-    assert int(str(cfg_v["num_channels"])) == 24
-    assert int(str(cfg_v["scalar_dim"])) == 228
-    assert int(str(cfg_v["scalar_mult"])) == 4
-    with pytest.raises(ValueError, match="Unsupported aro_v04 scale"):
-        _ = build_scaling_model_cfg("aro_v04", "xl")
-    with pytest.raises(ValueError, match="Unsupported ARO scale"):
-        _ = build_scaling_model_cfg("aro_b", "s_body")
-    with pytest.raises(ValueError, match="Unsupported GPT scale"):
-        _ = build_scaling_model_cfg("gpt", "xl")
-
-    spec_ok = ScalingJobSpec("r", "aro", _tiny_aro_cfg(), "mini", milestone_steps=(2,), cooldown_start_step=1, cooldown_steps=1)
-    assert ScalingJobSpec.from_payload(spec_ok.to_payload()) == spec_ok
-    bad_payload = spec_ok.to_payload()
-    bad_payload["bogus_key"] = 123
-    with pytest.raises(ValueError, match="Unknown ScalingJobSpec keys"):
-        _ = ScalingJobSpec.from_payload(bad_payload)
-    with pytest.raises(ValueError, match="Unsupported model_kind"):
-        _ = ScalingJobSpec.from_payload({**spec_ok.to_payload(), "model_kind": "cnn"})
-    with pytest.raises(ValueError, match="Unsupported precision"):
-        _ = ScalingJobSpec.from_payload({**spec_ok.to_payload(), "precision": "bf16"})
-    with pytest.raises(ValueError, match="Unsupported batch_reader_mode"):
-        _ = ScalingJobSpec.from_payload({**spec_ok.to_payload(), "batch_reader_mode": "random"})
-    spec_exp = ScalingJobSpec(
-        "e", "aro", _tiny_aro_cfg(), "mini", min_lr=1e-4, emb_seed=11, body_seed=22, aux_seed=33
-    )
-    assert ScalingJobSpec.from_payload(spec_exp.to_payload()) == spec_exp
-    assert spec_ok.resolved_min_lr == pytest.approx(0.1 * spec_ok.peak_lr)
-    assert spec_exp.resolved_min_lr == pytest.approx(1e-4)
-    m_s42 = init_scaling_model(ScalingJobSpec("s42", "aro", _tiny_aro_cfg(), "mini", seed=42))
-    m_s43 = init_scaling_model(ScalingJobSpec("s43", "aro", _tiny_aro_cfg(), "mini", seed=43))
-    assert not torch.equal(m_s42.token_emb, m_s43.token_emb)
-    with pytest.raises(ValueError, match="Unknown AROLMConfig keys"):
-        _ = init_scaling_model(replace(spec_ok, model_cfg={**spec_ok.model_cfg, "bad": 1}))
-    with pytest.raises(ValueError, match="Unknown GPTConfig keys"):
-        _ = init_scaling_model(ScalingJobSpec("g", "gpt", {"vocab_size": 32, "bad": 1}, "mini"))
-
-
-def test_scaling_ladder_pure_frame_and_bipolar() -> None:
-    kind_wf, cfg_wf = build_scaling_model_cfg("aro_wf", "s")
-    assert kind_wf == "aro"
-    assert cfg_wf["attn_kernel"] == "algebraic"
-    assert cfg_wf["gate_mode"] == "algebraic"
-    assert cfg_wf["readout_mode"] == "alg_gap"
-    assert bool(cfg_wf["use_witness"]) is True
-    assert bool(cfg_wf["use_spatial_frame"]) is True
-    assert bool(cfg_wf["use_bipolar_roles"]) is True
-    kind_wb, cfg_wb = build_scaling_model_cfg("aro_wb", "s")
-    assert kind_wb == "aro"
-    assert int(str(cfg_wb["scalar_dim"])) == 0
-    assert bool(cfg_wb["use_bipolar_roles"]) is True
-    assert bool(cfg_wb["use_spatial_frame"]) is True
-
-
-def test_separated_rng_body_copy_and_isometric_lifting() -> None:
-    # Separated RNG guarantees bitwise-identical initial body weights across N=3 and N=8!
-    m_n3 = init_scaling_model(
-        ScalingJobSpec("n3", "aro", _tiny_aro_cfg(spatial_dim=3, use_witness=True), "mini", freeze_embeddings=True)
-    )
-    m_n8 = init_scaling_model(
-        ScalingJobSpec("n8", "aro", _tiny_aro_cfg(spatial_dim=8, use_witness=True), "mini")
-    )
-    assert isinstance(m_n3, AROLanguageModel)
-    assert isinstance(m_n8, AROLanguageModel)
-    assert m_n3.token_emb.requires_grad is False
-    for (k3, v3), (k8, v8) in zip(
-        m_n3.layers.named_parameters(), m_n8.layers.named_parameters(), strict=True
-    ):
-        assert k3 == k8
-        assert torch.equal(v3, v8)
-    copy_aro_body_weights(m_n3, m_n8)
-
-    # Exact isometric lifting N=3 -> N=8 preserves outputs to fp64 precision!
-    m_n3_64 = m_n3.to(dtype=torch.float64)
-    lifted = isometrically_lift_aro(m_n3_64, target_dim=8, seed=19)
-    ids = torch.randint(0, 128, (2, 6), generator=torch.Generator().manual_seed(5))
-    assert torch.allclose(m_n3_64.forward(ids), lifted.forward(ids), atol=1e-12)
-    with pytest.raises(ValueError, match="must be >="):
-        _ = isometrically_lift_aro(m_n3_64, target_dim=2)
-    bad_rec_cfg = _tiny_aro_cfg(spatial_dim=4)
-    bad_rec_cfg["use_recursive_mediator"] = True
-    bad_rec_mod = init_scaling_model(ScalingJobSpec("rec", "aro", bad_rec_cfg, "mini"))
-    assert isinstance(bad_rec_mod, AROLanguageModel)
-    with pytest.raises(ValueError, match="requires role/frame/recursive-disabled"):
-        _ = isometrically_lift_aro(bad_rec_mod, target_dim=8)
-
-    # GPT separated init with freeze_embeddings
-    g_mod = init_scaling_model(
-        ScalingJobSpec("g", "gpt", {"vocab_size": 128, "max_seq_len": 8, "d_model": 16, "n_layers": 1, "n_heads": 2}, "mini", freeze_embeddings=True)
-    )
-    assert isinstance(g_mod, StandardGPTBaseline)
-    assert g_mod.token_emb.requires_grad is False
-
-    # Hybrid v0.4 (use_spatial_frame=True, scalar_dim>0): init succeeds, body + init_s isolated from emb_seed
-    _, v04_cfg = build_scaling_model_cfg("aro_v04", "xs", spatial_dim=4, n_layers_override=1, vocab_size=128)
-    v04_cfg["num_channels"] = 6
-    v04_cfg["n_heads"] = 2
-    v04_cfg["scalar_dim"] = 16
-    v04_cfg["max_seq_len"] = 8
-    v04_a = init_scaling_model(ScalingJobSpec("v4a", "aro", v04_cfg, "mini", emb_seed=11, body_seed=22))
-    v04_b = init_scaling_model(ScalingJobSpec("v4b", "aro", v04_cfg, "mini", emb_seed=99, body_seed=22))
-    assert isinstance(v04_a, AROLanguageModel)
-    assert isinstance(v04_b, AROLanguageModel)
-    assert v04_a.init_s is not None
-    assert v04_b.init_s is not None
-    assert not torch.equal(v04_a.token_emb, v04_b.token_emb)
-    for (ka, va), (kb, vb) in zip(v04_a.named_parameters(), v04_b.named_parameters(), strict=True):
-        assert ka == kb
-        if ka != "token_emb":
-            assert torch.equal(va, vb)
-    logits_v04 = v04_a.forward(ids)
-    assert torch.isfinite(logits_v04).all()
-    backward_loss(logits_v04.sum())
-    with pytest.raises(ValueError, match="requires role/frame/recursive-disabled"):
-        _ = isometrically_lift_aro(v04_a, target_dim=8)
-
-
-def test_resumable_wsd_segments_and_cooldown(tmp_path: Path) -> None:
-    data_root, subdir = _make_packed_test_corpus(tmp_path)
-    out_root = tmp_path / "runs"
-
-    base_spec = ScalingJobSpec(
+def _tiny_segment_spec(subdir: str, **overrides: object) -> ScalingJobSpec:
+    base = ScalingJobSpec(
         run_name="aro_full",
         model_kind="aro",
         model_cfg=_tiny_aro_cfg(),
@@ -293,28 +129,348 @@ def test_resumable_wsd_segments_and_cooldown(tmp_path: Path) -> None:
         warmup_steps=2,
         eval_every=4,
         eval_batches=2,
-        milestone_steps=(2,),
         precision="fp64",
         use_cuda_graph=False,
     )
-    res_full = run_scaling_segment(base_spec, data_root=data_root, output_root=out_root, device="cpu")
+    return replace(base, **overrides)
+
+
+def test_wsd_lr_warmup_stable_and_linear_cooldown() -> None:
+    no_cd = WsdSchedule(peak_lr=3e-3, min_lr=3e-4, warmup_steps=10)
+    cd = WsdSchedule(
+        peak_lr=3e-3,
+        min_lr=3e-4,
+        warmup_steps=10,
+        cooldown_start_step=20,
+        cooldown_steps=10,
+    )
+    assert wsd_lr(0, no_cd) == pytest.approx(3e-4)
+    assert wsd_lr(4, no_cd) == pytest.approx(1.5e-3)
+    assert wsd_lr(10, no_cd) == pytest.approx(3e-3)
+    assert wsd_lr(10_000, no_cd) == pytest.approx(3e-3)
+    assert wsd_lr(19, cd) == pytest.approx(3e-3)
+    assert wsd_lr(24, cd) == pytest.approx(0.5 * (3e-3 + 3e-4))
+    assert wsd_lr(29, cd) == pytest.approx(3e-4)
+    assert wsd_lr(500, cd) == pytest.approx(3e-4)
+
+
+def _rows(t: torch.Tensor) -> list[list[int]]:
+    return [[int(v.item()) for v in row] for row in t]
+
+
+def test_next_packed_batch_reads_sequential_windows_and_wraps() -> None:
+    data = torch.arange(20, dtype=torch.long).to(torch.uint16)
+    xb, yb, cur = next_packed_batch(data, 0, batch_size=2, seq_len=4)
+    assert cur == 8
+    assert _rows(xb) == [[0, 1, 2, 3], [4, 5, 6, 7]]
+    assert _rows(yb) == [[1, 2, 3, 4], [5, 6, 7, 8]]
+
+    xb_w, yb_w, cur_w = next_packed_batch(data, 15, batch_size=2, seq_len=4)
+    assert cur_w == 23
+    assert _rows(xb_w) == [[15, 16, 17, 18], [0, 1, 2, 3]]
+    assert _rows(yb_w) == [[16, 17, 18, 0], [1, 2, 3, 4]]
+    with pytest.raises(ValueError, match="need at least"):
+        _ = next_packed_batch(data[:4], 0, batch_size=2, seq_len=4)
+
+
+def test_step_microbatches_are_invariant_to_accumulation_split() -> None:
+    big = torch.arange(0, 257, dtype=torch.long).to(torch.uint16)
+    for mode in ("strided", "contiguous"):
+        mb_4x1, cur_4x1 = build_step_microbatches(
+            big, 1, 0, (4, 1, 4), reader_mode=mode
+        )
+        mb_2x2, cur_2x2 = build_step_microbatches(
+            big, 1, 0, (2, 2, 4), reader_mode=mode
+        )
+        mb_1x4, _ = build_step_microbatches(big, 1, 0, (1, 4, 4), reader_mode=mode)
+        assert cur_4x1 == cur_2x2
+        assert [len(mb_4x1), len(mb_2x2), len(mb_1x4)] == [1, 2, 4]
+        for split in (mb_2x2, mb_1x4):
+            assert torch.equal(mb_4x1[0][0], torch.cat([x for x, _ in split], dim=0))
+            assert torch.equal(mb_4x1[0][1], torch.cat([y for _, y in split], dim=0))
+        assert torch.equal(mb_4x1[0][1][:, :-1], mb_4x1[0][0][:, 1:])
+    with pytest.raises(ValueError, match="Strided dataset has"):
+        _ = next_strided_packed_batch(big[:8], 0, effective_batch=4, seq_len=4)
+
+
+def test_cost_admission_reserves_twenty_percent_headroom() -> None:
+    assert check_cost_admission(
+        spent_usd=1.0, running_usd=0.5, est_compute_usd=2.0, budget_ceiling_usd=5.0
+    ) == pytest.approx(2.4)
+    with pytest.raises(ValueError, match="non-negative"):
+        _ = check_cost_admission(
+            spent_usd=0.0, running_usd=0.0, est_compute_usd=-1.0, budget_ceiling_usd=5.0
+        )
+    with pytest.raises(ValueError, match="Cost admission rejected"):
+        _ = check_cost_admission(
+            spent_usd=4.0, running_usd=0.0, est_compute_usd=1.0, budget_ceiling_usd=5.0
+        )
+
+
+_LADDER = [
+    *(
+        (fam, scale)
+        for fam in ("aro_b", "aro_w", "aro_wb", "aro_c")
+        for scale in ("xs", "s", "m", "l", "xl")
+    ),
+    *((fam, scale) for fam in ("aro_v04", "aro_wf") for scale in ("xs", "s", "m", "l")),
+    *(("gpt", scale) for scale in ("xs", "s", "s_body", "m_body")),
+]
+
+
+@pytest.mark.parametrize(("family", "scale"), _LADDER)
+def test_scaling_ladder_emits_strictly_valid_configs(family: str, scale: str) -> None:
+    kind, cfg = build_scaling_model_cfg(
+        cast("ScalingFamily", family),
+        cast("ScalingScale", scale),
+        spatial_dim=6,
+        n_layers_override=2,
+        vocab_size=123,
+    )
+    assert cfg["vocab_size"] == 123
+    assert cfg["n_layers"] == 2
+    if kind == "gpt":
+        assert family == "gpt"
+        assert set(cfg) <= {f.name for f in fields(GPTConfig)}
+        return
+    parsed = AROLMConfig.from_dict(cfg, strict=True, profile="scaling")
+    assert parsed.spatial_dim == 6
+    assert parsed.use_witness == (family in {"aro_w", "aro_wb", "aro_wf", "aro_c"})
+    assert parsed.use_recursive_mediator == (family == "aro_c")
+
+
+@pytest.mark.parametrize(
+    ("family", "scale", "match"),
+    [
+        ("aro_v04", "xl", "Unsupported aro_v04 scale"),
+        ("aro_b", "s_body", "Unsupported ARO scale"),
+        ("gpt", "xl", "Unsupported GPT scale"),
+    ],
+)
+def test_scaling_ladder_rejects_unknown_scale(
+    family: str, scale: str, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        _ = build_scaling_model_cfg(
+            cast("ScalingFamily", family), cast("ScalingScale", scale)
+        )
+
+
+def test_scaling_job_spec_payload_round_trip() -> None:
+    spec = ScalingJobSpec(
+        "r",
+        "aro",
+        _tiny_aro_cfg(),
+        "mini",
+        milestone_steps=(2,),
+        cooldown_start_step=1,
+        cooldown_steps=1,
+    )
+    assert ScalingJobSpec.from_payload(spec.to_payload()) == spec
+    spec_exp = ScalingJobSpec(
+        "e",
+        "aro",
+        _tiny_aro_cfg(),
+        "mini",
+        min_lr=1e-4,
+        emb_seed=11,
+        body_seed=22,
+        aux_seed=33,
+    )
+    assert ScalingJobSpec.from_payload(spec_exp.to_payload()) == spec_exp
+    assert spec.resolved_min_lr == pytest.approx(0.1 * spec.peak_lr)
+    assert spec_exp.resolved_min_lr == pytest.approx(1e-4)
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"bogus_key": 123}, "Unknown ScalingJobSpec keys"),
+        ({"model_kind": "cnn"}, "Unsupported model_kind"),
+        ({"precision": "bf16"}, "Unsupported precision"),
+        ({"batch_reader_mode": "random"}, "Unsupported batch_reader_mode"),
+    ],
+)
+def test_scaling_job_spec_rejects_invalid_payload(
+    override: dict[str, object], match: str
+) -> None:
+    payload = ScalingJobSpec("r", "aro", _tiny_aro_cfg(), "mini").to_payload()
+    with pytest.raises(ValueError, match=match):
+        _ = ScalingJobSpec.from_payload({**payload, **override})
+
+
+def test_init_scaling_model_seeding_and_config_validation() -> None:
+    m_a = init_scaling_model(
+        ScalingJobSpec("a", "aro", _tiny_aro_cfg(), "mini", seed=42)
+    )
+    m_a2 = init_scaling_model(
+        ScalingJobSpec("a2", "aro", _tiny_aro_cfg(), "mini", seed=42)
+    )
+    m_b = init_scaling_model(
+        ScalingJobSpec("b", "aro", _tiny_aro_cfg(), "mini", seed=43)
+    )
+    assert torch.equal(m_a.token_emb, m_a2.token_emb)
+    assert not torch.equal(m_a.token_emb, m_b.token_emb)
+    with pytest.raises(ValueError, match="Unknown AROLMConfig keys"):
+        _ = init_scaling_model(
+            ScalingJobSpec("x", "aro", {**_tiny_aro_cfg(), "bad": 1}, "mini")
+        )
+    with pytest.raises(ValueError, match="Unknown GPTConfig keys"):
+        _ = init_scaling_model(
+            ScalingJobSpec("g", "gpt", {"vocab_size": 32, "bad": 1}, "mini")
+        )
+
+
+def test_body_init_is_independent_of_spatial_dim() -> None:
+    m_n3 = init_scaling_model(
+        ScalingJobSpec(
+            "n3", "aro", _tiny_aro_cfg(spatial_dim=3, use_witness=True), "mini"
+        )
+    )
+    m_n8 = init_scaling_model(
+        ScalingJobSpec(
+            "n8", "aro", _tiny_aro_cfg(spatial_dim=8, use_witness=True), "mini"
+        )
+    )
+    assert isinstance(m_n3, AROLanguageModel)
+    assert isinstance(m_n8, AROLanguageModel)
+    body3, body8 = (
+        dict(m_n3.layers.named_parameters()),
+        dict(m_n8.layers.named_parameters()),
+    )
+    assert body3.keys() == body8.keys()
+    for name, val in body3.items():
+        assert torch.equal(val, body8[name])
+
+
+def test_copy_aro_body_weights_copies_body_but_not_embeddings() -> None:
+    cfg = _tiny_aro_cfg(use_witness=True)
+    src = init_scaling_model(
+        ScalingJobSpec("s", "aro", cfg, "mini", body_seed=1, emb_seed=1)
+    )
+    dst = init_scaling_model(
+        ScalingJobSpec("d", "aro", cfg, "mini", body_seed=2, emb_seed=2)
+    )
+    assert isinstance(src, AROLanguageModel)
+    assert isinstance(dst, AROLanguageModel)
+    emb_before = dst.token_emb.detach().clone()
+    copy_aro_body_weights(src, dst)
+    for (name, p_src), (_, p_dst) in zip(
+        src.named_parameters(), dst.named_parameters(), strict=True
+    ):
+        if name != "token_emb":
+            assert torch.equal(p_src, p_dst), name
+    assert torch.equal(dst.token_emb, emb_before)
+
+
+def test_freeze_embeddings_freezes_only_token_embeddings() -> None:
+    aro = init_scaling_model(
+        ScalingJobSpec("a", "aro", _tiny_aro_cfg(), "mini", freeze_embeddings=True)
+    )
+    gpt = init_scaling_model(
+        ScalingJobSpec("g", "gpt", _TINY_GPT_CFG, "mini", freeze_embeddings=True)
+    )
+    assert isinstance(gpt, StandardGPTBaseline)
+    for model in (aro, gpt):
+        frozen = [n for n, p in model.named_parameters() if not p.requires_grad]
+        assert "token_emb" in frozen
+        assert any(p.requires_grad for p in model.parameters())
+
+
+def test_isometric_lift_preserves_outputs_exactly() -> None:
+    m_n3 = init_scaling_model(
+        ScalingJobSpec(
+            "n3", "aro", _tiny_aro_cfg(spatial_dim=3, use_witness=True), "mini"
+        )
+    )
+    assert isinstance(m_n3, AROLanguageModel)
+    m64 = m_n3.to(dtype=torch.float64)
+    lifted = isometrically_lift_aro(m64, target_dim=8, seed=19)
+    assert lifted.cfg.spatial_dim == 8
+    ids = torch.randint(0, 128, (2, 6), generator=torch.Generator().manual_seed(5))
+    with torch.no_grad():
+        assert torch.allclose(m64.forward(ids), lifted.forward(ids), atol=1e-12)
+    with pytest.raises(ValueError, match="must be >="):
+        _ = isometrically_lift_aro(m64, target_dim=2)
+
+
+def test_isometric_lift_rejects_recursive_and_frame_models() -> None:
+    rec_cfg = {**_tiny_aro_cfg(), "use_recursive_mediator": True}
+    rec = init_scaling_model(ScalingJobSpec("rec", "aro", rec_cfg, "mini"))
+    _, v04_cfg = build_scaling_model_cfg(
+        "aro_v04", "xs", spatial_dim=4, n_layers_override=1, vocab_size=128
+    )
+    v04_cfg.update(
+        {"num_channels": 6, "n_heads": 2, "scalar_dim": 16, "max_seq_len": 8}
+    )
+    v04 = init_scaling_model(ScalingJobSpec("v4", "aro", v04_cfg, "mini"))
+    for model in (rec, v04):
+        assert isinstance(model, AROLanguageModel)
+        with pytest.raises(ValueError, match="requires role/frame/recursive-disabled"):
+            _ = isometrically_lift_aro(model, target_dim=8)
+
+
+def test_hybrid_v04_embedding_seed_does_not_shift_body_init() -> None:
+    _, v04_cfg = build_scaling_model_cfg(
+        "aro_v04", "xs", spatial_dim=4, n_layers_override=1, vocab_size=128
+    )
+    v04_cfg.update(
+        {"num_channels": 6, "n_heads": 2, "scalar_dim": 16, "max_seq_len": 8}
+    )
+    v04_a = init_scaling_model(
+        ScalingJobSpec("v4a", "aro", v04_cfg, "mini", emb_seed=11, body_seed=22)
+    )
+    v04_b = init_scaling_model(
+        ScalingJobSpec("v4b", "aro", v04_cfg, "mini", emb_seed=99, body_seed=22)
+    )
+    assert isinstance(v04_a, AROLanguageModel)
+    assert v04_a.init_s is not None
+    assert not torch.equal(v04_a.token_emb, v04_b.token_emb)
+    for (ka, va), (kb, vb) in zip(
+        v04_a.named_parameters(), v04_b.named_parameters(), strict=True
+    ):
+        assert ka == kb
+        if ka not in {"token_emb", "output_emb"}:
+            assert torch.equal(va, vb), ka
+
+
+def test_resumed_and_reshaped_segments_match_uninterrupted_run(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    data_root, subdir = packed_corpus
+    out_root = tmp_path / "runs"
+    base_spec = _tiny_segment_spec(subdir, milestone_steps=(2,))
+    res_full = run_scaling_segment(
+        base_spec, data_root=data_root, output_root=out_root, device="cpu"
+    )
     assert res_full.completed is True
+    assert res_full.end_step == 5
     assert len(res_full.saved_milestones) == 2
 
-    seg1_spec = replace(base_spec, run_name="aro_split", segment_steps=2, milestone_steps=(2,))
-    res_s1 = run_scaling_segment(seg1_spec, data_root=data_root, output_root=out_root, device="cpu")
+    seg1 = replace(base_spec, run_name="aro_split", segment_steps=2)
+    res_s1 = run_scaling_segment(
+        seg1, data_root=data_root, output_root=out_root, device="cpu"
+    )
     assert res_s1.completed is False
+    assert res_s1.end_step == 2
     res_s2 = run_scaling_segment(
-        replace(seg1_spec, resume_from="aro_split/resume_latest.pt", segment_steps=3),
+        replace(seg1, resume_from="aro_split/resume_latest.pt", segment_steps=3),
         data_root=data_root,
         output_root=out_root,
         device="cpu",
     )
     assert res_s2.completed is True
     assert res_s2.final_dev_nll == pytest.approx(res_full.final_dev_nll, abs=1e-12)
-    # 4x1 vs 2x2 strided microbatch invariance (identical training batches AND identical Tier A dev tokens)
+
+    # 4x1 vs 2x2 strided microbatching sees identical tokens, so training is identical.
     res_4x1 = run_scaling_segment(
-        replace(base_spec, run_name="aro_4x1", microbatch_size=4, grad_accum_steps=1),
+        replace(
+            base_spec,
+            run_name="aro_4x1",
+            microbatch_size=4,
+            grad_accum_steps=1,
+            milestone_steps=(),
+        ),
         data_root=data_root,
         output_root=out_root,
         device="cpu",
@@ -322,7 +478,7 @@ def test_resumable_wsd_segments_and_cooldown(tmp_path: Path) -> None:
     assert res_4x1.final_dev_nll == pytest.approx(res_full.final_dev_nll, abs=1e-11)
 
     cd_spec = replace(
-        seg1_spec,
+        seg1,
         run_name="aro_split_cd4",
         resume_from="aro_split/resume_step_000002.pt",
         target_steps=4,
@@ -331,294 +487,346 @@ def test_resumable_wsd_segments_and_cooldown(tmp_path: Path) -> None:
         cooldown_steps=2,
         milestone_steps=(),
     )
-    res_cd = run_scaling_segment(cd_spec, data_root=data_root, output_root=out_root, device="cpu")
+    res_cd = run_scaling_segment(
+        cd_spec, data_root=data_root, output_root=out_root, device="cpu"
+    )
     assert res_cd.history[-1].lr == pytest.approx(cd_spec.resolved_min_lr)
 
-    sb_aro = run_modal_shape_benchmark.local(
-        base_spec.to_payload(), warmup_steps=1, timed_steps=1, data_root=str(data_root), device="cpu"
-    )
-    assert sb_aro["vram_under_40gib"] is True
-    assert sb_aro["sim_invariance_error"] is not None
 
-
-def test_modal_gpt_scaling_and_shape_bench(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_shape_benchmark_measures_sim_invariance_for_aro_only(
+    packed_corpus: tuple[Path, str],
 ) -> None:
-    data_root, subdir = _make_packed_test_corpus(tmp_path)
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(subdir)
+    sb_aro = run_modal_shape_benchmark.local(
+        spec.to_payload(),
+        warmup_steps=1,
+        timed_steps=1,
+        data_root=str(data_root),
+        device="cpu",
+    )
+    sim_err = sb_aro["sim_invariance_error"]
+    assert isinstance(sim_err, float)
+    assert sim_err <= 1e-6
+    assert sb_aro["num_params"] == cast("int", sb_aro["num_embedding_params"]) + cast(
+        "int", sb_aro["num_body_params"]
+    )
+    assert sb_aro["graph_parity_passed"] is True
+
+    gpt_spec = replace(
+        spec, model_kind="gpt", model_cfg=_TINY_GPT_CFG, precision="fp32"
+    )
+    sb_gpt = benchmark_scaling_shape(
+        gpt_spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cpu"
+    )
+    assert sb_gpt.sim_invariance_error is None
+
+
+def test_modal_segment_commits_volume_and_reloads_missing_resume(
+    tmp_path: Path, packed_corpus: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_root, subdir = packed_corpus
     out_root = tmp_path / "runs_gpt"
+    monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
+    # The Modal volume is a cloud boundary: a fake reload "syncs" a checkpoint written elsewhere.
+    commits: list[bool] = []
+    reloads: list[bool] = []
 
-    def _passthrough_compile(fn_or_mod: object) -> object:
-        return fn_or_mod
+    def _reload() -> None:
+        reloads.append(True)
+        _ = (out_root / "synced.pt").write_bytes(
+            (out_root / "gpt_mini" / "resume_latest.pt").read_bytes()
+        )
 
-    monkeypatch.setattr(torch, "compile", _passthrough_compile)
-    gpt_spec = ScalingJobSpec(
+    monkeypatch.setattr(
+        "aro.train.modal_train._runs_vol.commit", lambda: commits.append(True)
+    )
+    monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", _reload)
+    gpt_spec = _tiny_segment_spec(
+        subdir,
         run_name="gpt_mini",
         model_kind="gpt",
-        model_cfg={"vocab_size": 300, "max_seq_len": 8, "d_model": 16, "n_layers": 1, "n_heads": 2},
-        corpus_subdir=subdir,
+        model_cfg=_TINY_GPT_CFG,
         target_steps=2,
         segment_steps=2,
-        microbatch_size=2,
         grad_accum_steps=1,
-        seq_len=8,
-        warmup_steps=1,
         eval_every=2,
-        eval_batches=2,
         precision="fp32",
-        use_compile=True,
-        use_cuda_graph=False,
     )
-    committed: list[bool] = []
-    reloaded: list[bool] = []
-    monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", lambda: reloaded.append(True))
-    monkeypatch.setattr("aro.train.modal_train._runs_vol.commit", lambda: committed.append(True))
-    res_gpt = run_modal_scaling_segment.local(
+    res = run_modal_scaling_segment.local(
         gpt_spec.to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
         commit_volume=True,
     )
-    assert reloaded == []
-    assert committed == [True]
-    assert res_gpt["completed"] is True
+    assert res["completed"] is True
+    assert (commits, reloads) == ([True], [])
 
+    # Resuming from a checkpoint already present locally needs no reload.
     _ = run_modal_scaling_segment.local(
-        replace(gpt_spec, target_steps=3, segment_steps=1, resume_from="gpt_mini/resume_latest.pt").to_payload(),
+        replace(
+            gpt_spec,
+            target_steps=3,
+            segment_steps=1,
+            resume_from="gpt_mini/resume_latest.pt",
+        ).to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
         commit_volume=True,
     )
-    assert reloaded == []
-    assert len(committed) == 2
+    assert (len(commits), reloads) == (2, [])
 
-    def _reload_creates_missing() -> None:
-        reloaded.append(True)
-        _ = (out_root / "alias_resume.pt").write_bytes((out_root / "gpt_mini" / "resume_latest.pt").read_bytes())
-
-    monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", _reload_creates_missing)
-    _ = run_modal_scaling_segment.local(
-        replace(gpt_spec, target_steps=4, segment_steps=1, resume_from="alias_resume.pt").to_payload(),
+    # A missing resume checkpoint triggers a volume reload before training resumes.
+    res_synced = run_modal_scaling_segment.local(
+        replace(
+            gpt_spec, target_steps=4, segment_steps=1, resume_from="synced.pt"
+        ).to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
         commit_volume=True,
     )
-    assert reloaded == [True]
-    assert len(committed) == 3
+    assert (len(commits), reloads) == (3, [True])
+    assert res_synced["end_step"] == 4
 
     _ = run_modal_scaling_segment.local(
-        replace(gpt_spec, run_name="gpt_nocommit", use_compile=False).to_payload(),
+        replace(gpt_spec, run_name="gpt_nocommit").to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
         commit_volume=False,
     )
-    assert len(committed) == 3
-    sb_gpt = benchmark_scaling_shape(gpt_spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cpu")
-    assert sb_gpt.sim_invariance_error is None
-    _ = run_modal_shape_benchmark.local(
-        gpt_spec.to_payload(), warmup_steps=1, timed_steps=1, data_root=str(data_root), device="cpu"
-    )
-    assert len(committed) == 4
+    assert len(commits) == 3
 
 
-def _patch_mock_cuda_for_scaling(monkeypatch: pytest.MonkeyPatch) -> None:
-    @final
-    class _MockStream:
-        device: object
-
-        def __init__(self, device: object = None) -> None:
-            self.device = device
-
-        def wait_stream(self, _other: object) -> None:
-            return None
-
-    @final
-    class _MockGraph:
-        def replay(self) -> None:
-            return None
-
-    def _cur_stream(device: object = None) -> _MockStream:
-        return _MockStream(device)
-
-    def _ctx(_obj: object) -> nullcontext[None]:
-        return nullcontext()
-
-    def _noop(_d: object) -> None:
-        return None
-
-    def _gpu_name(_d: object) -> str:
-        return "Mock L40S"
-
-    def _gpu_mem(_d: object) -> int:
-        return 1024 * 1024 * 128
-
-    def _mock_rng_get(_d: object = None) -> torch.Tensor:
-        return torch.zeros(4, dtype=torch.uint8)
-
-    def _mock_rng_set(_state: torch.Tensor, device: object = None) -> None:
-        _ = device
-
-    orig_zeros = cast("Callable[..., torch.Tensor]", torch.zeros)
-    orig_to = cast("Callable[..., nn.Module]", torch.nn.Module.to)
-    orig_tensor_to = cast("Callable[..., torch.Tensor]", torch.Tensor.to)
-
-    def _cpu_zeros(*args: object, **kwargs: object) -> torch.Tensor:
-        if kwargs.get("device") == torch.device("cuda"):
-            kwargs["device"] = torch.device("cpu")
-        return orig_zeros(*args, **kwargs)
-
-    def _cpu_mod_to(self_mod: nn.Module, *args: object, **kwargs: object) -> nn.Module:
-        if kwargs.get("device") == torch.device("cuda"):
-            kwargs["device"] = torch.device("cpu")
-        return orig_to(self_mod, *args, **kwargs)
-
-    def _cpu_tensor_to(self_t: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
-        new_args = tuple(torch.device("cpu") if a == torch.device("cuda") else a for a in args)
-        if kwargs.get("device") == torch.device("cuda"):
-            kwargs["device"] = torch.device("cpu")
-        return orig_tensor_to(self_t, *new_args, **kwargs)
-
-    def _passthrough_compile(fn_or_mod: object) -> object:
-        return fn_or_mod
-
-    monkeypatch.setattr(torch.cuda, "Stream", _MockStream)
-    monkeypatch.setattr(torch.cuda, "current_stream", _cur_stream)
-    monkeypatch.setattr(torch.cuda, "stream", _ctx)
-    monkeypatch.setattr(torch.cuda, "CUDAGraph", _MockGraph)
-    monkeypatch.setattr(torch.cuda, "graph", _ctx)
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", _noop)
-    monkeypatch.setattr(torch.cuda, "get_device_name", _gpu_name)
-    monkeypatch.setattr(torch.cuda, "synchronize", _noop)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", _gpu_mem)
-    monkeypatch.setattr(torch.cuda, "max_memory_reserved", _gpu_mem)
-    monkeypatch.setattr(torch.cuda, "get_rng_state", _mock_rng_get)
-    monkeypatch.setattr(torch.cuda, "set_rng_state", _mock_rng_set)
-    monkeypatch.setattr(torch, "zeros", _cpu_zeros)
-    monkeypatch.setattr(torch.nn.Module, "to", _cpu_mod_to)
-    monkeypatch.setattr(torch.Tensor, "to", _cpu_tensor_to)
-    monkeypatch.setattr(torch, "compile", _passthrough_compile)
-
-
-def test_cuda_graph_accum_and_scaling_cuda_branches(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_compiled_modal_segment_persists_portable_compile_cache(
+    tmp_path: Path, packed_corpus: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    data_root, subdir = _make_packed_test_corpus(tmp_path)
-    out_root = tmp_path / "runs_cuda"
-    _patch_mock_cuda_for_scaling(monkeypatch)
-
-    spec = ScalingJobSpec(
-        run_name="cuda_accum",
-        model_kind="aro",
-        model_cfg=_tiny_aro_cfg(),
-        corpus_subdir=subdir,
-        target_steps=2,
-        segment_steps=1,
-        microbatch_size=2,
-        grad_accum_steps=2,
-        seq_len=8,
-        warmup_steps=1,
-        eval_every=1,
-        eval_batches=1,
-        use_cuda_graph=True,
-        use_compile=True,
+    data_root, subdir = packed_corpus
+    out_root = tmp_path / "runs_compiled"
+    monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
+    commits: list[bool] = []
+    monkeypatch.setattr(
+        "aro.train.modal_train._runs_vol.commit", lambda: commits.append(True)
     )
-    mod = init_scaling_model(spec)
-    opt = torch.optim.AdamW(mod.parameters(), lr=1e-3)
-    xb = torch.randint(0, 128, (2, 8))
-    yb = torch.randint(0, 128, (2, 8))
-    assert isinstance(mod, AROLanguageModel)
-    with pytest.raises(ValueError, match="grad_accum_steps"):
-        _ = CudaGraphStepRunner(mod.forward_loss, opt, (xb, yb), grad_accum_steps=0)
-    g_single = CudaGraphStepRunner(mod.forward_loss, opt, (xb, yb), grad_accum_steps=1)
-    assert g_single.forward_backward_accum([(xb, yb)]).ndim == 0
-    g_runner = CudaGraphStepRunner(mod.forward_loss, opt, (xb, yb), grad_accum_steps=2)
-    with pytest.raises(ValueError, match="Expected 2 microbatches"):
-        _ = g_runner.forward_backward_accum([(xb, yb)])
-    assert g_runner.forward_backward_accum([(xb, yb), (xb, yb)]).ndim == 0
-
-    sb_cuda = benchmark_scaling_shape(
-        replace(spec, freeze_embeddings=True),
-        data_root=data_root,
-        warmup_steps=1,
-        timed_steps=1,
-        device="cuda",
-    )
-    assert sb_cuda.use_cuda_graph is True
-    assert sb_cuda.peak_vram_mib == pytest.approx(128.0)
-
-    r1 = run_scaling_segment(spec, data_root=data_root, output_root=out_root, device="cuda")
-    assert r1.end_step == 1
-    r2 = run_scaling_segment(
-        replace(spec, resume_from="cuda_accum/resume_latest.pt"),
-        data_root=data_root,
-        output_root=out_root,
-        device="cuda",
-    )
-    assert r2.completed is True
-
-
-def test_scaling_runner_error_guards(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    data_root, subdir = _make_packed_test_corpus(tmp_path)
-    out_root = tmp_path / "runs_guards"
-    spec = ScalingJobSpec(
-        run_name="guard_run",
-        model_kind="aro",
-        model_cfg=_tiny_aro_cfg(),
-        corpus_subdir=subdir,
+    gpt_spec = _tiny_segment_spec(
+        subdir,
+        run_name="gpt_compiled",
+        model_kind="gpt",
+        model_cfg=_TINY_GPT_CFG,
         target_steps=1,
         segment_steps=1,
-        microbatch_size=2,
         grad_accum_steps=1,
-        seq_len=8,
+        eval_every=1,
+        eval_batches=1,
+        precision="fp32",
+        use_compile=True,
+    )
+    res = run_modal_scaling_segment.local(
+        gpt_spec.to_payload(),
+        data_root=str(data_root),
+        output_root=str(out_root),
+        device="cpu",
+        commit_volume=True,
+    )
+    eager = run_scaling_segment(
+        replace(gpt_spec, run_name="gpt_eager", use_compile=False),
+        data_root=data_root,
+        output_root=out_root,
+        device="cpu",
+    )
+    assert float(str(res["final_dev_nll"])) == pytest.approx(
+        eager.final_dev_nll, abs=1e-5
+    )
+    artifacts = list((out_root / ".compile_artifacts_strict").glob("*.bin"))
+    assert len(artifacts) == 1
+    assert artifacts[0].stat().st_size > 0
+    assert commits == [True]
+
+    # A compiled shape benchmark also commits the volume to persist compiler caches.
+    _ = run_modal_shape_benchmark.local(
+        gpt_spec.to_payload(),
+        warmup_steps=1,
+        timed_steps=1,
+        data_root=str(data_root),
+        device="cpu",
+    )
+    assert commits == [True, True]
+
+
+def test_cuda_graph_runner_rejects_non_positive_accumulation() -> None:
+    model = StandardGPTBaseline(
+        GPTConfig(vocab_size=16, max_seq_len=8, d_model=8, n_layers=1, n_heads=2)
+    )
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ids = torch.zeros((2, 4), dtype=torch.long)
+    with pytest.raises(ValueError, match="grad_accum_steps"):
+        _ = CudaGraphStepRunner(
+            lambda x, _y: model.forward(x).sum(), opt, (ids, ids), grad_accum_steps=0
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA Graph capture requires a CUDA device"
+)
+def test_cuda_graph_accumulation_matches_eager_training(
+    packed_corpus: tuple[Path, str],
+) -> None:
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(subdir, precision="fp32", use_cuda_graph=True)
+    report = benchmark_scaling_shape(
+        spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cuda"
+    )
+    assert report.use_cuda_graph is True
+    assert report.graph_parity_passed is True
+    assert report.peak_vram_mib > 0.0
+
+
+def test_resume_rejects_mismatched_tokenizer_corpus_or_reader(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    data_root, subdir = packed_corpus
+    out_root = tmp_path / "runs_guards"
+    spec = _tiny_segment_spec(
+        subdir,
+        run_name="guard_run",
+        target_steps=1,
+        segment_steps=1,
+        grad_accum_steps=1,
         warmup_steps=1,
         eval_every=1,
         eval_batches=1,
-        use_cuda_graph=False,
     )
-    _ = run_scaling_segment(spec, data_root=data_root, output_root=out_root, device="cpu")
+    _ = run_scaling_segment(
+        spec, data_root=data_root, output_root=out_root, device="cpu"
+    )
     saved = cast(
         "dict[str, object]",
-        torch.load(out_root / "guard_run" / "resume_latest.pt", map_location="cpu", weights_only=False),
+        torch.load(
+            out_root / "guard_run" / "resume_latest.pt",
+            map_location="cpu",
+            weights_only=False,
+        ),
     )
-    bad_tok_p = out_root / "bad_tok.pt"
-    torch.save({**saved, "tokenizer_hash": "bad"}, bad_tok_p)
-    with pytest.raises(ValueError, match="tokenizer_hash"):
-        _ = run_scaling_segment(replace(spec, resume_from="bad_tok.pt"), data_root=data_root, output_root=out_root, device="cpu")
-    bad_corp_p = out_root / "bad_corp.pt"
-    torch.save({**saved, "corpus_manifest_hash": "bad"}, bad_corp_p)
-    with pytest.raises(ValueError, match="corpus_manifest_hash"):
-        _ = run_scaling_segment(replace(spec, resume_from="bad_corp.pt"), data_root=data_root, output_root=out_root, device="cpu")
+    for field, match in (
+        ("tokenizer_hash", "tokenizer_hash"),
+        ("corpus_manifest_hash", "corpus_manifest_hash"),
+    ):
+        torch.save({**saved, field: "bad"}, out_root / f"bad_{field}.pt")
+        with pytest.raises(ValueError, match=match):
+            _ = run_scaling_segment(
+                replace(spec, resume_from=f"bad_{field}.pt"),
+                data_root=data_root,
+                output_root=out_root,
+                device="cpu",
+            )
     with pytest.raises(ValueError, match="batch_reader_mode"):
         _ = run_scaling_segment(
-            replace(spec, resume_from="guard_run/resume_latest.pt", batch_reader_mode="contiguous"),
+            replace(
+                spec,
+                resume_from="guard_run/resume_latest.pt",
+                batch_reader_mode="contiguous",
+            ),
             data_root=data_root,
             output_root=out_root,
             device="cpu",
         )
 
-    def _nan_step(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, torch.Tensor, float, int, int]:
-        return torch.tensor(float("nan")), torch.tensor(1.0), 1e-3, 16, 0
 
-    monkeypatch.setattr("aro.train.scaling_runner._execute_step_update", _nan_step)
+def test_divergent_training_fails_loudly(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(
+        subdir,
+        run_name="nan_run",
+        model_kind="gpt",
+        model_cfg=_TINY_GPT_CFG,
+        target_steps=2,
+        segment_steps=2,
+        grad_accum_steps=1,
+        warmup_steps=1,
+        eval_every=2,
+        eval_batches=1,
+        peak_lr=float("inf"),
+        precision="fp32",
+    )
     with pytest.raises(RuntimeError, match="Non-finite training state"):
-        _ = run_scaling_segment(replace(spec, run_name="nan_run"), data_root=data_root, output_root=out_root, device="cpu")
+        _ = run_scaling_segment(
+            spec, data_root=data_root, output_root=tmp_path, device="cpu"
+        )
 
-    def _ok_git(*_args: object, **_kwargs: object) -> str:
-        return "abc1234\n"
 
-    monkeypatch.setattr("aro.train.scaling_runner.subprocess.check_output", _ok_git)
-    assert current_git_revision() == "abc1234"
-
-    def _fail_git(*_args: object, **_kwargs: object) -> str:
-        raise OSError("no git")
-
-    monkeypatch.setattr("aro.train.scaling_runner.subprocess.check_output", _fail_git)
+def test_current_git_revision_outside_and_inside_a_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     assert current_git_revision() == "unknown"
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is not installed")
+    for cmd in (
+        ["init", "-q"],
+        [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ):
+        _ = subprocess.run([git, *cmd], check=True, cwd=tmp_path)  # noqa: S603
+    expected = subprocess.check_output(  # noqa: S603
+        [git, "rev-parse", "--short", "HEAD"], cwd=tmp_path, text=True
+    ).strip()
+    assert current_git_revision() == expected
+
+
+@pytest.mark.parametrize("size", [49152, 65536, 65537])
+def test_local_large_bpe_roundtrip(tmp_path: Path, size: int) -> None:
+    """Use a local tokenizer with a custom nonzero separator and the highest possible ID."""
+    vocab = {str(i): i for i in range(size - 2)}
+    vocab.update({"<end>": size - 2, "a": size - 1})
+    tok = Tokenizer(models.BPE(vocab, []))
+    cast("Callable[[int], None]", tok.enable_truncation)(1)
+    path = tmp_path / "tokenizer.json"
+    tok.save(str(path))
+    cfg = PackedCorpusConfig(
+        output_dir=tmp_path,
+        corpus_name="local",
+        tokenizer_path=path,
+        dev_tokens=0,
+        final_tokens=0,
+        max_train_tokens=9,
+        eod_marker="<end>",
+    )
+    manifest = pack_document_corpus(["aa"] * 3, cfg)
+    assert manifest.vocab_size == size
+    assert manifest.eod_token_id == size - 2
+    data = load_token_tensor(tmp_path / manifest.train.filename)
+    assert data.dtype == (torch.uint16 if size <= 65536 else torch.uint32)
+    x, y, _ = next_strided_packed_batch(data, 0, 1, 8)
+    assert x[(0, 0)].item() == size - 1
+    assert y[(0, 1)].item() == size - 2
+    assert torch.equal(x[:, 1:], y[:, :-1])
+
+
+def test_scaling_packed_eod_training(
+    packed_corpus: tuple[Path, str], tmp_path: Path
+) -> None:
+    root, subdir = packed_corpus
+    model_cfg = _tiny_aro_cfg() | {"eod_token_id": 0}
+    spec = _tiny_segment_spec(subdir, model_cfg=model_cfg, segment_steps=1)
+    _ = run_scaling_segment(spec, data_root=root, output_root=tmp_path, device="cpu")
+    wrong = replace(spec, model_cfg=model_cfg | {"eod_token_id": 1})
+    with pytest.raises(ValueError, match="EOD"):
+        _ = run_scaling_segment(
+            wrong, data_root=root, output_root=tmp_path, device="cpu"
+        )

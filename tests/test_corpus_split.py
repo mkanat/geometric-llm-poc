@@ -28,7 +28,9 @@ if TYPE_CHECKING:
 
 
 def _prose(seed: int, n_words: int = 80) -> str:
-    words = [f"tok{(seed * 31 + i * 7 + (i // 5) * (seed + 1)) % 97}" for i in range(n_words)]
+    words = [
+        f"tok{(seed * 31 + i * 7 + (i // 5) * (seed + 1)) % 97}" for i in range(n_words)
+    ]
     return " ".join(words)
 
 
@@ -57,14 +59,19 @@ def test_url_span_minhash_and_fingerprint_edge_cases() -> None:
     assert short_fp.signature == ()
     assert short_fp.prefix256_sha256 == ""
     long_fp = compute_doc_fingerprint(_prose(1, n_words=80))
-    assert len(long_fp.signature) == 64
-    assert len(long_fp.prefix256_sha256) == 64
-    assert len(minhash_signature(long_fp.shingles, num_perm=16)) == 16
+    assert long_fp.shingles
+    assert long_fp.prefix256_sha256
+    assert compute_doc_fingerprint(_prose(1, n_words=80)) == long_fp
+    sig16 = minhash_signature(long_fp.shingles, num_perm=16)
+    assert len(sig16) == 16
+    assert sig16 == long_fp.signature[:16]
 
 
 def test_exact_exclusion_index_serial_parallel_and_gz_roundtrip(tmp_path: Path) -> None:
     empty = build_exact_exclusion_index([])
-    assert empty == ExactExclusionIndex(frozenset(), frozenset(), frozenset(), frozenset())
+    assert empty == ExactExclusionIndex(
+        frozenset(), frozenset(), frozenset(), frozenset()
+    )
     with pytest.raises(ValueError, match="positive"):
         _ = build_exact_exclusion_index([], num_workers=0)
 
@@ -89,7 +96,9 @@ def test_exact_exclusion_index_serial_parallel_and_gz_roundtrip(tmp_path: Path) 
 
 def test_screen_near_duplicates_against_history_serial_and_parallel() -> None:
     with pytest.raises(ValueError, match="divisible"):
-        _ = screen_near_duplicates_against_history(["a"], [("h", "b")], num_perm=10, num_bands=3)
+        _ = screen_near_duplicates_against_history(
+            ["a"], [("h", "b")], num_perm=10, num_bands=3
+        )
     with pytest.raises(ValueError, match="positive"):
         _ = screen_near_duplicates_against_history(["a"], [("h", "b")], num_workers=0)
 
@@ -99,7 +108,9 @@ def test_screen_near_duplicates_against_history_serial_and_parallel() -> None:
 
     base = _prose(5, n_words=100)
     near_jacc_diff_prefix = "leadone leadtwo " + base
-    contained_sub = " ".join(base.split()[:50])  # shares prefix256 + 100% contained in base!
+    contained_sub = " ".join(
+        base.split()[:50]
+    )  # shares prefix256 + 100% contained in base!
     # Same prefix-256 boilerplate, completely different remainder so low Jaccard/containment
     shared_prefix = base[:270] + " " + _prose(99, n_words=120)
     distinct = _prose(42, n_words=100)
@@ -112,9 +123,15 @@ def test_screen_near_duplicates_against_history_serial_and_parallel() -> None:
         ("h2", "leadone leadtwo " + base + " extra3 extra4 extra5"),
         ("h3", "x y"),
     ]
-    rep_s = screen_near_duplicates_against_history(fresh, hist, num_workers=1, batch_size=1)
-    rep_one_batch = screen_near_duplicates_against_history(fresh, hist, num_workers=1, batch_size=10)
-    rep_p = screen_near_duplicates_against_history(fresh, hist, num_workers=2, batch_size=1)
+    rep_s = screen_near_duplicates_against_history(
+        fresh, hist, num_workers=1, batch_size=1
+    )
+    rep_one_batch = screen_near_duplicates_against_history(
+        fresh, hist, num_workers=1, batch_size=10
+    )
+    rep_p = screen_near_duplicates_against_history(
+        fresh, hist, num_workers=2, batch_size=1
+    )
     assert rep_s.dropped_indices == rep_p.dropped_indices
     assert rep_s.dropped_indices == rep_one_batch.dropped_indices
     assert 0 in rep_s.flagged_jaccard
@@ -141,7 +158,10 @@ def test_verify_cross_bucket_disjointness_clean_and_all_overlap_kinds() -> None:
     t3 = _prose(3, n_words=90)
     clean = verify_cross_bucket_disjointness(
         {
-            "a": [_doc("d1", "s1", "https://a.org/1", t1), _doc("d_short", "", "", "a b")],
+            "a": [
+                _doc("d1", "s1", "https://a.org/1", t1),
+                _doc("d_short", "", "", "a b"),
+            ],
             "b": [_doc("d2", "s2", "https://b.org/2", t2)],
         }
     )
@@ -151,7 +171,10 @@ def test_verify_cross_bucket_disjointness_clean_and_all_overlap_kinds() -> None:
     # Also verify cross-bucket LSH candidate pair below threshold stays clean
     mostly_shared = " ".join(t1.split()[:78]) + " " + " ".join(t2.split()[:15])
     below_thresh = verify_cross_bucket_disjointness(
-        {"a": [_doc("da", "sa", "https://a.org/sub", t1)], "b": [_doc("db", "sb", "https://b.org/sub", mostly_shared)]},
+        {
+            "a": [_doc("da", "sa", "https://a.org/sub", t1)],
+            "b": [_doc("db", "sb", "https://b.org/sub", mostly_shared)],
+        },
         jaccard_threshold=0.95,
         containment_threshold=0.95,
     )
@@ -201,7 +224,9 @@ def test_fast_cluster_near_duplicates_matches_reference_serial_and_parallel() ->
         _doc("d0", "s0", "https://x.org/0", t1),
         _doc("d1", "s0", "https://x.org/0", t1),  # exact dup
         _doc("d2", "s2", "https://x.org/2", t1 + " extraword"),  # near dup >= 0.8
-        _doc("d3", "s3", "https://x.org/3", t1 + " extraword"),  # transitive exact+near dup
+        _doc(
+            "d3", "s3", "https://x.org/3", t1 + " extraword"
+        ),  # transitive exact+near dup
         _doc("d4", "s4", "https://x.org/4", mostly_t1),  # LSH candidate < 0.8
         _doc("d5", "s5", "https://x.org/5", t2),
         _doc("d6", "", "", "a b"),

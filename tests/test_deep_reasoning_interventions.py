@@ -22,7 +22,8 @@ from aro.train.deep_reasoning_interventions import (
 )
 
 if TYPE_CHECKING:
-    from aro.train.deep_reasoning_interventions import ControlKind
+    from aro.data.deep_reasoning_oracle import CounterfactualGroup
+    from aro.train.deep_reasoning_interventions import ControlKind, InterventionTarget
 
 _TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer.json"
 
@@ -35,6 +36,7 @@ def _tiny_coexist_model(
     n_rounds: int = 2,
     n_hops: int = 1,
 ) -> AROLanguageModel:
+    _ = torch.default_generator.manual_seed(0)
     cfg = AROLMConfig(
         vocab_size=vocab_size,
         spatial_dim=4,
@@ -71,14 +73,21 @@ def _tiny_coexist_model(
 def test_trace_exact_equivalence_and_causality() -> None:
     tok = Tokenizer.from_file(str(_TOKENIZER_PATH))
     model = _tiny_coexist_model(tok.get_vocab_size())
-    ids = torch.tensor([tok.encode("The dog chased the cat. What did the dog chase?").ids], dtype=torch.long)
+    ids = torch.tensor(
+        [tok.encode("The dog chased the cat. What did the dog chase?").ids],
+        dtype=torch.long,
+    )
 
     # Exact trace-derived final_pts equivalence to forward_with_workspace & forward_pure_probs
     tr_out = run_contextual_branch_trace(model, ids)
     assert tr_out.struct_points is not None
-    logp_fwd = to_lm_log_probs(model.forward(ids), already_log_probs=model.outputs_log_probs)
+    logp_fwd = to_lm_log_probs(
+        model.forward(ids), already_log_probs=model.outputs_log_probs
+    )
     assert torch.allclose(logp_fwd.exp(), model.forward_pure_probs(ids), atol=1e-5)
-    assert torch.allclose(tr_out.final_pts, model.forward_with_workspace(ids).predicted_points, atol=1e-5)
+    assert torch.allclose(
+        tr_out.final_pts, model.forward_with_workspace(ids).predicted_points, atol=1e-5
+    )
 
     # Strict causality: mutating future tokens must not change prefix predictions or round states
     ids_mut = ids.clone()
@@ -86,70 +95,112 @@ def test_trace_exact_equivalence_and_causality() -> None:
     ids_mut[:, prefix_len:] = (ids_mut[:, prefix_len:] + 7) % tok.get_vocab_size()
     tr_a = run_contextual_branch_trace(model, ids)
     tr_b = run_contextual_branch_trace(model, ids_mut)
-    assert torch.allclose(tr_a.final_pts[:, :prefix_len], tr_b.final_pts[:, :prefix_len], atol=1e-5)
-    for st_a, st_b in zip(tr_a.trace.round_states, tr_b.trace.round_states, strict=True):
-        assert torch.allclose(st_a.referent[:, :prefix_len], st_b.referent[:, :prefix_len], atol=1e-5)
-        assert torch.allclose(st_a.partner[:, :prefix_len], st_b.partner[:, :prefix_len], atol=1e-5)
+    assert torch.allclose(
+        tr_a.final_pts[:, :prefix_len], tr_b.final_pts[:, :prefix_len], atol=1e-5
+    )
+    for st_a, st_b in zip(
+        tr_a.trace.round_states, tr_b.trace.round_states, strict=True
+    ):
+        assert torch.allclose(
+            st_a.referent[:, :prefix_len], st_b.referent[:, :prefix_len], atol=1e-5
+        )
+        assert torch.allclose(
+            st_a.partner[:, :prefix_len], st_b.partner[:, :prefix_len], atol=1e-5
+        )
 
 
-def test_clone_overrides_and_flat_only_guard() -> None:
+def test_clone_overrides_are_independent_of_the_original() -> None:
     tok = Tokenizer.from_file(str(_TOKENIZER_PATH))
     model = _tiny_coexist_model(tok.get_vocab_size())
-    c_no_flat = clone_model_with_overrides(model, witness_hops=0, use_contextual_struct=False)
-    assert model.cfg.witness_hops == 1
-    assert model.cfg.recursive_use_contextual_struct is True
-    assert c_no_flat.cfg.witness_hops == 0
-    assert c_no_flat.cfg.recursive_use_contextual_struct is False
+    ids = torch.tensor([tok.encode("The dog chased the cat.").ids], dtype=torch.long)
+    with torch.no_grad():
+        ref_out = model.forward(ids)
+
     c_same = clone_model_with_overrides(model)
-    assert c_same.cfg.witness_hops == 1
-    assert c_same.cfg.recursive_use_contextual_struct is True
+    with torch.no_grad():
+        torch.testing.assert_close(c_same.forward(ids), ref_out, rtol=0.0, atol=0.0)
+        _ = c_same.token_emb.add_(1.0)
+        torch.testing.assert_close(model.forward(ids), ref_out, rtol=0.0, atol=0.0)
+
+    c_no_flat = clone_model_with_overrides(
+        model, witness_hops=0, use_contextual_struct=False
+    )
+    assert (
+        c_no_flat.cfg.witness_hops,
+        c_no_flat.cfg.recursive_use_contextual_struct,
+    ) == (0, False)
+    assert (model.cfg.witness_hops, model.cfg.recursive_use_contextual_struct) == (
+        1,
+        True,
+    )
 
     flat_only = _tiny_coexist_model(tok.get_vocab_size(), use_recursive=False)
-    ids = torch.tensor([tok.encode("The dog chased the cat.").ids], dtype=torch.long)
     with pytest.raises(ValueError, match="RecursiveMediatorBranch"):
         _ = run_contextual_branch_trace(flat_only, ids)
 
 
-def test_collect_trace_telemetry_all_branches() -> None:
+def test_trace_telemetry_degenerate_depths_report_zero() -> None:
     tok = Tokenizer.from_file(str(_TOKENIZER_PATH))
     suite = build_deep_reasoning_suite(
-        DeepSuiteConfig("compositional_joins", split="template_transfer", num_groups=1, difficulty=2, seed=5),
+        DeepSuiteConfig(
+            "compositional_joins",
+            split="template_transfer",
+            num_groups=1,
+            difficulty=2,
+            seed=5,
+        ),
         tok,
     )
     exs = suite.groups[0].examples
 
-    model = _tiny_coexist_model(tok.get_vocab_size(), use_boundary=True, n_rounds=2, n_hops=2)
+    model = _tiny_coexist_model(
+        tok.get_vocab_size(), use_boundary=True, n_rounds=2, n_hops=2
+    )
     with pytest.raises(ValueError, match="non-empty"):
         _ = collect_trace_telemetry(model, tok, ())
 
-    t_h2 = collect_trace_telemetry(model, tok, exs, options=RecursiveRunOptions(n_rounds=2, n_hops=2))
+    t_h2 = collect_trace_telemetry(
+        model, tok, exs, options=RecursiveRunOptions(n_rounds=2, n_hops=2)
+    )
     assert t_h2.num_examples == len(exs)
-    assert 0.0 <= t_h2.immediate_reversal_mass <= 1.0
-    assert 0.0 <= t_h2.boundary_start_prob <= 1.0
+    assert t_h2.mean_dir_fwd + t_h2.mean_dir_inv == pytest.approx(1.0, abs=1e-5)
 
-    t_h1 = collect_trace_telemetry(model, tok, exs, options=RecursiveRunOptions(n_rounds=2, n_hops=1))
+    # Immediate reversal needs two hops.
+    t_h1 = collect_trace_telemetry(
+        model, tok, exs, options=RecursiveRunOptions(n_rounds=2, n_hops=1)
+    )
     assert t_h1.immediate_reversal_mass == pytest.approx(0.0)
-    t_h0 = collect_trace_telemetry(model, tok, exs, options=RecursiveRunOptions(n_rounds=0, n_hops=0))
+    # Without rounds or hops there is no trace to attribute mass or referents to.
+    t_h0 = collect_trace_telemetry(
+        model, tok, exs, options=RecursiveRunOptions(n_rounds=0, n_hops=0)
+    )
     assert t_h0.supporting_clause_mass == pytest.approx(0.0)
     assert t_h0.query_referent_identity_acc == pytest.approx(0.0)
 
-    model_no_bnd = _tiny_coexist_model(tok.get_vocab_size(), use_boundary=False, n_rounds=1, n_hops=1)
+    # Multi-token query entities and out-of-range fact boundaries are scored as misses.
     ex_mod = replace(
         exs[0],
         supporting_token_spans=(),
         fact_prefix_tokens=9999,
-        world=replace(exs[0].world, query=replace(exs[0].world.query, start_entity="two words")),
+        world=replace(
+            exs[0].world, query=replace(exs[0].world.query, start_entity="two words")
+        ),
+    )
+    model_no_bnd = _tiny_coexist_model(
+        tok.get_vocab_size(), use_boundary=False, n_rounds=1, n_hops=1
     )
     t_nb = collect_trace_telemetry(model_no_bnd, tok, (ex_mod,))
     assert t_nb.boundary_start_prob == pytest.approx(0.0)
     assert t_nb.supporting_clause_mass == pytest.approx(0.0)
     assert t_nb.query_referent_identity_acc == pytest.approx(0.0)
-
     t_oob = collect_trace_telemetry(model, tok, (ex_mod,))
     assert t_oob.boundary_start_prob == pytest.approx(0.0)
 
 
-def test_causal_donor_interventions_and_all_negative_controls() -> None:
+@pytest.fixture(scope="module")
+def donor_setup() -> tuple[
+    Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]
+]:
     tok = Tokenizer.from_file(str(_TOKENIZER_PATH))
     model = _tiny_coexist_model(tok.get_vocab_size(), n_rounds=2, n_hops=1)
     suite = build_deep_reasoning_suite(
@@ -157,112 +208,181 @@ def test_causal_donor_interventions_and_all_negative_controls() -> None:
             "distributed_composition",
             split="template_transfer",
             num_groups=2,
-            difficulty=2,
+            difficulty=3,
             target_length=80,
             seed=9,
         ),
         tok,
     )
+    return tok, model, suite.groups
 
+
+def _with_foil_flipped_twin(
+    group: CounterfactualGroup,
+) -> tuple[CounterfactualGroup, CounterfactualGroup]:
+    """Pair `group` with a copy whose first example has its correct and foil answers swapped."""
+    e0 = group.examples[0]
+    flipped = replace(
+        group,
+        group_id=f"{group.group_id}_flipped",
+        examples=(
+            replace(
+                e0, correct_token_id=e0.foil_token_id, foil_token_id=e0.correct_token_id
+            ),
+            *group.examples[1:],
+        ),
+    )
+    return group, flipped
+
+
+def test_causal_donor_requires_recursive_branch(
+    donor_setup: tuple[Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]],
+) -> None:
+    tok, _, groups = donor_setup
     with pytest.raises(ValueError, match="RecursiveMediatorBranch"):
         _ = run_causal_donor_interventions(
             _tiny_coexist_model(tok.get_vocab_size(), use_recursive=False),
             tok,
-            suite.groups,
+            groups,
             InterventionSpec("counterfactual_donor", 0, "all_points", "supporting"),
         )
 
-    # Guarantee one group has m_base > 0 and one has m_base <= 0 by pairing g0 with a foil-flipped copy of g0
-    g0 = suite.groups[0]
-    g0_e0 = g0.examples[0]
-    groups = (
-        g0,
-        replace(
-            g0,
-            group_id="g0_flipped",
-            examples=(
-                replace(g0_e0, correct_token_id=g0_e0.foil_token_id, foil_token_id=g0_e0.correct_token_id),
-                *g0.examples[1:],
-            ),
-        ),
-    )
 
+def test_self_swap_is_a_no_op_and_counterfactual_donor_moves_margin(
+    donor_setup: tuple[Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]],
+) -> None:
+    tok, model, groups = donor_setup
+    # One base margin is positive and the other negative.
     self_res = run_causal_donor_interventions(
-        model, tok, groups, InterventionSpec("self_swap", 0, "all_points", "supporting")
+        model,
+        tok,
+        _with_foil_flipped_twin(groups[0]),
+        InterventionSpec("self_swap", 0, "all_points", "supporting"),
     )
     assert self_res.n_total == 2
+    assert self_res.n_base_correct == 1
     assert self_res.mean_donor_margin_shift == pytest.approx(0.0, abs=1e-5)
+    assert self_res.unconditional_flip_rate == pytest.approx(0.5)
+    assert self_res.conditional_flip_rate_given_correct == pytest.approx(0.0)
 
-    controls: tuple[tuple[ControlKind, str, str], ...] = (
-        ("counterfactual_donor", "referent_partner", "supporting"),
-        ("counterfactual_donor", "all_points", "intermediate"),
-        ("counterfactual_donor", "referent", "query"),
-        ("irrelevant_clause", "all_points", "supporting"),
-        ("same_answer_donor", "all_points", "supporting"),
-        ("unrelated_matched_role", "all_points", "supporting"),
-        ("unrelated_matched_span", "all_points", "supporting"),
-        ("unrelated_matched_span", "all_points", "intermediate"),
+    cf_res = run_causal_donor_interventions(
+        model,
+        tok,
+        groups,
+        InterventionSpec("counterfactual_donor", 0, "all_points", "supporting"),
     )
-    for ck, fields_name, target in controls:
-        t_lit = "supporting" if target == "supporting" else ("intermediate" if target == "intermediate" else "query")
-        res = run_causal_donor_interventions(model, tok, groups, InterventionSpec(ck, 0, fields_name, t_lit))
-        assert 0.0 <= res.unconditional_flip_rate <= 1.0
-        assert 0.0 <= res.conditional_flip_rate_given_correct <= 1.0
+    assert cf_res.n_total == len(groups)
+    assert abs(cf_res.mean_donor_margin_shift) > 1e-5
 
-    # Exercise matched-span fallback branches (same length but different span; and length mismatch fallback)
-    g1_diff_span = replace(
+
+@pytest.mark.parametrize(
+    ("control", "fields_name", "target", "eff_target"),
+    [
+        ("counterfactual_donor", "referent_partner", "supporting", "supporting"),
+        ("counterfactual_donor", "all_points", "intermediate", "intermediate"),
+        ("counterfactual_donor", "referent", "query", "query"),
+        ("irrelevant_clause", "all_points", "supporting", "irrelevant"),
+        ("same_answer_donor", "all_points", "supporting", "supporting"),
+        ("unrelated_matched_role", "all_points", "supporting", "irrelevant"),
+        ("unrelated_matched_span", "all_points", "supporting", "supporting"),
+        ("unrelated_matched_span", "all_points", "intermediate", "intermediate"),
+    ],
+)
+def test_controls_score_every_group_with_antisymmetric_margin_shift(
+    donor_setup: tuple[Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]],
+    control: ControlKind,
+    fields_name: str,
+    target: InterventionTarget,
+    eff_target: InterventionTarget,
+) -> None:
+    tok, model, groups = donor_setup
+    pair = _with_foil_flipped_twin(groups[0])
+    res = run_causal_donor_interventions(
+        model, tok, pair, InterventionSpec(control, 0, fields_name, target)
+    )
+    assert res.position_target == eff_target
+    assert res.n_total == 2
+    assert res.n_base_correct == 1
+    # Swapping correct and foil negates both margins, so the two shifts cancel exactly.
+    assert res.mean_donor_margin_shift == pytest.approx(0.0, abs=1e-6)
+
+
+def test_matched_span_donor_falls_back_when_no_exact_span_match(
+    donor_setup: tuple[Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]],
+) -> None:
+    tok, model, groups = donor_setup
+    g0 = groups[0]
+    g0_e0 = g0.examples[0]
+    spec = InterventionSpec("unrelated_matched_span", 0, "all_points", "supporting")
+    # Same declared length but different spans: the length-matched candidate is used.
+    diff_span = replace(
         g0,
         group_id="g1_diff_span",
         examples=(
-            replace(g0_e0, supporting_token_spans=((0, 1),), intermediate_token_spans=((0, 1),)),
-            *g0.examples[1:],
+            replace(
+                g0_e0,
+                supporting_token_spans=((0, 1),),
+                intermediate_token_spans=((0, 1),),
+            ),
         ),
     )
-    g1_diff_len = replace(
+    assert (
+        run_causal_donor_interventions(model, tok, (g0, diff_span), spec).n_total == 2
+    )
+    # No declared-length match at all: the next group's first example is used.
+    diff_len = replace(
         g0,
         group_id="g1_diff_len",
-        examples=tuple(replace(e, total_tokens=e.total_tokens + 99) for e in g0.examples),
+        examples=tuple(
+            replace(e, total_tokens=e.total_tokens + 99) for e in g0.examples
+        ),
     )
-    _ = run_causal_donor_interventions(
-        model,
-        tok,
-        (g0, replace(g1_diff_span, examples=(g1_diff_span.examples[0],))),
-        InterventionSpec("unrelated_matched_span", 0, "all_points", "supporting"),
-    )
-    _ = run_causal_donor_interventions(
-        model,
-        tok,
-        (g0, g1_diff_len),
-        InterventionSpec("unrelated_matched_span", 0, "all_points", "supporting"),
-    )
+    assert run_causal_donor_interventions(model, tok, (g0, diff_len), spec).n_total == 2
 
 
-def test_causal_donor_skip_branches() -> None:
-    tok = Tokenizer.from_file(str(_TOKENIZER_PATH))
-    model = _tiny_coexist_model(tok.get_vocab_size(), n_rounds=2, n_hops=1)
-    suite = build_deep_reasoning_suite(
-        DeepSuiteConfig("distributed_composition", split="template_transfer", num_groups=1, difficulty=2, target_length=80, seed=9),
-        tok,
-    )
-    g0 = suite.groups[0]
-    assert (
-        run_causal_donor_interventions(model, tok, (g0,), InterventionSpec("self_swap", 9, "all_points", "supporting")).n_total
-        == 0
-    )
-    g_no_span = replace(g0, examples=(replace(g0.examples[0], intermediate_token_spans=()), g0.examples[1]))
+def test_causal_donor_skips_unswappable_groups(
+    donor_setup: tuple[Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]],
+) -> None:
+    tok, model, groups = donor_setup
+    g0 = groups[0]
+    # Round index beyond the trace depth.
     assert (
         run_causal_donor_interventions(
-            model, tok, (g_no_span,), InterventionSpec("self_swap", 0, "all_points", "intermediate")
+            model,
+            tok,
+            (g0,),
+            InterventionSpec("self_swap", 9, "all_points", "supporting"),
         ).n_total
         == 0
     )
-    g_len_mismatch = replace(
+    # Empty target span.
+    g_no_span = replace(
         g0,
-        examples=(g0.examples[0], replace(g0.examples[1], prompt=g0.examples[1].prompt + " extra words here")),
+        examples=(replace(g0.examples[0], intermediate_token_spans=()), g0.examples[1]),
     )
     assert (
         run_causal_donor_interventions(
-            model, tok, (g_len_mismatch,), InterventionSpec("unrelated_matched_role", 0, "all_points", "supporting")
+            model,
+            tok,
+            (g_no_span,),
+            InterventionSpec("self_swap", 0, "all_points", "intermediate"),
+        ).n_total
+        == 0
+    )
+    # Donor prompt with a different token length cannot be aligned position-by-position.
+    g_len_mismatch = replace(
+        g0,
+        examples=(
+            g0.examples[0],
+            replace(g0.examples[1], prompt=g0.examples[1].prompt + " extra words here"),
+        ),
+    )
+    assert (
+        run_causal_donor_interventions(
+            model,
+            tok,
+            (g_len_mismatch,),
+            InterventionSpec("unrelated_matched_role", 0, "all_points", "supporting"),
         ).n_total
         == 0
     )

@@ -56,12 +56,23 @@ def test_verify_trained_static_parity_v2_input_guards_and_tensor_pair_failure() 
     with pytest.raises(ValueError, match="non-empty"):
         _ = verify_trained_static_parity_v2(model, {})
     with pytest.raises(ValueError, match="sequence length"):
-        _ = verify_trained_static_parity_v2(model, {"l1": torch.zeros((2, 1), dtype=torch.long)})
+        _ = verify_trained_static_parity_v2(
+            model, {"l1": torch.zeros((2, 1), dtype=torch.long)}
+        )
 
-    bad_cfg = AROLMConfig(vocab_size=32, spatial_dim=4, num_channels=4, n_layers=1, n_heads=2, use_recursive_mediator=True)
+    bad_cfg = AROLMConfig(
+        vocab_size=32,
+        spatial_dim=4,
+        num_channels=4,
+        n_layers=1,
+        n_heads=2,
+        use_recursive_mediator=True,
+    )
     rec_model = AROLanguageModel(bad_cfg)
     with pytest.raises(ValueError, match="StaticInferenceSession"):
-        _ = verify_trained_static_parity_v2(rec_model, {"l8": torch.zeros((2, 8), dtype=torch.long)})
+        _ = verify_trained_static_parity_v2(
+            rec_model, {"l8": torch.zeros((2, 8), dtype=torch.long)}
+        )
 
     t = torch.ones((1, 2, 4), dtype=torch.float32)
     ok, p_err, lp_err, s_err = tensor_pair_errors(
@@ -75,25 +86,43 @@ def test_verify_trained_static_parity_v2_input_guards_and_tensor_pair_failure() 
 
 def test_validate_static_parity_v2_payload_catches_all_defects() -> None:
     model = _tiny_wf_model()
-    good = verify_trained_static_parity_v2(model, {"l16": torch.randint(0, 32, (2, 16))}, tail_len=6)
+    good = verify_trained_static_parity_v2(
+        model, {"l16": torch.randint(0, 32, (2, 16))}, tail_len=6
+    )
 
     # Wrong version, passed=False, missing tiers
-    errs_empty = validate_static_parity_v2_payload({"contract_version": "old", "passed": False})
+    errs_empty = validate_static_parity_v2_payload(
+        {"contract_version": "old", "passed": False}
+    )
     assert len(errs_empty) >= 4
 
     # Missing witness_off dict and missing length
     bad_w = copy.deepcopy(good)
     del cast("dict[str, object]", bad_w["fp64"])["witness_off"]
-    del cast("dict[str, object]", cast("dict[str, object]", bad_w["fp32"])["witness_on"])["l16"]
+    del cast(
+        "dict[str, object]", cast("dict[str, object]", bad_w["fp32"])["witness_on"]
+    )["l16"]
     errs_w = validate_static_parity_v2_payload(bad_w, required_lengths=("l16",))
     assert any("fp64.witness_off" in e for e in errs_w)
     assert any("fp32.witness_on.l16" in e for e in errs_w)
 
     # Non-finite residual, threshold exceeded, bad MAE
     bad_vals = copy.deepcopy(good)
-    c64 = cast("dict[str, object]", cast("dict[str, object]", cast("dict[str, object]", bad_vals["fp64"])["witness_on"])["l16"])
+    c64 = cast(
+        "dict[str, object]",
+        cast(
+            "dict[str, object]",
+            cast("dict[str, object]", bad_vals["fp64"])["witness_on"],
+        )["l16"],
+    )
     c64["max_prob_err"] = float("nan")
-    c32 = cast("dict[str, object]", cast("dict[str, object]", cast("dict[str, object]", bad_vals["fp32"])["witness_on"])["l16"])
+    c32 = cast(
+        "dict[str, object]",
+        cast(
+            "dict[str, object]",
+            cast("dict[str, object]", bad_vals["fp32"])["witness_on"],
+        )["l16"],
+    )
     c32["max_prob_err"] = 1.0
     c32["target_nll_mean_abs"] = 1.0
     errs_v = validate_static_parity_v2_payload(bad_vals, required_lengths=("l16",))

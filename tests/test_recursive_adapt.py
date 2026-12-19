@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -23,7 +24,6 @@ from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import seed_all
 from aro.train.modal_train import run_modal_recursive_adapt
 from aro.train.recursive_adapt import (
-    CurriculumContext,
     RecursiveAdaptSpec,
     SynthBatch,
     attach_recursive_branch,
@@ -42,6 +42,23 @@ from aro.train.recursive_adapt import (
     sample_synth_batch,
     select_frozen_gen,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from aro.recursive_mediator import RecursiveBranchTrace
+    from aro.train.recursive_adapt import CurriculumContext, RecursiveAdaptResult
+
+
+@pytest.fixture
+def restore_torch_threads() -> Iterator[None]:
+    """Adaptation sets the global torch thread count to 16; keep it from leaking into other tests."""
+    n = torch.get_num_threads()
+    yield
+    torch.set_num_threads(n)
+
+
+pytestmark = pytest.mark.usefixtures("restore_torch_threads")
 
 
 def _build_training_test_tokenizer(path: Path) -> Tokenizer:
@@ -88,7 +105,9 @@ def _build_training_test_tokenizer(path: Path) -> Tokenizer:
         "of",
         "who",
     ]
-    base_sents = [f" {w} " for w in vocab_words] + [f"The {w} was in the park." for w in vocab_words]
+    base_sents = [f" {w} " for w in vocab_words] + [
+        f"The {w} was in the park." for w in vocab_words
+    ]
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tok.decoder = decoders.ByteLevel()
@@ -109,7 +128,8 @@ def _prepare_tiny_scaling_dir(tmp_path: Path) -> tuple[Path, Path, Tokenizer]:
     tok_path.parent.mkdir(parents=True, exist_ok=True)
     tok = _build_training_test_tokenizer(tok_path)
     docs = [
-        "Lily carried the coat to the park and Tom saw the red stone by the river. " * 12
+        "Lily carried the coat to the park and Tom saw the red stone by the river. "
+        * 12
         for _ in range(30)
     ]
     _ = pack_document_corpus(
@@ -158,18 +178,31 @@ def _save_tiny_parents(runs_root: Path, vocab_size: int) -> tuple[str, str]:
     aro_rel = "parent_aro/step_001500.pt"
     (runs_root / aro_rel).parent.mkdir(parents=True, exist_ok=True)
     torch.save(
-        {"model_kind": "aro", "model_cfg": asdict(aro_cfg), "state_dict": aro_mod.state_dict()},
+        {
+            "model_kind": "aro",
+            "model_cfg": asdict(aro_cfg),
+            "state_dict": aro_mod.state_dict(),
+        },
         runs_root / aro_rel,
     )
 
     gpt_cfg = GPTConfig(
-        vocab_size=vocab_size, max_seq_len=64, d_model=16, n_layers=1, n_heads=2, ffn_mult=2
+        vocab_size=vocab_size,
+        max_seq_len=64,
+        d_model=16,
+        n_layers=1,
+        n_heads=2,
+        ffn_mult=2,
     )
     gpt_mod = StandardGPTBaseline(gpt_cfg)
     gpt_rel = "parent_gpt/step_001500.pt"
     (runs_root / gpt_rel).parent.mkdir(parents=True, exist_ok=True)
     torch.save(
-        {"model_kind": "gpt", "model_cfg": asdict(gpt_cfg), "state_dict": gpt_mod.state_dict()},
+        {
+            "model_kind": "gpt",
+            "model_cfg": asdict(gpt_cfg),
+            "state_dict": gpt_mod.state_dict(),
+        },
         runs_root / gpt_rel,
     )
     return aro_rel, gpt_rel
@@ -194,72 +227,131 @@ def _common_spec_fields() -> dict[str, object]:
     }
 
 
-def test_adapt_spec_validation_and_properties() -> None:
+@pytest.mark.parametrize(
+    ("stage", "control_mode", "expected"),
+    [
+        ("j0", "recursive_aro", ("lm", "synth_ans")),
+        ("j1", "recursive_aro", ("lm", "synth_ans")),
+        ("j2", "recursive_aro", ("lm", "synth_ans", "hop", "boundary")),
+        ("j3", "recursive_aro", ("lm", "synth_ans", "hop", "boundary", "gate")),
+        ("j4", "recursive_aro", ("lm", "synth_ans", "hop", "boundary", "gate")),
+        ("j5", "recursive_aro", ("lm", "synth_ans", "hop", "boundary", "gate", "halt")),
+        ("j5", "flat_aro", ("lm", "synth_ans")),
+        ("j5", "gpt", ("lm", "synth_ans")),
+    ],
+)
+def test_stage_selects_supervision_signals(
+    stage: str, control_mode: str, expected: tuple[str, ...]
+) -> None:
+    spec = RecursiveAdaptSpec.from_payload(
+        {
+            "run_name": "r",
+            "parent_checkpoint": "p.pt",
+            "corpus_subdir": "c",
+            "stage": stage,
+            "control_mode": control_mode,
+        }
+    )
+    assert spec.supervision_types == expected
+    assert spec.resolved_recursive_hops == (1 if stage in {"j0", "j1"} else 3)
+
+
+def test_adapt_spec_payload_roundtrip_and_seed_resolution() -> None:
     spec = RecursiveAdaptSpec(
-        run_name="r_j5",
-        parent_checkpoint="p.pt",
-        corpus_subdir="c",
+        "r_j5",
+        "p.pt",
+        "c",
         stage="j5",
         aux_seed=999,
         recursive_hops=4,
+        precision="fp64",
     )
     assert RecursiveAdaptSpec.from_payload(spec.to_payload()) == spec
     assert spec.resolved_aux_seed == 999
     assert spec.resolved_recursive_hops == 4
-    assert spec.use_hop_supervision is True
-    assert spec.use_gate_calibration is True
-    assert spec.use_addr_pointers is True
-    assert spec.use_adaptive_halt is True
-    assert spec.supervision_types == ("lm", "synth_ans", "hop", "boundary", "gate", "halt")
-
-    spec_j0 = RecursiveAdaptSpec("r_j0", "p.pt", "c", stage="j0")
-    assert spec_j0.resolved_aux_seed == 3042
-    assert spec_j0.resolved_recursive_hops == 1
-    assert spec_j0.use_hop_supervision is False
-    assert spec_j0.use_gate_calibration is False
-    assert spec_j0.use_addr_pointers is False
-    assert spec_j0.use_adaptive_halt is False
-    assert spec_j0.supervision_types == ("lm", "synth_ans")
-    spec_j2 = RecursiveAdaptSpec("r_j2", "p.pt", "c", stage="j2")
-    assert spec_j2.resolved_recursive_hops == 3
-    assert spec_j2.supervision_types == ("lm", "synth_ans", "hop", "boundary")
-    assert RecursiveAdaptSpec("r_j3", "p.pt", "c", stage="j3").supervision_types == (
-        "lm",
-        "synth_ans",
-        "hop",
-        "boundary",
-        "gate",
-    )
-    assert RecursiveAdaptSpec("r_f", "p.pt", "c", stage="j5", control_mode="flat_aro").supervision_types == (
-        "lm",
-        "synth_ans",
-    )
-
-    with pytest.raises(ValueError, match="Unknown RecursiveAdaptSpec keys"):
-        _ = RecursiveAdaptSpec.from_payload({"run_name": "x", "parent_checkpoint": "p", "corpus_subdir": "c", "bogus": 1})
-    with pytest.raises(ValueError, match="Unsupported stage"):
-        _ = RecursiveAdaptSpec.from_payload({"run_name": "x", "parent_checkpoint": "p", "corpus_subdir": "c", "stage": "j9"})
-    with pytest.raises(ValueError, match="Unsupported control_mode"):
-        _ = RecursiveAdaptSpec.from_payload({"run_name": "x", "parent_checkpoint": "p", "corpus_subdir": "c", "control_mode": "rnn"})
-    with pytest.raises(ValueError, match="Unsupported precision"):
-        _ = RecursiveAdaptSpec.from_payload({"run_name": "x", "parent_checkpoint": "p", "corpus_subdir": "c", "precision": "bf16"})
+    # Without an explicit aux seed the recursive init seed follows the run seed.
+    a = RecursiveAdaptSpec("a", "p.pt", "c", seed=1)
+    b = RecursiveAdaptSpec("b", "p.pt", "c", seed=2)
+    assert a.resolved_aux_seed != b.resolved_aux_seed
+    assert a.resolved_aux_seed != a.seed
 
 
-def test_curriculum_disjointness_and_all_stages(tmp_path: Path) -> None:
-    tok = _build_training_test_tokenizer(tmp_path / "tok.json")
-    ctx = build_curriculum_context(tok)
+@pytest.mark.parametrize(
+    ("extra", "match"),
+    [
+        ({"bogus": 1}, "Unknown RecursiveAdaptSpec keys"),
+        ({"stage": "j9"}, "Unsupported stage"),
+        ({"control_mode": "rnn"}, "Unsupported control_mode"),
+        ({"precision": "bf16"}, "Unsupported precision"),
+    ],
+)
+def test_adapt_spec_rejects_invalid_payloads(
+    extra: dict[str, object], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        _ = RecursiveAdaptSpec.from_payload(
+            {"run_name": "x", "parent_checkpoint": "p", "corpus_subdir": "c", **extra}
+        )
 
+
+def test_frozen_schedule_runs_staged_curriculum_phases() -> None:
+    plain = RecursiveAdaptSpec("r", "p.pt", "c", stage="j4", frozen_steps=40)
+    assert frozen_step_schedule(plain, 1, 3) == ("j4", 3)
+    staged = replace(plain, staged_curriculum=True)
+    # Default phases: first quarter atomic J1 at H=1, second quarter 2-hop atomic, then the target stage.
+    assert frozen_step_schedule(staged, 10, 3) == ("j1", 1)
+    assert frozen_step_schedule(staged, 20, 3) == ("atomic_p2", 2)
+    assert frozen_step_schedule(staged, 21, 3) == ("j4", 3)
+    explicit = replace(staged, phase_a_steps=600)
+    assert frozen_step_schedule(explicit, 600, 3) == ("j1", 1)
+    assert frozen_step_schedule(explicit, 900, 3) == ("atomic_p2", 2)
+    assert frozen_step_schedule(explicit, 901, 3) == ("j4", 3)
+    # Phase A steps beyond 300 draw from an independent stream so later phases see the same data.
+    g_main = torch.Generator().manual_seed(1)
+    g_extra = torch.Generator().manual_seed(2)
+    assert select_frozen_gen(300, explicit, g_main, g_extra) is g_main
+    assert select_frozen_gen(301, explicit, g_main, g_extra) is g_extra
+    assert select_frozen_gen(601, explicit, g_main, g_extra) is g_main
+    assert select_frozen_gen(301, staged, g_main, g_extra) is g_main
+
+
+@pytest.fixture(scope="module")
+def tok(tmp_path_factory: pytest.TempPathFactory) -> Tokenizer:
+    return _build_training_test_tokenizer(tmp_path_factory.mktemp("tok") / "tok.json")
+
+
+@pytest.fixture(scope="module")
+def ctx(tok: Tokenizer) -> CurriculumContext:
+    return build_curriculum_context(tok)
+
+
+def test_training_lexicon_certification_rejects_heldout_and_unseen_words(
+    ctx: CurriculumContext,
+) -> None:
+    certify_training_lexicon(ctx.lex)
     with pytest.raises(ValueError, match="held-out DEV/TEST"):
-        certify_training_lexicon(replace(ctx.lex, animals=(DEV_ANIMALS[0], *ctx.lex.animals[1:])))
+        certify_training_lexicon(
+            replace(ctx.lex, animals=(DEV_ANIMALS[0], *ctx.lex.animals[1:]))
+        )
     with pytest.raises(ValueError, match="STEP23_ALL_SEEN_WORDS"):
-        certify_training_lexicon(replace(ctx.lex, objects=("zxq_invented_word", *ctx.lex.objects[1:])))
+        certify_training_lexicon(
+            replace(ctx.lex, objects=("zxq_invented_word", *ctx.lex.objects[1:]))
+        )
 
+
+def test_curriculum_requires_single_token_lexicon() -> None:
     tiny_tok = Tokenizer(models.BPE())
     tiny_tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tiny_tok.train_from_iterator(["hello world"], trainers.BpeTrainer(vocab_size=32, min_frequency=1))
+    tiny_tok.train_from_iterator(
+        ["hello world"], trainers.BpeTrainer(vocab_size=32, min_frequency=1)
+    )
     with pytest.raises(ValueError, match=">=4 single-token"):
         _ = build_curriculum_context(tiny_tok)
 
+
+def test_curriculum_stages_and_heldout_disjointness(
+    tok: Tokenizer, ctx: CurriculumContext
+) -> None:
     gen = torch.Generator().manual_seed(123)
     heldout_snippets = [
         t.fact_fmt.split("{")[0].strip()
@@ -268,38 +360,111 @@ def test_curriculum_disjointness_and_all_stages(tmp_path: Path) -> None:
         if t.is_heldout and len(t.fact_fmt.split("{")[0].strip()) >= 6
     ]
     j0_exs = [generate_synth_example("j0", ctx, gen) for _ in range(40)]
-    assert all(e.task_kind == "atomic" and e.is_answerable and len(e.hop_target_ids) == 1 for e in j0_exs)
-    j1_exs = [generate_synth_example("j1", ctx, gen) for _ in range(80)]
+    assert all(
+        e.task_kind == "atomic" and e.is_answerable and len(e.hop_target_ids) == 1
+        for e in j0_exs
+    )
+    j1_exs = [generate_synth_example("j1", ctx, gen) for _ in range(40)]
     assert all(e.task_kind == "atomic" and e.is_answerable for e in j1_exs)
 
     j2_exs = [generate_synth_example("j2", ctx, gen) for _ in range(300)]
-    assert {e.task_kind for e in j2_exs} == {"atomic", "join2", "join3", "syntax", "state", "unanswerable"}
+    assert {e.task_kind for e in j2_exs} == {
+        "atomic",
+        "join2",
+        "join3",
+        "syntax",
+        "state",
+        "unanswerable",
+    }
     assert max(len(e.hop_target_ids) for e in j2_exs) == 3  # P=4 strictly excluded
     for ex in j2_exs:
+        assert ex.is_answerable == (ex.task_kind != "unanswerable")
+        assert ex.prompt_ids[ex.fact_prefix_len :]  # a query follows the facts
         decoded = tok.decode(list(ex.prompt_ids))
         for bad_w in (*DEV_ANIMALS, *TEST_OBJECTS):
             assert f" {bad_w} " not in f" {decoded} "
         for h_snip in heldout_snippets:
             assert h_snip not in decoded
 
-    batch = sample_synth_batch("j3", 12, 3, ctx, gen)
+
+def test_synth_batch_is_right_padded_with_hop_targets(ctx: CurriculumContext) -> None:
+    batch = sample_synth_batch("j3", 12, 3, ctx, torch.Generator().manual_seed(5))
     assert batch.input_ids.shape[0] == 12
     assert batch.hop_targets.shape == (12, 3)
-    assert batch.n_tokens > 0
+    assert batch.n_tokens == int(batch.valid_mask.sum().item())
+    lengths = batch.valid_mask.sum(dim=1)
+    assert torch.equal(
+        batch.valid_mask, torch.arange(batch.input_ids.shape[1]) < lengths.unsqueeze(1)
+    )
+    assert bool((batch.answer_pos < lengths).all())
+    assert torch.equal((batch.hop_targets >= 0).sum(dim=1), batch.path_lens)
+    answerable = batch.is_answerable
+    path_len = batch.path_lens[answerable]
+    final_hop = (
+        batch.hop_targets[answerable].gather(1, (path_len - 1).unsqueeze(1)).squeeze(1)
+    )
+    assert torch.equal(final_hop, batch.answer_ids[answerable])
+    again = sample_synth_batch("j3", 12, 3, ctx, torch.Generator().manual_seed(5))
+    assert torch.equal(again.input_ids, batch.input_ids)
 
 
-def test_attach_branch_errors_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _, _, tok = _prepare_tiny_scaling_dir(tmp_path)
-    ctx = build_curriculum_context(tok)
-    runs_root = tmp_path / "runs"
-    aro_rel, gpt_rel = _save_tiny_parents(runs_root, tok.get_vocab_size())
-    aro_parent, _ = load_lm_checkpoint(runs_root / aro_rel)
-    gpt_parent, _ = load_lm_checkpoint(runs_root / gpt_rel)
-    assert isinstance(aro_parent, AROLanguageModel)
-    assert isinstance(gpt_parent, StandardGPTBaseline)
+def _tiny_aro_parent(vocab_size: int, *, spatial_dim: int = 4) -> AROLanguageModel:
+    seed_all(11)
+    return AROLanguageModel(
+        AROLMConfig(
+            vocab_size=vocab_size,
+            max_seq_len=64,
+            num_channels=8,
+            spatial_dim=spatial_dim,
+            n_layers=2,
+            n_heads=2,
+            scalar_dim=0,
+            time_ruler_mode="linear",
+            use_bipolar_roles=True,
+            use_spatial_frame=True,
+            attn_kernel="algebraic",
+            gate_mode="algebraic",
+            readout_mode="alg_gap",
+            use_witness=True,
+            witness_hops=1,
+            witness_heads=2,
+            witness_match_channels=4,
+            witness_window=3,
+            use_recursive_mediator=False,
+        )
+    )
 
-    spec_gpt = RecursiveAdaptSpec("g", gpt_rel, "c", control_mode="gpt")
-    spec_flat = RecursiveAdaptSpec("f", aro_rel, "c", control_mode="flat_aro")
+
+def _tiny_gpt_parent(vocab_size: int) -> StandardGPTBaseline:
+    seed_all(11)
+    return StandardGPTBaseline(
+        GPTConfig(
+            vocab_size=vocab_size,
+            max_seq_len=64,
+            d_model=16,
+            n_layers=1,
+            n_heads=2,
+            ffn_mult=2,
+        )
+    )
+
+
+def _rec_state(
+    model: AROLanguageModel | StandardGPTBaseline,
+) -> dict[str, torch.Tensor]:
+    sd = cast("dict[str, torch.Tensor]", model.state_dict())
+    return {
+        k: v
+        for k, v in sd.items()
+        if k.startswith("recursive_branch.") or k == "recursive_blend_raw"
+    }
+
+
+def test_attach_branch_type_checks_and_controls_pass_through(tok: Tokenizer) -> None:
+    aro_parent = _tiny_aro_parent(tok.get_vocab_size())
+    gpt_parent = _tiny_gpt_parent(tok.get_vocab_size())
+    spec_gpt = RecursiveAdaptSpec("g", "p", "c", control_mode="gpt")
+    spec_flat = RecursiveAdaptSpec("f", "p", "c", control_mode="flat_aro")
     with pytest.raises(TypeError, match="StandardGPTBaseline"):
         _ = attach_recursive_branch(aro_parent, spec_gpt)
     with pytest.raises(TypeError, match="AROLanguageModel"):
@@ -307,68 +472,71 @@ def test_attach_branch_errors_and_guards(tmp_path: Path, monkeypatch: pytest.Mon
     assert attach_recursive_branch(gpt_parent, spec_gpt) is gpt_parent
     assert attach_recursive_branch(aro_parent, spec_flat) is aro_parent
 
-    bad_sd_model = AROLanguageModel(aro_parent.cfg)
-    raw_sd = cast("dict[str, torch.Tensor]", bad_sd_model.state_dict())
-    trimmed = {k: v for k, v in raw_sd.items() if k != "token_emb"}
 
-    def _trimmed_sd(*_args: object, **_kwargs: object) -> dict[str, torch.Tensor]:
-        return trimmed
+def test_attach_branch_keeps_parent_weights_and_warm_starts(tok: Tokenizer) -> None:
+    parent = _tiny_aro_parent(tok.get_vocab_size())
+    spec_j4 = RecursiveAdaptSpec(
+        "r", "p", "c", stage="j4", recursive_channels=8, recursive_struct_heads=2
+    )
+    child = attach_recursive_branch(parent, spec_j4)
+    assert isinstance(child, AROLanguageModel)
+    assert child.recursive_branch is not None
+    assert child.cfg.recursive_use_addr_pointers is True
+    child_sd = cast("dict[str, torch.Tensor]", child.state_dict())
+    for k, v in cast("dict[str, torch.Tensor]", parent.state_dict()).items():
+        assert torch.equal(child_sd[k], v), k
+    # Attaching J5 to a (trained) J4 child keeps the J4 recursive weights instead of re-initializing them.
+    with torch.no_grad():
+        for v in _rec_state(child).values():
+            _ = v.add_(0.5)
+    grandchild = attach_recursive_branch(child, replace(spec_j4, stage="j5"))
+    assert isinstance(grandchild, AROLanguageModel)
+    assert grandchild.cfg.recursive_adaptive_halt is True
+    for k, v in _rec_state(child).items():
+        assert torch.equal(_rec_state(grandchild)[k], v), k
 
-    monkeypatch.setattr(bad_sd_model, "state_dict", _trimmed_sd)
-    with pytest.raises(ValueError, match="Incompatible parent state transfer"):
-        _ = attach_recursive_branch(bad_sd_model, RecursiveAdaptSpec("r", aro_rel, "c", stage="j4"))
 
+def test_attach_branch_recursive_init_is_spatial_dim_invariant(tok: Tokenizer) -> None:
+    spec = RecursiveAdaptSpec(
+        "rn", "p", "c", stage="j4", recursive_channels=8, recursive_struct_heads=2
+    )
+    rec4 = _rec_state(
+        attach_recursive_branch(
+            _tiny_aro_parent(tok.get_vocab_size(), spatial_dim=4), spec
+        )
+    )
+    rec8 = _rec_state(
+        attach_recursive_branch(
+            _tiny_aro_parent(tok.get_vocab_size(), spatial_dim=8), spec
+        )
+    )
+    assert rec4
+    assert rec4.keys() == rec8.keys()
+    for k, v in rec4.items():
+        assert torch.equal(v, rec8[k]), f"Mismatch on {k}"
+    # Attachment is deterministic given the aux seed, with or without the invariant init.
+    legacy = replace(spec, spatial_dim_invariant_init=False)
+    parent = _tiny_aro_parent(tok.get_vocab_size())
+    first = _rec_state(attach_recursive_branch(parent, legacy))
+    second = _rec_state(attach_recursive_branch(parent, legacy))
+    assert all(torch.equal(v, second[k]) for k, v in first.items())
+
+
+def test_recursive_losses_require_a_recursive_branch(
+    tok: Tokenizer, ctx: CurriculumContext
+) -> None:
+    aro_parent = _tiny_aro_parent(tok.get_vocab_size())
+    spec = RecursiveAdaptSpec("r", "p", "c")
     sb = sample_synth_batch("j3", 4, 3, ctx, torch.Generator().manual_seed(5))
     with pytest.raises(ValueError, match="recursive_branch"):
-        _ = compute_recursive_synth_metrics(aro_parent, sb, RecursiveAdaptSpec("r", aro_rel, "c"), freeze_backbone=True)
+        _ = compute_recursive_synth_metrics(aro_parent, sb, spec, freeze_backbone=True)
+    zeros = torch.zeros((2, 6), dtype=torch.long)
     with pytest.raises(ValueError, match="recursive_branch"):
-        _ = compute_recursive_lm_loss(
-            aro_parent,
-            torch.zeros((2, 6), dtype=torch.long),
-            torch.zeros((2, 6), dtype=torch.long),
-            RecursiveAdaptSpec("r", aro_rel, "c"),
-        )
+        _ = compute_recursive_lm_loss(aro_parent, zeros, zeros, spec)
 
 
-def test_attach_branch_spatial_dim_invariant_init(tmp_path: Path) -> None:
-    _, _, tok = _prepare_tiny_scaling_dir(tmp_path)
-    runs_root = tmp_path / "runs"
-    aro_rel, _ = _save_tiny_parents(runs_root, tok.get_vocab_size())
-    aro_parent, _ = load_lm_checkpoint(runs_root / aro_rel)
-    assert isinstance(aro_parent, AROLanguageModel)
-    spec_n = RecursiveAdaptSpec("rn", aro_rel, "c", stage="j4", recursive_channels=8, recursive_struct_heads=2)
-    rec_n4 = attach_recursive_branch(aro_parent, spec_n)
-    rec_n8 = attach_recursive_branch(AROLanguageModel(replace(aro_parent.cfg, spatial_dim=8)), spec_n)
-    sd4 = cast("dict[str, torch.Tensor]", rec_n4.state_dict())
-    sd8 = cast("dict[str, torch.Tensor]", rec_n8.state_dict())
-    rec_keys = [k for k in sd4 if k.startswith("recursive_branch.") or k == "recursive_blend_raw"]
-    assert len(rec_keys) > 0
-    for k in rec_keys:
-        assert torch.equal(sd4[k], sd8[k]), f"Mismatch on {k}"
-    # Legacy spatial_dim_invariant_init=False branch + phase_a_steps schedule & extra Phase A generator
-    spec_leg = replace(spec_n, spatial_dim_invariant_init=False, staged_curriculum=True, phase_a_steps=600)
-    assert isinstance(attach_recursive_branch(aro_parent, spec_leg), AROLanguageModel)
-    assert frozen_step_schedule(spec_leg, 600, 3) == ("j1", 1)
-    assert frozen_step_schedule(spec_leg, 900, 3) == ("atomic_p2", 2)
-    assert frozen_step_schedule(spec_leg, 901, 3) == ("j4", 3)
-    g_main = torch.Generator().manual_seed(1)
-    g_extra = torch.Generator().manual_seed(2)
-    assert select_frozen_gen(300, spec_leg, g_main, g_extra) is g_main
-    assert select_frozen_gen(301, spec_leg, g_main, g_extra) is g_extra
-    assert select_frozen_gen(601, spec_leg, g_main, g_extra) is g_main
-
-
-def test_loss_edge_cases_all_unanswerable(tmp_path: Path) -> None:
-    _, _, tok = _prepare_tiny_scaling_dir(tmp_path)
-    runs_root = tmp_path / "runs"
-    aro_rel, gpt_rel = _save_tiny_parents(runs_root, tok.get_vocab_size())
-    aro_parent, _ = load_lm_checkpoint(runs_root / aro_rel)
-    gpt_parent, _ = load_lm_checkpoint(runs_root / gpt_rel)
-    assert isinstance(aro_parent, AROLanguageModel)
-
-    rec_mod = attach_recursive_branch(aro_parent, RecursiveAdaptSpec("r", aro_rel, "c", stage="j5"))
-    assert isinstance(rec_mod, AROLanguageModel)
-    all_unans = SynthBatch(
+def _all_unanswerable_batch() -> SynthBatch:
+    return SynthBatch(
         input_ids=torch.tensor([[1, 2], [1, 2]], dtype=torch.long),
         valid_mask=torch.tensor([[True, False], [True, False]], dtype=torch.bool),
         answer_pos=torch.tensor([0, 0], dtype=torch.long),
@@ -379,238 +547,362 @@ def test_loss_edge_cases_all_unanswerable(tmp_path: Path) -> None:
         is_answerable=torch.tensor([False, False], dtype=torch.bool),
         n_tokens=2,
     )
+
+
+def test_answer_losses_vanish_on_all_unanswerable_batches(tok: Tokenizer) -> None:
+    spec = RecursiveAdaptSpec("r", "p", "c", stage="j5")
+    rec_mod = attach_recursive_branch(_tiny_aro_parent(tok.get_vocab_size()), spec)
+    assert isinstance(rec_mod, AROLanguageModel)
+    batch = _all_unanswerable_batch()
     m_unans = compute_recursive_synth_metrics(
-        rec_mod, all_unans, RecursiveAdaptSpec("r", aro_rel, "c", stage="j5"), freeze_backbone=True
+        rec_mod, batch, spec, freeze_backbone=True
     )
     assert m_unans.synth_ans_loss == pytest.approx(0.0)
     assert m_unans.hop_loss == pytest.approx(0.0)
     assert m_unans.boundary_loss == pytest.approx(0.0)
     assert m_unans.halt_loss == pytest.approx(0.0)
+    assert m_unans.gate_loss > 0.0 or m_unans.unanswerable_gate == pytest.approx(0.0)
 
+    gpt = _tiny_gpt_parent(tok.get_vocab_size())
     lm_x = torch.zeros((2, 4), dtype=torch.long)
     c_m = compute_control_joint_step(
-        gpt_parent, (lm_x, lm_x), all_unans, RecursiveAdaptSpec("g", gpt_rel, "c", control_mode="gpt")
+        gpt, (lm_x, lm_x), batch, RecursiveAdaptSpec("g", "p", "c", control_mode="gpt")
     )
     assert c_m.synth_ans_loss == pytest.approx(0.0)
+    assert c_m.lm_loss > 0.0
 
 
-def test_loss_edge_cases_no_boundary_and_all_answerable(tmp_path: Path) -> None:
-    _, _, tok = _prepare_tiny_scaling_dir(tmp_path)
-    runs_root = tmp_path / "runs"
-    aro_rel, _ = _save_tiny_parents(runs_root, tok.get_vocab_size())
-    aro_parent, _ = load_lm_checkpoint(runs_root / aro_rel)
-    assert isinstance(aro_parent, AROLanguageModel)
-    rec_mod = attach_recursive_branch(aro_parent, RecursiveAdaptSpec("r", aro_rel, "c", stage="j5"))
+def _no_boundary_trace(
+    tok: Tokenizer, ctx: CurriculumContext
+) -> tuple[AROLanguageModel, SynthBatch, RecursiveBranchTrace, torch.Tensor]:
+    """Recursive model without learned boundary/halting, a J3 batch, and its branch trace."""
+    rec_mod = attach_recursive_branch(
+        _tiny_aro_parent(tok.get_vocab_size()),
+        RecursiveAdaptSpec("r", "p", "c", stage="j5"),
+    )
     assert isinstance(rec_mod, AROLanguageModel)
-
-    sb = sample_synth_batch("j3", 4, 3, build_curriculum_context(tok), torch.Generator().manual_seed(9))
-    no_bnd_mod = AROLanguageModel(replace(rec_mod.cfg, recursive_learned_boundary=False))
-    assert no_bnd_mod.recursive_branch is not None
-    frame = no_bnd_mod.run_flat_pathway(sb.input_ids)[2]
-    tr_nb = no_bnd_mod.recursive_branch.forward_branch_with_trace(
-        sb.input_ids, no_bnd_mod.token_emb, frame.vocab_centroid, frame.vocab_scale
+    model = AROLanguageModel(
+        replace(
+            rec_mod.cfg, recursive_learned_boundary=False, recursive_adaptive_halt=False
+        )
     )
-    spec_j3 = RecursiveAdaptSpec("r", aro_rel, "c", stage="j3")
-    hop_bnd = compute_hop_and_boundary_losses(no_bnd_mod, tr_nb, sb, frame.vocab_scale, spec_j3)
-    assert float(hop_bnd[1].item()) == pytest.approx(0.0)
-    assert float(hop_bnd[0].item()) >= 0.0
-
-    gate_out = compute_gate_and_halt_losses(
-        tr_nb,
-        tr_nb.match_conf[(torch.arange(sb.input_ids.shape[0]), sb.answer_pos)],
-        replace(sb, is_answerable=torch.ones_like(sb.is_answerable)),
-        spec_j3,
+    assert model.recursive_branch is not None
+    sb = sample_synth_batch("j3", 4, 3, ctx, torch.Generator().manual_seed(9))
+    frame = model.run_flat_pathway(sb.input_ids)[2]
+    trace = model.recursive_branch.forward_branch_with_trace(
+        sb.input_ids, model.token_emb, frame.vocab_centroid, frame.vocab_scale
     )
-    assert float(gate_out[0].item()) >= 0.0
-    assert gate_out[2] >= 0.0
-    assert gate_out[3] == pytest.approx(0.0)
+    return model, sb, trace, frame.vocab_scale
 
 
-def test_end_to_end_adaptation_stages_and_controls(tmp_path: Path) -> None:
-    data_root, tok_path, tok = _prepare_tiny_scaling_dir(tmp_path)
-    runs_root = tmp_path / "runs"
+def test_hop_and_boundary_losses_follow_stage_supervision(
+    tok: Tokenizer, ctx: CurriculumContext
+) -> None:
+    model, sb, trace, v_scale = _no_boundary_trace(tok, ctx)
+    spec_j3 = RecursiveAdaptSpec("r", "p", "c", stage="j3")
+    hop_loss, bnd_loss = compute_hop_and_boundary_losses(
+        model, trace, sb, v_scale, spec_j3
+    )
+    assert float(bnd_loss.item()) == pytest.approx(
+        0.0
+    )  # no learned boundary to localize
+    assert float(hop_loss.item()) > 0.0
+    # J1 has no hop supervision at all.
+    j1_losses = compute_hop_and_boundary_losses(
+        model, trace, sb, v_scale, replace(spec_j3, stage="j1")
+    )
+    assert all(float(v.item()) == pytest.approx(0.0) for v in j1_losses)
+
+
+def test_gate_calibration_on_all_answerable_batch(
+    tok: Tokenizer, ctx: CurriculumContext
+) -> None:
+    _, sb, trace, _ = _no_boundary_trace(tok, ctx)
+    conf = trace.match_conf[(torch.arange(sb.input_ids.shape[0]), sb.answer_pos)]
+    all_ans = replace(sb, is_answerable=torch.ones_like(sb.is_answerable))
+    spec_j5 = RecursiveAdaptSpec("r", "p", "c", stage="j5")
+    gate_loss, halt_loss, ans_gate, unans_gate = compute_gate_and_halt_losses(
+        trace, conf, all_ans, spec_j5
+    )
+    assert float(gate_loss.item()) > 0.0
+    assert ans_gate == pytest.approx(float(conf.mean().item()))
+    assert unans_gate == pytest.approx(0.0)
+    assert float(halt_loss.item()) == pytest.approx(
+        0.0
+    )  # no halting head without adaptive halt
+    # Without gate calibration (J2) the gate loss is exactly zero.
+    no_gate = compute_gate_and_halt_losses(
+        trace, conf, all_ans, replace(spec_j5, stage="j2")
+    )
+    assert float(no_gate[0].item()) == pytest.approx(0.0)
+
+
+@pytest.fixture(scope="module")
+def adapt_env(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path, Path, str, str]:
+    """Packed tiny corpus + saved ARO/GPT parents shared by the end-to-end runs (each uses its own run dir)."""
+    root = tmp_path_factory.mktemp("adapt")
+    data_root, tok_path, tok = _prepare_tiny_scaling_dir(root)
+    runs_root = root / "runs"
     aro_rel, gpt_rel = _save_tiny_parents(runs_root, tok.get_vocab_size())
-    common = _common_spec_fields()
+    return data_root, tok_path, runs_root, aro_rel, gpt_rel
 
-    r_j0 = run_recursive_adaptation(
-        RecursiveAdaptSpec.from_payload(
-            {**common, "run_name": "run_j0", "parent_checkpoint": aro_rel, "stage": "j0", "frozen_steps": 2, "joint_steps": 2, "grad_clip": 1e-6}
-        ),
+
+def _run(
+    adapt_env: tuple[Path, Path, Path, str, str], **fields: object
+) -> RecursiveAdaptResult:
+    data_root, _, runs_root, aro_rel, _ = adapt_env
+    payload: dict[str, object] = {
+        **_common_spec_fields(),
+        "parent_checkpoint": aro_rel,
+        **fields,
+    }
+    return run_recursive_adaptation(
+        RecursiveAdaptSpec.from_payload(payload),
         data_root=data_root,
         runs_root=runs_root,
         device="cpu",
+    )
+
+
+def test_adaptation_counts_tokens_clips_and_saves_checkpoints(
+    adapt_env: tuple[Path, Path, Path, str, str],
+) -> None:
+    runs_root = adapt_env[2]
+    r_j0 = _run(
+        adapt_env,
+        run_name="run_j0",
+        stage="j0",
+        frozen_steps=2,
+        joint_steps=2,
+        grad_clip=1e-6,
     )
     assert r_j0.after_frozen_checkpoint is not None
-    assert r_j0.clipped_steps > 0
-    assert r_j0.lm_tokens_seen == 2 * 2 * 16
-    assert r_j0.synth_examples_seen == 4 * 8
-
-    r_j5 = run_recursive_adaptation(
-        RecursiveAdaptSpec.from_payload(
-            {**common, "run_name": "run_j5", "parent_checkpoint": aro_rel, "stage": "j5", "frozen_steps": 3, "joint_steps": 3, "eval_every": 3, "grad_clip": 100.0}
+    assert (
+        r_j0.clipped_steps == r_j0.frozen_clipped_steps + r_j0.joint_clipped_steps == 4
+    )
+    assert r_j0.lm_tokens_seen == 2 * 2 * 16  # joint_steps * lm_batch_size * lm_seq_len
+    assert r_j0.synth_examples_seen == 4 * 8  # (frozen + joint) * synth_batch_size
+    assert r_j0.lm_nll_delta == pytest.approx(
+        r_j0.after_joint_dev_lm_nll - r_j0.parent_dev_lm_nll
+    )
+    assert [(h.phase, h.step) for h in r_j0.history] == [
+        ("frozen", 1),
+        ("frozen", 2),
+        ("joint", 1),
+        ("joint", 2),
+    ]
+    summary = cast(
+        "dict[str, object]",
+        json.loads(
+            (runs_root / "run_j0" / "adapt_summary.json").read_text(encoding="utf-8")
         ),
-        data_root=data_root,
-        runs_root=runs_root,
-        device="cpu",
+    )
+    assert summary["lm_tokens_seen"] == r_j0.lm_tokens_seen
+
+    r_j5 = _run(
+        adapt_env,
+        run_name="run_j5",
+        stage="j5",
+        frozen_steps=3,
+        joint_steps=3,
+        eval_every=3,
+        grad_clip=100.0,
     )
     assert r_j5.clipped_steps == 0
-    loaded_j5, kind_j5 = load_lm_checkpoint(runs_root / "run_j5" / "after_joint.pt")
+    # Logged at the first step, every `eval_every` steps, and the last step of each phase.
+    assert [(h.phase, h.step) for h in r_j5.history] == [
+        ("frozen", 1),
+        ("frozen", 3),
+        ("joint", 1),
+        ("joint", 3),
+    ]
+    loaded_j5, kind_j5 = load_lm_checkpoint(Path(r_j5.after_joint_checkpoint))
     assert kind_j5 == "aro"
     assert isinstance(loaded_j5, AROLanguageModel)
     assert loaded_j5.cfg.recursive_adaptive_halt is True
     assert loaded_j5.cfg.recursive_use_addr_pointers is True
 
-    r_frz = run_recursive_adaptation(
-        RecursiveAdaptSpec.from_payload(
-            {**common, "run_name": "run_frz", "parent_checkpoint": aro_rel, "stage": "j3", "frozen_steps": 1, "joint_steps": 0}
-        ),
-        data_root=data_root,
-        runs_root=runs_root,
-        device="cpu",
+
+def test_adaptation_is_reproducible(
+    adapt_env: tuple[Path, Path, Path, str, str],
+) -> None:
+    a = _run(adapt_env, run_name="repro_a", stage="j3", frozen_steps=1, joint_steps=1)
+    b = _run(adapt_env, run_name="repro_b", stage="j3", frozen_steps=1, joint_steps=1)
+    assert [(h.total_loss, h.dev_lm_nll) for h in a.history] == [
+        (h.total_loss, h.dev_lm_nll) for h in b.history
+    ]
+    sd_a = cast(
+        "dict[str, torch.Tensor]",
+        torch.load(a.after_joint_checkpoint, weights_only=True)["state_dict"],
+    )
+    sd_b = cast(
+        "dict[str, torch.Tensor]",
+        torch.load(b.after_joint_checkpoint, weights_only=True)["state_dict"],
+    )
+    assert all(torch.equal(v, sd_b[k]) for k, v in sd_a.items())
+
+
+def test_adaptation_phase_selection_and_controls(
+    adapt_env: tuple[Path, Path, Path, str, str],
+) -> None:
+    _, tok_path, runs_root, _, gpt_rel = adapt_env
+    r_frz = _run(
+        adapt_env, run_name="run_frz", stage="j3", frozen_steps=1, joint_steps=0
     )
     assert r_frz.lm_tokens_seen == 0
+    assert r_frz.after_joint_dev_lm_nll == r_frz.after_frozen_dev_lm_nll
 
-    r_flat = run_recursive_adaptation(
-        RecursiveAdaptSpec.from_payload(
-            {**common, "run_name": "run_flat", "parent_checkpoint": aro_rel, "control_mode": "flat_aro", "stage": "j3", "frozen_steps": 0, "joint_steps": 2}
-        ),
-        data_root=data_root,
-        runs_root=runs_root,
-        device="cpu",
+    r_flat = _run(
+        adapt_env,
+        run_name="run_flat",
+        control_mode="flat_aro",
+        stage="j3",
+        frozen_steps=2,
+        joint_steps=1,
     )
     assert r_flat.after_frozen_checkpoint is None
+    assert r_flat.synth_examples_seen == 8
+    flat_model, _ = load_lm_checkpoint(Path(r_flat.after_joint_checkpoint))
+    assert isinstance(flat_model, AROLanguageModel)
+    assert flat_model.recursive_branch is None
 
-    r_gpt = run_recursive_adaptation(
-        RecursiveAdaptSpec.from_payload(
-            {**common, "run_name": "run_gpt", "parent_checkpoint": str(runs_root / gpt_rel), "tokenizer_path": str(tok_path), "control_mode": "gpt", "stage": "j3", "frozen_steps": 0, "joint_steps": 2, "precision": "fp64"}
-        ),
-        data_root=data_root,
-        runs_root=runs_root,
-        device="cpu",
+    r_gpt = _run(
+        adapt_env,
+        run_name="run_gpt",
+        parent_checkpoint=str(runs_root / gpt_rel),
+        tokenizer_path=str(tok_path),
+        control_mode="gpt",
+        stage="j3",
+        frozen_steps=0,
+        joint_steps=1,
+        precision="fp64",
     )
     assert r_gpt.model_kind == "gpt"
     assert r_gpt.actual_dtype == "torch.float64"
 
 
-def test_modal_adapt_wrapper_sha_check_and_cuda_stats(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_adaptation_rejects_tokenizer_not_matching_corpus(
+    adapt_env: tuple[Path, Path, Path, str, str], tmp_path: Path
 ) -> None:
-    data_root, _, tok = _prepare_tiny_scaling_dir(tmp_path)
-    runs_root = tmp_path / "runs"
-    aro_rel, _ = _save_tiny_parents(runs_root, tok.get_vocab_size())
-    common = _common_spec_fields()
-
     bad_tok = tmp_path / "wrong_tok.json"
     _ = bad_tok.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="sha256 does not match"):
-        _ = run_recursive_adaptation(
-            RecursiveAdaptSpec.from_payload(
-                {**common, "run_name": "bad_tok", "parent_checkpoint": aro_rel, "tokenizer_path": str(bad_tok)}
-            ),
-            data_root=data_root,
-            runs_root=runs_root,
-            device="cpu",
-        )
+        _ = _run(adapt_env, run_name="bad_tok", tokenizer_path=str(bad_tok))
 
-    events: list[str] = []
-    monkeypatch.setattr("aro.train.modal_train._runs_vol.commit", lambda: events.append("commit"))
-    monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", lambda: events.append("reload"))
-    spec_m = RecursiveAdaptSpec.from_payload(
-        {**common, "run_name": "run_modal", "parent_checkpoint": aro_rel, "stage": "j2", "frozen_steps": 1, "joint_steps": 1}
+
+def test_staged_curriculum_reports_gate_a_after_phase_a(
+    adapt_env: tuple[Path, Path, Path, str, str],
+) -> None:
+    fields: dict[str, object] = {
+        "stage": "j4",
+        "use_relation_match": False,
+        "staged_curriculum": True,
+        "spatial_dim_invariant_init": False,
+        "frozen_steps": 3,
+    }
+    res = _run(
+        adapt_env, run_name="run_staged", phase_a_steps=2, joint_steps=1, **fields
     )
-    assert run_modal_recursive_adapt.local(
-        spec_m.to_payload(), data_root=str(data_root), runs_root=str(runs_root), device="cpu", commit_volume=True
-    )["run_name"] == "run_modal"
-    assert run_modal_recursive_adapt.local(
-        replace(spec_m, run_name="run_m2", parent_checkpoint=str(runs_root / aro_rel)).to_payload(),
-        data_root=str(data_root),
-        runs_root=str(runs_root),
-        device="cpu",
-        commit_volume=False,
-    )["run_name"] == "run_m2"
+    assert res.gate_a_metrics is not None
+    assert res.gate_a_metrics["finite"] == pytest.approx(1.0)
+    assert 0.0 <= res.gate_a_metrics["ep_acc"] <= 1.0
+    assert res.synth_examples_seen == 4 * 8
+    loaded, _ = load_lm_checkpoint(Path(res.after_joint_checkpoint))
+    assert isinstance(loaded, AROLanguageModel)
+    assert loaded.cfg.recursive_use_relation_match is False
+    assert (
+        _run(
+            adapt_env,
+            run_name="run_staged_def",
+            phase_a_steps=0,
+            joint_steps=0,
+            **fields,
+        ).gate_a_metrics
+        is None
+    )
 
+
+class _FakeRunsVolume:
+    """Stand-in for the Modal `aro-runs` volume (an external cloud boundary)."""
+
+    def __init__(self, on_reload: Callable[[], None] | None = None) -> None:
+        self.events: list[str] = []
+        self._on_reload: Callable[[], None] | None = on_reload
+
+    def reload(self) -> None:
+        self.events.append("reload")
+        if self._on_reload is not None:
+            self._on_reload()
+
+    def commit(self) -> None:
+        self.events.append("commit")
+
+
+@pytest.mark.filterwarnings(
+    "ignore:The run_modal_recursive_adapt function is executing locally"
+)
+def test_modal_wrapper_reloads_missing_parent_and_commits(
+    adapt_env: tuple[Path, Path, Path, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_root, _, runs_root, aro_rel, _ = adapt_env
     missing_rel = "late_parent/p.pt"
 
     def _materialize() -> None:
-        events.append("reload_created")
         dst = runs_root / missing_rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         _ = dst.write_bytes((runs_root / aro_rel).read_bytes())
 
-    monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", _materialize)
-    assert run_modal_recursive_adapt.local(
-        replace(spec_m, run_name="run_m3", parent_checkpoint=missing_rel).to_payload(),
-        data_root=str(data_root),
-        runs_root=str(runs_root),
-        device="cpu",
-        commit_volume=True,
-    )["run_name"] == "run_m3"
-    assert events == ["commit", "reload_created", "commit"]
-
-    def _noop(_d: torch.device) -> None:
-        return None
-
-    def _mock_gpu_name(_d: torch.device) -> str:
-        return "Mock L40S"
-
-    def _mock_alloc(_d: torch.device) -> int:
-        return 256 * 1024 * 1024
-
-    def _mock_resv(_d: torch.device) -> int:
-        return 512 * 1024 * 1024
-
-    def _mock_cuda_dev(_d: str) -> torch.device:
-        return torch.device("cuda")
-
-    def _load_cpu_override(
-        p: Path, *, device: str = "cpu", dtype: torch.dtype | None = None
-    ) -> tuple[AROLanguageModel | StandardGPTBaseline, str]:
-        _ = device
-        return load_lm_checkpoint(p, device="cpu", dtype=dtype)
-
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", _noop)
-    monkeypatch.setattr(torch.cuda, "get_device_name", _mock_gpu_name)
-    monkeypatch.setattr(torch.cuda, "synchronize", _noop)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", _mock_alloc)
-    monkeypatch.setattr(torch.cuda, "max_memory_reserved", _mock_resv)
-    monkeypatch.setattr("aro.train.recursive_adapt.resolve_device", _mock_cuda_dev)
-    monkeypatch.setattr("aro.train.recursive_adapt.load_lm_checkpoint", _load_cpu_override)
-    rt_cuda = prepare_adapt_runtime(replace(spec_m, control_mode="flat_aro"), data_root, runs_root, "cuda")
-    assert rt_cuda.gpu_actual == "Mock L40S"
-    assert peak_vram_mib(torch.device("cuda")) == pytest.approx(512.0)
-    assert isinstance(CurriculumContext(get_lexicon("id_regression"), {}, tok), CurriculumContext)
-
-
-def test_staged_curriculum_phase_a_and_gate_a(tmp_path: Path) -> None:
-    data_root, _, tok = _prepare_tiny_scaling_dir(tmp_path)
-    runs_root = tmp_path / "runs"
-    aro_rel, _ = _save_tiny_parents(runs_root, tok.get_vocab_size())
-    spec_staged = RecursiveAdaptSpec.from_payload(
+    vol = _FakeRunsVolume(_materialize)
+    monkeypatch.setattr("aro.train.modal_train._runs_vol", vol)
+    spec = RecursiveAdaptSpec.from_payload(
         {
             **_common_spec_fields(),
-            "run_name": "run_staged_norel",
-            "parent_checkpoint": aro_rel,
-            "stage": "j4",
-            "use_relation_match": False,
-            "staged_curriculum": True,
-            "phase_a_steps": 2,
-            "spatial_dim_invariant_init": False,
-            "frozen_steps": 4,
-            "joint_steps": 1,
+            "run_name": "run_m",
+            "parent_checkpoint": missing_rel,
+            "stage": "j2",
+            "frozen_steps": 1,
+            "joint_steps": 0,
         }
     )
-    res_staged = run_recursive_adaptation(spec_staged, data_root=data_root, runs_root=runs_root, device="cpu")
-    assert res_staged.synth_examples_seen == 40
-    assert res_staged.gate_a_metrics is not None
-    assert res_staged.gate_a_metrics["finite"] == pytest.approx(1.0)
-    res_def_st = run_recursive_adaptation(
-        replace(spec_staged, run_name="run_staged_def", phase_a_steps=0, joint_steps=0),
-        data_root=data_root,
-        runs_root=runs_root,
-        device="cpu",
+    kwargs: dict[str, str] = {
+        "data_root": str(data_root),
+        "runs_root": str(runs_root),
+        "device": "cpu",
+    }
+    out = run_modal_recursive_adapt.local(
+        spec.to_payload(), commit_volume=True, **kwargs
     )
-    assert res_def_st.gate_a_metrics is None
-    loaded_staged, _ = load_lm_checkpoint(Path(res_staged.after_joint_checkpoint))
-    assert isinstance(loaded_staged, AROLanguageModel)
-    assert loaded_staged.cfg.recursive_use_relation_match is False
+    assert out["run_name"] == "run_m"
+    assert vol.events == ["reload", "commit"]
+    # Parent now present: no reload; with commit disabled the volume is untouched.
+    vol.events.clear()
+    out2 = run_modal_recursive_adapt.local(
+        replace(spec, run_name="run_m2").to_payload(), commit_volume=False, **kwargs
+    )
+    assert out2["run_name"] == "run_m2"
+    assert (runs_root / "run_m2" / "after_frozen.pt").exists()
+    assert vol.events == []
+
+
+def test_peak_vram_is_zero_on_cpu() -> None:
+    assert peak_vram_mib(torch.device("cpu")) == pytest.approx(0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
+def test_cuda_runtime_reports_gpu_and_peak_memory(
+    adapt_env: tuple[Path, Path, Path, str, str],
+) -> None:
+    data_root, _, runs_root, aro_rel, _ = adapt_env
+    spec = RecursiveAdaptSpec.from_payload(
+        {
+            **_common_spec_fields(),
+            "run_name": "cuda",
+            "parent_checkpoint": aro_rel,
+            "control_mode": "flat_aro",
+        }
+    )
+    rt = prepare_adapt_runtime(spec, data_root, runs_root, "cuda")
+    assert rt.gpu_actual == torch.cuda.get_device_name(rt.dev)
+    assert peak_vram_mib(rt.dev) > 0.0

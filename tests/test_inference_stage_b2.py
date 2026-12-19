@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -13,13 +13,9 @@ from aro.cli import load_lm_checkpoint
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.nn_utils import seed_all
-from aro.qualify import (
-    audit_pure_forward_ops,
-    measure_causal_leakage,
-    measure_sim_invariance_breakdown,
-)
+from aro.qualify import measure_sim_invariance_breakdown
 from aro.train.modal_eval import build_eval_session
-from aro.train.phase3_eval import RollingScoreOptions, score_exact_rolling_windows
+from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -293,63 +289,6 @@ def test_stage_b2_compiled_static_session_parity() -> None:
                     .item()
                 )
                 <= 1e-6
-            )
-
-
-def test_stage_b2_step2_exact_rolling_window_parity() -> None:
-    """Verify Step 2 exact rolling scorer vs independent serial eager scorer + off-by-one control."""
-    seed_all(911)
-    cfgs = _make_stage_b2_static_configs()
-    ctxs = [
-        [2, 5, 5, 9, 1, 7, 3, 8],
-        [4, 6, 2, 11, 3, 3, 9, 1],
-        [2, 5, 5, 9, 1, 7, 3, 8],
-        [8, 1, 4, 7, 2, 6, 5, 3],
-        [9, 0, 3, 5, 7, 2, 1, 4],
-    ]
-    tgts = [4, 7, 6, 2, 8]
-    dev = torch.device("cpu")
-    for cfg_name in ("sep_qk_alt", "sep_qk_readout_exp"):
-        m_test = AROLanguageModel(cfgs[cfg_name][0]).double().eval()
-        for dis_w in (False, True):
-            sess = build_eval_session(
-                m_test, compile_backbone=False, disable_witness=dis_w
-            )
-            assert sess is not None
-            batch_nlls, batch_probs = score_exact_rolling_windows(
-                m_test,
-                ctxs,
-                tgts,
-                device=dev,
-                options=RollingScoreOptions(
-                    batch_size=2, return_probs=True, session=sess
-                ),
-            )
-            assert batch_probs is not None
-            serial_nlls: list[float] = []
-            for c_row, t_id in zip(ctxs, tgts, strict=True):
-                _, lps_one = _eager_probs_and_lps(
-                    m_test,
-                    torch.tensor([c_row], dtype=torch.long),
-                    disable_witness=dis_w,
-                )
-                serial_nlls.append(float(-lps_one[(0, -1, t_id)].item()))
-            batch_vals = cast("list[float]", batch_nlls.tolist())
-            assert (
-                max(abs(a - b) for a, b in zip(batch_vals, serial_nlls, strict=True))
-                <= 1e-11
-            )
-            off_by_one_nlls, _ = score_exact_rolling_windows(
-                m_test,
-                [c_row[1:] for c_row in ctxs],
-                tgts,
-                device=dev,
-                options=RollingScoreOptions(batch_size=2, session=sess),
-            )
-            off_vals = cast("list[float]", off_by_one_nlls.tolist())
-            assert (
-                max(abs(a - b) for a, b in zip(off_vals, serial_nlls, strict=True))
-                > 1e-3
             )
 
 

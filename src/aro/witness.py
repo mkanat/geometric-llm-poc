@@ -52,7 +52,6 @@ from aro.kernels import (
     get_aro_runtime_mode,
     witness_pairwise_dist_sq,
 )
-from aro.layers import apply_channel_matrix
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -76,20 +75,6 @@ class GeometricWitnessConfig:
     memory_mode: WitnessMemoryMode = "unordered"
     anchor_only_window: bool = False
     non_anchor_window: int = 4
-
-
-@dataclass(frozen=True, slots=True)
-class WitnessLMConfig:
-    """Configuration for standalone iterative `WitnessAugmentedAROLM`."""
-
-    vocab_size: int
-    num_channels: int = 24
-    spatial_dim: int = 8
-    n_hops: int = 2
-    n_heads: int = 2
-    match_channels: int = 16
-    local_window: int = 4
-    readout_log2_power: int = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,24 +553,6 @@ class GeometricWitnessLayer(nn.Module):
             ),
         )
 
-    def forward_with_match_and_diagnostics(
-        self,
-        x: Tensor,
-        *,
-        vocab_centroid: Tensor,
-        vocab_scale: Tensor,
-        witness_source: Tensor | WitnessSourceCache | None = None,
-        is_followup_hop: bool = False,
-    ) -> tuple[Tensor, Tensor, WitnessDiagnostics]:
-        """Run contextual relation-witness reasoning returning `(x_out, match_conf, diagnostics)`."""
-        return self._witness_core(
-            x,
-            vocab_centroid=vocab_centroid,
-            vocab_scale=vocab_scale,
-            witness_source=witness_source,
-            is_followup_hop=is_followup_hop,
-        )
-
     def forward_with_match(
         self,
         x: Tensor,
@@ -643,104 +610,3 @@ class GeometricWitnessLayer(nn.Module):
             is_followup_hop=is_followup_hop,
         )
         return x_out
-
-
-@final
-class WitnessAugmentedAROLM(nn.Module):
-    """Pure-geometry iterative contextual `GeometricWitnessLayer` reasoning model.
-
-    Applies ONE shared relation-witness operator iteratively across `n_hops` sec. 19 chaining
-    steps over immutable observed witnesses `X^0` (arbitrary hop depth at inference time with
-    exact fixed-point halting when no further witness matches).
-    """
-
-    cfg: WitnessLMConfig
-    token_emb: nn.Parameter
-    witness_layer: GeometricWitnessLayer
-    w_out_res: nn.Parameter
-    log_gamma: nn.Parameter
-
-    def __init__(self, cfg: WitnessLMConfig) -> None:
-        """Initialize anonymous vocabulary cloud and shared iterative `GeometricWitnessLayer`."""
-        super().__init__()
-        self.cfg = cfg
-        self.token_emb = nn.Parameter(
-            torch.randn(cfg.vocab_size, cfg.num_channels, cfg.spatial_dim) * 0.5
-        )
-        self.witness_layer = GeometricWitnessLayer(
-            GeometricWitnessConfig(
-                num_channels=cfg.num_channels,
-                n_heads=cfg.n_heads,
-                match_channels=cfg.match_channels,
-                local_window=cfg.local_window,
-            )
-        )
-        # Near-identity channel readout residual so exact witness endpoints pass cleanly to vocab lookup
-        self.w_out_res = nn.Parameter(torch.zeros(cfg.num_channels, cfg.num_channels))
-        self.log_gamma = nn.Parameter(torch.tensor(inv_alg_positive(16.0)))
-
-    @staticmethod
-    def _vocab_stats(emb: Tensor) -> tuple[Tensor, Tensor]:
-        work_dtype = work_float_dtype(emb.dtype)
-        mu = emb.to(work_dtype).mean(dim=0)
-        diff = emb.to(work_dtype) - mu.unsqueeze(0)
-        v_scale = torch.sqrt((2.0 * (diff * diff).sum(dim=(-2, -1)).mean()).clamp_min(1e-12))
-        return mu, v_scale
-
-    def forward_points(
-        self,
-        token_ids: Tensor,
-        *,
-        emb_override: Tensor | None = None,
-        n_hops: int | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor, list[WitnessDiagnostics]]:
-        """Run `n_hops` iterative witness steps returning `(pred_pts, emb, vocab_scale, diags)`."""
-        emb = self.token_emb if emb_override is None else emb_override
-        mu_e, v_scale = self._vocab_stats(emb)
-        x0 = emb[token_ids]
-        x = x0
-        diags: list[WitnessDiagnostics] = []
-        hops = self.cfg.n_hops if n_hops is None else n_hops
-        source_cache = self.witness_layer.prepare_source_cache(
-            x0, vocab_centroid=mu_e, vocab_scale=v_scale
-        )
-        for hop_idx in range(hops):
-            x, diag = self.witness_layer.forward_with_diagnostics(
-                x,
-                vocab_centroid=mu_e,
-                vocab_scale=v_scale,
-                witness_source=source_cache,
-                is_followup_hop=hop_idx > 0,
-            )
-            diags.append(diag)
-        pred_pts = x + apply_channel_matrix(self.w_out_res, x - mu_e.to(x.dtype))
-        return pred_pts, emb, v_scale, diags
-
-    @staticmethod
-    def normalized_dist_sq(pred_pts: Tensor, emb: Tensor, v_scale: Tensor) -> Tensor:
-        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
-        work_dtype = work_float_dtype(pred_pts.dtype)
-        mu = emb.to(work_dtype).mean(dim=0)
-        p_w = (pred_pts.to(work_dtype) - mu).flatten(-2)
-        e_w = (emb.to(work_dtype) - mu).flatten(-2)
-        dist_sq = (
-            (p_w * p_w).sum(dim=-1, keepdim=True)
-            + (e_w * e_w).sum(dim=-1).view(1, 1, -1)
-            - 2.0 * torch.matmul(p_w, e_w.transpose(0, 1))
-        ).clamp_min(0.0)
-        return safe_div(dist_sq, v_scale * v_scale)
-
-    def forward_pure_probs(
-        self,
-        token_ids: Tensor,
-        *,
-        emb_override: Tensor | None = None,
-        n_hops: int | None = None,
-    ) -> Tensor:
-        """Canonical pure-geometry forward returning algebraic probabilities (zero `log`/`exp`)."""
-        pred_pts, emb, v_scale, _ = self.forward_points(
-            token_ids, emb_override=emb_override, n_hops=n_hops
-        )
-        d2_hat = self.normalized_dist_sq(pred_pts, emb, v_scale)
-        gamma = alg_positive(self.log_gamma.to(d2_hat.dtype))
-        return alg_gap_weights(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)

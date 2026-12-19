@@ -8,11 +8,11 @@ import pytest
 import torch
 
 from aro.geometry import random_orthogonal
-from aro.inference import CudaGraphDecodeRunner, StaticInferenceSession
+from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.nn_utils import seed_all
-from aro.qualify import audit_pure_forward_ops
 from aro.train.modal_eval import build_eval_session
+from tests.invariant_checks import audit_pure_forward_ops
 
 
 def _make_variant_configs() -> dict[str, AROLMConfig]:
@@ -425,15 +425,10 @@ def test_static_session_validation_errors() -> None:
         _ = StaticInferenceSession(AROLanguageModel(rec_cfg).eval())
 
 
-def test_cuda_graph_decode_runner_validation_errors() -> None:
+def test_prefill_points_into_validation_errors() -> None:
     seed_all(706)
     cfg = _make_variant_configs()["wf"]
     session = StaticInferenceSession(AROLanguageModel(cfg).eval())
-
-    with pytest.raises(ValueError, match="batch_size >= 1"):
-        _ = CudaGraphDecodeRunner(session, batch_size=0, capacity=8)
-    with pytest.raises(ValueError, match="batch_size >= 1"):
-        _ = CudaGraphDecodeRunner(session, batch_size=1, capacity=1)
 
     st_manual = session.allocate_decode_state(1, 6)
     with pytest.raises(ValueError, match="non-zero sequence length"):
@@ -448,45 +443,3 @@ def test_cuda_graph_decode_runner_validation_errors() -> None:
         torch.tensor([[1, 2, 3, 4, 5, 6]]), st_manual
     )
     assert session.probs_from_points(full_pts).shape == (1, 1, cfg.vocab_size)
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA Graph capture requires a CUDA device"
-)
-def test_cuda_graph_decode_runner_matches_session_decoding() -> None:
-    seed_all(707)
-    cfg = _make_variant_configs()["wf"]
-    session = StaticInferenceSession(AROLanguageModel(cfg).to(device="cuda").eval())
-    runner = CudaGraphDecodeRunner(session, batch_size=1, capacity=10)
-
-    # Re-prefilling a shorter prompt after a longer one must fully reset the captured state.
-    for prompt in (
-        torch.tensor([[2, 5, 1, 9, 4, 7]], device="cuda"),
-        torch.tensor([[3, 8, 1]], device="cuda"),
-    ):
-        p_ref, st_ref = session.prefill(prompt, max_capacity=10)
-        assert float((p_ref - runner.prefill(prompt)).abs().max().item()) <= 1e-6
-    nxt = torch.tensor([[13]], device="cuda")
-    assert (
-        float(
-            (session.decode_step_probs(nxt, st_ref) - runner.decode_step_probs(nxt))
-            .abs()
-            .max()
-            .item()
-        )
-        <= 1e-6
-    )
-
-    prompt_short = torch.tensor([[3, 8, 1]], device="cuda")
-    assert torch.equal(
-        runner.generate_greedy(prompt_short, max_new_tokens=0), prompt_short
-    )
-    assert torch.equal(
-        session.generate(prompt_short, max_new_tokens=5, temperature=0.0),
-        runner.generate_greedy(prompt_short, max_new_tokens=5),
-    )
-    with pytest.raises(ValueError, match="capacity"):
-        _ = runner.generate_greedy(prompt_short, max_new_tokens=9)
-    _ = runner.prefill(torch.arange(1, 11, device="cuda").unsqueeze(0))
-    with pytest.raises(ValueError, match="capacity"):
-        _ = runner.decode_step_probs(torch.tensor([[1]], device="cuda"))

@@ -5,12 +5,10 @@ import math
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, cast
 
-import httpx
 import pytest
 import torch
 from tokenizers import Tokenizer
 
-from aro.data.corpus import CorpusConfig, prepare_corpus
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.train.eval_lm_reasoning import (
@@ -28,6 +26,7 @@ from aro.train.eval_lm_reasoning import (
     format_reasoning_comparison,
 )
 from aro.train.train_lm import LMTrainConfig, load_token_tensor, train_language_model
+from tests.tiny_corpus import write_tiny_corpus
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,19 +51,8 @@ def tiny_checkpoints(
         + "warm wind blew softly tall old trees park children laughed afternoon gentle "
         + "clouds moved slowly quiet hills walked path enjoyed sunny day under later back.\n"
     ) * 40
-    payload = vocab_corpus.encode("utf-8")
     data_dir = tmp_path / "data"
-    art = prepare_corpus(
-        CorpusConfig(
-            data_dir=data_dir,
-            vocab_size=256,
-            max_train_bytes=len(payload),
-            max_val_bytes=len(payload),
-        ),
-        transport=httpx.MockTransport(
-            lambda _req: httpx.Response(206, content=payload)
-        ),
-    )
+    art = write_tiny_corpus(data_dir, vocab_corpus, vocab_size=256)
     aro = AROLanguageModel(
         AROLMConfig(
             vocab_size=256,

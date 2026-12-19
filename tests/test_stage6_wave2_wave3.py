@@ -11,13 +11,9 @@ import torch
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
-from aro.qualify import (
-    audit_pure_forward_ops,
-    measure_causal_leakage,
-    measure_matched_fp64_sim_diagnostic,
-    measure_sim_invariance_breakdown,
-)
+from aro.qualify import measure_sim_invariance_breakdown
 from aro.train.scaling_runner import ScalingJobSpec, init_scaling_model
+from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
 
 def _tiny_cfg(**overrides: object) -> AROLMConfig:
@@ -200,8 +196,6 @@ def test_diverged_untied_is_causal_pure_and_sim_invariant(
     assert op_audit.unexpected_dtypes == ()
     m64 = copy.deepcopy(diverged_untied).to(dtype=torch.float64)
     assert measure_sim_invariance_breakdown(m64, ids, seed=1234).max_error < 1e-12
-    diag = measure_matched_fp64_sim_diagnostic(diverged_untied, ids, seed=1234)
-    assert diag.native_fp64_breakdown.max_error < 1e-12
 
 
 def test_stage6_config_roundtrip_and_legacy_defaults() -> None:

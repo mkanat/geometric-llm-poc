@@ -3,13 +3,11 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-import httpx
 import pytest
 import torch
 from tokenizers import Tokenizer
 
 from aro.cli import load_lm_checkpoint
-from aro.data.corpus import CorpusConfig, prepare_corpus
 from aro.geometry import (
     alg_gap_log_probs,
     alg_gap_weights,
@@ -22,13 +20,14 @@ from aro.geometry import (
 from aro.layers import AROLayerConfig, MetricGapAttention
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import seed_all
-from aro.qualify import audit_pure_forward_ops
 from aro.train.eval_lm_reasoning import (
     ReasoningEvalConfig,
     evaluate_model_reasoning,
     format_observation_report,
 )
 from aro.train.train_lm import LMTrainConfig, load_token_tensor, train_language_model
+from tests.invariant_checks import audit_pure_forward_ops
+from tests.tiny_corpus import write_tiny_corpus
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -187,19 +186,7 @@ def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> Non
         + "warm wind blew softly tall old trees park children laughed afternoon gentle "
         + "clouds moved slowly quiet hills walked path enjoyed sunny day under later back.\n"
     ) * 40
-    payload = vocab_corpus.encode("utf-8")
-    data_dir = tmp_path / "data"
-    art = prepare_corpus(
-        CorpusConfig(
-            data_dir=data_dir,
-            vocab_size=256,
-            max_train_bytes=len(payload),
-            max_val_bytes=len(payload),
-        ),
-        transport=httpx.MockTransport(
-            lambda _req: httpx.Response(206, content=payload)
-        ),
-    )
+    art = write_tiny_corpus(tmp_path / "data", vocab_corpus, vocab_size=256)
     pure_cfg = AROLMConfig(
         vocab_size=256,
         max_seq_len=16,

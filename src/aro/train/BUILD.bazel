@@ -108,35 +108,6 @@ py_library(
 )
 
 py_library(
-    name = "geom_learn",
-    srcs = ["geom_learn.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        ":train_lm",
-        "//src/aro:geometry",
-        "//src/aro:layers",
-        "//src/aro:nn_utils",
-        "//src/aro:observer",
-        "//src/aro/models:aro_lm",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "modal_campaign",
-    srcs = ["modal_campaign.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        ":modal_train",
-        "@pypi//modal",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
     name = "modal_eval",
     srcs = ["modal_eval.py"],
     imports = ["../.."],
@@ -188,36 +159,18 @@ py_library(
 )
 
 py_library(
-    name = "phase3_eval",
-    srcs = ["phase3_eval.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        ":modal_eval",
-        "//src/aro:geometry",
-        "//src/aro:inference",
-        "//src/aro:telemetry",
-        "//src/aro/data:phase3_corpus",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "@pypi//numpy",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
     name = "public_eval",
     srcs = ["public_eval.py"],
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
-        ":modal_campaign",
         ":modal_train",
         ":train_lm",
         "//src/aro:inference",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
         "//src/aro/data:phase3_corpus",
+        "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "@pypi//modal",
         "@pypi//tokenizers",
@@ -323,11 +276,8 @@ pyright_test(
         ":eval_lm_reasoning",
         ":eval_scaling",
         ":eval_stats",
-        ":geom_learn",
-        ":modal_campaign",
         ":modal_eval",
         ":modal_train",
-        ":phase3_eval",
         ":public_eval",
         ":reasoning_suites",
         ":recursive_adapt",

@@ -7,7 +7,7 @@ import torch
 
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
-from aro.nn_utils import seed_all
+from aro.nn_utils import sample_from_probs, seed_all
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -202,3 +202,16 @@ def test_standard_gpt_generation(small_gpt: StandardGPTBaseline) -> None:
             prompt, max_new_tokens=1, temperature=0.8, top_k=top_k, generator=gen
         )
         assert int(sampled[(0, -1)].item()) in allowed
+
+
+def test_sample_from_probs_without_top_k_draws_from_full_distribution() -> None:
+    probs = torch.tensor([[0.25, 0.25, 0.25, 0.25]])
+    draws = {
+        int(
+            sample_from_probs(
+                probs, top_k=0, generator=torch.Generator().manual_seed(seed)
+            ).item()
+        )
+        for seed in range(64)
+    }
+    assert draws == {0, 1, 2, 3}

@@ -39,11 +39,7 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
-from aro.qualify import (
-    audit_pure_forward_ops,
-    measure_causal_leakage,
-    measure_sim_invariance_breakdown,
-)
+from aro.qualify import measure_sim_invariance_breakdown
 from aro.train.modal_eval import build_eval_session
 from aro.train.recursive_adapt import (
     RecursiveAdaptSpec,
@@ -56,6 +52,7 @@ from aro.train.scaling_runner import (
     run_scaling_segment,
 )
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
+from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
 if TYPE_CHECKING:
     from pathlib import Path

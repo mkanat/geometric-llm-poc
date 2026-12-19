@@ -6,14 +6,12 @@ import os
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Literal
 
-import httpx
 import modal
 import pytest
 import torch
 from torch import nn
 
 from aro.cli import load_lm_checkpoint
-from aro.data.corpus import CorpusConfig, prepare_corpus
 from aro.geometry import (
     alg_gap_log_probs,
     alg_gap_nll,
@@ -50,6 +48,7 @@ from aro.train.modal_train import (
 )
 from aro.train.train_lm import CudaGraphStepRunner, sample_lm_batch
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
+from tests.tiny_corpus import write_tiny_corpus
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -147,19 +146,13 @@ def tiny_corpus_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "Once upon a time a little girl named Lily saw a red apple and a sweet banana. "
         + "The big dog ran to the park and found warm soup by the green forest.\n"
     ) * 40
-    payload = sample_text.encode("utf-8")
-    # httpx.MockTransport stands in for the dataset download (network boundary).
-    transport = httpx.MockTransport(lambda _req: httpx.Response(206, content=payload))
-    art = prepare_corpus(
-        CorpusConfig(
-            data_dir=tmp_path_factory.mktemp("corpus") / "data",
-            vocab_size=64,
-            max_train_bytes=len(payload),
-            max_val_bytes=len(payload) // 2,
-        ),
-        transport=transport,
+    corpus = write_tiny_corpus(
+        tmp_path_factory.mktemp("corpus") / "data",
+        sample_text,
+        vocab_size=64,
+        val_text=sample_text[: len(sample_text) // 2],
     )
-    return art.train_bin.parent
+    return corpus.train_bin.parent
 
 
 def _tiny_aro_spec() -> ModalTrainJobSpec:

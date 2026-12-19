@@ -13,6 +13,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from aro.data.scaling_corpus import (
     EOD_MARKER,
     PackedCorpusConfig,
+    atomic_write_json,
     certify_tokenizer,
     collect_certified_reasoning_words,
     compute_bpb,
@@ -260,3 +261,27 @@ def test_verify_corpus_manifest_rejects_wrong_token_dtype(
     _ = manifest_path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ValueError, match=message):
         _ = verify_corpus_manifest(out_dir)
+
+
+def test_atomic_write_json_round_trips_and_returns_file_hash(tmp_path: Path) -> None:
+    target = tmp_path / "nested" / "state.json"
+    sha_written = atomic_write_json(target, {"k": [1, 2]})
+    assert sha_written == sha256_file(target)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"k": [1, 2]}
+
+    # Overwriting replaces the content in place.
+    _ = atomic_write_json(target, {"k": [3]})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"k": [3]}
+    assert sorted(p.name for p in target.parent.iterdir()) == ["state.json"]
+
+
+def test_atomic_write_json_failure_leaves_no_temp_files(tmp_path: Path) -> None:
+    occupied = tmp_path / "dir_as_file"
+    occupied.mkdir()
+    with pytest.raises(IsADirectoryError):
+        _ = atomic_write_json(occupied, {"x": 1})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dir_as_file"]
+
+    with pytest.raises(TypeError):
+        _ = atomic_write_json(tmp_path / "bad.json", {"x": object()})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dir_as_file"]

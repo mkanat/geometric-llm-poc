@@ -1,10 +1,8 @@
-"""Tests for the `aro-cli` subcommands, checkpoint loading, and SVG plot rendering."""
+"""Tests for the `aro-cli` subcommands and checkpoint loading."""
 
 from __future__ import annotations
 
-import json
 import re
-import xml.etree.ElementTree as ET  # noqa: S405
 from dataclasses import asdict
 from typing import TYPE_CHECKING, cast
 
@@ -16,12 +14,9 @@ from aro.cli import check_order_premises, load_lm_checkpoint, main
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import seed_all
-from aro.plots import plot_track1_benchmarks, plot_track2_lm_curves
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-_SVG_NS = "{http://www.w3.org/2000/svg}"
 
 
 def _findall(pattern: str, text: str, flags: int = 0) -> list[str]:
@@ -251,77 +246,3 @@ def test_cli_check_order_infers_chain_and_detects_cycle(
     assert "CONTRADICTION DETECTED" in check_order_premises(
         "Alice<Bob,Bob<Zed,Zed<Alice", spatial_dim=6, steps=60
     )
-
-
-def _svg_root(path: Path) -> ET.Element:
-    return ET.fromstring(path.read_text(encoding="utf-8"))  # noqa: S314
-
-
-def test_track1_plot_draws_one_bar_per_model_and_metric(tmp_path: Path) -> None:
-    report = {
-        "reversal": {"aro_reverse_acc": 1.0, "baseline_reverse_acc": 0.0},
-        "soup_forests": {
-            "aro_distractor_100x_acc": 0.9,
-            "baseline_distractor_100x_acc": 0.5,
-        },
-        "entity_binding": {"aro_val_acc": 0.8, "baseline_val_acc": 0.4},
-        "geometric_ood": {
-            "aro_val_rel_mse": 1e-6,
-            "aro_ood_10x_rel_mse": 1e-5,
-            "aro_ood_100x_rot_rel_mse": 1e-4,
-            "baseline_val_rel_mse": 1e-3,
-            "baseline_ood_10x_rel_mse": 1e-1,
-            "baseline_ood_100x_rot_rel_mse": 1.0,
-        },
-        "bisector": {"aro_mean_drift": 0.0, "baseline_mean_drift": 0.3},
-        "transitivity": {
-            "consistent_mean_energy": 0.01,
-            "contradiction_mean_energy": 1.0,
-        },
-    }
-    report_path = tmp_path / "bench.json"
-    _ = report_path.write_text(json.dumps(report), encoding="utf-8")
-    out = tmp_path / "nested" / "track1.svg"
-    plot_track1_benchmarks(report_path, out)
-    root = _svg_root(out)
-    blue = [r for r in root.iter(f"{_SVG_NS}rect") if r.get("fill") == "#2563eb"]
-    red = [r for r in root.iter(f"{_SVG_NS}rect") if r.get("fill") == "#dc2626"]
-    assert len(blue) == len(red) == 8
-    # Reversal accuracy 100% vs 0%: the ARO bar is taller than the baseline bar.
-    assert float(blue[0].get("height", "0")) > float(red[0].get("height", "0"))
-
-
-def test_track2_plot_traces_each_history_point(tmp_path: Path) -> None:
-    aro_hist = {
-        "history": [
-            {"step": s, "val_loss": loss, "val_ppl": 2.0**loss}
-            for s, loss in ((0, 4.0), (5, 3.0), (10, 2.0))
-        ]
-    }
-    gpt_hist = {
-        "history": [
-            {"step": s, "val_loss": loss, "val_ppl": 2.0**loss}
-            for s, loss in ((0, 4.0), (10, 3.5))
-        ]
-    }
-    aro_p, gpt_p, out = (
-        tmp_path / "aro.json",
-        tmp_path / "gpt.json",
-        tmp_path / "track2.svg",
-    )
-    _ = aro_p.write_text(json.dumps(aro_hist), encoding="utf-8")
-    _ = gpt_p.write_text(json.dumps(gpt_hist), encoding="utf-8")
-    plot_track2_lm_curves(aro_p, gpt_p, out)
-    lines = list(_svg_root(out).iter(f"{_SVG_NS}polyline"))
-    assert len(lines) == 4
-    loss_aro = [
-        tuple(float(v) for v in pt.split(","))
-        for pt in lines[0].get("points", "").split()
-    ]
-    assert len(loss_aro) == 3
-    xs = [p[0] for p in loss_aro]
-    ys = [p[1] for p in loss_aro]
-    assert xs == sorted(xs)
-    # SVG y grows downward, so a decreasing loss is drawn with increasing y.
-    assert ys == sorted(ys)
-    assert len(lines[1].get("points", "").split()) == 2

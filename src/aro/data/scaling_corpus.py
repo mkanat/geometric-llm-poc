@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import random
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, cast, final
@@ -156,6 +157,20 @@ def sha256_file(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def atomic_write_json(path: Path, payload: object, *, indent: int = 2) -> str:
+    """Write JSON atomically via temp file + `os.replace`, returning the file SHA-256."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    raw = json.dumps(payload, indent=indent, sort_keys=True).encode("utf-8")
+    try:
+        _ = tmp_path.write_bytes(raw)
+        _ = tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return hashlib.sha256(raw).hexdigest()
 
 
 def compute_bpb(mean_nll_nats: float, num_tokens: int, num_utf8_bytes: int) -> float:

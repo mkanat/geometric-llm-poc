@@ -12,7 +12,7 @@ from aro.inference import StaticInferenceSession
 from aro.kernels import rational_swiglu_packed
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
-from aro.qualify import audit_pure_forward_ops
+from tests.invariant_checks import audit_pure_forward_ops
 
 
 def _make_cfg(

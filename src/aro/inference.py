@@ -48,11 +48,7 @@ from aro.geometry import (
     work_float_dtype,
 )
 from aro.kernels import exact_pairwise_dist_sq, get_aro_runtime_mode, scalar_projection
-from aro.layers import (
-    AlgebraicGapKernel,
-    apply_channel_matrix,
-    cached_distant_compat_ramp,
-)
+from aro.layers import AlgebraicGapKernel, apply_channel_matrix
 from aro.nn_utils import sample_from_probs, sample_next_token
 
 if TYPE_CHECKING:
@@ -64,7 +60,6 @@ if TYPE_CHECKING:
     from aro.layers import (
         AROLayer,
         GeometricEquivariantBlock,
-        LocalCtxCompatMode,
         MetricGapAttention,
         ScalarMetricMode,
     )
@@ -209,20 +204,6 @@ class _ReadoutScalarStatic:
 
 
 @dataclass(frozen=True, slots=True)
-class _LocalCtxStatic:
-    """Precomputed frozen local-context compatibility weights and scale for one layer."""
-
-    mode: LocalCtxCompatMode
-    w_compress: Tensor
-    w_q_mix_t: Tensor
-    w_k_mix_t: Tensor
-    lam_h: Tensor
-    ctx_dim: int
-    ramp_scale: float
-    ramp_scale_sq: float
-
-
-@dataclass(frozen=True, slots=True)
 class _LayerStaticCache:
     """Precomputed frozen constants and pre-packed weights for one causal `AROLayer`."""
 
@@ -234,7 +215,6 @@ class _LayerStaticCache:
     bipolar: _BipolarStatic | None
     alg: _AlgKernelStatic | None
     scalar: _ScalarAttnStatic | None
-    local_ctx: _LocalCtxStatic | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,15 +256,6 @@ class _ScalarDecodeState:
 
 
 @dataclass(slots=True)
-class _LocalCtxDecodeState:
-    """Mutable growing-prefix 3-lag compressed state & projected key cache for compatibility."""
-
-    static: _LocalCtxStatic
-    z_hist: Tensor
-    k_ctx_cache: Tensor
-
-
-@dataclass(slots=True)
 class _LayerDecodeState:
     """Mutable growing-prefix state for one `AROLayer` during incremental decoding."""
 
@@ -296,7 +267,6 @@ class _LayerDecodeState:
     ffn_centroid_sum: Tensor
     bipolar: _BipolarDecodeState | None
     scalar: _ScalarDecodeState | None
-    local_ctx: _LocalCtxDecodeState | None
 
 
 @dataclass(slots=True)
@@ -447,28 +417,6 @@ def _alg_or_softmax_weights(
     )
 
 
-def _build_local_ctx_static(
-    attn: MetricGapAttention,
-    work_dtype: torch.dtype,
-    model_dtype: torch.dtype,
-) -> _LocalCtxStatic | None:
-    lc = attn.local_ctx_compat
-    if lc is None:
-        return None
-    return _LocalCtxStatic(
-        mode=lc.mode,
-        w_compress=lc.w_compress.weight.detach().to(model_dtype),
-        w_q_mix_t=lc.w_q_mix.detach().to(model_dtype).transpose(-1, -2).contiguous(),
-        w_k_mix_t=lc.w_k_mix.detach().to(model_dtype).transpose(-1, -2).contiguous(),
-        lam_h=alg_positive(lc.compat_lambda_raw.detach().to(work_dtype)).view(
-            1, lc.n_heads, 1, 1
-        ),
-        ctx_dim=lc.ctx_dim,
-        ramp_scale=lc.ramp_scale,
-        ramp_scale_sq=lc.ramp_scale * lc.ramp_scale,
-    )
-
-
 def _prepare_layer_static(
     layer: AROLayer,
     frame: EmergentSpatialFrame,
@@ -507,7 +455,6 @@ def _prepare_layer_static(
         bipolar=_build_bipolar_static(attn, roles, work_dtype),
         alg=_build_alg_kernel_static(attn, work_dtype),
         scalar=_build_scalar_attn_static(attn, work_dtype, model_dtype),
-        local_ctx=_build_local_ctx_static(attn, work_dtype, model_dtype),
     )
 
 
@@ -808,23 +755,6 @@ def _alloc_layer_state(
         if l_stat.scalar is not None
         else None
     )
-    local_ctx_st = (
-        _LocalCtxDecodeState(
-            static=l_stat.local_ctx,
-            z_hist=torch.zeros(
-                (batch_size, attn.n_heads, 3, l_stat.local_ctx.ctx_dim),
-                device=dev,
-                dtype=model_dtype,
-            ),
-            k_ctx_cache=torch.zeros(
-                (batch_size, attn.n_heads, capacity, l_stat.local_ctx.ctx_dim),
-                device=dev,
-                dtype=work_dtype,
-            ),
-        )
-        if l_stat.local_ctx is not None
-        else None
-    )
     return _LayerDecodeState(
         x0_anchor=torch.zeros(
             (batch_size, 1, attn.num_ch, spatial_dim), device=dev, dtype=model_dtype
@@ -848,7 +778,6 @@ def _alloc_layer_state(
         ffn_centroid_sum=torch.zeros((batch_size, 1, 1, spatial_dim), device=dev, dtype=model_dtype),
         bipolar=bipolar_st,
         scalar=scalar_st,
-        local_ctx=local_ctx_st,
     )
 
 
@@ -1291,8 +1220,6 @@ class StaticInferenceSession:
         l_stat: _LayerStaticCache,
         d2_hat: Tensor,
         u_scale_phi: tuple[Tensor, Tensor, Tensor],
-        *,
-        compat_penalty: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         causal_mask = cached_causal_mask(d2_hat.shape[-1], d2_hat.device)
         if l_stat.alg is not None:
@@ -1307,13 +1234,6 @@ class StaticInferenceSession:
                 d2_hat, alpha = self._prefill_midpoint(
                     attn, l_stat, (u, d_scale, phi, alpha), l_stat.alg.beta_refine
                 )
-            if (
-                compat_penalty is not None
-                and l_stat.local_ctx is not None
-                and l_stat.local_ctx.mode == "multiplicative"
-            ):
-                w_mod = alpha * torch.reciprocal(1.0 + compat_penalty)
-                alpha = safe_div(w_mod, w_mod.sum(dim=-1, keepdim=True))
             d_hat = safe_sqrt(d2_hat) if l_stat.scalar is not None else d2_hat
             return d2_hat, d_hat, alpha
         d_hat = safe_sqrt(d2_hat)
@@ -1386,51 +1306,6 @@ class StaticInferenceSession:
         ).clamp_min(0.0).masked_fill(cached_eye_bool(seq_len, s_normed.device), 0.0)
         return d2_hat + sc.lam_s_scale * d2_s
 
-    def _prefill_local_ctx(
-        self,
-        lc_st: _LocalCtxDecodeState,
-        s_normed: Tensor,
-        n_heads: int,
-    ) -> Tensor:
-        bsz, seq_len, _ = s_normed.shape
-        lc = lc_st.static
-        z = (
-            fn.linear(s_normed, lc.w_compress)
-            .view(bsz, seq_len, n_heads, lc.ctx_dim)
-            .permute(0, 2, 1, 3)
-        )
-        z_pad = fn.pad(z, (0, 0, 3, 0))
-        _ = lc_st.z_hist.copy_(
-            torch.stack(
-                [z_pad[:, :, seq_len + 2], z_pad[:, :, seq_len + 1], z_pad[:, :, seq_len]], dim=2
-            )
-        )
-        z_q_cat = torch.cat(
-            [
-                z_pad[:, :, 3 : seq_len + 3],
-                z_pad[:, :, 2 : seq_len + 2],
-                z_pad[:, :, 1 : seq_len + 1],
-            ],
-            dim=-1,
-        )
-        z_k_cat = torch.cat(
-            [
-                z_pad[:, :, 2 : seq_len + 2],
-                z_pad[:, :, 1 : seq_len + 1],
-                z_pad[:, :, 0:seq_len],
-            ],
-            dim=-1,
-        )
-        q_ctx = torch.matmul(z_q_cat, lc.w_q_mix_t)
-        k_ctx = torch.matmul(z_k_cat, lc.w_k_mix_t)
-        lc_st.k_ctx_cache[:, :, :seq_len] = k_ctx.to(self.work_dtype)
-        d2_ctx = (
-            exact_pairwise_dist_sq(q_ctx.unsqueeze(-2), k_ctx.unsqueeze(-2)).to(self.work_dtype)
-            / float(lc.ctx_dim)
-        )
-        r_mat = cached_distant_compat_ramp(seq_len, lc.ramp_scale, s_normed.device, self.work_dtype)
-        return lc.lam_h * r_mat * d2_ctx
-
     def _prefill_sem_dist(
         self,
         l_stat: _LayerStaticCache,
@@ -1485,17 +1360,10 @@ class StaticInferenceSession:
             d2_sem + time_ruler_dist_sq(l_stat.gamma_t, d_scale, phi, l_stat.tau_t),
             d_scale * d_scale,
         )
-        compat_penalty: Tensor | None = None
         if l_st.scalar is not None:
             s_normed = l_st.scalar.static.s_norm.forward(s)
             d2_hat = self._prefill_scalar_fuse(l_st.scalar, s_normed, d2_hat, attn.n_heads)
-            if l_st.local_ctx is not None:
-                compat_penalty = self._prefill_local_ctx(l_st.local_ctx, s_normed, attn.n_heads)
-                if l_st.local_ctx.static.mode == "additive":
-                    d2_hat = torch.add(d2_hat, compat_penalty)
-        d2_hat, d_hat, alpha = self._prefill_attn_weights(
-            attn, l_stat, d2_hat, (u, d_scale, phi), compat_penalty=compat_penalty
-        )
+        d2_hat, d_hat, alpha = self._prefill_attn_weights(attn, l_stat, d2_hat, (u, d_scale, phi))
         return _aggregate_attn_outputs(
             attn, (x, s), (v_flat, v_flat), (alpha, d_hat, d2_hat), l_st.scalar
         )
@@ -1786,40 +1654,6 @@ class StaticInferenceSession:
         )
         return d2_hat + sc.lam_s_scale * d2_s
 
-    def _step_local_ctx(
-        self,
-        lc_st: _LocalCtxDecodeState,
-        s_normed_t: Tensor,
-        n_heads: int,
-        step: _StepMasks,
-    ) -> Tensor:
-        bsz = s_normed_t.shape[0]
-        lc = lc_st.static
-        k_cat_t = lc_st.z_hist.reshape(bsz, n_heads, 1, 3 * lc.ctx_dim)
-        z_t = (
-            fn.linear(s_normed_t, lc.w_compress)
-            .view(bsz, 1, n_heads, lc.ctx_dim)
-            .permute(0, 2, 1, 3)
-        )
-        q_cat_t = torch.cat(
-            [z_t, lc_st.z_hist[:, :, 0:1], lc_st.z_hist[:, :, 1:2]],
-            dim=-1,
-        )
-        q_ctx_t = torch.matmul(q_cat_t, lc.w_q_mix_t).to(self.work_dtype)
-        k_ctx_t = torch.matmul(k_cat_t, lc.w_k_mix_t).to(self.work_dtype)
-        z_prev0 = lc_st.z_hist[:, :, 0:1].clone()
-        z_prev1 = lc_st.z_hist[:, :, 1:2].clone()
-        _ = lc_st.z_hist[:, :, 0:1].copy_(z_t)
-        _ = lc_st.z_hist[:, :, 1:2].copy_(z_prev0)
-        _ = lc_st.z_hist[:, :, 2:3].copy_(z_prev1)
-        _ = lc_st.k_ctx_cache.index_copy_(2, step.cur_pos_idx, k_ctx_t)
-        diff = q_ctx_t - lc_st.k_ctx_cache
-        d2_ctx_t = (diff * diff).sum(dim=-1).unsqueeze(-2) / float(lc.ctx_dim)
-        delta = (step.cur_pos_scalar.to(self.work_dtype) - step.pos_range_w).clamp_min(0.0)
-        delta_sq = delta * delta
-        r_t = (delta_sq / (delta_sq + lc.ramp_scale_sq)).view(1, 1, 1, -1)
-        return lc.lam_h * r_t * d2_ctx_t
-
     def _step_sem_dist(
         self,
         l_stat: _LayerStaticCache,
@@ -1854,15 +1688,13 @@ class StaticInferenceSession:
         ).reshape(bsz, n_heads, 1, -1)
         return d2_sem, d_scale_m.repeat_interleave(2, dim=1)
 
-    def _step_attn_weights(  # noqa: PLR0913
+    def _step_attn_weights(
         self,
         attn: MetricGapAttention,
         l_stat: _LayerStaticCache,
         l_st: _LayerDecodeState,
         d2_and_ctx: tuple[Tensor, Tensor, Tensor, Tensor],
         step: _StepMasks,
-        *,
-        compat_penalty: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         d2_hat, u_t, d_scale, phi = d2_and_ctx
         if l_stat.alg is not None:
@@ -1876,13 +1708,6 @@ class StaticInferenceSession:
                 d2_hat, alpha = self._step_midpoint(
                     attn, l_stat, l_st, (u_t, d_scale, phi, alpha, l_stat.alg.beta_refine), step
                 )
-            if (
-                compat_penalty is not None
-                and l_stat.local_ctx is not None
-                and l_stat.local_ctx.mode == "multiplicative"
-            ):
-                w_mod = alpha * torch.reciprocal(1.0 + compat_penalty)
-                alpha = safe_div(w_mod, w_mod.sum(dim=-1, keepdim=True))
             d_hat = safe_sqrt(d2_hat) if l_st.scalar is not None else d2_hat
             return d2_hat, d_hat, alpha
         d_hat = safe_sqrt(d2_hat)
@@ -1907,17 +1732,10 @@ class StaticInferenceSession:
             d2_sem + time_ruler_dist_sq(l_stat.gamma_t, d_scale, phi, l_stat.tau_t),
             d_scale * d_scale,
         )
-        compat_penalty: Tensor | None = None
         if l_st.scalar is not None:
             s_normed_t = l_st.scalar.static.s_norm.forward(s_t)
             d2_hat = self._step_scalar_fuse(l_st.scalar, s_normed_t, d2_hat, attn.n_heads, step)
-            if l_st.local_ctx is not None:
-                compat_penalty = self._step_local_ctx(l_st.local_ctx, s_normed_t, attn.n_heads, step)
-                if l_st.local_ctx.static.mode == "additive":
-                    d2_hat = torch.add(d2_hat, compat_penalty)
-        d2_hat, d_hat, alpha = self._step_attn_weights(
-            attn, l_stat, l_st, (d2_hat, u_t, d_scale, phi), step, compat_penalty=compat_penalty
-        )
+        d2_hat, d_hat, alpha = self._step_attn_weights(attn, l_stat, l_st, (d2_hat, u_t, d_scale, phi), step)
         return _aggregate_attn_outputs(
             attn, (x_t, s_t), (v_t, l_st.v_cache), (alpha, d_hat, d2_hat), l_st.scalar
         )
@@ -2050,8 +1868,6 @@ class StaticInferenceSession:
                 _ = l_st.scalar.sm_cache[:, :, prompt_len:].zero_()
                 _ = l_st.scalar.sm_sq_cache[:, :, prompt_len:].zero_()
                 _ = l_st.scalar.sv_cache[:, :, prompt_len:].zero_()
-            if l_st.local_ctx is not None:
-                _ = l_st.local_ctx.k_ctx_cache[:, :, prompt_len:].zero_()
         if state.witness is not None:
             w_st = state.witness
             _ = w_st.x0_hist[:, prompt_len:].zero_()
@@ -2201,108 +2017,3 @@ class StaticInferenceSession:
                     pts, temperature=temperature, top_k=top_k, generator=generator
                 )
         return out.clone()
-
-
-class CudaGraphDecodeRunner:
-    """Explicit CUDA Graph replay runner for fixed-capacity `StaticInferenceSession` decoding.
-
-    Captures one persistent-address graph executing `_decode_step_core -> probs -> greedy argmax`
-    against long-lived `IncrementalDecodeState` buffers. Every call to `prefill()` resets and
-    overwrites the live buffers in place via `prefill_points_into()` so capture/warmup mutations
-    never leak into real generations.
-    """
-
-    session: StaticInferenceSession
-    state: IncrementalDecodeState
-    out_probs_buf: Tensor
-    out_next_tok_buf: Tensor
-    _graph: torch.cuda.CUDAGraph
-
-    @torch.inference_mode()
-    def __init__(
-        self,
-        session: StaticInferenceSession,
-        *,
-        batch_size: int = 1,
-        capacity: int = 128,
-    ) -> None:
-        """Warm up on a side stream and capture one fixed-capacity decode CUDA Graph."""
-        if batch_size <= 0 or capacity < 2:
-            raise ValueError(f"Expected batch_size >= 1 and capacity >= 2, got {(batch_size, capacity)}")
-        self.session = session
-        dev = session.emb.device
-        self.state = session.allocate_decode_state(batch_size, capacity)
-        self.out_probs_buf = torch.zeros(
-            (batch_size, session.model.cfg.vocab_size), device=dev, dtype=session.work_dtype
-        )
-        self.out_next_tok_buf = torch.zeros((batch_size, 1), device=dev, dtype=torch.long)
-
-        # Initialize buffers with a dummy 1-token prompt so anchors are finite during warmup/capture.
-        dummy_prompt = torch.zeros((batch_size, 1), device=dev, dtype=torch.long)
-        _ = session.prefill_points_into(dummy_prompt, self.state)
-        _ = self.state.cur_pos_buf.fill_(1)
-        _ = self.state.tok_buf.zero_()
-
-        def _graph_body() -> None:
-            pred = session.run_decode_step_buffers(self.state)
-            probs = session.probs_from_points(pred).squeeze(1)
-            _ = self.out_probs_buf.copy_(probs)
-            _ = self.out_next_tok_buf.copy_(probs.argmax(dim=-1, keepdim=True))
-
-        side = torch.cuda.Stream(device=dev)
-        cur = torch.cuda.current_stream(device=dev)
-        side.wait_stream(cur)
-        with torch.cuda.stream(side):
-            for _ in range(3):
-                _graph_body()
-        cur.wait_stream(side)
-        self._graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self._graph):
-            _graph_body()
-        self.state.cur_len = 0
-
-    @torch.inference_mode()
-    def prefill(self, prompt_ids: Tensor) -> Tensor:
-        """Prefill `prompt_ids` in-place into captured state buffers, returning initial probs `(B, V)`."""
-        last_pts = self.session.prefill_points_into(prompt_ids, self.state)
-        probs = self.session.probs_from_points(last_pts).squeeze(1)
-        _ = self.out_probs_buf.copy_(probs)
-        _ = self.out_next_tok_buf.copy_(probs.argmax(dim=-1, keepdim=True))
-        return self.out_probs_buf.clone()
-
-    @torch.inference_mode()
-    def decode_step_probs(self, next_token_id: Tensor) -> Tensor:
-        """Replay captured decode graph for `next_token_id: (B, 1)` returning exact probs `(B, V)`."""
-        if self.state.cur_len >= self.state.capacity:
-            raise ValueError(
-                f"CudaGraphDecodeRunner capacity ({self.state.capacity}) exceeded at cur_len={self.state.cur_len}"
-            )
-        _ = self.state.cur_pos_buf.fill_(self.state.cur_len)
-        _ = self.state.tok_buf.copy_(next_token_id)
-        self._graph.replay()
-        self.state.cur_len += 1
-        return self.out_probs_buf.clone()
-
-    @torch.inference_mode()
-    def generate_greedy(self, prompt_ids: Tensor, *, max_new_tokens: int = 32) -> Tensor:
-        """Greedily generate `max_new_tokens` via zero-allocation CUDA Graph replay."""
-        bsz, prompt_len = prompt_ids.shape
-        out = torch.empty(
-            (bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=prompt_ids.device
-        )
-        out[:, :prompt_len] = prompt_ids
-        if max_new_tokens <= 0:
-            return out
-        _ = self.prefill(prompt_ids)
-        out[:, prompt_len : prompt_len + 1] = self.out_next_tok_buf
-        for step in range(1, max_new_tokens):
-            if self.state.cur_len >= self.state.capacity:
-                raise ValueError(
-                    f"CudaGraphDecodeRunner capacity ({self.state.capacity}) exceeded at step={step}"
-                )
-            _ = self.state.tok_buf.copy_(self.out_next_tok_buf)
-            _ = self.state.cur_pos_buf.fill_(self.state.cur_len)
-            self._graph.replay()
-            self.state.cur_len += 1
-            out[:, prompt_len + step : prompt_len + step + 1] = self.out_next_tok_buf
-        return out

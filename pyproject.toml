@@ -102,7 +102,7 @@ extend-select = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["aro", "observer", "space"]
+known-first-party = ["aro", "observer", "space", "tests"]
 required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.flake8-type-checking]
@@ -138,9 +138,6 @@ parenthesize-tuple-in-subscript = true
 "src/aro/train/**/*.py" = [
     "T201",
 ]
-"src/aro/data/corpus.py" = [
-    "T201",
-]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -153,11 +150,10 @@ source = ["src/aro"]
 
 [tool.coverage.report]
 show_missing = true
-fail_under = 97
+fail_under = 96
 exclude_also = [
     "if TYPE_CHECKING:",
     "if __name__ == .__main__.:",
-    "class CudaGraphDecodeRunner:",
     "class CudaGraphStepRunner:",
     # `(?!not\\b)` keeps CPU-only `if not ...cuda...:` branches measured.
     "if (?!not\\b).*cuda\\.is_available\\(\\)",

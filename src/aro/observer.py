@@ -16,7 +16,6 @@ from torch.nn import functional as fn
 from aro.geometry import (
     channel_pairwise_dist_sq,
     effective_angle_deg,
-    gram_schmidt_orthogonalize,
     pairwise_rms_scale,
     safe_div,
     safe_sqrt,
@@ -64,90 +63,6 @@ class RelaxOrderConfig:
     lr: float = 0.08
     non_coincidence_weight: float = 0.2
     seed: int = 0
-
-
-@final
-class OrthogonalFrameBank(nn.Module):
-    """Bank of K <= N mutually perpendicular bipolar concept axes in R^N (secs. 20-21)."""
-
-    num_axes: int
-    spatial_dim: int
-    raw_axes: nn.Parameter
-    log_lengths: nn.Parameter | None
-
-    def __init__(
-        self,
-        num_axes: int,
-        spatial_dim: int,
-        *,
-        learn_lengths: bool = True,
-    ) -> None:
-        """Initialize `num_axes` orthogonal bipolar axes in R^{spatial_dim}."""
-        super().__init__()
-        if num_axes > spatial_dim:
-            msg = (
-                f"Cannot spawn {num_axes} perpendicular axes in R^{spatial_dim}; "
-                + "set spatial_dim >= num_axes."
-            )
-            raise ValueError(msg)
-        self.num_axes = num_axes
-        self.spatial_dim = spatial_dim
-        init = torch.randn(num_axes, spatial_dim) * 0.05
-        init[:, :num_axes] += torch.eye(num_axes)
-        self.raw_axes = nn.Parameter(init)
-        self.log_lengths = nn.Parameter(torch.zeros(num_axes)) if learn_lengths else None
-
-    def unit_axes(self) -> Tensor:
-        """Return exact orthonormal axes `(K, N)` via Modified Gram-Schmidt."""
-        return gram_schmidt_orthogonalize(self.raw_axes)
-
-    def axes(self) -> Tensor:
-        """Return orthogonal bipolar axis vectors `(K, N)`."""
-        q = self.unit_axes()
-        if self.log_lengths is not None:
-            lengths = torch.exp(self.log_lengths.clamp(-3.0, 3.0)).unsqueeze(-1)
-            return q * lengths
-        return q
-
-    def poles(self, anchor: Tensor, axis_idx: Tensor | int) -> tuple[Tensor, Tensor]:
-        """Return opposite poles `(anchor - v_r, anchor + v_r)` around midpoint `anchor`."""
-        v = self.axes()[axis_idx]
-        return anchor - v, anchor + v
-
-    def target_point(
-        self,
-        anchor: Tensor,
-        axis_idx: Tensor | int,
-        *,
-        reverse: bool = False,
-    ) -> Tensor:
-        """Return forward target `anchor + v_r` or exact reverse target `anchor - v_r`."""
-        v = self.axes()[axis_idx]
-        return anchor - v if reverse else anchor + v
-
-    def bipolar_distance(
-        self,
-        a: Tensor,
-        b: Tensor,
-        axis_idx: Tensor | int,
-        *,
-        reverse: bool = False,
-    ) -> Tensor:
-        """Return symmetric Euclidean distance `d(b, a + v_r)` or `d(b, a - v_r)`."""
-        diff = b - self.target_point(a, axis_idx, reverse=reverse)
-        return safe_sqrt((diff * diff).sum(dim=-1))
-
-    def sidedness_score(self, a: Tensor, b: Tensor, axis_idx: Tensor | int) -> Tensor:
-        """Return signed sidedness `d(b, a - v)^2 - d(b, a + v)^2 = 4 <b - a, v>`."""
-        v = self.axes()[axis_idx]
-        return 4.0 * ((b - a) * v).sum(dim=-1)
-
-    def orthogonality_defect(self) -> float:
-        """Return max off-diagonal `|<q_a, q_b>|` across all distinct axes."""
-        q = self.unit_axes()
-        gram = q @ q.transpose(-1, -2)
-        eye = torch.eye(self.num_axes, device=q.device, dtype=q.dtype)
-        return float((gram - eye).abs().max().item())
 
 
 @final
@@ -201,45 +116,6 @@ def non_coincidence_energy(x: Tensor, margin: float = 0.25) -> Tensor:
     violation = fn.relu(margin - d_hat).masked_fill(~off_diag, 0.0)
     denom = max(1, num_pts * (num_pts - 1))
     return (violation * violation).sum(dim=(-2, -1)) / float(denom)
-
-
-def betweenness_energy(a: Tensor, b: Tensor, c: Tensor, scale: Tensor | float = 1.0) -> Tensor:
-    """Compute sec. 16 Betweenness energy `((d(a,b) + d(b,c) - d(a,c)) / scale)^2`."""
-    dab = safe_sqrt(((a - b) ** 2).flatten(-1).sum(dim=-1))
-    dbc = safe_sqrt(((b - c) ** 2).flatten(-1).sum(dim=-1))
-    dac = safe_sqrt(((a - c) ** 2).flatten(-1).sum(dim=-1))
-    defect = safe_div(dab + dbc - dac, torch.as_tensor(scale, device=a.device, dtype=a.dtype))
-    return defect * defect
-
-
-def perpendicular_energy(a: Tensor, c: Tensor, d_pt: Tensor, scale: Tensor | float = 1.0) -> Tensor:
-    """Compute sec. 20.1 Perpendicularity energy `((d(a, d) - d(c, d)) / scale)^2`."""
-    dad = safe_sqrt(((a - d_pt) ** 2).flatten(-1).sum(dim=-1))
-    dcd = safe_sqrt(((c - d_pt) ** 2).flatten(-1).sum(dim=-1))
-    defect = safe_div(dad - dcd, torch.as_tensor(scale, device=a.device, dtype=a.dtype))
-    return defect * defect
-
-
-def flatness_energy(
-    c: Tensor,
-    d_pt: Tensor,
-    c2: Tensor,
-    d2_pt: Tensor,
-    scale: Tensor | float = 1.0,
-) -> Tensor:
-    """Compute sec. 22 Flatness midpoint-scaling energy `((d(c2,d2) - 2*d(c,d)) / scale)^2`."""
-    dcd = safe_sqrt(((c - d_pt) ** 2).flatten(-1).sum(dim=-1))
-    dc2d2 = safe_sqrt(((c2 - d2_pt) ** 2).flatten(-1).sum(dim=-1))
-    defect = safe_div(dc2d2 - 2.0 * dcd, torch.as_tensor(scale, device=c.device, dtype=c.dtype))
-    return defect * defect
-
-
-def roundness_energy(a: Tensor, b: Tensor, m: Tensor, scale: Tensor | float = 1.0) -> Tensor:
-    """Compute sec. 23 Roundness bisector energy `((d(m, a) - d(m, b)) / scale)^2`."""
-    dma = safe_sqrt(((m - a) ** 2).flatten(-1).sum(dim=-1))
-    dmb = safe_sqrt(((m - b) ** 2).flatten(-1).sum(dim=-1))
-    defect = safe_div(dma - dmb, torch.as_tensor(scale, device=a.device, dtype=a.dtype))
-    return defect * defect
 
 
 def bipolar_order_energy(

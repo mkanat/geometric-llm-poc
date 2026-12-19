@@ -30,16 +30,13 @@ from aro.nn_utils import (
 from aro.qualify import (
     ParityExecutionPair,
     QualificationThresholds,
-    audit_pure_forward_ops,
     compare_optimizer_states,
     eager_accum_fb,
-    measure_causal_leakage,
-    measure_relative_translation_magnitude,
     measure_sim_invariance_breakdown,
-    verify_prob_parity,
     verify_training_parity,
 )
 from aro.train.recursive_adapt import bucket_synth_seq_len
+from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
 
 def _pure_wf_model(
@@ -183,7 +180,7 @@ def test_random_orthogonal_high_n_fp32() -> None:
     assert err64 < 1e-5
 
 
-def test_causal_leakage_and_prob_parity() -> None:
+def test_causal_leakage_detects_no_future_dependence() -> None:
     seed_all(11)
     wf = _pure_wf_model()
     gpt = StandardGPTBaseline(
@@ -194,16 +191,6 @@ def test_causal_leakage_and_prob_parity() -> None:
     assert measure_causal_leakage(gpt, ids) < 1e-6
     with pytest.raises(ValueError, match="seq_len >= 2"):
         _ = measure_causal_leakage(wf, ids[:, :1])
-
-    p = torch.tensor([0.2, 0.8])
-    ok, diff = verify_prob_parity(p, p + 1e-7, max_diff=1e-6)
-    assert ok is True
-    assert diff < 1e-6
-    bad_ok, bad_diff = verify_prob_parity(p, torch.tensor([float("nan"), 0.8]))
-    assert bad_ok is False
-    assert bad_diff == float("inf")
-    bad_ok2, _ = verify_prob_parity(torch.tensor([float("inf"), 0.8]), p)
-    assert bad_ok2 is False
 
 
 def test_verify_training_parity_pass_and_input_guards() -> None:
@@ -776,20 +763,3 @@ def test_extended_transcendental_ops_and_relative_translation_magnitude() -> Non
     )
     assert bad_rms_dtype.transcendental_ops == ()
     assert any("float64" in item for item in bad_rms_dtype.unexpected_dtypes)
-
-
-def test_relative_translation_magnitude_scales_inversely_with_vocab_scale() -> None:
-    seed_all(42)
-    emb = torch.randn((32, 8, 8))
-    base = measure_relative_translation_magnitude(emb, seed=1234)
-    assert base > 0.0
-    # The fixed-seed translation is divided by the centered vocabulary scale.
-    assert math.isclose(
-        measure_relative_translation_magnitude(emb * 4.0, seed=1234),
-        base / 4.0,
-        rel_tol=1e-6,
-    )
-    assert math.isclose(
-        measure_relative_translation_magnitude(emb + 3.0, seed=1234), base, rel_tol=1e-5
-    )
-    assert measure_relative_translation_magnitude(emb, seed=1234) == base

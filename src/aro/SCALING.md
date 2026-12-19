@@ -101,6 +101,8 @@ Evaluate checkpoints locally on CPU in strict saved precision (`fp32`/`fp64`) us
 
 Every training, adaptation, and evaluation campaign must conform to a versioned, validated observability contract before results are accepted or promoted. Diagnostic warning flags are strictly separated from pre-registered pass/fail eligibility gates.
 
+> **Implementation status:** No shared code implements this contract today. The former telemetry-schema, persistence, lineage, warning-band, and gradient-attribution helpers were removed because no runner used them; `aro.telemetry` now provides only exact-target BPB accounting (`build_bpb_accounting`, `exact_target_utf8_bytes`) and uncapped perplexity (`uncapped_ppl`). Each campaign must implement the items below itself.
+
 1. **Persistence, Lineage, Applicability & Counter Semantics (Priority 0):**
    - **Atomic per-run persistence:** Write a versioned per-run telemetry record (`<run_dir>/telemetry.json`) via atomic temporary-file replacement plus durable storage commit after each phase/milestone and on structured failure, with immutable `attempt_id`s so failed gates and diagnostic reproductions are preserved separately and worker crashes never drop completed records.
    - **Explicit counter semantics:** Always record interval, segment, and cumulative step/clip/token counts alongside their exact denominators, predecessor run IDs, and cooldown/fork ancestry; reconcile cumulative totals automatically.

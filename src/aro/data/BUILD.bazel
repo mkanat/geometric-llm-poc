@@ -33,32 +33,6 @@ py_library(
 )
 
 py_library(
-    name = "corpus",
-    srcs = ["corpus.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        "@pypi//httpx",
-        "@pypi//numpy",
-        "@pypi//tokenizers",
-    ],
-)
-
-py_library(
-    name = "corpus_split",
-    srcs = ["corpus_split.py"],
-    imports = ["../.."],
-    visibility = [
-        "//src/aro/train:__pkg__",
-        "//tests:__pkg__",
-    ],
-    deps = [
-        ":phase3_corpus",
-        "@pypi//numpy",
-    ],
-)
-
-py_library(
     name = "data",
     srcs = ["__init__.py"],
     imports = ["../.."],
@@ -141,14 +115,6 @@ py_library(
 )
 
 py_library(
-    name = "nested_prose",
-    srcs = ["nested_prose.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = ["@pypi//torch"],
-)
-
-py_library(
     name = "phase3_corpus",
     srcs = ["phase3_corpus.py"],
     imports = ["../.."],
@@ -160,38 +126,6 @@ py_library(
         ":scaling_corpus",
         "@pypi//tokenizers",
     ],
-)
-
-py_library(
-    name = "phase3_depth",
-    srcs = ["phase3_depth.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        ":deep_reasoning_templates",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "phase3_overwrite",
-    srcs = ["phase3_overwrite.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        ":deep_reasoning_templates",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "relational_curriculum",
-    srcs = ["relational_curriculum.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = ["@pypi//torch"],
 )
 
 py_library(
@@ -216,19 +150,13 @@ pyright_test(
     deps = [
         ":babi_eval",
         ":benchmarks",
-        ":corpus",
-        ":corpus_split",
         ":data",
         ":deep_reasoning",
         ":deep_reasoning_background",
         ":deep_reasoning_oracle",
         ":deep_reasoning_templates",
         ":deep_reasoning_worlds",
-        ":nested_prose",
         ":phase3_corpus",
-        ":phase3_depth",
-        ":phase3_overwrite",
-        ":relational_curriculum",
         ":scaling_corpus",
     ],
 )

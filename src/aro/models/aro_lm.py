@@ -70,7 +70,6 @@ if TYPE_CHECKING:
     from aro.geometry import TimeRulerMode
     from aro.layers import (
         AttentionDiagnostics,
-        LocalCtxCompatMode,
         ProjectionPrecision,
         ScalarMetricMode,
     )
@@ -135,9 +134,6 @@ class AROLMConfig:
     gram_hidden_dim: int = 128
     witness_memory_mode: WitnessMemoryMode = "unordered"
     witness_anchor_only_window: bool = False
-    local_ctx_compat_mode: LocalCtxCompatMode = "none"
-    local_ctx_compat_dim: int = 16
-    local_ctx_compat_ramp_scale: float = 32.0
     projection_precision: ProjectionPrecision = "fp32"
     legacy_frame_sqrt: bool = False
     eod_token_id: int | None = None
@@ -165,17 +161,6 @@ class AROLMConfig:
                 f"emergent_frame_dim ({k}) must satisfy 1 <= K <= spatial_dim ({self.spatial_dim})"
             )
         return k
-
-    @staticmethod
-    def _parse_local_ctx_compat_mode(raw_val: object) -> LocalCtxCompatMode:
-        val = str(raw_val)
-        if val == "multiplicative":
-            return "multiplicative"
-        if val == "additive":
-            return "additive"
-        if val == "none":
-            return "none"
-        raise ValueError(f"Unsupported local_ctx_compat_mode {val!r}")
 
     @staticmethod
     def _parse_witness_mode(raw_val: object) -> WitnessMemoryMode:
@@ -345,11 +330,6 @@ class AROLMConfig:
                 raw.get("witness_memory_mode", "unordered")
             ),
             witness_anchor_only_window=bool(raw.get("witness_anchor_only_window")),
-            local_ctx_compat_mode=cls._parse_local_ctx_compat_mode(
-                raw.get("local_ctx_compat_mode", "none")
-            ),
-            local_ctx_compat_dim=int(str(raw.get("local_ctx_compat_dim", 16))),
-            local_ctx_compat_ramp_scale=float(str(raw.get("local_ctx_compat_ramp_scale", 32.0))),
             projection_precision=cast("ProjectionPrecision", raw.get("projection_precision", "fp32")),
             legacy_frame_sqrt=legacy_frame_sqrt,
         )
@@ -570,9 +550,6 @@ class AROLanguageModel(nn.Module):
             projection_precision=cfg.projection_precision,
             midpoint_refinement=cfg.midpoint_refinement,
             midpoint_eta=cfg.midpoint_eta,
-            local_ctx_compat_mode=cfg.local_ctx_compat_mode,
-            local_ctx_compat_dim=cfg.local_ctx_compat_dim,
-            local_ctx_compat_ramp_scale=cfg.local_ctx_compat_ramp_scale,
         )
         self._typed_layers = [
             AROLayer(
@@ -625,19 +602,12 @@ class AROLanguageModel(nn.Module):
             self.recursive_branch = RecursiveMediatorBranch(
                 cfg.num_channels,
                 RecursiveMediatorConfig(
-                    vocab_size=cfg.vocab_size,
                     num_channels=cfg.recursive_channels,
-                    spatial_dim=cfg.spatial_dim,
                     n_construct_rounds=cfg.recursive_rounds,
                     n_witness_hops=cfg.recursive_hops,
                     n_struct_heads=cfg.recursive_struct_heads,
                     match_channels=min(16, cfg.recursive_channels),
                     gate_channels=min(8, cfg.recursive_channels),
-                    sphere_vocab=False,
-                    freeze_identity_emb=False,
-                    anon_token_ids=(),
-                    struct_groups=(),
-                    wh_token_ids=(),
                     use_addr_pointers=cfg.recursive_use_addr_pointers,
                     use_displacement_transport=False,
                     allow_null_hop0=not cfg.recursive_evidence_gate,

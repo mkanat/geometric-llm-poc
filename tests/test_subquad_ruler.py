@@ -22,9 +22,9 @@ from aro.geometry import (
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
-from aro.qualify import audit_pure_forward_ops
 from aro.static_parity import verify_trained_static_parity_v2
 from aro.train.scaling_runner import ScalingJobSpec, save_inference_checkpoint
+from tests.invariant_checks import audit_pure_forward_ops
 
 if TYPE_CHECKING:
     from pathlib import Path

@@ -123,13 +123,6 @@ py_library(
 )
 
 py_library(
-    name = "plots",
-    srcs = ["plots.py"],
-    imports = [".."],
-    visibility = ["//tests:__pkg__"],
-)
-
-py_library(
     name = "qualify",
     srcs = ["qualify.py"],
     imports = [".."],
@@ -141,7 +134,6 @@ py_library(
         ":geometry",
         ":kernels",
         ":nn_utils",
-        ":telemetry",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
         "@pypi//torch",
@@ -219,7 +211,6 @@ pyright_test(
         ":layers",
         ":nn_utils",
         ":observer",
-        ":plots",
         ":qualify",
         ":recursive_mediator",
         ":static_parity",

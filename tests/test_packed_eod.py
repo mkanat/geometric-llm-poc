@@ -61,7 +61,7 @@ def test_panel_readout_all_gradients(size: int, bias: float) -> None:
         torch.testing.assert_close(g, ref, atol=2e-5, rtol=3e-5)
 
 
-@pytest.mark.parametrize("variant", ["flat", "witness", "gram", "midpoint", "local"])
+@pytest.mark.parametrize("variant", ["flat", "witness", "gram", "midpoint"])
 def test_packed_eod_isolation(variant: str) -> None:
     """Different boundaries per row, adjacent EOD, strict suffix and gradient independence."""
     seed_all(313)
@@ -81,7 +81,6 @@ def test_packed_eod_isolation(variant: str) -> None:
         use_witness=variant == "witness",
         use_gram_ffn=variant == "gram",
         midpoint_refinement=variant == "midpoint",
-        local_ctx_compat_mode="additive" if variant == "local" else "none",
     )
     m = AROLanguageModel(cfg).double()
     x = torch.tensor([[3, 2, 1, 31, 8, 7, 6, 5], [31, 2, 31, 31, 5, 6, 7, 8]])

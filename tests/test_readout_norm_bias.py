@@ -18,7 +18,7 @@ from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode, fused_vocab_alg_gap_nll
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import seed_all
-from aro.qualify import audit_pure_forward_ops
+from tests.invariant_checks import audit_pure_forward_ops
 
 
 def _make_pure_cfg(

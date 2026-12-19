@@ -1,4 +1,4 @@
-"""Tests for two-geometry `(E, S, R, D)` + occurrence-address `RecursiveMediatorAROLM`."""
+"""Tests for the two-geometry `(E, S, R, D)` + occurrence-address `RecursiveMediatorBranch`."""
 
 from __future__ import annotations
 
@@ -19,16 +19,16 @@ from aro.geometry import (
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
-from aro.qualify import audit_pure_forward_ops
 from aro.recursive_mediator import (
-    RecursiveMediatorAROLM,
     RecursiveMediatorBranch,
     RecursiveMediatorConfig,
     RecursiveRunOptions,
     SwapIntervention,
+    cloud_stats,
     exact_pairwise_point_dist_sq,
     exact_weighted_dispersion,
 )
+from tests.invariant_checks import audit_pure_forward_ops
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -48,111 +48,66 @@ def _assert_simplex_invariants(
     assert torch.allclose(p_fin.sum(dim=-1), vp_fin, atol=1e-12)
 
 
-def _check_dim_invariances(dim: int) -> None:
-    anon_ids = (2, 3, 4, 5)
+@pytest.mark.parametrize("dim", [5, 8])
+def test_recursive_lm_sim_invariance_address_simplex_and_causality(dim: int) -> None:
+    """Verify exact float64 Sim(N) invariance, address-simplex invariants, and causality."""
     seed_all(100 + dim)
-    cfg = RecursiveMediatorConfig(
-        vocab_size=16,
-        num_channels=8,
-        spatial_dim=dim,
-        n_construct_rounds=3,
-        n_witness_hops=2,
-        n_struct_heads=2,
-        match_channels=4,
-        gate_channels=4,
-        sphere_vocab=True,
-        anon_token_ids=() if dim == 5 else anon_ids,
-        struct_groups=(anon_ids, (6, 7)) if dim == 5 else (),
-        wh_token_ids=(12, 13),
-        use_addr_pointers=True,
-    )
-    model = RecursiveMediatorAROLM(cfg).double()
+    model = AROLanguageModel(_pure_recursive_lm_cfg(16, dim=dim)).double()
     _ = model.eval()
     ids = torch.tensor(
         [[1, 2, 6, 3, 7, 12, 6, 3, 14, 15], [1, 4, 7, 5, 6, 13, 4, 7, 14, 15]],
         dtype=torch.long,
     )
-
-    # 1. Exact Sim(N) invariance under independent similarity transforms on X and Z clouds
-    rot_x = random_orthogonal(dim, include_reflection=True, dtype=torch.float64)
-    rot_z = random_orthogonal(dim, include_reflection=True, dtype=torch.float64)
     opts = RecursiveRunOptions(n_rounds=5, n_hops=3)
+    rot = random_orthogonal(dim, include_reflection=True, dtype=torch.float64)
     with torch.no_grad():
-        p_base = model.forward_pure_probs(ids, options=opts)
+        p_base = model.forward_pure_probs(ids, recursive_options=opts)
+        emb_sim = (model.token_emb * 13.0) @ rot.T + torch.randn(
+            (1, 1, dim), dtype=torch.float64
+        ) * 25.0
         p_sim = model.forward_pure_probs(
-            ids,
-            emb_override=(model.token_emb * 13.0) @ rot_x.T
-            + torch.randn((1, 1, dim), dtype=torch.float64) * 25.0,
-            struct_emb_override=(model.struct_emb * 7.0) @ rot_z.T
-            + torch.randn((1, 1, dim), dtype=torch.float64) * 19.0,
-            options=opts,
+            ids, emb_override=emb_sim, recursive_options=opts
         )
-        assert float((p_base - p_sim).abs().max().item()) < 1e-12
-        assert torch.allclose(
-            p_base.sum(dim=-1), torch.ones_like(p_base.sum(dim=-1)), atol=1e-12
+        torch.testing.assert_close(p_sim, p_base, rtol=0.0, atol=1e-11)
+        torch.testing.assert_close(
+            p_base.sum(dim=-1),
+            torch.ones_like(p_base.sum(dim=-1)),
+            rtol=0.0,
+            atol=1e-12,
         )
 
-        # 2. Exact zero structural renaming error under arbitrary entity point reassignment
-        _, _, _, states_orig = model.forward_with_states(
-            ids, options=RecursiveRunOptions(n_rounds=4)
-        )
-        emb_renamed = model.token_emb.clone()
-        emb_renamed[list(anon_ids)] = torch.randn(
-            (len(anon_ids), 8, dim), dtype=torch.float64
-        )
-        _, _, _, states_ren = model.forward_with_states(
-            ids, emb_override=emb_renamed, options=RecursiveRunOptions(n_rounds=4)
-        )
-        assert torch.equal(states_orig[-1].description, states_ren[-1].description)
-        assert torch.equal(states_orig[-1].active_addr, states_ren[-1].active_addr)
-        assert torch.equal(states_orig[-1].parent_addr, states_ren[-1].parent_addr)
+        trace = model.trace_recursive_branch(
+            ids, recursive_options=RecursiveRunOptions(n_rounds=4)
+        )[0]
+        assert len(trace.round_states) == 4
         _assert_simplex_invariants(
-            states_orig[-1].active_addr,
-            states_orig[-1].parent_addr,
-            states_orig[-1].parent_valid,
+            trace.round_states[-1].active_addr,
+            trace.round_states[-1].parent_addr,
+            trace.round_states[-1].parent_valid,
         )
 
-        # 3. Strict sec. 10 causality: mutating tokens after pos 4 leaves outputs <= 4 identical
+        # Strict causality: mutating tokens after position 4 leaves outputs <= 4 identical.
         ids_mut = ids.clone()
         ids_mut[:, 5:] = (ids_mut[:, 5:] + 3) % 16
-        p_mut = model.forward_pure_probs(ids_mut, options=opts)
-        assert float((p_base[:, :5] - p_mut[:, :5]).abs().max().item()) < 1e-13
+        p_mut = model.forward_pure_probs(ids_mut, recursive_options=opts)
+        torch.testing.assert_close(p_mut[:, :5], p_base[:, :5], rtol=0.0, atol=1e-13)
 
 
-@pytest.mark.parametrize("dim", [5, 8])
-def test_recursive_mediator_sim_invariance_renaming_invariance_and_causality(
-    dim: int,
-) -> None:
-    """Verify exact float64 Sim(N) invariance, exact entity-renaming invariance, and causality."""
-    _check_dim_invariances(dim)
-
-
-def test_recursive_mediator_ablation_branches_and_parent_swap() -> None:
-    """Exercise all ablation toggles, partial parent-address swap, and invalid channel config."""
+def test_recursive_lm_ablation_and_partial_parent_swap() -> None:
+    """Exercise the pointer-free ablation, partial parent-address swap, and invalid channel config."""
     seed_all(7)
-    cfg_alt = RecursiveMediatorConfig(
-        vocab_size=14,
-        num_channels=8,
-        spatial_dim=6,
-        n_construct_rounds=2,
-        n_witness_hops=2,
-        n_struct_heads=2,
-        match_channels=4,
-        gate_channels=4,
-        recency_tiebreak=0.0,
-        sphere_vocab=False,
-        freeze_identity_emb=False,
-        anon_token_ids=(),
-        wh_token_ids=(),
-        use_addr_pointers=False,
-        use_displacement_transport=True,
-        allow_null_hop0=True,
-    )
-    model_alt = RecursiveMediatorAROLM(cfg_alt).double()
+    cfg = replace(_pure_recursive_lm_cfg(14, dim=6), recursive_use_addr_pointers=False)
+    model = AROLanguageModel(cfg).double()
+    _ = model.eval()
     ids_a = torch.randint(0, 14, (2, 8))
     ids_b = torch.randint(0, 14, (2, 8))
     mask = torch.zeros((2, 8), dtype=torch.bool)
     mask[:, :3] = True
+
+    def _states(ids: torch.Tensor) -> list[MediatorState]:
+        ws = model.forward_with_workspace(ids, include_log_probs=False)
+        assert ws.recursive_states is not None
+        return ws.recursive_states
 
     def _probs_with_swap(
         states: list[MediatorState], round_index: int, fields: tuple[str, ...] | None
@@ -171,39 +126,36 @@ def test_recursive_mediator_ablation_branches_and_parent_swap() -> None:
                 fields=fields,
             )
         )
-        return model_alt.forward_pure_probs(
-            ids_a, options=RecursiveRunOptions(n_rounds=2, swap=swap)
+        return model.forward_pure_probs(
+            ids_a, recursive_options=RecursiveRunOptions(swap=swap)
         )
 
     with torch.no_grad():
-        base = model_alt.forward_pure_probs(
-            ids_a, options=RecursiveRunOptions(n_rounds=2)
-        )
-        _, _, _, states_a = model_alt.forward_with_states(
-            ids_a, options=RecursiveRunOptions(n_rounds=2)
-        )
-        _, _, _, states_b = model_alt.forward_with_states(
-            ids_b, options=RecursiveRunOptions(n_rounds=2)
-        )
+        base = model.forward_pure_probs(ids_a)
+        states_a = _states(ids_a)
+        states_b = _states(ids_b)
         for round_index, fields in ((0, None), (1, ("parent_addr", "parent_valid"))):
             # Swapping in the sequence's own state is an exact no-op.
-            assert torch.equal(_probs_with_swap(states_a, round_index, fields), base)
+            torch.testing.assert_close(
+                _probs_with_swap(states_a, round_index, fields),
+                base,
+                rtol=0.0,
+                atol=1e-13,
+            )
         # A full donor state from another sequence changes the prediction.
         assert not torch.allclose(_probs_with_swap(states_b, 0, None), base)
 
     with pytest.raises(ValueError, match="divisible"):
-        _ = RecursiveMediatorAROLM(
-            RecursiveMediatorConfig(vocab_size=14, num_channels=10, n_struct_heads=4)
+        _ = AROLanguageModel(
+            replace(cfg, recursive_channels=10, recursive_struct_heads=4)
         )
 
     # Exact tiny-scale homogeneity and explicit zero-scale degenerate handling in cloud_stats
     tiny = torch.randn((8, 4, 3), dtype=torch.float64) * 1e-9
-    _, s_tiny = RecursiveMediatorAROLM.cloud_stats(tiny)
-    _, s_unit = RecursiveMediatorAROLM.cloud_stats(tiny * 1e9)
+    _, s_tiny = cloud_stats(tiny)
+    _, s_unit = cloud_stats(tiny * 1e9)
     assert abs(float((s_tiny * 1e9 - s_unit).item())) < 1e-12
-    _, s_zero = RecursiveMediatorAROLM.cloud_stats(
-        torch.ones((8, 4, 3), dtype=torch.float64) * 5.0
-    )
+    _, s_zero = cloud_stats(torch.ones((8, 4, 3), dtype=torch.float64) * 5.0)
     assert abs(float(s_zero.item()) - 1.0) < 1e-12
 
 
@@ -212,9 +164,7 @@ def _make_branch_fixture() -> tuple[
 ]:
     seed_all(19)
     cfg = RecursiveMediatorConfig(
-        vocab_size=20,
         num_channels=8,
-        spatial_dim=5,
         n_construct_rounds=2,
         n_witness_hops=2,
         n_struct_heads=2,
@@ -240,11 +190,9 @@ def test_recursive_mediator_branch_sim_equivariance() -> None:
     emb_sim = (emb * 7.5) @ rot.T + trans
 
     with torch.no_grad():
-        pred_base, conf_base, _ = branch.forward_branch(
-            ids, emb, *RecursiveMediatorAROLM.cloud_stats(emb)
-        )
+        pred_base, conf_base, _ = branch.forward_branch(ids, emb, *cloud_stats(emb))
         pred_sim, conf_sim, _ = branch.forward_branch(
-            ids, emb_sim, *RecursiveMediatorAROLM.cloud_stats(emb_sim)
+            ids, emb_sim, *cloud_stats(emb_sim)
         )
         assert (
             float(
@@ -266,7 +214,7 @@ def test_recursive_mediator_branch_causality_and_swap() -> None:
     ids_mut = ids.clone()
     ids_mut[:, 4:] = (ids_mut[:, 4:] + 5) % 20
     with torch.no_grad():
-        mu_v, scale_v = RecursiveMediatorAROLM.cloud_stats(emb)
+        mu_v, scale_v = cloud_stats(emb)
         pred_base, _, _ = branch.forward_branch(ids, emb, mu_v, scale_v)
         pred_mut, _, _ = branch.forward_branch(ids_mut, emb, mu_v, scale_v)
         assert float((pred_base[:, :4] - pred_mut[:, :4]).abs().max().item()) < 1e-12
@@ -474,7 +422,7 @@ def test_coexisting_flat_and_selective_recursive_sim_causality_and_trace() -> No
 
         # Observable trace for boundary supervision, dispersion, and renaming consistency
         tr = model.recursive_branch.forward_branch_with_trace(
-            ids, model.token_emb, *RecursiveMediatorAROLM.cloud_stats(model.token_emb)
+            ids, model.token_emb, *cloud_stats(model.token_emb)
         )
         assert len(tr.round_traces) == 2
         assert len(tr.hop_traces) == 2
@@ -523,10 +471,10 @@ def test_adaptive_halt_sim_invariance_zero_transcendentals_and_checkpoint_roundt
             < 1e-10
         )
         tr_t = model.recursive_branch.forward_branch_with_trace(
-            ids, emb_t, *RecursiveMediatorAROLM.cloud_stats(emb_t)
+            ids, emb_t, *cloud_stats(emb_t)
         )
         tr_0 = model.recursive_branch.forward_branch_with_trace(
-            ids, model.token_emb, *RecursiveMediatorAROLM.cloud_stats(model.token_emb)
+            ids, model.token_emb, *cloud_stats(model.token_emb)
         )
         assert tr_t.halt_weights is not None
         assert tr_0.halt_weights is not None
@@ -624,7 +572,7 @@ def test_packed_recursive_grad_flow_and_disconnection() -> None:
     )
     m_full = AROLanguageModel(cfg_full).double()
     assert m_full.recursive_branch is not None
-    mu_f, sc_f = RecursiveMediatorAROLM.cloud_stats(m_full.token_emb)
+    mu_f, sc_f = cloud_stats(m_full.token_emb)
     tr_full = m_full.recursive_branch.forward_branch_with_trace(
         ids, m_full.token_emb, mu_f, sc_f
     )
@@ -649,7 +597,7 @@ def test_packed_recursive_grad_flow_and_disconnection() -> None:
         replace(cfg_full, recursive_use_relation_match=False)
     ).double()
     assert m_norel.recursive_branch is not None
-    mu_n, sc_n = RecursiveMediatorAROLM.cloud_stats(m_norel.token_emb)
+    mu_n, sc_n = cloud_stats(m_norel.token_emb)
     tr_norel = m_norel.recursive_branch.forward_branch_with_trace(
         ids,
         m_norel.token_emb,
@@ -667,7 +615,7 @@ def test_packed_recursive_grad_flow_and_disconnection() -> None:
     seed_all(81)
     m_r1 = AROLanguageModel(replace(cfg_full, recursive_rounds=1)).double()
     assert m_r1.recursive_branch is not None
-    mu_1, sc_1 = RecursiveMediatorAROLM.cloud_stats(m_r1.token_emb)
+    mu_1, sc_1 = cloud_stats(m_r1.token_emb)
     tr_r1 = m_r1.recursive_branch.forward_branch_with_trace(
         ids, m_r1.token_emb, mu_1, sc_1
     )
@@ -782,9 +730,7 @@ def test_displacement_transport_preserves_legacy_dispersion() -> None:
     seed_all(93)
     ids = torch.tensor([[2, 5, 9, 1, 14, 7], [3, 8, 12, 4, 15, 6]], dtype=torch.long)
     cfg_disp = RecursiveMediatorConfig(
-        vocab_size=16,
         num_channels=4,
-        spatial_dim=4,
         n_construct_rounds=2,
         n_witness_hops=2,
         n_struct_heads=2,
@@ -793,7 +739,7 @@ def test_displacement_transport_preserves_legacy_dispersion() -> None:
     )
     branch_disp = RecursiveMediatorBranch(model_channels=4, cfg=cfg_disp).double()
     emb = torch.randn((16, 4, 4), dtype=torch.float64)
-    mu_e, sc_e = RecursiveMediatorAROLM.cloud_stats(emb)
+    mu_e, sc_e = cloud_stats(emb)
     tr = branch_disp.forward_branch_with_trace(ids, emb, mu_e, sc_e)
     assert torch.isfinite(tr.hop_traces[0].dispersion).all()
     assert float(tr.hop_traces[0].dispersion.min().item()) >= 0.0

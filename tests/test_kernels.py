@@ -27,6 +27,7 @@ from aro.kernels import (
     StrictFusedAdamW,
     alg_swiglu_packed,
     aro_runtime_mode,
+    audit_stage2b_forward_kernels,
     audit_triton_ast_for_transcendentals,
     exact_pairwise_dist_sq,
     exact_pairwise_dist_sq_bwd_direct_ref,
@@ -52,13 +53,8 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
-from aro.qualify import (
-    ParityExecutionPair,
-    audit_pure_forward_ops,
-    audit_stage2b_pure_forward_path,
-    eager_accum_fb,
-    verify_training_parity,
-)
+from aro.qualify import ParityExecutionPair, eager_accum_fb, verify_training_parity
+from tests.invariant_checks import audit_pure_forward_ops
 
 
 def test_runtime_mode_context_restores_previous_mode() -> None:
@@ -78,7 +74,7 @@ def test_runtime_mode_context_restores_previous_mode() -> None:
 
 
 def test_stage2b_pure_forward_kernels_contain_no_transcendentals() -> None:
-    audit = audit_stage2b_pure_forward_path()
+    audit = audit_stage2b_forward_kernels()
     assert audit.passed is True
     assert audit.pure_forward_custom_ops
     assert all(v == () for v in audit.kernel_violations.values())

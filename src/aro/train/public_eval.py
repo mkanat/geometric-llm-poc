@@ -32,12 +32,12 @@ import modal
 import torch
 
 from aro.data.phase3_corpus import load_phase3_tokenizer, token_utf8_byte_lengths
+from aro.data.scaling_corpus import atomic_write_json
 from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import configure_highest_precision
 from aro.train import modal_train as mt
-from aro.train.modal_campaign import atomic_write_json
 from aro.train.train_lm import FINEWEB_BLOCK_ZERO
 
 if TYPE_CHECKING:

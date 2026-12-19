@@ -1,14 +1,11 @@
-"""Phase 3 corpus-matched tokenization, deduplication, and exact-byte evaluation packing.
+"""Phase 3 corpus-matched tokenization and near-duplicate clustering.
 
 Implements Gate 0A of `src/aro/PHASE3.md` and `src/aro/SCALING.md` §4:
   - Lossless ByteLevel byte-BPE training on a fixed UTF-8 byte prefix without silent stripping.
   - Exact per-token UTF-8 byte lengths using the inverse ByteLevel alphabet map (exact even
     across partial multi-byte UTF-8 token fragments) and `encode_special_tokens = True` on load
     so literal marker text round-trips as ordinary bytes without injecting boundary IDs.
-  - Deterministic exact + MinHash-LSH 5-shingle Jaccard near-duplicate clustering, salted
-    split ordering (`aro-p3-v1`), and cross-split / historical leakage certification.
-  - Exact document-level evaluation panels (no truncation proration, no artificial targets)
-    and blind prose classification for Step 2 long-context panels.
+  - Deterministic exact + MinHash-LSH 5-shingle Jaccard near-duplicate clustering.
 """
 
 from __future__ import annotations
@@ -16,8 +13,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from tokenizers import Tokenizer
 
@@ -29,11 +26,6 @@ if TYPE_CHECKING:
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[a-z0-9]+")
-_ROMAN_LINE_RE = re.compile(
-    r"^(?=[MDCLXVI]+$)M{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$",
-    re.IGNORECASE,
-)
-_DOTTED_LEADER_RE = re.compile(r"\.{3,}")
 
 _PHASE3_STRESS_CASES: tuple[str, ...] = (
     "  leading and trailing whitespace \t\n  ",
@@ -398,201 +390,4 @@ def cluster_near_duplicates(
         num_perm=num_perm,
         num_bands=num_bands,
         cluster_ids=roots,
-    )
-
-
-def deterministic_cluster_sort_key(cluster_key: str, *, salt: str = "aro-p3-v1") -> str:
-    """Compute a salted SHA-256 sort key for deterministic cluster assignment."""
-    return hashlib.sha256(f"{salt}:{cluster_key}".encode()).hexdigest()
-
-
-@dataclass(frozen=True, slots=True)
-class SplitLeakageAudit:
-    """Zero-intersection leakage audit across Phase 3 splits and historical evaluation docs."""
-
-    passed: bool
-    cross_split_source_overlaps: int
-    cross_split_url_overlaps: int
-    cross_split_hash_overlaps: int
-    historical_source_overlaps: int
-    historical_url_overlaps: int
-    historical_hash_overlaps: int
-
-
-def _doc_key_value(doc: Phase3RawDoc, field: str) -> str:
-    if field == "source_id":
-        return doc.source_id
-    if field == "canonical_url":
-        return doc.canonical_url
-    return doc.normalized_sha256
-
-
-def _accumulate_key_overlaps(
-    splits: dict[str, Sequence[Phase3RawDoc]],
-    field: str,
-    historical: set[str],
-) -> tuple[int, int]:
-    seen: set[str] = set()
-    cross = 0
-    hist = 0
-    for docs in splits.values():
-        vals = {v for d in docs if (v := _doc_key_value(d, field))}
-        cross += len(vals & seen)
-        hist += len(vals & historical)
-        seen.update(vals)
-    return cross, hist
-
-
-def audit_split_leakage(
-    splits: dict[str, Sequence[Phase3RawDoc]],
-    *,
-    historical_sources: set[str] | None = None,
-    historical_urls: set[str] | None = None,
-    historical_hashes: set[str] | None = None,
-) -> SplitLeakageAudit:
-    """Certify zero source-ID, canonical-URL, and normalized-hash overlap across splits & history."""
-    cs_src, hi_src = _accumulate_key_overlaps(splits, "source_id", historical_sources or set())
-    cs_url, hi_url = _accumulate_key_overlaps(splits, "canonical_url", historical_urls or set())
-    cs_hash, hi_hash = _accumulate_key_overlaps(splits, "normalized_sha256", historical_hashes or set())
-    total_leaks = cs_src + cs_url + cs_hash + hi_src + hi_url + hi_hash
-    return SplitLeakageAudit(
-        passed=total_leaks == 0,
-        cross_split_source_overlaps=cs_src,
-        cross_split_url_overlaps=cs_url,
-        cross_split_hash_overlaps=cs_hash,
-        historical_source_overlaps=hi_src,
-        historical_url_overlaps=hi_url,
-        historical_hash_overlaps=hi_hash,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class ExactEvalDocument:
-    """One exact-byte evaluation document with zero artificial targets and zero proration."""
-
-    doc_id: str
-    source_id: str
-    normalized_sha256: str
-    token_ids: tuple[int, ...]
-    num_text_targets: int
-    num_utf8_bytes: int
-
-
-def pack_exact_eval_panel(
-    docs: Sequence[Phase3RawDoc],
-    tokenizer: Tokenizer,
-    byte_lengths: Sequence[int],
-    *,
-    target_text_tokens: int,
-    eod_id: int,
-) -> tuple[list[ExactEvalDocument], int, int]:
-    """Pack exact-byte evaluation documents up to `target_text_tokens` (exact byte count per token)."""
-    if target_text_tokens <= 0:
-        raise ValueError("target_text_tokens must be positive")
-    panel: list[ExactEvalDocument] = []
-    tot_targets = 0
-    tot_bytes = 0
-    for doc in docs:
-        if tot_targets >= target_text_tokens:
-            break
-        ids = [int(x) for x in tokenizer.encode(doc.text, add_special_tokens=False).ids]
-        if not ids:
-            continue
-        if eod_id in ids:
-            raise ValueError(f"Document {doc.doc_id!r} encoded boundary eod_id={eod_id}")
-        rem = target_text_tokens - tot_targets
-        scored_ids = tuple(ids[:rem])
-        exact_bytes = sum(int(byte_lengths[tid]) for tid in scored_ids)
-        panel.append(
-            ExactEvalDocument(
-                doc_id=doc.doc_id,
-                source_id=doc.source_id,
-                normalized_sha256=doc.normalized_sha256,
-                token_ids=scored_ids,
-                num_text_targets=len(scored_ids),
-                num_utf8_bytes=exact_bytes,
-            )
-        )
-        tot_targets += len(scored_ids)
-        tot_bytes += exact_bytes
-    return panel, tot_targets, tot_bytes
-
-
-def save_exact_eval_panel(
-    path: Path,
-    panel: Sequence[ExactEvalDocument],
-    *,
-    eod_id: int,
-    tokenizer_sha256: str,
-) -> str:
-    """Serialize an exact evaluation panel JSON and return its SHA-256 digest."""
-    payload = {
-        "eod_token_id": int(eod_id),
-        "tokenizer_sha256": tokenizer_sha256,
-        "num_docs": len(panel),
-        "num_text_targets": sum(d.num_text_targets for d in panel),
-        "num_utf8_bytes": sum(d.num_utf8_bytes for d in panel),
-        "docs": [asdict(d) for d in panel],
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _ = path.write_text(json.dumps(payload), encoding="utf-8")
-    return sha256_file(path)
-
-
-def load_exact_eval_panel(path: Path) -> tuple[list[ExactEvalDocument], int, str]:
-    """Load an exact evaluation panel JSON."""
-    raw = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
-    docs_raw = cast("list[dict[str, object]]", raw["docs"])
-    docs = [
-        ExactEvalDocument(
-            doc_id=str(d["doc_id"]),
-            source_id=str(d["source_id"]),
-            normalized_sha256=str(d["normalized_sha256"]),
-            token_ids=tuple(int(x) for x in cast("list[int]", d["token_ids"])),
-            num_text_targets=int(str(d["num_text_targets"])),
-            num_utf8_bytes=int(str(d["num_utf8_bytes"])),
-        )
-        for d in docs_raw
-    ]
-    return docs, int(str(raw["eod_token_id"])), str(raw["tokenizer_sha256"])
-
-
-@dataclass(frozen=True, slots=True)
-class ProseScreenResult:
-    """Blind surface-formatting classification for a Step 2 long-context span."""
-
-    is_clean_prose: bool
-    newline_frac: float
-    digit_frac_non_ws: float
-    flagged_line_frac: float
-
-
-def classify_prose_span(text: str) -> ProseScreenResult:
-    """Classify a span blindly per `PHASE3.md` Step 2 formatting rules (never uses model NLL)."""
-    n_chars = len(text)
-    if n_chars == 0:
-        return ProseScreenResult(is_clean_prose=False, newline_frac=0.0, digit_frac_non_ws=0.0, flagged_line_frac=1.0)
-    newline_frac = float(text.count("\n")) / float(n_chars)
-    non_ws = [ch for ch in text if not ch.isspace()]
-    digit_frac = (
-        float(sum(1 for ch in non_ws if ch.isdigit())) / float(len(non_ws)) if non_ws else 1.0
-    )
-    nonempty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not nonempty_lines:
-        return ProseScreenResult(is_clean_prose=False, newline_frac=newline_frac, digit_frac_non_ws=digit_frac, flagged_line_frac=1.0)
-    flagged = 0
-    for line in nonempty_lines:
-        letters = [ch for ch in line if ch.isalpha()]
-        is_upper_heading = len(letters) >= 3 and all(ch.isupper() for ch in letters)
-        is_roman = bool(_ROMAN_LINE_RE.match(line))
-        has_leader = bool(_DOTTED_LEADER_RE.search(line))
-        if is_upper_heading or is_roman or has_leader:
-            flagged += 1
-    flagged_frac = float(flagged) / float(len(nonempty_lines))
-    clean = newline_frac <= 0.02 and digit_frac <= 0.10 and flagged_frac < 0.25
-    return ProseScreenResult(
-        is_clean_prose=clean,
-        newline_frac=newline_frac,
-        digit_frac_non_ws=digit_frac,
-        flagged_line_frac=flagged_frac,
     )

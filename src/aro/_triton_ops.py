@@ -2776,7 +2776,7 @@ def _f32_scalar(val: float) -> float:  # pragma: no cover
     return ctypes.c_float(val).value
 
 
-def launch_segment_scan(x: Tensor, starts: Tensor, *, reverse: bool) -> Tensor:
+def launch_segment_scan(x: Tensor, starts: Tensor, *, reverse: bool) -> Tensor:  # pragma: no cover
     """Scan contiguous (batch, coordinates, length) rows, resetting on label changes."""
     batch, width, length = x.shape
     out = torch.empty_like(x)
@@ -2786,7 +2786,7 @@ def launch_segment_scan(x: Tensor, starts: Tensor, *, reverse: bool) -> Tensor:
     return out
 
 
-def pack_readout(x: Tensor) -> Tensor:
+def pack_readout(x: Tensor) -> Tensor:  # pragma: no cover
     """Split contiguous FP32 readout operands once for reuse by both GEMMs."""
     if not FAST_HOPPER.get():
         return x
@@ -2795,7 +2795,7 @@ def pack_readout(x: Tensor) -> Tensor:
     return planes
 
 
-def launch_readout_mm(  # noqa: PLR0913
+def launch_readout_mm(  # noqa: PLR0913 # pragma: no cover
     a: Tensor, b: Tensor, out: Tensor, *, trans_a: bool = False, trans_b: bool = False,
     accumulate: bool = False,
 ) -> None:
@@ -2821,7 +2821,7 @@ def launch_readout_mm(  # noqa: PLR0913
     )
 
 
-def launch_hopper_muon_pack(
+def launch_hopper_muon_pack(  # pragma: no cover
     grads: list[Tensor], buffers: list[Tensor], momentum: float, *, nesterov: bool,
 ) -> tuple[Tensor, Tensor]:
     """Update contiguous FP32 momentum and directly pack normalized-GEMM inputs."""
@@ -3363,7 +3363,7 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
 _HOPPER_PAIRS = 1 << 25
 
 
-def hopper_staged(  # noqa: PLR0913
+def hopper_staged(  # noqa: PLR0913 # pragma: no cover
     u: Tensor, q: Tensor, sv: Tensor, vec: Tensor, *, bipolar: bool, subquad: bool, mixed: bool,
 ) -> bool:
     """Whether the shared-Gram Hopper path supports this configuration."""
@@ -3378,7 +3378,7 @@ def hopper_staged(  # noqa: PLR0913
     )
 
 
-def _hopper_gram(  # noqa: PLR0913, PLR0917
+def _hopper_gram(  # noqa: PLR0913, PLR0917 # pragma: no cover
     left: Tensor, right: Tensor, out: Tensor, z: Tensor, mode: str, starts: Tensor | None,
 ) -> None:
     batch, heads, length, width = left.shape
@@ -3389,7 +3389,7 @@ def _hopper_gram(  # noqa: PLR0913, PLR0917
     )
 
 
-def _hopper_apply(  # noqa: PLR0913, PLR0917
+def _hopper_apply(  # noqa: PLR0913, PLR0917 # pragma: no cover
     matrix: Tensor, x: Tensor, y: Tensor, z: Tensor, out: Tensor, starts: Tensor | None, *,
     transpose: bool = False, distance: bool = False, vector: bool = False,
 ) -> None:
@@ -3422,7 +3422,7 @@ class _HopperBackward(NamedTuple):
     cols: Tensor
 
 
-def _hopper_pairs(  # noqa: PLR0913, PLR0914
+def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
     inputs: tuple[Tensor, ...], norms: tuple[Tensor, ...], stats: tuple[Tensor, ...],
     power: int, backward: _HopperBackward | None = None, *, starts: Tensor | None = None,
 ) -> None:
@@ -3478,7 +3478,7 @@ def _hopper_pairs(  # noqa: PLR0913, PLR0914
             _hopper_apply(weights, vec[sl], vec[sl], z[sl], v[sl], packed, vector=True)
 
 
-def _flash_norms(
+def _flash_norms(  # pragma: no cover
     u: Tensor, role: Tensor, q: Tensor, k: Tensor, *, bipolar: bool
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     if q.dtype != torch.bfloat16:

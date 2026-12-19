@@ -43,7 +43,10 @@ def test_compensated_panel_products() -> None:
         assert (actual - ref).square().sum() < (5e-5) ** 2 * ref.square().sum()
 
 
-def test_fast_panel_loss_and_all_derivatives(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="panel_vocab_nll uses Triton only on CUDA"
+)
+def test_fast_panel_loss_and_all_derivatives() -> None:
     """Exercise the aligned packed GEMMs through the custom loss and its backward."""
     gen = torch.Generator(device=_DEVICE).manual_seed(321)
     x = torch.randn(6, 64, device=_DEVICE, generator=gen, requires_grad=True)
@@ -58,12 +61,6 @@ def test_fast_panel_loss_and_all_derivatives(monkeypatch: pytest.MonkeyPatch) ->
         dist / scale - 0.15 * (norms / scale), targets, gamma, log2_power=7
     )
     expected = torch.autograd.grad(ref, inputs)
-    if _INTERPRET:
-
-        def interpretable(t: Tensor) -> bool:
-            return t.device.type == "cpu" and t.dtype == torch.float32
-
-        monkeypatch.setattr(kernels, "_can_use_triton_fp32_cuda", interpretable)
     with kernels.fast_hopper_mode():
         loss = kernels.panel_vocab_nll(
             x,

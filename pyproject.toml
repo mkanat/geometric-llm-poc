@@ -44,7 +44,7 @@ explicit = true
 
 [tool.ruff]
 # Each Bazel lint action sees a single source without sibling initializers.
-namespace-packages = ["src/observer"]
+namespace-packages = ["src/observer", "src/aro"]
 target-version = "py315"
 extend-exclude = [".venv", "data", "checkpoints", "results", "lean"]
 force-exclude = true
@@ -150,7 +150,6 @@ addopts = "--tb=short --no-header -q"
 [tool.coverage.run]
 branch = true
 source = ["src/aro"]
-omit = ["src/aro/_triton_ops.py"]
 
 [tool.coverage.report]
 show_missing = true
@@ -160,10 +159,11 @@ exclude_also = [
     "if __name__ == .__main__.:",
     "class CudaGraphDecodeRunner:",
     "class CudaGraphStepRunner:",
-    "if .*cuda\\.is_available\\(\\)",
-    "if .*\\.is_cuda",
-    "if .*\\.type == .cuda.",
-    "if .*triton_kernels_available\\(\\)",
+    # `(?!not\\b)` keeps CPU-only `if not ...cuda...:` branches measured.
+    "if (?!not\\b).*cuda\\.is_available\\(\\)",
+    "if (?!not\\b).*\\.is_cuda",
+    "if (?!not\\b).*\\.type == .cuda.",
+    "if (?!not\\b).*triton_kernels_available\\(\\)",
 ]
 
 [tool.basedpyright]

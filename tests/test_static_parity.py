@@ -51,6 +51,16 @@ def test_verify_trained_static_parity_v2_passes_and_validates() -> None:
     assert validate_static_parity_v2_payload(rec, required_lengths=("l16", "l24")) == []
 
 
+def test_verify_trained_static_parity_v2_accepts_fp64_models() -> None:
+    model = _tiny_wf_model().double()
+    rec = verify_trained_static_parity_v2(
+        model, {"l12": torch.randint(0, 32, (2, 12), dtype=torch.long)}, tail_len=4
+    )
+    assert rec["passed"] is True
+    assert model.token_emb.dtype == torch.float64
+    assert validate_static_parity_v2_payload(rec, required_lengths=("l12",)) == []
+
+
 def test_verify_trained_static_parity_v2_input_guards_and_tensor_pair_failure() -> None:
     model = _tiny_wf_model()
     with pytest.raises(ValueError, match="non-empty"):

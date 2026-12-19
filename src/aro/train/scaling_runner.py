@@ -19,18 +19,13 @@ import math
 import random
 import subprocess
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 
-from aro.data.scaling_corpus import (
-    PackedCorpusManifest,
-    PackedSplitStats,
-    compute_bpb,
-    verify_corpus_manifest,
-)
+from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
 from aro.geometry import (
     measure_embedding_geometry,
     prewarm_static_geometry_cache,
@@ -54,6 +49,7 @@ from aro.nn_utils import (
     resolve_precision_dtype,
     seed_all,
 )
+from aro.spec_parsing import MODEL_KINDS, parse_bool, parse_choice, reject_unknown_keys
 from aro.telemetry import uncapped_ppl
 from aro.train.train_lm import (
     CudaGraphStepRunner,
@@ -61,28 +57,31 @@ from aro.train.train_lm import (
     WsdSchedule,
     build_step_microbatches,
     compile_lm_forward,
+    cpu_state_dict,
     eager_accum_step,
     load_block_manifest,
     load_token_tensor,
     make_lm_loss_fn,
     packed_dev_nll,
+    save_model_checkpoint,
+    write_checkpoint,
     wsd_lr,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
     from torch import Tensor
 
+    from aro.data.scaling_corpus import CorpusPhase, PackedCorpusManifest
     from aro.nn_utils import OptimizerMode, PrecisionMode
+    from aro.spec_parsing import ModelKind
     from aro.telemetry import BpbAccountingKind
 
-type ModelKind = Literal["aro", "gpt"]
 type ScalingFamily = Literal["aro_b", "aro_w", "aro_wb", "aro_wf", "aro_c", "aro_v04", "gpt"]
 type ScalingScale = Literal["xs", "s", "m", "l", "xl", "s_body", "m_body"]
 type BatchReaderMode = Literal["contiguous", "strided"]
-type CorpusPhase = Literal["auto", "main", "extension"]
 
 _ARO_SCALE_TABLE: dict[str, tuple[int, int, int, int]] = {
     # scale -> (num_channels, n_layers, n_heads, recursive_channels)
@@ -180,47 +179,20 @@ class ScalingJobSpec:
         return raw
 
     @staticmethod
-    def from_payload(raw: dict[str, object]) -> ScalingJobSpec:  # noqa: PLR0914
+    def from_payload(raw: dict[str, object]) -> ScalingJobSpec:
         """Reconstruct a typed `ScalingJobSpec`, rejecting unknown keys and invalid values."""
-        allowed = {f.name for f in fields(ScalingJobSpec)}
-        unknown = sorted(set(raw) - allowed)
-        if unknown:
-            raise ValueError(f"Unknown ScalingJobSpec keys: {unknown}")
-        kind_raw = str(raw["model_kind"])
-        if kind_raw not in {"aro", "gpt"}:
-            raise ValueError(f"Unsupported model_kind {kind_raw!r}; expected 'aro' or 'gpt'")
-        prec_raw = str(raw.get("precision", "fp32"))
-        if prec_raw not in {"fp64", "fp32"}:
-            raise ValueError(f"Unsupported precision {prec_raw!r}; expected 'fp64' or 'fp32'")
-        reader_raw = str(raw.get("batch_reader_mode", "strided"))
-        if reader_raw not in {"contiguous", "strided"}:
-            raise ValueError(
-                f"Unsupported batch_reader_mode {reader_raw!r}; expected 'contiguous' or 'strided'"
-            )
-        opt_raw = str(raw.get("optimizer_mode", "adamw"))
-        if opt_raw not in {"adamw", "per_point_rms_adamw", "muon_adamw"}:
-            raise ValueError(
-                f"Unsupported optimizer_mode {opt_raw!r}; expected 'adamw', 'per_point_rms_adamw', or 'muon_adamw'"
-            )
-        phase_raw = str(raw.get("corpus_phase", "auto"))
-        if phase_raw not in {"auto", "main", "extension"}:
-            raise ValueError(
-                f"Unsupported corpus_phase {phase_raw!r}; expected 'auto', 'main', or 'extension'"
-            )
-        corpus_phase: CorpusPhase = (
-            "main" if phase_raw == "main" else ("extension" if phase_raw == "extension" else "auto")
-        )
-        emb_wd_raw = raw.get("emb_weight_decay")
-        raw_ms = cast("list[object]", raw.get("milestone_steps", []))
-        cd_raw = raw.get("cooldown_start_step")
-        resume_raw = raw.get("resume_from")
+        reject_unknown_keys("ScalingJobSpec", raw, (f.name for f in fields(ScalingJobSpec)))
+
+        def opt_int(key: str) -> int | None:
+            val = raw.get(key)
+            return None if val is None else int(str(val))
+
         min_lr_raw = raw.get("min_lr")
-        emb_s_raw = raw.get("emb_seed")
-        body_s_raw = raw.get("body_seed")
-        aux_s_raw = raw.get("aux_seed")
+        emb_wd_raw = raw.get("emb_weight_decay")
+        resume_raw = raw.get("resume_from")
         return ScalingJobSpec(
             run_name=str(raw["run_name"]),
-            model_kind="aro" if kind_raw == "aro" else "gpt",
+            model_kind=parse_choice("model_kind", raw["model_kind"], MODEL_KINDS),
             model_cfg=dict(cast("dict[str, object]", raw["model_cfg"])),
             corpus_subdir=str(raw["corpus_subdir"]),
             target_steps=int(str(raw.get("target_steps", 1500))),
@@ -231,34 +203,40 @@ class ScalingJobSpec:
             peak_lr=float(str(raw.get("peak_lr", 3e-3))),
             min_lr=float(str(min_lr_raw)) if min_lr_raw is not None else None,
             warmup_steps=int(str(raw.get("warmup_steps", 100))),
-            cooldown_start_step=int(str(cd_raw)) if cd_raw is not None else None,
+            cooldown_start_step=opt_int("cooldown_start_step"),
             cooldown_steps=int(str(raw.get("cooldown_steps", 0))),
             weight_decay=float(str(raw.get("weight_decay", 0.05))),
             emb_weight_decay=float(str(emb_wd_raw)) if emb_wd_raw is not None else None,
-            optimizer_mode=(
-                "per_point_rms_adamw"
-                if opt_raw == "per_point_rms_adamw"
-                else ("muon_adamw" if opt_raw == "muon_adamw" else "adamw")
+            optimizer_mode=parse_choice(
+                "optimizer_mode",
+                raw.get("optimizer_mode", "adamw"),
+                ("adamw", "per_point_rms_adamw", "muon_adamw"),
             ),
             beta2=float(str(raw.get("beta2", 0.999))),
             grad_clip=float(str(raw.get("grad_clip", 1.0))),
-            precision="fp64" if prec_raw == "fp64" else "fp32",
+            precision=parse_choice("precision", raw.get("precision", "fp32"), ("fp64", "fp32")),
             seed=int(str(raw.get("seed", 42))),
-            emb_seed=int(str(emb_s_raw)) if emb_s_raw is not None else None,
-            body_seed=int(str(body_s_raw)) if body_s_raw is not None else None,
-            aux_seed=int(str(aux_s_raw)) if aux_s_raw is not None else None,
-            batch_reader_mode="contiguous" if reader_raw == "contiguous" else "strided",
-            freeze_embeddings=bool(raw.get("freeze_embeddings")),
+            emb_seed=opt_int("emb_seed"),
+            body_seed=opt_int("body_seed"),
+            aux_seed=opt_int("aux_seed"),
+            batch_reader_mode=parse_choice(
+                "batch_reader_mode", raw.get("batch_reader_mode", "strided"), ("contiguous", "strided")
+            ),
+            freeze_embeddings=parse_bool("freeze_embeddings", raw.get("freeze_embeddings", False)),
             resume_from=str(resume_raw) if resume_raw is not None else None,
-            milestone_steps=tuple(int(str(x)) for x in raw_ms),
+            milestone_steps=tuple(
+                int(str(x)) for x in cast("list[object]", raw.get("milestone_steps", []))
+            ),
             eval_every=int(str(raw.get("eval_every", 250))),
             eval_batches=int(str(raw.get("eval_batches", 8))),
-            use_cuda_graph=bool(raw.get("use_cuda_graph", True)),
-            use_compile=bool(raw.get("use_compile")),
+            use_cuda_graph=parse_bool("use_cuda_graph", raw.get("use_cuda_graph", True)),
+            use_compile=parse_bool("use_compile", raw.get("use_compile", False)),
             gpu=str(raw.get("gpu", "L40S")),
-            corpus_phase=corpus_phase,
-            reset_data_cursor=bool(raw.get("reset_data_cursor")),
-            fast_hopper=bool(raw.get("fast_hopper")),
+            corpus_phase=parse_choice(
+                "corpus_phase", raw.get("corpus_phase", "auto"), ("auto", "main", "extension")
+            ),
+            reset_data_cursor=parse_bool("reset_data_cursor", raw.get("reset_data_cursor", False)),
+            fast_hopper=parse_bool("fast_hopper", raw.get("fast_hopper", False)),
         )
 
 
@@ -316,15 +294,20 @@ class ScalingSegmentResult:
     emb_geometry: dict[str, float] | None = None
 
 
-def build_scaling_model_cfg(
+def build_scaling_model_cfg(  # noqa: PLR0913
     family: ScalingFamily,
     scale: ScalingScale,
     *,
     spatial_dim: int = 8,
     n_layers_override: int | None = None,
     vocab_size: int = 4096,
+    eod_token_id: int | None = None,
 ) -> tuple[ModelKind, dict[str, object]]:
-    """Build canonical Phase 1 ARO (`aro_b`/`aro_w`/`aro_c`/`aro_v04`) or matched GPT config."""
+    """Build canonical Phase 1 ARO (`aro_b`/`aro_w`/`aro_c`/`aro_v04`) or matched GPT config.
+
+    `eod_token_id` (the packed corpus's) confines attention to each document, so GPT baselines
+    get the same document isolation as flat ARO (the recursive `aro_c` rejects it).
+    """
     if family == "gpt":
         if scale not in _GPT_SCALE_TABLE:
             raise ValueError(f"Unsupported GPT scale {scale!r}; expected {tuple(_GPT_SCALE_TABLE)}")
@@ -341,6 +324,7 @@ def build_scaling_model_cfg(
                     n_heads=n_heads,
                     ffn_mult=4,
                     dropout=0.0,
+                    eod_token_id=eod_token_id,
                 )
             ),
         )
@@ -378,6 +362,7 @@ def build_scaling_model_cfg(
                     witness_match_channels=max(4, min(16, num_ch // 4)),
                     witness_window=4,
                     use_recursive_mediator=False,
+                    eod_token_id=eod_token_id,
                 )
             ),
         )
@@ -417,6 +402,7 @@ def build_scaling_model_cfg(
                 recursive_learned_boundary=True,
                 recursive_evidence_gate=True,
                 recursive_use_contextual_struct=True,
+                eod_token_id=eod_token_id,
             )
         ),
     )
@@ -561,18 +547,14 @@ def save_inference_checkpoint(
     metadata: dict[str, object],
 ) -> None:
     """Save a lightweight CPU inference checkpoint loadable by `aro.models.checkpoint.load_checkpoint`."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw_state = cast("dict[str, Tensor]", model.state_dict())
-    cpu_state = {k: v.detach().cpu() for k, v in raw_state.items()}
-    payload: dict[str, object] = {
-        "model_kind": spec.model_kind,
-        "model_cfg": asdict(model.cfg),
-        "precision": spec.precision,
-        "training_seq_len": spec.seq_len,
-        "state_dict": cpu_state,
-        "summary": metadata,
-    }
-    torch.save(payload, path)
+    save_model_checkpoint(
+        path,
+        model,
+        model_kind=spec.model_kind,
+        precision=spec.precision,
+        training_seq_len=spec.seq_len,
+        summary=metadata,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -592,16 +574,13 @@ class _ResumeSnapshot:
 
 
 def _save_resume_checkpoint(path: Path, snap: _ResumeSnapshot) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw_state = cast("dict[str, Tensor]", snap.model.state_dict())
-    cpu_state = {k: v.detach().cpu() for k, v in raw_state.items()}
     cuda_rng = (
         torch.cuda.get_rng_state(snap.dev).cpu()
         if snap.dev.type == "cuda"
         else None
     )
     payload: dict[str, object] = {
-        "model_state": cpu_state,
+        "model_state": cpu_state_dict(snap.model),
         "optimizer_state": snap.opt.state_dict(),
         "global_step": snap.global_step,
         "tokens_seen": snap.tokens_seen,
@@ -627,12 +606,31 @@ def _save_resume_checkpoint(path: Path, snap: _ResumeSnapshot) -> None:
         "precision": snap.spec.precision,
         "history": [asdict(h) for h in snap.history],
     }
-    torch.save(payload, path)
+    write_checkpoint(path, payload)
+
+
+def _parse_tier_a_entry(h: dict[str, object]) -> TierALogEntry:
+    return TierALogEntry(
+        step=int(str(h["step"])),
+        tokens_seen=int(str(h["tokens_seen"])),
+        distinct_tokens_seen=int(str(h["distinct_tokens_seen"])),
+        lr=float(str(h["lr"])),
+        train_loss=float(str(h["train_loss"])),
+        grad_norm=float(str(h["grad_norm"])),
+        dev_nll=float(str(h["dev_nll"])),
+        dev_ppl=float(str(h["dev_ppl"])),
+        dev_bpb=float(str(h["dev_bpb"])),
+        tokens_per_sec=float(str(h["tokens_per_sec"])),
+        eod_count=int(str(h.get("eod_count", 0))),
+        grad_clipped=parse_bool("grad_clipped", h.get("grad_clipped", False)),
+        clipped_steps_interval=int(str(h.get("clipped_steps_interval", 0))),
+        max_grad_norm_interval=float(str(h.get("max_grad_norm_interval", 0.0))),
+    )
 
 
 def _restore_resume_state(
     ckpt_path: Path,
-    rt: _SegmentRuntime,
+    rt: SegmentRuntime,
     spec: ScalingJobSpec,
 ) -> tuple[int, int, int, int, list[TierALogEntry]]:
     raw = cast("dict[str, object]", torch.load(ckpt_path, map_location="cpu", weights_only=True))
@@ -654,25 +652,7 @@ def _restore_resume_state(
     if rt.dev.type == "cuda" and isinstance(cuda_rng, torch.Tensor):
         torch.cuda.set_rng_state(cuda_rng, device=rt.dev)
     hist_raw = cast("list[dict[str, object]]", raw.get("history", []))
-    history = [
-        TierALogEntry(
-            step=int(str(h["step"])),
-            tokens_seen=int(str(h["tokens_seen"])),
-            distinct_tokens_seen=int(str(h["distinct_tokens_seen"])),
-            lr=float(str(h["lr"])),
-            train_loss=float(str(h["train_loss"])),
-            grad_norm=float(str(h["grad_norm"])),
-            dev_nll=float(str(h["dev_nll"])),
-            dev_ppl=float(str(h["dev_ppl"])),
-            dev_bpb=float(str(h["dev_bpb"])),
-            tokens_per_sec=float(str(h["tokens_per_sec"])),
-            eod_count=int(str(h.get("eod_count", 0))),
-            grad_clipped=bool(h.get("grad_clipped", False)),
-            clipped_steps_interval=int(str(h.get("clipped_steps_interval", 0))),
-            max_grad_norm_interval=float(str(h.get("max_grad_norm_interval", 0.0))),
-        )
-        for h in hist_raw
-    ]
+    history = [_parse_tier_a_entry(h) for h in hist_raw]
     return (
         int(str(raw["global_step"])),
         int(str(raw["tokens_seen"])),
@@ -703,7 +683,9 @@ def build_scaling_optimizer(
 
 
 @dataclass(slots=True)
-class _SegmentRuntime:
+class SegmentRuntime:
+    """Model, optimizer, compiled step, and corpus readers for one scaling segment."""
+
     model: AROLanguageModel | StandardGPTBaseline
     opt: torch.optim.Optimizer
     expected_fused: bool
@@ -723,101 +705,37 @@ class _SegmentRuntime:
     eager_opt_steps_done: int = 0
 
 
-def _load_sharded_v4_corpus(
-    corpus_dir: Path,
-    phase: Literal["main", "extension"],
-) -> tuple[PackedCorpusManifest, StridedBlockReader, Tensor]:
-    """Load a `scaling_v4` two-phase sharded corpus via `StridedBlockReader`."""
-    raw = cast("dict[str, object]", json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8")))
-    blocks_manifest = load_block_manifest(corpus_dir / phase / "blocks.json")
-    reader = StridedBlockReader(corpus_dir, blocks_manifest)
-    dev_raw = cast("dict[str, object]", raw["dev_stats"])
-    final_raw = cast("dict[str, object]", raw["final_stats"])
-    dev_stats = PackedSplitStats(
-        filename=f"eval/{dev_raw['filename']}",
-        num_tokens=int(cast("int", dev_raw["num_tokens"])),
-        num_utf8_bytes=int(cast("int", dev_raw["num_utf8_bytes"])),
-        num_docs=int(cast("int", dev_raw["num_docs"])),
-        sha256=str(dev_raw["sha256"]),
-    )
-    final_stats = PackedSplitStats(
-        filename=f"eval/{final_raw['filename']}",
-        num_tokens=int(cast("int", final_raw["num_tokens"])),
-        num_utf8_bytes=int(cast("int", final_raw["num_utf8_bytes"])),
-        num_docs=int(cast("int", final_raw["num_docs"])),
-        sha256=str(final_raw["sha256"]),
-    )
-    tok_key = "main_tokens" if phase == "main" else "extension_tokens"
-    bytes_key = "main_utf8_bytes" if phase == "main" else "extension_utf8_bytes"
-    train_stats = PackedSplitStats(
-        filename=f"{phase}/blocks.json",
-        num_tokens=int(cast("int", raw[tok_key])),
-        num_utf8_bytes=int(cast("int", raw[bytes_key])),
-        num_docs=sum(b.token_count for b in blocks_manifest.blocks),
-        # Bind resume verification to recipe_sha256 so main -> extension resume stays verified.
-        sha256=str(raw["recipe_sha256"]),
-    )
-    manifest = PackedCorpusManifest(
-        corpus_name=f"{raw['preset_name']}_{phase}",
-        seq_len=blocks_manifest.blocks[0].seq_len,
-        seed=42,
-        tokenizer_sha256=str(raw["tokenizer_sha256"]),
-        eod_token_id=int(cast("int", raw["eod_token_id"])),
-        train=train_stats,
-        dev=dev_stats,
-        final=final_stats,
-        long_docs_filename="eval/long_docs.json",
-        long_docs_count=int(cast("int", raw["long_eval_docs"])),
-        long_docs_sha256="",
-        vocab_size=int(cast("int", raw["vocab_size"])),
-        token_dtype="uint16",  # noqa: S106
-    )
-    dev_data = load_token_tensor(corpus_dir / dev_stats.filename)
-    return manifest, reader, dev_data
+@contextmanager
+def scaling_numerics_scope(spec: ScalingJobSpec, dev: torch.device) -> Generator[None]:
+    """Enter the thread, `fast_hopper_mode` and matmul-precision settings of `run_scaling_segment`."""
+    with (
+        cpu_threads_scope(dev, 16),
+        fast_hopper_mode() if spec.fast_hopper else nullcontext(),
+        highest_precision_scope(enabled=not (spec.fast_hopper or fast_hopper_enabled())),
+    ):
+        yield
 
 
-def _prepare_segment_runtime(  # noqa: PLR0914
+def build_production_loss_fn(
+    model: AROLanguageModel | StandardGPTBaseline,
     spec: ScalingJobSpec,
-    *,
-    data_root: Path,
-    device: str,
-) -> _SegmentRuntime:
-    dev = resolve_device(device)
-    gpu_actual = reset_peak_vram(dev)
-
-    corpus_dir = data_root / spec.corpus_subdir
-    sharded_phase: Literal["main", "extension"] | None = None
-    if spec.corpus_phase == "main":
-        sharded_phase = "main"
-    elif spec.corpus_phase == "extension":
-        sharded_phase = "extension"
-    elif (corpus_dir / "main" / "blocks.json").is_file():
-        sharded_phase = "main"
-
-    if sharded_phase is not None:
-        manifest, block_reader, dev_data = _load_sharded_v4_corpus(corpus_dir, sharded_phase)
-        train_data: Tensor | None = None
-    else:
-        manifest = verify_corpus_manifest(corpus_dir)
-        train_data = load_token_tensor(corpus_dir / manifest.train.filename)
-        dev_data = load_token_tensor(corpus_dir / manifest.dev.filename)
-        block_reader = None
-    prec_dt = resolve_precision_dtype(spec.precision)
-    model = init_scaling_model(spec).to(device=dev, dtype=prec_dt)
-    if manifest.vocab_size is not None and model.cfg.vocab_size < manifest.vocab_size:
-        raise ValueError("Model vocabulary does not cover the packed tokenizer")
-    if isinstance(model, AROLanguageModel) and model.cfg.eod_token_id not in {None, manifest.eod_token_id}:
-        raise ValueError("Model EOD does not match the packed corpus")
-    if spec.use_compile:
-        prewarm_static_geometry_cache(spec.seq_len, model.token_emb.device, prec_dt)
-    _ = model.train(mode=True)
+    dev: torch.device,
+) -> Callable[[Tensor, Tensor], Tensor]:
+    """Compile `model` as `run_scaling_segment` does and return its `(xb, yb) -> loss` callable."""
     if spec.fast_hopper and isinstance(model, AROLanguageModel) and dev.type == "cuda":
         model.compile_backbone_layers()
     fwd_fn = compile_lm_forward(model, use_compile=spec.use_compile)
-    loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    opt = build_scaling_optimizer(model, spec)
-    graph_runner: CudaGraphStepRunner | None = None
+    return make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
+
+
+def capture_production_graph(
+    model: AROLanguageModel | StandardGPTBaseline,
+    spec: ScalingJobSpec,
+    loss_fn: Callable[[Tensor, Tensor], Tensor],
+    opt: torch.optim.Optimizer,
+    dev: torch.device,
+) -> CudaGraphStepRunner | None:
+    """Capture the production CUDA Graph step (`None` when graphs are off or not on CUDA)."""
     if spec.use_cuda_graph and dev.type == "cuda":
         sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
         pack_ctx = (
@@ -826,10 +744,53 @@ def _prepare_segment_runtime(  # noqa: PLR0914
             else nullcontext()
         )
         with pack_ctx:
-            graph_runner = CudaGraphStepRunner(
+            return CudaGraphStepRunner(
                 loss_fn, opt, (sample_ids, sample_ids), grad_accum_steps=spec.grad_accum_steps
             )
-    return _SegmentRuntime(
+    return None
+
+
+def prepare_segment_runtime(
+    spec: ScalingJobSpec,
+    *,
+    data_root: Path,
+    device: str,
+) -> SegmentRuntime:
+    """Load the verified corpus and build the model, optimizer and production step of `spec`.
+
+    Call inside `scaling_numerics_scope`.
+    """
+    dev = resolve_device(device)
+    gpu_actual = reset_peak_vram(dev)
+
+    corpus_dir = data_root / spec.corpus_subdir
+    manifest = verify_corpus_manifest(corpus_dir, phase=spec.corpus_phase)
+    train_data: Tensor | None = None
+    block_reader: StridedBlockReader | None = None
+    if manifest.sharded:
+        if spec.batch_reader_mode != "strided":
+            raise ValueError(
+                f"Sharded corpus {spec.corpus_subdir!r} supports only batch_reader_mode='strided', "
+                + f"got {spec.batch_reader_mode!r}"
+            )
+        block_reader = StridedBlockReader(corpus_dir, load_block_manifest(corpus_dir / manifest.train.filename))
+    else:
+        train_data = load_token_tensor(corpus_dir / manifest.train.filename, token_dtype=manifest.token_dtype)
+    dev_data = load_token_tensor(corpus_dir / manifest.dev.filename, token_dtype=manifest.token_dtype)
+    prec_dt = resolve_precision_dtype(spec.precision)
+    model = init_scaling_model(spec).to(device=dev, dtype=prec_dt)
+    if manifest.vocab_size is not None and model.cfg.vocab_size < manifest.vocab_size:
+        raise ValueError("Model vocabulary does not cover the packed tokenizer")
+    if model.cfg.eod_token_id not in {None, manifest.eod_token_id}:
+        raise ValueError("Model EOD does not match the packed corpus")
+    if spec.use_compile:
+        prewarm_static_geometry_cache(spec.seq_len, model.token_emb.device, prec_dt)
+    _ = model.train(mode=True)
+    loss_fn = build_production_loss_fn(model, spec, dev)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    opt = build_scaling_optimizer(model, spec)
+    graph_runner = capture_production_graph(model, spec, loss_fn, opt, dev)
+    return SegmentRuntime(
         model=model,
         opt=opt,
         expected_fused=adamw_is_fused(opt),
@@ -853,39 +814,49 @@ def _prepare_segment_runtime(  # noqa: PLR0914
     )
 
 
-def _execute_step_update(
-    rt: _SegmentRuntime,
+def step_microbatches(
+    rt: SegmentRuntime,
     spec: ScalingJobSpec,
     step_idx: int,
     cursor: int,
-    *,
-    count_eods: bool = True,
-) -> tuple[Tensor, Tensor, float, int, int]:
-    lr_now = wsd_lr(step_idx, rt.schedule)
-    for group in rt.opt.param_groups:
-        group["lr"] = lr_now
-    if rt.block_reader is not None:
-        xb_full, yb_full = rt.block_reader.batch(cursor)
-        eff_b = spec.microbatch_size * spec.grad_accum_steps
-        if xb_full.shape != (eff_b, spec.seq_len):
-            raise ValueError(
-                f"Sharded block batch shape {tuple(xb_full.shape)} != expected {(eff_b, spec.seq_len)}"
-            )
-        mb = spec.microbatch_size
-        microbatches = [
-            (xb_full[i * mb : (i + 1) * mb], yb_full[i * mb : (i + 1) * mb])
-            for i in range(spec.grad_accum_steps)
-        ]
-        next_cursor = cursor + 1
-    else:
+) -> tuple[list[tuple[Tensor, Tensor]], int]:
+    """Read one effective batch split into `grad_accum_steps` microbatches, plus the next cursor."""
+    if rt.block_reader is None:
         assert rt.train_data is not None  # noqa: S101
-        microbatches, next_cursor = build_step_microbatches(
+        return build_step_microbatches(
             rt.train_data,
             step_idx,
             cursor,
             (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
             reader_mode=spec.batch_reader_mode,
         )
+    xb_full, yb_full = rt.block_reader.batch(cursor)
+    eff_b = spec.microbatch_size * spec.grad_accum_steps
+    if xb_full.shape != (eff_b, spec.seq_len):
+        raise ValueError(
+            f"Sharded block batch shape {tuple(xb_full.shape)} != expected {(eff_b, spec.seq_len)}"
+        )
+    mb = spec.microbatch_size
+    microbatches = [
+        (xb_full[i * mb : (i + 1) * mb], yb_full[i * mb : (i + 1) * mb])
+        for i in range(spec.grad_accum_steps)
+    ]
+    return microbatches, cursor + 1
+
+
+def execute_step_update(
+    rt: SegmentRuntime,
+    spec: ScalingJobSpec,
+    step_idx: int,
+    cursor: int,
+    *,
+    count_eods: bool = True,
+) -> tuple[Tensor, Tensor, float, int, int]:
+    """Run one WSD optimizer update; return `(loss, grad_norm, lr, next_cursor, eod_count)`."""
+    lr_now = wsd_lr(step_idx, rt.schedule)
+    for group in rt.opt.param_groups:
+        group["lr"] = lr_now
+    microbatches, next_cursor = step_microbatches(rt, spec, step_idx, cursor)
     eod_id = rt.manifest.eod_token_id
     eod_count = (
         sum(int((xb == eod_id).sum().item()) for xb, _ in microbatches) if count_eods else 0
@@ -952,7 +923,7 @@ def _sync_interval_telemetry(
 
 
 def _maybe_log_and_checkpoint(
-    rt: _SegmentRuntime,
+    rt: SegmentRuntime,
     spec: ScalingJobSpec,
     st: _SegmentLoopState,
     run_dir: Path,
@@ -1035,7 +1006,7 @@ def _maybe_log_and_checkpoint(
 
 
 def _finalize_segment_result(
-    rt: _SegmentRuntime,
+    rt: SegmentRuntime,
     spec: ScalingJobSpec,
     st: _SegmentLoopState,
     run_dir: Path,
@@ -1103,6 +1074,62 @@ def _finalize_segment_result(
     return result
 
 
+def _peek_resume_step(ckpt_path: Path) -> int:
+    raw = cast(
+        "dict[str, object]",
+        torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True),
+    )
+    return int(str(raw["global_step"]))
+
+
+def _load_finished_segment_result(run_dir: Path, resumed_step: int) -> ScalingSegmentResult:
+    result_path = run_dir / "segment_result.json"
+    if not result_path.is_file():
+        raise ValueError(
+            f"Resume checkpoint is already at step {resumed_step} (>= target_steps) "
+            + f"but {result_path} holds no stored segment result"
+        )
+    raw = cast("dict[str, object]", json.loads(result_path.read_text(encoding="utf-8")))
+    if int(str(raw["end_step"])) != resumed_step:
+        raise ValueError(
+            f"Stored segment result ends at step {raw['end_step']}, "
+            + f"but the resume checkpoint is at step {resumed_step}"
+        )
+    emb_raw = cast("dict[str, object] | None", raw.get("emb_geometry"))
+    return ScalingSegmentResult(
+        run_name=str(raw["run_name"]),
+        model_kind=parse_choice("model_kind", raw["model_kind"], MODEL_KINDS),
+        gpu_requested=str(raw["gpu_requested"]),
+        gpu_actual=str(raw["gpu_actual"]),
+        precision=parse_choice("precision", raw["precision"], ("fp64", "fp32")),
+        actual_dtype=str(raw["actual_dtype"]),
+        tf32_matmul_enabled=parse_bool("tf32_matmul_enabled", raw["tf32_matmul_enabled"]),
+        num_params=int(str(raw["num_params"])),
+        num_embedding_params=int(str(raw["num_embedding_params"])),
+        num_body_params=int(str(raw["num_body_params"])),
+        start_step=int(str(raw["start_step"])),
+        end_step=int(str(raw["end_step"])),
+        target_steps=int(str(raw["target_steps"])),
+        completed=parse_bool("completed", raw["completed"]),
+        tokens_seen=int(str(raw["tokens_seen"])),
+        distinct_tokens_seen=int(str(raw["distinct_tokens_seen"])),
+        data_cursor=int(str(raw["data_cursor"])),
+        elapsed_seconds=float(str(raw["elapsed_seconds"])),
+        tokens_per_sec=float(str(raw["tokens_per_sec"])),
+        peak_vram_mib=float(str(raw["peak_vram_mib"])),
+        final_dev_nll=float(str(raw["final_dev_nll"])),
+        final_dev_ppl=float(str(raw["final_dev_ppl"])),
+        final_dev_bpb=float(str(raw["final_dev_bpb"])),
+        resume_checkpoint_path=str(raw["resume_checkpoint_path"]),
+        saved_milestones=tuple(str(p) for p in cast("list[object]", raw["saved_milestones"])),
+        history=tuple(
+            _parse_tier_a_entry(cast("dict[str, object]", h))
+            for h in cast("list[object]", raw["history"])
+        ),
+        emb_geometry=None if emb_raw is None else {k: float(str(v)) for k, v in emb_raw.items()},
+    )
+
+
 def run_scaling_segment(
     spec: ScalingJobSpec,
     *,
@@ -1110,13 +1137,17 @@ def run_scaling_segment(
     output_root: Path,
     device: str = "auto",
 ) -> ScalingSegmentResult:
-    """Execute one resumable WSD scaling segment with Tier A checks and milestone checkpoints."""
-    with (
-        cpu_threads_scope(resolve_device(device), 16),
-        fast_hopper_mode() if spec.fast_hopper else nullcontext(),
-        highest_precision_scope(enabled=not (spec.fast_hopper or fast_hopper_enabled())),
-    ):
-        rt = _prepare_segment_runtime(spec, data_root=data_root, device=device)
+    """Execute one resumable WSD scaling segment with Tier A checks and milestone checkpoints.
+
+    Resuming a checkpoint already at `target_steps` returns the run's stored segment result and
+    rewrites nothing, so relaunching a finished run is idempotent.
+    """
+    if spec.resume_from is not None:
+        resumed_step = _peek_resume_step(output_root / spec.resume_from)
+        if resumed_step >= spec.target_steps:
+            return _load_finished_segment_result(output_root / spec.run_name, resumed_step)
+    with scaling_numerics_scope(spec, resolve_device(device)):
+        rt = prepare_segment_runtime(spec, data_root=data_root, device=device)
         prec_dt = resolve_precision_dtype(spec.precision)
         st = _SegmentLoopState(
             0,
@@ -1150,7 +1181,7 @@ def run_scaling_segment(
         steps_since_eval = 0
 
         for step in range(start_step + 1, end_target + 1):
-            loss_t, grad_norm_t, lr_now, st.data_cursor, eod_count = _execute_step_update(
+            loss_t, grad_norm_t, lr_now, st.data_cursor, eod_count = execute_step_update(
                 rt,
                 spec,
                 step - 1,

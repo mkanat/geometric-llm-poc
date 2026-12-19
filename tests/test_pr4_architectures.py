@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
@@ -14,7 +14,7 @@ from aro.data.scaling_corpus import EOD_MARKER, PackedCorpusConfig, pack_documen
 from aro.geometry import (
     alg_positive,
     measure_embedding_geometry,
-    measure_frame_conditioning,
+    measure_frame_conditioning_full,
     random_orthogonal,
 )
 from aro.inference import StaticInferenceSession
@@ -30,6 +30,7 @@ from aro.models.aro_lm import (
     compute_lm_loss,
     to_lm_log_probs,
 )
+from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     ModelOptimizerConfig,
@@ -40,7 +41,7 @@ from aro.nn_utils import (
     step_optimizer,
 )
 from aro.qualify import measure_sim_invariance_breakdown
-from aro.train.modal_eval import build_eval_session
+from aro.train.eval_scaling import build_eval_session
 from aro.train.recursive_adapt import (
     RecursiveAdaptSpec,
     attach_recursive_branch,
@@ -51,7 +52,6 @@ from aro.train.scaling_runner import (
     init_scaling_model,
     run_scaling_segment,
 )
-from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
 if TYPE_CHECKING:
@@ -130,16 +130,16 @@ def test_frame_conditioning_and_embedding_geometry_metrics() -> None:
             emergent_frame_dim=4,
         )
     ).double()
-    o_mgs, s_mgs = measure_frame_conditioning(
+    mgs = measure_frame_conditioning_full(
         model.token_emb, model.frame_contrasts, frame_method="mgs"
     )
-    o_qr, s_qr = measure_frame_conditioning(
+    qr = measure_frame_conditioning_full(
         model.token_emb, model.frame_contrasts, frame_method="qr"
     )
-    assert o_mgs <= 1e-11
-    assert o_qr <= 1e-11
-    assert s_mgs > 0.0
-    assert s_qr > 0.0
+    assert mgs.ortho_err <= 1e-11
+    assert qr.ortho_err <= 1e-11
+    assert mgs.sigma_min > 0.0
+    assert qr.sigma_min > 0.0
 
     g0 = measure_embedding_geometry(model.token_emb)
     assert g0["cov_eff_rank"] > 1.0
@@ -153,18 +153,13 @@ def test_frame_conditioning_and_embedding_geometry_metrics() -> None:
 
 
 def test_aro_lm_config_validation_and_shared_wf_body_init() -> None:
-    bad_k = AROLMConfig(vocab_size=32, spatial_dim=8, emergent_frame_dim=10)
     with pytest.raises(ValueError, match="emergent_frame_dim"):
-        _ = bad_k.resolved_frame_dim
+        _ = AROLMConfig(vocab_size=32, spatial_dim=8, emergent_frame_dim=10)
     with pytest.raises(ValueError, match="emergent_frame_dim"):
-        _ = AROLMConfig(
-            vocab_size=32, spatial_dim=8, emergent_frame_dim=0
-        ).resolved_frame_dim
+        _ = AROLMConfig(vocab_size=32, spatial_dim=8, emergent_frame_dim=0)
     with pytest.raises(ValueError, match="scalar_ffn_hidden_dims"):
-        _ = AROLanguageModel(
-            AROLMConfig(
-                vocab_size=32, n_layers=2, scalar_dim=8, scalar_ffn_hidden_dims=(16,)
-            )
+        _ = AROLMConfig(
+            vocab_size=32, n_layers=2, scalar_dim=8, scalar_ffn_hidden_dims=(16,)
         )
     with pytest.raises(ValueError, match="Unsupported emergent_frame_method"):
         _ = AROLMConfig.from_dict({"vocab_size": 32, "emergent_frame_method": "bad"})
@@ -398,98 +393,6 @@ def test_build_model_optimizer_applies_emb_weight_decay_and_skips_frozen(
     assert all(
         id(p) in wd_frozen for n, p in model.named_parameters() if n != "token_emb"
     )
-
-
-@pytest.mark.parametrize("mode", ["affine_overwrite", "delta_rule"])
-def test_chronological_witness_ladder_sim_causality_pure_ops_and_grad(
-    mode: str,
-) -> None:
-    seed_all(404)
-    cfg = AROLMConfig.from_dict(
-        {
-            "vocab_size": 24,
-            "max_seq_len": 12,
-            "num_channels": 4,
-            "spatial_dim": 6,
-            "n_layers": 1,
-            "n_heads": 2,
-            "scalar_dim": 0,
-            "time_ruler_mode": "linear",
-            "attn_kernel": "algebraic",
-            "gate_mode": "algebraic",
-            "readout_mode": "alg_gap",
-            "use_witness": True,
-            "witness_hops": 2,
-            "witness_heads": 2,
-            "witness_match_channels": 2,
-            "witness_window": 3,
-            "witness_memory_mode": mode,
-        },
-    )
-    model = AROLanguageModel(cfg).double().eval()
-    ids = torch.randint(0, 24, (2, 8))
-    bd = measure_sim_invariance_breakdown(model, ids, seed=13)
-    assert bd.max_error <= 1e-10
-    assert measure_causal_leakage(model, ids) <= 1e-12
-    _, op_rep = audit_pure_forward_ops(
-        lambda: model.forward_pure_probs(ids), expected_dtype=torch.float64
-    )
-    assert op_rep.transcendental_ops == ()
-
-    # Verify finite backward gradients (no cumprod 0/0 NaN or in-place autograd error).
-    _ = model.train(mode=True)
-    loss = model.forward_loss(ids, ids)
-    backward_loss(loss)
-    assert model.token_emb.grad is not None
-    assert torch.isfinite(model.token_emb.grad).all()
-    assert model.witness_layer is not None
-    for name_p, p in model.witness_layer.named_parameters():
-        if mode == "delta_rule" and name_p == "beta_match_raw":
-            continue
-        assert p.grad is not None
-        assert torch.isfinite(p.grad).all()
-
-
-def test_delta_rule_exact_overwrite_and_orthogonal_key_preservation() -> None:
-    k1 = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
-    k2 = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=torch.float64)
-    v1_old = torch.tensor([[2.0, -1.0, 0.5, 3.0]], dtype=torch.float64)
-    v2_keep = torch.tensor([[-4.0, 1.5, 2.5, -0.5]], dtype=torch.float64)
-    v1_new = torch.tensor([[9.0, 8.0, -7.0, 6.0]], dtype=torch.float64)
-    k_seq = torch.stack([k1, k2, k1, k2], dim=0).view(1, 1, 4, 4)
-    v_seq = torch.stack(
-        [v1_old, v2_keep, v1_new, torch.zeros_like(v1_old)], dim=0
-    ).view(1, 1, 4, 1, 4)
-    beta = torch.tensor([1.0], dtype=torch.float64)
-    states = GeometricWitnessLayer.scan_delta_memory_states(k_seq, v_seq, beta)
-    s3 = states[(0, 0, 3, 0)]
-    assert float((s3 @ k1 - v1_new[0]).abs().max().item()) <= 1e-13
-    assert float((s3 @ k2 - v2_keep[0]).abs().max().item()) <= 1e-13
-
-    wit = GeometricWitnessLayer(
-        GeometricWitnessConfig(
-            num_channels=2, n_heads=1, match_channels=2, memory_mode="affine_overwrite"
-        )
-    )
-    d2 = torch.tensor(
-        [
-            [
-                [
-                    [0.0, 9.0, 9.0, 9.0],
-                    [0.0, 9.0, 9.0, 9.0],
-                    [0.0, 9.0, 9.0, 9.0],
-                    [0.0, 9.0, 0.0, 9.0],
-                ]
-            ]
-        ]
-    )
-    vp = torch.tril(torch.ones((1, 1, 4, 4), dtype=torch.bool), diagonal=-1)
-    vp[(0, 0, 0, 0)] = True
-    w_ov = wit.affine_overwrite_weights(
-        d2, torch.tensor([[[[200.0]]]]), torch.tensor(0.6), vp
-    )
-    assert float(w_ov[(0, 0, 3, 2)].item()) > 0.99
-    assert float(w_ov[(0, 0, 3, 0)].item()) < 0.01
 
 
 def test_j4_ctx_norm_and_attach_preservation() -> None:
@@ -871,7 +774,9 @@ def test_stage_b_c5_separate_scalar_qk_forward_backward_parity() -> None:
 
     d2_in = torch.rand((2, 2, 6, 6), dtype=torch.float64, requires_grad=True)
     s_in = torch.randn((2, 6, 16), dtype=torch.float64, requires_grad=True)
-    d2_out, sv_out = sb0.fuse_metric_sq(d2_in, s_in, torch.float64)
+    d2_out, sv_out = sb0.fuse_metric_sq_from_normed(
+        d2_in, sb0.s_norm.forward(s_in), torch.float64
+    )
     g_got = torch.autograd.grad(
         (d2_out * d2_out).sum() + (sv_out * sv_out).sum(), (d2_in, s_in)
     )
@@ -1150,3 +1055,69 @@ def test_scaling_family_config_purity(
     )
     assert float((probs.sum(dim=-1) - 1.0).abs().max().item()) < 1e-5
     assert (op_rep.transcendental_ops == ()) == expect_pure
+
+
+def _plain_and_packed_gpt() -> tuple[StandardGPTBaseline, StandardGPTBaseline]:
+    cfg = GPTConfig(vocab_size=50, max_seq_len=32, d_model=32, n_layers=2, n_heads=2)
+    plain = StandardGPTBaseline(cfg).eval()
+    packed = StandardGPTBaseline(replace(cfg, eod_token_id=0)).eval()
+    _ = packed.load_state_dict(plain.state_dict())
+    return plain, packed
+
+
+def test_gpt_eod_isolates_packed_documents() -> None:
+    seed_all(41)
+    plain, packed = _plain_and_packed_gpt()
+    ids = torch.randint(1, 50, (2, 20))
+    ids[:, 8] = 0
+    other = ids.clone()
+    other[:, :8] = torch.randint(1, 50, (2, 8))
+    with torch.no_grad():
+        lp, lp_other = (
+            torch.log_softmax(packed.forward(x), dim=-1) for x in (ids, other)
+        )
+        plain_leak = (plain.forward(ids)[:, 9:] - plain.forward(other)[:, 9:]).abs().max()
+        doc_b_alone = torch.log_softmax(plain.forward(ids[:, 9:]), dim=-1)
+    # Changing document A leaves the EOD and document B bitwise unchanged.
+    assert torch.equal(lp[:, 8:], lp_other[:, 8:])
+    assert float(plain_leak) > 0.0
+    # Document B scores as if it were the whole window (RoPE is relative).
+    torch.testing.assert_close(lp[:, 9:], doc_b_alone, rtol=1e-4, atol=1e-4)
+
+
+def test_gpt_eod_without_separator_matches_causal_attention() -> None:
+    seed_all(42)
+    plain, packed = _plain_and_packed_gpt()
+    ids = torch.randint(1, 50, (2, 20))
+    with torch.no_grad():
+        torch.testing.assert_close(packed.forward(ids), plain.forward(ids))
+    with pytest.raises(ValueError, match="eod_token_id outside vocabulary"):
+        _ = GPTConfig(vocab_size=50, eod_token_id=50)
+
+
+def test_packed_qkv_capture_matches_eager_and_rejects_nesting() -> None:
+    seed_all(43)
+    ids = torch.randint(0, 32, (2, 8))
+    for scalar_dim in (0, 8):
+        model = AROLanguageModel(
+            AROLMConfig(
+                vocab_size=32,
+                max_seq_len=16,
+                num_channels=4,
+                spatial_dim=3,
+                n_layers=2,
+                n_heads=2,
+                scalar_dim=scalar_dim,
+                attn_kernel="algebraic",
+                readout_mode="alg_gap",
+            )
+        )
+        expected = model.forward_loss(ids, ids)
+        with model.packed_qkv_for_capture():
+            torch.testing.assert_close(model.forward_loss(ids, ids), expected)
+            with (
+                pytest.raises(RuntimeError, match="Nested QKV capture"),
+                model.packed_qkv_for_capture(),
+            ):
+                pass
+        torch.testing.assert_close(model.forward_loss(ids, ids), expected)

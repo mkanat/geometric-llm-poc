@@ -31,7 +31,6 @@ from aro.data.deep_reasoning_templates import (
     TEST_PEOPLE,
     TEST_VERBS,
     single_space_token_id,
-    token_frequencies_in_corpus,
     verify_candidate_tokenization,
 )
 
@@ -72,12 +71,6 @@ def test_manifests_strictly_disjoint_and_single_bpe_token() -> None:
     assert set(TEST_OBJECTS).isdisjoint(set(TEST_CONTAINERS))
     for w in sorted(dev_all | test_all):
         assert single_space_token_id(tok, w) >= 0
-
-    corpus = torch.tensor(
-        tok.encode(" The coin and the coin sat near the hall.").ids, dtype=torch.long
-    )
-    freqs = token_frequencies_in_corpus(tok, ("coin", "hall"), corpus)
-    assert freqs == {"coin": 2, "hall": 1}
 
 
 def test_candidate_tokenization_error_branches() -> None:

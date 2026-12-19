@@ -305,6 +305,24 @@ def test_long_lm_texts_require_fp32_log_probs(model: AROLanguageModel) -> None:
         _ = pe.evaluate_long_lm_texts(
             other, _byte_level(), ["abcdefgh"], lengths=(2, 4), tail_tokens=2
         )
+    with pytest.raises(ValueError, match="FP32"):
+        _ = pe.score_token_spans(other, [([1, 2, 3], 1)])
+
+
+def test_pg19_documents_reject_special_tokens(model: AROLanguageModel) -> None:
+    """Pre-tokenized PG-19 books must not contain zero-byte (special) or out-of-vocab IDs."""
+    tok = _byte_level()
+    _ = tok.add_special_tokens(["<|endoftext|>"])  # pyright: ignore[reportUnknownMemberType]
+    eod = tok.token_to_id("<|endoftext|>")
+    assert eod is not None
+    clean = tok.encode("abcdefgh").ids
+    for bad in (eod, -1):
+        with pytest.raises(ValueError, match="invalid or special token"):
+            _ = _score_single_task(
+                model, tok, "pg19", [{"token_ids": [*clean[:3], bad, *clean[3:]] * 300}]
+            )
+    with pytest.raises(ValueError, match="empty continuation"):
+        _ = pe.continuation_utf8_bytes("")
 
 
 def test_load_strict_fp32_master_roundtrip_and_sha(

@@ -23,6 +23,7 @@ py_library(
     visibility = ["//tests:__pkg__"],
     deps = [
         ":eval_stats",
+        "//src/aro/data:deep_reasoning_oracle",
         "@pypi//torch",
     ],
 )
@@ -36,7 +37,6 @@ py_binary(
         ":deep_reasoning_interventions",
         ":deep_reasoning_metrics",
         ":train_lm",
-        "//src/aro:geometry",
         "//src/aro:nn_utils",
         "//src/aro:recursive_mediator",
         "//src/aro/data:deep_reasoning",
@@ -103,9 +103,9 @@ py_library(
         ":modal_train",
         ":train_lm",
         "//src/aro:geometry",
-        "//src/aro:inference",
         "//src/aro:nn_utils",
         "//src/aro:recursive_mediator",
+        "//src/aro:spec_parsing",
         "//src/aro:telemetry",
         "//src/aro/data:babi_eval",
         "//src/aro/data:deep_reasoning",
@@ -134,6 +134,7 @@ py_library(
         ":train_lm",
         "//src/aro:nn_utils",
         "//src/aro:qualify",
+        "//src/aro:spec_parsing",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
@@ -149,9 +150,9 @@ py_library(
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
+        ":eval_scaling",
         ":modal_train",
         ":train_lm",
-        "//src/aro:inference",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
         "//src/aro:telemetry",
@@ -175,6 +176,7 @@ py_library(
         "//src/aro:geometry",
         "//src/aro:nn_utils",
         "//src/aro:recursive_mediator",
+        "//src/aro:spec_parsing",
         "//src/aro/data:deep_reasoning_templates",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
@@ -195,6 +197,7 @@ py_library(
         "//src/aro:geometry",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
+        "//src/aro:spec_parsing",
         "//src/aro:telemetry",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
@@ -209,23 +212,6 @@ py_library(
     imports = ["../.."],
 )
 
-py_binary(
-    name = "train_benchmarks",
-    srcs = ["train_benchmarks.py"],
-    imports = ["../.."],
-    visibility = ["//visibility:public"],
-    deps = [
-        "//src/aro:geometry",
-        "//src/aro:layers",
-        "//src/aro:nn_utils",
-        "//src/aro:observer",
-        "//src/aro/data:benchmarks",
-        "//src/aro/models:aro_relational",
-        "//src/aro/models:baselines",
-        "@pypi//torch",
-    ],
-)
-
 py_library(
     name = "train_lm",
     srcs = ["train_lm.py"],
@@ -234,9 +220,10 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
-        "//src/aro:geometry",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro:spec_parsing",
         "//src/aro:telemetry",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
@@ -261,7 +248,6 @@ pyright_test(
         ":recursive_adapt",
         ":scaling_runner",
         ":train",
-        ":train_benchmarks",
         ":train_lm",
     ],
 )

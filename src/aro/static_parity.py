@@ -248,6 +248,13 @@ def _eval_witness_mode(
     return out64, out32, out_ref, (flags[0], flags[1], flags[2])
 
 
+def _tier_copy(model: AROLanguageModel, dtype: torch.dtype) -> AROLanguageModel:
+    """Return `model` itself if it is already `dtype`, else an eval-mode copy cast to `dtype`."""
+    if model.token_emb.dtype == dtype:
+        return model
+    return copy.deepcopy(model).to(dtype=dtype).eval()
+
+
 @torch.no_grad()
 def verify_trained_static_parity_v2(
     model: AROLanguageModel,
@@ -263,8 +270,8 @@ def verify_trained_static_parity_v2(
 
     was_train = model.training
     _ = model.eval()
-    model_f64 = copy.deepcopy(model).to(device=model.token_emb.device, dtype=torch.float64)
-    _ = model_f64.eval()
+    model_f32 = _tier_copy(model, torch.float32)
+    model_f64 = _tier_copy(model, torch.float64)
 
     try:
         fp64_out: dict[str, dict[str, dict[str, object]]] = {}
@@ -274,7 +281,7 @@ def verify_trained_static_parity_v2(
         for dis_w in (False, True):
             w_key = "witness_off" if dis_w else "witness_on"
             m64, m32, mref, mflags = _eval_witness_mode(
-                (model, model_f64), probes, disable_witness=dis_w, tail_len=tail_len
+                (model_f32, model_f64), probes, disable_witness=dis_w, tail_len=tail_len
             )
             fp64_out[w_key] = m64
             fp32_out[w_key] = m32

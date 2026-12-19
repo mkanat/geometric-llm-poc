@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING
 import numpy as np
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
+from aro.data.sota_corpus import (
+    BenchmarkFirewall,
+    SotaCorpusRecipe,
+    SotaSourceSpec,
+    build_sota_corpus_from_streams,
+    train_sota_byte_bpe,
+)
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -50,3 +58,52 @@ def write_tiny_corpus(
     _write_bin(corpus.train_bin, tok, train_text)
     _write_bin(corpus.val_bin, tok, train_text if val_text is None else val_text)
     return corpus
+
+
+def write_tiny_sota_v4_corpus(corpus_dir: Path) -> int:
+    """Build a tiny sharded `scaling_v4` corpus (`main` L=8, `extension` L=16) and return its vocab size."""
+    seed_texts = [
+        f"Sentence {i}: alpha beta gamma delta epsilon {i * 3}.\n" for i in range(50)
+    ]
+    tok_rep = train_sota_byte_bpe(
+        seed_texts, corpus_dir, vocab_size=320, max_utf8_bytes=32_000
+    )
+    recipe = SotaCorpusRecipe(
+        preset_name="smoke100m",
+        vocab_size=tok_rep.vocab_size,
+        main_tokens=1024,
+        extension_tokens=512,
+        dev_tokens=256,
+        final_tokens=256,
+        long_eval_docs=1,
+        long_eval_min_tokens=16,
+        shard_tokens=512,
+        main_seq_len=8,
+        extension_seq_len=16,
+        update_tokens=32,
+        tokenizer_fit_bytes=32_000,
+        main_sources=(SotaSourceSpec("w", "r", None, "train", "text", "web", 1.0),),
+        extension_sources=(
+            SotaSourceSpec("lw", "r", None, "train", "text", "web", 1.0),
+        ),
+        eval_holdout_mod=6,
+    )
+    _ = build_sota_corpus_from_streams(
+        recipe,
+        corpus_dir,
+        tokenizer_report=tok_rep,
+        main_raw_streams={
+            "w": [
+                (f"Main text {i} about physics and geometry {i}.\n", None, None)
+                for i in range(250)
+            ]
+        },
+        extension_raw_streams={
+            "lw": [
+                (f"Long text {i} " + "word " * 25 + "\n", None, None)
+                for i in range(120)
+            ]
+        },
+        firewall=BenchmarkFirewall(ngram_words=6),
+    )
+    return tok_rep.vocab_size

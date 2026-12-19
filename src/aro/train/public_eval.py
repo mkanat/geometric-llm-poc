@@ -33,19 +33,25 @@ import torch
 
 from aro.data.phase3_corpus import load_phase3_tokenizer, token_utf8_byte_lengths
 from aro.data.scaling_corpus import atomic_write_json
-from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode
 from aro.models.aro_lm import AROLanguageModel, lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import highest_precision_scope
 from aro.telemetry import uncapped_ppl
 from aro.train import modal_train as mt
+from aro.train.eval_scaling import (
+    build_eval_session,
+    score_long_context,
+    select_long_docs,
+)
 from aro.train.train_lm import FINEWEB_BLOCK_ZERO
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from tokenizers import Tokenizer
+
+    from aro.train.eval_scaling import LongContextScores
 
 type JsonObject = dict[str, object]
 
@@ -364,71 +370,23 @@ def evaluate_lambada(
     }
 
 
-def _tail_log_probs(
-    model: AROLanguageModel,
-    session: StaticInferenceSession | None,
-    inputs: torch.Tensor,
-    tail_tokens: int,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Return tail `(witness ON, witness OFF)` log-probs.
-
-    OFF needs a witness-enabled `StaticInferenceSession`; it is None otherwise, and unsupported
-    architectures fall back to the eager forward.
-    """
-    if session is None:
-        return _model_log_probs(model, inputs)[:, -tail_tokens:], None
-    if session.witness_static is None:
-        return session.forward_tail_log_probs(inputs, n_tail=tail_tokens), None
-    return session.forward_tail_log_probs_paired(inputs, n_tail=tail_tokens)
-
-
-def _target_nll_sum(lp: torch.Tensor, targets: torch.Tensor) -> float:
-    if lp.dtype != torch.float32:
-        msg = f"expected FP32 log-probs, got {lp.dtype}"
-        raise ValueError(msg)
-    return float((-lp.gather(2, targets[:, :, None]).squeeze(2).double()).sum().item())
-
-
-def _score_long_length(  # noqa: PLR0913, PLR0917
-    model: AROLanguageModel,
-    session: StaticInferenceSession | None,
-    eligible: Sequence[tuple[list[int], int]],
-    length: int,
-    tail_tokens: int,
-    device: torch.device,
+def _long_length_metrics(
+    scores: LongContextScores,
+    total_targets: int,
+    total_bytes: int,
 ) -> JsonObject:
-    total_targets = len(eligible) * tail_tokens
-    total_bytes = sum(b for _, b in eligible)
-    nll_on_sum = 0.0
-    nll_off_sum = 0.0
-    for start_i in range(0, len(eligible), 8):
-        chunk = eligible[start_i : start_i + 8]
-        inputs = torch.tensor(
-            [span[-(length + tail_tokens) : -1] for span, _ in chunk],
-            dtype=torch.long,
-            device=device,
-        )
-        targets = torch.tensor(
-            [span[-tail_tokens:] for span, _ in chunk],
-            dtype=torch.long,
-            device=device,
-        )
-        lp_on, lp_off = _tail_log_probs(model, session, inputs, tail_tokens)
-        val_on = _target_nll_sum(lp_on, targets)
-        val_off = 0.0 if lp_off is None else _target_nll_sum(lp_off, targets)
-        if not (math.isfinite(val_on) and math.isfinite(val_off)):
-            msg = f"nonfinite long-context NLL at L={length}"
-            raise ValueError(msg)
-        nll_on_sum += val_on
-        nll_off_sum += val_off
-
+    nll_on_sum = float(scores.intact.sum())
+    nll_off_sum = None if scores.witness_off is None else float(scores.witness_off.sum())
+    if not (math.isfinite(nll_on_sum) and (nll_off_sum is None or math.isfinite(nll_off_sum))):
+        msg = f"nonfinite long-context NLL at input length {scores.context_len}"
+        raise ValueError(msg)
     nll_on = nll_on_sum / total_targets
     on: JsonObject = {
         "nll_on": nll_on,
         "ppl_on": uncapped_ppl(nll_on),
         "bpb_on": nll_on_sum / (math.log(2.0) * total_bytes),
     }
-    if session is None or session.witness_static is None:
+    if nll_off_sum is None:
         return on | {
             "nll_off": None,
             "ppl_off": None,
@@ -478,35 +436,36 @@ def _evaluate_long_ids(
         msg = "context and tail lengths must be positive"
         raise ValueError(msg)
     byte_lengths = token_utf8_byte_lengths(tok)
-    max_len = max(lengths)
-    eligible: list[tuple[list[int], int]] = []
-    for ids in documents:
-        if len(ids) < max_len + tail_tokens:
-            continue
-        span = ids[: max_len + tail_tokens]
-        if any(i < 0 or i >= len(byte_lengths) or not byte_lengths[i] for i in span):
-            msg = "invalid or special token in long document"
-            raise ValueError(msg)
-        eligible.append((span, sum(byte_lengths[i] for i in span[-tail_tokens:])))
-
+    # L counts the tokens before the first tail target, so the model input is L + tail - 1 tokens.
+    input_lens = tuple(length + tail_tokens - 1 for length in lengths)
+    eligible = select_long_docs(list(documents), max(input_lens) + 1)
     if not eligible:
         msg = "no eligible long documents"
         raise ValueError(msg)
-
-    session = StaticInferenceSession(model) if model.supports_static_session else None
-    device = next(model.parameters()).device
-    by_len = {
-        str(length): _score_long_length(
-            model, session, eligible, length, tail_tokens, device
-        )
-        for length in lengths
-    }
+    for span in eligible:
+        if any(i < 0 or i >= len(byte_lengths) or not byte_lengths[i] for i in span):
+            msg = "invalid or special token in long document"
+            raise ValueError(msg)
+    total_targets = len(eligible) * tail_tokens
+    total_bytes = sum(byte_lengths[i] for span in eligible for i in span[-tail_tokens:])
+    scored = score_long_context(
+        model,
+        eligible,
+        input_lens,
+        tail_tokens,
+        session=build_eval_session(model, compile_backbone=False),
+        witness_off=True,
+        require_fp32=True,
+    )
     return {
         "n_docs": len(eligible),
         "tail_tokens_per_doc": tail_tokens,
-        "total_targets": len(eligible) * tail_tokens,
-        "total_utf8_bytes": sum(b for _, b in eligible),
-        "lengths": by_len,
+        "total_targets": total_targets,
+        "total_utf8_bytes": total_bytes,
+        "lengths": {
+            str(length): _long_length_metrics(sc, total_targets, total_bytes)
+            for length, sc in zip(lengths, scored, strict=True)
+        },
     }
 
 

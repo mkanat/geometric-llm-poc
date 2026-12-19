@@ -47,7 +47,6 @@ from aro.train.modal_train import (
     save_portable_compile_cache,
 )
 from aro.train.train_lm import CudaGraphStepRunner, sample_lm_batch
-from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 from tests.tiny_corpus import write_tiny_corpus
 
 if TYPE_CHECKING:
@@ -134,6 +133,18 @@ def test_job_spec_payload_round_trip_and_model_construction() -> None:
         _ = ModalTrainJobSpec.from_payload(
             {"run_name": "x", "model_kind": "aro", "model_cfg": {}, "precision": "bf16"}
         )
+
+
+def test_job_spec_rejects_unknown_keys_and_non_boolean_flags() -> None:
+    base: dict[str, object] = {"run_name": "x", "model_kind": "gpt", "model_cfg": {}}
+    with pytest.raises(
+        ValueError, match=r"Unknown ModalTrainJobSpec keys: \['stpes'\]"
+    ):
+        _ = ModalTrainJobSpec.from_payload({**base, "stpes": 10})
+    parsed = ModalTrainJobSpec.from_payload({**base, "use_cuda_graph": "false"})
+    assert parsed.use_cuda_graph is False
+    with pytest.raises(TypeError, match="use_compile must be a boolean"):
+        _ = ModalTrainJobSpec.from_payload({**base, "use_compile": "yes"})
 
 
 def test_modal_image_definition_builds() -> None:
@@ -449,7 +460,7 @@ def test_aro_lm_forward_loss_matches_forward_then_loss(
         assert torch.allclose(gd, gr, atol=1e-12, rtol=1e-12)
 
 
-def test_frame_without_axes_and_cached_witness_source_match_full_paths() -> None:
+def test_frame_without_axes_matches_full_frame() -> None:
     gen = torch.Generator().manual_seed(21)
     emb = torch.randn(32, 8, 4, dtype=torch.float64, generator=gen)
     contrasts = zero_sum_contrast_matrix(4, 32)
@@ -459,25 +470,6 @@ def test_frame_without_axes_and_cached_witness_source_match_full_paths() -> None
     assert torch.equal(f_fast.vocab_centroid, f_full.vocab_centroid)
     assert torch.equal(f_fast.vocab_scale, f_full.vocab_scale)
     assert torch.equal(f_fast.coord_scale, f_full.coord_scale)
-
-    seed_all(22)
-    wit = GeometricWitnessLayer(
-        GeometricWitnessConfig(
-            num_channels=8, n_heads=2, match_channels=4, recency_tiebreak=0.0
-        )
-    ).to(dtype=torch.float64)
-    x_q = torch.randn(2, 6, 8, 4, dtype=torch.float64, generator=gen)
-    x_src = torch.randn(2, 6, 8, 4, dtype=torch.float64, generator=gen)
-    centroid, scale = f_fast.vocab_centroid, f_fast.vocab_scale
-    cache = wit.prepare_source_cache(x_src, vocab_centroid=centroid, vocab_scale=scale)
-    y_cached, c_cached = wit.forward_with_match(
-        x_q, vocab_centroid=centroid, vocab_scale=scale, witness_source=cache
-    )
-    y_plain, c_plain = wit.forward_with_match(
-        x_q, vocab_centroid=centroid, vocab_scale=scale, witness_source=x_src
-    )
-    assert torch.allclose(y_cached, y_plain, atol=1e-14)
-    assert torch.allclose(c_cached, c_plain, atol=1e-14)
 
 
 @pytest.mark.skipif(

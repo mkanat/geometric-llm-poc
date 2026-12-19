@@ -141,11 +141,6 @@ def pick_distinct(items: tuple[str, ...], count: int, gen: torch.Generator) -> t
     return tuple(items[idx] for idx in _randperm_list(len(items), gen)[:count])
 
 
-def shuffled_tuple[T](items: tuple[T, ...], gen: torch.Generator) -> tuple[T, ...]:
-    """Return a deterministically shuffled copy of `items`."""
-    return tuple(items[idx] for idx in _randperm_list(len(items), gen))
-
-
 def _swap_adjacent_pairs(items: tuple[str, ...]) -> tuple[str, ...]:
     out = list(items)
     for i in range(0, len(out) - 1, 2):
@@ -393,7 +388,7 @@ def _parse_join_variant(name: str) -> JoinVariant:
 
 
 def _build_join_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, gen: torch.Generator) -> WorldGroup:
-    depth = max(1, min(4, cfg.difficulty))
+    depth = cfg.difficulty
     k = max(2, min(4, cfg.num_paths))
     variant = _parse_join_variant(cfg.variant)
     layers, rels = _sample_join_layers(depth, k, variant, lex, gen)
@@ -756,7 +751,7 @@ def _build_transfer_swap(sp: _StatePools, cfg: WorldGenConfig, swap_bit: int) ->
 
 
 def _build_state_update_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, gen: torch.Generator) -> WorldGroup:
-    n_updates = max(0, cfg.difficulty)
+    n_updates = cfg.difficulty
     is_v2 = cfg.variant == "balanced_transfer_v2"
     is_ov3 = cfg.variant == "order_overwrite"
     needs_3 = is_v2 or is_ov3
@@ -872,7 +867,7 @@ def _make_syntax_variation(spec: _SyntaxSpec, cfg: WorldGenConfig, swap_bit: int
 
 
 def _build_syntax_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, gen: torch.Generator) -> WorldGroup:
-    depth = max(0, min(4, cfg.difficulty))
+    depth = cfg.difficulty
     ctrl = _parse_syntax_ctrl(cfg.variant)
     n_per = depth + 2
     combined = tuple(dict.fromkeys((*lex.animals, *lex.people)))
@@ -894,8 +889,34 @@ def _build_syntax_group(idx: int, cfg: WorldGenConfig, lex: SplitLexicon, gen: t
     return WorldGroup(f"syn_{ctrl}_d{depth}_{idx:03d}", cfg.family, cfg.split, depth, variations, (), "cross_stack_swap")
 
 
+# Inclusive difficulty range each family generates (None: unbounded); atomic worlds ignore difficulty.
+_DIFFICULTY_RANGE: dict[str, tuple[int, int | None]] = {
+    "atomic": (1, 1),
+    "long_retrieval": (1, 1),
+    "compositional_joins": (1, 4),
+    "distributed_composition": (1, 4),
+    "state_updates": (0, None),
+    "recursive_syntax": (0, 4),
+}
+
+
+def _validate_world_gen_config(cfg: WorldGenConfig) -> None:
+    """Reject settings the family would silently ignore or clamp, so suite names match generation."""
+    lo, hi = _DIFFICULTY_RANGE[cfg.family]
+    if cfg.difficulty < lo or (hi is not None and cfg.difficulty > hi):
+        bound = f"{lo}..{hi}" if hi is not None else f">= {lo}"
+        raise ValueError(f"{cfg.family} generates difficulty {bound}, got {cfg.difficulty}")
+    if cfg.repeated_verbs and cfg.family != "recursive_syntax":
+        raise ValueError(f"repeated_verbs only applies to recursive_syntax, not {cfg.family}")
+
+
 def generate_world_groups(cfg: WorldGenConfig) -> tuple[WorldGroup, ...]:
-    """Deterministically generate `cfg.num_groups` counterbalanced semantic `WorldGroup`s."""
+    """Deterministically generate `cfg.num_groups` counterbalanced semantic `WorldGroup`s.
+
+    Raises `ValueError` for a difficulty outside the family's range or `repeated_verbs` outside
+    `recursive_syntax`.
+    """
+    _validate_world_gen_config(cfg)
     lex = get_lexicon(cfg.split, cfg.pool_split)
     gen = torch.Generator().manual_seed(cfg.seed)
     groups: list[WorldGroup] = []

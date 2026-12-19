@@ -116,7 +116,6 @@ py_library(
     ],
     deps = [
         ":geometry",
-        ":layers",
         ":nn_utils",
         "@pypi//torch",
     ],
@@ -151,6 +150,13 @@ py_library(
         ":kernels",
         "@pypi//torch",
     ],
+)
+
+py_library(
+    name = "spec_parsing",
+    srcs = ["spec_parsing.py"],
+    imports = [".."],
+    visibility = ["//visibility:public"],
 )
 
 py_library(
@@ -210,6 +216,7 @@ pyright_test(
         ":observer",
         ":qualify",
         ":recursive_mediator",
+        ":spec_parsing",
         ":static_parity",
         ":telemetry",
         ":witness",

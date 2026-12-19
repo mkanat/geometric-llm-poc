@@ -1157,11 +1157,15 @@ def _iter_clean_tokenized_docs(
             continue
         if firewall.match_task(text) is not None:
             continue
-        ok, digest = dedup.accept(text, url=url, preserve_code_format=is_code)
-        if not ok:
+        # Every token covers >= 1 UTF-8 byte, so this skips tokenizing docs that are surely short.
+        if len(text.encode("utf-8")) < src.min_tokens:
             continue
         ids = tok.encode(text, add_special_tokens=False).ids
+        # Length-filter before dedup so a dropped short doc never claims its URL or content hash.
         if len(ids) < src.min_tokens:
+            continue
+        ok, digest = dedup.accept(text, url=url, preserve_code_format=is_code)
+        if not ok:
             continue
         if src.max_tokens_per_doc is not None and len(ids) > src.max_tokens_per_doc:
             ids = ids[: src.max_tokens_per_doc]

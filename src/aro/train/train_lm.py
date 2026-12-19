@@ -14,10 +14,8 @@ from typing import TYPE_CHECKING, Literal, cast, final
 import torch
 from tokenizers import Tokenizer
 
-from aro.geometry import random_orthogonal
 from aro.kernels import fast_hopper_enabled
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
-from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.models.aro_lm import AROLanguageModel, compute_lm_loss
 from aro.nn_utils import (
     backward_loss,
     build_adamw,
@@ -29,14 +27,17 @@ from aro.nn_utils import (
     resolve_precision_dtype,
     seed_all,
 )
+from aro.qualify import measure_sim_invariance_breakdown
 from aro.telemetry import uncapped_ppl
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from torch import Tensor
 
+    from aro.models.baselines import StandardGPTBaseline
     from aro.nn_utils import PrecisionMode
+    from aro.spec_parsing import ModelKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +81,7 @@ class LMTrainStepLog:
 class LMTrainSummary:
     """Final summary of a Track 2 LM training run."""
 
-    model_kind: Literal["aro", "gpt"]
+    model_kind: ModelKind
     num_params: int
     final_val_loss: float
     final_val_ppl: float
@@ -486,27 +487,30 @@ def packed_dev_nll(
 ) -> float:
     """Mean NLL over the first `n_batches` sequential packed windows, with one host sync.
 
-    Accumulates in model dtype on the model's device and restores training mode afterwards.
+    Accumulates in model dtype on the model's device and leaves `model.training` unchanged.
     """
+    was_training = model.training
     _ = model.eval()
-    dev = module_device(model)
-    total = torch.zeros((), device=dev, dtype=next(model.parameters()).dtype)
-    cursor = 0
-    eager_ctx = model.eager_mode() if isinstance(model, AROLanguageModel) else nullcontext()
-    with eager_ctx:
-        for _ in range(n_batches):
-            xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
-            xb_d, yb_d = xb.to(dev), yb.to(dev)
-            if isinstance(model, AROLanguageModel):
-                loss = model.forward_loss(xb_d, yb_d)
-            else:
-                logits = model.forward(xb_d)
-                loss = compute_lm_loss(
-                    logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
-                )
-            total += loss.detach()
-    _ = model.train(mode=True)
-    return float(total.item()) / float(n_batches)
+    try:
+        dev = module_device(model)
+        total = torch.zeros((), device=dev, dtype=next(model.parameters()).dtype)
+        cursor = 0
+        eager_ctx = model.eager_mode() if isinstance(model, AROLanguageModel) else nullcontext()
+        with eager_ctx:
+            for _ in range(n_batches):
+                xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
+                xb_d, yb_d = xb.to(dev), yb.to(dev)
+                if isinstance(model, AROLanguageModel):
+                    loss = model.forward_loss(xb_d, yb_d)
+                else:
+                    logits = model.forward(xb_d)
+                    loss = compute_lm_loss(
+                        logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
+                    )
+                total += loss.detach()
+        return float(total.item()) / float(n_batches)
+    finally:
+        _ = model.train(was_training)
 
 
 @torch.no_grad()
@@ -515,61 +519,43 @@ def evaluate_lm(
     val_data: Tensor,
     cfg: LMTrainConfig,
 ) -> float:
-    """Evaluate mean validation cross-entropy loss over deterministic batches."""
-    _ = model.eval()
-    dev = module_device(model)
-    already_lp = is_log_prob_model(model)
-    gen = torch.Generator().manual_seed(cfg.seed + 999)
-    total = 0.0
-    for _ in range(cfg.eval_batches):
-        xb, yb = sample_lm_batch(val_data, cfg.batch_size, cfg.seq_len, gen)
-        xb_dev = xb.to(dev)
-        yb_dev = yb.to(dev)
-        if isinstance(model, AROLanguageModel) and model.cfg.vocab_size > 4096:
-            total += float(model.forward_loss(xb_dev, yb_dev).item())
-            continue
-        logits = _forward_lm(model, xb_dev)
-        loss = compute_lm_loss(
-            logits.reshape(-1, logits.shape[-1]),
-            yb_dev.reshape(-1),
-            already_log_probs=already_lp,
-        )
-        total += float(loss.item())
-    _ = model.train(mode=True)
-    return total / float(cfg.eval_batches)
+    """Evaluate mean validation cross-entropy loss over deterministic batches.
 
-
-@torch.no_grad()
-def measure_lm_sim_invariance(model: AROLanguageModel, sample_ids: Tensor) -> float:
-    """Measure exact end-to-end Sim(N) logit invariance of a trained `AROLanguageModel`.
-
-    Applies one joint similarity transform to every point-space vocabulary table (input
-    `token_emb` and, when untied, `output_emb`) and leaves `model.training` unchanged.
+    Leaves `model.training` unchanged.
     """
     was_training = model.training
     _ = model.eval()
     try:
-        dev = model.token_emb.device
-        dtype = model.token_emb.dtype
-        dim = model.cfg.spatial_dim
-        ids_dev = sample_ids.to(dev)
-        base_logits = model.forward(ids_dev)
-        gen = torch.Generator(device="cpu").manual_seed(1234)
-        rot = random_orthogonal(dim, include_reflection=True, dtype=dtype, generator=gen).to(dev)
-        shift = torch.randn((1, 1, dim), dtype=dtype, generator=gen).to(dev) * 100.0
-
-        def _sim(points: Tensor) -> Tensor:
-            return (points * 50.0) @ rot.T + shift
-
-        out_emb = model.output_emb
-        trans_logits = model.forward(
-            ids_dev,
-            emb_override=_sim(model.token_emb),
-            output_emb_override=None if out_emb is None else _sim(out_emb),
-        )
-        return float((base_logits - trans_logits).abs().max().item())
+        dev = module_device(model)
+        already_lp = is_log_prob_model(model)
+        gen = torch.Generator().manual_seed(cfg.seed + 999)
+        total = 0.0
+        for _ in range(cfg.eval_batches):
+            xb, yb = sample_lm_batch(val_data, cfg.batch_size, cfg.seq_len, gen)
+            xb_dev = xb.to(dev)
+            yb_dev = yb.to(dev)
+            if isinstance(model, AROLanguageModel) and model.cfg.vocab_size > 4096:
+                total += float(model.forward_loss(xb_dev, yb_dev).item())
+                continue
+            logits = _forward_lm(model, xb_dev)
+            loss = compute_lm_loss(
+                logits.reshape(-1, logits.shape[-1]),
+                yb_dev.reshape(-1),
+                already_log_probs=already_lp,
+            )
+            total += float(loss.item())
+        return total / float(cfg.eval_batches)
     finally:
         _ = model.train(was_training)
+
+
+def measure_lm_sim_invariance(model: AROLanguageModel, sample_ids: Tensor) -> float:
+    """Return the worst probability-space Sim(N) error over rotation, reflection, shift and scale.
+
+    Scalar summary of `aro.qualify.measure_sim_invariance_breakdown`; leaves `model.training`
+    unchanged.
+    """
+    return measure_sim_invariance_breakdown(model, sample_ids).max_error
 
 
 @torch.no_grad()
@@ -580,36 +566,76 @@ def generate_samples(
     *,
     max_new_tokens: int = 32,
 ) -> dict[str, str]:
-    """Generate deterministic greedy completions for `prompts`."""
+    """Generate deterministic greedy completions for `prompts`, leaving `model.training` unchanged."""
+    was_training = model.training
     _ = model.eval()
-    dev = module_device(model)
-    out: dict[str, str] = {}
-    for prompt in prompts:
-        ids = tokenizer.encode(prompt).ids
-        inp = torch.tensor([ids], dtype=torch.long, device=dev)
-        gen_row = model.generate(inp, max_new_tokens=max_new_tokens, temperature=0.0)[0]
-        gen_ids = [int(tok.item()) for tok in gen_row]
-        out[prompt] = tokenizer.decode(gen_ids)
-    return out
+    try:
+        dev = module_device(model)
+        out: dict[str, str] = {}
+        for prompt in prompts:
+            ids = tokenizer.encode(prompt).ids
+            inp = torch.tensor([ids], dtype=torch.long, device=dev)
+            gen_row = model.generate(inp, max_new_tokens=max_new_tokens, temperature=0.0)[0]
+            gen_ids = [int(tok.item()) for tok in gen_row]
+            out[prompt] = tokenizer.decode(gen_ids)
+        return out
+    finally:
+        _ = model.train(was_training)
+
+
+def cpu_state_dict(model: AROLanguageModel | StandardGPTBaseline) -> dict[str, Tensor]:
+    """Return detached CPU copies of every `model.state_dict()` tensor."""
+    raw_state = cast("dict[str, Tensor]", model.state_dict())
+    return {k: v.detach().cpu() for k, v in raw_state.items()}
+
+
+def write_checkpoint(path: Path, payload: Mapping[str, object]) -> None:
+    """`torch.save` `payload` to `path` atomically, so a crash never leaves a torn checkpoint."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    try:
+        torch.save(dict(payload), tmp_path)
+        _ = tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def save_model_checkpoint(
+    path: Path,
+    model: AROLanguageModel | StandardGPTBaseline,
+    *,
+    model_kind: ModelKind,
+    **metadata: object,
+) -> None:
+    """Write the inference checkpoint read by `aro.models.checkpoint.load_checkpoint`.
+
+    The payload holds `model_kind`, `model_cfg`, a CPU `state_dict` and the `metadata` entries.
+    """
+    write_checkpoint(
+        path,
+        {
+            "model_kind": model_kind,
+            "model_cfg": asdict(model.cfg),
+            "state_dict": cpu_state_dict(model),
+            **metadata,
+        },
+    )
 
 
 def _save_checkpoint(
     model: AROLanguageModel | StandardGPTBaseline,
-    model_kind: Literal["aro", "gpt"],
+    model_kind: ModelKind,
     summary: LMTrainSummary,
     cfg: LMTrainConfig,
 ) -> None:
-    cfg.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_state = cast("dict[str, Tensor]", model.state_dict())
-    cpu_state = {k: v.detach().cpu() for k, v in raw_state.items()}
-    payload: dict[str, object] = {
-        "model_kind": model_kind,
-        "model_cfg": asdict(model.cfg),
-        "precision": cfg.precision,
-        "state_dict": cpu_state,
-        "summary": asdict(summary),
-    }
-    torch.save(payload, cfg.checkpoint_path)
+    save_model_checkpoint(
+        cfg.checkpoint_path,
+        model,
+        model_kind=model_kind,
+        precision=cfg.precision,
+        summary=asdict(summary),
+    )
     if cfg.history_path is not None:
         cfg.history_path.parent.mkdir(parents=True, exist_ok=True)
         _ = cfg.history_path.write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
@@ -811,7 +837,7 @@ class _FinalizeContext:
     """Internal bundle keeping `_finalize_summary` parameter count concise."""
 
     model: AROLanguageModel | StandardGPTBaseline
-    model_kind: Literal["aro", "gpt"]
+    model_kind: ModelKind
     val_data: Tensor
     cfg: LMTrainConfig
     history: list[LMTrainStepLog]
@@ -890,7 +916,7 @@ def _prepare_training_runner(
 
 def train_language_model(
     model: AROLanguageModel | StandardGPTBaseline,
-    model_kind: Literal["aro", "gpt"],
+    model_kind: ModelKind,
     cfg: LMTrainConfig,
     prompts: list[str] | None = None,
     *,
@@ -909,7 +935,7 @@ def train_language_model(
 
 def _train_language_model(
     model: AROLanguageModel | StandardGPTBaseline,
-    model_kind: Literal["aro", "gpt"],
+    model_kind: ModelKind,
     cfg: LMTrainConfig,
     prompts: list[str] | None,
     forward_fn: Callable[[Tensor], Tensor] | None,
@@ -963,34 +989,3 @@ def _train_language_model(
     )
     _save_checkpoint(model, model_kind, summary, cfg)
     return summary
-
-
-def build_matched_lm_pair(
-    vocab_size: int,
-    max_seq_len: int = 128,
-) -> tuple[AROLanguageModel, StandardGPTBaseline]:
-    """Create parameter-matched (~5.8M) `AROLanguageModel` and `StandardGPTBaseline`."""
-    aro_cfg = AROLMConfig(
-        vocab_size=vocab_size,
-        max_seq_len=max_seq_len,
-        num_channels=24,
-        spatial_dim=8,
-        n_layers=6,
-        n_heads=6,
-        scalar_dim=228,
-        scalar_mult=4,
-        dropout=0.05,
-        time_ruler_mode="log",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-    )
-    gpt_cfg = GPTConfig(
-        vocab_size=vocab_size,
-        max_seq_len=max_seq_len,
-        d_model=228,
-        n_layers=6,
-        n_heads=6,
-        ffn_mult=4,
-        dropout=0.05,
-    )
-    return AROLanguageModel(aro_cfg), StandardGPTBaseline(gpt_cfg)

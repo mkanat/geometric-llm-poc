@@ -1,14 +1,18 @@
-"""Fast Tier B / Tier C scaling evaluator, doc-aware long-context probe, and geometric observables.
+"""Fast Tier B / Tier C scaling evaluator, shared long-context scorer, and geometric observables.
 
 Designed for cheap local CPU evaluation (`<= 30 s` for Tier B at `ARO-C S`) with exact numerical
 agreement with `aro.train.eval_deep_reasoning`:
-  - Fast fixed-target LM panel (`8,192` targets, NLL, PPL, BPB, frequent vs. rare token buckets).
-  - Document-aware identical-target long-context extrapolation (`128..1024+`) separating length
-    tolerance, useful context extension (`G_context`), and causal distant-context use (`G_distant`).
+  - Fast fixed-target LM panel (`8,192` targets, NLL, PPL, BPB, frequent vs. rare token buckets),
+    shared with the heavy `modal_eval` dev panel.
+  - The one long-context scorer (`score_long_context`, `score_rolling_base`) used by this module,
+    `modal_eval`, and `public_eval`: identical final targets across context lengths, a genuine
+    rolling-`base_len` baseline, and oldest-half corruption from a distinct donor document,
+    separating length tolerance, useful context extension (`G_context`), and causal distant-context
+    use (`G_distant`).
   - Batched right-padded Deep Reasoning v1 evaluator reusing one flat backbone pass + single
     `sweep_depth_traces` pass across `(T, H, recursive_access)` conditions.
-  - All 13 scale-normalized geometric observables (including spatial effective dimension `d_eff`,
-    principal-vs-random subspace pruning, and exact `Sim(N)` invariance error).
+  - All 13 scale-normalized geometric observables (including spatial effective dimension `d_eff`
+    and exact `Sim(N)` invariance error).
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import argparse
 import json
 import time
 from dataclasses import asdict, dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -30,47 +35,51 @@ from aro.data.babi_eval import (
     sample_stratified_babi,
 )
 from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
-from aro.data.scaling_corpus import verify_corpus_manifest
-from aro.geometry import (
-    alg_positive,
-    random_orthogonal,
-    work_float_dtype,
+from aro.data.scaling_corpus import (
+    load_long_documents,
+    select_eval_split,
+    verify_corpus_manifest,
 )
+from aro.geometry import alg_positive, work_float_dtype
 from aro.inference import StaticInferenceSession
-from aro.models.aro_lm import AROLanguageModel, lm_log_probs, to_lm_log_probs
+from aro.models.aro_lm import AROLanguageModel, lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import module_device
 from aro.qualify import measure_sim_invariance_breakdown
-from aro.recursive_mediator import RecursiveRunOptions
-from aro.telemetry import (
-    build_bpb_accounting,
-    exact_target_utf8_bytes,
-    uncapped_ppl,
+from aro.telemetry import build_bpb_accounting, exact_target_utf8_bytes
+from aro.train.deep_reasoning_metrics import (
+    aggregate_suite_metrics,
+    score_rendered_example,
 )
-from aro.train.deep_reasoning_metrics import ExampleScore, aggregate_suite_metrics
 from aro.train.train_lm import load_token_tensor
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
+    from numpy.typing import NDArray
     from torch import Tensor
 
     from aro.data.babi_eval import BabiEvalReport
     from aro.data.deep_reasoning import DeepReasoningSuite
     from aro.data.deep_reasoning_oracle import RenderedExample
     from aro.data.deep_reasoning_templates import PoolSplit
-    from aro.data.scaling_corpus import PackedCorpusManifest
+    from aro.data.scaling_corpus import LongDocumentRecord, PackedCorpusManifest
     from aro.layers import AROLayer, AttentionDiagnostics
     from aro.models.baselines import StandardGPTBaseline
     from aro.recursive_mediator import RecursiveMediatorBranch
     from aro.telemetry import BpbAccountingKind
-    from aro.train.deep_reasoning_metrics import SuiteMetrics
+    from aro.train.deep_reasoning_metrics import ExampleScore, SuiteMetrics
 
-_DEFAULT_UNANSWERABLE_PROMPTS: tuple[str, ...] = (
-    "The quiet river flowed past the stone bridge. Who owned the silver crown? The answer is",
-    "Anna carried a wooden box across the field. What color was the missing key? It was",
-    "The lantern shone above the harbor gate. Where did the sailor hide the map? Near the",
-    "Ben painted a fence behind the barn. Which bird sang on the distant hill? The",
+# Facts are present but the question asks about an entity they never mention.
+UNANSWERABLE_PROMPTS: tuple[str, ...] = (
+    "The coat was red. The ring was blue. What color was the lamp? It was",
+    "Lily carried the stone. Tom carried the shell. What did Ben carry? The",
+    "The shoe was in the jar. The spoon was in the pan. Where was the clock? In the",
+    "Anna was in the park. Max was in the garden. Where was Sam? In the",
+    "The dog chased the cat. The bear helped the fox. The wolf saw who? The",
+    "The plate was green. The bell was yellow. What color was the sock? It was",
+    "Lucy carried the dress. Jack carried the shirt. Who carried the flower?",
+    "The leaf was in the barn. The stick was in the tent. Where was the star? In the",
 )
 
 
@@ -109,6 +118,18 @@ class LongContextConfig:
     max_docs: int = 4
     token_byte_lengths: tuple[int, ...] | None = None
 
+    def __post_init__(self) -> None:
+        """Reject windows whose targets or rolling baseline would not fit inside the documents."""
+        lens = self.lengths
+        if not lens or lens[0] <= 0 or any(b <= a for a, b in pairwise(lens)):
+            raise ValueError(f"lengths must be positive and strictly increasing, got {lens}")
+        # The first length is the rolling baseline; every target needs that much context in the doc.
+        max_window = min(lens[0], lens[-1] + 1 - lens[0])
+        if not 1 <= self.target_window <= max_window:
+            raise ValueError(f"target_window must be in 1..{max_window} for lengths {lens}, got {self.target_window}")
+        if self.max_docs <= 0:
+            raise ValueError(f"max_docs must be positive, got {self.max_docs}")
+
 
 @dataclass(frozen=True, slots=True)
 class LongContextLengthResult:
@@ -133,17 +154,6 @@ class LongContextReport:
     base_len: int
     base_nll: float
     results: tuple[LongContextLengthResult, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class SubspacePruneResult:
-    """Dev LM NLL after projecting vocabulary embeddings onto a `k`-dim spatial subspace."""
-
-    keep_dim: int
-    principal_nll: float
-    random_nll: float
-    principal_delta: float
-    random_delta: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,277 +239,341 @@ def _compute_freq_masks(
     return freq_mask, rare_mask, "dynamic_top10_bot50"
 
 
-@dataclass(slots=True)
-class _LMPanelAccum:
-    total_nll: float = 0.0
-    total_ok: int = 0
-    total_toks: int = 0
-    total_bytes: int = 0
-    freq_nll: float = 0.0
-    freq_cnt: int = 0
-    rare_nll: float = 0.0
-    rare_cnt: int = 0
-
-
-def _select_valid_target_indices(
-    yb_flat: Tensor,
-    max_remaining: int,
-    token_byte_lengths: tuple[int, ...] | None,
-) -> Tensor:
-    keep = torch.ones_like(yb_flat, dtype=torch.bool)
-    if token_byte_lengths is not None:
-        bl_t = torch.tensor(token_byte_lengths, dtype=torch.long)
-        keep &= bl_t[yb_flat] > 0
-    return torch.nonzero(keep, as_tuple=False).squeeze(-1)[:max_remaining]
-
-
-def _accum_freq_rare_nll(
-    sel_nll: Tensor,
-    sel_y: Tensor,
-    freq_mask: Tensor,
-    rare_mask: Tensor,
-    acc: _LMPanelAccum,
-) -> None:
-    is_freq, is_rare = freq_mask[sel_y], rare_mask[sel_y]
-    if bool(is_freq.any().item()):
-        acc.freq_nll += float(sel_nll[is_freq].sum().item())
-        acc.freq_cnt += int(is_freq.sum().item())
-    if bool(is_rare.any().item()):
-        acc.rare_nll += float(sel_nll[is_rare].sum().item())
-        acc.rare_cnt += int(is_rare.sum().item())
-
-
-def _score_lm_batch_tensors(
-    model: AROLanguageModel | StandardGPTBaseline,
-    batch_xy: tuple[Tensor, Tensor],
-    max_targets: int,
-    masks_and_bytes: tuple[Tensor, Tensor, tuple[int, ...] | None],
-    acc: _LMPanelAccum,
-) -> None:
-    xb, yb = batch_xy
-    freq_mask, rare_mask, token_byte_lengths = masks_and_bytes
-    dev = module_device(model)
-    xb_d = xb.to(device=dev, dtype=torch.long)
-    yb_d = yb.to(device=dev, dtype=torch.long)
-    lps = lm_log_probs(model, xb_d)
-    yb_flat = yb_d.cpu().reshape(-1)
-    valid_idx = _select_valid_target_indices(yb_flat, max_targets - acc.total_toks, token_byte_lengths)
-    if valid_idx.numel() == 0:
-        return
-    sel_nll = (-lps.gather(dim=-1, index=yb_d.unsqueeze(-1)).squeeze(-1).cpu().reshape(-1))[valid_idx]
-    sel_y = yb_flat[valid_idx]
-    acc.total_nll += float(sel_nll.sum().item())
-    acc.total_ok += int((lps.argmax(dim=-1).cpu().reshape(-1)[valid_idx] == sel_y).sum().item())
-    acc.total_toks += int(sel_y.numel())
-    if token_byte_lengths is not None:
-        acc.total_bytes += exact_target_utf8_bytes(sel_y, token_byte_lengths)
-    _accum_freq_rare_nll(sel_nll, sel_y, freq_mask, rare_mask, acc)
-
-
-def _score_lm_window_chunk(
-    model: AROLanguageModel | StandardGPTBaseline,
+def dev_window_batch(
     dev_data: Tensor,
-    window_range: tuple[int, int, int, int],
-    masks_and_bytes: tuple[Tensor, Tensor, tuple[int, ...] | None],
-    acc: _LMPanelAccum,
-) -> None:
-    w0, w1, seq_len, max_targets = window_range
-    xb = torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(w0, w1)], dim=0)
-    yb = torch.stack([dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(w0, w1)], dim=0)
-    _score_lm_batch_tensors(model, (xb, yb), max_targets, masks_and_bytes, acc)
+    start: int,
+    stop: int,
+    seq_len: int,
+    device: torch.device | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Stack contiguous next-token windows `start..stop-1` of `dev_data` into `(xb, yb)` long tensors."""
+    xb = torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(start, stop)], dim=0)
+    yb = torch.stack([dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(start, stop)], dim=0)
+    return xb.to(device=device, dtype=torch.long), yb.to(device=device, dtype=torch.long)
+
+
+def _iter_dev_batches(dev_data: Tensor, seq_len: int, batch_size: int) -> Iterator[tuple[Tensor, Tensor]]:
+    """Yield full windows in batches of `batch_size`, then one row holding the remaining target pairs."""
+    n_pairs = max(0, int(dev_data.numel()) - 1)
+    n_win = n_pairs // seq_len
+    for w0 in range(0, n_win, batch_size):
+        yield dev_window_batch(dev_data, w0, min(n_win, w0 + batch_size), seq_len)
+    tail = n_win * seq_len
+    if tail < n_pairs:
+        yield dev_data[tail:n_pairs].unsqueeze(0), dev_data[tail + 1 : n_pairs + 1].unsqueeze(0)
+
+
+@dataclass(frozen=True, slots=True)
+class DevPanelTargets:
+    """Per-target scores of the first scored dev targets, in corpus order (CPU tensors)."""
+
+    targets: Tensor
+    nll: Tensor
+    correct: Tensor
 
 
 @torch.no_grad()
-def evaluate_fast_lm_panel(
+def score_dev_panel_targets(
     model: AROLanguageModel | StandardGPTBaseline,
     dev_data: Tensor,
-    manifest: PackedCorpusManifest,
-    cfg: FastLMPanelConfig | None = None,
-) -> FastLMPanelReport:
-    """Score exact fixed `num_targets` dev tokens with frequent- vs. rare-token NLL breakdown."""
-    pcfg = FastLMPanelConfig() if cfg is None else cfg
-    _ = model.eval()
-    n_pairs = max(0, int(dev_data.numel()) - 1)
-    max_windows = n_pairs // pcfg.seq_len
-    freq_mask, rare_mask, bucket_def = _compute_freq_masks(
-        dev_data, model.cfg.vocab_size, pcfg.freq_token_ids
+    cfg: FastLMPanelConfig,
+) -> DevPanelTargets:
+    """Score the first `cfg.num_targets` dev targets (only nonzero-byte ones when byte lengths are set)."""
+    dev = module_device(model)
+    text_mask = (
+        None if cfg.token_byte_lengths is None else torch.tensor(cfg.token_byte_lengths, dtype=torch.long) > 0
     )
-    acc = _LMPanelAccum()
-    masks_bytes = (freq_mask, rare_mask, pcfg.token_byte_lengths)
-    for w0 in range(0, max_windows, pcfg.batch_size):
-        _score_lm_window_chunk(
-            model,
-            dev_data,
-            (w0, min(max_windows, w0 + pcfg.batch_size), pcfg.seq_len, pcfg.num_targets),
-            masks_bytes,
-            acc,
-        )
-        if acc.total_toks >= pcfg.num_targets:
+    parts: list[tuple[Tensor, Tensor, Tensor]] = []
+    n_scored = 0
+    for xb, yb in _iter_dev_batches(dev_data, cfg.seq_len, cfg.batch_size):
+        if n_scored >= cfg.num_targets:
             break
-    tail_start = max_windows * pcfg.seq_len
-    if acc.total_toks < pcfg.num_targets and tail_start < n_pairs:
-        _score_lm_batch_tensors(
-            model,
-            (dev_data[tail_start:n_pairs].unsqueeze(0), dev_data[tail_start + 1 : n_pairs + 1].unsqueeze(0)),
-            pcfg.num_targets,
-            masks_bytes,
-            acc,
-        )
-    if pcfg.token_byte_lengths is not None and acc.total_toks < pcfg.num_targets:
-        raise ValueError(
-            f"Exhausted dev_data after {acc.total_toks} valid text targets; requested {pcfg.num_targets}"
-        )
+        y_dev = yb.to(device=dev, dtype=torch.long)
+        lps = lm_log_probs(model, xb.to(device=dev, dtype=torch.long))
+        nll = (-lps.gather(dim=-1, index=y_dev.unsqueeze(-1)).squeeze(-1)).reshape(-1).to(torch.float64).cpu()
+        correct = (lps.argmax(dim=-1) == y_dev).reshape(-1).cpu()
+        y_flat = y_dev.reshape(-1).cpu()
+        keep = torch.ones_like(y_flat, dtype=torch.bool) if text_mask is None else text_mask[y_flat]
+        idx = torch.nonzero(keep, as_tuple=False).squeeze(-1)[: cfg.num_targets - n_scored]
+        parts.append((y_flat[idx], nll[idx], correct[idx]))
+        n_scored += int(idx.numel())
+    if cfg.token_byte_lengths is not None and n_scored < cfg.num_targets:
+        raise ValueError(f"Exhausted dev_data after {n_scored} valid text targets; requested {cfg.num_targets}")
+    if not parts:
+        empty = torch.zeros(0, dtype=torch.long)
+        return DevPanelTargets(empty, empty.to(torch.float64), empty.to(torch.bool))
+    return DevPanelTargets(
+        torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts]), torch.cat([p[2] for p in parts])
+    )
+
+
+def summarize_dev_panel(
+    scored: DevPanelTargets,
+    dev_data: Tensor,
+    vocab_size: int,
+    split_ratio: tuple[int, int],
+    cfg: FastLMPanelConfig,
+) -> FastLMPanelReport:
+    """Aggregate per-target dev scores into NLL, PPL, BPB, accuracy, and frequent/rare-token NLL."""
+    freq_mask, rare_mask, bucket_def = _compute_freq_masks(dev_data, vocab_size, cfg.freq_token_ids)
+    n_tok = int(scored.targets.numel())
+    is_freq, is_rare = freq_mask[scored.targets], rare_mask[scored.targets]
     acct = build_bpb_accounting(
-        acc.total_nll,
-        max(1, acc.total_toks),
-        scored_utf8_bytes=acc.total_bytes if pcfg.token_byte_lengths is not None else None,
-        split_ratio=(manifest.dev.num_tokens, manifest.dev.num_utf8_bytes),
+        float(scored.nll.sum().item()),
+        max(1, n_tok),
+        scored_utf8_bytes=(
+            None
+            if cfg.token_byte_lengths is None
+            else exact_target_utf8_bytes(scored.targets, cfg.token_byte_lengths)
+        ),
+        split_ratio=split_ratio,
     )
     return FastLMPanelReport(
-        num_targets=acc.total_toks,
+        num_targets=n_tok,
         mean_nll=acct.mean_nll,
         ppl=acct.ppl,
         bpb=0.0 if acct.bpb is None else acct.bpb,
-        next_token_acc=float(acc.total_ok) / float(max(1, acc.total_toks)),
-        freq_token_nll=acc.freq_nll / float(max(1, acc.freq_cnt)),
-        rare_token_nll=acc.rare_nll / float(max(1, acc.rare_cnt)),
+        next_token_acc=float(scored.correct.sum().item()) / float(max(1, n_tok)),
+        freq_token_nll=float(scored.nll[is_freq].sum().item()) / float(max(1, int(is_freq.sum().item()))),
+        rare_token_nll=float(scored.nll[is_rare].sum().item()) / float(max(1, int(is_rare.sum().item()))),
         bpb_kind=acct.bpb_kind,
         frequency_bucket_def=bucket_def,
     )
 
 
-def _score_window_tail_nll(
+def evaluate_fast_lm_panel(
     model: AROLanguageModel | StandardGPTBaseline,
-    seq: Sequence[int],
-    target_window: int,
-    dev: torch.device,
-    session: StaticInferenceSession | None = None,
-) -> float:
-    full = torch.tensor([seq], dtype=torch.long, device=dev)
-    lps = (
-        session.forward_tail_log_probs(full[:, :-1], n_tail=target_window)[0]
-        if session is not None
-        else lm_log_probs(model, full[:, :-1])[0, -target_window:, :]
-    )
-    tgt = full[0, -target_window:]
-    return float(-lps.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).mean().item())
+    dev_data: Tensor,
+    split_ratio: tuple[int, int],
+    cfg: FastLMPanelConfig | None = None,
+) -> FastLMPanelReport:
+    """Score exact fixed `num_targets` dev tokens with frequent- vs. rare-token NLL breakdown.
+
+    `split_ratio` is the split's `(num_tokens, num_utf8_bytes)`, used for the BPB estimate when no
+    per-token byte lengths are given.
+    """
+    pcfg = FastLMPanelConfig() if cfg is None else cfg
+    was_training = model.training
+    _ = model.eval()
+    try:
+        scored = score_dev_panel_targets(model, dev_data, pcfg)
+    finally:
+        _ = model.train(was_training)
+    return summarize_dev_panel(scored, dev_data, model.cfg.vocab_size, split_ratio, pcfg)
 
 
-def _load_eligible_long_docs(long_docs_path: Path, max_len: int, max_docs: int) -> list[list[int]]:
-    raw_docs = cast(
-        "list[dict[str, object]]", json.loads(long_docs_path.read_text(encoding="utf-8"))
-    )
-    docs: list[list[int]] = []
-    for entry in raw_docs:
-        toks = [int(t) for t in cast("list[int]", entry["token_ids"])]
-        if len(toks) >= max_len + 1:
-            docs.append(toks[: max_len + 1])
-            if len(docs) >= max_docs:
+def build_eval_session(
+    model: AROLanguageModel | StandardGPTBaseline,
+    *,
+    compile_backbone: bool,
+    disable_witness: bool = False,
+) -> StaticInferenceSession | None:
+    """Create a `StaticInferenceSession` for flat `AROLanguageModel`, optionally compiled."""
+    if not isinstance(model, AROLanguageModel) or not model.supports_static_session:
+        return None
+    session = StaticInferenceSession(model, disable_witness=disable_witness)
+    if compile_backbone:
+        session.compile_backbone_for_eval()
+    return session
+
+
+def select_long_docs(docs: Sequence[Sequence[int]], num_tokens: int, max_docs: int = 0) -> list[list[int]]:
+    """Return the first `max_docs` (all when `<= 0`) docs with `>= num_tokens` tokens, cut to that length."""
+    out: list[list[int]] = []
+    for doc in docs:
+        if len(doc) >= num_tokens:
+            out.append(list(doc[:num_tokens]))
+            if 0 < max_docs <= len(out):
                 break
-    if not docs:
-        raise ValueError(f"No documents in {long_docs_path} have >= {max_len + 1} tokens")
-    return docs
+    return out
 
 
-def _score_long_context_len(
-    model: AROLanguageModel | StandardGPTBaseline,
-    docs: list[list[int]],
-    ctx_len: int,
-    base_and_win: tuple[int, int],
-    session: StaticInferenceSession | None = None,
-) -> tuple[float, float]:
-    base_len, target_window = base_and_win
-    dev = module_device(model)
-    end = len(docs[0])
-    half = ctx_len // 2
-    intact_sum = 0.0
-    corrupt_sum = 0.0
-    for d_idx, doc in enumerate(docs):
-        window = doc[end - (ctx_len + 1) : end]
-        intact_sum += _score_window_tail_nll(model, window, target_window, dev, session)
-        if ctx_len > base_len:
-            donor = docs[(d_idx + 1) % len(docs)]
-            donor_prefix = (
-                donor[end - (ctx_len + 1) : end - (ctx_len + 1) + half]
-                if len(docs) > 1
-                else list(reversed(window[:half]))
-            )
-            corrupt_sum += _score_window_tail_nll(
-                model, donor_prefix + window[half:], target_window, dev, session
-            )
-    n_d = float(len(docs))
-    inll = intact_sum / n_d
-    return inll, (corrupt_sum / n_d) if ctx_len > base_len else inll
+@dataclass(frozen=True, slots=True)
+class LongContextScores:
+    """Per-document sums of the final-window target NLL at one context length (float64 arrays)."""
+
+    context_len: int
+    intact: NDArray[np.float64]
+    witness_off: NDArray[np.float64] | None
+    corrupted: NDArray[np.float64] | None
 
 
-def _score_rolling_base_nll(
-    model: AROLanguageModel | StandardGPTBaseline,
-    doc: Sequence[int],
-    base_and_win: tuple[int, int],
-    dev: torch.device,
-    session: StaticInferenceSession | None = None,
-) -> float:
-    base_len, target_window = base_and_win
-    end = len(doc)
-    start_t = end - target_window
-    xb = torch.tensor(
-        [doc[t - base_len : t] for t in range(start_t, end)], dtype=torch.long, device=dev
-    )
-    yb = torch.tensor([doc[t] for t in range(start_t, end)], dtype=torch.long, device=dev)
-    lps = (
-        session.forward_tail_log_probs(xb, n_tail=1)[:, 0, :]
-        if session is not None
-        else lm_log_probs(model, xb)[:, -1, :]
-    )
-    return float(-lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).mean().item())
+def corrupt_oldest_half(docs: Sequence[Sequence[int]], context_len: int) -> list[list[int]]:
+    """Replace the oldest `context_len // 2` tokens of each doc's final window with the next doc's.
+
+    The donor tokens come from the same window positions of a different document, so the corrupted
+    window keeps its length and its final targets. A document is never its own donor.
+    """
+    if len(docs) < 2:
+        raise ValueError(f"Oldest-half corruption needs >= 2 documents (a distinct donor), got {len(docs)}")
+    half = context_len // 2
+    out: list[list[int]] = []
+    for idx, doc in enumerate(docs):
+        donor = docs[(idx + 1) % len(docs)][-(context_len + 1) :]
+        out.append([*donor[:half], *doc[-(context_len + 1) :][half:]])
+    return out
+
+
+def _target_nll_sums(lp: Tensor, targets: Tensor, *, require_fp32: bool) -> NDArray[np.float64]:
+    if require_fp32 and lp.dtype != torch.float32:
+        raise ValueError(f"expected FP32 log-probs, got {lp.dtype}")
+    nll = -lp.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1).to(torch.float64)
+    return nll.sum(dim=-1).cpu().numpy()
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowScorer:
+    model: AROLanguageModel | StandardGPTBaseline
+    session: StaticInferenceSession | None
+    target_window: int
+    require_fp32: bool
+    batch_size: int
+
+    def score(self, windows: Sequence[Sequence[int]], *, paired: bool) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+        """Sum the NLL of each window's last `target_window` tokens given everything before them."""
+        dev = module_device(self.model)
+        on: list[NDArray[np.float64]] = []
+        off: list[NDArray[np.float64]] = []
+        for b0 in range(0, len(windows), self.batch_size):
+            seqs = torch.tensor(windows[b0 : b0 + self.batch_size], dtype=torch.long, device=dev)
+            inputs, targets = seqs[:, :-1], seqs[:, -self.target_window :]
+            if paired and self.session is not None:
+                lp_on, lp_off = self.session.forward_tail_log_probs_paired(inputs, n_tail=self.target_window)
+                off.append(_target_nll_sums(lp_off, targets, require_fp32=self.require_fp32))
+            elif self.session is not None:
+                lp_on = self.session.forward_tail_log_probs(inputs, n_tail=self.target_window)
+            else:
+                lp_on = lm_log_probs(self.model, inputs)[:, -self.target_window :, :]
+            on.append(_target_nll_sums(lp_on, targets, require_fp32=self.require_fp32))
+        return np.concatenate(on), (np.concatenate(off) if off else None)
 
 
 @torch.no_grad()
+def score_long_context(  # noqa: PLR0913
+    model: AROLanguageModel | StandardGPTBaseline,
+    docs: Sequence[Sequence[int]],
+    context_lens: Sequence[int],
+    target_window: int,
+    *,
+    session: StaticInferenceSession | None = None,
+    corrupt: bool = False,
+    witness_off: bool = False,
+    require_fp32: bool = False,
+    batch_size: int = 8,
+) -> tuple[LongContextScores, ...]:
+    """Score every doc's identical final `target_window` targets at each input length in `context_lens`.
+
+    At input length `L` the window is the doc's last `L + 1` tokens: `L` inputs whose last
+    `target_window` predictions are scored. `corrupt` also scores the window with its oldest half
+    taken from a distinct donor document (`corrupt_oldest_half`). `witness_off` also scores witness
+    OFF when `session` has a static witness; otherwise `witness_off` scores are None.
+    """
+    if not docs:
+        raise ValueError("docs must be non-empty")
+    if corrupt and len(docs) < 2:
+        raise ValueError(f"Oldest-half corruption needs >= 2 documents (a distinct donor), got {len(docs)}")
+    max_len = max(context_lens)
+    if not 1 <= target_window <= min(context_lens):
+        raise ValueError(f"target_window must be in 1..{min(context_lens)}, got {target_window}")
+    if any(len(d) < max_len + 1 for d in docs):
+        raise ValueError(f"Every document needs >= {max_len + 1} tokens for context length {max_len}")
+    scorer = _WindowScorer(model, session, target_window, require_fp32, batch_size)
+    paired = witness_off and session is not None and session.witness_static is not None
+    out: list[LongContextScores] = []
+    for ctx_len in context_lens:
+        intact, off = scorer.score([d[-(ctx_len + 1) :] for d in docs], paired=paired)
+        corrupted = scorer.score(corrupt_oldest_half(docs, ctx_len), paired=False)[0] if corrupt else None
+        out.append(LongContextScores(ctx_len, intact, off, corrupted))
+    return tuple(out)
+
+
+@torch.no_grad()
+def score_rolling_base(
+    model: AROLanguageModel | StandardGPTBaseline,
+    docs: Sequence[Sequence[int]],
+    base_len: int,
+    target_window: int,
+    *,
+    session: StaticInferenceSession | None = None,
+) -> NDArray[np.float64]:
+    """Sum each doc's final `target_window` target NLL, each predicted from only its `base_len` predecessors."""
+    if any(len(d) - target_window < base_len for d in docs):
+        raise ValueError(f"Every document needs >= {base_len + target_window} tokens for the rolling baseline")
+    dev = module_device(model)
+    sums: list[float] = []
+    for doc in docs:
+        end = len(doc)
+        xb = torch.tensor([doc[t - base_len : t] for t in range(end - target_window, end)], dtype=torch.long, device=dev)
+        yb = torch.tensor(doc[end - target_window :], dtype=torch.long, device=dev)
+        lps = (
+            session.forward_tail_log_probs(xb, n_tail=1)[:, 0, :]
+            if session is not None
+            else lm_log_probs(model, xb)[:, -1, :]
+        )
+        sums.append(float(-lps.gather(dim=-1, index=yb.unsqueeze(-1)).to(torch.float64).sum().item()))
+    return np.asarray(sums, dtype=np.float64)
+
+
 def evaluate_doc_long_context(
     model: AROLanguageModel | StandardGPTBaseline,
-    long_docs_path: Path,
-    manifest: PackedCorpusManifest,
+    docs: Sequence[Sequence[int]],
+    split_ratio: tuple[int, int],
     cfg: LongContextConfig | None = None,
 ) -> LongContextReport:
-    """Evaluate identical final `target_window` targets against a genuine rolling-base_len baseline."""
+    """Evaluate identical final `target_window` targets against a genuine rolling-base_len baseline.
+
+    Uses the first `cfg.max_docs` docs long enough for the largest length. Corrupted-context scores at
+    lengths above the baseline need a distinct donor, so those configurations require `>= 2` docs.
+    """
     lcfg = LongContextConfig() if cfg is None else cfg
-    docs = _load_eligible_long_docs(long_docs_path, max(lcfg.lengths), lcfg.max_docs)
+    base_len, window = lcfg.lengths[0], lcfg.target_window
+    eligible = select_long_docs(docs, lcfg.lengths[-1] + 1, lcfg.max_docs)
+    if not eligible:
+        raise ValueError(f"No documents have >= {lcfg.lengths[-1] + 1} tokens")
+    was_training = model.training
     _ = model.eval()
-    dev = module_device(model)
-    session = (
-        StaticInferenceSession(model)
-        if isinstance(model, AROLanguageModel) and model.supports_static_session
-        else None
+    try:
+        session = build_eval_session(model, compile_backbone=False)
+        base_sum = score_rolling_base(model, eligible, base_len, window, session=session)
+        scored = score_long_context(model, eligible, lcfg.lengths[:1], window, session=session)
+        if len(lcfg.lengths) > 1:
+            scored += score_long_context(model, eligible, lcfg.lengths[1:], window, session=session, corrupt=True)
+    finally:
+        _ = model.train(was_training)
+    total_targets = len(eligible) * window
+    scored_bytes = (
+        None
+        if lcfg.token_byte_lengths is None
+        else sum(exact_target_utf8_bytes(d[-window:], lcfg.token_byte_lengths) for d in eligible)
     )
-    base_len = lcfg.lengths[0]
-    base_and_win = (base_len, lcfg.target_window)
-    base_nll = sum(
-        _score_rolling_base_nll(model, d, base_and_win, dev, session) for d in docs
-    ) / float(len(docs))
-    scored = [
-        (
-            ctx_len,
-            *_score_long_context_len(model, docs, ctx_len, base_and_win, session),
-        )
-        for ctx_len in lcfg.lengths
-    ]
-    total_targets = len(docs) * lcfg.target_window
-    scored_bytes: int | None = None
-    if lcfg.token_byte_lengths is not None:
-        scored_bytes = sum(
-            exact_target_utf8_bytes(d[-lcfg.target_window :], lcfg.token_byte_lengths) for d in docs
-        )
-    rows_list: list[LongContextLengthResult] = []
-    for ctx_len, inll, cnll in scored:
+    base_nll = float(base_sum.sum()) / float(total_targets)
+    return LongContextReport(
+        num_docs=len(eligible),
+        target_window=window,
+        total_targets=total_targets,
+        base_len=base_len,
+        base_nll=base_nll,
+        results=_long_context_rows(scored, base_nll, (total_targets, scored_bytes), split_ratio),
+    )
+
+
+def _long_context_rows(
+    scored: Sequence[LongContextScores],
+    base_nll: float,
+    targets_and_bytes: tuple[int, int | None],
+    split_ratio: tuple[int, int],
+) -> tuple[LongContextLengthResult, ...]:
+    total_targets, scored_bytes = targets_and_bytes
+    rows: list[LongContextLengthResult] = []
+    for sc in scored:
+        inll = float(sc.intact.sum()) / float(total_targets)
+        cnll = inll if sc.corrupted is None else float(sc.corrupted.sum()) / float(total_targets)
         acct = build_bpb_accounting(
-            inll * float(total_targets),
-            total_targets,
-            scored_utf8_bytes=scored_bytes,
-            split_ratio=(manifest.dev.num_tokens, manifest.dev.num_utf8_bytes),
+            inll * float(total_targets), total_targets, scored_utf8_bytes=scored_bytes, split_ratio=split_ratio
         )
-        rows_list.append(
+        rows.append(
             LongContextLengthResult(
-                context_len=ctx_len,
+                context_len=sc.context_len,
                 intact_nll=inll,
                 intact_bpb=0.0 if acct.bpb is None else acct.bpb,
                 corrupted_nll=cnll,
@@ -508,14 +582,7 @@ def evaluate_doc_long_context(
                 bpb_kind=acct.bpb_kind,
             )
         )
-    return LongContextReport(
-        num_docs=len(docs),
-        target_window=lcfg.target_window,
-        total_targets=total_targets,
-        base_len=base_len,
-        base_nll=base_nll,
-        results=tuple(rows_list),
-    )
+    return tuple(rows)
 
 
 def build_tier_b_reasoning_suites(
@@ -592,7 +659,7 @@ def build_tier_b_reasoning_suites(
             split="template_transfer",
             pool_split=pool_split,
             num_groups=num_groups,
-            difficulty=2,
+            difficulty=1,
             target_length=256,
             seed=seed,
         ),
@@ -606,37 +673,6 @@ class _EncodedItem:
     group_id: str
     is_constituent: bool
     ids: tuple[int, ...]
-
-
-def _score_from_log_probs(
-    lp_row: Tensor,
-    ex: RenderedExample,
-    group_id: str,
-    ep_d2_row: Tensor | None,
-) -> ExampleScore:
-    lp_ok = float(lp_row[ex.correct_token_id].item())
-    lp_bad = float(lp_row[ex.foil_token_id].item())
-    margin = lp_ok - lp_bad
-    cand_lps = [float(lp_row[cid].item()) for cid in ex.candidate_token_ids]
-    best_cand = ex.candidate_token_ids[cand_lps.index(max(cand_lps))]
-    rank = int((lp_row > lp_ok).sum().item()) + 1
-    ep_ok: bool | None = None
-    ep_margin: float | None = None
-    if ep_d2_row is not None:
-        d_ok = float(ep_d2_row[ex.correct_token_id].item())
-        d_bad = float(ep_d2_row[ex.foil_token_id].item())
-        ep_ok = d_ok < d_bad
-        ep_margin = d_bad - d_ok
-    return ExampleScore(
-        example_id=ex.example_id,
-        group_id=group_id,
-        binary_correct=margin > 0.0,
-        candidate_correct=best_cand == ex.correct_token_id,
-        margin=margin,
-        vocab_rank=rank,
-        endpoint_binary_correct=ep_ok,
-        endpoint_margin=ep_margin,
-    )
 
 
 def _pad_batch_ids(items: Sequence[_EncodedItem], dev: torch.device) -> tuple[Tensor, Tensor]:
@@ -664,10 +700,10 @@ def _append_condition_scores(
 ) -> None:
     prim_list, const_list = acc.setdefault(cname, ([], []))
     for row_idx, item in enumerate(items):
-        sc = _score_from_log_probs(
-            lp_mat[row_idx],
+        sc = score_rendered_example(
             item.ex,
             item.group_id,
+            lp_mat[row_idx],
             None if ep_mat is None else ep_mat[row_idx],
         )
         (const_list if item.is_constituent else prim_list).append(sc)
@@ -704,6 +740,17 @@ def _score_recursive_batch(
         _append_condition_scores(items, cname, lp_mat, ep_mat, acc)
 
 
+def _encode_suite_items(tokenizer: Tokenizer, suite: DeepReasoningSuite) -> list[_EncodedItem]:
+    items = [
+        _EncodedItem(ex, grp.group_id, is_const, tuple(int(i) for i in tokenizer.encode(ex.prompt).ids))
+        for grp in suite.groups
+        for is_const, examples in ((False, grp.examples), (True, grp.constituent_examples))
+        for ex in examples
+    ]
+    items.sort(key=lambda it: len(it.ids))
+    return items
+
+
 @torch.no_grad()
 def evaluate_suite_batched_fast(
     model: AROLanguageModel | StandardGPTBaseline,
@@ -714,44 +761,27 @@ def evaluate_suite_batched_fast(
     sweep_recursive: bool = True,
 ) -> dict[str, SuiteMetrics]:
     """Evaluate `suite` using exact causal right-padded batching + single-backbone recursive reuse."""
-    _ = model.eval()
     dev = module_device(model)
-    items: list[_EncodedItem] = []
-    for grp in suite.groups:
-        for ex in grp.examples:
-            items.append(
-                _EncodedItem(
-                    ex=ex,
-                    group_id=grp.group_id,
-                    is_constituent=False,
-                    ids=tuple(int(i) for i in tokenizer.encode(ex.prompt).ids),
-                )
-            )
-        for cex in grp.constituent_examples:
-            items.append(
-                _EncodedItem(
-                    ex=cex,
-                    group_id=grp.group_id,
-                    is_constituent=True,
-                    ids=tuple(int(i) for i in tokenizer.encode(cex.prompt).ids),
-                )
-            )
-    items.sort(key=lambda it: len(it.ids))
-
+    items = _encode_suite_items(tokenizer, suite)
     acc: dict[str, tuple[list[ExampleScore], list[ExampleScore]]] = {}
     rec_branch = (
         model.recursive_branch
         if isinstance(model, AROLanguageModel) and sweep_recursive
         else None
     )
-    for start in range(0, len(items), batch_size):
-        chunk = items[start : start + batch_size]
-        padded, last_pos = _pad_batch_ids(chunk, dev)
-        if rec_branch is not None and isinstance(model, AROLanguageModel):
-            _score_recursive_batch(model, rec_branch, chunk, (padded, last_pos), acc)
-        else:
-            lp_last = _gather_last_positions(lm_log_probs(model, padded), last_pos)
-            _append_condition_scores(chunk, "default", lp_last, None, acc)
+    was_training = model.training
+    _ = model.eval()
+    try:
+        for start in range(0, len(items), batch_size):
+            chunk = items[start : start + batch_size]
+            padded, last_pos = _pad_batch_ids(chunk, dev)
+            if rec_branch is not None and isinstance(model, AROLanguageModel):
+                _score_recursive_batch(model, rec_branch, chunk, (padded, last_pos), acc)
+            else:
+                lp_last = _gather_last_positions(lm_log_probs(model, padded), last_pos)
+                _append_condition_scores(chunk, "default", lp_last, None, acc)
+    finally:
+        _ = model.train(was_training)
 
     return {
         cname: aggregate_suite_metrics(tuple(prim), tuple(const))
@@ -806,11 +836,12 @@ def _extract_time_ruler_coeffs(model: AROLanguageModel) -> tuple[float, ...]:
     return tuple(coeffs)
 
 
-def _mean_prompt_write_gate(
+def mean_prompt_write_gate(
     model: AROLanguageModel,
     tokenizer: Tokenizer,
     prompts: Sequence[str],
 ) -> float:
+    """Mean effective recursive write gate at the last position of each prompt."""
     dev = model.token_emb.device
     gates: list[float] = []
     for text in prompts:
@@ -872,8 +903,8 @@ def _collect_recursive_observables(
     unans_gate = 0.0
     if tokenizer is not None:
         if answerable_prompts:
-            ans_gate = _mean_prompt_write_gate(model, tokenizer, answerable_prompts)
-        unans_gate = _mean_prompt_write_gate(model, tokenizer, _DEFAULT_UNANSWERABLE_PROMPTS)
+            ans_gate = mean_prompt_write_gate(model, tokenizer, answerable_prompts)
+        unans_gate = mean_prompt_write_gate(model, tokenizer, UNANSWERABLE_PROMPTS)
     return rec_disp, rec_fwd, rec_inv, prose_gate, ans_gate, unans_gate
 
 
@@ -889,12 +920,17 @@ def measure_geometric_observables(
     """Measure all 13 scale-normalized geometric observables for an `AROLanguageModel`."""
     if not isinstance(model, AROLanguageModel):
         return None
+    was_training = model.training
     _ = model.eval()
-    dev = model.token_emb.device
-    xb = dev_xb.to(dev)
-    ws_stats = _workspace_layer_stats(model, xb, dev_yb.to(dev))
-    vg_stats = _vocab_geometry_stats(model.token_emb, ws_stats[0])
-    rec_stats = _collect_recursive_observables(model, xb, tokenizer, answerable_prompts)
+    try:
+        dev = model.token_emb.device
+        xb = dev_xb.to(dev)
+        ws_stats = _workspace_layer_stats(model, xb, dev_yb.to(dev))
+        vg_stats = _vocab_geometry_stats(model.token_emb, ws_stats[0])
+        rec_stats = _collect_recursive_observables(model, xb, tokenizer, answerable_prompts)
+        sim_err = measure_sim_invariance_breakdown(model, xb[:2, : min(16, xb.shape[1])]).max_error
+    finally:
+        _ = model.train(was_training)
     return GeometricObservables(
         vocab_rms_scale=ws_stats[0],
         vocab_dist_cv=vg_stats[0],
@@ -906,9 +942,7 @@ def measure_geometric_observables(
         head_weighted_dist_per_layer=ws_stats[3],
         time_ruler_coeffs=_extract_time_ruler_coeffs(model),
         layer_rel_displacement=ws_stats[4],
-        sim_invariance_error=measure_sim_invariance_breakdown(
-            model, xb[:2, : min(16, xb.shape[1])]
-        ).max_error,
+        sim_invariance_error=sim_err,
         recursive_endpoint_dispersion=rec_stats[0],
         recursive_dir_fwd=rec_stats[1],
         recursive_dir_inv=rec_stats[2],
@@ -916,77 +950,6 @@ def measure_geometric_observables(
         answerable_write_gate=rec_stats[4],
         unanswerable_write_gate=rec_stats[5],
     )
-
-
-def _compute_spatial_bases(emb: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    wd = work_float_dtype(emb.dtype)
-    n_dim = emb.shape[-1]
-    mean_v = emb.to(wd).mean(dim=0, keepdim=True)
-    centered = emb.to(wd) - mean_v
-    pts_n = centered.reshape(-1, n_dim)
-    cov_np = ((pts_n.transpose(0, 1) @ pts_n) / float(pts_n.shape[0])).cpu().numpy()
-    _, evecs_np = np.linalg.eigh(cov_np)
-    evecs_rows = cast("list[list[float]]", evecs_np.tolist())
-    evecs = torch.tensor(evecs_rows, device=emb.device, dtype=wd)
-    gen = torch.Generator(device="cpu").manual_seed(42)
-    rand_q = random_orthogonal(n_dim, include_reflection=False, dtype=wd, generator=gen).transpose(
-        0, 1
-    )
-    return mean_v, centered, evecs.flip(1), rand_q.to(device=emb.device, dtype=wd)
-
-
-def _make_dev_window_batch(
-    dev_data: Tensor, num_windows: int, seq_len: int, dev: torch.device
-) -> tuple[Tensor, Tensor]:
-    n_w = min(max(1, (int(dev_data.numel()) - 1) // seq_len), num_windows)
-    xb = torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(n_w)], dim=0).to(
-        device=dev, dtype=torch.long
-    )
-    yb = torch.stack(
-        [dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(n_w)], dim=0
-    ).to(device=dev, dtype=torch.long)
-    return xb, yb
-
-
-@torch.no_grad()
-def evaluate_subspace_pruning(
-    model: AROLanguageModel,
-    dev_data: Tensor,
-    keep_dims: Sequence[int],
-    *,
-    num_windows: int = 8,
-    seq_len: int = 128,
-) -> tuple[SubspacePruneResult, ...]:
-    """Compare dev NLL when projecting `token_emb` onto top-k principal vs. random k-dim subspaces."""
-    _ = model.eval()
-    emb = model.token_emb.detach()
-    n_dim = model.cfg.spatial_dim
-    mean_v, centered, p_basis, r_basis = _compute_spatial_bases(emb)
-    xb, yb = _make_dev_window_batch(dev_data, num_windows, seq_len, emb.device)
-
-    def _nll(emb_ov: Tensor) -> float:
-        lps = to_lm_log_probs(
-            model.forward(xb, emb_override=emb_ov), already_log_probs=model.outputs_log_probs
-        )
-        return float(-lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).mean().item())
-
-    base_nll = _nll(emb)
-    results: list[SubspacePruneResult] = []
-    for k in keep_dims:
-        if k <= 0 or k > n_dim:
-            raise ValueError(f"keep_dim={k} must be in 1..{n_dim}")
-        p_nll = _nll((mean_v + centered @ (p_basis[:, :k] @ p_basis[:, :k].transpose(0, 1))).to(emb.dtype))
-        r_nll = _nll((mean_v + centered @ (r_basis[:, :k] @ r_basis[:, :k].transpose(0, 1))).to(emb.dtype))
-        results.append(
-            SubspacePruneResult(
-                keep_dim=k,
-                principal_nll=p_nll,
-                random_nll=r_nll,
-                principal_delta=p_nll - base_nll,
-                random_delta=r_nll - base_nll,
-            )
-        )
-    return tuple(results)
 
 
 def _evaluate_optional_babi(
@@ -1016,6 +979,29 @@ def _evaluate_optional_babi(
     return out
 
 
+def _tier_b_long_context(
+    model: AROLanguageModel | StandardGPTBaseline,
+    long_docs: Sequence[LongDocumentRecord],
+    split_ratio: tuple[int, int],
+    cfg: TierBSnapshotConfig,
+) -> LongContextReport | None:
+    lcfg = LongContextConfig(cfg.long_doc_lengths, cfg.long_doc_target_window, cfg.long_doc_max_docs)
+    docs = select_long_docs([d.token_ids for d in long_docs], lcfg.lengths[-1] + 1, lcfg.max_docs)
+    # Corrupted-context scores need a distinct donor document.
+    if len(docs) < 2:
+        return None
+    return evaluate_doc_long_context(model, docs, split_ratio, lcfg)
+
+
+def _load_dev_split(corpus_dir: Path, manifest: PackedCorpusManifest) -> tuple[Tensor, tuple[int, int]]:
+    """Load the dev tokens and their `(num_tokens, num_utf8_bytes)` BPB ratio."""
+    split = select_eval_split(manifest, "dev")
+    return load_token_tensor(corpus_dir / split.filename, token_dtype=manifest.token_dtype), (
+        split.num_tokens,
+        split.num_utf8_bytes,
+    )
+
+
 def run_tier_b_snapshot(
     checkpoint_path: Path,
     cfg: TierBSnapshotConfig,
@@ -1023,31 +1009,24 @@ def run_tier_b_snapshot(
     device: str = "cpu",
     output_json: Path | None = None,
 ) -> TierBSnapshotReport:
-    """Run the complete Tier B / Tier C scaling snapshot on one saved checkpoint."""
+    """Run the complete Tier B / Tier C scaling snapshot on one saved checkpoint.
+
+    The long-context probe is skipped (`None`) when fewer than two long documents qualify.
+    """
     t0 = time.perf_counter()
     loaded = load_checkpoint(checkpoint_path, device=device)
     model = loaded.model
     tokenizer = Tokenizer.from_file(str(cfg.tokenizer_path))
     manifest = verify_corpus_manifest(cfg.corpus_dir, verify_train=False)
-    dev_data = load_token_tensor(cfg.corpus_dir / manifest.dev.filename)
+    dev_data, split_ratio = _load_dev_split(cfg.corpus_dir, manifest)
 
     lm_panel = evaluate_fast_lm_panel(
         model,
         dev_data,
-        manifest,
+        split_ratio,
         FastLMPanelConfig(cfg.num_lm_targets, cfg.lm_seq_len, cfg.lm_batch_size),
     )
-    long_path = cfg.corpus_dir / "long_docs.json"
-    long_ctx = (
-        evaluate_doc_long_context(
-            model,
-            long_path,
-            manifest,
-            LongContextConfig(cfg.long_doc_lengths, cfg.long_doc_target_window, cfg.long_doc_max_docs),
-        )
-        if long_path.exists() and manifest.long_docs_count > 0
-        else None
-    )
+    long_ctx = _tier_b_long_context(model, load_long_documents(cfg.corpus_dir, manifest), split_ratio, cfg)
     suites = build_tier_b_reasoning_suites(
         tokenizer, num_groups=cfg.reasoning_groups, seed=cfg.seed, pool_split=cfg.reasoning_pool_split
     )
@@ -1055,7 +1034,9 @@ def run_tier_b_snapshot(
         cell: evaluate_suite_batched_fast(model, tokenizer, suite, batch_size=cfg.reasoning_batch_size)
         for cell, suite in suites.items()
     }
-    geo_xb, geo_yb = _make_dev_window_batch(dev_data, 4, cfg.lm_seq_len, torch.device("cpu"))
+    geo_xb, geo_yb = dev_window_batch(
+        dev_data, 0, min(4, max(1, (int(dev_data.numel()) - 1) // cfg.lm_seq_len)), cfg.lm_seq_len
+    )
     report = TierBSnapshotReport(
         checkpoint_path=str(checkpoint_path),
         model_kind=loaded.kind,
@@ -1077,359 +1058,6 @@ def run_tier_b_snapshot(
         output_json.parent.mkdir(parents=True, exist_ok=True)
         _ = output_json.write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
     return report
-
-
-@dataclass(frozen=True, slots=True)
-class UniversalAttentionReport:
-    """Architecture-agnostic per-layer/per-head attention summary for both ARO and GPT."""
-
-    model_kind: str
-    seq_len: int
-    per_layer_entropy: tuple[float, ...]
-    per_head_entropy: tuple[tuple[float, ...], ...]
-    per_layer_weighted_dist: tuple[float, ...]
-    per_head_weighted_dist: tuple[tuple[float, ...], ...]
-    per_layer_dist_p50: tuple[float, ...]
-    per_head_dist_p50: tuple[tuple[float, ...], ...]
-    per_layer_dist_p90: tuple[float, ...]
-    per_head_dist_p90: tuple[tuple[float, ...], ...]
-    per_layer_self_attn_mass: tuple[float, ...]
-    per_head_self_attn_mass: tuple[tuple[float, ...], ...]
-    per_layer_gt128_mass: tuple[float, ...]
-    per_head_gt128_mass: tuple[tuple[float, ...], ...]
-    sdpa_parity_diff: float
-    sdpa_parity_rel_diff: float = 0.0
-    per_layer_sdpa_abs_diff: tuple[float, ...] = ()
-    per_layer_sdpa_rel_diff: tuple[float, ...] = ()
-    per_layer_sdpa_ref_max_abs: tuple[float, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class ReadoutCalibrationReport:
-    """Readout uncertainty, margin, target rank, and recent-bigram stratification."""
-
-    num_targets: int
-    mean_nll: float
-    ppl: float
-    top1_acc: float
-    output_entropy: float
-    mean_nearest_foil_margin: float
-    mean_true_target_rank: float
-    recent_bigram_nll: float | None = None
-    non_bigram_nll: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SuiteRecursiveDiagnostics:
-    """Per-suite unblended endpoint, flat, blended, flip, gate, and hop diagnostics."""
-
-    num_examples: int
-    req_hops: int
-    flat_acc: float
-    unblended_endpoint_acc: float
-    blended_acc: float
-    flip_flat_to_blend_rate: float
-    mean_eff_gate: float
-    mean_raw_match_conf: float
-    mean_endpoint_dispersion: float
-    mean_dir_fwd: float
-    mean_dir_inv: float
-
-
-@dataclass(frozen=True, slots=True)
-class _LayerAttnRow:
-    ent_layer: float
-    ent_heads: tuple[float, ...]
-    wdist_layer: float
-    wdist_heads: tuple[float, ...]
-    p50_layer: float
-    p50_heads: tuple[float, ...]
-    p90_layer: float
-    p90_heads: tuple[float, ...]
-    self_layer: float
-    self_heads: tuple[float, ...]
-    gt128_layer: float
-    gt128_heads: tuple[float, ...]
-
-
-def _vec_to_tuple(t: Tensor) -> tuple[float, ...]:
-    return tuple(float(t[i].item()) for i in range(t.numel()))
-
-
-def _gt128_stats(a: Tensor, gt128_w: Tensor) -> tuple[float, tuple[float, ...]]:
-    if a.shape[-1] > 129:
-        gt_bhl = (a[:, :, 129:, :] * gt128_w[:, :, 129:, :]).sum(dim=-1)
-        return float(gt_bhl.mean().item()), _vec_to_tuple(gt_bhl.mean(dim=(0, 2)))
-    return 0.0, (0.0,) * int(a.shape[1])
-
-
-def _summarize_layer_alpha(
-    a_raw: Tensor,
-    dist_idx: tuple[Tensor, Tensor],
-    masks: tuple[Tensor, Tensor, Tensor],
-) -> _LayerAttnRow:
-    """Vectorized exact-zero causal attention summary (no Python pos loop; log clamp only in entropy)."""
-    idx_j, valid_d = dist_idx
-    delta_mat, denom, gt128_w = masks
-    a = a_raw.to(delta_mat.dtype)
-    ent_bhl = -(a * a.clamp_min(1e-12).log()).sum(dim=-1) / denom
-    wdist_bhl = (a * delta_mat).sum(dim=-1)
-    self_bhl = torch.diagonal(a, dim1=-2, dim2=-1)
-    cdf = a.gather(dim=-1, index=idx_j.expand_as(a)).masked_fill(~valid_d, 0.0).cumsum(dim=-1)
-    p50_bhl = (cdf >= 0.50).to(torch.long).argmax(dim=-1).to(delta_mat.dtype)
-    p90_bhl = (cdf >= 0.90).to(torch.long).argmax(dim=-1).to(delta_mat.dtype)
-    gt_layer, gt_heads = _gt128_stats(a, gt128_w)
-    return _LayerAttnRow(
-        ent_layer=float(ent_bhl.mean().item()),
-        ent_heads=_vec_to_tuple(ent_bhl.mean(dim=(0, 2))),
-        wdist_layer=float(wdist_bhl.mean().item()),
-        wdist_heads=_vec_to_tuple(wdist_bhl.mean(dim=(0, 2))),
-        p50_layer=float(p50_bhl.mean().item()),
-        p50_heads=_vec_to_tuple(p50_bhl.mean(dim=(0, 2))),
-        p90_layer=float(p90_bhl.mean().item()),
-        p90_heads=_vec_to_tuple(p90_bhl.mean(dim=(0, 2))),
-        self_layer=float(self_bhl.mean().item()),
-        self_heads=_vec_to_tuple(self_bhl.mean(dim=(0, 2))),
-        gt128_layer=gt_layer,
-        gt128_heads=gt_heads,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _ExtractedAlphas:
-    kind: str
-    alphas: tuple[Tensor, ...]
-    sdpa_abs: float
-    sdpa_rel: float
-    per_layer_abs: tuple[float, ...]
-    per_layer_rel: tuple[float, ...]
-    per_layer_ref_max: tuple[float, ...]
-
-
-def _extract_model_alphas(
-    model: AROLanguageModel | StandardGPTBaseline,
-    xb: Tensor,
-) -> _ExtractedAlphas:
-    if isinstance(model, AROLanguageModel):
-        ws = model.forward_with_workspace(xb, include_log_probs=False)
-        alphas = tuple(d.alpha.detach() for d in ws.layer_diagnostics)
-        zeros = (0.0,) * len(alphas)
-        return _ExtractedAlphas("aro", alphas, 0.0, 0.0, zeros, zeros, zeros)
-    det = model.forward_with_attention_diagnostics_detailed(xb)
-    return _ExtractedAlphas(
-        "gpt",
-        det.alphas,
-        det.max_attn_abs_diff,
-        det.max_attn_rel_diff,
-        det.per_layer_attn_abs_diff,
-        det.per_layer_attn_rel_diff,
-        det.per_layer_attn_ref_max_abs,
-    )
-
-
-@torch.no_grad()
-def measure_universal_attention_diagnostics(
-    model: AROLanguageModel | StandardGPTBaseline,
-    probe_ids: Tensor,
-) -> UniversalAttentionReport:
-    """Measure identical attention entropy, distance quantiles, self & >128 mass on ARO or GPT."""
-    was_train = model.training
-    _ = model.eval()
-    try:
-        dev = module_device(model)
-        xb = probe_ids.to(device=dev, dtype=torch.long)
-        seq_len = int(xb.shape[1])
-        ext = _extract_model_alphas(model, xb)
-        wd = work_float_dtype(ext.alphas[0].dtype) if ext.alphas else torch.float32
-        pos = torch.arange(seq_len, device=dev, dtype=wd)
-        pos_l = torch.arange(seq_len, device=dev, dtype=torch.long)
-        dist_idx = (
-            (pos_l.unsqueeze(1) - pos_l.unsqueeze(0)).clamp_min(0).view(1, 1, seq_len, seq_len),
-            (pos_l.unsqueeze(0) <= pos_l.unsqueeze(1)).view(1, 1, seq_len, seq_len),
-        )
-        delta_mat = (pos.unsqueeze(1) - pos.unsqueeze(0)).abs().view(1, 1, seq_len, seq_len)
-        masks = (
-            delta_mat,
-            torch.log(pos + 1.0).clamp_min(1.0).view(1, 1, seq_len),
-            (delta_mat > 128.0).to(wd),
-        )
-        rows = [_summarize_layer_alpha(a, dist_idx, masks) for a in ext.alphas]
-        return UniversalAttentionReport(
-            model_kind=ext.kind,
-            seq_len=seq_len,
-            per_layer_entropy=tuple(r.ent_layer for r in rows),
-            per_head_entropy=tuple(r.ent_heads for r in rows),
-            per_layer_weighted_dist=tuple(r.wdist_layer for r in rows),
-            per_head_weighted_dist=tuple(r.wdist_heads for r in rows),
-            per_layer_dist_p50=tuple(r.p50_layer for r in rows),
-            per_head_dist_p50=tuple(r.p50_heads for r in rows),
-            per_layer_dist_p90=tuple(r.p90_layer for r in rows),
-            per_head_dist_p90=tuple(r.p90_heads for r in rows),
-            per_layer_self_attn_mass=tuple(r.self_layer for r in rows),
-            per_head_self_attn_mass=tuple(r.self_heads for r in rows),
-            per_layer_gt128_mass=tuple(r.gt128_layer for r in rows),
-            per_head_gt128_mass=tuple(r.gt128_heads for r in rows),
-            sdpa_parity_diff=ext.sdpa_abs,
-            sdpa_parity_rel_diff=ext.sdpa_rel,
-            per_layer_sdpa_abs_diff=ext.per_layer_abs,
-            per_layer_sdpa_rel_diff=ext.per_layer_rel,
-            per_layer_sdpa_ref_max_abs=ext.per_layer_ref_max,
-        )
-    finally:
-        _ = model.train(was_train)
-
-
-def _stratified_bigram_nll(
-    nll: Tensor,
-    recent_bigram_mask: Tensor | None,
-) -> tuple[float | None, float | None]:
-    if recent_bigram_mask is None:
-        return None, None
-    m_dev = recent_bigram_mask.to(device=nll.device, dtype=torch.bool)
-    rec = float(nll[m_dev].mean().item()) if bool(m_dev.any().item()) else None
-    non = float(nll[~m_dev].mean().item()) if bool((~m_dev).any().item()) else None
-    return rec, non
-
-
-@torch.no_grad()
-def measure_readout_calibration(
-    model: AROLanguageModel | StandardGPTBaseline,
-    xb: Tensor,
-    yb: Tensor,
-    *,
-    recent_bigram_mask: Tensor | None = None,
-) -> ReadoutCalibrationReport:
-    """Measure output entropy, top-1 accuracy, nearest-foil log-prob margin, and true-target rank."""
-    was_train = model.training
-    _ = model.eval()
-    try:
-        dev = module_device(model)
-        y_dev = yb.to(device=dev, dtype=torch.long)
-        lps = lm_log_probs(model, xb.to(device=dev, dtype=torch.long)).to(torch.float64)
-        true_lp = lps.gather(dim=-1, index=y_dev.unsqueeze(-1)).squeeze(-1)
-        nll = -true_lp
-        foil_lp = lps.scatter(dim=-1, index=y_dev.unsqueeze(-1), value=-1e9).max(dim=-1).values
-        mean_nll = float(nll.mean().item())
-        rec_nll, non_nll = _stratified_bigram_nll(nll, recent_bigram_mask)
-        return ReadoutCalibrationReport(
-            num_targets=int(y_dev.numel()),
-            mean_nll=mean_nll,
-            ppl=uncapped_ppl(mean_nll),
-            top1_acc=float((lps.argmax(dim=-1) == y_dev).to(torch.float64).mean().item()),
-            output_entropy=float((-(torch.exp(lps) * lps).sum(dim=-1)).mean().item()),
-            mean_nearest_foil_margin=float((true_lp - foil_lp).mean().item()),
-            mean_true_target_rank=float(((lps > true_lp.unsqueeze(-1)).sum(dim=-1).to(torch.float64) + 1.0).mean().item()),
-            recent_bigram_nll=rec_nll,
-            non_bigram_nll=non_nll,
-        )
-    finally:
-        _ = model.train(was_train)
-
-
-@dataclass(slots=True)
-class _SuiteRecAccum:
-    flat_ok: int = 0
-    ep_ok: int = 0
-    blend_ok: int = 0
-    flips: int = 0
-    gate_sum: float = 0.0
-    conf_sum: float = 0.0
-    disp_sum: float = 0.0
-    fwd_sum: float = 0.0
-    inv_sum: float = 0.0
-
-
-def _update_recursive_accum(
-    chunk: Sequence[tuple[Sequence[int], int, int]],
-    d2_triple: tuple[Tensor, Tensor, Tensor],
-    trace_vecs: tuple[Tensor, Tensor, Tensor, Tensor],
-    acc: _SuiteRecAccum,
-) -> None:
-    d2_flat, d2_ep, d2_fin = d2_triple
-    alpha_ans, conf_ans, disp_ans, dir_ans = trace_vecs
-    for i, (_, ok_id, foil_id) in enumerate(chunk):
-        f_cor = float(d2_flat[(i, ok_id)].item()) < float(d2_flat[(i, foil_id)].item())
-        e_cor = float(d2_ep[(i, ok_id)].item()) < float(d2_ep[(i, foil_id)].item())
-        b_cor = float(d2_fin[(i, ok_id)].item()) < float(d2_fin[(i, foil_id)].item())
-        acc.flat_ok += int(f_cor)
-        acc.ep_ok += int(e_cor)
-        acc.blend_ok += int(b_cor)
-        acc.flips += int(f_cor != b_cor)
-        acc.gate_sum += float(alpha_ans[(i, 0)].item())
-        acc.conf_sum += float(conf_ans[i].item())
-        acc.disp_sum += float(disp_ans[i].item())
-        acc.fwd_sum += float(dir_ans[(i, 0)].item())
-        acc.inv_sum += float(dir_ans[(i, 1)].item())
-
-
-def _score_recursive_chunk(
-    model: AROLanguageModel,
-    chunk: Sequence[tuple[Sequence[int], int, int]],
-    req_hops: int | None,
-    acc: _SuiteRecAccum,
-) -> None:
-    dev = model.token_emb.device
-    xb = torch.zeros((len(chunk), max(len(it[0]) for it in chunk)), dtype=torch.long, device=dev)
-    for i, (ids_i, _, _) in enumerate(chunk):
-        xb[i, : len(ids_i)] = torch.tensor(ids_i, dtype=torch.long, device=dev)
-    opt = RecursiveRunOptions(n_hops=req_hops) if req_hops is not None else None
-    tr, pred_flat, pred_blend, eff_alpha, v_scale, _ = model.trace_recursive_branch(
-        xb, recursive_options=opt
-    )
-    idx = (
-        torch.arange(len(chunk), device=dev),
-        torch.tensor([len(it[0]) - 1 for it in chunk], dtype=torch.long, device=dev),
-    )
-    ht = tr.hop_traces[req_hops - 1] if req_hops is not None else tr.hop_traces[-1]
-    d2_triple = (
-        model.normalized_vocab_dist_sq(pred_flat[idx].unsqueeze(1), model.token_emb, v_scale)[:, 0, :],
-        model.normalized_vocab_dist_sq(tr.pred_pts[idx].unsqueeze(1), model.token_emb, v_scale)[:, 0, :],
-        model.normalized_vocab_dist_sq(pred_blend[idx].unsqueeze(1), model.token_emb, v_scale)[:, 0, :],
-    )
-    _update_recursive_accum(
-        chunk,
-        d2_triple,
-        (eff_alpha[idx].unsqueeze(1), tr.match_conf[idx], ht.dispersion[idx], ht.dir_weights[idx]),
-        acc,
-    )
-
-
-@torch.no_grad()
-def measure_suite_recursive_diagnostics(
-    model: AROLanguageModel,
-    items: Sequence[tuple[Sequence[int], int, int]],
-    *,
-    req_hops: int | None = None,
-    batch_size: int = 16,
-) -> SuiteRecursiveDiagnostics:
-    """Measure production/oracle unblended endpoint vs. flat vs. blended accuracy, flips & gate."""
-    if model.recursive_branch is None:
-        raise ValueError("measure_suite_recursive_diagnostics requires a model with recursive_branch")
-    if not items:
-        raise ValueError("items must be non-empty")
-    was_train = model.training
-    _ = model.eval()
-    try:
-        acc = _SuiteRecAccum()
-        for b0 in range(0, len(items), batch_size):
-            _score_recursive_chunk(model, items[b0 : b0 + batch_size], req_hops, acc)
-        denom = float(len(items))
-        eff_hops = model.cfg.recursive_hops if req_hops is None else req_hops
-        return SuiteRecursiveDiagnostics(
-            num_examples=len(items),
-            req_hops=eff_hops,
-            flat_acc=acc.flat_ok / denom,
-            unblended_endpoint_acc=acc.ep_ok / denom,
-            blended_acc=acc.blend_ok / denom,
-            flip_flat_to_blend_rate=acc.flips / denom,
-            mean_eff_gate=acc.gate_sum / denom,
-            mean_raw_match_conf=acc.conf_sum / denom,
-            mean_endpoint_dispersion=acc.disp_sum / denom,
-            mean_dir_fwd=acc.fwd_sum / denom,
-            mean_dir_inv=acc.inv_sum / denom,
-        )
-    finally:
-        _ = model.train(was_train)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

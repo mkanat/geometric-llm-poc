@@ -12,21 +12,42 @@ from aro.data.deep_reasoning_worlds import (
     WorldGenConfig,
     generate_world_groups,
     pick_distinct,
-    shuffled_tuple,
 )
 
 if TYPE_CHECKING:
     from aro.data.deep_reasoning_worlds import FamilyName
 
 
-def test_pick_distinct_and_shuffled_tuple_determinism() -> None:
+def test_pick_distinct_determinism() -> None:
     pool = ("a", "b", "c", "d", "e")
     g1 = torch.Generator().manual_seed(7)
     g2 = torch.Generator().manual_seed(7)
     assert pick_distinct(pool, 3, g1) == pick_distinct(pool, 3, g2)
-    assert shuffled_tuple(pool, g1) == shuffled_tuple(pool, g2)
     with pytest.raises(ValueError, match="Requested 6"):
         _ = pick_distinct(pool, 6, g1)
+
+
+@pytest.mark.parametrize(
+    ("family", "difficulty", "repeated_verbs", "match"),
+    [
+        ("atomic", 2, False, "difficulty 1..1"),
+        ("long_retrieval", 4, False, "difficulty 1..1"),
+        ("compositional_joins", 0, False, "difficulty 1..4"),
+        ("compositional_joins", 5, False, "difficulty 1..4"),
+        ("distributed_composition", 5, False, "difficulty 1..4"),
+        ("recursive_syntax", 5, False, "difficulty 0..4"),
+        ("state_updates", -1, False, "difficulty >= 0"),
+        ("atomic", 1, True, "repeated_verbs"),
+        ("state_updates", 2, True, "repeated_verbs"),
+    ],
+)
+def test_generation_rejects_settings_the_family_would_ignore(
+    family: FamilyName, difficulty: int, *, repeated_verbs: bool, match: str
+) -> None:
+    """Ignored or clamped settings would make the suite name misdescribe the generated prompts."""
+    cfg = WorldGenConfig(family=family, num_groups=1, difficulty=difficulty, repeated_verbs=repeated_verbs)
+    with pytest.raises(ValueError, match=match):
+        _ = generate_world_groups(cfg)
 
 
 @pytest.mark.parametrize(
@@ -104,7 +125,7 @@ def test_world_generator_rejects_unknown_variant(
     family: FamilyName, message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
-        _ = generate_world_groups(WorldGenConfig(family=family, variant="bogus"))
+        _ = generate_world_groups(WorldGenConfig(family=family, difficulty=1, variant="bogus"))
 
 
 def test_intermediate_edge_counterfactual_preserves_first_and_terminal_edges() -> None:

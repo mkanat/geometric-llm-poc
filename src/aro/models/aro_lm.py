@@ -34,6 +34,7 @@ from aro.geometry import (
     build_emergent_spatial_frame,
     causal_or_global_centroid,
     frame_role_axes,
+    geometric_scalar_features,
     inv_alg_positive,
     safe_div,
     safe_sqrt,
@@ -41,7 +42,14 @@ from aro.geometry import (
     work_float_dtype,
     zero_sum_contrast_matrix,
 )
-from aro.inference import StaticInferenceSession, document_starts
+from aro.inference import (
+    StaticInferenceSession,
+    check_temperature,
+    document_starts,
+    needs_spatial_axes,
+    readout_gamma,
+    vocab_d2_hat,
+)
 from aro.kernels import (
     document_mean,
     fast_hopper_enabled,
@@ -53,7 +61,6 @@ from aro.kernels import (
     scalar_projection,
 )
 from aro.layers import AROLayer, AROLayerConfig, ScalarMetricMode, apply_channel_matrix
-from aro.models.aro_relational import geometric_scalar_features
 from aro.models.config_dict import config_from_dict
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
 from aro.observer import non_coincidence_energy
@@ -62,7 +69,7 @@ from aro.recursive_mediator import (
     RecursiveMediatorConfig,
     RecursiveRunOptions,
 )
-from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer, WitnessMemoryMode
+from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
@@ -79,6 +86,10 @@ _RETIRED_CONFIG_KEYS: dict[str, object] = {
     "local_ctx_compat_dim": None,
     "local_ctx_compat_ramp_scale": None,
 }
+
+
+# Witness memory is an unordered bag of past relations; it is the only mode.
+type WitnessMemoryMode = Literal["unordered"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,16 +155,81 @@ class AROLMConfig:
     eod_token_id: int | None = None
 
     def __post_init__(self) -> None:
-        """Validate scalar configuration invariants."""
+        """Reject configs that `AROLanguageModel` cannot build, before any weights exist."""
         if self.eod_token_id is not None:
             if not 0 <= self.eod_token_id < self.vocab_size:
                 raise ValueError("eod_token_id outside vocabulary")
-            if self.use_recursive_mediator or (self.use_witness and self.witness_memory_mode != "unordered"):
-                raise ValueError("Packed EOD isolation requires a flat model with optional unordered witness")
+            if self.use_recursive_mediator:
+                raise ValueError("Packed EOD isolation requires a flat model (no recursive mediator)")
         if not math.isfinite(self.readout_norm_bias_lambda):
             raise ValueError(
                 f"readout_norm_bias_lambda must be finite, got {self.readout_norm_bias_lambda}"
             )
+        self._check_per_layer_dims()
+        if self.use_recursive_mediator and self.recursive_channels % self.recursive_struct_heads != 0:
+            raise ValueError(
+                f"recursive_channels ({self.recursive_channels}) must be divisible by "
+                + f"recursive_struct_heads ({self.recursive_struct_heads})"
+            )
+        _ = self.layer_configs()
+
+    def _check_per_layer_dims(self) -> None:
+        for name, dims in (
+            ("scalar_ffn_hidden_dims", self.scalar_ffn_hidden_dims),
+            ("scalar_metric_head_dims", self.scalar_metric_head_dims),
+        ):
+            if dims is not None and len(dims) != self.n_layers:
+                raise ValueError(
+                    f"{name} length ({len(dims)}) must equal n_layers ({self.n_layers})"
+                )
+        if self.scalar_dim > 0 and min(self.scalar_metric_head_dims or (1,)) <= 0:
+            raise ValueError(
+                f"scalar_metric_head_dims must be positive, got {self.scalar_metric_head_dims}"
+            )
+        frame_dim = self.resolved_frame_dim
+        if self.vocab_size <= frame_dim:
+            raise ValueError(
+                f"vocab_size ({self.vocab_size}) must exceed the emergent frame dimension ({frame_dim})"
+            )
+
+    def layer_configs(self) -> tuple[AROLayerConfig, ...]:
+        """Build the validated per-layer configs of the `n_layers` backbone layers."""
+        base = AROLayerConfig(
+            num_channels=self.num_channels,
+            n_heads=self.n_heads,
+            head_channels=max(1, self.num_channels // self.n_heads),
+            hidden_channels=2 * self.num_channels,
+            scalar_dim=self.scalar_dim,
+            scalar_mult=self.scalar_mult,
+            use_gram_ffn=self.use_gram_ffn,
+            gram_hidden_dim=self.gram_hidden_dim,
+            use_time_ruler=True,
+            time_ruler_mode=self.time_ruler_mode,
+            use_bipolar_roles=self.use_bipolar_roles,
+            causal=True,
+            residual_scale=0.5 / math.sqrt(max(1, self.n_layers)),
+            dropout=self.dropout,
+            attn_kernel=self.attn_kernel,
+            attn_weight_norm=self.attn_weight_norm,
+            attn_log2_power=self.attn_log2_power,
+            scalar_separate_qk=self.scalar_separate_qk,
+            scalar_qk_rmsnorm=self.scalar_qk_rmsnorm,
+            scalar_metric_mode=self.scalar_metric_mode,
+            gate_mode=self.gate_mode,
+            scalar_ffn_activation=self.scalar_ffn_activation,
+            midpoint_refinement=self.midpoint_refinement,
+            midpoint_eta=self.midpoint_eta,
+        )
+        return tuple(
+            replace(
+                base,
+                scalar_ffn_hidden_dim=None if self.scalar_ffn_hidden_dims is None else self.scalar_ffn_hidden_dims[idx],
+                scalar_metric_head_dim=(
+                    None if self.scalar_metric_head_dims is None else self.scalar_metric_head_dims[idx]
+                ),
+            )
+            for idx in range(self.n_layers)
+        )
 
     @property
     def resolved_frame_dim(self) -> int:
@@ -240,13 +316,13 @@ class _ScalarFrameReadoutBranch(nn.Module):
     ) -> tuple[Tensor, Tensor | None]:
         """Return `(channel_gate, optional_frame_displacement)` in `target_dtype`."""
         s_n = self.s_norm.forward(s)
-        raw_g = scalar_projection(s_n, self.s_gate.weight, bf16=False)
+        raw_g = scalar_projection(s_n, self.s_gate.weight)
         act_g = alg_tanh(raw_g) if self.use_algebraic else torch.tanh(raw_g)
         gate = (1.0 + act_g).to(target_dtype).unsqueeze(-1)
         if self.s_to_coords is None:
             return gate, None
         batch, seq_len, _ = s.shape
-        coords = scalar_projection(s_n, self.s_to_coords.weight, bf16=False).to(target_dtype).view(
+        coords = scalar_projection(s_n, self.s_to_coords.weight).to(target_dtype).view(
             batch, seq_len, self.num_ch, self.spatial_dim
         )
         f_mat = (frame.q_axes * frame.coord_scale.to(frame.q_axes.dtype)).to(target_dtype)
@@ -356,67 +432,7 @@ class AROLanguageModel(nn.Module):
             cfg.num_channels * frame_dim if cfg.use_spatial_frame else 2 * cfg.num_channels
         )
         self.init_s = TypedLinear(in_s_dim, cfg.scalar_dim, bias=False) if cfg.scalar_dim > 0 else None
-        if (
-            cfg.scalar_ffn_hidden_dims is not None
-            and len(cfg.scalar_ffn_hidden_dims) != cfg.n_layers
-        ):
-            raise ValueError(
-                f"scalar_ffn_hidden_dims length ({len(cfg.scalar_ffn_hidden_dims)}) "
-                + f"must equal n_layers ({cfg.n_layers})"
-            )
-        if (
-            cfg.scalar_metric_head_dims is not None
-            and len(cfg.scalar_metric_head_dims) != cfg.n_layers
-        ):
-            raise ValueError(
-                f"scalar_metric_head_dims length ({len(cfg.scalar_metric_head_dims)}) "
-                + f"must equal n_layers ({cfg.n_layers})"
-            )
-        res_scale = 0.5 / math.sqrt(max(1, cfg.n_layers))
-        base_layer_cfg = AROLayerConfig(
-            num_channels=cfg.num_channels,
-            n_heads=cfg.n_heads,
-            head_channels=max(1, cfg.num_channels // cfg.n_heads),
-            hidden_channels=2 * cfg.num_channels,
-            scalar_dim=cfg.scalar_dim,
-            scalar_mult=cfg.scalar_mult,
-            use_gram_ffn=cfg.use_gram_ffn,
-            gram_hidden_dim=cfg.gram_hidden_dim,
-            use_time_ruler=True,
-            time_ruler_mode=cfg.time_ruler_mode,
-            use_bipolar_roles=cfg.use_bipolar_roles,
-            causal=True,
-            residual_scale=res_scale,
-            dropout=cfg.dropout,
-            attn_kernel=cfg.attn_kernel,
-            attn_weight_norm=cfg.attn_weight_norm,
-            attn_log2_power=cfg.attn_log2_power,
-            scalar_separate_qk=cfg.scalar_separate_qk,
-            scalar_qk_rmsnorm=cfg.scalar_qk_rmsnorm,
-            scalar_metric_mode=cfg.scalar_metric_mode,
-            gate_mode=cfg.gate_mode,
-            scalar_ffn_activation=cfg.scalar_ffn_activation,
-            midpoint_refinement=cfg.midpoint_refinement,
-            midpoint_eta=cfg.midpoint_eta,
-        )
-        self._typed_layers = [
-            AROLayer(
-                replace(
-                    base_layer_cfg,
-                    scalar_ffn_hidden_dim=(
-                        None
-                        if cfg.scalar_ffn_hidden_dims is None
-                        else cfg.scalar_ffn_hidden_dims[idx]
-                    ),
-                    scalar_metric_head_dim=(
-                        None
-                        if cfg.scalar_metric_head_dims is None
-                        else cfg.scalar_metric_head_dims[idx]
-                    ),
-                )
-            )
-            for idx in range(cfg.n_layers)
-        ]
+        self._typed_layers = [AROLayer(layer_cfg) for layer_cfg in cfg.layer_configs()]
         self._compiled_layer_fns = None
         self._compiled_frame_fn = None
         self._compiled_readout_fn = None
@@ -438,7 +454,6 @@ class AROLanguageModel(nn.Module):
                     n_heads=cfg.witness_heads,
                     match_channels=cfg.witness_match_channels,
                     local_window=cfg.witness_window,
-                    memory_mode=cfg.witness_memory_mode,
                     anchor_only_window=cfg.witness_anchor_only_window,
                 )
             )
@@ -483,11 +498,6 @@ class AROLanguageModel(nn.Module):
         return self.cfg.readout_mode == "alg_gap"
 
     @property
-    def _needs_spatial_axes(self) -> bool:
-        """Whether emergent Gram-Schmidt spatial axes `Q` are consumed by this config."""
-        return self.cfg.use_bipolar_roles or (self.cfg.scalar_dim > 0 and self.cfg.use_spatial_frame)
-
-    @property
     def aro_layers(self) -> tuple[AROLayer, ...]:
         """Typed tuple of causal `AROLayer` blocks in stack order."""
         return tuple(self._typed_layers)
@@ -502,7 +512,7 @@ class AROLanguageModel(nn.Module):
                 torch.matmul(rel_e, frame.q_axes.to(x.dtype).T),
                 frame.coord_scale.to(x.dtype),
             )
-            return scalar_projection(inv_coords.flatten(-2), self.init_s.weight, bf16=False)
+            return scalar_projection(inv_coords.flatten(-2), self.init_s.weight)
         return self.init_s.forward(geometric_scalar_features(x))
 
     @staticmethod
@@ -541,16 +551,11 @@ class AROLanguageModel(nn.Module):
             denom = (v_scale * v_scale).to(work_dtype)
         p_w = (pred_pts.to(work_dtype) - origin).flatten(-2)
         dot = (
-            scalar_projection(p_w, e_w, bf16=True)
+            scalar_projection(p_w, e_w)
             if fast_hopper_enabled() and work_dtype == torch.float32
             else torch.matmul(p_w, e_w.transpose(0, 1))
         )
-        p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
-        dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
-        d2_hat = safe_div(dist_sq, denom)
-        if abs(norm_bias_lambda) > 0.0:
-            d2_hat = torch.sub(d2_hat, norm_bias_lambda * safe_div(e_sq, denom))
-        return d2_hat
+        return vocab_d2_hat((p_w * p_w).sum(dim=-1, keepdim=True), e_sq, dot, denom, norm_bias_lambda)
 
     def _resolve_output_emb(self, output_emb_override: Tensor | None) -> Tensor | None:
         return output_emb_override if output_emb_override is not None else self.output_emb
@@ -588,10 +593,7 @@ class AROLanguageModel(nn.Module):
         )
 
     def _readout_gamma(self, dtype: torch.dtype) -> Tensor:
-        """Compute positive readout sharpness `gamma` matching the configured parameterization."""
-        if self.cfg.readout_mode in {"alg_gap", "alg_exp"}:
-            return alg_positive(self.log_gamma.to(dtype))
-        return torch.exp(self.log_gamma.clamp(-2.0, 4.5)).to(dtype)
+        return readout_gamma(self.log_gamma, self.cfg.readout_mode, dtype)
 
     def _metric_readout_from_d2(self, d2_hat: Tensor) -> Tensor:
         """Compute negative-d2 logits or read-only/NLL algebraic log-probs from `d2_hat`."""
@@ -605,8 +607,9 @@ class AROLanguageModel(nn.Module):
     def _metric_probs_from_d2(self, d2_hat: Tensor, temperature: float = 1.0) -> Tensor:
         """Compute exact next-token probabilities `(B, L, V)` (zero `exp`/`log` in `alg_gap` mode).
 
-        Temperature scales the readout sharpness algebraically (`gamma / temperature`).
+        Temperature `> 0` scales the readout sharpness algebraically (`gamma / temperature`).
         """
+        check_temperature(temperature)
         gamma = self._readout_gamma(d2_hat.dtype) / temperature
         if self.cfg.readout_mode == "alg_gap":
             return alg_gap_weights(
@@ -633,8 +636,6 @@ class AROLanguageModel(nn.Module):
         for hop_idx in range(self.cfg.witness_hops):
             x_wit, hop_conf = self.witness_layer.forward_with_match(
                 x_wit,
-                vocab_centroid=vocab_centroid,
-                vocab_scale=vocab_scale,
                 witness_source=source_cache,
                 is_followup_hop=hop_idx > 0,
             )
@@ -730,7 +731,7 @@ class AROLanguageModel(nn.Module):
         frame = build_emergent_spatial_frame(
             emb,
             self.frame_contrasts,
-            compute_axes=self._needs_spatial_axes,
+            compute_axes=needs_spatial_axes(self.cfg),
             frame_method=self.cfg.emergent_frame_method,
         )
         x0 = emb[token_ids]
@@ -785,14 +786,14 @@ class AROLanguageModel(nn.Module):
         ):
             return panel_vocab_nll(
                 p_w, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq,
-                targets=targets, gamma=alg_positive(self.log_gamma.to(work_dtype)),
+                targets=targets, gamma=self._readout_gamma(work_dtype),
                 log2_power=self.cfg.readout_log2_power, norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
             )
-        dot = scalar_projection(p_w, vocab_centered_flat, bf16=False)
+        dot = scalar_projection(p_w, vocab_centered_flat)
         p_sq = (p_w * p_w).sum(dim=-1)
+        lam = self.cfg.readout_norm_bias_lambda
         if self.cfg.readout_mode == "alg_gap":
-            gamma = alg_positive(self.log_gamma.to(work_dtype))
-            lam = self.cfg.readout_norm_bias_lambda
+            gamma = self._readout_gamma(work_dtype)
             if get_aro_runtime_mode() == "stage2b":
                 return fused_vocab_alg_gap_nll(
                     dot,
@@ -804,24 +805,18 @@ class AROLanguageModel(nn.Module):
                     log2_power=self.cfg.readout_log2_power,
                     norm_bias_lambda=lam,
                 )
-            e_sq_v = vocab_sq_norms.view(1, 1, -1)
-            dist_sq = (p_sq.unsqueeze(-1) + e_sq_v - 2.0 * dot).clamp_min(0.0)
-            d2_hat = safe_div(dist_sq, vocab_scale_sq)
-            if abs(lam) > 0.0:
-                d2_hat = torch.sub(d2_hat, lam * safe_div(e_sq_v, vocab_scale_sq))
+            d2_hat = vocab_d2_hat(
+                p_sq.unsqueeze(-1), vocab_sq_norms.view(1, 1, -1), dot, vocab_scale_sq, lam
+            )
             return alg_gap_nll(
                 d2_hat,
                 targets,
                 gamma,
                 log2_power=self.cfg.readout_log2_power,
             )
-        e_sq_v = vocab_sq_norms.view(1, 1, -1)
-        dist_sq = (p_sq.unsqueeze(-1) + e_sq_v - 2.0 * dot).clamp_min(0.0)
-        d2_hat = safe_div(dist_sq, vocab_scale_sq)
-        if abs(self.cfg.readout_norm_bias_lambda) > 0.0:
-            d2_hat = torch.sub(
-                d2_hat, self.cfg.readout_norm_bias_lambda * safe_div(e_sq_v, vocab_scale_sq)
-            )
+        d2_hat = vocab_d2_hat(
+            p_sq.unsqueeze(-1), vocab_sq_norms.view(1, 1, -1), dot, vocab_scale_sq, lam
+        )
         logits = self._metric_readout_from_d2(d2_hat)
         return fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
 
@@ -862,7 +857,7 @@ class AROLanguageModel(nn.Module):
         ]
         self._compiled_frame_fn = (
             None
-            if (self.cfg.use_spatial_frame and self.cfg.emergent_frame_method == "qr")
+            if (needs_spatial_axes(self.cfg) and self.cfg.emergent_frame_method == "qr")
             else cast(
                 "Callable[[Tensor, Tensor], tuple[Tensor, ...]]",
                 torch.compile(self._prepare_frame_tensors),
@@ -1013,6 +1008,7 @@ class AROLanguageModel(nn.Module):
 
         `temperature > 0` divides the readout sharpness `gamma`; `1.0` is the trained distribution.
         """
+        check_temperature(temperature)
         pred_pts, emb, frame = self._forward_points(
             token_ids, emb_override=emb_override, recursive_options=recursive_options
         )
@@ -1067,7 +1063,7 @@ class AROLanguageModel(nn.Module):
         frame = build_emergent_spatial_frame(
             emb,
             self.frame_contrasts,
-            compute_axes=self._needs_spatial_axes,
+            compute_axes=needs_spatial_axes(self.cfg),
             frame_method=self.cfg.emergent_frame_method,
         )
         roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
@@ -1158,11 +1154,7 @@ class AROLanguageModel(nn.Module):
     @property
     def supports_static_session(self) -> bool:
         """Whether `StaticInferenceSession` supports this flat architecture directly."""
-        return (
-            self.recursive_branch is None
-            and not self.cfg.use_gram_ffn
-            and self.cfg.witness_memory_mode == "unordered"
-        )
+        return self.recursive_branch is None and not self.cfg.use_gram_ffn
 
     @torch.no_grad()
     def generate(

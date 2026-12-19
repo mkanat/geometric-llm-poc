@@ -11,23 +11,11 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
-        "//src/aro:geometry",
         "//src/aro:nn_utils",
         "//src/aro:recursive_mediator",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
         "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "benchmarks",
-    srcs = ["benchmarks.py"],
-    imports = ["../.."],
-    visibility = ["//src/aro/train:__pkg__"],
-    deps = [
-        "//src/aro:geometry",
         "@pypi//torch",
     ],
 )
@@ -137,7 +125,7 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
-        ":deep_reasoning_templates",
+        "//src/aro:spec_parsing",
         "@pypi//numpy",
         "@pypi//tokenizers",
     ],
@@ -165,7 +153,6 @@ pyright_test(
     name = "pyright_test",
     deps = [
         ":babi_eval",
-        ":benchmarks",
         ":data",
         ":deep_reasoning",
         ":deep_reasoning_background",

@@ -14,7 +14,7 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
 from aro.qualify import measure_sim_invariance_breakdown
-from aro.train.modal_eval import build_eval_session
+from aro.train.eval_scaling import build_eval_session
 from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
 if TYPE_CHECKING:
@@ -139,35 +139,12 @@ def test_stage_b2_static_session_matrix_parity_fp64_and_fp32(name: str) -> None:
             m64, ids, disable_witness=dis_w, tols=(1e-12, 1e-12, 1e-12)
         )
 
-    # 2. Strict FP32 parity on identical weights, long-to-short cache reuse, causality, Sim(N), & op audit
+    # 2. Strict FP32 parity on identical weights, causality, Sim(N), & op audit
     m32 = deepcopy(m64).float().eval()
     sess32 = _assert_session_parity(
         m32, ids, disable_witness=False, tols=(1e-6, 2e-5, 5e-6)
     )
     _ = _assert_session_parity(m32, ids, disable_witness=True, tols=(1e-6, 2e-5, 5e-6))
-
-    reuse_st = sess32.allocate_decode_state(batch_size=2, capacity=10)
-    _ = sess32.prefill_points_into(ids[:, :9], reuse_st)
-    short_pts = sess32.prefill_points_into(ids[:, :3], reuse_st)
-    ref_short, _ = _eager_probs_and_lps(m32, ids[:, :4], disable_witness=False)
-    assert (
-        float(
-            (sess32.probs_from_points(short_pts).squeeze(1) - ref_short[:, 2])
-            .abs()
-            .max()
-            .item()
-        )
-        <= 5e-6
-    )
-    assert (
-        float(
-            (sess32.decode_step_probs(ids[:, 3:4], reuse_st) - ref_short[:, 3])
-            .abs()
-            .max()
-            .item()
-        )
-        <= 5e-6
-    )
 
     _, op_tail = audit_pure_forward_ops(
         lambda: sess32.forward_tail_probs(ids, n_tail=4), expected_dtype=torch.float32
@@ -200,8 +177,6 @@ def test_stage_b2_full_prefill_parity_and_unsupported_rejections() -> None:
     base_d = asdict(cfgs["ref"][0])
     for override in (
         {"use_gram_ffn": True},
-        {"witness_memory_mode": "affine_overwrite"},
-        {"witness_memory_mode": "delta_rule"},
         {"use_recursive_mediator": True},
     ):
         m_unsup = AROLanguageModel(
@@ -273,7 +248,6 @@ def test_stage_b2_compiled_static_session_parity() -> None:
             )
             <= 1e-5
         )
-        sess.compile_decode_step()
         p_pre, st = sess.prefill(ids[:, :4], max_capacity=8)
         assert float((p_pre - ref_probs[:, 3]).abs().max().item()) <= 1e-6
         for t in range(4, 8):

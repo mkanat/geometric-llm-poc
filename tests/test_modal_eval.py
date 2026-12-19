@@ -7,7 +7,7 @@ import math
 import shutil
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -24,7 +24,9 @@ from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
 from aro.train.modal_eval import (
     HeavyEvalConfig,
+    HeavyEvalJob,
     Stage3EvalConfig,
+    Stage3EvalJob,
     evaluate_full_observables,
     evaluate_heavy_batch,
     evaluate_rolling_long_context,
@@ -33,6 +35,10 @@ from aro.train.modal_eval import (
     run_modal_stage3_eval,
     summarize_distribution,
 )
+from tests.tiny_corpus import write_tiny_sota_v4_corpus
+
+if TYPE_CHECKING:
+    from aro.data.scaling_corpus import EvalSplitName
 
 _TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer_v2_lossless_4096.json"
 
@@ -228,8 +234,19 @@ def test_long_context_and_observables_input_guards() -> None:
             vocab_size=32, max_seq_len=32, d_model=8, n_layers=1, n_heads=2, ffn_mult=2
         )
     )
-    with pytest.raises(ValueError, match="non-empty"):
-        _ = evaluate_rolling_long_context(gpt, [], torch.device("cpu"))
+    # A single document has no distinct donor for the corrupted-context score.
+    for docs in ([], [list(range(1, 30))]):
+        with pytest.raises(ValueError, match="distinct donor"):
+            _ = evaluate_rolling_long_context(
+                gpt, docs, torch.device("cpu"), base_and_win=(8, 4)
+            )
+    with pytest.raises(ValueError, match="cannot fit"):
+        _ = evaluate_rolling_long_context(
+            gpt,
+            [list(range(1, 12)), list(range(2, 13))],
+            torch.device("cpu"),
+            base_and_win=(8, 4),
+        )
     # Geometric observables are only defined for ARO models.
     assert (
         evaluate_full_observables(
@@ -237,6 +254,94 @@ def test_long_context_and_observables_input_guards() -> None:
         )
         is None
     )
+
+
+def _doc_tail_nll(model: StandardGPTBaseline, seq: list[int], window: int) -> float:
+    with torch.no_grad():
+        lps = torch.log_softmax(
+            model.forward(torch.tensor([seq[:-1]])).double(), dim=-1
+        )[0, -window:]
+    tgt = torch.tensor(seq[-window:]).unsqueeze(-1)
+    return float(-lps.gather(-1, tgt).mean())
+
+
+def test_rolling_long_context_corrupts_from_a_distinct_donor_and_restores_mode() -> (
+    None
+):
+    seed_all(5)
+    gpt = StandardGPTBaseline(
+        GPTConfig(
+            vocab_size=32, max_seq_len=32, d_model=8, n_layers=1, n_heads=2, ffn_mult=2
+        )
+    ).double()
+    _ = gpt.train()
+    gen = torch.Generator().manual_seed(0)
+    docs = [
+        [int(t) for t in torch.randint(1, 32, (17,), generator=gen)] for _ in range(2)
+    ]
+    out = evaluate_rolling_long_context(
+        gpt, docs, torch.device("cpu"), base_and_win=(4, 4)
+    )
+    assert gpt.training
+    _ = gpt.eval()
+    # Full context is 16 tokens; its oldest 8 come from the other document's same positions.
+    corrupt = [
+        _doc_tail_nll(gpt, [*docs[1 - i][:8], *docs[i][8:]], 4) for i in range(2)
+    ]
+    full = [_doc_tail_nll(gpt, d, 4) for d in docs]
+    half = [_doc_tail_nll(gpt, d[-9:], 4) for d in docs]
+    assert out["context_len"] == 16
+    assert cast("list[float]", out["per_doc_corrupt"]) == pytest.approx(
+        corrupt, rel=1e-9
+    )
+    assert cast("list[float]", out["per_doc_full"]) == pytest.approx(full, rel=1e-9)
+    assert out["intact_half_nll"] == pytest.approx(sum(half) / 2, rel=1e-9)
+    assert out["g_distant"] == pytest.approx((sum(corrupt) - sum(full)) / 2, rel=1e-9)
+    lo, hi = cast("list[float]", out["g_distant_ci95"])
+    assert lo <= hi
+
+
+def test_payload_parsers_are_strict() -> None:
+    with pytest.raises(ValueError, match="Unknown HeavyEvalConfig keys"):
+        _ = HeavyEvalConfig.from_payload({"num_lm_target": 10})
+    with pytest.raises(ValueError, match="split_name"):
+        _ = HeavyEvalConfig.from_payload({"split_name": "fnial"})
+    assert HeavyEvalConfig.from_payload({"split_name": "final"}).split_name == "final"
+    with pytest.raises(ValueError, match="Unknown Stage3EvalConfig keys"):
+        _ = Stage3EvalConfig.from_payload({"num_group": 4})
+    with pytest.raises(ValueError, match="pool_split"):
+        _ = Stage3EvalConfig.from_payload({"pool_split": "tset"})
+    assert (
+        Stage3EvalConfig.from_payload(
+            {"strict_official_babi": "false"}
+        ).strict_official_babi
+        is False
+    )
+    assert (
+        Stage3EvalConfig.from_payload(
+            {"strict_official_babi": True}
+        ).strict_official_babi
+        is True
+    )
+    with pytest.raises(TypeError, match="strict_official_babi"):
+        _ = Stage3EvalConfig.from_payload({"strict_official_babi": 1})
+
+    job = HeavyEvalJob.from_payload(
+        {"key": "a", "ckpt_path": "x.pt", "run_lc128": "false", "run_geom": "TRUE"}
+    )
+    assert (job.run_131k, job.run_lc128, job.run_geom) == (True, False, True)
+    with pytest.raises(ValueError, match="Unknown heavy eval job keys"):
+        _ = HeavyEvalJob.from_payload(
+            {"key": "a", "ckpt_path": "x.pt", "run_lc12": True}
+        )
+    with pytest.raises(TypeError, match="run_swaps"):
+        _ = Stage3EvalJob.from_payload(
+            {"key": "a", "ckpt_path": "x.pt", "run_swaps": "yes"}
+        )
+    with pytest.raises(ValueError, match="Unknown Stage 3 eval job keys"):
+        _ = Stage3EvalJob.from_payload(
+            {"key": "a", "ckpt_path": "x.pt", "run_swap": True}
+        )
 
 
 def _assert_dev_panel_consistent(entry: dict[str, object], n_targets: int) -> None:
@@ -370,6 +475,25 @@ def test_heavy_eval_scores_partial_tail_and_skips_unavailable_inputs(
     )
     assert "pg19" not in _as_dict(res_no_pg["wb"])
 
+    # One qualifying long document has no corruption donor, so the panel is skipped, not faked.
+    res_one = evaluate_heavy_batch(
+        [{"key": "wb", "ckpt_path": str(p_wb), "run_131k": False, "run_lc128": True}],
+        data_root=data_root,
+        cfg=HeavyEvalConfig(
+            corpus_subdir="scaling_v1/tiny_fw",
+            tokenizer_relpath="scaling_v1/tok.json",
+            seq_len=16,
+            long_doc_len=37,
+            long_doc_max=1,
+            long_target_window=4,
+            obs_babi_count=0,
+        ),
+        device="cpu",
+    )
+    assert "distinct corruption donor" in str(
+        _as_dict(_as_dict(res_one["wb"])["lc128"])["skipped"]
+    )
+
 
 def test_heavy_eval_splits_documents_at_eod(
     eval_workspace: tuple[Path, Path, Path, Path, Path], tmp_path: Path
@@ -434,6 +558,61 @@ def test_heavy_eval_splits_documents_at_eod(
     entry = _as_dict(out["wb"])
     _assert_dev_panel_consistent(entry, 32)
     assert [cnt for cnt, _ in cast("list[list[float]]", entry["docs"])] == [16.0, 16.0]
+
+
+def test_heavy_eval_reads_sharded_v4_corpus_splits_and_long_docs(
+    tmp_path: Path,
+) -> None:
+    data_root = tmp_path / "data"
+    corpus_dir = data_root / "scaling_v4" / "tiny_v4"
+    vocab_size = write_tiny_sota_v4_corpus(corpus_dir)
+    seed_all(3)
+    gpt = StandardGPTBaseline(
+        GPTConfig(
+            vocab_size=vocab_size,
+            max_seq_len=32,
+            d_model=8,
+            n_layers=1,
+            n_heads=2,
+            ffn_mult=2,
+        )
+    )
+    ckpt = tmp_path / "gpt.pt"
+    torch.save(
+        {
+            "model_kind": "gpt",
+            "model_cfg": asdict(gpt.cfg),
+            "state_dict": gpt.state_dict(),
+        },
+        ckpt,
+    )
+
+    def _run(split_name: EvalSplitName) -> dict[str, object]:
+        out = evaluate_heavy_batch(
+            [{"key": "gpt", "ckpt_path": str(ckpt), "run_lc128": True}],
+            data_root=data_root,
+            cfg=HeavyEvalConfig(
+                corpus_subdir="scaling_v4/tiny_v4",
+                tokenizer_relpath="scaling_v4/tiny_v4/tokenizer.json",
+                split_name=split_name,
+                num_lm_targets=64,
+                seq_len=16,
+                long_doc_len=9,
+                long_doc_max=4,
+                long_target_window=4,
+                obs_babi_count=0,
+            ),
+            device="cpu",
+        )
+        return _as_dict(out["gpt"])
+
+    dev_e, final_e = _run("dev"), _run("final")
+    _assert_dev_panel_consistent(dev_e, 64)
+    _assert_dev_panel_consistent(final_e, 64)
+    # The two splits hold different held-out documents.
+    assert dev_e["dev_nll"] != final_e["dev_nll"]
+    # The single long document in eval/long_docs.json was read; it has no corruption donor.
+    assert "distinct corruption donor" in str(_as_dict(dev_e["lc128"])["skipped"])
 
 
 @pytest.fixture(scope="module")

@@ -11,6 +11,7 @@ from torch import nn
 from torch.nn import functional as fn
 
 from aro.geometry import work_float_dtype
+from aro.inference import document_starts
 from aro.models.config_dict import config_from_dict
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_next_token
 
@@ -31,6 +32,12 @@ class GPTConfig:
     n_heads: int = 6
     ffn_mult: int = 4
     dropout: float = 0.0
+    eod_token_id: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the optional packed-document separator."""
+        if self.eod_token_id is not None and not 0 <= self.eod_token_id < self.vocab_size:
+            raise ValueError("eod_token_id outside vocabulary")
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> GPTConfig:
@@ -76,24 +83,28 @@ class GPTAttentionDiagnostics:
 
 @dataclass(frozen=True, slots=True)
 class _TransformerBlockConfig:
-    """Configuration for a standard Transformer block."""
+    """Configuration for a causal RoPE Transformer block."""
 
     d_model: int
     n_heads: int
     ffn_dim: int
-    causal: bool = False
-    use_rope: bool = False
     dropout: float = 0.0
+
+
+def _document_causal_mask(token_ids: Tensor, eod_token_id: int) -> Tensor:
+    """Return `(B, 1, L, L)` keys each query may attend: causal and within its own document."""
+    starts = document_starts(token_ids, eod_token_id)
+    pos = torch.arange(token_ids.shape[1], device=token_ids.device)
+    keys = pos.view(1, 1, -1)
+    return ((keys <= pos.view(1, -1, 1)) & (keys >= starts.unsqueeze(-1))).unsqueeze(1)
 
 
 @final
 class _StandardTransformerBlock(nn.Module):
-    """Pre-RMSNorm multi-head dot-product attention + SwiGLU FFN block."""
+    """Pre-RMSNorm causal multi-head RoPE dot-product attention + SwiGLU FFN block."""
 
     n_heads: int
     head_dim: int
-    causal: bool
-    use_rope: bool
     dropout_p: float
     norm1: TypedRMSNorm
     w_qkv: TypedLinear
@@ -107,8 +118,6 @@ class _StandardTransformerBlock(nn.Module):
         super().__init__()
         self.n_heads = cfg.n_heads
         self.head_dim = cfg.d_model // cfg.n_heads
-        self.causal = cfg.causal
-        self.use_rope = cfg.use_rope
         self.dropout_p = cfg.dropout
 
         self.norm1 = TypedRMSNorm(cfg.d_model)
@@ -126,13 +135,10 @@ class _StandardTransformerBlock(nn.Module):
         q = qkv[:, :, 0].permute(0, 2, 1, 3)
         k = qkv[:, :, 1].permute(0, 2, 1, 3)
         v = qkv[:, :, 2].permute(0, 2, 1, 3)
-        if self.use_rope:
-            cos, sin = _build_rope_cache(seq_len, self.head_dim, x.device, q.dtype)
-            q = _apply_rope(q, cos, sin)
-            k = _apply_rope(k, cos, sin)
-        return q, k, v
+        cos, sin = _build_rope_cache(seq_len, self.head_dim, x.device, q.dtype)
+        return _apply_rope(q, cos, sin), _apply_rope(k, cos, sin), v
 
-    def _attention_delta(self, x: Tensor) -> Tensor:
+    def _attention_delta(self, x: Tensor, doc_mask: Tensor | None) -> Tensor:
         """Compute Pre-RMSNorm multi-head attention residual delta."""
         batch, seq_len, d_model = x.shape
         q, k, v = self._compute_qkv(x)
@@ -140,24 +146,29 @@ class _StandardTransformerBlock(nn.Module):
             q,
             k,
             v,
+            attn_mask=doc_mask,
             dropout_p=self.dropout_p if self.training else 0.0,
-            is_causal=self.causal,
+            is_causal=doc_mask is None,
         )
         return self.w_o.forward(attn_out.permute(0, 2, 1, 3).reshape(batch, seq_len, d_model))
 
     @torch.no_grad()
-    def attention_alpha_and_sdpa_diff(self, x: Tensor) -> tuple[Tensor, float, float, float]:
+    def attention_alpha_and_sdpa_diff(
+        self, x: Tensor, doc_mask: Tensor | None = None
+    ) -> tuple[Tensor, float, float, float]:
         """Return `(alpha, attn_abs_diff, attn_rel_diff, sdpa_ref_max_abs)` on identical `(q, k, v)`."""
         seq_len = x.shape[1]
         q, k, v = self._compute_qkv(x)
-        sdpa_out = fn.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=self.causal)
+        sdpa_out = fn.scaled_dot_product_attention(
+            q, k, v, attn_mask=doc_mask, dropout_p=0.0, is_causal=doc_mask is None
+        )
         scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(float(self.head_dim)))
-        if self.causal:
-            mask = torch.triu(
-                torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool), diagonal=1
-            )
-            scores = scores.masked_fill(mask.view(1, 1, seq_len, seq_len), float("-inf"))
-        alpha = torch.softmax(scores, dim=-1)
+        allowed = (
+            torch.ones((seq_len, seq_len), device=x.device, dtype=torch.bool).tril()
+            if doc_mask is None
+            else doc_mask
+        )
+        alpha = torch.softmax(scores.masked_fill(~allowed, float("-inf")), dim=-1)
         manual_out = torch.matmul(alpha, v)
         if not (
             bool(torch.isfinite(sdpa_out).all().item())
@@ -169,16 +180,13 @@ class _StandardTransformerBlock(nn.Module):
         ref_max = float(sdpa_out.abs().max().item())
         return alpha, abs_d, abs_d / max(1e-12, ref_max), ref_max
 
-    @torch.no_grad()
-    def forward_with_alpha(self, x: Tensor) -> tuple[Tensor, Tensor]:
-        """Run evaluation block forward and also return exact post-RoPE attention weights `(B, H, L, L)`."""
-        alpha, _, _, _ = self.attention_alpha_and_sdpa_diff(x)
-        return self.forward(x), alpha
-
     @override
-    def forward(self, x: Tensor) -> Tensor:
-        """Run Pre-RMSNorm attention and SwiGLU residual update on `(B, L, D)`."""
-        mid = x + self._attention_delta(x)
+    def forward(self, x: Tensor, doc_mask: Tensor | None = None) -> Tensor:
+        """Run Pre-RMSNorm attention and SwiGLU residual update on `(B, L, D)`.
+
+        `doc_mask` `(B, 1, L, L)` replaces the plain causal mask for packed documents.
+        """
+        mid = x + self._attention_delta(x, doc_mask)
         a, b = self.w12.forward(self.norm2.forward(mid)).chunk(2, dim=-1)
         ff = self.w3.forward(fn.silu(a) * b)
         if self.training and self.dropout_p > 0.0:
@@ -187,145 +195,12 @@ class _StandardTransformerBlock(nn.Module):
 
 
 @final
-class TransformerGeometricBaseline(nn.Module):
-    """Standard Transformer baseline for geometric construction tasks."""
-
-    in_proj: TypedLinear
-    query_token: nn.Parameter
-    _typed_layers: list[_StandardTransformerBlock]
-    layers: nn.ModuleList
-    norm_out: TypedRMSNorm
-    out_proj: TypedLinear
-
-    def __init__(
-        self,
-        spatial_dim: int,
-        d_model: int = 64,
-        n_layers: int = 3,
-        n_heads: int = 4,
-    ) -> None:
-        """Initialize standard Transformer geometric constructor."""
-        super().__init__()
-        self.in_proj = TypedLinear(spatial_dim, d_model)
-        self.query_token = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
-        blk_cfg = _TransformerBlockConfig(
-            d_model=d_model, n_heads=n_heads, ffn_dim=2 * d_model, causal=False, use_rope=False
-        )
-        self._typed_layers = [_StandardTransformerBlock(blk_cfg) for _ in range(n_layers)]
-        self.layers = nn.ModuleList(self._typed_layers)
-        self.norm_out = TypedRMSNorm(d_model)
-        self.out_proj = TypedLinear(d_model, spatial_dim)
-
-    @override
-    def forward(self, pts: Tensor) -> Tensor:
-        """Predict target point `(B, N)` from `pts: (B, n, N)`."""
-        batch = pts.shape[0]
-        h = self.in_proj.forward(pts)
-        q = self.query_token.expand(batch, 1, -1)
-        h = torch.cat([h, q], dim=1)
-        for layer in self._typed_layers:
-            h = layer.forward(h)
-        return self.out_proj.forward(self.norm_out.forward(h[:, -1, :]))
-
-
-@final
-class BilinearKGBaseline(nn.Module):
-    """Standard asymmetric Q*K^T knowledge-graph baseline (exhibits Reversal Curse)."""
-
-    entities: nn.Parameter
-    w_q: nn.Parameter
-    w_k: nn.Parameter
-
-    def __init__(
-        self,
-        num_entities: int,
-        num_relations: int,
-        spatial_dim: int = 16,
-    ) -> None:
-        """Initialize asymmetric per-relation query/key projections."""
-        super().__init__()
-        self.entities = nn.Parameter(torch.randn(num_entities, spatial_dim) * 0.5)
-        scale = 1.0 / math.sqrt(spatial_dim)
-        self.w_q = nn.Parameter(torch.randn(num_relations, spatial_dim, spatial_dim) * scale)
-        self.w_k = nn.Parameter(torch.randn(num_relations, spatial_dim, spatial_dim) * scale)
-
-    def query_logits(
-        self,
-        src_ids: Tensor,
-        rel_ids: Tensor,
-        *,
-        reverse: bool = False,
-    ) -> Tensor:
-        """Score all candidate entities via asymmetric bilinear attention."""
-        src = self.entities[src_ids]
-        wq = self.w_k[rel_ids] if reverse else self.w_q[rel_ids]
-        wk = self.w_q[rel_ids] if reverse else self.w_k[rel_ids]
-        q = torch.einsum("bij,bj->bi", wq, src)
-        keys = torch.einsum("bij,vj->bvi", wk, self.entities)
-        return torch.einsum("bvi,bi->bv", keys, q)
-
-
-@final
-class StandardSoupForestsBaseline(nn.Module):
-    """Unconstrained linear/MLP baseline without orthogonal frame enforcement."""
-
-    net_w1: TypedLinear
-    net_w2: TypedLinear
-
-    def __init__(self, spatial_dim: int, num_factors: int) -> None:
-        """Initialize unconstrained 2-layer MLP for multi-factor classification."""
-        super().__init__()
-        hid = max(16, 2 * spatial_dim)
-        self.net_w1 = TypedLinear(spatial_dim, hid)
-        self.net_w2 = TypedLinear(hid, num_factors)
-
-    @override
-    def forward(self, x: Tensor) -> Tensor:
-        """Return factor logits `(B, K)` without orthogonality guarantees."""
-        return self.net_w2.forward(fn.gelu(self.net_w1.forward(x)))
-
-
-@final
-class StandardEntityBinder(nn.Module):
-    """Standard Transformer encoder baseline for long-context entity binding."""
-
-    token_emb: nn.Parameter
-    _typed_layers: list[_StandardTransformerBlock]
-    layers: nn.ModuleList
-    norm_out: TypedRMSNorm
-    head: TypedLinear
-
-    def __init__(
-        self,
-        num_tokens: int,
-        num_classes: int,
-        d_model: int = 96,
-        n_layers: int = 3,
-        n_heads: int = 4,
-    ) -> None:
-        """Initialize standard RoPE Transformer encoder for entity binding."""
-        super().__init__()
-        self.token_emb = nn.Parameter(torch.randn(num_tokens, d_model) * 0.05)
-        blk_cfg = _TransformerBlockConfig(
-            d_model=d_model, n_heads=n_heads, ffn_dim=2 * d_model, causal=False, use_rope=True
-        )
-        self._typed_layers = [_StandardTransformerBlock(blk_cfg) for _ in range(n_layers)]
-        self.layers = nn.ModuleList(self._typed_layers)
-        self.norm_out = TypedRMSNorm(d_model)
-        self.head = TypedLinear(d_model, num_classes)
-
-    @override
-    def forward(self, token_ids: Tensor) -> Tensor:
-        """Return class logits `(B, num_classes)` from the final query token."""
-        h = self.token_emb[token_ids]
-        for layer in self._typed_layers:
-            h = layer.forward(h)
-        return self.head.forward(self.norm_out.forward(h[:, -1, :]))
-
-
-@final
 class StandardGPTBaseline(nn.Module):
-    """Modern Pre-RMSNorm + RoPE + SwiGLU causal GPT baseline matched to ARO-LM."""
+    """Modern Pre-RMSNorm + RoPE + SwiGLU causal GPT baseline matched to ARO-LM.
+
+    With `eod_token_id` set, attention is confined to each packed document using the same
+    boundaries as `AROLanguageModel`: every EOD and the token after it open a new document.
+    """
 
     cfg: GPTConfig
     token_emb: nn.Parameter
@@ -342,20 +217,24 @@ class StandardGPTBaseline(nn.Module):
             d_model=cfg.d_model,
             n_heads=cfg.n_heads,
             ffn_dim=cfg.d_model * cfg.ffn_mult,
-            causal=True,
-            use_rope=True,
             dropout=cfg.dropout,
         )
         self._typed_layers = [_StandardTransformerBlock(blk_cfg) for _ in range(cfg.n_layers)]
         self.layers = nn.ModuleList(self._typed_layers)
         self.norm_out = TypedRMSNorm(cfg.d_model)
 
+    def _doc_mask(self, token_ids: Tensor) -> Tensor | None:
+        if self.cfg.eod_token_id is None:
+            return None
+        return _document_causal_mask(token_ids, self.cfg.eod_token_id)
+
     @override
     def forward(self, token_ids: Tensor) -> Tensor:
         """Compute next-token dot-product logits `(B, L, V)`."""
+        doc_mask = self._doc_mask(token_ids)
         h = self.token_emb[token_ids]
         for layer in self._typed_layers:
-            h = layer.forward(h)
+            h = layer.forward(h, doc_mask)
         h_out = self.norm_out.forward(h)
         return fn.linear(h_out, self.token_emb)
 
@@ -368,42 +247,29 @@ class StandardGPTBaseline(nn.Module):
         was_train = self.training
         _ = self.eval()
         try:
+            doc_mask = self._doc_mask(token_ids)
             h_ref = self.token_emb[token_ids]
             alphas: list[Tensor] = []
-            abs_diffs: list[float] = []
-            rel_diffs: list[float] = []
-            ref_maxes: list[float] = []
+            diffs: list[list[float]] = []
             for layer in self._typed_layers:
-                alpha, abs_d, rel_d, ref_m = layer.attention_alpha_and_sdpa_diff(h_ref)
+                alpha, *layer_diffs = layer.attention_alpha_and_sdpa_diff(h_ref, doc_mask)
                 alphas.append(alpha)
-                abs_diffs.append(abs_d)
-                rel_diffs.append(rel_d)
-                ref_maxes.append(ref_m)
-                h_ref = layer.forward(h_ref)
+                diffs.append(layer_diffs)
+                h_ref = layer.forward(h_ref, doc_mask)
             ref_logits = fn.linear(self.norm_out.forward(h_ref), self.token_emb)
             logits_ok = bool(torch.isfinite(ref_logits).all().item())
-            max_abs = max(abs_diffs, default=0.0) if logits_ok else float("inf")
-            max_rel = max(rel_diffs, default=0.0) if logits_ok else float("inf")
+            abs_diffs, rel_diffs, ref_maxes = (tuple(d[i] for d in diffs) for i in range(3))
             return GPTAttentionDiagnostics(
                 logits=ref_logits,
                 alphas=tuple(alphas),
-                max_attn_abs_diff=max_abs,
-                max_attn_rel_diff=max_rel,
-                per_layer_attn_abs_diff=tuple(abs_diffs),
-                per_layer_attn_rel_diff=tuple(rel_diffs),
-                per_layer_attn_ref_max_abs=tuple(ref_maxes),
+                max_attn_abs_diff=max(abs_diffs, default=0.0) if logits_ok else float("inf"),
+                max_attn_rel_diff=max(rel_diffs, default=0.0) if logits_ok else float("inf"),
+                per_layer_attn_abs_diff=abs_diffs,
+                per_layer_attn_rel_diff=rel_diffs,
+                per_layer_attn_ref_max_abs=ref_maxes,
             )
         finally:
             _ = self.train(was_train)
-
-    @torch.no_grad()
-    def forward_with_attention_diagnostics(
-        self,
-        token_ids: Tensor,
-    ) -> tuple[Tensor, tuple[Tensor, ...], float]:
-        """Return `(ref_logits, per_layer_alphas, max_sdpa_attn_abs_diff)` in eval mode."""
-        det = self.forward_with_attention_diagnostics_detailed(token_ids)
-        return det.logits, det.alphas, det.max_attn_abs_diff
 
     @torch.no_grad()
     def generate(

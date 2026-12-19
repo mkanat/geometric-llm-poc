@@ -197,17 +197,17 @@ def test_cli_triangle_reports_metric_distances(
             "--a",
             "apple",
             "--b",
-            "banana",
+            "an",
             "--c",
-            "zebra",
+            "e",
         ]
     )
     out = capsys.readouterr().out
     model = load_checkpoint(aro_ckpt).model
     assert isinstance(model, AROLanguageModel)
     tok = Tokenizer.from_file(str(tok_path))
-    ia, ib, ic = (tok.encode(w).ids[0] for w in ("apple", "banana", "zebra"))
-    d_ab = float(_findall(r"d\(apple, banana\) = ([0-9.]+)", out)[0])
+    ia, ib, ic = (tok.encode(w).ids[0] for w in ("apple", "an", "e"))
+    d_ab = float(_findall(r"d\(apple, an\) = ([0-9.]+)", out)[0])
     assert d_ab == pytest.approx(model.token_distance(ia, ib), abs=1e-4)
     ordering = [
         float(v)
@@ -254,7 +254,7 @@ def test_cli_check_order_infers_chain_and_detects_cycle(
         [
             "check-order",
             "--edges",
-            "Alice<Bob, ,Bob<Carol",
+            "Alice<Bob, Bob < Carol",
             "--dim",
             "6",
             "--steps",
@@ -267,3 +267,41 @@ def test_cli_check_order_infers_chain_and_detects_cycle(
     assert "CONTRADICTION DETECTED" in check_order_premises(
         "Alice<Bob,Bob<Zed,Zed<Alice", spatial_dim=6, steps=60
     )
+
+
+@pytest.mark.parametrize("edges", ["a<b<c", "a>b", "", "a<b,", "a<", "<b", "a<b,c"])
+def test_cli_check_order_rejects_malformed_premises(
+    edges: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["check-order", "--edges", edges, "--steps", "1"])
+    assert exc.value.code == 2
+    assert "expected 'name<name'" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="expected 'name<name'"):
+        _ = check_order_premises(edges, steps=1)
+
+
+def test_cli_triangle_rejects_multi_token_words(
+    cli_assets: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    tok_path, aro_ckpt, _ = cli_assets
+    word = "zebra apple"
+    assert len(Tokenizer.from_file(str(tok_path)).encode(word).ids) > 1
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "triangle",
+                "--checkpoint",
+                str(aro_ckpt),
+                "--tokenizer",
+                str(tok_path),
+                "--a",
+                "apple",
+                "--b",
+                word,
+                "--c",
+                "zebra",
+            ]
+        )
+    assert exc.value.code == 2
+    assert "must be single tokens" in capsys.readouterr().err

@@ -13,7 +13,11 @@ import torch
 from tokenizers import Tokenizer
 
 from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
-from aro.data.scaling_corpus import PackedCorpusConfig, pack_document_corpus
+from aro.data.scaling_corpus import (
+    PackedCorpusConfig,
+    load_long_documents,
+    pack_document_corpus,
+)
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.models.checkpoint import load_checkpoint
@@ -24,20 +28,23 @@ from aro.train.eval_scaling import (
     FastLMPanelConfig,
     LongContextConfig,
     TierBSnapshotConfig,
+    corrupt_oldest_half,
     evaluate_doc_long_context,
     evaluate_fast_lm_panel,
-    evaluate_subspace_pruning,
     evaluate_suite_batched_fast,
     main,
     measure_geometric_observables,
     run_tier_b_snapshot,
+    score_long_context,
+    score_rolling_base,
 )
 from aro.train.scaling_runner import ScalingJobSpec, save_inference_checkpoint
 from aro.train.train_lm import load_token_tensor
+from tests.tiny_corpus import write_tiny_sota_v4_corpus
 
 if TYPE_CHECKING:
     from aro.data.scaling_corpus import PackedCorpusManifest
-    from aro.train.scaling_runner import ModelKind
+    from aro.spec_parsing import ModelKind
 
 _TOKENIZER_PATH = Path(__file__).parent / "testdata" / "tokenizer.json"
 
@@ -99,6 +106,14 @@ def _tiny_gpt(vocab_size: int) -> StandardGPTBaseline:
 
 def _ints(t: torch.Tensor) -> list[int]:
     return [int(v) for v in t.reshape(-1)]
+
+
+def _long_docs(corpus_dir: Path, manifest: PackedCorpusManifest) -> list[list[int]]:
+    return [list(d.token_ids) for d in load_long_documents(corpus_dir, manifest)]
+
+
+def _split(manifest: PackedCorpusManifest) -> tuple[int, int]:
+    return manifest.dev.num_tokens, manifest.dev.num_utf8_bytes
 
 
 def _direct_log_probs(
@@ -285,7 +300,7 @@ def test_fast_lm_panel_scores_first_targets_exactly(
     rep = evaluate_fast_lm_panel(
         model,
         dev_data,
-        manifest,
+        _split(manifest),
         FastLMPanelConfig(
             num_targets=n_targets,
             seq_len=seq_len,
@@ -317,14 +332,14 @@ def test_fast_lm_panel_dynamic_buckets_report_zero_for_empty_buckets(
 
     # A single observed token is "frequent", leaving the rare bucket empty.
     const = evaluate_fast_lm_panel(
-        model, torch.full((33,), 7, dtype=torch.long), manifest, small
+        model, torch.full((33,), 7, dtype=torch.long), _split(manifest), small
     )
     assert const.rare_token_nll == pytest.approx(0.0, abs=0.0)
     assert const.freq_token_nll == pytest.approx(const.mean_nll, rel=1e-9)
 
     # Tokens seen once are rare; the scored prefix contains no frequent tokens.
     rare_first = torch.cat([torch.arange(1, 18), torch.arange(100, 600).repeat(5)])
-    rare = evaluate_fast_lm_panel(model, rare_first, manifest, small)
+    rare = evaluate_fast_lm_panel(model, rare_first, _split(manifest), small)
     assert rare.freq_token_nll == pytest.approx(0.0, abs=0.0)
     assert rare.rare_token_nll == pytest.approx(rare.mean_nll, rel=1e-9)
 
@@ -342,7 +357,7 @@ def test_fast_lm_panel_short_dev_tail_and_exact_bytes(
     rep = evaluate_fast_lm_panel(
         model,
         short,
-        manifest,
+        _split(manifest),
         FastLMPanelConfig(num_targets=9, seq_len=16, token_byte_lengths=two_bytes),
     )
     expected = _tail_nll(model, _ints(short[:-1]), _ints(short[1:]))
@@ -355,7 +370,7 @@ def test_fast_lm_panel_short_dev_tail_and_exact_bytes(
         _ = evaluate_fast_lm_panel(
             model,
             short,
-            manifest,
+            _split(manifest),
             FastLMPanelConfig(num_targets=32, seq_len=16, token_byte_lengths=two_bytes),
         )
 
@@ -363,7 +378,7 @@ def test_fast_lm_panel_short_dev_tail_and_exact_bytes(
 @pytest.mark.parametrize(
     ("use_recursive", "use_gram_ffn"), [(False, False), (True, False), (False, True)]
 )
-def test_doc_long_context_intact_nll_matches_direct_scoring(
+def test_doc_long_context_matches_direct_scoring(
     tok: Tokenizer,
     eval_corpus: tuple[Path, PackedCorpusManifest],
     *,
@@ -377,66 +392,160 @@ def test_doc_long_context_intact_nll_matches_direct_scoring(
         seed_all(11)
         model = AROLanguageModel(replace(model.cfg, use_gram_ffn=True)).eval()
     assert model.supports_static_session == (not use_recursive and not use_gram_ffn)
-    long_path = corpus_dir / "long_docs.json"
     lengths, window = (16, 32), 8
     rep = evaluate_doc_long_context(
         model,
-        long_path,
-        manifest,
+        _long_docs(corpus_dir, manifest),
+        _split(manifest),
         LongContextConfig(lengths=lengths, target_window=window, max_docs=2),
     )
-    docs = [
-        [int(t) for t in cast("list[int]", d["token_ids"])][: max(lengths) + 1]
-        for d in cast(
-            "list[dict[str, object]]", json.loads(long_path.read_text(encoding="utf-8"))
-        )[:2]
-    ]
+    docs = [d[: max(lengths) + 1] for d in _long_docs(corpus_dir, manifest)[:2]]
     assert rep.num_docs == 2
     assert rep.total_targets == 2 * window
+
+    def _mean_tail_nll(windows: list[list[int]]) -> float:
+        return sum(
+            float(_tail_nll(model, w[:-1], w[-window:]).double().mean())
+            for w in windows
+        ) / len(windows)
+
     for res in rep.results:
-        expected = sum(
-            float(
-                _tail_nll(model, d[-(res.context_len + 1) : -1], d[-window:])
-                .double()
-                .mean()
-            )
-            for d in docs
-        ) / len(docs)
-        assert res.intact_nll == pytest.approx(expected, rel=1e-5)
+        intact = _mean_tail_nll([d[-(res.context_len + 1) :] for d in docs])
+        assert res.intact_nll == pytest.approx(intact, rel=1e-5)
         assert res.g_context == pytest.approx(rep.base_nll - res.intact_nll, abs=1e-12)
     # The shortest length is the baseline, so it has no distant prefix to corrupt.
     assert rep.results[0].g_distant == pytest.approx(0.0, abs=1e-12)
+    # At L=32 each document's oldest 16 window tokens come from the other document.
+    swapped = [[*docs[1][:16], *docs[0][16:]], [*docs[0][:16], *docs[1][16:]]]
+    assert rep.results[1].corrupted_nll == pytest.approx(
+        _mean_tail_nll(swapped), rel=1e-5
+    )
+    # Every target is predicted from exactly 16 preceding tokens in the rolling baseline.
+    base = sum(
+        float(_tail_nll(model, d[t - 16 : t], [d[t]]).double().sum())
+        for d in docs
+        for t in range(25, 33)
+    ) / (2 * window)
+    assert rep.base_nll == pytest.approx(base, rel=1e-5)
+
+
+def test_corruption_never_uses_a_document_as_its_own_donor() -> None:
+    docs = [[1, 2, 3, 4, 5, 6], [11, 12, 13, 14, 15, 16], [21, 22, 23, 24, 25, 26]]
+    # Each final 5-token window takes its oldest 2 tokens from the next document's same positions.
+    assert corrupt_oldest_half(docs, 4) == [
+        [12, 13, 4, 5, 6],
+        [22, 23, 14, 15, 16],
+        [2, 3, 24, 25, 26],
+    ]
+    with pytest.raises(ValueError, match="distinct donor"):
+        _ = corrupt_oldest_half(docs[:1], 4)
+    model = _tiny_aro(32, use_recursive=False)
+    with pytest.raises(ValueError, match="distinct donor"):
+        _ = score_long_context(model, docs[:1], (4,), 2, corrupt=True)
+    # Without corruption a single document is fine.
+    (single,) = score_long_context(model, docs[:1], (4,), 2)
+    assert single.corrupted is None
+    assert single.intact.shape == (1,)
+
+
+@pytest.mark.parametrize(
+    ("docs", "lens", "window", "match"),
+    [
+        ([], (4,), 2, "non-empty"),
+        ([[1, 2, 3, 4, 5, 6]], (4,), 5, "target_window"),
+        ([[1, 2, 3, 4, 5, 6]], (4,), 0, "target_window"),
+        ([[1, 2, 3, 4, 5, 6], [1, 2, 3]], (4,), 2, "Every document needs >= 5 tokens"),
+    ],
+)
+def test_long_context_scoring_rejects_windows_that_do_not_fit(
+    docs: list[list[int]], lens: tuple[int, ...], window: int, match: str
+) -> None:
+    model = _tiny_aro(32, use_recursive=False)
+    with pytest.raises(ValueError, match=match):
+        _ = score_long_context(model, docs, lens, window)
+    with pytest.raises(ValueError, match="rolling baseline"):
+        _ = score_rolling_base(model, [[1, 2, 3, 4, 5, 6]], 4, 3)
 
 
 def test_doc_long_context_skips_short_docs_and_caps_doc_count(
-    tok: Tokenizer, eval_corpus: tuple[Path, PackedCorpusManifest], tmp_path: Path
+    tok: Tokenizer, eval_corpus: tuple[Path, PackedCorpusManifest]
 ) -> None:
     corpus_dir, manifest = eval_corpus
     model = _tiny_aro(tok.get_vocab_size(), use_recursive=False)
-    long_path = corpus_dir / "long_docs.json"
+    orig_docs = _long_docs(corpus_dir, manifest)
+    assert len(orig_docs) >= 3
     lcfg = LongContextConfig(lengths=(16, 32), target_window=8, max_docs=2)
-    assert evaluate_doc_long_context(model, long_path, manifest, lcfg).num_docs == 2
-    one_doc_cfg = LongContextConfig(lengths=(16, 32), target_window=8, max_docs=1)
     assert (
-        evaluate_doc_long_context(model, long_path, manifest, one_doc_cfg).num_docs == 1
+        evaluate_doc_long_context(model, orig_docs, _split(manifest), lcfg).num_docs
+        == 2
     )
+    mixed = [[1, 2, 3, 4, 5], *orig_docs[:2]]
+    assert evaluate_doc_long_context(model, mixed, _split(manifest), lcfg).num_docs == 2
 
-    orig_docs = cast(
-        "list[dict[str, object]]", json.loads(long_path.read_text(encoding="utf-8"))
+    # Corrupted context at L=32 needs a second document as donor.
+    with pytest.raises(ValueError, match="distinct donor"):
+        _ = evaluate_doc_long_context(model, mixed[:2], _split(manifest), lcfg)
+    # A baseline-only configuration has nothing to corrupt and scores one document.
+    single = LongContextConfig(lengths=(16,), target_window=1, max_docs=1)
+    assert (
+        evaluate_doc_long_context(model, orig_docs, _split(manifest), single).num_docs
+        == 1
     )
-    mixed_path = tmp_path / "mixed_long.json"
-    short_doc = {
-        "doc_id": 99,
-        "num_tokens": 5,
-        "num_utf8_bytes": 5,
-        "token_ids": [1, 2, 3, 4, 5],
-    }
-    _ = mixed_path.write_text(json.dumps([short_doc, *orig_docs[:1]]), encoding="utf-8")
-    assert evaluate_doc_long_context(model, mixed_path, manifest, lcfg).num_docs == 1
 
     # The default lengths reach 1024 tokens, which none of the tiny documents have.
     with pytest.raises(ValueError, match="No documents"):
-        _ = evaluate_doc_long_context(model, long_path, manifest)
+        _ = evaluate_doc_long_context(model, orig_docs, _split(manifest))
+
+
+@pytest.mark.parametrize(
+    ("lengths", "window", "max_docs"),
+    [
+        ((), 8, 1),
+        ((32, 16), 8, 1),
+        ((0, 16), 1, 1),
+        ((32,), 16, 1),
+        ((16, 32), 17, 1),
+        ((16, 32), 0, 1),
+        ((16, 32), 8, 0),
+    ],
+)
+def test_long_context_config_rejects_windows_that_do_not_fit(
+    lengths: tuple[int, ...], window: int, max_docs: int
+) -> None:
+    with pytest.raises(ValueError, match=r"lengths|target_window|max_docs"):
+        _ = LongContextConfig(lengths=lengths, target_window=window, max_docs=max_docs)
+
+
+def test_eval_helpers_restore_training_mode(
+    tok: Tokenizer, eval_corpus: tuple[Path, PackedCorpusManifest]
+) -> None:
+    corpus_dir, manifest = eval_corpus
+    dev_data = load_token_tensor(corpus_dir / manifest.dev.filename).to(torch.long)
+    model = _tiny_aro(tok.get_vocab_size(), use_recursive=True).train()
+    suite = build_deep_reasoning_suite(
+        DeepSuiteConfig(family="atomic", pool_split="dev", num_groups=1, difficulty=1),
+        tok,
+    )
+    _ = evaluate_fast_lm_panel(
+        model, dev_data, _split(manifest), FastLMPanelConfig(num_targets=16, seq_len=16)
+    )
+    assert model.training
+    _ = evaluate_doc_long_context(
+        model,
+        _long_docs(corpus_dir, manifest),
+        _split(manifest),
+        LongContextConfig(lengths=(16, 32), target_window=8, max_docs=2),
+    )
+    assert model.training
+    _ = evaluate_suite_batched_fast(model, tok, suite, batch_size=4)
+    assert model.training
+    _ = measure_geometric_observables(
+        model, dev_data[:32].view(2, 16), dev_data[1:33].view(2, 16)
+    )
+    assert model.training
+    _ = model.eval()
+    _ = evaluate_suite_batched_fast(model, tok, suite, batch_size=4)
+    assert not model.training
 
 
 def test_geometric_observables_invariants(
@@ -485,26 +594,6 @@ def test_geometric_observables_invariants(
     assert g_zero.prose_write_gate == pytest.approx(0.0, abs=0.0)
 
     assert measure_geometric_observables(_tiny_gpt(vocab_size), xb, yb) is None
-
-
-def test_subspace_pruning_full_rank_projection_is_lossless(
-    tok: Tokenizer, eval_corpus: tuple[Path, PackedCorpusManifest]
-) -> None:
-    corpus_dir, manifest = eval_corpus
-    dev_data = load_token_tensor(corpus_dir / manifest.dev.filename)
-    model = _tiny_aro(tok.get_vocab_size(), use_recursive=False)
-    full_dim = model.cfg.spatial_dim
-    pruned = evaluate_subspace_pruning(
-        model, dev_data, (2, full_dim), num_windows=2, seq_len=16
-    )
-    assert [p.keep_dim for p in pruned] == [2, full_dim]
-    assert pruned[1].principal_delta == pytest.approx(0.0, abs=1e-5)
-    assert pruned[1].random_delta == pytest.approx(0.0, abs=1e-5)
-    for bad_k in (0, full_dim + 1):
-        with pytest.raises(ValueError, match="keep_dim"):
-            _ = evaluate_subspace_pruning(
-                model, dev_data, (bad_k,), num_windows=2, seq_len=16
-            )
 
 
 def test_blend_recursive_output_requires_recursive_branch(tok: Tokenizer) -> None:
@@ -573,7 +662,7 @@ def test_tier_b_snapshot_writes_report_and_evaluates_available_babi(
             lm_seq_len=16,
             lm_batch_size=2,
             long_doc_lengths=(16, 32),
-            long_doc_max_docs=1,
+            long_doc_max_docs=2,
             long_doc_target_window=8,
             reasoning_groups=1,
             babi_dir=babi_dir,
@@ -588,11 +677,41 @@ def test_tier_b_snapshot_writes_report_and_evaluates_available_babi(
     assert snap.num_params == sum(p.numel() for p in aro_c.parameters())
     assert snap.lm_panel.num_targets == 32
     assert snap.long_context is not None
-    assert snap.long_context.num_docs == 1
+    assert snap.long_context.num_docs == 2
     assert snap.geometric is not None
     # Only the bAbI task whose file exists is evaluated.
     assert set(snap.babi) == {"qa1"}
     assert snap.babi["qa1"].num_examples == 1
+
+
+def test_tier_b_snapshot_reads_a_sharded_v4_corpus(
+    tok: Tokenizer, tmp_path: Path
+) -> None:
+    corpus_dir = tmp_path / "v4"
+    # The reasoning suites need the full test tokenizer; its vocabulary covers the corpus ids.
+    assert write_tiny_sota_v4_corpus(corpus_dir) <= tok.get_vocab_size()
+    gpt = _tiny_gpt(tok.get_vocab_size())
+    gpt_ckpt = tmp_path / "gpt.pt"
+    save_inference_checkpoint(
+        gpt_ckpt, gpt, ScalingJobSpec("gpt", "gpt", asdict(gpt.cfg), "c"), {"step": 1}
+    )
+    snap = run_tier_b_snapshot(
+        gpt_ckpt,
+        TierBSnapshotConfig(
+            corpus_dir=corpus_dir,
+            tokenizer_path=_TOKENIZER_PATH,
+            num_lm_targets=32,
+            lm_seq_len=16,
+            lm_batch_size=2,
+            long_doc_lengths=(8, 12),
+            long_doc_target_window=4,
+            reasoning_groups=1,
+        ),
+    )
+    assert snap.lm_panel.num_targets == 32
+    assert math.isfinite(snap.lm_panel.mean_nll)
+    # The v4 corpus stores one long document, and corruption needs a distinct donor.
+    assert snap.long_context is None
 
 
 def test_tier_b_snapshot_without_long_docs_and_cli(

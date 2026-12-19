@@ -173,8 +173,14 @@ def test_build_sota_corpus_sharded_blocks_compatible_with_strided_reader(  # noq
     }
     ext_raw = {
         "long_web": [
-            (" ".join(f"longdoc_{i}_word_{j}" for j in range(60)) + "\n", None, None)
-            for i in range(120)
+            ("Tiny.\n", "https://l.test/tiny", None),
+            # A doc too short for min_tokens must not claim its URL from a later full-length copy.
+            ("alpha beta gamma delta epsilon zeta eta theta iota kappa.\n", "https://l.test/page", None),
+            (" ".join(f"page_word_{j}" for j in range(60)) + "\n", "https://l.test/page", None),
+            *[
+                (" ".join(f"longdoc_{i}_word_{j}" for j in range(60)) + "\n", None, None)
+                for i in range(120)
+            ],
         ],
         "fresh_web": [
             (f"Fresh short extension doc {i} with numbers {i * 13}.\n", None, None)
@@ -191,6 +197,7 @@ def test_build_sota_corpus_sharded_blocks_compatible_with_strided_reader(  # noq
     )
     assert (tok_dir / "COMPLETE.json").is_file()
     assert summary.firewall.rejected_docs == 1
+    assert (summary.dedup_dropped_content, summary.dedup_dropped_url) == (1, 0)
     assert summary.main_tokens == 2048
     assert summary.main_shards >= 2
     assert summary.extension_tokens == 1024

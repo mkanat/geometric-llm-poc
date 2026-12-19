@@ -7,16 +7,19 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
+from tokenizers import Tokenizer
 
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.train.train_lm import (
     LMTrainConfig,
-    build_matched_lm_pair,
     evaluate_lm,
+    generate_samples,
     load_token_tensor,
     measure_lm_sim_invariance,
+    packed_dev_nll,
     train_language_model,
+    write_checkpoint,
 )
 from tests.tiny_corpus import write_tiny_corpus
 
@@ -214,14 +217,6 @@ def test_train_gpt_is_deterministic_and_samples_prompts(
     assert all(torch.equal(v, state_b[k]) for k, v in state_a.items())
 
 
-def test_matched_lm_pair_has_comparable_parameter_counts() -> None:
-    m_aro, m_gpt = build_matched_lm_pair(vocab_size=128, max_seq_len=32)
-    p_aro = sum(p.numel() for p in m_aro.parameters())
-    p_gpt = sum(p.numel() for p in m_gpt.parameters())
-    assert abs(p_aro - p_gpt) / max(p_aro, p_gpt) < 0.05
-    assert m_aro.cfg.vocab_size == m_gpt.cfg.vocab_size == 128
-
-
 def _write_u32(path: Path, values: list[int]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_bytes(b"".join(v.to_bytes(4, "little") for v in values))
@@ -291,3 +286,32 @@ def test_evaluate_lm_large_vocab_aro_matches_full_log_prob_loss(tmp_path: Path) 
             log_probs.reshape(-1, 5000), y.reshape(-1), already_log_probs=True
         )
     assert loss == pytest.approx(float(expected), rel=1e-5)
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_eval_helpers_leave_training_mode_unchanged(
+    tmp_path: Path, lm_corpus: tuple[Path, Path], *, training: bool
+) -> None:
+    bin_path, tok_path = lm_corpus
+    data = load_token_tensor(bin_path)
+    cfg = _lm_cfg(lm_corpus, tmp_path / "unused.pt")
+    tokenizer = Tokenizer.from_file(str(tok_path))
+    for model in (_tiny_gpt(), _tiny_aro(untie_output_emb=False)):
+        _ = model.train(training)
+        assert math.isfinite(
+            packed_dev_nll(model, data, n_batches=1, batch_size=2, seq_len=8)
+        )
+        assert model.training is training
+        assert math.isfinite(evaluate_lm(model, data, cfg))
+        assert model.training is training
+        _ = generate_samples(model, tokenizer, ["Once"], max_new_tokens=2)
+        assert model.training is training
+
+
+def test_write_checkpoint_never_leaves_a_torn_file(tmp_path: Path) -> None:
+    path = tmp_path / "run" / "resume_latest.pt"
+    write_checkpoint(path, {"global_step": 1})
+    with pytest.raises(Exception, match="lambda"):
+        write_checkpoint(path, {"global_step": 2, "bad": lambda: None})
+    assert sorted(p.name for p in path.parent.iterdir()) == ["resume_latest.pt"]
+    assert torch.load(path, weights_only=True) == {"global_step": 1}

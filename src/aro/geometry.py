@@ -23,12 +23,16 @@ if TYPE_CHECKING:
 type TimeRulerMode = Literal["linear", "log", "rational_subquad"]
 
 _STATIC_GEOM_CACHE: dict[tuple[object, ...], Tensor] = {}
-_MAX_STATIC_CACHE_ENTRIES = 128
+# Keys read while a CUDA graph was capturing. Replays read those buffers by address,
+# so they are never evicted (they are bounded by the distinct captured shapes).
+_GRAPH_PINNED_KEYS: set[tuple[object, ...]] = set()
+_MAX_STATIC_CACHE_ENTRIES = 1024
 
 
 def clear_static_geometry_cache() -> None:
-    """Clear shared read-only static geometry buffers."""
-    _STATIC_GEOM_CACHE.clear()
+    """Drop shared static geometry buffers, except any a captured CUDA graph may still read."""
+    for key in [k for k in _STATIC_GEOM_CACHE if k not in _GRAPH_PINNED_KEYS]:
+        del _STATIC_GEOM_CACHE[key]
 
 
 def _canonical_device(device: torch.device) -> torch.device:
@@ -38,13 +42,27 @@ def _canonical_device(device: torch.device) -> torch.device:
     return device
 
 
+def _graph_capturing(key: tuple[object, ...]) -> bool:
+    """Return whether an eager CUDA lookup of `key` is being recorded into a CUDA graph."""
+    return (
+        not torch.compiler.is_compiling()
+        and any(isinstance(x, torch.device) and x.type == "cuda" for x in key)
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
 def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -> Tensor:
     norm_key = tuple(_canonical_device(x) if isinstance(x, torch.device) else x for x in key)
     cached = _STATIC_GEOM_CACHE.get(norm_key)
+    if _graph_capturing(norm_key):
+        _GRAPH_PINNED_KEYS.add(norm_key)
     if cached is not None:
         return cached
     if len(_STATIC_GEOM_CACHE) >= _MAX_STATIC_CACHE_ENTRIES:
-        _STATIC_GEOM_CACHE.clear()
+        # Evict only the oldest unpinned buffer, never the whole cache.
+        oldest = next((k for k in _STATIC_GEOM_CACHE if k not in _GRAPH_PINNED_KEYS), None)
+        if oldest is not None:
+            del _STATIC_GEOM_CACHE[oldest]
     # Positional arg required: PyTorch 2.15 Dynamo asserts `torch.inference_mode` receives 0 kwargs.
     with torch.inference_mode(False), torch.no_grad():  # noqa: FBT003
         val = builder()
@@ -261,7 +279,7 @@ def zero_sum_contrast_matrix(
     # vocabulary points (zero external coordinate axes), we break symmetry with a fixed
     # zero-sum random contrast matrix (`seed=777`) before Gram-Schmidt orthogonalization.
     gen = torch.Generator().manual_seed(seed)
-    weights = torch.randn((num_axes, num_points), generator=gen, device="cpu")
+    weights = torch.randn((num_axes, num_points), generator=gen, device="cpu", dtype=torch.float32)
     centered = weights - weights.mean(dim=-1, keepdim=True)
     squared = (centered * centered).sum(dim=-1, keepdim=True)
     # CPU float32 sqrt can vary by one ULP across math libraries. Widen only
@@ -350,18 +368,6 @@ def measure_frame_conditioning_full(
         vocab_scale=v_scale,
         frame_method=frame_method,
     )
-
-
-@torch.no_grad()
-def measure_frame_conditioning(
-    emb: Tensor,
-    contrast_weights: Tensor,
-    *,
-    frame_method: Literal["mgs", "qr"] = "mgs",
-) -> tuple[float, float]:
-    """Return read-only `(||Q Q^T - I||_max, min_singular_value)` for an emergent spatial frame."""
-    st = measure_frame_conditioning_full(emb, contrast_weights, frame_method=frame_method)
-    return st.ortho_err, st.sigma_min
 
 
 def _embedding_step_deltas(e_w: Tensor, prev_emb: Tensor) -> dict[str, float]:
@@ -719,12 +725,6 @@ def time_ruler_dist_sq(
     return d_time_sq / (1.0 + phi / tau_t)
 
 
-def check_triangle_inequality_defect(d_mat: Tensor) -> float:
-    """Return max violation max_{i,j,k}(D_ik - D_ij - D_jk), <= 0 for an exact metric."""
-    diff = d_mat.unsqueeze(1) - (d_mat.unsqueeze(2) + d_mat.unsqueeze(0))
-    return float(diff.max().clamp_min(0.0).item())
-
-
 def cosine_sim_dimless(u: Tensor, k: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     """Compute exact Sim(N)-invariant cos(u, k) and norms ||u||, ||k||."""
     nu = safe_sqrt((u * u).sum(dim=-1, keepdim=True))
@@ -741,19 +741,6 @@ def bounded_norm_ratio(nu: Tensor, nk: Tensor, max_ratio: float = 4.0) -> Tensor
     # via pure algebra so the Vector-Neuron block stays numerically stable when ||k|| -> 0.
     rho = safe_div(nu, nk)
     return rho / (1.0 + rho / max_ratio)
-
-
-def effective_angle_deg(v1: Tensor, v2: Tensor) -> float:
-    """Compute angle in degrees between two vectors in R^N."""
-    cos_val = float(
-        safe_div(
-            (v1 * v2).sum(),
-            safe_sqrt((v1 * v1).sum()) * safe_sqrt((v2 * v2).sum()),
-        )
-        .clamp(-1.0, 1.0)
-        .item()
-    )
-    return math.degrees(math.acos(cos_val))
 
 
 def alg_tanh(z: Tensor) -> Tensor:

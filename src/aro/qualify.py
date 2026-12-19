@@ -45,11 +45,7 @@ class QualificationThresholds:
     max_optimizer_oracle_residual: float = 1e-6
     max_param_diff: float | None = None
     max_moment_diff: float = 1e-5
-    max_prob_diff: float = 1e-6
     max_post_step_prob_diff: float = 1e-4
-    max_sim_error: float = 1e-4
-    hard_sim_ceiling: float = 1e-3
-    max_causal_diff: float = 1e-6
 
 
 @dataclass(frozen=True, slots=True)

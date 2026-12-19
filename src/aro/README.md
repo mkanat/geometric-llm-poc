@@ -16,12 +16,12 @@ Every geometric layer operates on anonymous multi-channel point clouds $X \in \m
 2. **Flat & Round Vector-Neuron Geometric Blocks (`src/aro/layers.py`, §§22–23):**
    - **Zero LayerNorm on geometry** (no fixed-radius hypersphere curvature) and **zero coordinate-wise MLP activations** (no privileged $L_1/L_4$ basis axes).
    - Exact $O(N)$-equivariant and positive-1-homogeneous cosine-gated Vector-Neuron updates (`vnGateBounded`), coupled with a strictly $\text{Sim}(N)$-invariant scalar stream.
-3. **Emergent §§20–21 Orthonormal Spatial Reference Frame — Zero Pre-Determined Concept Orthogonality (`src/aro/geometry.py`, `src/aro/observer.py`):**
+3. **Emergent §§20–21 Orthonormal Spatial Reference Frame — Zero Pre-Determined Concept Orthogonality (`src/aro/geometry.py`):**
    - **Spatial reference frame vs. learned concepts:** Following §§20–21 of the paper, *only* the spatial coordinate axes $Q(E) \in \mathbb{R}^{N \times N}$ are perpendicularized via Modified Gram–Schmidt over zero-sum contrasts of the existing anonymous vocabulary points $E$.
-   - Task and semantic concepts (`BipolarAxisBank`, `token_emb`) are **completely unconstrained**—independent concepts (soup vs. forests) freely discover near-perpendicular angles from data, while correlated concepts (soup vs. stew) freely learn their true acute tilt.
+   - Task and semantic concepts (`token_emb`, the paired bipolar role axes `w_role_pairs`) are **completely unconstrained**—independent concepts (soup vs. forests) freely discover near-perpendicular angles from data, while correlated concepts (soup vs. stew) freely learn their true acute tilt.
    - Relative to $(Q(E), \sigma_{\text{coord}}(E), \mu_{\text{vocab}}(E))$, the Observer measures exact $\text{Sim}(N)$-invariant relational coordinates $\langle x - \mu, q_m \rangle / \sigma$ and places predicted next-token points across the full $\mathbb{R}^{C \times N}$ metric space (`spatialFrameReadout`).
-4. **Constructive Observer Workspace & Axiom Energy (`src/aro/observer.py`, §§1, 10, 13.5, 16–18):**
-   - Sequentially creates $\text{Sim}(N)$-equivariant witness points before committing decisions (`spawnWitness`), enforces §17 Non-Coincidence separation (`nonCoincidenceStep`), and uses Axiom Energy to detect global ordering contradictions.
+4. **Axiom Energy & Order Relaxation (`src/aro/observer.py`, §§16–18):**
+   - §17 Non-Coincidence energy (`non_coincidence_energy`) and a bipolar ordering energy whose gradient relaxation (`relax_bipolar_ordering`) detects global ordering contradictions (`aro check-order`).
 5. **Weight-Tied Euclidean Nearest-Point Readout (`src/aro/models/aro_lm.py`, §§2, 22–23):**
    - Predicts the geometric position of the next concept point and scores every vocabulary token by scale-normalized negative squared Euclidean distance (`squaredMetricReadout`), making the entire end-to-end language model distribution strictly $\text{Sim}(N)$-invariant.
 

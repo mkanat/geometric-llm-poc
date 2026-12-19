@@ -21,6 +21,9 @@ from typing import TYPE_CHECKING
 from aro.train.eval_stats import independent_bootstrap_diff_ci, paired_bootstrap_ci
 
 if TYPE_CHECKING:
+    from torch import Tensor
+
+    from aro.data.deep_reasoning_oracle import RenderedExample
     from aro.train.eval_stats import BootstrapCI
 
 
@@ -36,6 +39,39 @@ class ExampleScore:
     vocab_rank: int
     endpoint_binary_correct: bool | None = None
     endpoint_margin: float | None = None
+
+
+def score_rendered_example(
+    ex: RenderedExample,
+    group_id: str,
+    log_probs: Tensor,
+    endpoint_d2: Tensor | None = None,
+) -> ExampleScore:
+    """Score one prompt from its next-token `log_probs` row `(V,)`.
+
+    `endpoint_d2` holds the unblended recursive endpoint's squared vocabulary distances `(V,)`; when
+    given, the endpoint is correct if it is closer to the correct token than to the foil.
+    """
+    lp_ok = float(log_probs[ex.correct_token_id].item())
+    lp_bad = float(log_probs[ex.foil_token_id].item())
+    cand_lps = [float(log_probs[cid].item()) for cid in ex.candidate_token_ids]
+    best_cand = ex.candidate_token_ids[cand_lps.index(max(cand_lps))]
+    ep_ok: bool | None = None
+    ep_margin: float | None = None
+    if endpoint_d2 is not None:
+        d_ok = float(endpoint_d2[ex.correct_token_id].item())
+        d_bad = float(endpoint_d2[ex.foil_token_id].item())
+        ep_ok, ep_margin = d_ok < d_bad, d_bad - d_ok
+    return ExampleScore(
+        example_id=ex.example_id,
+        group_id=group_id,
+        binary_correct=lp_ok > lp_bad,
+        candidate_correct=best_cand == ex.correct_token_id,
+        margin=lp_ok - lp_bad,
+        vocab_rank=int((log_probs > lp_ok).sum().item()) + 1,
+        endpoint_binary_correct=ep_ok,
+        endpoint_margin=ep_margin,
+    )
 
 
 @dataclass(frozen=True, slots=True)

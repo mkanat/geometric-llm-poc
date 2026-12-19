@@ -12,8 +12,6 @@ from aro.geometry import (
     build_equivariant_point_channels,
     channel_pairwise_dist,
     channel_pairwise_dist_sq,
-    check_triangle_inequality_defect,
-    effective_angle_deg,
     frame_role_axes,
     gram_schmidt_orthogonalize,
     pairwise_rms_scale,
@@ -25,20 +23,6 @@ from aro.geometry import (
 )
 from aro.layers import AROLayer, AROLayerConfig, MetricGapAttention
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.aro_relational import (
-    AROBipolarKG,
-    AROEntityBinder,
-    AROGeometricConstructor,
-    AROSoupForestsModel,
-    EntityBinderConfig,
-    GeometricConstructorConfig,
-)
-from aro.models.baselines import (
-    BilinearKGBaseline,
-    StandardEntityBinder,
-    StandardSoupForestsBaseline,
-    TransformerGeometricBaseline,
-)
 from aro.nn_utils import backward_loss, seed_all
 
 
@@ -92,6 +76,12 @@ def test_aro_layer_sim_equivariance_arbitrary_n(spatial_dim: int) -> None:
         assert float((s_sc - s_base).abs().max().item()) < 1e-11
 
 
+def _triangle_inequality_defect(d_mat: torch.Tensor) -> float:
+    """Return max violation max_{i,j,k}(D_ik - D_ij - D_jk), <= 0 for an exact metric."""
+    diff = d_mat.unsqueeze(1) - (d_mat.unsqueeze(2) + d_mat.unsqueeze(0))
+    return float(diff.max().clamp_min(0.0).item())
+
+
 def test_sec23_bisector_unbiasedness_vs_transformer() -> None:
     seed_all(42)
     dim, num_ch = 10, 8
@@ -138,36 +128,13 @@ def test_metric_attention_symmetry_and_triangle_inequality() -> None:
     for h in range(cfg.n_heads):
         d_mat = diag.d_sem[(0, h)]
         assert float((d_mat - d_mat.T).abs().max().item()) < 1e-12
-        assert check_triangle_inequality_defect(d_mat) < 1e-12
+        assert _triangle_inequality_defect(d_mat) < 1e-12
 
     backward_loss(y.pow(2).sum() + s_out.pow(2).sum())
     assert x.grad is not None
     assert torch.isfinite(x.grad).all()
     assert s.grad is not None
     assert torch.isfinite(s.grad).all()
-
-
-def test_geometric_constructor_sim_equivariance_and_grads() -> None:
-    seed_all(99)
-    model = AROGeometricConstructor(
-        GeometricConstructorConfig(
-            num_channels=8, n_layers=2, n_heads=4, num_witnesses=2
-        )
-    ).double()
-    pts = torch.randn(3, 4, 12, dtype=torch.float64, requires_grad=True)
-    pred, res = model.forward(pts)
-    _ = res
-    backward_loss(pred.pow(2).sum())
-    assert pts.grad is not None
-    assert torch.isfinite(pts.grad).all()
-
-    with torch.no_grad():
-        rot = random_orthogonal(12, dtype=torch.float64)
-        shift = torch.randn(1, 1, 12, dtype=torch.float64) * 50.0
-        lam = 37.5
-        pred_t, _ = model.forward((pts * lam) @ rot.T + shift)
-        expected = (pred * lam) @ rot.T + shift.squeeze(1)
-        assert float((pred_t - expected).abs().max().item()) < 1e-10
 
 
 def test_frame_contrast_rounding_and_checkpoint_compatibility() -> None:
@@ -335,131 +302,6 @@ def test_aro_lm_end_to_end_sim_invariance_arbitrary_n() -> None:
         assert float((ws_t.predicted_points - expected_pts).abs().max().item()) < 1e-10
 
 
-def test_bipolar_kg_exact_reversal() -> None:
-    seed_all(5)
-    kg = AROBipolarKG(num_entities=12, num_relations=4, spatial_dim=10)
-    a = torch.tensor([0, 2, 4])
-    b = torch.tensor([1, 3, 5])
-    rel = torch.tensor([0, 1, 2])
-    rel2 = torch.tensor([1, 2, 3])
-    fwd = kg.query_logits(a, rel, reverse=False)
-    rev = kg.query_logits(b, rel, reverse=True)
-    for idx in range(3):
-        assert math.isclose(
-            float(fwd[(idx, int(b[idx].item()))].item()),
-            float(rev[(idx, int(a[idx].item()))].item()),
-            rel_tol=1e-5,
-            abs_tol=1e-5,
-        )
-    # Two-hop queries reverse exactly as well: dist(a + v1 + v2, b) == dist(b - v1 - v2, a).
-    fwd2 = kg.query_logits(a, rel, reverse=False, hop2_rel_ids=rel2)
-    rev2 = kg.query_logits(b, rel, reverse=True, hop2_rel_ids=rel2)
-    idx = torch.arange(3)
-    torch.testing.assert_close(fwd2[(idx, b)], rev2[(idx, a)], rtol=1e-5, atol=1e-5)
-    assert not torch.allclose(fwd2[(idx, b)], fwd[(idx, b)])
-
-
-def test_non_coincidence_energy_penalizes_only_coincident_entities() -> None:
-    seed_all(8)
-    kg = AROBipolarKG(num_entities=4, num_relations=2, spatial_dim=4)
-    with torch.no_grad():
-        _ = kg.entities.copy_(torch.eye(4) * 10.0)
-    assert float(kg.non_coincidence_loss().item()) <= 0.0
-    with torch.no_grad():
-        _ = kg.entities[1].copy_(kg.entities[0])
-    assert float(kg.non_coincidence_loss().item()) > 0.0
-
-
-def test_bilinear_kg_baseline_reverse_query_swaps_projections() -> None:
-    seed_all(5)
-    bilin = BilinearKGBaseline(num_entities=12, num_relations=4, spatial_dim=10)
-    a = torch.tensor([0, 2, 4])
-    b = torch.tensor([1, 3, 5])
-    rel = torch.tensor([0, 1, 2])
-    idx = torch.arange(3)
-    fwd = bilin.query_logits(a, rel, reverse=False)
-    rev = bilin.query_logits(b, rel, reverse=True)
-    torch.testing.assert_close(fwd[(idx, b)], rev[(idx, a)])
-    assert not torch.allclose(
-        fwd[(idx, b)], bilin.query_logits(b, rel, reverse=False)[(idx, a)]
-    )
-
-
-def test_soup_forests_scores_are_signed_projections_from_the_neutral_midpoint() -> None:
-    seed_all(6)
-    model = AROSoupForestsModel(spatial_dim=8, num_factors=3)
-    with torch.no_grad():
-        _ = model.neutral_midpoint.copy_(torch.randn(8))
-    offsets = torch.randn(4, 8)
-    mid = model.neutral_midpoint.detach().unsqueeze(0)
-    assert float(model.forward(mid).abs().max().item()) < 1e-6
-    torch.testing.assert_close(
-        model.forward(mid + offsets), -model.forward(mid - offsets)
-    )
-    torch.testing.assert_close(
-        model.forward(mid + 2.5 * offsets),
-        2.5 * model.forward(mid + offsets),
-        rtol=1e-5,
-        atol=1e-5,
-    )
-
-
-def test_aro_entity_binder_is_invariant_to_rigid_motions_of_its_embedding_space() -> (
-    None
-):
-    seed_all(6)
-    for s_dim in (0, 16):
-        binder = AROEntityBinder(
-            EntityBinderConfig(
-                num_tokens=20,
-                num_classes=5,
-                num_channels=8,
-                spatial_dim=6,
-                n_layers=2,
-                n_heads=2,
-                scalar_dim=s_dim,
-                relax_steps=1,
-            )
-        ).double()
-        ids = torch.randint(0, 20, (2, 6))
-        logits, energy = binder.forward(ids)
-        assert logits.shape == (2, 5)
-        assert float(energy.item()) >= 0.0
-
-        rot = random_orthogonal(6, include_reflection=True, dtype=torch.float64)
-        shift = torch.randn(6, dtype=torch.float64) * 20.0
-        with torch.no_grad():
-            for param in (binder.token_emb, binder.class_anchors):
-                _ = param.copy_(param @ rot.T + shift)
-        logits_t, energy_t = binder.forward(ids)
-        torch.testing.assert_close(logits_t, logits, rtol=1e-8, atol=1e-8)
-        torch.testing.assert_close(energy_t, energy, rtol=1e-8, atol=1e-8)
-
-
-def test_transformer_geometric_baseline_is_permutation_invariant_over_points() -> None:
-    seed_all(6)
-    tf_geo = TransformerGeometricBaseline(
-        spatial_dim=6, d_model=16, n_layers=2, n_heads=2
-    )
-    pts = torch.randn(2, 4, 6)
-    out = tf_geo.forward(pts)
-    assert out.shape == (2, 6)
-    torch.testing.assert_close(
-        tf_geo.forward(pts[:, [2, 0, 3, 1]]), out, rtol=1e-5, atol=1e-5
-    )
-
-
-def test_standard_baselines_score_every_class() -> None:
-    seed_all(6)
-    assert StandardSoupForestsBaseline(spatial_dim=8, num_factors=3).forward(
-        torch.randn(4, 8)
-    ).shape == (4, 3)
-    std_binder = StandardEntityBinder(
-        num_tokens=20, num_classes=5, d_model=16, n_layers=2, n_heads=2
-    )
-    assert std_binder.forward(torch.randint(0, 20, (2, 6))).shape == (2, 5)
-
-
 def test_geometry_safe_ops_and_errors() -> None:
     zeros = torch.zeros(3, requires_grad=True)
     sq = safe_sqrt(zeros)
@@ -479,16 +321,6 @@ def test_geometry_safe_ops_and_errors() -> None:
         torch.zeros(2, 3, 3), causal=False, ref_scale=torch.tensor(2.0), ref_weight=1.0
     )
     torch.testing.assert_close(sc, torch.full_like(sc, 2.0))
-    assert math.isclose(
-        effective_angle_deg(torch.tensor([1.0, 0.0]), torch.tensor([0.0, 1.0])),
-        90.0,
-        abs_tol=1e-5,
-    )
-    assert math.isclose(
-        effective_angle_deg(torch.tensor([2.0, 0.0]), torch.tensor([-1.0, 0.0])),
-        180.0,
-        abs_tol=1e-5,
-    )
 
 
 def test_time_ruler_is_a_function_of_token_separation() -> None:

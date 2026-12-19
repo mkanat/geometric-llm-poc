@@ -12,19 +12,14 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers, trainers
 
 from aro.data.phase3_corpus import (
-    Phase3RawDoc,
     byte_level_unicode_to_byte,
-    cluster_near_duplicates,
     collect_exact_utf8_byte_prefix,
     decode_token_ids_to_bytes,
     load_phase3_tokenizer,
-    normalized_content_sha256,
     require_eod_token_id,
     token_id_byte_table,
     token_utf8_byte_lengths,
-    train_phase3_byte_bpe,
     verify_byte_roundtrip_cases,
-    word_5shingles,
 )
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
@@ -71,32 +66,33 @@ def test_exact_utf8_byte_prefix_never_splits_characters() -> None:
 
 def test_phase3_tokenizer_byte_exact_roundtrip_and_literal_eod(tmp_path: Path) -> None:
     """Verify byte-exact decoding, literal EOD text handling, and per-token UTF-8 byte counts."""
-    with pytest.raises(ValueError, match="zero bytes"):
-        _ = train_phase3_byte_bpe(["", ""], tmp_path / "empty.json", vocab_size=300)
-
     docs = [
         "  Leading spaces and trailing newline.\n",
         "Photosynthesis converts sunlight and water into glucose and oxygen.",
         "Caf\u00e9 na\u00efve \u03b1+\u03b2 \U0001f680 literal <|endoftext|> marker inside text.",
     ] * 10
     tok_path = tmp_path / "p3_bpe.json"
-    rep, byte_lens = train_phase3_byte_bpe(
+    trained = Tokenizer(models.BPE())
+    trained.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    trained.train_from_iterator(
         docs,
-        tok_path,
-        vocab_size=320,
-        max_utf8_bytes=4096,
-        extra_roundtrip_texts=["  <|endoftext|>  "],
+        trainer=trainers.BpeTrainer(
+            vocab_size=320,
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+            special_tokens=["<|endoftext|>"],
+        ),
     )
-    assert rep.missing_byte_symbols == 0
-    assert rep.roundtrip_failures == ()
-    assert rep.partial_multibyte_verified is True
-    assert rep.eod_token_id == 0
-    assert byte_lens[0] == 0
+    trained.save(str(tok_path))
     assert sorted(byte_level_unicode_to_byte().values()) == list(range(256))
 
     tok = load_phase3_tokenizer(tok_path)
+    assert require_eod_token_id(tok) == 0
     btab = token_id_byte_table(tok)
-    assert token_utf8_byte_lengths(tok) == byte_lens
+    byte_lens = token_utf8_byte_lengths(tok)
+    assert byte_lens[0] == 0
+    assert byte_lens == tuple(len(b) for b in btab)
+    # Every single byte is a vocabulary symbol, so any text round-trips.
+    assert {b for b in btab if len(b) == 1} == {bytes([i]) for i in range(256)}
     sample = "  literal <|endoftext|> \U0001f680  "
     ids = tok.encode(sample, add_special_tokens=False).ids
     assert 0 not in ids
@@ -132,111 +128,6 @@ def test_phase3_tokenizer_byte_exact_roundtrip_and_literal_eod(tmp_path: Path) -
     assert len(token_id_byte_table(no_eod)) == no_eod.get_vocab_size()
     with pytest.raises(ValueError, match="endoftext"):
         _ = require_eod_token_id(no_eod)
-
-
-def test_phase3_near_duplicate_clustering() -> None:
-    """Test exact + MinHash LSH Jaccard near-duplicate clustering."""
-    assert word_5shingles("too short") == frozenset()
-    with pytest.raises(ValueError, match="divisible"):
-        _ = cluster_near_duplicates([], num_perm=10, num_bands=3)
-
-    base = "The quick brown fox jumps over the lazy dog near the quiet river bank every morning."
-    near = "The quick brown fox jumps over the lazy dog near the quiet river bank every evening."
-    other = "Quantum mechanics describes wave functions and operators in complex Hilbert spaces."
-    raw_docs = [
-        Phase3RawDoc(
-            "d0", "s0", "https://a.example/0", base, normalized_content_sha256(base)
-        ),
-        Phase3RawDoc(
-            "d1", "s0", "", "diff same src", normalized_content_sha256("diff same src")
-        ),
-        Phase3RawDoc(
-            "d2",
-            "s2",
-            "https://a.example/0",
-            "diff same url",
-            normalized_content_sha256("diff same url"),
-        ),
-        Phase3RawDoc(
-            "d3",
-            "s3",
-            "https://a.example/3",
-            "  " + base.upper(),
-            normalized_content_sha256(base),
-        ),
-        Phase3RawDoc(
-            "d4", "s4", "https://a.example/4", near, normalized_content_sha256(near)
-        ),
-        Phase3RawDoc(
-            "d5", "s5", "https://a.example/5", other, normalized_content_sha256(other)
-        ),
-        Phase3RawDoc("d6", "", "", "tiny", normalized_content_sha256("tiny")),
-        # Duplicate of d0 on source, URL and content at once: still one exact merge.
-        Phase3RawDoc(
-            "d7", "s0", "https://a.example/0", base, normalized_content_sha256(base)
-        ),
-    ]
-    crep = cluster_near_duplicates(
-        raw_docs, jaccard_threshold=0.75, num_perm=64, num_bands=16
-    )
-    assert crep.exact_merges == 4
-    assert crep.cluster_ids[7] == crep.cluster_ids[0]
-    assert crep.verified_jaccard_merges == 1
-    assert len(set(crep.cluster_ids[:5])) == 1
-    assert crep.cluster_ids[5] != crep.cluster_ids[0]
-
-
-def _near_dup_docs() -> list[Phase3RawDoc]:
-    base = [f"w{i}" for i in range(1000)]
-    docs: list[Phase3RawDoc] = []
-    for d_idx in range(100):
-        words = list(base)
-        words[10 * d_idx] = f"edit{d_idx}"
-        text = " ".join(words)
-        docs.append(
-            Phase3RawDoc(
-                f"near{d_idx}",
-                f"src{d_idx}",
-                f"https://n.example/{d_idx}",
-                text,
-                normalized_content_sha256(text),
-            )
-        )
-    for d_idx in range(3):
-        text = " ".join(f"other{d_idx}_{i}" for i in range(200))
-        docs.append(
-            Phase3RawDoc(
-                f"other{d_idx}",
-                f"osrc{d_idx}",
-                f"https://o.example/{d_idx}",
-                text,
-                normalized_content_sha256(text),
-            )
-        )
-    return docs
-
-
-def test_near_duplicate_clustering_is_transitive_beyond_large_buckets() -> None:
-    """100 docs with pairwise Jaccard ~0.98 form 1 cluster; distinct docs stay separate."""
-    docs = _near_dup_docs()
-    rep = cluster_near_duplicates(docs, jaccard_threshold=0.8)
-    assert rep.exact_merges == 0
-    assert len(set(rep.cluster_ids[:100])) == 1
-    assert rep.verified_jaccard_merges == 99
-    assert len(set(rep.cluster_ids[100:])) == 3
-    assert rep.cluster_ids[0] not in rep.cluster_ids[100:]
-    assert rep.num_clusters == 4
-    assert cluster_near_duplicates(docs, jaccard_threshold=0.8) == rep
-
-    # Cluster membership does not depend on input order.
-    rev = cluster_near_duplicates(docs[::-1], jaccard_threshold=0.8)
-    assert rev.num_clusters == 4
-    assert len(set(rev.cluster_ids[3:])) == 1
-
-    # Every merge is still gated by the verified Jaccard threshold (pairwise ~0.98 < 0.99).
-    strict = cluster_near_duplicates(docs, jaccard_threshold=0.99)
-    assert strict.num_clusters == len(docs)
-    assert strict.verified_jaccard_merges == 0
 
 
 def test_anchor_only_witness_matches_static_session() -> None:
@@ -526,7 +417,6 @@ _DELTA_RULE_CFG = AROLMConfig(
     witness_heads=1,
     witness_match_channels=2,
     witness_window=4,
-    witness_memory_mode="delta_rule",
 )
 
 
@@ -576,8 +466,7 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
         witness_heads=1,
         witness_match_channels=2,
         witness_window=4,
-        witness_memory_mode="delta_rule",
-    )
+        )
     m1, m2 = AROLanguageModel(aro_cfg), AROLanguageModel(aro_cfg)
     _ = m2.load_state_dict(m1.state_dict())
     ev = torch.randint(0, 16, (1, 6))

@@ -84,6 +84,34 @@ def test_fast_panel_loss_and_all_derivatives() -> None:
         torch.testing.assert_close(a, b, atol=3e-6, rtol=2e-4)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="panel_vocab_nll uses Triton only on CUDA"
+)
+@pytest.mark.parametrize("vocab_size", [1536, 8192])
+def test_panel_loss_without_autograd_matches_training_loss_bitwise(vocab_size: int) -> None:
+    """The forward-only evaluation loss equals the training loss, packed and native BF16 alike."""
+    gen = torch.Generator(device=_DEVICE).manual_seed(322)
+    x = torch.randn(300, 64, device=_DEVICE, generator=gen, requires_grad=True)
+    e = torch.randn(vocab_size, 64, device=_DEVICE, generator=gen, requires_grad=True)
+    norms = e.detach().square().sum(1).requires_grad_()
+    scale = x.new_tensor(128.0, requires_grad=True)
+    gamma = x.new_tensor(4.0, requires_grad=True)
+    targets = torch.randint(vocab_size, (300,), generator=gen, device=_DEVICE)
+
+    def loss() -> torch.Tensor:
+        return kernels.panel_vocab_nll(
+            x, e, norms, scale, targets=targets, gamma=gamma, log2_power=7, norm_bias_lambda=0.15
+        )
+
+    with kernels.fast_hopper_mode():
+        train = loss()
+        with torch.no_grad():
+            evaluated = loss()
+    assert train.grad_fn is not None
+    assert evaluated.grad_fn is None
+    assert torch.equal(evaluated, train.detach())
+
+
 def test_packed_hopper_window_coverage() -> None:
     """Uniform scores give exact counts through half-tiles and both fallback thresholds."""
     length = 512
@@ -248,7 +276,7 @@ def test_fused_hopper_geometry() -> None:  # noqa: PLR0914
 
     def project(w: Tensor, v: Tensor) -> Tensor:
         return kernels.scalar_projection(
-            v.transpose(1, 2).float(), w, bf16=True
+            v.transpose(1, 2).float(), w
         ).transpose(1, 2)
 
     with kernels.fast_hopper_mode():

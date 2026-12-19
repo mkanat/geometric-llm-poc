@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import shutil
 import subprocess
@@ -20,7 +22,12 @@ from aro.data.scaling_corpus import (
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
-from aro.nn_utils import HybridMuonAdamW, highest_precision_scope
+from aro.nn_utils import (
+    HybridMuonAdamW,
+    ModelOptimizerConfig,
+    build_model_optimizer,
+    highest_precision_scope,
+)
 from aro.qualify import verify_training_parity
 from aro.train.modal_train import (
     benchmark_scaling_shape,
@@ -41,7 +48,10 @@ from aro.train.scaling_runner import (
     run_scaling_segment,
 )
 from aro.train.train_lm import (
+    BlockManifest,
     CudaGraphStepRunner,
+    StridedBlock,
+    StridedBlockReader,
     WsdSchedule,
     build_step_microbatches,
     load_token_tensor,
@@ -49,6 +59,7 @@ from aro.train.train_lm import (
     next_strided_packed_batch,
     wsd_lr,
 )
+from tests.tiny_corpus import write_tiny_sota_v4_corpus
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -300,6 +311,8 @@ def test_scaling_job_spec_payload_round_trip() -> None:
         ({"model_kind": "cnn"}, "Unsupported model_kind"),
         ({"precision": "bf16"}, "Unsupported precision"),
         ({"batch_reader_mode": "random"}, "Unsupported batch_reader_mode"),
+        ({"optimizer_mode": "sgd"}, "Unsupported optimizer_mode"),
+        ({"corpus_phase": "middle"}, "Unsupported corpus_phase"),
     ],
 )
 def test_scaling_job_spec_rejects_invalid_payload(
@@ -308,6 +321,17 @@ def test_scaling_job_spec_rejects_invalid_payload(
     payload = ScalingJobSpec("r", "aro", _tiny_aro_cfg(), "mini").to_payload()
     with pytest.raises(ValueError, match=match):
         _ = ScalingJobSpec.from_payload({**payload, **override})
+
+
+def test_scaling_job_spec_parses_booleans_strictly() -> None:
+    payload = ScalingJobSpec("r", "aro", _tiny_aro_cfg(), "mini").to_payload()
+    parsed = ScalingJobSpec.from_payload(
+        {**payload, "use_cuda_graph": "false", "fast_hopper": "true"}
+    )
+    assert parsed.use_cuda_graph is False
+    assert parsed.fast_hopper is True
+    with pytest.raises(TypeError, match="reset_data_cursor must be a boolean"):
+        _ = ScalingJobSpec.from_payload({**payload, "reset_data_cursor": 1})
 
 
 def test_init_scaling_model_seeding_and_config_validation() -> None:
@@ -785,6 +809,7 @@ def test_resume_rejects_mismatched_tokenizer_corpus_or_reader(
             weights_only=False,
         ),
     )
+    unfinished = replace(spec, target_steps=2)
     for field, match in (
         ("tokenizer_hash", "tokenizer_hash"),
         ("corpus_manifest_hash", "corpus_manifest_hash"),
@@ -792,7 +817,7 @@ def test_resume_rejects_mismatched_tokenizer_corpus_or_reader(
         torch.save({**saved, field: "bad"}, out_root / f"bad_{field}.pt")
         with pytest.raises(ValueError, match=match):
             _ = run_scaling_segment(
-                replace(spec, resume_from=f"bad_{field}.pt"),
+                replace(unfinished, resume_from=f"bad_{field}.pt"),
                 data_root=data_root,
                 output_root=out_root,
                 device="cpu",
@@ -800,7 +825,7 @@ def test_resume_rejects_mismatched_tokenizer_corpus_or_reader(
     with pytest.raises(ValueError, match="batch_reader_mode"):
         _ = run_scaling_segment(
             replace(
-                spec,
+                unfinished,
                 resume_from="guard_run/resume_latest.pt",
                 batch_reader_mode="contiguous",
             ),
@@ -912,46 +937,35 @@ def test_scaling_packed_eod_training(
         )
 
 
-def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
-    from aro.data.sota_corpus import (  # noqa: PLC0415
-        BenchmarkFirewall,
-        SotaCorpusRecipe,
-        SotaSourceSpec,
-        build_sota_corpus_from_streams,
-        train_sota_byte_bpe,
-    )
+def test_gpt_scaling_spec_on_an_eod_corpus_isolates_documents(
+    packed_corpus: tuple[Path, str], tmp_path: Path
+) -> None:
+    root, subdir = packed_corpus
+    eod = verify_corpus_manifest(root / subdir).eod_token_id
+    kind, gpt_cfg = build_scaling_model_cfg("gpt", "xs", n_layers_override=1, vocab_size=_VOCAB, eod_token_id=eod)
+    spec = _tiny_segment_spec(subdir, model_kind=kind, model_cfg=gpt_cfg | {"max_seq_len": 8}, segment_steps=1)
+    model = init_scaling_model(spec).double().eval()
+    # Changing the first document leaves every prediction in the second document unchanged.
+    doc_b = [5, 6, 7]
+    ids_a = torch.tensor([[3, 4, eod, *doc_b]])
+    ids_c = torch.tensor([[9, 8, eod, *doc_b]])
+    with torch.no_grad():
+        out_a, out_c = model.forward(ids_a), model.forward(ids_c)
+    assert torch.equal(out_a[:, 3:], out_c[:, 3:])
+    assert not torch.equal(out_a[:, :2], out_c[:, :2])
+    _ = run_scaling_segment(spec, data_root=root, output_root=tmp_path, device="cpu")
+    wrong = replace(spec, model_cfg=spec.model_cfg | {"eod_token_id": eod + 1})
+    with pytest.raises(ValueError, match="EOD"):
+        _ = run_scaling_segment(wrong, data_root=root, output_root=tmp_path, device="cpu")
+    with pytest.raises(ValueError, match="flat model"):
+        _ = build_scaling_model_cfg("aro_c", "xs", vocab_size=_VOCAB, eod_token_id=eod)
 
+
+def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     corpus_dir = tmp_path / "data" / "v4_tiny"
-    seed_texts = [f"Sentence {i}: alpha beta gamma delta epsilon {i * 3}.\n" for i in range(50)]
-    tok_rep = train_sota_byte_bpe(seed_texts, corpus_dir, vocab_size=320, max_utf8_bytes=32_000)
-    recipe = SotaCorpusRecipe(
-        preset_name="smoke100m",
-        vocab_size=tok_rep.vocab_size,
-        main_tokens=1024,
-        extension_tokens=512,
-        dev_tokens=256,
-        final_tokens=256,
-        long_eval_docs=1,
-        long_eval_min_tokens=16,
-        shard_tokens=512,
-        main_seq_len=8,
-        extension_seq_len=16,
-        update_tokens=32,
-        tokenizer_fit_bytes=32_000,
-        main_sources=(SotaSourceSpec("w", "r", None, "train", "text", "web", 1.0),),
-        extension_sources=(SotaSourceSpec("lw", "r", None, "train", "text", "web", 1.0),),
-        eval_holdout_mod=6,
-    )
-    _ = build_sota_corpus_from_streams(
-        recipe,
-        corpus_dir,
-        tokenizer_report=tok_rep,
-        main_raw_streams={"w": [(f"Main text {i} about physics and geometry {i}.\n", None, None) for i in range(250)]},
-        extension_raw_streams={"lw": [(f"Long text {i} " + "word " * 25 + "\n", None, None) for i in range(120)]},
-        firewall=BenchmarkFirewall(ngram_words=6),
-    )
+    vocab_size = write_tiny_sota_v4_corpus(corpus_dir)
     out_root = tmp_path / "runs"
-    mcfg = _tiny_aro_cfg() | {"vocab_size": tok_rep.vocab_size, "max_seq_len": 16, "eod_token_id": 0}
+    mcfg = _tiny_aro_cfg() | {"vocab_size": vocab_size, "max_seq_len": 16, "eod_token_id": 0}
     main_spec = ScalingJobSpec.from_payload(
         _tiny_segment_spec(
             "v4_tiny",
@@ -995,6 +1009,15 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     assert r_ext.tokens_seen == 128
     assert r_ext.distinct_tokens_seen == 128
 
+    # Sharded corpora read strided blocks only; a contiguous request is an error, not ignored.
+    with pytest.raises(ValueError, match="supports only batch_reader_mode='strided'"):
+        _ = run_scaling_segment(
+            replace(main_spec, run_name="v4_contig", batch_reader_mode="contiguous"),
+            data_root=tmp_path / "data",
+            output_root=out_root,
+            device="cpu",
+        )
+
     # Reject unknown corpus_phase or mismatched block shape cleanly.
     with pytest.raises(ValueError, match="corpus_phase"):
         _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"corpus_phase": "bad"})
@@ -1005,3 +1028,271 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
             output_root=out_root,
             device="cpu",
         )
+
+
+_RESUME_PAYLOAD_KEYS = [
+    "batch_reader_mode",
+    "code_revision",
+    "corpus_manifest_hash",
+    "data_cursor",
+    "data_order_seed",
+    "distinct_tokens_seen",
+    "global_step",
+    "history",
+    "model_config",
+    "model_state",
+    "optimizer_state",
+    "precision",
+    "python_rng_state",
+    "schedule_state",
+    "tokenizer_hash",
+    "tokens_seen",
+    "torch_cpu_rng_state",
+    "torch_cuda_rng_state",
+    "training_config",
+]
+_MILESTONE_PAYLOAD_KEYS = [
+    "model_cfg",
+    "model_kind",
+    "precision",
+    "state_dict",
+    "summary",
+    "training_seq_len",
+]
+
+
+def _load_payload(path: Path) -> dict[str, object]:
+    return cast("dict[str, object]", torch.load(path, map_location="cpu", weights_only=True))
+
+
+def test_checkpoint_payloads_keep_their_keys_and_resume_bitwise(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    """Pin the payload layout live runs resume from (`resume_latest.pt`, `step_NNNNNN.pt`)."""
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(
+        subdir,
+        run_name="pinned",
+        model_cfg={**_tiny_aro_cfg(), "scalar_dim": 8},
+        optimizer_mode="muon_adamw",
+        target_steps=4,
+        segment_steps=2,
+        milestone_steps=(2, 4),
+        eval_every=1,
+    )
+    first = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cpu")
+    run_dir = tmp_path / "pinned"
+    resume = _load_payload(run_dir / "resume_latest.pt")
+    assert sorted(resume) == _RESUME_PAYLOAD_KEYS
+    assert sorted(_load_payload(run_dir / "resume_step_000002.pt")) == _RESUME_PAYLOAD_KEYS
+    assert sorted(cast("dict[str, object]", resume["optimizer_state"])) == ["adamw", "muon"]
+    assert sorted(cast("dict[str, object]", resume["training_config"])) == sorted(
+        f.name for f in fields(ScalingJobSpec)
+    )
+    milestone = _load_payload(run_dir / "step_000002.pt")
+    assert sorted(milestone) == _MILESTONE_PAYLOAD_KEYS
+    assert sorted(cast("dict[str, object]", milestone["summary"])) == [
+        "corpus_manifest_hash",
+        "dev_bpb",
+        "dev_nll",
+        "distinct_tokens_seen",
+        "step",
+        "tokenizer_hash",
+        "tokens_seen",
+    ]
+    assert sorted(cast("dict[str, object]", milestone["state_dict"])) == sorted(
+        cast("dict[str, object]", resume["model_state"])
+    )
+    assert first.end_step == 2
+
+    resumed = run_scaling_segment(
+        replace(spec, resume_from="pinned/resume_latest.pt"),
+        data_root=data_root,
+        output_root=tmp_path,
+        device="cpu",
+    )
+    whole = run_scaling_segment(
+        replace(spec, run_name="pinned_whole", segment_steps=4),
+        data_root=data_root,
+        output_root=tmp_path,
+        device="cpu",
+    )
+    assert resumed.end_step == whole.end_step == 4
+    assert resumed.final_dev_nll == whole.final_dev_nll
+    assert [h.train_loss for h in resumed.history] == [h.train_loss for h in whole.history]
+
+
+def test_finished_segment_rerun_returns_stored_result_without_rewriting(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(subdir, run_name="done", target_steps=2, segment_steps=2)
+    first = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cpu")
+    run_dir = tmp_path / "done"
+    before = {p.name: p.read_bytes() for p in run_dir.iterdir()}
+
+    rerun = replace(spec, resume_from="done/resume_latest.pt")
+    again = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
+    assert again == first
+    assert {p.name: p.read_bytes() for p in run_dir.iterdir()} == before
+
+    result_path = run_dir / "segment_result.json"
+    stored = cast("dict[str, object]", json.loads(result_path.read_text(encoding="utf-8")))
+    stale = stored | {"end_step": 1}
+    _ = result_path.write_text(json.dumps(stale), encoding="utf-8")
+    with pytest.raises(ValueError, match="Stored segment result ends at step 1"):
+        _ = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
+    result_path.unlink()
+    with pytest.raises(ValueError, match="holds no stored segment result"):
+        _ = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
+
+
+@pytest.mark.parametrize("fast_hopper", [False, True])
+def test_shape_benchmark_trains_exactly_like_the_production_segment(
+    tmp_path: Path, packed_corpus: tuple[Path, str], *, fast_hopper: bool
+) -> None:
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(
+        subdir,
+        run_name="bench_vs_prod",
+        model_cfg={**_tiny_aro_cfg(), "scalar_dim": 8},
+        precision="fp32",
+        target_steps=2,
+        segment_steps=2,
+        eval_every=1,
+        fast_hopper=fast_hopper,
+    )
+    prod = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cpu")
+    bench = benchmark_scaling_shape(
+        spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cpu"
+    )
+    assert bench.fast_hopper is fast_hopper
+    assert bench.final_loss == prod.history[-1].train_loss
+
+
+def test_muon_adamw_puts_gpt_hidden_projections_on_muon_and_needs_eligible_params() -> None:
+    gpt = StandardGPTBaseline(GPTConfig.from_dict(_TINY_GPT_CFG))
+    opt = build_model_optimizer(gpt, ModelOptimizerConfig(optimizer_mode="muon_adamw"))
+    assert isinstance(opt, HybridMuonAdamW)
+    assert opt.muon is not None
+    muon_ids = {id(p) for g in opt.muon.param_groups for p in cast("list[torch.Tensor]", g["params"])}
+    on_muon = sorted(name for name, p in gpt.named_parameters() if id(p) in muon_ids)
+    assert on_muon == [
+        f"layers.0.{proj}.weight" for proj in ("w12", "w3", "w_o", "w_qkv")
+    ]
+
+    aro_no_scalar = AROLanguageModel(AROLMConfig.from_dict(_tiny_aro_cfg()))
+    with pytest.raises(ValueError, match="found no Muon-eligible parameters"):
+        _ = build_model_optimizer(aro_no_scalar, ModelOptimizerConfig(optimizer_mode="muon_adamw"))
+
+
+_NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
+
+
+@_NEEDS_CUDA
+def test_cuda_shape_benchmark_fast_hopper_follows_production_segment(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(
+        subdir,
+        run_name="cuda_bench_vs_prod",
+        model_cfg={**_tiny_aro_cfg(), "scalar_dim": 8},
+        precision="fp32",
+        target_steps=4,
+        segment_steps=4,
+        warmup_steps=1,
+        eval_every=1,
+        use_cuda_graph=True,
+        fast_hopper=True,
+    )
+    prod = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cuda")
+    bench = benchmark_scaling_shape(
+        spec, data_root=data_root, warmup_steps=3, timed_steps=1, device="cuda"
+    )
+    assert bench.use_cuda_graph
+    assert bench.fast_hopper
+    assert bench.final_loss == pytest.approx(prod.history[-1].train_loss, rel=1e-4)
+    assert math.isfinite(bench.graph_vs_eager_loss_diff)
+
+
+@_NEEDS_CUDA
+def test_cuda_gpt_muon_adamw_segment_trains_finitely(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(
+        subdir,
+        run_name="cuda_gpt_muon",
+        model_kind="gpt",
+        model_cfg={**_TINY_GPT_CFG, "d_model": 256, "n_heads": 4},
+        precision="fp32",
+        target_steps=4,
+        segment_steps=4,
+        warmup_steps=1,
+        eval_every=2,
+        optimizer_mode="muon_adamw",
+        use_cuda_graph=True,
+        fast_hopper=True,
+    )
+    res = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cuda")
+    assert res.completed
+    assert all(math.isfinite(h.train_loss) for h in res.history)
+
+
+_SHA = "ab" * 32
+
+
+def _block(**overrides: object) -> StridedBlock:
+    fields_: dict[str, object] = {
+        "block_id": 0,
+        "filename": "main/shard_000.bin",
+        "binary_sha256": _SHA,
+        "tokenizer_sha256": _SHA,
+        "byte_table_sha256": _SHA,
+        "source_revision": "r",
+        "document_provenance": "p",
+        "deduplication": "d",
+        "token_count": 65,
+        "streams": 2,
+        "seq_len": 4,
+    }
+    return StridedBlock(**(fields_ | overrides))  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"reader_version": "strided_v2"}, "Unsupported reader"),
+        ({"token_count": 8}, "insufficient tokens"),
+        ({"filename": "../escape.bin"}, "corpus-relative filename"),
+        ({"binary_sha256": "xyz"}, "Invalid SHA-256"),
+        ({"deduplication": ""}, "Missing block provenance"),
+    ],
+)
+def test_strided_block_rejects_invalid_manifest_entries(
+    override: dict[str, object], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        _ = _block(**override)
+
+
+def test_block_manifest_rejects_empty_or_duplicate_chains() -> None:
+    with pytest.raises(ValueError, match="nonempty immutable block sequence"):
+        _ = BlockManifest(())
+    first = _block()
+    dup = _block(block_id=1, previous_manifest_sha256=first.manifest_sha256)
+    with pytest.raises(ValueError, match="Duplicate training block"):
+        _ = BlockManifest((first, dup))
+
+
+def test_strided_block_reader_rejects_truncated_or_altered_shards(tmp_path: Path) -> None:
+    data = torch.arange(65, dtype=torch.int16).numpy().tobytes()
+    shard = tmp_path / "main" / "shard_000.bin"
+    shard.parent.mkdir(parents=True)
+    _ = shard.write_bytes(data[:-2])
+    with pytest.raises(ValueError, match="Block 0 length mismatch"):
+        _ = StridedBlockReader(tmp_path, BlockManifest((_block(),))).batch(0)
+    _ = shard.write_bytes(data)
+    with pytest.raises(ValueError, match="Block 0 SHA-256 mismatch"):
+        _ = StridedBlockReader(tmp_path, BlockManifest((_block(),))).batch(0)

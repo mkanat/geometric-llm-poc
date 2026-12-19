@@ -13,16 +13,14 @@ Implements Codex Section 2 protocol cleanly:
 
 from __future__ import annotations
 
-import json
 import random
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 
-from aro.geometry import work_float_dtype
-from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
+from aro.models.aro_lm import AROLanguageModel, lm_log_probs, to_lm_log_probs
 from aro.nn_utils import module_device
 
 if TYPE_CHECKING:
@@ -126,44 +124,6 @@ def load_babi_file(path: Path, task_name: str, tokenizer: Tokenizer, *, max_exam
     return parse_babi_text(path.read_text(encoding="utf-8"), task_name, tokenizer, max_examples=max_examples)
 
 
-def load_babi_jsonl(
-    path: Path,
-    task_id: int,
-    tokenizer: Tokenizer,
-    *,
-    max_examples: int = 0,
-) -> tuple[BabiExample, ...]:
-    """Load one official bAbI task (`task_id` in 1..20) from HuggingFace `babi_test.jsonl`."""
-    rows: list[tuple[str, str, str]] = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        rec = cast("dict[str, object]", json.loads(line))
-        if int(str(rec["task"])) != task_id:
-            continue
-        facts = " ".join(str(rec["passage"]).split())
-        rows.append((facts, str(rec["question"]).strip(), str(rec["answer"]).strip()))
-    vocab = tuple(sorted({r[2] for r in rows}))
-    if max_examples > 0:
-        rows = rows[:max_examples]
-    task_name = f"qa{task_id}"
-    return tuple(
-        BabiExample(
-            task_name=task_name,
-            story_index=idx,
-            question_index=0,
-            facts_text=facts,
-            question_text=question,
-            prompt=f"{facts} {question}" if facts else question,
-            answer=answer,
-            answer_vocab=vocab,
-            is_single_token_answer=len(tokenizer.encode(" " + answer).ids) == 1,
-        )
-        for idx, (facts, question, answer) in enumerate(rows)
-    )
-
-
 def sample_stratified_babi(
     examples: tuple[BabiExample, ...],
     count: int = 24,
@@ -224,8 +184,7 @@ def _forward_log_probs_batch(
         return to_lm_log_probs(
             model.forward(ids, recursive_options=options), already_log_probs=model.outputs_log_probs
         )
-    raw_logits = model.forward(ids)
-    return torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)
+    return lm_log_probs(model, ids)
 
 
 def _most_recent_candidate(facts_text: str, candidates: tuple[str, ...]) -> str:
@@ -288,15 +247,19 @@ def evaluate_babi_examples(
     """Evaluate zero-shot candidate-ranked bAbI accuracy with question-only and recency baselines."""
     if not examples:
         raise ValueError("examples must be non-empty")
-    _ = model.eval()
     vocab = examples[0].answer_vocab
     cand_id_map = {cand: [int(i) for i in tokenizer.encode(" " + cand).ids] for cand in vocab}
-    prompt_preds = _rank_unique_texts(
-        model, [ex.prompt for ex in examples], cand_id_map, tokenizer, options
-    )
-    q_preds = _rank_unique_texts(
-        model, [ex.question_text for ex in examples], cand_id_map, tokenizer, options
-    )
+    was_training = model.training
+    _ = model.eval()
+    try:
+        prompt_preds = _rank_unique_texts(
+            model, [ex.prompt for ex in examples], cand_id_map, tokenizer, options
+        )
+        q_preds = _rank_unique_texts(
+            model, [ex.question_text for ex in examples], cand_id_map, tokenizer, options
+        )
+    finally:
+        _ = model.train(was_training)
 
     n_ok = n_single_tot = n_single_ok = n_q_only = n_recent = 0
     per_ok: list[bool] = []

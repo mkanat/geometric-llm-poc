@@ -54,6 +54,21 @@ def _witness_layer(tiebreak: float = 0.04) -> GeometricWitnessLayer:
     ).double()
 
 
+def _run(
+    layer: GeometricWitnessLayer,
+    x: torch.Tensor,
+    vocab: tuple[torch.Tensor, torch.Tensor],
+    *,
+    src: torch.Tensor | None = None,
+    followup: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mu, scale = vocab
+    cache = layer.prepare_source_cache(
+        x if src is None else src, vocab_centroid=mu, vocab_scale=scale
+    )
+    return layer.forward_with_match(x, witness_source=cache, is_followup_hop=followup)
+
+
 @pytest.mark.parametrize(
     ("tiebreak", "followup", "explicit_src"),
     [(0.04, False, False), (0.0, True, True)],
@@ -69,22 +84,16 @@ def test_witness_layer_sim_equivariance(
     src = torch.randn_like(x) if explicit_src else None
     mu = x.mean(dim=(0, 1))
     scale = torch.tensor(3.5, dtype=torch.float64)
-    out, conf = layer.forward_with_match(
-        x,
-        vocab_centroid=mu,
-        vocab_scale=scale,
-        witness_source=src,
-        is_followup_hop=followup,
-    )
+    out, conf = _run(layer, x, (mu, scale), src=src, followup=followup)
 
     rot = random_orthogonal(dim, include_reflection=True, dtype=torch.float64)
     shift = torch.randn((1, 1, 1, dim), dtype=torch.float64) * 40.0
-    out_t, conf_t = layer.forward_with_match(
+    out_t, conf_t = _run(
+        layer,
         (x * 13.0) @ rot.T + shift,
-        vocab_centroid=(mu * 13.0) @ rot.T + shift.squeeze(0).squeeze(0),
-        vocab_scale=scale * 13.0,
-        witness_source=None if src is None else (src * 13.0) @ rot.T + shift,
-        is_followup_hop=followup,
+        ((mu * 13.0) @ rot.T + shift.squeeze(0).squeeze(0), scale * 13.0),
+        src=None if src is None else (src * 13.0) @ rot.T + shift,
+        followup=followup,
     )
     torch.testing.assert_close(
         out_t, (out * 13.0) @ rot.T + shift, rtol=0.0, atol=1e-12
@@ -92,34 +101,20 @@ def test_witness_layer_sim_equivariance(
     torch.testing.assert_close(conf_t, conf, rtol=0.0, atol=1e-12)
 
 
-def test_witness_layer_entry_points_agree_and_diagnostics_are_distributions() -> None:
+def test_witness_layer_confidence_is_bounded_and_first_token_passes_through() -> None:
     seed_all(24)
     layer = _witness_layer()
     x = torch.randn((2, 7, 8, 8), dtype=torch.float64)
-    mu = x.mean(dim=(0, 1))
-    scale = torch.tensor(3.5, dtype=torch.float64)
-    out = layer.forward(x, vocab_centroid=mu, vocab_scale=scale)
-    out_m, conf = layer.forward_with_match(x, vocab_centroid=mu, vocab_scale=scale)
-    out_d, diag = layer.forward_with_diagnostics(
-        x, vocab_centroid=mu, vocab_scale=scale
+    out, conf = _run(
+        layer, x, (x.mean(dim=(0, 1)), torch.tensor(3.5, dtype=torch.float64))
     )
-    for other in (out_m, out_d):
-        assert torch.equal(out, other)
+    assert out.shape == x.shape
     assert float(conf.min().item()) >= 0.0
     assert float(conf.max().item()) <= 1.0
-
-    # The output gate is a convex combination over its candidates.
-    gate = diag.gate_weights
-    assert float(gate.min().item()) >= 0.0
+    # Position 0 has no past witness, so the gate selects the identity candidate.
+    torch.testing.assert_close(out[:, 0], x[:, 0], rtol=0.0, atol=1e-12)
     torch.testing.assert_close(
-        gate.sum(dim=-1), torch.ones_like(gate[(..., 0)]), rtol=0.0, atol=1e-12
-    )
-    # Forward witness attention is a causal distribution over positions.
-    alpha = diag.fwd_alpha
-    future = torch.triu(torch.ones(7, 7, dtype=torch.bool), diagonal=1)
-    assert torch.count_nonzero(alpha[(..., future)]) == 0
-    torch.testing.assert_close(
-        alpha.sum(dim=-1), torch.ones_like(alpha[(..., 0)]), rtol=0.0, atol=1e-12
+        conf[:, 0], torch.zeros_like(conf[:, 0]), rtol=0.0, atol=1e-12
     )
 
 
@@ -130,10 +125,10 @@ def test_witness_layer_causality() -> None:
     x = torch.randn((2, 7, 8, 8), dtype=torch.float64)
     mu = x.mean(dim=(0, 1))
     scale = torch.tensor(3.5, dtype=torch.float64)
-    base = layer.forward(x, vocab_centroid=mu, vocab_scale=scale)
+    base, _ = _run(layer, x, (mu, scale))
     x_fut = x.clone()
     x_fut[:, 4:, :, :] += 100.0
-    fut = layer.forward(x_fut, vocab_centroid=mu, vocab_scale=scale)
+    fut, _ = _run(layer, x_fut, (mu, scale))
     assert torch.equal(fut[:, :4], base[:, :4])
 
 

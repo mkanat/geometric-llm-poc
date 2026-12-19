@@ -9,6 +9,8 @@ import torch
 
 from aro.geometry import (
     build_emergent_spatial_frame,
+    cached_causal_mask,
+    cached_shifted_index,
     channel_pairwise_dist,
     channel_pairwise_dist_sq,
     exact_pairwise_point_dist_sq,
@@ -17,6 +19,31 @@ from aro.geometry import (
     pairwise_point_dist_sq,
     vocab_rms_scale,
     zero_sum_contrast_matrix,
+)
+
+# zero_sum_contrast_matrix(3, 5) at the default float32 dtype, pinned bit-for-bit.
+_PINNED_CONTRASTS = (
+    (
+        -0.21703630685806274,
+        -0.3070457875728607,
+        0.7634221911430359,
+        0.23187150061130524,
+        -0.47121161222457886,
+    ),
+    (
+        -0.21420356631278992,
+        0.4015694856643677,
+        -0.445407897233963,
+        -0.40068545937538147,
+        0.6587273478507996,
+    ),
+    (
+        0.0801205113530159,
+        0.7174364924430847,
+        -0.6770999431610107,
+        -0.14130331575870514,
+        0.0208461731672287,
+    ),
 )
 
 
@@ -115,3 +142,50 @@ def test_exact_distance_gradients_with_broadcast_keys() -> None:
         2, 1, 5, 2, 2, dtype=torch.float64, generator=gen, requires_grad=True
     )
     assert torch.autograd.gradcheck(exact_pairwise_point_dist_sq, (query, keys))
+
+
+@pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
+def test_frame_contrasts_ignore_the_default_dtype(default_dtype: torch.dtype) -> None:
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(default_dtype)
+    try:
+        contrasts = zero_sum_contrast_matrix(3, 5)
+    finally:
+        torch.set_default_dtype(previous)
+    assert contrasts.dtype == torch.float32
+    assert torch.equal(contrasts, torch.tensor(_PINNED_CONTRASTS, dtype=torch.float32))
+
+
+def test_static_geometry_cache_evicts_only_its_oldest_buffers() -> None:
+    dev = torch.device("cpu")
+    entries = [cached_shifted_index(3, offset, dev) for offset in range(1500)]
+    # Overflow evicts the oldest entries one at a time; recent buffers keep their identity.
+    assert all(
+        cached_shifted_index(3, offset, dev) is entries[offset]
+        for offset in range(1000, 1500)
+    )
+    assert cached_shifted_index(3, 0, dev) is not entries[0]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA graph capture requires CUDA"
+)
+def test_static_geometry_cache_keeps_buffers_captured_by_cuda_graphs() -> None:
+    dev = torch.device("cuda")
+    x = torch.ones(1, 1, 7, 7, device=dev)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _ = x * cached_causal_mask(7, dev)
+    torch.cuda.current_stream().wait_stream(stream)
+    with torch.cuda.graph(graph):
+        out = x * cached_causal_mask(7, dev)
+    captured = cached_causal_mask(7, dev)
+    for offset in range(3000):
+        _ = cached_shifted_index(3, offset, dev)
+    assert cached_causal_mask(7, dev) is captured
+    _ = x.fill_(2.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, 2.0 * torch.tril(torch.ones(1, 1, 7, 7, device=dev)))

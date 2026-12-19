@@ -55,6 +55,15 @@ def format_workspace_inspection(
     return "\n".join(lines)
 
 
+def _single_token_id(tokenizer: Tokenizer, word: str) -> int:
+    ids = tokenizer.encode(word).ids
+    if len(ids) != 1:
+        raise ValueError(
+            f"{word!r} encodes to {len(ids)} tokens; triangle words must be single tokens"
+        )
+    return ids[0]
+
+
 def format_concept_triangle(
     model: AROLanguageModel,
     tokenizer: Tokenizer,
@@ -63,9 +72,7 @@ def format_concept_triangle(
     word_c: str,
 ) -> str:
     """Measure the Euclidean triangle `(A, B, C)` and its gaps in trained ARO-LM space."""
-    id_a = tokenizer.encode(word_a).ids[0]
-    id_b = tokenizer.encode(word_b).ids[0]
-    id_c = tokenizer.encode(word_c).ids[0]
+    id_a, id_b, id_c = (_single_token_id(tokenizer, w) for w in (word_a, word_b, word_c))
     d_ab = model.token_distance(id_a, id_b)
     d_bc = model.token_distance(id_b, id_c)
     d_ac = model.token_distance(id_a, id_c)
@@ -83,19 +90,19 @@ def format_concept_triangle(
 
 
 def check_order_premises(edges_spec: str, spatial_dim: int = 12, steps: int = 200) -> str:
-    """Parse `a<b,b<c,...` premises and check consistency via Observer relaxation."""
+    """Parse `a<b,b<c,...` premises and check consistency via Observer relaxation.
+
+    Every comma-separated premise must be exactly `name<name`; anything else raises `ValueError`.
+    """
     pairs: list[tuple[int, int]] = []
     names: dict[str, int] = {}
-    for raw_edge in edges_spec.split(","):
-        item = raw_edge.strip()
-        if not item:
-            continue
-        left, right = (part.strip() for part in item.split("<", maxsplit=1))
-        if left not in names:
-            names[left] = len(names)
-        if right not in names:
-            names[right] = len(names)
-        pairs.append((names[left], names[right]))
+    for item in edges_spec.split(","):
+        sides = [part.strip() for part in item.split("<")]
+        if len(sides) != 2 or not all(sides) or ">" in item:
+            raise ValueError(f"Invalid premise {item.strip()!r}; expected 'name<name'")
+        for name in sides:
+            _ = names.setdefault(name, len(names))
+        pairs.append((names[sides[0]], names[sides[1]]))
 
     edge_tensor = torch.tensor(pairs, dtype=torch.long)
     pts, axis, energy = relax_bipolar_ordering(
@@ -162,9 +169,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the ARO CLI."""
-    args = _build_parser().parse_args(argv, namespace=_CLIArgs())
+    parser = _build_parser()
+    args = parser.parse_args(argv, namespace=_CLIArgs())
     if args.cmd == "check-order":
-        print(check_order_premises(args.edges, spatial_dim=args.dim, steps=args.steps))
+        try:
+            print(check_order_premises(args.edges, spatial_dim=args.dim, steps=args.steps))
+        except ValueError as err:
+            parser.error(str(err))
         return
 
     model = load_checkpoint(args.checkpoint).model
@@ -184,7 +195,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.cmd == "inspect":
         print(format_workspace_inspection(model, tok, args.prompt, top_k=args.top_k))
     else:
-        print(format_concept_triangle(model, tok, args.a, args.b, args.c))
+        try:
+            print(format_concept_triangle(model, tok, args.a, args.b, args.c))
+        except ValueError as err:
+            parser.error(str(err))
 
 
 if __name__ == "__main__":  # pragma: no cover

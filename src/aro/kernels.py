@@ -23,19 +23,13 @@ import importlib
 import math
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
 import torch
 
 from aro._triton_ops import (
     FAST_HOPPER,
-    LOSS_ONLY_TRITON_KERNEL_NAMES,
-    PURE_FORWARD_TRITON_KERNEL_NAMES,
-    audit_triton_kernel_sources,
     hopper_staged,
-    launch_affine_overwrite_weights_bwd,
-    launch_affine_overwrite_weights_fwd,
     launch_alg_gap_weights_stats_bwd,
     launch_alg_gap_weights_stats_fwd,
     launch_causal_prefix_mean_d2_bwd,
@@ -54,16 +48,12 @@ from aro._triton_ops import (
     pack_readout,
     triton_available,
 )
-from aro._triton_ops import (
-    audit_triton_ast_for_transcendentals as _audit_triton_ast_for_transcendentals,
-)
 from aro.geometry import (
     alg_gap_nll,
     alg_gap_weights_and_min,
     alg_sigmoid,
     cached_arange_1,
     cached_causal_mask,
-    cached_pos0_mask,
     cached_valid_past_mask,
     causal_prefix_rms_scale,
     pairwise_point_dist_sq,
@@ -74,7 +64,6 @@ from aro.geometry import (
 )
 
 if TYPE_CHECKING:
-    import ast
     from collections.abc import Callable, Generator, Iterable
     from contextlib import AbstractContextManager
 
@@ -82,18 +71,6 @@ if TYPE_CHECKING:
 
 type ARORuntimeMode = Literal["reference", "stage2b"]
 type GapMaskMode = Literal["none", "causal", "strict_past"]
-
-STAGE2B_PURE_FORWARD_CUSTOM_OPS: tuple[str, ...] = (
-    "aro::segment_scan",
-    "aro::rational_swiglu_packed_fwd",
-    "aro::alg_gap_weights_stats_fwd",
-    "aro::causal_prefix_mean_d2_fwd",
-    "aro::geom_equiv_block_fwd",
-    "aro::flash_alg_attn_fwd",
-    "aro::exact_pairwise_dist_sq_fwd",
-    "aro::affine_overwrite_weights_fwd",
-)
-STAGE2B_LOSS_ONLY_CUSTOM_OPS: tuple[str, ...] = ("aro::vocab_alg_gap_nll_fwd", "aro::panel_loss")
 
 _RUNTIME_MODE: contextvars.ContextVar[ARORuntimeMode] = contextvars.ContextVar(
     "aro_runtime_mode", default="reference"
@@ -126,8 +103,6 @@ _TRITON_LAUNCH_COUNTS: dict[str, int] = {
     "exact_dist_fwd": 0,
     "exact_dist_bwd": 0,
     "exact_dist_bwd_fast": 0,
-    "affine_ow_fwd": 0,
-    "affine_ow_bwd": 0,
 }
 _INT_TARGET_DTYPES: frozenset[torch.dtype] = frozenset(
     {torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8}
@@ -140,6 +115,8 @@ _MASK_MODE_TO_INT: dict[GapMaskMode, int] = {
     "strict_past": 2,
 }
 _FALLBACK_DIST_CHUNK_ELEMS = 8_000_000
+# The only `(channels, hidden channels, N)` the fused geometric FFN accepts under `fast_hopper_mode`.
+_HOPPER_GEOM_BLOCK_DIMS = (8, 16, 64)
 
 _TORCH_C_MOD = importlib.import_module("torch._C")
 _INCREMENT_VERSION_FN = cast(
@@ -184,10 +161,6 @@ class _VocabBwdCtx(_AutogradCtx, Protocol):
     fast_hopper: bool
 
 
-class _AffineBwdCtx(_AutogradCtx, Protocol):
-    rows_per_head: int
-
-
 class _GeomBlockBwdCtx(_AutogradCtx, Protocol):
     has_dg: bool
 
@@ -230,11 +203,6 @@ def _register_custom_op(
 def get_aro_runtime_mode() -> ARORuntimeMode:
     """Return the active ARO execution mode (`'reference'` or `'stage2b'`)."""
     return _RUNTIME_MODE.get()
-
-
-def set_aro_runtime_mode(mode: ARORuntimeMode) -> None:
-    """Set the active ARO execution mode for the current execution context."""
-    _ = _RUNTIME_MODE.set(mode)
 
 
 @contextmanager
@@ -373,37 +341,6 @@ def get_triton_launch_counts() -> dict[str, int]:
 def _record_triton_launch(name: str) -> None:  # pragma: no cover
     if not torch.compiler.is_compiling():
         _TRITON_LAUNCH_COUNTS[name] = _TRITON_LAUNCH_COUNTS.get(name, 0) + 1
-
-
-@dataclass(frozen=True, slots=True)
-class Stage2bKernelAuditReport:
-    """Executed-path audit of Stage 2b custom ops and pure-forward Triton kernel ASTs."""
-
-    pure_forward_custom_ops: tuple[str, ...]
-    loss_only_custom_ops: tuple[str, ...]
-    pure_forward_triton_kernels: tuple[str, ...]
-    loss_only_triton_kernels: tuple[str, ...]
-    kernel_violations: dict[str, tuple[str, ...]]
-    passed: bool
-
-
-def audit_triton_ast_for_transcendentals(tree: ast.AST) -> tuple[str, ...]:
-    """Return sorted prohibited transcendental `tl.<op>` calls found in a parsed Triton AST."""
-    return _audit_triton_ast_for_transcendentals(tree)
-
-
-def audit_stage2b_forward_kernels() -> Stage2bKernelAuditReport:
-    """Audit Stage 2b custom-op inventory and pure-forward Triton kernel ASTs."""
-    violations = audit_triton_kernel_sources()
-    passed = all(len(v) == 0 for v in violations.values())
-    return Stage2bKernelAuditReport(
-        pure_forward_custom_ops=STAGE2B_PURE_FORWARD_CUSTOM_OPS,
-        loss_only_custom_ops=STAGE2B_LOSS_ONLY_CUSTOM_OPS,
-        pure_forward_triton_kernels=PURE_FORWARD_TRITON_KERNEL_NAMES,
-        loss_only_triton_kernels=LOSS_ONLY_TRITON_KERNEL_NAMES,
-        kernel_violations=violations,
-        passed=passed,
-    )
 
 
 def is_non_compiler_dispatch_active() -> bool:  # pragma: no cover
@@ -783,7 +720,11 @@ def exact_pairwise_dist_sq_bwd_centered_ref(
     k_3d: Tensor,
     grad_out: Tensor,
 ) -> tuple[Tensor, Tensor]:
-    """Legacy centered-BMM backward retained as a benchmark and numerical diagnostic reference."""
+    """Centered-BMM distance backward used by `fast_dist_bwd_mode` (enabled by `fast_hopper_mode`).
+
+    Subtracting the shared query/key centroid before the GEMMs keeps the expansion
+    `2 * (rowsum(G) * q - G @ k)` accurate under large common translations.
+    """
     center = 0.5 * (q_3d.mean(dim=1, keepdim=True) + k_3d.mean(dim=1, keepdim=True))
     q_c = q_3d - center
     k_c = k_3d - center
@@ -791,36 +732,6 @@ def exact_pairwise_dist_sq_bwd_centered_ref(
     g_k = 2.0 * (
         grad_out.sum(dim=-2).unsqueeze(-1) * k_c - torch.bmm(grad_out.transpose(-1, -2), q_c)
     )
-    return g_q, g_k
-
-
-def _compensated_direct_bwd_one(tgt: Tensor, src: Tensor, weights: Tensor) -> Tensor:
-    """Pure target-dtype TwoDiff + TwoProd + Neumaier direct sum `2 * sum_s w[s,i]*(tgt[i]-src[s])`."""
-    acc = torch.zeros_like(tgt)
-    comp = torch.zeros_like(tgt)
-    for s in range(int(src.shape[1])):
-        w_col = weights[:, s, :].unsqueeze(-1)
-        s_row = src[:, s, :].unsqueeze(1)
-        diff_hi = tgt - s_row
-        v_diff = diff_hi - tgt
-        diff_lo = (tgt - (diff_hi - v_diff)) - (s_row + v_diff)
-        prod_hi = w_col * diff_hi
-        prod_lo = torch.addcmul(-prod_hi, w_col, diff_hi) + w_col * diff_lo
-        t = acc + prod_hi
-        c_step = torch.where(acc.abs() >= prod_hi.abs(), (acc - t) + prod_hi, (prod_hi - t) + acc)
-        comp += c_step + prod_lo
-        acc = t
-    return 2.0 * (acc + comp)
-
-
-def exact_pairwise_dist_sq_bwd_direct_ref(
-    q_3d: Tensor,
-    k_3d: Tensor,
-    grad_out: Tensor,
-) -> tuple[Tensor, Tensor]:
-    """Direct cancellation-free PyTorch reference backward `2 * sum G * (q - k)` (compensated)."""
-    g_q = _compensated_direct_bwd_one(q_3d, k_3d, grad_out.transpose(1, 2))
-    g_k = _compensated_direct_bwd_one(k_3d, q_3d, grad_out)
     return g_q, g_k
 
 
@@ -895,7 +806,7 @@ _OP_CAUSAL_PREFIX_D2_FWD = cast(
 def _impl_segment_scan(
     x: torch.Tensor, starts: torch.Tensor, reverse: bool  # noqa: FBT001
 ) -> torch.Tensor:
-    return launch_segment_scan(x.contiguous(), starts, reverse=reverse)
+    return launch_segment_scan(x.contiguous(), starts.contiguous(), reverse=reverse)
 
 
 def _fake_segment_scan(x: Tensor, starts: Tensor, reverse: bool) -> Tensor:  # noqa: FBT001
@@ -960,12 +871,10 @@ def document_center(x: Tensor, starts: Tensor) -> Tensor:
     return local - document_mean(local.mean(2), starts).unsqueeze(2)
 
 
-def _panel_reference(  # noqa: PLR0914
-    inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
-    weight: Tensor,
-    power: int,
-    bias: float,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+def _panel_forward(
+    inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor], power: int, bias: float
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Return `(loss, raw, dist, low, gap, inv, w, z)` for one reference readout panel."""
     dot, p2, e2, den, target, gamma = inputs
     raw = p2[:, None] + e2 - 2 * dot
     dist = safe_div(raw.clamp_min(0), den) - bias * safe_div(e2, den)
@@ -978,6 +887,17 @@ def _panel_reference(  # noqa: PLR0914
         w = w.square()
     z = w.sum(1, keepdim=True)
     loss = ((1 << power) * scaled.gather(1, target[:, None]).log1p() + z.log()).mean()
+    return loss, raw, dist, low, gap, inv, w, z
+
+
+def _panel_reference(  # noqa: PLR0914
+    inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
+    weight: Tensor,
+    power: int,
+    bias: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    dot, _, _, den, target, gamma = inputs
+    loss, raw, dist, low, gap, inv, w, z = _panel_forward(inputs, power, bias)
     delta = (-w / z).scatter_add_(1, target[:, None], torch.ones_like(z))
     dg = weight / dot.shape[0] * delta * inv
     tied = dist == low
@@ -998,6 +918,38 @@ def _panel_reference(  # noqa: PLR0914
     )
 
 
+def _panel_plan(points: Tensor, vocab: Tensor) -> tuple[bool, int, bool, Tensor]:
+    """Return `(gpu, panel_rows, native_bf16, vocab_operand)` shared by both panel losses."""
+    gpu = _can_use_triton_fp32_cuda(points)
+    size = vocab.shape[0]
+    panel = max(1, (64 << 20 if gpu else 1 << 20) // size)
+    if gpu and panel >= 128:
+        # Keep both reduction and output dimensions aligned for the gradient GEMMs.
+        panel -= panel % 128
+    # Match the precision of the fast probability path. Keep norms, minima,
+    # ties, normalizers and all reductions (including dVocab) in FP32.
+    native = (
+        fast_hopper_enabled() and points.dtype == torch.float32
+        and (gpu or points.device.type == "cpu")
+        and size >= 8192 and size % 128 == 0 and vocab.shape[1] % 64 == 0
+    )
+    e_mm = vocab.bfloat16() if native else pack_readout(vocab) if gpu else vocab
+    if native and not gpu:
+        e_mm = e_mm.float()
+    return gpu, panel, native, e_mm
+
+
+def _panel_dot(x: Tensor, e_mm: Tensor, *, gpu: bool, native: bool) -> tuple[Tensor, Tensor]:
+    """Return one panel's `(points @ vocab^T, points operand)` in the planned precision."""
+    dot = x.new_empty((x.shape[0], e_mm.shape[-2]))
+    x_mm = x.bfloat16() if native else pack_readout(x) if gpu else x
+    if gpu:
+        launch_readout_mm(x_mm, e_mm, dot, trans_b=True)
+    else:
+        _ = torch.mm(x_mm.to(x.dtype), e_mm.to(x.dtype).t(), out=dot)
+    return dot, x_mm
+
+
 def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
     points: torch.Tensor,
     vocab: torch.Tensor,
@@ -1012,36 +964,17 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
 ]:
     # Compute the scalar loss and its first derivatives together. Only the
     # point/vocabulary gradients survive the panel loop, even under AOTAutograd.
-    gpu = _can_use_triton_fp32_cuda(points)
-    rows, size = points.shape[0], vocab.shape[0]
-    panel = max(1, (64 << 20 if gpu else 1 << 20) // size)
-    if gpu and panel >= 128:
-        # Keep both reduction and output dimensions aligned for the gradient GEMMs.
-        panel -= panel % 128
+    gpu, panel, native, e_mm = _panel_plan(points, vocab)
+    rows = points.shape[0]
     gp, ge = torch.empty_like(points), torch.zeros_like(vocab)
     gn, gd, gg = torch.zeros_like(norms), torch.zeros_like(den), torch.zeros_like(gamma)
     total = points.new_zeros(())
-    # Match the precision of the fast probability path. Keep norms, minima,
-    # ties, normalizers and all reductions (including dVocab) in FP32.
-    native = (
-        fast_hopper_enabled() and points.dtype == torch.float32
-        and (gpu or points.device.type == "cpu")
-        and size >= 8192 and size % 128 == 0 and vocab.shape[1] % 64 == 0
-    )
-    e_mm = vocab.bfloat16() if native else pack_readout(vocab) if gpu else vocab
-    if native and not gpu:
-        e_mm = e_mm.float()
     for start in range(0, rows, panel):
         sl = slice(start, start + panel)
         x = points[sl]
         fraction = x.shape[0] / rows
         weight = points.new_full((), fraction)
-        dot = points.new_empty((x.shape[0], size))
-        x_mm = x.bfloat16() if native else pack_readout(x) if gpu else x
-        if gpu:
-            launch_readout_mm(x_mm, e_mm, dot, trans_b=True)
-        else:
-            _ = torch.mm(x_mm.to(x.dtype), e_mm.to(x.dtype).t(), out=dot)
+        dot, x_mm = _panel_dot(x, e_mm, gpu=gpu, native=native)
         inputs = (dot, x.square().sum(1), norms, den, targets[sl], gamma)
         if gpu:
             _record_triton_launch("vocab_nll_fwd")
@@ -1125,6 +1058,58 @@ _PANEL_LOSS = cast(
 )
 
 
+def _impl_panel_loss_only(  # noqa: PLR0913, PLR0917
+    points: torch.Tensor,
+    vocab: torch.Tensor,
+    norms: torch.Tensor,
+    den: torch.Tensor,
+    targets: torch.Tensor,
+    gamma: torch.Tensor,
+    power: int,
+    bias: float,
+) -> torch.Tensor:
+    # Evaluation needs only the loss: skip every derivative, its GEMMs and its scratch.
+    gpu, panel, native, e_mm = _panel_plan(points, vocab)
+    rows = points.shape[0]
+    total = points.new_zeros(())
+    for start in range(0, rows, panel):
+        sl = slice(start, start + panel)
+        x = points[sl]
+        dot, _ = _panel_dot(x, e_mm, gpu=gpu, native=native)
+        inputs = (dot, x.square().sum(1), norms, den, targets[sl], gamma)
+        if gpu:
+            _record_triton_launch("vocab_nll_fwd")
+            # Same launch configuration as training, so the loss matches it bitwise.
+            tie_grad = x.new_empty(x.shape[0]) if native else None
+            loss = launch_vocab_alg_gap_nll_fwd(
+                inputs, log2_power=power, norm_bias_lambda=bias, tie_grad=tie_grad
+            )[0]
+        else:
+            loss = _panel_forward(inputs, power, bias)[0]
+        total += loss * (x.shape[0] / rows)
+    return total
+
+
+def _fake_panel_loss_only(  # noqa: PLR0913, PLR0917
+    points: Tensor,
+    vocab: Tensor,
+    norms: Tensor,
+    den: Tensor,
+    targets: Tensor,
+    gamma: Tensor,
+    power: int,
+    bias: float,
+) -> Tensor:
+    _ = vocab, norms, den, targets, gamma, power, bias
+    return points.new_empty(())
+
+
+_PANEL_LOSS_ONLY = cast(
+    "Callable[..., Tensor]",
+    _register_custom_op("aro::panel_loss_only", _impl_panel_loss_only, _fake_panel_loss_only),
+)
+
+
 def panel_vocab_nll(  # noqa: PLR0913
     points: Tensor,
     vocab: Tensor,
@@ -1136,7 +1121,10 @@ def panel_vocab_nll(  # noqa: PLR0913
     log2_power: int,
     norm_bias_lambda: float,
 ) -> Tensor:
-    """Bound algebraic training scratch to a panel of at most 64M pairs (or one vocabulary row)."""
+    """Bound algebraic training scratch to a panel of at most 64M pairs (or one vocabulary row).
+
+    Without autograd (`torch.no_grad` or no input requiring grad) only the loss is computed.
+    """
     if targets.shape != points.shape[:-1] or targets.dtype not in _INT_TARGET_DTYPES:
         raise ValueError("Expected one integer target per prediction")
     if vocab.ndim != 2 or points.ndim < 2 or vocab.shape[1] != points.shape[-1]:
@@ -1150,7 +1138,7 @@ def panel_vocab_nll(  # noqa: PLR0913
         for t in (vocab, norms, den, gamma)
     ):
         raise ValueError("Readout tensors must share dtype and device")
-    return _PANEL_LOSS(
+    args = (
         points.flatten(0, -2).contiguous(),
         vocab.contiguous(),
         norms.contiguous(),
@@ -1159,7 +1147,11 @@ def panel_vocab_nll(  # noqa: PLR0913
         gamma,
         log2_power,
         norm_bias_lambda,
-    )[0]
+    )
+    trainable = (points, vocab, norms, den, gamma)
+    if not torch.is_grad_enabled() or not any(t.requires_grad for t in trainable):
+        return _PANEL_LOSS_ONLY(*args)
+    return _PANEL_LOSS(*args)[0]
 
 
 def fused_causal_prefix_rms_scale(
@@ -1278,115 +1270,6 @@ _OP_EXACT_DIST_FWD = cast(
         _fake_exact_pairwise_dist_sq_fwd,
         bwd_impl=_bwd_exact_pairwise_dist_sq,
         setup_ctx=_setup_exact_pairwise_dist_sq,
-    ),
-)
-
-
-def _impl_affine_overwrite_weights_fwd(  # pragma: no cover
-    d2_2d: torch.Tensor,
-    beta_1d: torch.Tensor,
-    tau_0d: torch.Tensor,
-    rows_per_head: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    _record_triton_launch("affine_ow_fwd")
-    return launch_affine_overwrite_weights_fwd(
-        d2_2d.contiguous(),
-        beta_1d.contiguous(),
-        tau_0d.reshape(()).contiguous(),
-        rows_per_head=rows_per_head,
-    )
-
-
-def _fake_affine_overwrite_weights_fwd(  # pragma: no cover
-    d2_2d: Tensor,
-    beta_1d: Tensor,
-    tau_0d: Tensor,
-    rows_per_head: int,
-) -> tuple[Tensor, Tensor]:
-    _ = (beta_1d, tau_0d, rows_per_head)
-    return d2_2d.new_empty(d2_2d.shape), d2_2d.new_empty(d2_2d.shape)
-
-
-def _impl_affine_overwrite_weights_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
-    d2_2d: torch.Tensor,
-    beta_1d: torch.Tensor,
-    tau_0d: torch.Tensor,
-    w_2d: torch.Tensor,
-    suf_2d: torch.Tensor,
-    g_w_2d: torch.Tensor,
-    rows_per_head: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    _record_triton_launch("affine_ow_bwd")
-    return launch_affine_overwrite_weights_bwd(
-        (
-            d2_2d.contiguous(),
-            beta_1d.contiguous(),
-            tau_0d.reshape(()).contiguous(),
-            w_2d.contiguous(),
-            suf_2d.contiguous(),
-        ),
-        g_w_2d,
-        rows_per_head=rows_per_head,
-    )
-
-
-def _fake_affine_overwrite_weights_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
-    d2_2d: Tensor,
-    beta_1d: Tensor,
-    tau_0d: Tensor,
-    w_2d: Tensor,
-    suf_2d: Tensor,
-    g_w_2d: Tensor,
-    rows_per_head: int,
-) -> tuple[Tensor, Tensor, Tensor]:
-    _ = (w_2d, suf_2d, g_w_2d, rows_per_head)
-    return d2_2d.new_empty(d2_2d.shape), beta_1d.new_empty(beta_1d.shape), tau_0d.new_empty(tau_0d.shape)
-
-
-_OP_AFFINE_OW_BWD = cast(
-    "Callable[..., tuple[Tensor, Tensor, Tensor]]",
-    _register_custom_op(
-        "aro::affine_overwrite_weights_bwd",
-        _impl_affine_overwrite_weights_bwd,
-        _fake_affine_overwrite_weights_bwd,
-    ),
-)
-
-
-def _setup_affine_overwrite_weights(  # pragma: no cover
-    ctx: object,
-    inputs: tuple[Tensor, Tensor, Tensor, int],
-    output: tuple[Tensor, Tensor],
-) -> None:
-    d2_2d, beta_1d, tau_0d, rows_per_head = inputs
-    w_2d, suf_2d = output
-    typed_ctx = cast("_AffineBwdCtx", ctx)
-    typed_ctx.save_for_backward(d2_2d, beta_1d, tau_0d, w_2d, suf_2d)
-    typed_ctx.rows_per_head = rows_per_head
-
-
-def _bwd_affine_overwrite_weights(  # pragma: no cover
-    ctx: object,
-    g_w: Tensor | None,
-    _g_suf: Tensor | None,
-) -> tuple[Tensor, Tensor, Tensor, None]:
-    typed_ctx = cast("_AffineBwdCtx", ctx)
-    d2_2d, beta_1d, tau_0d, w_2d, suf_2d = typed_ctx.saved_tensors
-    eff_gw = torch.zeros_like(w_2d) if g_w is None else g_w
-    g_d2, g_beta, g_tau = _OP_AFFINE_OW_BWD(
-        d2_2d, beta_1d, tau_0d, w_2d, suf_2d, eff_gw, typed_ctx.rows_per_head
-    )
-    return g_d2, g_beta, g_tau.reshape_as(tau_0d), None
-
-
-_OP_AFFINE_OW_FWD = cast(
-    "Callable[[Tensor, Tensor, Tensor, int], tuple[Tensor, Tensor]]",
-    _register_custom_op(
-        "aro::affine_overwrite_weights_fwd",
-        _impl_affine_overwrite_weights_fwd,
-        _fake_affine_overwrite_weights_fwd,
-        bwd_impl=_bwd_affine_overwrite_weights,
-        setup_ctx=_setup_affine_overwrite_weights,
     ),
 )
 
@@ -1627,7 +1510,7 @@ def can_use_geom_block_fusion(x: Tensor, *, num_ch: int, hid_ch: int, dim_n: int
     """Return whether `x` is eligible for fused Triton `GeometricEquivariantBlock`."""
     return (
         get_geom_block_fusion()
-        and (not fast_hopper_enabled() or (num_ch, hid_ch, dim_n) == (8, 16, 64))
+        and (not fast_hopper_enabled() or (num_ch, hid_ch, dim_n) == _HOPPER_GEOM_BLOCK_DIMS)
         and _can_use_triton_fp32_cuda(x)
         and x.numel() > 0
         and num_ch <= 16
@@ -1655,7 +1538,7 @@ def _geom_block_shapes_valid(
     if w1.ndim != 2:
         return False
     hid_ch = int(w1.shape[0])
-    if num_ch > 16 or hid_ch > 32 or dim_n > 128:
+    if not can_use_geom_block_fusion(x, num_ch=num_ch, hid_ch=hid_ch, dim_n=dim_n):
         return False
     shapes_ok = (
         w1.shape == (hid_ch, num_ch)
@@ -1679,8 +1562,6 @@ def try_fused_geom_equiv_block(  # noqa: PLR0914
     dg: tuple[Tensor, Tensor] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor] | None:
     """Run fused register-resident Triton `GeometricEquivariantBlock` when eligible on Stage 2b CUDA."""
-    if not get_geom_block_fusion() or not _can_use_triton_fp32_cuda(x) or x.numel() == 0:
-        return None
     if not _geom_block_shapes_valid(x, vc, weights, gates):
         return None
     w1, w2, w3 = weights
@@ -1710,8 +1591,8 @@ def try_fused_geom_equiv_block(  # noqa: PLR0914
     else:
         dg1_2d = g1_w.new_empty((0, hid_ch))
         dg2_2d = g1_w.new_empty((0, hid_ch))
-    if fast_hopper_enabled() and (num_ch, hid_ch, dim_n) == (8, 16, 64):
-        # Round only the centered channel operands. The residual and all
+    if fast_hopper_enabled():
+        # Eligibility admits only `_HOPPER_GEOM_BLOCK_DIMS` here. Round only the centered channel operands. The residual and all
         # geometric statistics remain FP32, including the origin subtraction.
         vc = vc.bfloat16()
     x_out_3d, cos_2d, nu_2d = _OP_GEOM_BLOCK_FWD(
@@ -2208,9 +2089,9 @@ def try_fused_flash_alg_attention(  # noqa: PLR0913, PLR0914
     u_c, r_pos, d_scale_m, v_vec = geom_inputs
     sq, sk, sv = scalar_inputs
     beta, gamma_t, tau, lam_s_scaled = head_params
-    if not get_flash_alg_attn() or not _can_use_triton_fp32_cuda(u_c) or u_c.numel() == 0:
-        return None
-    if not _flash_alg_shapes_valid(geom_inputs, scalar_inputs, head_params, log2_power=log2_power):
+    if not can_use_flash_alg_attn(u_c) or not _flash_alg_shapes_valid(
+        geom_inputs, scalar_inputs, head_params, log2_power=log2_power
+    ):
         return None
     d_u = int(u_c.shape[-1])
     use_bipolar = r_pos is not None
@@ -2283,39 +2164,58 @@ def packed_projection(packed: Tensor, weights: tuple[Tensor, ...]) -> Tensor:
     return cast("Callable[..., Tensor]", _PackedProjection.apply)(packed, *weights)
 
 
+def _require_fp32_reduction(tensor: Tensor) -> None:
+    """Reject BF16 reduced-precision reductions once, when a mixed GEMM's forward runs."""
+    if tensor.is_cuda and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction:
+        raise RuntimeError("Disable BF16 reduced-precision reductions before mixed projection training")
+
+
 def _bf16_mm(left: Tensor, right: Tensor) -> Tensor:
     if left.is_cuda:
-        if torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction:
-            raise RuntimeError("Disable BF16 reduced-precision reductions before mixed projection training")
         return torch.mm(left, right, out_dtype=torch.float32)
     # CPU lacks aten::mm.dtype. Preserve BF16 operand rounding and FP32 accumulation.
     return torch.mm(left.float(), right.float())
 
 
+def _bf16_bmm(left: Tensor, right: Tensor) -> Tensor:
+    if left.is_cuda:
+        return torch.bmm(left, right, out_dtype=torch.float32)
+    return torch.bmm(left.float(), right.float())
+
+
+class _BmmCtx(_AutogradCtx, Protocol):
+    shapes: tuple[torch.Size, torch.Size]
+
+
 class _BF16Bmm(torch.autograd.Function):
-    """Explicit backward for aten::bmm.dtype, which has no native derivative."""
+    """Explicit backward for aten::bmm.dtype, which has no native derivative.
+
+    Casting inside keeps FP32 inputs' gradients in FP32; a cast's ordinary backward would round them.
+    """
 
     @staticmethod
     @override
-    def forward(ctx: _AutogradCtx, left: Tensor, right: Tensor) -> Tensor:
-        ctx.save_for_backward(left, right)
-        if left.is_cuda:
-            return torch.bmm(left, right, out_dtype=torch.float32)
-        return torch.bmm(left.float(), right.float())
+    def forward(ctx: _BmmCtx, left: Tensor, right: Tensor) -> Tensor:
+        l16, r16 = left.bfloat16().flatten(0, -3), right.bfloat16().flatten(0, -3)
+        ctx.save_for_backward(l16, r16)
+        ctx.shapes = (left.shape, right.shape)
+        return _bf16_bmm(l16, r16)
 
     @staticmethod
     @override
-    def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
-        left, right = ctx.saved_tensors
-        grad = grad_outputs[0].bfloat16()
-        return torch.bmm(grad, right.transpose(1, 2)), torch.bmm(left.transpose(1, 2), grad)
+    def backward(ctx: _BmmCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
+        l16, r16 = ctx.saved_tensors
+        g16 = grad_outputs[0].bfloat16()
+        left_shape, right_shape = ctx.shapes
+        return (
+            _bf16_bmm(g16, r16.transpose(1, 2)).view(left_shape),
+            _bf16_bmm(l16.transpose(1, 2), g16).view(right_shape),
+        )
 
 
 def mixed_attention_product(left: Tensor, right: Tensor) -> Tensor:
-    """Multiply head batches with BF16 operands and FP32 output."""
-    a = left.bfloat16().flatten(0, -3)
-    b = right.bfloat16().flatten(0, -3)
-    result = cast("Callable[..., Tensor]", _BF16Bmm.apply)(a, b)
+    """Multiply head batches with BF16 operands and FP32 output and FP32 input gradients."""
+    result = cast("Callable[..., Tensor]", _BF16Bmm.apply)(left, right)
     return result.view(*left.shape[:-1], right.shape[-1])
 
 
@@ -2325,6 +2225,8 @@ class _BF16Linear(torch.autograd.Function):
     @staticmethod
     @override
     def forward(ctx: _AutogradCtx, x: Tensor, weight: Tensor, bf16_output: bool) -> Tensor:
+        # Check backend flags here: backward follows the forward even outside its scope.
+        _require_fp32_reduction(x)
         x16, w16 = x.bfloat16(), weight.bfloat16()
         ctx.save_for_backward(x16, w16)
         flat = x16.reshape(-1, x.shape[-1])
@@ -2338,9 +2240,12 @@ class _BF16Linear(torch.autograd.Function):
         return _bf16_mm(g16, w16).view_as(x16), _bf16_mm(g16.T, x16.reshape(-1, x16.shape[-1])), None
 
 
-def scalar_projection(x: Tensor, weight: Tensor, *, bf16: bool, bf16_output: bool = False) -> Tensor:
-    """Bias-free projection with optional BF16 operands and output. Mixed dW accumulates in FP32."""
-    if not bf16 and not bf16_output and not (fast_hopper_enabled() and x.dtype == torch.float32):
+def scalar_projection(x: Tensor, weight: Tensor, *, bf16_output: bool = False) -> Tensor:
+    """Bias-free projection, with BF16 operands under `fast_hopper_mode` or for a BF16 output.
+
+    FP32 inputs outside `fast_hopper_mode` use a strict FP32 `linear`. Mixed dW accumulates in FP32.
+    """
+    if not bf16_output and not (fast_hopper_enabled() and x.dtype == torch.float32):
         return torch.nn.functional.linear(x, weight)
     if x.dtype != torch.float32 or weight.dtype != torch.float32:
         raise ValueError("Selective BF16 requires FP32 inputs and master weights")
@@ -2425,6 +2330,7 @@ class _BF16RationalFFN(torch.autograd.Function):
     @staticmethod
     @override
     def forward(ctx: _AutogradCtx, x: Tensor, w12: Tensor, w3: Tensor) -> Tensor:
+        _require_fp32_reduction(x)
         x16, w12_16, w3_16 = x.bfloat16(), w12.bfloat16(), w3.bfloat16()
         ab = torch.mm(x16, w12_16.T) if fast_hopper_enabled() else _bf16_mm(x16, w12_16.T)
         hidden = _OP_RATIONAL_FWD(ab, True)  # noqa: FBT003
@@ -2449,54 +2355,6 @@ def try_bf16_rational_ffn(x: Tensor, w12: Tensor, w3: Tensor) -> Tensor | None:
         raise ValueError("Selective BF16 requires FP32 inputs and master weights")
     out = cast("Callable[..., Tensor]", _BF16RationalFFN.apply)(x.reshape(-1, x.shape[-1]), w12, w3)
     return out.view(*x.shape[:-1], w3.shape[0])
-
-
-def fused_affine_overwrite_weights(
-    d2: Tensor,
-    beta_m: Tensor,
-    tau_write: Tensor,
-    valid_past: Tensor,
-) -> Tensor:
-    """Compute exact affine-overwrite weights `m_{ij} prod_{k=j+1}^{i-1} (1 - m_{ik})` safely."""
-    seq_len = int(d2.shape[-1])
-    is_square = d2.ndim >= _MIN_VOCAB_NDIM and int(d2.shape[-2]) == seq_len
-    canonical_mask = valid_past is cached_valid_past_mask(seq_len, d2.device)
-    cuda_params_ok = (
-        beta_m.is_cuda
-        and tau_write.is_cuda
-        and beta_m.device == d2.device
-        and tau_write.device == d2.device
-        and beta_m.dtype == torch.float32
-        and tau_write.dtype == torch.float32
-    )
-    if (
-        _can_use_triton_fp32_cuda(d2)
-        and cuda_params_ok
-        and is_square
-        and canonical_mask
-        and d2.numel() > 0
-    ):  # pragma: no cover
-        lead = d2.shape[:-1]
-        beta_1d = beta_m.reshape(-1)
-        rows_per_head = int(d2.shape[-2]) if (d2.ndim >= 4 and beta_1d.numel() > 1) else 1
-        w_2d, _ = _OP_AFFINE_OW_FWD(
-            d2.reshape(-1, seq_len), beta_1d, tau_write.reshape(()), rows_per_head
-        )
-        return w_2d.reshape(*lead, seq_len)
-
-    pos0_col = cached_pos0_mask(seq_len, d2.device).unsqueeze(-1)
-    strict_past = valid_past & (~pos0_col)
-    m_val = (
-        alg_sigmoid(beta_m * (tau_write - d2))
-        .masked_fill(~strict_past, 0.0)
-        .clamp_max(1.0 - 1e-5)
-    )
-    one_minus = 1.0 - m_val
-    suffix_incl = torch.cumprod(one_minus.flip(-1), dim=-1).flip(-1)
-    strict_suffix = torch.cat(
-        [suffix_incl[..., 1:], torch.ones_like(suffix_incl[..., :1])], dim=-1
-    )
-    return m_val * strict_suffix
 
 
 def _mask_for_mode(mask_mode: GapMaskMode, seq_len: int, device: torch.device) -> Tensor | None:

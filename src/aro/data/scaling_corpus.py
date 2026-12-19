@@ -1,13 +1,13 @@
-"""Lossless byte-level BPE repair, corpus certification, and deterministic document packing.
+"""Deterministic document packing and the one verified loader for packed scaling corpora.
 
 Implements P0 data hygiene for ARO scaling studies (`src/aro/SCALING.md`):
-  - Repairs missing ByteLevel alphabet symbols in a fixed-size BPE tokenizer by replacing
-    late unused non-space-prefixed merges, preserving exact vocabulary size and all certified
-    reasoning lexical IDs.
-  - Certifies 0 Unicode round-trip failures, 0 candidate-boundary failures, and exact fertility.
   - Deterministically splits documents by document ID into strictly disjoint `long_docs`,
     `dev`, `final`, and `train` partitions with explicit `<|endoftext|>` markers, immutable
     SHA-256 content hashes, and exact UTF-8 byte counts for bits-per-byte (BPB) evaluation.
+  - `verify_corpus_manifest` loads either layout with full SHA-256 checks of every eval split:
+    monolithic `scaling_v1..v3` (`train.bin`, `dev.bin`, `final.bin`, `long_docs.json`) or
+    sharded `scaling_v4` (`main/blocks.json`, `extension/blocks.json`, `eval/dev.bin`,
+    `eval/final.bin`, `eval/long_docs.json`).
 """
 
 from __future__ import annotations
@@ -18,76 +18,21 @@ import math
 import os
 import random
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, cast, final
+from typing import TYPE_CHECKING, Literal, cast, final
 
 import numpy as np
-from tokenizers import Tokenizer, pre_tokenizers
+from tokenizers import Tokenizer
 
-from aro.data.deep_reasoning_templates import (
-    DEV_ADJS,
-    DEV_ANIMALS,
-    DEV_COLORS,
-    DEV_CONTAINERS,
-    DEV_LOCATIONS,
-    DEV_OBJECTS,
-    DEV_PEOPLE,
-    DEV_VERBS,
-    STEP23_ALL_SEEN_WORDS,
-    TEST_ADJS,
-    TEST_ANIMALS,
-    TEST_COLORS,
-    TEST_CONTAINERS,
-    TEST_LOCATIONS,
-    TEST_OBJECTS,
-    TEST_PEOPLE,
-    TEST_VERBS,
-    UNSEEN_COLORS,
-)
+from aro.spec_parsing import parse_choice
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable
     from pathlib import Path
 
 EOD_MARKER = "<|endoftext|>"
 
-_UNICODE_STRESS_CASES: tuple[str, ...] = (
-    "ASCII printable: !\"#$%&'()*+,-./0123456789:;<=>?@[\\]^_`{|}~",
-    "Math & symbols: \u03b1 + \u03b2 = \u03b3, \u2211_{i=1}^n x_i\u00b2 \u2264 \u221e, \u0394 \u2260 0, \u2192 \u2194",
-    "Accents & scripts: caf\u00e9 r\u00e9sum\u00e9 na\u00efve \u00fcber Stra\u00dfe \u0395\u03bb\u03bb\u03b7\u03bd\u03b9\u03ba\u03ac \u65e5\u672c\u8a9e \ud55c\uad6d\uc5b4",
-    'Code & JSON: {"key": [1, 2, 3], "path": "a\\nb\\tc"}',
-    "Emoji & punctuation: \u2014 \u2013 \u2026 \u2018quotes\u2019 \u201cdouble\u201d \U0001f9ea \U0001f680",
-)
-
-
-@dataclass(frozen=True, slots=True)
-class TokenizerRepairReport:
-    """Audit record of lossless ByteLevel alphabet repair."""
-
-    source_path: str
-    output_path: str
-    vocab_size: int
-    missing_before: int
-    replaced_tokens: tuple[str, ...]
-    added_symbols: tuple[str, ...]
-    sha256: str
-
-
-@dataclass(frozen=True, slots=True)
-class TokenizerCertReport:
-    """Lossless round-trip, candidate-boundary, and fertility certification report."""
-
-    vocab_size: int
-    sha256: str
-    missing_byte_symbols: int
-    roundtrip_failures: tuple[str, ...]
-    boundary_failures: tuple[str, ...]
-    sample_utf8_bytes: int
-    sample_tokens: int
-    sample_words: int
-    tokens_per_utf8_byte: float
-    tokens_per_word: float
-    frac_words_ge_4_tokens: float
-
+type CorpusPhase = Literal["auto", "main", "extension"]
+type EvalSplitName = Literal["dev", "final"]
 
 @dataclass(frozen=True, slots=True)
 class PackedCorpusConfig:
@@ -130,7 +75,11 @@ class PackedSplitStats:
 
 @dataclass(frozen=True, slots=True)
 class PackedCorpusManifest:
-    """Immutable content-hashed manifest for one versioned packed corpus."""
+    """Immutable content-hashed manifest for one versioned packed corpus.
+
+    Filenames are relative to the corpus directory. A `sharded` (`scaling_v4`) manifest names
+    its phase's `blocks.json` as `train.filename` and binds `train.sha256` to the recipe hash.
+    """
 
     corpus_name: str
     seq_len: int
@@ -145,6 +94,7 @@ class PackedCorpusManifest:
     long_docs_sha256: str
     vocab_size: int | None = None
     token_dtype: str = "uint16"
+    sharded: bool = False
 
 
 def sha256_file(path: Path) -> str:
@@ -178,173 +128,6 @@ def compute_bpb(mean_nll_nats: float, num_tokens: int, num_utf8_bytes: int) -> f
     if num_tokens <= 0 or num_utf8_bytes <= 0:
         raise ValueError("num_tokens and num_utf8_bytes must be positive")
     return (mean_nll_nats * float(num_tokens)) / (math.log(2.0) * float(num_utf8_bytes))
-
-
-def collect_certified_reasoning_words() -> tuple[str, ...]:
-    """Return sorted tuple of all certified train/dev/test reasoning lexicon words."""
-    words: set[str] = set(STEP23_ALL_SEEN_WORDS)
-    for pool in (
-        DEV_ANIMALS,
-        DEV_PEOPLE,
-        DEV_OBJECTS,
-        DEV_CONTAINERS,
-        DEV_LOCATIONS,
-        DEV_VERBS,
-        DEV_ADJS,
-        DEV_COLORS,
-        TEST_ANIMALS,
-        TEST_PEOPLE,
-        TEST_OBJECTS,
-        TEST_CONTAINERS,
-        TEST_LOCATIONS,
-        TEST_VERBS,
-        TEST_ADJS,
-        TEST_COLORS,
-        UNSEEN_COLORS,
-    ):
-        words.update(pool)
-    return tuple(sorted(words))
-
-
-def _parse_merge_pair(entry: object) -> tuple[str, str]:
-    if isinstance(entry, str):
-        left, right = entry.split(" ", maxsplit=1)
-        return left, right
-    pair = cast("list[str]", entry)
-    return pair[0], pair[1]
-
-
-def _select_replaceable_merges(
-    merges: list[object],
-    needed: int,
-    protected: set[str],
-) -> tuple[list[int], list[str]]:
-    referenced: set[str] = set()
-    chosen_indices: list[int] = []
-    chosen_tokens: list[str] = []
-    for idx in range(len(merges) - 1, -1, -1):
-        left, right = _parse_merge_pair(merges[idx])
-        merged = left + right
-        can_replace = (
-            len(chosen_indices) < needed
-            and merged not in referenced
-            and merged not in protected
-            and not merged.startswith("\u0120")
-        )
-        if can_replace:
-            chosen_indices.append(idx)
-            chosen_tokens.append(merged)
-        else:
-            referenced.add(left)
-            referenced.add(right)
-    if len(chosen_indices) < needed:
-        raise ValueError(
-            f"Only found {len(chosen_indices)} replaceable late merges, need {needed}"
-        )
-    return chosen_indices, chosen_tokens
-
-
-def repair_lossless_byte_bpe(
-    source_path: Path,
-    output_path: Path,
-    *,
-    protected_tokens: Sequence[str] = (),
-) -> TokenizerRepairReport:
-    """Repair missing ByteLevel alphabet symbols while preserving exact vocab size and protected IDs."""
-    raw = cast("dict[str, object]", json.loads(source_path.read_text(encoding="utf-8")))
-    model = cast("dict[str, object]", raw["model"])
-    vocab = cast("dict[str, int]", model["vocab"])
-    merges = cast("list[object]", model["merges"])
-    orig_size = len(vocab)
-
-    byte_alpha = set(pre_tokenizers.ByteLevel.alphabet())
-    missing = sorted(byte_alpha - set(vocab))
-    if not missing:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        _ = output_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-        return TokenizerRepairReport(
-            source_path=str(source_path),
-            output_path=str(output_path),
-            vocab_size=orig_size,
-            missing_before=0,
-            replaced_tokens=(),
-            added_symbols=(),
-            sha256=sha256_file(output_path),
-        )
-
-    protected = set(byte_alpha) | set(protected_tokens) | {EOD_MARKER, "<|pad|>"}
-    for tok in protected_tokens:
-        protected.add("\u0120" + tok)
-    drop_indices, replaced_tokens = _select_replaceable_merges(merges, len(missing), protected)
-    drop_set = set(drop_indices)
-
-    for old_tok, new_sym in zip(replaced_tokens, missing, strict=True):
-        old_id = vocab.pop(old_tok)
-        vocab[new_sym] = old_id
-    model["merges"] = [m for idx, m in enumerate(merges) if idx not in drop_set]
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    _ = output_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-    return TokenizerRepairReport(
-        source_path=str(source_path),
-        output_path=str(output_path),
-        vocab_size=len(vocab),
-        missing_before=len(missing),
-        replaced_tokens=tuple(replaced_tokens),
-        added_symbols=tuple(missing),
-        sha256=sha256_file(output_path),
-    )
-
-
-def certify_tokenizer(
-    tokenizer_path: Path,
-    sample_texts: Sequence[str],
-    *,
-    certified_words: Sequence[str] = (),
-) -> TokenizerCertReport:
-    """Certify lossless Unicode round-trips, single-token candidate boundaries, and fertility."""
-    tok = Tokenizer.from_file(str(tokenizer_path))
-    vocab = tok.get_vocab()
-    missing_bytes = len(set(pre_tokenizers.ByteLevel.alphabet()) - set(vocab))
-
-    roundtrip_failures: list[str] = []
-    for case in (*_UNICODE_STRESS_CASES, *sample_texts):
-        ids = tok.encode(case).ids
-        decoded = tok.decode(ids, skip_special_tokens=False)
-        if decoded != case:
-            roundtrip_failures.append(case[:60])
-
-    boundary_failures: list[str] = []
-    for word in certified_words:
-        prefixed = " " + word
-        ids = tok.encode(prefixed).ids
-        if len(ids) != 1 or tok.decode(ids, skip_special_tokens=False) != prefixed:
-            boundary_failures.append(word)
-
-    total_bytes = 0
-    total_tokens = 0
-    total_words = 0
-    ge4_words = 0
-    for text in sample_texts:
-        total_bytes += len(text.encode("utf-8"))
-        total_tokens += len(tok.encode(text).ids)
-        for w in text.split():
-            total_words += 1
-            if len(tok.encode(" " + w).ids) >= 4:
-                ge4_words += 1
-
-    return TokenizerCertReport(
-        vocab_size=tok.get_vocab_size(),
-        sha256=sha256_file(tokenizer_path),
-        missing_byte_symbols=missing_bytes,
-        roundtrip_failures=tuple(roundtrip_failures),
-        boundary_failures=tuple(boundary_failures),
-        sample_utf8_bytes=total_bytes,
-        sample_tokens=total_tokens,
-        sample_words=total_words,
-        tokens_per_utf8_byte=float(total_tokens) / float(max(1, total_bytes)),
-        tokens_per_word=float(total_tokens) / float(max(1, total_words)),
-        frac_words_ge_4_tokens=float(ge4_words) / float(max(1, total_words)),
-    )
 
 
 @final
@@ -482,9 +265,9 @@ def pack_document_corpus(
     return manifest
 
 
-def _parse_split_stats(raw: dict[str, object]) -> PackedSplitStats:
+def _parse_split_stats(raw: dict[str, object], *, prefix: str = "") -> PackedSplitStats:
     return PackedSplitStats(
-        filename=str(raw["filename"]),
+        filename=f"{prefix}{raw['filename']}",
         num_tokens=int(str(raw["num_tokens"])),
         num_utf8_bytes=int(str(raw["num_utf8_bytes"])),
         num_docs=int(str(raw["num_docs"])),
@@ -492,18 +275,8 @@ def _parse_split_stats(raw: dict[str, object]) -> PackedSplitStats:
     )
 
 
-def verify_corpus_manifest(
-    corpus_dir: Path,
-    *,
-    expected_tokenizer_sha256: str | None = None,
-    verify_train: bool = True,
-) -> PackedCorpusManifest:
-    """Load `manifest.json` and verify every split's SHA-256 digest and tokenizer hash."""
-    raw = cast(
-        "dict[str, object]",
-        json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8")),
-    )
-    manifest = PackedCorpusManifest(
+def _load_monolithic_manifest(raw: dict[str, object]) -> PackedCorpusManifest:
+    return PackedCorpusManifest(
         corpus_name=str(raw["corpus_name"]),
         seq_len=int(str(raw["seq_len"])),
         seed=int(str(raw["seed"])),
@@ -518,6 +291,79 @@ def verify_corpus_manifest(
         long_docs_count=int(str(raw["long_docs_count"])),
         long_docs_sha256=str(raw["long_docs_sha256"]),
     )
+
+
+def _load_sharded_manifest(
+    corpus_dir: Path, raw: dict[str, object], phase: Literal["main", "extension"]
+) -> PackedCorpusManifest:
+    blocks_name = f"{phase}/blocks.json"
+    blocks = cast(
+        "list[dict[str, object]]",
+        json.loads((corpus_dir / blocks_name).read_text(encoding="utf-8")),
+    )
+    if not blocks:
+        raise ValueError(f"{blocks_name} lists no training blocks")
+    long_docs_name = "eval/long_docs.json"
+    return PackedCorpusManifest(
+        corpus_name=f"{raw['preset_name']}_{phase}",
+        seq_len=int(str(blocks[0]["seq_len"])),
+        # Sharded corpora fix their data order in the block layout; 42 is the recorded seed.
+        seed=42,
+        tokenizer_sha256=str(raw["tokenizer_sha256"]),
+        eod_token_id=int(str(raw["eod_token_id"])),
+        vocab_size=int(str(raw["vocab_size"])),
+        token_dtype="uint16",  # noqa: S106
+        train=PackedSplitStats(
+            filename=blocks_name,
+            num_tokens=int(str(raw[f"{phase}_tokens"])),
+            num_utf8_bytes=int(str(raw[f"{phase}_utf8_bytes"])),
+            num_docs=0,  # not recorded for sharded splits
+            # Bind resume verification to the recipe so main -> extension resume stays verified.
+            sha256=str(raw["recipe_sha256"]),
+        ),
+        dev=_parse_split_stats(cast("dict[str, object]", raw["dev_stats"]), prefix="eval/"),
+        final=_parse_split_stats(cast("dict[str, object]", raw["final_stats"]), prefix="eval/"),
+        long_docs_filename=long_docs_name,
+        long_docs_count=int(str(raw["long_eval_docs"])),
+        # The v4 writer records no long-doc digest; bind the bytes present at load time.
+        long_docs_sha256=sha256_file(corpus_dir / long_docs_name),
+        sharded=True,
+    )
+
+
+def _verify_split(corpus_dir: Path, split: PackedSplitStats, token_dtype: str) -> None:
+    path = corpus_dir / split.filename
+    actual = sha256_file(path)
+    if actual != split.sha256:
+        raise ValueError(f"Checksum mismatch for {split.filename}: {actual} != {split.sha256}")
+    if path.stat().st_size != split.num_tokens * np.dtype(token_dtype).itemsize:
+        raise ValueError(f"Token count or dtype mismatch for {split.filename}")
+
+
+def verify_corpus_manifest(
+    corpus_dir: Path,
+    *,
+    phase: CorpusPhase = "auto",
+    expected_tokenizer_sha256: str | None = None,
+    verify_train: bool = True,
+) -> PackedCorpusManifest:
+    """Load a monolithic or sharded corpus manifest and verify its splits' SHA-256 digests.
+
+    `phase` picks a sharded corpus's training phase; `"auto"` loads `main` when
+    `main/blocks.json` exists and the monolithic layout otherwise. `dev` and `final` are always
+    hashed in full. Monolithic `train.bin` is hashed when `verify_train`; sharded training blocks
+    are hashed by `StridedBlockReader` on first use.
+    """
+    raw = cast(
+        "dict[str, object]",
+        json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8")),
+    )
+    if phase == "auto" and not (corpus_dir / "main" / "blocks.json").is_file():
+        manifest = _load_monolithic_manifest(raw)
+    else:
+        manifest = _load_sharded_manifest(
+            corpus_dir, raw, "extension" if phase == "extension" else "main"
+        )
     if manifest.token_dtype not in {"uint16", "uint32"}:
         raise ValueError("Unknown token dtype")
     if expected_tokenizer_sha256 is not None and manifest.tokenizer_sha256 != expected_tokenizer_sha256:
@@ -525,16 +371,41 @@ def verify_corpus_manifest(
             f"Tokenizer hash mismatch: manifest={manifest.tokenizer_sha256}, "
             + f"expected={expected_tokenizer_sha256}"
         )
-    splits = (manifest.train, manifest.dev, manifest.final) if verify_train else (manifest.dev, manifest.final)
+    hash_train = verify_train and not manifest.sharded
+    splits = (manifest.train, manifest.dev, manifest.final) if hash_train else (manifest.dev, manifest.final)
     for split in splits:
-        actual = sha256_file(corpus_dir / split.filename)
-        if actual != split.sha256:
-            raise ValueError(f"Checksum mismatch for {split.filename}: {actual} != {split.sha256}")
-        if (corpus_dir / split.filename).stat().st_size != split.num_tokens * np.dtype(manifest.token_dtype).itemsize:
-            raise ValueError(f"Token count or dtype mismatch for {split.filename}")
+        _verify_split(corpus_dir, split, manifest.token_dtype)
     long_actual = sha256_file(corpus_dir / manifest.long_docs_filename)
     if long_actual != manifest.long_docs_sha256:
         raise ValueError(
             f"Checksum mismatch for {manifest.long_docs_filename}: {long_actual} != {manifest.long_docs_sha256}"
         )
     return manifest
+
+
+def select_eval_split(manifest: PackedCorpusManifest, split_name: str) -> PackedSplitStats:
+    """Return the `dev` or `final` split stats, rejecting any other `split_name`."""
+    name: EvalSplitName = parse_choice("split_name", split_name, ("dev", "final"))
+    return manifest.dev if name == "dev" else manifest.final
+
+
+def load_long_documents(corpus_dir: Path, manifest: PackedCorpusManifest) -> list[LongDocumentRecord]:
+    """Load the held-out long documents, checking their digest and recorded count."""
+    path = corpus_dir / manifest.long_docs_filename
+    actual = sha256_file(path)
+    if actual != manifest.long_docs_sha256:
+        raise ValueError(f"Checksum mismatch for {manifest.long_docs_filename}: {actual} != {manifest.long_docs_sha256}")
+    raw = cast("list[dict[str, object]]", json.loads(path.read_text(encoding="utf-8")))
+    if len(raw) != manifest.long_docs_count:
+        raise ValueError(
+            f"{manifest.long_docs_filename} holds {len(raw)} documents, manifest records {manifest.long_docs_count}"
+        )
+    return [
+        LongDocumentRecord(
+            doc_id=int(str(d["doc_id"])),
+            num_tokens=int(str(d["num_tokens"])),
+            num_utf8_bytes=int(str(d["num_utf8_bytes"])),
+            token_ids=tuple(int(str(t)) for t in cast("list[object]", d["token_ids"])),
+        )
+        for d in raw
+    ]

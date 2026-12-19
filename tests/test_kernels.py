@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
-from typing import cast
+import os
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
 
-from aro import kernels
+from aro import _triton_ops, inference, kernels  # noqa: PLC2701
 from aro.geometry import (
     alg_gap_nll,
     alg_gap_weights_and_min,
@@ -20,21 +21,16 @@ from aro.geometry import (
     safe_div,
     safe_sqrt,
 )
-from aro.inference import StaticInferenceSession, scalar_qk_squared_distances
+from aro.inference import StaticInferenceSession
 from aro.kernels import (
     alg_swiglu_packed,
     aro_runtime_mode,
-    audit_stage2b_forward_kernels,
-    audit_triton_ast_for_transcendentals,
     exact_pairwise_dist_sq,
-    exact_pairwise_dist_sq_bwd_direct_ref,
-    fused_affine_overwrite_weights,
     fused_alg_gap_weights_and_stats,
     fused_vocab_alg_gap_nll,
     get_aro_runtime_mode,
     rational_swiglu_packed,
     scalar_projection,
-    set_aro_runtime_mode,
     triton_kernels_available,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
@@ -47,6 +43,9 @@ from aro.nn_utils import (
     step_optimizer,
 )
 from tests.invariant_checks import audit_pure_forward_ops
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_prefix_rms_scale_rejects_document_starts_without_causal() -> None:
@@ -62,24 +61,33 @@ def test_runtime_mode_context_restores_previous_mode() -> None:
         assert get_aro_runtime_mode() == "stage2b"
     assert get_aro_runtime_mode() == "reference"
 
-    set_aro_runtime_mode("stage2b")
-    try:
-        assert get_aro_runtime_mode() == "stage2b"
-    finally:
-        set_aro_runtime_mode("reference")
-    assert get_aro_runtime_mode() == "reference"
-
 
 def test_stage2b_pure_forward_kernels_contain_no_transcendentals() -> None:
-    audit = audit_stage2b_forward_kernels()
-    assert audit.passed is True
-    assert audit.pure_forward_custom_ops
-    assert all(v == () for v in audit.kernel_violations.values())
-    # The AST auditor must actually flag transcendental Triton calls.
-    assert audit_triton_ast_for_transcendentals(ast.parse("y = tl.exp(x)")) == (
-        "tl.exp",
-    )
-    assert audit_triton_ast_for_transcendentals(ast.parse("y = x * x + 1.0")) == ()
+    violations = _triton_ops.audit_triton_kernel_sources()
+    assert violations
+    assert all(v == () for v in violations.values())
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("y = tl.exp(x)", ("tl.exp",)),
+        ("y = tl.math.exp(x)", ("tl.math.exp",)),
+        ("y = tl.math.log2(x) + tl.sigmoid(x)", ("tl.math.log2", "tl.sigmoid")),
+        ("y = libdevice.exp(x)", ("libdevice.exp",)),
+        ("y = libdevice.exp2(x)", ("libdevice.exp2",)),
+        ("y = libdevice.expf(x)", ("libdevice.expf",)),
+        ("y = tl.extra.cuda.libdevice.fast_logf(x)", ("tl.extra.cuda.libdevice.fast_logf",)),
+        ("f = libdevice.tanh\ny = f(x)", ("libdevice.tanh",)),
+        ("y = exp(x)", ("exp",)),
+        ("y = obj.f(x).exp()", ("<expr>.exp",)),
+        ("y = x * x + tl.sqrt(x) + tl.math.rsqrt(x) + cfg.log2_power", ()),
+    ],
+)
+def test_transcendental_audit_walks_full_call_chains(
+    source: str, expected: tuple[str, ...]
+) -> None:
+    assert _triton_ops.audit_triton_ast_for_transcendentals(ast.parse(source)) == expected
 
 
 def test_rational_swiglu_packed_matches_fp64_oracle() -> None:  # noqa: PLR0914
@@ -410,43 +418,16 @@ def test_distance_tiles_and_strides_against_fp64(width: int, *, causal: bool) ->
         expected = torch.autograd.grad(
             ref, (q64, k64), weights.double(), retain_graph=True
         )
-        direct = exact_pairwise_dist_sq_bwd_direct_ref(
-            q, k, weights.tril() if causal else weights
-        )
         actual = torch.autograd.grad(
             out, (q_dev, k_dev), weights.to(dev), retain_graph=True
         )
-        # The compensated direct reference (and the CUDA kernel that mirrors it) must stay
-        # accurate where the naive CPU fallback's FP32 reduction cancels.
-        checked = (*direct, *actual) if dev.type == "cuda" else direct
-        for got, target in zip(checked, (*expected, *expected), strict=False):
+        if dev.type != "cuda":
+            # The CPU fallback's FP32 reduction cancels; only the CUDA kernel is compensated.
+            continue
+        for got, target in zip(actual, expected, strict=True):
             assert (
                 (got.double().cpu() - target).abs() / (1e-4 + target.abs())
             ).max() <= 2e-5
-
-
-def test_exact_pairwise_dist_sq_direct_vs_centered_adversarial() -> None:
-    # Adversarial +1000 offset backward: compensated direct difference beats centered BMM vs FP64.
-    seed_all(777)
-    q_adv = torch.randn((3, 19, 35), dtype=torch.float32) * 3.0 + 1000.0
-    k_adv = torch.randn((3, 41, 35), dtype=torch.float32) * 3.0 + 1000.0
-    q_adv[:, 4] = k_adv[:, 7]
-    q_adv[:, 5] = k_adv[:, 8] + 1e-4
-    go_adv = torch.randn((3, 19, 41), dtype=torch.float32)
-    gq_dir, gk_dir = exact_pairwise_dist_sq_bwd_direct_ref(q_adv, k_adv, go_adv)
-    q64, k64 = q_adv.double().requires_grad_(), k_adv.double().requires_grad_()
-    d64 = ((q64.unsqueeze(-2) - k64.unsqueeze(-3)) ** 2).sum(-1)
-    torch.autograd.backward(d64, go_adv.double())
-    assert q64.grad is not None
-    assert k64.grad is not None
-    gq_dir_mix = float(
-        ((gq_dir.double() - q64.grad).abs() / (1e-4 + q64.grad.abs())).max().item()
-    )
-    gk_dir_mix = float(
-        ((gk_dir.double() - k64.grad).abs() / (1e-4 + k64.grad.abs())).max().item()
-    )
-    assert gq_dir_mix <= 2e-5
-    assert gk_dir_mix <= 2e-5
 
 
 def test_stage2b_causal_scalar_attention_matches_full_diagnostics() -> None:
@@ -492,46 +473,8 @@ def test_stage2b_scalar_qk_squared_distances_exact_zero() -> None:
     sk_s = sq_s.clone()
     sk_sq = (sk_s * sk_s).sum(dim=-1)
     with aro_runtime_mode("stage2b"):
-        d2_s2b = scalar_qk_squared_distances(sq_s, sk_s, sk_sq)
+        d2_s2b = inference._scalar_qk_squared_distances(sq_s, sk_s, sk_sq)  # pyright: ignore[reportPrivateUsage]
         assert float(d2_s2b.diagonal(dim1=-2, dim2=-1).abs().max().item()) <= 0.0
-
-
-def test_fused_affine_overwrite_weights_gradcheck_and_pure_audit() -> None:
-    seed_all(108)
-    d2 = (torch.rand((2, 2, 5, 5), dtype=torch.float64) * 2.0 + 0.05).requires_grad_()
-    beta = (
-        torch.tensor([2.5, 5.0], dtype=torch.float64).view(1, 2, 1, 1).requires_grad_()
-    )
-    tau = torch.tensor(0.6, dtype=torch.float64, requires_grad=True)
-    vp = cached_valid_past_mask(5, d2.device)
-    out = fused_affine_overwrite_weights(d2, beta, tau, vp)
-    assert float(out[:, :, 0, :].abs().max().item()) <= 0.0
-
-    def _wrap(x: torch.Tensor, b: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-        return fused_affine_overwrite_weights(x, b, t, vp)
-
-    assert torch.autograd.gradcheck(
-        _wrap, (d2, beta, tau), eps=1e-6, atol=1e-4, rtol=1e-3
-    )
-    d2_32, beta_32, tau_32 = (
-        d2.detach().float(),
-        beta.detach().float(),
-        tau.detach().float(),
-    )
-    _, audit = audit_pure_forward_ops(
-        lambda: fused_affine_overwrite_weights(d2_32, beta_32, tau_32, vp),
-        expected_dtype=torch.float32,
-    )
-    assert audit.transcendental_ops == ()
-    assert audit.unexpected_dtypes == ()
-
-    # Non-canonical custom valid_past mask must be honored (masking out column 1 forces zero weight there).
-    custom_mask = vp.clone()
-    custom_mask[(0, 0, 3, 1)] = False
-    out_custom = fused_affine_overwrite_weights(
-        d2.detach(), beta.detach(), tau.detach(), custom_mask
-    )
-    assert float(out_custom[:, :, 3, 1].abs().max().item()) <= 0.0
 
 
 def test_build_adamw_defaults_to_strict_unfused() -> None:
@@ -690,10 +633,9 @@ def test_selective_bf16_fp32_mm_and_backward() -> None:
     x = torch.randn(7, 13, requires_grad=True)
     w = torch.randn(11, 13, requires_grad=True)
     grad = torch.randn(7, 11)
-    assert torch.equal(
-        scalar_projection(x, w, bf16=False), torch.nn.functional.linear(x, w)
-    )
-    y = scalar_projection(x, w, bf16=True)
+    assert torch.equal(scalar_projection(x, w), torch.nn.functional.linear(x, w))
+    with kernels.fast_hopper_mode():
+        y = scalar_projection(x, w)
     dx, dw = torch.autograd.grad(y, (x, w), grad)
     a, b, g = (t.bfloat16().float() for t in (x, w, grad))
     assert torch.equal(y, a @ b.T)
@@ -727,11 +669,8 @@ def test_bf16_rational_ffn_matches_unfused_bf16_projections() -> None:
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     try:
         with aro_runtime_mode("stage2b"):
-            ref = scalar_projection(
-                rational_swiglu_packed(scalar_projection(x, w12, bf16=True)),
-                w3,
-                bf16=True,
-            )
+            with kernels.fast_hopper_mode():
+                ref = scalar_projection(rational_swiglu_packed(scalar_projection(x, w12)), w3)
             expected = torch.autograd.grad(ref, (x, w12, w3), grad)
             out = kernels.try_bf16_rational_ffn(x, w12, w3)
             assert out is not None
@@ -759,3 +698,129 @@ def test_paired_tail_matches_independent_sessions(batch: int, tail: int) -> None
     assert all(map(torch.equal, expected, actual, strict=True))
     with pytest.raises(ValueError, match="witness-enabled"):
         _ = off.forward_tail_log_probs_paired(ids)
+
+
+def _panel_inputs(*, requires_grad: bool) -> tuple[torch.Tensor, ...]:
+    seed_all(31)
+    rows, vocab_size, width = 1536, 4096, 64
+    points = torch.randn(rows, width, requires_grad=requires_grad)
+    vocab = torch.randn(vocab_size, width, requires_grad=requires_grad)
+    norms = vocab.detach().square().sum(1).requires_grad_(requires_grad)
+    den = torch.tensor(2.0 * width, requires_grad=requires_grad)
+    gamma = torch.tensor(2.0, requires_grad=requires_grad)
+    return points, vocab, norms, den, gamma, torch.randint(vocab_size, (rows,))
+
+
+def _panel_loss(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    points, vocab, norms, den, gamma, targets = inputs
+    return kernels.panel_vocab_nll(
+        points, vocab, norms, den, targets=targets, gamma=gamma, log2_power=4, norm_bias_lambda=0.1
+    )
+
+
+def _gemm_calls(fn: Callable[[], object]) -> int:
+    """Count the matrix products `fn` runs on the CPU."""
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        _ = fn()
+    events = cast("list[tuple[str, int]]", [(e.key, e.count) for e in prof.key_averages()])  # pyright: ignore[reportUnknownVariableType]
+    return sum(count for key, count in events if key in {"aten::mm", "aten::addmm", "aten::addmm_"})
+
+
+def test_panel_vocab_nll_without_autograd_matches_training_loss_and_skips_gradients() -> None:
+    inputs = _panel_inputs(requires_grad=True)
+    train = _panel_loss(inputs)
+    assert train.grad_fn is not None
+    with torch.no_grad():
+        evaluated = _panel_loss(inputs)
+    frozen = _panel_loss(_panel_inputs(requires_grad=False))
+    assert evaluated.grad_fn is None
+    assert torch.equal(evaluated, train.detach())
+    with torch.no_grad():
+        # Shape inference (used by torch.compile tracing) yields the scalar loss.
+        meta = _panel_loss(tuple(t.to("meta") for t in inputs))
+    assert meta.shape == ()
+    assert meta.device.type == "meta"
+    assert torch.equal(frozen, train.detach())
+    # Per readout panel, training computes the point and vocabulary gradients (two more
+    # products) inside the forward; evaluation runs only the distance product.
+    with torch.no_grad():
+        eval_gemms = _gemm_calls(lambda: _panel_loss(inputs))
+    assert eval_gemms > 0
+    assert _gemm_calls(lambda: _panel_loss(inputs)) == 3 * eval_gemms
+
+
+def test_mixed_attention_product_returns_fp32_input_gradients() -> None:
+    seed_all(32)
+    left = torch.randn(2, 3, 5, 7, requires_grad=True)
+    right = torch.randn(2, 3, 4, 7).transpose(-1, -2).requires_grad_()
+    out = kernels.mixed_attention_product(left, right)
+    grad = torch.randn_like(out)
+    d_left, d_right = torch.autograd.grad(out, (left, right), grad)
+    a, b, g = (t.detach().bfloat16().float().flatten(0, 1) for t in (left, right, grad))
+    assert torch.equal(out.flatten(0, 1), torch.bmm(a, b))
+    assert d_left.dtype == d_right.dtype == torch.float32
+    assert torch.equal(d_left.flatten(0, 1), torch.bmm(g, b.transpose(1, 2)))
+    assert torch.equal(d_right.flatten(0, 1), torch.bmm(a.transpose(1, 2), g))
+    assert not torch.equal(d_left, d_left.bfloat16().float())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="BF16 reduction flags only affect CUDA")
+def test_bf16_projection_backward_follows_forward_reduction_check() -> None:
+    seed_all(33)
+    dev = torch.device("cuda")
+    x = torch.randn(7, 13, device=dev, requires_grad=True)
+    w = torch.randn(11, 13, device=dev, requires_grad=True)
+    matmul = torch.backends.cuda.matmul
+    prev = matmul.allow_bf16_reduced_precision_reduction
+    try:
+        with kernels.fast_hopper_mode():
+            y = scalar_projection(x, w)
+        # Leaving the mixed scope before backward must not change or reject the backward.
+        matmul.allow_bf16_reduced_precision_reduction = True
+        dx, dw = torch.autograd.grad(y, (x, w), torch.ones_like(y))
+        assert dx.dtype == dw.dtype == torch.float32
+        with pytest.raises(RuntimeError, match="reduced-precision"):
+            _ = scalar_projection(x, w, bf16_output=True)
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = prev
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and triton_kernels_available()),
+    reason="Requires CUDA+Triton",
+)
+def test_document_mean_scan_accepts_noncontiguous_starts() -> None:
+    seed_all(34)
+    dev = torch.device("cuda")
+    starts = torch.tensor([[0, 0, 2, 3, 3, 3], [0, 1, 1, 1, 4, 4]], device=dev)
+    strided = starts.t().contiguous().t()
+    assert not strided.is_contiguous()
+    x = torch.randn(2, 3, 6, 5, device=dev)
+    expected = kernels.document_mean(x, starts)
+    with aro_runtime_mode("stage2b"):
+        actual = kernels.document_mean(x, strided)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_selective_bf16_projection_rejects_non_fp32_operands() -> None:
+    x, w = torch.randn(3, 4, dtype=torch.float64), torch.randn(5, 4, dtype=torch.float64)
+    with pytest.raises(ValueError, match="FP32"):
+        _ = scalar_projection(x, w, bf16_output=True)
+
+
+def test_fast_hopper_mode_restores_backend_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "0")
+    monkeypatch.delenv("TORCHINDUCTOR_NUMERICS", raising=False)
+    with kernels.fast_hopper_mode():
+        assert kernels.fast_hopper_enabled()
+    assert not kernels.fast_hopper_enabled()
+    assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "0"
+    assert "TORCHINDUCTOR_NUMERICS" not in os.environ
+
+
+def test_triton_launch_counts_reset_to_zero() -> None:
+    kernels.reset_triton_launch_counts()
+    counts = kernels.get_triton_launch_counts()
+    assert counts
+    assert set(counts.values()) == {0}
+    assert kernels.triton_kernels_available() is _triton_ops.triton_available()

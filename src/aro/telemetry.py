@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-type ModelKind = Literal["aro", "gpt"]
 type BpbAccountingKind = Literal[
     "exact_target_bytes", "split_ratio_estimate", "inapplicable"
 ]

@@ -11,7 +11,6 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
-        ":aro_relational",
         ":baselines",
         ":config_dict",
         "//src/aro:geometry",
@@ -27,23 +26,6 @@ py_library(
 )
 
 py_library(
-    name = "aro_relational",
-    srcs = ["aro_relational.py"],
-    imports = ["../.."],
-    visibility = [
-        "//src/aro:__subpackages__",
-        "//tests:__pkg__",
-    ],
-    deps = [
-        "//src/aro:geometry",
-        "//src/aro:layers",
-        "//src/aro:nn_utils",
-        "//src/aro:observer",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
     name = "baselines",
     srcs = ["baselines.py"],
     imports = ["../.."],
@@ -54,6 +36,7 @@ py_library(
     deps = [
         ":config_dict",
         "//src/aro:geometry",
+        "//src/aro:inference",
         "//src/aro:nn_utils",
         "@pypi//torch",
     ],
@@ -70,6 +53,7 @@ py_library(
     deps = [
         ":aro_lm",
         ":baselines",
+        "//src/aro:spec_parsing",
         "@pypi//torch",
     ],
 )
@@ -88,7 +72,6 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         ":aro_lm",
-        ":aro_relational",
         ":baselines",
     ],
 )
@@ -99,7 +82,6 @@ pyright_test(
     name = "pyright_test",
     deps = [
         ":aro_lm",
-        ":aro_relational",
         ":baselines",
         ":checkpoint",
         ":config_dict",

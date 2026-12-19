@@ -27,8 +27,7 @@ from tokenizers import Tokenizer
 from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.deep_reasoning_background import extract_val_documents
 from aro.data.phase3_corpus import require_eod_token_id
-from aro.geometry import work_float_dtype
-from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
+from aro.models.aro_lm import AROLanguageModel, lm_log_probs, to_lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import module_device
 from aro.recursive_mediator import RecursiveRunOptions
@@ -37,11 +36,16 @@ from aro.train.deep_reasoning_interventions import (
     collect_trace_telemetry,
     run_contextual_branch_trace,
 )
-from aro.train.deep_reasoning_metrics import ExampleScore, aggregate_suite_metrics
+from aro.train.deep_reasoning_metrics import (
+    aggregate_suite_metrics,
+    score_rendered_example,
+)
 from aro.train.train_lm import load_token_tensor
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from torch import Tensor
 
     from aro.data.deep_reasoning import DeepReasoningSuite
     from aro.data.deep_reasoning_background import StoryDocument
@@ -50,7 +54,7 @@ if TYPE_CHECKING:
     from aro.data.deep_reasoning_worlds import FamilyName
     from aro.models.baselines import StandardGPTBaseline
     from aro.train.deep_reasoning_interventions import TraceTelemetrySummary
-    from aro.train.deep_reasoning_metrics import SuiteMetrics
+    from aro.train.deep_reasoning_metrics import ExampleScore, SuiteMetrics
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +106,18 @@ def parameter_checksum(model: torch.nn.Module) -> float:
     return total
 
 
+def _last_log_probs(
+    model: AROLanguageModel | StandardGPTBaseline,
+    ids: Tensor,
+    options: RecursiveRunOptions | None,
+) -> Tensor:
+    """Next-token log-probabilities `(V,)` after the last token of the single-row batch `ids`."""
+    if isinstance(model, AROLanguageModel):
+        out = model.forward(ids, recursive_options=options)[:, -1:]
+        return to_lm_log_probs(out, already_log_probs=model.outputs_log_probs)[(0, 0)]
+    return lm_log_probs(model, ids)[(0, -1)]
+
+
 @torch.no_grad()
 def _score_single_example(
     model: AROLanguageModel | StandardGPTBaseline,
@@ -111,40 +127,12 @@ def _score_single_example(
     spec: EvalConditionSpec,
 ) -> ExampleScore:
     ids = torch.tensor([tokenizer.encode(ex.prompt).ids], dtype=torch.long, device=module_device(model))
-    if isinstance(model, AROLanguageModel):
-        lp = to_lm_log_probs(
-            model.forward(ids, recursive_options=spec.options)[:, -1:],
-            already_log_probs=model.outputs_log_probs,
-        )[(0, 0)]
-    else:
-        raw_logits = model.forward(ids)[:, -1, :]
-        lp = torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)[0]
-
-    lp_ok = float(lp[ex.correct_token_id].item())
-    lp_bad = float(lp[ex.foil_token_id].item())
-    margin = lp_ok - lp_bad
-    cand_lps = [float(lp[cid].item()) for cid in ex.candidate_token_ids]
-    best_cand = ex.candidate_token_ids[cand_lps.index(max(cand_lps))]
-    rank = int((lp > lp_ok).sum().item()) + 1
-
-    ep_ok: bool | None = None
-    ep_margin: float | None = None
+    lp = _last_log_probs(model, ids, spec.options)
+    ep_d2: Tensor | None = None
     if spec.include_endpoint and isinstance(model, AROLanguageModel) and model.recursive_branch is not None:
         tr_out = run_contextual_branch_trace(model, ids, options=spec.options)
-        d2 = model.normalized_vocab_dist_sq(tr_out.trace.pred_pts[:, -1:], model.token_emb, tr_out.vocab_scale)[(0, 0)]
-        d_ok, d_bad = float(d2[ex.correct_token_id].item()), float(d2[ex.foil_token_id].item())
-        ep_ok, ep_margin = d_ok < d_bad, d_bad - d_ok
-
-    return ExampleScore(
-        example_id=ex.example_id,
-        group_id=group_id,
-        binary_correct=margin > 0.0,
-        candidate_correct=best_cand == ex.correct_token_id,
-        margin=margin,
-        vocab_rank=rank,
-        endpoint_binary_correct=ep_ok,
-        endpoint_margin=ep_margin,
-    )
+        ep_d2 = model.normalized_vocab_dist_sq(tr_out.trace.pred_pts[:, -1:], model.token_emb, tr_out.vocab_scale)[(0, 0)]
+    return score_rendered_example(ex, group_id, lp, ep_d2)
 
 
 @torch.no_grad()
@@ -159,11 +147,7 @@ def evaluate_query_only_baseline(
     for grp in suite.groups:
         for ex in grp.examples:
             q_ids = torch.tensor([tokenizer.encode(ex.question_text).ids], dtype=torch.long, device=module_device(model))
-            if isinstance(model, AROLanguageModel):
-                lp = to_lm_log_probs(model.forward(q_ids)[:, -1:], already_log_probs=model.outputs_log_probs)[(0, 0)]
-            else:
-                raw_q = model.forward(q_ids)[:, -1, :]
-                lp = torch.log_softmax(raw_q.to(work_float_dtype(raw_q.dtype)), dim=-1)[0]
+            lp = _last_log_probs(model, q_ids, None)
             n_ok += int(float(lp[ex.correct_token_id].item()) > float(lp[ex.foil_token_id].item()))
             n_tot += 1
     return float(n_ok) / float(max(1, n_tot))
@@ -177,7 +161,20 @@ def evaluate_suite_condition(
     spec: EvalConditionSpec,
 ) -> SuiteEvalReport:
     """Evaluate one read-only model condition on `suite` and assert parameter invariance."""
+    was_training = model.training
     _ = model.eval()
+    try:
+        return _evaluate_suite_condition(model, tokenizer, suite, spec)
+    finally:
+        _ = model.train(was_training)
+
+
+def _evaluate_suite_condition(
+    model: AROLanguageModel | StandardGPTBaseline,
+    tokenizer: Tokenizer,
+    suite: DeepReasoningSuite,
+    spec: EvalConditionSpec,
+) -> SuiteEvalReport:
     chk_before = parameter_checksum(model)
     t0 = time.perf_counter()
 
@@ -271,55 +268,31 @@ def run_ablation_matrix(
             return (base, *_branch_control_reports(model, tokenizer, suite, checkpoint_label))
         return (base,)
 
-    reports: list[SuiteEvalReport] = []
-    trained_t, trained_h = model.cfg.recursive_rounds, model.cfg.recursive_hops
+    trained = (model.cfg.recursive_rounds, model.cfg.recursive_hops, True)
+    conditions: list[tuple[int, int, bool]] = []
     for t_val in acfg.rounds_sweep:
-        is_trained = t_val == trained_t and trained_h == 1
-        reports.append(
-            evaluate_suite_condition(
-                model,
-                tokenizer,
-                suite,
-                EvalConditionSpec(
-                    checkpoint_label=checkpoint_label,
-                    condition_label=f"T{t_val}_H1_recTrue",
-                    options=RecursiveRunOptions(n_rounds=t_val, n_hops=1, recursive_access=True),
-                    include_endpoint=acfg.include_endpoint_scores,
-                    include_telemetry=acfg.include_telemetry and is_trained,
-                    include_query_only=acfg.include_query_only and is_trained,
-                ),
-            )
-        )
+        conditions.append((t_val, 1, True))
         if acfg.include_access_false and t_val >= 1:
-            reports.append(
-                evaluate_suite_condition(
-                    model,
-                    tokenizer,
-                    suite,
-                    EvalConditionSpec(
-                        checkpoint_label=checkpoint_label,
-                        condition_label=f"T{t_val}_H1_recFalse",
-                        options=RecursiveRunOptions(n_rounds=t_val, n_hops=1, recursive_access=False),
-                        include_endpoint=acfg.include_endpoint_scores,
-                    ),
-                )
-            )
-    for h_val in acfg.hops_sweep:
-        if h_val == 1 and trained_t in acfg.rounds_sweep:
-            continue
-        reports.append(
-            evaluate_suite_condition(
-                model,
-                tokenizer,
-                suite,
-                EvalConditionSpec(
-                    checkpoint_label=checkpoint_label,
-                    condition_label=f"T{trained_t}_H{h_val}_recTrue",
-                    options=RecursiveRunOptions(n_rounds=trained_t, n_hops=h_val, recursive_access=True),
-                    include_endpoint=acfg.include_endpoint_scores and h_val > 0,
-                ),
-            )
+            conditions.append((t_val, 1, False))
+    conditions.extend((trained[0], h_val, True) for h_val in acfg.hops_sweep)
+    # The trained (T, H) condition always runs: it carries the query-only baseline and telemetry.
+    conditions.append(trained)
+    reports = [
+        evaluate_suite_condition(
+            model,
+            tokenizer,
+            suite,
+            EvalConditionSpec(
+                checkpoint_label=checkpoint_label,
+                condition_label=f"T{t_val}_H{h_val}_rec{access}",
+                options=RecursiveRunOptions(n_rounds=t_val, n_hops=h_val, recursive_access=access),
+                include_endpoint=acfg.include_endpoint_scores and h_val > 0,
+                include_telemetry=acfg.include_telemetry and (t_val, h_val, access) == trained,
+                include_query_only=acfg.include_query_only and (t_val, h_val, access) == trained,
+            ),
         )
+        for t_val, h_val, access in dict.fromkeys(conditions)
+    ]
     if acfg.include_branch_controls:
         reports.extend(_branch_control_reports(model, tokenizer, suite, checkpoint_label))
     return tuple(reports)
@@ -429,7 +402,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 split=split,
                 pool_split=pool_split,
                 num_groups=num_worlds,
-                difficulty=difficulty,
+                # Atomic-world families have a single difficulty level.
+                difficulty=1 if fam in {"atomic", "long_retrieval"} else difficulty,
                 target_length=length,
                 seed=seed,
                 background_source=(

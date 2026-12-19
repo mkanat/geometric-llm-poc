@@ -1,4 +1,4 @@
-"""Tests for lossless byte-level BPE repair, corpus certification, and deterministic packing."""
+"""Tests for deterministic corpus packing and the verified monolithic/sharded corpus loader."""
 
 from __future__ import annotations
 
@@ -14,20 +14,20 @@ from aro.data.scaling_corpus import (
     EOD_MARKER,
     PackedCorpusConfig,
     atomic_write_json,
-    certify_tokenizer,
-    collect_certified_reasoning_words,
     compute_bpb,
+    load_long_documents,
     pack_document_corpus,
-    repair_lossless_byte_bpe,
+    select_eval_split,
     sha256_file,
     verify_corpus_manifest,
 )
+from tests.tiny_corpus import write_tiny_sota_v4_corpus
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _train_incomplete_byte_bpe(tmp_path: Path, vocab_size: int = 380) -> Path:
+def _train_byte_bpe(tmp_path: Path, vocab_size: int = 380) -> Path:
     corpus_txt = tmp_path / "mini.txt"
     non_space_lines = "\n".join(
         f"word{i}alpha-beta{i}gamma_delta{i}" for i in range(25)
@@ -42,72 +42,19 @@ def _train_incomplete_byte_bpe(tmp_path: Path, vocab_size: int = 380) -> Path:
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tok.decoder = decoders.ByteLevel()
-    partial_alpha = sorted(pre_tokenizers.ByteLevel.alphabet())[:-4]
     trainer = trainers.BpeTrainer(
         vocab_size=vocab_size,
         min_frequency=2,
         special_tokens=[EOD_MARKER, "<|pad|>"],
-        initial_alphabet=partial_alpha,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
     )
     tok.train([str(corpus_txt)], trainer=trainer)
-    out = tmp_path / "incomplete_tok.json"
+    out = tmp_path / "tok.json"
     tok.save(str(out))
     return out
 
 
-def test_repair_and_certify_lossless_byte_bpe(tmp_path: Path) -> None:
-    incomplete_path = _train_incomplete_byte_bpe(tmp_path, vocab_size=380)
-    repaired_path = tmp_path / "repaired_tok.json"
-
-    before_cert = certify_tokenizer(
-        incomplete_path, ["The dog saw Mary."], certified_words=("dog",)
-    )
-    assert before_cert.missing_byte_symbols > 0
-    assert len(before_cert.roundtrip_failures) > 0
-
-    orig_size = Tokenizer.from_file(str(incomplete_path)).get_vocab_size()
-    rep = repair_lossless_byte_bpe(
-        incomplete_path, repaired_path, protected_tokens=("dog", "Mary")
-    )
-    assert rep.vocab_size == orig_size
-    assert rep.missing_before == len(rep.added_symbols)
-    assert rep.missing_before > 0
-    assert len(rep.replaced_tokens) == rep.missing_before
-    assert rep.sha256 == sha256_file(repaired_path)
-
-    # Re-running repair on already-lossless tokenizer is an idempotent no-op
-    rep_noop = repair_lossless_byte_bpe(repaired_path, tmp_path / "repaired_copy.json")
-    assert rep_noop.missing_before == 0
-    assert rep_noop.replaced_tokens == ()
-    assert rep_noop.added_symbols == ()
-
-    after_cert = certify_tokenizer(
-        repaired_path,
-        ["The dog saw Mary near the supercalifragilisticexpialidocious river."],
-        certified_words=("dog", "supercalifragilisticexpialidocious"),
-    )
-    assert after_cert.missing_byte_symbols == 0
-    assert after_cert.roundtrip_failures == ()
-    assert "supercalifragilisticexpialidocious" in after_cert.boundary_failures
-    assert "dog" not in after_cert.boundary_failures
-
-    # Exercise string-formatted merges and insufficient replaceable merges error
-    raw = cast(
-        "dict[str, object]", json.loads(incomplete_path.read_text(encoding="utf-8"))
-    )
-    model = cast("dict[str, object]", raw["model"])
-    merges = cast("list[list[str]]", model["merges"])
-    model["merges"] = [f"{a} {b}" for a, b in merges[:2]]
-    tiny_merges_path = tmp_path / "tiny_merges.json"
-    _ = tiny_merges_path.write_text(json.dumps(raw), encoding="utf-8")
-    with pytest.raises(ValueError, match="replaceable late merges"):
-        _ = repair_lossless_byte_bpe(tiny_merges_path, tmp_path / "fail_tok.json")
-
-
-def test_collect_certified_words_and_bpb() -> None:
-    words = collect_certified_reasoning_words()
-    assert {"coin", "Mary", "peach"} <= set(words)
-
+def test_compute_bpb() -> None:
     bpb = compute_bpb(math.log(2.0), 100, 200)
     assert bpb == pytest.approx(0.5)
     with pytest.raises(ValueError, match="positive"):
@@ -117,9 +64,7 @@ def test_collect_certified_words_and_bpb() -> None:
 
 
 def test_pack_document_corpus_and_verify_manifest(tmp_path: Path) -> None:
-    incomplete_path = _train_incomplete_byte_bpe(tmp_path, vocab_size=380)
-    tok_path = tmp_path / "tok_lossless.json"
-    rep = repair_lossless_byte_bpe(incomplete_path, tok_path)
+    tok_path = _train_byte_bpe(tmp_path, vocab_size=380)
 
     long_doc = " ".join(["The dog and cat walked near the warm river."] * 25)
     short_docs = [
@@ -147,8 +92,15 @@ def test_pack_document_corpus_and_verify_manifest(tmp_path: Path) -> None:
     assert manifest.final.num_tokens == 40
     assert manifest.train.num_tokens == 50
 
-    verified = verify_corpus_manifest(out_dir, expected_tokenizer_sha256=rep.sha256)
+    verified = verify_corpus_manifest(
+        out_dir, expected_tokenizer_sha256=sha256_file(tok_path)
+    )
     assert verified == manifest
+    assert not verified.sharded
+    assert select_eval_split(verified, "final") == manifest.final
+    long_docs = load_long_documents(out_dir, verified)
+    assert len(long_docs) == 1
+    assert long_docs[0].num_tokens >= 80
     # Packing is deterministic for a fixed seed.
     again_dir = tmp_path / "packed_again"
     _ = pack_document_corpus(docs, replace(cfg, output_dir=again_dir))
@@ -189,7 +141,7 @@ def test_pack_document_corpus_and_verify_manifest(tmp_path: Path) -> None:
 
 
 def test_pack_document_corpus_missing_eod(tmp_path: Path) -> None:
-    tok_path = _train_incomplete_byte_bpe(tmp_path, vocab_size=380)
+    tok_path = _train_byte_bpe(tmp_path, vocab_size=380)
     no_eod_raw = cast(
         "dict[str, object]", json.loads(tok_path.read_text(encoding="utf-8"))
     )
@@ -211,8 +163,7 @@ def test_pack_document_corpus_missing_eod(tmp_path: Path) -> None:
 
 
 def _packed_mini_corpus(tmp_path: Path) -> Path:
-    tok_path = tmp_path / "tok_lossless.json"
-    _ = repair_lossless_byte_bpe(_train_incomplete_byte_bpe(tmp_path), tok_path)
+    tok_path = _train_byte_bpe(tmp_path)
     out_dir = tmp_path / "packed"
     _ = pack_document_corpus(
         [f"Story {idx}: the little dog saw Mary by the garden." for idx in range(12)],
@@ -232,7 +183,7 @@ def _packed_mini_corpus(tmp_path: Path) -> Path:
 
 
 def test_pack_document_corpus_rejects_documents_containing_eod(tmp_path: Path) -> None:
-    tok_path = _train_incomplete_byte_bpe(tmp_path)
+    tok_path = _train_byte_bpe(tmp_path)
     with pytest.raises(ValueError, match="Unexpected EOD inside document 1"):
         _ = pack_document_corpus(
             ["The dog saw Mary.", f"The cat {EOD_MARKER} saw Lily."],
@@ -285,3 +236,83 @@ def test_atomic_write_json_failure_leaves_no_temp_files(tmp_path: Path) -> None:
     with pytest.raises(TypeError):
         _ = atomic_write_json(tmp_path / "bad.json", {"x": object()})
     assert sorted(p.name for p in tmp_path.iterdir()) == ["dir_as_file"]
+
+
+def test_select_eval_split_rejects_unknown_split_names(tmp_path: Path) -> None:
+    manifest = verify_corpus_manifest(_packed_mini_corpus(tmp_path))
+    assert select_eval_split(manifest, "dev") == manifest.dev
+    with pytest.raises(ValueError, match="Unsupported split_name 'test'"):
+        _ = select_eval_split(manifest, "test")
+
+
+def test_load_long_documents_rejects_a_count_the_manifest_does_not_record(
+    tmp_path: Path,
+) -> None:
+    out_dir = _packed_mini_corpus(tmp_path)
+    manifest = verify_corpus_manifest(out_dir)
+    assert load_long_documents(out_dir, manifest) == []
+    with pytest.raises(ValueError, match="holds 0 documents, manifest records 2"):
+        _ = load_long_documents(out_dir, replace(manifest, long_docs_count=2))
+
+
+def test_verify_corpus_manifest_loads_sharded_v4_phases(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "v4"
+    vocab_size = write_tiny_sota_v4_corpus(corpus_dir)
+
+    main = verify_corpus_manifest(corpus_dir)
+    assert main == verify_corpus_manifest(corpus_dir, phase="main")
+    assert main.sharded
+    assert main.vocab_size == vocab_size
+    assert main.train.filename == "main/blocks.json"
+    assert main.train.num_tokens == 1024
+    assert main.seq_len == 8
+    assert (main.dev.filename, main.final.filename) == (
+        "eval/dev.bin",
+        "eval/final.bin",
+    )
+    assert main.dev.num_tokens == 256
+    assert main.long_docs_count == 1
+    docs = load_long_documents(corpus_dir, main)
+    assert [d.num_tokens for d in docs] == [16]
+
+    ext = verify_corpus_manifest(corpus_dir, phase="extension")
+    assert ext.train.filename == "extension/blocks.json"
+    assert ext.train.num_tokens == 512
+    assert ext.seq_len == 16
+    # Both phases bind to the same recipe so main -> extension resume stays verified.
+    assert ext.train.sha256 == main.train.sha256
+    assert (ext.dev, ext.final) == (main.dev, main.final)
+
+
+@pytest.mark.parametrize("split", ["dev.bin", "final.bin"])
+def test_verify_corpus_manifest_hashes_sharded_eval_splits(
+    tmp_path: Path, split: str
+) -> None:
+    corpus_dir = tmp_path / "v4"
+    _ = write_tiny_sota_v4_corpus(corpus_dir)
+    path = corpus_dir / "eval" / split
+    raw = bytearray(path.read_bytes())
+    raw[0] ^= 1
+    _ = path.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match=rf"Checksum mismatch for eval/{split}"):
+        _ = verify_corpus_manifest(corpus_dir)
+
+
+def test_sharded_long_documents_must_match_the_recorded_count(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "v4"
+    _ = write_tiny_sota_v4_corpus(corpus_dir)
+    _ = (corpus_dir / "eval" / "long_docs.json").write_text("[]", encoding="utf-8")
+    manifest = verify_corpus_manifest(corpus_dir)
+    with pytest.raises(ValueError, match="holds 0 documents, manifest records 1"):
+        _ = load_long_documents(corpus_dir, manifest)
+    _ = (corpus_dir / "eval" / "long_docs.json").write_text("[{}]", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Checksum mismatch for eval/long_docs\.json"):
+        _ = load_long_documents(corpus_dir, manifest)
+
+
+def test_sharded_manifest_with_no_blocks_is_rejected(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "v4"
+    _ = write_tiny_sota_v4_corpus(corpus_dir)
+    _ = (corpus_dir / "extension" / "blocks.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="lists no training blocks"):
+        _ = verify_corpus_manifest(corpus_dir, phase="extension")

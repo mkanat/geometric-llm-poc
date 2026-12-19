@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import ctypes
 import os
+import re
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol
@@ -46,11 +47,13 @@ PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
     "_scalar_distance_tile",
     "_flash_alg_attn_fwd_kernel",
     "_exact_pairwise_dist_sq_fwd_kernel",
-    "_affine_overwrite_weights_fwd_kernel",
 )
-LOSS_ONLY_TRITON_KERNEL_NAMES: tuple[str, ...] = ("_vocab_alg_gap_nll_fwd_kernel",)
-_PROHIBITED_TRITON_OPS: frozenset[str] = frozenset(
-    {"exp", "exp2", "log", "log2", "sin", "cos", "sigmoid", "tanh", "erf"}
+# Transcendental math, matched on the last name of any call chain (`tl.exp`, `tl.math.exp2`,
+# `libdevice.expf`, `tl.extra.cuda.libdevice.fast_logf`, a bare imported `exp`, ...).
+_PROHIBITED_TRITON_OP = re.compile(
+    r"(?:fast_)?(?:exp|exp2|exp10|expm1|log|log2|log10|log1p|logb|pow|"
+    + r"sin|cos|tan|sinpi|cospi|sinh|cosh|tanh|asin|acos|atan|atan2|asinh|acosh|atanh|"
+    + r"sigmoid|softmax|erf|erfc|erfinv|erfcinv|lgamma|tgamma)f?"
 )
 
 if TYPE_CHECKING:  # noqa: PLR1702
@@ -102,8 +105,6 @@ if TYPE_CHECKING:  # noqa: PLR1702
     _vocab_alg_gap_nll_bwd_kernel: _TritonLauncher
     _exact_pairwise_dist_sq_fwd_kernel: _TritonLauncher
     _exact_pairwise_dist_sq_bwd_one_kernel: _TritonLauncher
-    _affine_overwrite_weights_fwd_kernel: _TritonLauncher
-    _affine_overwrite_weights_bwd_kernel: _TritonLauncher
 else:
     try:  # pragma: no cover
         import triton
@@ -116,7 +117,6 @@ else:
     if TRITON_AVAILABLE:  # pragma: no cover
         _EMULATE_BF16 = tl.constexpr(os.environ.get("TRITON_INTERPRET") == "1")
         _POS_INF = tl.constexpr(float("inf"))
-        _AFFINE_MAX_M = tl.constexpr(1.0 - 1e-5)
 
         @triton.jit
         def _segment_combine(a, i, b, j):  # noqa: ANN202
@@ -1061,88 +1061,6 @@ else:
                 2.0 * (acc + comp),
                 mask=tgt_mask[:, None] & d_mask[None, :],
             )
-
-        @triton.jit
-        def _affine_overwrite_weights_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0917
-            d2_ptr,
-            beta_ptr,
-            tau_ptr,
-            w_ptr,
-            suf_ptr,
-            seq_len,
-            rows_per_head,
-            n_heads,
-        ):
-            """CUDA-Graph-safe exact affine-overwrite weights (zero `cumprod`, zero sync)."""
-            row = tl.program_id(0)
-            row_in_seq = row % seq_len
-            if row_in_seq == 0:
-                return
-            h_idx = (row // rows_per_head) % n_heads
-            b = tl.load(beta_ptr + h_idx)
-            tau = tl.load(tau_ptr)
-            row_off = row.to(tl.int64) * seq_len
-            suf = tl.full((), 1.0, dtype=tl.float32)
-            for rev in range(row_in_seq):
-                j = row_in_seq - 1 - rev
-                d_val = tl.load(d2_ptr + row_off + j)
-                z = b * (tau - d_val)
-                r = tl.sqrt_rn(1.0 + z * z)
-                sig = 0.5 * (1.0 + tl.div_rn(z, r))
-                m_val = tl.minimum(sig, _AFFINE_MAX_M)
-                tl.store(suf_ptr + row_off + j, suf)
-                tl.store(w_ptr + row_off + j, m_val * suf)
-                suf *= 1.0 - m_val
-
-        @triton.jit
-        def _affine_overwrite_weights_bwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
-            d2_ptr,
-            beta_ptr,
-            tau_ptr,
-            w_ptr,
-            suf_ptr,
-            gw_ptr,
-            gd2_ptr,
-            row_g_beta_ptr,
-            row_g_tau_ptr,
-            seq_len,
-            rows_per_head,
-            n_heads,
-        ):
-            """CUDA-Graph-safe analytic backward for affine-overwrite weights (zero `cumprod`)."""
-            row = tl.program_id(0)
-            row_in_seq = row % seq_len
-            if row_in_seq == 0:
-                tl.store(row_g_beta_ptr + row, 0.0)
-                tl.store(row_g_tau_ptr + row, 0.0)
-                return
-            h_idx = (row // rows_per_head) % n_heads
-            b = tl.load(beta_ptr + h_idx)
-            tau = tl.load(tau_ptr)
-            row_off = row.to(tl.int64) * seq_len
-            acc = tl.full((), 0.0, dtype=tl.float32)
-            r_beta = tl.full((), 0.0, dtype=tl.float32)
-            r_tau = tl.full((), 0.0, dtype=tl.float32)
-            for k in range(row_in_seq):
-                d_val = tl.load(d2_ptr + row_off + k)
-                w_k = tl.load(w_ptr + row_off + k)
-                suf_k = tl.load(suf_ptr + row_off + k)
-                gw_k = tl.load(gw_ptr + row_off + k)
-                diff = tau - d_val
-                z = b * diff
-                z2p1 = 1.0 + z * z
-                r = tl.sqrt_rn(z2p1)
-                sig = 0.5 * (1.0 + tl.div_rn(z, r))
-                m_val = tl.minimum(sig, _AFFINE_MAX_M)
-                g_m = gw_k * suf_k - tl.div_rn(acc, 1.0 - m_val)
-                acc += gw_k * w_k
-                g_sig = tl.where(sig < _AFFINE_MAX_M, g_m, 0.0)
-                g_z = g_sig * tl.div_rn(0.5, r * z2p1)
-                tl.store(gd2_ptr + row_off + k, -b * g_z)
-                r_beta += diff * g_z
-                r_tau += b * g_z
-            tl.store(row_g_beta_ptr + row, r_beta)
-            tl.store(row_g_tau_ptr + row, r_tau)
 
         @triton.jit
         def _geom_channel_inputs(vc_ptr, w1_ptr, w2_ptr, w3_ptr):  # noqa: ANN202
@@ -3235,57 +3153,6 @@ def launch_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     return g_q, g_k
 
 
-def launch_affine_overwrite_weights_fwd(  # pragma: no cover
-    d2_2d: Tensor,
-    beta_1d: Tensor,
-    tau_0d: Tensor,
-    *,
-    rows_per_head: int,
-) -> tuple[Tensor, Tensor]:
-    """Launch CUDA-Graph-safe exact affine-overwrite weights forward kernel."""
-    n_rows, seq_len = d2_2d.shape
-    n_heads = int(beta_1d.shape[0])
-    w_out = torch.zeros_like(d2_2d)
-    suf_out = torch.ones_like(d2_2d)
-    _ = _affine_overwrite_weights_fwd_kernel[(n_rows,)](
-        d2_2d, beta_1d, tau_0d, w_out, suf_out, seq_len, rows_per_head, n_heads
-    )
-    return w_out, suf_out
-
-
-def launch_affine_overwrite_weights_bwd(  # pragma: no cover
-    saved: tuple[Tensor, Tensor, Tensor, Tensor, Tensor],
-    g_w_2d: Tensor,
-    *,
-    rows_per_head: int,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Launch CUDA-Graph-safe exact affine-overwrite weights analytic backward kernel."""
-    d2_2d, beta_1d, tau_0d, w_2d, suf_2d = saved
-    n_rows, seq_len = d2_2d.shape
-    n_heads = int(beta_1d.shape[0])
-    dev = d2_2d.device
-    dt = d2_2d.dtype
-    g_d2 = torch.zeros_like(d2_2d)
-    row_g_beta = torch.empty((n_rows,), device=dev, dtype=dt)
-    row_g_tau = torch.empty((n_rows,), device=dev, dtype=dt)
-    _ = _affine_overwrite_weights_bwd_kernel[(n_rows,)](
-        d2_2d,
-        beta_1d,
-        tau_0d,
-        w_2d,
-        suf_2d,
-        g_w_2d.contiguous(),
-        g_d2,
-        row_g_beta,
-        row_g_tau,
-        seq_len,
-        rows_per_head,
-        n_heads,
-    )
-    g_beta = row_g_beta.view(-1, n_heads, rows_per_head).sum(dim=(0, 2))
-    return g_d2, g_beta, row_g_tau.sum()
-
-
 def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
     inputs: tuple[
         Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor
@@ -3953,17 +3820,31 @@ def triton_available() -> bool:
     return TRITON_AVAILABLE
 
 
+def _dotted_name(node: ast.expr) -> str | None:
+    """Return `a.b.c` for a pure name/attribute chain, else None."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
 def audit_triton_ast_for_transcendentals(tree: ast.AST) -> tuple[str, ...]:
-    """Return sorted prohibited `tl.<op>` calls found in AST node `tree`."""
+    """Return sorted prohibited transcendental calls (full dotted names) found in AST `tree`."""
     found: set[str] = set()
     for sub in ast.walk(tree):
-        if (
-            isinstance(sub, ast.Attribute)
-            and isinstance(sub.value, ast.Name)
-            and sub.value.id == "tl"
-            and sub.attr in _PROHIBITED_TRITON_OPS
+        # Any reference `<chain>.exp` (called or aliased), or a call of a bare imported `exp`.
+        if isinstance(sub, ast.Attribute) and _PROHIBITED_TRITON_OP.fullmatch(sub.attr):
+            found.add(_dotted_name(sub) or f"<expr>.{sub.attr}")
+        elif (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and _PROHIBITED_TRITON_OP.fullmatch(sub.func.id)
         ):
-            found.add(f"tl.{sub.attr}")
+            found.add(sub.func.id)
     return tuple(sorted(found))
 
 

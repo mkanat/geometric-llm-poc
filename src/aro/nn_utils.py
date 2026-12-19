@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast, final, override
@@ -323,9 +324,18 @@ class PerPointRMSAdamW(torch.optim.Optimizer):
         return loss
 
 
+_GPT_HIDDEN_MATRIX = re.compile(r"layers\.\d+\.(w_qkv|w_o|w12|w3)\.weight")
+
+
 def is_muon_eligible_param(name: str, param: Tensor) -> bool:
-    """Return whether `param` is a 2D hidden scalar body matrix eligible for `torch.optim.Muon`."""
-    return param.ndim == 2 and name.startswith("layers.") and ".scalar_branch." in name
+    """Return whether `param` is a 2D hidden body matrix eligible for `torch.optim.Muon`.
+
+    Eligible: ARO scalar-branch matrices and GPT attention/MLP projections. Embeddings, the
+    (tied) LM head, norms, and ARO point-space parameters stay on AdamW.
+    """
+    if param.ndim != 2 or not name.startswith("layers."):
+        return False
+    return ".scalar_branch." in name or _GPT_HIDDEN_MATRIX.fullmatch(name) is not None
 
 
 def _batched_newton_schulz(x: Tensor, norm: Tensor, group: dict[str, object]) -> Tensor:
@@ -564,6 +574,8 @@ def build_model_optimizer(
             other_params.append(p)
     emb_wd = oc.weight_decay if oc.emb_weight_decay is None else oc.emb_weight_decay
     if oc.optimizer_mode == "muon_adamw":
+        if not muon_params:
+            raise ValueError("optimizer_mode='muon_adamw' found no Muon-eligible parameters")
         return _build_muon_adamw_optimizer(emb_params, muon_params, other_params, oc, emb_wd)
     if oc.optimizer_mode == "adamw":
         if oc.emb_weight_decay is None or not emb_params:
@@ -599,6 +611,14 @@ def build_model_optimizer(
     return PerPointRMSAdamW(rms_groups, lr=oc.lr, betas=oc.betas, weight_decay=oc.weight_decay)
 
 
+def _mask_below_top_k(scores: Tensor, top_k: int, fill: float) -> Tensor:
+    """Set every `(B, V)` score below the row's `top_k`-th largest to `fill` (no-op when `top_k <= 0`)."""
+    if top_k <= 0:
+        return scores
+    cutoff = torch.topk(scores, k=min(top_k, scores.shape[-1]), dim=-1).values[:, -1:]
+    return scores.masked_fill(scores < cutoff, fill)
+
+
 def sample_next_token(
     next_logits: Tensor,
     *,
@@ -609,12 +629,7 @@ def sample_next_token(
     """Sample `(B, 1)` next token IDs from `(B, V)` logits."""
     if temperature <= 0.0:
         return next_logits.argmax(dim=-1, keepdim=True)
-    scaled = next_logits / temperature
-    if top_k > 0:
-        k = min(top_k, scaled.shape[-1])
-        top_vals = torch.topk(scaled, k=k, dim=-1).values
-        cutoff = top_vals[:, -1:].expand_as(scaled)
-        scaled = scaled.masked_fill(scaled < cutoff, float("-inf"))
+    scaled = _mask_below_top_k(next_logits / temperature, top_k, float("-inf"))
     probs = fn.softmax(scaled, dim=-1)
     return torch.multinomial(probs, num_samples=1, generator=generator)
 
@@ -629,11 +644,7 @@ def sample_from_probs(
     """Sample `(B, 1)` next token IDs directly from normalized probabilities (zero `exp`/`log`)."""
     if greedy:
         return probs.argmax(dim=-1, keepdim=True)
-    filtered = probs
+    filtered = _mask_below_top_k(probs, top_k, 0.0)
     if top_k > 0:
-        k = min(top_k, probs.shape[-1])
-        top_vals = torch.topk(probs, k=k, dim=-1).values
-        cutoff = top_vals[:, -1:].expand_as(probs)
-        filtered = probs.masked_fill(probs < cutoff, 0.0)
         filtered = filtered.div(filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12))
     return torch.multinomial(filtered, num_samples=1, generator=generator)

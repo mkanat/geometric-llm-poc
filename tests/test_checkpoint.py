@@ -170,6 +170,7 @@ def test_aro_config_type_checks_values() -> None:
     cfg = AROLMConfig.from_dict(
         {
             "vocab_size": 32,
+            "n_layers": 2,
             "dropout": 0,
             "scalar_ffn_hidden_dims": [8, 4],
             "eod_token_id": None,
@@ -215,3 +216,39 @@ def test_gpt_config_from_dict_is_strict() -> None:
         _ = GPTConfig.from_dict({"vocab_size": 8, "d_modle": 16})
     with pytest.raises(TypeError, match="d_model must be an integer"):
         _ = GPTConfig.from_dict({"vocab_size": 8, "d_model": 16.0})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"n_heads": 3}, "even n_heads"),
+        ({"midpoint_refinement": True}, "midpoint_refinement requires"),
+        ({"attn_weight_norm": "softmax"}, "attn_weight_norm='softmax' requires"),
+        ({"emergent_frame_dim": 9}, "emergent_frame_dim"),
+        ({"scalar_ffn_hidden_dims": [8]}, "scalar_ffn_hidden_dims length"),
+        ({"scalar_metric_head_dims": [4, 0]}, "scalar_metric_head_dims must be positive"),
+        ({"vocab_size": 8}, "must exceed the emergent frame dimension"),
+        (
+            {
+                "use_recursive_mediator": True,
+                "recursive_channels": 6,
+                "recursive_struct_heads": 4,
+            },
+            "divisible",
+        ),
+    ],
+)
+def test_unbuildable_aro_configs_fail_at_parse_time(
+    overrides: dict[str, object], match: str
+) -> None:
+    base: dict[str, object] = {
+        "vocab_size": 64,
+        "num_channels": 8,
+        "spatial_dim": 8,
+        "n_layers": 2,
+        "n_heads": 2,
+        "scalar_dim": 16,
+    }
+    _ = AROLMConfig.from_dict(base)
+    with pytest.raises(ValueError, match=match):
+        _ = AROLMConfig.from_dict({**base, **overrides})

@@ -22,14 +22,14 @@ import json
 import os
 import sysconfig
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 import modal
 import torch
 
-from aro.data.scaling_corpus import sha256_file, verify_corpus_manifest
+from aro.data.scaling_corpus import sha256_file
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.checkpoint import build_model
 from aro.nn_utils import (
@@ -47,17 +47,23 @@ from aro.qualify import (
     ParityExecutionPair,
     verify_training_parity,
 )
+from aro.spec_parsing import MODEL_KINDS, parse_bool, parse_choice, reject_unknown_keys
 from aro.train.recursive_adapt import RecursiveAdaptSpec, run_recursive_adaptation
 from aro.train.scaling_runner import (
     ScalingJobSpec,
+    build_production_loss_fn,
     build_scaling_optimizer,
+    capture_production_graph,
+    execute_step_update,
     init_scaling_model,
+    prepare_segment_runtime,
     run_scaling_segment,
+    scaling_numerics_scope,
+    step_microbatches,
 )
 from aro.train.train_lm import (
     CudaGraphStepRunner,
     LMTrainConfig,
-    build_step_microbatches,
     compile_lm_forward,
     cosine_lr,
     eager_accum_step,
@@ -76,8 +82,8 @@ if TYPE_CHECKING:
     from aro.models.baselines import StandardGPTBaseline
     from aro.nn_utils import PrecisionMode
     from aro.qualify import StepParityReport
-
-type ModelKind = Literal["aro", "gpt"]
+    from aro.spec_parsing import ModelKind
+    from aro.train.scaling_runner import SegmentRuntime
 
 DATA_VOLUME_NAME = "aro-data"
 RUNS_VOLUME_NAME = "aro-runs"
@@ -137,16 +143,11 @@ class ModalTrainJobSpec:
 
     @staticmethod
     def from_payload(raw: dict[str, object]) -> ModalTrainJobSpec:
-        """Reconstruct a typed `ModalTrainJobSpec` from a plain dictionary."""
-        kind_raw = str(raw["model_kind"])
-        if kind_raw not in {"aro", "gpt"}:
-            raise ValueError(f"Unsupported model_kind {kind_raw!r}; expected 'aro' or 'gpt'")
-        prec_raw = str(raw.get("precision", "fp32"))
-        if prec_raw not in {"fp64", "fp32"}:
-            raise ValueError(f"Unsupported precision {prec_raw!r}; expected 'fp64' or 'fp32'")
+        """Reconstruct a typed `ModalTrainJobSpec`, rejecting unknown keys and invalid values."""
+        reject_unknown_keys("ModalTrainJobSpec", raw, (f.name for f in fields(ModalTrainJobSpec)))
         return ModalTrainJobSpec(
             run_name=str(raw["run_name"]),
-            model_kind="aro" if kind_raw == "aro" else "gpt",
+            model_kind=parse_choice("model_kind", raw["model_kind"], MODEL_KINDS),
             model_cfg=dict(cast("dict[str, object]", raw["model_cfg"])),
             steps=int(str(raw.get("steps", 1500))),
             batch_size=int(str(raw.get("batch_size", 32))),
@@ -158,10 +159,10 @@ class ModalTrainJobSpec:
             grad_clip=float(str(raw.get("grad_clip", 1.0))),
             eval_every=int(str(raw.get("eval_every", 150))),
             eval_batches=int(str(raw.get("eval_batches", 16))),
-            precision="fp64" if prec_raw == "fp64" else "fp32",
+            precision=parse_choice("precision", raw.get("precision", "fp32"), ("fp64", "fp32")),
             seed=int(str(raw.get("seed", 42))),
-            use_compile=bool(raw.get("use_compile")),
-            use_cuda_graph=bool(raw.get("use_cuda_graph", True)),
+            use_compile=parse_bool("use_compile", raw.get("use_compile", False)),
+            use_cuda_graph=parse_bool("use_cuda_graph", raw.get("use_cuda_graph", True)),
             gpu=str(raw.get("gpu", DEFAULT_MODAL_GPU)),
         )
 
@@ -731,6 +732,8 @@ class ShapeBenchResult:
     graph_vs_eager_max_moment_diff: float = 0.0
     graph_vs_eager_grad_none_mismatches: tuple[str, ...] = ()
     graph_parity_passed: bool = True
+    fast_hopper: bool = False
+    final_loss: float = 0.0
 
 
 def _make_scaling_step_fb(
@@ -741,22 +744,23 @@ def _make_scaling_step_fb(
     *,
     production: bool,
 ) -> Callable[[Sequence[tuple[Tensor, Tensor]]], Tensor]:
-    """Build the scaling forward-backward: eager reference, or production compile + CUDA Graph."""
-    fwd_fn = compile_lm_forward(model, use_compile=production and spec.use_compile)
-    loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
-    if production and spec.use_cuda_graph and dev.type == "cuda":
-        sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
-        return CudaGraphStepRunner(
-            loss_fn, opt, (sample_ids, sample_ids), grad_accum_steps=spec.grad_accum_steps
-        ).forward_backward_accum
+    """Build the scaling forward-backward: eager reference, or the `run_scaling_segment` step."""
+    if not production:
+        loss_fn = make_lm_loss_fn(model, model.forward, use_direct_loss=isinstance(model, AROLanguageModel))
+        return lambda mbs: eager_accum_step(loss_fn, opt, mbs, dev)
+    loss_fn = build_production_loss_fn(model, spec, dev)
+    graph_runner = capture_production_graph(model, spec, loss_fn, opt, dev)
+    if graph_runner is not None:
+        return graph_runner.forward_backward_accum
     return lambda mbs: eager_accum_step(loss_fn, opt, mbs, dev)
 
 
 def build_scaling_parity_pair(spec: ScalingJobSpec, dev: torch.device) -> ParityExecutionPair:
     """Pair an eager unfused reference with the production scaling step for `verify_training_parity`.
 
-    The candidate uses the same optimizer (`build_scaling_optimizer`), compile, and CUDA Graph
-    settings as `run_scaling_segment`; the reference runs eager with unfused AdamW.
+    The candidate uses the same optimizer (`build_scaling_optimizer`), `fast_hopper` compile,
+    and CUDA Graph capture as `run_scaling_segment`; the reference runs eager with unfused
+    AdamW. Call inside `scaling_numerics_scope(spec, dev)`.
     """
     dtype = resolve_precision_dtype(spec.precision)
     ref_mod = init_scaling_model(spec).to(device=dev, dtype=dtype)
@@ -788,67 +792,21 @@ def _check_graph_parity(
     return report
 
 
-def _make_shape_step_fn(
-    model: AROLanguageModel | StandardGPTBaseline,
-    spec: ScalingJobSpec,
-    train_data: Tensor,
-    dev: torch.device,
-) -> tuple[Callable[[int], Tensor], bool]:
-    opt = build_scaling_optimizer(model, spec)
-    step_fb = _make_scaling_step_fb(model, spec, opt, dev, production=True)
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+def _make_shape_step_fn(rt: SegmentRuntime, spec: ScalingJobSpec) -> Callable[[int], Tensor]:
     cursor = 0
 
     def _step(step_idx: int) -> Tensor:
         nonlocal cursor
-        mbs, cursor = build_step_microbatches(
-            train_data,
-            step_idx,
-            cursor,
-            (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
-            reader_mode=spec.batch_reader_mode,
-        )
-        loss_t = step_fb(mbs)
-        _ = clip_and_step_optimizer(opt, trainable_params, spec.grad_clip)
+        loss_t, _, _, cursor, _ = execute_step_update(rt, spec, step_idx, cursor, count_eods=False)
         return loss_t
 
-    return _step, spec.use_cuda_graph and dev.type == "cuda"
+    return _step
 
 
-def _collect_probe_batches(
-    train_data: Tensor, spec: ScalingJobSpec
-) -> list[list[tuple[Tensor, Tensor]]]:
-    b0, cur = build_step_microbatches(
-        train_data,
-        0,
-        0,
-        (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
-        reader_mode=spec.batch_reader_mode,
-    )
-    b1, _ = build_step_microbatches(
-        train_data,
-        1,
-        cur,
-        (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
-        reader_mode=spec.batch_reader_mode,
-    )
+def _collect_probe_batches(rt: SegmentRuntime, spec: ScalingJobSpec) -> list[list[tuple[Tensor, Tensor]]]:
+    b0, cur = step_microbatches(rt, spec, 0, 0)
+    b1, _ = step_microbatches(rt, spec, 1, cur)
     return [b0, b1]
-
-
-def _measure_shape_throughput(
-    model: AROLanguageModel | StandardGPTBaseline,
-    spec: ScalingJobSpec,
-    train_data: Tensor,
-    dev: torch.device,
-    steps: tuple[int, int],
-) -> tuple[float, float, bool]:
-    warmup_steps, timed_steps = steps
-    _ = model.train(mode=True)
-    step_fn, used_graph = _make_shape_step_fn(model, spec, train_data, dev)
-    _ = _run_bench_steps(step_fn, warmup_steps, 0, dev)
-    _ = reset_peak_vram(dev)
-    elapsed, peak_mib, _ = _run_bench_steps(step_fn, timed_steps, warmup_steps, dev)
-    return elapsed, peak_mib, used_graph
 
 
 def benchmark_scaling_shape(
@@ -861,38 +819,35 @@ def benchmark_scaling_shape(
 ) -> ShapeBenchResult:
     """Measure Stage 0 shape throughput, VRAM, cost/1M tokens, Sim(N), and graph parity.
 
-    Labels and prices the run by `spec.gpu`; launchers stamp it with `with_launch_gpu`.
+    Trains exactly like `run_scaling_segment` (same corpus reader, WSD schedule, `fast_hopper`
+    numerics, compile and CUDA Graph capture) from step 0 without writing checkpoints. Labels
+    and prices the run by `spec.gpu`; launchers stamp it with `with_launch_gpu`.
     """
-    with highest_precision_scope():
-        return _benchmark_scaling_shape(spec, data_root, warmup_steps, timed_steps, device)
+    dev = resolve_device(device)
+    with scaling_numerics_scope(spec, dev):
+        return _benchmark_scaling_shape(spec, data_root, (warmup_steps, timed_steps), dev)
 
 
 def _benchmark_scaling_shape(
     spec: ScalingJobSpec,
     data_root: Path,
-    warmup_steps: int,
-    timed_steps: int,
-    device: str,
+    steps: tuple[int, int],
+    dev: torch.device,
 ) -> ShapeBenchResult:
-    dev = resolve_device(device)
-    gpu_actual = reset_peak_vram(dev)
-    corpus_dir = data_root / spec.corpus_subdir
-    train_data = load_token_tensor(corpus_dir / verify_corpus_manifest(corpus_dir).train.filename)
-    probe_steps = _collect_probe_batches(train_data, spec)
-    parity = (
-        _check_graph_parity(spec, probe_steps, dev)
-        if (spec.use_cuda_graph and dev.type == "cuda")
-        else None
-    )
-    model = init_scaling_model(spec).to(device=dev, dtype=resolve_precision_dtype(spec.precision))
+    warmup_steps, timed_steps = steps
+    rt = prepare_segment_runtime(spec, data_root=data_root, device=str(dev))
+    probe_steps = _collect_probe_batches(rt, spec)
+    parity = _check_graph_parity(spec, probe_steps, dev) if rt.graph_runner is not None else None
+    model = rt.model
     sim_err = (
         measure_lm_sim_invariance(model, probe_steps[0][0][0][:2, : min(16, spec.seq_len)])
         if isinstance(model, AROLanguageModel)
         else None
     )
-    elapsed, peak_mib, used_graph = _measure_shape_throughput(
-        model, spec, train_data, dev, (warmup_steps, timed_steps)
-    )
+    step_fn = _make_shape_step_fn(rt, spec)
+    _ = _run_bench_steps(step_fn, warmup_steps, 0, dev)
+    _ = reset_peak_vram(dev)
+    elapsed, peak_mib, last_loss = _run_bench_steps(step_fn, timed_steps, warmup_steps, dev)
     tps = (
         float(timed_steps * spec.microbatch_size * spec.grad_accum_steps * spec.seq_len) / elapsed
     )
@@ -902,11 +857,11 @@ def _benchmark_scaling_shape(
         run_name=spec.run_name,
         model_kind=spec.model_kind,
         gpu_requested=spec.gpu,
-        gpu_actual=gpu_actual,
+        gpu_actual=rt.gpu_actual,
         precision=spec.precision,
         actual_dtype=str(model.token_emb.dtype),
         tf32_matmul_enabled=bool(torch.backends.cuda.matmul.allow_tf32),
-        use_cuda_graph=used_graph,
+        use_cuda_graph=rt.graph_runner is not None,
         num_params=num_params,
         num_embedding_params=emb_params,
         num_body_params=num_params - emb_params,
@@ -925,6 +880,8 @@ def _benchmark_scaling_shape(
         graph_vs_eager_max_moment_diff=0.0 if parity is None else parity.max_moment_diff,
         graph_vs_eager_grad_none_mismatches=() if parity is None else parity.grad_none_mismatches,
         graph_parity_passed=True if parity is None else parity.passed,
+        fast_hopper=spec.fast_hopper,
+        final_loss=last_loss,
     )
 
 
@@ -1105,7 +1062,7 @@ def _run_benchmark_cli(  # pragma: no cover
     clamped_timeout = max(60, min(240, int(str(extra.get("timeout", 240)))))
     warmup_steps = int(str(extra.get("warmup_steps", 5 if mode == "bench_real" else 3)))
     timed_steps = int(str(extra.get("timed_steps", 30 if mode == "bench_real" else 10)))
-    use_cuda_graph = bool(extra.get("use_cuda_graph", True))
+    use_cuda_graph = parse_bool("use_cuda_graph", extra.get("use_cuda_graph", True))
     data_dir = REMOTE_DATA_MOUNT if mode == "bench_real" else None
     rows: list[dict[str, object]] = []
     for gpu_raw in (g.strip() for g in gpus.split(",") if g.strip()):
@@ -1191,7 +1148,7 @@ def main(  # pragma: no cover
     steps = int(str(extra.get("steps", 1500)))
     seed_list = [int(s.strip()) for s in str(extra.get("seeds", "42")).split(",") if s.strip()]
     gpu_target = gpus.split(",", maxsplit=1)[0].strip()
-    use_cuda_graph = bool(extra.get("use_cuda_graph", True))
+    use_cuda_graph = parse_bool("use_cuda_graph", extra.get("use_cuda_graph", True))
     specs = [
         ModalTrainJobSpec(
             run_name=f"{run_name}_s{sd}",

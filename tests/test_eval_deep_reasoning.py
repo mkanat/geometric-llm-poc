@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -343,6 +343,35 @@ def test_ablation_matrix_covers_requested_sweeps_and_branch_controls(
         ablation_cfg=AblationRunConfig(include_branch_controls=False),
     )
     assert [r.condition_label for r in reps_flat_nobc] == ["default"]
+
+
+def test_ablation_matrix_reports_trained_depth_for_multi_hop_models(
+    tok: Tokenizer,
+) -> None:
+    """A model trained at H=2 still gets its query-only baseline and telemetry, at T2_H2."""
+    suite = build_deep_reasoning_suite(
+        DeepSuiteConfig("atomic", split="template_transfer", num_groups=1, difficulty=1, seed=4),
+        tok,
+    )
+    base = _make_aro(tok.get_vocab_size(), use_witness=False, use_contextual_struct=False)
+    two_hop = AROLanguageModel(replace(base.cfg, recursive_hops=2)).eval()
+    for hops_sweep in ((1, 2), ()):
+        reps = run_ablation_matrix(
+            two_hop,
+            tok,
+            suite,
+            checkpoint_label="h2",
+            ablation_cfg=AblationRunConfig(
+                rounds_sweep=(2,), hops_sweep=hops_sweep, include_access_false=False, include_branch_controls=False
+            ),
+        )
+        labels = [r.condition_label for r in reps]
+        assert labels[-1] == "T2_H2_recTrue"
+        assert len(labels) == len(set(labels))
+        for rep in reps:
+            is_trained = rep.condition_label == "T2_H2_recTrue"
+            assert (rep.telemetry is not None) == is_trained
+            assert (rep.query_only_acc is not None) == is_trained
 
 
 def test_cli_main_end_to_end_and_parser_errors(tok: Tokenizer, tmp_path: Path) -> None:

@@ -61,7 +61,7 @@ def test_panel_readout_all_gradients(size: int, bias: float) -> None:
         torch.testing.assert_close(g, ref, atol=2e-5, rtol=3e-5)
 
 
-@pytest.mark.parametrize("variant", ["flat", "witness", "gram", "midpoint"])
+@pytest.mark.parametrize("variant", ["flat", "witness", "gram", "midpoint", "unipolar"])
 def test_packed_eod_isolation(variant: str) -> None:
     """Different boundaries per row, adjacent EOD, strict suffix and gradient independence."""
     seed_all(313)
@@ -81,6 +81,8 @@ def test_packed_eod_isolation(variant: str) -> None:
         use_witness=variant == "witness",
         use_gram_ffn=variant == "gram",
         midpoint_refinement=variant == "midpoint",
+        # Paired (+r, -r) role poles (the production setting) everywhere except "unipolar".
+        use_bipolar_roles=variant != "unipolar",
     )
     m = AROLanguageModel(cfg).double()
     x = torch.tensor([[3, 2, 1, 31, 8, 7, 6, 5], [31, 2, 31, 31, 5, 6, 7, 8]])
@@ -287,7 +289,7 @@ def test_fast_panel_matches_dense_bf16_operands() -> None:
     strict = panel()
     with kernels.fast_hopper_mode():
         loss = panel()
-        dot = kernels.scalar_projection(x, e, bf16=True)
+        dot = kernels.scalar_projection(x, e)
         raw = x.square().sum(1, keepdim=True) + norms - 2 * dot
         reference = alg_gap_nll(raw.clamp_min(0) / den, y, gamma, log2_power=7)
         actual = torch.autograd.grad(loss, inputs)

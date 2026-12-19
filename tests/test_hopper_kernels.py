@@ -21,7 +21,6 @@ from aro.geometry import (
 )
 from aro.kernels import (
     aro_runtime_mode,
-    audit_stage2b_forward_kernels,
     exact_pairwise_dist_sq,
     exact_pairwise_dist_sq_bwd_centered_ref,
     fast_dist_bwd_mode,
@@ -55,14 +54,6 @@ _CUDA_TRITON = torch.cuda.is_available() and triton_kernels_available()
 
 def _triton_device() -> torch.device:
     return torch.device("cuda" if _CUDA_TRITON else "cpu")
-
-
-def test_stage2b_forward_kernels_contain_no_transcendentals() -> None:
-    report = audit_stage2b_forward_kernels()
-    assert report.passed is True
-    assert report.pure_forward_triton_kernels
-    assert report.pure_forward_custom_ops
-    assert all(len(v) == 0 for v in report.kernel_violations.values())
 
 
 @pytest.mark.parametrize(
@@ -1337,8 +1328,11 @@ def test_fast_hopper_dense_bmm_and_backward() -> None:
         ga, gb = torch.autograd.grad(y, (a, b), g)
     ar, br = a.bfloat16(), b.bfloat16()
     torch.testing.assert_close(y, ar.float() @ br.float(), rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(ga, (g.bfloat16() @ br.transpose(-1, -2)).float())
-    torch.testing.assert_close(gb, (ar.transpose(-1, -2) @ g.bfloat16()).float())
+    # Input gradients keep the FP32 accumulation instead of rounding it to BF16.
+    g16 = g.bfloat16().float()
+    assert ga.dtype == gb.dtype == torch.float32
+    torch.testing.assert_close(ga, g16 @ br.float().transpose(-1, -2), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gb, ar.float().transpose(-1, -2) @ g16, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")

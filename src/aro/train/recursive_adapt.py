@@ -72,11 +72,13 @@ from aro.nn_utils import (
     seed_all,
 )
 from aro.recursive_mediator import RecursiveRunOptions
+from aro.spec_parsing import parse_bool, parse_choice, reject_unknown_keys
 from aro.train.train_lm import (
     WsdSchedule,
     load_token_tensor,
     next_packed_batch,
     packed_dev_nll,
+    save_model_checkpoint,
     wsd_lr,
 )
 
@@ -87,12 +89,13 @@ if TYPE_CHECKING:
     from aro.geometry import EmergentSpatialFrame
     from aro.nn_utils import PrecisionMode
     from aro.recursive_mediator import RecursiveBranchTrace
+    from aro.spec_parsing import ModelKind
 
 type AdaptStage = Literal["j0", "j1", "j2", "j3", "j4", "j5"]
 type AdaptControlMode = Literal["recursive_aro", "flat_aro", "gpt"]
 
-_VALID_STAGES: frozenset[str] = frozenset({"j0", "j1", "j2", "j3", "j4", "j5"})
-_VALID_CONTROLS: frozenset[str] = frozenset({"recursive_aro", "flat_aro", "gpt"})
+_VALID_STAGES: tuple[AdaptStage, ...] = ("j0", "j1", "j2", "j3", "j4", "j5")
+_VALID_CONTROLS: tuple[AdaptControlMode, ...] = ("recursive_aro", "flat_aro", "gpt")
 _HELD_OUT_EVAL_WORDS: frozenset[str] = frozenset(
     DEV_ANIMALS
     + DEV_PEOPLE
@@ -212,21 +215,7 @@ class RecursiveAdaptSpec:
     @staticmethod
     def from_payload(raw: dict[str, object]) -> RecursiveAdaptSpec:
         """Reconstruct a validated `RecursiveAdaptSpec`, rejecting unknown keys and bad enums."""
-        allowed = {f.name for f in fields(RecursiveAdaptSpec)}
-        unknown = sorted(set(raw) - allowed)
-        if unknown:
-            raise ValueError(f"Unknown RecursiveAdaptSpec keys: {unknown}")
-        stage_raw = str(raw.get("stage", "j3"))
-        if stage_raw not in _VALID_STAGES:
-            raise ValueError(f"Unsupported stage {stage_raw!r}; expected {sorted(_VALID_STAGES)}")
-        ctrl_raw = str(raw.get("control_mode", "recursive_aro"))
-        if ctrl_raw not in _VALID_CONTROLS:
-            raise ValueError(
-                f"Unsupported control_mode {ctrl_raw!r}; expected {sorted(_VALID_CONTROLS)}"
-            )
-        prec_raw = str(raw.get("precision", "fp32"))
-        if prec_raw not in {"fp64", "fp32"}:
-            raise ValueError(f"Unsupported precision {prec_raw!r}; expected 'fp64' or 'fp32'")
+        reject_unknown_keys("RecursiveAdaptSpec", raw, (f.name for f in fields(RecursiveAdaptSpec)))
         aux_raw = raw.get("aux_seed")
         hops_raw = raw.get("recursive_hops")
         return RecursiveAdaptSpec(
@@ -234,19 +223,23 @@ class RecursiveAdaptSpec:
             parent_checkpoint=str(raw["parent_checkpoint"]),
             corpus_subdir=str(raw["corpus_subdir"]),
             tokenizer_path=str(raw.get("tokenizer_path", "scaling_v1/tokenizer_v2_lossless_4096.json")),
-            stage=cast("AdaptStage", stage_raw),
-            control_mode=cast("AdaptControlMode", ctrl_raw),
+            stage=parse_choice("stage", raw.get("stage", "j3"), _VALID_STAGES),
+            control_mode=parse_choice(
+                "control_mode", raw.get("control_mode", "recursive_aro"), _VALID_CONTROLS
+            ),
             seed=int(str(raw.get("seed", 42))),
             aux_seed=int(str(aux_raw)) if aux_raw is not None else None,
             recursive_rounds=int(str(raw.get("recursive_rounds", 3))),
             recursive_hops=int(str(hops_raw)) if hops_raw is not None else None,
             recursive_channels=int(str(raw.get("recursive_channels", 24))),
             recursive_struct_heads=int(str(raw.get("recursive_struct_heads", 4))),
-            use_relation_match=bool(raw.get("use_relation_match", True)),
-            recursive_ctx_norm=bool(raw.get("recursive_ctx_norm")),
-            staged_curriculum=bool(raw.get("staged_curriculum")),
+            use_relation_match=parse_bool("use_relation_match", raw.get("use_relation_match", True)),
+            recursive_ctx_norm=parse_bool("recursive_ctx_norm", raw.get("recursive_ctx_norm", False)),
+            staged_curriculum=parse_bool("staged_curriculum", raw.get("staged_curriculum", False)),
             phase_a_steps=int(str(raw.get("phase_a_steps", 0))),
-            spatial_dim_invariant_init=bool(raw.get("spatial_dim_invariant_init", True)),
+            spatial_dim_invariant_init=parse_bool(
+                "spatial_dim_invariant_init", raw.get("spatial_dim_invariant_init", True)
+            ),
             frozen_steps=int(str(raw.get("frozen_steps", 750))),
             joint_steps=int(str(raw.get("joint_steps", 450))),
             lm_batch_size=int(str(raw.get("lm_batch_size", 32))),
@@ -270,7 +263,7 @@ class RecursiveAdaptSpec:
             prose_gate_weight=float(str(raw.get("prose_gate_weight", 0.5))),
             eval_every=int(str(raw.get("eval_every", 150))),
             eval_batches=int(str(raw.get("eval_batches", 8))),
-            precision="fp64" if prec_raw == "fp64" else "fp32",
+            precision=parse_choice("precision", raw.get("precision", "fp32"), ("fp64", "fp32")),
             gpu=str(raw.get("gpu", "L40S")),
         )
 
@@ -345,7 +338,7 @@ class RecursiveAdaptResult:
     run_name: str
     stage: AdaptStage
     control_mode: AdaptControlMode
-    model_kind: Literal["aro", "gpt"]
+    model_kind: ModelKind
     gpu_requested: str
     gpu_actual: str
     precision: PrecisionMode
@@ -845,26 +838,6 @@ def _set_grad_flags(params: list[torch.nn.Parameter], *, enabled: bool) -> None:
         param.requires_grad = enabled
 
 
-def _save_adapt_checkpoint(
-    path: Path,
-    model: AROLanguageModel | StandardGPTBaseline,
-    model_kind: Literal["aro", "gpt"],
-    metadata: dict[str, object],
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw_state = cast("dict[str, Tensor]", model.state_dict())
-    cpu_state = {k: v.detach().cpu() for k, v in raw_state.items()}
-    torch.save(
-        {
-            "model_kind": model_kind,
-            "model_cfg": asdict(model.cfg),
-            "state_dict": cpu_state,
-            "adapt_metadata": metadata,
-        },
-        path,
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class _VocabNllStats:
     """Shared centered vocabulary tensors for zero-redundancy `_points_nll` calls."""
@@ -955,7 +928,7 @@ class _StepMetrics:
 @dataclass(slots=True)
 class _AdaptRuntime:
     model: AROLanguageModel | StandardGPTBaseline
-    model_kind: Literal["aro", "gpt"]
+    model_kind: ModelKind
     spec: RecursiveAdaptSpec
     ctx: CurriculumContext
     train_data: Tensor
@@ -1396,22 +1369,28 @@ def _score_gate_a_query(
 
 @torch.no_grad()
 def _eval_gate_a_atomic(model: AROLanguageModel, rt: _AdaptRuntime) -> dict[str, float]:
-    """Evaluate Gate A on 32 independent training-vocab binary atomic queries (H=1)."""
+    """Evaluate Gate A on 32 independent training-vocab binary atomic queries (H=1).
+
+    Leaves `model.training` unchanged.
+    """
+    was_training = model.training
     _ = model.eval()
     g = torch.Generator(device="cpu").manual_seed(rt.spec.seed + 77_000)
     rels: tuple[RelationKind, ...] = ("color", "possession", "containment", "location", "action")
     ep_ok = fin_ok = 0
     gate_sum = 0.0
     all_finite = True
-    for i in range(32):
-        e_hit, f_hit, g_val, ok_fin = _score_gate_a_query(
-            model, rt, rels[i % len(rels)], g, is_inv=(i & 1) == 1
-        )
-        ep_ok += e_hit
-        fin_ok += f_hit
-        gate_sum += g_val
-        all_finite = all_finite and ok_fin
-    _ = model.train(mode=True)
+    try:
+        for i in range(32):
+            e_hit, f_hit, g_val, ok_fin = _score_gate_a_query(
+                model, rt, rels[i % len(rels)], g, is_inv=(i & 1) == 1
+            )
+            ep_ok += e_hit
+            fin_ok += f_hit
+            gate_sum += g_val
+            all_finite = all_finite and ok_fin
+    finally:
+        _ = model.train(was_training)
     return {
         "ep_acc": float(ep_ok) / 32.0,
         "fin_acc": float(fin_ok) / 32.0,
@@ -1551,6 +1530,8 @@ def prepare_adapt_runtime(
 
     corpus_dir = data_root / spec.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir)
+    if manifest.sharded:
+        raise ValueError(f"Recursive adaptation needs a monolithic corpus; {spec.corpus_subdir!r} is sharded")
     tok_p = Path(spec.tokenizer_path)
     resolved_tok = tok_p if tok_p.is_absolute() else data_root / tok_p
     if sha256_file(resolved_tok) != manifest.tokenizer_sha256:
@@ -1620,20 +1601,24 @@ def _run_recursive_adaptation(
     ):
         after_frozen_nll, gate_a_metrics = _run_frozen_phase(rt, rt.model)
         after_frozen_path = run_dir / "after_frozen.pt"
-        _save_adapt_checkpoint(
+        save_model_checkpoint(
             after_frozen_path,
             rt.model,
-            rt.model_kind,
-            {"phase": "after_frozen", "spec": spec.to_payload(), "dev_lm_nll": after_frozen_nll},
+            model_kind=rt.model_kind,
+            adapt_metadata={
+                "phase": "after_frozen",
+                "spec": spec.to_payload(),
+                "dev_lm_nll": after_frozen_nll,
+            },
         )
 
     after_joint_nll = _run_joint_phase(rt) if spec.joint_steps > 0 else after_frozen_nll
     after_joint_path = run_dir / "after_joint.pt"
-    _save_adapt_checkpoint(
+    save_model_checkpoint(
         after_joint_path,
         rt.model,
-        rt.model_kind,
-        {"phase": "after_joint", "spec": spec.to_payload(), "dev_lm_nll": after_joint_nll},
+        model_kind=rt.model_kind,
+        adapt_metadata={"phase": "after_joint", "spec": spec.to_payload(), "dev_lm_nll": after_joint_nll},
     )
 
     result = RecursiveAdaptResult(

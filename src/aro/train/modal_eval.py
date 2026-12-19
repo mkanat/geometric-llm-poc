@@ -36,13 +36,17 @@ from aro.data.babi_eval import (
 )
 from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.deep_reasoning_background import extract_val_documents
-from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
+from aro.data.scaling_corpus import (
+    load_long_documents,
+    select_eval_split,
+    verify_corpus_manifest,
+)
 from aro.geometry import alg_positive, safe_div, work_float_dtype
-from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import highest_precision_scope, resolve_device
 from aro.recursive_mediator import RecursiveRunOptions
+from aro.spec_parsing import parse_bool, parse_choice, reject_unknown_keys
 from aro.telemetry import uncapped_ppl
 from aro.train.deep_reasoning_interventions import (
     InterventionSpec,
@@ -51,13 +55,23 @@ from aro.train.deep_reasoning_interventions import (
     run_causal_donor_interventions,
 )
 from aro.train.deep_reasoning_metrics import (
-    ExampleScore,
     aggregate_suite_metrics,
     compute_depth_interaction,
+    score_rendered_example,
 )
 from aro.train.eval_scaling import (
+    UNANSWERABLE_PROMPTS,
+    FastLMPanelConfig,
+    build_eval_session,
+    dev_window_batch,
     evaluate_suite_batched_fast,
+    mean_prompt_write_gate,
     measure_geometric_observables,
+    score_dev_panel_targets,
+    score_long_context,
+    score_rolling_base,
+    select_long_docs,
+    summarize_dev_panel,
 )
 from aro.train.eval_stats import paired_bootstrap_ci
 from aro.train.modal_train import (
@@ -73,32 +87,23 @@ from aro.train.modal_train import (
 from aro.train.train_lm import load_token_tensor
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
+    from numpy.typing import NDArray
     from torch import Tensor
 
     from aro.data.babi_eval import BabiExample
     from aro.data.deep_reasoning import DeepReasoningSuite
     from aro.data.deep_reasoning_oracle import RenderedExample
     from aro.data.deep_reasoning_templates import PoolSplit
+    from aro.data.scaling_corpus import EvalSplitName
     from aro.models.baselines import StandardGPTBaseline
-    from aro.train.deep_reasoning_metrics import SuiteMetrics
+    from aro.train.deep_reasoning_metrics import ExampleScore, SuiteMetrics
 
 eval_app = modal.App("aro-eval")
 _eval_image = build_modal_image()
 _data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True, version=2)
 _runs_vol = modal.Volume.from_name(RUNS_VOLUME_NAME, create_if_missing=True, version=2)
-
-_UNANSWERABLE_PROMPTS: tuple[str, ...] = (
-    "The coat was red. The ring was blue. What color was the lamp? It was",
-    "Lily carried the stone. Tom carried the shell. What did Ben carry? The",
-    "The shoe was in the jar. The spoon was in the pan. Where was the clock? In the",
-    "Anna was in the park. Max was in the garden. Where was Sam? In the",
-    "The dog chased the cat. The bear helped the fox. The wolf saw who? The",
-    "The plate was green. The bell was yellow. What color was the sock? It was",
-    "Lucy carried the dress. Jack carried the shirt. Who carried the flower?",
-    "The leaf was in the barn. The stick was in the tent. Where was the star? In the",
-)
 
 _QUAL_PROMPTS: tuple[tuple[str, str], ...] = (
     ("edu_science", "The Earth orbits the Sun once every"),
@@ -109,6 +114,9 @@ _QUAL_PROMPTS: tuple[tuple[str, str], ...] = (
 )
 
 _NN_PROBE_WORDS: tuple[str, ...] = (" water", " king", " blue", " because")
+
+_EVAL_SPLITS: tuple[EvalSplitName, ...] = ("dev", "final")
+_POOL_SPLITS: tuple[PoolSplit, ...] = ("dev", "test")
 
 
 def _np_floats(arr: np.ndarray) -> list[float]:
@@ -146,116 +154,31 @@ def summarize_distribution(values: Sequence[float]) -> dict[str, float]:
     }
 
 
-def build_eval_session(
-    model: AROLanguageModel | StandardGPTBaseline,
-    *,
-    compile_backbone: bool,
-    disable_witness: bool = False,
-) -> StaticInferenceSession | None:
-    """Create a `StaticInferenceSession` for flat `AROLanguageModel`, optionally compiled."""
-    if not isinstance(model, AROLanguageModel) or not model.supports_static_session:
-        return None
-    session = StaticInferenceSession(model, disable_witness=disable_witness)
-    if compile_backbone:
-        session.compile_backbone_for_eval()
-    return session
-
-
-def _model_tail_log_probs(
-    model: AROLanguageModel | StandardGPTBaseline,
-    xb: Tensor,
-    *,
-    n_tail: int,
-    session: StaticInferenceSession | None,
-) -> Tensor:
-    if session is not None:
-        return session.forward_tail_log_probs(xb, n_tail=n_tail)
-    return lm_log_probs(model, xb)[:, -n_tail:, :]
-
-
-def _eval_rolling_baseline(
-    model: AROLanguageModel | StandardGPTBaseline,
-    docs: Sequence[Sequence[int]],
-    device: torch.device,
-    base_and_win: tuple[int, int],
-    session: StaticInferenceSession | None = None,
-) -> np.ndarray:
-    base_len, target_window = base_and_win
-    max_seq = len(docs[0])
-    doc_losses: list[Tensor] = []
-    for doc in docs:
-        xb_r = torch.tensor(
-            [doc[t - base_len : t] for t in range(max_seq - target_window, max_seq)],
-            dtype=torch.long,
-            device=device,
-        )
-        yb_r = torch.tensor(
-            [doc[t] for t in range(max_seq - target_window, max_seq)],
-            dtype=torch.long,
-            device=device,
-        )
-        lp_r = _model_tail_log_probs(model, xb_r, n_tail=1, session=session)[:, 0, :]
-        doc_losses.append(-lp_r.gather(dim=-1, index=yb_r.unsqueeze(-1)).squeeze(-1).mean())
-    return torch.stack(doc_losses).to(dtype=torch.float64).cpu().numpy()
-
-
-def _eval_intact_and_corrupt(
-    model: AROLanguageModel | StandardGPTBaseline,
-    docs: Sequence[Sequence[int]],
-    device: torch.device,
-    base_and_win: tuple[int, int],
-    session: StaticInferenceSession | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    base_len, target_window = base_and_win
-    max_seq = len(docs[0])
-    n_docs = len(docs)
-    half_len = max(base_len, (max_seq - 1) // 2)
-    half_chunks: list[Tensor] = []
-    full_chunks: list[Tensor] = []
-    cor_chunks: list[Tensor] = []
-    for b0 in range(0, n_docs, 8):
-        b1 = min(n_docs, b0 + 8)
-        seqs = (
-            (
-                half_chunks,
-                torch.tensor(
-                    [docs[i][max_seq - (half_len + 1) : max_seq] for i in range(b0, b1)],
-                    dtype=torch.long,
-                    device=device,
-                ),
-            ),
-            (
-                full_chunks,
-                torch.tensor(
-                    [docs[i][:max_seq] for i in range(b0, b1)], dtype=torch.long, device=device
-                ),
-            ),
-            (
-                cor_chunks,
-                torch.tensor(
-                    [
-                        [*docs[(i + 1) % n_docs][:half_len], *docs[i][half_len:max_seq]]
-                        for i in range(b0, b1)
-                    ],
-                    dtype=torch.long,
-                    device=device,
-                ),
-            ),
-        )
-        for chunks, seq_t in seqs:
-            lp = _model_tail_log_probs(
-                model, seq_t[:, :-1], n_tail=target_window, session=session
-            )
-            tgt = seq_t[:, -target_window:]
-            chunks.append(-lp.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).mean(dim=-1))
-    return (
-        torch.cat(half_chunks).to(dtype=torch.float64).cpu().numpy(),
-        torch.cat(full_chunks).to(dtype=torch.float64).cpu().numpy(),
-        torch.cat(cor_chunks).to(dtype=torch.float64).cpu().numpy(),
-    )
-
-
 @torch.no_grad()
+def _rolling_long_context_doc_nlls(
+    model: AROLanguageModel | StandardGPTBaseline,
+    docs: Sequence[Sequence[int]],
+    device: torch.device,
+    base_and_win: tuple[int, int],
+    *,
+    local_ctrl: bool,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Return per-doc mean target NLL `(rolling, intact_half, intact_full, corrupt_full)`."""
+    base_len, target_window = base_and_win
+    full_len = min(len(d) for d in docs) - 1
+    half_len = full_len // 2
+    if not 1 <= target_window <= min(half_len, full_len + 1 - base_len):
+        raise ValueError(f"Documents of {full_len + 1} tokens cannot fit base_and_win={base_and_win}")
+    session = build_eval_session(model, compile_backbone=device.type == "cuda")
+    roll = score_rolling_base(model, docs, base_len, target_window, session=session) / target_window
+    if local_ctrl:
+        return roll, roll.copy(), roll.copy(), roll.copy()
+    (half,) = score_long_context(model, docs, (half_len,), target_window, session=session)
+    (full,) = score_long_context(model, docs, (full_len,), target_window, session=session, corrupt=True)
+    corrupted = cast("NDArray[np.float64]", full.corrupted)
+    return roll, half.intact / target_window, full.intact / target_window, corrupted / target_window
+
+
 def evaluate_rolling_long_context(
     model: AROLanguageModel | StandardGPTBaseline,
     docs: Sequence[Sequence[int]],
@@ -264,44 +187,43 @@ def evaluate_rolling_long_context(
     base_and_win: tuple[int, int] = (128, 32),
     local_ctrl: bool = False,
 ) -> dict[str, object]:
-    """Evaluate genuine rolling-`base_len` vs. intact half/full & corrupted oldest-half context."""
-    if not docs:
-        raise ValueError("docs must be non-empty")
-    session = build_eval_session(model, compile_backbone=device.type == "cuda")
-    roll = _eval_rolling_baseline(model, docs, device, base_and_win, session)
-    if local_ctrl:
-        nll_half, nll_full, cor_full = roll.copy(), roll.copy(), roll.copy()
-    else:
-        nll_half, nll_full, cor_full = _eval_intact_and_corrupt(
-            model, docs, device, base_and_win, session
-        )
+    """Evaluate genuine rolling-`base_len` vs. intact half/full & corrupted oldest-half context.
 
-    n_docs = len(docs)
-    idx = np.random.default_rng(42).integers(0, n_docs, size=(2000, n_docs))
-    gc = roll - nll_full
-    gd = cor_full - nll_full
-    gc_means = gc[idx].mean(axis=1)
-    gd_means = gd[idx].mean(axis=1)
-    roll_list = _np_floats(roll)
-    full_list = _np_floats(nll_full)
+    Every doc's last `win` tokens are the targets. Full context is the shortest doc's length minus
+    one, half context is half of that, and the corruption donor is always a different document, so
+    at least two documents are required. `local_ctrl` reports the rolling baseline for every context.
+    """
+    if len(docs) < 2:
+        raise ValueError(f"Long-context evaluation needs >= 2 documents (a distinct donor), got {len(docs)}")
+    was_training = model.training
+    _ = model.eval()
+    try:
+        roll, nll_half, nll_full, cor_full = _rolling_long_context_doc_nlls(
+            model, docs, device, base_and_win, local_ctrl=local_ctrl
+        )
+    finally:
+        _ = model.train(was_training)
+    roll_list, full_list, cor_list = _np_floats(roll), _np_floats(nll_full), _np_floats(cor_full)
+    g_ctx = paired_bootstrap_ci(roll_list, full_list)
+    g_dist = paired_bootstrap_ci(cor_list, full_list)
     return {
-        "num_docs": n_docs,
-        "context_len": len(docs[0]) - 1,
+        "num_docs": len(docs),
+        "context_len": min(len(d) for d in docs) - 1,
         "rolling_nll": float(roll.mean()),
         "intact_half_nll": float(nll_half.mean()),
         "intact_full_nll": float(nll_full.mean()),
         "corrupt_full_nll": float(cor_full.mean()),
         "rolling_dist": summarize_distribution(roll_list),
         "intact_full_dist": summarize_distribution(full_list),
-        "g_context": float(gc.mean()),
-        "g_context_ci95": [float(np.percentile(gc_means, 2.5)), float(np.percentile(gc_means, 97.5))],
-        "g_context_wins": int((gc > 0).sum()),
-        "g_distant": float(gd.mean()),
-        "g_distant_ci95": [float(np.percentile(gd_means, 2.5)), float(np.percentile(gd_means, 97.5))],
-        "g_distant_pos": int((gd > 0).sum()),
+        "g_context": g_ctx.mean_diff,
+        "g_context_ci95": [g_ctx.ci_low_95, g_ctx.ci_high_95],
+        "g_context_wins": int((roll > nll_full).sum()),
+        "g_distant": g_dist.mean_diff,
+        "g_distant_ci95": [g_dist.ci_low_95, g_dist.ci_high_95],
+        "g_distant_pos": int((cor_full > nll_full).sum()),
         "per_doc_rolling": roll_list,
         "per_doc_full": full_list,
-        "per_doc_corrupt": _np_floats(cor_full),
+        "per_doc_corrupt": cor_list,
     }
 
 
@@ -352,12 +274,7 @@ def evaluate_full_observables(
     seq_len: int = 128,
 ) -> dict[str, object] | None:
     """Compute all scale-normalized geometric observables plus learned witness/readout scalars."""
-    geom_x = torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(4)], dim=0).to(
-        dtype=torch.long, device=device
-    )
-    geom_y = torch.stack(
-        [dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(4)], dim=0
-    ).to(dtype=torch.long, device=device)
+    geom_x, geom_y = dev_window_batch(dev_data, 0, 4, seq_len, device)
     gm = measure_geometric_observables(model, geom_x, geom_y)
     if gm is None or not isinstance(model, AROLanguageModel):
         return None
@@ -408,73 +325,25 @@ def _aggregate_doc_losses(
     return docs_arr
 
 
-def _score_panel_chunk(
-    model: AROLanguageModel | StandardGPTBaseline,
-    xb: Tensor,
-    yb: Tensor,
-    ctx: _HeavyEvalContext,
-) -> tuple[tuple[float, float, float, float, float], list[float], list[bool]]:
-    lps = lm_log_probs(model, xb)
-    yb_f = yb.reshape(-1)
-    nll_t = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).reshape(-1)
-    is_f = ctx.top256_dev[yb_f]
-    chunk_stats = (
-        float((lps.argmax(dim=-1).reshape(-1) == yb_f).sum().item()),
-        float(nll_t[is_f].sum().item()),
-        float(is_f.sum().item()),
-        float(nll_t[~is_f].sum().item()),
-        float((~is_f).sum().item()),
-    )
-    return chunk_stats, _tensor_floats(nll_t), _tensor_bools(yb_f == ctx.eod_id)
-
-
-def _panel_xy_chunks(dev_data: Tensor, seq_len: int, n_targets: int) -> list[tuple[Tensor, Tensor]]:
-    n_win = n_targets // seq_len
-    chunks: list[tuple[Tensor, Tensor]] = [
-        (
-            torch.stack([dev_data[i * seq_len : (i + 1) * seq_len] for i in range(w0, min(n_win, w0 + 32))], dim=0),
-            torch.stack(
-                [dev_data[i * seq_len + 1 : (i + 1) * seq_len + 1] for i in range(w0, min(n_win, w0 + 32))],
-                dim=0,
-            ),
-        )
-        for w0 in range(0, n_win, 32)
-    ]
-    tail = n_targets - n_win * seq_len
-    if tail > 0:
-        off = n_win * seq_len
-        chunks.append((dev_data[off : off + tail].unsqueeze(0), dev_data[off + 1 : off + 1 + tail].unsqueeze(0)))
-    return chunks
-
-
-@torch.no_grad()
 def _score_dev_panel(
     model: AROLanguageModel | StandardGPTBaseline,
     ctx: _HeavyEvalContext,
 ) -> dict[str, object]:
-    n_targets = min(ctx.cfg.num_lm_targets, int(ctx.dev_data.numel()) - 1)
-    per_tok_nll: list[float] = []
-    per_tok_eod: list[bool] = []
-    stats = [0.0, 0.0, 0.0, 0.0, 0.0]  # hits, f_sum, f_cnt, r_sum, r_cnt
-    for xb_cpu, yb_cpu in _panel_xy_chunks(ctx.dev_data, ctx.cfg.seq_len, n_targets):
-        cs, nlls, eods = _score_panel_chunk(
-            model, xb_cpu.to(dtype=torch.long, device=ctx.dev), yb_cpu.to(dtype=torch.long, device=ctx.dev), ctx
-        )
-        for k in range(5):
-            stats[k] += cs[k]
-        per_tok_nll.extend(nlls)
-        per_tok_eod.extend(eods)
-    mean_nll = float(sum(per_tok_nll)) / float(len(per_tok_nll))
+    pcfg = FastLMPanelConfig(
+        num_targets=ctx.cfg.num_lm_targets, seq_len=ctx.cfg.seq_len, batch_size=32, freq_token_ids=ctx.freq_ids
+    )
+    scored = score_dev_panel_targets(model, ctx.dev_data, pcfg)
+    rep = summarize_dev_panel(scored, ctx.dev_data, model.cfg.vocab_size, ctx.split_ratio, pcfg)
     return {
-        "scored_targets": len(per_tok_nll),
-        "dev_nll": mean_nll,
-        "dev_bpb": compute_bpb(mean_nll, ctx.split_toks, ctx.split_bytes),
-        "dev_bpb_kind": "split_ratio_estimate",
-        "dev_ppl": uncapped_ppl(mean_nll),
-        "dev_top1_acc": stats[0] / float(len(per_tok_nll)),
-        "dev_freq_nll": stats[1] / max(1.0, stats[2]),
-        "dev_rare_nll": stats[3] / max(1.0, stats[4]),
-        "docs": _aggregate_doc_losses(per_tok_nll, per_tok_eod),
+        "scored_targets": rep.num_targets,
+        "dev_nll": rep.mean_nll,
+        "dev_bpb": rep.bpb,
+        "dev_bpb_kind": rep.bpb_kind,
+        "dev_ppl": rep.ppl,
+        "dev_top1_acc": rep.next_token_acc,
+        "dev_freq_nll": rep.freq_token_nll,
+        "dev_rare_nll": rep.rare_token_nll,
+        "docs": _aggregate_doc_losses(_tensor_floats(scored.nll), _tensor_bools(scored.targets == ctx.eod_id)),
     }
 
 
@@ -487,6 +356,21 @@ def evaluate_qualitative_obs(
     device: torch.device,
 ) -> dict[str, object]:
     """Run compact zero-shot reasoning, bAbI, greedy completions, and vocabulary neighbor probes."""
+    was_training = model.training
+    _ = model.eval()
+    try:
+        return _qualitative_obs(model, tokenizer, suites, babi_tasks, device)
+    finally:
+        _ = model.train(was_training)
+
+
+def _qualitative_obs(
+    model: AROLanguageModel | StandardGPTBaseline,
+    tokenizer: Tokenizer,
+    suites: Sequence[tuple[str, DeepReasoningSuite]],
+    babi_tasks: dict[str, tuple[BabiExample, ...]],
+    device: torch.device,
+) -> dict[str, object]:
     r_out: dict[str, object] = {}
     for sname, sobj in suites:
         res_map = evaluate_suite_batched_fast(model, tokenizer, sobj, batch_size=16)
@@ -520,16 +404,12 @@ def evaluate_qualitative_obs(
     }
 
 
-def _load_long_docs(path: Path, min_len: int, max_docs: int) -> list[list[int]]:
+def _load_pg19_docs(path: Path, min_len: int) -> list[list[int]]:
+    """Read the optional PG-19 `long_docs.json` (a standalone file, not a packed corpus)."""
     if not path.exists():
         return []
     raw = cast("list[dict[str, object]]", json.loads(path.read_text(encoding="utf-8")))
-    docs = [
-        cast("list[int]", d["token_ids"])[:min_len]
-        for d in raw
-        if len(cast("list[int]", d["token_ids"])) >= min_len
-    ]
-    return docs[:max_docs] if max_docs > 0 else docs
+    return select_long_docs([cast("list[int]", entry["token_ids"]) for entry in raw], min_len)
 
 
 def _load_babi_tasks(
@@ -589,7 +469,7 @@ class HeavyEvalConfig:
 
     corpus_subdir: str = "scaling_v1/fineweb_edu_500m"
     tokenizer_relpath: str = "scaling_v1/tokenizer_v2_lossless_4096.json"
-    split_name: str = "dev"
+    split_name: EvalSplitName = "dev"
     num_lm_targets: int = 131_072
     seq_len: int = 128
     long_doc_len: int = 1025
@@ -599,21 +479,53 @@ class HeavyEvalConfig:
     obs_babi_count: int = 24
 
     @staticmethod
-    def from_payload(raw: dict[str, object]) -> HeavyEvalConfig:
-        """Construct a typed `HeavyEvalConfig` from a JSON dictionary."""
+    def from_payload(raw: Mapping[str, object]) -> HeavyEvalConfig:
+        """Construct a typed `HeavyEvalConfig` from a JSON dictionary, rejecting unknown keys."""
+        reject_unknown_keys("HeavyEvalConfig", raw, HeavyEvalConfig.__slots__)
+        d = HeavyEvalConfig()
         return HeavyEvalConfig(
-            corpus_subdir=str(raw.get("corpus_subdir", "scaling_v1/fineweb_edu_500m")),
-            tokenizer_relpath=str(
-                raw.get("tokenizer_relpath", "scaling_v1/tokenizer_v2_lossless_4096.json")
-            ),
-            split_name=str(raw.get("split_name", "dev")),
-            num_lm_targets=int(str(raw.get("num_lm_targets", 131_072))),
-            seq_len=int(str(raw.get("seq_len", 128))),
-            long_doc_len=int(str(raw.get("long_doc_len", 1025))),
-            long_doc_max=int(str(raw.get("long_doc_max", 128))),
-            long_target_window=int(str(raw.get("long_target_window", 32))),
-            obs_groups=int(str(raw.get("obs_groups", 16))),
-            obs_babi_count=int(str(raw.get("obs_babi_count", 24))),
+            corpus_subdir=str(raw.get("corpus_subdir", d.corpus_subdir)),
+            tokenizer_relpath=str(raw.get("tokenizer_relpath", d.tokenizer_relpath)),
+            split_name=parse_choice("split_name", raw.get("split_name", d.split_name), _EVAL_SPLITS),
+            num_lm_targets=int(str(raw.get("num_lm_targets", d.num_lm_targets))),
+            seq_len=int(str(raw.get("seq_len", d.seq_len))),
+            long_doc_len=int(str(raw.get("long_doc_len", d.long_doc_len))),
+            long_doc_max=int(str(raw.get("long_doc_max", d.long_doc_max))),
+            long_target_window=int(str(raw.get("long_target_window", d.long_target_window))),
+            obs_groups=int(str(raw.get("obs_groups", d.obs_groups))),
+            obs_babi_count=int(str(raw.get("obs_babi_count", d.obs_babi_count))),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HeavyEvalJob:
+    """One checkpoint of an `evaluate_heavy_batch` request and the panels to run on it."""
+
+    key: str
+    ckpt_path: Path
+    run_131k: bool = True
+    run_lc128: bool = False
+    ablate_witness: bool = False
+    run_pg19: bool = False
+    run_geom: bool = False
+    run_obs: bool = False
+    run_local_gpt_ctrl: bool = False
+
+    @staticmethod
+    def from_payload(raw: Mapping[str, object]) -> HeavyEvalJob:
+        """Parse one JSON job, rejecting unknown keys and non-boolean flags."""
+        reject_unknown_keys("heavy eval job", raw, HeavyEvalJob.__slots__)
+        d = HeavyEvalJob("", Path())
+        return HeavyEvalJob(
+            key=str(raw["key"]),
+            ckpt_path=Path(str(raw["ckpt_path"])),
+            run_131k=parse_bool("run_131k", raw.get("run_131k", d.run_131k)),
+            run_lc128=parse_bool("run_lc128", raw.get("run_lc128", d.run_lc128)),
+            ablate_witness=parse_bool("ablate_witness", raw.get("ablate_witness", d.ablate_witness)),
+            run_pg19=parse_bool("run_pg19", raw.get("run_pg19", d.run_pg19)),
+            run_geom=parse_bool("run_geom", raw.get("run_geom", d.run_geom)),
+            run_obs=parse_bool("run_obs", raw.get("run_obs", d.run_obs)),
+            run_local_gpt_ctrl=parse_bool("run_local_gpt_ctrl", raw.get("run_local_gpt_ctrl", d.run_local_gpt_ctrl)),
         )
 
 
@@ -623,9 +535,8 @@ class _HeavyEvalContext:
     dev: torch.device
     dev_data: Tensor
     eod_id: int
-    split_toks: int
-    split_bytes: int
-    top256_dev: Tensor
+    split_ratio: tuple[int, int]
+    freq_ids: frozenset[int]
     long_docs: list[list[int]]
     pg19_docs: list[list[int]]
     tok: Tokenizer | None
@@ -634,7 +545,7 @@ class _HeavyEvalContext:
 
 
 def _prepare_heavy_context(
-    jobs: Sequence[dict[str, object]],
+    jobs: Sequence[HeavyEvalJob],
     data_root: Path,
     cfg: HeavyEvalConfig,
     device: str,
@@ -642,12 +553,13 @@ def _prepare_heavy_context(
     dev = resolve_device(device)
     corpus_dir = data_root / cfg.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir, verify_train=False)
-    split_stats = manifest.final if cfg.split_name == "final" else manifest.dev
-    dev_data = load_token_tensor(corpus_dir / split_stats.filename)
+    split_stats = select_eval_split(manifest, cfg.split_name)
+    dev_data = load_token_tensor(corpus_dir / split_stats.filename, token_dtype=manifest.token_dtype)
+    # Frequency buckets always come from dev so a final-split run never peeks at its own targets.
     bucket_src = (
-        load_token_tensor(corpus_dir / manifest.dev.filename)
-        if cfg.split_name == "final"
-        else dev_data
+        dev_data
+        if split_stats is manifest.dev
+        else load_token_tensor(corpus_dir / manifest.dev.filename, token_dtype=manifest.token_dtype)
     )
     bucket_slice = bucket_src[: min(cfg.num_lm_targets, int(bucket_src.numel()))].to(torch.long)
     tok_p = data_root / cfg.tokenizer_relpath
@@ -658,9 +570,8 @@ def _prepare_heavy_context(
         else max(int(dev_data.to(torch.long).max().item()), int(bucket_slice.max().item())) + 1
     )
     freq_counts = torch.bincount(bucket_slice, minlength=v_size)
-    top256 = torch.zeros(v_size, dtype=torch.bool)
-    top256[torch.topk(freq_counts, k=min(256, v_size)).indices] = True
-    any_obs = any(bool(j.get("run_obs")) for j in jobs)
+    top256 = torch.topk(freq_counts, k=min(256, v_size)).indices
+    any_obs = any(j.run_obs for j in jobs)
     obs_suites, obs_babi = (
         _build_obs_assets(data_root, tok, num_groups=cfg.obs_groups, babi_count=cfg.obs_babi_count)
         if any_obs
@@ -671,63 +582,62 @@ def _prepare_heavy_context(
         dev=dev,
         dev_data=dev_data,
         eod_id=manifest.eod_token_id,
-        split_toks=split_stats.num_tokens,
-        split_bytes=split_stats.num_utf8_bytes,
-        top256_dev=top256.to(dev),
-        long_docs=_load_long_docs(corpus_dir / "long_docs.json", cfg.long_doc_len, cfg.long_doc_max),
-        pg19_docs=_load_long_docs(
-            data_root / "scaling_v1/pg19_eval/long_docs.json", cfg.long_doc_len, 0
+        split_ratio=(split_stats.num_tokens, split_stats.num_utf8_bytes),
+        freq_ids=frozenset(_tensor_ints(top256)),
+        long_docs=select_long_docs(
+            [d.token_ids for d in load_long_documents(corpus_dir, manifest)], cfg.long_doc_len, cfg.long_doc_max
         ),
+        pg19_docs=_load_pg19_docs(data_root / "scaling_v1/pg19_eval/long_docs.json", cfg.long_doc_len),
         tok=tok,
         obs_suites=obs_suites,
         obs_babi=obs_babi,
     )
 
 
-def _eval_one_heavy_job(job: dict[str, object], ctx: _HeavyEvalContext) -> dict[str, object]:
+def _rolling_or_skip(
+    model: AROLanguageModel | StandardGPTBaseline,
+    docs: list[list[int]],
+    ctx: _HeavyEvalContext,
+    *,
+    local_ctrl: bool,
+) -> dict[str, object]:
+    if len(docs) < 2:
+        return {"skipped": f"needs >= 2 long documents (a distinct corruption donor), found {len(docs)}"}
+    return evaluate_rolling_long_context(
+        model, docs, ctx.dev, base_and_win=(ctx.cfg.seq_len, ctx.cfg.long_target_window), local_ctrl=local_ctrl
+    )
+
+
+def _eval_one_heavy_job(job: HeavyEvalJob, ctx: _HeavyEvalContext) -> dict[str, object]:
     t0 = time.perf_counter()
-    ckpt_path = Path(str(job["ckpt_path"]))
-    model = load_checkpoint(ckpt_path, device=ctx.dev).model
+    model = load_checkpoint(job.ckpt_path, device=ctx.dev).model
     n_params = sum(p.numel() for p in model.parameters())
     emb_p = model.token_emb.numel()
     entry: dict[str, object] = {
-        "ckpt_path": str(ckpt_path),
+        "ckpt_path": str(job.ckpt_path),
         "num_params": n_params,
         "num_emb_params": emb_p,
         "num_body_params": n_params - emb_p,
         "norms": _parameter_rms_norms(model),
     }
-    if bool(job.get("run_131k", True)):
+    if job.run_131k:
         entry.update(_score_dev_panel(model, ctx))
-    base_win = (ctx.cfg.seq_len, ctx.cfg.long_target_window)
-    local_ctrl = bool(job.get("run_local_gpt_ctrl"))
-    if bool(job.get("run_lc128")) and ctx.long_docs:
-        entry["lc128"] = evaluate_rolling_long_context(
-            model, ctx.long_docs, ctx.dev, base_and_win=base_win, local_ctrl=local_ctrl
-        )
-    if (
-        bool(job.get("ablate_witness"))
-        and isinstance(model, AROLanguageModel)
-        and model.witness_layer is not None
-        and ctx.long_docs
-    ):
+    if job.run_lc128 and ctx.long_docs:
+        entry["lc128"] = _rolling_or_skip(model, ctx.long_docs, ctx, local_ctrl=job.run_local_gpt_ctrl)
+    if job.ablate_witness and isinstance(model, AROLanguageModel) and model.witness_layer is not None and ctx.long_docs:
         orig_w = model.witness_layer
         model.witness_layer = None
         try:
-            entry["lc128_witness_off"] = evaluate_rolling_long_context(
-                model, ctx.long_docs, ctx.dev, base_and_win=base_win, local_ctrl=False
-            )
+            entry["lc128_witness_off"] = _rolling_or_skip(model, ctx.long_docs, ctx, local_ctrl=False)
         finally:
             model.witness_layer = orig_w
-    if bool(job.get("run_pg19")) and ctx.pg19_docs:
-        entry["pg19"] = evaluate_rolling_long_context(
-            model, ctx.pg19_docs, ctx.dev, base_and_win=base_win, local_ctrl=local_ctrl
-        )
-    if bool(job.get("run_geom")):
+    if job.run_pg19 and ctx.pg19_docs:
+        entry["pg19"] = _rolling_or_skip(model, ctx.pg19_docs, ctx, local_ctrl=job.run_local_gpt_ctrl)
+    if job.run_geom:
         geom_obs = evaluate_full_observables(model, ctx.dev_data, ctx.dev, seq_len=ctx.cfg.seq_len)
         if geom_obs is not None:
             entry["geom"] = geom_obs
-    if bool(job.get("run_obs")) and ctx.tok is not None:
+    if job.run_obs and ctx.tok is not None:
         entry["obs"] = evaluate_qualitative_obs(model, ctx.tok, ctx.obs_suites, ctx.obs_babi, ctx.dev)
     entry["eval_elapsed_s"] = time.perf_counter() - t0
     return entry
@@ -735,18 +645,19 @@ def _eval_one_heavy_job(job: dict[str, object], ctx: _HeavyEvalContext) -> dict[
 
 @torch.no_grad()
 def evaluate_heavy_batch(
-    jobs: Sequence[dict[str, object]],
+    jobs: Sequence[Mapping[str, object]],
     *,
     data_root: Path,
     cfg: HeavyEvalConfig | None = None,
     device: str = "auto",
 ) -> dict[str, object]:
     """Evaluate a batch of scaling checkpoints in strict IEEE FP32/FP64 with full observability."""
+    parsed = [HeavyEvalJob.from_payload(job) for job in jobs]
     with highest_precision_scope():
         ctx = _prepare_heavy_context(
-            jobs, data_root, HeavyEvalConfig() if cfg is None else cfg, device
+            parsed, data_root, HeavyEvalConfig() if cfg is None else cfg, device
         )
-        return {str(job["key"]): _eval_one_heavy_job(job, ctx) for job in jobs}
+        return {job.key: _eval_one_heavy_job(job, ctx) for job in parsed}
 
 
 @dataclass(frozen=True, slots=True)
@@ -815,31 +726,6 @@ def _forward_stage3_chunk(
     )
 
 
-def _example_score_from_row(
-    gid: str, ex: RenderedExample, lps_row: Tensor, ep_row: Tensor | None
-) -> ExampleScore:
-    lp_ok = float(lps_row[ex.correct_token_id].item())
-    lp_bad = float(lps_row[ex.foil_token_id].item())
-    c_lps = [float(lps_row[cid].item()) for cid in ex.candidate_token_ids]
-    best_c = ex.candidate_token_ids[c_lps.index(max(c_lps))]
-    ep_ok: bool | None = None
-    ep_m: float | None = None
-    if ep_row is not None:
-        d_ok = float(ep_row[ex.correct_token_id].item())
-        d_bad = float(ep_row[ex.foil_token_id].item())
-        ep_ok, ep_m = d_ok < d_bad, d_bad - d_ok
-    return ExampleScore(
-        example_id=ex.example_id,
-        group_id=gid,
-        binary_correct=(lp_ok - lp_bad) > 0.0,
-        candidate_correct=best_c == ex.correct_token_id,
-        margin=lp_ok - lp_bad,
-        vocab_rank=int((lps_row > lp_ok).sum().item()) + 1,
-        endpoint_binary_correct=ep_ok,
-        endpoint_margin=ep_m,
-    )
-
-
 @torch.no_grad()
 def _score_stage3_condition(
     model: AROLanguageModel | StandardGPTBaseline,
@@ -865,7 +751,7 @@ def _score_stage3_condition(
         depths.extend(out.depths)
         for i, (gid, ex) in enumerate(chunk):
             ep_row = out.ep_d2[i] if out.ep_d2 is not None else None
-            scores.append(_example_score_from_row(gid, ex, out.lps[i], ep_row))
+            scores.append(score_rendered_example(ex, gid, out.lps[i], ep_row))
     m = aggregate_suite_metrics(tuple(scores), ())
     return (
         {
@@ -900,23 +786,44 @@ class Stage3EvalConfig:
     strict_official_babi: bool = False
 
     @staticmethod
-    def from_payload(raw: dict[str, object]) -> Stage3EvalConfig:
-        """Construct a typed `Stage3EvalConfig` from a JSON dictionary."""
-        ps_raw = str(raw.get("pool_split", "dev"))
-        ps: PoolSplit = "test" if ps_raw == "test" else "dev"
+    def from_payload(raw: Mapping[str, object]) -> Stage3EvalConfig:
+        """Construct a typed `Stage3EvalConfig` from a JSON dictionary, rejecting unknown keys."""
+        reject_unknown_keys("Stage3EvalConfig", raw, Stage3EvalConfig.__slots__)
+        d = Stage3EvalConfig()
         return Stage3EvalConfig(
-            corpus_subdir=str(raw.get("corpus_subdir", "scaling_v1/tinystories_200m")),
-            tokenizer_relpath=str(
-                raw.get("tokenizer_relpath", "scaling_v1/tokenizer_v2_lossless_4096.json")
+            corpus_subdir=str(raw.get("corpus_subdir", d.corpus_subdir)),
+            tokenizer_relpath=str(raw.get("tokenizer_relpath", d.tokenizer_relpath)),
+            pool_split=parse_choice("pool_split", raw.get("pool_split", d.pool_split), _POOL_SPLITS),
+            num_groups=int(str(raw.get("num_groups", d.num_groups))),
+            lm_windows=int(str(raw.get("lm_windows", d.lm_windows))),
+            lm_seq_len=int(str(raw.get("lm_seq_len", d.lm_seq_len))),
+            babi_max_examples=int(str(raw.get("babi_max_examples", d.babi_max_examples))),
+            swap_groups=int(str(raw.get("swap_groups", d.swap_groups))),
+            num_resamples=int(str(raw.get("num_resamples", d.num_resamples))),
+            strict_official_babi=parse_bool(
+                "strict_official_babi", raw.get("strict_official_babi", d.strict_official_babi)
             ),
-            pool_split=ps,
-            num_groups=int(str(raw.get("num_groups", 32))),
-            lm_windows=int(str(raw.get("lm_windows", 512))),
-            lm_seq_len=int(str(raw.get("lm_seq_len", 128))),
-            babi_max_examples=int(str(raw.get("babi_max_examples", 100))),
-            swap_groups=int(str(raw.get("swap_groups", 64))),
-            num_resamples=int(str(raw.get("num_resamples", 2000))),
-            strict_official_babi=bool(raw.get("strict_official_babi")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Stage3EvalJob:
+    """One checkpoint of an `evaluate_stage3_batch` request."""
+
+    key: str
+    ckpt_path: Path
+    run_swaps: bool = False
+    ablate_witness: bool = False
+
+    @staticmethod
+    def from_payload(raw: Mapping[str, object]) -> Stage3EvalJob:
+        """Parse one JSON job, rejecting unknown keys and non-boolean flags."""
+        reject_unknown_keys("Stage 3 eval job", raw, Stage3EvalJob.__slots__)
+        return Stage3EvalJob(
+            key=str(raw["key"]),
+            ckpt_path=Path(str(raw["ckpt_path"])),
+            run_swaps=parse_bool("run_swaps", raw.get("run_swaps", False)),
+            ablate_witness=parse_bool("ablate_witness", raw.get("ablate_witness", False)),
         )
 
 
@@ -983,36 +890,17 @@ def _eval_prose_lm_and_gates(
     lm_sum = 0.0
     p_gate_sum = 0.0
     p_gate_n = 0
-    has_rec = isinstance(model, AROLanguageModel) and model.recursive_branch is not None
+    rec_model = model if isinstance(model, AROLanguageModel) and model.recursive_branch is not None else None
     for w0 in range(0, n_w, 32):
-        w1 = min(n_w, w0 + 32)
-        xb = torch.stack(
-            [ctx.dev_data[i * seq_l : (i + 1) * seq_l] for i in range(w0, w1)], dim=0
-        ).to(dtype=torch.long, device=ctx.dev)
-        yb = torch.stack(
-            [ctx.dev_data[i * seq_l + 1 : (i + 1) * seq_l + 1] for i in range(w0, w1)], dim=0
-        ).to(dtype=torch.long, device=ctx.dev)
-        if isinstance(model, AROLanguageModel):
-            lm_sum += float(model.forward_loss(xb, yb).item()) * float(xb.shape[0])
-            if has_rec and w0 < 128:
-                p_gate_sum += float(model.trace_recursive_branch(xb)[3].mean().item())
-                p_gate_n += 1
-        else:
-            lg = model.forward(xb)
-            loss = torch.nn.functional.cross_entropy(lg.reshape(-1, lg.shape[-1]), yb.reshape(-1))
-            lm_sum += float(loss.item()) * float(xb.shape[0])
-
-    unans_gate = 0.0
-    if has_rec and isinstance(model, AROLanguageModel):
-        ug_vals = [
-            float(
-                model.trace_recursive_branch(
-                    torch.tensor([ctx.tok.encode(p).ids], dtype=torch.long, device=ctx.dev)
-                )[3][(0, -1)].item()
-            )
-            for p in _UNANSWERABLE_PROMPTS
-        ]
-        unans_gate = sum(ug_vals) / float(len(ug_vals))
+        xb, yb = dev_window_batch(ctx.dev_data, w0, min(n_w, w0 + 32), seq_l, ctx.dev)
+        nll = -lm_log_probs(model, xb).gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1)
+        lm_sum += float(nll.to(torch.float64).mean(dim=-1).sum().item())
+        if rec_model is not None and w0 < 128:
+            p_gate_sum += float(rec_model.trace_recursive_branch(xb)[3].mean().item())
+            p_gate_n += 1
+    unans_gate = (
+        0.0 if rec_model is None else mean_prompt_write_gate(rec_model, ctx.tok, UNANSWERABLE_PROMPTS)
+    )
     return lm_sum / float(n_w), p_gate_sum / float(max(1, p_gate_n)), unans_gate
 
 
@@ -1227,16 +1115,15 @@ def _eval_witness_off_d_suites(
 
 
 @torch.no_grad()
-def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dict[str, object]:
+def _eval_one_stage3_job(job: Stage3EvalJob, ctx: _Stage3EvalContext) -> dict[str, object]:
     t0 = time.perf_counter()
-    key = str(job["key"])
-    loaded = load_checkpoint(Path(str(job["ckpt_path"])), device=ctx.dev)
+    loaded = load_checkpoint(job.ckpt_path, device=ctx.dev)
     model, kind = loaded.model, loaded.kind
     lm_nll, prose_g, unans_g = _eval_prose_lm_and_gates(model, ctx)
     has_rec = isinstance(model, AROLanguageModel) and model.recursive_branch is not None
     swaps_out = (
         _eval_stage3_swaps(model, ctx)
-        if (bool(job.get("run_swaps")) and has_rec and isinstance(model, AROLanguageModel))
+        if (job.run_swaps and has_rec and isinstance(model, AROLanguageModel))
         else {}
     )
     babi_out = {
@@ -1249,12 +1136,12 @@ def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dic
             "per_ok": [int(x) for x in rep.per_example_correct],
         }
         for tname, exs in ctx.babi_tasks.items()
-        for rep in (evaluate_babi_examples(model, ctx.tok, exs, checkpoint_label=key),)
+        for rep in (evaluate_babi_examples(model, ctx.tok, exs, checkpoint_label=job.key),)
     }
     suites_out, depth_interactions = _eval_stage3_suites(model, ctx)
     w_off_d = (
         _eval_witness_off_d_suites(model, ctx)
-        if (bool(job.get("ablate_witness")) and isinstance(model, AROLanguageModel) and model.cfg.use_witness)
+        if (job.ablate_witness and isinstance(model, AROLanguageModel) and model.cfg.use_witness)
         else {}
     )
     halt_mode = (
@@ -1280,19 +1167,20 @@ def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dic
 
 @torch.no_grad()
 def evaluate_stage3_batch(
-    jobs: Sequence[dict[str, object]],
+    jobs: Sequence[Mapping[str, object]],
     *,
     data_root: Path,
     cfg: Stage3EvalConfig | None = None,
     device: str = "auto",
 ) -> dict[str, object]:
     """Evaluate Stage 3 checkpoints (oracle vs. autonomous depth, gates, swaps, bAbI)."""
+    parsed = [Stage3EvalJob.from_payload(job) for job in jobs]
     with highest_precision_scope():
-        return _evaluate_stage3_batch(jobs, data_root, Stage3EvalConfig() if cfg is None else cfg, device)
+        return _evaluate_stage3_batch(parsed, data_root, Stage3EvalConfig() if cfg is None else cfg, device)
 
 
 def _evaluate_stage3_batch(
-    jobs: Sequence[dict[str, object]],
+    jobs: Sequence[Stage3EvalJob],
     data_root: Path,
     eff_cfg: Stage3EvalConfig,
     device: str,
@@ -1301,7 +1189,7 @@ def _evaluate_stage3_batch(
     corpus_dir = data_root / eff_cfg.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir, verify_train=False)
     tok = Tokenizer.from_file(str(data_root / eff_cfg.tokenizer_relpath))
-    dev_data = load_token_tensor(corpus_dir / manifest.dev.filename)
+    dev_data = load_token_tensor(corpus_dir / select_eval_split(manifest, "dev").filename, token_dtype=manifest.token_dtype)
     ctx = _Stage3EvalContext(
         cfg=eff_cfg,
         dev=dev,
@@ -1315,7 +1203,7 @@ def _evaluate_stage3_batch(
             strict_official=eff_cfg.strict_official_babi,
         ),
     )
-    return {str(job["key"]): _eval_one_stage3_job(job, ctx) for job in jobs}
+    return {job.key: _eval_one_stage3_job(job, ctx) for job in jobs}
 
 
 @eval_app.function(

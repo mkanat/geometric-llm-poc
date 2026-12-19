@@ -146,8 +146,10 @@ def test_recursive_lm_ablation_and_partial_parent_swap() -> None:
         assert not torch.allclose(_probs_with_swap(states_b, 0, None), base)
 
     with pytest.raises(ValueError, match="divisible"):
-        _ = AROLanguageModel(
-            replace(cfg, recursive_channels=10, recursive_struct_heads=4)
+        _ = replace(cfg, recursive_channels=10, recursive_struct_heads=4)
+    with pytest.raises(ValueError, match="divisible"):
+        _ = RecursiveMediatorBranch(
+            cfg.num_channels, RecursiveMediatorConfig(num_channels=10, n_struct_heads=4)
         )
 
     # Exact tiny-scale homogeneity and explicit zero-scale degenerate handling in cloud_stats

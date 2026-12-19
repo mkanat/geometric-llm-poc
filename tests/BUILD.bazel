@@ -53,17 +53,6 @@ py_test(
 )
 
 py_test(
-    name = "test_benchmarks",
-    size = "small",
-    srcs = ["test_benchmarks.py"],
-    deps = [
-        "//src/aro/train:train_benchmarks",
-        "@pypi//pytest",
-        "@pypi//torch",
-    ],
-)
-
-py_test(
     name = "test_causality",
     size = "small",
     srcs = ["test_causality.py"],
@@ -230,8 +219,10 @@ py_test(
     srcs = ["test_eval_scaling.py"],
     data = ["//tests/testdata:tokenizer.json"],
     deps = [
+        ":tiny_corpus",
         "//src/aro:nn_utils",
         "//src/aro:recursive_mediator",
+        "//src/aro:spec_parsing",
         "//src/aro/data:deep_reasoning",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
@@ -295,7 +286,7 @@ py_test(
         "//src/aro:inference",
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
-        "//src/aro/train:modal_eval",
+        "//src/aro/train:eval_scaling",
         "@pypi//pytest",
         "@pypi//torch",
     ],
@@ -312,7 +303,7 @@ py_test(
         "//src/aro:qualify",
         "//src/aro/models:aro_lm",
         "//src/aro/models:checkpoint",
-        "//src/aro/train:modal_eval",
+        "//src/aro/train:eval_scaling",
         "@pypi//pytest",
         "@pypi//torch",
     ],
@@ -327,8 +318,6 @@ py_test(
         "//src/aro:layers",
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
-        "//src/aro/models:aro_relational",
-        "//src/aro/models:baselines",
         "@pypi//pytest",
         "@pypi//torch",
     ],
@@ -340,6 +329,7 @@ py_test(
     srcs = ["test_kernels.py"],
     deps = [
         ":invariant_checks",
+        "//src/aro:_triton_ops",
         "//src/aro:geometry",
         "//src/aro:inference",
         "//src/aro:kernels",
@@ -356,6 +346,7 @@ py_test(
     srcs = ["test_modal_eval.py"],
     data = ["//tests/testdata:tokenizer_v2_lossless_4096.json"],
     deps = [
+        ":tiny_corpus",
         "//src/aro:nn_utils",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
@@ -376,7 +367,6 @@ py_test(
         ":tiny_corpus",
         "//src/aro:geometry",
         "//src/aro:nn_utils",
-        "//src/aro:witness",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
         "//src/aro/models:checkpoint",
@@ -394,7 +384,6 @@ py_test(
     srcs = ["test_observer.py"],
     deps = [
         "//src/aro:geometry",
-        "//src/aro:nn_utils",
         "//src/aro:observer",
         "@pypi//pytest",
         "@pypi//torch",
@@ -454,11 +443,11 @@ py_test(
         "//src/aro:layers",
         "//src/aro:nn_utils",
         "//src/aro:qualify",
-        "//src/aro:witness",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
         "//src/aro/models:checkpoint",
-        "//src/aro/train:modal_eval",
+        "//src/aro/train:eval_scaling",
         "//src/aro/train:recursive_adapt",
         "//src/aro/train:scaling_runner",
         "@pypi//pytest",
@@ -548,6 +537,7 @@ py_test(
     size = "small",
     srcs = ["test_recursive_adapt.py"],
     deps = [
+        ":tiny_corpus",
         "//src/aro:nn_utils",
         "//src/aro:recursive_mediator",
         "//src/aro/data:deep_reasoning_templates",
@@ -584,6 +574,7 @@ py_test(
     size = "small",
     srcs = ["test_scaling_corpus.py"],
     deps = [
+        ":tiny_corpus",
         "//src/aro/data:scaling_corpus",
         "@pypi//pytest",
         "@pypi//tokenizers",
@@ -595,6 +586,7 @@ py_test(
     size = "small",
     srcs = ["test_scaling_runner.py"],
     deps = [
+        ":tiny_corpus",
         "//src/aro:nn_utils",
         "//src/aro:qualify",
         "//src/aro/data:scaling_corpus",
@@ -619,6 +611,16 @@ py_test(
         "@pypi//numpy",
         "@pypi//pytest",
         "@pypi//tokenizers",
+    ],
+)
+
+py_test(
+    name = "test_spec_parsing",
+    size = "small",
+    srcs = ["test_spec_parsing.py"],
+    deps = [
+        "//src/aro:spec_parsing",
+        "@pypi//pytest",
     ],
 )
 
@@ -676,7 +678,6 @@ py_test(
         "//src/aro:geometry",
         "//src/aro:nn_utils",
         "//src/aro:telemetry",
-        "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
         "//src/aro/train:eval_scaling",
@@ -708,6 +709,7 @@ py_library(
     name = "tiny_corpus",
     srcs = ["tiny_corpus.py"],
     deps = [
+        "//src/aro/data:sota_corpus",
         "@pypi//numpy",
         "@pypi//tokenizers",
     ],
@@ -722,7 +724,6 @@ pyright_test(
         ":invariant_checks",
         ":test_aro_pure",
         ":test_babi_eval",
-        ":test_benchmarks",
         ":test_causality",
         ":test_checkpoint",
         ":test_cli",
@@ -759,6 +760,7 @@ pyright_test(
         ":test_scaling_corpus",
         ":test_scaling_runner",
         ":test_sota_corpus",
+        ":test_spec_parsing",
         ":test_stage6_wave2_wave3",
         ":test_static_parity",
         ":test_subquad_ruler",

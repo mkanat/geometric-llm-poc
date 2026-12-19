@@ -9,12 +9,13 @@ Every checkpoint written by the training, scaling and adaptation runners is a pl
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, BinaryIO, Literal, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
 import torch
 
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.spec_parsing import MODEL_KINDS, parse_choice
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -22,17 +23,16 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-type ModelKind = Literal["aro", "gpt"]
+    from aro.spec_parsing import ModelKind
+
 type LanguageModel = AROLanguageModel | StandardGPTBaseline
 
 
 def build_model(kind: str, cfg: Mapping[str, object]) -> LanguageModel:
     """Instantiate an untrained model of `kind` from a serialized config, validated strictly."""
-    if kind == "aro":
+    if parse_choice("model_kind", kind, MODEL_KINDS) == "aro":
         return AROLanguageModel(AROLMConfig.from_dict(cfg))
-    if kind == "gpt":
-        return StandardGPTBaseline(GPTConfig.from_dict(cfg))
-    raise ValueError(f"Unsupported model_kind {kind!r}; expected 'aro' or 'gpt'")
+    return StandardGPTBaseline(GPTConfig.from_dict(cfg))
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,19 +69,16 @@ def load_checkpoint(
     payload = cast(
         "dict[str, object]", torch.load(source, map_location="cpu", weights_only=True)
     )
-    stored_kind = payload.get("model_kind", kind)
-    if stored_kind is None:
+    raw_kind = payload.get("model_kind", kind)
+    if raw_kind is None:
         raise ValueError("Checkpoint has no model_kind; pass kind explicitly")
+    stored_kind: ModelKind = parse_choice("model_kind", raw_kind, MODEL_KINDS)
     if kind is not None and stored_kind != kind:
         raise ValueError(f"Expected a {kind!r} checkpoint, got {stored_kind!r}")
     state = cast("dict[str, Tensor]", payload["state_dict"])
-    model = build_model(
-        str(stored_kind), cast("dict[str, object]", payload["model_cfg"])
-    )
+    model = build_model(stored_kind, cast("dict[str, object]", payload["model_cfg"]))
     target_dtype = _stored_float_dtype(state) if dtype is None else dtype
     model = model.to(device=torch.device(device), dtype=target_dtype)
     _ = model.load_state_dict(state, strict=True)
     _ = model.eval()
-    return LoadedCheckpoint(
-        model=model, kind="aro" if stored_kind == "aro" else "gpt", payload=payload
-    )
+    return LoadedCheckpoint(model=model, kind=stored_kind, payload=payload)

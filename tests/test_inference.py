@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Literal
 
 import pytest
 import torch
@@ -11,7 +12,7 @@ from aro.geometry import random_orthogonal
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.nn_utils import sample_from_probs, seed_all
-from aro.train.modal_eval import build_eval_session
+from aro.train.eval_scaling import build_eval_session
 from tests.invariant_checks import audit_pure_forward_ops
 
 
@@ -327,7 +328,6 @@ def test_compiled_backbone_and_compiled_decode_parity() -> None:
         <= 1e-5
     )
 
-    session.compile_decode_step()
     probs, state = session.prefill(ids[:, :4], max_capacity=8)
     assert float((probs - ref_probs[:, 3]).abs().max().item()) <= 1e-6
     for t in range(4, 8):
@@ -423,26 +423,6 @@ def test_static_session_validation_errors() -> None:
     )
     with pytest.raises(ValueError, match="flat AROLanguageModel"):
         _ = StaticInferenceSession(AROLanguageModel(rec_cfg).eval())
-
-
-def test_prefill_points_into_validation_errors() -> None:
-    seed_all(706)
-    cfg = _make_variant_configs()["wf"]
-    session = StaticInferenceSession(AROLanguageModel(cfg).eval())
-
-    st_manual = session.allocate_decode_state(1, 6)
-    with pytest.raises(ValueError, match="non-zero sequence length"):
-        _ = session.prefill_points_into(
-            torch.empty((1, 0), dtype=torch.long), st_manual
-        )
-    with pytest.raises(ValueError, match="exceeds state"):
-        _ = session.prefill_points_into(torch.ones((1, 7), dtype=torch.long), st_manual)
-    with pytest.raises(ValueError, match="exceeds state"):
-        _ = session.prefill_points_into(torch.ones((2, 3), dtype=torch.long), st_manual)
-    full_pts = session.prefill_points_into(
-        torch.tensor([[1, 2, 3, 4, 5, 6]]), st_manual
-    )
-    assert session.probs_from_points(full_pts).shape == (1, 1, cfg.vocab_size)
 
 
 _EOD = 31
@@ -607,6 +587,29 @@ def test_temperature_one_is_the_trained_distribution() -> None:
         generator=torch.Generator().manual_seed(31),
     )
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("readout_mode", ["alg_gap", "softmax"])
+@pytest.mark.parametrize("temperature", [0.0, -1.0, float("nan")])
+def test_non_positive_temperature_is_rejected_outside_generate(
+    readout_mode: Literal["alg_gap", "softmax"], temperature: float
+) -> None:
+    seed_all(911)
+    cfg = replace(_make_variant_configs()["wf"], readout_mode=readout_mode)
+    model = AROLanguageModel(cfg).eval()
+    ids = torch.tensor([[1, 5, 2, 8]])
+    session = StaticInferenceSession(model)
+    pts = session.forward_tail_points(ids, n_tail=1)
+    with pytest.raises(ValueError, match="temperature must be > 0"):
+        _ = session.probs_from_points(pts, temperature=temperature)
+    with torch.no_grad(), pytest.raises(ValueError, match="temperature must be > 0"):
+        _ = model.forward_pure_probs(ids, temperature=temperature)
+    # generate() keeps treating temperature <= 0 as greedy decoding.
+    if temperature <= 0.0:
+        greedy = model.generate(ids, max_new_tokens=2, temperature=temperature)
+        with torch.no_grad():
+            first = model.forward_pure_probs(ids)[:, -1].argmax(dim=-1)
+        assert torch.equal(greedy[:, 4], first)
 
 
 def test_temperature_sharpens_and_flattens_alg_gap_probs() -> None:

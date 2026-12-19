@@ -41,6 +41,7 @@ from aro.train.recursive_adapt import (
     sample_synth_batch,
     select_frozen_gen,
 )
+from tests.tiny_corpus import write_tiny_sota_v4_corpus
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -280,6 +281,25 @@ def test_adapt_spec_rejects_invalid_payloads(
         _ = RecursiveAdaptSpec.from_payload(
             {"run_name": "x", "parent_checkpoint": "p", "corpus_subdir": "c", **extra}
         )
+
+
+def test_adapt_spec_parses_booleans_strictly() -> None:
+    base: dict[str, object] = {
+        "run_name": "x",
+        "parent_checkpoint": "p",
+        "corpus_subdir": "c",
+    }
+    spec = RecursiveAdaptSpec.from_payload({**base, "use_relation_match": "false"})
+    assert spec.use_relation_match is False
+    with pytest.raises(TypeError, match="staged_curriculum must be a boolean"):
+        _ = RecursiveAdaptSpec.from_payload({**base, "staged_curriculum": "no"})
+
+
+def test_adaptation_rejects_sharded_corpora(tmp_path: Path) -> None:
+    _ = write_tiny_sota_v4_corpus(tmp_path / "data" / "v4")
+    spec = RecursiveAdaptSpec("r", "parent.pt", "v4")
+    with pytest.raises(ValueError, match="needs a monolithic corpus"):
+        _ = prepare_adapt_runtime(spec, tmp_path / "data", tmp_path / "runs", "cpu")
 
 
 def test_frozen_schedule_runs_staged_curriculum_phases() -> None:

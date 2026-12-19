@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,7 +12,6 @@ from tokenizers import Tokenizer
 from aro.data.babi_eval import (
     evaluate_babi_examples,
     load_babi_file,
-    load_babi_jsonl,
     parse_babi_text,
     sample_stratified_babi,
 )
@@ -73,7 +71,7 @@ def _tiny_models(vocab_size: int) -> tuple[AROLanguageModel, StandardGPTBaseline
     return aro, gpt
 
 
-def test_parse_and_load_babi_text_and_jsonl(tmp_path: Path) -> None:
+def test_parse_and_load_babi_text(tmp_path: Path) -> None:
     tok = Tokenizer.from_file(_TOKENIZER_PATH)
     exs = parse_babi_text(_SAMPLE_BABI, "qa1", tok)
     assert len(exs) == 4
@@ -109,51 +107,6 @@ def test_parse_and_load_babi_text_and_jsonl(tmp_path: Path) -> None:
     _ = txt_file.write_text(_SAMPLE_BABI, encoding="utf-8")
     loaded = load_babi_file(txt_file, "qa1", tok)
     assert loaded == exs
-
-    # JSONL loader (covers blank lines, other tasks skipped, max_examples break, and no-break)
-    jsonl_file = tmp_path / "babi_test.jsonl"
-    rows = [
-        json.dumps(
-            {
-                "task": 2,
-                "passage": "Ignore me.",
-                "question": "Where?",
-                "answer": "kitchen",
-            }
-        ),
-        "",
-        json.dumps(
-            {
-                "task": 1,
-                "passage": "Mary went to the kitchen.",
-                "question": "Where is Mary?",
-                "answer": "kitchen",
-            }
-        ),
-        json.dumps(
-            {
-                "task": 1,
-                "passage": "",
-                "question": "Where is John?",
-                "answer": "supercalifragilistic",
-            }
-        ),
-        json.dumps(
-            {
-                "task": 1,
-                "passage": "John went to the garden.",
-                "question": "Where is John?",
-                "answer": "garden",
-            }
-        ),
-    ]
-    _ = jsonl_file.write_text("\n".join(rows), encoding="utf-8")
-    j_all = load_babi_jsonl(jsonl_file, 1, tok)
-    assert len(j_all) == 3
-    assert j_all[1].prompt == "Where is John?"
-    j_cut = load_babi_jsonl(jsonl_file, 1, tok, max_examples=2)
-    assert len(j_cut) == 2
-    assert j_cut[0].answer_vocab == j_all[0].answer_vocab
 
 
 def _direct_predictions(
@@ -228,6 +181,9 @@ def test_evaluate_babi_examples_splits_large_batches_consistently() -> None:
         for i in range(35)
     )
     exs = parse_babi_text(many, "qa1", tok)
+    _ = gpt.train()
     rep = evaluate_babi_examples(gpt, tok, exs, checkpoint_label="many")
+    assert gpt.training  # scored in eval mode, then restored
+    _ = gpt.eval()
     assert rep.num_examples == 35
     assert rep.per_example_correct == _direct_predictions(gpt, tok, exs)

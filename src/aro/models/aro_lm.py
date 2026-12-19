@@ -42,12 +42,14 @@ from aro.geometry import (
 )
 from aro.inference import StaticInferenceSession
 from aro.kernels import (
+    fast_hopper_enabled,
     fused_vocab_alg_gap_nll,
     get_aro_runtime_mode,
     is_non_compiler_dispatch_active,
     packed_projection,
+    scalar_projection,
 )
-from aro.layers import AROLayer, AROLayerConfig
+from aro.layers import AROLayer, AROLayerConfig, apply_channel_matrix
 from aro.models.aro_relational import geometric_scalar_features
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
 from aro.observer import non_coincidence_energy
@@ -400,13 +402,13 @@ class _ScalarFrameReadoutBranch(nn.Module):
     ) -> tuple[Tensor, Tensor | None]:
         """Return `(channel_gate, optional_frame_displacement)` in `target_dtype`."""
         s_n = self.s_norm.forward(s)
-        raw_g = self.s_gate.forward(s_n)
+        raw_g = scalar_projection(s_n, self.s_gate.weight, bf16=False)
         act_g = alg_tanh(raw_g) if self.use_algebraic else torch.tanh(raw_g)
         gate = (1.0 + act_g).to(target_dtype).unsqueeze(-1)
         if self.s_to_coords is None:
             return gate, None
         batch, seq_len, _ = s.shape
-        coords = self.s_to_coords.forward(s_n).to(target_dtype).view(
+        coords = scalar_projection(s_n, self.s_to_coords.weight, bf16=False).to(target_dtype).view(
             batch, seq_len, self.num_ch, self.spatial_dim
         )
         f_mat = (frame.q_axes * frame.coord_scale.to(frame.q_axes.dtype)).to(target_dtype)
@@ -449,7 +451,6 @@ class _SpatialFrameReadout(nn.Module):
     @override
     def forward(self, x: Tensor, s: Tensor | None, frame: EmergentSpatialFrame) -> Tensor:
         """Project `(x, s, frame)` to predicted next-token points `(B, L, C, N)` equivariantly."""
-        batch, seq_len, num_ch, dim = x.shape
         mu_causal = causal_or_global_centroid(x, causal=True)
         rel = x - mu_causal
         frame_disp: Tensor | None = None
@@ -459,9 +460,7 @@ class _SpatialFrameReadout(nn.Module):
         # Design choice (Euclidean-respecting, not uniquely forced by secs. 1-24):
         # `w_loc` mixes centered constellation channels linearly across C (preserving O(N)
         # Roundness), without restricting predictions to the convex hull of vocabulary points.
-        loc = torch.matmul(
-            self.w_loc.to(x.dtype), rel.reshape(batch * seq_len, num_ch, dim)
-        ).reshape(batch, seq_len, num_ch, dim)
+        loc = apply_channel_matrix(self.w_loc, rel)
         if frame_disp is not None:
             return frame.vocab_centroid.to(x.dtype) + loc + frame_disp
         return mu_causal + loc
@@ -674,7 +673,7 @@ class AROLanguageModel(nn.Module):
                 torch.matmul(rel_e, frame.q_axes.to(x.dtype).T),
                 frame.coord_scale.to(x.dtype),
             )
-            return self.init_s.forward(inv_coords.flatten(-2))
+            return scalar_projection(inv_coords.flatten(-2), self.init_s.weight, bf16=False)
         return self.init_s.forward(geometric_scalar_features(x))
 
     @staticmethod
@@ -712,7 +711,11 @@ class AROLanguageModel(nn.Module):
             e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
             denom = (v_scale * v_scale).to(work_dtype)
         p_w = (pred_pts.to(work_dtype) - origin).flatten(-2)
-        dot = torch.matmul(p_w, e_w.transpose(0, 1))
+        dot = (
+            scalar_projection(p_w, e_w, bf16=True)
+            if fast_hopper_enabled() and work_dtype == torch.float32
+            else torch.matmul(p_w, e_w.transpose(0, 1))
+        )
         p_sq = (p_w * p_w).sum(dim=-1, keepdim=True)
         dist_sq = (p_sq + e_sq - 2.0 * dot).clamp_min(0.0)
         d2_hat = safe_div(dist_sq, denom)
@@ -940,7 +943,7 @@ class AROLanguageModel(nn.Module):
         vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq = vocab_stats
         work_dtype = work_float_dtype(pred_pts.dtype)
         p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
-        dot = torch.matmul(p_w, vocab_centered_flat.transpose(0, 1))
+        dot = scalar_projection(p_w, vocab_centered_flat, bf16=False)
         p_sq = (p_w * p_w).sum(dim=-1)
         if self.cfg.readout_mode == "alg_gap":
             gamma = alg_positive(self.log_gamma.to(work_dtype))

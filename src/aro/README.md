@@ -106,6 +106,34 @@ Concept Triangles in R^8 x 24ch (normalized by vocab RMS scale):
 
 ## Quick Usage
 
+### Mixed-precision training on H100 and H200
+
+Keep the model in FP32 with `projection_precision="fp32"`. For the pure
+algebraic stack, select algebraic attention and gates, separate scalar Q/K,
+the rational subquadratic time ruler, rational SiLU and algebraic gap readout.
+Use the training context around optimizer construction, compilation, capture
+and updates. The example assumes an initialized CUDA model and CUDA batches.
+
+```python
+from aro.kernels import fast_hopper_mode
+from aro.nn_utils import ModelOptimizerConfig, build_model_optimizer, clip_and_step_optimizer
+
+params = list(model.parameters())
+with fast_hopper_mode():
+    opt = build_model_optimizer(model, ModelOptimizerConfig(optimizer_mode="muon_adamw"))
+    model.compile_backbone_layers()
+    for tokens, targets in batches:
+        opt.zero_grad(set_to_none=True)
+        model.forward_loss(tokens, targets).backward()
+        clip_and_step_optimizer(opt, params, 1.0)
+```
+
+Use `optimizer_mode="adamw"` for native fused CUDA AdamW. The context changes
+process-wide TF32 and compiler settings, then restores them on exit. Run strict
+Sim(N) checks outside this context with highest precision enabled and the
+model in evaluation mode. BF16 coordinate rounding can change log probabilities
+under rotation. Rebuild captured graphs when switching precision.
+
 ### 1. Interactive CLI & Workspace Inspector
 
 ```bash

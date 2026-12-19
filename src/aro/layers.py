@@ -29,6 +29,7 @@ from aro.geometry import (
     bipolar_pair_dist_sq,
     bounded_norm_ratio,
     cached_causal_mask,
+    cached_eye_bool,
     cached_shifted_index,
     centered_from_causal_or_global,
     channel_pairwise_dist_sq,
@@ -48,11 +49,13 @@ from aro.kernels import (
     can_use_flash_alg_attn,
     can_use_geom_block_fusion,
     exact_pairwise_dist_sq,
+    fast_hopper_enabled,
     fused_alg_gap_weights_and_stats,
     fused_causal_prefix_rms_scale,
     get_aro_runtime_mode,
     get_bf16_attn_sv,
     get_prefix_scan,
+    mixed_attention_product,
     rational_swiglu_packed,
     scalar_projection,
     stage2b_pairwise_dist_sq,
@@ -71,6 +74,20 @@ type LocalCtxCompatMode = Literal["none", "multiplicative", "additive"]
 type ScalarMetricMode = Literal["dist_sq", "neg_two_dot"]
 type ScalarFFNActivation = Literal["auto", "algebraic", "rational_silu", "silu"]
 type ProjectionPrecision = Literal["fp32", "bf16_a", "bf16_b"]
+
+
+def _mixed_metric(q: Tensor, k: Tensor | None = None) -> Tensor:
+    """Dense fallback for masked attention, using the same origin as Flash."""
+    origin = q[..., :1, :, :].detach()
+    left = (q - origin).flatten(-2).bfloat16()
+    right = left if k is None else (k - origin).flatten(-2).bfloat16()
+    q2 = left.float().square().sum(-1)
+    k2 = q2 if k is None else right.float().square().sum(-1)
+    dot = mixed_attention_product(left, right.transpose(-1, -2))
+    dist = (q2.unsqueeze(-1) + k2.unsqueeze(-2) - 2.0 * dot).clamp_min(0.0)
+    if k is None:
+        return dist.masked_fill(cached_eye_bool(q2.shape[-1], q.device), 0.0)
+    return dist
 
 
 def _rms_norm_last(x: Tensor, eps: float = 1e-6) -> Tensor:
@@ -299,6 +316,9 @@ def apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
     # Because `weight` has unconstrained real entries (not restricted to convex midpoints),
     # outputs can step outside the convex hull of existing points.
     batch, seq_len, c_in, dim = x.shape
+    if fast_hopper_enabled() and x.dtype == torch.float32:
+        # Collapse all tokens and spatial axes into one GEMM.
+        return scalar_projection(x.transpose(-1, -2), weight, bf16=True).transpose(-1, -2)
     out = torch.matmul(weight.to(x.dtype), x.reshape(batch * seq_len, c_in, dim))
     return out.reshape(batch, seq_len, weight.shape[0], dim)
 
@@ -410,11 +430,14 @@ class _ScalarAttentionBranch(nn.Module):
             if self.metric_mode == "neg_two_dot":
                 m_w = q_t.squeeze(-2).to(work_float_dtype(q_t.dtype))
                 return -2.0 * torch.matmul(m_w, m_w.transpose(-1, -2))
-            return channel_pairwise_dist_sq(q_t)
+            mixed = fast_hopper_enabled() and q_t.dtype == torch.float32
+            return _mixed_metric(q_t) if mixed else channel_pairwise_dist_sq(q_t)
         k_t = _rms_norm_last(k_in, eps=1e-6) if self.qk_rmsnorm else k_in
         if self.metric_mode == "neg_two_dot":
             wd = work_float_dtype(q_t.dtype)
             return -2.0 * torch.matmul(q_t.squeeze(-2).to(wd), k_t.squeeze(-2).to(wd).transpose(-1, -2))
+        if fast_hopper_enabled() and q_t.dtype == torch.float32:
+            return _mixed_metric(q_t, k_t)
         if causal:
             return exact_pairwise_dist_sq(q_t, k_t, causal=True)
         return stage2b_pairwise_dist_sq(q_t, k_t)
@@ -544,7 +567,7 @@ class _ScalarAttentionBranch(nn.Module):
         s_cat = torch.cat([s_agg, mean_d, mean_d2], dim=-1)
         out = (
             scalar_projection(s_cat, self.w_s_out.weight, bf16=True)
-            if self.bf16
+            if self.bf16 or (fast_hopper_enabled() and s.dtype == torch.float32)
             else self.w_s_out.forward(s_cat)
         )
         return s + self.res_alpha_s.to(s.dtype) * out
@@ -557,6 +580,8 @@ class _ScalarAttentionBranch(nn.Module):
         stats: tuple[Tensor, Tensor],
     ) -> Tensor:
         """Aggregate pre-projected scalar values and precomputed `(mean_d, mean_d2)` gap stats."""
+        if fast_hopper_enabled() and sv.dtype == torch.float32:
+            return self.update_from_precomputed(s, mixed_attention_product(alpha, sv), stats)
         return self.update_from_precomputed(s, torch.matmul(alpha.to(sv.dtype), sv), stats)
 
     def update(
@@ -848,7 +873,10 @@ class MetricGapAttention(nn.Module):
         """Compute `(d2_sem, d2_hat, d_scale, u, r_pos, v_raw)` with one packed `w_proj`/`w_v` GEMM."""
         work_dtype = work_float_dtype(x_rel.dtype)
         u, v_raw = self._project_uv(x_rel)
-        d2_unshifted = channel_pairwise_dist_sq(u)
+        d2_unshifted = (
+            _mixed_metric(u) if fast_hopper_enabled() and u.dtype == torch.float32
+            else channel_pairwise_dist_sq(u)
+        )
         head_ref = self._head_reference_scale(ref_scale, work_dtype)
         d_scale_m = (
             fused_causal_prefix_rms_scale(
@@ -988,7 +1016,10 @@ class MetricGapAttention(nn.Module):
         """Aggregate displacement vectors `sum_j alpha_ij (V_j - V_i)` equivariantly."""
         batch, seq_len, _, dim = x.shape
         v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
-        agg_flat = torch.matmul(alpha.to(v_flat.dtype), v_flat) - v_flat
+        if fast_hopper_enabled() and v_flat.dtype == torch.float32:
+            agg_flat = mixed_attention_product(alpha, v_flat) - v_flat
+        else:
+            agg_flat = torch.matmul(alpha.to(v_flat.dtype), v_flat) - v_flat
         agg = (
             agg_flat.view(batch, self.n_heads, seq_len, self.head_ch, dim)
             .permute(0, 2, 1, 3, 4)
@@ -1327,7 +1358,7 @@ class _ScalarFFNBranch(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Compute `(s_normed, dg1, dg2)` scalar gate modulations."""
         s_normed = self.s_norm.forward(s)
-        dg1, dg2 = self.s_to_gates.forward(s_normed).to(work_dtype).chunk(2, dim=-1)
+        dg1, dg2 = scalar_projection(s_normed, self.s_to_gates.weight, bf16=False).to(work_dtype).chunk(2, dim=-1)
         return s_normed, dg1.unsqueeze(-1), dg2.unsqueeze(-1)
 
     @staticmethod
@@ -1353,8 +1384,8 @@ class _ScalarFFNBranch(nn.Module):
             else torch.log(safe_div(nu, mean_nu).clamp_min(1e-6))
         )
         geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
-        s_in = s_normed + self.inv_proj.forward(geom_inv)
-        if self.bf16:
+        s_in = s_normed + scalar_projection(geom_inv, self.inv_proj.weight, bf16=False)
+        if self.bf16 or (fast_hopper_enabled() and s.dtype == torch.float32):
             s_ff = (
                 try_bf16_rational_ffn(s_in, self.s_w12.weight, self.s_w3.weight)
                 if self.ffn_activation == "rational_silu" else None

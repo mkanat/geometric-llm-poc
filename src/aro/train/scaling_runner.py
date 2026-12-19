@@ -31,6 +31,7 @@ from aro.geometry import (
     qr_orthonormal_rows,
     work_float_dtype,
 )
+from aro.kernels import fast_hopper_enabled
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
@@ -768,7 +769,8 @@ def _prepare_segment_runtime(
     data_root: Path,
     device: str,
 ) -> _SegmentRuntime:
-    configure_highest_precision()
+    if not fast_hopper_enabled():
+        configure_highest_precision()
     dev = resolve_device(device)
     configure_cpu_threads(dev, 16)
     gpu_actual = "cpu"

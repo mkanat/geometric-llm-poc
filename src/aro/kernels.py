@@ -24,6 +24,7 @@ import contextvars
 import importlib
 import itertools
 import math
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final, override
@@ -32,6 +33,7 @@ import torch
 
 from aro._triton_ops import (
     ADAMW_BLOCK_SIZE,
+    FAST_HOPPER,
     LOSS_ONLY_TRITON_KERNEL_NAMES,
     PURE_FORWARD_TRITON_KERNEL_NAMES,
     audit_triton_kernel_sources,
@@ -60,6 +62,7 @@ from aro.geometry import (
     alg_gap_nll,
     alg_gap_weights_and_min,
     alg_sigmoid,
+    cached_arange_1,
     cached_causal_mask,
     cached_pos0_mask,
     cached_valid_past_mask,
@@ -74,6 +77,7 @@ from aro.geometry import (
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable, Generator, Iterable, Sequence
+    from contextlib import AbstractContextManager
 
     from torch import Tensor
 
@@ -243,6 +247,54 @@ def aro_runtime_mode(mode: ARORuntimeMode) -> Generator[None]:
         yield
     finally:
         _RUNTIME_MODE.reset(token)
+
+
+def fast_hopper_enabled() -> bool:
+    """Return whether the training-only mixed path is active."""
+    return FAST_HOPPER.get() and get_aro_runtime_mode() == "stage2b"
+
+
+@contextmanager
+def fast_hopper_mode() -> Generator[None]:
+    """Scope mixed training to model compilation, optimizer construction and updates.
+
+    Backend flags are process-wide. Use a dedicated training process and leave
+    this scope before strict evaluation. Model and optimizer storage stays FP32.
+    """
+    precision = torch.get_float32_matmul_precision()
+    matmul = torch.backends.cuda.matmul
+    reduced = matmul.allow_bf16_reduced_precision_reduction
+    tf32 = torch.backends.cudnn.allow_tf32
+    env = {"TRITON_DEFAULT_FP_FUSION": "1", "TORCHINDUCTOR_NUMERICS": "default"}
+    saved = {key: os.environ.get(key) for key in env}
+    config = importlib.import_module("torch._inductor.config")
+    patch = cast("Callable[[dict[str, object]], AbstractContextManager[object]]", config.patch)
+    token = FAST_HOPPER.set(True)
+    try:
+        os.environ.update(env)
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.allow_tf32 = True
+        matmul.allow_bf16_reduced_precision_reduction = False
+        with (
+            patch({"numerics": "default", "triton.enable_fp_fusion": True}),
+            aro_runtime_mode("stage2b"),
+            fast_dist_bwd_mode(),
+            flash_alg_attn_mode(),
+            bf16_attn_sv_mode(),
+            prefix_scan_mode(),
+            geom_block_fusion_mode(enabled=False),
+        ):
+            yield
+    finally:
+        FAST_HOPPER.reset(token)
+        torch.set_float32_matmul_precision(precision)
+        matmul.allow_bf16_reduced_precision_reduction = reduced
+        torch.backends.cudnn.allow_tf32 = tf32
+        for key, value in saved.items():
+            if value is None:
+                _ = os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def get_fast_dist_bwd() -> bool:
@@ -818,13 +870,14 @@ def exact_pairwise_dist_sq_bwd_direct_ref(
 
 
 def _impl_exact_pairwise_dist_sq_fwd(
-    q_3d: torch.Tensor, k_3d: torch.Tensor, causal: bool
+    q_3d: torch.Tensor, k_3d: torch.Tensor, causal: bool  # noqa: FBT001
 ) -> torch.Tensor:  # pragma: no cover
     _record_triton_launch("exact_dist_fwd")
     return launch_exact_pairwise_dist_sq_fwd(q_3d.contiguous(), k_3d.contiguous(), causal=causal)
 
 
-def _fake_exact_pairwise_dist_sq_fwd(q_3d: Tensor, k_3d: Tensor, causal: bool) -> Tensor:  # pragma: no cover
+def _fake_exact_pairwise_dist_sq_fwd(q_3d: Tensor, k_3d: Tensor, causal: bool) -> Tensor:  # pragma: no cover  # noqa: FBT001
+    _ = causal
     return q_3d.new_empty((q_3d.shape[0], q_3d.shape[1], k_3d.shape[1]))
 
 
@@ -863,6 +916,7 @@ def _setup_causal_prefix_mean_d2(  # pragma: no cover
     ctx: object, inputs: tuple[Tensor], output: Tensor
 ) -> None:
     _ = output
+    _ = output
     cast("_AutogradCtx", ctx).save_for_backward(inputs[0])
 
 
@@ -894,6 +948,17 @@ def fused_causal_prefix_rms_scale(
     if causal and u.numel() > 0:
         work_dtype = work_float_dtype(u.dtype)
         u_flat = u.flatten(-2).to(work_dtype)
+        if fast_hopper_enabled() and work_dtype == torch.float32:
+            # Parallel scans over contiguous time rows, one per coordinate.
+            # Anchor before summing so offsets and all-identical prefixes cancel.
+            y = (u_flat - u_flat[..., :1, :]).transpose(-1, -2).contiguous()
+            count = cached_arange_1(y.shape[-1], y.device, work_dtype)
+            mean = y.cumsum(-1) / count
+            second = y.square().sum(-2).cumsum(-1) / count
+            mean_d2 = 2.0 * (second - mean.square().sum(-2)).clamp_min(0.0)
+            return causal_prefix_rms_scale(
+                u, causal=True, ref_scale=ref_scale, ref_weight=ref_weight, mean_d2_override=mean_d2
+            )
         if _can_use_triton_fp32_cuda(u_flat):  # pragma: no cover
             lead = u_flat.shape[:-2]
             seq_len, d_dim = int(u_flat.shape[-2]), int(u_flat.shape[-1])
@@ -914,7 +979,7 @@ def _impl_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     q_3d: torch.Tensor,
     k_3d: torch.Tensor,
     grad_out: torch.Tensor,
-    causal: bool,
+    causal: bool,  # noqa: FBT001
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if get_fast_dist_bwd():
         _record_triton_launch("exact_dist_bwd_fast")
@@ -930,9 +995,9 @@ def _fake_exact_pairwise_dist_sq_bwd(  # pragma: no cover
     q_3d: Tensor,
     k_3d: Tensor,
     grad_out: Tensor,
-    causal: bool,
+    causal: bool,  # noqa: FBT001
 ) -> tuple[Tensor, Tensor]:
-    _ = grad_out
+    _ = grad_out, causal
     return q_3d.new_empty(q_3d.shape), k_3d.new_empty(k_3d.shape)
 
 
@@ -1504,13 +1569,13 @@ def _fake_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     bsz, n_heads, seq_len, _ = sv.shape
     stat_shape = (bsz, n_heads, seq_len)
     return (
-        sv.new_empty(sv.shape),
-        v_vec.new_empty(v_vec.shape),
-        sv.new_empty(stat_shape),
-        sv.new_empty(stat_shape),
-        sv.new_empty(stat_shape),
-        sv.new_empty(stat_shape),
-        sv.new_empty(stat_shape),
+        beta.new_empty(sv.shape),
+        beta.new_empty(v_vec.shape),
+        beta.new_empty(stat_shape),
+        beta.new_empty(stat_shape),
+        beta.new_empty(stat_shape),
+        beta.new_empty(stat_shape),
+        beta.new_empty(stat_shape),
     )
 
 
@@ -1889,10 +1954,20 @@ def try_fused_flash_alg_attention(  # noqa: PLR0914
     r_eff = r_pos if r_pos is not None else u_c.new_empty((0, d_u))
     tau_eff = tau if tau is not None else beta.new_zeros(beta.shape)
     if not all(
-        t.is_cuda and t.device == u_c.device and t.dtype == torch.float32
+        t.device == u_c.device and t.dtype == torch.float32
         for t in (r_eff, d_scale_m, sq, sk, sv, v_vec, beta, gamma_t, tau_eff, lam_s_scaled)
     ):
         return None
+    if fast_hopper_enabled():
+        # A shared origin preserves pairwise distances. Its derivative cancels
+        # analytically, so avoid summing rounding noise back into query zero.
+        origin = sq[:, :, :1].detach()
+        sq = (sq - origin).bfloat16().contiguous()
+        sk = (sk - origin).bfloat16().contiguous()
+        u_c = u_c.bfloat16().contiguous()
+        sv = sv.bfloat16().contiguous()
+        v_vec = v_vec.bfloat16().contiguous()
+        bf16_sv = True
     s_agg, v_agg, mean_d, mean_d2, _, _, _ = _OP_FLASH_ALG_ATTN_FWD(
         u_c,
         r_eff,
@@ -1922,19 +1997,21 @@ class _PackedProjection(torch.autograd.Function):
     """Zero-copy cat for disjoint parameter slices bound during graph preparation."""
 
     @staticmethod
+    @override
     def forward(ctx: _AutogradCtx, packed: Tensor, *weights: Tensor) -> Tensor:
         ctx.save_for_backward(*weights)
         return packed
 
     @staticmethod
+    @override
     def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[None, *tuple[Tensor, ...]]:
         sizes = [w.shape[0] for w in ctx.saved_tensors]
-        return None, *grad_outputs[0].split(sizes)
+        return None, *torch.split(grad_outputs[0], sizes)
 
 
 def packed_projection(packed: Tensor, weights: tuple[Tensor, ...]) -> Tensor:
     """Attach independent gradient edges to the capture-time packed weight."""
-    return cast("Tensor", _PackedProjection.apply(packed, *weights))
+    return cast("Callable[..., Tensor]", _PackedProjection.apply)(packed, *weights)
 
 
 def _bf16_mm(left: Tensor, right: Tensor) -> Tensor:
@@ -1946,29 +2023,58 @@ def _bf16_mm(left: Tensor, right: Tensor) -> Tensor:
     return torch.mm(left.float(), right.float())
 
 
+class _BF16Bmm(torch.autograd.Function):
+    """Explicit backward for aten::bmm.dtype, which has no native derivative."""
+
+    @staticmethod
+    @override
+    def forward(ctx: _AutogradCtx, left: Tensor, right: Tensor) -> Tensor:
+        ctx.save_for_backward(left, right)
+        if left.is_cuda:
+            return torch.bmm(left, right, out_dtype=torch.float32)
+        return torch.bmm(left.float(), right.float())
+
+    @staticmethod
+    @override
+    def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
+        left, right = ctx.saved_tensors
+        grad = grad_outputs[0].bfloat16()
+        return torch.bmm(grad, right.transpose(1, 2)), torch.bmm(left.transpose(1, 2), grad)
+
+
+def mixed_attention_product(left: Tensor, right: Tensor) -> Tensor:
+    """Multiply head batches with BF16 operands and FP32 output."""
+    a = left.bfloat16().flatten(0, -3)
+    b = right.bfloat16().flatten(0, -3)
+    result = cast("Callable[..., Tensor]", _BF16Bmm.apply)(a, b)
+    return result.view(*left.shape[:-1], right.shape[-1])
+
+
 class _BF16Linear(torch.autograd.Function):
     """Round only GEMM operands. A cast's ordinary backward would round dW to BF16."""
 
     @staticmethod
+    @override
     def forward(ctx: _AutogradCtx, x: Tensor, weight: Tensor) -> Tensor:
         x16, w16 = x.bfloat16(), weight.bfloat16()
         ctx.save_for_backward(x16, w16)
-        return _bf16_mm(x16, w16.T)
+        return _bf16_mm(x16.reshape(-1, x.shape[-1]), w16.T)
 
     @staticmethod
+    @override
     def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
         x16, w16 = ctx.saved_tensors
         g16 = grad_outputs[0].bfloat16()
-        return _bf16_mm(g16, w16), _bf16_mm(g16.T, x16)
+        return _bf16_mm(g16, w16).view_as(x16), _bf16_mm(g16.T, x16.reshape(-1, x16.shape[-1]))
 
 
 def scalar_projection(x: Tensor, weight: Tensor, *, bf16: bool) -> Tensor:
     """Bias-free scalar projection with optional BF16 operands and FP32 results."""
-    if not bf16:
+    if not bf16 and not (fast_hopper_enabled() and x.dtype == torch.float32):
         return torch.nn.functional.linear(x, weight)
     if x.dtype != torch.float32 or weight.dtype != torch.float32:
         raise ValueError("Selective BF16 requires FP32 inputs and master weights")
-    out = cast("Tensor", _BF16Linear.apply(x.reshape(-1, x.shape[-1]), weight))
+    out = cast("Callable[..., Tensor]", _BF16Linear.apply)(x, weight)
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
@@ -1978,21 +2084,22 @@ def alg_swiglu_packed(ab: Tensor) -> Tensor:
     return (a * alg_sigmoid(a)) * b
 
 
-def _impl_rational_swiglu_fwd(ab: torch.Tensor, bf16_output: bool) -> torch.Tensor:
+def _impl_rational_swiglu_fwd(ab: torch.Tensor, bf16_output: bool) -> torch.Tensor:  # noqa: FBT001
     _record_triton_launch("rational_swiglu_fwd")
     return launch_rational_swiglu_packed(ab, bf16_output=bf16_output)
 
 
-def _impl_rational_swiglu_bwd(ab: torch.Tensor, grad: torch.Tensor, bf16_output: bool) -> torch.Tensor:
+def _impl_rational_swiglu_bwd(ab: torch.Tensor, grad: torch.Tensor, bf16_output: bool) -> torch.Tensor:  # noqa: FBT001
     _record_triton_launch("rational_swiglu_bwd")
     return launch_rational_swiglu_packed(ab, grad, bf16_output=bf16_output)
 
 
-def _fake_rational_swiglu_fwd(ab: Tensor, bf16_output: bool) -> Tensor:
+def _fake_rational_swiglu_fwd(ab: Tensor, bf16_output: bool) -> Tensor:  # noqa: FBT001
     return ab.new_empty((*ab.shape[:-1], ab.shape[-1] // 2), dtype=torch.bfloat16 if bf16_output else ab.dtype)
 
 
-def _fake_rational_swiglu_bwd(ab: Tensor, grad: Tensor, bf16_output: bool) -> Tensor:
+def _fake_rational_swiglu_bwd(ab: Tensor, grad: Tensor, bf16_output: bool) -> Tensor:  # noqa: FBT001
+    _ = grad
     return torch.empty_like(ab, dtype=torch.bfloat16 if bf16_output else ab.dtype)
 
 
@@ -2007,12 +2114,13 @@ _OP_RATIONAL_BWD = cast(
 
 
 def _setup_rational_swiglu(ctx: object, inputs: tuple[Tensor, bool], output: Tensor) -> None:
+    _ = output
     cast("_AutogradCtx", ctx).save_for_backward(inputs[0])
 
 
 def _bwd_rational_swiglu(ctx: object, grad: Tensor) -> tuple[Tensor, None]:
     (ab,) = cast("_AutogradCtx", ctx).saved_tensors
-    return _OP_RATIONAL_BWD(ab, grad.float(), False), None
+    return _OP_RATIONAL_BWD(ab, grad.float(), False), None  # noqa: FBT003
 
 
 _OP_RATIONAL_FWD = cast(
@@ -2036,7 +2144,7 @@ def rational_swiglu_packed(ab: Tensor) -> Tensor:
         and ab.shape[-1] % 2 == 0
         and ab.is_contiguous()
     ):
-        return _OP_RATIONAL_FWD(ab, False)
+        return _OP_RATIONAL_FWD(ab, False)  # noqa: FBT003
     a, b = ab.chunk(2, dim=-1)
     return (a * rational_sigmoid(a)) * b
 
@@ -2045,19 +2153,21 @@ class _BF16RationalFFN(torch.autograd.Function):
     """Fuse GEMM operand casts into the gate stores without rounding the incoming gate gradient."""
 
     @staticmethod
+    @override
     def forward(ctx: _AutogradCtx, x: Tensor, w12: Tensor, w3: Tensor) -> Tensor:
         x16, w12_16, w3_16 = x.bfloat16(), w12.bfloat16(), w3.bfloat16()
-        ab = _bf16_mm(x16, w12_16.T)
-        hidden = _OP_RATIONAL_FWD(ab, True)
+        ab = torch.mm(x16, w12_16.T) if fast_hopper_enabled() else _bf16_mm(x16, w12_16.T)
+        hidden = _OP_RATIONAL_FWD(ab, True)  # noqa: FBT003
         ctx.save_for_backward(x16, w12_16, w3_16, ab, hidden)
         return _bf16_mm(hidden, w3_16.T)
 
     @staticmethod
+    @override
     def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         x16, w12_16, w3_16, ab, hidden = ctx.saved_tensors
         dy = grad_outputs[0].bfloat16()
-        dh = _bf16_mm(dy, w3_16)
-        dab = _OP_RATIONAL_BWD(ab, dh, True)
+        dh = torch.mm(dy, w3_16) if ab.dtype == torch.bfloat16 else _bf16_mm(dy, w3_16)
+        dab = _OP_RATIONAL_BWD(ab, dh, True)  # noqa: FBT003
         return _bf16_mm(dab, w12_16), _bf16_mm(dab.T, x16), _bf16_mm(dy.T, hidden)
 
 
@@ -2067,7 +2177,7 @@ def try_bf16_rational_ffn(x: Tensor, w12: Tensor, w3: Tensor) -> Tensor | None:
         return None
     if w12.dtype != torch.float32 or w3.dtype != torch.float32:
         raise ValueError("Selective BF16 requires FP32 inputs and master weights")
-    out = cast("Tensor", _BF16RationalFFN.apply(x.reshape(-1, x.shape[-1]), w12, w3))
+    out = cast("Callable[..., Tensor]", _BF16RationalFFN.apply)(x.reshape(-1, x.shape[-1]), w12, w3)
     return out.view(*x.shape[:-1], w3.shape[0])
 
 
@@ -2127,7 +2237,7 @@ def _mask_for_mode(mask_mode: GapMaskMode, seq_len: int, device: torch.device) -
     return None
 
 
-def fused_alg_gap_weights_and_stats(
+def fused_alg_gap_weights_and_stats(  # noqa: PLR0914
     d2: Tensor,
     beta: Tensor,
     *,

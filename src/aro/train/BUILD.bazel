@@ -260,6 +260,7 @@ py_library(
     deps = [
         ":train_lm",
         "//src/aro:geometry",
+        "//src/aro:kernels",
         "//src/aro:nn_utils",
         "//src/aro:telemetry",
         "//src/aro/data:scaling_corpus",
@@ -302,6 +303,7 @@ py_library(
     ],
     deps = [
         "//src/aro:geometry",
+        "//src/aro:kernels",
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",

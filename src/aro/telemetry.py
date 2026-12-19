@@ -1340,7 +1340,7 @@ class DeviceGradAttributionTracker:
         return self._count
 
     @torch.no_grad()
-    def record_pre_clip(
+    def record_pre_clip(  # noqa: PLR0913
         self,
         *,
         step: int,
@@ -1384,7 +1384,7 @@ class DeviceGradAttributionTracker:
             for p in self._params
         ):
             # Match clip_grad_norm_ exactly, including its FP32 reduction order.
-            norm = torch.linalg.vector_norm(norms, 2.0)
+            norm = cast("Callable[[Tensor, float], Tensor]", torch.linalg.vector_norm)(norms, 2.0)
             torch.nn.utils.clip_grads_with_norm_(self._params, self.max_norm, norm)
             self.attach_clip_total_norm(idx, norm)
         else:

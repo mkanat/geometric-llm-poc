@@ -13,6 +13,7 @@ from torch.nn import functional as fn
 
 from aro.kernels import (
     StrictFusedAdamW,
+    fast_hopper_enabled,
     stage2b_kernels_enabled,
     triton_kernels_available,
 )
@@ -127,6 +128,10 @@ def build_adamw(
 ) -> torch.optim.AdamW:
     """Construct `StrictFusedAdamW` (opt-in Stage 2b) or strict unfused `AdamW`."""
     param_list = list(params)
+    if use_fused and fast_hopper_enabled() and _all_cuda_fp32(param_list):
+        return torch.optim.AdamW(
+            param_list, lr=lr, betas=betas, weight_decay=weight_decay, fused=True, capturable=True
+        )
     if use_fused and stage2b_kernels_enabled() and _all_cuda_fp32(param_list):  # pragma: no cover
         return StrictFusedAdamW(
             param_list,
@@ -155,6 +160,10 @@ def build_adamw_groups(
     all_params: list[Tensor] = []
     for grp in groups:
         all_params.extend(cast("Sequence[Tensor]", grp["params"]))
+    if use_fused and fast_hopper_enabled() and _all_cuda_fp32(all_params):
+        return torch.optim.AdamW(
+            list(groups), betas=betas, weight_decay=weight_decay, fused=True, capturable=True
+        )
     if use_fused and stage2b_kernels_enabled() and _all_cuda_fp32(all_params):  # pragma: no cover
         return StrictFusedAdamW(
             list(groups),
@@ -309,6 +318,48 @@ def is_muon_eligible_param(name: str, param: Tensor) -> bool:
     return param.ndim == 2 and name.startswith("layers.") and ".scalar_branch." in name
 
 
+def _batched_newton_schulz(update: Tensor, group: dict[str, object]) -> Tensor:
+    """Apply PyTorch Muon's quintic polynomial independently to each matrix."""
+    a, b, c = cast("tuple[float, float, float]", group["ns_coefficients"])
+    x = update.bfloat16()
+    tall = x.size(1) > x.size(2)
+    if tall:
+        x = x.transpose(1, 2)
+    norm = x.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
+    x /= norm.clamp_min(cast("float", group["eps"])).bfloat16()
+    for _ in range(cast("int", group["ns_steps"])):
+        gram = torch.bmm(x, x.transpose(1, 2))
+        poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        x = torch.baddbmm(x, poly, x, beta=a)
+    return x.transpose(1, 2) if tall else x
+
+
+def _batched_muon_step(muon: torch.optim.Optimizer) -> None:
+    """Keep standard per-parameter checkpoint state and batch only live gradients."""
+    for group in muon.param_groups:
+        buckets: dict[tuple[torch.device, torch.Size], list[Tensor]] = {}
+        for param in cast("list[Tensor]", group["params"]):
+            if param.grad is not None:
+                buckets.setdefault((param.device, param.shape), []).append(param)
+        momentum = cast("float", group["momentum"])
+        lr = cast("float", group["lr"])
+        decay = 1.0 - lr * cast("float", group["weight_decay"])
+        for (_, shape), params in buckets.items():
+            grads = [cast("Tensor", p.grad) for p in params]
+            buffers: list[Tensor] = []
+            for p in params:
+                state = cast("dict[str, Tensor]", muon.state[p])
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = torch.zeros_like(p)
+                buffers.append(state["momentum_buffer"])
+            _ = torch._foreach_lerp_(buffers, grads, 1.0 - momentum)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+            updates = torch._foreach_lerp(grads, buffers, momentum) if group["nesterov"] else buffers  # noqa: SLF001  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+            delta = _batched_newton_schulz(torch.stack(updates), group)
+            adjusted_lr = lr * 0.2 * math.sqrt(max(shape))
+            _ = torch._foreach_mul_(params, decay)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+            _ = torch._foreach_add_(params, delta.unbind(), alpha=-adjusted_lr)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+
+
 @final
 class HybridMuonAdamW(torch.optim.Optimizer):
     """Hybrid SOTA optimizer: official `torch.optim.Muon` on 2D hidden scalar weights + `AdamW` on rest.
@@ -317,6 +368,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
     while sharing live `param_groups` dict references so external LR schedulers work transparently.
     """
 
+    batched_muon: bool
     muon: torch.optim.Optimizer | None
     adamw: torch.optim.AdamW | None
 
@@ -337,6 +389,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         muon_ctor = cast("Callable[..., torch.optim.Optimizer]", getattr(torch.optim, "Muon"))  # noqa: B009
         nonempty_muon = [g for g in muon_groups if cast("Sequence[Tensor]", g["params"])]
         nonempty_adam = [g for g in adamw_groups if cast("Sequence[Tensor]", g["params"])]
+        self.batched_muon = fast_hopper_enabled()
         self.muon = (
             muon_ctor(
                 nonempty_muon,
@@ -383,7 +436,14 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
         if self.muon is not None:
-            step_optimizer(self.muon)
+            if self.batched_muon and all(
+                group["adjust_lr_fn"] == "match_rms_adamw"
+                and all(p.dtype == torch.float32 for p in cast("list[Tensor]", group["params"]))
+                for group in self.muon.param_groups
+            ):
+                _batched_muon_step(self.muon)
+            else:
+                step_optimizer(self.muon)
         if self.adamw is not None:
             step_optimizer(self.adamw)
         return loss

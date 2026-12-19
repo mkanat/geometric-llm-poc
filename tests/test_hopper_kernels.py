@@ -1165,3 +1165,124 @@ def test_strict_adamw_cache_invalidation_and_fp64_fallback() -> None:
     p_shape = torch.zeros((4,), device=dev, dtype=torch.float32)
     g_small = torch.zeros((1,), device=dev, dtype=torch.float32)
     assert kernels._is_triton_adamw_tensor_pair(p_shape, g_small) is False  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("length", [1, 128, 512, 1024, 2048])
+def test_fast_hopper_parallel_prefix_and_restore(length: int) -> None:
+    seed_all(length)
+    u = (torch.randn(1, 2, length, 2, 8) + 1000).requires_grad_()
+    ref = causal_prefix_rms_scale(u, causal=True)
+    grad = torch.randn_like(ref)
+    (expected,) = torch.autograd.grad(ref, u, grad)
+    precision = torch.get_float32_matmul_precision()
+    fusion = os.environ.get("TRITON_DEFAULT_FP_FUSION")
+    with kernels.fast_hopper_mode():
+        assert torch.backends.cuda.matmul.allow_tf32
+        assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "1"
+        actual = fused_causal_prefix_rms_scale(u, causal=True)
+        (back,) = torch.autograd.grad(actual, u, grad)
+        torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(back, expected, rtol=1e-4, atol=2e-5)
+    assert torch.get_float32_matmul_precision() == precision
+    assert os.environ.get("TRITON_DEFAULT_FP_FUSION") == fusion
+    assert not kernels.fast_hopper_enabled()
+
+
+def test_fast_hopper_batched_muon_matches_native_and_restarts() -> None:
+    seed_all(107)
+    shapes = [(16, 8), (8, 12), (16, 8), (8, 12), (8, 8)]
+    params = [torch.nn.Parameter(torch.randn(shape)) for shape in shapes]
+    native = copy.deepcopy(params)
+    with kernels.fast_hopper_mode():
+        opt = HybridMuonAdamW([{"params": params}], [])
+    ref = HybridMuonAdamW([{"params": native}], [])
+    assert opt.batched_muon
+    for step in range(3):
+        if step == 2:
+            opt.load_state_dict(copy.deepcopy(opt.state_dict()))
+        for i, (p, q) in enumerate(zip(params, native, strict=True)):
+            p.grad = q.grad = None if step == i else torch.randn_like(p)
+        step_optimizer(ref)
+        step_optimizer(opt)
+        for p, q in zip(params, native, strict=True):
+            torch.testing.assert_close(p, q, rtol=1e-4, atol=1e-4)
+            assert p.dtype == torch.float32
+
+
+def test_fast_hopper_training_and_strict_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    seed_all(191)
+    model = AROLanguageModel(AROLMConfig(
+        vocab_size=64, max_seq_len=32, num_channels=8, spatial_dim=16,
+        n_layers=2, n_heads=4, scalar_dim=64, scalar_mult=2,
+        time_ruler_mode="rational_subquad", use_bipolar_roles=True, use_spatial_frame=True,
+        attn_kernel="algebraic", gate_mode="algebraic", scalar_ffn_activation="rational_silu",
+        readout_mode="alg_gap", scalar_separate_qk=True, emergent_frame_method="qr",
+        use_witness=False,
+    )).to(_triton_device())
+    x = torch.randint(64, (2, 17), device=_triton_device())
+    y = torch.randint_like(x, 64)
+    ref = model.forward_loss(x, y)
+    if _INTERPRET:
+        _enable_interpret_fp32(monkeypatch)
+    reset_triton_launch_counts()
+    with kernels.fast_hopper_mode():
+        loss = model.forward_loss(x, y)
+        assert loss.dtype == torch.float32
+        backward_loss(loss)
+        if _TRITON_EXEC:
+            counts = get_triton_launch_counts()
+            assert counts["flash_alg_attn_fwd"] == 2
+            assert counts["flash_alg_attn_bwd"] == 2
+            assert counts["rational_swiglu_bwd"] == 2
+        torch.testing.assert_close(loss, ref, atol=0.01, rtol=0.001)
+        for p in model.parameters():
+            assert p.dtype == torch.float32
+            if p.grad is not None:
+                assert p.grad.dtype == torch.float32
+                assert torch.isfinite(p.grad).all()
+    torch.testing.assert_close(model.forward_loss(x, y), ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _TRITON_EXEC, reason="Requires Triton CUDA or interpreter")
+def test_fast_hopper_flash_mixed_forward_backward() -> None:
+    seed_all(16)
+    dev = _triton_device()
+    length = 35
+    shape = (1, 1, length, 16)
+    q, k, v, u, vec = (torch.randn(shape, device=dev) * 0.125 for _ in range(5))
+    scale = torch.ones(shape[:-1], device=dev)
+    one = torch.ones(1, device=dev)
+    zero = torch.zeros(1, device=dev)
+
+    def run(*, mixed: bool) -> tuple[Tensor, ...]:
+        dt = torch.bfloat16 if mixed else torch.float32
+        fields = [t.to(dt).requires_grad_() for t in (u, q, k, v, vec)]
+        bipolar, subquad = False, False
+        out = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
+            fields[0], one.new_empty((0, 16)), scale, *fields[1:],
+            one, zero, one, one, 4, bipolar, subquad, mixed,
+        )
+        assert all(t.dtype == torch.float32 for t in out)
+        loss = sum((t[:, :, :30].sum() for t in out[:4]), zero.sum())
+        grads = torch.autograd.grad(loss, fields)
+        assert all(torch.count_nonzero(t[:, :, 30:]).item() == 0 for t in grads)
+        return (*out[:4], *grads)
+
+    actual = run(mixed=True)
+    expected = run(mixed=False)
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a.float(), b, atol=0.015, rtol=0.04)
+
+
+def test_fast_hopper_dense_bmm_and_backward() -> None:
+    dev = _triton_device()
+    a = torch.randn(2, 4, 17, 32, device=dev, requires_grad=True)
+    b = torch.randn(2, 4, 32, 16, device=dev, requires_grad=True)
+    with kernels.fast_hopper_mode():
+        y = kernels.mixed_attention_product(a, b)
+        g = torch.randn_like(y)
+        ga, gb = torch.autograd.grad(y, (a, b), g)
+    ar, br = a.bfloat16(), b.bfloat16()
+    torch.testing.assert_close(y, ar.float() @ br.float(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(ga, (g.bfloat16() @ br.transpose(-1, -2)).float())
+    torch.testing.assert_close(gb, (ar.transpose(-1, -2) @ g.bfloat16()).float())

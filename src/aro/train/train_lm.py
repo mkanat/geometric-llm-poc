@@ -14,6 +14,7 @@ import torch
 from tokenizers import Tokenizer
 
 from aro.geometry import random_orthogonal
+from aro.kernels import fast_hopper_enabled
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
@@ -709,7 +710,8 @@ def _prepare_training_runner(
     cfg: LMTrainConfig,
     forward_fn: Callable[[Tensor], Tensor] | None,
 ) -> tuple[AROLanguageModel | StandardGPTBaseline, _StepRunner]:
-    configure_highest_precision()
+    if not fast_hopper_enabled():
+        configure_highest_precision()
     dev = resolve_device(cfg.device)
     configure_cpu_threads(dev, cfg.num_threads)
     seed_all(cfg.seed)

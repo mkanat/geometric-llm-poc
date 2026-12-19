@@ -69,6 +69,21 @@ _PRESETS: dict[str, SotaTrainPreset] = {
         eval_batches=2,
         est_tok_per_s=193_500.0,
     ),
+    "150m_3b": SotaTrainPreset(
+        name="150m_3b",
+        size_m=150,
+        main_steps=41_200,  # 2.700B main tokens at 65,536 tok/step
+        ext_steps=4_600,  # 301.5M ext tokens at 65,536 tok/step (total 3.002B, Chinchilla 20x)
+        segment_steps=10_300,  # 4 main segments (~675M tok / ~1h each) + 1 ext segment (~26m)
+        warmup_steps=1_000,
+        peak_lr=5.0e-3,
+        weight_decay=0.05,
+        emb_weight_decay=0.0,
+        beta2=0.95,
+        eval_every=1_000,
+        eval_batches=8,
+        est_tok_per_s=185_000.0,
+    ),
     "150m": SotaTrainPreset(
         name="150m",
         size_m=150,
@@ -76,13 +91,13 @@ _PRESETS: dict[str, SotaTrainPreset] = {
         ext_steps=16_000,  # 1.049B ext tokens at 65,536 tok/step (10% WSD cooldown)
         segment_steps=16_000,  # ~1.5h/segment on H100
         warmup_steps=1_000,
-        peak_lr=1.5e-3,
+        peak_lr=5.0e-3,
         weight_decay=0.05,
         emb_weight_decay=0.0,
         beta2=0.95,
         eval_every=1_000,
         eval_batches=8,
-        est_tok_per_s=193_500.0,
+        est_tok_per_s=185_000.0,
     ),
     "350m": SotaTrainPreset(
         name="350m",

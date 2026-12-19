@@ -10,14 +10,20 @@ Matches `tools/modal_train_sota.py` (`150m_3b`) parameter-for-parameter and batc
     `0.0` prefix gradient at both `L=512` and `L=2,048`), with per-document RoPE `position_ids`.
   - Exact same `StridedBlockReader` batches (`41,200` main `L=512 B=128` -> `4,600` extension
     `L=2,048 B=32`, `3.0015B` tokens), `HybridMuonAdamW`, WSD schedule, matched `524,288`-target
-    DEV evals, every-step GPU grad-norm/clip telemetry, and strict hash-verified resume.
+    DEV evals, every-step GPU grad-norm/clip telemetry, atomic checkpoints, and strict hash-verified
+    resume with phase/YaRN/schedule/parent-lineage validation.
   - Built-in strict-FP32 public zero-shot evaluation via `aro.train.public_eval` (raw FP32 logits,
-    single `log_softmax`, finite-weight verification, and checkpoint/task SHA-256 receipts).
+    single `log_softmax`, pre-load FP32 & finite-weight verification, tokenizer SHA-256 verification,
+    and checkpoint/task SHA-256 receipts).
+  - Fairness disclosures vs ARO: OLMo 3 has 9.7% fewer body parameters (113.3M vs 125.5M due to
+    larger tied embedding share at d=768), exempts 1D RMSNorm/QK-Norm weights from weight decay,
+    and uses stock `HybridMuonAdamW` vs ARO's batched Hopper Muon implementation.
 
 Usage:
   uv run modal run tools/modal_train_olmo3.py --smoke
   uv run modal run tools/modal_train_olmo3.py --lr-sweep "1.5e-3,3e-3,5e-3,8e-3" --pilot-steps 2000
-  uv run modal run tools/modal_train_olmo3.py --peak-lr 5e-3 --run-name olmo3_sota_150m_3b_v4
+  uv run modal run tools/modal_train_olmo3.py --peak-lr 3e-3 --run-name olmo3_sota_150m_3b_v4
+  uv run modal run tools/modal_train_olmo3.py --peak-lr 3e-3 --run-name olmo3_sota_150m_3b_v4 --extension-only --use-yarn-4x
   uv run modal run tools/modal_train_olmo3.py --eval-checkpoint olmo3_sota_150m_3b_v4_ext/step_045800.pt
 """
 
@@ -30,14 +36,19 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast, final, override
+from typing import TYPE_CHECKING, Literal, Protocol, cast, final, override
 
 import modal
 import torch
 from torch import nn
 from torch.nn import functional as fn
 
-from aro.data.scaling_corpus import compute_bpb
+from aro.data.scaling_corpus import (
+    atomic_write_json,
+    compute_bpb,
+    sha256_file,
+    verify_corpus_manifest,
+)
 from aro.inference import document_starts
 from aro.nn_utils import (
     HybridMuonAdamW,
@@ -56,6 +67,7 @@ from aro.train.train_lm import (
     load_block_manifest,
     load_token_tensor,
     next_packed_batch,
+    write_checkpoint,
     wsd_lr,
 )
 
@@ -76,7 +88,7 @@ _SLIDING_WINDOW = 512
 _EXPECTED_PARAMS = 151_044_864
 _MAIN_STEPS = 41_200  # 2.700B tokens at 65,536 tok/step
 _EXT_STEPS = 4_600  # 301.5M tokens at 65,536 tok/step (total 3.0015B)
-_SEGMENT_STEPS = 20_600  # 2 main segments (~1h each on H100) + 1 ext segment
+_SEGMENT_STEPS = 10_300  # 4 main segments (matching ARO 675M/1.35B/2.025B/2.70B milestones) + 1 ext segment
 _WARMUP_STEPS = 1_000
 
 
@@ -131,7 +143,8 @@ def _build_olmo3_model(
         num_attention_heads=12,
         num_key_value_heads=12,
         hidden_act="silu",
-        max_position_embeddings=4096,
+        # Match 4x YaRN target (512 * 4 = 2048) to avoid upstream factor mismatch warning.
+        max_position_embeddings=2048 if use_yarn_4x else 4096,
         initializer_range=0.02,
         rms_norm_eps=1e-6,
         use_cache=False,
@@ -228,8 +241,10 @@ def _olmo3_loss(model: nn.Module, xb: Tensor, yb: Tensor) -> Tensor:
     return fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
 
 
-def _verify_olmo3_eod_isolation(model: nn.Module, dev: torch.device, seq_len: int) -> dict[str, float]:  # noqa: PLR0914
-    """Verify exact 0.0 cross-document suffix probability delta and prefix activation gradient."""
+def _verify_olmo3_eod_isolation(  # noqa: PLR0914
+    model: nn.Module, dev: torch.device, seq_len: int, *, compiled_model: nn.Module | None = None
+) -> dict[str, float]:
+    """Verify exact 0.0 cross-document suffix delta (FP32 eager + optional BF16 compiled) and prefix grad."""
     was_training = model.training
     _ = model.eval()
     gen = torch.Generator(device="cpu").manual_seed(123)
@@ -238,6 +253,7 @@ def _verify_olmo3_eod_isolation(model: nn.Module, dev: torch.device, seq_len: in
     ids[:, cut] = _EOD_TOKEN_ID
     other = ids.clone()
     other[:, :cut] = (ids[:, :cut] % (_VOCAB_SIZE - 1)) + 1
+    bf16_suffix_delta = 0.0
     try:
         with highest_precision_scope(), torch.autocast("cuda", enabled=False):
             with torch.no_grad():
@@ -259,13 +275,56 @@ def _verify_olmo3_eod_isolation(model: nn.Module, dev: torch.device, seq_len: in
             out_g = cast("_Olmo3Output", model(inputs_embeds=emb, attention_mask=m_g, position_ids=p_g))
             grad_emb = torch.autograd.grad(out_g.logits[:, cut:].float().square().sum(), (emb,))[0]
             prefix_grad = float(grad_emb[:, :cut].abs().max().item())
+        if compiled_model is not None:
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                mc_a, pc_a = _build_doc_masks_and_positions(ids)
+                mc_b, pc_b = _build_doc_masks_and_positions(other)
+                lpc_a = fn.log_softmax(
+                    cast(
+                        "_Olmo3Output", compiled_model(input_ids=ids, attention_mask=mc_a, position_ids=pc_a)
+                    ).logits.float(),
+                    dim=-1,
+                )
+                lpc_b = fn.log_softmax(
+                    cast(
+                        "_Olmo3Output", compiled_model(input_ids=other, attention_mask=mc_b, position_ids=pc_b)
+                    ).logits.float(),
+                    dim=-1,
+                )
+                bf16_suffix_delta = float((lpc_a[:, cut:] - lpc_b[:, cut:]).abs().max().item())
     finally:
         _ = model.train(mode=was_training)
-    if suffix_delta > 0.0 or prefix_grad > 0.0:
+    if any(not math.isfinite(v) or v > 0.0 for v in (suffix_delta, prefix_grad, bf16_suffix_delta)):
         raise RuntimeError(
-            f"Olmo3 EOD isolation failed at L={seq_len}: suffix_delta={suffix_delta}, prefix_grad={prefix_grad}"
+            f"Olmo3 EOD isolation failed at L={seq_len}: suffix_delta={suffix_delta}, "
+            + f"prefix_grad={prefix_grad}, bf16_suffix_delta={bf16_suffix_delta}"
         )
-    return {"seq_len": float(seq_len), "suffix_delta": suffix_delta, "prefix_grad": prefix_grad}
+    return {
+        "seq_len": float(seq_len),
+        "suffix_delta": suffix_delta,
+        "prefix_grad": prefix_grad,
+        "bf16_suffix_delta": bf16_suffix_delta,
+    }
+
+
+def _validate_same_phase_checkpoint(
+    ckpt: dict[str, object],
+    *,
+    expected_meta: dict[str, object],
+    expected_parent_sha: str | None,
+) -> None:
+    """Reject stale same-phase checkpoints whose phase, YaRN, batch/schedule, or parent lineage drifted."""
+    for key, expected in expected_meta.items():
+        if key not in ckpt:
+            raise ValueError(f"Olmo3 same-phase resume checkpoint missing required metadata key {key!r}")
+        actual = ckpt[key]
+        if actual != expected:
+            raise ValueError(f"Olmo3 same-phase resume mismatch for {key!r}: ckpt={actual!r} != cfg={expected!r}")
+    if expected_parent_sha is not None and ckpt.get("parent_checkpoint_sha256") != expected_parent_sha:
+        raise ValueError(
+            "Olmo3 same-phase resume parent_checkpoint_sha256 mismatch: "
+            + f"ckpt={ckpt.get('parent_checkpoint_sha256')!r} != parent={expected_parent_sha!r}"
+        )
 
 
 @torch.no_grad()
@@ -333,47 +392,79 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
     use_yarn_4x = bool(cfg.get("use_yarn_4x"))
     verify_eod = bool(cfg.get("verify_eod"))
     resume_raw = cfg.get("resume_from")
-    resume_rel = None if resume_raw is None else str(resume_raw)
+    init_resume_rel = None if resume_raw is None else str(resume_raw)
+    resume_rel = init_resume_rel
     reset_cursor = bool(cfg.get("reset_data_cursor"))
     auto_resume = bool(cfg.get("auto_resume"))
 
     out_dir = Path(mt.REMOTE_RUNS_MOUNT) / run_name
     out_dir.mkdir(parents=True, exist_ok=True)
+    expected_parent_sha = (
+        sha256_file(Path(mt.REMOTE_RUNS_MOUNT) / init_resume_rel)
+        if reset_cursor and init_resume_rel is not None
+        else None
+    )
     if auto_resume and (out_dir / "resume_latest.pt").is_file():
         resume_rel = f"{run_name}/resume_latest.pt"
         reset_cursor = False
 
-    manifest_raw = cast("dict[str, object]", json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8")))
-    recipe_sha = str(manifest_raw["recipe_sha256"])
-    tokenizer_sha = str(manifest_raw["tokenizer_sha256"])
-    dev_raw = cast("dict[str, object]", manifest_raw["dev_stats"])
-    dev_tokens = int(cast("int", dev_raw["num_tokens"]))
-    dev_utf8_bytes = int(cast("int", dev_raw["num_utf8_bytes"]))
-    dev_data = load_token_tensor(corpus_dir / f"eval/{dev_raw['filename']}")
-    reader = StridedBlockReader(corpus_dir, load_block_manifest(corpus_dir / phase / "blocks.json"))
+    if phase not in {"main", "extension"}:
+        raise ValueError(f"Unsupported Olmo3 phase: {phase!r}")
+    phase_lit = cast("Literal['main', 'extension']", phase)
+    manifest = verify_corpus_manifest(corpus_dir, phase=phase_lit, verify_train=False)
+    if manifest.vocab_size != _VOCAB_SIZE or manifest.eod_token_id != _EOD_TOKEN_ID or manifest.seq_len != seq_len:
+        raise ValueError(
+            f"Corpus manifest mismatch: vocab={manifest.vocab_size}, eod={manifest.eod_token_id}, "
+            + f"seq_len={manifest.seq_len} (expected {_VOCAB_SIZE}, {_EOD_TOKEN_ID}, {seq_len})"
+        )
+    recipe_sha = manifest.train.sha256
+    tokenizer_sha = manifest.tokenizer_sha256
+    dev_tokens = manifest.dev.num_tokens
+    dev_utf8_bytes = manifest.dev.num_utf8_bytes
+    dev_data = load_token_tensor(corpus_dir / manifest.dev.filename)
+    reader = StridedBlockReader(corpus_dir, load_block_manifest(corpus_dir / manifest.train.filename))
 
     seed_all(42)
     raw_model = _build_olmo3_model(attn_implementation="sdpa", use_yarn_4x=use_yarn_4x).to(dev)
-    eod_check = _verify_olmo3_eod_isolation(raw_model, dev, seq_len) if verify_eod else None
     n_params = sum(p.numel() for p in raw_model.parameters())
     opt = _build_olmo3_muon_optimizer(raw_model, lr=peak_lr)
     trainable = [p for p in raw_model.parameters() if p.requires_grad]
 
+    same_phase_meta: dict[str, object] = {
+        "phase": phase,
+        "use_yarn_4x": use_yarn_4x,
+        "seq_len": seq_len,
+        "microbatch_size": microbatch,
+        "grad_accum_steps": grad_accum,
+        "warmup_steps": warmup_steps,
+        "cooldown_start_step": cd_start,
+        "cooldown_steps": cd_steps,
+    }
     global_step = 0
     tokens_seen = 0
     data_cursor = 0
+    parent_checkpoint = init_resume_rel if reset_cursor else None
+    parent_checkpoint_sha256 = expected_parent_sha
     history: list[dict[str, object]] = []
     if resume_rel is not None:
-        ckpt = cast(
-            "dict[str, object]",
-            torch.load(Path(mt.REMOTE_RUNS_MOUNT) / resume_rel, map_location="cpu", weights_only=True),
-        )
+        resume_path = Path(mt.REMOTE_RUNS_MOUNT) / resume_rel
+        loaded_sha = sha256_file(resume_path)
+        ckpt = cast("dict[str, object]", torch.load(resume_path, map_location="cpu", weights_only=True))
         if str(ckpt.get("tokenizer_sha256", "")) != tokenizer_sha:
             raise ValueError("Olmo3 resume checkpoint tokenizer_sha256 mismatch")
         if str(ckpt.get("recipe_sha256", "")) != recipe_sha:
             raise ValueError("Olmo3 resume checkpoint recipe_sha256 mismatch")
         if abs(float(cast("float", ckpt.get("peak_lr", peak_lr))) - peak_lr) > 1e-12:
             raise ValueError(f"Olmo3 resume peak_lr mismatch: {ckpt.get('peak_lr')} != {peak_lr}")
+        if reset_cursor:
+            parent_checkpoint = resume_rel
+            parent_checkpoint_sha256 = loaded_sha
+        else:
+            _validate_same_phase_checkpoint(
+                ckpt, expected_meta=same_phase_meta, expected_parent_sha=expected_parent_sha
+            )
+            parent_checkpoint = cast("str | None", ckpt.get("parent_checkpoint"))
+            parent_checkpoint_sha256 = cast("str | None", ckpt.get("parent_checkpoint_sha256"))
         _ = raw_model.load_state_dict(cast("dict[str, Tensor]", ckpt["model_state"]))
         opt.load_state_dict(cast("dict[str, object]", ckpt["optimizer_state"]))
         global_step = int(cast("int", ckpt["global_step"]))
@@ -384,10 +475,24 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
     if global_step >= target_steps:
         prev = out_dir / "segment_result.json"
         if prev.is_file():
-            return cast("dict[str, object]", json.loads(prev.read_text(encoding="utf-8")))
+            prev_res = cast("dict[str, object]", json.loads(prev.read_text(encoding="utf-8")))
+            if (
+                int(cast("int", prev_res.get("end_step", -1))) == global_step
+                and bool(prev_res.get("use_yarn_4x")) == use_yarn_4x
+                and str(prev_res.get("phase", "")) == phase
+            ):
+                return prev_res
+            raise RuntimeError(
+                "Existing segment_result.json does not match resumed step/config "
+                + f"(end_step={prev_res.get('end_step')} vs {global_step}, phase={prev_res.get('phase')!r} vs {phase!r}, "
+                + f"use_yarn_4x={prev_res.get('use_yarn_4x')} vs {use_yarn_4x})"
+            )
         raise RuntimeError(f"Step {global_step} >= target_steps {target_steps} with no prior segment_result.json")
 
     compiled = cast("nn.Module", torch.compile(raw_model))
+    eod_check = (
+        _verify_olmo3_eod_isolation(raw_model, dev, seq_len, compiled_model=compiled) if verify_eod else None
+    )
     sched = WsdSchedule(
         peak_lr=peak_lr,
         min_lr=0.1 * peak_lr,
@@ -478,7 +583,9 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
         "transformers_version": _PINNED_TRANSFORMERS,
         "tokenizer_sha256": tokenizer_sha,
         "recipe_sha256": recipe_sha,
-        "use_yarn_4x": use_yarn_4x,
+        **same_phase_meta,
+        "parent_checkpoint": parent_checkpoint,
+        "parent_checkpoint_sha256": parent_checkpoint_sha256,
         "model_state": cpu_state,
         "optimizer_state": opt.state_dict(),
         "global_step": global_step,
@@ -487,24 +594,29 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
         "peak_lr": peak_lr,
         "history": history,
     }
-    torch.save(ckpt_payload, out_dir / "resume_latest.pt")
-    torch.save(
+    write_checkpoint(out_dir / "resume_latest.pt", ckpt_payload)
+    write_checkpoint(
+        out_dir / f"step_{global_step:06d}.pt",
         {
             "model_kind": "olmo3",
             "transformers_version": _PINNED_TRANSFORMERS,
             "tokenizer_sha256": tokenizer_sha,
             "recipe_sha256": recipe_sha,
-            "use_yarn_4x": use_yarn_4x,
+            **same_phase_meta,
+            "parent_checkpoint": parent_checkpoint,
+            "parent_checkpoint_sha256": parent_checkpoint_sha256,
             "model_state": cpu_state,
             "step": global_step,
         },
-        out_dir / f"step_{global_step:06d}.pt",
     )
     result: dict[str, object] = {
         "run_name": run_name,
+        "phase": phase,
         "model_kind": "olmo3",
         "transformers_version": _PINNED_TRANSFORMERS,
         "use_yarn_4x": use_yarn_4x,
+        "parent_checkpoint": parent_checkpoint,
+        "parent_checkpoint_sha256": parent_checkpoint_sha256,
         "eod_check": eod_check,
         "gpu_actual": gpu_actual,
         "num_params": n_params,
@@ -521,7 +633,7 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
         "final_dev_bpb": round(dev_bpb, 5),
         "history": history,
     }
-    _ = (out_dir / "segment_result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _ = atomic_write_json(out_dir / "segment_result.json", result)
     _runs_vol.commit()
     return result
 
@@ -574,14 +686,23 @@ def eval_olmo3_public(checkpoint_rel: str, tokenizer_rel: str, run_id: str) -> d
         _ = fh.seek(0)
         ckpt = cast("dict[str, object]", torch.load(fh, map_location="cpu", weights_only=True))
     use_yarn_4x = bool(ckpt.get("use_yarn_4x"))
+    raw_state = cast("dict[str, Tensor]", ckpt["model_state"])
+    for name, tensor in raw_state.items():
+        if tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all()):
+            raise ValueError(f"Non-FP32 or non-finite stored Olmo3 weight before load: {name} ({tensor.dtype})")
+    tok, tok_sha = pe._load_verified_tokenizer(tokenizer_rel, _VOCAB_SIZE)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+    ckpt_tok_sha = str(ckpt.get("tokenizer_sha256", ""))
+    if not ckpt_tok_sha or ckpt_tok_sha != tok_sha:
+        raise ValueError(
+            f"Olmo3 eval tokenizer SHA mismatch: checkpoint={ckpt_tok_sha!r} != tokenizer={tok_sha!r}"
+        )
     inner = _build_olmo3_model(attn_implementation="sdpa", use_yarn_4x=use_yarn_4x).to(dev, dtype=torch.float32)
-    _ = inner.load_state_dict(cast("dict[str, Tensor]", ckpt["model_state"]))
+    _ = inner.load_state_dict(raw_state, strict=True)
     for name, tensor in cast("dict[str, Tensor]", inner.state_dict()).items():
         if tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all()):
-            raise ValueError(f"Non-FP32 or non-finite Olmo3 weight: {name}")
+            raise ValueError(f"Non-FP32 or non-finite loaded Olmo3 weight: {name}")
     _ = inner.eval()
     adapter = cast("AROLanguageModel", cast("object", _Olmo3LogitsAdapter(inner)))
-    tok, tok_sha = pe._load_verified_tokenizer(tokenizer_rel, _VOCAB_SIZE)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
 
     results: dict[str, object] = {}
     task_shas: dict[str, str] = {}
@@ -651,10 +772,17 @@ def _run_smoke(corpus_subdir: str) -> None:
     }
     r2 = run_olmo3_segment.remote(ext_cfg)
     _ = sys.stdout.write(f"[olmo3/smoke/ext] {json.dumps({k: v for k, v in r2.items() if k != 'history'})}\n")
+    yarn_cfg: dict[str, object] = {
+        **ext_cfg,
+        "run_name": "olmo3_smoke_v4_ext_yarn4x",
+        "use_yarn_4x": True,
+    }
+    r3 = run_olmo3_segment.remote(yarn_cfg)
+    _ = sys.stdout.write(f"[olmo3/smoke/ext_yarn4x] {json.dumps({k: v for k, v in r3.items() if k != 'history'})}\n")
 
 
 @app.local_entrypoint()
-def main(  # noqa: PLR0913, PLR0914
+def main(  # noqa: PLR0913, PLR0914, PLR0915
     *,
     run_name: str = "olmo3_sota_150m_3b_v4",
     corpus_subdir: str = "scaling_v4/sota_v4_21b",
@@ -664,6 +792,7 @@ def main(  # noqa: PLR0913, PLR0914
     eval_checkpoint: str = "",
     eval_run_id: str = "",
     use_yarn_4x: bool = False,
+    extension_only: bool = False,
     smoke: bool = False,
     fresh: bool = False,
 ) -> None:
@@ -724,9 +853,12 @@ def main(  # noqa: PLR0913, PLR0914
         return
 
     main_run = f"{run_name}_main"
-    ext_run = f"{run_name}_ext"
-    for phase, p_run, target, seq_len, mb, ga, cd_s, cd_len, init_res, reset_c, yarn_flag in (
-        ("main", main_run, _MAIN_STEPS, 512, 64, 2, None, 0, None, False, False),
+    ext_run = f"{run_name}_ext_yarn4x" if use_yarn_4x else f"{run_name}_ext"
+    eval_rid = f"{run_name}_3b_cooled_yarn4x" if use_yarn_4x else f"{run_name}_3b_cooled"
+    phases: list[tuple[str, str, int, int, int, int, int | None, int, str | None, bool, bool]] = []
+    if not extension_only:
+        phases.append(("main", main_run, _MAIN_STEPS, 512, 64, 2, None, 0, None, False, False))
+    phases.append(
         (
             "extension",
             ext_run,
@@ -739,8 +871,9 @@ def main(  # noqa: PLR0913, PLR0914
             f"{main_run}/resume_latest.pt",
             True,
             use_yarn_4x,
-        ),
-    ):
+        )
+    )
+    for phase, p_run, target, seq_len, mb, ga, cd_s, cd_len, init_res, reset_c, yarn_flag in phases:
         res_rel = init_res
         use_auto = not fresh
         rc = reset_c
@@ -780,9 +913,9 @@ def main(  # noqa: PLR0913, PLR0914
     rep = eval_olmo3_public.remote(
         f"{ext_run}/step_{_MAIN_STEPS + _EXT_STEPS:06d}.pt",
         f"{corpus_subdir}/tokenizer.json",
-        f"{run_name}_3b_cooled",
+        eval_rid,
     )
-    out_dir = Path("results/public_evals") / f"{run_name}_3b_cooled"
+    out_dir = Path("results/public_evals") / eval_rid
     out_dir.mkdir(parents=True, exist_ok=True)
     _ = (out_dir / "report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
     _ = sys.stdout.write(f"[olmo3] COMPLETE -> {out_dir / 'report.json'}\n")

@@ -648,6 +648,8 @@ class CudaGraphStepRunner:
         self._grad_accum_steps = grad_accum_steps
         self._static_xb = sample_batch[0].clone()
         self._static_yb = sample_batch[1].clone()
+        self._pin_xb = torch.empty(sample_batch[0].shape, dtype=sample_batch[0].dtype, pin_memory=True)
+        self._pin_yb = torch.empty(sample_batch[1].shape, dtype=sample_batch[1].dtype, pin_memory=True)
         scale = 1.0 / float(grad_accum_steps)
         dev = self._static_xb.device
         side = torch.cuda.Stream(device=dev)
@@ -680,10 +682,17 @@ class CudaGraphStepRunner:
             self._static_accum_loss = None
 
     def _copy_inputs(self, xb: Tensor, yb: Tensor) -> None:
-        # Strided CPU windows have one extra token per row. Pack on the host
-        # so copy_ can DMA straight into each contiguous captured buffer.
-        _ = self._static_xb.copy_(xb if xb.is_cuda else xb.contiguous(), non_blocking=True)
-        _ = self._static_yb.copy_(yb if yb.is_cuda else yb.contiguous(), non_blocking=True)
+        # Stage host batches through reusable pinned buffers so H2D copy runs as true async DMA.
+        if xb.is_cuda:
+            _ = self._static_xb.copy_(xb, non_blocking=True)
+        else:
+            _ = self._pin_xb.copy_(xb)
+            _ = self._static_xb.copy_(self._pin_xb, non_blocking=True)
+        if yb.is_cuda:
+            _ = self._static_yb.copy_(yb, non_blocking=True)
+        else:
+            _ = self._pin_yb.copy_(yb)
+            _ = self._static_yb.copy_(self._pin_yb, non_blocking=True)
 
     def forward_backward(self, xb: Tensor, yb: Tensor) -> Tensor:
         """Copy single batch into static GPU buffers, replay captured forward+backward, return loss."""

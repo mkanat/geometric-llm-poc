@@ -718,6 +718,9 @@ class _SegmentRuntime:
     dev: torch.device
     gpu_actual: str
     init_emb: Tensor
+    update_graph: torch.cuda.CUDAGraph | None = None
+    update_grad_norm: Tensor | None = None
+    eager_opt_steps_done: int = 0
 
 
 def _load_sharded_v4_corpus(
@@ -855,6 +858,8 @@ def _execute_step_update(
     spec: ScalingJobSpec,
     step_idx: int,
     cursor: int,
+    *,
+    count_eods: bool = True,
 ) -> tuple[Tensor, Tensor, float, int, int]:
     lr_now = wsd_lr(step_idx, rt.schedule)
     for group in rt.opt.param_groups:
@@ -882,12 +887,33 @@ def _execute_step_update(
             reader_mode=spec.batch_reader_mode,
         )
     eod_id = rt.manifest.eod_token_id
-    eod_count = sum(int((xb == eod_id).sum().item()) for xb, _ in microbatches)
+    eod_count = (
+        sum(int((xb == eod_id).sum().item()) for xb, _ in microbatches) if count_eods else 0
+    )
     if rt.graph_runner is not None:
         loss_t = rt.graph_runner.forward_backward_accum(microbatches)
     else:
         loss_t = eager_accum_step(rt.loss_fn, rt.opt, microbatches, rt.dev)
-    grad_norm_t = clip_and_step_optimizer(rt.opt, rt.trainable_params, spec.grad_clip)
+    can_replay_update = (
+        rt.graph_runner is not None
+        and spec.fast_hopper
+        and rt.eager_opt_steps_done >= 2
+        and lr_now == spec.peak_lr
+    )
+    if can_replay_update:  # pragma: no cover - CUDA Graph optimizer replay on Hopper
+        if rt.update_graph is None:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                rt.update_grad_norm = clip_and_step_optimizer(
+                    rt.opt, rt.trainable_params, spec.grad_clip
+                )
+            rt.update_graph = g
+        rt.update_graph.replay()
+        assert rt.update_grad_norm is not None  # noqa: S101
+        grad_norm_t = rt.update_grad_norm
+    else:
+        grad_norm_t = clip_and_step_optimizer(rt.opt, rt.trainable_params, spec.grad_clip)
+        rt.eager_opt_steps_done += 1
     return loss_t, grad_norm_t, lr_now, next_cursor, eod_count
 
 
@@ -1125,7 +1151,16 @@ def run_scaling_segment(
 
         for step in range(start_step + 1, end_target + 1):
             loss_t, grad_norm_t, lr_now, st.data_cursor, eod_count = _execute_step_update(
-                rt, spec, step - 1, st.data_cursor
+                rt,
+                spec,
+                step - 1,
+                st.data_cursor,
+                count_eods=(
+                    step == 1
+                    or step % spec.eval_every == 0
+                    or step in spec.milestone_steps
+                    or step == end_target
+                ),
             )
             st.global_step = step
             st.tokens_seen += toks_per_step

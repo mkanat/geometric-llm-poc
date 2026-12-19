@@ -1,0 +1,354 @@
+"""Parallel ARO-only dimension sweep on Modal H100 (`scaling_v4/sota_v4_21b`, ~150M matched params).
+
+Implements the 5-way Codex-audited dimension sweep (`tmp/codex_spatial_dim_advice.md` and
+`tmp/codex_dim_math_check.md`) using identical `sota_v4_21b` `L=512` batches, Muon+AdamW,
+`4,500` constant-LR main steps + `500` linear WSD cooldown steps (`5,000` steps = `327.68M` tokens
+per arm), and logs DEV BPB, throughput, peak VRAM, grad stability, and embedding participation ratio.
+
+Usage:
+  uv run python tools/modal_dim_sweep.py --verify-local
+  uv run modal run tools/modal_dim_sweep.py --run-name aro_dim_sweep_v1
+  uv run modal run tools/modal_dim_sweep.py --run-name aro_dim_sweep_v1 --arms A,C,E
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import cast
+
+import modal
+import torch
+
+from aro.data.scaling_corpus import atomic_write_json
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.checkpoint import load_checkpoint
+from aro.train import modal_train as mt
+from aro.train.scaling_runner import ScalingJobSpec
+from aro.train.train_lm import measure_lm_sim_invariance
+
+app = modal.App("aro-dim-sweep")
+_image = mt.build_modal_image()
+_data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=False)
+_runs_vol = modal.Volume.from_name(mt.RUNS_VOLUME_NAME, create_if_missing=True, version=2)
+
+
+def build_sweep_arms(*, vocab_size: int = 49_152, eod_token_id: int = 0) -> dict[str, tuple[str, AROLMConfig]]:
+    """Return the 5 Codex-audited ~150M ARO-only dimension-sweep configurations."""
+
+    def _cfg(  # noqa: PLR0913
+        *,
+        c: int,
+        n: int,
+        k: int,
+        layers: int,
+        scalar: int,
+        ffn: int,
+        m_head: int,
+    ) -> AROLMConfig:
+        return AROLMConfig(
+            vocab_size=vocab_size,
+            eod_token_id=eod_token_id,
+            max_seq_len=2048,
+            num_channels=c,
+            spatial_dim=n,
+            emergent_frame_dim=k,
+            n_layers=layers,
+            n_heads=4,
+            scalar_dim=scalar,
+            scalar_ffn_hidden_dims=(ffn,) * layers,
+            scalar_metric_head_dims=(m_head,) * layers,
+            time_ruler_mode="rational_subquad",
+            use_bipolar_roles=True,
+            use_spatial_frame=True,
+            attn_kernel="algebraic",
+            attn_weight_norm="algebraic",
+            attn_log2_power=4,
+            gate_mode="algebraic",
+            scalar_ffn_activation="rational_silu",
+            readout_mode="alg_gap",
+            readout_log2_power=7,
+            scalar_separate_qk=True,
+            emergent_frame_method="qr",
+        )
+
+    return {
+        "A": (
+            "ctrl_8x64_14L",
+            _cfg(c=8, n=64, k=64, layers=14, scalar=768, ffn=3072, m_head=96),
+        ),
+        "B": (
+            "spatial_4x128_14L",
+            _cfg(c=4, n=128, k=128, layers=14, scalar=768, ffn=3072, m_head=96),
+        ),
+        "C": (
+            "wide_6x128_k128_14L",
+            _cfg(c=6, n=128, k=128, layers=14, scalar=768, ffn=2688, m_head=96),
+        ),
+        "D": (
+            "wide_6x128_k64_14L",
+            _cfg(c=6, n=128, k=64, layers=14, scalar=768, ffn=2688, m_head=96),
+        ),
+        "E": (
+            "scalar1024_8x64_8L",
+            _cfg(c=8, n=64, k=64, layers=8, scalar=1024, ffn=3968, m_head=128),
+        ),
+    }
+
+
+def _participation_ratio(x: torch.Tensor) -> float:
+    xc = x.float()
+    xc -= xc.mean(dim=0, keepdim=True)
+    cov = xc.T @ xc
+    denom = float(cov.pow(2).sum().item())
+    if denom <= 0.0:
+        return 0.0
+    trace_val = float(cov.diagonal().sum().item())
+    return (trace_val * trace_val) / denom
+
+
+def _embedding_spectra(ckpt_path: Path) -> dict[str, float]:
+    loaded = load_checkpoint(ckpt_path, kind="aro").model
+    assert isinstance(loaded, AROLanguageModel)  # noqa: S101
+    emb = loaded.token_emb.detach().cpu()  # (V, C, N)
+    return {
+        "pr_ch0": round(_participation_ratio(emb[:, 0, :]), 2),
+        "pr_mean_ch": round(_participation_ratio(emb.mean(dim=1)), 2),
+        "pr_flat": round(_participation_ratio(emb.reshape(emb.shape[0], -1)), 2),
+    }
+
+
+@app.function(
+    image=_image,
+    gpu="H100",
+    cpu=mt.DEFAULT_CPU_CORES,
+    memory=int(mt.DEFAULT_MEMORY_GIB * 1024),
+    timeout=7200,
+    retries=0,
+    min_containers=0,
+    scaledown_window=2,
+    volumes={
+        mt.REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
+        mt.REMOTE_RUNS_MOUNT: _runs_vol,
+    },
+)
+def run_sweep_arm(  # noqa: PLR0913
+    arm_key: str,
+    label: str,
+    run_name: str,
+    corpus_subdir: str,
+    model_cfg_dict: dict[str, object],
+    *,
+    main_steps: int = 4500,
+    cooldown_steps: int = 500,
+    peak_lr: float = 5.0e-3,
+    warmup_steps: int = 500,
+    eval_every: int = 500,
+) -> dict[str, object]:
+    """Run one matched 5,000-step (4,500 main + 500 WSD cooldown) arm on Modal H100."""
+    _runs_vol.reload()
+    total_steps = main_steps + cooldown_steps
+    main_run = f"{run_name}_{arm_key}_{label}_main"
+    cool_run = f"{run_name}_{arm_key}_{label}_cool"
+
+    main_spec = ScalingJobSpec(
+        run_name=main_run,
+        model_kind="aro",
+        model_cfg=model_cfg_dict,
+        corpus_subdir=corpus_subdir,
+        corpus_phase="main",
+        target_steps=main_steps,
+        segment_steps=main_steps,
+        microbatch_size=64,
+        grad_accum_steps=2,
+        seq_len=512,
+        peak_lr=peak_lr,
+        min_lr=0.1 * peak_lr,
+        warmup_steps=warmup_steps,
+        cooldown_start_step=None,
+        cooldown_steps=0,
+        weight_decay=0.05,
+        emb_weight_decay=0.0,
+        optimizer_mode="muon_adamw",
+        beta2=0.95,
+        grad_clip=1.0,
+        precision="fp32",
+        seed=42,
+        batch_reader_mode="strided",
+        resume_from=None,
+        reset_data_cursor=False,
+        milestone_steps=(main_steps,),
+        eval_every=eval_every,
+        eval_batches=8,
+        use_cuda_graph=True,
+        use_compile=False,
+        fast_hopper=True,
+        gpu="H100",
+    )
+    r_main = mt.run_modal_scaling_segment.local(
+        asdict(main_spec),
+        data_root=mt.REMOTE_DATA_MOUNT,
+        output_root=mt.REMOTE_RUNS_MOUNT,
+        device="cuda",
+        commit_volume=False,
+    )
+
+    cool_spec = ScalingJobSpec(
+        run_name=cool_run,
+        model_kind="aro",
+        model_cfg=model_cfg_dict,
+        corpus_subdir=corpus_subdir,
+        corpus_phase="main",
+        target_steps=total_steps,
+        segment_steps=cooldown_steps,
+        microbatch_size=64,
+        grad_accum_steps=2,
+        seq_len=512,
+        peak_lr=peak_lr,
+        min_lr=0.1 * peak_lr,
+        warmup_steps=warmup_steps,
+        cooldown_start_step=main_steps,
+        cooldown_steps=cooldown_steps,
+        weight_decay=0.05,
+        emb_weight_decay=0.0,
+        optimizer_mode="muon_adamw",
+        beta2=0.95,
+        grad_clip=1.0,
+        precision="fp32",
+        seed=42,
+        batch_reader_mode="strided",
+        resume_from=f"{main_run}/resume_latest.pt",
+        reset_data_cursor=False,
+        milestone_steps=(total_steps,),
+        eval_every=eval_every,
+        eval_batches=8,
+        use_cuda_graph=True,
+        use_compile=False,
+        fast_hopper=True,
+        gpu="H100",
+    )
+    r_cool = mt.run_modal_scaling_segment.local(
+        asdict(cool_spec),
+        data_root=mt.REMOTE_DATA_MOUNT,
+        output_root=mt.REMOTE_RUNS_MOUNT,
+        device="cuda",
+        commit_volume=False,
+    )
+    _runs_vol.commit()
+
+    ckpt_path = Path(mt.REMOTE_RUNS_MOUNT) / cool_run / f"step_{total_steps:06d}.pt"
+    spectra = _embedding_spectra(ckpt_path) if ckpt_path.is_file() else {}
+    hist = cast("list[dict[str, object]]", r_cool.get("history", []))
+    post_w = [h for h in hist if int(cast("int", h.get("step", 0))) > warmup_steps]
+    max_gn = max((float(cast("float", h.get("max_grad_norm_interval", 0.0))) for h in post_w), default=0.0)
+    clips = sum(int(cast("int", h.get("clipped_steps_interval", 0))) for h in post_w)
+    return {
+        "arm": arm_key,
+        "label": label,
+        "num_params": r_cool["num_params"],
+        "num_embedding_params": r_cool["num_embedding_params"],
+        "num_body_params": r_cool["num_body_params"],
+        "main_dev_nll": round(float(cast("float", r_main["final_dev_nll"])), 5),
+        "main_dev_bpb": round(float(cast("float", r_main["final_dev_bpb"])), 5),
+        "cool_dev_nll": round(float(cast("float", r_cool["final_dev_nll"])), 5),
+        "cool_dev_bpb": round(float(cast("float", r_cool["final_dev_bpb"])), 5),
+        "main_tok_per_s": round(float(cast("float", r_main["tokens_per_sec"])), 1),
+        "cool_tok_per_s": round(float(cast("float", r_cool["tokens_per_sec"])), 1),
+        "peak_vram_mib": round(float(cast("float", r_cool["peak_vram_mib"])), 1),
+        "max_grad_norm_post_warmup": round(max_gn, 4),
+        "clipped_steps_post_warmup": clips,
+        "spectra": spectra,
+        "main_elapsed_s": round(float(cast("float", r_main["elapsed_seconds"])), 1),
+        "cool_elapsed_s": round(float(cast("float", r_cool["elapsed_seconds"])), 1),
+        "history": hist,
+    }
+
+
+def _verify_local() -> None:
+    """Verify exact param counts and FP32 Sim(N) equivariance/invariance for all 5 arms on CPU."""
+    arms = build_sweep_arms()
+    small_arms = build_sweep_arms(vocab_size=256)
+    ids = torch.randint(1, 256, (2, 16), generator=torch.Generator().manual_seed(7))
+    for key, (label, cfg) in arms.items():
+        m_full = AROLanguageModel(cfg)
+        n_tot = sum(p.numel() for p in m_full.parameters())
+        n_emb = m_full.token_emb.numel()
+        del m_full
+        _, small_cfg = small_arms[key]
+        m_small = AROLanguageModel(small_cfg).float().eval()
+        max_err = measure_lm_sim_invariance(m_small, ids)
+        if max_err > 1e-4:
+            raise RuntimeError(f"Sim(N) check failed for arm {key} ({label}): {max_err}")
+        _ = sys.stdout.write(
+            f"[verify] {key} ({label:20s}): total={n_tot:,} emb={n_emb:,} body={n_tot - n_emb:,} "
+            + f"C={cfg.num_channels} N={cfg.spatial_dim} K={cfg.resolved_frame_dim} L={cfg.n_layers} "
+            + f"d={cfg.scalar_dim} sim_err={max_err:.2e}\n"
+        )
+
+
+@app.local_entrypoint()
+def main(  # noqa: PLR0913
+    *,
+    run_name: str = "aro_dim_sweep_v1",
+    corpus_subdir: str = "scaling_v4/sota_v4_21b",
+    arms: str = "A,B,C,D,E",
+    main_steps: int = 4500,
+    cooldown_steps: int = 500,
+    peak_lr: float = 5.0e-3,
+    warmup_steps: int = 500,
+) -> None:
+    """Launch all selected ARO dimension-sweep arms in parallel on Modal H100."""
+    all_arms = build_sweep_arms()
+    chosen = [a.strip().upper() for a in arms.split(",") if a.strip()]
+    for key in chosen:
+        if key not in all_arms:
+            raise ValueError(f"Unknown arm {key!r}; expected subset of {sorted(all_arms)}")
+
+    handles: list[tuple[str, modal.FunctionCall[dict[str, object]]]] = []
+    for key in chosen:
+        label, cfg = all_arms[key]
+        handles.append(
+            (
+                key,
+                run_sweep_arm.spawn(
+                    key,
+                    label,
+                    run_name,
+                    corpus_subdir,
+                    asdict(cfg),
+                    main_steps=main_steps,
+                    cooldown_steps=cooldown_steps,
+                    peak_lr=peak_lr,
+                    warmup_steps=warmup_steps,
+                ),
+            )
+        )
+    _ = sys.stdout.write(
+        f"[dim_sweep] Launched {len(handles)} parallel H100 arms ({','.join(chosen)}), "
+        + f"{main_steps}+{cooldown_steps}={main_steps + cooldown_steps} steps each.\n"
+    )
+    _ = sys.stdout.flush()
+
+    rows: list[dict[str, object]] = []
+    for _, h in handles:
+        res = h.get()
+        rows.append(res)
+        summary = {k: v for k, v in res.items() if k != "history"}
+        _ = sys.stdout.write(f"[dim_sweep/done] {json.dumps(summary)}\n")
+        _ = sys.stdout.flush()
+
+    rows.sort(key=lambda r: float(cast("float", r["cool_dev_bpb"])))
+    out_path = Path("tmp") / f"{run_name}_results.json"
+    _ = atomic_write_json(out_path, {"run_name": run_name, "rows": rows})
+    _ = sys.stdout.write(f"[dim_sweep] COMPLETE (sorted by cool_dev_bpb) -> {out_path}\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    _ = parser.add_argument("--verify-local", action="store_true")
+    ns = parser.parse_args()
+    if cast("bool", ns.verify_local):
+        _verify_local()

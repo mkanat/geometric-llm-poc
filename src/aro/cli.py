@@ -16,22 +16,6 @@ from aro.observer import RelaxOrderConfig, relax_bipolar_ordering
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from aro.models.baselines import StandardGPTBaseline
-
-
-def load_lm_checkpoint(
-    checkpoint_path: Path,
-    *,
-    device: str = "cpu",
-    dtype: torch.dtype | None = None,
-) -> tuple[AROLanguageModel | StandardGPTBaseline, str]:
-    """Transitional alias of `aro.models.checkpoint.load_checkpoint`; delete once callers move.
-
-    Its only remaining callers are in `src/observer/experiments/stories`.
-    """
-    loaded = load_checkpoint(checkpoint_path, device=device, dtype=dtype)
-    return loaded.model, loaded.kind
-
 
 def format_workspace_inspection(
     model: AROLanguageModel,

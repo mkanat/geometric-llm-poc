@@ -25,7 +25,6 @@ py_binary(
     deps = [
         ":observer",
         "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
         "//src/aro/models:checkpoint",
         "@pypi//tokenizers",
         "@pypi//torch",

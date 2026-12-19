@@ -27,7 +27,6 @@ _image = (
         "numpy",
         "tokenizers>=0.23.3,<1.0",
         "tqdm",
-        "httpx",
         "sympy>=1.14",
         "modal>=1.7.0",
         "pytest",

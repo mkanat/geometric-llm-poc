@@ -35,8 +35,16 @@ _image = (
         "pytest-xdist",
         "z3-solver>=5.5.0.0",
     )
-    .add_local_dir(str(_REPO_ROOT / "src"), remote_path="/repo/src")
-    .add_local_dir(str(_REPO_ROOT / "tests"), remote_path="/repo/tests")
+    .add_local_dir(
+        str(_REPO_ROOT / "src"),
+        remote_path="/repo/src",
+        ignore=["**/__pycache__", "**/*.pyc"],
+    )
+    .add_local_dir(
+        str(_REPO_ROOT / "tests"),
+        remote_path="/repo/tests",
+        ignore=["**/__pycache__", "**/*.pyc", "**/.pytest_cache"],
+    )
     .add_local_file(
         str(_REPO_ROOT / "pyproject.toml"), remote_path="/repo/pyproject.toml"
     )

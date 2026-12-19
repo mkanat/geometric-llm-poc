@@ -879,14 +879,21 @@ def test_bf16_rational_ffn_matches_unfused_bf16_projections() -> None:
     w12 = torch.randn(34, 13, device=dev, requires_grad=True)
     w3 = torch.randn(13, 17, device=dev, requires_grad=True)
     grad = torch.randn_like(x)
-    with aro_runtime_mode("stage2b"):
-        ref = scalar_projection(
-            rational_swiglu_packed(scalar_projection(x, w12, bf16=True)), w3, bf16=True
-        )
-        expected = torch.autograd.grad(ref, (x, w12, w3), grad)
-        out = kernels.try_bf16_rational_ffn(x, w12, w3)
-        assert out is not None
-        actual = torch.autograd.grad(out, (x, w12, w3), grad)
+    prev_bf16_red = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    try:
+        with aro_runtime_mode("stage2b"):
+            ref = scalar_projection(
+                rational_swiglu_packed(scalar_projection(x, w12, bf16=True)),
+                w3,
+                bf16=True,
+            )
+            expected = torch.autograd.grad(ref, (x, w12, w3), grad)
+            out = kernels.try_bf16_rational_ffn(x, w12, w3)
+            assert out is not None
+            actual = torch.autograd.grad(out, (x, w12, w3), grad)
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_bf16_red
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
     for got, target in zip(actual, expected, strict=True):
         assert got.dtype == torch.float32

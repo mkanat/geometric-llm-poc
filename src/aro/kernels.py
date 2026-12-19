@@ -287,7 +287,7 @@ def fast_hopper_mode() -> Generator[None]:
             flash_alg_attn_mode(),
             bf16_attn_sv_mode(),
             prefix_scan_mode(),
-            geom_block_fusion_mode(enabled=False),
+            geom_block_fusion_mode(enabled=True),
         ):
             yield
     finally:
@@ -1071,41 +1071,54 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
     gp, ge = torch.empty_like(points), torch.zeros_like(vocab)
     gn, gd, gg = torch.zeros_like(norms), torch.zeros_like(den), torch.zeros_like(gamma)
     total = points.new_zeros(())
-    e_mm = pack_readout(vocab) if gpu else vocab
+    # Match the precision of the fast probability path. Keep norms, minima,
+    # ties, normalizers and all reductions (including dVocab) in FP32.
+    native = (
+        fast_hopper_enabled() and points.dtype == torch.float32
+        and (gpu or points.device.type == "cpu")
+        and size >= 8192 and size % 128 == 0 and vocab.shape[1] % 64 == 0
+    )
+    e_mm = vocab.bfloat16() if native else pack_readout(vocab) if gpu else vocab
+    if native and not gpu:
+        e_mm = e_mm.float()
     for start in range(0, rows, panel):
         sl = slice(start, start + panel)
         x = points[sl]
         fraction = x.shape[0] / rows
         weight = points.new_full((), fraction)
         dot = points.new_empty((x.shape[0], size))
-        x_mm = pack_readout(x) if gpu else x
+        x_mm = x.bfloat16() if native else pack_readout(x) if gpu else x
         if gpu:
             launch_readout_mm(x_mm, e_mm, dot, trans_b=True)
         else:
-            _ = torch.mm(x, vocab.t(), out=dot)
+            _ = torch.mm(x_mm.to(x.dtype), e_mm.to(x.dtype).t(), out=dot)
         inputs = (dot, x.square().sum(1), norms, den, targets[sl], gamma)
         if gpu:
             _record_triton_launch("vocab_nll_fwd")
+            tie_grad = x.new_empty(x.shape[0]) if native else None
             loss, low, z, count = launch_vocab_alg_gap_nll_fwd(
-                inputs, log2_power=power, norm_bias_lambda=bias
+                inputs, log2_power=power, norm_bias_lambda=bias, tie_grad=tie_grad
             )
             _record_triton_launch("vocab_nll_bwd")
             g, px, ne, ds, gs = launch_vocab_alg_gap_nll_bwd(
                 (*inputs, low, z, count),
                 weight,
+                tie_grad=tie_grad,
                 log2_power=power,
                 norm_bias_lambda=bias,
             )
             del inputs, dot
-            g_mm = pack_readout(g)
+            g_mm = g if native else pack_readout(g)
             del g
             launch_readout_mm(g_mm, e_mm, gp[sl])
             launch_readout_mm(g_mm, x_mm, ge, trans_a=True, accumulate=True)
             del g_mm
         else:
             loss, g, px, ne, ds, gs = _panel_reference(inputs, weight, power, bias)
-            _ = torch.mm(g, vocab, out=gp[sl])
-            _ = ge.addmm_(g.t(), x)
+            if native:
+                g = g.bfloat16().float()
+            _ = torch.mm(g, e_mm.to(g.dtype), out=gp[sl])
+            _ = ge.addmm_(g.t(), x_mm.to(g.dtype))
             del inputs, dot, g
         gp[sl] += (2 * px[:, None]) * x
         total += loss * fraction
@@ -1655,6 +1668,7 @@ def can_use_geom_block_fusion(x: Tensor, *, num_ch: int, hid_ch: int, dim_n: int
     """Return whether `x` is eligible for fused Triton `GeometricEquivariantBlock`."""
     return (
         get_geom_block_fusion()
+        and (not fast_hopper_enabled() or (num_ch, hid_ch, dim_n) == (8, 16, 64))
         and _can_use_triton_fp32_cuda(x)
         and x.numel() > 0
         and num_ch <= 16
@@ -1737,6 +1751,10 @@ def try_fused_geom_equiv_block(  # noqa: PLR0914
     else:
         dg1_2d = g1_w.new_empty((0, hid_ch))
         dg2_2d = g1_w.new_empty((0, hid_ch))
+    if fast_hopper_enabled() and (num_ch, hid_ch, dim_n) == (8, 16, 64):
+        # Round only the centered channel operands. The residual and all
+        # geometric statistics remain FP32, including the origin subtraction.
+        vc = vc.bfloat16()
     x_out_3d, cos_2d, nu_2d = _OP_GEOM_BLOCK_FWD(
         x.reshape(bsz * seq_len, num_ch, dim_n),
         vc.reshape(bsz * seq_len, num_ch, dim_n),

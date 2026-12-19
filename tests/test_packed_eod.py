@@ -267,3 +267,35 @@ def test_large_packed_lm_loss_and_master_grads(*, untied: bool) -> None:
     torch.testing.assert_close(loss, ref, rtol=2e-6, atol=1e-5)
     for g, oracle in zip(actual, expected, strict=True):
         torch.testing.assert_close(g, oracle, atol=2e-5, rtol=5e-5)
+
+
+def test_fast_panel_matches_dense_bf16_operands() -> None:
+    """Check FP32 master gradients across the V49k panel tail and strict reload."""
+    seed_all(713)
+    x = torch.randn(23, 64, requires_grad=True)
+    e = torch.randn(49152, 64, requires_grad=True)
+    norms = e.detach().square().sum(1).requires_grad_()
+    den = x.new_tensor(128.0, requires_grad=True)
+    gamma = x.new_tensor(16.0, requires_grad=True)
+    y = torch.randint(49152, (23,))
+    inputs = x, e, norms, den, gamma
+
+    def panel() -> Tensor:
+        return kernels.panel_vocab_nll(
+            x, e, norms, den, targets=y, gamma=gamma, log2_power=7, norm_bias_lambda=0
+        )
+
+    strict = panel()
+    with kernels.fast_hopper_mode():
+        loss = panel()
+        dot = kernels.scalar_projection(x, e, bf16=True)
+        raw = x.square().sum(1, keepdim=True) + norms - 2 * dot
+        reference = alg_gap_nll(raw.clamp_min(0) / den, y, gamma, log2_power=7)
+        actual = torch.autograd.grad(loss, inputs)
+        expected = torch.autograd.grad(reference, inputs)
+    torch.testing.assert_close(loss, reference, atol=2e-5, rtol=2e-6)
+    for a, b in zip(actual, expected, strict=True):
+        assert a.dtype == torch.float32
+        assert torch.isfinite(a).all()
+        torch.testing.assert_close(a, b, atol=2e-6, rtol=0.009)
+    torch.testing.assert_close(strict, panel(), atol=0, rtol=0)

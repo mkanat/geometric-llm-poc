@@ -583,7 +583,10 @@ class CudaGraphStepRunner:
             backward_loss(self._static_first_loss)
         if grad_accum_steps > 1:
             self._accum_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self._accum_graph):
+            # Replays are ordered on the same stream. Keep the first graph's
+            # live loss and gradient buffers, but reuse its activation scratch.
+            pool = self._first_graph.pool() if fast_hopper_enabled() else None
+            with torch.cuda.graph(self._accum_graph, pool=pool):
                 self._static_accum_loss = loss_fn(self._static_xb, self._static_yb) * scale
                 backward_loss(self._static_accum_loss)
         else:

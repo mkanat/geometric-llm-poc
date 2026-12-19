@@ -10,7 +10,13 @@ import torch
 
 from aro import _triton_ops as ops  # noqa: PLC2701
 from aro import kernels
-from aro.geometry import alg_gap_nll
+from aro.geometry import (
+    alg_gap_nll,
+    alg_sigmoid,
+    alg_tanh,
+    bounded_norm_ratio,
+    cosine_sim_dimless,
+)
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -143,3 +149,97 @@ def test_packed_hopper_tile_boundary() -> None:
         t[:, :, :cut] = 1
     for a, b in zip(out, forward(), strict=True):
         torch.testing.assert_close(a[:, :, cut:], b[:, :, cut:], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bias", [0.0, 0.25])
+def test_native_bf16_readout(bias: float) -> None:  # noqa: PLR0914
+    """Check the three native products, fused tie correction and all five derivatives."""
+    gen = torch.Generator(device=_DEVICE).manual_seed(43)
+    x = torch.randn(5, 64, generator=gen, device=_DEVICE).bfloat16()
+    e = torch.randn(8192, 64, generator=gen, device=_DEVICE).bfloat16()
+    # Duplicate a live, non-clamped nearest candidate across vocabulary tiles.
+    e[0] = e[-1] = x[0] * 0.75
+    dot = torch.empty(5, 8192, device=_DEVICE)
+    ops.launch_readout_mm(x, e, dot, trans_b=True)
+    torch.testing.assert_close(dot, x.float() @ e.float().T)
+    args = (
+        dot,
+        x.float().square().sum(1),
+        e.float().square().sum(1),
+        x.new_tensor(128.0, dtype=torch.float32),
+        torch.tensor([0, 8191, 123, 201, 4000], device=_DEVICE),
+        x.new_tensor(12.0, dtype=torch.float32),
+    )
+    weight = dot.new_tensor(0.375)
+    correction = dot.new_empty(5)
+    loss, low, z, ties = ops.launch_vocab_alg_gap_nll_fwd(
+        args, log2_power=7, norm_bias_lambda=bias, tie_grad=correction
+    )
+    assert ties[0] == 2
+    g, px, ne, ds, gs = ops.launch_vocab_alg_gap_nll_bwd(
+        (*args, low, z, ties),
+        weight,
+        log2_power=7,
+        norm_bias_lambda=bias,
+        tie_grad=correction,
+    )
+    ref, grad, *other = kernels._panel_reference(args, weight, 7, bias)  # pyright: ignore[reportPrivateUsage]
+    assert g.dtype == torch.bfloat16
+    for a, b in zip((loss, px, ne, ds, gs), (ref, *other), strict=True):
+        torch.testing.assert_close(a, b, atol=2e-6, rtol=2e-5)
+    assert (g.float() - grad).square().sum().sqrt() < 0.008 * grad.square().sum().sqrt()
+    dx, de = torch.empty_like(x.float()), torch.ones_like(e.float())
+    ops.launch_readout_mm(g, e, dx)
+    ops.launch_readout_mm(g, x, de, trans_a=True, accumulate=True)
+    torch.testing.assert_close(dx, g.float() @ e.float())
+    torch.testing.assert_close(de, 1 + g.float().T @ x.float())
+
+
+def test_fused_hopper_geometry() -> None:  # noqa: PLR0914
+    """Exercise recomputation, residual gain, both gates and zero-length vectors."""
+    gen = torch.Generator(device=_DEVICE).manual_seed(11)
+
+    def sample(*shape: int) -> Tensor:
+        return torch.randn(shape, device=_DEVICE, generator=gen) * 0.2
+
+    x = sample(3, 8, 64)
+    vc = sample(3, 8, 64).bfloat16()
+    vc[0] = 0
+    params = (
+        sample(16, 8),
+        sample(16, 8),
+        sample(8, 16),
+        sample(16),
+        sample(16),
+        sample(16),
+        sample(),
+        sample(3, 16),
+        sample(3, 16),
+    )
+    grads = sample(3, 8, 64), sample(3, 16), sample(3, 16)
+    for t in (vc, *params):
+        _ = t.requires_grad_()
+    actual = kernels._OP_GEOM_BLOCK_FWD(x, vc, *params, True)  # pyright: ignore[reportPrivateUsage]  # noqa: FBT003
+    back = torch.autograd.grad(actual, (vc, *params), grads)
+    w1, w2, w3, a, b, c, scale, dg1, dg2 = params
+
+    def project(w: Tensor, v: Tensor) -> Tensor:
+        return kernels.scalar_projection(
+            v.transpose(1, 2).float(), w, bf16=True
+        ).transpose(1, 2)
+
+    with kernels.fast_hopper_mode():
+        u, k = project(w1, vc), project(w2, vc)
+        cos, nu, nk = cosine_sim_dimless(u, k)
+        g1 = alg_sigmoid(cos.squeeze(-1) * a + b + dg1)
+        g2 = alg_tanh(cos.squeeze(-1) * c + dg2)
+        z = g1.unsqueeze(-1) * u + (g2.unsqueeze(-1) * bounded_norm_ratio(nu, nk)) * k
+        ref = x + scale * project(w3, z), cos.squeeze(-1), nu.squeeze(-1)
+        expected = torch.autograd.grad(ref, (vc, *params), grads)
+    for got, want in zip((*actual, *back), (*ref, *expected), strict=True):
+        error = (got.float() - want.float()).square().sum().sqrt()
+        assert (
+            error
+            <= (0.035 if _INTERPRET else 0.006) * want.float().square().sum().sqrt()
+            + 1e-6
+        )

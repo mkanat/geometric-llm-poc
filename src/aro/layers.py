@@ -539,21 +539,15 @@ class _ScalarAttentionBranch(nn.Module):
         if packed_scalar is None:
             packed_scalar = torch.cat(self.projection_weights(), dim=0).to(s_normed.dtype)
         proj = scalar_projection(s_normed, packed_scalar, bf16=self.bf16 and self.separate_qk)
-        sq = (
-            proj[:, :, :m_total]
-            .view(batch, seq_len, self.n_heads, self.s_metric_head_dim)
-            .permute(0, 2, 1, 3)
-        )
-        sk = (
-            proj[:, :, m_total : 2 * m_total]
-            .view(batch, seq_len, self.n_heads, self.s_metric_head_dim)
-            .permute(0, 2, 1, 3)
-        )
-        sv = (
-            proj[:, :, 2 * m_total :]
-            .view(batch, seq_len, self.n_heads, self.s_head_dim)
-            .permute(0, 2, 1, 3)
-        )
+        # One split backward concatenates the three head gradients directly.
+        # Independent slices would each expand to a zero-filled QKV gradient.
+        if fast_hopper_enabled():
+            q, k, v = torch.split(proj, [m_total, m_total, self.n_heads * self.s_head_dim], dim=-1)
+        else:
+            q, k, v = proj[:, :, :m_total], proj[:, :, m_total : 2 * m_total], proj[:, :, 2 * m_total :]
+        sq = q.view(batch, seq_len, self.n_heads, self.s_metric_head_dim).permute(0, 2, 1, 3)
+        sk = k.view(batch, seq_len, self.n_heads, self.s_metric_head_dim).permute(0, 2, 1, 3)
+        sv = v.view(batch, seq_len, self.n_heads, self.s_head_dim).permute(0, 2, 1, 3)
         if self.qk_rmsnorm:
             sq = _rms_norm_last(sq, eps=1e-6)
             sk = _rms_norm_last(sk, eps=1e-6)
@@ -866,8 +860,10 @@ class MetricGapAttention(nn.Module):
         batch, seq_len, _, dim = x_rel.shape
         m_total = self.n_metric_heads * self.metric_head_ch
         uv = _apply_channel_matrix(torch.cat([self.w_proj, self.w_v], dim=0), x_rel)
-        u_raw = uv[:, :, :m_total]
-        v_ch = uv[:, :, m_total:]
+        if fast_hopper_enabled():
+            u_raw, v_ch = torch.split(uv, [m_total, self.n_heads * self.head_ch], dim=2)
+        else:
+            u_raw, v_ch = uv[:, :, :m_total], uv[:, :, m_total:]
         u = u_raw.view(batch, seq_len, self.n_metric_heads, self.metric_head_ch, dim).permute(
             0, 2, 1, 3, 4
         )

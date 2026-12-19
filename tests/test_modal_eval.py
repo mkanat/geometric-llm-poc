@@ -595,3 +595,32 @@ def test_stage3_strict_babi_requires_official_task_files(
         device="cpu",
     )
     assert _as_dict(no_babi["gpt"])["babi"] == {}
+
+
+def test_stage3_records_swap_controls_that_score_no_groups(
+    eval_workspace: tuple[Path, Path, Path, Path, Path],
+) -> None:
+    """An empty swap control is reported as skipped instead of aborting the whole job."""
+    data_root, _, _, p_j5, _ = eval_workspace
+    s3_cfg = Stage3EvalConfig(
+        corpus_subdir="scaling_v1/tiny_fw",
+        tokenizer_relpath="scaling_v1/tok.json",
+        num_groups=1,
+        lm_windows=2,
+        lm_seq_len=16,
+        babi_max_examples=0,
+        swap_groups=0,
+        num_resamples=8,
+    )
+    res = evaluate_stage3_batch(
+        [{"key": "j5", "ckpt_path": str(p_j5), "run_swaps": True}],
+        data_root=data_root,
+        cfg=s3_cfg,
+        device="cpu",
+    )
+    entry = _as_dict(res["j5"])
+    assert math.isfinite(float(str(entry["dev_lm_nll"])))
+    swaps = _as_dict(entry["swaps"])
+    assert "p2_lex_counterfactual_donor" in swaps
+    for val in swaps.values():
+        assert "skipped all 0 groups" in str(_as_dict(val)["skipped"])

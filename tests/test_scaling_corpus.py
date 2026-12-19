@@ -207,3 +207,56 @@ def test_pack_document_corpus_missing_eod(tmp_path: Path) -> None:
                 tokenizer_path=no_eod_path,
             ),
         )
+
+
+def _packed_mini_corpus(tmp_path: Path) -> Path:
+    tok_path = tmp_path / "tok_lossless.json"
+    _ = repair_lossless_byte_bpe(_train_incomplete_byte_bpe(tmp_path), tok_path)
+    out_dir = tmp_path / "packed"
+    _ = pack_document_corpus(
+        [f"Story {idx}: the little dog saw Mary by the garden." for idx in range(12)],
+        PackedCorpusConfig(
+            output_dir=out_dir,
+            corpus_name="mini",
+            tokenizer_path=tok_path,
+            seq_len=16,
+            max_train_tokens=30,
+            dev_tokens=20,
+            final_tokens=20,
+            min_long_doc_tokens=500,
+            max_long_docs=1,
+        ),
+    )
+    return out_dir
+
+
+def test_pack_document_corpus_rejects_documents_containing_eod(tmp_path: Path) -> None:
+    tok_path = _train_incomplete_byte_bpe(tmp_path)
+    with pytest.raises(ValueError, match="Unexpected EOD inside document 1"):
+        _ = pack_document_corpus(
+            ["The dog saw Mary.", f"The cat {EOD_MARKER} saw Lily."],
+            PackedCorpusConfig(
+                output_dir=tmp_path / "packed",
+                corpus_name="eod_in_doc",
+                tokenizer_path=tok_path,
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    ("token_dtype", "message"),
+    [("int8", "Unknown token dtype"), ("uint32", "Token count or dtype mismatch")],
+)
+def test_verify_corpus_manifest_rejects_wrong_token_dtype(
+    tmp_path: Path, token_dtype: str, message: str
+) -> None:
+    out_dir = _packed_mini_corpus(tmp_path)
+    _ = verify_corpus_manifest(out_dir)
+    manifest_path = out_dir / "manifest.json"
+    raw = cast(
+        "dict[str, object]", json.loads(manifest_path.read_text(encoding="utf-8"))
+    )
+    raw["token_dtype"] = token_dtype
+    _ = manifest_path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        _ = verify_corpus_manifest(out_dir)

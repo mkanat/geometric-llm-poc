@@ -363,6 +363,38 @@ def test_binding_training_batch_targets_are_entailed_by_prompt(
     assert ({"bigger", "smaller"} <= relations_seen) is transitivity
 
 
+@pytest.mark.parametrize("batch", [8, 16])
+def test_binding_inverse_anchors_query_both_directions_in_small_batches(
+    batch: int,
+) -> None:
+    vocab = RelationalVocab.build()
+    xb, _, mask = build_binding_training_batch(
+        vocab,
+        batch,
+        filler_len=0,
+        randomize_filler=False,
+        include_inverse_anchors=True,
+        include_transitivity=False,
+        gen=torch.Generator().manual_seed(3),
+    )
+    anchors: set[tuple[str, str]] = set()
+    for row in range(batch):
+        pos = int(mask[row].nonzero().item())
+        prompt = vocab.decode([int(v) for v in xb[row, : pos + 1]])
+        rel = prompt[-2]
+        if rel in {"north", "south", "partner"}:
+            # Forward queries ask about the subject of the first fact.
+            anchors.add((rel, "fwd" if prompt[-3] == prompt[1] else "rev"))
+    assert {d for _, d in anchors} == {"fwd", "rev"}
+    if batch >= 16:
+        assert anchors == {
+            ("north", "fwd"),
+            ("south", "rev"),
+            ("partner", "fwd"),
+            ("partner", "rev"),
+        }
+
+
 def _check_suite(
     vocab: RelationalVocab,
     pairs: list[CounterfactualPair],

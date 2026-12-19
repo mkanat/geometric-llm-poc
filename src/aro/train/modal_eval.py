@@ -47,6 +47,7 @@ from aro.recursive_mediator import RecursiveRunOptions
 from aro.telemetry import uncapped_ppl
 from aro.train.deep_reasoning_interventions import (
     InterventionSpec,
+    NoScorableGroupsError,
     clone_model_with_overrides,
     run_causal_donor_interventions,
 )
@@ -1212,20 +1213,20 @@ def _eval_stage3_swaps(
     for prefix, suite_obj, pos_tgt, nh in runs:
         tgt = "intermediate" if pos_tgt == "intermediate" else "supporting"
         for ctrl in ctrls:
-            out[f"{prefix}_{ctrl}"] = asdict(
-                run_causal_donor_interventions(
-                    model,
-                    ctx.tok,
-                    suite_obj.groups,
-                    InterventionSpec(
-                        control_kind=ctrl,
-                        round_index=model.cfg.recursive_rounds - 1,
-                        fields_name="all_points",
-                        position_target=tgt,
-                        n_hops=nh,
-                    ),
-                )
+            spec = InterventionSpec(
+                control_kind=ctrl,
+                round_index=model.cfg.recursive_rounds - 1,
+                fields_name="all_points",
+                position_target=tgt,
+                n_hops=nh,
             )
+            try:
+                res = run_causal_donor_interventions(model, ctx.tok, suite_obj.groups, spec)
+            except NoScorableGroupsError as exc:
+                # Record the empty control instead of discarding every other Stage 3 result.
+                out[f"{prefix}_{ctrl}"] = {"skipped": str(exc)}
+            else:
+                out[f"{prefix}_{ctrl}"] = asdict(res)
     return out
 
 

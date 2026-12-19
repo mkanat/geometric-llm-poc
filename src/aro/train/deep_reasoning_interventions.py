@@ -84,6 +84,10 @@ class TraceTelemetrySummary:
     query_referent_identity_acc: float
 
 
+class NoScorableGroupsError(ValueError):
+    """Raised when a causal donor control cannot score any group (every swap was skipped)."""
+
+
 @dataclass(frozen=True, slots=True)
 class InterventionResult:
     """Causal donor intervention summary reporting unconditional and conditional flip rates."""
@@ -463,7 +467,7 @@ def run_causal_donor_interventions(
             f"run_causal_donor_interventions skipped all {len(groups)} groups for "
             + f"control={spec.control_kind!r}, target={eff_target!r}, round_index={spec.round_index}"
         )
-        raise ValueError(msg)
+        raise NoScorableGroupsError(msg)
 
     return InterventionResult(
         control_kind=spec.control_kind,

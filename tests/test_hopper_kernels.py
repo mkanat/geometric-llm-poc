@@ -1740,6 +1740,55 @@ def test_long_packed_fast_isolation(length: int) -> None:
     torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("float_targets", "one integer target"),
+        ("short_targets", "one integer target"),
+        ("narrow_vocab", "matching feature widths"),
+        ("missing_norm", "one norm per vocabulary entry"),
+        ("empty_points", "nonempty points"),
+        ("vector_gamma", "scalar scale and sharpness"),
+        ("fp64_vocab", "share dtype and device"),
+    ],
+)
+def test_panel_vocab_nll_rejects_malformed_inputs(change: str, message: str) -> None:
+    points = torch.randn(3, 4)
+    vocab = torch.randn(10, 4)
+    args: dict[str, Tensor] = {
+        "points": points,
+        "vocab": vocab,
+        "norms": vocab.square().sum(1),
+        "den": torch.tensor(2.0),
+        "targets": torch.tensor([0, 9, 4]),
+        "gamma": torch.tensor(4.0),
+    }
+    bad: dict[str, dict[str, Tensor]] = {
+        "float_targets": {"targets": torch.tensor([0.0, 9.0, 4.0])},
+        "short_targets": {"targets": torch.tensor([0, 9])},
+        "narrow_vocab": {"vocab": vocab[:, :3], "norms": vocab[:, :3].square().sum(1)},
+        "missing_norm": {"norms": vocab.square().sum(1)[:-1]},
+        "empty_points": {
+            "points": points[:0],
+            "targets": torch.zeros(0, dtype=torch.long),
+        },
+        "vector_gamma": {"gamma": torch.tensor([4.0, 4.0])},
+        "fp64_vocab": {"vocab": vocab.double()},
+    }
+    args |= bad[change]
+    with pytest.raises(ValueError, match=message):
+        _ = kernels.panel_vocab_nll(
+            args["points"],
+            args["vocab"],
+            args["norms"],
+            args["den"],
+            targets=args["targets"],
+            gamma=args["gamma"],
+            log2_power=7,
+            norm_bias_lambda=0.0,
+        )
+
+
 def test_compiled_panel_readout_gradients() -> None:
     seed_all(997)
     x = torch.randn(23, 8, requires_grad=True)

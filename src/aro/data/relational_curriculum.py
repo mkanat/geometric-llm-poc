@@ -170,7 +170,9 @@ def build_binding_training_batch(
             use_sym = b_idx % 8 == 6
             rel_fwd = "partner" if use_sym else "north"
             rel_inv = "partner" if use_sym else "south"
-            q_rev = (b_idx // 8) % 2 == 0
+            # Anchor rows cycle (north rev, partner fwd, north fwd, partner rev) so any batch with
+            # two anchor rows already contains both query directions.
+            q_rev = (b_idx // 4) % 4 in {0, 3}
             seq = [
                 "<bos>",
                 ents[0],

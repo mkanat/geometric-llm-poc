@@ -825,6 +825,11 @@ def test_scaling_packed_eod_training(
     model_cfg = _tiny_aro_cfg() | {"eod_token_id": 0}
     spec = _tiny_segment_spec(subdir, model_cfg=model_cfg, segment_steps=1)
     _ = run_scaling_segment(spec, data_root=root, output_root=tmp_path, device="cpu")
+    small_vocab = replace(spec, model_cfg=model_cfg | {"vocab_size": 8})
+    with pytest.raises(ValueError, match="does not cover the packed tokenizer"):
+        _ = run_scaling_segment(
+            small_vocab, data_root=root, output_root=tmp_path, device="cpu"
+        )
     wrong = replace(spec, model_cfg=model_cfg | {"eod_token_id": 1})
     with pytest.raises(ValueError, match="EOD"):
         _ = run_scaling_segment(

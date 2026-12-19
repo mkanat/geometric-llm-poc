@@ -15,6 +15,7 @@ from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.recursive_mediator import RecursiveRunOptions
 from aro.train.deep_reasoning_interventions import (
     InterventionSpec,
+    NoScorableGroupsError,
     clone_model_with_overrides,
     collect_trace_telemetry,
     run_causal_donor_interventions,
@@ -329,7 +330,7 @@ def test_matched_span_donor_falls_back_when_no_exact_span_match(
     assert (
         run_causal_donor_interventions(model, tok, (g0, diff_span), spec).n_total == 2
     )
-    # No declared-length match at all: the next group's first example is used.
+    # No declared-length match at all: a donor with a target span is aligned instead.
     diff_len = replace(
         g0,
         group_id="g1_diff_len",
@@ -346,7 +347,9 @@ def test_unrelated_controls_score_real_variable_length_suites(
     tok, model, groups = donor_setup
     # The real `donor_setup` groups have distinct token lengths (81 vs 70); unrelated controls
     # must align donor target spans and score every group instead of skipping all of them.
-    assert len({len(tok.encode(g.examples[0].prompt).ids) for g in groups}) == len(groups)
+    assert len({len(tok.encode(g.examples[0].prompt).ids) for g in groups}) == len(
+        groups
+    )
     cases: tuple[tuple[ControlKind, InterventionTarget], ...] = (
         ("unrelated_matched_role", "supporting"),
         ("unrelated_matched_span", "supporting"),
@@ -414,4 +417,32 @@ def test_causal_donor_raises_when_all_groups_skipped_and_allows_partial_skips(
             tok,
             (g_len_mismatch,),
             InterventionSpec("counterfactual_donor", 0, "all_points", "supporting"),
+        )
+
+
+def test_unrelated_control_without_alignable_donor_span_scores_nothing(
+    donor_setup: tuple[Tokenizer, AROLanguageModel, tuple[CounterfactualGroup, ...]],
+) -> None:
+    tok, model, groups = donor_setup
+    g0 = groups[0]
+    # The only other group has a different length and no supporting span to align against.
+    spanless = replace(
+        g0,
+        group_id="g1_spanless",
+        examples=tuple(
+            replace(
+                e,
+                prompt=e.prompt + " extra words here",
+                total_tokens=e.total_tokens + 99,
+                supporting_token_spans=(),
+            )
+            for e in g0.examples
+        ),
+    )
+    with pytest.raises(NoScorableGroupsError, match="skipped all 2 groups"):
+        _ = run_causal_donor_interventions(
+            model,
+            tok,
+            (g0, spanless),
+            InterventionSpec("unrelated_matched_span", 0, "all_points", "supporting"),
         )

@@ -17,11 +17,12 @@ from aro.data.corpus import (
     prepare_corpus,
     train_bpe_tokenizer,
 )
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.train.train_lm import (
     LMTrainConfig,
     build_matched_lm_pair,
+    evaluate_lm,
     load_token_tensor,
     train_language_model,
 )
@@ -255,3 +256,90 @@ def test_prepare_corpus_external_tokenizer(tmp_path: Path) -> None:
     assert artifacts.vocab_size == 65537
     data = load_token_tensor(artifacts.train_bin)
     torch.testing.assert_close(data.long(), torch.full((3,), 65536))
+
+
+def _write_u32(path: Path, values: list[int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_bytes(b"".join(v.to_bytes(4, "little") for v in values))
+
+
+def test_load_token_tensor_uses_recorded_dtype(tmp_path: Path) -> None:
+    values = [70000, 1, 65536]
+    from_manifest = tmp_path / "packed" / "train.bin"
+    _write_u32(from_manifest, values)
+    _ = (from_manifest.parent / "manifest.json").write_text(
+        json.dumps({"token_dtype": "uint32"}), encoding="utf-8"
+    )
+    from_sidecar = tmp_path / "raw" / "train.bin"
+    _write_u32(from_sidecar, values)
+    _ = from_sidecar.with_suffix(".bin.dtype").write_text("uint32", encoding="ascii")
+    for path in (from_manifest, from_sidecar):
+        assert torch.equal(load_token_tensor(path).long(), torch.tensor(values))
+    # Unversioned data keeps the historical uint16 interpretation.
+    legacy = tmp_path / "legacy" / "train.bin"
+    _write_u32(legacy, [3, 4])
+    assert torch.equal(load_token_tensor(legacy).long(), torch.tensor([3, 0, 4, 0]))
+
+
+def test_load_token_tensor_rejects_unknown_dtype_and_truncated_files(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "train.bin"
+    _ = path.write_bytes(b"\x01\x00\x02")
+    with pytest.raises(ValueError, match="Unsupported token dtype"):
+        _ = load_token_tensor(path, token_dtype="int8")  # noqa: S106
+    with pytest.raises(ValueError, match="Truncated token file"):
+        _ = load_token_tensor(path)
+
+
+def test_evaluate_lm_large_vocab_aro_matches_full_log_prob_loss(tmp_path: Path) -> None:
+    _ = torch.default_generator.manual_seed(0)
+    model = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=5000,
+            spatial_dim=4,
+            num_channels=8,
+            n_layers=1,
+            n_heads=2,
+            max_seq_len=16,
+            readout_mode="alg_gap",
+        )
+    )
+    seq_len = 12
+    # A split of exactly seq_len + 1 tokens leaves one window, so every batch row is known.
+    data = torch.randint(0, 5000, (seq_len + 1,))
+    cfg = LMTrainConfig(
+        train_bin=tmp_path / "unused.bin",
+        val_bin=tmp_path / "unused.bin",
+        tokenizer_path=tmp_path / "unused.json",
+        checkpoint_path=tmp_path / "unused.pt",
+        seq_len=seq_len,
+        batch_size=2,
+        eval_batches=2,
+        device="cpu",
+    )
+    loss = evaluate_lm(model, data, cfg)
+    with torch.no_grad():
+        x = data[:-1].unsqueeze(0).expand(2, -1)
+        y = data[1:].unsqueeze(0).expand(2, -1)
+        log_probs = model.forward(x)
+        expected = compute_lm_loss(
+            log_probs.reshape(-1, 5000), y.reshape(-1), already_log_probs=True
+        )
+    assert loss == pytest.approx(float(expected), rel=1e-5)
+
+
+def test_prepare_corpus_accepts_its_own_cached_tokenizer(tmp_path: Path) -> None:
+    for split in ("train", "val"):
+        _ = (tmp_path / f"{split}.txt").write_text(_SAMPLE_TEXT, encoding="utf-8")
+    first = prepare_corpus(CorpusConfig(data_dir=tmp_path, vocab_size=64))
+    tok_bytes = first.tokenizer_path.read_bytes()
+    train_bytes = first.train_bin.read_bytes()
+    first.train_bin.unlink()
+    second = prepare_corpus(
+        CorpusConfig(
+            data_dir=tmp_path, vocab_size=64, tokenizer_path=first.tokenizer_path
+        )
+    )
+    assert second.tokenizer_path.read_bytes() == tok_bytes
+    assert second.train_bin.read_bytes() == train_bytes

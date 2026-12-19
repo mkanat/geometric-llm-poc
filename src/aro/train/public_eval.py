@@ -18,6 +18,7 @@ Usage:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import importlib
 import json
@@ -220,17 +221,32 @@ def _prepare_spans(
     return prepared
 
 
-def _score_batch(
+@dataclass(frozen=True, slots=True)
+class _SpanDetail:
+    pred_ids: list[int]
+    top_k: list[tuple[int, float]]
+
+
+def encode_predictions_jsonl_gz(rows: Sequence[JsonObject]) -> bytes:
+    """Serialize per-example prediction records as compact UTF-8 gzipped JSONL."""
+    lines = "\n".join(json.dumps(row, separators=(",", ":")) for row in rows)
+    payload = f"{lines}\n".encode() if lines else b""
+    return gzip.compress(payload, compresslevel=6)
+
+
+def _score_batch(  # noqa: PLR0914
     model: AROLanguageModel,
     batch: Sequence[_PreparedSpan],
     device: torch.device,
-) -> list[tuple[int, float, bool]]:
+    *,
+    capture_details: bool = False,
+) -> list[tuple[int, float, bool, _SpanDetail | None]]:
     xs = [torch.tensor(item.full_ids[:-1], dtype=torch.long) for item in batch]
     x = torch.nn.utils.rnn.pad_sequence(xs, batch_first=True, padding_value=0).to(
         device
     )
     lp = _model_log_probs(model, x)
-    rows: list[tuple[int, float, bool]] = []
+    rows: list[tuple[int, float, bool, _SpanDetail | None]] = []
     for row_i, item in enumerate(batch):
         targets = item.full_ids[item.start :]
         pos_start = item.start - 1
@@ -242,20 +258,34 @@ def _score_batch(
         if not math.isfinite(total_lp):
             msg = f"nonfinite log-prob at item {item.orig_idx}"
             raise ValueError(msg)
+        argmax_ids = slice_lp.argmax(dim=-1)
+        detail: _SpanDetail | None = None
+        if capture_details:
+            k = min(5, int(slice_lp.shape[-1]))
+            top_lp, top_idx = slice_lp[0].topk(k)
+            top_k = [
+                (int(top_idx[j].item()), math.exp(float(top_lp[j].item())))
+                for j in range(k)
+            ]
+            detail = _SpanDetail(
+                pred_ids=[int(argmax_ids[j].item()) for j in range(len(targets))],
+                top_k=top_k,
+            )
         rows.append(
-            (item.orig_idx, total_lp, bool(torch.equal(slice_lp.argmax(dim=-1), tgt)))
+            (item.orig_idx, total_lp, bool(torch.equal(argmax_ids, tgt)), detail)
         )
     return rows
 
 
 @torch.no_grad()
-def score_token_spans(
+def score_token_spans(  # noqa: PLR0913
     model: AROLanguageModel,
     spans: Sequence[tuple[list[int], int]],
     *,
     max_batch_tokens: int = 16_384,
     max_batch_size: int = 64,
     max_context_tokens: int = 1024,
+    details_out: list[_SpanDetail | None] | None = None,
 ) -> tuple[list[float], list[bool]]:
     """Score log-prob sum and greedy exact-match over each ``(full_ids, start)`` span."""
     if min(max_batch_tokens, max_batch_size, max_context_tokens) <= 0:
@@ -267,6 +297,10 @@ def score_token_spans(
     prepared = _prepare_spans(spans, max_context_tokens)
     sums_out = [0.0] * len(spans)
     exact_out = [False] * len(spans)
+    capture_details = details_out is not None
+    if details_out is not None:
+        details_out.clear()
+        details_out.extend([None] * len(spans))
 
     cursor = 0
     while cursor < len(prepared):
@@ -279,20 +313,26 @@ def score_token_spans(
             batch.append(prepared[cursor])
             max_inp = next_max
             cursor += 1
-        for orig_idx, total_lp, matched in _score_batch(model, batch, device):
+        for orig_idx, total_lp, matched, detail in _score_batch(
+            model, batch, device, capture_details=capture_details
+        ):
             sums_out[orig_idx] = total_lp
             exact_out[orig_idx] = matched
+            if details_out is not None:
+                details_out[orig_idx] = detail
 
     return sums_out, exact_out
 
 
 @torch.no_grad()
-def evaluate_choice_task(
+def evaluate_choice_task(  # noqa: PLR0913, PLR0914
     model: AROLanguageModel,
     tok: Tokenizer,
     examples: Sequence[ChoiceExample],
     *,
     max_batch_tokens: int = 16_384,
+    task: str = "",
+    predictions_out: list[JsonObject] | None = None,
 ) -> JsonObject:
     """Evaluate a multiple-choice task on acc, byte-normalized acc_norm, and gold BPB."""
     if not examples:
@@ -307,19 +347,48 @@ def evaluate_choice_task(
 
     correct_raw = correct_norm = gold_tok = gold_bytes = cursor = 0
     gold_nll_sum = 0.0
-    for ex in examples:
+    for idx, ex in enumerate(examples):
         k = len(ex.choices)
         cand_lp = log_probs[cursor : cursor + k]
+        cand_bytes = flat_bytes[cursor : cursor + k]
+        cand_norm = [lp / b for lp, b in zip(cand_lp, cand_bytes, strict=True)]
 
-        correct_raw += int(max(range(k), key=lambda i: cand_lp[i]) == ex.answer)
-        correct_norm += int(
-            max(range(k), key=lambda i: cand_lp[i] / flat_bytes[cursor + i])
-            == ex.answer
-        )
+        pred_raw = max(range(k), key=lambda i: cand_lp[i])
+        pred_norm = max(range(k), key=lambda i: cand_norm[i])
+        correct_raw += int(pred_raw == ex.answer)
+        correct_norm += int(pred_norm == ex.answer)
         g_idx = cursor + ex.answer
         gold_nll_sum += -log_probs[g_idx]
         gold_tok += len(flat_spans[g_idx][0]) - flat_spans[g_idx][1]
         gold_bytes += flat_bytes[g_idx]
+        if predictions_out is not None:
+            sorted_raw = sorted(cand_lp, reverse=True)
+            sorted_norm = sorted(cand_norm, reverse=True)
+            other_raw = sorted_raw[1] if pred_raw == ex.answer and k > 1 else sorted_raw[0]
+            other_norm = sorted_norm[1] if pred_norm == ex.answer and k > 1 else sorted_norm[0]
+            predictions_out.append(
+                {
+                    "task": task,
+                    "kind": "choice",
+                    "index": idx,
+                    "prompt": ex.prompt,
+                    "suffix": ex.suffix,
+                    "choices": list(ex.choices),
+                    "answer": ex.answer,
+                    "log_probs": [round(v, 6) for v in cand_lp],
+                    "bytes": list(cand_bytes),
+                    "norm_scores": [round(v, 6) for v in cand_norm],
+                    "pred_raw": pred_raw,
+                    "pred_norm": pred_norm,
+                    "correct_raw": pred_raw == ex.answer,
+                    "correct_norm": pred_norm == ex.answer,
+                    "gold_bpb": round(
+                        -cand_lp[ex.answer] / (math.log(2.0) * cand_bytes[ex.answer]), 6
+                    ),
+                    "margin_raw": round(cand_lp[ex.answer] - other_raw, 6),
+                    "margin_norm": round(cand_norm[ex.answer] - other_norm, 6),
+                }
+            )
         cursor += k
 
     return {
@@ -341,6 +410,7 @@ def evaluate_lambada(
     examples: Sequence[LambadaExample],
     *,
     max_batch_tokens: int = 16_384,
+    predictions_out: list[JsonObject] | None = None,
 ) -> JsonObject:
     """Evaluate LAMBADA exact greedy last-word accuracy, NLL, PPL, and UTF-8 BPB."""
     if not examples:
@@ -348,9 +418,36 @@ def evaluate_lambada(
         raise ValueError(msg)
     spans = [encode_continuation_span(tok, ex.prompt, ex.target) for ex in examples]
     n_bytes = [continuation_utf8_bytes(ex.target) for ex in examples]
+    details: list[_SpanDetail | None] | None = [] if predictions_out is not None else None
     log_probs, exact_matches = score_token_spans(
-        model, spans, max_batch_tokens=max_batch_tokens
+        model, spans, max_batch_tokens=max_batch_tokens, details_out=details
     )
+    if predictions_out is not None and details is not None:
+        for idx, ex in enumerate(examples):
+            det = details[idx]
+            if det is None:  # pragma: no cover - every scored span fills its detail
+                raise RuntimeError(f"missing span detail at index {idx}")
+            predictions_out.append(
+                {
+                    "task": "lambada_openai",
+                    "kind": "lambada",
+                    "index": idx,
+                    "prompt": ex.prompt,
+                    "target": ex.target,
+                    "pred_text": tok.decode(det.pred_ids),
+                    "correct": exact_matches[idx],
+                    "log_prob": round(log_probs[idx], 6),
+                    "bpb": round(
+                        -log_probs[idx] / (math.log(2.0) * n_bytes[idx]), 6
+                    ),
+                    "target_tokens": len(spans[idx][0]) - spans[idx][1],
+                    "target_bytes": n_bytes[idx],
+                    "top5": [
+                        {"token": tok.decode([tid]), "prob": round(prob, 5)}
+                        for tid, prob in det.top_k
+                    ],
+                }
+            )
 
     total_nll = -sum(log_probs)
     total_tokens = sum(len(full) - start for full, start in spans)
@@ -403,13 +500,15 @@ def _long_length_metrics(
 
 
 @torch.no_grad()
-def evaluate_long_lm_texts(
+def evaluate_long_lm_texts(  # noqa: PLR0913
     model: AROLanguageModel,
     tok: Tokenizer,
     texts: Sequence[str],
     *,
     lengths: tuple[int, ...] = (128, 256, 512, 1024),
     tail_tokens: int = 32,
+    task: str = "wikitext103",
+    predictions_out: list[JsonObject] | None = None,
 ) -> JsonObject:
     """Matched-target zero-shot long-context BPB/NLL/PPL.
 
@@ -422,15 +521,20 @@ def evaluate_long_lm_texts(
         (tok.encode(text, add_special_tokens=False).ids for text in texts),
         lengths,
         tail_tokens,
+        task=task,
+        predictions_out=predictions_out,
     )
 
 
-def _evaluate_long_ids(
+def _evaluate_long_ids(  # noqa: PLR0913
     model: AROLanguageModel,
     tok: Tokenizer,
     documents: Iterable[list[int]],
     lengths: tuple[int, ...],
     tail_tokens: int,
+    *,
+    task: str = "wikitext103",
+    predictions_out: list[JsonObject] | None = None,
 ) -> JsonObject:
     if not lengths or min(lengths) <= 0 or tail_tokens <= 0:
         msg = "context and tail lengths must be positive"
@@ -457,6 +561,32 @@ def _evaluate_long_ids(
         witness_off=True,
         require_fp32=True,
     )
+    if predictions_out is not None:
+        max_ctx = max(lengths)
+        for doc_idx, span in enumerate(eligible):
+            doc_bytes = sum(byte_lengths[i] for i in span[-tail_tokens:])
+            per_len: dict[str, dict[str, float]] = {}
+            for length, sc in zip(lengths, scored, strict=True):
+                nll_sum = float(sc.intact.item(doc_idx))
+                nll = nll_sum / tail_tokens
+                per_len[str(length)] = {
+                    "nll": round(nll, 6),
+                    "ppl": round(uncapped_ppl(nll), 4),
+                    "bpb": round(nll_sum / (math.log(2.0) * doc_bytes), 6),
+                }
+            ctx_ids = span[-min(len(span), max_ctx + tail_tokens) : -tail_tokens]
+            predictions_out.append(
+                {
+                    "task": task,
+                    "kind": "long_lm",
+                    "index": doc_idx,
+                    "context_preview": tok.decode(ctx_ids),
+                    "tail_text": tok.decode(span[-tail_tokens:]),
+                    "tail_tokens": tail_tokens,
+                    "tail_bytes": doc_bytes,
+                    "lengths": per_len,
+                }
+            )
     return {
         "n_docs": len(eligible),
         "tail_tokens_per_doc": tail_tokens,
@@ -669,19 +799,31 @@ def _score_single_task(
     tok: Tokenizer,
     task: str,
     items: Sequence[JsonObject],
+    *,
+    predictions_out: list[JsonObject] | None = None,
 ) -> JsonObject:
     if task == "lambada_openai":
         lambada_exs = [
             LambadaExample(str(r["prompt"]), str(r["target"])) for r in items
         ]
-        return evaluate_lambada(model, tok, lambada_exs)
+        return evaluate_lambada(
+            model, tok, lambada_exs, predictions_out=predictions_out
+        )
     if task == "pg19":
         docs = (cast("list[int]", r["token_ids"]) for r in items)
-        return _evaluate_long_ids(model, tok, docs, (128, 256, 512, 1024), 32)
+        return _evaluate_long_ids(
+            model, tok, docs, (128, 256, 512, 1024), 32, task="pg19", predictions_out=predictions_out
+        )
     if task == "wikitext103":
         texts = [str(r["text"]) for r in items]
         return evaluate_long_lm_texts(
-            model, tok, texts, lengths=(128, 256, 512, 1024), tail_tokens=32
+            model,
+            tok,
+            texts,
+            lengths=(128, 256, 512, 1024),
+            tail_tokens=32,
+            task="wikitext103",
+            predictions_out=predictions_out,
         )
     choice_exs = [
         ChoiceExample(
@@ -692,7 +834,9 @@ def _score_single_task(
         )
         for r in items
     ]
-    return evaluate_choice_task(model, tok, choice_exs)
+    return evaluate_choice_task(
+        model, tok, choice_exs, task=task, predictions_out=predictions_out
+    )
 
 
 def _load_verified_tokenizer(
@@ -729,7 +873,7 @@ def _load_verified_tokenizer(
         mt.REMOTE_RUNS_MOUNT: runs_vol,
     },
 )
-def run_public_eval_remote(request: JsonObject) -> JsonObject:
+def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914
     """Execute the public benchmark suite on an ephemeral GPU in strict FP32."""
     t0 = time.monotonic()
     runs_vol.reload()
@@ -747,6 +891,8 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:
     results: dict[str, JsonObject] = {}
     task_shas: dict[str, str] = {}
     max_examples = int(str(request.get("max_examples", 0)))
+    save_predictions = bool(request.get("save_predictions", False))
+    all_preds: list[JsonObject] | None = [] if save_predictions else None
 
     with (
         highest_precision_scope(),
@@ -764,10 +910,12 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:
                 items, sha = _load_or_cache_task(task, CACHE_DIR)
             task_shas[task] = sha
             subset = items[:max_examples] if max_examples > 0 else items
-            results[task] = _score_single_task(model, tok, task, subset)
+            results[task] = _score_single_task(
+                model, tok, task, subset, predictions_out=all_preds
+            )
             results[task]["elapsed_s"] = round(time.monotonic() - t_task, 2)
 
-    return {
+    report: JsonObject = {
         "ok": True,
         "run_id": str(request["run_id"]),
         "device": torch.cuda.get_device_name(dev),
@@ -781,6 +929,9 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:
         "results": results,
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
+    if all_preds is not None:
+        report["predictions_jsonl_gz"] = encode_predictions_jsonl_gz(all_preds)
+    return report
 
 
 DEFAULT_TASKS_CSV = ",".join(DEFAULT_TASKS)
@@ -794,6 +945,8 @@ def main(  # noqa: PLR0913, PLR0917
     tokenizer: str = DEFAULT_TOKENIZER_REL,
     tasks: str = DEFAULT_TASKS_CSV,
     max_examples: int = 0,
+    *,
+    save_predictions: bool = False,
 ) -> None:
     """Modal local entrypoint saving the public benchmark report under results/public_evals/."""
     task_list = [t.strip() for t in tasks.split(",") if t.strip()]
@@ -804,8 +957,12 @@ def main(  # noqa: PLR0913, PLR0917
         "tokenizer": tokenizer,
         "tasks": task_list,
         "max_examples": max_examples,
+        "save_predictions": save_predictions,
     }
     report = run_public_eval_remote.remote(req)
     out_dir = RESULTS_DIR / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
+    preds_gz = report.pop("predictions_jsonl_gz", None)
+    if isinstance(preds_gz, bytes):
+        _ = (out_dir / "predictions.jsonl.gz").write_bytes(preds_gz)
     _ = atomic_write_json(out_dir / "report.json", report)

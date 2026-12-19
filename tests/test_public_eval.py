@@ -512,3 +512,50 @@ def test_pg19_requires_tokenizer_provenance(tmp_path: Path) -> None:
     assert _load_pg19(path, "hash") == (items, pe.stable_digest(items))
     with pytest.raises(ValueError, match="tokenizer_sha256"):
         _ = _load_pg19(path, "other")
+
+
+def test_predictions_out_captures_choice_lambada_and_long_lm(
+    model: AROLanguageModel,
+) -> None:
+    """Per-example prediction capture preserves metrics and encodes compact gzipped JSONL."""
+    import gzip  # noqa: PLC0415
+
+    tok = _byte_level()
+    preds: list[pe.JsonObject] = []
+    choice_res = pe.evaluate_choice_task(
+        model,
+        tok,
+        [pe.ChoiceExample("Q:", (" a", " bb"), 1)],
+        task="sciq",
+        predictions_out=preds,
+    )
+    lam_res = pe.evaluate_lambada(
+        model,
+        tok,
+        [pe.LambadaExample("hello", " world")],
+        predictions_out=preds,
+    )
+    long_res = pe.evaluate_long_lm_texts(
+        model,
+        tok,
+        ["abcdefghij"],
+        lengths=(2, 4),
+        tail_tokens=2,
+        task="wikitext103",
+        predictions_out=preds,
+    )
+    assert choice_res["n_examples"] == 1
+    assert lam_res["n_examples"] == 1
+    assert long_res["n_docs"] == 1
+    assert [p["kind"] for p in preds] == ["choice", "lambada", "long_lm"]
+    assert preds[0]["task"] == "sciq"
+    assert len(cast("list[object]", preds[1]["top5"])) == 5
+    assert set(cast("dict[str, object]", preds[2]["lengths"])) == {"2", "4"}
+
+    raw_gz = pe.encode_predictions_jsonl_gz(preds)
+    decoded = [
+        json.loads(line)
+        for line in gzip.decompress(raw_gz).decode("utf-8").splitlines()
+    ]
+    assert decoded == preds
+    assert gzip.decompress(pe.encode_predictions_jsonl_gz([])) == b""

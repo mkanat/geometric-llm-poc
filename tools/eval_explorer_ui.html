@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ARO Eval Explorer — Eval the Evals</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #131a2e;
+    --panel2: #19223c;
+    --border: #263253;
+    --text: #e6ecff;
+    --muted: #93a3c7;
+    --aro: #818cf8;
+    --olmo: #38bdf8;
+    --good: #34d399;
+    --bad: #fb7185;
+    --warn: #fbbf24;
+    --chip: #1e2948;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.45;
+  }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(11, 16, 32, 0.94); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border); padding: 12px 20px;
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+  }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
+  header h1 span { color: var(--aro); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  select, input, button, textarea {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 13px;
+  }
+  button { cursor: pointer; font-weight: 500; }
+  button:hover { border-color: var(--aro); }
+  button.primary { background: #3730a3; border-color: var(--aro); }
+  main { max-width: 1400px; margin: 0 auto; padding: 16px 20px 60px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; margin-bottom: 14px;
+  }
+  .card.focused { border-color: var(--aro); box-shadow: 0 0 0 1px var(--aro); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 7px 9px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .click-cell { cursor: pointer; border-radius: 4px; transition: background 0.12s; }
+  .click-cell:hover { background: rgba(129, 140, 248, 0.18); text-decoration: underline; }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px;
+    font-weight: 600; margin-right: 4px; letter-spacing: 0.2px;
+  }
+  .b-good { background: rgba(52, 211, 153, 0.18); color: var(--good); border: 1px solid rgba(52, 211, 153, 0.35); }
+  .b-bad { background: rgba(251, 113, 133, 0.18); color: var(--bad); border: 1px solid rgba(251, 113, 133, 0.35); }
+  .b-warn { background: rgba(251, 191, 36, 0.18); color: var(--warn); border: 1px solid rgba(251, 191, 36, 0.35); }
+  .b-aro { background: rgba(129, 140, 248, 0.2); color: var(--aro); border: 1px solid rgba(129, 140, 248, 0.4); }
+  .b-olmo { background: rgba(56, 189, 248, 0.2); color: var(--olmo); border: 1px solid rgba(56, 189, 248, 0.4); }
+  .b-gold { background: rgba(251, 191, 36, 0.25); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.5); }
+  .prompt-box {
+    background: #0d1326; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px; white-space: pre-wrap; word-break: break-word; max-height: 280px; overflow-y: auto;
+    margin: 10px 0;
+  }
+  .blank-hl { background: rgba(251, 191, 36, 0.25); color: #fde68a; padding: 0 4px; border-radius: 3px; font-weight: 700; }
+  .tail-hl { background: rgba(52, 211, 153, 0.18); color: #a7f3d0; padding: 1px 4px; border-radius: 3px; }
+  .bar-wrap { display: flex; align-items: center; gap: 6px; min-width: 110px; }
+  .bar-bg { flex: 1; height: 8px; background: #0d1326; border-radius: 4px; overflow: hidden; }
+  .bar-fill-a { height: 100%; background: var(--aro); }
+  .bar-fill-b { height: 100%; background: var(--olmo); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .filters {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  .audit-bar {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+    margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);
+  }
+  .tag-btn {
+    padding: 4px 9px; font-size: 12px; border-radius: 999px;
+    background: var(--chip); color: var(--muted); border: 1px solid var(--border);
+  }
+  .tag-btn.active { background: rgba(251, 191, 36, 0.2); color: #fde68a; border-color: var(--warn); }
+  .tag-btn.active.good-tag { background: rgba(52, 211, 153, 0.2); color: var(--good); border-color: var(--good); }
+  .note-input { flex: 1; min-width: 220px; padding: 5px 9px; font-size: 12px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .subpanel { background: #0f162b; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .pager { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin: 12px 0; }
+  .kbd {
+    font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 4px; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>ARO</span> Eval Explorer — Eval the Evals</h1>
+  <div class="row">
+    <label class="muted">Model A:
+      <select id="runA"></select>
+    </label>
+    <label class="muted">Model B:
+      <select id="runB"></select>
+    </label>
+    <label class="muted">Metric:
+      <select id="metricMode">
+        <option value="primary">Primary (std per task)</option>
+        <option value="raw">Raw log-prob (acc)</option>
+        <option value="norm">Byte-normalized (acc_norm)</option>
+      </select>
+    </label>
+    <button id="exportAuditBtn" title="Download audit_notes.json">Export Audit JSON</button>
+  </div>
+</header>
+
+<main>
+  <section class="card" id="summarySection">
+    <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+      <strong>Head-to-Head Breakdown (click any count to drill in)</strong>
+      <span class="muted" id="auditSummaryLine"></span>
+    </div>
+    <div style="overflow-x:auto;">
+      <table id="summaryTable">
+        <thead>
+          <tr>
+            <th>Task</th>
+            <th class="num">N</th>
+            <th class="num" style="color:var(--aro)">Model A</th>
+            <th class="num" style="color:var(--olmo)">Model B</th>
+            <th class="num">Δ (A−B)</th>
+            <th class="num">Both ✓</th>
+            <th class="num" style="color:var(--aro)">A Only ✓</th>
+            <th class="num" style="color:var(--olmo)">B Only ✓</th>
+            <th class="num" style="color:var(--bad)">Both ✗</th>
+            <th class="num" style="color:var(--warn)">Raw≠Norm</th>
+            <th class="num">Audited</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="filters">
+    <label class="muted">Task:
+      <select id="taskFilter"></select>
+    </label>
+    <label class="muted">Outcome:
+      <select id="outcomeFilter">
+        <option value="all">All examples</option>
+        <option value="a_wins">Model A won (A ✓, B ✗)</option>
+        <option value="b_wins">Model B won (B ✓, A ✗)</option>
+        <option value="disagree">Models disagree</option>
+        <option value="both_wrong">Both wrong (great for finding bad evals)</option>
+        <option value="both_right">Both right</option>
+        <option value="raw_norm_flip">Raw vs byte-norm flip</option>
+        <option value="audited">Audited (has tags or note)</option>
+        <option value="flagged">Flagged (non-Good tags)</option>
+        <option value="unaudited">Not yet audited</option>
+      </select>
+    </label>
+    <label class="muted">Audit Tag:
+      <select id="tagFilter"><option value="">Any tag</option></select>
+    </label>
+    <label class="muted">Sort:
+      <select id="sortMode">
+        <option value="index">Original index</option>
+        <option value="confident_miss_a">Most confident miss (Model A)</option>
+        <option value="confident_miss_b">Most confident miss (Model B)</option>
+        <option value="a_advantage">Biggest A advantage (BPB / margin)</option>
+        <option value="b_advantage">Biggest B advantage (BPB / margin)</option>
+        <option value="hardest">Hardest / highest gold BPB</option>
+        <option value="random">Random sample (unbiased audit)</option>
+      </select>
+    </label>
+    <input id="searchInput" type="search" placeholder="Search prompt, choice, target, note..." style="min-width:240px; flex:1;" />
+    <button id="reshuffleBtn" title="New random seed">Reshuffle</button>
+    <button id="resetBtn">Reset</button>
+  </section>
+
+  <div class="pager">
+    <div class="row">
+      <button id="prevPage">← Prev</button>
+      <span id="pageInfo" class="muted">Loading...</span>
+      <button id="nextPage">Next →</button>
+    </div>
+    <div class="muted" style="font-size:12px;">
+      Shortcuts: <span class="kbd">j</span>/<span class="kbd">k</span> focus card · <span class="kbd">1</span>–<span class="kbd">7</span> toggle audit tag
+    </div>
+  </div>
+
+  <div id="itemsContainer"></div>
+
+  <div class="pager">
+    <div class="row">
+      <button id="prevPage2">← Prev</button>
+      <span id="pageInfo2" class="muted"></span>
+      <button id="nextPage2">Next →</button>
+    </div>
+  </div>
+</main>
+
+<script>
+const state = {
+  meta: null,
+  runA: '',
+  runB: '',
+  metric: 'primary',
+  task: 'all',
+  outcome: 'all',
+  tag: '',
+  sort: 'index',
+  q: '',
+  seed: 42,
+  offset: 0,
+  limit: 25,
+  total: 0,
+  items: [],
+  focusIdx: 0,
+};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function apiGet(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+async function apiPost(url, body) {
+  const r = await fetch(url, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+function fmtPct(v) { return v == null ? '—' : (v * 100).toFixed(2) + '%'; }
+function fmtNum(v, d=3) { return v == null ? '—' : Number(v).toFixed(d); }
+
+function softmaxProbs(scores) {
+  if (!scores || !scores.length) return [];
+  const mx = Math.max(...scores);
+  const ex = scores.map(s => Math.exp(Math.max(-50, s - mx)));
+  const sum = ex.reduce((a, b) => a + b, 0) || 1;
+  return ex.map(v => v / sum);
+}
+
+async function init() {
+  const meta = await apiGet('/api/meta');
+  state.meta = meta;
+  const runAEl = document.getElementById('runA');
+  const runBEl = document.getElementById('runB');
+  runAEl.innerHTML = meta.runs.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join('');
+  runBEl.innerHTML = `<option value="">(None — single model)</option>` +
+    meta.runs.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join('');
+  state.runA = meta.default_run_a || meta.runs[0] || '';
+  state.runB = meta.default_run_b || '';
+  runAEl.value = state.runA;
+  runBEl.value = state.runB;
+
+  const taskEl = document.getElementById('taskFilter');
+  taskEl.innerHTML = `<option value="all">All tasks</option>` +
+    meta.tasks.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+
+  const tagEl = document.getElementById('tagFilter');
+  tagEl.innerHTML = `<option value="">Any tag</option>` +
+    meta.audit_tags.map(t => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join('');
+
+  bindControls();
+  await refreshAll();
+}
+
+function bindControls() {
+  document.getElementById('runA').onchange = e => { state.runA = e.target.value; state.offset = 0; refreshAll(); };
+  document.getElementById('runB').onchange = e => { state.runB = e.target.value; state.offset = 0; refreshAll(); };
+  document.getElementById('metricMode').onchange = e => { state.metric = e.target.value; state.offset = 0; refreshAll(); };
+  document.getElementById('taskFilter').onchange = e => { state.task = e.target.value; state.offset = 0; loadItems(); };
+  document.getElementById('outcomeFilter').onchange = e => { state.outcome = e.target.value; state.offset = 0; loadItems(); };
+  document.getElementById('tagFilter').onchange = e => { state.tag = e.target.value; state.offset = 0; loadItems(); };
+  document.getElementById('sortMode').onchange = e => { state.sort = e.target.value; state.offset = 0; loadItems(); };
+  let searchTimer = null;
+  document.getElementById('searchInput').oninput = e => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { state.q = e.target.value; state.offset = 0; loadItems(); }, 180);
+  };
+  document.getElementById('reshuffleBtn').onclick = () => {
+    state.seed = Math.floor(Math.random() * 1000000);
+    state.sort = 'random';
+    document.getElementById('sortMode').value = 'random';
+    state.offset = 0;
+    loadItems();
+  };
+  document.getElementById('resetBtn').onclick = () => {
+    state.task = 'all'; state.outcome = 'all'; state.tag = ''; state.sort = 'index'; state.q = ''; state.offset = 0;
+    document.getElementById('taskFilter').value = 'all';
+    document.getElementById('outcomeFilter').value = 'all';
+    document.getElementById('tagFilter').value = '';
+    document.getElementById('sortMode').value = 'index';
+    document.getElementById('searchInput').value = '';
+    loadItems();
+  };
+  const goPrev = () => { if (state.offset > 0) { state.offset = Math.max(0, state.offset - state.limit); loadItems(); window.scrollTo(0, 260); } };
+  const goNext = () => { if (state.offset + state.limit < state.total) { state.offset += state.limit; loadItems(); window.scrollTo(0, 260); } };
+  document.getElementById('prevPage').onclick = goPrev;
+  document.getElementById('prevPage2').onclick = goPrev;
+  document.getElementById('nextPage').onclick = goNext;
+  document.getElementById('nextPage2').onclick = goNext;
+  document.getElementById('exportAuditBtn').onclick = () => { window.location.href = '/api/export_audit'; };
+
+  document.addEventListener('keydown', e => {
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+    if (e.key === 'j') { setFocus(Math.min(state.items.length - 1, state.focusIdx + 1)); }
+    else if (e.key === 'k') { setFocus(Math.max(0, state.focusIdx - 1)); }
+    else if (e.key >= '1' && e.key <= '7') {
+      const idx = Number(e.key) - 1;
+      const item = state.items[state.focusIdx];
+      const tagDef = state.meta.audit_tags[idx];
+      if (item && tagDef) toggleTag(item.key, tagDef.id);
+    }
+  });
+}
+
+function setFocus(i) {
+  state.focusIdx = i;
+  document.querySelectorAll('.example-card').forEach((el, idx) => {
+    el.classList.toggle('focused', idx === i);
+    if (idx === i) el.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  });
+}
+
+async function refreshAll() {
+  await Promise.all([loadSummary(), loadItems()]);
+}
+
+function drill(task, outcome) {
+  state.task = task;
+  state.outcome = outcome;
+  state.offset = 0;
+  document.getElementById('taskFilter').value = task;
+  document.getElementById('outcomeFilter').value = outcome;
+  loadItems();
+}
+
+async function loadSummary() {
+  const p = new URLSearchParams({ run_a: state.runA, run_b: state.runB, metric: state.metric });
+  const data = await apiGet('/api/summary?' + p.toString());
+  const tbody = document.querySelector('#summaryTable tbody');
+  tbody.innerHTML = data.rows.map(r => {
+    const isLong = r.kind === 'long_lm';
+    const aStr = isLong ? `${fmtNum(r.a_bpb, 4)} BPB` : fmtPct(r.a_acc);
+    const bStr = !state.runB ? '—' : (isLong ? `${fmtNum(r.b_bpb, 4)} BPB` : fmtPct(r.b_acc));
+    let dStr = '—';
+    if (state.runB) {
+      if (isLong && r.a_bpb != null && r.b_bpb != null) {
+        const d = r.a_bpb - r.b_bpb;
+        dStr = `<span style="color:${d < 0 ? 'var(--good)' : 'var(--bad)'}">${d >= 0 ? '+' : ''}${d.toFixed(4)}</span>`;
+      } else if (r.a_acc != null && r.b_acc != null) {
+        const d = (r.a_acc - r.b_acc) * 100;
+        dStr = `<span style="color:${d >= 0 ? 'var(--good)' : 'var(--bad)'}">${d >= 0 ? '+' : ''}${d.toFixed(2)}%</span>`;
+      }
+    }
+    return `<tr>
+      <td class="click-cell" onclick="drill('${esc(r.task)}','all')"><strong>${esc(r.task)}</strong> <span class="muted" style="font-size:11px">(${esc(r.metric_label)})</span></td>
+      <td class="num">${r.n.toLocaleString()}</td>
+      <td class="num mono">${aStr}</td>
+      <td class="num mono">${bStr}</td>
+      <td class="num mono">${dStr}</td>
+      <td class="num click-cell" onclick="drill('${esc(r.task)}','both_right')">${r.both_right}</td>
+      <td class="num click-cell" style="color:var(--aro)" onclick="drill('${esc(r.task)}','a_wins')">${r.a_only}</td>
+      <td class="num click-cell" style="color:var(--olmo)" onclick="drill('${esc(r.task)}','b_wins')">${r.b_only}</td>
+      <td class="num click-cell" style="color:var(--bad)" onclick="drill('${esc(r.task)}','both_wrong')">${r.both_wrong}</td>
+      <td class="num click-cell" style="color:var(--warn)" onclick="drill('${esc(r.task)}','raw_norm_flip')">${r.raw_norm_flips}</td>
+      <td class="num click-cell" onclick="drill('${esc(r.task)}','audited')">${r.audited}</td>
+    </tr>`;
+  }).join('');
+
+  const tagsSummary = Object.entries(data.audit_tag_totals || {})
+    .filter(([, c]) => c > 0)
+    .map(([k, c]) => `${k}: ${c}`).join(' · ');
+  document.getElementById('auditSummaryLine').textContent =
+    `Total audited: ${data.total_audited}` + (tagsSummary ? ` (${tagsSummary})` : '');
+}
+
+async function loadItems() {
+  const p = new URLSearchParams({
+    run_a: state.runA, run_b: state.runB, metric: state.metric,
+    task: state.task, filter: state.outcome, tag: state.tag,
+    sort: state.sort, q: state.q, seed: String(state.seed),
+    offset: String(state.offset), limit: String(state.limit),
+  });
+  const data = await apiGet('/api/items?' + p.toString());
+  state.total = data.total;
+  state.items = data.items;
+  state.focusIdx = 0;
+
+  const start = data.total === 0 ? 0 : state.offset + 1;
+  const end = Math.min(data.total, state.offset + data.items.length);
+  const txt = `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${data.total.toLocaleString()} matching examples`;
+  document.getElementById('pageInfo').textContent = txt;
+  document.getElementById('pageInfo2').textContent = txt;
+  document.getElementById('prevPage').disabled = state.offset <= 0;
+  document.getElementById('prevPage2').disabled = state.offset <= 0;
+  document.getElementById('nextPage').disabled = end >= data.total;
+  document.getElementById('nextPage2').disabled = end >= data.total;
+
+  renderItems();
+}
+
+function renderAuditBar(item) {
+  const curTags = new Set((item.audit && item.audit.tags) || []);
+  const note = (item.audit && item.audit.note) || '';
+  const buttons = state.meta.audit_tags.map((t, idx) => {
+    const active = curTags.has(t.id) ? 'active' : '';
+    const goodCls = t.id === 'good_test' ? 'good-tag' : '';
+    return `<button class="tag-btn ${active} ${goodCls}" onclick="toggleTag('${esc(item.key)}','${esc(t.id)}')" title="Key ${idx+1}">${idx+1}. ${esc(t.label)}</button>`;
+  }).join('');
+  return `<div class="audit-bar">
+    <span class="muted" style="font-size:12px;">Audit:</span>
+    ${buttons}
+    <input class="note-input" id="note-${esc(item.key)}" value="${esc(note)}" placeholder="Add note about this question / model behavior..."
+      onchange="saveNote('${esc(item.key)}', this.value)" />
+  </div>`;
+}
+
+function renderChoiceBody(item) {
+  const a = item.a, b = item.b;
+  const useNorm = item.effective_metric === 'norm';
+  const aScores = useNorm ? a.norm_scores : a.log_probs;
+  const aProbs = softmaxProbs(aScores);
+  const bScores = b ? (useNorm ? b.norm_scores : b.log_probs) : [];
+  const bProbs = b ? softmaxProbs(bScores) : [];
+
+  let promptHtml = esc(a.prompt);
+  if (a.suffix != null) {
+    promptHtml = `${esc(a.prompt)} <span class="blank-hl">_____</span> ${esc(a.suffix)}`;
+  }
+
+  const rows = a.choices.map((c, idx) => {
+    const isGold = idx === a.answer;
+    const badges = [];
+    if (isGold) badges.push('<span class="badge b-gold">GOLD</span>');
+    if (idx === a.pred_raw && idx === a.pred_norm) badges.push('<span class="badge b-aro">A</span>');
+    else {
+      if (idx === a.pred_raw) badges.push('<span class="badge b-aro">A raw</span>');
+      if (idx === a.pred_norm) badges.push('<span class="badge b-aro">A norm</span>');
+    }
+    if (b) {
+      if (idx === b.pred_raw && idx === b.pred_norm) badges.push('<span class="badge b-olmo">B</span>');
+      else {
+        if (idx === b.pred_raw) badges.push('<span class="badge b-olmo">B raw</span>');
+        if (idx === b.pred_norm) badges.push('<span class="badge b-olmo">B norm</span>');
+      }
+    }
+    const rowBg = isGold ? 'background:rgba(251,191,36,0.06);' : '';
+    const bCols = b ? `
+      <td class="mono num">${fmtNum(b.log_probs[idx], 2)}</td>
+      <td class="mono num">${fmtNum(b.norm_scores[idx], 3)}</td>
+      <td><div class="bar-wrap"><div class="bar-bg"><div class="bar-fill-b" style="width:${(bProbs[idx]*100).toFixed(1)}%"></div></div><span class="mono" style="width:42px;text-align:right">${(bProbs[idx]*100).toFixed(1)}%</span></div></td>
+    ` : '';
+    return `<tr style="${rowBg}">
+      <td class="mono muted">${idx}</td>
+      <td>${esc(c)} <span class="muted mono">(${a.bytes[idx]}B)</span><div style="margin-top:3px;">${badges.join('')}</div></td>
+      <td class="mono num">${fmtNum(a.log_probs[idx], 2)}</td>
+      <td class="mono num">${fmtNum(a.norm_scores[idx], 3)}</td>
+      <td><div class="bar-wrap"><div class="bar-bg"><div class="bar-fill-a" style="width:${(aProbs[idx]*100).toFixed(1)}%"></div></div><span class="mono" style="width:42px;text-align:right">${(aProbs[idx]*100).toFixed(1)}%</span></div></td>
+      ${bCols}
+    </tr>`;
+  }).join('');
+
+  return `<div class="prompt-box">${promptHtml}</div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Choice</th>
+            <th class="num" style="color:var(--aro)">A lp</th>
+            <th class="num" style="color:var(--aro)">A lp/B</th>
+            <th style="color:var(--aro)">A dist (${useNorm ? 'norm' : 'raw'})</th>
+            ${b ? `<th class="num" style="color:var(--olmo)">B lp</th><th class="num" style="color:var(--olmo)">B lp/B</th><th style="color:var(--olmo)">B dist</th>` : ''}
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+}
+
+function renderLambadaBody(item) {
+  const a = item.a, b = item.b;
+  const renderTop5 = (rec, label, cls) => {
+    if (!rec) return '';
+    const rows = (rec.top5 || []).map(t => `
+      <div class="bar-wrap" style="margin:4px 0;">
+        <span class="mono" style="min-width:90px;">${esc(JSON.stringify(t.token))}</span>
+        <div class="bar-bg"><div class="${cls}" style="width:${Math.min(100, t.prob*100).toFixed(1)}%"></div></div>
+        <span class="mono" style="width:48px;text-align:right">${(t.prob*100).toFixed(1)}%</span>
+      </div>`).join('');
+    return `<div class="subpanel">
+      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+        <strong>${label}</strong>
+        <span class="badge ${rec.correct ? 'b-good' : 'b-bad'}">${rec.correct ? 'EXACT HIT' : 'MISS'}</span>
+      </div>
+      <div class="mono" style="margin-bottom:8px;">
+        Pred: <strong>${esc(JSON.stringify(rec.pred_text))}</strong> · BPB: ${fmtNum(rec.bpb, 3)} · lp: ${fmtNum(rec.log_prob, 2)}
+      </div>
+      <div class="muted" style="font-size:11px; margin-bottom:4px;">First-token top-5 probabilities:</div>
+      ${rows}
+    </div>`;
+  };
+  return `<div class="prompt-box">${esc(a.prompt)} <span class="blank-hl">[${esc(a.target.trim())}]</span></div>
+    <div class="grid2">
+      ${renderTop5(a, 'Model A (ARO)', 'bar-fill-a')}
+      ${b ? renderTop5(b, 'Model B (OLMo 3)', 'bar-fill-b') : ''}
+    </div>`;
+}
+
+function renderLongLmBody(item) {
+  const a = item.a, b = item.b;
+  const lens = Object.keys(a.lengths || {});
+  const rows = lens.map(L => {
+    const al = a.lengths[L], bl = b && b.lengths ? b.lengths[L] : null;
+    const d = bl ? al.bpb - bl.bpb : null;
+    const dHtml = d == null ? '—' : `<span style="color:${d < 0 ? 'var(--good)' : 'var(--bad)'}">${d >= 0 ? '+' : ''}${d.toFixed(4)}</span>`;
+    return `<tr>
+      <td class="mono">L=${esc(L)}</td>
+      <td class="mono num">${fmtNum(al.bpb, 4)}</td>
+      <td class="mono num">${fmtNum(al.ppl, 2)}</td>
+      ${bl ? `<td class="mono num">${fmtNum(bl.bpb, 4)}</td><td class="mono num">${fmtNum(bl.ppl, 2)}</td><td class="mono num">${dHtml}</td>` : ''}
+    </tr>`;
+  }).join('');
+  return `<div class="prompt-box">${esc(a.context_preview)}<span class="tail-hl">${esc(a.tail_text)}</span></div>
+    <table>
+      <thead><tr>
+        <th>Context</th>
+        <th class="num" style="color:var(--aro)">A BPB</th><th class="num" style="color:var(--aro)">A PPL</th>
+        ${b ? `<th class="num" style="color:var(--olmo)">B BPB</th><th class="num" style="color:var(--olmo)">B PPL</th><th class="num">Δ BPB (A−B)</th>` : ''}
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+function renderItems() {
+  const cont = document.getElementById('itemsContainer');
+  if (!state.items.length) {
+    cont.innerHTML = `<div class="card muted">No examples match the current filters.</div>`;
+    return;
+  }
+  cont.innerHTML = state.items.map((item, idx) => {
+    const a = item.a, b = item.b;
+    const badges = [`<span class="badge" style="background:var(--panel2);border:1px solid var(--border)">${esc(item.task)} #${item.index}</span>`];
+    if (item.kind !== 'long_lm') {
+      badges.push(`<span class="badge ${item.a_ok ? 'b-good' : 'b-bad'}">A ${item.a_ok ? '✓' : '✗'}</span>`);
+      if (b) badges.push(`<span class="badge ${item.b_ok ? 'b-good' : 'b-bad'}">B ${item.b_ok ? '✓' : '✗'}</span>`);
+      if (item.raw_norm_flip) badges.push(`<span class="badge b-warn">Raw ≠ Norm</span>`);
+    } else if (b) {
+      const d = item.a_bpb - item.b_bpb;
+      badges.push(`<span class="badge ${d < 0 ? 'b-good' : 'b-bad'}">L=1024 ΔBPB ${d >= 0 ? '+' : ''}${d.toFixed(4)}</span>`);
+    }
+    const metaRight = item.kind === 'long_lm'
+      ? `tail=${a.tail_tokens} tok (${a.tail_bytes}B)`
+      : `A BPB=${fmtNum(item.a_bpb, 3)}` + (b ? ` · B BPB=${fmtNum(item.b_bpb, 3)}` : '');
+
+    let body = '';
+    if (item.kind === 'choice') body = renderChoiceBody(item);
+    else if (item.kind === 'lambada') body = renderLambadaBody(item);
+    else body = renderLongLmBody(item);
+
+    return `<article class="card example-card ${idx === state.focusIdx ? 'focused' : ''}" onclick="state.focusIdx=${idx}">
+      <div class="row" style="justify-content:space-between;">
+        <div>${badges.join('')}</div>
+        <div class="mono muted">${metaRight}</div>
+      </div>
+      ${body}
+      ${renderAuditBar(item)}
+    </article>`;
+  }).join('');
+}
+
+async function toggleTag(key, tagId) {
+  const item = state.items.find(x => x.key === key);
+  if (!item) return;
+  const cur = new Set((item.audit && item.audit.tags) || []);
+  if (cur.has(tagId)) cur.delete(tagId); else cur.add(tagId);
+  const note = (item.audit && item.audit.note) || '';
+  const res = await apiPost('/api/audit', { key, tags: Array.from(cur), note });
+  item.audit = res.record;
+  renderItems();
+  loadSummary();
+}
+
+async function saveNote(key, note) {
+  const item = state.items.find(x => x.key === key);
+  if (!item) return;
+  const tags = (item.audit && item.audit.tags) || [];
+  const res = await apiPost('/api/audit', { key, tags, note });
+  item.audit = res.record;
+  loadSummary();
+}
+
+init().catch(err => {
+  document.getElementById('itemsContainer').innerHTML = `<div class="card" style="color:var(--bad)">Error: ${esc(err.message)}</div>`;
+});
+</script>
+</body>
+</html>

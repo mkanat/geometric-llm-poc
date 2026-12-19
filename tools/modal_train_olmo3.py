@@ -673,7 +673,9 @@ class _Olmo3LogitsAdapter(nn.Module):
         mt.REMOTE_RUNS_MOUNT: _runs_vol,
     },
 )
-def eval_olmo3_public(checkpoint_rel: str, tokenizer_rel: str, run_id: str) -> dict[str, object]:  # noqa: PLR0914
+def eval_olmo3_public(  # noqa: PLR0914
+    checkpoint_rel: str, tokenizer_rel: str, run_id: str, *, save_predictions: bool = False
+) -> dict[str, object]:
     """Score an `Olmo3ForCausalLM` checkpoint on all 8 `public_eval.py` benchmarks in strict FP32."""
     from aro.train import public_eval as pe  # noqa: PLC0415
 
@@ -706,16 +708,17 @@ def eval_olmo3_public(checkpoint_rel: str, tokenizer_rel: str, run_id: str) -> d
 
     results: dict[str, object] = {}
     task_shas: dict[str, str] = {}
+    all_preds: list[dict[str, object]] | None = [] if save_predictions else None
     with highest_precision_scope(), torch.autocast("cuda", enabled=False), torch.no_grad():
         for task in pe.DEFAULT_TASKS:
             t_task = time.monotonic()
             items, sha = pe._load_or_cache_task(task, pe.CACHE_DIR)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
             task_shas[task] = sha
-            res = pe._score_single_task(adapter, tok, task, items)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            res = pe._score_single_task(adapter, tok, task, items, predictions_out=all_preds)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
             res["elapsed_s"] = round(time.monotonic() - t_task, 2)
             results[task] = res
     _runs_vol.commit()
-    return {
+    report: dict[str, object] = {
         "ok": True,
         "run_id": run_id,
         "model_kind": "olmo3",
@@ -730,6 +733,9 @@ def eval_olmo3_public(checkpoint_rel: str, tokenizer_rel: str, run_id: str) -> d
         "results": results,
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
+    if all_preds is not None:
+        report["predictions_jsonl_gz"] = pe.encode_predictions_jsonl_gz(all_preds)
+    return report
 
 
 def _run_smoke(corpus_subdir: str) -> None:
@@ -791,6 +797,7 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
     pilot_steps: int = 2000,
     eval_checkpoint: str = "",
     eval_run_id: str = "",
+    save_predictions: bool = False,
     use_yarn_4x: bool = False,
     extension_only: bool = False,
     smoke: bool = False,
@@ -802,9 +809,14 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
         return
     if eval_checkpoint:
         rid = eval_run_id or f"{run_name}_eval"
-        rep = eval_olmo3_public.remote(eval_checkpoint, f"{corpus_subdir}/tokenizer.json", rid)
+        rep = eval_olmo3_public.remote(
+            eval_checkpoint, f"{corpus_subdir}/tokenizer.json", rid, save_predictions=save_predictions
+        )
         out_dir = Path("results/public_evals") / rid
         out_dir.mkdir(parents=True, exist_ok=True)
+        preds_gz = rep.pop("predictions_jsonl_gz", None)
+        if isinstance(preds_gz, bytes):
+            _ = (out_dir / "predictions.jsonl.gz").write_bytes(preds_gz)
         _ = (out_dir / "report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
         _ = sys.stdout.write(f"[olmo3_eval] saved -> {out_dir / 'report.json'}\n")
         return

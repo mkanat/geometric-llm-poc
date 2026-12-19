@@ -361,7 +361,10 @@ def test_configure_triton_libdevice_pins_first_existing_candidate(
 ) -> None:
     fake_bc = tmp_path / "libdevice.10.bc"
     _ = fake_bc.write_bytes(b"fake-libdevice-bitcode-bytes")
-    monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
+    # Register TRITON_LIBDEVICE_PATH with monkeypatch before mutating os.environ so teardown
+    # always restores the original state instead of restoring `fake_bc`.
+    monkeypatch.setenv("TRITON_LIBDEVICE_PATH", "")
+    _ = os.environ.pop("TRITON_LIBDEVICE_PATH", None)
 
     path, sha = configure_triton_libdevice([tmp_path / "missing.bc", fake_bc])
     assert path == str(fake_bc)
@@ -371,7 +374,7 @@ def test_configure_triton_libdevice_pins_first_existing_candidate(
     # A valid pinned path takes precedence over any candidates.
     assert configure_triton_libdevice([tmp_path / "other.bc"]) == (str(fake_bc), sha)
 
-    monkeypatch.delenv("TRITON_LIBDEVICE_PATH")
+    _ = os.environ.pop("TRITON_LIBDEVICE_PATH", None)
     assert configure_triton_libdevice([tmp_path / "nope.bc"]) == ("", "none")
     assert "TRITON_LIBDEVICE_PATH" not in os.environ
 

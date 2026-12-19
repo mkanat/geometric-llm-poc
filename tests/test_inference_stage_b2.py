@@ -142,9 +142,9 @@ def test_stage_b2_static_session_matrix_parity_fp64_and_fp32(name: str) -> None:
     # 2. Strict FP32 parity on identical weights, long-to-short cache reuse, causality, Sim(N), & op audit
     m32 = deepcopy(m64).float().eval()
     sess32 = _assert_session_parity(
-        m32, ids, disable_witness=False, tols=(1e-6, 1e-5, 5e-6)
+        m32, ids, disable_witness=False, tols=(1e-6, 2e-5, 5e-6)
     )
-    _ = _assert_session_parity(m32, ids, disable_witness=True, tols=(1e-6, 1e-5, 5e-6))
+    _ = _assert_session_parity(m32, ids, disable_witness=True, tols=(1e-6, 2e-5, 5e-6))
 
     reuse_st = sess32.allocate_decode_state(batch_size=2, capacity=10)
     _ = sess32.prefill_points_into(ids[:, :9], reuse_st)

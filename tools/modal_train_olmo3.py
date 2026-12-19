@@ -1,23 +1,29 @@
 """Durable two-phase SOTA Modal GPU trainer & public evaluator for upstream `Olmo3ForCausalLM`.
 
 Matches `tools/modal_train_sota.py` (`150m_3b`) parameter-for-parameter and batch-for-batch on
-`scaling_v4/sota_v4_21b`:
-  - Unmodified upstream `Olmo3ForCausalLM` (`transformers>=5.27.1`), 16 layers (3:1 sliding-512
+`scaling_v4/sota_v4_21b` (with Codex-reviewed parity & isolation gates):
+  - Unmodified upstream `Olmo3ForCausalLM` (`transformers==5.27.1`), 16 layers (3:1 sliding-512
     / global attention), `d=768`, `12` heads, `intermediate=2048` (SwiGLU), tied `V=49,152`
-    embeddings (`151.04M` params vs ARO's `150.63M`, `+0.28%`), `rope_theta=500000`.
+    embeddings (`151,044,864` params vs ARO's `150,627,833`, `+0.277%`), `rope_theta=500000`.
+  - Exact packed-EOD document isolation matching `aro.inference.document_starts` on BOTH
+    `full_attention` and `sliding_attention` layers (verified `0.0` cross-doc suffix delta and
+    `0.0` prefix gradient at both `L=512` and `L=2,048`), with per-document RoPE `position_ids`.
   - Exact same `StridedBlockReader` batches (`41,200` main `L=512 B=128` -> `4,600` extension
-    `L=2,048 B=32`, `3.0015B` tokens), `HybridMuonAdamW`, WSD schedule, BF16 autocast +
-    `torch.compile` + SDPA on H100.
-  - Built-in strict-FP32 public zero-shot evaluation via `aro.train.public_eval` scoring helpers.
+    `L=2,048 B=32`, `3.0015B` tokens), `HybridMuonAdamW`, WSD schedule, matched `524,288`-target
+    DEV evals, every-step GPU grad-norm/clip telemetry, and strict hash-verified resume.
+  - Built-in strict-FP32 public zero-shot evaluation via `aro.train.public_eval` (raw FP32 logits,
+    single `log_softmax`, finite-weight verification, and checkpoint/task SHA-256 receipts).
 
 Usage:
-  uv run modal run tools/modal_train_olmo3.py --lr-sweep "1.5e-3,3e-3,6e-3" --pilot-steps 2000
-  uv run modal run tools/modal_train_olmo3.py --peak-lr 3e-3 --run-name olmo3_sota_150m_3b_v4
+  uv run modal run tools/modal_train_olmo3.py --smoke
+  uv run modal run tools/modal_train_olmo3.py --lr-sweep "1.5e-3,3e-3,5e-3,8e-3" --pilot-steps 2000
+  uv run modal run tools/modal_train_olmo3.py --peak-lr 5e-3 --run-name olmo3_sota_150m_3b_v4
   uv run modal run tools/modal_train_olmo3.py --eval-checkpoint olmo3_sota_150m_3b_v4_ext/step_045800.pt
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import math
@@ -32,6 +38,7 @@ from torch import nn
 from torch.nn import functional as fn
 
 from aro.data.scaling_corpus import compute_bpb
+from aro.inference import document_starts
 from aro.nn_utils import (
     HybridMuonAdamW,
     ModelOptimizerConfig,
@@ -58,14 +65,18 @@ if TYPE_CHECKING:
     from aro.models.aro_lm import AROLanguageModel
 
 app = modal.App("aro-train-olmo3")
-_image = mt.build_modal_image(extra_pip=("transformers>=5.27.1", "datasets"))
+_PINNED_TRANSFORMERS = "5.27.1"
+_image = mt.build_modal_image(extra_pip=(f"transformers=={_PINNED_TRANSFORMERS}", "datasets"))
 _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=False)
 _runs_vol = modal.Volume.from_name(mt.RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 
 _VOCAB_SIZE = 49_152
+_EOD_TOKEN_ID = 0
+_SLIDING_WINDOW = 512
+_EXPECTED_PARAMS = 151_044_864
 _MAIN_STEPS = 41_200  # 2.700B tokens at 65,536 tok/step
 _EXT_STEPS = 4_600  # 301.5M tokens at 65,536 tok/step (total 3.0015B)
-_SEGMENT_STEPS = 20_600  # 2 main segments (~1.1h each on H100) + 1 ext segment
+_SEGMENT_STEPS = 20_600  # 2 main segments (~1h each on H100) + 1 ext segment
 _WARMUP_STEPS = 1_000
 
 
@@ -84,16 +95,33 @@ class _Olmo3ModelProto(Protocol):
     def __call__(self, config: _Olmo3ConfigProto) -> nn.Module: ...
 
 
-def _build_olmo3_model(*, attn_implementation: str = "sdpa") -> nn.Module:
+def _build_olmo3_model(
+    *,
+    attn_implementation: str = "sdpa",
+    use_yarn_4x: bool = False,
+) -> nn.Module:
     """Instantiate unmodified upstream `Olmo3ForCausalLM` matched to 150.6M params at V=49,152."""
     tf = importlib.import_module("transformers")
     cfg_cls = cast("type[_Olmo3ConfigProto]", tf.Olmo3Config)
     mdl_cls = cast("_Olmo3ModelProto", tf.Olmo3ForCausalLM)
     n_layers = 16
     layer_types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"] * 4
+    full_rope: dict[str, object] = (
+        {
+            "rope_type": "yarn",
+            "rope_theta": 500_000.0,
+            "factor": 4.0,
+            "original_max_position_embeddings": 512,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "attention_factor": 0.1 * math.log(4.0) + 1.0,
+        }
+        if use_yarn_4x
+        else {"rope_type": "default", "rope_theta": 500_000.0}
+    )
     rope_params = {
         "sliding_attention": {"rope_type": "default", "rope_theta": 500_000.0},
-        "full_attention": {"rope_type": "default", "rope_theta": 500_000.0},
+        "full_attention": full_rope,
     }
     cfg = cfg_cls(
         vocab_size=_VOCAB_SIZE,
@@ -110,7 +138,7 @@ def _build_olmo3_model(*, attn_implementation: str = "sdpa") -> nn.Module:
         tie_word_embeddings=True,
         attention_bias=False,
         attention_dropout=0.0,
-        sliding_window=512,
+        sliding_window=_SLIDING_WINDOW,
         layer_types=layer_types,
         rope_parameters=rope_params,
         bos_token_id=None,
@@ -118,7 +146,31 @@ def _build_olmo3_model(*, attn_implementation: str = "sdpa") -> nn.Module:
         pad_token_id=None,
     )
     cfg._attn_implementation = attn_implementation  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
-    return mdl_cls(cfg)
+    model = mdl_cls(cfg)
+    emb_mod = cast("nn.Embedding", model.get_submodule("model.embed_tokens"))
+    head_mod = cast("nn.Linear", model.get_submodule("lm_head"))
+    if emb_mod.weight is not head_mod.weight:
+        raise RuntimeError("Expected tied embed_tokens and lm_head weights in Olmo3ForCausalLM")
+    n_params = sum(p.numel() for p in model.parameters())
+    if n_params != _EXPECTED_PARAMS:
+        raise RuntimeError(f"Expected {_EXPECTED_PARAMS:,} Olmo3 params, got {n_params:,}")
+    return model
+
+
+def _build_doc_masks_and_positions(
+    token_ids: Tensor, *, eod_token_id: int = _EOD_TOKEN_ID, sliding_window: int = _SLIDING_WINDOW
+) -> tuple[dict[str, Tensor], Tensor]:
+    """Build exact ARO-matched document-causal full & sliding masks plus per-document RoPE positions."""
+    seq_len = token_ids.shape[1]
+    starts = document_starts(token_ids, eod_token_id)
+    pos = torch.arange(seq_len, device=token_ids.device)
+    same_doc = starts.unsqueeze(2) == starts.unsqueeze(1)
+    diff = pos.unsqueeze(1) - pos.unsqueeze(0)
+    causal = diff >= 0
+    full_mask = (causal.unsqueeze(0) & same_doc).unsqueeze(1)
+    sliding_mask = ((causal & (diff < sliding_window)).unsqueeze(0) & same_doc).unsqueeze(1)
+    position_ids = pos.unsqueeze(0) - starts
+    return {"full_attention": full_mask, "sliding_attention": sliding_mask}, position_ids
 
 
 def _build_olmo3_muon_optimizer(
@@ -154,6 +206,7 @@ def _build_olmo3_muon_optimizer(
     if emb_params:
         adam_groups.append({"params": emb_params, "lr": oc.lr, "weight_decay": 0.0})
     if other_params:
+        # Conventional Transformer practice: 1D RMSNorm/QK-Norm weights exempt from weight decay.
         adam_groups.append({"params": other_params, "lr": oc.lr, "weight_decay": 0.0})
     return HybridMuonAdamW(
         muon_groups,
@@ -166,9 +219,53 @@ def _build_olmo3_muon_optimizer(
 
 
 def _olmo3_loss(model: nn.Module, xb: Tensor, yb: Tensor) -> Tensor:
-    out = cast("_Olmo3Output", model(input_ids=xb, use_cache=False))
+    attn_mask, pos_ids = _build_doc_masks_and_positions(xb)
+    out = cast(
+        "_Olmo3Output",
+        model(input_ids=xb, attention_mask=attn_mask, position_ids=pos_ids, use_cache=False),
+    )
     logits = out.logits
     return fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+
+
+def _verify_olmo3_eod_isolation(model: nn.Module, dev: torch.device, seq_len: int) -> dict[str, float]:  # noqa: PLR0914
+    """Verify exact 0.0 cross-document suffix probability delta and prefix activation gradient."""
+    was_training = model.training
+    _ = model.eval()
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    ids = torch.randint(1, _VOCAB_SIZE, (1, seq_len), generator=gen, device="cpu").to(dev)
+    cut = seq_len // 2
+    ids[:, cut] = _EOD_TOKEN_ID
+    other = ids.clone()
+    other[:, :cut] = (ids[:, :cut] % (_VOCAB_SIZE - 1)) + 1
+    try:
+        with highest_precision_scope(), torch.autocast("cuda", enabled=False):
+            with torch.no_grad():
+                m_a, p_a = _build_doc_masks_and_positions(ids)
+                m_b, p_b = _build_doc_masks_and_positions(other)
+                lp_a = fn.log_softmax(
+                    cast("_Olmo3Output", model(input_ids=ids, attention_mask=m_a, position_ids=p_a)).logits.float(),
+                    dim=-1,
+                )
+                lp_b = fn.log_softmax(
+                    cast("_Olmo3Output", model(input_ids=other, attention_mask=m_b, position_ids=p_b)).logits.float(),
+                    dim=-1,
+                )
+                suffix_delta = float((lp_a[:, cut:] - lp_b[:, cut:]).abs().max().item())
+            embed_fn = cast("nn.Embedding", model.get_submodule("model.embed_tokens"))
+            emb = embed_fn.forward(ids).detach()
+            emb.requires_grad = True
+            m_g, p_g = _build_doc_masks_and_positions(ids)
+            out_g = cast("_Olmo3Output", model(inputs_embeds=emb, attention_mask=m_g, position_ids=p_g))
+            grad_emb = torch.autograd.grad(out_g.logits[:, cut:].float().square().sum(), (emb,))[0]
+            prefix_grad = float(grad_emb[:, :cut].abs().max().item())
+    finally:
+        _ = model.train(mode=was_training)
+    if suffix_delta > 0.0 or prefix_grad > 0.0:
+        raise RuntimeError(
+            f"Olmo3 EOD isolation failed at L={seq_len}: suffix_delta={suffix_delta}, prefix_grad={prefix_grad}"
+        )
+    return {"seq_len": float(seq_len), "suffix_delta": suffix_delta, "prefix_grad": prefix_grad}
 
 
 @torch.no_grad()
@@ -210,7 +307,7 @@ def _eval_dev_nll(  # noqa: PLR0913
         mt.REMOTE_RUNS_MOUNT: _runs_vol,
     },
 )
-def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR0914, PLR0915
+def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR0912, PLR0914, PLR0915
     """Run one resumable BF16+compile+Muon segment of upstream `Olmo3ForCausalLM` on Modal H100."""
     _runs_vol.reload()
     dev = torch.device("cuda")
@@ -233,6 +330,8 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
     cd_steps = int(cast("int", cfg.get("cooldown_steps", 0)))
     eval_every = int(cast("int", cfg.get("eval_every", 1000)))
     eval_batches = int(cast("int", cfg.get("eval_batches", 8)))
+    use_yarn_4x = bool(cfg.get("use_yarn_4x"))
+    verify_eod = bool(cfg.get("verify_eod"))
     resume_raw = cfg.get("resume_from")
     resume_rel = None if resume_raw is None else str(resume_raw)
     reset_cursor = bool(cfg.get("reset_data_cursor"))
@@ -245,6 +344,8 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
         reset_cursor = False
 
     manifest_raw = cast("dict[str, object]", json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8")))
+    recipe_sha = str(manifest_raw["recipe_sha256"])
+    tokenizer_sha = str(manifest_raw["tokenizer_sha256"])
     dev_raw = cast("dict[str, object]", manifest_raw["dev_stats"])
     dev_tokens = int(cast("int", dev_raw["num_tokens"]))
     dev_utf8_bytes = int(cast("int", dev_raw["num_utf8_bytes"]))
@@ -252,7 +353,8 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
     reader = StridedBlockReader(corpus_dir, load_block_manifest(corpus_dir / phase / "blocks.json"))
 
     seed_all(42)
-    raw_model = _build_olmo3_model(attn_implementation="sdpa").to(dev)
+    raw_model = _build_olmo3_model(attn_implementation="sdpa", use_yarn_4x=use_yarn_4x).to(dev)
+    eod_check = _verify_olmo3_eod_isolation(raw_model, dev, seq_len) if verify_eod else None
     n_params = sum(p.numel() for p in raw_model.parameters())
     opt = _build_olmo3_muon_optimizer(raw_model, lr=peak_lr)
     trainable = [p for p in raw_model.parameters() if p.requires_grad]
@@ -266,6 +368,12 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
             "dict[str, object]",
             torch.load(Path(mt.REMOTE_RUNS_MOUNT) / resume_rel, map_location="cpu", weights_only=True),
         )
+        if str(ckpt.get("tokenizer_sha256", "")) != tokenizer_sha:
+            raise ValueError("Olmo3 resume checkpoint tokenizer_sha256 mismatch")
+        if str(ckpt.get("recipe_sha256", "")) != recipe_sha:
+            raise ValueError("Olmo3 resume checkpoint recipe_sha256 mismatch")
+        if abs(float(cast("float", ckpt.get("peak_lr", peak_lr))) - peak_lr) > 1e-12:
+            raise ValueError(f"Olmo3 resume peak_lr mismatch: {ckpt.get('peak_lr')} != {peak_lr}")
         _ = raw_model.load_state_dict(cast("dict[str, Tensor]", ckpt["model_state"]))
         opt.load_state_dict(cast("dict[str, object]", ckpt["optimizer_state"]))
         global_step = int(cast("int", ckpt["global_step"]))
@@ -277,6 +385,7 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
         prev = out_dir / "segment_result.json"
         if prev.is_file():
             return cast("dict[str, object]", json.loads(prev.read_text(encoding="utf-8")))
+        raise RuntimeError(f"Step {global_step} >= target_steps {target_steps} with no prior segment_result.json")
 
     compiled = cast("nn.Module", torch.compile(raw_model))
     sched = WsdSchedule(
@@ -290,8 +399,9 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
     end_target = min(target_steps, start_step + segment_steps)
     toks_per_step = microbatch * grad_accum * seq_len
 
-    clipped_interval = 0
-    max_gn_interval = 0.0
+    clipped_steps_t = torch.zeros((), device=dev, dtype=torch.long)
+    max_gn_t = torch.zeros((), device=dev, dtype=torch.float32)
+    nonfinite_t = torch.zeros((), device=dev, dtype=torch.bool)
     dev_nll = 0.0
     dev_bpb = 0.0
     t0 = time.perf_counter()
@@ -303,6 +413,8 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
         for grp in opt.param_groups:
             grp["lr"] = lr_now
         xb_full, yb_full = reader.batch(data_cursor)
+        if xb_full.shape != (microbatch * grad_accum, seq_len):
+            raise ValueError(f"Batch shape {tuple(xb_full.shape)} != {(microbatch * grad_accum, seq_len)}")
         data_cursor += 1
         opt.zero_grad(set_to_none=True)
         loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
@@ -314,6 +426,9 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
             backward_loss(loss)
             loss_acc += loss.float().detach()
         gn_t = clip_and_step_optimizer(opt, trainable, 1.0)
+        clipped_steps_t += (gn_t > 1.0).to(torch.long)
+        max_gn_t = torch.maximum(max_gn_t, gn_t.float())
+        nonfinite_t |= (~torch.isfinite(loss_acc)) | (~torch.isfinite(gn_t))
         global_step = step
         tokens_seen += toks_per_step
         steps_since_eval += 1
@@ -321,13 +436,20 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
         if step == 1 or step % eval_every == 0 or step == end_target:
             train_loss = float(loss_acc.item())
             gn = float(gn_t.item())
-            if not math.isfinite(train_loss) or not math.isfinite(gn):
+            if bool(nonfinite_t.item()) or not math.isfinite(train_loss) or not math.isfinite(gn):
                 raise RuntimeError(f"Non-finite Olmo3 state at step {step}: loss={train_loss}, gn={gn}")
-            max_gn_interval = max(max_gn_interval, gn)
-            if gn > 1.0:
-                clipped_interval += 1
+            clips_iv = int(clipped_steps_t.item())
+            max_gn_iv = float(max_gn_t.item())
+            _ = clipped_steps_t.zero_()
+            _ = max_gn_t.zero_()
+            # Match ARO's exact 524,288-token packed DEV evaluation budget (`eval_batches * grad_accum`).
             dev_nll = _eval_dev_nll(
-                raw_model, dev_data, dev=dev, n_batches=eval_batches, batch_size=microbatch, seq_len=seq_len
+                raw_model,
+                dev_data,
+                dev=dev,
+                n_batches=eval_batches * grad_accum,
+                batch_size=microbatch,
+                seq_len=seq_len,
             )
             dev_bpb = compute_bpb(dev_nll, dev_tokens, dev_utf8_bytes)
             tps = float(steps_since_eval * toks_per_step) / max(1e-6, time.perf_counter() - last_eval_t)
@@ -340,13 +462,11 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
                     "grad_norm": gn,
                     "dev_nll": dev_nll,
                     "dev_bpb": dev_bpb,
-                    "max_grad_norm_interval": max_gn_interval,
-                    "clipped_steps_interval": clipped_interval,
+                    "max_grad_norm_interval": max_gn_iv,
+                    "clipped_steps_interval": clips_iv,
                     "tokens_per_sec": tps,
                 }
             )
-            clipped_interval = 0
-            max_gn_interval = 0.0
             steps_since_eval = 0
             last_eval_t = time.perf_counter()
 
@@ -355,6 +475,10 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
     cpu_state = {k: v.detach().cpu() for k, v in raw_state.items()}
     ckpt_payload: dict[str, object] = {
         "model_kind": "olmo3",
+        "transformers_version": _PINNED_TRANSFORMERS,
+        "tokenizer_sha256": tokenizer_sha,
+        "recipe_sha256": recipe_sha,
+        "use_yarn_4x": use_yarn_4x,
         "model_state": cpu_state,
         "optimizer_state": opt.state_dict(),
         "global_step": global_step,
@@ -364,10 +488,24 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
         "history": history,
     }
     torch.save(ckpt_payload, out_dir / "resume_latest.pt")
-    torch.save({"model_kind": "olmo3", "model_state": cpu_state, "step": global_step}, out_dir / f"step_{global_step:06d}.pt")
+    torch.save(
+        {
+            "model_kind": "olmo3",
+            "transformers_version": _PINNED_TRANSFORMERS,
+            "tokenizer_sha256": tokenizer_sha,
+            "recipe_sha256": recipe_sha,
+            "use_yarn_4x": use_yarn_4x,
+            "model_state": cpu_state,
+            "step": global_step,
+        },
+        out_dir / f"step_{global_step:06d}.pt",
+    )
     result: dict[str, object] = {
         "run_name": run_name,
         "model_kind": "olmo3",
+        "transformers_version": _PINNED_TRANSFORMERS,
+        "use_yarn_4x": use_yarn_4x,
+        "eod_check": eod_check,
         "gpu_actual": gpu_actual,
         "num_params": n_params,
         "start_step": start_step,
@@ -389,10 +527,10 @@ def run_olmo3_segment(cfg: dict[str, object]) -> dict[str, object]:  # noqa: PLR
 
 
 @final
-class _Olmo3LogProbAdapter(nn.Module):
-    """Thin adapter exposing `forward(x) -> log_probs` and `outputs_log_probs=True` for `public_eval`."""
+class _Olmo3LogitsAdapter(nn.Module):
+    """Thin adapter returning raw FP32 logits so `public_eval.py` applies `log_softmax` once."""
 
-    outputs_log_probs: bool = True
+    outputs_log_probs: bool = False
     witness_layer: nn.Module | None = None
 
     def __init__(self, inner: nn.Module) -> None:
@@ -401,8 +539,12 @@ class _Olmo3LogProbAdapter(nn.Module):
 
     @override
     def forward(self, token_ids: Tensor) -> Tensor:
-        out = cast("_Olmo3Output", self.inner(input_ids=token_ids, use_cache=False))
-        return fn.log_softmax(out.logits.float(), dim=-1)
+        attn_mask, pos_ids = _build_doc_masks_and_positions(token_ids)
+        out = cast(
+            "_Olmo3Output",
+            self.inner(input_ids=token_ids, attention_mask=attn_mask, position_ids=pos_ids, use_cache=False),
+        )
+        return out.logits.float()
 
 
 @app.function(
@@ -416,46 +558,99 @@ class _Olmo3LogProbAdapter(nn.Module):
     scaledown_window=2,
     volumes={
         mt.REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
-        mt.REMOTE_RUNS_MOUNT: _runs_vol.with_mount_options(read_only=True),
+        mt.REMOTE_RUNS_MOUNT: _runs_vol,
     },
 )
-def eval_olmo3_public(checkpoint_rel: str, tokenizer_rel: str, run_id: str) -> dict[str, object]:
-    """Score an `Olmo3ForCausalLM` checkpoint on all 8 `public_eval.py` zero-shot benchmarks in strict FP32."""
-    from tokenizers import Tokenizer  # noqa: PLC0415
-
+def eval_olmo3_public(checkpoint_rel: str, tokenizer_rel: str, run_id: str) -> dict[str, object]:  # noqa: PLR0914
+    """Score an `Olmo3ForCausalLM` checkpoint on all 8 `public_eval.py` benchmarks in strict FP32."""
     from aro.train import public_eval as pe  # noqa: PLC0415
 
     t0 = time.monotonic()
+    _runs_vol.reload()
     dev = torch.device("cuda")
-    ckpt = cast(
-        "dict[str, object]",
-        torch.load(Path(mt.REMOTE_RUNS_MOUNT) / checkpoint_rel, map_location="cpu", weights_only=True),
-    )
-    inner = _build_olmo3_model(attn_implementation="sdpa").to(dev, dtype=torch.float32)
+    ckpt_path = Path(mt.REMOTE_RUNS_MOUNT) / checkpoint_rel
+    with ckpt_path.open("rb") as fh:
+        ckpt_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+        _ = fh.seek(0)
+        ckpt = cast("dict[str, object]", torch.load(fh, map_location="cpu", weights_only=True))
+    use_yarn_4x = bool(ckpt.get("use_yarn_4x"))
+    inner = _build_olmo3_model(attn_implementation="sdpa", use_yarn_4x=use_yarn_4x).to(dev, dtype=torch.float32)
     _ = inner.load_state_dict(cast("dict[str, Tensor]", ckpt["model_state"]))
+    for name, tensor in cast("dict[str, Tensor]", inner.state_dict()).items():
+        if tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all()):
+            raise ValueError(f"Non-FP32 or non-finite Olmo3 weight: {name}")
     _ = inner.eval()
-    adapter = cast("AROLanguageModel", cast("object", _Olmo3LogProbAdapter(inner)))
-    tok = Tokenizer.from_file(str(Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel))
-    tok.encode_special_tokens = True
+    adapter = cast("AROLanguageModel", cast("object", _Olmo3LogitsAdapter(inner)))
+    tok, tok_sha = pe._load_verified_tokenizer(tokenizer_rel, _VOCAB_SIZE)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
 
     results: dict[str, object] = {}
+    task_shas: dict[str, str] = {}
     with highest_precision_scope(), torch.autocast("cuda", enabled=False), torch.no_grad():
         for task in pe.DEFAULT_TASKS:
             t_task = time.monotonic()
-            items, _sha = pe._load_or_cache_task(task, pe.CACHE_DIR)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            items, sha = pe._load_or_cache_task(task, pe.CACHE_DIR)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            task_shas[task] = sha
             res = pe._score_single_task(adapter, tok, task, items)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
             res["elapsed_s"] = round(time.monotonic() - t_task, 2)
             results[task] = res
+    _runs_vol.commit()
     return {
         "ok": True,
         "run_id": run_id,
         "model_kind": "olmo3",
+        "transformers_version": _PINNED_TRANSFORMERS,
+        "use_yarn_4x": use_yarn_4x,
         "device": torch.cuda.get_device_name(dev),
         "checkpoint": checkpoint_rel,
+        "checkpoint_sha256": ckpt_sha,
         "tokenizer": tokenizer_rel,
+        "tokenizer_sha256": tok_sha,
+        "task_shas": task_shas,
         "results": results,
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
+
+
+def _run_smoke(corpus_subdir: str) -> None:
+    """Verify exact EOD isolation (L=512 & L=2048), BF16 compile, resume, and extension memory."""
+    main_cfg: dict[str, object] = {
+        "run_name": "olmo3_smoke_v4_main",
+        "corpus_subdir": corpus_subdir,
+        "phase": "main",
+        "target_steps": 16,
+        "segment_steps": 16,
+        "microbatch_size": 64,
+        "grad_accum_steps": 2,
+        "seq_len": 512,
+        "peak_lr": 3e-3,
+        "warmup_steps": 4,
+        "eval_every": 8,
+        "eval_batches": 2,
+        "verify_eod": True,
+    }
+    r1 = run_olmo3_segment.remote(main_cfg)
+    _ = sys.stdout.write(f"[olmo3/smoke/main] {json.dumps({k: v for k, v in r1.items() if k != 'history'})}\n")
+    ext_cfg: dict[str, object] = {
+        "run_name": "olmo3_smoke_v4_ext",
+        "corpus_subdir": corpus_subdir,
+        "phase": "extension",
+        "target_steps": 20,
+        "segment_steps": 4,
+        "microbatch_size": 16,
+        "grad_accum_steps": 2,
+        "seq_len": 2048,
+        "peak_lr": 3e-3,
+        "warmup_steps": 4,
+        "cooldown_start_step": 16,
+        "cooldown_steps": 4,
+        "eval_every": 4,
+        "eval_batches": 2,
+        "resume_from": "olmo3_smoke_v4_main/resume_latest.pt",
+        "reset_data_cursor": True,
+        "verify_eod": True,
+    }
+    r2 = run_olmo3_segment.remote(ext_cfg)
+    _ = sys.stdout.write(f"[olmo3/smoke/ext] {json.dumps({k: v for k, v in r2.items() if k != 'history'})}\n")
 
 
 @app.local_entrypoint()
@@ -468,9 +663,14 @@ def main(  # noqa: PLR0913, PLR0914
     pilot_steps: int = 2000,
     eval_checkpoint: str = "",
     eval_run_id: str = "",
+    use_yarn_4x: bool = False,
+    smoke: bool = False,
     fresh: bool = False,
 ) -> None:
-    """Run Olmo3 LR pilot, full matched 3.0B two-phase training, or strict-FP32 public eval."""
+    """Run Olmo3 smoke qualification, LR pilot, matched 3.0B training, or strict-FP32 public eval."""
+    if smoke:
+        _run_smoke(corpus_subdir)
+        return
     if eval_checkpoint:
         rid = eval_run_id or f"{run_name}_eval"
         rep = eval_olmo3_public.remote(eval_checkpoint, f"{corpus_subdir}/tokenizer.json", rid)
@@ -503,11 +703,16 @@ def main(  # noqa: PLR0913, PLR0914
         rows: list[dict[str, object]] = []
         for lr, h in handles:
             res = h.get()
+            hist = cast("list[dict[str, object]]", res.get("history", []))
+            max_gn = max((float(cast("float", x.get("max_grad_norm_interval", 0.0))) for x in hist), default=0.0)
+            clips = sum(int(cast("int", x.get("clipped_steps_interval", 0))) for x in hist)
             row: dict[str, object] = {
                 "peak_lr": lr,
                 "num_params": res["num_params"],
                 "dev_nll": res["final_dev_nll"],
                 "dev_bpb": res["final_dev_bpb"],
+                "max_grad_norm": round(max_gn, 4),
+                "clipped_steps": clips,
                 "tok_per_s": res["tokens_per_sec"],
                 "peak_vram_mib": res["peak_vram_mib"],
             }
@@ -520,9 +725,21 @@ def main(  # noqa: PLR0913, PLR0914
 
     main_run = f"{run_name}_main"
     ext_run = f"{run_name}_ext"
-    for phase, p_run, target, seq_len, mb, ga, cd_s, cd_len, init_res, reset_c in (
-        ("main", main_run, _MAIN_STEPS, 512, 64, 2, None, 0, None, False),
-        ("extension", ext_run, _MAIN_STEPS + _EXT_STEPS, 2048, 16, 2, _MAIN_STEPS, _EXT_STEPS, f"{main_run}/resume_latest.pt", True),
+    for phase, p_run, target, seq_len, mb, ga, cd_s, cd_len, init_res, reset_c, yarn_flag in (
+        ("main", main_run, _MAIN_STEPS, 512, 64, 2, None, 0, None, False, False),
+        (
+            "extension",
+            ext_run,
+            _MAIN_STEPS + _EXT_STEPS,
+            2048,
+            16,
+            2,
+            _MAIN_STEPS,
+            _EXT_STEPS,
+            f"{main_run}/resume_latest.pt",
+            True,
+            use_yarn_4x,
+        ),
     ):
         res_rel = init_res
         use_auto = not fresh
@@ -543,6 +760,7 @@ def main(  # noqa: PLR0913, PLR0914
                 "cooldown_steps": cd_len,
                 "eval_every": 1000,
                 "eval_batches": 8,
+                "use_yarn_4x": yarn_flag,
                 "resume_from": res_rel,
                 "reset_data_cursor": rc,
                 "auto_resume": use_auto,
@@ -559,7 +777,6 @@ def main(  # noqa: PLR0913, PLR0914
             rc = False
             use_auto = False
 
-    # Automatically run strict-FP32 public zero-shot benchmarks at 3.0B!
     rep = eval_olmo3_public.remote(
         f"{ext_run}/step_{_MAIN_STEPS + _EXT_STEPS:06d}.pt",
         f"{corpus_subdir}/tokenizer.json",

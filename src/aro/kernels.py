@@ -56,6 +56,7 @@ from aro._triton_ops import (
     launch_strict_adamw,
     launch_vocab_alg_gap_nll_bwd,
     launch_vocab_alg_gap_nll_fwd,
+    pack_readout,
     triton_available,
 )
 from aro._triton_ops import (
@@ -1070,14 +1071,16 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
     gp, ge = torch.empty_like(points), torch.zeros_like(vocab)
     gn, gd, gg = torch.zeros_like(norms), torch.zeros_like(den), torch.zeros_like(gamma)
     total = points.new_zeros(())
+    e_mm = pack_readout(vocab) if gpu else vocab
     for start in range(0, rows, panel):
         sl = slice(start, start + panel)
         x = points[sl]
         fraction = x.shape[0] / rows
         weight = points.new_full((), fraction)
         dot = points.new_empty((x.shape[0], size))
+        x_mm = pack_readout(x) if gpu else x
         if gpu:
-            launch_readout_mm(x, vocab, dot, trans_b=True)
+            launch_readout_mm(x_mm, e_mm, dot, trans_b=True)
         else:
             _ = torch.mm(x, vocab.t(), out=dot)
         inputs = (dot, x.square().sum(1), norms, den, targets[sl], gamma)
@@ -1093,18 +1096,22 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
                 log2_power=power,
                 norm_bias_lambda=bias,
             )
-            launch_readout_mm(g, vocab, gp[sl])
-            launch_readout_mm(g, x, ge, trans_a=True, accumulate=True)
+            del inputs, dot
+            g_mm = pack_readout(g)
+            del g
+            launch_readout_mm(g_mm, e_mm, gp[sl])
+            launch_readout_mm(g_mm, x_mm, ge, trans_a=True, accumulate=True)
+            del g_mm
         else:
             loss, g, px, ne, ds, gs = _panel_reference(inputs, weight, power, bias)
             _ = torch.mm(g, vocab, out=gp[sl])
             _ = ge.addmm_(g.t(), x)
+            del inputs, dot, g
         gp[sl] += (2 * px[:, None]) * x
         total += loss * fraction
         gn += ne
         gd += ds
         gg += gs
-        del inputs, dot, g
     return total, gp, ge, gn, gd, gg
 
 

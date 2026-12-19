@@ -26,6 +26,8 @@ PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
     "_segment_combine",
     "_segment_scan_kernel",
     "_readout_mm_kernel",
+    "_readout_mm_pack_kernel",
+    "_readout_mm_bf16_kernel",
     "_rational_horner",
     "_rational_swiglu_packed_fwd_kernel",
     "_alg_gap_weights_stats_fwd_kernel",
@@ -33,6 +35,8 @@ PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
     "_causal_prefix_mean_d2_fwd_kernel",
     "_geom_equiv_block_fwd_kernel",
     "_direct_dist_sq_tile",
+    "_hopper_query_stop",
+    "_hopper_pad_row",
     "_hopper_gram_kernel",
     "_hopper_apply_kernel",
     "_hopper_rows_kernel",
@@ -81,10 +85,13 @@ if TYPE_CHECKING:
     _causal_prefix_mean_d2_bwd_kernel: _TritonLauncher
     _geom_equiv_block_fwd_kernel: _TritonLauncher
     _geom_equiv_block_bwd_kernel: _TritonLauncher
+    _hopper_rows_column_sum_kernel: _TritonLauncher
     _hopper_gram_kernel: _TritonLauncher
     _hopper_apply_kernel: _TritonLauncher
     _segment_scan_kernel: _TritonLauncher
     _readout_mm_kernel: _TritonLauncher
+    _readout_mm_pack_kernel: _TritonLauncher
+    _readout_mm_bf16_kernel: _TritonLauncher
     _hopper_rows_kernel: _TritonLauncher
     _hopper_bipolar_kernel: _TritonLauncher
     _flash_norms_kernel: _TritonLauncher
@@ -147,6 +154,45 @@ else:
                 right = tl.load(b + bj, (j[None, :] < n) & (d[:, None] < k), 0.0)
                 acc = tl.dot(left, right, acc, input_precision=precision)
             offset = i[:, None] * n + j[None, :]
+            valid = (i[:, None] < m) & (j[None, :] < n)
+            if accumulate:
+                acc += tl.load(out + offset, valid, 0.0)
+            tl.store(out + offset, acc, valid)
+
+        @triton.jit
+        def _readout_mm_pack_kernel(src, dst, size):  # noqa: ANN202
+            i = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+            x = tl.load(src + i, i < size, 0.0)
+            hi = x.to(tl.bfloat16)
+            tl.store(dst + i, hi, i < size)
+            tl.store(dst + size + i, x - hi.to(tl.float32), i < size)
+
+        @triton.jit
+        def _readout_mm_bf16_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+            a, b, out, m, n, k, trans_a: tl.constexpr, trans_b: tl.constexpr,
+            accumulate: tl.constexpr, splits: tl.constexpr, bn: tl.constexpr,
+        ):
+            # The two BF16 planes are shared across products. Keep both
+            # first-order corrections and a single FP32 accumulator tile.
+            i = tl.program_id(0) * 64 + tl.arange(0, 64)
+            j = tl.program_id(1) * bn + tl.arange(0, bn)
+            part = tl.program_id(2)
+            span = tl.cdiv(k, 32 * splits) * 32
+            acc = tl.zeros((64, bn), tl.float32)
+            for start in range(part * span, (part + 1) * span, 32):
+                d = start + tl.arange(0, 32)
+                ai = d[None, :] * m + i[:, None] if trans_a else i[:, None] * k + d[None, :]
+                bj = j[None, :] * k + d[:, None] if trans_b else d[:, None] * n + j[None, :]
+                ma = (i[:, None] < m) & (d[None, :] < k)
+                mb = (j[None, :] < n) & (d[:, None] < k)
+                ah = tl.load(a + ai, ma, 0.0)
+                al = tl.load(a + m * k + ai, ma, 0.0)
+                bh = tl.load(b + bj, mb, 0.0)
+                bl = tl.load(b + n * k + bj, mb, 0.0)
+                acc = _hopper_dot_acc(al, bh, acc)
+                acc = _hopper_dot_acc(ah, bl, acc)
+                acc = _hopper_dot_acc(ah, bh, acc)
+            offset = (part * m + i[:, None]) * n + j[None, :]
             valid = (i[:, None] < m) & (j[None, :] < n)
             if accumulate:
                 acc += tl.load(out + offset, valid, 0.0)
@@ -1473,8 +1519,32 @@ else:
                 return tl.dot(a, b, acc)
 
         @triton.jit
+        def _hopper_query_stop(starts, batch, key_tile, length: tl.constexpr):  # noqa: ANN202
+            # A query tile can reach a key tile iff its first document
+            # starts before the end of that key tile. Starts are monotone.
+            q = tl.arange(0, 32) * 64
+            first = tl.load(starts + batch * length + q, q < length, length)
+            return tl.min(tl.where(first >= (key_tile + 1) * 64, q, length), axis=0)
+
+        @triton.jit
+        def _hopper_rows_column_sum_kernel(  # noqa: ANN202
+            gsem, cols, starts, heads: tl.constexpr, length: tl.constexpr,
+        ):
+            # Sum only the tiles written by packed rows. Unreachable tiles
+            # can contain arbitrary data from a previous batch chunk.
+            m = tl.program_id(0)
+            bh = tl.program_id(1)
+            stop = _hopper_query_stop(starts, bh // heads, m, length)
+            j = m * 64 + tl.arange(0, 64)
+            acc = tl.zeros((64,), tl.float32)
+            for k in range(m * 64, stop, 64):
+                row = bh * length + k + tl.arange(0, 64)
+                acc += tl.sum(tl.load(gsem + row[:, None] * length + j[None, :]), axis=0)
+            tl.store(cols + bh * length + j, acc)
+
+        @triton.jit
         def _hopper_gram_kernel(  # noqa: ANN202, PLR0913, PLR0917
-            left_ptr, right_ptr, out_ptr, z_ptr, length: tl.constexpr,
+            left_ptr, right_ptr, out_ptr, z_ptr, starts, packed_heads: tl.constexpr, length: tl.constexpr,
             width: tl.constexpr, mode: tl.constexpr, bk: tl.constexpr,
         ):
             # Causal X @ Y.T. In backward accumulate dW in two launches so
@@ -1484,6 +1554,10 @@ else:
             if n > m:
                 return
             bh = tl.program_id(2)
+            if packed_heads:
+                first = tl.load(starts + (bh // packed_heads) * length + m * 64)
+                if first >= (n + 1) * 64:
+                    return
             i = m * 64 + tl.arange(0, 64)
             j = n * 64 + tl.arange(0, 64)
             row = bh * length + i
@@ -1501,6 +1575,21 @@ else:
             tl.store(out_ptr + off, acc)
 
         @triton.jit
+        def _hopper_pad_row(  # noqa: ANN202, PLR0913, PLR0917
+            labels, row, begin, weights, gram_s, gw, gsem, length: tl.constexpr, backward: tl.constexpr,
+        ):
+            # A longer document earlier in this query tile may extend the
+            # apply/column loops beyond the short row's window.
+            first = tl.load(labels + (row % length) // 64 * 64).to(tl.int32)
+            for k in range(first // 64 * 64, begin, 64):
+                pad = row * length + k + tl.arange(0, 64)
+                tl.store(weights + pad, 0.0)
+                if backward:
+                    tl.store(gram_s + pad, 0.0)
+                    tl.store(gw + pad, 0.0)
+                    tl.store(gsem + pad, 0.0)
+
+        @triton.jit
         def _hopper_rows_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
             gram_u, gram_s, weights, usq, udr, rsq, scale, qq, kk, beta, gamma, tau, lam,
             md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, row_params, stride, starts, packed: tl.constexpr,
@@ -1514,9 +1603,26 @@ else:
             h = bh % heads
             mh = bh // 2
             j = tl.arange(0, block)
-            valid = j <= i
             if packed:
-                valid &= j >= tl.load(starts + (bh // heads) * length + i)
+                labels = starts + (bh // heads) * length
+                doc = tl.load(labels + i).to(tl.int32)
+            else:
+                doc = 0
+            if packed and length > 256:
+                # Select the reduction layout from this row alone. A
+                # different document sharing the tile must not affect
+                # the alignment or summation order of the live keys.
+                begin = tl.maximum((i // 64 + 1) * 64 - 256, 0)
+                if block == 256:
+                    if doc < begin:
+                        return
+                    j += begin
+                    _hopper_pad_row(
+                        labels, row, begin, weights, gram_s, gw, gsem, length, backward,
+                    )
+                elif doc >= begin:
+                    return
+            valid = (j <= i) & (j >= doc)
             off = row * length + j
             mi = mh * length + i
             mj = mh * length + j
@@ -1577,7 +1683,10 @@ else:
                 # each distance derivative. Keep FP32 for the row/column sums.
                 tl.store(gram_s + off, grad * lambda_s, tile)
                 tl.store(gw + off, tl.where(active, gs, 0.0), tile)
-                tl.store(gsem + off, gs, j < length)
+                if packed and length > 256:
+                    tl.store(gsem + off, gs, tile)
+                else:
+                    tl.store(gsem + off, gs, j < length)
                 tl.store(row_params + row, tl.sum(gs, axis=0))
                 tl.store(row_params + stride + row, tl.div_rn(-2.0 * tl.sum(grad * sem, axis=0), tl.where(ok, ds, 1.0)))
                 tl.store(row_params + 2 * stride + row, -tl.sum(qgap * gap, axis=0))
@@ -1588,8 +1697,8 @@ else:
                 tl.store(row_params + 5 * stride + row, tl.sum(grad * scalar, axis=0))
 
         @triton.jit
-        def _hopper_apply_kernel(  # noqa: ANN202, PLR0913, PLR0917
-            matrix, x, y, z, out, length: tl.constexpr, width: tl.constexpr,
+        def _hopper_apply_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+            matrix, x, y, z, out, starts, packed_heads: tl.constexpr, length: tl.constexpr, width: tl.constexpr,
             transpose: tl.constexpr, distance: tl.constexpr, vector: tl.constexpr,
             shared: tl.constexpr, bn: tl.constexpr,
         ):
@@ -1602,6 +1711,12 @@ else:
             base = (bh // 2 if shared else bh) * length
             start = m * 64 if transpose else 0
             stop = length if transpose else (m + 1) * 64
+            if packed_heads:
+                if transpose:
+                    stop = _hopper_query_stop(starts, bh // packed_heads, m, length)
+                else:
+                    first = tl.load(starts + (bh // packed_heads) * length + m * 64)
+                    start = first.to(tl.int32) // 64 * 64
             acc = tl.zeros((64, bn), tl.float32)
             sums = tl.zeros((64,), tl.float32)
             for k in range(start, stop, 64):
@@ -2671,12 +2786,35 @@ def launch_segment_scan(x: Tensor, starts: Tensor, *, reverse: bool) -> Tensor:
     return out
 
 
+def pack_readout(x: Tensor) -> Tensor:
+    """Split contiguous FP32 readout operands once for reuse by both GEMMs."""
+    if not FAST_HOPPER.get():
+        return x
+    planes = x.new_empty((2, *x.shape), dtype=torch.bfloat16)
+    _ = _readout_mm_pack_kernel[(triton.cdiv(x.numel(), 1024),)](x, planes, x.numel())
+    return planes
+
+
 def launch_readout_mm(  # noqa: PLR0913
     a: Tensor, b: Tensor, out: Tensor, *, trans_a: bool = False, trans_b: bool = False,
     accumulate: bool = False,
 ) -> None:
     """Multiply a bounded readout panel, optionally accumulating into the vocabulary gradient."""
     m, n = out.shape
+    if a.ndim == 3:
+        # dPoints has only 80 output tiles at 1280 x 512. Split its long
+        # vocabulary reduction, with a fixed reduction order and no atomics.
+        k = a.shape[1 if trans_a else 2]
+        splits = 8 if not (trans_a or trans_b or accumulate) and k >= 8192 else 1
+        dst = out if splits == 1 else out.new_empty((splits, m, n))
+        # Scalar loads for odd strides require a narrower tile to avoid spills.
+        bn = 64 if n % 16 or (m if trans_a else k) % 16 else 128
+        _ = _readout_mm_bf16_kernel[(triton.cdiv(m, 64), triton.cdiv(n, bn), splits)](
+            a, b, dst, m, n, k, trans_a, trans_b, accumulate, splits, bn, num_stages=3,
+        )
+        if splits > 1:
+            _ = torch.sum(dst, dim=0, out=out)
+        return
     _ = _readout_mm_kernel[(triton.cdiv(m, 64), triton.cdiv(n, 64))](
         a, b, out, m, n, a.shape[0 if trans_a else 1], trans_a, trans_b, accumulate,
         "tf32x3" if FAST_HOPPER.get() else "ieee", num_stages=2,
@@ -3240,23 +3378,27 @@ def hopper_staged(  # noqa: PLR0913
     )
 
 
-def _hopper_gram(left: Tensor, right: Tensor, out: Tensor, z: Tensor, mode: str) -> None:
+def _hopper_gram(  # noqa: PLR0913, PLR0917
+    left: Tensor, right: Tensor, out: Tensor, z: Tensor, mode: str, starts: Tensor | None,
+) -> None:
     batch, heads, length, width = left.shape
     _ = _hopper_gram_kernel[(length // 64, length // 64, batch * heads)](
-        left, right, out, z, length, width, mode, 32 if width % 64 else 64,
+        left, right, out, z, z if starts is None else starts, 0 if starts is None else heads,
+        length, width, mode, 32 if width % 64 else 64,
         num_warps=4, num_stages=3, enable_fp_fusion=True,
     )
 
 
-def _hopper_apply(  # noqa: PLR0913
-    matrix: Tensor, x: Tensor, y: Tensor, z: Tensor, out: Tensor, *,
+def _hopper_apply(  # noqa: PLR0913, PLR0917
+    matrix: Tensor, x: Tensor, y: Tensor, z: Tensor, out: Tensor, starts: Tensor | None, *,
     transpose: bool = False, distance: bool = False, vector: bool = False,
 ) -> None:
     batch, heads, length, width = out.shape
     # Two key blocks at L=128 cannot use a third pipeline stage.
     bn = 128 if width % 128 == 0 else (32 if width % 64 else 64)
     _ = _hopper_apply_kernel[(length // 64, width // bn, batch * heads)](
-        matrix, x, y, z, out, length, width, transpose, distance, vector, y.shape[1] != heads, bn,
+        matrix, x, y, z, out, z if starts is None else starts, 0 if starts is None else heads,
+        length, width, transpose, distance, vector, y.shape[1] != heads, bn,
         num_warps=4, num_stages=2 if length <= 128 else 3, enable_fp_fusion=True,
     )
 
@@ -3298,32 +3440,42 @@ def _hopper_pairs(  # noqa: PLR0913, PLR0914
     for start in range(0, batch, chunk):
         sl = slice(start, start + chunk)
         size = q[sl].shape[0]
-        _hopper_gram(u[sl], u[sl], gram_u, z[sl], "gram")
-        _hopper_gram(q[sl], k[sl], gram_s, z[sl], "gram")
+        packed = starts[sl] if starts is not None and length > 256 else None
+        _hopper_gram(u[sl], u[sl], gram_u, z[sl], "gram", packed)
+        _hopper_gram(q[sl], k[sl], gram_s, z[sl], "gram", packed)
         if backward is not None:
             c, gm, gm2 = backward.c, backward.gm, backward.gm2
-            _hopper_gram(backward.gs_scaled[sl], sv[sl], gw, z[sl], "gram")
-            _hopper_gram(backward.gv[sl], vec[sl], gw, z[sl], "vector")
+            _hopper_gram(backward.gs_scaled[sl], sv[sl], gw, z[sl], "gram", packed)
+            _hopper_gram(backward.gv[sl], vec[sl], gw, z[sl], "vector", packed)
             rows = backward.params[:, sl]
         else:
             c = gm = gm2 = rows = z
-        _ = _hopper_rows_kernel[(size * heads * length,)](
-            gram_u, gram_s, weights, usq[sl], udr[sl], rsq, scale[sl], qq[sl], kk[sl],
-            beta, gamma, tau, lam, md[sl], md2[sl], low[sl], z[sl], ties[sl],
-            gw, c[sl], gm[sl], gm2[sl], gsem, rows, z.numel(), z if starts is None else starts[sl], starts is not None, heads, length, triton.next_power_of_2(length),
-            power, backward is not None, num_warps=1 if length <= 256 else (4 if length <= 1024 else 8), enable_fp_fusion=True,
-        )
+        full = triton.next_power_of_2(length)
+        for block in ((256, full) if packed is not None else (full,)):
+            _ = _hopper_rows_kernel[(size * heads * length,)](
+                gram_u, gram_s, weights, usq[sl], udr[sl], rsq, scale[sl], qq[sl], kk[sl],
+                beta, gamma, tau, lam, md[sl], md2[sl], low[sl], z[sl], ties[sl],
+                gw, c[sl], gm[sl], gm2[sl], gsem, rows, z.numel(),
+                z if starts is None else starts[sl], starts is not None, heads, length, block,
+                power, backward is not None, num_warps=1 if block <= 256 else (4 if block <= 1024 else 8),
+                enable_fp_fusion=True,
+            )
         if backward is not None:
-            _ = torch.sum(gsem[:size], dim=2, out=backward.cols[sl])
-            _hopper_apply(gw, u[sl], u[sl], z[sl], backward.guq[sl], distance=True)
-            _hopper_apply(gw, u[sl], u[sl], z[sl], backward.guk[sl], distance=True, transpose=True)
-            _hopper_apply(gram_s, q[sl], k[sl], z[sl], backward.gq[sl], distance=True)
-            _hopper_apply(gram_s, k[sl], q[sl], z[sl], backward.gk[sl], distance=True, transpose=True)
-            _hopper_apply(weights, backward.gs_scaled[sl], backward.gs_scaled[sl], z[sl], backward.gsv[sl], transpose=True)
-            _hopper_apply(weights, backward.gv[sl], backward.gv_scaled[sl], z[sl], backward.gvec[sl], transpose=True, vector=True)
+            if packed is None:
+                _ = torch.sum(gsem[:size], dim=2, out=backward.cols[sl])
+            else:
+                _ = _hopper_rows_column_sum_kernel[(length // 64, size * heads)](
+                    gsem, backward.cols[sl], packed, heads, length,
+                )
+            _hopper_apply(gw, u[sl], u[sl], z[sl], backward.guq[sl], packed, distance=True)
+            _hopper_apply(gw, u[sl], u[sl], z[sl], backward.guk[sl], packed, distance=True, transpose=True)
+            _hopper_apply(gram_s, q[sl], k[sl], z[sl], backward.gq[sl], packed, distance=True)
+            _hopper_apply(gram_s, k[sl], q[sl], z[sl], backward.gk[sl], packed, distance=True, transpose=True)
+            _hopper_apply(weights, backward.gs_scaled[sl], backward.gs_scaled[sl], z[sl], backward.gsv[sl], packed, transpose=True)
+            _hopper_apply(weights, backward.gv[sl], backward.gv_scaled[sl], z[sl], backward.gvec[sl], packed, transpose=True, vector=True)
         else:
-            _hopper_apply(weights, sv[sl], sv[sl], z[sl], s[sl])
-            _hopper_apply(weights, vec[sl], vec[sl], z[sl], v[sl], vector=True)
+            _hopper_apply(weights, sv[sl], sv[sl], z[sl], s[sl], packed)
+            _hopper_apply(weights, vec[sl], vec[sl], z[sl], v[sl], packed, vector=True)
 
 
 def _flash_norms(

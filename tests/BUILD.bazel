@@ -461,6 +461,20 @@ py_test(
 )
 
 py_test(
+    name = "test_packed_eod",
+    size = "small",
+    srcs = ["test_packed_eod.py"],
+    deps = [
+        "//src/aro/models:aro_lm",
+        "//src/aro:geometry",
+        "//src/aro:kernels",
+        "//src/aro:nn_utils",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_phase3_core",
     size = "small",
     srcs = ["test_phase3_core.py"],
@@ -543,6 +557,19 @@ py_test(
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
         "//src/aro/train:recursive_adapt",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_readout_hopper_opt",
+    size = "small",
+    srcs = ["test_readout_hopper_opt.py"],
+    deps = [
+        "//src/aro:_triton_ops",
+        "//src/aro:geometry",
+        "//src/aro:kernels",
         "@pypi//pytest",
         "@pypi//torch",
     ],
@@ -697,11 +724,13 @@ pyright_test(
         ":test_nested_prose",
         ":test_observer",
         ":test_observer_index",
+        ":test_packed_eod",
         ":test_phase3_core",
         ":test_phase3_reasoning",
         ":test_pr4_architectures",
         ":test_public_eval",
         ":test_qualify",
+        ":test_readout_hopper_opt",
         ":test_recursive_adapt",
         ":test_recursive_mediator",
         ":test_scaling_corpus",

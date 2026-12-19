@@ -99,7 +99,7 @@ class InterventionResult:
     n_total: int
     n_base_correct: int
     unconditional_flip_rate: float
-    conditional_flip_rate_given_correct: float
+    conditional_flip_rate_given_correct: float | None
     mean_donor_margin_shift: float
 
 
@@ -352,10 +352,7 @@ def _align_donor_state_to_mask(
     donor_state: MediatorState,
     base_mask: torch.Tensor,
     donor_mask: torch.Tensor,
-    fields: tuple[str, ...],
 ) -> MediatorState | None:
-    if any(f not in {"referent", "partner", "relation", "description"} for f in fields):
-        return None
     base_idx = base_mask[0].nonzero(as_tuple=False).squeeze(-1)
     donor_idx = donor_mask[0].nonzero(as_tuple=False).squeeze(-1)
     n_base = int(base_idx.numel())
@@ -416,7 +413,7 @@ def _eval_one_swap(
     donor_state = donor_tr.trace.round_states[spec.round_index]
     if base_ids.shape[1] != donor_ids.shape[1]:
         donor_mask = _position_mask_for_target(donor, int(donor_ids.shape[1]), eff_target, dev)
-        aligned = _align_donor_state_to_mask(donor_state, mask, donor_mask, fields)
+        aligned = _align_donor_state_to_mask(donor_state, mask, donor_mask)
         if aligned is None:
             return None
         donor_state = aligned
@@ -477,6 +474,8 @@ def run_causal_donor_interventions(
         n_total=n_total,
         n_base_correct=n_base_ok,
         unconditional_flip_rate=float(n_flip_all) / float(n_total),
-        conditional_flip_rate_given_correct=float(n_flip_ok) / float(max(1, n_base_ok)),
+        conditional_flip_rate_given_correct=(
+            float(n_flip_ok) / float(n_base_ok) if n_base_ok > 0 else None
+        ),
         mean_donor_margin_shift=shift_sum / float(n_total),
     )

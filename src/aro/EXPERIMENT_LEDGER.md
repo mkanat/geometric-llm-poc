@@ -193,6 +193,11 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - The flat algebraic stack now supports optional isolated EOD segments and bounded vocabulary panels. At L=128, the synthetic CPU parity probe for 150,627,833 and 350,190,481 parameters measured zero suffix probability change and zero prefix activation gradient in both modes. Strict maximum Sim(N) errors were 8.58e-6 and 9.54e-6. These are implementation checks only.
 - Triton 3.9 and ptxas SM90a lowered 120 signatures with zero spill loads or stores and at most 82,944 B shared memory. TF32x3 readout products emitted m64n64k8 WGMMA. The separate `tmp/scripts/profile_h100_sota_v49k.py` targets `hopper_profile_sota_v49k/report.json`. It defaults to synthetic documents and accepts a verified packed corpus via `--corpus-subdir`. GPU parity, capture, throughput, memory and training quality remain unverified.
 
+## Packed H100 throughput follow-up (2026-12-19)
+
+- The pinned H100 80GB HBM3 baseline in `tmp/scripts/p1_p2_results/hopper_profile_sota_v49k/report.json` passed parity and EOD isolation in all 12 configurations with zero OOMs. With synthetic documents every 97 tokens, AdamW reached 97.7k/77.1k/56.0k tok/s at 150M and 70.4k/55.7k/40.3k at 350M for L=128/1024/2048. Its 65,536-row readout took 377.2 ms at 1.05 GiB peak allocation.
+- **Local candidate, pending H100 measurements.** Fast panel readout reuses BF16 high and residual planes for three products per dot with FP32 accumulation and splits the long vocabulary reduction eight ways. Packed attention skips unreachable 64-token tiles and uses a 256-entry reduction for rows whose causal document prefix fits, retaining full reductions otherwise. Triton 3.9 SM90a compilation and disassembly covered 212 signatures with zero spill stores or loads and at most 82,944 B shared memory. The CPU interpreter measured exactly zero prefix gradients and suffix changes at L=1024 and 2048. A CPU simulation at V=49,152 and 65,537 passed the pinned readout loss and five derivative tolerances. GPU parity, graph replay, peak memory, throughput and training quality remain unmeasured for these changes. Preserve the pinned report when timing this candidate.
+
 ## 3. Structural Dead Ends vs. Single-Scale Negative Screens
 
 ### Structural Dead Ends (Do Not Re-Run Without Fixing the Root Mechanism)

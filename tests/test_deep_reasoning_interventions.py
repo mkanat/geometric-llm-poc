@@ -266,6 +266,23 @@ def test_self_swap_is_a_no_op_and_counterfactual_donor_moves_margin(
     assert self_res.unconditional_flip_rate == pytest.approx(0.5)
     assert self_res.conditional_flip_rate_given_correct == pytest.approx(0.0)
 
+    # When no base example is correct (0/0), the conditional flip rate is undefined (None).
+    twin = _with_foil_flipped_twin(groups[0])
+    wrong_only = next(
+        g
+        for g in twin
+        if run_causal_donor_interventions(
+            model, tok, (g,), InterventionSpec("self_swap", 0, "all_points", "supporting")
+        ).n_base_correct
+        == 0
+    )
+    res_none = run_causal_donor_interventions(
+        model, tok, (wrong_only,), InterventionSpec("self_swap", 0, "all_points", "supporting")
+    )
+    assert res_none.n_total == 1
+    assert res_none.n_base_correct == 0
+    assert res_none.conditional_flip_rate_given_correct is None
+
     cf_res = run_causal_donor_interventions(
         model,
         tok,

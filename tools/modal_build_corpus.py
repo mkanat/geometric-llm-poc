@@ -23,6 +23,7 @@ from __future__ import annotations
 import gzip
 import importlib
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -79,7 +80,7 @@ _cpu_image = (
 _data_vol = modal.Volume.from_name(_DATA_VOLUME_NAME, create_if_missing=True, version=2)
 _ENCODE_BATCH_SIZE = 2048
 _ENCODE_BATCH_MAX_CHARS = 4_000_000
-_TOKENS_PER_INGEST_SHARD = 500_000_000
+_TOKENS_PER_INGEST_SHARD = 400_000_000
 _MAX_SHARDS_PER_SOURCE = 16
 
 
@@ -534,6 +535,11 @@ def stage3_ingest_source(job: dict[str, object]) -> dict[str, object]:  # noqa: 
         for raw_text, url, lic in _iter_hf_source(
             src, phase=phase, shard_idx=shard_idx, num_shards=num_shards
         ):
+            # Lossless mathematical lower bound: 1 Byte-BPE token >= 1 UTF-8 byte.
+            if src.min_tokens > 1 and len(raw_text) * 4 < src.min_tokens:
+                continue
+            if src.min_tokens > 1 and len(raw_text.encode("utf-8")) < src.min_tokens:
+                continue
             if is_code and not accept_code_document(raw_text, lic):
                 continue
             text = raw_text[:max_chars_cap] if max_chars_cap is not None and len(raw_text) > max_chars_cap else raw_text
@@ -595,7 +601,7 @@ def _iter_staged_source(
 @app.function(
     image=_cpu_image,
     cpu=8.0,
-    memory=32768,
+    memory=65536,
     timeout=7200,
     retries=0,
     min_containers=0,
@@ -778,6 +784,7 @@ def stage4_mix_and_shard(  # noqa: PLR0912, PLR0914, PLR0915
     }
     _ = atomic_write_json(out_dir / "manifest.json", manifest_payload)
     _ = atomic_write_json(out_dir / "COMPLETE.json", {"complete": True, "recipe_sha256": recipe_sha})
+    shutil.rmtree(out_dir / "staging", ignore_errors=True)
     _data_vol.commit()
     return manifest_payload
 
@@ -800,6 +807,8 @@ def _build_stage3_jobs(recipe: SotaCorpusRecipe, run_dir_rel: str) -> list[dict[
                     (src_target + _TOKENS_PER_INGEST_SHARD - 1) // _TOKENS_PER_INGEST_SHARD,
                 ),
             )
+            if src.min_tokens >= 4096 and src_target >= 50_000_000:
+                n_shards = max(n_shards, 4)
             per_shard_target = (src_target + n_shards - 1) // n_shards
             for shard_idx in range(n_shards):
                 jobs.append(

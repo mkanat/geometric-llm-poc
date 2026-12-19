@@ -28,6 +28,7 @@ from aro.data.scaling_corpus import verify_corpus_manifest
 from aro.geometry import alg_gap_nll
 from aro.kernels import (
     aro_runtime_mode,
+    fast_hopper_enabled,
     fast_hopper_mode,
     get_triton_launch_counts,
     panel_vocab_nll,
@@ -128,10 +129,13 @@ def _isolation(model: AROLanguageModel, ids: torch.Tensor, vocab: int) -> dict[s
         raise RuntimeError("Missing scalar stream")
     starts = model._document_starts(ids)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
     x0, s0 = x, s
+    expected = torch.bfloat16 if fast_hopper_enabled() else torch.float32
     for layer in model.aro_layers:
         x, s = layer.forward(
             x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
         )
+        if x.dtype != torch.float32 or s is None or s.dtype != expected:
+            raise RuntimeError("Unexpected spatial or scalar residual precision")
     pts = model.readout.forward(x, s, frame, starts)
     gx, gs = torch.autograd.grad(pts[:, cut:].square().sum(), (x0, s0))
     leak = float(torch.maximum(gx[:, :cut].abs().max(), gs[:, :cut].abs().max()).item())
@@ -466,8 +470,15 @@ def _bench(  # noqa: PLR0914, PLR0915
         )
         if not launches["geom_block_fwd"] or not launches["geom_block_bwd"]:
             raise RuntimeError("Expected fused geometric channel kernels")
-        if not attention_ms or not readout_ms or not launches["flash_alg_attn_fwd"]:
+        if not (attention_ms and readout_ms and launches["flash_alg_attn_fwd"] and launches["flash_alg_attn_bwd"]):
             raise RuntimeError("Expected staged attention and panel vocabulary kernels")
+        # Per chunk: two forward and four backward Grams. Each pass launches
+        # one row kernel at short lengths, three for the packed windows above 256.
+        calls = {str(k["name"]): cast("float", k["calls"]) for k in kernels}
+        grams = calls.get("_hopper_gram_kernel", 0)
+        rows = calls.get("_hopper_rows_kernel", 0)
+        if not grams or rows != (grams if length > 256 else grams / 3):
+            raise RuntimeError(f"Unexpected staged attention launches {rows=} {grams=}")
         if cfg.eod_token_id is None:
             raise RuntimeError("Expected an EOD marker")
         eods = sum(int((xb == cfg.eod_token_id).sum().item()) for xb, _ in batches)

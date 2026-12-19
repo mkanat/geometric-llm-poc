@@ -1209,6 +1209,37 @@ def test_fast_hopper_batched_muon_matches_native_and_restarts() -> None:
             assert p.dtype == torch.float32
 
 
+def test_hopper_scalar_storage_and_norm() -> None:
+    """Only scalar residuals may round. Small values expose the BF16 RMS epsilon."""
+    seed_all(691)
+    cfg = AROLayerConfig(
+        num_channels=8, n_heads=4, scalar_dim=64, gate_mode="algebraic",
+        scalar_ffn_activation="rational_silu",
+    )
+    block = GeometricEquivariantBlock(cfg).to(_triton_device())
+    x = torch.randn(2, 7, 8, 64, device=_triton_device())
+    s = torch.randn(2, 7, 64, device=x.device) * 1e-3
+    branch = block.scalar_branch
+    assert branch is not None
+    with kernels.fast_hopper_mode():
+        points, residual = block.forward(x, s)
+        assert residual is not None
+        assert residual.dtype == torch.bfloat16
+        assert points.dtype == torch.float32
+        norm = branch.s_norm.forward(residual)
+        assert norm.dtype == torch.float32
+        torch.testing.assert_close(norm, branch.s_norm.forward(residual.float()), atol=0, rtol=0)
+        backward_loss(norm.square().mean())
+        for weight in (branch.s_w3.weight, branch.s_norm.weight, branch.res_alpha_s):
+            assert weight.grad is not None
+            assert weight.grad.dtype == torch.float32
+            assert torch.isfinite(weight.grad).all()
+    for dtype in (torch.float32, torch.float64):
+        _, strict = block.to(dtype).forward(x.to(dtype), s.to(dtype))
+        assert strict is not None
+        assert strict.dtype == dtype
+
+
 def test_fast_hopper_training_and_strict_reload() -> None:
     seed_all(191)
     model = AROLanguageModel(

@@ -325,6 +325,14 @@ class RadialGapKernel(nn.Module):
         return score + (bumps * self.bump_w.view(1, self.n_heads, 1, 1, -1)).sum(dim=-1)
 
 
+def _scalar_residual(s: Tensor, alpha: Tensor, update: Tensor) -> Tensor:
+    """Round only the stored scalar stream. Spatial points always keep their precision."""
+    if fast_hopper_enabled() and s.dtype in {torch.float32, torch.bfloat16}:
+        # Promote explicitly so the scalar gain gradient also reduces in FP32.
+        return (s.float() + alpha * update.float()).bfloat16()
+    return s + alpha.to(s.dtype) * update
+
+
 @final
 class _ScalarAttentionBranch(nn.Module):
     """Full-capacity Sim(N)-invariant scalar stream coupling inside `MetricGapAttention`."""
@@ -521,20 +529,22 @@ class _ScalarAttentionBranch(nn.Module):
         """Apply output projection and residual update from pre-aggregated `(s_agg, mean_d, mean_d2)`."""
         mean_d_raw, mean_d2_raw = stats
         batch, seq_len, _ = s.shape
+        mixed = fast_hopper_enabled() and s.dtype in {torch.float32, torch.bfloat16}
+        dtype = torch.float32 if mixed else s.dtype
         s_agg = (
             s_agg_heads.permute(0, 2, 1, 3)
             .reshape(batch, seq_len, self.n_heads * self.s_head_dim)
-            .to(s.dtype)
+            .to(dtype)
         )
-        mean_d = mean_d_raw.permute(0, 2, 1).to(s.dtype)
-        mean_d2 = mean_d2_raw.permute(0, 2, 1).to(s.dtype)
+        mean_d = mean_d_raw.permute(0, 2, 1).to(dtype)
+        mean_d2 = mean_d2_raw.permute(0, 2, 1).to(dtype)
         s_cat = torch.cat([s_agg, mean_d, mean_d2], dim=-1)
         out = (
-            scalar_projection(s_cat, self.w_s_out.weight, bf16=True)
-            if fast_hopper_enabled() and s.dtype == torch.float32
+            scalar_projection(s_cat, self.w_s_out.weight, bf16=True, bf16_output=True)
+            if mixed
             else self.w_s_out.forward(s_cat)
         )
-        return s + self.res_alpha_s.to(s.dtype) * out
+        return _scalar_residual(s, self.res_alpha_s, out)
 
     def update_from_stats(
         self,
@@ -1212,22 +1222,22 @@ class _ScalarFFNBranch(nn.Module):
             if self.use_algebraic
             else torch.log(safe_div(nu, mean_nu).clamp_min(1e-6))
         )
-        geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s.dtype)
+        geom_inv = torch.cat([cos_theta.squeeze(-1), rel_nu.squeeze(-1)], dim=-1).to(s_normed.dtype)
         s_in = s_normed + scalar_projection(geom_inv, self.inv_proj.weight, bf16=False)
-        if fast_hopper_enabled() and s.dtype == torch.float32:
+        if fast_hopper_enabled() and s_normed.dtype == torch.float32:
             s_ff = (
                 try_bf16_rational_ffn(s_in, self.s_w12.weight, self.s_w3.weight)
                 if self.ffn_activation == "rational_silu" else None
             )
             if s_ff is None:
                 gated = self._gated_packed(scalar_projection(s_in, self.s_w12.weight, bf16=True))
-                s_ff = scalar_projection(gated, self.s_w3.weight, bf16=True)
+                s_ff = scalar_projection(gated, self.s_w3.weight, bf16=True, bf16_output=True)
         else:
             gated = self._gated_packed(self.s_w12.forward(s_in))
             s_ff = self.s_w3.forward(gated)
         if self.training and self.dropout_p > 0.0:
             s_ff = fn.dropout(s_ff, p=self.dropout_p, training=True)
-        return s + self.res_alpha_s.to(s.dtype) * s_ff
+        return _scalar_residual(s, self.res_alpha_s, s_ff)
 
 
 @final

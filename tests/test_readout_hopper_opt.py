@@ -84,6 +84,29 @@ def test_fast_panel_loss_and_all_derivatives() -> None:
         torch.testing.assert_close(a, b, atol=3e-6, rtol=2e-4)
 
 
+def test_packed_hopper_window_coverage() -> None:
+    """Uniform scores give exact counts through half-tiles and both fallback thresholds."""
+    length = 512
+    pos = torch.arange(length, device=_DEVICE)
+    starts = torch.where(pos < 301, 0, 301 + (pos - 301) // 97 * 97).unsqueeze(0)
+    h = torch.ones(2, device=_DEVICE)
+    u = h.new_zeros((1, 1, length, 256), dtype=torch.bfloat16)
+    q = u.expand(1, 2, length, 256)[..., :128].contiguous()
+    values = torch.ones_like(q).repeat(1, 1, 1, 2)
+    out = ops.launch_flash_alg_attn_fwd(
+        (u, h.new_zeros(1, 256), h.new_ones(1, 1, length), q, q, values, q, h, h * 0, h, h),
+        log2_power=4,
+        use_bipolar=True,
+        use_subquad_time=True,
+        bf16_sv=True,
+        starts=starts,
+    )
+    counts = (pos + 1 - starts).float().unsqueeze(1)
+    for stat in out[5:]:
+        torch.testing.assert_close(stat, counts.expand_as(stat), rtol=0, atol=0)
+    torch.testing.assert_close(out[0], torch.ones_like(out[0]))
+
+
 def test_packed_hopper_tile_boundary() -> None:
     """Mix long and short rows in a single tile, then change earlier boundaries."""
     length, cut = 384, 301

@@ -731,7 +731,6 @@ else:
             z_sum = tl.full((), 0.0, dtype=tl.float32)
             k_min = tl.full((), 0.0, dtype=tl.float32)
             moment = tl.full((), 0.0, dtype=tl.float32)
-            target_inv = tl.full((), 0.0, dtype=tl.float32)
             tgt_x = tl.full((), 0.0, dtype=tl.float32)
             for v_off in range(0, vocab_size, block_v):
                 v_idx = v_off + tl.arange(0, block_v)
@@ -754,12 +753,23 @@ else:
                     # available. Exclude every tied minimum from both.
                     active = v_mask & (d2 > d2_min)
                     moment += tl.sum(tl.where(active, w * inv, 0.0), axis=0)
-                    target_inv += tl.sum(tl.where(active & (v_idx == tgt), inv, 0.0), axis=0)
                 z_sum += tl.sum(tl.where(v_mask, w, 0.0), axis=0)
                 k_min += tl.sum(tl.where(v_mask & (d2 == d2_min), 1.0, 0.0), axis=0)
-                tgt_x += tl.sum(tl.where(v_mask & (v_idx == tgt), x, 0.0), axis=0)
+                if not save_tie_grad:
+                    tgt_x += tl.sum(tl.where(v_mask & (v_idx == tgt), x, 0.0), axis=0)
 
             if save_tie_grad:
+                # Gather the one target directly instead of reducing two
+                # one-hot vectors across every vocabulary tile.
+                safe_tgt = tl.where((tgt >= 0) & (tgt < vocab_size), tgt, 0)
+                target_dot = tl.load(dot_ptr + row_base + safe_tgt)
+                target_e = tl.load(e_sq_ptr + safe_tgt)
+                target_dist = tl.maximum(p_i + target_e - 2.0 * target_dot, 0.0)
+                target_d2 = tl.where(den_ok, tl.div_rn(target_dist, safe_den), 0.0)
+                if use_norm_bias:
+                    target_d2 -= norm_bias_lam * tl.where(den_ok, tl.div_rn(target_e, safe_den), 0.0)
+                tgt_x = tl.maximum(target_d2 - d2_min, 0.0) * scale
+                target_inv = tl.where(target_d2 > d2_min, tl.div_rn(1.0, 1.0 + tgt_x), 0.0)
                 total = gam * (target_inv - tl.div_rn(moment, tl.maximum(z_sum, 1.0)))
                 tl.store(tie_grad_ptr + row, tl.div_rn(total, tl.maximum(k_min, 1.0)))
             u_t = 1.0 + tgt_x
@@ -1586,11 +1596,21 @@ else:
         def _hopper_pad_row(  # noqa: ANN202, PLR0913, PLR0917
             labels, row, begin, weights, gram_s, gw, gsem, length: tl.constexpr, backward: tl.constexpr,
         ):
-            # A longer document earlier in this query tile may extend the
-            # apply/column loops beyond the short row's window.
-            first = tl.load(labels + (row % length) // 64 * 64).to(tl.int32)
-            for k in range(first // 64 * 64, begin, 64):
-                pad = row * length + k + tl.arange(0, 64)
+            # The apply kernels read complete 64-column tiles, including
+            # earlier documents in this query tile and the causal tail.
+            i = row % length
+            first = tl.load(labels + i // 64 * 64).to(tl.int32)
+            # A half-tile shift leaves 32 zero columns on each side.
+            lane = tl.arange(0, 64)
+            for k in range(first // 64 * 64, begin // 64 * 64, 64):
+                pad = row * length + k + lane
+                tl.store(weights + pad, 0.0)
+                if backward:
+                    tl.store(gram_s + pad, 0.0)
+                    tl.store(gw + pad, 0.0)
+                    tl.store(gsem + pad, 0.0)
+            if begin % 64 != 0:
+                pad = row * length + begin - 32 + lane + tl.where(lane < 32, 0, 128)
                 tl.store(weights + pad, 0.0)
                 if backward:
                     tl.store(gram_s + pad, 0.0)
@@ -1604,13 +1624,14 @@ else:
             heads: tl.constexpr, length: tl.constexpr, block: tl.constexpr,
             power: tl.constexpr, backward: tl.constexpr,
         ):
-            # The full-width fallback is usually idle on packed data.
+            # Wider fallbacks are usually idle on packed data.
             # One CTA checks eight consecutive rows within a query tile.
             # Only launch the expensive reductions for the long prefixes.
-            if packed and length > 256 and block > 256:
+            if packed and length > 256 and block > 128:
                 first = tl.program_id(0) * 8
                 i = first % length
-                begin = (i // 64 + 1) * 64 - 256
+                # All eight rows share both window origins. Starts are monotone.
+                begin = (i // 32 + 1) * 32 - 128 if block == 256 else (i // 64 + 1) * 64 - 256
                 labels = starts + (first // (heads * length)) * length
                 if tl.load(labels + i) >= begin:
                     return
@@ -1647,15 +1668,21 @@ else:
                 # Select the reduction layout from this row alone. A
                 # different document sharing the tile must not affect
                 # the alignment or summation order of the live keys.
-                begin = tl.maximum((i // 64 + 1) * 64 - 256, 0)
-                if block == 256:
+                # Align short windows to half a tile to reduce padding.
+                # Longer documents retain the medium and full reductions.
+                short = tl.maximum((i // 32 + 1) * 32 - 128, 0)
+                medium = tl.maximum((i // 64 + 1) * 64 - 256, 0)
+                if block <= 256:
+                    begin = short if block == 128 else medium
                     if doc < begin:
+                        return
+                    if block == 256 and doc >= short:
                         return
                     j += begin
                     _hopper_pad_row(
                         labels, row, begin, weights, gram_s, gw, gsem, length, backward,
                     )
-                elif doc >= begin:
+                elif doc >= medium:
                     return
             valid = (j <= i) & (j >= doc)
             off = row * length + j
@@ -1776,7 +1803,7 @@ else:
 
         @triton.jit
         def _hopper_bipolar_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
-            u, role, guq, guk, rows, cols, gu, partial, length: tl.constexpr,
+            u, role, guq, guk, rows, cols, gu, partial, scales, g_scale, length: tl.constexpr,
             width: tl.constexpr, metrics: tl.constexpr,
         ):
             # Combine polarities before the BF16 store. Reduce dRole in
@@ -1786,6 +1813,7 @@ else:
             d = tl.arange(0, width)
             a = 2 * mh * length + i
             b = a + length
+            tl.store(g_scale + mh * length + i, tl.load(scales + a) + tl.load(scales + b))
             da = tl.load(rows + a) - tl.load(cols + a)
             db = tl.load(rows + b) - tl.load(cols + b)
             coeff = 2.0 * (da - db)
@@ -3075,7 +3103,7 @@ def launch_vocab_alg_gap_nll_fwd(  # noqa: PLR0914 # pragma: no cover
         vocab_size,
         _f32_scalar(norm_bias_lambda),
         log2_power=log2_power,
-        block_v=4096 if FAST_HOPPER.get() and vocab_size == 4096 else 1024,
+        block_v=4096 if FAST_HOPPER.get() and vocab_size == 4096 else (2048 if tie_grad is not None else 1024),
         enable_fp_fusion=FAST_HOPPER.get(),
         use_norm_bias=int(use_nb),
         save_tie_grad=tie_grad is not None,
@@ -3324,7 +3352,8 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
     mixed = vc_3d.dtype == torch.bfloat16
     if mixed:
         c_pad = 16
-    tok_blk = 1 if mixed else 16
+    # Accumulate four tokens locally to quarter the FP32 parameter partials.
+    tok_blk = 4 if mixed else 16
     n_ctas = int(triton.cdiv(n_tok, tok_blk))
     g_vc = torch.empty_like(vc_3d)
     g_dg1 = dg1_2d.new_empty((n_tok, hid_ch)) if has_dg else vc_3d.new_empty((0, hid_ch))
@@ -3482,8 +3511,8 @@ def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
         else:
             c = gm = gm2 = rows = z
         full = triton.next_power_of_2(length)
-        for block in ((256, full) if packed is not None else (full,)):
-            group = 8 if packed is not None and block > 256 else 1
+        for block in ((128, 256, full) if packed is not None else (full,)):
+            group = 8 if packed is not None and block > 128 else 1
             _ = _hopper_rows_kernel[(size * heads * length // group,)](
                 gram_u, gram_s, weights, usq[sl], udr[sl], rsq, scale[sl], qq[sl], kk[sl],
                 beta, gamma, tau, lam, md[sl], md2[sl], low[sl], z[sl], ties[sl],
@@ -3748,13 +3777,13 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0914, PLR0915 # pragma: no c
         )
         g_u_c = torch.empty_like(u_c)
         partial = beta.new_empty((bsz, n_metric_heads, seq_len // 16, d_u))
+        g_scale = torch.empty_like(d_scale_m)
         _ = _hopper_bipolar_kernel[(seq_len // 16, bsz * n_metric_heads)](
-            u_c, r_pos, g_u_q, g_u_k, params[0], cols, g_u_c, partial,
+            u_c, r_pos, g_u_q, g_u_k, params[0], cols, g_u_c, partial, params[1], g_scale,
             seq_len, d_u, n_metric_heads, enable_fp_fusion=True,
         )
         g_rsq = params[0].view(bsz, n_metric_heads, 2, seq_len).sum(dim=(0, 2, 3))
         g_role = partial.sum(dim=(0, 2)) + 2.0 * g_rsq[:, None] * r_pos
-        g_scale = params[1].view(bsz, n_metric_heads, 2, seq_len).sum(dim=2)
         gb, gg, gt, gl = (t.clone() for t in params[2:].sum(dim=(1, 3)).unbind())
         return g_u_c, g_role, g_scale, g_sq, g_sk, g_sv, g_v_vec, gb, gg, gt, gl
 

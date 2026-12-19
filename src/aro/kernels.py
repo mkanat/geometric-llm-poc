@@ -2324,26 +2324,27 @@ class _BF16Linear(torch.autograd.Function):
 
     @staticmethod
     @override
-    def forward(ctx: _AutogradCtx, x: Tensor, weight: Tensor) -> Tensor:
+    def forward(ctx: _AutogradCtx, x: Tensor, weight: Tensor, bf16_output: bool) -> Tensor:
         x16, w16 = x.bfloat16(), weight.bfloat16()
         ctx.save_for_backward(x16, w16)
-        return _bf16_mm(x16.reshape(-1, x.shape[-1]), w16.T)
+        flat = x16.reshape(-1, x.shape[-1])
+        return torch.mm(flat, w16.T) if bf16_output else _bf16_mm(flat, w16.T)
 
     @staticmethod
     @override
-    def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
+    def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, None]:
         x16, w16 = ctx.saved_tensors
         g16 = grad_outputs[0].bfloat16()
-        return _bf16_mm(g16, w16).view_as(x16), _bf16_mm(g16.T, x16.reshape(-1, x16.shape[-1]))
+        return _bf16_mm(g16, w16).view_as(x16), _bf16_mm(g16.T, x16.reshape(-1, x16.shape[-1])), None
 
 
-def scalar_projection(x: Tensor, weight: Tensor, *, bf16: bool) -> Tensor:
-    """Bias-free scalar projection with optional BF16 operands and FP32 results."""
-    if not bf16 and not (fast_hopper_enabled() and x.dtype == torch.float32):
+def scalar_projection(x: Tensor, weight: Tensor, *, bf16: bool, bf16_output: bool = False) -> Tensor:
+    """Bias-free projection with optional BF16 operands and output. Mixed dW accumulates in FP32."""
+    if not bf16 and not bf16_output and not (fast_hopper_enabled() and x.dtype == torch.float32):
         return torch.nn.functional.linear(x, weight)
     if x.dtype != torch.float32 or weight.dtype != torch.float32:
         raise ValueError("Selective BF16 requires FP32 inputs and master weights")
-    out = cast("Callable[..., Tensor]", _BF16Linear.apply)(x, weight)
+    out = cast("Callable[..., Tensor]", _BF16Linear.apply)(x, weight, bf16_output)
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
@@ -2428,7 +2429,7 @@ class _BF16RationalFFN(torch.autograd.Function):
         ab = torch.mm(x16, w12_16.T) if fast_hopper_enabled() else _bf16_mm(x16, w12_16.T)
         hidden = _OP_RATIONAL_FWD(ab, True)  # noqa: FBT003
         ctx.save_for_backward(x16, w12_16, w3_16, ab, hidden)
-        return _bf16_mm(hidden, w3_16.T)
+        return torch.mm(hidden, w3_16.T) if ab.dtype == torch.bfloat16 else _bf16_mm(hidden, w3_16.T)
 
     @staticmethod
     @override

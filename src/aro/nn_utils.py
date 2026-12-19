@@ -41,6 +41,9 @@ class TypedRMSNorm(nn.RMSNorm):
     @override
     def forward(self, x: Tensor) -> Tensor:
         """Apply RMS normalization to `x` using fused dtype-matched weight."""
+        # Scalar residual storage may be BF16. Keep the FP32 epsilon, gain and reduction.
+        if x.dtype == torch.bfloat16 and fast_hopper_enabled():
+            x = x.float()
         return fn.rms_norm(x, self.normalized_shape, self.weight.to(x.dtype), self.eps)
 
 

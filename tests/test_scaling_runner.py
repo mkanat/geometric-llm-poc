@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from dataclasses import fields, replace
@@ -528,6 +529,7 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
     data_root, subdir = packed_corpus
     out_root = tmp_path / "runs_gpt"
     monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
+    threads_before = torch.get_num_threads()
     # The Modal volume is a cloud boundary: a fake reload "syncs" a checkpoint written elsewhere.
     commits: list[bool] = []
     reloads: list[bool] = []
@@ -562,6 +564,8 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
     )
     assert res["completed"] is True
     assert (commits, reloads) == ([True], [])
+    assert torch.get_num_threads() == threads_before
+    assert "TRITON_LIBDEVICE_PATH" not in os.environ
 
     # Resuming from a checkpoint already present locally needs no reload.
     _ = run_modal_scaling_segment.local(

@@ -40,8 +40,8 @@ from aro.nn_utils import (
     backward_loss,
     build_model_optimizer,
     clip_and_step_optimizer,
-    configure_cpu_threads,
     configure_highest_precision,
+    cpu_threads_scope,
     ensure_adamw_fused_flag,
     resolve_device,
     resolve_precision_dtype,
@@ -772,7 +772,6 @@ def _prepare_segment_runtime(
     if not fast_hopper_enabled():
         configure_highest_precision()
     dev = resolve_device(device)
-    configure_cpu_threads(dev, 16)
     gpu_actual = "cpu"
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
@@ -1052,56 +1051,57 @@ def run_scaling_segment(
     device: str = "auto",
 ) -> ScalingSegmentResult:
     """Execute one resumable WSD scaling segment with Tier A checks and milestone checkpoints."""
-    rt = _prepare_segment_runtime(spec, data_root=data_root, device=device)
-    prec_dt = resolve_precision_dtype(spec.precision)
-    st = _SegmentLoopState(
-        0,
-        0,
-        0,
-        0,
-        [],
-        [],
-        clipped_steps_t=torch.zeros((), device=rt.dev, dtype=torch.long),
-        max_grad_norm_t=torch.zeros((), device=rt.dev, dtype=prec_dt),
-        nonfinite_any_t=torch.zeros((), device=rt.dev, dtype=torch.bool),
-    )
-    if spec.resume_from is not None:
-        (
-            st.global_step,
-            st.tokens_seen,
-            st.distinct_tokens,
-            st.data_cursor,
-            st.history,
-        ) = _restore_resume_state(output_root / spec.resume_from, rt, spec)
-
-    start_step = st.global_step
-    end_target = min(spec.target_steps, start_step + spec.segment_steps)
-    toks_per_step = spec.microbatch_size * spec.grad_accum_steps * spec.seq_len
-    run_dir = output_root / spec.run_name
-    run_dir.mkdir(parents=True, exist_ok=True)
-    t0 = time.perf_counter()
-    last_eval_t = t0
-    steps_since_eval = 0
-
-    for step in range(start_step + 1, end_target + 1):
-        loss_t, grad_norm_t, lr_now, st.data_cursor, eod_count = _execute_step_update(
-            rt, spec, step - 1, st.data_cursor
+    with cpu_threads_scope(resolve_device(device), 16):
+        rt = _prepare_segment_runtime(spec, data_root=data_root, device=device)
+        prec_dt = resolve_precision_dtype(spec.precision)
+        st = _SegmentLoopState(
+            0,
+            0,
+            0,
+            0,
+            [],
+            [],
+            clipped_steps_t=torch.zeros((), device=rt.dev, dtype=torch.long),
+            max_grad_norm_t=torch.zeros((), device=rt.dev, dtype=prec_dt),
+            nonfinite_any_t=torch.zeros((), device=rt.dev, dtype=torch.bool),
         )
-        st.global_step = step
-        st.tokens_seen += toks_per_step
-        st.distinct_tokens = min(st.tokens_seen, rt.manifest.train.num_tokens)
-        st.clipped_steps_t += (grad_norm_t > spec.grad_clip).to(torch.long)
-        st.max_grad_norm_t = torch.maximum(st.max_grad_norm_t, grad_norm_t.to(prec_dt))
-        st.nonfinite_any_t |= (~torch.isfinite(loss_t)) | (~torch.isfinite(grad_norm_t))
-        steps_since_eval += 1
-        last_eval_t, steps_since_eval = _maybe_log_and_checkpoint(
-            rt,
-            spec,
-            st,
-            run_dir,
-            (loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target),
-        )
+        if spec.resume_from is not None:
+            (
+                st.global_step,
+                st.tokens_seen,
+                st.distinct_tokens,
+                st.data_cursor,
+                st.history,
+            ) = _restore_resume_state(output_root / spec.resume_from, rt, spec)
 
-    return _finalize_segment_result(
-        rt, spec, st, run_dir, (start_step, max(1e-6, time.perf_counter() - t0))
-    )
+        start_step = st.global_step
+        end_target = min(spec.target_steps, start_step + spec.segment_steps)
+        toks_per_step = spec.microbatch_size * spec.grad_accum_steps * spec.seq_len
+        run_dir = output_root / spec.run_name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        t0 = time.perf_counter()
+        last_eval_t = t0
+        steps_since_eval = 0
+
+        for step in range(start_step + 1, end_target + 1):
+            loss_t, grad_norm_t, lr_now, st.data_cursor, eod_count = _execute_step_update(
+                rt, spec, step - 1, st.data_cursor
+            )
+            st.global_step = step
+            st.tokens_seen += toks_per_step
+            st.distinct_tokens = min(st.tokens_seen, rt.manifest.train.num_tokens)
+            st.clipped_steps_t += (grad_norm_t > spec.grad_clip).to(torch.long)
+            st.max_grad_norm_t = torch.maximum(st.max_grad_norm_t, grad_norm_t.to(prec_dt))
+            st.nonfinite_any_t |= (~torch.isfinite(loss_t)) | (~torch.isfinite(grad_norm_t))
+            steps_since_eval += 1
+            last_eval_t, steps_since_eval = _maybe_log_and_checkpoint(
+                rt,
+                spec,
+                st,
+                run_dir,
+                (loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target),
+            )
+
+        return _finalize_segment_result(
+            rt, spec, st, run_dir, (start_step, max(1e-6, time.perf_counter() - t0))
+        )

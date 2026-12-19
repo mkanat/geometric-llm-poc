@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast, final, override
 
@@ -20,7 +21,7 @@ from aro.kernels import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Generator, Iterable, Sequence
 
     from torch import Tensor
 
@@ -77,6 +78,20 @@ def configure_cpu_threads(device: torch.device, num_threads: int) -> None:
     """Apply `torch.set_num_threads(num_threads)` only when executing on CPU."""
     if device.type == "cpu":
         torch.set_num_threads(num_threads)
+
+
+@contextmanager
+def cpu_threads_scope(device: torch.device, num_threads: int) -> Generator[None]:
+    """Temporarily set `torch.set_num_threads(num_threads)` on CPU and restore on exit."""
+    if device.type != "cpu":
+        yield
+        return
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(num_threads)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(prev_threads)
 
 
 def seed_all(seed: int) -> None:

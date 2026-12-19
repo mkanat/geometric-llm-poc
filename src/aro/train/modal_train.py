@@ -978,41 +978,48 @@ def run_modal_scaling_segment(
 ) -> dict[str, object]:
     """Execute one resumable WSD scaling segment on Modal and commit checkpoints to `aro-runs`."""
     spec = ScalingJobSpec.from_payload(spec_payload)
-    _, lib_sha = configure_triton_libdevice()
-    if (
-        commit_volume
-        and spec.resume_from is not None
-        and not (Path(output_root) / spec.resume_from).exists()
-    ):
-        _ = gc.collect()
-        _runs_vol.reload()
-    artifact_dir = Path(output_root) / ".compile_artifacts_strict"
-    cache_key: str | None = None
-    cache_loaded = False
-    if spec.use_compile:
-        dev = resolve_device(device)
-        cfg_sig = hashlib.sha256(
-            json.dumps(
-                {
-                    "kind": spec.model_kind,
-                    "cfg": spec.model_cfg,
-                    "mb": spec.microbatch_size,
-                    "seq": spec.seq_len,
-                    "prec": spec.precision,
-                },
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()[:12]
-        cache_key = portable_compile_cache_key(f"seg_{cfg_sig}", dev, libdevice_sha=lib_sha)
-        cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
-    result = run_scaling_segment(
-        spec, data_root=Path(data_root), output_root=Path(output_root), device=device
-    )
-    if spec.use_compile and cache_key is not None and not cache_loaded and commit_volume:
-        _ = save_portable_compile_cache(artifact_dir, cache_key)
-    if commit_volume:
-        _runs_vol.commit()
-    return asdict(result)
+    prev_libdevice = os.environ.get("TRITON_LIBDEVICE_PATH")
+    try:
+        _, lib_sha = configure_triton_libdevice()
+        if (
+            commit_volume
+            and spec.resume_from is not None
+            and not (Path(output_root) / spec.resume_from).exists()
+        ):
+            _ = gc.collect()
+            _runs_vol.reload()
+        artifact_dir = Path(output_root) / ".compile_artifacts_strict"
+        cache_key: str | None = None
+        cache_loaded = False
+        if spec.use_compile:
+            dev = resolve_device(device)
+            cfg_sig = hashlib.sha256(
+                json.dumps(
+                    {
+                        "kind": spec.model_kind,
+                        "cfg": spec.model_cfg,
+                        "mb": spec.microbatch_size,
+                        "seq": spec.seq_len,
+                        "prec": spec.precision,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()[:12]
+            cache_key = portable_compile_cache_key(f"seg_{cfg_sig}", dev, libdevice_sha=lib_sha)
+            cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
+        result = run_scaling_segment(
+            spec, data_root=Path(data_root), output_root=Path(output_root), device=device
+        )
+        if spec.use_compile and cache_key is not None and not cache_loaded and commit_volume:
+            _ = save_portable_compile_cache(artifact_dir, cache_key)
+        if commit_volume:
+            _runs_vol.commit()
+        return asdict(result)
+    finally:
+        if prev_libdevice is None:
+            _ = os.environ.pop("TRITON_LIBDEVICE_PATH", None)
+        else:
+            os.environ["TRITON_LIBDEVICE_PATH"] = prev_libdevice
 
 
 @app.function(

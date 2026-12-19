@@ -824,15 +824,15 @@ def _extract_time_ruler_coeffs(model: AROLanguageModel) -> tuple[float, ...]:
     coeffs: list[float] = []
     for mod in model.layers:
         layer = cast("AROLayer", mod)
-        if layer.attn.log_gamma_time is not None:
-            wd = work_float_dtype(layer.attn.log_gamma_time.dtype)
-            raw = layer.attn.log_gamma_time.detach().to(wd)
-            eff = (
-                0.05 * alg_positive(raw)
-                if layer.attn.cfg.attn_kernel == "algebraic"
-                else torch.exp(raw.clamp(-4.0, 3.0))
-            )
-            coeffs.extend(float(eff[i].item()) for i in range(eff.numel()))
+        log_gamma_time = cast("Tensor", layer.attn.log_gamma_time)
+        wd = work_float_dtype(log_gamma_time.dtype)
+        raw = log_gamma_time.detach().to(wd)
+        eff = (
+            0.05 * alg_positive(raw)
+            if layer.attn.cfg.attn_kernel == "algebraic"
+            else torch.exp(raw.clamp(-4.0, 3.0))
+        )
+        coeffs.extend(float(eff[i].item()) for i in range(eff.numel()))
     return tuple(coeffs)
 
 

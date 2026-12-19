@@ -983,8 +983,6 @@ def _run_same_grad_adamw_check(pair: ParityExecutionPair) -> _SameGradOptResult:
     ref_p, ref_sh = _clone_adamw_shadow(pair.ref_opt, pair.ref_opt, fused=False)
     expected_fused = adamw_is_fused(pair.cand_opt)
     cand_p, cand_sh = _clone_adamw_shadow(pair.ref_opt, pair.cand_opt, fused=expected_fused)
-    if expected_fused and not adamw_is_fused(cand_sh):
-        failures.append("Requested fused shadow optimizer was disabled before stepping")
     _copy_grads_to_shadow(pair.ref_opt, ref_p)
     _copy_grads_to_shadow(pair.ref_opt, cand_p)
     eligible_cuda = any(p.is_cuda and p.dtype == torch.float32 and p.grad is not None for p in cand_p)

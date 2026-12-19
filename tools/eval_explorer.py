@@ -17,19 +17,30 @@ import gzip
 import hashlib
 import json
 import sys
+import threading
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import cast, final, override
+from typing import TYPE_CHECKING, cast, final, override
 from urllib.parse import parse_qs, urlparse
 
 from aro.data.scaling_corpus import atomic_write_json
+
+if TYPE_CHECKING:
+    from tokenizers import Tokenizer
+    from torch import Tensor
+
+    from aro.models.aro_lm import AROLanguageModel
 
 type JsonObject = dict[str, object]
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_RESULTS_DIR = _REPO_ROOT / "results/public_evals"
+_DEFAULT_ARO_CKPT = _REPO_ROOT / "tmp/aro_3b_cooled.pt"
+_DEFAULT_OLMO3_CKPT = _REPO_ROOT / "tmp/olmo3_3b_cooled.pt"
+_DEFAULT_TOKENIZER = _REPO_ROOT / "tmp/sota_v4_tokenizer.json"
 _UI_HTML_PATH = Path(__file__).resolve().with_name("eval_explorer_ui.html")
 
 _PRIMARY_METRIC_BY_TASK: dict[str, str] = {
@@ -63,7 +74,7 @@ AUDIT_TAGS: tuple[dict[str, str], ...] = (
     {"id": "data_noise", "label": "Data Noise/Typo"},
     {"id": "model_error", "label": "Interesting Model Error"},
 )
-_VALID_TAG_IDS = frozenset(t["id"] for t in AUDIT_TAGS)
+_VALID_TAG_IDS = frozenset(t["id"] for t in AUDIT_TAGS) | {"pref_aro", "pref_tie", "pref_olmo3"}
 
 
 def _item_key(task: str, index: int) -> str:
@@ -213,6 +224,18 @@ class EvalStore:
     def audit_json_bytes(self) -> bytes:
         """Serialize all saved audit notes as pretty UTF-8 JSON bytes."""
         return json.dumps(self._audit, indent=2, sort_keys=True).encode("utf-8")
+
+    def generations_payload(self) -> JsonObject:
+        """Load pre-generated side-by-side completions joined with any saved preference votes."""
+        gen_path = self.results_dir / "generations.json"
+        if not gen_path.is_file():
+            return {"available": False, "items": []}
+        raw = cast("dict[str, object]", json.loads(gen_path.read_text(encoding="utf-8")))
+        items_out: list[JsonObject] = []
+        for item in cast("list[dict[str, object]]", raw.get("items", [])):
+            key = f"gen:{item['id']}"
+            items_out.append({**item, "key": key, "audit": self._audit.get(key)})
+        return {**raw, "available": True, "items": items_out}
 
     def summary(self, run_a: str, run_b: str, metric_mode: str) -> JsonObject:  # noqa: PLR0912, PLR0914, PLR0915
         """Build per-task head-to-head accuracy, BPB, contingency, and audit counts."""
@@ -422,7 +445,222 @@ class EvalStore:
         }
 
 
-def _make_handler(store: EvalStore, html_bytes: bytes) -> type[BaseHTTPRequestHandler]:
+@final
+class LocalAROGenerator:
+    """Lazy-loaded local CPU generator for interactive live ARO completions."""
+
+    def __init__(self, ckpt_path: Path, tokenizer_path: Path) -> None:
+        """Store checkpoint and tokenizer paths; weights load on first generation request."""
+        self.ckpt_path = ckpt_path
+        self.tokenizer_path = tokenizer_path
+        self._lock = threading.Lock()
+        self._model: AROLanguageModel | None = None
+        self._tok: Tokenizer | None = None
+
+    @property
+    def available(self) -> bool:
+        """Whether both the local ARO checkpoint and tokenizer exist on disk."""
+        return self.ckpt_path.is_file() and self.tokenizer_path.is_file()
+
+    def generate(
+        self, prompt: str, *, max_new_tokens: int, temperature: float, top_k: int, seed: int
+    ) -> JsonObject:
+        """Generate a continuation from the local ARO checkpoint on CPU."""
+        if not self.available:
+            raise FileNotFoundError(
+                f"Local ARO checkpoint ({self.ckpt_path}) or tokenizer ({self.tokenizer_path}) not found."
+            )
+        import torch  # noqa: PLC0415
+        from tokenizers import Tokenizer  # noqa: PLC0415
+
+        from aro.models.checkpoint import load_checkpoint  # noqa: PLC0415
+
+        with self._lock:
+            if self._model is None or self._tok is None:
+                self._tok = Tokenizer.from_file(str(self.tokenizer_path))
+                loaded = load_checkpoint(self.ckpt_path, kind="aro").model.eval()
+                self._model = cast("AROLanguageModel", loaded)
+            tok = self._tok
+            model = self._model
+            assert model is not None  # noqa: S101
+            p_ids = tok.encode(prompt, add_special_tokens=False).ids
+            if not p_ids:
+                raise ValueError("Prompt must contain at least one token.")
+            max_len = model.cfg.max_seq_len
+            n_new = max(1, min(384, max_new_tokens, max(1, max_len - len(p_ids))))
+            inp = torch.tensor([p_ids[-max_len:]], dtype=torch.long)
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            t0 = time.perf_counter()
+            with torch.no_grad():
+                out = model.generate(
+                    inp,
+                    max_new_tokens=n_new,
+                    temperature=max(0.0, min(2.0, temperature)),
+                    top_k=max(1, min(200, top_k)),
+                    generator=gen,
+                )
+            elapsed = max(1e-6, time.perf_counter() - t0)
+            cont_ids = [int(t.item()) for t in out[0, inp.shape[1] :]]
+            stopped_eod = 0 in cont_ids
+            if stopped_eod:
+                cont_ids = cont_ids[: cont_ids.index(0)]
+            return {
+                "prompt": prompt,
+                "completion": tok.decode(cont_ids),
+                "tokens": len(cont_ids),
+                "stopped_on_eod": stopped_eod,
+                "elapsed_s": round(elapsed, 2),
+                "tok_per_s": round(len(cont_ids) / elapsed, 1),
+            }
+
+
+@final
+class LocalOLMo3Generator:
+    """Lazy-loaded pure-PyTorch CPU generator for OLMo 3 checkpoints (KV-cached, zero HF deps)."""
+
+    def __init__(self, ckpt_path: Path, tokenizer_path: Path) -> None:
+        """Store checkpoint and tokenizer paths; weights load on first generation request."""
+        self.ckpt_path = ckpt_path
+        self.tokenizer_path = tokenizer_path
+        self._lock = threading.Lock()
+        self._sd: dict[str, Tensor] | None = None
+        self._tok: Tokenizer | None = None
+
+    @property
+    def available(self) -> bool:
+        """Whether both the local OLMo 3 checkpoint and tokenizer exist on disk."""
+        return self.ckpt_path.is_file() and self.tokenizer_path.is_file()
+
+    def generate(  # noqa: PLR0914, PLR0915
+        self, prompt: str, *, max_new_tokens: int, temperature: float, top_k: int, seed: int
+    ) -> JsonObject:
+        """Generate a continuation from the local OLMo 3 checkpoint on CPU with KV caching."""
+        if not self.available:
+            raise FileNotFoundError(
+                f"Local OLMo 3 checkpoint ({self.ckpt_path}) or tokenizer ({self.tokenizer_path}) not found."
+            )
+        import torch  # noqa: PLC0415
+        from tokenizers import Tokenizer  # noqa: PLC0415
+        from torch.nn import functional as fn  # noqa: PLC0415
+
+        from aro.nn_utils import sample_from_probs  # noqa: PLC0415
+
+        def rms(x: Tensor, w: Tensor) -> Tensor:
+            return (x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)) * w
+
+        inv_freq = 1.0 / (500_000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64.0))
+
+        def apply_rope(x: Tensor, pos: Tensor) -> Tensor:
+            freqs = torch.outer(pos.float(), inv_freq)
+            emb = torch.cat([freqs, freqs], dim=-1)
+            c, s = emb.cos()[None, None, :, :], emb.sin()[None, None, :, :]
+            return x * c + torch.cat([-x[..., 32:], x[..., :32]], dim=-1) * s
+
+        with self._lock:
+            if self._sd is None or self._tok is None:
+                self._tok = Tokenizer.from_file(str(self.tokenizer_path))
+                ckpt = cast(
+                    "dict[str, object]",
+                    torch.load(self.ckpt_path, map_location="cpu", weights_only=True),
+                )
+                self._sd = cast("dict[str, Tensor]", ckpt["model_state"])
+            tok = self._tok
+            sd = self._sd
+            p_ids = tok.encode(prompt, add_special_tokens=False).ids
+            if not p_ids:
+                raise ValueError("Prompt must contain at least one token.")
+            n_new = max(1, min(384, max_new_tokens))
+            inp = torch.tensor([p_ids[-2048:]], dtype=torch.long)
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            temp = max(0.0, min(2.0, temperature))
+            tk = max(1, min(200, top_k))
+
+            k_cache: list[Tensor | None] = [None] * 16
+            v_cache: list[Tensor | None] = [None] * 16
+
+            def step_forward(token_ids: Tensor, start_pos: int) -> Tensor:  # noqa: PLR0914
+                bsz, tlen = token_ids.shape
+                x = fn.embedding(token_ids, sd["model.embed_tokens.weight"])
+                pos = torch.arange(start_pos, start_pos + tlen)
+                for i in range(16):
+                    p = f"model.layers.{i}"
+                    q = (
+                        rms(fn.linear(x, sd[f"{p}.self_attn.q_proj.weight"]), sd[f"{p}.self_attn.q_norm.weight"])
+                        .view(bsz, tlen, 12, 64)
+                        .transpose(1, 2)
+                    )
+                    k = (
+                        rms(fn.linear(x, sd[f"{p}.self_attn.k_proj.weight"]), sd[f"{p}.self_attn.k_norm.weight"])
+                        .view(bsz, tlen, 12, 64)
+                        .transpose(1, 2)
+                    )
+                    v = fn.linear(x, sd[f"{p}.self_attn.v_proj.weight"]).view(bsz, tlen, 12, 64).transpose(1, 2)
+                    q, k = apply_rope(q, pos), apply_rope(k, pos)
+                    prev_k, prev_v = k_cache[i], v_cache[i]
+                    k_all = k if prev_k is None else torch.cat([prev_k, k], dim=2)
+                    v_all = v if prev_v is None else torch.cat([prev_v, v], dim=2)
+                    is_sliding = (i % 4) != 3
+                    if is_sliding and k_all.shape[2] > 512 and tlen == 1:
+                        k_all = k_all[:, :, -512:]
+                        v_all = v_all[:, :, -512:]
+                    k_cache[i], v_cache[i] = k_all, v_all
+                    if tlen > 1:
+                        diff = pos[:, None] - pos[None, :]
+                        mask = ((diff >= 0) & (diff < 512)) if is_sliding else (diff >= 0)
+                        a = fn.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask.unsqueeze(0).unsqueeze(0))
+                    else:
+                        a = fn.scaled_dot_product_attention(q, k_all, v_all)
+                    a_flat = a.transpose(1, 2).reshape(bsz, tlen, 768)
+                    x += rms(
+                        fn.linear(a_flat, sd[f"{p}.self_attn.o_proj.weight"]),
+                        sd[f"{p}.post_attention_layernorm.weight"],
+                    )
+                    g = fn.silu(fn.linear(x, sd[f"{p}.mlp.gate_proj.weight"])) * fn.linear(
+                        x, sd[f"{p}.mlp.up_proj.weight"]
+                    )
+                    x += rms(
+                        fn.linear(g, sd[f"{p}.mlp.down_proj.weight"]),
+                        sd[f"{p}.post_feedforward_layernorm.weight"],
+                    )
+                return fn.linear(rms(x[:, -1:, :], sd["model.norm.weight"]), sd["lm_head.weight"])[:, 0, :]
+
+            t0 = time.perf_counter()
+            cont_ids: list[int] = []
+            stopped_eod = False
+            with torch.no_grad():
+                logits = step_forward(inp, 0)
+                cur_pos = inp.shape[1]
+                for _ in range(n_new):
+                    if temp <= 0.0:
+                        next_id = logits.argmax(dim=-1, keepdim=True)
+                    else:
+                        probs = torch.softmax(logits / temp, dim=-1)
+                        next_id = sample_from_probs(probs, top_k=tk, generator=gen)
+                    tid = int(next_id.item())
+                    if tid == 0:
+                        stopped_eod = True
+                        break
+                    cont_ids.append(tid)
+                    if len(cont_ids) < n_new:
+                        logits = step_forward(next_id, cur_pos)
+                        cur_pos += 1
+            elapsed = max(1e-6, time.perf_counter() - t0)
+            return {
+                "prompt": prompt,
+                "completion": tok.decode(cont_ids),
+                "tokens": len(cont_ids),
+                "stopped_on_eod": stopped_eod,
+                "elapsed_s": round(elapsed, 2),
+                "tok_per_s": round(len(cont_ids) / elapsed, 1),
+            }
+
+
+def _make_handler(
+    store: EvalStore,
+    ui_html_path: Path,
+    aro_gen: LocalAROGenerator,
+    olmo_gen: LocalOLMo3Generator,
+) -> type[BaseHTTPRequestHandler]:
     class _Handler(BaseHTTPRequestHandler):
         @override
         def log_message(self, format: str, *args: object) -> None:
@@ -445,8 +683,9 @@ def _make_handler(store: EvalStore, html_bytes: bytes) -> type[BaseHTTPRequestHa
 
             def first(k: str, d: str = "") -> str:
                 return qs.get(k, [d])[0]
+
             if parsed.path in {"/", "/index.html"}:
-                self._send_bytes(html_bytes, "text/html; charset=utf-8")
+                self._send_bytes(ui_html_path.read_bytes(), "text/html; charset=utf-8")
                 return
             if parsed.path == "/api/meta":
                 def_a, def_b = store.default_pair()
@@ -457,6 +696,8 @@ def _make_handler(store: EvalStore, html_bytes: bytes) -> type[BaseHTTPRequestHa
                         "default_run_b": def_b,
                         "tasks": store.tasks_for(def_a),
                         "audit_tags": list(AUDIT_TAGS),
+                        "playground_aro_available": aro_gen.available,
+                        "playground_olmo3_available": olmo_gen.available,
                     }
                 )
                 return
@@ -464,6 +705,9 @@ def _make_handler(store: EvalStore, html_bytes: bytes) -> type[BaseHTTPRequestHa
                 self._send_json(
                     store.summary(first("run_a"), first("run_b"), first("metric", "primary"))
                 )
+                return
+            if parsed.path == "/api/generations":
+                self._send_json(store.generations_payload())
                 return
             if parsed.path == "/api/items":
                 self._send_json(
@@ -495,16 +739,38 @@ def _make_handler(store: EvalStore, html_bytes: bytes) -> type[BaseHTTPRequestHa
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path != "/api/audit":
-                self._send_json({"error": f"Unknown path: {parsed.path}"}, HTTPStatus.NOT_FOUND)
-                return
             length = int(self.headers.get("Content-Length", "0"))
             raw = cast("dict[str, object]", json.loads(self.rfile.read(length).decode("utf-8")))
-            key = str(raw["key"])
-            tags = [str(x) for x in cast("list[object]", raw.get("tags", []))]
-            note = str(raw.get("note", ""))
-            rec = store.update_audit(key, tags, note)
-            self._send_json({"ok": True, "record": rec})
+            if parsed.path == "/api/audit":
+                key = str(raw["key"])
+                tags = [str(x) for x in cast("list[object]", raw.get("tags", []))]
+                note = str(raw.get("note", ""))
+                rec = store.update_audit(key, tags, note)
+                self._send_json({"ok": True, "record": rec})
+                return
+            if parsed.path == "/api/generate":
+                prompt = str(raw.get("prompt", ""))
+                which = str(raw.get("model", "both"))
+                max_new = int(cast("int", raw.get("max_new_tokens", 160)))
+                temp = float(cast("float", raw.get("temperature", 0.7)))
+                top_k = int(cast("int", raw.get("top_k", 40)))
+                seed = int(cast("int", raw.get("seed", 42)))
+                try:
+                    out_res: JsonObject = {"prompt": prompt}
+                    if which in {"aro", "both"}:
+                        out_res["aro"] = aro_gen.generate(
+                            prompt, max_new_tokens=max_new, temperature=temp, top_k=top_k, seed=seed
+                        )
+                    if which in {"olmo3", "both"}:
+                        out_res["olmo3"] = olmo_gen.generate(
+                            prompt, max_new_tokens=max_new, temperature=temp, top_k=top_k, seed=seed
+                        )
+                except (FileNotFoundError, ValueError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(out_res)
+                return
+            self._send_json({"error": f"Unknown path: {parsed.path}"}, HTTPStatus.NOT_FOUND)
 
     return _Handler
 
@@ -513,12 +779,18 @@ def main() -> None:
     """Launch the local Eval Explorer HTTP server."""
     parser = argparse.ArgumentParser(description="Interactive Eval Explorer for public benchmark traces.")
     _ = parser.add_argument("--results-dir", type=Path, default=_DEFAULT_RESULTS_DIR)
+    _ = parser.add_argument("--aro-checkpoint", type=Path, default=_DEFAULT_ARO_CKPT)
+    _ = parser.add_argument("--olmo3-checkpoint", type=Path, default=_DEFAULT_OLMO3_CKPT)
+    _ = parser.add_argument("--tokenizer", type=Path, default=_DEFAULT_TOKENIZER)
     _ = parser.add_argument("--host", default="127.0.0.1")
     _ = parser.add_argument("--port", type=int, default=8765)
     _ = parser.add_argument("--open", action="store_true", help="Open the UI in your default browser.")
     args = parser.parse_args()
 
     results_dir = cast("Path", args.results_dir)
+    aro_ckpt = cast("Path", args.aro_checkpoint)
+    olmo3_ckpt = cast("Path", args.olmo3_checkpoint)
+    tok_path = cast("Path", args.tokenizer)
     host = cast("str", args.host)
     port = cast("int", args.port)
     open_browser = cast("bool", args.open)
@@ -529,11 +801,14 @@ def main() -> None:
             f"No predictions.jsonl.gz files found under {results_dir}. "
             + "Run public_eval.py or modal_train_olmo3.py with --save-predictions first."
         )
-    html_bytes = _UI_HTML_PATH.read_bytes()
-    server = ThreadingHTTPServer((host, port), _make_handler(store, html_bytes))
+    aro_gen = LocalAROGenerator(aro_ckpt, tok_path)
+    olmo_gen = LocalOLMo3Generator(olmo3_ckpt, tok_path)
+    server = ThreadingHTTPServer((host, port), _make_handler(store, _UI_HTML_PATH, aro_gen, olmo_gen))
     url = f"http://{host}:{port}/"
     _ = sys.stdout.write(
         f"[eval_explorer] Loaded {len(store.run_ids)} run(s): {', '.join(store.run_ids)}\n"
+        + f"[eval_explorer] Live CPU playground: ARO={'ready' if aro_gen.available else 'unavailable'}, "
+        + f"OLMo3={'ready' if olmo_gen.available else 'unavailable'}\n"
         + f"[eval_explorer] Serving at {url} (Ctrl-C to stop)\n"
     )
     _ = sys.stdout.flush()

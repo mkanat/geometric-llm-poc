@@ -99,12 +99,32 @@
     font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px;
     background: var(--panel2); border: 1px solid var(--border); border-radius: 4px; color: var(--muted);
   }
+  .tabs { display: flex; gap: 8px; }
+  .tab-btn {
+    padding: 7px 14px; border-radius: 8px; background: var(--panel2);
+    border: 1px solid var(--border); color: var(--muted); font-weight: 600;
+  }
+  .tab-btn.active { background: #312e81; color: #fff; border-color: var(--aro); }
+  .hidden { display: none !important; }
+  .gen-text {
+    background: #0d1326; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; font-size: 13.5px; white-space: pre-wrap; word-break: break-word;
+    line-height: 1.55; max-height: 420px; overflow-y: auto;
+  }
+  .gen-prompt-part { color: var(--muted); }
+  .gen-cont-part { color: var(--text); }
 </style>
 </head>
 <body>
 <header>
-  <h1><span>ARO</span> Eval Explorer — Eval the Evals</h1>
   <div class="row">
+    <h1><span>ARO</span> Eval Explorer</h1>
+    <div class="tabs">
+      <button id="tabBenchmarks" class="tab-btn active" onclick="switchTab('benchmarks')">Benchmarks (22.9k)</button>
+      <button id="tabGenerations" class="tab-btn" onclick="switchTab('generations')">Generations &amp; Live Playground</button>
+    </div>
+  </div>
+  <div class="row" id="benchmarkHeaderControls">
     <label class="muted">Model A:
       <select id="runA"></select>
     </label>
@@ -123,6 +143,7 @@
 </header>
 
 <main>
+  <div id="benchmarksView">
   <section class="card" id="summarySection">
     <div class="row" style="justify-content:space-between; margin-bottom:8px;">
       <strong>Head-to-Head Breakdown (click any count to drill in)</strong>
@@ -207,6 +228,59 @@
       <button id="nextPage2">Next →</button>
     </div>
   </div>
+  </div><!-- /benchmarksView -->
+
+  <div id="generationsView" class="hidden">
+    <section class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <strong>Live Playground <span class="muted" style="font-weight:400">(runs locally on your CPU — compare ARO vs OLMo 3 live on any prompt)</span></strong>
+        <span id="pgStatus" class="muted mono"></span>
+      </div>
+      <textarea id="pgPrompt" rows="4" style="width:100%; font-family:ui-monospace,monospace; font-size:13px;" placeholder="Type any prompt (base pretrained models, no instruction tuning)...">Once upon a time in a quiet coastal town, an old astronomer built a telescope out of salvaged brass lenses. On the first clear night of autumn,</textarea>
+      <div class="row" style="margin-top:10px; justify-content:space-between;">
+        <div class="row">
+          <label class="muted">Model:
+            <select id="pgModel">
+              <option value="both">Both (ARO + OLMo 3)</option>
+              <option value="aro">ARO 150.6M only</option>
+              <option value="olmo3">OLMo 3 151.0M only</option>
+            </select>
+          </label>
+          <label class="muted">Tokens: <input id="pgTokens" type="number" min="16" max="384" value="160" style="width:72px;" /></label>
+          <label class="muted">Temp: <input id="pgTemp" type="number" min="0" max="2" step="0.1" value="0.7" style="width:68px;" /></label>
+          <label class="muted">Top-K: <input id="pgTopK" type="number" min="1" max="200" value="40" style="width:64px;" /></label>
+          <label class="muted">Seed: <input id="pgSeed" type="number" value="42" style="width:72px;" /></label>
+          <button id="pgRunBtn" class="primary">Generate</button>
+          <button id="pgRandSeedBtn">New Seed</button>
+        </div>
+        <div class="row">
+          <span class="muted" style="font-size:12px;">Quick prompts:</span>
+          <button onclick="setPgPreset('apollo')">Apollo 11</button>
+          <button onclick="setPgPreset('science')">Science</button>
+          <button onclick="setPgPreset('python')">Python</button>
+        </div>
+      </div>
+      <div id="pgOutputWrap" class="hidden grid2" style="margin-top:12px;"></div>
+    </section>
+
+    <section class="filters">
+      <label class="muted">Category:
+        <select id="genCategory"><option value="all">All categories</option></select>
+      </label>
+      <label class="muted">Sampling:
+        <select id="genMode">
+          <option value="sampled">Sampled (T=0.7, top_k=40)</option>
+          <option value="greedy">Greedy (T=0.0)</option>
+        </select>
+      </label>
+      <label class="row muted" style="gap:6px; cursor:pointer;">
+        <input id="genBlind" type="checkbox" /> Blind mode (hide &amp; randomize ARO vs OLMo 3 labels)
+      </label>
+      <span id="genVoteSummary" class="muted mono" style="margin-left:auto;"></span>
+    </section>
+
+    <div id="generationsContainer"></div>
+  </div>
 </main>
 
 <script>
@@ -226,6 +300,11 @@ const state = {
   total: 0,
   items: [],
   focusIdx: 0,
+  activeTab: 'benchmarks',
+  genData: null,
+  genCategory: 'all',
+  genMode: 'sampled',
+  genBlind: false,
 };
 
 function esc(s) {
@@ -279,7 +358,189 @@ async function init() {
     meta.audit_tags.map(t => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join('');
 
   bindControls();
+  const aroOk = !!meta.playground_aro_available;
+  const olmoOk = !!meta.playground_olmo3_available;
+  const pgModelEl = document.getElementById('pgModel');
+  if (aroOk && olmoOk) {
+    pgModelEl.value = 'both';
+    document.getElementById('pgStatus').textContent = 'Ready: ARO + OLMo 3 (local CPU)';
+  } else if (aroOk) {
+    pgModelEl.value = 'aro';
+    document.getElementById('pgStatus').textContent = meta.playground_olmo3_has_transformers
+      ? 'Ready: ARO (download tmp/olmo3_3b_cooled.pt for live OLMo 3)'
+      : 'Ready: ARO (launch with `--with transformers==5.27.1` for live OLMo 3)';
+  } else if (olmoOk) {
+    pgModelEl.value = 'olmo3';
+    document.getElementById('pgStatus').textContent = 'Ready: OLMo 3 (local CPU)';
+  } else {
+    document.getElementById('pgStatus').textContent = 'No local checkpoints found in tmp/';
+    document.getElementById('pgRunBtn').disabled = true;
+  }
   await refreshAll();
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  document.getElementById('benchmarksView').classList.toggle('hidden', tab !== 'benchmarks');
+  document.getElementById('generationsView').classList.toggle('hidden', tab !== 'generations');
+  document.getElementById('benchmarkHeaderControls').classList.toggle('hidden', tab !== 'benchmarks');
+  document.getElementById('tabBenchmarks').classList.toggle('active', tab === 'benchmarks');
+  document.getElementById('tabGenerations').classList.toggle('active', tab === 'generations');
+  if (tab === 'generations' && !state.genData) loadGenerations();
+}
+
+const QUICK_PROMPTS = {
+  apollo: 'In 1969, astronauts aboard Apollo 11 landed on the Moon and',
+  science: 'Photosynthesis is the process by which green plants convert sunlight into chemical energy. Specifically,',
+  python: 'def merge_sort(nums: list[int]) -> list[int]:\n    """Sort a list of integers using merge sort."""\n',
+};
+
+function setPgPreset(name) {
+  if (QUICK_PROMPTS[name]) document.getElementById('pgPrompt').value = QUICK_PROMPTS[name];
+}
+
+async function runPlayground() {
+  const btn = document.getElementById('pgRunBtn');
+  const status = document.getElementById('pgStatus');
+  const modelSel = document.getElementById('pgModel').value;
+  btn.disabled = true;
+  status.textContent = 'Generating on CPU... (first run loads 600MB checkpoint ~2s)';
+  try {
+    const res = await apiPost('/api/generate', {
+      model: modelSel,
+      prompt: document.getElementById('pgPrompt').value,
+      max_new_tokens: Number(document.getElementById('pgTokens').value),
+      temperature: Number(document.getElementById('pgTemp').value),
+      top_k: Number(document.getElementById('pgTopK').value),
+      seed: Number(document.getElementById('pgSeed').value),
+    });
+    const panels = [];
+    const stats = [];
+    for (const [k, label, col] of [['aro', 'ARO 150.6M (pure geometric)', 'var(--aro)'], ['olmo3', 'OLMo 3 151.0M (upstream)', 'var(--olmo)']]) {
+      if (!res[k]) continue;
+      const r = res[k];
+      const eodBadge = r.stopped_on_eod ? '<span class="badge b-good">stopped on &lt;|endoftext|&gt;</span>' : '';
+      panels.push(`<div class="subpanel">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <strong style="color:${col};">${label}</strong>
+          <span class="mono muted">${eodBadge} ${r.tokens} tok · ${r.elapsed_s}s (${r.tok_per_s} tok/s)</span>
+        </div>
+        <div class="gen-text"><span class="gen-prompt-part">${esc(res.prompt)}</span><span class="gen-cont-part">${esc(r.completion)}</span></div>
+      </div>`);
+      stats.push(`${k.toUpperCase()}: ${r.tok_per_s} tok/s`);
+    }
+    const wrap = document.getElementById('pgOutputWrap');
+    wrap.innerHTML = panels.join('');
+    wrap.classList.remove('hidden');
+    status.textContent = 'Done — ' + stats.join(' · ');
+  } catch (err) {
+    status.textContent = 'Error: ' + err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loadGenerations() {
+  const data = await apiGet('/api/generations');
+  state.genData = data;
+  const cats = Array.from(new Set((data.items || []).map(x => x.category)));
+  document.getElementById('genCategory').innerHTML =
+    `<option value="all">All categories (${(data.items || []).length})</option>` +
+    cats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  renderGenerations();
+}
+
+function deterministicSwap(id) {
+  let h = 0;
+  for (let i = 0; i < id.length; i++) h = ((h * 31) + id.charCodeAt(i)) | 0;
+  return (h & 1) === 1;
+}
+
+async function voteGen(key, prefTag) {
+  const item = (state.genData.items || []).find(x => x.key === key);
+  if (!item) return;
+  const existing = ((item.audit && item.audit.tags) || []).filter(t => !t.startsWith('pref_'));
+  const curPref = ((item.audit && item.audit.tags) || []).find(t => t.startsWith('pref_'));
+  const nextTags = curPref === prefTag ? existing : [...existing, prefTag];
+  const note = (item.audit && item.audit.note) || '';
+  const res = await apiPost('/api/audit', { key, tags: nextTags, note });
+  item.audit = res.record;
+  renderGenerations();
+}
+
+async function saveGenNote(key, note) {
+  const item = (state.genData.items || []).find(x => x.key === key);
+  if (!item) return;
+  const tags = (item.audit && item.audit.tags) || [];
+  const res = await apiPost('/api/audit', { key, tags, note });
+  item.audit = res.record;
+}
+
+function renderGenerations() {
+  const cont = document.getElementById('generationsContainer');
+  const data = state.genData;
+  if (!data || !data.available || !data.items.length) {
+    cont.innerHTML = `<div class="card muted">No pre-generated side-by-side showcase found yet (results/public_evals/generations.json). Run <code>uv run python tools/generate_compare.py</code> or use the Live Playground above!</div>`;
+    return;
+  }
+  let vAro = 0, vTie = 0, vOlmo = 0;
+  for (const it of data.items) {
+    const tags = (it.audit && it.audit.tags) || [];
+    if (tags.includes('pref_aro')) vAro++;
+    else if (tags.includes('pref_tie')) vTie++;
+    else if (tags.includes('pref_olmo3')) vOlmo++;
+  }
+  document.getElementById('genVoteSummary').textContent = state.genBlind
+    ? `Votes cast: ${vAro + vTie + vOlmo} (uncheck Blind mode to reveal tally)`
+    : `Your votes — ARO: ${vAro} · Tie: ${vTie} · OLMo 3: ${vOlmo}`;
+
+  const shown = data.items.filter(it => state.genCategory === 'all' || it.category === state.genCategory);
+  cont.innerHTML = shown.map(it => {
+    const swap = state.genBlind && deterministicSwap(it.id);
+    const leftModel = swap ? 'olmo3' : 'aro';
+    const rightModel = swap ? 'aro' : 'olmo3';
+    const leftText = (it[leftModel] || {})[state.genMode] || '';
+    const rightText = (it[rightModel] || {})[state.genMode] || '';
+    const leftLabel = state.genBlind ? 'Model Left' : (leftModel === 'aro' ? 'ARO 150.6M (pure geometric)' : 'OLMo 3 151.0M (upstream)');
+    const rightLabel = state.genBlind ? 'Model Right' : (rightModel === 'aro' ? 'ARO 150.6M (pure geometric)' : 'OLMo 3 151.0M (upstream)');
+    const leftColor = state.genBlind ? 'var(--text)' : (leftModel === 'aro' ? 'var(--aro)' : 'var(--olmo)');
+    const rightColor = state.genBlind ? 'var(--text)' : (rightModel === 'aro' ? 'var(--aro)' : 'var(--olmo)');
+    const leftVoteTag = leftModel === 'aro' ? 'pref_aro' : 'pref_olmo3';
+    const rightVoteTag = rightModel === 'aro' ? 'pref_aro' : 'pref_olmo3';
+    const tags = new Set((it.audit && it.audit.tags) || []);
+    const note = (it.audit && it.audit.note) || '';
+    const refHtml = it.reference
+      ? `<details style="margin-top:8px;"><summary class="muted" style="cursor:pointer;font-size:12px;">Show real Wikipedia continuation (ground truth reference)</summary><div class="gen-text" style="margin-top:6px;color:#a7f3d0;">${esc(it.reference)}</div></details>`
+      : '';
+    return `<article class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <div>
+          <span class="badge b-aro">${esc(it.category)}</span>
+          <strong>${esc(it.title)}</strong>
+        </div>
+        <span class="muted mono">${esc(it.id)}</span>
+      </div>
+      <div class="prompt-box" style="max-height:190px;"><span class="muted" style="font-size:11px;">PROMPT:</span>\n${esc(it.prompt)}</div>
+      <div class="grid2">
+        <div class="subpanel">
+          <div style="margin-bottom:6px; font-weight:600; color:${leftColor};">${esc(leftLabel)}</div>
+          <div class="gen-text"><span class="gen-cont-part">${esc(leftText)}</span></div>
+        </div>
+        <div class="subpanel">
+          <div style="margin-bottom:6px; font-weight:600; color:${rightColor};">${esc(rightLabel)}</div>
+          <div class="gen-text"><span class="gen-cont-part">${esc(rightText)}</span></div>
+        </div>
+      </div>
+      ${refHtml}
+      <div class="audit-bar">
+        <span class="muted" style="font-size:12px;">Preference:</span>
+        <button class="tag-btn ${tags.has(leftVoteTag) ? 'active good-tag' : ''}" onclick="voteGen('${esc(it.key)}','${leftVoteTag}')">Prefer ${state.genBlind ? 'Left' : (leftModel === 'aro' ? 'ARO' : 'OLMo 3')}</button>
+        <button class="tag-btn ${tags.has('pref_tie') ? 'active' : ''}" onclick="voteGen('${esc(it.key)}','pref_tie')">Tie</button>
+        <button class="tag-btn ${tags.has(rightVoteTag) ? 'active good-tag' : ''}" onclick="voteGen('${esc(it.key)}','${rightVoteTag}')">Prefer ${state.genBlind ? 'Right' : (rightModel === 'aro' ? 'ARO' : 'OLMo 3')}</button>
+        <input class="note-input" value="${esc(note)}" placeholder="Notes on fluency, factuality, repetition, memory..." onchange="saveGenNote('${esc(it.key)}', this.value)" />
+      </div>
+    </article>`;
+  }).join('');
 }
 
 function bindControls() {
@@ -318,6 +579,14 @@ function bindControls() {
   document.getElementById('nextPage').onclick = goNext;
   document.getElementById('nextPage2').onclick = goNext;
   document.getElementById('exportAuditBtn').onclick = () => { window.location.href = '/api/export_audit'; };
+  document.getElementById('pgRunBtn').onclick = runPlayground;
+  document.getElementById('pgRandSeedBtn').onclick = () => {
+    document.getElementById('pgSeed').value = String(Math.floor(Math.random() * 1000000));
+    runPlayground();
+  };
+  document.getElementById('genCategory').onchange = e => { state.genCategory = e.target.value; renderGenerations(); };
+  document.getElementById('genMode').onchange = e => { state.genMode = e.target.value; renderGenerations(); };
+  document.getElementById('genBlind').onchange = e => { state.genBlind = e.target.checked; renderGenerations(); };
 
   document.addEventListener('keydown', e => {
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;

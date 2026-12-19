@@ -26,11 +26,11 @@ py_test(
     deps = [
         ":invariant_checks",
         ":tiny_corpus",
-        "//src/aro:cli",
         "//src/aro:geometry",
         "//src/aro:layers",
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
+        "//src/aro/models:checkpoint",
         "//src/aro/train:eval_lm_reasoning",
         "//src/aro/train:train_lm",
         "@pypi//pytest",
@@ -79,6 +79,21 @@ py_test(
 )
 
 py_test(
+    name = "test_checkpoint",
+    size = "small",
+    srcs = ["test_checkpoint.py"],
+    deps = [
+        "//src/aro:nn_utils",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:baselines",
+        "//src/aro/models:checkpoint",
+        "//src/aro/models:config_dict",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_cli",
     size = "small",
     srcs = ["test_cli.py"],
@@ -87,6 +102,7 @@ py_test(
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
+        "//src/aro/models:checkpoint",
         "@pypi//pytest",
         "@pypi//tokenizers",
         "@pypi//torch",
@@ -145,6 +161,7 @@ py_test(
     deps = [
         "//src/aro:recursive_mediator",
         "//src/aro/data:deep_reasoning",
+        "//src/aro/data:deep_reasoning_oracle",
         "//src/aro/models:aro_lm",
         "//src/aro/train:deep_reasoning_interventions",
         "@pypi//pytest",
@@ -231,13 +248,13 @@ py_test(
     srcs = ["test_eval_scaling.py"],
     data = ["//tests/testdata:tokenizer.json"],
     deps = [
-        "//src/aro:layers",
         "//src/aro:nn_utils",
         "//src/aro:recursive_mediator",
         "//src/aro/data:deep_reasoning",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
+        "//src/aro/models:checkpoint",
         "//src/aro/train:eval_deep_reasoning",
         "//src/aro/train:eval_scaling",
         "//src/aro/train:scaling_runner",
@@ -256,6 +273,17 @@ py_test(
         "//src/aro/train:eval_stats",
         "@pypi//numpy",
         "@pypi//pytest",
+    ],
+)
+
+py_test(
+    name = "test_geometry",
+    size = "small",
+    srcs = ["test_geometry.py"],
+    deps = [
+        "//src/aro:geometry",
+        "@pypi//pytest",
+        "@pypi//torch",
     ],
 )
 
@@ -297,11 +325,11 @@ py_test(
     srcs = ["test_inference_stage_b2.py"],
     deps = [
         ":invariant_checks",
-        "//src/aro:cli",
         "//src/aro:inference",
         "//src/aro:nn_utils",
         "//src/aro:qualify",
         "//src/aro/models:aro_lm",
+        "//src/aro/models:checkpoint",
         "//src/aro/train:modal_eval",
         "@pypi//pytest",
         "@pypi//torch",
@@ -334,7 +362,6 @@ py_test(
         "//src/aro:inference",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
-        "//src/aro:qualify",
         "//src/aro/models:aro_lm",
         "@pypi//pytest",
         "@pypi//torch",
@@ -347,11 +374,11 @@ py_test(
     srcs = ["test_modal_eval.py"],
     data = ["//tests/testdata:tokenizer_v2_lossless_4096.json"],
     deps = [
-        "//src/aro:cli",
         "//src/aro:nn_utils",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
+        "//src/aro/models:checkpoint",
         "//src/aro/train:modal_eval",
         "@pypi//pytest",
         "@pypi//tokenizers",
@@ -365,12 +392,12 @@ py_test(
     srcs = ["test_modal_train.py"],
     deps = [
         ":tiny_corpus",
-        "//src/aro:cli",
         "//src/aro:geometry",
         "//src/aro:nn_utils",
         "//src/aro:witness",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
+        "//src/aro/models:checkpoint",
         "//src/aro/train:modal_train",
         "//src/aro/train:train_lm",
         "@pypi//modal",
@@ -440,7 +467,6 @@ py_test(
     srcs = ["test_pr4_architectures.py"],
     deps = [
         ":invariant_checks",
-        "//src/aro:cli",
         "//src/aro:geometry",
         "//src/aro:inference",
         "//src/aro:layers",
@@ -449,6 +475,7 @@ py_test(
         "//src/aro:witness",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
+        "//src/aro/models:checkpoint",
         "//src/aro/train:modal_eval",
         "//src/aro/train:recursive_adapt",
         "//src/aro/train:scaling_runner",
@@ -484,7 +511,23 @@ py_test(
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
         "//src/aro/train:recursive_adapt",
+        "//src/aro/train:train_lm",
         "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_rational_ffn_gate",
+    size = "small",
+    srcs = ["test_rational_ffn_gate.py"],
+    deps = [
+        ":invariant_checks",
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:kernels",
+        "//src/aro:nn_utils",
+        "//src/aro/models:aro_lm",
         "@pypi//torch",
     ],
 )
@@ -503,16 +546,33 @@ py_test(
 )
 
 py_test(
+    name = "test_readout_norm_bias",
+    size = "small",
+    srcs = ["test_readout_norm_bias.py"],
+    deps = [
+        ":invariant_checks",
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:kernels",
+        "//src/aro:nn_utils",
+        "//src/aro/models:aro_lm",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_recursive_adapt",
     size = "small",
     srcs = ["test_recursive_adapt.py"],
     deps = [
-        "//src/aro:cli",
         "//src/aro:nn_utils",
+        "//src/aro:recursive_mediator",
         "//src/aro/data:deep_reasoning_templates",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
+        "//src/aro/models:checkpoint",
         "//src/aro/train:modal_train",
         "//src/aro/train:recursive_adapt",
         "@pypi//pytest",
@@ -527,11 +587,11 @@ py_test(
     srcs = ["test_recursive_mediator.py"],
     deps = [
         ":invariant_checks",
-        "//src/aro:cli",
         "//src/aro:geometry",
         "//src/aro:nn_utils",
         "//src/aro:recursive_mediator",
         "//src/aro/models:aro_lm",
+        "//src/aro/models:checkpoint",
         "@pypi//pytest",
         "@pypi//torch",
     ],
@@ -553,6 +613,8 @@ py_test(
     size = "small",
     srcs = ["test_scaling_runner.py"],
     deps = [
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
@@ -566,12 +628,46 @@ py_test(
 )
 
 py_test(
+    name = "test_stage6_wave2_wave3",
+    size = "small",
+    srcs = ["test_stage6_wave2_wave3.py"],
+    deps = [
+        ":invariant_checks",
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro:qualify",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:scaling_runner",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_static_parity",
     size = "small",
     srcs = ["test_static_parity.py"],
     deps = [
         "//src/aro:static_parity",
         "//src/aro/models:aro_lm",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_subquad_ruler",
+    size = "small",
+    srcs = ["test_subquad_ruler.py"],
+    deps = [
+        ":invariant_checks",
+        "//src/aro:geometry",
+        "//src/aro:inference",
+        "//src/aro:nn_utils",
+        "//src/aro:static_parity",
+        "//src/aro/models:aro_lm",
+        "//src/aro/models:checkpoint",
+        "//src/aro/train:scaling_runner",
         "@pypi//pytest",
         "@pypi//torch",
     ],
@@ -599,11 +695,11 @@ py_test(
     size = "small",
     srcs = ["test_witness.py"],
     deps = [
-        "//src/aro:cli",
         "//src/aro:geometry",
         "//src/aro:nn_utils",
         "//src/aro:witness",
         "//src/aro/models:aro_lm",
+        "//src/aro/models:checkpoint",
         "@pypi//torch",
     ],
 )
@@ -633,6 +729,7 @@ pyright_test(
         ":test_babi_eval",
         ":test_benchmarks",
         ":test_causality",
+        ":test_checkpoint",
         ":test_cli",
         ":test_corpus_and_lm_train",
         ":test_deep_reasoning",
@@ -645,6 +742,7 @@ pyright_test(
         ":test_eval_lm_reasoning",
         ":test_eval_scaling",
         ":test_eval_stats",
+        ":test_geometry",
         ":test_hopper_kernels",
         ":test_inference",
         ":test_inference_stage_b2",
@@ -659,12 +757,16 @@ pyright_test(
         ":test_pr4_architectures",
         ":test_public_eval",
         ":test_qualify",
+        ":test_rational_ffn_gate",
         ":test_readout_hopper_opt",
+        ":test_readout_norm_bias",
         ":test_recursive_adapt",
         ":test_recursive_mediator",
         ":test_scaling_corpus",
         ":test_scaling_runner",
+        ":test_stage6_wave2_wave3",
         ":test_static_parity",
+        ":test_subquad_ruler",
         ":test_telemetry",
         ":test_witness",
         ":tests",

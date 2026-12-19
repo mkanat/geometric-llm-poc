@@ -32,17 +32,18 @@ from aro.geometry import (
     work_float_dtype,
 )
 from aro.kernels import fast_hopper_enabled
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     ModelOptimizerConfig,
     adamw_is_fused,
-    backward_loss,
     build_model_optimizer,
     clip_and_step_optimizer,
-    configure_highest_precision,
     cpu_threads_scope,
     ensure_adamw_fused_flag,
+    highest_precision_scope,
+    peak_vram_mib,
+    reset_peak_vram,
     resolve_device,
     resolve_precision_dtype,
     seed_all,
@@ -52,9 +53,11 @@ from aro.train.train_lm import (
     CudaGraphStepRunner,
     WsdSchedule,
     build_step_microbatches,
+    compile_lm_forward,
+    eager_accum_step,
     load_token_tensor,
     make_lm_loss_fn,
-    next_packed_batch,
+    packed_dev_nll,
     wsd_lr,
 )
 
@@ -397,40 +400,6 @@ def build_scaling_model_cfg(
     )
 
 
-def _instantiate_aro_from_dict(cfg_dict: dict[str, object]) -> AROLanguageModel:
-    return AROLanguageModel(AROLMConfig.from_dict(cfg_dict, strict=True, profile="scaling"))
-
-
-def _instantiate_gpt_from_dict(cfg_dict: dict[str, object]) -> StandardGPTBaseline:
-    allowed = {f.name for f in fields(GPTConfig)}
-    unknown = sorted(set(cfg_dict) - allowed)
-    if unknown:
-        raise ValueError(f"Unknown GPTConfig keys: {unknown}")
-    return StandardGPTBaseline(
-        GPTConfig(
-            vocab_size=int(str(cfg_dict["vocab_size"])),
-            max_seq_len=int(str(cfg_dict.get("max_seq_len", 128))),
-            d_model=int(str(cfg_dict.get("d_model", 228))),
-            n_layers=int(str(cfg_dict.get("n_layers", 6))),
-            n_heads=int(str(cfg_dict.get("n_heads", 6))),
-            ffn_mult=int(str(cfg_dict.get("ffn_mult", 4))),
-            dropout=float(str(cfg_dict.get("dropout", 0.0))),
-        )
-    )
-
-
-def instantiate_model_from_cfg(
-    model_kind: str,
-    cfg_dict: dict[str, object],
-) -> AROLanguageModel | StandardGPTBaseline:
-    """Instantiate an `AROLanguageModel` or `StandardGPTBaseline` from a validated config dict."""
-    if model_kind == "aro":
-        return _instantiate_aro_from_dict(cfg_dict)
-    if model_kind == "gpt":
-        return _instantiate_gpt_from_dict(cfg_dict)
-    raise ValueError(f"Unsupported model_kind={model_kind!r}")
-
-
 def copy_aro_body_weights(src: AROLanguageModel, dst: AROLanguageModel) -> None:
     """Copy all body parameters from `src` into `dst` (including `init_s` for dual-stream v0.4)."""
     _ = dst.layers.load_state_dict(src.layers.state_dict())
@@ -456,7 +425,7 @@ def init_scaling_model(
     """Instantiate an ARO or GPT model with separated RNG streams so `N` never shifts body init."""
     if spec.model_kind == "gpt":
         seed_all(spec.resolved_body_seed)
-        model_gpt = _instantiate_gpt_from_dict(spec.model_cfg)
+        model_gpt = StandardGPTBaseline(GPTConfig.from_dict(spec.model_cfg))
         emb_gen = torch.Generator(device="cpu").manual_seed(spec.resolved_emb_seed)
         with torch.no_grad():
             _ = model_gpt.token_emb.copy_(
@@ -480,10 +449,10 @@ def init_scaling_model(
         ref_cfg["spatial_dim"] = 1
     ref_cfg["use_recursive_mediator"] = False
     seed_all(spec.resolved_body_seed)
-    body_ref = _instantiate_aro_from_dict(ref_cfg)
+    body_ref = AROLanguageModel(AROLMConfig.from_dict(ref_cfg))
 
     seed_all(spec.resolved_aux_seed)
-    model_aro = _instantiate_aro_from_dict(spec.model_cfg)
+    model_aro = AROLanguageModel(AROLMConfig.from_dict(spec.model_cfg))
     copy_aro_body_weights(body_ref, model_aro)
 
     emb_gen = torch.Generator(device="cpu").manual_seed(spec.resolved_emb_seed)
@@ -514,7 +483,7 @@ def isometrically_lift_aro(
         raise ValueError("Isometric lifting requires role/frame/recursive-disabled bare/witness ARO")
     lifted_cfg = asdict(src.cfg)
     lifted_cfg["spatial_dim"] = target_dim
-    dst = _instantiate_aro_from_dict(lifted_cfg).to(
+    dst = AROLanguageModel(AROLMConfig.from_dict(lifted_cfg)).to(
         device=src.token_emb.device, dtype=src.token_emb.dtype
     )
     copy_aro_body_weights(src, dst)
@@ -569,7 +538,7 @@ def save_inference_checkpoint(
     spec: ScalingJobSpec,
     metadata: dict[str, object],
 ) -> None:
-    """Save a lightweight CPU inference checkpoint compatible with `load_lm_checkpoint`."""
+    """Save a lightweight CPU inference checkpoint loadable by `aro.models.checkpoint.load_checkpoint`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     raw_state = cast("dict[str, Tensor]", model.state_dict())
     cpu_state = {k: v.detach().cpu() for k, v in raw_state.items()}
@@ -644,7 +613,7 @@ def _restore_resume_state(
     rt: _SegmentRuntime,
     spec: ScalingJobSpec,
 ) -> tuple[int, int, int, int, list[TierALogEntry]]:
-    raw = cast("dict[str, object]", torch.load(ckpt_path, map_location="cpu", weights_only=False))
+    raw = cast("dict[str, object]", torch.load(ckpt_path, map_location="cpu", weights_only=True))
     if str(raw["tokenizer_hash"]) != rt.manifest.tokenizer_sha256:
         raise ValueError("Resume checkpoint tokenizer_hash does not match corpus manifest")
     if str(raw["corpus_manifest_hash"]) != rt.manifest.train.sha256:
@@ -691,59 +660,24 @@ def _restore_resume_state(
     )
 
 
-@torch.no_grad()
-def _evaluate_dev_tier_a(
+def build_scaling_optimizer(
     model: AROLanguageModel | StandardGPTBaseline,
-    dev_data: Tensor,
     spec: ScalingJobSpec,
-    dev: torch.device,
-) -> float:
-    _ = model.eval()
-    total_nll_t = torch.zeros((), device=dev, dtype=resolve_precision_dtype(spec.precision))
-    cursor = 0
-    total_chunks = spec.eval_batches * spec.grad_accum_steps
-    for _ in range(total_chunks):
-        xb, yb, cursor = next_packed_batch(dev_data, cursor, spec.microbatch_size, spec.seq_len)
-        xb_d, yb_d = xb.to(dev), yb.to(dev)
-        if isinstance(model, AROLanguageModel):
-            loss = model.forward_loss(xb_d, yb_d)
-        else:
-            logits = model.forward(xb_d)
-            loss = compute_lm_loss(
-                logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
-            )
-        total_nll_t += loss.detach()
-    _ = model.train(mode=True)
-    return float(total_nll_t.item()) / float(total_chunks)
-
-
-def _eager_accum_step(
-    loss_fn: Callable[[Tensor, Tensor], Tensor],
-    opt: torch.optim.Optimizer,
-    microbatches: list[tuple[Tensor, Tensor]],
-    dev: torch.device,
-) -> Tensor:
-    opt.zero_grad()
-    scale = 1.0 / float(len(microbatches))
-    total = torch.zeros((), device=dev)
-    for xb, yb in microbatches:
-        scaled = loss_fn(xb.to(dev), yb.to(dev)) * scale
-        backward_loss(scaled)
-        total += scaled.detach()
-    return total
-
-
-def _maybe_compile_scaling_model(
-    model: AROLanguageModel | StandardGPTBaseline,
     *,
-    use_compile: bool,
-) -> Callable[[Tensor], Tensor]:
-    if not use_compile:
-        return model.forward
-    if isinstance(model, AROLanguageModel):
-        model.compile_backbone_layers()
-        return model.forward
-    return cast("Callable[[Tensor], Tensor]", torch.compile(model))
+    use_fused: bool = True,
+) -> torch.optim.Optimizer:
+    """Build the production scaling-segment optimizer (`use_fused=False` gives the eager reference)."""
+    return build_model_optimizer(
+        model,
+        ModelOptimizerConfig(
+            optimizer_mode=spec.optimizer_mode,
+            lr=spec.peak_lr,
+            betas=(0.9, spec.beta2),
+            weight_decay=spec.weight_decay,
+            emb_weight_decay=spec.emb_weight_decay,
+            use_fused=use_fused,
+        ),
+    )
 
 
 @dataclass(slots=True)
@@ -769,13 +703,8 @@ def _prepare_segment_runtime(
     data_root: Path,
     device: str,
 ) -> _SegmentRuntime:
-    if not fast_hopper_enabled():
-        configure_highest_precision()
     dev = resolve_device(device)
-    gpu_actual = "cpu"
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
-        gpu_actual = str(torch.cuda.get_device_name(dev))
+    gpu_actual = reset_peak_vram(dev)
 
     corpus_dir = data_root / spec.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir)
@@ -788,19 +717,10 @@ def _prepare_segment_runtime(
     if spec.use_compile:
         prewarm_static_geometry_cache(spec.seq_len, model.token_emb.device, prec_dt)
     _ = model.train(mode=True)
-    fwd_fn = _maybe_compile_scaling_model(model, use_compile=spec.use_compile)
+    fwd_fn = compile_lm_forward(model, use_compile=spec.use_compile)
     loss_fn = make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    opt = build_model_optimizer(
-        model,
-        ModelOptimizerConfig(
-            optimizer_mode=spec.optimizer_mode,
-            lr=spec.peak_lr,
-            betas=(0.9, spec.beta2),
-            weight_decay=spec.weight_decay,
-            emb_weight_decay=spec.emb_weight_decay,
-        ),
-    )
+    opt = build_scaling_optimizer(model, spec)
     graph_runner: CudaGraphStepRunner | None = None
     if spec.use_cuda_graph and dev.type == "cuda":
         sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
@@ -851,7 +771,7 @@ def _execute_step_update(
     if rt.graph_runner is not None:
         loss_t = rt.graph_runner.forward_backward_accum(microbatches)
     else:
-        loss_t = _eager_accum_step(rt.loss_fn, rt.opt, microbatches, rt.dev)
+        loss_t = eager_accum_step(rt.loss_fn, rt.opt, microbatches, rt.dev)
     grad_norm_t = clip_and_step_optimizer(rt.opt, rt.trainable_params, spec.grad_clip)
     return loss_t, grad_norm_t, lr_now, next_cursor, eod_count
 
@@ -904,7 +824,13 @@ def _maybe_log_and_checkpoint(
         train_loss, grad_norm, clipped_interval, max_gn_interval = _sync_interval_telemetry(
             st, loss_t, grad_norm_t
         )
-        st.dev_nll = _evaluate_dev_tier_a(rt.model, rt.dev_data, spec, rt.dev)
+        st.dev_nll = packed_dev_nll(
+            rt.model,
+            rt.dev_data,
+            n_batches=spec.eval_batches * spec.grad_accum_steps,
+            batch_size=spec.microbatch_size,
+            seq_len=spec.seq_len,
+        )
         st.dev_bpb = compute_bpb(st.dev_nll, rt.manifest.dev.num_tokens, rt.manifest.dev.num_utf8_bytes)
         tps = float(steps_since_eval * spec.microbatch_size * spec.grad_accum_steps * spec.seq_len) / max(
             1e-6, time.perf_counter() - last_eval_t
@@ -975,14 +901,7 @@ def _finalize_segment_result(
     timing: tuple[int, float],
 ) -> ScalingSegmentResult:
     start_step, elapsed = timing
-    peak_mib = 0.0
-    if rt.dev.type == "cuda":
-        torch.cuda.synchronize(rt.dev)
-        peak_bytes = max(
-            torch.cuda.max_memory_allocated(rt.dev),
-            torch.cuda.max_memory_reserved(rt.dev),
-        )
-        peak_mib = float(peak_bytes) / (1024.0 * 1024.0)
+    peak_mib = peak_vram_mib(rt.dev)
 
     resume_out = run_dir / "resume_latest.pt"
     _save_resume_checkpoint(
@@ -1030,7 +949,7 @@ def _finalize_segment_result(
         tokens_per_sec=float((st.global_step - start_step) * toks_per_step) / elapsed,
         peak_vram_mib=peak_mib,
         final_dev_nll=st.dev_nll,
-        final_dev_ppl=math.exp(min(20.0, st.dev_nll)),
+        final_dev_ppl=uncapped_ppl(st.dev_nll),
         final_dev_bpb=st.dev_bpb,
         resume_checkpoint_path=str(resume_out),
         saved_milestones=tuple(st.saved_milestones),
@@ -1051,7 +970,10 @@ def run_scaling_segment(
     device: str = "auto",
 ) -> ScalingSegmentResult:
     """Execute one resumable WSD scaling segment with Tier A checks and milestone checkpoints."""
-    with cpu_threads_scope(resolve_device(device), 16):
+    with (
+        cpu_threads_scope(resolve_device(device), 16),
+        highest_precision_scope(enabled=not fast_hopper_enabled()),
+    ):
         rt = _prepare_segment_runtime(spec, data_root=data_root, device=device)
         prec_dt = resolve_precision_dtype(spec.precision)
         st = _SegmentLoopState(

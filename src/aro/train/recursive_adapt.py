@@ -11,7 +11,7 @@ Implements the Codex-reviewed Stage 3 protocol (`src/aro/SCALING.md` sec. 2.5):
       Phase A: frozen-backbone specialization (`after_frozen.pt`)
       Phase B: joint LM + synthetic adaptation (`after_joint.pt`)
     with separate LM, synthetic, intermediate-hop, boundary, write-gate, and halting loss
-    accounting plus strict IEEE FP32/FP64 precision and exact `load_lm_checkpoint` artifacts.
+    accounting plus strict IEEE FP32/FP64 precision and exact `load_checkpoint` artifacts.
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Literal, cast
 import torch
 from tokenizers import Tokenizer
 
-from aro.cli import load_lm_checkpoint
 from aro.data.deep_reasoning_templates import (
     DEV_ADJS,
     DEV_ANIMALS,
@@ -58,19 +57,28 @@ from aro.geometry import (
 )
 from aro.models.aro_lm import AROLanguageModel, compute_lm_loss
 from aro.models.baselines import StandardGPTBaseline
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     backward_loss,
     build_adamw,
     build_adamw_groups,
-    configure_cpu_threads,
-    configure_highest_precision,
+    clip_and_step_optimizer,
+    cpu_threads_scope,
+    highest_precision_scope,
+    peak_vram_mib,
+    reset_peak_vram,
     resolve_device,
     resolve_precision_dtype,
     seed_all,
-    step_optimizer,
 )
 from aro.recursive_mediator import RecursiveRunOptions
-from aro.train.train_lm import WsdSchedule, load_token_tensor, next_packed_batch, wsd_lr
+from aro.train.train_lm import (
+    WsdSchedule,
+    load_token_tensor,
+    next_packed_batch,
+    packed_dev_nll,
+    wsd_lr,
+)
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -1276,26 +1284,14 @@ def compute_control_joint_step(
     )
 
 
-@torch.no_grad()
 def _eval_dev_lm_nll(rt: _AdaptRuntime) -> float:
-    _ = rt.model.eval()
-    total_t = torch.zeros((), device=rt.dev, dtype=resolve_precision_dtype(rt.spec.precision))
-    cursor = 0
-    for _ in range(rt.spec.eval_batches):
-        xb, yb, cursor = next_packed_batch(
-            rt.dev_data, cursor, rt.spec.lm_batch_size, rt.spec.lm_seq_len
-        )
-        xb_d, yb_d = xb.to(rt.dev), yb.to(rt.dev)
-        if isinstance(rt.model, AROLanguageModel):
-            loss = rt.model.forward_loss(xb_d, yb_d)
-        else:
-            logits = rt.model.forward(xb_d)
-            loss = compute_lm_loss(
-                logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
-            )
-        total_t += loss.detach()
-    _ = rt.model.train(mode=True)
-    return float(total_t.item()) / float(rt.spec.eval_batches)
+    return packed_dev_nll(
+        rt.model,
+        rt.dev_data,
+        n_batches=rt.spec.eval_batches,
+        batch_size=rt.spec.lm_batch_size,
+        seq_len=rt.spec.lm_seq_len,
+    )
 
 
 def _record_log(
@@ -1461,11 +1457,10 @@ def _run_frozen_phase(
         rt.synth_win.append(step_m.synth_ans_loss)
         rt.hop_win.append(step_m.hop_loss)
         backward_loss(step_m.total_loss)
-        gn = float(torch.nn.utils.clip_grad_norm_(rec_params, spec.grad_clip).item())
+        gn = float(clip_and_step_optimizer(opt, rec_params, spec.grad_clip).item())
         if gn > spec.grad_clip:
             rt.clipped_steps += 1
             rt.frozen_clipped_steps += 1
-        step_optimizer(opt)
         if spec.staged_curriculum and spec.phase_a_steps > 0 and step == spec.phase_a_steps:
             gate_a_metrics = _eval_gate_a_atomic(model, rt)
         if step == 1 or step % spec.eval_every == 0 or step == spec.frozen_steps:
@@ -1531,11 +1526,10 @@ def _run_joint_phase(rt: _AdaptRuntime) -> float:
         rt.synth_win.append(step_m.synth_ans_loss)
         rt.hop_win.append(step_m.hop_loss)
         backward_loss(step_m.total_loss)
-        gn = float(torch.nn.utils.clip_grad_norm_(all_params, spec.grad_clip).item())
+        gn = float(clip_and_step_optimizer(opt, all_params, spec.grad_clip).item())
         if gn > spec.grad_clip:
             rt.clipped_steps += 1
             rt.joint_clipped_steps += 1
-        step_optimizer(opt)
         if step == 1 or step % spec.eval_every == 0 or step == spec.joint_steps:
             dev_nll = _record_log(rt, ("joint", step), lrs, step_m, gn)
     return dev_nll
@@ -1547,14 +1541,13 @@ def prepare_adapt_runtime(
     runs_root: Path,
     device: str,
 ) -> _AdaptRuntime:
-    """Initialize precision, device, certified curriculum, corpus tensors, and adapted model."""
-    configure_highest_precision()
+    """Initialize device, certified curriculum, corpus tensors, and adapted model.
+
+    Leaves process-wide torch settings alone; `run_recursive_adaptation` scopes thread count and
+    strict matmul precision around the whole run.
+    """
     dev = resolve_device(device)
-    configure_cpu_threads(dev, 16)
-    gpu_actual = "cpu"
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
-        gpu_actual = str(torch.cuda.get_device_name(dev))
+    gpu_actual = reset_peak_vram(dev)
 
     corpus_dir = data_root / spec.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir)
@@ -1570,15 +1563,15 @@ def prepare_adapt_runtime(
 
     parent_path = Path(spec.parent_checkpoint)
     resolved_parent = parent_path if parent_path.is_absolute() else runs_root / parent_path
-    parent_model, raw_kind = load_lm_checkpoint(
-        resolved_parent, device=str(dev), dtype=resolve_precision_dtype(spec.precision)
+    parent = load_checkpoint(
+        resolved_parent, device=dev, dtype=resolve_precision_dtype(spec.precision)
     )
-    model = attach_recursive_branch(parent_model, spec)
+    model = attach_recursive_branch(parent.model, spec)
     _ = model.train(mode=True)
     seed_all(spec.seed)
     return _AdaptRuntime(
         model=model,
-        model_kind="aro" if raw_kind == "aro" else "gpt",
+        model_kind=parent.kind,
         spec=spec,
         ctx=ctx,
         train_data=train_data,
@@ -1590,16 +1583,6 @@ def prepare_adapt_runtime(
     )
 
 
-def peak_vram_mib(dev: torch.device) -> float:
-    """Return synchronized peak CUDA VRAM in MiB (0.0 on CPU)."""
-    if dev.type != "cuda":
-        return 0.0
-    torch.cuda.synchronize(dev)
-    return float(
-        max(torch.cuda.max_memory_allocated(dev), torch.cuda.max_memory_reserved(dev))
-    ) / (1024.0 * 1024.0)
-
-
 def run_recursive_adaptation(
     spec: RecursiveAdaptSpec,
     *,
@@ -1607,7 +1590,20 @@ def run_recursive_adaptation(
     runs_root: Path,
     device: str = "auto",
 ) -> RecursiveAdaptResult:
-    """Execute reproducible two-phase Stage 3 adaptation locally or inside a Modal container."""
+    """Execute reproducible two-phase Stage 3 adaptation locally or inside a Modal container.
+
+    Thread count and strict matmul precision flags are scoped to this call and restored on return.
+    """
+    with cpu_threads_scope(resolve_device(device), 16), highest_precision_scope():
+        return _run_recursive_adaptation(spec, data_root, runs_root, device)
+
+
+def _run_recursive_adaptation(
+    spec: RecursiveAdaptSpec,
+    data_root: Path,
+    runs_root: Path,
+    device: str,
+) -> RecursiveAdaptResult:
     rt = prepare_adapt_runtime(spec, data_root, runs_root, device)
     run_dir = runs_root / spec.run_name
     run_dir.mkdir(parents=True, exist_ok=True)

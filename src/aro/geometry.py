@@ -172,17 +172,34 @@ def safe_div(num: Tensor, den: Tensor, min_den: float = 1e-30) -> Tensor:
     return torch.where(mask, num / safe_den, 0.0)
 
 
+# Pairwise squared distances between point sets `(..., L, C, N)` live here:
+#   - `channel_pairwise_dist_sq` / `channel_pairwise_dist`: all pairs within one set (zero diagonal).
+#   - `pairwise_point_dist_sq`: query set to key set via one Gram GEMM.
+#   - `exact_pairwise_point_dist_sq`: query set to key set by direct differences (no cancellation).
+# All anchor on the first key point so global translations cancel, return non-negative values,
+# and accept empty point sets. Triton fast paths live in `aro.kernels`.
+
+
+def _anchor_point(query: Tensor, keys: Tensor) -> Tensor:
+    """Return the translation anchor: the first key point, or the first query point without keys."""
+    return keys[..., :1, :, :] if keys.shape[-3] > 0 else query[..., :1, :, :]
+
+
+def _gram_dist_sq(q_w: Tensor, q_sq: Tensor, k_w: Tensor, k_sq: Tensor) -> Tensor:
+    # Run the Gram GEMM in full work dtype (fp64 for fp64 inputs, strict IEEE fp32 otherwise)
+    # to limit cancellation error in ||q_i||^2 + ||k_j||^2 - 2<q_i, k_j>.
+    gram = torch.matmul(q_w, k_w.transpose(-1, -2))
+    return (q_sq.unsqueeze(-1) + k_sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
+
+
 def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
     """Compute exact pairwise squared Frobenius distances for `(..., n, C, N)` points."""
     work_dtype = work_float_dtype(u.dtype)
-    # Subtract strictly causal position-0 anchor to eliminate floating-point cancellation
-    # under large translations while preserving ||(u_i - u_0) - (u_j - u_0)||^2 = ||u_i - u_j||^2.
-    u_w = (u - u[..., :1, :, :]).flatten(-2).to(work_dtype)
-    # Run the Gram GEMM in full `work_dtype` (fp64 for fp64 inputs, strict IEEE fp32 otherwise)
-    # to avoid cancellation error in ||u_i||^2 + ||u_j||^2 - 2<u_i, u_j>.
-    gram = torch.matmul(u_w, u_w.transpose(-1, -2))
+    # Subtract the position-0 anchor to eliminate floating-point cancellation under large
+    # translations while preserving ||(u_i - u_0) - (u_j - u_0)||^2 = ||u_i - u_j||^2.
+    u_w = (u - _anchor_point(u, u)).flatten(-2).to(work_dtype)
     sq = (u_w * u_w).sum(dim=-1)
-    d2 = (sq.unsqueeze(-1) + sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
+    d2 = _gram_dist_sq(u_w, sq, u_w, sq)
     num_pts = u.shape[-3]
     eye = cached_eye_bool(num_pts, u.device)
     return d2.masked_fill(eye, 0.0)
@@ -267,11 +284,7 @@ def build_emergent_spatial_frame(
     `contrast_weights` has shape `(K, V)`.
     """
     _, num_ch, dim = emb.shape
-    emb_w = emb.to(work_float_dtype(emb.dtype))
-    mu_w = emb_w.mean(dim=0)
-    centered_w = emb_w - mu_w.unsqueeze(0)
-    e_w = centered_w.flatten(-2)
-    e_sq = (e_w * e_w).sum(dim=-1)
+    mu_w, centered_w, e_w, e_sq = _centered_vocab(emb)
     v_scale_sq = 2.0 * e_sq.mean()
     v_scale = safe_sqrt(v_scale_sq)
     coord_scale = v_scale / math.sqrt(2.0 * float(num_ch * dim))
@@ -318,9 +331,8 @@ def measure_frame_conditioning_full(
     frame_method: Literal["mgs", "qr"] = "mgs",
 ) -> FrameConditioningStats:
     """Return full scale-aware conditioning diagnostics for an emergent spatial frame."""
-    emb_w = emb.detach().to(work_float_dtype(emb.dtype))
-    centered = emb_w - emb_w.mean(dim=0, keepdim=True)
-    v_scale = math.sqrt(max(1e-30, float((2.0 * (centered * centered).sum(dim=(-2, -1)).mean()).item())))
+    _, centered, _, _ = _centered_vocab(emb.detach())
+    v_scale = float(vocab_rms_scale(emb.detach()).item())
     proj = torch.matmul(contrast_weights.to(centered.dtype), centered.mean(dim=1))
     svdvals_fn = cast("Callable[[Tensor], Tensor]", torch.linalg.svdvals)
     svals = svdvals_fn(proj)
@@ -333,7 +345,7 @@ def measure_frame_conditioning_full(
         ortho_err=ortho_err,
         sigma_min=sigma_min,
         sigma_max=sigma_max,
-        scale_norm_sigma_min=sigma_min / v_scale,
+        scale_norm_sigma_min=_scale_ratio(sigma_min, v_scale),
         cond_ratio=sigma_max / max(sigma_min, 1e-30),
         vocab_scale=v_scale,
         frame_method=frame_method,
@@ -396,7 +408,7 @@ def measure_embedding_geometry(
     e_w = emb.detach().to(torch.float64)
     mu = e_w.mean(dim=0, keepdim=True)
     rel = e_w - mu
-    v_scale = math.sqrt(max(1e-30, float((2.0 * (rel * rel).sum(dim=(-2, -1)).mean()).item())))
+    v_scale = float(vocab_rms_scale(e_w).item())
     centroid_norm = math.sqrt(float((mu * mu).sum().item()))
     pts = rel.reshape(-1, e_w.shape[-1])
     cov = torch.matmul(pts.transpose(0, 1), pts) / float(max(1, pts.shape[0]))
@@ -407,7 +419,7 @@ def measure_embedding_geometry(
     eff_rank = math.exp(float(-(probs * torch.log(probs)).sum().item())) if tot > 0.0 else 0.0
     out: dict[str, float] = {
         "vocab_scale": v_scale,
-        "centroid_norm_ratio": centroid_norm / v_scale,
+        "centroid_norm_ratio": _scale_ratio(centroid_norm, v_scale),
         "cov_eff_rank": eff_rank,
     }
     if prev_emb is not None:
@@ -539,13 +551,28 @@ def causal_prefix_rms_scale(
     return safe_sqrt(mean_d2)
 
 
+def _centered_vocab(emb: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Return `(centroid, centered, centered_flat, sq_norms)` of `emb: (V, C, N)` in work dtype."""
+    emb_w = emb.to(work_float_dtype(emb.dtype))
+    mu_w = emb_w.mean(dim=0)
+    centered_w = emb_w - mu_w.unsqueeze(0)
+    e_w = centered_w.flatten(-2)
+    return mu_w, centered_w, e_w, (e_w * e_w).sum(dim=-1)
+
+
 def vocab_rms_scale(emb: Tensor) -> Tensor:
-    """Compute exact O(V * C * N) Sim(N)-equivariant RMS pairwise distance of `emb`."""
-    work_dtype = work_float_dtype(emb.dtype)
-    e = emb.to(work_dtype).flatten(-2)
-    centered = e - e.mean(dim=0, keepdim=True)
-    mean_d2 = 2.0 * (centered * centered).sum(dim=-1).mean()
-    return safe_sqrt(mean_d2)
+    """Compute exact O(V * C * N) Sim(N)-equivariant RMS pairwise distance of `emb: (V, C, N)`.
+
+    This is the single definition of the vocabulary scale `D = sqrt(2 * mean ||e_v - mu||^2)`
+    (also built inside `build_emergent_spatial_frame`). Coincident points give exactly `0`.
+    """
+    _, _, _, e_sq = _centered_vocab(emb)
+    return safe_sqrt(2.0 * e_sq.mean())
+
+
+def _scale_ratio(value: float, scale: float) -> float:
+    """Divide a diagnostic by a vocabulary scale, giving `0` for a degenerate zero scale."""
+    return value / scale if scale > 0.0 else 0.0
 
 
 def causal_or_global_centroid(x: Tensor, *, causal: bool = False) -> Tensor:
@@ -908,14 +935,73 @@ def alg_gap_log_probs(d2: Tensor, gamma: Tensor, *, log2_power: int) -> Tensor:
 def pairwise_point_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
     """Compute exact squared Frobenius distances `||keys_j - query_i||_F^2` for `(..., L, C, N)`."""
     work_dtype = work_float_dtype(query.dtype)
-    # Subtract strictly causal position-0 anchor from both tensors so global translations cancel.
-    anchor = keys[..., :1, :, :]
+    # Subtract the position-0 key anchor from both tensors so global translations cancel.
+    anchor = _anchor_point(query, keys)
     q_w = (query - anchor).flatten(-2).to(work_dtype)
     k_w = (keys - anchor).flatten(-2).to(work_dtype)
-    gram = torch.matmul(q_w, k_w.transpose(-1, -2))
-    q_sq = (q_w * q_w).sum(dim=-1, keepdim=True)
-    k_sq = (k_w * k_w).sum(dim=-1).unsqueeze(-2)
-    return (q_sq + k_sq - 2.0 * gram).clamp_min(0.0)
+    return _gram_dist_sq(q_w, (q_w * q_w).sum(dim=-1), k_w, (k_w * k_w).sum(dim=-1))
+
+
+_EXACT_DIST_CHUNK_SIZE = 16
+
+
+class _SavedPairwiseDistCtx(Protocol):
+    """Typed view of `FunctionCtx.saved_tensors` for `_ExactPairwiseDistSqFn`."""
+
+    saved_tensors: tuple[Tensor, Tensor]
+
+
+@final
+class _ExactPairwiseDistSqFn(torch.autograd.Function):
+    """Cancellation-free chunked pairwise squared distance `||q_i - k_j||^2` of `(..., L, D)`."""
+
+    @staticmethod
+    @override
+    def forward(ctx: FunctionCtx, q_flat: Tensor, k_flat: Tensor) -> Tensor:
+        """Compute non-negative distances `(..., L_q, L_k)` without saving `(..., L_q, L_k, D)`."""
+        seq_len = int(q_flat.shape[-2])
+        parts: list[Tensor] = []
+        for i0 in range(0, seq_len, _EXACT_DIST_CHUNK_SIZE):
+            i1 = min(seq_len, i0 + _EXACT_DIST_CHUNK_SIZE)
+            diff = q_flat[..., i0:i1, :].unsqueeze(-2) - k_flat.unsqueeze(-3)
+            parts.append((diff * diff).sum(dim=-1))
+        ctx.save_for_backward(q_flat, k_flat)
+        if not parts:
+            return (q_flat.unsqueeze(-2) - k_flat.unsqueeze(-3)).sum(dim=-1)
+        return torch.cat(parts, dim=-2)
+
+    @staticmethod
+    @override
+    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
+        """Propagate exact cancellation-free gradients to `(q_flat, k_flat)`."""
+        q_flat, k_flat = cast("_SavedPairwiseDistCtx", cast("object", ctx)).saved_tensors
+        grad_d2 = grad_outputs[0]
+        seq_len = int(q_flat.shape[-2])
+        gq_parts: list[Tensor] = []
+        grad_k = torch.zeros_like(k_flat)
+        for i0 in range(0, seq_len, _EXACT_DIST_CHUNK_SIZE):
+            i1 = min(seq_len, i0 + _EXACT_DIST_CHUNK_SIZE)
+            diff = q_flat[..., i0:i1, :].unsqueeze(-2) - k_flat.unsqueeze(-3)
+            term = (2.0 * grad_d2[..., i0:i1, :]).unsqueeze(-1) * diff
+            gq_parts.append(term.sum(dim=-2))
+            # Out of place: when keys broadcast over leading dims, autograd sums the result.
+            grad_k = torch.sub(grad_k, term.sum(dim=-3))
+        grad_q = torch.cat(gq_parts, dim=-2) if gq_parts else torch.zeros_like(q_flat)
+        return grad_q, grad_k
+
+
+def exact_pairwise_point_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
+    """Compute cancellation-free squared Frobenius distances `||keys_j - query_i||_F^2`.
+
+    Takes `(..., L_q, C, N)` and `(..., L_k, C, N)` with broadcastable leading dims. Uses direct
+    differences instead of a Gram GEMM, so nearly coincident points keep full relative accuracy.
+    """
+    wd = work_float_dtype(query.dtype)
+    anchor = _anchor_point(query, keys)
+    q_flat = (query - anchor).to(wd).flatten(-2)
+    k_flat = (keys - anchor).to(wd).flatten(-2)
+    apply_fn = cast("Callable[[Tensor, Tensor], Tensor]", _ExactPairwiseDistSqFn.apply)
+    return apply_fn(q_flat, k_flat)
 
 
 def geometric_scalar_features(x: Tensor) -> Tensor:

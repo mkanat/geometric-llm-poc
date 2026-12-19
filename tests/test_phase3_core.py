@@ -37,7 +37,6 @@ from aro.nn_utils import (
 )
 from aro.qualify import (
     ParityExecutionPair,
-    eager_accum_fb,
     measure_sim_invariance_breakdown,
     verify_training_parity,
 )
@@ -47,6 +46,7 @@ from aro.train.train_lm import (
     BlockManifest,
     CudaGraphStepRunner,
     StridedBlockReader,
+    eager_accum_step,
     make_lm_loss_fn,
     next_strided_packed_batch,
 )
@@ -257,7 +257,6 @@ def test_anchor_only_witness_matches_static_session() -> None:
             "witness_window": 8,
             "witness_anchor_only_window": True,
         },
-        strict=True,
     )
     model = AROLanguageModel(cfg)
     assert model.witness_layer is not None
@@ -300,7 +299,7 @@ def test_recursive_2x2_ctx_center_and_rms_flags() -> None:
 
     def _run(extra: dict[str, object]) -> torch.Tensor:
         seed_all(7)
-        m = AROLanguageModel(AROLMConfig.from_dict({**base_d, **extra}, strict=True))
+        m = AROLanguageModel(AROLMConfig.from_dict({**base_d, **extra}))
         with torch.no_grad():
             tr, _, _, _, _, _ = m.trace_recursive_branch(x_seq, recursive_options=opt)
             return tr.pred_pts
@@ -334,7 +333,7 @@ def test_verify_training_parity_enforces_all_steps() -> None:
     step_counter = [0]
 
     def _cand_fb(mbs: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
-        loss = eager_accum_fb(cand_loss, cand_opt, mbs, dev)
+        loss = eager_accum_step(cand_loss, cand_opt, mbs, dev)
         idx = step_counter[0]
         step_counter[0] += 1
         return loss + (1.0 if idx >= 1 else 0.0)
@@ -347,7 +346,7 @@ def test_verify_training_parity_enforces_all_steps() -> None:
         cand_model=cand,
         ref_opt=ref_opt,
         cand_opt=cand_opt,
-        ref_step_fb=lambda b: eager_accum_fb(ref_loss, ref_opt, b, dev),
+        ref_step_fb=lambda b: eager_accum_step(ref_loss, ref_opt, b, dev),
         cand_step_fb=_cand_fb,
     )
     with pytest.raises(ValueError, match="non-empty"):
@@ -423,8 +422,8 @@ def test_verify_training_parity_rejects_unnormalized_probs(
         cand_model=a_cand,
         ref_opt=a_ref_opt,
         cand_opt=a_cand_opt,
-        ref_step_fb=lambda b: eager_accum_fb(a_rl, a_ref_opt, b, dev),
-        cand_step_fb=lambda b: eager_accum_fb(a_cl, a_cand_opt, b, dev),
+        ref_step_fb=lambda b: eager_accum_step(a_rl, a_ref_opt, b, dev),
+        cand_step_fb=lambda b: eager_accum_step(a_cl, a_cand_opt, b, dev),
     )
     a_rep = verify_training_parity(a_pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
     assert not a_rep.passed
@@ -565,7 +564,7 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
         for pg in opt_f.param_groups:
             pg["lr"] = (1e-3, 8e-4, 6e-4)[ctrs[slot]]
         ctrs[slot] += 1
-        return eager_accum_fb(loss_f, opt_f, b, dev)
+        return eager_accum_step(loss_f, opt_f, b, dev)
 
     mbs = [
         [(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(3)
@@ -587,7 +586,7 @@ def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
         mod: AROLanguageModel,
         b: Sequence[tuple[torch.Tensor, torch.Tensor]],
     ) -> torch.Tensor:
-        out_l = eager_accum_fb(loss_f, opt_f, b, dev)
+        out_l = eager_accum_step(loss_f, opt_f, b, dev)
         next(p for p in mod.parameters() if p.requires_grad).grad = None
         return out_l
 

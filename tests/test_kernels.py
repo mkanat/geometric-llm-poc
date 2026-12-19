@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 from typing import cast
 
 import pytest
@@ -23,7 +22,6 @@ from aro.geometry import (
 )
 from aro.inference import StaticInferenceSession, scalar_qk_squared_distances
 from aro.kernels import (
-    StrictFusedAdamW,
     alg_swiglu_packed,
     aro_runtime_mode,
     audit_stage2b_forward_kernels,
@@ -34,13 +32,10 @@ from aro.kernels import (
     fused_alg_gap_weights_and_stats,
     fused_vocab_alg_gap_nll,
     get_aro_runtime_mode,
-    has_overlapping_storage,
     rational_swiglu_packed,
     scalar_projection,
     set_aro_runtime_mode,
-    stage2b_kernels_enabled,
     triton_kernels_available,
-    witness_pairwise_dist_sq,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import (
@@ -48,11 +43,9 @@ from aro.nn_utils import (
     backward_loss,
     build_adamw,
     build_adamw_groups,
-    configure_highest_precision,
     seed_all,
     step_optimizer,
 )
-from aro.qualify import ParityExecutionPair, eager_accum_fb, verify_training_parity
 from tests.invariant_checks import audit_pure_forward_ops
 
 
@@ -65,10 +58,8 @@ def test_prefix_rms_scale_rejects_document_starts_without_causal() -> None:
 
 def test_runtime_mode_context_restores_previous_mode() -> None:
     assert get_aro_runtime_mode() == "reference"
-    assert stage2b_kernels_enabled() is False
     with aro_runtime_mode("stage2b"):
         assert get_aro_runtime_mode() == "stage2b"
-        assert stage2b_kernels_enabled() == triton_kernels_available()
     assert get_aro_runtime_mode() == "reference"
 
     set_aro_runtime_mode("stage2b")
@@ -368,7 +359,7 @@ def test_exact_pairwise_dist_sq_has_no_cancellation_for_identical_points() -> No
         <= 0.0
     )
     with aro_runtime_mode("stage2b"):
-        w_s2b = witness_pairwise_dist_sq(pts, pts)
+        w_s2b = kernels.stage2b_pairwise_dist_sq(pts, pts)
     assert float(w_s2b.diagonal(dim1=-2, dim2=-1).abs().max().item()) <= 0.0
 
 
@@ -543,139 +534,7 @@ def test_fused_affine_overwrite_weights_gradcheck_and_pure_audit() -> None:
     assert float(out_custom[:, :, 3, 1].abs().max().item()) <= 0.0
 
 
-def test_strict_fused_adamw_cpu_fallback_and_parity() -> None:
-    configure_highest_precision()
-    seed_all(105)
-    cfg = AROLMConfig(
-        vocab_size=32,
-        max_seq_len=16,
-        num_channels=4,
-        spatial_dim=8,
-        n_layers=2,
-        n_heads=2,
-        scalar_dim=16,
-        time_ruler_mode="rational_subquad",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        scalar_separate_qk=True,
-        use_witness=True,
-        witness_match_channels=2,
-        emergent_frame_method="qr",
-    )
-    m_ref = AROLanguageModel(cfg)
-    m_cand = AROLanguageModel(cfg)
-    _ = m_cand.load_state_dict(m_ref.state_dict())
-
-    opt_ref = build_adamw(
-        m_ref.parameters(), lr=1e-3, weight_decay=0.0125, use_fused=False
-    )
-    opt_cand = StrictFusedAdamW(
-        m_cand.parameters(), lr=1e-3, weight_decay=0.0125, strict_fused=True
-    )
-
-    dev = torch.device("cpu")
-    batch = (torch.randint(0, 32, (2, 8)), torch.randint(0, 32, (2, 8)))
-    pair = ParityExecutionPair(
-        ref_model=m_ref,
-        cand_model=m_cand,
-        ref_opt=opt_ref,
-        cand_opt=opt_cand,
-        ref_step_fb=lambda mbs: eager_accum_fb(m_ref.forward_loss, opt_ref, mbs, dev),
-        cand_step_fb=lambda mbs: eager_accum_fb(
-            m_cand.forward_loss, opt_cand, mbs, dev
-        ),
-    )
-    rep = verify_training_parity(pair, [[batch], [batch]])
-    assert rep.passed, rep.failures
-    assert rep.max_same_grad_param_diff is not None
-    assert rep.max_same_grad_param_diff <= 0.0
-    assert rep.max_optimizer_oracle_residual is not None
-    assert rep.max_optimizer_oracle_residual <= 1e-6
-
-    # A state_dict round-trip resumes training bit-identically.
-    m_resumed = AROLanguageModel(cfg)
-    _ = m_resumed.load_state_dict(m_cand.state_dict())
-    opt_resumed = StrictFusedAdamW(
-        m_resumed.parameters(), lr=1e-3, weight_decay=0.0125, strict_fused=True
-    )
-    opt_resumed.load_state_dict(copy.deepcopy(opt_cand.state_dict()))
-    for model, opt in ((m_cand, opt_cand), (m_resumed, opt_resumed)):
-        opt.zero_grad()
-        backward_loss(model.forward_loss(*batch))
-        step_optimizer(opt)
-    for p, q in zip(m_cand.parameters(), m_resumed.parameters(), strict=True):
-        assert torch.equal(p, q)
-
-
-def test_strict_fused_adamw_step_evaluates_closure() -> None:
-    seed_all(110)
-    p = torch.nn.Parameter(torch.randn(5))
-    q = torch.nn.Parameter(p.detach().clone())
-    opt = StrictFusedAdamW([p], lr=1e-2, strict_fused=True)
-    ref = torch.optim.AdamW([q], lr=1e-2, fused=False)
-
-    def closure() -> float:
-        opt.zero_grad()
-        loss = p.square().sum()
-        backward_loss(loss)
-        return float(loss.item())
-
-    expected_loss = float(q.square().sum().item())
-    backward_loss(q.square().sum())
-    step_optimizer(ref)
-    assert opt.step(closure) == pytest.approx(expected_loss)
-    torch.testing.assert_close(p, q, rtol=0, atol=0)
-
-
-def _adamw_pair(
-    seed: int,
-) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter], list[torch.Tensor]]:
-    seed_all(seed)
-    ps = [torch.nn.Parameter(torch.randn(5)), torch.nn.Parameter(torch.randn(3, 2))]
-    copies = [torch.nn.Parameter(p.detach().clone()) for p in ps]
-    grads = [10.0 * torch.randn_like(p) for p in ps]
-    for p, g in zip(ps, grads, strict=True):
-        p.grad = g.clone()
-    return ps, copies, grads
-
-
-def test_strict_fused_adamw_grad_scale_leaves_grads_unchanged() -> None:
-    ps, copies, grads = _adamw_pair(111)
-    scale = torch.tensor(0.25)
-    opt = StrictFusedAdamW(ps, lr=1e-2, strict_fused=True)
-    ref = torch.optim.AdamW(copies, lr=1e-2, fused=False)
-    for q, g in zip(copies, grads, strict=True):
-        q.grad = g * scale
-    step_optimizer(ref)
-    _ = opt.step(grad_scale=scale)
-    for p, q, g in zip(ps, copies, grads, strict=True):
-        assert torch.equal(p, q)
-        assert torch.equal(cast("torch.Tensor", p.grad), g)
-
-
-def test_strict_fused_adamw_grad_clip_leaves_grads_unchanged() -> None:
-    ps, copies, grads = _adamw_pair(112)
-    opt = StrictFusedAdamW(ps, lr=1e-2, strict_fused=True)
-    ref = torch.optim.AdamW(copies, lr=1e-2, fused=False)
-    for q, g in zip(copies, grads, strict=True):
-        q.grad = g.clone()
-    expected_norm = torch.nn.utils.clip_grad_norm_(copies, 1.0)
-    step_optimizer(ref)
-    norm = opt.step_with_grad_clip(1.0)
-    assert torch.equal(norm, expected_norm)
-    assert float(norm) > 1.0
-    for p, q, g in zip(ps, copies, grads, strict=True):
-        assert torch.equal(p, q)
-        assert torch.equal(cast("torch.Tensor", p.grad), g)
-
-
-def test_adamw_storage_overlap_and_strict_unfused_default() -> None:
-    buf = torch.zeros(12)
-    assert has_overlapping_storage([buf[:6], buf[6:], buf[:0]]) is False
-    assert has_overlapping_storage([buf[:8], buf[4:]]) is True
+def test_build_adamw_defaults_to_strict_unfused() -> None:
     p_a = torch.nn.Parameter(torch.randn(4))
     opt_def = build_adamw([p_a], lr=1e-3, use_fused=True)
     opt_grp = build_adamw_groups([{"params": [p_a], "lr": 1e-3}], use_fused=True)
@@ -799,7 +658,6 @@ def test_packed_qkv_capture_trains_bit_identically() -> None:
     ids = torch.arange(16).view(2, 8)
 
     with model.packed_qkv_for_capture():
-        assert not has_overlapping_storage(list(model.parameters()))
         for _step in range(2):
             for opt in opts:
                 opt.zero_grad()
@@ -901,39 +759,3 @@ def test_paired_tail_matches_independent_sessions(batch: int, tail: int) -> None
     assert all(map(torch.equal, expected, actual, strict=True))
     with pytest.raises(ValueError, match="witness-enabled"):
         _ = off.forward_tail_log_probs_paired(ids)
-
-
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and triton_kernels_available()),
-    reason="Requires CUDA+Triton",
-)
-@pytest.mark.parametrize(("decay", "beta1"), [(0.0, 0.9), (0.03325444, 0.25)])
-def test_strict_fused_adamw_matches_torch_adamw_on_cuda(
-    decay: float, beta1: float
-) -> None:
-    seed_all(143)
-    dev = torch.device("cuda")
-    # Sizes straddle kernel block boundaries; the second parameter is a misaligned view.
-    ps = [
-        torch.nn.Parameter(torch.randn(1027, device=dev)),
-        torch.nn.Parameter(torch.randn(515, device=dev)[1:]),
-    ]
-    copies = [torch.nn.Parameter(p.detach().clone()) for p in ps]
-    cand = StrictFusedAdamW(
-        ps, weight_decay=decay, betas=(beta1, 0.999), strict_fused=True
-    )
-    ref = torch.optim.AdamW(
-        copies, weight_decay=decay, betas=(beta1, 0.999), fused=False
-    )
-    for _ in range(3):
-        for p, q in zip(ps, copies, strict=True):
-            p.grad = q.grad = torch.randn_like(p)
-        step_optimizer(ref)
-        step_optimizer(cand)
-        for p, q in zip(ps, copies, strict=True):
-            torch.testing.assert_close(p, q, atol=1e-6, rtol=0)
-            for name in ("exp_avg", "exp_avg_sq", "step"):
-                torch.testing.assert_close(
-                    cand.state[p][name], ref.state[q][name], atol=1e-6, rtol=0
-                )
-    assert cand.triton_step_count == 3

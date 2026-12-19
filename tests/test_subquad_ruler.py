@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from aro.cli import load_lm_checkpoint
 from aro.geometry import (
     random_orthogonal,
     rational_subquad_tau,
@@ -21,6 +20,7 @@ from aro.geometry import (
 )
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import backward_loss, seed_all
 from aro.static_parity import verify_trained_static_parity_v2
 from aro.train.scaling_runner import ScalingJobSpec, save_inference_checkpoint
@@ -206,7 +206,8 @@ def test_rational_subquad_checkpoint_roundtrip(tmp_path: Path) -> None:
         seed=41,
     )
     save_inference_checkpoint(ckpt_path, model, spec, {"test": True})
-    loaded_raw, kind = load_lm_checkpoint(ckpt_path, device="cpu", dtype=torch.float32)
+    loaded_raw_ckpt = load_checkpoint(ckpt_path, device="cpu", dtype=torch.float32)
+    loaded_raw, kind = loaded_raw_ckpt.model, loaded_raw_ckpt.kind
     assert kind == "aro"
     assert isinstance(loaded_raw, AROLanguageModel)
     assert loaded_raw.cfg == cfg

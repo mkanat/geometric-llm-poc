@@ -17,12 +17,11 @@ from typing import TYPE_CHECKING, Literal, cast, final
 import torch
 
 from aro.geometry import random_orthogonal, safe_div, safe_sqrt
-from aro.kernels import StrictFusedAdamW
 from aro.models.aro_lm import AROLanguageModel
 from aro.nn_utils import (
+    HybridMuonAdamW,
     PerPointRMSAdamW,
     adamw_is_fused,
-    backward_loss,
     ensure_adamw_fused_flag,
     step_optimizer,
 )
@@ -188,9 +187,6 @@ class StepParityTrace:
     same_grad_second_moment_diff: float | None = None
     same_grad_step_counter_ok: bool | None = None
     shadow_expected_fused: bool | None = None
-    shadow_actual_fused: bool | None = None
-    shadow_triton_step_count: int | None = None
-    shadow_fallback_step_count: int | None = None
     oracle_applicable: bool = False
     oracle_residual: float | None = None
     oracle_param_diff: float | None = None
@@ -228,9 +224,6 @@ class StepParityReport:
     max_same_grad_second_moment_diff: float | None = None
     same_grad_step_counter_ok: bool | None = None
     shadow_expected_fused: bool | None = None
-    shadow_actual_fused_all_eligible: bool | None = None
-    shadow_triton_steps_total: int | None = None
-    shadow_fallback_steps_total: int | None = None
     max_optimizer_oracle_residual: float | None = None
     max_oracle_param_diff: float | None = None
     max_oracle_first_moment_diff: float | None = None
@@ -331,11 +324,7 @@ def _clone_adamw_shadow(
                 "weight_decay": float(cast("float", pg_h["weight_decay"])),
             }
         )
-    shadow: torch.optim.AdamW = (
-        StrictFusedAdamW(cloned_groups, strict_fused=fused)
-        if isinstance(hparam_src_opt, StrictFusedAdamW)
-        else torch.optim.AdamW(cloned_groups, fused=fused)
-    )
+    shadow = torch.optim.AdamW(cloned_groups, fused=fused)
     shadow.load_state_dict(
         {
             "state": _clone_state_tensors(param_src_opt.state_dict()),
@@ -387,13 +376,26 @@ def _copy_grads_to_shadow(src_opt: torch.optim.Optimizer, shadow_params: list[Te
         p_sh.grad = None if p_src.grad is None else p_src.grad.detach().clone()
 
 
+def _flat_opt_state(opt: torch.optim.Optimizer) -> dict[tuple[str, int], dict[str, object]]:
+    """Per-parameter optimizer state keyed by `(sub_optimizer, index)` (`HybridMuonAdamW` aware)."""
+    subs: tuple[tuple[str, torch.optim.Optimizer | None], ...] = (
+        (("muon", opt.muon), ("adamw", opt.adamw)) if isinstance(opt, HybridMuonAdamW) else (("", opt),)
+    )
+    flat: dict[tuple[str, int], dict[str, object]] = {}
+    for name, sub in subs:
+        if sub is not None:
+            state = cast("dict[int, dict[str, object]]", sub.state_dict()["state"])
+            flat.update({(name, idx): entry for idx, entry in state.items()})
+    return flat
+
+
 def _compare_opt_state_breakdown(
     ref_opt: torch.optim.Optimizer,
     cand_opt: torch.optim.Optimizer,
 ) -> tuple[float, float, float, bool, int]:
     """Compare all state buffers, `exp_avg`, `exp_avg_sq`, and `step` across two optimizers."""
-    s_ref = cast("dict[int, dict[str, object]]", ref_opt.state_dict()["state"])
-    s_cand = cast("dict[int, dict[str, object]]", cand_opt.state_dict()["state"])
+    s_ref = _flat_opt_state(ref_opt)
+    s_cand = _flat_opt_state(cand_opt)
     if set(s_ref) != set(s_cand):
         return float("inf"), float("inf"), float("inf"), False, 1
     max_all, max_m, max_v = 0.0, 0.0, 0.0
@@ -431,10 +433,6 @@ class _SameGradOptResult:
     second_moment_diff: float | None = None
     step_counter_ok: bool | None = None
     expected_fused: bool | None = None
-    actual_fused: bool | None = None
-    eligible_for_fused: bool = False
-    triton_step_count: int | None = None
-    fallback_step_count: int | None = None
     nonfinite: int = 0
     failures: tuple[str, ...] = ()
 
@@ -460,12 +458,6 @@ def _shadow_steps_advanced(
     return True
 
 
-def _inspect_adamw_shadow_dispatch(cand_sh: torch.optim.AdamW) -> tuple[bool, int, int]:
-    if isinstance(cand_sh, StrictFusedAdamW):
-        return cand_sh.last_step_used_triton, cand_sh.triton_step_count, cand_sh.fallback_step_count
-    return adamw_is_fused(cand_sh), 0, 0
-
-
 def _run_same_grad_adamw_check(pair: ParityExecutionPair) -> _SameGradOptResult:
     failures: list[str] = []
     ref_p, ref_sh = _clone_adamw_shadow(pair.ref_opt, pair.ref_opt, fused=False)
@@ -473,15 +465,9 @@ def _run_same_grad_adamw_check(pair: ParityExecutionPair) -> _SameGradOptResult:
     cand_p, cand_sh = _clone_adamw_shadow(pair.ref_opt, pair.cand_opt, fused=expected_fused)
     _copy_grads_to_shadow(pair.ref_opt, ref_p)
     _copy_grads_to_shadow(pair.ref_opt, cand_p)
-    eligible_cuda = any(p.is_cuda and p.dtype == torch.float32 and p.grad is not None for p in cand_p)
     steps_before = (_opt_step_counters(ref_sh), _opt_step_counters(cand_sh))
     step_optimizer(ref_sh)
     step_optimizer(cand_sh)
-    actual_fused, triton_cnt, fb_cnt = _inspect_adamw_shadow_dispatch(cand_sh)
-    if expected_fused and eligible_cuda and not actual_fused:
-        failures.append(
-            "Requested fused shadow optimizer unexpectedly fell back during same-gradient check"
-        )
     max_pdiff, p_nf = _compare_shadow_params(ref_p, cand_p)
     st_res = _compare_opt_state_breakdown(ref_sh, cand_sh)
     adv_ok = (
@@ -501,10 +487,6 @@ def _run_same_grad_adamw_check(pair: ParityExecutionPair) -> _SameGradOptResult:
         second_moment_diff=st_res[2],
         step_counter_ok=adv_ok,
         expected_fused=expected_fused,
-        actual_fused=actual_fused,
-        eligible_for_fused=eligible_cuda,
-        triton_step_count=triton_cnt,
-        fallback_step_count=fb_cnt,
         nonfinite=p_nf + st_res[4],
         failures=tuple(failures),
     )
@@ -541,10 +523,6 @@ def _run_same_grad_per_point_rms_check(pair: ParityExecutionPair) -> _SameGradOp
         second_moment_diff=m2_diff,
         step_counter_ok=adv_ok,
         expected_fused=None,
-        actual_fused=None,
-        eligible_for_fused=False,
-        triton_step_count=None,
-        fallback_step_count=None,
         nonfinite=p_nf + m_nf,
         failures=failures,
     )
@@ -819,37 +797,6 @@ def _post_step_prob_diff(
         _ = cand_model.train(was_cand_train)
 
 
-def compare_optimizer_states(
-    ref_opt: torch.optim.Optimizer,
-    cand_opt: torch.optim.Optimizer,
-) -> tuple[float, int]:
-    """Compare optimizer moment buffers (`exp_avg`, `exp_avg_sq`, `step`) across two optimizers."""
-    max_all, _, _, _, nonfinite = _compare_opt_state_breakdown(ref_opt, cand_opt)
-    return max_all, nonfinite
-
-
-def eager_accum_fb(
-    loss_fn: Callable[[Tensor, Tensor], Tensor],
-    opt: torch.optim.Optimizer,
-    microbatches: Sequence[tuple[Tensor, Tensor]],
-    dev: torch.device,
-) -> Tensor:
-    """Run reference eager microbatch forward-backward returning detached scalar loss."""
-    if not microbatches:
-        raise ValueError("microbatches must be non-empty")
-    opt.zero_grad(set_to_none=True)
-    scale = 1.0 / float(len(microbatches))
-    xb0, yb0 = microbatches[0]
-    first = loss_fn(xb0.to(dev), yb0.to(dev)) * scale
-    backward_loss(first)
-    total = first.detach().clone()
-    for xb, yb in microbatches[1:]:
-        scaled = loss_fn(xb.to(dev), yb.to(dev)) * scale
-        backward_loss(scaled)
-        total += scaled.detach()
-    return total
-
-
 def _max_opt(cur: float | None, val: float | None) -> float | None:
     if val is None:
         return cur
@@ -872,9 +819,6 @@ class _ParityAccum:
     same_grad_second_moment_diff: float | None = None
     same_grad_step_counter_ok: bool | None = None
     shadow_expected_fused: bool | None = None
-    shadow_actual_fused_all_eligible: bool | None = None
-    shadow_triton_steps_total: int | None = None
-    shadow_fallback_steps_total: int | None = None
     unexplained_param_diff: float | None = None
     oracle_residual: float | None = None
     oracle_param_diff: float | None = None
@@ -976,16 +920,6 @@ def _record_same_grad_telemetry(sg: _SameGradOptResult, acc: _ParityAccum) -> No
         )
     if sg.adamw_applicable:
         acc.shadow_expected_fused = sg.expected_fused
-        if sg.eligible_for_fused and sg.actual_fused is not None:
-            acc.shadow_actual_fused_all_eligible = (
-                sg.actual_fused
-                if acc.shadow_actual_fused_all_eligible is None
-                else (acc.shadow_actual_fused_all_eligible and sg.actual_fused)
-            )
-        if sg.triton_step_count is not None:
-            acc.shadow_triton_steps_total = (acc.shadow_triton_steps_total or 0) + sg.triton_step_count
-        if sg.fallback_step_count is not None:
-            acc.shadow_fallback_steps_total = (acc.shadow_fallback_steps_total or 0) + sg.fallback_step_count
 
 
 def _step_counters_advanced(opt: torch.optim.Optimizer, before: tuple[int, ...] | None) -> bool:
@@ -1055,7 +989,7 @@ def _step_and_record_post_opt(
     pdiff, unexpl, p_nf, worst = _compare_params_and_oracle(
         pair, None if o_rep is None else o_rep.oracle_params, (saved_ref, saved_cand)
     )
-    mdiff, m_nf = compare_optimizer_states(pair.ref_opt, pair.cand_opt)
+    mdiff, _, _, _, m_nf = _compare_opt_state_breakdown(pair.ref_opt, pair.cand_opt)
     if pdiff >= acc.param_diff and worst is not None:
         acc.worst_param = worst
     acc.param_diff = max(acc.param_diff, pdiff)
@@ -1081,6 +1015,8 @@ def _run_one_parity_step(
     acc.missing_grads.update(g_res[4])
     acc.nonfinite += g_res[3]
 
+    # Clip here and step in `_step_and_record_post_opt`: exactly `clip_and_step_optimizer`, split
+    # so the same-gradient shadow check sees post-clip, pre-step optimizer state.
     _ = torch.nn.utils.clip_grad_norm_(trainables[0], pair.grad_clip)
     _ = torch.nn.utils.clip_grad_norm_(trainables[1], pair.grad_clip)
     clipped_gdiff = _compare_grads(pair.ref_model, pair.cand_model)[0]
@@ -1120,9 +1056,6 @@ def _run_one_parity_step(
             same_grad_second_moment_diff=sg.second_moment_diff,
             same_grad_step_counter_ok=sg.step_counter_ok,
             shadow_expected_fused=sg.expected_fused,
-            shadow_actual_fused=sg.actual_fused,
-            shadow_triton_step_count=sg.triton_step_count,
-            shadow_fallback_step_count=sg.fallback_step_count,
             oracle_applicable=o_rep is not None,
             oracle_residual=None if o_rep is None else o_rep.residual,
             oracle_param_diff=None if o_rep is None else o_rep.param_diff,
@@ -1199,9 +1132,6 @@ def verify_training_parity(
         max_same_grad_second_moment_diff=acc.same_grad_second_moment_diff,
         same_grad_step_counter_ok=acc.same_grad_step_counter_ok,
         shadow_expected_fused=acc.shadow_expected_fused,
-        shadow_actual_fused_all_eligible=acc.shadow_actual_fused_all_eligible,
-        shadow_triton_steps_total=acc.shadow_triton_steps_total,
-        shadow_fallback_steps_total=acc.shadow_fallback_steps_total,
         max_optimizer_oracle_residual=acc.oracle_residual,
         max_oracle_param_diff=acc.oracle_param_diff,
         max_oracle_first_moment_diff=acc.oracle_first_moment_diff,

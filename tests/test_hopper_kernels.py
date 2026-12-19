@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import copy
-import gc
 import os
-import weakref
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -22,10 +20,8 @@ from aro.geometry import (
     safe_sqrt,
 )
 from aro.kernels import (
-    StrictFusedAdamW,
     aro_runtime_mode,
     audit_stage2b_forward_kernels,
-    compute_grad_clip_scale,
     exact_pairwise_dist_sq,
     exact_pairwise_dist_sq_bwd_centered_ref,
     fast_dist_bwd_mode,
@@ -454,57 +450,6 @@ def test_tiled_alg_gap_kernel_parity() -> None:  # noqa: PLR0914
         rtol=1e-4,
         atol=1e-4,
     )
-
-
-@pytest.mark.parametrize("max_norm", [0.25, 100.0])
-def test_clip_fused_strict_adamw_matches_unfused_clip_plus_adamw(
-    max_norm: float,
-) -> None:
-    seed_all(505)
-    dev = _triton_device()
-    p1_ref = torch.nn.Parameter(torch.randn(32, 16, device=dev))
-    p2_ref = torch.nn.Parameter(torch.randn(16, device=dev))
-    p1_opt = torch.nn.Parameter(p1_ref.detach().clone())
-    p2_opt = torch.nn.Parameter(p2_ref.detach().clone())
-
-    opt_ref = torch.optim.AdamW(
-        [
-            {"params": [p1_ref], "lr": 3e-3, "weight_decay": 0.0125},
-            {"params": [p2_ref], "lr": 6e-3, "weight_decay": 0.0},
-        ],
-        betas=(0.9, 0.95),
-        fused=False,
-    )
-    opt_fast = StrictFusedAdamW(
-        [
-            {"params": [p1_opt], "lr": 3e-3, "weight_decay": 0.0125},
-            {"params": [p2_opt], "lr": 6e-3, "weight_decay": 0.0},
-        ],
-        betas=(0.9, 0.95),
-        strict_fused=True,
-    )
-
-    for step in range(4):
-        g1 = torch.randn_like(p1_ref) * (2.0 if step % 2 == 0 else 0.05)
-        g2 = torch.randn_like(p2_ref) * 0.5
-        p1_ref.grad = g1.clone()
-        p2_ref.grad = g2.clone()
-        p1_opt.grad = g1.clone()
-        p2_opt.grad = g2.clone()
-
-        norm_ref = torch.nn.utils.clip_grad_norm_([p1_ref, p2_ref], max_norm)
-        step_optimizer(opt_ref)
-
-        norm_check, scale_check = compute_grad_clip_scale([p1_opt, p2_opt], max_norm)
-        torch.testing.assert_close(norm_check, norm_ref, rtol=1e-6, atol=1e-6)
-        assert float(scale_check.item()) <= 1.0
-
-        norm_fast = clip_and_step_optimizer(opt_fast, [p1_opt, p2_opt], max_norm)
-        torch.testing.assert_close(norm_fast, norm_ref, rtol=1e-6, atol=1e-6)
-        torch.testing.assert_close(p1_opt, p1_ref, rtol=1e-6, atol=1e-6)
-        torch.testing.assert_close(p2_opt, p2_ref, rtol=1e-6, atol=1e-6)
-    if _CUDA_TRITON:
-        assert opt_fast.triton_step_count == 4
 
 
 def test_fast_dist_bwd_and_meta_fake_ops() -> None:  # noqa: PLR0914
@@ -1222,44 +1167,6 @@ def test_pytorch_fallback_alg_gap_masks_nonfinite_entries() -> None:
     assert torch.isfinite(md2).all()
 
 
-def test_strict_adamw_cache_invalidation_and_fp64_fallback() -> None:
-    """Codex Blockers 3A & 3B regression: param swap invalidates cache; FP64 falls back cleanly."""
-    seed_all(515)
-    dev = _triton_device()
-    p_orig = torch.nn.Parameter(torch.randn(16, 16, device=dev, dtype=torch.float32))
-    opt = StrictFusedAdamW([p_orig], lr=1e-2, betas=(0.9, 0.95), strict_fused=True)
-    g_buf = torch.randn_like(p_orig)
-    p_orig.grad = g_buf
-    _ = opt.step_with_grad_clip(1.0)
-    _ = g_buf.normal_()
-    _ = opt.step_with_grad_clip(1.0)
-
-    p_new = torch.nn.Parameter(torch.randn(16, 16, device=dev, dtype=torch.float32))
-    p_orig_snap = p_orig.detach().clone()
-    p_new_snap = p_new.detach().clone()
-    p_new.grad = torch.randn_like(p_new)
-    cast("list[Tensor]", opt.param_groups[0]["params"])[0] = p_new
-    _ = opt.step_with_grad_clip(1.0)
-    torch.testing.assert_close(p_orig, p_orig_snap, rtol=0.0, atol=0.0)
-    assert not torch.equal(p_new, p_new_snap)
-
-
-def test_strict_adamw_fp64_clip_step_matches_torch_adamw() -> None:
-    seed_all(516)
-    p64 = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.float64))
-    ref = torch.nn.Parameter(p64.detach().clone())
-    p64.grad = torch.randn_like(p64) * 3.0
-    ref.grad = p64.grad.clone()
-    opt64 = StrictFusedAdamW([p64], lr=1e-3, strict_fused=True)
-    opt_ref = torch.optim.AdamW([ref], lr=1e-3, fused=False)
-    norm64 = opt64.step_with_grad_clip(1.0)
-    norm_ref = torch.nn.utils.clip_grad_norm_([ref], 1.0)
-    step_optimizer(opt_ref)
-    assert norm64.dtype == torch.float64
-    torch.testing.assert_close(norm64, norm_ref)
-    torch.testing.assert_close(p64, ref)
-
-
 @pytest.mark.parametrize("length", [1, 128, 512, 1024, 2048])
 def test_fast_hopper_parallel_prefix_and_restore(length: int) -> None:
     seed_all(length)
@@ -1660,24 +1567,3 @@ def test_vocab_nll_backward_follows_forward_mode() -> None:
     outside = torch.autograd.grad(loss_out, leaves_out)
     assert torch.equal(loss_in, loss_out)
     assert all(map(torch.equal, inside, outside, strict=True))
-
-
-@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
-def test_strict_fused_adamw_releases_previous_grads() -> None:
-    seed_all(303)
-    dev = torch.device("cuda")
-    p = torch.nn.Parameter(torch.randn(1027, device=dev))
-    q = torch.nn.Parameter(p.detach().clone())
-    opt = StrictFusedAdamW([p], lr=1e-2, strict_fused=True)
-    ref = torch.optim.AdamW([q], lr=1e-2, fused=False)
-    for _ in range(3):
-        p.grad = torch.randn_like(p)
-        q.grad = p.grad.clone()
-        old = weakref.ref(p.grad)
-        step_optimizer(opt)
-        step_optimizer(ref)
-        opt.zero_grad(set_to_none=True)
-        _ = gc.collect()
-        assert old() is None
-        torch.testing.assert_close(p, q, atol=1e-6, rtol=0)
-    assert opt.triton_step_count == 3

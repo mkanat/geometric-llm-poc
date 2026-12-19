@@ -11,9 +11,12 @@ from torch import nn
 from torch.nn import functional as fn
 
 from aro.geometry import work_float_dtype
+from aro.models.config_dict import config_from_dict
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_next_token
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from torch import Tensor
 
 
@@ -28,6 +31,11 @@ class GPTConfig:
     n_heads: int = 6
     ffn_mult: int = 4
     dropout: float = 0.0
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> GPTConfig:
+        """Construct a validated `GPTConfig`; missing keys take the dataclass defaults."""
+        return config_from_dict(cls, raw)
 
 
 def _apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:

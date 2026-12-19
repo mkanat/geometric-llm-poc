@@ -35,8 +35,9 @@ from aro.data.phase3_corpus import load_phase3_tokenizer, token_utf8_byte_length
 from aro.data.scaling_corpus import atomic_write_json
 from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.nn_utils import configure_highest_precision
+from aro.models.aro_lm import AROLanguageModel, lm_log_probs
+from aro.models.checkpoint import load_checkpoint
+from aro.nn_utils import highest_precision_scope
 from aro.telemetry import uncapped_ppl
 from aro.train import modal_train as mt
 from aro.train.train_lm import FINEWEB_BLOCK_ZERO
@@ -65,12 +66,7 @@ REPO_ROOT = _FILE_PARENTS[3] if len(_FILE_PARENTS) > 3 else Path.cwd()
 RESULTS_DIR = REPO_ROOT / "results/public_evals"
 
 app = modal.App("aro-public-benchmarks")
-image = (
-    modal.Image.debian_slim(python_version="3.15")
-    .uv_pip_install("torch==2.16.0", "numpy", "tokenizers>=0.23.3,<1.0", "tqdm", "datasets")
-    .env({"TRITON_DEFAULT_FP_FUSION": "0", "TORCHINDUCTOR_NUMERICS": "strict"})
-    .add_local_python_source("aro")
-)
+image = mt.build_modal_image(extra_pip=("datasets",))
 runs_vol = modal.Volume.from_name(
     mt.RUNS_VOLUME_NAME, create_if_missing=False, version=2
 )
@@ -158,7 +154,7 @@ def load_strict_fp32_master(
     expected_sha256: str | None,
     device: torch.device,
 ) -> tuple[AROLanguageModel, JsonObject]:
-    """Load an ARO-WF master checkpoint in strict FP32.
+    """Load an ARO checkpoint whose stored weights are all finite FP32.
 
     Always hashes the file and records the actual SHA-256 in the returned metadata. When
     `expected_sha256` is non-empty, raises `ValueError` on mismatch and records the check as
@@ -171,39 +167,16 @@ def load_strict_fp32_master(
             msg = f"checkpoint SHA mismatch: {actual_sha} != {expected_sha256}"
             raise ValueError(msg)
         _ = stream.seek(0)
-        raw = cast(
-            "dict[str, object]",
-            torch.load(stream, map_location="cpu", weights_only=True),
-        )
-
-    cfg_raw = dict(cast("dict[str, object]", raw["model_cfg"]))
-    cfg_raw["projection_precision"] = "fp32"
-    cfg = AROLMConfig.from_dict(cfg_raw, profile="checkpoint")
-    state_dict = cast("dict[str, torch.Tensor]", raw["state_dict"])
-    model = AROLanguageModel(cfg)
-    # This buffer is normally regenerated from the checkpoint recipe.
-    saved_frame = state_dict.pop("frame_contrasts", None)
-    frame = model.frame_contrasts
-    if (
-        frame.dtype != torch.float32
-        or not bool(torch.isfinite(frame).all())
-        or (
-            saved_frame is not None
-            and (
-                saved_frame.dtype != torch.float32
-                or not torch.equal(saved_frame, frame)
-            )
-        )
-    ):
-        msg = "invalid or mismatched frame_contrasts"
-        raise ValueError(msg)
-    for name, tensor in state_dict.items():
+        model = load_checkpoint(stream, kind="aro").model
+    if not isinstance(model, AROLanguageModel):  # pragma: no cover - kind="aro" guarantees it
+        raise TypeError("expected an ARO checkpoint")
+    for name, tensor in cast("dict[str, torch.Tensor]", model.state_dict()).items():
         if tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all()):
             msg = f"non-FP32 or nonfinite weight in {name}"
             raise ValueError(msg)
-
-    _ = model.load_state_dict(state_dict, strict=True)
-    model = model.float().to(device).eval()
+    frame = model.frame_contrasts
+    model = model.to(device)
+    cfg = model.cfg
     meta: JsonObject = {
         "checkpoint_sha256": actual_sha,
         "checkpoint_sha256_verified": verified,
@@ -218,9 +191,7 @@ def load_strict_fp32_master(
 
 
 def _model_log_probs(model: AROLanguageModel, x: torch.Tensor) -> torch.Tensor:
-    lp = cast("torch.Tensor", model(x))
-    if model.cfg.readout_mode != "alg_gap":
-        lp = lp.log_softmax(dim=-1)
+    lp = lm_log_probs(model, x)
     if lp.dtype != torch.float32:
         msg = f"expected FP32 log-probs, got {lp.dtype}"
         raise ValueError(msg)
@@ -727,13 +698,10 @@ def _load_pg19(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], str]:
     return items, stable_digest(items)
 
 
-def _assert_strict_fp32_cuda() -> torch.device:
+def _require_cuda() -> torch.device:
     if not torch.cuda.is_available():
         msg = "CUDA GPU required for public benchmark evaluation"
         raise RuntimeError(msg)
-    configure_highest_precision()
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
     return torch.device("cuda")
 
 
@@ -806,7 +774,7 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:
     """Execute the public benchmark suite on an ephemeral GPU in strict FP32."""
     t0 = time.monotonic()
     runs_vol.reload()
-    dev = _assert_strict_fp32_cuda()
+    dev = _require_cuda()
 
     checkpoint_rel = str(request["checkpoint"])
     tokenizer_rel = str(request["tokenizer"])
@@ -821,7 +789,11 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:
     task_shas: dict[str, str] = {}
     max_examples = int(str(request.get("max_examples", 0)))
 
-    with aro_runtime_mode("reference"), torch.autocast("cuda", enabled=False):
+    with (
+        highest_precision_scope(),
+        aro_runtime_mode("reference"),
+        torch.autocast("cuda", enabled=False),
+    ):
         for task in cast("list[str]", request["tasks"]):
             t_task = time.monotonic()
             if task == "pg19":

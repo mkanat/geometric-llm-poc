@@ -6,9 +6,9 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from aro.cli import load_lm_checkpoint
 from aro.geometry import random_orthogonal
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
 
@@ -201,7 +201,8 @@ def test_aro_lm_witness_checkpoint_roundtrip(tmp_path: Path) -> None:
         },
         ckpt,
     )
-    loaded, kind = load_lm_checkpoint(ckpt)
+    loaded_ckpt = load_checkpoint(ckpt)
+    loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == cfg

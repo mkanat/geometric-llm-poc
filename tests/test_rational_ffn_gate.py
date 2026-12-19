@@ -132,7 +132,7 @@ def test_rational_silu_model_purity_sim_invariance_and_static_decode() -> None:
     # Rational SiLU adds no parameters and survives a strict config round-trip.
     assert sum(p.numel() for p in m_rat.parameters()) == n_alg
     assert (
-        AROLMConfig.from_dict(asdict(m_rat.cfg), strict=True).scalar_ffn_activation
+        AROLMConfig.from_dict(asdict(m_rat.cfg)).scalar_ffn_activation
         == "rational_silu"
     )
 

@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from aro.cli import load_lm_checkpoint
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
 from aro.qualify import measure_sim_invariance_breakdown
 from aro.train.modal_eval import build_eval_session
@@ -48,30 +48,26 @@ def _make_stage_b2_static_configs() -> dict[str, tuple[AROLMConfig, tuple[str, .
     }
     sep_qk = {**common, "scalar_separate_qk": True, "scalar_metric_head_dims": (3, 5)}
     return {
-        "ref": (AROLMConfig.from_dict(common, strict=True, profile="scaling"), ()),
+        "ref": (AROLMConfig.from_dict(common), ()),
         "sep_qk_alt": (
-            AROLMConfig.from_dict(sep_qk, strict=True, profile="scaling"),
+            AROLMConfig.from_dict(sep_qk),
             (),
         ),
         "sep_qk_readout_exp": (
             AROLMConfig.from_dict(
-                {**sep_qk, "readout_mode": "alg_exp"}, strict=True, profile="scaling"
+                {**sep_qk, "readout_mode": "alg_exp"}
             ),
             ("aten.softmax.int",),
         ),
         "sep_qk_attn_softmax": (
             AROLMConfig.from_dict(
                 {**sep_qk, "attn_weight_norm": "softmax"},
-                strict=True,
-                profile="scaling",
             ),
             ("aten.softmax.int",),
         ),
         "sep_qk_scalar_silu": (
             AROLMConfig.from_dict(
                 {**sep_qk, "scalar_ffn_activation": "silu"},
-                strict=True,
-                profile="scaling",
             ),
             ("aten.silu.default",),
         ),
@@ -209,7 +205,7 @@ def test_stage_b2_full_prefill_parity_and_unsupported_rejections() -> None:
         {"use_recursive_mediator": True},
     ):
         m_unsup = AROLanguageModel(
-            AROLMConfig.from_dict({**base_d, **override}, strict=True)
+            AROLMConfig.from_dict({**base_d, **override})
         ).eval()
         assert not m_unsup.supports_static_session
         assert build_eval_session(m_unsup, compile_backbone=False) is None
@@ -249,7 +245,7 @@ def test_stage_b2_static_session_alg_exp_and_roundtrip(tmp_path: Path) -> None:
         },
         ckpt,
     )
-    loaded, _ = load_lm_checkpoint(ckpt)
+    loaded = load_checkpoint(ckpt).model
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.supports_static_session
     loaded_lps = StaticInferenceSession(loaded).forward_tail_log_probs(

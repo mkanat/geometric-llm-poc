@@ -1,7 +1,6 @@
 """Durable strict-IEEE FP32/FP64 heavy scaling & Stage 3 evaluation library (CPU + Modal L40S).
 
 Consolidates our canonical measurement instruments under version control and 100% branch coverage:
-  - Token-weighted paired document-level bootstrap 95% CIs (`paired_doc_bootstrap_ci`).
   - Distribution summaries (`mean`, `median`, `p90`, `p95`, `max`, `worst_decile_mean`) for heavy-tail
     OOD domains like 99-book PG-19 (`summarize_distribution`).
   - Genuine rolling-128 (`L=128` sliding window on identical final 32 target tokens) vs. intact
@@ -30,7 +29,6 @@ import numpy as np
 import torch
 from tokenizers import Tokenizer
 
-from aro.cli import load_lm_checkpoint
 from aro.data.babi_eval import (
     evaluate_babi_examples,
     load_babi_file,
@@ -41,8 +39,9 @@ from aro.data.deep_reasoning_background import extract_val_documents
 from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
 from aro.geometry import alg_positive, safe_div, work_float_dtype
 from aro.inference import StaticInferenceSession
-from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
-from aro.nn_utils import configure_highest_precision, resolve_device
+from aro.models.aro_lm import AROLanguageModel, lm_log_probs
+from aro.models.checkpoint import load_checkpoint
+from aro.nn_utils import highest_precision_scope, resolve_device
 from aro.recursive_mediator import RecursiveRunOptions
 from aro.telemetry import uncapped_ppl
 from aro.train.deep_reasoning_interventions import (
@@ -55,13 +54,12 @@ from aro.train.deep_reasoning_metrics import (
     ExampleScore,
     aggregate_suite_metrics,
     compute_depth_interaction,
-    paired_bootstrap_diff,
 )
 from aro.train.eval_scaling import (
     evaluate_suite_batched_fast,
-    load_scaling_checkpoint,
     measure_geometric_observables,
 )
+from aro.train.eval_stats import paired_bootstrap_ci
 from aro.train.modal_train import (
     DATA_VOLUME_NAME,
     DEFAULT_CPU_CORES,
@@ -148,29 +146,6 @@ def summarize_distribution(values: Sequence[float]) -> dict[str, float]:
     }
 
 
-def paired_doc_bootstrap_ci(
-    docs_a: Sequence[Sequence[float]],
-    docs_b: Sequence[Sequence[float]],
-    *,
-    num_resamples: int = 2000,
-    seed: int = 42,
-) -> dict[str, float]:
-    """Compute token-weighted paired document-level 95% bootstrap CI for `mean(A) - mean(B)`."""
-    if not docs_a or len(docs_a) != len(docs_b):
-        raise ValueError("docs_a and docs_b must be non-empty and equal length")
-    cnts = np.array([row[0] for row in docs_a], dtype=np.float64)
-    sa = np.array([row[1] for row in docs_a], dtype=np.float64)
-    sb = np.array([row[1] for row in docs_b], dtype=np.float64)
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, len(docs_a), size=(num_resamples, len(docs_a)))
-    diffs = (sa[idx].sum(axis=1) - sb[idx].sum(axis=1)) / cnts[idx].sum(axis=1)
-    return {
-        "diff_nll": float((sa.sum() - sb.sum()) / cnts.sum()),
-        "ci95_lo": float(np.percentile(diffs, 2.5)),
-        "ci95_hi": float(np.percentile(diffs, 97.5)),
-    }
-
-
 def build_eval_session(
     model: AROLanguageModel | StandardGPTBaseline,
     *,
@@ -186,13 +161,6 @@ def build_eval_session(
     return session
 
 
-def _model_log_probs(model: AROLanguageModel | StandardGPTBaseline, xb: Tensor) -> Tensor:
-    if isinstance(model, AROLanguageModel):
-        return to_lm_log_probs(model.forward(xb), already_log_probs=model.outputs_log_probs)
-    logits = model.forward(xb)
-    return torch.log_softmax(logits.to(work_float_dtype(logits.dtype)), dim=-1)
-
-
 def _model_tail_log_probs(
     model: AROLanguageModel | StandardGPTBaseline,
     xb: Tensor,
@@ -202,7 +170,7 @@ def _model_tail_log_probs(
 ) -> Tensor:
     if session is not None:
         return session.forward_tail_log_probs(xb, n_tail=n_tail)
-    return _model_log_probs(model, xb)[:, -n_tail:, :]
+    return lm_log_probs(model, xb)[:, -n_tail:, :]
 
 
 def _eval_rolling_baseline(
@@ -446,7 +414,7 @@ def _score_panel_chunk(
     yb: Tensor,
     ctx: _HeavyEvalContext,
 ) -> tuple[tuple[float, float, float, float, float], list[float], list[bool]]:
-    lps = _model_log_probs(model, xb)
+    lps = lm_log_probs(model, xb)
     yb_f = yb.reshape(-1)
     nll_t = -lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).reshape(-1)
     is_f = ctx.top256_dev[yb_f]
@@ -671,7 +639,6 @@ def _prepare_heavy_context(
     cfg: HeavyEvalConfig,
     device: str,
 ) -> _HeavyEvalContext:
-    configure_highest_precision()
     dev = resolve_device(device)
     corpus_dir = data_root / cfg.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir, verify_train=False)
@@ -720,8 +687,7 @@ def _prepare_heavy_context(
 def _eval_one_heavy_job(job: dict[str, object], ctx: _HeavyEvalContext) -> dict[str, object]:
     t0 = time.perf_counter()
     ckpt_path = Path(str(job["ckpt_path"]))
-    model, _, _ = load_scaling_checkpoint(ckpt_path, device=str(ctx.dev))
-    _ = model.eval()
+    model = load_checkpoint(ckpt_path, device=ctx.dev).model
     n_params = sum(p.numel() for p in model.parameters())
     emb_p = model.token_emb.numel()
     entry: dict[str, object] = {
@@ -776,8 +742,11 @@ def evaluate_heavy_batch(
     device: str = "auto",
 ) -> dict[str, object]:
     """Evaluate a batch of scaling checkpoints in strict IEEE FP32/FP64 with full observability."""
-    ctx = _prepare_heavy_context(jobs, data_root, HeavyEvalConfig() if cfg is None else cfg, device)
-    return {str(job["key"]): _eval_one_heavy_job(job, ctx) for job in jobs}
+    with highest_precision_scope():
+        ctx = _prepare_heavy_context(
+            jobs, data_root, HeavyEvalConfig() if cfg is None else cfg, device
+        )
+        return {str(job["key"]): _eval_one_heavy_job(job, ctx) for job in jobs}
 
 
 @dataclass(frozen=True, slots=True)
@@ -812,7 +781,7 @@ def _forward_stage3_chunk(
 ) -> _S3ChunkOut:
     rows = torch.arange(ids.shape[0], device=ids.device)
     if not (isinstance(model, AROLanguageModel) and model.recursive_branch is not None):
-        return _S3ChunkOut(_model_log_probs(model, ids)[(rows, pos)], None, [], [])
+        return _S3ChunkOut(lm_log_probs(model, ids)[(rows, pos)], None, [], [])
 
     pred_flat, struct_x, frame = model.run_flat_pathway(ids)
     eff_h = model.cfg.recursive_hops if cond.n_hops is None else cond.n_hops
@@ -1178,7 +1147,7 @@ def _eval_stage3_depth_interactions(
             model, ex_s, seq_s, ctx.dev, _Stage3CondSpec(n_hops=h_lo, oracle_hop_idx=h_lo - 1)
         )
         hop_out[h_tag] = asdict(
-            paired_bootstrap_diff(
+            paired_bootstrap_ci(
                 tuple(g.question_acc for g in sm_hi.group_scores),
                 tuple(g.question_acc for g in sm_lo.group_scores),
                 num_resamples=ctx.cfg.num_resamples,
@@ -1261,8 +1230,8 @@ def _eval_witness_off_d_suites(
 def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dict[str, object]:
     t0 = time.perf_counter()
     key = str(job["key"])
-    model, kind = load_lm_checkpoint(Path(str(job["ckpt_path"])), device=str(ctx.dev))
-    _ = model.eval()
+    loaded = load_checkpoint(Path(str(job["ckpt_path"])), device=ctx.dev)
+    model, kind = loaded.model, loaded.kind
     lm_nll, prose_g, unans_g = _eval_prose_lm_and_gates(model, ctx)
     has_rec = isinstance(model, AROLanguageModel) and model.recursive_branch is not None
     swaps_out = (
@@ -1297,7 +1266,7 @@ def _eval_one_stage3_job(job: dict[str, object], ctx: _Stage3EvalContext) -> dic
         "model_kind": kind,
         "halt_mode": halt_mode,
         "dev_lm_nll": lm_nll,
-        "dev_lm_ppl": math.exp(min(20.0, lm_nll)),
+        "dev_lm_ppl": uncapped_ppl(lm_nll),
         "prose_eff_gate": prose_g,
         "unanswerable_eff_gate": unans_g,
         "suites": suites_out,
@@ -1318,8 +1287,16 @@ def evaluate_stage3_batch(
     device: str = "auto",
 ) -> dict[str, object]:
     """Evaluate Stage 3 checkpoints (oracle vs. autonomous depth, gates, swaps, bAbI)."""
-    configure_highest_precision()
-    eff_cfg = Stage3EvalConfig() if cfg is None else cfg
+    with highest_precision_scope():
+        return _evaluate_stage3_batch(jobs, data_root, Stage3EvalConfig() if cfg is None else cfg, device)
+
+
+def _evaluate_stage3_batch(
+    jobs: Sequence[dict[str, object]],
+    data_root: Path,
+    eff_cfg: Stage3EvalConfig,
+    device: str,
+) -> dict[str, object]:
     dev = resolve_device(device)
     corpus_dir = data_root / eff_cfg.corpus_subdir
     manifest = verify_corpus_manifest(corpus_dir, verify_train=False)

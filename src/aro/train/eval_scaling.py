@@ -37,7 +37,8 @@ from aro.geometry import (
     work_float_dtype,
 )
 from aro.inference import StaticInferenceSession
-from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
+from aro.models.aro_lm import AROLanguageModel, lm_log_probs, to_lm_log_probs
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import module_device
 from aro.qualify import measure_sim_invariance_breakdown
 from aro.recursive_mediator import RecursiveRunOptions
@@ -47,7 +48,6 @@ from aro.telemetry import (
     uncapped_ppl,
 )
 from aro.train.deep_reasoning_metrics import ExampleScore, aggregate_suite_metrics
-from aro.train.scaling_runner import instantiate_model_from_cfg
 from aro.train.train_lm import load_token_tensor
 
 if TYPE_CHECKING:
@@ -204,36 +204,6 @@ class TierBSnapshotReport:
     geometric: GeometricObservables | None
 
 
-def load_scaling_checkpoint(
-    checkpoint_path: Path,
-    *,
-    device: str = "cpu",
-) -> tuple[AROLanguageModel | StandardGPTBaseline, str, dict[str, object]]:
-    """Load an `AROLanguageModel` or `StandardGPTBaseline` from a scaling or legacy checkpoint."""
-    raw = cast(
-        "dict[str, object]",
-        torch.load(checkpoint_path, map_location=device, weights_only=False),
-    )
-    kind = str(raw["model_kind"])
-    cfg_raw = cast("dict[str, object]", raw["model_cfg"])
-    state = cast("dict[str, Tensor]", raw["state_dict"])
-    model = instantiate_model_from_cfg(kind, cfg_raw)
-    _ = model.load_state_dict(state)
-    _ = model.to(device=torch.device(device)).eval()
-    return model, kind, raw
-
-
-@torch.no_grad()
-def _forward_log_probs(
-    model: AROLanguageModel | StandardGPTBaseline,
-    ids: Tensor,
-) -> Tensor:
-    if isinstance(model, AROLanguageModel):
-        return to_lm_log_probs(model.forward(ids), already_log_probs=model.outputs_log_probs)
-    raw_logits = model.forward(ids)
-    return torch.log_softmax(raw_logits.to(work_float_dtype(raw_logits.dtype)), dim=-1)
-
-
 def _compute_freq_masks(
     dev_data: Tensor,
     vocab_size: int,
@@ -311,7 +281,7 @@ def _score_lm_batch_tensors(
     dev = module_device(model)
     xb_d = xb.to(device=dev, dtype=torch.long)
     yb_d = yb.to(device=dev, dtype=torch.long)
-    lps = _forward_log_probs(model, xb_d)
+    lps = lm_log_probs(model, xb_d)
     yb_flat = yb_d.cpu().reshape(-1)
     valid_idx = _select_valid_target_indices(yb_flat, max_targets - acc.total_toks, token_byte_lengths)
     if valid_idx.numel() == 0:
@@ -409,7 +379,7 @@ def _score_window_tail_nll(
     lps = (
         session.forward_tail_log_probs(full[:, :-1], n_tail=target_window)[0]
         if session is not None
-        else _forward_log_probs(model, full[:, :-1])[0, -target_window:, :]
+        else lm_log_probs(model, full[:, :-1])[0, -target_window:, :]
     )
     tgt = full[0, -target_window:]
     return float(-lps.gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1).mean().item())
@@ -479,7 +449,7 @@ def _score_rolling_base_nll(
     lps = (
         session.forward_tail_log_probs(xb, n_tail=1)[:, 0, :]
         if session is not None
-        else _forward_log_probs(model, xb)[:, -1, :]
+        else lm_log_probs(model, xb)[:, -1, :]
     )
     return float(-lps.gather(dim=-1, index=yb.unsqueeze(-1)).squeeze(-1).mean().item())
 
@@ -780,7 +750,7 @@ def evaluate_suite_batched_fast(
         if rec_branch is not None and isinstance(model, AROLanguageModel):
             _score_recursive_batch(model, rec_branch, chunk, (padded, last_pos), acc)
         else:
-            lp_last = _gather_last_positions(_forward_log_probs(model, padded), last_pos)
+            lp_last = _gather_last_positions(lm_log_probs(model, padded), last_pos)
             _append_condition_scores(chunk, "default", lp_last, None, acc)
 
     return {
@@ -1055,7 +1025,8 @@ def run_tier_b_snapshot(
 ) -> TierBSnapshotReport:
     """Run the complete Tier B / Tier C scaling snapshot on one saved checkpoint."""
     t0 = time.perf_counter()
-    model, model_kind, _ = load_scaling_checkpoint(checkpoint_path, device=device)
+    loaded = load_checkpoint(checkpoint_path, device=device)
+    model = loaded.model
     tokenizer = Tokenizer.from_file(str(cfg.tokenizer_path))
     manifest = verify_corpus_manifest(cfg.corpus_dir, verify_train=False)
     dev_data = load_token_tensor(cfg.corpus_dir / manifest.dev.filename)
@@ -1087,7 +1058,7 @@ def run_tier_b_snapshot(
     geo_xb, geo_yb = _make_dev_window_batch(dev_data, 4, cfg.lm_seq_len, torch.device("cpu"))
     report = TierBSnapshotReport(
         checkpoint_path=str(checkpoint_path),
-        model_kind=model_kind,
+        model_kind=loaded.kind,
         num_params=sum(p.numel() for p in model.parameters()),
         elapsed_seconds=time.perf_counter() - t0,
         lm_panel=lm_panel,
@@ -1334,7 +1305,7 @@ def measure_readout_calibration(
     try:
         dev = module_device(model)
         y_dev = yb.to(device=dev, dtype=torch.long)
-        lps = _forward_log_probs(model, xb.to(device=dev, dtype=torch.long)).to(torch.float64)
+        lps = lm_log_probs(model, xb.to(device=dev, dtype=torch.long)).to(torch.float64)
         true_lp = lps.gather(dim=-1, index=y_dev.unsqueeze(-1)).squeeze(-1)
         nll = -true_lp
         foil_lp = lps.scatter(dim=-1, index=y_dev.unsqueeze(-1), value=-1e9).max(dim=-1).values

@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 from tokenizers import Tokenizer
 
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.models.aro_lm import AROLanguageModel
+from aro.models.checkpoint import load_checkpoint
 from aro.observer import RelaxOrderConfig, relax_bipolar_ordering
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from aro.models.baselines import StandardGPTBaseline
 
 
 def load_lm_checkpoint(
@@ -23,34 +25,12 @@ def load_lm_checkpoint(
     device: str = "cpu",
     dtype: torch.dtype | None = None,
 ) -> tuple[AROLanguageModel | StandardGPTBaseline, str]:
-    """Load an `AROLanguageModel` or `StandardGPTBaseline` preserving exact checkpoint precision."""
-    raw = cast("dict[str, object]", torch.load(checkpoint_path, map_location="cpu", weights_only=True))
-    kind = str(raw["model_kind"])
-    cfg_dict = cast("dict[str, object]", raw["model_cfg"])
-    state = cast("dict[str, torch.Tensor]", raw["state_dict"])
-    ckpt_dtype = next((t.dtype for t in state.values() if t.is_floating_point()), torch.float32)
-    target_dtype = ckpt_dtype if dtype is None else dtype
-    target_dev = torch.device(device)
-    if kind == "aro":
-        model: AROLanguageModel | StandardGPTBaseline = AROLanguageModel(
-            AROLMConfig.from_dict(cfg_dict, profile="checkpoint")
-        )
-    else:
-        model = StandardGPTBaseline(
-            GPTConfig(
-                vocab_size=int(str(cfg_dict["vocab_size"])),
-                max_seq_len=int(str(cfg_dict["max_seq_len"])),
-                d_model=int(str(cfg_dict["d_model"])),
-                n_layers=int(str(cfg_dict["n_layers"])),
-                n_heads=int(str(cfg_dict["n_heads"])),
-                ffn_mult=int(str(cfg_dict["ffn_mult"])),
-                dropout=float(str(cfg_dict["dropout"])),
-            )
-        )
-    model = model.to(device=target_dev, dtype=target_dtype)
-    _ = model.load_state_dict(state)
-    _ = model.eval()
-    return model, kind
+    """Transitional alias of `aro.models.checkpoint.load_checkpoint`; delete once callers move.
+
+    Its only remaining callers are in `src/observer/experiments/stories`.
+    """
+    loaded = load_checkpoint(checkpoint_path, device=device, dtype=dtype)
+    return loaded.model, loaded.kind
 
 
 def format_workspace_inspection(
@@ -203,7 +183,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(check_order_premises(args.edges, spatial_dim=args.dim, steps=args.steps))
         return
 
-    model, _ = load_lm_checkpoint(args.checkpoint)
+    model = load_checkpoint(args.checkpoint).model
     tok = Tokenizer.from_file(str(args.tokenizer))
     if args.cmd == "generate":
         ids = tok.encode(args.prompt).ids

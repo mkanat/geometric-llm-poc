@@ -73,13 +73,13 @@ def _manual_b1_probs(
 def test_readout_norm_bias_config_roundtrip_and_validation() -> None:
     cfg = _make_pure_cfg(norm_bias_lambda=0.5)
     raw = asdict(cfg)
-    reloaded = AROLMConfig.from_dict(raw, strict=True)
+    reloaded = AROLMConfig.from_dict(raw)
     assert math.isclose(
         reloaded.readout_norm_bias_lambda, 0.5, rel_tol=0.0, abs_tol=0.0
     )
 
     del raw["readout_norm_bias_lambda"]
-    legacy = AROLMConfig.from_dict(raw, strict=True)
+    legacy = AROLMConfig.from_dict(raw)
     assert math.isclose(legacy.readout_norm_bias_lambda, 0.0, rel_tol=0.0, abs_tol=0.0)
 
     with pytest.raises(ValueError, match="finite"):

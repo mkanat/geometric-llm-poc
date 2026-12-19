@@ -180,10 +180,11 @@ def test_frame_contrast_rounding_and_checkpoint_compatibility() -> None:
         scalar_dim=8,
     )
     raw = asdict(cfg)
-    assert AROLMConfig.from_dict(raw, profile="checkpoint") == cfg
-    del raw["legacy_frame_sqrt"]
-    archived = AROLMConfig.from_dict(raw, profile="checkpoint", strict=True)
+    assert AROLMConfig.from_dict(raw) == cfg
+    archived = AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": True})
     assert archived.legacy_frame_sqrt
+    del raw["legacy_frame_sqrt"]
+    assert not AROLMConfig.from_dict(raw).legacy_frame_sqrt
     with pytest.raises(TypeError, match="legacy_frame_sqrt"):
         _ = AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": "false"})
 

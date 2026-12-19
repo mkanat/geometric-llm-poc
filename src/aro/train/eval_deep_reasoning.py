@@ -24,12 +24,12 @@ from typing import TYPE_CHECKING, cast
 import torch
 from tokenizers import Tokenizer
 
-from aro.cli import load_lm_checkpoint
 from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.deep_reasoning_background import extract_val_documents
 from aro.data.phase3_corpus import require_eod_token_id
 from aro.geometry import work_float_dtype
 from aro.models.aro_lm import AROLanguageModel, to_lm_log_probs
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import module_device
 from aro.recursive_mediator import RecursiveRunOptions
 from aro.train.deep_reasoning_interventions import (
@@ -388,7 +388,7 @@ def _eval_cli_checkpoint(
     tokenizer: Tokenizer,
     acfg: AblationRunConfig,
 ) -> list[dict[str, object]]:
-    model, _ = load_lm_checkpoint(ckpt_path)
+    model = load_checkpoint(ckpt_path).model
     out: list[dict[str, object]] = []
     for suite in suites:
         for rep in run_ablation_matrix(model, tokenizer, suite, checkpoint_label=ckpt_path.stem, ablation_cfg=acfg):

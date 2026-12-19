@@ -106,7 +106,7 @@ def test_packed_eod_isolation(variant: str) -> None:
 
 
 def test_document_scan_and_eod_validation() -> None:
-    cfg = AROLMConfig.from_dict({"vocab_size": 24, "eod_token_id": 7}, strict=True)
+    cfg = AROLMConfig.from_dict({"vocab_size": 24, "eod_token_id": 7})
     assert cfg.eod_token_id == 7
     with pytest.raises(ValueError, match="eod_token_id"):
         _ = AROLMConfig(vocab_size=24, eod_token_id=24)

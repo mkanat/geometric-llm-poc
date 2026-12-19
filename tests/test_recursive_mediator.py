@@ -9,15 +9,16 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from aro.cli import load_lm_checkpoint
 from aro.geometry import (
     alg_gap_weights,
     cached_valid_past_mask,
+    exact_pairwise_point_dist_sq,
     pairwise_point_dist_sq,
     random_orthogonal,
     safe_div,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import backward_loss, seed_all
 from aro.recursive_mediator import (
     RecursiveMediatorBranch,
@@ -25,7 +26,6 @@ from aro.recursive_mediator import (
     RecursiveRunOptions,
     SwapIntervention,
     cloud_stats,
-    exact_pairwise_point_dist_sq,
     exact_weighted_dispersion,
 )
 from tests.invariant_checks import audit_pure_forward_ops
@@ -352,7 +352,7 @@ def test_aro_lm_with_recursive_mediator_sim_causality_swap_and_zero_transcendent
 
 
 def test_aro_lm_recursive_mediator_checkpoint_roundtrip(tmp_path: Path) -> None:
-    """Verify `load_lm_checkpoint` round-trips all `recursive_*` config fields cleanly."""
+    """Verify `load_checkpoint` round-trips all `recursive_*` config fields cleanly."""
     seed_all(53)
     cfg = _pure_recursive_lm_cfg(32, dim=6, coexist_witness=True, selective=True)
     model = AROLanguageModel(cfg)
@@ -368,7 +368,8 @@ def test_aro_lm_recursive_mediator_checkpoint_roundtrip(tmp_path: Path) -> None:
         },
         ckpt,
     )
-    loaded, kind = load_lm_checkpoint(ckpt)
+    loaded_ckpt = load_checkpoint(ckpt)
+    loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == cfg
@@ -502,7 +503,8 @@ def test_adaptive_halt_sim_invariance_zero_transcendentals_and_checkpoint_roundt
         },
         ckpt,
     )
-    loaded, kind = load_lm_checkpoint(ckpt)
+    loaded_ckpt = load_checkpoint(ckpt)
+    loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == cfg

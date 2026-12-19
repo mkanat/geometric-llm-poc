@@ -202,12 +202,12 @@ def test_stage6_config_roundtrip_and_legacy_defaults() -> None:
     cfg = _tiny_cfg(
         untie_output_emb=True, scalar_qk_rmsnorm=True, scalar_metric_mode="neg_two_dot"
     )
-    assert AROLMConfig.from_dict(asdict(cfg), strict=True) == cfg
+    assert AROLMConfig.from_dict(asdict(cfg)) == cfg
 
     legacy = asdict(_tiny_cfg())
     for key in ("untie_output_emb", "scalar_qk_rmsnorm", "scalar_metric_mode"):
         del legacy[key]
-    assert AROLMConfig.from_dict(legacy, strict=True) == _tiny_cfg()
+    assert AROLMConfig.from_dict(legacy) == _tiny_cfg()
 
 
 _WAVE3_SCALAR_VARIANTS = [

@@ -30,12 +30,11 @@ from aro.nn_utils import (
 from aro.qualify import (
     ParityExecutionPair,
     QualificationThresholds,
-    compare_optimizer_states,
-    eager_accum_fb,
     measure_sim_invariance_breakdown,
     verify_training_parity,
 )
 from aro.train.recursive_adapt import bucket_synth_seq_len
+from aro.train.train_lm import eager_accum_step
 from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
 
@@ -211,8 +210,8 @@ def test_verify_training_parity_pass_and_input_guards() -> None:
         cand_model=m_cand,
         ref_opt=opt_ref,
         cand_opt=opt_cand,
-        ref_step_fb=lambda mbs: eager_accum_fb(m_ref.forward_loss, opt_ref, mbs, dev),
-        cand_step_fb=lambda mbs: eager_accum_fb(
+        ref_step_fb=lambda mbs: eager_accum_step(m_ref.forward_loss, opt_ref, mbs, dev),
+        cand_step_fb=lambda mbs: eager_accum_step(
             m_cand.forward_loss, opt_cand, mbs, dev
         ),
     )
@@ -230,12 +229,7 @@ def test_verify_training_parity_pass_and_input_guards() -> None:
     with pytest.raises(ValueError, match="at least one step"):
         _ = verify_training_parity(pair, [])
     with pytest.raises(ValueError, match="non-empty"):
-        _ = eager_accum_fb(m_ref.forward_loss, opt_ref, [], dev)
-
-    fresh_opt = torch.optim.AdamW(m_cand.parameters(), lr=1e-3)
-    md, nf = compare_optimizer_states(opt_ref, fresh_opt)
-    assert md == float("inf")
-    assert nf == 1
+        _ = eager_accum_step(m_ref.forward_loss, opt_ref, [], dev)
 
 
 def test_verify_training_parity_failure_gates() -> None:
@@ -258,7 +252,7 @@ def test_verify_training_parity_failure_gates() -> None:
     )
 
     def _corrupt_cand_fb(_mbs: object) -> torch.Tensor:
-        loss = eager_accum_fb(m_c2.forward_loss, opt_c2, batch, dev)
+        loss = eager_accum_step(m_c2.forward_loss, opt_c2, batch, dev)
         m_c2.log_gamma.grad = None
         for name, p in m_c2.named_parameters():
             if name != "log_gamma" and p.grad is not None:
@@ -271,7 +265,7 @@ def test_verify_training_parity_failure_gates() -> None:
         cand_model=m_c2,
         ref_opt=opt_r2,
         cand_opt=opt_c2,
-        ref_step_fb=lambda mbs: eager_accum_fb(m_r2.forward_loss, opt_r2, mbs, dev),
+        ref_step_fb=lambda mbs: eager_accum_step(m_r2.forward_loss, opt_r2, mbs, dev),
         cand_step_fb=_corrupt_cand_fb,
     )
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -312,9 +306,9 @@ def test_verify_training_parity_failure_gates() -> None:
         cand_model=m_c3,
         ref_opt=opt_r3,
         cand_opt=opt_c3,
-        ref_step_fb=lambda mbs: eager_accum_fb(m_r3.forward_loss, opt_r3, mbs, dev),
+        ref_step_fb=lambda mbs: eager_accum_step(m_r3.forward_loss, opt_r3, mbs, dev),
         cand_step_fb=lambda mbs: (
-            eager_accum_fb(m_c3.forward_loss, opt_c3, mbs, dev) + 0.5
+            eager_accum_step(m_c3.forward_loss, opt_c3, mbs, dev) + 0.5
         ),
     )
     loss_rep = verify_training_parity(loss_pair, [batch])
@@ -434,7 +428,7 @@ def test_verify_training_parity_3part_split_and_eval_ids() -> None:
     call_idx = [0]
 
     def _ref_fb(mbs: list[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
-        loss = eager_accum_fb(m_r.forward_loss, opt_r, mbs, dev)
+        loss = eager_accum_step(m_r.forward_loss, opt_r, mbs, dev)
         m_r.log_gamma.grad = torch.zeros_like(m_r.log_gamma)
         return loss
 
@@ -442,7 +436,7 @@ def test_verify_training_parity_3part_split_and_eval_ids() -> None:
         if call_idx[0] > 0:
             with torch.no_grad():
                 _ = m_c.log_gamma.copy_(m_r.log_gamma)
-        loss = eager_accum_fb(m_c.forward_loss, opt_c, mbs, dev)
+        loss = eager_accum_step(m_c.forward_loss, opt_c, mbs, dev)
         m_c.log_gamma.grad = torch.zeros_like(m_c.log_gamma)
         if call_idx[0] == 0:
             _ = m_c.log_gamma.grad.add_(5e-11)
@@ -491,8 +485,10 @@ def test_verify_training_parity_adamw_fault_and_non_adamw_gpt() -> None:
             cand_model=m_cf,
             ref_opt=opt_rf,
             cand_opt=opt_cf,
-            ref_step_fb=lambda mbs: eager_accum_fb(m_rf.forward_loss, opt_rf, mbs, dev),
-            cand_step_fb=lambda mbs: eager_accum_fb(
+            ref_step_fb=lambda mbs: eager_accum_step(
+                m_rf.forward_loss, opt_rf, mbs, dev
+            ),
+            cand_step_fb=lambda mbs: eager_accum_step(
                 m_cf.forward_loss, opt_cf, mbs, dev
             ),
         ),
@@ -526,10 +522,10 @@ def test_verify_training_parity_adamw_fault_and_non_adamw_gpt() -> None:
             cand_model=g_c,
             ref_opt=sgd_r,
             cand_opt=sgd_c,
-            ref_step_fb=lambda mbs: eager_accum_fb(
+            ref_step_fb=lambda mbs: eager_accum_step(
                 lambda x, y: _gpt_loss(g_r, x, y), sgd_r, mbs, dev
             ),
-            cand_step_fb=lambda mbs: eager_accum_fb(
+            cand_step_fb=lambda mbs: eager_accum_step(
                 lambda x, y: _gpt_loss(g_c, x, y), sgd_c, mbs, dev
             ),
         ),
@@ -571,7 +567,7 @@ def test_verify_training_parity_reports_worst_param_across_steps() -> None:
             with torch.no_grad():
                 for p_c, p_r in zip(g_c.parameters(), g_r.parameters(), strict=True):
                     _ = p_c.copy_(p_r)
-        loss = eager_accum_fb(lambda x, y: _gpt_loss(g_c, x, y), sgd_c, mbs, dev)
+        loss = eager_accum_step(lambda x, y: _gpt_loss(g_c, x, y), sgd_c, mbs, dev)
         if calls[0] == 0:
             grad = g_c.token_emb.grad
             assert grad is not None
@@ -588,7 +584,7 @@ def test_verify_training_parity_reports_worst_param_across_steps() -> None:
             cand_model=g_c,
             ref_opt=sgd_r,
             cand_opt=sgd_c,
-            ref_step_fb=lambda mbs: eager_accum_fb(
+            ref_step_fb=lambda mbs: eager_accum_step(
                 lambda x, y: _gpt_loss(g_r, x, y), sgd_r, mbs, dev
             ),
             cand_step_fb=lambda mbs: _cand_fb(list(mbs)),
@@ -636,8 +632,10 @@ def test_verify_training_parity_per_point_rms_oracle_and_fault_detection() -> No
             cand_model=m_c,
             ref_opt=opt_r,
             cand_opt=opt_c,
-            ref_step_fb=lambda mbs: eager_accum_fb(m_r.forward_loss, opt_r, mbs, dev),
-            cand_step_fb=lambda mbs: eager_accum_fb(m_c.forward_loss, opt_c, mbs, dev),
+            ref_step_fb=lambda mbs: eager_accum_step(m_r.forward_loss, opt_r, mbs, dev),
+            cand_step_fb=lambda mbs: eager_accum_step(
+                m_c.forward_loss, opt_c, mbs, dev
+            ),
         ),
         [b0, b1],
         eval_ids=eval_ids,
@@ -648,7 +646,6 @@ def test_verify_training_parity_per_point_rms_oracle_and_fault_detection() -> No
     assert rep.same_grad_opt_applicable is True
     assert rep.oracle_applicable is True
     assert rep.shadow_expected_fused is None
-    assert rep.shadow_actual_fused_all_eligible is None
     assert rep.max_same_grad_param_diff is not None
     assert rep.max_same_grad_param_diff <= 1e-12
     assert rep.max_same_grad_first_moment_diff is not None
@@ -676,8 +673,10 @@ def test_verify_training_parity_per_point_rms_oracle_and_fault_detection() -> No
             cand_model=m_cb,
             ref_opt=opt_rb,
             cand_opt=opt_cb,
-            ref_step_fb=lambda mbs: eager_accum_fb(m_rb.forward_loss, opt_rb, mbs, dev),
-            cand_step_fb=lambda mbs: eager_accum_fb(
+            ref_step_fb=lambda mbs: eager_accum_step(
+                m_rb.forward_loss, opt_rb, mbs, dev
+            ),
+            cand_step_fb=lambda mbs: eager_accum_step(
                 m_cb.forward_loss, opt_cb, mbs, dev
             ),
         ),
@@ -705,8 +704,10 @@ def test_verify_training_parity_fused_adamw_candidate_passes() -> None:
             cand_model=m_c,
             ref_opt=opt_r,
             cand_opt=opt_c,
-            ref_step_fb=lambda mbs: eager_accum_fb(m_r.forward_loss, opt_r, mbs, dev),
-            cand_step_fb=lambda mbs: eager_accum_fb(m_c.forward_loss, opt_c, mbs, dev),
+            ref_step_fb=lambda mbs: eager_accum_step(m_r.forward_loss, opt_r, mbs, dev),
+            cand_step_fb=lambda mbs: eager_accum_step(
+                m_c.forward_loss, opt_c, mbs, dev
+            ),
         ),
         [b0],
     )

@@ -11,7 +11,6 @@ import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.cli import load_lm_checkpoint
 from aro.data.deep_reasoning_templates import (
     DEV_ANIMALS,
     RELATION_TEMPLATES,
@@ -21,7 +20,8 @@ from aro.data.deep_reasoning_templates import (
 from aro.data.scaling_corpus import PackedCorpusConfig, pack_document_corpus
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
-from aro.nn_utils import seed_all
+from aro.models.checkpoint import load_checkpoint
+from aro.nn_utils import peak_vram_mib, seed_all
 from aro.train.modal_train import run_modal_recursive_adapt
 from aro.train.recursive_adapt import (
     RecursiveAdaptSpec,
@@ -36,7 +36,6 @@ from aro.train.recursive_adapt import (
     compute_recursive_synth_metrics,
     frozen_step_schedule,
     generate_synth_example,
-    peak_vram_mib,
     prepare_adapt_runtime,
     run_recursive_adaptation,
     sample_synth_batch,
@@ -44,21 +43,10 @@ from aro.train.recursive_adapt import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
 
     from aro.recursive_mediator import RecursiveBranchTrace
     from aro.train.recursive_adapt import CurriculumContext, RecursiveAdaptResult
-
-
-@pytest.fixture
-def restore_torch_threads() -> Iterator[None]:
-    """Adaptation sets the global torch thread count to 16; keep it from leaking into other tests."""
-    n = torch.get_num_threads()
-    yield
-    torch.set_num_threads(n)
-
-
-pytestmark = pytest.mark.usefixtures("restore_torch_threads")
 
 
 def _build_training_test_tokenizer(path: Path) -> Tokenizer:
@@ -718,11 +706,45 @@ def test_adaptation_counts_tokens_clips_and_saves_checkpoints(
         ("joint", 1),
         ("joint", 3),
     ]
-    loaded_j5, kind_j5 = load_lm_checkpoint(Path(r_j5.after_joint_checkpoint))
+    loaded_j5_ckpt = load_checkpoint(Path(r_j5.after_joint_checkpoint))
+    loaded_j5, kind_j5 = loaded_j5_ckpt.model, loaded_j5_ckpt.kind
     assert kind_j5 == "aro"
     assert isinstance(loaded_j5, AROLanguageModel)
     assert loaded_j5.cfg.recursive_adaptive_halt is True
     assert loaded_j5.cfg.recursive_use_addr_pointers is True
+
+
+def test_adaptation_restores_global_torch_settings(
+    adapt_env: tuple[Path, Path, Path, str, str],
+) -> None:
+    matmul = torch.backends.cuda.matmul
+
+    def _globals() -> tuple[int, str, bool, bool, bool]:
+        return (
+            torch.get_num_threads(),
+            torch.get_float32_matmul_precision(),
+            bool(matmul.allow_tf32),
+            torch.backends.cudnn.allow_tf32,
+            bool(matmul.allow_bf16_reduced_precision_reduction),
+        )
+
+    def _apply(state: tuple[int, str, bool, bool, bool]) -> None:
+        torch.set_num_threads(state[0])
+        torch.set_float32_matmul_precision(state[1])
+        matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = state[2], state[3]
+        matmul.allow_bf16_reduced_precision_reduction = state[4]
+
+    original = _globals()
+    relaxed = (2, "high", True, True, True)
+    _apply(relaxed)
+    try:
+        res = _run(
+            adapt_env, run_name="globals", stage="j0", frozen_steps=1, joint_steps=1
+        )
+        assert res.tf32_matmul_enabled is False
+        assert _globals() == relaxed
+    finally:
+        _apply(original)
 
 
 def test_adaptation_is_reproducible(
@@ -764,7 +786,7 @@ def test_adaptation_phase_selection_and_controls(
     )
     assert r_flat.after_frozen_checkpoint is None
     assert r_flat.synth_examples_seen == 8
-    flat_model, _ = load_lm_checkpoint(Path(r_flat.after_joint_checkpoint))
+    flat_model = load_checkpoint(Path(r_flat.after_joint_checkpoint)).model
     assert isinstance(flat_model, AROLanguageModel)
     assert flat_model.recursive_branch is None
 
@@ -809,7 +831,7 @@ def test_staged_curriculum_reports_gate_a_after_phase_a(
     assert res.gate_a_metrics["finite"] == pytest.approx(1.0)
     assert 0.0 <= res.gate_a_metrics["ep_acc"] <= 1.0
     assert res.synth_examples_seen == 4 * 8
-    loaded, _ = load_lm_checkpoint(Path(res.after_joint_checkpoint))
+    loaded = load_checkpoint(Path(res.after_joint_checkpoint)).model
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg.recursive_use_relation_match is False
     assert (
@@ -884,10 +906,6 @@ def test_modal_wrapper_reloads_missing_parent_and_commits(
     assert out2["run_name"] == "run_m2"
     assert (runs_root / "run_m2" / "after_frozen.pt").exists()
     assert vol.events == []
-
-
-def test_peak_vram_is_zero_on_cpu() -> None:
-    assert peak_vram_mib(torch.device("cpu")) == pytest.approx(0.0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")

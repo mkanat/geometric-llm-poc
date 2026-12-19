@@ -1,4 +1,4 @@
-"""Tests for the `aro-cli` subcommands and checkpoint loading."""
+"""Tests for the `aro-cli` subcommands."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.cli import check_order_premises, load_lm_checkpoint, main
+from aro.cli import check_order_premises, main
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
 
 if TYPE_CHECKING:
@@ -79,37 +80,6 @@ def cli_assets(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Pa
     _save_checkpoint(root / "aro.pt", "aro", aro)
     _save_checkpoint(root / "gpt.pt", "gpt", gpt)
     return tok_path, root / "aro.pt", root / "gpt.pt"
-
-
-@pytest.mark.parametrize(
-    ("ckpt_idx", "kind", "cls"),
-    [(1, "aro", AROLanguageModel), (2, "gpt", StandardGPTBaseline)],
-)
-def test_load_lm_checkpoint_restores_model_and_precision(
-    cli_assets: tuple[Path, Path, Path],
-    ckpt_idx: int,
-    kind: str,
-    cls: type[torch.nn.Module],
-) -> None:
-    ckpt = cli_assets[ckpt_idx]
-    raw = cast(
-        "dict[str, dict[str, torch.Tensor]]",
-        torch.load(ckpt, map_location="cpu", weights_only=True),
-    )
-    model, got_kind = load_lm_checkpoint(ckpt)
-    assert got_kind == kind
-    assert isinstance(model, cls)
-    assert not model.training
-    for name, tensor in cast("dict[str, torch.Tensor]", model.state_dict()).items():
-        assert tensor.dtype == torch.float64 or not tensor.is_floating_point()
-        assert torch.equal(tensor, raw["state_dict"][name])
-
-    model32, _ = load_lm_checkpoint(ckpt, dtype=torch.float32)
-    ids = torch.tensor([[1, 2, 3, 4]])
-    with torch.no_grad():
-        out64, out32 = model.forward(ids), model32.forward(ids)
-    assert out32.dtype == torch.float32
-    assert torch.allclose(out32.double(), out64, atol=1e-4)
 
 
 def test_cli_generate_extends_prompt_deterministically(
@@ -180,7 +150,7 @@ def test_cli_generate_samples_at_requested_temperature(
         )
         # Loading initializes a fresh module, which also draws from the global RNG.
         _ = torch.default_generator.manual_seed(11)
-        loaded, _ = load_lm_checkpoint(ckpt)
+        loaded = load_checkpoint(ckpt).model
         expected = loaded.generate(prompt, max_new_tokens=6, temperature=temperature)
         assert (
             capsys.readouterr().out == tok.decode([int(t) for t in expected[0]]) + "\n"
@@ -233,7 +203,7 @@ def test_cli_triangle_reports_metric_distances(
         ]
     )
     out = capsys.readouterr().out
-    model, _ = load_lm_checkpoint(aro_ckpt)
+    model = load_checkpoint(aro_ckpt).model
     assert isinstance(model, AROLanguageModel)
     tok = Tokenizer.from_file(str(tok_path))
     ia, ib, ic = (tok.encode(w).ids[0] for w in ("apple", "banana", "zebra"))

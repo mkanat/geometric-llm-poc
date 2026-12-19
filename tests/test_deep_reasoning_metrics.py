@@ -8,7 +8,6 @@ from aro.train.deep_reasoning_metrics import (
     ExampleScore,
     aggregate_suite_metrics,
     compute_depth_interaction,
-    paired_bootstrap_diff,
 )
 
 
@@ -99,25 +98,7 @@ def test_aggregate_suite_metrics_four_two_and_three_variations() -> None:
     assert m3.whole_world_acc == pytest.approx(0.0)
 
 
-def test_paired_bootstrap_and_depth_interaction() -> None:
-    with pytest.raises(ValueError, match="equal non-empty"):
-        _ = paired_bootstrap_diff((), ())
-    with pytest.raises(ValueError, match="equal non-empty"):
-        _ = paired_bootstrap_diff((1.0,), (1.0, 0.0))
-
-    ci = paired_bootstrap_diff(
-        (1.0, 1.0, 1.0, 0.5), (0.0, 0.5, 0.0, 0.0), num_resamples=200, seed=7
-    )
-    assert ci.mean_diff == pytest.approx(0.75)
-    # Every per-group difference is in [0.5, 1.0], so every resampled mean is too.
-    assert 0.5 <= ci.ci_low_95 <= ci.mean_diff <= ci.ci_high_95 <= 1.0
-    assert (
-        paired_bootstrap_diff(
-            (1.0, 1.0, 1.0, 0.5), (0.0, 0.5, 0.0, 0.0), num_resamples=200, seed=7
-        )
-        == ci
-    )
-
+def test_depth_interaction() -> None:
     # Construct shallow vs deep SuiteMetrics with clear positive Delta_depth
     def _suite_from_accs(accs: tuple[float, ...]) -> tuple[ExampleScore, ...]:
         out: list[ExampleScore] = []

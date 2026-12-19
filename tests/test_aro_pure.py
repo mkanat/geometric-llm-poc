@@ -7,7 +7,6 @@ import pytest
 import torch
 from tokenizers import Tokenizer
 
-from aro.cli import load_lm_checkpoint
 from aro.geometry import (
     alg_gap_log_probs,
     alg_gap_weights,
@@ -19,6 +18,7 @@ from aro.geometry import (
 )
 from aro.layers import AROLayerConfig, MetricGapAttention
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
 from aro.train.eval_lm_reasoning import (
     ReasoningEvalConfig,
@@ -230,7 +230,9 @@ def test_aro_pure_train_checkpoint_and_observation_report(tmp_path: Path) -> Non
     assert summary.sim_invariance_error is not None
     assert summary.sim_invariance_error < 1e-4
 
-    loaded, kind = load_lm_checkpoint(ckpt)
+    loaded_ckpt = load_checkpoint(ckpt)
+
+    loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg.attn_kernel == "algebraic"

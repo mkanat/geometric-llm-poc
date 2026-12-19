@@ -334,25 +334,23 @@ def test_load_strict_fp32_master_roundtrip_and_sha(
         _ = pe.load_strict_fp32_master(ckpt_path, "0" * 64, torch.device("cpu"))
 
 
-def test_load_strict_fp32_master_legacy_cfg_and_invalid_weights(
+def test_load_strict_fp32_master_rejects_non_fp32_or_nonfinite_weights(
     model: AROLanguageModel, tmp_path: Path
 ) -> None:
     cfg = asdict(model.cfg)
-    del cfg["legacy_frame_sqrt"]
-    path = tmp_path / "legacy.pt"
-    state = dict(model.state_dict())
-    torch.save({"model_cfg": cfg, "state_dict": state}, path)
-    loaded, _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
-    assert loaded.cfg.legacy_frame_sqrt
-    assert loaded.frame_contrasts.dtype == torch.float32
-    state["frame_contrasts"] = torch.zeros_like(model.frame_contrasts)
-    torch.save({"model_cfg": cfg, "state_dict": state}, path)
-    with pytest.raises(ValueError, match="frame_contrasts"):
-        _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
-    del state["frame_contrasts"]
-    state["token_emb"] = model.token_emb.detach().to(torch.float16)
-    torch.save({"model_cfg": cfg, "state_dict": state}, path)
+    path = tmp_path / "bad.pt"
+    fp32_state = cast("dict[str, torch.Tensor]", model.state_dict())
+    fp64_state = {k: v.double() for k, v in fp32_state.items()}
+    torch.save({"model_cfg": cfg, "state_dict": fp64_state}, path)
     with pytest.raises(ValueError, match="non-FP32"):
+        _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
+    state = dict(fp32_state)
+    state["token_emb"] = torch.full_like(state["token_emb"], float("nan"))
+    torch.save({"model_cfg": cfg, "state_dict": state}, path)
+    with pytest.raises(ValueError, match="nonfinite"):
+        _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
+    torch.save({"model_kind": "gpt", "model_cfg": cfg, "state_dict": state}, path)
+    with pytest.raises(ValueError, match="Expected a 'aro' checkpoint"):
         _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
 
 

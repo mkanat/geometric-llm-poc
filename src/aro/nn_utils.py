@@ -13,12 +13,7 @@ from torch import nn
 from torch.nn import functional as fn
 
 from aro._triton_ops import launch_hopper_muon_pack
-from aro.kernels import (
-    StrictFusedAdamW,
-    fast_hopper_enabled,
-    stage2b_kernels_enabled,
-    triton_kernels_available,
-)
+from aro.kernels import fast_hopper_enabled, triton_kernels_available
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Sequence
@@ -61,6 +56,31 @@ def configure_highest_precision() -> None:
     torch.backends.cudnn.allow_tf32 = False
 
 
+@contextmanager
+def highest_precision_scope(*, enabled: bool = True) -> Generator[None]:
+    """Apply `configure_highest_precision` when `enabled`; restore all matmul precision flags on exit.
+
+    Restores `torch.get_float32_matmul_precision()`, CUDA/cuDNN TF32, and the CUDA BF16
+    reduced-precision reduction flag, so callers never leak process-wide backend state.
+    """
+    matmul = torch.backends.cuda.matmul
+    saved = (
+        torch.get_float32_matmul_precision(),
+        matmul.allow_tf32,
+        torch.backends.cudnn.allow_tf32,
+        matmul.allow_bf16_reduced_precision_reduction,
+    )
+    try:
+        if enabled:
+            configure_highest_precision()
+        yield
+    finally:
+        torch.set_float32_matmul_precision(saved[0])
+        matmul.allow_tf32 = saved[1]
+        torch.backends.cudnn.allow_tf32 = saved[2]
+        matmul.allow_bf16_reduced_precision_reduction = saved[3]
+
+
 def resolve_device(device: str = "auto") -> torch.device:
     """Resolve `'auto'` to CUDA when available (else CPU), or parse an explicit device string."""
     if device == "auto":
@@ -94,6 +114,23 @@ def cpu_threads_scope(device: torch.device, num_threads: int) -> Generator[None]
         torch.set_num_threads(prev_threads)
 
 
+def reset_peak_vram(dev: torch.device) -> str:
+    """Reset CUDA peak memory stats on `dev` and return its device name (`'cpu'` on CPU)."""
+    if dev.type != "cuda":
+        return "cpu"
+    torch.cuda.reset_peak_memory_stats(dev)
+    return str(torch.cuda.get_device_name(dev))
+
+
+def peak_vram_mib(dev: torch.device) -> float:
+    """Synchronize `dev` and return peak allocated/reserved CUDA VRAM in MiB (0.0 on CPU)."""
+    if dev.type != "cuda":
+        return 0.0
+    torch.cuda.synchronize(dev)
+    peak_bytes = max(torch.cuda.max_memory_allocated(dev), torch.cuda.max_memory_reserved(dev))
+    return float(peak_bytes) / (1024.0 * 1024.0)
+
+
 def seed_all(seed: int) -> None:
     """Seed PyTorch's CPU (and CUDA, when available) generators deterministically."""
     _ = torch.default_generator.manual_seed(seed)
@@ -116,15 +153,7 @@ def clip_and_step_optimizer(
     params: Sequence[Tensor],
     max_norm: float,
 ) -> Tensor:
-    """Clip gradient L2 norm and step `opt`, fusing the clip multiplier into `StrictFusedAdamW`."""
-    if isinstance(opt, StrictFusedAdamW) and opt.strict_fused_enabled:
-        opt_param_ids = {
-            id(p)
-            for group in opt.param_groups
-            for p in cast("list[Tensor]", group["params"])
-        }
-        if {id(p) for p in params} == opt_param_ids:
-            return opt.step_with_grad_clip(max_norm).detach()
+    """Clip gradient L2 norm of `params` to `max_norm`, step `opt`, and return the pre-clip norm."""
     total_norm = torch.nn.utils.clip_grad_norm_(params, max_norm).detach()
     step_optimizer(opt)
     return total_norm
@@ -142,26 +171,12 @@ def build_adamw(
     weight_decay: float = 0.05,
     use_fused: bool = True,
 ) -> torch.optim.AdamW:
-    """Construct `StrictFusedAdamW` (opt-in Stage 2b) or strict unfused `AdamW`."""
-    param_list = list(params)
-    if use_fused and fast_hopper_enabled() and _all_cuda_fp32(param_list):
-        return torch.optim.AdamW(
-            param_list, lr=lr, betas=betas, weight_decay=weight_decay, fused=True, capturable=True
-        )
-    if use_fused and stage2b_kernels_enabled() and _all_cuda_fp32(param_list):  # pragma: no cover
-        return StrictFusedAdamW(
-            param_list,
-            lr=lr,
-            betas=betas,
-            weight_decay=weight_decay,
-            strict_fused=True,
-        )
-    return torch.optim.AdamW(
-        param_list,
-        lr=lr,
+    """Construct native fused AdamW (`fast_hopper_mode` CUDA FP32) or strict unfused `AdamW`."""
+    return build_adamw_groups(
+        [{"params": list(params), "lr": lr}],
         betas=betas,
         weight_decay=weight_decay,
-        fused=False,
+        use_fused=use_fused,
     )
 
 
@@ -172,7 +187,7 @@ def build_adamw_groups(
     weight_decay: float = 0.05,
     use_fused: bool = True,
 ) -> torch.optim.AdamW:
-    """Construct multi-group `StrictFusedAdamW` (opt-in Stage 2b) or strict unfused `AdamW`."""
+    """Construct multi-group native fused AdamW (`fast_hopper_mode`) or strict unfused `AdamW`."""
     all_params: list[Tensor] = []
     for grp in groups:
         all_params.extend(cast("Sequence[Tensor]", grp["params"]))
@@ -180,27 +195,13 @@ def build_adamw_groups(
         return torch.optim.AdamW(
             list(groups), betas=betas, weight_decay=weight_decay, fused=True, capturable=True
         )
-    if use_fused and stage2b_kernels_enabled() and _all_cuda_fp32(all_params):  # pragma: no cover
-        return StrictFusedAdamW(
-            list(groups),
-            betas=betas,
-            weight_decay=weight_decay,
-            strict_fused=True,
-        )
-    return torch.optim.AdamW(
-        list(groups),
-        betas=betas,
-        weight_decay=weight_decay,
-        fused=False,
-    )
+    return torch.optim.AdamW(list(groups), betas=betas, weight_decay=weight_decay, fused=False)
 
 
 def adamw_is_fused(opt: torch.optim.Optimizer) -> bool:
-    """Return whether `opt` executes fused CUDA AdamW updates (strict Triton or PyTorch fused)."""
+    """Return whether `opt` executes PyTorch's fused CUDA AdamW updates."""
     if isinstance(opt, HybridMuonAdamW):
         return opt.adamw is not None and adamw_is_fused(opt.adamw)
-    if isinstance(opt, StrictFusedAdamW):
-        return opt.strict_fused_enabled
     return (
         isinstance(opt, torch.optim.AdamW)
         and bool(opt.param_groups)
@@ -215,16 +216,6 @@ def ensure_adamw_fused_flag(opt: torch.optim.Optimizer, *, expected_fused: bool)
             ensure_adamw_fused_flag(opt.adamw, expected_fused=expected_fused)
         return
     if not isinstance(opt, torch.optim.AdamW):
-        return
-    if isinstance(opt, StrictFusedAdamW):
-        opt.strict_fused_enabled = expected_fused and triton_kernels_available()
-        for group in opt.param_groups:
-            group["fused"] = False
-            for param in cast("list[Tensor]", group["params"]):
-                st = cast("dict[str, object]", opt.state.get(param, {}))
-                step_t = st.get("step")
-                if isinstance(step_t, torch.Tensor):
-                    st["step"] = step_t.to(device=torch.device("cpu"))
         return
     for group in opt.param_groups:
         group["fused"] = expected_fused
@@ -409,7 +400,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         adamw_weight_decay: float = 0.05,
         use_fused_adamw: bool = True,
     ) -> None:
-        """Initialize paired `torch.optim.Muon` and `StrictFusedAdamW` / `AdamW` sub-optimizers."""
+        """Initialize paired `torch.optim.Muon` and `AdamW` sub-optimizers."""
         muon_ctor = cast("Callable[..., torch.optim.Optimizer]", getattr(torch.optim, "Muon"))  # noqa: B009
         nonempty_muon = [g for g in muon_groups if cast("Sequence[Tensor]", g["params"])]
         nonempty_adam = [g for g in adamw_groups if cast("Sequence[Tensor]", g["params"])]

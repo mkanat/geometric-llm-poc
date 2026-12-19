@@ -28,10 +28,17 @@ import torch
 from tokenizers import Tokenizer
 from torch.nn import functional as fn
 
-from aro.cli import load_lm_checkpoint
 from aro.geometry import safe_div, safe_sqrt
 from aro.models.aro_lm import AROLanguageModel, compute_lm_loss, to_lm_log_probs
-from aro.nn_utils import backward_loss, seed_all, step_optimizer
+from aro.models.checkpoint import load_checkpoint
+from aro.nn_utils import (
+    backward_loss,
+    cpu_threads_scope,
+    module_device,
+    seed_all,
+    step_optimizer,
+)
+from aro.telemetry import uncapped_ppl
 from aro.train.reasoning_suites import (
     CounterbalancedScenario,
     MinimalPair,
@@ -44,7 +51,7 @@ from aro.train.reasoning_suites import (
     build_role_comprehension_pairs,
     build_transitivity_pairs,
 )
-from aro.train.train_lm import load_token_tensor, sample_lm_batch
+from aro.train.train_lm import is_log_prob_model, load_token_tensor, sample_lm_batch
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -391,10 +398,6 @@ def _extract_top_attended(
     ]
 
 
-def _is_log_prob_model(model: AROLanguageModel | StandardGPTBaseline) -> bool:
-    return isinstance(model, AROLanguageModel) and model.outputs_log_probs
-
-
 def _extract_midpoint_summary(
     ws: LMWorkspaceOutput,
 ) -> tuple[float | None, float | None, float | None]:
@@ -462,7 +465,7 @@ def evaluate_length_extrapolation(
 ) -> list[LengthExtrapPoint]:
     """Measure full-window and last-quarter perplexity across increasing sequence lengths."""
     _ = model.eval()
-    already_lp = _is_log_prob_model(model)
+    already_lp = is_log_prob_model(model)
     points: list[LengthExtrapPoint] = []
     for seq_len in cfg.seq_lengths:
         gen = torch.Generator().manual_seed(cfg.seed + seq_len)
@@ -489,9 +492,9 @@ def evaluate_length_extrapolation(
             LengthExtrapPoint(
                 seq_len=seq_len,
                 full_loss=f_mean,
-                full_ppl=math.exp(min(20.0, f_mean)),
+                full_ppl=uncapped_ppl(f_mean),
                 tail_loss=t_mean,
-                tail_ppl=math.exp(min(20.0, t_mean)),
+                tail_ppl=uncapped_ppl(t_mean),
             )
         )
     return points
@@ -520,7 +523,7 @@ def _score_identical_windows(
         tok_losses = compute_lm_loss(
             tail_logits.reshape(-1, tail_logits.shape[-1]),
             yb.reshape(-1),
-            already_log_probs=_is_log_prob_model(model),
+            already_log_probs=is_log_prob_model(model),
             reduction="none",
         ).view(xb.shape[0], target_len)
         per_window_losses.extend(float(v.item()) for v in tok_losses.mean(dim=-1))
@@ -563,7 +566,7 @@ def evaluate_identical_target_context(
                 target_len=target_len,
                 num_windows=cfg.identical_num_windows,
                 mean_loss=mean_loss,
-                ppl=math.exp(min(20.0, mean_loss)),
+                ppl=uncapped_ppl(mean_loss),
                 next_token_acc=tok_acc,
                 improved_over_shortest_frac=improved_frac,
             )
@@ -598,13 +601,13 @@ def _score_rolling_short(
             tok_l = compute_lm_loss(
                 logits.reshape(-1, logits.shape[-1]),
                 yb.reshape(-1),
-                already_log_probs=_is_log_prob_model(model),
+                already_log_probs=is_log_prob_model(model),
                 reduction="none",
             )
             loss_sum += float(tok_l.sum().item())
             correct += int((logits.argmax(dim=-1) == yb).sum().item())
             total += int(yb.numel())
-    return math.exp(min(20.0, loss_sum / float(total))), float(correct) / float(total)
+    return uncapped_ppl(loss_sum / float(total)), float(correct) / float(total)
 
 
 @torch.no_grad()
@@ -635,13 +638,13 @@ def _score_corrupted_oldest(
         tok_l = compute_lm_loss(
             logits.reshape(-1, logits.shape[-1]),
             yb.reshape(-1),
-            already_log_probs=_is_log_prob_model(model),
+            already_log_probs=is_log_prob_model(model),
             reduction="none",
         )
         loss_sum += float(tok_l.sum().item())
         correct += int((logits.argmax(dim=-1) == yb).sum().item())
         total += int(yb.numel())
-    return math.exp(min(20.0, loss_sum / float(total))), float(correct) / float(total)
+    return uncapped_ppl(loss_sum / float(total)), float(correct) / float(total)
 
 
 @torch.no_grad()
@@ -679,7 +682,7 @@ def _completion_log_prob(
     """Compute exact conditional log-probability of `comp_ids` given `prompt_ids`."""
     seq = torch.tensor([prompt_ids + comp_ids], dtype=torch.long)
     log_probs = to_lm_log_probs(
-        model.forward(seq)[0], already_log_probs=_is_log_prob_model(model)
+        model.forward(seq)[0], already_log_probs=is_log_prob_model(model)
     )
     start = len(prompt_ids) - 1
     total = 0.0
@@ -879,7 +882,7 @@ def evaluate_nl_reversal_curse(
         loss = compute_lm_loss(
             logits.reshape(-1, logits.shape[-1]),
             batch[:, 1:].reshape(-1),
-            already_log_probs=_is_log_prob_model(cloned),
+            already_log_probs=is_log_prob_model(cloned),
         )
         backward_loss(loss)
         _ = torch.nn.utils.clip_grad_norm_(cloned.parameters(), 1.0)
@@ -946,7 +949,7 @@ def _finetune_clone_on_texts(
         loss = compute_lm_loss(
             logits.reshape(-1, logits.shape[-1]),
             batch[:, 1:].reshape(-1),
-            already_log_probs=_is_log_prob_model(cloned),
+            already_log_probs=is_log_prob_model(cloned),
         )
         backward_loss(loss)
         _ = torch.nn.utils.clip_grad_norm_(cloned.parameters(), 1.0)
@@ -1003,7 +1006,17 @@ def evaluate_model_reasoning(
 ) -> ModelReasoningReport:
     """Run the full Track 2B natural-language reasoning and observability suite on one LM."""
     resolved = cfg if cfg is not None else ReasoningEvalConfig()
-    torch.set_num_threads(resolved.num_threads)
+    with cpu_threads_scope(module_device(model), resolved.num_threads):
+        return _evaluate_model_reasoning(model, model_kind, val_data, tokenizer, resolved)
+
+
+def _evaluate_model_reasoning(
+    model: AROLanguageModel | StandardGPTBaseline,
+    model_kind: str,
+    val_data: torch.Tensor,
+    tokenizer: Tokenizer,
+    resolved: ReasoningEvalConfig,
+) -> ModelReasoningReport:
     extrap = evaluate_length_extrapolation(model, val_data, resolved)
     identical_ctx = evaluate_identical_target_context(model, val_data, resolved)
     mp_categories = [
@@ -1057,8 +1070,9 @@ def compare_checkpoints_reasoning(
     """Compare trained ARO-LM and GPT checkpoints head-to-head on Track 2B."""
     val_data = load_token_tensor(data_dir / "val.bin")
     tokenizer = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
-    aro_model, aro_kind = load_lm_checkpoint(aro_ckpt)
-    gpt_model, gpt_kind = load_lm_checkpoint(gpt_ckpt)
+    aro_loaded, gpt_loaded = load_checkpoint(aro_ckpt), load_checkpoint(gpt_ckpt)
+    aro_model, aro_kind = aro_loaded.model, aro_loaded.kind
+    gpt_model, gpt_kind = gpt_loaded.model, gpt_loaded.kind
     aro_rep = evaluate_model_reasoning(aro_model, aro_kind, val_data, tokenizer, cfg)
     gpt_rep = evaluate_model_reasoning(gpt_model, gpt_kind, val_data, tokenizer, cfg)
     if output_path is not None:

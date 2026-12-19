@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, cast, final, override
 
 import torch
@@ -25,6 +25,7 @@ from torch.nn import functional as fn
 
 from aro.geometry import (
     EmergentSpatialFrame,
+    TimeRulerMode,
     alg_gap_log_probs,
     alg_gap_nll,
     alg_gap_weights,
@@ -51,8 +52,9 @@ from aro.kernels import (
     panel_vocab_nll,
     scalar_projection,
 )
-from aro.layers import AROLayer, AROLayerConfig, apply_channel_matrix
+from aro.layers import AROLayer, AROLayerConfig, ScalarMetricMode, apply_channel_matrix
 from aro.models.aro_relational import geometric_scalar_features
+from aro.models.config_dict import config_from_dict
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
 from aro.observer import non_coincidence_energy
 from aro.recursive_mediator import (
@@ -60,20 +62,23 @@ from aro.recursive_mediator import (
     RecursiveMediatorConfig,
     RecursiveRunOptions,
 )
-from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
+from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer, WitnessMemoryMode
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Mapping
 
     from torch import Tensor
 
-    from aro.geometry import TimeRulerMode
-    from aro.layers import (
-        AttentionDiagnostics,
-        ScalarMetricMode,
-    )
+    from aro.layers import AttentionDiagnostics
+    from aro.models.baselines import StandardGPTBaseline
     from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
-    from aro.witness import WitnessMemoryMode
+
+# Removed features that archived configs still serialize, with the value meaning "off".
+_RETIRED_CONFIG_KEYS: dict[str, object] = {
+    "local_ctx_compat_mode": "none",
+    "local_ctx_compat_dim": None,
+    "local_ctx_compat_ramp_scale": None,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,8 +150,6 @@ class AROLMConfig:
                 raise ValueError("eod_token_id outside vocabulary")
             if self.use_recursive_mediator or (self.use_witness and self.witness_memory_mode != "unordered"):
                 raise ValueError("Packed EOD isolation requires a flat model with optional unordered witness")
-        if self.projection_precision != "fp32":
-            raise ValueError(f"Unsupported projection_precision {self.projection_precision!r}")
         if not math.isfinite(self.readout_norm_bias_lambda):
             raise ValueError(
                 f"readout_norm_bias_lambda must be finite, got {self.readout_norm_bias_lambda}"
@@ -162,176 +165,22 @@ class AROLMConfig:
             )
         return k
 
-    @staticmethod
-    def _parse_witness_mode(raw_val: object) -> WitnessMemoryMode:
-        val = str(raw_val)
-        if val == "affine_overwrite":
-            return "affine_overwrite"
-        if val == "delta_rule":
-            return "delta_rule"
-        if val == "unordered":
-            return "unordered"
-        raise ValueError(f"Unsupported witness_memory_mode {val!r}")
-
-    @staticmethod
-    def _parse_readout_mode(raw_val: object) -> Literal["softmax", "alg_gap", "alg_exp"]:
-        val = str(raw_val)
-        if val == "alg_gap":
-            return "alg_gap"
-        if val == "alg_exp":
-            return "alg_exp"
-        if val == "softmax":
-            return "softmax"
-        raise ValueError(f"Unsupported readout_mode {val!r}")
-
-    @staticmethod
-    def _parse_attn_weight_norm(raw_val: object) -> Literal["algebraic", "softmax"]:
-        val = str(raw_val)
-        if val == "algebraic":
-            return "algebraic"
-        if val == "softmax":
-            return "softmax"
-        raise ValueError(f"Unsupported attn_weight_norm {val!r}")
-
-    @staticmethod
-    def _parse_scalar_ffn_activation(
-        raw_val: object,
-    ) -> Literal["auto", "algebraic", "rational_silu", "silu"]:
-        val = str(raw_val)
-        if val == "auto":
-            return "auto"
-        if val == "algebraic":
-            return "algebraic"
-        if val == "rational_silu":
-            return "rational_silu"
-        if val == "silu":
-            return "silu"
-        raise ValueError(f"Unsupported scalar_ffn_activation {val!r}")
-
-    @staticmethod
-    def _parse_time_ruler_mode(raw_val: object) -> TimeRulerMode:
-        val = str(raw_val)
-        if val == "linear":
-            return "linear"
-        if val == "log":
-            return "log"
-        if val == "rational_subquad":
-            return "rational_subquad"
-        raise ValueError(f"Unsupported time_ruler_mode {val!r}")
-
-    @staticmethod
-    def _parse_scalar_metric_mode(raw_val: object) -> ScalarMetricMode:
-        val = str(raw_val)
-        if val == "dist_sq":
-            return "dist_sq"
-        if val == "neg_two_dot":
-            return "neg_two_dot"
-        raise ValueError(f"Unsupported scalar_metric_mode {val!r}")
-
-    @staticmethod
-    def _parse_optional_int_tuple(raw_val: object) -> tuple[int, ...] | None:
-        if raw_val is None:
-            return None
-        return tuple(int(str(x)) for x in cast("Sequence[object]", raw_val))
-
     @classmethod
-    def from_dict(
-        cls,
-        raw: dict[str, object],
-        *,
-        strict: bool = False,
-        profile: Literal["scaling", "checkpoint", "modal"] = "scaling",
-    ) -> AROLMConfig:
-        """Construct a validated `AROLMConfig` from a serialized dictionary."""
-        if strict:
-            allowed = {f.name for f in fields(cls)}
-            unknown = sorted(set(raw) - allowed)
-            if unknown:
-                raise ValueError(f"Unknown AROLMConfig keys: {unknown}")
-        frame_dim_raw = raw.get("emergent_frame_dim")
-        frame_method_raw = str(raw.get("emergent_frame_method", "mgs"))
-        if frame_method_raw not in {"mgs", "qr"}:
-            raise ValueError(f"Unsupported emergent_frame_method {frame_method_raw!r}")
-        is_ckpt = profile == "checkpoint"
-        # Unversioned archives used the loading host's native FP32 sqrt.
-        legacy_frame_sqrt = raw.get("legacy_frame_sqrt", is_ckpt)
-        if not isinstance(legacy_frame_sqrt, bool):
-            raise TypeError("legacy_frame_sqrt must be a boolean")
-        def_seq = 128 if profile == "scaling" else 256
-        def_tr = "log" if is_ckpt else "linear"
-        def_ak = "exp_rbf" if is_ckpt else "algebraic"
-        def_gm = "sigmoid_tanh" if is_ckpt else "algebraic"
-        def_rm = "softmax" if is_ckpt else "alg_gap"
-        def_sel = not is_ckpt
-        return cls(
-            vocab_size=int(str(raw["vocab_size"])),
-            eod_token_id=None if raw.get("eod_token_id") is None else int(str(raw["eod_token_id"])),
-            max_seq_len=int(str(raw.get("max_seq_len", def_seq))),
-            num_channels=int(str(raw.get("num_channels", 144))),
-            spatial_dim=int(str(raw.get("spatial_dim", 8))),
-            n_layers=int(str(raw.get("n_layers", 6))),
-            n_heads=int(str(raw.get("n_heads", 6))),
-            scalar_dim=int(str(raw.get("scalar_dim", 0))),
-            scalar_mult=int(str(raw.get("scalar_mult", 2))),
-            dropout=float(str(raw.get("dropout", 0.0))),
-            time_ruler_mode=cls._parse_time_ruler_mode(raw.get("time_ruler_mode", def_tr)),
-            use_bipolar_roles=bool(raw.get("use_bipolar_roles")),
-            use_spatial_frame=bool(raw.get("use_spatial_frame")),
-            attn_kernel="algebraic" if raw.get("attn_kernel", def_ak) == "algebraic" else "exp_rbf",
-            attn_weight_norm=cls._parse_attn_weight_norm(raw.get("attn_weight_norm", "algebraic")),
-            attn_log2_power=int(str(raw.get("attn_log2_power", 4))),
-            gate_mode="algebraic" if raw.get("gate_mode", def_gm) == "algebraic" else "sigmoid_tanh",
-            scalar_ffn_activation=cls._parse_scalar_ffn_activation(
-                raw.get("scalar_ffn_activation", "auto")
-            ),
-            readout_mode=cls._parse_readout_mode(raw.get("readout_mode", def_rm)),
-            readout_log2_power=int(str(raw.get("readout_log2_power", 5))),
-            readout_norm_bias_lambda=float(str(raw.get("readout_norm_bias_lambda", 0.0))),
-            untie_output_emb=bool(raw.get("untie_output_emb")),
-            scalar_separate_qk=bool(raw.get("scalar_separate_qk")),
-            scalar_metric_head_dims=cls._parse_optional_int_tuple(
-                raw.get("scalar_metric_head_dims")
-            ),
-            scalar_qk_rmsnorm=bool(raw.get("scalar_qk_rmsnorm")),
-            scalar_metric_mode=cls._parse_scalar_metric_mode(
-                raw.get("scalar_metric_mode", "dist_sq")
-            ),
-            midpoint_refinement=bool(raw.get("midpoint_refinement")),
-            midpoint_eta=float(str(raw.get("midpoint_eta", 0.5))),
-            use_witness=bool(raw.get("use_witness", profile == "modal")),
-            witness_hops=int(str(raw.get("witness_hops", 2))),
-            witness_heads=int(str(raw.get("witness_heads", 2))),
-            witness_match_channels=int(str(raw.get("witness_match_channels", 16))),
-            witness_window=int(str(raw.get("witness_window", 4))),
-            use_recursive_mediator=bool(raw.get("use_recursive_mediator", profile == "modal")),
-            recursive_rounds=int(str(raw.get("recursive_rounds", 3))),
-            recursive_hops=int(str(raw.get("recursive_hops", 2 if is_ckpt else 1))),
-            recursive_channels=int(str(raw.get("recursive_channels", 24))),
-            recursive_struct_heads=int(str(raw.get("recursive_struct_heads", 4))),
-            recursive_use_addr_pointers=bool(raw.get("recursive_use_addr_pointers")),
-            recursive_learned_boundary=bool(raw.get("recursive_learned_boundary", def_sel)),
-            recursive_evidence_gate=bool(raw.get("recursive_evidence_gate", def_sel)),
-            recursive_use_contextual_struct=bool(raw.get("recursive_use_contextual_struct", def_sel)),
-            recursive_adaptive_halt=bool(raw.get("recursive_adaptive_halt")),
-            recursive_use_relation_match=bool(raw.get("recursive_use_relation_match", True)),
-            recursive_ctx_norm=bool(raw.get("recursive_ctx_norm")),
-            recursive_ctx_center=(
-                None if raw.get("recursive_ctx_center") is None else bool(raw.get("recursive_ctx_center"))
-            ),
-            recursive_ctx_rms=(
-                None if raw.get("recursive_ctx_rms") is None else bool(raw.get("recursive_ctx_rms"))
-            ),
-            emergent_frame_dim=None if frame_dim_raw is None else int(str(frame_dim_raw)),
-            emergent_frame_method="qr" if frame_method_raw == "qr" else "mgs",
-            scalar_ffn_hidden_dims=cls._parse_optional_int_tuple(raw.get("scalar_ffn_hidden_dims")),
-            use_gram_ffn=bool(raw.get("use_gram_ffn")),
-            gram_hidden_dim=int(str(raw.get("gram_hidden_dim", 128))),
-            witness_memory_mode=cls._parse_witness_mode(
-                raw.get("witness_memory_mode", "unordered")
-            ),
-            witness_anchor_only_window=bool(raw.get("witness_anchor_only_window")),
-            projection_precision=cast("Literal['fp32']", raw.get("projection_precision", "fp32")),
-            legacy_frame_sqrt=legacy_frame_sqrt,
+    def from_dict(cls, raw: Mapping[str, object]) -> AROLMConfig:
+        """Construct a validated `AROLMConfig` from a serialized dictionary.
+
+        Missing keys take the dataclass defaults. Unknown keys, unknown enum values and
+        retired features that were switched on raise `ValueError`.
+        """
+        return config_from_dict(
+            cls,
+            raw,
+            type_names={
+                "ScalarMetricMode": ScalarMetricMode,
+                "TimeRulerMode": TimeRulerMode,
+                "WitnessMemoryMode": WitnessMemoryMode,
+            },
+            retired=_RETIRED_CONFIG_KEYS,
         )
 
 
@@ -1390,3 +1239,12 @@ def to_lm_log_probs(model_out: Tensor, *, already_log_probs: bool) -> Tensor:
     if already_log_probs:
         return model_out
     return fn.log_softmax(model_out, dim=-1)
+
+
+@torch.no_grad()
+def lm_log_probs(model: AROLanguageModel | StandardGPTBaseline, ids: Tensor) -> Tensor:
+    """Return evaluation next-token log-probabilities `(B, L, V)` of an ARO or GPT language model."""
+    if isinstance(model, AROLanguageModel):
+        return to_lm_log_probs(model.forward(ids), already_log_probs=model.outputs_log_probs)
+    logits = model.forward(ids)
+    return fn.log_softmax(logits.to(work_float_dtype(logits.dtype)), dim=-1)

@@ -19,8 +19,6 @@ from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import torch
 
-ADAMW_BLOCK_SIZE = 512
-
 FAST_HOPPER: ContextVar[bool] = ContextVar("aro_fast_hopper", default=False)
 PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
     "_segment_combine",
@@ -78,7 +76,6 @@ if TYPE_CHECKING:  # noqa: PLR1702
     _rational_swiglu_packed_fwd_kernel: _TritonLauncher
     _rational_swiglu_packed_bwd_kernel: _TritonLauncher
     _hopper_muon_pack_kernel: _TritonLauncher
-    _strict_adamw_kernel: _TritonLauncher
     _alg_gap_weights_stats_fwd_kernel: _TritonLauncher
     _alg_gap_weights_stats_bwd_kernel: _TritonLauncher
     _alg_gap_weights_stats_tiled_fwd_kernel: _TritonLauncher
@@ -287,76 +284,6 @@ else:
             tl.store(packed + i, rounded, i < size)
             x = rounded.to(tl.float32)
             tl.store(partial + pid, tl.sum(x * x, axis=0))
-
-        @triton.jit
-        def _strict_adamw_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
-            p_ptrs_ptr,
-            g_ptrs_ptr,
-            m_ptrs_ptr,
-            v_ptrs_ptr,
-            tensor_numels_ptr,
-            chunk_tensor_idx_ptr,
-            chunk_offsets_ptr,
-            grad_scale_ptr,
-            wd_scale,
-            one_minus_b1,
-            b1_val,
-            b2_val,
-            one_minus_b2,
-            sqrt_bc2,
-            eps_val,
-            step_size,
-            use_wd: tl.constexpr,
-            b1_small: tl.constexpr,
-            use_grad_scale: tl.constexpr,
-            block_size: tl.constexpr,
-        ):
-            pid = tl.program_id(0)
-            t_idx = tl.load(chunk_tensor_idx_ptr + pid)
-            t_off = tl.load(chunk_offsets_ptr + pid)
-            t_numel = tl.load(tensor_numels_ptr + t_idx)
-            p_base = tl.load(p_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
-            g_base = tl.load(g_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
-            m_base = tl.load(m_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
-            v_base = tl.load(v_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
-            offs = t_off + tl.arange(0, block_size)
-            mask = offs < t_numel
-            # Pointer-table loads hide alignment from Triton. A contiguous parameter
-            # can still be an unaligned slice, so check all four addresses per CTA.
-            addresses = p_base.to(tl.int64) | g_base.to(tl.int64) | m_base.to(tl.int64) | v_base.to(tl.int64)
-            full = ((addresses & 15) == 0) & (t_off + block_size <= t_numel)
-            if full:
-                p = tl.load(tl.multiple_of(p_base + offs, 16))
-                g = tl.load(tl.multiple_of(g_base + offs, 16))
-                m = tl.load(tl.multiple_of(m_base + offs, 16))
-                v = tl.load(tl.multiple_of(v_base + offs, 16))
-            else:
-                p = tl.load(p_base + offs, mask=mask, other=0.0)
-                g = tl.load(g_base + offs, mask=mask, other=0.0)
-                m = tl.load(m_base + offs, mask=mask, other=0.0)
-                v = tl.load(v_base + offs, mask=mask, other=0.0)
-            if use_grad_scale:
-                gs = tl.load(grad_scale_ptr)
-                g *= gs
-            if use_wd:
-                p *= wd_scale
-            # Match PyTorch CUDA unfused `_multi_tensor_adam` (`lerp_`, `addcmul_`, `addcdiv_`),
-            # which NVCC compiles with IEEE FMA (`max_m == 0.0`, `max_v == 0.0` bitwise exact).
-            if b1_small:
-                m = tl.fma(one_minus_b1, g - m, m)
-            else:
-                m = tl.fma(-b1_val, g - m, g)
-            v = tl.fma(one_minus_b2, g * g, v * b2_val)
-            denom = tl.div_rn(tl.sqrt_rn(v), sqrt_bc2) + eps_val
-            p = tl.fma(step_size, tl.div_rn(m, denom), p)
-            if full:
-                tl.store(tl.multiple_of(p_base + offs, 16), p)
-                tl.store(tl.multiple_of(m_base + offs, 16), m)
-                tl.store(tl.multiple_of(v_base + offs, 16), v)
-            else:
-                tl.store(p_base + offs, p, mask=mask)
-                tl.store(m_base + offs, m, mask=mask)
-                tl.store(v_base + offs, v, mask=mask)
 
         @triton.jit
         def _alg_gap_weights_stats_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
@@ -2945,32 +2872,6 @@ def launch_hopper_muon_pack(  # pragma: no cover
             g, buf, packed[i], partial[i], size, momentum, nesterov, block, enable_fp_fusion=True,
         )
     return packed, partial.sum(dim=1).sqrt().view(-1, 1, 1)
-
-
-def launch_strict_adamw(  # noqa: PLR0913 # pragma: no cover
-    tables: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
-    total_chunks: int,
-    scalars: tuple[float, float, float, float, float, float, float, float],
-    *,
-    use_wd: bool,
-    b1_small: bool,
-    grad_scale: Tensor | None = None,
-    block_size: int = ADAMW_BLOCK_SIZE,
-) -> None:
-    """Launch strict IEEE-754 multi-tensor Triton AdamW with optional fused gradient clip scale."""
-    f32_s = tuple(_f32_scalar(v) for v in scalars)
-    gs_buf = grad_scale.reshape(()).contiguous() if grad_scale is not None else tables[4]
-    with torch.cuda.device(tables[0].device):
-        _ = _strict_adamw_kernel[(total_chunks,)](
-            *tables,
-            gs_buf,
-            *f32_s,
-            use_wd=int(use_wd),
-            b1_small=int(b1_small),
-            use_grad_scale=int(grad_scale is not None),
-            block_size=block_size,
-            enable_fp_fusion=False,
-        )
 
 
 def launch_causal_prefix_mean_d2_fwd(u_3d: Tensor) -> Tensor:  # pragma: no cover

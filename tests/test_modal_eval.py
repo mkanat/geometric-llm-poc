@@ -13,7 +13,6 @@ import pytest
 import torch
 from tokenizers import Tokenizer
 
-from aro.cli import load_lm_checkpoint
 from aro.data.scaling_corpus import (
     PackedCorpusConfig,
     pack_document_corpus,
@@ -21,6 +20,7 @@ from aro.data.scaling_corpus import (
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
 from aro.train.modal_eval import (
     HeavyEvalConfig,
@@ -29,7 +29,6 @@ from aro.train.modal_eval import (
     evaluate_heavy_batch,
     evaluate_rolling_long_context,
     evaluate_stage3_batch,
-    paired_doc_bootstrap_ci,
     run_modal_heavy_eval,
     run_modal_stage3_eval,
     summarize_distribution,
@@ -223,19 +222,6 @@ def test_summarize_distribution() -> None:
         _ = summarize_distribution([])
 
 
-def test_paired_doc_bootstrap_ci_is_token_weighted_and_deterministic() -> None:
-    docs_a = [[10.0, 30.0], [10.0, 20.0]]
-    docs_b = [[10.0, 20.0], [10.0, 20.0]]
-    ci = paired_doc_bootstrap_ci(docs_a, docs_b, num_resamples=100)
-    assert ci["diff_nll"] == pytest.approx(0.5)
-    assert 0.0 <= ci["ci95_lo"] <= ci["diff_nll"] <= ci["ci95_hi"] <= 1.0
-    assert paired_doc_bootstrap_ci(docs_a, docs_b, num_resamples=100) == ci
-    same = paired_doc_bootstrap_ci(docs_b, docs_b, num_resamples=50)
-    assert same == {"diff_nll": 0.0, "ci95_lo": 0.0, "ci95_hi": 0.0}
-    with pytest.raises(ValueError, match="equal length"):
-        _ = paired_doc_bootstrap_ci([[1.0, 2.0]], [])
-
-
 def test_long_context_and_observables_input_guards() -> None:
     gpt = StandardGPTBaseline(
         GPTConfig(
@@ -427,17 +413,24 @@ def test_heavy_eval_splits_documents_at_eod(
     _ = short_dev.write_bytes(arr.numpy().tobytes())
     _as_dict(man["dev"])["sha256"] = sha256_file(short_dev)
     _ = (short_dir / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
-    out = evaluate_heavy_batch(
-        [{"key": "wb", "ckpt_path": str(p_wb)}],
-        data_root=data_root,
-        cfg=HeavyEvalConfig(
-            corpus_subdir="scaling_v1/short_fw",
-            tokenizer_relpath="scaling_v1/tok.json",
-            num_lm_targets=32,
-            seq_len=16,
-        ),
-        device="cpu",
-    )
+    saved_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("high")
+    try:
+        out = evaluate_heavy_batch(
+            [{"key": "wb", "ckpt_path": str(p_wb)}],
+            data_root=data_root,
+            cfg=HeavyEvalConfig(
+                corpus_subdir="scaling_v1/short_fw",
+                tokenizer_relpath="scaling_v1/tok.json",
+                num_lm_targets=32,
+                seq_len=16,
+            ),
+            device="cpu",
+        )
+        # Strict precision is scoped to the evaluation; the caller's setting survives it.
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision(saved_precision)
     entry = _as_dict(out["wb"])
     _assert_dev_panel_consistent(entry, 32)
     assert [cnt for cnt, _ in cast("list[list[float]]", entry["docs"])] == [16.0, 16.0]
@@ -450,7 +443,7 @@ def stage3_results(
 ) -> dict[str, dict[str, object]]:
     """Run one Stage 3 batch over adaptive (J5), fixed-depth (J4, J1), flat ARO and GPT models."""
     data_root, p_wb, _, p_j5, p_gpt = eval_workspace
-    j5_loaded, _ = load_lm_checkpoint(p_j5)
+    j5_loaded = load_checkpoint(p_j5).model
     assert isinstance(j5_loaded, AROLanguageModel)
     ckpt_dir = tmp_path_factory.mktemp("stage3_ckpts")
     fixed_depth: dict[str, Path] = {}

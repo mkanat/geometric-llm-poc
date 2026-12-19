@@ -10,7 +10,6 @@ import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.cli import load_lm_checkpoint
 from aro.data.scaling_corpus import EOD_MARKER, PackedCorpusConfig, pack_document_corpus
 from aro.geometry import (
     alg_positive,
@@ -31,6 +30,7 @@ from aro.models.aro_lm import (
     compute_lm_loss,
     to_lm_log_probs,
 )
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     ModelOptimizerConfig,
     PerPointRMSAdamW,
@@ -109,7 +109,8 @@ def test_frame_dim_qr_and_static_session_parity(tmp_path: Path) -> None:
         },
         ckpt,
     )
-    loaded, kind = load_lm_checkpoint(ckpt)
+    loaded_ckpt = load_checkpoint(ckpt)
+    loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == cfg
@@ -424,7 +425,6 @@ def test_chronological_witness_ladder_sim_causality_pure_ops_and_grad(
             "witness_window": 3,
             "witness_memory_mode": mode,
         },
-        strict=True,
     )
     model = AROLanguageModel(cfg).double().eval()
     ids = torch.randint(0, 24, (2, 8))
@@ -742,7 +742,8 @@ def test_stage_b_c4_alg_exp_readout_parity_and_static_session(tmp_path: Path) ->
         },
         ckpt,
     )
-    loaded, kind = load_lm_checkpoint(ckpt)
+    loaded_ckpt = load_checkpoint(ckpt)
+    loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == cfg
@@ -821,7 +822,7 @@ def test_stage_b_c5_separate_scalar_qk_invariants_and_static_parity(
         },
         ckpt,
     )
-    loaded, _ = load_lm_checkpoint(ckpt)
+    loaded = load_checkpoint(ckpt).model
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == cfg
     assert float((loaded.forward_pure_probs(ids) - probs).abs().max().item()) <= 1e-12
@@ -1009,7 +1010,7 @@ def test_stage_b_c6_softmax_attention_model_and_validation(tmp_path: Path) -> No
         },
         ckpt,
     )
-    loaded, _ = load_lm_checkpoint(ckpt)
+    loaded = load_checkpoint(ckpt).model
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == cfg
     assert float((loaded.forward_pure_probs(ids) - probs).abs().max().item()) <= 1e-12
@@ -1049,12 +1050,12 @@ def test_stage_b2_isolated_scalar_ffn_silu_activation_and_validation(
         "readout_mode": "alg_gap",
     }
     cfg_silu = AROLMConfig.from_dict(
-        {**base_kw, "scalar_ffn_activation": "silu"}, strict=True, profile="scaling"
+        {**base_kw, "scalar_ffn_activation": "silu"}
     )
 
     m_auto = (
         AROLanguageModel(
-            AROLMConfig.from_dict(dict(base_kw), strict=True, profile="scaling")
+            AROLMConfig.from_dict(dict(base_kw))
         )
         .double()
         .eval()
@@ -1063,8 +1064,6 @@ def test_stage_b2_isolated_scalar_ffn_silu_activation_and_validation(
         AROLanguageModel(
             AROLMConfig.from_dict(
                 {**base_kw, "scalar_ffn_activation": "algebraic"},
-                strict=True,
-                profile="scaling",
             )
         )
         .double()
@@ -1110,7 +1109,7 @@ def test_stage_b2_isolated_scalar_ffn_silu_activation_and_validation(
         },
         ckpt,
     )
-    loaded, _ = load_lm_checkpoint(ckpt)
+    loaded = load_checkpoint(ckpt).model
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == cfg_silu
     assert float((loaded.forward_pure_probs(ids) - p_silu).abs().max().item()) <= 1e-12
@@ -1143,7 +1142,7 @@ def test_scaling_family_config_purity(
     assert kind == "aro"
     seed_all(77)
     model = AROLanguageModel(
-        AROLMConfig.from_dict(raw_cfg, strict=True, profile="scaling")
+        AROLMConfig.from_dict(raw_cfg)
     ).eval()
     ids = torch.randint(0, 32, (1, 6))
     probs, op_rep = audit_pure_forward_ops(

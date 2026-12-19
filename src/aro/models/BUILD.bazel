@@ -13,6 +13,8 @@ py_library(
     ],
     deps = [
         ":aro_relational",
+        ":baselines",
+        ":config_dict",
         "//src/aro:geometry",
         "//src/aro:inference",
         "//src/aro:kernels",
@@ -52,10 +54,33 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
+        ":config_dict",
         "//src/aro:geometry",
         "//src/aro:nn_utils",
         "@pypi//torch",
     ],
+)
+
+py_library(
+    name = "checkpoint",
+    srcs = ["checkpoint.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro:__subpackages__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":aro_lm",
+        ":baselines",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "config_dict",
+    srcs = ["config_dict.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
 )
 
 py_library(
@@ -78,6 +103,8 @@ pyright_test(
         ":aro_lm",
         ":aro_relational",
         ":baselines",
+        ":checkpoint",
+        ":config_dict",
         ":models",
     ],
 )

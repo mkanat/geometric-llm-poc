@@ -45,6 +45,7 @@ from aro.geometry import (
     cached_shifted_index,
     cached_valid_past_mask,
     causal_or_global_centroid,
+    exact_pairwise_point_dist_sq,
     inv_alg_positive,
     safe_div,
     safe_sqrt,
@@ -111,56 +112,6 @@ def exact_weighted_dispersion(alpha: Tensor, values: Tensor, y_out: Tensor) -> T
     """Compute cancellation-free weighted squared dispersion `sum_j alpha_ij ||V_j - Y_i||^2`."""
     apply_fn = cast("Callable[[Tensor, Tensor, Tensor], Tensor]", _ExactWeightedDispersionFn.apply)
     return apply_fn(alpha, values, y_out)
-
-
-class _SavedPairwiseDistCtx(Protocol):
-    """Typed view of `FunctionCtx.saved_tensors` for `_ExactPairwiseDistSqFn`."""
-
-    saved_tensors: tuple[Tensor, Tensor]
-
-
-class _ExactPairwiseDistSqFn(torch.autograd.Function):
-    """Cancellation-free chunked pairwise squared Frobenius distance `||q_i - k_j||^2`."""
-
-    @staticmethod
-    @override
-    def forward(ctx: FunctionCtx, q_flat: Tensor, k_flat: Tensor) -> Tensor:
-        """Compute non-negative distances `(B, H, L, L)` without saving `(B, H, L, L, D)`."""
-        seq_len = int(q_flat.shape[2])
-        parts: list[Tensor] = []
-        for i0 in range(0, seq_len, _DISPERSION_CHUNK_SIZE):
-            i1 = min(seq_len, i0 + _DISPERSION_CHUNK_SIZE)
-            diff = q_flat[:, :, i0:i1].unsqueeze(3) - k_flat.unsqueeze(2)
-            parts.append((diff * diff).sum(dim=-1))
-        ctx.save_for_backward(q_flat, k_flat)
-        return torch.cat(parts, dim=2)
-
-    @staticmethod
-    @override
-    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor]:
-        """Propagate exact cancellation-free gradients to `(q_flat, k_flat)`."""
-        q_flat, k_flat = cast("_SavedPairwiseDistCtx", cast("object", ctx)).saved_tensors
-        grad_d2 = grad_outputs[0]
-        seq_len = int(q_flat.shape[2])
-        gq_parts: list[Tensor] = []
-        grad_k = torch.zeros_like(k_flat)
-        for i0 in range(0, seq_len, _DISPERSION_CHUNK_SIZE):
-            i1 = min(seq_len, i0 + _DISPERSION_CHUNK_SIZE)
-            diff = q_flat[:, :, i0:i1].unsqueeze(3) - k_flat.unsqueeze(2)
-            term = (2.0 * grad_d2[:, :, i0:i1]).unsqueeze(-1) * diff
-            gq_parts.append(term.sum(dim=3))
-            _ = grad_k.add_(-term.sum(dim=2))
-        return torch.cat(gq_parts, dim=2), grad_k
-
-
-def exact_pairwise_point_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
-    """Compute cancellation-free squared Frobenius distances `||keys_j - query_i||_F^2` for `(B, H, L, C, N)`."""
-    wd = work_float_dtype(query.dtype)
-    anchor = keys[:, :, :1, :, :]
-    q_flat = (query - anchor).to(wd).flatten(-2)
-    k_flat = (keys - anchor).to(wd).flatten(-2)
-    apply_fn = cast("Callable[[Tensor, Tensor], Tensor]", _ExactPairwiseDistSqFn.apply)
-    return apply_fn(q_flat, k_flat)
 
 
 @dataclass(frozen=True, slots=True)

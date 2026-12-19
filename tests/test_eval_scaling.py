@@ -16,6 +16,7 @@ from aro.data.deep_reasoning import DeepSuiteConfig, build_deep_reasoning_suite
 from aro.data.scaling_corpus import PackedCorpusConfig, pack_document_corpus
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
 from aro.recursive_mediator import RecursiveRunOptions
 from aro.train.eval_deep_reasoning import EvalConditionSpec, evaluate_suite_condition
@@ -27,16 +28,11 @@ from aro.train.eval_scaling import (
     evaluate_fast_lm_panel,
     evaluate_subspace_pruning,
     evaluate_suite_batched_fast,
-    load_scaling_checkpoint,
     main,
     measure_geometric_observables,
     run_tier_b_snapshot,
 )
-from aro.train.scaling_runner import (
-    ScalingJobSpec,
-    instantiate_model_from_cfg,
-    save_inference_checkpoint,
-)
+from aro.train.scaling_runner import ScalingJobSpec, save_inference_checkpoint
 from aro.train.train_lm import load_token_tensor
 
 if TYPE_CHECKING:
@@ -520,21 +516,25 @@ def test_blend_recursive_output_requires_recursive_branch(tok: Tokenizer) -> Non
 
 
 @pytest.mark.parametrize("kind", ["aro", "gpt"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_scaling_checkpoint_roundtrip_preserves_outputs(
-    tok: Tokenizer, tmp_path: Path, kind: ModelKind
+    tok: Tokenizer, tmp_path: Path, kind: ModelKind, dtype: torch.dtype
 ) -> None:
     model = (
         _tiny_aro(tok.get_vocab_size())
         if kind == "aro"
         else _tiny_gpt(tok.get_vocab_size())
-    )
+    ).to(dtype)
     ckpt = tmp_path / f"{kind}.pt"
     save_inference_checkpoint(
         ckpt, model, ScalingJobSpec(kind, kind, asdict(model.cfg), "c"), {"step": 1}
     )
-    loaded, loaded_kind, _ = load_scaling_checkpoint(ckpt)
-    assert loaded_kind == kind
+    loaded_ckpt = load_checkpoint(ckpt)
+    loaded = loaded_ckpt.model
+    assert loaded_ckpt.kind == kind
+    assert loaded_ckpt.payload["summary"] == {"step": 1}
     assert type(loaded) is type(model)
+    assert loaded.token_emb.dtype == dtype
     ids = torch.tensor(
         [tok.encode("The dog saw Mary near the river.").ids], dtype=torch.long
     )
@@ -544,11 +544,6 @@ def test_scaling_checkpoint_roundtrip_preserves_outputs(
         rtol=0.0,
         atol=0.0,
     )
-
-
-def test_instantiate_model_from_cfg_rejects_unknown_kind() -> None:
-    with pytest.raises(ValueError, match="Unsupported model_kind"):
-        _ = instantiate_model_from_cfg("rnn", {})
 
 
 def test_tier_b_snapshot_writes_report_and_evaluates_available_babi(

@@ -12,13 +12,23 @@ import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.data.scaling_corpus import EOD_MARKER, PackedCorpusConfig, pack_document_corpus
+from aro.data.scaling_corpus import (
+    EOD_MARKER,
+    PackedCorpusConfig,
+    pack_document_corpus,
+    verify_corpus_manifest,
+)
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.nn_utils import HybridMuonAdamW, highest_precision_scope
+from aro.qualify import verify_training_parity
 from aro.train.modal_train import (
     benchmark_scaling_shape,
+    build_scaling_parity_pair,
+    estimate_run_cost_usd,
     run_modal_scaling_segment,
     run_modal_shape_benchmark,
+    with_launch_gpu,
 )
 from aro.train.scaling_runner import (
     ScalingJobSpec,
@@ -234,7 +244,7 @@ def test_scaling_ladder_emits_strictly_valid_configs(family: str, scale: str) ->
         assert family == "gpt"
         assert set(cfg) <= {f.name for f in fields(GPTConfig)}
         return
-    parsed = AROLMConfig.from_dict(cfg, strict=True, profile="scaling")
+    parsed = AROLMConfig.from_dict(cfg)
     assert parsed.spatial_dim == 6
     assert parsed.use_witness == (family in {"aro_w", "aro_wb", "aro_wf", "aro_c"})
     assert parsed.use_recursive_mediator == (family == "aro_c")
@@ -521,6 +531,67 @@ def test_shape_benchmark_measures_sim_invariance_for_aro_only(
         gpt_spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cpu"
     )
     assert sb_gpt.sim_invariance_error is None
+
+
+def test_shape_benchmark_is_labelled_and_priced_by_launch_gpu(
+    packed_corpus: tuple[Path, str],
+) -> None:
+    data_root, subdir = packed_corpus
+    stale = _tiny_segment_spec(subdir, gpu="A100-40GB").to_payload()
+    (launched,) = with_launch_gpu([stale], "L40S")
+    assert stale["gpu"] == "A100-40GB"
+    res = run_modal_shape_benchmark.local(
+        launched, warmup_steps=0, timed_steps=1, data_root=str(data_root), device="cpu"
+    )
+    assert res["gpu_requested"] == "L40S"
+    secs_per_mtok = 1_000_000.0 / float(str(res["tokens_per_sec"]))
+    assert res["cost_per_million_tokens_usd"] == pytest.approx(
+        estimate_run_cost_usd("L40S", secs_per_mtok)
+    )
+
+
+def test_parity_gate_candidate_follows_production_training_step(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    data_root, subdir = packed_corpus
+    model_cfg = {**_tiny_aro_cfg(), "scalar_dim": 8}
+    spec = _tiny_segment_spec(
+        subdir,
+        run_name="gate_vs_prod",
+        model_cfg=model_cfg,
+        target_steps=2,
+        segment_steps=2,
+        warmup_steps=0,
+        eval_every=1,
+        milestone_steps=(),
+        optimizer_mode="muon_adamw",
+        emb_weight_decay=0.0,
+        grad_clip=1e-3,
+    )
+    prod = run_scaling_segment(
+        spec, data_root=data_root, output_root=tmp_path, device="cpu"
+    )
+    # Every production step clipped, so the gate must reproduce the clipped update.
+    assert all(h.grad_norm > spec.grad_clip for h in prod.history)
+    prod_state = cast(
+        "dict[str, torch.Tensor]",
+        torch.load(prod.resume_checkpoint_path, weights_only=True)["model_state"],
+    )
+
+    corpus_dir = data_root / subdir
+    train = load_token_tensor(
+        corpus_dir / verify_corpus_manifest(corpus_dir).train.filename
+    )
+    shape = (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len)
+    b0, cur = build_step_microbatches(train, 0, 0, shape)
+    b1, _ = build_step_microbatches(train, 1, cur, shape)
+    pair = build_scaling_parity_pair(spec, torch.device("cpu"))
+    assert isinstance(pair.cand_opt, HybridMuonAdamW)
+    with highest_precision_scope():
+        report = verify_training_parity(pair, [b0, b1])
+    assert report.passed, report.failures
+    for name, param in pair.cand_model.named_parameters():
+        assert torch.equal(param.detach(), prod_state[name]), name
 
 
 def test_modal_segment_commits_volume_and_reloads_missing_resume(

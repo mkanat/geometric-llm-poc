@@ -26,6 +26,7 @@ py_binary(
         ":observer",
         "//src/aro/models:aro_lm",
         "//src/aro/models:baselines",
+        "//src/aro/models:checkpoint",
         "@pypi//tokenizers",
         "@pypi//torch",
     ],
@@ -132,10 +133,8 @@ py_library(
     ],
     deps = [
         ":geometry",
-        ":kernels",
         ":nn_utils",
         "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
         "@pypi//torch",
     ],
 )
@@ -192,7 +191,6 @@ py_library(
     deps = [
         ":geometry",
         ":kernels",
-        ":layers",
         "@pypi//torch",
     ],
 )

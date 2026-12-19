@@ -50,7 +50,7 @@ from aro.kernels import (
     fused_affine_overwrite_weights,
     fused_alg_gap_weights_and_stats,
     get_aro_runtime_mode,
-    witness_pairwise_dist_sq,
+    stage2b_pairwise_dist_sq,
 )
 
 if TYPE_CHECKING:
@@ -121,7 +121,7 @@ def _alg_simplex_weights(raw: Tensor, *, active_slots: int | None = None) -> Ten
 
 
 def _distance(q: Tensor, k: Tensor, starts: Tensor | None) -> Tensor:
-    return witness_pairwise_dist_sq(q, k) if starts is None else document_distances(q, k, starts)
+    return stage2b_pairwise_dist_sq(q, k) if starts is None else document_distances(q, k, starts)
 
 
 def _causal_shifted_stack(x: Tensor, max_offset: int, starts: Tensor | None = None) -> Tensor:

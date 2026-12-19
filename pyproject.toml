@@ -150,7 +150,7 @@ source = ["src/aro"]
 
 [tool.coverage.report]
 show_missing = true
-fail_under = 96
+fail_under = 97
 exclude_also = [
     "if TYPE_CHECKING:",
     "if __name__ == .__main__.:",

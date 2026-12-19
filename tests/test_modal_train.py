@@ -11,7 +11,6 @@ import pytest
 import torch
 from torch import nn
 
-from aro.cli import load_lm_checkpoint
 from aro.geometry import (
     alg_gap_log_probs,
     alg_gap_nll,
@@ -20,11 +19,13 @@ from aro.geometry import (
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     backward_loss,
     configure_cpu_threads,
     configure_highest_precision,
     module_device,
+    peak_vram_mib,
     resolve_device,
     resolve_precision_dtype,
     seed_all,
@@ -44,7 +45,6 @@ from aro.train.modal_train import (
     run_modal_benchmark_job,
     run_modal_training_job,
     save_portable_compile_cache,
-    sync_peak_vram_mib,
 )
 from aro.train.train_lm import CudaGraphStepRunner, sample_lm_batch
 from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
@@ -77,7 +77,7 @@ def test_device_and_dtype_helpers() -> None:
     )
     assert module_device(nn.Identity()) == torch.device("cpu")
     assert module_device(nn.Linear(2, 2, dtype=torch.float64)) == torch.device("cpu")
-    assert sync_peak_vram_mib(torch.device("cpu")) == pytest.approx(0.0)
+    assert peak_vram_mib(torch.device("cpu")) == pytest.approx(0.0)
 
     n_threads = torch.get_num_threads()
     configure_cpu_threads(torch.device("cuda"), n_threads + 1)
@@ -235,8 +235,9 @@ def test_modal_training_is_reproducible_and_checkpoint_round_trips(
     assert res_again["final_val_loss"] == res["final_val_loss"]
 
     ckpt = tmp_path / "runs" / "tiny_fp64.pt"
-    loaded64, kind = load_lm_checkpoint(ckpt)
-    loaded32, _ = load_lm_checkpoint(ckpt, dtype=torch.float32)
+    loaded64_ckpt = load_checkpoint(ckpt)
+    loaded64, kind = loaded64_ckpt.model, loaded64_ckpt.kind
+    loaded32 = load_checkpoint(ckpt, dtype=torch.float32).model
     assert kind == "aro"
     assert isinstance(loaded64, AROLanguageModel)
     assert loaded64.token_emb.dtype == torch.float64
@@ -268,7 +269,8 @@ def test_gpt_fp32_training_job(tmp_path: Path, tiny_corpus_dir: Path) -> None:
     assert res.actual_dtype == "torch.float32"
     assert res.tokens_seen == 2 * 2 * 10
     assert (tmp_path / "tiny_gpt.pt").is_file()
-    loaded, kind = load_lm_checkpoint(tmp_path / "tiny_gpt.pt")
+    loaded_ckpt = load_checkpoint(tmp_path / "tiny_gpt.pt")
+    loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
     assert kind == "gpt"
     assert isinstance(loaded, StandardGPTBaseline)
 

@@ -21,13 +21,14 @@ from aro.nn_utils import (
     backward_loss,
     build_adamw,
     clip_and_step_optimizer,
-    configure_cpu_threads,
-    configure_highest_precision,
+    cpu_threads_scope,
+    highest_precision_scope,
     module_device,
     resolve_device,
     resolve_precision_dtype,
     seed_all,
 )
+from aro.telemetry import uncapped_ppl
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -435,8 +436,41 @@ def _forward_lm(model: AROLanguageModel | StandardGPTBaseline, x: Tensor) -> Ten
     return model.forward(x)
 
 
-def _is_log_prob_model(model: AROLanguageModel | StandardGPTBaseline) -> bool:
+def is_log_prob_model(model: AROLanguageModel | StandardGPTBaseline) -> bool:
+    """Return whether `model.forward` already emits normalized log-probabilities."""
     return isinstance(model, AROLanguageModel) and model.outputs_log_probs
+
+
+@torch.no_grad()
+def packed_dev_nll(
+    model: AROLanguageModel | StandardGPTBaseline,
+    data: Tensor,
+    *,
+    n_batches: int,
+    batch_size: int,
+    seq_len: int,
+) -> float:
+    """Mean NLL over the first `n_batches` sequential packed windows, with one host sync.
+
+    Accumulates in model dtype on the model's device and restores training mode afterwards.
+    """
+    _ = model.eval()
+    dev = module_device(model)
+    total = torch.zeros((), device=dev, dtype=next(model.parameters()).dtype)
+    cursor = 0
+    for _ in range(n_batches):
+        xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
+        xb_d, yb_d = xb.to(dev), yb.to(dev)
+        if isinstance(model, AROLanguageModel):
+            loss = model.forward_loss(xb_d, yb_d)
+        else:
+            logits = model.forward(xb_d)
+            loss = compute_lm_loss(
+                logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
+            )
+        total += loss.detach()
+    _ = model.train(mode=True)
+    return float(total.item()) / float(n_batches)
 
 
 @torch.no_grad()
@@ -448,7 +482,7 @@ def evaluate_lm(
     """Evaluate mean validation cross-entropy loss over deterministic batches."""
     _ = model.eval()
     dev = module_device(model)
-    already_lp = _is_log_prob_model(model)
+    already_lp = is_log_prob_model(model)
     gen = torch.Generator().manual_seed(cfg.seed + 999)
     total = 0.0
     for _ in range(cfg.eval_batches):
@@ -471,19 +505,35 @@ def evaluate_lm(
 
 @torch.no_grad()
 def measure_lm_sim_invariance(model: AROLanguageModel, sample_ids: Tensor) -> float:
-    """Measure exact end-to-end Sim(N) logit invariance of a trained `AROLanguageModel`."""
+    """Measure exact end-to-end Sim(N) logit invariance of a trained `AROLanguageModel`.
+
+    Applies one joint similarity transform to every point-space vocabulary table (input
+    `token_emb` and, when untied, `output_emb`) and leaves `model.training` unchanged.
+    """
+    was_training = model.training
     _ = model.eval()
-    dev = model.token_emb.device
-    dtype = model.token_emb.dtype
-    dim = model.cfg.spatial_dim
-    ids_dev = sample_ids.to(dev)
-    base_logits = model.forward(ids_dev)
-    gen = torch.Generator(device="cpu").manual_seed(1234)
-    rot = random_orthogonal(dim, include_reflection=True, dtype=dtype, generator=gen).to(dev)
-    shift = torch.randn((1, 1, dim), dtype=dtype, generator=gen).to(dev) * 100.0
-    emb_t = (model.token_emb * 50.0) @ rot.T + shift
-    trans_logits = model.forward(ids_dev, emb_override=emb_t)
-    return float((base_logits - trans_logits).abs().max().item())
+    try:
+        dev = model.token_emb.device
+        dtype = model.token_emb.dtype
+        dim = model.cfg.spatial_dim
+        ids_dev = sample_ids.to(dev)
+        base_logits = model.forward(ids_dev)
+        gen = torch.Generator(device="cpu").manual_seed(1234)
+        rot = random_orthogonal(dim, include_reflection=True, dtype=dtype, generator=gen).to(dev)
+        shift = torch.randn((1, 1, dim), dtype=dtype, generator=gen).to(dev) * 100.0
+
+        def _sim(points: Tensor) -> Tensor:
+            return (points * 50.0) @ rot.T + shift
+
+        out_emb = model.output_emb
+        trans_logits = model.forward(
+            ids_dev,
+            emb_override=_sim(model.token_emb),
+            output_emb_override=None if out_emb is None else _sim(out_emb),
+        )
+        return float((base_logits - trans_logits).abs().max().item())
+    finally:
+        _ = model.train(was_training)
 
 
 @torch.no_grad()
@@ -630,7 +680,7 @@ def make_lm_loss_fn(
     """Build a `(xb, yb) -> scalar_loss` callable using direct `alg_gap_nll` when eligible."""
     if use_direct_loss and isinstance(model, AROLanguageModel):
         return model.forward_loss
-    already_lp = _is_log_prob_model(model)
+    already_lp = is_log_prob_model(model)
 
     def _loss_from_logits(xb: Tensor, yb: Tensor) -> Tensor:
         logits = forward_fn(xb)
@@ -641,6 +691,42 @@ def make_lm_loss_fn(
         )
 
     return _loss_from_logits
+
+
+def compile_lm_forward(
+    model: AROLanguageModel | StandardGPTBaseline,
+    *,
+    use_compile: bool,
+) -> Callable[[Tensor], Tensor]:
+    """Return `model`'s forward, compiling ARO backbone layers or the whole GPT when requested."""
+    if not use_compile:
+        return model.forward
+    if isinstance(model, AROLanguageModel):
+        model.compile_backbone_layers()
+        return model.forward
+    return cast("Callable[[Tensor], Tensor]", torch.compile(model))
+
+
+def eager_accum_step(
+    loss_fn: Callable[[Tensor, Tensor], Tensor],
+    opt: torch.optim.Optimizer,
+    microbatches: Sequence[tuple[Tensor, Tensor]],
+    dev: torch.device,
+) -> Tensor:
+    """Zero grads, accumulate mean-scaled eager backward over `microbatches`, return detached loss.
+
+    Eager counterpart of `CudaGraphStepRunner.forward_backward_accum`; the loss keeps model dtype.
+    """
+    if not microbatches:
+        raise ValueError("microbatches must be non-empty")
+    opt.zero_grad(set_to_none=True)
+    scale = 1.0 / float(len(microbatches))
+    total: Tensor | None = None
+    for xb, yb in microbatches:
+        scaled = loss_fn(xb.to(dev), yb.to(dev)) * scale
+        backward_loss(scaled)
+        total = scaled.detach().clone() if total is None else total + scaled.detach()
+    return cast("Tensor", total)
 
 
 @dataclass(frozen=True, slots=True)
@@ -712,7 +798,7 @@ def _finalize_summary(ctx: _FinalizeContext) -> LMTrainSummary:
         model_kind=ctx.model_kind,
         num_params=sum(p.numel() for p in ctx.model.parameters()),
         final_val_loss=final_val,
-        final_val_ppl=math.exp(min(20.0, final_val)),
+        final_val_ppl=uncapped_ppl(final_val),
         sim_invariance_error=sim_err,
         elapsed_seconds=ctx.elapsed,
         tokens_seen=ctx.cfg.steps * ctx.cfg.batch_size * ctx.cfg.seq_len,
@@ -728,10 +814,7 @@ def _prepare_training_runner(
     cfg: LMTrainConfig,
     forward_fn: Callable[[Tensor], Tensor] | None,
 ) -> tuple[AROLanguageModel | StandardGPTBaseline, _StepRunner]:
-    if not fast_hopper_enabled():
-        configure_highest_precision()
     dev = resolve_device(cfg.device)
-    configure_cpu_threads(dev, cfg.num_threads)
     seed_all(cfg.seed)
     model = model.to(device=dev, dtype=resolve_precision_dtype(cfg.precision))
     _ = model.train(mode=True)
@@ -768,7 +851,24 @@ def train_language_model(
     *,
     forward_fn: Callable[[Tensor], Tensor] | None = None,
 ) -> LMTrainSummary:
-    """Train either `AROLanguageModel` or `StandardGPTBaseline` at full IEEE precision."""
+    """Train either `AROLanguageModel` or `StandardGPTBaseline` at full IEEE precision.
+
+    Thread count and matmul precision flags are scoped to this call and restored on return.
+    """
+    with (
+        cpu_threads_scope(resolve_device(cfg.device), cfg.num_threads),
+        highest_precision_scope(enabled=not fast_hopper_enabled()),
+    ):
+        return _train_language_model(model, model_kind, cfg, prompts, forward_fn)
+
+
+def _train_language_model(
+    model: AROLanguageModel | StandardGPTBaseline,
+    model_kind: Literal["aro", "gpt"],
+    cfg: LMTrainConfig,
+    prompts: list[str] | None,
+    forward_fn: Callable[[Tensor], Tensor] | None,
+) -> LMTrainSummary:
     model, runner = _prepare_training_runner(model, cfg, forward_fn)
     train_data = load_token_tensor(cfg.train_bin)
     val_data = load_token_tensor(cfg.val_bin)
@@ -793,7 +893,7 @@ def train_language_model(
                 step=step,
                 train_loss=float(train_loss_t.item()),
                 val_loss=val_loss,
-                val_ppl=math.exp(min(20.0, val_loss)),
+                val_ppl=uncapped_ppl(val_loss),
                 tokens_per_sec=tps,
             )
             history.append(entry)

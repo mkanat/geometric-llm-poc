@@ -5,7 +5,8 @@ Implements Codex Section 6 evaluation metrics for ARO Deep Reasoning Evaluation 
     (with explicit random-choice baseline `0.5 ** group_size`), mean/median log-prob margins,
     candidate-set accuracy, unrestricted vocabulary rank, constituent-edge accuracy, composed
     accuracy given all constituents correct, and unblended endpoint vs. final LM accuracy.
-  - 10,000-resample paired bootstrap over world groups (keeping all variations together).
+  - 10,000-resample paired bootstrap over world groups (keeping all variations together), using
+    the canonical `aro.train.eval_stats` estimators.
   - Primary recursion statistics `R_d`, `Delta_depth = R_deep - R_shallow`, `C_d`, and
     predeclared engineering interpretation gates.
 """
@@ -15,8 +16,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from statistics import median
+from typing import TYPE_CHECKING
 
-import torch
+from aro.train.eval_stats import independent_bootstrap_diff_ci, paired_bootstrap_ci
+
+if TYPE_CHECKING:
+    from aro.train.eval_stats import BootstrapCI
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,17 +76,6 @@ class SuiteMetrics:
     endpoint_acc: float | None
     endpoint_vs_final_gap: float | None
     group_scores: tuple[GroupScore, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class BootstrapCI:
-    """Paired bootstrap estimate and 95% percentile interval over world groups."""
-
-    mean_diff: float
-    ci_low_95: float
-    ci_high_95: float
-    num_groups: int
-    num_resamples: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,52 +193,8 @@ def aggregate_suite_metrics(
     )
 
 
-def paired_bootstrap_diff(
-    values_a: tuple[float, ...],
-    values_b: tuple[float, ...],
-    *,
-    num_resamples: int = 10_000,
-    seed: int = 42,
-) -> BootstrapCI:
-    """Compute paired world-group bootstrap difference `mean(A - B)` and 95% CI."""
-    if len(values_a) != len(values_b) or not values_a:
-        raise ValueError(f"Expected equal non-empty paired arrays; got {len(values_a)} vs {len(values_b)}")
-    diffs = torch.tensor([a - b for a, b in zip(values_a, values_b, strict=True)], dtype=torch.float64)
-    n = int(diffs.numel())
-    gen = torch.Generator().manual_seed(seed)
-    idx = torch.randint(0, n, (num_resamples, n), generator=gen)
-    q = torch.quantile(diffs[idx].mean(dim=1), torch.tensor([0.025, 0.975], dtype=torch.float64))
-    return BootstrapCI(
-        mean_diff=float(diffs.mean().item()),
-        ci_low_95=float(q[0].item()),
-        ci_high_95=float(q[1].item()),
-        num_groups=n,
-        num_resamples=num_resamples,
-    )
-
-
 def _group_metric_vec(metrics: SuiteMetrics) -> tuple[float, ...]:
     return tuple(g.question_acc for g in metrics.group_scores)
-
-
-def _bootstrap_delta_depth(
-    diff_sh: torch.Tensor,
-    diff_dp: torch.Tensor,
-    num_resamples: int,
-    seed: int,
-) -> BootstrapCI:
-    gen = torch.Generator().manual_seed(seed)
-    n_sh, n_dp = int(diff_sh.numel()), int(diff_dp.numel())
-    b_sh = diff_sh[torch.randint(0, n_sh, (num_resamples, n_sh), generator=gen)].mean(dim=1)
-    b_dp = diff_dp[torch.randint(0, n_dp, (num_resamples, n_dp), generator=gen)].mean(dim=1)
-    qd = torch.quantile(b_dp - b_sh, torch.tensor([0.025, 0.975], dtype=torch.float64))
-    return BootstrapCI(
-        mean_diff=float((diff_dp.mean() - diff_sh.mean()).item()),
-        ci_low_95=float(qd[0].item()),
-        ci_high_95=float(qd[1].item()),
-        num_groups=min(n_sh, n_dp),
-        num_resamples=num_resamples,
-    )
 
 
 def compute_depth_interaction(
@@ -264,18 +214,17 @@ def compute_depth_interaction(
         num_resamples: Number of world-group bootstrap resamples.
         seed: Deterministic RNG seed for bootstrap resampling.
     """
-    r_sh = paired_bootstrap_diff(_group_metric_vec(shallow[1]), _group_metric_vec(shallow[2]), num_resamples=num_resamples, seed=seed)
-    r_dp = paired_bootstrap_diff(_group_metric_vec(deep[1]), _group_metric_vec(deep[2]), num_resamples=num_resamples, seed=seed + 1)
-    c_dp = paired_bootstrap_diff(_group_metric_vec(deep[1]), _group_metric_vec(deep[3]), num_resamples=num_resamples, seed=seed + 2)
-    diff_sh = torch.tensor(
-        [a - b for a, b in zip(_group_metric_vec(shallow[1]), _group_metric_vec(shallow[2]), strict=True)],
-        dtype=torch.float64,
+    sh_on, sh_off = _group_metric_vec(shallow[1]), _group_metric_vec(shallow[2])
+    dp_on, dp_off = _group_metric_vec(deep[1]), _group_metric_vec(deep[2])
+    r_sh = paired_bootstrap_ci(sh_on, sh_off, num_resamples=num_resamples, seed=seed)
+    r_dp = paired_bootstrap_ci(dp_on, dp_off, num_resamples=num_resamples, seed=seed + 1)
+    c_dp = paired_bootstrap_ci(dp_on, _group_metric_vec(deep[3]), num_resamples=num_resamples, seed=seed + 2)
+    delta_ci = independent_bootstrap_diff_ci(
+        [a - b for a, b in zip(dp_on, dp_off, strict=True)],
+        [a - b for a, b in zip(sh_on, sh_off, strict=True)],
+        num_resamples=num_resamples,
+        seed=seed + 3,
     )
-    diff_dp = torch.tensor(
-        [a - b for a, b in zip(_group_metric_vec(deep[1]), _group_metric_vec(deep[2]), strict=True)],
-        dtype=torch.float64,
-    )
-    delta_ci = _bootstrap_delta_depth(diff_sh, diff_dp, num_resamples, seed + 3)
     return RecursionDepthReport(
         shallow_label=shallow[0],
         deep_label=deep[0],

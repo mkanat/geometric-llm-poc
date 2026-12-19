@@ -15,6 +15,7 @@ from aro.train.train_lm import (
     build_matched_lm_pair,
     evaluate_lm,
     load_token_tensor,
+    measure_lm_sim_invariance,
     train_language_model,
 )
 from tests.tiny_corpus import write_tiny_corpus
@@ -31,12 +32,39 @@ _SAMPLE_TEXT = (
 ) * 60
 
 
+type _TorchGlobals = tuple[int, str, bool, bool, bool]
+
+
+def _torch_globals() -> _TorchGlobals:
+    matmul = torch.backends.cuda.matmul
+    return (
+        torch.get_num_threads(),
+        torch.get_float32_matmul_precision(),
+        bool(matmul.allow_tf32),
+        torch.backends.cudnn.allow_tf32,
+        bool(matmul.allow_bf16_reduced_precision_reduction),
+    )
+
+
+def _set_torch_globals(state: _TorchGlobals) -> None:
+    matmul = torch.backends.cuda.matmul
+    torch.set_num_threads(state[0])
+    torch.set_float32_matmul_precision(state[1])
+    matmul.allow_tf32 = state[2]
+    torch.backends.cudnn.allow_tf32 = state[3]
+    matmul.allow_bf16_reduced_precision_reduction = state[4]
+
+
 @pytest.fixture
-def restore_torch_threads() -> Iterator[None]:
-    """Training sets the global torch thread count; keep it from leaking into other tests."""
-    n = torch.get_num_threads()
-    yield
-    torch.set_num_threads(n)
+def relaxed_torch_globals() -> Iterator[_TorchGlobals]:
+    """Set non-strict process-wide torch settings for the test, then restore the originals."""
+    original = _torch_globals()
+    relaxed: _TorchGlobals = (2, "high", True, True, True)
+    _set_torch_globals(relaxed)
+    try:
+        yield relaxed
+    finally:
+        _set_torch_globals(original)
 
 
 @pytest.fixture(scope="module")
@@ -82,7 +110,6 @@ def _load_state(path: Path) -> dict[str, torch.Tensor]:
     return cast("dict[str, torch.Tensor]", payload["state_dict"])
 
 
-@pytest.mark.usefixtures("restore_torch_threads")
 def test_train_aro_fp64_is_sim_invariant_and_checkpointed(
     tmp_path: Path, lm_corpus: tuple[Path, Path]
 ) -> None:
@@ -116,7 +143,51 @@ def test_train_aro_fp64_is_sim_invariant_and_checkpointed(
     assert hist_json["final_val_loss"] == summary.final_val_loss
 
 
-@pytest.mark.usefixtures("restore_torch_threads")
+def test_training_restores_global_torch_settings(
+    tmp_path: Path,
+    lm_corpus: tuple[Path, Path],
+    relaxed_torch_globals: tuple[int, str, bool, bool, bool],
+) -> None:
+    summary = train_language_model(
+        _tiny_gpt(), "gpt", _lm_cfg(lm_corpus, tmp_path / "g.pt", steps=1)
+    )
+    assert math.isfinite(summary.final_val_loss)
+    assert _torch_globals() == relaxed_torch_globals
+
+
+def _tiny_aro(*, untie_output_emb: bool) -> AROLanguageModel:
+    _ = torch.default_generator.manual_seed(0)
+    return AROLanguageModel(
+        AROLMConfig(
+            vocab_size=64,
+            max_seq_len=16,
+            num_channels=6,
+            spatial_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=8,
+            readout_mode="alg_gap",
+            untie_output_emb=untie_output_emb,
+        )
+    ).to(dtype=torch.float64)
+
+
+@pytest.mark.parametrize("untie_output_emb", [False, True])
+def test_sim_invariance_covers_untied_readout_and_keeps_mode(
+    *, untie_output_emb: bool
+) -> None:
+    model = _tiny_aro(untie_output_emb=untie_output_emb)
+    if model.output_emb is not None:
+        # Untied tables start as copies; make the readout table genuinely distinct.
+        with torch.no_grad():
+            _ = model.output_emb.add_(torch.randn_like(model.output_emb))
+    ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(3))
+    for training in (True, False):
+        _ = model.train(training)
+        assert measure_lm_sim_invariance(model, ids) < 1e-10
+        assert model.training is training
+
+
 def test_train_gpt_is_deterministic_and_samples_prompts(
     tmp_path: Path, lm_corpus: tuple[Path, Path]
 ) -> None:

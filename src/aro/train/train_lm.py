@@ -654,6 +654,11 @@ class CudaGraphStepRunner:
 
     _static_xb: Tensor
     _static_yb: Tensor
+    _pin_xb_ring: list[Tensor]
+    _pin_yb_ring: list[Tensor]
+    _pin_events: list[torch.cuda.Event]
+    _pin_used: list[bool]
+    _pin_idx: int
     _static_first_loss: Tensor
     _static_accum_loss: Tensor | None
     _first_graph: torch.cuda.CUDAGraph
@@ -674,8 +679,20 @@ class CudaGraphStepRunner:
         self._grad_accum_steps = grad_accum_steps
         self._static_xb = sample_batch[0].clone()
         self._static_yb = sample_batch[1].clone()
-        self._pin_xb = torch.empty(sample_batch[0].shape, dtype=sample_batch[0].dtype, pin_memory=True)
-        self._pin_yb = torch.empty(sample_batch[1].shape, dtype=sample_batch[1].dtype, pin_memory=True)
+        # Ring of pinned staging buffers with per-slot CUDA completion events so the CPU
+        # can never overwrite a pinned buffer while an async H2D DMA from it is still in flight.
+        n_slots = max(4, grad_accum_steps + 2)
+        self._pin_xb_ring = [
+            torch.empty(sample_batch[0].shape, dtype=sample_batch[0].dtype, pin_memory=True)
+            for _ in range(n_slots)
+        ]
+        self._pin_yb_ring = [
+            torch.empty(sample_batch[1].shape, dtype=sample_batch[1].dtype, pin_memory=True)
+            for _ in range(n_slots)
+        ]
+        self._pin_events = [torch.cuda.Event() for _ in range(n_slots)]
+        self._pin_used = [False] * n_slots
+        self._pin_idx = 0
         scale = 1.0 / float(grad_accum_steps)
         dev = self._static_xb.device
         side = torch.cuda.Stream(device=dev)
@@ -708,17 +725,30 @@ class CudaGraphStepRunner:
             self._static_accum_loss = None
 
     def _copy_inputs(self, xb: Tensor, yb: Tensor) -> None:
-        # Stage host batches through reusable pinned buffers so H2D copy runs as true async DMA.
+        # Stage host batches through an event-guarded ring of pinned buffers so H2D copies
+        # stay asynchronous without risking CPU overwrites before DMA completion.
+        if xb.is_cuda and yb.is_cuda:
+            _ = self._static_xb.copy_(xb, non_blocking=True)
+            _ = self._static_yb.copy_(yb, non_blocking=True)
+            return
+        slot = self._pin_idx
+        self._pin_idx = (slot + 1) % len(self._pin_xb_ring)
+        if self._pin_used[slot]:
+            self._pin_events[slot].synchronize()
         if xb.is_cuda:
             _ = self._static_xb.copy_(xb, non_blocking=True)
         else:
-            _ = self._pin_xb.copy_(xb)
-            _ = self._static_xb.copy_(self._pin_xb, non_blocking=True)
+            pin_xb = self._pin_xb_ring[slot]
+            _ = pin_xb.copy_(xb)
+            _ = self._static_xb.copy_(pin_xb, non_blocking=True)
         if yb.is_cuda:
             _ = self._static_yb.copy_(yb, non_blocking=True)
         else:
-            _ = self._pin_yb.copy_(yb)
-            _ = self._static_yb.copy_(self._pin_yb, non_blocking=True)
+            pin_yb = self._pin_yb_ring[slot]
+            _ = pin_yb.copy_(yb)
+            _ = self._static_yb.copy_(pin_yb, non_blocking=True)
+        self._pin_events[slot].record(torch.cuda.current_stream(self._static_xb.device))
+        self._pin_used[slot] = True
 
     def forward_backward(self, xb: Tensor, yb: Tensor) -> Tensor:
         """Copy single batch into static GPU buffers, replay captured forward+backward, return loss."""

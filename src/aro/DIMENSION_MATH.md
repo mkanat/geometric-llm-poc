@@ -119,7 +119,7 @@ where $R(x)$ is achieved steady tokens/sec on the target GPU, $D_{\$}$ is traini
 
 ### 6.1 5-Way `150M` Dimension Sweep (`aro_dim_sweep_v1`)
 
-Matched `~150M` ARO-only sweep on `scaling_v4/sota_v4_21b` (`V=49,152`, `H=4`, `L=512`, `B_mu=64, GA=2`, `4,500` main + `500` WSD cooldown = `327.7M` tokens, `peak_lr=5e-3`, measured before generalizing the fused geometric FFN beyond `(8,16,64)`):
+Matched `~150M` ARO-only sweep on `scaling_v4/sota_v4_21b` (`V=49,152`, `H=4`, `T=512`, `B_mu=64, GA=2`, `4,500` main + `500` WSD cooldown = `327.7M` tokens, `peak_lr=5e-3`, measured before generalizing the fused geometric FFN beyond `(8,16,64)`):
 
 | Arm | Config (`C×N, K, L, d_s, FFN`) | `CN` | `CK / d_s` | Uncooled BPB | Cooled BPB | `tok/s` (sweep) | `M_logical` | PR (`ch0 / flat`) |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -134,7 +134,7 @@ Matched `~150M` ARO-only sweep on `scaling_v4/sota_v4_21b` (`V=49,152`, `H=4`, `
 *Key sweep takeaways:*
 - **Full QR frame (`K = N`) pays for itself:** `C` beats `D` by `-0.0023` uncooled / `-0.0032` cooled with `<0.6%` time difference and lower grad norms (`0.456` vs `0.565`).
 - **`N = 128` dominates `N = 64` per token:** ARO populated `125.7–126.8 / 128` spatial directions per channel; `C` (`6×128`) led every arm on equal-token quality.
-- **Dense FLOPs do not explain `E`'s `1.74×` speed lead over unfused `C`:** `E` does only `1.23%` fewer dense FLOPs/token (`899.2` vs `910.4` MFLOPs/tok). Along the path `C → B → A → E` (`-226.5 ms/update`), the gap decomposes into **43.6% depth/width (`14L×768 → 8L×1024`)**, **34.1% missing geometric FFN fusion on `N=128`**, and **22.4% wider `CN=768` readout/spatial stream**.
+- **Dense FLOPs do not explain `E`'s `1.74×` speed lead over unfused `C`:** `E` does only `1.23%` fewer dense FLOPs/token (`899.2` vs `910.4` MFLOPs/tok). Along the observed configuration path `C → B → A → E` (`-226.5 ms/update`), the accounting split is **43.6% depth/width (`14L×768 → 8L×1024`)**, **34.1% spatial reconfiguration + missing geometric FFN fusion (`B → A`, confounded across `C`, `N`, and fusion)**, and **22.4% wider `CN=768` readout/spatial stream (`C → B`)**.
 
 ### 6.2 Quality-per-H100-Hour Break-Even Rule
 
@@ -142,11 +142,11 @@ For a faster candidate $x$ vs a slower reference $y$ with equal-token gap $\Delt
 
 $$\Delta_{\mathrm{quality}} < s_x \ln\!\left(\frac{R_x}{R_y}\right).$$
 
-In `aro_dim_sweep_v1`, late-main slopes (steps `3,500–4,500`) were tightly clustered at $s \approx 0.078\text{–}0.080$ BPB per $e\times$ tokens. Against unfused `C` (`123.3k tok/s`), `E` (`214.9k tok/s`, `1.74×`) only needed $s > 0.0285$ to break even on its `+0.0158` cooled deficit (and already beat `C` at equal wall-clock time on the uncooled curve). Re-estimate $s_x$ at longer horizons (`3B+` tokens), where flatter slopes weight equal-token quality more heavily.
+In `aro_dim_sweep_v1`, late-main slopes (steps `3,500–4,500`) were tightly clustered at $s \approx 0.078\text{–}0.080$ BPB per $e\times$ tokens. Applying that late-main slope to cooled endpoints is a local extrapolation (not a measured equal-time run), and should be re-estimated at longer horizons (`3B+` tokens) where flatter slopes weight equal-token quality more heavily. Against unfused `C` (`123.3k tok/s`), `E` (`214.9k tok/s`, `1.74×`) only needed $s > 0.0285$ to break even on its `+0.0158` cooled deficit (and was already ahead of `C` at equal wall-clock seconds on the uncooled curve).
 
 ### 6.3 Measured H100 Verification of Generalized `(6, 12, 128)` Fused Geometric FFN
 
-Generalizing `kernels.py` / `_triton_ops.py` fused geometric FFN to `(6, 12, 128)` and `(4, 8, 128)` passed exact H100 forward/backward parity (`max_out_vs_fb = 1.24e-4` / `5.1e-5`, `max_grad_vs_fb = 4.67e-3` / `1.91e-3`, all finite, `1` fwd + `1` bwd kernel launch) and yielded the following single-segment H100 training numbers on `sota_v4_21b` (`L=512`, `B_mu=64, GA=2`, CUDA graphs, `tmp/geom_ffn_6x128_bench.json`):
+Generalizing `kernels.py` / `_triton_ops.py` fused geometric FFN to `(6, 12, 128)` and `(4, 8, 128)` passed H100 BF16-fallback parity (`max_out_vs_fb = 1.24e-4` / `5.1e-5`, `max_grad_vs_fb = 4.67e-3` / `1.91e-3`, all finite, `1` fwd + `1` bwd kernel launch; note that fused backward stores `g_vc` in BF16 like the original `(8, 16, 64)` kernel, whereas the fallback `_BF16Linear.backward()` returns FP32 `g_vc`). Single-segment H100 training throughput & peak VRAM on `sota_v4_21b` (`T=512`, `B_mu=64, GA=2`, CUDA graphs, `tmp/geom_ffn_6x128_bench.json`; throughput/VRAM only, equal training quality is verified by full sweeps):
 
 | Candidate | Config (`C×N, K, L, d_s, FFN`) | Geom FFN | Params | Steady `tok/s` | Speed vs Unfused `C` | Single-Seg Peak VRAM |
 |---|---|---|---:|---:|---:|---:|

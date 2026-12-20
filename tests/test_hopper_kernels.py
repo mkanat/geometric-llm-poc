@@ -45,6 +45,7 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
+from aro.train.train_lm import CudaGraphStepRunner
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -1660,9 +1661,11 @@ def test_fast_hopper_geom_block_generalized_shapes(  # noqa: PLR0914
     torch.testing.assert_close(so_fast, so_fb, rtol=1e-2, atol=5e-3)
     torch.testing.assert_close(xg_fast, xg_fb, rtol=2e-2, atol=1e-2)
     torch.testing.assert_close(sg_fast, sg_fb, rtol=2e-2, atol=1e-2)
-    # Mixed BF16 vs strict FP32 reference output parity.
+    # Mixed BF16 vs strict FP32 reference output parity (`so_fast` is BF16 under fast_hopper_mode).
+    assert so_fast.dtype == torch.bfloat16
+    assert so_fb.dtype == torch.bfloat16
     torch.testing.assert_close(xo_fast, xo_ref, rtol=3e-2, atol=3e-2)
-    torch.testing.assert_close(so_fast, so_ref, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(so_fast.float(), so_ref, rtol=3e-2, atol=3e-2)
     for (name, p_fb), (_, p_fast) in zip(
         blk_fb.named_parameters(), blk_fast.named_parameters(), strict=True
     ):
@@ -1670,3 +1673,165 @@ def test_fast_hopper_geom_block_generalized_shapes(  # noqa: PLR0914
         assert p_fast.grad is not None, name
         assert torch.isfinite(p_fast.grad).all(), name
         torch.testing.assert_close(p_fast.grad, p_fb.grad, rtol=2e-2, atol=1e-2, msg=name)
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
+@pytest.mark.parametrize("shape", [(8, 16, 64), (6, 12, 128), (4, 8, 128)])
+def test_fast_hopper_geom_block_tails_and_collinearity(  # noqa: PLR0914
+    shape: tuple[int, int, int],
+) -> None:
+    """Cover collinearity (w2=+/-w1), zero u/k, backward tails (1,3,5,17), scalar_dim=0, noncontiguous."""
+    num_ch, hid_ch, dim = shape
+    seed_all(909 + num_ch * 13 + dim)
+    dev = _triton_device()
+    for n_tok in (1, 3, 5, 17):
+        cfg0 = AROLayerConfig(
+            num_channels=num_ch,
+            n_heads=2,
+            head_channels=max(1, num_ch // 2),
+            hidden_channels=hid_ch,
+            scalar_dim=0,
+            scalar_mult=2,
+            causal=True,
+            gate_mode="algebraic",
+            scalar_ffn_activation="rational_silu",
+        )
+        blk_fb = GeometricEquivariantBlock(cfg0).to(dev)
+        blk_fast = GeometricEquivariantBlock(cfg0).to(dev)
+        with torch.no_grad():
+            if n_tok == 1:
+                _ = blk_fb.w2.copy_(blk_fb.w1)
+            elif n_tok == 3:
+                _ = blk_fb.w2.copy_(-blk_fb.w1)
+            elif n_tok == 5:
+                _ = blk_fb.w1.zero_()
+            else:
+                _ = blk_fb.w2.zero_()
+        _ = blk_fast.load_state_dict(blk_fb.state_dict())
+
+        x0 = torch.randn(n_tok, 1, num_ch, dim, device=dev).transpose(0, 1) * 0.5
+        gx = torch.randn_like(x0).transpose(0, 1).contiguous().transpose(0, 1)
+        x_fb = x0.clone().requires_grad_()
+        with kernels.fast_hopper_mode(), geom_block_fusion_mode(enabled=False):
+            xo_fb, so_fb = blk_fb.forward(x_fb, None)
+            assert so_fb is None
+            backward_loss((xo_fb * gx).sum())
+        reset_triton_launch_counts()
+        x_fast = x0.clone().requires_grad_()
+        with kernels.fast_hopper_mode(), geom_block_fusion_mode(enabled=True):
+            xo_fast, so_fast = blk_fast.forward(x_fast, None)
+            assert so_fast is None
+            backward_loss((xo_fast * gx).sum())
+        counts = get_triton_launch_counts()
+        assert (counts["geom_block_fwd"], counts["geom_block_bwd"]) == (1, 1)
+        assert x_fast.grad is not None
+        assert x_fb.grad is not None
+        assert torch.isfinite(xo_fast).all()
+        assert torch.isfinite(x_fast.grad).all()
+        torch.testing.assert_close(xo_fast, xo_fb, rtol=2e-2, atol=1e-2)
+        torch.testing.assert_close(x_fast.grad, x_fb.grad, rtol=3e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
+@pytest.mark.parametrize("shape", [(8, 16, 64), (6, 12, 128), (4, 8, 128)])
+def test_fast_hopper_geom_block_mixed_sim_equivariance(  # noqa: PLR0914
+    shape: tuple[int, int, int],
+) -> None:
+    """Mixed-precision Sim(N) equivariance on well-conditioned points (rot+refl+scale+shift)."""
+    num_ch, hid_ch, dim = shape
+    seed_all(955 + num_ch * 13 + dim)
+    dev = _triton_device()
+    cfg_s = AROLayerConfig(
+        num_channels=num_ch,
+        n_heads=2,
+        head_channels=max(1, num_ch // 2),
+        hidden_channels=hid_ch,
+        scalar_dim=32,
+        scalar_mult=2,
+        causal=True,
+        gate_mode="algebraic",
+        scalar_ffn_activation="rational_silu",
+    )
+    blk = GeometricEquivariantBlock(cfg_s).to(dev).eval()
+    x_base = torch.randn(2, 7, num_ch, dim, device=dev)
+    s_base = torch.randn(2, 7, 32, device=dev)
+    rot = random_orthogonal(
+        dim,
+        include_reflection=True,
+        device=torch.device("cpu"),
+        generator=torch.Generator(device="cpu").manual_seed(31),
+    ).to(dev)
+    lam = 7.5
+    shift = torch.randn(1, 1, 1, dim, device=dev) * 25.0
+    x_sim = (x_base * lam) @ rot.T + shift
+    with torch.no_grad(), kernels.fast_hopper_mode(), geom_block_fusion_mode(enabled=True):
+        xo_base, so_base = blk.forward(x_base, s_base)
+        xo_sim, so_sim = blk.forward(x_sim, s_base)
+    assert so_base is not None
+    assert so_sim is not None
+    torch.testing.assert_close(xo_sim, (xo_base * lam) @ rot.T + shift, rtol=3e-2, atol=5e-1)
+    torch.testing.assert_close(so_sim.float(), so_base.float(), rtol=3e-2, atol=5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_cuda_graph_step_runner_pinned_ring_no_race() -> None:  # noqa: PLR0914
+    """Replaying many distinct CPU microbatches without sync must match eager exactly."""
+    seed_all(777)
+    dev = torch.device("cuda")
+    vocab, dim, bsz, seq_len, grad_accum = 64, 128, 16, 32, 2
+    emb = torch.nn.Embedding(vocab, dim, device=dev)
+    proj1 = torch.nn.Linear(dim, dim * 4, device=dev)
+    proj2 = torch.nn.Linear(dim * 4, vocab, device=dev)
+    model_g = torch.nn.Sequential(emb, proj1, torch.nn.SiLU(), proj2)
+    model_e = copy.deepcopy(model_g)
+
+    def _loss(m: torch.nn.Module, xb: Tensor, yb: Tensor) -> Tensor:
+        logits = cast("Tensor", m(xb))
+        return torch.nn.functional.cross_entropy(logits.reshape(-1, vocab), yb.reshape(-1))
+
+    opt_g = torch.optim.SGD(model_g.parameters(), lr=0.01)
+    sample = (
+        torch.randint(0, vocab, (bsz, seq_len), device=dev),
+        torch.randint(0, vocab, (bsz, seq_len), device=dev),
+    )
+    runner = CudaGraphStepRunner(
+        lambda xb, yb: _loss(model_g, xb, yb),
+        opt_g,
+        sample,
+        grad_accum_steps=grad_accum,
+    )
+    # Build 12 distinct CPU steps (24 microbatches), exceeding the pinned ring size, and queue back-to-back.
+    steps = [
+        [
+            (
+                torch.randint(0, vocab, (bsz, seq_len), dtype=torch.long),
+                torch.randint(0, vocab, (bsz, seq_len), dtype=torch.long),
+            )
+            for _ in range(grad_accum)
+        ]
+        for _ in range(12)
+    ]
+    graph_losses: list[Tensor] = []
+    # Queue extra work on GPU before replaying so CPU races ahead of the stream.
+    burn = torch.randn((1024, 1024), device=dev)
+    _ = burn @ burn @ burn
+    for microbatches in steps:
+        graph_losses.append(runner.forward_backward_accum(microbatches))
+    torch.cuda.synchronize(dev)
+
+    # Compare the final step's gradients and every step's loss against eager execution.
+    eager_losses: list[Tensor] = []
+    for microbatches in steps:
+        model_e.zero_grad(set_to_none=True)
+        tot = torch.zeros((), device=dev)
+        for xb, yb in microbatches:
+            loss_i = _loss(model_e, xb.to(dev), yb.to(dev)) / float(grad_accum)
+            backward_loss(loss_i)
+            tot += loss_i.detach()
+        eager_losses.append(tot)
+    for gl, el in zip(graph_losses, eager_losses, strict=True):
+        torch.testing.assert_close(gl, el, rtol=1e-5, atol=1e-5)
+    for p_g, p_e in zip(model_g.parameters(), model_e.parameters(), strict=True):
+        assert p_g.grad is not None
+        assert p_e.grad is not None
+        torch.testing.assert_close(p_g.grad, p_e.grad, rtol=1e-4, atol=1e-4)

@@ -1,19 +1,18 @@
-"""Standard public benchmark evaluator for ARO-WF checkpoints (strict FP32).
+"""Standard public benchmark evaluator for ARO checkpoints (strict FP32).
 
-Scores any ARO-WF master checkpoint on the standard small-LLM public eval suite:
+Scores any ARO master checkpoint on the standard small-LLM public eval suite:
   - LAMBADA (OpenAI test): exact greedy final-word accuracy, NLL, PPL, UTF-8 BPB
   - HellaSwag (val), PIQA (val), ARC-Easy (test), ARC-Challenge (test),
     SciQ (test), WinoGrande (val): acc, byte-normalized acc_norm, gold UTF-8 BPB
-  - WikiText-103 (raw test): matched-target zero-shot UTF-8 BPB, NLL, and PPL
-    Optional task pg19 reads scaling_v1/pg19_eval/long_docs.json with tokenizer_sha256
-    in each book or adjacent manifest.json. L counts tokens before the first tail target.
-    across L in {128, 256, 512, 1024} (Witness ON & OFF when the static session supports it)
+  - WikiText-103 (raw test): matched-target zero-shot UTF-8 BPB, NLL, and PPL across L
+  - Optional task `pg19`: reads `scaling_v1/pg19_eval/long_docs.json` with `tokenizer_sha256`
+    in each book or adjacent `manifest.json` (`L` counts tokens before the first tail target).
 
 Usage:
   uv run modal run src/aro/train/public_eval.py \
-    --checkpoint phase3/stage7_150m/rf-s42-v5/bf16_b/artifacts/1d43cf911beb4b08b7b690ef5a7aac07/43950/master.pt \
-    --checkpoint-sha256 ffd4e0c866f614a8d41e1a1c24614e36e5e0f99a3b3a766c358e88bb207ec278 \
-    --run-id rf-s42-v5-180m
+    --checkpoint <run_rel_path>/checkpoint.pt \
+    --tokenizer scaling_v4/sota_v4_21b/tokenizer.json \
+    --run-id aro-arm-c-eval
 """
 
 from __future__ import annotations
@@ -162,7 +161,7 @@ def score_long_context(  # noqa: PLR0913
     return tuple(out)
 
 
-DEFAULT_TOKENIZER_REL = "scaling_v3/tokenizer_p3_fineweb_4096.json"
+DEFAULT_TOKENIZER_REL = "scaling_v4/sota_v4_21b/tokenizer.json"
 DEFAULT_TASKS: tuple[str, ...] = (
     "lambada_openai",
     "hellaswag",
@@ -598,11 +597,7 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
     task: str = "wikitext103",
     predictions_out: list[JsonObject] | None = None,
 ) -> JsonObject:
-    """Matched-target zero-shot long-context BPB/NLL/PPL.
-
-    Witness OFF metrics are reported for witness models with a static session and are None
-    otherwise.
-    """
+    """Matched-target zero-shot long-context BPB/NLL/PPL across `lengths`."""
     return _evaluate_long_ids(
         model,
         tok,
@@ -932,7 +927,7 @@ def _load_verified_tokenizer(
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
     tok_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
     if (
-        tokenizer_rel == DEFAULT_TOKENIZER_REL
+        tokenizer_rel == "scaling_v3/tokenizer_p3_fineweb_4096.json"
         and tok_sha != FINEWEB_BLOCK_ZERO.tokenizer_sha256
     ):
         msg = "unexpected pinned FineWeb tokenizer SHA"

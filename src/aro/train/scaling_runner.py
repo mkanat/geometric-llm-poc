@@ -1,14 +1,12 @@
-"""Resumable WSD scaling-study runner, validated job specs, and geometric N-sweep controls.
+"""Resumable WSD scaling runner, validated job specs, and deterministic ARO training controls.
 
-Implements P0 training prerequisites (`src/aro/SCALING.md` & `tmp/aro-scaling-plan.md`):
-  - Canonical Phase 1 ARO (`aro_b`, `aro_w`, `aro_c`) and matched GPT model ladders.
-  - Strict payload validation (rejects unknown keys).
-  - Separated RNG streams (`emb_seed`, `body_seed`, `aux_seed`) so varying `spatial_dim` (`N`)
-    preserves bitwise-identical initial body weights, plus explicit body copy and exact
-    isometric lifting (`N -> N' > N`).
+Provides:
+  - Strict payload validation (`ScalingJobSpec`, rejecting unknown keys).
+  - Separated RNG streams (`emb_seed`, `body_seed`) so varying `spatial_dim` (`N`) preserves
+    bitwise-identical initial body weights (`aux_seed` kept for backwards payload compatibility).
   - Resumable Warmup-Stable-Decay (WSD) training segments with independent cooldown forks,
-    deterministic sequential packed-window reading, multi-microbatch CUDA Graph gradient
-    accumulation, full 16-field restart checkpoints, and lightweight inference milestones.
+    deterministic strided/packed window reading, multi-microbatch CUDA Graph gradient
+    accumulation, full restart checkpoints, strict FP32 dev telemetry, and inference milestones.
   - Pre-launch cost admission checks with 1.20x safety reserve.
 """
 
@@ -30,7 +28,7 @@ from aro.geometry import (
     measure_embedding_geometry,
     prewarm_static_geometry_cache,
 )
-from aro.kernels import fast_hopper_enabled, fast_hopper_mode
+from aro.kernels import aro_runtime_mode, fast_hopper_enabled, fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import (
     ModelOptimizerConfig,
@@ -56,6 +54,7 @@ from aro.train.train_lm import (
     compile_lm_forward,
     cpu_state_dict,
     eager_accum_step,
+    is_wsd_stable_step,
     load_block_manifest,
     load_token_tensor,
     make_lm_loss_fn,
@@ -277,7 +276,7 @@ def init_scaling_model(spec: ScalingJobSpec) -> AROLanguageModel:
     # varying `spatial_dim` preserves bitwise-identical initial body weights whenever `K` is fixed.
     cfg = AROLMConfig.from_dict(spec.model_cfg)
     ref_cfg = dict(spec.model_cfg)
-    ref_cfg["spatial_dim"] = cfg.emergent_frame_dim
+    ref_cfg["spatial_dim"] = cfg.resolved_frame_dim
     seed_all(spec.resolved_body_seed)
     body_ref = AROLanguageModel(AROLMConfig.from_dict(ref_cfg))
 
@@ -654,7 +653,7 @@ def execute_step_update(
         rt.graph_runner is not None
         and spec.fast_hopper
         and rt.eager_opt_steps_done >= 2
-        and lr_now == spec.peak_lr
+        and is_wsd_stable_step(step_idx, rt.schedule)
     )
     if can_replay_update:  # pragma: no cover - CUDA Graph optimizer replay on Hopper
         if rt.update_graph is None:
@@ -721,13 +720,16 @@ def _maybe_log_and_checkpoint(
         train_loss, grad_norm, clipped_interval, max_gn_interval = _sync_interval_telemetry(
             st, loss_t, grad_norm_t
         )
-        st.dev_nll = packed_dev_nll(
-            rt.model,
-            rt.dev_data,
-            n_batches=spec.eval_batches * spec.grad_accum_steps,
-            batch_size=spec.microbatch_size,
-            seq_len=spec.seq_len,
-        )
+        # Always evaluate dev NLL/BPB in strict reference FP32 so fast_hopper telemetry
+        # matches strict evaluation runs without mixed-precision drift.
+        with highest_precision_scope(), aro_runtime_mode("reference"):
+            st.dev_nll = packed_dev_nll(
+                rt.model,
+                rt.dev_data,
+                n_batches=spec.eval_batches * spec.grad_accum_steps,
+                batch_size=spec.microbatch_size,
+                seq_len=spec.seq_len,
+            )
         st.dev_bpb = compute_bpb(st.dev_nll, rt.manifest.dev.num_tokens, rt.manifest.dev.num_utf8_bytes)
         tps = float(steps_since_eval * spec.microbatch_size * spec.grad_accum_steps * spec.seq_len) / max(
             1e-6, time.perf_counter() - last_eval_t

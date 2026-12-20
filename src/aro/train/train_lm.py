@@ -262,7 +262,7 @@ class StridedBlockReader:
             with path.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != block.binary_sha256:
                     raise ValueError(f"Block {block_id} SHA-256 mismatch")
-            data = load_token_tensor(path)
+            data = load_token_tensor(path, token_dtype="uint16")  # noqa: S106
             if block_id and int(data[0]) != 0:
                 raise ValueError("Appended block must begin with EOD, never resume a truncated document")
             self._mapped[block_id] = data
@@ -368,6 +368,17 @@ def wsd_lr(step: int, sched: WsdSchedule) -> float:
         return sched.peak_lr
     progress = min(1.0, float(step - sched.cooldown_start_step + 1) / float(sched.cooldown_steps))
     return sched.peak_lr + (sched.min_lr - sched.peak_lr) * progress
+
+
+def is_wsd_stable_step(step: int, sched: WsdSchedule) -> bool:
+    """Return whether `step` lies in the constant-LR stable phase of `sched`."""
+    if step < sched.warmup_steps:
+        return False
+    return (
+        sched.cooldown_start_step is None
+        or step < sched.cooldown_start_step
+        or sched.cooldown_steps <= 0
+    )
 
 
 def is_log_prob_model(model: AROLanguageModel) -> bool:

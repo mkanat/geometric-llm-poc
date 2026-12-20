@@ -42,6 +42,7 @@ from aro._triton_ops import (
 )
 from aro.geometry import (
     cached_arange_1,
+    cached_eye_bool,
     causal_prefix_rms_scale,
     rational_sigmoid,
     safe_div,
@@ -107,6 +108,10 @@ class _AutogradCtx(Protocol):
     def save_for_backward(self, *tensors: Tensor) -> None: ...
 
 
+class _GeomBlockBwdCtx(_AutogradCtx, Protocol):
+    mixed: bool
+
+
 class _FlashAlgAttnBwdCtx(_AutogradCtx, Protocol):
     log2_power: int
 
@@ -161,15 +166,15 @@ def fast_hopper_enabled() -> bool:
 
 @contextmanager
 def fast_hopper_mode() -> Generator[None]:
-    """Scope mixed training to model compilation, optimizer construction and updates.
+    """Scope selective-BF16 training to model compilation, optimizer construction, and updates.
 
-    Backend flags are process-wide. Use a dedicated training process and leave
-    this scope before strict evaluation. Model and optimizer storage stays FP32.
+    All remaining FP32 matmuls (spatial points, emergent frame QR, role shifts, readout) stay
+    at `"highest"` precision without TF32; selective BF16 happens only through the explicit
+    `_BF16Linear`, `_BF16Bmm`, `_BF16RationalFFN`, and Hopper Triton kernels. Model and
+    optimizer storage stay FP32. Leave this scope before strict evaluation.
     """
-    precision = torch.get_float32_matmul_precision()
     matmul = torch.backends.cuda.matmul
     reduced = matmul.allow_bf16_reduced_precision_reduction
-    tf32 = torch.backends.cudnn.allow_tf32
     env = {"TRITON_DEFAULT_FP_FUSION": "1", "TORCHINDUCTOR_NUMERICS": "default"}
     saved = {key: os.environ.get(key) for key in env}
     config = importlib.import_module("torch._inductor.config")
@@ -177,8 +182,6 @@ def fast_hopper_mode() -> Generator[None]:
     token = FAST_HOPPER.set(True)
     try:
         os.environ.update(env)
-        torch.set_float32_matmul_precision("high")
-        torch.backends.cudnn.allow_tf32 = True
         matmul.allow_bf16_reduced_precision_reduction = False
         with (
             patch({"numerics": "default", "triton.enable_fp_fusion": True}),
@@ -190,9 +193,7 @@ def fast_hopper_mode() -> Generator[None]:
             yield
     finally:
         FAST_HOPPER.reset(token)
-        torch.set_float32_matmul_precision(precision)
         matmul.allow_bf16_reduced_precision_reduction = reduced
-        torch.backends.cudnn.allow_tf32 = tf32
         for key, value in saved.items():
             if value is None:
                 _ = os.environ.pop(key, None)
@@ -741,12 +742,14 @@ def _impl_geom_equiv_block_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     res_alpha: torch.Tensor,
     dg1_2d: torch.Tensor,
     dg2_2d: torch.Tensor,
+    mixed: bool,  # noqa: FBT001
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     _record_triton_launch("geom_block_fwd")
+    vc_op = vc_3d.bfloat16().contiguous() if mixed else vc_3d.contiguous()
     return launch_geom_equiv_block_fwd(
         (
             x_3d.contiguous(),
-            vc_3d.contiguous(),
+            vc_op,
             w1.contiguous(),
             w2.contiguous(),
             w3.contiguous(),
@@ -757,7 +760,6 @@ def _impl_geom_equiv_block_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
             dg1_2d.contiguous(),
             dg2_2d.contiguous(),
         ),
-        has_dg=True,
     )
 
 
@@ -773,8 +775,9 @@ def _fake_geom_equiv_block_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     res_alpha: Tensor,
     dg1_2d: Tensor,
     dg2_2d: Tensor,
+    mixed: bool,  # noqa: FBT001
 ) -> tuple[Tensor, Tensor, Tensor]:
-    _ = (vc_3d, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d)
+    _ = (vc_3d, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d, mixed)
     n_tok = x_3d.shape[0]
     hid_ch = w1.shape[0]
     return x_3d.new_empty(x_3d.shape), x_3d.new_empty((n_tok, hid_ch)), x_3d.new_empty((n_tok, hid_ch))
@@ -792,10 +795,9 @@ def _impl_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     dg1_2d: torch.Tensor,
     dg2_2d: torch.Tensor,
     gx_out_3d: torch.Tensor,
-    g_cos_2d: torch.Tensor,
-    g_nu_2d: torch.Tensor,
-    has_g_cos: bool,  # noqa: FBT001
-    has_g_nu: bool,  # noqa: FBT001
+    g_cos_2d: torch.Tensor | None,
+    g_nu_2d: torch.Tensor | None,
+    mixed: bool,  # noqa: FBT001
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -809,9 +811,10 @@ def _impl_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     torch.Tensor,
 ]:
     _record_triton_launch("geom_block_bwd")
+    vc_op = vc_3d.bfloat16().contiguous() if mixed else vc_3d.contiguous()
     return launch_geom_equiv_block_bwd(
         (
-            vc_3d.contiguous(),
+            vc_op,
             w1.contiguous(),
             w2.contiguous(),
             w3.contiguous(),
@@ -822,12 +825,7 @@ def _impl_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
             dg1_2d.contiguous(),
             dg2_2d.contiguous(),
         ),
-        (
-            gx_out_3d,
-            g_cos_2d if has_g_cos else None,
-            g_nu_2d if has_g_nu else None,
-        ),
-        has_dg=True,
+        (gx_out_3d, g_cos_2d, g_nu_2d),
     )
 
 
@@ -843,14 +841,13 @@ def _fake_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     dg1_2d: Tensor,
     dg2_2d: Tensor,
     gx_out_3d: Tensor,
-    g_cos_2d: Tensor,
-    g_nu_2d: Tensor,
-    has_g_cos: bool,  # noqa: FBT001
-    has_g_nu: bool,  # noqa: FBT001
+    g_cos_2d: Tensor | None,
+    g_nu_2d: Tensor | None,
+    mixed: bool,  # noqa: FBT001
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    _ = (gx_out_3d, g_cos_2d, g_nu_2d, has_g_cos, has_g_nu)
+    _ = (gx_out_3d, g_cos_2d, g_nu_2d, mixed)
     return (
-        vc_3d.new_empty(vc_3d.shape),
+        torch.empty(vc_3d.shape, device=vc_3d.device, dtype=torch.float32),
         w1.new_empty(w1.shape),
         w2.new_empty(w2.shape),
         w3.new_empty(w3.shape),
@@ -876,15 +873,15 @@ _OP_GEOM_BLOCK_BWD = cast(
 def _setup_geom_equiv_block(  # pragma: no cover
     ctx: object,
     inputs: tuple[
-        Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor
+        Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, bool
     ],
     output: tuple[Tensor, Tensor, Tensor],
 ) -> None:
     _ = output
-    _, vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = inputs
-    cast("_AutogradCtx", ctx).save_for_backward(
-        vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d
-    )
+    _, vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d, mixed = inputs
+    state = cast("_GeomBlockBwdCtx", ctx)
+    state.save_for_backward(vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d)
+    state.mixed = mixed
 
 
 def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
@@ -904,11 +901,11 @@ def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
     Tensor,
     Tensor,
     Tensor,
+    None,
 ]:
-    vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = cast(
-        "_AutogradCtx", ctx
-    ).saved_tensors
-    eff_gx = torch.zeros_like(vc_3d) if g_x_out is None else g_x_out
+    state = cast("_GeomBlockBwdCtx", ctx)
+    vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = state.saved_tensors
+    eff_gx = torch.zeros_like(vc_3d, dtype=torch.float32) if g_x_out is None else g_x_out
     g_vc, g_w1, g_w2, g_w3, g_g1w, g_g1b, g_g2w, g_ra, g_dg1, g_dg2 = _OP_GEOM_BLOCK_BWD(
         vc_3d,
         w1,
@@ -921,10 +918,9 @@ def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
         dg1_2d,
         dg2_2d,
         eff_gx,
-        g1_w if g_cos is None else g_cos,
-        g1_w if g_nu is None else g_nu,
-        g_cos is not None,
-        g_nu is not None,
+        g_cos,
+        g_nu,
+        state.mixed,
     )
     return (
         g_x_out,
@@ -938,6 +934,7 @@ def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
         g_ra.reshape_as(res_alpha),
         g_dg1,
         g_dg2,
+        None,
     )
 
 
@@ -1023,10 +1020,7 @@ def try_fused_geom_equiv_block(  # noqa: PLR0914
         return None
     if dg1.shape != (bsz, seq_len, hid_ch) or dg2.shape != (bsz, seq_len, hid_ch):  # pragma: no cover
         return None
-    if fast_hopper_enabled():  # pragma: no cover
-        # Eligibility admits only `_HOPPER_GEOM_BLOCK_DIMS` here. Round only the centered channel
-        # operands; the residual and all geometric statistics remain FP32, including centering.
-        vc = vc.bfloat16()
+    mixed = fast_hopper_enabled()  # pragma: no cover
     x_out_3d, cos_2d, nu_2d = _OP_GEOM_BLOCK_FWD(  # pragma: no cover
         x.reshape(bsz * seq_len, num_ch, dim_n),
         vc.reshape(bsz * seq_len, num_ch, dim_n),
@@ -1039,6 +1033,7 @@ def try_fused_geom_equiv_block(  # noqa: PLR0914
         res_alpha.reshape(()),
         dg1.reshape(bsz * seq_len, hid_ch),
         dg2.reshape(bsz * seq_len, hid_ch),
+        mixed,
     )
     return (  # pragma: no cover
         x_out_3d.reshape(bsz, seq_len, num_ch, dim_n),
@@ -1142,7 +1137,7 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     g_v_agg: torch.Tensor,
     g_md: torch.Tensor,
     g_md2: torch.Tensor,
-    starts: torch.Tensor,
+    starts: torch.Tensor | None,
     log2_power: int,
 ) -> tuple[
     torch.Tensor,
@@ -1181,7 +1176,7 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
         ),
         (g_s_agg.contiguous(), g_v_agg.contiguous(), g_md.contiguous(), g_md2.contiguous()),
         log2_power=log2_power,
-        starts=starts if starts.numel() else None,
+        starts=starts,
     )
 
 
@@ -1208,7 +1203,7 @@ def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     g_v_agg: Tensor,
     g_md: Tensor,
     g_md2: Tensor,
-    starts: torch.Tensor,
+    starts: torch.Tensor | None,
     log2_power: int,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     _ = (
@@ -1306,8 +1301,29 @@ def _setup_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
         d2_min,
         z_out,
         k_min,
-        starts if starts is not None else u_c.new_empty(0),
     )
+    if starts is not None:
+        state.save_for_backward(
+            u_c,
+            r_pos,
+            d_scale_m,
+            sq_c,
+            sk_c,
+            sv,
+            v_vec,
+            beta,
+            gamma_t,
+            tau,
+            lam_s,
+            s_agg,
+            v_agg,
+            mean_d,
+            mean_d2,
+            d2_min,
+            z_out,
+            k_min,
+            starts,
+        )
     state.log2_power = log2_power
 
 
@@ -1336,6 +1352,7 @@ def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
     None,
 ]:
     state = cast("_FlashAlgAttnBwdCtx", ctx)
+    saved = state.saved_tensors
     (
         u_c,
         r_pos,
@@ -1355,8 +1372,8 @@ def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
         d2_min,
         z_out,
         k_min,
-        starts,
-    ) = state.saved_tensors
+    ) = saved[:18]
+    starts = saved[18] if len(saved) > 18 else None
     eff_gs = torch.zeros_like(s_agg) if g_s_agg is None else g_s_agg
     eff_gv = torch.zeros_like(v_agg) if g_v_agg is None else g_v_agg
     eff_gmd = torch.zeros_like(mean_d) if g_md is None else g_md
@@ -1479,7 +1496,7 @@ def try_fused_flash_alg_attention(  # noqa: PLR0914
     u_16 = u_c.bfloat16().contiguous()  # pragma: no cover
     sv_16 = sv.bfloat16().contiguous()  # pragma: no cover
     v_16 = v_vec.bfloat16().contiguous()  # pragma: no cover
-    if not hopper_staged(u_16, sq_16, sv_16, v_16, bipolar=True, subquad=True, mixed=True):  # pragma: no cover
+    if not hopper_staged(u_16, sq_16, sv_16, v_16):  # pragma: no cover
         return None
     s_agg, v_agg, mean_d, mean_d2, _, _, _ = _OP_FLASH_ALG_ATTN_FWD(  # pragma: no cover
         u_16,
@@ -1578,6 +1595,20 @@ def mixed_attention_product(left: Tensor, right: Tensor) -> Tensor:
     """Multiply head batches with BF16 operands and FP32 output and FP32 input gradients."""
     result = cast("Callable[..., Tensor]", _BF16Bmm.apply)(left, right)
     return result.view(*left.shape[:-1], right.shape[-1])
+
+
+def mixed_metric_dist_sq(q: Tensor, k: Tensor | None = None) -> Tensor:
+    """Dense mixed-precision fallback for masked attention, using the same origin as staged Flash."""
+    origin = q[..., :1, :, :].detach()
+    left = (q - origin).flatten(-2).bfloat16()
+    right = left if k is None else (k - origin).flatten(-2).bfloat16()
+    q2 = left.float().square().sum(-1)
+    k2 = q2 if k is None else right.float().square().sum(-1)
+    dot = mixed_attention_product(left, right.transpose(-1, -2))
+    dist = (q2.unsqueeze(-1) + k2.unsqueeze(-2) - 2.0 * dot).clamp_min(0.0)
+    if k is None:
+        return dist.masked_fill(cached_eye_bool(q2.shape[-1], q.device), 0.0)
+    return dist
 
 
 class _BF16Linear(torch.autograd.Function):
@@ -1685,24 +1716,24 @@ def rational_swiglu_packed(ab: Tensor) -> Tensor:
 
 
 class _BF16RationalFFN(torch.autograd.Function):  # pragma: no cover
-    """Fuse GEMM operand casts into the gate stores without rounding the incoming gate gradient."""
+    """Fused BF16-activation rational SwiGLU FFN keeping master weight and input grads in FP32."""
 
     @staticmethod
     @override
     def forward(ctx: _AutogradCtx, x: Tensor, w12: Tensor, w3: Tensor) -> Tensor:
         _require_fp32_reduction(x)
         x16, w12_16, w3_16 = x.bfloat16(), w12.bfloat16(), w3.bfloat16()
-        ab = torch.mm(x16, w12_16.T) if fast_hopper_enabled() else _bf16_mm(x16, w12_16.T)
+        ab = torch.mm(x16, w12_16.T)
         hidden = _OP_RATIONAL_FWD(ab, True)  # noqa: FBT003
         ctx.save_for_backward(x16, w12_16, w3_16, ab, hidden)
-        return torch.mm(hidden, w3_16.T) if ab.dtype == torch.bfloat16 else _bf16_mm(hidden, w3_16.T)
+        return torch.mm(hidden, w3_16.T)
 
     @staticmethod
     @override
     def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         x16, w12_16, w3_16, ab, hidden = ctx.saved_tensors
         dy = grad_outputs[0].bfloat16()
-        dh = torch.mm(dy, w3_16) if ab.dtype == torch.bfloat16 else _bf16_mm(dy, w3_16)
+        dh = torch.mm(dy, w3_16)
         dab = _OP_RATIONAL_BWD(ab, dh, True)  # noqa: FBT003
         return _bf16_mm(dab, w12_16), _bf16_mm(dab.T, x16), _bf16_mm(dy.T, hidden)
 

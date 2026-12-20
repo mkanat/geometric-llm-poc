@@ -240,7 +240,7 @@ def test_fused_hopper_geometry() -> None:  # noqa: PLR0914
         return torch.randn(shape, device=_DEVICE, generator=gen) * 0.2
 
     x = sample(3, 8, 64)
-    vc = sample(3, 8, 64).bfloat16()
+    vc = sample(3, 8, 64)
     vc[0] = 0
     params = (
         sample(16, 8),
@@ -256,8 +256,9 @@ def test_fused_hopper_geometry() -> None:  # noqa: PLR0914
     grads = sample(3, 8, 64), sample(3, 16), sample(3, 16)
     for t in (vc, *params):
         _ = t.requires_grad_()
-    actual = kernels._OP_GEOM_BLOCK_FWD(x, vc, *params)  # pyright: ignore[reportPrivateUsage]
+    actual = kernels._OP_GEOM_BLOCK_FWD(x, vc, *params, True)  # pyright: ignore[reportPrivateUsage]  # noqa: FBT003
     back = torch.autograd.grad(actual, (vc, *params), grads)
+    assert back[0].dtype == torch.float32
     w1, w2, w3, a, b, c, scale, dg1, dg2 = params
 
     def project(w: Tensor, v: Tensor) -> Tensor:

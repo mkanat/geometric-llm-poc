@@ -22,28 +22,25 @@ from torch import nn
 from torch.nn import functional as fn
 
 from aro.geometry import (
-    EmergentSpatialFrame,
+    ReadoutFrame,
     alg_gap_log_probs,
     alg_gap_nll,
     alg_gap_weights,
     alg_positive,
     alg_tanh,
     build_emergent_spatial_frame,
-    causal_centroid,
+    causal_centered,
+    check_temperature,
+    document_starts,
     frame_role_axes,
     inv_alg_positive,
     safe_div,
+    vocab_d2_hat,
     work_float_dtype,
     zero_sum_contrast_matrix,
 )
-from aro.inference import (
-    StaticInferenceSession,
-    check_temperature,
-    document_starts,
-    vocab_d2_hat,
-)
 from aro.kernels import (
-    document_mean,
+    document_center,
     fast_hopper_enabled,
     get_aro_runtime_mode,
     is_non_compiler_dispatch_active,
@@ -59,6 +56,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
 
     from torch import Tensor
+
+    from aro.geometry import EmergentSpatialFrame
 
 # Retired config knobs serialized by historical production checkpoints (must match fixed value).
 _RETIRED_CONFIG_KEYS: dict[str, object] = {
@@ -112,7 +111,11 @@ _RETIRED_CONFIG_KEYS: dict[str, object] = {
 
 @dataclass(frozen=True, slots=True)
 class AROLMConfig:
-    """Hyperparameters for `AROLanguageModel` (defaults to the Arm C equation of record)."""
+    """Hyperparameters for `AROLanguageModel`.
+
+    Field defaults match Arm C's spatial geometry (`6x128, K=128, 14L, H=4, d=768`);
+    call `AROLMConfig.arm_c()` for the exact 151M equation-of-record widths (`f=2688, m=96`).
+    """
 
     vocab_size: int
     max_seq_len: int = 2048
@@ -128,6 +131,31 @@ class AROLMConfig:
     attn_log2_power: int = 4
     readout_log2_power: int = 7
     eod_token_id: int | None = 0
+
+    @classmethod
+    def arm_c(
+        cls,
+        *,
+        vocab_size: int = 49_152,
+        max_seq_len: int = 2048,
+        eod_token_id: int | None = 0,
+    ) -> AROLMConfig:
+        """Return the exact 151M Arm C equation-of-record configuration."""
+        return cls(
+            vocab_size=vocab_size,
+            max_seq_len=max_seq_len,
+            num_channels=6,
+            spatial_dim=128,
+            emergent_frame_dim=128,
+            n_layers=14,
+            n_heads=4,
+            scalar_dim=768,
+            scalar_ffn_hidden_dims=(2688,) * 14,
+            scalar_metric_head_dims=(96,) * 14,
+            attn_log2_power=4,
+            readout_log2_power=7,
+            eod_token_id=eod_token_id,
+        )
 
     def __post_init__(self) -> None:
         """Reject configs that `AROLanguageModel` cannot build, before any weights exist."""
@@ -214,8 +242,10 @@ class _ScalarFrameReadoutBranch(nn.Module):
     def compute_gate_and_displacement(
         self,
         s: Tensor,
-        frame: EmergentSpatialFrame,
+        frame: ReadoutFrame | EmergentSpatialFrame,
         target_dtype: torch.dtype,
+        *,
+        frame_disp_mat: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Return `(channel_gate, frame_displacement)` in `target_dtype`."""
         s_n = self.s_norm.forward(s)
@@ -224,7 +254,11 @@ class _ScalarFrameReadoutBranch(nn.Module):
         coords = scalar_projection(s_n, self.s_to_coords.weight).to(target_dtype).view(
             batch, seq_len, self.num_ch, self.frame_dim
         )
-        f_mat = (frame.q_axes * frame.coord_scale.to(frame.q_axes.dtype)).to(target_dtype)
+        f_mat = (
+            (frame.q_axes * frame.coord_scale.to(frame.q_axes.dtype)).to(target_dtype)
+            if frame_disp_mat is None
+            else frame_disp_mat
+        )
         return gate, torch.matmul(coords, f_mat)
 
 
@@ -242,17 +276,32 @@ class _SpatialFrameReadout(nn.Module):
         )
         self.scalar_branch = _ScalarFrameReadoutBranch(num_channels, frame_dim, scalar_dim)
 
+    def forward_centered(
+        self,
+        x_centered: Tensor,
+        s: Tensor,
+        frame: ReadoutFrame | EmergentSpatialFrame,
+        *,
+        frame_disp_mat: Tensor | None = None,
+    ) -> Tensor:
+        """Project pre-centered `(x - mu, s, frame)` to predicted next-token points `(B, L, C, N)`."""
+        gate, frame_disp = self.scalar_branch.compute_gate_and_displacement(
+            s, frame, x_centered.dtype, frame_disp_mat=frame_disp_mat
+        )
+        loc = apply_channel_matrix(self.w_loc, torch.mul(x_centered, gate))
+        return frame.vocab_centroid.to(x_centered.dtype) + loc + frame_disp
+
     @override
     def forward(
-        self, x: Tensor, s: Tensor, frame: EmergentSpatialFrame, starts: Tensor | None = None
+        self,
+        x: Tensor,
+        s: Tensor,
+        frame: ReadoutFrame | EmergentSpatialFrame,
+        starts: Tensor | None = None,
     ) -> Tensor:
         """Project `(x, s, frame)` to predicted next-token points `(B, L, C, N)` equivariantly."""
-        mu_causal = (
-            causal_centroid(x) if starts is None else document_mean(x.mean(2), starts).unsqueeze(2)
-        )
-        gate, frame_disp = self.scalar_branch.compute_gate_and_displacement(s, frame, x.dtype)
-        loc = apply_channel_matrix(self.w_loc, torch.mul(x - mu_causal, gate))
-        return frame.vocab_centroid.to(x.dtype) + loc + frame_disp
+        x_centered = causal_centered(x) if starts is None else document_center(x, starts)
+        return self.forward_centered(x_centered, s, frame)
 
 
 @final
@@ -309,13 +358,27 @@ class AROLanguageModel(nn.Module):
         """Typed tuple of causal `AROLayer` blocks in stack order."""
         return tuple(self._typed_layers)
 
-    def _encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor:
+    def encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor:
+        """Project initial token points `(B, L, C, N)` into the `Sim(N)`-invariant scalar stream."""
         rel_e = x - frame.vocab_centroid.to(x.dtype)
         inv_coords = safe_div(
             torch.matmul(rel_e, frame.q_axes.to(x.dtype).T),
             frame.coord_scale.to(x.dtype),
         )
         return scalar_projection(inv_coords.flatten(-2), self.init_s.weight)
+
+    def readout_centered(
+        self,
+        x_centered: Tensor,
+        s: Tensor,
+        frame: ReadoutFrame | EmergentSpatialFrame,
+        *,
+        frame_disp_mat: Tensor | None = None,
+    ) -> Tensor:
+        """Project pre-centered points `(x - mu, s, frame)` to next-token points `(B, L, C, N)`."""
+        return self.readout.forward_centered(
+            x_centered, s, frame, frame_disp_mat=frame_disp_mat
+        )
 
     @staticmethod
     def normalized_vocab_dist_sq(
@@ -363,15 +426,10 @@ class AROLanguageModel(nn.Module):
         vocab_centroid: Tensor,
         starts: Tensor | None = None,
     ) -> Tensor:
-        empty = vocab_centroid.new_empty((0,))
-        frame = EmergentSpatialFrame(
+        frame = ReadoutFrame(
             q_axes=q_axes,
             coord_scale=coord_scale,
             vocab_centroid=vocab_centroid,
-            vocab_scale=coord_scale,
-            vocab_centered_flat=empty,
-            vocab_sq_norms=empty,
-            vocab_scale_sq=coord_scale,
         )
         return self.readout.forward(x, s, frame, starts)
 
@@ -460,7 +518,7 @@ class AROLanguageModel(nn.Module):
         starts = self._document_starts(token_ids)
         frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
         x = emb[token_ids]
-        s = self._encode_initial_scalars(x, frame)
+        s = self.encode_initial_scalars(x, frame)
         roles = frame_role_axes(frame, self.cfg.num_channels)
         use_compiled = self._use_compiled_regions()
         layer_fns = (
@@ -547,6 +605,8 @@ class AROLanguageModel(nn.Module):
     ) -> Tensor:
         """Autoregressively generate new tokens (zero `exp`/`log`; `temperature <= 0` is greedy)."""
         if not self.training:
+            from aro.inference import StaticInferenceSession  # noqa: PLC0415
+
             session = StaticInferenceSession(self)
             if prompt_ids.shape[1] + max_new_tokens <= self.cfg.max_seq_len:
                 return session.generate(

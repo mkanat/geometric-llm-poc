@@ -25,13 +25,11 @@ from aro.geometry import (
     bipolar_pair_dist_sq,
     bounded_norm_ratio,
     cached_causal_mask,
-    cached_eye_bool,
     causal_centered,
     channel_pairwise_dist_sq,
     cosine_sim_dimless,
     inv_alg_positive,
     pairwise_point_dist_sq,
-    pairwise_rms_scale,
     rational_subquad_tau,
     safe_div,
     safe_sqrt,
@@ -46,9 +44,8 @@ from aro.kernels import (
     document_distances,
     fast_hopper_enabled,
     fused_causal_prefix_rms_scale,
-    get_aro_runtime_mode,
-    get_prefix_scan,
     mixed_attention_product,
+    mixed_metric_dist_sq,
     rational_swiglu_packed,
     scalar_projection,
     try_bf16_rational_ffn,
@@ -60,24 +57,12 @@ from aro.nn_utils import TypedLinear, TypedRMSNorm
 if TYPE_CHECKING:
     from torch import Tensor
 
+REF_SCALE_WEIGHT = 1e-3
+
 
 def _relative(x: Tensor, starts: Tensor | None) -> Tensor:
     origin = x[:, :1] if starts is None else x.gather(1, starts[(..., None, None)].expand_as(x))
     return x - origin
-
-
-def _mixed_metric(q: Tensor, k: Tensor | None = None) -> Tensor:
-    """Dense mixed-precision fallback for masked attention, using the same origin as staged Flash."""
-    origin = q[..., :1, :, :].detach()
-    left = (q - origin).flatten(-2).bfloat16()
-    right = left if k is None else (k - origin).flatten(-2).bfloat16()
-    q2 = left.float().square().sum(-1)
-    k2 = q2 if k is None else right.float().square().sum(-1)
-    dot = mixed_attention_product(left, right.transpose(-1, -2))
-    dist = (q2.unsqueeze(-1) + k2.unsqueeze(-2) - 2.0 * dot).clamp_min(0.0)
-    if k is None:
-        return dist.masked_fill(cached_eye_bool(q2.shape[-1], q.device), 0.0)
-    return dist
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,14 +222,19 @@ class _ScalarAttentionBranch(nn.Module):
         sv = v.view(batch, seq_len, self.n_heads, self.s_head_dim).permute(0, 2, 1, 3)
         return sq, sk, sv
 
+    def lam_s_scaled(self, work_dtype: torch.dtype) -> Tensor:
+        """Return positive per-head scalar metric weight `lam_s^2 / m` of shape `(n_heads,)`."""
+        lam_s = alg_positive(self.log_lambda_s.to(work_dtype))
+        return (lam_s * lam_s) / float(self.s_metric_head_dim)
+
     def fuse_metric_sq(
         self,
         d2_hat: Tensor,
         s: Tensor,
-        work_dtype: torch.dtype,
         packed_scalar: Tensor | None = None,
         *,
         starts: Tensor | None = None,
+        fast_hopper: bool = False,
     ) -> tuple[Tensor, Tensor]:
         """Fuse full `n_heads` squared scalar metric `||W_Q s_i - W_K s_j||^2` into `d2_hat`."""
         s_normed = self.s_norm.forward(s)
@@ -252,12 +242,12 @@ class _ScalarAttentionBranch(nn.Module):
         q_in, k_in = sq.unsqueeze(-2), sk.unsqueeze(-2)
         if starts is not None:
             d2_s = document_distances(q_in, k_in, starts)
-        elif fast_hopper_enabled() and q_in.dtype == torch.float32:
-            d2_s = _mixed_metric(q_in, k_in)
+        elif fast_hopper and q_in.dtype == torch.float32:
+            d2_s = mixed_metric_dist_sq(q_in, k_in)
         else:
             d2_s = pairwise_point_dist_sq(q_in, k_in)
-        lam_s = alg_positive(self.log_lambda_s.to(work_dtype)).view(1, self.n_heads, 1, 1)
-        return d2_hat + (lam_s * lam_s) * d2_s / float(self.s_metric_head_dim), sv
+        lam_scale = self.lam_s_scaled(d2_hat.dtype).view(1, self.n_heads, 1, 1)
+        return d2_hat + lam_scale * d2_s, sv
 
     def project_qkv_for_flash(
         self, s: Tensor, work_dtype: torch.dtype, packed_scalar: Tensor | None = None
@@ -265,9 +255,7 @@ class _ScalarAttentionBranch(nn.Module):
         """Project `(sq, sk, sv, lam_s_scaled)` for staged Hopper Flash-Algebraic attention."""
         s_normed = self.s_norm.forward(s)
         sq, sk, sv = self._project_qkv_raw(s_normed, packed_scalar)
-        lam_s = alg_positive(self.log_lambda_s.to(work_dtype))
-        lam_s_scaled = (lam_s * lam_s) / float(self.s_metric_head_dim)
-        return sq.to(work_dtype), sk.to(work_dtype), sv.to(work_dtype), lam_s_scaled
+        return sq.to(work_dtype), sk.to(work_dtype), sv.to(work_dtype), self.lam_s_scaled(work_dtype)
 
     def update_from_precomputed(
         self,
@@ -295,12 +283,20 @@ class _ScalarAttentionBranch(nn.Module):
         )
         return _scalar_residual(s, self.res_alpha_s, out)
 
-    def update(self, s: Tensor, sv: Tensor, alpha: Tensor, d2_hat: Tensor) -> Tensor:
+    def update(
+        self,
+        s: Tensor,
+        sv: Tensor,
+        alpha: Tensor,
+        d2_hat: Tensor,
+        *,
+        fast_hopper: bool = False,
+    ) -> Tensor:
         """Aggregate scalar values and dimensionless gap stats `(mean_d, mean_d2)`."""
         d_hat = safe_sqrt(d2_hat)
         s_agg = (
             mixed_attention_product(alpha, sv)
-            if fast_hopper_enabled() and sv.dtype == torch.float32
+            if fast_hopper and sv.dtype == torch.float32
             else torch.matmul(alpha.to(sv.dtype), sv)
         )
         return self.update_from_precomputed(
@@ -356,25 +352,52 @@ class MetricGapAttention(nn.Module):
         self.time_ruler_tau_raw = nn.Parameter(torch.zeros(self.n_heads))
         self.scalar_branch = _ScalarAttentionBranch(cfg)
 
-    def _head_reference_scale(self, ref_scale: Tensor, work_dtype: torch.dtype) -> Tensor:
+    def head_reference_scale(self, ref_scale: Tensor, work_dtype: torch.dtype) -> Tensor:
+        """Return per-metric-head reference scale `(1, H_m, 1, 1)` from `ref_scale`."""
         w_h = self.w_proj.view(self.n_metric_heads, self.metric_head_ch, self.num_ch).to(work_dtype)
         head_gain = safe_sqrt((w_h * w_h).sum(dim=(-2, -1)) / float(self.num_ch))
         return ref_scale.to(work_dtype) * head_gain.view(1, self.n_metric_heads, 1, 1)
 
-    def _compute_role_shifts(self, u: Tensor, frame_axes: Tensor) -> Tensor:
-        dim = u.shape[-1]
-        return torch.matmul(self.w_role_pairs.to(u.dtype), frame_axes.to(u.dtype)).view(
+    def head_params(self, work_dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return `(beta, gamma_t, tau, lam_s_scaled)` per head in `work_dtype`."""
+        beta = alg_positive(self.radial_kernel.beta_raw.to(work_dtype))
+        gamma_t = 0.05 * alg_positive(self.log_gamma_time.to(work_dtype))
+        tau = rational_subquad_tau(self.time_ruler_tau_raw.to(work_dtype))
+        lam_s_scaled = self.scalar_branch.lam_s_scaled(work_dtype)
+        return beta, gamma_t, tau, lam_s_scaled
+
+    def compute_role_shifts(self, frame_axes: Tensor, dtype: torch.dtype) -> Tensor:
+        """Return bipolar role shift vectors `(1, H_m, 1, metric_head_ch, N)` in `dtype`."""
+        dim = frame_axes.shape[-1]
+        return torch.matmul(self.w_role_pairs.to(dtype), frame_axes.to(dtype)).view(
             1, self.n_metric_heads, 1, self.metric_head_ch, dim
         )
+
+    def combine_outputs(
+        self,
+        x: Tensor,
+        s: Tensor,
+        v_agg_flat: Tensor,
+        s_agg_heads: Tensor,
+        stats: tuple[Tensor, Tensor],
+    ) -> tuple[Tensor, Tensor]:
+        """Apply vector and scalar output projections + residuals from pre-aggregated head outputs."""
+        batch, seq_len, _, dim = x.shape
+        agg = (
+            v_agg_flat.to(x.dtype)
+            .view(batch, self.n_heads, seq_len, self.head_ch, dim)
+            .permute(0, 2, 1, 3, 4)
+            .reshape(batch, seq_len, self.n_heads * self.head_ch, dim)
+        )
+        x_out = x + self.res_alpha_vec.to(x.dtype) * apply_channel_matrix(self.w_out, agg)
+        s_out = self.scalar_branch.update_from_precomputed(s, s_agg_heads, stats)
+        return x_out, s_out
 
     def _project_uv(self, x_rel: Tensor) -> tuple[Tensor, Tensor]:
         batch, seq_len, _, dim = x_rel.shape
         m_total = self.n_metric_heads * self.metric_head_ch
         uv = apply_channel_matrix(torch.cat([self.w_proj, self.w_v], dim=0), x_rel)
-        if fast_hopper_enabled():
-            u_raw, v_ch = torch.split(uv, [m_total, self.n_heads * self.head_ch], dim=2)
-        else:
-            u_raw, v_ch = uv[:, :, :m_total], uv[:, :, m_total:]
+        u_raw, v_ch = torch.split(uv, [m_total, self.n_heads * self.head_ch], dim=2)
         u = u_raw.view(batch, seq_len, self.n_metric_heads, self.metric_head_ch, dim).permute(
             0, 2, 1, 3, 4
         )
@@ -393,24 +416,21 @@ class MetricGapAttention(nn.Module):
         if not can_use_flash_alg_attn(x):
             return None
         work_dtype = work_float_dtype(x.dtype)
-        batch, seq_len, _, dim = x.shape
+        dim = int(x.shape[-1])
         x_rel = _relative(x, starts)
         u, v_raw = self._project_uv(x_rel)
-        head_ref = self._head_reference_scale(ref_scale, work_dtype)
+        head_ref = self.head_reference_scale(ref_scale, work_dtype)
         d_scale_m = fused_causal_prefix_rms_scale(
-            u, ref_scale=head_ref, ref_weight=1e-3, starts=starts
+            u, ref_scale=head_ref, ref_weight=REF_SCALE_WEIGHT, starts=starts
         ).squeeze(-1)
-        u_c = (u if starts is not None else u - u[:, :, :1, :, :]).flatten(-2).to(work_dtype)
-        r_pos = self._compute_role_shifts(u, frame_axes).to(work_dtype).reshape(
+        # `x_rel` is already anchored at each document origin, so `u[:, :, doc_start] == 0`.
+        u_c = u.flatten(-2).to(work_dtype)
+        r_pos = self.compute_role_shifts(frame_axes, work_dtype).reshape(
             self.n_metric_heads, self.metric_head_ch * dim
         )
         v_vec = v_raw.permute(0, 2, 1, 3, 4).flatten(-2).to(work_dtype)
-        sq, sk, sv, lam_s_scaled = self.scalar_branch.project_qkv_for_flash(
-            s, work_dtype, packed_scalar
-        )
-        beta = alg_positive(self.radial_kernel.beta_raw.to(work_dtype))
-        gamma_t = 0.05 * alg_positive(self.log_gamma_time.to(work_dtype))
-        tau = rational_subquad_tau(self.time_ruler_tau_raw.to(work_dtype))
+        sq, sk, sv, _ = self.scalar_branch.project_qkv_for_flash(s, work_dtype, packed_scalar)
+        beta, gamma_t, tau, lam_s_scaled = self.head_params(work_dtype)
         res = try_fused_flash_alg_attention(
             (u_c, r_pos, d_scale_m, v_vec),
             (sq, sk, sv),
@@ -421,15 +441,7 @@ class MetricGapAttention(nn.Module):
         if res is None:
             return None
         s_agg_heads, v_agg_flat, mean_d, mean_d2 = res
-        agg = (
-            v_agg_flat.to(x.dtype)
-            .view(batch, self.n_heads, seq_len, self.head_ch, dim)
-            .permute(0, 2, 1, 3, 4)
-            .reshape(batch, seq_len, self.n_heads * self.head_ch, dim)
-        )
-        x_out = x + self.res_alpha_vec.to(x.dtype) * apply_channel_matrix(self.w_out, agg)
-        s_out = self.scalar_branch.update_from_precomputed(s, s_agg_heads, (mean_d, mean_d2))
-        return x_out, s_out
+        return self.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
 
     @override
     def forward(  # noqa: PLR0914
@@ -454,38 +466,34 @@ class MetricGapAttention(nn.Module):
         if flash_res is not None:
             return flash_res
 
+        fast_hopper = fast_hopper_enabled()
         work_dtype = work_float_dtype(x.dtype)
         batch, seq_len, _, dim = x.shape
         x_rel = _relative(x, starts)
         u, v_raw = self._project_uv(x_rel)
         d2_unshifted = (
-            _mixed_metric(u)
-            if fast_hopper_enabled() and u.dtype == torch.float32
+            mixed_metric_dist_sq(u)
+            if fast_hopper and u.dtype == torch.float32
             else channel_pairwise_dist_sq(u)
         )
-        head_ref = self._head_reference_scale(ref_scale, work_dtype)
-        d_scale_m = (
-            fused_causal_prefix_rms_scale(u, ref_scale=head_ref, ref_weight=1e-3, starts=starts)
-            if starts is not None or (get_aro_runtime_mode() == "stage2b" and get_prefix_scan())
-            else pairwise_rms_scale(d2_unshifted, ref_scale=head_ref, ref_weight=1e-3)
+        head_ref = self.head_reference_scale(ref_scale, work_dtype)
+        d_scale_m = fused_causal_prefix_rms_scale(
+            u, ref_scale=head_ref, ref_weight=REF_SCALE_WEIGHT, starts=starts
         )
-        r_pos = self._compute_role_shifts(u, frame_axes)
+        r_pos = self.compute_role_shifts(frame_axes, u.dtype)
         d2_sem = bipolar_pair_dist_sq(d2_unshifted, u, r_pos)
         d_scale = d_scale_m.repeat_interleave(2, dim=1)
 
         phi = time_ruler_matrix(seq_len, device=d2_sem.device, dtype=work_dtype).view(
             1, 1, seq_len, seq_len
         )
-        gamma_t = (0.05 * alg_positive(self.log_gamma_time.to(work_dtype))).view(
-            1, self.n_heads, 1, 1
-        )
-        tau_t = rational_subquad_tau(self.time_ruler_tau_raw.to(work_dtype)).view(
-            1, self.n_heads, 1, 1
-        )
+        _, gamma_t_1d, tau_1d, _ = self.head_params(work_dtype)
+        gamma_t = gamma_t_1d.view(1, self.n_heads, 1, 1)
+        tau_t = tau_1d.view(1, self.n_heads, 1, 1)
         d2_total = d2_sem + time_ruler_dist_sq(gamma_t, d_scale, phi, tau_t)
         d2_hat = safe_div(d2_total, d_scale * d_scale)
         d2_hat, sv = self.scalar_branch.fuse_metric_sq(
-            d2_hat, s, work_dtype, packed_scalar, starts=starts
+            d2_hat, s, packed_scalar, starts=starts, fast_hopper=fast_hopper
         )
 
         valid = cached_causal_mask(seq_len, x.device)
@@ -500,7 +508,7 @@ class MetricGapAttention(nn.Module):
         v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
         agg_flat = (
             mixed_attention_product(alpha, v_flat) - v_flat
-            if fast_hopper_enabled() and v_flat.dtype == torch.float32
+            if fast_hopper and v_flat.dtype == torch.float32
             else torch.matmul(alpha.to(v_flat.dtype), v_flat) - v_flat
         )
         agg = (
@@ -509,7 +517,7 @@ class MetricGapAttention(nn.Module):
             .reshape(batch, seq_len, self.n_heads * self.head_ch, dim)
         )
         x_out = x + self.res_alpha_vec.to(x.dtype) * apply_channel_matrix(self.w_out, agg)
-        s_out = self.scalar_branch.update(s, sv, alpha, d2_hat)
+        s_out = self.scalar_branch.update(s, sv, alpha, d2_hat, fast_hopper=fast_hopper)
         return x_out, s_out
 
 
@@ -600,15 +608,13 @@ class GeometricEquivariantBlock(nn.Module):
         self.res_alpha_vec = nn.Parameter(torch.ones(()))
         self.scalar_branch = _ScalarFFNBranch(cfg, self.hid_ch)
 
-    @override
-    def forward(  # noqa: PLR0914
-        self, x: Tensor, s: Tensor, *, starts: Tensor | None = None
+    def forward_centered(  # noqa: PLR0914
+        self, x: Tensor, vc: Tensor, s: Tensor, *, w_12: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
-        """Update `(B, L, C, N)` equivariantly and `(B, L, d_s)` invariantly."""
+        """Apply the geometric + scalar FFN given pre-centered channels `vc = x - mu`."""
         work_dtype = work_float_dtype(x.dtype)
-        vc = causal_centered(x) if starts is None else document_center(x, starts)
         s_normed, dg1, dg2 = self.scalar_branch.gate_offsets(s, work_dtype)
-        if can_use_geom_block_fusion(
+        if w_12 is None and can_use_geom_block_fusion(
             x, num_ch=self.num_ch, hid_ch=self.hid_ch, dim_n=int(x.shape[-1])
         ):  # pragma: no cover
             fused = try_fused_geom_equiv_block(
@@ -622,7 +628,8 @@ class GeometricEquivariantBlock(nn.Module):
                 x_out, cos_theta, nu = fused
                 return x_out, self.scalar_branch.update(s, s_normed, cos_theta, nu)
 
-        u, k = apply_channel_matrix(torch.cat([self.w1, self.w2], dim=0), vc).chunk(2, dim=2)
+        packed_w12 = torch.cat([self.w1, self.w2], dim=0) if w_12 is None else w_12
+        u, k = apply_channel_matrix(packed_w12, vc).chunk(2, dim=2)
         cos_theta, nu, nk = cosine_sim_dimless(u.to(work_dtype), k.to(work_dtype))
         g1_logit = (
             cos_theta * self.g1_w.to(work_dtype).view(1, 1, -1, 1)
@@ -635,6 +642,14 @@ class GeometricEquivariantBlock(nn.Module):
         z = g1.to(x.dtype) * u + (g2 * ratio).to(x.dtype) * k
         x_out = x + self.res_alpha_vec.to(x.dtype) * apply_channel_matrix(self.w3, z)
         return x_out, self.scalar_branch.update(s, s_normed, cos_theta, nu)
+
+    @override
+    def forward(
+        self, x: Tensor, s: Tensor, *, starts: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """Update `(B, L, C, N)` equivariantly and `(B, L, d_s)` invariantly."""
+        vc = causal_centered(x) if starts is None else document_center(x, starts)
+        return self.forward_centered(x, vc, s)
 
 
 @final

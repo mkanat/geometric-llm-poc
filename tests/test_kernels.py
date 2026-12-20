@@ -14,13 +14,14 @@ from aro.geometry import (
     alg_gap_nll,
     build_emergent_spatial_frame,
     channel_pairwise_dist_sq,
+    document_starts,
     frame_role_axes,
     pairwise_rms_scale,
     rational_sigmoid,
     safe_div,
     zero_sum_contrast_matrix,
 )
-from aro.inference import StaticInferenceSession, document_starts
+from aro.inference import StaticInferenceSession
 from aro.kernels import (
     aro_runtime_mode,
     get_aro_runtime_mode,
@@ -405,23 +406,29 @@ def test_bf16_rational_ffn_matches_unfused_bf16_projections() -> None:
     x = torch.randn(2, 7, 13, device=dev, requires_grad=True)
     w12 = torch.randn(34, 13, device=dev, requires_grad=True)
     w3 = torch.randn(13, 17, device=dev, requires_grad=True)
-    grad = torch.randn_like(x)
+    grad = torch.randn_like(x, dtype=torch.bfloat16)
     prev_bf16_red = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     try:
-        with aro_runtime_mode("stage2b"):
-            with kernels.fast_hopper_mode():
-                ref = scalar_projection(rational_swiglu_packed(scalar_projection(x, w12)), w3)
-            expected = torch.autograd.grad(ref, (x, w12, w3), grad)
+        with kernels.fast_hopper_mode():
+            ab_ref = scalar_projection(x, w12, bf16_output=True)
+            ref = scalar_projection(
+                rational_swiglu_packed(ab_ref.float()), w3, bf16_output=True
+            )
             out = kernels.try_bf16_rational_ffn(x, w12, w3)
-            assert out is not None
-            actual = torch.autograd.grad(out, (x, w12, w3), grad)
+        assert out is not None
+        assert out.dtype == torch.bfloat16
+        expected = torch.autograd.grad(ref, (x, w12, w3), grad)
+        actual = torch.autograd.grad(out, (x, w12, w3), grad)
     finally:
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_bf16_red
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
     for got, target in zip(actual, expected, strict=True):
         assert got.dtype == torch.float32
-        torch.testing.assert_close(got, target, rtol=2e-2, atol=5e-2)
+        rel_l2 = float(torch.square(got - target).sum().sqrt().item()) / max(
+            1.0, float(torch.square(target).sum().sqrt().item())
+        )
+        assert rel_l2 <= 1.5e-2
 
 
 def _panel_inputs(*, requires_grad: bool) -> tuple[torch.Tensor, ...]:

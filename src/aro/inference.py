@@ -1,11 +1,9 @@
-"""Frozen eval-mode inference session for Arm C ARO with selected-row readout and O(t) decoding.
+"""Static inference session and exact `O(t)` incremental decoding for ARO (Arm C).
 
-Supports:
-  1. Precomputed static vocabulary frame, role axes, and initial scalar table.
-  2. Selected-row readout (`forward_tail_points` / `forward_tail_probs` / `forward_tail_log_probs`)
-     scoring only the last `n_tail` positions during long-context evaluation.
-  3. Vectorized parallel prefill and exact O(t) incremental decoding (`prefill`, `decode_step_*`,
-     `generate`, `generate_rolling`) with per-row EOD document resets.
+Delegates all model math (initial scalar encoding, head parameter transforms, attention output
+combination, geometric/scalar FFN, and spatial-frame readout) directly to `AROLanguageModel`
+and `AROLayer` so prefill, incremental decode, and selected-row tail scoring stay bit-close to
+eager execution while owning only static precomputation and KV/anchor cache management.
 """
 
 from __future__ import annotations
@@ -14,62 +12,41 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast, final
 
 import torch
-from torch.nn import functional as fn
 
 from aro.geometry import (
     alg_gap_log_probs,
     alg_gap_weights,
     alg_positive,
-    alg_sigmoid,
-    alg_tanh,
-    bounded_norm_ratio,
     build_emergent_spatial_frame,
     cached_arange_1,
     cached_causal_mask,
     cached_eye_bool,
-    causal_centroid,
-    cosine_sim_dimless,
+    causal_centered,
+    check_temperature,
+    document_starts,
     frame_role_axes,
-    rational_subquad_tau,
     safe_div,
     safe_sqrt,
     time_ruler_dist_sq,
     time_ruler_matrix,
+    vocab_d2_hat,
     work_float_dtype,
 )
-from aro.kernels import document_mean, scalar_projection
-from aro.layers import apply_channel_matrix
+from aro.kernels import document_center, scalar_projection
+from aro.layers import REF_SCALE_WEIGHT, apply_channel_matrix
 from aro.nn_utils import sample_from_probs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from torch import Tensor, nn
+    from torch import Tensor
 
-    from aro.geometry import EmergentSpatialFrame
+    from aro.geometry import EmergentSpatialFrame, ReadoutFrame
     from aro.layers import AROLayer, MetricGapAttention
-    from aro.nn_utils import TypedLinear, TypedRMSNorm
+    from aro.nn_utils import TypedRMSNorm
 
 
-class _ReadoutScalarProto(Protocol):
-    @property
-    def s_norm(self) -> TypedRMSNorm: ...
-    @property
-    def s_gate(self) -> TypedLinear: ...
-    @property
-    def s_to_coords(self) -> TypedLinear: ...
-
-
-class _ReadoutProto(Protocol):
-    @property
-    def w_loc(self) -> nn.Parameter: ...
-    @property
-    def scalar_branch(self) -> _ReadoutScalarProto: ...
-
-
-class _AROLMConfigProto(Protocol):
-    @property
-    def vocab_size(self) -> int: ...
+class _AROModelConfigProto(Protocol):
     @property
     def max_seq_len(self) -> int: ...
     @property
@@ -77,30 +54,33 @@ class _AROLMConfigProto(Protocol):
     @property
     def spatial_dim(self) -> int: ...
     @property
-    def scalar_dim(self) -> int: ...
-    @property
     def readout_log2_power(self) -> int: ...
-    @property
-    def resolved_frame_dim(self) -> int: ...
     @property
     def eod_token_id(self) -> int | None: ...
 
 
-class _FlatAROModelProto(Protocol):
+class _AROModelProto(Protocol):
     @property
-    def cfg(self) -> _AROLMConfigProto: ...
+    def cfg(self) -> _AROModelConfigProto: ...
     @property
-    def token_emb(self) -> nn.Parameter: ...
+    def token_emb(self) -> Tensor: ...
     @property
     def frame_contrasts(self) -> Tensor: ...
     @property
-    def init_s(self) -> TypedLinear: ...
-    @property
-    def readout(self) -> _ReadoutProto: ...
-    @property
-    def log_gamma(self) -> nn.Parameter: ...
+    def log_gamma(self) -> Tensor: ...
     @property
     def aro_layers(self) -> tuple[AROLayer, ...]: ...
+
+    def encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor: ...
+
+    def readout_centered(
+        self,
+        x_centered: Tensor,
+        s: Tensor,
+        frame: ReadoutFrame | EmergentSpatialFrame,
+        *,
+        frame_disp_mat: Tensor | None = None,
+    ) -> Tensor: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,19 +93,9 @@ class _BipolarStatic:
 class _ScalarAttnStatic:
     s_norm: TypedRMSNorm
     w_s_mv: Tensor
-    w_s_out: TypedLinear
-    res_alpha_s: Tensor
     lam_s_scale: Tensor
     s_head_dim: int
     s_metric_head_dim: int
-
-
-@dataclass(frozen=True, slots=True)
-class _ReadoutScalarStatic:
-    s_norm: TypedRMSNorm
-    s_gate: TypedLinear
-    s_to_coords: TypedLinear
-    frame_disp_mat: Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +117,9 @@ class _LayerDecodeState:
     u_cache: Tensor
     u_sq_cache: Tensor
     v_cache: Tensor
-    prefix_d2_sum: Tensor
+    u_sum: Tensor
+    u_sq_sum: Tensor
+    ffn_anchor: Tensor
     ffn_centroid_sum: Tensor
     u_role_proj: Tensor
     sm_anchor: Tensor
@@ -165,6 +137,7 @@ class IncrementalDecodeState:
     pos_range: Tensor
     pos_range_w: Tensor
     layers: list[_LayerDecodeState]
+    readout_anchor: Tensor
     readout_centroid_sum: Tensor
     doc_start: Tensor
     prev_eod: Tensor
@@ -176,31 +149,9 @@ class _StepMasks:
     cur_pos_scalar: Tensor
     n_len_w: Tensor
     valid: Tensor
-    strict_past: Tensor
     is_self: Tensor
     pos_range_w: Tensor
     reset: Tensor | None = None
-
-
-def document_starts(token_ids: Tensor, eod_token_id: int) -> Tensor:
-    """Return each position's document start `(B, L)`; every EOD and the token after it open a document."""
-    eod = token_ids == eod_token_id
-    reset = eod | fn.pad(eod[:, :-1], (1, 0))
-    pos = torch.arange(token_ids.shape[1], device=token_ids.device)
-    return torch.where(reset, pos, 0).cummax(1).values
-
-
-def check_temperature(temperature: float) -> None:
-    """Reject a non-positive sampling temperature (greedy decoding lives in `generate`)."""
-    if not temperature > 0.0:
-        raise ValueError(
-            f"temperature must be > 0, got {temperature}; generate() treats temperature <= 0 as greedy"
-        )
-
-
-def vocab_d2_hat(p_sq: Tensor, e_sq: Tensor, dot: Tensor, scale_sq: Tensor) -> Tensor:
-    """Scale-normalized squared readout distances from `||p||^2`, `||e||^2`, and `p . e`."""
-    return safe_div((p_sq + e_sq - 2.0 * dot).clamp_min(0.0), scale_sq)
 
 
 def _scalar_metric_heads(
@@ -222,60 +173,28 @@ def _prepare_layer_static(
     attn = layer.attn
     sb = attn.scalar_branch
     ffn = layer.geom_ffn
-    gamma_t = (0.05 * alg_positive(attn.log_gamma_time.detach().to(work_dtype))).view(
-        1, attn.n_heads, 1, 1
-    )
-    tau_t = rational_subquad_tau(attn.time_ruler_tau_raw.detach().to(work_dtype)).view(
-        1, attn.n_heads, 1, 1
-    )
-    beta_attn = alg_positive(attn.radial_kernel.beta_raw.detach().to(work_dtype)).view(
-        1, attn.n_heads, 1, 1
-    )
-    w_h = attn.w_proj.detach().view(attn.n_metric_heads, attn.metric_head_ch, attn.num_ch).to(
-        work_dtype
-    )
-    head_gain = safe_sqrt((w_h * w_h).sum(dim=(-2, -1)) / float(attn.num_ch))
-    head_ref = frame.vocab_scale.to(work_dtype) * head_gain.view(1, attn.n_metric_heads, 1, 1)
-
-    dim = roles.shape[-1]
-    r_pos = torch.matmul(attn.w_role_pairs.detach().to(work_dtype), roles.to(work_dtype)).view(
-        1, attn.n_metric_heads, 1, attn.metric_head_ch, dim
-    )
+    beta_1d, gamma_1d, tau_1d, lam_s_1d = attn.head_params(work_dtype)
+    head_ref = attn.head_reference_scale(frame.vocab_scale, work_dtype).detach()
+    r_pos = attn.compute_role_shifts(roles, work_dtype).detach()
     r_sq = (r_pos * r_pos).sum(dim=(-2, -1)).unsqueeze(-1)
-
     w_s_mv = torch.cat([w.detach() for w in sb.projection_weights()]).to(model_dtype)
-    lam_s = alg_positive(sb.log_lambda_s.detach().to(work_dtype))
-    lam_s_scale = ((lam_s * lam_s) / float(sb.s_metric_head_dim)).view(1, attn.n_heads, 1, 1)
     return _LayerStaticCache(
         w_uv=torch.cat([attn.w_proj.detach(), attn.w_v.detach()], dim=0).to(model_dtype),
         w_12=torch.cat([ffn.w1.detach(), ffn.w2.detach()], dim=0).to(model_dtype),
-        head_ref_d2=(head_ref * head_ref) * 1e-3,
-        gamma_t=gamma_t,
-        tau_t=tau_t,
-        beta_attn=beta_attn,
+        head_ref_d2=(head_ref * head_ref) * REF_SCALE_WEIGHT,
+        gamma_t=gamma_1d.detach().view(1, attn.n_heads, 1, 1),
+        tau_t=tau_1d.detach().view(1, attn.n_heads, 1, 1),
+        beta_attn=beta_1d.detach().view(1, attn.n_heads, 1, 1),
         log2_power=attn.radial_kernel.log2_power,
         bipolar=_BipolarStatic(r_pos=r_pos, r_sq=r_sq),
         scalar=_ScalarAttnStatic(
             s_norm=sb.s_norm,
             w_s_mv=w_s_mv,
-            w_s_out=sb.w_s_out,
-            res_alpha_s=sb.res_alpha_s.detach().to(model_dtype),
-            lam_s_scale=lam_s_scale,
+            lam_s_scale=lam_s_1d.detach().view(1, attn.n_heads, 1, 1),
             s_head_dim=sb.s_head_dim,
             s_metric_head_dim=sb.s_metric_head_dim,
         ),
     )
-
-
-def _precompute_scalar_table(
-    model: _FlatAROModelProto, emb: Tensor, frame: EmergentSpatialFrame
-) -> Tensor:
-    rel_e = emb - frame.vocab_centroid.to(emb.dtype).unsqueeze(0)
-    inv_coords = safe_div(
-        torch.matmul(rel_e, frame.q_axes.to(emb.dtype).T),
-        frame.coord_scale.to(emb.dtype),
-    )
-    return model.init_s.forward(inv_coords.flatten(-2)).detach()
 
 
 def _squared_dist_query_to_cache(q_rel: Tensor, k_cache: Tensor, k_sq: Tensor) -> Tensor:
@@ -290,52 +209,37 @@ def _project_uv_flat(
     bsz, seq_len, _, dim = x_rel.shape
     uv = apply_channel_matrix(w_uv, x_rel)
     m_tot = attn.n_metric_heads * attn.metric_head_ch
-    u = (
-        uv[:, :, :m_tot]
-        .view(bsz, seq_len, attn.n_metric_heads, attn.metric_head_ch, dim)
-        .permute(0, 2, 1, 3, 4)
+    u_raw, v_raw = torch.split(uv, [m_tot, attn.n_heads * attn.head_ch], dim=2)
+    u = u_raw.view(bsz, seq_len, attn.n_metric_heads, attn.metric_head_ch, dim).permute(
+        0, 2, 1, 3, 4
     )
     v_flat = (
-        uv[:, :, m_tot:]
-        .view(bsz, seq_len, attn.n_heads, attn.head_ch, dim)
+        v_raw.view(bsz, seq_len, attn.n_heads, attn.head_ch, dim)
         .permute(0, 2, 1, 3, 4)
         .flatten(-2)
     )
     return u, v_flat
 
 
-def _aggregate_attn_outputs(  # noqa: PLR0913, PLR0914, PLR0917
+def _aggregate_attn_outputs(  # noqa: PLR0913
     attn: MetricGapAttention,
-    l_stat: _LayerStaticCache,
     l_st: _LayerDecodeState,
     x_s: tuple[Tensor, Tensor],
     v_pair: tuple[Tensor, Tensor],
-    alpha_and_d: tuple[Tensor, Tensor, Tensor],
+    alpha_and_d2: tuple[Tensor, Tensor],
+    *,
+    is_prefill: bool,
 ) -> tuple[Tensor, Tensor]:
     x, s = x_s
     v_self, v_src = v_pair
-    alpha, d_hat, d2_hat = alpha_and_d
-    bsz, seq_len, _, dim = x.shape
-    agg = (
-        (torch.matmul(alpha.to(v_src.dtype), v_src) - v_self)
-        .view(bsz, attn.n_heads, seq_len, attn.head_ch, dim)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(bsz, seq_len, attn.n_heads * attn.head_ch, dim)
-    )
-    x_out = x + attn.res_alpha_vec.to(x.dtype) * apply_channel_matrix(attn.w_out, agg)
-
-    sc = l_stat.scalar
-    sv_src = l_st.sv_cache[:, :, :seq_len] if alpha.shape[-1] == seq_len else l_st.sv_cache
-    s_agg = (
-        torch.matmul(alpha.to(sv_src.dtype), sv_src)
-        .permute(0, 2, 1, 3)
-        .reshape(bsz, seq_len, attn.n_heads * sc.s_head_dim)
-    )
-    mean_d = (alpha * d_hat).sum(dim=-1).permute(0, 2, 1).to(s.dtype)
-    mean_d2 = (alpha * d2_hat).sum(dim=-1).permute(0, 2, 1).to(s.dtype)
-    s_cat = torch.cat([s_agg, mean_d, mean_d2], dim=-1)
-    s_out = torch.add(s, sc.res_alpha_s * sc.w_s_out.forward(s_cat))
-    return x_out, s_out
+    alpha, d2_hat = alpha_and_d2
+    seq_len = x.shape[1]
+    v_agg_flat = torch.matmul(alpha.to(v_src.dtype), v_src) - v_self
+    sv_src = l_st.sv_cache[:, :, :seq_len] if is_prefill else l_st.sv_cache
+    s_agg_heads = torch.matmul(alpha.to(sv_src.dtype), sv_src)
+    mean_d = (alpha * safe_sqrt(d2_hat)).sum(dim=-1)
+    mean_d2 = (alpha * d2_hat).sum(dim=-1)
+    return attn.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
 
 
 def _alloc_layer_state(
@@ -366,9 +270,15 @@ def _alloc_layer_state(
             device=dev,
             dtype=model_dtype,
         ),
-        prefix_d2_sum=torch.zeros(
+        u_sum=torch.zeros(
+            (batch_size, attn.n_metric_heads, attn.metric_head_ch * spatial_dim),
+            device=dev,
+            dtype=work_dtype,
+        ),
+        u_sq_sum=torch.zeros(
             (batch_size, attn.n_metric_heads), device=dev, dtype=work_dtype
         ),
+        ffn_anchor=torch.zeros((batch_size, 1, 1, spatial_dim), device=dev, dtype=model_dtype),
         ffn_centroid_sum=torch.zeros((batch_size, 1, 1, spatial_dim), device=dev, dtype=model_dtype),
         u_role_proj=torch.zeros(
             (batch_size, attn.n_metric_heads, capacity), device=dev, dtype=work_dtype
@@ -390,7 +300,7 @@ def _alloc_layer_state(
 class StaticInferenceSession:
     """Immutable eval-mode inference session with selected-row readout and exact `O(t)` decoding."""
 
-    model: _FlatAROModelProto
+    model: _AROModelProto
     work_dtype: torch.dtype
     model_dtype: torch.dtype
     emb: Tensor
@@ -398,13 +308,13 @@ class StaticInferenceSession:
     roles: Tensor
     init_scalar_table: Tensor
     layer_static: tuple[_LayerStaticCache, ...]
-    readout_scalar: _ReadoutScalarStatic
+    frame_disp_mat: Tensor
     readout_gamma: Tensor
     eod_token_id: int | None
     _compiled_layers: tuple[Callable[..., tuple[Tensor, Tensor]], ...] | None
 
     @torch.inference_mode()
-    def __init__(self, model: _FlatAROModelProto) -> None:
+    def __init__(self, model: _AROModelProto) -> None:
         """Freeze static vocabulary, spatial-frame, readout, and per-layer constants for `model`."""
         self.model = model
         self.eod_token_id = model.cfg.eod_token_id
@@ -413,20 +323,16 @@ class StaticInferenceSession:
         self.work_dtype = work_float_dtype(self.model_dtype)
         self.frame = build_emergent_spatial_frame(self.emb, model.frame_contrasts)
         self.roles = frame_role_axes(self.frame, model.cfg.num_channels)
-        self.init_scalar_table = _precompute_scalar_table(model, self.emb, self.frame)
+        self.init_scalar_table = model.encode_initial_scalars(
+            self.emb.unsqueeze(0), self.frame
+        ).squeeze(0).detach()
         self.layer_static = tuple(
             _prepare_layer_static(layer, self.frame, self.roles, self.work_dtype, self.model_dtype)
             for layer in model.aro_layers
         )
-        sb = model.readout.scalar_branch
-        self.readout_scalar = _ReadoutScalarStatic(
-            s_norm=sb.s_norm,
-            s_gate=sb.s_gate,
-            s_to_coords=sb.s_to_coords,
-            frame_disp_mat=(
-                self.frame.q_axes * self.frame.coord_scale.to(self.frame.q_axes.dtype)
-            ).to(self.model_dtype),
-        )
+        self.frame_disp_mat = (
+            self.frame.q_axes * self.frame.coord_scale.to(self.frame.q_axes.dtype)
+        ).to(self.model_dtype)
         self.readout_gamma = alg_positive(model.log_gamma.detach().to(self.work_dtype))
         self._compiled_layers = None
 
@@ -458,29 +364,13 @@ class StaticInferenceSession:
             )
         return x, s
 
-    def _readout_selected(self, x_sel: Tensor, mu_sel: Tensor, s_sel: Tensor) -> Tensor:
-        batch, n_sel, num_ch, dim = x_sel.shape
-        rs = self.readout_scalar
-        s_n = rs.s_norm.forward(s_sel)
-        gate = (1.0 + alg_tanh(rs.s_gate.forward(s_n))).to(x_sel.dtype).unsqueeze(-1)
-        rel = torch.mul(x_sel - mu_sel, gate)
-        coords = (
-            rs.s_to_coords.forward(s_n)
-            .to(x_sel.dtype)
-            .view(batch, n_sel, num_ch, self.model.cfg.resolved_frame_dim)
-        )
-        frame_disp = torch.matmul(coords, rs.frame_disp_mat)
-        loc = torch.matmul(
-            self.model.readout.w_loc.to(x_sel.dtype),
-            rel.reshape(batch * n_sel, num_ch, dim),
-        ).reshape(batch, n_sel, num_ch, dim)
-        return self.frame.vocab_centroid.to(x_sel.dtype) + loc + frame_disp
-
     def _d2_hat_from_points(self, pred_pts: Tensor) -> Tensor:
         p_w = (
             pred_pts.to(self.work_dtype) - self.frame.vocab_centroid.to(self.work_dtype)
         ).flatten(-2)
         vocab_t = self.frame.vocab_centered_flat.transpose(0, 1)
+        # Pad tiny decode batches (`< 4` rows) so BLAS/cuBLAS selects the same GEMM kernel
+        # as full-sequence eager readout instead of a different-rounding GEMV path.
         if p_w.shape[0] * p_w.shape[1] < 4:
             flat = p_w.reshape(-1, p_w.shape[-1])
             n_rows = int(flat.shape[0])
@@ -516,6 +406,7 @@ class StaticInferenceSession:
         """Compute predicted points `(B, n_tail, C, N)` scoring only the last `n_tail` positions."""
         seq_len = int(token_ids.shape[1])
         eff_tail = min(seq_len, max(1, n_tail))
+        # Ensure at least 4 rows hit readout GEMMs when available, matching eager BLAS kernels.
         compute_tail = (
             min(seq_len, max(4, eff_tail))
             if int(token_ids.shape[0]) * eff_tail < 4
@@ -526,12 +417,13 @@ class StaticInferenceSession:
             None if self.eod_token_id is None else document_starts(token_ids, self.eod_token_id)
         )
         x, s = self._run_backbone_full(token_ids, starts)
-        mu_tail = (
-            causal_centroid(x)
-            if starts is None
-            else document_mean(x.mean(2), starts).unsqueeze(2)
-        )[:, tail_start:]
-        pred_tail = self._readout_selected(x[:, tail_start:], mu_tail, s[:, tail_start:])
+        x_centered = causal_centered(x) if starts is None else document_center(x, starts)
+        pred_tail = self.model.readout_centered(
+            x_centered[:, tail_start:],
+            s[:, tail_start:],
+            self.frame,
+            frame_disp_mat=self.frame_disp_mat,
+        )
         return pred_tail[:, -eff_tail:]
 
     @torch.inference_mode()
@@ -559,6 +451,9 @@ class StaticInferenceSession:
             pos_range=pos_range,
             pos_range_w=pos_range.to(self.work_dtype),
             layers=layers_st,
+            readout_anchor=torch.zeros(
+                (batch_size, 1, 1, self.model.cfg.spatial_dim), device=dev, dtype=self.model_dtype
+            ),
             readout_centroid_sum=torch.zeros(
                 (batch_size, 1, 1, self.model.cfg.spatial_dim), device=dev, dtype=self.model_dtype
             ),
@@ -566,7 +461,7 @@ class StaticInferenceSession:
             prev_eod=torch.zeros((batch_size,), device=dev, dtype=torch.bool),
         )
 
-    def _prefill_sem_dist(
+    def _prefill_sem_dist(  # noqa: PLR0914
         self, l_stat: _LayerStaticCache, l_st: _LayerDecodeState, u: Tensor, n_heads: int
     ) -> tuple[Tensor, Tensor]:
         bsz, _, seq_len = u.shape[:3]
@@ -579,10 +474,14 @@ class StaticInferenceSession:
             + u_sq.unsqueeze(-2)
             - 2.0 * torch.matmul(u_flat_w, u_flat_w.transpose(-1, -2))
         ).clamp_min(0.0).masked_fill(cached_eye_bool(seq_len, u.device), 0.0)
-        prefix_cum = d2_un.cumsum(dim=-2).cumsum(dim=-1).diagonal(dim1=-2, dim2=-1)
-        _ = l_st.prefix_d2_sum.copy_(prefix_cum[:, :, -1])
         counts = cached_arange_1(seq_len, u.device, self.work_dtype)
-        d_scale_m = safe_sqrt((prefix_cum / (counts * counts)).unsqueeze(-1) + l_stat.head_ref_d2)
+        u_sum_cum = u_flat_w.cumsum(dim=2)
+        u_sq_cum = u_sq.cumsum(dim=2)
+        _ = l_st.u_sum.copy_(u_sum_cum[:, :, -1])
+        _ = l_st.u_sq_sum.copy_(u_sq_cum[:, :, -1])
+        mu = u_sum_cum / counts.unsqueeze(-1)
+        mean_d2 = (2.0 * (u_sq_cum / counts - (mu * mu).sum(dim=-1))).clamp_min(0.0)
+        d_scale_m = safe_sqrt(mean_d2.unsqueeze(-1) + l_stat.head_ref_d2)
         bp = l_stat.bipolar
         proj = (u.to(self.work_dtype) * bp.r_pos).sum(dim=(-2, -1))
         l_st.u_role_proj[:, :, :seq_len] = proj
@@ -638,44 +537,24 @@ class StaticInferenceSession:
             assume_nonempty_rows=True,
         )
         return _aggregate_attn_outputs(
-            attn, l_stat, l_st, (x, s), (v_flat, v_flat), (alpha, safe_sqrt(d2_hat), d2_hat)
+            attn, l_st, (x, s), (v_flat, v_flat), (alpha, d2_hat), is_prefill=True
         )
 
-    def _run_ffn_centered(
-        self,
-        layer: AROLayer,
-        l_stat: _LayerStaticCache,
-        x: Tensor,
-        vc: Tensor,
-        s: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        ffn = layer.geom_ffn
-        u, k = apply_channel_matrix(l_stat.w_12, vc).chunk(2, dim=2)
-        cos_theta, nu, nk = cosine_sim_dimless(u.to(self.work_dtype), k.to(self.work_dtype))
-        s_normed, dg1, dg2 = ffn.scalar_branch.gate_offsets(s, self.work_dtype)
-        g1_in = (
-            cos_theta * ffn.g1_w.to(self.work_dtype).view(1, 1, -1, 1)
-            + ffn.g1_b.to(self.work_dtype).view(1, 1, -1, 1)
-            + dg1
-        )
-        g2_in = cos_theta * ffn.g2_w.to(self.work_dtype).view(1, 1, -1, 1) + dg2
-        s_out = ffn.scalar_branch.update(s, s_normed, cos_theta, nu)
-        g1, g2 = alg_sigmoid(g1_in), alg_tanh(g2_in)
-        z = g1.to(x.dtype) * u + (g2 * bounded_norm_ratio(nu, nk, max_ratio=4.0)).to(x.dtype) * k
-        return x + ffn.res_alpha_vec.to(x.dtype) * apply_channel_matrix(ffn.w3, z), s_out
-
+    @staticmethod
     def _prefill_ffn_layer(
-        self,
         layer: AROLayer,
         l_stat: _LayerStaticCache,
         l_st: _LayerDecodeState,
         x: Tensor,
         s: Tensor,
     ) -> tuple[Tensor, Tensor]:
-        cumsum = x.mean(dim=2, keepdim=True).cumsum(dim=1)
+        # Anchor running centroid sum at channel 0 of position 0 to match `causal_centered`.
+        _ = l_st.ffn_anchor.copy_(x[:, :1, :1, :])
+        x_a = x - l_st.ffn_anchor
+        cumsum = x_a.mean(dim=2, keepdim=True).cumsum(dim=1)
         _ = l_st.ffn_centroid_sum.copy_(cumsum[:, -1:])
         counts = cached_arange_1(x.shape[1], x.device, x.dtype).view(1, -1, 1, 1)
-        return self._run_ffn_centered(layer, l_stat, x, x - cumsum / counts, s)
+        return layer.geom_ffn.forward_centered(x, x_a - cumsum / counts, s, w_12=l_stat.w_12)
 
     @staticmethod
     def _reset_anchor(anchor: Tensor, value: Tensor, step: _StepMasks) -> None:
@@ -694,17 +573,18 @@ class StaticInferenceSession:
     ) -> tuple[Tensor, Tensor]:
         bsz = u_t.shape[0]
         u_flat_w = u_t.flatten(-2).to(self.work_dtype)
+        u_sq_t = (u_flat_w * u_flat_w).sum(dim=-1)
         _ = l_st.u_cache.index_copy_(2, step.cur_pos_idx, u_flat_w)
-        _ = l_st.u_sq_cache.index_copy_(2, step.cur_pos_idx, (u_flat_w * u_flat_w).sum(dim=-1))
+        _ = l_st.u_sq_cache.index_copy_(2, step.cur_pos_idx, u_sq_t)
         d2_un = _squared_dist_query_to_cache(u_flat_w, l_st.u_cache, l_st.u_sq_cache).masked_fill(
             step.is_self, 0.0
         )
-        _ = l_st.prefix_d2_sum.add_(
-            2.0 * torch.where(step.strict_past, d2_un, 0.0).squeeze(-2).sum(dim=-1)
-        )
+        _ = l_st.u_sum.add_(u_flat_w.squeeze(2))
+        _ = l_st.u_sq_sum.add_(u_sq_t.squeeze(2))
+        mu_t = l_st.u_sum / step.n_len_w.unsqueeze(-1)
+        mean_d2 = (2.0 * (l_st.u_sq_sum / step.n_len_w - (mu_t * mu_t).sum(dim=-1))).clamp_min(0.0)
         d_scale_m = safe_sqrt(
-            (l_st.prefix_d2_sum / (step.n_len_w * step.n_len_w)).view(bsz, u_t.shape[1], 1, 1)
-            + l_stat.head_ref_d2
+            mean_d2.view(bsz, u_t.shape[1], 1, 1) + l_stat.head_ref_d2
         )
         bp = l_stat.bipolar
         proj_t = (u_t.to(self.work_dtype) * bp.r_pos).sum(dim=(-2, -1))
@@ -765,7 +645,7 @@ class StaticInferenceSession:
             assume_nonempty_rows=True,
         )
         return _aggregate_attn_outputs(
-            attn, l_stat, l_st, (x_t, s_t), (v_t, l_st.v_cache), (alpha, safe_sqrt(d2_hat), d2_hat)
+            attn, l_st, (x_t, s_t), (v_t, l_st.v_cache), (alpha, d2_hat), is_prefill=False
         )
 
     def _document_step(
@@ -777,7 +657,8 @@ class StaticInferenceSession:
         _ = state.doc_start.copy_(torch.where(reset, cur_pos_scalar, state.doc_start))
         _ = state.prev_eod.copy_(is_eod)
         for l_st in state.layers:
-            _ = l_st.prefix_d2_sum.masked_fill_(reset.unsqueeze(-1), 0.0)
+            _ = l_st.u_sum.masked_fill_(reset.view(-1, 1, 1), 0.0)
+            _ = l_st.u_sq_sum.masked_fill_(reset.unsqueeze(-1), 0.0)
             _ = l_st.ffn_centroid_sum.masked_fill_(reset.view(-1, 1, 1, 1), 0.0)
         _ = state.readout_centroid_sum.masked_fill_(reset.view(-1, 1, 1, 1), 0.0)
         in_doc = state.pos_range.unsqueeze(0) >= state.doc_start.unsqueeze(-1)
@@ -786,9 +667,6 @@ class StaticInferenceSession:
             cur_pos_scalar=cur_pos_scalar,
             n_len_w=(cur_pos_scalar + 1 - state.doc_start).to(self.work_dtype).unsqueeze(-1),
             valid=(in_doc & (state.pos_range <= cur_pos_scalar)).view(-1, 1, 1, state.capacity),
-            strict_past=(in_doc & (state.pos_range < cur_pos_scalar)).view(
-                -1, 1, 1, state.capacity
-            ),
             is_self=(state.pos_range == cur_pos_scalar).view(1, 1, 1, -1),
             pos_range_w=state.pos_range_w,
             reset=reset,
@@ -804,7 +682,6 @@ class StaticInferenceSession:
                 cur_pos_scalar=cur_pos_scalar,
                 n_len_w=(cur_pos_scalar + 1).to(self.work_dtype),
                 valid=(state.pos_range <= cur_pos_scalar).view(1, 1, 1, -1),
-                strict_past=(state.pos_range < cur_pos_scalar).view(1, 1, 1, -1),
                 is_self=(state.pos_range == cur_pos_scalar).view(1, 1, 1, -1),
                 pos_range_w=state.pos_range_w,
             )
@@ -818,12 +695,21 @@ class StaticInferenceSession:
             self.model.aro_layers, self.layer_static, state.layers, strict=True
         ):
             x_t, s_t = self._step_attention_layer(layer, l_stat, l_st, (x_t, s_t), step)
-            _ = l_st.ffn_centroid_sum.add_(x_t.mean(dim=2, keepdim=True))
-            x_t, s_t = self._run_ffn_centered(
-                layer, l_stat, x_t, x_t - (l_st.ffn_centroid_sum / n_len_m), s_t
+            self._reset_anchor(l_st.ffn_anchor, x_t[:, :, :1, :], step)
+            x_a = x_t - l_st.ffn_anchor
+            _ = l_st.ffn_centroid_sum.add_(x_a.mean(dim=2, keepdim=True))
+            x_t, s_t = layer.geom_ffn.forward_centered(
+                x_t, x_a - (l_st.ffn_centroid_sum / n_len_m), s_t, w_12=l_stat.w_12
             )
-        _ = state.readout_centroid_sum.add_(x_t.mean(dim=2, keepdim=True))
-        return self._readout_selected(x_t, state.readout_centroid_sum / n_len_m, s_t)
+        self._reset_anchor(state.readout_anchor, x_t[:, :, :1, :], step)
+        x_ra = x_t - state.readout_anchor
+        _ = state.readout_centroid_sum.add_(x_ra.mean(dim=2, keepdim=True))
+        return self.model.readout_centered(
+            x_ra - (state.readout_centroid_sum / n_len_m),
+            s_t,
+            self.frame,
+            frame_disp_mat=self.frame_disp_mat,
+        )
 
     @torch.inference_mode()
     def decode_step_points(self, next_token_id: Tensor, state: IncrementalDecodeState) -> Tensor:
@@ -863,9 +749,14 @@ class StaticInferenceSession:
         ):
             x, s = self._prefill_attention_layer(layer, l_stat, l_st, x, s)
             x, s = self._prefill_ffn_layer(layer, l_stat, l_st, x, s)
-        _ = state.readout_centroid_sum.copy_(x.mean(dim=2, keepdim=True).sum(dim=1, keepdim=True))
-        pred_last = self._readout_selected(
-            x[:, -1:], state.readout_centroid_sum / float(prompt_len), s[:, -1:]
+        _ = state.readout_anchor.copy_(x[:, :1, :1, :])
+        x_ra = x - state.readout_anchor
+        _ = state.readout_centroid_sum.copy_(x_ra.mean(dim=2, keepdim=True).sum(dim=1, keepdim=True))
+        pred_last = self.model.readout_centered(
+            x_ra[:, -1:] - state.readout_centroid_sum / float(prompt_len),
+            s[:, -1:],
+            self.frame,
+            frame_disp_mat=self.frame_disp_mat,
         )
         state.cur_len = prompt_len
         return pred_last, state

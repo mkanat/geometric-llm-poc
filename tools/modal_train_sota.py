@@ -119,7 +119,9 @@ _PRESETS: dict[str, SotaTrainPreset] = {
 
 def build_sota_aro_cfg(size_m: int, *, vocab_size: int = 49_152, eod_token_id: int = 0) -> AROLMConfig:
     """Build the Arm C (`6x128, K=128`) pure-geometric 150M or 350M ARO config."""
-    depth, width, hidden = (14, 768, 2688) if size_m == 150 else (20, 1024, 3840)
+    if size_m == 150:
+        return AROLMConfig.arm_c(vocab_size=vocab_size, max_seq_len=2048, eod_token_id=eod_token_id)
+    depth, width, hidden = 20, 1024, 3840
     return AROLMConfig(
         vocab_size=vocab_size,
         eod_token_id=eod_token_id,

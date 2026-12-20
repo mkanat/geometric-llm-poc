@@ -49,7 +49,7 @@ from aro.data.scaling_corpus import (
     sha256_file,
     verify_corpus_manifest,
 )
-from aro.inference import document_starts
+from aro.geometry import document_starts
 from aro.nn_utils import (
     HybridMuonAdamW,
     ModelOptimizerConfig,

@@ -1,6 +1,6 @@
 """Reference and fast Hopper Triton CUDA kernels for ARO training and inference.
 
-Imported lazily by `aro.kernels` only when CUDA + Triton are installed so CPU-only
+Triton itself is imported conditionally behind `try: import triton` so CPU-only
 environments (including local unit tests and typechecking) have zero Triton dependency.
 """
 
@@ -370,10 +370,8 @@ else:
             k_min_ptr,
             tie_grad_ptr,
             vocab_size,
-            norm_bias_lam,
             log2_power: tl.constexpr,
             block_v: tl.constexpr,
-            use_norm_bias: tl.constexpr,
             save_tie_grad: tl.constexpr,
         ):
             row = tl.program_id(0)
@@ -393,9 +391,6 @@ else:
                 e_v = tl.load(e_sq_ptr + v_idx, mask=v_mask, other=0.0)
                 dist = tl.maximum(p_i + e_v - 2.0 * dot_v, 0.0)
                 d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
-                if use_norm_bias:
-                    u2 = tl.where(den_ok, tl.div_rn(e_v, safe_den), 0.0)
-                    d2 -= norm_bias_lam * u2
                 tile_min = tl.min(tl.where(v_mask, d2, _POS_INF), axis=0)
                 d2_min = tl.minimum(d2_min, tile_min)
 
@@ -412,9 +407,6 @@ else:
                 e_v = tl.load(e_sq_ptr + v_idx, mask=v_mask, other=0.0)
                 dist = tl.maximum(p_i + e_v - 2.0 * dot_v, 0.0)
                 d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
-                if use_norm_bias:
-                    u2 = tl.where(den_ok, tl.div_rn(e_v, safe_den), 0.0)
-                    d2 -= norm_bias_lam * u2
                 gap = tl.maximum(d2 - d2_min, 0.0)
                 x = gap * scale
                 inv = tl.div_rn(1.0, 1.0 + x)
@@ -439,8 +431,6 @@ else:
                 target_e = tl.load(e_sq_ptr + safe_tgt)
                 target_dist = tl.maximum(p_i + target_e - 2.0 * target_dot, 0.0)
                 target_d2 = tl.where(den_ok, tl.div_rn(target_dist, safe_den), 0.0)
-                if use_norm_bias:
-                    target_d2 -= norm_bias_lam * tl.where(den_ok, tl.div_rn(target_e, safe_den), 0.0)
                 tgt_x = tl.maximum(target_d2 - d2_min, 0.0) * scale
                 target_inv = tl.where(target_d2 > d2_min, tl.div_rn(1.0, 1.0 + tgt_x), 0.0)
                 total = gam * (target_inv - tl.div_rn(moment, tl.maximum(z_sum, 1.0)))
@@ -480,10 +470,8 @@ else:
             row_g_gamma_ptr,
             n_rows_f,
             vocab_size,
-            norm_bias_lam,
             log2_power: tl.constexpr,
             block_v: tl.constexpr,
-            use_norm_bias: tl.constexpr,
             bf16_dot: tl.constexpr,
         ):
             row = tl.program_id(0)
@@ -516,9 +504,6 @@ else:
                     e_v = tl.load(e_sq_ptr + v_idx, mask=v_mask, other=0.0)
                     dist = tl.maximum(p_i + e_v - 2.0 * dot_v, 0.0)
                     d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
-                    if use_norm_bias:
-                        u2 = tl.where(den_ok, tl.div_rn(e_v, safe_den), 0.0)
-                        d2 -= norm_bias_lam * u2
                     gap = tl.maximum(d2 - d2_min, 0.0)
                     inv = tl.div_rn(1.0, 1.0 + gap * scale)
                     w = inv
@@ -545,9 +530,6 @@ else:
                 raw = p_i + e_v - 2.0 * dot_v
                 dist = tl.maximum(raw, 0.0)
                 d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
-                if use_norm_bias:
-                    u2 = tl.where(den_ok, tl.div_rn(e_v, safe_den), 0.0)
-                    d2 -= norm_bias_lam * u2
                 gap = tl.maximum(d2 - d2_min, 0.0)
                 inv = tl.div_rn(1.0, 1.0 + gap * scale)
                 w = inv
@@ -573,10 +555,7 @@ else:
                 nan_f32 = tl.full((), float("nan"), dtype=tl.float32)
                 g_dot_v = tl.where(tgt_valid, -2.0 * g_raw, nan_f32)
                 tl.store(g_dot_ptr + row_base + v_idx, g_dot_v, mask=v_mask)
-                if use_norm_bias:
-                    g_e_v = tl.where(tgt_valid, g_raw - norm_bias_lam * g_dist, nan_f32)
-                    tl.store(g_e_mat_ptr + row_base + v_idx, g_e_v, mask=v_mask)
-                elif bf16_dot:
+                if bf16_dot:
                     # Feed both GEMMs directly, preserving unrounded norm gradients.
                     tl.store(g_e_mat_ptr + row_base + v_idx, tl.where(tgt_valid, g_raw, nan_f32), mask=v_mask)
                 r_psq += tl.sum(g_raw, axis=0)
@@ -636,7 +615,6 @@ else:
             dim_n: tl.constexpr,
             h_pad: tl.constexpr,
             n_pad: tl.constexpr,
-            has_dg: tl.constexpr,
             tok_blk: tl.constexpr,
             mixed: tl.constexpr,
         ):
@@ -685,12 +663,8 @@ else:
                     den_ok = den > 1e-30
                     raw_cos = tl.where(den_ok, tl.div_rn(dot_uk, tl.where(den_ok, den, 1.0)), 0.0)
                     cos_t = tl.minimum(tl.maximum(raw_cos, -1.0), 1.0)
-                    if has_dg:
-                        dg1 = tl.load(dg1_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
-                        dg2 = tl.load(dg2_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
-                    else:
-                        dg1 = tl.zeros((h_pad,), dtype=tl.float32)
-                        dg2 = tl.zeros((h_pad,), dtype=tl.float32)
+                    dg1 = tl.load(dg1_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                    dg2 = tl.load(dg2_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
                     l1 = cos_t * g1_w + g1_b + dg1
                     l2 = cos_t * g2_w + dg2
                     g1 = 0.5 * (1.0 + tl.div_rn(l1, tl.sqrt_rn(1.0 + l1 * l1)))
@@ -721,7 +695,7 @@ else:
                     tl.store(nu_out_ptr + tok64 * stride_h + h_offs, nu, mask=h_mask)
 
         @triton.jit
-        def _geom_equiv_block_bwd_kernel(  # noqa: ANN202, PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
+        def _geom_equiv_block_bwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
             vc_ptr,
             w1_ptr,
             w2_ptr,
@@ -752,7 +726,6 @@ else:
             c_pad: tl.constexpr,
             h_pad: tl.constexpr,
             n_pad: tl.constexpr,
-            has_dg: tl.constexpr,
             has_g_cos: tl.constexpr,
             has_g_nu: tl.constexpr,
             tok_blk: tl.constexpr,
@@ -814,12 +787,8 @@ else:
                     den_ok = den > 1e-30
                     raw_cos = tl.where(den_ok, tl.div_rn(dot_uk, tl.where(den_ok, den, 1.0)), 0.0)
                     cos_t = tl.minimum(tl.maximum(raw_cos, -1.0), 1.0)
-                    if has_dg:
-                        dg1 = tl.load(dg1_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
-                        dg2 = tl.load(dg2_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
-                    else:
-                        dg1 = tl.zeros((h_pad,), dtype=tl.float32)
-                        dg2 = tl.zeros((h_pad,), dtype=tl.float32)
+                    dg1 = tl.load(dg1_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
+                    dg2 = tl.load(dg2_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
                     l1 = cos_t * g1_w + g1_b + dg1
                     l2 = cos_t * g2_w + dg2
                     l1_sq_p1 = 1.0 + l1 * l1
@@ -872,9 +841,8 @@ else:
                     acc_gg1w += g_l1 * cos_t
                     acc_gg1b += g_l1
                     acc_gg2w += g_l2 * cos_t
-                    if has_dg:
-                        tl.store(g_dg1_ptr + tok64 * stride_h + h_offs, g_l1, mask=h_mask)
-                        tl.store(g_dg2_ptr + tok64 * stride_h + h_offs, g_l2, mask=h_mask)
+                    tl.store(g_dg1_ptr + tok64 * stride_h + h_offs, g_l1, mask=h_mask)
+                    tl.store(g_dg2_ptr + tok64 * stride_h + h_offs, g_l2, mask=h_mask)
 
                     g_cos_in = (
                         tl.load(g_cos_ptr + tok64 * stride_h + h_offs, mask=h_mask, other=0.0)
@@ -1247,7 +1215,7 @@ else:
         def _flash_norms_kernel(  # noqa: ANN202, PLR0913, PLR0917
             u_ptr, role_ptr, sq_ptr, sk_ptr, usq_ptr, udr_ptr, qq_ptr, kk_ptr,
             length, heads, du: tl.constexpr, ds: tl.constexpr,
-            bu: tl.constexpr, bs: tl.constexpr, bipolar: tl.constexpr,
+            bu: tl.constexpr, bs: tl.constexpr,
         ):
             # Each pair of polarities shares spatial coordinates. Compute their
             # norms once and use identical FP32 terms across all tile layouts.
@@ -1262,8 +1230,8 @@ else:
             k = tl.load(sk_ptr + offsets, mask, 0.0).to(tl.float32)
             tl.store(qq_ptr + idx, tl.sum(q * q, axis=1), valid)
             tl.store(kk_ptr + idx, tl.sum(k * k, axis=1), valid)
-            if (bh % 2 == 0) | (not bipolar):
-                mh = bh // 2 if bipolar else bh
+            if bh % 2 == 0:
+                mh = bh // 2
                 pos = mh.to(tl.int64) * length + rows
                 c = tl.arange(0, bu)
                 x = tl.load(
@@ -1271,15 +1239,14 @@ else:
                     valid[:, None] & (c[None, :] < du), 0.0,
                 ).to(tl.float32)
                 tl.store(usq_ptr + pos, tl.sum(x * x, axis=1), valid)
-                if bipolar:
-                    r = tl.load(role_ptr + (mh % heads) * du + c, c < du, 0.0)
-                    tl.store(udr_ptr + pos, tl.sum(x * r[None, :], axis=1), valid)
+                r = tl.load(role_ptr + (mh % heads) * du + c, c < du, 0.0)
+                tl.store(udr_ptr + pos, tl.sum(x * r[None, :], axis=1), valid)
 
         @triton.jit
         def _flash_row_dot_kernel(  # noqa: ANN202, PLR0913, PLR0917
             gs_ptr, s_ptr, gv_ptr, v_ptr, vv_ptr, gm_ptr, m_ptr, gm2_ptr, m2_ptr,
             out_ptr, rows, ds: tl.constexpr, dv: tl.constexpr, bs: tl.constexpr, bv: tl.constexpr,
-            z_ptr, gs_scaled, gv_scaled, pack: tl.constexpr,
+            z_ptr, gs_scaled, gv_scaled,
         ):
             i = tl.program_id(0) * 8 + tl.arange(0, 8)
             valid = i < rows
@@ -1293,11 +1260,10 @@ else:
             vm = valid[:, None] & (c[None, :] < dv)
             vals = tl.load(v_ptr + vi, vm, 0.0) + tl.load(vv_ptr + vi, vm, 0.0).to(tl.float32)
             gv = tl.load(gv_ptr + vi, vm, 0.0)
-            if pack:
-                # Round once per token, outside all the causal matrix loops.
-                inv = tl.div_rn(1.0, tl.load(z_ptr + i, valid, 1.0))
-                tl.store(gs_scaled + si, gs * inv[:, None], sm)
-                tl.store(gv_scaled + vi, gv * inv[:, None], vm)
+            # Round once per token, outside all the causal matrix loops.
+            inv = tl.div_rn(1.0, tl.load(z_ptr + i, valid, 1.0))
+            tl.store(gs_scaled + si, gs * inv[:, None], sm)
+            tl.store(gv_scaled + vi, gv * inv[:, None], vm)
             acc += tl.sum(gv * vals, axis=1)
             acc += tl.load(gm_ptr + i, valid, 0.0) * tl.load(m_ptr + i, valid, 0.0)
             acc += tl.load(gm2_ptr + i, valid, 0.0) * tl.load(m2_ptr + i, valid, 0.0)
@@ -1403,11 +1369,10 @@ def launch_causal_prefix_mean_d2_bwd(u_3d: Tensor, g_out_2d: Tensor) -> Tensor: 
     return gu
 
 
-def launch_vocab_alg_gap_nll_fwd(  # noqa: PLR0914 # pragma: no cover
+def launch_vocab_alg_gap_nll_fwd(  # pragma: no cover
     inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     *,
     log2_power: int,
-    norm_bias_lambda: float = 0.0,
     tie_grad: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Launch fused vocabulary squared-distance + algebraic-gap NLL forward kernel."""
@@ -1419,7 +1384,6 @@ def launch_vocab_alg_gap_nll_fwd(  # noqa: PLR0914 # pragma: no cover
     d2_min = torch.empty((n_rows,), device=dev, dtype=dt)
     z_out = torch.empty((n_rows,), device=dev, dtype=dt)
     k_min = torch.empty((n_rows,), device=dev, dtype=dt)
-    use_nb = abs(norm_bias_lambda) > 0.0
     _ = _vocab_alg_gap_nll_fwd_kernel[(n_rows,)](
         dot_2d,
         p_sq_1d,
@@ -1433,22 +1397,19 @@ def launch_vocab_alg_gap_nll_fwd(  # noqa: PLR0914 # pragma: no cover
         k_min,
         k_min if tie_grad is None else tie_grad,
         vocab_size,
-        _f32_scalar(norm_bias_lambda),
         log2_power=log2_power,
         block_v=4096 if FAST_HOPPER.get() and vocab_size == 4096 else (2048 if tie_grad is not None else 1024),
         enable_fp_fusion=FAST_HOPPER.get(),
-        use_norm_bias=int(use_nb),
         save_tie_grad=tie_grad is not None,
     )
     return nll.mean(), d2_min, z_out, k_min
 
 
-def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0914 # pragma: no cover
+def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
     saved: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     g_out: Tensor,
     *,
     log2_power: int,
-    norm_bias_lambda: float = 0.0,
     tie_grad: Tensor | None = None,
     fast_hopper: bool | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -1461,10 +1422,9 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0914 # pragma: no cover
     n_rows, vocab_size = dot_2d.shape
     dev = dot_2d.device
     dt = dot_2d.dtype
-    use_nb = abs(norm_bias_lambda) > 0.0
     bf16_dot = tie_grad is not None
     g_dot = torch.empty_like(dot_2d, dtype=torch.bfloat16 if bf16_dot else dt)
-    g_e_mat = torch.empty_like(dot_2d) if use_nb or bf16_dot else g_dot
+    g_e_mat = torch.empty_like(dot_2d) if bf16_dot else g_dot
     g_p_sq = torch.empty_like(p_sq_1d)
     row_g_denom = torch.empty((n_rows,), device=dev, dtype=dt)
     row_g_gamma = torch.empty((n_rows,), device=dev, dtype=dt)
@@ -1487,14 +1447,12 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0913, PLR0914 # pragma: no cover
         row_g_gamma,
         _f32_scalar(float(n_rows)),
         vocab_size,
-        _f32_scalar(norm_bias_lambda),
         log2_power=log2_power,
         block_v=4096 if fast and vocab_size == 4096 else 1024,
         enable_fp_fusion=fast,
-        use_norm_bias=int(use_nb),
         bf16_dot=bf16_dot,
     )
-    g_e_sq = g_e_mat.sum(dim=0) if use_nb or bf16_dot else (-0.5) * g_dot.sum(dim=0)
+    g_e_sq = g_e_mat.sum(dim=0) if bf16_dot else (-0.5) * g_dot.sum(dim=0)
     return g_dot, g_p_sq, g_e_sq, row_g_denom.sum(), row_g_gamma.sum()
 
 
@@ -1524,8 +1482,6 @@ def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
     inputs: tuple[
         Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor
     ],
-    *,
-    has_dg: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Launch fused register-resident GeometricEquivariantBlock forward kernel."""
     x_3d, vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = inputs
@@ -1549,8 +1505,8 @@ def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
         g1_b,
         g2_w,
         res_alpha,
-        dg1_2d if has_dg else g1_w,
-        dg2_2d if has_dg else g1_w,
+        dg1_2d,
+        dg2_2d,
         x_out,
         cos_out,
         nu_out,
@@ -1560,7 +1516,6 @@ def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
         dim_n=dim_n,
         h_pad=h_pad,
         n_pad=n_pad,
-        has_dg=int(has_dg),
         tok_blk=tok_blk,
         mixed=mixed,
         num_warps=(4 if n_pad > 64 else 2) if mixed else 4,
@@ -1572,8 +1527,6 @@ def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
 def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
     saved: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     grads: tuple[Tensor, Tensor | None, Tensor | None],
-    *,
-    has_dg: bool,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Launch deterministic recomputing backward for fused GeometricEquivariantBlock."""
     vc_3d, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1_2d, dg2_2d = saved
@@ -1589,9 +1542,10 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
     # Accumulate four tokens locally to quarter the FP32 parameter partials.
     tok_blk = 4 if mixed else 16
     n_ctas = int(triton.cdiv(n_tok, tok_blk))
-    g_vc = torch.empty_like(vc_3d)
-    g_dg1 = dg1_2d.new_empty((n_tok, hid_ch)) if has_dg else vc_3d.new_empty((0, hid_ch))
-    g_dg2 = dg2_2d.new_empty((n_tok, hid_ch)) if has_dg else vc_3d.new_empty((0, hid_ch))
+    # Keep the spatial residual gradient in FP32 even when centered operands are BF16.
+    g_vc = torch.empty(vc_3d.shape, device=vc_3d.device, dtype=torch.float32)
+    g_dg1 = dg1_2d.new_empty((n_tok, hid_ch))
+    g_dg2 = dg2_2d.new_empty((n_tok, hid_ch))
     part_gw1 = w1.new_empty((n_ctas, hid_ch, num_ch))
     part_gw2 = w2.new_empty((n_ctas, hid_ch, num_ch))
     part_gw3 = w3.new_empty((n_ctas, num_ch, hid_ch))
@@ -1608,14 +1562,14 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
         g1_b,
         g2_w,
         res_alpha,
-        dg1_2d if has_dg else g1_w,
-        dg2_2d if has_dg else g1_w,
+        dg1_2d,
+        dg2_2d,
         gx_out_3d.contiguous(),
         g_cos_2d.contiguous() if g_cos_2d is not None else g1_w,
         g_nu_2d.contiguous() if g_nu_2d is not None else g1_w,
         g_vc,
-        g_dg1 if has_dg else g1_w,
-        g_dg2 if has_dg else g1_w,
+        g_dg1,
+        g_dg2,
         part_gw1,
         part_gw2,
         part_gw3,
@@ -1630,7 +1584,6 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
         c_pad=c_pad,
         h_pad=h_pad,
         n_pad=n_pad,
-        has_dg=int(has_dg),
         has_g_cos=int(g_cos_2d is not None),
         has_g_nu=int(g_nu_2d is not None),
         tok_blk=tok_blk,
@@ -1653,17 +1606,17 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
 
 
 # Cap pair scratch at 32M entries (512 MiB in backward). Nothing quadratic
-# survives a layer. The original streaming implementation covers other shapes.
+# survives a layer.
 _HOPPER_PAIRS = 1 << 25
 
 
-def hopper_staged(  # noqa: PLR0913 # pragma: no cover
-    u: Tensor, q: Tensor, sv: Tensor, vec: Tensor, *, bipolar: bool, subquad: bool, mixed: bool,
+def hopper_staged(  # pragma: no cover
+    u: Tensor, q: Tensor, sv: Tensor, vec: Tensor,
 ) -> bool:
     """Whether the shared-Gram Hopper path supports this configuration."""
     _, heads, length, ds = q.shape
     return (
-        bipolar and subquad and mixed and q.dtype == torch.bfloat16
+        q.dtype == torch.bfloat16
         and u.dtype == sv.dtype == vec.dtype == torch.bfloat16
         and length % 64 == 0 and 64 <= length <= 2048
         and heads * length * length <= _HOPPER_PAIRS
@@ -1784,7 +1737,7 @@ def _flash_norms(  # pragma: no cover
     kk = torch.empty_like(qq)
     _ = _flash_norms_kernel[(int(triton.cdiv(length, 8)), batch * heads)](
         u, role, q, k, usq, udr, qq, kk, length, u.shape[1], du, ds,
-        triton.next_power_of_2(du), triton.next_power_of_2(ds), True, enable_fp_fusion=True,  # noqa: FBT003
+        triton.next_power_of_2(du), triton.next_power_of_2(ds), enable_fp_fusion=True,
     )
     return usq, udr, qq, kk
 
@@ -1906,7 +1859,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     c_row = torch.empty_like(mean_d)
     _ = _flash_row_dot_kernel[(int(triton.cdiv(c_row.numel(), 8)),)](
         g_s_agg, s_agg, g_v_agg, v_agg, v_vec, g_md, mean_d, g_md2, mean_d2,
-        c_row, c_row.numel(), d_sv, d_v, bd_sv, bd_v, z_out, gs_scaled, gv_scaled, True,  # noqa: FBT003
+        c_row, c_row.numel(), d_sv, d_v, bd_sv, bd_v, z_out, gs_scaled, gv_scaled,
         enable_fp_fusion=True,
     )
 

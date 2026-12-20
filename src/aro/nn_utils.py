@@ -222,6 +222,7 @@ def ensure_adamw_fused_flag(opt: torch.optim.Optimizer, *, expected_fused: bool)
         return
     for group in opt.param_groups:
         group["fused"] = expected_fused
+        group["capturable"] = expected_fused
         for param in cast("list[Tensor]", group["params"]):
             st = cast("dict[str, object]", opt.state.get(param, {}))
             step_t = st.get("step")

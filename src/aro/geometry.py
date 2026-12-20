@@ -2,7 +2,8 @@
 
 All primitives operate in arbitrary spatial dimension N >= 1 and preserve exact
 Sim(N) = R^N rtimes (R_{>0} x O(N)) equivariance/invariance matching the formal
-Lean 4 proofs in `src/aro/lean/AxiomaticAI.lean`.
+Lean 4 proofs in `src/aro/lean/AxiomaticAI.lean` (up to the `1e-30` numerical
+division/sqrt guard floor).
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast, final, override
 
 import torch
+from torch.nn import functional as fn
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -51,10 +53,16 @@ def _graph_capturing(key: tuple[object, ...]) -> bool:
 def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -> Tensor:
     norm_key = tuple(_canonical_device(x) if isinstance(x, torch.device) else x for x in key)
     cached = _STATIC_GEOM_CACHE.get(norm_key)
-    if _graph_capturing(norm_key):
+    capturing = _graph_capturing(norm_key)
+    if capturing:
         _GRAPH_PINNED_KEYS.add(norm_key)
     if cached is not None:
         return cached
+    if capturing:  # pragma: no cover
+        raise RuntimeError(
+            f"Static geometry cache miss for {norm_key} during CUDA graph capture; "
+            + "call prewarm_static_geometry_cache() before capturing"
+        )
     if len(_STATIC_GEOM_CACHE) >= _MAX_STATIC_CACHE_ENTRIES:
         oldest = next((k for k in _STATIC_GEOM_CACHE if k not in _GRAPH_PINNED_KEYS), None)
         if oldest is not None:
@@ -170,6 +178,15 @@ def bipolar_pair_dist_sq(d2_unshifted: Tensor, u: Tensor, r_pos: Tensor) -> Tens
     d2_neg = (base - shift_term).clamp_min(0.0)
     *lead, n_pairs, seq_len, _ = d2_unshifted.shape
     return torch.stack([d2_pos, d2_neg], dim=-3).reshape(*lead, 2 * n_pairs, seq_len, seq_len)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadoutFrame:
+    """Minimal frame view needed by `_SpatialFrameReadout` (`q_axes`, `coord_scale`, `vocab_centroid`)."""
+
+    q_axes: Tensor
+    coord_scale: Tensor
+    vocab_centroid: Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,10 +352,13 @@ def pairwise_rms_scale(
 
 
 class _SavedTensorCtx(Protocol):
-    """Typed view of PyTorch's `FunctionCtx` exposing `saved_tensors`."""
+    """Typed view of PyTorch's `FunctionCtx` exposing `saved_tensors` and `needs_input_grad`."""
 
     @property
     def saved_tensors(self) -> tuple[Tensor, ...]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, ...]: ...
 
 
 @final
@@ -410,17 +430,21 @@ def causal_prefix_rms_scale(
 
 def causal_centroid(x: Tensor) -> Tensor:
     """Compute causal translation-equivariant centroid `(B, L, 1, N)` of `x: (B, L, C, N)`."""
-    tok_mean = x.mean(dim=2, keepdim=True)
+    anchor = x[:, :1, :1, :]
+    tok_mean = (x - anchor).mean(dim=2, keepdim=True)
     seq_len = x.shape[1]
     counts = cached_arange_1(seq_len, x.device, x.dtype).view(1, seq_len, 1, 1)
-    return tok_mean.cumsum(dim=1) / counts
+    return anchor + tok_mean.cumsum(dim=1) / counts
 
 
 def causal_centered(x: Tensor) -> Tensor:
     """Compute `x - causal_centroid(x)` in anchored coordinates so translations cancel identically."""
     anchor = x[:, :1, :1, :]
     x_a = x - anchor
-    return x_a - causal_centroid(x_a)
+    tok_mean = x_a.mean(dim=2, keepdim=True)
+    seq_len = x.shape[1]
+    counts = cached_arange_1(seq_len, x.device, x.dtype).view(1, seq_len, 1, 1)
+    return x_a - tok_mean.cumsum(dim=1) / counts
 
 
 def disable_compiler[F](fn: F) -> F:
@@ -455,14 +479,12 @@ def random_orthogonal(
     generator: torch.Generator | None = None,
 ) -> Tensor:
     """Sample a random orthogonal matrix R in O(dim) (or SO(dim) if include_reflection=False)."""
+    # Sign-canonical QR of a Gaussian matrix is already Haar-distributed on O(dim)
+    # (equal probability of det = +1 and det = -1). Flip row 0 only when SO(dim) is requested.
     mat = torch.randn((dim, dim), device=device, dtype=dtype, generator=generator)
     q = qr_orthonormal_rows(mat)
-    if include_reflection:
-        should_flip = torch.rand((), device=device, generator=generator).item() < 0.5
-    else:
-        should_flip = float(torch.det(q.to(torch.float64)).item()) < 0.0
-    if should_flip:
-        flip = torch.ones((dim, 1), device=device, dtype=dtype)
+    if not include_reflection and float(torch.det(q.to(torch.float64)).item()) < 0.0:
+        flip = torch.ones((dim, 1), device=q.device, dtype=dtype)
         flip[(0, 0)] = -1.0
         return q * flip
     return q
@@ -567,8 +589,9 @@ class _AlgGapLogZFn(torch.autograd.Function):
             w = torch.square(w)
         z = w.sum(dim=-1, keepdim=True)
         z_clamped = z.clamp_min(1.0)
-        grad_factor = torch.where(z >= 1.0, (-power / z_clamped) * w * inv, 0.0)
-        ctx.save_for_backward(grad_factor)
+        if cast("_SavedTensorCtx", cast("object", ctx)).needs_input_grad[0]:
+            grad_factor = torch.where(z >= 1.0, (-power / z_clamped) * w * inv, 0.0)
+            ctx.save_for_backward(grad_factor)
         return torch.log(z_clamped)
 
     @staticmethod
@@ -653,3 +676,24 @@ def alg_gap_log_probs(d2: Tensor, gamma: Tensor, *, log2_power: int) -> Tensor:
     scaled_gap = gamma * gap / power
     log_z = alg_gap_log_z(scaled_gap, log2_power=log2_power)
     return -power * torch.log1p(scaled_gap) - log_z
+
+
+def document_starts(token_ids: Tensor, eod_token_id: int) -> Tensor:
+    """Return each position's document start `(B, L)`; every EOD and the token after it open a document."""
+    eod = token_ids == eod_token_id
+    reset = eod | fn.pad(eod[:, :-1], (1, 0))
+    pos = torch.arange(token_ids.shape[1], device=token_ids.device)
+    return torch.where(reset, pos, 0).cummax(1).values
+
+
+def check_temperature(temperature: float) -> None:
+    """Reject a non-positive sampling temperature (greedy decoding lives in `generate`)."""
+    if not temperature > 0.0:
+        raise ValueError(
+            f"temperature must be > 0, got {temperature}; generate() treats temperature <= 0 as greedy"
+        )
+
+
+def vocab_d2_hat(p_sq: Tensor, e_sq: Tensor, dot: Tensor, scale_sq: Tensor) -> Tensor:
+    """Scale-normalized squared readout distances from `||p||^2`, `||e||^2`, and `p . e`."""
+    return safe_div((p_sq + e_sq - 2.0 * dot).clamp_min(0.0), scale_sq)

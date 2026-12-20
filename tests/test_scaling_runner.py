@@ -28,6 +28,7 @@ from aro.nn_utils import (
     ModelOptimizerConfig,
     backward_loss,
     build_model_optimizer,
+    ensure_adamw_fused_flag,
     step_optimizer,
 )
 from aro.train.modal_train import run_modal_scaling_segment
@@ -46,6 +47,7 @@ from aro.train.train_lm import (
     StridedBlockReader,
     WsdSchedule,
     build_step_microbatches,
+    is_wsd_stable_step,
     load_token_tensor,
     next_packed_batch,
     next_strided_packed_batch,
@@ -1093,3 +1095,46 @@ def test_strided_block_reader_rejects_truncated_or_altered_shards(tmp_path: Path
     _ = shard.write_bytes(data)
     with pytest.raises(ValueError, match="Block 0 SHA-256 mismatch"):
         _ = StridedBlockReader(tmp_path, BlockManifest((_block(),))).batch(0)
+
+
+def test_arm_c_preset_wsd_stable_step_and_fused_capturable_sync() -> None:
+    """Verify Arm C preset, WSD stable step predicate, implicit frame_dim init, and capturable sync."""
+    arm_c = AROLMConfig.arm_c()
+    assert (arm_c.spatial_dim, arm_c.num_channels, arm_c.n_layers, arm_c.scalar_dim) == (
+        128,
+        6,
+        14,
+        768,
+    )
+    assert arm_c.resolved_frame_dim == 128
+
+    # init_scaling_model handles omitted emergent_frame_dim via resolved_frame_dim.
+    cfg_no_frame = _tiny_aro_cfg()
+    _ = cfg_no_frame.pop("emergent_frame_dim", None)
+    spec = _tiny_segment_spec("unused", run_name="implicit_frame", model_cfg=cfg_no_frame)
+    model = init_scaling_model(spec)
+    assert isinstance(model, AROLanguageModel)
+
+    sched = WsdSchedule(
+        peak_lr=1e-3, min_lr=1e-4, warmup_steps=2, cooldown_start_step=7, cooldown_steps=3
+    )
+    assert [is_wsd_stable_step(s, sched) for s in range(10)] == [
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+    ]
+    assert is_wsd_stable_step(5, WsdSchedule(peak_lr=1e-3, min_lr=1e-4, warmup_steps=2))
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    opt.param_groups[0]["fused"] = True
+    opt.param_groups[0]["capturable"] = True
+    ensure_adamw_fused_flag(opt, expected_fused=False)
+    assert opt.param_groups[0]["fused"] is False
+    assert opt.param_groups[0]["capturable"] is False

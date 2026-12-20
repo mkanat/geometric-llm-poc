@@ -13,6 +13,7 @@ from aro.geometry import (
     causal_prefix_rms_scale,
     channel_pairwise_dist_sq,
     clear_static_geometry_cache,
+    document_starts,
     frame_role_axes,
     measure_embedding_geometry,
     pairwise_rms_scale,
@@ -23,7 +24,6 @@ from aro.geometry import (
     time_ruler_matrix,
     zero_sum_contrast_matrix,
 )
-from aro.inference import document_starts
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all

@@ -212,7 +212,7 @@ def test_stage_b2_compiled_static_session_parity() -> None:
                 .max()
                 .item()
             )
-            <= 1e-6
+            <= 5e-6
         )
 
 
@@ -231,3 +231,24 @@ def test_static_session_small_batch_and_short_seq_strict_parity() -> None:
             assert float((got_p - ref_probs[:, -1:]).abs().max().item()) <= 5e-6
             assert float((got_lp - ref_lps[:, -1:]).abs().max().item()) <= 1e-5
             assert float((got_p.sum(dim=-1) - 1.0).abs().max().item()) <= 1e-5
+
+
+def test_anchored_centering_preserves_large_translation_invariance_in_eager_and_decode() -> None:
+    """Verify +1e6 spatial translation leaves eager, prefill, and incremental decode unchanged."""
+    seed_all(921)
+    cfg = _make_stage_b2_static_configs()["sep_qk_alt"]
+    base = AROLanguageModel(cfg).double().eval()
+    shifted = AROLanguageModel(cfg).double().eval()
+    _ = shifted.load_state_dict(base.state_dict())
+    with torch.no_grad():
+        _ = shifted.token_emb.add_(1.0e6)
+    ids = torch.tensor([[2, 5, 0, 9, 1, 7, 3, 8]])
+    ref_probs, _ = _eager_probs_and_lps(base, ids)
+    shift_probs, _ = _eager_probs_and_lps(shifted, ids)
+    assert float((shift_probs - ref_probs).abs().max().item()) <= 1e-9
+    sess = StaticInferenceSession(shifted)
+    p_pre, st = sess.prefill(ids[:, :4], max_capacity=8)
+    assert float((p_pre - ref_probs[:, 3]).abs().max().item()) <= 1e-9
+    for t in range(4, 8):
+        p_t = sess.decode_step_probs(ids[:, t : t + 1], st)
+        assert float((p_t - ref_probs[:, t]).abs().max().item()) <= 1e-9

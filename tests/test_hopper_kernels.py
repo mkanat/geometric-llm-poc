@@ -19,8 +19,8 @@ from aro.geometry import (
     pairwise_rms_scale,
     random_orthogonal,
     safe_sqrt,
+    vocab_d2_hat,
 )
-from aro.inference import vocab_d2_hat
 from aro.kernels import (
     aro_runtime_mode,
     flash_alg_attn_mode,
@@ -414,7 +414,7 @@ def test_meta_fake_ops() -> None:  # noqa: PLR0914
     dg1_m = torch.empty((16, 16), device="meta", requires_grad=True)
     dg2_m = torch.empty((16, 16), device="meta", requires_grad=True)
     xo_m, cos_m, nu_m = kernels._OP_GEOM_BLOCK_FWD(  # pyright: ignore[reportPrivateUsage]
-        x_m, vc_m, w1_m, w2_m, w3_m, g1w_m, g1b_m, g2w_m, ra_m, dg1_m, dg2_m
+        x_m, vc_m, w1_m, w2_m, w3_m, g1w_m, g1b_m, g2w_m, ra_m, dg1_m, dg2_m, False  # noqa: FBT003
     )
     assert xo_m.shape == (16, 8, 64)
     assert cos_m.shape == (16, 16)
@@ -883,7 +883,8 @@ def test_fast_hopper_parallel_prefix_and_restore(length: int) -> None:
     precision = torch.get_float32_matmul_precision()
     fusion = os.environ.get("TRITON_DEFAULT_FP_FUSION")
     with kernels.fast_hopper_mode():
-        assert torch.backends.cuda.matmul.allow_tf32
+        assert torch.get_float32_matmul_precision() == precision
+        assert not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
         assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "1"
         actual = fused_causal_prefix_rms_scale(u)
         (back,) = torch.autograd.grad(actual, u, grad)

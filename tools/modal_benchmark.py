@@ -116,7 +116,7 @@ def _isolation(model: AROLanguageModel, ids: torch.Tensor, vocab: int) -> dict[s
         error = float((a - b).abs().max().item())
     frame = build_emergent_spatial_frame(model.token_emb, model.frame_contrasts)
     x = model.token_emb[ids]
-    s = model._encode_initial_scalars(x, frame)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+    s = model.encode_initial_scalars(x, frame)
     roles = frame_role_axes(frame, model.cfg.num_channels)
     starts = model._document_starts(ids)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
     x0, s0 = x, s

@@ -96,3 +96,39 @@ There is no closed-form accuracy optimum from $(P, V, H)$ alone. Before a traini
 3. **Size the frame interface $K$:** $1 \le K \le \min(N, V - 1)$. Using $K = \min(N, V - 1, \lfloor d_s / C \rfloor)$ maximizes frame width while keeping the scalar-to-frame projection $W_s \in \mathbb{R}^{CK \times d_s}$ surjective (e.g. $6 \times 128 \implies CK = 768 = d_s$).
 4. **Solve the exact parameter equation** for $(L, d_s, f_\ell)$ with $(m, b) \in \{(96, 192), (128, 256)\}$.
 5. **Keep ambient $N$ fixed rather than dynamic:** varying $N$ per layer breaks common-space residual transport, raw Matryoshka truncation breaks rotational invariance, and static shapes are required for Hopper kernels. Let intrinsic dimension emerge naturally inside a fixed ambient $N$.
+
+---
+
+## 6. Empirical Calibration (`aro_dim_sweep_v1`) & General Sizing Principle
+
+The 5-way matched `~150M` ARO-only sweep on `scaling_v4/sota_v4_21b` (`V=49,152`, `H=4`, `L=512`, `4,500` main + `500` WSD cooldown = `327.7M` tokens, `peak_lr=5e-3`) cleanly isolated every variable in the equations above:
+
+| Arm | Config (`C×N, K, L, d_s, FFN`) | `CN` | `CK / d_s` | Uncooled BPB | Cooled BPB | `tok/s` | PR (`ch0 / flat`) |
+|---|---|---:|---:|---:|---:|---:|---|
+| **C** | **`6×128, K=128, 14L, d=768, FFN=2688`** | **`768`** | **`1.00`** | **`1.13755`** | **`1.08292`** | `123.3k` | `126.8 / 723.1` |
+| **D** | `6×128, K=64, 14L, d=768, FFN=2688` | `768` | `0.50` | `1.13982` | `1.08614` | `124.0k` | `126.7 / 721.4` |
+| **B** | `4×128, K=128, 14L, d=768, FFN=3072` | `512` | `0.67` | `1.14436` | `1.08930` | `136.3k` | `125.7 / 484.8` |
+| **E** | `8×64, K=64, 8L, d=1024, FFN=3968` | `512` | `0.50` | `1.15334` | `1.09870` | **`214.9k`** | `63.3 / 482.0` |
+| **A** | `8×64, K=64, 14L, d=768, FFN=3072` | `512` | `0.67` | `1.15014` | `1.11592` | `162.4k` | `63.2 / 482.3` |
+
+### General Pre-Training Sizing Principle (Empirically Calibrated)
+
+For any future ARO run with target parameter budget $P$, vocabulary size $V$, and scalar width $d_s$:
+
+1. **Match the geometric interface to the scalar backbone (`CN = CK ≈ d_s`), capped by embedding budget:**
+   $$C N = C K \approx \min\!\left(d_s,\; \left\lfloor \frac{\rho_{\max} P}{V} \right\rfloor_{64}\right), \qquad \rho_{\max} \approx 0.25.$$
+   - *Evidence:* Raising `CN` from `512 → 768` (`C` vs `B`, matching `CK = d_s = 768`) improved BPB by `-0.0068` uncooled / `-0.0064` cooled even after paying `12.6M` parameters out of the scalar FFNs.
+2. **Keep the emergent QR frame full rank (`K = N`):**
+   - *Evidence:* Truncating `K = 64` at `6×128` (`D` vs `C`) saved `<0.6%` wall-clock time and `0.39%` parameters while costing `+0.0023` BPB uncooled / `+0.0032` cooled and higher grad norms (`0.565` vs `0.456`). Never starve $K < N$ when $C N \le d_s$.
+3. **Favor ambient spatial width $N$ over channel multiplicity $C$ (subject to $C \ge H$):**
+   - *Evidence:* At fixed `CN = 512` and identical body (`B` `4×128` vs `A` `8×64`), doubling $N$ and halving $C$ beat `8×64` by `-0.0058` uncooled / `-0.0266` cooled, and ARO populated nearly all 128 spatial directions (`PR = 125.7–126.8 / 128`).
+4. **Separate architecture selection from kernel specialization:**
+   - Do not let an existing specialized kernel (like the `(8, 16, 64)`-only fused geometric FFN) lock the model into $N = 64$. Choose $(C, N, K, d_s)$ by Rules 1–3, keep staged Hopper attention alignment ($h N = 128$ where feasible), and generalize the fused geometric FFN kernel to the winning $(C, N)$ shape.
+5. **Depth vs scalar width trade-off:**
+   - Shallower, wider scalar stacks (`E`: `8L × 1024d`) deliver dramatic throughput and VRAM wins (`215k tok/s`, `41 GiB`), but per-token quality at `150M` favors depth + `N=128` geometry (`C` beats `E` by `-0.0158` BPB).
+
+### Scope Boundary (Falsifiable Predictions for Next Scale)
+- Confirmed empirically at $P \approx 150\text{M}$, $V = 49{,}152$, $N \in \{64, 128\}$, $CN \in \{512, 768\}$.
+- **Next falsifiable predictions** of Rules 1–3:
+  - At **$P \approx 350\text{M}$, $d_s = 1024$, $V = 49{,}152$**: `CN = CK = 1,024` (`14.4%` embedding share, e.g. `8×128, K=128` with `H=8` or generalized `hN=256` at `H=4`) should strictly outperform keeping `8×64` (`CN = 512`).
+  - Whether $N = 256$ continues beating $N = 128$ at fixed $CN = 1,024$ (`4×256` vs `8×128`) remains to be tested once $P \ge 350\text{M}$ (or once `N=256` attention kernels are supported).

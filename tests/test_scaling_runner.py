@@ -1144,3 +1144,20 @@ def test_arm_c_preset_wsd_stable_step_and_fused_capturable_sync() -> None:
     ensure_adamw_fused_flag(opt, expected_fused=False)
     assert opt.param_groups[0]["fused"] is False
     assert opt.param_groups[0]["capturable"] is False
+
+
+def test_dev_eval_shape_preserves_total_sequences_and_bounds_chunk() -> None:
+    from aro.train.scaling_runner import dev_eval_shape  # noqa: PLC0415
+
+    s512 = _tiny_segment_spec(
+        "unused", microbatch_size=128, grad_accum_steps=1, seq_len=512, eval_batches=8
+    )
+    assert dev_eval_shape(s512) == (64, 16)
+    s2048 = _tiny_segment_spec(
+        "unused", microbatch_size=32, grad_accum_steps=1, seq_len=2048, eval_batches=8
+    )
+    assert dev_eval_shape(s2048) == (64, 4)
+    stiny = _tiny_segment_spec(
+        "unused", microbatch_size=2, grad_accum_steps=2, seq_len=16, eval_batches=3
+    )
+    assert dev_eval_shape(stiny) == (6, 2)

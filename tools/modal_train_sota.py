@@ -242,7 +242,7 @@ def _make_phase_spec(  # noqa: PLR0913
         eval_every=min(preset.eval_every, max(1, target_steps // 4)),
         eval_batches=preset.eval_batches,
         use_cuda_graph=True,
-        use_compile=False,
+        use_compile=True,
         fast_hopper=True,
         gpu=gpu,
     )

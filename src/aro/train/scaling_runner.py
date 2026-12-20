@@ -716,6 +716,29 @@ def _sync_interval_telemetry(
     return train_loss, grad_norm, clipped_interval, max_gn_interval
 
 
+def dev_eval_shape(spec: ScalingJobSpec) -> tuple[int, int]:
+    """Return `(n_batches, batch_size)` covering the exact same dev sequences with bounded eval VRAM."""
+    eval_mb = spec.microbatch_size
+    max_eval_mb = max(1, (16 * 512) // max(1, spec.seq_len))
+    while eval_mb > max_eval_mb and eval_mb % 2 == 0:
+        eval_mb //= 2
+    n_batches = (spec.eval_batches * spec.grad_accum_steps * spec.microbatch_size) // eval_mb
+    return n_batches, eval_mb
+
+
+def _eval_dev_nll_reference(rt: SegmentRuntime, spec: ScalingJobSpec) -> float:
+    """Evaluate dev NLL in strict reference FP32 without fast_hopper mixed-precision drift."""
+    eval_n_batches, eval_batch_size = dev_eval_shape(spec)
+    with highest_precision_scope(), aro_runtime_mode("reference"):
+        return packed_dev_nll(
+            rt.model,
+            rt.dev_data,
+            n_batches=eval_n_batches,
+            batch_size=eval_batch_size,
+            seq_len=spec.seq_len,
+        )
+
+
 def _maybe_log_and_checkpoint(
     rt: SegmentRuntime,
     spec: ScalingJobSpec,
@@ -730,20 +753,11 @@ def _maybe_log_and_checkpoint(
         train_loss, grad_norm, clipped_interval, max_gn_interval = _sync_interval_telemetry(
             st, loss_t, grad_norm_t
         )
-        # Always evaluate dev NLL/BPB in strict reference FP32 so fast_hopper telemetry
-        # matches strict evaluation runs without mixed-precision drift.
-        with highest_precision_scope(), aro_runtime_mode("reference"):
-            st.dev_nll = packed_dev_nll(
-                rt.model,
-                rt.dev_data,
-                n_batches=spec.eval_batches * spec.grad_accum_steps,
-                batch_size=spec.microbatch_size,
-                seq_len=spec.seq_len,
-            )
-        st.dev_bpb = compute_bpb(st.dev_nll, rt.manifest.dev.num_tokens, rt.manifest.dev.num_utf8_bytes)
         tps = float(steps_since_eval * spec.microbatch_size * spec.grad_accum_steps * spec.seq_len) / max(
             1e-6, time.perf_counter() - last_eval_t
         )
+        st.dev_nll = _eval_dev_nll_reference(rt, spec)
+        st.dev_bpb = compute_bpb(st.dev_nll, rt.manifest.dev.num_tokens, rt.manifest.dev.num_utf8_bytes)
         st.history.append(
             TierALogEntry(
                 step=st.global_step,

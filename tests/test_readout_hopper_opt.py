@@ -36,13 +36,13 @@ def test_compensated_panel_products() -> None:
     e = torch.randn(8193, 35, generator=gen, device=_DEVICE)
     g = torch.randn(17, 8193, generator=gen, device=_DEVICE)
     dot, dx, de = torch.empty_like(g), torch.empty_like(x), torch.ones_like(e)
-    with ops.FAST_HOPPER.set(False):
-        assert ops.pack_readout(e) is e
-    with ops.FAST_HOPPER.set(True):
-        xp, ep, gp = map(ops.pack_readout, (x, e, g))
-        ops.launch_readout_mm(xp, ep, dot, trans_b=True)
-        ops.launch_readout_mm(gp, ep, dx)
-        ops.launch_readout_mm(gp, xp, de, trans_a=True, accumulate=True)
+    assert ops.pack_readout(e, fast_hopper=False) is e
+    xp = ops.pack_readout(x, fast_hopper=True)
+    ep = ops.pack_readout(e, fast_hopper=True)
+    gp = ops.pack_readout(g, fast_hopper=True)
+    ops.launch_readout_mm(xp, ep, dot, trans_b=True, fast_hopper=True)
+    ops.launch_readout_mm(gp, ep, dx, fast_hopper=True)
+    ops.launch_readout_mm(gp, xp, de, trans_a=True, accumulate=True, fast_hopper=True)
     for actual, ref in ((dot, x @ e.T), (dx, g @ e), (de, 1 + g.T @ x)):
         # The interpreter truncates BF16 conversions. Both paths should
         # recover substantially more precision than a single BF16 product.
@@ -163,7 +163,7 @@ def test_packed_hopper_tile_boundary() -> None:
     starts = torch.zeros(1, length, device=_DEVICE, dtype=torch.long)
     starts[:, cut:] = cut
 
-    def forward() -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    def forward() -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         return ops.launch_flash_alg_attn_fwd(
             args,
             log2_power=4,

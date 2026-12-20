@@ -299,7 +299,6 @@ _EOD_IDS = torch.tensor(
 @pytest.mark.parametrize("variant", ["arm_c", "subspace_frame", "alt_dims"])
 def test_static_session_eod_matches_forward_fp64(variant: str) -> None:
     model = _eod_model(variant)
-    assert model.supports_static_session
     ids = _EOD_IDS
     with torch.no_grad():
         ref_probs = model.forward_pure_probs(ids)

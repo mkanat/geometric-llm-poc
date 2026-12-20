@@ -332,23 +332,22 @@ def measure_embedding_geometry(
     return out
 
 
-def pairwise_rms_scale(
-    d2: Tensor,
+def rms_scale_from_mean_d2(
+    mean_d2: Tensor,
     *,
     ref_scale: Tensor | None = None,
-    ref_weight: float = 1e-4,
+    ref_weight: float | None = None,
 ) -> Tensor:
-    """Compute causal Sim(N)-equivariant RMS pairwise distance scale from squared distances `d2`."""
-    seq_len = d2.shape[-1]
-    prefix_sum = d2.cumsum(dim=-2).cumsum(dim=-1).diagonal(dim1=-2, dim2=-1)
-    counts = cached_arange_1(seq_len, d2.device, d2.dtype)
-    mean_d2 = (prefix_sum / (counts * counts)).unsqueeze(-1)
+    """Compute Sim(N)-equivariant RMS scale `sqrt(mean_d2 + ref_weight * ref_scale^2)`."""
+    out = mean_d2.unsqueeze(-1)
     if ref_scale is not None:
-        ref_d2 = (ref_scale.to(d2.dtype) ** 2) * ref_weight
-        while ref_d2.ndim < mean_d2.ndim:
+        if ref_weight is None:
+            raise ValueError("ref_weight is required when ref_scale is provided")
+        ref_d2 = (ref_scale.to(out.dtype) ** 2) * ref_weight
+        while ref_d2.ndim < out.ndim:
             ref_d2 = ref_d2.unsqueeze(-1)
-        mean_d2 = torch.add(mean_d2, ref_d2)
-    return safe_sqrt(mean_d2)
+        out = torch.add(out, ref_d2)
+    return safe_sqrt(out)
 
 
 class _SavedTensorCtx(Protocol):
@@ -361,90 +360,12 @@ class _SavedTensorCtx(Protocol):
     def needs_input_grad(self) -> tuple[bool, ...]: ...
 
 
-@final
-class _CausalPrefixMeanDistSqFn(torch.autograd.Function):
-    """Exact O(L) causal prefix mean squared pairwise distance with centered analytic backward."""
-
-    @staticmethod
-    @override
-    def forward(ctx: FunctionCtx, u_flat: Tensor) -> Tensor:
-        """Compute `v_t = (1/(t+1)^2) sum_{i,j<=t} ||u_i - u_j||_2^2` in O(L) time and memory."""
-        y = u_flat - u_flat[..., :1, :]
-        seq_len = int(y.shape[-2])
-        counts = cached_arange_1(seq_len, y.device, y.dtype)
-        y_sum = y.cumsum(dim=-2)
-        mu = y_sum / counts.unsqueeze(-1)
-        sq_sum = (y * y).sum(dim=-1).cumsum(dim=-1)
-        mean_d2 = (2.0 * (sq_sum / counts - (mu * mu).sum(dim=-1))).clamp_min(0.0)
-        ctx.save_for_backward(y, mu)
-        return mean_d2
-
-    @staticmethod
-    @override
-    def backward(ctx: FunctionCtx, *grad_outputs: Tensor) -> tuple[Tensor]:
-        """Propagate exact gradient via suffix moments relative to the current prefix mean."""
-        y, mu = cast("_SavedTensorCtx", cast("object", ctx)).saved_tensors
-        g_v = grad_outputs[0].to(y.dtype)
-        seq_len = int(y.shape[-2])
-        counts = cached_arange_1(seq_len, y.device, y.dtype)
-        w = (4.0 * g_v) / counts
-        s_suf = w.flip(-1).cumsum(-1).flip(-1)
-        if seq_len > 1:
-            d_mu = mu[..., 1:, :] - mu[..., :-1, :]
-            b_head = (s_suf[..., 1:].unsqueeze(-1) * d_mu).flip(-2).cumsum(-2).flip(-2)
-            b_suf = torch.cat([b_head, torch.zeros_like(mu[..., :1, :])], dim=-2)
-        else:
-            b_suf = torch.zeros_like(mu)
-        g_y = s_suf.unsqueeze(-1) * (y - mu) - b_suf
-        return (g_y,)
-
-
-def causal_prefix_mean_dist_sq_ref(u: Tensor) -> Tensor:
-    """Compute exact O(L) causal prefix mean squared pairwise distance `(..., L)` from `(..., L, C, N)`."""
-    work_dtype = work_float_dtype(u.dtype)
-    apply_fn = cast("Callable[[Tensor], Tensor]", _CausalPrefixMeanDistSqFn.apply)
-    return apply_fn(u.flatten(-2).to(work_dtype))
-
-
-def causal_prefix_rms_scale(
-    u: Tensor,
-    *,
-    ref_scale: Tensor | None = None,
-    ref_weight: float = 1e-4,
-    mean_d2_override: Tensor | None = None,
-) -> Tensor:
-    """Compute O(L) causal Sim(N)-equivariant RMS pairwise distance scale from `u: (..., L, C, N)`."""
-    work_dtype = work_float_dtype(u.dtype)
-    mean_d2 = (
-        mean_d2_override.to(work_dtype).unsqueeze(-1)
-        if mean_d2_override is not None
-        else causal_prefix_mean_dist_sq_ref(u).unsqueeze(-1)
-    )
-    if ref_scale is not None:
-        ref_d2 = (ref_scale.to(work_dtype) ** 2) * ref_weight
-        while ref_d2.ndim < mean_d2.ndim:
-            ref_d2 = ref_d2.unsqueeze(-1)
-        mean_d2 = torch.add(mean_d2, ref_d2)
-    return safe_sqrt(mean_d2)
-
-
-def causal_centroid(x: Tensor) -> Tensor:
-    """Compute causal translation-equivariant centroid `(B, L, 1, N)` of `x: (B, L, C, N)`."""
-    anchor = x[:, :1, :1, :]
-    tok_mean = (x - anchor).mean(dim=2, keepdim=True)
-    seq_len = x.shape[1]
-    counts = cached_arange_1(seq_len, x.device, x.dtype).view(1, seq_len, 1, 1)
-    return anchor + tok_mean.cumsum(dim=1) / counts
-
-
-def causal_centered(x: Tensor) -> Tensor:
-    """Compute `x - causal_centroid(x)` in anchored coordinates so translations cancel identically."""
-    anchor = x[:, :1, :1, :]
-    x_a = x - anchor
-    tok_mean = x_a.mean(dim=2, keepdim=True)
-    seq_len = x.shape[1]
-    counts = cached_arange_1(seq_len, x.device, x.dtype).view(1, seq_len, 1, 1)
-    return x_a - tok_mean.cumsum(dim=1) / counts
+def anchor_to_starts(x: Tensor, starts: Tensor, *, time_dim: int) -> Tensor:
+    """Gather each position's document-start slice along `time_dim` (`1` for `(B,L,..)`, `2` for `(B,H,L,..)`)."""
+    shape = [1] * x.ndim
+    shape[0] = starts.shape[0]
+    shape[time_dim] = starts.shape[1]
+    return x.gather(time_dim, starts.view(*shape).expand_as(x))
 
 
 def disable_compiler[F](fn: F) -> F:
@@ -608,6 +529,23 @@ def alg_gap_log_z(scaled_gap: Tensor, *, log2_power: int) -> Tensor:
     return apply_fn(scaled_gap, log2_power)
 
 
+def _scaled_alg_gap(
+    d2: Tensor,
+    scale_param: Tensor,
+    *,
+    log2_power: int,
+    mask: Tensor | None = None,
+) -> tuple[Tensor, Tensor, float]:
+    """Compute `(scaled_gap, d2_min, power)` with one consistent `gap * (scale / power)` rounding."""
+    d2_for_min = d2.masked_fill(~mask, float("inf")) if mask is not None else d2
+    d2_min = d2_for_min.amin(dim=-1, keepdim=True)
+    gap = (d2 - d2_min).clamp_min(0.0)
+    if mask is not None:
+        gap = gap.masked_fill(~mask, 0.0)
+    power = float(1 << log2_power)
+    return gap * (scale_param / power), d2_min, power
+
+
 def alg_gap_nll(
     d2: Tensor,
     targets: Tensor,
@@ -616,11 +554,7 @@ def alg_gap_nll(
     log2_power: int,
 ) -> Tensor:
     """Compute exact mean NLL of `alg_gap_weights` without materializing `(..., V)` log-probs."""
-    d2_min = d2.amin(dim=-1, keepdim=True)
-    gap = (d2 - d2_min).clamp_min(0.0)
-    power = float(1 << log2_power)
-    scale = gamma / power
-    scaled_gap = gap * scale
+    scaled_gap, _, power = _scaled_alg_gap(d2, gamma, log2_power=log2_power)
     log_z = alg_gap_log_z(scaled_gap, log2_power=log2_power).squeeze(-1)
     target_scaled_gap = scaled_gap.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
     return (power * torch.log1p(target_scaled_gap) + log_z).mean()
@@ -635,13 +569,8 @@ def alg_gap_weights_and_min(
     assume_nonempty_rows: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Compute `(normalized_weights, masked_row_min)` in a single min-reduction pass (zero `exp`)."""
-    d2_for_min = d2.masked_fill(~mask, float("inf")) if mask is not None else d2
-    d2_min = d2_for_min.amin(dim=-1, keepdim=True)
-    gap = (d2 - d2_min).clamp_min(0.0)
-    if mask is not None:
-        gap = gap.masked_fill(~mask, 0.0)
-    power = float(1 << log2_power)
-    weights = repeated_square_inv_pow(1.0 + beta * gap / power, log2_power)
+    scaled_gap, d2_min, _ = _scaled_alg_gap(d2, beta, log2_power=log2_power, mask=mask)
+    weights = repeated_square_inv_pow(1.0 + scaled_gap, log2_power)
     if mask is not None:
         weights = weights.masked_fill(~mask, 0.0)
     denom = weights.sum(dim=-1, keepdim=True)
@@ -670,16 +599,15 @@ def alg_gap_weights(
 
 def alg_gap_log_probs(d2: Tensor, gamma: Tensor, *, log2_power: int) -> Tensor:
     """Compute exact log probabilities of `alg_gap_weights` without underflowing target gradients."""
-    d2_min = d2.amin(dim=-1, keepdim=True)
-    gap = (d2 - d2_min).clamp_min(0.0)
-    power = float(1 << log2_power)
-    scaled_gap = gamma * gap / power
+    scaled_gap, _, power = _scaled_alg_gap(d2, gamma, log2_power=log2_power)
     log_z = alg_gap_log_z(scaled_gap, log2_power=log2_power)
     return -power * torch.log1p(scaled_gap) - log_z
 
 
-def document_starts(token_ids: Tensor, eod_token_id: int) -> Tensor:
-    """Return each position's document start `(B, L)`; every EOD and the token after it open a document."""
+def document_starts(token_ids: Tensor, eod_token_id: int | None) -> Tensor:
+    """Return each position's document start `(B, L)`; returns zeros when `eod_token_id is None`."""
+    if eod_token_id is None:
+        return torch.zeros_like(token_ids, dtype=torch.long)
     eod = token_ids == eod_token_id
     reset = eod | fn.pad(eod[:, :-1], (1, 0))
     pos = torch.arange(token_ids.shape[1], device=token_ids.device)

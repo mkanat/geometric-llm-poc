@@ -188,18 +188,24 @@ def test_step_microbatches_are_invariant_to_accumulation_split() -> None:
     big = torch.arange(0, 257, dtype=torch.long).to(torch.uint16)
     for mode in ("strided", "contiguous"):
         mb_4x1, cur_4x1 = build_step_microbatches(
-            big, 1, 0, (4, 1, 4), reader_mode=mode
+            big, 16, (4, 1, 4), reader_mode=mode
         )
         mb_2x2, cur_2x2 = build_step_microbatches(
-            big, 1, 0, (2, 2, 4), reader_mode=mode
+            big, 16, (2, 2, 4), reader_mode=mode
         )
-        mb_1x4, _ = build_step_microbatches(big, 1, 0, (1, 4, 4), reader_mode=mode)
+        mb_1x4, _ = build_step_microbatches(big, 16, (1, 4, 4), reader_mode=mode)
         assert cur_4x1 == cur_2x2
         assert [len(mb_4x1), len(mb_2x2), len(mb_1x4)] == [1, 2, 4]
         for split in (mb_2x2, mb_1x4):
             assert torch.equal(mb_4x1[0][0], torch.cat([x for x, _ in split], dim=0))
             assert torch.equal(mb_4x1[0][1], torch.cat([y for _, y in split], dim=0))
         assert torch.equal(mb_4x1[0][1][:, :-1], mb_4x1[0][0][:, 1:])
+    # Resetting cursor to 0 resets strided batching back to step 0 (reset_data_cursor=True).
+    mb_step0, cur1 = build_step_microbatches(big, 0, (4, 1, 4), reader_mode="strided")
+    mb_step1, _ = build_step_microbatches(big, cur1, (4, 1, 4), reader_mode="strided")
+    assert not torch.equal(mb_step0[0][0], mb_step1[0][0])
+    mb_reset, _ = build_step_microbatches(big, 0, (4, 1, 4), reader_mode="strided")
+    assert torch.equal(mb_step0[0][0], mb_reset[0][0])
     with pytest.raises(ValueError, match="Strided dataset has"):
         _ = next_strided_packed_batch(big[:8], 0, effective_batch=4, seq_len=4)
 

@@ -28,7 +28,7 @@ from aro.geometry import (
     measure_embedding_geometry,
     prewarm_static_geometry_cache,
 )
-from aro.kernels import aro_runtime_mode, fast_hopper_enabled, fast_hopper_mode
+from aro.kernels import aro_runtime_mode, fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import (
     ModelOptimizerConfig,
@@ -51,13 +51,11 @@ from aro.train.train_lm import (
     StridedBlockReader,
     WsdSchedule,
     build_step_microbatches,
-    compile_lm_forward,
     cpu_state_dict,
     eager_accum_step,
     is_wsd_stable_step,
     load_block_manifest,
     load_token_tensor,
-    make_lm_loss_fn,
     packed_dev_nll,
     save_model_checkpoint,
     write_checkpoint,
@@ -347,7 +345,7 @@ def save_inference_checkpoint(
 
 @dataclass(frozen=True, slots=True)
 class _ResumeSnapshot:
-    """Full 16-field state saved for exact resumable WSD segments and cooldown forks."""
+    """Full 10-field state saved for exact resumable WSD segments and cooldown forks."""
 
     model: AROLanguageModel
     opt: torch.optim.Optimizer
@@ -413,6 +411,10 @@ def _parse_tier_a_entry(h: dict[str, object]) -> TierALogEntry:
         grad_clipped=parse_bool("grad_clipped", h.get("grad_clipped", False)),
         clipped_steps_interval=int(str(h.get("clipped_steps_interval", 0))),
         max_grad_norm_interval=float(str(h.get("max_grad_norm_interval", 0.0))),
+        dev_bpb_kind=cast(
+            "BpbAccountingKind",
+            str(h.get("dev_bpb_kind", "split_ratio_estimate")),
+        ),
     )
 
 
@@ -495,11 +497,11 @@ class SegmentRuntime:
 
 @contextmanager
 def scaling_numerics_scope(spec: ScalingJobSpec, dev: torch.device) -> Generator[None]:
-    """Enter the thread, `fast_hopper_mode` and matmul-precision settings of `run_scaling_segment`."""
+    """Enter the thread, `fast_hopper_mode`, and strict FP32 matmul-precision settings."""
     with (
         cpu_threads_scope(dev, 16),
+        highest_precision_scope(),
         fast_hopper_mode() if spec.fast_hopper else nullcontext(),
-        highest_precision_scope(enabled=not (spec.fast_hopper or fast_hopper_enabled())),
     ):
         yield
 
@@ -509,11 +511,11 @@ def build_production_loss_fn(
     spec: ScalingJobSpec,
     dev: torch.device,
 ) -> Callable[[Tensor, Tensor], Tensor]:
-    """Compile `model` as `run_scaling_segment` does and return its `(xb, yb) -> loss` callable."""
-    if spec.fast_hopper and dev.type == "cuda":
+    """Compile `model` once when `spec.use_compile` is set and return its direct `(xb, yb) -> loss`."""
+    _ = dev
+    if spec.use_compile:
         model.compile_backbone_layers()
-    fwd_fn = compile_lm_forward(model, use_compile=spec.use_compile)
-    return make_lm_loss_fn(model, fwd_fn, use_direct_loss=True)
+    return model.forward_loss
 
 
 def capture_production_graph(
@@ -607,9 +609,9 @@ def step_microbatches(
     """Read one effective batch split into `grad_accum_steps` microbatches, plus the next cursor."""
     if rt.block_reader is None:
         assert rt.train_data is not None  # noqa: S101
+        _ = step_idx
         return build_step_microbatches(
             rt.train_data,
-            step_idx,
             cursor,
             (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len),
             reader_mode=spec.batch_reader_mode,

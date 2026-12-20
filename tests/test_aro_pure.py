@@ -163,7 +163,6 @@ def test_aro_pure_train_and_checkpoint_roundtrip(tmp_path: Path) -> None:
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == pure_cfg
-    assert loaded.outputs_log_probs is True
 
     _ = model.eval()
     _ = loaded.eval()
@@ -174,7 +173,7 @@ def test_aro_pure_train_and_checkpoint_roundtrip(tmp_path: Path) -> None:
         nll_loss = compute_lm_loss(
             loaded.forward(xb).reshape(-1, pure_cfg.vocab_size),
             yb.reshape(-1),
-            already_log_probs=loaded.outputs_log_probs,
+            already_log_probs=True,
         )
     assert bool(torch.isfinite(actual).all().item())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

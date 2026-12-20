@@ -9,14 +9,11 @@ import torch
 from aro.geometry import (
     bipolar_pair_dist_sq,
     build_emergent_spatial_frame,
-    causal_prefix_mean_dist_sq_ref,
-    causal_prefix_rms_scale,
     channel_pairwise_dist_sq,
     clear_static_geometry_cache,
     document_starts,
     frame_role_axes,
     measure_embedding_geometry,
-    pairwise_rms_scale,
     prewarm_static_geometry_cache,
     random_orthogonal,
     safe_div,
@@ -24,9 +21,11 @@ from aro.geometry import (
     time_ruler_matrix,
     zero_sum_contrast_matrix,
 )
+from aro.kernels import fused_causal_prefix_rms_scale
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
+from tests.invariant_checks import pairwise_rms_scale_oracle
 
 
 @pytest.mark.parametrize("spatial_dim", [2, 3, 17])
@@ -317,20 +316,30 @@ def test_geometry_safe_ops_prefix_scale_and_diagnostics() -> None:
     assert math.isclose(float(res_div[0].item()), 0.0)
     assert math.isclose(float(res_div[1].item()), 0.5)
 
-    sc = pairwise_rms_scale(
+    sc = pairwise_rms_scale_oracle(
         torch.zeros(2, 3, 3), ref_scale=torch.tensor(2.0), ref_weight=1.0
     )
     torch.testing.assert_close(sc, torch.full_like(sc, 2.0))
 
-    # O(L) causal prefix mean dist sq matches O(L^2) pairwise_rms_scale and passes gradcheck
+    # O(L) causal prefix RMS scale matches O(L^2) oracle and passes gradcheck.
     seed_all(55)
     for seq_len in (1, 5):
         u = torch.randn(1, 2, seq_len, 2, 3, dtype=torch.float64, requires_grad=True)
         d2 = channel_pairwise_dist_sq(u)
-        ref = pairwise_rms_scale(d2, ref_scale=torch.tensor(1.5, dtype=torch.float64))
-        got = causal_prefix_rms_scale(u, ref_scale=torch.tensor(1.5, dtype=torch.float64))
+        ref = pairwise_rms_scale_oracle(
+            d2, ref_scale=torch.tensor(1.5, dtype=torch.float64), ref_weight=1e-3
+        )
+        got = fused_causal_prefix_rms_scale(
+            u, ref_scale=torch.tensor(1.5, dtype=torch.float64), ref_weight=1e-3
+        )
         torch.testing.assert_close(got, ref, rtol=1e-12, atol=1e-12)
-        assert torch.autograd.gradcheck(causal_prefix_mean_dist_sq_ref, (u,))
+
+        def _scale_fn(t: torch.Tensor) -> torch.Tensor:
+            return fused_causal_prefix_rms_scale(
+                t, ref_scale=torch.tensor(1.5, dtype=torch.float64), ref_weight=1e-3
+            )
+
+        assert torch.autograd.gradcheck(_scale_fn, (u,))
 
     # Embedding geometry diagnostics cover zero-delta, nonzero-delta, and degenerate-zero branches.
     emb = torch.randn(16, 4, 5, dtype=torch.float64)

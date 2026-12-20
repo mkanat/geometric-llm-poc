@@ -35,6 +35,7 @@ import torch
 from aro.data.scaling_corpus import (
     atomic_write_json,
     load_phase3_tokenizer,
+    require_eod_token_id,
     token_utf8_byte_lengths,
 )
 from aro.inference import StaticInferenceSession
@@ -70,7 +71,7 @@ def build_eval_session(
     compile_backbone: bool = False,
 ) -> StaticInferenceSession | None:
     """Create a `StaticInferenceSession` for `AROLanguageModel`, optionally compiled."""
-    if not isinstance(model, AROLanguageModel) or not model.supports_static_session:
+    if not isinstance(model, AROLanguageModel):
         return None
     session = StaticInferenceSession(model)
     if compile_backbone:
@@ -922,7 +923,7 @@ def _score_single_task(
 
 
 def _load_verified_tokenizer(
-    tokenizer_rel: str, expected_vocab: int
+    tokenizer_rel: str, expected_vocab: int, *, expected_eod_id: int | None = None
 ) -> tuple[Tokenizer, str]:
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
     tok_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
@@ -936,6 +937,11 @@ def _load_verified_tokenizer(
     if tok.get_vocab_size() != expected_vocab:
         msg = f"tokenizer vocab {tok.get_vocab_size()} != model vocab {expected_vocab}"
         raise ValueError(msg)
+    if expected_eod_id is not None:
+        tok_eod = require_eod_token_id(tok)
+        if tok_eod != expected_eod_id:
+            msg = f"tokenizer EOD id {tok_eod} != model eod_token_id {expected_eod_id}"
+            raise ValueError(msg)
     return tok, tok_sha
 
 
@@ -968,7 +974,9 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
         str(request["checkpoint_sha256"]),
         dev,
     )
-    tok, tok_sha = _load_verified_tokenizer(tokenizer_rel, model.cfg.vocab_size)
+    tok, tok_sha = _load_verified_tokenizer(
+        tokenizer_rel, model.cfg.vocab_size, expected_eod_id=model.cfg.eod_token_id
+    )
 
     results: dict[str, JsonObject] = {}
     task_shas: dict[str, str] = {}

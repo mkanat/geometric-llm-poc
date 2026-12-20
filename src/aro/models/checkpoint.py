@@ -23,8 +23,6 @@ if TYPE_CHECKING:
 
     from aro.spec_parsing import ModelKind
 
-type LanguageModel = AROLanguageModel
-
 
 def build_model(kind: str, cfg: Mapping[str, object]) -> AROLanguageModel:
     """Instantiate an untrained ARO model from a serialized config, validated strictly."""
@@ -36,7 +34,7 @@ def build_model(kind: str, cfg: Mapping[str, object]) -> AROLanguageModel:
 class LoadedCheckpoint:
     """A model restored in eval mode, its kind, and the full checkpoint payload."""
 
-    model: LanguageModel
+    model: AROLanguageModel
     kind: ModelKind
     payload: dict[str, object]
 

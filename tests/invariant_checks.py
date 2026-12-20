@@ -337,3 +337,22 @@ def measure_causal_leakage(
         return float((out_base - out_pert).abs().max().item())
     finally:
         _ = model.train(was_train)
+
+
+def pairwise_rms_scale_oracle(
+    d2: Tensor,
+    *,
+    ref_scale: Tensor | None = None,
+    ref_weight: float = 1e-3,
+) -> Tensor:
+    """Test-only O(L^2) causal RMS pairwise distance oracle from squared distances `d2`."""
+    seq_len = d2.shape[-1]
+    prefix_sum = d2.cumsum(dim=-2).cumsum(dim=-1).diagonal(dim1=-2, dim2=-1)
+    counts = torch.arange(1, seq_len + 1, device=d2.device, dtype=d2.dtype)
+    mean_d2 = (prefix_sum / (counts * counts)).unsqueeze(-1)
+    if ref_scale is not None:
+        ref_d2 = (ref_scale.to(d2.dtype) ** 2) * ref_weight
+        while ref_d2.ndim < mean_d2.ndim:
+            ref_d2 = ref_d2.unsqueeze(-1)
+        mean_d2 = torch.add(mean_d2, ref_d2)
+    return torch.sqrt(mean_d2.clamp_min(1e-30))

@@ -93,6 +93,7 @@ py_test(
     size = "small",
     srcs = ["test_hopper_kernels.py"],
     deps = [
+        ":invariant_checks",
         "//src/aro:_triton_ops",
         "//src/aro:geometry",
         "//src/aro:kernels",
@@ -143,7 +144,9 @@ py_test(
     size = "small",
     srcs = ["test_invariants.py"],
     deps = [
+        ":invariant_checks",
         "//src/aro:geometry",
+        "//src/aro:kernels",
         "//src/aro:layers",
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",

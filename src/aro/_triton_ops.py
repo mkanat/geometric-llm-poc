@@ -14,13 +14,11 @@ import ast
 import ctypes
 import os
 import re
-from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import torch
 
-FAST_HOPPER: ContextVar[bool] = ContextVar("aro_fast_hopper", default=False)
 PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
     "_segment_combine",
     "_segment_scan_kernel",
@@ -29,7 +27,6 @@ PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
     "_readout_mm_bf16_kernel",
     "_rational_horner",
     "_rational_swiglu_packed_fwd_kernel",
-    "_causal_prefix_mean_d2_fwd_kernel",
     "_geom_channel_inputs",
     "_geom_equiv_block_fwd_kernel",
     "_hopper_query_stop",
@@ -72,8 +69,6 @@ if TYPE_CHECKING:  # noqa: PLR1702
     _rational_swiglu_packed_fwd_kernel: _TritonLauncher
     _rational_swiglu_packed_bwd_kernel: _TritonLauncher
     _hopper_muon_pack_kernel: _TritonLauncher
-    _causal_prefix_mean_d2_fwd_kernel: _TritonLauncher
-    _causal_prefix_mean_d2_bwd_kernel: _TritonLauncher
     _geom_equiv_block_fwd_kernel: _TritonLauncher
     _geom_equiv_block_bwd_kernel: _TritonLauncher
     _hopper_rows_column_sum_kernel: _TritonLauncher
@@ -268,93 +263,6 @@ else:
             tl.store(packed + i, rounded, i < size)
             x = rounded.to(tl.float32)
             tl.store(partial + pid, tl.sum(x * x, axis=0))
-
-        @triton.jit
-        def _causal_prefix_mean_d2_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
-            u_ptr,
-            out_ptr,
-            seq_len,
-            d_dim,
-            n_d_tiles,
-            bd: tl.constexpr,
-        ):
-            """Exact O(L) Welford causal prefix variance scan (zero cancellation, zero L^2 work)."""
-            bh = tl.program_id(0).to(tl.int64)
-            d_blk = tl.program_id(1)
-            zero64 = tl.full((), 0, dtype=tl.int64)
-            d_dim_64 = zero64 + d_dim
-            seq_64 = zero64 + seq_len
-            d_offs = d_blk * bd + tl.arange(0, bd)
-            d_mask = d_offs < d_dim
-            d_offs_64 = d_offs.to(tl.int64)
-            u_base = u_ptr + bh * seq_64 * d_dim_64
-            out_base = out_ptr + (bh * n_d_tiles + d_blk) * seq_64
-            u0 = tl.load(u_base + d_offs_64, mask=d_mask, other=0.0)
-            mu = tl.zeros((bd,), dtype=tl.float32)
-            m2 = tl.full((), 0.0, dtype=tl.float32)
-            tl.store(out_base, 0.0)
-            for t in range(1, seq_len):
-                t64 = zero64 + t
-                u_t = tl.load(u_base + t64 * d_dim_64 + d_offs_64, mask=d_mask, other=0.0)
-                y_t = tl.where(d_mask, u_t - u0, 0.0)
-                delta = y_t - mu
-                inv_n = tl.div_rn(1.0, (t64 + 1).to(tl.float32))
-                mu += delta * inv_n
-                delta2 = y_t - mu
-                m2 += tl.sum(delta * delta2, axis=0)
-                tl.store(out_base + t64, 2.0 * m2 * inv_n)
-
-        @triton.jit
-        def _causal_prefix_mean_d2_bwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
-            u_ptr,
-            g_out_ptr,
-            mu_tmp_ptr,
-            gu_ptr,
-            seq_len,
-            d_dim,
-            bd: tl.constexpr,
-        ):
-            """Exact O(L) centered reverse-suffix backward for causal prefix variance scan."""
-            bh = tl.program_id(0).to(tl.int64)
-            d_blk = tl.program_id(1)
-            zero64 = tl.full((), 0, dtype=tl.int64)
-            d_dim_64 = zero64 + d_dim
-            seq_64 = zero64 + seq_len
-            d_offs = d_blk * bd + tl.arange(0, bd)
-            d_mask = d_offs < d_dim
-            d_offs_64 = d_offs.to(tl.int64)
-            u_base = u_ptr + bh * seq_64 * d_dim_64
-            mu_base = mu_tmp_ptr + bh * seq_64 * d_dim_64
-            gu_base = gu_ptr + bh * seq_64 * d_dim_64
-            g_base = g_out_ptr + bh * seq_64
-
-            u0 = tl.load(u_base + d_offs_64, mask=d_mask, other=0.0)
-            mu = tl.zeros((bd,), dtype=tl.float32)
-            tl.store(mu_base + d_offs_64, mu, mask=d_mask)
-            for t in range(1, seq_len):
-                t64 = zero64 + t
-                u_t = tl.load(u_base + t64 * d_dim_64 + d_offs_64, mask=d_mask, other=0.0)
-                y_t = tl.where(d_mask, u_t - u0, 0.0)
-                inv_n = tl.div_rn(1.0, (t64 + 1).to(tl.float32))
-                mu += (y_t - mu) * inv_n
-                tl.store(mu_base + t64 * d_dim_64 + d_offs_64, mu, mask=d_mask)
-
-            mu_next = mu
-            s_acc = tl.full((), 0.0, dtype=tl.float32)
-            b_acc = tl.zeros((bd,), dtype=tl.float32)
-            for rev in range(seq_len):
-                t = seq_len - 1 - rev
-                t64 = zero64 + t
-                g_t = tl.load(g_base + t64)
-                w_t = tl.div_rn(4.0 * g_t, (t64 + 1).to(tl.float32))
-                mu_t = tl.load(mu_base + t64 * d_dim_64 + d_offs_64, mask=d_mask, other=0.0)
-                u_t = tl.load(u_base + t64 * d_dim_64 + d_offs_64, mask=d_mask, other=0.0)
-                y_t = tl.where(d_mask, u_t - u0, 0.0)
-                b_acc += s_acc * (mu_next - mu_t)
-                s_acc += w_t
-                gu_t = s_acc * (y_t - mu_t) - b_acc
-                mu_next = mu_t
-                tl.store(gu_base + t64 * d_dim_64 + d_offs_64, gu_t, mask=d_mask)
 
         @triton.jit
         def _vocab_alg_gap_nll_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
@@ -855,7 +763,7 @@ else:
                         else tl.zeros((h_pad,), dtype=tl.float32)
                     )
                     g_cos = g_cos_in + g_l1 * g1_w + g_l2 * g2_w
-                    in_clamp = (raw_cos > -1.0) & (raw_cos < 1.0)
+                    in_clamp = (raw_cos >= -1.0) & (raw_cos <= 1.0)
                     g_raw_cos = tl.where(in_clamp, g_cos, 0.0)
                     g_dot = g_raw_cos * inv_den
                     g_nu_cos = tl.where(den_ok, -g_raw_cos * raw_cos * inv_nu, 0.0)
@@ -1003,7 +911,7 @@ else:
         @triton.jit
         def _hopper_rows_kernel(  # noqa: ANN202, PLR0913, PLR0917
             gram_u, gram_s, weights, usq, udr, rsq, scale, qq, kk, beta, gamma, tau, lam,
-            md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, row_params, stride, starts, packed: tl.constexpr,
+            md, md2, z, gw, c, gm, gm2, gsem, row_params, stride, starts, packed: tl.constexpr,
             heads: tl.constexpr, length: tl.constexpr, block: tl.constexpr,
             power: tl.constexpr, backward: tl.constexpr,
         ):
@@ -1025,14 +933,14 @@ else:
             for row in range(first, stop):
                 _hopper_row(
                     row, gram_u, gram_s, weights, usq, udr, rsq, scale, qq, kk, beta, gamma, tau, lam,
-                    md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, row_params, stride, starts,
+                    md, md2, z, gw, c, gm, gm2, gsem, row_params, stride, starts,
                     packed, heads, length, block, power, backward,
                 )
 
         @triton.jit
         def _hopper_row(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
             row, gram_u, gram_s, weights, usq, udr, rsq, scale, qq, kk, beta, gamma, tau, lam,
-            md, md2, minimum, z, ties, gw, c, gm, gm2, gsem, row_params, stride, starts, packed: tl.constexpr,
+            md, md2, z, gw, c, gm, gm2, gsem, row_params, stride, starts, packed: tl.constexpr,
             heads: tl.constexpr, length: tl.constexpr, block: tl.constexpr,
             power: tl.constexpr, backward: tl.constexpr,
         ):
@@ -1110,9 +1018,7 @@ else:
                 iz = tl.div_rn(1.0, total)
                 tl.store(md + row, tl.sum(w * root, axis=0) * iz)
                 tl.store(md2 + row, tl.sum(w * d2, axis=0) * iz)
-                tl.store(minimum + row, low)
                 tl.store(z + row, total)
-                tl.store(ties + row, count)
             else:
                 iz = tl.div_rn(1.0, tl.load(z + row))
                 dm = tl.load(gm + row)
@@ -1285,9 +1191,9 @@ def launch_segment_scan(x: Tensor, starts: Tensor, *, reverse: bool) -> Tensor: 
     return out
 
 
-def pack_readout(x: Tensor) -> Tensor:  # pragma: no cover
+def pack_readout(x: Tensor, *, fast_hopper: bool) -> Tensor:  # pragma: no cover
     """Split contiguous FP32 readout operands once for reuse by both GEMMs."""
-    if not FAST_HOPPER.get():
+    if not fast_hopper:
         return x
     planes = x.new_empty((2, *x.shape), dtype=torch.bfloat16)
     _ = _readout_mm_pack_kernel[(triton.cdiv(x.numel(), 1024),)](x, planes, x.numel())
@@ -1296,7 +1202,7 @@ def pack_readout(x: Tensor) -> Tensor:  # pragma: no cover
 
 def launch_readout_mm(  # noqa: PLR0913 # pragma: no cover
     a: Tensor, b: Tensor, out: Tensor, *, trans_a: bool = False, trans_b: bool = False,
-    accumulate: bool = False,
+    accumulate: bool = False, fast_hopper: bool = False,
 ) -> None:
     """Multiply a bounded readout panel, optionally accumulating into the vocabulary gradient."""
     m, n = out.shape
@@ -1318,7 +1224,7 @@ def launch_readout_mm(  # noqa: PLR0913 # pragma: no cover
         return
     _ = _readout_mm_kernel[(triton.cdiv(m, 64), triton.cdiv(n, 64))](
         a, b, out, m, n, a.shape[0 if trans_a else 1], trans_a, trans_b, accumulate,
-        "tf32x3" if FAST_HOPPER.get() else "ieee", num_stages=2,
+        "tf32x3" if fast_hopper else "ieee", num_stages=2,
     )
 
 
@@ -1338,42 +1244,12 @@ def launch_hopper_muon_pack(  # pragma: no cover
     return packed, partial.sum(dim=1).sqrt().view(-1, 1, 1)
 
 
-def launch_causal_prefix_mean_d2_fwd(u_3d: Tensor) -> Tensor:  # pragma: no cover
-    """Launch exact O(L) Welford causal prefix mean squared pairwise distance kernel."""
-    bsz, seq_len, d_dim = u_3d.shape
-    bd = min(256, max(32, int(triton.next_power_of_2(d_dim))))
-    n_d_tiles = int(triton.cdiv(d_dim, bd))
-    if n_d_tiles == 1:
-        out = torch.empty((bsz, seq_len), device=u_3d.device, dtype=u_3d.dtype)
-        _ = _causal_prefix_mean_d2_fwd_kernel[(bsz, 1)](
-            u_3d, out, seq_len, d_dim, 1, bd=bd, enable_fp_fusion=False
-        )
-        return out
-    partial = torch.empty((bsz, n_d_tiles, seq_len), device=u_3d.device, dtype=u_3d.dtype)
-    _ = _causal_prefix_mean_d2_fwd_kernel[(bsz, n_d_tiles)](
-        u_3d, partial, seq_len, d_dim, n_d_tiles, bd=bd, enable_fp_fusion=False
-    )
-    return partial.sum(dim=1)
-
-
-def launch_causal_prefix_mean_d2_bwd(u_3d: Tensor, g_out_2d: Tensor) -> Tensor:  # pragma: no cover
-    """Launch exact O(L) centered reverse-suffix backward for causal prefix variance scan."""
-    bsz, seq_len, d_dim = u_3d.shape
-    bd = min(128, max(32, int(triton.next_power_of_2(d_dim))))
-    n_d_tiles = int(triton.cdiv(d_dim, bd))
-    mu_tmp = torch.empty_like(u_3d)
-    gu = torch.empty_like(u_3d)
-    _ = _causal_prefix_mean_d2_bwd_kernel[(bsz, n_d_tiles)](
-        u_3d, g_out_2d.contiguous(), mu_tmp, gu, seq_len, d_dim, bd=bd, enable_fp_fusion=False
-    )
-    return gu
-
-
 def launch_vocab_alg_gap_nll_fwd(  # pragma: no cover
     inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
     *,
     log2_power: int,
     tie_grad: Tensor | None = None,
+    fast_hopper: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Launch fused vocabulary squared-distance + algebraic-gap NLL forward kernel."""
     dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d = inputs
@@ -1398,8 +1274,8 @@ def launch_vocab_alg_gap_nll_fwd(  # pragma: no cover
         k_min if tie_grad is None else tie_grad,
         vocab_size,
         log2_power=log2_power,
-        block_v=4096 if FAST_HOPPER.get() and vocab_size == 4096 else (2048 if tie_grad is not None else 1024),
-        enable_fp_fusion=FAST_HOPPER.get(),
+        block_v=4096 if fast_hopper and vocab_size == 4096 else (2048 if tie_grad is not None else 1024),
+        enable_fp_fusion=fast_hopper,
         save_tie_grad=tie_grad is not None,
     )
     return nll.mean(), d2_min, z_out, k_min
@@ -1411,13 +1287,10 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
     *,
     log2_power: int,
     tie_grad: Tensor | None = None,
-    fast_hopper: bool | None = None,
+    fast_hopper: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Launch fused vocabulary squared-distance + algebraic-gap NLL analytic backward kernel.
-
-    `fast_hopper` defaults to the current `FAST_HOPPER` scope; autograd passes the forward's.
-    """
-    fast = FAST_HOPPER.get() if fast_hopper is None else fast_hopper
+    """Launch fused vocabulary squared-distance + algebraic-gap NLL analytic backward kernel."""
+    fast = fast_hopper
     dot_2d, p_sq_1d, e_sq_1d, denom_0d, targets_1d, gamma_0d, d2_min, z_out, k_min = saved
     n_rows, vocab_size = dot_2d.shape
     dev = dot_2d.device
@@ -1610,18 +1483,23 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
 _HOPPER_PAIRS = 1 << 25
 
 
-def hopper_staged(  # pragma: no cover
-    u: Tensor, q: Tensor, sv: Tensor, vec: Tensor,
+def hopper_staged_shapes(  # noqa: PLR0913 # pragma: no cover
+    heads: int,
+    length: int,
+    *,
+    d_u: int,
+    d_v: int,
+    d_s: int,
+    d_sv: int,
 ) -> bool:
-    """Whether the shared-Gram Hopper path supports this configuration."""
-    _, heads, length, ds = q.shape
+    """Whether the shared-Gram Hopper path supports these head/sequence/width dimensions."""
     return (
-        q.dtype == torch.bfloat16
-        and u.dtype == sv.dtype == vec.dtype == torch.bfloat16
-        and length % 64 == 0 and 64 <= length <= 2048
+        length % 64 == 0
+        and 64 <= length <= 2048
         and heads * length * length <= _HOPPER_PAIRS
-        and u.shape[-1] == 256 and vec.shape[-1] == 128
-        and (ds, sv.shape[-1]) in {(96, 192), (128, 256)}
+        and d_u == 256
+        and d_v == 128
+        and (d_s, d_sv) in {(96, 192), (128, 256)}
     )
 
 
@@ -1676,7 +1554,7 @@ def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
     """Reuse one chunk of pair scratch across batches, including both sides of backward."""
     u, scale, q, k, sv, vec, beta, gamma, tau, lam = inputs
     usq, udr, rsq, qq, kk = norms
-    s, v, md, md2, low, z, ties = stats
+    s, v, md, md2, z = stats
     batch, heads, length, _ = q.shape
     chunk = min(batch, _HOPPER_PAIRS // (heads * length * length))
     gram_u = beta.new_empty((chunk, heads // 2, length, length))
@@ -1702,7 +1580,7 @@ def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
             group = 8 if packed is not None and block > 128 else 1
             _ = _hopper_rows_kernel[(size * heads * length // group,)](
                 gram_u, gram_s, weights, usq[sl], udr[sl], rsq, scale[sl], qq[sl], kk[sl],
-                beta, gamma, tau, lam, md[sl], md2[sl], low[sl], z[sl], ties[sl],
+                beta, gamma, tau, lam, md[sl], md2[sl], z[sl],
                 gw, c[sl], gm[sl], gm2[sl], gsem, rows, z.numel(),
                 z if starts is None else starts[sl], starts is not None, heads, length, block,
                 power, backward is not None, num_warps=1 if block <= 256 else (4 if block <= 1024 else 8),
@@ -1759,7 +1637,7 @@ def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     *,
     log2_power: int,
     starts: Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Launch staged Hopper causal bipolar algebraic attention forward."""
     u_c, r_pos, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s = inputs
     bsz, n_heads, seq_len, _ = sv.shape
@@ -1770,24 +1648,20 @@ def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     v_agg = beta.new_empty(v_vec.shape)
     mean_d = beta.new_empty((bsz, n_heads, seq_len))
     mean_d2 = beta.new_empty((bsz, n_heads, seq_len))
-    d2_min = beta.new_empty((bsz, n_heads, seq_len))
     z_out = beta.new_empty((bsz, n_heads, seq_len))
-    k_min = beta.new_empty((bsz, n_heads, seq_len))
 
     _hopper_pairs(
         (u_c, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s),
         (u_sq, u_dot_r, r_sq, q_norm, k_norm),
-        (s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min),
+        (s_agg, v_agg, mean_d, mean_d2, z_out),
         log2_power,
         starts=starts,
     )
-    return s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min
+    return s_agg, v_agg, mean_d, mean_d2, z_out
 
 
 def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     saved: tuple[
-        Tensor,
-        Tensor,
         Tensor,
         Tensor,
         Tensor,
@@ -1822,7 +1696,10 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     Tensor,
     Tensor,
 ]:
-    """Launch atomic-free staged Hopper causal bipolar algebraic attention backward."""
+    """Launch atomic-free staged Hopper causal bipolar algebraic attention backward.
+
+    Activation inputs `u_c, sq_c, sk_c, sv, v_vec` are BF16; all returned gradients are FP32.
+    """
     (
         u_c,
         r_pos,
@@ -1839,9 +1716,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
         v_agg,
         mean_d,
         mean_d2,
-        d2_min,
         z_out,
-        k_min,
     ) = saved
     g_s_agg, g_v_agg, g_md, g_md2 = grads
     bsz, n_heads, seq_len, d_sv = sv.shape
@@ -1865,14 +1740,14 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
 
     g_u_q = beta.new_empty((bsz, n_heads, seq_len, d_u))
     g_u_k = torch.empty_like(g_u_q)
-    g_sq, g_sk = torch.empty_like(sq_c), torch.empty_like(sk_c)
-    g_sv, g_v_vec = torch.empty_like(sv), torch.empty_like(v_vec)
+    g_sq, g_sk = beta.new_empty(sq_c.shape), beta.new_empty(sk_c.shape)
+    g_sv, g_v_vec = beta.new_empty(sv.shape), beta.new_empty(v_vec.shape)
     params = beta.new_empty((6, bsz, n_heads, seq_len))
     cols = torch.empty_like(mean_d)
     _hopper_pairs(
         (u_c, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s),
         (u_sq, u_dot_r, r_sq, q_norm, k_norm),
-        (s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min),
+        (s_agg, v_agg, mean_d, mean_d2, z_out),
         log2_power,
         _HopperBackward(
             gs_scaled, g_v_agg, gv_scaled, g_md, g_md2, c_row,
@@ -1880,7 +1755,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
         ),
         starts=starts,
     )
-    g_u_c = torch.empty_like(u_c)
+    g_u_c = beta.new_empty(u_c.shape)
     partial = beta.new_empty((bsz, n_metric_heads, seq_len // 16, d_u))
     g_scale = torch.empty_like(d_scale_m)
     _ = _hopper_bipolar_kernel[(seq_len // 16, bsz * n_metric_heads)](

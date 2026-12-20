@@ -16,7 +16,6 @@ from aro.geometry import (
     channel_pairwise_dist_sq,
     document_starts,
     frame_role_axes,
-    pairwise_rms_scale,
     rational_sigmoid,
     safe_div,
     zero_sum_contrast_matrix,
@@ -38,7 +37,7 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
-from tests.invariant_checks import audit_pure_forward_ops
+from tests.invariant_checks import audit_pure_forward_ops, pairwise_rms_scale_oracle
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,7 +46,9 @@ if TYPE_CHECKING:
 def test_fused_causal_prefix_rms_scale_matches_reference_and_document_starts() -> None:
     seed_all(51)
     u = torch.randn(2, 2, 6, 2, 4, dtype=torch.float32)
-    ref = pairwise_rms_scale(channel_pairwise_dist_sq(u), ref_scale=torch.tensor(1.2), ref_weight=1e-3)
+    ref = pairwise_rms_scale_oracle(
+        channel_pairwise_dist_sq(u), ref_scale=torch.tensor(1.2), ref_weight=1e-3
+    )
     got = kernels.fused_causal_prefix_rms_scale(u, ref_scale=torch.tensor(1.2), ref_weight=1e-3)
     torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-6)
     with kernels.fast_hopper_mode():
@@ -57,7 +58,9 @@ def test_fused_causal_prefix_rms_scale_matches_reference_and_document_starts() -
     torch.testing.assert_close(got_hopper, ref, rtol=1e-5, atol=1e-6)
 
     # Empty batch falls back cleanly.
-    empty = kernels.fused_causal_prefix_rms_scale(u[:0], ref_scale=torch.tensor(1.2))
+    empty = kernels.fused_causal_prefix_rms_scale(
+        u[:0], ref_scale=torch.tensor(1.2), ref_weight=1e-3
+    )
     assert empty.shape == (0, 2, 6, 1)
 
     # Document-isolated prefix scale matches single-document scale on each segment.
@@ -66,7 +69,7 @@ def test_fused_causal_prefix_rms_scale_matches_reference_and_document_starts() -
     doc_scale = kernels.fused_causal_prefix_rms_scale(
         u_local, ref_scale=torch.tensor(1.2), ref_weight=1e-3, starts=starts
     )
-    seg_ref = pairwise_rms_scale(
+    seg_ref = pairwise_rms_scale_oracle(
         channel_pairwise_dist_sq(u_local[0:1, :, 4:6]),
         ref_scale=torch.tensor(1.2),
         ref_weight=1e-3,
@@ -76,21 +79,17 @@ def test_fused_causal_prefix_rms_scale_matches_reference_and_document_starts() -
 
 def test_runtime_mode_and_kernel_toggles_restore_previous_state() -> None:
     assert get_aro_runtime_mode() == "reference"
-    assert kernels.get_prefix_scan() is True
     assert kernels.get_flash_alg_attn() is False
     assert kernels.get_geom_block_fusion() is False
     with (
         aro_runtime_mode("stage2b"),
-        kernels.prefix_scan_mode(enabled=False),
         kernels.flash_alg_attn_mode(enabled=True),
         kernels.geom_block_fusion_mode(enabled=True),
     ):
         assert get_aro_runtime_mode() == "stage2b"
-        assert kernels.get_prefix_scan() is False
         assert kernels.get_flash_alg_attn() is True
         assert kernels.get_geom_block_fusion() is True
     assert get_aro_runtime_mode() == "reference"
-    assert kernels.get_prefix_scan() is True
     assert kernels.get_flash_alg_attn() is False
     assert kernels.get_geom_block_fusion() is False
 
@@ -606,6 +605,13 @@ def test_document_helpers_isolate_segments_on_cpu() -> None:
     q = torch.randn(2, 2, 6, 1, 4, dtype=torch.float64)
     d2 = kernels.document_distances(q, q, starts)
     assert float(d2.diagonal(dim1=-2, dim2=-1).abs().max().item()) < 1e-12
+    # Pure segmented scan isolates documents even under huge earlier-document magnitudes.
+    x_iso = torch.randn(2, 6, 3, dtype=torch.float32)
+    x_big = x_iso.clone()
+    x_big[0, :2] += 1.0e12
+    m_base = kernels.document_mean(x_iso, starts)
+    m_big = kernels.document_mean(x_big, starts)
+    assert torch.equal(m_base[0, 3:], m_big[0, 3:])
 
 
 @pytest.mark.skipif(

@@ -1,9 +1,9 @@
 """Deterministic document packing and the one verified loader for packed scaling corpora.
 
 Implements P0 data hygiene for ARO scaling studies (`src/aro/SCALING.md`):
-  - Deterministically splits documents by document ID into strictly disjoint `long_docs`,
-    `dev`, `final`, and `train` partitions with explicit `<|endoftext|>` markers, immutable
-    SHA-256 content hashes, and exact UTF-8 byte counts for bits-per-byte (BPB) evaluation.
+  - Deterministically assigns documents in stream order into strictly disjoint `dev`,
+    `final`, `long_docs`, and `train` partitions with explicit `<|endoftext|>` markers, immutable
+    SHA-256 content hashes, and UTF-8 byte counts for bits-per-byte (BPB) evaluation.
   - `verify_corpus_manifest` loads either layout with full SHA-256 checks of every eval split:
     monolithic `scaling_v1..v3` (`train.bin`, `dev.bin`, `final.bin`, `long_docs.json`) or
     sharded `scaling_v4` (`main/blocks.json`, `extension/blocks.json`, `eval/dev.bin`,

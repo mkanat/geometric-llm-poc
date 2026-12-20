@@ -29,7 +29,6 @@ from aro.geometry import (
     alg_positive,
     alg_tanh,
     build_emergent_spatial_frame,
-    causal_centered,
     check_temperature,
     document_starts,
     frame_role_axes,
@@ -58,6 +57,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from aro.geometry import EmergentSpatialFrame
+    from aro.inference import StaticInferenceSession
 
 # Retired config knobs serialized by historical production checkpoints (must match fixed value).
 _RETIRED_CONFIG_KEYS: dict[str, object] = {
@@ -300,8 +300,12 @@ class _SpatialFrameReadout(nn.Module):
         starts: Tensor | None = None,
     ) -> Tensor:
         """Project `(x, s, frame)` to predicted next-token points `(B, L, C, N)` equivariantly."""
-        x_centered = causal_centered(x) if starts is None else document_center(x, starts)
-        return self.forward_centered(x_centered, s, frame)
+        eff_starts = (
+            torch.zeros((x.shape[0], x.shape[1]), device=x.device, dtype=torch.long)
+            if starts is None
+            else starts
+        )
+        return self.forward_centered(document_center(x, eff_starts), s, frame)
 
 
 @final
@@ -316,7 +320,8 @@ class AROLanguageModel(nn.Module):
     _capture_weights: list[Tensor] | None = None
     _compiled_layer_fns: list[Callable[..., tuple[Tensor, Tensor]]] | None
     _compiled_readout_fn: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor] | None
-    _compiled_loss_fn: Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor]], Tensor] | None
+    _compiled_loss_fn: Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor], bool], Tensor] | None
+    _cached_session: tuple[tuple[tuple[int, int], ...], StaticInferenceSession] | None
     layers: nn.ModuleList
     readout: _SpatialFrameReadout
     log_gamma: nn.Parameter
@@ -338,20 +343,15 @@ class AROLanguageModel(nn.Module):
         self._compiled_layer_fns = None
         self._compiled_readout_fn = None
         self._compiled_loss_fn = None
+        self._cached_session = None
         self._force_eager: bool = False
         self.layers = nn.ModuleList(self._typed_layers)
         self.readout = _SpatialFrameReadout(cfg.num_channels, frame_dim, cfg.scalar_dim)
         self.log_gamma = nn.Parameter(torch.tensor(inv_alg_positive(16.0)))
 
-    @property
-    def outputs_log_probs(self) -> bool:
-        """`forward()` always emits normalized algebraic-gap log-probabilities."""
-        return True
-
-    @property
-    def supports_static_session(self) -> bool:
-        """Every Arm C model supports `StaticInferenceSession` directly."""
-        return True
+    def param_versions(self) -> tuple[tuple[int, int], ...]:
+        """Return `(id(p), p._version)` across all parameters to detect in-place weight mutations."""
+        return tuple((id(p), int(p._version)) for p in self.parameters())  # noqa: SLF001
 
     @property
     def aro_layers(self) -> tuple[AROLayer, ...]:
@@ -381,21 +381,44 @@ class AROLanguageModel(nn.Module):
         )
 
     @staticmethod
+    def vocab_dist_sq_from_stats(
+        pred_pts: Tensor,
+        vocab_stats: tuple[Tensor, Tensor, Tensor, Tensor],
+        *,
+        use_fast_hopper: bool,
+    ) -> Tensor:
+        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
+        vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq = vocab_stats
+        work_dtype = work_float_dtype(pred_pts.dtype)
+        p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
+        dot = (
+            scalar_projection(p_w, vocab_centered_flat)
+            if use_fast_hopper and work_dtype == torch.float32
+            else torch.matmul(p_w, vocab_centered_flat.transpose(0, 1))
+        )
+        return vocab_d2_hat(
+            (p_w * p_w).sum(dim=-1, keepdim=True),
+            vocab_sq_norms.view(1, 1, -1),
+            dot,
+            vocab_scale_sq,
+        )
+
+    @staticmethod
     def normalized_vocab_dist_sq(
         pred_pts: Tensor,
         frame: EmergentSpatialFrame,
     ) -> Tensor:
         """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
-        work_dtype = work_float_dtype(pred_pts.dtype)
-        p_w = (pred_pts.to(work_dtype) - frame.vocab_centroid.to(work_dtype)).flatten(-2)
-        e_w = frame.vocab_centered_flat
-        e_sq = frame.vocab_sq_norms.view(1, 1, -1)
-        dot = (
-            scalar_projection(p_w, e_w)
-            if fast_hopper_enabled() and work_dtype == torch.float32
-            else torch.matmul(p_w, e_w.transpose(0, 1))
+        return AROLanguageModel.vocab_dist_sq_from_stats(
+            pred_pts,
+            (
+                frame.vocab_centroid,
+                frame.vocab_centered_flat,
+                frame.vocab_sq_norms,
+                frame.vocab_scale_sq,
+            ),
+            use_fast_hopper=fast_hopper_enabled(),
         )
-        return vocab_d2_hat((p_w * p_w).sum(dim=-1, keepdim=True), e_sq, dot, frame.vocab_scale_sq)
 
     def _readout_gamma(self, dtype: torch.dtype) -> Tensor:
         return alg_positive(self.log_gamma.to(dtype))
@@ -438,13 +461,12 @@ class AROLanguageModel(nn.Module):
         pred_pts: Tensor,
         targets: Tensor,
         vocab_stats: tuple[Tensor, Tensor, Tensor, Tensor],
+        use_panel: bool,  # noqa: FBT001
     ) -> Tensor:
         vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq = vocab_stats
         work_dtype = work_float_dtype(pred_pts.dtype)
-        p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
-        if self.cfg.vocab_size > 4096 and (
-            get_aro_runtime_mode() == "stage2b" or targets.numel() * self.cfg.vocab_size > 1 << 26
-        ):
+        if use_panel:
+            p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
             return panel_vocab_nll(
                 p_w,
                 vocab_centered_flat,
@@ -454,10 +476,8 @@ class AROLanguageModel(nn.Module):
                 gamma=self._readout_gamma(work_dtype),
                 log2_power=self.cfg.readout_log2_power,
             )
-        dot = scalar_projection(p_w, vocab_centered_flat)
-        p_sq = (p_w * p_w).sum(dim=-1)
-        d2_hat = vocab_d2_hat(
-            p_sq.unsqueeze(-1), vocab_sq_norms.view(1, 1, -1), dot, vocab_scale_sq
+        d2_hat = self.vocab_dist_sq_from_stats(
+            pred_pts, vocab_stats, use_fast_hopper=fast_hopper_enabled()
         )
         return alg_gap_nll(
             d2_hat,
@@ -468,7 +488,13 @@ class AROLanguageModel(nn.Module):
 
     @contextmanager
     def packed_qkv_for_capture(self) -> Generator[None]:
-        """Pack Q/K/V weights into contiguous storage before CUDA Graph capture."""
+        """Pack Q/K/V weights into contiguous storage before CUDA Graph capture.
+
+        Capture invariant: each layer's `w_s_q`, `w_s_k`, and `w_s_v` parameters remain aliased
+        to their contiguous packed storage after exiting this context so captured graphs keep
+        reading the live weights. Do not re-bind parameter storage (e.g. `.to()` or
+        `load_state_dict(..., assign=True)`) while a captured graph for this model is alive.
+        """
         if self._capture_weights is not None:
             raise RuntimeError("Nested QKV capture")
         packs: list[Tensor] = []
@@ -499,7 +525,7 @@ class AROLanguageModel(nn.Module):
             torch.compile(self._readout_tensors),
         )
         self._compiled_loss_fn = cast(
-            "Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor]], Tensor]",
+            "Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor], bool], Tensor]",
             torch.compile(self._vocab_loss_from_tensors),
         )
 
@@ -566,6 +592,9 @@ class AROLanguageModel(nn.Module):
     def forward_loss(self, token_ids: Tensor, targets: Tensor) -> Tensor:
         """Compute exact training NLL loss without materializing full `(B, L, V)` log-probs."""
         pred_pts, frame = self._forward_points(token_ids)
+        use_panel = self.cfg.vocab_size > 4096 and (
+            get_aro_runtime_mode() == "stage2b" or targets.numel() * self.cfg.vocab_size > 1 << 26
+        )
         loss_fn = (
             self._compiled_loss_fn
             if (self._compiled_loss_fn is not None and self._use_compiled_regions())
@@ -577,7 +606,7 @@ class AROLanguageModel(nn.Module):
             frame.vocab_sq_norms,
             frame.vocab_scale_sq,
         )
-        return loss_fn(pred_pts, targets, vocab_stats)
+        return loss_fn(pred_pts, targets, vocab_stats, use_panel)
 
     @override
     def forward(
@@ -593,6 +622,16 @@ class AROLanguageModel(nn.Module):
             d2_hat, self._readout_gamma(d2_hat.dtype), log2_power=self.cfg.readout_log2_power
         )
 
+    def _get_or_build_eval_session(self) -> StaticInferenceSession:
+        versions = self.param_versions()
+        if self._cached_session is not None and self._cached_session[0] == versions:
+            return self._cached_session[1]
+        from aro.inference import StaticInferenceSession  # noqa: PLC0415
+
+        session = StaticInferenceSession(self)
+        self._cached_session = (versions, session)
+        return session
+
     @torch.no_grad()
     def generate(
         self,
@@ -605,9 +644,7 @@ class AROLanguageModel(nn.Module):
     ) -> Tensor:
         """Autoregressively generate new tokens (zero `exp`/`log`; `temperature <= 0` is greedy)."""
         if not self.training:
-            from aro.inference import StaticInferenceSession  # noqa: PLC0415
-
-            session = StaticInferenceSession(self)
+            session = self._get_or_build_eval_session()
             if prompt_ids.shape[1] + max_new_tokens <= self.cfg.max_seq_len:
                 return session.generate(
                     prompt_ids,

@@ -13,7 +13,6 @@ import torch
 
 from aro.geometry import random_orthogonal, safe_div, safe_sqrt
 from aro.kernels import fast_hopper_enabled
-from aro.models.aro_lm import compute_lm_loss
 from aro.nn_utils import backward_loss, module_device
 
 if TYPE_CHECKING:
@@ -257,7 +256,7 @@ class StridedBlockReader:
             if len(self._mapped) >= self._max_mapped_blocks:
                 del self._mapped[next(iter(self._mapped))]
             path = self.root / block.filename
-            if path.stat().st_size != 2 * block.token_count:
+            if path.stat().st_size != torch.uint16.itemsize * block.token_count:
                 raise ValueError(f"Block {block_id} length mismatch")
             with path.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != block.binary_sha256:
@@ -322,17 +321,17 @@ class StridedBlockReader:
 
 def build_step_microbatches(
     data: Tensor,
-    step_idx: int,
     cursor: int,
     batch_shape: tuple[int, int, int],
     *,
     reader_mode: Literal["contiguous", "strided"] = "strided",
 ) -> tuple[list[tuple[Tensor, Tensor]], int]:
-    """Construct the exact effective batch and split into `grad_accum_steps` microbatches."""
+    """Construct the exact effective batch at `cursor` and split into `grad_accum_steps` microbatches."""
     microbatch_size, grad_accum_steps, seq_len = batch_shape
     eff_batch = microbatch_size * grad_accum_steps
     if reader_mode == "strided":
-        xb_all, yb_all, next_cur = next_strided_packed_batch(data, step_idx, eff_batch, seq_len)
+        strided_step = cursor // (eff_batch * seq_len)
+        xb_all, yb_all, next_cur = next_strided_packed_batch(data, strided_step, eff_batch, seq_len)
     else:
         xb_all, yb_all, next_cur = next_packed_batch(data, cursor, eff_batch, seq_len)
     microbatches = [
@@ -379,11 +378,6 @@ def is_wsd_stable_step(step: int, sched: WsdSchedule) -> bool:
         or step < sched.cooldown_start_step
         or sched.cooldown_steps <= 0
     )
-
-
-def is_log_prob_model(model: AROLanguageModel) -> bool:
-    """Return whether `model.forward` already emits normalized log-probabilities."""
-    return model.outputs_log_probs
 
 
 @torch.no_grad()
@@ -658,40 +652,6 @@ class CudaGraphStepRunner:
                 self._accum_graph.replay()
                 total_loss += self._static_accum_loss.detach()
         return total_loss
-
-
-def make_lm_loss_fn(
-    model: AROLanguageModel,
-    forward_fn: Callable[[Tensor], Tensor],
-    *,
-    use_direct_loss: bool,
-) -> Callable[[Tensor, Tensor], Tensor]:
-    """Build a `(xb, yb) -> scalar_loss` callable using direct `alg_gap_nll` when eligible."""
-    if use_direct_loss:
-        return model.forward_loss
-    already_lp = is_log_prob_model(model)
-
-    def _loss_from_logits(xb: Tensor, yb: Tensor) -> Tensor:
-        logits = forward_fn(xb)
-        return compute_lm_loss(
-            logits.reshape(-1, logits.shape[-1]),
-            yb.reshape(-1),
-            already_log_probs=already_lp,
-        )
-
-    return _loss_from_logits
-
-
-def compile_lm_forward(
-    model: AROLanguageModel,
-    *,
-    use_compile: bool,
-) -> Callable[[Tensor], Tensor]:
-    """Return `model`'s forward, compiling ARO backbone layers when requested."""
-    if not use_compile:
-        return model.forward
-    model.compile_backbone_layers()
-    return model.forward
 
 
 def eager_accum_step(

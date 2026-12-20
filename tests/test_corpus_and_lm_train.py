@@ -24,10 +24,8 @@ from aro.nn_utils import (
     step_optimizer,
 )
 from aro.train.train_lm import (
-    compile_lm_forward,
     eager_accum_step,
     load_token_tensor,
-    make_lm_loss_fn,
     measure_lm_sim_invariance,
     next_packed_batch,
     packed_dev_nll,
@@ -129,12 +127,11 @@ def test_train_aro_fp64_is_sim_invariant_and_checkpointed(
         )
     ).to(dtype=torch.float64)
     opt = build_adamw(aro.parameters(), lr=1e-3, use_fused=False)
-    loss_fn = make_lm_loss_fn(aro, aro.forward, use_direct_loss=True)
     dev = torch.device("cpu")
     cursor = 0
     for _ in range(3):
         xb, yb, cursor = next_packed_batch(data, cursor, batch_size=2, seq_len=12)
-        loss = eager_accum_step(loss_fn, opt, [(xb, yb)], dev)
+        loss = eager_accum_step(aro.forward_loss, opt, [(xb, yb)], dev)
         assert math.isfinite(float(loss.item()))
         step_optimizer(opt)
 
@@ -299,13 +296,11 @@ def test_eval_and_step_helpers_leave_training_mode_unchanged(
         packed_dev_nll(model, data, n_batches=1, batch_size=2, seq_len=8)
     )
     assert model.training is training
-    assert compile_lm_forward(model, use_compile=False) == model.forward
-    loss_via_lp = make_lm_loss_fn(model, model.forward, use_direct_loss=False)
     xb, yb, _ = next_packed_batch(data, 0, batch_size=2, seq_len=8)
-    assert math.isfinite(float(loss_via_lp(xb, yb).item()))
+    assert math.isfinite(float(model.forward_loss(xb, yb).item()))
     opt = build_adamw(model.parameters(), lr=1e-3, use_fused=False)
     with pytest.raises(ValueError, match="non-empty"):
-        _ = eager_accum_step(loss_via_lp, opt, [], torch.device("cpu"))
+        _ = eager_accum_step(model.forward_loss, opt, [], torch.device("cpu"))
 
 
 def test_write_checkpoint_never_leaves_a_torn_file(tmp_path: Path) -> None:

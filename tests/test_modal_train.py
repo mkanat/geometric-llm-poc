@@ -33,7 +33,6 @@ from aro.train.modal_train import (
 )
 from aro.train.train_lm import (
     CudaGraphStepRunner,
-    compile_lm_forward,
     save_model_checkpoint,
 )
 
@@ -140,7 +139,7 @@ def test_compiled_aro_step_matches_eager_and_exports_compile_cache(
     eager = AROLanguageModel(cfg)
     compiled = AROLanguageModel(cfg)
     _ = compiled.load_state_dict(eager.state_dict())
-    _ = compile_lm_forward(compiled, use_compile=True)
+    compiled.compile_backbone_layers()
 
     ids = torch.randint(0, 32, (2, 8), generator=torch.Generator().manual_seed(20))
     targets = torch.randint(0, 32, (2, 8), generator=torch.Generator().manual_seed(21))
@@ -230,7 +229,7 @@ def test_aro_lm_forward_loss_matches_forward_then_loss(
     l_ref = compute_lm_loss(
         mod.forward(ids).reshape(-1, 32),
         tgt.reshape(-1),
-        already_log_probs=mod.outputs_log_probs,
+        already_log_probs=True,
     )
     g_ref = torch.autograd.grad(l_ref, tuple(mod.parameters()))
     l_dir = mod.forward_loss(ids, tgt)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -384,34 +383,56 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             "adamw": self.adamw.state_dict() if self.adamw is not None else None,
         }
 
+    @staticmethod
+    def _validate_sub_state_dict(
+        name: str, sub: torch.optim.Optimizer, raw: object
+    ) -> dict[str, object]:
+        if not isinstance(raw, dict):
+            raise ValueError(f"Missing or invalid {name!r} state_dict section for HybridMuonAdamW")  # noqa: TRY004
+        sd = cast("dict[str, object]", raw)
+        raw_groups = sd.get("param_groups")
+        if not isinstance(raw_groups, list) or not isinstance(sd.get("state"), dict):
+            raise ValueError(f"Malformed {name!r} state_dict section for HybridMuonAdamW")  # noqa: TRY004
+        groups = cast("list[object]", raw_groups)
+        if len(groups) != len(sub.param_groups):
+            raise ValueError(
+                f"{name!r} state_dict has {len(groups)} parameter groups, expected {len(sub.param_groups)}"
+            )
+        for idx, (loaded_g, cur_g) in enumerate(zip(groups, sub.param_groups, strict=True)):
+            loaded_params = (
+                cast("dict[object, object]", loaded_g).get("params")
+                if isinstance(loaded_g, dict)
+                else None
+            )
+            cur_params = cast("list[object]", cur_g["params"])
+            if not isinstance(loaded_params, list) or len(cast("list[object]", loaded_params)) != len(
+                cur_params
+            ):
+                raise ValueError(f"{name!r} state_dict param group {idx} length mismatch")
+        return sd
+
     @override
     def load_state_dict(self, state_dict: dict[str, object]) -> None:
-        """Restore both Muon and AdamW sub-optimizer states atomically with rollback on failure."""
-        muon_sd = state_dict.get("muon")
-        adamw_sd = state_dict.get("adamw")
-        if self.muon is not None and not isinstance(muon_sd, dict):
-            raise ValueError("Missing or invalid 'muon' state_dict section for HybridMuonAdamW")
-        if self.adamw is not None and not isinstance(adamw_sd, dict):
-            raise ValueError("Missing or invalid 'adamw' state_dict section for HybridMuonAdamW")
-        prev_muon = copy.deepcopy(self.muon.state_dict()) if self.muon is not None else None
-        prev_adamw = copy.deepcopy(self.adamw.state_dict()) if self.adamw is not None else None
-        try:
-            if self.muon is not None:
-                self.muon.load_state_dict(cast("dict[str, object]", muon_sd))
-            if self.adamw is not None:
-                self.adamw.load_state_dict(cast("dict[str, object]", adamw_sd))
-        except Exception:
-            if self.muon is not None and prev_muon is not None:
-                self.muon.load_state_dict(prev_muon)
-            if self.adamw is not None and prev_adamw is not None:
-                self.adamw.load_state_dict(prev_adamw)
-            raise
-        finally:
-            self.param_groups = []
-            if self.muon is not None:
-                self.param_groups.extend(self.muon.param_groups)
-            if self.adamw is not None:
-                self.param_groups.extend(self.adamw.param_groups)
+        """Validate and restore both Muon and AdamW sub-optimizer states without cloning GPU tensors."""
+        muon_sd = (
+            self._validate_sub_state_dict("muon", self.muon, state_dict.get("muon"))
+            if self.muon is not None
+            else None
+        )
+        adamw_sd = (
+            self._validate_sub_state_dict("adamw", self.adamw, state_dict.get("adamw"))
+            if self.adamw is not None
+            else None
+        )
+        if self.muon is not None and muon_sd is not None:
+            self.muon.load_state_dict(muon_sd)
+        if self.adamw is not None and adamw_sd is not None:
+            self.adamw.load_state_dict(adamw_sd)
+        self.param_groups = []
+        if self.muon is not None:
+            self.param_groups.extend(self.muon.param_groups)
+        if self.adamw is not None:
+            self.param_groups.extend(self.adamw.param_groups)
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,11 +517,12 @@ def build_model_optimizer(
 
 
 def _mask_below_top_k(scores: Tensor, top_k: int, fill: float) -> Tensor:
-    """Set every `(B, V)` score below the row's `top_k`-th largest to `fill` (no-op when `top_k <= 0`)."""
-    if top_k <= 0:
+    """Keep strictly the top `top_k` entries per `(B, V)` row and set all others to `fill`."""
+    if top_k <= 0 or top_k >= scores.shape[-1]:
         return scores
-    cutoff = torch.topk(scores, k=min(top_k, scores.shape[-1]), dim=-1).values[:, -1:]
-    return scores.masked_fill(scores < cutoff, fill)
+    top_vals, top_idx = torch.topk(scores, k=top_k, dim=-1)
+    out = torch.full_like(scores, fill)
+    return out.scatter(-1, top_idx, top_vals)
 
 
 def sample_from_probs(

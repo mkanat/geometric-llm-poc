@@ -100,7 +100,6 @@ def test_stage_b2_static_session_matrix_parity_fp64_and_fp32(name: str) -> None:
 
     # 1. Machine-precision FP64 parity
     m64 = AROLanguageModel(cfg).double().eval()
-    assert m64.supports_static_session
     _ = _assert_session_parity(m64, ids, tols=(1e-12, 1e-12, 1e-12))
 
     # 2. Strict FP32 parity on identical weights, causality, Sim(N), & op audit
@@ -152,7 +151,6 @@ def test_stage_b2_static_session_log_prob_and_roundtrip(tmp_path: Path) -> None:
     cfgs = _make_stage_b2_static_configs()
     ids = torch.tensor([[2, 5, 5, 9, 1, 7, 3, 8, 4, 6, 2, 11]])
     model = AROLanguageModel(cfgs["sep_qk_alt"]).double().eval()
-    assert model.outputs_log_probs is True
     with torch.no_grad():
         true_lps = model.forward(ids[:, :-1])
         direct_nll = float(model.forward_loss(ids[:, :-1], ids[:, 1:]).item())
@@ -177,7 +175,6 @@ def test_stage_b2_static_session_log_prob_and_roundtrip(tmp_path: Path) -> None:
     )
     loaded = load_checkpoint(ckpt).model
     assert isinstance(loaded, AROLanguageModel)
-    assert loaded.supports_static_session
     loaded_lps = StaticInferenceSession(loaded).forward_tail_log_probs(
         ids[:, :-1], n_tail=4
     )
@@ -252,3 +249,33 @@ def test_anchored_centering_preserves_large_translation_invariance_in_eager_and_
     for t in range(4, 8):
         p_t = sess.decode_step_probs(ids[:, t : t + 1], st)
         assert float((p_t - ref_probs[:, t]).abs().max().item()) <= 1e-9
+
+
+def test_batched_eod_prefill_mixed_batch_and_stale_session_rejection() -> None:
+    """Verify batched document-aware prefill matches eager across mixed EODs and rejects stale sessions."""
+    seed_all(927)
+    cfg = _make_stage_b2_static_configs()["sep_qk_alt"]
+    model = AROLanguageModel(cfg).double().eval()
+    # Row 0: EOD mid-prompt; Row 1: EOD at last prompt position; Row 2: no EOD.
+    ids = torch.tensor(
+        [
+            [2, 5, 0, 9, 1, 7, 3, 8],
+            [4, 1, 6, 0, 3, 2, 0, 5],
+            [7, 8, 9, 2, 4, 6, 1, 3],
+        ]
+    )
+    ref_probs, _ = _eager_probs_and_lps(model, ids)
+    sess = StaticInferenceSession(model)
+    p_pre, st = sess.prefill(ids[:, :4], max_capacity=8)
+    assert float((p_pre - ref_probs[:, 3]).abs().max().item()) <= 1e-12
+    for t in range(4, 8):
+        p_t = sess.decode_step_probs(ids[:, t : t + 1], st)
+        assert float((p_t - ref_probs[:, t]).abs().max().item()) <= 1e-12
+
+    # Mutating any model parameter invalidates the frozen session loudly.
+    with torch.no_grad():
+        _ = model.token_emb.add_(0.01)
+    with pytest.raises(RuntimeError, match="Model parameters changed"):
+        _ = sess.forward_tail_probs(ids, n_tail=1)
+    with pytest.raises(RuntimeError, match="Model parameters changed"):
+        _ = sess.prefill(ids[:, :4], max_capacity=8)

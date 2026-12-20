@@ -24,10 +24,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 import torch
 
 from aro._triton_ops import (
-    FAST_HOPPER,
-    hopper_staged,
-    launch_causal_prefix_mean_d2_bwd,
-    launch_causal_prefix_mean_d2_fwd,
+    hopper_staged_shapes,
     launch_flash_alg_attn_bwd,
     launch_flash_alg_attn_fwd,
     launch_geom_equiv_block_bwd,
@@ -41,10 +38,10 @@ from aro._triton_ops import (
     triton_available,
 )
 from aro.geometry import (
-    cached_arange_1,
+    anchor_to_starts,
     cached_eye_bool,
-    causal_prefix_rms_scale,
     rational_sigmoid,
+    rms_scale_from_mean_d2,
     safe_div,
     work_float_dtype,
 )
@@ -60,8 +57,8 @@ type ARORuntimeMode = Literal["reference", "stage2b"]
 _RUNTIME_MODE: contextvars.ContextVar[ARORuntimeMode] = contextvars.ContextVar(
     "aro_runtime_mode", default="reference"
 )
-_PREFIX_SCAN: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "aro_prefix_scan", default=True
+_FAST_HOPPER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aro_fast_hopper", default=False
 )
 _FLASH_ALG_ATTN: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "aro_flash_alg_attn", default=False
@@ -72,8 +69,6 @@ _GEOM_BLOCK_FUSION: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _TRITON_LAUNCH_COUNTS: dict[str, int] = {
     "rational_swiglu_fwd": 0,
     "rational_swiglu_bwd": 0,
-    "causal_prefix_scale_fwd": 0,
-    "causal_prefix_scale_bwd": 0,
     "geom_block_fwd": 0,
     "geom_block_bwd": 0,
     "flash_alg_attn_fwd": 0,
@@ -110,6 +105,10 @@ class _AutogradCtx(Protocol):
 
 class _GeomBlockBwdCtx(_AutogradCtx, Protocol):
     mixed: bool
+
+
+class _SegmentScanCtx(_AutogradCtx, Protocol):
+    reverse: bool
 
 
 class _FlashAlgAttnBwdCtx(_AutogradCtx, Protocol):
@@ -161,7 +160,7 @@ def aro_runtime_mode(mode: ARORuntimeMode) -> Generator[None]:
 
 def fast_hopper_enabled() -> bool:
     """Return whether the training-only mixed path is active."""
-    return FAST_HOPPER.get() and get_aro_runtime_mode() == "stage2b"
+    return _FAST_HOPPER.get() and get_aro_runtime_mode() == "stage2b"
 
 
 @contextmanager
@@ -179,7 +178,7 @@ def fast_hopper_mode() -> Generator[None]:
     saved = {key: os.environ.get(key) for key in env}
     config = importlib.import_module("torch._inductor.config")
     patch = cast("Callable[[dict[str, object]], AbstractContextManager[object]]", config.patch)
-    token = FAST_HOPPER.set(True)
+    token = _FAST_HOPPER.set(True)
     try:
         os.environ.update(env)
         matmul.allow_bf16_reduced_precision_reduction = False
@@ -187,33 +186,17 @@ def fast_hopper_mode() -> Generator[None]:
             patch({"numerics": "default", "triton.enable_fp_fusion": True}),
             aro_runtime_mode("stage2b"),
             flash_alg_attn_mode(),
-            prefix_scan_mode(),
             geom_block_fusion_mode(enabled=True),
         ):
             yield
     finally:
-        FAST_HOPPER.reset(token)
+        _FAST_HOPPER.reset(token)
         matmul.allow_bf16_reduced_precision_reduction = reduced
         for key, value in saved.items():
             if value is None:
                 _ = os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-
-
-def get_prefix_scan() -> bool:
-    """Return whether O(L) causal prefix RMS scale scan is enabled in Stage 2b."""
-    return _PREFIX_SCAN.get()
-
-
-@contextmanager
-def prefix_scan_mode(enabled: bool = True) -> Generator[None]:  # noqa: FBT001, FBT002
-    """Temporarily toggle O(L) causal prefix RMS scale scan."""
-    token = _PREFIX_SCAN.set(enabled)
-    try:
-        yield
-    finally:
-        _PREFIX_SCAN.reset(token)
 
 
 def get_flash_alg_attn() -> bool:
@@ -290,61 +273,6 @@ def _can_use_triton_fp32_cuda(tensor: Tensor) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _impl_causal_prefix_mean_d2_fwd(u_3d: torch.Tensor) -> torch.Tensor:  # pragma: no cover
-    _record_triton_launch("causal_prefix_scale_fwd")
-    return launch_causal_prefix_mean_d2_fwd(u_3d.contiguous())
-
-
-def _fake_causal_prefix_mean_d2_fwd(u_3d: Tensor) -> Tensor:  # pragma: no cover
-    return u_3d.new_empty((u_3d.shape[0], u_3d.shape[1]))
-
-
-def _impl_causal_prefix_mean_d2_bwd(
-    u_3d: torch.Tensor, g_out_2d: torch.Tensor
-) -> torch.Tensor:  # pragma: no cover
-    _record_triton_launch("causal_prefix_scale_bwd")
-    return launch_causal_prefix_mean_d2_bwd(u_3d.contiguous(), g_out_2d.contiguous())
-
-
-def _fake_causal_prefix_mean_d2_bwd(u_3d: Tensor, g_out_2d: Tensor) -> Tensor:  # pragma: no cover
-    _ = g_out_2d
-    return u_3d.new_empty(u_3d.shape)
-
-
-_OP_CAUSAL_PREFIX_D2_BWD = cast(
-    "Callable[[Tensor, Tensor], Tensor]",
-    _register_custom_op(
-        "aro::causal_prefix_mean_d2_bwd",
-        _impl_causal_prefix_mean_d2_bwd,
-        _fake_causal_prefix_mean_d2_bwd,
-    ),
-)
-
-
-def _setup_causal_prefix_mean_d2(  # pragma: no cover
-    ctx: object, inputs: tuple[Tensor], output: Tensor
-) -> None:
-    _ = output
-    cast("_AutogradCtx", ctx).save_for_backward(inputs[0])
-
-
-def _bwd_causal_prefix_mean_d2(ctx: object, g_out: Tensor) -> tuple[Tensor]:  # pragma: no cover
-    (u_3d,) = cast("_AutogradCtx", ctx).saved_tensors
-    return (_OP_CAUSAL_PREFIX_D2_BWD(u_3d, g_out),)
-
-
-_OP_CAUSAL_PREFIX_D2_FWD = cast(
-    "Callable[[Tensor], Tensor]",
-    _register_custom_op(
-        "aro::causal_prefix_mean_d2_fwd",
-        _impl_causal_prefix_mean_d2_fwd,
-        _fake_causal_prefix_mean_d2_fwd,
-        bwd_impl=_bwd_causal_prefix_mean_d2,
-        setup_ctx=_setup_causal_prefix_mean_d2,
-    ),
-)
-
-
 def _impl_segment_scan(  # pragma: no cover
     x: torch.Tensor, starts: torch.Tensor, reverse: bool  # noqa: FBT001
 ) -> torch.Tensor:
@@ -360,12 +288,15 @@ def _setup_segment_scan(
     ctx: object, inputs: tuple[Tensor, Tensor, bool], output: Tensor
 ) -> None:
     _ = output
-    cast("_AutogradCtx", ctx).save_for_backward(inputs[1])
+    state = cast("_SegmentScanCtx", ctx)
+    state.save_for_backward(inputs[1])
+    state.reverse = inputs[2]
 
 
 def _back_segment_scan(ctx: object, grad: Tensor) -> tuple[Tensor, None, None]:
-    (starts,) = cast("_AutogradCtx", ctx).saved_tensors
-    return _SCAN(grad, starts, True), None, None  # noqa: FBT003
+    state = cast("_SegmentScanCtx", ctx)
+    (starts,) = state.saved_tensors
+    return _SCAN(grad, starts, not state.reverse), None, None
 
 
 _SCAN = cast(
@@ -380,35 +311,63 @@ _SCAN = cast(
 )
 
 
+def _segmented_prefix_sum_pure(rows: Tensor, starts: Tensor) -> Tensor:
+    """Exact O(L log L)-time, O(L)-memory segmented inclusive prefix sum with zero cross-doc leakage."""
+    length = int(rows.shape[-1])
+    acc = rows
+    seg = starts.unsqueeze(1)
+    step = 1
+    while step < length:
+        same = seg[..., step:] == seg[..., :-step]
+        shifted = torch.where(same, acc[..., :-step], 0.0)
+        acc = torch.cat([acc[..., :step], acc[..., step:] + shifted], dim=-1)
+        step <<= 1
+    return acc
+
+
 def document_mean(x: Tensor, starts: Tensor) -> Tensor:
     """Inclusive document means for `(batch, ..., time, features)`, without subtracting global sums."""
     length = x.shape[-2]
     positions = torch.arange(length, device=x.device)
     counts = (positions + 1 - starts).to(x.dtype)
     rows = x.transpose(-1, -2).reshape(x.shape[0], -1, length)
-    if _can_use_triton_fp32_cuda(x) and length <= 8192:  # pragma: no cover
+    if (
+        triton_available()
+        and x.is_cuda
+        and x.dtype == torch.float32
+        and not is_non_compiler_dispatch_active()
+        and length <= 8192
+    ):  # pragma: no cover
         sums = _SCAN(rows, starts, False)  # noqa: FBT003
     else:
-        valid = (positions >= starts.unsqueeze(-1)) & (positions <= positions[:, None])
-        sums = rows @ valid.to(x.dtype).transpose(1, 2)
+        sums = _segmented_prefix_sum_pure(rows, starts)
     return (sums / counts[:, None]).view_as(x.transpose(-1, -2)).transpose(-1, -2)
 
 
-def document_distances(q: Tensor, k: Tensor, starts: Tensor) -> Tensor:
-    """Pairwise Gram distances anchored independently per document, including in backward."""
-    anchor = k.gather(2, starts[:, None, :, None, None].expand_as(k))
-    left, right = (q - anchor).flatten(-2), (k - anchor).flatten(-2)
-    dot = left @ right.transpose(-1, -2)
-    return (
+def document_distances(
+    q: Tensor, k: Tensor | None, starts: Tensor, *, fast_hopper: bool = False
+) -> Tensor:
+    """Pairwise Gram distances anchored independently per document, keeping FP32 gradients."""
+    anchor = anchor_to_starts(q if k is None else k, starts, time_dim=2).detach()
+    left = (q - anchor).flatten(-2)
+    right = left if k is None else (k - anchor).flatten(-2)
+    if fast_hopper and left.dtype == torch.float32:
+        dot = mixed_attention_product(left, right.transpose(-1, -2))
+    else:
+        dot = left @ right.transpose(-1, -2)
+    dist = (
         left.square().sum(-1, keepdim=True)
         + right.square().sum(-1).unsqueeze(-2)
-        - 2 * dot
-    ).clamp_min(0)
+        - 2.0 * dot
+    ).clamp_min(0.0)
+    if k is None:
+        return dist.masked_fill(cached_eye_bool(dist.shape[-1], q.device), 0.0)
+    return dist
 
 
 def document_center(x: Tensor, starts: Tensor) -> Tensor:
     """Center channels on their causal document centroid in local coordinates."""
-    origin = x.gather(1, starts[(..., None, None)].expand(-1, -1, 1, x.shape[-1]))
+    origin = anchor_to_starts(x[:, :, :1, :], starts, time_dim=1)
     local = x - origin
     return local - document_mean(local.mean(2), starts).unsqueeze(2)
 
@@ -459,9 +418,10 @@ def _panel_reference(  # noqa: PLR0914
     )
 
 
-def _panel_plan(points: Tensor, vocab: Tensor) -> tuple[bool, int, bool, Tensor]:
-    """Return `(gpu, panel_rows, native_bf16, vocab_operand)` shared by both panel losses."""
+def _panel_plan(points: Tensor, vocab: Tensor) -> tuple[bool, int, bool, bool, Tensor]:
+    """Return `(gpu, panel_rows, native_bf16, fast_hopper, vocab_operand)` shared by panel losses."""
     gpu = _can_use_triton_fp32_cuda(points)
+    fast = fast_hopper_enabled()
     size = vocab.shape[0]
     panel = max(1, (64 << 20 if gpu else 1 << 20) // size)
     if gpu and panel >= 128:  # pragma: no cover
@@ -470,22 +430,30 @@ def _panel_plan(points: Tensor, vocab: Tensor) -> tuple[bool, int, bool, Tensor]
     # Match the precision of the fast probability path. Keep norms, minima,
     # ties, normalizers and all reductions (including dVocab) in FP32.
     native = (
-        fast_hopper_enabled() and points.dtype == torch.float32
+        fast and points.dtype == torch.float32
         and (gpu or points.device.type == "cpu")
         and size >= 8192 and size % 128 == 0 and vocab.shape[1] % 64 == 0
     )
-    e_mm = vocab.bfloat16() if native else pack_readout(vocab) if gpu else vocab
+    e_mm = (
+        vocab.bfloat16()
+        if native
+        else pack_readout(vocab, fast_hopper=fast)
+        if gpu
+        else vocab
+    )
     if native and not gpu:
         e_mm = e_mm.float()
-    return gpu, panel, native, e_mm
+    return gpu, panel, native, fast, e_mm
 
 
-def _panel_dot(x: Tensor, e_mm: Tensor, *, gpu: bool, native: bool) -> tuple[Tensor, Tensor]:
+def _panel_dot(
+    x: Tensor, e_mm: Tensor, *, gpu: bool, native: bool, fast_hopper: bool
+) -> tuple[Tensor, Tensor]:
     """Return one panel's `(points @ vocab^T, points operand)` in the planned precision."""
     dot = x.new_empty((x.shape[0], e_mm.shape[-2]))
-    x_mm = x.bfloat16() if native else pack_readout(x) if gpu else x
+    x_mm = x.bfloat16() if native else pack_readout(x, fast_hopper=fast_hopper) if gpu else x
     if gpu:  # pragma: no cover
-        launch_readout_mm(x_mm, e_mm, dot, trans_b=True)
+        launch_readout_mm(x_mm, e_mm, dot, trans_b=True, fast_hopper=fast_hopper)
     else:
         _ = torch.mm(x_mm.to(x.dtype), e_mm.to(x.dtype).t(), out=dot)
     return dot, x_mm
@@ -504,7 +472,7 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
 ]:
     # Compute the scalar loss and its first derivatives together. Only the
     # point/vocabulary gradients survive the panel loop, even under AOTAutograd.
-    gpu, panel, native, e_mm = _panel_plan(points, vocab)
+    gpu, panel, native, fast, e_mm = _panel_plan(points, vocab)
     rows = points.shape[0]
     gp, ge = torch.empty_like(points), torch.zeros_like(vocab)
     gn, gd, gg = torch.zeros_like(norms), torch.zeros_like(den), torch.zeros_like(gamma)
@@ -514,13 +482,13 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
         x = points[sl]
         fraction = x.shape[0] / rows
         weight = points.new_full((), fraction)
-        dot, x_mm = _panel_dot(x, e_mm, gpu=gpu, native=native)
+        dot, x_mm = _panel_dot(x, e_mm, gpu=gpu, native=native, fast_hopper=fast)
         inputs = (dot, x.square().sum(1), norms, den, targets[sl], gamma)
         if gpu:  # pragma: no cover
             _record_triton_launch("vocab_nll_fwd")
             tie_grad = x.new_empty(x.shape[0]) if native else None
             loss, low, z, count = launch_vocab_alg_gap_nll_fwd(
-                inputs, log2_power=power, tie_grad=tie_grad
+                inputs, log2_power=power, tie_grad=tie_grad, fast_hopper=fast
             )
             _record_triton_launch("vocab_nll_bwd")
             g, px, ne, ds, gs = launch_vocab_alg_gap_nll_bwd(
@@ -528,12 +496,13 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
                 weight,
                 tie_grad=tie_grad,
                 log2_power=power,
+                fast_hopper=fast,
             )
             del inputs, dot
-            g_mm = g if native else pack_readout(g)
+            g_mm = g if native else pack_readout(g, fast_hopper=fast)
             del g
-            launch_readout_mm(g_mm, e_mm, gp[sl])
-            launch_readout_mm(g_mm, x_mm, ge, trans_a=True, accumulate=True)
+            launch_readout_mm(g_mm, e_mm, gp[sl], fast_hopper=fast)
+            launch_readout_mm(g_mm, x_mm, ge, trans_a=True, accumulate=True, fast_hopper=fast)
             del g_mm
         else:
             loss, g, px, ne, ds, gs = _panel_reference(inputs, weight, power)
@@ -606,20 +575,20 @@ def _impl_panel_loss_only(  # noqa: PLR0913, PLR0917
     power: int,
 ) -> torch.Tensor:
     # Evaluation needs only the loss: skip every derivative, its GEMMs and its scratch.
-    gpu, panel, native, e_mm = _panel_plan(points, vocab)
+    gpu, panel, native, fast, e_mm = _panel_plan(points, vocab)
     rows = points.shape[0]
     total = points.new_zeros(())
     for start in range(0, rows, panel):
         sl = slice(start, start + panel)
         x = points[sl]
-        dot, _ = _panel_dot(x, e_mm, gpu=gpu, native=native)
+        dot, _ = _panel_dot(x, e_mm, gpu=gpu, native=native, fast_hopper=fast)
         inputs = (dot, x.square().sum(1), norms, den, targets[sl], gamma)
         if gpu:  # pragma: no cover
             _record_triton_launch("vocab_nll_fwd")
             # Same launch configuration as training, so the loss matches it bitwise.
             tie_grad = x.new_empty(x.shape[0]) if native else None
             loss = launch_vocab_alg_gap_nll_fwd(
-                inputs, log2_power=power, tie_grad=tie_grad
+                inputs, log2_power=power, tie_grad=tie_grad, fast_hopper=fast
             )[0]
         else:
             loss = _panel_forward(inputs, power)[0]
@@ -692,42 +661,25 @@ def fused_causal_prefix_rms_scale(
     u: Tensor,
     *,
     ref_scale: Tensor | None = None,
-    ref_weight: float = 1e-4,
+    ref_weight: float | None = None,
     starts: Tensor | None = None,
 ) -> Tensor:
-    """Compute exact O(L) causal Sim(N)-equivariant RMS pairwise scale."""
-    if u.numel() > 0:
-        work_dtype = work_float_dtype(u.dtype)
-        u_flat = u.flatten(-2).to(work_dtype)
-        if starts is not None:
-            # u is projected from document-local displacements, zero at every start.
-            mean = document_mean(u_flat, starts)
-            second = document_mean(u_flat.square().sum(-1, keepdim=True), starts)
-            variance = (second.squeeze(-1) - mean.square().sum(-1)).clamp_min(0)
-            return causal_prefix_rms_scale(
-                u, ref_scale=ref_scale, ref_weight=ref_weight, mean_d2_override=2 * variance
-            )
-        if fast_hopper_enabled() and work_dtype == torch.float32:
-            # Parallel scans over contiguous time rows, one per coordinate.
-            # Anchor before summing so offsets and all-identical prefixes cancel.
-            y = (u_flat - u_flat[..., :1, :]).transpose(-1, -2).contiguous()
-            count = cached_arange_1(y.shape[-1], y.device, work_dtype)
-            mean = y.cumsum(-1) / count
-            second = y.square().sum(-2).cumsum(-1) / count
-            mean_d2 = 2.0 * (second - mean.square().sum(-2)).clamp_min(0.0)
-            return causal_prefix_rms_scale(
-                u, ref_scale=ref_scale, ref_weight=ref_weight, mean_d2_override=mean_d2
-            )
-        if _can_use_triton_fp32_cuda(u_flat):  # pragma: no cover
-            lead = u_flat.shape[:-2]
-            seq_len, d_dim = int(u_flat.shape[-2]), int(u_flat.shape[-1])
-            mean_d2 = _OP_CAUSAL_PREFIX_D2_FWD(u_flat.reshape(-1, seq_len, d_dim)).reshape(
-                *lead, seq_len
-            )
-            return causal_prefix_rms_scale(
-                u, ref_scale=ref_scale, ref_weight=ref_weight, mean_d2_override=mean_d2
-            )
-    return causal_prefix_rms_scale(u, ref_scale=ref_scale, ref_weight=ref_weight)
+    """Compute exact O(L) causal Sim(N)-equivariant RMS pairwise scale via document-mean scan."""
+    work_dtype = work_float_dtype(u.dtype)
+    if u.numel() == 0:
+        mean_d2 = u.new_empty(u.shape[:-2], dtype=work_dtype)
+        return rms_scale_from_mean_d2(mean_d2, ref_scale=ref_scale, ref_weight=ref_weight)
+    u_flat = u.flatten(-2).to(work_dtype)
+    eff_starts = (
+        torch.zeros((u_flat.shape[0], u_flat.shape[-2]), device=u.device, dtype=torch.long)
+        if starts is None
+        else starts
+    )
+    y = u_flat - anchor_to_starts(u_flat, eff_starts, time_dim=u_flat.ndim - 2)
+    mean = document_mean(y, eff_starts)
+    second = document_mean(y.square().sum(-1, keepdim=True), eff_starts)
+    variance = (second.squeeze(-1) - mean.square().sum(-1)).clamp_min(0.0)
+    return rms_scale_from_mean_d2(2.0 * variance, ref_scale=ref_scale, ref_weight=ref_weight)
 
 
 def _impl_geom_equiv_block_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
@@ -1056,15 +1008,7 @@ def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     lam_s: torch.Tensor,
     log2_power: int,
     starts: torch.Tensor | None = None,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _record_triton_launch("flash_alg_attn_fwd")
     return launch_flash_alg_attn_fwd(
         (
@@ -1099,15 +1043,13 @@ def _fake_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     lam_s: Tensor,
     log2_power: int,
     starts: torch.Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     _ = (u_c, r_pos, d_scale_m, sq_c, sk_c, gamma_t, tau, lam_s, log2_power, starts)
     bsz, n_heads, seq_len, _ = sv.shape
     stat_shape = (bsz, n_heads, seq_len)
     return (
         beta.new_empty(sv.shape),
         beta.new_empty(v_vec.shape),
-        beta.new_empty(stat_shape),
-        beta.new_empty(stat_shape),
         beta.new_empty(stat_shape),
         beta.new_empty(stat_shape),
         beta.new_empty(stat_shape),
@@ -1130,9 +1072,7 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     v_agg: torch.Tensor,
     mean_d: torch.Tensor,
     mean_d2: torch.Tensor,
-    d2_min: torch.Tensor,
     z_out: torch.Tensor,
-    k_min: torch.Tensor,
     g_s_agg: torch.Tensor,
     g_v_agg: torch.Tensor,
     g_md: torch.Tensor,
@@ -1170,9 +1110,7 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
             v_agg.contiguous(),
             mean_d.contiguous(),
             mean_d2.contiguous(),
-            d2_min.contiguous(),
             z_out.contiguous(),
-            k_min.contiguous(),
         ),
         (g_s_agg.contiguous(), g_v_agg.contiguous(), g_md.contiguous(), g_md2.contiguous()),
         log2_power=log2_power,
@@ -1196,9 +1134,7 @@ def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     v_agg: Tensor,
     mean_d: Tensor,
     mean_d2: Tensor,
-    d2_min: Tensor,
     z_out: Tensor,
-    k_min: Tensor,
     g_s_agg: Tensor,
     g_v_agg: Tensor,
     g_md: Tensor,
@@ -1206,35 +1142,30 @@ def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     starts: torch.Tensor | None,
     log2_power: int,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    _ = (
-        s_agg,
-        v_agg,
-        mean_d,
-        mean_d2,
-        d2_min,
-        z_out,
-        k_min,
-        g_s_agg,
-        g_v_agg,
-        g_md,
-        g_md2,
-        starts,
-        log2_power,
-    )
+    _ = (s_agg, v_agg, mean_d, mean_d2, z_out, g_s_agg, g_v_agg, g_md, g_md2, starts, log2_power)
     return (
-        u_c.new_empty(u_c.shape),
-        r_pos.new_empty(r_pos.shape),
-        d_scale_m.new_empty(d_scale_m.shape),
-        sq_c.new_empty(sq_c.shape),
-        sk_c.new_empty(sk_c.shape),
-        sv.new_empty(sv.shape),
-        v_vec.new_empty(v_vec.shape),
+        beta.new_empty(u_c.shape),
+        beta.new_empty(r_pos.shape),
+        beta.new_empty(d_scale_m.shape),
+        beta.new_empty(sq_c.shape),
+        beta.new_empty(sk_c.shape),
+        beta.new_empty(sv.shape),
+        beta.new_empty(v_vec.shape),
         beta.new_empty(beta.shape),
-        gamma_t.new_empty(gamma_t.shape),
-        tau.new_empty(tau.shape),
-        lam_s.new_empty(lam_s.shape),
+        beta.new_empty(gamma_t.shape),
+        beta.new_empty(tau.shape),
+        beta.new_empty(lam_s.shape),
     )
 
+
+_OP_FLASH_ALG_ATTN_FWD = cast(
+    "Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::flash_alg_attn_fwd",
+        _impl_flash_alg_attn_fwd,
+        _fake_flash_alg_attn_fwd,
+    ),
+)
 
 _OP_FLASH_ALG_ATTN_BWD = cast(
     "Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]]",
@@ -1246,71 +1177,61 @@ _OP_FLASH_ALG_ATTN_BWD = cast(
 )
 
 
-def _setup_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
-    ctx: object,
-    inputs: tuple[
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        int,
-        Tensor | None,
-    ],
-    output: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
-) -> None:
-    (
-        u_c,
-        r_pos,
-        d_scale_m,
-        sq_c,
-        sk_c,
-        sv,
-        v_vec,
-        beta,
-        gamma_t,
-        tau,
-        lam_s,
-        log2_power,
-        starts,
-    ) = inputs
-    s_agg, v_agg, mean_d, mean_d2, d2_min, z_out, k_min = output
-    state = cast("_FlashAlgAttnBwdCtx", ctx)
-    state.save_for_backward(
-        u_c,
-        r_pos,
-        d_scale_m,
-        sq_c,
-        sk_c,
-        sv,
-        v_vec,
-        beta,
-        gamma_t,
-        tau,
-        lam_s,
-        s_agg,
-        v_agg,
-        mean_d,
-        mean_d2,
-        d2_min,
-        z_out,
-        k_min,
-    )
-    if starts is not None:
-        state.save_for_backward(
-            u_c,
+class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
+    """Cast activations to BF16 inside autograd so saved tensors are BF16 and grads stay FP32."""
+
+    @staticmethod
+    @override
+    def forward(
+        ctx: _FlashAlgAttnBwdCtx,
+        u_c: Tensor,
+        r_pos: Tensor,
+        d_scale_m: Tensor,
+        sq: Tensor,
+        sk: Tensor,
+        sv: Tensor,
+        v_vec: Tensor,
+        beta: Tensor,
+        gamma_t: Tensor,
+        tau: Tensor,
+        lam_s: Tensor,
+        log2_power: int,
+        starts: Tensor | None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        # A shared document origin preserves pairwise distances without summing noise into pos 0.
+        origin = (
+            sq[:, :, :1].detach()
+            if starts is None
+            else anchor_to_starts(sq, starts, time_dim=2).detach()
+        )
+        u_16 = u_c.bfloat16().contiguous()
+        sq_16 = (sq - origin).bfloat16().contiguous()
+        sk_16 = (sk - origin).bfloat16().contiguous()
+        sv_16 = sv.bfloat16().contiguous()
+        v_16 = v_vec.bfloat16().contiguous()
+        s_agg, v_agg, mean_d, mean_d2, z_out = _OP_FLASH_ALG_ATTN_FWD(
+            u_16,
             r_pos,
             d_scale_m,
-            sq_c,
-            sk_c,
-            sv,
-            v_vec,
+            sq_16,
+            sk_16,
+            sv_16,
+            v_16,
+            beta,
+            gamma_t,
+            tau,
+            lam_s,
+            log2_power,
+            starts,
+        )
+        to_save: list[Tensor] = [
+            u_16,
+            r_pos,
+            d_scale_m,
+            sq_16,
+            sk_16,
+            sv_16,
+            v_16,
             beta,
             gamma_t,
             tau,
@@ -1319,74 +1240,43 @@ def _setup_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
             v_agg,
             mean_d,
             mean_d2,
-            d2_min,
             z_out,
-            k_min,
-            starts,
-        )
-    state.log2_power = log2_power
+        ]
+        if starts is not None:
+            to_save.append(starts)
+        ctx.save_for_backward(*to_save)
+        ctx.log2_power = log2_power
+        return s_agg, v_agg, mean_d, mean_d2
 
-
-def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
-    ctx: object,
-    g_s_agg: Tensor | None,
-    g_v_agg: Tensor | None,
-    g_md: Tensor | None,
-    g_md2: Tensor | None,
-    _g_min: Tensor | None,
-    _g_z: Tensor | None,
-    _g_k: Tensor | None,
-) -> tuple[
-    Tensor,
-    Tensor,
-    Tensor,
-    Tensor,
-    Tensor,
-    Tensor,
-    Tensor,
-    Tensor,
-    Tensor,
-    Tensor,
-    Tensor,
-    None,
-    None,
-]:
-    state = cast("_FlashAlgAttnBwdCtx", ctx)
-    saved = state.saved_tensors
-    (
-        u_c,
-        r_pos,
-        d_scale_m,
-        sq_c,
-        sk_c,
-        sv,
-        v_vec,
-        beta,
-        gamma_t,
-        tau,
-        lam_s,
-        s_agg,
-        v_agg,
-        mean_d,
-        mean_d2,
-        d2_min,
-        z_out,
-        k_min,
-    ) = saved[:18]
-    starts = saved[18] if len(saved) > 18 else None
-    eff_gs = torch.zeros_like(s_agg) if g_s_agg is None else g_s_agg
-    eff_gv = torch.zeros_like(v_agg) if g_v_agg is None else g_v_agg
-    eff_gmd = torch.zeros_like(mean_d) if g_md is None else g_md
-    eff_gmd2 = torch.zeros_like(mean_d2) if g_md2 is None else g_md2
-    g_u_c, g_r_pos, g_ds, g_sq, g_sk, g_sv, g_vv, g_beta, g_gt, g_tau, g_lams = (
-        _OP_FLASH_ALG_ATTN_BWD(
-            u_c,
+    @staticmethod
+    @override
+    def backward(  # noqa: PLR0914
+        ctx: _FlashAlgAttnBwdCtx,
+        *grad_outputs: Tensor | None,
+    ) -> tuple[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        None,
+        None,
+    ]:
+        saved = ctx.saved_tensors
+        (
+            u_16,
             r_pos,
             d_scale_m,
-            sq_c,
-            sk_c,
-            sv,
-            v_vec,
+            sq_16,
+            sk_16,
+            sv_16,
+            v_16,
             beta,
             gamma_t,
             tau,
@@ -1395,44 +1285,50 @@ def _bwd_flash_alg_attn(  # noqa: PLR0914 # pragma: no cover
             v_agg,
             mean_d,
             mean_d2,
-            d2_min,
             z_out,
-            k_min,
-            eff_gs,
-            eff_gv,
-            eff_gmd,
-            eff_gmd2,
+        ) = saved[:16]
+        starts = saved[16] if len(saved) > 16 else None
+        g_s_agg, g_v_agg, g_md, g_md2 = grad_outputs
+        grads = _OP_FLASH_ALG_ATTN_BWD(
+            u_16,
+            r_pos,
+            d_scale_m,
+            sq_16,
+            sk_16,
+            sv_16,
+            v_16,
+            beta,
+            gamma_t,
+            tau,
+            lam_s,
+            s_agg,
+            v_agg,
+            mean_d,
+            mean_d2,
+            z_out,
+            torch.zeros_like(s_agg) if g_s_agg is None else g_s_agg,
+            torch.zeros_like(v_agg) if g_v_agg is None else g_v_agg,
+            torch.zeros_like(mean_d) if g_md is None else g_md,
+            torch.zeros_like(mean_d2) if g_md2 is None else g_md2,
             starts,
-            state.log2_power,
+            ctx.log2_power,
         )
-    )
-    return (
-        g_u_c,
-        g_r_pos,
-        g_ds,
-        g_sq,
-        g_sk,
-        g_sv,
-        g_vv,
-        g_beta,
-        g_gt,
-        g_tau,
-        g_lams,
-        None,
-        None,
-    )
+        return (*grads, None, None)
 
 
-_OP_FLASH_ALG_ATTN_FWD = cast(
-    "Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]]",
-    _register_custom_op(
-        "aro::flash_alg_attn_fwd",
-        _impl_flash_alg_attn_fwd,
-        _fake_flash_alg_attn_fwd,
-        bwd_impl=_bwd_flash_alg_attn,
-        setup_ctx=_setup_flash_alg_attn,
-    ),
-)
+def can_use_flash_alg_attn_shapes(  # noqa: PLR0913
+    x: Tensor,
+    *,
+    n_heads: int,
+    d_u: int,
+    d_v: int,
+    d_s: int,
+    d_sv: int,
+) -> bool:
+    """Return whether staged Hopper Flash attention supports `x`'s runtime mode and head geometry."""
+    return can_use_flash_alg_attn(x) and hopper_staged_shapes(
+        n_heads, int(x.shape[1]), d_u=d_u, d_v=d_v, d_s=d_s, d_sv=d_sv
+    )
 
 
 def _flash_alg_shapes_valid(  # noqa: PLR0911, PLR0914 # pragma: no cover
@@ -1460,10 +1356,17 @@ def _flash_alg_shapes_valid(  # noqa: PLR0911, PLR0914 # pragma: no cover
         return False
     if any(t.shape != (n_heads,) for t in (beta, gamma_t, tau, lam_s_scaled)):
         return False
-    return r_pos.shape == (h_m, d_u)
+    return r_pos.shape == (h_m, d_u) and hopper_staged_shapes(
+        n_heads,
+        seq_len,
+        d_u=d_u,
+        d_v=int(v_vec.shape[-1]),
+        d_s=int(sq.shape[-1]),
+        d_sv=int(sv.shape[-1]),
+    )
 
 
-def try_fused_flash_alg_attention(  # noqa: PLR0914
+def try_fused_flash_alg_attention(
     geom_inputs: tuple[Tensor, Tensor, Tensor, Tensor],
     scalar_inputs: tuple[Tensor, Tensor, Tensor],
     head_params: tuple[Tensor, Tensor, Tensor, Tensor],
@@ -1484,28 +1387,15 @@ def try_fused_flash_alg_attention(  # noqa: PLR0914
         for t in (r_pos, d_scale_m, sq, sk, sv, v_vec, beta, gamma_t, tau, lam_s_scaled)
     ):
         return None
-    # A shared origin preserves pairwise distances. Its derivative cancels
-    # analytically, so avoid summing rounding noise back into query zero.
-    origin = (  # pragma: no cover
-        sq[:, :, :1].detach()
-        if starts is None
-        else sq.gather(2, starts[:, None, :, None].expand_as(sq)).detach()
-    )
-    sq_16 = (sq - origin).bfloat16().contiguous()  # pragma: no cover
-    sk_16 = (sk - origin).bfloat16().contiguous()  # pragma: no cover
-    u_16 = u_c.bfloat16().contiguous()  # pragma: no cover
-    sv_16 = sv.bfloat16().contiguous()  # pragma: no cover
-    v_16 = v_vec.bfloat16().contiguous()  # pragma: no cover
-    if not hopper_staged(u_16, sq_16, sv_16, v_16):  # pragma: no cover
-        return None
-    s_agg, v_agg, mean_d, mean_d2, _, _, _ = _OP_FLASH_ALG_ATTN_FWD(  # pragma: no cover
-        u_16,
+    apply_fn = cast("Callable[..., tuple[Tensor, Tensor, Tensor, Tensor]]", _FlashAlgAttnFn.apply)
+    return apply_fn(  # pragma: no cover
+        u_c,
         r_pos,
         d_scale_m,
-        sq_16,
-        sk_16,
-        sv_16,
-        v_16,
+        sq,
+        sk,
+        sv,
+        v_vec,
         beta,
         gamma_t,
         tau,
@@ -1513,7 +1403,6 @@ def try_fused_flash_alg_attention(  # noqa: PLR0914
         log2_power,
         starts,
     )
-    return s_agg, v_agg, mean_d, mean_d2  # pragma: no cover
 
 
 # ---------------------------------------------------------------------------
@@ -1595,20 +1484,6 @@ def mixed_attention_product(left: Tensor, right: Tensor) -> Tensor:
     """Multiply head batches with BF16 operands and FP32 output and FP32 input gradients."""
     result = cast("Callable[..., Tensor]", _BF16Bmm.apply)(left, right)
     return result.view(*left.shape[:-1], right.shape[-1])
-
-
-def mixed_metric_dist_sq(q: Tensor, k: Tensor | None = None) -> Tensor:
-    """Dense mixed-precision fallback for masked attention, using the same origin as staged Flash."""
-    origin = q[..., :1, :, :].detach()
-    left = (q - origin).flatten(-2).bfloat16()
-    right = left if k is None else (k - origin).flatten(-2).bfloat16()
-    q2 = left.float().square().sum(-1)
-    k2 = q2 if k is None else right.float().square().sum(-1)
-    dot = mixed_attention_product(left, right.transpose(-1, -2))
-    dist = (q2.unsqueeze(-1) + k2.unsqueeze(-2) - 2.0 * dot).clamp_min(0.0)
-    if k is None:
-        return dist.masked_fill(cached_eye_bool(q2.shape[-1], q.device), 0.0)
-    return dist
 
 
 class _BF16Linear(torch.autograd.Function):

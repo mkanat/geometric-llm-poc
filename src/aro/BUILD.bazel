@@ -3,6 +3,36 @@ load("//tools/bzl:build_file_checks.bzl", "check_build_file")
 load("//tools/bzl:pyright.bzl", "pyright_test")
 
 py_library(
+    name = "_hopper_fp8",
+    srcs = ["_hopper_fp8.py"],
+    imports = [".."],
+    visibility = ["//tests:__pkg__"],
+    deps = ["@pypi//torch"],
+)
+
+py_library(
+    name = "_triton_attn",
+    srcs = ["_triton_attn.py"],
+    imports = [".."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":_triton_ops",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "_triton_geom",
+    srcs = ["_triton_geom.py"],
+    imports = [".."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":_triton_ops",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "_triton_ops",
     srcs = ["_triton_ops.py"],
     imports = [".."],
@@ -54,6 +84,9 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
+        ":_hopper_fp8",
+        ":_triton_attn",
+        ":_triton_geom",
         ":_triton_ops",
         ":geometry",
         "@pypi//torch",
@@ -103,6 +136,9 @@ py_library(
 pyright_test(
     name = "pyright_test",
     deps = [
+        ":_hopper_fp8",
+        ":_triton_attn",
+        ":_triton_geom",
         ":_triton_ops",
         ":aro",
         ":geometry",

@@ -46,6 +46,9 @@ from aro.kernels import (
     rational_swiglu_packed,
     scalar_projection,
     try_bf16_rational_ffn,
+    try_fused_anchor_project_uv,
+    try_fused_channel_proj,
+    try_fused_combine_spatial_out,
     try_fused_flash_alg_attention,
     try_fused_geom_equiv_block,
 )
@@ -157,6 +160,9 @@ class AlgebraicGapKernel(nn.Module):
 
 def apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
     """Multiply channel matrix `(C_out, C_in)` over `x: (B, L, C_in, N)`."""
+    fused = try_fused_channel_proj(weight, x)
+    if fused is not None:  # pragma: no cover
+        return fused
     batch, seq_len, c_in, dim = x.shape
     if fast_hopper_enabled() and x.dtype == torch.float32:
         return scalar_projection(x.transpose(-1, -2), weight).transpose(-1, -2)
@@ -365,13 +371,19 @@ class MetricGapAttention(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Apply vector and scalar output projections + residuals from pre-aggregated head outputs."""
         batch, seq_len, _, dim = x.shape
-        agg = (
-            v_agg_flat.to(x.dtype)
-            .view(batch, self.n_heads, seq_len, self.head_ch, dim)
-            .permute(0, 2, 1, 3, 4)
-            .reshape(batch, seq_len, self.n_heads * self.head_ch, dim)
-        )
-        x_out = x + self.res_alpha_vec.to(x.dtype) * apply_channel_matrix(self.w_out, agg)
+        v_typed = v_agg_flat.to(x.dtype)
+        alpha_typed = self.res_alpha_vec.to(x.dtype)
+        x_fused = try_fused_combine_spatial_out(x, v_typed, self.w_out, alpha_typed)
+        if x_fused is not None:  # pragma: no cover
+            x_out = x_fused
+        else:
+            agg = (
+                v_typed
+                .view(batch, self.n_heads, seq_len, self.head_ch, dim)
+                .permute(0, 2, 1, 3, 4)
+                .reshape(batch, seq_len, self.n_heads * self.head_ch, dim)
+            )
+            x_out = x + alpha_typed * apply_channel_matrix(self.w_out, agg)
         s_out = self.scalar_branch.update_from_precomputed(s, s_agg_heads, stats)
         return x_out, s_out
 
@@ -401,15 +413,32 @@ class MetricGapAttention(nn.Module):
         """Run causal paired-bipolar metric-gap attention returning `(x_out, s_out)`."""
         fast_hopper = fast_hopper_enabled()
         work_dtype = work_float_dtype(x.dtype)
-        _, seq_len, _, dim = x.shape
+        batch, seq_len, _, dim = x.shape
         eff_starts = _resolve_starts(x, starts)
-        x_rel = x - anchor_to_starts(x, eff_starts, time_dim=1)
-        u, v_raw = self.project_uv(x_rel)
+        uv_fused = try_fused_anchor_project_uv(
+            x,
+            eff_starts,
+            torch.cat([self.w_proj, self.w_v], dim=0),
+            n_metric_heads=self.n_metric_heads,
+            metric_head_ch=self.metric_head_ch,
+            n_heads=self.n_heads,
+            head_ch=self.head_ch,
+        )
+        if uv_fused is not None:  # pragma: no cover
+            u_flat, v_flat = uv_fused
+            u = u_flat.view(batch, self.n_metric_heads, seq_len, self.metric_head_ch, dim)
+        else:
+            x_rel = x - anchor_to_starts(x, eff_starts, time_dim=1)
+            u, v_raw = self.project_uv(x_rel)
+            v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
         head_ref = self.head_reference_scale(ref_scale, work_dtype)
         d_scale_m = fused_causal_prefix_rms_scale(
-            u, ref_scale=head_ref, ref_weight=REF_SCALE_WEIGHT, starts=eff_starts
+            u,
+            ref_scale=head_ref,
+            ref_weight=REF_SCALE_WEIGHT,
+            starts=eff_starts,
+            already_anchored=True,
         )
-        v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
         beta_1d, gamma_t_1d, tau_1d, lam_s_1d = self.head_params(work_dtype)
 
         if can_use_flash_alg_attn_shapes(

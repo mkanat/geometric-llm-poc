@@ -420,7 +420,7 @@ def test_meta_fake_ops() -> None:  # noqa: PLR0914
     fgt_m = torch.empty((4,), device="meta", requires_grad=True)
     ftau_m = torch.empty((4,), device="meta", requires_grad=True)
     flam_m = torch.empty((4,), device="meta", requires_grad=True)
-    sa_m, va_m, fmd_m, fmd2_m, _ = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
+    sa_m, va_m, fmd_m, fmd2_m, _, _, _ = kernels._OP_FLASH_ALG_ATTN_FWD(  # pyright: ignore[reportPrivateUsage]
         fu_m,
         fr_m,
         fds_m,
@@ -1317,7 +1317,7 @@ def test_packed_staged_attention_kernel() -> None:
 
 @pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
 @pytest.mark.parametrize("shape", [(8, 16, 64), (6, 12, 128), (4, 8, 128)])
-def test_fast_hopper_geom_block_generalized_shapes(  # noqa: PLR0914
+def test_fast_hopper_geom_block_generalized_shapes(  # noqa: PLR0914, PLR0915
     shape: tuple[int, int, int],
 ) -> None:
     """Fused mixed Hopper geometric FFN supports (8,16,64), (6,12,128), and (4,8,128)."""
@@ -1385,15 +1385,26 @@ def test_fast_hopper_geom_block_generalized_shapes(  # noqa: PLR0914
     assert so_fb.dtype == torch.bfloat16
     torch.testing.assert_close(xo_fast, xo_ref, rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(so_fast.float(), so_ref, rtol=3e-2, atol=3e-2)
-    for (name, p_fb), (_, p_fast) in zip(
-        blk_fb.named_parameters(), blk_fast.named_parameters(), strict=True
+    for (name, p_fb), (_, p_fast), (_, p_ref) in zip(
+        blk_fb.named_parameters(),
+        blk_fast.named_parameters(),
+        blk_ref.named_parameters(),
+        strict=True,
     ):
         assert p_fb.grad is not None, name
         assert p_fast.grad is not None, name
+        assert p_ref.grad is not None, name
         assert torch.isfinite(p_fast.grad).all(), name
-        torch.testing.assert_close(
-            p_fast.grad, p_fb.grad, rtol=2e-2, atol=1e-2, msg=name
-        )
+        # `blk_fb` uses exact FP32 `_triton_geom` channel projections while `blk_fast` uses
+        # BF16 tensor cores; verify tight relative-L2 and cosine parity against both `blk_fb`
+        # and the strict FP32 oracle `blk_ref`.
+        for label, target in (("fb", p_fb.grad), ("ref", p_ref.grad)):
+            t_norm = max(float(target.square().sum().sqrt().item()), 1e-12)
+            f_norm = max(float(p_fast.grad.square().sum().sqrt().item()), 1e-12)
+            rel = float((p_fast.grad - target).square().sum().sqrt().item()) / t_norm
+            cos = float((p_fast.grad * target).sum().item()) / (f_norm * t_norm)
+            assert rel <= 0.02, f"{name} vs {label} rel_l2={rel:.5f}"
+            assert cos >= 0.9995, f"{name} vs {label} cos={cos:.6f}"
 
 
 @pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")

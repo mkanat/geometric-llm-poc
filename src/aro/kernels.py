@@ -23,10 +23,42 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
 import torch
 
+from aro._hopper_fp8 import (
+    FP8Mode as _FP8Mode,
+)
+from aro._hopper_fp8 import (
+    can_use_fp8_gemm,
+    fp8_linear,
+    fp8_rational_ffn,
+    hopper_fp8_safe_enabled,
+    hopper_fp8_stretch_enabled,
+)
+from aro._hopper_fp8 import (
+    get_hopper_fp8_mode as _get_hopper_fp8_mode,
+)
+from aro._hopper_fp8 import (
+    hopper_fp8_mode as _hopper_fp8_mode,
+)
+from aro._triton_attn import (
+    launch_tiled_flash_alg_attn_bwd,
+    launch_tiled_flash_alg_attn_fwd,
+    tiled_flash_alg_attn_shapes,
+)
+from aro._triton_geom import (
+    can_use_anchor_project_uv_triton,
+    can_use_channel_proj_triton,
+    can_use_combine_spatial_out_triton,
+    launch_anchor_project_uv_bwd,
+    launch_anchor_project_uv_fwd,
+    launch_channel_proj_bwd,
+    launch_channel_proj_fwd,
+    launch_combine_spatial_out_bwd,
+    launch_combine_spatial_out_fwd,
+)
 from aro._triton_ops import (
     hopper_staged_shapes,
     launch_flash_alg_attn_bwd,
-    launch_flash_alg_attn_fwd,
+    launch_flash_alg_attn_fwd_cached,
     launch_geom_equiv_block_bwd,
     launch_geom_equiv_block_fwd,
     launch_rational_swiglu_packed,
@@ -161,6 +193,21 @@ def aro_runtime_mode(mode: ARORuntimeMode) -> Generator[None]:
 def fast_hopper_enabled() -> bool:
     """Return whether the training-only mixed path is active."""
     return _FAST_HOPPER.get() and get_aro_runtime_mode() == "stage2b"
+
+
+type FP8Mode = _FP8Mode
+
+
+def get_hopper_fp8_mode() -> FP8Mode:
+    """Return the active Hopper FP8 mode (`'off'`, `'safe'`, or `'stretch'`)."""
+    return _get_hopper_fp8_mode()
+
+
+@contextmanager
+def hopper_fp8_mode(mode: FP8Mode = "safe") -> Generator[None]:
+    """Activate selective Hopper FP8 (`'off'`, `'safe'`, or `'stretch'`) within a `with` scope."""
+    with _hopper_fp8_mode(mode):
+        yield
 
 
 @contextmanager
@@ -441,10 +488,6 @@ def _panel_plan(points: Tensor, vocab: Tensor) -> tuple[bool, int, bool, bool, T
     gpu = _can_use_triton_fp32_cuda(points)
     fast = fast_hopper_enabled()
     size = vocab.shape[0]
-    panel = max(1, (64 << 20 if gpu else 1 << 20) // size)
-    if gpu and panel >= 128:  # pragma: no cover
-        # Keep both reduction and output dimensions aligned for the gradient GEMMs.
-        panel -= panel % 128
     # Match the precision of the fast probability path. Keep norms, minima,
     # ties, normalizers and all reductions (including dVocab) in FP32.
     native = (
@@ -452,6 +495,15 @@ def _panel_plan(points: Tensor, vocab: Tensor) -> tuple[bool, int, bool, bool, T
         and (gpu or points.device.type == "cpu")
         and size >= 8192 and size % 128 == 0 and vocab.shape[1] % 64 == 0
     )
+    # Tiled readout backward eliminates the full `(panel, V)` `g_e_mat` scratch, so
+    # native BF16 panels can safely widen to 256M pairs (5120 rows at V=49152) on
+    # training-sized batches while keeping 65k stress batches bounded at 128M pairs.
+    native_budget = (128 << 20) if points.shape[0] > 32768 else (256 << 20)
+    budget = native_budget if (gpu and native) else (64 << 20 if gpu else 1 << 20)
+    panel = max(1, budget // size)
+    if gpu and panel >= 128:  # pragma: no cover
+        # Keep both reduction and output dimensions aligned for the gradient GEMMs.
+        panel -= panel % 128
     e_mm = (
         vocab.bfloat16()
         if native
@@ -468,8 +520,11 @@ def _panel_dot(
     x: Tensor, e_mm: Tensor, *, gpu: bool, native: bool, fast_hopper: bool
 ) -> tuple[Tensor, Tensor]:
     """Return one panel's `(points @ vocab^T, points operand)` in the planned precision."""
-    dot = x.new_empty((x.shape[0], e_mm.shape[-2]))
     x_mm = x.bfloat16() if native else pack_readout(x, fast_hopper=fast_hopper) if gpu else x
+    if gpu and native:  # pragma: no cover
+        _require_fp32_reduction(x)
+        return _bf16_mm(x_mm, e_mm.t()), x_mm
+    dot = x.new_empty((x.shape[0], e_mm.shape[-2]))
     if gpu:  # pragma: no cover
         launch_readout_mm(x_mm, e_mm, dot, trans_b=True, fast_hopper=fast_hopper)
     else:
@@ -519,8 +574,12 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
             del inputs, dot
             g_mm = g if native else pack_readout(g, fast_hopper=fast)
             del g
-            launch_readout_mm(g_mm, e_mm, gp[sl], fast_hopper=fast)
-            launch_readout_mm(g_mm, x_mm, ge, trans_a=True, accumulate=True, fast_hopper=fast)
+            if native:
+                gp[sl] = _bf16_mm(g_mm, e_mm)
+                _ = ge.add_(_bf16_mm(g_mm.t(), x_mm))
+            else:
+                launch_readout_mm(g_mm, e_mm, gp[sl], fast_hopper=fast)
+                launch_readout_mm(g_mm, x_mm, ge, trans_a=True, accumulate=True, fast_hopper=fast)
             del g_mm
         else:
             loss, g, px, ne, ds, gs = _panel_reference(inputs, weight, power)
@@ -681,6 +740,7 @@ def fused_causal_prefix_rms_scale(
     ref_scale: Tensor | None = None,
     ref_weight: float | None = None,
     starts: Tensor | None = None,
+    already_anchored: bool = False,
 ) -> Tensor:
     """Compute exact O(L) causal Sim(N)-equivariant RMS pairwise scale via document-mean scan."""
     work_dtype = work_float_dtype(u.dtype)
@@ -693,7 +753,7 @@ def fused_causal_prefix_rms_scale(
         if starts is None
         else starts
     )
-    y = u_flat - anchor_to_starts(u_flat, eff_starts, time_dim=u_flat.ndim - 2)
+    y = u_flat if already_anchored else u_flat - anchor_to_starts(u_flat, eff_starts, time_dim=u_flat.ndim - 2)
     mean = document_mean(y, eff_starts)
     second = document_mean(y.square().sum(-1, keepdim=True), eff_starts)
     variance = (second.squeeze(-1) - mean.square().sum(-1)).clamp_min(0.0)
@@ -1026,25 +1086,39 @@ def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     lam_s: torch.Tensor,
     log2_power: int,
     starts: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     _record_triton_launch("flash_alg_attn_fwd")
-    return launch_flash_alg_attn_fwd(
-        (
-            u_c.contiguous(),
-            r_pos.contiguous(),
-            d_scale_m.contiguous(),
-            sq_c.contiguous(),
-            sk_c.contiguous(),
-            sv.contiguous(),
-            v_vec.contiguous(),
-            beta.contiguous(),
-            gamma_t.contiguous(),
-            tau.contiguous(),
-            lam_s.contiguous(),
-        ),
-        log2_power=log2_power,
-        starts=starts,
+    packed_in = (
+        u_c.contiguous(),
+        r_pos.contiguous(),
+        d_scale_m.contiguous(),
+        sq_c.contiguous(),
+        sk_c.contiguous(),
+        sv.contiguous(),
+        v_vec.contiguous(),
+        beta.contiguous(),
+        gamma_t.contiguous(),
+        tau.contiguous(),
+        lam_s.contiguous(),
     )
+    if hopper_staged_shapes(
+        int(sv.shape[1]),
+        int(sv.shape[2]),
+        d_u=int(u_c.shape[-1]),
+        d_v=int(v_vec.shape[-1]),
+        d_s=int(sq_c.shape[-1]),
+        d_sv=int(sv.shape[-1]),
+    ):
+        return launch_flash_alg_attn_fwd_cached(packed_in, log2_power=log2_power, starts=starts)
+    return launch_tiled_flash_alg_attn_fwd(packed_in, log2_power=log2_power, starts=starts)
 
 
 def _fake_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
@@ -1061,13 +1135,15 @@ def _fake_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     lam_s: Tensor,
     log2_power: int,
     starts: torch.Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     _ = (u_c, r_pos, d_scale_m, sq_c, sk_c, gamma_t, tau, lam_s, log2_power, starts)
     bsz, n_heads, seq_len, _ = sv.shape
     stat_shape = (bsz, n_heads, seq_len)
     return (
         beta.new_empty(sv.shape),
         beta.new_empty(v_vec.shape),
+        beta.new_empty(stat_shape),
+        beta.new_empty(stat_shape),
         beta.new_empty(stat_shape),
         beta.new_empty(stat_shape),
         beta.new_empty(stat_shape),
@@ -1091,6 +1167,8 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     mean_d: torch.Tensor,
     mean_d2: torch.Tensor,
     z_out: torch.Tensor,
+    d_min: torch.Tensor,
+    k_min: torch.Tensor,
     g_s_agg: torch.Tensor,
     g_v_agg: torch.Tensor,
     g_md: torch.Tensor,
@@ -1111,28 +1189,40 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     torch.Tensor,
 ]:
     _record_triton_launch("flash_alg_attn_bwd")
-    return launch_flash_alg_attn_bwd(
-        (
-            u_c.contiguous(),
-            r_pos.contiguous(),
-            d_scale_m.contiguous(),
-            sq_c.contiguous(),
-            sk_c.contiguous(),
-            sv.contiguous(),
-            v_vec.contiguous(),
-            beta.contiguous(),
-            gamma_t.contiguous(),
-            tau.contiguous(),
-            lam_s.contiguous(),
-            s_agg.contiguous(),
-            v_agg.contiguous(),
-            mean_d.contiguous(),
-            mean_d2.contiguous(),
-            z_out.contiguous(),
-        ),
-        (g_s_agg.contiguous(), g_v_agg.contiguous(), g_md.contiguous(), g_md2.contiguous()),
-        log2_power=log2_power,
-        starts=starts,
+    packed_saved = (
+        u_c.contiguous(),
+        r_pos.contiguous(),
+        d_scale_m.contiguous(),
+        sq_c.contiguous(),
+        sk_c.contiguous(),
+        sv.contiguous(),
+        v_vec.contiguous(),
+        beta.contiguous(),
+        gamma_t.contiguous(),
+        tau.contiguous(),
+        lam_s.contiguous(),
+        s_agg.contiguous(),
+        v_agg.contiguous(),
+        mean_d.contiguous(),
+        mean_d2.contiguous(),
+        z_out.contiguous(),
+        d_min.contiguous(),
+        k_min.contiguous(),
+    )
+    packed_grads = (g_s_agg.contiguous(), g_v_agg.contiguous(), g_md.contiguous(), g_md2.contiguous())
+    if hopper_staged_shapes(
+        int(sv.shape[1]),
+        int(sv.shape[2]),
+        d_u=int(u_c.shape[-1]),
+        d_v=int(v_vec.shape[-1]),
+        d_s=int(sq_c.shape[-1]),
+        d_sv=int(sv.shape[-1]),
+    ):
+        return launch_flash_alg_attn_bwd(
+            packed_saved, packed_grads, log2_power=log2_power, starts=starts
+        )
+    return launch_tiled_flash_alg_attn_bwd(
+        packed_saved, packed_grads, log2_power=log2_power, starts=starts
     )
 
 
@@ -1153,6 +1243,8 @@ def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     mean_d: Tensor,
     mean_d2: Tensor,
     z_out: Tensor,
+    d_min: Tensor,
+    k_min: Tensor,
     g_s_agg: Tensor,
     g_v_agg: Tensor,
     g_md: Tensor,
@@ -1160,7 +1252,21 @@ def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     starts: torch.Tensor | None,
     log2_power: int,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-    _ = (s_agg, v_agg, mean_d, mean_d2, z_out, g_s_agg, g_v_agg, g_md, g_md2, starts, log2_power)
+    _ = (
+        s_agg,
+        v_agg,
+        mean_d,
+        mean_d2,
+        z_out,
+        d_min,
+        k_min,
+        g_s_agg,
+        g_v_agg,
+        g_md,
+        g_md2,
+        starts,
+        log2_power,
+    )
     return (
         beta.new_empty(u_c.shape),
         beta.new_empty(r_pos.shape),
@@ -1177,7 +1283,7 @@ def _fake_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
 
 
 _OP_FLASH_ALG_ATTN_FWD = cast(
-    "Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor]]",
+    "Callable[..., tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]]",
     _register_custom_op(
         "aro::flash_alg_attn_fwd",
         _impl_flash_alg_attn_fwd,
@@ -1227,7 +1333,7 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
         sk_16 = (sk - origin).bfloat16().contiguous()
         sv_16 = sv.bfloat16().contiguous()
         v_16 = v_vec.bfloat16().contiguous()
-        s_agg, v_agg, mean_d, mean_d2, z_out = _OP_FLASH_ALG_ATTN_FWD(
+        s_agg, v_agg, mean_d, mean_d2, z_out, d_min, k_min = _OP_FLASH_ALG_ATTN_FWD(
             u_16,
             r_pos,
             d_scale_m,
@@ -1259,6 +1365,8 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
             mean_d,
             mean_d2,
             z_out,
+            d_min,
+            k_min,
         ]
         if starts is not None:
             to_save.append(starts)
@@ -1304,8 +1412,10 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
             mean_d,
             mean_d2,
             z_out,
-        ) = saved[:16]
-        starts = saved[16] if len(saved) > 16 else None
+            d_min,
+            k_min,
+        ) = saved[:18]
+        starts = saved[18] if len(saved) > 18 else None
         g_s_agg, g_v_agg, g_md, g_md2 = grad_outputs
         grads = _OP_FLASH_ALG_ATTN_BWD(
             u_16,
@@ -1324,6 +1434,8 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
             mean_d,
             mean_d2,
             z_out,
+            d_min,
+            k_min,
             torch.zeros_like(s_agg) if g_s_agg is None else g_s_agg,
             torch.zeros_like(v_agg) if g_v_agg is None else g_v_agg,
             torch.zeros_like(mean_d) if g_md is None else g_md,
@@ -1344,7 +1456,7 @@ def can_use_flash_alg_attn_shapes(  # noqa: PLR0913
     d_sv: int,
 ) -> bool:
     """Return whether staged Hopper Flash attention supports `x`'s runtime mode and head geometry."""
-    return can_use_flash_alg_attn(x) and hopper_staged_shapes(
+    return can_use_flash_alg_attn(x) and tiled_flash_alg_attn_shapes(
         n_heads, int(x.shape[1]), d_u=d_u, d_v=d_v, d_s=d_s, d_sv=d_sv
     )
 
@@ -1374,7 +1486,7 @@ def _flash_alg_shapes_valid(  # noqa: PLR0911, PLR0914 # pragma: no cover
         return False
     if any(t.shape != (n_heads,) for t in (beta, gamma_t, tau, lam_s_scaled)):
         return False
-    return r_pos.shape == (h_m, d_u) and hopper_staged_shapes(
+    return r_pos.shape == (h_m, d_u) and tiled_flash_alg_attn_shapes(
         n_heads,
         seq_len,
         d_u=d_u,
@@ -1405,7 +1517,7 @@ def try_fused_flash_alg_attention(
         for t in (r_pos, d_scale_m, sq, sk, sv, v_vec, beta, gamma_t, tau, lam_s_scaled)
     ):
         return None
-    apply_fn = cast("Callable[..., tuple[Tensor, Tensor, Tensor, Tensor]]", _FlashAlgAttnFn.apply)
+    apply_fn = cast("Callable[..., tuple[Tensor, Tensor, Tensor, Tensor]]", _FlashAlgAttnFn.apply)  # pragma: no cover
     return apply_fn(  # pragma: no cover
         u_c,
         r_pos,
@@ -1534,6 +1646,12 @@ def scalar_projection(x: Tensor, weight: Tensor, *, bf16_output: bool = False) -
         return torch.nn.functional.linear(x, weight)
     if x.dtype != torch.float32 or weight.dtype != torch.float32:
         raise ValueError("Selective BF16 requires FP32 inputs and master weights")
+    if (
+        hopper_fp8_stretch_enabled()
+        and x.is_cuda
+        and can_use_fp8_gemm(x.numel() // x.shape[-1], weight.shape[0], x.shape[-1], x.device)
+    ):  # pragma: no cover
+        return fp8_linear(x, weight, bf16_output=bf16_output)
     out = cast("Callable[..., Tensor]", _BF16Linear.apply)(x, weight, bf16_output)
     return out.view(*x.shape[:-1], weight.shape[0])
 
@@ -1637,5 +1755,278 @@ def try_bf16_rational_ffn(x: Tensor, w12: Tensor, w3: Tensor) -> Tensor | None:
         return None
     if w12.dtype != torch.float32 or w3.dtype != torch.float32:  # pragma: no cover
         raise ValueError("Selective BF16 requires FP32 inputs and master weights")
-    out = cast("Callable[..., Tensor]", _BF16RationalFFN.apply)(x.reshape(-1, x.shape[-1]), w12, w3)  # pragma: no cover
+    flat = x.reshape(-1, x.shape[-1])  # pragma: no cover
+    if (
+        hopper_fp8_safe_enabled()
+        and can_use_fp8_gemm(flat.shape[0], w12.shape[0], flat.shape[1], flat.device)
+        and can_use_fp8_gemm(flat.shape[0], w3.shape[0], w3.shape[1], flat.device)
+    ):  # pragma: no cover
+        out = fp8_rational_ffn(
+            flat,
+            w12,
+            w3,
+            swiglu_fwd=_OP_RATIONAL_FWD,
+            swiglu_bwd=_OP_RATIONAL_BWD,
+            recompute_hidden=False,
+        )
+        return out.view(*x.shape[:-1], w3.shape[0])
+    out = cast("Callable[..., Tensor]", _BF16RationalFFN.apply)(flat, w12, w3)  # pragma: no cover
     return out.view(*x.shape[:-1], w3.shape[0])  # pragma: no cover
+
+
+# ---------------------------------------------------------------------------
+# Fused register-resident FP32 geometric channel projections (zero cutlass_80)
+# ---------------------------------------------------------------------------
+
+
+def _impl_channel_proj_fwd(weight: torch.Tensor, x: torch.Tensor) -> torch.Tensor:  # pragma: no cover
+    _record_triton_launch("channel_proj_fwd")
+    return launch_channel_proj_fwd(weight, x)
+
+
+def _fake_channel_proj_fwd(weight: Tensor, x: Tensor) -> Tensor:  # pragma: no cover
+    return x.new_empty((*x.shape[:-2], weight.shape[0], x.shape[-1]))
+
+
+def _impl_channel_proj_bwd(  # pragma: no cover
+    weight: torch.Tensor, x: torch.Tensor, grad_out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _record_triton_launch("channel_proj_bwd")
+    return launch_channel_proj_bwd(weight, x, grad_out)
+
+
+def _fake_channel_proj_bwd(
+    weight: Tensor, x: Tensor, grad_out: Tensor
+) -> tuple[Tensor, Tensor]:  # pragma: no cover
+    _ = grad_out
+    return torch.empty_like(weight), torch.empty_like(x)
+
+
+_OP_CHANNEL_PROJ_BWD = cast(
+    "Callable[[Tensor, Tensor, Tensor], tuple[Tensor, Tensor]]",
+    _register_custom_op("aro::channel_proj_bwd", _impl_channel_proj_bwd, _fake_channel_proj_bwd),
+)
+
+
+def _setup_channel_proj(ctx: object, inputs: tuple[Tensor, Tensor], output: Tensor) -> None:  # pragma: no cover
+    _ = output
+    cast("_AutogradCtx", ctx).save_for_backward(inputs[0], inputs[1])
+
+
+def _bwd_channel_proj(ctx: object, grad_out: Tensor) -> tuple[Tensor, Tensor]:  # pragma: no cover
+    weight, x = cast("_AutogradCtx", ctx).saved_tensors
+    return _OP_CHANNEL_PROJ_BWD(weight, x, grad_out)
+
+
+_OP_CHANNEL_PROJ_FWD = cast(
+    "Callable[[Tensor, Tensor], Tensor]",
+    _register_custom_op(
+        "aro::channel_proj_fwd",
+        _impl_channel_proj_fwd,
+        _fake_channel_proj_fwd,
+        setup_ctx=_setup_channel_proj,
+        bwd_impl=_bwd_channel_proj,
+    ),
+)
+
+
+def try_fused_channel_proj(weight: Tensor, x: Tensor) -> Tensor | None:
+    """Use register-resident FP32 Triton channel projection on Stage 2b CUDA."""
+    if _can_use_triton_fp32_cuda(x) and can_use_channel_proj_triton(weight, x):  # pragma: no cover
+        return _OP_CHANNEL_PROJ_FWD(weight, x)
+    return None
+
+
+def _impl_anchor_project_uv_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    x: torch.Tensor,
+    starts: torch.Tensor,
+    w_uv: torch.Tensor,
+    n_metric_heads: int,
+    metric_head_ch: int,
+    n_heads: int,
+    head_ch: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _record_triton_launch("anchor_project_uv_fwd")
+    return launch_anchor_project_uv_fwd(
+        x, starts, w_uv, n_metric_heads, metric_head_ch, n_heads, head_ch
+    )
+
+
+def _fake_anchor_project_uv_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
+    x: Tensor,
+    starts: Tensor,
+    w_uv: Tensor,
+    n_metric_heads: int,
+    metric_head_ch: int,
+    n_heads: int,
+    head_ch: int,
+) -> tuple[Tensor, Tensor]:
+    _ = starts, w_uv
+    batch, seq_len, _, dim_n = x.shape
+    return (
+        x.new_empty((batch, n_metric_heads, seq_len, metric_head_ch * dim_n)),
+        x.new_empty((batch, n_heads, seq_len, head_ch * dim_n)),
+    )
+
+
+def _impl_anchor_project_uv_bwd(  # pragma: no cover
+    x: torch.Tensor,
+    starts: torch.Tensor,
+    w_uv: torch.Tensor,
+    g_u_flat: torch.Tensor,
+    g_v_flat: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _record_triton_launch("anchor_project_uv_bwd")
+    return launch_anchor_project_uv_bwd(x, starts, w_uv, g_u_flat, g_v_flat)
+
+
+def _fake_anchor_project_uv_bwd(  # pragma: no cover
+    x: Tensor,
+    starts: Tensor,
+    w_uv: Tensor,
+    g_u_flat: Tensor,
+    g_v_flat: Tensor,
+) -> tuple[Tensor, Tensor]:
+    _ = starts, g_u_flat, g_v_flat
+    return torch.empty_like(x), torch.empty_like(w_uv)
+
+
+_OP_ANCHOR_PROJ_UV_BWD = cast(
+    "Callable[[Tensor, Tensor, Tensor, Tensor, Tensor], tuple[Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::anchor_project_uv_bwd", _impl_anchor_project_uv_bwd, _fake_anchor_project_uv_bwd
+    ),
+)
+
+
+def _setup_anchor_project_uv(
+    ctx: object, inputs: tuple[object, ...], output: tuple[Tensor, Tensor]
+) -> None:  # pragma: no cover
+    _ = output
+    x, starts, w_uv = cast("tuple[Tensor, Tensor, Tensor]", inputs[:3])
+    cast("_AutogradCtx", ctx).save_for_backward(x, starts, w_uv)
+
+
+def _bwd_anchor_project_uv(  # pragma: no cover
+    ctx: object, g_u_flat: Tensor, g_v_flat: Tensor
+) -> tuple[Tensor, None, Tensor, None, None, None, None]:
+    x, starts, w_uv = cast("_AutogradCtx", ctx).saved_tensors
+    g_x, g_w_uv = _OP_ANCHOR_PROJ_UV_BWD(x, starts, w_uv, g_u_flat, g_v_flat)
+    return g_x, None, g_w_uv, None, None, None, None
+
+
+_OP_ANCHOR_PROJ_UV_FWD = cast(
+    "Callable[[Tensor, Tensor, Tensor, int, int, int, int], tuple[Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::anchor_project_uv_fwd",
+        _impl_anchor_project_uv_fwd,
+        _fake_anchor_project_uv_fwd,
+        setup_ctx=_setup_anchor_project_uv,
+        bwd_impl=_bwd_anchor_project_uv,
+    ),
+)
+
+
+def try_fused_anchor_project_uv(  # noqa: PLR0913
+    x: Tensor,
+    starts: Tensor,
+    w_uv: Tensor,
+    *,
+    n_metric_heads: int,
+    metric_head_ch: int,
+    n_heads: int,
+    head_ch: int,
+) -> tuple[Tensor, Tensor] | None:
+    """Use fused anchor + UV projection + head-layout store on Stage 2b CUDA."""
+    if _can_use_triton_fp32_cuda(x) and can_use_anchor_project_uv_triton(
+        x, w_uv, n_metric_heads, metric_head_ch, n_heads, head_ch
+    ):  # pragma: no cover
+        return _OP_ANCHOR_PROJ_UV_FWD(
+            x, starts, w_uv, n_metric_heads, metric_head_ch, n_heads, head_ch
+        )
+    return None
+
+
+def _impl_combine_spatial_out_fwd(  # pragma: no cover
+    x: torch.Tensor,
+    v_agg_flat: torch.Tensor,
+    w_out: torch.Tensor,
+    res_alpha: torch.Tensor,
+) -> torch.Tensor:
+    _record_triton_launch("combine_spatial_out_fwd")
+    return launch_combine_spatial_out_fwd(x, v_agg_flat, w_out, res_alpha)
+
+
+def _fake_combine_spatial_out_fwd(  # pragma: no cover
+    x: Tensor, v_agg_flat: Tensor, w_out: Tensor, res_alpha: Tensor
+) -> Tensor:
+    _ = v_agg_flat, w_out, res_alpha
+    return torch.empty_like(x)
+
+
+def _impl_combine_spatial_out_bwd(  # pragma: no cover
+    v_agg_flat: torch.Tensor,
+    w_out: torch.Tensor,
+    res_alpha: torch.Tensor,
+    g_x_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _record_triton_launch("combine_spatial_out_bwd")
+    return launch_combine_spatial_out_bwd(v_agg_flat, w_out, res_alpha, g_x_out)
+
+
+def _fake_combine_spatial_out_bwd(  # pragma: no cover
+    v_agg_flat: Tensor, w_out: Tensor, res_alpha: Tensor, g_x_out: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    _ = g_x_out
+    return torch.empty_like(v_agg_flat), torch.empty_like(w_out), torch.empty_like(res_alpha)
+
+
+_OP_COMBINE_SPATIAL_OUT_BWD = cast(
+    "Callable[[Tensor, Tensor, Tensor, Tensor], tuple[Tensor, Tensor, Tensor]]",
+    _register_custom_op(
+        "aro::combine_spatial_out_bwd",
+        _impl_combine_spatial_out_bwd,
+        _fake_combine_spatial_out_bwd,
+    ),
+)
+
+
+def _setup_combine_spatial_out(
+    ctx: object, inputs: tuple[Tensor, Tensor, Tensor, Tensor], output: Tensor
+) -> None:  # pragma: no cover
+    _ = output
+    cast("_AutogradCtx", ctx).save_for_backward(inputs[1], inputs[2], inputs[3])
+
+
+def _bwd_combine_spatial_out(  # pragma: no cover
+    ctx: object, g_x_out: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    v_agg_flat, w_out, res_alpha = cast("_AutogradCtx", ctx).saved_tensors
+    g_v, g_w, g_alpha = _OP_COMBINE_SPATIAL_OUT_BWD(v_agg_flat, w_out, res_alpha, g_x_out)
+    return g_x_out, g_v, g_w, g_alpha
+
+
+_OP_COMBINE_SPATIAL_OUT_FWD = cast(
+    "Callable[[Tensor, Tensor, Tensor, Tensor], Tensor]",
+    _register_custom_op(
+        "aro::combine_spatial_out_fwd",
+        _impl_combine_spatial_out_fwd,
+        _fake_combine_spatial_out_fwd,
+        setup_ctx=_setup_combine_spatial_out,
+        bwd_impl=_bwd_combine_spatial_out,
+    ),
+)
+
+
+def try_fused_combine_spatial_out(
+    x: Tensor, v_agg_flat: Tensor, w_out: Tensor, res_alpha: Tensor
+) -> Tensor | None:
+    """Use fused head-unpermute + w_out channel projection + residual add on Stage 2b CUDA."""
+    if (
+        _can_use_triton_fp32_cuda(x)
+        and res_alpha.dtype == torch.float32
+        and res_alpha.numel() == 1
+        and can_use_combine_spatial_out_triton(x, v_agg_flat, w_out)
+    ):  # pragma: no cover
+        return _OP_COMBINE_SPATIAL_OUT_FWD(x, v_agg_flat, w_out, res_alpha)
+    return None

@@ -31,6 +31,7 @@ from aro.kernels import (
     fast_hopper_enabled,
     fast_hopper_mode,
     get_triton_launch_counts,
+    hopper_fp8_mode,
     panel_vocab_nll,
     reset_triton_launch_counts,
     triton_kernels_available,
@@ -55,6 +56,8 @@ from aro.train.train_lm import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
+
+    from aro.kernels import FP8Mode
 
 _DEFAULT_OUT = "tmp/benchmark_reports/h100_v49k/report.json"
 _DEFAULT_VOCAB = 49152
@@ -92,13 +95,22 @@ def _aligned_cfg(size: int, length: int, vocab: int, eod: int) -> AROLMConfig:
     )
 
 
-def _load_data(corpus_subdir: str, vocab: int) -> tuple[torch.Tensor, int]:
+def _load_data(corpus_subdir: str, vocab: int, *, phase: str = "main") -> tuple[torch.Tensor, int]:
     if corpus_subdir:
         root = Path(mt.REMOTE_DATA_MOUNT) / corpus_subdir
-        manifest = verify_corpus_manifest(root)
+        resolved_phase = "extension" if phase == "extension" else "main"
+        manifest = verify_corpus_manifest(root, phase=resolved_phase)
         if manifest.vocab_size != vocab or not 0 <= manifest.eod_token_id < vocab:
             raise ValueError(f"Expected a V={vocab} packed corpus and valid EOD ID")
-        return load_token_tensor(root / manifest.train.filename), manifest.eod_token_id
+        if manifest.sharded:
+            blocks = cast(
+                "list[dict[str, object]]",
+                json.loads((root / manifest.train.filename).read_text(encoding="utf-8")),
+            )
+            data_path = root / str(blocks[0]["filename"])
+        else:
+            data_path = root / manifest.train.filename
+        return load_token_tensor(data_path), manifest.eod_token_id
     gen = torch.Generator().manual_seed(43)
     ids = torch.randint(1, vocab, (2**24,), generator=gen)
     ids[96::97] = 0
@@ -265,6 +277,7 @@ def _profile(
                 "_hopper_apply_",
                 "_hopper_bipolar_",
                 "_flash_",
+                "_tiled_",
             )
         )
     ) / (1000 * repeats)
@@ -287,7 +300,11 @@ def _profile(
 
 
 def _parity(  # noqa: PLR0914
-    model: AROLanguageModel, xb: torch.Tensor, yb: torch.Tensor
+    model: AROLanguageModel,
+    xb: torch.Tensor,
+    yb: torch.Tensor,
+    *,
+    fp8: FP8Mode = "off",
 ) -> dict[str, object]:
     """Compare strict vs fast_hopper loss, gradients, EOD isolation, and Sim(N) invariance."""
     xb = xb.clone()
@@ -303,7 +320,7 @@ def _parity(  # noqa: PLR0914
         strict_eod = _isolation(model, xb, vocab)
         strict_sim = measure_lm_sim_invariance(model, xb)
         _ = model.train()
-    with fast_hopper_mode():
+    with fast_hopper_mode(), hopper_fp8_mode(fp8):
         reset_triton_launch_counts()
         mixed = model.forward_loss(xb, yb)
         backward_loss(mixed)
@@ -335,14 +352,26 @@ def _parity(  # noqa: PLR0914
         "strict_eod": strict_eod,
         "fast_eod": fast_eod,
         "eod_pass": all(v == 0 for v in (*strict_eod.values(), *fast_eod.values())),
-        "sim_pass": strict_sim <= 1e-4 and fast_sim <= 0.05,
-        "mixed_parity_pass": relative <= 0.03 and cosine >= 0.999 and error <= 0.002,
+        "sim_pass": strict_sim <= 1e-4 and fast_sim <= (0.15 if fp8 != "off" else 0.05),
+        "mixed_parity_pass": (
+            (relative <= 0.12 and cosine >= 0.992 and error <= 0.02)
+            if fp8 != "off"
+            else (relative <= 0.03 and cosine >= 0.999 and error <= 0.002)
+        ),
         "launches": counts,
     }
 
 
-def _bench(  # noqa: PLR0914, PLR0915
-    cfg: AROLMConfig, data: torch.Tensor, batch: int, length: int, *, muon: bool
+def _bench(  # noqa: PLR0913, PLR0914, PLR0915
+    cfg: AROLMConfig,
+    data: torch.Tensor,
+    batch: int,
+    length: int,
+    *,
+    muon: bool,
+    compile_layers: bool = True,
+    grad_accum: int = 0,
+    fp8: FP8Mode = "off",
 ) -> dict[str, object]:
     warmup, timed = 20, 100
     torch.compiler.reset()
@@ -352,15 +381,15 @@ def _bench(  # noqa: PLR0914, PLR0915
     model = AROLanguageModel(cfg).cuda()
     params = [p for p in model.parameters() if p.requires_grad]
     n_params = sum(p.numel() for p in params)
-    accum = 2 if cfg.scalar_dim >= 1024 and batch * length == 65536 else 1
+    accum = grad_accum if grad_accum > 0 else (2 if cfg.scalar_dim >= 1024 and batch * length == 65536 else 1)
     micro = batch // accum
     x, y, _ = next_strided_packed_batch(data, 0, micro, length)
-    parity = _parity(model, x[:1].cuda(), y[:1].cuda())
+    parity = _parity(model, x[:1].cuda(), y[:1].cuda(), fp8=fp8)
     if not (parity["sim_pass"] and parity["eod_pass"] and parity["mixed_parity_pass"]):
         return {"status": "parity_failed", "parity": parity}
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    with fast_hopper_mode():
+    with fast_hopper_mode(), hopper_fp8_mode(fp8):
         opt = build_model_optimizer(
             model,
             ModelOptimizerConfig(
@@ -370,7 +399,8 @@ def _bench(  # noqa: PLR0914, PLR0915
                 emb_weight_decay=0.0,
             ),
         )
-        model.compile_backbone_layers()
+        if compile_layers:
+            model.compile_backbone_layers()
         reset_triton_launch_counts()
         with model.packed_qkv_for_capture():
             runner = CudaGraphStepRunner(
@@ -461,13 +491,14 @@ def _bench(  # noqa: PLR0914, PLR0915
             raise RuntimeError("Expected fused geometric channel kernels")
         if not (attention_ms and readout_ms and launches["flash_alg_attn_fwd"] and launches["flash_alg_attn_bwd"]):
             raise RuntimeError("Expected staged attention and panel vocabulary kernels")
-        # Per chunk: two forward and four backward Grams. Each pass launches
-        # one row kernel at short lengths, three for the packed windows above 256.
+        # Verify either the tiled or staged Hopper attention kernels ran.
         calls = {str(k["name"]): cast("float", k["calls"]) for k in kernels}
+        tiled_fwd = calls.get("_tiled_flash_fwd_kernel", 0)
+        tiled_rows = calls.get("_hopper_rows_tiled_kernel", 0)
         grams = calls.get("_hopper_gram_kernel", 0)
         rows = calls.get("_hopper_rows_kernel", 0)
-        if not grams or rows != (grams if length > 256 else grams / 3):
-            raise RuntimeError(f"Unexpected staged attention launches {rows=} {grams=}")
+        if not tiled_fwd and not tiled_rows and (not grams or rows != (grams if length > 256 else grams / 3)):
+            raise RuntimeError(f"Unexpected attention launches {tiled_fwd=} {tiled_rows=} {rows=} {grams=}")
         if cfg.eod_token_id is None:
             raise RuntimeError("Expected an EOD marker")
         eods = sum(int((xb == cfg.eod_token_id).sum().item()) for xb, _ in batches)
@@ -502,29 +533,60 @@ def _bench(  # noqa: PLR0914, PLR0915
     }
 
 
-def _run_shard_configs(
-    shard: dict[str, object], train_data: torch.Tensor, eod: int
-) -> list[dict[str, object]]:
-    vocab = int(cast("int", shard["vocab"]))
+def _run_shard_configs(  # noqa: PLR0914
+    shard: dict[str, object],
+    corpus_subdir: str,
+    vocab: int,
+) -> tuple[list[dict[str, object]], int]:
     size = int(cast("int", shard["size"]))
     tokens = int(cast("int", shard["tokens"]))
     lengths = tuple(cast("list[int]", shard["lengths"]))
+    muon_only = bool(shard.get("muon_only"))
+    compile_layers = bool(shard.get("compile_layers", True))
+    grad_accum = int(cast("int", shard.get("grad_accum", 0)))
+    fp8 = cast("FP8Mode", shard.get("fp8", "off"))
+    muon_modes = (True,) if muon_only else (False, True)
+    cached: dict[str, tuple[torch.Tensor, int]] = {}
     results: list[dict[str, object]] = []
+    last_eod = 0
     for length in lengths:
+        phase = "extension" if length >= 2048 else "main"
+        if phase not in cached:
+            cached[phase] = _load_data(corpus_subdir, vocab, phase=phase)
+        train_data, eod = cached[phase]
+        last_eod = eod
         batch = tokens // length
         cfg = _aligned_cfg(size, length, vocab, eod)
-        for muon in (False, True):
-            name = f"aligned{size}m_L{length}_B{batch}_{'muon' if muon else 'adamw'}"
+        for muon in muon_modes:
+            comp_tag = "" if compile_layers else "_nocompile"
+            ga_tag = f"_ga{grad_accum}" if grad_accum > 0 else ""
+            fp8_tag = f"_fp8{fp8}" if fp8 != "off" else ""
+            name = f"aligned{size}m_L{length}_B{batch}{ga_tag}{comp_tag}{fp8_tag}_{'muon' if muon else 'adamw'}"
             result: dict[str, object]
             try:
-                result = _bench(cfg, train_data, batch, length, muon=muon)
+                result = _bench(
+                    cfg,
+                    train_data,
+                    batch,
+                    length,
+                    muon=muon,
+                    compile_layers=compile_layers,
+                    grad_accum=grad_accum,
+                    fp8=fp8,
+                )
             except torch.OutOfMemoryError as exc:
                 result = {"status": "oom", "error": str(exc)}
-            result.update(name=name, batch_size=batch, seq_len=length)
+            result.update(
+                name=name,
+                batch_size=batch,
+                seq_len=length,
+                compile_layers=compile_layers,
+                fp8=fp8,
+            )
             _ = sys.stdout.write(json.dumps(result) + "\n")
             _ = sys.stdout.flush()
             results.append(result)
-    return results
+    return results, last_eod
 
 
 @app.function(
@@ -551,11 +613,11 @@ def run_benchmark_shard(shard: dict[str, object]) -> dict[str, object]:
     if torch.cuda.get_device_capability() != (9, 0):
         raise RuntimeError(f"Expected Hopper SM90 GPU, got {dev_name}")
     vocab = int(cast("int", shard["vocab"]))
-    train_data, eod = _load_data(str(shard["corpus_subdir"]), vocab)
+    corpus_subdir = str(shard["corpus_subdir"])
     run_checks = bool(shard["run_readout_checks"])
     errors = _readout_check(vocab) if run_checks else None
     stress = _readout_stress(vocab) if run_checks else None
-    results = _run_shard_configs(shard, train_data, eod)
+    results, eod = _run_shard_configs(shard, corpus_subdir, vocab)
     return {
         "gpu": dev_name,
         "eod_token_id": eod,
@@ -599,6 +661,10 @@ def main(  # noqa: PLR0913
     baseline: str = "",
     out: str = _DEFAULT_OUT,
     parallel: bool = True,
+    muon_only: bool = False,
+    no_compile: bool = False,
+    grad_accum: int = 0,
+    fp8: str = "off",
 ) -> None:
     """Launch pinned-GPU benchmark shards in parallel and write one merged JSON report."""
     shards = _resolve_shards(sizes, lengths)
@@ -613,6 +679,10 @@ def main(  # noqa: PLR0913
             "tokens": tokens,
             "lengths": list(lens),
             "run_readout_checks": idx == 0,
+            "muon_only": muon_only,
+            "compile_layers": not no_compile,
+            "grad_accum": grad_accum,
+            "fp8": fp8,
         }
         for idx, (size, tokens, lens) in enumerate(shards)
     ]

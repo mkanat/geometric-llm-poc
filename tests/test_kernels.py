@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import torch
 
-from aro import _triton_ops, kernels  # noqa: PLC2701
+from aro import _hopper_fp8, _triton_attn, _triton_geom, _triton_ops, kernels  # noqa: PLC2701
 from aro.geometry import (
     alg_gap_nll,
     build_emergent_spatial_frame,
@@ -653,3 +653,89 @@ def test_triton_launch_counts_reset_to_zero() -> None:
     assert counts
     assert set(counts.values()) == {0}
     assert kernels.triton_kernels_available() is _triton_ops.triton_available()
+
+
+def test_new_triton_kernel_audits_have_zero_transcendentals() -> None:
+    geom_violations = _triton_geom.audit_triton_geom_kernel_sources()
+    attn_violations = _triton_attn.audit_tiled_attn_kernel_sources()
+    assert geom_violations
+    assert attn_violations
+    assert all(not v for v in geom_violations.values()), geom_violations
+    assert all(not v for v in attn_violations.values()), attn_violations
+
+
+def test_triton_geom_predicates_and_references_match_autograd() -> None:  # noqa: PLR0914
+    seed_all(105)
+    b, seq, c_in, dim = 2, 17, 6, 32
+    x = torch.randn(b, seq, c_in, dim, requires_grad=True)
+    w = torch.randn(8, c_in, requires_grad=True)
+    starts = document_starts(torch.randint(0, 5, (b, seq)), 0)
+
+    assert _triton_geom.can_use_channel_proj_triton(w, x)
+    assert not _triton_geom.can_use_channel_proj_triton(w.double(), x)
+    assert not _triton_geom.can_use_channel_proj_triton(w[0], x)
+    assert _triton_geom.can_use_anchor_project_uv_triton(x, w, 2, 2, 4, 1)
+    assert not _triton_geom.can_use_anchor_project_uv_triton(x, w[0], 2, 2, 4, 1)
+    assert _triton_geom.triton_geom_available() is _triton_ops.triton_available()
+
+    y_ref = _triton_geom.ref_channel_proj_fwd(w, x)
+    gy = torch.randn_like(y_ref)
+    gw_ref, gx_ref = _triton_geom.ref_channel_proj_bwd(w, x, gy)
+    gw_auto, gx_auto = torch.autograd.grad((y_ref * gy).sum(), (w, x))
+    torch.testing.assert_close(gw_ref, gw_auto, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gx_ref, gx_auto, rtol=1e-5, atol=1e-5)
+
+    u_ref, v_ref = _triton_geom.ref_anchor_project_uv_fwd(x, starts, w, 2, 2, 4, 1)
+    gu, gv = torch.randn_like(u_ref), torch.randn_like(v_ref)
+    gx_uv, gw_uv = _triton_geom.ref_anchor_project_uv_bwd(x, starts, w, gu, gv)
+    gx_uv_a, gw_uv_a = torch.autograd.grad((u_ref * gu).sum() + (v_ref * gv).sum(), (x, w))
+    torch.testing.assert_close(gx_uv, gx_uv_a, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gw_uv, gw_uv_a, rtol=1e-5, atol=1e-5)
+
+    w_out = torch.randn(c_in, 4, requires_grad=True)
+    alpha = torch.tensor(0.75, requires_grad=True)
+    v_agg = torch.randn(b, 4, seq, dim, requires_grad=True)
+    assert _triton_geom.can_use_combine_spatial_out_triton(x, v_agg, w_out)
+    assert not _triton_geom.can_use_combine_spatial_out_triton(x, v_agg[0], w_out)
+    assert not _triton_geom.can_use_combine_spatial_out_triton(x, v_agg[..., :-1], w_out)
+    xo = _triton_geom.ref_combine_spatial_out_fwd(x, v_agg, w_out, alpha)
+    gxo = torch.randn_like(xo)
+    gv_o, gw_o, ga_o = _triton_geom.ref_combine_spatial_out_bwd(v_agg, w_out, alpha, gxo)
+    gv_a, gw_a, ga_a = torch.autograd.grad((xo * gxo).sum(), (v_agg, w_out, alpha))
+    torch.testing.assert_close(gv_o, gv_a, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gw_o, gw_a, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(ga_o, ga_a, rtol=1e-5, atol=1e-5)
+
+
+def test_hopper_fp8_mode_scoping_and_cpu_quantize() -> None:
+    assert kernels.get_hopper_fp8_mode() == "off"
+    assert not _hopper_fp8.hopper_fp8_safe_enabled()
+    assert not _hopper_fp8.hopper_fp8_stretch_enabled()
+    with kernels.hopper_fp8_mode("safe"):
+        assert kernels.get_hopper_fp8_mode() == "safe"
+        assert _hopper_fp8.hopper_fp8_safe_enabled()
+        assert not _hopper_fp8.hopper_fp8_stretch_enabled()
+        with kernels.hopper_fp8_mode("stretch"):
+            assert _hopper_fp8.hopper_fp8_stretch_enabled()
+        assert kernels.get_hopper_fp8_mode() == "safe"
+    assert kernels.get_hopper_fp8_mode() == "off"
+    with pytest.raises(ValueError, match="Unknown hopper_fp8_mode"), kernels.hopper_fp8_mode(
+        "invalid"  # pyright: ignore[reportArgumentType]
+    ):
+        pass
+    assert not _hopper_fp8.can_use_fp8_gemm(32, 32, 32, torch.device("cpu"))
+    assert _hopper_fp8.can_use_fp8_gemm(32, 64, 128, torch.device("cuda"))
+    assert not _hopper_fp8.can_use_fp8_gemm(32, 64, 776, torch.device("cuda"))
+    assert _triton_attn.tiled_flash_alg_attn_shapes(4, 512, d_u=256, d_v=128, d_s=96, d_sv=192)
+    assert _triton_attn.tiled_flash_alg_attn_shapes(4, 4096, d_u=256, d_v=128, d_s=128, d_sv=256)
+    assert not _triton_attn.tiled_flash_alg_attn_shapes(4, 33, d_u=256, d_v=128, d_s=96, d_sv=192)
+    x = torch.randn(4, 32)
+    q, s = _hopper_fp8._fp8_rowwise_quantize(x)  # pyright: ignore[reportPrivateUsage]
+    assert q.dtype == torch.float8_e4m3fn
+    assert s.shape == (4, 1)
+    # Rowwise quantization isolates rows completely.
+    x2 = x.clone()
+    x2[0] *= 1e6
+    q2, s2 = _hopper_fp8._fp8_rowwise_quantize(x2)  # pyright: ignore[reportPrivateUsage]
+    assert torch.equal(q[1:], q2[1:])
+    assert torch.equal(s[1:], s2[1:])

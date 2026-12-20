@@ -71,6 +71,7 @@ def highest_precision_scope(*, enabled: bool = True) -> Generator[None]:
         matmul.allow_tf32,
         torch.backends.cudnn.allow_tf32,
         matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction_split_k,
     )
     try:
         if enabled:
@@ -80,7 +81,7 @@ def highest_precision_scope(*, enabled: bool = True) -> Generator[None]:
         torch.set_float32_matmul_precision(saved[0])
         matmul.allow_tf32 = saved[1]
         torch.backends.cudnn.allow_tf32 = saved[2]
-        matmul.allow_bf16_reduced_precision_reduction = saved[3]
+        matmul.allow_bf16_reduced_precision_reduction = (saved[3], saved[4])
 
 
 def resolve_device(device: str = "auto") -> torch.device:

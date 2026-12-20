@@ -214,7 +214,7 @@ def run_modal_scaling_segment(
         result = run_scaling_segment(
             spec, data_root=Path(data_root), output_root=Path(output_root), device=device
         )
-        if spec.use_compile and cache_key is not None and not cache_loaded and commit_volume:
+        if spec.use_compile and cache_key is not None and not cache_loaded:
             _ = save_portable_compile_cache(artifact_dir, cache_key)
         if commit_volume:
             _runs_vol.commit()

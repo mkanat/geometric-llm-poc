@@ -94,6 +94,9 @@ py_test(
     srcs = ["test_hopper_kernels.py"],
     deps = [
         ":invariant_checks",
+        "//src/aro:_hopper_fp8",
+        "//src/aro:_triton_attn",
+        "//src/aro:_triton_geom",
         "//src/aro:_triton_ops",
         "//src/aro:geometry",
         "//src/aro:kernels",

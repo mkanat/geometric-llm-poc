@@ -1,9 +1,9 @@
 """Zero-HBM-pair-scratch tiled Hopper Flash-Algebraic Attention (forward + backward).
 
 Eliminates all O(L^2) HBM pair scratch buffers (`gram_u`, `gram_s`, `weights`, `gw`, `gsem`)
-and large-row register spills by streaming 64x64 query/key tiles through Hopper WGMMA tensor
-cores with exact two-pass row-minimum + tie-count tracking in forward and atomic-free
-query-tile / key-tile backward passes.
+by streaming 64x64 query/key tiles through Hopper WGMMA tensor cores with exact two-pass
+row-minimum + tie-count tracking in forward and atomic-free query-tile / key-tile backward
+passes. Used for long sequences (`L > 2048`) beyond the staged pair-scratch budget.
 
 Triton itself is imported conditionally behind `try: import triton` so CPU-only environments
 (including local unit tests and typechecking) have zero Triton dependency.
@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import torch
+
+from aro._triton_ops import normalize_attention_starts
 
 PURE_FORWARD_TRITON_ATTN_KERNEL_NAMES: tuple[str, ...] = (
     "_tiled_dot_acc",
@@ -739,27 +741,27 @@ else:
                 )
                 gs = tl.where(valid & (spatial > 0.0), grad * inv[:, None], 0.0)
                 gs_act = tl.where(active, gs, 0.0)
-                g_s_dist = grad * lambda_s
+                g_s_dist = tl.where(valid & (scalar > 0.0), grad * lambda_s, 0.0)
 
                 p0_acc += tl.sum(gs, axis=1)
-                p1_acc += tl.sum(grad * sem, axis=1)
-                p2_acc += tl.sum(qgap * gap, axis=1)
+                p1_acc += tl.sum(tl.where(valid, grad * sem, 0.0), axis=1)
+                p2_acc += tl.sum(tl.where(valid, qgap * gap, 0.0), axis=1)
                 gt = tl.div_rn(2.0 * g * delta * delta, denom)
-                p3_acc += tl.sum(grad * gt, axis=1)
+                p3_acc += tl.sum(tl.where(valid, grad * gt, 0.0), axis=1)
                 dt = tl.div_rn(time * delta, t * t * denom)
-                p4_acc += tl.sum(grad * dt, axis=1)
-                p5_acc += tl.sum(grad * scalar, axis=1)
-
-                sum_gs_act += tl.sum(gs_act, axis=1)
-                sum_g_s += tl.sum(g_s_dist, axis=1)
+                p4_acc += tl.sum(tl.where(valid, grad * dt, 0.0), axis=1)
+                p5_acc += tl.sum(tl.where(valid, grad * scalar, 0.0), axis=1)
 
                 gs_act_16 = gs_act.to(tl.bfloat16)
+                g_s_16 = g_s_dist.to(tl.bfloat16)
+                sum_gs_act += tl.sum(gs_act_16.to(tl.float32), axis=1)
+                sum_g_s += tl.sum(g_s_16.to(tl.float32), axis=1)
+
                 k_u0_b = tl.load(u_ptr + mj[:, None] * 256 + d128[None, :])
                 guq_dot0 = _tiled_dot_acc(gs_act_16, k_u0_b, guq_dot0)
                 k_u1_b = tl.load(u_ptr + mj[:, None] * 256 + (128 + d128)[None, :])
                 guq_dot1 = _tiled_dot_acc(gs_act_16, k_u1_b, guq_dot1)
 
-                g_s_16 = g_s_dist.to(tl.bfloat16)
                 k_s0_b = tl.load(sk_ptr + col[:, None] * d_s + d_s0[None, :])
                 gq_dot0 = _tiled_dot_acc(g_s_16, k_s0_b, gq_dot0)
                 if has_ds1:
@@ -797,7 +799,7 @@ else:
             )
             tl.store(row_params_ptr + 2 * s64 + row, -p2_acc)
             tl.store(row_params_ptr + 3 * s64 + row, tl.where(ok, p3_acc, 0.0))
-            tl.store(row_params_ptr + 4 * s64 + row, p4_acc)
+            tl.store(row_params_ptr + 4 * s64 + row, tl.where(ok, p4_acc, 0.0))
             tl.store(row_params_ptr + 5 * s64 + row, p5_acc)
 
         @triton.jit
@@ -1067,7 +1069,7 @@ else:
                     k_s1 = tl.load(sk_ptr + col[:, None] * d_s + d_s1[None, :])
                     cross = _tiled_dot_acc(q_s1, tl.trans(k_s1), cross)
 
-                d2, active, spatial, _, _, _, _, _ = _tiled_pair_terms(
+                d2, active, spatial, _, scalar, _, _, _ = _tiled_pair_terms(
                     i,
                     j,
                     valid,
@@ -1115,19 +1117,21 @@ else:
                 )
                 gs = tl.where(valid & (spatial > 0.0), grad * inv[:, None], 0.0)
                 gs_act = tl.where(active, gs, 0.0)
-                g_s_dist = grad * lambda_s
+                g_s_dist = tl.where(valid & (scalar > 0.0), grad * lambda_s, 0.0)
 
+                gs_act_16 = gs_act.to(tl.bfloat16)
+                g_s_16 = g_s_dist.to(tl.bfloat16)
                 col_gs += tl.sum(gs, axis=0)
-                col_gs_act += tl.sum(gs_act, axis=0)
-                col_g_s += tl.sum(g_s_dist, axis=0)
+                col_gs_act += tl.sum(gs_act_16.to(tl.float32), axis=0)
+                col_g_s += tl.sum(g_s_16.to(tl.float32), axis=0)
 
-                gs_act_t = tl.trans(gs_act.to(tl.bfloat16))
+                gs_act_t = tl.trans(gs_act_16)
                 q_u0_b = tl.load(u_ptr + mi[:, None] * 256 + d128[None, :])
                 guk_dot0 = _tiled_dot_acc(gs_act_t, q_u0_b, guk_dot0)
                 q_u1_b = tl.load(u_ptr + mi[:, None] * 256 + (128 + d128)[None, :])
                 guk_dot1 = _tiled_dot_acc(gs_act_t, q_u1_b, guk_dot1)
 
-                g_s_t = tl.trans(g_s_dist.to(tl.bfloat16))
+                g_s_t = tl.trans(g_s_16)
                 q_s0_b = tl.load(sq_ptr + row[:, None] * d_s + d_s0[None, :])
                 gk_dot0 = _tiled_dot_acc(g_s_t, q_s0_b, gk_dot0)
                 if has_ds1:
@@ -1189,8 +1193,8 @@ def _split_dims(d_s: int, d_sv: int) -> tuple[int, int, bool, int]:  # pragma: n
     return ds0, ds1, has_ds1, dsv1
 
 
-def _pipe_stages(device: torch.device, seq_len: int) -> int:  # pragma: no cover
-    if seq_len <= 64 or device.type != "cuda":
+def _pipe_stages(device: torch.device, seq_len: int, *, d_s: int = 96) -> int:  # pragma: no cover
+    if seq_len <= 64 or device.type != "cuda" or d_s > 96:
         return 1
     major, _ = torch.cuda.get_device_capability(device)
     return 2 if major >= 9 else 1
@@ -1264,9 +1268,7 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
             + f"log2_power={log2_power}"
         )
 
-    u_sq, u_dot_r, q_norm, k_norm = _tiled_norms(u_c, r_pos, sq_c, sk_c)
-    r_sq = (r_pos * r_pos).sum(dim=-1)
-
+    starts_c = normalize_attention_starts(starts, bsz, seq_len, sv.device)
     s_agg = beta.new_empty(sv.shape)
     v_agg = beta.new_empty(v_vec.shape)
     mean_d = beta.new_empty((bsz, n_heads, seq_len))
@@ -1274,6 +1276,11 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     z_out = beta.new_empty((bsz, n_heads, seq_len))
     d_min = beta.new_empty((bsz, n_heads, seq_len))
     k_min = beta.new_empty((bsz, n_heads, seq_len))
+    if bsz == 0:
+        return s_agg, v_agg, mean_d, mean_d2, z_out, d_min, k_min
+
+    u_sq, u_dot_r, q_norm, k_norm = _tiled_norms(u_c, r_pos, sq_c, sk_c)
+    r_sq = (r_pos * r_pos).sum(dim=-1)
 
     ds0, ds1, has_ds1, dsv1 = _split_dims(d_s, d_sv)
     _ = _tiled_flash_fwd_kernel[(seq_len // 64, bsz * n_heads)](
@@ -1292,7 +1299,7 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
         gamma_t,
         tau,
         lam_s,
-        z_out if starts is None else starts,
+        z_out if starts_c is None else starts_c,
         s_agg,
         v_agg,
         mean_d,
@@ -1300,7 +1307,7 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
         z_out,
         d_min,
         k_min,
-        starts is not None,
+        starts_c is not None,
         n_heads,
         seq_len,
         d_s,
@@ -1311,7 +1318,7 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
         dsv1,
         log2_power,
         num_warps=8,
-        num_stages=_pipe_stages(u_c.device, seq_len),
+        num_stages=_pipe_stages(u_c.device, seq_len, d_s=d_s),
         enable_fp_fusion=True,
     )
     return s_agg, v_agg, mean_d, mean_d2, z_out, d_min, k_min
@@ -1396,12 +1403,28 @@ def launch_tiled_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
             + f"log2_power={log2_power}"
         )
 
+    starts_c = normalize_attention_starts(starts, bsz, seq_len, sv.device)
+    if bsz == 0:
+        return (
+            beta.new_empty(u_c.shape),
+            torch.zeros_like(r_pos),
+            torch.zeros_like(d_scale_m),
+            beta.new_empty(sq_c.shape),
+            beta.new_empty(sk_c.shape),
+            beta.new_empty(sv.shape),
+            beta.new_empty(v_vec.shape),
+            torch.zeros_like(beta),
+            torch.zeros_like(gamma_t),
+            torch.zeros_like(tau),
+            torch.zeros_like(lam_s),
+        )
+
     bd_sv = max(16, int(triton.next_power_of_2(d_sv)))
     bd_v = max(16, int(triton.next_power_of_2(d_v)))
     ds0, ds1, has_ds1, dsv1 = _split_dims(d_s, d_sv)
     n_q_tiles_pow2 = max(32, int(triton.next_power_of_2(seq_len // 64)))
-    eff_starts = z_out if starts is None else starts
-    packed = starts is not None
+    eff_starts = z_out if starts_c is None else starts_c
+    packed = starts_c is not None
 
     u_sq, u_dot_r, q_norm, k_norm = _tiled_norms(u_c, r_pos, sq_c, sk_c)
     r_sq = (r_pos * r_pos).sum(dim=-1)
@@ -1520,7 +1543,7 @@ def launch_tiled_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
         dsv1,
         log2_power,
         num_warps=8,
-        num_stages=_pipe_stages(u_c.device, seq_len),
+        num_stages=_pipe_stages(u_c.device, seq_len, d_s=d_s),
         enable_fp_fusion=True,
     )
 

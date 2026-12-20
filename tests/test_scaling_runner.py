@@ -1149,15 +1149,24 @@ def test_arm_c_preset_wsd_stable_step_and_fused_capturable_sync() -> None:
 def test_dev_eval_shape_preserves_total_sequences_and_bounds_chunk() -> None:
     from aro.train.scaling_runner import dev_eval_shape  # noqa: PLC0415
 
-    s512 = _tiny_segment_spec(
-        "unused", microbatch_size=128, grad_accum_steps=1, seq_len=512, eval_batches=8
+    cases = [
+        (128, 1, 512, 8, 16),
+        (32, 1, 2048, 8, 4),
+        (2, 2, 16, 3, 2),
+        (17, 1, 512, 8, 16),
+        (34, 1, 512, 8, 16),
+        (33, 1, 2048, 8, 4),
+        (66, 1, 2048, 8, 4),
+    ]
+    for mb, ga, seq, eb, cap in cases:
+        spec = _tiny_segment_spec(
+            "unused", microbatch_size=mb, grad_accum_steps=ga, seq_len=seq, eval_batches=eb
+        )
+        n_batches, eval_mb = dev_eval_shape(spec)
+        assert n_batches * eval_mb == eb * ga * mb
+        assert 1 <= eval_mb <= min(cap, mb)
+    bad = _tiny_segment_spec(
+        "unused", microbatch_size=4, grad_accum_steps=1, seq_len=16, eval_batches=0
     )
-    assert dev_eval_shape(s512) == (64, 16)
-    s2048 = _tiny_segment_spec(
-        "unused", microbatch_size=32, grad_accum_steps=1, seq_len=2048, eval_batches=8
-    )
-    assert dev_eval_shape(s2048) == (64, 4)
-    stiny = _tiny_segment_spec(
-        "unused", microbatch_size=2, grad_accum_steps=2, seq_len=16, eval_batches=3
-    )
-    assert dev_eval_shape(stiny) == (6, 2)
+    with pytest.raises(ValueError, match="Expected positive"):
+        _ = dev_eval_shape(bad)

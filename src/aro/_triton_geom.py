@@ -429,13 +429,19 @@ else:
                         stride_cn = zero64 + c_in * dim_n
                         carry_val_b = carry_val_ptr + b64 * n_tiles64 * stride_cn
                         acc = tl.zeros((ci_pad, n_pad), dtype=tl.float32)
-                        for j in range(k + 1, n_t_tiles):
+                        j = k + 1
+                        keep = j < n_t_tiles
+                        while keep:
                             if tl.load(carry_s_b + j) == s:
                                 acc += tl.load(
                                     carry_val_b + (zero64 + j) * stride_cn + cn_offs,
                                     mask=cn_mask,
                                     other=0.0,
                                 )
+                                j += 1
+                                keep = j < n_t_tiles
+                            else:
+                                keep = False
                         gx_s_ptr = gx_ptr + (b64 * seq_len64 + s) * stride_cn + cn_offs
                         gx_s = tl.load(gx_s_ptr, mask=cn_mask, other=0.0)
                         tl.store(gx_s_ptr, gx_s - acc, mask=cn_mask)
@@ -713,7 +719,7 @@ def launch_channel_proj_bwd(  # noqa: PLR0914 # pragma: no cover
             f"Expected FP32 grad_out of shape {expected_go}, got {tuple(grad_out.shape)} ({grad_out.dtype})"
         )
     if n_tok == 0:
-        return torch.zeros_like(weight), torch.empty_like(x)
+        return weight.new_zeros(weight.shape), x.new_empty(x.shape)
     w_c = weight.contiguous()
     x_c = x.contiguous()
     go_c = grad_out.contiguous()
@@ -841,7 +847,7 @@ def launch_anchor_project_uv_bwd(  # noqa: PLR0914 # pragma: no cover
         raise ValueError("Mismatched batch/seq_len/dtype across anchor_project_uv_bwd inputs")
 
     if batch == 0 or seq_len == 0:
-        return torch.empty_like(x), torch.zeros_like(w_uv)
+        return x.new_empty(x.shape), w_uv.new_zeros(w_uv.shape)
 
     c_out = n_metric_heads * metric_head_ch + n_heads * head_ch
     ci_pad = max(8, int(triton.next_power_of_2(c_in)))
@@ -918,14 +924,14 @@ def launch_combine_spatial_out_fwd(  # pragma: no cover
             + f"v_agg_flat={tuple(v_agg_flat.shape)} ({v_agg_flat.dtype}), "
             + f"w_out={tuple(w_out.shape)} ({w_out.dtype})"
         )
-    if res_alpha.numel() != 1 or res_alpha.dtype != torch.float32:
+    if res_alpha.ndim != 0 or res_alpha.dtype != torch.float32:
         raise ValueError(
-            f"Expected FP32 scalar res_alpha, got shape {tuple(res_alpha.shape)} ({res_alpha.dtype})"
+            f"Expected 0-D FP32 scalar res_alpha, got shape {tuple(res_alpha.shape)} ({res_alpha.dtype})"
         )
     batch, seq_len, c_out, dim_n = (int(s) for s in x.shape)
     n_heads = int(v_agg_flat.shape[1])
     head_ch = int(v_agg_flat.shape[3]) // dim_n
-    x_out = torch.empty_like(x.contiguous())
+    x_out = x.new_empty(x.shape)
     if batch == 0 or seq_len == 0:
         return x_out
     co_pad = max(8, int(triton.next_power_of_2(c_out)))
@@ -968,9 +974,9 @@ def launch_combine_spatial_out_bwd(  # noqa: PLR0914 # pragma: no cover
             + f"v_agg_flat={tuple(v_agg_flat.shape)} ({v_agg_flat.dtype}), "
             + f"w_out={tuple(w_out.shape)} ({w_out.dtype})"
         )
-    if res_alpha.numel() != 1 or res_alpha.dtype != torch.float32:
+    if res_alpha.ndim != 0 or res_alpha.dtype != torch.float32:
         raise ValueError(
-            f"Expected FP32 scalar res_alpha, got shape {tuple(res_alpha.shape)} ({res_alpha.dtype})"
+            f"Expected 0-D FP32 scalar res_alpha, got shape {tuple(res_alpha.shape)} ({res_alpha.dtype})"
         )
     batch, seq_len, c_out, dim_n = (int(s) for s in g_x_out.shape)
     n_heads = int(v_agg_flat.shape[1])
@@ -978,9 +984,9 @@ def launch_combine_spatial_out_bwd(  # noqa: PLR0914 # pragma: no cover
     c_in = n_heads * head_ch
     if batch == 0 or seq_len == 0:
         return (
-            torch.empty_like(v_agg_flat),
-            torch.zeros_like(w_out),
-            torch.zeros((), device=res_alpha.device, dtype=res_alpha.dtype),
+            v_agg_flat.new_empty(v_agg_flat.shape),
+            w_out.new_zeros(w_out.shape),
+            res_alpha.new_zeros(()),
         )
     ci_pad = max(8, int(triton.next_power_of_2(c_in)))
     co_pad = max(8, int(triton.next_power_of_2(c_out)))

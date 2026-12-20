@@ -415,10 +415,11 @@ class MetricGapAttention(nn.Module):
         work_dtype = work_float_dtype(x.dtype)
         batch, seq_len, _, dim = x.shape
         eff_starts = _resolve_starts(x, starts)
+        w_uv = torch.cat([self.w_proj, self.w_v], dim=0)
         uv_fused = try_fused_anchor_project_uv(
             x,
             eff_starts,
-            torch.cat([self.w_proj, self.w_v], dim=0),
+            w_uv,
             n_metric_heads=self.n_metric_heads,
             metric_head_ch=self.metric_head_ch,
             n_heads=self.n_heads,
@@ -429,7 +430,7 @@ class MetricGapAttention(nn.Module):
             u = u_flat.view(batch, self.n_metric_heads, seq_len, self.metric_head_ch, dim)
         else:
             x_rel = x - anchor_to_starts(x, eff_starts, time_dim=1)
-            u, v_raw = self.project_uv(x_rel)
+            u, v_raw = self.project_uv(x_rel, w_uv=w_uv)
             v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
         head_ref = self.head_reference_scale(ref_scale, work_dtype)
         d_scale_m = fused_causal_prefix_rms_scale(

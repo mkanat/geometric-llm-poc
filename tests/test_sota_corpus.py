@@ -41,6 +41,8 @@ def test_presets_and_recipe_validation() -> None:
         _ = replace(bad, special_tokens=("<|pad|>",))
     with pytest.raises(ValueError, match="vocab_size"):
         _ = replace(bad, vocab_size=64)
+    with pytest.raises(ValueError, match="uint16"):
+        _ = replace(bad, vocab_size=70_000)
     with pytest.raises(ValueError, match="divisible"):
         _ = replace(bad, update_tokens=100)
     with pytest.raises(ValueError, match=r"sum to 1\.0"):
@@ -64,6 +66,10 @@ def test_train_sota_byte_bpe_lossless_digits_and_unicode(tmp_path: Path) -> None
     # Digits must never merge into multi-digit tokens.
     enc = tok.encode("9876543210", add_special_tokens=False)
     assert all(sum(c.isdigit() for c in t) <= 1 for t in enc.tokens)
+    from aro.data.scaling_corpus import token_utf8_byte_lengths  # noqa: PLC0415
+
+    # Default byte table derives all special token IDs from tokenizer metadata.
+    assert token_utf8_byte_lengths(tok)[: len(SOTA_SPECIAL_TOKENS)] == (0,) * len(SOTA_SPECIAL_TOKENS)
     # Special tokens have 0 text bytes in token_byte_lengths.bin.
     blens = np.frombuffer((tmp_path / "token_byte_lengths.bin").read_bytes(), dtype=np.uint16)
     blens_list = [int(x) for x in blens.tolist()]

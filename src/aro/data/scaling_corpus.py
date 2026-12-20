@@ -436,7 +436,15 @@ def token_id_byte_table(
     """Map every token ID `0..V-1` to its exact raw UTF-8 byte sequence (`b''` for special IDs)."""
     u2b = byte_level_unicode_to_byte()
     v_size = int(tokenizer.get_vocab_size())
-    spec: set[int] = set(special_ids) if special_ids is not None else set()
+    spec: set[int] = (
+        set(special_ids)
+        if special_ids is not None
+        else {
+            int(tid)
+            for tid, added in tokenizer.get_added_tokens_decoder().items()
+            if added.special
+        }
+    )
     eod_id = tokenizer.token_to_id(EOD_MARKER)
     if eod_id is not None:
         spec.add(int(eod_id))

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import torch
 
-from aro import _triton_ops, kernels  # noqa: PLC2701
+from aro import _hopper_fp8, _triton_attn, _triton_geom, _triton_ops, kernels  # noqa: PLC2701
 from aro.geometry import (
     alg_gap_nll,
     alg_gap_weights_and_min,
@@ -1575,3 +1575,339 @@ def test_cuda_graph_step_runner_pinned_ring_no_race() -> None:  # noqa: PLR0914
         assert p_g.grad is not None
         assert p_e.grad is not None
         torch.testing.assert_close(p_g.grad, p_e.grad, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+@pytest.mark.parametrize(("seq_len", "cut"), [(128, 63), (128, 64), (192, 65), (256, 64)])
+def test_staged_packed_short_lengths_eod_isolation(seq_len: int, cut: int) -> None:  # noqa: PLR0914
+    """Verify staged packed attention isolates documents at L<=256 across tile boundaries."""
+    dev = torch.device("cuda")
+    seed_all(7)
+    bsz, n_heads, n_mh = 2, 4, 2
+    pos = torch.arange(seq_len, device=dev)
+    starts = torch.where(pos < cut, 0, cut).unsqueeze(0).expand(bsz, seq_len).contiguous()
+
+    def _make_inputs() -> tuple[Tensor, ...]:
+        u = (torch.randn(bsz, n_mh, seq_len, 256, device=dev) * 0.1).requires_grad_()
+        r = (torch.randn(n_mh, 256, device=dev) * 0.05).requires_grad_()
+        ds = torch.full((bsz, n_mh, seq_len), 1.0, device=dev, requires_grad=True)
+        sq = (torch.randn(bsz, n_heads, seq_len, 96, device=dev) * 0.1).requires_grad_()
+        sk = (torch.randn(bsz, n_heads, seq_len, 96, device=dev) * 0.1).requires_grad_()
+        sv = (torch.randn(bsz, n_heads, seq_len, 192, device=dev) * 0.1).requires_grad_()
+        vv = (torch.randn(bsz, n_heads, seq_len, 128, device=dev) * 0.1).requires_grad_()
+        p4 = tuple(torch.full((n_heads,), v, device=dev, requires_grad=True) for v in (2.0, 0.2, 4.0, 0.5))
+        return (u, r, ds, sq, sk, sv, vv, *p4)
+
+    # Pre-fill allocator memory with NaNs before running to catch uninitialized pair reads.
+    poison = torch.full((16, 1024, 1024), float("nan"), device=dev)
+    del poison
+    u, r, ds, sq, sk, sv, vv, beta, gamma, tau, lam = _make_inputs()
+    with kernels.fast_hopper_mode():
+        res = try_fused_flash_alg_attention(
+            (u, r, ds, vv), (sq, sk, sv), (beta, gamma, tau, lam), log2_power=4, starts=starts
+        )
+    assert res is not None
+    s_agg, v_agg, md, md2 = res
+    for t in (s_agg, v_agg, md, md2):
+        assert torch.isfinite(t).all()
+    loss = s_agg[:, :, cut:].sum() + v_agg[:, :, cut:].sum() + md[:, :, cut:].sum() + md2[:, :, cut:].sum()
+    grads = torch.autograd.grad(loss, (u, sq, sk, sv, vv))
+    for g in grads:
+        assert torch.isfinite(g).all()
+        assert torch.equal(g[:, :, :cut], torch.zeros_like(g[:, :, :cut]))
+
+    # Perturb prefix and confirm suffix outputs are bitwise unchanged.
+    u2 = u.detach().clone()
+    sv2 = sv.detach().clone()
+    u2[:, :, :cut] += 5.0
+    sv2[:, :, :cut] -= 7.0
+    with torch.no_grad(), kernels.fast_hopper_mode():
+        res2 = try_fused_flash_alg_attention(
+            (u2, r.detach(), ds.detach(), vv.detach()),
+            (sq.detach(), sk.detach(), sv2),
+            (beta.detach(), gamma.detach(), tau.detach(), lam.detach()),
+            log2_power=4,
+            starts=starts,
+        )
+    assert res2 is not None
+    for a, b in zip(res, res2, strict=True):
+        assert torch.equal(a[:, :, cut:], b[:, :, cut:])
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+def test_staged_bipolar_self_pair_cancellation_fp32_gsem() -> None:  # noqa: PLR0914
+    """Verify FP32 `gsem` preserves exact self-pair cancellation in the bipolar role gradient."""
+    dev = torch.device("cuda")
+    bsz, n_heads, n_mh, seq_len = 1, 2, 1, 64
+    u = torch.ones(bsz, n_mh, seq_len, 256, device=dev, dtype=torch.bfloat16)
+    r = torch.full((n_mh, 256), 1e-4, device=dev, dtype=torch.float32)
+    ds = torch.ones(bsz, n_mh, seq_len, device=dev, dtype=torch.float32)
+    sq = torch.zeros(bsz, n_heads, seq_len, 96, device=dev, dtype=torch.bfloat16)
+    sk = torch.zeros_like(sq)
+    sv = torch.zeros(bsz, n_heads, seq_len, 192, device=dev, dtype=torch.bfloat16)
+    vv = torch.zeros(bsz, n_heads, seq_len, 128, device=dev, dtype=torch.bfloat16)
+    beta = torch.full((n_heads,), 2.0, device=dev)
+    gamma = torch.full((n_heads,), 1e3, device=dev)
+    tau = torch.full((n_heads,), 1.0, device=dev)
+    lam = torch.full((n_heads,), 0.5, device=dev)
+    fwd_in = (u, r, ds, sq, sk, sv, vv, beta, gamma, tau, lam)
+    out_s = _triton_ops.launch_flash_alg_attn_fwd_cached(fwd_in, log2_power=4)
+    out_t = _triton_attn.launch_tiled_flash_alg_attn_fwd(fwd_in, log2_power=4)
+    gm2 = torch.zeros_like(out_s[3])
+    gm2[(0, 0, 0)] = 1.0
+    grads_in = (torch.zeros_like(out_s[0]), torch.zeros_like(out_s[1]), torch.zeros_like(out_s[2]), gm2)
+    bwd_s = _triton_ops.launch_flash_alg_attn_bwd((*fwd_in, *out_s), grads_in, log2_power=4)
+    bwd_t = _triton_attn.launch_tiled_flash_alg_attn_bwd((*fwd_in, *out_t), grads_in, log2_power=4)
+    torch.testing.assert_close(bwd_s[1], bwd_t[1], rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+def test_noncontiguous_starts_staged_and_tiled_isolation() -> None:  # noqa: PLR0914
+    """Strided and zero-stride expanded `starts` must match contiguous `starts` bitwise."""
+    dev = torch.device("cuda")
+    bsz, n_heads, n_mh, seq_len = 2, 2, 1, 64
+    pos = torch.arange(seq_len, device=dev)
+    base_starts = torch.where(pos < 32, 0, 32)
+    buf = torch.zeros((bsz, seq_len * 2), device=dev, dtype=torch.int64)
+    buf[:, ::2] = base_starts.unsqueeze(0)
+    starts_sliced = buf[:, ::2]
+    starts_expanded = base_starts.unsqueeze(0).expand(bsz, seq_len)
+    starts_contig = starts_expanded.contiguous()
+    assert not starts_sliced.is_contiguous()
+    assert not starts_expanded.is_contiguous()
+
+    u = torch.zeros(bsz, n_mh, seq_len, 256, device=dev, dtype=torch.bfloat16)
+    r = torch.zeros(n_mh, 256, device=dev)
+    ds = torch.ones(bsz, n_mh, seq_len, device=dev)
+    sq = torch.zeros(bsz, n_heads, seq_len, 96, device=dev, dtype=torch.bfloat16)
+    sk = torch.zeros_like(sq)
+    sv = torch.ones(bsz, n_heads, seq_len, 192, device=dev, dtype=torch.bfloat16)
+    vv = torch.zeros(bsz, n_heads, seq_len, 128, device=dev, dtype=torch.bfloat16)
+    h1 = torch.ones(n_heads, device=dev)
+    fwd_in = (u, r, ds, sq, sk, sv, vv, h1, h1 * 0, h1, h1)
+
+    ref_s = _triton_ops.launch_flash_alg_attn_fwd_cached(fwd_in, log2_power=4, starts=starts_contig)
+    ref_t = _triton_attn.launch_tiled_flash_alg_attn_fwd(fwd_in, log2_power=4, starts=starts_contig)
+    for st_view in (starts_sliced, starts_expanded):
+        got_s = _triton_ops.launch_flash_alg_attn_fwd_cached(fwd_in, log2_power=4, starts=st_view)
+        got_t = _triton_attn.launch_tiled_flash_alg_attn_fwd(fwd_in, log2_power=4, starts=st_view)
+        assert float(got_s[4][(0, 0, 32)].item()) == pytest.approx(1.0, abs=0.0)
+        assert float(got_t[4][(0, 0, 32)].item()) == pytest.approx(1.0, abs=0.0)
+        for a, b in zip(ref_s, got_s, strict=True):
+            assert torch.equal(a, b)
+        for a, b in zip(ref_t, got_t, strict=True):
+            assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+@pytest.mark.parametrize(("d_s", "d_sv"), [(96, 192), (128, 256)])
+def test_tiled_long_context_4096_launch_and_masked_overflow(d_s: int, d_sv: int) -> None:  # noqa: PLR0914
+    """Verify L=4096 tiled attention launches within SM90 shmem for both 150M and 350M widths."""
+    dev = torch.device("cuda")
+    bsz, n_heads, n_mh, seq_len = 1, 4, 2, 4096
+    u = torch.randn(bsz, n_mh, seq_len, 256, device=dev, dtype=torch.bfloat16) * 0.05
+    r = torch.randn(n_mh, 256, device=dev) * 0.05
+    ds = torch.ones(bsz, n_mh, seq_len, device=dev)
+    sq = torch.randn(bsz, n_heads, seq_len, d_s, device=dev, dtype=torch.bfloat16) * 0.05
+    sk = torch.randn(bsz, n_heads, seq_len, d_s, device=dev, dtype=torch.bfloat16) * 0.05
+    sv = torch.randn(bsz, n_heads, seq_len, d_sv, device=dev, dtype=torch.bfloat16) * 0.05
+    vv = torch.randn(bsz, n_heads, seq_len, 128, device=dev, dtype=torch.bfloat16) * 0.05
+    h1 = torch.ones(n_heads, device=dev)
+    fwd_in = (u, r, ds, sq, sk, sv, vv, h1 * 2.0, h1 * 0.1, h1 * 4.0, h1 * 0.5)
+    out = _triton_attn.launch_tiled_flash_alg_attn_fwd(fwd_in, log2_power=4)
+    for t in out:
+        assert torch.isfinite(t).all()
+    if d_s == 96:
+        seq_s = 64
+        pos = torch.arange(seq_s, device=dev)
+        starts = torch.where(pos < 32, 0, 32).unsqueeze(0)
+        u_o = torch.zeros(1, 1, seq_s, 256, device=dev, dtype=torch.bfloat16)
+        u_o[:, :, :32] = 1e10
+        r_o = torch.zeros(1, 256, device=dev)
+        ds_o = torch.full((1, 1, seq_s), 1.0, device=dev)
+        ds_o[:, :, 32:] = 1e-10
+        sq_o = torch.zeros(1, 2, seq_s, 96, device=dev, dtype=torch.bfloat16)
+        sk_o = torch.zeros_like(sq_o)
+        sv_o = torch.ones(1, 2, seq_s, 192, device=dev, dtype=torch.bfloat16)
+        vv_o = torch.zeros(1, 2, seq_s, 128, device=dev, dtype=torch.bfloat16)
+        h2 = torch.ones(2, device=dev)
+        fin = (u_o, r_o, ds_o, sq_o, sk_o, sv_o, vv_o, h2 * 2.0, h2 * 0.1, h2 * 4.0, h2 * 0.5)
+        fout = _triton_attn.launch_tiled_flash_alg_attn_fwd(fin, log2_power=4, starts=starts)
+        gs = torch.zeros_like(fout[0])
+        gs[:, :, 32:] = 1.0
+        bout = _triton_attn.launch_tiled_flash_alg_attn_bwd(
+            (*fin, *fout),
+            (gs, torch.zeros_like(fout[1]), torch.zeros_like(fout[2]), torch.zeros_like(fout[3])),
+            log2_power=4,
+            starts=starts,
+        )
+        assert torch.isfinite(bout[2][:, :, 32:]).all()
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+def test_triton_geom_launchers_and_opcheck_noncontiguous() -> None:  # noqa: PLR0914
+    """Verify Triton geometry kernels against references and `opcheck` on non-contiguous inputs."""
+    dev = torch.device("cuda")
+    seed_all(11)
+    bsz, seq_len, c_in, dim = 2, 65, 6, 128
+    x_nc = torch.randn(bsz, seq_len, dim, c_in, device=dev).transpose(-1, -2)
+    assert not x_nc.is_contiguous()
+    w_nc = torch.randn(c_in, 8, device=dev).t()
+    assert not w_nc.is_contiguous()
+
+    y_tri = _triton_geom.launch_channel_proj_fwd(w_nc, x_nc)
+    y_ref = _triton_geom.ref_channel_proj_fwd(w_nc, x_nc)
+    torch.testing.assert_close(y_tri, y_ref, rtol=1e-4, atol=1e-4)
+    gy = torch.randn_like(y_tri)
+    gw_t, gx_t = _triton_geom.launch_channel_proj_bwd(w_nc, x_nc, gy)
+    gw_r, gx_r = _triton_geom.ref_channel_proj_bwd(w_nc, x_nc, gy)
+    torch.testing.assert_close(gw_t, gw_r, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(gx_t, gx_r, rtol=1e-4, atol=1e-4)
+
+    pos = torch.arange(seq_len, device=dev)
+    starts = torch.where(pos < 31, 0, 31).unsqueeze(0).expand(bsz, seq_len).contiguous()
+    u_t, v_t = _triton_geom.launch_anchor_project_uv_fwd(x_nc, starts, w_nc, 2, 2, 4, 1)
+    u_r, v_r = _triton_geom.ref_anchor_project_uv_fwd(x_nc, starts, w_nc, 2, 2, 4, 1)
+    torch.testing.assert_close(u_t, u_r, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(v_t, v_r, rtol=1e-4, atol=1e-4)
+    gu, gv = torch.randn_like(u_t), torch.randn_like(v_t)
+    gx_ut, gw_ut = _triton_geom.launch_anchor_project_uv_bwd(x_nc, starts, w_nc, gu, gv)
+    gx_ur, gw_ur = _triton_geom.ref_anchor_project_uv_bwd(x_nc, starts, w_nc, gu, gv)
+    torch.testing.assert_close(gx_ut, gx_ur, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(gw_ut, gw_ur, rtol=1e-4, atol=1e-4)
+
+    v_agg_nc = torch.randn(bsz, seq_len, 4, dim, device=dev).transpose(1, 2)
+    w_out = torch.randn(c_in, 4, device=dev)
+    alpha = torch.tensor(0.5, device=dev)
+    xo_t = _triton_geom.launch_combine_spatial_out_fwd(x_nc, v_agg_nc, w_out, alpha)
+    xo_r = _triton_geom.ref_combine_spatial_out_fwd(x_nc, v_agg_nc, w_out, alpha)
+    torch.testing.assert_close(xo_t, xo_r, rtol=1e-4, atol=1e-4)
+
+    opcheck_fn = cast("Callable[..., object]", torch.library.opcheck)
+    check_utils = ("test_schema", "test_autograd_registration", "test_faketensor")
+    _ = opcheck_fn(
+        torch.ops.aro.channel_proj_fwd,
+        (w_nc.clone().requires_grad_(), x_nc.clone().requires_grad_()),
+        test_utils=check_utils,
+    )
+    _ = opcheck_fn(
+        torch.ops.aro.anchor_project_uv_fwd,
+        (x_nc.clone().requires_grad_(), starts, w_nc.clone().requires_grad_(), 2, 2, 4, 1),
+        test_utils=check_utils,
+    )
+    _ = opcheck_fn(
+        torch.ops.aro.combine_spatial_out_fwd,
+        (
+            x_nc.clone().requires_grad_(),
+            v_agg_nc.clone().requires_grad_(),
+            w_out.clone().requires_grad_(),
+            alpha.clone().requires_grad_(),
+        ),
+        test_utils=check_utils,
+    )
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+def test_fp8_cuda_quantize_nonfinite_and_rational_ffn() -> None:
+    """Verify CUDA rowwise FP8 propagates NaN/Inf, handles >8192 width, and passes FFN parity."""
+    dev = torch.device("cuda")
+    if torch.cuda.get_device_capability(dev)[0] < 9:
+        pytest.skip("Rowwise FP8 requires Hopper SM90+")
+    for width in (128, 9216):
+        x = torch.randn(4, width, device=dev)
+        x[0] = 0.0
+        x[(1, 3)] = float("nan")
+        x[(2, 5)] = float("inf")
+        _, s = _hopper_fp8._fp8_rowwise_quantize(x)  # pyright: ignore[reportPrivateUsage]
+        assert torch.isfinite(s[0]).all()
+        assert float(s[0].item()) > 0.0
+        assert torch.isnan(s[1]).all()
+        assert torch.isnan(s[2]).all()
+        assert torch.isfinite(s[3]).all()
+    x = torch.randn(64, 768, device=dev, requires_grad=True)
+    w12 = torch.randn(5376, 768, device=dev, requires_grad=True) * 0.02
+    w3 = torch.randn(768, 2688, device=dev, requires_grad=True) * 0.02
+    with kernels.fast_hopper_mode():
+        y_bf = kernels.try_bf16_rational_ffn(x, w12, w3)
+        assert y_bf is not None
+        g_bf = torch.autograd.grad(y_bf.square().mean(), (x, w12, w3))
+    with kernels.fast_hopper_mode(), kernels.hopper_fp8_mode("safe"):
+        y_fp8 = kernels.try_bf16_rational_ffn(x, w12, w3)
+        assert y_fp8 is not None
+        g_fp8 = torch.autograd.grad(y_fp8.square().mean(), (x, w12, w3))
+    cos = float(
+        torch.nn.functional.cosine_similarity(
+            y_bf.detach().float().flatten(), y_fp8.detach().float().flatten(), dim=0
+        ).item()
+    )
+    assert cos >= 0.996
+    for a, b in zip(g_bf, g_fp8, strict=True):
+        g_cos = float(
+            torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
+        )
+        assert g_cos >= 0.993
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA + Triton")
+def test_compiled_packed_qkv_cuda_graph_optimizer_update_parity() -> None:  # noqa: PLR0914
+    """Qualify compiled + packed QKV + CUDA Graph replay through an optimizer update vs reference."""
+    dev = torch.device("cuda")
+    cfg = AROLMConfig(
+        vocab_size=256,
+        eod_token_id=0,
+        max_seq_len=128,
+        num_channels=6,
+        spatial_dim=128,
+        emergent_frame_dim=64,
+        n_layers=2,
+        n_heads=4,
+        scalar_dim=768,
+        scalar_ffn_hidden_dims=(1536, 1536),
+        scalar_metric_head_dims=(96, 96),
+        attn_log2_power=4,
+        readout_log2_power=7,
+    )
+    seed_all(19)
+    model_ref = AROLanguageModel(cfg).to(dev)
+    model_prod = copy.deepcopy(model_ref)
+    opt_ref = build_model_optimizer(
+        model_ref, ModelOptimizerConfig(optimizer_mode="muon_adamw", lr=1e-3, weight_decay=0.05)
+    )
+    with kernels.fast_hopper_mode():
+        opt_prod = build_model_optimizer(
+            model_prod, ModelOptimizerConfig(optimizer_mode="muon_adamw", lr=1e-3, weight_decay=0.05)
+        )
+        model_prod.compile_backbone_layers()
+        sample = torch.randint(1, 256, (2, 128), device=dev)
+        with model_prod.packed_qkv_for_capture():
+            runner = CudaGraphStepRunner(model_prod.forward_loss, opt_prod, (sample, sample), grad_accum_steps=1)
+
+        xb1 = torch.randint(1, 256, (2, 128), device=dev)
+        yb1 = torch.randint(1, 256, (2, 128), device=dev)
+        xb1[:, 63] = 0
+        xb2 = torch.randint(1, 256, (2, 128), device=dev)
+        yb2 = torch.randint(1, 256, (2, 128), device=dev)
+        xb2[:, 31] = 0
+        xb2[:, 95] = 0
+
+        for xb, yb in ((xb1, yb1), (xb2, yb2)):
+            with kernels.aro_runtime_mode("reference"):
+                opt_ref.zero_grad(set_to_none=True)
+                loss_ref = model_ref.forward_loss(xb, yb)
+                backward_loss(loss_ref)
+            loss_prod = runner.forward_backward(xb, yb)
+            assert abs(float(loss_ref.item()) - float(loss_prod.item())) <= 0.02
+            num = 0.0
+            den = 0.0
+            for p_r, p_p in zip(model_ref.parameters(), model_prod.parameters(), strict=True):
+                assert p_r.grad is not None
+                assert p_p.grad is not None
+                num += float((p_r.grad - p_p.grad).square().sum().item())
+                den += float(p_r.grad.square().sum().item())
+            assert (num / max(den, 1e-30)) ** 0.5 <= 0.03
+            _ = clip_and_step_optimizer(opt_ref, list(model_ref.parameters()), 1.0)
+            _ = clip_and_step_optimizer(opt_prod, list(model_prod.parameters()), 1.0)
+            for layer in model_prod.aro_layers:
+                ws = layer.attn.scalar_branch.projection_weights()
+                assert ws[0].untyped_storage().data_ptr() == ws[1].untyped_storage().data_ptr()
+                assert ws[1].untyped_storage().data_ptr() == ws[2].untyped_storage().data_ptr()

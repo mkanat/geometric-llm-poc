@@ -28,10 +28,8 @@ from aro._hopper_fp8 import (
 )
 from aro._hopper_fp8 import (
     can_use_fp8_gemm,
-    fp8_linear,
     fp8_rational_ffn,
     hopper_fp8_safe_enabled,
-    hopper_fp8_stretch_enabled,
 )
 from aro._hopper_fp8 import (
     get_hopper_fp8_mode as _get_hopper_fp8_mode,
@@ -66,6 +64,7 @@ from aro._triton_ops import (
     launch_segment_scan,
     launch_vocab_alg_gap_nll_bwd,
     launch_vocab_alg_gap_nll_fwd,
+    normalize_attention_starts,
     pack_readout,
     triton_available,
 )
@@ -222,6 +221,7 @@ def fast_hopper_mode() -> Generator[None]:
     """
     matmul = torch.backends.cuda.matmul
     reduced = matmul.allow_bf16_reduced_precision_reduction
+    split_k = matmul.allow_bf16_reduced_precision_reduction_split_k
     env = {"TRITON_DEFAULT_FP_FUSION": "1", "TORCHINDUCTOR_NUMERICS": "default"}
     saved = {key: os.environ.get(key) for key in env}
     config = importlib.import_module("torch._inductor.config")
@@ -229,7 +229,7 @@ def fast_hopper_mode() -> Generator[None]:
     token = _FAST_HOPPER.set(True)
     try:
         os.environ.update(env)
-        matmul.allow_bf16_reduced_precision_reduction = False
+        matmul.allow_bf16_reduced_precision_reduction = (False, split_k)
         with (
             patch({"numerics": "default", "triton.enable_fp_fusion": True}),
             aro_runtime_mode("stage2b"),
@@ -239,7 +239,7 @@ def fast_hopper_mode() -> Generator[None]:
             yield
     finally:
         _FAST_HOPPER.reset(token)
-        matmul.allow_bf16_reduced_precision_reduction = reduced
+        matmul.allow_bf16_reduced_precision_reduction = (reduced, split_k)
         for key, value in saved.items():
             if value is None:
                 _ = os.environ.pop(key, None)
@@ -496,8 +496,8 @@ def _panel_plan(points: Tensor, vocab: Tensor) -> tuple[bool, int, bool, bool, T
         and size >= 8192 and size % 128 == 0 and vocab.shape[1] % 64 == 0
     )
     # Tiled readout backward eliminates the full `(panel, V)` `g_e_mat` scratch, so
-    # native BF16 panels can safely widen to 256M pairs (5120 rows at V=49152) on
-    # training-sized batches while keeping 65k stress batches bounded at 128M pairs.
+    # native BF16 panels can safely widen to 256M pairs (5376 rows at V=49152) on
+    # <=32k-token batches while keeping 65k batches bounded at 128M pairs (2688 rows).
     native_budget = (128 << 20) if points.shape[0] > 32768 else (256 << 20)
     budget = native_budget if (gpu and native) else (64 << 20 if gpu else 1 << 20)
     panel = max(1, budget // size)
@@ -669,6 +669,7 @@ def _impl_panel_loss_only(  # noqa: PLR0913, PLR0917
             )[0]
         else:
             loss = _panel_forward(inputs, power)[0]
+        del inputs, dot
         total += loss * (x.shape[0] / rows)
     return total
 
@@ -1322,11 +1323,12 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
         log2_power: int,
         starts: Tensor | None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        starts_c = normalize_attention_starts(starts, int(sq.shape[0]), int(sq.shape[2]), sq.device)
         # A shared document origin preserves pairwise distances without summing noise into pos 0.
         origin = (
             sq[:, :, :1].detach()
-            if starts is None
-            else anchor_to_starts(sq, starts, time_dim=2).detach()
+            if starts_c is None
+            else anchor_to_starts(sq, starts_c, time_dim=2).detach()
         )
         u_16 = u_c.bfloat16().contiguous()
         sq_16 = (sq - origin).bfloat16().contiguous()
@@ -1346,7 +1348,7 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
             tau,
             lam_s,
             log2_power,
-            starts,
+            starts_c,
         )
         to_save: list[Tensor] = [
             u_16,
@@ -1368,8 +1370,8 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
             d_min,
             k_min,
         ]
-        if starts is not None:
-            to_save.append(starts)
+        if starts_c is not None:
+            to_save.append(starts_c)
         ctx.save_for_backward(*to_save)
         ctx.log2_power = log2_power
         return s_agg, v_agg, mean_d, mean_d2
@@ -1646,12 +1648,6 @@ def scalar_projection(x: Tensor, weight: Tensor, *, bf16_output: bool = False) -
         return torch.nn.functional.linear(x, weight)
     if x.dtype != torch.float32 or weight.dtype != torch.float32:
         raise ValueError("Selective BF16 requires FP32 inputs and master weights")
-    if (
-        hopper_fp8_stretch_enabled()
-        and x.is_cuda
-        and can_use_fp8_gemm(x.numel() // x.shape[-1], weight.shape[0], x.shape[-1], x.device)
-    ):  # pragma: no cover
-        return fp8_linear(x, weight, bf16_output=bf16_output)
     out = cast("Callable[..., Tensor]", _BF16Linear.apply)(x, weight, bf16_output)
     return out.view(*x.shape[:-1], weight.shape[0])
 
@@ -1767,7 +1763,6 @@ def try_bf16_rational_ffn(x: Tensor, w12: Tensor, w3: Tensor) -> Tensor | None:
             w3,
             swiglu_fwd=_OP_RATIONAL_FWD,
             swiglu_bwd=_OP_RATIONAL_BWD,
-            recompute_hidden=False,
         )
         return out.view(*x.shape[:-1], w3.shape[0])
     out = cast("Callable[..., Tensor]", _BF16RationalFFN.apply)(flat, w12, w3)  # pragma: no cover
@@ -1799,7 +1794,7 @@ def _fake_channel_proj_bwd(
     weight: Tensor, x: Tensor, grad_out: Tensor
 ) -> tuple[Tensor, Tensor]:  # pragma: no cover
     _ = grad_out
-    return torch.empty_like(weight), torch.empty_like(x)
+    return weight.new_empty(weight.shape), x.new_empty(x.shape)
 
 
 _OP_CHANNEL_PROJ_BWD = cast(
@@ -1888,7 +1883,7 @@ def _fake_anchor_project_uv_bwd(  # pragma: no cover
     g_v_flat: Tensor,
 ) -> tuple[Tensor, Tensor]:
     _ = starts, g_u_flat, g_v_flat
-    return torch.empty_like(x), torch.empty_like(w_uv)
+    return x.new_empty(x.shape), w_uv.new_empty(w_uv.shape)
 
 
 _OP_ANCHOR_PROJ_UV_BWD = cast(
@@ -1961,7 +1956,7 @@ def _fake_combine_spatial_out_fwd(  # pragma: no cover
     x: Tensor, v_agg_flat: Tensor, w_out: Tensor, res_alpha: Tensor
 ) -> Tensor:
     _ = v_agg_flat, w_out, res_alpha
-    return torch.empty_like(x)
+    return x.new_empty(x.shape)
 
 
 def _impl_combine_spatial_out_bwd(  # pragma: no cover
@@ -1978,7 +1973,11 @@ def _fake_combine_spatial_out_bwd(  # pragma: no cover
     v_agg_flat: Tensor, w_out: Tensor, res_alpha: Tensor, g_x_out: Tensor
 ) -> tuple[Tensor, Tensor, Tensor]:
     _ = g_x_out
-    return torch.empty_like(v_agg_flat), torch.empty_like(w_out), torch.empty_like(res_alpha)
+    return (
+        v_agg_flat.new_empty(v_agg_flat.shape),
+        w_out.new_empty(w_out.shape),
+        res_alpha.new_empty(res_alpha.shape),
+    )
 
 
 _OP_COMBINE_SPATIAL_OUT_BWD = cast(
@@ -2025,7 +2024,7 @@ def try_fused_combine_spatial_out(
     if (
         _can_use_triton_fp32_cuda(x)
         and res_alpha.dtype == torch.float32
-        and res_alpha.numel() == 1
+        and res_alpha.ndim == 0
         and can_use_combine_spatial_out_triton(x, v_agg_flat, w_out)
     ):  # pragma: no cover
         return _OP_COMBINE_SPATIAL_OUT_FWD(x, v_agg_flat, w_out, res_alpha)

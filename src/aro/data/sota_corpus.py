@@ -155,6 +155,8 @@ class SotaCorpusRecipe:
             raise ValueError("special_tokens[0] must be '<|endoftext|>' (EOD=0)")
         if self.vocab_size <= len(self.special_tokens) + 256:
             raise ValueError(f"vocab_size ({self.vocab_size}) too small for lossless Byte-BPE")
+        if self.vocab_size > 65_536:
+            raise ValueError(f"vocab_size ({self.vocab_size}) exceeds uint16 SOTA shard limit (65,536)")
         if self.update_tokens % self.main_seq_len != 0 or self.update_tokens % self.extension_seq_len != 0:
             raise ValueError("update_tokens must be divisible by both main_seq_len and extension_seq_len")
         for label, srcs in (("main", self.main_sources), ("extension", self.extension_sources)):

@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import math
 import sys
@@ -49,6 +50,7 @@ from aro.nn_utils import (
 from aro.train import modal_train as mt
 from aro.train.train_lm import (
     CudaGraphStepRunner,
+    load_block_manifest,
     load_token_tensor,
     measure_lm_sim_invariance,
     next_strided_packed_batch,
@@ -98,19 +100,23 @@ def _aligned_cfg(size: int, length: int, vocab: int, eod: int) -> AROLMConfig:
 def _load_data(corpus_subdir: str, vocab: int, *, phase: str = "main") -> tuple[torch.Tensor, int]:
     if corpus_subdir:
         root = Path(mt.REMOTE_DATA_MOUNT) / corpus_subdir
-        resolved_phase = "extension" if phase == "extension" else "main"
+        is_sharded = (root / "main" / "blocks.json").is_file() or (root / "blocks.json").is_file()
+        resolved_phase = ("extension" if phase == "extension" else "main") if is_sharded else "auto"
         manifest = verify_corpus_manifest(root, phase=resolved_phase)
         if manifest.vocab_size != vocab or not 0 <= manifest.eod_token_id < vocab:
             raise ValueError(f"Expected a V={vocab} packed corpus and valid EOD ID")
         if manifest.sharded:
-            blocks = cast(
-                "list[dict[str, object]]",
-                json.loads((root / manifest.train.filename).read_text(encoding="utf-8")),
-            )
-            data_path = root / str(blocks[0]["filename"])
-        else:
-            data_path = root / manifest.train.filename
-        return load_token_tensor(data_path), manifest.eod_token_id
+            block_manifest = load_block_manifest(root / manifest.train.filename)
+            block = block_manifest.blocks[0]
+            data_path = root / block.filename
+            if data_path.stat().st_size != torch.uint16.itemsize * block.token_count:
+                raise ValueError(f"Block 0 length mismatch at {data_path}")
+            with data_path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != block.binary_sha256:
+                    raise ValueError(f"Block 0 SHA-256 mismatch at {data_path}")
+            return load_token_tensor(data_path, token_dtype="uint16"), manifest.eod_token_id  # noqa: S106
+        data_path = root / manifest.train.filename
+        return load_token_tensor(data_path, token_dtype=manifest.token_dtype), manifest.eod_token_id
     gen = torch.Generator().manual_seed(43)
     ids = torch.randint(1, vocab, (2**24,), generator=gen)
     ids[96::97] = 0
@@ -195,12 +201,12 @@ def _readout_check(vocab: int) -> dict[str, float]:  # noqa: PLR0914
 
 
 def _readout_stress(vocab: int) -> dict[str, float]:
-    """Stress-test 65,536-row panel readout under CUDA Graph replay with bounded VRAM."""
+    """Stress-test 65,536-row Arm C (C*N=768) panel readout under CUDA Graph replay."""
     rows = 65536
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    x = torch.randn(rows, 512, device="cuda", requires_grad=True)
-    e = torch.randn(vocab, 512, device="cuda", requires_grad=True)
+    x = torch.randn(rows, 768, device="cuda", requires_grad=True)
+    e = torch.randn(vocab, 768, device="cuda", requires_grad=True)
     y = torch.randint(vocab, (rows,), device="cuda")
     gamma = torch.tensor(16.0, device="cuda", requires_grad=True)
 
@@ -312,7 +318,7 @@ def _parity(  # noqa: PLR0914
         raise ValueError("EOD required")
     vocab = model.cfg.vocab_size
     xb[:, xb.shape[1] // 2] = model.cfg.eod_token_id
-    with aro_runtime_mode("stage2b"):
+    with aro_runtime_mode("reference"):
         ref = model.forward_loss(xb, yb)
         backward_loss(ref)
         grads = [p.grad for p in model.parameters()]
@@ -362,7 +368,7 @@ def _parity(  # noqa: PLR0914
     }
 
 
-def _bench(  # noqa: PLR0913, PLR0914, PLR0915
+def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     cfg: AROLMConfig,
     data: torch.Tensor,
     batch: int,
@@ -382,6 +388,8 @@ def _bench(  # noqa: PLR0913, PLR0914, PLR0915
     params = [p for p in model.parameters() if p.requires_grad]
     n_params = sum(p.numel() for p in params)
     accum = grad_accum if grad_accum > 0 else (2 if cfg.scalar_dim >= 1024 and batch * length == 65536 else 1)
+    if accum <= 0 or batch % accum != 0:
+        raise ValueError(f"grad_accum={accum} must be a positive divisor of batch={batch}")
     micro = batch // accum
     x, y, _ = next_strided_packed_batch(data, 0, micro, length)
     parity = _parity(model, x[:1].cuda(), y[:1].cuda(), fp8=fp8)
@@ -491,14 +499,20 @@ def _bench(  # noqa: PLR0913, PLR0914, PLR0915
             raise RuntimeError("Expected fused geometric channel kernels")
         if not (attention_ms and readout_ms and launches["flash_alg_attn_fwd"] and launches["flash_alg_attn_bwd"]):
             raise RuntimeError("Expected staged attention and panel vocabulary kernels")
-        # Verify either the tiled or staged Hopper attention kernels ran.
+        # Verify complete forward+backward launch families for either tiled or staged attention.
         calls = {str(k["name"]): cast("float", k["calls"]) for k in kernels}
-        tiled_fwd = calls.get("_tiled_flash_fwd_kernel", 0)
-        tiled_rows = calls.get("_hopper_rows_tiled_kernel", 0)
-        grams = calls.get("_hopper_gram_kernel", 0)
-        rows = calls.get("_hopper_rows_kernel", 0)
-        if not tiled_fwd and not tiled_rows and (not grams or rows != (grams if length > 256 else grams / 3)):
-            raise RuntimeError(f"Unexpected attention launches {tiled_fwd=} {tiled_rows=} {rows=} {grams=}")
+        tiled_ok = (
+            calls.get("_tiled_flash_fwd_kernel", 0) > 0
+            and calls.get("_tiled_flash_bwd_q_kernel", 0) > 0
+            and calls.get("_tiled_flash_bwd_k_kernel", 0) > 0
+        )
+        staged_ok = (
+            calls.get("_hopper_rows_tiled_kernel", 0) > 0
+            and calls.get("_hopper_gram_kernel", 0) > 0
+            and calls.get("_hopper_apply_kernel", 0) > 0
+        )
+        if not (tiled_ok or staged_ok):
+            raise RuntimeError(f"Unexpected attention launches: {tiled_ok=} {staged_ok=}")
         if cfg.eod_token_id is None:
             raise RuntimeError("Expected an EOD marker")
         eods = sum(int((xb == cfg.eod_token_id).sum().item()) for xb, _ in batches)
@@ -528,6 +542,7 @@ def _bench(  # noqa: PLR0913, PLR0914, PLR0915
         "attention_kernels_ms": attention_ms,
         "eods_per_step": eods / len(batches),
         "readout_kernels_ms": readout_ms,
+        "readout_triton_only_ms": readout_ms,
         "forward_backward_ms": round(ms - update_ms, 3),
         "kernels": kernels,
     }
@@ -667,7 +682,22 @@ def main(  # noqa: PLR0913
     fp8: str = "off",
 ) -> None:
     """Launch pinned-GPU benchmark shards in parallel and write one merged JSON report."""
+    if fp8 not in {"off", "safe"}:
+        raise ValueError(f"Unsupported --fp8={fp8!r}; expected 'off' or 'safe'")
+    if grad_accum < 0:
+        raise ValueError(f"Expected grad_accum >= 0, got {grad_accum}")
     shards = _resolve_shards(sizes, lengths)
+    for size, tokens, lens in shards:
+        for length in lens:
+            if length <= 0 or tokens % length != 0:
+                raise ValueError(
+                    f"Shard size={size} tokens={tokens} is not evenly divisible by length={length}"
+                )
+            batch = tokens // length
+            if grad_accum > 0 and batch % grad_accum != 0:
+                raise ValueError(
+                    f"grad_accum={grad_accum} does not divide batch={batch} (tokens={tokens}, length={length})"
+                )
     out_path = Path(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fn = run_benchmark_shard.with_options(gpu=gpu)

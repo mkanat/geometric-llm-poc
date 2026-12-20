@@ -34,6 +34,7 @@ from aro.nn_utils import (
     backward_loss,
     build_adamw,
     build_adamw_groups,
+    highest_precision_scope,
     seed_all,
     step_optimizer,
 )
@@ -710,22 +711,19 @@ def test_triton_geom_predicates_and_references_match_autograd() -> None:  # noqa
 def test_hopper_fp8_mode_scoping_and_cpu_quantize() -> None:
     assert kernels.get_hopper_fp8_mode() == "off"
     assert not _hopper_fp8.hopper_fp8_safe_enabled()
-    assert not _hopper_fp8.hopper_fp8_stretch_enabled()
     with kernels.hopper_fp8_mode("safe"):
         assert kernels.get_hopper_fp8_mode() == "safe"
         assert _hopper_fp8.hopper_fp8_safe_enabled()
-        assert not _hopper_fp8.hopper_fp8_stretch_enabled()
-        with kernels.hopper_fp8_mode("stretch"):
-            assert _hopper_fp8.hopper_fp8_stretch_enabled()
-        assert kernels.get_hopper_fp8_mode() == "safe"
     assert kernels.get_hopper_fp8_mode() == "off"
     with pytest.raises(ValueError, match="Unknown hopper_fp8_mode"), kernels.hopper_fp8_mode(
         "invalid"  # pyright: ignore[reportArgumentType]
     ):
         pass
+    assert _hopper_fp8.fp8_gemm_shapes_aligned(32, 64, 128)
+    assert not _hopper_fp8.fp8_gemm_shapes_aligned(32, 64, 776)
     assert not _hopper_fp8.can_use_fp8_gemm(32, 32, 32, torch.device("cpu"))
-    assert _hopper_fp8.can_use_fp8_gemm(32, 64, 128, torch.device("cuda"))
-    assert not _hopper_fp8.can_use_fp8_gemm(32, 64, 776, torch.device("cuda"))
+    if not torch.cuda.is_available():
+        assert not _hopper_fp8.can_use_fp8_gemm(32, 64, 128, torch.device("cuda"))
     assert _triton_attn.tiled_flash_alg_attn_shapes(4, 512, d_u=256, d_v=128, d_s=96, d_sv=192)
     assert _triton_attn.tiled_flash_alg_attn_shapes(4, 4096, d_u=256, d_v=128, d_s=128, d_sv=256)
     assert not _triton_attn.tiled_flash_alg_attn_shapes(4, 33, d_u=256, d_v=128, d_s=96, d_sv=192)
@@ -739,3 +737,46 @@ def test_hopper_fp8_mode_scoping_and_cpu_quantize() -> None:
     q2, s2 = _hopper_fp8._fp8_rowwise_quantize(x2)  # pyright: ignore[reportPrivateUsage]
     assert torch.equal(q[1:], q2[1:])
     assert torch.equal(s[1:], s2[1:])
+    # Non-finite rows propagate NaN scales instead of saturating to finite values.
+    x_nf = x.clone()
+    x_nf[(0, 1)] = float("nan")
+    x_nf[(1, 2)] = float("inf")
+    _, s_nf = _hopper_fp8._fp8_rowwise_quantize(x_nf)  # pyright: ignore[reportPrivateUsage]
+    assert torch.isnan(s_nf[0]).all()
+    assert torch.isnan(s_nf[1]).all()
+    assert torch.isfinite(s_nf[2:]).all()
+
+
+def test_normalize_attention_starts_and_precision_split_k_preservation() -> None:
+    st = torch.arange(16, dtype=torch.int64).view(2, 8)[:, ::2]
+    assert not st.is_contiguous()
+    normed = _triton_ops.normalize_attention_starts(st, 2, 4, torch.device("cpu"))
+    assert normed is not None
+    assert normed.is_contiguous()
+    assert torch.equal(normed, st)
+    assert _triton_ops.normalize_attention_starts(None, 2, 4, torch.device("cpu")) is None
+    with pytest.raises(ValueError, match="starts shape"):
+        _ = _triton_ops.normalize_attention_starts(st, 2, 8, torch.device("cpu"))
+    with pytest.raises(ValueError, match="int32 or int64"):
+        _ = _triton_ops.normalize_attention_starts(st.float(), 2, 4, torch.device("cpu"))
+    with pytest.raises(ValueError, match="starts on"):
+        _ = _triton_ops.normalize_attention_starts(st, 2, 4, torch.device("meta"))
+
+    matmul = torch.backends.cuda.matmul
+    orig = (
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_bf16_reduced_precision_reduction_split_k,
+    )
+    try:
+        matmul.allow_bf16_reduced_precision_reduction = (False, False)
+        with highest_precision_scope():
+            pass
+        assert matmul.allow_bf16_reduced_precision_reduction is False
+        assert matmul.allow_bf16_reduced_precision_reduction_split_k is False
+        with kernels.fast_hopper_mode():
+            assert matmul.allow_bf16_reduced_precision_reduction is False
+            assert matmul.allow_bf16_reduced_precision_reduction_split_k is False
+        assert matmul.allow_bf16_reduced_precision_reduction is False
+        assert matmul.allow_bf16_reduced_precision_reduction_split_k is False
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = orig

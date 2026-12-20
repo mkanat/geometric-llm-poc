@@ -118,14 +118,15 @@ def test_packed_hopper_window_coverage() -> None:
     u = h.new_zeros((1, 1, length, 256), dtype=torch.bfloat16)
     q = u.expand(1, 2, length, 256)[..., :128].contiguous()
     values = torch.ones_like(q).repeat(1, 1, 1, 2)
-    out = ops.launch_flash_alg_attn_fwd(
+    out = ops.launch_flash_alg_attn_fwd_cached(
         (u, h.new_zeros(1, 256), h.new_ones(1, 1, length), q, q, values, q, h, h * 0, h, h),
         log2_power=4,
         starts=starts,
     )
     counts = (pos + 1 - starts).float().unsqueeze(1)
-    for stat in out[5:]:
-        torch.testing.assert_close(stat, counts.expand_as(stat), rtol=0, atol=0)
+    torch.testing.assert_close(out[4], counts.expand_as(out[4]), rtol=0, atol=0)
+    torch.testing.assert_close(out[5], torch.zeros_like(out[5]), rtol=0, atol=0)
+    torch.testing.assert_close(out[6], counts.expand_as(out[6]), rtol=0, atol=0)
     torch.testing.assert_close(out[0], torch.ones_like(out[0]))
 
 

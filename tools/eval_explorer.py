@@ -471,13 +471,13 @@ class LocalAROGenerator:
                 f"Local ARO checkpoint ({self.ckpt_path}) or tokenizer ({self.tokenizer_path}) not found."
             )
         import torch  # noqa: PLC0415
-        from tokenizers import Tokenizer  # noqa: PLC0415
 
+        from aro.data.scaling_corpus import load_phase3_tokenizer  # noqa: PLC0415
         from aro.models.checkpoint import load_checkpoint  # noqa: PLC0415
 
         with self._lock:
             if self._model is None or self._tok is None:
-                self._tok = Tokenizer.from_file(str(self.tokenizer_path))
+                self._tok = load_phase3_tokenizer(self.tokenizer_path)
                 self._model = load_checkpoint(self.ckpt_path, kind="aro").model.eval()
             tok = self._tok
             model = self._model

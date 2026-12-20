@@ -172,6 +172,7 @@ def _append_wikitext_prompts(
     if not wt_path.is_file():
         return prompts
     tok = Tokenizer.from_file(str(tok_path))
+    tok.encode_special_tokens = True
     wt_raw = cast("dict[str, object]", json.loads(wt_path.read_text(encoding="utf-8")))
     wt_items = cast("list[dict[str, object]]", wt_raw.get("items", []))
     out = list(prompts)

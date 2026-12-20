@@ -446,7 +446,12 @@ def stage2_fit_tokenizer(run_dir_rel: str, recipe_payload: dict[str, object]) ->
         out_dir,
         vocab_size=recipe.vocab_size,
         max_utf8_bytes=recipe.tokenizer_fit_bytes,
+        special_tokens=recipe.special_tokens,
     )
+    if rep.vocab_size != recipe.vocab_size:
+        raise RuntimeError(
+            f"Tokenizer fit realized vocab_size={rep.vocab_size} != requested {recipe.vocab_size}"
+        )
     _data_vol.commit()
     return asdict(rep)
 

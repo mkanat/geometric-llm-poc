@@ -102,8 +102,9 @@ _PRESETS: dict[str, SotaTrainPreset] = {
     "350m": SotaTrainPreset(
         name="350m",
         size_m=350,
-        main_steps=288_000,  # 18.874B main tokens at 65,536 tok/step
-        ext_steps=32_000,  # 2.097B ext tokens at 65,536 tok/step (10% WSD cooldown)
+        # 256M-token shards yield 3,906 strided updates each -> 287,981 main / 31,997 ext max.
+        main_steps=287_980,  # 18.873B main tokens at 65,536 tok/step
+        ext_steps=31_996,  # 2.097B ext tokens at 65,536 tok/step (10% WSD cooldown)
         segment_steps=10_000,  # ~1.6h/segment on H100
         warmup_steps=2_000,
         peak_lr=1.0e-3,

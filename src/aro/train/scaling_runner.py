@@ -718,12 +718,15 @@ def _sync_interval_telemetry(
 
 def dev_eval_shape(spec: ScalingJobSpec) -> tuple[int, int]:
     """Return `(n_batches, batch_size)` covering the exact same dev sequences with bounded eval VRAM."""
-    eval_mb = spec.microbatch_size
-    max_eval_mb = max(1, (16 * 512) // max(1, spec.seq_len))
-    while eval_mb > max_eval_mb and eval_mb % 2 == 0:
-        eval_mb //= 2
-    n_batches = (spec.eval_batches * spec.grad_accum_steps * spec.microbatch_size) // eval_mb
-    return n_batches, eval_mb
+    if min(spec.eval_batches, spec.grad_accum_steps, spec.microbatch_size, spec.seq_len) <= 0:
+        raise ValueError(
+            "Expected positive eval_batches, grad_accum_steps, microbatch_size, and seq_len"
+        )
+    total = spec.eval_batches * spec.grad_accum_steps * spec.microbatch_size
+    cap = max(1, 8192 // spec.seq_len)
+    upper = min(cap, spec.microbatch_size)
+    eval_mb = next(n for n in range(upper, 0, -1) if total % n == 0)
+    return total // eval_mb, eval_mb
 
 
 def _eval_dev_nll_reference(rt: SegmentRuntime, spec: ScalingJobSpec) -> float:

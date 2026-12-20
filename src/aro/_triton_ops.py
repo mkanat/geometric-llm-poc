@@ -1063,18 +1063,30 @@ else:
             )
 
         @triton.jit
-        def _geom_channel_inputs(vc_ptr, w1_ptr, w2_ptr, w3_ptr):  # noqa: ANN202
-            # Pad eight channels in registers for BF16 tensor cores. No
-            # transposed activation or hidden vector reaches global memory.
-            c = tl.arange(0, 16)
-            d = tl.arange(0, 64)
-            vc = tl.load(vc_ptr + c[:, None] * 64 + d[None, :], c[:, None] < 8, 0.0)
-            offset = c[:, None] * 8 + c[None, :]
-            w1 = tl.load(w1_ptr + offset, c[None, :] < 8, 0.0).to(tl.bfloat16)
-            w2 = tl.load(w2_ptr + offset, c[None, :] < 8, 0.0).to(tl.bfloat16)
-            w3 = tl.load(w3_ptr + c[:, None] * 16 + c[None, :], c[:, None] < 8, 0.0).to(tl.bfloat16)
-            u = _hopper_dot_acc(w1, vc, tl.zeros((16, 64), tl.float32))
-            k = _hopper_dot_acc(w2, vc, tl.zeros((16, 64), tl.float32))
+        def _geom_channel_inputs(  # noqa: ANN202, PLR0913, PLR0917
+            vc_ptr,
+            w1_ptr,
+            w2_ptr,
+            w3_ptr,
+            num_ch: tl.constexpr,
+            hid_ch: tl.constexpr,
+            dim_n: tl.constexpr,
+            n_pad: tl.constexpr,
+        ):
+            # Pad channels and hidden rows to 16 in registers for BF16 tensor cores.
+            # No transposed activation or hidden vector reaches global memory.
+            r = tl.arange(0, 16)
+            d = tl.arange(0, n_pad)
+            vc_mask = (r[:, None] < num_ch) & (d[None, :] < dim_n)
+            vc = tl.load(vc_ptr + r[:, None] * dim_n + d[None, :], vc_mask, 0.0)
+            w12_off = r[:, None] * num_ch + r[None, :]
+            w12_mask = (r[:, None] < hid_ch) & (r[None, :] < num_ch)
+            w1 = tl.load(w1_ptr + w12_off, w12_mask, 0.0).to(tl.bfloat16)
+            w2 = tl.load(w2_ptr + w12_off, w12_mask, 0.0).to(tl.bfloat16)
+            w3_mask = (r[:, None] < num_ch) & (r[None, :] < hid_ch)
+            w3 = tl.load(w3_ptr + r[:, None] * hid_ch + r[None, :], w3_mask, 0.0).to(tl.bfloat16)
+            u = _hopper_dot_acc(w1, vc, tl.zeros((16, n_pad), tl.float32))
+            k = _hopper_dot_acc(w2, vc, tl.zeros((16, n_pad), tl.float32))
             return vc, w1, w2, w3, u, k
 
         @triton.jit
@@ -1125,7 +1137,9 @@ else:
                     vc_tok_base = vc_ptr + tok64 * stride_cn
                     xo_tok_base = x_out_ptr + tok64 * stride_cn
                     if mixed:
-                        _vc, _w1, _w2, w3, u, k = _geom_channel_inputs(vc_tok_base, w1_ptr, w2_ptr, w3_ptr)
+                        _vc, _w1, _w2, w3, u, k = _geom_channel_inputs(
+                            vc_tok_base, w1_ptr, w2_ptr, w3_ptr, num_ch, hid_ch, dim_n, n_pad
+                        )
                     else:
                         u = tl.zeros((h_pad, n_pad), dtype=tl.float32)
                         k = tl.zeros((h_pad, n_pad), dtype=tl.float32)
@@ -1162,9 +1176,10 @@ else:
                     c2 = g2 * ratio
                     z = g1[:, None] * u + c2[:, None] * k
                     if mixed:
-                        dx = _hopper_dot_acc(w3, z.to(tl.bfloat16), tl.zeros((16, 64), tl.float32))
-                        idx = h_offs[:, None] * 64 + n_offs[None, :]
-                        live = h_offs[:, None] < 8
+                        z_live = tl.where(h_mask[:, None], z, 0.0)
+                        dx = _hopper_dot_acc(w3, z_live.to(tl.bfloat16), tl.zeros((16, n_pad), tl.float32))
+                        idx = h_offs[:, None] * dim_n + n_offs[None, :]
+                        live = (h_offs[:, None] < num_ch) & n_mask[None, :]
                         x = tl.load(x_tok_base + idx, live, 0.0)
                         tl.store(xo_tok_base + idx, x + res_alpha * dx, live)
                     else:
@@ -1251,7 +1266,9 @@ else:
                     gx_tok_base = gx_out_ptr + tok64 * stride_cn
                     gvc_tok_base = g_vc_ptr + tok64 * stride_cn
                     if mixed:
-                        _vc, w1, w2, w3, u, k = _geom_channel_inputs(vc_tok_base, w1_ptr, w2_ptr, w3_ptr)
+                        _vc, w1, w2, w3, u, k = _geom_channel_inputs(
+                            vc_tok_base, w1_ptr, w2_ptr, w3_ptr, num_ch, hid_ch, dim_n, n_pad
+                        )
                     else:
                         u = tl.zeros((h_pad, n_pad), dtype=tl.float32)
                         k = tl.zeros((h_pad, n_pad), dtype=tl.float32)
@@ -1294,14 +1311,15 @@ else:
                     z = g1[:, None] * u + c2[:, None] * k
 
                     if mixed:
-                        idx = c_offs[:, None] * 64 + n_offs[None, :]
-                        gx = tl.load(gx_tok_base + idx, c_mask[:, None], 0.0)
-                        z16 = z.to(tl.bfloat16)
-                        dx = _hopper_dot_acc(w3, z16, tl.zeros((16, 64), tl.float32))
+                        idx = c_offs[:, None] * dim_n + n_offs[None, :]
+                        c_live = c_mask[:, None] & n_mask[None, :]
+                        gx = tl.load(gx_tok_base + idx, c_live, 0.0)
+                        z16 = tl.where(h_mask[:, None], z, 0.0).to(tl.bfloat16)
+                        dx = _hopper_dot_acc(w3, z16, tl.zeros((16, n_pad), tl.float32))
                         acc_gra += tl.sum(gx * dx)
                         dy = (gx * res_alpha).to(tl.bfloat16)
                         acc_gw3 = _hopper_dot_acc(dy, tl.trans(z16), acc_gw3)
-                        g_z = _hopper_dot_acc(tl.trans(w3), dy, tl.zeros((16, 64), tl.float32))
+                        g_z = _hopper_dot_acc(tl.trans(w3), dy, tl.zeros((16, n_pad), tl.float32))
                     else:
                         g_z = tl.zeros((h_pad, n_pad), dtype=tl.float32)
                         for c in tl.static_range(num_ch):
@@ -1356,13 +1374,13 @@ else:
                     g_k = c2[:, None] * g_z + g_dot[:, None] * u + (g_nk * inv_nk)[:, None] * k
 
                     if mixed:
-                        du = g_u.to(tl.bfloat16)
-                        dk = g_k.to(tl.bfloat16)
-                        dvc = _hopper_dot_acc(tl.trans(w1), du, tl.zeros((16, 64), tl.float32))
+                        du = tl.where(h_mask[:, None], g_u, 0.0).to(tl.bfloat16)
+                        dk = tl.where(h_mask[:, None], g_k, 0.0).to(tl.bfloat16)
+                        dvc = _hopper_dot_acc(tl.trans(w1), du, tl.zeros((16, n_pad), tl.float32))
                         dvc = _hopper_dot_acc(tl.trans(w2), dk, dvc)
-                        tl.store(gvc_tok_base + idx, dvc, c_mask[:, None])
+                        tl.store(gvc_tok_base + idx, dvc, c_live)
                         for ch in tl.static_range(num_ch):
-                            vc_c = tl.load(vc_tok_base + ch * 64 + n_offs).to(tl.float32)
+                            vc_c = tl.load(vc_tok_base + ch * dim_n + n_offs, mask=n_mask, other=0.0).to(tl.float32)
                             dw1 = tl.sum(du.to(tl.float32) * vc_c[None, :], axis=1)
                             dw2 = tl.sum(dk.to(tl.float32) * vc_c[None, :], axis=1)
                             acc_gw1 += tl.where(c_offs[None, :] == ch, dw1[:, None], 0.0)
@@ -3196,7 +3214,7 @@ def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
         has_dg=int(has_dg),
         tok_blk=tok_blk,
         mixed=mixed,
-        num_warps=2 if mixed else 4,
+        num_warps=(4 if n_pad > 64 else 2) if mixed else 4,
         enable_fp_fusion=mixed,
     )
     return x_out, cos_out, nu_out

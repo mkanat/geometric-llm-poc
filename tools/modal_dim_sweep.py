@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import cast
@@ -23,9 +25,19 @@ from typing import cast
 import modal
 import torch
 
+from aro import kernels
 from aro.data.scaling_corpus import atomic_write_json
+from aro.kernels import (
+    aro_runtime_mode,
+    fast_hopper_mode,
+    geom_block_fusion_mode,
+    get_triton_launch_counts,
+    reset_triton_launch_counts,
+)
+from aro.layers import AROLayerConfig, GeometricEquivariantBlock
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.models.checkpoint import load_checkpoint
+from aro.nn_utils import backward_loss, peak_vram_mib, reset_peak_vram, seed_all
 from aro.train import modal_train as mt
 from aro.train.scaling_runner import ScalingJobSpec
 from aro.train.train_lm import measure_lm_sim_invariance
@@ -95,6 +107,18 @@ def build_sweep_arms(*, vocab_size: int = 49_152, eod_token_id: int = 0) -> dict
         "E": (
             "scalar1024_8x64_8L",
             _cfg(c=8, n=64, k=64, layers=8, scalar=1024, ffn=3968, m_head=128),
+        ),
+        "H8": (
+            "hybrid_6x128_d1024_8L",
+            _cfg(c=6, n=128, k=128, layers=8, scalar=1024, ffn=3456, m_head=128),
+        ),
+        "H10": (
+            "hybrid_6x128_d1024_10L",
+            _cfg(c=6, n=128, k=128, layers=10, scalar=1024, ffn=2560, m_head=128),
+        ),
+        "H11": (
+            "hybrid_6x128_d1024_11L",
+            _cfg(c=6, n=128, k=128, layers=11, scalar=1024, ffn=2240, m_head=128),
         ),
     }
 
@@ -289,6 +313,199 @@ def _verify_local() -> None:
         )
 
 
+def _run_geom_mode(  # noqa: PLR0913
+    blk: GeometricEquivariantBlock,
+    x0: torch.Tensor,
+    s0: torch.Tensor,
+    gx: torch.Tensor,
+    gs: torch.Tensor,
+    *,
+    mode: str,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], dict[str, int]]:
+    x = x0.clone().requires_grad_()
+    s = s0.clone().requires_grad_()
+    reset_triton_launch_counts()
+    if mode == "ref":
+        with aro_runtime_mode("reference"):
+            xo, so = blk.forward(x, s)
+            assert so is not None  # noqa: S101
+            backward_loss((xo * gx).sum() + (so * gs).sum())
+    elif mode == "fallback":
+        with fast_hopper_mode(), geom_block_fusion_mode(enabled=False):
+            xo, so = blk.forward(x, s)
+            assert so is not None  # noqa: S101
+            backward_loss((xo * gx).sum() + (so * gs).sum())
+    else:
+        with fast_hopper_mode(), geom_block_fusion_mode(enabled=True):
+            xo, so = blk.forward(x, s)
+            assert so is not None  # noqa: S101
+            backward_loss((xo * gx).sum() + (so * gs).sum())
+    grads: dict[str, torch.Tensor] = {"x": cast("torch.Tensor", x.grad), "s": cast("torch.Tensor", s.grad)}
+    for name, p in blk.named_parameters():
+        grads[name] = cast("torch.Tensor", p.grad)
+    return xo.detach(), so.detach(), grads, get_triton_launch_counts()
+
+
+def _verify_geom_shape_parity(num_ch: int, hid_ch: int, dim: int, dev: torch.device) -> dict[str, object]:  # noqa: PLR0914
+    seed_all(404 + num_ch * 17 + dim)
+    cfg = AROLayerConfig(
+        num_channels=num_ch,
+        n_heads=2,
+        head_channels=max(1, num_ch // 2),
+        hidden_channels=hid_ch,
+        scalar_dim=32,
+        scalar_mult=2,
+        causal=True,
+        gate_mode="algebraic",
+        scalar_ffn_activation="rational_silu",
+    )
+    blk_ref = GeometricEquivariantBlock(cfg).to(dev)
+    blk_fb = GeometricEquivariantBlock(cfg).to(dev)
+    blk_tri = GeometricEquivariantBlock(cfg).to(dev)
+    _ = blk_fb.load_state_dict(blk_ref.state_dict())
+    _ = blk_tri.load_state_dict(blk_ref.state_dict())
+
+    x0 = torch.randn(4, 32, num_ch, dim, device=dev) * 0.5
+    _ = x0[(0, 0)].zero_()
+    x0[(0, 1)] = x0[(0, 2)]
+    s0 = torch.randn(4, 32, 32, device=dev)
+    gx = torch.randn_like(x0)
+    gs = torch.randn_like(s0)
+
+    xo_r, so_r, g_r, _ = _run_geom_mode(blk_ref, x0, s0, gx, gs, mode="ref")
+    xo_fb, so_fb, g_fb, c_fb = _run_geom_mode(blk_fb, x0, s0, gx, gs, mode="fallback")
+    xo_t, so_t, g_t, c_t = _run_geom_mode(blk_tri, x0, s0, gx, gs, mode="triton")
+    if c_t["geom_block_fwd"] != 1 or c_t["geom_block_bwd"] != 1 or c_fb["geom_block_fwd"] != 0:
+        raise RuntimeError(f"Unexpected launch counts for {(num_ch, hid_ch, dim)}: tri={c_t}, fb={c_fb}")
+    all_finite = all(bool(torch.isfinite(v).all()) for v in (xo_t, so_t, *g_t.values()))
+    if not all_finite:
+        raise RuntimeError(f"Non-finite values in fused geom block for {(num_ch, hid_ch, dim)}")
+    return {
+        "shape": f"{num_ch}x{hid_ch}x{dim}",
+        "launches_fwd_bwd": [c_t["geom_block_fwd"], c_t["geom_block_bwd"]],
+        "max_out_vs_ref": round(
+            float(max((xo_t - xo_r).abs().max().item(), (so_t - so_r).abs().max().item())), 6
+        ),
+        "max_out_vs_fb": round(
+            float(max((xo_t - xo_fb).abs().max().item(), (so_t - so_fb).abs().max().item())), 6
+        ),
+        "max_grad_vs_ref": round(max(float((g_t[k] - g_r[k]).abs().max().item()) for k in g_r), 6),
+        "max_grad_vs_fb": round(max(float((g_t[k] - g_fb[k]).abs().max().item()) for k in g_fb), 6),
+        "all_finite": all_finite,
+    }
+
+
+@app.function(
+    image=_image,
+    gpu="H100",
+    cpu=mt.DEFAULT_CPU_CORES,
+    memory=int(mt.DEFAULT_MEMORY_GIB * 1024),
+    timeout=1800,
+    retries=0,
+    min_containers=0,
+    scaledown_window=2,
+    volumes={
+        mt.REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
+        mt.REMOTE_RUNS_MOUNT: _runs_vol,
+    },
+)
+def verify_and_bench_geom_ffn(corpus_subdir: str) -> dict[str, object]:  # noqa: PLR0914
+    """Verify (8,16,64)/(6,12,128)/(4,8,128) fused geom FFN parity and benchmark C/H10/H8 on H100."""
+    dev = torch.device("cuda")
+    parity_rows = [
+        _verify_geom_shape_parity(num_ch, hid_ch, dim, dev)
+        for num_ch, hid_ch, dim in ((8, 16, 64), (6, 12, 128), (4, 8, 128))
+    ]
+
+    # Benchmark full training step throughput & peak VRAM on real sota_v4_21b L=512 batches.
+    all_arms = build_sweep_arms()
+    bench_cases: tuple[tuple[str, bool], ...] = (
+        ("C", False),
+        ("C", True),
+        ("H10", True),
+        ("H8", True),
+    )
+    orig_dims = kernels._HOPPER_GEOM_BLOCK_DIMS  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+    bench_rows: list[dict[str, object]] = []
+    with tempfile.TemporaryDirectory() as tmp_out:
+        for arm_key, fused_flag in bench_cases:
+            label, cfg = all_arms[arm_key]
+            tag = "fused" if fused_flag else "unfused"
+            torch.cuda.empty_cache()
+            _ = reset_peak_vram(dev)
+            reset_triton_launch_counts()
+            t0 = time.perf_counter()
+            spec = ScalingJobSpec(
+                run_name=f"bench_geom_{arm_key}_{tag}",
+                model_kind="aro",
+                model_cfg=asdict(cfg),
+                corpus_subdir=corpus_subdir,
+                corpus_phase="main",
+                target_steps=40,
+                segment_steps=40,
+                microbatch_size=64,
+                grad_accum_steps=2,
+                seq_len=512,
+                peak_lr=5.0e-3,
+                min_lr=5.0e-4,
+                warmup_steps=10,
+                cooldown_start_step=None,
+                cooldown_steps=0,
+                weight_decay=0.05,
+                emb_weight_decay=0.0,
+                optimizer_mode="muon_adamw",
+                beta2=0.95,
+                grad_clip=1.0,
+                precision="fp32",
+                seed=42,
+                batch_reader_mode="strided",
+                resume_from=None,
+                reset_data_cursor=False,
+                milestone_steps=(),
+                eval_every=40,
+                eval_batches=2,
+                use_cuda_graph=True,
+                use_compile=False,
+                fast_hopper=True,
+                gpu="H100",
+            )
+            kernels._HOPPER_GEOM_BLOCK_DIMS = orig_dims if fused_flag else frozenset({(8, 16, 64)})  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            try:
+                res = mt.run_modal_scaling_segment.local(
+                    asdict(spec),
+                    data_root=mt.REMOTE_DATA_MOUNT,
+                    output_root=tmp_out,
+                    device="cuda",
+                    commit_volume=False,
+                )
+            finally:
+                kernels._HOPPER_GEOM_BLOCK_DIMS = orig_dims  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            counts = get_triton_launch_counts()
+            hist = cast("list[dict[str, object]]", res.get("history", []))
+            steady_tps = float(cast("float", hist[-1].get("tokens_per_sec", res["tokens_per_sec"]))) if hist else 0.0
+            bench_rows.append(
+                {
+                    "arm": arm_key,
+                    "label": label,
+                    "geom_fused": fused_flag,
+                    "num_params": res["num_params"],
+                    "steady_tok_per_s": round(steady_tps, 1),
+                    "amort_tok_per_s": round(float(cast("float", res["tokens_per_sec"])), 1),
+                    "peak_vram_gib": round(float(cast("float", res["peak_vram_mib"])) / 1024.0, 2),
+                    "dev_bpb_40": round(float(cast("float", res["final_dev_bpb"])), 5),
+                    "geom_fwd_launches": counts["geom_block_fwd"],
+                    "geom_bwd_launches": counts["geom_block_bwd"],
+                    "elapsed_s": round(time.perf_counter() - t0, 1),
+                }
+            )
+    return {
+        "gpu": torch.cuda.get_device_name(dev),
+        "peak_vram_mib_end": round(peak_vram_mib(dev), 1),
+        "parity": parity_rows,
+        "bench": bench_rows,
+    }
+
+
 @app.local_entrypoint()
 def main(  # noqa: PLR0913
     *,
@@ -299,8 +516,15 @@ def main(  # noqa: PLR0913
     cooldown_steps: int = 500,
     peak_lr: float = 5.0e-3,
     warmup_steps: int = 500,
+    bench_fused: bool = False,
 ) -> None:
     """Launch all selected ARO dimension-sweep arms in parallel on Modal H100."""
+    if bench_fused:
+        rep = verify_and_bench_geom_ffn.remote(corpus_subdir)
+        out_path = Path("tmp/geom_ffn_6x128_bench.json")
+        _ = atomic_write_json(out_path, rep)
+        _ = sys.stdout.write(f"[bench_fused] {json.dumps(rep, indent=2)}\n")
+        return
     all_arms = build_sweep_arms()
     chosen = [a.strip().upper() for a in arms.split(",") if a.strip()]
     for key in chosen:

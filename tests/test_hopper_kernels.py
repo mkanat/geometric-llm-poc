@@ -1592,3 +1592,81 @@ def test_vocab_nll_backward_follows_forward_mode() -> None:
     outside = torch.autograd.grad(loss_out, leaves_out)
     assert torch.equal(loss_in, loss_out)
     assert all(map(torch.equal, inside, outside, strict=True))
+
+
+@pytest.mark.skipif(not _CUDA_TRITON, reason="Requires CUDA+Triton")
+@pytest.mark.parametrize("shape", [(8, 16, 64), (6, 12, 128), (4, 8, 128)])
+def test_fast_hopper_geom_block_generalized_shapes(  # noqa: PLR0914
+    shape: tuple[int, int, int],
+) -> None:
+    """Fused mixed Hopper geometric FFN supports (8,16,64), (6,12,128), and (4,8,128)."""
+    num_ch, hid_ch, dim = shape
+    seed_all(404 + num_ch * 17 + dim)
+    dev = _triton_device()
+    cfg = AROLayerConfig(
+        num_channels=num_ch,
+        n_heads=2,
+        head_channels=max(1, num_ch // 2),
+        hidden_channels=hid_ch,
+        scalar_dim=32,
+        scalar_mult=2,
+        causal=True,
+        gate_mode="algebraic",
+        scalar_ffn_activation="rational_silu",
+    )
+    blk_ref = GeometricEquivariantBlock(cfg).to(dev)
+    blk_fb = GeometricEquivariantBlock(cfg).to(dev)
+    blk_fast = GeometricEquivariantBlock(cfg).to(dev)
+    _ = blk_fb.load_state_dict(blk_ref.state_dict())
+    _ = blk_fast.load_state_dict(blk_ref.state_dict())
+
+    x0 = torch.randn(2, 13, num_ch, dim, device=dev) * 0.5
+    # Include a zero-norm token and a repeated/collinear token to stress guards.
+    _ = x0[(0, 0)].zero_()
+    x0[(0, 1)] = x0[(0, 2)]
+    s0 = torch.randn(2, 13, 32, device=dev)
+    gx = torch.randn_like(x0)
+    gs = torch.randn_like(s0)
+
+    def _run(
+        blk: GeometricEquivariantBlock, *, mode: str
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, int]]:
+        x = x0.clone().requires_grad_()
+        s = s0.clone().requires_grad_()
+        reset_triton_launch_counts()
+        if mode == "ref":
+            with aro_runtime_mode("reference"):
+                xo, so = blk.forward(x, s)
+                assert so is not None
+                backward_loss((xo * gx).sum() + (so * gs).sum())
+        else:
+            with kernels.fast_hopper_mode(), geom_block_fusion_mode(enabled=(mode == "fast")):
+                xo, so = blk.forward(x, s)
+                assert so is not None
+                backward_loss((xo * gx).sum() + (so * gs).sum())
+        assert x.grad is not None
+        assert s.grad is not None
+        return xo, so, x.grad, s.grad, get_triton_launch_counts()
+
+    xo_ref, so_ref, _, _, _ = _run(blk_ref, mode="ref")
+    xo_fb, so_fb, xg_fb, sg_fb, fb_counts = _run(blk_fb, mode="fb")
+    xo_fast, so_fast, xg_fast, sg_fast, counts = _run(blk_fast, mode="fast")
+
+    assert (fb_counts["geom_block_fwd"], fb_counts["geom_block_bwd"]) == (0, 0)
+    assert (counts["geom_block_fwd"], counts["geom_block_bwd"]) == (1, 1)
+    assert all(bool(torch.isfinite(t).all()) for t in (xo_fast, so_fast, xg_fast, sg_fast))
+    # Tight parity against the same-precision BF16 fallback path.
+    torch.testing.assert_close(xo_fast, xo_fb, rtol=1e-2, atol=5e-3)
+    torch.testing.assert_close(so_fast, so_fb, rtol=1e-2, atol=5e-3)
+    torch.testing.assert_close(xg_fast, xg_fb, rtol=2e-2, atol=1e-2)
+    torch.testing.assert_close(sg_fast, sg_fb, rtol=2e-2, atol=1e-2)
+    # Mixed BF16 vs strict FP32 reference output parity.
+    torch.testing.assert_close(xo_fast, xo_ref, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(so_fast, so_ref, rtol=3e-2, atol=3e-2)
+    for (name, p_fb), (_, p_fast) in zip(
+        blk_fb.named_parameters(), blk_fast.named_parameters(), strict=True
+    ):
+        assert p_fb.grad is not None, name
+        assert p_fast.grad is not None, name
+        assert torch.isfinite(p_fast.grad).all(), name
+        torch.testing.assert_close(p_fast.grad, p_fb.grad, rtol=2e-2, atol=1e-2, msg=name)

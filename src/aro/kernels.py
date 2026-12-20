@@ -115,8 +115,14 @@ _MASK_MODE_TO_INT: dict[GapMaskMode, int] = {
     "strict_past": 2,
 }
 _FALLBACK_DIST_CHUNK_ELEMS = 8_000_000
-# The only `(channels, hidden channels, N)` the fused geometric FFN accepts under `fast_hopper_mode`.
-_HOPPER_GEOM_BLOCK_DIMS = (8, 16, 64)
+# `(channels, hidden channels, N)` shapes accepted by the fused geometric FFN under `fast_hopper_mode`.
+_HOPPER_GEOM_BLOCK_DIMS: frozenset[tuple[int, int, int]] = frozenset(
+    {
+        (8, 16, 64),
+        (6, 12, 128),
+        (4, 8, 128),
+    }
+)
 
 _TORCH_C_MOD = importlib.import_module("torch._C")
 _INCREMENT_VERSION_FN = cast(
@@ -1510,7 +1516,7 @@ def can_use_geom_block_fusion(x: Tensor, *, num_ch: int, hid_ch: int, dim_n: int
     """Return whether `x` is eligible for fused Triton `GeometricEquivariantBlock`."""
     return (
         get_geom_block_fusion()
-        and (not fast_hopper_enabled() or (num_ch, hid_ch, dim_n) == _HOPPER_GEOM_BLOCK_DIMS)
+        and (not fast_hopper_enabled() or (num_ch, hid_ch, dim_n) in _HOPPER_GEOM_BLOCK_DIMS)
         and _can_use_triton_fp32_cuda(x)
         and x.numel() > 0
         and num_ch <= 16

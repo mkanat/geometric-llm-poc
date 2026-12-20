@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from aro.inference import StaticInferenceSession
+from aro.kernels import fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
@@ -279,3 +280,11 @@ def test_batched_eod_prefill_mixed_batch_and_stale_session_rejection() -> None:
         _ = sess.forward_tail_probs(ids, n_tail=1)
     with pytest.raises(RuntimeError, match="Model parameters changed"):
         _ = sess.prefill(ids[:, :4], max_capacity=8)
+
+    # StaticInferenceSession rejects execution inside fast_hopper_mode().
+    fresh = StaticInferenceSession(model)
+    with fast_hopper_mode():
+        with pytest.raises(RuntimeError, match="reference mode"):
+            _ = StaticInferenceSession(model)
+        with pytest.raises(RuntimeError, match="reference mode"):
+            _ = fresh.forward_tail_probs(ids, n_tail=1)

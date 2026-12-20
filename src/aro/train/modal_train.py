@@ -201,8 +201,10 @@ def run_modal_scaling_segment(
                         "kind": spec.model_kind,
                         "cfg": spec.model_cfg,
                         "mb": spec.microbatch_size,
+                        "accum": spec.grad_accum_steps,
                         "seq": spec.seq_len,
                         "prec": spec.precision,
+                        "fast_hopper": spec.fast_hopper,
                     },
                     sort_keys=True,
                 ).encode("utf-8")

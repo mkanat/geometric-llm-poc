@@ -178,8 +178,8 @@ def test_next_packed_batch_reads_sequential_windows_and_wraps() -> None:
 
     xb_w, yb_w, cur_w = next_packed_batch(data, 15, batch_size=2, seq_len=4)
     assert cur_w == 23
-    assert _rows(xb_w) == [[15, 16, 17, 18], [0, 1, 2, 3]]
-    assert _rows(yb_w) == [[16, 17, 18, 0], [1, 2, 3, 4]]
+    assert _rows(xb_w) == [[15, 16, 17, 18], [19, 0, 1, 2]]
+    assert _rows(yb_w) == [[16, 17, 18, 19], [0, 1, 2, 3]]
     with pytest.raises(ValueError, match="need at least"):
         _ = next_packed_batch(data[:4], 0, batch_size=2, seq_len=4)
 

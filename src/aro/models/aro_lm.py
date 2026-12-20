@@ -321,7 +321,9 @@ class AROLanguageModel(nn.Module):
     _compiled_layer_fns: list[Callable[..., tuple[Tensor, Tensor]]] | None
     _compiled_readout_fn: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor] | None
     _compiled_loss_fn: Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor], bool], Tensor] | None
-    _cached_session: tuple[tuple[tuple[int, int], ...], StaticInferenceSession] | None
+    _cached_session: (
+        tuple[tuple[tuple[int, int, torch.device, torch.dtype], ...], StaticInferenceSession] | None
+    )
     layers: nn.ModuleList
     readout: _SpatialFrameReadout
     log_gamma: nn.Parameter
@@ -349,9 +351,9 @@ class AROLanguageModel(nn.Module):
         self.readout = _SpatialFrameReadout(cfg.num_channels, frame_dim, cfg.scalar_dim)
         self.log_gamma = nn.Parameter(torch.tensor(inv_alg_positive(16.0)))
 
-    def param_versions(self) -> tuple[tuple[int, int], ...]:
-        """Return `(id(p), p._version)` across all parameters to detect in-place weight mutations."""
-        return tuple((id(p), int(p._version)) for p in self.parameters())  # noqa: SLF001
+    def param_versions(self) -> tuple[tuple[int, int, torch.device, torch.dtype], ...]:
+        """Return `(id, _version, device, dtype)` across all parameters to detect mutations or moves."""
+        return tuple((id(p), int(p._version), p.device, p.dtype) for p in self.parameters())  # noqa: SLF001
 
     @property
     def aro_layers(self) -> tuple[AROLayer, ...]:

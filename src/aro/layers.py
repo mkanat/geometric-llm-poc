@@ -165,7 +165,7 @@ def apply_channel_matrix(weight: Tensor, x: Tensor) -> Tensor:
 
 
 def _scalar_residual(s: Tensor, alpha: Tensor, update: Tensor) -> Tensor:
-    """Round only the stored scalar stream under fast Hopper; spatial points keep FP32."""
+    """Round the stored scalar residual stream to BF16 under fast Hopper; spatial stream stays FP32."""
     if fast_hopper_enabled() and s.dtype in {torch.float32, torch.bfloat16}:
         return (s.float() + alpha * update.float()).bfloat16()
     return s + alpha.to(s.dtype) * update
@@ -452,13 +452,10 @@ class MetricGapAttention(nn.Module):
         )
 
         valid = cached_causal_mask(seq_len, x.device)
-        same: Tensor | None = None
         if starts is not None:
             same = starts[:, None, :, None] == starts[:, None, None, :]
             valid = same & valid
         alpha = self.radial_kernel.weights(d2_hat, valid, beta=beta_1d)
-        if same is not None:
-            d2_hat = d2_hat.masked_fill(~same, 0.0)
 
         v_agg_flat = (
             mixed_attention_product(alpha, v_flat) - v_flat
@@ -519,7 +516,9 @@ class _ScalarFFNBranch(nn.Module):
         if fast_hopper_enabled() and s_normed.dtype == torch.float32:
             s_ff = try_bf16_rational_ffn(s_in, self.s_w12.weight, self.s_w3.weight)
             if s_ff is None:
-                gated = rational_swiglu_packed(scalar_projection(s_in, self.s_w12.weight))
+                # Match `_BF16RationalFFN`'s BF16 gate input rounding on fallback.
+                ab_16 = scalar_projection(s_in, self.s_w12.weight, bf16_output=True)
+                gated = rational_swiglu_packed(ab_16.float())
                 s_ff = scalar_projection(gated, self.s_w3.weight, bf16_output=True)
         else:
             gated = rational_swiglu_packed(self.s_w12.forward(s_in))

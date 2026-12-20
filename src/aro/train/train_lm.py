@@ -54,11 +54,11 @@ def next_packed_batch(
     if total < needed:
         raise ValueError(f"Packed dataset has {total} tokens, need at least {needed}")
     step_span = batch_size * seq_len
-    start = cursor % (total - 1)
+    start = cursor % total
     if start + needed <= total:
         flat = data[start : start + needed].to(torch.long)
     else:
-        first = data[start : total - 1].to(torch.long)
+        first = data[start:total].to(torch.long)
         rem = needed - first.shape[0]
         flat = torch.cat([first, data[:rem].to(torch.long)], dim=0)
     xb = flat[:-1].view(batch_size, seq_len)
@@ -284,7 +284,7 @@ class StridedBlockReader:
         The ordered pairs within a stream and total targets per update survive.
         Update order changes within each group. Use complete groups only and
         bind the interval, length and actual batch in a separate fork receipt.
-        This does not reset state at EOD or implement document masking.
+        Document isolation is handled by the model's `eod_token_id` masking.
         """
         if not start_update <= global_update < end_update:
             raise IndexError("Update outside the long-context interval")
@@ -546,6 +546,7 @@ class CudaGraphStepRunner:
     _first_graph: torch.cuda.CUDAGraph
     _accum_graph: torch.cuda.CUDAGraph | None
     _grad_accum_steps: int
+    _captured_grads: tuple[tuple[Tensor, Tensor], ...]
 
     def __init__(
         self,
@@ -605,6 +606,14 @@ class CudaGraphStepRunner:
         else:
             self._accum_graph = None
             self._static_accum_loss = None
+        # Bind each parameter's captured gradient buffer so a later `opt.zero_grad(set_to_none=True)`
+        # fails loudly instead of silently orphaning captured backward writes.
+        self._captured_grads = tuple(
+            (p, p.grad)
+            for group in opt.param_groups
+            for p in cast("list[Tensor]", group["params"])
+            if p.grad is not None
+        )
 
     def _copy_inputs(self, xb: Tensor, yb: Tensor) -> None:
         # Stage host batches through an event-guarded ring of pinned buffers so H2D copies
@@ -632,8 +641,17 @@ class CudaGraphStepRunner:
         self._pin_events[slot].record(torch.cuda.current_stream(self._static_xb.device))
         self._pin_used[slot] = True
 
+    def _verify_captured_grads(self) -> None:
+        for param, expected_grad in self._captured_grads:
+            if param.grad is not expected_grad:
+                raise RuntimeError(
+                    "Captured CUDA Graph gradient buffer was detached (e.g. by opt.zero_grad(set_to_none=True)); "
+                    + "do not call opt.zero_grad() after CudaGraphStepRunner capture"
+                )
+
     def forward_backward(self, xb: Tensor, yb: Tensor) -> Tensor:
         """Copy single batch into static GPU buffers, replay captured forward+backward, return loss."""
+        self._verify_captured_grads()
         self._copy_inputs(xb, yb)
         self._first_graph.replay()
         return self._static_first_loss.detach()

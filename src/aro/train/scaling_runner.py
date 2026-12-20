@@ -134,7 +134,7 @@ class ScalingJobSpec:
 
     @property
     def resolved_aux_seed(self) -> int:
-        """Resolved auxiliary/recursive initialization seed (`3000 + seed` by default)."""
+        """Legacy auxiliary initialization seed retained for payload compatibility (`3000 + seed`)."""
         return 3000 + self.seed if self.aux_seed is None else self.aux_seed
 
     def to_payload(self) -> dict[str, object]:
@@ -270,17 +270,18 @@ def copy_aro_body_weights(src: AROLanguageModel, dst: AROLanguageModel) -> None:
 
 def init_scaling_model(spec: ScalingJobSpec) -> AROLanguageModel:
     """Instantiate an ARO model with separated RNG streams so `N` never shifts body init."""
-    # Build a minimal-N reference for backbone weights using `resolved_body_seed` so
-    # varying `spatial_dim` preserves bitwise-identical initial body weights whenever `K` is fixed.
+    # Seed backbone weights from `resolved_body_seed` at `spatial_dim == resolved_frame_dim`
+    # so varying `spatial_dim` preserves bitwise-identical initial body weights whenever `K` is fixed.
     cfg = AROLMConfig.from_dict(spec.model_cfg)
-    ref_cfg = dict(spec.model_cfg)
-    ref_cfg["spatial_dim"] = cfg.resolved_frame_dim
     seed_all(spec.resolved_body_seed)
-    body_ref = AROLanguageModel(AROLMConfig.from_dict(ref_cfg))
-
-    seed_all(spec.resolved_aux_seed)
-    model_aro = AROLanguageModel(cfg)
-    copy_aro_body_weights(body_ref, model_aro)
+    if cfg.spatial_dim == cfg.resolved_frame_dim:
+        model_aro = AROLanguageModel(cfg)
+    else:
+        ref_cfg = dict(spec.model_cfg)
+        ref_cfg["spatial_dim"] = cfg.resolved_frame_dim
+        body_ref = AROLanguageModel(AROLMConfig.from_dict(ref_cfg))
+        model_aro = AROLanguageModel(cfg)
+        copy_aro_body_weights(body_ref, model_aro)
 
     emb_gen = torch.Generator(device="cpu").manual_seed(spec.resolved_emb_seed)
     with torch.no_grad():
@@ -433,6 +434,13 @@ def _restore_resume_state(
         raise ValueError(
             f"Resume checkpoint batch_reader_mode={saved_reader!r} != {spec.batch_reader_mode!r}"
         )
+    saved_model_cfg = raw.get("model_config")
+    if isinstance(saved_model_cfg, dict):
+        restored_cfg = AROLMConfig.from_dict(cast("dict[str, object]", saved_model_cfg))
+        if restored_cfg != rt.model.cfg:
+            raise ValueError(
+                f"Resume checkpoint model_config {restored_cfg} != current {rt.model.cfg}"
+            )
     _ = rt.model.load_state_dict(cast("dict[str, Tensor]", raw["model_state"]))
     rt.opt.load_state_dict(cast("dict[str, object]", raw["optimizer_state"]))
     ensure_adamw_fused_flag(rt.opt, expected_fused=rt.expected_fused)

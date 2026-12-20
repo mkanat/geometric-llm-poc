@@ -30,7 +30,12 @@ from aro.geometry import (
     time_ruler_matrix,
     work_float_dtype,
 )
-from aro.kernels import document_center, document_mean, scalar_projection
+from aro.kernels import (
+    document_center,
+    document_mean,
+    fast_hopper_enabled,
+    scalar_projection,
+)
 from aro.layers import REF_SCALE_WEIGHT
 from aro.nn_utils import sample_from_probs
 
@@ -69,7 +74,7 @@ class _AROModelProto(Protocol):
     @property
     def aro_layers(self) -> tuple[AROLayer, ...]: ...
 
-    def param_versions(self) -> tuple[tuple[int, int], ...]: ...
+    def param_versions(self) -> tuple[tuple[int, int, torch.device, torch.dtype], ...]: ...
 
     def encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor: ...
 
@@ -297,12 +302,16 @@ class StaticInferenceSession:
     frame_disp_mat: Tensor
     readout_gamma: Tensor
     eod_token_id: int | None
-    _param_versions: tuple[tuple[int, int], ...]
+    _param_versions: tuple[tuple[int, int, torch.device, torch.dtype], ...]
     _compiled_layers: tuple[Callable[..., tuple[Tensor, Tensor]], ...] | None
 
     @torch.inference_mode()
     def __init__(self, model: _AROModelProto) -> None:
         """Freeze static vocabulary, spatial-frame, readout, and per-layer constants for `model`."""
+        if fast_hopper_enabled():
+            raise RuntimeError(
+                "StaticInferenceSession requires strict reference mode; exit fast_hopper_mode() first"
+            )
         self.model = model
         self._param_versions = model.param_versions()
         self.eod_token_id = model.cfg.eod_token_id
@@ -325,7 +334,11 @@ class StaticInferenceSession:
         self._compiled_layers = None
 
     def _verify_model_unmodified(self) -> None:
-        """Reject use after model parameters were mutated in place or re-bound."""
+        """Reject use under `fast_hopper_mode` or after model parameters were mutated/moved."""
+        if fast_hopper_enabled():
+            raise RuntimeError(
+                "StaticInferenceSession requires strict reference mode; exit fast_hopper_mode() first"
+            )
         if self.model.param_versions() != self._param_versions:
             raise RuntimeError(
                 "Model parameters changed after StaticInferenceSession was constructed; "
@@ -478,10 +491,10 @@ class StaticInferenceSession:
         l_stat: _LayerStaticCache,
         l_st: _LayerDecodeState,
         x_s: tuple[Tensor, Tensor],
-        doc_ctx: tuple[Tensor, Tensor, Tensor, Tensor],
+        doc_ctx: tuple[Tensor, Tensor, Tensor],
     ) -> tuple[Tensor, Tensor]:
         x, s = x_s
-        starts, same_doc, valid_mask, in_last_doc = doc_ctx
+        starts, valid_mask, in_last_doc = doc_ctx
         attn = layer.attn
         bsz, seq_len = x.shape[0], x.shape[1]
         x_origin = anchor_to_starts(x, starts, time_dim=1)
@@ -523,7 +536,6 @@ class StaticInferenceSession:
             mask=valid_mask,
             assume_nonempty_rows=True,
         )
-        d2_hat = d2_hat.masked_fill(~same_doc, 0.0)
         return _aggregate_attn_outputs(
             attn, l_st, (x, s), (v_flat, v_flat), (alpha, d2_hat), is_prefill=True
         )
@@ -732,7 +744,7 @@ class StaticInferenceSession:
         same_doc = starts[:, None, :, None] == starts[:, None, None, :]
         valid_mask = same_doc & cached_causal_mask(prompt_len, prompt_ids.device)
         in_last_doc = state.pos_range[:prompt_len].unsqueeze(0) >= last_start.unsqueeze(-1)
-        doc_ctx = (starts, same_doc, valid_mask, in_last_doc)
+        doc_ctx = (starts, valid_mask, in_last_doc)
         x = self.emb[prompt_ids]
         s = self.init_scalar_table[prompt_ids]
         for layer, l_stat, l_st in zip(

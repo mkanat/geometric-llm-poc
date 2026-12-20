@@ -311,12 +311,13 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         adamw_betas: tuple[float, float] = (0.9, 0.999),
         adamw_weight_decay: float = 0.05,
         use_fused_adamw: bool = True,
+        batched_muon: bool = False,
     ) -> None:
         """Initialize paired `torch.optim.Muon` and `AdamW` sub-optimizers."""
         muon_ctor = cast("Callable[..., torch.optim.Optimizer]", getattr(torch.optim, "Muon"))  # noqa: B009
         nonempty_muon = [g for g in muon_groups if cast("Sequence[Tensor]", g["params"])]
         nonempty_adam = [g for g in adamw_groups if cast("Sequence[Tensor]", g["params"])]
-        self.batched_muon = fast_hopper_enabled()
+        self.batched_muon = batched_muon
         self.muon = (
             muon_ctor(
                 nonempty_muon,
@@ -472,6 +473,7 @@ def _build_muon_adamw_optimizer(
         adamw_betas=oc.betas,
         adamw_weight_decay=oc.weight_decay,
         use_fused_adamw=oc.use_fused,
+        batched_muon=fast_hopper_enabled(),
     )
 
 

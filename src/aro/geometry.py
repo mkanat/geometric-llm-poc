@@ -109,8 +109,6 @@ def prewarm_static_geometry_cache(
     work_dtype = work_float_dtype(dtype)
     _ = cached_eye_bool(seq_len, dev)
     _ = cached_causal_mask(seq_len, dev)
-    _ = cached_arange_1(seq_len, dev, dtype)
-    _ = cached_arange_1(seq_len, dev, work_dtype)
     _ = time_ruler_matrix(seq_len, device=dev, dtype=work_dtype)
 
 

@@ -129,6 +129,7 @@ py_test(
     deps = [
         ":invariant_checks",
         "//src/aro:inference",
+        "//src/aro:kernels",
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
         "//src/aro/models:checkpoint",

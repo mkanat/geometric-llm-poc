@@ -1363,6 +1363,8 @@ def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
     h_pad = max(16, int(triton.next_power_of_2(hid_ch)))
     n_pad = max(16, int(triton.next_power_of_2(dim_n)))
     mixed = vc_3d.dtype == torch.bfloat16
+    if mixed and h_pad != 16:
+        raise ValueError(f"Mixed geom_equiv_block kernel requires h_pad == 16, got {h_pad}")
     tok_blk = 1 if mixed else 8
     x_out = torch.empty_like(x_3d)
     cos_out = x_3d.new_empty((n_tok, hid_ch))
@@ -1411,6 +1413,8 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
     n_pad = max(16, int(triton.next_power_of_2(dim_n)))
     mixed = vc_3d.dtype == torch.bfloat16
     if mixed:
+        if h_pad != 16:
+            raise ValueError(f"Mixed geom_equiv_block kernel requires h_pad == 16, got {h_pad}")
         c_pad = 16
     # Accumulate four tokens locally to quarter the FP32 parameter partials.
     tok_blk = 4 if mixed else 16
@@ -1641,6 +1645,8 @@ def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     """Launch staged Hopper causal bipolar algebraic attention forward."""
     u_c, r_pos, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s = inputs
     bsz, n_heads, seq_len, _ = sv.shape
+    if seq_len > 2048:
+        raise ValueError(f"Staged Hopper attention supports seq_len <= 2048, got {seq_len}")
     u_sq, u_dot_r, q_norm, k_norm = _flash_norms(u_c, r_pos, sq_c, sk_c)
     r_sq = (r_pos * r_pos).sum(dim=-1)
 
@@ -1720,6 +1726,8 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     ) = saved
     g_s_agg, g_v_agg, g_md, g_md2 = grads
     bsz, n_heads, seq_len, d_sv = sv.shape
+    if seq_len > 2048:
+        raise ValueError(f"Staged Hopper attention supports seq_len <= 2048, got {seq_len}")
     n_metric_heads = int(u_c.shape[1])
     d_u = int(u_c.shape[-1])
     d_v = int(v_vec.shape[-1])

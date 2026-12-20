@@ -888,8 +888,7 @@ def test_fast_hopper_batched_muon_matches_native_and_restarts() -> None:
     shapes = [(16, 8), (8, 12), (16, 8), (8, 12), (8, 8)]
     params = [torch.nn.Parameter(torch.randn(shape)) for shape in shapes]
     native = copy.deepcopy(params)
-    with kernels.fast_hopper_mode():
-        opt = HybridMuonAdamW([{"params": params}], [])
+    opt = HybridMuonAdamW([{"params": params}], [], batched_muon=True)
     ref = HybridMuonAdamW([{"params": native}], [])
     assert opt.batched_muon
     for step in range(3):

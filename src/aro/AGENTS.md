@@ -1,6 +1,6 @@
 # ARO Training & Modal Hardware Defaults
 
-- **Modal GPU:** `L40S` (`DEFAULT_MODAL_GPU` in `train/modal_train.py`) — empirically lowest cost per full 1,500-step run (`~34.4k tok/s`, `3.1 min`, `~$0.12/run` on real TinyStories batches; 28–31% cheaper than `A100-40GB`, `A10`, and `H100!`, and far cheaper than `T4`/`L4`).
+- **Modal GPU:** `H100!` (`DEFAULT_MODAL_GPU` in `train/modal_train.py`) — Arm C equation-of-record production GPU (`6x128, K=128, 14L, d=768, f=2688, H=4, m=96, b=192`, `151M` params).
 - **Precision & runtime:** Strict IEEE `float32` (`allow_tf32=False`, zero `bf16`) with fixed-shape CUDA Graph replay (`use_cuda_graph=True`, bitwise identical to eager). Use `--precision fp64` on `H100` or `A100-40GB` when 15-digit verification is needed.
 - **Phase 2 runtime optimizations:**
   - *Long pretraining runs (`>= 10` min):* Enable `torch.compile` with `TORCHINDUCTOR_NUMERICS=strict`, `TRITON_DEFAULT_FP_FUSION=0`, and a persistent `TORCHINDUCTOR_CACHE_DIR` on the `/runs` Modal volume to amortize compile cost across resumed segments—gated on automated eager-vs-compiled FP32 parity and `Sim(N)` invariance (`<= 1e-4`) before promoting.

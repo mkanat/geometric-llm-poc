@@ -167,10 +167,11 @@ def fast_hopper_enabled() -> bool:
 def fast_hopper_mode() -> Generator[None]:
     """Scope selective-BF16 training to model compilation, optimizer construction, and updates.
 
-    All remaining FP32 matmuls (spatial points, emergent frame QR, role shifts, readout) stay
-    at `"highest"` precision without TF32; selective BF16 happens only through the explicit
-    `_BF16Linear`, `_BF16Bmm`, `_BF16RationalFFN`, and Hopper Triton kernels. Model and
-    optimizer storage stay FP32. Leave this scope before strict evaluation.
+    Disables TF32 and keeps model/optimizer storage, emergent frame QR, role shifts, and
+    residual/gradient accumulations in FP32. Selective BF16 operand rounding is applied by
+    explicit `_BF16Linear` (including spatial `apply_channel_matrix` projections), `_BF16Bmm`,
+    `_BF16RationalFFN`, and Hopper Triton kernels; exact `Sim(N)` invariance is a strict
+    reference-mode guarantee. Leave this scope before strict evaluation.
     """
     matmul = torch.backends.cuda.matmul
     reduced = matmul.allow_bf16_reduced_precision_reduction
@@ -331,17 +332,27 @@ def document_mean(x: Tensor, starts: Tensor) -> Tensor:
     positions = torch.arange(length, device=x.device)
     counts = (positions + 1 - starts).to(x.dtype)
     rows = x.transpose(-1, -2).reshape(x.shape[0], -1, length)
-    if (
-        triton_available()
-        and x.is_cuda
-        and x.dtype == torch.float32
-        and not is_non_compiler_dispatch_active()
-        and length <= 8192
-    ):  # pragma: no cover
+    if _can_use_triton_fp32_cuda(x) and length <= 8192:  # pragma: no cover
         sums = _SCAN(rows, starts, False)  # noqa: FBT003
     else:
         sums = _segmented_prefix_sum_pure(rows, starts)
     return (sums / counts[:, None]).view_as(x.transpose(-1, -2)).transpose(-1, -2)
+
+
+class _BF16RoundKeepFP32Grad(torch.autograd.Function):
+    """Round forward operands to BF16 (matching mixed GEMM inputs) while keeping FP32 gradients."""
+
+    @staticmethod
+    @override
+    def forward(ctx: _AutogradCtx, x: Tensor) -> Tensor:
+        _ = ctx
+        return x.bfloat16().float()
+
+    @staticmethod
+    @override
+    def backward(ctx: _AutogradCtx, *grad_outputs: Tensor) -> tuple[Tensor]:
+        _ = ctx
+        return (grad_outputs[0],)
 
 
 def document_distances(
@@ -352,14 +363,19 @@ def document_distances(
     left = (q - anchor).flatten(-2)
     right = left if k is None else (k - anchor).flatten(-2)
     if fast_hopper and left.dtype == torch.float32:
+        round_fn = cast("Callable[[Tensor], Tensor]", _BF16RoundKeepFP32Grad.apply)
+        # Match `_flash_norms`: compute norms from the same BF16-rounded operands as the dot
+        # product so identical points satisfy d^2(a, a) == 0 while keeping FP32 gradients.
+        left_r = round_fn(left)
+        right_r = left_r if k is None else round_fn(right)
         dot = mixed_attention_product(left, right.transpose(-1, -2))
+        q2 = left_r.square().sum(-1, keepdim=True)
+        k2 = q2.transpose(-1, -2) if k is None else right_r.square().sum(-1).unsqueeze(-2)
     else:
         dot = left @ right.transpose(-1, -2)
-    dist = (
-        left.square().sum(-1, keepdim=True)
-        + right.square().sum(-1).unsqueeze(-2)
-        - 2.0 * dot
-    ).clamp_min(0.0)
+        q2 = left.square().sum(-1, keepdim=True)
+        k2 = q2.transpose(-1, -2) if k is None else right.square().sum(-1).unsqueeze(-2)
+    dist = (q2 + k2 - 2.0 * dot).clamp_min(0.0)
     if k is None:
         return dist.masked_fill(cached_eye_bool(dist.shape[-1], q.device), 0.0)
     return dist
@@ -401,7 +417,9 @@ def _panel_reference(  # noqa: PLR0914
     delta = (-w / z).scatter_add_(1, target[:, None], torch.ones_like(z))
     dg = weight / dot.shape[0] * delta * inv
     tied = dist == low
-    # Match clamp_min at equality and distribute amin over every tied entry.
+    # Match clamp_min at equality and redistribute active gap gradients across tied minima
+    # (matching the Triton readout NLL kernel; totals agree with eager autograd, and per-entry
+    # splits only differ on the measure-zero case where the target ties another minimum).
     active = dg.masked_fill(tied, 0)
     grad = gamma * (
         active - tied * (active.sum(1, keepdim=True) / tied.sum(1, keepdim=True))

@@ -1,97 +1,28 @@
-"""Track 2 training loop: ARO-LM vs. parameter-matched StandardGPTBaseline on real text."""
+"""Training utilities: strided/packed batch readers, WSD schedule, CUDA Graph step runner, Sim(N) audit."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
-import time
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, final
 
 import torch
-from tokenizers import Tokenizer
 
+from aro.geometry import random_orthogonal, safe_div, safe_sqrt
 from aro.kernels import fast_hopper_enabled
-from aro.models.aro_lm import AROLanguageModel, compute_lm_loss
-from aro.nn_utils import (
-    backward_loss,
-    build_adamw,
-    clip_and_step_optimizer,
-    cpu_threads_scope,
-    highest_precision_scope,
-    module_device,
-    resolve_device,
-    resolve_precision_dtype,
-    seed_all,
-)
-from aro.qualify import measure_sim_invariance_breakdown
-from aro.telemetry import uncapped_ppl
+from aro.models.aro_lm import compute_lm_loss
+from aro.nn_utils import backward_loss, module_device
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from torch import Tensor
 
-    from aro.models.baselines import StandardGPTBaseline
-    from aro.nn_utils import PrecisionMode
+    from aro.models.aro_lm import AROLanguageModel
     from aro.spec_parsing import ModelKind
-
-
-@dataclass(frozen=True, slots=True)
-class LMTrainConfig:
-    """Training hyperparameters for Track 2 language modeling."""
-
-    train_bin: Path
-    val_bin: Path
-    tokenizer_path: Path
-    checkpoint_path: Path
-    history_path: Path | None = None
-    seq_len: int = 128
-    batch_size: int = 32
-    steps: int = 1200
-    eval_every: int = 150
-    eval_batches: int = 16
-    lr: float = 3e-3
-    min_lr: float = 3e-4
-    warmup_steps: int = 100
-    weight_decay: float = 0.05
-    grad_clip: float = 1.0
-    precision: PrecisionMode = "fp32"
-    device: str = "auto"
-    num_threads: int = 16
-    seed: int = 42
-    use_cuda_graph: bool = True
-
-
-@dataclass(frozen=True, slots=True)
-class LMTrainStepLog:
-    """Logged metrics at an evaluation checkpoint."""
-
-    step: int
-    train_loss: float
-    val_loss: float
-    val_ppl: float
-    tokens_per_sec: float
-
-
-@dataclass(frozen=True, slots=True)
-class LMTrainSummary:
-    """Final summary of a Track 2 LM training run."""
-
-    model_kind: ModelKind
-    num_params: int
-    final_val_loss: float
-    final_val_ppl: float
-    sim_invariance_error: float | None
-    elapsed_seconds: float
-    tokens_seen: int
-    history: list[LMTrainStepLog]
-    samples: dict[str, str]
-    precision: PrecisionMode = "fp32"
-    device: str = "cpu"
 
 
 def load_token_tensor(path: Path, *, token_dtype: str | None = None) -> Tensor:
@@ -110,20 +41,6 @@ def load_token_tensor(path: Path, *, token_dtype: str | None = None) -> Tensor:
     if remainder:
         raise ValueError(f"Truncated token file {path}")
     return torch.from_file(str(path), shared=False, size=n_tokens, dtype=dtype)
-
-
-def sample_lm_batch(
-    data: Tensor,
-    batch_size: int,
-    seq_len: int,
-    generator: torch.Generator,
-) -> tuple[Tensor, Tensor]:
-    """Sample `(inputs, targets)` of shape `(batch_size, seq_len)` from 1D token `data`."""
-    max_start = data.shape[0] - seq_len
-    starts = torch.randint(0, max_start, (batch_size,), generator=generator)
-    offsets = torch.arange(seq_len + 1, dtype=torch.long).unsqueeze(0)
-    windows = data[starts.unsqueeze(1) + offsets].to(torch.long)
-    return windows[:, :-1], windows[:, 1:]
 
 
 def next_packed_batch(
@@ -453,32 +370,14 @@ def wsd_lr(step: int, sched: WsdSchedule) -> float:
     return sched.peak_lr + (sched.min_lr - sched.peak_lr) * progress
 
 
-def cosine_lr(step: int, cfg: LMTrainConfig) -> float:
-    """Compute linear-warmup cosine-decay learning rate for `step`."""
-    if step < cfg.warmup_steps:
-        return cfg.lr * float(step + 1) / float(max(1, cfg.warmup_steps))
-    denom = max(1, cfg.steps - cfg.warmup_steps)
-    progress = min(1.0, float(step - cfg.warmup_steps) / float(denom))
-    return cfg.min_lr + 0.5 * (cfg.lr - cfg.min_lr) * (1.0 + math.cos(math.pi * progress))
-
-
-def _set_lr(opt: torch.optim.Optimizer, lr: float) -> None:
-    for group in opt.param_groups:
-        group["lr"] = lr
-
-
-def _forward_lm(model: AROLanguageModel | StandardGPTBaseline, x: Tensor) -> Tensor:
-    return model.forward(x)
-
-
-def is_log_prob_model(model: AROLanguageModel | StandardGPTBaseline) -> bool:
+def is_log_prob_model(model: AROLanguageModel) -> bool:
     """Return whether `model.forward` already emits normalized log-probabilities."""
-    return isinstance(model, AROLanguageModel) and model.outputs_log_probs
+    return model.outputs_log_probs
 
 
 @torch.no_grad()
 def packed_dev_nll(
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     data: Tensor,
     *,
     n_batches: int,
@@ -495,95 +394,94 @@ def packed_dev_nll(
         dev = module_device(model)
         total = torch.zeros((), device=dev, dtype=next(model.parameters()).dtype)
         cursor = 0
-        eager_ctx = model.eager_mode() if isinstance(model, AROLanguageModel) else nullcontext()
-        with eager_ctx:
+        with model.eager_mode():
             for _ in range(n_batches):
                 xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
-                xb_d, yb_d = xb.to(dev), yb.to(dev)
-                if isinstance(model, AROLanguageModel):
-                    loss = model.forward_loss(xb_d, yb_d)
-                else:
-                    logits = model.forward(xb_d)
-                    loss = compute_lm_loss(
-                        logits.reshape(-1, logits.shape[-1]), yb_d.reshape(-1), already_log_probs=False
-                    )
+                loss = model.forward_loss(xb.to(dev), yb.to(dev))
                 total += loss.detach()
         return float(total.item()) / float(n_batches)
     finally:
         _ = model.train(was_training)
 
 
-@torch.no_grad()
-def evaluate_lm(
-    model: AROLanguageModel | StandardGPTBaseline,
-    val_data: Tensor,
-    cfg: LMTrainConfig,
-) -> float:
-    """Evaluate mean validation cross-entropy loss over deterministic batches.
+@dataclass(frozen=True, slots=True)
+class SimInvarianceBreakdown:
+    """Individual and joint Sim(N) invariance errors plus orthogonal test-matrix defect."""
 
-    Leaves `model.training` unchanged.
-    """
-    was_training = model.training
+    rotation_error: float
+    reflection_error: float
+    translation_error: float
+    scale_error: float
+    joint_error: float
+    ortho_matrix_error: float
+    max_error: float
+
+
+def _householder_reflection(dim: int, dtype: torch.dtype, gen: torch.Generator) -> Tensor:
+    axis = torch.randn((dim,), dtype=dtype, generator=gen)
+    unit = safe_div(axis, safe_sqrt((axis * axis).sum()))
+    return torch.eye(dim, dtype=dtype) - 2.0 * torch.outer(unit, unit)
+
+
+@torch.no_grad()
+def measure_sim_invariance_breakdown(
+    model: AROLanguageModel,
+    sample_ids: Tensor,
+    *,
+    seed: int = 1234,
+) -> SimInvarianceBreakdown:
+    """Measure rotation, reflection, translation, scale, and joint Sim(N) invariance errors."""
+    was_train = model.training
     _ = model.eval()
     try:
-        dev = module_device(model)
-        already_lp = is_log_prob_model(model)
-        gen = torch.Generator().manual_seed(cfg.seed + 999)
-        total = 0.0
-        for _ in range(cfg.eval_batches):
-            xb, yb = sample_lm_batch(val_data, cfg.batch_size, cfg.seq_len, gen)
-            xb_dev = xb.to(dev)
-            yb_dev = yb.to(dev)
-            if isinstance(model, AROLanguageModel) and model.cfg.vocab_size > 4096:
-                total += float(model.forward_loss(xb_dev, yb_dev).item())
-                continue
-            logits = _forward_lm(model, xb_dev)
-            loss = compute_lm_loss(
-                logits.reshape(-1, logits.shape[-1]),
-                yb_dev.reshape(-1),
-                already_log_probs=already_lp,
-            )
-            total += float(loss.item())
-        return total / float(cfg.eval_batches)
+        emb = model.token_emb
+        ids = sample_ids.to(emb.device)
+        base = model.forward_pure_probs(ids)
+
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        dim = model.cfg.spatial_dim
+        rot = random_orthogonal(dim, include_reflection=False, dtype=emb.dtype, generator=gen).to(
+            emb.device
+        )
+        ortho_err = float(
+            (rot @ rot.transpose(0, 1) - torch.eye(dim, device=emb.device, dtype=emb.dtype))
+            .abs()
+            .max()
+            .item()
+        )
+        refl = _householder_reflection(dim, emb.dtype, gen).to(emb.device)
+        shift = torch.randn((1, 1, dim), dtype=emb.dtype, generator=gen).to(emb.device) * 100.0
+        overrides = (
+            emb @ rot.T,
+            emb @ refl.T,
+            emb + shift,
+            emb * 50.0,
+            (emb * 50.0) @ (rot @ refl).T + shift,
+        )
+        errs = tuple(
+            float((base - model.forward_pure_probs(ids, emb_override=ov)).abs().max().item())
+            for ov in overrides
+        )
+        all_finite = math.isfinite(ortho_err) and all(math.isfinite(v) for v in errs)
+        return SimInvarianceBreakdown(
+            rotation_error=errs[0],
+            reflection_error=errs[1],
+            translation_error=errs[2],
+            scale_error=errs[3],
+            joint_error=errs[4],
+            ortho_matrix_error=ortho_err,
+            max_error=max(errs) if all_finite else float("inf"),
+        )
     finally:
-        _ = model.train(was_training)
+        _ = model.train(was_train)
 
 
 def measure_lm_sim_invariance(model: AROLanguageModel, sample_ids: Tensor) -> float:
-    """Return the worst probability-space Sim(N) error over rotation, reflection, shift and scale.
-
-    Scalar summary of `aro.qualify.measure_sim_invariance_breakdown`; leaves `model.training`
-    unchanged.
-    """
+    """Return the worst probability-space Sim(N) error over rotation, reflection, shift and scale."""
     return measure_sim_invariance_breakdown(model, sample_ids).max_error
 
 
-@torch.no_grad()
-def generate_samples(
-    model: AROLanguageModel | StandardGPTBaseline,
-    tokenizer: Tokenizer,
-    prompts: list[str],
-    *,
-    max_new_tokens: int = 32,
-) -> dict[str, str]:
-    """Generate deterministic greedy completions for `prompts`, leaving `model.training` unchanged."""
-    was_training = model.training
-    _ = model.eval()
-    try:
-        dev = module_device(model)
-        out: dict[str, str] = {}
-        for prompt in prompts:
-            ids = tokenizer.encode(prompt).ids
-            inp = torch.tensor([ids], dtype=torch.long, device=dev)
-            gen_row = model.generate(inp, max_new_tokens=max_new_tokens, temperature=0.0)[0]
-            gen_ids = [int(tok.item()) for tok in gen_row]
-            out[prompt] = tokenizer.decode(gen_ids)
-        return out
-    finally:
-        _ = model.train(was_training)
-
-
-def cpu_state_dict(model: AROLanguageModel | StandardGPTBaseline) -> dict[str, Tensor]:
+def cpu_state_dict(model: AROLanguageModel) -> dict[str, Tensor]:
     """Return detached CPU copies of every `model.state_dict()` tensor."""
     raw_state = cast("dict[str, Tensor]", model.state_dict())
     return {k: v.detach().cpu() for k, v in raw_state.items()}
@@ -603,15 +501,12 @@ def write_checkpoint(path: Path, payload: Mapping[str, object]) -> None:
 
 def save_model_checkpoint(
     path: Path,
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     *,
     model_kind: ModelKind,
     **metadata: object,
 ) -> None:
-    """Write the inference checkpoint read by `aro.models.checkpoint.load_checkpoint`.
-
-    The payload holds `model_kind`, `model_cfg`, a CPU `state_dict` and the `metadata` entries.
-    """
+    """Write the inference checkpoint read by `aro.models.checkpoint.load_checkpoint`."""
     write_checkpoint(
         path,
         {
@@ -621,24 +516,6 @@ def save_model_checkpoint(
             **metadata,
         },
     )
-
-
-def _save_checkpoint(
-    model: AROLanguageModel | StandardGPTBaseline,
-    model_kind: ModelKind,
-    summary: LMTrainSummary,
-    cfg: LMTrainConfig,
-) -> None:
-    save_model_checkpoint(
-        cfg.checkpoint_path,
-        model,
-        model_kind=model_kind,
-        precision=cfg.precision,
-        summary=asdict(summary),
-    )
-    if cfg.history_path is not None:
-        cfg.history_path.parent.mkdir(parents=True, exist_ok=True)
-        _ = cfg.history_path.write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
 
 
 @final
@@ -773,13 +650,13 @@ class CudaGraphStepRunner:
 
 
 def make_lm_loss_fn(
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     forward_fn: Callable[[Tensor], Tensor],
     *,
     use_direct_loss: bool,
 ) -> Callable[[Tensor, Tensor], Tensor]:
     """Build a `(xb, yb) -> scalar_loss` callable using direct `alg_gap_nll` when eligible."""
-    if use_direct_loss and isinstance(model, AROLanguageModel):
+    if use_direct_loss:
         return model.forward_loss
     already_lp = is_log_prob_model(model)
 
@@ -795,17 +672,15 @@ def make_lm_loss_fn(
 
 
 def compile_lm_forward(
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     *,
     use_compile: bool,
 ) -> Callable[[Tensor], Tensor]:
-    """Return `model`'s forward, compiling ARO backbone layers or the whole GPT when requested."""
+    """Return `model`'s forward, compiling ARO backbone layers when requested."""
     if not use_compile:
         return model.forward
-    if isinstance(model, AROLanguageModel):
-        model.compile_backbone_layers()
-        return model.forward
-    return cast("Callable[[Tensor], Tensor]", torch.compile(model))
+    model.compile_backbone_layers()
+    return model.forward
 
 
 def eager_accum_step(
@@ -828,194 +703,3 @@ def eager_accum_step(
         backward_loss(scaled)
         total = scaled.detach().clone() if total is None else total + scaled.detach()
     return cast("Tensor", total)
-
-
-@dataclass(frozen=True, slots=True)
-class _StepRunner:
-    """Bundled model, loss callable, optimizer, and optional CUDA Graph runner."""
-
-    model: AROLanguageModel | StandardGPTBaseline
-    loss_fn: Callable[[Tensor, Tensor], Tensor]
-    opt: torch.optim.Optimizer
-    device: torch.device
-    graph_runner: CudaGraphStepRunner | None = None
-
-
-def _run_train_step(
-    runner: _StepRunner,
-    train_data: Tensor,
-    cfg: LMTrainConfig,
-    generator: torch.Generator,
-) -> Tensor:
-    """Execute one full-precision forward/backward/clip/optimizer step returning detached scalar loss."""
-    xb, yb = sample_lm_batch(train_data, cfg.batch_size, cfg.seq_len, generator)
-    if runner.graph_runner is not None:
-        loss = runner.graph_runner.forward_backward(xb, yb)
-    else:
-        xb_dev = xb.to(runner.device)
-        yb_dev = yb.to(runner.device)
-        runner.opt.zero_grad()
-        loss = runner.loss_fn(xb_dev, yb_dev)
-        backward_loss(loss)
-        loss = loss.detach()
-    _ = clip_and_step_optimizer(runner.opt, list(runner.model.parameters()), cfg.grad_clip)
-    return loss
-
-
-@dataclass(frozen=True, slots=True)
-class _FinalizeContext:
-    """Internal bundle keeping `_finalize_summary` parameter count concise."""
-
-    model: AROLanguageModel | StandardGPTBaseline
-    model_kind: ModelKind
-    val_data: Tensor
-    cfg: LMTrainConfig
-    history: list[LMTrainStepLog]
-    elapsed: float
-    prompts: list[str] | None
-
-
-def _finalize_summary(ctx: _FinalizeContext) -> LMTrainSummary:
-    """Build final `LMTrainSummary`, samples, and Sim(N) invariance measurement."""
-    tokenizer = Tokenizer.from_file(str(ctx.cfg.tokenizer_path))
-    sample_prompts = (
-        ctx.prompts
-        if ctx.prompts is not None
-        else [
-            "Once upon a time, a little girl named Lily",
-            "The big dog ran to the park and",
-        ]
-    )
-    samples = generate_samples(ctx.model, tokenizer, sample_prompts, max_new_tokens=24)
-    sim_err: float | None = None
-    if isinstance(ctx.model, AROLanguageModel):
-        xb_check, _ = sample_lm_batch(
-            ctx.val_data, 2, min(16, ctx.cfg.seq_len), torch.Generator().manual_seed(0)
-        )
-        sim_err = measure_lm_sim_invariance(ctx.model, xb_check)
-
-    final_val = ctx.history[-1].val_loss
-    return LMTrainSummary(
-        model_kind=ctx.model_kind,
-        num_params=sum(p.numel() for p in ctx.model.parameters()),
-        final_val_loss=final_val,
-        final_val_ppl=uncapped_ppl(final_val),
-        sim_invariance_error=sim_err,
-        elapsed_seconds=ctx.elapsed,
-        tokens_seen=ctx.cfg.steps * ctx.cfg.batch_size * ctx.cfg.seq_len,
-        history=ctx.history,
-        samples=samples,
-        precision=ctx.cfg.precision,
-        device=str(module_device(ctx.model)),
-    )
-
-
-def _prepare_training_runner(
-    model: AROLanguageModel | StandardGPTBaseline,
-    cfg: LMTrainConfig,
-    forward_fn: Callable[[Tensor], Tensor] | None,
-) -> tuple[AROLanguageModel | StandardGPTBaseline, _StepRunner]:
-    dev = resolve_device(cfg.device)
-    seed_all(cfg.seed)
-    model = model.to(device=dev, dtype=resolve_precision_dtype(cfg.precision))
-    _ = model.train(mode=True)
-    use_direct_loss = isinstance(model, AROLanguageModel) and (
-        forward_fn is None or forward_fn == model.forward
-    )
-    loss_fn = make_lm_loss_fn(
-        model, forward_fn if forward_fn is not None else model.forward, use_direct_loss=use_direct_loss
-    )
-    opt = build_adamw(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    graph_runner: CudaGraphStepRunner | None = None
-    if cfg.use_cuda_graph and dev.type == "cuda":
-        sample_ids = torch.zeros((cfg.batch_size, cfg.seq_len), dtype=torch.long, device=dev)
-        if isinstance(model, AROLanguageModel):
-            with model.packed_qkv_for_capture():
-                graph_runner = CudaGraphStepRunner(loss_fn, opt, (sample_ids, sample_ids))
-        else:
-            graph_runner = CudaGraphStepRunner(loss_fn, opt, (sample_ids, sample_ids))
-    runner = _StepRunner(
-        model=model,
-        loss_fn=loss_fn,
-        opt=opt,
-        device=dev,
-        graph_runner=graph_runner,
-    )
-    return model, runner
-
-
-def train_language_model(
-    model: AROLanguageModel | StandardGPTBaseline,
-    model_kind: ModelKind,
-    cfg: LMTrainConfig,
-    prompts: list[str] | None = None,
-    *,
-    forward_fn: Callable[[Tensor], Tensor] | None = None,
-) -> LMTrainSummary:
-    """Train either `AROLanguageModel` or `StandardGPTBaseline` at full IEEE precision.
-
-    Thread count and matmul precision flags are scoped to this call and restored on return.
-    """
-    with (
-        cpu_threads_scope(resolve_device(cfg.device), cfg.num_threads),
-        highest_precision_scope(enabled=not fast_hopper_enabled()),
-    ):
-        return _train_language_model(model, model_kind, cfg, prompts, forward_fn)
-
-
-def _train_language_model(
-    model: AROLanguageModel | StandardGPTBaseline,
-    model_kind: ModelKind,
-    cfg: LMTrainConfig,
-    prompts: list[str] | None,
-    forward_fn: Callable[[Tensor], Tensor] | None,
-) -> LMTrainSummary:
-    model, runner = _prepare_training_runner(model, cfg, forward_fn)
-    train_data = load_token_tensor(cfg.train_bin)
-    val_data = load_token_tensor(cfg.val_bin)
-    gen = torch.Generator().manual_seed(cfg.seed)
-    history: list[LMTrainStepLog] = []
-    t_start = time.perf_counter()
-    last_eval_t = t_start
-    steps_since_eval = 0
-
-    _ = model.train(mode=True)
-    for step in range(1, cfg.steps + 1):
-        _set_lr(runner.opt, cosine_lr(step - 1, cfg))
-        train_loss_t = _run_train_step(runner, train_data, cfg, gen)
-        steps_since_eval += 1
-
-        if step == 1 or step % cfg.eval_every == 0 or step == cfg.steps:
-            tps = (steps_since_eval * cfg.batch_size * cfg.seq_len) / max(
-                1e-6, time.perf_counter() - last_eval_t
-            )
-            val_loss = evaluate_lm(model, val_data, cfg)
-            entry = LMTrainStepLog(
-                step=step,
-                train_loss=float(train_loss_t.item()),
-                val_loss=val_loss,
-                val_ppl=uncapped_ppl(val_loss),
-                tokens_per_sec=tps,
-            )
-            history.append(entry)
-            print(
-                f"[{model_kind.upper()}] step {step:4d}/{cfg.steps} | "
-                + f"train={entry.train_loss:.3f} val={entry.val_loss:.3f} "
-                + f"ppl={entry.val_ppl:.2f} | {tps:,.0f} tok/s"
-            )
-            last_eval_t = time.perf_counter()
-            steps_since_eval = 0
-
-    summary = _finalize_summary(
-        _FinalizeContext(
-            model=model,
-            model_kind=model_kind,
-            val_data=val_data,
-            cfg=cfg,
-            history=history,
-            elapsed=time.perf_counter() - t_start,
-            prompts=prompts,
-        )
-    )
-    _save_checkpoint(model, model_kind, summary, cfg)
-    return summary

@@ -8,14 +8,12 @@ from typing import TYPE_CHECKING, cast, final, override
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode  # noqa: PLC2701
 
-from aro.models.aro_lm import AROLanguageModel
-
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from torch import Tensor
 
-    from aro.models.baselines import StandardGPTBaseline
+    from aro.models.aro_lm import AROLanguageModel
 
 _ALLOWED_PURE_ALGEBRAIC_OP_BASES: frozenset[str] = frozenset(
     {
@@ -36,6 +34,7 @@ _ALLOWED_PURE_ALGEBRAIC_OP_BASES: frozenset[str] = frozenset(
         "clamp_max_",
         "clamp_min",
         "clamp_min_",
+        "cummax",
         "cumprod",
         "cumsum",
         "div",
@@ -316,7 +315,7 @@ def audit_pure_forward_ops(
 
 @torch.no_grad()
 def measure_causal_leakage(
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     sample_ids: Tensor,
 ) -> float:
     """Perturb future tokens after `seq_len // 2` and measure max output drift at earlier slots."""
@@ -333,12 +332,8 @@ def measure_causal_leakage(
         split = seq_len // 2
         pert = ids.clone()
         pert[:, split + 1 :] = (pert[:, split + 1 :] + 1) % model.cfg.vocab_size
-        if isinstance(model, AROLanguageModel) and model.cfg.readout_mode == "alg_gap":
-            out_base = model.forward_pure_probs(ids)[:, : split + 1, :]
-            out_pert = model.forward_pure_probs(pert)[:, : split + 1, :]
-        else:
-            out_base = model.forward(ids)[:, : split + 1, :]
-            out_pert = model.forward(pert)[:, : split + 1, :]
+        out_base = model.forward_pure_probs(ids)[:, : split + 1, :]
+        out_pert = model.forward_pure_probs(pert)[:, : split + 1, :]
         return float((out_base - out_pert).abs().max().item())
     finally:
         _ = model.train(was_train)

@@ -1,24 +1,37 @@
 from __future__ import annotations
 
-import copy
 import json
 import math
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, final, override
 
 import pytest
 import torch
-from tokenizers import Tokenizer
+from torch import nn
 
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
-from aro.models.baselines import GPTConfig, StandardGPTBaseline
+from aro.kernels import aro_runtime_mode
+from aro.models.aro_lm import (
+    AROLanguageModel,
+    AROLMConfig,
+    compute_lm_loss,
+    lm_log_probs,
+)
+from aro.models.checkpoint import load_checkpoint
+from aro.nn_utils import (
+    build_adamw,
+    cpu_threads_scope,
+    highest_precision_scope,
+    seed_all,
+    step_optimizer,
+)
 from aro.train.train_lm import (
-    LMTrainConfig,
-    evaluate_lm,
-    generate_samples,
+    compile_lm_forward,
+    eager_accum_step,
     load_token_tensor,
+    make_lm_loss_fn,
     measure_lm_sim_invariance,
+    next_packed_batch,
     packed_dev_nll,
-    train_language_model,
+    save_model_checkpoint,
     write_checkpoint,
 )
 from tests.tiny_corpus import write_tiny_corpus
@@ -26,8 +39,6 @@ from tests.tiny_corpus import write_tiny_corpus
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
-
-    from aro.train.train_lm import LMTrainSummary
 
 _SAMPLE_TEXT = (
     "Once upon a time a little girl named Lily saw a red apple and a sweet banana. "
@@ -78,34 +89,21 @@ def lm_corpus(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     return corpus.train_bin, corpus.tokenizer_path
 
 
-def _lm_cfg(
-    corpus: tuple[Path, Path], ckpt: Path, **overrides: object
-) -> LMTrainConfig:
-    bin_path, tok_path = corpus
-    base = LMTrainConfig(
-        train_bin=bin_path,
-        val_bin=bin_path,
-        tokenizer_path=tok_path,
-        checkpoint_path=ckpt,
-        seq_len=12,
-        batch_size=4,
-        steps=4,
-        eval_every=2,
-        eval_batches=2,
-        warmup_steps=2,
-        device="cpu",
-        num_threads=1,
-    )
-    return copy.replace(base, **overrides)
-
-
-def _tiny_gpt() -> StandardGPTBaseline:
-    _ = torch.default_generator.manual_seed(0)
-    return StandardGPTBaseline(
-        GPTConfig(
-            vocab_size=64, max_seq_len=16, d_model=16, n_layers=2, n_heads=2, ffn_mult=2
+def _tiny_aro(*, eod_token_id: int | None = 0) -> AROLanguageModel:
+    seed_all(0)
+    return AROLanguageModel(
+        AROLMConfig(
+            vocab_size=64,
+            max_seq_len=16,
+            num_channels=6,
+            spatial_dim=4,
+            emergent_frame_dim=4,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=8,
+            eod_token_id=eod_token_id,
         )
-    )
+    ).to(dtype=torch.float64)
 
 
 def _load_state(path: Path) -> dict[str, torch.Tensor]:
@@ -116,74 +114,59 @@ def _load_state(path: Path) -> dict[str, torch.Tensor]:
 def test_train_aro_fp64_is_sim_invariant_and_checkpointed(
     tmp_path: Path, lm_corpus: tuple[Path, Path]
 ) -> None:
-    _ = torch.default_generator.manual_seed(0)
+    seed_all(0)
+    data = load_token_tensor(lm_corpus[0])
     aro = AROLanguageModel(
         AROLMConfig(
             vocab_size=64,
             max_seq_len=16,
             num_channels=6,
             spatial_dim=4,
+            emergent_frame_dim=4,
             n_layers=2,
             n_heads=2,
             scalar_dim=16,
         )
-    )
-    ckpt = tmp_path / "ckpt" / "aro.pt"
-    hist = tmp_path / "ckpt" / "aro.json"
-    summary = train_language_model(
-        aro, "aro", _lm_cfg(lm_corpus, ckpt, history_path=hist, precision="fp64")
-    )
-    assert summary.sim_invariance_error is not None
-    assert summary.sim_invariance_error < 1e-10
+    ).to(dtype=torch.float64)
+    opt = build_adamw(aro.parameters(), lr=1e-3, use_fused=False)
+    loss_fn = make_lm_loss_fn(aro, aro.forward, use_direct_loss=True)
+    dev = torch.device("cpu")
+    cursor = 0
+    for _ in range(3):
+        xb, yb, cursor = next_packed_batch(data, cursor, batch_size=2, seq_len=12)
+        loss = eager_accum_step(loss_fn, opt, [(xb, yb)], dev)
+        assert math.isfinite(float(loss.item()))
+        step_optimizer(opt)
+
+    sample_ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(1))
+    assert measure_lm_sim_invariance(aro, sample_ids) < 1e-10
     assert all(p.dtype == torch.float64 for p in aro.parameters())
-    assert [h.step for h in summary.history] == [1, 2, 4]
-    assert summary.tokens_seen == 4 * 4 * 12
-    assert summary.final_val_loss == summary.history[-1].val_loss
+
+    ckpt = tmp_path / "ckpt" / "aro.pt"
+    save_model_checkpoint(ckpt, aro, model_kind="aro", precision="fp64")
     saved = _load_state(ckpt)
     for k, v in cast("dict[str, torch.Tensor]", aro.state_dict()).items():
         assert torch.equal(saved[k], v), k
-    hist_json = cast("dict[str, object]", json.loads(hist.read_text(encoding="utf-8")))
-    assert hist_json["final_val_loss"] == summary.final_val_loss
+    loaded = load_checkpoint(ckpt).model
+    assert torch.equal(loaded.forward(sample_ids), aro.forward(sample_ids))
 
 
-def test_training_restores_global_torch_settings(
-    tmp_path: Path,
-    lm_corpus: tuple[Path, Path],
+def test_precision_and_thread_scopes_restore_global_torch_settings(
     relaxed_torch_globals: tuple[int, str, bool, bool, bool],
 ) -> None:
-    summary = train_language_model(
-        _tiny_gpt(), "gpt", _lm_cfg(lm_corpus, tmp_path / "g.pt", steps=1)
-    )
-    assert math.isfinite(summary.final_val_loss)
+    with cpu_threads_scope(torch.device("cpu"), 1), highest_precision_scope():
+        assert torch.get_num_threads() == 1
+        assert torch.get_float32_matmul_precision() == "highest"
+        assert torch.backends.cuda.matmul.allow_tf32 is False
     assert _torch_globals() == relaxed_torch_globals
+    # Non-CPU device leaves CPU thread count untouched.
+    with cpu_threads_scope(torch.device("meta"), 1):
+        assert torch.get_num_threads() == relaxed_torch_globals[0]
 
 
-def _tiny_aro(*, untie_output_emb: bool) -> AROLanguageModel:
-    _ = torch.default_generator.manual_seed(0)
-    return AROLanguageModel(
-        AROLMConfig(
-            vocab_size=64,
-            max_seq_len=16,
-            num_channels=6,
-            spatial_dim=4,
-            n_layers=1,
-            n_heads=2,
-            scalar_dim=8,
-            readout_mode="alg_gap",
-            untie_output_emb=untie_output_emb,
-        )
-    ).to(dtype=torch.float64)
-
-
-@pytest.mark.parametrize("untie_output_emb", [False, True])
-def test_sim_invariance_covers_untied_readout_and_keeps_mode(
-    *, untie_output_emb: bool
-) -> None:
-    model = _tiny_aro(untie_output_emb=untie_output_emb)
-    if model.output_emb is not None:
-        # Untied tables start as copies; make the readout table genuinely distinct.
-        with torch.no_grad():
-            _ = model.output_emb.add_(torch.randn_like(model.output_emb))
+@pytest.mark.parametrize("eod_token_id", [None, 0])
+def test_sim_invariance_preserves_training_mode(*, eod_token_id: int | None) -> None:
+    model = _tiny_aro(eod_token_id=eod_token_id)
     ids = torch.randint(0, 64, (2, 8), generator=torch.Generator().manual_seed(3))
     for training in (True, False):
         _ = model.train(training)
@@ -191,30 +174,55 @@ def test_sim_invariance_covers_untied_readout_and_keeps_mode(
         assert model.training is training
 
 
-def test_train_gpt_is_deterministic_and_samples_prompts(
-    tmp_path: Path, lm_corpus: tuple[Path, Path]
-) -> None:
-    runs: list[LMTrainSummary] = []
-    for name in ("a", "b"):
-        gpt = _tiny_gpt()
-        summary = train_language_model(
-            gpt,
-            "gpt",
-            _lm_cfg(lm_corpus, tmp_path / f"{name}.pt", steps=3),
-            prompts=["Once upon a time"],
-            forward_fn=gpt.forward,
-        )
-        runs.append(summary)
-    a, b = runs
-    assert a.sim_invariance_error is None
-    assert set(a.samples) == {"Once upon a time"}
-    assert a.final_val_ppl == pytest.approx(math.exp(a.final_val_loss))
-    assert [(h.train_loss, h.val_loss) for h in a.history] == [
-        (h.train_loss, h.val_loss) for h in b.history
-    ]
-    assert a.samples == b.samples
-    state_a, state_b = _load_state(tmp_path / "a.pt"), _load_state(tmp_path / "b.pt")
-    assert all(torch.equal(v, state_b[k]) for k, v in state_a.items())
+def test_aro_generate_and_lm_log_probs_cover_eval_train_and_logit_modules() -> None:
+    model = _tiny_aro(eod_token_id=0).float()
+    prompt = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+
+    # Eval mode: short generation uses StaticInferenceSession.generate, long uses generate_rolling.
+    _ = model.eval()
+    short_eval = model.generate(prompt, max_new_tokens=3, temperature=0.0)
+    assert short_eval.shape == (1, 7)
+    rolling_eval = model.generate(
+        prompt, max_new_tokens=14, temperature=0.8, top_k=8, generator=torch.Generator().manual_seed(5)
+    )
+    assert rolling_eval.shape == (1, 18)
+
+    # Train mode exercises the eager generate loop and matches greedy eval generation.
+    _ = model.train()
+    short_train = model.generate(prompt, max_new_tokens=3, temperature=0.0)
+    assert torch.equal(short_train, short_eval)
+    stoch_train = model.generate(
+        prompt, max_new_tokens=2, temperature=0.9, top_k=0, generator=torch.Generator().manual_seed(6)
+    )
+    assert stoch_train.shape == (1, 6)
+
+    # lm_log_probs and compute_lm_loss work for both AROLanguageModel and raw-logit modules.
+    _ = model.eval()
+    aro_lp = lm_log_probs(model, prompt)
+    with torch.no_grad():
+        assert torch.equal(aro_lp, model.forward(prompt))
+
+    @final
+    class _LogitLM(nn.Module):
+        emb: nn.Embedding
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(64, 16)
+
+        @override
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.embedding(ids, self.emb.weight)
+
+    raw_mod = _LogitLM()
+    raw_lp = lm_log_probs(raw_mod, prompt)
+    targets = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+    torch.testing.assert_close(
+        compute_lm_loss(raw_lp.reshape(-1, 16), targets, already_log_probs=True),
+        compute_lm_loss(
+            raw_mod.forward(prompt).reshape(-1, 16), targets, already_log_probs=False
+        ),
+    )
 
 
 def _write_u32(path: Path, values: list[int]) -> None:
@@ -251,36 +259,28 @@ def test_load_token_tensor_rejects_unknown_dtype_and_truncated_files(
         _ = load_token_tensor(path)
 
 
-def test_evaluate_lm_large_vocab_aro_matches_full_log_prob_loss(tmp_path: Path) -> None:
-    _ = torch.default_generator.manual_seed(0)
+def test_packed_dev_nll_large_vocab_aro_matches_full_log_prob_loss() -> None:
+    seed_all(0)
     model = AROLanguageModel(
         AROLMConfig(
             vocab_size=5000,
             spatial_dim=4,
+            emergent_frame_dim=4,
             num_channels=8,
             n_layers=1,
             n_heads=2,
+            scalar_dim=8,
             max_seq_len=16,
-            readout_mode="alg_gap",
         )
     )
     seq_len = 12
     # A split of exactly seq_len + 1 tokens leaves one window, so every batch row is known.
     data = torch.randint(0, 5000, (seq_len + 1,))
-    cfg = LMTrainConfig(
-        train_bin=tmp_path / "unused.bin",
-        val_bin=tmp_path / "unused.bin",
-        tokenizer_path=tmp_path / "unused.json",
-        checkpoint_path=tmp_path / "unused.pt",
-        seq_len=seq_len,
-        batch_size=2,
-        eval_batches=2,
-        device="cpu",
-    )
-    loss = evaluate_lm(model, data, cfg)
+    with aro_runtime_mode("stage2b"):
+        loss = packed_dev_nll(model, data, n_batches=1, batch_size=1, seq_len=seq_len)
     with torch.no_grad():
-        x = data[:-1].unsqueeze(0).expand(2, -1)
-        y = data[1:].unsqueeze(0).expand(2, -1)
+        x = data[:-1].unsqueeze(0)
+        y = data[1:].unsqueeze(0)
         log_probs = model.forward(x)
         expected = compute_lm_loss(
             log_probs.reshape(-1, 5000), y.reshape(-1), already_log_probs=True
@@ -289,23 +289,23 @@ def test_evaluate_lm_large_vocab_aro_matches_full_log_prob_loss(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("training", [True, False])
-def test_eval_helpers_leave_training_mode_unchanged(
-    tmp_path: Path, lm_corpus: tuple[Path, Path], *, training: bool
+def test_eval_and_step_helpers_leave_training_mode_unchanged(
+    lm_corpus: tuple[Path, Path], *, training: bool
 ) -> None:
-    bin_path, tok_path = lm_corpus
-    data = load_token_tensor(bin_path)
-    cfg = _lm_cfg(lm_corpus, tmp_path / "unused.pt")
-    tokenizer = Tokenizer.from_file(str(tok_path))
-    for model in (_tiny_gpt(), _tiny_aro(untie_output_emb=False)):
-        _ = model.train(training)
-        assert math.isfinite(
-            packed_dev_nll(model, data, n_batches=1, batch_size=2, seq_len=8)
-        )
-        assert model.training is training
-        assert math.isfinite(evaluate_lm(model, data, cfg))
-        assert model.training is training
-        _ = generate_samples(model, tokenizer, ["Once"], max_new_tokens=2)
-        assert model.training is training
+    data = load_token_tensor(lm_corpus[0])
+    model = _tiny_aro(eod_token_id=None)
+    _ = model.train(training)
+    assert math.isfinite(
+        packed_dev_nll(model, data, n_batches=1, batch_size=2, seq_len=8)
+    )
+    assert model.training is training
+    assert compile_lm_forward(model, use_compile=False) == model.forward
+    loss_via_lp = make_lm_loss_fn(model, model.forward, use_direct_loss=False)
+    xb, yb, _ = next_packed_batch(data, 0, batch_size=2, seq_len=8)
+    assert math.isfinite(float(loss_via_lp(xb, yb).item()))
+    opt = build_adamw(model.parameters(), lr=1e-3, use_fused=False)
+    with pytest.raises(ValueError, match="non-empty"):
+        _ = eager_accum_step(loss_via_lp, opt, [], torch.device("cpu"))
 
 
 def test_write_checkpoint_never_leaves_a_torn_file(tmp_path: Path) -> None:

@@ -9,19 +9,22 @@ import torch
 from aro.geometry import (
     bipolar_pair_dist_sq,
     build_emergent_spatial_frame,
-    build_equivariant_point_channels,
-    channel_pairwise_dist,
+    causal_prefix_mean_dist_sq_ref,
+    causal_prefix_rms_scale,
     channel_pairwise_dist_sq,
+    clear_static_geometry_cache,
     frame_role_axes,
-    gram_schmidt_orthogonalize,
+    measure_embedding_geometry,
     pairwise_rms_scale,
+    prewarm_static_geometry_cache,
     random_orthogonal,
     safe_div,
     safe_sqrt,
     time_ruler_matrix,
     zero_sum_contrast_matrix,
 )
-from aro.layers import AROLayer, AROLayerConfig, MetricGapAttention
+from aro.inference import document_starts
+from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
 
@@ -35,45 +38,50 @@ def test_aro_layer_sim_equivariance_arbitrary_n(spatial_dim: int) -> None:
         head_channels=2,
         hidden_channels=12,
         scalar_dim=16,
-        use_time_ruler=True,
-        causal=False,
     )
     layers = [AROLayer(cfg).double() for _ in range(2)]
-    x = torch.randn(1, 5, 8, spatial_dim, dtype=torch.float64)
+    emb = torch.randn(32, 8, spatial_dim, dtype=torch.float64)
+    contrasts = zero_sum_contrast_matrix(spatial_dim, 32).double()
+    x = emb[:5].unsqueeze(0)
     s = torch.randn(1, 5, 16, dtype=torch.float64)
 
     def run(
-        x_in: torch.Tensor, s_in: torch.Tensor
+        x_in: torch.Tensor, s_in: torch.Tensor, emb_in: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cur_x = x_in
-        cur_s: torch.Tensor | None = s_in
+        frame = build_emergent_spatial_frame(emb_in, contrasts)
+        roles = frame_role_axes(frame, cfg.num_channels)
+        cur_x, cur_s = x_in, s_in
         for layer in layers:
-            cur_x, cur_s = layer.forward(cur_x, cur_s)
-        assert cur_s is not None
+            cur_x, cur_s = layer.forward(
+                cur_x,
+                cur_s,
+                ref_scale=frame.vocab_scale,
+                frame_axes=roles,
+            )
         return cur_x, cur_s
 
-    y_base, s_base = run(x, s)
+    y_base, s_base = run(x, s, emb)
 
     # Translation equivariance
-    shift = torch.randn(1, 1, 1, spatial_dim, dtype=torch.float64) * 250.0
-    y_tr, s_tr = run(x + shift, s)
-    assert float((y_tr - (y_base + shift)).abs().max().item()) < 1e-11
-    assert float((s_tr - s_base).abs().max().item()) < 1e-11
+    shift = torch.randn(1, 1, spatial_dim, dtype=torch.float64) * 250.0
+    y_out, s_out = run(x + shift.unsqueeze(1), s, emb + shift)
+    assert float((y_out - (y_base + shift.unsqueeze(1))).abs().max().item()) < 1e-11
+    assert float((s_out - s_base).abs().max().item()) < 1e-11
 
     # O(N) rotation/reflection equivariance (sec. 23 Roundness)
     rot = random_orthogonal(spatial_dim, include_reflection=True, dtype=torch.float64)
-    y_rot, s_rot = run(x @ rot.T, s)
-    assert float((y_rot - (y_base @ rot.T)).abs().max().item()) < 1e-11
-    assert float((s_rot - s_base).abs().max().item()) < 1e-11
+    y_out, s_out = run(x @ rot.T, s, emb @ rot.T)
+    assert float((y_out - (y_base @ rot.T)).abs().max().item()) < 1e-11
+    assert float((s_out - s_base).abs().max().item()) < 1e-11
 
     # Positive scale equivariance across 10 orders of magnitude (sec. 22 Flatness)
     for lam in (1e-4, 10.0, 1e5):
-        y_sc, s_sc = run(x * lam, s)
-        rel_err = float((y_sc - y_base * lam).abs().max().item()) / (
+        y_out, s_out = run(x * lam, s, emb * lam)
+        rel_err = float((y_out - y_base * lam).abs().max().item()) / (
             lam * float(y_base.abs().max().item())
         )
         assert rel_err < 1e-11
-        assert float((s_sc - s_base).abs().max().item()) < 1e-11
+        assert float((s_out - s_base).abs().max().item()) < 1e-11
 
 
 def _triangle_inequality_defect(d_mat: torch.Tensor) -> float:
@@ -82,54 +90,26 @@ def _triangle_inequality_defect(d_mat: torch.Tensor) -> float:
     return float(diff.max().clamp_min(0.0).item())
 
 
-def test_sec23_bisector_unbiasedness_vs_transformer() -> None:
-    seed_all(42)
-    dim, num_ch = 10, 8
-    cfg = AROLayerConfig(num_channels=num_ch, n_heads=4, scalar_dim=0, causal=False)
-    aro_stack = [AROLayer(cfg).double() for _ in range(4)]
-
-    u = torch.randn(dim, dtype=torch.float64)
-    u = safe_div(u, safe_sqrt((u * u).sum()))
-    r_bis = torch.eye(dim, dtype=torch.float64) - 2.0 * torch.outer(u, u)
-
-    pt_a = torch.randn(num_ch, dim, dtype=torch.float64)
-    raw_pq = torch.randn(2, num_ch, dim, dtype=torch.float64)
-    pq = raw_pq - (raw_pq @ u).unsqueeze(-1) * u
-    pt_m = 0.5 * (pq[0] + pq[1])
-    y = torch.stack([pt_a, pt_a @ r_bis.T, pq[0], pq[1], pt_m], dim=0).unsqueeze(0)
-
-    for layer in aro_stack:
-        y, _ = layer.forward(y)
-    dists = channel_pairwise_dist(y)[0]
-    assert abs(float(dists[(4, 0)].item()) - float(dists[(4, 1)].item())) < 1e-12
-
-
-def test_metric_attention_symmetry_and_triangle_inequality() -> None:
+def test_pairwise_metric_symmetry_triangle_inequality_and_layer_grads() -> None:
     seed_all(7)
-    cfg = AROLayerConfig(
-        num_channels=8,
-        n_heads=4,
-        scalar_dim=16,
-        use_time_ruler=True,
-        time_ruler_mode="linear",
-        causal=False,
-        dropout=0.1,
-    )
+    cfg = AROLayerConfig(num_channels=8, n_heads=4, scalar_dim=16)
     layer = AROLayer(cfg).double()
     _ = layer.train(mode=True)
+    emb = torch.randn(24, 8, 6, dtype=torch.float64)
+    contrasts = zero_sum_contrast_matrix(6, 24).double()
+    frame = build_emergent_spatial_frame(emb, contrasts)
+    roles = frame_role_axes(frame, cfg.num_channels)
+
     x = torch.randn(2, 7, 8, 6, dtype=torch.float64, requires_grad=True)
     s = torch.randn(2, 7, 16, dtype=torch.float64, requires_grad=True)
-    mask = torch.ones(2, 1, 7, 7, dtype=torch.bool)
-    mask[:, :, :, -1] = False
-    mask[:, :, -1, -1] = True
+    d_mat = safe_sqrt(channel_pairwise_dist_sq(x.detach()))[0]
+    assert float((d_mat - d_mat.T).abs().max().item()) < 1e-12
+    assert _triangle_inequality_defect(d_mat) < 1e-12
 
-    y, s_out, diag = layer.forward_with_diagnostics(x, s, attn_mask=mask)
-    assert s_out is not None
-    for h in range(cfg.n_heads):
-        d_mat = diag.d_sem[(0, h)]
-        assert float((d_mat - d_mat.T).abs().max().item()) < 1e-12
-        assert _triangle_inequality_defect(d_mat) < 1e-12
-
+    starts = document_starts(torch.tensor([[1, 2, 0, 3, 4, 5, 6], [2, 3, 4, 0, 5, 6, 7]]), 0)
+    y, s_out = layer.forward(
+        x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
+    )
     backward_loss(y.pow(2).sum() + s_out.pow(2).sum())
     assert x.grad is not None
     assert torch.isfinite(x.grad).all()
@@ -137,7 +117,23 @@ def test_metric_attention_symmetry_and_triangle_inequality() -> None:
     assert torch.isfinite(s.grad).all()
 
 
-def test_frame_contrast_rounding_and_checkpoint_compatibility() -> None:
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"num_channels": 0}, "num_channels"),
+        ({"n_heads": 3}, "even"),
+        ({"n_heads": 0}, "positive"),
+        ({"scalar_dim": 0}, "scalar_dim"),
+        ({"scalar_metric_head_dim": 0}, "scalar_metric_head_dim"),
+        ({"scalar_ffn_hidden_dim": 0}, "scalar_ffn_hidden_dim"),
+    ],
+)
+def test_aro_layer_config_validation(kwargs: dict[str, int], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _ = AROLayerConfig(**kwargs)
+
+
+def test_frame_contrast_rounding_and_config_compatibility() -> None:
     cfg = AROLMConfig(
         vocab_size=4096,
         spatial_dim=64,
@@ -148,27 +144,29 @@ def test_frame_contrast_rounding_and_checkpoint_compatibility() -> None:
     )
     raw = asdict(cfg)
     assert AROLMConfig.from_dict(raw) == cfg
-    archived = AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": True})
-    assert archived.legacy_frame_sqrt
-    del raw["legacy_frame_sqrt"]
-    assert not AROLMConfig.from_dict(raw).legacy_frame_sqrt
-    with pytest.raises(TypeError, match="legacy_frame_sqrt"):
-        _ = AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": "false"})
+    # Retired keys with inert Arm C values still load cleanly; non-inert values fail.
+    assert AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": False, "use_witness": False}) == cfg
+    with pytest.raises(ValueError, match="legacy_frame_sqrt"):
+        _ = AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": True})
+    with pytest.raises(ValueError, match="use_witness"):
+        _ = AROLMConfig.from_dict({**raw, "use_witness": True})
+    with pytest.raises(ValueError, match="Missing required"):
+        _ = AROLMConfig.from_dict({"spatial_dim": 8})
+    with pytest.raises(TypeError, match="integer"):
+        _ = AROLMConfig.from_dict({**raw, "spatial_dim": True})
 
     weights = torch.randn((64, 4096), generator=torch.Generator().manual_seed(777))
     centered = weights - weights.mean(-1, keepdim=True)
     squared = centered.square().sum(-1, keepdim=True)
-    native = AROLanguageModel(archived)
-    assert torch.equal(native.frame_contrasts, centered / squared.sqrt())
-    state = native.state_dict()
-    assert "frame_contrasts" not in state
     model = AROLanguageModel(cfg)
-    _ = model.load_state_dict(state, strict=True)
+    state = model.state_dict()
+    assert "frame_contrasts" not in state
     # Independent scalar reference, rounded to FP32 before division.
     roots = torch.tensor([math.sqrt(x.item()) for x in squared], dtype=torch.float32)
     assert torch.equal(model.frame_contrasts, centered / roots[:, None])
-    _ = native.load_state_dict(model.state_dict(), strict=True)
-    assert torch.equal(native.frame_contrasts, centered / squared.sqrt())
+    reloaded = AROLanguageModel(cfg)
+    _ = reloaded.load_state_dict(state, strict=True)
+    assert torch.equal(reloaded.frame_contrasts, model.frame_contrasts)
 
 
 def test_emergent_frame_and_cross_dist() -> None:
@@ -209,100 +207,105 @@ def test_emergent_frame_and_cross_dist() -> None:
     d2_neg_ref = ((u.unsqueeze(-4) - (u - r).unsqueeze(-3)) ** 2).sum(dim=(-2, -1))
     assert float((d2_pair[:, 0::2] - d2_pos_ref).abs().max().item()) < 1e-12
     assert float((d2_pair[:, 1::2] - d2_neg_ref).abs().max().item()) < 1e-12
+    # Exact Lean theorem `bipolarHeadDist_reversal`: twin bipolar pairs reverse identically.
+    assert float((d2_pair[:, 0::2] - d2_pair[:, 1::2].transpose(-1, -2)).abs().max().item()) < 1e-12
 
 
-def test_bipolar_role_reversibility_and_equivariance() -> None:
+def test_bipolar_role_equivariance_with_and_without_eod() -> None:
     seed_all(124)
-    with pytest.raises(ValueError, match="even n_heads"):
-        _ = MetricGapAttention(
-            AROLayerConfig(num_channels=8, n_heads=3, use_bipolar_roles=True)
-        )
-
     emb = torch.randn(24, 8, 7, dtype=torch.float64)
     contrasts = zero_sum_contrast_matrix(7, 24).double()
     frame = build_emergent_spatial_frame(emb, contrasts)
-    layer = AROLayer(
-        AROLayerConfig(
-            num_channels=8,
-            n_heads=4,
-            scalar_dim=16,
-            use_bipolar_roles=True,
-            use_time_ruler=False,
-            causal=False,
-        )
-    ).double()
+    layer = AROLayer(AROLayerConfig(num_channels=8, n_heads=4, scalar_dim=16)).double()
     x = emb[:6].unsqueeze(0)
     s = torch.randn(1, 6, 16, dtype=torch.float64)
-    with pytest.raises(ValueError, match="frame_axes"):
-        _ = layer.forward(x, s, frame_axes=None)
-    y, s_out, diag = layer.forward_with_diagnostics(
-        x, s, frame_axes=frame_role_axes(frame, 8)
-    )
-    assert s_out is not None
-    # Exact Lean theorem `bipolarHeadDistSq_expansion` & `bipolarHeadDist_reversal`:
-    # Vector twin bipolar pairs reverse identically (`d_sem[2k] == d_sem[2k+1]^T`)!
-    for pair_idx in range(2):
-        assert (
-            float(
-                (diag.d_sem[(0, 2 * pair_idx)] - diag.d_sem[(0, 2 * pair_idx + 1)].T)
-                .abs()
-                .max()
-                .item()
-            )
-            < 1e-12
-        )
+    starts = document_starts(torch.tensor([[1, 2, 0, 3, 4, 5]]), 0)
 
-    # Exact Sim(7) equivariance with paired bipolar roles
     rot = random_orthogonal(7, include_reflection=True, dtype=torch.float64)
     shift = torch.randn(1, 1, 7, dtype=torch.float64) * 50.0
     frame_t = build_emergent_spatial_frame((emb * 13.5) @ rot.T + shift, contrasts)
-    y_t, s_t = layer.forward(
-        (x * 13.5) @ rot.T + shift.unsqueeze(1),
-        s,
-        frame_axes=frame_role_axes(frame_t, 8),
-    )
-    assert s_t is not None
-    assert (
-        float((y_t - ((y * 13.5) @ rot.T + shift.unsqueeze(1))).abs().max().item())
-        < 1e-10
-    )
-    assert float((s_t - s_out).abs().max().item()) < 1e-10
+    for cur_starts in (None, starts):
+        y, s_out = layer.forward(
+            x,
+            s,
+            ref_scale=frame.vocab_scale,
+            frame_axes=frame_role_axes(frame, 8),
+            starts=cur_starts,
+        )
+        y_t, s_t = layer.forward(
+            (x * 13.5) @ rot.T + shift.unsqueeze(1),
+            s,
+            ref_scale=frame_t.vocab_scale,
+            frame_axes=frame_role_axes(frame_t, 8),
+            starts=cur_starts,
+        )
+        assert (
+            float((y_t - ((y * 13.5) @ rot.T + shift.unsqueeze(1))).abs().max().item())
+            < 1e-10
+        )
+        assert float((s_t - s_out).abs().max().item()) < 1e-10
 
 
 def test_aro_lm_end_to_end_sim_invariance_arbitrary_n() -> None:
     seed_all(21)
-    for spatial_dim, use_roles, use_frame, s_dim in (
-        (6, True, True, 16),
-        (10, True, False, 16),
-        (14, False, True, 0),
+    for spatial_dim, frame_dim, eod_id in (
+        (6, 6, 0),
+        (10, 6, None),
+        (14, None, 0),
     ):
         cfg = AROLMConfig(
             vocab_size=24,
             max_seq_len=16,
             num_channels=8,
             spatial_dim=spatial_dim,
+            emergent_frame_dim=frame_dim,
             n_layers=2,
             n_heads=4,
-            scalar_dim=s_dim,
-            dropout=0.0,
-            use_bipolar_roles=use_roles,
-            use_spatial_frame=use_frame,
+            scalar_dim=16,
+            eod_token_id=eod_id,
         )
         lm = AROLanguageModel(cfg).double()
         ids = torch.randint(0, 24, (2, 8))
-        ws_base = lm.forward_with_workspace(ids)
+        pts_base, _ = lm._forward_points(ids)  # pyright: ignore[reportPrivateUsage]
+        lp_base = lm.forward(ids)
+        probs_base = lm.forward_pure_probs(ids)
 
-        rot = random_orthogonal(spatial_dim, dtype=torch.float64)
+        rot = random_orthogonal(spatial_dim, include_reflection=True, dtype=torch.float64)
         shift = torch.randn(1, 1, spatial_dim, dtype=torch.float64) * 100.0
         lam = 25.0
         emb_t = (lm.token_emb * lam) @ rot.T + shift
-        ws_t = lm.forward_with_workspace(ids, emb_override=emb_t)
-        assert float((ws_base.logits - ws_t.logits).abs().max().item()) < 1e-10
-        expected_pts = (ws_base.predicted_points * lam) @ rot.T + shift.unsqueeze(1)
-        assert float((ws_t.predicted_points - expected_pts).abs().max().item()) < 1e-10
+        pts_t, _ = lm._forward_points(ids, emb_override=emb_t)  # pyright: ignore[reportPrivateUsage]
+        lp_t = lm.forward(ids, emb_override=emb_t)
+        probs_t = lm.forward_pure_probs(ids, emb_override=emb_t)
+        assert float((lp_base - lp_t).abs().max().item()) < 1e-10
+        assert float((probs_base - probs_t).abs().max().item()) < 1e-10
+        expected_pts = (pts_base * lam) @ rot.T + shift.unsqueeze(1)
+        assert float((pts_t - expected_pts).abs().max().item()) < 1e-10
 
 
-def test_geometry_safe_ops_and_errors() -> None:
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"vocab_size": 16, "spatial_dim": 4, "eod_token_id": 16}, "eod_token_id"),
+        (
+            {"vocab_size": 16, "spatial_dim": 4, "n_layers": 2, "scalar_ffn_hidden_dims": (8,)},
+            "scalar_ffn_hidden_dims",
+        ),
+        (
+            {"vocab_size": 16, "spatial_dim": 4, "n_layers": 2, "scalar_metric_head_dims": (4,)},
+            "scalar_metric_head_dims",
+        ),
+        ({"vocab_size": 4, "spatial_dim": 4}, "must exceed"),
+        ({"vocab_size": 16, "spatial_dim": 4, "emergent_frame_dim": 5}, "emergent_frame_dim"),
+        ({"vocab_size": 16, "spatial_dim": 4, "emergent_frame_dim": 0}, "emergent_frame_dim"),
+    ],
+)
+def test_aro_lm_config_validation(kwargs: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _ = AROLMConfig.from_dict(kwargs)
+
+
+def test_geometry_safe_ops_prefix_scale_and_diagnostics() -> None:
     zeros = torch.zeros(3, requires_grad=True)
     sq = safe_sqrt(zeros)
     assert float(sq.sum().item()) <= 1e-15
@@ -314,38 +317,43 @@ def test_geometry_safe_ops_and_errors() -> None:
     assert math.isclose(float(res_div[0].item()), 0.0)
     assert math.isclose(float(res_div[1].item()), 0.5)
 
-    with pytest.raises(ValueError, match="Cannot construct"):
-        _ = gram_schmidt_orthogonalize(torch.randn(5, 3))
-
     sc = pairwise_rms_scale(
-        torch.zeros(2, 3, 3), causal=False, ref_scale=torch.tensor(2.0), ref_weight=1.0
+        torch.zeros(2, 3, 3), ref_scale=torch.tensor(2.0), ref_weight=1.0
     )
     torch.testing.assert_close(sc, torch.full_like(sc, 2.0))
+
+    # O(L) causal prefix mean dist sq matches O(L^2) pairwise_rms_scale and passes gradcheck
+    seed_all(55)
+    for seq_len in (1, 5):
+        u = torch.randn(1, 2, seq_len, 2, 3, dtype=torch.float64, requires_grad=True)
+        d2 = channel_pairwise_dist_sq(u)
+        ref = pairwise_rms_scale(d2, ref_scale=torch.tensor(1.5, dtype=torch.float64))
+        got = causal_prefix_rms_scale(u, ref_scale=torch.tensor(1.5, dtype=torch.float64))
+        torch.testing.assert_close(got, ref, rtol=1e-12, atol=1e-12)
+        assert torch.autograd.gradcheck(causal_prefix_mean_dist_sq_ref, (u,))
+
+    # Embedding geometry diagnostics cover zero-delta, nonzero-delta, and degenerate-zero branches.
+    emb = torch.randn(16, 4, 5, dtype=torch.float64)
+    g0 = measure_embedding_geometry(emb)
+    assert g0["vocab_scale"] > 0.0
+    assert g0["cov_eff_rank"] > 1.0
+    g_same = measure_embedding_geometry(emb, prev_emb=emb)
+    assert g_same["radial_update_frac"] == pytest.approx(0.0)
+    g_step = measure_embedding_geometry(emb + 0.1 * torch.randn_like(emb), prev_emb=emb)
+    assert g_step["rel_step_rho"] > 0.0
+    g_zero = measure_embedding_geometry(torch.zeros_like(emb))
+    assert g_zero["vocab_scale"] == pytest.approx(0.0)
+    assert g_zero["centroid_norm_ratio"] == pytest.approx(0.0)
+    assert g_zero["cov_eff_rank"] == pytest.approx(0.0)
+
+    clear_static_geometry_cache()
+    prewarm_static_geometry_cache(8, torch.device("cpu"), torch.float32)
 
 
 def test_time_ruler_is_a_function_of_token_separation() -> None:
     pos = torch.arange(5, dtype=torch.float64)
     sep = (pos[:, None] - pos[None, :]).abs()
-    assert torch.equal(time_ruler_matrix(5, mode="linear", dtype=torch.float64), sep)
-    assert torch.equal(
-        time_ruler_matrix(5, mode="log", dtype=torch.float64), torch.log1p(sep)
-    )
-
-
-@pytest.mark.parametrize("role_ids", [None, torch.tensor([[0, 1, 2, 3], [3, 2, 1, 0]])])
-def test_equivariant_point_channels_commute_with_similarities(
-    role_ids: torch.Tensor | None,
-) -> None:
-    seed_all(12)
-    pts = torch.randn(2, 4, 5, dtype=torch.float64)
-    chans = build_equivariant_point_channels(pts, num_channels=6, role_ids=role_ids)
-    assert chans.shape == (2, 4, 6, 5)
-    rot = random_orthogonal(5, include_reflection=True, dtype=torch.float64)
-    shift = torch.randn(1, 1, 5, dtype=torch.float64)
-    moved = build_equivariant_point_channels(
-        (pts * 3.0) @ rot.T + shift, num_channels=6, role_ids=role_ids
-    )
-    torch.testing.assert_close(moved, (chans * 3.0) @ rot.T + shift.unsqueeze(2))
+    assert torch.equal(time_ruler_matrix(5, dtype=torch.float64), sep)
 
 
 def test_random_orthogonal_reflections_and_rotations() -> None:

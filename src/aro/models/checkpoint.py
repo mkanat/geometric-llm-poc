@@ -1,9 +1,8 @@
-"""Canonical construction and checkpoint loading for ARO and GPT language models.
+"""Canonical construction and checkpoint loading for ARO language models.
 
-Every checkpoint written by the training, scaling and adaptation runners is a plain
-`torch.save` dictionary holding `model_kind` (`"aro"` or `"gpt"`), `model_cfg`
-(`dataclasses.asdict` of the config) and `state_dict`, plus JSON-like metadata. It loads with
-`torch.load(weights_only=True)`.
+Every checkpoint written by the scaling runner is a plain `torch.save` dictionary holding
+`model_kind` (`"aro"`), `model_cfg` (`dataclasses.asdict` of `AROLMConfig`) and `state_dict`,
+plus JSON-like metadata. It loads with `torch.load(weights_only=True)`.
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ from typing import TYPE_CHECKING, BinaryIO, cast
 import torch
 
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.spec_parsing import MODEL_KINDS, parse_choice
 
 if TYPE_CHECKING:
@@ -25,14 +23,13 @@ if TYPE_CHECKING:
 
     from aro.spec_parsing import ModelKind
 
-type LanguageModel = AROLanguageModel | StandardGPTBaseline
+type LanguageModel = AROLanguageModel
 
 
-def build_model(kind: str, cfg: Mapping[str, object]) -> LanguageModel:
-    """Instantiate an untrained model of `kind` from a serialized config, validated strictly."""
-    if parse_choice("model_kind", kind, MODEL_KINDS) == "aro":
-        return AROLanguageModel(AROLMConfig.from_dict(cfg))
-    return StandardGPTBaseline(GPTConfig.from_dict(cfg))
+def build_model(kind: str, cfg: Mapping[str, object]) -> AROLanguageModel:
+    """Instantiate an untrained ARO model from a serialized config, validated strictly."""
+    _ = parse_choice("model_kind", kind, MODEL_KINDS)
+    return AROLanguageModel(AROLMConfig.from_dict(cfg))
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,8 +70,6 @@ def load_checkpoint(
     if raw_kind is None:
         raise ValueError("Checkpoint has no model_kind; pass kind explicitly")
     stored_kind: ModelKind = parse_choice("model_kind", raw_kind, MODEL_KINDS)
-    if kind is not None and stored_kind != kind:
-        raise ValueError(f"Expected a {kind!r} checkpoint, got {stored_kind!r}")
     state = cast("dict[str, Tensor]", payload["state_dict"])
     model = build_model(stored_kind, cast("dict[str, object]", payload["model_cfg"]))
     target_dtype = _stored_float_dtype(state) if dtype is None else dtype

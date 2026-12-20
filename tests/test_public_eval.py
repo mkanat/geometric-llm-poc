@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -60,18 +60,7 @@ def model() -> AROLanguageModel:
         num_channels=2,
         spatial_dim=4,
         emergent_frame_dim=4,
-        emergent_frame_method="qr",
-        scalar_separate_qk=True,
-        time_ruler_mode="rational_subquad",
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
         readout_log2_power=4,
-        scalar_ffn_activation="rational_silu",
-        use_witness=True,
-        witness_match_channels=1,
-        witness_hops=1,
-        projection_precision="fp32",
     )
     return AROLanguageModel(cfg).float().eval()
 
@@ -262,41 +251,36 @@ def test_long_lm_texts_score_matched_tail_targets(model: AROLanguageModel) -> No
             model, [(ids[-(int(length) + 2) :], int(length))]
         )
         assert math.isclose(metrics["nll_on"], -sums[0] / 2, abs_tol=1e-5)
-        assert metrics["delta_witness_nll"] == pytest.approx(
-            metrics["nll_off"] - metrics["nll_on"]
-        )
-        for mode in ("on", "off"):
-            nll = metrics[f"nll_{mode}"]
-            assert metrics[f"bpb_{mode}"] == pytest.approx(nll / math.log(2))
-            assert metrics[f"ppl_{mode}"] == pytest.approx(math.exp(nll))
+        nll = metrics["nll_on"]
+        assert metrics["bpb_on"] == pytest.approx(nll / math.log(2))
+        assert metrics["ppl_on"] == pytest.approx(math.exp(nll))
     with pytest.raises(ValueError, match="no eligible"):
         _ = pe.evaluate_long_lm_texts(model, tok, ["ab"], lengths=(2, 4), tail_tokens=2)
     with pytest.raises(ValueError, match="positive"):
         _ = pe.evaluate_long_lm_texts(model, tok, [text], lengths=(0,), tail_tokens=2)
 
 
-@pytest.mark.parametrize("override", [{"use_gram_ffn": True}, {"use_witness": False}])
-def test_long_lm_texts_without_paired_witness_session(
-    model: AROLanguageModel, override: dict[str, bool]
-) -> None:
-    """Eager fallback (Gram FFN) and witness-less models score ON and report no OFF metrics."""
-    _ = torch.default_generator.manual_seed(8)
-    other = AROLanguageModel(replace(model.cfg, **override)).float().eval()
-    assert other.supports_static_session == ("use_gram_ffn" not in override)
-    tok = _byte_level()
-    text = "abcdefgh"
-    out = pe.evaluate_long_lm_texts(other, tok, [text], lengths=(2, 4), tail_tokens=2)
-    ids = tok.encode(text).ids[:6]  # documents are cut to max(lengths) + tail_tokens
-    lengths = cast("dict[str, dict[str, float | None]]", out["lengths"])
-    for length, metrics in lengths.items():
-        sums, _ = pe.score_token_spans(
-            other, [(ids[-(int(length) + 2) :], int(length))]
-        )
-        nll = cast("float", metrics["nll_on"])
-        assert math.isclose(nll, -sums[0] / 2, abs_tol=1e-5)
-        assert metrics["ppl_on"] == pytest.approx(math.exp(nll))
-        for key in ("nll_off", "ppl_off", "bpb_off", "delta_witness_nll"):
-            assert metrics[key] is None
+def test_select_corrupt_and_score_long_context(model: AROLanguageModel) -> None:
+    docs = [[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14], [15, 16]]
+    selected = pe.select_long_docs(docs, num_tokens=7, max_docs=1)
+    assert len(selected) == 1
+    assert selected[0] == docs[0]
+    with pytest.raises(ValueError, match=">= 2 documents"):
+        _ = pe.corrupt_oldest_half([docs[0]], context_len=6)
+    corrupted = pe.corrupt_oldest_half(docs[:2], context_len=6)
+    assert corrupted[0][:3] == docs[1][:3]
+    assert corrupted[0][3:] == docs[0][3:]
+    scores = pe.score_long_context(model, docs[:2], (4, 6), 2, corrupt=True, require_fp32=True)
+    assert len(scores) == 2
+    assert all(s.corrupted is not None for s in scores)
+    with pytest.raises(ValueError, match="non-empty"):
+        _ = pe.score_long_context(model, [], (4,), 2)
+    with pytest.raises(ValueError, match=">= 2 documents"):
+        _ = pe.score_long_context(model, [docs[0]], (4,), 2, corrupt=True)
+    with pytest.raises(ValueError, match="target_window"):
+        _ = pe.score_long_context(model, docs[:2], (4,), 5)
+    with pytest.raises(ValueError, match="Every document"):
+        _ = pe.score_long_context(model, docs, (4,), 2)
 
 
 def test_long_lm_texts_require_fp32_log_probs(model: AROLanguageModel) -> None:
@@ -368,7 +352,7 @@ def test_load_strict_fp32_master_rejects_non_fp32_or_nonfinite_weights(
     with pytest.raises(ValueError, match="nonfinite"):
         _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
     torch.save({"model_kind": "gpt", "model_cfg": cfg, "state_dict": state}, path)
-    with pytest.raises(ValueError, match="Expected a 'aro' checkpoint"):
+    with pytest.raises(ValueError, match="model_kind"):
         _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
 
 

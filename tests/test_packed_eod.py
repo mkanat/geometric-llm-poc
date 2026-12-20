@@ -25,8 +25,8 @@ def _device() -> torch.device:
     return torch.device("cuda" if _CUDA_TRITON else "cpu")
 
 
-@pytest.mark.parametrize(("size", "bias"), [(32768, 0.0), (49152, 0.25), (65537, -0.5)])
-def test_panel_readout_all_gradients(size: int, bias: float) -> None:
+@pytest.mark.parametrize("size", [32768, 49152, 65537])
+def test_panel_readout_all_gradients(size: int) -> None:
     """Include a non-divisible final panel, noncontiguous labels and cross-tile minimum ties."""
     seed_all(399)
     dev = _device()
@@ -41,9 +41,7 @@ def test_panel_readout_all_gradients(size: int, bias: float) -> None:
     labels[(0, 0)] = size - 1
     inputs = x, e, norm, scale, gamma
     dist = (x.square().sum(-1, keepdim=True) + norm - 2 * (x @ e.t())).clamp_min(0)
-    expected = alg_gap_nll(
-        dist / scale - bias * (norm / scale), labels, gamma, log2_power=7
-    )
+    expected = alg_gap_nll(dist / scale, labels, gamma, log2_power=7)
     with aro_runtime_mode("stage2b"):
         loss = kernels.panel_vocab_nll(
             x,
@@ -53,7 +51,6 @@ def test_panel_readout_all_gradients(size: int, bias: float) -> None:
             targets=labels,
             gamma=gamma,
             log2_power=7,
-            norm_bias_lambda=bias,
         )
         actual = torch.autograd.grad(3.5 * loss, inputs)
     torch.testing.assert_close(loss, expected, atol=2e-5, rtol=2e-6)
@@ -61,28 +58,18 @@ def test_panel_readout_all_gradients(size: int, bias: float) -> None:
         torch.testing.assert_close(g, ref, atol=2e-5, rtol=3e-5)
 
 
-@pytest.mark.parametrize("variant", ["flat", "witness", "gram", "midpoint", "unipolar"])
-def test_packed_eod_isolation(variant: str) -> None:
+def test_packed_eod_isolation() -> None:
     """Different boundaries per row, adjacent EOD, strict suffix and gradient independence."""
     seed_all(313)
     cfg = AROLMConfig(
         vocab_size=32,
         spatial_dim=4,
+        emergent_frame_dim=4,
         num_channels=4,
         scalar_dim=16,
         n_heads=2,
         n_layers=2,
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        scalar_separate_qk=True,
-        time_ruler_mode="rational_subquad",
         eod_token_id=31,
-        use_witness=variant == "witness",
-        use_gram_ffn=variant == "gram",
-        midpoint_refinement=variant == "midpoint",
-        # Paired (+r, -r) role poles (the production setting) everywhere except "unipolar".
-        use_bipolar_roles=variant != "unipolar",
     )
     m = AROLanguageModel(cfg).double()
     x = torch.tensor([[3, 2, 1, 31, 8, 7, 6, 5], [31, 2, 31, 31, 5, 6, 7, 8]])
@@ -94,7 +81,6 @@ def test_packed_eod_isolation(variant: str) -> None:
     torch.testing.assert_close(
         a[:, 1:], m.forward_pure_probs(x[:, 4:]), rtol=1e-10, atol=1e-12
     )
-    torch.testing.assert_close(a, m.forward_with_workspace(x).probs[:, 3:])
     params = tuple(m.parameters())
     grad_a = torch.autograd.grad(a[(..., 0)].sum(), params, allow_unused=True)
     grad_b = torch.autograd.grad(b[(..., 0)].sum(), params, allow_unused=True)
@@ -108,12 +94,12 @@ def test_packed_eod_isolation(variant: str) -> None:
 
 
 def test_document_scan_and_eod_validation() -> None:
-    cfg = AROLMConfig.from_dict({"vocab_size": 24, "eod_token_id": 7})
+    cfg = AROLMConfig.from_dict(
+        {"vocab_size": 24, "spatial_dim": 4, "emergent_frame_dim": 4, "eod_token_id": 7}
+    )
     assert cfg.eod_token_id == 7
     with pytest.raises(ValueError, match="eod_token_id"):
-        _ = AROLMConfig(vocab_size=24, eod_token_id=24)
-    with pytest.raises(ValueError, match="flat model"):
-        _ = AROLMConfig(vocab_size=24, eod_token_id=1, use_recursive_mediator=True)
+        _ = AROLMConfig(vocab_size=24, spatial_dim=4, emergent_frame_dim=4, eod_token_id=24)
     starts = torch.tensor([[0, 0, 2, 3, 3, 3]])
     x = torch.randn(1, 2, 6, 2, requires_grad=True)
     x.detach()[:, :, :2] = 1e10
@@ -130,15 +116,11 @@ def test_long_packed_fast_isolation(length: int) -> None:
     cfg = AROLMConfig(
         vocab_size=32,
         spatial_dim=4,
+        emergent_frame_dim=4,
         num_channels=2,
         scalar_dim=8,
         n_heads=2,
         n_layers=1,
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        scalar_separate_qk=True,
-        time_ruler_mode="rational_subquad",
         eod_token_id=0,
         max_seq_len=length,
     )
@@ -198,7 +180,6 @@ def test_panel_vocab_nll_rejects_malformed_inputs(change: str, message: str) -> 
             targets=args["targets"],
             gamma=args["gamma"],
             log2_power=7,
-            norm_bias_lambda=0.0,
         )
 
 
@@ -219,7 +200,6 @@ def test_compiled_panel_readout_gradients() -> None:
             targets=y,
             gamma=sharpness,
             log2_power=7,
-            norm_bias_lambda=0.0,
         )
 
     inputs = (x, e, gamma)
@@ -236,24 +216,19 @@ def test_compiled_panel_readout_gradients() -> None:
         torch.testing.assert_close(g, ref, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("untied", [False, True])
-def test_large_packed_lm_loss_and_master_grads(*, untied: bool) -> None:
+def test_large_packed_lm_loss_and_master_grads() -> None:
     seed_all(701)
     m = AROLanguageModel(
         AROLMConfig(
             vocab_size=49152,
             num_channels=4,
             spatial_dim=4,
+            emergent_frame_dim=4,
             n_heads=2,
             scalar_dim=16,
             n_layers=1,
-            attn_kernel="algebraic",
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
             readout_log2_power=7,
             eod_token_id=5,
-            untie_output_emb=untied,
-            readout_norm_bias_lambda=0.15,
         )
     )
     x = torch.randint(49152, (2, 13))
@@ -283,7 +258,7 @@ def test_fast_panel_matches_dense_bf16_operands() -> None:
 
     def panel() -> Tensor:
         return kernels.panel_vocab_nll(
-            x, e, norms, den, targets=y, gamma=gamma, log2_power=7, norm_bias_lambda=0
+            x, e, norms, den, targets=y, gamma=gamma, log2_power=7
         )
 
     strict = panel()

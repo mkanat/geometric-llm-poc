@@ -63,9 +63,7 @@ def test_fast_panel_loss_and_all_derivatives() -> None:
     targets = torch.randint(1536, (6,), generator=gen, device=_DEVICE)
     inputs = (x, e, norms, scale, gamma)
     dist = (x.square().sum(1, keepdim=True) + norms - 2 * (x @ e.T)).clamp_min(0)
-    ref = alg_gap_nll(
-        dist / scale - 0.15 * (norms / scale), targets, gamma, log2_power=7
-    )
+    ref = alg_gap_nll(dist / scale, targets, gamma, log2_power=7)
     expected = torch.autograd.grad(ref, inputs)
     with kernels.fast_hopper_mode():
         loss = kernels.panel_vocab_nll(
@@ -76,7 +74,6 @@ def test_fast_panel_loss_and_all_derivatives() -> None:
             targets=targets,
             gamma=gamma,
             log2_power=7,
-            norm_bias_lambda=0.15,
         )
         actual = torch.autograd.grad(loss, inputs)
     torch.testing.assert_close(loss, ref, atol=2e-5, rtol=2e-6)
@@ -100,7 +97,7 @@ def test_panel_loss_without_autograd_matches_training_loss_bitwise(vocab_size: i
 
     def loss() -> torch.Tensor:
         return kernels.panel_vocab_nll(
-            x, e, norms, scale, targets=targets, gamma=gamma, log2_power=7, norm_bias_lambda=0.15
+            x, e, norms, scale, targets=targets, gamma=gamma, log2_power=7
         )
 
     with kernels.fast_hopper_mode():
@@ -124,9 +121,6 @@ def test_packed_hopper_window_coverage() -> None:
     out = ops.launch_flash_alg_attn_fwd(
         (u, h.new_zeros(1, 256), h.new_ones(1, 1, length), q, q, values, q, h, h * 0, h, h),
         log2_power=4,
-        use_bipolar=True,
-        use_subquad_time=True,
-        bf16_sv=True,
         starts=starts,
     )
     counts = (pos + 1 - starts).float().unsqueeze(1)
@@ -173,9 +167,6 @@ def test_packed_hopper_tile_boundary() -> None:
         return ops.launch_flash_alg_attn_fwd(
             args,
             log2_power=4,
-            use_bipolar=True,
-            use_subquad_time=True,
-            bf16_sv=True,
             starts=starts,
         )
 
@@ -187,9 +178,6 @@ def test_packed_hopper_tile_boundary() -> None:
         (*args, *out),
         (grads[0], grads[1], grads[2], grads[3]),
         log2_power=4,
-        use_bipolar=True,
-        use_subquad_time=True,
-        bf16_sv=True,
         starts=starts,
     )
     for idx in (0, 2, 3, 4, 5, 6):
@@ -202,8 +190,7 @@ def test_packed_hopper_tile_boundary() -> None:
         torch.testing.assert_close(a[:, :, cut:], b[:, :, cut:], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("bias", [0.0, 0.25])
-def test_native_bf16_readout(bias: float) -> None:  # noqa: PLR0914
+def test_native_bf16_readout() -> None:  # noqa: PLR0914
     """Check the three native products, fused tie correction and all five derivatives."""
     gen = torch.Generator(device=_DEVICE).manual_seed(43)
     x = torch.randn(5, 64, generator=gen, device=_DEVICE).bfloat16()
@@ -224,17 +211,16 @@ def test_native_bf16_readout(bias: float) -> None:  # noqa: PLR0914
     weight = dot.new_tensor(0.375)
     correction = dot.new_empty(5)
     loss, low, z, ties = ops.launch_vocab_alg_gap_nll_fwd(
-        args, log2_power=7, norm_bias_lambda=bias, tie_grad=correction
+        args, log2_power=7, tie_grad=correction
     )
     assert ties[0] == 2
     g, px, ne, ds, gs = ops.launch_vocab_alg_gap_nll_bwd(
         (*args, low, z, ties),
         weight,
         log2_power=7,
-        norm_bias_lambda=bias,
         tie_grad=correction,
     )
-    ref, grad, *other = kernels._panel_reference(args, weight, 7, bias)  # pyright: ignore[reportPrivateUsage]
+    ref, grad, *other = kernels._panel_reference(args, weight, 7)  # pyright: ignore[reportPrivateUsage]
     assert g.dtype == torch.bfloat16
     for a, b in zip((loss, px, ne, ds, gs), (ref, *other), strict=True):
         torch.testing.assert_close(a, b, atol=2e-6, rtol=2e-5)
@@ -270,7 +256,7 @@ def test_fused_hopper_geometry() -> None:  # noqa: PLR0914
     grads = sample(3, 8, 64), sample(3, 16), sample(3, 16)
     for t in (vc, *params):
         _ = t.requires_grad_()
-    actual = kernels._OP_GEOM_BLOCK_FWD(x, vc, *params, True)  # pyright: ignore[reportPrivateUsage]  # noqa: FBT003
+    actual = kernels._OP_GEOM_BLOCK_FWD(x, vc, *params)  # pyright: ignore[reportPrivateUsage]
     back = torch.autograd.grad(actual, (vc, *params), grads)
     w1, w2, w3, a, b, c, scale, dg1, dg2 = params
 

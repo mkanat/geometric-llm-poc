@@ -1,15 +1,13 @@
-"""ARO-LM: Causal Axiomatic Relational Language Model in arbitrary N dimensions.
+"""ARO-LM: Causal Axiomatic Relational Language Model (pure-geometric Arm C architecture).
 
-Supports both the locked v0.4 dual-stream reference and the 100% pure-geometry,
-zero-Transformer, zero-transcendental `ARO-Pure` architecture (Lean 4 Parts 1-12):
-  - Anonymous vocabulary points `token_emb: (V, C, N)` with zero pre-determined concept orthogonality.
-  - Emergent secs. 20-21 orthonormal spatial reference frame `Q(E)` built purely from existing
-    vocabulary points via zero-sum contrasts and Modified Gram-Schmidt (Part 10).
-  - Strictly causal prefix scaling and centroid (sec. 10 No Imaginary Points, Part 6).
-  - Paired bipolar syntactic role attention and optional 2-step constructive midpoint refinement
-    (Parts 7, 11, 12).
-  - Weight-tied scale-normalized squared Euclidean nearest-point readout with either legacy
-    softmax or pure algebraic sec. 13-gap Cauchy probabilities (`alg_gap`, zero `exp`, Part 12).
+Pure-geometry, zero-Transformer, zero-transcendental forward architecture:
+  - Weight-tied vocabulary constellations `token_emb: (V, C, N)`.
+  - Emergent orthonormal QR spatial frame `Q(E)` built purely from existing vocabulary points.
+  - Strictly causal prefix scaling and centroid with packed EOD document isolation.
+  - Paired bipolar syntactic role attention with rational-subquadratic time ruler, separate-Q/K
+    scalar metric, and rational-SiLU SwiGLU scalar FFN coupled to the Vector-Neuron geometric FFN.
+  - Scale-normalized squared Euclidean nearest-point readout with pure algebraic gap weights
+    (`alg_gap`, zero `exp`/`softmax`).
 """
 
 from __future__ import annotations
@@ -25,20 +23,16 @@ from torch.nn import functional as fn
 
 from aro.geometry import (
     EmergentSpatialFrame,
-    TimeRulerMode,
     alg_gap_log_probs,
     alg_gap_nll,
     alg_gap_weights,
     alg_positive,
     alg_tanh,
     build_emergent_spatial_frame,
-    causal_or_global_centroid,
+    causal_centroid,
     frame_role_axes,
-    geometric_scalar_features,
     inv_alg_positive,
     safe_div,
-    safe_sqrt,
-    vocab_rms_scale,
     work_float_dtype,
     zero_sum_contrast_matrix,
 )
@@ -46,134 +40,99 @@ from aro.inference import (
     StaticInferenceSession,
     check_temperature,
     document_starts,
-    needs_spatial_axes,
-    readout_gamma,
     vocab_d2_hat,
 )
 from aro.kernels import (
     document_mean,
     fast_hopper_enabled,
-    fused_vocab_alg_gap_nll,
     get_aro_runtime_mode,
     is_non_compiler_dispatch_active,
     packed_projection,
     panel_vocab_nll,
     scalar_projection,
 )
-from aro.layers import AROLayer, AROLayerConfig, ScalarMetricMode, apply_channel_matrix
+from aro.layers import AROLayer, AROLayerConfig, apply_channel_matrix
 from aro.models.config_dict import config_from_dict
-from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs, sample_next_token
-from aro.observer import non_coincidence_energy
-from aro.recursive_mediator import (
-    RecursiveMediatorBranch,
-    RecursiveMediatorConfig,
-    RecursiveRunOptions,
-)
-from aro.witness import GeometricWitnessConfig, GeometricWitnessLayer
+from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
 
     from torch import Tensor
 
-    from aro.layers import AttentionDiagnostics
-    from aro.models.baselines import StandardGPTBaseline
-    from aro.recursive_mediator import MediatorState, RecursiveBranchTrace
-
-# Removed features that archived configs still serialize, with the value meaning "off".
+# Retired config knobs serialized by historical production checkpoints (must match fixed value).
 _RETIRED_CONFIG_KEYS: dict[str, object] = {
     "local_ctx_compat_mode": "none",
     "local_ctx_compat_dim": None,
     "local_ctx_compat_ramp_scale": None,
+    "dropout": 0.0,
+    "time_ruler_mode": "rational_subquad",
+    "use_bipolar_roles": True,
+    "use_spatial_frame": True,
+    "attn_kernel": "algebraic",
+    "attn_weight_norm": "algebraic",
+    "gate_mode": "algebraic",
+    "scalar_ffn_activation": "rational_silu",
+    "readout_mode": "alg_gap",
+    "readout_norm_bias_lambda": 0.0,
+    "untie_output_emb": False,
+    "scalar_separate_qk": True,
+    "scalar_qk_rmsnorm": False,
+    "scalar_metric_mode": "dist_sq",
+    "midpoint_refinement": False,
+    "midpoint_eta": 0.5,
+    "use_witness": False,
+    "witness_hops": 2,
+    "witness_heads": 2,
+    "witness_match_channels": 16,
+    "witness_window": 4,
+    "witness_memory_mode": "unordered",
+    "witness_anchor_only_window": False,
+    "use_recursive_mediator": False,
+    "recursive_rounds": 3,
+    "recursive_hops": 2,
+    "recursive_channels": 24,
+    "recursive_struct_heads": 4,
+    "recursive_use_addr_pointers": False,
+    "recursive_learned_boundary": False,
+    "recursive_evidence_gate": False,
+    "recursive_use_contextual_struct": False,
+    "recursive_adaptive_halt": False,
+    "recursive_use_relation_match": True,
+    "recursive_ctx_norm": False,
+    "recursive_ctx_center": None,
+    "recursive_ctx_rms": None,
+    "emergent_frame_method": "qr",
+    "use_gram_ffn": False,
+    "gram_hidden_dim": 128,
+    "projection_precision": "fp32",
+    "legacy_frame_sqrt": False,
 }
-
-
-# Witness memory is an unordered bag of past relations; it is the only mode.
-type WitnessMemoryMode = Literal["unordered"]
 
 
 @dataclass(frozen=True, slots=True)
 class AROLMConfig:
-    """Hyperparameters for `AROLanguageModel`."""
+    """Hyperparameters for `AROLanguageModel` (defaults to the Arm C equation of record)."""
 
     vocab_size: int
-    max_seq_len: int = 256
-    num_channels: int = 24
-    spatial_dim: int = 8
-    n_layers: int = 6
-    n_heads: int = 6
-    scalar_dim: int = 192
-    scalar_mult: int = 4
-    dropout: float = 0.0
-    time_ruler_mode: TimeRulerMode = "log"
-    use_bipolar_roles: bool = True
-    use_spatial_frame: bool = True
-    attn_kernel: Literal["exp_rbf", "algebraic"] = "exp_rbf"
-    attn_weight_norm: Literal["algebraic", "softmax"] = "algebraic"
-    attn_log2_power: int = 4
-    gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh"
-    scalar_ffn_activation: Literal["auto", "algebraic", "rational_silu", "silu"] = "auto"
-    readout_mode: Literal["softmax", "alg_gap", "alg_exp"] = "softmax"
-    readout_log2_power: int = 5
-    readout_norm_bias_lambda: float = 0.0
-    untie_output_emb: bool = False
-    scalar_separate_qk: bool = False
-    scalar_metric_head_dims: tuple[int, ...] | None = None
-    scalar_qk_rmsnorm: bool = False
-    scalar_metric_mode: ScalarMetricMode = "dist_sq"
-    midpoint_refinement: bool = False
-    midpoint_eta: float = 0.5
-    use_witness: bool = False
-    witness_hops: int = 2
-    witness_heads: int = 2
-    witness_match_channels: int = 16
-    witness_window: int = 4
-    use_recursive_mediator: bool = False
-    recursive_rounds: int = 3
-    recursive_hops: int = 2
-    recursive_channels: int = 24
-    recursive_struct_heads: int = 4
-    recursive_use_addr_pointers: bool = False
-    recursive_learned_boundary: bool = False
-    recursive_evidence_gate: bool = False
-    recursive_use_contextual_struct: bool = False
-    recursive_adaptive_halt: bool = False
-    recursive_use_relation_match: bool = True
-    recursive_ctx_norm: bool = False
-    recursive_ctx_center: bool | None = None
-    recursive_ctx_rms: bool | None = None
+    max_seq_len: int = 2048
+    num_channels: int = 6
+    spatial_dim: int = 128
     emergent_frame_dim: int | None = None
-    emergent_frame_method: Literal["mgs", "qr"] = "mgs"
+    n_layers: int = 14
+    n_heads: int = 4
+    scalar_dim: int = 768
+    scalar_mult: int = 4
     scalar_ffn_hidden_dims: tuple[int, ...] | None = None
-    use_gram_ffn: bool = False
-    gram_hidden_dim: int = 128
-    witness_memory_mode: WitnessMemoryMode = "unordered"
-    witness_anchor_only_window: bool = False
-    # Serialized in every checkpoint; only strict FP32 projections remain.
-    projection_precision: Literal["fp32"] = "fp32"
-    legacy_frame_sqrt: bool = False
-    eod_token_id: int | None = None
+    scalar_metric_head_dims: tuple[int, ...] | None = None
+    attn_log2_power: int = 4
+    readout_log2_power: int = 7
+    eod_token_id: int | None = 0
 
     def __post_init__(self) -> None:
         """Reject configs that `AROLanguageModel` cannot build, before any weights exist."""
-        if self.eod_token_id is not None:
-            if not 0 <= self.eod_token_id < self.vocab_size:
-                raise ValueError("eod_token_id outside vocabulary")
-            if self.use_recursive_mediator:
-                raise ValueError("Packed EOD isolation requires a flat model (no recursive mediator)")
-        if not math.isfinite(self.readout_norm_bias_lambda):
-            raise ValueError(
-                f"readout_norm_bias_lambda must be finite, got {self.readout_norm_bias_lambda}"
-            )
-        self._check_per_layer_dims()
-        if self.use_recursive_mediator and self.recursive_channels % self.recursive_struct_heads != 0:
-            raise ValueError(
-                f"recursive_channels ({self.recursive_channels}) must be divisible by "
-                + f"recursive_struct_heads ({self.recursive_struct_heads})"
-            )
-        _ = self.layer_configs()
-
-    def _check_per_layer_dims(self) -> None:
+        if self.eod_token_id is not None and not 0 <= self.eod_token_id < self.vocab_size:
+            raise ValueError("eod_token_id outside vocabulary")
         for name, dims in (
             ("scalar_ffn_hidden_dims", self.scalar_ffn_hidden_dims),
             ("scalar_metric_head_dims", self.scalar_metric_head_dims),
@@ -182,15 +141,12 @@ class AROLMConfig:
                 raise ValueError(
                     f"{name} length ({len(dims)}) must equal n_layers ({self.n_layers})"
                 )
-        if self.scalar_dim > 0 and min(self.scalar_metric_head_dims or (1,)) <= 0:
-            raise ValueError(
-                f"scalar_metric_head_dims must be positive, got {self.scalar_metric_head_dims}"
-            )
         frame_dim = self.resolved_frame_dim
         if self.vocab_size <= frame_dim:
             raise ValueError(
                 f"vocab_size ({self.vocab_size}) must exceed the emergent frame dimension ({frame_dim})"
             )
+        _ = self.layer_configs()
 
     def layer_configs(self) -> tuple[AROLayerConfig, ...]:
         """Build the validated per-layer configs of the `n_layers` backbone layers."""
@@ -201,31 +157,19 @@ class AROLMConfig:
             hidden_channels=2 * self.num_channels,
             scalar_dim=self.scalar_dim,
             scalar_mult=self.scalar_mult,
-            use_gram_ffn=self.use_gram_ffn,
-            gram_hidden_dim=self.gram_hidden_dim,
-            use_time_ruler=True,
-            time_ruler_mode=self.time_ruler_mode,
-            use_bipolar_roles=self.use_bipolar_roles,
-            causal=True,
             residual_scale=0.5 / math.sqrt(max(1, self.n_layers)),
-            dropout=self.dropout,
-            attn_kernel=self.attn_kernel,
-            attn_weight_norm=self.attn_weight_norm,
             attn_log2_power=self.attn_log2_power,
-            scalar_separate_qk=self.scalar_separate_qk,
-            scalar_qk_rmsnorm=self.scalar_qk_rmsnorm,
-            scalar_metric_mode=self.scalar_metric_mode,
-            gate_mode=self.gate_mode,
-            scalar_ffn_activation=self.scalar_ffn_activation,
-            midpoint_refinement=self.midpoint_refinement,
-            midpoint_eta=self.midpoint_eta,
         )
         return tuple(
             replace(
                 base,
-                scalar_ffn_hidden_dim=None if self.scalar_ffn_hidden_dims is None else self.scalar_ffn_hidden_dims[idx],
+                scalar_ffn_hidden_dim=(
+                    None if self.scalar_ffn_hidden_dims is None else self.scalar_ffn_hidden_dims[idx]
+                ),
                 scalar_metric_head_dim=(
-                    None if self.scalar_metric_head_dims is None else self.scalar_metric_head_dims[idx]
+                    None
+                    if self.scalar_metric_head_dims is None
+                    else self.scalar_metric_head_dims[idx]
                 ),
             )
             for idx in range(self.n_layers)
@@ -243,87 +187,42 @@ class AROLMConfig:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> AROLMConfig:
-        """Construct a validated `AROLMConfig` from a serialized dictionary.
-
-        Missing keys take the dataclass defaults. Unknown keys, unknown enum values and
-        retired features that were switched on raise `ValueError`.
-        """
-        return config_from_dict(
-            cls,
-            raw,
-            type_names={
-                "ScalarMetricMode": ScalarMetricMode,
-                "TimeRulerMode": TimeRulerMode,
-                "WitnessMemoryMode": WitnessMemoryMode,
-            },
-            retired=_RETIRED_CONFIG_KEYS,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class LMWorkspaceOutput:
-    """Full geometric workspace output for CLI inspection and diagnostics."""
-
-    logits: Tensor
-    probs: Tensor
-    predicted_points: Tensor
-    vocab_scale: Tensor
-    non_coincidence: Tensor
-    layer_diagnostics: list[AttentionDiagnostics]
-    recursive_states: list[MediatorState] | None = None
-    layer_rel_displacements: tuple[float, ...] = ()
+        """Construct a validated `AROLMConfig` from a serialized dictionary."""
+        return config_from_dict(cls, raw, retired=_RETIRED_CONFIG_KEYS)
 
 
 @final
 class _ScalarFrameReadoutBranch(nn.Module):
-    """Sim(N)-invariant channel gate and full-rank secs. 20-21 spatial-frame coordinate readout."""
+    """Sim(N)-invariant algebraic channel gate and spatial-frame coordinate readout."""
 
     num_ch: int
-    spatial_dim: int
-    use_algebraic: bool
+    frame_dim: int
     s_norm: TypedRMSNorm
     s_gate: TypedLinear
-    s_to_coords: TypedLinear | None
+    s_to_coords: TypedLinear
 
-    def __init__(
-        self,
-        num_channels: int,
-        spatial_dim: int,
-        scalar_dim: int,
-        *,
-        use_spatial_frame: bool,
-        gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh",
-    ) -> None:
-        """Initialize scalar gate and optional full-rank relational frame coordinate projection."""
+    def __init__(self, num_channels: int, frame_dim: int, scalar_dim: int) -> None:
         super().__init__()
         self.num_ch = num_channels
-        self.spatial_dim = spatial_dim
-        self.use_algebraic = gate_mode == "algebraic"
+        self.frame_dim = frame_dim
         self.s_norm = TypedRMSNorm(scalar_dim)
         self.s_gate = TypedLinear(scalar_dim, num_channels, bias=False)
         _ = nn.init.normal_(self.s_gate.weight, std=0.1 / math.sqrt(scalar_dim))
-        if use_spatial_frame:
-            self.s_to_coords = TypedLinear(scalar_dim, num_channels * spatial_dim, bias=False)
-            _ = nn.init.normal_(self.s_to_coords.weight, std=0.3 / math.sqrt(scalar_dim))
-        else:
-            self.s_to_coords = None
+        self.s_to_coords = TypedLinear(scalar_dim, num_channels * frame_dim, bias=False)
+        _ = nn.init.normal_(self.s_to_coords.weight, std=0.3 / math.sqrt(scalar_dim))
 
     def compute_gate_and_displacement(
         self,
         s: Tensor,
         frame: EmergentSpatialFrame,
         target_dtype: torch.dtype,
-    ) -> tuple[Tensor, Tensor | None]:
-        """Return `(channel_gate, optional_frame_displacement)` in `target_dtype`."""
+    ) -> tuple[Tensor, Tensor]:
+        """Return `(channel_gate, frame_displacement)` in `target_dtype`."""
         s_n = self.s_norm.forward(s)
-        raw_g = scalar_projection(s_n, self.s_gate.weight)
-        act_g = alg_tanh(raw_g) if self.use_algebraic else torch.tanh(raw_g)
-        gate = (1.0 + act_g).to(target_dtype).unsqueeze(-1)
-        if self.s_to_coords is None:
-            return gate, None
+        gate = (1.0 + alg_tanh(scalar_projection(s_n, self.s_gate.weight))).to(target_dtype).unsqueeze(-1)
         batch, seq_len, _ = s.shape
         coords = scalar_projection(s_n, self.s_to_coords.weight).to(target_dtype).view(
-            batch, seq_len, self.num_ch, self.spatial_dim
+            batch, seq_len, self.num_ch, self.frame_dim
         )
         f_mat = (frame.q_axes * frame.coord_scale.to(frame.q_axes.dtype)).to(target_dtype)
         return gate, torch.matmul(coords, f_mat)
@@ -331,322 +230,114 @@ class _ScalarFrameReadoutBranch(nn.Module):
 
 @final
 class _SpatialFrameReadout(nn.Module):
-    """Lean-verified `spatialFrameReadout` combining local transport and emergent frame addressing."""
+    """Spatial-frame readout combining local channel transport and emergent frame addressing."""
 
     w_loc: nn.Parameter
-    scalar_branch: _ScalarFrameReadoutBranch | None
+    scalar_branch: _ScalarFrameReadoutBranch
 
-    def __init__(
-        self,
-        num_channels: int,
-        spatial_dim: int,
-        scalar_dim: int,
-        *,
-        use_spatial_frame: bool,
-        gate_mode: Literal["sigmoid_tanh", "algebraic"] = "sigmoid_tanh",
-    ) -> None:
-        """Initialize local channel transport and optional scalar frame readout branch."""
+    def __init__(self, num_channels: int, frame_dim: int, scalar_dim: int) -> None:
         super().__init__()
         self.w_loc = nn.Parameter(
             torch.randn(num_channels, num_channels) * (0.8 / math.sqrt(num_channels))
         )
-        self.scalar_branch = (
-            _ScalarFrameReadoutBranch(
-                num_channels,
-                spatial_dim,
-                scalar_dim,
-                use_spatial_frame=use_spatial_frame,
-                gate_mode=gate_mode,
-            )
-            if scalar_dim > 0
-            else None
-        )
+        self.scalar_branch = _ScalarFrameReadoutBranch(num_channels, frame_dim, scalar_dim)
 
     @override
-    def forward(self, x: Tensor, s: Tensor | None, frame: EmergentSpatialFrame, starts: Tensor | None = None) -> Tensor:
+    def forward(
+        self, x: Tensor, s: Tensor, frame: EmergentSpatialFrame, starts: Tensor | None = None
+    ) -> Tensor:
         """Project `(x, s, frame)` to predicted next-token points `(B, L, C, N)` equivariantly."""
         mu_causal = (
-            causal_or_global_centroid(x, causal=True)
-            if starts is None else document_mean(x.mean(2), starts).unsqueeze(2)
+            causal_centroid(x) if starts is None else document_mean(x.mean(2), starts).unsqueeze(2)
         )
-        rel = x - mu_causal
-        frame_disp: Tensor | None = None
-        if self.scalar_branch is not None and s is not None:
-            gate, frame_disp = self.scalar_branch.compute_gate_and_displacement(s, frame, x.dtype)
-            rel = torch.mul(rel, gate)
-        # Design choice (Euclidean-respecting, not uniquely forced by secs. 1-24):
-        # `w_loc` mixes centered constellation channels linearly across C (preserving O(N)
-        # Roundness), without restricting predictions to the convex hull of vocabulary points.
-        loc = apply_channel_matrix(self.w_loc, rel)
-        if frame_disp is not None:
-            return frame.vocab_centroid.to(x.dtype) + loc + frame_disp
-        return mu_causal + loc
+        gate, frame_disp = self.scalar_branch.compute_gate_and_displacement(s, frame, x.dtype)
+        loc = apply_channel_matrix(self.w_loc, torch.mul(x - mu_causal, gate))
+        return frame.vocab_centroid.to(x.dtype) + loc + frame_disp
 
 
 @final
 class AROLanguageModel(nn.Module):
-    """Causal Sim(N)-invariant language model built from Lean-verified ARO layers."""
+    """Causal Sim(N)-invariant pure-geometric language model (Arm C architecture)."""
 
     cfg: AROLMConfig
     token_emb: nn.Parameter
-    output_emb: nn.Parameter | None
     frame_contrasts: Tensor
-    init_s: TypedLinear | None
+    init_s: TypedLinear
     _typed_layers: list[AROLayer]
-    _capture_weights: list[Tensor | None] | None = None
-    _compiled_layer_fns: list[Callable[..., tuple[Tensor, Tensor | None]]] | None
-    _compiled_frame_fn: Callable[[Tensor, Tensor], tuple[Tensor, ...]] | None
-    _compiled_readout_fn: Callable[[Tensor, Tensor | None, Tensor, Tensor, Tensor, Tensor | None], Tensor] | None
-    _compiled_witness_fn: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor] | None
+    _capture_weights: list[Tensor] | None = None
+    _compiled_layer_fns: list[Callable[..., tuple[Tensor, Tensor]]] | None
+    _compiled_readout_fn: Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor] | None
     _compiled_loss_fn: Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor]], Tensor] | None
     layers: nn.ModuleList
     readout: _SpatialFrameReadout
-    witness_layer: GeometricWitnessLayer | None
-    witness_blend_raw: nn.Parameter | None
-    recursive_branch: RecursiveMediatorBranch | None
-    recursive_blend_raw: nn.Parameter | None
     log_gamma: nn.Parameter
 
     def __init__(self, cfg: AROLMConfig) -> None:
-        """Initialize anonymous vocabulary points, emergent spatial frame, and causal ARO stack."""
+        """Initialize anonymous vocabulary points, emergent QR frame, and causal ARO stack."""
         super().__init__()
         self.cfg = cfg
-        # Design choice (Euclidean-respecting, not uniquely forced by secs. 1-24):
-        # Each vocabulary token is a constellation of `num_channels` points in R^N (rather than
-        # a single point) so O(N)-equivariant channel matrices have O(C^2) learnable capacity
-        # while spatial concept angles in R^N remain completely unconstrained (sec. 20.1).
         frame_dim = cfg.resolved_frame_dim
         self.token_emb = nn.Parameter(
             torch.randn(cfg.vocab_size, cfg.num_channels, cfg.spatial_dim) * 0.5
         )
-        self.output_emb = (
-            nn.Parameter(self.token_emb.detach().clone()) if cfg.untie_output_emb else None
-        )
-        contrasts = zero_sum_contrast_matrix(
-            frame_dim, cfg.vocab_size, legacy_sqrt=cfg.legacy_frame_sqrt
-        )
+        contrasts = zero_sum_contrast_matrix(frame_dim, cfg.vocab_size)
         self.register_buffer("frame_contrasts", contrasts, persistent=False)
         self.frame_contrasts = contrasts
 
-        in_s_dim = (
-            cfg.num_channels * frame_dim if cfg.use_spatial_frame else 2 * cfg.num_channels
-        )
-        self.init_s = TypedLinear(in_s_dim, cfg.scalar_dim, bias=False) if cfg.scalar_dim > 0 else None
+        self.init_s = TypedLinear(cfg.num_channels * frame_dim, cfg.scalar_dim, bias=False)
         self._typed_layers = [AROLayer(layer_cfg) for layer_cfg in cfg.layer_configs()]
         self._compiled_layer_fns = None
-        self._compiled_frame_fn = None
         self._compiled_readout_fn = None
-        self._compiled_witness_fn = None
         self._compiled_loss_fn = None
         self._force_eager: bool = False
         self.layers = nn.ModuleList(self._typed_layers)
-        self.readout = _SpatialFrameReadout(
-            cfg.num_channels,
-            frame_dim,
-            cfg.scalar_dim,
-            use_spatial_frame=cfg.use_spatial_frame,
-            gate_mode=cfg.gate_mode,
-        )
-        if cfg.use_witness:
-            self.witness_layer = GeometricWitnessLayer(
-                GeometricWitnessConfig(
-                    num_channels=cfg.num_channels,
-                    n_heads=cfg.witness_heads,
-                    match_channels=cfg.witness_match_channels,
-                    local_window=cfg.witness_window,
-                    anchor_only_window=cfg.witness_anchor_only_window,
-                )
-            )
-            self.witness_blend_raw = nn.Parameter(torch.tensor(inv_alg_positive(0.35)))
-        else:
-            self.witness_layer = None
-            self.witness_blend_raw = None
-        if cfg.use_recursive_mediator:
-            self.recursive_branch = RecursiveMediatorBranch(
-                cfg.num_channels,
-                RecursiveMediatorConfig(
-                    num_channels=cfg.recursive_channels,
-                    n_construct_rounds=cfg.recursive_rounds,
-                    n_witness_hops=cfg.recursive_hops,
-                    n_struct_heads=cfg.recursive_struct_heads,
-                    match_channels=min(16, cfg.recursive_channels),
-                    gate_channels=min(8, cfg.recursive_channels),
-                    use_addr_pointers=cfg.recursive_use_addr_pointers,
-                    allow_null_hop0=not cfg.recursive_evidence_gate,
-                    use_learned_boundary=cfg.recursive_learned_boundary,
-                    use_evidence_gate=cfg.recursive_evidence_gate,
-                    use_adaptive_halt=cfg.recursive_adaptive_halt,
-                    use_relation_match=cfg.recursive_use_relation_match,
-                    use_ctx_norm=cfg.recursive_ctx_norm,
-                    use_ctx_center=cfg.recursive_ctx_center,
-                    use_ctx_rms=cfg.recursive_ctx_rms,
-                ),
-            )
-            init_blend = 3.0 if cfg.recursive_evidence_gate else 0.35
-            self.recursive_blend_raw = nn.Parameter(torch.tensor(inv_alg_positive(init_blend)))
-        else:
-            self.recursive_branch = None
-            self.recursive_blend_raw = None
-        init_gamma = (
-            inv_alg_positive(16.0) if cfg.readout_mode in {"alg_gap", "alg_exp"} else 2.8
-        )
-        self.log_gamma = nn.Parameter(torch.tensor(init_gamma))
+        self.readout = _SpatialFrameReadout(cfg.num_channels, frame_dim, cfg.scalar_dim)
+        self.log_gamma = nn.Parameter(torch.tensor(inv_alg_positive(16.0)))
 
     @property
     def outputs_log_probs(self) -> bool:
-        """Whether `forward()` already returns normalized log-probabilities (zero `exp`/`softmax`)."""
-        return self.cfg.readout_mode == "alg_gap"
+        """`forward()` always emits normalized algebraic-gap log-probabilities."""
+        return True
+
+    @property
+    def supports_static_session(self) -> bool:
+        """Every Arm C model supports `StaticInferenceSession` directly."""
+        return True
 
     @property
     def aro_layers(self) -> tuple[AROLayer, ...]:
         """Typed tuple of causal `AROLayer` blocks in stack order."""
         return tuple(self._typed_layers)
 
-    def _encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor | None:
-        """Compute Sim(N)-invariant initial scalar features in the Observer's emergent frame."""
-        if self.init_s is None:
-            return None
-        if self.cfg.use_spatial_frame:
-            rel_e = x - frame.vocab_centroid.to(x.dtype)
-            inv_coords = safe_div(
-                torch.matmul(rel_e, frame.q_axes.to(x.dtype).T),
-                frame.coord_scale.to(x.dtype),
-            )
-            return scalar_projection(inv_coords.flatten(-2), self.init_s.weight)
-        return self.init_s.forward(geometric_scalar_features(x))
+    def _encode_initial_scalars(self, x: Tensor, frame: EmergentSpatialFrame) -> Tensor:
+        rel_e = x - frame.vocab_centroid.to(x.dtype)
+        inv_coords = safe_div(
+            torch.matmul(rel_e, frame.q_axes.to(x.dtype).T),
+            frame.coord_scale.to(x.dtype),
+        )
+        return scalar_projection(inv_coords.flatten(-2), self.init_s.weight)
 
     @staticmethod
-    def normalized_vocab_dist_sq(  # noqa: PLR0913
+    def normalized_vocab_dist_sq(
         pred_pts: Tensor,
-        emb: Tensor,
-        v_scale: Tensor,
-        *,
-        frame: EmergentSpatialFrame | None = None,
-        output_emb: Tensor | None = None,
-        norm_bias_lambda: float = 0.0,
+        frame: EmergentSpatialFrame,
     ) -> Tensor:
-        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`.
-
-        When `output_emb` is provided (untied readout), final distances are computed against
-        `output_emb` centered around the input table's origin and normalized by the input table's
-        RMS scale so joint Sim(N) transformations of `(emb, output_emb)` remain strictly invariant.
-        When `norm_bias_lambda != 0.0`, subtracts `norm_bias_lambda * ||(e_v - mu) / D||^2`
-        before row-minimum gap formation while preserving exact Sim(N) invariance.
-        """
+        """Compute translation-canceling scale-normalized squared distances `(B, L, V)`."""
         work_dtype = work_float_dtype(pred_pts.dtype)
-        if frame is not None:
-            origin = frame.vocab_centroid.to(work_dtype)
-            denom = frame.vocab_scale_sq
-            if output_emb is None:
-                e_w = frame.vocab_centered_flat
-                e_sq = frame.vocab_sq_norms.view(1, 1, -1)
-            else:
-                e_w = (output_emb.to(work_dtype) - origin).flatten(-2)
-                e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
-        else:
-            origin = emb.mean(dim=0).to(work_dtype)
-            target_emb = emb if output_emb is None else output_emb
-            e_w = (target_emb.to(work_dtype) - origin).flatten(-2)
-            e_sq = (e_w * e_w).sum(dim=-1).view(1, 1, -1)
-            denom = (v_scale * v_scale).to(work_dtype)
-        p_w = (pred_pts.to(work_dtype) - origin).flatten(-2)
+        p_w = (pred_pts.to(work_dtype) - frame.vocab_centroid.to(work_dtype)).flatten(-2)
+        e_w = frame.vocab_centered_flat
+        e_sq = frame.vocab_sq_norms.view(1, 1, -1)
         dot = (
             scalar_projection(p_w, e_w)
             if fast_hopper_enabled() and work_dtype == torch.float32
             else torch.matmul(p_w, e_w.transpose(0, 1))
         )
-        return vocab_d2_hat((p_w * p_w).sum(dim=-1, keepdim=True), e_sq, dot, denom, norm_bias_lambda)
-
-    def _resolve_output_emb(self, output_emb_override: Tensor | None) -> Tensor | None:
-        return output_emb_override if output_emb_override is not None else self.output_emb
-
-    def _readout_vocab_stats(
-        self,
-        frame: EmergentSpatialFrame,
-        *,
-        output_emb_override: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        out_emb = self._resolve_output_emb(output_emb_override)
-        if out_emb is None:
-            return (
-                frame.vocab_centroid,
-                frame.vocab_centered_flat,
-                frame.vocab_sq_norms,
-                frame.vocab_scale_sq,
-            )
-        work_dtype = frame.vocab_scale_sq.dtype
-        e_out_w = (out_emb.to(work_dtype) - frame.vocab_centroid.to(work_dtype)).flatten(-2)
-        e_out_sq = (e_out_w * e_out_w).sum(dim=-1)
-        return (frame.vocab_centroid, e_out_w, e_out_sq, frame.vocab_scale_sq)
-
-    def points_to_log_probs(self, pred_pts: Tensor, v_scale: Tensor) -> Tensor:
-        """Convert predicted points `(B, L, C, N)` to normalized next-token log-probs `(B, L, V)`."""
-        d2_hat = self.normalized_vocab_dist_sq(
-            pred_pts,
-            self.token_emb,
-            v_scale,
-            output_emb=self.output_emb,
-            norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
-        )
-        return to_lm_log_probs(
-            self._metric_readout_from_d2(d2_hat), already_log_probs=self.outputs_log_probs
-        )
+        return vocab_d2_hat((p_w * p_w).sum(dim=-1, keepdim=True), e_sq, dot, frame.vocab_scale_sq)
 
     def _readout_gamma(self, dtype: torch.dtype) -> Tensor:
-        return readout_gamma(self.log_gamma, self.cfg.readout_mode, dtype)
-
-    def _metric_readout_from_d2(self, d2_hat: Tensor) -> Tensor:
-        """Compute negative-d2 logits or read-only/NLL algebraic log-probs from `d2_hat`."""
-        gamma = self._readout_gamma(d2_hat.dtype)
-        if self.cfg.readout_mode == "alg_gap":
-            # Read-only / NLL log-prob conversion (`log`/`log1p`); pure geometric forward and
-            # inference use `forward_pure_probs()` / `_metric_probs_from_d2()` with zero `log`/`exp`.
-            return alg_gap_log_probs(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
-        return -gamma * d2_hat
-
-    def _metric_probs_from_d2(self, d2_hat: Tensor, temperature: float = 1.0) -> Tensor:
-        """Compute exact next-token probabilities `(B, L, V)` (zero `exp`/`log` in `alg_gap` mode).
-
-        Temperature `> 0` scales the readout sharpness algebraically (`gamma / temperature`).
-        """
-        check_temperature(temperature)
-        gamma = self._readout_gamma(d2_hat.dtype) / temperature
-        if self.cfg.readout_mode == "alg_gap":
-            return alg_gap_weights(
-                d2_hat, gamma, log2_power=self.cfg.readout_log2_power
-            )
-        return fn.softmax(-gamma * d2_hat, dim=-1)
-
-    def _apply_witness_tensors(
-        self,
-        pred_stack: Tensor,
-        x0: Tensor,
-        vocab_centroid: Tensor,
-        vocab_scale: Tensor,
-        starts: Tensor | None = None,
-    ) -> Tensor:
-        """Blend optional parallel contextual witness endpoint using pure tensor args (compile-safe)."""
-        if self.witness_layer is None or self.witness_blend_raw is None:
-            return pred_stack
-        x_wit = x0
-        match_conf = torch.zeros(x0.shape[:2], device=x0.device, dtype=work_float_dtype(x0.dtype))
-        source_cache = self.witness_layer.prepare_source_cache(
-            x0, vocab_centroid=vocab_centroid, vocab_scale=vocab_scale, starts=starts
-        )
-        for hop_idx in range(self.cfg.witness_hops):
-            x_wit, hop_conf = self.witness_layer.forward_with_match(
-                x_wit,
-                witness_source=source_cache,
-                is_followup_hop=hop_idx > 0,
-            )
-            match_conf = torch.maximum(match_conf, hop_conf)
-        b_pos = alg_positive(self.witness_blend_raw.to(match_conf.dtype))
-        blend = b_pos / (b_pos + 1.0)
-        alpha_w = (blend * match_conf).to(pred_stack.dtype).unsqueeze(-1).unsqueeze(-1)
-        return (1.0 - alpha_w) * pred_stack + alpha_w * x_wit
+        return alg_positive(self.log_gamma.to(dtype))
 
     def _use_compiled_regions(self) -> bool:
-        """Use compiled training regions only during active training outside eager/audit overrides."""
         return (
             self.training
             and not self._force_eager
@@ -658,103 +349,15 @@ class AROLanguageModel(nn.Module):
         """Force canonical uncompiled eager execution inside this block without clearing caches."""
         prev = self._force_eager
         self._force_eager = True
-        rec = self.recursive_branch
-        prev_rec = rec.force_eager if rec is not None else False
-        if rec is not None:
-            rec.force_eager = True
         try:
             yield
         finally:
             self._force_eager = prev
-            if rec is not None:
-                rec.force_eager = prev_rec
-
-    def _apply_witness_branch(
-        self,
-        pred_stack: Tensor,
-        x0: Tensor,
-        frame: EmergentSpatialFrame,
-        starts: Tensor | None = None,
-    ) -> Tensor:
-        """Blend optional parallel contextual witness endpoint into `pred_stack` (Sim(N)-equiv)."""
-        if self._compiled_witness_fn is not None and self._use_compiled_regions():
-            return self._compiled_witness_fn(pred_stack, x0, frame.vocab_centroid, frame.vocab_scale, starts)
-        return self._apply_witness_tensors(pred_stack, x0, frame.vocab_centroid, frame.vocab_scale, starts)
-
-    def blend_recursive_output(
-        self,
-        pred_flat: Tensor,
-        rec_pts: Tensor,
-        match_conf: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        """Blend recursive endpoint into `pred_flat` using the learned algebraic write gate."""
-        if self.recursive_blend_raw is None:
-            raise ValueError("Model does not have a RecursiveMediatorBranch attached")
-        b_pos = alg_positive(self.recursive_blend_raw.to(match_conf.dtype))
-        blend = b_pos / (b_pos + 1.0)
-        eff_alpha = (blend * match_conf).to(pred_flat.dtype)
-        a4 = eff_alpha.unsqueeze(-1).unsqueeze(-1)
-        return (1.0 - a4) * pred_flat + a4 * rec_pts, eff_alpha
-
-    def _apply_recursive_branch(
-        self,
-        pred_stack: Tensor,
-        token_ids: Tensor,
-        emb: Tensor,
-        frame: EmergentSpatialFrame,
-        *,
-        options: RecursiveRunOptions | None = None,
-    ) -> tuple[Tensor, list[MediatorState] | None]:
-        """Blend optional parallel recursive-mediator endpoint into `pred_stack` (Sim(N)-equiv)."""
-        if self.recursive_branch is None or self.recursive_blend_raw is None:
-            return pred_stack, None
-        x_rec, match_conf, r_states = self.recursive_branch.forward_branch(
-            token_ids,
-            emb,
-            frame.vocab_centroid,
-            frame.vocab_scale,
-            options=options,
-        )
-        blended, _ = self.blend_recursive_output(pred_stack, x_rec, match_conf)
-        return blended, r_states
-
-    @staticmethod
-    def _with_struct_points(
-        options: RecursiveRunOptions | None, struct_x: Tensor | None
-    ) -> RecursiveRunOptions | None:
-        if struct_x is None:
-            return options
-        base = RecursiveRunOptions() if options is None else options
-        return replace(base, struct_points=struct_x)
-
-    def _prepare_frame_tensors(self, token_ids: Tensor, emb: Tensor) -> tuple[Tensor, ...]:
-        frame = build_emergent_spatial_frame(
-            emb,
-            self.frame_contrasts,
-            compute_axes=needs_spatial_axes(self.cfg),
-            frame_method=self.cfg.emergent_frame_method,
-        )
-        x0 = emb[token_ids]
-        s = self._encode_initial_scalars(x0, frame)
-        roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
-        empty = emb.new_empty((0,))
-        return (
-            x0,
-            empty if s is None else s,
-            empty if roles is None else roles,
-            frame.q_axes,
-            frame.coord_scale,
-            frame.vocab_centroid,
-            frame.vocab_scale,
-            frame.vocab_centered_flat,
-            frame.vocab_sq_norms,
-            frame.vocab_scale_sq,
-        )
 
     def _readout_tensors(  # noqa: PLR0913, PLR0917
         self,
         x: Tensor,
-        s: Tensor | None,
+        s: Tensor,
         q_axes: Tensor,
         coord_scale: Tensor,
         vocab_centroid: Tensor,
@@ -781,67 +384,45 @@ class AROLanguageModel(nn.Module):
         vocab_centroid, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq = vocab_stats
         work_dtype = work_float_dtype(pred_pts.dtype)
         p_w = (pred_pts.to(work_dtype) - vocab_centroid.to(work_dtype)).flatten(-2)
-        if self.cfg.readout_mode == "alg_gap" and self.cfg.vocab_size > 4096 and (
+        if self.cfg.vocab_size > 4096 and (
             get_aro_runtime_mode() == "stage2b" or targets.numel() * self.cfg.vocab_size > 1 << 26
         ):
             return panel_vocab_nll(
-                p_w, vocab_centered_flat, vocab_sq_norms, vocab_scale_sq,
-                targets=targets, gamma=self._readout_gamma(work_dtype),
-                log2_power=self.cfg.readout_log2_power, norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
+                p_w,
+                vocab_centered_flat,
+                vocab_sq_norms,
+                vocab_scale_sq,
+                targets=targets,
+                gamma=self._readout_gamma(work_dtype),
+                log2_power=self.cfg.readout_log2_power,
             )
         dot = scalar_projection(p_w, vocab_centered_flat)
         p_sq = (p_w * p_w).sum(dim=-1)
-        lam = self.cfg.readout_norm_bias_lambda
-        if self.cfg.readout_mode == "alg_gap":
-            gamma = self._readout_gamma(work_dtype)
-            if get_aro_runtime_mode() == "stage2b":
-                return fused_vocab_alg_gap_nll(
-                    dot,
-                    p_sq,
-                    vocab_sq_norms,
-                    vocab_scale_sq,
-                    targets=targets,
-                    gamma=gamma,
-                    log2_power=self.cfg.readout_log2_power,
-                    norm_bias_lambda=lam,
-                )
-            d2_hat = vocab_d2_hat(
-                p_sq.unsqueeze(-1), vocab_sq_norms.view(1, 1, -1), dot, vocab_scale_sq, lam
-            )
-            return alg_gap_nll(
-                d2_hat,
-                targets,
-                gamma,
-                log2_power=self.cfg.readout_log2_power,
-            )
         d2_hat = vocab_d2_hat(
-            p_sq.unsqueeze(-1), vocab_sq_norms.view(1, 1, -1), dot, vocab_scale_sq, lam
+            p_sq.unsqueeze(-1), vocab_sq_norms.view(1, 1, -1), dot, vocab_scale_sq
         )
-        logits = self._metric_readout_from_d2(d2_hat)
-        return fn.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
+        return alg_gap_nll(
+            d2_hat,
+            targets,
+            self._readout_gamma(work_dtype),
+            log2_power=self.cfg.readout_log2_power,
+        )
 
     @contextmanager
     def packed_qkv_for_capture(self) -> Generator[None]:
-        """Pack once after device placement, before capture or any optimizer step.
-
-        Each leaf keeps its identity, name, gradient and optimizer state. The graph
-        reads the same storage the optimizer updates. Eager calls after capture
-        revert to ordinary cat so a later device move cannot leave a stale cache.
-        """
+        """Pack Q/K/V weights into contiguous storage before CUDA Graph capture."""
         if self._capture_weights is not None:
             raise RuntimeError("Nested QKV capture")
-        packs: list[Tensor | None] = []
+        packs: list[Tensor] = []
         with torch.no_grad():
             for layer in self._typed_layers:
-                branch = layer.attn.scalar_branch
-                if branch is None:
-                    packs.append(None)
-                    continue
-                weights = branch.projection_weights()
+                weights = layer.attn.scalar_branch.projection_weights()
                 packed = torch.cat(weights)
                 views = torch.split(packed, [w.shape[0] for w in weights])
                 for weight, view in zip(weights, views, strict=True):
-                    _ = weight.set_(view.untyped_storage(), view.storage_offset(), view.size(), view.stride())
+                    _ = weight.set_(
+                        view.untyped_storage(), view.storage_offset(), view.size(), view.stride()
+                    )
                 packs.append(packed)
         self._capture_weights = packs
         try:
@@ -850,88 +431,37 @@ class AROLanguageModel(nn.Module):
             self._capture_weights = None
 
     def compile_backbone_layers(self) -> None:
-        """Compile modular backbone, frame, readout, witness, and vocab-loss regions independently."""
+        """Compile backbone layers, readout, and vocab-loss regions independently."""
         self._compiled_layer_fns = [
-            cast("Callable[..., tuple[Tensor, Tensor | None]]", torch.compile(layer.forward))
+            cast("Callable[..., tuple[Tensor, Tensor]]", torch.compile(layer.forward))
             for layer in self._typed_layers
         ]
-        self._compiled_frame_fn = (
-            None
-            if (needs_spatial_axes(self.cfg) and self.cfg.emergent_frame_method == "qr")
-            else cast(
-                "Callable[[Tensor, Tensor], tuple[Tensor, ...]]",
-                torch.compile(self._prepare_frame_tensors),
-            )
-        )
         self._compiled_readout_fn = cast(
-            "Callable[[Tensor, Tensor | None, Tensor, Tensor, Tensor, Tensor | None], Tensor]",
+            "Callable[[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor]",
             torch.compile(self._readout_tensors),
-        )
-        self._compiled_witness_fn = (
-            cast(
-                "Callable[[Tensor, Tensor, Tensor, Tensor, Tensor | None], Tensor]",
-                torch.compile(self._apply_witness_tensors),
-            )
-            if self.witness_layer is not None
-            else None
         )
         self._compiled_loss_fn = cast(
             "Callable[[Tensor, Tensor, tuple[Tensor, Tensor, Tensor, Tensor]], Tensor]",
             torch.compile(self._vocab_loss_from_tensors),
         )
-        if self.recursive_branch is not None:
-            self.recursive_branch.compile_recursive_core()
-
-    def _unpack_frame_prep(
-        self,
-        token_ids: Tensor,
-        emb: Tensor,
-    ) -> tuple[Tensor, Tensor | None, Tensor | None, EmergentSpatialFrame]:
-        use_compiled = self._use_compiled_regions()
-        prep_fn = (
-            self._compiled_frame_fn
-            if (use_compiled and self._compiled_frame_fn is not None)
-            else self._prepare_frame_tensors
-        )
-        packed = prep_fn(token_ids, emb)
-        frame = EmergentSpatialFrame(
-            q_axes=packed[3],
-            coord_scale=packed[4],
-            vocab_centroid=packed[5],
-            vocab_scale=packed[6],
-            vocab_centered_flat=packed[7],
-            vocab_sq_norms=packed[8],
-            vocab_scale_sq=packed[9],
-        )
-        s: Tensor | None = packed[1] if self.init_s is not None else None
-        roles: Tensor | None = packed[2] if self.cfg.use_bipolar_roles else None
-        return packed[0], s, roles, frame
-
-    def run_flat_pathway(
-        self,
-        token_ids: Tensor,
-        *,
-        emb_override: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor | None, EmergentSpatialFrame]:
-        """Run the causal flat backbone + witness pathway and return `(pred_flat, struct_x, frame)`."""
-        emb = self.token_emb if emb_override is None else emb_override
-        return self._run_flat_pathway(token_ids, emb)
 
     def _document_starts(self, token_ids: Tensor) -> Tensor | None:
         if self.cfg.eod_token_id is None:
             return None
         return document_starts(token_ids, self.cfg.eod_token_id)
 
-    def _run_flat_pathway(
+    def _forward_points(
         self,
         token_ids: Tensor,
-        emb: Tensor,
-    ) -> tuple[Tensor, Tensor | None, EmergentSpatialFrame]:
+        *,
+        emb_override: Tensor | None = None,
+    ) -> tuple[Tensor, EmergentSpatialFrame]:
+        emb = self.token_emb if emb_override is None else emb_override
         starts = self._document_starts(token_ids)
-        x0, s, roles, frame = self._unpack_frame_prep(token_ids, emb)
-        x = x0
-        struct_x: Tensor | None = None
-        target_struct_idx = max(0, len(self._typed_layers) - 2)
+        frame = build_emergent_spatial_frame(emb, self.frame_contrasts)
+        x = emb[token_ids]
+        s = self._encode_initial_scalars(x, frame)
+        roles = frame_role_axes(frame, self.cfg.num_channels)
         use_compiled = self._use_compiled_regions()
         layer_fns = (
             self._compiled_layer_fns
@@ -941,173 +471,55 @@ class AROLanguageModel(nn.Module):
         for idx, layer_fn in enumerate(layer_fns):
             packed = None if self._capture_weights is None else self._capture_weights[idx]
             if packed is not None:
-                branch = self._typed_layers[idx].attn.scalar_branch
-                if branch is None:
-                    raise RuntimeError("Packed QKV requires a scalar attention branch")
-                packed = packed_projection(packed, branch.projection_weights())
+                packed = packed_projection(
+                    packed, self._typed_layers[idx].attn.scalar_branch.projection_weights()
+                )
             x, s = layer_fn(
-                x, s, ref_scale=frame.vocab_scale, frame_axes=roles, packed_scalar=packed, starts=starts
+                x,
+                s,
+                ref_scale=frame.vocab_scale,
+                frame_axes=roles,
+                packed_scalar=packed,
+                starts=starts,
             )
-            if self.cfg.recursive_use_contextual_struct and idx == target_struct_idx:
-                struct_x = x
-        pred_readout = (
-            self._compiled_readout_fn(x, s, frame.q_axes, frame.coord_scale, frame.vocab_centroid, starts)
+        pred_pts = (
+            self._compiled_readout_fn(
+                x, s, frame.q_axes, frame.coord_scale, frame.vocab_centroid, starts
+            )
             if (use_compiled and self._compiled_readout_fn is not None)
             else self.readout.forward(x, s, frame, starts)
         )
-        return self._apply_witness_branch(pred_readout, x0, frame, starts), struct_x, frame
-
-    def _forward_points(
-        self,
-        token_ids: Tensor,
-        *,
-        emb_override: Tensor | None = None,
-        recursive_options: RecursiveRunOptions | None = None,
-    ) -> tuple[Tensor, Tensor, EmergentSpatialFrame]:
-        """Run the causal ARO stack and return `(pred_pts, emb, frame)` with zero `log`/`exp`."""
-        emb = self.token_emb if emb_override is None else emb_override
-        pred_flat, struct_x, frame = self._run_flat_pathway(token_ids, emb)
-        pred_pts, _ = self._apply_recursive_branch(
-            pred_flat,
-            token_ids,
-            emb,
-            frame,
-            options=self._with_struct_points(recursive_options, struct_x),
-        )
-        return pred_pts, emb, frame
-
-    @torch.no_grad()
-    def trace_recursive_branch(
-        self,
-        token_ids: Tensor,
-        *,
-        recursive_options: RecursiveRunOptions | None = None,
-    ) -> tuple[RecursiveBranchTrace, Tensor, Tensor, Tensor, Tensor, Tensor | None]:
-        """Run exact contextual flat+recursive forward returning `(trace, p_flat, p_final, alpha, scale, struct_x)`."""
-        if self.recursive_branch is None or self.recursive_blend_raw is None:
-            raise ValueError("Model does not have a RecursiveMediatorBranch attached")
-        emb = self.token_emb
-        pred_flat, struct_x, frame = self._run_flat_pathway(token_ids, emb)
-        eff_opt = self._with_struct_points(recursive_options, struct_x)
-        tr = self.recursive_branch.forward_branch_with_trace(
-            token_ids, emb, frame.vocab_centroid, frame.vocab_scale, options=eff_opt
-        )
-        blended, eff_alpha = self.blend_recursive_output(pred_flat, tr.pred_pts, tr.match_conf)
-        return tr, pred_flat, blended, eff_alpha, frame.vocab_scale, struct_x
+        return pred_pts, frame
 
     def forward_pure_probs(
         self,
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
-        output_emb_override: Tensor | None = None,
-        recursive_options: RecursiveRunOptions | None = None,
         temperature: float = 1.0,
     ) -> Tensor:
-        """Canonical pure-geometry forward returning normalized probabilities (zero `log`/`exp`).
-
-        `temperature > 0` divides the readout sharpness `gamma`; `1.0` is the trained distribution.
-        """
+        """Canonical pure-geometry forward returning normalized probabilities (zero `log`/`exp`)."""
         check_temperature(temperature)
-        pred_pts, emb, frame = self._forward_points(
-            token_ids, emb_override=emb_override, recursive_options=recursive_options
-        )
-        d2_hat = self.normalized_vocab_dist_sq(
-            pred_pts,
-            emb,
-            frame.vocab_scale,
-            frame=frame,
-            output_emb=self._resolve_output_emb(output_emb_override),
-            norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
-        )
-        return self._metric_probs_from_d2(d2_hat, temperature)
-
-    def _run_layers_with_diagnostics(
-        self,
-        x0: Tensor,
-        s0: Tensor | None,
-        frame: EmergentSpatialFrame,
-        roles: Tensor | None,
-        starts: Tensor | None,
-    ) -> tuple[Tensor, Tensor | None, Tensor | None, list[AttentionDiagnostics], tuple[float, ...]]:
-        x, s = x0, s0
-        struct_x: Tensor | None = None
-        diagnostics: list[AttentionDiagnostics] = []
-        displacements: list[float] = []
-        v_scale_f = max(1e-12, float(frame.vocab_scale.detach().item()))
-        for idx, layer in enumerate(self._typed_layers):
-            x_prev = x
-            x, s, diag = layer.forward_with_diagnostics(
-                x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
-            )
-            diff = (x.detach() - x_prev.detach()).to(work_float_dtype(x.dtype))
-            displacements.append(
-                math.sqrt(float((diff * diff).sum(dim=(-2, -1)).mean().item())) / v_scale_f
-            )
-            diagnostics.append(diag)
-            if self.cfg.recursive_use_contextual_struct and idx == max(0, len(self._typed_layers) - 2):
-                struct_x = x
-        return x, s, struct_x, diagnostics, tuple(displacements)
-
-    def forward_with_workspace(
-        self,
-        token_ids: Tensor,
-        *,
-        emb_override: Tensor | None = None,
-        output_emb_override: Tensor | None = None,
-        include_log_probs: bool = True,
-        recursive_options: RecursiveRunOptions | None = None,
-    ) -> LMWorkspaceOutput:
-        """Run full causal ARO-LM forward pass returning workspace diagnostics and probabilities."""
-        emb = self.token_emb if emb_override is None else emb_override
-        frame = build_emergent_spatial_frame(
-            emb,
-            self.frame_contrasts,
-            compute_axes=needs_spatial_axes(self.cfg),
-            frame_method=self.cfg.emergent_frame_method,
-        )
-        roles = frame_role_axes(frame, self.cfg.num_channels) if self.cfg.use_bipolar_roles else None
-        x0 = emb[token_ids]
-        starts = self._document_starts(token_ids)
-        x, s, struct_x, diagnostics, displacements = self._run_layers_with_diagnostics(
-            x0, self._encode_initial_scalars(x0, frame), frame, roles, starts
-        )
-        pred_pts = self._apply_witness_branch(self.readout.forward(x, s, frame, starts), x0, frame, starts)
-        pred_pts, rec_states = self._apply_recursive_branch(
-            pred_pts,
-            token_ids,
-            emb,
-            frame,
-            options=self._with_struct_points(recursive_options, struct_x),
-        )
-        d2_hat = self.normalized_vocab_dist_sq(
-            pred_pts,
-            emb,
-            frame.vocab_scale,
-            frame=frame,
-            output_emb=self._resolve_output_emb(output_emb_override),
-            norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
-        )
-        return LMWorkspaceOutput(
-            logits=self._metric_readout_from_d2(d2_hat) if include_log_probs else -d2_hat,
-            probs=self._metric_probs_from_d2(d2_hat),
-            predicted_points=pred_pts,
-            vocab_scale=frame.vocab_scale,
-            non_coincidence=non_coincidence_energy(pred_pts.detach(), margin=0.2),
-            layer_diagnostics=diagnostics,
-            recursive_states=rec_states,
-            layer_rel_displacements=displacements,
-        )
+        pred_pts, frame = self._forward_points(token_ids, emb_override=emb_override)
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, frame)
+        gamma = self._readout_gamma(d2_hat.dtype) / temperature
+        return alg_gap_weights(d2_hat, gamma, log2_power=self.cfg.readout_log2_power)
 
     def forward_loss(self, token_ids: Tensor, targets: Tensor) -> Tensor:
         """Compute exact training NLL loss without materializing full `(B, L, V)` log-probs."""
-        pred_pts, _, frame = self._forward_points(token_ids)
+        pred_pts, frame = self._forward_points(token_ids)
         loss_fn = (
             self._compiled_loss_fn
             if (self._compiled_loss_fn is not None and self._use_compiled_regions())
             else self._vocab_loss_from_tensors
         )
-        return loss_fn(pred_pts, targets, self._readout_vocab_stats(frame))
+        vocab_stats = (
+            frame.vocab_centroid,
+            frame.vocab_centered_flat,
+            frame.vocab_sq_norms,
+            frame.vocab_scale_sq,
+        )
+        return loss_fn(pred_pts, targets, vocab_stats)
 
     @override
     def forward(
@@ -1115,46 +527,13 @@ class AROLanguageModel(nn.Module):
         token_ids: Tensor,
         *,
         emb_override: Tensor | None = None,
-        output_emb_override: Tensor | None = None,
-        recursive_options: RecursiveRunOptions | None = None,
     ) -> Tensor:
-        """Compute next-token logits or evaluation/NLL log-probs `(B, L, V)`."""
-        pred_pts, emb, frame = self._forward_points(
-            token_ids, emb_override=emb_override, recursive_options=recursive_options
+        """Compute normalized evaluation/NLL log-probabilities `(B, L, V)`."""
+        pred_pts, frame = self._forward_points(token_ids, emb_override=emb_override)
+        d2_hat = self.normalized_vocab_dist_sq(pred_pts, frame)
+        return alg_gap_log_probs(
+            d2_hat, self._readout_gamma(d2_hat.dtype), log2_power=self.cfg.readout_log2_power
         )
-        d2_hat = self.normalized_vocab_dist_sq(
-            pred_pts,
-            emb,
-            frame.vocab_scale,
-            frame=frame,
-            output_emb=self._resolve_output_emb(output_emb_override),
-            norm_bias_lambda=self.cfg.readout_norm_bias_lambda,
-        )
-        return self._metric_readout_from_d2(d2_hat)
-
-    @torch.no_grad()
-    def nearest_tokens(self, point: Tensor, top_k: int = 5) -> list[tuple[int, float]]:
-        """Return `(token_id, normalized_distance)` for the `top_k` closest readout vocab points."""
-        v_scale = vocab_rms_scale(self.token_emb)
-        readout_emb = self.token_emb if self.output_emb is None else self.output_emb
-        diff = readout_emb - point.unsqueeze(0)
-        dists = safe_div(safe_sqrt((diff * diff).sum(dim=(-2, -1))), v_scale)
-        k = min(top_k, self.cfg.vocab_size)
-        vals, idxs = torch.topk(dists, k=k, largest=False)
-        return [(int(idxs[i].item()), float(vals[i].item())) for i in range(k)]
-
-    @torch.no_grad()
-    def token_distance(self, tok_a: int, tok_b: int) -> float:
-        """Return normalized Euclidean distance between two vocabulary points."""
-        v_scale = vocab_rms_scale(self.token_emb)
-        diff = self.token_emb[tok_a] - self.token_emb[tok_b]
-        dist = safe_div(safe_sqrt((diff * diff).sum()), v_scale)
-        return float(dist.item())
-
-    @property
-    def supports_static_session(self) -> bool:
-        """Whether `StaticInferenceSession` supports this flat architecture directly."""
-        return self.recursive_branch is None and not self.cfg.use_gram_ffn
 
     @torch.no_grad()
     def generate(
@@ -1166,12 +545,8 @@ class AROLanguageModel(nn.Module):
         top_k: int = 40,
         generator: torch.Generator | None = None,
     ) -> Tensor:
-        """Autoregressively generate new tokens obeying sec. 10 (No Imaginary Points).
-
-        `temperature <= 0` is greedy. In `alg_gap` mode a positive temperature divides the readout
-        sharpness (`gamma / temperature`) with no `exp`/`log`; other modes divide the logits.
-        """
-        if not self.training and self.supports_static_session:
+        """Autoregressively generate new tokens (zero `exp`/`log`; `temperature <= 0` is greedy)."""
+        if not self.training:
             session = StaticInferenceSession(self)
             if prompt_ids.shape[1] + max_new_tokens <= self.cfg.max_seq_len:
                 return session.generate(
@@ -1189,26 +564,15 @@ class AROLanguageModel(nn.Module):
                 generator=generator,
             )
         out = prompt_ids.clone()
-        use_pure_probs = self.cfg.readout_mode == "alg_gap"
+        greedy = temperature <= 0.0
         for _ in range(max_new_tokens):
             ctx = out[:, -self.cfg.max_seq_len :]
-            if use_pure_probs:
-                greedy = temperature <= 0.0
-                next_tok = sample_from_probs(
-                    self.forward_pure_probs(
-                        ctx, temperature=1.0 if greedy else temperature
-                    )[:, -1, :],
-                    greedy=greedy,
-                    top_k=top_k,
-                    generator=generator,
-                )
-            else:
-                next_tok = sample_next_token(
-                    self.forward(ctx)[:, -1, :],
-                    temperature=temperature,
-                    top_k=top_k,
-                    generator=generator,
-                )
+            next_tok = sample_from_probs(
+                self.forward_pure_probs(ctx, temperature=1.0 if greedy else temperature)[:, -1, :],
+                greedy=greedy,
+                top_k=top_k,
+                generator=generator,
+            )
             out = torch.cat([out, next_tok], dim=1)
         return out
 
@@ -1226,17 +590,10 @@ def compute_lm_loss(
     return fn.cross_entropy(model_out, targets, reduction=reduction)
 
 
-def to_lm_log_probs(model_out: Tensor, *, already_log_probs: bool) -> Tensor:
-    """Return normalized log-probabilities without redundant `log_softmax` when already normalized."""
-    if already_log_probs:
-        return model_out
-    return fn.log_softmax(model_out, dim=-1)
-
-
 @torch.no_grad()
-def lm_log_probs(model: AROLanguageModel | StandardGPTBaseline, ids: Tensor) -> Tensor:
-    """Return evaluation next-token log-probabilities `(B, L, V)` of an ARO or GPT language model."""
+def lm_log_probs(model: nn.Module, ids: Tensor) -> Tensor:
+    """Return evaluation next-token log-probabilities `(B, L, V)`."""
     if isinstance(model, AROLanguageModel):
-        return to_lm_log_probs(model.forward(ids), already_log_probs=model.outputs_log_probs)
-    logits = model.forward(ids)
+        return model.forward(ids)
+    logits = cast("Tensor", model(ids))
     return fn.log_softmax(logits.to(work_float_dtype(logits.dtype)), dim=-1)

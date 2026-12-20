@@ -1,4 +1,4 @@
-"""Unit tests for `aro.kernels`, strict-FP32 parity fixes, and recursive-branch optimizations."""
+"""Unit tests for `aro.kernels`, strict-FP32 parity, and Arm C inference/capture paths."""
 
 from __future__ import annotations
 
@@ -9,25 +9,20 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import torch
 
-from aro import _triton_ops, inference, kernels  # noqa: PLC2701
+from aro import _triton_ops, kernels  # noqa: PLC2701
 from aro.geometry import (
     alg_gap_nll,
-    alg_gap_weights_and_min,
-    alg_sigmoid,
-    cached_causal_mask,
-    cached_valid_past_mask,
-    pairwise_point_dist_sq,
+    build_emergent_spatial_frame,
+    channel_pairwise_dist_sq,
+    frame_role_axes,
+    pairwise_rms_scale,
     rational_sigmoid,
     safe_div,
-    safe_sqrt,
+    zero_sum_contrast_matrix,
 )
-from aro.inference import StaticInferenceSession
+from aro.inference import StaticInferenceSession, document_starts
 from aro.kernels import (
-    alg_swiglu_packed,
     aro_runtime_mode,
-    exact_pairwise_dist_sq,
-    fused_alg_gap_weights_and_stats,
-    fused_vocab_alg_gap_nll,
     get_aro_runtime_mode,
     rational_swiglu_packed,
     scalar_projection,
@@ -48,18 +43,55 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def test_prefix_rms_scale_rejects_document_starts_without_causal() -> None:
-    u = torch.randn(1, 2, 6, 1, 3)
-    starts = torch.zeros(1, 6, dtype=torch.long)
-    with pytest.raises(ValueError, match="causal"):
-        _ = kernels.fused_causal_prefix_rms_scale(u, causal=False, starts=starts)
+def test_fused_causal_prefix_rms_scale_matches_reference_and_document_starts() -> None:
+    seed_all(51)
+    u = torch.randn(2, 2, 6, 2, 4, dtype=torch.float32)
+    ref = pairwise_rms_scale(channel_pairwise_dist_sq(u), ref_scale=torch.tensor(1.2), ref_weight=1e-3)
+    got = kernels.fused_causal_prefix_rms_scale(u, ref_scale=torch.tensor(1.2), ref_weight=1e-3)
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-6)
+    with kernels.fast_hopper_mode():
+        got_hopper = kernels.fused_causal_prefix_rms_scale(
+            u, ref_scale=torch.tensor(1.2), ref_weight=1e-3
+        )
+    torch.testing.assert_close(got_hopper, ref, rtol=1e-5, atol=1e-6)
+
+    # Empty batch falls back cleanly.
+    empty = kernels.fused_causal_prefix_rms_scale(u[:0], ref_scale=torch.tensor(1.2))
+    assert empty.shape == (0, 2, 6, 1)
+
+    # Document-isolated prefix scale matches single-document scale on each segment.
+    starts = torch.tensor([[0, 0, 0, 3, 4, 4], [0, 1, 1, 1, 4, 4]], dtype=torch.long)
+    u_local = u - u.gather(2, starts[:, None, :, None, None].expand_as(u))
+    doc_scale = kernels.fused_causal_prefix_rms_scale(
+        u_local, ref_scale=torch.tensor(1.2), ref_weight=1e-3, starts=starts
+    )
+    seg_ref = pairwise_rms_scale(
+        channel_pairwise_dist_sq(u_local[0:1, :, 4:6]),
+        ref_scale=torch.tensor(1.2),
+        ref_weight=1e-3,
+    )
+    torch.testing.assert_close(doc_scale[0:1, :, 4:6], seg_ref, rtol=1e-5, atol=1e-6)
 
 
-def test_runtime_mode_context_restores_previous_mode() -> None:
+def test_runtime_mode_and_kernel_toggles_restore_previous_state() -> None:
     assert get_aro_runtime_mode() == "reference"
-    with aro_runtime_mode("stage2b"):
+    assert kernels.get_prefix_scan() is True
+    assert kernels.get_flash_alg_attn() is False
+    assert kernels.get_geom_block_fusion() is False
+    with (
+        aro_runtime_mode("stage2b"),
+        kernels.prefix_scan_mode(enabled=False),
+        kernels.flash_alg_attn_mode(enabled=True),
+        kernels.geom_block_fusion_mode(enabled=True),
+    ):
         assert get_aro_runtime_mode() == "stage2b"
+        assert kernels.get_prefix_scan() is False
+        assert kernels.get_flash_alg_attn() is True
+        assert kernels.get_geom_block_fusion() is True
     assert get_aro_runtime_mode() == "reference"
+    assert kernels.get_prefix_scan() is True
+    assert kernels.get_flash_alg_attn() is False
+    assert kernels.get_geom_block_fusion() is False
 
 
 def test_stage2b_pure_forward_kernels_contain_no_transcendentals() -> None:
@@ -129,352 +161,84 @@ def test_rational_swiglu_packed_matches_fp64_oracle() -> None:  # noqa: PLR0914
         assert torch.autograd.gradcheck(rational_swiglu_packed, (ref[0, 0, -12:],))
 
 
-def test_rational_and_distance_fake_ops_follow_op_shapes() -> None:
-    # Meta-device (fake) kernels are what torch.compile traces; they must report the op's real
-    # output shapes and contiguous gradients.
+def test_rational_and_segment_scan_fake_ops_follow_op_shapes() -> None:
+    # Meta-device (fake) kernels are what torch.compile traces; they must report real output shapes.
     ab = torch.empty((2, 7, 18), device="meta", requires_grad=True)
-    fp32, bf16, causal = False, True, True
-    y = kernels._OP_RATIONAL_FWD(ab, fp32)  # pyright: ignore[reportPrivateUsage]
+    y = kernels._OP_RATIONAL_FWD(ab, False)  # noqa: FBT003  # pyright: ignore[reportPrivateUsage]
     assert y.shape == (2, 7, 9)
     assert y.is_contiguous()
     (gab,) = torch.autograd.grad(y.sum(), ab)
     assert gab.shape == ab.shape
-    mixed = kernels._OP_RATIONAL_FWD(ab, bf16)  # pyright: ignore[reportPrivateUsage]
+    mixed = kernels._OP_RATIONAL_FWD(ab, True)  # noqa: FBT003  # pyright: ignore[reportPrivateUsage]
     assert mixed.shape == y.shape
     assert mixed.dtype == torch.bfloat16
-    q = ab.transpose(1, 2)
-    k = torch.empty(2, 5, 7, device="meta", requires_grad=True)
-    d = kernels._OP_EXACT_DIST_FWD(q, k, causal)  # pyright: ignore[reportPrivateUsage]
-    assert d.shape == (2, 18, 5)
-    gq, gk = torch.autograd.grad(d.sum(), (q, k))
-    assert gq.shape == q.shape
-    assert gk.shape == k.shape
-    assert gq.is_contiguous()
-    assert gk.is_contiguous()
+
+    x_scan = torch.empty((2, 4, 9), device="meta", requires_grad=True)
+    starts = torch.empty((2, 9), dtype=torch.long, device="meta")
+    scanned = kernels._SCAN(x_scan, starts, False)  # noqa: FBT003  # pyright: ignore[reportPrivateUsage]
+    assert scanned.shape == x_scan.shape
+    (gx,) = torch.autograd.grad(scanned.sum(), x_scan)
+    assert gx.shape == x_scan.shape
 
 
-def test_alg_swiglu_packed_parity_gradcheck_and_pure_audit() -> None:
-    seed_all(101)
-    ab = torch.randn((2, 4, 12), dtype=torch.float64, requires_grad=True)
-    out = alg_swiglu_packed(ab)
-    a, b = ab.chunk(2, dim=-1)
-    ref = (a * alg_sigmoid(a)) * b
-    assert float((out - ref).abs().max().item()) <= 1e-14
-    assert torch.autograd.gradcheck(
-        alg_swiglu_packed, (ab,), eps=1e-6, atol=1e-4, rtol=1e-3
-    )
-
-    ab32 = ab.detach().float()
-    _, audit = audit_pure_forward_ops(
-        lambda: alg_swiglu_packed(ab32), expected_dtype=torch.float32
-    )
-    assert audit.transcendental_ops == ()
-    assert audit.unexpected_dtypes == ()
-
-
-@pytest.mark.parametrize("mask_mode", ["none", "causal", "strict_past"])
-@pytest.mark.parametrize("stats_mode", ["weights_only", "with_stats"])
-def test_fused_alg_gap_weights_and_stats_exact_and_ties(
-    mask_mode: str,
-    stats_mode: str,
-) -> None:
-    seed_all(102)
-    compute_stats = stats_mode == "with_stats"
-    d2 = torch.rand((2, 3, 5, 5), dtype=torch.float64) + 0.1
-    # Inject exact ties to verify tie-aware amin + clamp_min subgradients.
-    d2[(0, 0, 3, 1)] = d2[(0, 0, 3, 0)]
-    d2[(1, 2, 4, 2)] = d2[(1, 2, 4, 0)]
-    d2 = d2.requires_grad_()
-    beta = (
-        torch.tensor([1.5, 2.5, 4.0], dtype=torch.float64)
-        .view(1, 3, 1, 1)
-        .requires_grad_()
-    )
-
-    mm = (
-        "causal"
-        if mask_mode == "causal"
-        else ("strict_past" if mask_mode == "strict_past" else "none")
-    )
-    alpha, d2_min, mean_d, mean_d2 = fused_alg_gap_weights_and_stats(
-        d2, beta, log2_power=4, mask_mode=mm, compute_stats=compute_stats
-    )
-    mask = (
-        cached_causal_mask(5, d2.device)
-        if mm == "causal"
-        else (cached_valid_past_mask(5, d2.device) if mm == "strict_past" else None)
-    )
-    ref_alpha, ref_min = alg_gap_weights_and_min(
-        d2, beta, log2_power=4, mask=mask, assume_nonempty_rows=True
-    )
-    assert float((alpha - ref_alpha).abs().max().item()) <= 1e-14
-    assert float((d2_min - ref_min).abs().max().item()) <= 1e-14
-    if compute_stats:
-        assert mean_d is not None
-        assert mean_d2 is not None
-        assert (
-            float((mean_d - (ref_alpha * safe_sqrt(d2)).sum(-1)).abs().max().item())
-            <= 1e-14
-        )
-        assert float((mean_d2 - (ref_alpha * d2).sum(-1)).abs().max().item()) <= 1e-14
-    else:
-        assert mean_d is None
-        assert mean_d2 is None
-
-
-def test_fused_vocab_alg_gap_nll_parity_and_gradcheck() -> None:
-    seed_all(103)
-    p = torch.randn((2, 3, 8), dtype=torch.float64)
-    e = torch.randn((10, 8), dtype=torch.float64)
-    dot = (p @ e.T).detach().requires_grad_()
-    p_sq = (p * p).sum(dim=-1).detach().requires_grad_()
-    e_sq = (e * e).sum(dim=-1).detach().requires_grad_()
-    denom = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
-    gamma = torch.tensor(6.0, dtype=torch.float64, requires_grad=True)
-    targets = torch.tensor([[0, 3, 7], [2, 5, 9]], dtype=torch.long)
-
-    loss = fused_vocab_alg_gap_nll(
-        dot, p_sq, e_sq, denom, targets=targets, gamma=gamma, log2_power=5
-    )
-    dist_sq = (p_sq.unsqueeze(-1) + e_sq.view(1, 1, -1) - 2.0 * dot).clamp_min(0.0)
-    ref = alg_gap_nll(safe_div(dist_sq, denom), targets, gamma, log2_power=5)
-    assert abs(float(loss.item()) - float(ref.item())) <= 1e-14
-
-    def _wrap(
-        d: torch.Tensor,
-        ps: torch.Tensor,
-        es: torch.Tensor,
-        dn: torch.Tensor,
-        gm: torch.Tensor,
-    ) -> torch.Tensor:
-        return fused_vocab_alg_gap_nll(
-            d, ps, es, dn, targets=targets, gamma=gm, log2_power=5
-        )
-
-    assert torch.autograd.gradcheck(
-        _wrap, (dot, p_sq, e_sq, denom, gamma), eps=1e-6, atol=1e-4, rtol=1e-3
-    )
-
-
-def test_fused_vocab_alg_gap_nll_2d_and_validation() -> None:
-    seed_all(103)
-    dot2d = torch.randn((6, 10), dtype=torch.float64)
-    psq2d = torch.rand((6,), dtype=torch.float64) + 1.0
-    e_sq = torch.rand((10,), dtype=torch.float64) + 1.0
-    denom = torch.tensor(2.5, dtype=torch.float64)
-    gamma = torch.tensor(6.0, dtype=torch.float64)
-    tgt2d = torch.tensor([0, 3, 7, 2, 5, 9], dtype=torch.long)
-
-    loss2d = fused_vocab_alg_gap_nll(
-        dot2d, psq2d, e_sq, denom, targets=tgt2d, gamma=gamma, log2_power=5
-    )
-    ref = alg_gap_nll(
-        safe_div(
-            (psq2d.unsqueeze(-1) + e_sq.unsqueeze(0) - 2.0 * dot2d).clamp_min(0.0),
-            denom,
-        ),
-        tgt2d,
-        gamma,
-        log2_power=5,
-    )
-    assert abs(float(loss2d.item()) - float(ref.item())) <= 1e-14
-
-    with pytest.raises(ValueError, match="at least 2 dims"):
-        _ = fused_vocab_alg_gap_nll(
-            dot2d[0],
-            psq2d[:1],
-            e_sq,
-            denom,
-            targets=tgt2d[:1],
-            gamma=gamma,
-            log2_power=5,
-        )
-    with pytest.raises(ValueError, match="p_sq shape"):
-        _ = fused_vocab_alg_gap_nll(
-            dot2d, psq2d[:2], e_sq, denom, targets=tgt2d, gamma=gamma, log2_power=5
-        )
-    with pytest.raises(ValueError, match="e_sq shape"):
-        _ = fused_vocab_alg_gap_nll(
-            dot2d, psq2d, e_sq[:5], denom, targets=tgt2d, gamma=gamma, log2_power=5
-        )
-    with pytest.raises(ValueError, match="targets shape"):
-        _ = fused_vocab_alg_gap_nll(
-            dot2d, psq2d, e_sq, denom, targets=tgt2d[:2], gamma=gamma, log2_power=5
-        )
-    with pytest.raises(ValueError, match="integer dtype"):
-        _ = fused_vocab_alg_gap_nll(
-            dot2d, psq2d, e_sq, denom, targets=tgt2d.float(), gamma=gamma, log2_power=5
-        )
-    with pytest.raises(ValueError, match="scalar tensors"):
-        _ = fused_vocab_alg_gap_nll(
-            dot2d,
-            psq2d,
-            e_sq,
-            torch.ones(2, dtype=torch.float64),
-            targets=tgt2d,
-            gamma=gamma,
-            log2_power=5,
-        )
-    with pytest.raises(ValueError, match="targets device"):
-        _ = fused_vocab_alg_gap_nll(
-            dot2d,
-            psq2d,
-            e_sq,
-            denom,
-            targets=torch.empty_like(tgt2d, device="meta"),
-            gamma=gamma,
-            log2_power=5,
-        )
-
-
-def test_exact_pairwise_dist_sq_matches_reference_and_gradcheck() -> None:
-    seed_all(104)
-    q = torch.randn((2, 2, 5, 3, 4), dtype=torch.float64, requires_grad=True)
-    k = torch.randn((2, 2, 7, 3, 4), dtype=torch.float64, requires_grad=True)
-    d2 = exact_pairwise_dist_sq(q, k)
-    ref = pairwise_point_dist_sq(q, k)
-    assert float((d2 - ref).abs().max().item()) <= 1e-12
-    assert torch.autograd.gradcheck(
-        exact_pairwise_dist_sq, (q, k), eps=1e-6, atol=1e-4, rtol=1e-3
-    )
-    assert torch.equal(exact_pairwise_dist_sq(q, k, causal=True), d2.tril())
-
-    # Broadcastable singleton key batch & no-leading-dim 3D inputs must match explicitly expanded keys.
-    k_single = k.detach()[:1]
-    d2_bcast = exact_pairwise_dist_sq(q.detach(), k_single)
-    d2_exp = exact_pairwise_dist_sq(q.detach(), k_single.expand_as(k.detach()))
-    assert float((d2_bcast - d2_exp).abs().max().item()) <= 1e-13
-    d2_3d = exact_pairwise_dist_sq(q.detach()[(0, 0)], k.detach()[(0, 0)])
-    assert float((d2_3d - d2.detach()[(0, 0)]).abs().max().item()) <= 1e-13
-
-    with pytest.raises(ValueError, match="at least 3 dims"):
-        _ = exact_pairwise_dist_sq(torch.randn(4, 8), torch.randn(4, 8))
-    with pytest.raises(ValueError, match="Flattened feature dim mismatch"):
-        _ = exact_pairwise_dist_sq(torch.randn(2, 4, 3, 4), torch.randn(2, 4, 2, 4))
-
-
-def test_exact_pairwise_dist_sq_has_no_cancellation_for_identical_points() -> None:
-    seed_all(104)
-    pts = (torch.randn((1, 2, 4, 4, 16), dtype=torch.float32) + 50.0) * 10.0
-    assert (
-        float(
-            exact_pairwise_dist_sq(pts, pts)
-            .diagonal(dim1=-2, dim2=-1)
-            .abs()
-            .max()
-            .item()
-        )
-        <= 0.0
-    )
-    with aro_runtime_mode("stage2b"):
-        w_s2b = kernels.stage2b_pairwise_dist_sq(pts, pts)
-    assert float(w_s2b.diagonal(dim1=-2, dim2=-1).abs().max().item()) <= 0.0
-
-
-@pytest.mark.parametrize("causal", [False, True])
-def test_exact_pairwise_dist_sq_large_inputs_match_fp64(*, causal: bool) -> None:
-    # 1 x 64 x 70 x 2048 elements is above the CPU fallback's single-shot working-set budget.
-    gen = torch.Generator().manual_seed(105)
-    q = torch.randn((1, 64, 1, 2048), generator=gen)
-    k = torch.randn((1, 70, 1, 2048), generator=gen)
-    d2 = exact_pairwise_dist_sq(q, k, causal=causal)
-    ref = torch.cdist(
-        q.flatten(-2).double(),
-        k.flatten(-2).double(),
-        compute_mode="donot_use_mm_for_euclid_dist",
-    ).square()
-    torch.testing.assert_close(
-        d2.double(), ref.tril() if causal else ref, rtol=1e-5, atol=0
-    )
-
-
-@pytest.mark.parametrize(
-    ("width", "causal"), [(92, True), (92, False), (35, True), (16, False)]
-)
-def test_distance_tiles_and_strides_against_fp64(width: int, *, causal: bool) -> None:
-    seed_all(135)
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    q = 1000 + 3 * torch.randn(2, 19, width)
-    k = 1000 + 3 * torch.randn(2, 41, width)
-    q[:, 8] = k[:, 7]
-    q[:, 9] = k[:, 8] + 1e-4
-    # Force cancellation of large opposite products at adjacent source indices.
-    k[:, 1] = k[:, 0]
-    grad = torch.randn(2, 41, 19).transpose(1, 2)
-    grad[:, :, 0] = 1000
-    grad[:, :, 1] = -1000
-    q64, k64 = q.double().requires_grad_(), k.double().requires_grad_()
-    ref = ((q64.unsqueeze(2) - k64.unsqueeze(1)) ** 2).sum(-1)
-    if causal:
-        ref = ref.tril()
-    q_dev, k_dev = q.to(dev).requires_grad_(), k.to(dev).requires_grad_()
-    with aro_runtime_mode("stage2b"):
-        out = exact_pairwise_dist_sq(
-            q_dev.unsqueeze(-2), k_dev.unsqueeze(-2), causal=causal
-        )
-    torch.testing.assert_close(out.double().cpu(), ref, rtol=2e-6, atol=0)
-    # Transposed, contiguous and broadcast (stride-0) upstream gradients.
-    for weights in (grad, grad.contiguous(), grad[:, :1, :1].expand_as(grad)):
-        expected = torch.autograd.grad(
-            ref, (q64, k64), weights.double(), retain_graph=True
-        )
-        actual = torch.autograd.grad(
-            out, (q_dev, k_dev), weights.to(dev), retain_graph=True
-        )
-        if dev.type != "cuda":
-            # The CPU fallback's FP32 reduction cancels; only the CUDA kernel is compensated.
-            continue
-        for got, target in zip(actual, expected, strict=True):
-            assert (
-                (got.double().cpu() - target).abs() / (1e-4 + target.abs())
-            ).max() <= 2e-5
-
-
-def test_stage2b_causal_scalar_attention_matches_full_diagnostics() -> None:
+def test_stage2b_arm_c_attention_matches_reference() -> None:
     seed_all(145)
     cfg = AROLMConfig(
         vocab_size=32,
         max_seq_len=16,
         num_channels=4,
         spatial_dim=8,
+        emergent_frame_dim=8,
         n_layers=1,
         n_heads=2,
         scalar_dim=16,
-        scalar_separate_qk=True,
-        scalar_metric_head_dims=(92,),
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        emergent_frame_dim=8,
-        use_bipolar_roles=False,
-        use_spatial_frame=True,
+        scalar_metric_head_dims=(12,),
     )
-    attn = AROLanguageModel(cfg).aro_layers[0].attn
+    model = AROLanguageModel(cfg)
+    attn = model.aro_layers[0].attn
+    frame = build_emergent_spatial_frame(
+        model.token_emb.detach(), zero_sum_contrast_matrix(8, 32)
+    )
+    roles = frame_role_axes(frame, 4)
     x, s = torch.randn(2, 9, 4, 8), torch.randn(2, 9, 16)
     params = tuple(attn.parameters())
+
+    ref_y, ref_z = attn.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
     with aro_runtime_mode("stage2b"):
-        y, z = attn.forward(x, s)
-        ref_y, ref_z, diag = attn.forward_with_diagnostics(x, s)
-        assert z is not None
-        assert ref_z is not None
-        assert torch.equal(y, ref_y)
-        assert torch.equal(z, ref_z)
-        assert diag.d_hat.triu(1).any()
-        assert not diag.alpha.triu(1).any()
+        y, z = attn.forward(x, s, ref_scale=frame.vocab_scale, frame_axes=roles)
+        torch.testing.assert_close(y, ref_y, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(z, ref_z, atol=1e-6, rtol=1e-6)
         actual = torch.autograd.grad(y.sum() + z.sum(), params)
         expected = torch.autograd.grad(ref_y.sum() + ref_z.sum(), params)
         for got, ref in zip(actual, expected, strict=True):
             torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
 
 
-def test_stage2b_scalar_qk_squared_distances_exact_zero() -> None:
+def test_fused_cuda_kernels_decline_on_cpu() -> None:
     seed_all(146)
-    sq_s = torch.randn((2, 2, 5, 12), dtype=torch.float32) + 500.0
-    sk_s = sq_s.clone()
-    sk_sq = (sk_s * sk_s).sum(dim=-1)
-    with aro_runtime_mode("stage2b"):
-        d2_s2b = inference._scalar_qk_squared_distances(sq_s, sk_s, sk_sq)  # pyright: ignore[reportPrivateUsage]
-        assert float(d2_s2b.diagonal(dim1=-2, dim2=-1).abs().max().item()) <= 0.0
+    geom_ffn = AROLanguageModel(_arm_c_config()).aro_layers[0].geom_ffn
+    x = torch.randn(2, 9, 8, 8)
+    dg = torch.zeros(2, 9, geom_ffn.hid_ch)
+    assert (
+        kernels.try_fused_geom_equiv_block(
+            x,
+            x,
+            (geom_ffn.w1, geom_ffn.w2, geom_ffn.w3),
+            (geom_ffn.g1_w, geom_ffn.g1_b, geom_ffn.g2_w, geom_ffn.res_alpha_vec),
+            (dg, dg),
+        )
+        is None
+    )
+    hp = torch.ones(2)
+    assert (
+        kernels.try_fused_flash_alg_attention(
+            (torch.randn(2, 1, 9, 16), torch.randn(1, 16), torch.ones(2, 1, 9), torch.randn(2, 2, 9, 16)),
+            (torch.randn(2, 2, 9, 12), torch.randn(2, 2, 9, 12), torch.randn(2, 2, 9, 8)),
+            (hp, hp, hp, hp),
+            log2_power=4,
+        )
+        is None
+    )
 
 
 def test_build_adamw_defaults_to_strict_unfused() -> None:
@@ -485,37 +249,26 @@ def test_build_adamw_defaults_to_strict_unfused() -> None:
     assert adamw_is_fused(opt_grp) is False
 
 
-def test_recursive_branch_trains_every_parameter() -> None:
+@pytest.mark.parametrize("eod_token_id", [None, 0])
+def test_arm_c_model_trains_every_parameter(*, eod_token_id: int | None) -> None:
     seed_all(106)
-    rec_cfg = AROLMConfig(
+    cfg = AROLMConfig(
         vocab_size=32,
         max_seq_len=16,
         num_channels=4,
         spatial_dim=8,
-        n_layers=1,
+        emergent_frame_dim=8,
+        n_layers=2,
         n_heads=2,
         scalar_dim=16,
-        time_ruler_mode="rational_subquad",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        scalar_separate_qk=True,
-        use_witness=True,
-        witness_match_channels=2,
-        use_recursive_mediator=True,
-        recursive_rounds=2,
-        recursive_hops=1,
-        recursive_channels=4,
-        recursive_struct_heads=2,
-        recursive_evidence_gate=True,
-        recursive_learned_boundary=True,
-        recursive_use_contextual_struct=True,
-        emergent_frame_method="qr",
+        scalar_ffn_hidden_dims=(24, 32),
+        scalar_metric_head_dims=(6, 8),
+        eod_token_id=eod_token_id,
     )
-    model = AROLanguageModel(rec_cfg)
+    model = AROLanguageModel(cfg)
     xb = torch.randint(0, 32, (2, 8))
+    if eod_token_id is not None:
+        xb[(0, 3)] = eod_token_id
     yb = torch.randint(0, 32, (2, 8))
     backward_loss(model.forward_loss(xb, yb))
     missing = [
@@ -530,36 +283,30 @@ def test_recursive_branch_trains_every_parameter() -> None:
 
 
 @pytest.mark.parametrize("mode", ["reference", "stage2b"])
-def test_static_session_exact_witness_and_midpoint_parity(mode: str) -> None:
+@pytest.mark.parametrize("eod_token_id", [None, 0])
+def test_static_session_exact_parity(mode: str, eod_token_id: int | None) -> None:
     seed_all(107)
     cfg = AROLMConfig(
         vocab_size=32,
         max_seq_len=16,
         num_channels=4,
         spatial_dim=8,
+        emergent_frame_dim=8,
         n_layers=2,
         n_heads=2,
         scalar_dim=16,
-        time_ruler_mode="rational_subquad",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        scalar_separate_qk=True,
-        midpoint_refinement=True,
-        use_witness=True,
-        witness_match_channels=2,
-        emergent_frame_method="qr",
+        eod_token_id=eod_token_id,
     )
     model = AROLanguageModel(cfg).double().eval()
-    ids = torch.tensor([[1, 2, 3, 4, 1, 2, 3, 4, 5, 6]], dtype=torch.long)
+    ids = torch.tensor([[1, 2, 0, 4, 1, 2, 3, 0, 5, 6]], dtype=torch.long)
     rt_mode = "stage2b" if mode == "stage2b" else "reference"
     with aro_runtime_mode(rt_mode):
         session = StaticInferenceSession(model)
         ref_p = model.forward_pure_probs(ids)
         tail_p = session.forward_tail_probs(ids, n_tail=4)
         assert float((tail_p - ref_p[:, -4:]).abs().max().item()) <= 1e-13
+        tail_lp = session.forward_tail_log_probs(ids, n_tail=4)
+        assert float((tail_lp - model.forward(ids)[:, -4:]).abs().max().item()) <= 1e-13
         pref_p, dec_st = session.prefill(ids[:, :-1], max_capacity=16)
         assert float((pref_p - ref_p[:, -2, :]).abs().max().item()) <= 1e-13
         step_p = session.decode_step_probs(ids[:, -1:], dec_st)
@@ -569,31 +316,23 @@ def test_static_session_exact_witness_and_midpoint_parity(mode: str) -> None:
         assert torch.isfinite(loss_v)
 
 
-def _rf_config() -> AROLMConfig:
+def _arm_c_config() -> AROLMConfig:
     return AROLMConfig(
         vocab_size=32,
         num_channels=8,
         spatial_dim=8,
+        emergent_frame_dim=8,
         n_layers=2,
         n_heads=2,
         scalar_dim=16,
-        scalar_separate_qk=True,
         scalar_metric_head_dims=(5, 5),
-        time_ruler_mode="rational_subquad",
-        emergent_frame_method="qr",
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        scalar_ffn_activation="rational_silu",
-        readout_mode="alg_gap",
         readout_log2_power=7,
-        use_witness=True,
-        witness_match_channels=4,
     )
 
 
 def test_packed_qkv_capture_trains_bit_identically() -> None:
     seed_all(42)
-    cfg = _rf_config()
+    cfg = _arm_c_config()
     ref = AROLanguageModel(cfg)
     model = AROLanguageModel(cfg)
     _ = model.load_state_dict(ref.state_dict())
@@ -601,6 +340,8 @@ def test_packed_qkv_capture_trains_bit_identically() -> None:
     ids = torch.arange(16).view(2, 8)
 
     with model.packed_qkv_for_capture():
+        with pytest.raises(RuntimeError, match="Nested QKV capture"), model.packed_qkv_for_capture():
+            pass
         for _step in range(2):
             for opt in opts:
                 opt.zero_grad()
@@ -683,23 +424,6 @@ def test_bf16_rational_ffn_matches_unfused_bf16_projections() -> None:
         torch.testing.assert_close(got, target, rtol=2e-2, atol=5e-2)
 
 
-@pytest.mark.parametrize(("batch", "tail"), [(1, 3), (2, 40)])
-def test_paired_tail_matches_independent_sessions(batch: int, tail: int) -> None:
-    seed_all(7)
-    model = AROLanguageModel(_rf_config()).eval()
-    ids = torch.randint(0, 32, (batch, 16))
-    on = StaticInferenceSession(model)
-    off = StaticInferenceSession(model, disable_witness=True)
-    expected = (
-        on.forward_tail_log_probs(ids, n_tail=tail),
-        off.forward_tail_log_probs(ids, n_tail=tail),
-    )
-    actual = on.forward_tail_log_probs_paired(ids, n_tail=tail)
-    assert all(map(torch.equal, expected, actual, strict=True))
-    with pytest.raises(ValueError, match="witness-enabled"):
-        _ = off.forward_tail_log_probs_paired(ids)
-
-
 def _panel_inputs(*, requires_grad: bool) -> tuple[torch.Tensor, ...]:
     seed_all(31)
     rows, vocab_size, width = 1536, 4096, 64
@@ -714,7 +438,7 @@ def _panel_inputs(*, requires_grad: bool) -> tuple[torch.Tensor, ...]:
 def _panel_loss(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
     points, vocab, norms, den, gamma, targets = inputs
     return kernels.panel_vocab_nll(
-        points, vocab, norms, den, targets=targets, gamma=gamma, log2_power=4, norm_bias_lambda=0.1
+        points, vocab, norms, den, targets=targets, gamma=gamma, log2_power=4
     )
 
 
@@ -740,6 +464,13 @@ def test_panel_vocab_nll_without_autograd_matches_training_loss_and_skips_gradie
         meta = _panel_loss(tuple(t.to("meta") for t in inputs))
     assert meta.shape == ()
     assert meta.device.type == "meta"
+    meta_grad = _panel_loss(
+        (
+            inputs[0].to("meta").requires_grad_(),
+            *(t.to("meta") for t in inputs[1:]),
+        )
+    )
+    assert meta_grad.shape == ()
     assert torch.equal(frozen, train.detach())
     # Per readout panel, training computes the point and vocabulary gradients (two more
     # products) inside the forward; evaluation runs only the distance product.
@@ -747,6 +478,79 @@ def test_panel_vocab_nll_without_autograd_matches_training_loss_and_skips_gradie
         eval_gemms = _gemm_calls(lambda: _panel_loss(inputs))
     assert eval_gemms > 0
     assert _gemm_calls(lambda: _panel_loss(inputs)) == 3 * eval_gemms
+
+
+def test_panel_vocab_nll_parity_and_gradcheck() -> None:
+    seed_all(103)
+    points = torch.randn((2, 3, 8), dtype=torch.float64, requires_grad=True)
+    vocab = torch.randn((10, 8), dtype=torch.float64, requires_grad=True)
+    norms = (vocab.detach() ** 2).sum(dim=-1).requires_grad_()
+    den = torch.tensor(2.5, dtype=torch.float64, requires_grad=True)
+    gamma = torch.tensor(6.0, dtype=torch.float64, requires_grad=True)
+    targets = torch.tensor([[0, 3, 7], [2, 5, 9]], dtype=torch.long)
+
+    loss = kernels.panel_vocab_nll(
+        points, vocab, norms, den, targets=targets, gamma=gamma, log2_power=5
+    )
+    p_sq = (points * points).sum(dim=-1, keepdim=True)
+    dist_sq = (p_sq + norms.view(1, 1, -1) - 2.0 * (points @ vocab.T)).clamp_min(0.0)
+    ref = alg_gap_nll(safe_div(dist_sq, den), targets, gamma, log2_power=5)
+    assert abs(float(loss.item()) - float(ref.item())) <= 1e-13
+
+    def _wrap(
+        p: torch.Tensor,
+        v: torch.Tensor,
+        n: torch.Tensor,
+        d: torch.Tensor,
+        g: torch.Tensor,
+    ) -> torch.Tensor:
+        return kernels.panel_vocab_nll(
+            p, v, n, d, targets=targets, gamma=g, log2_power=5
+        )
+
+    assert torch.autograd.gradcheck(
+        _wrap, (points, vocab, norms, den, gamma), eps=1e-6, atol=1e-4, rtol=1e-3
+    )
+
+
+def test_panel_vocab_nll_validation_and_fast_hopper_cpu() -> None:
+    seed_all(104)
+    p2 = torch.randn((6, 8), dtype=torch.float64)
+    v2 = torch.randn((10, 8), dtype=torch.float64)
+    n2 = (v2**2).sum(dim=-1)
+    d2 = torch.tensor(2.5, dtype=torch.float64)
+    g2 = torch.tensor(6.0, dtype=torch.float64)
+    t2 = torch.tensor([0, 3, 7, 2, 5, 9], dtype=torch.long)
+    with pytest.raises(ValueError, match="integer target"):
+        _ = kernels.panel_vocab_nll(p2, v2, n2, d2, targets=t2.float(), gamma=g2, log2_power=5)
+    with pytest.raises(ValueError, match="matching feature widths"):
+        _ = kernels.panel_vocab_nll(p2[:, :4], v2, n2, d2, targets=t2, gamma=g2, log2_power=5)
+    with pytest.raises(ValueError, match="one norm per vocabulary"):
+        _ = kernels.panel_vocab_nll(p2, v2, n2[:4], d2, targets=t2, gamma=g2, log2_power=5)
+    with pytest.raises(ValueError, match="scalar scale and sharpness"):
+        _ = kernels.panel_vocab_nll(
+            p2, v2, n2, torch.ones(2, dtype=torch.float64), targets=t2, gamma=g2, log2_power=5
+        )
+    with pytest.raises(ValueError, match="share dtype and device"):
+        _ = kernels.panel_vocab_nll(p2, v2.float(), n2, d2, targets=t2, gamma=g2, log2_power=5)
+
+    # Native BF16 CPU path triggers when fast_hopper_mode is active and vocab >= 8192 aligned.
+    p_big = torch.randn(4, 64, requires_grad=True)
+    v_big = torch.randn(8192, 64, requires_grad=True)
+    n_big = v_big.detach().square().sum(1)
+    with kernels.fast_hopper_mode():
+        loss_big = kernels.panel_vocab_nll(
+            p_big,
+            v_big,
+            n_big,
+            torch.tensor(128.0),
+            targets=torch.tensor([0, 1, 2, 3]),
+            gamma=torch.tensor(4.0),
+            log2_power=4,
+        )
+        backward_loss(loss_big)
+    assert p_big.grad is not None
+    assert v_big.grad is not None
 
 
 def test_mixed_attention_product_returns_fp32_input_gradients() -> None:
@@ -783,6 +587,18 @@ def test_bf16_projection_backward_follows_forward_reduction_check() -> None:
             _ = scalar_projection(x, w, bf16_output=True)
     finally:
         matmul.allow_bf16_reduced_precision_reduction = prev
+
+
+def test_document_helpers_isolate_segments_on_cpu() -> None:
+    seed_all(34)
+    starts = document_starts(torch.tensor([[1, 2, 0, 3, 4, 5], [1, 0, 2, 3, 0, 4]]), 0)
+    x = torch.randn(2, 6, 3, 4, dtype=torch.float64)
+    centered = kernels.document_center(x, starts)
+    # Every document start position has zero mean across channels after centering.
+    assert float(centered[(0, 3)].mean(0).abs().max().item()) < 1e-12
+    q = torch.randn(2, 2, 6, 1, 4, dtype=torch.float64)
+    d2 = kernels.document_distances(q, q, starts)
+    assert float(d2.diagonal(dim1=-2, dim2=-1).abs().max().item()) < 1e-12
 
 
 @pytest.mark.skipif(

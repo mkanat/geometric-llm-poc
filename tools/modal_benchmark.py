@@ -25,7 +25,7 @@ import modal
 import torch
 
 from aro.data.scaling_corpus import verify_corpus_manifest
-from aro.geometry import alg_gap_nll
+from aro.geometry import alg_gap_nll, build_emergent_spatial_frame, frame_role_axes
 from aro.kernels import (
     aro_runtime_mode,
     fast_hopper_enabled,
@@ -74,31 +74,21 @@ _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=False)
 
 
 def _aligned_cfg(size: int, length: int, vocab: int, eod: int) -> AROLMConfig:
-    depth, width, hidden = (14, 768, 3072) if size == 150 else (20, 1024, 4224)
+    depth, width, hidden = (14, 768, 2688) if size == 150 else (20, 1024, 3840)
     return AROLMConfig(
         vocab_size=vocab,
         eod_token_id=eod,
         max_seq_len=length,
-        num_channels=8,
-        spatial_dim=64,
+        num_channels=6,
+        spatial_dim=128,
+        emergent_frame_dim=128,
         n_layers=depth,
         n_heads=4,
         scalar_dim=width,
         scalar_ffn_hidden_dims=(hidden,) * depth,
-        time_ruler_mode="rational_subquad",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-        attn_kernel="algebraic",
-        attn_weight_norm="algebraic",
-        attn_log2_power=4,
-        gate_mode="algebraic",
-        scalar_ffn_activation="rational_silu",
-        readout_mode="alg_gap",
-        readout_log2_power=7,
-        scalar_separate_qk=True,
         scalar_metric_head_dims=(width // 8,) * depth,
-        emergent_frame_dim=64,
-        emergent_frame_method="qr",
+        attn_log2_power=4,
+        readout_log2_power=7,
     )
 
 
@@ -124,9 +114,10 @@ def _isolation(model: AROLanguageModel, ids: torch.Tensor, vocab: int) -> dict[s
         a = model.forward_pure_probs(ids)[:, cut:]
         b = model.forward_pure_probs(other)[:, cut:]
         error = float((a - b).abs().max().item())
-    x, s, roles, frame = model._unpack_frame_prep(ids, model.token_emb)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
-    if s is None:
-        raise RuntimeError("Missing scalar stream")
+    frame = build_emergent_spatial_frame(model.token_emb, model.frame_contrasts)
+    x = model.token_emb[ids]
+    s = model._encode_initial_scalars(x, frame)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+    roles = frame_role_axes(frame, model.cfg.num_channels)
     starts = model._document_starts(ids)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
     x0, s0 = x, s
     expected = torch.bfloat16 if fast_hopper_enabled() else torch.float32
@@ -134,7 +125,7 @@ def _isolation(model: AROLanguageModel, ids: torch.Tensor, vocab: int) -> dict[s
         x, s = layer.forward(
             x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
         )
-        if x.dtype != torch.float32 or s is None or s.dtype != expected:
+        if x.dtype != torch.float32 or s.dtype != expected:
             raise RuntimeError("Unexpected spatial or scalar residual precision")
     pts = model.readout.forward(x, s, frame, starts)
     gx, gs = torch.autograd.grad(pts[:, cut:].square().sum(), (x0, s0))
@@ -172,7 +163,6 @@ def _readout_check(vocab: int) -> dict[str, float]:  # noqa: PLR0914
             targets=target,
             gamma=gamma,
             log2_power=7,
-            norm_bias_lambda=0,
         )
         actual = torch.autograd.grad(loss, inputs)
     torch.testing.assert_close(loss, oracle, atol=2e-5, rtol=2e-6)
@@ -213,7 +203,6 @@ def _readout_stress(vocab: int) -> dict[str, float]:
             targets=y,
             gamma=gamma,
             log2_power=7,
-            norm_bias_lambda=0.0,
         )
         backward_loss(loss)
         return loss

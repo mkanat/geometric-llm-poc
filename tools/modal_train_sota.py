@@ -118,32 +118,22 @@ _PRESETS: dict[str, SotaTrainPreset] = {
 
 
 def build_sota_aro_cfg(size_m: int, *, vocab_size: int = 49_152, eod_token_id: int = 0) -> AROLMConfig:
-    """Build the Round 4 Hopper-aligned pure-geometric 150M or 350M ARO config."""
-    depth, width, hidden = (14, 768, 3072) if size_m == 150 else (20, 1024, 4224)
+    """Build the Arm C (`6x128, K=128`) pure-geometric 150M or 350M ARO config."""
+    depth, width, hidden = (14, 768, 2688) if size_m == 150 else (20, 1024, 3840)
     return AROLMConfig(
         vocab_size=vocab_size,
         eod_token_id=eod_token_id,
         max_seq_len=2048,
-        num_channels=8,
-        spatial_dim=64,
+        num_channels=6,
+        spatial_dim=128,
+        emergent_frame_dim=128,
         n_layers=depth,
         n_heads=4,
         scalar_dim=width,
         scalar_ffn_hidden_dims=(hidden,) * depth,
-        time_ruler_mode="rational_subquad",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-        attn_kernel="algebraic",
-        attn_weight_norm="algebraic",
-        attn_log2_power=4,
-        gate_mode="algebraic",
-        scalar_ffn_activation="rational_silu",
-        readout_mode="alg_gap",
-        readout_log2_power=7,
-        scalar_separate_qk=True,
         scalar_metric_head_dims=(width // 8,) * depth,
-        emergent_frame_dim=64,
-        emergent_frame_method="qr",
+        attn_log2_power=4,
+        readout_log2_power=7,
     )
 
 

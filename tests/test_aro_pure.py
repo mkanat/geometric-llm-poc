@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-import pytest
 import torch
 
 from aro.geometry import (
@@ -15,13 +14,21 @@ from aro.geometry import (
     inv_alg_positive,
     random_orthogonal,
 )
-from aro.layers import AROLayerConfig, MetricGapAttention
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
 from aro.models.checkpoint import load_checkpoint
-from aro.nn_utils import seed_all
-from aro.train.train_lm import LMTrainConfig, load_token_tensor, train_language_model
+from aro.nn_utils import (
+    ModelOptimizerConfig,
+    backward_loss,
+    build_model_optimizer,
+    clip_and_step_optimizer,
+    seed_all,
+)
+from aro.train.train_lm import (
+    measure_lm_sim_invariance,
+    measure_sim_invariance_breakdown,
+    save_model_checkpoint,
+)
 from tests.invariant_checks import audit_pure_forward_ops
-from tests.tiny_corpus import write_tiny_corpus
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -62,188 +69,119 @@ def test_algebraic_primitives_exact_identities() -> None:
 
 def test_aro_pure_sim_invariance_and_causality() -> None:
     seed_all(17)
-    for midpoint_ref, bipolar, dim in (
-        (False, True, 8),
-        (True, True, 6),
-        (True, False, 5),
+    for dim, frame_dim, eod_id in (
+        (8, None, None),
+        (6, 4, 0),
+        (5, 3, None),
     ):
         cfg = AROLMConfig(
             vocab_size=32,
             max_seq_len=16,
             num_channels=8,
             spatial_dim=dim,
+            emergent_frame_dim=frame_dim,
             n_layers=2,
             n_heads=2,
-            scalar_dim=0,
-            time_ruler_mode="linear",
-            use_bipolar_roles=bipolar,
-            use_spatial_frame=True,
-            attn_kernel="algebraic",
+            scalar_dim=16,
+            scalar_mult=2,
             attn_log2_power=4,
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
             readout_log2_power=5,
-            midpoint_refinement=midpoint_ref,
-            midpoint_eta=0.5,
+            eod_token_id=eod_id,
         )
         model = AROLanguageModel(cfg).double()
         _ = model.eval()
         ids = torch.tensor([[1, 5, 9, 2, 14, 7]], dtype=torch.long)
 
         # 1. Exact Sim(N) invariance (scale * 37, random O(N) rotation/reflection, +50 shift)
-        ws_base = model.forward_with_workspace(ids)
-        rot = random_orthogonal(dim, include_reflection=True, dtype=torch.float64)
-        shift = torch.randn((1, 1, dim), dtype=torch.float64) * 50.0
-        emb_t = (model.token_emb * 37.0) @ rot.T + shift
-        ws_trans = model.forward_with_workspace(ids, emb_override=emb_t)
+        with torch.no_grad():
+            lp_base = model.forward(ids)
+            probs_base = model.forward_pure_probs(ids)
+            rot = random_orthogonal(dim, include_reflection=True, dtype=torch.float64)
+            shift = torch.randn((1, 1, dim), dtype=torch.float64) * 50.0
+            emb_t = (model.token_emb * 37.0) @ rot.T + shift
+            lp_trans = model.forward(ids, emb_override=emb_t)
+            probs_trans = model.forward_pure_probs(ids, emb_override=emb_t)
 
-        assert float((ws_base.logits - ws_trans.logits).abs().max().item()) < 1e-9
-        assert float((ws_base.probs - ws_trans.probs).abs().max().item()) < 1e-10
-        assert float((ws_base.probs.sum(dim=-1) - 1.0).abs().max().item()) < 1e-12
-        if midpoint_ref:
-            last_b = ws_base.layer_diagnostics[-1]
-            last_t = ws_trans.layer_diagnostics[-1]
-            assert last_b.midpoint_shift is not None
-            assert last_t.midpoint_shift is not None
-            assert (
-                float(
-                    (last_b.midpoint_shift - last_t.midpoint_shift).abs().max().item()
-                )
-                < 1e-10
-            )
+        assert float((lp_base - lp_trans).abs().max().item()) < 1e-9
+        assert float((probs_base - probs_trans).abs().max().item()) < 1e-10
+        assert float((probs_base.sum(dim=-1) - 1.0).abs().max().item()) < 1e-12
+        breakdown = measure_sim_invariance_breakdown(model, ids, seed=17 + dim)
+        assert breakdown.ortho_matrix_error < 1e-12
+        assert breakdown.max_error < 1e-10
 
         # 2. Strict sec. 10 causality (modifying future token must leave prefix unchanged)
         ids_mod = ids.clone()
         ids_mod[(0, 4)] = 23
-        out_a = model.forward(ids)
-        out_b = model.forward(ids_mod)
+        with torch.no_grad():
+            out_a = model.forward(ids)
+            out_b = model.forward(ids_mod)
         assert float((out_a[:, :4, :] - out_b[:, :4, :]).abs().max().item()) < 1e-12
 
 
-def test_midpoint_refinement_requires_algebraic_kernel() -> None:
-    with pytest.raises(
-        ValueError, match="midpoint_refinement requires attn_kernel='algebraic'"
-    ):
-        _ = MetricGapAttention(
-            AROLayerConfig(
-                num_channels=8,
-                n_heads=2,
-                attn_kernel="exp_rbf",
-                midpoint_refinement=True,
-            )
-        )
-
-
-def test_midpoint_attention_dropout_acts_only_in_training() -> None:
-    def _attn(dropout: float) -> MetricGapAttention:
-        _ = torch.manual_seed(5)  # pyright: ignore[reportUnknownMemberType]
-        return MetricGapAttention(
-            AROLayerConfig(
-                num_channels=8,
-                n_heads=2,
-                attn_kernel="algebraic",
-                dropout=dropout,
-                causal=True,
-                use_time_ruler=True,
-                time_ruler_mode="linear",
-                midpoint_refinement=True,
-            )
-        )
-
-    with_drop = _attn(0.5)
-    no_drop = _attn(0.0)
-    x = torch.randn(2, 6, 8, 4, generator=torch.Generator().manual_seed(6))
-    with torch.no_grad():
-        _ = with_drop.eval()
-        _ = no_drop.eval()
-        assert torch.equal(with_drop.forward(x)[0], no_drop.forward(x)[0])
-        _ = with_drop.train()
-        _ = no_drop.train()
-        _ = torch.manual_seed(7)  # pyright: ignore[reportUnknownMemberType]
-        out_train, s_out = with_drop.forward(x)
-        assert s_out is None
-        assert not torch.allclose(out_train, no_drop.forward(x)[0])
-
-
 def test_aro_pure_train_and_checkpoint_roundtrip(tmp_path: Path) -> None:
-    vocab_corpus = (
-        "Lily Tom Sam Mia Ben Lucy Max Anna Tim Jack Emma Leo "
-        + "red blue green yellow pink white black brown "
-        + "dog cat bear bird fish frog duck rabbit lion mouse "
-        + "ball hat cup box toy book car boat bag drum kite cake "
-        + "happy sad big small tall short fast slow old young "
-        + "bigger biggest smaller smallest taller tallest shorter shortest "
-        + "faster fastest slower slowest older oldest younger youngest "
-        + "food sleep tree sun bright sky chased helped gave made read found hid "
-        + "is the best friend of was not felt very gave some animal ran away other kind "
-        + "now belongs to ate listened looked played with had wanted thank you got nice "
-        + "warm wind blew softly tall old trees park children laughed afternoon gentle "
-        + "clouds moved slowly quiet hills walked path enjoyed sunny day under later back.\n"
-    ) * 40
-    art = write_tiny_corpus(tmp_path / "data", vocab_corpus, vocab_size=256)
+    seed_all(23)
     pure_cfg = AROLMConfig(
-        vocab_size=256,
+        vocab_size=64,
         max_seq_len=16,
         num_channels=8,
         spatial_dim=4,
-        n_layers=1,
+        n_layers=2,
         n_heads=2,
-        scalar_dim=0,
-        time_ruler_mode="linear",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-        attn_kernel="algebraic",
+        scalar_dim=16,
+        scalar_mult=2,
         attn_log2_power=4,
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
         readout_log2_power=5,
-        midpoint_refinement=True,
-        midpoint_eta=0.5,
+        eod_token_id=0,
     )
-    model = AROLanguageModel(pure_cfg)
-    ckpt = tmp_path / "aro_pure.pt"
-    summary = train_language_model(
+    model = AROLanguageModel(pure_cfg).double()
+    opt = build_model_optimizer(
         model,
-        "aro",
-        LMTrainConfig(
-            train_bin=art.train_bin,
-            val_bin=art.val_bin,
-            tokenizer_path=art.tokenizer_path,
-            checkpoint_path=ckpt,
-            seq_len=12,
-            batch_size=2,
-            steps=2,
-            eval_every=1,
-            eval_batches=1,
-            warmup_steps=1,
-            precision="fp64",
-            device="cpu",
-            num_threads=2,
-        ),
+        ModelOptimizerConfig(optimizer_mode="adamw", lr=1e-2, use_fused=False),
     )
-    assert summary.sim_invariance_error is not None
-    assert summary.sim_invariance_error < 1e-4
+    xb = torch.tensor(
+        [[1, 5, 9, 2, 0, 14, 7, 3, 11, 4, 8, 6], [2, 8, 3, 12, 5, 9, 0, 1, 7, 13, 6, 4]],
+        dtype=torch.long,
+    )
+    yb = torch.tensor(
+        [[5, 9, 2, 0, 14, 7, 3, 11, 4, 8, 6, 1], [8, 3, 12, 5, 9, 0, 1, 7, 13, 6, 4, 2]],
+        dtype=torch.long,
+    )
 
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        loss = model.forward_loss(xb, yb)
+        assert bool(torch.isfinite(loss).item())
+        backward_loss(loss)
+        _ = clip_and_step_optimizer(opt, list(model.parameters()), 1.0)
+
+    assert measure_lm_sim_invariance(model, xb[:1]) < 1e-10
+
+    ckpt = tmp_path / "aro_pure.pt"
+    save_model_checkpoint(ckpt, model, model_kind="aro", step=2)
     loaded_ckpt = load_checkpoint(ckpt)
-
     loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
     assert kind == "aro"
     assert isinstance(loaded, AROLanguageModel)
-    assert loaded.cfg.attn_kernel == "algebraic"
-    assert loaded.cfg.readout_mode == "alg_gap"
-    assert loaded.cfg.midpoint_refinement is True
+    assert loaded.cfg == pure_cfg
+    assert loaded.outputs_log_probs is True
 
-    tokens = load_token_tensor(art.val_bin)[:12].long()[None, :]
     _ = model.eval()
     _ = loaded.eval()
     with torch.no_grad():
-        expected = model.forward(tokens)
-        actual = loaded.forward(tokens)
+        expected = model.forward(xb[:1])
+        actual = loaded.forward(xb[:1])
+        direct_loss = loaded.forward_loss(xb, yb)
+        nll_loss = compute_lm_loss(
+            loaded.forward(xb).reshape(-1, pure_cfg.vocab_size),
+            yb.reshape(-1),
+            already_log_probs=loaded.outputs_log_probs,
+        )
     assert bool(torch.isfinite(actual).all().item())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(direct_loss, nll_loss, rtol=1e-12, atol=1e-12)
 
 
-def test_aro_wf_zero_transcendentals_and_exact_sim_invariance() -> None:
+def test_aro_arm_c_zero_transcendentals_and_exact_sim_invariance() -> None:
     seed_all(31)
     cfg = AROLMConfig(
         vocab_size=32,
@@ -254,45 +192,43 @@ def test_aro_wf_zero_transcendentals_and_exact_sim_invariance() -> None:
         n_heads=2,
         scalar_dim=24,
         scalar_mult=2,
-        dropout=0.0,
-        time_ruler_mode="linear",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-        attn_kernel="algebraic",
         attn_log2_power=4,
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
         readout_log2_power=5,
-        use_witness=True,
-        witness_hops=2,
-        witness_heads=2,
-        witness_match_channels=4,
-        witness_window=2,
+        eod_token_id=None,
     )
     model = AROLanguageModel(cfg).double()
     _ = model.eval()
     ids = torch.tensor([[1, 5, 9, 2, 14, 7]], dtype=torch.long)
 
     # 1. Exact Sim(N) invariance & strict causality in fp64
-    probs_base = model.forward_pure_probs(ids)
-    rot = random_orthogonal(6, include_reflection=True, dtype=torch.float64)
-    shift = torch.randn((1, 1, 6), dtype=torch.float64) * 50.0
-    emb_t = (model.token_emb * 29.0) @ rot.T + shift
-    probs_trans = model.forward_pure_probs(ids, emb_override=emb_t)
+    with torch.no_grad():
+        probs_base = model.forward_pure_probs(ids)
+        rot = random_orthogonal(6, include_reflection=True, dtype=torch.float64)
+        shift = torch.randn((1, 1, 6), dtype=torch.float64) * 50.0
+        emb_t = (model.token_emb * 29.0) @ rot.T + shift
+        probs_trans = model.forward_pure_probs(ids, emb_override=emb_t)
     assert float((probs_base - probs_trans).abs().max().item()) < 1e-10
     assert float((probs_base.sum(dim=-1) - 1.0).abs().max().item()) < 1e-12
 
     ids_mod = ids.clone()
     ids_mod[(0, 4)] = 23
-    probs_mod = model.forward_pure_probs(ids_mod)
+    with torch.no_grad():
+        probs_mod = model.forward_pure_probs(ids_mod)
     assert (
         float((probs_base[:, :4, :] - probs_mod[:, :4, :]).abs().max().item()) < 1e-12
     )
 
-    # 2. Zero transcendental ops at the dispatcher level on forward_pure_probs.
-    probs_pure, audit = audit_pure_forward_ops(
-        lambda: model.forward_pure_probs(ids), expected_dtype=torch.float64
-    )
-    assert audit.transcendental_ops == ()
-    assert audit.unexpected_dtypes == ()
-    assert torch.equal(probs_pure, probs_base)
+    # 2. Zero transcendental ops at the dispatcher level on forward_pure_probs (FP64 & FP32).
+    with torch.no_grad():
+        probs_pure, audit64 = audit_pure_forward_ops(
+            lambda: model.forward_pure_probs(ids), expected_dtype=torch.float64
+        )
+        assert audit64.transcendental_ops == ()
+        assert torch.equal(probs_pure, probs_base)
+        model = model.float()
+        probs_f32, audit32 = audit_pure_forward_ops(
+            lambda: model.forward_pure_probs(ids), expected_dtype=torch.float32
+        )
+    assert audit32.transcendental_ops == ()
+    assert audit32.unexpected_dtypes == ()
+    assert float((probs_f32.sum(dim=-1) - 1.0).abs().max().item()) < 1e-5

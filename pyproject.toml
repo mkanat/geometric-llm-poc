@@ -23,9 +23,6 @@ dev = [
     "z3-solver>=5.5.0.0",
 ]
 
-[project.scripts]
-aro-cli = "aro.cli:main"
-
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -130,9 +127,6 @@ parenthesize-tuple-in-subscript = true
     "D102",
     "D103",
     "SLF001",
-]
-"src/aro/cli.py" = [
-    "T201",
 ]
 "src/aro/train/**/*.py" = [
     "T201",

@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Literal
 
 import pytest
 import torch
 
 from aro.geometry import random_orthogonal
 from aro.inference import StaticInferenceSession
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig, to_lm_log_probs
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig, lm_log_probs
 from aro.nn_utils import sample_from_probs, seed_all
-from aro.train.eval_scaling import build_eval_session
+from aro.train.public_eval import build_eval_session
 from tests.invariant_checks import audit_pure_forward_ops
 
 
 def _make_variant_configs() -> dict[str, AROLMConfig]:
     return {
-        "wf": AROLMConfig(
+        "arm_c": AROLMConfig(
             vocab_size=32,
             max_seq_len=16,
             num_channels=4,
@@ -27,55 +26,34 @@ def _make_variant_configs() -> dict[str, AROLMConfig]:
             n_heads=2,
             scalar_dim=8,
             scalar_mult=2,
-            time_ruler_mode="linear",
-            use_bipolar_roles=True,
-            use_spatial_frame=True,
-            attn_kernel="algebraic",
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
-            use_witness=True,
-            witness_hops=2,
-            witness_heads=2,
-            witness_match_channels=2,
-            witness_window=3,
+            eod_token_id=None,
         ),
-        "w": AROLMConfig(
+        "subspace_frame": AROLMConfig(
             vocab_size=32,
             max_seq_len=16,
-            num_channels=4,
-            spatial_dim=3,
+            num_channels=6,
+            spatial_dim=4,
+            emergent_frame_dim=2,
             n_layers=2,
             n_heads=2,
-            scalar_dim=0,
-            time_ruler_mode="linear",
-            use_bipolar_roles=False,
-            use_spatial_frame=False,
-            attn_kernel="algebraic",
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
-            use_witness=True,
-            witness_hops=2,
-            witness_heads=2,
-            witness_match_channels=2,
-            witness_window=3,
+            scalar_dim=12,
+            scalar_mult=2,
+            eod_token_id=None,
         ),
-        "wb": AROLMConfig(
+        "alt_dims": AROLMConfig(
             vocab_size=32,
             max_seq_len=16,
-            num_channels=4,
-            spatial_dim=3,
+            num_channels=8,
+            spatial_dim=4,
             n_layers=2,
-            n_heads=2,
-            scalar_dim=0,
-            time_ruler_mode="linear",
-            use_bipolar_roles=True,
-            use_spatial_frame=True,
-            attn_kernel="algebraic",
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
-            use_witness=False,
+            n_heads=4,
+            scalar_dim=16,
+            scalar_mult=2,
+            scalar_ffn_hidden_dims=(10, 14),
+            scalar_metric_head_dims=(3, 5),
+            eod_token_id=None,
         ),
-        "v04_noframe": AROLMConfig(
+        "eod_packed": AROLMConfig(
             vocab_size=32,
             max_seq_len=16,
             num_channels=4,
@@ -84,66 +62,7 @@ def _make_variant_configs() -> dict[str, AROLMConfig]:
             n_heads=2,
             scalar_dim=8,
             scalar_mult=2,
-            time_ruler_mode="log",
-            use_bipolar_roles=False,
-            use_spatial_frame=False,
-            attn_kernel="exp_rbf",
-            gate_mode="sigmoid_tanh",
-            readout_mode="softmax",
-            use_witness=False,
-        ),
-        "midpoint_bipolar": AROLMConfig(
-            vocab_size=32,
-            max_seq_len=16,
-            num_channels=4,
-            spatial_dim=3,
-            n_layers=2,
-            n_heads=2,
-            scalar_dim=8,
-            scalar_mult=2,
-            time_ruler_mode="linear",
-            use_bipolar_roles=True,
-            use_spatial_frame=True,
-            attn_kernel="algebraic",
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
-            midpoint_refinement=True,
-            midpoint_eta=0.5,
-            use_witness=False,
-        ),
-        "midpoint_sym": AROLMConfig(
-            vocab_size=32,
-            max_seq_len=16,
-            num_channels=4,
-            spatial_dim=3,
-            n_layers=2,
-            n_heads=2,
-            scalar_dim=0,
-            time_ruler_mode="linear",
-            use_bipolar_roles=False,
-            use_spatial_frame=False,
-            attn_kernel="algebraic",
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
-            midpoint_refinement=True,
-            midpoint_eta=0.4,
-            use_witness=False,
-        ),
-        "c1_single": AROLMConfig(
-            vocab_size=32,
-            max_seq_len=16,
-            num_channels=1,
-            spatial_dim=3,
-            n_layers=1,
-            n_heads=1,
-            scalar_dim=0,
-            time_ruler_mode="linear",
-            use_bipolar_roles=False,
-            use_spatial_frame=False,
-            attn_kernel="algebraic",
-            gate_mode="algebraic",
-            readout_mode="alg_gap",
-            use_witness=False,
+            eod_token_id=0,
         ),
     }
 
@@ -160,9 +79,7 @@ def test_static_session_tail_and_incremental_parity_fp32(variant: str) -> None:
 
     with torch.no_grad():
         ref_probs = model.forward_pure_probs(ids)
-        ref_lps = to_lm_log_probs(
-            model.forward(ids), already_log_probs=model.outputs_log_probs
-        )
+        ref_lps = lm_log_probs(model, ids)
 
     session = StaticInferenceSession(model)
     tail_probs = session.forward_tail_probs(ids, n_tail=4)
@@ -181,14 +98,12 @@ def test_static_session_tail_and_incremental_parity_fp32(variant: str) -> None:
 
 def test_incremental_parity_fp64_machine_precision() -> None:
     seed_all(202)
-    cfg = _make_variant_configs()["wf"]
+    cfg = _make_variant_configs()["arm_c"]
     model = AROLanguageModel(cfg).to(dtype=torch.float64).eval()
     ids = torch.tensor([[2, 5, 5, 9, 1, 4, 7, 3]])
     with torch.no_grad():
         ref_probs = model.forward_pure_probs(ids)
-        ref_lps = to_lm_log_probs(
-            model.forward(ids), already_log_probs=model.outputs_log_probs
-        )
+        ref_lps = lm_log_probs(model, ids)
 
     session = StaticInferenceSession(model)
     assert (
@@ -216,7 +131,7 @@ def test_incremental_parity_fp64_machine_precision() -> None:
         assert float((step_p - ref_probs[:, t]).abs().max().item()) <= 1e-12
 
 
-@pytest.mark.parametrize("variant", ["wf", "v04_noframe"])
+@pytest.mark.parametrize("variant", ["arm_c", "alt_dims"])
 def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
     seed_all(303)
     model = AROLanguageModel(_make_variant_configs()[variant]).eval()
@@ -268,53 +183,15 @@ def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
     assert torch.isfinite(grad_roll).all()
 
 
-def test_generate_recursive_eager_fallback() -> None:
-    seed_all(304)
-    rec_cfg = AROLMConfig(
-        vocab_size=32,
-        max_seq_len=16,
-        num_channels=4,
-        spatial_dim=3,
-        n_layers=1,
-        n_heads=2,
-        scalar_dim=0,
-        time_ruler_mode="linear",
-        use_bipolar_roles=False,
-        use_spatial_frame=False,
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        use_recursive_mediator=True,
-        recursive_rounds=1,
-        recursive_hops=1,
-        recursive_channels=4,
-        recursive_struct_heads=2,
-    )
-    rec_model = AROLanguageModel(rec_cfg).eval()
-    assert not rec_model.supports_static_session
-    prompt = torch.tensor([[1, 2, 3]])
-    rec_out = rec_model.generate(prompt, max_new_tokens=3, temperature=0.0, top_k=1)
-
-    # Reference: re-run the full eager forward and take the argmax at every step.
-    ref = prompt
-    with torch.no_grad():
-        for _ in range(3):
-            nxt = rec_model.forward(ref)[:, -1].argmax(dim=-1, keepdim=True)
-            ref = torch.cat([ref, nxt], dim=1)
-    assert torch.equal(rec_out, ref)
-
-
 def test_compiled_backbone_and_compiled_decode_parity() -> None:
     seed_all(404)
-    cfg = replace(_make_variant_configs()["wf"], n_layers=1)
+    cfg = replace(_make_variant_configs()["arm_c"], n_layers=1)
     model = AROLanguageModel(cfg).eval()
     ids = torch.tensor([[2, 6, 1, 9, 4, 11, 3, 8]])
 
     with torch.no_grad():
         ref_probs = model.forward_pure_probs(ids)
-        ref_lps = to_lm_log_probs(
-            model.forward(ids), already_log_probs=model.outputs_log_probs
-        )
+        ref_lps = lm_log_probs(model, ids)
 
     session = build_eval_session(model, compile_backbone=True)
     assert session is not None
@@ -337,7 +214,7 @@ def test_compiled_backbone_and_compiled_decode_parity() -> None:
 
 def test_pure_forward_op_audit() -> None:
     seed_all(505)
-    cfg = _make_variant_configs()["wf"]
+    cfg = _make_variant_configs()["arm_c"]
     model = AROLanguageModel(cfg).eval()
     ids = torch.tensor([[1, 5, 2, 8, 3, 7, 4, 6]])
     session = StaticInferenceSession(model)
@@ -368,7 +245,7 @@ def test_pure_forward_op_audit() -> None:
 
 def test_incremental_sim_invariance() -> None:
     seed_all(506)
-    cfg = _make_variant_configs()["wf"]
+    cfg = _make_variant_configs()["arm_c"]
     model = AROLanguageModel(cfg).eval()
     ids = torch.tensor([[1, 5, 2, 8, 3, 7, 4, 6]])
     session = StaticInferenceSession(model)
@@ -387,7 +264,7 @@ def test_incremental_sim_invariance() -> None:
 
 def test_static_session_validation_errors() -> None:
     seed_all(606)
-    cfg = _make_variant_configs()["w"]
+    cfg = _make_variant_configs()["arm_c"]
     model = AROLanguageModel(cfg).eval()
     session = StaticInferenceSession(model)
     with pytest.raises(ValueError, match="non-zero sequence length"):
@@ -397,32 +274,7 @@ def test_static_session_validation_errors() -> None:
     with pytest.raises(ValueError, match="capacity"):
         _ = session.decode_step_points(torch.tensor([[3]]), state)
 
-    model.aro_layers[0].attn.log_gamma_time = None
-    with pytest.raises(ValueError, match="use_time_ruler=True"):
-        _ = StaticInferenceSession(model)
-
-    rec_cfg = AROLMConfig(
-        vocab_size=32,
-        max_seq_len=16,
-        num_channels=4,
-        spatial_dim=3,
-        n_layers=1,
-        n_heads=2,
-        scalar_dim=0,
-        time_ruler_mode="linear",
-        use_bipolar_roles=False,
-        use_spatial_frame=False,
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        use_recursive_mediator=True,
-        recursive_rounds=1,
-        recursive_hops=1,
-        recursive_channels=4,
-        recursive_struct_heads=2,
-    )
-    with pytest.raises(ValueError, match="flat AROLanguageModel"):
-        _ = StaticInferenceSession(AROLanguageModel(rec_cfg).eval())
+    assert build_eval_session(object(), compile_backbone=False) is None
 
 
 _EOD = 31
@@ -444,18 +296,14 @@ _EOD_IDS = torch.tensor(
 )
 
 
-@pytest.mark.parametrize(
-    "variant", ["wf", "w", "v04_noframe", "midpoint_bipolar", "c1_single"]
-)
+@pytest.mark.parametrize("variant", ["arm_c", "subspace_frame", "alt_dims"])
 def test_static_session_eod_matches_forward_fp64(variant: str) -> None:
     model = _eod_model(variant)
     assert model.supports_static_session
     ids = _EOD_IDS
     with torch.no_grad():
         ref_probs = model.forward_pure_probs(ids)
-        ref_lps = to_lm_log_probs(
-            model.forward(ids), already_log_probs=model.outputs_log_probs
-        )
+        ref_lps = lm_log_probs(model, ids)
     session = StaticInferenceSession(model)
     seq_len = ids.shape[1]
     torch.testing.assert_close(
@@ -480,7 +328,7 @@ def test_static_session_eod_matches_forward_fp64(variant: str) -> None:
             )
 
 
-@pytest.mark.parametrize("variant", ["wf", "v04_noframe"])
+@pytest.mark.parametrize("variant", ["arm_c", "alt_dims"])
 def test_static_session_eod_has_no_cross_document_leakage(variant: str) -> None:
     model = _eod_model(variant)
     session = StaticInferenceSession(model)
@@ -506,7 +354,7 @@ def test_static_session_eod_has_no_cross_document_leakage(variant: str) -> None:
 
 
 def test_static_session_eod_generation_resets_after_generated_eod() -> None:
-    cfg = replace(_make_variant_configs()["wf"], max_seq_len=24)
+    cfg = replace(_make_variant_configs()["arm_c"], max_seq_len=24)
     prompt = torch.tensor([[2, 5, 9, 4]])
     seed_all(808)
     plain = AROLanguageModel(cfg).eval()
@@ -550,7 +398,7 @@ def test_static_session_eod_generation_resets_after_generated_eod() -> None:
 
 def test_temperature_one_is_the_trained_distribution() -> None:
     seed_all(909)
-    model = AROLanguageModel(_make_variant_configs()["wf"]).eval()
+    model = AROLanguageModel(_make_variant_configs()["arm_c"]).eval()
     ids = torch.tensor([[1, 5, 2, 8, 3, 7, 4, 6]])
     session = StaticInferenceSession(model)
     pts = session.forward_tail_points(ids, n_tail=3)
@@ -589,14 +437,12 @@ def test_temperature_one_is_the_trained_distribution() -> None:
     assert torch.equal(out, expected)
 
 
-@pytest.mark.parametrize("readout_mode", ["alg_gap", "softmax"])
 @pytest.mark.parametrize("temperature", [0.0, -1.0, float("nan")])
 def test_non_positive_temperature_is_rejected_outside_generate(
-    readout_mode: Literal["alg_gap", "softmax"], temperature: float
+    temperature: float,
 ) -> None:
     seed_all(911)
-    cfg = replace(_make_variant_configs()["wf"], readout_mode=readout_mode)
-    model = AROLanguageModel(cfg).eval()
+    model = AROLanguageModel(_make_variant_configs()["arm_c"]).eval()
     ids = torch.tensor([[1, 5, 2, 8]])
     session = StaticInferenceSession(model)
     pts = session.forward_tail_points(ids, n_tail=1)
@@ -614,7 +460,7 @@ def test_non_positive_temperature_is_rejected_outside_generate(
 
 def test_temperature_sharpens_and_flattens_alg_gap_probs() -> None:
     seed_all(910)
-    model = AROLanguageModel(_make_variant_configs()["wf"]).double().eval()
+    model = AROLanguageModel(_make_variant_configs()["arm_c"]).double().eval()
     ids = torch.tensor([[1, 5, 2, 8, 3, 7, 4, 6], [9, 9, 3, 0, 12, 4, 4, 2]])
     temps = (0.25, 0.5, 1.0, 2.0, 4.0)
     with torch.no_grad():
@@ -651,7 +497,7 @@ def test_temperature_sharpens_and_flattens_alg_gap_probs() -> None:
 @pytest.mark.parametrize("temperature", [0.0, 0.4, 2.5])
 def test_static_and_eager_generation_agree_at_temperature(temperature: float) -> None:
     seed_all(911)
-    model = AROLanguageModel(_make_variant_configs()["wf"]).eval()
+    model = AROLanguageModel(_make_variant_configs()["arm_c"]).eval()
     prompt = torch.tensor([[1, 4, 7, 2, 9], [3, 3, 8, 0, 6]])
     fast = model.generate(
         prompt,

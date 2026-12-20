@@ -31,17 +31,15 @@ from urllib.parse import urlsplit, urlunsplit
 import numpy as np
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.data.phase3_corpus import (
-    collect_exact_utf8_byte_prefix,
-    require_eod_token_id,
-    token_id_byte_table,
-    verify_byte_roundtrip_cases,
-)
 from aro.data.scaling_corpus import (
     LongDocumentRecord,
     PackedSplitStats,
     atomic_write_json,
+    collect_exact_utf8_byte_prefix,
+    require_eod_token_id,
     sha256_file,
+    token_id_byte_table,
+    verify_byte_roundtrip_cases,
 )
 
 if TYPE_CHECKING:

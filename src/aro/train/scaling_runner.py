@@ -29,12 +29,9 @@ from aro.data.scaling_corpus import compute_bpb, verify_corpus_manifest
 from aro.geometry import (
     measure_embedding_geometry,
     prewarm_static_geometry_cache,
-    qr_orthonormal_rows,
-    work_float_dtype,
 )
 from aro.kernels import fast_hopper_enabled, fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     ModelOptimizerConfig,
     adamw_is_fused,
@@ -48,9 +45,9 @@ from aro.nn_utils import (
     resolve_device,
     resolve_precision_dtype,
     seed_all,
+    uncapped_ppl,
 )
 from aro.spec_parsing import MODEL_KINDS, parse_bool, parse_choice, reject_unknown_keys
-from aro.telemetry import uncapped_ppl
 from aro.train.train_lm import (
     CudaGraphStepRunner,
     StridedBlockReader,
@@ -77,38 +74,9 @@ if TYPE_CHECKING:
     from aro.data.scaling_corpus import CorpusPhase, PackedCorpusManifest
     from aro.nn_utils import OptimizerMode, PrecisionMode
     from aro.spec_parsing import ModelKind
-    from aro.telemetry import BpbAccountingKind
 
-type ScalingFamily = Literal["aro_b", "aro_w", "aro_wb", "aro_wf", "aro_c", "aro_v04", "gpt"]
-type ScalingScale = Literal["xs", "s", "m", "l", "xl", "s_body", "m_body"]
+type BpbAccountingKind = Literal["exact_target_bytes", "split_ratio_estimate", "inapplicable"]
 type BatchReaderMode = Literal["contiguous", "strided"]
-
-_ARO_SCALE_TABLE: dict[str, tuple[int, int, int, int]] = {
-    # scale -> (num_channels, n_layers, n_heads, recursive_channels)
-    "xs": (72, 4, 6, 16),
-    "s": (144, 6, 6, 24),
-    "m": (288, 8, 6, 36),
-    "l": (384, 12, 6, 48),
-    "xl": (512, 16, 8, 64),
-}
-
-_ARO_V04_SCALE_TABLE: dict[str, tuple[int, int, int, int]] = {
-    # scale -> (num_channels, n_layers, n_heads, scalar_dim) matching XS/S/M/L total budgets
-    "xs": (18, 4, 6, 174),
-    "s": (24, 6, 6, 228),
-    "m": (36, 8, 6, 330),
-    "l": (42, 12, 6, 378),
-}
-
-_GPT_SCALE_TABLE: dict[str, tuple[int, int, int]] = {
-    # scale -> (d_model, n_heads, n_layers)
-    "xs": (170, 5, 4),
-    "s": (228, 6, 6),
-    "m": (330, 5, 8),
-    "l": (378, 7, 12),
-    "s_body": (108, 3, 6),
-    "m_body": (216, 6, 8),
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,7 +178,7 @@ class ScalingJobSpec:
             optimizer_mode=parse_choice(
                 "optimizer_mode",
                 raw.get("optimizer_mode", "adamw"),
-                ("adamw", "per_point_rms_adamw", "muon_adamw"),
+                ("adamw", "muon_adamw"),
             ),
             beta2=float(str(raw.get("beta2", 0.999))),
             grad_clip=float(str(raw.get("grad_clip", 1.0))),
@@ -294,173 +262,27 @@ class ScalingSegmentResult:
     emb_geometry: dict[str, float] | None = None
 
 
-def build_scaling_model_cfg(  # noqa: PLR0913
-    family: ScalingFamily,
-    scale: ScalingScale,
-    *,
-    spatial_dim: int = 8,
-    n_layers_override: int | None = None,
-    vocab_size: int = 4096,
-    eod_token_id: int | None = None,
-) -> tuple[ModelKind, dict[str, object]]:
-    """Build canonical Phase 1 ARO (`aro_b`/`aro_w`/`aro_c`/`aro_v04`) or matched GPT config.
-
-    `eod_token_id` (the packed corpus's) confines attention to each document, so GPT baselines
-    get the same document isolation as flat ARO (the recursive `aro_c` rejects it).
-    """
-    if family == "gpt":
-        if scale not in _GPT_SCALE_TABLE:
-            raise ValueError(f"Unsupported GPT scale {scale!r}; expected {tuple(_GPT_SCALE_TABLE)}")
-        d_model, n_heads, n_layers = _GPT_SCALE_TABLE[scale]
-        layers_eff = n_layers if n_layers_override is None else n_layers_override
-        return (
-            "gpt",
-            asdict(
-                GPTConfig(
-                    vocab_size=vocab_size,
-                    max_seq_len=128,
-                    d_model=d_model,
-                    n_layers=layers_eff,
-                    n_heads=n_heads,
-                    ffn_mult=4,
-                    dropout=0.0,
-                    eod_token_id=eod_token_id,
-                )
-            ),
-        )
-    if family in {"aro_v04", "aro_wf"}:
-        if scale not in _ARO_V04_SCALE_TABLE:
-            raise ValueError(
-                f"Unsupported {family} scale {scale!r}; expected {tuple(_ARO_V04_SCALE_TABLE)}"
-            )
-        num_ch, n_layers, n_heads, s_dim = _ARO_V04_SCALE_TABLE[scale]
-        layers_eff = n_layers if n_layers_override is None else n_layers_override
-        is_pure_wf = family == "aro_wf"
-        return (
-            "aro",
-            asdict(
-                AROLMConfig(
-                    vocab_size=vocab_size,
-                    max_seq_len=128,
-                    num_channels=num_ch,
-                    spatial_dim=spatial_dim,
-                    n_layers=layers_eff,
-                    n_heads=n_heads,
-                    scalar_dim=s_dim,
-                    scalar_mult=4,
-                    dropout=0.0,
-                    time_ruler_mode="linear" if is_pure_wf else "log",
-                    use_bipolar_roles=True,
-                    use_spatial_frame=True,
-                    attn_kernel="algebraic" if is_pure_wf else "exp_rbf",
-                    gate_mode="algebraic" if is_pure_wf else "sigmoid_tanh",
-                    readout_mode="alg_gap" if is_pure_wf else "softmax",
-                    midpoint_refinement=False,
-                    use_witness=is_pure_wf,
-                    witness_hops=2,
-                    witness_heads=2,
-                    witness_match_channels=max(4, min(16, num_ch // 4)),
-                    witness_window=4,
-                    use_recursive_mediator=False,
-                    eod_token_id=eod_token_id,
-                )
-            ),
-        )
-    if scale not in _ARO_SCALE_TABLE:
-        raise ValueError(f"Unsupported ARO scale {scale!r}; expected {tuple(_ARO_SCALE_TABLE)}")
-    num_ch, n_layers, n_heads, rec_ch = _ARO_SCALE_TABLE[scale]
-    layers_eff = n_layers if n_layers_override is None else n_layers_override
-    return (
-        "aro",
-        asdict(
-            AROLMConfig(
-                vocab_size=vocab_size,
-                max_seq_len=128,
-                num_channels=num_ch,
-                spatial_dim=spatial_dim,
-                n_layers=layers_eff,
-                n_heads=n_heads,
-                scalar_dim=0,
-                dropout=0.0,
-                time_ruler_mode="linear",
-                use_bipolar_roles=family == "aro_wb",
-                use_spatial_frame=family == "aro_wb",
-                attn_kernel="algebraic",
-                gate_mode="algebraic",
-                readout_mode="alg_gap",
-                use_witness=family in {"aro_w", "aro_wb", "aro_c"},
-                witness_hops=2,
-                witness_heads=2,
-                witness_match_channels=max(1, min(16, num_ch // 4)),
-                witness_window=4,
-                use_recursive_mediator=family == "aro_c",
-                recursive_rounds=3,
-                recursive_hops=1,
-                recursive_channels=rec_ch,
-                recursive_struct_heads=4,
-                recursive_use_addr_pointers=False,
-                recursive_learned_boundary=True,
-                recursive_evidence_gate=True,
-                recursive_use_contextual_struct=True,
-                eod_token_id=eod_token_id,
-            )
-        ),
-    )
-
-
 def copy_aro_body_weights(src: AROLanguageModel, dst: AROLanguageModel) -> None:
-    """Copy all body parameters from `src` into `dst` (including `init_s` for dual-stream v0.4)."""
+    """Copy all body parameters from `src` into `dst`."""
     _ = dst.layers.load_state_dict(src.layers.state_dict())
     _ = dst.readout.load_state_dict(src.readout.state_dict())
     with torch.no_grad():
         _ = dst.log_gamma.copy_(src.log_gamma.to(device=dst.log_gamma.device, dtype=dst.log_gamma.dtype))
-    if src.init_s is not None and dst.init_s is not None:
-        _ = dst.init_s.load_state_dict(src.init_s.state_dict())
-    if src.witness_layer is not None and dst.witness_layer is not None:
-        _ = dst.witness_layer.load_state_dict(src.witness_layer.state_dict())
-    if src.witness_blend_raw is not None and dst.witness_blend_raw is not None:
-        with torch.no_grad():
-            _ = dst.witness_blend_raw.copy_(
-                src.witness_blend_raw.to(
-                    device=dst.witness_blend_raw.device, dtype=dst.witness_blend_raw.dtype
-                )
-            )
+    _ = dst.init_s.load_state_dict(src.init_s.state_dict())
 
 
-def init_scaling_model(
-    spec: ScalingJobSpec,
-) -> AROLanguageModel | StandardGPTBaseline:
-    """Instantiate an ARO or GPT model with separated RNG streams so `N` never shifts body init."""
-    if spec.model_kind == "gpt":
-        seed_all(spec.resolved_body_seed)
-        model_gpt = StandardGPTBaseline(GPTConfig.from_dict(spec.model_cfg))
-        emb_gen = torch.Generator(device="cpu").manual_seed(spec.resolved_emb_seed)
-        with torch.no_grad():
-            _ = model_gpt.token_emb.copy_(
-                torch.randn(model_gpt.token_emb.shape, generator=emb_gen) * 0.02
-            )
-        if spec.freeze_embeddings:
-            model_gpt.token_emb.requires_grad = False
-        return model_gpt
-
-    # Build a minimal-N reference for backbone & witness weights using `resolved_body_seed` so
-    # varying `spatial_dim` (`N=8..512`) preserves bitwise-identical initial body weights —
-    # including `WF` whenever `emergent_frame_dim` (`K`) is fixed!
+def init_scaling_model(spec: ScalingJobSpec) -> AROLanguageModel:
+    """Instantiate an ARO model with separated RNG streams so `N` never shifts body init."""
+    # Build a minimal-N reference for backbone weights using `resolved_body_seed` so
+    # varying `spatial_dim` preserves bitwise-identical initial body weights whenever `K` is fixed.
+    cfg = AROLMConfig.from_dict(spec.model_cfg)
     ref_cfg = dict(spec.model_cfg)
-    frame_dim_raw = ref_cfg.get("emergent_frame_dim")
-    has_frame_scalar = (
-        bool(ref_cfg.get("use_spatial_frame")) and int(str(ref_cfg.get("scalar_dim", 0))) > 0
-    )
-    if frame_dim_raw is not None:
-        ref_cfg["spatial_dim"] = int(str(frame_dim_raw))
-    elif not has_frame_scalar:
-        ref_cfg["spatial_dim"] = 1
-    ref_cfg["use_recursive_mediator"] = False
+    ref_cfg["spatial_dim"] = cfg.emergent_frame_dim
     seed_all(spec.resolved_body_seed)
     body_ref = AROLanguageModel(AROLMConfig.from_dict(ref_cfg))
 
     seed_all(spec.resolved_aux_seed)
-    model_aro = AROLanguageModel(AROLMConfig.from_dict(spec.model_cfg))
+    model_aro = AROLanguageModel(cfg)
     copy_aro_body_weights(body_ref, model_aro)
 
     emb_gen = torch.Generator(device="cpu").manual_seed(spec.resolved_emb_seed)
@@ -468,42 +290,9 @@ def init_scaling_model(
         _ = model_aro.token_emb.copy_(
             torch.randn(model_aro.token_emb.shape, generator=emb_gen) * 0.5
         )
-        if model_aro.output_emb is not None:
-            _ = model_aro.output_emb.copy_(model_aro.token_emb)
     if spec.freeze_embeddings:
         model_aro.token_emb.requires_grad = False
-        if model_aro.output_emb is not None:
-            model_aro.output_emb.requires_grad = False
     return model_aro
-
-
-def isometrically_lift_aro(
-    src: AROLanguageModel,
-    target_dim: int,
-    *,
-    seed: int = 0,
-) -> AROLanguageModel:
-    """Embed a trained `AROLanguageModel` from `R^N` into `R^{target_dim}` via exact isometry."""
-    src_dim = src.cfg.spatial_dim
-    if target_dim < src_dim:
-        raise ValueError(f"target_dim ({target_dim}) must be >= src spatial_dim ({src_dim})")
-    if src.cfg.use_spatial_frame or src.cfg.use_bipolar_roles or src.cfg.use_recursive_mediator:
-        raise ValueError("Isometric lifting requires role/frame/recursive-disabled bare/witness ARO")
-    lifted_cfg = asdict(src.cfg)
-    lifted_cfg["spatial_dim"] = target_dim
-    dst = AROLanguageModel(AROLMConfig.from_dict(lifted_cfg)).to(
-        device=src.token_emb.device, dtype=src.token_emb.dtype
-    )
-    copy_aro_body_weights(src, dst)
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    wd = work_float_dtype(src.token_emb.dtype)
-    raw = torch.randn((src_dim, target_dim), dtype=wd, generator=gen)
-    q_isom = qr_orthonormal_rows(raw).to(
-        device=src.token_emb.device, dtype=src.token_emb.dtype
-    )
-    with torch.no_grad():
-        _ = dst.token_emb.copy_(torch.matmul(src.token_emb, q_isom))
-    return dst
 
 
 def check_cost_admission(
@@ -542,7 +331,7 @@ def current_git_revision() -> str:
 
 def save_inference_checkpoint(
     path: Path,
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     spec: ScalingJobSpec,
     metadata: dict[str, object],
 ) -> None:
@@ -561,7 +350,7 @@ def save_inference_checkpoint(
 class _ResumeSnapshot:
     """Full 16-field state saved for exact resumable WSD segments and cooldown forks."""
 
-    model: AROLanguageModel | StandardGPTBaseline
+    model: AROLanguageModel
     opt: torch.optim.Optimizer
     spec: ScalingJobSpec
     manifest: PackedCorpusManifest
@@ -663,7 +452,7 @@ def _restore_resume_state(
 
 
 def build_scaling_optimizer(
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     spec: ScalingJobSpec,
     *,
     use_fused: bool = True,
@@ -686,7 +475,7 @@ def build_scaling_optimizer(
 class SegmentRuntime:
     """Model, optimizer, compiled step, and corpus readers for one scaling segment."""
 
-    model: AROLanguageModel | StandardGPTBaseline
+    model: AROLanguageModel
     opt: torch.optim.Optimizer
     expected_fused: bool
     trainable_params: list[torch.nn.Parameter]
@@ -717,19 +506,19 @@ def scaling_numerics_scope(spec: ScalingJobSpec, dev: torch.device) -> Generator
 
 
 def build_production_loss_fn(
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     spec: ScalingJobSpec,
     dev: torch.device,
 ) -> Callable[[Tensor, Tensor], Tensor]:
     """Compile `model` as `run_scaling_segment` does and return its `(xb, yb) -> loss` callable."""
-    if spec.fast_hopper and isinstance(model, AROLanguageModel) and dev.type == "cuda":
+    if spec.fast_hopper and dev.type == "cuda":
         model.compile_backbone_layers()
     fwd_fn = compile_lm_forward(model, use_compile=spec.use_compile)
-    return make_lm_loss_fn(model, fwd_fn, use_direct_loss=isinstance(model, AROLanguageModel))
+    return make_lm_loss_fn(model, fwd_fn, use_direct_loss=True)
 
 
 def capture_production_graph(
-    model: AROLanguageModel | StandardGPTBaseline,
+    model: AROLanguageModel,
     spec: ScalingJobSpec,
     loss_fn: Callable[[Tensor, Tensor], Tensor],
     opt: torch.optim.Optimizer,
@@ -738,11 +527,7 @@ def capture_production_graph(
     """Capture the production CUDA Graph step (`None` when graphs are off or not on CUDA)."""
     if spec.use_cuda_graph and dev.type == "cuda":
         sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
-        pack_ctx = (
-            model.packed_qkv_for_capture()
-            if spec.fast_hopper and isinstance(model, AROLanguageModel)
-            else nullcontext()
-        )
+        pack_ctx = model.packed_qkv_for_capture() if spec.fast_hopper else nullcontext()
         with pack_ctx:
             return CudaGraphStepRunner(
                 loss_fn, opt, (sample_ids, sample_ids), grad_accum_steps=spec.grad_accum_steps
@@ -1034,10 +819,8 @@ def _finalize_segment_result(
     toks_per_step = spec.microbatch_size * spec.grad_accum_steps * spec.seq_len
     num_params = sum(p.numel() for p in rt.model.parameters())
     emb_params = rt.model.token_emb.numel()
-    emb_geom = (
-        measure_embedding_geometry(rt.model.token_emb, rt.init_emb.to(rt.model.token_emb.device))
-        if isinstance(rt.model, AROLanguageModel)
-        else None
+    emb_geom = measure_embedding_geometry(
+        rt.model.token_emb, rt.init_emb.to(rt.model.token_emb.device)
     )
     result = ScalingSegmentResult(
         run_name=spec.run_name,

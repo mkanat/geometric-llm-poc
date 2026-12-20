@@ -30,31 +30,137 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import modal
+import numpy as np
 import torch
 
-from aro.data.phase3_corpus import load_phase3_tokenizer, token_utf8_byte_lengths
-from aro.data.scaling_corpus import atomic_write_json
+from aro.data.scaling_corpus import (
+    atomic_write_json,
+    load_phase3_tokenizer,
+    token_utf8_byte_lengths,
+)
+from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode
 from aro.models.aro_lm import AROLanguageModel, lm_log_probs
 from aro.models.checkpoint import load_checkpoint
-from aro.nn_utils import highest_precision_scope
-from aro.telemetry import uncapped_ppl
+from aro.nn_utils import highest_precision_scope, module_device, uncapped_ppl
 from aro.train import modal_train as mt
-from aro.train.eval_scaling import (
-    build_eval_session,
-    score_long_context,
-    select_long_docs,
-)
 from aro.train.train_lm import FINEWEB_BLOCK_ZERO
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
+    from numpy.typing import NDArray
     from tokenizers import Tokenizer
-
-    from aro.train.eval_scaling import LongContextScores
+    from torch import Tensor
 
 type JsonObject = dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class LongContextScores:
+    """Per-document sums of the final-window target NLL at one context length (float64 arrays)."""
+
+    context_len: int
+    intact: NDArray[np.float64]
+    corrupted: NDArray[np.float64] | None
+
+
+def build_eval_session(
+    model: object,
+    *,
+    compile_backbone: bool = False,
+) -> StaticInferenceSession | None:
+    """Create a `StaticInferenceSession` for `AROLanguageModel`, optionally compiled."""
+    if not isinstance(model, AROLanguageModel) or not model.supports_static_session:
+        return None
+    session = StaticInferenceSession(model)
+    if compile_backbone:
+        session.compile_backbone_for_eval()
+    return session
+
+
+def select_long_docs(
+    docs: Sequence[Sequence[int]], num_tokens: int, max_docs: int = 0
+) -> list[list[int]]:
+    """Return the first `max_docs` (all when `<= 0`) docs with `>= num_tokens` tokens."""
+    out: list[list[int]] = []
+    for doc in docs:
+        if len(doc) >= num_tokens:
+            out.append(list(doc[:num_tokens]))
+            if 0 < max_docs <= len(out):
+                break
+    return out
+
+
+def corrupt_oldest_half(docs: Sequence[Sequence[int]], context_len: int) -> list[list[int]]:
+    """Replace the oldest `context_len // 2` tokens of each doc's final window with the next doc's."""
+    if len(docs) < 2:
+        raise ValueError(
+            f"Oldest-half corruption needs >= 2 documents (a distinct donor), got {len(docs)}"
+        )
+    half = context_len // 2
+    out: list[list[int]] = []
+    for idx, doc in enumerate(docs):
+        donor = docs[(idx + 1) % len(docs)][-(context_len + 1) :]
+        out.append([*donor[:half], *doc[-(context_len + 1) :][half:]])
+    return out
+
+
+def _target_nll_sums(lp: Tensor, targets: Tensor, *, require_fp32: bool) -> NDArray[np.float64]:
+    if require_fp32 and lp.dtype != torch.float32:
+        raise ValueError(f"expected FP32 log-probs, got {lp.dtype}")
+    nll = -lp.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1).to(torch.float64)
+    return nll.sum(dim=-1).cpu().numpy()
+
+
+@torch.no_grad()
+def score_long_context(  # noqa: PLR0913
+    model: AROLanguageModel,
+    docs: Sequence[Sequence[int]],
+    context_lens: Sequence[int],
+    target_window: int,
+    *,
+    session: StaticInferenceSession | None = None,
+    corrupt: bool = False,
+    require_fp32: bool = False,
+    batch_size: int = 8,
+) -> tuple[LongContextScores, ...]:
+    """Score every doc's identical final `target_window` targets at each length in `context_lens`."""
+    if not docs:
+        raise ValueError("docs must be non-empty")
+    if corrupt and len(docs) < 2:
+        raise ValueError(
+            f"Oldest-half corruption needs >= 2 documents (a distinct donor), got {len(docs)}"
+        )
+    max_len = max(context_lens)
+    if not 1 <= target_window <= min(context_lens):
+        raise ValueError(f"target_window must be in 1..{min(context_lens)}, got {target_window}")
+    if any(len(d) < max_len + 1 for d in docs):
+        raise ValueError(
+            f"Every document needs >= {max_len + 1} tokens for context length {max_len}"
+        )
+    dev = module_device(model)
+
+    def _score_windows(windows: Sequence[Sequence[int]]) -> NDArray[np.float64]:
+        chunks: list[NDArray[np.float64]] = []
+        for b0 in range(0, len(windows), batch_size):
+            seqs = torch.tensor(windows[b0 : b0 + batch_size], dtype=torch.long, device=dev)
+            inputs, targets = seqs[:, :-1], seqs[:, -target_window:]
+            lp = (
+                session.forward_tail_log_probs(inputs, n_tail=target_window)
+                if session is not None
+                else lm_log_probs(model, inputs)[:, -target_window:, :]
+            )
+            chunks.append(_target_nll_sums(lp, targets, require_fp32=require_fp32))
+        return np.concatenate(chunks)
+
+    out: list[LongContextScores] = []
+    for ctx_len in context_lens:
+        intact = _score_windows([d[-(ctx_len + 1) :] for d in docs])
+        corrupted = _score_windows(corrupt_oldest_half(docs, ctx_len)) if corrupt else None
+        out.append(LongContextScores(ctx_len, intact, corrupted))
+    return tuple(out)
+
 
 DEFAULT_TOKENIZER_REL = "scaling_v3/tokenizer_p3_fineweb_4096.json"
 DEFAULT_TASKS: tuple[str, ...] = (
@@ -175,8 +281,6 @@ def load_strict_fp32_master(
             raise ValueError(msg)
         _ = stream.seek(0)
         model = load_checkpoint(stream, kind="aro").model
-    if not isinstance(model, AROLanguageModel):  # pragma: no cover - kind="aro" guarantees it
-        raise TypeError("expected an ARO checkpoint")
     for name, tensor in cast("dict[str, torch.Tensor]", model.state_dict()).items():
         if tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all()):
             msg = f"non-FP32 or nonfinite weight in {name}"
@@ -187,7 +291,6 @@ def load_strict_fp32_master(
     meta: JsonObject = {
         "checkpoint_sha256": actual_sha,
         "checkpoint_sha256_verified": verified,
-        "legacy_frame_sqrt": cfg.legacy_frame_sqrt,
         "frame_contrasts_sha256": hashlib.sha256(frame.numpy().tobytes()).hexdigest(),
         "vocab_size": cfg.vocab_size,
         "n_layers": cfg.n_layers,
@@ -473,29 +576,14 @@ def _long_length_metrics(
     total_bytes: int,
 ) -> JsonObject:
     nll_on_sum = float(scores.intact.sum())
-    nll_off_sum = None if scores.witness_off is None else float(scores.witness_off.sum())
-    if not (math.isfinite(nll_on_sum) and (nll_off_sum is None or math.isfinite(nll_off_sum))):
+    if not math.isfinite(nll_on_sum):
         msg = f"nonfinite long-context NLL at input length {scores.context_len}"
         raise ValueError(msg)
     nll_on = nll_on_sum / total_targets
-    on: JsonObject = {
+    return {
         "nll_on": nll_on,
         "ppl_on": uncapped_ppl(nll_on),
         "bpb_on": nll_on_sum / (math.log(2.0) * total_bytes),
-    }
-    if nll_off_sum is None:
-        return on | {
-            "nll_off": None,
-            "ppl_off": None,
-            "bpb_off": None,
-            "delta_witness_nll": None,
-        }
-    nll_off = nll_off_sum / total_targets
-    return on | {
-        "nll_off": nll_off,
-        "ppl_off": uncapped_ppl(nll_off),
-        "bpb_off": nll_off_sum / (math.log(2.0) * total_bytes),
-        "delta_witness_nll": nll_off - nll_on,
     }
 
 
@@ -558,7 +646,6 @@ def _evaluate_long_ids(  # noqa: PLR0913
         input_lens,
         tail_tokens,
         session=build_eval_session(model, compile_backbone=False),
-        witness_off=True,
         require_fp32=True,
     )
     if predictions_out is not None:
@@ -873,7 +960,7 @@ def _load_verified_tokenizer(
         mt.REMOTE_RUNS_MOUNT: runs_vol,
     },
 )
-def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914
+def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 # pragma: no cover
     """Execute the public benchmark suite on an ephemeral GPU in strict FP32."""
     t0 = time.monotonic()
     runs_vol.reload()
@@ -938,7 +1025,7 @@ DEFAULT_TASKS_CSV = ",".join(DEFAULT_TASKS)
 
 
 @app.local_entrypoint()
-def main(  # noqa: PLR0913, PLR0917
+def main(  # noqa: PLR0913, PLR0917 # pragma: no cover
     checkpoint: str,
     checkpoint_sha256: str = "",
     run_id: str = "public-eval",

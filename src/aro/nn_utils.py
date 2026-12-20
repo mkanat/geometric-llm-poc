@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import math
-import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast, final, override
@@ -22,12 +21,12 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 type PrecisionMode = Literal["fp64", "fp32"]
-type OptimizerMode = Literal["adamw", "per_point_rms_adamw", "muon_adamw"]
+type OptimizerMode = Literal["adamw", "muon_adamw"]
 
 
 @final
 class TypedLinear(nn.Linear):
-    """Linear layer exposing a strictly typed `apply` method returning `Tensor`."""
+    """Linear layer exposing a strictly typed `forward` method returning `Tensor`."""
 
     @override
     def forward(self, input: Tensor) -> Tensor:
@@ -230,112 +229,12 @@ def ensure_adamw_fused_flag(opt: torch.optim.Optimizer, *, expected_fused: bool)
                 st["step"] = step_t.to(device=param.device if expected_fused else torch.device("cpu"))
 
 
-def _per_point_adamw_update(
-    p: Tensor,
-    grad: Tensor,
-    st: dict[str, object],
-    hparams: tuple[float, float, float, float, float],
-    *,
-    per_point_rms: bool,
-) -> None:
-    lr, beta1, beta2, eps, wd = hparams
-    if not st:
-        st["step"] = torch.zeros((), dtype=torch.float32)
-        st["exp_avg"] = torch.zeros_like(p)
-        sq_shape = (*p.shape[:-1], 1) if (per_point_rms and p.ndim >= 2) else p.shape
-        st["exp_avg_sq"] = torch.zeros(sq_shape, device=p.device, dtype=p.dtype)
-    step_t = cast("Tensor", st["step"])
-    _ = step_t.add_(1.0)
-    step_n = int(step_t.item())
-    exp_avg = cast("Tensor", st["exp_avg"])
-    exp_avg_sq = cast("Tensor", st["exp_avg_sq"])
-    if wd > 0.0:
-        _ = p.mul_(1.0 - lr * wd)
-    _ = exp_avg.lerp_(grad, 1.0 - beta1)
-    g_sq = (
-        grad.square().mean(dim=-1, keepdim=True)
-        if (per_point_rms and p.ndim >= 2)
-        else grad.square()
-    )
-    _ = exp_avg_sq.mul_(beta2).add_(g_sq, alpha=1.0 - beta2)
-    bc1 = 1.0 - (beta1**step_n)
-    bc2 = 1.0 - (beta2**step_n)
-    denom = exp_avg_sq.sqrt().div_(math.sqrt(bc2)).add_(eps)
-    _ = p.addcdiv_(exp_avg, denom, value=-lr / bc1)
-
-
-@final
-class PerPointRMSAdamW(torch.optim.Optimizer):
-    """VectorAdam-inspired O(N)-equivariant per-point RMS AdamW for point-cloud embeddings.
-
-    Any parameter group with `per_point_rms=True` tracks one scalar second moment per geometric
-    point `v_{vc} = EMA(mean_d g_{vcd}^2)` instead of per-coordinate `v_{vcd}`, making embedding
-    updates strictly `O(N)`-equivariant and cutting embedding second-moment memory by `N`x.
-    Non-embedding groups (`per_point_rms=False`) execute standard decoupled AdamW updates.
-    """
-
-    def __init__(
-        self,
-        params: Sequence[dict[str, object]],
-        *,
-        lr: float = 1e-3,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        weight_decay: float = 0.05,
-    ) -> None:
-        """Initialize `PerPointRMSAdamW` from parameter groups."""
-        defaults: dict[str, object] = {
-            "lr": lr,
-            "betas": betas,
-            "eps": eps,
-            "weight_decay": weight_decay,
-            "per_point_rms": False,
-        }
-        super().__init__(list(params), defaults)
-
-    @torch.no_grad()
-    @override
-    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # pyright: ignore[reportIncompatibleMethodOverride]
-        """Apply one decoupled O(N)-equivariant per-point RMS AdamW step."""
-        loss: float | None = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-        for group in self.param_groups:
-            beta1, beta2 = cast("tuple[float, float]", group["betas"])
-            hparams = (
-                float(cast("float", group["lr"])),
-                float(beta1),
-                float(beta2),
-                float(cast("float", group["eps"])),
-                float(cast("float", group["weight_decay"])),
-            )
-            per_point = bool(cast("object", group.get("per_point_rms", False)))
-            for p in cast("list[Tensor]", group["params"]):
-                if p.grad is None:
-                    continue
-                _per_point_adamw_update(
-                    p,
-                    p.grad,
-                    cast("dict[str, object]", self.state[p]),
-                    hparams,
-                    per_point_rms=per_point,
-                )
-        return loss
-
-
-_GPT_HIDDEN_MATRIX = re.compile(r"layers\.\d+\.(w_qkv|w_o|w12|w3)\.weight")
-
-
 def is_muon_eligible_param(name: str, param: Tensor) -> bool:
-    """Return whether `param` is a 2D hidden body matrix eligible for `torch.optim.Muon`.
+    """Return whether `param` is a 2D ARO scalar-branch matrix eligible for `torch.optim.Muon`.
 
-    Eligible: ARO scalar-branch matrices and GPT attention/MLP projections. Embeddings, the
-    (tied) LM head, norms, and ARO point-space parameters stay on AdamW.
+    Embeddings, the (tied) LM head, norms, and ARO point-space parameters stay on AdamW.
     """
-    if param.ndim != 2 or not name.startswith("layers."):
-        return False
-    return ".scalar_branch." in name or _GPT_HIDDEN_MATRIX.fullmatch(name) is not None
+    return param.ndim == 2 and name.startswith("layers.") and ".scalar_branch." in name
 
 
 def _batched_newton_schulz(x: Tensor, norm: Tensor, group: dict[str, object]) -> Tensor:
@@ -558,7 +457,7 @@ def build_model_optimizer(
     model: nn.Module,
     cfg: ModelOptimizerConfig | None = None,
 ) -> torch.optim.Optimizer:
-    """Build standard fused AdamW, `HybridMuonAdamW`, or `PerPointRMSAdamW`."""
+    """Build standard fused AdamW or `HybridMuonAdamW`."""
     oc = ModelOptimizerConfig() if cfg is None else cfg
     emb_params: list[nn.Parameter] = []
     muon_params: list[nn.Parameter] = []
@@ -577,38 +476,22 @@ def build_model_optimizer(
         if not muon_params:
             raise ValueError("optimizer_mode='muon_adamw' found no Muon-eligible parameters")
         return _build_muon_adamw_optimizer(emb_params, muon_params, other_params, oc, emb_wd)
-    if oc.optimizer_mode == "adamw":
-        if oc.emb_weight_decay is None or not emb_params:
-            return build_adamw(
-                emb_params + other_params,
-                lr=oc.lr,
-                betas=oc.betas,
-                weight_decay=oc.weight_decay,
-                use_fused=oc.use_fused,
-            )
-        groups: list[dict[str, object]] = [
-            {"params": emb_params, "lr": oc.lr, "weight_decay": emb_wd},
-        ]
-        if other_params:
-            groups.append({"params": other_params, "lr": oc.lr, "weight_decay": oc.weight_decay})
-        return build_adamw_groups(
-            groups, betas=oc.betas, weight_decay=oc.weight_decay, use_fused=oc.use_fused
+    if oc.emb_weight_decay is None or not emb_params:
+        return build_adamw(
+            emb_params + other_params,
+            lr=oc.lr,
+            betas=oc.betas,
+            weight_decay=oc.weight_decay,
+            use_fused=oc.use_fused,
         )
-    rms_groups: list[dict[str, object]] = []
-    if emb_params:
-        rms_groups.append(
-            {"params": emb_params, "lr": oc.lr, "weight_decay": emb_wd, "per_point_rms": True}
-        )
+    groups: list[dict[str, object]] = [
+        {"params": emb_params, "lr": oc.lr, "weight_decay": emb_wd},
+    ]
     if other_params:
-        rms_groups.append(
-            {
-                "params": other_params,
-                "lr": oc.lr,
-                "weight_decay": oc.weight_decay,
-                "per_point_rms": False,
-            }
-        )
-    return PerPointRMSAdamW(rms_groups, lr=oc.lr, betas=oc.betas, weight_decay=oc.weight_decay)
+        groups.append({"params": other_params, "lr": oc.lr, "weight_decay": oc.weight_decay})
+    return build_adamw_groups(
+        groups, betas=oc.betas, weight_decay=oc.weight_decay, use_fused=oc.use_fused
+    )
 
 
 def _mask_below_top_k(scores: Tensor, top_k: int, fill: float) -> Tensor:
@@ -617,21 +500,6 @@ def _mask_below_top_k(scores: Tensor, top_k: int, fill: float) -> Tensor:
         return scores
     cutoff = torch.topk(scores, k=min(top_k, scores.shape[-1]), dim=-1).values[:, -1:]
     return scores.masked_fill(scores < cutoff, fill)
-
-
-def sample_next_token(
-    next_logits: Tensor,
-    *,
-    temperature: float = 0.8,
-    top_k: int = 40,
-    generator: torch.Generator | None = None,
-) -> Tensor:
-    """Sample `(B, 1)` next token IDs from `(B, V)` logits."""
-    if temperature <= 0.0:
-        return next_logits.argmax(dim=-1, keepdim=True)
-    scaled = _mask_below_top_k(next_logits / temperature, top_k, float("-inf"))
-    probs = fn.softmax(scaled, dim=-1)
-    return torch.multinomial(probs, num_samples=1, generator=generator)
 
 
 def sample_from_probs(
@@ -648,3 +516,13 @@ def sample_from_probs(
     if top_k > 0:
         filtered = filtered.div(filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12))
     return torch.multinomial(filtered, num_samples=1, generator=generator)
+
+
+def uncapped_ppl(mean_nll: float) -> float:
+    """Return exact uncapped `math.exp(mean_nll)` (`inf` only on true float overflow)."""
+    if not math.isfinite(mean_nll):
+        return float("inf")
+    try:
+        return math.exp(mean_nll)
+    except OverflowError:
+        return float("inf")

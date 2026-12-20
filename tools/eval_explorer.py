@@ -478,8 +478,7 @@ class LocalAROGenerator:
         with self._lock:
             if self._model is None or self._tok is None:
                 self._tok = Tokenizer.from_file(str(self.tokenizer_path))
-                loaded = load_checkpoint(self.ckpt_path, kind="aro").model.eval()
-                self._model = cast("AROLanguageModel", loaded)
+                self._model = load_checkpoint(self.ckpt_path, kind="aro").model.eval()
             tok = self._tok
             model = self._model
             assert model is not None  # noqa: S101

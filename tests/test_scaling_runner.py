@@ -1,4 +1,4 @@
-"""Tests for the P0 scaling runner, WSD schedule, packed batch readers, and N-sweep controls."""
+"""Tests for the scaling runner, WSD schedule, packed batch readers, and N-sweep controls."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from torch import nn
 
 from aro.data.scaling_corpus import (
     EOD_MARKER,
@@ -20,31 +21,22 @@ from aro.data.scaling_corpus import (
     pack_document_corpus,
     verify_corpus_manifest,
 )
+from aro.kernels import fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.baselines import GPTConfig, StandardGPTBaseline
 from aro.nn_utils import (
     HybridMuonAdamW,
     ModelOptimizerConfig,
+    backward_loss,
     build_model_optimizer,
-    highest_precision_scope,
+    step_optimizer,
 )
-from aro.qualify import verify_training_parity
-from aro.train.modal_train import (
-    benchmark_scaling_shape,
-    build_scaling_parity_pair,
-    estimate_run_cost_usd,
-    run_modal_scaling_segment,
-    run_modal_shape_benchmark,
-    with_launch_gpu,
-)
+from aro.train.modal_train import run_modal_scaling_segment
 from aro.train.scaling_runner import (
     ScalingJobSpec,
-    build_scaling_model_cfg,
     check_cost_admission,
     copy_aro_body_weights,
     current_git_revision,
     init_scaling_model,
-    isometrically_lift_aro,
     run_scaling_segment,
 )
 from aro.train.train_lm import (
@@ -64,8 +56,6 @@ from tests.tiny_corpus import write_tiny_sota_v4_corpus
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-    from aro.train.scaling_runner import ScalingFamily, ScalingScale
 
 _VOCAB = 300
 
@@ -112,29 +102,26 @@ def packed_corpus(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
 
 
 def _tiny_aro_cfg(
-    *, spatial_dim: int = 4, use_witness: bool = False
+    *,
+    spatial_dim: int = 4,
+    emergent_frame_dim: int | None = None,
+    scalar_dim: int = 8,
+    eod_token_id: int | None = None,
 ) -> dict[str, object]:
-    _, cfg = build_scaling_model_cfg(
-        "aro_w" if use_witness else "aro_b",
-        "xs",
-        spatial_dim=spatial_dim,
-        n_layers_override=1,
-        vocab_size=_VOCAB,
-    )
-    cfg["num_channels"] = 12
-    cfg["n_heads"] = 2
-    cfg["witness_match_channels"] = 4
-    cfg["max_seq_len"] = 8
-    return cfg
-
-
-_TINY_GPT_CFG: dict[str, object] = {
-    "vocab_size": _VOCAB,
-    "max_seq_len": 8,
-    "d_model": 16,
-    "n_layers": 1,
-    "n_heads": 2,
-}
+    return {
+        "vocab_size": _VOCAB,
+        "max_seq_len": 8,
+        "num_channels": 8,
+        "spatial_dim": spatial_dim,
+        "emergent_frame_dim": (
+            spatial_dim if emergent_frame_dim is None else emergent_frame_dim
+        ),
+        "n_layers": 1,
+        "n_heads": 2,
+        "scalar_dim": scalar_dim,
+        "scalar_mult": 2,
+        "eod_token_id": eod_token_id,
+    }
 
 
 def _tiny_segment_spec(subdir: str, **overrides: object) -> ScalingJobSpec:
@@ -229,55 +216,6 @@ def test_cost_admission_reserves_twenty_percent_headroom() -> None:
         )
 
 
-_LADDER = [
-    *(
-        (fam, scale)
-        for fam in ("aro_b", "aro_w", "aro_wb", "aro_c")
-        for scale in ("xs", "s", "m", "l", "xl")
-    ),
-    *((fam, scale) for fam in ("aro_v04", "aro_wf") for scale in ("xs", "s", "m", "l")),
-    *(("gpt", scale) for scale in ("xs", "s", "s_body", "m_body")),
-]
-
-
-@pytest.mark.parametrize(("family", "scale"), _LADDER)
-def test_scaling_ladder_emits_strictly_valid_configs(family: str, scale: str) -> None:
-    kind, cfg = build_scaling_model_cfg(
-        cast("ScalingFamily", family),
-        cast("ScalingScale", scale),
-        spatial_dim=6,
-        n_layers_override=2,
-        vocab_size=123,
-    )
-    assert cfg["vocab_size"] == 123
-    assert cfg["n_layers"] == 2
-    if kind == "gpt":
-        assert family == "gpt"
-        assert set(cfg) <= {f.name for f in fields(GPTConfig)}
-        return
-    parsed = AROLMConfig.from_dict(cfg)
-    assert parsed.spatial_dim == 6
-    assert parsed.use_witness == (family in {"aro_w", "aro_wb", "aro_wf", "aro_c"})
-    assert parsed.use_recursive_mediator == (family == "aro_c")
-
-
-@pytest.mark.parametrize(
-    ("family", "scale", "match"),
-    [
-        ("aro_v04", "xl", "Unsupported aro_v04 scale"),
-        ("aro_b", "s_body", "Unsupported ARO scale"),
-        ("gpt", "xl", "Unsupported GPT scale"),
-    ],
-)
-def test_scaling_ladder_rejects_unknown_scale(
-    family: str, scale: str, match: str
-) -> None:
-    with pytest.raises(ValueError, match=match):
-        _ = build_scaling_model_cfg(
-            cast("ScalingFamily", family), cast("ScalingScale", scale)
-        )
-
-
 def test_scaling_job_spec_payload_round_trip() -> None:
     spec = ScalingJobSpec(
         "r",
@@ -309,6 +247,7 @@ def test_scaling_job_spec_payload_round_trip() -> None:
     [
         ({"bogus_key": 123}, "Unknown ScalingJobSpec keys"),
         ({"model_kind": "cnn"}, "Unsupported model_kind"),
+        ({"model_kind": "gpt"}, "Unsupported model_kind"),
         ({"precision": "bf16"}, "Unsupported precision"),
         ({"batch_reader_mode": "random"}, "Unsupported batch_reader_mode"),
         ({"optimizer_mode": "sgd"}, "Unsupported optimizer_mode"),
@@ -350,25 +289,25 @@ def test_init_scaling_model_seeding_and_config_validation() -> None:
         _ = init_scaling_model(
             ScalingJobSpec("x", "aro", {**_tiny_aro_cfg(), "bad": 1}, "mini")
         )
-    with pytest.raises(ValueError, match="Unknown GPTConfig keys"):
-        _ = init_scaling_model(
-            ScalingJobSpec("g", "gpt", {"vocab_size": 32, "bad": 1}, "mini")
-        )
 
 
 def test_body_init_is_independent_of_spatial_dim() -> None:
     m_n3 = init_scaling_model(
         ScalingJobSpec(
-            "n3", "aro", _tiny_aro_cfg(spatial_dim=3, use_witness=True), "mini"
+            "n3",
+            "aro",
+            _tiny_aro_cfg(spatial_dim=3, emergent_frame_dim=3),
+            "mini",
         )
     )
     m_n8 = init_scaling_model(
         ScalingJobSpec(
-            "n8", "aro", _tiny_aro_cfg(spatial_dim=8, use_witness=True), "mini"
+            "n8",
+            "aro",
+            _tiny_aro_cfg(spatial_dim=8, emergent_frame_dim=3),
+            "mini",
         )
     )
-    assert isinstance(m_n3, AROLanguageModel)
-    assert isinstance(m_n8, AROLanguageModel)
     body3, body8 = (
         dict(m_n3.layers.named_parameters()),
         dict(m_n8.layers.named_parameters()),
@@ -379,15 +318,13 @@ def test_body_init_is_independent_of_spatial_dim() -> None:
 
 
 def test_copy_aro_body_weights_copies_body_but_not_embeddings() -> None:
-    cfg = _tiny_aro_cfg(use_witness=True)
+    cfg = _tiny_aro_cfg()
     src = init_scaling_model(
         ScalingJobSpec("s", "aro", cfg, "mini", body_seed=1, emb_seed=1)
     )
     dst = init_scaling_model(
         ScalingJobSpec("d", "aro", cfg, "mini", body_seed=2, emb_seed=2)
     )
-    assert isinstance(src, AROLanguageModel)
-    assert isinstance(dst, AROLanguageModel)
     emb_before = dst.token_emb.detach().clone()
     copy_aro_body_weights(src, dst)
     for (name, p_src), (_, p_dst) in zip(
@@ -402,70 +339,25 @@ def test_freeze_embeddings_freezes_only_token_embeddings() -> None:
     aro = init_scaling_model(
         ScalingJobSpec("a", "aro", _tiny_aro_cfg(), "mini", freeze_embeddings=True)
     )
-    gpt = init_scaling_model(
-        ScalingJobSpec("g", "gpt", _TINY_GPT_CFG, "mini", freeze_embeddings=True)
-    )
-    assert isinstance(gpt, StandardGPTBaseline)
-    for model in (aro, gpt):
-        frozen = [n for n, p in model.named_parameters() if not p.requires_grad]
-        assert "token_emb" in frozen
-        assert any(p.requires_grad for p in model.parameters())
+    frozen = [n for n, p in aro.named_parameters() if not p.requires_grad]
+    assert frozen == ["token_emb"]
+    assert any(p.requires_grad for p in aro.parameters())
 
 
-def test_isometric_lift_preserves_outputs_exactly() -> None:
-    m_n3 = init_scaling_model(
-        ScalingJobSpec(
-            "n3", "aro", _tiny_aro_cfg(spatial_dim=3, use_witness=True), "mini"
-        )
+def test_embedding_seed_does_not_shift_body_init() -> None:
+    cfg = _tiny_aro_cfg(spatial_dim=4, scalar_dim=16)
+    m_a = init_scaling_model(
+        ScalingJobSpec("a", "aro", cfg, "mini", emb_seed=11, body_seed=22)
     )
-    assert isinstance(m_n3, AROLanguageModel)
-    m64 = m_n3.to(dtype=torch.float64)
-    lifted = isometrically_lift_aro(m64, target_dim=8, seed=19)
-    assert lifted.cfg.spatial_dim == 8
-    ids = torch.randint(0, 128, (2, 6), generator=torch.Generator().manual_seed(5))
-    with torch.no_grad():
-        assert torch.allclose(m64.forward(ids), lifted.forward(ids), atol=1e-12)
-    with pytest.raises(ValueError, match="must be >="):
-        _ = isometrically_lift_aro(m64, target_dim=2)
-
-
-def test_isometric_lift_rejects_recursive_and_frame_models() -> None:
-    rec_cfg = {**_tiny_aro_cfg(), "use_recursive_mediator": True}
-    rec = init_scaling_model(ScalingJobSpec("rec", "aro", rec_cfg, "mini"))
-    _, v04_cfg = build_scaling_model_cfg(
-        "aro_v04", "xs", spatial_dim=4, n_layers_override=1, vocab_size=128
+    m_b = init_scaling_model(
+        ScalingJobSpec("b", "aro", cfg, "mini", emb_seed=99, body_seed=22)
     )
-    v04_cfg.update(
-        {"num_channels": 6, "n_heads": 2, "scalar_dim": 16, "max_seq_len": 8}
-    )
-    v04 = init_scaling_model(ScalingJobSpec("v4", "aro", v04_cfg, "mini"))
-    for model in (rec, v04):
-        assert isinstance(model, AROLanguageModel)
-        with pytest.raises(ValueError, match="requires role/frame/recursive-disabled"):
-            _ = isometrically_lift_aro(model, target_dim=8)
-
-
-def test_hybrid_v04_embedding_seed_does_not_shift_body_init() -> None:
-    _, v04_cfg = build_scaling_model_cfg(
-        "aro_v04", "xs", spatial_dim=4, n_layers_override=1, vocab_size=128
-    )
-    v04_cfg.update(
-        {"num_channels": 6, "n_heads": 2, "scalar_dim": 16, "max_seq_len": 8}
-    )
-    v04_a = init_scaling_model(
-        ScalingJobSpec("v4a", "aro", v04_cfg, "mini", emb_seed=11, body_seed=22)
-    )
-    v04_b = init_scaling_model(
-        ScalingJobSpec("v4b", "aro", v04_cfg, "mini", emb_seed=99, body_seed=22)
-    )
-    assert isinstance(v04_a, AROLanguageModel)
-    assert v04_a.init_s is not None
-    assert not torch.equal(v04_a.token_emb, v04_b.token_emb)
+    assert not torch.equal(m_a.token_emb, m_b.token_emb)
     for (ka, va), (kb, vb) in zip(
-        v04_a.named_parameters(), v04_b.named_parameters(), strict=True
+        m_a.named_parameters(), m_b.named_parameters(), strict=True
     ):
         assert ka == kb
-        if ka not in {"token_emb", "output_emb"}:
+        if ka != "token_emb":
             assert torch.equal(va, vb), ka
 
 
@@ -528,101 +420,11 @@ def test_resumed_and_reshaped_segments_match_uninterrupted_run(
     assert res_cd.history[-1].lr == pytest.approx(cd_spec.resolved_min_lr)
 
 
-def test_shape_benchmark_measures_sim_invariance_for_aro_only(
-    packed_corpus: tuple[Path, str],
-) -> None:
-    data_root, subdir = packed_corpus
-    spec = _tiny_segment_spec(subdir)
-    sb_aro = run_modal_shape_benchmark.local(
-        spec.to_payload(),
-        warmup_steps=1,
-        timed_steps=1,
-        data_root=str(data_root),
-        device="cpu",
-    )
-    sim_err = sb_aro["sim_invariance_error"]
-    assert isinstance(sim_err, float)
-    assert sim_err <= 1e-6
-    assert sb_aro["num_params"] == cast("int", sb_aro["num_embedding_params"]) + cast(
-        "int", sb_aro["num_body_params"]
-    )
-    assert sb_aro["graph_parity_passed"] is True
-
-    gpt_spec = replace(
-        spec, model_kind="gpt", model_cfg=_TINY_GPT_CFG, precision="fp32"
-    )
-    sb_gpt = benchmark_scaling_shape(
-        gpt_spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cpu"
-    )
-    assert sb_gpt.sim_invariance_error is None
-
-
-def test_shape_benchmark_is_labelled_and_priced_by_launch_gpu(
-    packed_corpus: tuple[Path, str],
-) -> None:
-    data_root, subdir = packed_corpus
-    stale = _tiny_segment_spec(subdir, gpu="A100-40GB").to_payload()
-    (launched,) = with_launch_gpu([stale], "L40S")
-    assert stale["gpu"] == "A100-40GB"
-    res = run_modal_shape_benchmark.local(
-        launched, warmup_steps=0, timed_steps=1, data_root=str(data_root), device="cpu"
-    )
-    assert res["gpu_requested"] == "L40S"
-    secs_per_mtok = 1_000_000.0 / float(str(res["tokens_per_sec"]))
-    assert res["cost_per_million_tokens_usd"] == pytest.approx(
-        estimate_run_cost_usd("L40S", secs_per_mtok)
-    )
-
-
-def test_parity_gate_candidate_follows_production_training_step(
-    tmp_path: Path, packed_corpus: tuple[Path, str]
-) -> None:
-    data_root, subdir = packed_corpus
-    model_cfg = {**_tiny_aro_cfg(), "scalar_dim": 8}
-    spec = _tiny_segment_spec(
-        subdir,
-        run_name="gate_vs_prod",
-        model_cfg=model_cfg,
-        target_steps=2,
-        segment_steps=2,
-        warmup_steps=0,
-        eval_every=1,
-        milestone_steps=(),
-        optimizer_mode="muon_adamw",
-        emb_weight_decay=0.0,
-        grad_clip=1e-3,
-    )
-    prod = run_scaling_segment(
-        spec, data_root=data_root, output_root=tmp_path, device="cpu"
-    )
-    # Every production step clipped, so the gate must reproduce the clipped update.
-    assert all(h.grad_norm > spec.grad_clip for h in prod.history)
-    prod_state = cast(
-        "dict[str, torch.Tensor]",
-        torch.load(prod.resume_checkpoint_path, weights_only=True)["model_state"],
-    )
-
-    corpus_dir = data_root / subdir
-    train = load_token_tensor(
-        corpus_dir / verify_corpus_manifest(corpus_dir).train.filename
-    )
-    shape = (spec.microbatch_size, spec.grad_accum_steps, spec.seq_len)
-    b0, cur = build_step_microbatches(train, 0, 0, shape)
-    b1, _ = build_step_microbatches(train, 1, cur, shape)
-    pair = build_scaling_parity_pair(spec, torch.device("cpu"))
-    assert isinstance(pair.cand_opt, HybridMuonAdamW)
-    with highest_precision_scope():
-        report = verify_training_parity(pair, [b0, b1])
-    assert report.passed, report.failures
-    for name, param in pair.cand_model.named_parameters():
-        assert torch.equal(param.detach(), prod_state[name]), name
-
-
 def test_modal_segment_commits_volume_and_reloads_missing_resume(
     tmp_path: Path, packed_corpus: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data_root, subdir = packed_corpus
-    out_root = tmp_path / "runs_gpt"
+    out_root = tmp_path / "runs_aro"
     monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
     threads_before = torch.get_num_threads()
     # The Modal volume is a cloud boundary: a fake reload "syncs" a checkpoint written elsewhere.
@@ -632,18 +434,16 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
     def _reload() -> None:
         reloads.append(True)
         _ = (out_root / "synced.pt").write_bytes(
-            (out_root / "gpt_mini" / "resume_latest.pt").read_bytes()
+            (out_root / "aro_mini" / "resume_latest.pt").read_bytes()
         )
 
     monkeypatch.setattr(
         "aro.train.modal_train._runs_vol.commit", lambda: commits.append(True)
     )
     monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", _reload)
-    gpt_spec = _tiny_segment_spec(
+    aro_spec = _tiny_segment_spec(
         subdir,
-        run_name="gpt_mini",
-        model_kind="gpt",
-        model_cfg=_TINY_GPT_CFG,
+        run_name="aro_mini",
         target_steps=2,
         segment_steps=2,
         grad_accum_steps=1,
@@ -651,7 +451,7 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
         precision="fp32",
     )
     res = run_modal_scaling_segment.local(
-        gpt_spec.to_payload(),
+        aro_spec.to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
@@ -665,10 +465,10 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
     # Resuming from a checkpoint already present locally needs no reload.
     _ = run_modal_scaling_segment.local(
         replace(
-            gpt_spec,
+            aro_spec,
             target_steps=3,
             segment_steps=1,
-            resume_from="gpt_mini/resume_latest.pt",
+            resume_from="aro_mini/resume_latest.pt",
         ).to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
@@ -680,7 +480,7 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
     # A missing resume checkpoint triggers a volume reload before training resumes.
     res_synced = run_modal_scaling_segment.local(
         replace(
-            gpt_spec, target_steps=4, segment_steps=1, resume_from="synced.pt"
+            aro_spec, target_steps=4, segment_steps=1, resume_from="synced.pt"
         ).to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
@@ -691,7 +491,7 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
     assert res_synced["end_step"] == 4
 
     _ = run_modal_scaling_segment.local(
-        replace(gpt_spec, run_name="gpt_nocommit").to_payload(),
+        replace(aro_spec, run_name="aro_nocommit").to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
@@ -710,11 +510,9 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
     monkeypatch.setattr(
         "aro.train.modal_train._runs_vol.commit", lambda: commits.append(True)
     )
-    gpt_spec = _tiny_segment_spec(
+    aro_spec = _tiny_segment_spec(
         subdir,
-        run_name="gpt_compiled",
-        model_kind="gpt",
-        model_cfg=_TINY_GPT_CFG,
+        run_name="aro_compiled",
         target_steps=1,
         segment_steps=1,
         grad_accum_steps=1,
@@ -724,14 +522,14 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
         use_compile=True,
     )
     res = run_modal_scaling_segment.local(
-        gpt_spec.to_payload(),
+        aro_spec.to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
         commit_volume=True,
     )
     eager = run_scaling_segment(
-        replace(gpt_spec, run_name="gpt_eager", use_compile=False),
+        replace(aro_spec, run_name="aro_eager", use_compile=False),
         data_root=data_root,
         output_root=out_root,
         device="cpu",
@@ -744,26 +542,27 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
     assert artifacts[0].stat().st_size > 0
     assert commits == [True]
 
-    # A compiled shape benchmark also commits the volume to persist compiler caches.
-    _ = run_modal_shape_benchmark.local(
-        gpt_spec.to_payload(),
-        warmup_steps=1,
-        timed_steps=1,
+    # A second compiled segment hits the persisted cache artifact cleanly.
+    res2 = run_modal_scaling_segment.local(
+        replace(aro_spec, run_name="aro_compiled_hit").to_payload(),
         data_root=str(data_root),
+        output_root=str(out_root),
         device="cpu",
+        commit_volume=True,
+    )
+    assert float(str(res2["final_dev_nll"])) == pytest.approx(
+        eager.final_dev_nll, abs=1e-5
     )
     assert commits == [True, True]
 
 
 def test_cuda_graph_runner_rejects_non_positive_accumulation() -> None:
-    model = StandardGPTBaseline(
-        GPTConfig(vocab_size=16, max_seq_len=8, d_model=8, n_layers=1, n_heads=2)
-    )
+    model = AROLanguageModel(AROLMConfig.from_dict(_tiny_aro_cfg()))
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     ids = torch.zeros((2, 4), dtype=torch.long)
     with pytest.raises(ValueError, match="grad_accum_steps"):
         _ = CudaGraphStepRunner(
-            lambda x, _y: model.forward(x).sum(), opt, (ids, ids), grad_accum_steps=0
+            model.forward_loss, opt, (ids, ids), grad_accum_steps=0
         )
 
 
@@ -771,16 +570,26 @@ def test_cuda_graph_runner_rejects_non_positive_accumulation() -> None:
     not torch.cuda.is_available(), reason="CUDA Graph capture requires a CUDA device"
 )
 def test_cuda_graph_accumulation_matches_eager_training(
-    packed_corpus: tuple[Path, str],
+    tmp_path: Path, packed_corpus: tuple[Path, str]
 ) -> None:
     data_root, subdir = packed_corpus
-    spec = _tiny_segment_spec(subdir, precision="fp32", use_cuda_graph=True)
-    report = benchmark_scaling_shape(
-        spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cuda"
+    eager_spec = _tiny_segment_spec(
+        subdir,
+        run_name="cuda_eager",
+        target_steps=2,
+        segment_steps=2,
+        precision="fp32",
+        use_cuda_graph=False,
     )
-    assert report.use_cuda_graph is True
-    assert report.graph_parity_passed is True
-    assert report.peak_vram_mib > 0.0
+    graph_spec = replace(eager_spec, run_name="cuda_graph", use_cuda_graph=True)
+    eager = run_scaling_segment(
+        eager_spec, data_root=data_root, output_root=tmp_path, device="cuda"
+    )
+    graphed = run_scaling_segment(
+        graph_spec, data_root=data_root, output_root=tmp_path, device="cuda"
+    )
+    assert graphed.peak_vram_mib > 0.0
+    assert graphed.final_dev_nll == pytest.approx(eager.final_dev_nll, abs=1e-5)
 
 
 def test_resume_rejects_mismatched_tokenizer_corpus_or_reader(
@@ -842,8 +651,6 @@ def test_divergent_training_fails_loudly(
     spec = _tiny_segment_spec(
         subdir,
         run_name="nan_run",
-        model_kind="gpt",
-        model_cfg=_TINY_GPT_CFG,
         target_steps=2,
         segment_steps=2,
         grad_accum_steps=1,
@@ -875,6 +682,8 @@ def test_current_git_revision_outside_and_inside_a_checkout(
             "user.name=t",
             "-c",
             "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "-q",
             "--allow-empty",
@@ -918,32 +727,14 @@ def test_local_large_bpe_roundtrip(tmp_path: Path, size: int) -> None:
     assert torch.equal(x[:, 1:], y[:, :-1])
 
 
-def test_scaling_packed_eod_training(
-    packed_corpus: tuple[Path, str], tmp_path: Path
-) -> None:
-    root, subdir = packed_corpus
-    model_cfg = _tiny_aro_cfg() | {"eod_token_id": 0}
-    spec = _tiny_segment_spec(subdir, model_cfg=model_cfg, segment_steps=1)
-    _ = run_scaling_segment(spec, data_root=root, output_root=tmp_path, device="cpu")
-    small_vocab = replace(spec, model_cfg=model_cfg | {"vocab_size": 8})
-    with pytest.raises(ValueError, match="does not cover the packed tokenizer"):
-        _ = run_scaling_segment(
-            small_vocab, data_root=root, output_root=tmp_path, device="cpu"
-        )
-    wrong = replace(spec, model_cfg=model_cfg | {"eod_token_id": 1})
-    with pytest.raises(ValueError, match="EOD"):
-        _ = run_scaling_segment(
-            wrong, data_root=root, output_root=tmp_path, device="cpu"
-        )
-
-
-def test_gpt_scaling_spec_on_an_eod_corpus_isolates_documents(
+def test_scaling_packed_eod_training_and_document_isolation(
     packed_corpus: tuple[Path, str], tmp_path: Path
 ) -> None:
     root, subdir = packed_corpus
     eod = verify_corpus_manifest(root / subdir).eod_token_id
-    kind, gpt_cfg = build_scaling_model_cfg("gpt", "xs", n_layers_override=1, vocab_size=_VOCAB, eod_token_id=eod)
-    spec = _tiny_segment_spec(subdir, model_kind=kind, model_cfg=gpt_cfg | {"max_seq_len": 8}, segment_steps=1)
+    model_cfg = _tiny_aro_cfg(eod_token_id=eod)
+    spec = _tiny_segment_spec(subdir, model_cfg=model_cfg, segment_steps=1)
+
     model = init_scaling_model(spec).double().eval()
     # Changing the first document leaves every prediction in the second document unchanged.
     doc_b = [5, 6, 7]
@@ -953,19 +744,25 @@ def test_gpt_scaling_spec_on_an_eod_corpus_isolates_documents(
         out_a, out_c = model.forward(ids_a), model.forward(ids_c)
     assert torch.equal(out_a[:, 3:], out_c[:, 3:])
     assert not torch.equal(out_a[:, :2], out_c[:, :2])
+
     _ = run_scaling_segment(spec, data_root=root, output_root=tmp_path, device="cpu")
-    wrong = replace(spec, model_cfg=spec.model_cfg | {"eod_token_id": eod + 1})
+    small_vocab = replace(spec, model_cfg=model_cfg | {"vocab_size": 8})
+    with pytest.raises(ValueError, match="does not cover the packed tokenizer"):
+        _ = run_scaling_segment(
+            small_vocab, data_root=root, output_root=tmp_path, device="cpu"
+        )
+    wrong = replace(spec, model_cfg=model_cfg | {"eod_token_id": eod + 1})
     with pytest.raises(ValueError, match="EOD"):
-        _ = run_scaling_segment(wrong, data_root=root, output_root=tmp_path, device="cpu")
-    with pytest.raises(ValueError, match="flat model"):
-        _ = build_scaling_model_cfg("aro_c", "xs", vocab_size=_VOCAB, eod_token_id=eod)
+        _ = run_scaling_segment(
+            wrong, data_root=root, output_root=tmp_path, device="cpu"
+        )
 
 
 def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     corpus_dir = tmp_path / "data" / "v4_tiny"
     vocab_size = write_tiny_sota_v4_corpus(corpus_dir)
     out_root = tmp_path / "runs"
-    mcfg = _tiny_aro_cfg() | {"vocab_size": vocab_size, "max_seq_len": 16, "eod_token_id": 0}
+    mcfg = _tiny_aro_cfg(eod_token_id=0) | {"vocab_size": vocab_size, "max_seq_len": 16}
     main_spec = ScalingJobSpec.from_payload(
         _tiny_segment_spec(
             "v4_tiny",
@@ -982,7 +779,9 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
         ).to_payload()
         | {"corpus_phase": "main", "fast_hopper": False}
     )
-    r_main = run_scaling_segment(main_spec, data_root=tmp_path / "data", output_root=out_root, device="cpu")
+    r_main = run_scaling_segment(
+        main_spec, data_root=tmp_path / "data", output_root=out_root, device="cpu"
+    )
     assert r_main.completed is True
     assert r_main.data_cursor == 2
     assert r_main.distinct_tokens_seen == 64
@@ -1002,7 +801,9 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
         resume_from="v4_main/resume_latest.pt",
         reset_data_cursor=True,
     )
-    r_ext = run_scaling_segment(ext_spec, data_root=tmp_path / "data", output_root=out_root, device="cpu")
+    r_ext = run_scaling_segment(
+        ext_spec, data_root=tmp_path / "data", output_root=out_root, device="cpu"
+    )
     assert r_ext.completed is True
     assert r_ext.end_step == 4
     assert r_ext.data_cursor == 2
@@ -1073,7 +874,7 @@ def test_checkpoint_payloads_keep_their_keys_and_resume_bitwise(
     spec = _tiny_segment_spec(
         subdir,
         run_name="pinned",
-        model_cfg={**_tiny_aro_cfg(), "scalar_dim": 8},
+        model_cfg=_tiny_aro_cfg(scalar_dim=8),
         optimizer_mode="muon_adamw",
         target_steps=4,
         segment_steps=2,
@@ -1147,85 +948,81 @@ def test_finished_segment_rerun_returns_stored_result_without_rewriting(
         _ = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
 
 
-@pytest.mark.parametrize("fast_hopper", [False, True])
-def test_shape_benchmark_trains_exactly_like_the_production_segment(
-    tmp_path: Path, packed_corpus: tuple[Path, str], *, fast_hopper: bool
+def test_fast_hopper_cpu_segment_runs_finitely_with_muon_adamw(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
 ) -> None:
     data_root, subdir = packed_corpus
     spec = _tiny_segment_spec(
         subdir,
-        run_name="bench_vs_prod",
-        model_cfg={**_tiny_aro_cfg(), "scalar_dim": 8},
+        run_name="fast_hopper_cpu",
         precision="fp32",
         target_steps=2,
         segment_steps=2,
         eval_every=1,
-        fast_hopper=fast_hopper,
+        optimizer_mode="muon_adamw",
+        emb_weight_decay=0.0,
+        fast_hopper=True,
     )
-    prod = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cpu")
-    bench = benchmark_scaling_shape(
-        spec, data_root=data_root, warmup_steps=1, timed_steps=1, device="cpu"
-    )
-    assert bench.fast_hopper is fast_hopper
-    assert bench.final_loss == prod.history[-1].train_loss
+    res = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cpu")
+    assert res.completed is True
+    assert all(math.isfinite(h.train_loss) for h in res.history)
 
 
-def test_muon_adamw_puts_gpt_hidden_projections_on_muon_and_needs_eligible_params() -> None:
-    gpt = StandardGPTBaseline(GPTConfig.from_dict(_TINY_GPT_CFG))
-    opt = build_model_optimizer(gpt, ModelOptimizerConfig(optimizer_mode="muon_adamw"))
+def test_muon_adamw_puts_aro_scalar_projections_on_muon_and_needs_eligible_params() -> None:
+    aro = AROLanguageModel(AROLMConfig.from_dict(_tiny_aro_cfg(scalar_dim=8)))
+    opt = build_model_optimizer(
+        aro, ModelOptimizerConfig(optimizer_mode="muon_adamw", emb_weight_decay=0.0)
+    )
     assert isinstance(opt, HybridMuonAdamW)
     assert opt.muon is not None
-    muon_ids = {id(p) for g in opt.muon.param_groups for p in cast("list[torch.Tensor]", g["params"])}
-    on_muon = sorted(name for name, p in gpt.named_parameters() if id(p) in muon_ids)
+    muon_ids = {
+        id(p) for g in opt.muon.param_groups for p in cast("list[torch.Tensor]", g["params"])
+    }
+    on_muon = sorted(name for name, p in aro.named_parameters() if id(p) in muon_ids)
     assert on_muon == [
-        f"layers.0.{proj}.weight" for proj in ("w12", "w3", "w_o", "w_qkv")
+        "layers.0.attn.scalar_branch.w_s_k.weight",
+        "layers.0.attn.scalar_branch.w_s_out.weight",
+        "layers.0.attn.scalar_branch.w_s_q.weight",
+        "layers.0.attn.scalar_branch.w_s_v.weight",
+        "layers.0.geom_ffn.scalar_branch.inv_proj.weight",
+        "layers.0.geom_ffn.scalar_branch.s_to_gates.weight",
+        "layers.0.geom_ffn.scalar_branch.s_w12.weight",
+        "layers.0.geom_ffn.scalar_branch.s_w3.weight",
     ]
 
-    aro_no_scalar = AROLanguageModel(AROLMConfig.from_dict(_tiny_aro_cfg()))
+    # Exercise batched Muon step + state_dict validation/rollback.
+    with fast_hopper_mode():
+        batched = build_model_optimizer(aro, ModelOptimizerConfig(optimizer_mode="muon_adamw"))
+    assert isinstance(batched, HybridMuonAdamW)
+    ids = torch.randint(0, _VOCAB, (2, 4))
+    backward_loss(aro.forward_loss(ids, ids))
+    step_optimizer(batched)
+    saved_sd = batched.state_dict()
+    with pytest.raises(ValueError, match="muon"):
+        batched.load_state_dict({"adamw": saved_sd["adamw"]})
+    with pytest.raises(ValueError, match="adamw"):
+        batched.load_state_dict({"muon": saved_sd["muon"]})
+    batched.load_state_dict(saved_sd)
+
+    # A module without `layers.*.scalar_branch.*` 2D weights is rejected.
     with pytest.raises(ValueError, match="found no Muon-eligible parameters"):
-        _ = build_model_optimizer(aro_no_scalar, ModelOptimizerConfig(optimizer_mode="muon_adamw"))
+        _ = build_model_optimizer(
+            nn.Linear(4, 4), ModelOptimizerConfig(optimizer_mode="muon_adamw")
+        )
 
 
 _NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
 
 
 @_NEEDS_CUDA
-def test_cuda_shape_benchmark_fast_hopper_follows_production_segment(
+def test_cuda_aro_muon_adamw_segment_trains_finitely(
     tmp_path: Path, packed_corpus: tuple[Path, str]
 ) -> None:
     data_root, subdir = packed_corpus
     spec = _tiny_segment_spec(
         subdir,
-        run_name="cuda_bench_vs_prod",
-        model_cfg={**_tiny_aro_cfg(), "scalar_dim": 8},
-        precision="fp32",
-        target_steps=4,
-        segment_steps=4,
-        warmup_steps=1,
-        eval_every=1,
-        use_cuda_graph=True,
-        fast_hopper=True,
-    )
-    prod = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cuda")
-    bench = benchmark_scaling_shape(
-        spec, data_root=data_root, warmup_steps=3, timed_steps=1, device="cuda"
-    )
-    assert bench.use_cuda_graph
-    assert bench.fast_hopper
-    assert bench.final_loss == pytest.approx(prod.history[-1].train_loss, rel=1e-4)
-    assert math.isfinite(bench.graph_vs_eager_loss_diff)
-
-
-@_NEEDS_CUDA
-def test_cuda_gpt_muon_adamw_segment_trains_finitely(
-    tmp_path: Path, packed_corpus: tuple[Path, str]
-) -> None:
-    data_root, subdir = packed_corpus
-    spec = _tiny_segment_spec(
-        subdir,
-        run_name="cuda_gpt_muon",
-        model_kind="gpt",
-        model_cfg={**_TINY_GPT_CFG, "d_model": 256, "n_heads": 4},
+        run_name="cuda_aro_muon",
+        model_cfg=_tiny_aro_cfg(scalar_dim=64),
         precision="fp32",
         target_steps=4,
         segment_steps=4,

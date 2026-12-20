@@ -1,127 +1,6 @@
-load("@rules_py//py:defs.bzl", "py_binary", "py_library")
+load("@rules_py//py:defs.bzl", "py_library")
 load("//tools/bzl:build_file_checks.bzl", "check_build_file")
 load("//tools/bzl:pyright.bzl", "pyright_test")
-
-py_library(
-    name = "deep_reasoning_interventions",
-    srcs = ["deep_reasoning_interventions.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        "//src/aro:recursive_mediator",
-        "//src/aro/data:deep_reasoning_oracle",
-        "//src/aro/models:aro_lm",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "deep_reasoning_metrics",
-    srcs = ["deep_reasoning_metrics.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        ":eval_stats",
-        "//src/aro/data:deep_reasoning_oracle",
-        "@pypi//torch",
-    ],
-)
-
-py_binary(
-    name = "eval_deep_reasoning",
-    srcs = ["eval_deep_reasoning.py"],
-    imports = ["../.."],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":deep_reasoning_interventions",
-        ":deep_reasoning_metrics",
-        ":train_lm",
-        "//src/aro:nn_utils",
-        "//src/aro:recursive_mediator",
-        "//src/aro/data:deep_reasoning",
-        "//src/aro/data:deep_reasoning_background",
-        "//src/aro/data:deep_reasoning_oracle",
-        "//src/aro/data:deep_reasoning_templates",
-        "//src/aro/data:deep_reasoning_worlds",
-        "//src/aro/data:phase3_corpus",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "//src/aro/models:checkpoint",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_binary(
-    name = "eval_scaling",
-    srcs = ["eval_scaling.py"],
-    imports = ["../.."],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":deep_reasoning_metrics",
-        ":train_lm",
-        "//src/aro:geometry",
-        "//src/aro:inference",
-        "//src/aro:layers",
-        "//src/aro:nn_utils",
-        "//src/aro:qualify",
-        "//src/aro:recursive_mediator",
-        "//src/aro:telemetry",
-        "//src/aro/data:babi_eval",
-        "//src/aro/data:deep_reasoning",
-        "//src/aro/data:deep_reasoning_oracle",
-        "//src/aro/data:deep_reasoning_templates",
-        "//src/aro/data:scaling_corpus",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "//src/aro/models:checkpoint",
-        "@pypi//numpy",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "eval_stats",
-    srcs = ["eval_stats.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = ["@pypi//numpy"],
-)
-
-py_library(
-    name = "modal_eval",
-    srcs = ["modal_eval.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        ":deep_reasoning_interventions",
-        ":deep_reasoning_metrics",
-        ":eval_scaling",
-        ":eval_stats",
-        ":modal_train",
-        ":train_lm",
-        "//src/aro:geometry",
-        "//src/aro:nn_utils",
-        "//src/aro:recursive_mediator",
-        "//src/aro:spec_parsing",
-        "//src/aro:telemetry",
-        "//src/aro/data:babi_eval",
-        "//src/aro/data:deep_reasoning",
-        "//src/aro/data:deep_reasoning_background",
-        "//src/aro/data:deep_reasoning_oracle",
-        "//src/aro/data:deep_reasoning_templates",
-        "//src/aro/data:scaling_corpus",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "//src/aro/models:checkpoint",
-        "@pypi//modal",
-        "@pypi//numpy",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
 
 py_library(
     name = "modal_train",
@@ -129,16 +8,8 @@ py_library(
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
-        ":recursive_adapt",
         ":scaling_runner",
-        ":train_lm",
         "//src/aro:nn_utils",
-        "//src/aro:qualify",
-        "//src/aro:spec_parsing",
-        "//src/aro/data:scaling_corpus",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "//src/aro/models:checkpoint",
         "@pypi//modal",
         "@pypi//torch",
     ],
@@ -150,38 +21,15 @@ py_library(
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
-        ":eval_scaling",
         ":modal_train",
         ":train_lm",
+        "//src/aro:inference",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
-        "//src/aro:telemetry",
-        "//src/aro/data:phase3_corpus",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:checkpoint",
         "@pypi//modal",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "recursive_adapt",
-    srcs = ["recursive_adapt.py"],
-    imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
-    deps = [
-        ":train_lm",
-        "//src/aro:geometry",
-        "//src/aro:nn_utils",
-        "//src/aro:recursive_mediator",
-        "//src/aro:spec_parsing",
-        "//src/aro/data:deep_reasoning_templates",
-        "//src/aro/data:scaling_corpus",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "//src/aro/models:checkpoint",
         "@pypi//tokenizers",
         "@pypi//torch",
     ],
@@ -198,10 +46,8 @@ py_library(
         "//src/aro:kernels",
         "//src/aro:nn_utils",
         "//src/aro:spec_parsing",
-        "//src/aro:telemetry",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
         "@pypi//torch",
     ],
 )
@@ -220,14 +66,11 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
+        "//src/aro:geometry",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
-        "//src/aro:qualify",
         "//src/aro:spec_parsing",
-        "//src/aro:telemetry",
         "//src/aro/models:aro_lm",
-        "//src/aro/models:baselines",
-        "@pypi//tokenizers",
         "@pypi//torch",
     ],
 )
@@ -237,15 +80,8 @@ py_library(
 pyright_test(
     name = "pyright_test",
     deps = [
-        ":deep_reasoning_interventions",
-        ":deep_reasoning_metrics",
-        ":eval_deep_reasoning",
-        ":eval_scaling",
-        ":eval_stats",
-        ":modal_eval",
         ":modal_train",
         ":public_eval",
-        ":recursive_adapt",
         ":scaling_runner",
         ":train",
         ":train_lm",

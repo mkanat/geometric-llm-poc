@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Literal
 
 import torch
 
@@ -15,41 +14,20 @@ from aro.nn_utils import backward_loss, seed_all
 from tests.invariant_checks import audit_pure_forward_ops
 
 
-def _make_cfg(
-    *,
-    scalar_ffn_activation: Literal[
-        "auto", "algebraic", "rational_silu", "silu"
-    ] = "rational_silu",
-    readout_log2_power: int = 5,
-) -> AROLMConfig:
+def _make_cfg(*, readout_log2_power: int = 5) -> AROLMConfig:
     return AROLMConfig(
         vocab_size=32,
         max_seq_len=32,
         num_channels=4,
         spatial_dim=4,
+        emergent_frame_dim=4,
         n_layers=2,
         n_heads=2,
         scalar_dim=16,
         scalar_mult=2,
-        time_ruler_mode="rational_subquad",
-        use_bipolar_roles=True,
-        use_spatial_frame=True,
-        attn_kernel="algebraic",
-        attn_weight_norm="algebraic",
         attn_log2_power=4,
-        gate_mode="algebraic",
-        scalar_ffn_activation=scalar_ffn_activation,
-        readout_mode="alg_gap",
         readout_log2_power=readout_log2_power,
-        scalar_separate_qk=True,
         scalar_metric_head_dims=(8, 8),
-        use_witness=True,
-        witness_hops=2,
-        witness_heads=2,
-        witness_match_channels=2,
-        witness_window=4,
-        emergent_frame_dim=4,
-        emergent_frame_method="qr",
     )
 
 
@@ -120,21 +98,8 @@ def test_rational_swiglu_packed_gradcheck_including_zero() -> None:
 
 def test_rational_silu_model_purity_sim_invariance_and_static_decode() -> None:
     seed_all(42)
-    n_alg = sum(
-        p.numel()
-        for p in AROLanguageModel(
-            _make_cfg(scalar_ffn_activation="algebraic")
-        ).parameters()
-    )
-    seed_all(42)
-    m_rat = AROLanguageModel(_make_cfg(scalar_ffn_activation="rational_silu")).eval()
-
-    # Rational SiLU adds no parameters and survives a strict config round-trip.
-    assert sum(p.numel() for p in m_rat.parameters()) == n_alg
-    assert (
-        AROLMConfig.from_dict(asdict(m_rat.cfg)).scalar_ffn_activation
-        == "rational_silu"
-    )
+    m_rat = AROLanguageModel(_make_cfg()).eval()
+    assert AROLMConfig.from_dict(asdict(m_rat.cfg)) == m_rat.cfg
 
     # Zero pure-forward transcendentals
     x = torch.tensor([[1, 5, 12, 3, 27, 8, 4, 19]], dtype=torch.long)
@@ -146,11 +111,7 @@ def test_rational_silu_model_purity_sim_invariance_and_static_decode() -> None:
     assert abs(float((probs.sum(dim=-1) - 1.0).abs().max().item())) < 1e-6
 
     # Exact Sim(N) invariance & StaticInferenceSession prefill + incremental decode parity in FP64
-    m64 = (
-        AROLanguageModel(_make_cfg(scalar_ffn_activation="rational_silu"))
-        .double()
-        .eval()
-    )
+    m64 = AROLanguageModel(_make_cfg()).double().eval()
     q_orth = random_orthogonal(
         4, dtype=torch.float64, generator=torch.Generator().manual_seed(77)
     )
@@ -185,9 +146,7 @@ def test_rational_silu_model_purity_sim_invariance_and_static_decode() -> None:
 
 def test_p128_readout_purity_extreme_gaps_and_static_decode() -> None:
     seed_all(42)
-    m = AROLanguageModel(
-        _make_cfg(scalar_ffn_activation="algebraic", readout_log2_power=7)
-    ).eval()
+    m = AROLanguageModel(_make_cfg(readout_log2_power=7)).eval()
     x = torch.tensor([[2, 9, 14, 1, 22, 6, 30, 31]], dtype=torch.long)
 
     probs, audit = audit_pure_forward_ops(

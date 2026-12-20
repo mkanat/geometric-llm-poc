@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
-type ModelKind = Literal["aro", "gpt"]
-MODEL_KINDS: tuple[ModelKind, ...] = ("aro", "gpt")
+type ModelKind = Literal["aro"]
+MODEL_KINDS: tuple[ModelKind, ...] = ("aro",)
 
 
 def reject_unknown_keys(

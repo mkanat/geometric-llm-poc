@@ -1,4 +1,4 @@
-"""Tests for Phase 3 corpus/tokenizer hygiene, qualification gates, and strided training."""
+"""Tests for ByteLevel tokenizer hygiene, Sim(N)/causality checks, and strided training."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers, trainers
 
-from aro.data.phase3_corpus import (
+from aro.data.scaling_corpus import (
     byte_level_unicode_to_byte,
     collect_exact_utf8_byte_prefix,
     decode_token_ids_to_bytes,
@@ -21,34 +21,19 @@ from aro.data.phase3_corpus import (
     token_utf8_byte_lengths,
     verify_byte_roundtrip_cases,
 )
-from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.baselines import GPTConfig, StandardGPTBaseline
-from aro.nn_utils import (
-    backward_loss,
-    build_adamw,
-    configure_highest_precision,
-    seed_all,
-)
-from aro.qualify import (
-    ParityExecutionPair,
-    measure_sim_invariance_breakdown,
-    verify_training_parity,
-)
-from aro.recursive_mediator import RecursiveRunOptions
+from aro.nn_utils import backward_loss, configure_highest_precision, seed_all
 from aro.train.train_lm import (
     FINEWEB_BLOCK_ZERO,
     BlockManifest,
     CudaGraphStepRunner,
     StridedBlockReader,
-    eager_accum_step,
-    make_lm_loss_fn,
+    measure_sim_invariance_breakdown,
     next_strided_packed_batch,
 )
 from tests.invariant_checks import measure_causal_leakage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from aro.train.train_lm import StridedBlock
@@ -130,106 +115,21 @@ def test_phase3_tokenizer_byte_exact_roundtrip_and_literal_eod(tmp_path: Path) -
         _ = require_eod_token_id(no_eod)
 
 
-def test_anchor_only_witness_matches_static_session() -> None:
-    """Test anchor-only witness mask agreement (eager vs static session)."""
-    seed_all(2)
-    cfg = AROLMConfig.from_dict(
-        {
-            "vocab_size": 24,
-            "max_seq_len": 32,
-            "num_channels": 8,
-            "spatial_dim": 4,
-            "n_layers": 1,
-            "n_heads": 2,
-            "scalar_dim": 0,
-            "use_witness": True,
-            "witness_heads": 2,
-            "witness_match_channels": 4,
-            "witness_window": 8,
-            "witness_anchor_only_window": True,
-        },
-    )
-    model = AROLanguageModel(cfg)
-    assert model.witness_layer is not None
-    anc_w, rel_w, q_ent_w, q_rel_w = model.witness_layer.bank_weights()
-    assert anc_w.shape == (2, 8)
-    assert float(anc_w[:, 4:].sum().item()) > 0.0
-    assert float(rel_w[:, 5:].abs().max().item()) < 1e-12
-    assert float(q_ent_w[:, 5:].abs().max().item()) < 1e-12
-    assert float(q_rel_w[:, 5:].abs().max().item()) < 1e-12
-
-    ids = torch.randint(0, 24, (2, 12))
-    _ = model.eval()
-    sess = StaticInferenceSession(model)
-    with torch.no_grad():
-        p_eager = model.forward_pure_probs(ids)
-        p_static = torch.exp(sess.forward_tail_log_probs(ids, n_tail=12))
-        assert float((p_eager - p_static).abs().max().item()) < 1e-5
-
-
-def test_recursive_2x2_ctx_center_and_rms_flags() -> None:
-    """Verify 2x2 recursive_ctx_center x recursive_ctx_rms legacy parity and distinct off-diagonals."""
-    base_d: dict[str, object] = {
-        "vocab_size": 24,
-        "max_seq_len": 16,
-        "num_channels": 8,
-        "spatial_dim": 4,
-        "n_layers": 1,
-        "n_heads": 2,
-        "scalar_dim": 0,
-        "use_witness": False,
-        "use_recursive_mediator": True,
-        "recursive_channels": 4,
-        "recursive_rounds": 1,
-        "recursive_hops": 1,
-        "recursive_struct_heads": 2,
-        "recursive_use_contextual_struct": True,
-    }
-    x_seq = torch.randint(0, 24, (1, 8))
-    opt = RecursiveRunOptions(n_rounds=1, n_hops=1)
-
-    def _run(extra: dict[str, object]) -> torch.Tensor:
-        seed_all(7)
-        m = AROLanguageModel(AROLMConfig.from_dict({**base_d, **extra}))
-        with torch.no_grad():
-            tr, _, _, _, _, _ = m.trace_recursive_branch(x_seq, recursive_options=opt)
-            return tr.pred_pts
-
-    out_lo = _run({"recursive_ctx_norm": False})
-    out_oo = _run({"recursive_ctx_center": False, "recursive_ctx_rms": False})
-    out_ln = _run({"recursive_ctx_norm": True})
-    out_nn = _run({"recursive_ctx_center": True, "recursive_ctx_rms": True})
-    out_co = _run({"recursive_ctx_center": True, "recursive_ctx_rms": False})
-    out_ro = _run({"recursive_ctx_center": False, "recursive_ctx_rms": True})
-    assert torch.equal(out_lo, out_oo)
-    assert torch.equal(out_ln, out_nn)
-    assert float((out_co - out_oo).abs().max().item()) > 1e-6
-    assert float((out_ro - out_oo).abs().max().item()) > 1e-6
-
-
-@pytest.mark.parametrize("recursive", [False, True])
-def test_eager_mode_disables_compiled_regions_and_restores_state(
-    *, recursive: bool
-) -> None:
-    """Nested and failing eager blocks restore the model and recursive branch flags."""
+def test_eager_mode_disables_compiled_regions_and_restores_state() -> None:
+    """Nested and failing eager blocks restore the model's eager flag."""
     m = AROLanguageModel(
         AROLMConfig(
             vocab_size=24,
             max_seq_len=16,
             num_channels=8,
             spatial_dim=4,
+            emergent_frame_dim=4,
             n_layers=1,
             n_heads=2,
-            scalar_dim=0,
-            use_witness=False,
-            use_recursive_mediator=recursive,
-            recursive_channels=4,
-            recursive_struct_heads=2,
+            scalar_dim=8,
         )
     )
     _ = m.train()
-    rec = m.recursive_branch
-    assert (rec is not None) == recursive
 
     def compiled() -> bool:
         return m._use_compiled_regions()  # pyright: ignore[reportPrivateUsage]
@@ -239,59 +139,14 @@ def test_eager_mode_disables_compiled_regions_and_restores_state(
             with m.eager_mode():
                 assert not compiled()
             assert not compiled()
-            assert rec is None or rec.force_eager
             raise RuntimeError("boom")
 
     assert compiled()
     with pytest.raises(RuntimeError, match="boom"):
         fail_inside()
     assert compiled()
-    assert rec is None or not rec.force_eager
     _ = m.eval()
     assert not compiled()
-
-
-def test_verify_training_parity_enforces_all_steps() -> None:
-    """Verify `verify_training_parity` catches post-step-0 loss errors and rejects empty eval_ids."""
-    configure_highest_precision()
-    seed_all(5)
-    dev = torch.device("cpu")
-    cfg = GPTConfig(vocab_size=16, max_seq_len=8, d_model=8, n_heads=2, n_layers=1)
-    ref, cand = StandardGPTBaseline(cfg), StandardGPTBaseline(cfg)
-    _ = cand.load_state_dict(ref.state_dict())
-    ref_opt = build_adamw(ref.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False)
-    cand_opt = build_adamw(
-        cand.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False
-    )
-    ref_loss = make_lm_loss_fn(ref, ref.forward, use_direct_loss=False)
-    cand_loss = make_lm_loss_fn(cand, cand.forward, use_direct_loss=False)
-    step_counter = [0]
-
-    def _cand_fb(mbs: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
-        loss = eager_accum_step(cand_loss, cand_opt, mbs, dev)
-        idx = step_counter[0]
-        step_counter[0] += 1
-        return loss + (1.0 if idx >= 1 else 0.0)
-
-    mbs = [
-        [(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(2)
-    ]
-    pair = ParityExecutionPair(
-        ref_model=ref,
-        cand_model=cand,
-        ref_opt=ref_opt,
-        cand_opt=cand_opt,
-        ref_step_fb=lambda b: eager_accum_step(ref_loss, ref_opt, b, dev),
-        cand_step_fb=_cand_fb,
-    )
-    with pytest.raises(ValueError, match="non-empty"):
-        _ = verify_training_parity(
-            pair, mbs, eval_ids=torch.empty((0, 4), dtype=torch.long)
-        )
-    rep = verify_training_parity(pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
-    assert not rep.passed
-    assert rep.loss_diff >= 0.99
-    assert any("loss_diff" in f for f in rep.failures)
 
 
 def _scale_pure_probs(
@@ -304,13 +159,13 @@ def _scale_pure_probs(
         token_ids: torch.Tensor,
         *,
         emb_override: torch.Tensor | None = None,
-        output_emb_override: torch.Tensor | None = None,
+        temperature: float = 1.0,
     ) -> torch.Tensor:
         return (
             orig(
                 token_ids,
                 emb_override=emb_override,
-                output_emb_override=output_emb_override,
+                temperature=temperature,
             )
             * scale
         )
@@ -318,120 +173,30 @@ def _scale_pure_probs(
     monkeypatch.setattr(model, "forward_pure_probs", _scaled)
 
 
-@pytest.mark.parametrize("scale", [2.0, math.nan])
-def test_verify_training_parity_rejects_unnormalized_probs(
-    monkeypatch: pytest.MonkeyPatch, scale: float
-) -> None:
-    """A candidate whose post-step probabilities are unnormalized or non-finite fails parity."""
-    configure_highest_precision()
-    seed_all(6)
-    dev = torch.device("cpu")
-    aro_cfg = AROLMConfig(
-        vocab_size=16,
-        max_seq_len=8,
-        num_channels=4,
-        spatial_dim=4,
-        n_layers=1,
-        n_heads=2,
-        scalar_dim=0,
-        time_ruler_mode="linear",
-        attn_kernel="algebraic",
-        gate_mode="algebraic",
-        readout_mode="alg_gap",
-        use_witness=False,
-    )
-    a_ref, a_cand = AROLanguageModel(aro_cfg), AROLanguageModel(aro_cfg)
-    _ = a_cand.load_state_dict(a_ref.state_dict())
-    _scale_pure_probs(monkeypatch, a_cand, scale)
-    a_ref_opt = build_adamw(
-        a_ref.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False
-    )
-    a_cand_opt = build_adamw(
-        a_cand.parameters(), lr=1e-3, weight_decay=0.0, use_fused=False
-    )
-    a_rl = make_lm_loss_fn(a_ref, a_ref.forward, use_direct_loss=True)
-    a_cl = make_lm_loss_fn(a_cand, a_cand.forward, use_direct_loss=True)
-    mbs = [[(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))]]
-    a_pair = ParityExecutionPair(
-        ref_model=a_ref,
-        cand_model=a_cand,
-        ref_opt=a_ref_opt,
-        cand_opt=a_cand_opt,
-        ref_step_fb=lambda b: eager_accum_step(a_rl, a_ref_opt, b, dev),
-        cand_step_fb=lambda b: eager_accum_step(a_cl, a_cand_opt, b, dev),
-    )
-    a_rep = verify_training_parity(a_pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
-    assert not a_rep.passed
-    assert a_rep.nonfinite_count >= 1
-
-
-def test_verify_training_parity_rejects_noop_missing_grads() -> None:
-    """Verify no-op backward calls fail on both missing trainable grads and non-advancing step counters."""
-    configure_highest_precision()
-    seed_all(8)
-    cfg = GPTConfig(vocab_size=16, max_seq_len=8, d_model=8, n_heads=2, n_layers=1)
-    ref, cand = StandardGPTBaseline(cfg), StandardGPTBaseline(cfg)
-    _ = cand.load_state_dict(ref.state_dict())
-    # Freeze one parameter so both requires_grad=False (allowed None) and requires_grad=True (missing) run
-    first_ref = next(ref.parameters())
-    first_cand = next(cand.parameters())
-    first_ref.requires_grad = False
-    first_cand.requires_grad = False
-    ref_opt = build_adamw(
-        list(ref.parameters()), lr=1e-3, weight_decay=0.0, use_fused=False
-    )
-    cand_opt = build_adamw(
-        list(cand.parameters()), lr=1e-3, weight_decay=0.0, use_fused=False
-    )
-
-    def _noop_fb(_mbs: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> torch.Tensor:
-        return torch.tensor(1.0)
-
-    mbs = [
-        [(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(2)
-    ]
-    pair = ParityExecutionPair(
-        ref_model=ref,
-        cand_model=cand,
-        ref_opt=ref_opt,
-        cand_opt=cand_opt,
-        ref_step_fb=_noop_fb,
-        cand_step_fb=_noop_fb,
-    )
-    rep = verify_training_parity(pair, mbs, eval_ids=torch.randint(0, 16, (1, 4)))
-    assert not rep.passed
-    assert any("Missing trainable gradients" in f for f in rep.failures)
-    assert any("Optimizer step counter" in f for f in rep.failures)
-
-
-_DELTA_RULE_CFG = AROLMConfig(
+_SIM_CHECK_CFG = AROLMConfig(
     vocab_size=64,
     max_seq_len=12,
     num_channels=4,
     spatial_dim=8,
+    emergent_frame_dim=8,
     n_layers=1,
     n_heads=2,
     scalar_dim=4,
-    readout_mode="alg_gap",
-    use_witness=True,
-    witness_heads=1,
-    witness_match_channels=2,
-    witness_window=4,
 )
 
 
-def test_qualify_checks_preserve_training_mode_and_measure_sim_invariance() -> None:
+def test_sim_and_causality_checks_preserve_training_mode() -> None:
     """Sim(N) and causality checks report an invariant model and restore its training flag."""
     configure_highest_precision()
     seed_all(9)
-    m1 = AROLanguageModel(_DELTA_RULE_CFG)
+    m1 = AROLanguageModel(_SIM_CHECK_CFG)
     _ = m1.train(mode=True)
     ev = torch.randint(0, 64, (1, 6))
     sim_ok = measure_sim_invariance_breakdown(m1, ev)
     assert math.isfinite(sim_ok.max_error)
     assert sim_ok.max_error <= 1e-4
     assert m1.training is True
-    _ = measure_causal_leakage(m1, ev)
+    assert measure_causal_leakage(m1, ev) <= 1e-6
     assert m1.training is True
     _ = m1.eval()
     _ = measure_sim_invariance_breakdown(m1, ev)
@@ -442,101 +207,11 @@ def test_sim_invariance_reports_nonfinite_transforms_as_infinite_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seed_all(9)
-    model = AROLanguageModel(_DELTA_RULE_CFG)
+    model = AROLanguageModel(_SIM_CHECK_CFG)
     _scale_pure_probs(monkeypatch, model, math.nan)
     sim_nan = measure_sim_invariance_breakdown(model, torch.randint(0, 64, (1, 6)))
     assert math.isnan(sim_nan.reflection_error)
     assert math.isinf(sim_nan.max_error)
-
-
-def test_qualify_delta_rule_cooldown_oracle_and_stalled_param() -> None:
-    """Verify delta-rule parity, dynamic cooldown LR oracle sync, and per-param stalled counter failure."""
-    configure_highest_precision()
-    seed_all(10)
-    dev = torch.device("cpu")
-    aro_cfg = AROLMConfig(
-        vocab_size=16,
-        max_seq_len=12,
-        num_channels=4,
-        spatial_dim=4,
-        n_layers=1,
-        n_heads=2,
-        scalar_dim=4,
-        use_witness=True,
-        witness_heads=1,
-        witness_match_channels=2,
-        witness_window=4,
-        )
-    m1, m2 = AROLanguageModel(aro_cfg), AROLanguageModel(aro_cfg)
-    _ = m2.load_state_dict(m1.state_dict())
-    ev = torch.randint(0, 16, (1, 6))
-    o1 = build_adamw(
-        [p for p in m1.parameters() if p.requires_grad],
-        lr=1e-3,
-        weight_decay=0.05,
-        use_fused=False,
-    )
-    o2 = build_adamw(
-        [p for p in m2.parameters() if p.requires_grad],
-        lr=1e-3,
-        weight_decay=0.05,
-        use_fused=False,
-    )
-    l1, l2 = (
-        make_lm_loss_fn(m1, m1.forward, use_direct_loss=True),
-        make_lm_loss_fn(m2, m2.forward, use_direct_loss=True),
-    )
-    ctrs = [0, 0]
-
-    def _fb(
-        loss_f: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        opt_f: torch.optim.Optimizer,
-        slot: int,
-        b: Sequence[tuple[torch.Tensor, torch.Tensor]],
-    ) -> torch.Tensor:
-        for pg in opt_f.param_groups:
-            pg["lr"] = (1e-3, 8e-4, 6e-4)[ctrs[slot]]
-        ctrs[slot] += 1
-        return eager_accum_step(loss_f, opt_f, b, dev)
-
-    mbs = [
-        [(torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6)))] for _ in range(3)
-    ]
-    rep_cd = verify_training_parity(
-        ParityExecutionPair(
-            m1, m2, o1, o2, lambda b: _fb(l1, o1, 0, b), lambda b: _fb(l2, o2, 1, b)
-        ),
-        mbs,
-        eval_ids=ev,
-    )
-    assert rep_cd.passed
-    assert rep_cd.max_unexplained_param_diff is not None
-    assert rep_cd.max_unexplained_param_diff <= 1e-7
-
-    def _stall_fb(
-        loss_f: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        opt_f: torch.optim.Optimizer,
-        mod: AROLanguageModel,
-        b: Sequence[tuple[torch.Tensor, torch.Tensor]],
-    ) -> torch.Tensor:
-        out_l = eager_accum_step(loss_f, opt_f, b, dev)
-        next(p for p in mod.parameters() if p.requires_grad).grad = None
-        return out_l
-
-    rep_stall = verify_training_parity(
-        ParityExecutionPair(
-            m1,
-            m2,
-            o1,
-            o2,
-            lambda b: _stall_fb(l1, o1, m1, b),
-            lambda b: _stall_fb(l2, o2, m2, b),
-        ),
-        [mbs[0]],
-        eval_ids=ev,
-    )
-    assert not rep_stall.passed
-    assert any("Optimizer step counter" in f for f in rep_stall.failures)
 
 
 def test_strided_manifest_schedule() -> None:

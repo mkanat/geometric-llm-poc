@@ -86,18 +86,8 @@ def build_sweep_arms(*, vocab_size: int = 49_152, eod_token_id: int = 0) -> dict
             scalar_dim=scalar,
             scalar_ffn_hidden_dims=(ffn,) * layers,
             scalar_metric_head_dims=(m_head,) * layers,
-            time_ruler_mode="rational_subquad",
-            use_bipolar_roles=True,
-            use_spatial_frame=True,
-            attn_kernel="algebraic",
-            attn_weight_norm="algebraic",
             attn_log2_power=4,
-            gate_mode="algebraic",
-            scalar_ffn_activation="rational_silu",
-            readout_mode="alg_gap",
             readout_log2_power=7,
-            scalar_separate_qk=True,
-            emergent_frame_method="qr",
         )
 
     return {
@@ -444,9 +434,6 @@ def _verify_geom_shape_parity(num_ch: int, hid_ch: int, dim: int, dev: torch.dev
         hidden_channels=hid_ch,
         scalar_dim=32,
         scalar_mult=2,
-        causal=True,
-        gate_mode="algebraic",
-        scalar_ffn_activation="rational_silu",
     )
     blk_ref = GeometricEquivariantBlock(cfg).to(dev)
     blk_fb = GeometricEquivariantBlock(cfg).to(dev)

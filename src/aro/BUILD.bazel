@@ -1,4 +1,4 @@
-load("@rules_py//py:defs.bzl", "py_binary", "py_library")
+load("@rules_py//py:defs.bzl", "py_library")
 load("//tools/bzl:build_file_checks.bzl", "check_build_file")
 load("//tools/bzl:pyright.bzl", "pyright_test")
 
@@ -15,20 +15,6 @@ py_library(
     srcs = ["__init__.py"],
     imports = [".."],
     visibility = ["//visibility:public"],
-)
-
-py_binary(
-    name = "cli",
-    srcs = ["cli.py"],
-    imports = [".."],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":observer",
-        "//src/aro/models:aro_lm",
-        "//src/aro/models:checkpoint",
-        "@pypi//tokenizers",
-        "@pypi//torch",
-    ],
 )
 
 py_library(
@@ -55,7 +41,6 @@ py_library(
         ":kernels",
         ":layers",
         ":nn_utils",
-        ":witness",
         "@pypi//torch",
     ],
 )
@@ -107,97 +92,10 @@ py_library(
 )
 
 py_library(
-    name = "observer",
-    srcs = ["observer.py"],
-    imports = [".."],
-    visibility = [
-        "//src/aro:__subpackages__",
-        "//tests:__pkg__",
-    ],
-    deps = [
-        ":geometry",
-        ":nn_utils",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "qualify",
-    srcs = ["qualify.py"],
-    imports = [".."],
-    visibility = [
-        "//src/aro:__subpackages__",
-        "//tests:__pkg__",
-    ],
-    deps = [
-        ":geometry",
-        ":nn_utils",
-        "//src/aro/models:aro_lm",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "recursive_mediator",
-    srcs = ["recursive_mediator.py"],
-    imports = [".."],
-    visibility = [
-        "//src/aro:__subpackages__",
-        "//tests:__pkg__",
-    ],
-    deps = [
-        ":geometry",
-        ":kernels",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
     name = "spec_parsing",
     srcs = ["spec_parsing.py"],
     imports = [".."],
     visibility = ["//visibility:public"],
-)
-
-py_library(
-    name = "static_parity",
-    srcs = ["static_parity.py"],
-    imports = [".."],
-    visibility = [
-        "//src/aro:__subpackages__",
-        "//tests:__pkg__",
-    ],
-    deps = [
-        ":inference",
-        "//src/aro/models:aro_lm",
-        "@pypi//torch",
-    ],
-)
-
-py_library(
-    name = "telemetry",
-    srcs = ["telemetry.py"],
-    imports = [".."],
-    visibility = [
-        "//src/aro:__subpackages__",
-        "//tests:__pkg__",
-    ],
-    deps = ["@pypi//torch"],
-)
-
-py_library(
-    name = "witness",
-    srcs = ["witness.py"],
-    imports = [".."],
-    visibility = [
-        "//src/aro:__subpackages__",
-        "//tests:__pkg__",
-    ],
-    deps = [
-        ":geometry",
-        ":kernels",
-        "@pypi//torch",
-    ],
 )
 
 # --- Type-checking ---
@@ -207,19 +105,12 @@ pyright_test(
     deps = [
         ":_triton_ops",
         ":aro",
-        ":cli",
         ":geometry",
         ":inference",
         ":kernels",
         ":layers",
         ":nn_utils",
-        ":observer",
-        ":qualify",
-        ":recursive_mediator",
         ":spec_parsing",
-        ":static_parity",
-        ":telemetry",
-        ":witness",
     ],
 )
 

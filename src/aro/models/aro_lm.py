@@ -610,6 +610,33 @@ class AROLanguageModel(nn.Module):
         )
         return loss_fn(pred_pts, targets, vocab_stats, use_panel)
 
+    def forward_token_nll(
+        self,
+        token_ids: Tensor,
+        targets: Tensor,
+        *,
+        max_chunk_tokens: int = 2048,
+    ) -> Tensor:
+        """Compute exact per-token NLL `(B, L)` chunking readout logits to `<= max_chunk_tokens` (`P0-9`)."""
+        pred_pts, frame = self._forward_points(token_ids)
+        batch, seq_len = token_ids.shape
+        t_chunk = max(1, max_chunk_tokens // max(1, batch))
+        if seq_len <= t_chunk:
+            d2_hat = self.normalized_vocab_dist_sq(pred_pts, frame)
+            lp = alg_gap_log_probs(
+                d2_hat, self._readout_gamma(d2_hat.dtype), log2_power=self.cfg.readout_log2_power
+            )
+            return -lp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        out_chunks: list[Tensor] = []
+        for t0 in range(0, seq_len, t_chunk):
+            t1 = min(seq_len, t0 + t_chunk)
+            d2_c = self.normalized_vocab_dist_sq(pred_pts[:, t0:t1], frame)
+            lp_c = alg_gap_log_probs(
+                d2_c, self._readout_gamma(d2_c.dtype), log2_power=self.cfg.readout_log2_power
+            )
+            out_chunks.append(-lp_c.gather(-1, targets[:, t0:t1].unsqueeze(-1)).squeeze(-1))
+        return torch.cat(out_chunks, dim=1)
+
     @override
     def forward(
         self,

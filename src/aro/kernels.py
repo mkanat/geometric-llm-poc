@@ -115,6 +115,7 @@ _HOPPER_GEOM_BLOCK_DIMS: frozenset[tuple[int, int, int]] = frozenset(
     {
         (8, 16, 64),
         (6, 12, 128),
+        (8, 16, 128),
         (4, 8, 128),
     }
 )

@@ -1734,9 +1734,8 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
     )
 
 
-# Cap pair scratch at 32M entries (512 MiB in backward). Nothing quadratic
-# survives a layer.
-_HOPPER_PAIRS = 1 << 25
+# Cap pair scratch at 96M entries (~1.5 GiB in backward, giving chunk=4 at L=2048 and chunk=32 at L=512).
+_HOPPER_PAIRS = 3 << 25
 
 
 def hopper_staged_shapes(  # noqa: PLR0913 # pragma: no cover

@@ -18,9 +18,8 @@ from pathlib import Path
 from typing import cast
 
 import torch
-from tokenizers import Tokenizer
 
-from aro.data.scaling_corpus import atomic_write_json
+from aro.data.scaling_corpus import atomic_write_json, load_verified_tokenizer
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -145,10 +144,12 @@ def _run_model_worker(
 ) -> tuple[str, dict[str, dict[str, str]]]:
     model_kind, ckpt_str, tok_str, prompts, max_new, threads = args
     torch.set_num_threads(threads)
+    ckpt_p = Path(ckpt_str)
+    tok_p = Path(tok_str)
     gen: LocalAROGenerator | LocalOLMo3Generator = (
-        LocalAROGenerator(Path(ckpt_str), Path(tok_str))
+        LocalAROGenerator(ckpt_p, tok_p)
         if model_kind == "aro"
-        else LocalOLMo3Generator(Path(ckpt_str), Path(tok_str))
+        else LocalOLMo3Generator(ckpt_p, tok_p)
     )
     modes: tuple[tuple[str, float, int, int], ...] = (
         ("sampled", 0.7, 40, 42),
@@ -171,8 +172,7 @@ def _append_wikitext_prompts(
     wt_path = _REPO_ROOT / "tmp/public_eval_cache/wikitext103.json"
     if not wt_path.is_file():
         return prompts
-    tok = Tokenizer.from_file(str(tok_path))
-    tok.encode_special_tokens = True
+    tok = load_verified_tokenizer(tok_path)
     wt_raw = cast("dict[str, object]", json.loads(wt_path.read_text(encoding="utf-8")))
     wt_items = cast("list[dict[str, object]]", wt_raw.get("items", []))
     out = list(prompts)
@@ -203,6 +203,8 @@ def main() -> None:  # noqa: PLR0914
     _ = parser.add_argument("--aro-checkpoint", type=Path, default=_DEFAULT_ARO_CKPT)
     _ = parser.add_argument("--olmo3-checkpoint", type=Path, default=_DEFAULT_OLMO3_CKPT)
     _ = parser.add_argument("--tokenizer", type=Path, default=_DEFAULT_TOKENIZER)
+    _ = parser.add_argument("--aro-tokenizer", type=Path, default=None)
+    _ = parser.add_argument("--olmo3-tokenizer", type=Path, default=None)
     _ = parser.add_argument("--out", type=Path, default=_DEFAULT_OUT)
     _ = parser.add_argument("--max-new-tokens", type=int, default=160)
     _ = parser.add_argument("--threads-per-worker", type=int, default=8)
@@ -212,17 +214,19 @@ def main() -> None:  # noqa: PLR0914
     aro_ckpt = cast("Path", args.aro_checkpoint)
     olmo_ckpt = cast("Path", args.olmo3_checkpoint)
     tok_path = cast("Path", args.tokenizer)
+    aro_tok = cast("Path | None", args.aro_tokenizer) or tok_path
+    olmo_tok = cast("Path | None", args.olmo3_tokenizer) or tok_path
     out_path = cast("Path", args.out)
     max_new = cast("int", args.max_new_tokens)
     threads = cast("int", args.threads_per_worker)
 
-    prompts = _append_wikitext_prompts(list(_PROMPTS), tok_path, max_new)
+    prompts = _append_wikitext_prompts(list(_PROMPTS), aro_tok, max_new)
     mid = len(prompts) // 2
     jobs: list[tuple[str, str, str, list[dict[str, str]], int, int]] = [
-        ("aro", str(aro_ckpt), str(tok_path), prompts[:mid], max_new, threads),
-        ("aro", str(aro_ckpt), str(tok_path), prompts[mid:], max_new, threads),
-        ("olmo3", str(olmo_ckpt), str(tok_path), prompts[:mid], max_new, threads),
-        ("olmo3", str(olmo_ckpt), str(tok_path), prompts[mid:], max_new, threads),
+        ("aro", str(aro_ckpt), str(aro_tok), prompts[:mid], max_new, threads),
+        ("aro", str(aro_ckpt), str(aro_tok), prompts[mid:], max_new, threads),
+        ("olmo3", str(olmo_ckpt), str(olmo_tok), prompts[:mid], max_new, threads),
+        ("olmo3", str(olmo_ckpt), str(olmo_tok), prompts[mid:], max_new, threads),
     ]
     merged: dict[str, dict[str, dict[str, str]]] = {"aro": {}, "olmo3": {}}
     with ProcessPoolExecutor(max_workers=4) as pool:
@@ -241,10 +245,13 @@ def main() -> None:  # noqa: PLR0914
         }
         for p in prompts
     ]
+
     payload: dict[str, object] = {
         "aro_checkpoint": str(aro_ckpt),
         "olmo3_checkpoint": str(olmo_ckpt),
         "tokenizer": str(tok_path),
+        "aro_tokenizer": str(aro_tok),
+        "olmo3_tokenizer": str(olmo_tok),
         "max_new_tokens": max_new,
         "elapsed_s": round(time.monotonic() - t0, 2),
         "items": items,

@@ -297,7 +297,8 @@ def test_from_dict_roundtrips_and_validation_edges(tmp_path: Path) -> None:
 
     # Cover empty firewall/dedup/code-filter/writer edge branches.
     fw = BenchmarkFirewall(ngram_words=6)
-    assert fw.add_benchmark_texts("empty", ["   ", "too short"]) == 1
+    assert fw.add_benchmark_texts("empty", ["   ", "too short"]) == 0
+    assert fw.discarded_spans == 2
     assert fw.match_task("   ") is None
     assert accept_code_document("x = 1\n", None)
     assert not accept_code_document("   ", "mit")

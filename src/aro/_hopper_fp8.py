@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache
 from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
 import torch
@@ -58,7 +57,6 @@ else:
         _TRITON_FP8 = False
 
     if _TRITON_FP8:  # pragma: no cover
-        _FP8_POS_INF = tl.constexpr(float("inf"))
 
         @triton.jit
         def _fp8_rowwise_quantize_kernel(  # noqa: ANN202
@@ -76,7 +74,10 @@ else:
                 mask = cols < width
                 vals = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
                 abs_v = tl.abs(vals)
-                nonfinite = tl.max(tl.where(mask & ((vals != vals) | (abs_v == _FP8_POS_INF)), 1, 0), axis=0)  # noqa: PLR0124
+                nonfinite = tl.max(
+                    tl.where(mask & ((vals != vals) | (abs_v > 3.4028234663852886e+38)), 1, 0),  # noqa: PLR0124
+                    axis=0,
+                )
                 amax = tl.max(tl.where(mask, abs_v, 0.0), axis=0)
                 scale = tl.where(nonfinite > 0, tl.div_rn(0.0, 0.0), tl.maximum(amax * (1.0 / 448.0), 1e-12))
                 inv_scale = tl.div_rn(1.0, scale)
@@ -93,7 +94,14 @@ else:
                     abs_v = tl.abs(vals)
                     nonfinite = tl.maximum(
                         nonfinite,
-                        tl.max(tl.where(mask & ((vals != vals) | (abs_v == _FP8_POS_INF)), 1, 0), axis=0),  # noqa: PLR0124
+                        tl.max(
+                            tl.where(
+                                mask & ((vals != vals) | (abs_v > 3.4028234663852886e+38)),  # noqa: PLR0124
+                                1,
+                                0,
+                            ),
+                            axis=0,
+                        ),
                     )
                     amax = tl.maximum(amax, tl.max(tl.where(mask, abs_v, 0.0), axis=0))
                 scale = tl.where(nonfinite > 0, tl.div_rn(0.0, 0.0), tl.maximum(amax * (1.0 / 448.0), 1e-12))
@@ -117,7 +125,7 @@ else:
             return gate, inv, t, c1, c2, c3
 
         @triton.jit
-        def _swiglu_fwd_fp8_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
+        def _swiglu_fwd_fp8_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
             ab_ptr,
             bf16_out_ptr,
             fp8_out_ptr,
@@ -125,25 +133,75 @@ else:
             width: tl.constexpr,
             block: tl.constexpr,
         ):
-            """Fused rational SwiGLU forward + per-row E4M3 quantization (single HBM pass)."""
+            """Fused rational SwiGLU forward + per-row E4M3 quantization (single-pass <=4096, exact FP32 tiled >4096)."""
             row = tl.program_id(0).to(tl.int64)
-            cols = tl.arange(0, block)
-            mask = cols < width
-            ab_base = row * (2 * width) + cols
-            a = tl.load(ab_ptr + ab_base, mask=mask, other=0.0).to(tl.float32)
-            b = tl.load(ab_ptr + ab_base + width, mask=mask, other=0.0).to(tl.float32)
-            gate, _, _, _, _, _ = _fp8_rational_horner(a)
-            h = (a * gate) * b
-            out_base = row * width + cols
-            tl.store(bf16_out_ptr + out_base, h.to(tl.bfloat16), mask=mask)
-            abs_h = tl.abs(h)
-            nonfinite = tl.max(tl.where(mask & ((h != h) | (abs_h == _FP8_POS_INF)), 1, 0), axis=0)  # noqa: PLR0124
-            amax = tl.max(tl.where(mask, abs_h, 0.0), axis=0)
-            scale = tl.where(nonfinite > 0, tl.div_rn(0.0, 0.0), tl.maximum(amax * (1.0 / 448.0), 1e-12))
-            inv_scale = tl.div_rn(1.0, scale)
-            q = tl.minimum(tl.maximum(h * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
-            tl.store(fp8_out_ptr + out_base, q, mask=mask)
-            tl.store(scale_ptr + row, scale)
+            ab_row = ab_ptr + row * (2 * width)
+            out_row = row * width
+            if width <= block:
+                cols = tl.arange(0, block)
+                mask = cols < width
+                a = tl.load(ab_row + cols, mask=mask, other=0.0).to(tl.float32)
+                b = tl.load(ab_row + cols + width, mask=mask, other=0.0).to(tl.float32)
+                gate, _, _, _, _, _ = _fp8_rational_horner(a)
+                h = (a * gate) * b
+                h_bf = h.to(tl.bfloat16)
+                tl.store(bf16_out_ptr + out_row + cols, h_bf, mask=mask)
+                abs_h = tl.abs(h)
+                h_bf_f = h_bf.to(tl.float32)
+                abs_bf = tl.abs(h_bf_f)
+                bad = (
+                    (h != h)  # noqa: PLR0124
+                    | (abs_h > 3.4028234663852886e+38)
+                    | (h_bf_f != h_bf_f)  # noqa: PLR0124
+                    | (abs_bf > 3.4028234663852886e+38)
+                )
+                nonfinite = tl.max(tl.where(mask & bad, 1, 0), axis=0)
+                amax = tl.max(tl.where(mask, abs_h, 0.0), axis=0)
+                scale = tl.where(
+                    nonfinite > 0, tl.div_rn(0.0, 0.0), tl.maximum(amax * (1.0 / 448.0), 1e-12)
+                )
+                inv_scale = tl.div_rn(1.0, scale)
+                q = tl.minimum(tl.maximum(h * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
+                tl.store(fp8_out_ptr + out_row + cols, q, mask=mask)
+                tl.store(scale_ptr + row, scale)
+            else:
+                amax = tl.full((), 0.0, dtype=tl.float32)
+                nonfinite = tl.full((), 0, dtype=tl.int32)
+                for off in range(0, width, block):
+                    cols = off + tl.arange(0, block)
+                    mask = cols < width
+                    a = tl.load(ab_row + cols, mask=mask, other=0.0).to(tl.float32)
+                    b = tl.load(ab_row + cols + width, mask=mask, other=0.0).to(tl.float32)
+                    gate, _, _, _, _, _ = _fp8_rational_horner(a)
+                    h = (a * gate) * b
+                    h_bf = h.to(tl.bfloat16)
+                    tl.store(bf16_out_ptr + out_row + cols, h_bf, mask=mask)
+                    abs_h = tl.abs(h)
+                    h_bf_f = h_bf.to(tl.float32)
+                    abs_bf = tl.abs(h_bf_f)
+                    bad = (
+                        (h != h)  # noqa: PLR0124
+                        | (abs_h > 3.4028234663852886e+38)
+                        | (h_bf_f != h_bf_f)  # noqa: PLR0124
+                        | (abs_bf > 3.4028234663852886e+38)
+                    )
+                    nonfinite = tl.maximum(nonfinite, tl.max(tl.where(mask & bad, 1, 0), axis=0))
+                    amax = tl.maximum(amax, tl.max(tl.where(mask, abs_h, 0.0), axis=0))
+                scale = tl.where(
+                    nonfinite > 0, tl.div_rn(0.0, 0.0), tl.maximum(amax * (1.0 / 448.0), 1e-12)
+                )
+                inv_scale = tl.div_rn(1.0, scale)
+                tl.store(scale_ptr + row, scale)
+                # Recompute exact FP32 h from ab (matching single-pass quantization bit-for-bit).
+                for off in range(0, width, block):
+                    cols = off + tl.arange(0, block)
+                    mask = cols < width
+                    a = tl.load(ab_row + cols, mask=mask, other=0.0).to(tl.float32)
+                    b = tl.load(ab_row + cols + width, mask=mask, other=0.0).to(tl.float32)
+                    gate, _, _, _, _, _ = _fp8_rational_horner(a)
+                    h = (a * gate) * b
+                    q = tl.minimum(tl.maximum(h * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
+                    tl.store(fp8_out_ptr + out_row + cols, q, mask=mask)
 
 
 type FP8Mode = Literal["off", "safe"]
@@ -229,10 +287,17 @@ def fp8_gemm_shapes_aligned(m: int, n: int, k: int) -> bool:
     return m >= 16 and n >= 16 and k >= 16 and m % 16 == 0 and n % 16 == 0 and k % 16 == 0
 
 
-@lru_cache(maxsize=8)
+_FP8_CAP_CACHE: dict[int, bool] = {}
+
+
 def _cuda_device_supports_fp8(device_index: int) -> bool:  # pragma: no cover
+    cached = _FP8_CAP_CACHE.get(device_index)
+    if cached is not None:
+        return cached
     major, _ = torch.cuda.get_device_capability(device_index)
-    return major >= 9
+    ok = major >= 9
+    _FP8_CAP_CACHE[device_index] = ok
+    return ok
 
 
 def can_use_fp8_gemm(m: int, n: int, k: int, device: torch.device) -> bool:
@@ -267,10 +332,10 @@ def _fp8_scaled_mm_prequant(
 
 
 def _swiglu_fwd_with_fp8(ab: Tensor) -> tuple[Tensor, Tensor, Tensor]:  # pragma: no cover
-    """Compute rational SwiGLU forward and rowwise E4M3 quantization in one pass."""
+    """Compute rational SwiGLU forward and rowwise E4M3 quantization (tiled for width > 4096)."""
     rows, width2 = ab.shape
     width = width2 // 2
-    block = max(16, int(triton.next_power_of_2(width)))
+    block = min(4096, max(16, int(triton.next_power_of_2(width))))
     h16 = torch.empty((rows, width), device=ab.device, dtype=torch.bfloat16)
     h8 = torch.empty((rows, width), device=ab.device, dtype=torch.float8_e4m3fn)
     scale = torch.empty((rows, 1), device=ab.device, dtype=torch.float32)
@@ -295,8 +360,7 @@ class _FP8RationalFFN(torch.autograd.Function):  # pragma: no cover
         swiglu_bwd: Callable[[Tensor, Tensor, bool], Tensor],
     ) -> Tensor:
         ab = _fp8_mm_rowwise(x, w12, out_dtype=torch.bfloat16)
-        width = ab.shape[-1] // 2
-        if _TRITON_FP8 and ab.is_cuda and width <= 4096:
+        if _TRITON_FP8 and ab.is_cuda:
             hidden, h8, sh = _swiglu_fwd_with_fp8(ab)
             out = _fp8_scaled_mm_prequant(h8, sh, w3, out_dtype=torch.bfloat16)
         else:

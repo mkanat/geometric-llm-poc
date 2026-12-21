@@ -10,15 +10,18 @@ Provides:
 
 from __future__ import annotations
 
+import functools
 import gc
 import hashlib
 import json
 import os
+import subprocess
 import sysconfig
+import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import modal
 import torch
@@ -88,6 +91,61 @@ def portable_compile_cache_key(
     return f"{safe_tag}_{digest}"
 
 
+_COMPILED_SOURCE_RELPATHS: tuple[str, ...] = (
+    "_hopper_fp8.py",
+    "_triton_attn.py",
+    "_triton_geom.py",
+    "_triton_ops.py",
+    "geometry.py",
+    "kernels.py",
+    "layers.py",
+    "models/aro_lm.py",
+    "nn_utils.py",
+    "train/train_lm.py",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _compiled_code_fingerprint() -> str:
+    """Hash ARO model, kernel, and step-graph sources so code edits never reuse stale compile caches."""
+    aro_root = Path(__file__).resolve().parent.parent
+    h = hashlib.sha256()
+    for rel in _COMPILED_SOURCE_RELPATHS:
+        p = aro_root / rel
+        if p.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def compile_cache_key_for_spec(
+    spec: ScalingJobSpec,
+    dev: torch.device,
+    *,
+    libdevice_sha: str = "none",
+) -> str:
+    """Compute the portable compile-cache key for `spec` (including code fingerprint, `fp8_mode`, and local GA)."""
+    local_accum = spec.grad_accum_steps // max(1, spec.world_size)
+    cfg_sig = hashlib.sha256(
+        json.dumps(
+            {
+                "kind": spec.model_kind,
+                "cfg": spec.model_cfg,
+                "mb": spec.microbatch_size,
+                "accum": local_accum,
+                "seq": spec.seq_len,
+                "prec": spec.precision,
+                "fast_hopper": spec.fast_hopper,
+                "fp8_mode": spec.fp8_mode,
+                "code_sha": _compiled_code_fingerprint(),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    return portable_compile_cache_key(f"seg_{cfg_sig}", dev, libdevice_sha=libdevice_sha)
+
+
 def save_portable_compile_cache(artifact_dir: Path, cache_key: str) -> dict[str, object]:
     """Export container-local Inductor/Triton cache artifacts atomically to `artifact_dir`."""
     t0 = time.perf_counter()
@@ -155,6 +213,55 @@ _data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True, ver
 _runs_vol = modal.Volume.from_name(RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 
 
+def launch_torchrun_segment(  # noqa: PLR0913
+    spec_payload: dict[str, object],
+    *,
+    world_size: int,
+    data_root: str,
+    output_root: str,
+    device_type: str = "cuda",
+    torchrun_bin: str = "torchrun",
+) -> dict[str, object]:
+    """Run one multi-GPU scaling segment via `torchrun` subprocess without touching CUDA in parent."""
+    with tempfile.TemporaryDirectory(prefix="aro_dist_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        spec_path = tmp / "spec.json"
+        res_path = tmp / "result.json"
+        _ = spec_path.write_text(json.dumps(spec_payload), encoding="utf-8")
+        cmd = [
+            torchrun_bin,
+            "--standalone",
+            "--nnodes=1",
+            f"--nproc-per-node={world_size}",
+            "--max-restarts=0",
+        ]
+        if device_type == "cuda":
+            cmd.append("--virtual-local-rank")
+        cmd.extend(
+            [
+                "-m",
+                "aro.train.distributed_worker",
+                "--spec",
+                str(spec_path),
+                "--data-root",
+                data_root,
+                "--output-root",
+                output_root,
+                "--result-out",
+                str(res_path),
+                "--device-type",
+                device_type,
+            ]
+        )
+        env = {
+            **os.environ,
+            "TORCHINDUCTOR_COMPILE_THREADS": "4",
+            "OMP_NUM_THREADS": "4",
+        }
+        _ = subprocess.run(cmd, env=env, check=True)  # noqa: S603
+        return cast("dict[str, object]", json.loads(res_path.read_text(encoding="utf-8")))
+
+
 @app.function(
     image=_image,
     gpu=DEFAULT_MODAL_GPU,
@@ -182,7 +289,6 @@ def run_modal_scaling_segment(
     spec = ScalingJobSpec.from_payload(spec_payload)
     prev_libdevice = os.environ.get("TRITON_LIBDEVICE_PATH")
     try:
-        _, lib_sha = configure_triton_libdevice()
         if (
             commit_volume
             and spec.resume_from is not None
@@ -190,26 +296,29 @@ def run_modal_scaling_segment(
         ):
             _ = gc.collect()
             _runs_vol.reload()
+        if spec.world_size > 1:
+            dev_type = (
+                "cuda"
+                if (device.startswith("cuda") or (device == "auto" and torch.cuda.is_available()))
+                else "cpu"
+            )
+            out = launch_torchrun_segment(
+                spec_payload,
+                world_size=spec.world_size,
+                data_root=data_root,
+                output_root=output_root,
+                device_type=dev_type,
+            )
+            if commit_volume:
+                _runs_vol.commit()
+            return out
+        _, lib_sha = configure_triton_libdevice()
         artifact_dir = Path(output_root) / ".compile_artifacts_strict"
         cache_key: str | None = None
         cache_loaded = False
         if spec.use_compile:
             dev = resolve_device(device)
-            cfg_sig = hashlib.sha256(
-                json.dumps(
-                    {
-                        "kind": spec.model_kind,
-                        "cfg": spec.model_cfg,
-                        "mb": spec.microbatch_size,
-                        "accum": spec.grad_accum_steps,
-                        "seq": spec.seq_len,
-                        "prec": spec.precision,
-                        "fast_hopper": spec.fast_hopper,
-                    },
-                    sort_keys=True,
-                ).encode("utf-8")
-            ).hexdigest()[:12]
-            cache_key = portable_compile_cache_key(f"seg_{cfg_sig}", dev, libdevice_sha=lib_sha)
+            cache_key = compile_cache_key_for_spec(spec, dev, libdevice_sha=lib_sha)
             cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
         result = run_scaling_segment(
             spec, data_root=Path(data_root), output_root=Path(output_root), device=device
@@ -224,3 +333,8 @@ def run_modal_scaling_segment(
             _ = os.environ.pop("TRITON_LIBDEVICE_PATH", None)
         else:
             os.environ["TRITON_LIBDEVICE_PATH"] = prev_libdevice
+        if spec.world_size == 1 and torch.cuda.is_available():  # pragma: no cover - GPU container cleanup
+            if spec.use_compile:
+                torch.compiler.reset()
+            _ = gc.collect()
+            torch.cuda.empty_cache()

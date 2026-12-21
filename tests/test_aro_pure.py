@@ -14,7 +14,13 @@ from aro.geometry import (
     inv_alg_positive,
     random_orthogonal,
 )
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
+from aro.layers import MetricGapAttention
+from aro.models.aro_lm import (
+    AROLanguageModel,
+    AROLMConfig,
+    compute_lm_loss,
+    lm_log_probs,
+)
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     ModelOptimizerConfig,
@@ -32,6 +38,8 @@ from tests.invariant_checks import audit_pure_forward_ops
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    import pytest
 
 
 def test_algebraic_primitives_exact_identities() -> None:
@@ -231,3 +239,78 @@ def test_aro_arm_c_zero_transcendentals_and_exact_sim_invariance() -> None:
     assert audit32.transcendental_ops == ()
     assert audit32.unexpected_dtypes == ()
     assert float((probs_f32.sum(dim=-1) - 1.0).abs().max().item()) < 1e-5
+
+
+def test_tiled_reference_attention_and_chunked_nll_exact_parity(  # noqa: PLR0914
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify P0-9 tiled reference attention & chunked NLL match exact quadratic forward/backward."""
+    seed_all(123)
+    cfg = AROLMConfig(
+        vocab_size=64,
+        max_seq_len=32,
+        num_channels=4,
+        spatial_dim=4,
+        emergent_frame_dim=4,
+        scalar_dim=8,
+        n_layers=2,
+        n_heads=4,
+        scalar_ffn_hidden_dims=(16, 16),
+        scalar_metric_head_dims=(4, 4),
+        readout_log2_power=4,
+        eod_token_id=0,
+    )
+    ids = torch.randint(1, 64, (2, 33), dtype=torch.long)
+    ids[(0, 11)] = 0
+    ids[(1, 19)] = 0
+
+    # 1. Compare materialized quadratic attention vs tiled reference attention (forward + ALL grads)!
+    m_quad = AROLanguageModel(cfg)
+    m_tiled = AROLanguageModel(cfg)
+    _ = m_tiled.load_state_dict(m_quad.state_dict())
+
+    ids_x = ids[:, :-1]
+    targets = ids[:, 1:]
+    loss_q = m_quad.forward_loss(ids_x, targets)
+    backward_loss(loss_q)
+    grads_q = {
+        name: p.grad.detach().clone()
+        for name, p in m_quad.named_parameters()
+        if p.grad is not None
+    }
+
+    monkeypatch.setattr(MetricGapAttention, "_TILED_REF_SEQ_THRESHOLD", 16)
+    monkeypatch.setattr(MetricGapAttention, "_TILED_REF_Q_CHUNK", 7)
+    loss_t = m_tiled.forward_loss(ids_x, targets)
+    backward_loss(loss_t)
+    assert abs(float(loss_q.item()) - float(loss_t.item())) < 1e-5
+    for name, p in m_tiled.named_parameters():
+        assert p.grad is not None
+        diff = float((p.grad - grads_q[name]).abs().max().item())
+        assert diff < 1e-5, f"Tiled ref grad mismatch on {name}: {diff}"
+
+    # 2. Exercise no_grad tiled path (use_ckpt=False) AND starts=None (no EOD) path!
+    _ = m_tiled.eval()
+    cfg_noeod = AROLMConfig(
+        vocab_size=64, max_seq_len=32, num_channels=4, spatial_dim=4,
+        emergent_frame_dim=4, scalar_dim=8, n_layers=1, n_heads=4,
+        scalar_ffn_hidden_dims=(16,), scalar_metric_head_dims=(4,),
+        readout_log2_power=4, eod_token_id=None,
+    )
+    m_ne_q = AROLanguageModel(cfg_noeod).eval()
+    m_ne_t = AROLanguageModel(cfg_noeod).eval()
+    _ = m_ne_t.load_state_dict(m_ne_q.state_dict())
+    with torch.no_grad():
+        monkeypatch.setattr(MetricGapAttention, "_TILED_REF_SEQ_THRESHOLD", 999)
+        lp_ne_q = lm_log_probs(m_ne_q, ids_x)
+        monkeypatch.setattr(MetricGapAttention, "_TILED_REF_SEQ_THRESHOLD", 16)
+        lp_ne_t = lm_log_probs(m_ne_t, ids_x)
+        assert float((lp_ne_q - lp_ne_t).abs().max().item()) < 1e-5
+
+        # 3. Chunked `forward_token_nll(max_chunk_tokens=11)` matches full `lm_log_probs`!
+        full_lp = lm_log_probs(m_tiled, ids_x)
+        expected_nll = -full_lp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+        chunked_nll = m_tiled.forward_token_nll(ids_x, targets, max_chunk_tokens=11)
+        unchunked_nll = m_tiled.forward_token_nll(ids_x, targets, max_chunk_tokens=1024)
+        assert float((chunked_nll - expected_nll).abs().max().item()) < 1e-5
+        assert float((unchunked_nll - expected_nll).abs().max().item()) < 1e-5

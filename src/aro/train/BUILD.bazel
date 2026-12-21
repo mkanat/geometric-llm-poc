@@ -3,11 +3,36 @@ load("//tools/bzl:build_file_checks.bzl", "check_build_file")
 load("//tools/bzl:pyright.bzl", "pyright_test")
 
 py_library(
+    name = "distributed",
+    srcs = ["distributed.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "distributed_worker",
+    srcs = ["distributed_worker.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":distributed",
+        ":modal_train",
+        ":scaling_runner",
+        "//src/aro/data:scaling_corpus",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_train",
     srcs = ["modal_train.py"],
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
+        ":distributed",
         ":scaling_runner",
         "//src/aro:nn_utils",
         "@pypi//modal",
@@ -21,11 +46,15 @@ py_library(
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
+        ":distributed",
+        ":distributed_worker",
         ":modal_train",
         ":train_lm",
         "//src/aro:inference",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:chat_format",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/models:checkpoint",
@@ -41,6 +70,7 @@ py_library(
     imports = ["../.."],
     visibility = ["//tests:__pkg__"],
     deps = [
+        ":distributed",
         ":train_lm",
         "//src/aro:geometry",
         "//src/aro:kernels",
@@ -48,7 +78,21 @@ py_library(
         "//src/aro:spec_parsing",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
+        "@pypi//numpy",
         "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "sota_717m",
+    srcs = ["sota_717m.py"],
+    imports = ["../.."],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        ":distributed",
+        ":scaling_runner",
+        "//src/aro:kernels",
+        "//src/aro/models:aro_lm",
     ],
 )
 
@@ -80,9 +124,12 @@ py_library(
 pyright_test(
     name = "pyright_test",
     deps = [
+        ":distributed",
+        ":distributed_worker",
         ":modal_train",
         ":public_eval",
         ":scaling_runner",
+        ":sota_717m",
         ":train",
         ":train_lm",
     ],

@@ -78,6 +78,25 @@ py_test(
 )
 
 py_test(
+    name = "test_distributed",
+    size = "small",
+    srcs = ["test_distributed.py"],
+    deps = [
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:distributed",
+        "//src/aro/train:distributed_worker",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:scaling_runner",
+        "//src/aro/train:sota_717m",
+        "//src/aro/train:train_lm",
+        "@pypi//numpy",
+        "@pypi//pytest",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
     name = "test_geometry",
     size = "small",
     srcs = ["test_geometry.py"],
@@ -299,6 +318,7 @@ py_test(
         "//src/aro/models:aro_lm",
         "//src/aro/train:modal_train",
         "//src/aro/train:scaling_runner",
+        "//src/aro/train:sota_717m",
         "//src/aro/train:train_lm",
         "@pypi//pytest",
         "@pypi//tokenizers",
@@ -346,6 +366,70 @@ py_test(
     ],
 )
 
+py_test(
+    name = "test_v5_corpus",
+    size = "small",
+    srcs = ["test_v5_corpus.py"],
+    deps = [
+        "//src/aro:inference",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:local_tool_fixtures",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/data:sota_corpus",
+        "//src/aro/data:v5_packer",
+        "//src/aro/data:v5_recipe",
+        "//src/aro/data:v5_stage_helpers",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:train_lm",
+        "@pypi//numpy",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_test(
+    name = "test_v5_edges",
+    size = "small",
+    srcs = ["test_v5_edges.py"],
+    deps = [
+        "//src/aro/data:chat_format",
+        "//src/aro/data:local_tool_fixtures",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/data:sota_corpus",
+        "//src/aro/data:v5_packer",
+        "@pypi//numpy",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_test(
+    name = "test_v5_loop2_gates",
+    size = "small",
+    srcs = ["test_v5_loop2_gates.py"],
+    deps = [
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:local_tool_fixtures",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/data:sota_corpus",
+        "//src/aro/data:v5_packer",
+        "//src/aro/data:v5_recipe",
+        "//src/aro/data:v5_stage_helpers",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:public_eval",
+        "//src/aro/train:scaling_runner",
+        "//src/aro/train:sota_717m",
+        "//src/aro/train:train_lm",
+        "@pypi//numpy",
+        "@pypi//pytest",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
 py_library(
     name = "tests",
     srcs = ["__init__.py"],
@@ -372,6 +456,7 @@ pyright_test(
         ":test_causality",
         ":test_checkpoint",
         ":test_corpus_and_lm_train",
+        ":test_distributed",
         ":test_geometry",
         ":test_hopper_kernels",
         ":test_inference",
@@ -390,6 +475,9 @@ pyright_test(
         ":test_sota_corpus",
         ":test_spec_parsing",
         ":test_subquad_ruler",
+        ":test_v5_corpus",
+        ":test_v5_edges",
+        ":test_v5_loop2_gates",
         ":tests",
         ":tiny_corpus",
     ],

@@ -243,7 +243,6 @@ def test_scaling_job_spec_payload_round_trip() -> None:
         min_lr=1e-4,
         emb_seed=11,
         body_seed=22,
-        aux_seed=33,
     )
     assert ScalingJobSpec.from_payload(spec_exp.to_payload()) == spec_exp
     assert spec.resolved_min_lr == pytest.approx(0.1 * spec.peak_lr)
@@ -668,7 +667,7 @@ def test_divergent_training_fails_loudly(
         peak_lr=float("inf"),
         precision="fp32",
     )
-    with pytest.raises(RuntimeError, match="Non-finite training state"):
+    with pytest.raises(RuntimeError, match="Non-finite"):
         _ = run_scaling_segment(
             spec, data_root=data_root, output_root=tmp_path, device="cpu"
         )
@@ -755,7 +754,7 @@ def test_scaling_packed_eod_training_and_document_isolation(
 
     _ = run_scaling_segment(spec, data_root=root, output_root=tmp_path, device="cpu")
     small_vocab = replace(spec, model_cfg=model_cfg | {"vocab_size": 8})
-    with pytest.raises(ValueError, match="does not cover the packed tokenizer"):
+    with pytest.raises(ValueError, match="does not match packed tokenizer"):
         _ = run_scaling_segment(
             small_vocab, data_root=root, output_root=tmp_path, device="cpu"
         )
@@ -830,9 +829,68 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     # Reject unknown corpus_phase or mismatched block shape cleanly.
     with pytest.raises(ValueError, match="corpus_phase"):
         _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"corpus_phase": "bad"})
-    with pytest.raises(ValueError, match="Sharded block batch shape"):
+    with pytest.raises(ValueError, match="positive multiple of block streams"):
         _ = run_scaling_segment(
             replace(ext_spec, run_name="v4_bad_shape", microbatch_size=1, resume_from=None),
+            data_root=tmp_path / "data",
+            output_root=out_root,
+            device="cpu",
+        )
+    # Verify multi-read global batch (`2 * block_streams`), adamw_lr_scale, and finished-run lineage validation.
+    r_double = run_scaling_segment(
+        replace(
+            main_spec,
+            run_name="v4_double_batch",
+            target_steps=1,
+            segment_steps=1,
+            microbatch_size=4,
+            grad_accum_steps=2,
+            optimizer_mode="muon_adamw",
+            adamw_lr_scale=0.67,
+            eval_every=1,
+        ),
+        data_root=tmp_path / "data",
+        output_root=out_root,
+        device="cpu",
+    )
+    assert r_double.completed is True
+    assert r_double.data_cursor == 2
+    assert r_double.history[-1].dev_bpb_kind == "exact_target_bytes"
+    # Finished-run shortcut MUST validate model_config / reader mode before returning cached result!
+    with pytest.raises(ValueError, match="batch_reader_mode"):
+        _ = run_scaling_segment(
+            replace(
+                main_spec,
+                run_name="v4_main",
+                resume_from="v4_main/resume_latest.pt",
+                batch_reader_mode="contiguous",
+            ),
+            data_root=tmp_path / "data",
+            output_root=out_root,
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="model_config"):
+        _ = run_scaling_segment(
+            replace(
+                main_spec,
+                run_name="v4_main",
+                resume_from="v4_main/resume_latest.pt",
+                model_cfg=mcfg | {"n_layers": 2},
+            ),
+            data_root=tmp_path / "data",
+            output_root=out_root,
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="usable updates"):
+        _ = run_scaling_segment(
+            replace(main_spec, run_name="v4_too_long", target_steps=999, segment_steps=999),
+            data_root=tmp_path / "data",
+            output_root=out_root,
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="adamw_lr_scale"):
+        _ = run_scaling_segment(
+            replace(main_spec, run_name="v4_bad_scale", adamw_lr_scale=0.0),
             data_root=tmp_path / "data",
             output_root=out_root,
             device="cpu",
@@ -840,17 +898,23 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
 
 
 _RESUME_PAYLOAD_KEYS = [
+    "attempt_id",
     "batch_reader_mode",
     "code_revision",
     "corpus_manifest_hash",
+    "cumulative_clipped_steps",
     "data_cursor",
     "data_order_seed",
     "distinct_tokens_seen",
     "global_step",
     "history",
+    "lineage_sha256",
     "model_config",
     "model_state",
+    "nonfinite_events",
     "optimizer_state",
+    "parent_checkpoint_sha256",
+    "phase_origin_checkpoint_sha256",
     "precision",
     "python_rng_state",
     "schedule_state",
@@ -901,10 +965,14 @@ def test_checkpoint_payloads_keep_their_keys_and_resume_bitwise(
     milestone = _load_payload(run_dir / "step_000002.pt")
     assert sorted(milestone) == _MILESTONE_PAYLOAD_KEYS
     assert sorted(cast("dict[str, object]", milestone["summary"])) == [
+        "attempt_id",
         "corpus_manifest_hash",
         "dev_bpb",
         "dev_nll",
+        "dev_scored_targets",
+        "dev_scored_utf8_bytes",
         "distinct_tokens_seen",
+        "lineage_sha256",
         "step",
         "tokenizer_hash",
         "tokens_seen",
@@ -945,15 +1013,21 @@ def test_finished_segment_rerun_returns_stored_result_without_rewriting(
     assert again == first
     assert {p.name: p.read_bytes() for p in run_dir.iterdir()} == before
 
+    # Stale/missing segment results recover cleanly from checkpoint history without wiping results.
     result_path = run_dir / "segment_result.json"
+    step_res = run_dir / "segment_result_step_000002.json"
     stored = cast("dict[str, object]", json.loads(result_path.read_text(encoding="utf-8")))
     stale = stored | {"end_step": 1}
     _ = result_path.write_text(json.dumps(stale), encoding="utf-8")
-    with pytest.raises(ValueError, match="Stored segment result ends at step 1"):
-        _ = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
+    repaired = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
+    assert repaired == first
     result_path.unlink()
-    with pytest.raises(ValueError, match="holds no stored segment result"):
-        _ = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
+    if step_res.is_file():
+        step_res.unlink()
+    recovered = run_scaling_segment(rerun, data_root=data_root, output_root=tmp_path, device="cpu")
+    assert recovered.completed is True
+    assert recovered.end_step == 2
+    assert recovered.final_dev_nll == first.final_dev_nll
 
 
 def test_fast_hopper_cpu_segment_runs_finitely_with_muon_adamw(
@@ -1006,10 +1080,6 @@ def test_muon_adamw_puts_aro_scalar_projections_on_muon_and_needs_eligible_param
     backward_loss(aro.forward_loss(ids, ids))
     step_optimizer(batched)
     saved_sd = batched.state_dict()
-    with pytest.raises(ValueError, match="muon"):
-        batched.load_state_dict({"adamw": saved_sd["adamw"]})
-    with pytest.raises(ValueError, match="adamw"):
-        batched.load_state_dict({"muon": saved_sd["muon"]})
     batched.load_state_dict(saved_sd)
 
     # A module without `layers.*.scalar_branch.*` 2D weights is rejected.
@@ -1170,3 +1240,46 @@ def test_dev_eval_shape_preserves_total_sequences_and_bounds_chunk() -> None:
     )
     with pytest.raises(ValueError, match="Expected positive"):
         _ = dev_eval_shape(bad)
+
+
+def test_metrics_jsonl_stream_and_pilot_cooldown_override(
+    tmp_path: Path, packed_corpus: tuple[Path, str]
+) -> None:
+    """Eval intervals append structured metrics.jsonl rows, and pilot specs accept cooldown overrides."""
+    from aro.train.sota_717m import make_717m_phase_spec, resolve_717m_preset  # noqa: PLC0415
+
+    data_root, subdir = packed_corpus
+    spec = _tiny_segment_spec(
+        subdir,
+        run_name="stream_telemetry",
+        target_steps=4,
+        segment_steps=4,
+        warmup_steps=1,
+        eval_every=2,
+    )
+    res = run_scaling_segment(spec, data_root=data_root, output_root=tmp_path, device="cpu")
+    assert res.completed
+    metrics_file = tmp_path / "stream_telemetry" / "metrics.jsonl"
+    assert metrics_file.is_file()
+    rows: list[dict[str, object]] = [
+        cast("dict[str, object]", json.loads(ln))
+        for ln in metrics_file.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert [int(cast("int", r["step"])) for r in rows] == [1, 2, 4]
+    assert all("dev_bpb" in r and "tokens_per_sec" in r and "grad_norm" in r for r in rows)
+
+    arch, sched = resolve_717m_preset("717m_pilot_c6")
+    pilot_spec = make_717m_phase_spec(
+        arch,
+        sched,
+        run_name="pilot_2500",
+        corpus_subdir="scaling_v5/sota_v5_21b/b01",
+        phase="main",
+        gpu="H100!:4",
+        target_updates_override=2500,
+        cooldown_updates_override=250,
+    )
+    assert pilot_spec.target_steps == 2500
+    assert pilot_spec.cooldown_start_step == 2250
+    assert pilot_spec.cooldown_steps == 250

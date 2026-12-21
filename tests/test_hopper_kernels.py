@@ -520,7 +520,7 @@ def test_kernel_mode_contexts_restore_previous_setting() -> None:
     assert kernels.get_geom_block_fusion() is False
 
 
-def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:  # noqa: PLR0915
+def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:
     seed_all(808)
     cfg = AROLMConfig(
         vocab_size=32,
@@ -598,20 +598,6 @@ def test_hybrid_muon_adamw_partition_step_and_roundtrip() -> None:  # noqa: PLR0
         model.named_parameters(), model2.named_parameters(), strict=True
     ):
         torch.testing.assert_close(p1, p2, rtol=0.0, atol=0.0, msg=n)
-
-    # Missing or malformed state_dict sections must raise atomically with rollback & preserved linkage.
-    with pytest.raises(ValueError, match="muon"):
-        opt2.load_state_dict({"adamw": opt.state_dict()["adamw"]})
-    with pytest.raises(ValueError, match="adamw"):
-        opt2.load_state_dict({"muon": opt.state_dict()["muon"]})
-    bad_sd = copy.deepcopy(opt.state_dict())
-    cast(
-        "list[dict[str, object]]",
-        cast("dict[str, object]", bad_sd["muon"])["param_groups"],
-    )[0]["lr"] = 0.9
-    cast("dict[str, object]", bad_sd["adamw"])["param_groups"] = []
-    with pytest.raises(ValueError, match="parameter groups"):
-        opt2.load_state_dict(bad_sd)
     assert isinstance(opt2, HybridMuonAdamW)
     assert opt2.muon is not None
     assert opt2.adamw is not None

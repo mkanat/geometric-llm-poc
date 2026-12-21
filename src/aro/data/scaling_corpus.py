@@ -31,7 +31,8 @@ if TYPE_CHECKING:
 
 EOD_MARKER = "<|endoftext|>"
 
-type CorpusPhase = Literal["auto", "main", "extension"]
+type CorpusPhase = Literal["auto", "main", "extension", "long_extension"]
+type ShardedPhase = Literal["main", "extension", "long_extension"]
 type EvalSplitName = Literal["dev", "final"]
 
 @dataclass(frozen=True, slots=True)
@@ -293,8 +294,50 @@ def _load_monolithic_manifest(raw: dict[str, object]) -> PackedCorpusManifest:
     )
 
 
+def _verify_sota_v5_manifest(
+    corpus_dir: Path,
+    raw: dict[str, object],
+    phase: ShardedPhase,
+    *,
+    verify_train: bool,
+    require_complete: bool,
+) -> str:
+    """Verify a `schema=='sota_v5'` release has its required files and matching SHA-256 digests."""
+    if raw.get("schema") != "sota_v5":
+        raise ValueError(f"Expected schema=='sota_v5', got {raw.get('schema')!r}")
+    if require_complete and not (corpus_dir / "COMPLETE.json").is_file():
+        raise ValueError(f"sota_v5 release incomplete: missing {corpus_dir / 'COMPLETE.json'}")
+    tok_path = corpus_dir / "tokenizer.json"
+    if not tok_path.is_file() or sha256_file(tok_path) != str(raw["tokenizer_sha256"]):
+        raise ValueError("sota_v5 tokenizer.json missing or SHA-256 mismatch")
+    bt_path = corpus_dir / "token_byte_lengths.bin"
+    if not bt_path.is_file() or sha256_file(bt_path) != str(raw["byte_table_sha256"]):
+        raise ValueError("sota_v5 token_byte_lengths.bin missing or SHA-256 mismatch")
+    blocks_path = corpus_dir / phase / "blocks.json"
+    expected_blocks_sha = str(raw[f"{phase}_blocks_sha256"])
+    if not blocks_path.is_file() or sha256_file(blocks_path) != expected_blocks_sha:
+        raise ValueError(f"Missing or mismatched {phase}/blocks.json")
+    blocks = cast("list[dict[str, object]]", json.loads(blocks_path.read_text(encoding="utf-8")))
+    if not blocks:
+        raise ValueError(f"{phase}/blocks.json lists no training blocks")
+    if verify_train:
+        for blk in blocks:
+            bin_path = corpus_dir / str(blk["filename"])
+            if not bin_path.is_file():
+                raise ValueError(f"Missing training shard binary: {blk['filename']}")
+            if bin_path.stat().st_size != int(str(blk["token_count"])) * 2:
+                raise ValueError(f"Size mismatch for {blk['filename']}")
+            if sha256_file(bin_path) != str(blk["binary_sha256"]):
+                raise ValueError(f"Binary SHA-256 mismatch for {blk['filename']}")
+    return str(raw.get("manifest_root_sha256") or raw["recipe_sha256"])
+
+
 def _load_sharded_manifest(
-    corpus_dir: Path, raw: dict[str, object], phase: Literal["main", "extension"]
+    corpus_dir: Path,
+    raw: dict[str, object],
+    phase: ShardedPhase,
+    *,
+    verified_root_sha: str | None = None,
 ) -> PackedCorpusManifest:
     blocks_name = f"{phase}/blocks.json"
     blocks = cast(
@@ -304,11 +347,26 @@ def _load_sharded_manifest(
     if not blocks:
         raise ValueError(f"{blocks_name} lists no training blocks")
     long_docs_name = "eval/long_docs.json"
+    recorded_long_sha = raw.get("long_docs_sha256")
+    long_docs_sha = (
+        str(recorded_long_sha)
+        if isinstance(recorded_long_sha, str) and recorded_long_sha
+        else sha256_file(corpus_dir / long_docs_name)
+    )
+    if verified_root_sha is not None:
+        corpus_bind_sha = verified_root_sha
+    else:
+        recorded_root_sha = raw.get("manifest_root_sha256")
+        corpus_bind_sha = (
+            str(recorded_root_sha)
+            if isinstance(recorded_root_sha, str) and recorded_root_sha
+            else str(raw["recipe_sha256"])
+        )
     return PackedCorpusManifest(
         corpus_name=f"{raw['preset_name']}_{phase}",
         seq_len=int(str(blocks[0]["seq_len"])),
         # Sharded corpora fix their data order in the block layout; 42 is the recorded seed.
-        seed=42,
+        seed=int(str(raw.get("seed", 42))),
         tokenizer_sha256=str(raw["tokenizer_sha256"]),
         eod_token_id=int(str(raw["eod_token_id"])),
         vocab_size=int(str(raw["vocab_size"])),
@@ -318,15 +376,14 @@ def _load_sharded_manifest(
             num_tokens=int(str(raw[f"{phase}_tokens"])),
             num_utf8_bytes=int(str(raw[f"{phase}_utf8_bytes"])),
             num_docs=0,  # not recorded for sharded splits
-            # Bind resume verification to the recipe so main -> extension resume stays verified.
-            sha256=str(raw["recipe_sha256"]),
+            # Bind resume verification to the immutable corpus root (v5) or recipe hash (v4).
+            sha256=corpus_bind_sha,
         ),
         dev=_parse_split_stats(cast("dict[str, object]", raw["dev_stats"]), prefix="eval/"),
         final=_parse_split_stats(cast("dict[str, object]", raw["final_stats"]), prefix="eval/"),
         long_docs_filename=long_docs_name,
         long_docs_count=int(str(raw["long_eval_docs"])),
-        # The v4 writer records no long-doc digest; bind the bytes present at load time.
-        long_docs_sha256=sha256_file(corpus_dir / long_docs_name),
+        long_docs_sha256=long_docs_sha,
         sharded=True,
     )
 
@@ -346,23 +403,37 @@ def verify_corpus_manifest(
     phase: CorpusPhase = "auto",
     expected_tokenizer_sha256: str | None = None,
     verify_train: bool = True,
+    require_complete: bool = True,
+    require_schema: Literal["sota_v5", "any"] = "any",
 ) -> PackedCorpusManifest:
-    """Load a monolithic or sharded corpus manifest and verify its splits' SHA-256 digests.
-
-    `phase` picks a sharded corpus's training phase; `"auto"` loads `main` when
-    `main/blocks.json` exists and the monolithic layout otherwise. `dev` and `final` are always
-    hashed in full. Monolithic `train.bin` is hashed when `verify_train`; sharded training blocks
-    are hashed by `StridedBlockReader` on first use.
-    """
+    """Load a monolithic or sharded corpus manifest and verify its splits' SHA-256 digests."""
     raw = cast(
         "dict[str, object]",
         json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8")),
     )
+    is_v5 = require_schema == "sota_v5" or raw.get("schema") == "sota_v5"
     if phase == "auto" and not (corpus_dir / "main" / "blocks.json").is_file():
+        if is_v5:
+            raise ValueError("sota_v5 release missing main/blocks.json")
         manifest = _load_monolithic_manifest(raw)
     else:
+        resolved_phase: ShardedPhase = "main" if phase == "auto" else phase
+        verified_root = (
+            _verify_sota_v5_manifest(
+                corpus_dir,
+                raw,
+                resolved_phase,
+                verify_train=verify_train,
+                require_complete=require_complete,
+            )
+            if is_v5
+            else None
+        )
         manifest = _load_sharded_manifest(
-            corpus_dir, raw, "extension" if phase == "extension" else "main"
+            corpus_dir,
+            raw,
+            resolved_phase,
+            verified_root_sha=verified_root,
         )
     if manifest.token_dtype not in {"uint16", "uint32"}:
         raise ValueError("Unknown token dtype")
@@ -480,11 +551,47 @@ def require_eod_token_id(tokenizer: Tokenizer) -> int:
     return int(eod_id)
 
 
+def load_verified_tokenizer(
+    path: Path,
+    *,
+    expected_sha256: str | None = None,
+    expected_vocab_size: int | None = None,
+    expected_eod_id: int | None = None,
+    expected_special_tokens: Sequence[str] | None = None,
+) -> Tokenizer:
+    """Load a ByteLevel tokenizer with literal-special encoding enabled and optional contract checks.
+
+    Always disables padding/truncation and sets `encode_special_tokens = True` (which Hugging Face
+    `tokenizers` resets to `False` on `Tokenizer.from_file` reload).
+    """
+    if expected_sha256 is not None:
+        actual_sha = sha256_file(path)
+        if actual_sha != expected_sha256.lower():
+            raise ValueError(
+                f"Tokenizer SHA-256 mismatch for {path}: {actual_sha} != {expected_sha256.lower()}"
+            )
+    tok = Tokenizer.from_file(str(path))
+    tok.no_padding()
+    tok.no_truncation()
+    tok.encode_special_tokens = True
+    v_size = int(tok.get_vocab_size())
+    if expected_vocab_size is not None and v_size != expected_vocab_size:
+        raise ValueError(f"Tokenizer vocab_size={v_size} != expected {expected_vocab_size}")
+    if expected_eod_id is not None:
+        eod_id = require_eod_token_id(tok)
+        if eod_id != expected_eod_id:
+            raise ValueError(f"Tokenizer EOD ID={eod_id} != expected {expected_eod_id}")
+    if expected_special_tokens is not None:
+        for idx, sp in enumerate(expected_special_tokens):
+            tid = tok.token_to_id(sp)
+            if tid != idx:
+                raise ValueError(f"Tokenizer special token {sp!r} has ID {tid}, expected {idx}")
+    return tok
+
+
 def load_phase3_tokenizer(path: Path) -> Tokenizer:
     """Load a ByteLevel tokenizer with literal special-token encoding enabled."""
-    tok = Tokenizer.from_file(str(path))
-    tok.encode_special_tokens = True
-    return tok
+    return load_verified_tokenizer(path)
 
 
 def collect_exact_utf8_byte_prefix(texts: Iterable[str], max_utf8_bytes: int) -> tuple[list[str], int]:

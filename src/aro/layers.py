@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, final, override
+from typing import TYPE_CHECKING, cast, final, override
 
 import torch
 from torch import nn
+from torch.utils import checkpoint as _ckpt_mod
 
 from aro.geometry import (
     alg_gap_weights,
@@ -55,6 +56,8 @@ from aro.kernels import (
 from aro.nn_utils import TypedLinear, TypedRMSNorm
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
 
 REF_SCALE_WEIGHT = 1e-3
@@ -399,6 +402,159 @@ class MetricGapAttention(nn.Module):
         )
         return u, v_ch.view(batch, seq_len, self.n_heads, self.head_ch, dim)
 
+    _TILED_REF_SEQ_THRESHOLD: int = 2048
+    _TILED_REF_Q_CHUNK: int = 256
+
+    def _tiled_reference_attention(  # noqa: PLR0913, PLR0914, PLR0915, PLR0917
+        self,
+        u: Tensor,
+        v_flat: Tensor,
+        s: Tensor,
+        d_scale_m: Tensor,
+        frame_axes: Tensor,
+        eff_starts: Tensor,
+        starts: Tensor | None,
+        packed_scalar: Tensor | None,
+        work_dtype: torch.dtype,
+        head_params: tuple[Tensor, Tensor, Tensor, Tensor],
+        *,
+        q_chunk: int | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Exact bounded-memory query-tiled FP32/FP64 causal attention reference (`P0-9`).
+
+        Produces mathematically identical forward outputs and exact autograd VJP gradients to the
+        materialized quadratic formula while never materializing `(B, H, L, L)` tensors across
+        layers (`< 2 GiB` saved storage at `L=8,192` vs `~676 GiB` materialized).
+        """
+        eff_q_chunk = self._TILED_REF_Q_CHUNK if q_chunk is None else q_chunk
+        beta_1d, gamma_t_1d, tau_1d, lam_s_1d = head_params
+        batch, _hm, seq_len, _, _ = u.shape
+        r_pos = self.compute_role_shifts(frame_axes, work_dtype)
+        u_w = u.to(work_dtype)
+        u_anchor = anchor_to_starts(u_w, eff_starts, time_dim=2).detach()
+        u_rel = (u_w - u_anchor).flatten(-2)
+        u_sq = u_rel.square().sum(dim=-1)
+        r_sq = (r_pos * r_pos).sum(dim=(-2, -1)).unsqueeze(-1)
+        proj = (u_w * r_pos).sum(dim=(-2, -1))
+        d_scale = d_scale_m.repeat_interleave(2, dim=1)
+
+        sq_w, sk_w, sv = self.scalar_branch.project_qkv_for_flash(s, work_dtype, packed_scalar)
+        sk_anchor = anchor_to_starts(sk_w, eff_starts, time_dim=2).detach()
+        sq_rel = sq_w - sk_anchor
+        sk_rel = sk_w - sk_anchor
+        sq_sq = sq_rel.square().sum(dim=-1)
+        sk_sq = sk_rel.square().sum(dim=-1)
+
+        pos_all = torch.arange(seq_len, device=u.device)
+        gamma_t = gamma_t_1d.view(1, self.n_heads, 1, 1)
+        tau_t = tau_1d.view(1, self.n_heads, 1, 1)
+        lam_scale = lam_s_1d.view(1, self.n_heads, 1, 1)
+        use_ckpt = torch.is_grad_enabled() and not torch.compiler.is_compiling()
+
+        v_chunks: list[Tensor] = []
+        s_chunks: list[Tensor] = []
+        md_chunks: list[Tensor] = []
+        md2_chunks: list[Tensor] = []
+
+        for q0 in range(0, seq_len, eff_q_chunk):
+            q1 = min(seq_len, q0 + eff_q_chunk)
+            pos_q = pos_all[q0:q1]
+            pos_k = pos_all[:q1]
+            starts_q = None if starts is None else starts[:, q0:q1]
+            starts_k = None if starts is None else starts[:, :q1]
+
+            def _tile_step(  # noqa: PLR0913, PLR0914, PLR0917
+                u_q: Tensor,
+                u_k: Tensor,
+                u_q_sq: Tensor,
+                u_k_sq: Tensor,
+                proj_q: Tensor,
+                proj_k: Tensor,
+                r_sq_t: Tensor,
+                d_scale_q: Tensor,
+                sq_q: Tensor,
+                sk_k: Tensor,
+                sq_q_sq: Tensor,
+                sk_k_sq: Tensor,
+                v_k: Tensor,
+                sv_k: Tensor,
+                beta_t: Tensor,
+                gamma_t_v: Tensor,
+                tau_t_v: Tensor,
+                lam_t: Tensor,
+                *,
+                _pos_q: Tensor = pos_q,
+                _pos_k: Tensor = pos_k,
+                _starts_q: Tensor | None = starts_q,
+                _starts_k: Tensor | None = starts_k,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+                q_len = u_q.shape[2]
+                k_len = u_k.shape[2]
+                dot_u = torch.matmul(u_q, u_k.transpose(-1, -2))
+                d2_u = (u_q_sq.unsqueeze(-1) + u_k_sq.unsqueeze(-2) - 2.0 * dot_u).clamp_min(0.0)
+                diag = _pos_q.unsqueeze(1) == _pos_k.unsqueeze(0)
+                d2_u = d2_u.masked_fill(diag.view(1, 1, q_len, k_len), 0.0)
+                shift = 2.0 * (proj_q.unsqueeze(-1) - proj_k.unsqueeze(-2))
+                base = d2_u + r_sq_t
+                d2_pos = (base + shift).clamp_min(0.0)
+                d2_neg = (base - shift).clamp_min(0.0)
+                d2_sem = torch.stack([d2_pos, d2_neg], dim=2).reshape(batch, self.n_heads, q_len, k_len)
+
+                phi = (_pos_q.unsqueeze(1) - _pos_k.unsqueeze(0)).abs().to(work_dtype).view(1, 1, q_len, k_len)
+                d2_total = d2_sem + time_ruler_dist_sq(gamma_t_v, d_scale_q, phi, tau_t_v)
+                d2_hat = safe_div(d2_total, d_scale_q * d_scale_q)
+
+                dot_s = torch.matmul(sq_q, sk_k.transpose(-1, -2))
+                d2_s = (sq_q_sq.unsqueeze(-1) + sk_k_sq.unsqueeze(-2) - 2.0 * dot_s).clamp_min(0.0)
+                d2_hat += lam_t * d2_s
+
+                valid = (_pos_k.unsqueeze(0) <= _pos_q.unsqueeze(1)).view(1, 1, q_len, k_len)
+                if _starts_q is not None and _starts_k is not None:
+                    same = _starts_q[:, None, :, None] == _starts_k[:, None, None, :]
+                    valid = same & valid
+                alpha = self.radial_kernel.weights(d2_hat, valid, beta=beta_t)
+                v_agg_q = torch.matmul(alpha.to(v_k.dtype), v_k)
+                s_agg_q = torch.matmul(alpha.to(sv_k.dtype), sv_k)
+                md_q = (alpha * safe_sqrt(d2_hat)).sum(dim=-1)
+                md2_q = (alpha * d2_hat).sum(dim=-1)
+                return v_agg_q, s_agg_q, md_q, md2_q
+
+            tile_args = (
+                u_rel[:, :, q0:q1],
+                u_rel[:, :, :q1],
+                u_sq[:, :, q0:q1],
+                u_sq[:, :, :q1],
+                proj[:, :, q0:q1],
+                proj[:, :, :q1],
+                r_sq,
+                d_scale[:, :, q0:q1],
+                sq_rel[:, :, q0:q1],
+                sk_rel[:, :, :q1],
+                sq_sq[:, :, q0:q1],
+                sk_sq[:, :, :q1],
+                v_flat[:, :, :q1],
+                sv[:, :, :q1],
+                beta_1d,
+                gamma_t,
+                tau_t,
+                lam_scale,
+            )
+            if use_ckpt:
+                ckpt_fn = cast("Callable[..., tuple[Tensor, Tensor, Tensor, Tensor]]", _ckpt_mod.checkpoint)
+                out_t = ckpt_fn(_tile_step, *tile_args, use_reentrant=False)
+            else:
+                out_t = _tile_step(*tile_args)
+            v_chunks.append(out_t[0])
+            s_chunks.append(out_t[1])
+            md_chunks.append(out_t[2])
+            md2_chunks.append(out_t[3])
+
+        v_agg_flat = torch.cat(v_chunks, dim=2) - v_flat
+        s_agg_heads = torch.cat(s_chunks, dim=2)
+        mean_d = torch.cat(md_chunks, dim=2)
+        mean_d2 = torch.cat(md2_chunks, dim=2)
+        return v_agg_flat, s_agg_heads, mean_d, mean_d2
+
     @override
     def forward(  # noqa: PLR0914
         self,
@@ -464,6 +620,21 @@ class MetricGapAttention(nn.Module):
             if flash_res is not None:
                 s_agg_heads, v_agg_flat, mean_d, mean_d2 = flash_res
                 return self.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
+
+        if not fast_hopper and seq_len >= self._TILED_REF_SEQ_THRESHOLD:
+            v_agg_flat, s_agg_heads, mean_d, mean_d2 = self._tiled_reference_attention(
+                u,
+                v_flat,
+                s,
+                d_scale_m,
+                frame_axes,
+                eff_starts,
+                starts,
+                packed_scalar,
+                work_dtype,
+                (beta_1d, gamma_t_1d, tau_1d, lam_s_1d),
+            )
+            return self.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
 
         d2_unshifted = document_distances(u, None, eff_starts, fast_hopper=fast_hopper)
         r_pos = self.compute_role_shifts(frame_axes, u.dtype)

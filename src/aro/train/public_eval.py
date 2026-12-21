@@ -22,7 +22,6 @@ import hashlib
 import importlib
 import json
 import math
-import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,10 +31,20 @@ import modal
 import numpy as np
 import torch
 
+from aro.data.benchmark_registry import (
+    BENCHMARK_SPECS_BY_TASK,
+    benchmark_registry_sha256,
+    clean_hellaswag_text,
+    format_arc_prompt,
+    format_boolq_prompt,
+    format_hellaswag_prompt,
+    format_piqa_prompt,
+    format_sciq_prompt,
+    validate_benchmark_rows,
+)
 from aro.data.scaling_corpus import (
     atomic_write_json,
-    load_phase3_tokenizer,
-    require_eod_token_id,
+    load_verified_tokenizer,
     token_utf8_byte_lengths,
 )
 from aro.inference import StaticInferenceSession
@@ -162,7 +171,7 @@ def score_long_context(  # noqa: PLR0913
     return tuple(out)
 
 
-DEFAULT_TOKENIZER_REL = "scaling_v4/sota_v4_21b/tokenizer.json"
+DEFAULT_TOKENIZER_REL = "scaling_v5/sota_v5_21b/b01/tokenizer.json"
 DEFAULT_TASKS: tuple[str, ...] = (
     "lambada_openai",
     "hellaswag",
@@ -173,7 +182,7 @@ DEFAULT_TASKS: tuple[str, ...] = (
     "winogrande",
     "wikitext103",
 )
-CACHE_DIR = Path(mt.REMOTE_RUNS_MOUNT) / "public_eval_cache/v2"
+CACHE_DIR = Path(mt.REMOTE_RUNS_MOUNT) / f"public_eval_cache/v3_{benchmark_registry_sha256()[:12]}"
 _FILE_PARENTS = Path(__file__).resolve().parents
 REPO_ROOT = _FILE_PARENTS[3] if len(_FILE_PARENTS) > 3 else Path.cwd()
 RESULTS_DIR = REPO_ROOT / "results/public_evals"
@@ -280,7 +289,14 @@ def load_strict_fp32_master(
             msg = f"checkpoint SHA mismatch: {actual_sha} != {expected_sha256}"
             raise ValueError(msg)
         _ = stream.seek(0)
-        model = load_checkpoint(stream, kind="aro").model
+        ckpt = load_checkpoint(stream, kind="aro")
+        model = ckpt.model
+        summary_raw = ckpt.payload.get("summary")
+        summary = cast("dict[str, object]", summary_raw) if isinstance(summary_raw, dict) else None
+        tok_hash_val = summary.get("tokenizer_hash") if summary is not None else None
+        ckpt_tok_sha = str(tok_hash_val) if tok_hash_val else None
+        corpus_hash_val = summary.get("corpus_manifest_hash") if summary is not None else None
+        ckpt_corpus_sha = str(corpus_hash_val) if corpus_hash_val else None
     for name, tensor in cast("dict[str, torch.Tensor]", model.state_dict()).items():
         if tensor.dtype != torch.float32 or not bool(torch.isfinite(tensor).all()):
             msg = f"non-FP32 or nonfinite weight in {name}"
@@ -291,6 +307,8 @@ def load_strict_fp32_master(
     meta: JsonObject = {
         "checkpoint_sha256": actual_sha,
         "checkpoint_sha256_verified": verified,
+        "checkpoint_tokenizer_sha256": ckpt_tok_sha,
+        "checkpoint_corpus_manifest_hash": ckpt_corpus_sha,
         "frame_contrasts_sha256": hashlib.sha256(frame.numpy().tobytes()).hexdigest(),
         "vocab_size": cfg.vocab_size,
         "n_layers": cfg.n_layers,
@@ -683,26 +701,39 @@ def _evaluate_long_ids(  # noqa: PLR0913
 
 
 def _clean_hellaswag_text(text: str) -> str:
-    cleaned = text.strip()
-    cleaned = cleaned.replace(" [title]", ". ")
-    return re.sub(r"\[.*?\]", "", cleaned).replace("  ", " ")
+    return clean_hellaswag_text(text)
 
 
 def _hf_load_dataset(
-    path: str, name: str | None = None, *, split: str
+    path: str, name: str | None = None, *, split: str, revision: str | None = None
 ) -> Sequence[dict[str, object]]:
     datasets_mod = importlib.import_module("datasets")
     loader = cast(
         "Callable[..., Sequence[dict[str, object]]]", datasets_mod.load_dataset
     )
+    if revision is not None:
+        return (
+            loader(path, split=split, revision=revision)
+            if name is None
+            else loader(path, name, split=split, revision=revision)
+        )
     return (
         loader(path, split=split) if name is None else loader(path, name, split=split)
     )
 
 
+def _load_pinned_task_rows(task: str) -> Sequence[dict[str, object]]:
+    spec = BENCHMARK_SPECS_BY_TASK[task]
+    rows = _hf_load_dataset(
+        spec.hf_repo, spec.hf_config, split=spec.hf_split, revision=spec.hf_revision
+    )
+    validate_benchmark_rows(spec, rows)
+    return rows
+
+
 def _fetch_lambada() -> list[JsonObject]:
     items: list[JsonObject] = []
-    for row in _hf_load_dataset("EleutherAI/lambada_openai", "default", split="test"):
+    for row in _load_pinned_task_rows("lambada_openai"):
         text = str(row["text"]).rstrip()
         cut = text.rfind(" ")
         if cut <= 0:
@@ -714,10 +745,8 @@ def _fetch_lambada() -> list[JsonObject]:
 
 def _fetch_hellaswag() -> list[JsonObject]:
     items: list[JsonObject] = []
-    for row in _hf_load_dataset("Rowan/hellaswag", split="validation"):
-        ctx = _clean_hellaswag_text(
-            f"{row['activity_label']}: {row['ctx_a']} {str(row['ctx_b']).capitalize()}"
-        )
+    for row in _load_pinned_task_rows("hellaswag"):
+        ctx = format_hellaswag_prompt(row)
         endings = cast("Sequence[object]", row["endings"])
         choices = [" " + _clean_hellaswag_text(str(e)) for e in endings]
         items.append(
@@ -729,24 +758,25 @@ def _fetch_hellaswag() -> list[JsonObject]:
 def _fetch_piqa() -> list[JsonObject]:
     return [
         {
-            "prompt": f"Question: {row['goal']!s}\nAnswer:",
+            "prompt": format_piqa_prompt(str(row["goal"])),
             "choices": [" " + str(row["sol1"]), " " + str(row["sol2"])],
             "answer": int(str(row["label"])),
         }
-        for row in _hf_load_dataset("baber/piqa", split="validation")
+        for row in _load_pinned_task_rows("piqa")
     ]
 
 
 def _fetch_arc(subset: str) -> list[JsonObject]:
+    task = "arc_easy" if subset == "ARC-Easy" else "arc_challenge"
     items: list[JsonObject] = []
-    for row in _hf_load_dataset("allenai/ai2_arc", subset, split="test"):
+    for row in _load_pinned_task_rows(task):
         choice_map = cast("dict[str, Sequence[object]]", row["choices"])
         labels = [str(x) for x in choice_map["label"]]
         texts = [str(x) for x in choice_map["text"]]
         ans_key = str(row["answerKey"])
         items.append(
             {
-                "prompt": f"Question: {row['question']!s}\nAnswer:",
+                "prompt": format_arc_prompt(str(row["question"])),
                 "choices": [" " + t for t in texts],
                 "answer": labels.index(ans_key),
             }
@@ -756,10 +786,10 @@ def _fetch_arc(subset: str) -> list[JsonObject]:
 
 def _fetch_sciq() -> list[JsonObject]:
     items: list[JsonObject] = []
-    for row in _hf_load_dataset("allenai/sciq", split="test"):
+    for row in _load_pinned_task_rows("sciq"):
         support = str(row["support"]).lstrip()
         q = str(row["question"])
-        prompt = f"{support}\nQuestion: {q}\nAnswer:"
+        prompt = format_sciq_prompt(support, q)
         choices = [
             " " + str(row["distractor1"]),
             " " + str(row["distractor2"]),
@@ -772,9 +802,7 @@ def _fetch_sciq() -> list[JsonObject]:
 
 def _fetch_winogrande() -> list[JsonObject]:
     items: list[JsonObject] = []
-    for row in _hf_load_dataset(
-        "allenai/winogrande", "winogrande_xl", split="validation"
-    ):
+    for row in _load_pinned_task_rows("winogrande"):
         sent = str(row["sentence"])
         prefix, suffix = sent.split("_", 1)
         opt1 = str(row["option1"])
@@ -793,9 +821,7 @@ def _fetch_winogrande() -> list[JsonObject]:
 def _fetch_wikitext103() -> list[JsonObject]:
     articles: list[str] = []
     buf: list[str] = []
-    for row in _hf_load_dataset(
-        "Salesforce/wikitext", "wikitext-103-raw-v1", split="test"
-    ):
+    for row in _load_pinned_task_rows("wikitext103"):
         line = str(row["text"])
         if line.startswith(" = ") and not line.startswith(" = = ") and buf:
             text = "".join(buf).strip()
@@ -811,6 +837,137 @@ def _fetch_wikitext103() -> list[JsonObject]:
     return [{"text": a} for a in articles]
 
 
+def _fetch_boolq() -> list[JsonObject]:
+    return [
+        {
+            "prompt": format_boolq_prompt(str(row["passage"]), str(row["question"])),
+            "choices": [" no", " yes"],
+            "answer": 1 if bool(row["answer"]) else 0,
+        }
+        for row in _load_pinned_task_rows("boolq")
+    ]
+
+
+@torch.no_grad()
+def evaluate_capability_panel(  # noqa: PLR0912, PLR0914, PLR0915
+    model: AROLanguageModel,
+    records: Sequence[JsonObject],
+    *,
+    eod_id: int = 0,
+    required_kinds: Sequence[str] | None = None,
+) -> JsonObject:
+    """Score a v5 `eval/{dev,final}_capability.jsonl` panel in strict FP32 with exact masks.
+
+    Computes separate exact FP64 NLL over `control_mask`, `assistant_payload_mask`, and `middle_mask`
+    (validated for agreement on `fim_psm`), rejecting empty/unscorable panels cleanly.
+    """
+    if not records:
+        raise ValueError("Capability panel records must be non-empty")
+    was_training = model.training
+    _ = model.eval()
+    dev = module_device(model)
+    max_len = model.cfg.max_seq_len
+    by_kind: dict[str, dict[str, float]] = {}
+    tot_ctrl_nll = 0.0
+    tot_ctrl_cnt = 0
+    tot_pay_nll = 0.0
+    tot_pay_cnt = 0
+    scored_records = 0
+    skipped_overlength = 0
+    try:
+        with model.eager_mode():
+            for row in records:
+                kind = str(row["kind"])
+                body = [int(str(x)) for x in cast("Sequence[object]", row["body_ids"])]
+                ctrl = [bool(x) for x in cast("Sequence[object]", row["control_mask"])]
+                pay = [bool(x) for x in cast("Sequence[object]", row["assistant_payload_mask"])]
+                if len(body) + 1 > max_len:
+                    skipped_overlength += 1
+                    continue
+                if len(ctrl) != len(body) or len(pay) != len(body):
+                    raise ValueError(f"Capability panel mask length mismatch for kind={kind!r}")
+                if kind == "fim_psm":
+                    if "middle_mask" not in row:
+                        raise ValueError("Capability panel fim_psm record missing mandatory middle_mask")
+                    mid = [bool(x) for x in cast("Sequence[object]", row["middle_mask"])]
+                    if len(mid) != len(body):
+                        raise ValueError("Capability panel fim_psm middle_mask length mismatch")
+                    if mid != pay:
+                        raise ValueError(
+                            "Capability panel fim_psm middle_mask disagrees with assistant_payload_mask"
+                        )
+                    pay = mid
+                # Prefix with EOD seed `0` and close with EOD `0`, matching exact v5 atomic window!
+                seq = torch.tensor([[eod_id, *body, eod_id]], dtype=torch.long, device=dev)
+                inputs, targets = seq[:, :-1], seq[:, 1:]
+                lp = lm_log_probs(model, inputs)
+                tok_nll = -lp.gather(-1, targets.unsqueeze(-1)).squeeze(-1).squeeze(0).to(torch.float64)
+                c_mask = torch.tensor([*ctrl, True], dtype=torch.bool, device=dev)
+                p_mask = torch.tensor([*pay, False], dtype=torch.bool, device=dev)
+                packed_cpu = torch.stack(
+                    (
+                        torch.where(c_mask, tok_nll, 0.0).sum(),
+                        c_mask.sum().to(torch.float64),
+                        torch.where(p_mask, tok_nll, 0.0).sum(),
+                        p_mask.sum().to(torch.float64),
+                    )
+                ).cpu()
+                c_nll = float(packed_cpu[0].item())
+                c_cnt = round(float(packed_cpu[1].item()))
+                p_nll = float(packed_cpu[2].item())
+                p_cnt = round(float(packed_cpu[3].item()))
+                if not (math.isfinite(c_nll) and math.isfinite(p_nll)):
+                    raise RuntimeError(f"Non-finite capability panel NLL on kind={kind!r}")
+                scored_records += 1
+                tot_ctrl_nll += c_nll
+                tot_ctrl_cnt += c_cnt
+                tot_pay_nll += p_nll
+                tot_pay_cnt += p_cnt
+                acc = by_kind.setdefault(
+                    kind, {"count": 0.0, "ctrl_nll": 0.0, "ctrl_cnt": 0.0, "pay_nll": 0.0, "pay_cnt": 0.0}
+                )
+                acc["count"] += 1.0
+                acc["ctrl_nll"] += c_nll
+                acc["ctrl_cnt"] += float(c_cnt)
+                acc["pay_nll"] += p_nll
+                acc["pay_cnt"] += float(p_cnt)
+    finally:
+        _ = model.train(was_training)
+
+    if scored_records == 0 or tot_ctrl_cnt == 0 or tot_pay_cnt == 0:
+        raise ValueError(
+            f"Capability panel had zero scorable tokens (scored={scored_records}/{len(records)}, "
+            + f"skipped_overlength={skipped_overlength}, max_len={max_len}, "
+            + f"ctrl={tot_ctrl_cnt}, payload={tot_pay_cnt})"
+        )
+    if required_kinds is not None:
+        missing_k = [k for k in required_kinds if k not in by_kind or by_kind[k]["pay_cnt"] <= 0]
+        if missing_k:
+            raise ValueError(f"Capability panel missing scorable required kinds: {missing_k}")
+
+    per_kind_out: dict[str, JsonObject] = {}
+    for kind, acc in sorted(by_kind.items()):
+        c_mean = acc["ctrl_nll"] / max(1.0, acc["ctrl_cnt"])
+        p_mean = acc["pay_nll"] / max(1.0, acc["pay_cnt"])
+        per_kind_out[kind] = {
+            "count": int(acc["count"]),
+            "control_nll": round(c_mean, 6),
+            "control_tokens": int(acc["ctrl_cnt"]),
+            "payload_nll": round(p_mean, 6),
+            "payload_tokens": int(acc["pay_cnt"]),
+        }
+    return {
+        "count": len(records),
+        "scored_count": scored_records,
+        "skipped_overlength": skipped_overlength,
+        "control_nll": round(tot_ctrl_nll / float(tot_ctrl_cnt), 6),
+        "control_tokens": tot_ctrl_cnt,
+        "payload_nll": round(tot_pay_nll / float(tot_pay_cnt), 6),
+        "payload_tokens": tot_pay_cnt,
+        "by_kind": per_kind_out,
+    }
+
+
 _TASK_FETCHERS: dict[str, Callable[[], list[JsonObject]]] = {
     "lambada_openai": _fetch_lambada,
     "hellaswag": _fetch_hellaswag,
@@ -820,6 +977,7 @@ _TASK_FETCHERS: dict[str, Callable[[], list[JsonObject]]] = {
     "sciq": _fetch_sciq,
     "winogrande": _fetch_winogrande,
     "wikitext103": _fetch_wikitext103,
+    "boolq": _fetch_boolq,
 }
 
 
@@ -852,9 +1010,18 @@ def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], s
     return items, sha
 
 
-def _load_pg19(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], str]:
-    """Require tokenizer provenance for pretokenized books, even at equal vocab size."""
-    items = cast("list[JsonObject]", json.loads(path.read_bytes()))
+def load_pg19_eval(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], str]:
+    """Load pretokenized PG-19 books and verify matching `tokenizer_sha256`."""
+    raw_obj = cast("object", json.loads(path.read_bytes()))
+    if isinstance(raw_obj, dict):
+        d = cast("dict[str, object]", raw_obj)
+        if str(d.get("tokenizer_sha256", "")) != tokenizer_sha:
+            raise ValueError("v5 PG-19 eval artifact tokenizer_sha256 mismatch")
+        items = cast("list[JsonObject]", d.get("docs", []))
+        if not items:
+            raise ValueError("v5 PG-19 eval artifact contains no documents")
+        return items, hashlib.sha256(path.read_bytes()).hexdigest()
+    items = cast("list[JsonObject]", raw_obj)
     manifest = path.with_name("manifest.json")
     metadata = (
         cast("JsonObject", json.loads(manifest.read_bytes()))
@@ -868,6 +1035,9 @@ def _load_pg19(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], str]:
         msg = "PG-19 requires matching tokenizer_sha256 in manifest.json or each book"
         raise ValueError(msg)
     return items, stable_digest(items)
+
+
+_load_pg19 = load_pg19_eval
 
 
 def _require_cuda() -> torch.device:
@@ -923,25 +1093,23 @@ def _score_single_task(
 
 
 def _load_verified_tokenizer(
-    tokenizer_rel: str, expected_vocab: int, *, expected_eod_id: int | None = None
+    tokenizer_rel: str,
+    expected_vocab: int,
+    *,
+    expected_eod_id: int | None = None,
+    expected_sha256: str | None = None,
 ) -> tuple[Tokenizer, str]:
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
     tok_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
-    if (
-        tokenizer_rel == "scaling_v3/tokenizer_p3_fineweb_4096.json"
-        and tok_sha != FINEWEB_BLOCK_ZERO.tokenizer_sha256
-    ):
-        msg = "unexpected pinned FineWeb tokenizer SHA"
-        raise ValueError(msg)
-    tok = load_phase3_tokenizer(tok_path)
-    if tok.get_vocab_size() != expected_vocab:
-        msg = f"tokenizer vocab {tok.get_vocab_size()} != model vocab {expected_vocab}"
-        raise ValueError(msg)
-    if expected_eod_id is not None:
-        tok_eod = require_eod_token_id(tok)
-        if tok_eod != expected_eod_id:
-            msg = f"tokenizer EOD id {tok_eod} != model eod_token_id {expected_eod_id}"
-            raise ValueError(msg)
+    pinned_sha = expected_sha256
+    if tokenizer_rel == "scaling_v3/tokenizer_p3_fineweb_4096.json":
+        pinned_sha = pinned_sha or FINEWEB_BLOCK_ZERO.tokenizer_sha256
+    tok = load_verified_tokenizer(
+        tok_path,
+        expected_sha256=pinned_sha,
+        expected_vocab_size=expected_vocab,
+        expected_eod_id=expected_eod_id,
+    )
     return tok, tok_sha
 
 
@@ -974,8 +1142,13 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
         str(request["checkpoint_sha256"]),
         dev,
     )
+    ckpt_tok_sha_raw = model_meta.get("checkpoint_tokenizer_sha256")
+    ckpt_tok_sha = str(ckpt_tok_sha_raw) if ckpt_tok_sha_raw else None
     tok, tok_sha = _load_verified_tokenizer(
-        tokenizer_rel, model.cfg.vocab_size, expected_eod_id=model.cfg.eod_token_id
+        tokenizer_rel,
+        model.cfg.vocab_size,
+        expected_eod_id=model.cfg.eod_token_id,
+        expected_sha256=ckpt_tok_sha,
     )
 
     results: dict[str, JsonObject] = {}
@@ -989,13 +1162,35 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
         aro_runtime_mode("reference"),
         torch.autocast("cuda", enabled=False),
     ):
+        tok_path_abs = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
+        man_path_abs = tok_path_abs.parent / "manifest.json"
+        is_v5_release = False
+        if man_path_abs.is_file():
+            man_raw = cast("dict[str, object]", json.loads(man_path_abs.read_text(encoding="utf-8")))
+            is_v5_release = man_raw.get("schema") == "sota_v5"
         for task in cast("list[str]", request["tasks"]):
             t_task = time.monotonic()
             if task == "pg19":
-                items, sha = _load_pg19(
-                    Path(mt.REMOTE_DATA_MOUNT) / "scaling_v1/pg19_eval/long_docs.json",
-                    tok_sha,
+                pg19_rel = str(
+                    request.get(
+                        "pg19_path",
+                        str(Path(tokenizer_rel).parent / "eval/pg19_eval.json")
+                        if is_v5_release
+                        else "scaling_v1/pg19_eval/long_docs.json",
+                    )
                 )
+                items, sha = _load_pg19(Path(mt.REMOTE_DATA_MOUNT) / pg19_rel, tok_sha)
+            elif task in {"dev_capability", "final_capability"}:
+                cap_path = tok_path_abs.parent / "eval" / f"{task}.jsonl"
+                raw_lines = [ln for ln in cap_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                cap_rows = [cast("JsonObject", json.loads(ln)) for ln in raw_lines]
+                task_shas[task] = hashlib.sha256(cap_path.read_bytes()).hexdigest()
+                subset = cap_rows[:max_examples] if max_examples > 0 else cap_rows
+                results[task] = evaluate_capability_panel(
+                    model, subset, eod_id=model.cfg.eod_token_id or 0
+                )
+                results[task]["elapsed_s"] = round(time.monotonic() - t_task, 2)
+                continue
             else:
                 items, sha = _load_or_cache_task(task, CACHE_DIR)
             task_shas[task] = sha

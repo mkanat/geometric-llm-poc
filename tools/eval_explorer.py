@@ -39,8 +39,10 @@ type JsonObject = dict[str, object]
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_RESULTS_DIR = _REPO_ROOT / "results/public_evals"
 _DEFAULT_ARO_CKPT = _REPO_ROOT / "tmp/aro_3b_cooled.pt"
+_DEFAULT_ARO717_CKPT = _REPO_ROOT / "tmp/aro_717m_7b_cooled.pt"
 _DEFAULT_OLMO3_CKPT = _REPO_ROOT / "tmp/olmo3_3b_cooled.pt"
 _DEFAULT_TOKENIZER = _REPO_ROOT / "tmp/sota_v4_tokenizer.json"
+_DEFAULT_V5_TOKENIZER = _REPO_ROOT / "tmp/sota_v5_tokenizer.json"
 _UI_HTML_PATH = Path(__file__).resolve().with_name("eval_explorer_ui.html")
 
 _PRIMARY_METRIC_BY_TASK: dict[str, str] = {
@@ -51,6 +53,7 @@ _PRIMARY_METRIC_BY_TASK: dict[str, str] = {
     "arc_challenge": "norm",
     "sciq": "raw",
     "winogrande": "raw",
+    "boolq": "raw",
     "wikitext103": "bpb",
 }
 
@@ -62,6 +65,7 @@ _TASK_ORDER: tuple[str, ...] = (
     "arc_challenge",
     "piqa",
     "hellaswag",
+    "boolq",
     "wikitext103",
 )
 
@@ -191,11 +195,13 @@ class EvalStore:
         return sorted(self._runs)
 
     def default_pair(self) -> tuple[str, str]:
-        """Pick default Model A / Model B runs (preferring ARO 3B vs OLMo 3)."""
+        """Pick default Model A / Model B runs (preferring newest ARO 717M vs OLMo 3)."""
         ids = self.run_ids
         if not ids:
             return "", ""
-        aro = next((r for r in ids if "aro" in r and "3b" in r), ids[0])
+        aro = next((r for r in ids if "aro717" in r), None) or next(
+            (r for r in ids if "aro" in r and "3b" in r), ids[0]
+        )
         olmo = next((r for r in ids if "olmo3" in r and r != aro), "")
         if not olmo and len(ids) > 1:
             olmo = next(r for r in ids if r != aro)
@@ -231,8 +237,40 @@ class EvalStore:
         if not gen_path.is_file():
             return {"available": False, "items": []}
         raw = cast("dict[str, object]", json.loads(gen_path.read_text(encoding="utf-8")))
+        base_items = [dict(it) for it in cast("list[dict[str, object]]", raw.get("items", []))]
+        g717_path = self.results_dir / "generations_aro717.json"
+        if g717_path.is_file():
+            g717 = cast("dict[str, object]", json.loads(g717_path.read_text(encoding="utf-8")))
+            by_id = {
+                str(it["id"]): it
+                for it in cast("list[dict[str, object]]", g717.get("items", []))
+            }
+            seen: set[str] = set()
+            for it in base_items:
+                iid = str(it["id"])
+                seen.add(iid)
+                if iid in by_id:
+                    ni = by_id[iid]
+                    g_obj = cast("dict[str, object]", ni["greedy"])
+                    s_obj = cast("dict[str, object]", ni["sampled"])
+                    it["aro717"] = {"greedy": str(g_obj["text"]), "sampled": str(s_obj["text"])}
+            for ni in cast("list[dict[str, object]]", g717.get("items", [])):
+                iid = str(ni["id"])
+                if iid not in seen:
+                    g_obj = cast("dict[str, object]", ni["greedy"])
+                    s_obj = cast("dict[str, object]", ni["sampled"])
+                    base_items.append(
+                        {
+                            "id": iid,
+                            "category": ni["category"],
+                            "title": ni["title"],
+                            "prompt": ni["prompt"],
+                            "reference": None,
+                            "aro717": {"greedy": str(g_obj["text"]), "sampled": str(s_obj["text"])},
+                        }
+                    )
         items_out: list[JsonObject] = []
-        for item in cast("list[dict[str, object]]", raw.get("items", [])):
+        for item in base_items:
             key = f"gen:{item['id']}"
             items_out.append({**item, "key": key, "audit": self._audit.get(key)})
         return {**raw, "available": True, "items": items_out}
@@ -462,8 +500,15 @@ class LocalAROGenerator:
         """Whether both the local ARO checkpoint and tokenizer exist on disk."""
         return self.ckpt_path.is_file() and self.tokenizer_path.is_file()
 
-    def generate(
-        self, prompt: str, *, max_new_tokens: int, temperature: float, top_k: int, seed: int
+    def generate(  # noqa: PLR0913, PLR0914
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        top_k: int,
+        seed: int,
+        chat_mode: bool = False,
     ) -> JsonObject:
         """Generate a continuation from the local ARO checkpoint on CPU."""
         if not self.available:
@@ -472,17 +517,40 @@ class LocalAROGenerator:
             )
         import torch  # noqa: PLC0415
 
-        from aro.data.scaling_corpus import load_phase3_tokenizer  # noqa: PLC0415
+        from aro.data.chat_format import (  # noqa: PLC0415
+            EOD_ID,
+            IM_END_ID,
+            ChatTurn,
+            render_generation_prefix,
+        )
+        from aro.data.scaling_corpus import load_verified_tokenizer  # noqa: PLC0415
         from aro.models.checkpoint import load_checkpoint  # noqa: PLC0415
 
         with self._lock:
             if self._model is None or self._tok is None:
-                self._tok = load_phase3_tokenizer(self.tokenizer_path)
-                self._model = load_checkpoint(self.ckpt_path, kind="aro").model.eval()
+                loaded = load_checkpoint(self.ckpt_path, kind="aro")
+                self._model = loaded.model.eval()
+                summary = loaded.payload.get("summary")
+                ckpt_tok_sha = (
+                    str(cast("dict[str, object]", summary)["tokenizer_hash"])
+                    if isinstance(summary, dict) and cast("dict[str, object]", summary).get("tokenizer_hash")
+                    else None
+                )
+                self._tok = load_verified_tokenizer(
+                    self.tokenizer_path,
+                    expected_sha256=ckpt_tok_sha,
+                    expected_vocab_size=self._model.cfg.vocab_size,
+                    expected_eod_id=self._model.cfg.eod_token_id,
+                )
             tok = self._tok
             model = self._model
             assert model is not None  # noqa: S101
-            p_ids = tok.encode(prompt, add_special_tokens=False).ids
+            if chat_mode:
+                p_ids = list(render_generation_prefix(tok, (ChatTurn(role="user", content=prompt),)))
+                stop_ids = {EOD_ID, IM_END_ID}
+            else:
+                p_ids = tok.encode(prompt, add_special_tokens=False).ids
+                stop_ids = {EOD_ID}
             if not p_ids:
                 raise ValueError("Prompt must contain at least one token.")
             max_len = model.cfg.max_seq_len
@@ -500,14 +568,18 @@ class LocalAROGenerator:
                 )
             elapsed = max(1e-6, time.perf_counter() - t0)
             cont_ids = [int(t.item()) for t in out[0, inp.shape[1] :]]
-            stopped_eod = 0 in cont_ids
-            if stopped_eod:
-                cont_ids = cont_ids[: cont_ids.index(0)]
+            stop_tok: int | None = None
+            for idx, tid in enumerate(cont_ids):
+                if tid in stop_ids:
+                    stop_tok = tid
+                    cont_ids = cont_ids[:idx]
+                    break
             return {
                 "prompt": prompt,
                 "completion": tok.decode(cont_ids),
                 "tokens": len(cont_ids),
-                "stopped_on_eod": stopped_eod,
+                "stopped_on_eod": stop_tok is not None,
+                "stop_token_id": stop_tok,
                 "elapsed_s": round(elapsed, 2),
                 "tok_per_s": round(len(cont_ids) / elapsed, 1),
             }
@@ -539,9 +611,9 @@ class LocalOLMo3Generator:
                 f"Local OLMo 3 checkpoint ({self.ckpt_path}) or tokenizer ({self.tokenizer_path}) not found."
             )
         import torch  # noqa: PLC0415
-        from tokenizers import Tokenizer  # noqa: PLC0415
         from torch.nn import functional as fn  # noqa: PLC0415
 
+        from aro.data.scaling_corpus import load_verified_tokenizer  # noqa: PLC0415
         from aro.nn_utils import sample_from_probs  # noqa: PLC0415
 
         def rms(x: Tensor, w: Tensor) -> Tensor:
@@ -557,12 +629,34 @@ class LocalOLMo3Generator:
 
         with self._lock:
             if self._sd is None or self._tok is None:
-                self._tok = Tokenizer.from_file(str(self.tokenizer_path))
                 ckpt = cast(
                     "dict[str, object]",
                     torch.load(self.ckpt_path, map_location="cpu", weights_only=True),
                 )
+                ckpt_tok_sha = (
+                    str(ckpt["tokenizer_sha256"])
+                    if ckpt.get("tokenizer_sha256")
+                    else (str(ckpt["tokenizer_hash"]) if ckpt.get("tokenizer_hash") else None)
+                )
                 self._sd = cast("dict[str, Tensor]", ckpt["model_state"])
+                emb_w = self._sd.get("model.embed_tokens.weight")
+                exp_v = int(emb_w.shape[0]) if emb_w is not None else None
+                adj_man = self.tokenizer_path.parent / "manifest.json"
+                adj_is_v5 = adj_man.is_file() and (
+                    cast("dict[str, object]", json.loads(adj_man.read_text(encoding="utf-8"))).get("schema")
+                    == "sota_v5"
+                )
+                is_v5 = exp_v == 49_152 or adj_is_v5
+                if is_v5 and not ckpt_tok_sha:
+                    raise ValueError("v5 OLMo checkpoint missing mandatory tokenizer_hash provenance")
+                from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
+
+                self._tok = load_verified_tokenizer(
+                    self.tokenizer_path,
+                    expected_sha256=ckpt_tok_sha,
+                    expected_vocab_size=exp_v,
+                    expected_special_tokens=V5_SPECIAL_TOKENS if is_v5 else None,
+                )
             tok = self._tok
             sd = self._sd
             p_ids = tok.encode(prompt, add_special_tokens=False).ids
@@ -654,9 +748,44 @@ class LocalOLMo3Generator:
             }
 
 
+def _run_generate_request(
+    raw: dict[str, object],
+    aro717_gen: LocalAROGenerator,
+    aro_gen: LocalAROGenerator,
+    olmo_gen: LocalOLMo3Generator,
+) -> JsonObject:
+    prompt = str(raw.get("prompt", ""))
+    which = str(raw.get("model", "aro717"))
+    max_new = int(cast("int", raw.get("max_new_tokens", 160)))
+    temp = float(cast("float", raw.get("temperature", 0.7)))
+    top_k = int(cast("int", raw.get("top_k", 40)))
+    seed = int(cast("int", raw.get("seed", 42)))
+    chat_mode = bool(raw.get("chat_mode"))
+    out_res: JsonObject = {"prompt": prompt, "chat_mode": chat_mode}
+    if which in {"aro717", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
+        out_res["aro717"] = aro717_gen.generate(
+            prompt,
+            max_new_tokens=max_new,
+            temperature=temp,
+            top_k=top_k,
+            seed=seed,
+            chat_mode=chat_mode,
+        )
+    if which in {"aro", "both", "aro717_vs_aro", "all"}:
+        out_res["aro"] = aro_gen.generate(
+            prompt, max_new_tokens=max_new, temperature=temp, top_k=top_k, seed=seed
+        )
+    if which in {"olmo3", "both", "aro717_vs_olmo3", "all"}:
+        out_res["olmo3"] = olmo_gen.generate(
+            prompt, max_new_tokens=max_new, temperature=temp, top_k=top_k, seed=seed
+        )
+    return out_res
+
+
 def _make_handler(
     store: EvalStore,
     ui_html_path: Path,
+    aro717_gen: LocalAROGenerator,
     aro_gen: LocalAROGenerator,
     olmo_gen: LocalOLMo3Generator,
 ) -> type[BaseHTTPRequestHandler]:
@@ -695,6 +824,7 @@ def _make_handler(
                         "default_run_b": def_b,
                         "tasks": store.tasks_for(def_a),
                         "audit_tags": list(AUDIT_TAGS),
+                        "playground_aro717_available": aro717_gen.available,
                         "playground_aro_available": aro_gen.available,
                         "playground_olmo3_available": olmo_gen.available,
                     }
@@ -748,22 +878,8 @@ def _make_handler(
                 self._send_json({"ok": True, "record": rec})
                 return
             if parsed.path == "/api/generate":
-                prompt = str(raw.get("prompt", ""))
-                which = str(raw.get("model", "both"))
-                max_new = int(cast("int", raw.get("max_new_tokens", 160)))
-                temp = float(cast("float", raw.get("temperature", 0.7)))
-                top_k = int(cast("int", raw.get("top_k", 40)))
-                seed = int(cast("int", raw.get("seed", 42)))
                 try:
-                    out_res: JsonObject = {"prompt": prompt}
-                    if which in {"aro", "both"}:
-                        out_res["aro"] = aro_gen.generate(
-                            prompt, max_new_tokens=max_new, temperature=temp, top_k=top_k, seed=seed
-                        )
-                    if which in {"olmo3", "both"}:
-                        out_res["olmo3"] = olmo_gen.generate(
-                            prompt, max_new_tokens=max_new, temperature=temp, top_k=top_k, seed=seed
-                        )
+                    out_res = _run_generate_request(raw, aro717_gen, aro_gen, olmo_gen)
                 except (FileNotFoundError, ValueError) as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
@@ -778,35 +894,34 @@ def main() -> None:
     """Launch the local Eval Explorer HTTP server."""
     parser = argparse.ArgumentParser(description="Interactive Eval Explorer for public benchmark traces.")
     _ = parser.add_argument("--results-dir", type=Path, default=_DEFAULT_RESULTS_DIR)
+    _ = parser.add_argument("--aro717-checkpoint", type=Path, default=_DEFAULT_ARO717_CKPT)
     _ = parser.add_argument("--aro-checkpoint", type=Path, default=_DEFAULT_ARO_CKPT)
     _ = parser.add_argument("--olmo3-checkpoint", type=Path, default=_DEFAULT_OLMO3_CKPT)
     _ = parser.add_argument("--tokenizer", type=Path, default=_DEFAULT_TOKENIZER)
+    _ = parser.add_argument("--v5-tokenizer", type=Path, default=_DEFAULT_V5_TOKENIZER)
     _ = parser.add_argument("--host", default="127.0.0.1")
     _ = parser.add_argument("--port", type=int, default=8765)
     _ = parser.add_argument("--open", action="store_true", help="Open the UI in your default browser.")
     args = parser.parse_args()
 
-    results_dir = cast("Path", args.results_dir)
-    aro_ckpt = cast("Path", args.aro_checkpoint)
-    olmo3_ckpt = cast("Path", args.olmo3_checkpoint)
-    tok_path = cast("Path", args.tokenizer)
+    store = EvalStore(cast("Path", args.results_dir))
+    if not store.run_ids:
+        raise SystemExit(
+            f"No predictions.jsonl.gz files found under {store.results_dir}. "
+            + "Run public_eval.py or modal_train_olmo3.py with --save-predictions first."
+        )
+    aro717_gen = LocalAROGenerator(cast("Path", args.aro717_checkpoint), cast("Path", args.v5_tokenizer))
+    aro_gen = LocalAROGenerator(cast("Path", args.aro_checkpoint), cast("Path", args.tokenizer))
+    olmo_gen = LocalOLMo3Generator(cast("Path", args.olmo3_checkpoint), cast("Path", args.tokenizer))
     host = cast("str", args.host)
     port = cast("int", args.port)
     open_browser = cast("bool", args.open)
-
-    store = EvalStore(results_dir)
-    if not store.run_ids:
-        raise SystemExit(
-            f"No predictions.jsonl.gz files found under {results_dir}. "
-            + "Run public_eval.py or modal_train_olmo3.py with --save-predictions first."
-        )
-    aro_gen = LocalAROGenerator(aro_ckpt, tok_path)
-    olmo_gen = LocalOLMo3Generator(olmo3_ckpt, tok_path)
-    server = ThreadingHTTPServer((host, port), _make_handler(store, _UI_HTML_PATH, aro_gen, olmo_gen))
+    server = ThreadingHTTPServer((host, port), _make_handler(store, _UI_HTML_PATH, aro717_gen, aro_gen, olmo_gen))
     url = f"http://{host}:{port}/"
     _ = sys.stdout.write(
         f"[eval_explorer] Loaded {len(store.run_ids)} run(s): {', '.join(store.run_ids)}\n"
-        + f"[eval_explorer] Live CPU playground: ARO={'ready' if aro_gen.available else 'unavailable'}, "
+        + f"[eval_explorer] Live CPU playground: ARO717={'ready' if aro717_gen.available else 'unavailable'}, "
+        + f"ARO150={'ready' if aro_gen.available else 'unavailable'}, "
         + f"OLMo3={'ready' if olmo_gen.available else 'unavailable'}\n"
         + f"[eval_explorer] Serving at {url} (Ctrl-C to stop)\n"
     )

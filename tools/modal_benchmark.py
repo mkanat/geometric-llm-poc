@@ -14,16 +14,16 @@ Usage:
 from __future__ import annotations
 
 import gc
-import hashlib
 import json
 import math
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import modal
 import torch
+from torch.utils import checkpoint as _ckpt_mod
 
 from aro.data.scaling_corpus import verify_corpus_manifest
 from aro.geometry import alg_gap_nll, build_emergent_spatial_frame, frame_role_axes
@@ -37,7 +37,7 @@ from aro.kernels import (
     reset_triton_launch_counts,
     triton_kernels_available,
 )
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.aro_lm import AROLanguageModel
 from aro.nn_utils import (
     ModelOptimizerConfig,
     adamw_is_fused,
@@ -48,8 +48,10 @@ from aro.nn_utils import (
     seed_all,
 )
 from aro.train import modal_train as mt
+from aro.train.sota_717m import ARCH_717M_SPECS, build_717m_aro_cfg
 from aro.train.train_lm import (
     CudaGraphStepRunner,
+    StridedBlockReader,
     load_block_manifest,
     load_token_tensor,
     measure_lm_sim_invariance,
@@ -60,67 +62,140 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from aro.kernels import FP8Mode
+    from aro.models.aro_lm import AROLMConfig
+    from aro.train.sota_717m import Arch717MName
 
-_DEFAULT_OUT = "tmp/benchmark_reports/h100_v49k/report.json"
+_DEFAULT_OUT = "tmp/benchmark_reports/h100_717m_v5/report.json"
 _DEFAULT_VOCAB = 49152
 _H100_BF16_PEAK_TFLOPS = 989.0
 
-_DEFAULT_SHARDS: tuple[tuple[int, int, tuple[int, ...]], ...] = (
-    (150, 32768, (128, 512, 1024, 2048)),
-    (350, 16384, (128, 512, 1024, 2048)),
-    (350, 32768, (128, 512, 1024, 2048)),
-    (150, 65536, (512, 2048)),
-    (350, 65536, (512, 2048)),
+# Production 717M Arm C pilot qualification shards (q=16,384, L=512 & L=2048, GA=4 & GA=8 for ALL 3 arms).
+_DEFAULT_PILOT_SHARDS: tuple[tuple[str, int, tuple[int, ...]], ...] = (
+    ("717m_pilot_c6", 65_536, (512, 2048)),
+    ("717m_pilot_c8", 65_536, (512, 2048)),
+    ("717m_pilot_14l", 65_536, (512, 2048)),
+    ("717m_pilot_c6", 131_072, (512, 2048)),
+    ("717m_pilot_c8", 131_072, (512, 2048)),
+    ("717m_pilot_14l", 131_072, (512, 2048)),
 )
+_PILOT_TO_ARCH: dict[str, Arch717MName] = {
+    "717m_pilot_c6": "c6",
+    "717m_pilot_c8": "c8",
+    "717m_pilot_14l": "14l",
+    "c6": "c6",
+    "c8": "c8",
+    "14l": "14l",
+}
 
 app = modal.App("aro-gpu-benchmark")
 _image = mt.build_modal_image()
 _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=False)
 
 
-def _aligned_cfg(size: int, length: int, vocab: int, eod: int) -> AROLMConfig:
-    depth, width, hidden = (14, 768, 2688) if size == 150 else (20, 1024, 3840)
-    return AROLMConfig(
-        vocab_size=vocab,
-        eod_token_id=eod,
-        max_seq_len=length,
-        num_channels=6,
-        spatial_dim=128,
-        emergent_frame_dim=128,
-        n_layers=depth,
-        n_heads=4,
-        scalar_dim=width,
-        scalar_ffn_hidden_dims=(hidden,) * depth,
-        scalar_metric_head_dims=(width // 8,) * depth,
-        attn_log2_power=4,
-        readout_log2_power=7,
-    )
+def _pilot_cfg(pilot_name: str, length: int, vocab: int, eod: int) -> AROLMConfig:
+    """Build the exact production 717M architecture shared with `modal_train_sota.py`."""
+    if pilot_name not in _PILOT_TO_ARCH:
+        raise ValueError(
+            f"Unknown 717M pilot {pilot_name!r}; expected one of {sorted(_PILOT_TO_ARCH)}"
+        )
+    arch = ARCH_717M_SPECS[_PILOT_TO_ARCH[pilot_name]]
+    return build_717m_aro_cfg(arch, vocab_size=vocab, eod_token_id=eod, max_seq_len=max(2048, length))
 
 
-def _load_data(corpus_subdir: str, vocab: int, *, phase: str = "main") -> tuple[torch.Tensor, int]:
+def _load_data(
+    corpus_subdir: str, vocab: int, *, phase: str = "main"
+) -> tuple[torch.Tensor | StridedBlockReader, int]:
     if corpus_subdir:
         root = Path(mt.REMOTE_DATA_MOUNT) / corpus_subdir
         is_sharded = (root / "main" / "blocks.json").is_file() or (root / "blocks.json").is_file()
-        resolved_phase = ("extension" if phase == "extension" else "main") if is_sharded else "auto"
-        manifest = verify_corpus_manifest(root, phase=resolved_phase)
+        resolved_phase: Literal["auto", "main", "extension", "long_extension"] = (
+            cast("Literal['main', 'extension', 'long_extension']", phase)
+            if is_sharded and phase in {"main", "extension", "long_extension"}
+            else "auto"
+        )
+        require_v5 = corpus_subdir.startswith("scaling_v5/") or vocab == 49_152
+        manifest = verify_corpus_manifest(
+            root,
+            phase=resolved_phase,
+            require_schema="sota_v5" if require_v5 else "any",
+        )
         if manifest.vocab_size != vocab or not 0 <= manifest.eod_token_id < vocab:
             raise ValueError(f"Expected a V={vocab} packed corpus and valid EOD ID")
         if manifest.sharded:
+            # Use the exact shared production `StridedBlockReader` so GA4/GA8 reads match production bit-for-bit (`P1-J`)!
             block_manifest = load_block_manifest(root / manifest.train.filename)
-            block = block_manifest.blocks[0]
-            data_path = root / block.filename
-            if data_path.stat().st_size != torch.uint16.itemsize * block.token_count:
-                raise ValueError(f"Block 0 length mismatch at {data_path}")
-            with data_path.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != block.binary_sha256:
-                    raise ValueError(f"Block 0 SHA-256 mismatch at {data_path}")
-            return load_token_tensor(data_path, token_dtype="uint16"), manifest.eod_token_id  # noqa: S106
+            return StridedBlockReader(root, block_manifest), manifest.eod_token_id
         data_path = root / manifest.train.filename
         return load_token_tensor(data_path, token_dtype=manifest.token_dtype), manifest.eod_token_id
     gen = torch.Generator().manual_seed(43)
     ids = torch.randint(1, vocab, (2**24,), generator=gen)
     ids[96::97] = 0
     return ids, 0
+
+
+def _available_benchmark_steps(
+    data: torch.Tensor | StridedBlockReader,
+    batch: int,
+) -> int | None:
+    """Return total unique production steps available in a finite `StridedBlockReader`, else `None`."""
+    if not isinstance(data, StridedBlockReader):
+        return None
+    streams = data.manifest.blocks[0].streams
+    if batch % streams != 0:
+        raise ValueError(f"Batch {batch} must be divisible by block streams {streams}")
+    reads = batch // streams
+    total_usable = sum(b.usable_updates for b in data.manifest.blocks)
+    avail = total_usable // reads
+    if avail <= 0:
+        raise ValueError(f"Corpus has {total_usable} usable updates, fewer than reads_per_step={reads}")
+    return avail
+
+
+def _read_benchmark_batch(
+    data: torch.Tensor | StridedBlockReader,
+    step_idx: int,
+    batch: int,
+    length: int,
+    *,
+    allow_benchmark_wrap: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read one production-identical `(xb, yb)` batch (concatenating consecutive 65k updates for GA8).
+
+    Production training (`StridedBlockReader`) NEVER wraps; benchmark timing loops may opt into
+    explicit step-boundary modulo repetition (`allow_benchmark_wrap=True`) against finite smoke
+    releases while reporting exact wrap counts (`P0-8`).
+    """
+    if isinstance(data, StridedBlockReader):
+        blk_seq_len = int(data.manifest.blocks[0].seq_len)
+        if blk_seq_len != length:
+            raise ValueError(
+                f"Requested benchmark seq_len={length} does not match corpus phase block seq_len={blk_seq_len}"
+            )
+        streams = data.manifest.blocks[0].streams
+        if batch % streams != 0:
+            raise ValueError(f"Batch {batch} must be divisible by block streams {streams}")
+        reads = batch // streams
+        eff_step = step_idx
+        if allow_benchmark_wrap:
+            avail = _available_benchmark_steps(data, batch)
+            assert avail is not None  # noqa: S101
+            eff_step = step_idx % avail
+        xs: list[torch.Tensor] = []
+        ys: list[torch.Tensor] = []
+        cursor = eff_step * reads
+        for j in range(reads):
+            xb_u, yb_u = data.batch(cursor + j)
+            xs.append(xb_u)
+            ys.append(yb_u)
+        xb_out = xs[0] if reads == 1 else torch.cat(xs, dim=0)
+        yb_out = ys[0] if reads == 1 else torch.cat(ys, dim=0)
+        if tuple(xb_out.shape) != (batch, length) or tuple(yb_out.shape) != (batch, length):
+            raise RuntimeError(
+                f"Benchmark batch shape mismatch: expected ({batch}, {length}), got {tuple(xb_out.shape)}"
+            )
+        return xb_out, yb_out
+    xb, yb, _ = next_strided_packed_batch(data, step_idx, batch, length)
+    return xb, yb
 
 
 def _isolation(model: AROLanguageModel, ids: torch.Tensor, vocab: int) -> dict[str, float]:  # noqa: PLR0914
@@ -139,10 +214,25 @@ def _isolation(model: AROLanguageModel, ids: torch.Tensor, vocab: int) -> dict[s
     starts = model._document_starts(ids)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
     x0, s0 = x, s
     expected = torch.bfloat16 if fast_hopper_enabled() else torch.float32
+    use_layer_ckpt = ids.shape[1] >= 2048 and not fast_hopper_enabled()
     for layer in model.aro_layers:
-        x, s = layer.forward(
-            x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
-        )
+        if use_layer_ckpt:
+            layer_fwd = layer.forward
+
+            def _run_layer(
+                lx: torch.Tensor,
+                ls: torch.Tensor,
+                *,
+                _fwd: Callable[..., tuple[torch.Tensor, torch.Tensor]] = layer_fwd,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return _fwd(lx, ls, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts)
+
+            ckpt_fn = cast("Callable[..., tuple[torch.Tensor, torch.Tensor]]", _ckpt_mod.checkpoint)
+            x, s = ckpt_fn(_run_layer, x, s, use_reentrant=False)
+        else:
+            x, s = layer.forward(
+                x, s, ref_scale=frame.vocab_scale, frame_axes=roles, starts=starts
+            )
         if x.dtype != torch.float32 or s.dtype != expected:
             raise RuntimeError("Unexpected spatial or scalar residual precision")
     pts = model.readout.forward(x, s, frame, starts)
@@ -151,11 +241,11 @@ def _isolation(model: AROLanguageModel, ids: torch.Tensor, vocab: int) -> dict[s
     return {"max_prob_delta": error, "max_prefix_gradient": leak}
 
 
-def _readout_check(vocab: int) -> dict[str, float]:  # noqa: PLR0914
-    """Verify all five panel readout derivatives against both FP32 and BF16-operand oracles."""
+def _readout_check(vocab: int, *, width: int = 768) -> dict[str, float]:  # noqa: PLR0914
+    """Verify all five panel readout derivatives at production `CN` widths (768 and 1024)."""
     seed_all(271)
-    x = torch.randn(33, 512, device="cuda", requires_grad=True)
-    e = torch.randn(vocab, 512, device="cuda", requires_grad=True)
+    x = torch.randn(33, width, device="cuda", requires_grad=True)
+    e = torch.randn(vocab, width, device="cuda", requires_grad=True)
     norms = e.detach().square().sum(1).requires_grad_()
     den = torch.tensor(1024.0, device="cuda", requires_grad=True)
     gamma = torch.tensor(16.0, device="cuda", requires_grad=True)
@@ -370,7 +460,7 @@ def _parity(  # noqa: PLR0914
 
 def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     cfg: AROLMConfig,
-    data: torch.Tensor,
+    data: torch.Tensor | StridedBlockReader,
     batch: int,
     length: int,
     *,
@@ -387,12 +477,16 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     model = AROLanguageModel(cfg).cuda()
     params = [p for p in model.parameters() if p.requires_grad]
     n_params = sum(p.numel() for p in params)
-    accum = grad_accum if grad_accum > 0 else (2 if cfg.scalar_dim >= 1024 and batch * length == 65536 else 1)
+    # Match production q=16,384 microbatch (GA=4 at 65,536 tokens, GA=8 at 131,072 tokens).
+    accum = grad_accum if grad_accum > 0 else max(1, (batch * length) // 16_384)
     if accum <= 0 or batch % accum != 0:
         raise ValueError(f"grad_accum={accum} must be a positive divisor of batch={batch}")
     micro = batch // accum
-    x, y, _ = next_strided_packed_batch(data, 0, micro, length)
+    x_full, y_full = _read_benchmark_batch(data, 0, batch, length, allow_benchmark_wrap=True)
+    x, y = x_full[:micro], y_full[:micro]
+    torch.cuda.reset_peak_memory_stats()
     parity = _parity(model, x[:1].cuda(), y[:1].cuda(), fp8=fp8)
+    parity["peak_allocated_gib"] = round(torch.cuda.max_memory_allocated() / 1024**3, 3)
     if not (parity["sim_pass"] and parity["eod_pass"] and parity["mixed_parity_pass"]):
         return {"status": "parity_failed", "parity": parity}
     torch.cuda.empty_cache()
@@ -402,8 +496,9 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             model,
             ModelOptimizerConfig(
                 optimizer_mode="muon_adamw" if muon else "adamw",
-                lr=1e-3,
-                weight_decay=0.0125,
+                lr=3.0e-3,
+                betas=(0.9, 0.95),
+                weight_decay=0.05,
                 emb_weight_decay=0.0,
             ),
         )
@@ -415,7 +510,7 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 model.forward_loss, opt, (x.cuda(), y.cuda()), grad_accum_steps=accum
             )
         launches = get_triton_launch_counts()
-        check_x, check_y, _ = next_strided_packed_batch(data, 1, batch, length)
+        check_x, check_y = _read_benchmark_batch(data, 1, batch, length, allow_benchmark_wrap=True)
 
         def run_batch(xb: torch.Tensor, yb: torch.Tensor) -> torch.Tensor:
             if accum == 1:
@@ -443,11 +538,14 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 "abs_error": replay_error,
                 "parity": parity,
             }
+        steps_requested = warmup + timed + 10
+        unique_avail = _available_benchmark_steps(data, batch)
+        wrapped_for_bench = unique_avail is not None and steps_requested > unique_avail
         batches = [
             (xb.contiguous().pin_memory(), yb.contiguous().pin_memory())
-            for xb, yb, _stride in (
-                next_strided_packed_batch(data, i, batch, length)
-                for i in range(warmup + timed + 10)
+            for xb, yb in (
+                _read_benchmark_batch(data, i, batch, length, allow_benchmark_wrap=True)
+                for i in range(steps_requested)
             )
         ]
         history = torch.empty((warmup + timed, 2), device="cuda")
@@ -536,6 +634,11 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "microbatch_size": micro,
         "grad_accum_steps": accum,
         "parity": parity,
+        "benchmark_batch_wrapping": {
+            "unique_steps_available": unique_avail,
+            "steps_requested": steps_requested,
+            "wrapped_for_benchmark": wrapped_for_bench,
+        },
         "capture_launches": launches,
         "graph_replay_loss_abs_error": replay_error,
         "fused_adamw": adamw_is_fused(opt),
@@ -553,30 +656,30 @@ def _run_shard_configs(  # noqa: PLR0914
     corpus_subdir: str,
     vocab: int,
 ) -> tuple[list[dict[str, object]], int]:
-    size = int(cast("int", shard["size"]))
+    pilot = str(shard["pilot"])
     tokens = int(cast("int", shard["tokens"]))
     lengths = tuple(cast("list[int]", shard["lengths"]))
-    muon_only = bool(shard.get("muon_only"))
+    muon_only = bool(shard.get("muon_only", True))
     compile_layers = bool(shard.get("compile_layers", True))
     grad_accum = int(cast("int", shard.get("grad_accum", 0)))
     fp8 = cast("FP8Mode", shard.get("fp8", "off"))
     muon_modes = (True,) if muon_only else (False, True)
-    cached: dict[str, tuple[torch.Tensor, int]] = {}
+    cached: dict[str, tuple[torch.Tensor | StridedBlockReader, int]] = {}
     results: list[dict[str, object]] = []
     last_eod = 0
     for length in lengths:
-        phase = "extension" if length >= 2048 else "main"
+        phase = "long_extension" if length >= 8192 else ("extension" if length >= 2048 else "main")
         if phase not in cached:
             cached[phase] = _load_data(corpus_subdir, vocab, phase=phase)
         train_data, eod = cached[phase]
         last_eod = eod
         batch = tokens // length
-        cfg = _aligned_cfg(size, length, vocab, eod)
+        cfg = _pilot_cfg(pilot, length, vocab, eod)
         for muon in muon_modes:
             comp_tag = "" if compile_layers else "_nocompile"
-            ga_tag = f"_ga{grad_accum}" if grad_accum > 0 else ""
+            ga_tag = f"_ga{grad_accum}" if grad_accum > 0 else f"_ga{max(1, tokens // 16_384)}"
             fp8_tag = f"_fp8{fp8}" if fp8 != "off" else ""
-            name = f"aligned{size}m_L{length}_B{batch}{ga_tag}{comp_tag}{fp8_tag}_{'muon' if muon else 'adamw'}"
+            name = f"{pilot}_L{length}_B{batch}{ga_tag}{comp_tag}{fp8_tag}_{'muon' if muon else 'adamw'}"
             result: dict[str, object]
             try:
                 result = _bench(
@@ -593,6 +696,7 @@ def _run_shard_configs(  # noqa: PLR0914
                 result = {"status": "oom", "error": str(exc)}
             result.update(
                 name=name,
+                pilot=pilot,
                 batch_size=batch,
                 seq_len=length,
                 compile_layers=compile_layers,
@@ -618,7 +722,7 @@ def _run_shard_configs(  # noqa: PLR0914
     volumes={mt.REMOTE_DATA_MOUNT: _data_vol},
 )
 def run_benchmark_shard(shard: dict[str, object]) -> dict[str, object]:
-    """Run one `(size, tokens)` benchmark shard on a dedicated single-use pinned GPU."""
+    """Run one 717M pilot qualification shard on a dedicated single-use pinned GPU."""
     t0 = time.perf_counter()
     if not torch.cuda.is_available() or not triton_kernels_available():
         raise RuntimeError("CUDA and Triton required")
@@ -630,7 +734,11 @@ def run_benchmark_shard(shard: dict[str, object]) -> dict[str, object]:
     vocab = int(cast("int", shard["vocab"]))
     corpus_subdir = str(shard["corpus_subdir"])
     run_checks = bool(shard["run_readout_checks"])
-    errors = _readout_check(vocab) if run_checks else None
+    errors = (
+        {"cn768": _readout_check(vocab, width=768), "cn1024": _readout_check(vocab, width=1024)}
+        if run_checks
+        else None
+    )
     stress = _readout_stress(vocab) if run_checks else None
     results, eod = _run_shard_configs(shard, corpus_subdir, vocab)
     return {
@@ -650,18 +758,21 @@ def _parse_int_csv(raw: str) -> tuple[int, ...]:
 
 
 def _resolve_shards(
-    sizes_csv: str, lengths_csv: str
-) -> tuple[tuple[int, int, tuple[int, ...]], ...]:
-    allowed_sizes = set(_parse_int_csv(sizes_csv)) if sizes_csv else None
+    pilots_csv: str, lengths_csv: str
+) -> tuple[tuple[str, int, tuple[int, ...]], ...]:
+    allowed = {p.strip() for p in pilots_csv.split(",") if p.strip()} if pilots_csv else None
     override_lengths = _parse_int_csv(lengths_csv) if lengths_csv else None
-    shards: list[tuple[int, int, tuple[int, ...]]] = []
-    for size, tokens, default_lengths in _DEFAULT_SHARDS:
-        if allowed_sizes is not None and size not in allowed_sizes:
+    shards: list[tuple[str, int, tuple[int, ...]]] = []
+    for pilot, tokens, default_lengths in _DEFAULT_PILOT_SHARDS:
+        if allowed is not None and pilot not in allowed and _PILOT_TO_ARCH.get(pilot, "") not in allowed:
             continue
         lengths = override_lengths if override_lengths is not None else default_lengths
-        shards.append((size, tokens, lengths))
+        shards.append((pilot, tokens, lengths))
     if not shards:
-        raise ValueError(f"No benchmark shards matched sizes={sizes_csv!r}")
+        raise ValueError(
+            f"No 717M benchmark shards matched pilots={pilots_csv!r}; "
+            + f"expected subset of {sorted(_PILOT_TO_ARCH)}"
+        )
     return tuple(shards)
 
 
@@ -670,28 +781,28 @@ def main(  # noqa: PLR0913
     *,
     gpu: str = "H100!",
     vocab: int = _DEFAULT_VOCAB,
-    sizes: str = "",
+    pilots: str = "",
     lengths: str = "",
     corpus_subdir: str = "",
     baseline: str = "",
     out: str = _DEFAULT_OUT,
     parallel: bool = True,
-    muon_only: bool = False,
+    muon_only: bool = True,
     no_compile: bool = False,
     grad_accum: int = 0,
     fp8: str = "off",
 ) -> None:
-    """Launch pinned-GPU benchmark shards in parallel and write one merged JSON report."""
+    """Launch pinned-GPU 717M qualification shards in parallel and write one merged JSON report."""
     if fp8 not in {"off", "safe"}:
         raise ValueError(f"Unsupported --fp8={fp8!r}; expected 'off' or 'safe'")
     if grad_accum < 0:
         raise ValueError(f"Expected grad_accum >= 0, got {grad_accum}")
-    shards = _resolve_shards(sizes, lengths)
-    for size, tokens, lens in shards:
+    shards = _resolve_shards(pilots, lengths)
+    for pilot, tokens, lens in shards:
         for length in lens:
             if length <= 0 or tokens % length != 0:
                 raise ValueError(
-                    f"Shard size={size} tokens={tokens} is not evenly divisible by length={length}"
+                    f"Shard pilot={pilot} tokens={tokens} is not evenly divisible by length={length}"
                 )
             batch = tokens // length
             if grad_accum > 0 and batch % grad_accum != 0:
@@ -705,7 +816,7 @@ def main(  # noqa: PLR0913
         {
             "corpus_subdir": corpus_subdir,
             "vocab": vocab,
-            "size": size,
+            "pilot": pilot,
             "tokens": tokens,
             "lengths": list(lens),
             "run_readout_checks": idx == 0,
@@ -714,7 +825,7 @@ def main(  # noqa: PLR0913
             "grad_accum": grad_accum,
             "fp8": fp8,
         }
-        for idx, (size, tokens, lens) in enumerate(shards)
+        for idx, (pilot, tokens, lens) in enumerate(shards)
     ]
     t0 = time.perf_counter()
     if parallel:

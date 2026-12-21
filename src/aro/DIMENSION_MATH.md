@@ -81,7 +81,7 @@ At $P \approx 150\text{M}$ and $V = 49{,}152$:
 | General fused bipolar attention | $h N \le 128$ (metric width $\le 256$, vector value $\le 256$, scalar metric $\le 256$, scalar value $\le 512$) |
 | **Specialized staged Hopper attention** | **$h N = 128$** ($d_u = 256, d_v = 128$) and $(m, b) \in \{(96, 192), (128, 256)\}$, $64 \mid T$, $64 \le T \le 2048$, $H T^2 \le 2^{25}$ |
 | **Native BF16 panel readout** | $V \ge 8192$, $128 \mid V$, $64 \mid C N$ (no hard $CN = 512$ limit; $64 \times 128 \times 64$ tiles) |
-| **Fast Hopper fused geometric FFN** | **Allowlist $(C, 2C, N) \in \{(8, 16, 64), (6, 12, 128), (4, 8, 128)\}$** (`kernels.py:_HOPPER_GEOM_BLOCK_DIMS`); next scale targets `(8, 16, 128)` and tiled `(12, 24, 128)` |
+| **Fast Hopper fused geometric FFN** | **Allowlist $(C, 2C, N) \in \{(8, 16, 64), (6, 12, 128), (8, 16, 128), (4, 8, 128)\}$** (`kernels.py:_HOPPER_GEOM_BLOCK_DIMS`); next scale target tiled `(12, 24, 128)` |
 
 *Consequence:* At $H = 4$, `8×96`, `8×128`, and `12×64` miss staged Hopper attention (`hN != 128`), whereas `8×64`, `4×128`, and `6×128` (where $h = \lfloor 6/4 \rfloor = 1 \implies hN = 128$) all stay on the fast staged Hopper attention kernel!
 
@@ -186,3 +186,55 @@ No `350M+` ARO model has been empirically benchmarked yet. Because `C` (`d/L = 5
 | 350M | Wide speed (untested) | 10 | 1536 | 4864 | 6 | `(128, 256)` | `8×128` | `153.6` | `3.17` | Faster GEMMs; needs `(8,16,128)` FFN fusion & depth test |
 | 700M | Efficiency (untested) | 12 | 2048 | 6656 | 8 | `(128, 256)` | `8×128` | `170.7` | `3.25` | Compare vs deeper `~20L, d=1536, H=6` before locking |
 | 1B | Efficiency (untested) | 17 | 2048 | 6976 | 8 | `(128, 256)` | `8×128` | `120.5` | `3.41` | Compare vs wider `15L, 12×128` (needs tiled `(12,24,128)`) |
+
+---
+
+## 7. 717M Arm C Production Specification & Scaling Audit
+
+*Verified against PyTorch meta instantiation, SM90a `ptxas` offline kernel compilation (Triton 3.9), AOTAutograd saved-activation traces, and experimental `V=49,152` vs `V=65,536` tokenizer fits (`codex_717m_math_and_tok.md`).*
+
+### 7.1 Production Default & 3-Arm Pilot Candidates (`V = 49,152`, `K = N = 128`)
+
+| Arm | Config (`C×N, L, d_s, f, H, m, b`) | $CK/d_s$ | $d_s/L$ | $f/d_s$ | Total Params | Body Params | Emb Share | Hopper Fast Path |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Arm A — Primary** | **`6×128, 22L, d=1536, f=5120, H=6, m=128, b=256`** | `0.50` | `69.8` | `3.33` | **`716,981,909`** | `679,233,173` | `5.265%` | ✅ All kernels |
+| **Arm B — Geometry** | **`8×128, 22L, d=1536, f=4992, H=6, m=128, b=256`** | `0.67` | `69.8` | `3.25` | **`717,923,913`** | `667,592,265` | `7.011%` | ✅ All kernels (`(8,16,128)` compiled: `8 KiB` shmem, `79/231` regs, `0` spills) |
+| **Arm C — Speed** | `6×128, 14L, d=2048, f=5760, H=8, m=128, b=256` | `0.375` | `146.3` | `2.81` | `714,420,837` | `676,672,101` | `5.284%` | ✅ All kernels |
+
+*Implementation invariants:*
+- Always pass `scalar_metric_head_dims=(128,) * L` explicitly (omitting it defaults to `256` and drops staged Hopper attention).
+- Safe FP8 (`_swiglu_fwd_fp8_kernel`) uses single-pass quantization for `f <= 4096` and spill-free 2-pass tiling (`block = 4096`) for `f > 4096` (`4992`, `5120`, `5760`).
+
+### 7.2 AOTAutograd VRAM Budget (80 GiB H100) — Why `q = 16,384` Is Mandatory
+
+The simplified analytical formula in §5.3 underestimates real PyTorch AOTAutograd saved block storage by `~1.54×` at 717M. Actual traced reservations:
+
+| Memory component (GiB) | `q = 16,384` (`GA=4` for 65k) | `q = 32,768` (`GA=2` for 65k) |
+|---|---:|---:|
+| Training state (`676.8M` Muon + `40.2M` AdamW) | `8.16` | `8.16` |
+| Traced saved block activations (22 layers) | **`29.21`** | **`57.16`** |
+| Native BF16 readout + Muon temp + strict eval (`<=2,048` chunked) | `5.6–7.3` | `5.7–7.4` |
+| **Total modeled reservation** | **`43.0–44.7 GiB` (plan `45–52 GiB` ✅)** | **`71.0–72.7 GiB` (OOM risk ❌)** |
+
+- **Rule:** Train 717M at **`q = 16,384`** (`B_micro = 32` at `L = 512`, `B_micro = 8` at `L = 2,048`; `GA = 4` for `B = 65,536`, `GA = 8` for `B = 131,072`). Exact masked text BPB evaluation chunks rows to `<= 2,048` tokens per forward pass (`< 0.4 GiB` logits buffer instead of `10.7 GiB`).
+
+### 7.3 Muon / AdamW Learning Rate Scaling (`14L → 22L`)
+
+Because `residual_scale = 0.5 / sqrt(L)` reduces output-projection initialization std by `1.73–1.77×` (`0.00482 → 0.00272` attn out, `0.00258 → 0.00149` FFN `w3`) while Muon's `0.2 * sqrt(max(a, b))` keeps absolute per-entry update RMS constant (`~0.185 * lr`), keeping `peak_lr = 5.0e-3` is `~1.75×` too hot.
+- **Default 717M LR:** **`peak_lr = 3.0e-3`** (sweep `[2e-3, 3e-3, 4e-3, 5e-3]`), `weight_decay = 0.05`, `emb_weight_decay = 0.0`, `beta2 = 0.95`, `grad_clip = 1.0`, `1,000` warmup steps at `B = 65,536` (`500` at `B = 131,072`), final 10% linear WSD cooldown to `0.1 * peak_lr`. Optional `adamw_lr_scale` supports testing split LR (`Muon 3e-3 / AdamW 2e-3`).
+
+### 7.4 Throughput, Cost (`$4.2912 / H100-hr`) & Tokenizer Lock
+
+| Assumed H100 Throughput | `717M @ 7B` (1× H100) | `717M @ 21B` (1× H100) | `717M @ 21B` (4× H100 DDP @ 85% eff) |
+|---|---:|---:|---:|
+| `40k tok/s` | `48.6 h / $209` | `145.8 h / $626` | `42.9 h / $736` |
+| `52k tok/s` | `37.4 h / $160` | `112.2 h / $481` | `33.0 h / $566` |
+| `60k tok/s` | `32.4 h / $139` | `97.2 h / $417` | `28.6 h / $491` |
+
+- **Tokenizer v5 locked at `V = 49,152`** (`32` special tokens `0..31`, Qwen-style ` ?\p{N}` regex, `1.0 GB` stratified train-only fit): moving to `V = 65,536` saved only `1.71%` FineWeb tokens while leaving `10,393 / 16,384` new rows unused on FineWeb and adding `+33.3%` readout FLOPs into ARO's shared emergent spatial frame.
+
+### 7.5 Zero-Transcendentals Invariant Boundary
+
+ARO's **probability-producing model** (`forward_pure_probs`, `probs_from_points`, all geometric projections, algebraic attention, rational SwiGLU, and Safe FP8 activation kernels) is strictly algebraic: **zero** exponential, logarithmic, trigonometric, or hyperbolic calls (`exp`, `log`, `tanh`, `sin`, `cos`, `erf`, `softmax`, `silu`, `gelu`) exist anywhere in the probability path or its Triton kernels.
+
+The **only** permitted `log` calls in `src/aro/` implement the external cross-entropy training/evaluation objective $-\log p(y)$ (`tl.log` exclusively inside `_vocab_alg_gap_nll_fwd_kernel` in `src/aro/_triton_ops.py`, plus `torch.log` in `alg_gap_nll` / `lm_log_probs` for NLL scoring). An automated AST audit test (`tests/test_v5_edges.py`) enforces this exact boundary on every CI run.

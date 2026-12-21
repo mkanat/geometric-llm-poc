@@ -252,13 +252,26 @@ def _batched_newton_schulz(x: Tensor, norm: Tensor, group: dict[str, object]) ->
     return x.transpose(1, 2) if tall else x
 
 
-def _batched_muon_step(muon: torch.optim.Optimizer) -> None:
-    """Keep standard per-parameter checkpoint state and batch only live gradients."""
+def _batched_muon_step(
+    muon: torch.optim.Optimizer,
+    *,
+    owned_param_ids: frozenset[int] | None = None,
+    delta_sink: dict[int, Tensor] | None = None,
+) -> None:
+    """Keep standard per-parameter checkpoint state and batch only live gradients.
+
+    When `owned_param_ids` and `delta_sink` are provided (ZeRO-1 Muon), computes momentum and
+    NS5 only for locally owned parameters and writes their BF16 deltas into `delta_sink` for
+    subsequent all-gather and replicated FP32 parameter update.
+    """
     for group in muon.param_groups:
         buckets: dict[tuple[torch.device, torch.Size], list[Tensor]] = {}
         for param in cast("list[Tensor]", group["params"]):
-            if param.grad is not None:
-                buckets.setdefault((param.device, param.shape), []).append(param)
+            if param.grad is None:
+                continue
+            if owned_param_ids is not None and id(param) not in owned_param_ids:
+                continue
+            buckets.setdefault((param.device, param.shape), []).append(param)
         momentum = cast("float", group["momentum"])
         lr = cast("float", group["lr"])
         decay = 1.0 - lr * cast("float", group["weight_decay"])
@@ -283,9 +296,13 @@ def _batched_muon_step(muon: torch.optim.Optimizer) -> None:
                 packed = torch.stack(updates).bfloat16()
                 norm = packed.float().square().sum(dim=(1, 2), keepdim=True).sqrt()
             delta = _batched_newton_schulz(packed, norm, group)
-            adjusted_lr = lr * 0.2 * math.sqrt(max(shape))
-            _ = torch._foreach_mul_(params, decay)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
-            _ = torch._foreach_add_(params, delta.unbind(), alpha=-adjusted_lr)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+            if delta_sink is not None:
+                dsts = [delta_sink[id(p)] for p in params]
+                _ = torch._foreach_copy_(dsts, delta.unbind())  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+            else:
+                adjusted_lr = lr * 0.2 * math.sqrt(max(shape))
+                _ = torch._foreach_mul_(params, decay)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
+                _ = torch._foreach_add_(params, delta.unbind(), alpha=-adjusted_lr)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
 
 
 @final
@@ -299,6 +316,8 @@ class HybridMuonAdamW(torch.optim.Optimizer):
     batched_muon: bool
     muon: torch.optim.Optimizer | None
     adamw: torch.optim.AdamW | None
+    muon_owned_param_ids: frozenset[int] | None
+    muon_delta_sink: dict[int, Tensor] | None
 
     def __init__(  # noqa: PLR0913
         self,
@@ -319,6 +338,8 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         nonempty_muon = [g for g in muon_groups if cast("Sequence[Tensor]", g["params"])]
         nonempty_adam = [g for g in adamw_groups if cast("Sequence[Tensor]", g["params"])]
         self.batched_muon = batched_muon
+        self.muon_owned_param_ids = None
+        self.muon_delta_sink = None
         self.muon = (
             muon_ctor(
                 nonempty_muon,
@@ -370,7 +391,11 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 and all(p.dtype == torch.float32 for p in cast("list[Tensor]", group["params"]))
                 for group in self.muon.param_groups
             ):
-                _batched_muon_step(self.muon)
+                _batched_muon_step(
+                    self.muon,
+                    owned_param_ids=self.muon_owned_param_ids,
+                    delta_sink=self.muon_delta_sink,
+                )
             else:
                 step_optimizer(self.muon)
         if self.adamw is not None:
@@ -385,51 +410,13 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             "adamw": self.adamw.state_dict() if self.adamw is not None else None,
         }
 
-    @staticmethod
-    def _validate_sub_state_dict(
-        name: str, sub: torch.optim.Optimizer, raw: object
-    ) -> dict[str, object]:
-        if not isinstance(raw, dict):
-            raise ValueError(f"Missing or invalid {name!r} state_dict section for HybridMuonAdamW")  # noqa: TRY004
-        sd = cast("dict[str, object]", raw)
-        raw_groups = sd.get("param_groups")
-        if not isinstance(raw_groups, list) or not isinstance(sd.get("state"), dict):
-            raise ValueError(f"Malformed {name!r} state_dict section for HybridMuonAdamW")  # noqa: TRY004
-        groups = cast("list[object]", raw_groups)
-        if len(groups) != len(sub.param_groups):
-            raise ValueError(
-                f"{name!r} state_dict has {len(groups)} parameter groups, expected {len(sub.param_groups)}"
-            )
-        for idx, (loaded_g, cur_g) in enumerate(zip(groups, sub.param_groups, strict=True)):
-            loaded_params = (
-                cast("dict[object, object]", loaded_g).get("params")
-                if isinstance(loaded_g, dict)
-                else None
-            )
-            cur_params = cast("list[object]", cur_g["params"])
-            if not isinstance(loaded_params, list) or len(cast("list[object]", loaded_params)) != len(
-                cur_params
-            ):
-                raise ValueError(f"{name!r} state_dict param group {idx} length mismatch")
-        return sd
-
     @override
     def load_state_dict(self, state_dict: dict[str, object]) -> None:
-        """Validate and restore both Muon and AdamW sub-optimizer states without cloning GPU tensors."""
-        muon_sd = (
-            self._validate_sub_state_dict("muon", self.muon, state_dict.get("muon"))
-            if self.muon is not None
-            else None
-        )
-        adamw_sd = (
-            self._validate_sub_state_dict("adamw", self.adamw, state_dict.get("adamw"))
-            if self.adamw is not None
-            else None
-        )
-        if self.muon is not None and muon_sd is not None:
-            self.muon.load_state_dict(muon_sd)
-        if self.adamw is not None and adamw_sd is not None:
-            self.adamw.load_state_dict(adamw_sd)
+        """Restore both Muon and AdamW sub-optimizer states without cloning GPU tensors."""
+        if self.muon is not None:
+            self.muon.load_state_dict(cast("dict[str, object]", state_dict["muon"]))
+        if self.adamw is not None:
+            self.adamw.load_state_dict(cast("dict[str, object]", state_dict["adamw"]))
         self.param_groups = []
         if self.muon is not None:
             self.param_groups.extend(self.muon.param_groups)

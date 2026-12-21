@@ -1,32 +1,53 @@
-"""Durable two-phase SOTA Modal GPU trainer for ARO on `scaling_v4` sharded corpora.
+"""Durable two-phase SOTA Modal GPU trainer for 717M ARO Arm C on `scaling_v5` sharded corpora.
 
-Executes resumable Warmup-Stable-Decay (WSD) training directly on Modal GPUs (`aro-data` RO,
-`aro-runs` RW) across two phases:
-  - Phase 1 (`main`): `L=512`, `B=128` (`65,536` tok/step), constant LR after warmup.
-  - Phase 2 (`extension`): `L=2,048`, `B=32` (`65,536` tok/step), resumes Phase 1 weights &
-    optimizer with `reset_data_cursor=True` on `extension/blocks.json` and runs linear WSD
-    cooldown to `0.1 * peak_lr`.
+Executes resumable Warmup-Stable-Decay (WSD) training directly on Modal H100 GPUs (`aro-data` RO,
+`aro-runs` RW) using the shared 717M architecture & token-invariant schedule factory in
+`aro.train.sota_717m`:
+  - Phase 1 (`main`): `L=512`, `q=16,384` microbatch (`B_micro=32`, `GA=4` -> `65,536` tok/step,
+    or `GA=8` -> `131,072` tok/step with identical scored token exposure).
+  - Phase 2 (`extension`): `L=2,048`, `q=16,384` microbatch (`B_micro=8`), resumes Phase 1's
+    exact completed boundary checkpoint with `reset_data_cursor=True` on `extension/blocks.json`.
+
+Any 717M pilot winner (`--arch c6|c8|14l`) can be promoted directly to `717m_7b` or `717m_21b`.
 
 Usage:
-  uv run modal run tools/modal_train_sota.py --preset 150m --dry-run
-  uv run modal run tools/modal_train_sota.py --preset 150m --run-name aro_sota_150m_v4
-  uv run modal run tools/modal_train_sota.py --preset 350m --run-name aro_sota_350m_v4
-  uv run modal run tools/modal_train_sota.py --preset smoke --corpus-subdir scaling_v4/sota_v4_21b
+  uv run modal run tools/modal_train_sota.py --preset 717m_pilot_c6 --dry-run
+  uv run modal run tools/modal_train_sota.py --preset 717m_pilot_c8 --run-name aro717_pilot_c8
+  uv run modal run tools/modal_train_sota.py --preset 717m_21b --arch c8 --run-name aro717_c8_21b
 """
 
 from __future__ import annotations
 
 import json
+import operator
+import pickle  # noqa: S403 - only used to catch pickle.UnpicklingError on corrupt checkpoints
+import re
 import sys
-from dataclasses import asdict, dataclass
+import uuid
+import zipfile
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import modal
+import torch
 
-from aro.models.aro_lm import AROLMConfig
+from aro.data.scaling_corpus import sha256_file, verify_corpus_manifest
 from aro.train import modal_train as mt
-from aro.train.scaling_runner import ScalingJobSpec
+from aro.train.distributed import parse_modal_gpu_count
+from aro.train.scaling_runner import ScalingJobSpec, compute_run_lineage_sha256
+from aro.train.sota_717m import (
+    DEFAULT_MICROBATCH_TOKENS,
+    MODAL_H100_USD_PER_HOUR,
+    V5_READER_UPDATE_TOKENS,
+    build_717m_aro_cfg,
+    lr_sweep_run_name,
+    make_717m_phase_spec,
+    resolve_717m_preset,
+)
+
+if TYPE_CHECKING:
+    from aro.kernels import FP8Mode
+    from aro.train.sota_717m import Arch717MSpec, Schedule717MSpec
 
 app = modal.App("aro-train-sota")
 _image = mt.build_modal_image()
@@ -34,118 +55,114 @@ _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=False)
 _runs_vol = modal.Volume.from_name(mt.RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 
 
-@dataclass(frozen=True, slots=True)
-class SotaTrainPreset:
-    """Two-phase WSD training preset aligned to `65,536`-token updates."""
-
-    name: str
-    size_m: int
-    main_steps: int
-    ext_steps: int
-    segment_steps: int
-    warmup_steps: int
-    peak_lr: float
-    weight_decay: float
-    emb_weight_decay: float
-    beta2: float
-    eval_every: int
-    eval_batches: int
-    est_tok_per_s: float
+_RESUME_STEP_RE = re.compile(r"^resume_step_(\d+)\.pt$")
 
 
-_PRESETS: dict[str, SotaTrainPreset] = {
-    "smoke": SotaTrainPreset(
-        name="smoke",
-        size_m=150,
-        main_steps=40,
-        ext_steps=16,
-        segment_steps=40,
-        warmup_steps=4,
-        peak_lr=1.5e-3,
-        weight_decay=0.05,
-        emb_weight_decay=0.0,
-        beta2=0.95,
-        eval_every=20,
-        eval_batches=2,
-        est_tok_per_s=193_500.0,
-    ),
-    "150m_3b": SotaTrainPreset(
-        name="150m_3b",
-        size_m=150,
-        main_steps=41_200,  # 2.700B main tokens at 65,536 tok/step
-        ext_steps=4_600,  # 301.5M ext tokens at 65,536 tok/step (total 3.002B, Chinchilla 20x)
-        segment_steps=10_300,  # 4 main segments (~675M tok / ~1h each) + 1 ext segment (~26m)
-        warmup_steps=1_000,
-        peak_lr=5.0e-3,
-        weight_decay=0.05,
-        emb_weight_decay=0.0,
-        beta2=0.95,
-        eval_every=1_000,
-        eval_batches=8,
-        est_tok_per_s=185_000.0,
-    ),
-    "150m": SotaTrainPreset(
-        name="150m",
-        size_m=150,
-        main_steps=144_000,  # 9.437B main tokens at 65,536 tok/step
-        ext_steps=16_000,  # 1.049B ext tokens at 65,536 tok/step (10% WSD cooldown)
-        segment_steps=16_000,  # ~1.5h/segment on H100
-        warmup_steps=1_000,
-        peak_lr=5.0e-3,
-        weight_decay=0.05,
-        emb_weight_decay=0.0,
-        beta2=0.95,
-        eval_every=1_000,
-        eval_batches=8,
-        est_tok_per_s=185_000.0,
-    ),
-    "350m": SotaTrainPreset(
-        name="350m",
-        size_m=350,
-        # 256M-token shards yield 3,906 strided updates each -> 287,981 main / 31,997 ext max.
-        main_steps=287_980,  # 18.873B main tokens at 65,536 tok/step
-        ext_steps=31_996,  # 2.097B ext tokens at 65,536 tok/step (10% WSD cooldown)
-        segment_steps=10_000,  # ~1.6h/segment on H100
-        warmup_steps=2_000,
-        peak_lr=1.0e-3,
-        weight_decay=0.05,
-        emb_weight_decay=0.0,
-        beta2=0.95,
-        eval_every=1_000,
-        eval_batches=8,
-        est_tok_per_s=115_600.0,
-    ),
-}
-
-
-def build_sota_aro_cfg(size_m: int, *, vocab_size: int = 49_152, eod_token_id: int = 0) -> AROLMConfig:
-    """Build the Arm C (`6x128, K=128`) pure-geometric 150M or 350M ARO config."""
-    if size_m == 150:
-        return AROLMConfig.arm_c(vocab_size=vocab_size, max_seq_len=2048, eod_token_id=eod_token_id)
-    depth, width, hidden = 20, 1024, 3840
-    return AROLMConfig(
-        vocab_size=vocab_size,
-        eod_token_id=eod_token_id,
-        max_seq_len=2048,
-        num_channels=6,
-        spatial_dim=128,
-        emergent_frame_dim=128,
-        n_layers=depth,
-        n_heads=4,
-        scalar_dim=width,
-        scalar_ffn_hidden_dims=(hidden,) * depth,
-        scalar_metric_head_dims=(width // 8,) * depth,
-        attn_log2_power=4,
-        readout_log2_power=7,
+def _dir_has_existing_run_artifacts(run_dir: Path) -> bool:
+    if not run_dir.is_dir():
+        return False
+    return any(
+        p.suffix in {".pt", ".json"} or p.name in {"failures", "evals"}
+        for p in run_dir.iterdir()
     )
+
+
+def _read_ckpt_meta(path: Path) -> tuple[int, str, str | None] | None:
+    try:
+        raw = cast(
+            "dict[str, object]",
+            torch.load(path, map_location="cpu", weights_only=True, mmap=True),
+        )
+        step = int(str(raw.get("global_step", -1)))
+        if step < 0:
+            return None
+        origin = raw.get("phase_origin_checkpoint_sha256")
+        return step, str(raw.get("lineage_sha256", "")), (None if origin is None else str(origin))
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, EOFError, pickle.UnpicklingError, zipfile.BadZipFile):
+        return None
+
+
+def _select_newest_valid_resume(
+    run_dir: Path,
+    *,
+    output_root: Path | None = None,
+    expected_lineage_sha256: str | None = None,
+    expected_origin_sha256: str | None = None,
+) -> str | None:
+    """Return the newest readable `resume_step_<N>.pt` (or `resume_latest.pt`) under `run_dir`."""
+    if not run_dir.is_dir():
+        return None
+    rel_prefix = (
+        run_dir.relative_to(output_root).as_posix()
+        if output_root is not None
+        else run_dir.name
+    )
+    candidates: list[tuple[int, int, Path]] = []
+    for p in run_dir.iterdir():
+        m = _RESUME_STEP_RE.match(p.name)
+        if m is not None and p.is_file():
+            candidates.append((int(m.group(1)), 1, p))
+    latest = run_dir / "resume_latest.pt"
+    if latest.is_file():
+        meta = _read_ckpt_meta(latest)
+        if meta is not None:
+            candidates.append((meta[0], 0, latest))
+    if not candidates:
+        return None
+    candidates.sort(key=operator.itemgetter(0, 1), reverse=True)
+    for _, _, cand in candidates:
+        meta = _read_ckpt_meta(cand)
+        if meta is None:
+            continue
+        if expected_lineage_sha256 is not None and meta[1] != expected_lineage_sha256:
+            continue
+        if expected_origin_sha256 is not None and meta[2] != expected_origin_sha256:
+            continue
+        return f"{rel_prefix}/{cand.name}"
+    return None
+
+
+def _container_cpu(gpu: str) -> float:
+    return float(max(mt.DEFAULT_CPU_CORES, 4.0 * parse_modal_gpu_count(gpu)))
+
+
+def _container_memory_mib(gpu: str) -> int:
+    return int(max(mt.DEFAULT_MEMORY_GIB, 16.0 * parse_modal_gpu_count(gpu)) * 1024)
+
+
+def _expected_lineage_for_payload(spec_payload: dict[str, object], data_root: Path) -> str:
+    spec_obj = ScalingJobSpec.from_payload(spec_payload)
+    manifest = verify_corpus_manifest(
+        data_root / spec_obj.corpus_subdir,
+        phase=spec_obj.corpus_phase,
+        verify_train=False,
+    )
+    return compute_run_lineage_sha256(spec_obj, manifest)
+
+
+def _read_launch_id(run_dir: Path) -> str | None:
+    p = run_dir / ".launch_id"
+    if not p.is_file():
+        return None
+    try:
+        return p.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def _write_launch_id(run_dir: Path, launch_id: str) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    tmp = run_dir / ".launch_id.tmp"
+    _ = tmp.write_text(f"{launch_id}\n", encoding="utf-8")
+    _ = tmp.replace(run_dir / ".launch_id")
 
 
 @app.function(
     image=_image,
-    gpu="H100",
+    gpu="H100!",
     cpu=mt.DEFAULT_CPU_CORES,
     memory=int(mt.DEFAULT_MEMORY_GIB * 1024),
-    timeout=10800,
+    timeout=14400,
     retries=0,
     min_containers=0,
     scaledown_window=2,
@@ -154,193 +171,262 @@ def build_sota_aro_cfg(size_m: int, *, vocab_size: int = 49_152, eod_token_id: i
         mt.REMOTE_RUNS_MOUNT: _runs_vol,
     },
 )
-def run_sota_segment(
+def run_sota_segment(  # noqa: PLR0912
     spec_payload: dict[str, object],
     *,
     auto_resume: bool = False,
+    launch_id: str | None = None,
 ) -> dict[str, object]:
-    """Run one resumable Hopper BF16/Muon scaling segment on Modal and commit `aro-runs`."""
+    """Run one resumable Hopper BF16/Safe-FP8 Muon scaling segment on Modal and commit `aro-runs`."""
     _runs_vol.reload()
+    run_name = str(spec_payload["run_name"])
+    runs_root = Path(mt.REMOTE_RUNS_MOUNT)
+    data_root = Path(mt.REMOTE_DATA_MOUNT)
+    run_dir = runs_root / run_name
+    resume_from = spec_payload.get("resume_from")
+    is_same_run_resume = isinstance(resume_from, str) and resume_from.startswith(f"{run_name}/")
+    expected_origin: str | None = None
+    if isinstance(resume_from, str) and not is_same_run_resume:
+        parent_path = runs_root / resume_from
+        if parent_path.is_file():
+            expected_origin = sha256_file(parent_path)
     if auto_resume:
-        run_name = str(spec_payload["run_name"])
-        cand = Path(mt.REMOTE_RUNS_MOUNT) / run_name / "resume_latest.pt"
-        if cand.is_file():
+        expected_lineage = _expected_lineage_for_payload(spec_payload, data_root)
+        chosen = _select_newest_valid_resume(
+            run_dir,
+            output_root=runs_root,
+            expected_lineage_sha256=expected_lineage,
+            expected_origin_sha256=expected_origin,
+        )
+        if chosen is not None:
             spec_payload = {
                 **spec_payload,
-                "resume_from": f"{run_name}/resume_latest.pt",
+                "resume_from": chosen,
                 "reset_data_cursor": False,
             }
-    out = mt.run_modal_scaling_segment.local(
-        spec_payload,
-        data_root=mt.REMOTE_DATA_MOUNT,
-        output_root=mt.REMOTE_RUNS_MOUNT,
-        device="cuda",
-        commit_volume=False,
-    )
-    _runs_vol.commit()
+        elif _dir_has_existing_run_artifacts(run_dir):
+            if launch_id is not None and _read_launch_id(run_dir) == launch_id:
+                pass
+            else:
+                raise RuntimeError(
+                    f"Run directory {run_dir} contains existing artifacts with no matching resumable checkpoint; "
+                    + "inspect failures/ or use a new --run-name"
+                )
+    elif not is_same_run_resume and _dir_has_existing_run_artifacts(run_dir):
+        # Allow seamless Modal preemption restart ONLY for the exact same launch_id.
+        if launch_id is not None and _read_launch_id(run_dir) == launch_id:
+            expected_lineage = _expected_lineage_for_payload(spec_payload, data_root)
+            same_lineage = _select_newest_valid_resume(
+                run_dir,
+                output_root=runs_root,
+                expected_lineage_sha256=expected_lineage,
+                expected_origin_sha256=expected_origin,
+            )
+            if same_lineage is not None:
+                spec_payload = {
+                    **spec_payload,
+                    "resume_from": same_lineage,
+                    "reset_data_cursor": False,
+                }
+        else:
+            raise RuntimeError(
+                f"Refusing overwrite of already-occupied run directory {run_dir}; pass a new --run-name"
+            )
+    if launch_id is not None and _read_launch_id(run_dir) is None:
+        _write_launch_id(run_dir, launch_id)
+    world_size = int(str(spec_payload.get("world_size", 1)))
+    try:
+        if world_size > 1:
+            out = mt.launch_torchrun_segment(
+                spec_payload,
+                world_size=world_size,
+                data_root=mt.REMOTE_DATA_MOUNT,
+                output_root=mt.REMOTE_RUNS_MOUNT,
+                device_type="cuda",
+            )
+        else:
+            out = mt.run_modal_scaling_segment.local(
+                spec_payload,
+                data_root=mt.REMOTE_DATA_MOUNT,
+                output_root=mt.REMOTE_RUNS_MOUNT,
+                device="cuda",
+                commit_volume=False,
+            )
+    finally:
+        # Always commit volume even on failure so immutable failure receipts persist.
+        _runs_vol.commit()
     return out
 
 
-def _make_phase_spec(  # noqa: PLR0913
-    preset: SotaTrainPreset,
-    *,
-    run_name: str,
-    corpus_subdir: str,
-    phase: Literal["main", "extension"],
-    optimizer: Literal["muon_adamw", "adamw"],
-    gpu: str,
-    segment_steps: int,
-    resume_from: str | None,
-    reset_data_cursor: bool,
-    peak_lr: float = 0.0,
-    target_steps_override: int = 0,
-) -> ScalingJobSpec:
-    model_cfg = asdict(build_sota_aro_cfg(preset.size_m))
-    is_main = phase == "main"
-    seq_len = 512 if is_main else 2048
-    grad_accum = 2 if preset.size_m >= 350 else 1
-    microbatch = (128 if is_main else 32) // grad_accum
-    lr = peak_lr if peak_lr > 0.0 else preset.peak_lr
-    target_steps = (
-        target_steps_override
-        if target_steps_override > 0
-        else (preset.main_steps if is_main else preset.main_steps + preset.ext_steps)
-    )
-    cooldown_start = None if is_main else preset.main_steps
-    cooldown_steps = 0 if is_main else preset.ext_steps
-    milestones = (
-        tuple(range(segment_steps, target_steps + 1, segment_steps))
-        if preset.name != "smoke" and target_steps_override <= 0
-        else (target_steps,)
-    )
-    return ScalingJobSpec(
-        run_name=run_name,
-        model_kind="aro",
-        model_cfg=model_cfg,
-        corpus_subdir=corpus_subdir,
-        corpus_phase=phase,
-        target_steps=target_steps,
-        segment_steps=segment_steps,
-        microbatch_size=microbatch,
-        grad_accum_steps=grad_accum,
-        seq_len=seq_len,
-        peak_lr=lr,
-        min_lr=0.1 * lr,
-        warmup_steps=min(preset.warmup_steps, max(10, target_steps // 10)),
-        cooldown_start_step=cooldown_start,
-        cooldown_steps=cooldown_steps,
-        weight_decay=preset.weight_decay,
-        emb_weight_decay=preset.emb_weight_decay,
-        optimizer_mode=optimizer,
-        beta2=preset.beta2,
-        grad_clip=1.0,
-        precision="fp32",
-        seed=42,
-        batch_reader_mode="strided",
-        resume_from=resume_from,
-        reset_data_cursor=reset_data_cursor,
-        milestone_steps=milestones,
-        eval_every=min(preset.eval_every, max(1, target_steps // 4)),
-        eval_batches=preset.eval_batches,
-        use_cuda_graph=True,
-        use_compile=True,
-        fast_hopper=True,
-        gpu=gpu,
-    )
-
-
-def _run_phase_loop(  # noqa: PLR0913
-    preset: SotaTrainPreset,
+def _run_phase_loop(  # noqa: PLR0913, PLR0914
+    arch: Arch717MSpec,
+    sched: Schedule717MSpec,
     *,
     phase_run_name: str,
     corpus_subdir: str,
-    phase: Literal["main", "extension"],
+    phase: Literal["main", "extension", "long_extension"],
     optimizer: Literal["muon_adamw", "adamw"],
+    fp8_mode: FP8Mode,
+    adamw_lr_scale: float,
     gpu: str,
-    segment_steps: int,
+    segment_steps_override: int,
     initial_resume: str | None,
     initial_reset_cursor: bool,
     auto_resume: bool = True,
     peak_lr: float = 0.0,
+    global_batch_tokens: int = V5_READER_UPDATE_TOKENS,
+    target_updates_override: int = 0,
+    cooldown_updates_override: int = 0,
 ) -> dict[str, object]:
-    runner = run_sota_segment.with_options(gpu=gpu)
+    runner = run_sota_segment.with_options(
+        gpu=gpu, cpu=_container_cpu(gpu), memory=_container_memory_mib(gpu)
+    )
     resume_rel = initial_resume
     reset_cursor = initial_reset_cursor
     use_auto = auto_resume
+    launch_id = uuid.uuid4().hex[:16]
     last_res: dict[str, object] = {}
+    prev_end_step = -1
     while True:
-        spec = _make_phase_spec(
-            preset,
+        spec = make_717m_phase_spec(
+            arch,
+            sched,
             run_name=phase_run_name,
             corpus_subdir=corpus_subdir,
             phase=phase,
             optimizer=optimizer,
+            fp8_mode=fp8_mode,
+            adamw_lr_scale=adamw_lr_scale,
             gpu=gpu,
-            segment_steps=segment_steps,
+            global_batch_tokens=global_batch_tokens,
+            segment_steps_override=segment_steps_override,
             resume_from=resume_rel,
             reset_data_cursor=reset_cursor,
             peak_lr=peak_lr,
+            target_updates_override=target_updates_override,
+            cooldown_updates_override=cooldown_updates_override,
         )
-        res = runner.remote(spec.to_payload(), auto_resume=use_auto)
+        res = runner.remote(spec.to_payload(), auto_resume=use_auto, launch_id=launch_id)
         last_res = res
         end_step = int(cast("int", res["end_step"]))
         target_steps = int(cast("int", res["target_steps"]))
         tps = float(cast("float", res["tokens_per_sec"]))
         bpb = float(cast("float", res["final_dev_bpb"]))
         nll = float(cast("float", res["final_dev_nll"]))
+        vram = float(cast("float", res["peak_vram_mib"]))
         _ = sys.stdout.write(
             f"[{phase}] step={end_step:,}/{target_steps:,} dev_nll={nll:.4f} "
-            + f"dev_bpb={bpb:.4f} tok/s={tps:,.0f} gpu={res['gpu_actual']}\n"
+            + f"dev_bpb={bpb:.4f} tok/s={tps:,.0f} peak_mib={vram:,.0f} gpu={res['gpu_actual']}\n"
         )
+        _ = sys.stdout.flush()
+        prog_path = Path("tmp") / f"{phase_run_name}_progress.jsonl"
+        prog_path.parent.mkdir(parents=True, exist_ok=True)
+        with prog_path.open("a", encoding="utf-8") as pf:
+            _ = pf.write(
+                json.dumps(
+                    {
+                        "phase": phase,
+                        "run_name": phase_run_name,
+                        "step": end_step,
+                        "target_steps": target_steps,
+                        "tokens_seen": res.get("tokens_seen"),
+                        "dev_nll": round(nll, 5),
+                        "dev_bpb": round(bpb, 5),
+                        "tokens_per_sec": round(tps, 1),
+                        "peak_vram_mib": round(vram, 1),
+                        "completed": bool(res["completed"]),
+                        "history": res.get("history", []),
+                    }
+                )
+                + "\n"
+            )
         if bool(res["completed"]):
             return last_res
-        resume_rel = f"{phase_run_name}/resume_latest.pt"
+        # Guard against infinite resubmission loops on non-progressing checkpoints (`P0-17`).
+        if end_step <= prev_end_step:
+            raise RuntimeError(
+                f"Phase {phase!r} made no forward progress (end_step={end_step} <= prev={prev_end_step}) "
+                + f"without completing (target_steps={target_steps}); aborting loop"
+            )
+        prev_end_step = end_step
+        resume_rel = f"{phase_run_name}/resume_step_{end_step:06d}.pt"
         reset_cursor = False
-        use_auto = False
+        use_auto = True
 
 
-def _run_lr_sweep(  # noqa: PLR0913
-    preset: SotaTrainPreset,
+def _plan_lr_sweep(  # noqa: PLR0913
+    arch: Arch717MSpec,
+    sched: Schedule717MSpec,
     *,
     base_name: str,
     corpus_subdir: str,
     optimizer: Literal["muon_adamw", "adamw"],
+    fp8_mode: FP8Mode,
+    adamw_lr_scale: float,
     gpu: str,
     lrs: list[float],
-    pilot_steps: int,
-) -> None:
-    runner = run_sota_segment.with_options(gpu=gpu)
-    handles: list[tuple[float, modal.FunctionCall[dict[str, object]]]] = []
+    pilot_updates: int,
+    global_batch_tokens: int,
+) -> list[tuple[float, dict[str, object]]]:
+    planned_specs: list[tuple[float, dict[str, object]]] = []
+    seen_run_names: set[str] = set()
     for lr in lrs:
-        tag = f"{lr:.0e}".replace("-", "m").replace("+", "p")
-        spec = _make_phase_spec(
-            preset,
-            run_name=f"{base_name}_lr_{tag}",
+        if lr <= 0.0:
+            raise ValueError(f"LR sweep values must be positive, got {lr}")
+        probe_spec = make_717m_phase_spec(
+            arch,
+            sched,
+            run_name=base_name,
             corpus_subdir=corpus_subdir,
             phase="main",
             optimizer=optimizer,
+            fp8_mode=fp8_mode,
+            adamw_lr_scale=adamw_lr_scale,
             gpu=gpu,
-            segment_steps=pilot_steps,
-            resume_from=None,
-            reset_data_cursor=False,
+            global_batch_tokens=global_batch_tokens,
+            segment_steps_override=pilot_updates // (global_batch_tokens // V5_READER_UPDATE_TOKENS),
             peak_lr=lr,
-            target_steps_override=pilot_steps,
+            target_updates_override=pilot_updates,
         )
-        handles.append((lr, runner.spawn(spec.to_payload())))
+        rname = lr_sweep_run_name(base_name, probe_spec.peak_lr, probe_spec.to_payload())
+        if rname in seen_run_names:
+            raise ValueError(f"Duplicate LR sweep run_name detected before spawn: {rname!r}")
+        seen_run_names.add(rname)
+        payload = {**probe_spec.to_payload(), "run_name": rname}
+        planned_specs.append((probe_spec.peak_lr, payload))
+    return planned_specs
+
+
+def _run_lr_sweep(
+    planned_specs: list[tuple[float, dict[str, object]]],
+    *,
+    base_name: str,
+    gpu: str,
+) -> None:
+    runner = run_sota_segment.with_options(
+        gpu=gpu, cpu=_container_cpu(gpu), memory=_container_memory_mib(gpu)
+    )
+    sweep_launch_id = uuid.uuid4().hex[:16]
+    handles: list[tuple[float, modal.FunctionCall[dict[str, object]]]] = [
+        (lr, runner.spawn(payload, launch_id=sweep_launch_id)) for lr, payload in planned_specs
+    ]
     results: list[dict[str, object]] = []
     for lr, handle in handles:
         res = handle.get()
         nll = float(cast("float", res["final_dev_nll"]))
         bpb = float(cast("float", res["final_dev_bpb"]))
         tps = float(cast("float", res["tokens_per_sec"]))
+        vram = float(cast("float", res["peak_vram_mib"]))
         hist = cast("list[dict[str, object]]", res.get("history", []))
         max_gn = max((float(cast("float", h.get("max_grad_norm_interval", 0.0))) for h in hist), default=0.0)
         clips = sum(int(cast("int", h.get("clipped_steps_interval", 0))) for h in hist)
         row: dict[str, object] = {
             "peak_lr": lr,
+            "run_name": res["run_name"],
             "dev_nll": round(nll, 5),
             "dev_bpb": round(bpb, 5),
             "tok_per_s": round(tps, 1),
+            "peak_vram_mib": round(vram, 1),
             "max_grad_norm": round(max_gn, 4),
             "clipped_steps": clips,
             "gpu_actual": res["gpu_actual"],
@@ -354,102 +440,242 @@ def _run_lr_sweep(  # noqa: PLR0913
 
 
 @app.local_entrypoint()
-def main(  # noqa: PLR0913
+def main(  # noqa: PLR0913, PLR0914, PLR0915
     *,
-    preset: str = "150m",
+    preset: str = "717m_pilot_c6",
+    arch: str = "",
     run_name: str = "",
-    corpus_subdir: str = "scaling_v4/sota_v4_21b",
+    corpus_subdir: str = "",
     optimizer: str = "muon_adamw",
-    gpu: str = "H100",
+    fp8_mode: str = "off",
+    adamw_lr_scale: float = 1.0,
+    global_batch_tokens: int = V5_READER_UPDATE_TOKENS,
+    gpu: str = "H100!",
     peak_lr: float = 0.0,
     lr_sweep: str = "",
-    pilot_steps: int = 2000,
+    pilot_updates: int = 500,
+    target_updates: int = 0,
+    cooldown_updates: int = 0,
     segment_steps: int = 0,
     resume_main_step: int = 0,
     skip_main: bool = False,
+    enable_long_extension: bool = False,
     fresh: bool = False,
     dry_run: bool = False,
 ) -> None:
-    """Launch or resume a full two-phase (`L=512` main -> `L=2,048` ext) SOTA ARO training run."""
-    if preset not in _PRESETS:
-        raise ValueError(f"Unsupported preset {preset!r}; expected {tuple(_PRESETS)}")
+    """Launch or resume a 717M Arm C WSD run (`L=512` main -> `L=2,048` ext -> optional `L=8,192` long_ext)."""
+    arch_spec, sched_spec = resolve_717m_preset(preset, arch_override=arch)
     if optimizer not in {"muon_adamw", "adamw"}:
         raise ValueError(f"Unsupported optimizer {optimizer!r}; expected 'muon_adamw' or 'adamw'")
+    if fp8_mode not in {"off", "safe"}:
+        raise ValueError(f"Unsupported fp8_mode {fp8_mode!r}; expected 'off' or 'safe'")
     opt_mode: Literal["muon_adamw", "adamw"] = "muon_adamw" if optimizer == "muon_adamw" else "adamw"
-    cfg = _PRESETS[preset]
-    seg_steps = segment_steps if segment_steps > 0 else cfg.segment_steps
-    base_name = run_name or f"aro_sota_{cfg.name}_v4"
+    fp8_typed: FP8Mode = "safe" if fp8_mode == "safe" else "off"
+
+    # Derive default corpus_subdir from the selected schedule (`smoke_v5` vs `sota_v5_21b`) (`P0-I`).
+    resolved_corpus = corpus_subdir or sched_spec.default_corpus_subdir
+    parts = [p for p in Path(resolved_corpus).parts if p]
+    if parts and parts[0] == "scaling_v5" and len(parts) < 3:
+        raise ValueError(
+            f"corpus_subdir={resolved_corpus!r} must include the immutable build ID "
+            + "(e.g. 'scaling_v5/sota_v5_21b/b01' or 'scaling_v5/smoke_v5/b01')"
+        )
+
+    base_name = run_name or f"aro_{preset}_{arch_spec.name}_v5"
     if lr_sweep:
         lrs = [float(x.strip()) for x in lr_sweep.split(",") if x.strip()]
+        planned_specs = _plan_lr_sweep(
+            arch_spec,
+            sched_spec,
+            base_name=base_name,
+            corpus_subdir=resolved_corpus,
+            optimizer=opt_mode,
+            fp8_mode=fp8_typed,
+            adamw_lr_scale=adamw_lr_scale,
+            gpu=gpu,
+            lrs=lrs,
+            pilot_updates=pilot_updates,
+            global_batch_tokens=global_batch_tokens,
+        )
         _ = sys.stdout.write(
-            f"[modal_train_sota] LR sweep preset={cfg.name} lrs={lrs} steps={pilot_steps} "
-            + f"({pilot_steps * 65_536:,} tok each)\n"
+            f"[modal_train_sota] LR sweep preset={preset} arch={arch_spec.name} lrs={[lr for lr, _ in planned_specs]} "
+            + f"updates={pilot_updates} ({pilot_updates * V5_READER_UPDATE_TOKENS:,} tok each)\n"
         )
         if not dry_run:
-            _run_lr_sweep(
-                cfg,
-                base_name=base_name,
-                corpus_subdir=corpus_subdir,
-                optimizer=opt_mode,
-                gpu=gpu,
-                lrs=lrs,
-                pilot_steps=pilot_steps,
-            )
+            _run_lr_sweep(planned_specs, base_name=base_name, gpu=gpu)
         return
-    main_run = f"{base_name}_main"
-    ext_run = f"{base_name}_ext"
-    total_toks = (cfg.main_steps + cfg.ext_steps) * 65_536
-    est_hours = total_toks / cfg.est_tok_per_s / 3600.0
-    est_usd = est_hours * 3.95
+
+    # Construct and validate exact phase specs BEFORE printing plan or launching Modal jobs!
+    orig_main_run = f"{base_name}_main"
+    if resume_main_step > 0:
+        # Fork ALL phases into dedicated rewind directories so original checkpoints are NEVER mutated (`P0-J`).
+        fork_prefix = f"{base_name}_rewind_{resume_main_step:06d}"
+        main_run = f"{fork_prefix}_main"
+        ext_run = f"{fork_prefix}_ext"
+        long_ext_run = f"{fork_prefix}_long_ext"
+    else:
+        main_run = orig_main_run
+        ext_run = f"{base_name}_ext"
+        long_ext_run = f"{base_name}_long_ext"
+
+    main_spec = make_717m_phase_spec(
+        arch_spec,
+        sched_spec,
+        run_name=main_run,
+        corpus_subdir=resolved_corpus,
+        phase="main",
+        optimizer=opt_mode,
+        fp8_mode=fp8_typed,
+        adamw_lr_scale=adamw_lr_scale,
+        gpu=gpu,
+        global_batch_tokens=global_batch_tokens,
+        segment_steps_override=segment_steps,
+        peak_lr=peak_lr,
+        target_updates_override=target_updates,
+        cooldown_updates_override=cooldown_updates,
+    )
+    ext_spec = (
+        make_717m_phase_spec(
+            arch_spec,
+            sched_spec,
+            run_name=ext_run,
+            corpus_subdir=resolved_corpus,
+            phase="extension",
+            optimizer=opt_mode,
+            fp8_mode=fp8_typed,
+            adamw_lr_scale=adamw_lr_scale,
+            gpu=gpu,
+            global_batch_tokens=global_batch_tokens,
+            segment_steps_override=segment_steps,
+            peak_lr=peak_lr,
+        )
+        if sched_spec.ext_updates > 0
+        else None
+    )
+    long_ext_spec = (
+        make_717m_phase_spec(
+            arch_spec,
+            sched_spec,
+            run_name=long_ext_run,
+            corpus_subdir=resolved_corpus,
+            phase="long_extension",
+            optimizer=opt_mode,
+            fp8_mode=fp8_typed,
+            adamw_lr_scale=adamw_lr_scale,
+            gpu=gpu,
+            global_batch_tokens=global_batch_tokens,
+            segment_steps_override=segment_steps,
+            peak_lr=peak_lr,
+        )
+        if (enable_long_extension and sched_spec.long_ext_updates > 0)
+        else None
+    )
+    main_updates_eff = target_updates if target_updates > 0 else sched_spec.main_updates
+    long_toks = (sched_spec.long_ext_updates * V5_READER_UPDATE_TOKENS) if long_ext_spec is not None else 0
+    total_toks = (main_updates_eff + sched_spec.ext_updates) * V5_READER_UPDATE_TOKENS + long_toks
+    world_size = parse_modal_gpu_count(gpu)
+    scale_eff = 1.0 if world_size == 1 else (0.80 if world_size <= 4 else 0.75)
+    est_tps = arch_spec.est_tok_per_s * world_size * scale_eff
+    est_hours = total_toks / est_tps / 3600.0
+    est_usd = est_hours * MODAL_H100_USD_PER_HOUR * world_size
     plan = {
-        "preset": cfg.name,
+        "preset": preset,
+        "arch": arch_spec.name,
         "run_name": base_name,
-        "corpus_subdir": corpus_subdir,
+        "main_run": main_run,
+        "ext_run": ext_run if ext_spec is not None else None,
+        "long_ext_run": long_ext_run if long_ext_spec is not None else None,
+        "corpus_subdir": resolved_corpus,
         "optimizer": opt_mode,
+        "fp8_mode": fp8_typed,
+        "adamw_lr_scale": adamw_lr_scale,
+        "global_batch_tokens": global_batch_tokens,
+        "microbatch_tokens": DEFAULT_MICROBATCH_TOKENS,
         "gpu": gpu,
-        "peak_lr": peak_lr if peak_lr > 0.0 else cfg.peak_lr,
-        "main_steps": cfg.main_steps,
-        "ext_steps": cfg.ext_steps,
-        "segment_steps": seg_steps,
+        "peak_lr": main_spec.peak_lr,
+        "main_steps": main_spec.target_steps,
+        "ext_steps": 0 if ext_spec is None else (ext_spec.target_steps - main_spec.target_steps),
+        "long_ext_steps": 0 if long_ext_spec is None else (long_ext_spec.target_steps - (ext_spec.target_steps if ext_spec is not None else main_spec.target_steps)),
+        "enable_long_extension": enable_long_extension,
+        "segment_steps": main_spec.segment_steps,
+        "eval_tokens": main_spec.eval_tokens,
         "total_tokens": total_toks,
         "est_h100_hours": round(est_hours, 2),
         "est_h100_usd": round(est_usd, 2),
+        "model_cfg_layers": build_717m_aro_cfg(arch_spec, max_seq_len=8192 if enable_long_extension else 2048).n_layers,
     }
     _ = sys.stdout.write(f"[modal_train_sota] plan={json.dumps(plan)}\n")
     if dry_run:
         return
 
+    final_res: dict[str, object] = {}
     if not skip_main:
         init_main_resume = (
-            f"{main_run}/resume_step_{resume_main_step:06d}.pt" if resume_main_step > 0 else None
+            f"{orig_main_run}/resume_step_{resume_main_step:06d}.pt" if resume_main_step > 0 else None
         )
-        _ = _run_phase_loop(
-            cfg,
+        final_res = _run_phase_loop(
+            arch_spec,
+            sched_spec,
             phase_run_name=main_run,
-            corpus_subdir=corpus_subdir,
+            corpus_subdir=resolved_corpus,
             phase="main",
             optimizer=opt_mode,
+            fp8_mode=fp8_typed,
+            adamw_lr_scale=adamw_lr_scale,
             gpu=gpu,
-            segment_steps=seg_steps,
+            segment_steps_override=segment_steps,
             initial_resume=init_main_resume,
             initial_reset_cursor=False,
-            auto_resume=not fresh and resume_main_step <= 0,
+            auto_resume=not fresh,
             peak_lr=peak_lr,
+            global_batch_tokens=global_batch_tokens,
+            target_updates_override=target_updates,
+            cooldown_updates_override=cooldown_updates,
         )
 
-    final_res = _run_phase_loop(
-        cfg,
-        phase_run_name=ext_run,
-        corpus_subdir=corpus_subdir,
-        phase="extension",
-        optimizer=opt_mode,
-        gpu=gpu,
-        segment_steps=seg_steps,
-        initial_resume=f"{main_run}/resume_latest.pt",
-        initial_reset_cursor=True,
-        auto_resume=not fresh,
-        peak_lr=peak_lr,
-    )
+    if ext_spec is not None:
+        final_res = _run_phase_loop(
+            arch_spec,
+            sched_spec,
+            phase_run_name=ext_run,
+            corpus_subdir=resolved_corpus,
+            phase="extension",
+            optimizer=opt_mode,
+            fp8_mode=fp8_typed,
+            adamw_lr_scale=adamw_lr_scale,
+            gpu=gpu,
+            segment_steps_override=segment_steps,
+            initial_resume=f"{main_run}/resume_step_{main_spec.target_steps:06d}.pt",
+            initial_reset_cursor=True,
+            auto_resume=not fresh,
+            peak_lr=peak_lr,
+            global_batch_tokens=global_batch_tokens,
+            target_updates_override=target_updates,
+            cooldown_updates_override=cooldown_updates,
+        )
+
+    if long_ext_spec is not None:
+        parent_le_run = ext_run if ext_spec is not None else main_run
+        parent_le_step = ext_spec.target_steps if ext_spec is not None else main_spec.target_steps
+        final_res = _run_phase_loop(
+            arch_spec,
+            sched_spec,
+            phase_run_name=long_ext_run,
+            corpus_subdir=resolved_corpus,
+            phase="long_extension",
+            optimizer=opt_mode,
+            fp8_mode=fp8_typed,
+            adamw_lr_scale=adamw_lr_scale,
+            gpu=gpu,
+            segment_steps_override=segment_steps,
+            initial_resume=f"{parent_le_run}/resume_step_{parent_le_step:06d}.pt",
+            initial_reset_cursor=True,
+            auto_resume=not fresh,
+            peak_lr=peak_lr,
+            global_batch_tokens=global_batch_tokens,
+            target_updates_override=target_updates,
+            cooldown_updates_override=cooldown_updates,
+        )
     out_path = Path("tmp") / f"{base_name}_final_result.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _ = out_path.write_text(json.dumps(final_res, indent=2), encoding="utf-8")

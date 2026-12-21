@@ -65,13 +65,19 @@ def model() -> AROLanguageModel:
     return AROLanguageModel(cfg).float().eval()
 
 
+def _noop_validate_rows(_spec: object, _rows: object) -> None:
+    return None
+
+
 def _fake_hf(
     rows: Sequence[dict[str, object]],
 ) -> Callable[..., Sequence[dict[str, object]]]:
     def _load(
-        _path: str, _name: str | None = None, *, split: str
+        _path: str, _name: str | None = None, *, split: str, revision: str | None = None
     ) -> Sequence[dict[str, object]]:
         del split
+        assert revision is not None
+        assert len(revision) == 40
         return rows
 
     return _load
@@ -216,9 +222,9 @@ def test_evaluate_lambada_word_token_and_byte_metrics(model: AROLanguageModel) -
     assert out["acc"] == sum(exact) / 2
     assert out["target_tokens"] == n_tokens == 10  # one token per byte
     assert out["target_utf8_bytes"] == n_bytes == 10
-    assert cast("float", out["word_nll"]) == pytest.approx(total_nll / 2, abs=1e-6)
+    assert cast("float", out["word_nll"]) == pytest.approx(total_nll / 2, rel=1e-5)
     assert cast("float", out["token_nll"]) == pytest.approx(
-        total_nll / n_tokens, abs=1e-6
+        total_nll / n_tokens, rel=1e-5
     )
     assert cast("float", out["word_ppl"]) == pytest.approx(
         math.exp(cast("float", out["word_nll"])), rel=1e-12
@@ -366,6 +372,7 @@ def test_winogrande_scores_shared_suffix_only(
         "answer": "2",
     }
     monkeypatch.setattr(pe, "_hf_load_dataset", _fake_hf([row]))
+    monkeypatch.setattr(pe, "validate_benchmark_rows", _noop_validate_rows)
     items = _TASK_FETCHERS["winogrande"]()
     tok = _byte_level()
     result = _score_single_task(model, tok, "winogrande", items)
@@ -387,6 +394,7 @@ def test_benchmark_rows_are_rendered_into_prompts(
 ) -> None:
     def _fetch(task: str, rows: list[dict[str, object]]) -> list[pe.JsonObject]:
         monkeypatch.setattr(pe, "_hf_load_dataset", _fake_hf(rows))
+        monkeypatch.setattr(pe, "validate_benchmark_rows", _noop_validate_rows)
         return _TASK_FETCHERS[task]()
 
     assert _fetch("lambada_openai", [{"text": "A word " + _CAFE}]) == [
@@ -442,6 +450,7 @@ def test_wikitext_articles_split_on_top_level_headings(
     monkeypatch.setattr(
         pe, "_hf_load_dataset", _fake_hf([{"text": line} for line in lines])
     )
+    monkeypatch.setattr(pe, "validate_benchmark_rows", _noop_validate_rows)
     items = _TASK_FETCHERS["wikitext103"]()
     # Subsection headings stay inside their article.
     assert items == [

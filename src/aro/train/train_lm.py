@@ -274,6 +274,26 @@ class StridedBlockReader:
         xb, yb, _ = next_strided_packed_batch(self._tokens(block_id), local, block.streams, block.seq_len)
         return xb, yb
 
+    def batch_slice(
+        self, global_update: int, first_row: int, row_count: int
+    ) -> tuple[Tensor, Tensor]:
+        """Read rows `[first_row, first_row + row_count)` using the exact global stream stride."""
+        block_id, local = self.manifest.locate(global_update)
+        block = self.manifest.blocks[block_id]
+        if first_row < 0 or row_count <= 0 or first_row + row_count > block.streams:
+            raise ValueError(
+                f"Row slice [{first_row}, {first_row + row_count}) outside block streams={block.streams}"
+            )
+        data = self._tokens(block_id)
+        length = block.seq_len
+        stride = block.usable_updates * length
+        windows = data.as_strided(
+            (row_count, length + 1),
+            (stride, 1),
+            storage_offset=int(data.storage_offset()) + first_row * stride + local * length,
+        ).to(torch.long)
+        return windows[:, :-1], windows[:, 1:]
+
     def long_context_batch(
         self, global_update: int, *, start_update: int, end_update: int, seq_len: int
     ) -> tuple[Tensor, Tensor]:
@@ -380,30 +400,149 @@ def is_wsd_stable_step(step: int, sched: WsdSchedule) -> bool:
     )
 
 
+def is_wsd_constant_lr_step(step: int, sched: WsdSchedule) -> bool:
+    """Return whether `step` lies in a constant-LR plateau (stable peak LR or post-cooldown min LR)."""
+    if is_wsd_stable_step(step, sched):
+        return True
+    return (
+        sched.cooldown_start_step is not None
+        and sched.cooldown_steps > 0
+        and step >= sched.cooldown_start_step + sched.cooldown_steps
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MaskedTextEvalMetrics:
+    """Exact FP64 masked text NLL, UTF-8 byte count, scored target count, and BPB."""
+
+    mean_nll: float
+    bpb: float
+    scored_targets: int
+    scored_utf8_bytes: int
+
+
 @torch.no_grad()
-def packed_dev_nll(
+def exact_masked_text_bpb(  # noqa: PLR0913, PLR0914
+    model: AROLanguageModel,
+    data: Tensor,
+    byte_lengths: Sequence[int],
+    *,
+    n_batches: int,
+    batch_size: int,
+    seq_len: int,
+    excluded_ids: Sequence[int] = (0,),
+    max_eval_tokens: int = 2048,
+    rank: int = 0,
+    world_size: int = 1,
+    reduce_fn: Callable[[Tensor], Tensor] | None = None,
+) -> MaskedTextEvalMetrics:
+    """Compute exact FP64 text BPB over actual scored raw targets (excluding EOD/controls).
+
+    Unlike dividing a subset's mean NLL by the whole split's byte/token ratio, this sums
+    `-log p(y)` and `byte_lengths[y]` over the exact same scored target positions in FP64
+    without wraparound, chunking rows to <= `max_eval_tokens` per forward to bound logits VRAM.
+    When `world_size > 1`, shards batches round-robin across ranks and sums FP64 accumulators
+    globally via `reduce_fn` before computing `mean_nll` and `bpb`.
+    """
+    needed = n_batches * batch_size * seq_len + 1
+    if data.shape[0] < needed:
+        raise ValueError(
+            f"Eval split has {data.shape[0]} tokens, need {needed} without wraparound"
+        )
+    sub_b = max(1, min(batch_size, max_eval_tokens // max(1, seq_len)))
+    was_training = model.training
+    _ = model.eval()
+    try:
+        dev = module_device(model)
+        byte_lut = torch.tensor(list(byte_lengths), device=dev, dtype=torch.int64)
+        excl_mask_lut = torch.zeros(len(byte_lengths), device=dev, dtype=torch.bool)
+        for tid in excluded_ids:
+            if 0 <= tid < len(byte_lengths):
+                excl_mask_lut[tid] = True
+        total_nll_t = torch.zeros((), device=dev, dtype=torch.float64)
+        total_bytes_t = torch.zeros((), device=dev, dtype=torch.int64)
+        total_targets_t = torch.zeros((), device=dev, dtype=torch.int64)
+        cursor = 0
+        with model.eager_mode():
+            for batch_idx in range(n_batches):
+                xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
+                if world_size > 1 and (batch_idx % world_size) != rank:
+                    continue
+                for row0 in range(0, batch_size, sub_b):
+                    xb_dev = xb[row0 : row0 + sub_b].to(dev)
+                    yb_dev = yb[row0 : row0 + sub_b].to(dev)
+                    tok_nll = model.forward_token_nll(
+                        xb_dev, yb_dev, max_chunk_tokens=max_eval_tokens
+                    ).to(torch.float64)
+                    keep = (~excl_mask_lut[yb_dev]) & (byte_lut[yb_dev] > 0)
+                    total_nll_t += torch.where(keep, tok_nll, 0.0).sum()
+                    total_bytes_t += torch.where(keep, byte_lut[yb_dev], 0).sum()
+                    total_targets_t += keep.sum()
+        # Single host synchronization for all three scalar accumulators via packed 3-element tensor.
+        packed = torch.stack(
+            (
+                total_nll_t,
+                total_bytes_t.to(torch.float64),
+                total_targets_t.to(torch.float64),
+            )
+        )
+        if reduce_fn is not None:
+            packed = reduce_fn(packed)
+        packed_cpu = packed.cpu()
+        total_nll = float(packed_cpu[0].item())
+        total_bytes = round(float(packed_cpu[1].item()))
+        total_targets = round(float(packed_cpu[2].item()))
+        if not math.isfinite(total_nll):
+            raise RuntimeError(f"Non-finite exact_masked_text_bpb NLL sum: {total_nll}")
+        if total_targets <= 0 or total_bytes <= 0:
+            raise ValueError("No scorable raw text targets found in eval subset")
+        mean_nll = total_nll / float(total_targets)
+        bpb = total_nll / (math.log(2.0) * float(total_bytes))
+        if not (math.isfinite(mean_nll) and math.isfinite(bpb)):
+            raise RuntimeError(f"Non-finite dev metrics: mean_nll={mean_nll}, bpb={bpb}")
+        return MaskedTextEvalMetrics(
+            mean_nll=mean_nll,
+            bpb=bpb,
+            scored_targets=total_targets,
+            scored_utf8_bytes=total_bytes,
+        )
+    finally:
+        _ = model.train(was_training)
+
+
+@torch.no_grad()
+def packed_dev_nll(  # noqa: PLR0913
     model: AROLanguageModel,
     data: Tensor,
     *,
     n_batches: int,
     batch_size: int,
     seq_len: int,
+    rank: int = 0,
+    world_size: int = 1,
+    reduce_fn: Callable[[Tensor], Tensor] | None = None,
 ) -> float:
     """Mean NLL over the first `n_batches` sequential packed windows, with one host sync.
 
-    Accumulates in model dtype on the model's device and leaves `model.training` unchanged.
+    Accumulates in FP64 on the model's device (or model dtype on single rank) and leaves
+    `model.training` unchanged.
     """
     was_training = model.training
     _ = model.eval()
     try:
         dev = module_device(model)
-        total = torch.zeros((), device=dev, dtype=next(model.parameters()).dtype)
+        accum_dtype = torch.float64 if world_size > 1 else next(model.parameters()).dtype
+        total = torch.zeros((), device=dev, dtype=accum_dtype)
         cursor = 0
         with model.eager_mode():
-            for _ in range(n_batches):
+            for batch_idx in range(n_batches):
                 xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
+                if world_size > 1 and (batch_idx % world_size) != rank:
+                    continue
                 loss = model.forward_loss(xb.to(dev), yb.to(dev))
-                total += loss.detach()
+                total += loss.detach().to(accum_dtype)
+        if reduce_fn is not None:
+            total = reduce_fn(total)
         return float(total.item()) / float(n_batches)
     finally:
         _ = model.train(was_training)
@@ -555,6 +694,7 @@ class CudaGraphStepRunner:
         sample_batch: tuple[Tensor, Tensor],
         *,
         grad_accum_steps: int = 1,
+        loss_scale: float | None = None,
     ) -> None:
         """Warm up on a side stream and capture fixed-shape forward+backward CUDA graph(s)."""
         if grad_accum_steps <= 0:
@@ -576,7 +716,7 @@ class CudaGraphStepRunner:
         self._pin_events = [torch.cuda.Event() for _ in range(n_slots)]
         self._pin_used = [False] * n_slots
         self._pin_idx = 0
-        scale = 1.0 / float(grad_accum_steps)
+        scale = (1.0 / float(grad_accum_steps)) if loss_scale is None else float(loss_scale)
         dev = self._static_xb.device
         side = torch.cuda.Stream(device=dev)
         cur = torch.cuda.current_stream(device=dev)
@@ -677,15 +817,17 @@ def eager_accum_step(
     opt: torch.optim.Optimizer,
     microbatches: Sequence[tuple[Tensor, Tensor]],
     dev: torch.device,
+    *,
+    loss_scale: float | None = None,
 ) -> Tensor:
-    """Zero grads, accumulate mean-scaled eager backward over `microbatches`, return detached loss.
+    """Zero grads, accumulate scaled eager backward over `microbatches`, return detached loss.
 
     Eager counterpart of `CudaGraphStepRunner.forward_backward_accum`; the loss keeps model dtype.
     """
     if not microbatches:
         raise ValueError("microbatches must be non-empty")
     opt.zero_grad(set_to_none=True)
-    scale = 1.0 / float(len(microbatches))
+    scale = (1.0 / float(len(microbatches))) if loss_scale is None else float(loss_scale)
     total: Tensor | None = None
     for xb, yb in microbatches:
         scaled = loss_fn(xb.to(dev), yb.to(dev)) * scale

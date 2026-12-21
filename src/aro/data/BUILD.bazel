@@ -3,9 +3,46 @@ load("//tools/bzl:build_file_checks.bzl", "check_build_file")
 load("//tools/bzl:pyright.bzl", "pyright_test")
 
 py_library(
+    name = "benchmark_registry",
+    srcs = ["benchmark_registry.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+)
+
+py_library(
+    name = "chat_format",
+    srcs = ["chat_format.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro:__pkg__",
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
     name = "data",
     srcs = ["__init__.py"],
     imports = ["../.."],
+)
+
+py_library(
+    name = "local_tool_fixtures",
+    srcs = ["local_tool_fixtures.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+    ],
 )
 
 py_library(
@@ -32,9 +69,60 @@ py_library(
         "//tests:__pkg__",
     ],
     deps = [
+        ":chat_format",
         ":scaling_corpus",
         "@pypi//numpy",
         "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "v5_packer",
+    srcs = ["v5_packer.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+        ":scaling_corpus",
+        ":sota_corpus",
+        "@pypi//numpy",
+    ],
+)
+
+py_library(
+    name = "v5_recipe",
+    srcs = ["v5_recipe.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":benchmark_registry",
+        ":chat_format",
+        ":scaling_corpus",
+        ":v5_packer",
+        "@pypi//numpy",
+    ],
+)
+
+py_library(
+    name = "v5_stage_helpers",
+    srcs = ["v5_stage_helpers.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+        ":scaling_corpus",
+        ":sota_corpus",
+        ":v5_packer",
+        "@pypi//numpy",
     ],
 )
 
@@ -43,9 +131,15 @@ py_library(
 pyright_test(
     name = "pyright_test",
     deps = [
+        ":benchmark_registry",
+        ":chat_format",
         ":data",
+        ":local_tool_fixtures",
         ":scaling_corpus",
         ":sota_corpus",
+        ":v5_packer",
+        ":v5_recipe",
+        ":v5_stage_helpers",
     ],
 )
 

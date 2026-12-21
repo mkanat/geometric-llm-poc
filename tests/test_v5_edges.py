@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 import pytest
 
-from aro.data import local_tool_fixtures as ltf
 from aro.data import v5_packer as vp
 from aro.data.chat_format import (
     EOD_ID,
@@ -66,7 +65,6 @@ def _tiny_tok(tmp_path: Path) -> tuple[Tokenizer, tuple[bytes, ...]]:
         vocab_size=400,
         max_utf8_bytes=32_000,
         special_tokens=V5_SPECIAL_TOKENS,
-        pretokenizer_style="v5_qwen",
     )
     tok = load_verified_tokenizer(tmp_path / "tokenizer.json", expected_sha256=rep.tokenizer_sha256)
     return tok, token_id_byte_table(tok)
@@ -390,9 +388,7 @@ def test_fim_and_dataset_adapter_and_local_fixture_edges(tmp_path: Path) -> None
         }
     ) is None
 
-    # Local fixture error helpers & zero count.
-    assert "error" in ltf._exec_convert(1.0, "xx", "yy")  # pyright: ignore[reportPrivateUsage]
-    assert "error" in ltf._exec_calendar("1999-01-01")  # pyright: ignore[reportPrivateUsage]
+    # Local fixture zero count.
     assert list(generate_local_tool_loops(count=0)) == []
 
 

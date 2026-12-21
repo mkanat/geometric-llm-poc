@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -12,13 +14,14 @@ import torch
 
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import seed_all
+from aro.train import posttrain_runner as posttrain_runner_mod
 from aro.train.distributed import CoalescedGradAllReducer, DistributedContext
 from aro.train.posttrain_losses import (
     LossTerms,
     PairLossConfig,
     PolicyLossConfig,
     advantages,
-    policy_loss,
+    selected_policy_loss,
 )
 from aro.train.posttrain_runner import (
     OnlineRlConfig,
@@ -34,7 +37,6 @@ from aro.train.posttrain_runner import (
 )
 from aro.train.posttrain_state import (
     BoundarySnapshot,
-    measure_probes,
     resume_boundary,
     save_boundary,
 )
@@ -58,8 +60,8 @@ def _tiny_model(seed: int = 19) -> AROLanguageModel:
     return AROLanguageModel(cfg)
 
 
-def test_optimizer_groups_and_probe_trajectory_invariance(tmp_path: Path) -> None:
-    """Separate decay/embedding/radial/no-decay groups respect LR scales; probes leave trajectory unchanged."""
+def test_optimizer_groups() -> None:
+    """Separate decay/embedding/radial/no-decay groups respect LR scales."""
     m = _tiny_model()
     opt = build_posttrain_optimizer(m, lr=1e-4, weight_decay=0.01, emb_lr_scale=0.25, radial_lr_scale=0.5)
     by_name = {str(cast("dict[str, object]", g)["name"]): cast("dict[str, object]", g) for g in opt.param_groups}
@@ -68,37 +70,6 @@ def test_optimizer_groups_and_probe_trajectory_invariance(tmp_path: Path) -> Non
     assert float(str(by_name["embedding"]["weight_decay"])) == pytest.approx(0.0)
     assert float(str(by_name["embedding"]["lr"])) == pytest.approx(2.5e-5)
     assert float(str(by_name["radial_metric"]["lr"])) == pytest.approx(5.0e-5)
-
-    # Probe ON vs probe OFF produces bitwise identical training trajectory!
-    x = torch.tensor([[0, 5, 6, 7, 8, 9, 10, 11]], dtype=torch.long)
-    y = torch.tensor([[5, 6, 7, 8, 9, 10, 11, 2]], dtype=torch.long)
-    mask = torch.tensor([[False, False, False, True, True, True, True, True]])
-
-    m_off = _tiny_model(23)
-    m_on = _tiny_model(23)
-    res_off = run_stage(
-        m_off,
-        StageRunConfig(stage="sft", total_steps=4, peak_lr=5e-3, probe_every=0),
-        DistributedContext(),
-        lambda _s, _r: [(x, y, mask)],
-        attempt_dir=tmp_path / "off",
-    )
-    res_on = run_stage(
-        m_on,
-        StageRunConfig(stage="sft", total_steps=4, peak_lr=5e-3, probe_every=2),
-        DistributedContext(),
-        lambda _s, _r: [(x, y, mask)],
-        attempt_dir=tmp_path / "on",
-        probe_sample_ids=x,
-    )
-    assert len(res_on.probes) == 2
-    assert res_on.losses == res_off.losses
-    for p1, p2 in zip(m_off.parameters(), m_on.parameters(), strict=True):
-        torch.testing.assert_close(p1, p2, rtol=0.0, atol=0.0)
-
-    probe_with_ref = measure_probes(m_on, sample_ids=x, reference_emb=m_off.token_emb, lags=(2048, 8192))
-    assert float(str(probe_with_ref["scaled_embedding_drift"])) == pytest.approx(0.0)
-    assert "lag_2048" in str(probe_with_ref["radial_time_retention"])
 
 
 def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # noqa: PLR0914
@@ -379,8 +350,9 @@ def test_step_update_skips_zero_signal_and_nonfinite(tmp_path: Path) -> None:  #
             (torch.full((9,), -3.0), torch.ones((9,), dtype=torch.bool)),
         ],
         lambda item: masked_nll(
-            cast("tuple[torch.Tensor, torch.Tensor]", item)[0] + (m.log_gamma.sum() * 0.0),
-            cast("tuple[torch.Tensor, torch.Tensor]", item)[1],
+            (cast("tuple[torch.Tensor, torch.Tensor]", item)[0] + (m.log_gamma.sum() * 0.0))[
+                cast("tuple[torch.Tensor, torch.Tensor]", item)[1]
+            ]
         ),
     )
     assert r_uneven.stepped
@@ -417,7 +389,9 @@ def test_step_update_skips_zero_signal_and_nonfinite(tmp_path: Path) -> None:  #
     m.token_emb.requires_grad = True
 
 
-def test_train_online_rl_kl_policy_version_and_divergence_guard(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR0914, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`train_online` runs two-minibatch Dr. GRPO with optional exact KL, rejects stale versions, and stops on divergence."""
     model = _tiny_model(71)
     ref = _tiny_model(71)
@@ -656,7 +630,13 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(tmp_path: Path) 
     assert cast("dict[str, object]", zsig_latest["snapshot"])["step"] == res_zsig.steps_completed
     assert (tmp_path / "rl_zsig" / "telemetry.jsonl").is_file()
 
-    # Round 4 P1-9: monotonic stop_deadline_s halts cleanly and persists non-zero spend_usd + per_rank_rng_states!
+    # Round 4 P1-9: post-step stop_deadline_unix halts cleanly and persists spend_usd + per_rank_rng_states!
+    sft_ticks = iter([-1.0, 1.0])
+    monkeypatch.setattr(
+        posttrain_runner_mod,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, time=lambda: next(sft_ticks, 1.0)),
+    )
     m_dl = _tiny_model(82)
     res_dl = run_stage(
         m_dl,
@@ -664,7 +644,7 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(tmp_path: Path) 
             stage="sft",
             total_steps=4,
             peak_lr=1e-3,
-            stop_deadline_s=0.0,
+            stop_deadline_unix=0.0,
             hourly_usd_rate=18.43,
         ),
         DistributedContext(),
@@ -677,10 +657,16 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(tmp_path: Path) 
     dl_ckpt = cast("dict[str, object]", torch.load(res_dl.last_boundary_path, map_location="cpu", weights_only=True))
     assert "0" in cast("dict[str, object]", dl_ckpt["per_rank_rng_states"])
     # RL wall-clock deadline triggers clean collective checkpoint + early stop!
+    rl_ticks = iter([-1.0, 1.0])
+    monkeypatch.setattr(
+        posttrain_runner_mod,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, time=lambda: next(rl_ticks, 1.0)),
+    )
     m_rl_dl = _tiny_model(83)
     res_rl_dl = train_online(
         m_rl_dl,
-        OnlineRlConfig(num_rollout_batches=4, peak_lr=1e-3, stop_deadline_s=0.0, hourly_usd_rate=18.43),
+        OnlineRlConfig(num_rollout_batches=4, peak_lr=1e-3, stop_deadline_unix=0.0, hourly_usd_rate=18.43),
         DistributedContext(),
         lambda _b, pv: (
             OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_dl.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
@@ -688,6 +674,7 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(tmp_path: Path) 
         ),
         attempt_dir=tmp_path / "rl_dl",
     )
+    monkeypatch.undo()
     assert res_rl_dl.stopped_early_reason == "wall_clock_deadline_reached"
     assert res_rl_dl.steps_completed == 2
 
@@ -728,13 +715,13 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(tmp_path: Path) 
             red,
             DistributedContext(),
             mbs,
-            lambda item: policy_loss(
+            lambda item: selected_policy_loss(
                 mod.forward_action_log_probs(
                     cast("tuple[torch.Tensor, ...]", item)[0],
                     cast("tuple[torch.Tensor, ...]", item)[1],
-                    None,
+                    cast("tuple[torch.Tensor, ...]", item)[5],
                 ),
-                cast("tuple[torch.Tensor, ...]", item)[2],
+                cast("tuple[torch.Tensor, ...]", item)[2][cast("tuple[torch.Tensor, ...]", item)[5]],
                 advantages(cast("tuple[torch.Tensor, ...]", item)[3], cast("tuple[torch.Tensor, ...]", item)[4], mode="dr_grpo"),
                 cast("tuple[torch.Tensor, ...]", item)[5],
                 None,

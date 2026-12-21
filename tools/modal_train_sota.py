@@ -250,7 +250,8 @@ def run_sota_segment(
     world_size = int(str(spec_payload.get("world_size", 1)))
     try:
         if world_size > 1:
-            out = mt.launch_torchrun_segment(
+            out = mt.launch_torchrun_worker(
+                "aro.train.distributed_worker",
                 spec_payload,
                 world_size=world_size,
                 data_root=mt.REMOTE_DATA_MOUNT,

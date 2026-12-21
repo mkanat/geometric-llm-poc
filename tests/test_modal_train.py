@@ -91,10 +91,8 @@ def test_checkpoint_roundtrip_dtype_and_validation(tmp_path: Path) -> None:
     ckpt = tmp_path / "tiny_fp64.pt"
     save_model_checkpoint(ckpt, model, model_kind="aro", precision="fp64")
 
-    loaded64_ckpt = load_checkpoint(ckpt)
-    loaded64, kind = loaded64_ckpt.model, loaded64_ckpt.kind
+    loaded64 = load_checkpoint(ckpt).model
     loaded32 = load_checkpoint(ckpt, dtype=torch.float32).model
-    assert kind == "aro"
     assert isinstance(loaded64, AROLanguageModel)
     assert loaded64.token_emb.dtype == torch.float64
     assert loaded32.token_emb.dtype == torch.float32
@@ -109,7 +107,6 @@ def test_checkpoint_roundtrip_dtype_and_validation(tmp_path: Path) -> None:
     torch.save({"model_cfg": asdict(cfg), "state_dict": model.state_dict()}, no_kind)
     with pytest.raises(ValueError, match="no model_kind"):
         _ = load_checkpoint(no_kind)
-    assert load_checkpoint(no_kind, kind="aro").kind == "aro"
 
     mixed_state = dict(cast("dict[str, torch.Tensor]", model.state_dict()))
     mixed_state["log_gamma"] = mixed_state["log_gamma"].float()

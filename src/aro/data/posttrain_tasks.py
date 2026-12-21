@@ -117,6 +117,8 @@ def make_math(  # noqa: PLR0914
         answer_format = "integer"
     elif level == 2:
         n1, d1, n2, d2 = 1, 2, 1, 3
+        f1 = Fraction(n1, d1)
+        f2 = Fraction(n2, d2)
         for _ in range(256):
             n1, d1 = rng.randint(1, 19), rng.randint(2, 15)
             n2, d2 = rng.randint(1, 19), rng.randint(2, 15)
@@ -126,7 +128,7 @@ def make_math(  # noqa: PLR0914
             canon = f"math2:{p1.numerator}/{p1.denominator}+{p2.numerator}/{p2.denominator}"
             if _split_bucket(canon) == split:
                 break
-        frac = Fraction(n1, d1) + Fraction(n2, d2)
+        frac = f1 + f2
         prompt = f"Express {n1}/{d1} + {n2}/{d2} as a reduced fraction or integer.{think_instr}"
         answer_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
         think_body = f"Common denominator {d1 * d2}: ({n1 * d2} + {n2 * d1})/{d1 * d2} reduces to {answer_str}."
@@ -524,9 +526,9 @@ def make_grounded(  # noqa: PLR0914, PLR0915
     if variant == "missing":
         facts = facts[:2]
 
-    core_docs = [*facts, distractor]
+    docs: list[tuple[str, str]] = [*facts, distractor]
     rng_pos = _rng_for("grounded_reorder" if variant == "reordered" else "grounded_order", seed)
-    rng_pos.shuffle(core_docs)
+    rng_pos.shuffle(docs)
 
     question = (
         f"Using only the active records above, compute the total credit cost (units * unit cost) "
@@ -536,7 +538,6 @@ def make_grounded(  # noqa: PLR0914, PLR0915
     # Build filler documents in O(N) time to scale cleanly to short / 4K / 8K budgets!
     target_prompt_tokens = max(128, int(budget * 0.72))
     max_prompt_tokens = max(128, budget - 96)
-    docs: list[tuple[str, str]] = list(core_docs)
     base_str = "\n".join(f"[DOC-{i + 1:03d}] {text}" for i, (_, text) in enumerate(docs)) + "\n\n" + question
     est_tokens = len(encode_literal(tok, base_str))
     filler_idx = 0
@@ -562,13 +563,13 @@ def make_grounded(  # noqa: PLR0914, PLR0915
     doc_nums = list(range(10, 10 + len(docs) + 12))
     rng_ids.shuffle(doc_nums)
     doc_labels = [f"DOC-{doc_nums[i]:02d}" for i in range(len(docs))]
-    evidence_ids = [
+    evidence_ids: list[JsonValue] = [
         doc_labels[i] for i, (tag, _) in enumerate(docs) if tag.startswith("fact_")
     ]
     prompt_body = "\n".join(f"[{doc_labels[i]}] {text}" for i, (_, text) in enumerate(docs)) + "\n\n" + question
     insufficient = variant == "missing"
     expected_answer: JsonValue = "INSUFFICIENT_EVIDENCE" if insufficient else total
-    expected_evidence: list[JsonValue] = [] if insufficient else list(evidence_ids)
+    expected_evidence: list[JsonValue] = [] if insufficient else evidence_ids
     ref_json = json.dumps(
         {"answer": expected_answer, "evidence_ids": expected_evidence},
         separators=(",", ":"),
@@ -709,52 +710,57 @@ class ToolWorldState:
 
     def to_task(self) -> Task:
         """Expose only the public system+user prompt turns derived directly from `required_call_sequence()`."""
-        seq = self.required_call_sequence()
-        req_trans: list[JsonValue] = [tag for tag, _, _ in seq]
-        req_set = {tag for tag, _, _ in seq}
-        parts_sys: list[str] = []
-        parts_user: list[str] = []
-        if "check_tariff" in req_set:
-            parts_sys.append("check regional tariffs")
-            parts_user.append("tariff")
-        if "verify_carrier" in req_set:
-            parts_sys.append("verify carrier fees")
-            parts_user.append("carrier")
-        extra_sys = f" Also {' and '.join(parts_sys)} before reporting the total." if parts_sys else ""
-        extra_user = f", include {' and '.join(parts_user)} surcharges" if parts_user else ""
-        sys_turn = ChatTurn(
-            role="system",
-            content=(
-                "Use the declared tools to verify inventory, warehouse availability, and shipping "
-                f"before reporting the exact final total cost and budget status.{extra_sys}"
-            ),
-            tools=self.tools,
-        )
-        prefix_ctx = f"{self.catalog_context}\n\n" if self.catalog_context else ""
-        user_turn = ChatTurn(
-            role="user",
-            content=(
-                f"{prefix_ctx}Order {self.quantity} units of {self.sku}. Our total budget limit is "
-                f"{self.budget_limit} credits. Check inventory, verify warehouse availability "
-                "(follow fallback warehouses if any are offline), get a shipment quote"
-                f"{extra_user}, and "
-                'reply with JSON {"total_cost": <int>, "within_budget": <bool>, "warehouse": <str>}.'
-            ),
-        )
-        return Task(
-            task_id=self.world_id,
-            group_id=self.world_id,
-            domain="tools",
-            prompt_turns=(sys_turn, user_turn),
-            private_key={
-                "expected_total": self.expected_final_total,
-                "within_budget": self.within_budget,
-                "expected_warehouse": self.backup_warehouse,
-                "required_transitions": req_trans,
-                "canonical_key": self.canonical_key,
-            },
-            max_new_tokens=160,
-        )
+        return _world_to_task(self, self.required_call_sequence())
+
+
+def _world_to_task(
+    world: ToolWorldState,
+    seq: tuple[tuple[str, str, dict[str, JsonValue]], ...],
+) -> Task:
+    req_trans: list[JsonValue] = [tag for tag, _, _ in seq]
+    parts_sys: list[str] = []
+    parts_user: list[str] = []
+    if world.max_turns >= 6:
+        parts_sys.append("check regional tariffs")
+        parts_user.append("tariff")
+    if world.max_turns >= 7:
+        parts_sys.append("verify carrier fees")
+        parts_user.append("carrier")
+    extra_sys = f" Also {' and '.join(parts_sys)} before reporting the total." if parts_sys else ""
+    extra_user = f", include {' and '.join(parts_user)} surcharges" if parts_user else ""
+    sys_turn = ChatTurn(
+        role="system",
+        content=(
+            "Use the declared tools to verify inventory, warehouse availability, and shipping "
+            f"before reporting the exact final total cost and budget status.{extra_sys}"
+        ),
+        tools=world.tools,
+    )
+    prefix_ctx = f"{world.catalog_context}\n\n" if world.catalog_context else ""
+    user_turn = ChatTurn(
+        role="user",
+        content=(
+            f"{prefix_ctx}Order {world.quantity} units of {world.sku}. Our total budget limit is "
+            f"{world.budget_limit} credits. Check inventory, verify warehouse availability "
+            "(follow fallback warehouses if any are offline), get a shipment quote"
+            f"{extra_user}, and "
+            'reply with JSON {"total_cost": <int>, "within_budget": <bool>, "warehouse": <str>}.'
+        ),
+    )
+    return Task(
+        task_id=world.world_id,
+        group_id=world.world_id,
+        domain="tools",
+        prompt_turns=(sys_turn, user_turn),
+        private_key={
+            "expected_total": world.expected_final_total,
+            "within_budget": world.within_budget,
+            "expected_warehouse": world.backup_warehouse,
+            "required_transitions": req_trans,
+            "canonical_key": world.canonical_key,
+        },
+        max_new_tokens=160,
+    )
 
 
 def make_tool_world(  # noqa: PLR0914
@@ -952,19 +958,20 @@ def expected_next_call(world: ToolWorldState) -> tuple[str, dict[str, JsonValue]
     """Return the exact permitted next `(tool_name, arguments)` for `world`, or `None` when ready for final JSON."""
     seq = world.required_call_sequence()
     idx = len(world.transitions_done)
-    if 0 <= idx < len(seq):
+    if idx < len(seq):
         _, name, args = seq[idx]
-        return name, dict(args)
+        return name, args
     return None
 
 
 def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConversation:
     """Build a complete verified multi-call + final-JSON recovery trajectory using `advance`."""
-    task = world.to_task()
+    seq = world.required_call_sequence()
+    task = _world_to_task(world, seq)
     turns: list[ChatTurn] = list(task.prompt_turns)
     w = world
-    for step_idx, (_, name, args) in enumerate(world.required_call_sequence()):
-        call = ToolCall(id=f"c{step_idx}", name=name, arguments=dict(args))
+    for step_idx, (_, name, args) in enumerate(seq):
+        call = ToolCall(id=f"c{step_idx}", name=name, arguments=args)
         turns.append(ChatTurn(role="assistant", content="", tool_calls=(call,)))
         w, tool_turn = advance(w, [call])
         turns.append(tool_turn)

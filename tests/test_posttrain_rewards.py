@@ -145,7 +145,7 @@ def test_verify_tool_turn_strict_types_and_transitions() -> None:
         expected_calls=[("lookup", {"sku": "SKU-1", "qty": 3, "rate": 1.5, "ok": True, "tags": [], "meta": {}, "any_field": None})],
     )
     assert res_ok.passed
-    preparsed = parse_assistant_turn_ids(good_call_ids, bt, strict=True)
+    preparsed = parse_assistant_turn_ids(good_call_ids, bt)
     res_preparsed = verify_tool_turn(
         good_call_ids,
         bt,
@@ -167,13 +167,12 @@ def test_verify_tool_turn_strict_types_and_transitions() -> None:
     assert verify_tool_turn(_call_ids('{"id":"c0","name":"ghost","arguments":{}}'), bt, [decl], expected_calls=[("ghost", {})]).failure_reason == "undeclared_tool:ghost"
     assert verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":2}}'), bt, [decl], expected_calls=[("lookup", {"sku": "SKU-1", "qty": 1})]).failure_reason == "call_mismatch"
     assert verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), bt, [decl], expected_calls=[]).failure_reason == "wrong_call_count"
-    assert verify_tool_turn([EOD_ID], bt, [decl], expect_no_call=True).failure_reason == "bad_stop:eod_error"
-    assert verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), bt, [decl], expect_no_call=True).failure_reason == "unexpected_tool_call"
+    assert verify_tool_turn([EOD_ID], bt, [decl]).failure_reason == "bad_stop:eod_error"
     assert verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), bt, [decl]).failure_reason == "expected_final_answer"
 
-    # No-call and terminal JSON + transition checks.
+    # Terminal text and JSON + transition checks.
     txt_ids = [*tok.encode("Clarification needed.", add_special_tokens=False).ids, IM_END_ID]
-    assert verify_tool_turn(txt_ids, bt, [decl], expect_no_call=True).passed
+    assert verify_tool_turn(txt_ids, bt, [decl]).passed
     fin_ids = [*tok.encode('{"total_cost":100,"within_budget":true}', add_special_tokens=False).ids, IM_END_ID]
     assert verify_tool_turn(
         fin_ids,

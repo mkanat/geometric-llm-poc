@@ -14,7 +14,6 @@ from aro.kernels import fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import seed_all
-from aro.train.public_eval import build_eval_session
 from aro.train.train_lm import measure_sim_invariance_breakdown
 from tests.invariant_checks import audit_pure_forward_ops, measure_causal_leakage
 
@@ -188,7 +187,8 @@ def test_stage_b2_compiled_static_session_parity() -> None:
     model = AROLanguageModel(cfg).eval()
     ids = torch.tensor([[2, 5, 5, 9, 1, 7, 3, 8]])
     ref_probs, ref_lps = _eager_probs_and_lps(model, ids)
-    sess = build_eval_session(model, compile_backbone=True)
+    sess = StaticInferenceSession(model)
+    sess.compile_backbone_for_eval()
     assert (
         float(
             (sess.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])
@@ -288,11 +288,11 @@ def test_batched_eod_prefill_mixed_batch_and_stale_session_rejection() -> None:
             _ = fresh.forward_tail_probs(ids, n_tail=1)
 
 
-def test_tiled_prefill_fork_state_workspace_and_sample_actions() -> None:  # noqa: PLR0914, PLR0915
-    """Verify tiled prefill FP64 parity, EOD left-fill, fork independence, workspace staleness, and sample_actions."""
+def test_tiled_prefill_fork_state_and_sample_actions() -> None:  # noqa: PLR0914, PLR0915
+    """Verify tiled prefill FP64 parity, EOD left-fill, fork independence, staleness, and sample_actions."""
     from dataclasses import replace  # noqa: PLC0415
 
-    from aro.inference import DecodeWorkspace, fork_state  # noqa: PLC0415
+    from aro.inference import fork_state  # noqa: PLC0415
 
     seed_all(941)
     base_cfg = _make_stage_b2_static_configs()["sep_qk_alt"]
@@ -325,8 +325,7 @@ def test_tiled_prefill_fork_state_workspace_and_sample_actions() -> None:  # noq
     torch.testing.assert_close(p_after[0:1], ref0, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(p_after[1:2], ref1, atol=1e-12, rtol=1e-12)
 
-    # 3. `sample_actions` with variable-length EOD left-fill + DecodeWorkspace + stale rejection.
-    ws = DecodeWorkspace(batch_size=4, capacity=10).bind(sess)
+    # 3. `sample_actions` with variable-length EOD left-fill + stale rejection.
     ab = sess.sample_actions(
         [[5, 6, 7], [4, 5, 6, 7, 8, 9]],
         max_new_tokens=4,
@@ -336,7 +335,6 @@ def test_tiled_prefill_fork_state_workspace_and_sample_actions() -> None:  # noq
         seeds=[11, 22, 33, 44],
         tile_size=3,
         check_every=2,
-        workspace=ws,
     )
     assert len(ab.action_ids) == 4
     assert ab.group_indices == (0, 0, 1, 1)
@@ -350,17 +348,16 @@ def test_tiled_prefill_fork_state_workspace_and_sample_actions() -> None:  # noq
             got_lp, torch.tensor(ab.behavior_log_probs[row_i], dtype=torch.float64), atol=1e-11, rtol=1e-11
         )
 
-    # Mutating weights invalidates bound DecodeWorkspace AND stale IncrementalDecodeState even after rebinding (#13)!
+    # Mutating weights invalidates stale session AND stale IncrementalDecodeState (#13)!
     with torch.no_grad():
         _ = model.log_gamma.add_(0.05)
     with pytest.raises(RuntimeError, match="stale"):
-        ws.verify_fresh(sess)
+        _ = sess.forward_tail_points(ids[:, :4], n_tail=1)
     with pytest.raises(RuntimeError, match="Model parameters changed"):
-        _ = sess.decode_step_points_fixed(torch.zeros((1, 1), dtype=torch.long), torch.zeros((1,), dtype=torch.long), base_st)
+        _ = sess.decode_step_points(torch.zeros((1, 1), dtype=torch.long), base_st)
     fresh_sess = StaticInferenceSession(model)
-    ws_rebound = DecodeWorkspace(1, 10).bind(fresh_sess)
     with pytest.raises(RuntimeError, match="IncrementalDecodeState"):
-        _ = ws_rebound.step_points(fresh_sess, torch.zeros((1, 1), dtype=torch.long), base_st)
+        _ = fresh_sess.decode_step_points(torch.zeros((1, 1), dtype=torch.long), base_st)
 
     # `sample_actions` logs exact draw-distribution log-probs at T != 1, top_k > 0, and greedy T == 0 (#12)!
     import copy  # noqa: PLC0415
@@ -387,15 +384,7 @@ def test_tiled_prefill_fork_state_workspace_and_sample_actions() -> None:  # noq
 
     with pytest.raises(ValueError, match="repeats"):
         _ = fork_state(base_st, 0)
-    with pytest.raises(ValueError, match="positive"):
-        _ = DecodeWorkspace(0, 8)
-    with pytest.raises(RuntimeError, match="not bound"):
-        DecodeWorkspace(2, 8).verify_fresh(sess)
     # Test sample_actions guards + early stop path (`im_end` and `eod_error`).
-    ws_mismatch = DecodeWorkspace(2, 8).bind(fresh_sess)
-    _, fresh_st = fresh_sess.prefill_points(ids[:1, :4], max_capacity=10)
-    with pytest.raises(ValueError, match="shape mismatch"):
-        _ = ws_mismatch.step_points(fresh_sess, torch.zeros((1, 1), dtype=torch.long), fresh_st)
     with pytest.raises(ValueError, match="tile_size"):
         _ = fresh_sess.prefill_points(ids[:, :4], max_capacity=8, tile_size=0)
     with pytest.raises(ValueError, match="at least one prompt"):

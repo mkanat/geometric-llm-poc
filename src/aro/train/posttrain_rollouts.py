@@ -23,7 +23,7 @@ from aro.train.posttrain_rewards import verify_tool_turn
 from aro.train.posttrain_runner import OnlineRolloutMinibatch
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from tokenizers import Tokenizer
 
@@ -37,6 +37,8 @@ __all__ = [
     "shard_global_minibatches",
     "step_tool_world_turn",
 ]
+
+_MAX_VERIFY_WORKERS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +93,9 @@ def _pack_trajectories(
 
     for row, traj in enumerate(trajs):
         n = len(traj.full_ids) - 1
-        ids_t[row, :n] = torch.tensor(traj.full_ids[:-1], dtype=torch.long)
-        tgt_t[row, :n] = torch.tensor(traj.full_ids[1:], dtype=torch.long)
+        full_t = torch.tensor(traj.full_ids, dtype=torch.long)
+        ids_t[row, :n] = full_t[:-1]
+        tgt_t[row, :n] = full_t[1:]
         mask_t[row, :n] = torch.tensor(traj.action_mask[1:], dtype=torch.bool)
         old_lp_t[row, :n] = torch.tensor(traj.behavior_log_probs[1:], dtype=torch.float32)
         rewards_t[row] = traj.reward
@@ -164,7 +167,7 @@ def step_tool_world_turn(
 
     Returns `(next_world_state, host_continuation_ids, error_reason, is_done)`.
     """
-    p = parse_assistant_turn_ids(turn_ids, byte_table, strict=True)
+    p = parse_assistant_turn_ids(turn_ids, byte_table)
     if p.stop_reason != "im_end":
         return world_state, None, f"bad_stop:{p.stop_reason}", True
     if not p.tool_calls or not allow_tool_calls:
@@ -218,7 +221,7 @@ def _finish_tool_sample_turns(  # noqa: PLR0913, PLR0914
     byte_table: Sequence[bytes],
     tok: Tokenizer,
     stop_deadline_unix: float | None,
-) -> tuple[_PendingTrajectory | None, bool]:
+) -> _PendingTrajectory | None:
     world_state = world_init
     hist_ids: list[int] = [*base_prompt, *act0]
     hist_mask: list[bool] = [*([False] * len(base_prompt)), *([True] * len(act0))]
@@ -238,7 +241,7 @@ def _finish_tool_sample_turns(  # noqa: PLR0913, PLR0914
             hist_lps.extend([0.0] * len(host_ids))
             for turn_idx in range(1, eff_max_turns):
                 if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-                    return None, True
+                    return None
                 rem_ctx = session.model.cfg.max_seq_len - len(hist_ids)
                 rem_act = cum_budget - actions_used
                 step_budget = min(task.max_new_tokens, rem_ctx, rem_act)
@@ -283,20 +286,17 @@ def _finish_tool_sample_turns(  # noqa: PLR0913, PLR0914
         preset = (0.0, "premature_eod")
     elif tool_err is not None:
         preset = (0.0, tool_err)
-    return (
-        _PendingTrajectory(
-            task=task,
-            group_id=group_id,
-            full_ids=tuple(hist_ids),
-            action_mask=tuple(hist_mask),
-            behavior_log_probs=tuple(hist_lps),
-            stop_reason=stop_r,
-            num_turns=turns_taken,
-            last_act=last_act,
-            world_state=world_state,
-            preset_result=preset,
-        ),
-        False,
+    return _PendingTrajectory(
+        task=task,
+        group_id=group_id,
+        full_ids=tuple(hist_ids),
+        action_mask=tuple(hist_mask),
+        behavior_log_probs=tuple(hist_lps),
+        stop_reason=stop_r,
+        num_turns=turns_taken,
+        last_act=last_act,
+        world_state=world_state,
+        preset_result=preset,
     )
 
 
@@ -312,16 +312,13 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tool_worlds: dict[str, ToolWorldState] | None = None,
     global_group_ids: Sequence[int] | None = None,
     seed: int = 42,
-    temperature: float = 1.0,
     cumulative_action_budget: int | None = None,
-    max_verify_workers: int = 8,
     stop_deadline_unix: float | None = None,
+    prompt_ids_by_task: Mapping[str, tuple[int, ...]] | None = None,
 ) -> RolloutBatch:
     """Collect `group_size` raw trajectories per task at T=1 full-support with shared Turn-0 prefill & parallel verification."""
     if not tasks or group_size < 1:
         raise ValueError("collect requires non-empty tasks and positive group_size")
-    if temperature != 1.0:  # noqa: RUF069
-        raise ValueError(f"On-policy RL collect requires temperature=1.0 (full support), got {temperature}")
     if global_group_ids is not None and len(global_group_ids) != len(tasks):
         raise ValueError("global_group_ids length must match tasks")
     worlds = {} if tool_worlds is None else tool_worlds
@@ -333,7 +330,10 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             truncated = True
             break
         g_idx = local_i if global_group_ids is None else global_group_ids[local_i]
-        base_prompt = (EOD_ID, *render_generation_prefix(tok, task.prompt_turns))
+        if prompt_ids_by_task is not None and task.task_id in prompt_ids_by_task:
+            base_prompt = prompt_ids_by_task[task.task_id]
+        else:
+            base_prompt = (EOD_ID, *render_generation_prefix(tok, task.prompt_turns))
         seeds = [seed + g_idx * 1009 + policy_version * 100_003 + s for s in range(group_size)]
         if task.task_id not in worlds:
             batch = session.sample_actions(
@@ -402,7 +402,7 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             seeds=seeds,
         )
         for s_idx in range(group_size):
-            pend_traj, hit_dl = _finish_tool_sample_turns(
+            pend_traj = _finish_tool_sample_turns(
                 session,
                 task,
                 group_id=g_idx,
@@ -418,11 +418,10 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 tok=tok,
                 stop_deadline_unix=stop_deadline_unix,
             )
-            if hit_dl:
+            if pend_traj is None:
                 truncated = True
                 break
-            if pend_traj is not None:
-                pending.append(pend_traj)
+            pending.append(pend_traj)
         if truncated:
             break
 
@@ -434,8 +433,8 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     results: list[tuple[float, str | None]] = [
         p.preset_result if p.preset_result is not None else (0.0, None) for p in pending
     ]
-    if len(verify_indices) > 1 and max_verify_workers > 1:
-        with ThreadPoolExecutor(max_workers=min(max_verify_workers, len(verify_indices))) as pool:
+    if len(verify_indices) > 1:
+        with ThreadPoolExecutor(max_workers=min(_MAX_VERIFY_WORKERS, len(verify_indices))) as pool:
             futs = [
                 (i, pool.submit(verifier, pending[i].task, pending[i].last_act, pending[i].world_state))
                 for i in verify_indices

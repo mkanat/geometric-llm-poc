@@ -24,8 +24,10 @@ def parse_bool(name: str, val: object) -> bool:
     """Return `val` as a bool, accepting only booleans and the strings "true"/"false"."""
     if isinstance(val, bool):
         return val
-    if isinstance(val, str) and val.lower() in {"true", "false"}:
-        return val.lower() == "true"
+    if isinstance(val, str):
+        lower = val.lower()
+        if lower in {"true", "false"}:
+            return lower == "true"
     raise TypeError(f"{name} must be a boolean, got {val!r}")
 
 

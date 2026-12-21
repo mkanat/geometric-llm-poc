@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 
@@ -1098,11 +1098,20 @@ def _split_dims(d_s: int, d_sv: int) -> tuple[int, int, bool, int]:  # pragma: n
     return ds0, ds1, has_ds1, dsv1
 
 
+_SM90_CAP_CACHE: dict[int, bool] = {}
+
+
 def _pipe_stages(device: torch.device, seq_len: int, *, d_s: int = 96) -> int:  # pragma: no cover
-    if seq_len <= 64 or device.type != "cuda" or d_s > 96:
+    if seq_len <= 64 or d_s > 96:
         return 1
-    major, _ = torch.cuda.get_device_capability(device)
-    return 2 if major >= 9 else 1
+    raw_idx = cast("int | None", device.index)
+    idx = 0 if raw_idx is None else raw_idx
+    is_sm90 = _SM90_CAP_CACHE.get(idx)
+    if is_sm90 is None:
+        major, _ = torch.cuda.get_device_capability(idx)
+        is_sm90 = major >= 9
+        _SM90_CAP_CACHE[idx] = is_sm90
+    return 2 if is_sm90 else 1
 
 
 def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
@@ -1267,16 +1276,6 @@ def launch_tiled_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     d_u = int(u_c.shape[-1])
     d_v = int(v_vec.shape[-1])
     d_s = int(sq_c.shape[-1])
-    if log2_power < 0 or not tiled_flash_alg_attn_shapes(
-        n_heads, seq_len, d_u=d_u, d_v=d_v, d_s=d_s, d_sv=d_sv
-    ):
-        raise ValueError(
-            f"Unsupported tiled Flash-Algebraic Attention shape: heads={n_heads}, "
-            + f"seq_len={seq_len}, d_u={d_u}, d_v={d_v}, d_s={d_s}, d_sv={d_sv}, "
-            + f"log2_power={log2_power}"
-        )
-
-    starts_c = normalize_attention_starts(starts, bsz, seq_len, sv.device)
     if bsz == 0:
         return (
             beta.new_empty(u_c.shape),
@@ -1296,8 +1295,8 @@ def launch_tiled_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     bd_v = max(16, int(triton.next_power_of_2(d_v)))
     ds0, ds1, has_ds1, dsv1 = _split_dims(d_s, d_sv)
     n_q_tiles_pow2 = max(32, int(triton.next_power_of_2(seq_len // 64)))
-    eff_starts = z_out if starts_c is None else starts_c
-    packed = starts_c is not None
+    eff_starts = z_out if starts is None else starts
+    packed = starts is not None
 
     u_sq, u_dot_r, q_norm, k_norm = _flash_norms(u_c, r_pos, sq_c, sk_c)
     r_sq = (r_pos * r_pos).sum(dim=-1)

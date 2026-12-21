@@ -19,7 +19,6 @@ from aro.data.scaling_corpus import (
     require_eod_token_id,
     token_id_byte_table,
     token_utf8_byte_lengths,
-    verify_byte_roundtrip_cases,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, configure_highest_precision, seed_all
@@ -81,25 +80,6 @@ def test_phase3_tokenizer_byte_exact_roundtrip_and_literal_eod(tmp_path: Path) -
     assert 0 not in ids
     assert decode_token_ids_to_bytes(ids, btab) == sample.encode("utf-8")
     assert sum(byte_lens[i] for i in ids) == len(sample.encode("utf-8"))
-    assert (
-        verify_byte_roundtrip_cases(
-            tok, [sample], eod_id=0, byte_table=btab, byte_lengths=byte_lens
-        )
-        == ()
-    )
-    # Wrong per-token byte lengths are reported as a round-trip failure.
-    assert (
-        len(
-            verify_byte_roundtrip_cases(
-                tok,
-                ["abc"],
-                eod_id=0,
-                byte_table=btab,
-                byte_lengths=[0] * len(byte_lens),
-            )
-        )
-        == 1
-    )
     no_eod = Tokenizer(models.BPE())
     no_eod.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     no_eod.train_from_iterator(

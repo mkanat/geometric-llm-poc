@@ -36,12 +36,12 @@ def apply_resource_limits(*, strict_container_limits: bool = False) -> None:  # 
         resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
 
 
-def execute_python_candidate(  # noqa: PLR0911
+def _execute_python_raw(  # pragma: no cover - subprocess child execution
     code: str,
     function_name: str,
     case_args: list[list[object]],
 ) -> dict[str, object]:
-    """Execute pure Python candidate function on typed input lists and return raw typed JSON outputs."""
+    """Execute pure Python candidate function on typed input lists and return raw result dict."""
     ns: dict[str, object] = {}
     try:
         compiled = compile(code, "<candidate>", "exec")
@@ -70,17 +70,6 @@ def execute_python_candidate(  # noqa: PLR0911
                 "error": f"case {idx}: {type(exc).__name__}: {exc}",
                 "invoked_cases": len(outputs),
             }
-
-    try:
-        encoded = json.dumps({"status": "ok", "outputs": outputs}, allow_nan=False).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        return {"status": "non_json_output", "error": str(exc), "invoked_cases": len(outputs)}
-    if len(encoded) > MAX_OUTPUT_BYTES:
-        return {
-            "status": "output_overflow",
-            "error": f"serialized output exceeded {MAX_OUTPUT_BYTES} bytes",
-            "invoked_cases": len(outputs),
-        }
     return {"status": "ok", "outputs": outputs, "invoked_cases": len(outputs)}
 
 
@@ -100,7 +89,7 @@ def main() -> int:  # pragma: no cover - subprocess child entrypoint
         _ = sys.stdout.write(json.dumps({"status": "input_overflow", "error": "stdin too large"}))
         return 1
     req = cast("dict[str, object]", json.loads(raw.decode("utf-8")))
-    nonce = str(req.get("nonce", ""))
+    nonce = str(req["nonce"])
 
     # Save trusted receipt channel on a private descriptor and capture candidate stdout+stderr into an in-memory fd.
     receipt_fd = os.dup(1)
@@ -110,8 +99,7 @@ def main() -> int:  # pragma: no cover - subprocess child entrypoint
     _ = os.dup2(cap_fd, 1)
     _ = os.dup2(cap_fd, 2)
 
-    if nonce:
-        _write_all(receipt_fd, f"ARO_HANDSHAKE:{nonce}\n".encode())
+    _write_all(receipt_fd, f"ARO_HANDSHAKE:{nonce}\n".encode())
     lang = str(req.get("language", "python"))
     if lang != "python":
         result: dict[str, object] = {
@@ -120,7 +108,7 @@ def main() -> int:  # pragma: no cover - subprocess child entrypoint
             "invoked_cases": 0,
         }
     else:
-        result = execute_python_candidate(
+        result = _execute_python_raw(
             str(req["code"]),
             str(req["function_name"]),
             cast("list[list[object]]", req["case_args"]),
@@ -137,18 +125,26 @@ def main() -> int:  # pragma: no cover - subprocess child entrypoint
             "error": f"candidate stdout/stderr ({captured_bytes} bytes) exceeded {MAX_OUTPUT_BYTES} bytes",
             "invoked_cases": result.get("invoked_cases", 0),
         }
-    if nonce:
-        result["nonce"] = nonce
-    encoded_receipt = (json.dumps(result, allow_nan=False) + "\n").encode("utf-8")
-    if len(encoded_receipt) + captured_bytes > MAX_OUTPUT_BYTES and result.get("status") == "ok":
-        overflow_res: dict[str, object] = {
-            "status": "output_overflow",
-            "error": f"combined output exceeded {MAX_OUTPUT_BYTES} bytes",
+    result["nonce"] = nonce
+    try:
+        encoded_receipt = (json.dumps(result, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        non_json_res: dict[str, object] = {
+            "status": "non_json_output",
+            "error": str(exc),
             "invoked_cases": result.get("invoked_cases", 0),
+            "nonce": nonce,
         }
-        if nonce:
-            overflow_res["nonce"] = nonce
-        encoded_receipt = (json.dumps(overflow_res, allow_nan=False) + "\n").encode("utf-8")
+        encoded_receipt = (json.dumps(non_json_res, allow_nan=False) + "\n").encode("utf-8")
+    else:
+        if len(encoded_receipt) + captured_bytes > MAX_OUTPUT_BYTES and result.get("status") == "ok":
+            overflow_res: dict[str, object] = {
+                "status": "output_overflow",
+                "error": f"combined output exceeded {MAX_OUTPUT_BYTES} bytes",
+                "invoked_cases": result.get("invoked_cases", 0),
+                "nonce": nonce,
+            }
+            encoded_receipt = (json.dumps(overflow_res, allow_nan=False) + "\n").encode("utf-8")
     _write_all(receipt_fd, encoded_receipt)
     os.close(receipt_fd)
     return 0

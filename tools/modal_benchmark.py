@@ -57,7 +57,6 @@ from aro.train.train_lm import (
     CudaGraphStepRunner,
     StridedBlockReader,
     load_block_manifest,
-    load_token_tensor,
     measure_lm_sim_invariance,
     next_strided_packed_batch,
 )
@@ -107,26 +106,17 @@ def _load_data(
 ) -> tuple[torch.Tensor | StridedBlockReader, int]:
     if corpus_subdir:
         root = Path(mt.REMOTE_DATA_MOUNT) / corpus_subdir
-        is_sharded = (root / "main" / "blocks.json").is_file() or (root / "blocks.json").is_file()
         resolved_phase: Literal["auto", "main", "extension", "long_extension"] = (
             cast("Literal['main', 'extension', 'long_extension']", phase)
-            if is_sharded and phase in {"main", "extension", "long_extension"}
+            if phase in {"main", "extension", "long_extension"}
             else "auto"
         )
-        require_v5 = corpus_subdir.startswith("scaling_v5/") or vocab == 49_152
-        manifest = verify_corpus_manifest(
-            root,
-            phase=resolved_phase,
-            require_schema="sota_v5" if require_v5 else "any",
-        )
+        manifest = verify_corpus_manifest(root, phase=resolved_phase)
         if manifest.vocab_size != vocab or not 0 <= manifest.eod_token_id < vocab:
             raise ValueError(f"Expected a V={vocab} packed corpus and valid EOD ID")
-        if manifest.sharded:
-            # Use the exact shared production `StridedBlockReader` so GA4/GA8 reads match production bit-for-bit (`P1-J`)!
-            block_manifest = load_block_manifest(root / manifest.train.filename)
-            return StridedBlockReader(root, block_manifest), manifest.eod_token_id
-        data_path = root / manifest.train.filename
-        return load_token_tensor(data_path, token_dtype=manifest.token_dtype), manifest.eod_token_id
+        # Use the exact shared production `StridedBlockReader` so GA4/GA8 reads match production bit-for-bit (`P1-J`)!
+        block_manifest = load_block_manifest(root / manifest.train.filename)
+        return StridedBlockReader(root, block_manifest), manifest.eod_token_id
     gen = torch.Generator().manual_seed(43)
     ids = torch.randint(1, vocab, (2**24,), generator=gen)
     ids[96::97] = 0

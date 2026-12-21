@@ -413,38 +413,37 @@ else:
             b64 = zero64 + b
             seq_len64 = zero64 + seq_len
             n_tiles64 = zero64 + n_t_tiles
-            if k + 1 < n_t_tiles:
-                t_start = k * tok_blk
-                t_start64 = zero64 + t_start
-                t_last = tl.minimum(t_start + tok_blk, seq_len) - 1
-                s = tl.load(starts_ptr + b64 * seq_len64 + t_last).to(tl.int64)
-                carry_s_b = carry_s_ptr + b64 * n_tiles64
-                if s >= t_start64:
-                    next_cs = tl.load(carry_s_b + k + 1)
-                    if next_cs == s:
-                        ci_offs = tl.arange(0, ci_pad)
-                        n_offs = tl.arange(0, n_pad)
-                        cn_offs = ci_offs[:, None] * dim_n + n_offs[None, :]
-                        cn_mask = (ci_offs[:, None] < c_in) & (n_offs[None, :] < dim_n)
-                        stride_cn = zero64 + c_in * dim_n
-                        carry_val_b = carry_val_ptr + b64 * n_tiles64 * stride_cn
-                        acc = tl.zeros((ci_pad, n_pad), dtype=tl.float32)
-                        j = k + 1
-                        keep = j < n_t_tiles
-                        while keep:
-                            if tl.load(carry_s_b + j) == s:
-                                acc += tl.load(
-                                    carry_val_b + (zero64 + j) * stride_cn + cn_offs,
-                                    mask=cn_mask,
-                                    other=0.0,
-                                )
-                                j += 1
-                                keep = j < n_t_tiles
-                            else:
-                                keep = False
-                        gx_s_ptr = gx_ptr + (b64 * seq_len64 + s) * stride_cn + cn_offs
-                        gx_s = tl.load(gx_s_ptr, mask=cn_mask, other=0.0)
-                        tl.store(gx_s_ptr, gx_s - acc, mask=cn_mask)
+            t_start = k * tok_blk
+            t_start64 = zero64 + t_start
+            t_last = tl.minimum(t_start + tok_blk, seq_len) - 1
+            s = tl.load(starts_ptr + b64 * seq_len64 + t_last).to(tl.int64)
+            carry_s_b = carry_s_ptr + b64 * n_tiles64
+            if s >= t_start64:
+                next_cs = tl.load(carry_s_b + k + 1)
+                if next_cs == s:
+                    ci_offs = tl.arange(0, ci_pad)
+                    n_offs = tl.arange(0, n_pad)
+                    cn_offs = ci_offs[:, None] * dim_n + n_offs[None, :]
+                    cn_mask = (ci_offs[:, None] < c_in) & (n_offs[None, :] < dim_n)
+                    stride_cn = zero64 + c_in * dim_n
+                    carry_val_b = carry_val_ptr + b64 * n_tiles64 * stride_cn
+                    acc = tl.zeros((ci_pad, n_pad), dtype=tl.float32)
+                    j = k + 1
+                    keep = j < n_t_tiles
+                    while keep:
+                        if tl.load(carry_s_b + j) == s:
+                            acc += tl.load(
+                                carry_val_b + (zero64 + j) * stride_cn + cn_offs,
+                                mask=cn_mask,
+                                other=0.0,
+                            )
+                            j += 1
+                            keep = j < n_t_tiles
+                        else:
+                            keep = False
+                    gx_s_ptr = gx_ptr + (b64 * seq_len64 + s) * stride_cn + cn_offs
+                    gx_s = tl.load(gx_s_ptr, mask=cn_mask, other=0.0)
+                    tl.store(gx_s_ptr, gx_s - acc, mask=cn_mask)
 
         @triton.jit
         def _combine_spatial_out_fwd_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
@@ -662,21 +661,11 @@ def can_use_combine_spatial_out_triton(
     )
 
 
-def _validate_channel_proj(weight: Tensor, x: Tensor) -> tuple[int, int, int, int]:  # pragma: no cover
-    if not can_use_channel_proj_triton(weight, x):
-        raise ValueError(
-            f"Unsupported channel_proj shapes/dtypes: weight={tuple(weight.shape)} ({weight.dtype}), "
-            + f"x={tuple(x.shape)} ({x.dtype})"
-        )
+def launch_channel_proj_fwd(weight: Tensor, x: Tensor) -> Tensor:  # pragma: no cover
+    """Launch fused FP32 register-resident channel projection `weight @ x` over `(..., C_in, N)`."""
     c_out, c_in = int(weight.shape[0]), int(weight.shape[1])
     dim_n = int(x.shape[-1])
     n_tok = x.numel() // (c_in * dim_n)
-    return n_tok, c_in, c_out, dim_n
-
-
-def launch_channel_proj_fwd(weight: Tensor, x: Tensor) -> Tensor:  # pragma: no cover
-    """Launch fused FP32 register-resident channel projection `weight @ x` over `(..., C_in, N)`."""
-    n_tok, c_in, c_out, dim_n = _validate_channel_proj(weight, x)
     out = x.new_empty((*x.shape[:-2], c_out, dim_n))
     if n_tok == 0:
         return out
@@ -703,16 +692,13 @@ def launch_channel_proj_fwd(weight: Tensor, x: Tensor) -> Tensor:  # pragma: no 
     return out
 
 
-def launch_channel_proj_bwd(  # noqa: PLR0914 # pragma: no cover
+def launch_channel_proj_bwd(  # pragma: no cover
     weight: Tensor, x: Tensor, grad_out: Tensor
 ) -> tuple[Tensor, Tensor]:
     """Launch deterministic atomic-free backward for channel projection, returning `(g_w, g_x)`."""
-    n_tok, c_in, c_out, dim_n = _validate_channel_proj(weight, x)
-    expected_go = (*x.shape[:-2], c_out, dim_n)
-    if tuple(grad_out.shape) != expected_go or grad_out.dtype != torch.float32:
-        raise ValueError(
-            f"Expected FP32 grad_out of shape {expected_go}, got {tuple(grad_out.shape)} ({grad_out.dtype})"
-        )
+    c_out, c_in = int(weight.shape[0]), int(weight.shape[1])
+    dim_n = int(x.shape[-1])
+    n_tok = x.numel() // (c_in * dim_n)
     if n_tok == 0:
         return weight.new_zeros(weight.shape), x.new_empty(x.shape)
     w_c = weight.contiguous()
@@ -758,17 +744,7 @@ def launch_anchor_project_uv_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
 
     `starts` has shape `(B, L)` with monotone document-start indices (`0 <= starts[b, t] <= t`).
     """
-    if not can_use_anchor_project_uv_triton(
-        x, w_uv, n_metric_heads, metric_head_ch, n_heads, head_ch
-    ):
-        raise ValueError(
-            f"Unsupported anchor_project_uv shapes/dtypes: x={tuple(x.shape)} ({x.dtype}), "
-            + f"w_uv={tuple(w_uv.shape)} ({w_uv.dtype}), heads=({n_metric_heads}x{metric_head_ch}, "
-            + f"{n_heads}x{head_ch})"
-        )
     batch, seq_len, c_in, dim_n = (int(s) for s in x.shape)
-    if tuple(starts.shape) != (batch, seq_len):
-        raise ValueError(f"Expected starts shape {(batch, seq_len)}, got {tuple(starts.shape)}")
     u_flat = x.new_empty((batch, n_metric_heads, seq_len, metric_head_ch * dim_n))
     v_flat = x.new_empty((batch, n_heads, seq_len, head_ch * dim_n))
     if batch == 0 or seq_len == 0:
@@ -813,33 +789,11 @@ def launch_anchor_project_uv_bwd(  # noqa: PLR0914 # pragma: no cover
     Assumes `starts` satisfies the `document_starts` monotone segment invariant:
     `0 <= starts[b, t] <= t`, non-decreasing in `t`, and `starts[b, starts[b, t]] == starts[b, t]`.
     """
-    if x.ndim != 4 or g_u_flat.ndim != 4 or g_v_flat.ndim != 4:
-        raise ValueError(
-            f"Expected 4D (x, g_u_flat, g_v_flat), got {x.ndim}D, {g_u_flat.ndim}D, {g_v_flat.ndim}D"
-        )
     batch, seq_len, c_in, dim_n = (int(s) for s in x.shape)
-    if dim_n < 1 or int(g_u_flat.shape[3]) % dim_n != 0 or int(g_v_flat.shape[3]) % dim_n != 0:
-        raise ValueError(
-            f"g_u_flat/g_v_flat last dims ({g_u_flat.shape[3]}, {g_v_flat.shape[3]}) not divisible by N={dim_n}"
-        )
     n_metric_heads = int(g_u_flat.shape[1])
     metric_head_ch = int(g_u_flat.shape[3]) // dim_n
     n_heads = int(g_v_flat.shape[1])
     head_ch = int(g_v_flat.shape[3]) // dim_n
-    if not can_use_anchor_project_uv_triton(
-        x, w_uv, n_metric_heads, metric_head_ch, n_heads, head_ch
-    ):
-        raise ValueError(
-            f"Unsupported anchor_project_uv_bwd shapes/dtypes: x={tuple(x.shape)} ({x.dtype}), "
-            + f"w_uv={tuple(w_uv.shape)} ({w_uv.dtype})"
-        )
-    bad_shape = (
-        tuple(starts.shape) != (batch, seq_len)
-        or (int(g_u_flat.shape[0]), int(g_u_flat.shape[2])) != (batch, seq_len)
-        or (int(g_v_flat.shape[0]), int(g_v_flat.shape[2])) != (batch, seq_len)
-    )
-    if bad_shape or g_u_flat.dtype != torch.float32 or g_v_flat.dtype != torch.float32:
-        raise ValueError("Mismatched batch/seq_len/dtype across anchor_project_uv_bwd inputs")
 
     if batch == 0 or seq_len == 0:
         return x.new_empty(x.shape), w_uv.new_zeros(w_uv.shape)
@@ -888,7 +842,7 @@ def launch_anchor_project_uv_bwd(  # noqa: PLR0914 # pragma: no cover
         enable_fp_fusion=True,
     )
     if n_t_tiles > 1:
-        _ = _anchor_carry_apply_kernel[(n_t_tiles, batch)](
+        _ = _anchor_carry_apply_kernel[(n_t_tiles - 1, batch)](
             starts_c,
             carry_s,
             carry_val,
@@ -913,16 +867,6 @@ def launch_combine_spatial_out_fwd(  # pragma: no cover
     res_alpha: Tensor,
 ) -> Tensor:
     """Launch fused `x_out = x + res_alpha * (w_out @ v_agg_flat)` over `(B, H, L, head_ch * N)`."""
-    if not can_use_combine_spatial_out_triton(x, v_agg_flat, w_out):
-        raise ValueError(
-            f"Unsupported combine_spatial_out shapes/dtypes: x={tuple(x.shape)} ({x.dtype}), "
-            + f"v_agg_flat={tuple(v_agg_flat.shape)} ({v_agg_flat.dtype}), "
-            + f"w_out={tuple(w_out.shape)} ({w_out.dtype})"
-        )
-    if res_alpha.ndim != 0 or res_alpha.dtype != torch.float32:
-        raise ValueError(
-            f"Expected 0-D FP32 scalar res_alpha, got shape {tuple(res_alpha.shape)} ({res_alpha.dtype})"
-        )
     batch, seq_len, c_out, dim_n = (int(s) for s in x.shape)
     n_heads = int(v_agg_flat.shape[1])
     head_ch = int(v_agg_flat.shape[3]) // dim_n
@@ -937,7 +881,7 @@ def launch_combine_spatial_out_fwd(  # pragma: no cover
         x.contiguous(),
         v_agg_flat.contiguous(),
         w_out.contiguous(),
-        res_alpha.reshape(()).contiguous(),
+        res_alpha,
         x_out,
         seq_len,
         n_heads=n_heads,
@@ -963,16 +907,6 @@ def launch_combine_spatial_out_bwd(  # noqa: PLR0914 # pragma: no cover
 
     Note: `g_x` is `g_x_out` directly (zero copy) and is not duplicated here.
     """
-    if not can_use_combine_spatial_out_triton(g_x_out, v_agg_flat, w_out):
-        raise ValueError(
-            f"Unsupported combine_spatial_out_bwd shapes/dtypes: g_x_out={tuple(g_x_out.shape)} ({g_x_out.dtype}), "
-            + f"v_agg_flat={tuple(v_agg_flat.shape)} ({v_agg_flat.dtype}), "
-            + f"w_out={tuple(w_out.shape)} ({w_out.dtype})"
-        )
-    if res_alpha.ndim != 0 or res_alpha.dtype != torch.float32:
-        raise ValueError(
-            f"Expected 0-D FP32 scalar res_alpha, got shape {tuple(res_alpha.shape)} ({res_alpha.dtype})"
-        )
     batch, seq_len, c_out, dim_n = (int(s) for s in g_x_out.shape)
     n_heads = int(v_agg_flat.shape[1])
     head_ch = int(v_agg_flat.shape[3]) // dim_n
@@ -991,7 +925,6 @@ def launch_combine_spatial_out_bwd(  # noqa: PLR0914 # pragma: no cover
 
     v_c = v_agg_flat.contiguous()
     w_c = w_out.contiguous()
-    alpha_c = res_alpha.reshape(()).contiguous()
     gy_c = g_x_out.contiguous()
 
     g_v_agg = torch.empty_like(v_c)
@@ -999,7 +932,7 @@ def launch_combine_spatial_out_bwd(  # noqa: PLR0914 # pragma: no cover
     _ = _combine_spatial_out_bwd_kernel[(n_t_tiles, batch)](
         v_c,
         w_c,
-        alpha_c,
+        res_alpha,
         gy_c,
         g_v_agg,
         part_raw_gw,
@@ -1017,7 +950,7 @@ def launch_combine_spatial_out_bwd(  # noqa: PLR0914 # pragma: no cover
         enable_fp_fusion=True,
     )
     raw_gw = part_raw_gw.sum(dim=0)
-    g_w_out = alpha_c * raw_gw
+    g_w_out = res_alpha * raw_gw
     g_res_alpha = (w_c * raw_gw).sum()
     return g_v_agg, g_w_out, g_res_alpha
 

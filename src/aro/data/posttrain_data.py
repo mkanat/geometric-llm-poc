@@ -50,7 +50,6 @@ class PostTrainRow:
     source: str
     conversation: ChatConversation
     code_lang: str = ""
-    closed_tool_loop: bool = False
     body_ids: tuple[int, ...] | None = None
     assistant_action_mask: tuple[bool, ...] | None = None
 
@@ -150,9 +149,8 @@ def normalize_fingerprint(text: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
-def _pack_bool_bits(bits: Sequence[bool]) -> bytes:
-    arr = np.asarray(bits, dtype=np.uint8)
-    return np.packbits(arr, bitorder="little").tobytes()
+def _pack_bool_bits_2d(rows: Sequence[Sequence[bool]]) -> bytes:
+    return np.packbits(np.asarray(rows, dtype=np.uint8), bitorder="little").tobytes()
 
 
 def _unpack_bool_bits(raw: bytes, count: int) -> NDArray[np.bool_]:
@@ -317,8 +315,9 @@ def _write_bytes_atomic(path: Path, data: bytes) -> str:
 def _backfill_larger_buckets(  # noqa: PLR0912
     bucket_records: dict[int, list[tuple[str, str, tuple[int, ...], tuple[bool, ...]]]],
     sorted_buckets: Sequence[int],
-) -> None:
+) -> dict[int, list[PackedWindow]]:
     """Backfill open tail gaps in larger buckets using shorter records so every bucket clears >=90% util."""
+    packed_cache: dict[int, list[PackedWindow]] = {}
     for b_idx in range(len(sorted_buckets) - 1, 0, -1):
         b_len = sorted_buckets[b_idx]
         own = bucket_records[b_len]
@@ -347,6 +346,9 @@ def _backfill_larger_buckets(  # noqa: PLR0912
             bucket_records[b_len] = [*own, *added]
             for sb, taken in taken_by_bucket.items():
                 bucket_records[sb] = [r for ri, r in enumerate(bucket_records[sb]) if ri not in taken]
+        else:
+            packed_cache[b_len] = base_wins
+    return packed_cache
 
 
 def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
@@ -373,7 +375,6 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         else hashlib.sha256(tok.to_str().encode("utf-8")).hexdigest()
     )
 
-    seen_body_digests: set[str] = set()
     seen_prompt_fps: set[str] = set()
     unique_groups: set[str] = set()
     dropped_dup = 0
@@ -391,24 +392,28 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         user_fp = normalize_fingerprint(
             "\n".join(t.content for t in row.conversation.turns if t.role == "user")
         )
-        asst_fp = normalize_fingerprint(
-            "\n".join(t.content for t in row.conversation.turns if t.role == "assistant")
-        )
-        full_fp = normalize_fingerprint(
-            "\n".join(t.content for t in row.conversation.turns if t.role in {"user", "assistant"})
-        )
-        rendered_prompt_fp = hashlib.sha256(
-            "\n---\n".join(f"{t.role}:{t.content}" for t in row.conversation.turns if t.role != "assistant").encode(
-                "utf-8"
+        if recipe.firewall_fingerprints:
+            asst_fp = normalize_fingerprint(
+                "\n".join(t.content for t in row.conversation.turns if t.role == "assistant")
             )
-        ).hexdigest()
-        if (
-            user_fp in recipe.firewall_fingerprints
-            or asst_fp in recipe.firewall_fingerprints
-            or full_fp in recipe.firewall_fingerprints
-            or rendered_prompt_fp in recipe.firewall_fingerprints
-        ):
-            dropped_fw += 1
+            full_fp = normalize_fingerprint(
+                "\n".join(t.content for t in row.conversation.turns if t.role in {"user", "assistant"})
+            )
+            rendered_prompt_fp = hashlib.sha256(
+                "\n---\n".join(
+                    f"{t.role}:{t.content}" for t in row.conversation.turns if t.role != "assistant"
+                ).encode("utf-8")
+            ).hexdigest()
+            if (
+                user_fp in recipe.firewall_fingerprints
+                or asst_fp in recipe.firewall_fingerprints
+                or full_fp in recipe.firewall_fingerprints
+                or rendered_prompt_fp in recipe.firewall_fingerprints
+            ):
+                dropped_fw += 1
+                continue
+        if user_fp in seen_prompt_fps:
+            dropped_dup += 1
             continue
         if row.body_ids is not None and row.assistant_action_mask is not None:
             body = row.body_ids
@@ -417,17 +422,11 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
             rendered = render_training_record(tok, row.conversation)
             body = rendered.record.body_ids
             asst_mask = rendered.assistant_action_mask
-        body_digest = hashlib.sha256(np.asarray(body, dtype="<u2").tobytes()).hexdigest()
-        if body_digest in seen_body_digests or user_fp in seen_prompt_fps or full_fp in seen_prompt_fps:
-            dropped_dup += 1
-            continue
         chosen_bucket = next((b for b in sorted_buckets if len(body) + 2 <= b + 1), None)
         if chosen_bucket is None:
             dropped_over += 1
             continue
-        seen_body_digests.add(body_digest)
         seen_prompt_fps.add(user_fp)
-        seen_prompt_fps.add(full_fp)
         unique_groups.add(row.group_id)
         bucket_records[chosen_bucket].append((row.row_id, row.domain, body, asst_mask))
         row_scored = sum(1 for m in asst_mask if m)
@@ -436,24 +435,20 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
             code_lang_scored[row.code_lang] = code_lang_scored.get(row.code_lang, 0) + row_scored
         if row.domain == "tools":
             tools_total_scored += row_scored
-            is_closed = row.closed_tool_loop or (
-                not row.conversation.call_only and any(t.role == "tool" for t in row.conversation.turns)
-            )
-            if is_closed:
+            if not row.conversation.call_only and any(t.role == "tool" for t in row.conversation.turns):
                 tools_closed_scored += row_scored
 
-    _backfill_larger_buckets(bucket_records, sorted_buckets)
+    packed_cache = _backfill_larger_buckets(bucket_records, sorted_buckets)
     bucket_stats: dict[int, BucketStats] = {}
     for b_len in sorted_buckets:
         recs = bucket_records[b_len]
         if not recs:
             continue
-        windows = pack_windows(recs, b_len)
+        windows = packed_cache.get(b_len) or pack_windows(recs, b_len)
         b_dir = out_dir / f"sft_L{b_len}"
         ids_arr = np.asarray([w.ids for w in windows], dtype="<u2")
-        flat_mask = [m for w in windows for m in w.action_mask]
         ids_sha = _write_bytes_atomic(b_dir / "ids.bin", ids_arr.tobytes())
-        mask_sha = _write_bytes_atomic(b_dir / "mask.bin", _pack_bool_bits(flat_mask))
+        mask_sha = _write_bytes_atomic(b_dir / "mask.bin", _pack_bool_bits_2d([w.action_mask for w in windows]))
         meta_lines = "\n".join(
             json.dumps(
                 {
@@ -492,24 +487,25 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         p_prompt_fp = normalize_fingerprint(
             "\n".join(t.content for t in pair.prompt_turns if t.role == "user")
         )
-        p_rendered_fp = hashlib.sha256(
-            "\n---\n".join(f"{t.role}:{t.content}" for t in pair.prompt_turns).encode("utf-8")
-        ).hexdigest()
-        c_fp = normalize_fingerprint(pair.chosen_turn.content)
-        r_fp = normalize_fingerprint(pair.rejected_turn.content)
-        p_full_fp = normalize_fingerprint(
-            "\n".join(t.content for t in (*pair.prompt_turns, pair.chosen_turn, pair.rejected_turn))
-        )
-        if (
-            p_prompt_fp in recipe.firewall_fingerprints
-            or p_rendered_fp in recipe.firewall_fingerprints
-            or c_fp in recipe.firewall_fingerprints
-            or r_fp in recipe.firewall_fingerprints
-            or p_full_fp in recipe.firewall_fingerprints
-        ):
-            dropped_fw += 1
-            continue
-        if p_prompt_fp in seen_prompt_fps or p_prompt_fp in seen_pair_fps or p_full_fp in seen_pair_fps:
+        if recipe.firewall_fingerprints:
+            p_rendered_fp = hashlib.sha256(
+                "\n---\n".join(f"{t.role}:{t.content}" for t in pair.prompt_turns).encode("utf-8")
+            ).hexdigest()
+            c_fp = normalize_fingerprint(pair.chosen_turn.content)
+            r_fp = normalize_fingerprint(pair.rejected_turn.content)
+            p_full_fp = normalize_fingerprint(
+                "\n".join(t.content for t in (*pair.prompt_turns, pair.chosen_turn, pair.rejected_turn))
+            )
+            if (
+                p_prompt_fp in recipe.firewall_fingerprints
+                or p_rendered_fp in recipe.firewall_fingerprints
+                or c_fp in recipe.firewall_fingerprints
+                or r_fp in recipe.firewall_fingerprints
+                or p_full_fp in recipe.firewall_fingerprints
+            ):
+                dropped_fw += 1
+                continue
+        if p_prompt_fp in seen_prompt_fps or p_prompt_fp in seen_pair_fps:
             dropped_dup += 1
             continue
         slot = pack_preference_pair(pair, tok, slot_len=pref_slot_len)
@@ -517,7 +513,6 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
             dropped_over += 1
             continue
         seen_pair_fps.add(p_prompt_fp)
-        seen_pair_fps.add(p_full_fp)
         packed_pairs.append(slot)
         pref_source_counts[pair.source] = pref_source_counts.get(pair.source, 0) + 1
 
@@ -530,10 +525,10 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         p_ids_arr = np.asarray([p.ids for p in packed_pairs], dtype="<u2")
         pref_ids_sha = _write_bytes_atomic(p_dir / "ids.bin", p_ids_arr.tobytes())
         pref_c_sha = _write_bytes_atomic(
-            p_dir / "chosen_mask.bin", _pack_bool_bits([m for p in packed_pairs for m in p.chosen_mask])
+            p_dir / "chosen_mask.bin", _pack_bool_bits_2d([p.chosen_mask for p in packed_pairs])
         )
         pref_r_sha = _write_bytes_atomic(
-            p_dir / "rejected_mask.bin", _pack_bool_bits([m for p in packed_pairs for m in p.rejected_mask])
+            p_dir / "rejected_mask.bin", _pack_bool_bits_2d([p.rejected_mask for p in packed_pairs])
         )
         pref_meta_sha = _write_bytes_atomic(
             p_dir / "meta.jsonl",
@@ -618,11 +613,11 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
 def _structural_verification_digest(manifest_sha: str, raw: dict[str, object]) -> str:
     payload = {
         "manifest_sha256": manifest_sha,
-        "buckets": raw.get("buckets", {}),
-        "pref_ids_sha256": raw.get("pref_ids_sha256", ""),
-        "pref_chosen_mask_sha256": raw.get("pref_chosen_mask_sha256", ""),
-        "pref_rejected_mask_sha256": raw.get("pref_rejected_mask_sha256", ""),
-        "pref_meta_sha256": raw.get("pref_meta_sha256", ""),
+        "buckets": raw["buckets"],
+        "pref_ids_sha256": raw["pref_ids_sha256"],
+        "pref_chosen_mask_sha256": raw["pref_chosen_mask_sha256"],
+        "pref_rejected_mask_sha256": raw["pref_rejected_mask_sha256"],
+        "pref_meta_sha256": raw["pref_meta_sha256"],
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -632,10 +627,11 @@ def _structural_verification_digest(manifest_sha: str, raw: dict[str, object]) -
 def publish_complete_marker(out_dir: Path, *, verify: bool = True) -> str:
     """Write `COMPLETE.json` bound to `manifest.json` + shard digests (verifying masks unless already verified)."""
     if verify:
-        _ = verify_build(out_dir, require_complete=False, verify_masks=True)
-    manifest_path = out_dir / "manifest.json"
-    raw = cast("dict[str, object]", json.loads(manifest_path.read_text(encoding="utf-8")))
-    manifest_sha = sha256_file(manifest_path)
+        _, raw, manifest_sha = _verify_build_raw(out_dir, require_complete=False, verify_masks=True)
+    else:
+        manifest_bytes = (out_dir / "manifest.json").read_bytes()
+        raw = cast("dict[str, object]", json.loads(manifest_bytes.decode("utf-8")))
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     return atomic_write_json(
         out_dir / "COMPLETE.json",
         {
@@ -671,7 +667,7 @@ def _spans_from_header_hits(
             end = stop_i + 1 if int(row_ids[stop_i].item()) == IM_END_ID else stop_i
         if end > start:
             spans.append((start, end))
-        cur_end = max(start, end)
+        cur_end = end
     return spans
 
 
@@ -689,7 +685,7 @@ def _derive_wire_assistant_spans_1d(
     hits = torch.nonzero(match, as_tuple=False).reshape(-1)
     if hits.numel() == 0:
         return []
-    return _spans_from_header_hits(row_ids, [int(hits[i].item()) for i in range(int(hits.numel()))], h_len)
+    return _spans_from_header_hits(row_ids, cast("list[int]", hits.tolist()), h_len)  # pyright: ignore[reportUnknownMemberType]
 
 
 def _derive_wire_assistant_mask_2d(
@@ -709,8 +705,8 @@ def _derive_wire_assistant_mask_2d(
     if hits.numel() == 0:
         return out
     hits_by_row: dict[int, list[int]] = {}
-    for idx in range(int(hits.shape[0])):
-        hits_by_row.setdefault(int(hits[(idx, 0)].item()), []).append(int(hits[(idx, 1)].item()))
+    for r, c in cast("list[tuple[int, int]]", hits.tolist()):  # pyright: ignore[reportUnknownMemberType]
+        hits_by_row.setdefault(r, []).append(c)
     for r, cols in hits_by_row.items():
         for start, end in _spans_from_header_hits(ids_t[r], cols, h_len):
             out[r, start:end] = True
@@ -744,40 +740,40 @@ def _verify_preference_wire_layout_t(
         raise ValueError("Preference branch mask does not terminate at IM_END_ID")
     if not torch.equal(row_ids[1:c0], row_ids[sep1 + 1 : r0]):
         raise ValueError("Preference chosen and rejected branches have different prompt prefixes")
-    if asst_hdr:
-        b1_ids = row_ids[1:sep1]
-        b2_ids = row_ids[sep1 + 1 : sep2]
-        spans1 = _derive_wire_assistant_spans_1d(b1_ids, asst_hdr)
-        spans2 = _derive_wire_assistant_spans_1d(b2_ids, asst_hdr)
-        if not spans1 or not spans2:
-            raise ValueError("Preference branch missing wire assistant turn")
-        if any(int(b1_ids[e - 1].item()) != IM_END_ID for _, e in spans1) or any(
-            int(b2_ids[e - 1].item()) != IM_END_ID for _, e in spans2
-        ):
-            raise ValueError("Preference branch contains unclosed assistant turn")
-        exp_b1 = torch.zeros((sep1 - 1,), dtype=torch.bool)
-        exp_b2 = torch.zeros((sep2 - sep1 - 1,), dtype=torch.bool)
-        exp_b1[spans1[-1][0] : spans1[-1][1]] = True
-        exp_b2[spans2[-1][0] : spans2[-1][1]] = True
-        if not torch.equal(chosen_m[1:sep1], exp_b1) or not torch.equal(rejected_m[sep1 + 1 : sep2], exp_b2):
-            raise ValueError("Preference branch masks do not match wire-derived assistant spans")
+    b1_ids = row_ids[1:sep1]
+    b2_ids = row_ids[sep1 + 1 : sep2]
+    spans1 = _derive_wire_assistant_spans_1d(b1_ids, asst_hdr)
+    spans2 = _derive_wire_assistant_spans_1d(b2_ids, asst_hdr)
+    if not spans1 or not spans2:
+        raise ValueError("Preference branch missing wire assistant turn")
+    if any(int(b1_ids[e - 1].item()) != IM_END_ID for _, e in spans1) or any(
+        int(b2_ids[e - 1].item()) != IM_END_ID for _, e in spans2
+    ):
+        raise ValueError("Preference branch contains unclosed assistant turn")
+    exp_b1 = torch.zeros((sep1 - 1,), dtype=torch.bool)
+    exp_b2 = torch.zeros((sep2 - sep1 - 1,), dtype=torch.bool)
+    exp_b1[spans1[-1][0] : spans1[-1][1]] = True
+    exp_b2[spans2[-1][0] : spans2[-1][1]] = True
+    if not torch.equal(chosen_m[1:sep1], exp_b1) or not torch.equal(rejected_m[sep1 + 1 : sep2], exp_b2):
+        raise ValueError("Preference branch masks do not match wire-derived assistant spans")
 
 
-def verify_build(  # noqa: PLR0912, PLR0914, PLR0915
+def _verify_build_raw(  # noqa: PLR0912, PLR0914, PLR0915
     path: Path,
     *,
     require_complete: bool = True,
     verify_masks: bool = True,
-) -> PostTrainManifest:
-    """Certify digests, publication receipt, EOD boundaries, and (when `verify_masks`) vectorized wire masks."""
+) -> tuple[PostTrainManifest, dict[str, object], str]:
+    """Certify digests, publication receipt, EOD boundaries, and (when `verify_masks`) wire masks; return `(manifest, raw, manifest_sha)`."""
     complete_path = path / "COMPLETE.json"
     manifest_path = path / "manifest.json"
     if not manifest_path.is_file() or (require_complete and not complete_path.is_file()):
         raise ValueError(f"Incomplete post-training build at {path}: missing COMPLETE.json or manifest.json")
-    raw = cast("dict[str, object]", json.loads(manifest_path.read_text(encoding="utf-8")))
+    manifest_bytes = manifest_path.read_bytes()
+    man_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    raw = cast("dict[str, object]", json.loads(manifest_bytes.decode("utf-8")))
     if require_complete:
         complete = cast("dict[str, object]", json.loads(complete_path.read_text(encoding="utf-8")))
-        man_sha = sha256_file(manifest_path)
         if man_sha != str(complete["manifest_sha256"]):
             raise ValueError("COMPLETE.json manifest_sha256 mismatch")
         if not verify_masks:
@@ -786,7 +782,9 @@ def verify_build(  # noqa: PLR0912, PLR0914, PLR0915
             if str(complete.get("structural_verification_sha256", "")) != exp_receipt:
                 verify_masks = True
 
-    asst_hdr = tuple(int(str(x)) for x in cast("list[object]", raw.get("assistant_header_ids", [])))
+    asst_hdr = tuple(int(str(x)) for x in cast("list[object]", raw["assistant_header_ids"]))
+    if not asst_hdr:
+        raise ValueError("Manifest missing non-empty assistant_header_ids")
     raw_buckets = cast("dict[str, dict[str, object]]", raw["buckets"])
     buckets: dict[int, BucketStats] = {}
     for k_str, entry in raw_buckets.items():
@@ -805,11 +803,17 @@ def verify_build(  # noqa: PLR0912, PLR0914, PLR0915
         b_dir = path / f"sft_L{b_len}"
         if sha256_file(b_dir / "ids.bin") != st.ids_sha256:
             raise ValueError(f"Corrupt ids.bin in bucket L={b_len}")
-        if sha256_file(b_dir / "mask.bin") != st.mask_sha256:
+        mask_bytes: bytes | None = None
+        if verify_masks:
+            mask_bytes = (b_dir / "mask.bin").read_bytes()
+            if hashlib.sha256(mask_bytes).hexdigest() != st.mask_sha256:
+                raise ValueError(f"Corrupt mask.bin in bucket L={b_len}")
+        elif sha256_file(b_dir / "mask.bin") != st.mask_sha256:
             raise ValueError(f"Corrupt mask.bin in bucket L={b_len}")
         if sha256_file(b_dir / "meta.jsonl") != st.meta_sha256:
             raise ValueError(f"Corrupt meta.jsonl in bucket L={b_len}")
         if verify_masks:
+            assert mask_bytes is not None  # noqa: S101
             expected_elems = st.num_windows * (b_len + 1)
             ids_path = b_dir / "ids.bin"
             if ids_path.stat().st_size != expected_elems * 2:
@@ -819,38 +823,40 @@ def verify_build(  # noqa: PLR0912, PLR0914, PLR0915
             if not bool((ids_t[:, 0] == EOD_ID).all().item()):
                 raise ValueError(f"Bucket L={b_len} window missing leading EOD seed")
             mask_t = torch.as_tensor(
-                _unpack_bool_bits((b_dir / "mask.bin").read_bytes(), expected_elems).reshape(st.num_windows, b_len + 1),
+                _unpack_bool_bits(mask_bytes, expected_elems).reshape(st.num_windows, b_len + 1),
                 dtype=torch.bool,
             )
             if bool((mask_t & ((ids_t == EOD_ID) | (ids_t == PAD_ID))).any().item()):
                 raise ValueError(f"Bucket L={b_len} scored an EOD or PAD position")
             if int(mask_t[:, 1:].sum().item()) != st.scored_tokens:
                 raise ValueError(f"Bucket L={b_len} mask scored count mismatch")
-            if asst_hdr:
-                exp_mask_t = _derive_wire_assistant_mask_2d(ids_t, asst_hdr)
-                if not torch.equal(mask_t, exp_mask_t):
-                    bad_rows = torch.nonzero((mask_t != exp_mask_t).any(dim=1), as_tuple=False).reshape(-1)
-                    raise ValueError(
-                        f"Bucket L={b_len} window {int(bad_rows[0].item())} mask does not match wire-derived assistant spans"
-                    )
+            exp_mask_t = _derive_wire_assistant_mask_2d(ids_t, asst_hdr)
+            if not torch.equal(mask_t, exp_mask_t):
+                bad_rows = torch.nonzero((mask_t != exp_mask_t).any(dim=1), as_tuple=False).reshape(-1)
+                raise ValueError(
+                    f"Bucket L={b_len} window {int(bad_rows[0].item())} mask does not match wire-derived assistant spans"
+                )
         buckets[b_len] = st
 
     pref_pairs = int(str(raw["pref_pairs"]))
-    pref_slot_len = int(str(raw.get("pref_slot_len", 2048)))
+    pref_slot_len = int(str(raw["pref_slot_len"]))
     pref_ids_sha = str(raw["pref_ids_sha256"])
     pref_c_sha = str(raw["pref_chosen_mask_sha256"])
     pref_r_sha = str(raw["pref_rejected_mask_sha256"])
-    pref_meta_sha = str(raw.get("pref_meta_sha256", ""))
+    pref_meta_sha = str(raw["pref_meta_sha256"])
     if pref_pairs > 0:
         p_dir = path / f"pref_L{pref_slot_len}"
-        if (
-            sha256_file(p_dir / "ids.bin") != pref_ids_sha
-            or sha256_file(p_dir / "chosen_mask.bin") != pref_c_sha
-            or sha256_file(p_dir / "rejected_mask.bin") != pref_r_sha
-            or (pref_meta_sha and sha256_file(p_dir / "meta.jsonl") != pref_meta_sha)
-        ):
-            raise ValueError("Corrupt preference shard digest")
         if verify_masks:
+            p_cm_bytes = (p_dir / "chosen_mask.bin").read_bytes()
+            p_rm_bytes = (p_dir / "rejected_mask.bin").read_bytes()
+            p_meta_bytes = (p_dir / "meta.jsonl").read_bytes()
+            if (
+                sha256_file(p_dir / "ids.bin") != pref_ids_sha
+                or hashlib.sha256(p_cm_bytes).hexdigest() != pref_c_sha
+                or hashlib.sha256(p_rm_bytes).hexdigest() != pref_r_sha
+                or hashlib.sha256(p_meta_bytes).hexdigest() != pref_meta_sha
+            ):
+                raise ValueError("Corrupt preference shard digest")
             p_expected = pref_pairs * (pref_slot_len + 1)
             p_ids_path = p_dir / "ids.bin"
             if p_ids_path.stat().st_size != p_expected * 2:
@@ -860,15 +866,11 @@ def verify_build(  # noqa: PLR0912, PLR0914, PLR0915
                 np.asarray(p_ids_mm, dtype=np.int64).reshape(pref_pairs, pref_slot_len + 1), dtype=torch.long
             )
             p_cm = torch.as_tensor(
-                _unpack_bool_bits((p_dir / "chosen_mask.bin").read_bytes(), p_expected).reshape(
-                    pref_pairs, pref_slot_len + 1
-                ),
+                _unpack_bool_bits(p_cm_bytes, p_expected).reshape(pref_pairs, pref_slot_len + 1),
                 dtype=torch.bool,
             )
             p_rm = torch.as_tensor(
-                _unpack_bool_bits((p_dir / "rejected_mask.bin").read_bytes(), p_expected).reshape(
-                    pref_pairs, pref_slot_len + 1
-                ),
+                _unpack_bool_bits(p_rm_bytes, p_expected).reshape(pref_pairs, pref_slot_len + 1),
                 dtype=torch.bool,
             )
             if bool((p_cm & p_rm).any().item()):
@@ -878,11 +880,18 @@ def verify_build(  # noqa: PLR0912, PLR0914, PLR0915
                 raise ValueError("Preference mask scored an EOD or PAD position")
             for pair_idx in range(pref_pairs):
                 _verify_preference_wire_layout_t(p_ids_t[pair_idx], p_cm[pair_idx], p_rm[pair_idx], asst_hdr)
-            meta_lines = [ln for ln in (p_dir / "meta.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            meta_lines = [ln for ln in p_meta_bytes.decode("utf-8").splitlines() if ln.strip()]
             if len(meta_lines) != pref_pairs:
                 raise ValueError("Preference meta.jsonl row count mismatch")
+        elif (
+            sha256_file(p_dir / "ids.bin") != pref_ids_sha
+            or sha256_file(p_dir / "chosen_mask.bin") != pref_c_sha
+            or sha256_file(p_dir / "rejected_mask.bin") != pref_r_sha
+            or sha256_file(p_dir / "meta.jsonl") != pref_meta_sha
+        ):
+            raise ValueError("Corrupt preference shard digest")
 
-    return PostTrainManifest(
+    manifest = PostTrainManifest(
         build_id=str(raw["build_id"]),
         tokenizer_sha256=str(raw["tokenizer_sha256"]),
         buckets=buckets,
@@ -900,22 +909,49 @@ def verify_build(  # noqa: PLR0912, PLR0914, PLR0915
         pref_chosen_mask_sha256=pref_c_sha,
         pref_rejected_mask_sha256=pref_r_sha,
         pref_meta_sha256=pref_meta_sha,
-        is_fixture=bool(raw.get("is_fixture", False)),
+        is_fixture=bool(raw["is_fixture"]),
         assistant_header_ids=asst_hdr,
-        tier=str(raw.get("tier", "")),
-        seed=int(str(raw.get("seed", 42))),
-        exclusion_sha256=str(raw.get("exclusion_sha256", "")),
+        tier=str(raw["tier"]),
+        seed=int(str(raw["seed"])),
+        exclusion_sha256=str(raw["exclusion_sha256"]),
         code_lang_scored_tokens={
             str(k): int(str(v))
-            for k, v in cast("dict[str, object]", raw.get("code_lang_scored_tokens", {})).items()
+            for k, v in cast("dict[str, object]", raw["code_lang_scored_tokens"]).items()
         },
-        tools_closed_scored_tokens=int(str(raw.get("tools_closed_scored_tokens", 0))),
-        tools_total_scored_tokens=int(str(raw.get("tools_total_scored_tokens", 0))),
+        tools_closed_scored_tokens=int(str(raw["tools_closed_scored_tokens"])),
+        tools_total_scored_tokens=int(str(raw["tools_total_scored_tokens"])),
         pref_source_counts={
             str(k): int(str(v))
-            for k, v in cast("dict[str, object]", raw.get("pref_source_counts", {})).items()
+            for k, v in cast("dict[str, object]", raw["pref_source_counts"]).items()
         },
     )
+    return manifest, raw, man_sha
+
+
+def verify_build_with_sha(
+    path: Path,
+    *,
+    require_complete: bool = True,
+    verify_masks: bool = True,
+) -> tuple[PostTrainManifest, str]:
+    """Certify digests, publication receipt, EOD boundaries, and (when `verify_masks`) wire masks; return `(manifest, manifest_sha)`."""
+    manifest, _, man_sha = _verify_build_raw(
+        path, require_complete=require_complete, verify_masks=verify_masks
+    )
+    return manifest, man_sha
+
+
+def verify_build(
+    path: Path,
+    *,
+    require_complete: bool = True,
+    verify_masks: bool = True,
+) -> PostTrainManifest:
+    """Certify digests, publication receipt, EOD boundaries, and (when `verify_masks`) vectorized wire masks."""
+    manifest, _ = verify_build_with_sha(
+        path, require_complete=require_complete, verify_masks=verify_masks
+    )
+    return manifest
 
 
 def read_batch(  # noqa: PLR0913
@@ -956,6 +992,40 @@ def read_batch(  # noqa: PLR0913
     )
 
 
+def _read_pref_rows_checked(
+    p_dir: Path,
+    row_len: int,
+    n_pairs: int,
+    row_idxs: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ids_mm = np.memmap(p_dir / "ids.bin", dtype="<u2", mode="r", shape=(n_pairs, row_len))
+    rows_ids = torch.as_tensor(np.asarray(ids_mm[list(row_idxs)], dtype=np.int64), dtype=torch.long)
+    c_mask = _read_mask_rows(p_dir / "chosen_mask.bin", row_len, row_idxs)
+    r_mask = _read_mask_rows(p_dir / "rejected_mask.bin", row_len, row_idxs)
+    return (
+        rows_ids[:, :-1],
+        rows_ids[:, 1:],
+        torch.as_tensor(c_mask, dtype=torch.bool)[:, 1:],
+        torch.as_tensor(r_mask, dtype=torch.bool)[:, 1:],
+    )
+
+
+def read_pref_rows(
+    build_dir: Path,
+    row_idxs: Sequence[int],
+    *,
+    slot_len: int = 2048,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Read `(x, y, chosen_mask, rejected_mask)` for exact `row_idxs` via memory-mapped range reads."""
+    p_dir = build_dir / f"pref_L{slot_len}"
+    row_len = slot_len + 1
+    ids_path = p_dir / "ids.bin"
+    n_pairs = (ids_path.stat().st_size // 2) // row_len if ids_path.is_file() else 0
+    if n_pairs == 0:
+        raise ValueError(f"Empty preference shard at {p_dir}")
+    return _read_pref_rows_checked(p_dir, row_len, n_pairs, row_idxs)
+
+
 def read_pref_batch(  # noqa: PLR0913
     build_dir: Path,
     step: int,
@@ -975,7 +1045,6 @@ def read_pref_batch(  # noqa: PLR0913
     n_pairs = (ids_path.stat().st_size // 2) // row_len if ids_path.is_file() else 0
     if n_pairs == 0:
         raise ValueError(f"Empty preference shard at {p_dir}")
-    ids_mm = np.memmap(ids_path, dtype="<u2", mode="r", shape=(n_pairs, row_len))
     global_start = step * world_size * local_pairs + rank * local_pairs
     if not allow_wrap and global_start + local_pairs > n_pairs:
         raise ValueError(
@@ -983,16 +1052,8 @@ def read_pref_batch(  # noqa: PLR0913
             + f"exceed available {n_pairs} pairs"
         )
     idxs = [(global_start + i) % n_pairs for i in range(local_pairs)]
-    rows_ids = torch.as_tensor(np.asarray(ids_mm[idxs], dtype=np.int64), dtype=torch.long)
-    c_mask = _read_mask_rows(p_dir / "chosen_mask.bin", row_len, idxs)
-    r_mask = _read_mask_rows(p_dir / "rejected_mask.bin", row_len, idxs)
-    return (
-        rows_ids[:, :-1],
-        rows_ids[:, 1:],
-        torch.as_tensor(c_mask, dtype=torch.bool)[:, 1:],
-        torch.as_tensor(r_mask, dtype=torch.bool)[:, 1:],
-        tuple(idxs),
-    )
+    x, y, cm, rm = _read_pref_rows_checked(p_dir, row_len, n_pairs, idxs)
+    return x, y, cm, rm, tuple(idxs)
 
 
 def _pick_group_bucket(
@@ -1100,8 +1161,8 @@ def plan_bucket_schedule(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         rem_long = want_long
         rem_short = want_short
         for _ in range(total_steps):
-            g_long_credit += want_long / float(max(1, total_steps))
-            g_short_credit += want_short / float(max(1, total_steps))
+            g_long_credit += want_long / float(total_steps)
+            g_short_credit += want_short / float(total_steps)
             pick_long = rem_long > 0 and (rem_short == 0 or g_long_credit >= g_short_credit)
             if pick_long:
                 g_long_credit -= 1.0

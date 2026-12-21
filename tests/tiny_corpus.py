@@ -1,19 +1,34 @@
-"""Tiny on-disk byte-level BPE corpus for training and evaluation tests."""
+"""Tiny on-disk byte-level BPE and `sota_v5` sharded corpora for tests."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.data.sota_corpus import (
-    BenchmarkFirewall,
-    SotaCorpusRecipe,
-    SotaSourceSpec,
-    build_sota_corpus_from_streams,
-    train_sota_byte_bpe,
+from aro.data.chat_format import (
+    EOD_ID,
+    V5_PRETOKENIZER_REGEX,
+    V5_SPECIAL_TOKENS,
+    EncodedStructuredRecord,
+)
+from aro.data.scaling_corpus import (
+    LongDocumentRecord,
+    atomic_write_json,
+    sha256_file,
+    token_utf8_byte_lengths,
+)
+from aro.data.v5_packer import (
+    PackableRecord,
+    pack_v5_block,
+    write_v5_blocks_manifest,
+)
+from aro.data.v5_recipe import (
+    write_v5_capability_eval_panel,
+    write_v5_raw_eval_split,
+    write_v5_root_manifest,
 )
 
 if TYPE_CHECKING:
@@ -60,50 +75,182 @@ def write_tiny_corpus(
     return corpus
 
 
-def write_tiny_sota_v4_corpus(corpus_dir: Path) -> int:
-    """Build a tiny sharded `scaling_v4` corpus (`main` L=8, `extension` L=16) and return its vocab size."""
-    seed_texts = [
-        f"Sentence {i}: alpha beta gamma delta epsilon {i * 3}.\n" for i in range(50)
-    ]
-    tok_rep = train_sota_byte_bpe(
-        seed_texts, corpus_dir, vocab_size=320, max_utf8_bytes=32_000
+def _train_tiny_v5_tokenizer(vocab_size: int) -> Tokenizer:
+    if vocab_size < len(V5_SPECIAL_TOKENS) + 16:
+        raise ValueError(f"vocab_size must be >= {len(V5_SPECIAL_TOKENS) + 16}, got {vocab_size}")
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(V5_PRETOKENIZER_REGEX), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
     )
-    recipe = SotaCorpusRecipe(
-        preset_name="smoke100m",
-        vocab_size=tok_rep.vocab_size,
-        main_tokens=1024,
-        extension_tokens=512,
-        dev_tokens=256,
-        final_tokens=256,
-        long_eval_docs=1,
-        long_eval_min_tokens=16,
-        shard_tokens=512,
-        main_seq_len=8,
-        extension_seq_len=16,
-        update_tokens=32,
-        tokenizer_fit_bytes=32_000,
-        main_sources=(SotaSourceSpec("w", "r", None, "train", "text", "web", 1.0),),
-        extension_sources=(
-            SotaSourceSpec("lw", "r", None, "train", "text", "web", 1.0),
-        ),
-        eval_holdout_mod=6,
+    tok.decoder = decoders.ByteLevel()
+    alphabet = pre_tokenizers.ByteLevel.alphabet() if vocab_size >= len(V5_SPECIAL_TOKENS) + 256 else []
+    trainer = trainers.BpeTrainer(
+        vocab_size=vocab_size,
+        min_frequency=1,
+        initial_alphabet=alphabet,
+        special_tokens=list(V5_SPECIAL_TOKENS),
     )
-    _ = build_sota_corpus_from_streams(
-        recipe,
-        corpus_dir,
-        tokenizer_report=tok_rep,
-        main_raw_streams={
-            "w": [
-                (f"Main text {i} about physics and geometry {i}.\n", None, None)
-                for i in range(250)
-            ]
-        },
-        extension_raw_streams={
-            "lw": [
-                (f"Long text {i} " + "word " * 25 + "\n", None, None)
-                for i in range(120)
-            ]
-        },
-        firewall=BenchmarkFirewall(ngram_words=6),
+    seed_lines = [
+        "The quick brown fox jumps over the lazy dog 0123456789.\n",
+        "ALPHA BETA GAMMA DELTA EPSILON ZETA ETA THETA IOTA KAPPA.\n",
+        '{"id":"c0","name":"lookup","arguments":{"sku":"SKU-101","qty":4}}\n',
+        "def fib(n: int) -> int:\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n",
+        *[f"tokenword{i} sample_{i} geometry_{i} physics_{i} algebra_{i}\n" for i in range(60)],
+    ] * 4
+    tok.train_from_iterator(seed_lines, trainer=trainer)
+    tok.encode_special_tokens = True
+    return tok
+
+
+def write_tiny_v5_corpus(  # noqa: PLR0913, PLR0914
+    corpus_dir: Path,
+    *,
+    vocab_size: int = 128,
+    main_updates: int = 8,
+    ext_updates: int = 4,
+    update_tokens: int = 64,
+    seq_len: int = 16,
+    ext_seq_len: int = 32,
+    dev_tokens: int = 256,
+    final_tokens: int = 256,
+    seed: int = 42,
+    include_extension: bool = True,
+    include_long_docs: bool = True,
+    with_cap_eval: bool = False,
+) -> Path:
+    """Write a minimal valid `sota_v5` sharded corpus release and return `corpus_dir`."""
+    if update_tokens % seq_len != 0:
+        raise ValueError(f"update_tokens ({update_tokens}) must be divisible by seq_len ({seq_len})")
+    if include_extension and update_tokens % ext_seq_len != 0:
+        raise ValueError(
+            f"update_tokens ({update_tokens}) must be divisible by ext_seq_len ({ext_seq_len})"
+        )
+
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    tok = _train_tiny_v5_tokenizer(vocab_size)
+    actual_vocab = int(tok.get_vocab_size())
+    tok_path = corpus_dir / "tokenizer.json"
+    tok.save(str(tok_path))
+    tok_sha = sha256_file(tok_path)
+
+    special_count = len(V5_SPECIAL_TOKENS)
+    blens = np.asarray(
+        token_utf8_byte_lengths(tok, special_ids=set(range(special_count))),
+        dtype="<u2",
     )
-    return tok_rep.vocab_size
+    bt_path = corpus_dir / "token_byte_lengths.bin"
+    _ = bt_path.write_bytes(blens.tobytes())
+    bt_sha = sha256_file(bt_path)
+
+    ordinary_span = actual_vocab - special_count
+    recipe_sha = f"{seed:064x}"
+
+    def _tok_id(offset: int) -> int:
+        return special_count + (offset % ordinary_span)
+
+    def _pack_phase(subdir: str, updates: int, phase_seq_len: int, salt: int) -> tuple[str, int, int]:
+        streams = update_tokens // phase_seq_len
+        n_docs = updates * streams
+        body_len = phase_seq_len - 1
+        raw_docs = [
+            PackableRecord(
+                "fineweb",
+                f"{subdir}_{i}",
+                tuple(_tok_id(salt + i * 7 + j) for j in range(body_len)),
+                atomic=False,
+            )
+            for i in range(n_docs)
+        ]
+        blk = pack_v5_block(
+            root_dir=corpus_dir,
+            subdir=subdir,
+            block_id=0,
+            updates=updates,
+            streams=streams,
+            seq_len=phase_seq_len,
+            atomic_by_update={},
+            raw_stream=raw_docs,
+            filler_records=[],
+            byte_lengths=blens,
+            tokenizer_sha256=tok_sha,
+            byte_table_sha256=bt_sha,
+            source_revision=recipe_sha,
+            provenance=f"tiny_v5_{subdir}",
+            deduplication="tiny_v5_test",
+        )
+        blocks_sha = write_v5_blocks_manifest(corpus_dir, subdir, [blk])
+        return blocks_sha, blk.scored_targets, blk.record.utf8_bytes
+
+    main_blocks_sha, main_tokens, main_utf8_bytes = _pack_phase("main", main_updates, seq_len, salt=0)
+
+    def _eval_docs(min_labels: int, salt: int) -> list[list[int]]:
+        body_len = min(31, max(1, min_labels - 1))
+        n_docs = (min_labels + body_len) // (body_len + 1) + 1
+        return [[_tok_id(salt + i * 11 + j) for j in range(body_len)] for i in range(n_docs)]
+
+    dev_stats = write_v5_raw_eval_split(
+        corpus_dir / "eval" / "dev.bin",
+        _eval_docs(dev_tokens, salt=101),
+        min_labels=dev_tokens,
+        byte_lengths=blens,
+    )
+    final_stats = write_v5_raw_eval_split(
+        corpus_dir / "eval" / "final.bin",
+        _eval_docs(final_tokens, salt=202),
+        min_labels=final_tokens,
+        byte_lengths=blens,
+    )
+
+    long_docs_payload: list[dict[str, object]] = []
+    if include_long_docs:
+        long_len = max(32, ext_seq_len)
+        long_ids = tuple(_tok_id(303 + j) for j in range(long_len))
+        long_bytes = int(np.sum(blens[np.asarray(long_ids, dtype=np.int64)], dtype=np.int64))
+        long_docs_payload.append(asdict(LongDocumentRecord(0, long_len, long_bytes, long_ids)))
+    long_docs_sha = atomic_write_json(corpus_dir / "eval" / "long_docs.json", long_docs_payload)
+
+    manifest_fields: dict[str, object] = {
+        "schema": "sota_v5",
+        "preset_name": corpus_dir.name,
+        "recipe_sha256": recipe_sha,
+        "seed": seed,
+        "vocab_size": actual_vocab,
+        "eod_token_id": EOD_ID,
+        "tokenizer_sha256": tok_sha,
+        "byte_table_sha256": bt_sha,
+        "main_blocks_sha256": main_blocks_sha,
+        "main_tokens": main_tokens,
+        "main_utf8_bytes": main_utf8_bytes,
+        "dev_stats": asdict(dev_stats),
+        "final_stats": asdict(final_stats),
+        "long_eval_docs": len(long_docs_payload),
+        "long_docs_sha256": long_docs_sha,
+    }
+
+    if include_extension:
+        ext_blocks_sha, ext_tokens, ext_utf8_bytes = _pack_phase(
+            "extension", ext_updates, ext_seq_len, salt=505
+        )
+        manifest_fields["extension_blocks_sha256"] = ext_blocks_sha
+        manifest_fields["extension_tokens"] = ext_tokens
+        manifest_fields["extension_utf8_bytes"] = ext_utf8_bytes
+
+    if with_cap_eval:
+        cap_rec = EncodedStructuredRecord(
+            (_tok_id(1), _tok_id(2)),
+            (False, False),
+            (True, True),
+            "chat",
+        )
+        manifest_fields["dev_capability_panel"] = write_v5_capability_eval_panel(
+            corpus_dir / "eval" / "dev_capability.jsonl", [("magpie", "p0", cap_rec)]
+        )
+        manifest_fields["final_capability_panel"] = write_v5_capability_eval_panel(
+            corpus_dir / "eval" / "final_capability.jsonl", [("magpie", "p1", cap_rec)]
+        )
+
+    _ = write_v5_root_manifest(corpus_dir, manifest_fields, write_complete_marker=True)
+    return corpus_dir

@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, cast, final, override
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode  # noqa: PLC2701
 
+from aro.geometry import cached_eye_bool, work_float_dtype
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
@@ -337,6 +339,16 @@ def measure_causal_leakage(
         return float((out_base - out_pert).abs().max().item())
     finally:
         _ = model.train(was_train)
+
+
+def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
+    """Compute exact pairwise squared Frobenius distances for `(..., n, C, N)` points."""
+    work_dtype = work_float_dtype(u.dtype)
+    u_w = (u - u[..., :1, :, :]).flatten(-2).to(work_dtype)
+    sq = (u_w * u_w).sum(dim=-1)
+    gram = torch.matmul(u_w, u_w.transpose(-1, -2))
+    d2 = (sq.unsqueeze(-1) + sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
+    return d2.masked_fill(cached_eye_bool(u.shape[-3], u.device), 0.0)
 
 
 def pairwise_rms_scale_oracle(

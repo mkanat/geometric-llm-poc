@@ -26,6 +26,7 @@ import torch.distributed as dist
 
 from aro.data.chat_format import (
     EOD_ID,
+    IM_END_ID,
     ChatTurn,
     parse_assistant_turn_ids,
     render_generation_prefix,
@@ -35,7 +36,8 @@ from aro.data.posttrain_data import (
     plan_bucket_schedule,
     read_batch,
     read_pref_batch,
-    verify_build,
+    read_pref_rows,
+    verify_build_with_sha,
 )
 from aro.data.posttrain_tasks import (
     make_code,
@@ -60,7 +62,6 @@ from aro.train.distributed import (
 )
 from aro.train.distributed_worker import torchrun_process_group
 from aro.train.posttrain_config import (
-    EXPECTED_V5_EOD_ID,
     LOCKED_EVAL_CASES_PER_DOMAIN,
     MODAL_CPU_MEM_4C_16G_USD_PER_HOUR,
     gpu_hourly_rate_usd,
@@ -190,10 +191,10 @@ def _parse_args(argv: list[str] | None = None) -> _PostTrainWorkerArgs:
     _ = parser.add_argument("--device-type", choices=("auto", "cuda", "cpu"), default="auto")
     ns = cast("dict[str, object]", vars(parser.parse_args(argv)))
     return _PostTrainWorkerArgs(
-        spec=Path(str(ns["spec"])),
-        data_root=Path(str(ns["data_root"])),
-        output_root=Path(str(ns["output_root"])),
-        result_out=Path(str(ns["result_out"])),
+        spec=cast("Path", ns["spec"]),
+        data_root=cast("Path", ns["data_root"]),
+        output_root=cast("Path", ns["output_root"]),
+        result_out=cast("Path", ns["result_out"]),
         device_type=str(ns["device_type"]),
     )
 
@@ -221,12 +222,59 @@ def _expected_corpus_hash(payload: dict[str, object], tok_path: Path | None, *, 
     return None
 
 
-def _validate_parent_and_build(  # noqa: PLR0912
+def _validate_checkpoint_lineage(  # noqa: PLR0913
+    model: AROLanguageModel,
+    meta: dict[str, object],
+    *,
+    enforce_c8: bool,
+    expected_max_seq_len: int | None,
+    expected_tok_sha: str,
+    expected_corpus_sha: str | None,
+    required_milestone: Literal["21b", "7b_qual", "long_extension"] | None = None,
+    label: str = "Parent checkpoint",
+) -> tuple[str, str]:
+    ckpt_tok_sha = str(meta.get("checkpoint_tokenizer_sha256") or "")
+    ckpt_corpus_sha = str(meta.get("checkpoint_corpus_manifest_hash") or "")
+    summary_raw = meta.get("summary")
+    parent_summary = cast("dict[str, object]", summary_raw) if isinstance(summary_raw, dict) else None
+
+    if enforce_c8:
+        validate_v5_c8_parent_contract(
+            asdict(model.cfg),
+            num_params=int(str(meta["parameters"])),
+            expected_max_seq_len=expected_max_seq_len,
+            parent_summary=parent_summary,
+            expected_corpus_manifest_hash=expected_corpus_sha,
+            expected_tokenizer_sha256=expected_tok_sha or None,
+            required_milestone=required_milestone,
+        )
+        if not ckpt_tok_sha or not ckpt_corpus_sha:
+            raise ValueError(
+                f"Production {label.lower()} missing required tokenizer_hash or corpus_manifest_hash lineage"
+            )
+    elif model.cfg.eod_token_id != EOD_ID:
+        raise ValueError(
+            f"{label} eod_token_id={model.cfg.eod_token_id} != required {EOD_ID}"
+        )
+
+    if not enforce_c8:
+        if expected_tok_sha and ckpt_tok_sha and ckpt_tok_sha != expected_tok_sha:
+            raise ValueError(
+                f"{label} tokenizer_sha256={ckpt_tok_sha[:12]} != requested {expected_tok_sha[:12]}"
+            )
+        if expected_corpus_sha and ckpt_corpus_sha and ckpt_corpus_sha != expected_corpus_sha:
+            raise ValueError(
+                f"{label} corpus_manifest_hash={ckpt_corpus_sha[:12]} != required {expected_corpus_sha[:12]}"
+            )
+    return ckpt_tok_sha, ckpt_corpus_sha
+
+
+def _validate_parent_and_build(
     payload: dict[str, object],
     model: AROLanguageModel,
     meta: dict[str, object],
     data_root: Path,
-) -> tuple[Path | None, PostTrainManifest | None, str, str]:
+) -> tuple[Path | None, PostTrainManifest | None, Path | None, str, str, str]:
     enforce_c8 = bool(payload.get("enforce_c8_contract", True))
     expected_max_seq = (
         None
@@ -241,53 +289,30 @@ def _validate_parent_and_build(  # noqa: PLR0912
     elif payload.get("tokenizer_sha256"):
         tok_sha = str(payload["tokenizer_sha256"])
 
-    ckpt_tok_sha = str(meta.get("checkpoint_tokenizer_sha256") or "")
-    ckpt_corpus_sha = str(meta.get("checkpoint_corpus_manifest_hash") or "")
     expected_corpus_sha = _expected_corpus_hash(payload, tok_path, enforce_c8=enforce_c8)
-    summary_raw = meta.get("summary")
-    parent_summary = cast("dict[str, object]", summary_raw) if isinstance(summary_raw, dict) else None
-
-    if enforce_c8:
-        req_milestone_raw = payload.get("required_milestone")
-        if req_milestone_raw is None and payload.get("long_extension_mode") == "reuse":
-            req_milestone_raw = "long_extension"
-        req_milestone = cast(
-            "Literal['21b', '7b_qual', 'long_extension'] | None",
-            None if req_milestone_raw is None else str(req_milestone_raw),
-        )
-        validate_v5_c8_parent_contract(
-            asdict(model.cfg),
-            num_params=int(str(meta["parameters"])),
-            expected_max_seq_len=expected_max_seq,
-            parent_summary=parent_summary,
-            expected_corpus_manifest_hash=expected_corpus_sha,
-            expected_tokenizer_sha256=tok_sha or None,
-            required_milestone=req_milestone,
-        )
-        if not ckpt_tok_sha or not ckpt_corpus_sha:
-            raise ValueError(
-                "Production checkpoint missing required tokenizer_hash or corpus_manifest_hash lineage"
-            )
-    elif model.cfg.eod_token_id != EXPECTED_V5_EOD_ID:
-        raise ValueError(
-            f"Parent model eod_token_id={model.cfg.eod_token_id} != required {EXPECTED_V5_EOD_ID}"
-        )
-
-    if tok_sha and ckpt_tok_sha and ckpt_tok_sha != tok_sha:
-        raise ValueError(
-            f"Parent checkpoint tokenizer_sha256={ckpt_tok_sha[:12]} != requested {tok_sha[:12]}"
-        )
-    if expected_corpus_sha and ckpt_corpus_sha and ckpt_corpus_sha != expected_corpus_sha:
-        raise ValueError(
-            f"Parent checkpoint corpus_manifest_hash={ckpt_corpus_sha[:12]} != required {expected_corpus_sha[:12]}"
-        )
+    req_milestone_raw = payload.get("required_milestone")
+    if req_milestone_raw is None and payload.get("long_extension_mode") == "reuse":
+        req_milestone_raw = "long_extension"
+    req_milestone = cast(
+        "Literal['21b', '7b_qual', 'long_extension'] | None",
+        None if req_milestone_raw is None else str(req_milestone_raw),
+    )
+    ckpt_tok_sha, ckpt_corpus_sha = _validate_checkpoint_lineage(
+        model,
+        meta,
+        enforce_c8=enforce_c8,
+        expected_max_seq_len=expected_max_seq,
+        expected_tok_sha=tok_sha,
+        expected_corpus_sha=expected_corpus_sha,
+        required_milestone=req_milestone,
+    )
 
     build_rel = payload.get("build_relpath")
     if not build_rel:
-        return None, None, tok_sha or ckpt_tok_sha, ckpt_corpus_sha
+        return None, None, tok_path, tok_sha or ckpt_tok_sha, ckpt_corpus_sha, ""
     build_dir = _resolve_path(str(build_rel), data_root)
     # Fast digest + publication receipt check on workers (structural masks verified at immutable publication!).
-    manifest = verify_build(build_dir, require_complete=True, verify_masks=False)
+    manifest, manifest_sha = verify_build_with_sha(build_dir, require_complete=True, verify_masks=False)
     if manifest.is_fixture and not payload.get("allow_fixture"):
         raise ValueError(f"Refusing fixture build {manifest.build_id!r} without allow_fixture=True")
     req_tier = str(payload.get("tier") or "")
@@ -301,7 +326,7 @@ def _validate_parent_and_build(  # noqa: PLR0912
         raise ValueError(
             f"Build manifest tokenizer_sha256={manifest.tokenizer_sha256[:12]} != checkpoint {ckpt_tok_sha[:12]}"
         )
-    return build_dir, manifest, tok_sha or manifest.tokenizer_sha256, ckpt_corpus_sha
+    return build_dir, manifest, tok_path, tok_sha or manifest.tokenizer_sha256, ckpt_corpus_sha, manifest_sha
 
 
 def _merge_dpo_ref_shards(
@@ -342,6 +367,7 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913, PLR0914
     chunk_size: int,
     attempt_dir: Path,
     ctx: DistributedContext,
+    dev: torch.device,
 ) -> tuple[ReferenceScoreCache, ReferenceCacheHeader]:
     pairs_key = f"{manifest.pref_ids_sha256}:{manifest.pref_chosen_mask_sha256}:{manifest.pref_rejected_mask_sha256}"
     header = ReferenceCacheHeader(
@@ -368,27 +394,20 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913, PLR0914
         return cache, header
 
     # Shard reference scoring across `world_size` ranks (`pair_idx % world_size == rank`) + all_gather!
-    px, py, cm, rm, _ = read_pref_batch(
-        build_dir,
-        0,
-        0,
-        world_size=1,
-        slot_len=manifest.pref_slot_len,
-        local_pairs=manifest.pref_pairs,
-        allow_wrap=False,
-    )
-    dev = next(model.parameters()).device
     local_indices = [i for i in range(manifest.pref_pairs) if i % ctx.world_size == ctx.rank]
-    mb_sz = min(4, max(1, len(local_indices)))
-    batches = [
-        (
-            px[local_indices[off : off + mb_sz]].to(dev),
-            py[local_indices[off : off + mb_sz]].to(dev),
-            cm[local_indices[off : off + mb_sz]].to(dev),
-            rm[local_indices[off : off + mb_sz]].to(dev),
-        )
-        for off in range(0, len(local_indices), mb_sz)
-    ]
+    batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    if local_indices:
+        px, py, cm, rm = read_pref_rows(build_dir, local_indices, slot_len=manifest.pref_slot_len)
+        mb_sz = min(4, len(local_indices))
+        batches = [
+            (
+                px[off : off + mb_sz].to(dev),
+                py[off : off + mb_sz].to(dev),
+                cm[off : off + mb_sz].to(dev),
+                rm[off : off + mb_sz].to(dev),
+            )
+            for off in range(0, len(local_indices), mb_sz)
+        ]
     local_cache = build_reference_score_cache(model, batches, header, chunk_size=chunk_size)
     if ctx.world_size > 1 and dist.is_initialized():
         local_pack = (
@@ -419,13 +438,14 @@ def _hourly_rate_from_payload(payload: dict[str, object], world_size: int, devic
     return gpu_hourly_rate_usd(gpu_spec) * world_size
 
 
-def _run_sft_stage(  # noqa: PLR0913, PLR0914
+def _run_sft_stage(  # noqa: PLR0913
     model: AROLanguageModel,
     payload: dict[str, object],
     ctx: DistributedContext,
     *,
     build_dir: Path,
     manifest: PostTrainManifest,
+    manifest_sha256: str,
     parent_sha256: str,
     tokenizer_sha256: str,
     corpus_sha256: str,
@@ -451,16 +471,15 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914
         max_seq_len=model.cfg.max_seq_len,
         long_fraction=long_frac,
     )
-    bucket_step_counts: list[int] = []
     seen_bucket_steps: dict[int, int] = {}
-    for b_len, _ in schedule:
+    step_plan: list[tuple[int, int, int]] = []
+    for b_len, local_windows in schedule:
         b_step = seen_bucket_steps.get(b_len, 0)
-        bucket_step_counts.append(b_step)
+        step_plan.append((b_len, local_windows, b_step))
         seen_bucket_steps[b_len] = b_step + 1
 
     def _batch_fn(step: int, rank: int) -> list[object]:
-        b_len, local_windows = schedule[step]
-        b_step = bucket_step_counts[step]
+        b_len, local_windows, b_step = step_plan[step]
         b = read_batch(
             build_dir,
             b_step,
@@ -476,8 +495,6 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914
             mbs.append((b.x[off:end], b.y[off:end], b.mask[off:end]))
         return mbs
 
-    input_sha = sha256_file(build_dir / "manifest.json")
-    stop_dl_raw = payload.get("stop_deadline_s")
     run_cfg = StageRunConfig(
         stage="sft",
         total_steps=total_steps,
@@ -489,11 +506,10 @@ def _run_sft_stage(  # noqa: PLR0913, PLR0914
         save_every=int(str(payload.get("save_every", 0))),
         chunk_size=int(str(payload.get("chunk_size", 256))),
         parent_sha256=parent_sha256,
-        input_sha256=input_sha,
+        input_sha256=manifest_sha256,
         lineage_sha256=str(payload.get("lineage_sha256", "")),
         tokenizer_sha256=tokenizer_sha256,
         corpus_sha256=corpus_sha256,
-        stop_deadline_s=None if stop_dl_raw is None else float(str(stop_dl_raw)),
         stop_deadline_unix=stop_deadline_unix,
         checkpoint_interval_s=float(str(payload.get("checkpoint_interval_s", 600.0))),
         hourly_usd_rate=_hourly_rate_from_payload(payload, ctx.world_size, device_type),
@@ -517,12 +533,14 @@ def _run_pref_stage(  # noqa: PLR0913
     *,
     build_dir: Path,
     manifest: PostTrainManifest,
+    manifest_sha256: str,
     parent_sha256: str,
     tokenizer_sha256: str,
     corpus_sha256: str,
     attempt_dir: Path,
     output_root: Path,
     resume_from: Path | None,
+    dev: torch.device,
     stop_deadline_unix: float | None = None,
     device_type: str = "cpu",
 ) -> dict[str, object]:
@@ -551,6 +569,7 @@ def _run_pref_stage(  # noqa: PLR0913
             chunk_size=chunk_size,
             attempt_dir=attempt_dir,
             ctx=ctx,
+            dev=dev,
         )
 
     def _batch_fn(step: int, rank: int) -> list[object]:
@@ -569,8 +588,6 @@ def _run_pref_stage(  # noqa: PLR0913
             mbs.append((px[off:end], py[off:end], cm[off:end], rm[off:end], wrapped_idxs[off:end]))
         return mbs
 
-    input_sha = sha256_file(build_dir / "manifest.json")
-    stop_dl_raw = payload.get("stop_deadline_s")
     run_cfg = StageRunConfig(
         stage="pref",
         total_steps=total_steps,
@@ -582,12 +599,11 @@ def _run_pref_stage(  # noqa: PLR0913
         save_every=int(str(payload.get("save_every", 0))),
         chunk_size=chunk_size,
         parent_sha256=parent_sha256,
-        input_sha256=input_sha,
+        input_sha256=manifest_sha256,
         lineage_sha256=str(payload.get("lineage_sha256", "")),
         tokenizer_sha256=tokenizer_sha256,
         corpus_sha256=corpus_sha256,
         pair_cfg=PairLossConfig(mode=pref_mode),
-        stop_deadline_s=None if stop_dl_raw is None else float(str(stop_dl_raw)),
         stop_deadline_unix=stop_deadline_unix,
         checkpoint_interval_s=float(str(payload.get("checkpoint_interval_s", 600.0))),
         hourly_usd_rate=_hourly_rate_from_payload(payload, ctx.world_size, device_type),
@@ -642,6 +658,8 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     max_new_tokens: int,
     model_max_seq_len: int = 2048,
     excluded_fingerprints: frozenset[str] | None = None,
+    compute_max_new_tokens: bool = True,
+    prompt_ids_out: dict[str, tuple[int, ...]] | None = None,
 ) -> tuple[list[Task], dict[str, ToolWorldState]]:
     """Build split-partitioned RL tasks with 50/25/25 short/4K/8K allocation decoupled from evidence variants."""
     excl: frozenset[str] = frozenset() if excluded_fingerprints is None else excluded_fingerprints
@@ -670,6 +688,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         placed = False
         for attempt in range(32):
             cur_seed = base + i + attempt * 10_000_000
+            cand_prefix: tuple[int, ...] | None = None
             if kind == 0:
                 t_m = make_math(cur_seed, level=(slot_num % 3) + 1, request_think=(slot_num % 2 == 1), split="train")
                 cand = replace(t_m, max_new_tokens=max_new_tokens)
@@ -686,9 +705,13 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 else:
                     eff_budget = grounded_budget
                 t_g = make_grounded(cur_seed, tok, eff_budget, variant=g_variants[slot_num % 4], split="train")
-                prompt_len = len(render_generation_prefix(tok, t_g.prompt_turns)) + 1
-                safe_ans = max(64, min(max_new_tokens, model_max_seq_len - prompt_len - 16))
-                cand = replace(t_g, max_new_tokens=min(safe_ans, max(96, max_new_tokens // 2)))
+                if compute_max_new_tokens:
+                    cand_prefix = render_generation_prefix(tok, t_g.prompt_turns)
+                    prompt_len = len(cand_prefix) + 1
+                    safe_ans = max(64, min(max_new_tokens, model_max_seq_len - prompt_len - 16))
+                    cand = replace(t_g, max_new_tokens=min(safe_ans, max(96, max_new_tokens // 2)))
+                else:
+                    cand = t_g
                 cand_world = None
             else:
                 # 50% 4-call short / 25% 6-call 4K / 25% 8-call 8K tool worlds for extended runs!
@@ -700,18 +723,24 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     t_ctx = 0
                 w = make_tool_world(cur_seed, turns=t_turns, split="train", tok=tok, context_budget=t_ctx)
                 t = w.to_task()
-                prompt_len = len(render_generation_prefix(tok, t.prompt_turns)) + 1
-                host_reserve = t_turns * 96
-                safe_turn = max(
-                    64,
-                    min(max_new_tokens, 256, (model_max_seq_len - prompt_len - host_reserve) // (t_turns + 1)),
-                )
-                cand = replace(t, max_new_tokens=safe_turn)
+                if compute_max_new_tokens:
+                    cand_prefix = render_generation_prefix(tok, t.prompt_turns)
+                    prompt_len = len(cand_prefix) + 1
+                    host_reserve = t_turns * 96
+                    safe_turn = max(
+                        64,
+                        min(max_new_tokens, 256, (model_max_seq_len - prompt_len - host_reserve) // (t_turns + 1)),
+                    )
+                    cand = replace(t, max_new_tokens=safe_turn)
+                else:
+                    cand = t
                 cand_world = w
             if not _is_excluded(cand):
                 tasks.append(cand)
                 if cand_world is not None:
                     worlds[cand.task_id] = cand_world
+                if prompt_ids_out is not None and cand_prefix is not None:
+                    prompt_ids_out[cand.task_id] = (EOD_ID, *cand_prefix)
                 placed = True
                 break
         if not placed:
@@ -729,7 +758,7 @@ def score_task_ids(  # noqa: PLR0913
     parsed: ParsedAssistantTurn | None = None,
 ) -> tuple[float, str | None]:
     """Score one generated assistant turn ID sequence against the task's deterministic verifier."""
-    p = parse_assistant_turn_ids(gen_ids, byte_table, strict=True) if parsed is None else parsed
+    p = parse_assistant_turn_ids(gen_ids, byte_table) if parsed is None else parsed
     if p.stop_reason != "im_end":
         return 0.0, f"bad_stop:{p.stop_reason}"
     pk = task.private_key
@@ -817,6 +846,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     attempt_dir: Path,
     output_root: Path,
     resume_from: Path | None,
+    dev: torch.device,
     stop_deadline_unix: float | None = None,
     device_type: str = "cpu",
 ) -> dict[str, object]:
@@ -838,7 +868,6 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     if enforce_c8 and ctx.is_primary:
         qualify_sandbox_backend(metered_backend)
     exclusions = _load_build_exclusions(build_dir, manifest=manifest)
-    dev = next(model.parameters()).device
 
     ref_model: AROLanguageModel | None = None
     if kl_coeff > 0.0:
@@ -850,6 +879,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     def _collect_pair(
         batch_idx: int, policy_version: int
     ) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
+        prompt_ids: dict[str, tuple[int, ...]] = {}
         all_tasks, worlds = _make_rl_task_batch(
             tok,
             seed=seed,
@@ -859,6 +889,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
             max_new_tokens=max_new_tokens,
             model_max_seq_len=model.cfg.max_seq_len,
             excluded_fingerprints=exclusions,
+            prompt_ids_out=prompt_ids,
         )
         mb1_pairs, mb2_pairs = shard_global_minibatches(
             all_tasks, world_size=ctx.world_size, rank=ctx.rank
@@ -883,6 +914,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
                 seed=seed + batch_idx * 997 + half_idx * 31,
                 cumulative_action_budget=max_new_tokens,
                 stop_deadline_unix=stop_deadline_unix,
+                prompt_ids_by_task=prompt_ids,
             )
             any_trunc = bool(
                 allreduce_any_bool_(
@@ -894,7 +926,6 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
             out_mbs.append(batch.to_single_minibatch())
         return out_mbs[0], out_mbs[1]
 
-    stop_dl_raw = payload.get("stop_deadline_s")
     rl_cfg = OnlineRlConfig(
         num_rollout_batches=num_batches,
         segment_end_batch=seg_end,
@@ -911,7 +942,6 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
         lineage_sha256=str(payload.get("lineage_sha256", "")),
         tokenizer_sha256=tokenizer_sha256,
         corpus_sha256=corpus_sha256,
-        stop_deadline_s=None if stop_dl_raw is None else float(str(stop_dl_raw)),
         stop_deadline_unix=stop_deadline_unix,
         checkpoint_interval_s=float(str(payload.get("checkpoint_interval_s", 600.0))),
         hourly_usd_rate=_hourly_rate_from_payload(payload, ctx.world_size, device_type),
@@ -938,16 +968,17 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     *,
     build_dir: Path,
     manifest: PostTrainManifest,
+    manifest_sha256: str,
     parent_sha256: str,
+    tok_path: Path | None,
     tokenizer_sha256: str,
     corpus_sha256: str,
     attempt_dir: Path,
-    data_root: Path,
     output_root: Path,
+    dev: torch.device,
     stop_deadline_unix: float | None = None,
 ) -> dict[str, object]:
     """Run warmed per-bucket timing, LR sweep, rollout+verify+replay & eval slice probes, and persist receipt."""
-    dev = next(model.parameters()).device
     base_lr = float(str(payload["peak_lr"]))
     allow_wrap = bool(payload.get("allow_fixture"))
     enforce_c8 = bool(payload.get("enforce_c8_contract", True))
@@ -1005,6 +1036,7 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             ctx,
             build_dir=build_dir,
             manifest=manifest,
+            manifest_sha256=manifest_sha256,
             parent_sha256=parent_sha256,
             tokenizer_sha256=tokenizer_sha256,
             corpus_sha256=corpus_sha256,
@@ -1023,8 +1055,8 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     rl_tok_per_s = 0.0
     observed_mean_gen_tokens = 0.0
     eval_cases_per_s = 0.0
-    if payload.get("tokenizer_path"):
-        tok = load_verified_tokenizer(_resolve_path(str(payload["tokenizer_path"]), data_root))
+    if tok_path is not None:
+        tok = load_verified_tokenizer(tok_path)
         bt = token_id_byte_table(tok)
         raw_sb = _resolve_sandbox_backend(
             str(payload.get("sandbox_backend", "modal" if enforce_c8 else "subprocess")),
@@ -1147,7 +1179,7 @@ def _verify_eval_case(  # noqa: PLR0913
     world: ToolWorldState | None = None,
     failed_tool_cases: set[str] | None = None,
 ) -> VerificationVerdict:
-    parsed_any = parse_assistant_turn_ids(gen_ids, bt, strict=True)
+    parsed_any = parse_assistant_turn_ids(gen_ids, bt)
     valid_stop = parsed_any.stop_reason == "im_end"
     if failed_tool_cases is not None and case.case_id in failed_tool_cases:
         return VerificationVerdict(
@@ -1183,7 +1215,7 @@ def _private_task_digest(task: Task, world: ToolWorldState | None = None) -> str
         "world_total": None if world is None else world.expected_final_total,
         "world_sku": None if world is None else world.sku,
     }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return stable_digest(payload)
 
 
 def _verify_chat_constraints(text: str, required_tag: str, forbidden_word: str) -> tuple[bool, str | None]:
@@ -1225,15 +1257,16 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0913, PLR0914
     eval_dir = tok_path.parent / "eval"
     raw_bin = eval_dir / ("final_raw.bin" if panel_kind == "locked" else "dev_raw.bin")
     if raw_bin.is_file():
-        arr_t = torch.as_tensor(np.fromfile(raw_bin, dtype="<u2").astype(np.int64), dtype=torch.long)
         win_len = min(max_seq_len, 2048)
-        n_win = min(128, int(arr_t.numel()) // (win_len + 1))
-        for w_i in range(n_win):
-            sl = arr_t[w_i * (win_len + 1) : (w_i + 1) * (win_len + 1)]
-            win_ids = tuple(int(sl[j].item()) for j in range(win_len + 1))
-            raw_windows.append(win_ids)
-            decoded = tok.decode(list(win_ids[1:]), skip_special_tokens=False)
-            raw_bytes.append(max(1, len(decoded.encode("utf-8"))))
+        stride = win_len + 1
+        arr = np.fromfile(raw_bin, dtype="<u2", count=128 * stride)
+        n_win = int(arr.size) // stride
+        if n_win > 0:
+            rows_list = cast("list[list[int]]", arr[: n_win * stride].reshape(n_win, stride).tolist())
+            for row in rows_list:
+                raw_windows.append(tuple(row))
+                decoded = tok.decode(row[1:], skip_special_tokens=False)
+                raw_bytes.append(max(1, len(decoded.encode("utf-8"))))
     elif require_locked_corpus and panel_kind == "locked":
         raise ValueError(f"Locked evaluation missing required raw eval binary at {raw_bin}")
 
@@ -1402,11 +1435,11 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
 
     for i in range(cases_per_domain):
         m = make_math(ns_base + seed * 10_000 + i, level=(i % 3) + 1, split=panel_kind)
-        m_prompt = tuple(render_generation_prefix(tok, m.prompt_turns))
+        m_prompt = render_generation_prefix(tok, m.prompt_turns)
         task_map[m.task_id] = m
 
         c_t = make_code(ns_base + 100_000 + seed * 10_000 + i, language="python", split=panel_kind)
-        c_t_prompt = tuple(render_generation_prefix(tok, c_t.prompt_turns))
+        c_t_prompt = render_generation_prefix(tok, c_t.prompt_turns)
         task_map[c_t.task_id] = c_t
 
         t_turns = (4, 4, 6, 8)[i % 4] if use_long else 4
@@ -1419,7 +1452,7 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
             context_budget=t_ctx,
         )
         t = w.to_task()
-        t_prompt = tuple(render_generation_prefix(tok, t.prompt_turns))
+        t_prompt = render_generation_prefix(tok, t.prompt_turns)
         task_map[t.task_id] = t
         world_map[t.task_id] = w
 
@@ -1434,16 +1467,16 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
             f"Write a short status note starting with `{req_tag}` on line 1, "
             f"followed by exactly 2 bullet lines starting with `- `, and do not use the word `{forb_word}`."
         )
-        c_prompt = tuple(render_generation_prefix(tok, (ChatTurn(role="user", content=chat_prompt_str),)))
+        c_prompt = render_generation_prefix(tok, (ChatTurn(role="user", content=chat_prompt_str),))
         pref_task = make_code(ns_base + 400_000 + seed * 10_000 + i, language="python", split=panel_kind)
-        pref_prompt = tuple(render_generation_prefix(tok, pref_task.prompt_turns))
+        pref_prompt = render_generation_prefix(tok, pref_task.prompt_turns)
         c_gold = f"```python\n{pref_task.private_key['golden_solution']}```"
         c_bad = f"```python\n{pref_task.private_key['wrong_mutation']}```"
-        c_ids = (*tuple(int(x) for x in tok.encode(c_gold, add_special_tokens=False).ids), 2)
-        r_ids = (*tuple(int(x) for x in tok.encode(c_bad, add_special_tokens=False).ids), 2)
+        c_ids = (*tok.encode(c_gold, add_special_tokens=False).ids, IM_END_ID)
+        r_ids = (*tok.encode(c_bad, add_special_tokens=False).ids, IM_END_ID)
         if use_synthetic_raw:
             raw_txt = f"ARO {panel_kind} regression text sample {ns_base + seed + i}: {c_gold}"
-            raw_tok = (EOD_ID, *tuple(int(x) for x in tok.encode(raw_txt, add_special_tokens=False).ids))
+            raw_tok = (EOD_ID, *tok.encode(raw_txt, add_special_tokens=False).ids)
             if len(raw_tok) >= 2:
                 raw_windows.append(raw_tok)
                 raw_bytes.append(len(raw_txt.encode("utf-8")))
@@ -1494,7 +1527,7 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
         )
         g_var = g_var_pairs[(pair_idx // 4) % 2][g_i % 2]
         g = make_grounded(g_seed, tok, eff_g_budget, variant=g_var, split=panel_kind)
-        g_prompt = tuple(render_generation_prefix(tok, g.prompt_turns))
+        g_prompt = render_generation_prefix(tok, g.prompt_turns)
         task_map[g.task_id] = g
         _check_contam(g)
         cases.append(
@@ -1526,12 +1559,14 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
     )
 
 
-def _merge_sharded_eval_reports(
+def _merge_sharded_eval_reports(  # noqa: PLR0913
     full_panel: EvalPanel,
     stage: str,
     checkpoint_sha256: str,
     shard_reports: list[StageEvalReport],
     public_macro: float | None,
+    *,
+    panel_sha256: str | None = None,
 ) -> StageEvalReport:
     """Reassemble rank-sharded `StageEvalReport`s into one exact canonical report matching `full_panel`."""
     all_cases: list[EvalCaseResult] = []
@@ -1556,7 +1591,7 @@ def _merge_sharded_eval_reports(
         stage=stage,
         checkpoint_sha256=checkpoint_sha256,
         panel_id=full_panel.panel_id,
-        panel_sha256=full_panel.sha256(),
+        panel_sha256=full_panel.sha256() if panel_sha256 is None else panel_sha256,
         panel_kind=full_panel.panel_kind,
         domains=domain_metrics,
         cases=tuple(all_cases),
@@ -1686,6 +1721,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             max_new_tokens=max_new_tokens,
             model_max_seq_len=model.cfg.max_seq_len,
             excluded_fingerprints=exclusions,
+            compute_max_new_tokens=False,
         )
         for t_tr in batch_tasks:
             train_fp_set.add(task_prompt_fingerprint(t_tr))
@@ -1709,6 +1745,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         grounded_cases=grounded_cases,
         require_locked_corpus=require_locked_evidence,
     )
+    panel_sha = panel.sha256()
     pub_cache_dir = (
         _resolve_path(str(payload["public_eval_cache_dir"]), data_root)
         if payload.get("public_eval_cache_dir")
@@ -1773,6 +1810,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 public_macro=pub_macro,
                 tool_responder=_respond_tool,
                 stop_deadline_unix=stop_deadline_unix,
+                panel_sha256=panel_sha,
             )
 
         # Shard cases cleanly across ALL ranks when world_size > 1 (zero idle GPUs!).
@@ -1798,11 +1836,14 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             public_macro=pub_macro if ctx.is_primary else None,
             tool_responder=_respond_tool,
             stop_deadline_unix=stop_deadline_unix,
+            panel_sha256=panel_sha,
         )
         gathered: list[StageEvalReport | None] = [None] * ctx.world_size
         dist.all_gather_object(gathered, local_rep)
         valid_reps = [r for r in gathered if r is not None]
-        return _merge_sharded_eval_reports(panel, eval_stage_name, ckpt_sha, valid_reps, pub_macro)
+        return _merge_sharded_eval_reports(
+            panel, eval_stage_name, ckpt_sha, valid_reps, pub_macro, panel_sha256=panel_sha
+        )
 
     child_pub_details: dict[str, object] = {}
     child_report = _run_eval_for(
@@ -1836,30 +1877,15 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         base_model, base_meta = load_strict_fp32_master(
             base_path, None if base_sha is None else str(base_sha), dev
         )
-        base_tok_sha = str(base_meta.get("checkpoint_tokenizer_sha256") or "")
-        base_corpus_sha = str(base_meta.get("checkpoint_corpus_manifest_hash") or "")
-        if tok_sha and base_tok_sha and base_tok_sha != tok_sha:
-            raise ValueError(
-                f"Eval baseline tokenizer_hash={base_tok_sha[:12]} != candidate {tok_sha[:12]}"
-            )
-        if corpus_sha and base_corpus_sha and base_corpus_sha != corpus_sha:
-            raise ValueError(
-                f"Eval baseline corpus_manifest_hash={base_corpus_sha[:12]} != candidate {corpus_sha[:12]}"
-            )
-        if enforce_c8:
-            base_summary_raw = base_meta.get("summary")
-            base_summary = cast("dict[str, object]", base_summary_raw) if isinstance(base_summary_raw, dict) else None
-            validate_v5_c8_parent_contract(
-                asdict(base_model.cfg),
-                num_params=int(str(base_meta["parameters"])),
-                parent_summary=base_summary,
-                expected_corpus_manifest_hash=_expected_corpus_hash(payload, tok_path, enforce_c8=True),
-                expected_tokenizer_sha256=tok_sha or None,
-            )
-            if not base_tok_sha or not base_corpus_sha:
-                raise ValueError(
-                    "Production eval baseline missing required tokenizer_hash or corpus_manifest_hash lineage"
-                )
+        _ = _validate_checkpoint_lineage(
+            base_model,
+            base_meta,
+            enforce_c8=enforce_c8,
+            expected_max_seq_len=None,
+            expected_tok_sha=tok_sha,
+            expected_corpus_sha=corpus_sha or None,
+            label="Eval baseline",
+        )
         parent_report = _run_eval_for(
             base_model,
             str(base_meta["checkpoint_sha256"]),
@@ -1928,7 +1954,7 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
         )
         broadcast_module_params(model, ctx)
         parent_sha = str(meta["checkpoint_sha256"])
-        build_dir, manifest, tok_sha, corpus_sha = _validate_parent_and_build(
+        build_dir, manifest, tok_path, tok_sha, corpus_sha, manifest_sha = _validate_parent_and_build(
             payload, model, meta, data_root
         )
         stage_str = str(payload["stage"])
@@ -1945,6 +1971,7 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 ctx,
                 build_dir=build_dir,
                 manifest=manifest,
+                manifest_sha256=manifest_sha,
                 parent_sha256=parent_sha,
                 tokenizer_sha256=tok_sha,
                 corpus_sha256=corpus_sha,
@@ -1963,19 +1990,21 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 ctx,
                 build_dir=build_dir,
                 manifest=manifest,
+                manifest_sha256=manifest_sha,
                 parent_sha256=parent_sha,
                 tokenizer_sha256=tok_sha,
                 corpus_sha256=corpus_sha,
                 attempt_dir=attempt_dir,
                 output_root=output_root,
                 resume_from=resume_from,
+                dev=dev,
                 stop_deadline_unix=stop_deadline_unix,
                 device_type=device_type,
             )
         elif stage_str == "rl":
-            if not payload.get("tokenizer_path"):
+            if tok_path is None:
                 raise ValueError("RL stage requires tokenizer_path")
-            tok = load_verified_tokenizer(_resolve_path(str(payload["tokenizer_path"]), data_root))
+            tok = load_verified_tokenizer(tok_path)
             result = _run_rl_stage(
                 model,
                 payload,
@@ -1989,6 +2018,7 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 attempt_dir=attempt_dir,
                 output_root=output_root,
                 resume_from=resume_from,
+                dev=dev,
                 stop_deadline_unix=stop_deadline_unix,
                 device_type=device_type,
             )
@@ -2001,25 +2031,26 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 ctx,
                 build_dir=build_dir,
                 manifest=manifest,
+                manifest_sha256=manifest_sha,
                 parent_sha256=parent_sha,
+                tok_path=tok_path,
                 tokenizer_sha256=tok_sha,
                 corpus_sha256=corpus_sha,
                 attempt_dir=attempt_dir,
-                data_root=data_root,
                 output_root=output_root,
+                dev=dev,
                 stop_deadline_unix=stop_deadline_unix,
             )
         elif stage_str == "eval":
-            if not payload.get("tokenizer_path"):
+            if tok_path is None:
                 raise ValueError("Eval stage requires tokenizer_path")
-            tok_p = _resolve_path(str(payload["tokenizer_path"]), data_root)
-            tok = load_verified_tokenizer(tok_p)
+            tok = load_verified_tokenizer(tok_path)
             result = _run_eval_stage(
                 model,
                 payload,
                 ctx,
                 tok=tok,
-                tok_path=tok_p,
+                tok_path=tok_path,
                 tok_sha=tok_sha,
                 corpus_sha=corpus_sha,
                 build_dir=build_dir,

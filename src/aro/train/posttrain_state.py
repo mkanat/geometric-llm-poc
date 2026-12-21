@@ -1,4 +1,4 @@
-"""Atomic boundary checkpoints, per-rank RNG persistence, authoritative rollback pointers, and ARO probes (`POST_TRAINING.md` §5.5-§5.6, §7)."""
+"""Atomic boundary checkpoints, per-rank RNG persistence, and authoritative rollback pointers (`POST_TRAINING.md` §5.5-§5.6, §7)."""
 
 from __future__ import annotations
 
@@ -11,12 +11,8 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from aro.data.scaling_corpus import atomic_write_json
-from aro.geometry import alg_positive, measure_embedding_geometry, time_ruler_dist_sq
-from aro.nn_utils import highest_precision_scope
 from aro.train.train_lm import (
     cpu_state_dict,
-    measure_sim_invariance_breakdown,
-    save_model_checkpoint,
     write_checkpoint,
 )
 
@@ -142,30 +138,34 @@ def save_boundary(  # noqa: PLR0913
         if per_rank_rng_states is not None
         else {"0": capture_local_rng_state(dev)}
     )
+    model_cpu = cpu_state_dict(model)
     payload: dict[str, object] = {
         "snapshot": asdict(snapshot),
-        "model_state": cpu_state_dict(model),
+        "model_state": model_cpu,
         "optimizer_state": opt.state_dict(),
         "per_rank_rng_states": rng_states,
     }
     write_checkpoint(resume_path, payload)
-    save_model_checkpoint(
+    write_checkpoint(
         infer_path,
-        model,
-        model_kind="aro",
-        precision="fp32",
-        training_seq_len=model.cfg.max_seq_len,
-        summary={
-            "stage": snapshot.stage,
-            "step": snapshot.step,
-            "policy_version": snapshot.policy_version,
-            "tokens_seen": max(1, snapshot.consumed_tokens),
-            "parent_sha256": snapshot.parent_sha256,
-            "input_sha256": snapshot.input_sha256,
-            "lineage_sha256": snapshot.lineage_sha256,
-            "tokenizer_hash": snapshot.tokenizer_sha256,
-            "corpus_manifest_hash": snapshot.corpus_sha256,
-            "spend_usd": snapshot.spend_usd,
+        {
+            "model_kind": "aro",
+            "model_cfg": asdict(model.cfg),
+            "state_dict": model_cpu,
+            "precision": "fp32",
+            "training_seq_len": model.cfg.max_seq_len,
+            "summary": {
+                "stage": snapshot.stage,
+                "step": snapshot.step,
+                "policy_version": snapshot.policy_version,
+                "tokens_seen": max(1, snapshot.consumed_tokens),
+                "parent_sha256": snapshot.parent_sha256,
+                "input_sha256": snapshot.input_sha256,
+                "lineage_sha256": snapshot.lineage_sha256,
+                "tokenizer_hash": snapshot.tokenizer_sha256,
+                "corpus_manifest_hash": snapshot.corpus_sha256,
+                "spend_usd": snapshot.spend_usd,
+            },
         },
     )
     _ = publish_authoritative_boundary(
@@ -246,80 +246,3 @@ def record_interval(log_path: Path, entry: dict[str, object]) -> None:
     line = json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
     with log_path.open("a", encoding="utf-8") as fh:
         _ = fh.write(line)
-
-
-@torch.no_grad()
-def _radial_time_retention(
-    model: AROLanguageModel, lags: tuple[int, ...]
-) -> dict[str, object]:
-    """Measure per-head time-only algebraic weight `(1 + beta * cost / 2^p)^(-2^p)` at each lag."""
-    summary: dict[str, object] = {}
-    for lag in lags:
-        d_val = torch.tensor([float(lag)], dtype=torch.float64)
-        unit_scale = torch.ones((1,), dtype=torch.float64)
-        above_0p1 = 0
-        best_weight = 0.0
-        best_loc = (-1, -1)
-        total_heads = 0
-        for l_idx, layer in enumerate(model.aro_layers):
-            beta_1d, gamma_1d, tau_1d, _ = layer.attn.head_params(torch.float64)
-            power = float(1 << layer.attn.radial_kernel.log2_power)
-            cost = time_ruler_dist_sq(gamma_1d.cpu(), unit_scale, d_val, tau_1d.cpu())
-            weights = torch.pow(1.0 + (beta_1d.cpu() * cost) / power, -power)
-            for h_idx in range(weights.shape[0]):
-                total_heads += 1
-                w_val = float(weights[h_idx].item())
-                if w_val > 0.1:
-                    above_0p1 += 1
-                if w_val > best_weight:
-                    best_weight = w_val
-                    best_loc = (l_idx, h_idx)
-        summary[f"lag_{lag}"] = {
-            "heads_above_0p1": above_0p1,
-            "total_heads": total_heads,
-            "max_weight": best_weight,
-            "best_layer_head": list(best_loc),
-        }
-    return summary
-
-
-@torch.no_grad()
-def measure_probes(
-    model: AROLanguageModel,
-    *,
-    sample_ids: Tensor,
-    reference_emb: Tensor | None = None,
-    lags: tuple[int, ...] = (2048, 8192),
-) -> dict[str, object]:
-    """Measure ARO embedding geometry, Sim(N) invariance, readout sharpness, and radial retention.
-
-    Saves and restores RNG state and train/eval mode so probes never perturb training trajectories.
-    """
-    py_rng = random.getstate()
-    cpu_rng = torch.get_rng_state()
-    was_training = model.training
-    try:
-        _ = model.eval()
-        with highest_precision_scope(enabled=True):
-            emb_geom = measure_embedding_geometry(model.token_emb)
-            sim_err = measure_sim_invariance_breakdown(model, sample_ids)
-            radial = _radial_time_retention(model, lags)
-            emb_drift = 0.0
-            if reference_emb is not None:
-                diff = (model.token_emb.detach().float() - reference_emb.detach().float()).square().sum().sqrt()
-                denom = reference_emb.detach().float().square().sum().sqrt().clamp_min(1e-12)
-                emb_drift = float((diff / denom).item())
-            return {
-                "embedding_geometry": emb_geom,
-                "sim_invariance": sim_err,
-                "radial_time_retention": radial,
-                "scaled_embedding_drift": emb_drift,
-                "readout_sharpness": float(
-                    alg_positive(model.log_gamma.detach().to(torch.float64)).item()
-                ),
-            }
-    finally:
-        if was_training:
-            _ = model.train()
-        random.setstate(py_rng)
-        torch.set_rng_state(cpu_rng)

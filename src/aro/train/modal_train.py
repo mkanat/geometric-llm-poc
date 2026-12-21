@@ -203,7 +203,7 @@ def load_portable_compile_cache(artifact_dir: Path, cache_key: str) -> dict[str,
 def portable_compile_cache_scope(
     spec: ScalingJobSpec,
     output_root: Path,
-    device: str | torch.device,
+    device: str,
     *,
     save_on_miss: bool = True,
 ) -> Generator[None]:
@@ -213,7 +213,7 @@ def portable_compile_cache_scope(
     cache_key: str | None = None
     cache_loaded = False
     if spec.use_compile:
-        dev = device if isinstance(device, torch.device) else resolve_device(device)
+        dev = resolve_device(device)
         cache_key = compile_cache_key_for_spec(spec, dev, libdevice_sha=lib_sha)
         cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
     succeeded = False
@@ -258,8 +258,6 @@ def launch_torchrun_worker(  # noqa: PLR0913
     data_root: str,
     output_root: str,
     device_type: str = "cuda",
-    extra_args: Sequence[str] = (),
-    torchrun_bin: str = "torchrun",
 ) -> dict[str, object]:
     """Run an allowlisted internal ARO `torchrun` worker module without touching CUDA in parent."""
     if worker_module not in ALLOWED_TORCHRUN_WORKERS:
@@ -272,7 +270,7 @@ def launch_torchrun_worker(  # noqa: PLR0913
         res_path = tmp / "result.json"
         _ = spec_path.write_text(json.dumps(spec_payload), encoding="utf-8")
         cmd = [
-            torchrun_bin,
+            "torchrun",
             "--standalone",
             "--nnodes=1",
             f"--nproc-per-node={world_size}",
@@ -294,7 +292,6 @@ def launch_torchrun_worker(  # noqa: PLR0913
                 str(res_path),
                 "--device-type",
                 device_type,
-                *extra_args,
             ]
         )
         env = {
@@ -304,27 +301,6 @@ def launch_torchrun_worker(  # noqa: PLR0913
         }
         _ = subprocess.run(cmd, env=env, check=True)  # noqa: S603
         return cast("dict[str, object]", json.loads(res_path.read_text(encoding="utf-8")))
-
-
-def launch_torchrun_segment(  # noqa: PLR0913
-    spec_payload: dict[str, object],
-    *,
-    world_size: int,
-    data_root: str,
-    output_root: str,
-    device_type: str = "cuda",
-    torchrun_bin: str = "torchrun",
-) -> dict[str, object]:
-    """Run one multi-GPU scaling segment via `torchrun` subprocess without touching CUDA in parent."""
-    return launch_torchrun_worker(
-        "aro.train.distributed_worker",
-        spec_payload,
-        world_size=world_size,
-        data_root=data_root,
-        output_root=output_root,
-        device_type=device_type,
-        torchrun_bin=torchrun_bin,
-    )
 
 
 @app.function(
@@ -367,7 +343,8 @@ def run_modal_scaling_segment(
                 if (device.startswith("cuda") or (device == "auto" and torch.cuda.is_available()))
                 else "cpu"
             )
-            out = launch_torchrun_segment(
+            out = launch_torchrun_worker(
+                "aro.train.distributed_worker",
                 spec_payload,
                 world_size=spec.world_size,
                 data_root=data_root,

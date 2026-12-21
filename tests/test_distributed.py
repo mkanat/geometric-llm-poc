@@ -643,7 +643,6 @@ def test_distributed_collectives_and_runner_in_process(  # noqa: PLR0914, PLR091
         opt_z = HybridMuonAdamW([{"params": m_params, "lr": 1e-2, "weight_decay": 0.05}], [])
         sharder = Zero1MuonSharder(opt_z, DistributedContext(rank=0, world_size=1, local_rank=0), torch.device("cpu"))
         assert sharder.consolidate_optimizer_state_dict() is not None
-        assert sharder.filter_optimizer_state_for_rank({"adamw": {}}) == {"adamw": {}}
         for p in m_params:
             p.grad = torch.full_like(p, 0.5)
         _ = opt_z.step()
@@ -676,7 +675,6 @@ def test_distributed_collectives_and_runner_in_process(  # noqa: PLR0914, PLR091
             grad_accum_steps=2,
         )
         rt_cross = prepare_segment_runtime(sp_cross, data_root=data_root, device="cpu")
-        assert rt_cross.block_reader is not None
         with pytest.raises(ValueError, match="outside block streams"):
             _ = rt_cross.block_reader.batch_slice(0, 3, 4)
         full_mbs, full_cur = step_microbatches(rt_cross, sp_cross, 0, rank=0, world_size=1)
@@ -1061,7 +1059,7 @@ def _posttrain_gloo_worker(rank: int, port: int, out_dir: str, *, empty_rank1: b
         def _loss(mb: object) -> LossTerms:
             xb, yb, mb_mask = cast("tuple[torch.Tensor, torch.Tensor, torch.Tensor]", mb)
             lp = m.forward_action_log_probs(xb, yb, mb_mask, chunk_size=4)
-            return masked_nll(lp, torch.ones_like(lp, dtype=torch.bool))
+            return masked_nll(lp)
 
         res = step_update(m, opt, reducer, ctx, batch, _loss)
         if rank == 0:
@@ -1112,7 +1110,7 @@ def test_posttrain_two_rank_gloo_matches_single_rank_and_empty_rank(tmp_path: Pa
         def _ref_loss(mb: object, *, mod: AROLanguageModel = m_ref) -> LossTerms:
             xb, yb, mb_mask = cast("tuple[torch.Tensor, torch.Tensor, torch.Tensor]", mb)
             lp = mod.forward_action_log_probs(xb, yb, mb_mask, chunk_size=4)
-            return masked_nll(lp, torch.ones_like(lp, dtype=torch.bool))
+            return masked_nll(lp)
 
         res_ref = step_update(m_ref, opt_ref, red_ref, DistributedContext(), mbs, _ref_loss)
         dist_out = cast("dict[str, object]", torch.load(run_d / "dist.pt", weights_only=True))
@@ -1126,7 +1124,11 @@ def test_posttrain_two_rank_gloo_matches_single_rank_and_empty_rank(tmp_path: Pa
 def _posttrain_rl_gloo_worker(rank: int, port: int, out_dir: str, *, mode: str) -> None:  # noqa: PLR0914
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.nn_utils import seed_all  # noqa: PLC0415
-    from aro.train.posttrain_losses import PolicyLossConfig, advantages, policy_loss  # noqa: PLC0415
+    from aro.train.posttrain_losses import (  # noqa: PLC0415
+        PolicyLossConfig,
+        advantages,
+        selected_policy_loss,
+    )
     from aro.train.posttrain_runner import (  # noqa: PLC0415
         OnlineRlConfig,
         OnlineRolloutMinibatch,
@@ -1162,7 +1164,14 @@ def _posttrain_rl_gloo_worker(rank: int, port: int, out_dir: str, *, mode: str) 
                 red,
                 ctx,
                 [(ids, tgt, olp, rews, gids, msk)],
-                lambda _: policy_loss(m.forward_action_log_probs(ids, tgt, None), olp, advantages(rews, gids, mode="dr_grpo"), msk, None, pcfg),
+                lambda _: selected_policy_loss(
+                    m.forward_action_log_probs(ids, tgt, msk),
+                    olp[msk],
+                    advantages(rews, gids, mode="dr_grpo"),
+                    msk,
+                    None,
+                    pcfg,
+                ),
             )
             torch.save({"count": res.global_count, "stepped": res.stepped}, Path(out_dir) / f"rl_r{rank}.pt")
         else:

@@ -39,12 +39,11 @@ from aro.train.posttrain_losses import (
     advantages,
     masked_nll,
     pair_loss,
-    policy_loss,
+    selected_policy_loss,
 )
 from aro.train.posttrain_state import (
     BoundarySnapshot,
     capture_local_rng_state,
-    measure_probes,
     publish_authoritative_boundary,
     record_interval,
     resume_boundary,
@@ -278,6 +277,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     compute_terms: Callable[[object], LossTerms],
     *,
     grad_clip: float = 1.0,
+    params: Sequence[torch.nn.Parameter] | None = None,
 ) -> StepResult:
     """Accumulate local numerators, all-reduce sums globally, divide by global denominator, clip, step.
 
@@ -285,7 +285,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     batches or non-finite values skip the optimizer step collectively across all ranks.
     """
     dev = module_device(model)
-    params = [p for p in model.parameters() if p.requires_grad]
+    active_params = [p for p in model.parameters() if p.requires_grad] if params is None else params
     opt.zero_grad(set_to_none=True)
 
     local_num = 0.0
@@ -301,6 +301,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     local_win_sum = 0.0
     local_len_bias_sum = 0.0
     local_pair_cnt = 0.0
+    local_consumed_toks = 0.0
     local_has_signal = False
     local_nonfinite = False
 
@@ -325,6 +326,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         local_win_sum += terms.metrics.get("win_sum", 0.0)
         local_len_bias_sum += terms.metrics.get("length_bias_sum", 0.0)
         local_pair_cnt += terms.metrics.get("pair_count", 0.0)
+        local_consumed_toks += terms.metrics.get("consumed_tokens", 0.0)
         if terms.has_signal and cnt_val > 0.0:
             backward_loss(terms.numerator)
             local_num += num_val
@@ -345,24 +347,38 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             local_win_sum,
             local_len_bias_sum,
             local_pair_cnt,
+            local_consumed_toks,
+            1.0 if local_nonfinite else 0.0,
+            1.0 if local_has_signal else 0.0,
         ],
         device=dev,
         dtype=torch.float64,
     )
     _ = allreduce_sum_tensor_(stats, ctx)
-    global_num = float(stats[0].item())
-    global_cnt = float(stats[1].item())
-    global_clipped = float(stats[2].item())
-    global_kl_sum = float(stats[3].item())
-    global_actions = float(stats[4].item())
-    global_nll_sum = float(stats[5].item())
-    global_scored_toks = float(stats[6].item())
-    global_c_nll_sum = float(stats[7].item())
-    global_r_nll_sum = float(stats[8].item())
-    global_margin_sum = float(stats[9].item())
-    global_win_sum = float(stats[10].item())
-    global_len_bias_sum = float(stats[11].item())
-    global_pair_cnt = float(stats[12].item())
+    (
+        global_num,
+        global_cnt,
+        global_clipped,
+        global_kl_sum,
+        global_actions,
+        global_nll_sum,
+        global_scored_toks,
+        global_c_nll_sum,
+        global_r_nll_sum,
+        global_margin_sum,
+        global_win_sum,
+        global_len_bias_sum,
+        global_pair_cnt,
+        global_consumed_toks,
+        global_nonfinite,
+        global_has_signal_cnt,
+    ) = cast("list[float]", stats.tolist())  # pyright: ignore[reportUnknownMemberType]
+
+    if global_nonfinite > 0.0:
+        opt.zero_grad(set_to_none=True)
+        return StepResult(
+            stepped=False, skipped_reason="nonfinite", loss=0.0, global_count=global_cnt, grad_norm=0.0, metrics={}
+        )
 
     global_metrics: dict[str, float] = {}
     if global_actions > 0.0:
@@ -370,7 +386,8 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         global_metrics["sampled_kl"] = global_kl_sum / global_actions
         global_metrics["action_tokens"] = global_actions
     if global_scored_toks > 0.0:
-        global_metrics["masked_nll"] = global_nll_sum / global_scored_toks
+        if global_pair_cnt <= 0.0:
+            global_metrics["masked_nll"] = global_nll_sum / global_scored_toks
         global_metrics["scored_tokens"] = global_scored_toks
     if global_pair_cnt > 0.0:
         global_metrics["chosen_nll"] = global_c_nll_sum / global_pair_cnt
@@ -379,17 +396,10 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         global_metrics["win_rate"] = global_win_sum / global_pair_cnt
         global_metrics["length_bias"] = global_len_bias_sum / global_pair_cnt
         global_metrics["pair_count"] = global_pair_cnt
+    if global_consumed_toks > 0.0:
+        global_metrics["consumed_tokens"] = global_consumed_toks
 
-    nf_pre = allreduce_any_bool_(torch.tensor(local_nonfinite, device=dev, dtype=torch.bool), ctx)
-    if bool(nf_pre.item()):
-        opt.zero_grad(set_to_none=True)
-        return StepResult(
-            stepped=False, skipped_reason="nonfinite", loss=0.0, global_count=global_cnt, grad_norm=0.0, metrics={}
-        )
-
-    sig_t = allreduce_any_bool_(torch.tensor(local_has_signal, device=dev, dtype=torch.bool), ctx)
-    global_has_signal = bool(sig_t.item())
-    if not global_has_signal or global_cnt <= 0.0:
+    if global_has_signal_cnt <= 0.0 or global_cnt <= 0.0:
         opt.zero_grad(set_to_none=True)
         return StepResult(
             stepped=False,
@@ -400,8 +410,8 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             metrics=global_metrics,
         )
 
-    reducer.allreduce_sum_(params, ctx)
-    grads = [p.grad for p in params if p.grad is not None]
+    reducer.allreduce_sum_(active_params, ctx)
+    grads = [p.grad for p in active_params if p.grad is not None]
     if grads:
         with torch.no_grad():
             _ = torch._foreach_div_(grads, global_cnt)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
@@ -422,8 +432,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     if grads and grad_clip > 0.0 and grad_norm > grad_clip:
         clip_coef = grad_clip / (grad_norm + 1e-12)
         with torch.no_grad():
-            for g in grads:
-                _ = g.mul_(clip_coef)
+            _ = torch._foreach_mul_(grads, clip_coef)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
 
     _ = opt.step()
     return StepResult(
@@ -456,8 +465,6 @@ class StageRunConfig:
     tokenizer_sha256: str = ""
     corpus_sha256: str = ""
     pair_cfg: PairLossConfig | None = None
-    probe_every: int = 0
-    stop_deadline_s: float | None = None
     stop_deadline_unix: float | None = None
     checkpoint_interval_s: float = 600.0
     hourly_usd_rate: float = 0.0
@@ -479,18 +486,7 @@ class StageRunResult:
     last_boundary_path: str | None = None
     final_infer_checkpoint_path: str | None = None
     final_infer_sha256: str = ""
-    probes: tuple[dict[str, object], ...] = ()
     recommended_lr_scale: float = 1.0
-
-
-def _deadline_reached(
-    stop_deadline_unix: float | None,
-    stop_deadline_s: float | None,
-    elapsed_s: float,
-) -> bool:
-    if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-        return True
-    return stop_deadline_s is not None and elapsed_s >= stop_deadline_s
 
 
 def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
@@ -503,7 +499,6 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     resume_from: Path | None = None,
     ref_cache: ReferenceScoreCache | None = None,
     expected_ref_header: ReferenceCacheHeader | None = None,
-    probe_sample_ids: Tensor | None = None,
     runs_root: Path | None = None,
 ) -> StageRunResult:
     """Run resumable SFT or Preference stage with WSD LR, global-denominator steps, and boundary saves."""
@@ -549,7 +544,9 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if cfg.stage == "sft":
             x, y, mask = cast("tuple[Tensor, Tensor, Tensor]", mb)
             lp = model.forward_action_log_probs(x.to(dev), y.to(dev), mask.to(dev), chunk_size=cfg.chunk_size)
-            return masked_nll(lp, torch.ones_like(lp, dtype=torch.bool))
+            terms = masked_nll(lp)
+            terms.metrics["consumed_tokens"] = float(x.numel())
+            return terms
         x, y, c_mask, r_mask, pair_idxs = cast(
             "tuple[Tensor, Tensor, Tensor, Tensor, Sequence[int]]", mb
         )
@@ -563,10 +560,11 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             rejected_count=rm.sum(dim=-1),
         )
         ref_scores = None if ref_cache is None else ref_cache.slice_batch(pair_idxs, dev, lp.dtype)
-        return pair_loss(scores, ref_scores, cfg.pair_cfg or PairLossConfig())
+        terms = pair_loss(scores, ref_scores, cfg.pair_cfg or PairLossConfig())
+        terms.metrics["consumed_tokens"] = float(x.numel())
+        return terms
 
     losses: list[float] = []
-    probes: list[dict[str, object]] = []
     skipped = 0
     stopped_reason: str | None = None
     last_boundary: Path | None = resume_from
@@ -591,17 +589,7 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         lr_now = wsd_lr(step, sched)
         set_optimizer_lr(opt, lr_now)
         mbs = batch_fn(step, ctx.rank)
-        local_pos = sum(int(cast("tuple[Tensor, ...]", mb)[0].numel()) for mb in mbs)
-        local_scored_t = sum(
-            int(cast("tuple[Tensor, Tensor, Tensor]", mb)[2].sum().item())
-            if cfg.stage == "sft"
-            else int(cast("tuple[Tensor, Tensor, Tensor, Tensor, Sequence[int]]", mb)[2].sum().item())
-            + int(cast("tuple[Tensor, Tensor, Tensor, Tensor, Sequence[int]]", mb)[3].sum().item())
-            for mb in mbs
-        )
-        tok_stats = torch.tensor([float(local_pos), float(local_scored_t)], device=dev, dtype=torch.float64)
-        _ = allreduce_sum_tensor_(tok_stats, ctx)
-        res = step_update(model, opt, reducer, ctx, mbs, _compute, grad_clip=cfg.grad_clip)
+        res = step_update(model, opt, reducer, ctx, mbs, _compute, grad_clip=cfg.grad_clip, params=params)
         if res.skipped_reason == "nonfinite":
             stopped_reason = "nonfinite_update_detected"
             if ctx.is_primary:
@@ -626,8 +614,8 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         committed_step = step + 1
         if res.stepped:
             losses.append(res.loss)
-            consumed += int(tok_stats[0].item())
-            scored += int(tok_stats[1].item())
+            consumed += int(res.metrics.get("consumed_tokens", 0.0))
+            scored += int(res.metrics.get("scored_tokens", 0.0))
         else:
             skipped += 1
         if ctx.is_primary:
@@ -647,18 +635,22 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     "metrics": res.metrics,
                 },
             )
-            if cfg.probe_every > 0 and probe_sample_ids is not None and (step + 1) % cfg.probe_every == 0:
-                probes.append(measure_probes(model, sample_ids=probe_sample_ids.to(dev)))
         now_t = time.monotonic()
         elapsed_s = now_t - t_start
-        p0_deadline = ctx.is_primary and _deadline_reached(cfg.stop_deadline_unix, cfg.stop_deadline_s, elapsed_s)
+        p0_deadline = (
+            ctx.is_primary
+            and cfg.stop_deadline_unix is not None
+            and time.time() >= cfg.stop_deadline_unix
+        )
         p0_time_save = (
             ctx.is_primary
             and cfg.checkpoint_interval_s > 0.0
             and (now_t - last_save_t) >= cfg.checkpoint_interval_s
         )
-        deadline_hit = bool(allreduce_any_bool_(torch.tensor(p0_deadline, device=dev, dtype=torch.bool), ctx).item())
-        time_save_hit = bool(allreduce_any_bool_(torch.tensor(p0_time_save, device=dev, dtype=torch.bool), ctx).item())
+        flags = allreduce_any_bool_(
+            torch.tensor([p0_deadline, p0_time_save], device=dev, dtype=torch.bool), ctx
+        )
+        deadline_hit, time_save_hit = cast("list[bool]", flags.tolist())  # pyright: ignore[reportUnknownMemberType]
         is_final = (step + 1) == end_step
         should_save = is_final or deadline_hit or time_save_hit or (cfg.save_every > 0 and (step + 1) % cfg.save_every == 0)
         if should_save:
@@ -708,7 +700,6 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         last_boundary_path=str(last_boundary) if last_boundary is not None else None,
         final_infer_checkpoint_path=str(last_infer) if last_infer is not None else None,
         final_infer_sha256=infer_sha,
-        probes=tuple(probes),
     )
 
 
@@ -749,7 +740,6 @@ class OnlineRlConfig:
     lineage_sha256: str = ""
     tokenizer_sha256: str = ""
     corpus_sha256: str = ""
-    stop_deadline_s: float | None = None
     stop_deadline_unix: float | None = None
     checkpoint_interval_s: float = 600.0
     hourly_usd_rate: float = 0.0
@@ -823,7 +813,7 @@ def _validate_rollout_pair_before_update(  # noqa: PLR0913
 
 def _local_group_signal_counts(mb: OnlineRolloutMinibatch) -> tuple[int, int]:
     """Return `(total_groups, mixed_reward_groups)` in `mb`."""
-    gids = sorted({int(mb.group_ids[i].item()) for i in range(int(mb.group_ids.shape[0]))})
+    gids = set(cast("list[int]", mb.group_ids.tolist()))  # pyright: ignore[reportUnknownMemberType]
     mixed = 0
     for gid in gids:
         r_g = mb.rewards[mb.group_ids == gid]
@@ -862,7 +852,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     eff_lr_scale = cfg.lr_scale
     recommended_lr_scale = cfg.lr_scale
     recent_mixed: list[bool] = []
-    last_good_boundary: Path | None = resume_from
+    last_good_boundary: Path
     last_good_sha = ""
     last_boundary: Path | None = resume_from
     last_infer: Path | None = None
@@ -900,7 +890,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             last_good_sha = snap.last_good_boundary_sha256
         else:
             last_good_boundary = resume_from
-            last_good_sha = sha256_file(resume_from)
+            last_good_sha = sha256_file(resume_from) if ctx.is_primary else ""
         cand_infer = resume_from.parent / f"checkpoint_step_{step_idx:06d}.pt"
         if cand_infer.is_file():
             last_infer = cand_infer
@@ -934,9 +924,10 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 per_rank_rng_states=init_rng,
                 runs_root=runs_root,
             )
+            last_good_sha = sha256_file(last_good_boundary)
+        else:
+            last_good_boundary = attempt_dir / "resume_step_000000.pt"
         barrier(ctx)
-        last_good_boundary = attempt_dir / "resume_step_000000.pt"
-        last_good_sha = sha256_file(last_good_boundary) if last_good_boundary.is_file() else ""
         last_boundary = last_good_boundary
 
     sched = make_posttrain_wsd(cfg.peak_lr * eff_lr_scale, cfg.num_rollout_batches * 2)
@@ -1001,30 +992,22 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             def _rl_terms(item: object) -> LossTerms:
                 m, adv_sub, s0, s1 = cast("tuple[OnlineRolloutMinibatch, Tensor, int, int]", item)
                 mask_d = m.action_mask[s0:s1].to(dev)
-                old_d = m.old_lp[s0:s1].to(dev)
+                sel_old = m.old_lp[s0:s1].to(dev)[mask_d]
                 x_d = m.ids[s0:s1].to(dev)
                 y_d = m.targets[s0:s1].to(dev)
                 if cfg.policy_cfg.kl_coeff <= 0.0 and not bool(adv_sub.ne(0.0).any().item()):
                     with torch.no_grad():
                         sel_lp_ng = model.forward_action_log_probs(x_d, y_d, mask_d, chunk_size=cfg.chunk_size)
-                        lp_full_ng = torch.zeros_like(old_d, dtype=sel_lp_ng.dtype)
-                        lp_full_ng[mask_d] = sel_lp_ng
-                    return policy_loss(lp_full_ng, old_d, adv_sub, mask_d, None, cfg.policy_cfg)
+                    return selected_policy_loss(sel_lp_ng, sel_old, adv_sub, mask_d, None, cfg.policy_cfg)
                 if ref_model is not None and cfg.policy_cfg.kl_coeff > 0.0:
                     sel_lp, sel_kl = model.forward_action_log_probs_and_kl(
                         x_d, y_d, mask_d, ref_model=ref_model, chunk_size=cfg.chunk_size
                     )
-                    lp_full = torch.zeros_like(old_d, dtype=sel_lp.dtype)
-                    kl_full = torch.zeros_like(old_d, dtype=sel_kl.dtype)
-                    lp_full[mask_d] = sel_lp
-                    kl_full[mask_d] = sel_kl
-                    return policy_loss(lp_full, old_d, adv_sub, mask_d, kl_full, cfg.policy_cfg)
+                    return selected_policy_loss(sel_lp, sel_old, adv_sub, mask_d, sel_kl, cfg.policy_cfg)
                 sel_lp = model.forward_action_log_probs(x_d, y_d, mask_d, chunk_size=cfg.chunk_size)
-                lp_full = torch.zeros_like(old_d, dtype=sel_lp.dtype)
-                lp_full[mask_d] = sel_lp
-                return policy_loss(lp_full, old_d, adv_sub, mask_d, None, cfg.policy_cfg)
+                return selected_policy_loss(sel_lp, sel_old, adv_sub, mask_d, None, cfg.policy_cfg)
 
-            res = step_update(model, opt, reducer, ctx, sub_batches, _rl_terms, grad_clip=cfg.grad_clip)
+            res = step_update(model, opt, reducer, ctx, sub_batches, _rl_terms, grad_clip=cfg.grad_clip, params=params)
             if res.skipped_reason == "nonfinite":
                 stopped_reason = "nonfinite_update_detected"
                 nonfinite_hit = True
@@ -1138,14 +1121,20 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             and len(recent_mixed) >= cfg.signal_window_groups
             and mixed_frac < cfg.min_mixed_group_frac
         )
-        p0_deadline = ctx.is_primary and _deadline_reached(cfg.stop_deadline_unix, cfg.stop_deadline_s, elapsed_s)
+        p0_deadline = (
+            ctx.is_primary
+            and cfg.stop_deadline_unix is not None
+            and time.time() >= cfg.stop_deadline_unix
+        )
         p0_time_save = (
             ctx.is_primary
             and cfg.checkpoint_interval_s > 0.0
             and (now_t - last_save_t) >= cfg.checkpoint_interval_s
         )
-        deadline_hit = bool(allreduce_any_bool_(torch.tensor(p0_deadline, device=dev, dtype=torch.bool), ctx).item())
-        time_save_hit = bool(allreduce_any_bool_(torch.tensor(p0_time_save, device=dev, dtype=torch.bool), ctx).item())
+        rl_flags = allreduce_any_bool_(
+            torch.tensor([p0_deadline, p0_time_save], device=dev, dtype=torch.bool), ctx
+        )
+        deadline_hit, time_save_hit = cast("list[bool]", rl_flags.tolist())  # pyright: ignore[reportUnknownMemberType]
         is_final_batch = (batch_idx + 1) == end_batch
         should_save = (
             is_final_batch
@@ -1189,12 +1178,14 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     runs_root=runs_root,
                 )
                 last_save_t = now_t
+                if bad_second_mb_streak == 0:
+                    last_good_boundary = last_boundary
+                    last_good_sha = sha256_file(last_boundary)
+            else:
+                last_boundary = attempt_dir / f"resume_step_{step_idx:06d}.pt"
+                if bad_second_mb_streak == 0:
+                    last_good_boundary = last_boundary
             barrier(ctx)
-            shared_ckpt = attempt_dir / f"resume_step_{step_idx:06d}.pt"
-            last_boundary = shared_ckpt
-            if bad_second_mb_streak == 0:
-                last_good_boundary = shared_ckpt
-                last_good_sha = sha256_file(shared_ckpt) if shared_ckpt.is_file() else ""
         if zero_sig_hit:
             stopped_reason = "rl_zero_signal_guard_triggered"
             break

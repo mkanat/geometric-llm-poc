@@ -10,17 +10,12 @@ import subprocess
 from dataclasses import fields, replace
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
 import pytest
 import torch
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from torch import nn
 
-from aro.data.scaling_corpus import (
-    EOD_MARKER,
-    PackedCorpusConfig,
-    pack_document_corpus,
-    verify_corpus_manifest,
-)
+from aro.data.scaling_corpus import verify_corpus_manifest
 from aro.kernels import fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import (
@@ -46,17 +41,14 @@ from aro.train.train_lm import (
     StridedBlock,
     StridedBlockReader,
     WsdSchedule,
-    build_step_microbatches,
     is_wsd_stable_step,
     load_token_tensor,
-    next_packed_batch,
     next_strided_packed_batch,
     wsd_lr,
 )
-from tests.tiny_corpus import write_tiny_sota_v4_corpus
+from tests.tiny_corpus import write_tiny_v5_corpus
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 _VOCAB = 300
@@ -64,41 +56,20 @@ _VOCAB = 300
 
 @pytest.fixture(scope="module")
 def packed_corpus(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
-    """Return `(data_root, corpus_subdir)` for a tiny packed BPE corpus."""
+    """Return `(data_root, corpus_subdir)` for a tiny `sota_v5` sharded corpus."""
     root = tmp_path_factory.mktemp("scaling")
-    base = (
-        "The little dog and big cat walked near the warm river while Mary found a shiny coin. "
-        + "Every morning Lily carried a small green basket through the quiet garden.\n"
-    )
-    tok = Tokenizer(models.BPE())
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tok.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(
-        vocab_size=_VOCAB,
-        min_frequency=2,
-        special_tokens=[EOD_MARKER, "<|pad|>"],
-        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-    )
-    tok.train_from_iterator([base] * 20, trainer=trainer)
-    tok_path = root / "tok.json"
-    tok.save(str(tok_path))
-
     subdir = "mini_corpus"
-    _ = pack_document_corpus(
-        [f"Doc {idx}: {base}" for idx in range(40)],
-        PackedCorpusConfig(
-            output_dir=root / "data" / subdir,
-            corpus_name=subdir,
-            tokenizer_path=tok_path,
-            seq_len=8,
-            max_train_tokens=512,
-            dev_tokens=128,
-            final_tokens=128,
-            min_long_doc_tokens=200,
-            max_long_docs=1,
-            seed=7,
-            shuffle_buffer_docs=8,
-        ),
+    _ = write_tiny_v5_corpus(
+        root / "data" / subdir,
+        vocab_size=_VOCAB,
+        main_updates=16,
+        ext_updates=6,
+        update_tokens=16,
+        seq_len=8,
+        ext_seq_len=16,
+        dev_tokens=256,
+        final_tokens=256,
+        seed=7,
     )
     return root / "data", subdir
 
@@ -165,47 +136,13 @@ def test_wsd_lr_warmup_stable_and_linear_cooldown() -> None:
     assert wsd_lr(500, cd) == pytest.approx(3e-4)
 
 
-def _rows(t: torch.Tensor) -> list[list[int]]:
-    return [[int(v.item()) for v in row] for row in t]
-
-
-def test_next_packed_batch_reads_sequential_windows_and_wraps() -> None:
-    data = torch.arange(20, dtype=torch.long).to(torch.uint16)
-    xb, yb, cur = next_packed_batch(data, 0, batch_size=2, seq_len=4)
-    assert cur == 8
-    assert _rows(xb) == [[0, 1, 2, 3], [4, 5, 6, 7]]
-    assert _rows(yb) == [[1, 2, 3, 4], [5, 6, 7, 8]]
-
-    xb_w, yb_w, cur_w = next_packed_batch(data, 15, batch_size=2, seq_len=4)
-    assert cur_w == 23
-    assert _rows(xb_w) == [[15, 16, 17, 18], [19, 0, 1, 2]]
-    assert _rows(yb_w) == [[16, 17, 18, 19], [0, 1, 2, 3]]
-    with pytest.raises(ValueError, match="need at least"):
-        _ = next_packed_batch(data[:4], 0, batch_size=2, seq_len=4)
-
-
-def test_step_microbatches_are_invariant_to_accumulation_split() -> None:
+def test_next_strided_packed_batch_reads_streams_and_guards_short_data() -> None:
     big = torch.arange(0, 257, dtype=torch.long).to(torch.uint16)
-    for mode in ("strided", "contiguous"):
-        mb_4x1, cur_4x1 = build_step_microbatches(
-            big, 16, (4, 1, 4), reader_mode=mode
-        )
-        mb_2x2, cur_2x2 = build_step_microbatches(
-            big, 16, (2, 2, 4), reader_mode=mode
-        )
-        mb_1x4, _ = build_step_microbatches(big, 16, (1, 4, 4), reader_mode=mode)
-        assert cur_4x1 == cur_2x2
-        assert [len(mb_4x1), len(mb_2x2), len(mb_1x4)] == [1, 2, 4]
-        for split in (mb_2x2, mb_1x4):
-            assert torch.equal(mb_4x1[0][0], torch.cat([x for x, _ in split], dim=0))
-            assert torch.equal(mb_4x1[0][1], torch.cat([y for _, y in split], dim=0))
-        assert torch.equal(mb_4x1[0][1][:, :-1], mb_4x1[0][0][:, 1:])
-    # Resetting cursor to 0 resets strided batching back to step 0 (reset_data_cursor=True).
-    mb_step0, cur1 = build_step_microbatches(big, 0, (4, 1, 4), reader_mode="strided")
-    mb_step1, _ = build_step_microbatches(big, cur1, (4, 1, 4), reader_mode="strided")
-    assert not torch.equal(mb_step0[0][0], mb_step1[0][0])
-    mb_reset, _ = build_step_microbatches(big, 0, (4, 1, 4), reader_mode="strided")
-    assert torch.equal(mb_step0[0][0], mb_reset[0][0])
+    xb0, yb0, cur1 = next_strided_packed_batch(big, 0, effective_batch=4, seq_len=4)
+    xb1, _, _ = next_strided_packed_batch(big, 1, effective_batch=4, seq_len=4)
+    assert cur1 == 16
+    assert torch.equal(yb0[:, :-1], xb0[:, 1:])
+    assert not torch.equal(xb0, xb1)
     with pytest.raises(ValueError, match="Strided dataset has"):
         _ = next_strided_packed_batch(big[:8], 0, effective_batch=4, seq_len=4)
 
@@ -705,32 +642,22 @@ def test_current_git_revision_outside_and_inside_a_checkout(
     assert current_git_revision() == expected
 
 
-@pytest.mark.parametrize("size", [49152, 65536, 65537])
-def test_local_large_bpe_roundtrip(tmp_path: Path, size: int) -> None:
-    """Use a local tokenizer with a custom nonzero separator and the highest possible ID."""
-    vocab = {str(i): i for i in range(size - 2)}
-    vocab.update({"<end>": size - 2, "a": size - 1})
-    tok = Tokenizer(models.BPE(vocab, []))
-    cast("Callable[[int], None]", tok.enable_truncation)(1)
-    path = tmp_path / "tokenizer.json"
-    tok.save(str(path))
-    cfg = PackedCorpusConfig(
-        output_dir=tmp_path,
-        corpus_name="local",
-        tokenizer_path=path,
-        dev_tokens=0,
-        final_tokens=0,
-        max_train_tokens=9,
-        eod_marker="<end>",
-    )
-    manifest = pack_document_corpus(["aa"] * 3, cfg)
-    assert manifest.vocab_size == size
-    assert manifest.eod_token_id == size - 2
-    data = load_token_tensor(tmp_path / manifest.train.filename)
-    assert data.dtype == (torch.uint16 if size <= 65536 else torch.uint32)
+@pytest.mark.parametrize("size", [49152, 65536])
+def test_local_large_vocab_token_tensor_roundtrip(
+    tmp_path: Path,
+    size: int,
+) -> None:
+    """Roundtrip highest valid uint16 token IDs through `load_token_tensor` and `next_strided_packed_batch`."""
+    eod_id = size - 2
+    tok_id = size - 1
+    seq = [tok_id, eod_id, tok_id, tok_id, eod_id, tok_id, tok_id, eod_id, tok_id]
+    raw_path = tmp_path / "tokens.bin"
+    _ = raw_path.write_bytes(np.asarray(seq, dtype=np.uint16).tobytes())
+    data = load_token_tensor(raw_path)
+    assert data.dtype == torch.uint16
     x, y, _ = next_strided_packed_batch(data, 0, 1, 8)
-    assert x[(0, 0)].item() == size - 1
-    assert y[(0, 1)].item() == size - 2
+    assert x[(0, 0)].item() == tok_id
+    assert y[(0, 0)].item() == eod_id
     assert torch.equal(x[:, 1:], y[:, :-1])
 
 
@@ -765,15 +692,26 @@ def test_scaling_packed_eod_training_and_document_isolation(
         )
 
 
-def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
-    corpus_dir = tmp_path / "data" / "v4_tiny"
-    vocab_size = write_tiny_sota_v4_corpus(corpus_dir)
+def test_sharded_v5_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "data" / "v5_tiny"
+    vocab_size = 128
+    _ = write_tiny_v5_corpus(
+        corpus_dir,
+        vocab_size=vocab_size,
+        main_updates=8,
+        ext_updates=4,
+        update_tokens=32,
+        seq_len=8,
+        ext_seq_len=16,
+        dev_tokens=256,
+        final_tokens=256,
+    )
     out_root = tmp_path / "runs"
     mcfg = _tiny_aro_cfg(eod_token_id=0) | {"vocab_size": vocab_size, "max_seq_len": 16}
     main_spec = ScalingJobSpec.from_payload(
         _tiny_segment_spec(
-            "v4_tiny",
-            run_name="v4_main",
+            "v5_tiny",
+            run_name="v5_main",
             model_cfg=mcfg,
             target_steps=2,
             segment_steps=2,
@@ -796,7 +734,7 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     # Transition seamlessly to extension phase (`L=16`, `reset_data_cursor=True`) with WSD cooldown.
     ext_spec = replace(
         main_spec,
-        run_name="v4_ext",
+        run_name="v5_ext",
         corpus_phase="extension",
         target_steps=4,
         segment_steps=2,
@@ -805,7 +743,7 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
         seq_len=16,
         cooldown_start_step=2,
         cooldown_steps=2,
-        resume_from="v4_main/resume_latest.pt",
+        resume_from="v5_main/resume_latest.pt",
         reset_data_cursor=True,
     )
     r_ext = run_scaling_segment(
@@ -820,18 +758,32 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     # Sharded corpora read strided blocks only; a contiguous request is an error, not ignored.
     with pytest.raises(ValueError, match="supports only batch_reader_mode='strided'"):
         _ = run_scaling_segment(
-            replace(main_spec, run_name="v4_contig", batch_reader_mode="contiguous"),
+            replace(main_spec, run_name="v5_contig", batch_reader_mode="contiguous"),
             data_root=tmp_path / "data",
             output_root=out_root,
             device="cpu",
         )
 
-    # Reject unknown corpus_phase or mismatched block shape cleanly.
+    # Reject unknown corpus_phase, non-positive step counts, or mismatched block shape cleanly.
     with pytest.raises(ValueError, match="corpus_phase"):
         _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"corpus_phase": "bad"})
+    with pytest.raises(ValueError, match="must be positive"):
+        _ = run_scaling_segment(
+            replace(main_spec, run_name="v5_zero_seg", segment_steps=0),
+            data_root=tmp_path / "data",
+            output_root=out_root,
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="must be positive"):
+        _ = run_scaling_segment(
+            replace(main_spec, run_name="v5_zero_tgt", target_steps=0),
+            data_root=tmp_path / "data",
+            output_root=out_root,
+            device="cpu",
+        )
     with pytest.raises(ValueError, match="positive multiple of block streams"):
         _ = run_scaling_segment(
-            replace(ext_spec, run_name="v4_bad_shape", microbatch_size=1, resume_from=None),
+            replace(ext_spec, run_name="v5_bad_shape", microbatch_size=1, resume_from=None),
             data_root=tmp_path / "data",
             output_root=out_root,
             device="cpu",
@@ -840,7 +792,7 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     r_double = run_scaling_segment(
         replace(
             main_spec,
-            run_name="v4_double_batch",
+            run_name="v5_double_batch",
             target_steps=1,
             segment_steps=1,
             microbatch_size=4,
@@ -861,8 +813,8 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
         _ = run_scaling_segment(
             replace(
                 main_spec,
-                run_name="v4_main",
-                resume_from="v4_main/resume_latest.pt",
+                run_name="v5_main",
+                resume_from="v5_main/resume_latest.pt",
                 batch_reader_mode="contiguous",
             ),
             data_root=tmp_path / "data",
@@ -873,8 +825,8 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
         _ = run_scaling_segment(
             replace(
                 main_spec,
-                run_name="v4_main",
-                resume_from="v4_main/resume_latest.pt",
+                run_name="v5_main",
+                resume_from="v5_main/resume_latest.pt",
                 model_cfg=mcfg | {"n_layers": 2},
             ),
             data_root=tmp_path / "data",
@@ -883,14 +835,14 @@ def test_sharded_v4_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
         )
     with pytest.raises(ValueError, match="usable updates"):
         _ = run_scaling_segment(
-            replace(main_spec, run_name="v4_too_long", target_steps=999, segment_steps=999),
+            replace(main_spec, run_name="v5_too_long", target_steps=999, segment_steps=999),
             data_root=tmp_path / "data",
             output_root=out_root,
             device="cpu",
         )
     with pytest.raises(ValueError, match="adamw_lr_scale"):
         _ = run_scaling_segment(
-            replace(main_spec, run_name="v4_bad_scale", adamw_lr_scale=0.0),
+            replace(main_spec, run_name="v5_bad_scale", adamw_lr_scale=0.0),
             data_root=tmp_path / "data",
             output_root=out_root,
             device="cpu",

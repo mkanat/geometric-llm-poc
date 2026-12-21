@@ -82,6 +82,10 @@ _CALENDAR_BUSY: dict[str, tuple[tuple[str, str], ...]] = {
     "2026-05-08": (("10:30", "11:30"), ("13:00", "14:00")),
 }
 
+_UNIT_PAIRS: tuple[tuple[str, str], ...] = tuple(_UNIT_FACTORS)
+_INVENTORY_SKUS: tuple[str, ...] = tuple(_INVENTORY)
+_CALENDAR_DATES: tuple[str, ...] = tuple(_CALENDAR_BUSY)
+
 _DECL_CONVERT = ToolDeclaration(
     name="convert_units",
     description="Convert a numeric measurement between supported physical units.",
@@ -173,12 +177,9 @@ class LocalToolExample:
 
 
 def _exec_convert(value: float, from_u: str, to_u: str) -> dict[str, JsonValue]:
-    pair = (from_u.lower(), to_u.lower())
-    if pair not in _UNIT_FACTORS:
-        return {"error": f"unsupported conversion {from_u} -> {to_u}"}
-    scale, offset = _UNIT_FACTORS[pair]
+    scale, offset = _UNIT_FACTORS[(from_u, to_u)]
     res = round(value * scale + offset, 4)
-    return {"result": res, "unit": to_u.lower()}
+    return {"result": res, "unit": to_u}
 
 
 def _exec_inventory(sku: str) -> dict[str, JsonValue]:
@@ -195,9 +196,7 @@ def _exec_inventory(sku: str) -> dict[str, JsonValue]:
 
 
 def _exec_calendar(date: str) -> dict[str, JsonValue]:
-    busy = _CALENDAR_BUSY.get(date)
-    if busy is None:
-        return {"error": f"no calendar entries for {date}"}
+    busy = _CALENDAR_BUSY[date]
     return {"date": date, "busy": [[s, e] for s, e in busy]}
 
 
@@ -232,7 +231,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
     marker_note = _LITERAL_MARKER_NOTES[idx % len(_LITERAL_MARKER_NOTES)] if idx % 11 == 0 else ""
 
     if family_idx == 0:
-        (u_from, u_to) = rng.choice(list(_UNIT_FACTORS.keys()))
+        (u_from, u_to) = rng.choice(_UNIT_PAIRS)
         val = round(rng.uniform(2.0, 250.0), 1)
         args: dict[str, JsonValue] = {"value": val, "from_unit": u_from, "to_unit": u_to}
         res = _exec_convert(val, u_from, u_to)
@@ -246,7 +245,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
         tools = _pick_tools(rng, (_DECL_CONVERT,))
         fam = f"single_convert_{u_from}_{u_to}"
     elif family_idx == 1:
-        sku = rng.choice(list(_INVENTORY.keys()))
+        sku = rng.choice(_INVENTORY_SKUS)
         qty = rng.randint(2, 15)
         args = {"sku": sku}
         item = _INVENTORY[sku]
@@ -265,7 +264,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
         tools = _pick_tools(rng, (_DECL_INVENTORY,))
         fam = f"single_inventory_{sku}"
     elif family_idx == 2:
-        date = rng.choice(list(_CALENDAR_BUSY.keys()))
+        date = rng.choice(_CALENDAR_DATES)
         args = {"date": date}
         res = _exec_calendar(date)
         slots = ", ".join(f"{s}-{e}" for s, e in _CALENDAR_BUSY[date])
@@ -279,8 +278,8 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
         tools = _pick_tools(rng, (_DECL_CALENDAR,))
         fam = f"single_calendar_{date}"
     elif family_idx == 3:
-        vals = [round(rng.uniform(5.0, 95.0), 1) for _ in range(rng.randint(4, 7))]
-        args = {"values": list(vals)}
+        vals: list[float] = [round(rng.uniform(5.0, 95.0), 1) for _ in range(rng.randint(4, 7))]
+        args = {"values": vals}  # pyright: ignore[reportAssignmentType]
         res = _exec_stats(vals)
         vals_str = ", ".join(str(v) for v in vals)
         prompts = (
@@ -334,7 +333,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
 def _make_multi_call(rng: random.Random, idx: int) -> LocalToolExample:
     sys_text = rng.choice(_SYSTEM_PROMPTS)
     if idx % 2 == 0:
-        skus = rng.sample(list(_INVENTORY.keys()), 2)
+        skus = rng.sample(_INVENTORY_SKUS, 2)
         item0 = _INVENTORY[skus[0]]
         item1 = _INVENTORY[skus[1]]
         c0 = ToolCall(id="c0", name="lookup_inventory", arguments={"sku": skus[0]})
@@ -364,7 +363,7 @@ def _make_multi_call(rng: random.Random, idx: int) -> LocalToolExample:
         )
 
     # Dependent two-round call: lookup two SKUs, then summarize their unit prices.
-    skus = rng.sample(list(_INVENTORY.keys()), 3)
+    skus = rng.sample(_INVENTORY_SKUS, 3)
     calls1 = tuple(
         ToolCall(id=f"c{i}", name="lookup_inventory", arguments={"sku": s})
         for i, s in enumerate(skus)
@@ -374,7 +373,7 @@ def _make_multi_call(rng: random.Random, idx: int) -> LocalToolExample:
         for i, s in enumerate(skus)
     )
     prices = [_INVENTORY[s].unit_price for s in skus]
-    c_stats = ToolCall(id="c3", name="summarize_numbers", arguments={"values": list(prices)})
+    c_stats = ToolCall(id="c3", name="summarize_numbers", arguments={"values": prices})  # pyright: ignore[reportArgumentType]
     stats_res = _exec_stats(prices)
     r_stats = ToolResponse(id="c3", name="summarize_numbers", content=stats_res)
     ans = (
@@ -546,7 +545,7 @@ def _make_clarification_or_no_call(rng: random.Random, idx: int) -> LocalToolExa
 
 def _make_recoverable_error(rng: random.Random, idx: int) -> LocalToolExample:
     sys_text = rng.choice(_SYSTEM_PROMPTS)
-    real_sku = rng.choice(list(_INVENTORY.keys()))
+    real_sku = rng.choice(_INVENTORY_SKUS)
     bad_sku = f"SKU-9{idx % 90 + 10}"
     c0 = ToolCall(id="c0", name="lookup_inventory", arguments={"sku": bad_sku})
     r0 = ToolResponse(id="c0", name="lookup_inventory", content=_exec_inventory(bad_sku))

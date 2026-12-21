@@ -22,8 +22,8 @@ from aro.data.chat_format import (
     FIM_SUFFIX_ID,
     IM_END_ID,
     IM_START_ID,
-    INACTIVE_CONTROL_IDS,
     NUM_V5_SPECIAL_TOKENS,
+    PAD_ID,
     THINK_CLOSE_ID,
     THINK_OPEN_ID,
     TOOL_CALL_CLOSE_ID,
@@ -48,6 +48,8 @@ from aro.data.chat_format import (
     parse_assistant_turn_ids,
     render_conversation,
     render_generation_prefix,
+    render_tool_continuation,
+    render_training_record,
     safe_parse_json_or_py_literal,
 )
 from aro.data.local_tool_fixtures import generate_local_tool_loops
@@ -62,7 +64,6 @@ from aro.data.sota_corpus import (
     train_sota_byte_bpe,
 )
 from aro.data.v5_packer import (
-    V5_TARGETS_PER_FULL_BLOCK,
     AtomicPlacement,
     PackableRecord,
     ProportionalRawMixer,
@@ -114,7 +115,6 @@ def _train_tiny_v5_tokenizer(tmp_path: Path) -> tuple[Tokenizer, str, tuple[byte
         vocab_size=448,
         max_utf8_bytes=64_000,
         special_tokens=V5_SPECIAL_TOKENS,
-        pretokenizer_style="v5_qwen",
     )
     tok = load_verified_tokenizer(
         tmp_path / "tokenizer.json",
@@ -228,7 +228,10 @@ def test_chat_wire_protocol_prefix_parity_and_id_parsing(tmp_path: Path) -> None
     assert TOOL_RESP_OPEN_ID in rec.body_ids
     assert TOOL_RESP_CLOSE_ID in rec.body_ids
 
-    # Exact token-ID prefix parity between generation prefix and training conversation!
+    # Exact token-ID prefix parity between generation prefix, tool continuation, and training record!
+    train_rec = render_training_record(tok, conv)
+    assert train_rec.record == rec
+    assert len(train_rec.assistant_spans) == 2
     prefix = render_generation_prefix(tok, conv.turns[:-1])
     assert rec.body_ids[: len(prefix)] == prefix
 
@@ -249,7 +252,13 @@ def test_chat_wire_protocol_prefix_parity_and_id_parsing(tmp_path: Path) -> None
     assert len(parsed_tc.tool_calls) == 1
     assert parsed_tc.tool_calls[0].arguments == {"sku": "SKU-101"}
 
-    # Edge stop reasons in ID parser.
+    # Tool continuation exact parity + role validation.
+    tool_cont = render_tool_continuation(tok, conv.turns[3])
+    assert rec.body_ids[tc_end : tc_end + len(tool_cont)] == tool_cont
+    with pytest.raises(ValueError, match="role='tool'"):
+        _ = render_tool_continuation(tok, conv.turns[1])
+
+    # Edge stop reasons in ID parser (strict mode always enforced).
     assert parse_assistant_turn_ids((*encode_literal(tok, "hi"), EOD_ID), byte_table).stop_reason == "eod_error"
     assert parse_assistant_turn_ids(encode_literal(tok, "hi"), byte_table).stop_reason == "max_tokens"
     assert (
@@ -258,6 +267,42 @@ def test_chat_wire_protocol_prefix_parity_and_id_parsing(tmp_path: Path) -> None
     )
     assert parse_assistant_turn_ids((THINK_OPEN_ID, *encode_literal(tok, "unclosed")), byte_table).stop_reason == "max_tokens"
     assert parse_assistant_turn_ids((TOOL_CALL_OPEN_ID, *encode_literal(tok, "not json"), TOOL_CALL_CLOSE_ID, IM_END_ID), byte_table).stop_reason == "invalid_control"
+
+
+def test_chat_render_prefix_variants_and_strict_parsing(tmp_path: Path) -> None:
+    tok, _, byte_table, _ = _train_tiny_v5_tokenizer(tmp_path)
+    tool = ToolDeclaration(
+        name="lookup_inventory",
+        description="Check warehouse stock.",
+        parameters={"type": "object", "properties": {"sku": {"type": "string"}}},
+    )
+    mt_conv = ChatConversation(
+        turns=(
+            ChatTurn(role="system", content="Helpful."),
+            ChatTurn(role="user", content="Q1"),
+            ChatTurn(role="assistant", content="A1"),
+            ChatTurn(role="user", content="Q2"),
+            ChatTurn(role="assistant", content="A2"),
+        )
+    )
+    mt_rec = render_conversation(tok, mt_conv)
+    mt_prefix = render_generation_prefix(tok, mt_conv.turns[:-1])
+    assert mt_rec.body_ids[: len(mt_prefix)] == mt_prefix
+    tools_only_prefix = render_generation_prefix(
+        tok, (ChatTurn(role="system", tools=(tool,)), ChatTurn(role="user", content="hi"))
+    )
+    assert TOOLS_OPEN_ID in tools_only_prefix
+
+    assert parse_assistant_turn_ids((THINK_OPEN_ID, THINK_CLOSE_ID, IM_END_ID), byte_table).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids((IM_END_ID,), byte_table).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids((*encode_literal(tok, "ok"), IM_END_ID, 40), byte_table).stop_reason == "invalid_control"
+    assert (
+        parse_assistant_turn_ids(
+            (TOOL_CALL_OPEN_ID, *encode_literal(tok, '{"id":"c0","name":"f","arguments":{},"extra":1}'), TOOL_CALL_CLOSE_ID, IM_END_ID),
+            byte_table,
+        ).stop_reason
+        == "invalid_control"
+    )
 
 
 def test_chat_validation_and_adapters_and_fim_and_local_fixtures(tmp_path: Path) -> None:  # noqa: PLR0914
@@ -402,16 +447,14 @@ def test_upgraded_firewall_stride1_short_questions_math_code_and_license() -> No
     hits = fw.match_all_tasks(f"{shifted_13} and How do you clean a cast iron skillet safely?")
     assert set(hits) == {"pg19_val", "piqa_val"}
 
-    # Fail-closed license check in v5 mode (`require_license=True`).
-    assert not accept_code_document("x = 1\n", None, require_license=True)
-    assert not accept_code_document("x = 1\n", "   ", require_license=True)
-    assert not accept_code_document("# GNU General Public License v3\nx = 1\n", "mit", require_license=True)
-    assert accept_code_document("# MIT License\nx = 1\n", "mit", require_license=True)
+    # Fail-closed license check.
+    assert not accept_code_document("x = 1\n", None)
+    assert not accept_code_document("x = 1\n", "   ")
+    assert not accept_code_document("# GNU General Public License v3\nx = 1\n", "mit")
+    assert accept_code_document("# MIT License\nx = 1\n", "mit")
 
 
 def test_v5_packer_exact_shard_math_and_atomic_strided_reader(tmp_path: Path) -> None:  # noqa: PLR0914
-    assert V5_TARGETS_PER_FULL_BLOCK == 262_144_000
-
     quotas = allocate_integer_quotas(1000, {"a": 333_333, "b": 333_333, "c": 333_334})
     assert sum(quotas.values()) == 1000
     assert quotas == {"a": 333, "b": 333, "c": 334}
@@ -539,24 +582,25 @@ def test_exact_masked_text_bpb_and_constrained_decoding() -> None:
     assert metrics.bpb == pytest.approx(metrics.mean_nll * 14.0 / (math.log(2.0) * 28.0), rel=1e-6)
 
     # Constrained decoding: forbid inactive controls + stop on IM_END (or first chosen token).
+    inactive_control_ids = frozenset({PAD_ID, 7, *range(16, NUM_V5_SPECIAL_TOKENS)})
     sess = StaticInferenceSession(model)
     prompt = torch.tensor([[32, 33, 34], [35, 36, 37]], dtype=torch.long)
     out_cached = sess.generate(
         prompt,
         max_new_tokens=6,
         temperature=0.0,
-        forbidden_token_ids=sorted(INACTIVE_CONTROL_IDS),
+        forbidden_token_ids=sorted(inactive_control_ids),
     )
     out_rolling = sess.generate_rolling(
         prompt,
         max_new_tokens=6,
         temperature=0.0,
-        forbidden_token_ids=sorted(INACTIVE_CONTROL_IDS),
+        forbidden_token_ids=sorted(inactive_control_ids),
     )
     assert torch.equal(out_cached, out_rolling)
     for row_idx in range(out_cached.shape[0]):
         for col_idx in range(3, out_cached.shape[1]):
-            assert int(out_cached[(row_idx, col_idx)].item()) not in INACTIVE_CONTROL_IDS
+            assert int(out_cached[(row_idx, col_idx)].item()) not in inactive_control_ids
 
     # Early stop test: stopping on the greedy first token must terminate after 1 step.
     first_toks = sorted({int(out_cached[(r, 3)].item()) for r in range(out_cached.shape[0])})
@@ -564,14 +608,14 @@ def test_exact_masked_text_bpb_and_constrained_decoding() -> None:
         prompt,
         max_new_tokens=8,
         temperature=0.0,
-        forbidden_token_ids=sorted(INACTIVE_CONTROL_IDS),
+        forbidden_token_ids=sorted(inactive_control_ids),
         stop_token_ids=first_toks,
     )
     stopped_roll = sess.generate_rolling(
         prompt,
         max_new_tokens=8,
         temperature=0.0,
-        forbidden_token_ids=sorted(INACTIVE_CONTROL_IDS),
+        forbidden_token_ids=sorted(inactive_control_ids),
         stop_token_ids=first_toks,
     )
     assert stopped.shape == (2, 4)

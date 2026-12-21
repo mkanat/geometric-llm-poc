@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 from typing import TYPE_CHECKING, cast
 
@@ -23,23 +22,18 @@ from aro.nn_utils import (
 )
 from aro.train.train_lm import (
     eager_accum_step,
+    exact_masked_text_bpb,
     load_token_tensor,
     measure_lm_sim_invariance,
-    next_packed_batch,
-    packed_dev_nll,
+    next_strided_packed_batch,
     save_model_checkpoint,
     write_checkpoint,
 )
-from tests.tiny_corpus import write_tiny_corpus
+from tests.tiny_corpus import write_tiny_v5_corpus
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
-
-_SAMPLE_TEXT = (
-    "Once upon a time a little girl named Lily saw a red apple and a sweet banana. "
-    + "The big dog ran to the park and found warm soup by the green forest.\n"
-) * 60
 
 
 type _TorchGlobals = tuple[int, str, bool, bool, bool]
@@ -77,19 +71,30 @@ def relaxed_torch_globals() -> Iterator[_TorchGlobals]:
         _set_torch_globals(original)
 
 
+_VOCAB = 128
+
+
 @pytest.fixture(scope="module")
 def lm_corpus(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    corpus = write_tiny_corpus(
-        tmp_path_factory.mktemp("lm_corpus"), _SAMPLE_TEXT, vocab_size=64
+    corpus_dir = write_tiny_v5_corpus(
+        tmp_path_factory.mktemp("lm_corpus"),
+        vocab_size=_VOCAB,
+        main_updates=4,
+        update_tokens=64,
+        seq_len=16,
+        dev_tokens=256,
+        final_tokens=256,
+        include_extension=False,
+        include_long_docs=False,
     )
-    return corpus.train_bin, corpus.tokenizer_path
+    return corpus_dir / "eval" / "dev.bin", corpus_dir / "tokenizer.json"
 
 
 def _tiny_aro(*, eod_token_id: int | None = 0) -> AROLanguageModel:
     seed_all(0)
     return AROLanguageModel(
         AROLMConfig(
-            vocab_size=64,
+            vocab_size=_VOCAB,
             max_seq_len=16,
             num_channels=6,
             spatial_dim=4,
@@ -114,7 +119,7 @@ def test_train_aro_fp64_is_sim_invariant_and_checkpointed(
     data = load_token_tensor(lm_corpus[0])
     aro = AROLanguageModel(
         AROLMConfig(
-            vocab_size=64,
+            vocab_size=_VOCAB,
             max_seq_len=16,
             num_channels=6,
             spatial_dim=4,
@@ -126,9 +131,8 @@ def test_train_aro_fp64_is_sim_invariant_and_checkpointed(
     ).to(dtype=torch.float64)
     opt = build_adamw(aro.parameters(), lr=1e-3, use_fused=False)
     dev = torch.device("cpu")
-    cursor = 0
-    for _ in range(3):
-        xb, yb, cursor = next_packed_batch(data, cursor, batch_size=2, seq_len=12)
+    for step in range(3):
+        xb, yb, _ = next_strided_packed_batch(data, step, effective_batch=2, seq_len=12)
         loss = eager_accum_step(aro.forward_loss, opt, [(xb, yb)], dev)
         assert math.isfinite(float(loss.item()))
         step_optimizer(opt)
@@ -197,41 +201,20 @@ def test_aro_generate_and_lm_log_probs_cover_eval_and_train() -> None:
         assert torch.equal(aro_lp, model.forward(prompt))
 
 
-def _write_u32(path: Path, values: list[int]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _ = path.write_bytes(b"".join(v.to_bytes(4, "little") for v in values))
-
-
-def test_load_token_tensor_uses_recorded_dtype(tmp_path: Path) -> None:
-    values = [70000, 1, 65536]
-    from_manifest = tmp_path / "packed" / "train.bin"
-    _write_u32(from_manifest, values)
-    _ = (from_manifest.parent / "manifest.json").write_text(
-        json.dumps({"token_dtype": "uint32"}), encoding="utf-8"
-    )
-    from_sidecar = tmp_path / "raw" / "train.bin"
-    _write_u32(from_sidecar, values)
-    _ = from_sidecar.with_suffix(".bin.dtype").write_text("uint32", encoding="ascii")
-    for path in (from_manifest, from_sidecar):
-        assert torch.equal(load_token_tensor(path).long(), torch.tensor(values))
-    # Unversioned data keeps the historical uint16 interpretation.
-    legacy = tmp_path / "legacy" / "train.bin"
-    _write_u32(legacy, [3, 4])
-    assert torch.equal(load_token_tensor(legacy).long(), torch.tensor([3, 0, 4, 0]))
-
-
-def test_load_token_tensor_rejects_unknown_dtype_and_truncated_files(
+def test_load_token_tensor_reads_uint16_and_rejects_truncated_files(
     tmp_path: Path,
 ) -> None:
+    u16_path = tmp_path / "u16.bin"
+    _ = u16_path.write_bytes(b"".join(v.to_bytes(2, "little") for v in (3, 0, 4, 65535)))
+    assert torch.equal(load_token_tensor(u16_path).long(), torch.tensor([3, 0, 4, 65535]))
+
     path = tmp_path / "train.bin"
     _ = path.write_bytes(b"\x01\x00\x02")
-    with pytest.raises(ValueError, match="Unsupported token dtype"):
-        _ = load_token_tensor(path, token_dtype="int8")  # noqa: S106
     with pytest.raises(ValueError, match="Truncated token file"):
         _ = load_token_tensor(path)
 
 
-def test_packed_dev_nll_large_vocab_aro_matches_full_log_prob_loss() -> None:
+def test_exact_masked_text_bpb_large_vocab_aro_matches_full_log_prob_loss() -> None:
     seed_all(0)
     model = AROLanguageModel(
         AROLMConfig(
@@ -249,13 +232,21 @@ def test_packed_dev_nll_large_vocab_aro_matches_full_log_prob_loss() -> None:
     # A split of exactly seq_len + 1 tokens leaves one window, so every batch row is known.
     data = torch.randint(0, 5000, (seq_len + 1,))
     with aro_runtime_mode("stage2b"):
-        loss = packed_dev_nll(model, data, n_batches=1, batch_size=1, seq_len=seq_len)
+        metrics = exact_masked_text_bpb(
+            model,
+            data,
+            [2] * 5000,
+            n_batches=1,
+            batch_size=1,
+            seq_len=seq_len,
+            excluded_ids=(),
+        )
     with torch.no_grad():
         x = data[:-1].unsqueeze(0)
         y = data[1:].unsqueeze(0)
         log_probs = model.forward(x)
         expected = torch.nn.functional.nll_loss(log_probs.reshape(-1, 5000), y.reshape(-1))
-    assert loss == pytest.approx(float(expected), rel=1e-5)
+    assert metrics.mean_nll == pytest.approx(float(expected), rel=1e-5)
 
 
 @pytest.mark.parametrize("training", [True, False])
@@ -266,10 +257,18 @@ def test_eval_and_step_helpers_leave_training_mode_unchanged(
     model = _tiny_aro(eod_token_id=None)
     _ = model.train(training)
     assert math.isfinite(
-        packed_dev_nll(model, data, n_batches=1, batch_size=2, seq_len=8)
+        exact_masked_text_bpb(
+            model,
+            data,
+            [1] * _VOCAB,
+            n_batches=1,
+            batch_size=2,
+            seq_len=8,
+            excluded_ids=(),
+        ).mean_nll
     )
     assert model.training is training
-    xb, yb, _ = next_packed_batch(data, 0, batch_size=2, seq_len=8)
+    xb, yb, _ = next_strided_packed_batch(data, 0, effective_batch=2, seq_len=8)
     assert math.isfinite(float(model.forward_loss(xb, yb).item()))
     opt = build_adamw(model.parameters(), lr=1e-3, use_fused=False)
     with pytest.raises(ValueError, match="non-empty"):

@@ -189,8 +189,7 @@ def test_rational_subquad_checkpoint_roundtrip(tmp_path: Path) -> None:
     )
     save_inference_checkpoint(ckpt_path, model, spec, {"test": True})
     loaded_raw_ckpt = load_checkpoint(ckpt_path, device="cpu", dtype=torch.float32)
-    loaded_raw, kind = loaded_raw_ckpt.model, loaded_raw_ckpt.kind
-    assert kind == "aro"
+    loaded_raw = loaded_raw_ckpt.model
     assert isinstance(loaded_raw, AROLanguageModel)
     assert loaded_raw.cfg == cfg
     ids = torch.randint(0, 32, (2, 16), dtype=torch.long)

@@ -165,9 +165,7 @@ def test_aro_pure_train_and_checkpoint_roundtrip(tmp_path: Path) -> None:
 
     ckpt = tmp_path / "aro_pure.pt"
     save_model_checkpoint(ckpt, model, model_kind="aro", step=2)
-    loaded_ckpt = load_checkpoint(ckpt)
-    loaded, kind = loaded_ckpt.model, loaded_ckpt.kind
-    assert kind == "aro"
+    loaded = load_checkpoint(ckpt).model
     assert isinstance(loaded, AROLanguageModel)
     assert loaded.cfg == pure_cfg
 

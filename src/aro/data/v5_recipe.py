@@ -682,7 +682,7 @@ def verify_packed_phase_composition(  # noqa: PLR0912
                 f"Phase {plan.phase!r} capability source {src!r} exceeded budget: "
                 + f"actual {actual_cap:,} > planned {planned_cap:,}"
             )
-        if placements and placed_by_src.get(src, 0) != actual_cap:
+        if placed_by_src.get(src, 0) != actual_cap:
             raise ValueError(
                 f"Phase {plan.phase!r} capability source {src!r} placement sum "
                 + f"{placed_by_src.get(src, 0):,} != actual_targets_by_source {actual_cap:,}"
@@ -889,14 +889,14 @@ def write_v5_raw_eval_split(
                 if isinstance(doc, np.ndarray)
                 else np.asarray(doc, dtype="<u2")
             )
-            with_eod = np.empty(len(body) + 1, dtype="<u2")
-            with_eod[:-1] = body
-            with_eod[-1] = eod_id
-            raw_b = memoryview(with_eod).cast("B")
-            _ = fh.write(raw_b)
-            sha.update(raw_b)
-            num_tokens += len(with_eod)
-            labels_written += len(with_eod)
+            body_raw = memoryview(body).cast("B")
+            _ = fh.write(body_raw)
+            _ = fh.write(seed_raw)
+            sha.update(body_raw)
+            sha.update(seed_raw)
+            doc_labels = len(body) + 1
+            num_tokens += doc_labels
+            labels_written += doc_labels
             num_utf8_bytes += int(np.sum(byte_lengths[body], dtype=np.int64))
             num_docs += 1
             if labels_written >= min_labels:
@@ -931,16 +931,17 @@ def write_v5_capability_eval_panel(
     for source, parent_id, rec in records:
         by_kind[rec.kind] = by_kind.get(rec.kind, 0) + 1
         by_source[source] = by_source.get(source, 0) + 1
+        asst_mask = [1 if a else 0 for a in rec.assistant_payload_mask]
         row: dict[str, object] = {
             "source": source,
             "parent_id": parent_id,
             "kind": rec.kind,
             "body_ids": list(rec.body_ids),
             "control_mask": [1 if c else 0 for c in rec.control_mask],
-            "assistant_payload_mask": [1 if a else 0 for a in rec.assistant_payload_mask],
+            "assistant_payload_mask": asst_mask,
         }
         if rec.kind == "fim_psm":
-            row["middle_mask"] = [1 if a else 0 for a in rec.assistant_payload_mask]
+            row["middle_mask"] = asst_mask
         lines.append(json.dumps(row, sort_keys=True, separators=(",", ":")))
     if min_per_kind is not None:
         missing = {

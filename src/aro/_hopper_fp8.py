@@ -237,8 +237,8 @@ def _fp8_rowwise_quantize(x: Tensor) -> tuple[Tensor, Tensor]:
     Per-row scaling has zero cross-token dependency, preserving strict EOD isolation.
     Non-finite entries propagate a NaN row scale so instability is never masked.
     """
-    xc = x.contiguous()
-    if _TRITON_FP8 and xc.is_cuda:  # pragma: no cover
+    if _TRITON_FP8 and x.is_cuda:  # pragma: no cover
+        xc = x.contiguous()
         rows, width = xc.shape
         q = torch.empty((rows, width), device=xc.device, dtype=torch.float8_e4m3fn)
         scale = torch.empty((rows, 1), device=xc.device, dtype=torch.float32)
@@ -247,7 +247,7 @@ def _fp8_rowwise_quantize(x: Tensor) -> tuple[Tensor, Tensor]:
             xc, q, scale, width, block=block, num_warps=4 if block <= 1024 else 8
         )
         return q, scale
-    xf = xc.float()
+    xf = x.float()
     nonfinite = (~torch.isfinite(xf)).any(dim=-1, keepdim=True)
     amax = xf.abs().amax(dim=-1, keepdim=True)
     scale = torch.where(
@@ -256,7 +256,7 @@ def _fp8_rowwise_quantize(x: Tensor) -> tuple[Tensor, Tensor]:
         (amax / _E4M3_MAX).clamp_min(_MIN_SCALE),
     )
     q = (xf * scale.reciprocal()).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
-    return q.contiguous(), scale.contiguous()
+    return q, scale
 
 
 def _fp8_mm_rowwise(
@@ -327,7 +327,7 @@ def _swiglu_fwd_with_fp8(ab: Tensor) -> tuple[Tensor, Tensor, Tensor]:  # pragma
     h8 = torch.empty((rows, width), device=ab.device, dtype=torch.float8_e4m3fn)
     scale = torch.empty((rows, 1), device=ab.device, dtype=torch.float32)
     _ = _swiglu_fwd_fp8_kernel[(rows,)](
-        ab.contiguous(), h16, h8, scale, width=width, block=block,
+        ab, h16, h8, scale, width=width, block=block,
         num_warps=4 if block <= 1024 else 8, enable_fp_fusion=True,
     )
     return h16, h8, scale

@@ -21,15 +21,12 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
-    from aro.spec_parsing import ModelKind
-
 
 @dataclass(frozen=True, slots=True)
 class LoadedCheckpoint:
-    """A model restored in eval mode, its kind, and the full checkpoint payload."""
+    """A model restored in eval mode and the full checkpoint payload."""
 
     model: AROLanguageModel
-    kind: ModelKind
     payload: dict[str, object]
 
 
@@ -48,20 +45,15 @@ def load_checkpoint(
     *,
     device: str | torch.device = "cpu",
     dtype: torch.dtype | None = None,
-    kind: ModelKind | None = None,
 ) -> LoadedCheckpoint:
-    """Load a model checkpoint, keeping its stored floating dtype unless `dtype` is given.
-
-    `kind` names the expected model kind; it is required only for payloads without
-    `model_kind`, and a payload whose kind differs raises `ValueError`.
-    """
+    """Load an ARO checkpoint, keeping its stored floating dtype unless `dtype` is given."""
     payload = cast(
         "dict[str, object]", torch.load(source, map_location="cpu", weights_only=True)
     )
-    raw_kind = payload.get("model_kind", kind)
+    raw_kind = payload.get("model_kind")
     if raw_kind is None:
-        raise ValueError("Checkpoint has no model_kind; pass kind explicitly")
-    stored_kind: ModelKind = parse_choice("model_kind", raw_kind, MODEL_KINDS)
+        raise ValueError("Checkpoint has no model_kind")
+    _ = parse_choice("model_kind", raw_kind, MODEL_KINDS)
     state = cast("dict[str, Tensor]", payload["state_dict"])
     model = AROLanguageModel(
         AROLMConfig.from_dict(cast("dict[str, object]", payload["model_cfg"]))
@@ -70,4 +62,4 @@ def load_checkpoint(
     model = model.to(device=torch.device(device), dtype=target_dtype)
     _ = model.load_state_dict(state, strict=True)
     _ = model.eval()
-    return LoadedCheckpoint(model=model, kind=stored_kind, payload=payload)
+    return LoadedCheckpoint(model=model, payload=payload)

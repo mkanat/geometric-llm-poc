@@ -9,7 +9,6 @@ import torch
 from aro.geometry import (
     bipolar_pair_dist_sq,
     build_emergent_spatial_frame,
-    channel_pairwise_dist_sq,
     clear_static_geometry_cache,
     document_starts,
     frame_role_axes,
@@ -25,7 +24,7 @@ from aro.kernels import fused_causal_prefix_rms_scale
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
-from tests.invariant_checks import pairwise_rms_scale_oracle
+from tests.invariant_checks import channel_pairwise_dist_sq, pairwise_rms_scale_oracle
 
 
 @pytest.mark.parametrize("spatial_dim", [2, 3, 17])

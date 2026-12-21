@@ -5,8 +5,8 @@ Scores any ARO master checkpoint on the standard small-LLM public eval suite:
   - HellaSwag (val), PIQA (val), ARC-Easy (test), ARC-Challenge (test),
     SciQ (test), WinoGrande (val): acc, byte-normalized acc_norm, gold UTF-8 BPB
   - WikiText-103 (raw test): matched-target zero-shot UTF-8 BPB, NLL, and PPL across L
-  - Optional task `pg19`: reads `scaling_v1/pg19_eval/long_docs.json` with `tokenizer_sha256`
-    in each book or adjacent `manifest.json` (`L` counts tokens before the first tail target).
+  - Optional task `pg19`: reads `<corpus_dir>/eval/pg19_eval.json` with matching `tokenizer_sha256`
+    (`L` counts tokens before the first tail target).
 
 Usage:
   uv run modal run src/aro/train/public_eval.py \
@@ -73,18 +73,6 @@ class LongContextScores:
     context_len: int
     intact: NDArray[np.float64]
     corrupted: NDArray[np.float64] | None
-
-
-def build_eval_session(
-    model: AROLanguageModel,
-    *,
-    compile_backbone: bool = False,
-) -> StaticInferenceSession:
-    """Create a `StaticInferenceSession` for `AROLanguageModel`, optionally compiled."""
-    session = StaticInferenceSession(model)
-    if compile_backbone:
-        session.compile_backbone_for_eval()
-    return session
 
 
 def select_long_docs(
@@ -288,7 +276,7 @@ def load_strict_fp32_master(
             msg = f"checkpoint SHA mismatch: {actual_sha} != {expected_sha256}"
             raise ValueError(msg)
         _ = stream.seek(0)
-        ckpt = load_checkpoint(stream, kind="aro")
+        ckpt = load_checkpoint(stream)
         model = ckpt.model
         summary_raw = ckpt.payload.get("summary")
         summary = cast("dict[str, object]", summary_raw) if isinstance(summary_raw, dict) else None
@@ -657,11 +645,10 @@ def _evaluate_long_ids(  # noqa: PLR0913
         eligible,
         input_lens,
         tail_tokens,
-        session=build_eval_session(model, compile_backbone=False),
+        session=StaticInferenceSession(model),
         require_fp32=True,
     )
     if predictions_out is not None:
-        max_ctx = max(lengths)
         for doc_idx, span in enumerate(eligible):
             doc_bytes = sum(byte_lengths[i] for i in span[-tail_tokens:])
             per_len: dict[str, dict[str, float]] = {}
@@ -673,7 +660,7 @@ def _evaluate_long_ids(  # noqa: PLR0913
                     "ppl": round(uncapped_ppl(nll), 4),
                     "bpb": round(nll_sum / (math.log(2.0) * doc_bytes), 6),
                 }
-            ctx_ids = span[-min(len(span), max_ctx + tail_tokens) : -tail_tokens]
+            ctx_ids = span[:-tail_tokens]
             predictions_out.append(
                 {
                     "task": task,
@@ -699,20 +686,16 @@ def _evaluate_long_ids(  # noqa: PLR0913
 
 
 def _hf_load_dataset(
-    path: str, name: str | None = None, *, split: str, revision: str | None = None
+    path: str, name: str | None = None, *, split: str, revision: str
 ) -> Sequence[dict[str, object]]:
     datasets_mod = importlib.import_module("datasets")
     loader = cast(
         "Callable[..., Sequence[dict[str, object]]]", datasets_mod.load_dataset
     )
-    if revision is not None:
-        return (
-            loader(path, split=split, revision=revision)
-            if name is None
-            else loader(path, name, split=split, revision=revision)
-        )
     return (
-        loader(path, split=split) if name is None else loader(path, name, split=split)
+        loader(path, split=split, revision=revision)
+        if name is None
+        else loader(path, name, split=split, revision=revision)
     )
 
 
@@ -841,13 +824,21 @@ def _fetch_boolq() -> list[JsonObject]:
     ]
 
 
+@dataclass(slots=True)
+class _CapabilityKindStats:
+    count: int = 0
+    ctrl_nll: float = 0.0
+    ctrl_cnt: int = 0
+    pay_nll: float = 0.0
+    pay_cnt: int = 0
+
+
 @torch.no_grad()
-def evaluate_capability_panel(  # noqa: PLR0912, PLR0914, PLR0915
+def evaluate_capability_panel(  # noqa: PLR0914, PLR0915
     model: AROLanguageModel,
     records: Sequence[JsonObject],
     *,
     eod_id: int = 0,
-    required_kinds: Sequence[str] | None = None,
 ) -> JsonObject:
     """Score a v5 `eval/{dev,final}_capability.jsonl` panel in strict FP32 with exact masks.
 
@@ -860,7 +851,7 @@ def evaluate_capability_panel(  # noqa: PLR0912, PLR0914, PLR0915
     _ = model.eval()
     dev = module_device(model)
     max_len = model.cfg.max_seq_len
-    by_kind: dict[str, dict[str, float]] = {}
+    by_kind: dict[str, _CapabilityKindStats] = {}
     tot_ctrl_nll = 0.0
     tot_ctrl_cnt = 0
     tot_pay_nll = 0.0
@@ -899,15 +890,13 @@ def evaluate_capability_panel(  # noqa: PLR0912, PLR0914, PLR0915
                 packed_cpu = torch.stack(
                     (
                         torch.where(c_mask, tok_nll, 0.0).sum(),
-                        c_mask.sum().to(torch.float64),
                         torch.where(p_mask, tok_nll, 0.0).sum(),
-                        p_mask.sum().to(torch.float64),
                     )
                 ).cpu()
                 c_nll = float(packed_cpu[0].item())
-                c_cnt = round(float(packed_cpu[1].item()))
-                p_nll = float(packed_cpu[2].item())
-                p_cnt = round(float(packed_cpu[3].item()))
+                p_nll = float(packed_cpu[1].item())
+                c_cnt = sum(ctrl) + 1
+                p_cnt = sum(pay)
                 if not (math.isfinite(c_nll) and math.isfinite(p_nll)):
                     raise RuntimeError(f"Non-finite capability panel NLL on kind={kind!r}")
                 scored_records += 1
@@ -915,14 +904,12 @@ def evaluate_capability_panel(  # noqa: PLR0912, PLR0914, PLR0915
                 tot_ctrl_cnt += c_cnt
                 tot_pay_nll += p_nll
                 tot_pay_cnt += p_cnt
-                acc = by_kind.setdefault(
-                    kind, {"count": 0.0, "ctrl_nll": 0.0, "ctrl_cnt": 0.0, "pay_nll": 0.0, "pay_cnt": 0.0}
-                )
-                acc["count"] += 1.0
-                acc["ctrl_nll"] += c_nll
-                acc["ctrl_cnt"] += float(c_cnt)
-                acc["pay_nll"] += p_nll
-                acc["pay_cnt"] += float(p_cnt)
+                acc = by_kind.setdefault(kind, _CapabilityKindStats())
+                acc.count += 1
+                acc.ctrl_nll += c_nll
+                acc.ctrl_cnt += c_cnt
+                acc.pay_nll += p_nll
+                acc.pay_cnt += p_cnt
     finally:
         _ = model.train(was_training)
 
@@ -932,21 +919,17 @@ def evaluate_capability_panel(  # noqa: PLR0912, PLR0914, PLR0915
             + f"skipped_overlength={skipped_overlength}, max_len={max_len}, "
             + f"ctrl={tot_ctrl_cnt}, payload={tot_pay_cnt})"
         )
-    if required_kinds is not None:
-        missing_k = [k for k in required_kinds if k not in by_kind or by_kind[k]["pay_cnt"] <= 0]
-        if missing_k:
-            raise ValueError(f"Capability panel missing scorable required kinds: {missing_k}")
 
     per_kind_out: dict[str, JsonObject] = {}
     for kind, acc in sorted(by_kind.items()):
-        c_mean = acc["ctrl_nll"] / max(1.0, acc["ctrl_cnt"])
-        p_mean = acc["pay_nll"] / max(1.0, acc["pay_cnt"])
+        c_mean = acc.ctrl_nll / acc.ctrl_cnt
+        p_mean = acc.pay_nll / max(1, acc.pay_cnt)
         per_kind_out[kind] = {
-            "count": int(acc["count"]),
+            "count": acc.count,
             "control_nll": round(c_mean, 6),
-            "control_tokens": int(acc["ctrl_cnt"]),
+            "control_tokens": acc.ctrl_cnt,
             "payload_nll": round(p_mean, 6),
-            "payload_tokens": int(acc["pay_cnt"]),
+            "payload_tokens": acc.pay_cnt,
         }
     return {
         "count": len(records),
@@ -1003,31 +986,18 @@ def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], s
 
 
 def load_pg19_eval(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], str]:
-    """Load pretokenized PG-19 books and verify matching `tokenizer_sha256`."""
+    """Load pretokenized v5 PG-19 books and verify matching `tokenizer_sha256`."""
     raw_bytes = path.read_bytes()
     raw_obj = cast("object", json.loads(raw_bytes))
-    if isinstance(raw_obj, dict):
-        d = cast("dict[str, object]", raw_obj)
-        if str(d.get("tokenizer_sha256", "")) != tokenizer_sha:
-            raise ValueError("v5 PG-19 eval artifact tokenizer_sha256 mismatch")
-        items = cast("list[JsonObject]", d.get("docs", []))
-        if not items:
-            raise ValueError("v5 PG-19 eval artifact contains no documents")
-        return items, hashlib.sha256(raw_bytes).hexdigest()
-    items = cast("list[JsonObject]", raw_obj)
-    manifest = path.with_name("manifest.json")
-    metadata = (
-        cast("JsonObject", json.loads(manifest.read_bytes()))
-        if manifest.exists()
-        else {}
-    )
-    if not items or any(
-        row.get("tokenizer_sha256", metadata.get("tokenizer_sha256")) != tokenizer_sha
-        for row in items
-    ):
-        msg = "PG-19 requires matching tokenizer_sha256 in manifest.json or each book"
-        raise ValueError(msg)
-    return items, stable_digest(items)
+    if not isinstance(raw_obj, dict):
+        raise TypeError("v5 PG-19 eval artifact must be a JSON object with tokenizer_sha256 and docs")
+    d = cast("dict[str, object]", raw_obj)
+    if str(d.get("tokenizer_sha256", "")) != tokenizer_sha:
+        raise ValueError("v5 PG-19 eval artifact tokenizer_sha256 mismatch")
+    items = cast("list[JsonObject]", d.get("docs", []))
+    if not items:
+        raise ValueError("v5 PG-19 eval artifact contains no documents")
+    return items, hashlib.sha256(raw_bytes).hexdigest()
 
 
 def _require_cuda() -> torch.device:
@@ -1156,23 +1126,11 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
         for task in cast("list[str]", request["tasks"]):
             t_task = time.monotonic()
             if task == "pg19":
-                if "pg19_path" in request:
-                    pg19_rel = str(request["pg19_path"])
-                else:
-                    man_path_abs = tok_path_abs.parent / "manifest.json"
-                    is_v5_release = (
-                        man_path_abs.is_file()
-                        and cast(
-                            "dict[str, object]",
-                            json.loads(man_path_abs.read_text(encoding="utf-8")),
-                        ).get("schema")
-                        == "sota_v5"
-                    )
-                    pg19_rel = (
-                        str(Path(tokenizer_rel).parent / "eval/pg19_eval.json")
-                        if is_v5_release
-                        else "scaling_v1/pg19_eval/long_docs.json"
-                    )
+                pg19_rel = (
+                    str(request["pg19_path"])
+                    if "pg19_path" in request
+                    else str(Path(tokenizer_rel).parent / "eval/pg19_eval.json")
+                )
                 items, sha = load_pg19_eval(Path(mt.REMOTE_DATA_MOUNT) / pg19_rel, tok_sha)
             elif task in {"dev_capability", "final_capability"}:
                 cap_path = tok_path_abs.parent / "eval" / f"{task}.jsonl"

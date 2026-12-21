@@ -249,21 +249,20 @@ def _batched_newton_schulz(x: Tensor, norm: Tensor, group: dict[str, object]) ->
 def _batched_muon_step(
     muon: torch.optim.Optimizer,
     *,
-    owned_param_ids: frozenset[int] | None = None,
     delta_sink: dict[int, Tensor] | None = None,
 ) -> None:
     """Keep standard per-parameter checkpoint state and batch only live gradients.
 
-    When `owned_param_ids` and `delta_sink` are provided (ZeRO-1 Muon), computes momentum and
-    NS5 only for locally owned parameters and writes their BF16 deltas into `delta_sink` for
-    subsequent all-gather and replicated FP32 parameter update.
+    When `delta_sink` is provided (ZeRO-1 Muon), computes momentum and NS5 only for locally
+    owned parameters (`id(param) in delta_sink`) and writes their BF16 deltas into `delta_sink`
+    for subsequent all-gather and replicated FP32 parameter update.
     """
     for group in muon.param_groups:
         buckets: dict[tuple[torch.device, torch.Size], list[Tensor]] = {}
         for param in cast("list[Tensor]", group["params"]):
             if param.grad is None:
                 continue
-            if owned_param_ids is not None and id(param) not in owned_param_ids:
+            if delta_sink is not None and id(param) not in delta_sink:
                 continue
             buckets.setdefault((param.device, param.shape), []).append(param)
         momentum = cast("float", group["momentum"])
@@ -310,7 +309,6 @@ class HybridMuonAdamW(torch.optim.Optimizer):
     batched_muon: bool
     muon: torch.optim.Optimizer | None
     adamw: torch.optim.AdamW | None
-    muon_owned_param_ids: frozenset[int] | None
     muon_delta_sink: dict[int, Tensor] | None
 
     def __init__(  # noqa: PLR0913
@@ -321,7 +319,6 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         muon_momentum: float = 0.95,
         muon_nesterov: bool = True,
         muon_ns_steps: int = 5,
-        muon_adjust_lr_fn: str = "match_rms_adamw",
         adamw_betas: tuple[float, float] = (0.9, 0.999),
         adamw_weight_decay: float = 0.05,
         use_fused_adamw: bool = True,
@@ -331,7 +328,6 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         nonempty_muon = [g for g in muon_groups if cast("Sequence[Tensor]", g["params"])]
         nonempty_adam = [g for g in adamw_groups if cast("Sequence[Tensor]", g["params"])]
         self.batched_muon = batched_muon
-        self.muon_owned_param_ids = None
         self.muon_delta_sink = None
         self.muon = (
             torch.optim.Muon(
@@ -339,7 +335,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 momentum=muon_momentum,
                 nesterov=muon_nesterov,
                 ns_steps=muon_ns_steps,
-                adjust_lr_fn=muon_adjust_lr_fn,
+                adjust_lr_fn="match_rms_adamw",
             )
             if nonempty_muon
             else None
@@ -380,13 +376,11 @@ class HybridMuonAdamW(torch.optim.Optimizer):
                 loss = closure()
         if self.muon is not None:
             if self.batched_muon and all(
-                group["adjust_lr_fn"] == "match_rms_adamw"
-                and all(p.dtype == torch.float32 for p in cast("list[Tensor]", group["params"]))
+                all(p.dtype == torch.float32 for p in cast("list[Tensor]", group["params"]))
                 for group in self.muon.param_groups
             ):
                 _batched_muon_step(
                     self.muon,
-                    owned_param_ids=self.muon_owned_param_ids,
                     delta_sink=self.muon_delta_sink,
                 )
             else:
@@ -499,15 +493,6 @@ def build_model_optimizer(
     )
 
 
-def _mask_below_top_k(scores: Tensor, top_k: int, fill: float) -> Tensor:
-    """Keep strictly the top `top_k` entries per `(B, V)` row and set all others to `fill`."""
-    if top_k <= 0 or top_k >= scores.shape[-1]:
-        return scores
-    top_vals, top_idx = torch.topk(scores, k=top_k, dim=-1)
-    out = torch.full_like(scores, fill)
-    return out.scatter(-1, top_idx, top_vals)
-
-
 def sample_from_probs(
     probs: Tensor,
     *,
@@ -518,10 +503,12 @@ def sample_from_probs(
     """Sample `(B, 1)` next token IDs directly from normalized probabilities (zero `exp`/`log`)."""
     if greedy:
         return probs.argmax(dim=-1, keepdim=True)
-    filtered = _mask_below_top_k(probs, top_k, 0.0)
-    if top_k > 0:
-        filtered = filtered.div(filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12))
-    return torch.multinomial(filtered, num_samples=1, generator=generator)
+    if 0 < top_k < probs.shape[-1]:
+        top_vals, top_idx = torch.topk(probs, k=top_k, dim=-1)
+        norm_vals = top_vals.div(top_vals.sum(dim=-1, keepdim=True).clamp_min(1e-12))
+        sel = torch.multinomial(norm_vals, num_samples=1, generator=generator)
+        return top_idx.gather(-1, sel)
+    return torch.multinomial(probs, num_samples=1, generator=generator)
 
 
 def uncapped_ppl(mean_nll: float) -> float:

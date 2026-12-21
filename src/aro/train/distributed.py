@@ -356,7 +356,7 @@ class Zero1MuonSharder:
             self._rank_entries[owner].append((param_cid, rank_offsets[owner], p))
             rank_offsets[owner] += n
 
-        self._max_owner_numel: int = max(rank_offsets) if rank_offsets else 0
+        self._max_owner_numel: int = max(rank_offsets)
         self._send_bf16: Tensor = torch.empty(
             self._max_owner_numel, device=device, dtype=torch.bfloat16
         )
@@ -364,9 +364,6 @@ class Zero1MuonSharder:
             ctx.world_size * self._max_owner_numel, device=device, dtype=torch.bfloat16
         )
 
-        self.owned_param_ids: frozenset[int] = frozenset(
-            id(p) for _, _, p in self._rank_entries[ctx.rank]
-        )
         self.owned_canonical_ids: frozenset[int] = frozenset(
             param_cid for param_cid, _, _ in self._rank_entries[ctx.rank]
         )
@@ -393,7 +390,6 @@ class Zero1MuonSharder:
 
         # Bind owner-only sharded batched Muon execution onto the optimizer.
         opt.batched_muon = True
-        opt.muon_owned_param_ids = self.owned_param_ids
         opt.muon_delta_sink = self.send_views
 
     @torch.no_grad()
@@ -424,9 +420,7 @@ class Zero1MuonSharder:
         self, raw_opt_state: dict[str, object]
     ) -> dict[str, object]:
         """Keep only locally owned Muon momentum buffers on CPU before GPU `load_state_dict`."""
-        muon_raw = cast("dict[str, object] | None", raw_opt_state.get("muon"))
-        if muon_raw is None:
-            return raw_opt_state
+        muon_raw = cast("dict[str, object]", raw_opt_state["muon"])
         full_state = cast("dict[int, object]", muon_raw.get("state", {}))
         filtered_state = {
             pid: entry for pid, entry in full_state.items() if pid in self.owned_canonical_ids

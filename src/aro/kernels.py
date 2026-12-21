@@ -9,7 +9,7 @@ ATen dispatch auditing (`TorchDispatchMode`):
      without materializing `(B*L, V)` intermediates.
   2. `fused_causal_prefix_rms_scale`: O(L) causal prefix RMS pairwise scale scan.
   3. `try_fused_geom_equiv_block`: register-resident fused `GeometricEquivariantBlock`.
-  4. `try_fused_flash_alg_attention`: staged Hopper causal bipolar algebraic attention.
+  4. `fused_flash_alg_attention`: staged Hopper causal bipolar algebraic attention.
   5. `rational_swiglu_packed` / `try_bf16_rational_ffn`: Horner gate with recomputing backward.
 """
 
@@ -383,12 +383,21 @@ class _BF16RoundKeepFP32Grad(torch.autograd.Function):
 
 
 def document_distances(
-    q: Tensor, k: Tensor | None, starts: Tensor, *, fast_hopper: bool = False
+    q: Tensor,
+    k: Tensor | None,
+    starts: Tensor,
+    *,
+    fast_hopper: bool = False,
+    already_anchored: bool = False,
 ) -> Tensor:
     """Pairwise Gram distances anchored independently per document, keeping FP32 gradients."""
-    anchor = anchor_to_starts(q if k is None else k, starts, time_dim=2).detach()
-    left = (q - anchor).flatten(-2)
-    right = left if k is None else (k - anchor).flatten(-2)
+    if already_anchored:
+        left = q.flatten(-2)
+        right = left if k is None else k.flatten(-2)
+    else:
+        anchor = anchor_to_starts(q if k is None else k, starts, time_dim=2).detach()
+        left = (q - anchor).flatten(-2)
+        right = left if k is None else (k - anchor).flatten(-2)
     if fast_hopper and left.dtype == torch.float32:
         round_fn = cast("Callable[[Tensor], Tensor]", _BF16RoundKeepFP32Grad.apply)
         # Match `_flash_norms`: compute norms from the same BF16-rounded operands as the dot
@@ -506,7 +515,7 @@ def _panel_dot(
         return _bf16_mm(x_mm, e_mm.t()), x_mm
     dot = x.new_empty((x.shape[0], e_mm.shape[-2]))
     if gpu:  # pragma: no cover
-        launch_readout_mm(x_mm, e_mm, dot, trans_b=True, fast_hopper=fast_hopper)
+        launch_readout_mm(x_mm, e_mm, dot, trans_b=True)
     else:
         _ = torch.mm(x_mm.to(x.dtype), e_mm.to(x.dtype).t(), out=dot)
     return dot, x_mm
@@ -558,8 +567,8 @@ def _impl_panel_loss(  # noqa: PLR0913, PLR0914, PLR0917
                 gp[sl] = _bf16_mm(g_mm, e_mm)
                 _ = ge.add_(_bf16_mm(g_mm.t(), x_mm))
             else:
-                launch_readout_mm(g_mm, e_mm, gp[sl], fast_hopper=fast)
-                launch_readout_mm(g_mm, x_mm, ge, trans_a=True, accumulate=True, fast_hopper=fast)
+                launch_readout_mm(g_mm, e_mm, gp[sl])
+                launch_readout_mm(g_mm, x_mm, ge, trans_a=True, accumulate=True)
             del g_mm
         else:
             loss, g, px, ne, ds, gs = _panel_reference(inputs, weight, power)
@@ -767,7 +776,7 @@ def _impl_geom_equiv_block_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
             g1_w.contiguous(),
             g1_b.contiguous(),
             g2_w.contiguous(),
-            res_alpha.reshape(()).contiguous(),
+            res_alpha,
             dg1_2d.contiguous(),
             dg2_2d.contiguous(),
         ),
@@ -832,7 +841,7 @@ def _impl_geom_equiv_block_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
             g1_w.contiguous(),
             g1_b.contiguous(),
             g2_w.contiguous(),
-            res_alpha.reshape(()).contiguous(),
+            res_alpha,
             dg1_2d.contiguous(),
             dg2_2d.contiguous(),
         ),
@@ -942,7 +951,7 @@ def _bwd_geom_equiv_block(  # noqa: PLR0914 # pragma: no cover
         g_g1w,
         g_g1b,
         g_g2w,
-        g_ra.reshape_as(res_alpha),
+        g_ra,
         g_dg1,
         g_dg2,
         None,
@@ -972,11 +981,6 @@ def can_use_geom_block_fusion(x: Tensor, *, num_ch: int, hid_ch: int, dim_n: int
         and hid_ch <= 32
         and dim_n <= 128
     )
-
-
-def can_use_flash_alg_attn(x: Tensor) -> bool:
-    """Return whether `x` is eligible for staged Hopper Flash-Algebraic attention."""
-    return get_flash_alg_attn() and fast_hopper_enabled() and _can_use_triton_fp32_cuda(x) and x.numel() > 0
 
 
 def _geom_block_shapes_valid(  # pragma: no cover
@@ -1079,16 +1083,16 @@ def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
     _record_triton_launch("flash_alg_attn_fwd")
     packed_in = (
         u_c,
-        r_pos.contiguous(),
-        d_scale_m.contiguous(),
+        r_pos,
+        d_scale_m,
         sq_c,
         sk_c,
         sv,
         v_vec,
-        beta.contiguous(),
-        gamma_t.contiguous(),
-        tau.contiguous(),
-        lam_s.contiguous(),
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
     )
     if hopper_staged_shapes(
         int(sv.shape[1]),
@@ -1171,24 +1175,24 @@ def _impl_flash_alg_attn_bwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
 ]:
     _record_triton_launch("flash_alg_attn_bwd")
     packed_saved = (
-        u_c.contiguous(),
-        r_pos.contiguous(),
-        d_scale_m.contiguous(),
-        sq_c.contiguous(),
-        sk_c.contiguous(),
-        sv.contiguous(),
-        v_vec.contiguous(),
-        beta.contiguous(),
-        gamma_t.contiguous(),
-        tau.contiguous(),
-        lam_s.contiguous(),
-        s_agg.contiguous(),
-        v_agg.contiguous(),
-        mean_d.contiguous(),
-        mean_d2.contiguous(),
-        z_out.contiguous(),
-        d_min.contiguous(),
-        k_min.contiguous(),
+        u_c,
+        r_pos,
+        d_scale_m,
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
+        beta,
+        gamma_t,
+        tau,
+        lam_s,
+        s_agg,
+        v_agg,
+        mean_d,
+        mean_d2,
+        z_out,
+        d_min,
+        k_min,
     )
     packed_grads = (g_s_agg.contiguous(), g_v_agg.contiguous(), g_md.contiguous(), g_md2.contiguous())
     if hopper_staged_shapes(
@@ -1310,51 +1314,26 @@ class _FlashAlgAttnFn(torch.autograd.Function):  # pragma: no cover
             if starts_c is None
             else anchor_to_starts(sq, starts_c, time_dim=2).detach()
         )
-        u_16 = u_c.bfloat16().contiguous()
-        sq_16 = (sq - origin).bfloat16().contiguous()
-        sk_16 = (sk - origin).bfloat16().contiguous()
-        sv_16 = sv.bfloat16().contiguous()
-        v_16 = v_vec.bfloat16().contiguous()
-        s_agg, v_agg, mean_d, mean_d2, z_out, d_min, k_min = _OP_FLASH_ALG_ATTN_FWD(
-            u_16,
-            r_pos,
-            d_scale_m,
-            sq_16,
-            sk_16,
-            sv_16,
-            v_16,
-            beta,
-            gamma_t,
-            tau,
-            lam_s,
-            log2_power,
-            starts_c,
+        norm = (
+            u_c.bfloat16().contiguous(),
+            r_pos.contiguous(),
+            d_scale_m.contiguous(),
+            (sq - origin).bfloat16().contiguous(),
+            (sk - origin).bfloat16().contiguous(),
+            sv.bfloat16().contiguous(),
+            v_vec.bfloat16().contiguous(),
+            beta.contiguous(),
+            gamma_t.contiguous(),
+            tau.contiguous(),
+            lam_s.contiguous(),
         )
-        to_save: list[Tensor] = [
-            u_16,
-            r_pos,
-            d_scale_m,
-            sq_16,
-            sk_16,
-            sv_16,
-            v_16,
-            beta,
-            gamma_t,
-            tau,
-            lam_s,
-            s_agg,
-            v_agg,
-            mean_d,
-            mean_d2,
-            z_out,
-            d_min,
-            k_min,
-        ]
+        outs = _OP_FLASH_ALG_ATTN_FWD(*norm, log2_power, starts_c)
+        to_save: list[Tensor] = [*norm, *outs]
         if starts_c is not None:
             to_save.append(starts_c)
         ctx.save_for_backward(*to_save)
         ctx.log2_power = log2_power
-        return s_agg, v_agg, mean_d, mean_d2
+        return outs[0], outs[1], outs[2], outs[3]
 
     @staticmethod
     @override
@@ -1438,69 +1417,31 @@ def can_use_flash_alg_attn_shapes(  # noqa: PLR0913
     d_sv: int,
 ) -> bool:
     """Return whether staged Hopper Flash attention supports `x`'s runtime mode and head geometry."""
-    return can_use_flash_alg_attn(x) and tiled_flash_alg_attn_shapes(
-        n_heads, int(x.shape[1]), d_u=d_u, d_v=d_v, d_s=d_s, d_sv=d_sv
+    return (
+        get_flash_alg_attn()
+        and fast_hopper_enabled()
+        and _can_use_triton_fp32_cuda(x)
+        and x.numel() > 0
+        and tiled_flash_alg_attn_shapes(
+            n_heads, int(x.shape[1]), d_u=d_u, d_v=d_v, d_s=d_s, d_sv=d_sv
+        )
     )
 
 
-def _flash_alg_shapes_valid(  # noqa: PLR0911, PLR0914 # pragma: no cover
-    geom_inputs: tuple[Tensor, Tensor, Tensor, Tensor],
-    scalar_inputs: tuple[Tensor, Tensor, Tensor],
-    head_params: tuple[Tensor, Tensor, Tensor, Tensor],
-    *,
-    log2_power: int,
-) -> bool:
-    u_c, r_pos, d_scale_m, v_vec = geom_inputs
-    sq, sk, sv = scalar_inputs
-    beta, gamma_t, tau, lam_s_scaled = head_params
-    if log2_power < 0 or d_scale_m.ndim != 3:
-        return False
-    if any(t.ndim != 4 for t in (u_c, sq, sk, sv, v_vec)):
-        return False
-    bsz, h_m, seq_len, d_u = u_c.shape
-    n_heads = int(sq.shape[1])
-    if n_heads != 2 * h_m:
-        return False
-    lead = (bsz, n_heads, seq_len)
-    if d_scale_m.shape != (bsz, h_m, seq_len) or sk.shape != sq.shape:
-        return False
-    if any(t.shape[:3] != lead for t in (sq, sv, v_vec)):
-        return False
-    if any(t.shape != (n_heads,) for t in (beta, gamma_t, tau, lam_s_scaled)):
-        return False
-    return r_pos.shape == (h_m, d_u) and tiled_flash_alg_attn_shapes(
-        n_heads,
-        seq_len,
-        d_u=d_u,
-        d_v=int(v_vec.shape[-1]),
-        d_s=int(sq.shape[-1]),
-        d_sv=int(sv.shape[-1]),
-    )
-
-
-def try_fused_flash_alg_attention(
+def fused_flash_alg_attention(
     geom_inputs: tuple[Tensor, Tensor, Tensor, Tensor],
     scalar_inputs: tuple[Tensor, Tensor, Tensor],
     head_params: tuple[Tensor, Tensor, Tensor, Tensor],
     *,
     log2_power: int,
     starts: Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor] | None:
-    """Run staged Hopper causal bipolar algebraic attention on aligned mixed shapes."""
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:  # pragma: no cover
+    """Run staged/tiled Hopper Flash-Algebraic attention assuming caller validated shapes/dtypes."""
     u_c, r_pos, d_scale_m, v_vec = geom_inputs
     sq, sk, sv = scalar_inputs
     beta, gamma_t, tau, lam_s_scaled = head_params
-    if not can_use_flash_alg_attn(u_c) or not _flash_alg_shapes_valid(
-        geom_inputs, scalar_inputs, head_params, log2_power=log2_power
-    ):
-        return None
-    if not all(  # pragma: no cover
-        t.device == u_c.device and t.dtype == torch.float32
-        for t in (r_pos, d_scale_m, sq, sk, sv, v_vec, beta, gamma_t, tau, lam_s_scaled)
-    ):
-        return None
-    apply_fn = cast("Callable[..., tuple[Tensor, Tensor, Tensor, Tensor]]", _FlashAlgAttnFn.apply)  # pragma: no cover
-    return apply_fn(  # pragma: no cover
+    apply_fn = cast("Callable[..., tuple[Tensor, Tensor, Tensor, Tensor]]", _FlashAlgAttnFn.apply)
+    return apply_fn(
         u_c,
         r_pos,
         d_scale_m,

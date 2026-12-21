@@ -131,32 +131,31 @@ def test_training_record_action_mask_prefix_and_strict_parser() -> None:  # noqa
     # Strict parser rejects duplicate JSON keys, extra envelope fields, trailing IDs, empty content/think.
     bt = _byte_table(tok)
     dup_ids = [TOOL_CALL_OPEN_ID, *tok.encode('{"id":"c0","id":"c1","name":"lookup","arguments":{}}', add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
-    assert parse_assistant_turn_ids(dup_ids, bt, strict=True).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids(dup_ids, bt).stop_reason == "invalid_control"
     extra_ids = [TOOL_CALL_OPEN_ID, *tok.encode('{"id":"c0","name":"lookup","arguments":{},"extra":1}', add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
-    assert parse_assistant_turn_ids(extra_ids, bt, strict=True).stop_reason == "invalid_control"
-    assert parse_assistant_turn_ids(extra_ids, bt, strict=False).stop_reason == "im_end"
+    assert parse_assistant_turn_ids(extra_ids, bt).stop_reason == "invalid_control"
     good_call_ids = [TOOL_CALL_OPEN_ID, *tok.encode('{"id":"c0","name":"lookup","arguments":{}}', add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
-    assert parse_assistant_turn_ids(good_call_ids, bt, strict=True).stop_reason == "im_end"
-    assert parse_assistant_turn_ids([*good_call_ids, 40], bt, strict=True).stop_reason == "invalid_control"
-    assert parse_assistant_turn_ids([THINK_OPEN_ID, THINK_CLOSE_ID, IM_END_ID], bt, strict=True).stop_reason == "invalid_control"
-    assert parse_assistant_turn_ids([IM_END_ID], bt, strict=True).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids(good_call_ids, bt).stop_reason == "im_end"
+    assert parse_assistant_turn_ids([*good_call_ids, 40], bt).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids([THINK_OPEN_ID, THINK_CLOSE_ID, IM_END_ID], bt).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids([IM_END_ID], bt).stop_reason == "invalid_control"
     # Unpaired UTF-16 surrogate and deeply nested JSON fail closed inside strict parser (Round 3 #19).
     surr_call = [TOOL_CALL_OPEN_ID, *tok.encode('{"id":"\\ud800","name":"lookup","arguments":{}}', add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
-    assert parse_assistant_turn_ids(surr_call, bt, strict=True).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids(surr_call, bt).stop_reason == "invalid_control"
     deep_call = [TOOL_CALL_OPEN_ID, *tok.encode('{"id":"c0","name":"lookup","arguments":' + '{"a":' * 36 + "1" + "}" * 36 + "}", add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
-    assert parse_assistant_turn_ids(deep_call, bt, strict=True).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids(deep_call, bt).stop_reason == "invalid_control"
     # True byte-level decoding round-trips multi-byte UTF-8 (`東京`) and rejects lone invalid byte 0xC3!
     true_bt = token_id_byte_table(tok)
     tokyo_ids = tok.encode("東京", add_special_tokens=False).ids
-    parsed_utf8 = parse_assistant_turn_ids([*tokyo_ids, IM_END_ID], true_bt, strict=True)
+    parsed_utf8 = parse_assistant_turn_ids([*tokyo_ids, IM_END_ID], true_bt)
     assert parsed_utf8.stop_reason == "im_end"
     assert parsed_utf8.content == "東京"
     lone_c3_id = next(i for i, b in enumerate(true_bt) if b == b"\xc3")
-    assert parse_assistant_turn_ids([lone_c3_id, IM_END_ID], true_bt, strict=True).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids([lone_c3_id, IM_END_ID], true_bt).stop_reason == "invalid_control"
     bad_bt = [*bt, b"\xff\xfe"]
     bad_tid = len(bt)
-    assert parse_assistant_turn_ids([bad_tid, IM_END_ID], bad_bt, strict=True).stop_reason == "invalid_control"
-    assert parse_assistant_turn_ids([THINK_OPEN_ID, bad_tid, THINK_CLOSE_ID, IM_END_ID], bad_bt, strict=True).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids([bad_tid, IM_END_ID], bad_bt).stop_reason == "invalid_control"
+    assert parse_assistant_turn_ids([THINK_OPEN_ID, bad_tid, THINK_CLOSE_ID, IM_END_ID], bad_bt).stop_reason == "invalid_control"
 
 
 def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915

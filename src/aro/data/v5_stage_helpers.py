@@ -9,22 +9,25 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
-from aro.data.chat_format import ChatConversation, canonical_json
+from aro.data.chat_format import (
+    ChatConversation,
+    _dumps_canonical_validated,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+)
 from aro.data.scaling_corpus import atomic_write_json
 from aro.data.sota_corpus import ExactDocDeduplicator, canonicalize_url
 from aro.data.v5_packer import LengthIndexedFillerPool, PackableRecord
 
 if TYPE_CHECKING:
+    from collections.abc import Set as AbstractSet
     from pathlib import Path
 
 SPLIT_TO_U8: dict[str, int] = {"train": 0, "dev": 1, "final": 2, "long": 3}
-U8_TO_SPLIT: tuple[str, ...] = ("train", "dev", "final", "long")
 KIND_TO_U8: dict[str, int] = {
     "raw": 0,
     "chat": 1,
@@ -72,11 +75,11 @@ def conv_firewall_text(conv: ChatConversation) -> str:
         if t.think:
             parts.append(t.think)
         for decl in t.tools:
-            parts.append(canonical_json(decl.to_wire_dict()))
+            parts.append(_dumps_canonical_validated(decl.to_wire_dict()))
         for call in t.tool_calls:
-            parts.append(canonical_json(call.to_wire_dict()))
+            parts.append(_dumps_canonical_validated(call.to_wire_dict()))
         for resp in t.tool_responses:
-            parts.append(canonical_json(resp.to_wire_dict()))
+            parts.append(_dumps_canonical_validated(resp.to_wire_dict()))
     return "\n".join(parts)
 
 
@@ -174,6 +177,8 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
     Closes each memory-mapped shard explicitly in a `finally:` block so no open mmap handles
     survive across Modal volume commits/reloads.
     """
+    want_split_u8 = SPLIT_TO_U8[want_split] if want_split is not None else None
+    want_kind_u8 = KIND_TO_U8[want_kind] if want_kind is not None else None
     for s_idx in range(start_shard, len(stage_dirs)):
         sdir = stage_dirs[s_idx]
         len_file = sdir / "lengths.u32"
@@ -185,8 +190,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
             continue
         lengths = cast("list[int]", lengths_arr.tolist())
         digests = (sdir / "digests.bin").read_bytes()
-        group_file = sdir / "group_digests.bin"
-        groups = group_file.read_bytes() if group_file.is_file() else digests
+        groups = (sdir / "group_digests.bin").read_bytes()
         rend_file = sdir / "rendered_digests.bin"
         rendered = rend_file.read_bytes() if (rend_file.is_file() and rend_file.stat().st_size > 0) else None
         splits = (sdir / "splits.u8").read_bytes()
@@ -197,28 +201,28 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
             for idx in range(doc_start, len(lengths)):
                 doc_len = lengths[idx]
                 end = off + doc_len
-                d_digest = digests[idx * 16 : (idx + 1) * 16]
-                g_digest = groups[idx * 16 : (idx + 1) * 16]
-                r_digest = rendered[idx * 16 : (idx + 1) * 16] if rendered is not None else None
-                sp_str = U8_TO_SPLIT[splits[idx]]
-                k_str = U8_TO_KIND[kinds[idx]]
                 lbl_len = doc_len + 1
                 off = end
                 if cursor_out is not None:
                     cursor_out[0] = s_idx
                     cursor_out[1] = idx + 1
-                if want_split is not None and sp_str != want_split:
+                if want_split_u8 is not None and splits[idx] != want_split_u8:
                     continue
-                if want_kind is not None and k_str != want_kind:
+                k_code = kinds[idx]
+                if want_kind_u8 is not None and k_code != want_kind_u8:
                     continue
                 if lbl_len < min_label_len:
                     continue
                 if max_label_len is not None and lbl_len > max_label_len:
                     continue
+                dig_off = idx * 16
+                d_digest = digests[dig_off : dig_off + 16]
                 if d_digest in blocked_content:
                     continue
+                g_digest = groups[dig_off : dig_off + 16]
                 if blocked_groups is not None and g_digest in blocked_groups:
                     continue
+                r_digest = rendered[dig_off : dig_off + 16] if rendered is not None else None
                 if blocked_rendered and r_digest is not None and r_digest in blocked_rendered:
                     continue
                 yield StagedCandidate(
@@ -227,7 +231,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
                         parent_id=d_digest.hex(),
                         body_ids=np.array(tokens_mm[end - doc_len : end], dtype="<u2", copy=True),
                         atomic=atomic,
-                        kind=k_str,
+                        kind=U8_TO_KIND[k_code],
                     ),
                     content_digest=d_digest,
                     group_digest=g_digest,
@@ -255,31 +259,23 @@ def collect_held_out_summary(stage_dirs: Sequence[Path]) -> HeldOutDigestSummary
         splits_f = sdir / "splits.u8"
         if splits_f.is_file() and splits_f.stat().st_size > 0:
             splits = splits_f.read_bytes()
-            digests_f = sdir / "digests.bin"
-            digests = digests_f.read_bytes() if (digests_f.is_file() and digests_f.stat().st_size > 0) else None
-            group_f = sdir / "group_digests.bin"
-            groups = (
-                group_f.read_bytes()
-                if (group_f.is_file() and group_f.stat().st_size > 0)
-                else digests
-            )
+            digests = (sdir / "digests.bin").read_bytes()
+            groups = (sdir / "group_digests.bin").read_bytes()
             rend_f = sdir / "rendered_digests.bin"
             rendered = rend_f.read_bytes() if (rend_f.is_file() and rend_f.stat().st_size > 0) else None
             for idx, sp_code in enumerate(splits):
                 if sp_code == 0:
                     continue
                 off = idx * 16
-                if digests is not None:
-                    c_b = digests[off : off + 16]
-                    held_content.add(c_b)
-                    staged_eval_content.add(c_b)
-                if groups is not None:
-                    g_b = groups[off : off + 16]
-                    held_groups.add(g_b)
-                    if sp_code == 1:
-                        dev_eval_groups.add(g_b)
-                    elif sp_code == 2:
-                        final_eval_groups.add(g_b)
+                c_b = digests[off : off + 16]
+                held_content.add(c_b)
+                staged_eval_content.add(c_b)
+                g_b = groups[off : off + 16]
+                held_groups.add(g_b)
+                if sp_code == 1:
+                    dev_eval_groups.add(g_b)
+                elif sp_code == 2:
+                    final_eval_groups.add(g_b)
                 if rendered is not None:
                     r_b = rendered[off : off + 16]
                     held_rendered.add(r_b)
@@ -308,9 +304,9 @@ def load_digest_set(path: Path) -> set[bytes]:
     return {raw[off : off + 16] for off in range(0, len(raw), 16)}
 
 
-def write_digest_set(path: Path, digests: Iterable[bytes]) -> str:
+def write_digest_set(path: Path, digests: AbstractSet[bytes]) -> str:
     """Atomically write sorted unique 16-byte digests to `path` and return its SHA-256."""
-    unique = sorted(set(digests))
+    unique = sorted(digests)
     for d in unique:
         if len(d) != 16:
             raise ValueError(f"Expected 16-byte digest, got {len(d)} bytes")
@@ -376,6 +372,7 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
         frozenset(dedup_group_sources) if dedup_group_sources is not None else frozenset()
     )
     counts: dict[int, int] = {}
+    full_buckets = 0
     retained: list[PackableRecord] = []
     reserved_by_source: dict[str, int] = dict.fromkeys(stage_dirs_by_source, 0)
     target_distinct = max_label_len - min_label_len + 1
@@ -416,13 +413,16 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
                     if group_by_parent_id_out is not None:
                         group_by_parent_id_out[cand.record.parent_id] = cand.group_digest
                 retained.append(cand.record)
-                counts[k] = counts.get(k, 0) + 1
+                new_cnt = counts.get(k, 0) + 1
+                counts[k] = new_cnt
+                if new_cnt == per_len_cap:
+                    full_buckets += 1
                 reserved_by_source[raw_src] += k
             if scanned >= max_docs_per_source:
                 break
             if src_cap is not None and reserved_by_source[raw_src] >= src_cap:
                 break
-            if len(counts) >= target_distinct and all(v >= per_len_cap for v in counts.values()):
+            if full_buckets >= target_distinct:
                 break
 
     refill_cursors: dict[str, list[int]] = {raw_src: [0, 0] for raw_src in stage_dirs_by_source}
@@ -497,20 +497,21 @@ def census_staged_predicate(  # noqa: PLR0912, PLR0913, PLR0914
     local_seen_groups: set[bytes] = seen_groups_out if seen_groups_out is not None else set()
     total_labels = 0
     total_docs = 0
+    want_split_u8 = SPLIT_TO_U8[want_split]
+    want_kind_u8 = KIND_TO_U8[want_kind]
     for sdir in stage_dirs:
         len_file = sdir / "lengths.u32"
         if not len_file.is_file() or len_file.stat().st_size == 0:
             continue
         lengths = cast("list[int]", np.fromfile(len_file, dtype="<u4").tolist())
         digests = (sdir / "digests.bin").read_bytes()
-        group_file = sdir / "group_digests.bin"
-        groups = group_file.read_bytes() if group_file.is_file() else digests
+        groups = (sdir / "group_digests.bin").read_bytes()
         rend_file = sdir / "rendered_digests.bin"
         rendered = rend_file.read_bytes() if (blocked_rendered and rend_file.is_file()) else None
         splits = (sdir / "splits.u8").read_bytes()
         kinds = (sdir / "kinds.u8").read_bytes()
         for idx, doc_len in enumerate(lengths):
-            if U8_TO_SPLIT[splits[idx]] != want_split or U8_TO_KIND[kinds[idx]] != want_kind:
+            if splits[idx] != want_split_u8 or kinds[idx] != want_kind_u8:
                 continue
             lbl_len = doc_len + 1
             if lbl_len < min_label_len:
@@ -547,7 +548,7 @@ def write_stage_receipt(
     """Write a build-spec- and upstream-dependency-bound stage receipt with output file sizes."""
     file_sizes = {name: p.stat().st_size for name, p in sorted(output_files.items())}
     full: dict[str, object] = {
-        **dict(payload),
+        **payload,
         "build_spec_sha256": build_spec_sha256,
         "upstream_hashes": dict(sorted((upstream_hashes or {}).items())),
         "output_sizes": file_sizes,
@@ -705,9 +706,8 @@ def mix_raw_eval_docs_with_accounting(
     def _gen() -> Iterator[np.ndarray]:
         iters = {k: iter(v) for k, v in docs_by_src.items() if v}
         while iters:
-            active = list(iters.keys())
             best = min(
-                active,
+                iters,
                 key=lambda k: (realized[k] / float(max(1, ppm[k])), -ppm[k], k),
             )
             nxt = next(iters[best], None)

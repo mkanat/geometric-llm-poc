@@ -13,21 +13,21 @@ from aro import _hopper_fp8, _triton_attn, _triton_geom, _triton_ops, kernels  #
 from aro.geometry import (
     alg_gap_nll,
     alg_gap_weights,
-    channel_pairwise_dist_sq,
     random_orthogonal,
     safe_sqrt,
     vocab_d2_hat,
 )
 from aro.kernels import (
     aro_runtime_mode,
+    can_use_flash_alg_attn_shapes,
     flash_alg_attn_mode,
     fused_causal_prefix_rms_scale,
+    fused_flash_alg_attention,
     geom_block_fusion_mode,
     get_triton_launch_counts,
     panel_vocab_nll,
     reset_triton_launch_counts,
     triton_kernels_available,
-    try_fused_flash_alg_attention,
 )
 from aro.layers import AROLayerConfig, GeometricEquivariantBlock, MetricGapAttention
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
@@ -42,7 +42,7 @@ from aro.nn_utils import (
     step_optimizer,
 )
 from aro.train.train_lm import CudaGraphStepRunner
-from tests.invariant_checks import pairwise_rms_scale_oracle
+from tests.invariant_checks import channel_pairwise_dist_sq, pairwise_rms_scale_oracle
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -117,7 +117,7 @@ def _staged_flash_ref(  # noqa: PLR0914
     ]
     d2 = torch.where(valid, sem + time + ls * scalar, 0.0)
     alpha = alg_gap_weights(
-        d2, b, log2_power=log2_power, mask=valid, assume_nonempty_rows=True
+        d2, b, log2_power=log2_power, mask=valid
     )
     s_agg = alpha @ sv_f
     v_agg = alpha @ vec_f - vec_f
@@ -687,29 +687,19 @@ def test_geom_block_collinear_boundary_and_degenerate_translated_sim(  # noqa: P
 def test_flash_alg_attn_strict_causality_tiny_scale_and_shape_checks() -> None:
     """Verify staged Hopper flash strict causality, tiny-scale finite grads, and shape validation."""
     dev = _triton_device()
-    # Shape validation in try_fused_flash_alg_attention must reject mismatched head counts cleanly.
+    # Shape validation in can_use_flash_alg_attn_shapes must reject odd head counts cleanly.
     with kernels.fast_hopper_mode():
-        bad = try_fused_flash_alg_attention(
-            (
-                torch.zeros((1, 2, 64, 256), device=dev),
-                torch.zeros((2, 256), device=dev),
-                torch.ones((1, 2, 64), device=dev),
-                torch.zeros((1, 3, 64, 128), device=dev),
-            ),
-            (
-                torch.zeros((1, 3, 64, 96), device=dev),
-                torch.zeros((1, 3, 64, 96), device=dev),
-                torch.zeros((1, 3, 64, 192), device=dev),
-            ),
-            (
-                torch.ones((3,), device=dev),
-                torch.zeros((3,), device=dev),
-                torch.ones((3,), device=dev),
-                torch.ones((3,), device=dev),
-            ),
-            log2_power=2,
+        assert (
+            can_use_flash_alg_attn_shapes(
+                torch.zeros((1, 64, 8, 32), device=dev),
+                n_heads=3,
+                d_u=256,
+                d_v=128,
+                d_s=96,
+                d_sv=192,
+            )
+            is False
         )
-        assert bad is None
 
     if not _CUDA_TRITON:
         return
@@ -743,14 +733,12 @@ def test_flash_alg_attn_strict_causality_tiny_scale_and_shape_checks() -> None:
         tau = torch.tensor([4.0, 8.0], device=dev, dtype=torch.float32, requires_grad=True)
         lam_s = torch.tensor([1.0, 1.0], device=dev, dtype=torch.float32, requires_grad=True)
         with kernels.fast_hopper_mode():
-            res = try_fused_flash_alg_attention(
+            s_agg, v_agg, md, md2 = fused_flash_alg_attention(
                 (u_c, r_pos, d_scale_m, v_vec),
                 (sq, sk, sv),
                 (beta, gamma_t, tau, lam_s),
                 log2_power=4,
             )
-        assert res is not None
-        s_agg, v_agg, md, md2 = res
         loss = (
             s_agg[:, :, :32].sum()
             + v_agg[:, :, :32].sum()
@@ -991,14 +979,12 @@ def test_fast_hopper_flash_mixed_forward_backward() -> None:  # noqa: PLR0914
 
     fields = [t.float().clone().requires_grad_() for t in (u, q, k, sv, vec)]
     with kernels.fast_hopper_mode():
-        res = try_fused_flash_alg_attention(
+        out = fused_flash_alg_attention(
             (fields[0], r, scale, fields[4]),
             (fields[1], fields[2], fields[3]),
             (beta, gamma, tau, lam),
             log2_power=4,
         )
-    assert res is not None
-    out = res
     assert all(t.dtype == torch.float32 for t in out)
     zero = torch.zeros((), device=dev)
     loss = sum((t[:, :, :30].sum() for t in out), zero)
@@ -1589,10 +1575,9 @@ def test_staged_packed_short_lengths_eod_isolation(seq_len: int, cut: int) -> No
     del poison
     u, r, ds, sq, sk, sv, vv, beta, gamma, tau, lam = _make_inputs()
     with kernels.fast_hopper_mode():
-        res = try_fused_flash_alg_attention(
+        res = fused_flash_alg_attention(
             (u, r, ds, vv), (sq, sk, sv), (beta, gamma, tau, lam), log2_power=4, starts=starts
         )
-    assert res is not None
     s_agg, v_agg, md, md2 = res
     for t in (s_agg, v_agg, md, md2):
         assert torch.isfinite(t).all()
@@ -1608,14 +1593,13 @@ def test_staged_packed_short_lengths_eod_isolation(seq_len: int, cut: int) -> No
     u2[:, :, :cut] += 5.0
     sv2[:, :, :cut] -= 7.0
     with torch.no_grad(), kernels.fast_hopper_mode():
-        res2 = try_fused_flash_alg_attention(
+        res2 = fused_flash_alg_attention(
             (u2, r.detach(), ds.detach(), vv.detach()),
             (sq.detach(), sk.detach(), sv2),
             (beta.detach(), gamma.detach(), tau.detach(), lam.detach()),
             log2_power=4,
             starts=starts,
         )
-    assert res2 is not None
     for a, b in zip(res, res2, strict=True):
         assert torch.equal(a[:, :, cut:], b[:, :, cut:])
 

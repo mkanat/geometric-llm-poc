@@ -588,7 +588,6 @@ def build_local_seed_rows(  # noqa: PLR0914
                 "tools",
                 "local_tools",
                 t_conv,
-                closed_tool_loop=True,
             )
         )
     return rows
@@ -625,7 +624,6 @@ def _build_local_domain_topup_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if scored_acc >= target_scored_tokens:
             break
         code_lang = ""
-        closed_tool = False
         if domain == "reasoning":
             tsk = make_math(seed + seed_base + idx, level=(idx % 3) + 1, request_think=True, split="train")
             conv = tsk.reference_conversation
@@ -652,7 +650,6 @@ def _build_local_domain_topup_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             t_task = w.to_task()
             conv = make_tool_world_reference_conversation(w)
             row_id, group_id, src = t_task.task_id, t_task.group_id, "local_tools"
-            closed_tool = True
         else:
             g_var = _GROUNDED_VARIANTS[idx % 4]
             budget = (256, 256, 4096, 7168)[(idx // 4) % 4] if use_long else 256
@@ -684,7 +681,6 @@ def _build_local_domain_topup_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 source=src,
                 conversation=conv,
                 code_lang=code_lang,
-                closed_tool_loop=closed_tool,
                 body_ids=rendered.record.body_ids,
                 assistant_action_mask=rendered.assistant_action_mask,
             )
@@ -776,9 +772,6 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 pre_mask = rendered.assistant_action_mask
             sft_fps.add(user_fp)
             # Preserve `"reasoning"` distinctly from `"chat"` (`POST_TRAINING.md` §3)!
-            is_closed_tool = spec.domain == "tools" and (
-                not conv.call_only and any(t.role == "tool" for t in conv.turns)
-            )
             rows.append(
                 PostTrainRow(
                     row_id=f"{name}:{idx}",
@@ -787,7 +780,6 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     source=name,
                     conversation=conv,
                     code_lang=code_lang,
-                    closed_tool_loop=is_closed_tool,
                     body_ids=pre_body,
                     assistant_action_mask=pre_mask,
                 )
@@ -1124,7 +1116,6 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         source=row_item.source,
                         conversation=row_item.conversation,
                         code_lang=row_item.code_lang,
-                        closed_tool_loop=row_item.closed_tool_loop,
                         body_ids=rec.record.body_ids,
                         assistant_action_mask=rec.assistant_action_mask,
                     )

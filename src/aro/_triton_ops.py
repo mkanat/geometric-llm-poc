@@ -117,9 +117,9 @@ else:
         @triton.jit
         def _readout_mm_kernel(  # noqa: ANN202, PLR0913, PLR0917
             a, b, out, m, n, k, trans_a: tl.constexpr, trans_b: tl.constexpr,
-            accumulate: tl.constexpr, precision: tl.constexpr,
+            accumulate: tl.constexpr,
         ):
-            # Keep FP32 masters. TF32x3 includes both first-order residual products.
+            # Keep FP32 masters with exact IEEE products.
             i = tl.program_id(0) * 64 + tl.arange(0, 64)
             j = tl.program_id(1) * 64 + tl.arange(0, 64)
             acc = tl.zeros((64, 64), tl.float32)
@@ -129,7 +129,7 @@ else:
                 bj = j[None, :] * k + d[:, None] if trans_b else d[:, None] * n + j[None, :]
                 left = tl.load(a + ai, (i[:, None] < m) & (d[None, :] < k), 0.0)
                 right = tl.load(b + bj, (j[None, :] < n) & (d[:, None] < k), 0.0)
-                acc = tl.dot(left, right, acc, input_precision=precision)
+                acc = tl.dot(left, right, acc, input_precision="ieee")
             offset = i[:, None] * n + j[None, :]
             valid = (i[:, None] < m) & (j[None, :] < n)
             if accumulate:
@@ -1396,7 +1396,7 @@ def pack_readout(x: Tensor, *, fast_hopper: bool) -> Tensor:  # pragma: no cover
 
 def launch_readout_mm(  # noqa: PLR0913 # pragma: no cover
     a: Tensor, b: Tensor, out: Tensor, *, trans_a: bool = False, trans_b: bool = False,
-    accumulate: bool = False, fast_hopper: bool = False,
+    accumulate: bool = False,
 ) -> None:
     """Multiply a bounded readout panel, optionally accumulating into the vocabulary gradient."""
     m, n = out.shape
@@ -1418,7 +1418,7 @@ def launch_readout_mm(  # noqa: PLR0913 # pragma: no cover
         return
     _ = _readout_mm_kernel[(triton.cdiv(m, 64), triton.cdiv(n, 64))](
         a, b, out, m, n, a.shape[0 if trans_a else 1], trans_a, trans_b, accumulate,
-        "tf32x3" if fast_hopper else "ieee", num_stages=2,
+        num_stages=2,
     )
 
 
@@ -1598,8 +1598,6 @@ def launch_geom_equiv_block_fwd(  # noqa: PLR0914 # pragma: no cover
     h_pad = max(16, int(triton.next_power_of_2(hid_ch)))
     n_pad = max(16, int(triton.next_power_of_2(dim_n)))
     mixed = vc_3d.dtype == torch.bfloat16
-    if mixed and h_pad != 16:
-        raise ValueError(f"Mixed geom_equiv_block kernel requires h_pad == 16, got {h_pad}")
     tok_blk = 1 if mixed else 8
     x_out = torch.empty_like(x_3d)
     cos_out = x_3d.new_empty((n_tok, hid_ch))
@@ -1648,8 +1646,6 @@ def launch_geom_equiv_block_bwd(  # noqa: PLR0914 # pragma: no cover
     n_pad = max(16, int(triton.next_power_of_2(dim_n)))
     mixed = vc_3d.dtype == torch.bfloat16
     if mixed:
-        if h_pad != 16:
-            raise ValueError(f"Mixed geom_equiv_block kernel requires h_pad == 16, got {h_pad}")
         c_pad = 16
     # Accumulate four tokens locally to quarter the FP32 parameter partials.
     tok_blk = 4 if mixed else 16
@@ -1824,11 +1820,11 @@ def _precompute_time_tables(
     t = tau[:, None]
     denom = 1.0 + delta / t
     g_delta = g * delta
-    time_tbl = ((g_delta * g_delta) / denom).contiguous()
+    time_tbl = (g_delta * g_delta) / denom
     if not need_grad:
         return time_tbl, time_tbl, time_tbl
-    gt_tbl = ((2.0 * g * delta * delta) / denom).contiguous()
-    dt_tbl = ((time_tbl * delta) / (t * t * denom)).contiguous()
+    gt_tbl = (2.0 * g * delta * delta) / denom
+    dt_tbl = (time_tbl * delta) / (t * t * denom)
     return time_tbl, gt_tbl, dt_tbl
 
 
@@ -1891,8 +1887,8 @@ def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
             beta, lam, time_tbl, gt_tbl, dt_tbl,
             md[sl], md2[sl], z[sl], d_min[sl], k_min[sl],
             gw, c[sl], gm[sl], gm2[sl], gsem, gs_bwd, gw_bwd, rows, z.numel(),
-            z if starts is None else starts[sl],
-            starts is not None, heads, length, power, backward is not None,
+            z if packed is None else packed,
+            packed is not None, heads, length, power, backward is not None,
             num_warps=2, enable_fp_fusion=True,
         )
         if backward is not None:
@@ -2039,7 +2035,6 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     ) = saved
     g_s_agg, g_v_agg, g_md, g_md2 = grads
     bsz, n_heads, seq_len, d_sv = sv.shape
-    starts_c = _validate_staged_inputs(u_c, sq_c, sk_c, sv, v_vec, starts)
     if bsz == 0:
         return (
             beta.new_empty(u_c.shape),
@@ -2087,7 +2082,7 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
             gs_scaled, g_v_agg, gv_scaled, g_md, g_md2, c_row,
             g_u_q, g_u_k, g_sq, g_sk, g_sv, g_v_vec, params, cols,
         ),
-        starts=starts_c,
+        starts=starts,
         d_min=d_min,
         k_min=k_min,
     )

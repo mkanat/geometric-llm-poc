@@ -115,6 +115,7 @@ py_test(
     size = "small",
     srcs = ["test_geometry.py"],
     deps = [
+        ":invariant_checks",
         "//src/aro:geometry",
         "@pypi//pytest",
         "@pypi//torch",
@@ -588,7 +589,10 @@ py_library(
     name = "tiny_corpus",
     srcs = ["tiny_corpus.py"],
     deps = [
-        "//src/aro/data:sota_corpus",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/data:v5_packer",
+        "//src/aro/data:v5_recipe",
         "@pypi//numpy",
         "@pypi//tokenizers",
     ],

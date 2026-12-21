@@ -15,7 +15,7 @@ from aro.train.posttrain_losses import (
     advantages,
     masked_nll,
     pair_loss,
-    policy_loss,
+    selected_policy_loss,
 )
 
 
@@ -72,7 +72,7 @@ def test_forward_action_log_probs_fp64_parity_and_chunking() -> None:  # noqa: P
     # Exact FP64 gradient parity vs gathered full `model.forward(x)`.
     params = tuple(model.parameters())
     full_diff = model.forward(x).gather(-1, y.unsqueeze(-1)).squeeze(-1)
-    loss_ref = masked_nll(full_diff, mask).numerator
+    loss_ref = masked_nll(full_diff[mask]).numerator
     grads_ref = torch.autograd.grad(loss_ref, params)
 
     lp_sel_grad = model.forward_action_log_probs(x, y, mask, chunk_size=2)
@@ -147,12 +147,12 @@ def test_masked_nll_and_preference_losses() -> None:  # noqa: PLR0914
     """Verify uneven masks, pair swap, identical pair, chosen anchor, and SimPO vs DPO vs dpo-mean."""
     lp = torch.tensor([[-1.0, -2.0, -3.0], [-4.0, -0.5, -1.5]], dtype=torch.float64, requires_grad=True)
     m = torch.tensor([[1, 0, 1], [0, 0, 0]], dtype=torch.bool)
-    res = masked_nll(lp, m)
+    res = masked_nll(lp[m])
     assert res.has_signal is True
     assert float(res.numerator.item()) == pytest.approx(4.0)
     assert float(res.count.item()) == pytest.approx(2.0)
 
-    empty = masked_nll(lp, torch.zeros_like(m))
+    empty = masked_nll(lp[torch.zeros_like(m)])
     assert empty.has_signal is False
     assert float(empty.count.item()) == pytest.approx(0.0)
 
@@ -211,6 +211,26 @@ def test_masked_nll_and_preference_losses() -> None:  # noqa: PLR0914
         _ = pair_loss(PairScores(c_sum, torch.zeros_like(c_cnt), r_sum, r_cnt), None, PairLossConfig())
 
 
+def _dense_policy_loss_ref(  # noqa: PLR0913
+    lp_dense: torch.Tensor,
+    old_lp: torch.Tensor,
+    adv: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    kl_dense: torch.Tensor | None,
+    cfg: PolicyLossConfig,
+) -> tuple[torch.Tensor, float]:
+    m_f = mask.to(lp_dense.dtype)
+    adv_col = adv.to(lp_dense.dtype).unsqueeze(-1)
+    ratio = torch.exp(lp_dense - old_lp.detach().to(lp_dense.dtype))
+    surr = torch.minimum(ratio * adv_col, torch.clamp(ratio, cfg.clip_low, cfg.clip_high) * adv_col)
+    obj = surr - cfg.kl_coeff * kl_dense.to(lp_dense.dtype) if (kl_dense is not None and cfg.kl_coeff > 0.0) else surr
+    if cfg.mode == "dr_grpo":
+        return -(m_f * obj).sum(), float(lp_dense.shape[0] * cfg.action_budget_h)
+    row_means = (m_f * obj).sum(dim=-1) / m_f.sum(dim=-1).clamp_min(1.0)
+    return -row_means.sum(), float(lp_dense.shape[0])
+
+
 def test_advantages_and_policy_loss_clipping_and_fixed_h() -> None:  # noqa: PLR0914
     """Verify Dr. GRPO vs GRPO advantages, both clipping signs, zero-variance skip, KL, and fixed-H scaling."""
     rewards = torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 1.0], dtype=torch.float64)
@@ -227,7 +247,7 @@ def test_advantages_and_policy_loss_clipping_and_fixed_h() -> None:  # noqa: PLR
     adv = torch.tensor([1.0, -1.0], dtype=torch.float64)
     mask = torch.tensor([[True, True, False], [True, False, False]])
     cfg_dr = PolicyLossConfig(mode="dr_grpo", action_budget_h=10, clip_low=0.8, clip_high=1.2)
-    out = policy_loss(lp, old_lp, adv, mask, None, cfg_dr)
+    out = selected_policy_loss(lp[mask], old_lp[mask], adv, mask, None, cfg_dr)
     assert out.has_signal is True
     assert float(out.count.item()) == pytest.approx(20.0)  # B * H = 2 * 10
     assert out.metrics["clip_frac"] == pytest.approx(2.0 / 3.0)
@@ -236,20 +256,39 @@ def test_advantages_and_policy_loss_clipping_and_fixed_h() -> None:  # noqa: PLR
 
     # GRPO per-trajectory normalization vs fixed-H.
     cfg_grpo = PolicyLossConfig(mode="grpo", action_budget_h=10)
-    out_grpo = policy_loss(lp, old_lp, adv, mask, None, cfg_grpo)
+    out_grpo = selected_policy_loss(lp[mask], old_lp[mask], adv, mask, None, cfg_grpo)
     assert float(out_grpo.count.item()) == pytest.approx(2.0)
 
     # Zero-variance unregularized batch has `has_signal=False`; adding KL gives signal.
     zero_adv = torch.zeros(2, dtype=torch.float64)
-    no_sig = policy_loss(lp, old_lp, zero_adv, mask, None, cfg_dr)
+    no_sig = selected_policy_loss(lp[mask], old_lp[mask], zero_adv, mask, None, cfg_dr)
     assert no_sig.has_signal is False
     kl_t = torch.full_like(lp, 0.2)
-    with_kl = policy_loss(lp, old_lp, zero_adv, mask, kl_t, PolicyLossConfig(kl_coeff=0.05, action_budget_h=10))
+    with_kl = selected_policy_loss(
+        lp[mask], old_lp[mask], zero_adv, mask, kl_t[mask], PolicyLossConfig(kl_coeff=0.05, action_budget_h=10)
+    )
     assert with_kl.has_signal is True
     assert float(with_kl.numerator.item()) == pytest.approx(0.05 * 0.2 * 3.0)
 
-    # Empty mask & config guards.
-    assert policy_loss(lp, old_lp, adv, torch.zeros_like(mask), None, cfg_dr).has_signal is False
+    # Exact FP64 parity between compact `selected_policy_loss` and a dense `(B, T)` reference.
+    for mode_cfg in (cfg_dr, cfg_grpo, PolicyLossConfig(mode="dr_grpo", action_budget_h=10, kl_coeff=0.05), PolicyLossConfig(mode="grpo", action_budget_h=10, kl_coeff=0.05)):
+        lp_d = lp.detach().clone().requires_grad_()
+        lp_s = lp.detach()[mask].clone().requires_grad_()
+        kl_use = kl_t if mode_cfg.kl_coeff > 0.0 else None
+        ref_num, ref_cnt = _dense_policy_loss_ref(lp_d, old_lp, adv, mask, kl_dense=kl_use, cfg=mode_cfg)
+        out_sel = selected_policy_loss(
+            lp_s, old_lp[mask], adv, mask, None if kl_use is None else kl_use[mask], mode_cfg
+        )
+        torch.testing.assert_close(out_sel.numerator, ref_num, atol=1e-12, rtol=1e-12)
+        assert float(out_sel.count.item()) == pytest.approx(ref_cnt)
+        assert out_sel.has_signal is True
+        g_dense = torch.autograd.grad(ref_num, lp_d)[0][mask]
+        g_sel = torch.autograd.grad(out_sel.numerator, lp_s)[0]
+        torch.testing.assert_close(g_sel, g_dense, atol=1e-12, rtol=1e-12)
+    empty_m = torch.zeros_like(mask)
+    assert selected_policy_loss(lp[empty_m], old_lp[empty_m], adv, empty_m, None, cfg_dr).has_signal is False
+
+    # Config guards.
     with pytest.raises(ValueError, match="action_budget_h"):
         _ = PolicyLossConfig(action_budget_h=0)
     with pytest.raises(ValueError, match="Clipping range"):

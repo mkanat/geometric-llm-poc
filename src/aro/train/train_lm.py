@@ -7,7 +7,7 @@ import json
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast, final
+from typing import TYPE_CHECKING, cast, final
 
 import torch
 
@@ -24,46 +24,12 @@ if TYPE_CHECKING:
     from aro.spec_parsing import ModelKind
 
 
-def load_token_tensor(path: Path, *, token_dtype: str | None = None) -> Tensor:
-    """Map an integer split, falling back to the historical uint16 format for unversioned data."""
-    manifest = path.parent / "manifest.json"
-    if token_dtype is None and manifest.is_file():
-        raw = cast("dict[str, object]", json.loads(manifest.read_text(encoding="utf-8")))
-        token_dtype = str(raw.get("token_dtype", "uint16"))
-    sidecar = path.with_suffix(path.suffix + ".dtype")
-    if token_dtype is None and sidecar.is_file():
-        token_dtype = sidecar.read_text(encoding="ascii").strip()
-    if token_dtype not in {None, "uint16", "uint32"}:
-        raise ValueError(f"Unsupported token dtype {token_dtype}")
-    dtype = torch.uint32 if token_dtype == "uint32" else torch.uint16  # noqa: S105
-    n_tokens, remainder = divmod(path.stat().st_size, dtype.itemsize)
+def load_token_tensor(path: Path) -> Tensor:
+    """Memory-map a `uint16` token split."""
+    n_tokens, remainder = divmod(path.stat().st_size, torch.uint16.itemsize)
     if remainder:
         raise ValueError(f"Truncated token file {path}")
-    return torch.from_file(str(path), shared=False, size=n_tokens, dtype=dtype)
-
-
-def next_packed_batch(
-    data: Tensor,
-    cursor: int,
-    batch_size: int,
-    seq_len: int,
-) -> tuple[Tensor, Tensor, int]:
-    """Read deterministic sequential non-overlapping `(batch_size, seq_len)` windows from `data`."""
-    total = data.shape[0]
-    needed = batch_size * seq_len + 1
-    if total < needed:
-        raise ValueError(f"Packed dataset has {total} tokens, need at least {needed}")
-    step_span = batch_size * seq_len
-    start = cursor % total
-    if start + needed <= total:
-        flat = data[start : start + needed].to(torch.long)
-    else:
-        first = data[start:total].to(torch.long)
-        rem = needed - first.shape[0]
-        flat = torch.cat([first, data[:rem].to(torch.long)], dim=0)
-    xb = flat[:-1].view(batch_size, seq_len)
-    yb = flat[1:].view(batch_size, seq_len)
-    return xb, yb, cursor + step_span
+    return torch.from_file(str(path), shared=False, size=n_tokens, dtype=torch.uint16)
 
 
 def next_strided_packed_batch(
@@ -147,7 +113,7 @@ class BlockManifest:
 
     def __post_init__(self) -> None:
         """Check the immutable manifest chain and fixed stream geometry."""
-        if not isinstance(cast("object", self.blocks), tuple) or not self.blocks:
+        if not self.blocks:
             raise ValueError("Expected a nonempty immutable block sequence")
         first = self.blocks[0]
         previous = None
@@ -232,7 +198,7 @@ class StridedBlockReader:
             with path.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != block.binary_sha256:
                     raise ValueError(f"Block {block_id} SHA-256 mismatch")
-            data = load_token_tensor(path, token_dtype="uint16")  # noqa: S106
+            data = load_token_tensor(path)
             if block_id and int(data[0]) != 0:
                 raise ValueError("Appended block must begin with EOD, never resume a truncated document")
             self._mapped[block_id] = data
@@ -264,31 +230,6 @@ class StridedBlockReader:
             storage_offset=int(data.storage_offset()) + first_row * stride + local * length,
         ).to(torch.long)
         return windows[:, :-1], windows[:, 1:]
-
-
-def build_step_microbatches(
-    data: Tensor,
-    cursor: int,
-    batch_shape: tuple[int, int, int],
-    *,
-    reader_mode: Literal["contiguous", "strided"] = "strided",
-) -> tuple[list[tuple[Tensor, Tensor]], int]:
-    """Construct the exact effective batch at `cursor` and split into `grad_accum_steps` microbatches."""
-    microbatch_size, grad_accum_steps, seq_len = batch_shape
-    eff_batch = microbatch_size * grad_accum_steps
-    if reader_mode == "strided":
-        strided_step = cursor // (eff_batch * seq_len)
-        xb_all, yb_all, next_cur = next_strided_packed_batch(data, strided_step, eff_batch, seq_len)
-    else:
-        xb_all, yb_all, next_cur = next_packed_batch(data, cursor, eff_batch, seq_len)
-    microbatches = [
-        (
-            xb_all[i * microbatch_size : (i + 1) * microbatch_size],
-            yb_all[i * microbatch_size : (i + 1) * microbatch_size],
-        )
-        for i in range(grad_accum_steps)
-    ]
-    return microbatches, next_cur
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,28 +323,28 @@ def exact_masked_text_bpb(  # noqa: PLR0913, PLR0914
     try:
         dev = module_device(model)
         byte_lut = torch.tensor(list(byte_lengths), device=dev, dtype=torch.int64)
-        excl_mask_lut = torch.zeros(len(byte_lengths), device=dev, dtype=torch.bool)
         for tid in excluded_ids:
             if 0 <= tid < len(byte_lengths):
-                excl_mask_lut[tid] = True
+                byte_lut[tid] = 0
         total_nll_t = torch.zeros((), device=dev, dtype=torch.float64)
         total_bytes_t = torch.zeros((), device=dev, dtype=torch.int64)
         total_targets_t = torch.zeros((), device=dev, dtype=torch.int64)
-        cursor = 0
+        step_span = batch_size * seq_len
         with model.eager_mode():
-            for batch_idx in range(n_batches):
-                xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
-                if world_size > 1 and (batch_idx % world_size) != rank:
-                    continue
+            for batch_idx in range(rank, n_batches, world_size):
+                flat = data[batch_idx * step_span : (batch_idx + 1) * step_span + 1].to(torch.long)
+                xb = flat[:-1].view(batch_size, seq_len)
+                yb = flat[1:].view(batch_size, seq_len)
                 for row0 in range(0, batch_size, sub_b):
                     xb_dev = xb[row0 : row0 + sub_b].to(dev)
                     yb_dev = yb[row0 : row0 + sub_b].to(dev)
                     tok_nll = model.forward_token_nll(
                         xb_dev, yb_dev, max_chunk_tokens=max_eval_tokens
                     ).to(torch.float64)
-                    keep = (~excl_mask_lut[yb_dev]) & (byte_lut[yb_dev] > 0)
+                    yb_bytes = byte_lut[yb_dev]
+                    keep = yb_bytes > 0
                     total_nll_t += torch.where(keep, tok_nll, 0.0).sum()
-                    total_bytes_t += torch.where(keep, byte_lut[yb_dev], 0).sum()
+                    total_bytes_t += yb_bytes.sum()
                     total_targets_t += keep.sum()
         # Single host synchronization for all three scalar accumulators via packed 3-element tensor.
         packed = torch.stack(
@@ -433,44 +374,6 @@ def exact_masked_text_bpb(  # noqa: PLR0913, PLR0914
             scored_targets=total_targets,
             scored_utf8_bytes=total_bytes,
         )
-    finally:
-        _ = model.train(was_training)
-
-
-@torch.no_grad()
-def packed_dev_nll(  # noqa: PLR0913
-    model: AROLanguageModel,
-    data: Tensor,
-    *,
-    n_batches: int,
-    batch_size: int,
-    seq_len: int,
-    rank: int = 0,
-    world_size: int = 1,
-    reduce_fn: Callable[[Tensor], Tensor] | None = None,
-) -> float:
-    """Mean NLL over the first `n_batches` sequential packed windows, with one host sync.
-
-    Accumulates in FP64 on the model's device (or model dtype on single rank) and leaves
-    `model.training` unchanged.
-    """
-    was_training = model.training
-    _ = model.eval()
-    try:
-        dev = module_device(model)
-        accum_dtype = torch.float64 if world_size > 1 else next(model.parameters()).dtype
-        total = torch.zeros((), device=dev, dtype=accum_dtype)
-        cursor = 0
-        with model.eager_mode():
-            for batch_idx in range(n_batches):
-                xb, yb, cursor = next_packed_batch(data, cursor, batch_size, seq_len)
-                if world_size > 1 and (batch_idx % world_size) != rank:
-                    continue
-                loss = model.forward_loss(xb.to(dev), yb.to(dev))
-                total += loss.detach().to(accum_dtype)
-        if reduce_fn is not None:
-            total = reduce_fn(total)
-        return float(total.item()) / float(n_batches)
     finally:
         _ = model.train(was_training)
 

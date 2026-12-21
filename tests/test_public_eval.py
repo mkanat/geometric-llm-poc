@@ -72,10 +72,9 @@ def _fake_hf(
     rows: Sequence[dict[str, object]],
 ) -> Callable[..., Sequence[dict[str, object]]]:
     def _load(
-        _path: str, _name: str | None = None, *, split: str, revision: str | None = None
+        _path: str, _name: str | None = None, *, split: str, revision: str
     ) -> Sequence[dict[str, object]]:
         del split
-        assert revision is not None
         assert len(revision) == 40
         return rows
 
@@ -319,7 +318,12 @@ def test_load_strict_fp32_master_roundtrip_and_sha(
 ) -> None:
     ckpt_path = tmp_path / "master.pt"
     torch.save(
-        {"model_cfg": asdict(model.cfg), "state_dict": model.state_dict()}, ckpt_path
+        {
+            "model_kind": "aro",
+            "model_cfg": asdict(model.cfg),
+            "state_dict": model.state_dict(),
+        },
+        ckpt_path,
     )
     good_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
     loaded, meta = pe.load_strict_fp32_master(
@@ -348,12 +352,12 @@ def test_load_strict_fp32_master_rejects_non_fp32_or_nonfinite_weights(
     path = tmp_path / "bad.pt"
     fp32_state = cast("dict[str, torch.Tensor]", model.state_dict())
     fp64_state = {k: v.double() for k, v in fp32_state.items()}
-    torch.save({"model_cfg": cfg, "state_dict": fp64_state}, path)
+    torch.save({"model_kind": "aro", "model_cfg": cfg, "state_dict": fp64_state}, path)
     with pytest.raises(ValueError, match="non-FP32"):
         _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
     state = dict(fp32_state)
     state["token_emb"] = torch.full_like(state["token_emb"], float("nan"))
-    torch.save({"model_cfg": cfg, "state_dict": state}, path)
+    torch.save({"model_kind": "aro", "model_cfg": cfg, "state_dict": state}, path)
     with pytest.raises(ValueError, match="nonfinite"):
         _ = pe.load_strict_fp32_master(path, "", torch.device("cpu"))
     torch.save({"model_kind": "gpt", "model_cfg": cfg, "state_dict": state}, path)
@@ -493,17 +497,24 @@ def test_task_cache_commits_once_and_detects_corruption(
 
 
 def test_pg19_requires_tokenizer_provenance(tmp_path: Path) -> None:
-    path = tmp_path / "long_docs.json"
+    path = tmp_path / "pg19_eval.json"
     items = [{"token_ids": [1, 2, 3]}]
-    _ = path.write_text(json.dumps(items))
-    with pytest.raises(ValueError, match="tokenizer_sha256"):
+    _ = path.write_text(json.dumps(items), encoding="utf-8")
+    with pytest.raises(TypeError, match="JSON object"):
         _ = pe.load_pg19_eval(path, "hash")
-    _ = (tmp_path / "manifest.json").write_text(
-        json.dumps({"tokenizer_sha256": "hash"})
+    raw_bytes = json.dumps({"tokenizer_sha256": "hash", "docs": items}).encode("utf-8")
+    _ = path.write_bytes(raw_bytes)
+    assert pe.load_pg19_eval(path, "hash") == (
+        items,
+        hashlib.sha256(raw_bytes).hexdigest(),
     )
-    assert pe.load_pg19_eval(path, "hash") == (items, pe.stable_digest(items))
     with pytest.raises(ValueError, match="tokenizer_sha256"):
         _ = pe.load_pg19_eval(path, "other")
+    _ = path.write_text(
+        json.dumps({"tokenizer_sha256": "hash", "docs": []}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="no documents"):
+        _ = pe.load_pg19_eval(path, "hash")
 
 
 def test_predictions_out_captures_choice_lambada_and_long_lm(

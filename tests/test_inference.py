@@ -11,7 +11,6 @@ from aro.geometry import random_orthogonal
 from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, lm_log_probs
 from aro.nn_utils import sample_from_probs, seed_all
-from aro.train.public_eval import build_eval_session
 from tests.invariant_checks import audit_pure_forward_ops
 
 
@@ -193,7 +192,8 @@ def test_compiled_backbone_and_compiled_decode_parity() -> None:
         ref_probs = model.forward_pure_probs(ids)
         ref_lps = lm_log_probs(model, ids)
 
-    session = build_eval_session(model, compile_backbone=True)
+    session = StaticInferenceSession(model)
+    session.compile_backbone_for_eval()
     assert (
         float(
             (session.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])

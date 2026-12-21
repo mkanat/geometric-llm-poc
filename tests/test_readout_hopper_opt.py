@@ -40,9 +40,9 @@ def test_compensated_panel_products() -> None:
     xp = ops.pack_readout(x, fast_hopper=True)
     ep = ops.pack_readout(e, fast_hopper=True)
     gp = ops.pack_readout(g, fast_hopper=True)
-    ops.launch_readout_mm(xp, ep, dot, trans_b=True, fast_hopper=True)
-    ops.launch_readout_mm(gp, ep, dx, fast_hopper=True)
-    ops.launch_readout_mm(gp, xp, de, trans_a=True, accumulate=True, fast_hopper=True)
+    ops.launch_readout_mm(xp, ep, dot, trans_b=True)
+    ops.launch_readout_mm(gp, ep, dx)
+    ops.launch_readout_mm(gp, xp, de, trans_a=True, accumulate=True)
     for actual, ref in ((dot, x @ e.T), (dx, g @ e), (de, 1 + g.T @ x)):
         # The interpreter truncates BF16 conversions. Both paths should
         # recover substantially more precision than a single BF16 product.

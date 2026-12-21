@@ -132,8 +132,8 @@ from aro.train.public_eval import evaluate_capability_panel, load_pg19_eval
 from aro.train.scaling_runner import (
     ScalingJobSpec,
     dev_eval_shape,
-    load_sharded_replay_prefix_sums,
     prepare_segment_runtime,
+    replay_prefix_sums_from_blocks,
     run_scaling_segment,
 )
 from aro.train.sota_717m import (
@@ -300,7 +300,6 @@ def test_p0_13_stage_receipt_and_fail_closed_exact_vocab(tmp_path: Path) -> None
             tok_dir,
             vocab_size=4096,
             special_tokens=V5_SPECIAL_TOKENS,
-            pretokenizer_style="v5_qwen",
             require_exact_vocab=True,
         )
     assert not (tok_dir / "tokenizer_report.json").exists()
@@ -399,20 +398,12 @@ def test_p0_09_p0_10_p0_11_exact_raw_gap_proportional_mixer_and_budget_exact_rep
         rec = next(mixer)
         mixer.record_committed(rec)
         if step in {100, 500, 1_000}:
+            committed_total = sum(mixer.committed_by_source.values())
             for k, tgt in targets.items():
-                actual_share = mixer.committed_by_source[k] / float(mixer.committed_total)
+                actual_share = mixer.committed_by_source[k] / float(committed_total)
                 expected_share = tgt / 100_000.0
                 assert abs(actual_share - expected_share) < 0.02
-    # Premature source exhaustion raises loudly (both immediately with defer=False and at verify_final_exhaustion).
-    short_mixer_imm = ProportionalRawMixer(
-        {"fw": 10_000, "dclm": 10_000},
-        {"fw": iter([PackableRecord("fw", "x0", (40,) * 99, atomic=False)]), "dclm": iter([PackableRecord("dclm", "y0", (40,) * 99, atomic=False)])},
-        defer_exhaustion_check=False,
-    )
-    _ = next(short_mixer_imm)
-    _ = next(short_mixer_imm)
-    with pytest.raises(RuntimeError, match="exhausted prematurely"):
-        _ = next(short_mixer_imm)
+    # Premature source exhaustion raises loudly at verify_final_exhaustion.
     short_mixer = ProportionalRawMixer(
         {"fw": 10_000, "dclm": 10_000},
         {"fw": iter([PackableRecord("fw", "x0", (40,) * 99, atomic=False)]), "dclm": iter([PackableRecord("dclm", "y0", (40,) * 99, atomic=False)])},
@@ -497,13 +488,20 @@ def test_p0_07_long_raw_gate_and_tool_loop_kind_gate() -> None:
     rich_le = dict.fromkeys(V5_LONG_EXT_PPM, 10_000_000)
     le_plan = plan_feasible_phase_quotas("long_extension", 1_000_000, V5_LONG_EXT_PPM, rich_le)
     assert sum(le_plan.feasible_targets.values()) == 1_000_000
-    assert accept_code_document("fn main() {}", "mit", require_license=True, language="Rust", allowed_languages=V5_CODE_LANGUAGES)
-    assert not accept_code_document("<html></html>", "mit", require_license=True, language="HTML", allowed_languages=V5_CODE_LANGUAGES)
+    assert accept_code_document("fn main() {}", "mit", language="Rust", allowed_languages=V5_CODE_LANGUAGES)
+    assert not accept_code_document("<html></html>", "mit", language="HTML", allowed_languages=V5_CODE_LANGUAGES)
 
-    # Post-pack composition gate catches missing tool_loop placements.
+    # Post-pack composition gate catches missing placements and missing tool_loop placements.
     plan = plan_feasible_phase_quotas("main", 1_000_000, V5_MAIN_PPM, rich_main)
-    with pytest.raises(ValueError, match="zero kind=='tool_loop'"):
+    with pytest.raises(ValueError, match="placement sum"):
         _ = verify_packed_phase_composition(plan, plan.feasible_targets, [])
+    non_loop_pls = [
+        AtomicPlacement(0, 0, 0, 1, cnt, s, f"p_{s}", "chat")
+        for s, cnt in plan.feasible_targets.items()
+        if s in V5_SOURCE_CAPABILITY_CLASS and cnt > 0
+    ]
+    with pytest.raises(ValueError, match="zero kind=='tool_loop'"):
+        _ = verify_packed_phase_composition(plan, plan.feasible_targets, non_loop_pls)
 
 
 # ---------------------------------------------------------------------------
@@ -557,6 +555,7 @@ def _build_certified_tiny_v5_release(root: Path) -> tuple[str, Tokenizer]:  # no
         "schema": "sota_v5",
         "preset_name": "tiny_v5",
         "recipe_sha256": recipe_sha,
+        "seed": 42,
         "vocab_size": 384,
         "eod_token_id": EOD_ID,
         "tokenizer_sha256": tok_sha,
@@ -1543,26 +1542,15 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
         min_label_len=65, max_label_len=150, per_len_cap=10, max_docs_per_source=1,
     )
     assert fp_cap.total_docs == 1
-    # scaling_runner: v5 corpus missing token_byte_lengths.bin rejected in prepare_segment_runtime!
+    # scaling_runner: v5 corpus with mismatched token_byte_lengths.bin length rejected in prepare_segment_runtime!
     d_v5m = tmp_path / "sr_miss_bt"
     c_v5m = d_v5m / "tiny_v5"
     _ = _build_certified_tiny_v5_release(c_v5m)
-    # Use a v4-style manifest (strip all v5 markers & COMPLETE.json) with bad byte table length -> hits len != vocab check!
-    m_v4 = cast("dict[str, object]", json.loads((c_v5m / "manifest.json").read_text(encoding="utf-8")))
-    for v5k in (
-        "schema",
-        "byte_table_sha256",
-        "manifest_root_sha256",
-        "formatter_version",
-        "dev_capability_panel",
-        "final_capability_panel",
-        "pg19_eval_panel",
-    ):
-        _ = m_v4.pop(v5k, None)
-    m_v4["preset_name"] = "legacy_v4_tiny"
-    (c_v5m / "COMPLETE.json").unlink(missing_ok=True)
-    _ = (c_v5m / "manifest.json").write_text(json.dumps(m_v4), encoding="utf-8")
-    _ = (c_v5m / "token_byte_lengths.bin").write_bytes(b"\x01\x00" * 10)
+    short_bt = c_v5m / "token_byte_lengths.bin"
+    _ = short_bt.write_bytes(b"\x01\x00" * 10)
+    m_bt = cast("dict[str, object]", json.loads((c_v5m / "manifest.json").read_text(encoding="utf-8")))
+    m_bt["byte_table_sha256"] = sha256_file(short_bt)
+    _ = (c_v5m / "manifest.json").write_text(json.dumps(m_bt), encoding="utf-8")
     with pytest.raises(ValueError, match=r"token_byte_lengths\.bin length"):
         _ = prepare_segment_runtime(sp_sr, data_root=d_v5m, device="cpu")
     sw_spec = make_717m_phase_spec(
@@ -1597,10 +1585,9 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     rich_le2 = dict.fromkeys(V5_LONG_EXT_PPM, 10_000_000)
     le_short = plan_feasible_phase_quotas("long_extension", 1_000_000, V5_LONG_EXT_PPM, {**rich_le2, "openthoughts": 50_000})
     assert sum(le_short.feasible_targets.values()) == 1_000_000
-    # Cover v5_stage_helpers: iter_staged_candidates with missing group_digests.bin fallback + want_split filter!
+    # Cover v5_stage_helpers: iter_staged_candidates & census_staged_predicate with want_split & length filters!
     sdir_nogrp = tmp_path / "nogrp"
     _write_staged_shard(sdir_nogrp, [([40] * 10, hashlib.blake2b(b"ng0", digest_size=16).digest(), hashlib.blake2b(b"ng0", digest_size=16).digest(), "dev", "raw")])
-    (sdir_nogrp / "group_digests.bin").unlink()
     assert len(list(iter_staged_candidates([sdir_nogrp], "fw", blocked_content=set(), want_split="train"))) == 0
     assert len(list(iter_staged_candidates([sdir_nogrp], "fw", blocked_content=set(), want_split="dev"))) == 1
     assert census_staged_predicate([sdir_nogrp], blocked_content=set(), blocked_groups=set(), want_split="dev") == (11, 1)
@@ -1659,11 +1646,11 @@ def test_loop3_p0_a_p1_b_github_code_schema_and_spdx_parser() -> None:
     assert spdx_expression_is_permissive("EPL-2.0") is False
     assert spdx_expression_is_permissive("MIT AND GPL-3.0-only") is False
     assert not accept_code_document(
-        "// SPDX-License-Identifier: MPL-2.0\nint x = 1;\n", "mit", require_license=True,
+        "// SPDX-License-Identifier: MPL-2.0\nint x = 1;\n", "mit",
         language="C", allowed_languages=V5_CODE_LANGUAGES,
     )
     assert not accept_code_document(
-        "// SPDX-License-Identifier: EPL-2.0\nclass A {}\n", "mit", require_license=True,
+        "// SPDX-License-Identifier: EPL-2.0\nclass A {}\n", "mit",
         language="Java", allowed_languages=V5_CODE_LANGUAGES,
     )
 
@@ -1852,8 +1839,7 @@ def test_loop3_manifest_long_ext_resume_and_eval(tmp_path: Path) -> None:  # noq
             "replay_by_update": {"3999": 1_000_000},
         }
     )
-    _ = (b_dir / "main" / "blocks.json").write_text(json.dumps(blks_json), encoding="utf-8")
-    pref = load_sharded_replay_prefix_sums(b_dir, "main/blocks.json")
+    pref = replay_prefix_sums_from_blocks(blks_json)
     assert 500 * 65_536 - pref[500] == 32_768_000
     assert 288_000 * 65_536 - pref[288_000] == 18_873_368_000
 
@@ -1938,16 +1924,16 @@ def test_loop3_branch_coverage_all_new_guards(tmp_path: Path, monkeypatch: pytes
     with pytest.raises(ValueError, match="Corrupt 16-byte digest"):
         _ = load_digest_set(bad_dig)
     with pytest.raises(ValueError, match="Expected 16-byte digest"):
-        _ = write_digest_set(tmp_path / "bad_len.bin", [b"123"])
+        _ = write_digest_set(tmp_path / "bad_len.bin", {b"123"})
     d0 = hashlib.blake2b(b"d0", digest_size=16).digest()
     d1 = hashlib.blake2b(b"d1", digest_size=16).digest()
     g0 = hashlib.blake2b(b"g0", digest_size=16).digest()
-    _ = write_digest_set(tmp_path / "ok_dig.bin", [d0, d1])
+    _ = write_digest_set(tmp_path / "ok_dig.bin", {d0, d1})
     assert load_digest_set(tmp_path / "ok_dig.bin") == {d0, d1}
     ov_dir = tmp_path / "ov_shard"
     ov_dir.mkdir()
-    _ = write_digest_set(ov_dir / "overflow_held_content.bin", [d0])
-    _ = write_digest_set(ov_dir / "overflow_held_groups.bin", [g0])
+    _ = write_digest_set(ov_dir / "overflow_held_content.bin", {d0})
+    _ = write_digest_set(ov_dir / "overflow_held_groups.bin", {g0})
     ov_held = collect_held_out_summary([ov_dir])
     assert d0 in ov_held.held_content
     assert g0 in ov_held.held_groups
@@ -2050,8 +2036,6 @@ def test_loop3_branch_coverage_all_new_guards(tmp_path: Path, monkeypatch: pytes
     m_ev = AROLanguageModel(cfg_m)
     with pytest.raises(ValueError, match="middle_mask length mismatch"):
         _ = evaluate_capability_panel(m_ev, [{"kind": "fim_psm", "body_ids": [40] * 4, "control_mask": [False] * 4, "assistant_payload_mask": [True] * 4, "middle_mask": [True]}])
-    with pytest.raises(ValueError, match="missing scorable required kinds"):
-        _ = evaluate_capability_panel(m_ev, [{"kind": "chat", "body_ids": [40] * 4, "control_mask": [False] * 4, "assistant_payload_mask": [True] * 4}], required_kinds=("fim_psm",))
 
     good_vocab = {tok: i for i, tok in enumerate(V5_SPECIAL_TOKENS)}
     for i in range(len(V5_SPECIAL_TOKENS), 49_152):
@@ -2368,6 +2352,8 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
     rd_ev = rendered_conv_digest(c1)
     rd_ov = hashlib.blake2b(b"ov_rend", digest_size=16).digest()
     _ = (rd_dir / "splits.u8").write_bytes(bytes([SPLIT_TO_U8["train"], SPLIT_TO_U8["dev"]]))
+    _ = (rd_dir / "digests.bin").write_bytes(rd_tr + rd_ev)
+    _ = (rd_dir / "group_digests.bin").write_bytes(rd_tr + rd_ev)
     _ = (rd_dir / "rendered_digests.bin").write_bytes(rd_tr + rd_ev)
     _ = (rd_dir / "overflow_held_rendered.bin").write_bytes(rd_ov)
     held_rd = collect_held_out_summary([rd_dir]).held_rendered
@@ -2597,7 +2583,7 @@ def test_loop4_functional_regressions(tmp_path: Path) -> None:  # noqa: PLR0914,
     arch_sm, sched_sm = resolve_717m_preset("717m_smoke")
     sp_le_sm = make_717m_phase_spec(arch_sm, sched_sm, run_name="pr", corpus_subdir="scaling_v5/smoke_v5/b01", phase="long_extension")
     assert dev_eval_shape(sp_le_sm) == (16, 1)
-    assert len(_compute_probe_manifest_sha256(sp_le_sm, man_c)) == 64
+    assert len(_compute_probe_manifest_sha256(sp_le_sm, man_c, dev_byte_table_sha256="a" * 64)) == 64
 
     # 5. Eval helpers: chunked exact_masked_text_bpb, fim_psm missing middle_mask, _score_single_task lambada.
     cfg_obj = AROLMConfig.from_dict(cfg_c)
@@ -2676,7 +2662,7 @@ def test_loop4_functional_regressions(tmp_path: Path) -> None:  # noqa: PLR0914,
     non_v5_dir.mkdir()
     _ = atomic_write_json(non_v5_dir / "manifest.json", {"schema": "sota_v4", "vocab_size": 384})
     with pytest.raises(ValueError, match="Expected schema=='sota_v5'"):
-        _ = verify_corpus_manifest(non_v5_dir, phase="main", require_schema="sota_v5")
+        _ = verify_corpus_manifest(non_v5_dir, phase="main")
 
 
 def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
@@ -2752,8 +2738,8 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
             min_closed_tool_loop_len_by_source={"local_loops": 600},
             min_record_len_by_source={"local_loops": 100},
         )
-    assert accept_code_document("// SPDX-License-Identifier:\nint main() { return 0; }\n", "mit", require_license=True) is False
-    assert accept_code_document("int main() { return 0; }\n// SPDX-License-Identifier:", "mit", require_license=True) is False
+    assert accept_code_document("// SPDX-License-Identifier:\nint main() { return 0; }\n", "mit") is False
+    assert accept_code_document("int main() { return 0; }\n// SPDX-License-Identifier:", "mit") is False
 
     # 3. Zero-cap filler pool never pulls on refill (`P0-1`).
     z_dir = tmp_path / "zero_cap_stage"

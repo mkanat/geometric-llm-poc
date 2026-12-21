@@ -64,7 +64,6 @@ def single_gpu_spec(gpu: str) -> str:
 
 
 EXPECTED_717M_C8_PARAMS = 717_923_913
-EXPECTED_V5_EOD_ID = 0
 LOCKED_EVAL_CASES_PER_DOMAIN = 128
 LOCKED_GROUNDED_EVAL_CASES = 256
 LOCKED_EVAL_SANDBOX_USD = 0.25
@@ -751,7 +750,7 @@ def estimate(  # noqa: PLR0914, PLR0915
     )
     if pref_h > 0.0 and plan.pref_method in {"dpo", "dpo-mean"}:
         # Sharded forward-only reference cache scoring adds ~1/3 of a training pass across world_size.
-        pref_h += (plan.pref_positions * _frac("pref")) / (r.pref_pos_per_s * 3.0 * plan.world_size * 3600.0)
+        pref_h *= 4.0 / 3.0
     rl_f = _frac("rl")
     rl_h = (
         (plan.rl_rollouts * plan.rl_mean_gen_tokens * rl_f)
@@ -889,15 +888,10 @@ def admit(
     )
 
 
-def resolve_long_extension_spec(  # noqa: PLR0913
+def resolve_long_extension_spec(
     plan: PostTrainSpec,
     *,
     run_name: str,
-    corpus_subdir: str = "scaling_v5/sota_v5_21b/b01",
-    peak_lr: float | None = None,
-    fp8_mode: Literal["off", "safe"] = "safe",
-    schedule_name: Literal["smoke", "7b", "21b"] = "21b",
-    global_batch_tokens: int = DEFAULT_LONG_EXT_GLOBAL_BATCH,
     resume_training_config: Mapping[str, object] | None = None,
     require_resume_config: bool = False,
     resume_step: int | None = None,
@@ -929,13 +923,13 @@ def resolve_long_extension_spec(  # noqa: PLR0913
         validate_v5_c8_parent_contract(
             saved.model_cfg,
             num_params=EXPECTED_717M_C8_PARAMS,
-            expected_max_seq_len=int(str(saved.model_cfg.get("max_seq_len", 2048))),
+            expected_max_seq_len=None,
         )
         c8 = ARCH_717M_SPECS["c8"]
         eff_batch = saved.microbatch_size * saved.grad_accum_steps * saved.seq_len
         base_spec = make_717m_phase_spec(
             c8,
-            SCHEDULE_717M_SPECS[schedule_name],
+            SCHEDULE_717M_SPECS["21b"],
             run_name=run_name,
             corpus_subdir=saved.corpus_subdir,
             phase="long_extension",
@@ -967,17 +961,17 @@ def resolve_long_extension_spec(  # noqa: PLR0913
 
     return make_717m_phase_spec(
         ARCH_717M_SPECS["c8"],
-        SCHEDULE_717M_SPECS[schedule_name],
+        SCHEDULE_717M_SPECS["21b"],
         run_name=run_name,
-        corpus_subdir=corpus_subdir,
+        corpus_subdir="scaling_v5/sota_v5_21b/b01",
         phase="long_extension",
         optimizer="muon_adamw",
-        fp8_mode=fp8_mode,
+        fp8_mode="safe",
         gpu=plan.gpu,
-        global_batch_tokens=global_batch_tokens,
+        global_batch_tokens=DEFAULT_LONG_EXT_GLOBAL_BATCH,
         resume_from=plan.extension_resume,
         reset_data_cursor=True,
-        peak_lr=0.0 if peak_lr is None else peak_lr,
+        peak_lr=0.0,
     )
 
 

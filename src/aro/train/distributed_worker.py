@@ -91,7 +91,7 @@ def main() -> None:
             cast("dict[str, object]", json.loads(args.spec.read_text(encoding="utf-8")))
         )
         with portable_compile_cache_scope(
-            spec, args.output_root, torch.device(dev_str), save_on_miss=ctx.is_primary
+            spec, args.output_root, dev_str, save_on_miss=ctx.is_primary
         ):
             result = run_scaling_segment(
                 spec,

@@ -13,7 +13,6 @@ from aro import _hopper_fp8, _triton_attn, _triton_geom, _triton_ops, kernels  #
 from aro.geometry import (
     alg_gap_nll,
     build_emergent_spatial_frame,
-    channel_pairwise_dist_sq,
     document_starts,
     frame_role_axes,
     rational_sigmoid,
@@ -38,7 +37,11 @@ from aro.nn_utils import (
     seed_all,
     step_optimizer,
 )
-from tests.invariant_checks import audit_pure_forward_ops, pairwise_rms_scale_oracle
+from tests.invariant_checks import (
+    audit_pure_forward_ops,
+    channel_pairwise_dist_sq,
+    pairwise_rms_scale_oracle,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -230,15 +233,11 @@ def test_fused_cuda_kernels_decline_on_cpu() -> None:
         )
         is None
     )
-    hp = torch.ones(2)
     assert (
-        kernels.try_fused_flash_alg_attention(
-            (torch.randn(2, 1, 9, 16), torch.randn(1, 16), torch.ones(2, 1, 9), torch.randn(2, 2, 9, 16)),
-            (torch.randn(2, 2, 9, 12), torch.randn(2, 2, 9, 12), torch.randn(2, 2, 9, 8)),
-            (hp, hp, hp, hp),
-            log2_power=4,
+        kernels.can_use_flash_alg_attn_shapes(
+            torch.randn(2, 64, 8, 8), n_heads=2, d_u=256, d_v=128, d_s=96, d_sv=192
         )
-        is None
+        is False
     )
 
 

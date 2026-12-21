@@ -407,18 +407,7 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
     assert b_full.trajectories[0].num_turns == 5
     assert b_full.trajectories[0].reward == pytest.approx(1.0)
 
-    # Reject non-unit temperature in on-policy RL collect (#12) & verify global two-minibatch sharding (Round 2 #8).
-    with pytest.raises(ValueError, match=r"temperature=1\.0"):
-        _ = collect(
-            session,
-            [math_t],
-            group_size=1,
-            policy_version=0,
-            tok=tok,
-            byte_table=bt,
-            verifier=lambda _t, _a, _w: (0.0, None),
-            temperature=0.5,
-        )
+    # Verify global two-minibatch sharding (Round 2 #8).
     mixed_tasks: list[Task] = [
         Task(f"t_{i}", f"g_{i}", ("math", "code", "tools", "grounded")[i % 4], math_t.prompt_turns, {}, max_new_tokens=16 + (i % 4) * 8)  # type: ignore[arg-type]
         for i in range(16)

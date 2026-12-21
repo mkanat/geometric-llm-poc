@@ -41,19 +41,24 @@ def _canonical_device(device: torch.device) -> torch.device:
     return device
 
 
-def _graph_capturing(key: tuple[object, ...]) -> bool:
-    """Return whether an eager CUDA lookup of `key` is being recorded into a CUDA graph."""
+def _graph_capturing(device: torch.device) -> bool:
+    """Return whether an eager CUDA lookup on `device` is being recorded into a CUDA graph."""
     return (
         not torch.compiler.is_compiling()
-        and any(isinstance(x, torch.device) and x.type == "cuda" for x in key)
+        and device.type == "cuda"
         and torch.cuda.is_current_stream_capturing()
     )
 
 
-def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -> Tensor:
-    norm_key = tuple(_canonical_device(x) if isinstance(x, torch.device) else x for x in key)
+def _get_static_tensor(
+    key_prefix: tuple[object, ...],
+    device: torch.device,
+    builder: Callable[[torch.device], Tensor],
+) -> Tensor:
+    dev = _canonical_device(device)
+    norm_key = (*key_prefix, dev)
     cached = _STATIC_GEOM_CACHE.get(norm_key)
-    capturing = _graph_capturing(norm_key)
+    capturing = _graph_capturing(dev)
     if capturing:
         _GRAPH_PINNED_KEYS.add(norm_key)
     if cached is not None:
@@ -68,7 +73,7 @@ def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -
         if oldest is not None:
             del _STATIC_GEOM_CACHE[oldest]
     with torch.inference_mode(False), torch.no_grad():  # noqa: FBT003
-        val = builder()
+        val = builder(dev)
     _STATIC_GEOM_CACHE[norm_key] = val
     return val
 
@@ -76,18 +81,29 @@ def _get_static_tensor(key: tuple[object, ...], builder: Callable[[], Tensor]) -
 def cached_eye_bool(seq_len: int, device: torch.device) -> Tensor:
     """Return cached read-only `(seq_len, seq_len)` boolean identity mask."""
     return _get_static_tensor(
-        ("eye_bool", seq_len, device),
-        lambda: torch.eye(seq_len, device=device, dtype=torch.bool),
+        ("eye_bool", seq_len),
+        device,
+        lambda dev: torch.eye(seq_len, device=dev, dtype=torch.bool),
     )
 
 
 def cached_causal_mask(seq_len: int, device: torch.device) -> Tensor:
     """Return cached read-only `(1, 1, seq_len, seq_len)` lower-triangular causal bool mask."""
     return _get_static_tensor(
-        ("causal_mask", seq_len, device),
-        lambda: torch.tril(torch.ones((seq_len, seq_len), device=device, dtype=torch.bool)).view(
+        ("causal_mask", seq_len),
+        device,
+        lambda dev: torch.tril(torch.ones((seq_len, seq_len), device=dev, dtype=torch.bool)).view(
             1, 1, seq_len, seq_len
         ),
+    )
+
+
+def cached_zero_starts(batch: int, seq_len: int, device: torch.device) -> Tensor:
+    """Return cached read-only `(batch, seq_len)` zero int64 document-start indices."""
+    return _get_static_tensor(
+        ("zero_starts", batch, seq_len),
+        device,
+        lambda dev: torch.zeros((batch, seq_len), device=dev, dtype=torch.long),
     )
 
 
@@ -121,16 +137,6 @@ def safe_div(num: Tensor, den: Tensor, min_den: float = 1e-30) -> Tensor:
     mask = den.abs() > min_den
     safe_den = torch.where(mask, den, 1.0)
     return torch.where(mask, num / safe_den, 0.0)
-
-
-def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
-    """Compute exact pairwise squared Frobenius distances for `(..., n, C, N)` points."""
-    work_dtype = work_float_dtype(u.dtype)
-    u_w = (u - u[..., :1, :, :]).flatten(-2).to(work_dtype)
-    sq = (u_w * u_w).sum(dim=-1)
-    gram = torch.matmul(u_w, u_w.transpose(-1, -2))
-    d2 = (sq.unsqueeze(-1) + sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
-    return d2.masked_fill(cached_eye_bool(u.shape[-3], u.device), 0.0)
 
 
 def bipolar_pair_dist_sq(d2_unshifted: Tensor, u: Tensor, r_pos: Tensor) -> Tensor:
@@ -241,9 +247,10 @@ def _embedding_step_deltas(mu_curr: Tensor, rel_curr: Tensor, prev_emb: Tensor) 
     p_rel = p_w - mu_prev
     delta_c = rel_curr - p_rel
     centroid_delta = mu_curr - mu_prev
-    prev_sq = float((p_rel * p_rel).sum().item())
+    p_rel_sq = (p_rel * p_rel).sum(dim=-1, keepdim=True)
+    prev_sq = float(p_rel_sq.sum().item())
     delta_c_sq = float((delta_c * delta_c).sum().item())
-    ref_rms_r = math.sqrt(max(1e-30, float((p_rel * p_rel).sum(dim=-1).mean().item())))
+    ref_rms_r = math.sqrt(max(1e-30, float(p_rel_sq.mean().item())))
     centroid_shift_frac = (
         math.sqrt(float((centroid_delta * centroid_delta).sum(dim=-1).mean().item())) / ref_rms_r
     )
@@ -256,7 +263,7 @@ def _embedding_step_deltas(mu_curr: Tensor, rel_curr: Tensor, prev_emb: Tensor) 
             "signed_radial_delta_frac": 0.0,
             "tangential_update_frac": 0.0,
         }
-    p_norms = safe_sqrt((p_rel * p_rel).sum(dim=-1, keepdim=True))
+    p_norms = safe_sqrt(p_rel_sq)
     p_unit = safe_div(p_rel, p_norms)
     rad_proj = (delta_c * p_unit).sum(dim=-1)
     rad_frac = float((rad_proj * rad_proj).sum().item()) / delta_c_sq
@@ -385,11 +392,11 @@ def time_ruler_matrix(
     """Compute cached 1D straight time ruler distances `|i - j|`."""
     dev = torch.device("cpu") if device is None else torch.device(device)
 
-    def _build() -> Tensor:
-        pos = torch.arange(seq_len, device=dev, dtype=dtype)
+    def _build(d: torch.device) -> Tensor:
+        pos = torch.arange(seq_len, device=d, dtype=dtype)
         return (pos.unsqueeze(1) - pos.unsqueeze(0)).abs()
 
-    return _get_static_tensor(("time_ruler", seq_len, dev, dtype), _build)
+    return _get_static_tensor(("time_ruler", seq_len, dtype), dev, _build)
 
 
 def rational_subquad_tau(raw: Tensor, *, base_scale: float = 256.0) -> Tensor:
@@ -499,14 +506,14 @@ def _scaled_alg_gap(
     scale_param: Tensor,
     *,
     log2_power: int,
-    mask: Tensor | None = None,
+    invalid: Tensor | None = None,
 ) -> tuple[Tensor, float]:
     """Compute `(scaled_gap, power)` with one consistent `gap * (scale / power)` rounding."""
-    d2_for_min = d2.masked_fill(~mask, float("inf")) if mask is not None else d2
+    d2_for_min = d2.masked_fill(invalid, float("inf")) if invalid is not None else d2
     d2_min = d2_for_min.amin(dim=-1, keepdim=True)
     gap = (d2 - d2_min).clamp_min(0.0)
-    if mask is not None:
-        gap = gap.masked_fill(~mask, 0.0)
+    if invalid is not None:
+        gap = gap.masked_fill(invalid, 0.0)
     power = float(1 << log2_power)
     return gap * (scale_param / power), power
 
@@ -555,15 +562,15 @@ def alg_gap_weights(
     *,
     log2_power: int,
     mask: Tensor | None = None,
-    assume_nonempty_rows: bool = False,
 ) -> Tensor:
     """Compute normalized nearest-distance gap algebraic weights (zero `exp`, zero `softmax`)."""
-    scaled_gap, _ = _scaled_alg_gap(d2, beta, log2_power=log2_power, mask=mask)
+    invalid = None if mask is None else ~mask
+    scaled_gap, _ = _scaled_alg_gap(d2, beta, log2_power=log2_power, invalid=invalid)
     weights = repeated_square_inv_pow(1.0 + scaled_gap, log2_power)
-    if mask is not None:
-        weights = weights.masked_fill(~mask, 0.0)
+    if invalid is not None:
+        weights = weights.masked_fill(invalid, 0.0)
     denom = weights.sum(dim=-1, keepdim=True)
-    return weights / denom if (mask is None or assume_nonempty_rows) else safe_div(weights, denom)
+    return weights / denom
 
 
 def alg_gap_log_probs(d2: Tensor, gamma: Tensor, *, log2_power: int) -> Tensor:

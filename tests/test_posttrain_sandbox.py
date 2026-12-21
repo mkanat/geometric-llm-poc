@@ -7,7 +7,7 @@ from typing import cast
 
 import pytest
 
-from aro.train.posttrain_child import execute_python_candidate
+from aro.train import posttrain_child
 from aro.train.posttrain_sandbox import (
     CHILD_RUNNER_SOURCE,
     HANDSHAKE_PREFIX,
@@ -57,6 +57,7 @@ def test_subprocess_child_benign_golden_wrong_timeout_and_errors() -> None:
         SandboxJob("syntax", "python", "def solve(xs:\n", "solve", (([1],),), (1,)),
         SandboxJob("missing", "python", "def other(xs):\n    return 0\n", "solve", (([1],),), (0,)),
         SandboxJob("crash", "python", "def solve(xs):\n    raise RuntimeError('boom')\n", "solve", (([1],),), (0,)),
+        SandboxJob("div_zero", "python", "def solve(x):\n    return 1 // x\n", "solve", ((0,),), (0,)),
         SandboxJob("top_crash", "python", "1 / 0\n", "solve", (([1],),), (0,)),
         SandboxJob("non_json", "python", "def solve(xs):\n    return float('nan')\n", "solve", (([1],),), (0,)),
         SandboxJob("overflow", "python", "def solve(xs):\n    return 'a' * 70000\n", "solve", (([1],),), ("x",)),
@@ -104,6 +105,7 @@ def test_subprocess_child_benign_golden_wrong_timeout_and_errors() -> None:
     assert by_id["syntax"].status == "syntax_error"
     assert by_id["missing"].status == "missing_function"
     assert by_id["crash"].status == "runtime_error"
+    assert by_id["div_zero"].status == "runtime_error"
     assert by_id["top_crash"].status == "runtime_error"
     assert by_id["non_json"].status == "non_json_output"
     assert by_id["overflow"].status == "output_overflow"
@@ -130,14 +132,18 @@ def test_subprocess_child_benign_golden_wrong_timeout_and_errors() -> None:
     assert '"$1"' in cmd[5]
     assert cmd[6:8] == ("--", "aro_child")
     assert cmd[8] == CHILD_RUNNER_SOURCE
+    assert posttrain_child.MAX_OUTPUT_BYTES == MAX_STREAM_BYTES
     assert issubclass(SandboxInfraError, RuntimeError)
 
-    # Direct in-process helper check.
-    assert execute_python_candidate("def f(x): return x + 1", "f", [[2]]) == {
-        "status": "ok",
-        "outputs": [3],
-        "invoked_cases": 1,
-    }
+    # Direct SubprocessSandboxBackend receipt check.
+    raw_ok = backend.run(
+        json.dumps({"nonce": "n1", "language": "python", "code": "def f(x): return x + 1", "function_name": "f", "case_args": [[2]]}).encode("utf-8"),
+        timeout_s=3.0,
+    )
+    assert raw_ok.exit_code == 0
+    lines = raw_ok.stdout.decode("utf-8").splitlines()
+    assert lines[0] == f"{HANDSHAKE_PREFIX}n1"
+    assert json.loads(lines[1]) == {"status": "ok", "outputs": [3], "invoked_cases": 1, "nonce": "n1"}
 
 
 def test_fake_backend_receipt_guards_and_private_expectations() -> None:
@@ -185,11 +191,3 @@ def test_fake_backend_receipt_guards_and_private_expectations() -> None:
     broken = _FakeBackend([(SandboxRawResult(127, b"", b"python not found"), False), (SandboxRawResult(127, b"", b""), False)])
     with pytest.raises(SandboxInfraError, match="qualification failed"):
         qualify_sandbox_backend(broken)
-
-    # In-process candidate error classifications in `execute_python_candidate`.
-    assert execute_python_candidate("def f(:", "f", [[1]])["status"] == "syntax_error"
-    assert execute_python_candidate("raise RuntimeError('boom')", "f", [[1]])["status"] == "runtime_error"
-    assert execute_python_candidate("def other(x): return x", "f", [[1]])["status"] == "missing_function"
-    assert execute_python_candidate("def f(x): return 1 // x", "f", [[0]])["status"] == "runtime_error"
-    assert execute_python_candidate("def f(x): return float('nan')", "f", [[1]])["status"] == "non_json_output"
-    assert execute_python_candidate("def f(x): return 'a' * 70000", "f", [[1]])["status"] == "output_overflow"

@@ -591,7 +591,6 @@ def stage0_check_existing_complete(
             expected_tokenizer_sha256=tok_sha,
             verify_train=True,
             require_complete=True,
-            require_schema="sota_v5",
         )
     return {
         "manifest_root_sha256": str(raw_m["manifest_root_sha256"]),
@@ -828,7 +827,7 @@ def stage2_fit_tokenizer(  # noqa: PLR0914, PLR0915
         parents = 0
         for text, url, repo_name, _path_str, lic, lang in _iter_raw_source_rows(src_key, seed=preset.seed):
             if is_code and not accept_code_document(
-                text, lic, require_license=True, language=lang, allowed_languages=V5_CODE_LANGUAGES
+                text, lic, language=lang, allowed_languages=V5_CODE_LANGUAGES
             ):
                 continue
             if fw.match_task(text) is not None:
@@ -974,7 +973,6 @@ def stage2_fit_tokenizer(  # noqa: PLR0914, PLR0915
         vocab_size=preset.vocab_size,
         max_utf8_bytes=max(preset.tokenizer_fit_bytes, total_actual_bytes),
         special_tokens=V5_SPECIAL_TOKENS,
-        pretokenizer_style="v5_qwen",
         require_exact_vocab=True,
     )
     fit_manifest_path = out_dir / "tokenizer_fit_manifest.json"
@@ -1235,7 +1233,7 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
                 if len(text.encode("utf-8")) < min_doc_len:
                     continue
                 if is_code and not accept_code_document(
-                    text, lic, require_license=True, language=lang, allowed_languages=V5_CODE_LANGUAGES
+                    text, lic, language=lang, allowed_languages=V5_CODE_LANGUAGES
                 ):
                     continue
                 digest, g_key = canonical_raw_cluster_key(
@@ -1882,7 +1880,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             expected_tokenizer_sha256=tok_rep.tokenizer_sha256,
             verify_train=False,
             require_complete=True,
-            require_schema="sota_v5",
         )
         raw_m = cast("dict[str, object]", json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")))
         return {
@@ -2771,7 +2768,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             expected_tokenizer_sha256=tok_rep.tokenizer_sha256,
             verify_train=True,
             require_complete=False,
-            require_schema="sota_v5",
         )
 
     _ = write_v5_complete_marker(out_dir, manifest_fields, root_sha)

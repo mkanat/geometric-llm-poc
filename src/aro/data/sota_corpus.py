@@ -1,20 +1,14 @@
-"""SOTA V=49,152 lossless corpus recipe, benchmark firewall, deduplicator, and sharded packer.
+"""SOTA V=49,152 lossless v5 tokenizer trainer, benchmark firewall, deduplicator, and shard record.
 
 Pure local/CPU module (zero Modal dependency) providing:
-  - `SotaCorpusRecipe`: deterministic, versioned multi-source recipes for `L=512` main
-    pretraining (48% FineWeb-Edu, 32% DCLM, 10% Cosmopedia-v2, 5% FineMath-4plus,
-    5% permissive Python) and `L=2,048` long-context extension (36% long FineWeb-Edu,
-    24% long DCLM, 15% PG-19 train, 5% long Python, 20% fresh main mix).
-  - `train_sota_byte_bpe`: fresh lossless `V=49,152` Byte-BPE with `Digits(individual_digits=True)`,
-    `ByteLevel(add_prefix_space=False, use_regex=True)`, complete 256-byte initial alphabet,
-    and reserved special tokens `("<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|pad|>")`.
-  - `BenchmarkFirewall`: rolling normalized 13-word fingerprint + short-question exact matcher
-    with confirmed substring verification (zero false positives) and per-task rejection counts.
+  - `train_sota_byte_bpe`: fresh lossless `V=49,152` Byte-BPE with Qwen-style `V5_PRETOKENIZER_REGEX`,
+    `ByteLevel(add_prefix_space=False, use_regex=False)`, complete 256-byte initial alphabet,
+    and reserved v5 control tokens (`V5_SPECIAL_TOKENS`).
+  - `BenchmarkFirewall`: rolling normalized 13-word fingerprint + short-question/pair/math/code
+    exact matchers with mmap binary persistence and per-task rejection counts.
   - `ExactDocDeduplicator`: compact 128-bit normalized-text + canonical URL deduplicator
     (preserving case and significant whitespace for code).
-  - `ShardedSplitWriter` & `build_sota_corpus_from_streams`: exact per-token UTF-8 byte
-    accounting, no `.strip()` distortion, `uint16` little-endian `EOD=0` shards compatible
-    with `StridedBlock` / `BlockManifest` (`train_lm.py`).
+  - `SotaShardRecord`: immutable `uint16` shard metadata compatible with `StridedBlock` / `BlockManifest`.
 """
 
 from __future__ import annotations
@@ -27,17 +21,14 @@ import re
 import struct
 import unicodedata
 from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, TypeVar, cast, final
+from typing import TYPE_CHECKING, Protocol, cast, final
 from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
 from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.data.chat_format import V5_PRETOKENIZER_REGEX
+from aro.data.chat_format import V5_PRETOKENIZER_REGEX, V5_SPECIAL_TOKENS
 from aro.data.scaling_corpus import (
-    LongDocumentRecord,
-    PackedSplitStats,
     atomic_write_json,
     collect_exact_utf8_byte_prefix,
     decode_token_ids_to_bytes,
@@ -47,11 +38,12 @@ from aro.data.scaling_corpus import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from pathlib import Path
+
     from numpy.typing import NDArray
 
 type TokenBuffer = Sequence[int] | NDArray[np.uint16]
-_TIds = TypeVar("_TIds", list[int], "NDArray[np.uint16]")
 
 
 class _RustAhoCorasick(Protocol):
@@ -61,15 +53,8 @@ class _RustAhoCorasick(Protocol):
         self, haystack: str, *, overlapping: bool = False
     ) -> list[tuple[int, int, int]]: ...
 
-type DomainKind = Literal["web", "synthetic", "math", "code", "books"]
 
 SOTA_VOCAB_SIZE = 49_152
-SOTA_SPECIAL_TOKENS: tuple[str, ...] = (
-    "<|endoftext|>",  # 0 (EOD)
-    "<|im_start|>",   # 1 (reserved for chat/SFT)
-    "<|im_end|>",     # 2 (reserved for chat/SFT)
-    "<|pad|>",        # 3 (reserved padding)
-)
 SOTA_EOD_TOKEN_ID = 0
 _WS_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
@@ -242,344 +227,35 @@ def spdx_expression_is_permissive(expr: str) -> bool:
     return False
 
 
-@dataclass(frozen=True, slots=True)
-class SotaSourceSpec:
-    """One pinned HuggingFace dataset source inside a SOTA corpus mixture."""
-
-    name: str
-    hf_repo: str
-    hf_config: str | None
-    hf_split: str
-    text_field: str
-    domain: DomainKind
-    share: float
-    url_field: str | None = None
-    license_field: str | None = None
-    repo_field: str | None = None
-    min_tokens: int = 1
-    max_tokens_per_doc: int | None = None
-    hf_revision: str = "main"
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, object]) -> SotaSourceSpec:
-        """Reconstruct a validated `SotaSourceSpec` from a serialized dict."""
-        dom_raw = str(raw["domain"])
-        if dom_raw not in {"web", "synthetic", "math", "code", "books"}:
-            raise ValueError(f"Unsupported domain {dom_raw!r}")
-        domain = cast("DomainKind", dom_raw)
-        hf_cfg = raw.get("hf_config")
-        url_f = raw.get("url_field")
-        lic_f = raw.get("license_field")
-        repo_f = raw.get("repo_field")
-        max_tok = raw.get("max_tokens_per_doc")
-        return cls(
-            name=str(raw["name"]),
-            hf_repo=str(raw["hf_repo"]),
-            hf_config=None if hf_cfg is None else str(hf_cfg),
-            hf_split=str(raw["hf_split"]),
-            text_field=str(raw["text_field"]),
-            domain=domain,
-            share=float(cast("float | int", raw["share"])),
-            url_field=None if url_f is None else str(url_f),
-            license_field=None if lic_f is None else str(lic_f),
-            repo_field=None if repo_f is None else str(repo_f),
-            min_tokens=int(cast("int", raw.get("min_tokens", 1))),
-            max_tokens_per_doc=None if max_tok is None else int(cast("int", max_tok)),
-            hf_revision=str(raw.get("hf_revision", "main")),
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class SotaCorpusRecipe:
-    """Reproducible specification for a two-phase (`L=512` main + `L=2,048` extension) corpus."""
-
-    preset_name: str
-    vocab_size: int
-    main_tokens: int
-    extension_tokens: int
-    dev_tokens: int
-    final_tokens: int
-    long_eval_docs: int
-    long_eval_min_tokens: int
-    shard_tokens: int
-    main_seq_len: int
-    extension_seq_len: int
-    update_tokens: int
-    tokenizer_fit_bytes: int
-    main_sources: tuple[SotaSourceSpec, ...]
-    extension_sources: tuple[SotaSourceSpec, ...]
-    special_tokens: tuple[str, ...] = SOTA_SPECIAL_TOKENS
-    firewall_ngram_words: int = 13
-    eval_holdout_mod: int = 200
-    seed: int = 42
-
-    def __post_init__(self) -> None:
-        """Validate proportions, shard geometry, and EOD token placement."""
-        if not self.special_tokens or self.special_tokens[0] != "<|endoftext|>":
-            raise ValueError("special_tokens[0] must be '<|endoftext|>' (EOD=0)")
-        if self.vocab_size <= len(self.special_tokens) + 256:
-            raise ValueError(f"vocab_size ({self.vocab_size}) too small for lossless Byte-BPE")
-        if self.vocab_size > 65_536:
-            raise ValueError(f"vocab_size ({self.vocab_size}) exceeds uint16 SOTA shard limit (65,536)")
-        if self.update_tokens % self.main_seq_len != 0 or self.update_tokens % self.extension_seq_len != 0:
-            raise ValueError("update_tokens must be divisible by both main_seq_len and extension_seq_len")
-        for label, srcs in (("main", self.main_sources), ("extension", self.extension_sources)):
-            if not srcs:
-                raise ValueError(f"{label}_sources must be non-empty")
-            total = sum(s.share for s in srcs)
-            if abs(total - 1.0) > 1e-6:
-                raise ValueError(f"{label}_sources shares must sum to 1.0, got {total:.6f}")
-
-    def recipe_sha256(self) -> str:
-        """Return a stable 16-hex digest identifying this exact recipe."""
-        blob = json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(blob).hexdigest()[:16]
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, object]) -> SotaCorpusRecipe:
-        """Reconstruct a `SotaCorpusRecipe` from a serialized dict."""
-        main_raw = cast("Sequence[Mapping[str, object]]", raw["main_sources"])
-        ext_raw = cast("Sequence[Mapping[str, object]]", raw["extension_sources"])
-        sp_raw = raw.get("special_tokens")
-        special_tokens = (
-            tuple(str(x) for x in cast("Sequence[object]", sp_raw))
-            if sp_raw is not None
-            else SOTA_SPECIAL_TOKENS
-        )
-        return cls(
-            preset_name=str(raw["preset_name"]),
-            vocab_size=int(cast("int", raw["vocab_size"])),
-            main_tokens=int(cast("int", raw["main_tokens"])),
-            extension_tokens=int(cast("int", raw["extension_tokens"])),
-            dev_tokens=int(cast("int", raw["dev_tokens"])),
-            final_tokens=int(cast("int", raw["final_tokens"])),
-            long_eval_docs=int(cast("int", raw["long_eval_docs"])),
-            long_eval_min_tokens=int(cast("int", raw["long_eval_min_tokens"])),
-            shard_tokens=int(cast("int", raw["shard_tokens"])),
-            main_seq_len=int(cast("int", raw["main_seq_len"])),
-            extension_seq_len=int(cast("int", raw["extension_seq_len"])),
-            update_tokens=int(cast("int", raw["update_tokens"])),
-            tokenizer_fit_bytes=int(cast("int", raw["tokenizer_fit_bytes"])),
-            main_sources=tuple(SotaSourceSpec.from_dict(s) for s in main_raw),
-            extension_sources=tuple(SotaSourceSpec.from_dict(s) for s in ext_raw),
-            special_tokens=special_tokens,
-            firewall_ngram_words=int(cast("int", raw.get("firewall_ngram_words", 13))),
-            eval_holdout_mod=int(cast("int", raw.get("eval_holdout_mod", 200))),
-            seed=int(cast("int", raw.get("seed", 42))),
-        )
-
-
-def default_main_sources() -> tuple[SotaSourceSpec, ...]:
-    """Return the Codex-recommended 5-source main `L=512` pretraining mixture."""
-    return (
-        SotaSourceSpec(
-            name="fineweb_edu",
-            hf_repo="HuggingFaceTB/smollm-corpus",
-            hf_config="fineweb-edu-dedup",
-            hf_split="train",
-            text_field="text",
-            url_field="url",
-            domain="web",
-            share=0.48,
-        ),
-        SotaSourceSpec(
-            name="dclm",
-            hf_repo="mlfoundations/dclm-baseline-1.0-parquet",
-            hf_config=None,
-            hf_split="train",
-            text_field="text",
-            url_field="url",
-            domain="web",
-            share=0.32,
-        ),
-        SotaSourceSpec(
-            name="cosmopedia_v2",
-            hf_repo="HuggingFaceTB/smollm-corpus",
-            hf_config="cosmopedia-v2",
-            hf_split="train",
-            text_field="text",
-            domain="synthetic",
-            share=0.10,
-        ),
-        SotaSourceSpec(
-            name="finemath_4plus",
-            hf_repo="HuggingFaceTB/finemath",
-            hf_config="finemath-4plus",
-            hf_split="train",
-            text_field="text",
-            url_field="url",
-            domain="math",
-            share=0.05,
-        ),
-        SotaSourceSpec(
-            name="codeparrot_python",
-            hf_repo="codeparrot/codeparrot-clean-train",
-            hf_config=None,
-            hf_split="train",
-            text_field="content",
-            license_field="license",
-            repo_field="repo_name",
-            domain="code",
-            share=0.05,
-        ),
-    )
-
-
-def default_extension_sources(*, min_long_tokens: int = 4096) -> tuple[SotaSourceSpec, ...]:
-    """Return the Codex-recommended 5-source `L=2,048` long-context extension mixture."""
-    return (
-        SotaSourceSpec(
-            name="long_fineweb_edu",
-            hf_repo="HuggingFaceTB/smollm-corpus",
-            hf_config="fineweb-edu-dedup",
-            hf_split="train",
-            text_field="text",
-            url_field="url",
-            domain="web",
-            share=0.36,
-            min_tokens=min_long_tokens,
-        ),
-        SotaSourceSpec(
-            name="long_dclm",
-            hf_repo="mlfoundations/dclm-baseline-1.0-parquet",
-            hf_config=None,
-            hf_split="train",
-            text_field="text",
-            url_field="url",
-            domain="web",
-            share=0.24,
-            min_tokens=min_long_tokens,
-        ),
-        SotaSourceSpec(
-            name="pg19_train",
-            hf_repo="emozilla/pg19",
-            hf_config=None,
-            hf_split="train",
-            text_field="text",
-            domain="books",
-            share=0.15,
-            min_tokens=min_long_tokens,
-            max_tokens_per_doc=65_536,
-        ),
-        SotaSourceSpec(
-            name="long_python",
-            hf_repo="codeparrot/codeparrot-clean-train",
-            hf_config=None,
-            hf_split="train",
-            text_field="content",
-            license_field="license",
-            repo_field="repo_name",
-            domain="code",
-            share=0.05,
-            min_tokens=min_long_tokens,
-            max_tokens_per_doc=32_768,
-        ),
-        SotaSourceSpec(
-            name="fresh_main_mix",
-            hf_repo="HuggingFaceTB/smollm-corpus",
-            hf_config="fineweb-edu-dedup",
-            hf_split="train",
-            text_field="text",
-            url_field="url",
-            domain="web",
-            share=0.20,
-            min_tokens=1,
-        ),
-    )
-
-
-def build_sota_recipe(preset: Literal["smoke100m", "sota10b", "sota21b"]) -> SotaCorpusRecipe:
-    """Build a named preset aligned to `65,536`-token updates (`L=512` main, `L=2,048` ext)."""
-    if preset == "smoke100m":
-        return SotaCorpusRecipe(
-            preset_name="smoke100m",
-            vocab_size=SOTA_VOCAB_SIZE,
-            main_tokens=90_000_000,
-            extension_tokens=10_000_000,
-            dev_tokens=2_000_000,
-            final_tokens=2_000_000,
-            long_eval_docs=64,
-            long_eval_min_tokens=2_080,
-            shard_tokens=30_000_000,
-            main_seq_len=512,
-            extension_seq_len=2048,
-            update_tokens=65_536,
-            tokenizer_fit_bytes=64_000_000,
-            main_sources=default_main_sources(),
-            extension_sources=default_extension_sources(min_long_tokens=4096),
-            eval_holdout_mod=40,
-        )
-    if preset == "sota10b":
-        return SotaCorpusRecipe(
-            preset_name="sota10b",
-            vocab_size=SOTA_VOCAB_SIZE,
-            main_tokens=9_437_184_000,
-            extension_tokens=1_048_576_000,
-            dev_tokens=10_000_000,
-            final_tokens=10_000_000,
-            long_eval_docs=2_048,
-            long_eval_min_tokens=2_080,
-            shard_tokens=256_000_000,
-            main_seq_len=512,
-            extension_seq_len=2048,
-            update_tokens=65_536,
-            tokenizer_fit_bytes=500_000_000,
-            main_sources=default_main_sources(),
-            extension_sources=default_extension_sources(min_long_tokens=4096),
-            eval_holdout_mod=40,
-        )
-    return SotaCorpusRecipe(
-        preset_name="sota21b",
-        vocab_size=SOTA_VOCAB_SIZE,
-        main_tokens=18_874_368_000,
-        extension_tokens=2_097_152_000,
-        dev_tokens=10_000_000,
-        final_tokens=10_000_000,
-        long_eval_docs=2_048,
-        long_eval_min_tokens=2_080,
-        shard_tokens=256_000_000,
-        main_seq_len=512,
-        extension_seq_len=2048,
-        update_tokens=65_536,
-        tokenizer_fit_bytes=500_000_000,
-        main_sources=default_main_sources(),
-        extension_sources=default_extension_sources(min_long_tokens=4096),
-    )
-
-
 def accept_code_document(
     text: str,
     license_name: str | None,
     *,
-    require_license: bool = False,
     language: str | None = None,
     allowed_languages: frozenset[str] | None = None,
 ) -> bool:
     """Filter source code documents to permissive licenses, allowed languages, and non-generated files.
 
-    When `require_license=True` (v5 default), missing or blank license metadata fails closed,
-    explicit `SPDX-License-Identifier:` expressions in the file header are parsed under the
-    permissive allowlist, and conflicting copyleft/proprietary file headers are rejected.
+    Fails closed on missing or blank license metadata, parses explicit `SPDX-License-Identifier:`
+    expressions in the file header under the permissive allowlist, and rejects conflicting
+    copyleft/proprietary file headers.
     """
     if allowed_languages is not None:
         if language is None or language.strip() not in allowed_languages:
             return False
     norm_lic = license_name.strip().lower() if license_name is not None else ""
-    if require_license and not norm_lic:
-        return False
-    if norm_lic and norm_lic not in _PERMISSIVE_CODE_LICENSES:
+    if not norm_lic or norm_lic not in _PERMISSIVE_CODE_LICENSES:
         return False
     head_raw = text[:4096]
     head = head_raw.lower()
     if any(marker in head[:512] for marker in _GENERATED_CODE_MARKERS):
         return False
-    if require_license:
-        for spdx_m in _SPDX_LINE_RE.finditer(head_raw):
-            expr = spdx_m.group(1).strip()
-            if not spdx_expression_is_permissive(expr):
-                return False
-        if any(marker in head for marker in _CONFLICTING_LICENSE_MARKERS):
+    for spdx_m in _SPDX_LINE_RE.finditer(head_raw):
+        expr = spdx_m.group(1).strip()
+        if not spdx_expression_is_permissive(expr):
             return False
+    if any(marker in head for marker in _CONFLICTING_LICENSE_MARKERS):
+        return False
     return bool(text.strip()) and "\x00" not in text
 
 
@@ -663,7 +339,7 @@ def _build_anchor_index(
     return index
 
 
-def _match_short_ac_or_anchor(
+def _match_short_ac_or_anchor(  # noqa: PLR0913
     norm: str,
     ac: _RustAhoCorasick | None,
     ac_tasks: tuple[str, ...],
@@ -672,26 +348,28 @@ def _match_short_ac_or_anchor(
     add_fn: Callable[[str], None],
     *,
     anchor_len: int = 3,
+    padded: str | None = None,
+    tokens: Sequence[str] | None = None,
 ) -> None:
     if not norm:
         return
-    padded = f" {norm} "
+    padded_s = padded if padded is not None else f" {norm} "
     if ac is not None:  # pragma: no cover - Rust fast path active when ahocorasick_rs is installed
-        for pat_idx, _, _ in ac.find_matches_as_indexes(padded, overlapping=True):
+        for pat_idx, _, _ in ac.find_matches_as_indexes(padded_s, overlapping=True):
             add_fn(ac_tasks[pat_idx])
         return
     if not anchor_map:
         return
-    tokens = norm.split()
-    n_tok = len(tokens)
+    toks = tokens if tokens is not None else norm.split()
+    n_tok = len(toks)
     if n_tok < min_tokens:
         return
     key_fn = _anchor2_key if anchor_len == 2 else _anchor3_key
     for idx in range(0, n_tok - min_tokens + 1):
-        bucket = anchor_map.get(key_fn(tokens, idx))
+        bucket = anchor_map.get(key_fn(toks, idx))
         if bucket is not None:
             for pat, task_name in bucket:
-                if pat in padded:
+                if pat in padded_s:
                     add_fn(task_name)
 
 
@@ -989,9 +667,9 @@ class BenchmarkFirewall:
         if not (fw._ngram_hi.size == fw._ngram_lo.size == fw._ngram_task.size == int(cast("int", meta["indexed_ngrams"]))):
             raise ValueError("Firewall n-gram array lengths disagree with metadata")
         fw._short_exact = dict(cast("Mapping[str, str]", meta["short_exact"]))
-        fw._short_pair_exact = dict(cast("Mapping[str, str]", meta.get("short_pair_exact", {})))
-        fw.indexed_spans = int(cast("int", meta.get("indexed_spans", 0)))
-        fw.discarded_spans = int(cast("int", meta.get("discarded_spans", 0)))
+        fw._short_pair_exact = dict(cast("Mapping[str, str]", meta["short_pair_exact"]))
+        fw.indexed_spans = int(cast("int", meta["indexed_spans"]))
+        fw.discarded_spans = int(cast("int", meta["discarded_spans"]))
         fw._math_exact = dict(cast("Mapping[str, str]", meta["math_exact"]))
         fw._code_exact = dict(cast("Mapping[str, str]", meta["code_exact"]))
         fw._ngrams_dirty = False
@@ -1024,6 +702,7 @@ class BenchmarkFirewall:
 
         norm = normalize_for_firewall(text)
         if norm:
+            words: list[str] | None = None
             if self._ngram_hi.size > 0:
                 words = norm.split()
                 n = self.ngram_words
@@ -1036,46 +715,56 @@ class BenchmarkFirewall:
                         for i in range(n_grams)
                     )
                     q = np.frombuffer(raw_buf, dtype=_NGRAM_QUERY_DTYPE)
-                    q_hi_list = cast("list[int]", q["hi"].tolist())
-                    q_lo_list = cast("list[int]", q["lo"].tolist())
-                    pos = np.searchsorted(self._ngram_hi, q["hi"])
+                    q_hi = q["hi"]
+                    pos = np.searchsorted(self._ngram_hi, q_hi)
                     n_indexed = int(self._ngram_hi.size)
                     in_bounds = pos < n_indexed
                     safe_pos = np.where(in_bounds, pos, 0)
-                    hit_mask = cast("NDArray[np.bool_]", in_bounds & (self._ngram_hi[safe_pos] == q["hi"]))
-                    pos_list = cast("list[int]", pos.tolist())
+                    hit_mask = cast("NDArray[np.bool_]", in_bounds & (self._ngram_hi[safe_pos] == q_hi))
                     hit_indices: list[int] = np.flatnonzero(hit_mask).tolist()
-                    hi_arr = self._ngram_hi
-                    lo_arr = self._ngram_lo
-                    task_arr = self._ngram_task
-                    for q_idx_obj in hit_indices:
-                        idx = pos_list[q_idx_obj]
-                        target_hi = q_hi_list[q_idx_obj]
-                        target_lo = q_lo_list[q_idx_obj]
-                        while idx < n_indexed and int(cast("np.uint64", hi_arr[idx])) == target_hi:
-                            if int(cast("np.uint64", lo_arr[idx])) == target_lo:
-                                _add(self._task_names[int(cast("np.uint16", task_arr[idx]))])
-                                break
-                            idx += 1
-            if self._short_exact:
-                _match_short_ac_or_anchor(
-                    norm,
-                    self._short_ac,
-                    self._short_ac_tasks,
-                    self._short_by_anchor3,
-                    6,
-                    _add,
-                )
-            if self._short_pair_exact:
-                _match_short_ac_or_anchor(
-                    norm,
-                    self._short_pair_ac,
-                    self._short_pair_ac_tasks,
-                    self._short_pair_by_anchor2,
-                    2,
-                    _add,
-                    anchor_len=2,
-                )
+                    if hit_indices:
+                        q_lo = q["lo"]
+                        hi_arr = self._ngram_hi
+                        lo_arr = self._ngram_lo
+                        task_arr = self._ngram_task
+                        for q_idx in hit_indices:
+                            idx = int(cast("np.intp", pos[q_idx]))
+                            target_hi = int(cast("np.uint64", q_hi[q_idx]))
+                            target_lo = int(cast("np.uint64", q_lo[q_idx]))
+                            while idx < n_indexed and int(cast("np.uint64", hi_arr[idx])) == target_hi:
+                                if int(cast("np.uint64", lo_arr[idx])) == target_lo:
+                                    _add(self._task_names[int(cast("np.uint16", task_arr[idx]))])
+                                    break
+                                idx += 1
+            if self._short_exact or self._short_pair_exact:
+                padded = f" {norm} "
+                if self._short_exact:
+                    if words is None and self._short_ac is None:
+                        words = norm.split()
+                    _match_short_ac_or_anchor(
+                        norm,
+                        self._short_ac,
+                        self._short_ac_tasks,
+                        self._short_by_anchor3,
+                        6,
+                        _add,
+                        padded=padded,
+                        tokens=words,
+                    )
+                if self._short_pair_exact:
+                    if words is None and self._short_pair_ac is None:
+                        words = norm.split()
+                    _match_short_ac_or_anchor(
+                        norm,
+                        self._short_pair_ac,
+                        self._short_pair_ac_tasks,
+                        self._short_pair_by_anchor2,
+                        2,
+                        _add,
+                        anchor_len=2,
+                        padded=padded,
+                        tokens=words,
+                    )
         if self._math_exact:
             _match_short_ac_or_anchor(
                 normalize_math_for_firewall(text),
@@ -1166,26 +855,6 @@ class ExactDocDeduplicator:
         self._content_hashes.add(digest)
         return True
 
-    def accept(
-        self,
-        text: str,
-        *,
-        url: str | None = None,
-        preserve_code_format: bool = False,
-    ) -> tuple[bool, bytes]:
-        """Return `(accepted, cluster_digest)`; drops exact content or canonical URL duplicates."""
-        digest = self.content_digest(text, preserve_code_format=preserve_code_format)
-        if digest in self._content_hashes:
-            self.seen_docs += 1
-            self.dropped_content += 1
-            return False, digest
-        u_digest: bytes | None = None
-        if url:
-            canon = canonicalize_url(url)
-            if canon:
-                u_digest = hashlib.blake2b(canon.encode("utf-8"), digest_size=16).digest()
-        return self.accept_digest(digest, url_digest=u_digest), digest
-
 
 @dataclass(frozen=True, slots=True)
 class SotaTokenizerReport:
@@ -1273,11 +942,10 @@ def train_sota_byte_bpe(
     *,
     vocab_size: int = SOTA_VOCAB_SIZE,
     max_utf8_bytes: int = 500_000_000,
-    special_tokens: tuple[str, ...] = SOTA_SPECIAL_TOKENS,
-    pretokenizer_style: Literal["v4_digits", "v5_qwen"] = "v4_digits",
+    special_tokens: tuple[str, ...] = V5_SPECIAL_TOKENS,
     require_exact_vocab: bool = False,
 ) -> SotaTokenizerReport:
-    """Train and certify a lossless Byte-BPE tokenizer (`v4_digits` or Qwen-style `v5_qwen`)."""
+    """Train and certify a lossless Qwen-style v5 Byte-BPE tokenizer."""
     selected, used_bytes = collect_exact_utf8_byte_prefix(texts, max_utf8_bytes)
     if not selected:
         raise ValueError("Cannot train tokenizer on empty training text sample")
@@ -1288,20 +956,12 @@ def train_sota_byte_bpe(
     byte_tmp = output_dir / "token_byte_lengths.bin.tmp"
 
     tok = Tokenizer(models.BPE())
-    if pretokenizer_style == "v5_qwen":
-        tok.pre_tokenizer = pre_tokenizers.Sequence(
-            [
-                pre_tokenizers.Split(Regex(V5_PRETOKENIZER_REGEX), behavior="isolated"),
-                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-            ]
-        )
-    else:
-        tok.pre_tokenizer = pre_tokenizers.Sequence(
-            [
-                pre_tokenizers.Digits(individual_digits=True),
-                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True),
-            ]
-        )
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(V5_PRETOKENIZER_REGEX), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
     tok.decoder = decoders.ByteLevel()
     tok.no_padding()
     tok.no_truncation()
@@ -1326,7 +986,8 @@ def train_sota_byte_bpe(
             loaded, special_tokens, byte_table, byte_lengths_list
         )
         byte_lengths = np.asarray(byte_lengths_list, dtype=np.uint16)
-        _ = byte_tmp.write_bytes(byte_lengths.tobytes())
+        byte_raw = byte_lengths.tobytes()
+        _ = byte_tmp.write_bytes(byte_raw)
         os.replace(tok_tmp, tok_path)
         os.replace(byte_tmp, byte_table_path)
     except Exception:
@@ -1339,7 +1000,7 @@ def train_sota_byte_bpe(
         tokenizer_path=str(tok_path),
         tokenizer_sha256=sha256_file(tok_path),
         byte_table_path=str(byte_table_path),
-        byte_table_sha256=sha256_file(byte_table_path),
+        byte_table_sha256=hashlib.sha256(byte_raw).hexdigest(),
         vocab_size=len(byte_table),
         eod_token_id=SOTA_EOD_TOKEN_ID,
         special_tokens=special_tokens,
@@ -1402,562 +1063,3 @@ class SotaShardRecord:
             "usable_updates": usable,
         }
         return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-@final
-class ShardedSplitWriter:
-    """Writes immutable `uint16` little-endian shards with exact byte accounting and `EOD=0`."""
-
-    def __init__(
-        self,
-        root_dir: Path,
-        subdir: str,
-        *,
-        target_tokens: int,
-        shard_tokens: int,
-        byte_lengths: NDArray[np.uint16],
-        tokenizer_sha256: str,
-        byte_table_sha256: str,
-        streams: int,
-        seq_len: int,
-        source_revision: str,
-        provenance: str,
-        deduplication: str,
-        eod_token_id: int = SOTA_EOD_TOKEN_ID,
-        buf_cap: int | None = None,
-    ) -> None:
-        self.root_dir = root_dir
-        self.subdir = subdir
-        self.target_tokens = target_tokens
-        self.shard_tokens = shard_tokens
-        self.byte_lengths = byte_lengths
-        self.tokenizer_sha256 = tokenizer_sha256
-        self.byte_table_sha256 = byte_table_sha256
-        self.streams = streams
-        self.seq_len = seq_len
-        self.source_revision = source_revision
-        self.provenance = provenance
-        self.deduplication = deduplication
-        self.eod_token_id = eod_token_id
-        self.total_tokens = 0
-        self.total_utf8_bytes = 0
-        self.total_docs = 0
-        self.shards: list[SotaShardRecord] = []
-        self._cur_tokens = 0
-        self._cur_bytes = 0
-        self._cur_docs = 0
-        self._fh: BinaryIO | None = None
-        self._cur_path: Path | None = None
-        self._prev_manifest_sha: str | None = None
-        self._buf_cap = (
-            buf_cap if buf_cap is not None else max(4096, min(shard_tokens, 8_388_608))
-        )
-        self._buf: NDArray[np.uint16] = np.empty(self._buf_cap, dtype="<u2")
-        self._buf_pos = 0
-        self._sha = hashlib.sha256()
-        (self.root_dir / self.subdir).mkdir(parents=True, exist_ok=True)
-
-    @property
-    def is_full(self) -> bool:
-        """Return True once `target_tokens` have been written across shards."""
-        return self.total_tokens >= self.target_tokens
-
-    def _flush_buf(self) -> None:
-        if self._buf_pos == 0 or self._fh is None:
-            return
-        chunk = self._buf[: self._buf_pos]
-        raw = memoryview(chunk).cast("B")
-        _ = self._fh.write(raw)
-        self._sha.update(raw)
-        n_bytes = int(np.sum(self.byte_lengths[chunk], dtype=np.int64))
-        self._cur_bytes += n_bytes
-        self.total_utf8_bytes += n_bytes
-        self._buf_pos = 0
-
-    def _open_next_shard(self) -> None:
-        block_id = len(self.shards)
-        rel = f"{self.subdir}/train-{block_id:05d}.bin"
-        path = self.root_dir / rel
-        fh = path.open("wb")
-        self._fh = fh
-        self._cur_path = path
-        self._cur_tokens = 0
-        self._cur_bytes = 0
-        self._cur_docs = 0
-        self._buf_pos = 0
-        self._sha = hashlib.sha256()
-        if block_id > 0:
-            # StridedBlockReader requires appended shards (block_id > 0) to start with EOD=0.
-            self._buf[0] = self.eod_token_id
-            self._buf_pos = 1
-            self._cur_tokens = 1
-            self.total_tokens += 1
-
-    def _close_current_shard(self) -> None:
-        if self._fh is None or self._cur_path is None:
-            return
-        self._flush_buf()
-        self._fh.close()
-        rel = self._cur_path.relative_to(self.root_dir).as_posix()
-        rec = SotaShardRecord(
-            block_id=len(self.shards),
-            filename=rel,
-            binary_sha256=self._sha.hexdigest(),
-            tokenizer_sha256=self.tokenizer_sha256,
-            byte_table_sha256=self.byte_table_sha256,
-            source_revision=self.source_revision,
-            document_provenance=self.provenance,
-            deduplication=self.deduplication,
-            previous_manifest_sha256=self._prev_manifest_sha,
-            token_count=self._cur_tokens,
-            utf8_bytes=self._cur_bytes,
-            num_docs=self._cur_docs,
-            streams=self.streams,
-            seq_len=self.seq_len,
-        )
-        self._prev_manifest_sha = rec.manifest_sha256()
-        self.shards.append(rec)
-        self._fh = None
-        self._cur_path = None
-
-    def write_doc_array(self, token_ids: NDArray[np.uint16]) -> int:
-        """Write one `uint16` document array + EOD separator via a 16 MiB streaming buffer."""
-        n_in = len(token_ids)
-        if self.is_full or n_in == 0:
-            return 0
-        if self._fh is None:
-            self._open_next_shard()
-        remaining_total = self.target_tokens - self.total_tokens
-        remaining_shard = self.shard_tokens - self._cur_tokens
-        if remaining_shard <= 1:
-            self._close_current_shard()
-            self._open_next_shard()
-            remaining_total = self.target_tokens - self.total_tokens
-            remaining_shard = self.shard_tokens - self._cur_tokens
-        budget = min(remaining_total, remaining_shard)
-        take_doc = min(n_in, budget)
-        add_eod = take_doc < budget
-        n_tok = take_doc + (1 if add_eod else 0)
-
-        if self._buf_pos + n_tok > self._buf_cap:
-            self._flush_buf()
-        if n_tok > self._buf_cap:
-            # Extremely rare document larger than 8M tokens: write directly.
-            fh = self._fh
-            assert fh is not None  # noqa: S101
-            doc_slice = np.ascontiguousarray(token_ids[:take_doc], dtype="<u2")
-            raw = memoryview(doc_slice).cast("B")
-            _ = fh.write(raw)
-            self._sha.update(raw)
-            n_bytes = int(np.sum(self.byte_lengths[doc_slice], dtype=np.int64))
-            self._cur_bytes += n_bytes
-            self.total_utf8_bytes += n_bytes
-            if add_eod:
-                self._buf[0] = self.eod_token_id
-                self._buf_pos = 1
-        else:
-            pos = self._buf_pos
-            self._buf[pos : pos + take_doc] = token_ids[:take_doc]
-            if add_eod:
-                self._buf[pos + take_doc] = self.eod_token_id
-            self._buf_pos = pos + n_tok
-
-        self._cur_tokens += n_tok
-        self._cur_docs += 1
-        self.total_tokens += n_tok
-        self.total_docs += 1
-        if self._cur_tokens >= self.shard_tokens:
-            self._close_current_shard()
-        return n_tok
-
-    def write_doc(self, token_ids: TokenBuffer) -> int:
-        """Write one tokenized document followed by a single EOD separator; return tokens written."""
-        arr = (
-            token_ids
-            if isinstance(token_ids, np.ndarray) and token_ids.dtype == np.dtype("<u2")
-            else np.asarray(token_ids, dtype="<u2")
-        )
-        return self.write_doc_array(arr)
-
-    def finalize(self) -> tuple[SotaShardRecord, ...]:
-        """Close any open shard and write `blocks.json` for `StridedBlockReader`."""
-        self._close_current_shard()
-        blocks_payload = [
-            {
-                "block_id": s.block_id,
-                "filename": s.filename,
-                "binary_sha256": s.binary_sha256,
-                "tokenizer_sha256": s.tokenizer_sha256,
-                "byte_table_sha256": s.byte_table_sha256,
-                "source_revision": s.source_revision,
-                "document_provenance": s.document_provenance,
-                "deduplication": s.deduplication,
-                "previous_manifest_sha256": s.previous_manifest_sha256,
-                "token_count": s.token_count,
-                "utf8_bytes": s.utf8_bytes,
-                "num_docs": s.num_docs,
-                "streams": s.streams,
-                "seq_len": s.seq_len,
-                "reader_version": s.reader_version,
-                "manifest_sha256": s.manifest_sha256(),
-            }
-            for s in self.shards
-        ]
-        _ = atomic_write_json(self.root_dir / self.subdir / "blocks.json", blocks_payload)
-        return tuple(self.shards)
-
-
-@final
-class ExactFlatWriter:
-    """Single-file `uint16` eval split writer (`dev.bin` / `final.bin`) with exact byte counts."""
-
-    def __init__(
-        self,
-        path: Path,
-        target_tokens: int,
-        byte_lengths: NDArray[np.uint16],
-        eod_id: int,
-        buf_cap: int | None = None,
-    ) -> None:
-        self.path = path
-        self.target_tokens = target_tokens
-        self.byte_lengths = byte_lengths
-        self.eod_id = eod_id
-        self.num_tokens = 0
-        self.num_utf8_bytes = 0
-        self.num_docs = 0
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh = self.path.open("wb")
-        self._buf_cap = (
-            buf_cap if buf_cap is not None else max(4096, min(target_tokens, 2_097_152))
-        )
-        self._buf: NDArray[np.uint16] = np.empty(self._buf_cap, dtype="<u2")
-        self._buf_pos = 0
-        self._sha = hashlib.sha256()
-
-    @property
-    def is_full(self) -> bool:
-        return self.num_tokens >= self.target_tokens
-
-    def _flush_buf(self) -> None:
-        if self._buf_pos == 0:
-            return
-        chunk = self._buf[: self._buf_pos]
-        raw = memoryview(chunk).cast("B")
-        _ = self._fh.write(raw)
-        self._sha.update(raw)
-        self.num_utf8_bytes += int(np.sum(self.byte_lengths[chunk], dtype=np.int64))
-        self._buf_pos = 0
-
-    def write_doc_array(self, token_ids: NDArray[np.uint16]) -> int:
-        n_in = len(token_ids)
-        if self.is_full or n_in == 0:
-            return 0
-        remaining = self.target_tokens - self.num_tokens
-        take_doc = min(n_in, remaining)
-        add_eod = take_doc < remaining
-        n_tok = take_doc + (1 if add_eod else 0)
-        if self._buf_pos + n_tok > self._buf_cap:
-            self._flush_buf()
-        if n_tok > self._buf_cap:
-            doc_slice = np.ascontiguousarray(token_ids[:take_doc], dtype="<u2")
-            raw = memoryview(doc_slice).cast("B")
-            _ = self._fh.write(raw)
-            self._sha.update(raw)
-            self.num_utf8_bytes += int(np.sum(self.byte_lengths[doc_slice], dtype=np.int64))
-            if add_eod:
-                self._buf[0] = self.eod_id
-                self._buf_pos = 1
-        else:
-            pos = self._buf_pos
-            self._buf[pos : pos + take_doc] = token_ids[:take_doc]
-            if add_eod:
-                self._buf[pos + take_doc] = self.eod_id
-            self._buf_pos = pos + n_tok
-        self.num_tokens += n_tok
-        self.num_docs += 1
-        return n_tok
-
-    def write_doc(self, token_ids: TokenBuffer) -> int:
-        arr = (
-            token_ids
-            if isinstance(token_ids, np.ndarray) and token_ids.dtype == np.dtype("<u2")
-            else np.asarray(token_ids, dtype="<u2")
-        )
-        return self.write_doc_array(arr)
-
-    def finalize(self) -> PackedSplitStats:
-        self._flush_buf()
-        self._fh.close()
-        return PackedSplitStats(
-            filename=self.path.name,
-            num_tokens=self.num_tokens,
-            num_utf8_bytes=self.num_utf8_bytes,
-            num_docs=self.num_docs,
-            sha256=self._sha.hexdigest(),
-        )
-
-
-def mix_token_streams(
-    source_specs: Sequence[SotaSourceSpec],
-    streams: Mapping[str, Iterator[tuple[_TIds, bytes]]],
-    *,
-    target_tokens: int | None = None,
-) -> Iterator[tuple[str, _TIds, bytes]]:
-    """Deficit-weighted deterministic mixer targeting exact post-tokenization `share` per source."""
-    emitted: dict[str, int] = {s.name: 0 for s in source_specs}
-    exhausted: set[str] = set()
-    total_emitted = 0
-    while target_tokens is None or total_emitted < target_tokens:
-        active = [s for s in source_specs if s.name not in exhausted]
-        if not active:
-            break
-        active_share_sum = sum(s.share for s in active)
-        # Pick the source furthest behind its target cumulative token share.
-        best_src = max(
-            active,
-            key=lambda s: (
-                (s.share / active_share_sum) * float(max(1, total_emitted + 1)) - float(emitted[s.name])
-            ),
-        )
-        nxt = next(streams[best_src.name], None)
-        if nxt is None:
-            exhausted.add(best_src.name)
-            continue
-        ids, cluster_digest = nxt
-        n_tok = len(ids)
-        if n_tok == 0:
-            continue
-        emitted[best_src.name] += n_tok + 1
-        total_emitted += n_tok + 1
-        yield best_src.name, ids, cluster_digest
-
-
-def route_cluster_split(cluster_digest: bytes, holdout_mod: int) -> Literal["dev", "final", "train"]:
-    """Assign an entire document cluster deterministically to `dev`, `final`, or `train`."""
-    bucket = int.from_bytes(cluster_digest[:8], "little") % holdout_mod
-    if bucket == 0:
-        return "dev"
-    if bucket == 1:
-        return "final"
-    return "train"
-
-
-@dataclass(frozen=True, slots=True)
-class SotaBuildSummary:
-    """Top-level manifest summary written to `manifest.json` and `COMPLETE.json`."""
-
-    recipe_sha256: str
-    preset_name: str
-    vocab_size: int
-    eod_token_id: int
-    tokenizer_sha256: str
-    byte_table_sha256: str
-    main_tokens: int
-    main_utf8_bytes: int
-    main_shards: int
-    extension_tokens: int
-    extension_utf8_bytes: int
-    extension_shards: int
-    dev_stats: PackedSplitStats
-    final_stats: PackedSplitStats
-    long_eval_docs: int
-    main_tokens_by_source: dict[str, int]
-    extension_tokens_by_source: dict[str, int]
-    firewall: FirewallReport
-    dedup_seen: int
-    dedup_dropped_content: int
-    dedup_dropped_url: int
-
-
-def _iter_clean_tokenized_docs(
-    src: SotaSourceSpec,
-    raw_docs: Iterable[tuple[str, str | None, str | None]],
-    tok: Tokenizer,
-    firewall: BenchmarkFirewall,
-    dedup: ExactDocDeduplicator,
-) -> Iterator[tuple[list[int], bytes]]:
-    is_code = src.domain == "code"
-    for text, url, lic in raw_docs:
-        if not text:
-            continue
-        if is_code and not accept_code_document(text, lic):
-            continue
-        if firewall.match_task(text) is not None:
-            continue
-        # Every token covers >= 1 UTF-8 byte, so this skips tokenizing docs that are surely short.
-        if len(text.encode("utf-8")) < src.min_tokens:
-            continue
-        ids = tok.encode(text, add_special_tokens=False).ids
-        # Length-filter before dedup so a dropped short doc never claims its URL or content hash.
-        if len(ids) < src.min_tokens:
-            continue
-        ok, digest = dedup.accept(text, url=url, preserve_code_format=is_code)
-        if not ok:
-            continue
-        if src.max_tokens_per_doc is not None and len(ids) > src.max_tokens_per_doc:
-            ids = ids[: src.max_tokens_per_doc]
-        yield ids, digest
-
-
-def build_sota_corpus_from_streams(  # noqa: PLR0913, PLR0914
-    recipe: SotaCorpusRecipe,
-    output_dir: Path,
-    *,
-    tokenizer_report: SotaTokenizerReport,
-    main_raw_streams: Mapping[str, Iterable[tuple[str, str | None, str | None]]],
-    extension_raw_streams: Mapping[str, Iterable[tuple[str, str | None, str | None]]],
-    firewall: BenchmarkFirewall,
-) -> SotaBuildSummary:
-    """Build `eval/`, `main/`, `extension/`, and `manifest.json` from clean raw streams."""
-    tok = load_verified_tokenizer(
-        Path(tokenizer_report.tokenizer_path),
-        expected_sha256=tokenizer_report.tokenizer_sha256,
-        expected_eod_id=tokenizer_report.eod_token_id,
-    )
-    byte_lengths = np.frombuffer(
-        Path(tokenizer_report.byte_table_path).read_bytes(), dtype=np.uint16
-    )
-    eod_id = tokenizer_report.eod_token_id
-    dedup = ExactDocDeduplicator()
-    recipe_sha = recipe.recipe_sha256()
-    _ = atomic_write_json(output_dir / "recipe.json", asdict(recipe))
-
-    eval_dir = output_dir / "eval"
-    dev_w = ExactFlatWriter(eval_dir / "dev.bin", recipe.dev_tokens, byte_lengths, eod_id)
-    final_w = ExactFlatWriter(eval_dir / "final.bin", recipe.final_tokens, byte_lengths, eod_id)
-    long_records: list[LongDocumentRecord] = []
-
-    main_w = ShardedSplitWriter(
-        output_dir,
-        "main",
-        target_tokens=recipe.main_tokens,
-        shard_tokens=recipe.shard_tokens,
-        byte_lengths=byte_lengths,
-        tokenizer_sha256=tokenizer_report.tokenizer_sha256,
-        byte_table_sha256=tokenizer_report.byte_table_sha256,
-        streams=recipe.update_tokens // recipe.main_seq_len,
-        seq_len=recipe.main_seq_len,
-        source_revision=recipe_sha,
-        provenance=f"sota_{recipe.preset_name}_main",
-        deduplication="exact_128b_content+canonical_url+benchmark_firewall",
-        eod_token_id=eod_id,
-    )
-    main_tok_streams = {
-        s.name: _iter_clean_tokenized_docs(s, main_raw_streams[s.name], tok, firewall, dedup)
-        for s in recipe.main_sources
-    }
-    main_by_src: dict[str, int] = {s.name: 0 for s in recipe.main_sources}
-    for src_name, ids, digest in mix_token_streams(
-        recipe.main_sources,
-        main_tok_streams,
-    ):
-        split = route_cluster_split(digest, recipe.eval_holdout_mod)
-        if (
-            split != "train"
-            and len(long_records) < recipe.long_eval_docs
-            and len(ids) >= recipe.long_eval_min_tokens
-        ):
-            trimmed = tuple(ids[: recipe.long_eval_min_tokens])
-            long_records.append(
-                LongDocumentRecord(
-                    doc_id=len(long_records),
-                    num_tokens=len(trimmed),
-                    num_utf8_bytes=exact_token_bytes(trimmed, byte_lengths),
-                    token_ids=trimmed,
-                )
-            )
-            continue
-        if split == "dev":
-            if not dev_w.is_full:
-                _ = dev_w.write_doc(ids)
-            continue
-        if split == "final":
-            if not final_w.is_full:
-                _ = final_w.write_doc(ids)
-            continue
-        if not main_w.is_full:
-            written = main_w.write_doc(ids)
-            main_by_src[src_name] += written
-        if main_w.is_full and dev_w.is_full and final_w.is_full:
-            break
-
-    ext_w = ShardedSplitWriter(
-        output_dir,
-        "extension",
-        target_tokens=recipe.extension_tokens,
-        shard_tokens=recipe.shard_tokens,
-        byte_lengths=byte_lengths,
-        tokenizer_sha256=tokenizer_report.tokenizer_sha256,
-        byte_table_sha256=tokenizer_report.byte_table_sha256,
-        streams=recipe.update_tokens // recipe.extension_seq_len,
-        seq_len=recipe.extension_seq_len,
-        source_revision=recipe_sha,
-        provenance=f"sota_{recipe.preset_name}_extension",
-        deduplication="exact_128b_content+canonical_url+benchmark_firewall",
-        eod_token_id=eod_id,
-    )
-    ext_tok_streams = {
-        s.name: _iter_clean_tokenized_docs(s, extension_raw_streams[s.name], tok, firewall, dedup)
-        for s in recipe.extension_sources
-    }
-    ext_by_src: dict[str, int] = {s.name: 0 for s in recipe.extension_sources}
-    for src_name, ids, digest in mix_token_streams(
-        recipe.extension_sources,
-        ext_tok_streams,
-    ):
-        split = route_cluster_split(digest, recipe.eval_holdout_mod)
-        if split != "train":
-            if len(long_records) < recipe.long_eval_docs and len(ids) >= recipe.long_eval_min_tokens:
-                trimmed = tuple(ids[: recipe.long_eval_min_tokens])
-                long_records.append(
-                    LongDocumentRecord(
-                        doc_id=len(long_records),
-                        num_tokens=len(trimmed),
-                        num_utf8_bytes=exact_token_bytes(trimmed, byte_lengths),
-                        token_ids=trimmed,
-                    )
-                )
-            continue
-        if not ext_w.is_full:
-            written = ext_w.write_doc(ids)
-            ext_by_src[src_name] += written
-        if ext_w.is_full and len(long_records) >= recipe.long_eval_docs:
-            break
-
-    main_shards = main_w.finalize()
-    ext_shards = ext_w.finalize()
-    dev_stats = dev_w.finalize()
-    final_stats = final_w.finalize()
-    _ = atomic_write_json(
-        eval_dir / "long_docs.json", [asdict(rec) for rec in long_records], indent=0
-    )
-    fw_rep = firewall.report()
-    _ = atomic_write_json(output_dir / "decontamination.json", asdict(fw_rep))
-
-    summary = SotaBuildSummary(
-        recipe_sha256=recipe_sha,
-        preset_name=recipe.preset_name,
-        vocab_size=tokenizer_report.vocab_size,
-        eod_token_id=eod_id,
-        tokenizer_sha256=tokenizer_report.tokenizer_sha256,
-        byte_table_sha256=tokenizer_report.byte_table_sha256,
-        main_tokens=main_w.total_tokens,
-        main_utf8_bytes=main_w.total_utf8_bytes,
-        main_shards=len(main_shards),
-        extension_tokens=ext_w.total_tokens,
-        extension_utf8_bytes=ext_w.total_utf8_bytes,
-        extension_shards=len(ext_shards),
-        dev_stats=dev_stats,
-        final_stats=final_stats,
-        long_eval_docs=len(long_records),
-        main_tokens_by_source=main_by_src,
-        extension_tokens_by_source=ext_by_src,
-        firewall=fw_rep,
-        dedup_seen=dedup.seen_docs,
-        dedup_dropped_content=dedup.dropped_content,
-        dedup_dropped_url=dedup.dropped_url,
-    )
-    _ = atomic_write_json(output_dir / "manifest.json", asdict(summary))
-    _ = atomic_write_json(output_dir / "COMPLETE.json", {"complete": True, "recipe_sha256": recipe_sha})
-    return summary

@@ -48,7 +48,7 @@ from aro.kernels import (
     panel_vocab_nll,
     scalar_projection,
 )
-from aro.layers import AROLayer, AROLayerConfig, apply_channel_matrix
+from aro.layers import AROLayer, AROLayerConfig, apply_channel_matrix, resolve_starts
 from aro.models.config_dict import config_from_dict
 from aro.nn_utils import TypedLinear, TypedRMSNorm, sample_from_probs
 
@@ -62,9 +62,6 @@ if TYPE_CHECKING:
 
 # Retired config knobs serialized by historical production checkpoints (must match fixed value).
 _RETIRED_CONFIG_KEYS: dict[str, object] = {
-    "local_ctx_compat_mode": "none",
-    "local_ctx_compat_dim": None,
-    "local_ctx_compat_ramp_scale": None,
     "dropout": 0.0,
     "time_ruler_mode": "rational_subquad",
     "use_bipolar_roles": True,
@@ -275,12 +272,7 @@ class _SpatialFrameReadout(nn.Module):
         starts: Tensor | None = None,
     ) -> Tensor:
         """Project `(x, s, frame)` to predicted next-token points `(B, L, C, N)` equivariantly."""
-        eff_starts = (
-            torch.zeros((x.shape[0], x.shape[1]), device=x.device, dtype=torch.long)
-            if starts is None
-            else starts
-        )
-        return self.forward_centered(document_center(x, eff_starts), s, frame)
+        return self.forward_centered(document_center(x, resolve_starts(x, starts)), s, frame)
 
 
 @final
@@ -656,15 +648,11 @@ class AROLanguageModel(nn.Module):
         """
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be positive, got {chunk_size}")
-        pred_pts, frame = self._forward_points(ids, checkpoint_layers=int(ids.shape[1]) >= 1024)
-        work_dtype = work_float_dtype(pred_pts.dtype)
         batch, seq_len = ids.shape
         if positions is None:
-            sel_pts = pred_pts.reshape(batch * seq_len, self.cfg.num_channels, self.cfg.spatial_dim)
             sel_targets = targets.reshape(batch * seq_len)
             out_shape: tuple[int, ...] = (batch, seq_len)
         elif positions.dtype == torch.bool:
-            sel_pts = pred_pts[positions]
             sel_targets = targets[positions]
             out_shape = (int(sel_targets.shape[0]),)
         else:
@@ -673,13 +661,22 @@ class AROLanguageModel(nn.Module):
                     f"Integer positions must have shape (M, 2), got {tuple(positions.shape)}"
                 )
             b_idx, t_idx = positions[:, 0], positions[:, 1]
-            sel_pts = pred_pts[(b_idx, t_idx)]
             sel_targets = targets[(b_idx, t_idx)]
             out_shape = (int(sel_targets.shape[0]),)
 
         n_sel = int(sel_targets.shape[0])
         if n_sel == 0:
-            return pred_pts.sum().to(work_dtype).new_zeros(out_shape)
+            return torch.zeros(
+                out_shape, device=ids.device, dtype=work_float_dtype(self.token_emb.dtype)
+            )
+
+        pred_pts, frame = self._forward_points(ids, checkpoint_layers=int(ids.shape[1]) >= 1024)
+        if positions is None:
+            sel_pts = pred_pts.reshape(batch * seq_len, self.cfg.num_channels, self.cfg.spatial_dim)
+        elif positions.dtype == torch.bool:
+            sel_pts = pred_pts[positions]
+        else:
+            sel_pts = pred_pts[(positions[:, 0], positions[:, 1])]
 
         use_ckpt = torch.is_grad_enabled() and (
             sel_pts.requires_grad or self.token_emb.requires_grad or self.log_gamma.requires_grad
@@ -760,17 +757,16 @@ class AROLanguageModel(nn.Module):
         """
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        sel_targets = targets[mask]
+        n_sel = int(sel_targets.shape[0])
+        if n_sel == 0:
+            z = torch.zeros((0,), device=ids.device, dtype=work_float_dtype(self.token_emb.dtype))
+            return z, z
         pred_pts, frame = self._forward_points(ids, checkpoint_layers=int(ids.shape[1]) >= 1024)
         with torch.no_grad():
             ref_pts, ref_frame = ref_model._forward_points(ids)
         sel_pts = pred_pts[mask]
         sel_ref_pts = ref_pts[mask]
-        sel_targets = targets[mask]
-        n_sel = int(sel_targets.shape[0])
-        work_dtype = work_float_dtype(pred_pts.dtype)
-        if n_sel == 0:
-            z = pred_pts.sum().to(work_dtype).new_zeros((0,))
-            return z, z
 
         use_ckpt = torch.is_grad_enabled() and (
             sel_pts.requires_grad or self.token_emb.requires_grad or self.log_gamma.requires_grad

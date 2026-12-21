@@ -43,7 +43,6 @@ if TYPE_CHECKING:
 
 V5_UPDATE_TOKENS = 65_536
 V5_UPDATES_PER_FULL_BLOCK = 4_000
-V5_TARGETS_PER_FULL_BLOCK = V5_UPDATES_PER_FULL_BLOCK * V5_UPDATE_TOKENS  # 262,144,000
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,14 +251,14 @@ class LengthIndexedFillerPool:
         q_exact = self._by_len.get(gap)
         if q_exact:
             return [gap]
-        lens = [k for k in self.available_lengths() if k < gap]
+        lens = sorted(k for k, q in self._by_len.items() if q and k < gap)
         if not lens:
             return None
         # Fast O(k) 2-sum check before bounded bitset DP.
-        len_set = set(lens)
         for k in reversed(lens):
             rem = gap - k
-            if rem in len_set and (rem != k or len(self._by_len[k]) >= 2):
+            q_rem = self._by_len.get(rem)
+            if q_rem and (rem != k or len(q_rem) >= 2):
                 return [k, rem]
         # Exact binary-split bitset subset-sum DP with ZERO artificial copy cap!
         if gap > 32_768:
@@ -332,7 +331,6 @@ class ProportionalRawMixer:
         iterators: Mapping[str, Iterator[PackableRecord]],
         *,
         allow_exhaustion_tolerance: float = 0.02,
-        defer_exhaustion_check: bool = True,
     ) -> None:
         self.target_by_source: dict[str, int] = {
             k: int(v) for k, v in target_by_source.items() if int(v) > 0
@@ -351,9 +349,7 @@ class ProportionalRawMixer:
         self._in_flight_by_source: dict[str, int] = dict.fromkeys(self.target_by_source, 0)
         self._in_flight_records: dict[int, tuple[str, int]] = {}
         self._exhausted: set[str] = set()
-        self.committed_total: int = 0
         self.allow_exhaustion_tolerance = allow_exhaustion_tolerance
-        self.defer_exhaustion_check = defer_exhaustion_check
 
     def record_committed(self, rec: PackableRecord) -> None:
         """Charge an actually written raw or filler record by exact document identity."""
@@ -364,7 +360,6 @@ class ProportionalRawMixer:
             orig_src, orig_len = in_flight
             self._in_flight_by_source[orig_src] = max(0, self._in_flight_by_source[orig_src] - orig_len)
             self.committed_by_source[orig_src] += rec.label_len
-            self.committed_total += rec.label_len
             return
         # Filler record (not yielded as an in-flight raw doc): track separately without touching in-flight.
         self.filler_committed_by_source[rec.source] = (
@@ -372,7 +367,6 @@ class ProportionalRawMixer:
         )
         if rec.source in self.committed_by_source:
             self.committed_by_source[rec.source] += rec.label_len
-            self.committed_total += rec.label_len
 
     def release_unconsumed(self, rec: PackableRecord) -> None:
         """Release a previously yielded in-flight raw record that was NOT committed to a block."""
@@ -392,20 +386,6 @@ class ProportionalRawMixer:
                     + f"< target {target:,} (tol={self.allow_exhaustion_tolerance:.1%})"
                 )
 
-    def _mark_exhausted(self, src: str) -> None:
-        self._exhausted.add(src)
-        if not self.defer_exhaustion_check:
-            achieved_incl_inflight = (
-                self.committed_by_source[src] + self._in_flight_by_source[src]
-            )
-            target = self.target_by_source[src]
-            if achieved_incl_inflight < int(target * (1.0 - self.allow_exhaustion_tolerance)):
-                raise RuntimeError(
-                    f"Raw source {src!r} exhausted prematurely: committed+in_flight "
-                    + f"{achieved_incl_inflight:,} < target {target:,} "
-                    + f"(tol={self.allow_exhaustion_tolerance:.1%})"
-                )
-
     def _pull_into_buf(self, src: str) -> PackableRecord | None:
         if src in self._iter_done:
             return None
@@ -413,7 +393,7 @@ class ProportionalRawMixer:
         if nxt is None:
             self._iter_done.add(src)
             if not self._buf[src]:
-                self._mark_exhausted(src)
+                self._exhausted.add(src)
             return None
         self._buf[src].append(nxt)
         return nxt
@@ -421,7 +401,7 @@ class ProportionalRawMixer:
     def _take_buffered(self, src: str, idx: int) -> PackableRecord:
         rec = self._buf[src].pop(idx)
         if not self._buf[src] and src in self._iter_done:
-            self._mark_exhausted(src)
+            self._exhausted.add(src)
         self._in_flight_by_source[src] += rec.label_len
         self._in_flight_records[id(rec)] = (src, rec.label_len)
         return rec
@@ -901,8 +881,8 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     rr_cursor = 0
 
     try:
-        for u_idx in sorted(bundled_by_update.keys()):
-            for bundle in bundled_by_update[u_idx]:
+        for u_idx, bundles in bundled_by_update.items():
+            for bundle in bundles:
                 bundle_len = sum(r.label_len for r in bundle)
                 is_last_update = u_idx == updates - 1
                 tail_gap = seq_len - bundle_len
@@ -999,8 +979,7 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         stream_start = 1 + s * stride
         stream_end = stream_start + stride
         pos = stream_start
-        for u_idx in sorted(stream_reservations[s].keys()):
-            bundle = stream_reservations[s][u_idx]
+        for u_idx, bundle in stream_reservations[s].items():
             target_pos = stream_start + u_idx * seq_len
             gap = target_pos - pos
             if gap > 0:
@@ -1282,7 +1261,9 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
         rec: PackableRecord,
         src: str,
         ideal_offset: int,
-        min_u: int = 0,
+        *,
+        lo: int = 0,
+        allow_skip: bool = False,
     ) -> int | None:
         is_full = seq_len is not None and rec.label_len == seq_len
         cands = all_updates if is_full else safe_partial_updates
@@ -1293,7 +1274,6 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
                 f"No safe non-boundary update available for partial atomic record {rec.parent_id} "
                 + f"(total_updates={total_updates}, updates_per_block={updates_per_block})"
             )
-        lo = 0 if min_u <= 0 else bisect.bisect_left(cands, min_u)
         if lo >= n_c:
             return None
         avail_span = n_c - lo
@@ -1302,7 +1282,7 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
         if pos >= n_c:
             pos = free.find(lo)
             if pos >= start or pos >= n_c:
-                if min_u > 0 or saturate_on_overflow:
+                if allow_skip or saturate_on_overflow:
                     return None
                 raise RuntimeError(f"Atomic schedule overflow for source {src}")
         u = cands[pos]
@@ -1316,7 +1296,7 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
         return u
 
     for src in sorted(records_by_source.keys()):
-        recs = list(records_by_source[src])
+        recs = records_by_source[src]
         if not recs:
             continue
         max_uses = 1 if max_uses_by_source is None else max_uses_by_source.get(src, 1)
@@ -1408,7 +1388,7 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
                 if lo >= len(cands):
                     continue
                 ideal = int(((idx + 0.5) * (len(cands) - lo)) / n2)
-                placed_u = _place_in_pool(rec, src, ideal, min_u=min_u)
+                placed_u = _place_in_pool(rec, src, ideal, lo=lo, allow_skip=True)
                 if placed_u is not None:
                     pkey = (src, rec.parent_id)
                     parent_ledger[pkey] = parent_ledger.get(pkey, 0) + 1

@@ -27,6 +27,7 @@ from aro.geometry import (
     bipolar_pair_dist_sq,
     bounded_norm_ratio,
     cached_causal_mask,
+    cached_zero_starts,
     cosine_sim_dimless,
     inv_alg_positive,
     rational_subquad_tau,
@@ -42,6 +43,7 @@ from aro.kernels import (
     document_distances,
     fast_hopper_enabled,
     fused_causal_prefix_rms_scale,
+    fused_flash_alg_attention,
     mixed_attention_product,
     rational_swiglu_packed,
     scalar_projection,
@@ -49,7 +51,6 @@ from aro.kernels import (
     try_fused_anchor_project_uv,
     try_fused_channel_proj,
     try_fused_combine_spatial_out,
-    try_fused_flash_alg_attention,
     try_fused_geom_equiv_block,
 )
 from aro.nn_utils import TypedLinear, TypedRMSNorm
@@ -62,9 +63,10 @@ if TYPE_CHECKING:
 REF_SCALE_WEIGHT = 1e-3
 
 
-def _resolve_starts(x: Tensor, starts: Tensor | None) -> Tensor:
+def resolve_starts(x: Tensor, starts: Tensor | None) -> Tensor:
+    """Return `starts` if given, else a cached `(B, L)` zero-starts buffer."""
     return (
-        torch.zeros((x.shape[0], x.shape[1]), device=x.device, dtype=torch.long)
+        cached_zero_starts(int(x.shape[0]), int(x.shape[1]), x.device)
         if starts is None
         else starts
     )
@@ -142,21 +144,13 @@ class AlgebraicGapKernel(nn.Module):
         )
         self.beta_raw = nn.Parameter(beta_init)
 
-    def weights(
-        self, d2_hat: Tensor, valid_mask: Tensor, *, beta: Tensor | None = None
-    ) -> Tensor:
+    def weights(self, d2_hat: Tensor, valid_mask: Tensor, *, beta: Tensor) -> Tensor:
         """Compute normalized algebraic gap attention weights `(B, H, L, L)`."""
-        b = (
-            alg_positive(self.beta_raw.to(d2_hat.dtype))
-            if beta is None
-            else beta.to(d2_hat.dtype)
-        ).view(1, self.n_heads, 1, 1)
         return alg_gap_weights(
             d2_hat,
-            b,
+            beta.view(1, self.n_heads, 1, 1),
             log2_power=self.log2_power,
             mask=valid_mask,
-            assume_nonempty_rows=True,
         )
 
 
@@ -416,8 +410,6 @@ class MetricGapAttention(nn.Module):
         packed_scalar: Tensor | None,
         work_dtype: torch.dtype,
         head_params: tuple[Tensor, Tensor, Tensor, Tensor],
-        *,
-        q_chunk: int | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Exact bounded-memory query-tiled FP32/FP64 causal attention reference (`P0-9`).
 
@@ -425,7 +417,6 @@ class MetricGapAttention(nn.Module):
         materialized quadratic formula while never materializing `(B, H, L, L)` tensors across
         layers (`< 2 GiB` saved storage at `L=8,192` vs `~676 GiB` materialized).
         """
-        eff_q_chunk = self._TILED_REF_Q_CHUNK if q_chunk is None else q_chunk
         beta_1d, gamma_t_1d, tau_1d, lam_s_1d = head_params
         batch, _hm, seq_len, _, _ = u.shape
         r_pos = self.compute_role_shifts(frame_axes, work_dtype)
@@ -454,8 +445,8 @@ class MetricGapAttention(nn.Module):
         md_chunks: list[Tensor] = []
         md2_chunks: list[Tensor] = []
 
-        for q0 in range(0, seq_len, eff_q_chunk):
-            q1 = min(seq_len, q0 + eff_q_chunk)
+        for q0 in range(0, seq_len, self._TILED_REF_Q_CHUNK):
+            q1 = min(seq_len, q0 + self._TILED_REF_Q_CHUNK)
             pos_q = pos_all[q0:q1]
             pos_k = pos_all[:q1]
             starts_q = None if starts is None else starts[:, q0:q1]
@@ -568,7 +559,7 @@ class MetricGapAttention(nn.Module):
         fast_hopper = fast_hopper_enabled()
         work_dtype = work_float_dtype(x.dtype)
         batch, seq_len, _, dim = x.shape
-        eff_starts = _resolve_starts(x, starts)
+        eff_starts = resolve_starts(x, starts)
         w_uv = torch.cat([self.w_proj, self.w_v], dim=0)
         uv_fused = try_fused_anchor_project_uv(
             x,
@@ -608,16 +599,14 @@ class MetricGapAttention(nn.Module):
                 self.n_metric_heads, self.metric_head_ch * dim
             )
             sq, sk, sv_f = self.scalar_branch.project_qkv_for_flash(s, work_dtype, packed_scalar)
-            flash_res = try_fused_flash_alg_attention(
+            s_agg_heads, v_agg_flat, mean_d, mean_d2 = fused_flash_alg_attention(
                 (u.flatten(-2).to(work_dtype), r_pos_flat, d_scale_m.squeeze(-1), v_flat.to(work_dtype)),
                 (sq, sk, sv_f),
                 (beta_1d, gamma_t_1d, tau_1d, lam_s_1d),
                 log2_power=self.radial_kernel.log2_power,
                 starts=starts,
             )
-            if flash_res is not None:
-                s_agg_heads, v_agg_flat, mean_d, mean_d2 = flash_res
-                return self.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
+            return self.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
 
         if not fast_hopper and seq_len >= self._TILED_REF_SEQ_THRESHOLD:
             v_agg_flat, s_agg_heads, mean_d, mean_d2 = self._tiled_reference_attention(
@@ -634,8 +623,10 @@ class MetricGapAttention(nn.Module):
             )
             return self.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
 
-        d2_unshifted = document_distances(u, None, eff_starts, fast_hopper=fast_hopper)
-        r_pos = self.compute_role_shifts(frame_axes, u.dtype)
+        d2_unshifted = document_distances(
+            u, None, eff_starts, fast_hopper=fast_hopper, already_anchored=True
+        )
+        r_pos = self.compute_role_shifts(frame_axes, work_dtype)
         d2_sem = bipolar_pair_dist_sq(d2_unshifted, u, r_pos)
         d_scale = d_scale_m.repeat_interleave(2, dim=1)
 
@@ -798,7 +789,7 @@ class GeometricEquivariantBlock(nn.Module):
         self, x: Tensor, s: Tensor, *, starts: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
         """Update `(B, L, C, N)` equivariantly and `(B, L, d_s)` invariantly."""
-        return self.forward_centered(x, document_center(x, _resolve_starts(x, starts)), s)
+        return self.forward_centered(x, document_center(x, resolve_starts(x, starts)), s)
 
 
 @final

@@ -16,7 +16,6 @@ from aro.train.posttrain_eval import (
     StageEvalReport,
     VerificationVerdict,
     evaluate_stage,
-    paired_delta,
     promotion_report,
 )
 
@@ -84,7 +83,6 @@ def test_evaluate_stage_exact_denominators_and_long_context() -> None:
     assert rep.domains["math"].pass_rate == pytest.approx(0.5)
     assert rep.domains["code"].eligible == 0
     assert rep.domains["code"].excluded == 1
-    assert rep.macro_verified_pass_rate == pytest.approx(0.5)
     assert rep.raw_scored_targets == 10
     assert rep.raw_scored_utf8_bytes == 22
     assert rep.raw_bpb is not None
@@ -282,14 +280,12 @@ def test_promotion_rejection_and_mismatch_guards() -> None:
     assert any("did not improve" in m for m in r_zero.reasons)
 
     diff_panel = _make_report("sft", base_good, panel_sha="q" * 64)
-    with pytest.raises(ValueError, match="Panel mismatch"):
-        _ = paired_delta(parent, diff_panel)
     with pytest.raises(ValueError, match="same frozen panel"):
         _ = promotion_report("sft", parent, diff_panel)
     with pytest.raises(ValueError, match="n_resamples"):
-        _ = paired_delta(parent, parent, n_resamples=10)
-    with pytest.raises(ValueError, match="No matched eligible"):
-        _ = paired_delta(parent, parent, domain="grounding")
+        _ = promotion_report("sft", parent, parent, n_resamples=10)
+    with pytest.raises(ValueError, match="Primary metric"):
+        _ = promotion_report("long_extension", parent, parent, n_resamples=200)
     with pytest.raises(ValueError, match="Primary metric"):
         _ = promotion_report("pref", parent, parent, n_resamples=200)
 
@@ -299,7 +295,7 @@ def test_eval_edge_cases() -> None:  # noqa: PLR0914
     parent = _make_report("base", {"chat": [0.0] * 20, "math": [0.5] * 20, "code": [0.5] * 20})
     subset_child = _make_report("sft", {"chat": [1.0] * 10, "math": [0.5] * 20, "code": [0.5] * 20})
     with pytest.raises(ValueError, match="different eligible subsets"):
-        _ = paired_delta(parent, subset_child, domain="chat")
+        _ = promotion_report("sft", parent, subset_child, n_resamples=200)
     bad_group_cases = tuple(
         EvalCaseResult(
             c.case_id, f"other_{c.group_id}", c.domain, c.passed, c.score, c.valid_stop, c.output_tokens
@@ -316,7 +312,7 @@ def test_eval_edge_cases() -> None:  # noqa: PLR0914
         cases=bad_group_cases,
     )
     with pytest.raises(ValueError, match="Group ID"):
-        _ = paired_delta(parent, bad_group, domain="chat")
+        _ = promotion_report("sft", parent, bad_group, n_resamples=200)
     chat_only = _make_report("sft", {"chat": [0.0] * 8}, public_macro=0.6, raw_bpb=0.9)
     with pytest.raises(ValueError, match="No matched verified RL cases"):
         _ = promotion_report("rl", chat_only, chat_only, n_resamples=200)

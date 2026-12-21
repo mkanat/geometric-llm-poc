@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, cast
@@ -18,7 +19,7 @@ from aro.data.chat_format import parse_assistant_turn_ids
 from aro.data.posttrain_sources import extract_terminal_math, strip_outer_math_delims
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from aro.data.chat_format import JsonValue, ParsedAssistantTurn, ToolDeclaration
 
@@ -43,7 +44,6 @@ class RewardOutcome:
     passed: bool
     reward: float
     failure_reason: str | None = None
-    extracted: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -302,22 +302,22 @@ def _parse_single_poly(expr: str) -> tuple[str | None, _Poly]:
 def _check_required_answer_format(  # noqa: PLR0911, PLR0912
     extracted: str,
     answer_format: Literal["expression", "integer", "reduced_rational"],
-) -> str | None:
+) -> tuple[tuple[str | None, _Poly] | None, str | None]:
     if answer_format == "expression":
-        return None
+        return None, None
     s = strip_outer_math_delims(extracted).rstrip(".")
     if any(tok in s for tok in ("$", "\\(", "\\)", "\\[", "\\]")):
-        return "invalid_embedded_math_delimiter"
+        return None, "invalid_embedded_math_delimiter"
     try:
         s = _strip_valid_thousands_commas(s)
     except ValueError as exc:
-        return str(exc)
+        return None, str(exc)
     if _SOLVED_INT_RE.match(s):
         if len(s.lstrip("+-")) > _MAX_INT_DIGITS:
-            return "integer_magnitude_exceeded"
-        return None
+            return None, "integer_magnitude_exceeded"
+        return (None, _poly_clean({0: Fraction(int(s))})), None
     if answer_format == "integer":
-        return "unsolved_integer_answer"
+        return None, "unsolved_integer_answer"
     # Reduced rational: either `p/q` or `\\frac{p}{q}` (optional leading sign) with q > 1 and gcd(|p|, q) == 1.
     frac_s = s
     sign_prefix = ""
@@ -331,25 +331,25 @@ def _check_required_answer_format(  # noqa: PLR0911, PLR0912
             den_rest = rest[after_num:].lstrip()
             den_s, after_den = _extract_brace_group(den_rest, 0)
         except ValueError:
-            return "unsolved_rational_answer"
+            return None, "unsolved_rational_answer"
         if den_rest[after_den:].strip():
-            return "unsolved_rational_answer"
+            return None, "unsolved_rational_answer"
         num_s = sign_prefix + num_s.strip()
         den_s = den_s.strip()
         if not (_SOLVED_INT_RE.match(num_s) and _SOLVED_INT_RE.match(den_s)):
-            return "unsolved_rational_answer"
+            return None, "unsolved_rational_answer"
     else:
         m = _SOLVED_FRAC_RE.match(s)
         if m is None:
-            return "unsolved_rational_answer"
+            return None, "unsolved_rational_answer"
         num_s, den_s = m.group(1), m.group(2)
     if len(num_s.lstrip("+-")) > _MAX_INT_DIGITS or len(den_s.lstrip("+-")) > _MAX_INT_DIGITS:
-        return "integer_magnitude_exceeded"
+        return None, "integer_magnitude_exceeded"
     num_i = int(num_s)
     den_i = int(den_s)
     if den_i <= 1 or math.gcd(abs(num_i), den_i) != 1:
-        return "unreduced_rational_answer"
-    return None
+        return None, "unreduced_rational_answer"
+    return (None, _poly_clean({0: Fraction(num_i, den_i)})), None
 
 
 def verify_math(  # noqa: PLR0913
@@ -365,16 +365,20 @@ def verify_math(  # noqa: PLR0913
     extracted, err = extract_terminal_math(text)
     if err is not None or extracted is None:
         return RewardOutcome(passed=False, reward=0.0, failure_reason=err)
-    fmt_err = _check_required_answer_format(extracted, answer_format)
+    parsed_fmt, fmt_err = _check_required_answer_format(extracted, answer_format)
     if fmt_err is not None:
-        return RewardOutcome(passed=False, reward=0.0, failure_reason=fmt_err, extracted=extracted)
+        return RewardOutcome(passed=False, reward=0.0, failure_reason=fmt_err)
     try:
-        got_kind, got_val = _parse_math_value(extracted)
+        got_kind, got_val = (
+            ("poly", cast("object", parsed_fmt))
+            if parsed_fmt is not None
+            else _parse_math_value(extracted)
+        )
         exp_kind, exp_val = _parse_math_value(expected_answer)
     except ValueError as exc:
-        return RewardOutcome(passed=False, reward=0.0, failure_reason=str(exc), extracted=extracted)
+        return RewardOutcome(passed=False, reward=0.0, failure_reason=str(exc))
     if got_kind != exp_kind:
-        return RewardOutcome(passed=False, reward=0.0, failure_reason="answer_kind_mismatch", extracted=extracted)
+        return RewardOutcome(passed=False, reward=0.0, failure_reason="answer_kind_mismatch")
 
     matched = got_val == exp_val
     if not matched and abs_tol is not None and got_kind == "poly":
@@ -385,9 +389,11 @@ def verify_math(  # noqa: PLR0913
         if g_const is not None and e_const is not None:
             matched = math.isclose(float(g_const), float(e_const), rel_tol=0.0, abs_tol=abs_tol)
     if not matched:
-        return RewardOutcome(passed=False, reward=0.0, failure_reason="wrong_answer", extracted=extracted)
-    reward = (0.95 + (0.05 if valid_think else 0.0)) if require_think else 1.0
-    return RewardOutcome(passed=True, reward=reward, extracted=extracted)
+        return RewardOutcome(passed=False, reward=0.0, failure_reason="wrong_answer")
+    return RewardOutcome(
+        passed=True,
+        reward=(0.95 + (0.05 if valid_think else 0.0)) if require_think else 1.0,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -405,9 +411,9 @@ def strict_json_equal(a: object, b: object) -> bool:
         la = cast("list[object]", a)
         lb = cast("list[object]", b)
         return len(la) == len(lb) and all(map(strict_json_equal, la, lb, strict=True))
-    if isinstance(a, dict) and isinstance(b, dict):
-        da = cast("dict[object, object]", a)
-        db = cast("dict[object, object]", b)
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        da = cast("Mapping[object, object]", a)
+        db = cast("Mapping[object, object]", b)
         return da.keys() == db.keys() and all(strict_json_equal(da[k], db[k]) for k in da)
     return a == b
 
@@ -497,24 +503,18 @@ def verify_tool_turn(  # noqa: PLR0911, PLR0912, PLR0913
     expected_final_json: Mapping[str, JsonValue] | None = None,
     required_transitions: Sequence[str] = (),
     completed_transitions: Sequence[str] = (),
-    expect_no_call: bool = False,
     parsed: ParsedAssistantTurn | None = None,
 ) -> RewardOutcome:
     """Strictly verify one generated assistant tool or terminal turn from exact integer IDs."""
     if parsed is None:
-        parsed = parse_assistant_turn_ids(generated_ids, byte_table, strict=True)
+        parsed = parse_assistant_turn_ids(generated_ids, byte_table)
     if parsed.stop_reason != "im_end":
         return RewardOutcome(passed=False, reward=0.0, failure_reason=f"bad_stop:{parsed.stop_reason}")
-    by_name = {d.name: d for d in declared_tools}
-
-    if expect_no_call:
-        if parsed.tool_calls:
-            return RewardOutcome(passed=False, reward=0.0, failure_reason="unexpected_tool_call")
-        return RewardOutcome(passed=True, reward=1.0, extracted=parsed.content)
 
     if expected_calls is not None:
         if len(parsed.tool_calls) != len(expected_calls):
             return RewardOutcome(passed=False, reward=0.0, failure_reason="wrong_call_count")
+        by_name = {d.name: d for d in declared_tools}
         seen: set[str] = set() if prior_call_ids is None else set(prior_call_ids)
         for call, (exp_name, exp_args) in zip(parsed.tool_calls, expected_calls, strict=True):
             if call.id in seen:
@@ -526,7 +526,7 @@ def verify_tool_turn(  # noqa: PLR0911, PLR0912, PLR0913
             schema_err = _validate_tool_call_schema(call.arguments, decl)
             if schema_err is not None:
                 return RewardOutcome(passed=False, reward=0.0, failure_reason=schema_err)
-            if call.name != exp_name or not strict_json_equal(call.arguments, dict(exp_args)):
+            if call.name != exp_name or not strict_json_equal(call.arguments, exp_args):
                 return RewardOutcome(passed=False, reward=0.0, failure_reason="call_mismatch")
         return RewardOutcome(passed=True, reward=1.0)
 
@@ -542,9 +542,9 @@ def verify_tool_turn(  # noqa: PLR0911, PLR0912, PLR0913
         obj = _parse_unique_json_object(parsed.content)
         if obj is None:
             return RewardOutcome(passed=False, reward=0.0, failure_reason="invalid_final_json")
-        if not strict_json_equal(obj, dict(expected_final_json)):
+        if not strict_json_equal(obj, expected_final_json):
             return RewardOutcome(passed=False, reward=0.0, failure_reason="final_json_mismatch")
-    return RewardOutcome(passed=True, reward=1.0, extracted=parsed.content)
+    return RewardOutcome(passed=True, reward=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -569,18 +569,18 @@ def verify_grounded(  # noqa: PLR0911
     ev_raw = obj["evidence_ids"]
     if not isinstance(ev_raw, list) or not all(isinstance(x, str) for x in ev_raw):
         return RewardOutcome(passed=False, reward=0.0, failure_reason="invalid_evidence_ids_type")
-    ev_list = [cast("str", x) for x in ev_raw]
-    if len(ev_list) != len(set(ev_list)):
+    ev_set = set(cast("list[str]", ev_raw))
+    if len(ev_raw) != len(ev_set):
         return RewardOutcome(passed=False, reward=0.0, failure_reason="duplicate_evidence_ids")
     if insufficient:
-        if ans != "INSUFFICIENT_EVIDENCE" or ev_list:
+        if ans != "INSUFFICIENT_EVIDENCE" or ev_set:
             return RewardOutcome(passed=False, reward=0.0, failure_reason="failed_abstention")
-        return RewardOutcome(passed=True, reward=1.0, extracted=text.strip())
+        return RewardOutcome(passed=True, reward=1.0)
     if not strict_json_equal(ans, expected_answer):
         return RewardOutcome(passed=False, reward=0.0, failure_reason="wrong_grounded_answer")
-    if set(ev_list) != set(expected_evidence_ids):
+    if ev_set != set(expected_evidence_ids):
         return RewardOutcome(passed=False, reward=0.0, failure_reason="wrong_evidence_set")
-    return RewardOutcome(passed=True, reward=1.0, extracted=text.strip())
+    return RewardOutcome(passed=True, reward=1.0)
 
 
 def compare_cases(

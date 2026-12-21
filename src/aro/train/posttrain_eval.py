@@ -10,12 +10,11 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 import torch
 
-from aro.data.scaling_corpus import compute_bpb
 from aro.inference import StaticInferenceSession
 from aro.nn_utils import highest_precision_scope, module_device
 from aro.train.public_eval import score_long_context, stable_digest
@@ -173,16 +172,6 @@ class StageEvalReport:
         """Quick dev screens are exploratory; only locked panels support release claims."""
         return self.panel_kind != "locked"
 
-    @property
-    def macro_verified_pass_rate(self) -> float | None:
-        """Macro pass@1 over present verified RL domains."""
-        rates = [
-            self.domains[d].pass_rate
-            for d in VERIFIED_RL_DOMAINS
-            if d in self.domains and self.domains[d].eligible > 0
-        ]
-        return None if not rates else sum(rates) / float(len(rates))
-
 
 @dataclass(frozen=True, slots=True)
 class PairedDelta:
@@ -268,7 +257,7 @@ def _score_raw_windows_fp64(
         nll_sum += float(token_nll.sum().item())
         total_targets += len(win) - 1
         total_bytes += int(n_bytes)
-    bpb = compute_bpb(nll_sum / float(total_targets), total_targets, total_bytes)
+    bpb = nll_sum / (math.log(2.0) * float(total_bytes))
     return nll_sum, total_targets, total_bytes, bpb
 
 
@@ -328,7 +317,7 @@ def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
                 stop_token_ids=case.stop_token_ids,
             )
             turn_slice = full_out[0, len(running) :].cpu()
-            turn_ids = tuple(int(turn_slice[i].item()) for i in range(turn_slice.shape[0]))
+            turn_ids = tuple(cast("list[int]", turn_slice.tolist()))
             running.extend(turn_ids)
             total_out_tokens += len(turn_ids)
             last_turn_ids = turn_ids
@@ -358,7 +347,7 @@ def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
         stop_token_ids=case.stop_token_ids,
     )
     gen_slice = full_out[0, len(case.prompt_ids) :].cpu()
-    gen_ids = tuple(int(gen_slice[i].item()) for i in range(gen_slice.shape[0]))
+    gen_ids = tuple(cast("list[int]", gen_slice.tolist()))  # pyright: ignore[reportUnknownMemberType]
     verdict = verifier(case, gen_ids)
     return EvalCaseResult(
         case_id=case.case_id,
@@ -384,6 +373,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
     tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]]
     | None = None,
     stop_deadline_unix: float | None = None,
+    panel_sha256: str | None = None,
 ) -> StageEvalReport:
     """Evaluate `model` on `panel` using strict FP32: generative, preference-likelihood, and multi-turn tools."""
     was_training = model.training
@@ -453,7 +443,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
         stage=stage,
         checkpoint_sha256=checkpoint_sha256,
         panel_id=panel.panel_id,
-        panel_sha256=panel.sha256(),
+        panel_sha256=panel.sha256() if panel_sha256 is None else panel_sha256,
         panel_kind=panel.panel_kind,
         domains=domain_metrics,
         cases=tuple(results),
@@ -517,35 +507,24 @@ def _bootstrap_group_arrays(
     )
 
 
-def _index_cases_strict(
-    cases: Sequence[EvalCaseResult],
-    *,
-    domain: str | None = None,
-) -> dict[str, EvalCaseResult]:
+def _index_cases_strict(cases: Sequence[EvalCaseResult]) -> dict[str, EvalCaseResult]:
     out: dict[str, EvalCaseResult] = {}
     for c in cases:
-        if domain is not None and c.domain != domain:
-            continue
         if c.case_id in out:
             raise ValueError(f"Duplicate case_id {c.case_id!r} in evaluation report")
         out[c.case_id] = c
     return out
 
 
-def _pair_cases_by_cell(  # noqa: PLR0913
+def _pair_cases_by_cell(
     parent: StageEvalReport,
     child: StageEvalReport,
-    *,
-    domain: str | None = None,
-    use_binary_pass: bool = True,
-    require_exact_panel: bool = True,
-    split_grounding_cells: bool = False,
 ) -> dict[str, _GroupArrays]:
-    p_map = _index_cases_strict(parent.cases, domain=domain)
-    c_map = _index_cases_strict(child.cases, domain=domain)
-    if require_exact_panel and set(p_map) != set(c_map):
+    p_map = _index_cases_strict(parent.cases)
+    c_map = _index_cases_strict(child.cases)
+    if p_map.keys() != c_map.keys():
         raise ValueError("Parent and child scored different eligible subsets")
-    shared_ids = sorted(set(p_map) & set(c_map))
+    shared_ids = sorted(p_map)
     if not shared_ids:
         return {}
 
@@ -556,47 +535,16 @@ def _pair_cases_by_cell(  # noqa: PLR0913
         cc = c_map[cid]
         if pc.group_id != cc.group_id or pc.domain != cc.domain or pc.context_budget != cc.context_budget:
             raise ValueError(f"Group ID or domain mismatch on case {cid!r}: {pc.group_id!r} vs {cc.group_id!r}")
-        p_val = (1.0 if pc.passed else 0.0) if use_binary_pass else pc.score
-        c_val = (1.0 if cc.passed else 0.0) if use_binary_pass else cc.score
-        cell_key = "all" if (domain is None and not split_grounding_cells) else pc.domain
-        p_by_cell.setdefault(cell_key, {}).setdefault(pc.group_id, []).append(p_val)
-        c_by_cell.setdefault(cell_key, {}).setdefault(cc.group_id, []).append(c_val)
-        if split_grounding_cells and pc.domain == "grounding" and pc.context_budget > 0:
+        p_val = 1.0 if pc.passed else 0.0
+        c_val = 1.0 if cc.passed else 0.0
+        p_by_cell.setdefault(pc.domain, {}).setdefault(pc.group_id, []).append(p_val)
+        c_by_cell.setdefault(pc.domain, {}).setdefault(cc.group_id, []).append(c_val)
+        if pc.domain == "grounding" and pc.context_budget > 0:
             sub_cell = "grounding_short" if pc.context_budget < 4096 else "grounding_long"
             p_by_cell.setdefault(sub_cell, {}).setdefault(pc.group_id, []).append(p_val)
             c_by_cell.setdefault(sub_cell, {}).setdefault(cc.group_id, []).append(c_val)
 
     return {cell: _to_group_arrays(p_by_cell[cell], c_by_cell[cell]) for cell in sorted(p_by_cell)}
-
-
-def paired_delta(  # noqa: PLR0913
-    parent: StageEvalReport,
-    child: StageEvalReport,
-    *,
-    domain: str | None = None,
-    use_binary_pass: bool = True,
-    n_resamples: int = 10_000,
-    seed: int = 42,
-    require_exact_panel: bool = True,
-) -> PairedDelta:
-    """Compute symmetric cluster-paired `child - parent` delta keeping twin worlds together."""
-    if require_exact_panel and parent.panel_sha256 != child.panel_sha256:
-        raise ValueError(
-            f"Panel mismatch between parent ({parent.panel_sha256[:12]}) and child ({child.panel_sha256[:12]})"
-        )
-    if n_resamples < 100:
-        raise ValueError(f"n_resamples must be >= 100, got {n_resamples}")
-    cells = _pair_cases_by_cell(
-        parent,
-        child,
-        domain=domain,
-        use_binary_pass=use_binary_pass,
-        require_exact_panel=require_exact_panel,
-    )
-    metric = "all" if domain is None else domain
-    if metric not in cells:
-        raise ValueError(f"No matched eligible cases for domain={domain!r}")
-    return _bootstrap_group_arrays(cells[metric], metric=metric, n_resamples=n_resamples, seed=seed)
 
 
 def _macro_verified_delta_from_arrays(
@@ -619,8 +567,8 @@ def _macro_verified_delta_from_arrays(
         n_g = len(p_sums)
         total_cases += n_cases
         total_groups += n_g
-        p_macro += float(p_sums.sum() / counts.sum())
-        c_macro += float(c_sums.sum() / counts.sum())
+        p_macro += float(p_sums.sum() / n_cases)
+        c_macro += float(c_sums.sum() / n_cases)
         idx = rng.integers(0, n_g, size=(n_resamples, n_g))
         boot_total += (c_sums - p_sums)[idx].sum(axis=1) / counts[idx].sum(axis=1)
     p_macro /= float(len(doms))
@@ -654,14 +602,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     if n_resamples < 100:
         raise ValueError(f"n_resamples must be >= 100, got {n_resamples}")
     primary_metric = PRIMARY_METRIC_BY_STAGE[stage]
-    shared_domains = sorted(set(parent.domains) & set(child.domains))
-    arrays_by_cell = _pair_cases_by_cell(
-        parent,
-        child,
-        use_binary_pass=True,
-        require_exact_panel=True,
-        split_grounding_cells=True,
-    )
+    arrays_by_cell = _pair_cases_by_cell(parent, child)
     domain_deltas: dict[str, PairedDelta] = {
         cell: _bootstrap_group_arrays(arr, metric=cell, n_resamples=n_resamples, seed=seed)
         for cell, arr in arrays_by_cell.items()
@@ -760,6 +701,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
 
     cum_vs_base: dict[str, float] = {}
     if base is not None:
+        shared_domains = sorted(set(parent.domains) & set(child.domains))
         for dom in shared_domains:
             if dom in base.domains and base.domains[dom].eligible > 0 and child.domains[dom].eligible > 0:
                 cum_vs_base[dom] = child.domains[dom].mean_score - base.domains[dom].mean_score

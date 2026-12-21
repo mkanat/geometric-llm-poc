@@ -106,8 +106,6 @@ py_library(
         "//tools:__pkg__",
     ],
     deps = [
-        "//src/aro:spec_parsing",
-        "@pypi//numpy",
         "@pypi//tokenizers",
     ],
 )

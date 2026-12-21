@@ -8,7 +8,7 @@ microbatches divide by the exact global denominator instead of averaging local m
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 import torch
 from torch.nn import functional as fn
@@ -86,12 +86,11 @@ class PolicyLossConfig:
             raise ValueError(f"kl_coeff must be non-negative, got {self.kl_coeff}")
 
 
-def masked_nll(lp: torch.Tensor, mask: torch.Tensor) -> LossTerms:
-    """Return `(-sum(mask * lp), sum(mask))` for exact global masked SFT normalization."""
-    m = mask.to(lp.dtype)
-    count = m.sum()
-    numerator = -(lp * m).sum()
-    n_val = float(count.detach().item())
+def masked_nll(lp: torch.Tensor) -> LossTerms:
+    """Return `(-sum(lp), len(lp))` for exact global masked SFT normalization over selected tokens."""
+    n_val = float(lp.numel())
+    count = torch.tensor(n_val, device=lp.device, dtype=lp.dtype)
+    numerator = -lp.sum()
     num_val = float(numerator.detach().item())
     mean_nll = num_val / n_val if n_val > 0.0 else 0.0
     return LossTerms(
@@ -147,6 +146,7 @@ def pair_loss(  # noqa: PLR0914
         wins = (u_c > u_r) if cfg.mode == "simpo" else (margin > 0.0)
         win_sum = float(wins.to(torch.float64).sum().item())
         len_bias_sum = float((c_cnt - r_cnt).sum().item())
+        scored_toks = float((c_cnt + r_cnt).sum().item())
         metrics = {
             "chosen_nll": c_nll_sum / float(n_pairs),
             "rejected_nll": r_nll_sum / float(n_pairs),
@@ -159,6 +159,7 @@ def pair_loss(  # noqa: PLR0914
             "win_sum": win_sum,
             "length_bias_sum": len_bias_sum,
             "pair_count": float(n_pairs),
+            "scored_tokens": scored_toks,
         }
     return LossTerms(numerator=numerator, count=count, has_signal=True, metrics=metrics)
 
@@ -173,79 +174,70 @@ def advantages(
     """Compute group-relative advantages; constant-reward groups yield exact zero."""
     r = reward.to(torch.float64)
     adv = torch.zeros_like(r)
-    uniq_gids = sorted({int(group_ids[i].item()) for i in range(int(group_ids.shape[0]))})
+    uniq_gids = set(cast("list[int]", group_ids.tolist()))  # pyright: ignore[reportUnknownMemberType]
     for gid in uniq_gids:
         sel = group_ids == gid
         g_r = r[sel]
         centered = g_r - g_r.mean()
         if mode == "grpo":
             std = centered.square().mean().sqrt()
-            if float(std.item()) <= 0.0:
-                adv[sel] = 0.0
-            else:
+            if float(std.item()) > 0.0:
                 adv[sel] = centered / (std + eps)
         else:
             adv[sel] = centered
     return adv.to(reward.dtype)
 
 
-def policy_loss(  # noqa: PLR0913, PLR0914, PLR0917
-    lp: torch.Tensor,
-    old_lp: torch.Tensor,
+def selected_policy_loss(  # noqa: PLR0913, PLR0914, PLR0917
+    sel_lp: torch.Tensor,
+    sel_old_lp: torch.Tensor,
     adv: torch.Tensor,
     mask: torch.Tensor,
-    kl: torch.Tensor | None,
+    sel_kl: torch.Tensor | None,
     cfg: PolicyLossConfig,
 ) -> LossTerms:
-    """Compute Dr. GRPO (fixed-H) or GRPO clipped surrogate numerator and global denominator count.
-
-    Expects `lp`, `old_lp`, `mask` of shape `(B, T)`, `adv` of shape `(B,)`, and optional `kl` of
-    shape `(B, T)`.
-    """
-    m = mask.to(lp.dtype)
-    batch_size = int(lp.shape[0])
-    adv_col = adv.to(lp.dtype).unsqueeze(-1)
-    log_ratio = lp - old_lp.detach().to(lp.dtype)
+    """Compact selected-token policy loss operating only on active action tokens `(M,)` without dense `(B, T)` buffers."""
+    batch_size = int(mask.shape[0])
+    sel_adv = adv.to(sel_lp.dtype).unsqueeze(-1).expand_as(mask)[mask]
+    log_ratio = sel_lp - sel_old_lp.detach().to(sel_lp.dtype)
     ratio = torch.exp(log_ratio)
     clipped = torch.clamp(ratio, cfg.clip_low, cfg.clip_high)
-    surr = torch.minimum(ratio * adv_col, clipped * adv_col)
+    surr = torch.minimum(ratio * sel_adv, clipped * sel_adv)
 
-    if kl is not None and cfg.kl_coeff > 0.0:
-        objective = surr - cfg.kl_coeff * kl.to(lp.dtype)
+    if sel_kl is not None and cfg.kl_coeff > 0.0:
+        objective = surr - cfg.kl_coeff * sel_kl.to(sel_lp.dtype)
         has_kl = True
     else:
         objective = surr
         has_kl = False
 
     if cfg.mode == "dr_grpo":
-        numerator = -(m * objective).sum()
+        numerator = -objective.sum()
         denom = float(batch_size * cfg.action_budget_h)
     else:
-        row_counts = m.sum(dim=-1).clamp_min(1.0)
-        row_means = (m * objective).sum(dim=-1) / row_counts
-        numerator = -row_means.sum()
+        row_counts = mask.sum(dim=-1).to(sel_lp.dtype).clamp_min(1.0)
+        row_idx = torch.arange(batch_size, device=mask.device).unsqueeze(-1).expand_as(mask)[mask]
+        row_sums = torch.zeros(batch_size, device=sel_lp.device, dtype=sel_lp.dtype)
+        row_sums = row_sums.index_add(0, row_idx, objective)
+        numerator = -(row_sums / row_counts).sum()
         denom = float(batch_size)
 
-    count = torch.tensor(denom, device=lp.device, dtype=lp.dtype)
+    count = torch.tensor(denom, device=sel_lp.device, dtype=sel_lp.dtype)
     with torch.no_grad():
-        total_actions = float(m.sum().item())
+        total_actions = float(sel_lp.numel())
         active_adv = bool((adv.abs() > 0.0).any().item()) and total_actions > 0.0
         has_signal = active_adv or (has_kl and total_actions > 0.0)
         if total_actions > 0.0:
-            is_clipped = ((ratio < cfg.clip_low) | (ratio > cfg.clip_high)) & (m > 0.0)
+            is_clipped = (ratio < cfg.clip_low) | (ratio > cfg.clip_high)
             clipped_actions = float(is_clipped.sum().item())
-            kl_sum = float(((old_lp.detach() - lp.detach()) * m).sum().item())
+            kl_sum = float((-log_ratio.detach()).sum().item())
             clip_frac = clipped_actions / total_actions
             sampled_kl = kl_sum / total_actions
-            max_ratio = float(ratio[m > 0.0].max().item())
-            min_ratio = float(ratio[m > 0.0].min().item())
         else:
             clipped_actions = 0.0
             kl_sum = 0.0
             clip_frac = 0.0
             sampled_kl = 0.0
-            max_ratio = 1.0
-            min_ratio = 1.0
     return LossTerms(
         numerator=numerator,
         count=count,
@@ -255,8 +247,6 @@ def policy_loss(  # noqa: PLR0913, PLR0914, PLR0917
             "sampled_kl": sampled_kl,
             "clipped_actions": clipped_actions,
             "kl_sum": kl_sum,
-            "max_ratio": max_ratio,
-            "min_ratio": min_ratio,
             "action_tokens": total_actions,
         },
     )

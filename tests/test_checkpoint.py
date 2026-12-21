@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
 import pytest
 import torch
@@ -48,7 +47,6 @@ def _save(
 def test_fp64_checkpoint_loads_in_fp64_with_identical_outputs(tmp_path: Path) -> None:
     model = _model().double().eval()
     loaded = load_checkpoint(_save(tmp_path / "m.pt", "aro", model, step=3))
-    assert loaded.kind == "aro"
     assert type(loaded.model) is type(model)
     assert not loaded.model.training
     assert loaded.payload["step"] == 3
@@ -106,11 +104,10 @@ def test_unknown_config_value_or_key_is_rejected(tmp_path: Path) -> None:
 def test_kind_is_checked_and_required(tmp_path: Path) -> None:
     legacy_path = _save(tmp_path / "gpt.pt", "gpt", _model())
     with pytest.raises(ValueError, match="Unsupported model_kind"):
-        _ = load_checkpoint(legacy_path, kind="aro")
+        _ = load_checkpoint(legacy_path)
     bare = _save(tmp_path / "bare.pt", None, _model())
     with pytest.raises(ValueError, match="no model_kind"):
         _ = load_checkpoint(bare)
-    assert isinstance(load_checkpoint(bare, kind="aro").model, AROLanguageModel)
 
 
 def test_mixed_float_dtypes_need_an_explicit_dtype(tmp_path: Path) -> None:
@@ -166,9 +163,6 @@ def test_aro_config_type_checks_values() -> None:
 def test_aro_config_accepts_retired_features_only_when_off() -> None:
     archived: dict[str, object] = {
         "vocab_size": 256,
-        "local_ctx_compat_mode": "none",
-        "local_ctx_compat_dim": 16,
-        "local_ctx_compat_ramp_scale": 32.0,
         "dropout": 0.0,
         "time_ruler_mode": "rational_subquad",
         "use_bipolar_roles": True,
@@ -180,38 +174,33 @@ def test_aro_config_accepts_retired_features_only_when_off() -> None:
         "readout_mode": "alg_gap",
         "use_witness": False,
         "use_recursive_mediator": False,
+        "recursive_ctx_center": None,
         "emergent_frame_method": "qr",
     }
     assert AROLMConfig.from_dict(archived) == AROLMConfig(vocab_size=256)
     with pytest.raises(
-        ValueError, match="Retired AROLMConfig key local_ctx_compat_mode"
+        ValueError, match="Retired AROLMConfig key recursive_ctx_center"
     ):
-        _ = AROLMConfig.from_dict({**archived, "local_ctx_compat_mode": "additive"})
+        _ = AROLMConfig.from_dict({**archived, "recursive_ctx_center": 1.0})
     with pytest.raises(ValueError, match="Retired AROLMConfig key use_witness"):
         _ = AROLMConfig.from_dict({**archived, "use_witness": True})
 
 
-def test_config_from_dict_coerces_scalars_literals_and_rejects_bad_types() -> None:
+def test_config_from_dict_coerces_supported_types_and_rejects_bad_types() -> None:
     @dataclass(frozen=True)
     class _Sample:
-        flag: bool = False
-        rate: float = 0.0
-        mode: Literal["a", "b"] = "a"
+        count: int = 1
+        opt: int | None = None
+        dims: tuple[int, ...] | None = None
 
-    parsed = config_from_dict(_Sample, {"flag": True, "rate": 1, "mode": "b"})
-    assert parsed.flag is True
-    assert isinstance(parsed.rate, float)
-    assert math.isclose(parsed.rate, 1.0, abs_tol=0.0)
-    assert parsed.mode == "b"
+    parsed = config_from_dict(_Sample, {"count": 3, "opt": None, "dims": [4, 8]})
+    assert parsed == _Sample(count=3, opt=None, dims=(4, 8))
+    assert config_from_dict(_Sample, {"opt": 5}).opt == 5
 
-    with pytest.raises(TypeError, match="flag must be a boolean"):
-        _ = config_from_dict(_Sample, {"flag": 1})
-    with pytest.raises(TypeError, match="rate must be a number"):
-        _ = config_from_dict(_Sample, {"rate": "0.1"})
-    with pytest.raises(TypeError, match="rate must be a number"):
-        _ = config_from_dict(_Sample, {"rate": True})
-    with pytest.raises(ValueError, match="Unsupported mode"):
-        _ = config_from_dict(_Sample, {"mode": "c"})
+    with pytest.raises(TypeError, match="count must be an integer"):
+        _ = config_from_dict(_Sample, {"count": True})
+    with pytest.raises(TypeError, match="dims must be a sequence"):
+        _ = config_from_dict(_Sample, {"dims": 4})
 
     @dataclass(frozen=True)
     class _Named:

@@ -12,12 +12,12 @@ from aro.geometry import (
     build_emergent_spatial_frame,
     cached_causal_mask,
     cached_eye_bool,
-    channel_pairwise_dist_sq,
     clear_static_geometry_cache,
     measure_embedding_geometry,
     prewarm_static_geometry_cache,
     zero_sum_contrast_matrix,
 )
+from tests.invariant_checks import channel_pairwise_dist_sq
 
 # zero_sum_contrast_matrix(3, 5) at the default float32 dtype, pinned bit-for-bit.
 _PINNED_CONTRASTS = (

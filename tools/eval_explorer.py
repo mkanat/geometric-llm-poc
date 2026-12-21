@@ -529,7 +529,7 @@ class LocalAROGenerator:
 
         with self._lock:
             if self._model is None or self._tok is None or self._session is None:
-                loaded = load_checkpoint(self.ckpt_path, kind="aro")
+                loaded = load_checkpoint(self.ckpt_path)
                 self._model = loaded.model.eval()
                 self._session = StaticInferenceSession(self._model)
                 summary = loaded.payload.get("summary")

@@ -275,20 +275,21 @@ def extract_firewall_spans(task: str, row: Mapping[str, object]) -> BenchmarkFir
     if task == "sciq":
         support = str(row["support"]).lstrip()
         q = str(row["question"])
-        eval_prompt = format_sciq_prompt(support, q)
         choices = [
             str(row["correct_answer"]),
             str(row["distractor1"]),
             str(row["distractor2"]),
             str(row["distractor3"]),
         ]
-        fields = [f for f in (support, q, *choices) if f.strip()]
-        pairs = [f"{q} {c}" for c in choices if c.strip()] + [
-            f"Question: {q}\nAnswer: {c}" for c in choices if c.strip()
+        non_empty_choices = [c for c in choices if c.strip()]
+        fields = [f for f in (support, q) if f.strip()] + non_empty_choices
+        pairs = [f"{q} {c}" for c in non_empty_choices] + [
+            f"Question: {q}\nAnswer: {c}" for c in non_empty_choices
         ]
         if support.strip():
+            eval_prompt = format_sciq_prompt(support, q)
             pairs.append(f"{support} {q}")
-            pairs.extend(f"{eval_prompt} {c}" for c in choices if c.strip())
+            pairs.extend(f"{eval_prompt} {c}" for c in non_empty_choices)
         return BenchmarkFirewallSpans(fields=tuple(fields), disambiguated_pairs=tuple(pairs))
 
     if task == "winogrande":

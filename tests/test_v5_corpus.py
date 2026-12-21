@@ -62,14 +62,12 @@ from aro.data.sota_corpus import (
     train_sota_byte_bpe,
 )
 from aro.data.v5_packer import (
-    V5_STORED_IDS_PER_FULL_BLOCK,
     V5_TARGETS_PER_FULL_BLOCK,
     AtomicPlacement,
     PackableRecord,
     ProportionalRawMixer,
     allocate_integer_quotas,
     pack_v5_block,
-    schedule_atomic_updates,
     schedule_atomic_updates_with_report,
     stable_pack_digest,
     verify_atomic_block_invariants,
@@ -413,7 +411,6 @@ def test_upgraded_firewall_stride1_short_questions_math_code_and_license() -> No
 
 def test_v5_packer_exact_shard_math_and_atomic_strided_reader(tmp_path: Path) -> None:  # noqa: PLR0914
     assert V5_TARGETS_PER_FULL_BLOCK == 262_144_000
-    assert V5_STORED_IDS_PER_FULL_BLOCK == 262_144_001
 
     quotas = allocate_integer_quotas(1000, {"a": 333_333, "b": 333_333, "c": 333_334})
     assert sum(quotas.values()) == 1000
@@ -436,7 +433,7 @@ def test_v5_packer_exact_shard_math_and_atomic_strided_reader(tmp_path: Path) ->
             PackableRecord("tool", "t_0", tuple(range(60, 60 + 9)), atomic=True, kind="tool_loop"),
         ],
     }
-    sched = schedule_atomic_updates(
+    sched, _ = schedule_atomic_updates_with_report(
         atom_recs, total_updates=updates, streams=streams, max_uses_by_source={"chat": 1, "tool": 2}
     )
     # Verify pass-2 separation >= 25% of updates.
@@ -923,7 +920,6 @@ def test_v5_long_extension_packing_fills_adjacent_atomic_gaps_with_long_raw(tmp_
         {k: plan.feasible_targets[k] for k in raw_iters},
         raw_iters,
         allow_exhaustion_tolerance=0.05,
-        filler_source_aliases={"fineweb": "long_fineweb"},
     )
     blens = np.full(128, 2, dtype="<u2")
     blens[:32] = 0

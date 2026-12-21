@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.checkpoint import build_model, load_checkpoint
+from aro.models.checkpoint import load_checkpoint
 from aro.models.config_dict import config_from_dict
 from aro.nn_utils import seed_all
 
@@ -131,11 +131,6 @@ def test_checkpoints_with_pickled_objects_are_refused(tmp_path: Path) -> None:
     path = _save(tmp_path / "obj.pt", "aro", _model(), where=Path("/x"))
     with pytest.raises(Exception, match="weights_only"):
         _ = load_checkpoint(path)
-
-
-def test_build_model_rejects_unknown_kind() -> None:
-    with pytest.raises(ValueError, match="Unsupported model_kind"):
-        _ = build_model("rnn", {})
 
 
 def test_aro_config_missing_keys_take_dataclass_defaults() -> None:

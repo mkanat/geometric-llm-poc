@@ -1173,14 +1173,16 @@ def test_strided_block_reader_rejects_truncated_or_altered_shards(tmp_path: Path
         _ = StridedBlockReader(tmp_path, BlockManifest((_block(),))).batch(0)
 
 
-def test_arm_c_preset_wsd_stable_step_and_fused_capturable_sync() -> None:
-    """Verify Arm C preset, WSD stable step predicate, implicit frame_dim init, and capturable sync."""
-    arm_c = AROLMConfig.arm_c()
+def test_717m_cfg_wsd_stable_step_and_fused_capturable_sync() -> None:
+    """Verify 717M Arm C config, WSD stable step predicate, implicit frame_dim init, and capturable sync."""
+    from aro.train.sota_717m import build_717m_aro_cfg  # noqa: PLC0415
+
+    arm_c = build_717m_aro_cfg("c6")
     assert (arm_c.spatial_dim, arm_c.num_channels, arm_c.n_layers, arm_c.scalar_dim) == (
         128,
         6,
-        14,
-        768,
+        22,
+        1536,
     )
     assert arm_c.resolved_frame_dim == 128
 

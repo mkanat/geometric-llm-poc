@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 V5_UPDATE_TOKENS = 65_536
 V5_UPDATES_PER_FULL_BLOCK = 4_000
 V5_TARGETS_PER_FULL_BLOCK = V5_UPDATES_PER_FULL_BLOCK * V5_UPDATE_TOKENS  # 262,144,000
-V5_STORED_IDS_PER_FULL_BLOCK = V5_TARGETS_PER_FULL_BLOCK + 1  # 262,144,001
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +98,7 @@ class PackedBlockResult:
 
 @dataclass(frozen=True, slots=True)
 class AtomicScheduleReport:
-    """Exact pass-1 unique vs pass-2 replay accounting produced by `schedule_atomic_updates`."""
+    """Exact pass-1 unique vs pass-2 replay accounting produced by `schedule_atomic_updates_with_report`."""
 
     unique_labels_by_source: dict[str, int]
     replay_labels_by_source: dict[str, int]
@@ -333,7 +332,6 @@ class ProportionalRawMixer:
         iterators: Mapping[str, Iterator[PackableRecord]],
         *,
         allow_exhaustion_tolerance: float = 0.02,
-        filler_source_aliases: Mapping[str, str] | None = None,
         defer_exhaustion_check: bool = True,
     ) -> None:
         self.target_by_source: dict[str, int] = {
@@ -352,9 +350,6 @@ class ProportionalRawMixer:
         self.filler_committed_by_source: dict[str, int] = {}
         self._in_flight_by_source: dict[str, int] = dict.fromkeys(self.target_by_source, 0)
         self._in_flight_records: dict[int, tuple[str, int]] = {}
-        self._filler_aliases: dict[str, str] = (
-            dict(filler_source_aliases) if filler_source_aliases is not None else {}
-        )
         self._exhausted: set[str] = set()
         self.committed_total: int = 0
         self.allow_exhaustion_tolerance = allow_exhaustion_tolerance
@@ -375,9 +370,8 @@ class ProportionalRawMixer:
         self.filler_committed_by_source[rec.source] = (
             self.filler_committed_by_source.get(rec.source, 0) + rec.label_len
         )
-        mapped = rec.source if rec.source in self.committed_by_source else self._filler_aliases.get(rec.source)
-        if mapped is not None and mapped in self.committed_by_source:
-            self.committed_by_source[mapped] += rec.label_len
+        if rec.source in self.committed_by_source:
+            self.committed_by_source[rec.source] += rec.label_len
             self.committed_total += rec.label_len
 
     def release_unconsumed(self, rec: PackableRecord) -> None:
@@ -1513,33 +1507,6 @@ def compute_schedulable_atomic_capacity(
         )
         out[src] = rep.total_labels_by_source.get(src, 0)
     return out
-
-
-def schedule_atomic_updates(
-    records_by_source: Mapping[str, Sequence[PackableRecord]],
-    *,
-    total_updates: int,
-    streams: int,
-    updates_per_block: int | None = None,
-    seq_len: int | None = None,
-    budget_by_source: Mapping[str, int] | None = None,
-    max_uses_by_source: Mapping[str, int] | None = None,
-    global_parent_uses: dict[tuple[str, str], int] | None = None,
-    seed: int = 42,
-) -> dict[int, list[PackableRecord]]:
-    """Deterministically spread structured records across `total_updates` respecting block boundaries."""
-    schedule, _ = schedule_atomic_updates_with_report(
-        records_by_source,
-        total_updates=total_updates,
-        streams=streams,
-        updates_per_block=updates_per_block,
-        seq_len=seq_len,
-        budget_by_source=budget_by_source,
-        max_uses_by_source=max_uses_by_source,
-        global_parent_uses=global_parent_uses,
-        seed=seed,
-    )
-    return schedule
 
 
 def stable_pack_digest(obj: object) -> str:

@@ -91,14 +91,6 @@ def cached_causal_mask(seq_len: int, device: torch.device) -> Tensor:
     )
 
 
-def cached_arange_1(seq_len: int, device: torch.device, dtype: torch.dtype) -> Tensor:
-    """Return cached read-only `(seq_len,)` tensor `[1, 2, ..., seq_len]`."""
-    return _get_static_tensor(
-        ("arange_1", seq_len, device, dtype),
-        lambda: torch.arange(1, seq_len + 1, device=device, dtype=dtype),
-    )
-
-
 def prewarm_static_geometry_cache(
     seq_len: int,
     device: torch.device,
@@ -131,32 +123,14 @@ def safe_div(num: Tensor, den: Tensor, min_den: float = 1e-30) -> Tensor:
     return torch.where(mask, num / safe_den, 0.0)
 
 
-def _anchor_point(query: Tensor, keys: Tensor) -> Tensor:
-    """Return the translation anchor: the first key point, or the first query point without keys."""
-    return keys[..., :1, :, :] if keys.shape[-3] > 0 else query[..., :1, :, :]
-
-
-def _gram_dist_sq(q_w: Tensor, q_sq: Tensor, k_w: Tensor, k_sq: Tensor) -> Tensor:
-    gram = torch.matmul(q_w, k_w.transpose(-1, -2))
-    return (q_sq.unsqueeze(-1) + k_sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
-
-
 def channel_pairwise_dist_sq(u: Tensor) -> Tensor:
     """Compute exact pairwise squared Frobenius distances for `(..., n, C, N)` points."""
     work_dtype = work_float_dtype(u.dtype)
-    u_w = (u - _anchor_point(u, u)).flatten(-2).to(work_dtype)
+    u_w = (u - u[..., :1, :, :]).flatten(-2).to(work_dtype)
     sq = (u_w * u_w).sum(dim=-1)
-    d2 = _gram_dist_sq(u_w, sq, u_w, sq)
+    gram = torch.matmul(u_w, u_w.transpose(-1, -2))
+    d2 = (sq.unsqueeze(-1) + sq.unsqueeze(-2) - 2.0 * gram).clamp_min(0.0)
     return d2.masked_fill(cached_eye_bool(u.shape[-3], u.device), 0.0)
-
-
-def pairwise_point_dist_sq(query: Tensor, keys: Tensor) -> Tensor:
-    """Compute squared Frobenius distances `||keys_j - query_i||_F^2` for `(..., L, C, N)`."""
-    work_dtype = work_float_dtype(query.dtype)
-    anchor = _anchor_point(query, keys)
-    q_w = (query - anchor).flatten(-2).to(work_dtype)
-    k_w = (keys - anchor).flatten(-2).to(work_dtype)
-    return _gram_dist_sq(q_w, (q_w * q_w).sum(dim=-1), k_w, (k_w * k_w).sum(dim=-1))
 
 
 def bipolar_pair_dist_sq(d2_unshifted: Tensor, u: Tensor, r_pos: Tensor) -> Tensor:
@@ -257,22 +231,15 @@ def frame_role_axes(frame: EmergentSpatialFrame, num_channels: int) -> Tensor:
     return scaled.repeat(reps, 1)[:num_channels]
 
 
-def vocab_rms_scale(emb: Tensor) -> Tensor:
-    """Compute exact O(V * C * N) Sim(N)-equivariant RMS pairwise distance of `emb: (V, C, N)`."""
-    _, _, _, e_sq = _centered_vocab(emb)
-    return safe_sqrt(2.0 * e_sq.mean())
-
-
 def _scale_ratio(value: float, scale: float) -> float:
     return value / scale if scale > 0.0 else 0.0
 
 
-def _embedding_step_deltas(e_w: Tensor, prev_emb: Tensor) -> dict[str, float]:
+def _embedding_step_deltas(mu_curr: Tensor, rel_curr: Tensor, prev_emb: Tensor) -> dict[str, float]:
     p_w = prev_emb.detach().to(torch.float64)
-    mu_curr = e_w.mean(dim=0, keepdim=True)
     mu_prev = p_w.mean(dim=0, keepdim=True)
     p_rel = p_w - mu_prev
-    delta_c = (e_w - mu_curr) - p_rel
+    delta_c = rel_curr - p_rel
     centroid_delta = mu_curr - mu_prev
     prev_sq = float((p_rel * p_rel).sum().item())
     delta_c_sq = float((delta_c * delta_c).sum().item())
@@ -311,7 +278,7 @@ def measure_embedding_geometry(
     e_w = emb.detach().to(torch.float64)
     mu = e_w.mean(dim=0, keepdim=True)
     rel = e_w - mu
-    v_scale = float(vocab_rms_scale(e_w).item())
+    v_scale = float(safe_sqrt(2.0 * (rel * rel).sum(dim=(-2, -1)).mean()).item())
     centroid_norm = math.sqrt(float((mu * mu).sum().item()))
     pts = rel.reshape(-1, e_w.shape[-1])
     cov = torch.matmul(pts.transpose(0, 1), pts) / float(max(1, pts.shape[0]))
@@ -326,7 +293,7 @@ def measure_embedding_geometry(
         "cov_eff_rank": eff_rank,
     }
     if prev_emb is not None:
-        out.update(_embedding_step_deltas(e_w, prev_emb))
+        out.update(_embedding_step_deltas(mu, rel, prev_emb))
     return out
 
 
@@ -533,15 +500,42 @@ def _scaled_alg_gap(
     *,
     log2_power: int,
     mask: Tensor | None = None,
-) -> tuple[Tensor, Tensor, float]:
-    """Compute `(scaled_gap, d2_min, power)` with one consistent `gap * (scale / power)` rounding."""
+) -> tuple[Tensor, float]:
+    """Compute `(scaled_gap, power)` with one consistent `gap * (scale / power)` rounding."""
     d2_for_min = d2.masked_fill(~mask, float("inf")) if mask is not None else d2
     d2_min = d2_for_min.amin(dim=-1, keepdim=True)
     gap = (d2 - d2_min).clamp_min(0.0)
     if mask is not None:
         gap = gap.masked_fill(~mask, 0.0)
     power = float(1 << log2_power)
-    return gap * (scale_param / power), d2_min, power
+    return gap * (scale_param / power), power
+
+
+def alg_gap_components(
+    d2: Tensor,
+    gamma: Tensor,
+    *,
+    log2_power: int,
+) -> tuple[Tensor, Tensor, Tensor, float]:
+    """Compute `(scaled_gap, weights, z, power)` in one pass for joint sampling and target log-prob."""
+    scaled_gap, power = _scaled_alg_gap(d2, gamma, log2_power=log2_power)
+    weights = repeated_square_inv_pow(1.0 + scaled_gap, log2_power)
+    z = weights.sum(dim=-1, keepdim=True)
+    return scaled_gap, weights, z, power
+
+
+def alg_gap_target_log_probs(
+    d2: Tensor,
+    targets: Tensor,
+    gamma: Tensor,
+    *,
+    log2_power: int,
+) -> Tensor:
+    """Compute exact target log-probabilities of `alg_gap_weights` without `(..., V)` `log1p`."""
+    scaled_gap, power = _scaled_alg_gap(d2, gamma, log2_power=log2_power)
+    log_z = alg_gap_log_z(scaled_gap, log2_power=log2_power).squeeze(-1)
+    target_scaled_gap = scaled_gap.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    return -power * torch.log1p(target_scaled_gap) - log_z
 
 
 def alg_gap_nll(
@@ -552,28 +546,7 @@ def alg_gap_nll(
     log2_power: int,
 ) -> Tensor:
     """Compute exact mean NLL of `alg_gap_weights` without materializing `(..., V)` log-probs."""
-    scaled_gap, _, power = _scaled_alg_gap(d2, gamma, log2_power=log2_power)
-    log_z = alg_gap_log_z(scaled_gap, log2_power=log2_power).squeeze(-1)
-    target_scaled_gap = scaled_gap.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-    return (power * torch.log1p(target_scaled_gap) + log_z).mean()
-
-
-def alg_gap_weights_and_min(
-    d2: Tensor,
-    beta: Tensor,
-    *,
-    log2_power: int,
-    mask: Tensor | None = None,
-    assume_nonempty_rows: bool = False,
-) -> tuple[Tensor, Tensor]:
-    """Compute `(normalized_weights, masked_row_min)` in a single min-reduction pass (zero `exp`)."""
-    scaled_gap, d2_min, _ = _scaled_alg_gap(d2, beta, log2_power=log2_power, mask=mask)
-    weights = repeated_square_inv_pow(1.0 + scaled_gap, log2_power)
-    if mask is not None:
-        weights = weights.masked_fill(~mask, 0.0)
-    denom = weights.sum(dim=-1, keepdim=True)
-    norm_w = weights / denom if (mask is None or assume_nonempty_rows) else safe_div(weights, denom)
-    return norm_w, d2_min
+    return (-alg_gap_target_log_probs(d2, targets, gamma, log2_power=log2_power)).mean()
 
 
 def alg_gap_weights(
@@ -585,19 +558,17 @@ def alg_gap_weights(
     assume_nonempty_rows: bool = False,
 ) -> Tensor:
     """Compute normalized nearest-distance gap algebraic weights (zero `exp`, zero `softmax`)."""
-    weights, _ = alg_gap_weights_and_min(
-        d2,
-        beta,
-        log2_power=log2_power,
-        mask=mask,
-        assume_nonempty_rows=assume_nonempty_rows,
-    )
-    return weights
+    scaled_gap, _ = _scaled_alg_gap(d2, beta, log2_power=log2_power, mask=mask)
+    weights = repeated_square_inv_pow(1.0 + scaled_gap, log2_power)
+    if mask is not None:
+        weights = weights.masked_fill(~mask, 0.0)
+    denom = weights.sum(dim=-1, keepdim=True)
+    return weights / denom if (mask is None or assume_nonempty_rows) else safe_div(weights, denom)
 
 
 def alg_gap_log_probs(d2: Tensor, gamma: Tensor, *, log2_power: int) -> Tensor:
     """Compute exact log probabilities of `alg_gap_weights` without underflowing target gradients."""
-    scaled_gap, _, power = _scaled_alg_gap(d2, gamma, log2_power=log2_power)
+    scaled_gap, power = _scaled_alg_gap(d2, gamma, log2_power=log2_power)
     log_z = alg_gap_log_z(scaled_gap, log2_power=log2_power)
     return -power * torch.log1p(scaled_gap) - log_z
 

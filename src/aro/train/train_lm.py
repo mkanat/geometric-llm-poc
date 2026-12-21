@@ -138,39 +138,12 @@ class StridedBlock:
         entry = dict(asdict(self), usable_updates=self.usable_updates)
         return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    def schedule_sha256(self, steps: int) -> str:
-        """Reproduce the original Phase 3 offset/cursor hash without reading token data."""
-        if not 0 <= steps <= self.usable_updates:
-            raise ValueError("Schedule would wrap outside block")
-        stride = self.usable_updates * self.seq_len
-        header = (
-            f"{self.reader_version}|N={self.token_count}|steps={steps}|eff={self.streams}"
-            f"|L={self.seq_len}|stride={stride}\n"
-        )
-        digest = hashlib.sha256(header.encode())
-        for i in range(steps):
-            cursor = (i + 1) * self.streams * self.seq_len
-            digest.update(f"{i}:{i * self.seq_len}:{cursor}\n".encode())
-        return digest.hexdigest()
-
-
-FINEWEB_BLOCK_ZERO = StridedBlock(
-    block_id=0,
-    filename="train.bin",
-    binary_sha256="c03deab88e02d5b47bfc716614c113e21e671ef74d57d2f2519cee3f7cda572f",
-    tokenizer_sha256="f6eba210391539d4589c2b0c46f8796f82131124d3830d2f9e64ab34ca8da199",
-    byte_table_sha256="493dedbb016cdf2fc7e1d1c537a799923d9b8bdbb80422867dbb4848cd0f6ca5",
-    source_revision="87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
-    document_provenance="HuggingFaceFW/fineweb-edu sample/10BT/000_00000.parquet, truncated last document",
-    deduplication="Frozen Phase 3 training split, no additional filtering",
-)
-
 
 @dataclass(frozen=True, slots=True)
 class BlockManifest:
     """Append-only chain with zero-based global and block-local update indices."""
 
-    blocks: tuple[StridedBlock, ...] = (FINEWEB_BLOCK_ZERO,)
+    blocks: tuple[StridedBlock, ...]
 
     def __post_init__(self) -> None:
         """Check the immutable manifest chain and fixed stream geometry."""
@@ -193,10 +166,6 @@ class BlockManifest:
             previous = block.manifest_sha256
             seen.add(block.binary_sha256)
 
-    def append(self, block: StridedBlock) -> BlockManifest:
-        """Extend the chain without changing previous checkpoint hashes."""
-        return BlockManifest((*self.blocks, block))
-
     def locate(self, global_update: int) -> tuple[int, int]:
         """Map a global update to a block and a zero-based update within it."""
         local = global_update
@@ -207,12 +176,8 @@ class BlockManifest:
         raise IndexError(f"Update {global_update} outside corpus")
 
 
-_DEFAULT_MANIFEST = BlockManifest()
-
-
-def load_block_manifest(blocks_json: Path) -> BlockManifest:
-    """Load and validate an immutable `BlockManifest` from a `blocks.json` array."""
-    raw_blocks = cast("list[dict[str, object]]", json.loads(blocks_json.read_text(encoding="utf-8")))
+def block_manifest_from_raw(raw_blocks: Sequence[Mapping[str, object]]) -> BlockManifest:
+    """Validate and construct an immutable `BlockManifest` from parsed `blocks.json` entries."""
     blocks = tuple(
         StridedBlock(
             block_id=int(cast("int", b["block_id"])),
@@ -234,13 +199,19 @@ def load_block_manifest(blocks_json: Path) -> BlockManifest:
     return BlockManifest(blocks)
 
 
+def load_block_manifest(blocks_json: Path) -> BlockManifest:
+    """Load and validate an immutable `BlockManifest` from a `blocks.json` array."""
+    raw_blocks = cast("list[dict[str, object]]", json.loads(blocks_json.read_text(encoding="utf-8")))
+    return block_manifest_from_raw(raw_blocks)
+
+
 class StridedBlockReader:
     """Verify each binary once on first use and never derive stride across block boundaries."""
 
     def __init__(
         self,
         root: Path,
-        manifest: BlockManifest = _DEFAULT_MANIFEST,
+        manifest: BlockManifest,
         *,
         max_mapped_blocks: int = 2,
     ) -> None:
@@ -293,50 +264,6 @@ class StridedBlockReader:
             storage_offset=int(data.storage_offset()) + first_row * stride + local * length,
         ).to(torch.long)
         return windows[:, :-1], windows[:, 1:]
-
-    def long_context_batch(
-        self, global_update: int, *, start_update: int, end_update: int, seq_len: int
-    ) -> tuple[Tensor, Tensor]:
-        """Regroup a half-open interval within one block into longer packed windows.
-
-        For length multiplier k, read k consecutive chunks from each original
-        stream, taking a different subset of streams on each of k updates.
-        The ordered pairs within a stream and total targets per update survive.
-        Update order changes within each group. Use complete groups only and
-        bind the interval, length and actual batch in a separate fork receipt.
-        Document isolation is handled by the model's `eod_token_id` masking.
-        """
-        if not start_update <= global_update < end_update:
-            raise IndexError("Update outside the long-context interval")
-        block_id, first = self.manifest.locate(start_update)
-        if self.manifest.locate(end_update - 1)[0] != block_id:
-            raise ValueError("Long-context interval crosses a block boundary")
-        block = self.manifest.blocks[block_id]
-        factor, remainder = divmod(seq_len, block.seq_len)
-        if factor < 1 or remainder or block.streams % factor or (end_update - start_update) % factor:
-            raise ValueError("Expected complete groups of streams and updates for this sequence length")
-        rows = block.streams // factor
-        group, part = divmod(global_update - start_update, factor)
-        stride = block.usable_updates * block.seq_len
-        offset = part * rows * stride + first * block.seq_len + group * seq_len
-        data = self._tokens(block_id)
-        windows = data.as_strided(
-            (rows, seq_len + 1), (stride, 1), storage_offset=data.storage_offset() + offset
-        ).to(torch.long)
-        return windows[:, :-1], windows[:, 1:]
-
-    def checkpoint(self, global_update: int) -> dict[str, object]:
-        """Bind the next batch to its original manifest prefix, even after appends."""
-        block_id, local = self.manifest.locate(global_update)
-        block = self.manifest.blocks[block_id]
-        digest = hashlib.sha256()
-        for tensor in self.batch(global_update):
-            digest.update(tensor.numpy().tobytes())
-        return {
-            "global_update": global_update, "block_id": block_id, "local_update": local,
-            "reader_version": block.reader_version, "manifest_prefix_sha256": block.manifest_sha256,
-            "next_batch_sha256": digest.hexdigest(),
-        }
 
 
 def build_step_microbatches(
@@ -681,9 +608,8 @@ class CudaGraphStepRunner:
     _pin_used: list[bool]
     _pin_idx: int
     _static_first_loss: Tensor
-    _static_accum_loss: Tensor | None
     _first_graph: torch.cuda.CUDAGraph
-    _accum_graph: torch.cuda.CUDAGraph | None
+    _accum: tuple[torch.cuda.CUDAGraph, Tensor] | None
     _grad_accum_steps: int
     _captured_grads: tuple[tuple[Tensor, Tensor], ...]
 
@@ -736,16 +662,16 @@ class CudaGraphStepRunner:
             self._static_first_loss = loss_fn(self._static_xb, self._static_yb) * scale
             backward_loss(self._static_first_loss)
         if grad_accum_steps > 1:
-            self._accum_graph = torch.cuda.CUDAGraph()
+            accum_graph = torch.cuda.CUDAGraph()
             # Replays are ordered on the same stream. Keep the first graph's
             # live loss and gradient buffers, but reuse its activation scratch.
             pool = self._first_graph.pool() if fast_hopper_enabled() else None
-            with torch.cuda.graph(self._accum_graph, pool=pool):
-                self._static_accum_loss = loss_fn(self._static_xb, self._static_yb) * scale
-                backward_loss(self._static_accum_loss)
+            with torch.cuda.graph(accum_graph, pool=pool):
+                accum_loss = loss_fn(self._static_xb, self._static_yb) * scale
+                backward_loss(accum_loss)
+            self._accum = (accum_graph, accum_loss)
         else:
-            self._accum_graph = None
-            self._static_accum_loss = None
+            self._accum = None
         # Bind each parameter's captured gradient buffer so a later `opt.zero_grad(set_to_none=True)`
         # fails loudly instead of silently orphaning captured backward writes.
         self._captured_grads = tuple(
@@ -804,11 +730,12 @@ class CudaGraphStepRunner:
             )
         xb0, yb0 = microbatches[0]
         total_loss = self.forward_backward(xb0, yb0).clone()
-        if self._accum_graph is not None and self._static_accum_loss is not None:
+        if self._accum is not None:
+            accum_graph, accum_loss = self._accum
             for xb_i, yb_i in microbatches[1:]:
                 self._copy_inputs(xb_i, yb_i)
-                self._accum_graph.replay()
-                total_loss += self._static_accum_loss.detach()
+                accum_graph.replay()
+                total_loss += accum_loss.detach()
         return total_loss
 
 

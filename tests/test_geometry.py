@@ -7,16 +7,15 @@ import math
 import pytest
 import torch
 
+from aro import geometry
 from aro.geometry import (
     build_emergent_spatial_frame,
-    cached_arange_1,
     cached_causal_mask,
+    cached_eye_bool,
     channel_pairwise_dist_sq,
     clear_static_geometry_cache,
     measure_embedding_geometry,
-    pairwise_point_dist_sq,
     prewarm_static_geometry_cache,
-    vocab_rms_scale,
     zero_sum_contrast_matrix,
 )
 
@@ -57,13 +56,11 @@ def test_vocab_scale_is_rms_pairwise_distance_everywhere() -> None:
         12, 3, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(1)
     )
     brute = math.sqrt(float(_brute_dist_sq(emb, emb).mean()))
-    scale = vocab_rms_scale(emb)
-    assert scale.dtype == torch.float64
-    assert float(scale) == pytest.approx(brute, rel=1e-12)
     frame = build_emergent_spatial_frame(emb, zero_sum_contrast_matrix(4, 12).double())
-    assert torch.equal(frame.vocab_scale, scale)
+    assert frame.vocab_scale.dtype == torch.float64
+    assert float(frame.vocab_scale) == pytest.approx(brute, rel=1e-12)
     geom = measure_embedding_geometry(emb)
-    assert geom["vocab_scale"] == pytest.approx(float(scale), rel=1e-12)
+    assert geom["vocab_scale"] == pytest.approx(brute, rel=1e-12)
     assert geom["cov_eff_rank"] > 1.0
 
     # Step-delta diagnostics against a perturbed previous embedding and identical embedding.
@@ -78,10 +75,11 @@ def test_vocab_scale_is_rms_pairwise_distance_everywhere() -> None:
 
 def test_coincident_vocabulary_has_zero_scale_and_zero_ratios() -> None:
     emb = torch.full((6, 2, 3), 7.5, dtype=torch.float64)
-    assert int(torch.count_nonzero(vocab_rms_scale(emb))) == 0
-    assert int(torch.count_nonzero(vocab_rms_scale(emb.float()))) == 0
-    frame = build_emergent_spatial_frame(emb, zero_sum_contrast_matrix(3, 6).double())
+    contrasts = zero_sum_contrast_matrix(3, 6)
+    frame = build_emergent_spatial_frame(emb, contrasts.double())
     assert int(torch.count_nonzero(frame.vocab_scale)) == 0
+    frame32 = build_emergent_spatial_frame(emb.float(), contrasts)
+    assert int(torch.count_nonzero(frame32.vocab_scale)) == 0
     geom = measure_embedding_geometry(emb)
     assert (geom["vocab_scale"], geom["centroid_norm_ratio"]) == (0.0, 0.0)
 
@@ -89,13 +87,7 @@ def test_coincident_vocabulary_has_zero_scale_and_zero_ratios() -> None:
 def test_pairwise_helpers_agree_and_cancel_translation() -> None:
     gen = torch.Generator().manual_seed(3)
     base = torch.randn(2, 5, 3, 4, dtype=torch.float64, generator=gen)
-    keys = torch.randn(2, 7, 3, 4, dtype=torch.float64, generator=gen)
     shift = 1e6
-    expected = _brute_dist_sq(base, keys)
-    got = pairwise_point_dist_sq(base + shift, keys + shift)
-    assert got.shape == (2, 5, 7)
-    torch.testing.assert_close(got, expected, rtol=1e-8, atol=1e-8)
-
     self_d2 = channel_pairwise_dist_sq(base + shift)
     torch.testing.assert_close(
         self_d2, _brute_dist_sq(base, base), rtol=1e-8, atol=1e-8
@@ -105,37 +97,15 @@ def test_pairwise_helpers_agree_and_cancel_translation() -> None:
 
 def test_coincident_points_give_exact_zero_distance() -> None:
     pts = torch.full((1, 4, 2, 3), 123.25)
-    for d2 in (
-        channel_pairwise_dist_sq(pts),
-        pairwise_point_dist_sq(pts, pts),
-    ):
-        assert d2.dtype == torch.float32
-        assert int(torch.count_nonzero(d2)) == 0
+    d2 = channel_pairwise_dist_sq(pts)
+    assert d2.dtype == torch.float32
+    assert int(torch.count_nonzero(d2)) == 0
 
 
-@pytest.mark.parametrize(("n_q", "n_k"), [(0, 3), (3, 0), (0, 0), (1, 1)])
-def test_pairwise_helpers_accept_empty_and_single_point_sets(
-    n_q: int, n_k: int
-) -> None:
+@pytest.mark.parametrize("n_q", [0, 1, 3])
+def test_pairwise_helpers_accept_empty_and_single_point_sets(n_q: int) -> None:
     query = torch.randn(2, n_q, 2, 3)
-    keys = torch.randn(2, n_k, 2, 3)
-    d2 = pairwise_point_dist_sq(query, keys)
-    assert d2.shape == (2, n_q, n_k)
-    torch.testing.assert_close(
-        d2, _brute_dist_sq(query, keys).float(), rtol=1e-5, atol=1e-5
-    )
     assert channel_pairwise_dist_sq(query).shape == (2, n_q, n_q)
-
-
-def test_pairwise_distance_gradients_with_broadcast_keys() -> None:
-    gen = torch.Generator().manual_seed(9)
-    query = torch.randn(
-        2, 3, 8, 2, 2, dtype=torch.float64, generator=gen, requires_grad=True
-    )
-    keys = torch.randn(
-        2, 1, 5, 2, 2, dtype=torch.float64, generator=gen, requires_grad=True
-    )
-    assert torch.autograd.gradcheck(pairwise_point_dist_sq, (query, keys))
 
 
 @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
@@ -150,24 +120,30 @@ def test_frame_contrasts_ignore_the_default_dtype(default_dtype: torch.dtype) ->
     assert torch.equal(contrasts, torch.tensor(_PINNED_CONTRASTS, dtype=torch.float32))
 
 
-def test_static_geometry_cache_evicts_only_its_oldest_buffers() -> None:
+def test_static_geometry_cache_evicts_only_its_oldest_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     dev = torch.device("cpu")
     clear_static_geometry_cache()
+    monkeypatch.setattr(geometry, "_MAX_STATIC_CACHE_ENTRIES", 16)
     prewarm_static_geometry_cache(8, dev, torch.float32)
-    entries = [cached_arange_1(length, dev, torch.float32) for length in range(1, 1501)]
+    entries = [cached_eye_bool(length, dev) for length in range(1, 31)]
     # Overflow evicts the oldest entries one at a time; recent buffers keep their identity.
     assert all(
-        cached_arange_1(length, dev, torch.float32) is entries[length - 1]
-        for length in range(1001, 1501)
+        cached_eye_bool(length, dev) is entries[length - 1]
+        for length in range(16, 31)
     )
-    assert cached_arange_1(1, dev, torch.float32) is not entries[0]
+    assert cached_eye_bool(1, dev) is not entries[0]
 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA graph capture requires CUDA"
 )
-def test_static_geometry_cache_keeps_buffers_captured_by_cuda_graphs() -> None:
+def test_static_geometry_cache_keeps_buffers_captured_by_cuda_graphs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     dev = torch.device("cuda")
+    monkeypatch.setattr(geometry, "_MAX_STATIC_CACHE_ENTRIES", 16)
     x = torch.ones(1, 1, 7, 7, device=dev)
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
@@ -178,8 +154,8 @@ def test_static_geometry_cache_keeps_buffers_captured_by_cuda_graphs() -> None:
     with torch.cuda.graph(graph):
         out = x * cached_causal_mask(7, dev)
     captured = cached_causal_mask(7, dev)
-    for length in range(1, 1501):
-        _ = cached_arange_1(length, dev, torch.float32)
+    for length in range(1, 31):
+        _ = cached_eye_bool(length, dev)
     assert cached_causal_mask(7, dev) is captured
     _ = x.fill_(2.0)
     graph.replay()

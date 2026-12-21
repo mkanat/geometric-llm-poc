@@ -1,0 +1,787 @@
+"""Post-training evaluation, paired cluster bootstrap, and stage promotion gates (`POST_TRAINING.md` §6).
+
+Enforces strict FP32 greedy unconstrained evaluation under `highest_precision_scope`, exact
+denominator accounting, matched eligible subsets, group-paired 10,000-resample bootstrap CIs
+(keeping changed-fact twins together), contamination rejection, and stage promotion rules.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+import numpy as np
+import torch
+
+from aro.data.scaling_corpus import compute_bpb
+from aro.inference import StaticInferenceSession
+from aro.nn_utils import highest_precision_scope, module_device
+from aro.train.public_eval import score_long_context, stable_digest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+
+    from numpy.typing import NDArray
+
+    from aro.models.aro_lm import AROLanguageModel
+
+type EvalDomain = Literal["math", "code", "tools", "grounding", "chat", "preference"]
+type StageName = Literal["long_extension", "sft", "pref", "rl"]
+
+PRIMARY_METRIC_BY_STAGE: dict[StageName, str] = {
+    "long_extension": "grounding",
+    "sft": "chat",
+    "pref": "preference",
+    "rl": "macro_verified",
+}
+VERIFIED_RL_DOMAINS: tuple[EvalDomain, ...] = ("math", "code", "tools", "grounding")
+MAX_PUBLIC_MACRO_REGRESSION = 0.01
+MAX_PROTECTED_DOMAIN_REGRESSION = 0.02
+MAX_RAW_BPB_REL_RISE = 0.02
+
+
+@dataclass(frozen=True, slots=True)
+class EvalCase:
+    """One frozen generative, preference-likelihood, or multi-turn tool evaluation case."""
+
+    case_id: str
+    group_id: str
+    domain: EvalDomain
+    prompt_ids: tuple[int, ...]
+    max_new_tokens: int
+    stop_token_ids: tuple[int, ...] = (2, 0)
+    eligible: bool = True
+    chosen_ids: tuple[int, ...] | None = None
+    rejected_ids: tuple[int, ...] | None = None
+    max_turns: int = 1
+    private_digest: str = ""
+    context_budget: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class EvalPanel:
+    """Frozen evaluation panel specification shared across parent and candidate runs."""
+
+    panel_id: str
+    panel_kind: Literal["dev", "locked"]
+    cases: tuple[EvalCase, ...]
+    raw_windows: tuple[tuple[int, ...], ...] = ()
+    raw_window_utf8_bytes: tuple[int, ...] = ()
+    long_docs: tuple[tuple[int, ...], ...] = ()
+    long_context_lens: tuple[int, ...] = ()
+    long_target_window: int = 32
+    contamination_hits: int = 0
+    verifier_version: str = "v1"
+
+    def sha256(self) -> str:
+        """Return deterministic SHA-256 over ALL frozen panel cases, private task digests, raw windows, and long docs."""
+        payload = {
+            "panel_id": self.panel_id,
+            "panel_kind": self.panel_kind,
+            "verifier_version": self.verifier_version,
+            "cases": [
+                {
+                    "case_id": c.case_id,
+                    "group_id": c.group_id,
+                    "domain": c.domain,
+                    "prompt_ids": list(c.prompt_ids),
+                    "max_new_tokens": c.max_new_tokens,
+                    "stop_token_ids": list(c.stop_token_ids),
+                    "eligible": c.eligible,
+                    "chosen_ids": None if c.chosen_ids is None else list(c.chosen_ids),
+                    "rejected_ids": None if c.rejected_ids is None else list(c.rejected_ids),
+                    "max_turns": c.max_turns,
+                    "private_digest": c.private_digest,
+                    "context_budget": c.context_budget,
+                }
+                for c in self.cases
+            ],
+            "raw_windows": [list(w) for w in self.raw_windows],
+            "raw_window_utf8_bytes": list(self.raw_window_utf8_bytes),
+            "long_docs": [list(d) for d in self.long_docs],
+            "long_context_lens": list(self.long_context_lens),
+            "long_target_window": self.long_target_window,
+        }
+        return stable_digest(payload)
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationVerdict:
+    """Typed outcome returned by a domain verifier for one generated completion."""
+
+    passed: bool
+    score: float
+    valid_stop: bool
+    failure_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EvalCaseResult:
+    """Scored result for one eligible evaluation case."""
+
+    case_id: str
+    group_id: str
+    domain: EvalDomain
+    passed: bool
+    score: float
+    valid_stop: bool
+    output_tokens: int
+    failure_reason: str | None = None
+    context_budget: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class DomainMetrics:
+    """Exact aggregate metrics for one evaluation domain."""
+
+    domain: str
+    eligible: int
+    excluded: int
+    passed: int
+    pass_rate: float
+    mean_score: float
+    valid_stop_rate: float
+    mean_output_tokens: float
+
+
+@dataclass(frozen=True, slots=True)
+class StageEvalReport:
+    """Complete evaluation artifact for one checkpoint on a frozen `EvalPanel`."""
+
+    stage: str
+    checkpoint_sha256: str
+    panel_id: str
+    panel_sha256: str
+    panel_kind: Literal["dev", "locked"]
+    domains: dict[str, DomainMetrics]
+    cases: tuple[EvalCaseResult, ...]
+    public_macro: float | None = None
+    raw_bpb: float | None = None
+    raw_nll_sum: float = 0.0
+    raw_scored_targets: int = 0
+    raw_scored_utf8_bytes: int = 0
+    long_context_intact_nll: dict[int, float] | None = None
+    long_context_corrupted_nll: dict[int, float] | None = None
+    long_context_doc_count: int = 0
+    contamination_hits: int = 0
+    truncated_by_deadline: bool = False
+
+    @property
+    def exploratory(self) -> bool:
+        """Quick dev screens are exploratory; only locked panels support release claims."""
+        return self.panel_kind != "locked"
+
+    @property
+    def macro_verified_pass_rate(self) -> float | None:
+        """Macro pass@1 over present verified RL domains."""
+        rates = [
+            self.domains[d].pass_rate
+            for d in VERIFIED_RL_DOMAINS
+            if d in self.domains and self.domains[d].eligible > 0
+        ]
+        return None if not rates else sum(rates) / float(len(rates))
+
+
+@dataclass(frozen=True, slots=True)
+class PairedDelta:
+    """Paired difference `child - parent` with cluster-bootstrap 95% CI."""
+
+    metric: str
+    parent_mean: float
+    child_mean: float
+    delta: float
+    ci95_low: float
+    ci95_high: float
+    n_cases: int
+    n_groups: int
+    n_resamples: int
+
+
+@dataclass(frozen=True, slots=True)
+class PromotionReport:
+    """Structured promotion decision comparing `child` against `parent` (and optional `base`)."""
+
+    stage: StageName
+    primary_metric: str
+    primary_delta: PairedDelta
+    domain_deltas: dict[str, PairedDelta]
+    public_macro_delta: float | None
+    raw_bpb_rel_change: float | None
+    cumulative_vs_base: dict[str, float]
+    promote: bool
+    confirmed_claim: bool
+    reasons: tuple[str, ...]
+
+
+def summarize_domain(
+    domain: str,
+    results: Sequence[EvalCaseResult],
+    excluded: int,
+) -> DomainMetrics:
+    """Compute exact aggregate metrics for one evaluation domain."""
+    n = len(results)
+    if n == 0:
+        return DomainMetrics(
+            domain=domain,
+            eligible=0,
+            excluded=excluded,
+            passed=0,
+            pass_rate=0.0,
+            mean_score=0.0,
+            valid_stop_rate=0.0,
+            mean_output_tokens=0.0,
+        )
+    passed = sum(1 for r in results if r.passed)
+    return DomainMetrics(
+        domain=domain,
+        eligible=n,
+        excluded=excluded,
+        passed=passed,
+        pass_rate=passed / float(n),
+        mean_score=sum(r.score for r in results) / float(n),
+        valid_stop_rate=sum(1 for r in results if r.valid_stop) / float(n),
+        mean_output_tokens=sum(r.output_tokens for r in results) / float(n),
+    )
+
+
+def _score_raw_windows_fp64(
+    model: AROLanguageModel,
+    windows: Sequence[Sequence[int]],
+    utf8_bytes: Sequence[int],
+) -> tuple[float, int, int, float]:
+    if not windows:
+        return 0.0, 0, 0, 0.0
+    if len(windows) != len(utf8_bytes):
+        raise ValueError("raw_window_utf8_bytes length must match raw_windows")
+    dev = module_device(model)
+    nll_sum = 0.0
+    total_targets = 0
+    total_bytes = 0
+    for win, n_bytes in zip(windows, utf8_bytes, strict=True):
+        if len(win) < 2:
+            raise ValueError("Each raw eval window must contain at least 2 tokens")
+        ids = torch.tensor([win[:-1]], dtype=torch.long, device=dev)
+        targets = torch.tensor([win[1:]], dtype=torch.long, device=dev)
+        token_nll = model.forward_token_nll(ids, targets).to(torch.float64)
+        nll_sum += float(token_nll.sum().item())
+        total_targets += len(win) - 1
+        total_bytes += int(n_bytes)
+    bpb = compute_bpb(nll_sum / float(total_targets), total_targets, total_bytes)
+    return nll_sum, total_targets, total_bytes, bpb
+
+
+def _score_branch_mean_lp(
+    model: AROLanguageModel,
+    prompt_len: int,
+    full_ids: Sequence[int],
+    dev: torch.device,
+) -> float:
+    if len(full_ids) <= prompt_len or prompt_len < 1:
+        raise ValueError("Preference branch must extend non-empty prompt_ids")
+    ids = torch.tensor([full_ids[:-1]], dtype=torch.long, device=dev)
+    targets = torch.tensor([full_ids[1:]], dtype=torch.long, device=dev)
+    nll = model.forward_token_nll(ids, targets).to(torch.float64)[0]
+    branch_nll = nll[prompt_len - 1 :]
+    return float(-branch_nll.mean().item())
+
+
+def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
+    model: AROLanguageModel,
+    session: StaticInferenceSession,
+    case: EvalCase,
+    verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
+    dev: torch.device,
+    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]]
+    | None,
+) -> EvalCaseResult:
+    if case.chosen_ids is not None and case.rejected_ids is not None:
+        c_lp = _score_branch_mean_lp(model, len(case.prompt_ids), case.chosen_ids, dev)
+        r_lp = _score_branch_mean_lp(model, len(case.prompt_ids), case.rejected_ids, dev)
+        passed = c_lp > r_lp
+        return EvalCaseResult(
+            case_id=case.case_id,
+            group_id=case.group_id,
+            domain=case.domain,
+            passed=passed,
+            score=1.0 if passed else 0.0,
+            valid_stop=True,
+            output_tokens=len(case.chosen_ids) - len(case.prompt_ids),
+            failure_reason=None if passed else "rejected_preferred",
+            context_budget=case.context_budget,
+        )
+    if case.domain == "tools" and tool_responder is not None and case.max_turns > 1:
+        running = list(case.prompt_ids)
+        total_out_tokens = 0
+        last_turn_ids: tuple[int, ...] = ()
+        remaining = case.max_new_tokens
+        for turn_idx in range(case.max_turns):
+            if remaining <= 0:
+                break
+            prompt_t = torch.tensor([running], dtype=torch.long, device=dev)
+            full_out = session.generate(
+                prompt_t,
+                max_new_tokens=remaining,
+                temperature=0.0,
+                top_k=0,
+                stop_token_ids=case.stop_token_ids,
+            )
+            turn_slice = full_out[0, len(running) :].cpu()
+            turn_ids = tuple(int(turn_slice[i].item()) for i in range(turn_slice.shape[0]))
+            running.extend(turn_ids)
+            total_out_tokens += len(turn_ids)
+            last_turn_ids = turn_ids
+            remaining -= len(turn_ids)
+            host_ids, done = tool_responder(case, turn_ids, turn_idx)
+            if done or host_ids is None:
+                break
+            running.extend(host_ids)
+        verdict = verifier(case, last_turn_ids)
+        return EvalCaseResult(
+            case_id=case.case_id,
+            group_id=case.group_id,
+            domain=case.domain,
+            passed=verdict.passed,
+            score=float(verdict.score),
+            valid_stop=verdict.valid_stop,
+            output_tokens=total_out_tokens,
+            failure_reason=verdict.failure_reason,
+            context_budget=case.context_budget,
+        )
+    prompt_t = torch.tensor([case.prompt_ids], dtype=torch.long, device=dev)
+    full_out = session.generate(
+        prompt_t,
+        max_new_tokens=case.max_new_tokens,
+        temperature=0.0,
+        top_k=0,
+        stop_token_ids=case.stop_token_ids,
+    )
+    gen_slice = full_out[0, len(case.prompt_ids) :].cpu()
+    gen_ids = tuple(int(gen_slice[i].item()) for i in range(gen_slice.shape[0]))
+    verdict = verifier(case, gen_ids)
+    return EvalCaseResult(
+        case_id=case.case_id,
+        group_id=case.group_id,
+        domain=case.domain,
+        passed=verdict.passed,
+        score=float(verdict.score),
+        valid_stop=verdict.valid_stop,
+        output_tokens=len(gen_ids),
+        failure_reason=verdict.failure_reason,
+        context_budget=case.context_budget,
+    )
+
+
+def evaluate_stage(  # noqa: PLR0913, PLR0914
+    model: AROLanguageModel,
+    panel: EvalPanel,
+    verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
+    *,
+    stage: str,
+    checkpoint_sha256: str,
+    public_macro: float | None = None,
+    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]]
+    | None = None,
+    stop_deadline_unix: float | None = None,
+) -> StageEvalReport:
+    """Evaluate `model` on `panel` using strict FP32: generative, preference-likelihood, and multi-turn tools."""
+    was_training = model.training
+    dev = module_device(model)
+    results: list[EvalCaseResult] = []
+    excluded_by_domain: dict[str, int] = {}
+    truncated = False
+    raw_nll_sum = 0.0
+    raw_targets = 0
+    raw_bytes = 0
+    raw_bpb = 0.0
+    long_intact: dict[int, float] | None = None
+    long_corrupt: dict[int, float] | None = None
+
+    with highest_precision_scope(enabled=True), torch.no_grad():
+        _ = model.eval()
+        try:
+            session = StaticInferenceSession(model)
+            for case in panel.cases:
+                if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                    truncated = True
+                    break
+                if not case.eligible:
+                    excluded_by_domain[case.domain] = excluded_by_domain.get(case.domain, 0) + 1
+                    continue
+                results.append(_eval_one_case(model, session, case, verifier, dev, tool_responder))
+
+            if not truncated:
+                raw_nll_sum, raw_targets, raw_bytes, raw_bpb = _score_raw_windows_fp64(
+                    model, panel.raw_windows, panel.raw_window_utf8_bytes
+                )
+            if not truncated and panel.long_docs and panel.long_context_lens:
+                if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                    truncated = True
+                else:
+                    lc_scores = score_long_context(
+                        model,
+                        panel.long_docs,
+                        panel.long_context_lens,
+                        panel.long_target_window,
+                        session=session,
+                        corrupt=len(panel.long_docs) >= 2,
+                        require_fp32=True,
+                    )
+                    long_intact = {
+                        s.context_len: float(np.mean(s.intact)) / float(panel.long_target_window)
+                        for s in lc_scores
+                    }
+                    long_corrupt = {
+                        s.context_len: float(np.mean(s.corrupted)) / float(panel.long_target_window)
+                        for s in lc_scores
+                        if s.corrupted is not None
+                    }
+        finally:
+            if was_training:
+                _ = model.train()
+
+    by_domain: dict[str, list[EvalCaseResult]] = {}
+    for res in results:
+        by_domain.setdefault(res.domain, []).append(res)
+    all_domains = sorted(set(by_domain) | set(excluded_by_domain))
+    domain_metrics = {
+        dom: summarize_domain(dom, by_domain.get(dom, ()), excluded_by_domain.get(dom, 0))
+        for dom in all_domains
+    }
+    return StageEvalReport(
+        stage=stage,
+        checkpoint_sha256=checkpoint_sha256,
+        panel_id=panel.panel_id,
+        panel_sha256=panel.sha256(),
+        panel_kind=panel.panel_kind,
+        domains=domain_metrics,
+        cases=tuple(results),
+        public_macro=public_macro,
+        raw_bpb=raw_bpb if raw_targets > 0 else None,
+        raw_nll_sum=raw_nll_sum,
+        raw_scored_targets=raw_targets,
+        raw_scored_utf8_bytes=raw_bytes,
+        long_context_intact_nll=long_intact,
+        long_context_corrupted_nll=long_corrupt,
+        long_context_doc_count=len(panel.long_docs) if long_intact is not None else 0,
+        contamination_hits=panel.contamination_hits,
+        truncated_by_deadline=truncated,
+    )
+
+
+type _GroupArrays = tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], int]
+
+
+def _to_group_arrays(
+    parent_vals: Mapping[str, list[float]],
+    child_vals: Mapping[str, list[float]],
+) -> _GroupArrays:
+    groups = sorted(parent_vals.keys())
+    p_sums = np.array([sum(parent_vals[g]) for g in groups], dtype=np.float64)
+    c_sums = np.array([sum(child_vals[g]) for g in groups], dtype=np.float64)
+    counts = np.array([len(parent_vals[g]) for g in groups], dtype=np.float64)
+    return p_sums, c_sums, counts, int(counts.sum())
+
+
+def _bootstrap_group_arrays(
+    arrays: _GroupArrays,
+    *,
+    metric: str,
+    n_resamples: int,
+    seed: int,
+) -> PairedDelta:
+    p_sums, c_sums, counts, total_cases = arrays
+    parent_mean = float(p_sums.sum() / total_cases)
+    child_mean = float(c_sums.sum() / total_cases)
+    delta = child_mean - parent_mean
+
+    rng = np.random.default_rng(seed)
+    n_g = len(p_sums)
+    idx = rng.integers(0, n_g, size=(n_resamples, n_g))
+    diff_sums = (c_sums - p_sums)[idx].sum(axis=1)
+    boot_counts = counts[idx].sum(axis=1)
+    boot_deltas = diff_sums / boot_counts
+    lo = float(np.percentile(boot_deltas, 2.5))
+    hi = float(np.percentile(boot_deltas, 97.5))
+    return PairedDelta(
+        metric=metric,
+        parent_mean=parent_mean,
+        child_mean=child_mean,
+        delta=delta,
+        ci95_low=lo,
+        ci95_high=hi,
+        n_cases=total_cases,
+        n_groups=n_g,
+        n_resamples=n_resamples,
+    )
+
+
+def _index_cases_strict(
+    cases: Sequence[EvalCaseResult],
+    *,
+    domain: str | None = None,
+) -> dict[str, EvalCaseResult]:
+    out: dict[str, EvalCaseResult] = {}
+    for c in cases:
+        if domain is not None and c.domain != domain:
+            continue
+        if c.case_id in out:
+            raise ValueError(f"Duplicate case_id {c.case_id!r} in evaluation report")
+        out[c.case_id] = c
+    return out
+
+
+def _pair_cases_by_cell(  # noqa: PLR0913
+    parent: StageEvalReport,
+    child: StageEvalReport,
+    *,
+    domain: str | None = None,
+    use_binary_pass: bool = True,
+    require_exact_panel: bool = True,
+    split_grounding_cells: bool = False,
+) -> dict[str, _GroupArrays]:
+    p_map = _index_cases_strict(parent.cases, domain=domain)
+    c_map = _index_cases_strict(child.cases, domain=domain)
+    if require_exact_panel and set(p_map) != set(c_map):
+        raise ValueError("Parent and child scored different eligible subsets")
+    shared_ids = sorted(set(p_map) & set(c_map))
+    if not shared_ids:
+        return {}
+
+    p_by_cell: dict[str, dict[str, list[float]]] = {}
+    c_by_cell: dict[str, dict[str, list[float]]] = {}
+    for cid in shared_ids:
+        pc = p_map[cid]
+        cc = c_map[cid]
+        if pc.group_id != cc.group_id or pc.domain != cc.domain or pc.context_budget != cc.context_budget:
+            raise ValueError(f"Group ID or domain mismatch on case {cid!r}: {pc.group_id!r} vs {cc.group_id!r}")
+        p_val = (1.0 if pc.passed else 0.0) if use_binary_pass else pc.score
+        c_val = (1.0 if cc.passed else 0.0) if use_binary_pass else cc.score
+        cell_key = "all" if (domain is None and not split_grounding_cells) else pc.domain
+        p_by_cell.setdefault(cell_key, {}).setdefault(pc.group_id, []).append(p_val)
+        c_by_cell.setdefault(cell_key, {}).setdefault(cc.group_id, []).append(c_val)
+        if split_grounding_cells and pc.domain == "grounding" and pc.context_budget > 0:
+            sub_cell = "grounding_short" if pc.context_budget < 4096 else "grounding_long"
+            p_by_cell.setdefault(sub_cell, {}).setdefault(pc.group_id, []).append(p_val)
+            c_by_cell.setdefault(sub_cell, {}).setdefault(cc.group_id, []).append(c_val)
+
+    return {cell: _to_group_arrays(p_by_cell[cell], c_by_cell[cell]) for cell in sorted(p_by_cell)}
+
+
+def paired_delta(  # noqa: PLR0913
+    parent: StageEvalReport,
+    child: StageEvalReport,
+    *,
+    domain: str | None = None,
+    use_binary_pass: bool = True,
+    n_resamples: int = 10_000,
+    seed: int = 42,
+    require_exact_panel: bool = True,
+) -> PairedDelta:
+    """Compute symmetric cluster-paired `child - parent` delta keeping twin worlds together."""
+    if require_exact_panel and parent.panel_sha256 != child.panel_sha256:
+        raise ValueError(
+            f"Panel mismatch between parent ({parent.panel_sha256[:12]}) and child ({child.panel_sha256[:12]})"
+        )
+    if n_resamples < 100:
+        raise ValueError(f"n_resamples must be >= 100, got {n_resamples}")
+    cells = _pair_cases_by_cell(
+        parent,
+        child,
+        domain=domain,
+        use_binary_pass=use_binary_pass,
+        require_exact_panel=require_exact_panel,
+    )
+    metric = "all" if domain is None else domain
+    if metric not in cells:
+        raise ValueError(f"No matched eligible cases for domain={domain!r}")
+    return _bootstrap_group_arrays(cells[metric], metric=metric, n_resamples=n_resamples, seed=seed)
+
+
+def _macro_verified_delta_from_arrays(
+    arrays_by_cell: Mapping[str, _GroupArrays],
+    *,
+    n_resamples: int,
+    seed: int,
+) -> PairedDelta:
+    doms = sorted(d for d in VERIFIED_RL_DOMAINS if d in arrays_by_cell)
+    if not doms:
+        raise ValueError("No matched verified RL cases for macro_verified")
+    rng = np.random.default_rng(seed)
+    boot_total = np.zeros(n_resamples, dtype=np.float64)
+    p_macro = 0.0
+    c_macro = 0.0
+    total_cases = 0
+    total_groups = 0
+    for dom in doms:
+        p_sums, c_sums, counts, n_cases = arrays_by_cell[dom]
+        n_g = len(p_sums)
+        total_cases += n_cases
+        total_groups += n_g
+        p_macro += float(p_sums.sum() / counts.sum())
+        c_macro += float(c_sums.sum() / counts.sum())
+        idx = rng.integers(0, n_g, size=(n_resamples, n_g))
+        boot_total += (c_sums - p_sums)[idx].sum(axis=1) / counts[idx].sum(axis=1)
+    p_macro /= float(len(doms))
+    c_macro /= float(len(doms))
+    boot_macro = boot_total / float(len(doms))
+    return PairedDelta(
+        metric="macro_verified",
+        parent_mean=p_macro,
+        child_mean=c_macro,
+        delta=c_macro - p_macro,
+        ci95_low=float(np.percentile(boot_macro, 2.5)),
+        ci95_high=float(np.percentile(boot_macro, 97.5)),
+        n_cases=total_cases,
+        n_groups=total_groups,
+        n_resamples=n_resamples,
+    )
+
+
+def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
+    stage: StageName,
+    parent: StageEvalReport,
+    child: StageEvalReport,
+    *,
+    base: StageEvalReport | None = None,
+    n_resamples: int = 10_000,
+    seed: int = 42,
+) -> PromotionReport:
+    """Apply `POST_TRAINING.md` §6 promotion and unconditional locked confirmation quotas to `child` vs `parent`."""
+    if parent.panel_sha256 != child.panel_sha256:
+        raise ValueError("Parent and child reports must come from the exact same frozen panel")
+    if n_resamples < 100:
+        raise ValueError(f"n_resamples must be >= 100, got {n_resamples}")
+    primary_metric = PRIMARY_METRIC_BY_STAGE[stage]
+    shared_domains = sorted(set(parent.domains) & set(child.domains))
+    arrays_by_cell = _pair_cases_by_cell(
+        parent,
+        child,
+        use_binary_pass=True,
+        require_exact_panel=True,
+        split_grounding_cells=True,
+    )
+    domain_deltas: dict[str, PairedDelta] = {
+        cell: _bootstrap_group_arrays(arr, metric=cell, n_resamples=n_resamples, seed=seed)
+        for cell, arr in arrays_by_cell.items()
+    }
+
+    if primary_metric == "macro_verified":
+        primary_delta = _macro_verified_delta_from_arrays(
+            arrays_by_cell, n_resamples=n_resamples, seed=seed
+        )
+    else:
+        if primary_metric not in domain_deltas:
+            raise ValueError(
+                f"Primary metric {primary_metric!r} for stage {stage!r} missing from evaluated domains"
+            )
+        primary_delta = domain_deltas[primary_metric]
+
+    reasons: list[str] = []
+    if parent.truncated_by_deadline or child.truncated_by_deadline:
+        reasons.append("evaluation truncated by wall-clock deadline")
+    if child.panel_kind == "locked":
+        if set(parent.domains.keys()) != set(child.domains.keys()):
+            reasons.append("locked promotion has mismatched evaluated domains between parent and child")
+        if parent.raw_scored_targets < 131_072:
+            reasons.append(f"locked parent raw_scored_targets {parent.raw_scored_targets} < required 131072")
+        if child.raw_scored_targets < 131_072:
+            reasons.append(f"locked child raw_scored_targets {child.raw_scored_targets} < required 131072")
+        if primary_metric == "macro_verified":
+            missing_rl = [d for d in VERIFIED_RL_DOMAINS if d not in domain_deltas]
+            if missing_rl:
+                reasons.append(f"locked RL promotion missing verified domains: {missing_rl}")
+            for d_name in VERIFIED_RL_DOMAINS:
+                if d_name in domain_deltas and domain_deltas[d_name].n_groups < 128:
+                    reasons.append(
+                        f"locked cell {d_name!r} independent groups {domain_deltas[d_name].n_groups} < required 128"
+                    )
+        elif primary_delta.n_groups < 128:
+            reasons.append(
+                f"locked primary cell {primary_metric!r} independent groups {primary_delta.n_groups} < required 128"
+            )
+        if parent.long_context_doc_count < 64 or child.long_context_doc_count < 64:
+            reasons.append(
+                f"locked {stage} requires >=64 matched long windows on parent ({parent.long_context_doc_count}) "
+                + f"and child ({child.long_context_doc_count})"
+            )
+        if stage == "long_extension" and "grounding_long" in domain_deltas and "grounding_short" not in domain_deltas:
+            reasons.append("locked long_extension requires matched short grounding control cell")
+        if n_resamples < 10_000:
+            reasons.append(f"locked bootstrap resamples {n_resamples} < required 10000")
+    if parent.contamination_hits > 0 or child.contamination_hits > 0:
+        reasons.append(
+            f"contamination detected: parent={parent.contamination_hits}, child={child.contamination_hits}"
+        )
+
+    public_delta: float | None = None
+    if parent.public_macro is not None and child.public_macro is not None:
+        public_delta = child.public_macro - parent.public_macro
+        if public_delta < -MAX_PUBLIC_MACRO_REGRESSION - 1e-12:
+            reasons.append(
+                f"public macro regression {public_delta:+.4f} exceeds -{MAX_PUBLIC_MACRO_REGRESSION:.2f}"
+            )
+    elif child.panel_kind == "locked":
+        reasons.append("locked promotion requires public_macro on both parent and child")
+
+    raw_bpb_rel: float | None = None
+    if parent.raw_bpb is not None and child.raw_bpb is not None and parent.raw_bpb > 0.0:
+        raw_bpb_rel = (child.raw_bpb - parent.raw_bpb) / parent.raw_bpb
+        if raw_bpb_rel > MAX_RAW_BPB_REL_RISE + 1e-12:
+            reasons.append(
+                f"raw BPB rose by {raw_bpb_rel * 100.0:.2f}% (> {MAX_RAW_BPB_REL_RISE * 100.0:.1f}%)"
+            )
+    elif child.panel_kind == "locked":
+        reasons.append("locked promotion requires raw_bpb on both parent and child")
+
+    for dom, d in domain_deltas.items():
+        if d.delta < -MAX_PROTECTED_DOMAIN_REGRESSION - 1e-12:
+            reasons.append(
+                f"protected domain {dom!r} regressed by {d.delta:+.4f} (> 0.02 loss)"
+            )
+
+    if stage == "long_extension" and "grounding_long" in domain_deltas and domain_deltas["grounding_long"].delta <= 0.0:
+        reasons.append(
+            f"long_extension grounding_long did not improve ({domain_deltas['grounding_long'].delta:+.4f})"
+        )
+
+    if primary_delta.delta <= 0.0:
+        reasons.append(f"primary metric {primary_metric!r} did not improve ({primary_delta.delta:+.4f})")
+
+    positive_ci = primary_delta.ci95_low > 0.0
+    if child.panel_kind == "locked" and not positive_ci:
+        reasons.append(
+            f"locked primary 95% CI lower bound {primary_delta.ci95_low:+.4f} is not positive"
+        )
+
+    promote = len(reasons) == 0
+    confirmed_claim = promote and positive_ci and not child.exploratory
+
+    cum_vs_base: dict[str, float] = {}
+    if base is not None:
+        for dom in shared_domains:
+            if dom in base.domains and base.domains[dom].eligible > 0 and child.domains[dom].eligible > 0:
+                cum_vs_base[dom] = child.domains[dom].mean_score - base.domains[dom].mean_score
+        if base.public_macro is not None and child.public_macro is not None:
+            cum_vs_base["public_macro"] = child.public_macro - base.public_macro
+        if (
+            base.raw_bpb is not None
+            and child.raw_bpb is not None
+            and math.isfinite(base.raw_bpb)
+            and base.raw_bpb > 0.0
+        ):
+            cum_vs_base["raw_bpb_rel"] = (child.raw_bpb - base.raw_bpb) / base.raw_bpb
+
+    return PromotionReport(
+        stage=stage,
+        primary_metric=primary_metric,
+        primary_delta=primary_delta,
+        domain_deltas=domain_deltas,
+        public_macro_delta=public_delta,
+        raw_bpb_rel_change=raw_bpb_rel,
+        cumulative_vs_base=cum_vs_base,
+        promote=promote,
+        confirmed_claim=confirmed_claim,
+        reasons=tuple(reasons),
+    )

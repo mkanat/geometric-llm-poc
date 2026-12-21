@@ -12,21 +12,20 @@ import argparse
 import datetime as dt
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 import torch
 import torch.distributed as dist
 
 from aro.data.scaling_corpus import atomic_write_json
 from aro.train.distributed import DistributedContext
-from aro.train.modal_train import (
-    compile_cache_key_for_spec,
-    configure_triton_libdevice,
-    load_portable_compile_cache,
-    save_portable_compile_cache,
-)
+from aro.train.modal_train import portable_compile_cache_scope
 from aro.train.scaling_runner import ScalingJobSpec, run_scaling_segment
 
 
@@ -48,23 +47,27 @@ def _parse_args() -> _WorkerArgs:
     _ = parser.add_argument("--device-type", choices=("auto", "cuda", "cpu"), default="auto")
     ns = cast("dict[str, object]", vars(parser.parse_args()))
     return _WorkerArgs(
-        spec=Path(str(ns["spec"])),
-        data_root=Path(str(ns["data_root"])),
-        output_root=Path(str(ns["output_root"])),
-        result_out=Path(str(ns["result_out"])),
+        spec=cast("Path", ns["spec"]),
+        data_root=cast("Path", ns["data_root"]),
+        output_root=cast("Path", ns["output_root"]),
+        result_out=cast("Path", ns["result_out"]),
         device_type=str(ns["device_type"]),
     )
 
 
-def main() -> None:
-    """Initialize process group, run one distributed scaling segment, and write rank-0 result."""
-    args = _parse_args()
+@contextmanager
+def torchrun_process_group(
+    device_type: str = "auto",
+    *,
+    timeout_minutes: int = 30,
+) -> Generator[tuple[DistributedContext, str]]:
+    """Initialize and cleanly tear down a single-node `torchrun` process group."""
     ctx = DistributedContext(
         rank=int(os.environ["RANK"]),
         world_size=int(os.environ["WORLD_SIZE"]),
         local_rank=int(os.environ["LOCAL_RANK"]),
     )
-    use_cuda = args.device_type == "cuda" or (args.device_type == "auto" and torch.cuda.is_available())
+    use_cuda = device_type == "cuda" or (device_type == "auto" and torch.cuda.is_available())
     if use_cuda:
         torch.cuda.set_device(ctx.local_rank)
         dev_str = f"cuda:{ctx.local_rank}"
@@ -73,36 +76,32 @@ def main() -> None:
         dev_str = "cpu"
         backend = "gloo"
 
-    dist.init_process_group(backend=backend, timeout=dt.timedelta(minutes=30))
+    dist.init_process_group(backend=backend, timeout=dt.timedelta(minutes=timeout_minutes))
     try:
+        yield ctx, dev_str
+    finally:
+        dist.destroy_process_group()
+
+
+def main() -> None:
+    """Initialize process group, run one distributed scaling segment, and write rank-0 result."""
+    args = _parse_args()
+    with torchrun_process_group(args.device_type) as (ctx, dev_str):
         spec = ScalingJobSpec.from_payload(
             cast("dict[str, object]", json.loads(args.spec.read_text(encoding="utf-8")))
         )
-        _, lib_sha = configure_triton_libdevice()
-        artifact_dir = args.output_root / ".compile_artifacts_strict"
-        cache_key = (
-            compile_cache_key_for_spec(spec, torch.device(dev_str), libdevice_sha=lib_sha)
-            if spec.use_compile
-            else None
-        )
-        cache_loaded = (
-            bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
-            if cache_key is not None
-            else False
-        )
-        result = run_scaling_segment(
-            spec,
-            data_root=args.data_root,
-            output_root=args.output_root,
-            device=dev_str,
-            dist_ctx=ctx,
-        )
+        with portable_compile_cache_scope(
+            spec, args.output_root, torch.device(dev_str), save_on_miss=ctx.is_primary
+        ):
+            result = run_scaling_segment(
+                spec,
+                data_root=args.data_root,
+                output_root=args.output_root,
+                device=dev_str,
+                dist_ctx=ctx,
+            )
         if ctx.is_primary:
-            if cache_key is not None and not cache_loaded:
-                _ = save_portable_compile_cache(artifact_dir, cache_key)
             _ = atomic_write_json(args.result_out, asdict(result))
-    finally:
-        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

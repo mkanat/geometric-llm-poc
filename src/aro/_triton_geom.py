@@ -587,11 +587,6 @@ else:
             tl.store(part_raw_gw_ptr + gw_offs, acc_raw_gw, mask=co_mask[:, None] & ci_mask[None, :])
 
 
-def triton_geom_available() -> bool:
-    """Return whether the fused geometric Triton kernels can execute in this runtime."""
-    return TRITON_AVAILABLE
-
-
 def can_use_channel_proj_triton(weight: Tensor, x: Tensor) -> bool:
     """Return whether `(weight, x)` satisfies shape/dtype limits for `_channel_proj_*` kernels."""
     if weight.ndim != 2 or x.ndim < 2:

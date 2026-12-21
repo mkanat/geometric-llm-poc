@@ -16,28 +16,22 @@ Triton itself is imported conditionally behind `try: import triton` so CPU-only 
 from __future__ import annotations
 
 import ast
-import os
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import torch
 
-from aro._triton_ops import normalize_attention_starts
+from aro._triton_ops import (
+    _flash_norms,  # pyright: ignore[reportPrivateUsage]
+    audit_triton_ast_for_transcendentals,
+    normalize_attention_starts,
+)
 
 PURE_FORWARD_TRITON_ATTN_KERNEL_NAMES: tuple[str, ...] = (
-    "_tiled_dot_acc",
     "_tiled_query_stop",
-    "_tiled_norms_kernel",
     "_tiled_pair_terms",
     "_tiled_pair_weights",
     "_tiled_flash_fwd_kernel",
-)
-# Transcendental math, matched on the last name of any call chain.
-_PROHIBITED_TRITON_OP = re.compile(
-    r"(?:fast_)?(?:exp|exp2|exp10|expm1|log|log2|log10|log1p|logb|pow|"
-    + r"sin|cos|tan|sinpi|cospi|sinh|cosh|tanh|asin|acos|atan|atan2|asinh|acosh|atanh|"
-    + r"sigmoid|softmax|erf|erfc|erfinv|erfcinv|lgamma|tgamma)f?"
 )
 
 if TYPE_CHECKING:
@@ -60,8 +54,7 @@ if TYPE_CHECKING:
             raise NotImplementedError
 
     TRITON_AVAILABLE: bool = False
-    _tiled_norms_kernel: _TritonLauncher
-    _tiled_row_dot_kernel: _TritonLauncher
+    _flash_row_dot_kernel: _TritonLauncher
     _tiled_bipolar_kernel: _TritonLauncher
     _tiled_flash_fwd_kernel: _TritonLauncher
     _tiled_flash_bwd_q_kernel: _TritonLauncher
@@ -77,15 +70,12 @@ else:
         TRITON_AVAILABLE = False
 
     if TRITON_AVAILABLE:  # pragma: no cover
-        _EMULATE_BF16 = tl.constexpr(os.environ.get("TRITON_INTERPRET") == "1")
-        _POS_INF = tl.constexpr(float("inf"))
+        from aro._triton_ops import (
+            _flash_row_dot_kernel,
+            _hopper_dot_acc,
+        )
 
-        @triton.jit
-        def _tiled_dot_acc(a, b, acc):  # noqa: ANN202
-            if _EMULATE_BF16:
-                return tl.dot(a.to(tl.float32), b.to(tl.float32), acc, input_precision="ieee")
-            else:  # noqa: RET505
-                return tl.dot(a, b, acc)
+        _POS_INF = tl.constexpr(float("inf"))
 
         @triton.jit
         def _tiled_query_stop(  # noqa: ANN202
@@ -100,91 +90,6 @@ else:
             q = tl.arange(0, n_q_tiles_pow2) * 64
             first = tl.load(starts + batch * length + q, q < length, length)
             return tl.min(tl.where(first >= (key_tile + 1) * 64, q, length), axis=0)
-
-        @triton.jit
-        def _tiled_norms_kernel(  # noqa: ANN202, PLR0913, PLR0917
-            u_ptr,
-            role_ptr,
-            sq_ptr,
-            sk_ptr,
-            usq_ptr,
-            udr_ptr,
-            qq_ptr,
-            kk_ptr,
-            length,
-            heads,
-            du: tl.constexpr,
-            ds: tl.constexpr,
-            bu: tl.constexpr,
-            bs: tl.constexpr,
-        ):
-            # Each pair of polarities shares spatial coordinates. Compute their
-            # norms once and use identical FP32 terms across all tile layouts.
-            bh = tl.program_id(1).to(tl.int64)
-            rows = tl.program_id(0) * 8 + tl.arange(0, 8)
-            valid = rows < length
-            idx = bh * length + rows
-            d = tl.arange(0, bs)
-            offsets = idx[:, None] * ds + d[None, :]
-            mask = valid[:, None] & (d[None, :] < ds)
-            q = tl.load(sq_ptr + offsets, mask, 0.0).to(tl.float32)
-            k = tl.load(sk_ptr + offsets, mask, 0.0).to(tl.float32)
-            tl.store(qq_ptr + idx, tl.sum(q * q, axis=1), valid)
-            tl.store(kk_ptr + idx, tl.sum(k * k, axis=1), valid)
-            if bh % 2 == 0:
-                mh = bh // 2
-                pos = mh * length + rows
-                c = tl.arange(0, bu)
-                x = tl.load(
-                    u_ptr + pos[:, None] * du + c[None, :],
-                    valid[:, None] & (c[None, :] < du),
-                    0.0,
-                ).to(tl.float32)
-                tl.store(usq_ptr + pos, tl.sum(x * x, axis=1), valid)
-                r = tl.load(role_ptr + (mh % heads) * du + c, c < du, 0.0)
-                tl.store(udr_ptr + pos, tl.sum(x * r[None, :], axis=1), valid)
-
-        @triton.jit
-        def _tiled_row_dot_kernel(  # noqa: ANN202, PLR0913, PLR0917
-            gs_ptr,
-            s_ptr,
-            gv_ptr,
-            v_ptr,
-            vv_ptr,
-            gm_ptr,
-            m_ptr,
-            gm2_ptr,
-            m2_ptr,
-            out_ptr,
-            rows,
-            ds: tl.constexpr,
-            dv: tl.constexpr,
-            bs: tl.constexpr,
-            bv: tl.constexpr,
-            z_ptr,
-            gs_scaled,
-            gv_scaled,
-        ):
-            i = tl.program_id(0).to(tl.int64) * 8 + tl.arange(0, 8)
-            valid = i < rows
-            d = tl.arange(0, bs)
-            si = i[:, None] * ds + d[None, :]
-            sm = valid[:, None] & (d[None, :] < ds)
-            gs = tl.load(gs_ptr + si, sm, 0.0)
-            acc = tl.sum(gs * tl.load(s_ptr + si, sm, 0.0), axis=1)
-            c = tl.arange(0, bv)
-            vi = i[:, None] * dv + c[None, :]
-            vm = valid[:, None] & (c[None, :] < dv)
-            vals = tl.load(v_ptr + vi, vm, 0.0) + tl.load(vv_ptr + vi, vm, 0.0).to(tl.float32)
-            gv = tl.load(gv_ptr + vi, vm, 0.0)
-            # Round once per token, outside all the causal matrix loops.
-            inv = tl.div_rn(1.0, tl.load(z_ptr + i, valid, 1.0))
-            tl.store(gs_scaled + si, gs * inv[:, None], sm)
-            tl.store(gv_scaled + vi, gv * inv[:, None], vm)
-            acc += tl.sum(gv * vals, axis=1)
-            acc += tl.load(gm_ptr + i, valid, 0.0) * tl.load(m_ptr + i, valid, 0.0)
-            acc += tl.load(gm2_ptr + i, valid, 0.0) * tl.load(m2_ptr + i, valid, 0.0)
-            tl.store(out_ptr + i, acc, valid)
 
         @triton.jit
         def _tiled_bipolar_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0917
@@ -370,15 +275,15 @@ else:
                     valid = j[None, :] <= i[:, None]
 
                 k_u0 = tl.load(u_ptr + mj[:, None] * 256 + d128[None, :])
-                uu = _tiled_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
+                uu = _hopper_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
                 k_u1 = tl.load(u_ptr + mj[:, None] * 256 + (128 + d128)[None, :])
-                uu = _tiled_dot_acc(q_u1, tl.trans(k_u1), uu)
+                uu = _hopper_dot_acc(q_u1, tl.trans(k_u1), uu)
 
                 k_s0 = tl.load(sk_ptr + col[:, None] * d_s + d_s0[None, :])
-                cross = _tiled_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
+                cross = _hopper_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
                 if has_ds1:
                     k_s1 = tl.load(sk_ptr + col[:, None] * d_s + d_s1[None, :])
-                    cross = _tiled_dot_acc(q_s1, tl.trans(k_s1), cross)
+                    cross = _hopper_dot_acc(q_s1, tl.trans(k_s1), cross)
 
                 usq_j = tl.load(usq_ptr + mj)
                 udr_j = tl.load(udr_ptr + mj)
@@ -428,15 +333,15 @@ else:
                     valid = j[None, :] <= i[:, None]
 
                 k_u0 = tl.load(u_ptr + mj[:, None] * 256 + d128[None, :])
-                uu = _tiled_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
+                uu = _hopper_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
                 k_u1 = tl.load(u_ptr + mj[:, None] * 256 + (128 + d128)[None, :])
-                uu = _tiled_dot_acc(q_u1, tl.trans(k_u1), uu)
+                uu = _hopper_dot_acc(q_u1, tl.trans(k_u1), uu)
 
                 k_s0 = tl.load(sk_ptr + col[:, None] * d_s + d_s0[None, :])
-                cross = _tiled_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
+                cross = _hopper_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
                 if has_ds1:
                     k_s1 = tl.load(sk_ptr + col[:, None] * d_s + d_s1[None, :])
-                    cross = _tiled_dot_acc(q_s1, tl.trans(k_s1), cross)
+                    cross = _hopper_dot_acc(q_s1, tl.trans(k_s1), cross)
 
                 usq_j = tl.load(usq_ptr + mj)
                 udr_j = tl.load(udr_ptr + mj)
@@ -471,11 +376,11 @@ else:
 
                 w16 = w.to(tl.bfloat16)
                 v_s0 = tl.load(sv_ptr + col[:, None] * d_sv + d128[None, :])
-                acc_s0 = _tiled_dot_acc(w16, v_s0, acc_s0)
+                acc_s0 = _hopper_dot_acc(w16, v_s0, acc_s0)
                 v_s1 = tl.load(sv_ptr + col[:, None] * d_sv + d_sv1[None, :])
-                acc_s1 = _tiled_dot_acc(w16, v_s1, acc_s1)
+                acc_s1 = _hopper_dot_acc(w16, v_s1, acc_s1)
                 v_u = tl.load(v_ptr + col[:, None] * 128 + d128[None, :])
-                acc_v = _tiled_dot_acc(w16, v_u, acc_v)
+                acc_v = _hopper_dot_acc(w16, v_u, acc_v)
 
             iz = tl.div_rn(1.0, z_acc)
             tl.store(md_ptr + row, md_acc * iz)
@@ -593,18 +498,18 @@ else:
 
                 q_u0 = tl.load(u_ptr + mi[:, None] * 256 + d128[None, :])
                 k_u0 = tl.load(u_ptr + mj[:, None] * 256 + d128[None, :])
-                uu = _tiled_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
+                uu = _hopper_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
                 q_u1 = tl.load(u_ptr + mi[:, None] * 256 + (128 + d128)[None, :])
                 k_u1 = tl.load(u_ptr + mj[:, None] * 256 + (128 + d128)[None, :])
-                uu = _tiled_dot_acc(q_u1, tl.trans(k_u1), uu)
+                uu = _hopper_dot_acc(q_u1, tl.trans(k_u1), uu)
 
                 q_s0 = tl.load(sq_ptr + row[:, None] * d_s + d_s0[None, :])
                 k_s0 = tl.load(sk_ptr + col[:, None] * d_s + d_s0[None, :])
-                cross = _tiled_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
+                cross = _hopper_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
                 if has_ds1:
                     q_s1 = tl.load(sq_ptr + row[:, None] * d_s + d_s1[None, :])
                     k_s1 = tl.load(sk_ptr + col[:, None] * d_s + d_s1[None, :])
-                    cross = _tiled_dot_acc(q_s1, tl.trans(k_s1), cross)
+                    cross = _hopper_dot_acc(q_s1, tl.trans(k_s1), cross)
 
                 usq_j = tl.load(usq_ptr + mj)
                 udr_j = tl.load(udr_ptr + mj)
@@ -635,13 +540,13 @@ else:
 
                 gs_s0 = tl.load(gs_scaled_ptr + row[:, None] * d_sv + d128[None, :])
                 v_s0 = tl.load(sv_ptr + col[:, None] * d_sv + d128[None, :])
-                dw_val = _tiled_dot_acc(gs_s0, tl.trans(v_s0), tl.zeros((64, 64), tl.float32))
+                dw_val = _hopper_dot_acc(gs_s0, tl.trans(v_s0), tl.zeros((64, 64), tl.float32))
                 gs_s1 = tl.load(gs_scaled_ptr + row[:, None] * d_sv + d_sv1[None, :])
                 v_s1 = tl.load(sv_ptr + col[:, None] * d_sv + d_sv1[None, :])
-                dw_val = _tiled_dot_acc(gs_s1, tl.trans(v_s1), dw_val)
+                dw_val = _hopper_dot_acc(gs_s1, tl.trans(v_s1), dw_val)
                 gv_s = tl.load(gv_scaled_ptr + row[:, None] * 128 + d128[None, :])
                 v_u = tl.load(v_ptr + col[:, None] * 128 + d128[None, :])
-                dw_val = _tiled_dot_acc(gv_s, tl.trans(v_u), dw_val)
+                dw_val = _hopper_dot_acc(gv_s, tl.trans(v_u), dw_val)
 
                 dw = dw_val + (dm[:, None] * root + dm2[:, None] * d2 - c_row[:, None]) * iz[:, None]
                 qgap = tl.where(valid, tl.div_rn(w * dw, base), 0.0)
@@ -677,18 +582,18 @@ else:
 
                 q_u0 = tl.load(u_ptr + mi[:, None] * 256 + d128[None, :])
                 k_u0 = tl.load(u_ptr + mj[:, None] * 256 + d128[None, :])
-                uu = _tiled_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
+                uu = _hopper_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
                 q_u1 = tl.load(u_ptr + mi[:, None] * 256 + (128 + d128)[None, :])
                 k_u1 = tl.load(u_ptr + mj[:, None] * 256 + (128 + d128)[None, :])
-                uu = _tiled_dot_acc(q_u1, tl.trans(k_u1), uu)
+                uu = _hopper_dot_acc(q_u1, tl.trans(k_u1), uu)
 
                 q_s0 = tl.load(sq_ptr + row[:, None] * d_s + d_s0[None, :])
                 k_s0 = tl.load(sk_ptr + col[:, None] * d_s + d_s0[None, :])
-                cross = _tiled_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
+                cross = _hopper_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
                 if has_ds1:
                     q_s1 = tl.load(sq_ptr + row[:, None] * d_s + d_s1[None, :])
                     k_s1 = tl.load(sk_ptr + col[:, None] * d_s + d_s1[None, :])
-                    cross = _tiled_dot_acc(q_s1, tl.trans(k_s1), cross)
+                    cross = _hopper_dot_acc(q_s1, tl.trans(k_s1), cross)
 
                 usq_j = tl.load(usq_ptr + mj)
                 udr_j = tl.load(udr_ptr + mj)
@@ -719,13 +624,13 @@ else:
 
                 gs_s0 = tl.load(gs_scaled_ptr + row[:, None] * d_sv + d128[None, :])
                 v_s0 = tl.load(sv_ptr + col[:, None] * d_sv + d128[None, :])
-                dw_val = _tiled_dot_acc(gs_s0, tl.trans(v_s0), tl.zeros((64, 64), tl.float32))
+                dw_val = _hopper_dot_acc(gs_s0, tl.trans(v_s0), tl.zeros((64, 64), tl.float32))
                 gs_s1 = tl.load(gs_scaled_ptr + row[:, None] * d_sv + d_sv1[None, :])
                 v_s1 = tl.load(sv_ptr + col[:, None] * d_sv + d_sv1[None, :])
-                dw_val = _tiled_dot_acc(gs_s1, tl.trans(v_s1), dw_val)
+                dw_val = _hopper_dot_acc(gs_s1, tl.trans(v_s1), dw_val)
                 gv_s = tl.load(gv_scaled_ptr + row[:, None] * 128 + d128[None, :])
                 v_u = tl.load(v_ptr + col[:, None] * 128 + d128[None, :])
-                dw_val = _tiled_dot_acc(gv_s, tl.trans(v_u), dw_val)
+                dw_val = _hopper_dot_acc(gv_s, tl.trans(v_u), dw_val)
 
                 dw = dw_val + (dm[:, None] * root + dm2[:, None] * d2 - c_row[:, None]) * iz[:, None]
                 qgap = tl.where(valid, tl.div_rn(w * dw, base), 0.0)
@@ -758,15 +663,15 @@ else:
                 sum_g_s += tl.sum(g_s_16.to(tl.float32), axis=1)
 
                 k_u0_b = tl.load(u_ptr + mj[:, None] * 256 + d128[None, :])
-                guq_dot0 = _tiled_dot_acc(gs_act_16, k_u0_b, guq_dot0)
+                guq_dot0 = _hopper_dot_acc(gs_act_16, k_u0_b, guq_dot0)
                 k_u1_b = tl.load(u_ptr + mj[:, None] * 256 + (128 + d128)[None, :])
-                guq_dot1 = _tiled_dot_acc(gs_act_16, k_u1_b, guq_dot1)
+                guq_dot1 = _hopper_dot_acc(gs_act_16, k_u1_b, guq_dot1)
 
                 k_s0_b = tl.load(sk_ptr + col[:, None] * d_s + d_s0[None, :])
-                gq_dot0 = _tiled_dot_acc(g_s_16, k_s0_b, gq_dot0)
+                gq_dot0 = _hopper_dot_acc(g_s_16, k_s0_b, gq_dot0)
                 if has_ds1:
                     k_s1_b = tl.load(sk_ptr + col[:, None] * d_s + d_s1[None, :])
-                    gq_dot1 = _tiled_dot_acc(g_s_16, k_s1_b, gq_dot1)
+                    gq_dot1 = _hopper_dot_acc(g_s_16, k_s1_b, gq_dot1)
 
             q_u0_f = tl.load(u_ptr + mi[:, None] * 256 + d128[None, :]).to(tl.float32)
             q_u1_f = tl.load(u_ptr + mi[:, None] * 256 + (128 + d128)[None, :]).to(tl.float32)
@@ -900,15 +805,15 @@ else:
                 row_min = tl.load(dmin_ptr + row)
 
                 q_u0 = tl.load(u_ptr + mi[:, None] * 256 + d128[None, :])
-                uu = _tiled_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
+                uu = _hopper_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
                 q_u1 = tl.load(u_ptr + mi[:, None] * 256 + (128 + d128)[None, :])
-                uu = _tiled_dot_acc(q_u1, tl.trans(k_u1), uu)
+                uu = _hopper_dot_acc(q_u1, tl.trans(k_u1), uu)
 
                 q_s0 = tl.load(sq_ptr + row[:, None] * d_s + d_s0[None, :])
-                cross = _tiled_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
+                cross = _hopper_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
                 if has_ds1:
                     q_s1 = tl.load(sq_ptr + row[:, None] * d_s + d_s1[None, :])
-                    cross = _tiled_dot_acc(q_s1, tl.trans(k_s1), cross)
+                    cross = _hopper_dot_acc(q_s1, tl.trans(k_s1), cross)
 
                 d2, _, _, _, _, _, _, _ = _tiled_pair_terms(
                     i,
@@ -934,11 +839,11 @@ else:
                 w_t = tl.trans(w.to(tl.bfloat16))
 
                 gs_s0 = tl.load(gs_scaled_ptr + row[:, None] * d_sv + d128[None, :])
-                acc_gsv0 = _tiled_dot_acc(w_t, gs_s0, acc_gsv0)
+                acc_gsv0 = _hopper_dot_acc(w_t, gs_s0, acc_gsv0)
                 gs_s1 = tl.load(gs_scaled_ptr + row[:, None] * d_sv + d_sv1[None, :])
-                acc_gsv1 = _tiled_dot_acc(w_t, gs_s1, acc_gsv1)
+                acc_gsv1 = _hopper_dot_acc(w_t, gs_s1, acc_gsv1)
                 gv_s = tl.load(gv_scaled_ptr + row[:, None] * 128 + d128[None, :])
-                acc_gv = _tiled_dot_acc(w_t, gv_s, acc_gv)
+                acc_gv = _hopper_dot_acc(w_t, gv_s, acc_gv)
 
             tl.store(gsv_ptr + col[:, None] * d_sv + d128[None, :], acc_gsv0)
             tl.store(gsv_ptr + col[:, None] * d_sv + d_sv1[None, :], acc_gsv1)
@@ -1056,18 +961,18 @@ else:
 
                 q_u0 = tl.load(u_ptr + mi[:, None] * 256 + d128[None, :])
                 k_u0 = tl.load(u_ptr + mj[:, None] * 256 + d128[None, :])
-                uu = _tiled_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
+                uu = _hopper_dot_acc(q_u0, tl.trans(k_u0), tl.zeros((64, 64), tl.float32))
                 q_u1 = tl.load(u_ptr + mi[:, None] * 256 + (128 + d128)[None, :])
                 k_u1 = tl.load(u_ptr + mj[:, None] * 256 + (128 + d128)[None, :])
-                uu = _tiled_dot_acc(q_u1, tl.trans(k_u1), uu)
+                uu = _hopper_dot_acc(q_u1, tl.trans(k_u1), uu)
 
                 q_s0 = tl.load(sq_ptr + row[:, None] * d_s + d_s0[None, :])
                 k_s0 = tl.load(sk_ptr + col[:, None] * d_s + d_s0[None, :])
-                cross = _tiled_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
+                cross = _hopper_dot_acc(q_s0, tl.trans(k_s0), tl.zeros((64, 64), tl.float32))
                 if has_ds1:
                     q_s1 = tl.load(sq_ptr + row[:, None] * d_s + d_s1[None, :])
                     k_s1 = tl.load(sk_ptr + col[:, None] * d_s + d_s1[None, :])
-                    cross = _tiled_dot_acc(q_s1, tl.trans(k_s1), cross)
+                    cross = _hopper_dot_acc(q_s1, tl.trans(k_s1), cross)
 
                 d2, active, spatial, _, scalar, _, _, _ = _tiled_pair_terms(
                     i,
@@ -1095,13 +1000,13 @@ else:
 
                 gs_s0 = tl.load(gs_scaled_ptr + row[:, None] * d_sv + d128[None, :])
                 v_s0 = tl.load(sv_ptr + col[:, None] * d_sv + d128[None, :])
-                dw_val = _tiled_dot_acc(gs_s0, tl.trans(v_s0), tl.zeros((64, 64), tl.float32))
+                dw_val = _hopper_dot_acc(gs_s0, tl.trans(v_s0), tl.zeros((64, 64), tl.float32))
                 gs_s1 = tl.load(gs_scaled_ptr + row[:, None] * d_sv + d_sv1[None, :])
                 v_s1 = tl.load(sv_ptr + col[:, None] * d_sv + d_sv1[None, :])
-                dw_val = _tiled_dot_acc(gs_s1, tl.trans(v_s1), dw_val)
+                dw_val = _hopper_dot_acc(gs_s1, tl.trans(v_s1), dw_val)
                 gv_s = tl.load(gv_scaled_ptr + row[:, None] * 128 + d128[None, :])
                 v_u = tl.load(v_ptr + col[:, None] * 128 + d128[None, :])
-                dw_val = _tiled_dot_acc(gv_s, tl.trans(v_u), dw_val)
+                dw_val = _hopper_dot_acc(gv_s, tl.trans(v_u), dw_val)
 
                 dw = dw_val + (dm[:, None] * root + dm2[:, None] * d2 - c_row[:, None]) * iz[:, None]
                 qgap = tl.where(valid, tl.div_rn(w * dw, base), 0.0)
@@ -1127,16 +1032,16 @@ else:
 
                 gs_act_t = tl.trans(gs_act_16)
                 q_u0_b = tl.load(u_ptr + mi[:, None] * 256 + d128[None, :])
-                guk_dot0 = _tiled_dot_acc(gs_act_t, q_u0_b, guk_dot0)
+                guk_dot0 = _hopper_dot_acc(gs_act_t, q_u0_b, guk_dot0)
                 q_u1_b = tl.load(u_ptr + mi[:, None] * 256 + (128 + d128)[None, :])
-                guk_dot1 = _tiled_dot_acc(gs_act_t, q_u1_b, guk_dot1)
+                guk_dot1 = _hopper_dot_acc(gs_act_t, q_u1_b, guk_dot1)
 
                 g_s_t = tl.trans(g_s_16)
                 q_s0_b = tl.load(sq_ptr + row[:, None] * d_s + d_s0[None, :])
-                gk_dot0 = _tiled_dot_acc(g_s_t, q_s0_b, gk_dot0)
+                gk_dot0 = _hopper_dot_acc(g_s_t, q_s0_b, gk_dot0)
                 if has_ds1:
                     q_s1_b = tl.load(sq_ptr + row[:, None] * d_s + d_s1[None, :])
-                    gk_dot1 = _tiled_dot_acc(g_s_t, q_s1_b, gk_dot1)
+                    gk_dot1 = _hopper_dot_acc(g_s_t, q_s1_b, gk_dot1)
 
             k_u0_f = tl.load(u_ptr + mj[:, None] * 256 + d128[None, :]).to(tl.float32)
             k_u1_f = tl.load(u_ptr + mj[:, None] * 256 + (128 + d128)[None, :]).to(tl.float32)
@@ -1200,38 +1105,6 @@ def _pipe_stages(device: torch.device, seq_len: int, *, d_s: int = 96) -> int:  
     return 2 if major >= 9 else 1
 
 
-def _tiled_norms(  # pragma: no cover
-    u: Tensor,
-    role: Tensor,
-    q: Tensor,
-    k: Tensor,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    batch, heads, length, d_s = q.shape
-    d_u = int(u.shape[-1])
-    usq = u.new_empty(u.shape[:-1], dtype=torch.float32)
-    udr = torch.empty_like(usq)
-    qq = usq.new_empty(q.shape[:-1])
-    kk = torch.empty_like(qq)
-    _ = _tiled_norms_kernel[(int(triton.cdiv(length, 8)), batch * heads)](
-        u,
-        role,
-        q,
-        k,
-        usq,
-        udr,
-        qq,
-        kk,
-        length,
-        int(u.shape[1]),
-        d_u,
-        d_s,
-        int(triton.next_power_of_2(d_u)),
-        int(triton.next_power_of_2(d_s)),
-        enable_fp_fusion=True,
-    )
-    return usq, udr, qq, kk
-
-
 def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     inputs: tuple[
         Tensor,
@@ -1279,7 +1152,7 @@ def launch_tiled_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
     if bsz == 0:
         return s_agg, v_agg, mean_d, mean_d2, z_out, d_min, k_min
 
-    u_sq, u_dot_r, q_norm, k_norm = _tiled_norms(u_c, r_pos, sq_c, sk_c)
+    u_sq, u_dot_r, q_norm, k_norm = _flash_norms(u_c, r_pos, sq_c, sk_c)
     r_sq = (r_pos * r_pos).sum(dim=-1)
 
     ds0, ds1, has_ds1, dsv1 = _split_dims(d_s, d_sv)
@@ -1426,13 +1299,13 @@ def launch_tiled_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     eff_starts = z_out if starts_c is None else starts_c
     packed = starts_c is not None
 
-    u_sq, u_dot_r, q_norm, k_norm = _tiled_norms(u_c, r_pos, sq_c, sk_c)
+    u_sq, u_dot_r, q_norm, k_norm = _flash_norms(u_c, r_pos, sq_c, sk_c)
     r_sq = (r_pos * r_pos).sum(dim=-1)
 
     gs_scaled = torch.empty_like(sv)
     gv_scaled = torch.empty_like(v_vec)
     c_row = torch.empty_like(mean_d)
-    _ = _tiled_row_dot_kernel[(int(triton.cdiv(c_row.numel(), 8)),)](
+    _ = _flash_row_dot_kernel[(int(triton.cdiv(c_row.numel(), 8)),)](
         g_s_agg,
         s_agg,
         g_v_agg,
@@ -1616,18 +1489,6 @@ def launch_tiled_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     return g_u_c, g_role, g_scale, g_sq, g_sk, g_sv, g_v_vec, gb, gg, gt, gl
 
 
-def _dotted_name(node: ast.expr) -> str | None:  # pragma: no cover
-    """Return `a.b.c` for a pure name/attribute chain, else None."""
-    parts: list[str] = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if not isinstance(node, ast.Name):
-        return None
-    parts.append(node.id)
-    return ".".join(reversed(parts))
-
-
 def audit_tiled_attn_kernel_sources() -> dict[str, tuple[str, ...]]:
     """Audit AST of all pure-forward tiled attention Triton kernels for prohibited transcendentals."""
     tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
@@ -1642,15 +1503,5 @@ def audit_tiled_attn_kernel_sources() -> dict[str, tuple[str, ...]]:
         if fn_node is None:  # pragma: no cover
             violations[name] = ("missing_kernel_definition",)
             continue
-        found: set[str] = set()
-        for sub in ast.walk(fn_node):
-            if isinstance(sub, ast.Attribute) and _PROHIBITED_TRITON_OP.fullmatch(sub.attr):
-                found.add(_dotted_name(sub) or f"<expr>.{sub.attr}")  # pragma: no cover
-            elif (
-                isinstance(sub, ast.Call)
-                and isinstance(sub.func, ast.Name)
-                and _PROHIBITED_TRITON_OP.fullmatch(sub.func.id)
-            ):
-                found.add(sub.func.id)  # pragma: no cover
-        violations[name] = tuple(sorted(found))
+        violations[name] = audit_triton_ast_for_transcendentals(fn_node)
     return violations

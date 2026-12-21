@@ -90,21 +90,36 @@ _TOOLS_XML_RE = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.DOTALL)
 _MAX_LITERAL_BYTES = 131_072
 
 
-def _validate_json_value(val: object) -> JsonValue:
-    if val is None or isinstance(val, (bool, str, int)):
+_MAX_JSON_DEPTH = 32
+
+
+def _ensure_utf8_str(s: str) -> str:
+    try:
+        _ = s.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Unpaired UTF-16 surrogate not permitted in canonical JSON") from exc
+    return s
+
+
+def _validate_json_value(val: object, *, _depth: int = 0) -> JsonValue:
+    if _depth > _MAX_JSON_DEPTH:
+        raise ValueError("Canonical JSON nesting depth exceeded")
+    if val is None or isinstance(val, (bool, int)):
         return val
+    if isinstance(val, str):
+        return _ensure_utf8_str(val)
     if isinstance(val, float):
         if not math.isfinite(val):
             raise ValueError("Non-finite float not permitted in canonical JSON")
         return val
     if isinstance(val, list):
-        return [_validate_json_value(item) for item in cast("list[object]", val)]
+        return [_validate_json_value(item, _depth=_depth + 1) for item in cast("list[object]", val)]
     if isinstance(val, dict):
         out: dict[str, JsonValue] = {}
         for k, v in cast("dict[object, object]", val).items():
             if not isinstance(k, str):
                 raise ValueError("Canonical JSON object keys must be strings")
-            out[k] = _validate_json_value(v)
+            out[_ensure_utf8_str(k)] = _validate_json_value(v, _depth=_depth + 1)
         return out
     raise ValueError(f"Unsupported value type for canonical JSON: {type(val).__name__}")
 
@@ -352,25 +367,38 @@ class EncodedStructuredRecord:
         return len(self.body_ids) + 1
 
 
-def _render_turn(
+@dataclass(frozen=True, slots=True)
+class TrainingRecord:
+    """Rendered conversation plus generation-aligned assistant action mask and spans."""
+
+    record: EncodedStructuredRecord
+    assistant_action_mask: tuple[bool, ...]
+    assistant_spans: tuple[tuple[int, int], ...]
+
+
+def _render_turn_with_action(
     tok: Tokenizer, turn: ChatTurn
-) -> tuple[list[int], list[bool], list[bool]]:
+) -> tuple[list[int], list[bool], list[bool], list[bool], tuple[int, int] | None]:
     ids: list[int] = [IM_START_ID]
     ctrl: list[bool] = [True]
     asst: list[bool] = [False]
+    action: list[bool] = [False]
 
-    def _emit_lit(s: str, *, is_asst_payload: bool = False) -> None:
+    def _emit_lit(s: str, *, is_asst_payload: bool = False, is_action: bool = False) -> None:
         lit = encode_literal(tok, s)
         ids.extend(lit)
         ctrl.extend([False] * len(lit))
         asst.extend([is_asst_payload] * len(lit))
+        action.extend([is_action] * len(lit))
 
-    def _emit_ctrl(cid: int) -> None:
+    def _emit_ctrl(cid: int, *, is_action: bool = False) -> None:
         ids.append(cid)
         ctrl.append(True)
         asst.append(False)
+        action.append(is_action)
 
     _emit_lit(f"{turn.role}\n")
+    span_start: int | None = None
     if turn.role == "system":
         if turn.content:
             _emit_lit(turn.content)
@@ -383,24 +411,26 @@ def _render_turn(
     elif turn.role == "user":
         _emit_lit(turn.content)
     elif turn.role == "assistant":
+        span_start = len(ids)
         if turn.think is not None:
-            _emit_ctrl(THINK_OPEN_ID)
-            _emit_lit(turn.think, is_asst_payload=True)
-            _emit_ctrl(THINK_CLOSE_ID)
+            _emit_ctrl(THINK_OPEN_ID, is_action=True)
+            _emit_lit(turn.think, is_asst_payload=True, is_action=True)
+            _emit_ctrl(THINK_CLOSE_ID, is_action=True)
         if turn.tool_calls:
             for call in turn.tool_calls:
-                _emit_ctrl(TOOL_CALL_OPEN_ID)
-                _emit_lit(canonical_json(call.to_wire_dict()), is_asst_payload=True)
-                _emit_ctrl(TOOL_CALL_CLOSE_ID)
+                _emit_ctrl(TOOL_CALL_OPEN_ID, is_action=True)
+                _emit_lit(canonical_json(call.to_wire_dict()), is_asst_payload=True, is_action=True)
+                _emit_ctrl(TOOL_CALL_CLOSE_ID, is_action=True)
         else:
-            _emit_lit(turn.content, is_asst_payload=True)
+            _emit_lit(turn.content, is_asst_payload=True, is_action=True)
     else:
         for resp in turn.tool_responses:
             _emit_ctrl(TOOL_RESP_OPEN_ID)
             _emit_lit(canonical_json(resp.to_wire_dict()))
             _emit_ctrl(TOOL_RESP_CLOSE_ID)
-    _emit_ctrl(IM_END_ID)
-    return ids, ctrl, asst
+    _emit_ctrl(IM_END_ID, is_action=(turn.role == "assistant"))
+    span = None if span_start is None else (span_start, len(ids))
+    return ids, ctrl, asst, action, span
 
 
 def classify_conversation(conv: ChatConversation) -> StructuredKind:
@@ -414,27 +444,53 @@ def classify_conversation(conv: ChatConversation) -> StructuredKind:
     return "chat"
 
 
-def render_conversation(tok: Tokenizer, conv: ChatConversation) -> EncodedStructuredRecord:
-    """Render `conv` into exact token IDs (without closing EOD) and exact role/control masks."""
+def render_training_record(tok: Tokenizer, conv: ChatConversation) -> TrainingRecord:
+    """Render `conv` with both existing eval masks and generation-aligned assistant action spans."""
     sep = encode_literal(tok, "\n")
     all_ids: list[int] = []
     all_ctrl: list[bool] = []
     all_asst: list[bool] = []
+    all_action: list[bool] = []
+    spans: list[tuple[int, int]] = []
     for idx, turn in enumerate(conv.turns):
         if idx > 0:
             all_ids.extend(sep)
             all_ctrl.extend([False] * len(sep))
             all_asst.extend([False] * len(sep))
-        t_ids, t_ctrl, t_asst = _render_turn(tok, turn)
+            all_action.extend([False] * len(sep))
+        base = len(all_ids)
+        t_ids, t_ctrl, t_asst, t_action, t_span = _render_turn_with_action(tok, turn)
         all_ids.extend(t_ids)
         all_ctrl.extend(t_ctrl)
         all_asst.extend(t_asst)
-    return EncodedStructuredRecord(
+        all_action.extend(t_action)
+        if t_span is not None:
+            spans.append((base + t_span[0], base + t_span[1]))
+    record = EncodedStructuredRecord(
         body_ids=tuple(all_ids),
         control_mask=tuple(all_ctrl),
         assistant_payload_mask=tuple(all_asst),
         kind=classify_conversation(conv),
     )
+    return TrainingRecord(
+        record=record,
+        assistant_action_mask=tuple(all_action),
+        assistant_spans=tuple(spans),
+    )
+
+
+def render_conversation(tok: Tokenizer, conv: ChatConversation) -> EncodedStructuredRecord:
+    """Render `conv` into exact token IDs (without closing EOD) and exact role/control masks."""
+    return render_training_record(tok, conv).record
+
+
+def render_tool_continuation(tok: Tokenizer, turn: ChatTurn) -> tuple[int, ...]:
+    """Render exact separator + host tool turn + separator + next assistant header."""
+    if turn.role != "tool":
+        raise ValueError(f"render_tool_continuation requires role='tool', got {turn.role!r}")
+    sep = encode_literal(tok, "\n")
+    t_ids, *_ = _render_turn_with_action(tok, turn)
+    return (*sep, *t_ids, *sep, IM_START_ID, *encode_literal(tok, "assistant\n"))
 
 
 def render_generation_prefix(tok: Tokenizer, turns: Sequence[ChatTurn]) -> tuple[int, ...]:
@@ -446,7 +502,7 @@ def render_generation_prefix(tok: Tokenizer, turns: Sequence[ChatTurn]) -> tuple
     for idx, turn in enumerate(turns):
         if idx > 0:
             out.extend(sep)
-        t_ids, _, _ = _render_turn(tok, turn)
+        t_ids, *_ = _render_turn_with_action(tok, turn)
         out.extend(t_ids)
     out.extend(sep)
     out.append(IM_START_ID)
@@ -464,13 +520,46 @@ class ParsedAssistantTurn:
     stop_reason: Literal["im_end", "eod_error", "max_tokens", "invalid_control"]
 
 
-def _decode_ids(ids: Sequence[int], byte_table: Sequence[bytes]) -> str:
-    return b"".join(byte_table[int(tid)] for tid in ids).decode("utf-8", errors="replace")
+def _decode_ids(ids: Sequence[int], byte_table: Sequence[bytes], *, strict_utf8: bool = False) -> str:
+    raw = b"".join(byte_table[int(tid)] for tid in ids)
+    return raw.decode("utf-8", errors="strict" if strict_utf8 else "replace")
+
+
+def _parse_strict_unique_json(raw: str) -> JsonValue:
+    stripped = raw.strip()
+    if not stripped or len(stripped.encode("utf-8")) > _MAX_LITERAL_BYTES:
+        raise ValueError("Empty or oversized strict JSON payload")
+
+    def _no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        parsed = cast(
+            "object",
+            json.loads(
+                stripped,
+                object_pairs_hook=_no_dups,
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Invalid JSON constant {c}")),
+            ),
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
+    return _validate_json_value(parsed)
+
+
+_STRICT_CALL_ENVELOPE_KEYS: frozenset[str] = frozenset({"id", "name", "arguments"})
 
 
 def parse_assistant_turn_ids(  # noqa: PLR0911, PLR0912
     generated_ids: Sequence[int],
     byte_table: Sequence[bytes],
+    *,
+    strict: bool = False,
 ) -> ParsedAssistantTurn:
     """Parse one generated assistant turn strictly by integer control IDs (never string regex)."""
     pos = 0
@@ -483,7 +572,12 @@ def parse_assistant_turn_ids(  # noqa: PLR0911, PLR0912
             pos += 1
         if pos >= n or generated_ids[pos] != THINK_CLOSE_ID:
             return ParsedAssistantTurn(None, "", (), "invalid_control" if pos < n else "max_tokens")
-        think_text = _decode_ids(generated_ids[start:pos], byte_table)
+        try:
+            think_text = _decode_ids(generated_ids[start:pos], byte_table, strict_utf8=strict)
+        except UnicodeDecodeError:
+            return ParsedAssistantTurn(None, "", (), "invalid_control")
+        if strict and not think_text.strip():
+            return ParsedAssistantTurn(None, "", (), "invalid_control")
         pos += 1
 
     calls: list[ToolCall] = []
@@ -498,10 +592,16 @@ def parse_assistant_turn_ids(  # noqa: PLR0911, PLR0912
                 return ParsedAssistantTurn(
                     think_text, "", (), "invalid_control" if pos < n else "max_tokens"
                 )
-            raw_call = _decode_ids(generated_ids[start:pos], byte_table)
             try:
-                parsed = safe_parse_json_or_py_literal(raw_call, allow_python_literal=False)
+                raw_call = _decode_ids(generated_ids[start:pos], byte_table, strict_utf8=strict)
+                parsed = (
+                    _parse_strict_unique_json(raw_call)
+                    if strict
+                    else safe_parse_json_or_py_literal(raw_call, allow_python_literal=False)
+                )
                 if not isinstance(parsed, dict):
+                    return ParsedAssistantTurn(think_text, "", (), "invalid_control")
+                if strict and frozenset(parsed.keys()) != _STRICT_CALL_ENVELOPE_KEYS:
                     return ParsedAssistantTurn(think_text, "", (), "invalid_control")
                 cid = parsed.get("id")
                 name = parsed.get("name")
@@ -512,12 +612,14 @@ def parse_assistant_turn_ids(  # noqa: PLR0911, PLR0912
                     return ParsedAssistantTurn(think_text, "", (), "invalid_control")
                 seen_call_ids.add(cid)
                 calls.append(ToolCall(id=cid, name=name, arguments=args))
-            except ValueError:
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 return ParsedAssistantTurn(think_text, "", (), "invalid_control")
             pos += 1
         if pos >= n:
             return ParsedAssistantTurn(think_text, "", (), "max_tokens")
         if generated_ids[pos] == IM_END_ID:
+            if strict and pos + 1 != n:
+                return ParsedAssistantTurn(think_text, "", (), "invalid_control")
             return ParsedAssistantTurn(think_text, "", tuple(calls), "im_end")
         if generated_ids[pos] == EOD_ID:
             return ParsedAssistantTurn(think_text, "", (), "eod_error")
@@ -526,10 +628,15 @@ def parse_assistant_turn_ids(  # noqa: PLR0911, PLR0912
     start = pos
     while pos < n and generated_ids[pos] >= NUM_V5_SPECIAL_TOKENS:
         pos += 1
-    content = _decode_ids(generated_ids[start:pos], byte_table)
+    try:
+        content = _decode_ids(generated_ids[start:pos], byte_table, strict_utf8=strict)
+    except UnicodeDecodeError:
+        return ParsedAssistantTurn(think_text, "", (), "invalid_control")
     if pos >= n:
         return ParsedAssistantTurn(think_text, content, (), "max_tokens")
     if generated_ids[pos] == IM_END_ID:
+        if strict and (pos + 1 != n or not content.strip()):
+            return ParsedAssistantTurn(think_text, "", (), "invalid_control")
         return ParsedAssistantTurn(think_text, content, (), "im_end")
     if generated_ids[pos] == EOD_ID:
         return ParsedAssistantTurn(think_text, content, (), "eod_error")
@@ -569,12 +676,6 @@ def build_psm_fim_example(
     n_chars = len(code_text)
     if n_chars < 64:
         return None
-    line_bounds = [0]
-    for idx, ch in enumerate(code_text):
-        if ch == "\n":
-            line_bounds.append(idx + 1)
-    if line_bounds[-1] != n_chars:
-        line_bounds.append(n_chars)
 
     # Vary target excerpt length per attempt so both dense (2 chars/tok) and verbose (5 chars/tok)
     # Python files cleanly land inside `[min_total_labels, max_total_labels]`.
@@ -625,8 +726,6 @@ def build_psm_fim_example(
                 c1, c2 = c2, c1
         prefix, middle, suffix = excerpt[:c1], excerpt[c1:c2], excerpt[c2:]
         if not prefix or not middle or not suffix:
-            continue
-        if (prefix + middle + suffix).encode("utf-8") != excerpt.encode("utf-8"):
             continue
         p_ids = encode_literal(tok, prefix)
         s_ids = encode_literal(tok, suffix)
@@ -687,7 +786,7 @@ def _parse_tool_decl(obj: object) -> ToolDeclaration:
             raise ValueError("Tool parameters string did not parse to dict")
         params_dict = parsed_p
     elif isinstance(params, dict):
-        params_dict = cast("dict[str, JsonValue]", _validate_json_value(cast("object", params)))
+        params_dict = cast("dict[str, JsonValue]", params)
     else:
         raise ValueError("Tool parameters must be dict")
     return ToolDeclaration(name=name.strip(), description=desc, parameters=params_dict)
@@ -782,7 +881,7 @@ def _parse_call_object(obj: object, call_idx: int) -> tuple[ToolCall, str | None
             raise ValueError("Tool call arguments string must parse to dict")
         args_dict = parsed_a
     elif isinstance(raw_args, dict):
-        args_dict = cast("dict[str, JsonValue]", _validate_json_value(cast("object", raw_args)))
+        args_dict = cast("dict[str, JsonValue]", raw_args)
     else:
         raise ValueError("Tool call arguments must be dict")
     return ToolCall(id=f"c{call_idx}", name=name.strip(), arguments=args_dict), upstream_id

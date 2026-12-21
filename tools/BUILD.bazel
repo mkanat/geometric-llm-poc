@@ -10,6 +10,39 @@ py_binary(
 )
 
 py_library(
+    name = "modal_build_posttrain",
+    srcs = ["modal_build_posttrain.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_sources",
+        "//src/aro/data:posttrain_tasks",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/data:sota_corpus",
+        "//src/aro/data:v5_recipe",
+        "//src/aro/data:v5_stage_helpers",
+        "//src/aro/train:modal_train",
+        "@pypi//modal",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "modal_posttrain",
+    srcs = ["modal_posttrain.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:posttrain_config",
+        "//src/aro/train:posttrain_worker",  # keep
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "run_observer",
     srcs = ["run_observer.py"],
 )
@@ -46,6 +79,8 @@ pyright_test(
     name = "pyright_test",
     deps = [
         ":basedpyright_cli",
+        ":modal_build_posttrain",
+        ":modal_posttrain",
         ":run_observer",
         ":runfiles",
         ":tools",

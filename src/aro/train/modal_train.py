@@ -2,8 +2,8 @@
 
 Provides:
   - Shared Modal image (`build_modal_image`) and volume constants (`aro-data`, `aro-runs`)
-    used by `tools/modal_train_sota.py`, `tools/modal_dim_sweep.py`, `tools/modal_benchmark.py`,
-    `tools/modal_train_olmo3.py`, and `src/aro/train/public_eval.py`.
+    used by `tools/modal_train_sota.py`, `tools/modal_benchmark.py`, and
+    `src/aro/train/public_eval.py`.
   - Portable Inductor/Triton compile cache & `libdevice.10.bc` pinning helpers.
   - `run_modal_scaling_segment` for executing one resumable WSD training segment.
 """
@@ -19,6 +19,7 @@ import subprocess
 import sysconfig
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -31,7 +32,7 @@ from aro.nn_utils import resolve_device
 from aro.train.scaling_runner import ScalingJobSpec, run_scaling_segment
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
 
 DATA_VOLUME_NAME = "aro-data"
 RUNS_VOLUME_NAME = "aro-runs"
@@ -97,11 +98,21 @@ _COMPILED_SOURCE_RELPATHS: tuple[str, ...] = (
     "_triton_geom.py",
     "_triton_ops.py",
     "geometry.py",
+    "inference.py",
     "kernels.py",
     "layers.py",
     "models/aro_lm.py",
     "nn_utils.py",
+    "train/posttrain_losses.py",
+    "train/posttrain_runner.py",
     "train/train_lm.py",
+)
+
+ALLOWED_TORCHRUN_WORKERS: frozenset[str] = frozenset(
+    {
+        "aro.train.distributed_worker",
+        "aro.train.posttrain_worker",
+    }
 )
 
 
@@ -188,6 +199,32 @@ def load_portable_compile_cache(artifact_dir: Path, cache_key: str) -> dict[str,
     }
 
 
+@contextmanager
+def portable_compile_cache_scope(
+    spec: ScalingJobSpec,
+    output_root: Path,
+    device: str | torch.device,
+    *,
+    save_on_miss: bool = True,
+) -> Generator[None]:
+    """Configure Triton libdevice, restore portable compile cache if present, and export on miss."""
+    _, lib_sha = configure_triton_libdevice()
+    artifact_dir = output_root / ".compile_artifacts_strict"
+    cache_key: str | None = None
+    cache_loaded = False
+    if spec.use_compile:
+        dev = device if isinstance(device, torch.device) else resolve_device(device)
+        cache_key = compile_cache_key_for_spec(spec, dev, libdevice_sha=lib_sha)
+        cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        if succeeded and save_on_miss and cache_key is not None and not cache_loaded:
+            _ = save_portable_compile_cache(artifact_dir, cache_key)
+
+
 def build_modal_image(extra_pip: Sequence[str] = ()) -> modal.Image:
     """Build the Python 3.15 CUDA image with container-local strict IEEE Inductor/Triton caches."""
     return (
@@ -213,16 +250,22 @@ _data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True, ver
 _runs_vol = modal.Volume.from_name(RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 
 
-def launch_torchrun_segment(  # noqa: PLR0913
+def launch_torchrun_worker(  # noqa: PLR0913
+    worker_module: str,
     spec_payload: dict[str, object],
     *,
     world_size: int,
     data_root: str,
     output_root: str,
     device_type: str = "cuda",
+    extra_args: Sequence[str] = (),
     torchrun_bin: str = "torchrun",
 ) -> dict[str, object]:
-    """Run one multi-GPU scaling segment via `torchrun` subprocess without touching CUDA in parent."""
+    """Run an allowlisted internal ARO `torchrun` worker module without touching CUDA in parent."""
+    if worker_module not in ALLOWED_TORCHRUN_WORKERS:
+        raise ValueError(
+            f"Unsupported torchrun worker {worker_module!r}; allowed={sorted(ALLOWED_TORCHRUN_WORKERS)}"
+        )
     with tempfile.TemporaryDirectory(prefix="aro_dist_") as tmp_dir:
         tmp = Path(tmp_dir)
         spec_path = tmp / "spec.json"
@@ -240,7 +283,7 @@ def launch_torchrun_segment(  # noqa: PLR0913
         cmd.extend(
             [
                 "-m",
-                "aro.train.distributed_worker",
+                worker_module,
                 "--spec",
                 str(spec_path),
                 "--data-root",
@@ -251,6 +294,7 @@ def launch_torchrun_segment(  # noqa: PLR0913
                 str(res_path),
                 "--device-type",
                 device_type,
+                *extra_args,
             ]
         )
         env = {
@@ -260,6 +304,27 @@ def launch_torchrun_segment(  # noqa: PLR0913
         }
         _ = subprocess.run(cmd, env=env, check=True)  # noqa: S603
         return cast("dict[str, object]", json.loads(res_path.read_text(encoding="utf-8")))
+
+
+def launch_torchrun_segment(  # noqa: PLR0913
+    spec_payload: dict[str, object],
+    *,
+    world_size: int,
+    data_root: str,
+    output_root: str,
+    device_type: str = "cuda",
+    torchrun_bin: str = "torchrun",
+) -> dict[str, object]:
+    """Run one multi-GPU scaling segment via `torchrun` subprocess without touching CUDA in parent."""
+    return launch_torchrun_worker(
+        "aro.train.distributed_worker",
+        spec_payload,
+        world_size=world_size,
+        data_root=data_root,
+        output_root=output_root,
+        device_type=device_type,
+        torchrun_bin=torchrun_bin,
+    )
 
 
 @app.function(
@@ -312,19 +377,10 @@ def run_modal_scaling_segment(
             if commit_volume:
                 _runs_vol.commit()
             return out
-        _, lib_sha = configure_triton_libdevice()
-        artifact_dir = Path(output_root) / ".compile_artifacts_strict"
-        cache_key: str | None = None
-        cache_loaded = False
-        if spec.use_compile:
-            dev = resolve_device(device)
-            cache_key = compile_cache_key_for_spec(spec, dev, libdevice_sha=lib_sha)
-            cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
-        result = run_scaling_segment(
-            spec, data_root=Path(data_root), output_root=Path(output_root), device=device
-        )
-        if spec.use_compile and cache_key is not None and not cache_loaded:
-            _ = save_portable_compile_cache(artifact_dir, cache_key)
+        with portable_compile_cache_scope(spec, Path(output_root), device):
+            result = run_scaling_segment(
+                spec, data_root=Path(data_root), output_root=Path(output_root), device=device
+            )
         if commit_volume:
             _runs_vol.commit()
         return asdict(result)

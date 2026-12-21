@@ -18,7 +18,6 @@ from aro.layers import MetricGapAttention
 from aro.models.aro_lm import (
     AROLanguageModel,
     AROLMConfig,
-    compute_lm_loss,
     lm_log_probs,
 )
 from aro.models.checkpoint import load_checkpoint
@@ -178,10 +177,9 @@ def test_aro_pure_train_and_checkpoint_roundtrip(tmp_path: Path) -> None:
         expected = model.forward(xb[:1])
         actual = loaded.forward(xb[:1])
         direct_loss = loaded.forward_loss(xb, yb)
-        nll_loss = compute_lm_loss(
+        nll_loss = torch.nn.functional.nll_loss(
             loaded.forward(xb).reshape(-1, pure_cfg.vocab_size),
             yb.reshape(-1),
-            already_log_probs=True,
         )
     assert bool(torch.isfinite(actual).all().item())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

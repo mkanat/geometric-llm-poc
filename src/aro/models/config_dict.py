@@ -60,21 +60,17 @@ def config_from_dict[C](
     cls: type[C],
     raw: Mapping[str, object],
     *,
-    type_names: Mapping[str, object] | None = None,
     retired: Mapping[str, object] | None = None,
 ) -> C:
     """Build dataclass `cls` from `raw`, validating every value against its annotation.
 
     Missing keys take the dataclass default. Unknown keys and unknown `Literal` values raise
-    `ValueError`; values of the wrong type raise `TypeError`. `type_names` resolves
-    annotation names imported only for type checking. `retired` maps removed keys to the only
-    value they may still hold (`None` accepts any value), so archived configs that left a
-    retired feature off still load.
+    `ValueError`; values of the wrong type raise `TypeError`. `retired` maps removed keys to
+    the only value they may still hold (`None` accepts any value), so archived configs that
+    left a retired feature off still load.
     """
     retired = retired or {}
-    hints = cast(
-        "dict[str, object]", get_type_hints(cls, localns=dict(type_names or {}))
-    )
+    hints = cast("dict[str, object]", get_type_hints(cls))
     cls_fields = {f.name: f for f in fields(cls)}  # pyright: ignore[reportArgumentType]
     unknown = sorted(set(raw) - set(cls_fields) - set(retired))
     if unknown:

@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import webbrowser
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,9 +30,12 @@ from urllib.parse import parse_qs, urlparse
 from aro.data.scaling_corpus import atomic_write_json
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from tokenizers import Tokenizer
     from torch import Tensor
 
+    from aro.inference import StaticInferenceSession
     from aro.models.aro_lm import AROLanguageModel
 
 type JsonObject = dict[str, object]
@@ -157,7 +161,6 @@ class EvalStore:
         self.results_dir = results_dir
         self.audit_path = results_dir / "audit_notes.json"
         self._runs: dict[str, dict[str, JsonObject]] = {}
-        self._order: dict[str, list[str]] = {}
         self._audit: dict[str, JsonObject] = self._load_audit()
         self.reload_runs()
 
@@ -170,13 +173,11 @@ class EvalStore:
     def reload_runs(self) -> None:
         """Scan `results_dir` for all runs containing `predictions.jsonl.gz`."""
         self._runs.clear()
-        self._order.clear()
         if not self.results_dir.is_dir():
             return
         for path in sorted(self.results_dir.glob("*/predictions.jsonl.gz")):
             run_id = path.parent.name
             by_key: dict[str, JsonObject] = {}
-            keys: list[str] = []
             with gzip.open(path, "rt", encoding="utf-8") as fh:
                 for line in fh:
                     stripped = line.strip()
@@ -185,9 +186,7 @@ class EvalStore:
                     rec = cast("JsonObject", json.loads(stripped))
                     key = _item_key(str(rec["task"]), int(cast("int", rec["index"])))
                     by_key[key] = rec
-                    keys.append(key)
             self._runs[run_id] = by_key
-            self._order[run_id] = keys
 
     @property
     def run_ids(self) -> list[str]:
@@ -245,30 +244,25 @@ class EvalStore:
                 str(it["id"]): it
                 for it in cast("list[dict[str, object]]", g717.get("items", []))
             }
-            seen: set[str] = set()
             for it in base_items:
-                iid = str(it["id"])
-                seen.add(iid)
-                if iid in by_id:
-                    ni = by_id[iid]
+                ni = by_id.pop(str(it["id"]), None)
+                if ni is not None:
                     g_obj = cast("dict[str, object]", ni["greedy"])
                     s_obj = cast("dict[str, object]", ni["sampled"])
                     it["aro717"] = {"greedy": str(g_obj["text"]), "sampled": str(s_obj["text"])}
-            for ni in cast("list[dict[str, object]]", g717.get("items", [])):
-                iid = str(ni["id"])
-                if iid not in seen:
-                    g_obj = cast("dict[str, object]", ni["greedy"])
-                    s_obj = cast("dict[str, object]", ni["sampled"])
-                    base_items.append(
-                        {
-                            "id": iid,
-                            "category": ni["category"],
-                            "title": ni["title"],
-                            "prompt": ni["prompt"],
-                            "reference": None,
-                            "aro717": {"greedy": str(g_obj["text"]), "sampled": str(s_obj["text"])},
-                        }
-                    )
+            for iid, ni in by_id.items():
+                g_obj = cast("dict[str, object]", ni["greedy"])
+                s_obj = cast("dict[str, object]", ni["sampled"])
+                base_items.append(
+                    {
+                        "id": iid,
+                        "category": ni["category"],
+                        "title": ni["title"],
+                        "prompt": ni["prompt"],
+                        "reference": None,
+                        "aro717": {"greedy": str(g_obj["text"]), "sampled": str(s_obj["text"])},
+                    }
+                )
         items_out: list[JsonObject] = []
         for item in base_items:
             key = f"gen:{item['id']}"
@@ -284,19 +278,24 @@ class EvalStore:
         tag_totals: dict[str, int] = {t["id"]: 0 for t in AUDIT_TAGS}
         total_audited = 0
 
+        by_task: dict[str, list[tuple[str, JsonObject]]] = {}
+        for key, ra in a_map.items():
+            by_task.setdefault(str(ra["task"]), []).append((key, ra))
+
         for task in tasks:
             eff = _effective_metric(task, metric_mode)
-            keys = [k for k in self._order.get(run_a, []) if str(a_map[k]["task"]) == task]
-            kind = str(a_map[keys[0]]["kind"]) if keys else "choice"
+            entries = by_task.get(task, [])
+            kind = str(entries[0][1]["kind"]) if entries else "choice"
             both_r = a_only = b_only = both_w = flips = audited = 0
             a_hits = b_hits = 0
             a_bpb_sum = b_bpb_sum = 0.0
-            for key in keys:
-                ra = a_map[key]
+            for key, ra in entries:
                 rb = b_map.get(key)
-                a_bpb_sum += _record_bpb(ra)
+                a_bpb = _record_bpb(ra)
+                a_bpb_sum += a_bpb
+                b_bpb = _record_bpb(rb) if rb is not None else 0.0
                 if rb is not None:
-                    b_bpb_sum += _record_bpb(rb)
+                    b_bpb_sum += b_bpb
                 if _has_raw_norm_flip(ra) or _has_raw_norm_flip(rb):
                     flips += 1
                 aud = self._audit.get(key)
@@ -308,9 +307,9 @@ class EvalStore:
                             tag_totals[tid] += 1
                 if kind == "long_lm":
                     if rb is not None:
-                        if _record_bpb(ra) < _record_bpb(rb):
+                        if a_bpb < b_bpb:
                             a_only += 1
-                        elif _record_bpb(rb) < _record_bpb(ra):
+                        elif b_bpb < a_bpb:
                             b_only += 1
                     continue
                 a_ok = _record_correct(ra, eff)
@@ -331,7 +330,7 @@ class EvalStore:
                         b_only += 1
                     else:
                         both_w += 1
-            n = len(keys)
+            n = len(entries)
             rows.append(
                 {
                     "task": task,
@@ -377,8 +376,7 @@ class EvalStore:
         q_lower = query.strip().lower()
         matched: list[JsonObject] = []
 
-        for key in self._order.get(run_a, []):
-            ra = a_map[key]
+        for key, ra in a_map.items():
             t = str(ra["task"])
             if task not in {"", "all"} and t != task:
                 continue
@@ -493,6 +491,7 @@ class LocalAROGenerator:
         self.tokenizer_path = tokenizer_path
         self._lock = threading.Lock()
         self._model: AROLanguageModel | None = None
+        self._session: StaticInferenceSession | None = None
         self._tok: Tokenizer | None = None
 
     @property
@@ -500,7 +499,7 @@ class LocalAROGenerator:
         """Whether both the local ARO checkpoint and tokenizer exist on disk."""
         return self.ckpt_path.is_file() and self.tokenizer_path.is_file()
 
-    def generate(  # noqa: PLR0913, PLR0914
+    def stream_generate(  # noqa: PLR0913, PLR0914, PLR0915
         self,
         prompt: str,
         *,
@@ -509,8 +508,8 @@ class LocalAROGenerator:
         top_k: int,
         seed: int,
         chat_mode: bool = False,
-    ) -> JsonObject:
-        """Generate a continuation from the local ARO checkpoint on CPU."""
+    ) -> Iterator[JsonObject]:
+        """Yield incremental token updates from the local ARO checkpoint using KV-cached decode."""
         if not self.available:
             raise FileNotFoundError(
                 f"Local ARO checkpoint ({self.ckpt_path}) or tokenizer ({self.tokenizer_path}) not found."
@@ -524,12 +523,15 @@ class LocalAROGenerator:
             render_generation_prefix,
         )
         from aro.data.scaling_corpus import load_verified_tokenizer  # noqa: PLC0415
+        from aro.inference import StaticInferenceSession  # noqa: PLC0415
         from aro.models.checkpoint import load_checkpoint  # noqa: PLC0415
+        from aro.nn_utils import sample_from_probs  # noqa: PLC0415
 
         with self._lock:
-            if self._model is None or self._tok is None:
+            if self._model is None or self._tok is None or self._session is None:
                 loaded = load_checkpoint(self.ckpt_path, kind="aro")
                 self._model = loaded.model.eval()
+                self._session = StaticInferenceSession(self._model)
                 summary = loaded.payload.get("summary")
                 ckpt_tok_sha = (
                     str(cast("dict[str, object]", summary)["tokenizer_hash"])
@@ -544,7 +546,7 @@ class LocalAROGenerator:
                 )
             tok = self._tok
             model = self._model
-            assert model is not None  # noqa: S101
+            session = self._session
             if chat_mode:
                 p_ids = list(render_generation_prefix(tok, (ChatTurn(role="user", content=prompt),)))
                 stop_ids = {EOD_ID, IM_END_ID}
@@ -554,27 +556,40 @@ class LocalAROGenerator:
             if not p_ids:
                 raise ValueError("Prompt must contain at least one token.")
             max_len = model.cfg.max_seq_len
-            n_new = max(1, min(384, max_new_tokens, max(1, max_len - len(p_ids))))
-            inp = torch.tensor([p_ids[-max_len:]], dtype=torch.long)
+            p_trim = p_ids[-max_len:]
+            n_new = max(1, min(384, max_new_tokens, max(1, max_len - len(p_trim))))
+            inp = torch.tensor([p_trim], dtype=torch.long)
             gen = torch.Generator(device="cpu").manual_seed(seed)
+            temp = max(0.0, min(2.0, temperature))
+            greedy = temp <= 0.0
+            tk = max(1, min(200, top_k))
+
             t0 = time.perf_counter()
-            with torch.no_grad():
-                out = model.generate(
-                    inp,
-                    max_new_tokens=n_new,
-                    temperature=max(0.0, min(2.0, temperature)),
-                    top_k=max(1, min(200, top_k)),
-                    generator=gen,
-                )
-            elapsed = max(1e-6, time.perf_counter() - t0)
-            cont_ids = [int(t.item()) for t in out[0, inp.shape[1] :]]
+            cont_ids: list[int] = []
             stop_tok: int | None = None
-            for idx, tid in enumerate(cont_ids):
-                if tid in stop_ids:
-                    stop_tok = tid
-                    cont_ids = cont_ids[:idx]
-                    break
-            return {
+            with torch.inference_mode():
+                pts, state = session.prefill_points(inp, max_capacity=inp.shape[1] + n_new)
+                for step in range(n_new):
+                    probs = session.probs_from_points(pts, temperature=1.0 if greedy else temp).squeeze(1)
+                    next_tok = sample_from_probs(probs, greedy=greedy, top_k=tk, generator=gen)
+                    tid = int(next_tok.item())
+                    if tid in stop_ids:
+                        stop_tok = tid
+                        break
+                    cont_ids.append(tid)
+                    elapsed = max(1e-6, time.perf_counter() - t0)
+                    yield {
+                        "event": "token",
+                        "completion": tok.decode(cont_ids),
+                        "tokens": len(cont_ids),
+                        "elapsed_s": round(elapsed, 2),
+                        "tok_per_s": round(len(cont_ids) / elapsed, 1),
+                    }
+                    if step + 1 < n_new:
+                        pts = session.decode_step_points(next_tok, state)
+            elapsed = max(1e-6, time.perf_counter() - t0)
+            yield {
+                "event": "model_done",
                 "prompt": prompt,
                 "completion": tok.decode(cont_ids),
                 "tokens": len(cont_ids),
@@ -583,6 +598,29 @@ class LocalAROGenerator:
                 "elapsed_s": round(elapsed, 2),
                 "tok_per_s": round(len(cont_ids) / elapsed, 1),
             }
+
+    def generate(  # noqa: PLR0913
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        top_k: int,
+        seed: int,
+        chat_mode: bool = False,
+    ) -> JsonObject:
+        """Generate a continuation from the local ARO checkpoint on CPU."""
+        final_ev: JsonObject = {}
+        for ev in self.stream_generate(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            seed=seed,
+            chat_mode=chat_mode,
+        ):
+            final_ev = ev
+        return {k: v for k, v in final_ev.items() if k != "event"}
 
 
 @final
@@ -602,10 +640,10 @@ class LocalOLMo3Generator:
         """Whether both the local OLMo 3 checkpoint and tokenizer exist on disk."""
         return self.ckpt_path.is_file() and self.tokenizer_path.is_file()
 
-    def generate(  # noqa: PLR0914, PLR0915
+    def stream_generate(  # noqa: PLR0914, PLR0915
         self, prompt: str, *, max_new_tokens: int, temperature: float, top_k: int, seed: int
-    ) -> JsonObject:
-        """Generate a continuation from the local OLMo 3 checkpoint on CPU with KV caching."""
+    ) -> Iterator[JsonObject]:
+        """Yield incremental token updates from the local OLMo 3 checkpoint on CPU with KV caching."""
         if not self.available:
             raise FileNotFoundError(
                 f"Local OLMo 3 checkpoint ({self.ckpt_path}) or tokenizer ({self.tokenizer_path}) not found."
@@ -633,22 +671,17 @@ class LocalOLMo3Generator:
                     "dict[str, object]",
                     torch.load(self.ckpt_path, map_location="cpu", weights_only=True),
                 )
-                ckpt_tok_sha = (
-                    str(ckpt["tokenizer_sha256"])
-                    if ckpt.get("tokenizer_sha256")
-                    else (str(ckpt["tokenizer_hash"]) if ckpt.get("tokenizer_hash") else None)
-                )
+                ckpt_tok_sha = str(ckpt["tokenizer_sha256"]) if ckpt.get("tokenizer_sha256") else None
                 self._sd = cast("dict[str, Tensor]", ckpt["model_state"])
                 emb_w = self._sd.get("model.embed_tokens.weight")
                 exp_v = int(emb_w.shape[0]) if emb_w is not None else None
                 adj_man = self.tokenizer_path.parent / "manifest.json"
-                adj_is_v5 = adj_man.is_file() and (
+                is_v5 = adj_man.is_file() and (
                     cast("dict[str, object]", json.loads(adj_man.read_text(encoding="utf-8"))).get("schema")
                     == "sota_v5"
                 )
-                is_v5 = exp_v == 49_152 or adj_is_v5
                 if is_v5 and not ckpt_tok_sha:
-                    raise ValueError("v5 OLMo checkpoint missing mandatory tokenizer_hash provenance")
+                    raise ValueError("v5 OLMo checkpoint missing mandatory tokenizer_sha256 provenance")
                 from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
 
                 self._tok = load_verified_tokenizer(
@@ -720,7 +753,7 @@ class LocalOLMo3Generator:
             t0 = time.perf_counter()
             cont_ids: list[int] = []
             stopped_eod = False
-            with torch.no_grad():
+            with torch.inference_mode():
                 logits = step_forward(inp, 0)
                 cur_pos = inp.shape[1]
                 for _ in range(n_new):
@@ -734,18 +767,62 @@ class LocalOLMo3Generator:
                         stopped_eod = True
                         break
                     cont_ids.append(tid)
+                    elapsed = max(1e-6, time.perf_counter() - t0)
+                    yield {
+                        "event": "token",
+                        "completion": tok.decode(cont_ids),
+                        "tokens": len(cont_ids),
+                        "elapsed_s": round(elapsed, 2),
+                        "tok_per_s": round(len(cont_ids) / elapsed, 1),
+                    }
                     if len(cont_ids) < n_new:
                         logits = step_forward(next_id, cur_pos)
                         cur_pos += 1
             elapsed = max(1e-6, time.perf_counter() - t0)
-            return {
+            yield {
+                "event": "model_done",
                 "prompt": prompt,
                 "completion": tok.decode(cont_ids),
                 "tokens": len(cont_ids),
                 "stopped_on_eod": stopped_eod,
+                "stop_token_id": 0 if stopped_eod else None,
                 "elapsed_s": round(elapsed, 2),
                 "tok_per_s": round(len(cont_ids) / elapsed, 1),
             }
+
+    def generate(
+        self, prompt: str, *, max_new_tokens: int, temperature: float, top_k: int, seed: int
+    ) -> JsonObject:
+        """Generate a continuation from the local OLMo 3 checkpoint on CPU with KV caching."""
+        final_ev: JsonObject = {}
+        for ev in self.stream_generate(
+            prompt, max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k, seed=seed
+        ):
+            final_ev = ev
+        return {k: v for k, v in final_ev.items() if k != "event"}
+
+
+@dataclass(frozen=True, slots=True)
+class _GenerateRequest:
+    prompt: str
+    which: str
+    max_new_tokens: int
+    temperature: float
+    top_k: int
+    seed: int
+    chat_mode: bool
+
+
+def _parse_generate_request(raw: dict[str, object]) -> _GenerateRequest:
+    return _GenerateRequest(
+        prompt=str(raw.get("prompt", "")),
+        which=str(raw.get("model", "aro717")),
+        max_new_tokens=int(cast("int", raw.get("max_new_tokens", 160))),
+        temperature=float(cast("float", raw.get("temperature", 0.7))),
+        top_k=int(cast("int", raw.get("top_k", 40))),
+        seed=int(cast("int", raw.get("seed", 42))),
+        chat_mode=bool(raw.get("chat_mode")),
+    )
 
 
 def _run_generate_request(
@@ -754,32 +831,95 @@ def _run_generate_request(
     aro_gen: LocalAROGenerator,
     olmo_gen: LocalOLMo3Generator,
 ) -> JsonObject:
-    prompt = str(raw.get("prompt", ""))
-    which = str(raw.get("model", "aro717"))
-    max_new = int(cast("int", raw.get("max_new_tokens", 160)))
-    temp = float(cast("float", raw.get("temperature", 0.7)))
-    top_k = int(cast("int", raw.get("top_k", 40)))
-    seed = int(cast("int", raw.get("seed", 42)))
-    chat_mode = bool(raw.get("chat_mode"))
-    out_res: JsonObject = {"prompt": prompt, "chat_mode": chat_mode}
-    if which in {"aro717", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
+    req = _parse_generate_request(raw)
+    out_res: JsonObject = {"prompt": req.prompt, "chat_mode": req.chat_mode}
+    if req.which in {"aro717", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
         out_res["aro717"] = aro717_gen.generate(
-            prompt,
-            max_new_tokens=max_new,
-            temperature=temp,
-            top_k=top_k,
-            seed=seed,
-            chat_mode=chat_mode,
+            req.prompt,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+            top_k=req.top_k,
+            seed=req.seed,
+            chat_mode=req.chat_mode,
         )
-    if which in {"aro", "both", "aro717_vs_aro", "all"}:
+    if req.which in {"aro", "both", "aro717_vs_aro", "all"}:
         out_res["aro"] = aro_gen.generate(
-            prompt, max_new_tokens=max_new, temperature=temp, top_k=top_k, seed=seed
+            req.prompt,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+            top_k=req.top_k,
+            seed=req.seed,
         )
-    if which in {"olmo3", "both", "aro717_vs_olmo3", "all"}:
+    if req.which in {"olmo3", "both", "aro717_vs_olmo3", "all"}:
         out_res["olmo3"] = olmo_gen.generate(
-            prompt, max_new_tokens=max_new, temperature=temp, top_k=top_k, seed=seed
+            req.prompt,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+            top_k=req.top_k,
+            seed=req.seed,
         )
     return out_res
+
+
+def _iter_stream_generate_request(
+    raw: dict[str, object],
+    aro717_gen: LocalAROGenerator,
+    aro_gen: LocalAROGenerator,
+    olmo_gen: LocalOLMo3Generator,
+) -> Iterator[JsonObject]:
+    req = _parse_generate_request(raw)
+    targets: list[tuple[str, Iterator[JsonObject]]] = []
+    if req.which in {"aro717", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
+        targets.append(
+            (
+                "aro717",
+                aro717_gen.stream_generate(
+                    req.prompt,
+                    max_new_tokens=req.max_new_tokens,
+                    temperature=req.temperature,
+                    top_k=req.top_k,
+                    seed=req.seed,
+                    chat_mode=req.chat_mode,
+                ),
+            )
+        )
+    if req.which in {"aro", "both", "aro717_vs_aro", "all"}:
+        targets.append(
+            (
+                "aro",
+                aro_gen.stream_generate(
+                    req.prompt,
+                    max_new_tokens=req.max_new_tokens,
+                    temperature=req.temperature,
+                    top_k=req.top_k,
+                    seed=req.seed,
+                ),
+            )
+        )
+    if req.which in {"olmo3", "both", "aro717_vs_olmo3", "all"}:
+        targets.append(
+            (
+                "olmo3",
+                olmo_gen.stream_generate(
+                    req.prompt,
+                    max_new_tokens=req.max_new_tokens,
+                    temperature=req.temperature,
+                    top_k=req.top_k,
+                    seed=req.seed,
+                ),
+            )
+        )
+    yield {
+        "event": "start",
+        "prompt": req.prompt,
+        "models": [name for name, _ in targets],
+        "chat_mode": req.chat_mode,
+    }
+    for name, stream in targets:
+        yield {"event": "model_start", "model": name}
+        for ev in stream:
+            yield {**ev, "model": name}
+    yield {"event": "done"}
 
 
 def _make_handler(
@@ -885,6 +1025,22 @@ def _make_handler(
                     return
                 self._send_json(out_res)
                 return
+            if parsed.path == "/api/generate_stream":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                try:
+                    for ev in _iter_stream_generate_request(raw, aro717_gen, aro_gen, olmo_gen):
+                        _ = self.wfile.write((json.dumps(ev) + "\n").encode("utf-8"))
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except (FileNotFoundError, ValueError) as exc:
+                    _ = self.wfile.write((json.dumps({"event": "error", "error": str(exc)}) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                return
             self._send_json({"error": f"Unknown path: {parsed.path}"}, HTTPStatus.NOT_FOUND)
 
     return _Handler
@@ -908,7 +1064,7 @@ def main() -> None:
     if not store.run_ids:
         raise SystemExit(
             f"No predictions.jsonl.gz files found under {store.results_dir}. "
-            + "Run public_eval.py or modal_train_olmo3.py with --save-predictions first."
+            + "Run public_eval.py with --save-predictions first."
         )
     aro717_gen = LocalAROGenerator(cast("Path", args.aro717_checkpoint), cast("Path", args.v5_tokenizer))
     aro_gen = LocalAROGenerator(cast("Path", args.aro_checkpoint), cast("Path", args.tokenizer))

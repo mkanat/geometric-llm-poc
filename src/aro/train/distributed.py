@@ -340,22 +340,18 @@ class Zero1MuonSharder:
         self._ctx: DistributedContext = ctx
         self._device: torch.device = device
 
-        # Canonical flat parameter list + IDs matching torch.optim.Optimizer.state_dict() order.
-        self._all_params: list[Tensor] = []
-        self._param_to_cid: dict[int, int] = {}
-        cid = 0
-        for group in self._muon.param_groups:
-            for p in cast("list[Tensor]", group["params"]):
-                self._all_params.append(p)
-                self._param_to_cid[id(p)] = cid
-                cid += 1
-
-        self._owners: list[int] = assign_muon_param_owners(self._all_params, ctx.world_size)
+        # Canonical flat parameter list matching torch.optim.Optimizer.state_dict() order.
+        all_params = [
+            p
+            for group in self._muon.param_groups
+            for p in cast("list[Tensor]", group["params"])
+        ]
+        owners = assign_muon_param_owners(all_params, ctx.world_size)
         self._rank_entries: list[list[tuple[int, int, Tensor]]] = [
             [] for _ in range(ctx.world_size)
         ]
         rank_offsets = [0] * ctx.world_size
-        for param_cid, (p, owner) in enumerate(zip(self._all_params, self._owners, strict=True)):
+        for param_cid, (p, owner) in enumerate(zip(all_params, owners, strict=True)):
             n = int(p.numel())
             self._rank_entries[owner].append((param_cid, rank_offsets[owner], p))
             rank_offsets[owner] += n
@@ -479,11 +475,22 @@ class Zero1MuonSharder:
                 full_muon_state[param_cid] = {
                     "momentum_buffer": owner_cpu[off : off + p.numel()].view_as(p).clone()
                 }
-        base_muon_sd = self._muon.state_dict()
+        param_groups: list[dict[str, object]] = []
+        next_cid = 0
+        for group in self._muon.param_groups:
+            group_d = cast("dict[str, object]", group)
+            n_group = len(cast("list[Tensor]", group_d["params"]))
+            param_groups.append(
+                {
+                    **{k: v for k, v in group_d.items() if k != "params"},
+                    "params": list(range(next_cid, next_cid + n_group)),
+                }
+            )
+            next_cid += n_group
         return {
             "muon": {
                 "state": full_muon_state,
-                "param_groups": base_muon_sd["param_groups"],
+                "param_groups": param_groups,
             },
             "adamw": self._opt.adamw.state_dict() if self._opt.adamw is not None else None,
         }

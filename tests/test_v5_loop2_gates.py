@@ -63,6 +63,7 @@ from aro.data.local_tool_fixtures import generate_local_tool_loops
 from aro.data.scaling_corpus import (
     LongDocumentRecord,
     atomic_write_json,
+    collect_exact_utf8_byte_prefix,
     sha256_file,
     token_id_byte_table,
     verify_corpus_manifest,
@@ -110,10 +111,7 @@ from aro.data.v5_stage_helpers import (
     canonical_cap_cluster_key,
     canonical_raw_cluster_key,
     census_staged_predicate,
-    collect_exact_stratum_prefix,
-    collect_held_out_digests,
-    collect_held_out_rendered_digests,
-    commit_iter_staged,
+    collect_held_out_summary,
     commit_staged_record,
     conv_firewall_text,
     extract_fineweb_row,
@@ -252,16 +250,16 @@ def test_p0_06_exact_17_doc_non_destructive_filler_reproduction(tmp_path: Path) 
     for i in range(17):
         d = hashlib.blake2b(f"doc_{i}".encode(), digest_size=16).digest()
         docs.append(([40 + (i % 20)] * 99, d, d, "train", "raw"))  # label_len = 100
-    # Add 1 held-out doc to also verify overflow quarantine via collect_held_out_digests.
+    # Add 1 held-out doc to also verify overflow quarantine via collect_held_out_summary.
     h_dig = hashlib.blake2b(b"held_0", digest_size=16).digest()
     docs.append(([55] * 99, h_dig, h_dig, "dev", "raw"))
     _write_staged_shard(sdir, docs)
 
-    held_c, held_g = collect_held_out_digests([sdir])
-    assert h_dig in held_c
-    assert h_dig in held_g
-    blocked_c = set(held_c)
-    blocked_g = set(held_g)
+    held_s = collect_held_out_summary([sdir])
+    assert h_dig in held_s.held_content
+    assert h_dig in held_s.held_groups
+    blocked_c = set(held_s.held_content)
+    blocked_g = set(held_s.held_groups)
 
     pool, reserved = build_non_destructive_filler_pool(
         {"fineweb": [sdir]},
@@ -308,7 +306,7 @@ def test_p0_13_stage_receipt_and_fail_closed_exact_vocab(tmp_path: Path) -> None
     assert not (tok_dir / "tokenizer_report.json").exists()
     assert not (tok_dir / "tokenizer.json").exists()
     # Exact per-stratum UTF-8 trimming.
-    trimmed, used = collect_exact_stratum_prefix(["a" * 50, "b" * 80], 70)
+    trimmed, used = collect_exact_utf8_byte_prefix(["a" * 50, "b" * 80], 70)
     assert used == 70
     assert "".join(trimmed) == "a" * 50 + "b" * 20
 
@@ -1002,7 +1000,7 @@ def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: P
     with pytest.raises(RuntimeError, match="missing required columns"):
         validate_benchmark_rows(spec_he, [{"prompt": "x"}] * spec_he.expected_min_rows)
 
-    # 2. v5_stage_helpers: refill_fn, commit_iter_staged, receipt missing/tampered, exact stratum trim.
+    # 2. v5_stage_helpers: refill_fn, iter_staged_uncommitted/commit, receipt missing/tampered, exact stratum trim.
     sdir = tmp_path / "stage_refill"
     docs = [
         ([40 + (i % 5)] * 99, hashlib.blake2b(f"rf_{i}".encode(), digest_size=16).digest(),
@@ -1018,7 +1016,10 @@ def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: P
     # Trigger dynamic _refill callback!
     refilled = pool.pop_exact(100)
     assert len(refilled) == 1
-    committed = list(commit_iter_staged([sdir], "fw", blocked_content=bc, blocked_groups=bg, min_label_len=65, max_label_len=150))
+    meta_rf: dict[int, tuple[bytes, bytes, bool]] = {}
+    committed = list(iter_staged_uncommitted([sdir], "fw", blocked_content=bc, blocked_groups=bg, record_meta_out=meta_rf, min_label_len=65, max_label_len=150))
+    for rec_rf in committed:
+        commit_staged_record(rec_rf, meta_rf, bc, bg)
     assert len(committed) == 4
     assert load_valid_stage_receipt(tmp_path / "missing.json", expected_build_spec_sha256="x", base_dir=tmp_path) is None
     f_out = tmp_path / "a.txt"
@@ -1027,7 +1028,7 @@ def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: P
     _ = write_stage_receipt(r_p, build_spec_sha256="s1", output_files={"a.txt": f_out}, payload={})
     _ = f_out.write_text("tampered", encoding="utf-8")
     assert load_valid_stage_receipt(r_p, expected_build_spec_sha256="s1", base_dir=tmp_path) is None
-    ex_trim, ex_used = collect_exact_stratum_prefix(["abc", "def"], 3)
+    ex_trim, ex_used = collect_exact_utf8_byte_prefix(["abc", "def"], 3)
     assert (ex_trim, ex_used) == (["abc"], 3)
 
     # 3. v5_recipe: long raw redistribution within long sources + panel errors + composition errors.
@@ -1196,7 +1197,8 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     empty_sdir.mkdir()
     assert list(iter_staged_candidates([empty_sdir], "fw", blocked_content=set())) == []
     assert census_staged_predicate([empty_sdir], blocked_content=set(), blocked_groups=set()) == (0, 0)
-    assert collect_held_out_digests([empty_sdir]) == (set(), set())
+    empty_held = collect_held_out_summary([empty_sdir])
+    assert (empty_held.held_content, empty_held.held_groups) == (set(), set())
     sdir2 = tmp_path / "filter_s"
     d1 = hashlib.blake2b(b"f1", digest_size=16).digest()
     g1 = hashlib.blake2b(b"g1", digest_size=16).digest()
@@ -1417,8 +1419,8 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
             filler_records=[], byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
             source_revision="r", provenance="p", deduplication="d",
         )
-    # 8g. v5_stage_helpers: multibyte UTF-8 stratum clip & empty refill fallback.
-    mb_trim, mb_used = collect_exact_stratum_prefix(["café world"], 5)
+    # 8g. scaling_corpus: multibyte UTF-8 stratum clip & empty refill fallback.
+    mb_trim, mb_used = collect_exact_utf8_byte_prefix(["café world"], 5)
     assert mb_used <= 5
     assert mb_trim == ["café"]
     fp_empty_rf, _ = build_non_destructive_filler_pool({"fw": [empty_sdir]}, blocked_content=set(), blocked_groups=set())
@@ -1946,9 +1948,9 @@ def test_loop3_branch_coverage_all_new_guards(tmp_path: Path, monkeypatch: pytes
     ov_dir.mkdir()
     _ = write_digest_set(ov_dir / "overflow_held_content.bin", [d0])
     _ = write_digest_set(ov_dir / "overflow_held_groups.bin", [g0])
-    hc, hg = collect_held_out_digests([ov_dir])
-    assert d0 in hc
-    assert g0 in hg
+    ov_held = collect_held_out_summary([ov_dir])
+    assert d0 in ov_held.held_content
+    assert g0 in ov_held.held_groups
     out_f = tmp_path / "stage_out.txt"
     _ = out_f.write_text("ok", encoding="utf-8")
     rec_p = tmp_path / "rec.json"
@@ -1963,18 +1965,21 @@ def test_loop3_branch_coverage_all_new_guards(tmp_path: Path, monkeypatch: pytes
     _write_staged_shard(sdir_url, [([40] * 10, d0, g0, "train", "raw"), ([41] * 10, d1, g0, "train", "raw")])
     bc_u: set[bytes] = set()
     bg_u: set[bytes] = set()
-    got_u = list(commit_iter_staged([sdir_url], "fw", blocked_content=bc_u, blocked_groups=bg_u, dedup_group_on_commit=True))
+    meta_url: dict[int, tuple[bytes, bytes, bool]] = {}
+    got_u = list(iter_staged_uncommitted([sdir_url], "fw", blocked_content=bc_u, blocked_groups=bg_u, record_meta_out=meta_url, dedup_group_on_commit=True))
+    for rec_u in got_u:
+        commit_staged_record(rec_u, meta_url, bc_u, bg_u)
     assert len(got_u) == 1
     assert g0 in bg_u
 
-    # 3. v5_packer: mixer filler_source_aliases, negative budget, _NextFreeSlot wrap + overflow.
-    m_rec = PackableRecord("long_fineweb", "p1", (40,) * 99, atomic=False)
+    # 3. v5_packer: mixer filler accounting, negative budget, _NextFreeSlot wrap + overflow.
+    m_rec = PackableRecord("fineweb", "p1", (40,) * 99, atomic=False)
     f_rec = PackableRecord("fineweb", "f1", (41,) * 49, atomic=False)
-    mixer = ProportionalRawMixer({"long_fineweb": 200}, {"long_fineweb": iter([m_rec])}, filler_source_aliases={"fineweb": "long_fineweb"})
+    mixer = ProportionalRawMixer({"fineweb": 200}, {"fineweb": iter([m_rec])})
     got_m = next(mixer)
     mixer.record_committed(got_m)
     mixer.record_committed(f_rec)
-    assert mixer.committed_by_source["long_fineweb"] == 150
+    assert mixer.committed_by_source["fineweb"] == 150
     assert mixer.filler_committed_by_source["fineweb"] == 50
     with pytest.raises(ValueError, match="Negative atomic budget"):
         _ = schedule_atomic_updates_with_report(
@@ -2365,7 +2370,7 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
     _ = (rd_dir / "splits.u8").write_bytes(bytes([SPLIT_TO_U8["train"], SPLIT_TO_U8["dev"]]))
     _ = (rd_dir / "rendered_digests.bin").write_bytes(rd_tr + rd_ev)
     _ = (rd_dir / "overflow_held_rendered.bin").write_bytes(rd_ov)
-    held_rd = collect_held_out_rendered_digests([rd_dir])
+    held_rd = collect_held_out_summary([rd_dir]).held_rendered
     assert rd_ev in held_rd
     assert rd_ov in held_rd
     assert rd_tr not in held_rd
@@ -2687,7 +2692,7 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     )
     from aro.data.v5_recipe import write_v5_update_composition  # noqa: PLC0415
     from aro.data.v5_stage_helpers import (  # noqa: PLC0415
-        collect_held_out_rendered_digests,
+        collect_held_out_summary,
         commit_staged_record,
         iter_staged_uncommitted,
         release_uncommitted_record,
@@ -2879,7 +2884,7 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     r_ov = hashlib.blake2b(b"rend_ov", digest_size=16).digest()
     _ = (r_sdir / "rendered_digests.bin").write_bytes(r_d1 + r_d2)
     _ = (r_sdir / "overflow_held_rendered.bin").write_bytes(r_ov)
-    held_r = collect_held_out_rendered_digests([r_sdir])
+    held_r = collect_held_out_summary([r_sdir]).held_rendered
     assert r_d1 in held_r
     assert r_ov in held_r
     assert r_d2 not in held_r

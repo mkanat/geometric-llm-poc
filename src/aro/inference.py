@@ -9,25 +9,23 @@ eager execution while owning only static precomputation and KV/anchor cache mana
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, cast, final
+from typing import TYPE_CHECKING, Literal, Protocol, cast, final
 
 import torch
 
 from aro.geometry import (
+    alg_gap_components,
     alg_gap_log_probs,
     alg_gap_weights,
     alg_positive,
     anchor_to_starts,
     build_emergent_spatial_frame,
-    cached_causal_mask,
-    cached_eye_bool,
     check_temperature,
     document_starts,
     frame_role_axes,
     safe_div,
     safe_sqrt,
     time_ruler_dist_sq,
-    time_ruler_matrix,
     work_float_dtype,
 )
 from aro.kernels import (
@@ -150,6 +148,104 @@ class IncrementalDecodeState:
     readout_centroid_sum: Tensor
     doc_start: Tensor
     prev_eod: Tensor
+    session_id: int = 0
+    param_versions: tuple[tuple[int, int, torch.device, torch.dtype], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ActionBatch:
+    """Rollout action batch sliced strictly to per-trajectory first stop (`POST_TRAINING.md` §5)."""
+
+    prompt_ids: tuple[tuple[int, ...], ...]
+    action_ids: tuple[tuple[int, ...], ...]
+    behavior_log_probs: tuple[tuple[float, ...], ...]
+    stop_reasons: tuple[Literal["im_end", "eod_error", "max_tokens"], ...]
+    group_indices: tuple[int, ...]
+
+
+def fork_state(state: IncrementalDecodeState, repeats: int) -> IncrementalDecodeState:
+    """Duplicate a live prefix `IncrementalDecodeState` into `B * repeats` independent rows."""
+    if repeats < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats}")
+
+    def _dup(t: Tensor) -> Tensor:
+        return t.repeat_interleave(repeats, dim=0)
+
+    return IncrementalDecodeState(
+        cur_len=state.cur_len,
+        capacity=state.capacity,
+        pos_range=state.pos_range.clone(),
+        pos_range_w=state.pos_range_w.clone(),
+        layers=[
+            _LayerDecodeState(
+                x0_anchor=_dup(l_st.x0_anchor),
+                u_cache=_dup(l_st.u_cache),
+                u_sq_cache=_dup(l_st.u_sq_cache),
+                v_cache=_dup(l_st.v_cache),
+                u_sum=_dup(l_st.u_sum),
+                u_sq_sum=_dup(l_st.u_sq_sum),
+                ffn_anchor=_dup(l_st.ffn_anchor),
+                ffn_centroid_sum=_dup(l_st.ffn_centroid_sum),
+                u_role_proj=_dup(l_st.u_role_proj),
+                sm_anchor=_dup(l_st.sm_anchor),
+                sm_cache=_dup(l_st.sm_cache),
+                sm_sq_cache=_dup(l_st.sm_sq_cache),
+                sv_cache=_dup(l_st.sv_cache),
+            )
+            for l_st in state.layers
+        ],
+        readout_anchor=_dup(state.readout_anchor),
+        readout_centroid_sum=_dup(state.readout_centroid_sum),
+        doc_start=_dup(state.doc_start),
+        prev_eod=_dup(state.prev_eod),
+        session_id=state.session_id,
+        param_versions=state.param_versions,
+    )
+
+
+@final
+class DecodeWorkspace:
+    """Reusable rollout workspace bound to a specific `StaticInferenceSession` weight generation."""
+
+    def __init__(self, batch_size: int, capacity: int) -> None:
+        """Allocate metadata for a fixed `(batch_size, capacity)` decode shape."""
+        if batch_size < 1 or capacity < 1:
+            raise ValueError("batch_size and capacity must be positive")
+        self.batch_size: int = batch_size
+        self.capacity: int = capacity
+        self._bound_session: StaticInferenceSession | None = None
+        self._token_buf: Tensor | None = None
+        self._pos_buf: Tensor | None = None
+
+    def bind(self, session: StaticInferenceSession) -> DecodeWorkspace:
+        """Bind this workspace to `session`, refreshing fixed-address buffers for its current weights."""
+        session.verify_session_fresh()
+        dev = session.emb.device
+        self._bound_session = session
+        self._token_buf = torch.zeros((self.batch_size, 1), device=dev, dtype=torch.long)
+        self._pos_buf = torch.zeros((1,), device=dev, dtype=torch.long)
+        return self
+
+    def verify_fresh(self, session: StaticInferenceSession) -> None:
+        """Reject replay if unbound, bound to another session, or if model weights changed."""
+        if self._bound_session is not session:
+            raise RuntimeError("DecodeWorkspace is not bound to this StaticInferenceSession")
+        session.verify_session_fresh()
+
+    def step_points(
+        self,
+        session: StaticInferenceSession,
+        next_token_id: Tensor,
+        state: IncrementalDecodeState,
+    ) -> Tensor:
+        """Run one decode step through the fixed-address input/position buffers after freshness check."""
+        if self._bound_session is not session or self._token_buf is None or self._pos_buf is None:
+            raise RuntimeError("DecodeWorkspace is not bound to this StaticInferenceSession")
+        if next_token_id.shape != (self.batch_size, 1) or state.capacity != self.capacity:
+            raise ValueError("DecodeWorkspace shape mismatch against active rollout batch/capacity")
+        _ = self._token_buf.copy_(next_token_id)
+        _ = self._pos_buf.fill_(state.cur_len)
+        return session.decode_step_points_fixed(self._token_buf, self._pos_buf, state)
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,22 +308,18 @@ def _squared_dist_query_to_cache(q_rel: Tensor, k_cache: Tensor, k_sq: Tensor) -
     return (q_sq + k_sq.unsqueeze(-2) - 2.0 * dot).clamp_min(0.0)
 
 
-def _aggregate_attn_outputs(  # noqa: PLR0913
+def _aggregate_attn_outputs(
     attn: MetricGapAttention,
     l_st: _LayerDecodeState,
     x_s: tuple[Tensor, Tensor],
     v_pair: tuple[Tensor, Tensor],
     alpha_and_d2: tuple[Tensor, Tensor],
-    *,
-    is_prefill: bool,
 ) -> tuple[Tensor, Tensor]:
     x, s = x_s
     v_self, v_src = v_pair
     alpha, d2_hat = alpha_and_d2
-    seq_len = x.shape[1]
     v_agg_flat = torch.matmul(alpha.to(v_src.dtype), v_src) - v_self
-    sv_src = l_st.sv_cache[:, :, :seq_len] if is_prefill else l_st.sv_cache
-    s_agg_heads = torch.matmul(alpha.to(sv_src.dtype), sv_src)
+    s_agg_heads = torch.matmul(alpha.to(l_st.sv_cache.dtype), l_st.sv_cache)
     mean_d = (alpha * safe_sqrt(d2_hat)).sum(dim=-1)
     mean_d2 = (alpha * d2_hat).sum(dim=-1)
     return attn.combine_outputs(x, s, v_agg_flat, s_agg_heads, (mean_d, mean_d2))
@@ -333,6 +425,18 @@ class StaticInferenceSession:
         self.readout_gamma = alg_positive(model.log_gamma.detach().to(self.work_dtype))
         self._compiled_layers = None
 
+    def verify_session_fresh(self) -> None:
+        """Public check rejecting fast Hopper mode or post-construction model parameter mutations."""
+        self._verify_model_unmodified()
+
+    def verify_state_fresh(self, state: IncrementalDecodeState) -> None:
+        """Reject decode states created under a different session or stale weight generation."""
+        self._verify_model_unmodified()
+        if state.session_id != id(self) or state.param_versions != self._param_versions:
+            raise RuntimeError(
+                "IncrementalDecodeState belongs to a different or stale StaticInferenceSession"
+            )
+
     def _verify_model_unmodified(self) -> None:
         """Reject use under `fast_hopper_mode` or after model parameters were mutated/moved."""
         if fast_hopper_enabled():
@@ -342,7 +446,7 @@ class StaticInferenceSession:
         if self.model.param_versions() != self._param_versions:
             raise RuntimeError(
                 "Model parameters changed after StaticInferenceSession was constructed; "
-                + "build a new StaticInferenceSession for the updated weights"
+                + "session is stale — build a new StaticInferenceSession for the updated weights"
             )
 
     def compile_backbone_for_eval(self) -> None:
@@ -443,28 +547,35 @@ class StaticInferenceSession:
             ),
             doc_start=torch.zeros((batch_size,), device=dev, dtype=torch.long),
             prev_eod=torch.zeros((batch_size,), device=dev, dtype=torch.bool),
+            session_id=id(self),
+            param_versions=self._param_versions,
         )
 
-    def _prefill_sem_dist(  # noqa: PLR0913
+    def _prefill_attention_layer(  # noqa: PLR0913, PLR0914, PLR0915
         self,
+        layer: AROLayer,
         l_stat: _LayerStaticCache,
         l_st: _LayerDecodeState,
-        u: Tensor,
-        n_heads: int,
+        x_s: tuple[Tensor, Tensor],
+        doc_ctx: tuple[Tensor, Tensor],
         *,
-        starts: Tensor,
-        in_last_doc: Tensor,
+        tile_size: int,
     ) -> tuple[Tensor, Tensor]:
-        bsz, _, seq_len = u.shape[:3]
+        """Memory-bounded query-tiled prefill avoiding dense `(B, H, L, L)` distance matrices."""
+        x, s = x_s
+        starts, in_last_doc = doc_ctx
+        attn = layer.attn
+        bsz, seq_len = x.shape[0], x.shape[1]
+        x_origin = anchor_to_starts(x, starts, time_dim=1)
+        _ = l_st.x0_anchor.copy_(x_origin[:, -1:])
+        u, v_raw = attn.project_uv(x - x_origin, w_uv=l_stat.w_uv)
+        v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
+        l_st.v_cache[:, :, :seq_len] = v_flat
+
         u_flat_w = u.flatten(-2).to(self.work_dtype)
         u_sq = (u_flat_w * u_flat_w).sum(dim=-1)
         l_st.u_cache[:, :, :seq_len] = u_flat_w
         l_st.u_sq_cache[:, :, :seq_len] = u_sq
-        d2_un = (
-            u_sq.unsqueeze(-1)
-            + u_sq.unsqueeze(-2)
-            - 2.0 * torch.matmul(u_flat_w, u_flat_w.transpose(-1, -2))
-        ).clamp_min(0.0).masked_fill(cached_eye_bool(seq_len, u.device), 0.0)
         u_mean = document_mean(u_flat_w, starts)
         u_sq_mean = document_mean(u_sq.unsqueeze(-1), starts).squeeze(-1)
         _ = l_st.u_sum.copy_(
@@ -475,52 +586,23 @@ class StaticInferenceSession:
         )
         mean_d2 = (2.0 * (u_sq_mean - (u_mean * u_mean).sum(dim=-1))).clamp_min(0.0)
         d_scale_m = safe_sqrt(mean_d2.unsqueeze(-1) + l_stat.head_ref_d2)
+        d_scale = d_scale_m.repeat_interleave(2, dim=1)
         bp = l_stat.bipolar
-        proj = (u.to(self.work_dtype) * bp.r_pos).sum(dim=(-2, -1))
-        l_st.u_role_proj[:, :, :seq_len] = proj
-        shift = 2.0 * (proj.unsqueeze(-1) - proj.unsqueeze(-2))
-        base = d2_un + bp.r_sq
-        d2_sem = torch.stack(
-            [(base + shift).clamp_min(0.0), (base - shift).clamp_min(0.0)], dim=-3
-        ).reshape(bsz, n_heads, seq_len, seq_len)
-        return d2_sem, d_scale_m.repeat_interleave(2, dim=1)
+        proj_role = (u.to(self.work_dtype) * bp.r_pos).sum(dim=(-2, -1))
+        l_st.u_role_proj[:, :, :seq_len] = proj_role
 
-    def _prefill_attention_layer(  # noqa: PLR0914
-        self,
-        layer: AROLayer,
-        l_stat: _LayerStaticCache,
-        l_st: _LayerDecodeState,
-        x_s: tuple[Tensor, Tensor],
-        doc_ctx: tuple[Tensor, Tensor, Tensor],
-    ) -> tuple[Tensor, Tensor]:
-        x, s = x_s
-        starts, valid_mask, in_last_doc = doc_ctx
-        attn = layer.attn
-        bsz, seq_len = x.shape[0], x.shape[1]
-        x_origin = anchor_to_starts(x, starts, time_dim=1)
-        _ = l_st.x0_anchor.copy_(x_origin[:, -1:])
-        u, v_raw = attn.project_uv(x - x_origin, w_uv=l_stat.w_uv)
-        v_flat = v_raw.permute(0, 2, 1, 3, 4).flatten(-2)
-        l_st.v_cache[:, :, :seq_len] = v_flat
-        d2_sem, d_scale = self._prefill_sem_dist(
-            l_stat, l_st, u, attn.n_heads, starts=starts, in_last_doc=in_last_doc
-        )
-        phi = time_ruler_matrix(seq_len, device=x.device, dtype=self.work_dtype).view(
-            1, 1, seq_len, seq_len
-        )
-        d2_hat = safe_div(
-            d2_sem + time_ruler_dist_sq(l_stat.gamma_t, d_scale, phi, l_stat.tau_t),
-            d_scale * d_scale,
-        )
         sc = l_stat.scalar
         m_total = attn.n_heads * sc.s_metric_head_dim
         shape_hd = (bsz, seq_len, attn.n_heads, sc.s_metric_head_dim)
         proj = scalar_projection(sc.s_norm.forward(s), sc.w_s_mv)
         sq_raw = _scalar_metric_heads(proj[:, :, :m_total], shape_hd, self.work_dtype)
         sk_raw = _scalar_metric_heads(proj[:, :, m_total : 2 * m_total], shape_hd, self.work_dtype)
-        l_st.sv_cache[:, :, :seq_len] = proj[:, :, 2 * m_total :].view(
-            bsz, seq_len, attn.n_heads, sc.s_head_dim
-        ).permute(0, 2, 1, 3)
+        sv_full = (
+            proj[:, :, 2 * m_total :]
+            .view(bsz, seq_len, attn.n_heads, sc.s_head_dim)
+            .permute(0, 2, 1, 3)
+        )
+        l_st.sv_cache[:, :, :seq_len] = sv_full
         sk_origin = anchor_to_starts(sk_raw, starts, time_dim=2)
         _ = l_st.sm_anchor.copy_(sk_origin[:, :, -1:])
         sq_rel = sq_raw - sk_origin
@@ -528,16 +610,74 @@ class StaticInferenceSession:
         sk_sq = (sk_rel * sk_rel).sum(dim=-1)
         l_st.sm_cache[:, :, :seq_len] = sk_rel
         l_st.sm_sq_cache[:, :, :seq_len] = sk_sq
-        d2_hat += sc.lam_s_scale * _squared_dist_query_to_cache(sq_rel, sk_rel, sk_sq)
-        alpha = alg_gap_weights(
-            d2_hat,
-            l_stat.beta_attn,
-            log2_power=l_stat.log2_power,
-            mask=valid_mask,
-            assume_nonempty_rows=True,
-        )
-        return _aggregate_attn_outputs(
-            attn, l_st, (x, s), (v_flat, v_flat), (alpha, d2_hat), is_prefill=True
+
+        pos_idx = torch.arange(seq_len, device=x.device, dtype=torch.long)
+        pos_w = pos_idx.to(self.work_dtype)
+        v_agg_parts: list[Tensor] = []
+        s_agg_parts: list[Tensor] = []
+        md_parts: list[Tensor] = []
+        md2_parts: list[Tensor] = []
+
+        for q0 in range(0, seq_len, tile_size):
+            q1 = min(seq_len, q0 + tile_size)
+            q_len = q1 - q0
+            k_len = q1
+            u_q = u_flat_w[:, :, q0:q1]
+            u_k = u_flat_w[:, :, :k_len]
+            u_sq_q = u_sq[:, :, q0:q1]
+            u_sq_k = u_sq[:, :, :k_len]
+            d2_un = (
+                u_sq_q.unsqueeze(-1)
+                + u_sq_k.unsqueeze(-2)
+                - 2.0 * torch.matmul(u_q, u_k.transpose(-1, -2))
+            ).clamp_min(0.0)
+            is_self = pos_idx[q0:q1].unsqueeze(-1) == pos_idx[:k_len].unsqueeze(0)
+            d2_un = d2_un.masked_fill(is_self, 0.0)
+            shift = 2.0 * (
+                proj_role[:, :, q0:q1].unsqueeze(-1) - proj_role[:, :, :k_len].unsqueeze(-2)
+            )
+            base = d2_un + bp.r_sq
+            d2_sem = torch.stack(
+                [(base + shift).clamp_min(0.0), (base - shift).clamp_min(0.0)], dim=-3
+            ).reshape(bsz, attn.n_heads, q_len, k_len)
+
+            d_scale_q = d_scale[:, :, q0:q1]
+            phi = (pos_w[q0:q1].unsqueeze(-1) - pos_w[:k_len].unsqueeze(0)).abs().view(
+                1, 1, q_len, k_len
+            )
+            d2_hat = safe_div(
+                d2_sem + time_ruler_dist_sq(l_stat.gamma_t, d_scale_q, phi, l_stat.tau_t),
+                d_scale_q * d_scale_q,
+            )
+            d2_hat += sc.lam_s_scale * _squared_dist_query_to_cache(
+                sq_rel[:, :, q0:q1], sk_rel[:, :, :k_len], sk_sq[:, :, :k_len]
+            )
+            same_doc_t = starts[:, None, q0:q1, None] == starts[:, None, None, :k_len]
+            causal_t = pos_idx[q0:q1].unsqueeze(-1) >= pos_idx[:k_len].unsqueeze(0)
+            alpha = alg_gap_weights(
+                d2_hat,
+                l_stat.beta_attn,
+                log2_power=l_stat.log2_power,
+                mask=same_doc_t & causal_t,
+                assume_nonempty_rows=True,
+            )
+            v_agg_parts.append(
+                torch.matmul(alpha.to(v_flat.dtype), v_flat[:, :, :k_len]) - v_flat[:, :, q0:q1]
+            )
+            s_agg_parts.append(torch.matmul(alpha.to(sv_full.dtype), sv_full[:, :, :k_len]))
+            md_parts.append((alpha * safe_sqrt(d2_hat)).sum(dim=-1))
+            md2_parts.append((alpha * d2_hat).sum(dim=-1))
+
+        if len(v_agg_parts) == 1:
+            return attn.combine_outputs(
+                x, s, v_agg_parts[0], s_agg_parts[0], (md_parts[0], md2_parts[0])
+            )
+        return attn.combine_outputs(
+            x,
+            s,
+            torch.cat(v_agg_parts, dim=2),
+            torch.cat(s_agg_parts, dim=2),
+            (torch.cat(md_parts, dim=2), torch.cat(md2_parts, dim=2)),
         )
 
     @staticmethod
@@ -650,7 +790,7 @@ class StaticInferenceSession:
             assume_nonempty_rows=True,
         )
         return _aggregate_attn_outputs(
-            attn, l_st, (x_t, s_t), (v_t, l_st.v_cache), (alpha, d2_hat), is_prefill=False
+            attn, l_st, (x_t, s_t), (v_t, l_st.v_cache), (alpha, d2_hat)
         )
 
     def _document_step(
@@ -711,7 +851,7 @@ class StaticInferenceSession:
     @torch.inference_mode()
     def decode_step_points(self, next_token_id: Tensor, state: IncrementalDecodeState) -> Tensor:
         """Advance growing-prefix `state` by one token `(B, 1)` returning predicted point `(B, 1, C, N)`."""
-        self._verify_model_unmodified()
+        self.verify_state_fresh(state)
         if state.cur_len >= state.capacity:
             raise ValueError(
                 f"IncrementalDecodeState capacity ({state.capacity}) exceeded at cur_len={state.cur_len}"
@@ -727,30 +867,42 @@ class StaticInferenceSession:
         return self.probs_from_points(self.decode_step_points(next_token_id, state)).squeeze(1)
 
     @torch.inference_mode()
-    def prefill_points(  # noqa: PLR0914
-        self, prompt_ids: Tensor, *, max_capacity: int
+    def decode_step_points_fixed(
+        self, token_buf: Tensor, pos_buf: Tensor, state: IncrementalDecodeState
+    ) -> Tensor:
+        """Advance `state` using fixed-address `(B, 1)` token and `(1,)` position buffers."""
+        self.verify_state_fresh(state)
+        pts = self._decode_step_core(token_buf, pos_buf, state)
+        state.cur_len += 1
+        return pts
+
+    @torch.inference_mode()
+    def prefill_points(
+        self, prompt_ids: Tensor, *, max_capacity: int, tile_size: int = 256
     ) -> tuple[Tensor, IncrementalDecodeState]:
         """Batched document-aware prefill over `prompt_ids` returning `(last_point, state)`."""
         self._verify_model_unmodified()
         bsz, prompt_len = prompt_ids.shape
         if prompt_len <= 0:
             raise ValueError("prompt_ids must have non-zero sequence length")
+        if tile_size <= 0:
+            raise ValueError(f"tile_size must be positive, got {tile_size}")
         state = self._alloc_decode_state(bsz, max(max_capacity, prompt_len))
         starts = document_starts(prompt_ids, self.eod_token_id)
         last_start = starts[:, -1]
         _ = state.doc_start.copy_(last_start)
         if self.eod_token_id is not None:
             _ = state.prev_eod.copy_(prompt_ids[:, -1] == self.eod_token_id)
-        same_doc = starts[:, None, :, None] == starts[:, None, None, :]
-        valid_mask = same_doc & cached_causal_mask(prompt_len, prompt_ids.device)
         in_last_doc = state.pos_range[:prompt_len].unsqueeze(0) >= last_start.unsqueeze(-1)
-        doc_ctx = (starts, valid_mask, in_last_doc)
+        doc_ctx = (starts, in_last_doc)
         x = self.emb[prompt_ids]
         s = self.init_scalar_table[prompt_ids]
         for layer, l_stat, l_st in zip(
             self.model.aro_layers, self.layer_static, state.layers, strict=True
         ):
-            x, s = self._prefill_attention_layer(layer, l_stat, l_st, (x, s), doc_ctx)
+            x, s = self._prefill_attention_layer(
+                layer, l_stat, l_st, (x, s), doc_ctx, tile_size=tile_size
+            )
             x, s = self._prefill_ffn_layer(
                 layer, l_stat, l_st, x, s, starts=starts, in_last_doc=in_last_doc
             )
@@ -910,3 +1062,187 @@ class StaticInferenceSession:
                 if stop_set is not None and bool(finished.all()):
                     break
         return out[:, : prompt_len + generated_steps].clone()
+
+    def _left_fill_eod_prompts(self, prompts: Sequence[Sequence[int]]) -> Tensor:
+        if not prompts:
+            raise ValueError("sample_actions requires at least one prompt")
+        if self.eod_token_id is None:
+            lens = {len(p) for p in prompts}
+            if len(lens) > 1:
+                raise ValueError("Variable-length prompt batching requires an eod_token_id for left-fill")
+            fill_id = 0
+        else:
+            fill_id = self.eod_token_id
+        if any(len(p) == 0 for p in prompts):
+            raise ValueError("Every prompt must be non-empty")
+        max_len = max(len(p) for p in prompts)
+        rows = [[fill_id] * (max_len - len(p)) + [int(t) for t in p] for p in prompts]
+        return torch.tensor(rows, dtype=torch.long, device=self.emb.device)
+
+    @torch.inference_mode()
+    def sample_actions(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+        self,
+        prompt_ids: Sequence[Sequence[int]],
+        *,
+        max_new_tokens: int,
+        group_size: int = 1,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        im_end_token_id: int = 2,
+        seeds: Sequence[int] | None = None,
+        tile_size: int = 256,
+        check_every: int = 8,
+        workspace: DecodeWorkspace | None = None,
+    ) -> ActionBatch:
+        """Prefill once per prompt with EOD left-fill, fork by `group_size`, and sample exact behavior actions.
+
+        Records draw-time algebraic log-probabilities, checks batch completion every `check_every` steps,
+        and slices each trajectory strictly to its first stop token (zero repeated stop padding).
+        """
+        self._verify_model_unmodified()
+        if max_new_tokens <= 0 or group_size < 1:
+            raise ValueError("max_new_tokens and group_size must be positive")
+        n_prompts = len(prompt_ids)
+        total_rows = n_prompts * group_size
+        if seeds is not None and len(seeds) != total_rows:
+            raise ValueError(f"Expected {total_rows} per-trajectory seeds, got {len(seeds)}")
+
+        padded = self._left_fill_eod_prompts(prompt_ids)
+        prompt_cap = int(padded.shape[1])
+        total_cap = prompt_cap + max_new_tokens
+        if total_cap > self.model.cfg.max_seq_len:
+            raise ValueError(
+                f"Prompt ({prompt_cap}) + max_new_tokens ({max_new_tokens}) exceeds max_seq_len ({self.model.cfg.max_seq_len})"
+            )
+        pts_p, state_p = self.prefill_points(padded, max_capacity=total_cap, tile_size=tile_size)
+        if group_size > 1:
+            pts = pts_p.repeat_interleave(group_size, dim=0).contiguous()
+            state = fork_state(state_p, group_size)
+        else:
+            pts, state = pts_p, state_p
+        if workspace is not None:
+            workspace.verify_fresh(self)
+
+        dev = self.emb.device
+        gens = (
+            [torch.Generator(device=dev).manual_seed(int(s)) for s in seeds]
+            if seeds is not None
+            else [None] * total_rows
+        )
+        greedy = temperature <= 0.0
+        eff_temp = 1.0 if greedy else temperature
+        # Keep sampled token IDs, selected log-probs, stop codes, and lengths on-device until completion barrier!
+        ids_buf = torch.full((total_rows, max_new_tokens), im_end_token_id, dtype=torch.long, device=dev)
+        lps_buf = torch.zeros((total_rows, max_new_tokens), dtype=torch.float64, device=dev)
+        finished_t = torch.zeros((total_rows,), dtype=torch.bool, device=dev)
+        stop_code_t = torch.zeros((total_rows,), dtype=torch.uint8, device=dev)  # 0=max_tokens, 1=im_end, 2=eod_error
+        lengths_t = torch.zeros((total_rows,), dtype=torch.long, device=dev)
+        im_end_fill = torch.full((total_rows,), im_end_token_id, dtype=torch.long, device=dev)
+
+        steps_executed = 0
+        for step in range(max_new_tokens):
+            steps_executed = step + 1
+            d2_hat = self._d2_hat_from_points(pts).squeeze(1)
+            scaled_gap, weights, z, power = alg_gap_components(
+                d2_hat,
+                self.readout_gamma / eff_temp,
+                log2_power=self.model.cfg.readout_log2_power,
+            )
+            if greedy:
+                raw_toks = weights.argmax(dim=-1)
+                step_toks_1d = torch.where(finished_t, im_end_fill, raw_toks)
+                step_lps = torch.zeros((total_rows,), dtype=torch.float64, device=dev)
+            elif top_k <= 0:
+                probs = weights / z
+                if seeds is None:
+                    raw_toks = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                else:
+                    raw_toks = torch.cat(
+                        [
+                            torch.multinomial(
+                                probs[r : r + 1], num_samples=1, generator=gens[r]
+                            ).reshape(1)
+                            for r in range(total_rows)
+                        ],
+                        dim=0,
+                    )
+                step_toks_1d = torch.where(finished_t, im_end_fill, raw_toks)
+                target_gap = scaled_gap.gather(-1, step_toks_1d.unsqueeze(-1)).squeeze(-1)
+                log_z = torch.log(z.clamp_min(1.0)).squeeze(-1)
+                step_lps = (-power * torch.log1p(target_gap) - log_z).to(torch.float64)
+            else:
+                k_eff = min(top_k, int(weights.shape[-1]))
+                top_v, top_i = torch.topk(weights, k_eff, dim=-1)
+                norm_v = top_v / top_v.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                if seeds is None:
+                    sel_pos = torch.multinomial(norm_v, num_samples=1)
+                else:
+                    sel_pos = torch.cat(
+                        [
+                            torch.multinomial(
+                                norm_v[r : r + 1], num_samples=1, generator=gens[r]
+                            )
+                            for r in range(total_rows)
+                        ],
+                        dim=0,
+                    )
+                raw_toks = top_i.gather(-1, sel_pos).squeeze(-1)
+                step_toks_1d = torch.where(finished_t, im_end_fill, raw_toks)
+                p_sel = norm_v.gather(-1, sel_pos).squeeze(-1)
+                step_lps = torch.log(p_sel.clamp_min(1e-30)).to(torch.float64)
+
+            active = ~finished_t
+            ids_buf[:, step] = step_toks_1d
+            lps_buf[:, step] = torch.where(active, step_lps, 0.0)
+            lengths_t = torch.where(active, lengths_t + 1, lengths_t)
+
+            newly_im_end = active & (step_toks_1d == im_end_token_id)
+            if self.eod_token_id is not None:
+                newly_eod = active & (step_toks_1d == self.eod_token_id)
+            else:
+                newly_eod = torch.zeros_like(active)
+            stop_code_t = torch.where(
+                newly_im_end,
+                torch.ones_like(stop_code_t),
+                torch.where(newly_eod, torch.full_like(stop_code_t, 2), stop_code_t),
+            )
+            finished_t = finished_t | newly_im_end | newly_eod
+
+            if (step + 1) % max(1, check_every) == 0 and bool(finished_t.all().item()):
+                break
+            if step + 1 < max_new_tokens:
+                step_toks = step_toks_1d.unsqueeze(1)
+                pts = (
+                    workspace.step_points(self, step_toks, state)
+                    if workspace is not None
+                    else self.decode_step_points(step_toks, state)
+                )
+
+        # Single bulk host transfer after decoding barrier.
+        ids_cpu = ids_buf[:, :steps_executed].cpu()
+        lps_cpu = lps_buf[:, :steps_executed].cpu()
+        lens_cpu = lengths_t.cpu()
+        stops_cpu = stop_code_t.cpu()
+        stop_map: tuple[Literal["max_tokens", "im_end", "eod_error"], ...] = (
+            "max_tokens",
+            "im_end",
+            "eod_error",
+        )
+        raw_ids: list[tuple[int, ...]] = []
+        raw_lps: list[tuple[float, ...]] = []
+        stop_reasons: list[Literal["im_end", "eod_error", "max_tokens"]] = []
+        for row in range(total_rows):
+            n_row = int(lens_cpu[row].item())
+            raw_ids.append(tuple(int(ids_cpu[(row, j)].item()) for j in range(n_row)))
+            raw_lps.append(tuple(float(lps_cpu[(row, j)].item()) for j in range(n_row)))
+            stop_reasons.append(stop_map[int(stops_cpu[row].item())])
+
+        expanded_prompts = tuple(tuple(int(t) for t in p) for p in prompt_ids for _ in range(group_size))
+        group_indices = tuple(i for i in range(n_prompts) for _ in range(group_size))
+        return ActionBatch(
+            prompt_ids=expanded_prompts,
+            action_ids=tuple(raw_ids),
+            behavior_log_probs=tuple(raw_lps),
+            stop_reasons=tuple(stop_reasons),
+            group_indices=group_indices,
+        )

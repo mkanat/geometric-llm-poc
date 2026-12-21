@@ -97,12 +97,6 @@ def module_device(module: nn.Module) -> torch.device:
     return first.device if first is not None else torch.device("cpu")
 
 
-def configure_cpu_threads(device: torch.device, num_threads: int) -> None:
-    """Apply `torch.set_num_threads(num_threads)` only when executing on CPU."""
-    if device.type == "cpu":
-        torch.set_num_threads(num_threads)
-
-
 @contextmanager
 def cpu_threads_scope(device: torch.device, num_threads: int) -> Generator[None]:
     """Temporarily set `torch.set_num_threads(num_threads)` on CPU and restore on exit."""
@@ -334,14 +328,13 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         batched_muon: bool = False,
     ) -> None:
         """Initialize paired `torch.optim.Muon` and `AdamW` sub-optimizers."""
-        muon_ctor = cast("Callable[..., torch.optim.Optimizer]", getattr(torch.optim, "Muon"))  # noqa: B009
         nonempty_muon = [g for g in muon_groups if cast("Sequence[Tensor]", g["params"])]
         nonempty_adam = [g for g in adamw_groups if cast("Sequence[Tensor]", g["params"])]
         self.batched_muon = batched_muon
         self.muon_owned_param_ids = None
         self.muon_delta_sink = None
         self.muon = (
-            muon_ctor(
+            torch.optim.Muon(
                 nonempty_muon,
                 momentum=muon_momentum,
                 nesterov=muon_nesterov,

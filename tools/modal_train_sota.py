@@ -25,6 +25,7 @@ import re
 import sys
 import uuid
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -39,7 +40,6 @@ from aro.train.sota_717m import (
     DEFAULT_MICROBATCH_TOKENS,
     MODAL_H100_USD_PER_HOUR,
     V5_READER_UPDATE_TOKENS,
-    build_717m_aro_cfg,
     lr_sweep_run_name,
     make_717m_phase_spec,
     resolve_717m_preset,
@@ -97,21 +97,21 @@ def _select_newest_valid_resume(
         if output_root is not None
         else run_dir.name
     )
-    candidates: list[tuple[int, int, Path]] = []
+    candidates: list[tuple[int, int, Path, tuple[int, str, str | None] | None]] = []
     for p in run_dir.iterdir():
         m = _RESUME_STEP_RE.match(p.name)
         if m is not None and p.is_file():
-            candidates.append((int(m.group(1)), 1, p))
+            candidates.append((int(m.group(1)), 1, p, None))
     latest = run_dir / "resume_latest.pt"
     if latest.is_file():
         meta = _read_ckpt_meta(latest)
         if meta is not None:
-            candidates.append((meta[0], 0, latest))
+            candidates.append((meta[0], 0, latest, meta))
     if not candidates:
         return None
     candidates.sort(key=operator.itemgetter(0, 1), reverse=True)
-    for _, _, cand in candidates:
-        meta = _read_ckpt_meta(cand)
+    for _, _, cand, cached_meta in candidates:
+        meta = cached_meta if cached_meta is not None else _read_ckpt_meta(cand)
         if meta is None:
             continue
         if expected_lineage_sha256 is not None and meta[1] != expected_lineage_sha256:
@@ -157,6 +157,30 @@ def _write_launch_id(run_dir: Path, launch_id: str) -> None:
     _ = tmp.replace(run_dir / ".launch_id")
 
 
+def _resolve_resume_payload(
+    spec_payload: dict[str, object],
+    *,
+    run_dir: Path,
+    runs_root: Path,
+    data_root: Path,
+    expected_origin: str | None,
+) -> dict[str, object] | None:
+    expected_lineage = _expected_lineage_for_payload(spec_payload, data_root)
+    chosen = _select_newest_valid_resume(
+        run_dir,
+        output_root=runs_root,
+        expected_lineage_sha256=expected_lineage,
+        expected_origin_sha256=expected_origin,
+    )
+    if chosen is None:
+        return None
+    return {
+        **spec_payload,
+        "resume_from": chosen,
+        "reset_data_cursor": False,
+    }
+
+
 @app.function(
     image=_image,
     gpu="H100!",
@@ -171,7 +195,7 @@ def _write_launch_id(run_dir: Path, launch_id: str) -> None:
         mt.REMOTE_RUNS_MOUNT: _runs_vol,
     },
 )
-def run_sota_segment(  # noqa: PLR0912
+def run_sota_segment(
     spec_payload: dict[str, object],
     *,
     auto_resume: bool = False,
@@ -190,48 +214,37 @@ def run_sota_segment(  # noqa: PLR0912
         parent_path = runs_root / resume_from
         if parent_path.is_file():
             expected_origin = sha256_file(parent_path)
+    same_launch = launch_id is not None and _read_launch_id(run_dir) == launch_id
     if auto_resume:
-        expected_lineage = _expected_lineage_for_payload(spec_payload, data_root)
-        chosen = _select_newest_valid_resume(
-            run_dir,
-            output_root=runs_root,
-            expected_lineage_sha256=expected_lineage,
-            expected_origin_sha256=expected_origin,
+        resumed = _resolve_resume_payload(
+            spec_payload,
+            run_dir=run_dir,
+            runs_root=runs_root,
+            data_root=data_root,
+            expected_origin=expected_origin,
         )
-        if chosen is not None:
-            spec_payload = {
-                **spec_payload,
-                "resume_from": chosen,
-                "reset_data_cursor": False,
-            }
-        elif _dir_has_existing_run_artifacts(run_dir):
-            if launch_id is not None and _read_launch_id(run_dir) == launch_id:
-                pass
-            else:
-                raise RuntimeError(
-                    f"Run directory {run_dir} contains existing artifacts with no matching resumable checkpoint; "
-                    + "inspect failures/ or use a new --run-name"
-                )
+        if resumed is not None:
+            spec_payload = resumed
+        elif _dir_has_existing_run_artifacts(run_dir) and not same_launch:
+            raise RuntimeError(
+                f"Run directory {run_dir} contains existing artifacts with no matching resumable checkpoint; "
+                + "inspect failures/ or use a new --run-name"
+            )
     elif not is_same_run_resume and _dir_has_existing_run_artifacts(run_dir):
         # Allow seamless Modal preemption restart ONLY for the exact same launch_id.
-        if launch_id is not None and _read_launch_id(run_dir) == launch_id:
-            expected_lineage = _expected_lineage_for_payload(spec_payload, data_root)
-            same_lineage = _select_newest_valid_resume(
-                run_dir,
-                output_root=runs_root,
-                expected_lineage_sha256=expected_lineage,
-                expected_origin_sha256=expected_origin,
-            )
-            if same_lineage is not None:
-                spec_payload = {
-                    **spec_payload,
-                    "resume_from": same_lineage,
-                    "reset_data_cursor": False,
-                }
-        else:
+        if not same_launch:
             raise RuntimeError(
                 f"Refusing overwrite of already-occupied run directory {run_dir}; pass a new --run-name"
             )
+        resumed = _resolve_resume_payload(
+            spec_payload,
+            run_dir=run_dir,
+            runs_root=runs_root,
+            data_root=data_root,
+            expected_origin=expected_origin,
+        )
+        if resumed is not None:
+            spec_payload = resumed
     if launch_id is not None and _read_launch_id(run_dir) is None:
         _write_launch_id(run_dir, launch_id)
     world_size = int(str(spec_payload.get("world_size", 1)))
@@ -258,26 +271,16 @@ def run_sota_segment(  # noqa: PLR0912
     return out
 
 
-def _run_phase_loop(  # noqa: PLR0913, PLR0914
-    arch: Arch717MSpec,
-    sched: Schedule717MSpec,
+def _run_phase_loop(  # noqa: PLR0914
+    base_spec: ScalingJobSpec,
     *,
-    phase_run_name: str,
-    corpus_subdir: str,
-    phase: Literal["main", "extension", "long_extension"],
-    optimizer: Literal["muon_adamw", "adamw"],
-    fp8_mode: FP8Mode,
-    adamw_lr_scale: float,
-    gpu: str,
-    segment_steps_override: int,
     initial_resume: str | None,
     initial_reset_cursor: bool,
     auto_resume: bool = True,
-    peak_lr: float = 0.0,
-    global_batch_tokens: int = V5_READER_UPDATE_TOKENS,
-    target_updates_override: int = 0,
-    cooldown_updates_override: int = 0,
 ) -> dict[str, object]:
+    gpu = base_spec.gpu
+    phase = base_spec.corpus_phase
+    phase_run_name = base_spec.run_name
     runner = run_sota_segment.with_options(
         gpu=gpu, cpu=_container_cpu(gpu), memory=_container_memory_mib(gpu)
     )
@@ -285,29 +288,10 @@ def _run_phase_loop(  # noqa: PLR0913, PLR0914
     reset_cursor = initial_reset_cursor
     use_auto = auto_resume
     launch_id = uuid.uuid4().hex[:16]
-    last_res: dict[str, object] = {}
     prev_end_step = -1
     while True:
-        spec = make_717m_phase_spec(
-            arch,
-            sched,
-            run_name=phase_run_name,
-            corpus_subdir=corpus_subdir,
-            phase=phase,
-            optimizer=optimizer,
-            fp8_mode=fp8_mode,
-            adamw_lr_scale=adamw_lr_scale,
-            gpu=gpu,
-            global_batch_tokens=global_batch_tokens,
-            segment_steps_override=segment_steps_override,
-            resume_from=resume_rel,
-            reset_data_cursor=reset_cursor,
-            peak_lr=peak_lr,
-            target_updates_override=target_updates_override,
-            cooldown_updates_override=cooldown_updates_override,
-        )
+        spec = replace(base_spec, resume_from=resume_rel, reset_data_cursor=reset_cursor)
         res = runner.remote(spec.to_payload(), auto_resume=use_auto, launch_id=launch_id)
-        last_res = res
         end_step = int(cast("int", res["end_step"]))
         target_steps = int(cast("int", res["target_steps"]))
         tps = float(cast("float", res["tokens_per_sec"]))
@@ -341,7 +325,7 @@ def _run_phase_loop(  # noqa: PLR0913, PLR0914
                 + "\n"
             )
         if bool(res["completed"]):
-            return last_res
+            return res
         # Guard against infinite resubmission loops on non-progressing checkpoints (`P0-17`).
         if end_step <= prev_end_step:
             raise RuntimeError(
@@ -573,7 +557,7 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
     main_updates_eff = target_updates if target_updates > 0 else sched_spec.main_updates
     long_toks = (sched_spec.long_ext_updates * V5_READER_UPDATE_TOKENS) if long_ext_spec is not None else 0
     total_toks = (main_updates_eff + sched_spec.ext_updates) * V5_READER_UPDATE_TOKENS + long_toks
-    world_size = parse_modal_gpu_count(gpu)
+    world_size = main_spec.world_size
     scale_eff = 1.0 if world_size == 1 else (0.80 if world_size <= 4 else 0.75)
     est_tps = arch_spec.est_tok_per_s * world_size * scale_eff
     est_hours = total_toks / est_tps / 3600.0
@@ -602,7 +586,7 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
         "total_tokens": total_toks,
         "est_h100_hours": round(est_hours, 2),
         "est_h100_usd": round(est_usd, 2),
-        "model_cfg_layers": build_717m_aro_cfg(arch_spec, max_seq_len=8192 if enable_long_extension else 2048).n_layers,
+        "model_cfg_layers": arch_spec.n_layers,
     }
     _ = sys.stdout.write(f"[modal_train_sota] plan={json.dumps(plan)}\n")
     if dry_run:
@@ -614,67 +598,28 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
             f"{orig_main_run}/resume_step_{resume_main_step:06d}.pt" if resume_main_step > 0 else None
         )
         final_res = _run_phase_loop(
-            arch_spec,
-            sched_spec,
-            phase_run_name=main_run,
-            corpus_subdir=resolved_corpus,
-            phase="main",
-            optimizer=opt_mode,
-            fp8_mode=fp8_typed,
-            adamw_lr_scale=adamw_lr_scale,
-            gpu=gpu,
-            segment_steps_override=segment_steps,
+            main_spec,
             initial_resume=init_main_resume,
             initial_reset_cursor=False,
             auto_resume=not fresh,
-            peak_lr=peak_lr,
-            global_batch_tokens=global_batch_tokens,
-            target_updates_override=target_updates,
-            cooldown_updates_override=cooldown_updates,
         )
 
     if ext_spec is not None:
         final_res = _run_phase_loop(
-            arch_spec,
-            sched_spec,
-            phase_run_name=ext_run,
-            corpus_subdir=resolved_corpus,
-            phase="extension",
-            optimizer=opt_mode,
-            fp8_mode=fp8_typed,
-            adamw_lr_scale=adamw_lr_scale,
-            gpu=gpu,
-            segment_steps_override=segment_steps,
+            ext_spec,
             initial_resume=f"{main_run}/resume_step_{main_spec.target_steps:06d}.pt",
             initial_reset_cursor=True,
             auto_resume=not fresh,
-            peak_lr=peak_lr,
-            global_batch_tokens=global_batch_tokens,
-            target_updates_override=target_updates,
-            cooldown_updates_override=cooldown_updates,
         )
 
     if long_ext_spec is not None:
         parent_le_run = ext_run if ext_spec is not None else main_run
         parent_le_step = ext_spec.target_steps if ext_spec is not None else main_spec.target_steps
         final_res = _run_phase_loop(
-            arch_spec,
-            sched_spec,
-            phase_run_name=long_ext_run,
-            corpus_subdir=resolved_corpus,
-            phase="long_extension",
-            optimizer=opt_mode,
-            fp8_mode=fp8_typed,
-            adamw_lr_scale=adamw_lr_scale,
-            gpu=gpu,
-            segment_steps_override=segment_steps,
+            long_ext_spec,
             initial_resume=f"{parent_le_run}/resume_step_{parent_le_step:06d}.pt",
             initial_reset_cursor=True,
             auto_resume=not fresh,
-            peak_lr=peak_lr,
-            global_batch_tokens=global_batch_tokens,
-            target_updates_override=target_updates,
-            cooldown_updates_override=cooldown_updates,
         )
     out_path = Path("tmp") / f"{base_name}_final_result.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

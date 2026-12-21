@@ -1,0 +1,880 @@
+"""Tests for post-training optimizer groups, tiny SFT/Pref overfit, resume identity, probes, and RL guards."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import cast
+
+import pytest
+import torch
+
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.nn_utils import seed_all
+from aro.train.distributed import CoalescedGradAllReducer, DistributedContext
+from aro.train.posttrain_losses import (
+    LossTerms,
+    PairLossConfig,
+    PolicyLossConfig,
+    advantages,
+    policy_loss,
+)
+from aro.train.posttrain_runner import (
+    OnlineRlConfig,
+    OnlineRolloutMinibatch,
+    ReferenceCacheHeader,
+    StageRunConfig,
+    build_posttrain_optimizer,
+    build_reference_score_cache,
+    run_stage,
+    step_update,
+    train_online,
+    verify_reference_cache,
+)
+from aro.train.posttrain_state import (
+    BoundarySnapshot,
+    measure_probes,
+    resume_boundary,
+    save_boundary,
+)
+
+
+def _tiny_model(seed: int = 19) -> AROLanguageModel:
+    seed_all(seed)
+    cfg = AROLMConfig(
+        vocab_size=48,
+        max_seq_len=32,
+        num_channels=4,
+        spatial_dim=8,
+        emergent_frame_dim=8,
+        n_layers=2,
+        n_heads=2,
+        scalar_dim=16,
+        scalar_ffn_hidden_dims=(32, 32),
+        scalar_metric_head_dims=(8, 8),
+        eod_token_id=0,
+    )
+    return AROLanguageModel(cfg)
+
+
+def test_optimizer_groups_and_probe_trajectory_invariance(tmp_path: Path) -> None:
+    """Separate decay/embedding/radial/no-decay groups respect LR scales; probes leave trajectory unchanged."""
+    m = _tiny_model()
+    opt = build_posttrain_optimizer(m, lr=1e-4, weight_decay=0.01, emb_lr_scale=0.25, radial_lr_scale=0.5)
+    by_name = {str(cast("dict[str, object]", g)["name"]): cast("dict[str, object]", g) for g in opt.param_groups}
+    assert set(by_name) == {"decay", "embedding", "radial_metric", "no_decay"}
+    assert float(str(by_name["decay"]["weight_decay"])) == pytest.approx(0.01)
+    assert float(str(by_name["embedding"]["weight_decay"])) == pytest.approx(0.0)
+    assert float(str(by_name["embedding"]["lr"])) == pytest.approx(2.5e-5)
+    assert float(str(by_name["radial_metric"]["lr"])) == pytest.approx(5.0e-5)
+
+    # Probe ON vs probe OFF produces bitwise identical training trajectory!
+    x = torch.tensor([[0, 5, 6, 7, 8, 9, 10, 11]], dtype=torch.long)
+    y = torch.tensor([[5, 6, 7, 8, 9, 10, 11, 2]], dtype=torch.long)
+    mask = torch.tensor([[False, False, False, True, True, True, True, True]])
+
+    m_off = _tiny_model(23)
+    m_on = _tiny_model(23)
+    res_off = run_stage(
+        m_off,
+        StageRunConfig(stage="sft", total_steps=4, peak_lr=5e-3, probe_every=0),
+        DistributedContext(),
+        lambda _s, _r: [(x, y, mask)],
+        attempt_dir=tmp_path / "off",
+    )
+    res_on = run_stage(
+        m_on,
+        StageRunConfig(stage="sft", total_steps=4, peak_lr=5e-3, probe_every=2),
+        DistributedContext(),
+        lambda _s, _r: [(x, y, mask)],
+        attempt_dir=tmp_path / "on",
+        probe_sample_ids=x,
+    )
+    assert len(res_on.probes) == 2
+    assert res_on.losses == res_off.losses
+    for p1, p2 in zip(m_off.parameters(), m_on.parameters(), strict=True):
+        torch.testing.assert_close(p1, p2, rtol=0.0, atol=0.0)
+
+    probe_with_ref = measure_probes(m_on, sample_ids=x, reference_emb=m_off.token_emb, lags=(2048, 8192))
+    assert float(str(probe_with_ref["scaled_embedding_drift"])) == pytest.approx(0.0)
+    assert "lag_2048" in str(probe_with_ref["radial_time_retention"])
+
+
+def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # noqa: PLR0914
+    """SFT decreases loss cleanly and split-resume matches uninterrupted run bit-for-bit."""
+    x = torch.tensor([[0, 4, 5, 6, 7, 8, 9, 10]], dtype=torch.long)
+    y = torch.tensor([[4, 5, 6, 7, 8, 9, 10, 2]], dtype=torch.long)
+    mask = torch.tensor([[False, False, True, True, True, True, True, True]])
+
+    m_full = _tiny_model(31)
+    res_full = run_stage(
+        m_full,
+        StageRunConfig(stage="sft", total_steps=6, peak_lr=1e-2, lineage_sha256="lin1"),
+        DistributedContext(),
+        lambda _s, _r: [(x, y, mask)],
+        attempt_dir=tmp_path / "full",
+    )
+    assert res_full.losses[-1] < res_full.losses[0]
+
+    # Split: 3 steps -> save -> resume -> 6 steps.
+    m_split = _tiny_model(31)
+    r1 = run_stage(
+        m_split,
+        StageRunConfig(stage="sft", total_steps=3, peak_lr=1e-2, save_every=3, lineage_sha256="lin1"),
+        DistributedContext(),
+        lambda _s, _r: [(x, y, mask)],
+        attempt_dir=tmp_path / "split",
+    )
+    assert r1.last_boundary_path is not None
+    # Real interrupted nonzero-step resume with populated AdamW state & changing batches (#17)!
+    batches = [
+        (
+            torch.tensor([[0, 4 + s, 5 + s, 6 + s, 7 + s, 8 + s, 9 + s, 10 + s]], dtype=torch.long),
+            torch.tensor([[4 + s, 5 + s, 6 + s, 7 + s, 8 + s, 9 + s, 10 + s, 2]], dtype=torch.long),
+            mask,
+        )
+        for s in range(4)
+    ]
+    m_a = _tiny_model(41)
+    m_b = _tiny_model(41)
+    res_a = run_stage(
+        m_a,
+        StageRunConfig(
+            stage="sft",
+            total_steps=4,
+            peak_lr=5e-3,
+            save_every=2,
+            parent_sha256="p_sha",
+            input_sha256="in_sha",
+            lineage_sha256="lin2",
+        ),
+        DistributedContext(),
+        lambda s, _r: [batches[s]],
+        attempt_dir=tmp_path / "a",
+    )
+    assert res_a.final_infer_checkpoint_path is not None
+    assert len(res_a.final_infer_sha256) == 64
+    assert res_a.consumed_tokens == 4 * 8
+    assert res_a.scored_tokens == 4 * 6
+    ckpt_step2 = tmp_path / "a" / "resume_step_000002.pt"
+    assert ckpt_step2.is_file()
+
+    # Segmented WSD identity (Codex Round 2 #10): 2+2 bounded segments with frozen `total_steps=4` match uninterrupted 4-step run bit-for-bit!
+    m_seg = _tiny_model(41)
+    seg1 = run_stage(
+        m_seg,
+        StageRunConfig(
+            stage="sft",
+            total_steps=4,
+            segment_end_step=2,
+            peak_lr=5e-3,
+            parent_sha256="p_sha",
+            input_sha256="in_sha",
+            lineage_sha256="lin2",
+        ),
+        DistributedContext(),
+        lambda s, _r: [batches[s]],
+        attempt_dir=tmp_path / "seg_wsd",
+    )
+    assert seg1.steps_completed == 2
+    assert seg1.last_boundary_path is not None
+    m_seg2 = _tiny_model(41)
+    seg2 = run_stage(
+        m_seg2,
+        StageRunConfig(
+            stage="sft",
+            total_steps=4,
+            segment_end_step=4,
+            peak_lr=5e-3,
+            parent_sha256="p_sha",
+            input_sha256="in_sha",
+            lineage_sha256="lin2",
+        ),
+        DistributedContext(),
+        lambda s, _r: [batches[s]],
+        attempt_dir=tmp_path / "seg_wsd",
+        resume_from=Path(seg1.last_boundary_path),
+    )
+    assert seg2.steps_completed == 4
+    for pa, ps in zip(m_a.parameters(), m_seg2.parameters(), strict=True):
+        torch.testing.assert_close(pa, ps, rtol=0.0, atol=0.0)
+
+    # `--resume` is transient and MUST NOT invalidate `PostTrainSpec.canonical_sha256()`!
+    from aro.train.posttrain_config import PostTrainOverrides, resolve_plan  # noqa: PLC0415
+
+    p_no_res = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt"))
+    p_with_res = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt", resume="runs/b.pt"))
+    assert p_no_res.canonical_sha256() == p_with_res.canonical_sha256()
+
+    # Resume fresh model `m_b` from step 2 (with populated AdamW exp_avg/exp_avg_sq!) to step 4.
+    res_b = run_stage(
+        m_b,
+        StageRunConfig(
+            stage="sft",
+            total_steps=4,
+            peak_lr=5e-3,
+            parent_sha256="p_sha",
+            input_sha256="in_sha",
+            lineage_sha256="lin2",
+        ),
+        DistributedContext(),
+        lambda s, _r: [batches[s]],
+        attempt_dir=tmp_path / "b2",
+        resume_from=ckpt_step2,
+    )
+    assert res_b.consumed_tokens == res_a.consumed_tokens
+    assert res_b.scored_tokens == res_a.scored_tokens
+    for pa, pb in zip(m_a.parameters(), m_b.parameters(), strict=True):
+        torch.testing.assert_close(pa, pb, rtol=0.0, atol=0.0)
+
+    # Mismatched stage, lineage, parent, or input on resume is rejected (#17).
+    opt_b = build_posttrain_optimizer(m_b, lr=5e-3)
+    with pytest.raises(ValueError, match="stage"):
+        _ = resume_boundary(ckpt_step2, m_b, opt_b, dev=torch.device("cpu"), expected_stage="pref")
+    with pytest.raises(ValueError, match="lineage"):
+        _ = resume_boundary(
+            ckpt_step2, m_b, opt_b, dev=torch.device("cpu"), expected_stage="sft", expected_lineage_sha256="wrong"
+        )
+    with pytest.raises(ValueError, match="parent"):
+        _ = resume_boundary(
+            ckpt_step2, m_b, opt_b, dev=torch.device("cpu"), expected_stage="sft", expected_parent_sha256="wrong"
+        )
+    with pytest.raises(ValueError, match="input"):
+        _ = resume_boundary(
+            ckpt_step2, m_b, opt_b, dev=torch.device("cpu"), expected_stage="sft", expected_input_sha256="wrong"
+        )
+    _ = (BoundarySnapshot, save_boundary)
+
+
+def test_preference_dpo_cache_and_stale_rejection(tmp_path: Path) -> None:
+    """DPO runs with cached frozen reference scalars and rejects stale cache headers."""
+    ref_model = _tiny_model(51)
+    policy = _tiny_model(51)
+    x = torch.tensor([[0, 4, 5, 6, 0, 4, 7, 8]], dtype=torch.long)
+    y = torch.tensor([[4, 5, 6, 2, 4, 7, 8, 2]], dtype=torch.long)
+    cm = torch.tensor([[False, True, True, True, False, False, False, False]])
+    rm = torch.tensor([[False, False, False, False, False, True, True, True]])
+
+    header = ReferenceCacheHeader("sft_sha", "tok_sha", "pairs_sha")
+    cache = build_reference_score_cache(ref_model, [(x, y, cm, rm)], header, chunk_size=4)
+    verify_reference_cache(cache, header)
+    with pytest.raises(ValueError, match="Stale reference score cache"):
+        verify_reference_cache(cache, ReferenceCacheHeader("other_sft", "tok_sha", "pairs_sha"))
+
+    res = run_stage(
+        policy,
+        StageRunConfig(
+            stage="pref",
+            total_steps=3,
+            peak_lr=3e-3,
+            pair_cfg=PairLossConfig(mode="dpo"),
+        ),
+        DistributedContext(),
+        lambda _s, _r: [(x, y, cm, rm, [0])],
+        attempt_dir=tmp_path / "dpo",
+        ref_cache=cache,
+        expected_ref_header=header,
+    )
+    assert res.steps_completed == 3
+    assert len(res.losses) == 3
+
+
+def test_step_update_skips_zero_signal_and_nonfinite(tmp_path: Path) -> None:  # noqa: PLR0914
+    """`step_update` skips cleanly without mutating weights on empty signal or nonfinite loss/grad."""
+    m = _tiny_model(61)
+    opt = build_posttrain_optimizer(m, lr=1e-2)
+    params = [p for p in m.parameters() if p.requires_grad]
+    reducer = CoalescedGradAllReducer(params, torch.device("cpu"))
+    before = [p.detach().clone() for p in params]
+
+    r_zero = step_update(
+        m,
+        opt,
+        reducer,
+        DistributedContext(),
+        [0],
+        lambda _: LossTerms(torch.tensor(0.0), torch.tensor(0.0), has_signal=False, metrics={}),
+    )
+    assert not r_zero.stepped
+    assert r_zero.skipped_reason == "no_signal"
+
+    r_nan = step_update(
+        m,
+        opt,
+        reducer,
+        DistributedContext(),
+        [0],
+        lambda _: LossTerms(torch.tensor(float("nan")), torch.tensor(1.0), has_signal=True, metrics={}),
+    )
+    assert not r_nan.stepped
+    assert r_nan.skipped_reason == "nonfinite"
+
+    # All-nonfinite microbatches (`has_signal=False` + `nonfinite=True`) MUST report `"nonfinite"`, NOT `"no_signal"` (Round 2 #17)!
+    r_nan_nosig = step_update(
+        m,
+        opt,
+        reducer,
+        DistributedContext(),
+        [0],
+        lambda _: LossTerms(torch.tensor(float("nan")), torch.tensor(0.0), has_signal=False, metrics={}),
+    )
+    assert not r_nan_nosig.stepped
+    assert r_nan_nosig.skipped_reason == "nonfinite"
+
+    # Finite forward value (`sqrt(0) == 0`) with nonfinite backward gradient (`1 / (2 * sqrt(0)) = inf`).
+    r_ng = step_update(
+        m,
+        opt,
+        reducer,
+        DistributedContext(),
+        [0],
+        lambda _: LossTerms(
+            torch.sqrt(m.log_gamma - m.log_gamma.detach()),
+            torch.tensor(1.0),
+            has_signal=True,
+            metrics={},
+        ),
+    )
+    assert not r_ng.stepped
+    assert r_ng.skipped_reason == "nonfinite"
+    for p, prev in zip(params, before, strict=True):
+        torch.testing.assert_close(p, prev, rtol=0.0, atol=0.0)
+
+    # Round 4 P1-10: finite 1e38 gradients whose L2 norm overflows FP32 MUST skip opt.step() with unchanged params & AdamW state!
+    params_snap = [p.detach().clone() for p in params]
+    opt_state_keys_before = len(opt.state)
+
+    def _huge_fp32_overflow(_: object) -> LossTerms:
+        for p in params:
+            p.grad = torch.full_like(p, 1.0e38)
+        return LossTerms(torch.tensor(0.0, requires_grad=True), torch.tensor(1.0), has_signal=True, metrics={})
+
+    r_of = step_update(m, opt, reducer, DistributedContext(), [0], _huge_fp32_overflow)
+    assert r_of.stepped is False
+    assert r_of.skipped_reason == "nonfinite"
+    assert len(opt.state) == opt_state_keys_before
+    for p, p0 in zip(params, params_snap, strict=True):
+        torch.testing.assert_close(p, p0, rtol=0.0, atol=0.0)
+
+    # Finite 1e20 gradients: overflow-safe FP64 norm succeeds cleanly without overflowing to inf!
+    def _large_safe_grad(_: object) -> LossTerms:
+        return LossTerms(m.log_gamma * 1.0e20, torch.tensor(1.0), has_signal=True, metrics={})
+
+    r_safe = step_update(m, opt, reducer, DistributedContext(), [0], _large_safe_grad)
+    assert r_safe.stepped is True
+    assert math.isfinite(r_safe.grad_norm)
+    assert r_safe.grad_norm > 0.0
+
+    # Uneven SFT microbatches (1 token vs 9 tokens) report exact global weighted `masked_nll` and sum `scored_tokens` (Round 3 #25)!
+    from aro.train.posttrain_losses import masked_nll  # noqa: PLC0415
+
+    r_uneven = step_update(
+        m,
+        opt,
+        reducer,
+        DistributedContext(),
+        [
+            (torch.tensor([-1.0]), torch.tensor([True])),
+            (torch.full((9,), -3.0), torch.ones((9,), dtype=torch.bool)),
+        ],
+        lambda item: masked_nll(
+            cast("tuple[torch.Tensor, torch.Tensor]", item)[0] + (m.log_gamma.sum() * 0.0),
+            cast("tuple[torch.Tensor, torch.Tensor]", item)[1],
+        ),
+    )
+    assert r_uneven.stepped
+    assert r_uneven.metrics["scored_tokens"] == pytest.approx(10.0)
+    assert r_uneven.metrics["masked_nll"] == pytest.approx(2.8)
+
+    # Nonfinite SFT update halts immediately without advancing `steps_completed` or writing a promotable checkpoint (Round 3 #23)!
+    m_nf = _tiny_model(67)
+    res_nf = run_stage(
+        m_nf,
+        StageRunConfig(stage="sft", total_steps=2, peak_lr=1e-3),
+        DistributedContext(),
+        lambda _s, _r: [(torch.tensor([[0, 5, 6]]), torch.tensor([[5, 6, 2]]), torch.tensor([[False, True, True]]))],
+        attempt_dir=tmp_path / "sft_nf",
+    )
+    assert res_nf.steps_completed == 2
+    # Inject NaN weight into `log_gamma` to trigger true nonfinite loss in `run_stage`.
+    with torch.no_grad():
+        _ = m_nf.log_gamma.fill_(float("nan"))
+    res_nf_bad = run_stage(
+        m_nf,
+        StageRunConfig(stage="sft", total_steps=2, peak_lr=1e-3),
+        DistributedContext(),
+        lambda _s, _r: [(torch.tensor([[0, 5, 6]]), torch.tensor([[5, 6, 2]]), torch.tensor([[False, True, True]]))],
+        attempt_dir=tmp_path / "sft_nf_bad",
+    )
+    assert res_nf_bad.stopped_early_reason == "nonfinite_update_detected"
+    assert res_nf_bad.steps_completed == 0
+    assert res_nf_bad.final_infer_checkpoint_path is None
+
+    # Frozen parameter is skipped in optimizer groups, and empty-mask step is skipped in run_stage.
+    m.token_emb.requires_grad = False
+    _ = build_posttrain_optimizer(m, lr=1e-3)
+    m.token_emb.requires_grad = True
+
+
+def test_train_online_rl_kl_policy_version_and_divergence_guard(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """`train_online` runs two-minibatch Dr. GRPO with optional exact KL, rejects stale versions, and stops on divergence."""
+    model = _tiny_model(71)
+    ref = _tiny_model(71)
+    ids = torch.tensor([[0, 5, 6, 7, 8], [0, 5, 9, 10, 11]], dtype=torch.long)
+    targets = torch.tensor([[5, 6, 7, 8, 2], [5, 9, 10, 11, 2]], dtype=torch.long)
+    mask = torch.tensor([[False, True, True, True, True], [False, True, True, True, True]])
+
+    def _collect(_b: int, pver: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+        with torch.no_grad():
+            old_lp = model.forward_action_log_probs(ids, targets, None)
+        mb = OnlineRolloutMinibatch(
+            policy_version=pver,
+            ids=ids,
+            targets=targets,
+            action_mask=mask,
+            old_lp=old_lp,
+            rewards=torch.tensor([1.0, 0.0]),
+            group_ids=torch.tensor([0, 0]),
+        )
+        return mb, mb
+
+    res = train_online(
+        model,
+        OnlineRlConfig(
+            num_rollout_batches=2,
+            peak_lr=1e-4,
+            policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, kl_coeff=0.01),
+            max_clip_frac=1.0,
+            max_sampled_kl=10.0,
+        ),
+        DistributedContext(),
+        _collect,
+        attempt_dir=tmp_path / "rl_kl",
+        ref_model=ref,
+    )
+    assert res.steps_completed == 4
+    assert res.last_boundary_path is not None
+
+    # Online RL resume from saved rollout boundary restores step/cursor/counters cleanly (#17)!
+    res_rl_resume = train_online(
+        model,
+        OnlineRlConfig(
+            num_rollout_batches=3,
+            peak_lr=1e-4,
+            policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, kl_coeff=0.01),
+            max_clip_frac=1.0,
+            max_sampled_kl=10.0,
+        ),
+        DistributedContext(),
+        _collect,
+        attempt_dir=tmp_path / "rl_kl_resumed",
+        ref_model=ref,
+        resume_from=tmp_path / "rl_kl" / "resume_step_000004.pt",
+    )
+    assert res_rl_resume.steps_completed == 6
+    assert res_rl_resume.consumed_tokens > res.consumed_tokens
+
+    # Non-finite behavior log-prob is rejected pre-step (#11).
+    with pytest.raises(ValueError, match="Non-finite behavior"):
+        _ = train_online(
+            model,
+            OnlineRlConfig(num_rollout_batches=1, peak_lr=1e-3),
+            DistributedContext(),
+            lambda _b, pv: (
+                OnlineRolloutMinibatch(pv, ids, targets, mask, torch.full((2, 5), float("nan")), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+                OnlineRolloutMinibatch(pv, ids, targets, mask, torch.zeros((2, 5)), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+            ),
+            attempt_dir=tmp_path / "rl_nan_lp",
+        )
+
+    # Stale 2nd minibatch MUST be rejected BEFORE any optimizer mutation on minibatch 1 (#11)!
+    before_stale = [p.detach().clone() for p in model.parameters()]
+    with torch.no_grad():
+        fresh_lp = model.forward_action_log_probs(ids, targets, None)
+    with pytest.raises(ValueError, match="Stale policy version"):
+        _ = train_online(
+            model,
+            OnlineRlConfig(num_rollout_batches=1, peak_lr=1e-2),
+            DistributedContext(),
+            lambda _b, pv: (
+                OnlineRolloutMinibatch(pv, ids, targets, mask, fresh_lp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+                OnlineRolloutMinibatch(pv + 99, ids, targets, mask, fresh_lp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+            ),
+            attempt_dir=tmp_path / "rl_stale",
+        )
+    for p, prev in zip(model.parameters(), before_stale, strict=True):
+        torch.testing.assert_close(p, prev, rtol=0.0, atol=0.0)
+
+    # Fabricated off-policy behavior log-probs (`-20.0`) are rejected before stepping (#11),
+    # and positive `kl_coeff` with missing `ref_model` is rejected (#14).
+    with pytest.raises(ValueError, match="replay ratio error"):
+        _ = train_online(
+            model,
+            OnlineRlConfig(num_rollout_batches=1, peak_lr=1e-3),
+            DistributedContext(),
+            lambda _b, pv: (
+                OnlineRolloutMinibatch(pv, ids, targets, mask, torch.full((2, 5), -20.0), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+                OnlineRolloutMinibatch(pv, ids, targets, mask, torch.full((2, 5), -20.0), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+            ),
+            attempt_dir=tmp_path / "rl_bad_ratio",
+        )
+    with pytest.raises(ValueError, match="ref_model"):
+        _ = train_online(
+            model,
+            OnlineRlConfig(num_rollout_batches=1, policy_cfg=PolicyLossConfig(kl_coeff=0.01)),
+            DistributedContext(),
+            _collect,
+            attempt_dir=tmp_path / "rl_no_ref",
+            ref_model=None,
+        )
+
+    # Divergence guard triggers early stop on real on-policy rollouts when large LR shifts mb2 beyond clip cap,
+    # AND rolls weights back to pre-streak step 0 (not step 4 with 2 violations!) (Codex Round 2 #11)!
+    m_div = _tiny_model(79)
+    div_before = [p.detach().clone() for p in m_div.parameters()]
+
+    def _collect_div(_b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+        with torch.no_grad():
+            olp = m_div.forward_action_log_probs(ids, targets, None)
+        mb = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]))
+        return mb, mb
+
+    res_div = train_online(
+        m_div,
+        OnlineRlConfig(
+            num_rollout_batches=4,
+            peak_lr=5e-1,
+            policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, clip_low=0.999, clip_high=1.001),
+            max_clip_frac=0.0,
+            consecutive_guard_limit=2,
+        ),
+        DistributedContext(),
+        _collect_div,
+        attempt_dir=tmp_path / "rl_div",
+    )
+    assert res_div.stopped_early_reason == "rl_divergence_guard_triggered"
+    assert res_div.steps_completed == 0
+    for p, p0 in zip(m_div.parameters(), div_before, strict=True):
+        torch.testing.assert_close(p, p0, rtol=0.0, atol=0.0)
+
+    # Cross-segment 3-violation divergence streak rolls back to TRUE pre-streak step 0, NOT step 4 with streak 2 (Round 3 #16)!
+    m_xseg = _tiny_model(81)
+    xseg_init = [p.detach().clone() for p in m_xseg.parameters()]
+
+    def _collect_xseg(_b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+        with torch.no_grad():
+            olp = m_xseg.forward_action_log_probs(ids, targets, None)
+        mb = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]))
+        return mb, mb
+
+    xseg_dir = tmp_path / "rl_xseg"
+    xseg_cfg = OnlineRlConfig(
+        num_rollout_batches=4,
+        segment_end_batch=2,
+        peak_lr=5e-1,
+        policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, clip_low=0.999, clip_high=1.001),
+        max_clip_frac=0.0,
+        consecutive_guard_limit=3,
+    )
+    r_xs1 = train_online(m_xseg, xseg_cfg, DistributedContext(), _collect_xseg, attempt_dir=xseg_dir)
+    assert r_xs1.stopped_early_reason is None
+    assert r_xs1.steps_completed == 4
+    assert r_xs1.last_boundary_path is not None
+    # Segment 2 resumes from step 4 (streak=2); batch 2 triggers 3rd violation -> MUST roll back to clean step 0!
+    r_xs2 = train_online(
+        m_xseg,
+        OnlineRlConfig(
+            num_rollout_batches=4,
+            segment_end_batch=4,
+            peak_lr=5e-1,
+            policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, clip_low=0.999, clip_high=1.001),
+            max_clip_frac=0.0,
+            consecutive_guard_limit=3,
+        ),
+        DistributedContext(),
+        _collect_xseg,
+        attempt_dir=xseg_dir,
+        resume_from=Path(r_xs1.last_boundary_path),
+    )
+    assert r_xs2.stopped_early_reason == "rl_divergence_guard_triggered"
+    assert r_xs2.steps_completed == 0
+    for p, p0 in zip(m_xseg.parameters(), xseg_init, strict=True):
+        torch.testing.assert_close(p, p0, rtol=0.0, atol=0.0)
+    # Round 4 P1-8: durable `latest_boundary.json` points to clean step 0 (streak 0), AND half-LR `recovery_fork.json` exists!
+    latest_meta = cast("dict[str, object]", json.loads((xseg_dir / "latest_boundary.json").read_text(encoding="utf-8")))
+    assert latest_meta["resume_path"] == "resume_step_000000.pt"
+    assert cast("dict[str, object]", latest_meta["snapshot"])["bad_second_mb_streak"] == 0
+    rec_fork = cast("dict[str, object]", json.loads((xseg_dir / "recovery_fork.json").read_text(encoding="utf-8")))
+    assert float(str(rec_fork["recommended_lr"])) == pytest.approx(2.5e-1)
+    assert any((xseg_dir / "failed_attempts").glob("divergent_step_*.json"))
+
+    # Corrupt or missing persisted `last_good_boundary_path` on mid-streak resume fails closed!
+    clean_p = xseg_dir / "resume_step_000000.pt"
+    saved_bytes = clean_p.read_bytes()
+    _ = clean_p.write_bytes(saved_bytes + b"corrupt")
+    with pytest.raises(ValueError, match="Corrupt pre-streak"):
+        _ = train_online(
+            m_xseg,
+            OnlineRlConfig(num_rollout_batches=4, peak_lr=5e-1),
+            DistributedContext(),
+            _collect_xseg,
+            attempt_dir=xseg_dir,
+            resume_from=Path(r_xs1.last_boundary_path),
+        )
+    clean_p.unlink()
+    with pytest.raises(ValueError, match="Missing persisted pre-streak"):
+        _ = train_online(
+            m_xseg,
+            OnlineRlConfig(num_rollout_batches=4, peak_lr=5e-1),
+            DistributedContext(),
+            _collect_xseg,
+            attempt_dir=xseg_dir,
+            resume_from=Path(r_xs1.last_boundary_path),
+        )
+
+    # Zero-signal rolling window guard halts cleanly instead of wasting budget on constant-reward groups (Round 3 #15)!
+    res_zsig = train_online(
+        model,
+        OnlineRlConfig(
+            num_rollout_batches=8,
+            peak_lr=1e-3,
+            signal_window_groups=4,
+            min_mixed_group_frac=0.10,
+        ),
+        DistributedContext(),
+        lambda _b, pv: (
+            OnlineRolloutMinibatch(pv, ids, targets, mask, model.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 1.0]), torch.tensor([0, 0])),
+            OnlineRolloutMinibatch(pv, ids, targets, mask, model.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 1.0]), torch.tensor([0, 0])),
+        ),
+        attempt_dir=tmp_path / "rl_zsig",
+    )
+    assert res_zsig.stopped_early_reason == "rl_zero_signal_guard_triggered"
+    assert res_zsig.steps_completed < 16
+    # Round 4 P1-8: zero-signal guard commits durable boundary matching `steps_completed`!
+    zsig_latest = cast("dict[str, object]", json.loads((tmp_path / "rl_zsig" / "latest_boundary.json").read_text(encoding="utf-8")))
+    assert cast("dict[str, object]", zsig_latest["snapshot"])["step"] == res_zsig.steps_completed
+    assert (tmp_path / "rl_zsig" / "telemetry.jsonl").is_file()
+
+    # Round 4 P1-9: monotonic stop_deadline_s halts cleanly and persists non-zero spend_usd + per_rank_rng_states!
+    m_dl = _tiny_model(82)
+    res_dl = run_stage(
+        m_dl,
+        StageRunConfig(
+            stage="sft",
+            total_steps=4,
+            peak_lr=1e-3,
+            stop_deadline_s=0.0,
+            hourly_usd_rate=18.43,
+        ),
+        DistributedContext(),
+        lambda _s, _r: [(ids, targets, mask)],
+        attempt_dir=tmp_path / "sft_dl",
+    )
+    assert res_dl.stopped_early_reason == "wall_clock_deadline_reached"
+    assert res_dl.steps_completed == 1
+    assert res_dl.last_boundary_path is not None
+    dl_ckpt = cast("dict[str, object]", torch.load(res_dl.last_boundary_path, map_location="cpu", weights_only=True))
+    assert "0" in cast("dict[str, object]", dl_ckpt["per_rank_rng_states"])
+    # RL wall-clock deadline triggers clean collective checkpoint + early stop!
+    m_rl_dl = _tiny_model(83)
+    res_rl_dl = train_online(
+        m_rl_dl,
+        OnlineRlConfig(num_rollout_batches=4, peak_lr=1e-3, stop_deadline_s=0.0, hourly_usd_rate=18.43),
+        DistributedContext(),
+        lambda _b, pv: (
+            OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_dl.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+            OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_dl.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+        ),
+        attempt_dir=tmp_path / "rl_dl",
+    )
+    assert res_rl_dl.stopped_early_reason == "wall_clock_deadline_reached"
+    assert res_rl_dl.steps_completed == 2
+
+    # Constant-reward RL batch skips step cleanly while tracking `sampled_tokens` separately (Round 2 #18)!
+    res_skip = train_online(
+        model,
+        OnlineRlConfig(num_rollout_batches=1, peak_lr=1e-3),
+        DistributedContext(),
+        lambda _b, pv: (
+            OnlineRolloutMinibatch(pv, ids, targets, mask, model.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 1.0]), torch.tensor([0, 0])),
+            OnlineRolloutMinibatch(pv, ids, targets, mask, model.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 1.0]), torch.tensor([0, 0])),
+        ),
+        attempt_dir=tmp_path / "rl_skip",
+    )
+    assert res_skip.skipped_steps == 2
+    assert res_skip.consumed_tokens == 0
+    assert res_skip.sampled_tokens > 0
+
+    # Constant-reward microbatch partition invariance (#9): combined vs split microbatches yield identical denominator & weights!
+    ids4 = torch.cat([ids, ids], dim=0)
+    tgt4 = torch.cat([targets, targets], dim=0)
+    msk4 = torch.cat([mask, mask], dim=0)
+    rew4 = torch.tensor([1.0, 0.0, 1.0, 1.0])
+    gid4 = torch.tensor([0, 0, 1, 1])
+    m_comb = _tiny_model(83).double()
+    m_part = _tiny_model(83).double()
+    with torch.no_grad():
+        olp4 = m_comb.forward_action_log_probs(ids4, tgt4, None)
+    cfg_p = PolicyLossConfig(mode="dr_grpo", action_budget_h=10)
+
+    def _run_part(mod: AROLanguageModel, mbs: list[tuple[torch.Tensor, ...]]) -> tuple[float, list[torch.Tensor]]:
+        opt = build_posttrain_optimizer(mod, lr=1e-2)
+        ps = [p for p in mod.parameters() if p.requires_grad]
+        red = CoalescedGradAllReducer(ps, torch.device("cpu"))
+        r = step_update(
+            mod,
+            opt,
+            red,
+            DistributedContext(),
+            mbs,
+            lambda item: policy_loss(
+                mod.forward_action_log_probs(
+                    cast("tuple[torch.Tensor, ...]", item)[0],
+                    cast("tuple[torch.Tensor, ...]", item)[1],
+                    None,
+                ),
+                cast("tuple[torch.Tensor, ...]", item)[2],
+                advantages(cast("tuple[torch.Tensor, ...]", item)[3], cast("tuple[torch.Tensor, ...]", item)[4], mode="dr_grpo"),
+                cast("tuple[torch.Tensor, ...]", item)[5],
+                None,
+                cfg_p,
+            ),
+        )
+        return r.global_count, [p.detach().clone() for p in mod.parameters()]
+
+    cnt_c, ps_c = _run_part(m_comb, [(ids4, tgt4, olp4, rew4, gid4, msk4)])
+    cnt_p, ps_p = _run_part(
+        m_part,
+        [
+            (ids4[:2], tgt4[:2], olp4[:2], rew4[:2], gid4[:2], msk4[:2]),
+            (ids4[2:], tgt4[2:], olp4[2:], rew4[2:], gid4[2:], msk4[2:]),
+        ],
+    )
+    assert cnt_c == pytest.approx(40.0)
+    assert cnt_p == pytest.approx(40.0)
+    for pc, pp in zip(ps_c, ps_p, strict=True):
+        torch.testing.assert_close(pc, pp, atol=1e-12, rtol=1e-12)
+
+    # Empty-mask SFT batch skips cleanly inside run_stage.
+    res_empty_sft = run_stage(
+        model,
+        StageRunConfig(stage="sft", total_steps=1, peak_lr=1e-3),
+        DistributedContext(),
+        lambda _s, _r: [(ids, targets, torch.zeros_like(mask))],
+        attempt_dir=tmp_path / "sft_skip",
+    )
+    assert res_empty_sft.skipped_steps == 1
+
+    from aro.train import posttrain_runner as pr_mod  # noqa: PLC0415
+
+    assert pr_mod._overflow_safe_grad_norm([]) == (0.0, True)  # pyright: ignore[reportPrivateUsage]
+    assert pr_mod._overflow_safe_grad_norm([torch.zeros((4,))]) == (0.0, True)  # pyright: ignore[reportPrivateUsage]
+    assert pr_mod._overflow_safe_grad_norm([torch.tensor([float("nan")])])[1] is False  # pyright: ignore[reportPrivateUsage]
+    assert pr_mod._overflow_safe_grad_norm([torch.tensor([float("inf")])])[1] is False  # pyright: ignore[reportPrivateUsage]
+
+
+def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(tmp_path: Path) -> None:
+    """Round 5 P1-9 & P1-11: distinct attempt dirs resolve clean pointer, half-LR fork preserves lineage, unix deadline halts cleanly."""
+    ids = torch.tensor([[0, 5, 6, 7, 8], [0, 5, 9, 10, 11]], dtype=torch.long)
+    targets = torch.tensor([[5, 6, 7, 8, 2], [5, 9, 10, 11, 2]], dtype=torch.long)
+    mask = torch.tensor([[False, True, True, True, True], [False, True, True, True, True]])
+
+    m_cross = _tiny_model(81)
+    att1 = tmp_path / "att_1"
+    att2 = tmp_path / "att_2"
+    att3 = tmp_path / "att_3"
+
+    def _collect_cross(_b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+        with torch.no_grad():
+            olp = m_cross.forward_action_log_probs(ids, targets, None)
+        mb = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]))
+        return mb, mb
+
+    r1 = train_online(
+        m_cross,
+        OnlineRlConfig(
+            num_rollout_batches=4,
+            segment_end_batch=2,
+            peak_lr=5e-1,
+            lineage_sha256="lin_cross_rl",
+            policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, clip_low=0.999, clip_high=1.001),
+            max_clip_frac=0.0,
+            consecutive_guard_limit=3,
+        ),
+        DistributedContext(),
+        _collect_cross,
+        attempt_dir=att1,
+        runs_root=tmp_path,
+    )
+    assert r1.last_boundary_path is not None
+    # Rollback happens in DISTINCT attempt directory `att2`!
+    r2 = train_online(
+        m_cross,
+        OnlineRlConfig(
+            num_rollout_batches=4,
+            segment_end_batch=4,
+            peak_lr=5e-1,
+            lineage_sha256="lin_cross_rl",
+            policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, clip_low=0.999, clip_high=1.001),
+            max_clip_frac=0.0,
+            consecutive_guard_limit=3,
+        ),
+        DistributedContext(),
+        _collect_cross,
+        attempt_dir=att2,
+        resume_from=Path(r1.last_boundary_path),
+        runs_root=tmp_path,
+    )
+    assert r2.stopped_early_reason == "rl_divergence_guard_triggered"
+    assert r2.recommended_lr_scale == pytest.approx(0.5)
+    latest = cast("dict[str, object]", json.loads((att2 / "latest_boundary.json").read_text(encoding="utf-8")))
+    assert latest["path_base"] == "runs_root"
+    resolved_resume = tmp_path / str(latest["resume_path"])
+    assert resolved_resume.is_file()
+    assert resolved_resume.resolve() == (att1 / "resume_step_000000.pt").resolve()
+    assert float(str(cast("dict[str, object]", latest["snapshot"])["lr_scale"])) == pytest.approx(0.5)
+
+    # Consume half-LR recovery fork in `att3` with UNCHANGED `lineage_sha256` & `peak_lr`!
+    r3 = train_online(
+        m_cross,
+        OnlineRlConfig(
+            num_rollout_batches=4,
+            segment_end_batch=1,
+            peak_lr=5e-1,
+            lr_scale=r2.recommended_lr_scale,
+            lineage_sha256="lin_cross_rl",
+            max_clip_frac=1.0,
+            max_sampled_kl=10.0,
+        ),
+        DistributedContext(),
+        _collect_cross,
+        attempt_dir=att3,
+        resume_from=resolved_resume,
+        runs_root=tmp_path,
+    )
+    assert r3.stopped_early_reason is None
+    assert r3.steps_completed == 2
+    t_lines = [cast("dict[str, object]", json.loads(ln)) for ln in (att3 / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert float(str(t_lines[0]["lr_scale"])) == pytest.approx(0.5)
+    assert float(str(t_lines[0]["lr"])) <= 2.5e-1 + 1e-12
+
+    # P1-11: Absolute `stop_deadline_unix` in the past halts before running a step (or when collect returns None).
+    r_pre = run_stage(
+        m_cross,
+        StageRunConfig(stage="sft", total_steps=2, peak_lr=1e-3, stop_deadline_unix=0.0),
+        DistributedContext(),
+        lambda _s, _r: [(ids, targets, mask)],
+        attempt_dir=tmp_path / "sft_pre_dl",
+    )
+    assert r_pre.stopped_early_reason == "wall_clock_deadline_reached"
+    assert r_pre.steps_completed == 0
+    r_rl_none = train_online(
+        m_cross,
+        OnlineRlConfig(num_rollout_batches=2, peak_lr=1e-3),
+        DistributedContext(),
+        lambda _b, _pv: None,
+        attempt_dir=tmp_path / "rl_collect_dl",
+    )
+    assert r_rl_none.stopped_early_reason == "wall_clock_deadline_reached"
+    assert r_rl_none.steps_completed == 0

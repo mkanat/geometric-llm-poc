@@ -41,7 +41,6 @@ if TYPE_CHECKING:
         def save_for_backward(self, *tensors: Tensor) -> None: ...
 
     class _FFNCtx(_AutogradCtx, Protocol):
-        swiglu_fwd: Callable[[Tensor, bool], Tensor]
         swiglu_bwd: Callable[[Tensor, Tensor, bool], Tensor]
 
     _TRITON_FP8: bool = False
@@ -121,8 +120,7 @@ else:
             c2 = 0.5 + t * c3
             c1 = 1.0 + t * c2
             inv = tl.div_rn(1.0, 2.0 + t * c1)
-            gate = tl.where(a < 0.0, inv, 1.0 - inv)
-            return gate, inv, t, c1, c2, c3
+            return tl.where(a < 0.0, inv, 1.0 - inv)
 
         @triton.jit
         def _swiglu_fwd_fp8_kernel(  # noqa: ANN202, PLR0913, PLR0914, PLR0915, PLR0917
@@ -142,7 +140,7 @@ else:
                 mask = cols < width
                 a = tl.load(ab_row + cols, mask=mask, other=0.0).to(tl.float32)
                 b = tl.load(ab_row + cols + width, mask=mask, other=0.0).to(tl.float32)
-                gate, _, _, _, _, _ = _fp8_rational_horner(a)
+                gate = _fp8_rational_horner(a)
                 h = (a * gate) * b
                 h_bf = h.to(tl.bfloat16)
                 tl.store(bf16_out_ptr + out_row + cols, h_bf, mask=mask)
@@ -172,7 +170,7 @@ else:
                     mask = cols < width
                     a = tl.load(ab_row + cols, mask=mask, other=0.0).to(tl.float32)
                     b = tl.load(ab_row + cols + width, mask=mask, other=0.0).to(tl.float32)
-                    gate, _, _, _, _, _ = _fp8_rational_horner(a)
+                    gate = _fp8_rational_horner(a)
                     h = (a * gate) * b
                     h_bf = h.to(tl.bfloat16)
                     tl.store(bf16_out_ptr + out_row + cols, h_bf, mask=mask)
@@ -198,7 +196,7 @@ else:
                     mask = cols < width
                     a = tl.load(ab_row + cols, mask=mask, other=0.0).to(tl.float32)
                     b = tl.load(ab_row + cols + width, mask=mask, other=0.0).to(tl.float32)
-                    gate, _, _, _, _, _ = _fp8_rational_horner(a)
+                    gate = _fp8_rational_horner(a)
                     h = (a * gate) * b
                     q = tl.minimum(tl.maximum(h * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
                     tl.store(fp8_out_ptr + out_row + cols, q, mask=mask)
@@ -266,20 +264,10 @@ def _fp8_mm_rowwise(
     b_row: Tensor,
     *,
     out_dtype: torch.dtype,
-    use_fast_accum: bool = True,
 ) -> Tensor:  # pragma: no cover
     """Quantize `a_row (M, K)` and `b_row (N, K)` per row and compute `a_row @ b_row.T`."""
     a8, sa = _fp8_rowwise_quantize(a_row)
-    b8, sb = _fp8_rowwise_quantize(b_row)
-    out = torch._scaled_mm(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
-        a8,
-        b8.t(),
-        scale_a=sa,
-        scale_b=sb.t(),
-        out_dtype=torch.bfloat16,
-        use_fast_accum=use_fast_accum,
-    )
-    return out if out_dtype == torch.bfloat16 else out.float()
+    return _fp8_scaled_mm_prequant(a8, sa, b_row, out_dtype=out_dtype)
 
 
 def fp8_gemm_shapes_aligned(m: int, n: int, k: int) -> bool:
@@ -316,7 +304,6 @@ def _fp8_scaled_mm_prequant(
     b_row: Tensor,
     *,
     out_dtype: torch.dtype,
-    use_fast_accum: bool = True,
 ) -> Tensor:  # pragma: no cover
     """Multiply pre-quantized `(a8, sa)` by rowwise-quantized `b_row` -> `a @ b.T`."""
     b8, sb = _fp8_rowwise_quantize(b_row)
@@ -326,7 +313,7 @@ def _fp8_scaled_mm_prequant(
         scale_a=sa,
         scale_b=sb.t(),
         out_dtype=torch.bfloat16,
-        use_fast_accum=use_fast_accum,
+        use_fast_accum=True,
     )
     return out if out_dtype == torch.bfloat16 else out.float()
 
@@ -356,27 +343,20 @@ class _FP8RationalFFN(torch.autograd.Function):  # pragma: no cover
         x: Tensor,
         w12: Tensor,
         w3: Tensor,
-        swiglu_fwd: Callable[[Tensor, bool], Tensor],
         swiglu_bwd: Callable[[Tensor, Tensor, bool], Tensor],
     ) -> Tensor:
         ab = _fp8_mm_rowwise(x, w12, out_dtype=torch.bfloat16)
-        if _TRITON_FP8 and ab.is_cuda:
-            hidden, h8, sh = _swiglu_fwd_with_fp8(ab)
-            out = _fp8_scaled_mm_prequant(h8, sh, w3, out_dtype=torch.bfloat16)
-        else:
-            hidden = swiglu_fwd(ab, True)  # noqa: FBT003
-            out = _fp8_mm_rowwise(hidden, w3, out_dtype=torch.bfloat16)
+        hidden, h8, sh = _swiglu_fwd_with_fp8(ab)
+        out = _fp8_scaled_mm_prequant(h8, sh, w3, out_dtype=torch.bfloat16)
         ctx.save_for_backward(x.bfloat16(), w12.bfloat16(), w3.bfloat16(), ab, hidden)
-        ffn_ctx = cast("_FFNCtx", ctx)
-        ffn_ctx.swiglu_fwd = swiglu_fwd
-        ffn_ctx.swiglu_bwd = swiglu_bwd
+        cast("_FFNCtx", ctx).swiglu_bwd = swiglu_bwd
         return out
 
     @staticmethod
     @override
     def backward(
         ctx: _AutogradCtx, *grad_outputs: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, None, None]:
+    ) -> tuple[Tensor, Tensor, Tensor, None]:
         ffn_ctx = cast("_FFNCtx", ctx)
         x16, w12_16, w3_16, ab, hidden = ctx.saved_tensors
         dy = grad_outputs[0]
@@ -386,7 +366,7 @@ class _FP8RationalFFN(torch.autograd.Function):  # pragma: no cover
         dx = _fp8_mm_rowwise(dab, w12_16.t(), out_dtype=torch.float32)
         dw12 = torch.mm(dab.t(), x16, out_dtype=torch.float32)
         dw3 = torch.mm(dy16.t(), hidden, out_dtype=torch.float32)
-        return dx, dw12, dw3, None, None
+        return dx, dw12, dw3, None
 
 
 def fp8_rational_ffn(
@@ -394,10 +374,7 @@ def fp8_rational_ffn(
     w12: Tensor,
     w3: Tensor,
     *,
-    swiglu_fwd: Callable[[Tensor, bool], Tensor],
     swiglu_bwd: Callable[[Tensor, Tensor, bool], Tensor],
 ) -> Tensor:  # pragma: no cover
     """Run Hopper rowwise-FP8 rational SwiGLU FFN on 2D `x: (M, d)`."""
-    return cast("Callable[..., Tensor]", _FP8RationalFFN.apply)(
-        x, w12, w3, swiglu_fwd, swiglu_bwd
-    )
+    return cast("Callable[..., Tensor]", _FP8RationalFFN.apply)(x, w12, w3, swiglu_bwd)

@@ -2,17 +2,15 @@ from __future__ import annotations
 
 import json
 import math
-from typing import TYPE_CHECKING, cast, final, override
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
-from torch import nn
 
 from aro.kernels import aro_runtime_mode
 from aro.models.aro_lm import (
     AROLanguageModel,
     AROLMConfig,
-    compute_lm_loss,
     lm_log_probs,
 )
 from aro.models.checkpoint import load_checkpoint
@@ -171,7 +169,7 @@ def test_sim_invariance_preserves_training_mode(*, eod_token_id: int | None) -> 
         assert model.training is training
 
 
-def test_aro_generate_and_lm_log_probs_cover_eval_train_and_logit_modules() -> None:
+def test_aro_generate_and_lm_log_probs_cover_eval_and_train() -> None:
     model = _tiny_aro(eod_token_id=0).float()
     prompt = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
 
@@ -193,33 +191,10 @@ def test_aro_generate_and_lm_log_probs_cover_eval_train_and_logit_modules() -> N
     )
     assert stoch_train.shape == (1, 6)
 
-    # lm_log_probs and compute_lm_loss work for both AROLanguageModel and raw-logit modules.
     _ = model.eval()
     aro_lp = lm_log_probs(model, prompt)
     with torch.no_grad():
         assert torch.equal(aro_lp, model.forward(prompt))
-
-    @final
-    class _LogitLM(nn.Module):
-        emb: nn.Embedding
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.emb = nn.Embedding(64, 16)
-
-        @override
-        def forward(self, ids: torch.Tensor) -> torch.Tensor:
-            return torch.nn.functional.embedding(ids, self.emb.weight)
-
-    raw_mod = _LogitLM()
-    raw_lp = lm_log_probs(raw_mod, prompt)
-    targets = torch.tensor([1, 2, 3, 4], dtype=torch.long)
-    torch.testing.assert_close(
-        compute_lm_loss(raw_lp.reshape(-1, 16), targets, already_log_probs=True),
-        compute_lm_loss(
-            raw_mod.forward(prompt).reshape(-1, 16), targets, already_log_probs=False
-        ),
-    )
 
 
 def _write_u32(path: Path, values: list[int]) -> None:
@@ -279,9 +254,7 @@ def test_packed_dev_nll_large_vocab_aro_matches_full_log_prob_loss() -> None:
         x = data[:-1].unsqueeze(0)
         y = data[1:].unsqueeze(0)
         log_probs = model.forward(x)
-        expected = compute_lm_loss(
-            log_probs.reshape(-1, 5000), y.reshape(-1), already_log_probs=True
-        )
+        expected = torch.nn.functional.nll_loss(log_probs.reshape(-1, 5000), y.reshape(-1))
     assert loss == pytest.approx(float(expected), rel=1e-5)
 
 

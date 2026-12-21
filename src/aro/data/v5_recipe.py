@@ -35,7 +35,6 @@ from aro.data.chat_format import (
 )
 from aro.data.scaling_corpus import PackedSplitStats, atomic_write_json
 from aro.data.v5_packer import (
-    V5_TARGETS_PER_FULL_BLOCK,
     V5_UPDATE_TOKENS,
     V5_UPDATES_PER_FULL_BLOCK,
     AtomicPlacement,
@@ -804,8 +803,7 @@ def verify_reader_order_prefix_composition(
             raise ValueError(
                 f"Prefix checkpoint {cp} is outside reachable update range [1, {total_updates}]"
             )
-    checkpoints = sorted(set(raw_cps))
-    cp_set = set(checkpoints)
+    cp_set = set(raw_cps)
     cum_by_src: dict[str, int] = {}
     cum_total = 0
     report: dict[str, dict[str, float]] = {}
@@ -1106,7 +1104,6 @@ __all__ = [
     "V5_SMOLTALK2_SPLITS",
     "V5_SOURCE_CAPABILITY_CLASS",
     "V5_SOURCE_REVISIONS",
-    "V5_TARGETS_PER_FULL_BLOCK",
     "V5_VOCAB_SIZE",
     "FeasibleQuotaPlan",
     "V5CorpusPreset",

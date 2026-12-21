@@ -24,12 +24,6 @@ if TYPE_CHECKING:
     from aro.spec_parsing import ModelKind
 
 
-def build_model(kind: str, cfg: Mapping[str, object]) -> AROLanguageModel:
-    """Instantiate an untrained ARO model from a serialized config, validated strictly."""
-    _ = parse_choice("model_kind", kind, MODEL_KINDS)
-    return AROLanguageModel(AROLMConfig.from_dict(cfg))
-
-
 @dataclass(frozen=True, slots=True)
 class LoadedCheckpoint:
     """A model restored in eval mode, its kind, and the full checkpoint payload."""
@@ -69,7 +63,9 @@ def load_checkpoint(
         raise ValueError("Checkpoint has no model_kind; pass kind explicitly")
     stored_kind: ModelKind = parse_choice("model_kind", raw_kind, MODEL_KINDS)
     state = cast("dict[str, Tensor]", payload["state_dict"])
-    model = build_model(stored_kind, cast("dict[str, object]", payload["model_cfg"]))
+    model = AROLanguageModel(
+        AROLMConfig.from_dict(cast("dict[str, object]", payload["model_cfg"]))
+    )
     target_dtype = _stored_float_dtype(state) if dtype is None else dtype
     model = model.to(device=torch.device(device), dtype=target_dtype)
     _ = model.load_state_dict(state, strict=True)

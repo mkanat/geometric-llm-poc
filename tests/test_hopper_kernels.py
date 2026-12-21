@@ -12,7 +12,7 @@ import torch
 from aro import _hopper_fp8, _triton_attn, _triton_geom, _triton_ops, kernels  # noqa: PLC2701
 from aro.geometry import (
     alg_gap_nll,
-    alg_gap_weights_and_min,
+    alg_gap_weights,
     channel_pairwise_dist_sq,
     random_orthogonal,
     safe_sqrt,
@@ -116,7 +116,7 @@ def _staged_flash_ref(  # noqa: PLR0914
         (None, None)
     ]
     d2 = torch.where(valid, sem + time + ls * scalar, 0.0)
-    alpha, _ = alg_gap_weights_and_min(
+    alpha = alg_gap_weights(
         d2, b, log2_power=log2_power, mask=valid, assume_nonempty_rows=True
     )
     s_agg = alpha @ sv_f
@@ -1086,7 +1086,7 @@ def test_hopper_staged_matches_reference(  # noqa: PLR0914
         grad[:, :, 101:] = 0
 
     def run() -> tuple[Tensor, ...]:
-        out = _triton_ops.launch_flash_alg_attn_fwd(args, log2_power=4)
+        out = _triton_ops.launch_flash_alg_attn_fwd_cached(args, log2_power=4)
         back = _triton_ops.launch_flash_alg_attn_bwd(
             (*args, *out),
             (grads[0], grads[1], grads[2], grads[3]),
@@ -1122,7 +1122,7 @@ def test_hopper_staged_matches_reference(  # noqa: PLR0914
         torch.zeros((), device=dev),
     )
     ref_back = torch.autograd.grad(ref_loss, ref_args)
-    for a, e in zip((*chunked[:4], *chunked[5:]), (*ref_out, *ref_back), strict=True):
+    for a, e in zip((*chunked[:4], *chunked[7:]), (*ref_out, *ref_back), strict=True):
         err = (a.float() - e.float()).square().sum().sqrt()
         ref_norm = e.float().square().sum().sqrt()
         assert err <= 0.015 * ref_norm + 1e-4
@@ -1273,7 +1273,7 @@ def test_packed_staged_attention_kernel() -> None:
         h * 3,
         h,
     )
-    out = _triton_ops.launch_flash_alg_attn_fwd(
+    out = _triton_ops.launch_flash_alg_attn_fwd_cached(
         args,
         log2_power=4,
         starts=starts,
@@ -1292,7 +1292,7 @@ def test_packed_staged_attention_kernel() -> None:
     assert torch.count_nonzero(back[5][:, :, cut:]) > 0
     for t in (u, q, k, sv, vec):
         t[:, :, :cut] = 1
-    changed = _triton_ops.launch_flash_alg_attn_fwd(
+    changed = _triton_ops.launch_flash_alg_attn_fwd_cached(
         args,
         log2_power=4,
         starts=starts,

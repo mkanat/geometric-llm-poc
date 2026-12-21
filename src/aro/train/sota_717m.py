@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Literal
 
 from aro.models.aro_lm import AROLMConfig
+from aro.spec_parsing import parse_choice
 from aro.train.distributed import parse_modal_gpu_count
 from aro.train.scaling_runner import ScalingJobSpec
 
@@ -188,12 +189,11 @@ def resolve_717m_preset(
     if preset not in PRESET_TO_ARCH_SCHED:
         raise ValueError(f"Unsupported preset {preset!r}; expected {tuple(PRESET_TO_ARCH_SCHED)}")
     default_arch, sched_name = PRESET_TO_ARCH_SCHED[preset]
-    if arch_override:
-        if arch_override not in ARCH_717M_SPECS:
-            raise ValueError(f"Unsupported arch {arch_override!r}; expected {tuple(ARCH_717M_SPECS)}")
-        arch_name: Arch717MName = arch_override  # type: ignore[assignment]
-    else:
-        arch_name = default_arch
+    arch_name: Arch717MName = (
+        parse_choice("arch", arch_override, tuple(ARCH_717M_SPECS))
+        if arch_override
+        else default_arch
+    )
     return ARCH_717M_SPECS[arch_name], SCHEDULE_717M_SPECS[sched_name]
 
 

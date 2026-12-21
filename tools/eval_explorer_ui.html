@@ -257,6 +257,7 @@
           <label class="muted">Top-K: <input id="pgTopK" type="number" min="1" max="200" value="40" style="width:64px;" /></label>
           <label class="muted">Seed: <input id="pgSeed" type="number" value="42" style="width:72px;" /></label>
           <button id="pgRunBtn" class="primary">Generate</button>
+          <button id="pgStopBtn" class="hidden" style="border-color:rgba(248,113,113,0.6); color:var(--bad);">Stop</button>
           <button id="pgRandSeedBtn">New Seed</button>
         </div>
         <div class="row">
@@ -411,50 +412,127 @@ function setPgPreset(name) {
   if (QUICK_PROMPTS[name]) document.getElementById('pgPrompt').value = QUICK_PROMPTS[name];
 }
 
+let pgAbortController = null;
+
+function stopPlayground() {
+  if (pgAbortController) {
+    pgAbortController.abort();
+    pgAbortController = null;
+  }
+}
+
 async function runPlayground() {
+  stopPlayground();
   const btn = document.getElementById('pgRunBtn');
+  const stopBtn = document.getElementById('pgStopBtn');
   const status = document.getElementById('pgStatus');
+  const wrap = document.getElementById('pgOutputWrap');
   const modelSel = document.getElementById('pgModel').value;
+  const promptText = document.getElementById('pgPrompt').value;
+  const MODEL_META = {
+    aro717: ['ARO 717.9M @ 7B (c8 v5)', '#34d399'],
+    aro: ['ARO 150.6M @ 3B (v4)', 'var(--aro)'],
+    olmo3: ['OLMo 3 151.0M @ 3B (v4)', 'var(--olmo)'],
+  };
+
+  pgAbortController = new AbortController();
   btn.disabled = true;
-  status.textContent = 'Generating on CPU... (first run loads checkpoint into RAM)';
-  try {
-    const res = await apiPost('/api/generate', {
-      model: modelSel,
-      prompt: document.getElementById('pgPrompt').value,
-      max_new_tokens: Number(document.getElementById('pgTokens').value),
-      temperature: Number(document.getElementById('pgTemp').value),
-      top_k: Number(document.getElementById('pgTopK').value),
-      seed: Number(document.getElementById('pgSeed').value),
-      chat_mode: document.getElementById('pgChatMode').checked,
-    });
-    const panels = [];
-    const stats = [];
-    for (const [k, label, col] of [
-      ['aro717', 'ARO 717.9M @ 7B (c8 v5)', '#34d399'],
-      ['aro', 'ARO 150.6M @ 3B (v4)', 'var(--aro)'],
-      ['olmo3', 'OLMo 3 151.0M @ 3B (v4)', 'var(--olmo)'],
-    ]) {
-      if (!res[k]) continue;
-      const r = res[k];
-      const stopLbl = r.stop_token_id === 2 ? '&lt;|im_end|&gt;' : '&lt;|eod|&gt;';
-      const eodBadge = r.stopped_on_eod ? `<span class="badge b-good">stopped on ${stopLbl}</span>` : '';
-      panels.push(`<div class="subpanel">
-        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-          <strong style="color:${col};">${label}</strong>
-          <span class="mono muted">${eodBadge} ${r.tokens} tok · ${r.elapsed_s}s (${r.tok_per_s} tok/s)</span>
-        </div>
-        <div class="gen-text"><span class="gen-prompt-part">${esc(res.prompt)}</span><span class="gen-cont-part">${esc(r.completion)}</span></div>
-      </div>`);
-      stats.push(`${k.toUpperCase()}: ${r.tok_per_s} tok/s`);
-    }
-    const wrap = document.getElementById('pgOutputWrap');
-    wrap.innerHTML = panels.join('');
+  stopBtn.classList.remove('hidden');
+  status.textContent = 'Starting stream... (first run loads checkpoint into RAM)';
+  const stats = {};
+  const panelEls = {};
+
+  function ensurePanel(modelKey, promptStr) {
+    if (panelEls[modelKey]) return panelEls[modelKey];
+    const [label, col] = MODEL_META[modelKey] || [modelKey, 'var(--text)'];
+    const div = document.createElement('div');
+    div.className = 'subpanel';
+    div.innerHTML = `<div class="row" style="justify-content:space-between; margin-bottom:6px;">
+        <strong style="color:${col};">${label}</strong>
+        <span class="mono muted pg-meta">loading...</span>
+      </div>
+      <div class="gen-text"><span class="gen-prompt-part">${esc(promptStr)}</span><span class="gen-cont-part"></span><span class="pg-cursor" style="opacity:0.7;">▋</span></div>`;
+    wrap.appendChild(div);
     wrap.classList.remove('hidden');
-    status.textContent = 'Done — ' + stats.join(' · ');
+    panelEls[modelKey] = {
+      meta: div.querySelector('.pg-meta'),
+      cont: div.querySelector('.gen-cont-part'),
+      cursor: div.querySelector('.pg-cursor'),
+    };
+    return panelEls[modelKey];
+  }
+
+  try {
+    wrap.innerHTML = '';
+    const resp = await fetch('/api/generate_stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: pgAbortController.signal,
+      body: JSON.stringify({
+        model: modelSel,
+        prompt: promptText,
+        max_new_tokens: Number(document.getElementById('pgTokens').value),
+        temperature: Number(document.getElementById('pgTemp').value),
+        top_k: Number(document.getElementById('pgTopK').value),
+        seed: Number(document.getElementById('pgSeed').value),
+        chat_mode: document.getElementById('pgChatMode').checked,
+      }),
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(await resp.text());
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let curPrompt = promptText;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const ev = JSON.parse(trimmed);
+        if (ev.event === 'error') throw new Error(ev.error || 'Stream error');
+        if (ev.event === 'start') {
+          curPrompt = ev.prompt || promptText;
+          for (const m of ev.models || []) ensurePanel(m, curPrompt);
+        } else if (ev.event === 'model_start') {
+          const p = ensurePanel(ev.model, curPrompt);
+          p.meta.textContent = 'prefilling...';
+          status.textContent = `Streaming ${ev.model.toUpperCase()}...`;
+        } else if (ev.event === 'token') {
+          const p = ensurePanel(ev.model, curPrompt);
+          p.cont.textContent = ev.completion || '';
+          p.meta.textContent = `${ev.tokens} tok · ${ev.elapsed_s}s (${ev.tok_per_s} tok/s)`;
+          stats[ev.model] = `${ev.model.toUpperCase()}: ${ev.tok_per_s} tok/s`;
+          status.textContent = 'Streaming — ' + Object.values(stats).join(' · ');
+        } else if (ev.event === 'model_done') {
+          const p = ensurePanel(ev.model, curPrompt);
+          p.cont.textContent = ev.completion || '';
+          p.cursor.style.display = 'none';
+          const stopLbl = ev.stop_token_id === 2 ? '&lt;|im_end|&gt;' : '&lt;|eod|&gt;';
+          const eodBadge = ev.stopped_on_eod ? `<span class="badge b-good">stopped on ${stopLbl}</span> ` : '';
+          p.meta.innerHTML = `${eodBadge}${ev.tokens} tok · ${ev.elapsed_s}s (${ev.tok_per_s} tok/s)`;
+          stats[ev.model] = `${ev.model.toUpperCase()}: ${ev.tok_per_s} tok/s`;
+        } else if (ev.event === 'done') {
+          status.textContent = 'Done — ' + Object.values(stats).join(' · ');
+        }
+      }
+    }
   } catch (err) {
-    status.textContent = 'Error: ' + err.message;
+    for (const p of Object.values(panelEls)) p.cursor.style.display = 'none';
+    if (err.name === 'AbortError') {
+      status.textContent = 'Stopped — ' + (Object.values(stats).join(' · ') || 'cancelled');
+    } else {
+      status.textContent = 'Error: ' + err.message;
+    }
   } finally {
+    pgAbortController = null;
     btn.disabled = false;
+    stopBtn.classList.add('hidden');
   }
 }
 
@@ -609,6 +687,7 @@ function bindControls() {
   document.getElementById('nextPage2').onclick = goNext;
   document.getElementById('exportAuditBtn').onclick = () => { window.location.href = '/api/export_audit'; };
   document.getElementById('pgRunBtn').onclick = runPlayground;
+  document.getElementById('pgStopBtn').onclick = stopPlayground;
   document.getElementById('pgRandSeedBtn').onclick = () => {
     document.getElementById('pgSeed').value = String(Math.floor(Math.random() * 1000000));
     runPlayground();

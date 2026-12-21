@@ -55,15 +55,23 @@ _UNIT_NAMES: dict[str, str] = {
     "gal": "gallons",
 }
 
-_INVENTORY: dict[str, dict[str, int | float | str]] = {
-    "SKU-101": {"name": "Hex Bolt M8", "stock": 420, "unit_price": 0.35, "warehouse": "west"},
-    "SKU-204": {"name": "Thermal Paste 4g", "stock": 85, "unit_price": 7.50, "warehouse": "central"},
-    "SKU-309": {"name": "USB-C Cable 2m", "stock": 190, "unit_price": 12.00, "warehouse": "east"},
-    "SKU-415": {"name": "NVMe Heatsink", "stock": 47, "unit_price": 14.25, "warehouse": "west"},
-    "SKU-522": {"name": "Copper Washer Pack", "stock": 610, "unit_price": 4.80, "warehouse": "north"},
-    "SKU-633": {"name": "DIN Rail 1m", "stock": 130, "unit_price": 9.40, "warehouse": "central"},
-    "SKU-748": {"name": "Fan Splitter 4-Way", "stock": 215, "unit_price": 6.20, "warehouse": "east"},
-    "SKU-855": {"name": "Silicone O-Ring Kit", "stock": 94, "unit_price": 11.75, "warehouse": "north"},
+@dataclass(frozen=True, slots=True)
+class _InventoryItem:
+    name: str
+    stock: int
+    unit_price: float
+    warehouse: str
+
+
+_INVENTORY: dict[str, _InventoryItem] = {
+    "SKU-101": _InventoryItem(name="Hex Bolt M8", stock=420, unit_price=0.35, warehouse="west"),
+    "SKU-204": _InventoryItem(name="Thermal Paste 4g", stock=85, unit_price=7.50, warehouse="central"),
+    "SKU-309": _InventoryItem(name="USB-C Cable 2m", stock=190, unit_price=12.00, warehouse="east"),
+    "SKU-415": _InventoryItem(name="NVMe Heatsink", stock=47, unit_price=14.25, warehouse="west"),
+    "SKU-522": _InventoryItem(name="Copper Washer Pack", stock=610, unit_price=4.80, warehouse="north"),
+    "SKU-633": _InventoryItem(name="DIN Rail 1m", stock=130, unit_price=9.40, warehouse="central"),
+    "SKU-748": _InventoryItem(name="Fan Splitter 4-Way", stock=215, unit_price=6.20, warehouse="east"),
+    "SKU-855": _InventoryItem(name="Silicone O-Ring Kit", stock=94, unit_price=11.75, warehouse="north"),
 }
 
 _CALENDAR_BUSY: dict[str, tuple[tuple[str, str], ...]] = {
@@ -179,10 +187,10 @@ def _exec_inventory(sku: str) -> dict[str, JsonValue]:
         return {"error": f"unknown sku {sku}"}
     return {
         "sku": sku.upper(),
-        "name": str(item["name"]),
-        "stock": int(item["stock"]),
-        "unit_price": float(item["unit_price"]),
-        "warehouse": str(item["warehouse"]),
+        "name": item.name,
+        "stock": item.stock,
+        "unit_price": item.unit_price,
+        "warehouse": item.warehouse,
     }
 
 
@@ -218,18 +226,6 @@ def _pick_tools(rng: random.Random, primary: tuple[ToolDeclaration, ...]) -> tup
     return tuple(chosen)
 
 
-def _as_float(val: JsonValue) -> float:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return float(val)
-    raise TypeError(f"Expected numeric JsonValue, got {type(val).__name__}")
-
-
-def _as_int(val: JsonValue) -> int:
-    if isinstance(val, int) and not isinstance(val, bool):
-        return val
-    raise TypeError(f"Expected int JsonValue, got {type(val).__name__}")
-
-
 def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
     family_idx = idx % 5
     sys_text = rng.choice(_SYSTEM_PROMPTS)
@@ -253,16 +249,16 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
         sku = rng.choice(list(_INVENTORY.keys()))
         qty = rng.randint(2, 15)
         args = {"sku": sku}
+        item = _INVENTORY[sku]
         res = _exec_inventory(sku)
-        unit_p = _as_float(res["unit_price"])
-        cost = round(unit_p * qty, 2)
+        cost = round(item.unit_price * qty, 2)
         prompts = (
             f"Check stock and total cost for {qty} units of {sku}.{marker_note}",
             f"What is the warehouse stock for {sku}, and how much do {qty} cost?{marker_note}",
         )
         ans = (
-            f"{sku} ({res['name']}) has {res['stock']} units in the {res['warehouse']} warehouse "
-            f"at ${unit_p:.2f} each, so {qty} units cost ${cost:.2f}."
+            f"{sku} ({item.name}) has {item.stock} units in the {item.warehouse} warehouse "
+            f"at ${item.unit_price:.2f} each, so {qty} units cost ${cost:.2f}."
         )
         call = ToolCall(id="c0", name="lookup_inventory", arguments=args)
         resp = ToolResponse(id="c0", name="lookup_inventory", content=res)
@@ -272,9 +268,7 @@ def _make_single_call(rng: random.Random, idx: int) -> LocalToolExample:
         date = rng.choice(list(_CALENDAR_BUSY.keys()))
         args = {"date": date}
         res = _exec_calendar(date)
-        busy_list = res["busy"]
-        assert isinstance(busy_list, list)  # noqa: S101
-        slots = ", ".join(f"{pair[0]}-{pair[1]}" for pair in busy_list if isinstance(pair, list))
+        slots = ", ".join(f"{s}-{e}" for s, e in _CALENDAR_BUSY[date])
         prompts = (
             f"When am I busy on {date}?{marker_note}",
             f"List my scheduled meetings for {date}.{marker_note}",
@@ -341,15 +335,16 @@ def _make_multi_call(rng: random.Random, idx: int) -> LocalToolExample:
     sys_text = rng.choice(_SYSTEM_PROMPTS)
     if idx % 2 == 0:
         skus = rng.sample(list(_INVENTORY.keys()), 2)
+        item0 = _INVENTORY[skus[0]]
+        item1 = _INVENTORY[skus[1]]
         c0 = ToolCall(id="c0", name="lookup_inventory", arguments={"sku": skus[0]})
         c1 = ToolCall(id="c1", name="lookup_inventory", arguments={"sku": skus[1]})
         r0 = ToolResponse(id="c0", name="lookup_inventory", content=_exec_inventory(skus[0]))
         r1 = ToolResponse(id="c1", name="lookup_inventory", content=_exec_inventory(skus[1]))
-        assert isinstance(r0.content, dict) and isinstance(r1.content, dict)  # noqa: S101
-        total_stock = _as_int(r0.content["stock"]) + _as_int(r1.content["stock"])
+        total_stock = item0.stock + item1.stock
         ans = (
-            f"{skus[0]} has {r0.content['stock']} units (${r0.content['unit_price']:.2f}) and "
-            f"{skus[1]} has {r1.content['stock']} units (${r1.content['unit_price']:.2f}), "
+            f"{skus[0]} has {item0.stock} units (${item0.unit_price:.2f}) and "
+            f"{skus[1]} has {item1.stock} units (${item1.unit_price:.2f}), "
             f"for {total_stock} combined units."
         )
         conv = ChatConversation(
@@ -378,13 +373,13 @@ def _make_multi_call(rng: random.Random, idx: int) -> LocalToolExample:
         ToolResponse(id=f"c{i}", name="lookup_inventory", content=_exec_inventory(s))
         for i, s in enumerate(skus)
     )
-    prices = [_as_float(r.content["unit_price"]) for r in resps1 if isinstance(r.content, dict)]
+    prices = [_INVENTORY[s].unit_price for s in skus]
     c_stats = ToolCall(id="c3", name="summarize_numbers", arguments={"values": list(prices)})
-    r_stats = ToolResponse(id="c3", name="summarize_numbers", content=_exec_stats(prices))
-    assert isinstance(r_stats.content, dict)  # noqa: S101
+    stats_res = _exec_stats(prices)
+    r_stats = ToolResponse(id="c3", name="summarize_numbers", content=stats_res)
     ans = (
-        f"The unit prices for {', '.join(skus)} average ${r_stats.content['mean']:.2f} "
-        f"(min ${r_stats.content['min']:.2f}, max ${r_stats.content['max']:.2f})."
+        f"The unit prices for {', '.join(skus)} average ${stats_res['mean']:.2f} "
+        f"(min ${stats_res['min']:.2f}, max ${stats_res['max']:.2f})."
     )
     conv = ChatConversation(
         turns=(
@@ -555,9 +550,9 @@ def _make_recoverable_error(rng: random.Random, idx: int) -> LocalToolExample:
     bad_sku = f"SKU-9{idx % 90 + 10}"
     c0 = ToolCall(id="c0", name="lookup_inventory", arguments={"sku": bad_sku})
     r0 = ToolResponse(id="c0", name="lookup_inventory", content=_exec_inventory(bad_sku))
+    item = _INVENTORY[real_sku]
     c1 = ToolCall(id="c1", name="lookup_inventory", arguments={"sku": real_sku})
     r1 = ToolResponse(id="c1", name="lookup_inventory", content=_exec_inventory(real_sku))
-    assert isinstance(r1.content, dict)  # noqa: S101
     conv = ChatConversation(
         turns=(
             ChatTurn(role="system", content=sys_text, tools=_pick_tools(rng, (_DECL_INVENTORY,))),
@@ -573,8 +568,8 @@ def _make_recoverable_error(rng: random.Random, idx: int) -> LocalToolExample:
                 role="assistant",
                 content=(
                     f"{bad_sku} was not found in inventory. The fallback {real_sku} "
-                    f"({r1.content['name']}) has {r1.content['stock']} units at "
-                    f"${r1.content['unit_price']:.2f} each."
+                    f"({item.name}) has {item.stock} units at "
+                    f"${item.unit_price:.2f} each."
                 ),
             ),
         )

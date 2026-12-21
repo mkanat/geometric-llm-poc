@@ -40,11 +40,10 @@ from aro.data.scaling_corpus import (
     PackedSplitStats,
     atomic_write_json,
     collect_exact_utf8_byte_prefix,
+    decode_token_ids_to_bytes,
     load_verified_tokenizer,
-    require_eod_token_id,
     sha256_file,
     token_id_byte_table,
-    verify_byte_roundtrip_cases,
 )
 
 if TYPE_CHECKING:
@@ -652,6 +651,18 @@ def _anchor3_key(tokens: Sequence[str], start: int = 0) -> str:
     return f"{tokens[start]} {tokens[start + 1]} {tokens[start + 2]}"
 
 
+def _build_anchor_index(
+    exact: Mapping[str, str], anchor_len: int
+) -> dict[str, list[tuple[str, str]]]:
+    key_fn = _anchor2_key if anchor_len == 2 else _anchor3_key
+    index: dict[str, list[tuple[str, str]]] = {}
+    for pat, task_name in exact.items():
+        toks = pat.split()
+        if len(toks) >= anchor_len:
+            index.setdefault(key_fn(toks), []).append((f" {pat} ", task_name))
+    return index
+
+
 def _match_short_ac_or_anchor(
     norm: str,
     ac: _RustAhoCorasick | None,
@@ -782,12 +793,32 @@ class BenchmarkFirewall:
         self._ac_dirty = False
         self._short_ac = _try_build_rust_ac([f" {p} " for p in self._short_exact])
         self._short_ac_tasks = tuple(self._short_exact.values())
+        self._short_by_anchor3 = (
+            _build_anchor_index(self._short_exact, 3)
+            if self._short_ac is None and self._short_exact
+            else {}
+        )
         self._short_pair_ac = _try_build_rust_ac([f" {p} " for p in self._short_pair_exact])
         self._short_pair_ac_tasks = tuple(self._short_pair_exact.values())
+        self._short_pair_by_anchor2 = (
+            _build_anchor_index(self._short_pair_exact, 2)
+            if self._short_pair_ac is None and self._short_pair_exact
+            else {}
+        )
         self._math_ac = _try_build_rust_ac([f" {p} " for p in self._math_exact])
         self._math_ac_tasks = tuple(self._math_exact.values())
+        self._math_by_anchor3 = (
+            _build_anchor_index(self._math_exact, 3)
+            if self._math_ac is None and self._math_exact
+            else {}
+        )
         self._code_ac = _try_build_rust_ac([f" {p} " for p in self._code_exact])
         self._code_ac_tasks = tuple(self._code_exact.values())
+        self._code_by_anchor3 = (
+            _build_anchor_index(self._code_exact, 3)
+            if self._code_ac is None and self._code_exact
+            else {}
+        )
 
     def add_benchmark_texts(self, task_name: str, texts: Iterable[str]) -> int:
         """Index benchmark prompts/choices/passages under `task_name` with stride-1 13-grams.
@@ -808,9 +839,6 @@ class BenchmarkFirewall:
                 if len(words) >= 6:
                     if norm not in self._short_exact:
                         self._short_exact[norm] = task_name
-                        self._short_by_anchor3.setdefault(_anchor3_key(words), []).append(
-                            (f" {norm} ", task_name)
-                        )
                         self._ac_dirty = True
                     count += 1
                     self.indexed_spans += 1
@@ -848,15 +876,9 @@ class BenchmarkFirewall:
             elif len(words) >= 6:
                 if norm not in self._short_exact:
                     self._short_exact[norm] = task_name
-                    self._short_by_anchor3.setdefault(_anchor3_key(words), []).append(
-                        (f" {norm} ", task_name)
-                    )
                     self._ac_dirty = True
             elif norm not in self._short_pair_exact:
                 self._short_pair_exact[norm] = task_name
-                self._short_pair_by_anchor2.setdefault(_anchor2_key(words), []).append(
-                    (f" {norm} ", task_name)
-                )
                 self._ac_dirty = True
             count += 1
             self.indexed_spans += 1
@@ -880,9 +902,6 @@ class BenchmarkFirewall:
             if len(toks_m) >= 8:
                 if norm_m not in self._math_exact:
                     self._math_exact[norm_m] = task_name
-                    self._math_by_anchor3.setdefault(_anchor3_key(toks_m), []).append(
-                        (f" {norm_m} ", task_name)
-                    )
                     self._ac_dirty = True
                 added += 1
                 self.indexed_spans += 1
@@ -894,9 +913,6 @@ class BenchmarkFirewall:
             if len(toks_c) >= 10:
                 if norm_c not in self._code_exact:
                     self._code_exact[norm_c] = task_name
-                    self._code_by_anchor3.setdefault(_anchor3_key(toks_c), []).append(
-                        (f" {norm_c} ", task_name)
-                    )
                     self._ac_dirty = True
                 added += 1
                 self.indexed_spans += 1
@@ -972,30 +988,13 @@ class BenchmarkFirewall:
         fw._ngram_task = cast("NDArray[np.uint16]", np.load(task_path, mmap_mode="r", allow_pickle=False))
         if not (fw._ngram_hi.size == fw._ngram_lo.size == fw._ngram_task.size == int(cast("int", meta["indexed_ngrams"]))):
             raise ValueError("Firewall n-gram array lengths disagree with metadata")
-        for pat, task_name in cast("Mapping[str, str]", meta["short_exact"]).items():
-            fw._short_exact[pat] = task_name
-            toks = pat.split()
-            if len(toks) >= 3:
-                fw._short_by_anchor3.setdefault(_anchor3_key(toks), []).append((f" {pat} ", task_name))
-        for pat, task_name in cast("Mapping[str, str]", meta.get("short_pair_exact", {})).items():
-            fw._short_pair_exact[pat] = task_name
-            toks = pat.split()
-            if len(toks) >= 2:
-                fw._short_pair_by_anchor2.setdefault(_anchor2_key(toks), []).append((f" {pat} ", task_name))
+        fw._short_exact = dict(cast("Mapping[str, str]", meta["short_exact"]))
+        fw._short_pair_exact = dict(cast("Mapping[str, str]", meta.get("short_pair_exact", {})))
         fw.indexed_spans = int(cast("int", meta.get("indexed_spans", 0)))
         fw.discarded_spans = int(cast("int", meta.get("discarded_spans", 0)))
-        for pat, task_name in cast("Mapping[str, str]", meta["math_exact"]).items():
-            fw._math_exact[pat] = task_name
-            toks = pat.split()
-            if len(toks) >= 3:
-                fw._math_by_anchor3.setdefault(_anchor3_key(toks), []).append((f" {pat} ", task_name))
-        for pat, task_name in cast("Mapping[str, str]", meta["code_exact"]).items():
-            fw._code_exact[pat] = task_name
-            toks = pat.split()
-            if len(toks) >= 3:
-                fw._code_by_anchor3.setdefault(_anchor3_key(toks), []).append((f" {pat} ", task_name))
+        fw._math_exact = dict(cast("Mapping[str, str]", meta["math_exact"]))
+        fw._code_exact = dict(cast("Mapping[str, str]", meta["code_exact"]))
         fw._ngrams_dirty = False
-        fw._ac_dirty = True
         fw._compile_ac()
         return fw
 
@@ -1005,11 +1004,10 @@ class BenchmarkFirewall:
         self._ngram_lo = np.empty(0, dtype=np.uint64)
         self._ngram_task = np.empty(0, dtype=np.uint16)
 
-    def _record_hits(self, tasks: Sequence[str]) -> str:
+    def _record_hits(self, tasks: Sequence[str]) -> None:
         self.rejected_docs += 1
         for task_name in tasks:
             self.rejections_by_task[task_name] = self.rejections_by_task.get(task_name, 0) + 1
-        return tasks[0]
 
     def match_all_tasks(self, text: str) -> tuple[str, ...]:
         """Return all contaminating task names matched in `text`, recording hits once per task."""
@@ -1097,7 +1095,7 @@ class BenchmarkFirewall:
                 _add,
             )
         if matched:
-            _ = self._record_hits(matched)
+            self._record_hits(matched)
         return tuple(matched)
 
     def match_task(self, text: str) -> str | None:
@@ -1154,6 +1152,20 @@ class ExactDocDeduplicator:
         key = text if preserve_code_format else _WS_RE.sub(" ", text.strip().lower())
         return hashlib.blake2b(key.encode("utf-8"), digest_size=16).digest()
 
+    def accept_digest(self, digest: bytes, *, url_digest: bytes | None = None) -> bool:
+        """Accept precomputed 16-byte content (and optional canonical-URL) digests."""
+        self.seen_docs += 1
+        if digest in self._content_hashes:
+            self.dropped_content += 1
+            return False
+        if url_digest is not None:
+            if url_digest in self._url_hashes:
+                self.dropped_url += 1
+                return False
+            self._url_hashes.add(url_digest)
+        self._content_hashes.add(digest)
+        return True
+
     def accept(
         self,
         text: str,
@@ -1162,21 +1174,17 @@ class ExactDocDeduplicator:
         preserve_code_format: bool = False,
     ) -> tuple[bool, bytes]:
         """Return `(accepted, cluster_digest)`; drops exact content or canonical URL duplicates."""
-        self.seen_docs += 1
         digest = self.content_digest(text, preserve_code_format=preserve_code_format)
         if digest in self._content_hashes:
+            self.seen_docs += 1
             self.dropped_content += 1
             return False, digest
+        u_digest: bytes | None = None
         if url:
             canon = canonicalize_url(url)
             if canon:
                 u_digest = hashlib.blake2b(canon.encode("utf-8"), digest_size=16).digest()
-                if u_digest in self._url_hashes:
-                    self.dropped_url += 1
-                    return False, digest
-                self._url_hashes.add(u_digest)
-        self._content_hashes.add(digest)
-        return True, digest
+        return self.accept_digest(digest, url_digest=u_digest), digest
 
 
 @dataclass(frozen=True, slots=True)
@@ -1215,30 +1223,27 @@ class SotaTokenizerReport:
         )
 
 
-def _verify_sota_tokenizer_properties(tok: Tokenizer, special_tokens: tuple[str, ...]) -> int:
+def _verify_sota_tokenizer_properties(
+    tok: Tokenizer,
+    special_tokens: tuple[str, ...],
+    byte_table: Sequence[bytes],
+    byte_lengths: Sequence[int],
+) -> int:
     """Verify exact byte round-trip, individual digit splitting, and literal special strings."""
     n_spec = len(special_tokens)
-    for idx, sp in enumerate(special_tokens):
-        tid = tok.token_to_id(sp)
-        if tid != idx:
-            raise ValueError(f"Expected special token {sp!r} at id {idx}, got {tid}")
     # Verify individual digit splitting: "2026" must never merge into multi-digit tokens.
     digit_enc = tok.encode("0123456789 2026 3.14159", add_special_tokens=False)
     for token_str in digit_enc.tokens:
         digits_in_tok = sum(ch.isdigit() for ch in token_str)
         if digits_in_tok > 1:
             raise ValueError(f"Expected individual digit splitting, got multi-digit token {token_str!r}")
-    # Verify lossless round-trip on supplementary Unicode, combining marks, control chars, and ALL
-    # special strings individually, adjacent, and embedded in JSON (zero IDs < n_spec allowed!).
-    clean_special_ids = set(range(n_spec))
-    byte_table = token_id_byte_table(tok, special_ids=clean_special_ids)
-    byte_lengths = tuple(len(b) for b in byte_table)
     zero_byte_ids = [idx for idx, bl in enumerate(byte_lengths) if bl == 0]
     if zero_byte_ids != list(range(n_spec)):
         raise ValueError(
             f"Expected exactly {n_spec} zero-byte special IDs 0..{n_spec - 1}, got {zero_byte_ids[:10]}"
         )
-    eod_id = require_eod_token_id(tok)
+    # Verify lossless round-trip on supplementary Unicode, combining marks, control chars, and ALL
+    # special strings individually, adjacent, and embedded in JSON (zero IDs < n_spec allowed!).
     extra_probes: list[str] = [
         "Unicode supplementary plane \U00040000 and emoji 🚀",
         "Combining marks cafe\u0301 and Zalgo a\u0300\u0301\u0302 preserved",
@@ -1249,19 +1254,16 @@ def _verify_sota_tokenizer_properties(tok: Tokenizer, special_tokens: tuple[str,
         "    def fib(n: int) -> int:\n        return n if n < 2 else fib(n - 1) + fib(n - 2)\n",
         *[f"prefix {sp} suffix" for sp in special_tokens],
     ]
-    failures = verify_byte_roundtrip_cases(
-        tok,
-        extra_probes,
-        eod_id=eod_id,
-        byte_table=byte_table,
-        byte_lengths=byte_lengths,
-    )
-    if failures:
-        raise RuntimeError(f"Tokenizer round-trip verification failed on: {failures!r}")
     for probe in extra_probes:
         ids = tok.encode(probe, add_special_tokens=False).ids
         if any(tid < n_spec for tid in ids):
             raise RuntimeError(f"Literal probe leaked special control ID (< {n_spec}): {probe[:60]!r}")
+        raw_expected = probe.encode("utf-8")
+        if (
+            decode_token_ids_to_bytes(ids, byte_table) != raw_expected
+            or sum(byte_lengths[tid] for tid in ids) != len(raw_expected)
+        ):
+            raise RuntimeError(f"Tokenizer round-trip verification failed on: {probe[:60]!r}")
     return len(extra_probes)
 
 
@@ -1315,17 +1317,15 @@ def train_sota_byte_bpe(
         loaded = load_verified_tokenizer(
             tok_tmp,
             expected_vocab_size=vocab_size if require_exact_vocab else None,
-            expected_eod_id=0,
+            expected_eod_id=SOTA_EOD_TOKEN_ID,
             expected_special_tokens=special_tokens,
         )
-        eod_id = require_eod_token_id(loaded)
-        checked_probes = _verify_sota_tokenizer_properties(loaded, special_tokens)
-
-        special_ids = set(range(len(special_tokens)))
-        byte_table = token_id_byte_table(loaded, special_ids=special_ids)
-        if require_exact_vocab and len(byte_table) != vocab_size:
-            raise ValueError(f"Realized vocab size {len(byte_table)} != required {vocab_size}")
-        byte_lengths = np.asarray([len(b) for b in byte_table], dtype=np.uint16)
+        byte_table = token_id_byte_table(loaded, special_ids=set(range(len(special_tokens))))
+        byte_lengths_list = [len(b) for b in byte_table]
+        checked_probes = _verify_sota_tokenizer_properties(
+            loaded, special_tokens, byte_table, byte_lengths_list
+        )
+        byte_lengths = np.asarray(byte_lengths_list, dtype=np.uint16)
         _ = byte_tmp.write_bytes(byte_lengths.tobytes())
         os.replace(tok_tmp, tok_path)
         os.replace(byte_tmp, byte_table_path)
@@ -1341,7 +1341,7 @@ def train_sota_byte_bpe(
         byte_table_path=str(byte_table_path),
         byte_table_sha256=sha256_file(byte_table_path),
         vocab_size=len(byte_table),
-        eod_token_id=eod_id,
+        eod_token_id=SOTA_EOD_TOKEN_ID,
         special_tokens=special_tokens,
         fit_utf8_bytes=used_bytes,
         fit_docs=len(selected),

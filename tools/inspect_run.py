@@ -1,7 +1,7 @@
 """Agent-oriented training telemetry & health inspector for ARO scaling runs.
 
 Reads local or Modal (`aro-runs`) lightweight JSON/JSONL telemetry artifacts (`telemetry.json`,
-`metrics.jsonl`, `result_latest.json`, `failures/*.json`) without touching large checkpoints,
+`metrics.jsonl`, `segment_result.json`, `failures/*.json`) without touching large checkpoints,
 evaluates automated anomaly checks, computes local BPB scaling slopes and ETA/cost forecasts,
 and supports multi-run sweep comparisons.
 
@@ -36,8 +36,10 @@ def _load_json(path: Path) -> dict[str, object] | None:
         return None
 
 
-def _load_metrics_history(run_dir: Path) -> list[dict[str, object]]:
-    """Load deduplicated, step-ordered eval history from `metrics.jsonl` or `result_latest.json`."""
+def _load_metrics_history(
+    run_dir: Path, res_latest: dict[str, object] | None = None
+) -> list[dict[str, object]]:
+    """Load deduplicated, step-ordered eval history from `metrics.jsonl` or `segment_result.json`."""
     by_step: dict[int, dict[str, object]] = {}
     jsonl_path = run_dir / "metrics.jsonl"
     if jsonl_path.is_file():
@@ -52,7 +54,6 @@ def _load_metrics_history(run_dir: Path) -> list[dict[str, object]]:
             if isinstance(rec, dict) and "step" in rec:
                 rec_d = cast("dict[str, object]", rec)
                 by_step[int(cast("int", rec_d["step"]))] = rec_d
-    res_latest = _load_json(run_dir / "segment_result.json") or _load_json(run_dir / "result_latest.json")
     if res_latest is not None and isinstance(res_latest.get("history"), list):
         for item in cast("list[object]", res_latest["history"]):
             if isinstance(item, dict) and "step" in item:
@@ -84,15 +85,24 @@ def _local_bpb_slope(history: list[dict[str, object]]) -> float | None:
 def summarize_run_dir(run_dir: Path, *, gpu_count: int = 4) -> dict[str, object]:  # noqa: PLR0912, PLR0914, PLR0915
     """Summarize telemetry, scaling slope, ETA/cost, and health alerts for one run directory."""
     tel = _load_json(run_dir / "telemetry.json")
-    res_latest = _load_json(run_dir / "segment_result.json") or _load_json(run_dir / "result_latest.json")
-    history = _load_metrics_history(run_dir)
+    res_latest = _load_json(run_dir / "segment_result.json")
+    history = _load_metrics_history(run_dir, res_latest)
     failures_dir = run_dir / "failures"
     failures: list[dict[str, object]] = []
     if failures_dir.is_dir():
         for fp in sorted(failures_dir.glob("*.json")):
             fdoc = _load_json(fp)
             if fdoc is not None:
-                failures.append({"file": fp.name, **{k: fdoc.get(k) for k in ("status", "error", "step") if k in fdoc}})
+                failures.append(
+                    {
+                        "file": fp.name,
+                        **{
+                            k: fdoc[k]
+                            for k in ("error_type", "error_message", "last_step_reached", "attempt_id")
+                            if k in fdoc
+                        },
+                    }
+                )
 
     run_name = run_dir.name
     if tel is not None and isinstance(tel.get("run_name"), str):

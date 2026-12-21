@@ -194,7 +194,6 @@ def test_compiled_backbone_and_compiled_decode_parity() -> None:
         ref_lps = lm_log_probs(model, ids)
 
     session = build_eval_session(model, compile_backbone=True)
-    assert session is not None
     assert (
         float(
             (session.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])
@@ -273,8 +272,6 @@ def test_static_session_validation_errors() -> None:
     _, state = session.prefill(torch.tensor([[1, 2]]), max_capacity=2)
     with pytest.raises(ValueError, match="capacity"):
         _ = session.decode_step_points(torch.tensor([[3]]), state)
-
-    assert build_eval_session(object(), compile_backbone=False) is None
 
 
 _EOD = 31

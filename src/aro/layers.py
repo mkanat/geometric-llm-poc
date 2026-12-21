@@ -38,7 +38,6 @@ from aro.geometry import (
 )
 from aro.kernels import (
     can_use_flash_alg_attn_shapes,
-    can_use_geom_block_fusion,
     document_center,
     document_distances,
     fast_hopper_enabled,
@@ -431,8 +430,7 @@ class MetricGapAttention(nn.Module):
         batch, _hm, seq_len, _, _ = u.shape
         r_pos = self.compute_role_shifts(frame_axes, work_dtype)
         u_w = u.to(work_dtype)
-        u_anchor = anchor_to_starts(u_w, eff_starts, time_dim=2).detach()
-        u_rel = (u_w - u_anchor).flatten(-2)
+        u_rel = u_w.flatten(-2)
         u_sq = u_rel.square().sum(dim=-1)
         r_sq = (r_pos * r_pos).sum(dim=(-2, -1)).unsqueeze(-1)
         proj = (u_w * r_pos).sum(dim=(-2, -1))
@@ -768,9 +766,7 @@ class GeometricEquivariantBlock(nn.Module):
         """Apply the geometric + scalar FFN given pre-centered channels `vc = x - mu`."""
         work_dtype = work_float_dtype(x.dtype)
         s_normed, dg1, dg2 = self.scalar_branch.gate_offsets(s, work_dtype)
-        if w_12 is None and can_use_geom_block_fusion(
-            x, num_ch=self.num_ch, hid_ch=self.hid_ch, dim_n=int(x.shape[-1])
-        ):  # pragma: no cover
+        if w_12 is None:
             fused = try_fused_geom_equiv_block(
                 x,
                 vc,
@@ -778,7 +774,7 @@ class GeometricEquivariantBlock(nn.Module):
                 (self.g1_w, self.g1_b, self.g2_w, self.res_alpha_vec),
                 (dg1.squeeze(-1), dg2.squeeze(-1)),
             )
-            if fused is not None:
+            if fused is not None:  # pragma: no cover
                 x_out, cos_theta, nu = fused
                 return x_out, self.scalar_branch.update(s, s_normed, cos_theta, nu)
 

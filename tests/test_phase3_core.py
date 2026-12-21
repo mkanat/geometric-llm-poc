@@ -15,7 +15,7 @@ from aro.data.scaling_corpus import (
     byte_level_unicode_to_byte,
     collect_exact_utf8_byte_prefix,
     decode_token_ids_to_bytes,
-    load_phase3_tokenizer,
+    load_verified_tokenizer,
     require_eod_token_id,
     token_id_byte_table,
     token_utf8_byte_lengths,
@@ -24,9 +24,9 @@ from aro.data.scaling_corpus import (
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, configure_highest_precision, seed_all
 from aro.train.train_lm import (
-    FINEWEB_BLOCK_ZERO,
     BlockManifest,
     CudaGraphStepRunner,
+    StridedBlock,
     StridedBlockReader,
     measure_sim_invariance_breakdown,
     next_strided_packed_batch,
@@ -35,8 +35,6 @@ from tests.invariant_checks import measure_causal_leakage
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from aro.train.train_lm import StridedBlock
 
 
 def test_exact_utf8_byte_prefix_never_splits_characters() -> None:
@@ -70,7 +68,7 @@ def test_phase3_tokenizer_byte_exact_roundtrip_and_literal_eod(tmp_path: Path) -
     trained.save(str(tok_path))
     assert sorted(byte_level_unicode_to_byte().values()) == list(range(256))
 
-    tok = load_phase3_tokenizer(tok_path)
+    tok = load_verified_tokenizer(tok_path)
     assert require_eod_token_id(tok) == 0
     btab = token_id_byte_table(tok)
     byte_lens = token_utf8_byte_lengths(tok)
@@ -214,21 +212,6 @@ def test_sim_invariance_reports_nonfinite_transforms_as_infinite_error(
     assert math.isinf(sim_nan.max_error)
 
 
-def test_strided_manifest_schedule() -> None:
-    b = FINEWEB_BLOCK_ZERO
-    assert b.usable_updates == 48_828
-    assert (
-        b.schedule_sha256(14_650)
-        == "0497f008ec83f7f5ccbd1d55bdc9e4bc46800a552902aa132c70db0137344709"
-    )
-    assert (
-        b.schedule_sha256(43_950)
-        == "a60782e945ccde27897d04a75092ad008ed6f05460dbe5c9202e6f83f0912d29"
-    )
-    with pytest.raises(ValueError, match="wrap"):
-        _ = b.schedule_sha256(48_829)
-
-
 def _make_blocks(tmp_path: Path) -> tuple[list[StridedBlock], list[torch.Tensor]]:
     blocks: list[StridedBlock] = []
     data: list[torch.Tensor] = []
@@ -239,11 +222,15 @@ def _make_blocks(tmp_path: Path) -> tuple[list[StridedBlock], list[torch.Tensor]
         name = f"train{i}.bin"
         _ = (tmp_path / name).write_bytes(raw)
         blocks.append(
-            replace(
-                FINEWEB_BLOCK_ZERO,
+            StridedBlock(
                 block_id=i,
                 filename=name,
                 binary_sha256=hashlib.sha256(raw).hexdigest(),
+                tokenizer_sha256="a" * 64,
+                byte_table_sha256="b" * 64,
+                source_revision="rev0",
+                document_provenance="test-corpus",
+                deduplication="none",
                 token_count=count,
                 streams=4,
                 seq_len=4,
@@ -253,14 +240,10 @@ def _make_blocks(tmp_path: Path) -> tuple[list[StridedBlock], list[torch.Tensor]
     return blocks, data
 
 
-def test_strided_manifest_append(tmp_path: Path) -> None:
+def test_strided_manifest_blocks_and_validation(tmp_path: Path) -> None:
     blocks, data = _make_blocks(tmp_path)
-    original = BlockManifest((blocks[0],))
-    prefix = StridedBlockReader(tmp_path, original).checkpoint(5)
-    extended = original.append(blocks[1])
+    extended = BlockManifest(tuple(blocks))
     reader = StridedBlockReader(tmp_path, extended)
-    assert reader.checkpoint(5) == prefix
-    assert len(original.blocks) == 1
     for i in range(10):
         block_id, local = (0, i) if i < 6 else (1, i - 6)
         assert extended.locate(i) == (block_id, local)
@@ -272,9 +255,9 @@ def test_strided_manifest_append(tmp_path: Path) -> None:
         with pytest.raises(IndexError):
             _ = reader.batch(invalid)
     with pytest.raises(ValueError, match="chain"):
-        _ = original.append(replace(blocks[1], previous_manifest_sha256=None))
+        _ = BlockManifest((blocks[0], replace(blocks[1], previous_manifest_sha256=None)))
     with pytest.raises(ValueError, match="tokenizer"):
-        _ = original.append(replace(blocks[1], tokenizer_sha256="f" * 64))
+        _ = BlockManifest((blocks[0], replace(blocks[1], tokenizer_sha256="f" * 64)))
     _ = (tmp_path / blocks[1].filename).write_bytes(bytes(136))
     with pytest.raises(ValueError, match="SHA-256"):
         _ = StridedBlockReader(tmp_path, extended).batch(6)
@@ -282,50 +265,7 @@ def test_strided_manifest_append(tmp_path: Path) -> None:
     _ = (tmp_path / blocks[1].filename).write_bytes(invalid_boundary)
     bad = replace(blocks[1], binary_sha256=hashlib.sha256(invalid_boundary).hexdigest())
     with pytest.raises(ValueError, match="EOD"):
-        _ = StridedBlockReader(tmp_path, original.append(bad)).batch(6)
-
-
-@pytest.mark.parametrize(
-    ("start", "end", "factor"), [(0, 6, 1), (1, 5, 2), (2, 6, 4), (6, 10, 2)]
-)
-def test_long_context_preserves_original_streams(
-    tmp_path: Path, start: int, end: int, factor: int
-) -> None:
-    blocks, _ = _make_blocks(tmp_path)
-    reader = StridedBlockReader(tmp_path, BlockManifest(tuple(blocks)))
-    for base in range(start, end, factor):
-        expected = [reader.batch(i) for i in range(base, base + factor)]
-        actual = [
-            reader.long_context_batch(
-                i, start_update=start, end_update=end, seq_len=4 * factor
-            )
-            for i in reversed(range(base, base + factor))
-        ]
-        for x, y in actual:
-            assert x.shape == y.shape == (4 // factor, 4 * factor)
-            assert torch.equal(x[:, 1:], y[:, :-1])
-        for col in (0, 1):
-            original = torch.cat([pair[col] for pair in expected], dim=1)
-            longer = torch.cat([pair[col] for pair in reversed(actual)])
-            assert torch.equal(original, longer)
-
-
-def test_long_context_rejects_partial_groups_and_cross_block_reads(
-    tmp_path: Path,
-) -> None:
-    blocks, _ = _make_blocks(tmp_path)
-    reader = StridedBlockReader(tmp_path, BlockManifest(tuple(blocks)))
-    for length in (0, 6, 12, 32):
-        with pytest.raises(ValueError, match="complete groups"):
-            _ = reader.long_context_batch(
-                1, start_update=1, end_update=5, seq_len=length
-            )
-    with pytest.raises(ValueError, match="complete groups"):
-        _ = reader.long_context_batch(1, start_update=1, end_update=4, seq_len=8)
-    with pytest.raises(ValueError, match="block boundary"):
-        _ = reader.long_context_batch(5, start_update=4, end_update=8, seq_len=8)
-    with pytest.raises(IndexError, match="interval"):
-        _ = reader.long_context_batch(5, start_update=1, end_update=5, seq_len=8)
+        _ = StridedBlockReader(tmp_path, BlockManifest((blocks[0], bad))).batch(6)
 
 
 def test_graph_step_runner_rejects_nonpositive_accumulation() -> None:

@@ -164,8 +164,8 @@ def test_packed_hopper_tile_boundary() -> None:
     starts = torch.zeros(1, length, device=_DEVICE, dtype=torch.long)
     starts[:, cut:] = cut
 
-    def forward() -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        return ops.launch_flash_alg_attn_fwd(
+    def forward() -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        return ops.launch_flash_alg_attn_fwd_cached(
             args,
             log2_power=4,
             starts=starts,

@@ -132,11 +132,25 @@ def canonical_cap_cluster_key(
 
 @dataclass(frozen=True, slots=True)
 class StagedCandidate:
-    """One side-effect-free staged record candidate with its content and cluster digests."""
+    """One side-effect-free staged record candidate with its content, cluster, and rendered digests."""
 
     record: PackableRecord
     content_digest: bytes
     group_digest: bytes
+    rendered_digest: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HeldOutDigestSummary:
+    """All held-out content, group, and rendered digests collected in one pass over staged shards."""
+
+    held_content: set[bytes]
+    held_groups: set[bytes]
+    held_rendered: set[bytes]
+    staged_eval_content: set[bytes]
+    staged_eval_rendered: set[bytes]
+    dev_eval_groups: set[bytes]
+    final_eval_groups: set[bytes]
 
 
 def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
@@ -154,7 +168,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
     start_shard: int = 0,
     start_doc: int = 0,
     cursor_out: list[int] | None = None,
-) -> Iterator[StagedCandidate]:
+) -> Generator[StagedCandidate]:
     """Enumerate staged records strictly side-effect-free (never mutates `blocked_*`).
 
     Closes each memory-mapped shard explicitly in a `finally:` block so no open mmap handles
@@ -174,7 +188,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
         group_file = sdir / "group_digests.bin"
         groups = group_file.read_bytes() if group_file.is_file() else digests
         rend_file = sdir / "rendered_digests.bin"
-        rendered = rend_file.read_bytes() if (blocked_rendered is not None and rend_file.is_file()) else None
+        rendered = rend_file.read_bytes() if (rend_file.is_file() and rend_file.stat().st_size > 0) else None
         splits = (sdir / "splits.u8").read_bytes()
         kinds = (sdir / "kinds.u8").read_bytes()
         tokens_mm = np.memmap(sdir / "tokens.u16", dtype="<u2", mode="r")
@@ -217,6 +231,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
                     ),
                     content_digest=d_digest,
                     group_digest=g_digest,
+                    rendered_digest=r_digest,
                 )
         finally:
             close_mm = getattr(getattr(tokens_mm, "_mmap", None), "close", None)
@@ -227,33 +242,60 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
         cursor_out[1] = 0
 
 
-def collect_held_out_digests(stage_dirs: Sequence[Path]) -> tuple[set[bytes], set[bytes]]:
-    """Collect ALL non-train (`dev`, `final`, `long`) content & group digests including overflow files."""
+def collect_held_out_summary(stage_dirs: Sequence[Path]) -> HeldOutDigestSummary:
+    """Collect all non-train content, group, and rendered digests (including overflows) in one disk pass."""
     held_content: set[bytes] = set()
     held_groups: set[bytes] = set()
+    held_rendered: set[bytes] = set()
+    staged_eval_content: set[bytes] = set()
+    staged_eval_rendered: set[bytes] = set()
+    dev_eval_groups: set[bytes] = set()
+    final_eval_groups: set[bytes] = set()
     for sdir in stage_dirs:
-        len_file = sdir / "lengths.u32"
-        if len_file.is_file() and len_file.stat().st_size > 0:
-            digests = (sdir / "digests.bin").read_bytes()
-            group_file = sdir / "group_digests.bin"
-            groups = group_file.read_bytes() if group_file.is_file() else digests
-            splits = (sdir / "splits.u8").read_bytes()
+        splits_f = sdir / "splits.u8"
+        if splits_f.is_file() and splits_f.stat().st_size > 0:
+            splits = splits_f.read_bytes()
+            digests_f = sdir / "digests.bin"
+            digests = digests_f.read_bytes() if (digests_f.is_file() and digests_f.stat().st_size > 0) else None
+            group_f = sdir / "group_digests.bin"
+            groups = (
+                group_f.read_bytes()
+                if (group_f.is_file() and group_f.stat().st_size > 0)
+                else digests
+            )
+            rend_f = sdir / "rendered_digests.bin"
+            rendered = rend_f.read_bytes() if (rend_f.is_file() and rend_f.stat().st_size > 0) else None
             for idx, sp_code in enumerate(splits):
-                if U8_TO_SPLIT[sp_code] != "train":
-                    held_content.add(digests[idx * 16 : (idx + 1) * 16])
-                    held_groups.add(groups[idx * 16 : (idx + 1) * 16])
-        # Also include excess held-out records that were skipped after meeting eval quotas (`P0-G`).
-        ov_c = sdir / "overflow_held_content.bin"
-        if ov_c.is_file() and ov_c.stat().st_size > 0:
-            raw_c = ov_c.read_bytes()
-            for off in range(0, len(raw_c), 16):
-                held_content.add(raw_c[off : off + 16])
-        ov_g = sdir / "overflow_held_groups.bin"
-        if ov_g.is_file() and ov_g.stat().st_size > 0:
-            raw_g = ov_g.read_bytes()
-            for off in range(0, len(raw_g), 16):
-                held_groups.add(raw_g[off : off + 16])
-    return held_content, held_groups
+                if sp_code == 0:
+                    continue
+                off = idx * 16
+                if digests is not None:
+                    c_b = digests[off : off + 16]
+                    held_content.add(c_b)
+                    staged_eval_content.add(c_b)
+                if groups is not None:
+                    g_b = groups[off : off + 16]
+                    held_groups.add(g_b)
+                    if sp_code == 1:
+                        dev_eval_groups.add(g_b)
+                    elif sp_code == 2:
+                        final_eval_groups.add(g_b)
+                if rendered is not None:
+                    r_b = rendered[off : off + 16]
+                    held_rendered.add(r_b)
+                    staged_eval_rendered.add(r_b)
+        held_content.update(load_digest_set(sdir / "overflow_held_content.bin"))
+        held_groups.update(load_digest_set(sdir / "overflow_held_groups.bin"))
+        held_rendered.update(load_digest_set(sdir / "overflow_held_rendered.bin"))
+    return HeldOutDigestSummary(
+        held_content=held_content,
+        held_groups=held_groups,
+        held_rendered=held_rendered,
+        staged_eval_content=staged_eval_content,
+        staged_eval_rendered=staged_eval_rendered,
+        dev_eval_groups=dev_eval_groups,
+        final_eval_groups=final_eval_groups,
+    )
 
 
 def load_digest_set(path: Path) -> set[bytes]:
@@ -285,29 +327,10 @@ def rendered_conv_digest(conv: ChatConversation) -> bytes:
     return ExactDocDeduplicator.content_digest(conv_firewall_text(conv), preserve_code_format=False)
 
 
-def rendered_token_ids_digest(body_ids: Sequence[int]) -> bytes:
+def rendered_token_ids_digest(body_ids: Sequence[int] | np.ndarray) -> bytes:
     """Return a canonical 16-byte BLAKE2b digest of a derived token sequence (FIM or clipped raw) (`P0-4`)."""
     arr = np.asarray(body_ids, dtype="<u2")
     return hashlib.blake2b(arr.tobytes(), digest_size=16).digest()
-
-
-def collect_held_out_rendered_digests(stage_dirs: Sequence[Path]) -> set[bytes]:
-    """Collect ALL non-train (`dev`, `final`, `long`) rendered payload digests including overflow files."""
-    held_rendered: set[bytes] = set()
-    for sdir in stage_dirs:
-        rend_f = sdir / "rendered_digests.bin"
-        if rend_f.is_file() and rend_f.stat().st_size > 0:
-            raw_r = rend_f.read_bytes()
-            splits = (sdir / "splits.u8").read_bytes()
-            for idx, sp_code in enumerate(splits):
-                if U8_TO_SPLIT[sp_code] != "train":
-                    held_rendered.add(raw_r[idx * 16 : (idx + 1) * 16])
-        ov_r = sdir / "overflow_held_rendered.bin"
-        if ov_r.is_file() and ov_r.stat().st_size > 0:
-            raw_ov = ov_r.read_bytes()
-            for off in range(0, len(raw_ov), 16):
-                held_rendered.add(raw_ov[off : off + 16])
-    return held_rendered
 
 
 def release_unused_filler(
@@ -629,9 +652,7 @@ def iter_staged_uncommitted(  # noqa: PLR0913
             )
             yield cand.record
     finally:
-        close_fn = getattr(cands, "close", None)
-        if callable(close_fn):
-            _ = close_fn()
+        cands.close()
 
 
 def release_uncommitted_record(
@@ -674,39 +695,6 @@ def commit_staged_record(
         blocked_groups.add(g_dig)
 
 
-def commit_iter_staged(  # noqa: PLR0913
-    stage_dirs: Sequence[Path],
-    source_name: str,
-    *,
-    blocked_content: set[bytes],
-    blocked_groups: set[bytes],
-    blocked_rendered: set[bytes] | None = None,
-    want_split: str = "train",
-    want_kind: str = "raw",
-    min_label_len: int = 2,
-    max_label_len: int | None = None,
-    atomic: bool = False,
-    dedup_group_on_commit: bool = False,
-) -> Generator[PackableRecord]:
-    """Yield staged records committing each yielded content digest (and optional URL group digest)."""
-    for cand in iter_staged_candidates(
-        stage_dirs,
-        source_name,
-        blocked_content=blocked_content,
-        blocked_groups=blocked_groups,
-        blocked_rendered=blocked_rendered,
-        want_split=want_split,
-        want_kind=want_kind,
-        min_label_len=min_label_len,
-        max_label_len=max_label_len,
-        atomic=atomic,
-    ):
-        blocked_content.add(cand.content_digest)
-        if dedup_group_on_commit and cand.group_digest != cand.content_digest:
-            blocked_groups.add(cand.group_digest)
-        yield cand.record
-
-
 def mix_raw_eval_docs_with_accounting(
     docs_by_src: Mapping[str, Sequence[np.ndarray]],
     ppm: Mapping[str, int],
@@ -730,28 +718,3 @@ def mix_raw_eval_docs_with_accounting(
             yield nxt
 
     return _gen(), realized
-
-
-def collect_exact_stratum_prefix(
-    texts: Iterable[str],
-    max_utf8_bytes: int,
-) -> tuple[list[str], int]:
-    """Trim one tokenizer-fit stratum independently to at most `max_utf8_bytes` exact UTF-8 bytes."""
-    out: list[str] = []
-    used = 0
-    for text in texts:
-        b = text.encode("utf-8")
-        if used + len(b) <= max_utf8_bytes:
-            out.append(text)
-            used += len(b)
-            if used == max_utf8_bytes:
-                break
-        else:
-            rem = max_utf8_bytes - used
-            if rem > 0:
-                clipped = b[:rem].decode("utf-8", errors="ignore")
-                if clipped:
-                    out.append(clipped)
-                    used += len(clipped.encode("utf-8"))
-            break
-    return out, used

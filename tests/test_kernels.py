@@ -677,7 +677,6 @@ def test_triton_geom_predicates_and_references_match_autograd() -> None:  # noqa
     assert not _triton_geom.can_use_channel_proj_triton(w[0], x)
     assert _triton_geom.can_use_anchor_project_uv_triton(x, w, 2, 2, 4, 1)
     assert not _triton_geom.can_use_anchor_project_uv_triton(x, w[0], 2, 2, 4, 1)
-    assert _triton_geom.triton_geom_available() is _triton_ops.triton_available()
 
     y_ref = _triton_geom.ref_channel_proj_fwd(w, x)
     gy = torch.randn_like(y_ref)

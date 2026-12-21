@@ -275,3 +275,36 @@ def test_fast_panel_matches_dense_bf16_operands() -> None:
         assert torch.isfinite(a).all()
         torch.testing.assert_close(a, b, atol=2e-6, rtol=0.009)
     torch.testing.assert_close(strict, panel(), atol=0, rtol=0)
+
+
+def test_packed_eod_suffix_action_loss_and_gradient_parity() -> None:
+    """Perturbing a packed prefix before EOD leaves suffix `forward_action_log_probs` & grads invariant."""
+    seed_all(521)
+    cfg = AROLMConfig(
+        vocab_size=32,
+        spatial_dim=4,
+        emergent_frame_dim=4,
+        num_channels=4,
+        scalar_dim=16,
+        n_heads=2,
+        n_layers=2,
+        eod_token_id=0,
+    )
+    m = AROLanguageModel(cfg).double()
+    ids_a = torch.tensor([[0, 5, 6, 7, 0, 12, 13, 14, 15], [0, 8, 9, 0, 0, 20, 21, 22, 23]])
+    ids_b = ids_a.clone()
+    ids_b[:, 1:4] = torch.tensor([[19, 18, 17], [11, 10, 0]])
+    x_a, y = ids_a[:, :-1], ids_a[:, 1:]
+    x_b = ids_b[:, :-1]
+    suffix_mask = torch.zeros_like(y, dtype=torch.bool)
+    suffix_mask[:, 4:] = True
+
+    lp_a = m.forward_action_log_probs(x_a, y, suffix_mask, chunk_size=3)
+    lp_b = m.forward_action_log_probs(x_b, y, suffix_mask, chunk_size=3)
+    torch.testing.assert_close(lp_a, lp_b, rtol=0.0, atol=1e-13)
+
+    params = tuple(m.parameters())
+    grad_a = torch.autograd.grad(-lp_a.sum(), params)
+    grad_b = torch.autograd.grad(-lp_b.sum(), params)
+    for ga, gb in zip(grad_a, grad_b, strict=True):
+        torch.testing.assert_close(ga, gb, rtol=1e-12, atol=1e-12)

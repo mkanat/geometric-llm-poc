@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import asdict
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from typing import cast
 
 import modal
 import pytest
@@ -12,11 +13,10 @@ import torch
 from torch import nn
 
 from aro.geometry import alg_gap_log_probs, alg_gap_nll
-from aro.models.aro_lm import AROLanguageModel, AROLMConfig, compute_lm_loss
-from aro.models.checkpoint import build_model, load_checkpoint
+from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     backward_loss,
-    configure_cpu_threads,
     configure_highest_precision,
     module_device,
     peak_vram_mib,
@@ -35,9 +35,6 @@ from aro.train.train_lm import (
     CudaGraphStepRunner,
     save_model_checkpoint,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_highest_precision_disables_tf32() -> None:
@@ -58,12 +55,6 @@ def test_device_and_dtype_helpers() -> None:
     assert module_device(nn.Identity()) == torch.device("cpu")
     assert module_device(nn.Linear(2, 2, dtype=torch.float64)) == torch.device("cpu")
     assert peak_vram_mib(torch.device("cpu")) == pytest.approx(0.0)
-
-    n_threads = torch.get_num_threads()
-    configure_cpu_threads(torch.device("cuda"), n_threads + 1)
-    assert torch.get_num_threads() == n_threads
-    configure_cpu_threads(torch.device("cpu"), n_threads)
-    assert torch.get_num_threads() == n_threads
 
 
 def test_seed_all_makes_global_sampling_reproducible() -> None:
@@ -96,7 +87,7 @@ def _tiny_aro_cfg(*, eod_token_id: int | None = 0) -> AROLMConfig:
 def test_checkpoint_roundtrip_dtype_and_validation(tmp_path: Path) -> None:
     seed_all(13)
     cfg = _tiny_aro_cfg()
-    model = build_model("aro", asdict(cfg)).to(dtype=torch.float64)
+    model = AROLanguageModel(cfg).to(dtype=torch.float64)
     ckpt = tmp_path / "tiny_fp64.pt"
     save_model_checkpoint(ckpt, model, model_kind="aro", precision="fp64")
 
@@ -200,9 +191,7 @@ def test_alg_gap_nll_matches_reference_loss_and_gradients() -> None:
     d2_ref = torch.tensor(d2_vals, dtype=torch.float64, requires_grad=True)
     gamma_ref = torch.tensor(8.5, dtype=torch.float64, requires_grad=True)
     lp_ref = alg_gap_log_probs(d2_ref, gamma_ref, log2_power=5)
-    loss_ref = compute_lm_loss(
-        lp_ref.reshape(-1, 4), targets.reshape(-1), already_log_probs=True
-    )
+    loss_ref = torch.nn.functional.nll_loss(lp_ref.reshape(-1, 4), targets.reshape(-1))
     g_d2_ref, g_gam_ref = torch.autograd.grad(loss_ref, (d2_ref, gamma_ref))
 
     d2_opt = torch.tensor(d2_vals, dtype=torch.float64, requires_grad=True)
@@ -226,11 +215,7 @@ def test_aro_lm_forward_loss_matches_forward_then_loss(
     if eod_token_id is not None:
         ids[(0, 2)] = eod_token_id
     tgt = torch.randint(0, 32, (2, 6), generator=torch.Generator().manual_seed(12))
-    l_ref = compute_lm_loss(
-        mod.forward(ids).reshape(-1, 32),
-        tgt.reshape(-1),
-        already_log_probs=True,
-    )
+    l_ref = torch.nn.functional.nll_loss(mod.forward(ids).reshape(-1, 32), tgt.reshape(-1))
     g_ref = torch.autograd.grad(l_ref, tuple(mod.parameters()))
     l_dir = mod.forward_loss(ids, tgt)
     g_dir = torch.autograd.grad(l_dir, tuple(mod.parameters()))
@@ -266,3 +251,41 @@ def test_cuda_graph_step_runner_matches_eager_step() -> None:
         assert (p_e.grad is None) == (p_g.grad is None)
         if p_e.grad is not None and p_g.grad is not None:
             assert torch.allclose(p_g.grad, p_e.grad, atol=1e-5)
+
+
+def test_posttrain_torchrun_worker_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`launch_torchrun_worker` enforces allowlist and dispatches allowlisted workers."""
+    from aro.train.modal_train import launch_torchrun_worker  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="Unsupported torchrun worker"):
+        _ = launch_torchrun_worker(
+            "os.system",
+            {},
+            world_size=2,
+            data_root=str(tmp_path),
+            output_root=str(tmp_path),
+            device_type="cpu",
+        )
+
+    seen_cmd: list[str] = []
+
+    def _fake_run(cmd: list[str], *, env: dict[str, str], check: bool) -> None:
+        assert check is True
+        assert "OMP_NUM_THREADS" in env
+        seen_cmd.extend(cmd)
+        out_p = Path(cmd[cmd.index("--result-out") + 1])
+        _ = out_p.write_text('{"ok": true}', encoding="utf-8")
+
+    monkeypatch.setattr("aro.train.modal_train.subprocess.run", _fake_run)
+    res = launch_torchrun_worker(
+        "aro.train.posttrain_worker",
+        {"stage": "sft"},
+        world_size=2,
+        data_root=str(tmp_path),
+        output_root=str(tmp_path),
+        device_type="cpu",
+    )
+    assert res["ok"] is True
+    assert "aro.train.posttrain_worker" in seen_cmd

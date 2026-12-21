@@ -301,7 +301,7 @@ def _verify_sota_v5_manifest(
     *,
     verify_train: bool,
     require_complete: bool,
-) -> str:
+) -> tuple[str, list[dict[str, object]]]:
     """Verify a `schema=='sota_v5'` release has its required files and matching SHA-256 digests."""
     if raw.get("schema") != "sota_v5":
         raise ValueError(f"Expected schema=='sota_v5', got {raw.get('schema')!r}")
@@ -329,7 +329,7 @@ def _verify_sota_v5_manifest(
                 raise ValueError(f"Size mismatch for {blk['filename']}")
             if sha256_file(bin_path) != str(blk["binary_sha256"]):
                 raise ValueError(f"Binary SHA-256 mismatch for {blk['filename']}")
-    return str(raw.get("manifest_root_sha256") or raw["recipe_sha256"])
+    return str(raw.get("manifest_root_sha256") or raw["recipe_sha256"]), blocks
 
 
 def _load_sharded_manifest(
@@ -338,19 +338,22 @@ def _load_sharded_manifest(
     phase: ShardedPhase,
     *,
     verified_root_sha: str | None = None,
-) -> PackedCorpusManifest:
+    blocks: list[dict[str, object]] | None = None,
+) -> tuple[PackedCorpusManifest, bool]:
     blocks_name = f"{phase}/blocks.json"
-    blocks = cast(
-        "list[dict[str, object]]",
-        json.loads((corpus_dir / blocks_name).read_text(encoding="utf-8")),
-    )
-    if not blocks:
-        raise ValueError(f"{blocks_name} lists no training blocks")
+    if blocks is None:
+        blocks = cast(
+            "list[dict[str, object]]",
+            json.loads((corpus_dir / blocks_name).read_text(encoding="utf-8")),
+        )
+        if not blocks:
+            raise ValueError(f"{blocks_name} lists no training blocks")
     long_docs_name = "eval/long_docs.json"
     recorded_long_sha = raw.get("long_docs_sha256")
+    has_recorded_long_sha = isinstance(recorded_long_sha, str) and bool(recorded_long_sha)
     long_docs_sha = (
         str(recorded_long_sha)
-        if isinstance(recorded_long_sha, str) and recorded_long_sha
+        if has_recorded_long_sha
         else sha256_file(corpus_dir / long_docs_name)
     )
     if verified_root_sha is not None:
@@ -362,29 +365,32 @@ def _load_sharded_manifest(
             if isinstance(recorded_root_sha, str) and recorded_root_sha
             else str(raw["recipe_sha256"])
         )
-    return PackedCorpusManifest(
-        corpus_name=f"{raw['preset_name']}_{phase}",
-        seq_len=int(str(blocks[0]["seq_len"])),
-        # Sharded corpora fix their data order in the block layout; 42 is the recorded seed.
-        seed=int(str(raw.get("seed", 42))),
-        tokenizer_sha256=str(raw["tokenizer_sha256"]),
-        eod_token_id=int(str(raw["eod_token_id"])),
-        vocab_size=int(str(raw["vocab_size"])),
-        token_dtype="uint16",  # noqa: S106
-        train=PackedSplitStats(
-            filename=blocks_name,
-            num_tokens=int(str(raw[f"{phase}_tokens"])),
-            num_utf8_bytes=int(str(raw[f"{phase}_utf8_bytes"])),
-            num_docs=0,  # not recorded for sharded splits
-            # Bind resume verification to the immutable corpus root (v5) or recipe hash (v4).
-            sha256=corpus_bind_sha,
+    return (
+        PackedCorpusManifest(
+            corpus_name=f"{raw['preset_name']}_{phase}",
+            seq_len=int(str(blocks[0]["seq_len"])),
+            # Sharded corpora fix their data order in the block layout; 42 is the recorded seed.
+            seed=int(str(raw.get("seed", 42))),
+            tokenizer_sha256=str(raw["tokenizer_sha256"]),
+            eod_token_id=int(str(raw["eod_token_id"])),
+            vocab_size=int(str(raw["vocab_size"])),
+            token_dtype="uint16",  # noqa: S106
+            train=PackedSplitStats(
+                filename=blocks_name,
+                num_tokens=int(str(raw[f"{phase}_tokens"])),
+                num_utf8_bytes=int(str(raw[f"{phase}_utf8_bytes"])),
+                num_docs=0,  # not recorded for sharded splits
+                # Bind resume verification to the immutable corpus root (v5) or recipe hash (v4).
+                sha256=corpus_bind_sha,
+            ),
+            dev=_parse_split_stats(cast("dict[str, object]", raw["dev_stats"]), prefix="eval/"),
+            final=_parse_split_stats(cast("dict[str, object]", raw["final_stats"]), prefix="eval/"),
+            long_docs_filename=long_docs_name,
+            long_docs_count=int(str(raw["long_eval_docs"])),
+            long_docs_sha256=long_docs_sha,
+            sharded=True,
         ),
-        dev=_parse_split_stats(cast("dict[str, object]", raw["dev_stats"]), prefix="eval/"),
-        final=_parse_split_stats(cast("dict[str, object]", raw["final_stats"]), prefix="eval/"),
-        long_docs_filename=long_docs_name,
-        long_docs_count=int(str(raw["long_eval_docs"])),
-        long_docs_sha256=long_docs_sha,
-        sharded=True,
+        has_recorded_long_sha,
     )
 
 
@@ -416,24 +422,25 @@ def verify_corpus_manifest(
         if is_v5:
             raise ValueError("sota_v5 release missing main/blocks.json")
         manifest = _load_monolithic_manifest(raw)
+        verify_long_docs = True
     else:
         resolved_phase: ShardedPhase = "main" if phase == "auto" else phase
-        verified_root = (
-            _verify_sota_v5_manifest(
+        verified_root: str | None = None
+        verified_blocks: list[dict[str, object]] | None = None
+        if is_v5:
+            verified_root, verified_blocks = _verify_sota_v5_manifest(
                 corpus_dir,
                 raw,
                 resolved_phase,
                 verify_train=verify_train,
                 require_complete=require_complete,
             )
-            if is_v5
-            else None
-        )
-        manifest = _load_sharded_manifest(
+        manifest, verify_long_docs = _load_sharded_manifest(
             corpus_dir,
             raw,
             resolved_phase,
             verified_root_sha=verified_root,
+            blocks=verified_blocks,
         )
     if manifest.token_dtype not in {"uint16", "uint32"}:
         raise ValueError("Unknown token dtype")
@@ -446,11 +453,12 @@ def verify_corpus_manifest(
     splits = (manifest.train, manifest.dev, manifest.final) if hash_train else (manifest.dev, manifest.final)
     for split in splits:
         _verify_split(corpus_dir, split, manifest.token_dtype)
-    long_actual = sha256_file(corpus_dir / manifest.long_docs_filename)
-    if long_actual != manifest.long_docs_sha256:
-        raise ValueError(
-            f"Checksum mismatch for {manifest.long_docs_filename}: {long_actual} != {manifest.long_docs_sha256}"
-        )
+    if verify_long_docs:
+        long_actual = sha256_file(corpus_dir / manifest.long_docs_filename)
+        if long_actual != manifest.long_docs_sha256:
+            raise ValueError(
+                f"Checksum mismatch for {manifest.long_docs_filename}: {long_actual} != {manifest.long_docs_sha256}"
+            )
     return manifest
 
 
@@ -587,11 +595,6 @@ def load_verified_tokenizer(
             if tid != idx:
                 raise ValueError(f"Tokenizer special token {sp!r} has ID {tid}, expected {idx}")
     return tok
-
-
-def load_phase3_tokenizer(path: Path) -> Tokenizer:
-    """Load a ByteLevel tokenizer with literal special-token encoding enabled."""
-    return load_verified_tokenizer(path)
 
 
 def collect_exact_utf8_byte_prefix(texts: Iterable[str], max_utf8_bytes: int) -> tuple[list[str], int]:

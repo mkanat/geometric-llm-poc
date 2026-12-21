@@ -143,7 +143,6 @@ def test_stage_b2_full_prefill_parity_and_retired_rejections() -> None:
     ):
         with pytest.raises(ValueError, match="Retired AROLMConfig key"):
             _ = AROLMConfig.from_dict({**base_d, **override})
-    assert build_eval_session(object(), compile_backbone=False) is None
 
 
 def test_stage_b2_static_session_log_prob_and_roundtrip(tmp_path: Path) -> None:
@@ -190,7 +189,6 @@ def test_stage_b2_compiled_static_session_parity() -> None:
     ids = torch.tensor([[2, 5, 5, 9, 1, 7, 3, 8]])
     ref_probs, ref_lps = _eager_probs_and_lps(model, ids)
     sess = build_eval_session(model, compile_backbone=True)
-    assert sess is not None
     assert (
         float(
             (sess.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])
@@ -288,3 +286,129 @@ def test_batched_eod_prefill_mixed_batch_and_stale_session_rejection() -> None:
             _ = StaticInferenceSession(model)
         with pytest.raises(RuntimeError, match="reference mode"):
             _ = fresh.forward_tail_probs(ids, n_tail=1)
+
+
+def test_tiled_prefill_fork_state_workspace_and_sample_actions() -> None:  # noqa: PLR0914, PLR0915
+    """Verify tiled prefill FP64 parity, EOD left-fill, fork independence, workspace staleness, and sample_actions."""
+    from dataclasses import replace  # noqa: PLC0415
+
+    from aro.inference import DecodeWorkspace, fork_state  # noqa: PLC0415
+
+    seed_all(941)
+    base_cfg = _make_stage_b2_static_configs()["sep_qk_alt"]
+    cfg = replace(base_cfg, eod_token_id=0, max_seq_len=32)
+    model = AROLanguageModel(cfg).double().eval()
+    sess = StaticInferenceSession(model)
+    ids = torch.tensor(
+        [
+            [0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            [0, 3, 4, 0, 7, 8, 9, 10, 11, 12, 13, 14],
+        ],
+        dtype=torch.long,
+    )
+    # 1. Tiled prefill (tile_size=4) matches untiled prefill & eager forward to <= 1e-12 in FP64!
+    pts_dense, st_dense = sess.prefill_points(ids[:, :10], max_capacity=14, tile_size=256)
+    pts_tiled, st_tiled = sess.prefill_points(ids[:, :10], max_capacity=14, tile_size=4)
+    torch.testing.assert_close(pts_tiled, pts_dense, atol=1e-12, rtol=1e-12)
+    for t in range(10, 12):
+        p_d = sess.decode_step_probs(ids[:, t : t + 1], st_dense)
+        p_t = sess.decode_step_probs(ids[:, t : t + 1], st_tiled)
+        torch.testing.assert_close(p_t, p_d, atol=1e-12, rtol=1e-12)
+
+    # 2. `fork_state` produces independent mutable rows (diverging tokens never corrupt sibling row).
+    _, base_st = sess.prefill_points(ids[:1, :4], max_capacity=10)
+    forked = fork_state(base_st, 2)
+    _ = sess.decode_step_probs(torch.tensor([[3], [7]], dtype=torch.long), forked)
+    p_after = sess.decode_step_probs(torch.tensor([[5], [5]], dtype=torch.long), forked)
+    ref0 = sess.forward_tail_probs(torch.cat([ids[:1, :4], torch.tensor([[3, 5]])], dim=1), n_tail=1).squeeze(1)
+    ref1 = sess.forward_tail_probs(torch.cat([ids[:1, :4], torch.tensor([[7, 5]])], dim=1), n_tail=1).squeeze(1)
+    torch.testing.assert_close(p_after[0:1], ref0, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(p_after[1:2], ref1, atol=1e-12, rtol=1e-12)
+
+    # 3. `sample_actions` with variable-length EOD left-fill + DecodeWorkspace + stale rejection.
+    ws = DecodeWorkspace(batch_size=4, capacity=10).bind(sess)
+    ab = sess.sample_actions(
+        [[5, 6, 7], [4, 5, 6, 7, 8, 9]],
+        max_new_tokens=4,
+        group_size=2,
+        temperature=1.0,
+        top_k=0,
+        seeds=[11, 22, 33, 44],
+        tile_size=3,
+        check_every=2,
+        workspace=ws,
+    )
+    assert len(ab.action_ids) == 4
+    assert ab.group_indices == (0, 0, 1, 1)
+    # First-token behavior log-prob matches exact teacher-forced `forward_action_log_probs`!
+    for row_i in range(4):
+        seq = (0, *ab.prompt_ids[row_i], *ab.action_ids[row_i])
+        seq_t = torch.tensor([seq], dtype=torch.long)
+        lp_tf = model.forward_action_log_probs(seq_t[:, :-1], seq_t[:, 1:], None)[0]
+        got_lp = lp_tf[len(ab.prompt_ids[row_i]) :]
+        torch.testing.assert_close(
+            got_lp, torch.tensor(ab.behavior_log_probs[row_i], dtype=torch.float64), atol=1e-11, rtol=1e-11
+        )
+
+    # Mutating weights invalidates bound DecodeWorkspace AND stale IncrementalDecodeState even after rebinding (#13)!
+    with torch.no_grad():
+        _ = model.log_gamma.add_(0.05)
+    with pytest.raises(RuntimeError, match="stale"):
+        ws.verify_fresh(sess)
+    with pytest.raises(RuntimeError, match="Model parameters changed"):
+        _ = sess.decode_step_points_fixed(torch.zeros((1, 1), dtype=torch.long), torch.zeros((1,), dtype=torch.long), base_st)
+    fresh_sess = StaticInferenceSession(model)
+    ws_rebound = DecodeWorkspace(1, 10).bind(fresh_sess)
+    with pytest.raises(RuntimeError, match="IncrementalDecodeState"):
+        _ = ws_rebound.step_points(fresh_sess, torch.zeros((1, 1), dtype=torch.long), base_st)
+
+    # `sample_actions` logs exact draw-distribution log-probs at T != 1, top_k > 0, and greedy T == 0 (#12)!
+    import copy  # noqa: PLC0415
+
+    p_toks = [[0, 5, 6, 7]]
+    ab_greedy = fresh_sess.sample_actions(p_toks, max_new_tokens=1, group_size=1, temperature=0.0, top_k=0)
+    assert ab_greedy.behavior_log_probs[0][0] == pytest.approx(0.0, abs=1e-12)
+    ab_t05 = fresh_sess.sample_actions(p_toks, max_new_tokens=1, group_size=1, temperature=0.5, top_k=0, seeds=[7])
+    m_t05 = copy.deepcopy(model)
+    with torch.no_grad():
+        target_gamma = 2.0 * fresh_sess.readout_gamma
+        _ = m_t05.log_gamma.copy_(target_gamma - 0.25 / target_gamma)
+    lp_t05 = StaticInferenceSession(m_t05).forward_tail_log_probs(
+        torch.tensor(p_toks, dtype=torch.long), n_tail=1
+    )[(0, 0)]
+    assert ab_t05.behavior_log_probs[0][0] == pytest.approx(float(lp_t05[ab_t05.action_ids[0][0]].item()), abs=1e-11)
+    ab_topk = fresh_sess.sample_actions(p_toks, max_new_tokens=1, group_size=1, temperature=1.0, top_k=4, seeds=[7])
+    raw_lp = fresh_sess.forward_tail_log_probs(torch.tensor(p_toks, dtype=torch.long), n_tail=1)[(0, 0)]
+    top_vals, top_idx = torch.topk(raw_lp, k=4, dim=-1)
+    top_lps = torch.log_softmax(top_vals, dim=-1)
+    chosen_tok = ab_topk.action_ids[0][0]
+    chosen_pos = int((top_idx == chosen_tok).nonzero(as_tuple=False)[(0, 0)].item())
+    assert ab_topk.behavior_log_probs[0][0] == pytest.approx(float(top_lps[chosen_pos].item()), abs=1e-11)
+
+    with pytest.raises(ValueError, match="repeats"):
+        _ = fork_state(base_st, 0)
+    with pytest.raises(ValueError, match="positive"):
+        _ = DecodeWorkspace(0, 8)
+    with pytest.raises(RuntimeError, match="not bound"):
+        DecodeWorkspace(2, 8).verify_fresh(sess)
+    # Test sample_actions guards + early stop path (`im_end` and `eod_error`).
+    ws_mismatch = DecodeWorkspace(2, 8).bind(fresh_sess)
+    _, fresh_st = fresh_sess.prefill_points(ids[:1, :4], max_capacity=10)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        _ = ws_mismatch.step_points(fresh_sess, torch.zeros((1, 1), dtype=torch.long), fresh_st)
+    with pytest.raises(ValueError, match="tile_size"):
+        _ = fresh_sess.prefill_points(ids[:, :4], max_capacity=8, tile_size=0)
+    with pytest.raises(ValueError, match="at least one prompt"):
+        _ = fresh_sess.sample_actions([], max_new_tokens=2)
+    with pytest.raises(ValueError, match="non-empty"):
+        _ = fresh_sess.sample_actions([[]], max_new_tokens=2)
+    with pytest.raises(ValueError, match="positive"):
+        _ = fresh_sess.sample_actions([[5, 6]], max_new_tokens=0)
+    with pytest.raises(ValueError, match="per-trajectory seeds"):
+        _ = fresh_sess.sample_actions([[5, 6]], max_new_tokens=2, group_size=2, seeds=[1])
+    with pytest.raises(ValueError, match="exceeds max_seq_len"):
+        _ = fresh_sess.sample_actions([[5] * 30], max_new_tokens=5)
+    no_eod_sess = StaticInferenceSession(AROLanguageModel(replace(cfg, eod_token_id=None)).eval())
+    with pytest.raises(ValueError, match="eod_token_id"):
+        _ = no_eod_sess.sample_actions([[5, 6], [5, 6, 7]], max_new_tokens=2)
+    _ = no_eod_sess.sample_actions([[5, 6], [7, 8]], max_new_tokens=2, group_size=1)

@@ -73,12 +73,12 @@ from aro.train.train_lm import (
     CudaGraphStepRunner,
     StridedBlockReader,
     WsdSchedule,
+    block_manifest_from_raw,
     build_step_microbatches,
     cpu_state_dict,
     eager_accum_step,
     exact_masked_text_bpb,
     is_wsd_constant_lr_step,
-    load_block_manifest,
     load_token_tensor,
     packed_dev_nll,
     save_model_checkpoint,
@@ -87,7 +87,7 @@ from aro.train.train_lm import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping, Sequence
     from pathlib import Path
 
     from torch import Tensor
@@ -604,7 +604,7 @@ def _model_cfg_compatible_for_transition(
     )
 
 
-def _validate_resume_lineage(  # noqa: PLR0912, PLR0914, PLR0915
+def _validate_resume_lineage(  # noqa: PLR0912
     raw: dict[str, object],
     spec: ScalingJobSpec,
     manifest: PackedCorpusManifest,
@@ -615,11 +615,6 @@ def _validate_resume_lineage(  # noqa: PLR0912, PLR0914, PLR0915
         raise ValueError("Resume checkpoint tokenizer_hash does not match corpus manifest")
     if str(raw["corpus_manifest_hash"]) != manifest.train.sha256:
         raise ValueError("Resume checkpoint corpus_manifest_hash does not match corpus manifest")
-    saved_reader = str(raw.get("batch_reader_mode", "contiguous"))
-    if saved_reader != spec.batch_reader_mode:
-        raise ValueError(
-            f"Resume checkpoint batch_reader_mode={saved_reader!r} != {spec.batch_reader_mode!r}"
-        )
 
     saved_model_cfg = raw.get("model_config")
     if saved_model_cfg is None or not isinstance(saved_model_cfg, dict):
@@ -649,6 +644,7 @@ def _validate_resume_lineage(  # noqa: PLR0912, PLR0914, PLR0915
     if not is_phase_transition and saved_spec.seq_len != spec.seq_len:
         raise ValueError(f"Resume checkpoint seq_len={saved_spec.seq_len} != current {spec.seq_len}")
     for field_name in (
+        "batch_reader_mode",
         "optimizer_mode",
         "precision",
         "fp8_mode",
@@ -730,15 +726,15 @@ def _restore_resume_state(
     *,
     preloaded_raw: dict[str, object] | None = None,
 ) -> tuple[int, int, int, int, list[TierALogEntry], int, int]:
-    raw = (
-        preloaded_raw
-        if preloaded_raw is not None
-        else cast(
+    if preloaded_raw is not None:
+        raw = preloaded_raw
+        resumed_step = int(str(raw["global_step"]))
+    else:
+        raw = cast(
             "dict[str, object]",
             torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True),
         )
-    )
-    resumed_step = _validate_resume_lineage(raw, spec, rt.manifest, rt.model.cfg)
+        resumed_step = _validate_resume_lineage(raw, spec, rt.manifest, rt.model.cfg)
     _ = rt.model.load_state_dict(cast("dict[str, Tensor]", raw["model_state"]))
     opt_state_raw = cast("dict[str, object]", raw["optimizer_state"])
     if rt.muon_sharder is not None:
@@ -800,6 +796,8 @@ class SegmentRuntime:
     block_reader: StridedBlockReader | None
     dev_data: Tensor
     dev_byte_lengths: tuple[int, ...] | None
+    dev_byte_table_sha256: str | None
+    replay_prefix: list[int] | None
     manifest: PackedCorpusManifest
     dev: torch.device
     gpu_actual: str
@@ -831,10 +829,8 @@ def scaling_numerics_scope(spec: ScalingJobSpec, dev: torch.device) -> Generator
 def build_production_loss_fn(
     model: AROLanguageModel,
     spec: ScalingJobSpec,
-    dev: torch.device,
 ) -> Callable[[Tensor, Tensor], Tensor]:
     """Compile `model` once when `spec.use_compile` is set and return its direct `(xb, yb) -> loss`."""
-    _ = dev
     if spec.use_compile:
         model.compile_backbone_layers()
     return model.forward_loss
@@ -865,12 +861,41 @@ def capture_production_graph(  # noqa: PLR0913
     return None
 
 
+def _open_sharded_corpus(
+    corpus_dir: Path,
+    manifest: PackedCorpusManifest,
+    spec: ScalingJobSpec,
+) -> tuple[StridedBlockReader, list[int]]:
+    if spec.batch_reader_mode != "strided":
+        raise ValueError(
+            f"Sharded corpus {spec.corpus_subdir!r} supports only batch_reader_mode='strided', "
+            + f"got {spec.batch_reader_mode!r}"
+        )
+    raw_blocks = cast(
+        "list[dict[str, object]]",
+        json.loads((corpus_dir / manifest.train.filename).read_text(encoding="utf-8")),
+    )
+    block_manifest = block_manifest_from_raw(raw_blocks)
+    first_block = block_manifest.blocks[0]
+    if first_block.seq_len != spec.seq_len:
+        raise ValueError(
+            f"Sharded block seq_len ({first_block.seq_len}) != spec.seq_len ({spec.seq_len})"
+        )
+    eff_b = spec.microbatch_size * spec.grad_accum_steps
+    if eff_b % first_block.streams != 0:
+        raise ValueError(
+            f"Effective batch ({eff_b}) must be a positive multiple of block streams ({first_block.streams})"
+        )
+    return StridedBlockReader(corpus_dir, block_manifest), _replay_prefix_sums_from_blocks(raw_blocks)
+
+
 def prepare_segment_runtime(  # noqa: PLR0914
     spec: ScalingJobSpec,
     *,
     data_root: Path,
     device: str,
     dist_ctx: DistributedContext | None = None,
+    manifest: PackedCorpusManifest | None = None,
 ) -> SegmentRuntime:
     """Load the verified corpus and build the model, optimizer and production step of `spec`.
 
@@ -886,16 +911,13 @@ def prepare_segment_runtime(  # noqa: PLR0914
     gpu_actual = reset_peak_vram(dev)
 
     corpus_dir = data_root / spec.corpus_subdir
-    manifest = verify_corpus_manifest(corpus_dir, phase=spec.corpus_phase, verify_train=False)
+    if manifest is None:
+        manifest = verify_corpus_manifest(corpus_dir, phase=spec.corpus_phase, verify_train=False)
     train_data: Tensor | None = None
     block_reader: StridedBlockReader | None = None
+    replay_prefix: list[int] | None = None
     if manifest.sharded:
-        if spec.batch_reader_mode != "strided":
-            raise ValueError(
-                f"Sharded corpus {spec.corpus_subdir!r} supports only batch_reader_mode='strided', "
-                + f"got {spec.batch_reader_mode!r}"
-            )
-        block_reader = StridedBlockReader(corpus_dir, load_block_manifest(corpus_dir / manifest.train.filename))
+        block_reader, replay_prefix = _open_sharded_corpus(corpus_dir, manifest, spec)
     else:
         train_data = load_token_tensor(corpus_dir / manifest.train.filename, token_dtype=manifest.token_dtype)
     dev_data = load_token_tensor(corpus_dir / manifest.dev.filename, token_dtype=manifest.token_dtype)
@@ -911,8 +933,11 @@ def prepare_segment_runtime(  # noqa: PLR0914
         raise ValueError("Model EOD does not match the packed corpus")
     byte_table_path = corpus_dir / "token_byte_lengths.bin"
     dev_byte_lengths: tuple[int, ...] | None = None
+    dev_byte_table_sha256: str | None = None
     if byte_table_path.is_file():
-        arr_bl = np.frombuffer(byte_table_path.read_bytes(), dtype="<u2")
+        bt_bytes = byte_table_path.read_bytes()
+        dev_byte_table_sha256 = hashlib.sha256(bt_bytes).hexdigest()
+        arr_bl = np.frombuffer(bt_bytes, dtype="<u2")
         if len(arr_bl) != model.cfg.vocab_size:
             raise ValueError(
                 f"token_byte_lengths.bin length ({len(arr_bl)}) != model vocab ({model.cfg.vocab_size})"
@@ -921,7 +946,7 @@ def prepare_segment_runtime(  # noqa: PLR0914
     if spec.use_compile:
         prewarm_static_geometry_cache(spec.seq_len, model.token_emb.device, prec_dt)
     _ = model.train(mode=True)
-    loss_fn = build_production_loss_fn(model, spec, dev)
+    loss_fn = build_production_loss_fn(model, spec)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     opt = build_scaling_optimizer(model, spec)
     graph_runner = capture_production_graph(
@@ -968,6 +993,8 @@ def prepare_segment_runtime(  # noqa: PLR0914
         block_reader=block_reader,
         dev_data=dev_data,
         dev_byte_lengths=dev_byte_lengths,
+        dev_byte_table_sha256=dev_byte_table_sha256,
+        replay_prefix=replay_prefix,
         manifest=manifest,
         dev=dev,
         gpu_actual=gpu_actual,
@@ -978,10 +1005,9 @@ def prepare_segment_runtime(  # noqa: PLR0914
     )
 
 
-def step_microbatches(  # noqa: PLR0913, PLR0914
+def step_microbatches(  # noqa: PLR0914
     rt: SegmentRuntime,
     spec: ScalingJobSpec,
-    step_idx: int,
     cursor: int,
     *,
     rank: int = 0,
@@ -992,7 +1018,6 @@ def step_microbatches(  # noqa: PLR0913, PLR0914
     first_mb = rank * local_ga
     if rt.block_reader is None:
         assert rt.train_data is not None  # noqa: S101
-        _ = step_idx
         mbs, next_cur = build_step_microbatches(
             rt.train_data,
             cursor,
@@ -1002,10 +1027,6 @@ def step_microbatches(  # noqa: PLR0913, PLR0914
         return mbs[first_mb : first_mb + local_ga], next_cur
     block_streams = rt.block_reader.manifest.blocks[0].streams
     eff_b = spec.microbatch_size * spec.grad_accum_steps
-    if eff_b % block_streams != 0:
-        raise ValueError(
-            f"Effective batch ({eff_b}) must be a positive multiple of block streams ({block_streams})"
-        )
     n_reads = eff_b // block_streams
     mb = spec.microbatch_size
     microbatches: list[tuple[Tensor, Tensor]] = []
@@ -1028,10 +1049,6 @@ def step_microbatches(  # noqa: PLR0913, PLR0914
                 rem -= take
             xb = torch.cat(xs, dim=0)
             yb = torch.cat(ys, dim=0)
-        if xb.shape != (mb, spec.seq_len):
-            raise ValueError(
-                f"Sharded block microbatch shape {tuple(xb.shape)} != expected {(mb, spec.seq_len)}"
-            )
         microbatches.append((xb, yb))
     return microbatches, cursor + n_reads
 
@@ -1064,7 +1081,7 @@ def execute_step_update(
     _set_step_optimizer_lr(rt.opt, lr_now, spec.adamw_lr_scale)
     ctx = rt.dist_ctx
     local_batches, next_cursor = step_microbatches(
-        rt, spec, step_idx, cursor, rank=ctx.rank, world_size=ctx.world_size
+        rt, spec, cursor, rank=ctx.rank, world_size=ctx.world_size
     )
     eod_id = rt.manifest.eod_token_id
     eod_count = (
@@ -1266,93 +1283,92 @@ def _eval_dev_reference(
         return nll, bpb, "split_ratio_estimate", eval_n_batches * eval_batch_size * spec.seq_len, 0
 
 
-def _maybe_log_and_checkpoint(  # noqa: PLR0914
+def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
     rt: SegmentRuntime,
     spec: ScalingJobSpec,
     st: _SegmentLoopState,
     run_dir: Path,
     step_metrics: tuple[Tensor, Tensor, float, int, int, float, int],
+    *,
+    is_milestone: bool,
 ) -> tuple[float, int]:
     loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target = step_metrics
-    milestones = set(spec.milestone_steps)
-    is_milestone = st.global_step in milestones or st.global_step == end_target
-    if st.global_step == 1 or st.global_step % spec.eval_every == 0 or is_milestone:
-        st.nonfinite_any_t = allreduce_any_bool_(st.nonfinite_any_t, rt.dist_ctx)
-        train_loss, grad_norm, clipped_interval, max_gn_interval = _sync_interval_telemetry(
-            st, loss_t, grad_norm_t
-        )
-        tps = float(steps_since_eval * spec.microbatch_size * spec.grad_accum_steps * spec.seq_len) / max(
-            1e-6, time.perf_counter() - last_eval_t
-        )
-        (
-            st.dev_nll,
-            st.dev_bpb,
-            bpb_kind,
-            st.dev_scored_targets,
-            st.dev_scored_utf8_bytes,
-        ) = _eval_dev_reference(rt, spec)
-        opt_group_lrs = {
-            f"g{i}_{g.get('kind', 'default')}": float(cast("float", g["lr"]))
-            for i, g in enumerate(rt.opt.param_groups)
+    st.nonfinite_any_t = allreduce_any_bool_(st.nonfinite_any_t, rt.dist_ctx)
+    train_loss, grad_norm, clipped_interval, max_gn_interval = _sync_interval_telemetry(
+        st, loss_t, grad_norm_t
+    )
+    tps = float(steps_since_eval * spec.microbatch_size * spec.grad_accum_steps * spec.seq_len) / max(
+        1e-6, time.perf_counter() - last_eval_t
+    )
+    (
+        st.dev_nll,
+        st.dev_bpb,
+        bpb_kind,
+        st.dev_scored_targets,
+        st.dev_scored_utf8_bytes,
+    ) = _eval_dev_reference(rt, spec)
+    opt_group_lrs = {
+        f"g{i}_{g.get('kind', 'default')}": float(cast("float", g["lr"]))
+        for i, g in enumerate(rt.opt.param_groups)
+    }
+    entry = TierALogEntry(
+        step=st.global_step,
+        tokens_seen=st.tokens_seen,
+        distinct_tokens_seen=st.distinct_tokens,
+        lr=lr_now,
+        train_loss=train_loss,
+        grad_norm=grad_norm,
+        dev_nll=st.dev_nll,
+        dev_ppl=uncapped_ppl(st.dev_nll),
+        dev_bpb=st.dev_bpb,
+        tokens_per_sec=tps,
+        eod_count=eod_count,
+        grad_clipped=grad_norm > spec.grad_clip,
+        clipped_steps_interval=clipped_interval,
+        max_grad_norm_interval=max_gn_interval,
+        dev_bpb_kind=bpb_kind,
+        dev_scored_targets=st.dev_scored_targets,
+        dev_scored_utf8_bytes=st.dev_scored_utf8_bytes,
+        dev_nll_sum=st.dev_nll * float(st.dev_scored_targets),
+        optimizer_group_lrs=opt_group_lrs,
+    )
+    st.history.append(entry)
+    if rt.dist_ctx.is_primary:
+        vram_now = peak_vram_mib(rt.dev)
+        rec = {
+            "run_name": spec.run_name,
+            "attempt_id": st.attempt_id,
+            "timestamp_s": round(time.time(), 2),
+            "step": entry.step,
+            "target_steps": spec.target_steps,
+            "tokens_seen": entry.tokens_seen,
+            "distinct_tokens_seen": entry.distinct_tokens_seen,
+            "lr": entry.lr,
+            "train_loss": round(entry.train_loss, 6),
+            "grad_norm": round(entry.grad_norm, 6),
+            "max_grad_norm_interval": round(entry.max_grad_norm_interval, 6),
+            "clipped_steps_interval": entry.clipped_steps_interval,
+            "cumulative_clipped_steps": st.cumulative_clipped_steps,
+            "nonfinite_events": st.nonfinite_events,
+            "dev_nll": round(entry.dev_nll, 6),
+            "dev_bpb": round(entry.dev_bpb, 6),
+            "dev_ppl": round(entry.dev_ppl, 4),
+            "tokens_per_sec": round(entry.tokens_per_sec, 1),
+            "peak_vram_mib": round(vram_now, 1),
+            "optimizer_group_lrs": entry.optimizer_group_lrs,
         }
-        entry = TierALogEntry(
-            step=st.global_step,
-            tokens_seen=st.tokens_seen,
-            distinct_tokens_seen=st.distinct_tokens,
-            lr=lr_now,
-            train_loss=train_loss,
-            grad_norm=grad_norm,
-            dev_nll=st.dev_nll,
-            dev_ppl=uncapped_ppl(st.dev_nll),
-            dev_bpb=st.dev_bpb,
-            tokens_per_sec=tps,
-            eod_count=eod_count,
-            grad_clipped=grad_norm > spec.grad_clip,
-            clipped_steps_interval=clipped_interval,
-            max_grad_norm_interval=max_gn_interval,
-            dev_bpb_kind=bpb_kind,
-            dev_scored_targets=st.dev_scored_targets,
-            dev_scored_utf8_bytes=st.dev_scored_utf8_bytes,
-            dev_nll_sum=st.dev_nll * float(st.dev_scored_targets),
-            optimizer_group_lrs=opt_group_lrs,
+        with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as mf:
+            _ = mf.write(json.dumps(rec, sort_keys=True) + "\n")
+        _ = sys.stdout.write(
+            f"[eval] run={spec.run_name} step={entry.step}/{spec.target_steps} "
+            + f"tok={entry.tokens_seen:,} dev_bpb={entry.dev_bpb:.4f} dev_nll={entry.dev_nll:.4f} "
+            + f"loss={entry.train_loss:.4f} gn={entry.grad_norm:.3f} max_gn={entry.max_grad_norm_interval:.3f} "
+            + f"clip={entry.clipped_steps_interval} lr={entry.lr:.2e} tok/s={entry.tokens_per_sec:,.0f} "
+            + f"vram={vram_now:.0f}MiB\n"
         )
-        st.history.append(entry)
-        if rt.dist_ctx.is_primary:
-            vram_now = peak_vram_mib(rt.dev)
-            rec = {
-                "run_name": spec.run_name,
-                "attempt_id": st.attempt_id,
-                "timestamp_s": round(time.time(), 2),
-                "step": entry.step,
-                "target_steps": spec.target_steps,
-                "tokens_seen": entry.tokens_seen,
-                "distinct_tokens_seen": entry.distinct_tokens_seen,
-                "lr": entry.lr,
-                "train_loss": round(entry.train_loss, 6),
-                "grad_norm": round(entry.grad_norm, 6),
-                "max_grad_norm_interval": round(entry.max_grad_norm_interval, 6),
-                "clipped_steps_interval": entry.clipped_steps_interval,
-                "cumulative_clipped_steps": st.cumulative_clipped_steps,
-                "nonfinite_events": st.nonfinite_events,
-                "dev_nll": round(entry.dev_nll, 6),
-                "dev_bpb": round(entry.dev_bpb, 6),
-                "dev_ppl": round(entry.dev_ppl, 4),
-                "tokens_per_sec": round(entry.tokens_per_sec, 1),
-                "peak_vram_mib": round(vram_now, 1),
-                "optimizer_group_lrs": entry.optimizer_group_lrs,
-            }
-            with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as mf:
-                _ = mf.write(json.dumps(rec, sort_keys=True) + "\n")
-            _ = sys.stdout.write(
-                f"[eval] run={spec.run_name} step={entry.step}/{spec.target_steps} "
-                + f"tok={entry.tokens_seen:,} dev_bpb={entry.dev_bpb:.4f} dev_nll={entry.dev_nll:.4f} "
-                + f"loss={entry.train_loss:.4f} gn={entry.grad_norm:.3f} max_gn={entry.max_grad_norm_interval:.3f} "
-                + f"clip={entry.clipped_steps_interval} lr={entry.lr:.2e} tok/s={entry.tokens_per_sec:,.0f} "
-                + f"vram={vram_now:.0f}MiB\n"
-            )
-            _ = sys.stdout.flush()
-        last_eval_t = time.perf_counter()
-        steps_since_eval = 0
+        _ = sys.stdout.flush()
+    last_eval_t = time.perf_counter()
+    steps_since_eval = 0
 
     if is_milestone:
         ms_path = run_dir / f"step_{st.global_step:06d}.pt"
@@ -1461,8 +1477,7 @@ def _write_run_telemetry_json(  # noqa: PLR0913
         "applicability": {
             "optimization": "applicable",
             "fp8_precision": "applicable" if (spec.fast_hopper and spec.fp8_mode != "off") else "inapplicable",
-            "aro_geometry": "applicable" if spec.model_kind == "aro" else "inapplicable",
-            "recursive_witness": "inapplicable",
+            "aro_geometry": "applicable",
             "dev_bpb_exact": "applicable" if (last_entry is not None and last_entry.dev_bpb_kind == "exact_target_bytes") else "inapplicable",
         },
         "dev_eval": {
@@ -1504,38 +1519,45 @@ def _atomic_link_or_copy(src: Path, dst: Path) -> None:
     _ = tmp.replace(dst)
 
 
-def _finalize_segment_result(  # noqa: PLR0913, PLR0914
+def _finalize_segment_result(  # noqa: PLR0914
     rt: SegmentRuntime,
     spec: ScalingJobSpec,
     st: _SegmentLoopState,
     run_dir: Path,
     timing: tuple[int, float],
-    *,
-    corpus_dir: Path | None = None,
 ) -> ScalingSegmentResult:
     start_step, elapsed = timing
     peak_mib = allreduce_max_float(peak_vram_mib(rt.dev), rt.dev, rt.dist_ctx)
-    snap = _ResumeSnapshot(
-        model=rt.model,
-        opt=rt.opt,
-        spec=spec,
-        manifest=rt.manifest,
-        global_step=st.global_step,
-        tokens_seen=st.tokens_seen,
-        distinct_tokens_seen=st.distinct_tokens,
-        data_cursor=st.data_cursor,
-        history=st.history,
-        dev=rt.dev,
-        parent_checkpoint_sha256=st.parent_checkpoint_sha256,
-        phase_origin_checkpoint_sha256=st.phase_origin_checkpoint_sha256,
-        attempt_id=st.attempt_id,
-        cumulative_clipped_steps=st.cumulative_clipped_steps,
-        nonfinite_events=st.nonfinite_events,
-    )
     immutable_ckpt = run_dir / f"resume_step_{st.global_step:06d}.pt"
     immutable_res = run_dir / f"segment_result_step_{st.global_step:06d}.json"
-    if rt.dist_ctx.is_primary and not immutable_ckpt.is_file():
-        _save_resume_checkpoint(immutable_ckpt, snap)
+    if not immutable_ckpt.is_file():
+        opt_sd = (
+            rt.muon_sharder.consolidate_optimizer_state_dict()
+            if rt.muon_sharder is not None
+            else None
+        )
+        if rt.dist_ctx.is_primary:
+            _save_resume_checkpoint(
+                immutable_ckpt,
+                _ResumeSnapshot(
+                    model=rt.model,
+                    opt=rt.opt,
+                    spec=spec,
+                    manifest=rt.manifest,
+                    global_step=st.global_step,
+                    tokens_seen=st.tokens_seen,
+                    distinct_tokens_seen=st.distinct_tokens,
+                    data_cursor=st.data_cursor,
+                    history=st.history,
+                    dev=rt.dev,
+                    parent_checkpoint_sha256=st.parent_checkpoint_sha256,
+                    phase_origin_checkpoint_sha256=st.phase_origin_checkpoint_sha256,
+                    attempt_id=st.attempt_id,
+                    cumulative_clipped_steps=st.cumulative_clipped_steps,
+                    nonfinite_events=st.nonfinite_events,
+                    optimizer_state_override=opt_sd,
+                ),
+            )
 
     resume_out = run_dir / "resume_latest.pt"
     toks_per_step = spec.microbatch_size * spec.grad_accum_steps * spec.seq_len
@@ -1545,8 +1567,9 @@ def _finalize_segment_result(  # noqa: PLR0913, PLR0914
         rt.model.token_emb, rt.init_emb.to(rt.model.token_emb.device)
     )
     lineage_sha = compute_run_lineage_sha256(spec, rt.manifest)
-    bt_sha = _dev_byte_table_sha256(corpus_dir)
-    probe_sha = _compute_probe_manifest_sha256(spec, rt.manifest, dev_byte_table_sha256=bt_sha)
+    probe_sha = _compute_probe_manifest_sha256(
+        spec, rt.manifest, dev_byte_table_sha256=rt.dev_byte_table_sha256
+    )
     readout_sq = sum(
         float(p.detach().float().pow(2).sum().item()) for p in rt.model.readout.parameters()
     )
@@ -1604,11 +1627,10 @@ def _finalize_segment_result(  # noqa: PLR0913, PLR0914
             "fast_hopper": spec.fast_hopper,
             "fp8_mode": spec.fp8_mode,
             "applicability": "applicable" if (spec.fast_hopper and spec.fp8_mode != "off") else "inapplicable",
-            "fp8_applicable": bool(spec.fast_hopper and spec.fp8_mode != "off"),
             "nonfinite_events": st.nonfinite_events,
         },
         geometry_diagnostics={
-            "applicability": "applicable" if spec.model_kind == "aro" else "inapplicable",
+            "applicability": "applicable",
             "status": "measured",
             "embedding_geometry": emb_geom,
             "readout_weight_l2": readout_norm,
@@ -1859,17 +1881,7 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
     return _publish(recovered)
 
 
-def load_sharded_replay_prefix_sums(corpus_dir: Path, blocks_rel: str) -> list[int]:
-    """Return exact cumulative replay target counts by reader update `[0..total_updates]` (`P1-E`).
-
-    Uses per-update `replay_by_update` from v5 `blocks.json` when available; for legacy blocks
-    that record only block-level `replay_targets`, charges the block's exact replay at the block's
-    final update so every block boundary is still 100% exact without rounding drift.
-    """
-    blocks = cast(
-        "list[dict[str, object]]",
-        json.loads((corpus_dir / blocks_rel).read_text(encoding="utf-8")),
-    )
+def _replay_prefix_sums_from_blocks(blocks: Sequence[Mapping[str, object]]) -> list[int]:
     prefix: list[int] = [0]
     cum = 0
     for blk in blocks:
@@ -1894,6 +1906,20 @@ def load_sharded_replay_prefix_sums(corpus_dir: Path, blocks_rel: str) -> list[i
     return prefix
 
 
+def load_sharded_replay_prefix_sums(corpus_dir: Path, blocks_rel: str) -> list[int]:
+    """Return exact cumulative replay target counts by reader update `[0..total_updates]` (`P1-E`).
+
+    Uses per-update `replay_by_update` from v5 `blocks.json` when available; for legacy blocks
+    that record only block-level `replay_targets`, charges the block's exact replay at the block's
+    final update so every block boundary is still 100% exact without rounding drift.
+    """
+    blocks = cast(
+        "list[dict[str, object]]",
+        json.loads((corpus_dir / blocks_rel).read_text(encoding="utf-8")),
+    )
+    return _replay_prefix_sums_from_blocks(blocks)
+
+
 def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
     spec: ScalingJobSpec,
     *,
@@ -1908,10 +1934,17 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
     telemetry_counters: dict[str, int] | None = None,
     dist_ctx: DistributedContext | None = None,
     preloaded_ckpt: dict[str, object] | None = None,
+    preloaded_manifest: PackedCorpusManifest | None = None,
 ) -> ScalingSegmentResult:
     ctx = DistributedContext() if dist_ctx is None else dist_ctx
     with scaling_numerics_scope(spec, resolve_device(device)):
-        rt = prepare_segment_runtime(spec, data_root=data_root, device=device, dist_ctx=ctx)
+        rt = prepare_segment_runtime(
+            spec,
+            data_root=data_root,
+            device=device,
+            dist_ctx=ctx,
+            manifest=preloaded_manifest,
+        )
         prec_dt = resolve_precision_dtype(spec.precision)
         st = _SegmentLoopState(
             0,
@@ -1950,15 +1983,10 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
 
         start_step = st.global_step
         end_target = min(spec.target_steps, start_step + spec.segment_steps)
-        replay_prefix: list[int] | None = None
+        replay_prefix = rt.replay_prefix
         if rt.block_reader is not None:
             block_streams = rt.block_reader.manifest.blocks[0].streams
-            eff_b = spec.microbatch_size * spec.grad_accum_steps
-            if eff_b % block_streams != 0:
-                raise ValueError(
-                    f"Effective batch ({eff_b}) must be a positive multiple of block streams ({block_streams})"
-                )
-            reads_per_step = eff_b // block_streams
+            reads_per_step = (spec.microbatch_size * spec.grad_accum_steps) // block_streams
             total_usable = sum(b.usable_updates for b in rt.block_reader.manifest.blocks)
             # Reconcile sharded cursor strictly on same-phase resume (`P0-J`)!
             if spec.resume_from is not None and not spec.reset_data_cursor:
@@ -1976,9 +2004,6 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
                     + f"but cursor {st.data_cursor} + {spec.target_steps - start_step} remaining steps "
                     + f"(reads_per_step={reads_per_step}) requires {full_needed}"
                 )
-            replay_prefix = load_sharded_replay_prefix_sums(
-                data_root / spec.corpus_subdir, rt.manifest.train.filename
-            )
 
         toks_per_step = spec.microbatch_size * spec.grad_accum_steps * spec.seq_len
         if rt.dist_ctx.is_primary:
@@ -1987,20 +2012,18 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
         t0 = time.perf_counter()
         last_eval_t = t0
         steps_since_eval = 0
+        milestones = frozenset(spec.milestone_steps)
 
         for step in range(start_step + 1, end_target + 1):
+            is_milestone = step in milestones or step == end_target
+            is_eval_step = step == 1 or step % spec.eval_every == 0 or is_milestone
             prev_cursor = st.data_cursor
             loss_t, grad_norm_t, lr_now, st.data_cursor, eod_count = execute_step_update(
                 rt,
                 spec,
                 step - 1,
                 st.data_cursor,
-                count_eods=(
-                    step == 1
-                    or step % spec.eval_every == 0
-                    or step in spec.milestone_steps
-                    or step == end_target
-                ),
+                count_eods=is_eval_step,
             )
             st.global_step = step
             step_tracker[0] = step
@@ -2016,13 +2039,15 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
             st.max_grad_norm_t = torch.maximum(st.max_grad_norm_t, grad_norm_t.to(prec_dt))
             st.nonfinite_any_t |= (~torch.isfinite(loss_t)) | (~torch.isfinite(grad_norm_t))
             steps_since_eval += 1
-            last_eval_t, steps_since_eval = _maybe_log_and_checkpoint(
-                rt,
-                spec,
-                st,
-                run_dir,
-                (loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target),
-            )
+            if is_eval_step:
+                last_eval_t, steps_since_eval = _maybe_log_and_checkpoint(
+                    rt,
+                    spec,
+                    st,
+                    run_dir,
+                    (loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target),
+                    is_milestone=is_milestone,
+                )
 
         return _finalize_segment_result(
             rt,
@@ -2030,7 +2055,6 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
             st,
             run_dir,
             (start_step, max(1e-6, time.perf_counter() - t0)),
-            corpus_dir=data_root / spec.corpus_subdir,
         )
 
 
@@ -2048,6 +2072,7 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
     dist_ctx: DistributedContext,
 ) -> ScalingSegmentResult:
     preloaded_ckpt: dict[str, object] | None = None
+    preloaded_manifest: PackedCorpusManifest | None = None
     if spec.resume_from is not None:
         ckpt_path = output_root / spec.resume_from
         resumed_step, ckpt_raw, peek_manifest = _peek_and_validate_resume_step(
@@ -2095,6 +2120,7 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
             else (None if saved_origin is None else str(saved_origin))
         )
         preloaded_ckpt = ckpt_raw
+        preloaded_manifest = peek_manifest
     else:
         phase_origin_sha = None
 
@@ -2111,6 +2137,7 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
         telemetry_counters=telemetry_counters,
         dist_ctx=dist_ctx,
         preloaded_ckpt=preloaded_ckpt,
+        preloaded_manifest=preloaded_manifest,
     )
 
 
@@ -2198,7 +2225,6 @@ def run_scaling_segment(
                             "optimization": "failed",
                             "fp8_precision": "applicable" if (spec.fast_hopper and spec.fp8_mode != "off") else "inapplicable",
                             "aro_geometry": "failed",
-                            "recursive_witness": "inapplicable",
                             "dev_bpb_exact": "failed",
                         },
                     },

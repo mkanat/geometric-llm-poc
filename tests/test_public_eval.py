@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 _score_single_task = pe._score_single_task  # pyright: ignore[reportPrivateUsage]
 _TASK_FETCHERS = pe._TASK_FETCHERS  # pyright: ignore[reportPrivateUsage]
 _load_or_cache_task = pe._load_or_cache_task  # pyright: ignore[reportPrivateUsage]
-_load_pg19 = pe._load_pg19  # pyright: ignore[reportPrivateUsage]
 
 _VOCAB = 256
 _CAFE = "café"
@@ -498,13 +497,13 @@ def test_pg19_requires_tokenizer_provenance(tmp_path: Path) -> None:
     items = [{"token_ids": [1, 2, 3]}]
     _ = path.write_text(json.dumps(items))
     with pytest.raises(ValueError, match="tokenizer_sha256"):
-        _ = _load_pg19(path, "hash")
+        _ = pe.load_pg19_eval(path, "hash")
     _ = (tmp_path / "manifest.json").write_text(
         json.dumps({"tokenizer_sha256": "hash"})
     )
-    assert _load_pg19(path, "hash") == (items, pe.stable_digest(items))
+    assert pe.load_pg19_eval(path, "hash") == (items, pe.stable_digest(items))
     with pytest.raises(ValueError, match="tokenizer_sha256"):
-        _ = _load_pg19(path, "other")
+        _ = pe.load_pg19_eval(path, "other")
 
 
 def test_predictions_out_captures_choice_lambada_and_long_lm(

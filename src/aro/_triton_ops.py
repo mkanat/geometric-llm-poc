@@ -368,10 +368,8 @@ else:
             d2_min_ptr,
             z_out_ptr,
             k_min_ptr,
-            tie_grad_ptr,
             g_out_ptr,
             g_dot_ptr,
-            g_e_mat_ptr,
             g_p_sq_ptr,
             row_g_denom_ptr,
             row_g_gamma_ptr,
@@ -379,7 +377,6 @@ else:
             vocab_size,
             log2_power: tl.constexpr,
             block_v: tl.constexpr,
-            bf16_dot: tl.constexpr,
         ):
             row = tl.program_id(0)
             p_i = tl.load(p_sq_ptr + row)
@@ -401,32 +398,29 @@ else:
 
             s_gap = tl.full((), 0.0, dtype=tl.float32)
             r_gam = tl.full((), 0.0, dtype=tl.float32)
-            if bf16_dot:
-                tie_term = c_row * tl.load(tie_grad_ptr + row)
-            else:
-                for v_off in range(0, vocab_size, block_v):
-                    v_idx = v_off + tl.arange(0, block_v)
-                    v_mask = v_idx < vocab_size
-                    dot_v = tl.load(dot_ptr + row_base + v_idx, mask=v_mask, other=0.0)
-                    e_v = tl.load(e_sq_ptr + v_idx, mask=v_mask, other=0.0)
-                    dist = tl.maximum(p_i + e_v - 2.0 * dot_v, 0.0)
-                    d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
-                    gap = tl.maximum(d2 - d2_min, 0.0)
-                    inv = tl.div_rn(1.0, 1.0 + gap * scale)
-                    w = inv
-                    for _ in tl.static_range(log2_power):
-                        w *= w
-                    g_x = (
-                        c_row
-                        * power
-                        * inv
-                        * (tl.where(v_idx == tgt, 1.0, 0.0) - tl.where(z_ge1, w * inv_zc, 0.0))
-                    )
-                    g_gap = tl.where(v_mask & (d2 > d2_min), g_x * scale, 0.0)
-                    s_gap += tl.sum(g_gap, axis=0)
-                    r_gam += tl.sum(tl.where(v_mask, g_x * gap * inv_p, 0.0), axis=0)
+            for v_off in range(0, vocab_size, block_v):
+                v_idx = v_off + tl.arange(0, block_v)
+                v_mask = v_idx < vocab_size
+                dot_v = tl.load(dot_ptr + row_base + v_idx, mask=v_mask, other=0.0)
+                e_v = tl.load(e_sq_ptr + v_idx, mask=v_mask, other=0.0)
+                dist = tl.maximum(p_i + e_v - 2.0 * dot_v, 0.0)
+                d2 = tl.where(den_ok, tl.div_rn(dist, safe_den), 0.0)
+                gap = tl.maximum(d2 - d2_min, 0.0)
+                inv = tl.div_rn(1.0, 1.0 + gap * scale)
+                w = inv
+                for _ in tl.static_range(log2_power):
+                    w *= w
+                g_x = (
+                    c_row
+                    * power
+                    * inv
+                    * (tl.where(v_idx == tgt, 1.0, 0.0) - tl.where(z_ge1, w * inv_zc, 0.0))
+                )
+                g_gap = tl.where(v_mask & (d2 > d2_min), g_x * scale, 0.0)
+                s_gap += tl.sum(g_gap, axis=0)
+                r_gam += tl.sum(tl.where(v_mask, g_x * gap * inv_p, 0.0), axis=0)
 
-                tie_term = tl.div_rn(s_gap, tl.maximum(k_min, 1.0))
+            tie_term = tl.div_rn(s_gap, tl.maximum(k_min, 1.0))
             r_psq = tl.full((), 0.0, dtype=tl.float32)
             r_den = tl.full((), 0.0, dtype=tl.float32)
             for v_off in range(0, vocab_size, block_v):
@@ -448,8 +442,6 @@ else:
                     * inv
                     * (tl.where(v_idx == tgt, 1.0, 0.0) - tl.where(z_ge1, w * inv_zc, 0.0))
                 )
-                if bf16_dot:
-                    r_gam += tl.sum(tl.where(v_mask, g_x * gap * inv_p, 0.0), axis=0)
                 g_gap = tl.where(v_mask & (d2 > d2_min), g_x * scale, 0.0)
                 g_d = g_gap - tl.where(v_mask & (d2 == d2_min), tie_term, 0.0)
                 g_dist = tl.where(den_ok, tl.div_rn(g_d, safe_den), 0.0)
@@ -462,9 +454,6 @@ else:
                 nan_f32 = tl.full((), float("nan"), dtype=tl.float32)
                 g_dot_v = tl.where(tgt_valid, -2.0 * g_raw, nan_f32)
                 tl.store(g_dot_ptr + row_base + v_idx, g_dot_v, mask=v_mask)
-                if bf16_dot:
-                    # Feed both GEMMs directly, preserving unrounded norm gradients.
-                    tl.store(g_e_mat_ptr + row_base + v_idx, tl.where(tgt_valid, g_raw, nan_f32), mask=v_mask)
                 r_psq += tl.sum(g_raw, axis=0)
 
             tgt_valid_row = (tgt >= 0) & (tgt < vocab_size)
@@ -979,7 +968,6 @@ else:
             packed: tl.constexpr,
             heads: tl.constexpr, length: tl.constexpr,
             power: tl.constexpr, backward: tl.constexpr,
-            save_min: tl.constexpr, has_min: tl.constexpr,
         ):
             """Spill-free tiled row reduction with 1-pass fast path for prefixes <= 256."""
             row = tl.program_id(0)
@@ -1059,9 +1047,8 @@ else:
                     tl.store(md + row, tl.sum(w * root, axis=0) * iz)
                     tl.store(md2 + row, tl.sum(w * d2, axis=0) * iz)
                     tl.store(z + row, total)
-                    if save_min:
-                        tl.store(dmin_ptr + row, low)
-                        tl.store(kmin_ptr + row, count)
+                    tl.store(dmin_ptr + row, low)
+                    tl.store(kmin_ptr + row, count)
                 else:
                     iz = tl.div_rn(1.0, tl.load(z + row))
                     dm = tl.load(gm + row)
@@ -1088,7 +1075,7 @@ else:
 
             # Spill-free tiled multi-pass path for prefixes > 256 tokens.
             cols = tl.arange(0, 256)
-            if backward and has_min:
+            if backward:
                 low = tl.load(dmin_ptr + row)
                 count = tl.load(kmin_ptr + row)
             else:
@@ -1152,9 +1139,8 @@ else:
                 tl.store(md + row, md_acc * iz)
                 tl.store(md2 + row, md2_acc * iz)
                 tl.store(z + row, total)
-                if save_min:
-                    tl.store(dmin_ptr + row, low)
-                    tl.store(kmin_ptr + row, count)
+                tl.store(dmin_ptr + row, low)
+                tl.store(kmin_ptr + row, count)
             else:
                 iz = tl.div_rn(1.0, tl.load(z + row))
                 dm = tl.load(gm + row)
@@ -1362,7 +1348,7 @@ else:
             out_ptr, rows, ds: tl.constexpr, dv: tl.constexpr, bs: tl.constexpr, bv: tl.constexpr,
             z_ptr, gs_scaled, gv_scaled,
         ):
-            i = tl.program_id(0) * 8 + tl.arange(0, 8)
+            i = tl.program_id(0).to(tl.int64) * 8 + tl.arange(0, 8)
             valid = i < rows
             d = tl.arange(0, bs)
             si = i[:, None] * ds + d[None, :]
@@ -1563,9 +1549,7 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
         d2_min,
         z_out,
         k_min,
-        k_min,
         g_out.reshape(()).contiguous(),
-        g_dot,
         g_dot,
         g_p_sq,
         row_g_denom,
@@ -1575,7 +1559,6 @@ def launch_vocab_alg_gap_nll_bwd(  # noqa: PLR0914 # pragma: no cover
         log2_power=log2_power,
         block_v=4096 if fast and vocab_size == 4096 else 1024,
         enable_fp_fusion=fast,
-        bf16_dot=False,
     )
     g_e_sq = (-0.5) * g_dot.sum(dim=0)
     return g_dot, g_p_sq, g_e_sq, row_g_denom.sum(), row_g_gamma.sum()
@@ -1871,7 +1854,7 @@ class _HopperBackward(NamedTuple):
 def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
     inputs: tuple[Tensor, ...], norms: tuple[Tensor, ...], stats: tuple[Tensor, ...],
     power: int, backward: _HopperBackward | None = None, *, starts: Tensor | None = None,
-    d_min: Tensor | None = None, k_min: Tensor | None = None,
+    d_min: Tensor, k_min: Tensor,
 ) -> None:
     """Reuse one chunk of pair scratch across batches, including both sides of backward."""
     u, scale, q, k, sv, vec, beta, gamma, tau, lam = inputs
@@ -1890,8 +1873,6 @@ def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
     gs_bwd = gram_s.new_empty(gram_s.shape, dtype=torch.bfloat16) if backward else weights
     gw_bwd = gram_s.new_empty(gram_s.shape, dtype=torch.bfloat16) if backward else weights
     gsem = gram_s if backward else weights
-    has_min = d_min is not None and k_min is not None
-    save_min = backward is None and has_min
     for start in range(0, batch, chunk):
         sl = slice(start, start + chunk)
         size = q[sl].shape[0]
@@ -1905,16 +1886,13 @@ def _hopper_pairs(  # noqa: PLR0913, PLR0914 # pragma: no cover
             rows = backward.params[:, sl]
         else:
             c = gm = gm2 = rows = z
-        dmin_sl = z[sl] if d_min is None else d_min[sl]
-        kmin_sl = z[sl] if k_min is None else k_min[sl]
         _ = _hopper_rows_tiled_kernel[(size * heads * length,)](
             gram_u, gram_s, weights, usq[sl], udr[sl], rsq, scale[sl], qq[sl], kk[sl],
             beta, lam, time_tbl, gt_tbl, dt_tbl,
-            md[sl], md2[sl], z[sl], dmin_sl, kmin_sl,
+            md[sl], md2[sl], z[sl], d_min[sl], k_min[sl],
             gw, c[sl], gm[sl], gm2[sl], gsem, gs_bwd, gw_bwd, rows, z.numel(),
             z if starts is None else starts[sl],
             starts is not None, heads, length, power, backward is not None,
-            save_min, has_min,
             num_warps=2, enable_fp_fusion=True,
         )
         if backward is not None:
@@ -1947,48 +1925,6 @@ def _flash_norms(  # pragma: no cover
         triton.next_power_of_2(du), triton.next_power_of_2(ds), enable_fp_fusion=True,
     )
     return usq, udr, qq, kk
-
-
-def launch_flash_alg_attn_fwd(  # noqa: PLR0914 # pragma: no cover
-    inputs: tuple[
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-        Tensor,
-    ],
-    *,
-    log2_power: int,
-    starts: Tensor | None = None,
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Launch staged Hopper causal bipolar algebraic attention forward."""
-    u_c, r_pos, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s = inputs
-    bsz, n_heads, seq_len, _ = sv.shape
-    starts_c = _validate_staged_inputs(u_c, sq_c, sk_c, sv, v_vec, starts)
-    s_agg = beta.new_empty(sv.shape)
-    v_agg = beta.new_empty(v_vec.shape)
-    mean_d = beta.new_empty((bsz, n_heads, seq_len))
-    mean_d2 = beta.new_empty((bsz, n_heads, seq_len))
-    z_out = beta.new_empty((bsz, n_heads, seq_len))
-    if bsz == 0:
-        return s_agg, v_agg, mean_d, mean_d2, z_out
-    u_sq, u_dot_r, q_norm, k_norm = _flash_norms(u_c, r_pos, sq_c, sk_c)
-    r_sq = (r_pos * r_pos).sum(dim=-1)
-
-    _hopper_pairs(
-        (u_c, d_scale_m, sq_c, sk_c, sv, v_vec, beta, gamma_t, tau, lam_s),
-        (u_sq, u_dot_r, r_sq, q_norm, k_norm),
-        (s_agg, v_agg, mean_d, mean_d2, z_out),
-        log2_power,
-        starts=starts_c,
-    )
-    return s_agg, v_agg, mean_d, mean_d2, z_out
 
 
 def launch_flash_alg_attn_fwd_cached(  # noqa: PLR0914 # pragma: no cover
@@ -2038,7 +1974,26 @@ def launch_flash_alg_attn_fwd_cached(  # noqa: PLR0914 # pragma: no cover
 
 
 def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
-    saved: tuple[Tensor, ...],
+    saved: tuple[
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+        Tensor,
+    ],
     grads: tuple[Tensor, Tensor, Tensor, Tensor],
     *,
     log2_power: int,
@@ -2058,9 +2013,9 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
 ]:
     """Launch atomic-free staged Hopper causal bipolar algebraic attention backward.
 
+    `saved` carries the 11 forward inputs followed by the 7 forward outputs
+    `(s_agg, v_agg, mean_d, mean_d2, z_out, d_min, k_min)` from `launch_flash_alg_attn_fwd_cached`.
     Activation inputs `u_c, sq_c, sk_c, sv, v_vec` are BF16; all returned gradients are FP32.
-    Accepts either the 16-tensor tuple from `launch_flash_alg_attn_fwd` or the 18-tensor tuple
-    (including cached `d_min, k_min`) from `launch_flash_alg_attn_fwd_cached`.
     """
     (
         u_c,
@@ -2079,9 +2034,9 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
         mean_d,
         mean_d2,
         z_out,
-    ) = saved[:16]
-    d_min = saved[16] if len(saved) >= 18 else None
-    k_min = saved[17] if len(saved) >= 18 else None
+        d_min,
+        k_min,
+    ) = saved
     g_s_agg, g_v_agg, g_md, g_md2 = grads
     bsz, n_heads, seq_len, d_sv = sv.shape
     starts_c = _validate_staged_inputs(u_c, sq_c, sk_c, sv, v_vec, starts)

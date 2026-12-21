@@ -43,7 +43,7 @@ from aro.data.v5_packer import (
     PackableRecord,
     allocate_integer_quotas,
     pack_v5_block,
-    schedule_atomic_updates,
+    schedule_atomic_updates_with_report,
     verify_atomic_block_invariants,
 )
 
@@ -393,11 +393,6 @@ def test_fim_and_dataset_adapter_and_local_fixture_edges(tmp_path: Path) -> None
     # Local fixture error helpers & zero count.
     assert "error" in ltf._exec_convert(1.0, "xx", "yy")  # pyright: ignore[reportPrivateUsage]
     assert "error" in ltf._exec_calendar("1999-01-01")  # pyright: ignore[reportPrivateUsage]
-    with pytest.raises(TypeError, match="numeric"):
-        _ = ltf._as_float("bad")  # pyright: ignore[reportPrivateUsage]
-    bad_bool = True
-    with pytest.raises(TypeError, match="int"):
-        _ = ltf._as_int(bad_bool)  # pyright: ignore[reportPrivateUsage]
     assert list(generate_local_tool_loops(count=0)) == []
 
 
@@ -532,7 +527,7 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
     )
     assert res2.stored_ids == 33
 
-    # Validation error paths in pack_v5_block & schedule_atomic_updates.
+    # Validation error paths in pack_v5_block & schedule_atomic_updates_with_report.
     with pytest.raises(ValueError, match="positive"):
         _ = pack_v5_block(
             root_dir=tmp_path, subdir="e", block_id=0, updates=0, streams=1, seq_len=8,
@@ -572,24 +567,24 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
             provenance="p", deduplication="d",
         )
     with pytest.raises(ValueError, match=">= 1"):
-        _ = schedule_atomic_updates({}, total_updates=0, streams=1)
+        _ = schedule_atomic_updates_with_report({}, total_updates=0, streams=1)
     with pytest.raises(RuntimeError, match="No safe non-boundary update"):
-        _ = schedule_atomic_updates(
+        _ = schedule_atomic_updates_with_report(
             {"c": [PackableRecord("c", "p", (40, 41), atomic=True)]},
             total_updates=1,
             streams=1,
             seq_len=8,
         )
     with pytest.raises(ValueError, match="must be 1 or 2"):
-        _ = schedule_atomic_updates(
+        _ = schedule_atomic_updates_with_report(
             {"c": [PackableRecord("c", "p", (40, 41), atomic=True)]},
             total_updates=4,
             streams=1,
             max_uses_by_source={"c": 3},
         )
-    assert schedule_atomic_updates({"empty": []}, total_updates=4, streams=1) == {}
+    assert schedule_atomic_updates_with_report({"empty": []}, total_updates=4, streams=1)[0] == {}
     with pytest.raises(RuntimeError, match="overflow"):
-        _ = schedule_atomic_updates(
+        _ = schedule_atomic_updates_with_report(
             {"c": [PackableRecord("c", f"p{i}", (40, 41), atomic=True) for i in range(5)]},
             total_updates=3,
             streams=1,

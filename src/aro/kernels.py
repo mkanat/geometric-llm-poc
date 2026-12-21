@@ -23,20 +23,14 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
 import torch
 
-from aro._hopper_fp8 import (
-    FP8Mode as _FP8Mode,
-)
+from aro._hopper_fp8 import FP8Mode as FP8Mode  # noqa: PLC0414
 from aro._hopper_fp8 import (
     can_use_fp8_gemm,
     fp8_rational_ffn,
     hopper_fp8_safe_enabled,
 )
-from aro._hopper_fp8 import (
-    get_hopper_fp8_mode as _get_hopper_fp8_mode,
-)
-from aro._hopper_fp8 import (
-    hopper_fp8_mode as _hopper_fp8_mode,
-)
+from aro._hopper_fp8 import get_hopper_fp8_mode as get_hopper_fp8_mode  # noqa: PLC0414
+from aro._hopper_fp8 import hopper_fp8_mode as hopper_fp8_mode  # noqa: PLC0414
 from aro._triton_attn import (
     launch_tiled_flash_alg_attn_bwd,
     launch_tiled_flash_alg_attn_fwd,
@@ -193,21 +187,6 @@ def aro_runtime_mode(mode: ARORuntimeMode) -> Generator[None]:
 def fast_hopper_enabled() -> bool:
     """Return whether the training-only mixed path is active."""
     return _FAST_HOPPER.get() and get_aro_runtime_mode() == "stage2b"
-
-
-type FP8Mode = _FP8Mode
-
-
-def get_hopper_fp8_mode() -> FP8Mode:
-    """Return the active Hopper FP8 mode (`'off'`, `'safe'`, or `'stretch'`)."""
-    return _get_hopper_fp8_mode()
-
-
-@contextmanager
-def hopper_fp8_mode(mode: FP8Mode = "safe") -> Generator[None]:
-    """Activate selective Hopper FP8 (`'off'`, `'safe'`, or `'stretch'`) within a `with` scope."""
-    with _hopper_fp8_mode(mode):
-        yield
 
 
 @contextmanager
@@ -1099,13 +1078,13 @@ def _impl_flash_alg_attn_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
 ]:
     _record_triton_launch("flash_alg_attn_fwd")
     packed_in = (
-        u_c.contiguous(),
+        u_c,
         r_pos.contiguous(),
         d_scale_m.contiguous(),
-        sq_c.contiguous(),
-        sk_c.contiguous(),
-        sv.contiguous(),
-        v_vec.contiguous(),
+        sq_c,
+        sk_c,
+        sv,
+        v_vec,
         beta.contiguous(),
         gamma_t.contiguous(),
         tau.contiguous(),
@@ -1762,7 +1741,6 @@ def try_bf16_rational_ffn(x: Tensor, w12: Tensor, w3: Tensor) -> Tensor | None:
             flat,
             w12,
             w3,
-            swiglu_fwd=_OP_RATIONAL_FWD,
             swiglu_bwd=_OP_RATIONAL_BWD,
         )
         return out.view(*x.shape[:-1], w3.shape[0])

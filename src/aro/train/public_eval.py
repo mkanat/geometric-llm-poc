@@ -49,11 +49,10 @@ from aro.data.scaling_corpus import (
 )
 from aro.inference import StaticInferenceSession
 from aro.kernels import aro_runtime_mode
-from aro.models.aro_lm import AROLanguageModel, lm_log_probs
+from aro.models.aro_lm import lm_log_probs
 from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import highest_precision_scope, module_device, uncapped_ppl
 from aro.train import modal_train as mt
-from aro.train.train_lm import FINEWEB_BLOCK_ZERO
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -61,6 +60,8 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from tokenizers import Tokenizer
     from torch import Tensor
+
+    from aro.models.aro_lm import AROLanguageModel
 
 type JsonObject = dict[str, object]
 
@@ -75,13 +76,11 @@ class LongContextScores:
 
 
 def build_eval_session(
-    model: object,
+    model: AROLanguageModel,
     *,
     compile_backbone: bool = False,
-) -> StaticInferenceSession | None:
+) -> StaticInferenceSession:
     """Create a `StaticInferenceSession` for `AROLanguageModel`, optionally compiled."""
-    if not isinstance(model, AROLanguageModel):
-        return None
     session = StaticInferenceSession(model)
     if compile_backbone:
         session.compile_backbone_for_eval()
@@ -309,6 +308,7 @@ def load_strict_fp32_master(
         "checkpoint_sha256_verified": verified,
         "checkpoint_tokenizer_sha256": ckpt_tok_sha,
         "checkpoint_corpus_manifest_hash": ckpt_corpus_sha,
+        "summary": summary,
         "frame_contrasts_sha256": hashlib.sha256(frame.numpy().tobytes()).hexdigest(),
         "vocab_size": cfg.vocab_size,
         "n_layers": cfg.n_layers,
@@ -406,7 +406,7 @@ def score_token_spans(  # noqa: PLR0913
     max_batch_tokens: int = 16_384,
     max_batch_size: int = 64,
     max_context_tokens: int = 1024,
-    details_out: list[_SpanDetail | None] | None = None,
+    details_out: list[_SpanDetail] | None = None,
 ) -> tuple[list[float], list[bool]]:
     """Score log-prob sum and greedy exact-match over each ``(full_ids, start)`` span."""
     if min(max_batch_tokens, max_batch_size, max_context_tokens) <= 0:
@@ -414,14 +414,12 @@ def score_token_spans(  # noqa: PLR0913
         raise ValueError(msg)
     if not spans:
         return [], []
-    device = next(model.parameters()).device
+    device = module_device(model)
     prepared = _prepare_spans(spans, max_context_tokens)
     sums_out = [0.0] * len(spans)
     exact_out = [False] * len(spans)
     capture_details = details_out is not None
-    if details_out is not None:
-        details_out.clear()
-        details_out.extend([None] * len(spans))
+    details_by_idx: dict[int, _SpanDetail] = {}
 
     cursor = 0
     while cursor < len(prepared):
@@ -439,9 +437,11 @@ def score_token_spans(  # noqa: PLR0913
         ):
             sums_out[orig_idx] = total_lp
             exact_out[orig_idx] = matched
-            if details_out is not None:
-                details_out[orig_idx] = detail
+            if detail is not None:
+                details_by_idx[orig_idx] = detail
 
+    if details_out is not None:
+        details_out[:] = [details_by_idx[i] for i in range(len(spans))]
     return sums_out, exact_out
 
 
@@ -485,8 +485,8 @@ def evaluate_choice_task(  # noqa: PLR0913, PLR0914
         if predictions_out is not None:
             sorted_raw = sorted(cand_lp, reverse=True)
             sorted_norm = sorted(cand_norm, reverse=True)
-            other_raw = sorted_raw[1] if pred_raw == ex.answer and k > 1 else sorted_raw[0]
-            other_norm = sorted_norm[1] if pred_norm == ex.answer and k > 1 else sorted_norm[0]
+            other_raw = sorted_raw[1] if pred_raw == ex.answer else sorted_raw[0]
+            other_norm = sorted_norm[1] if pred_norm == ex.answer else sorted_norm[0]
             predictions_out.append(
                 {
                     "task": task,
@@ -539,15 +539,13 @@ def evaluate_lambada(
         raise ValueError(msg)
     spans = [encode_continuation_span(tok, ex.prompt, ex.target) for ex in examples]
     n_bytes = [continuation_utf8_bytes(ex.target) for ex in examples]
-    details: list[_SpanDetail | None] | None = [] if predictions_out is not None else None
+    details: list[_SpanDetail] | None = [] if predictions_out is not None else None
     log_probs, exact_matches = score_token_spans(
         model, spans, max_batch_tokens=max_batch_tokens, details_out=details
     )
     if predictions_out is not None and details is not None:
         for idx, ex in enumerate(examples):
             det = details[idx]
-            if det is None:  # pragma: no cover - every scored span fills its detail
-                raise RuntimeError(f"missing span detail at index {idx}")
             predictions_out.append(
                 {
                     "task": "lambada_openai",
@@ -700,10 +698,6 @@ def _evaluate_long_ids(  # noqa: PLR0913
     }
 
 
-def _clean_hellaswag_text(text: str) -> str:
-    return clean_hellaswag_text(text)
-
-
 def _hf_load_dataset(
     path: str, name: str | None = None, *, split: str, revision: str | None = None
 ) -> Sequence[dict[str, object]]:
@@ -748,7 +742,7 @@ def _fetch_hellaswag() -> list[JsonObject]:
     for row in _load_pinned_task_rows("hellaswag"):
         ctx = format_hellaswag_prompt(row)
         endings = cast("Sequence[object]", row["endings"])
-        choices = [" " + _clean_hellaswag_text(str(e)) for e in endings]
+        choices = [" " + clean_hellaswag_text(str(e)) for e in endings]
         items.append(
             {"prompt": ctx, "choices": choices, "answer": int(str(row["label"]))}
         )
@@ -766,8 +760,7 @@ def _fetch_piqa() -> list[JsonObject]:
     ]
 
 
-def _fetch_arc(subset: str) -> list[JsonObject]:
-    task = "arc_easy" if subset == "ARC-Easy" else "arc_challenge"
+def _fetch_arc(task: str) -> list[JsonObject]:
     items: list[JsonObject] = []
     for row in _load_pinned_task_rows(task):
         choice_map = cast("dict[str, Sequence[object]]", row["choices"])
@@ -896,7 +889,6 @@ def evaluate_capability_panel(  # noqa: PLR0912, PLR0914, PLR0915
                         raise ValueError(
                             "Capability panel fim_psm middle_mask disagrees with assistant_payload_mask"
                         )
-                    pay = mid
                 # Prefix with EOD seed `0` and close with EOD `0`, matching exact v5 atomic window!
                 seq = torch.tensor([[eod_id, *body, eod_id]], dtype=torch.long, device=dev)
                 inputs, targets = seq[:, :-1], seq[:, 1:]
@@ -972,8 +964,8 @@ _TASK_FETCHERS: dict[str, Callable[[], list[JsonObject]]] = {
     "lambada_openai": _fetch_lambada,
     "hellaswag": _fetch_hellaswag,
     "piqa": _fetch_piqa,
-    "arc_easy": lambda: _fetch_arc("ARC-Easy"),
-    "arc_challenge": lambda: _fetch_arc("ARC-Challenge"),
+    "arc_easy": lambda: _fetch_arc("arc_easy"),
+    "arc_challenge": lambda: _fetch_arc("arc_challenge"),
     "sciq": _fetch_sciq,
     "winogrande": _fetch_winogrande,
     "wikitext103": _fetch_wikitext103,
@@ -1012,7 +1004,8 @@ def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], s
 
 def load_pg19_eval(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], str]:
     """Load pretokenized PG-19 books and verify matching `tokenizer_sha256`."""
-    raw_obj = cast("object", json.loads(path.read_bytes()))
+    raw_bytes = path.read_bytes()
+    raw_obj = cast("object", json.loads(raw_bytes))
     if isinstance(raw_obj, dict):
         d = cast("dict[str, object]", raw_obj)
         if str(d.get("tokenizer_sha256", "")) != tokenizer_sha:
@@ -1020,7 +1013,7 @@ def load_pg19_eval(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], st
         items = cast("list[JsonObject]", d.get("docs", []))
         if not items:
             raise ValueError("v5 PG-19 eval artifact contains no documents")
-        return items, hashlib.sha256(path.read_bytes()).hexdigest()
+        return items, hashlib.sha256(raw_bytes).hexdigest()
     items = cast("list[JsonObject]", raw_obj)
     manifest = path.with_name("manifest.json")
     metadata = (
@@ -1035,9 +1028,6 @@ def load_pg19_eval(path: Path, tokenizer_sha: str) -> tuple[list[JsonObject], st
         msg = "PG-19 requires matching tokenizer_sha256 in manifest.json or each book"
         raise ValueError(msg)
     return items, stable_digest(items)
-
-
-_load_pg19 = load_pg19_eval
 
 
 def _require_cuda() -> torch.device:
@@ -1101,12 +1091,12 @@ def _load_verified_tokenizer(
 ) -> tuple[Tokenizer, str]:
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
     tok_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
-    pinned_sha = expected_sha256
-    if tokenizer_rel == "scaling_v3/tokenizer_p3_fineweb_4096.json":
-        pinned_sha = pinned_sha or FINEWEB_BLOCK_ZERO.tokenizer_sha256
+    if expected_sha256 is not None and tok_sha != expected_sha256.lower():
+        raise ValueError(
+            f"Tokenizer SHA-256 mismatch for {tok_path}: {tok_sha} != {expected_sha256.lower()}"
+        )
     tok = load_verified_tokenizer(
         tok_path,
-        expected_sha256=pinned_sha,
         expected_vocab_size=expected_vocab,
         expected_eod_id=expected_eod_id,
     )
@@ -1163,28 +1153,33 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
         torch.autocast("cuda", enabled=False),
     ):
         tok_path_abs = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
-        man_path_abs = tok_path_abs.parent / "manifest.json"
-        is_v5_release = False
-        if man_path_abs.is_file():
-            man_raw = cast("dict[str, object]", json.loads(man_path_abs.read_text(encoding="utf-8")))
-            is_v5_release = man_raw.get("schema") == "sota_v5"
         for task in cast("list[str]", request["tasks"]):
             t_task = time.monotonic()
             if task == "pg19":
-                pg19_rel = str(
-                    request.get(
-                        "pg19_path",
+                if "pg19_path" in request:
+                    pg19_rel = str(request["pg19_path"])
+                else:
+                    man_path_abs = tok_path_abs.parent / "manifest.json"
+                    is_v5_release = (
+                        man_path_abs.is_file()
+                        and cast(
+                            "dict[str, object]",
+                            json.loads(man_path_abs.read_text(encoding="utf-8")),
+                        ).get("schema")
+                        == "sota_v5"
+                    )
+                    pg19_rel = (
                         str(Path(tokenizer_rel).parent / "eval/pg19_eval.json")
                         if is_v5_release
-                        else "scaling_v1/pg19_eval/long_docs.json",
+                        else "scaling_v1/pg19_eval/long_docs.json"
                     )
-                )
-                items, sha = _load_pg19(Path(mt.REMOTE_DATA_MOUNT) / pg19_rel, tok_sha)
+                items, sha = load_pg19_eval(Path(mt.REMOTE_DATA_MOUNT) / pg19_rel, tok_sha)
             elif task in {"dev_capability", "final_capability"}:
                 cap_path = tok_path_abs.parent / "eval" / f"{task}.jsonl"
-                raw_lines = [ln for ln in cap_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                cap_bytes = cap_path.read_bytes()
+                raw_lines = [ln for ln in cap_bytes.decode("utf-8").splitlines() if ln.strip()]
                 cap_rows = [cast("JsonObject", json.loads(ln)) for ln in raw_lines]
-                task_shas[task] = hashlib.sha256(cap_path.read_bytes()).hexdigest()
+                task_shas[task] = hashlib.sha256(cap_bytes).hexdigest()
                 subset = cap_rows[:max_examples] if max_examples > 0 else cap_rows
                 results[task] = evaluate_capability_panel(
                     model, subset, eod_id=model.cfg.eod_token_id or 0

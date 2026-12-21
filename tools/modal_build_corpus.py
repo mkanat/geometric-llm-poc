@@ -64,6 +64,7 @@ from aro.data.local_tool_fixtures import generate_local_tool_loops
 from aro.data.scaling_corpus import (
     LongDocumentRecord,
     atomic_write_json,
+    collect_exact_utf8_byte_prefix,
     load_verified_tokenizer,
     sha256_file,
     verify_corpus_manifest,
@@ -120,9 +121,7 @@ from aro.data.v5_stage_helpers import (
     canonical_cap_cluster_key,
     canonical_raw_cluster_key,
     census_staged_predicate,
-    collect_exact_stratum_prefix,
-    collect_held_out_digests,
-    collect_held_out_rendered_digests,
+    collect_held_out_summary,
     commit_staged_record,
     conv_firewall_text,
     extract_fineweb_row,
@@ -494,7 +493,6 @@ def _verify_or_init_build_spec(out_dir: Path, build_spec: Mapping[str, object]) 
 
 
 _STAGE1_EXPECTED_OUTPUTS = (
-    "firewall_index.json",
     "firewall_bin/firewall_index.json",
     "firewall_bin/ngram_hi.npy",
     "firewall_bin/ngram_lo.npy",
@@ -519,7 +517,6 @@ _STAGE3_RAW_EXPECTED_OUTPUTS = (
     "kinds.u8",
     "overflow_held_content.bin",
     "overflow_held_groups.bin",
-    "overflow_held_rendered.bin",
     "eval_dev_fim.json",
     "eval_final_fim.json",
 )
@@ -699,16 +696,15 @@ def stage1_build_firewall(  # noqa: PLR0914, PLR0915
             code_spans=code_all,
         )
 
-    meta = fw.save_binary(
+    _ = fw.save_binary(
         fw_bin_dir,
         extra_meta={
             "benchmark_registry_sha256": reg_sha,
             "task_counts": task_counts,
         },
     )
-    # Mirror compact index JSON at release root for manifest binding.
-    root_fw_json = out_dir / "firewall_index.json"
-    fw_json_sha = atomic_write_json(root_fw_json, meta, indent=0)
+    fw_json_path = fw_bin_dir / "firewall_index.json"
+    fw_json_sha = sha256_file(fw_json_path)
     rep = fw.report()
     fw.close()
 
@@ -724,8 +720,7 @@ def stage1_build_firewall(  # noqa: PLR0914, PLR0915
         receipt_path,
         build_spec_sha256=spec_sha,
         output_files={
-            "firewall_index.json": root_fw_json,
-            "firewall_bin/firewall_index.json": fw_bin_dir / "firewall_index.json",
+            "firewall_bin/firewall_index.json": fw_json_path,
             "firewall_bin/ngram_hi.npy": fw_bin_dir / "ngram_hi.npy",
             "firewall_bin/ngram_lo.npy": fw_bin_dir / "ngram_lo.npy",
             "firewall_bin/ngram_task.npy": fw_bin_dir / "ngram_task.npy",
@@ -771,7 +766,7 @@ def stage2_fit_tokenizer(  # noqa: PLR0914, PLR0915
     out_dir = Path(_REMOTE_DATA_MOUNT) / run_dir_rel
     spec_sha = _verify_or_init_build_spec(out_dir, build_spec)
     receipt_path = out_dir / "stage2_done.json"
-    expected_fw_sha = fw_index_sha256 or sha256_file(out_dir / "firewall_index.json")
+    expected_fw_sha = fw_index_sha256 or sha256_file(out_dir / "firewall_bin" / "firewall_index.json")
     upstream = {"firewall_index_sha256": expected_fw_sha}
 
     cached = load_valid_stage_receipt(
@@ -838,10 +833,9 @@ def stage2_fit_tokenizer(  # noqa: PLR0914, PLR0915
                 continue
             if fw.match_task(text) is not None:
                 continue
-            ok, _ = dedup.accept(text, url=None if is_code else url, preserve_code_format=is_code)
-            if not ok:
-                continue
             d_dig, g_key = canonical_raw_cluster_key(text, url=url, repo_name=repo_name, is_code=is_code)
+            if not dedup.accept_digest(d_dig, url_digest=g_key if (not is_code and g_key != d_dig) else None):
+                continue
             # Route by canonical cluster group (`g_key` == repo/URL when present, else content) so
             # fit agrees 100% with Stage 3 raw group routing (`P0-4`).
             if (
@@ -862,7 +856,7 @@ def stage2_fit_tokenizer(  # noqa: PLR0914, PLR0915
             raw_bytes += len(text.encode("utf-8"))
             if raw_bytes >= budget:
                 break
-        trimmed, used = collect_exact_stratum_prefix(raw_texts, budget)
+        trimmed, used = collect_exact_utf8_byte_prefix(raw_texts, budget)
         sample_texts.extend(trimmed)
         fit_bytes_actual[src_key] = used
         fit_parents_accepted[src_key] = parents
@@ -905,11 +899,10 @@ def stage2_fit_tokenizer(  # noqa: PLR0914, PLR0915
 
             if fw.match_task(id_txt) is not None:
                 continue
-            ok, _ = dedup.accept(id_txt)
-            if not ok:
-                continue
             d_dig, g_key = canonical_cap_cluster_key(source=src_key, raw_identity_text=id_txt)
-            r_dig = rendered_conv_digest(conv_fit)
+            if not dedup.accept_digest(d_dig):
+                continue
+            r_dig = d_dig if conv_fit is conv_full else rendered_conv_digest(conv_fit)
             # Route conservatively on BOTH full parent/group AND rendered payload so identical
             # first-exchange renderings can NEVER cross fit -> dev/final (`P0-4`)!
             if (
@@ -940,7 +933,7 @@ def stage2_fit_tokenizer(  # noqa: PLR0914, PLR0915
                 raw_bytes += len(seg.encode("utf-8"))
             if raw_bytes >= budget:
                 break
-        trimmed, used = collect_exact_stratum_prefix(raw_segs, budget)
+        trimmed, used = collect_exact_utf8_byte_prefix(raw_segs, budget)
         sample_texts.extend(trimmed)
         fit_bytes_actual[src_key] = used
         fit_parents_accepted[src_key] = parents
@@ -1121,10 +1114,8 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
     kind_path = stage_dir / "kinds.u8"
     ov_c_path = stage_dir / "overflow_held_content.bin"
     ov_g_path = stage_dir / "overflow_held_groups.bin"
-    ov_r_path = stage_dir / "overflow_held_rendered.bin"
     overflow_held_content: set[bytes] = set()
     overflow_held_groups: set[bytes] = set()
-    overflow_held_rendered: set[bytes] = set()
 
     train_toks = 0
     long_train_toks = 0
@@ -1172,7 +1163,7 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
             def _emit(ids: Sequence[int], digest: bytes, g_key: bytes, split: str, kind: str) -> bytes:
                 nonlocal train_toks, long_train_toks, dev_toks, final_toks, long_eval_docs_got, kept_docs
                 arr = np.asarray(ids, dtype="<u2")
-                r_dig = rendered_token_ids_digest(ids)
+                r_dig = rendered_token_ids_digest(arr)
                 lbl_len = len(arr) + 1
                 _ = f_tok.write(memoryview(arr).cast("B"))
                 _ = f_len.write(np.asarray([len(arr)], dtype="<u4").tobytes())
@@ -1284,8 +1275,9 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
                     continue
                 if fw.match_task(text) is not None:
                     continue
-                ok, _ = dedup.accept(text, url=None if is_code else url, preserve_code_format=is_code)
-                if not ok:
+                if not dedup.accept_digest(
+                    digest, url_digest=g_key if (not is_code and g_key != digest) else None
+                ):
                     continue
                 # Quarantine any held-out candidate whose content or group was used in Stage 2 tokenizer fit (`P0-G`)!
                 if split != "train" and (digest in fit_content or g_key in fit_groups):
@@ -1331,8 +1323,8 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
                             tok, text, digest.hex(), min_total_labels=min_l, max_total_labels=max_l, seed=seed
                         )
                         if fim is not None:
-                            fim_r_dig = rendered_token_ids_digest(fim.body_ids)
                             if want_fim_eval:
+                                fim_r_dig = _emit(fim.body_ids, digest, g_key, split, "fim_psm")
                                 dest = eval_dev_fim if split == "dev" else eval_final_fim
                                 dest.append(
                                     {
@@ -1347,7 +1339,6 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
                                         "assistant_payload_mask": [1 if a else 0 for a in fim.assistant_payload_mask],
                                     }
                                 )
-                                _ = _emit(fim.body_ids, digest, g_key, split, "fim_psm")
                             else:
                                 _ = _emit(fim.body_ids, digest, g_key, "train", "fim_psm")
                                 tl = fim.total_labels_with_eod
@@ -1382,7 +1373,6 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
 
     _ = write_digest_set(ov_c_path, overflow_held_content)
     _ = write_digest_set(ov_g_path, overflow_held_groups)
-    _ = write_digest_set(ov_r_path, overflow_held_rendered)
     dev_fim_path = stage_dir / "eval_dev_fim.json"
     fin_fim_path = stage_dir / "eval_final_fim.json"
     _ = atomic_write_json(dev_fim_path, eval_dev_fim, indent=0)
@@ -1439,7 +1429,6 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
         "kinds.u8": kind_path,
         "overflow_held_content.bin": ov_c_path,
         "overflow_held_groups.bin": ov_g_path,
-        "overflow_held_rendered.bin": ov_r_path,
         "eval_dev_fim.json": dev_fim_path,
         "eval_final_fim.json": fin_fim_path,
     }
@@ -1571,13 +1560,15 @@ def stage3_ingest_capability_source(job: dict[str, object]) -> dict[str, object]
             return phase_ok and eval_ok
         return False
 
-    def _iter_candidates() -> Iterator[tuple[str, ChatConversation, str, str | None]]:  # noqa: PLR0912, PLR0915
-        """Yield `(parent_id, conv_to_render, raw_identity_text, template_family)`."""
+    def _iter_candidates() -> Iterator[  # noqa: PLR0912, PLR0914, PLR0915
+        tuple[str, ChatConversation, str, str | None, EncodedStructuredRecord | None, bool]
+    ]:
+        """Yield `(parent_id, conv_to_render, raw_identity_text, template_family, pre_rendered, is_modified)`."""
         nonlocal scanned_rows
         if src_name == "local_loops":
             for ex in generate_local_tool_loops(seed=seed, count=local_count):
                 scanned_rows += 1
-                yield ex.parent_id, ex.conversation, conv_firewall_text(ex.conversation), ex.template_family
+                yield ex.parent_id, ex.conversation, conv_firewall_text(ex.conversation), ex.template_family, None, False
             return
         if src_name == "synth_apigen":
             ds = _load_hf_dataset(
@@ -1592,7 +1583,7 @@ def stage3_ingest_capability_source(job: dict[str, object]) -> dict[str, object]
                 scanned_rows += 1
                 conv = adapt_synth_apigen_row(r)
                 if conv is not None:
-                    yield f"apigen_{idx}", conv, conv_firewall_text(conv), None
+                    yield f"apigen_{idx}", conv, conv_firewall_text(conv), None, None, False
             return
         cfg_name, split_name = V5_SMOLTALK2_SPLITS[src_name]
         # Shard OpenThoughts3 by native Parquet files under `Mid/` (`P0-B`, `P1-02`).
@@ -1620,7 +1611,7 @@ def stage3_ingest_capability_source(job: dict[str, object]) -> dict[str, object]
             if src_name == "openthoughts":
                 conv = adapt_openthoughts_row(r)
                 if conv is not None:
-                    yield f"ot_{shard_idx}_{idx}", conv, conv_firewall_text(conv), None
+                    yield f"ot_{shard_idx}_{idx}", conv, conv_firewall_text(conv), None, None, False
             elif src_name == "magpie":
                 # Derive identity from FULL raw conversation FIRST (`P0-04`), then pick
                 # first-exchange vs full according to main vs extension deficit (`P1-03`).
@@ -1633,10 +1624,13 @@ def stage3_ingest_capability_source(job: dict[str, object]) -> dict[str, object]
                     or (target_accepted_train > 0 and kept_main < max(1, target_accepted_train // 2))
                 )
                 chosen = conv_full
+                pre_rendered: EncodedStructuredRecord | None = None
+                is_modified = False
                 if prefer_main:
                     conv_first = adapt_smoltalk2_row(r, first_exchange_only=True, forbid_think=True)
                     if conv_first is not None:
                         chosen = conv_first
+                        is_modified = True
                 else:
                     rec_full = render_conversation(tok, conv_full)
                     if rec_full.total_labels_with_eod > 8192:
@@ -1644,25 +1638,28 @@ def stage3_ingest_capability_source(job: dict[str, object]) -> dict[str, object]
                         if conv_first is None:
                             continue
                         chosen = conv_first
-                yield f"magpie_{idx}", chosen, id_txt, None
+                        is_modified = True
+                    else:
+                        pre_rendered = rec_full
+                yield f"magpie_{idx}", chosen, id_txt, None, pre_rendered, is_modified
             elif src_name in {"persona_if", "everyday"}:
                 conv = adapt_smoltalk2_row(r, forbid_think=True)
                 if conv is not None:
-                    yield f"{src_name}_{idx}", conv, conv_firewall_text(conv), None
+                    yield f"{src_name}_{idx}", conv, conv_firewall_text(conv), None, None, False
             elif src_name in {"system_think", "multiturn_think"}:
                 conv = adapt_smoltalk2_row(r, require_think=True)
                 if conv is not None:
-                    yield f"{src_name}_{idx}", conv, conv_firewall_text(conv), None
+                    yield f"{src_name}_{idx}", conv, conv_firewall_text(conv), None, None, False
             elif src_name == "hermes":
                 conv = adapt_smoltalk2_row(r, require_closed_tool_loop=True, allow_call_only=True)
                 if conv is not None:
-                    yield f"hermes_{idx}", conv, conv_firewall_text(conv), None
+                    yield f"hermes_{idx}", conv, conv_firewall_text(conv), None, None, False
             elif src_name == "smolagents":
                 conv = adapt_smoltalk2_row(
                     r, require_closed_tool_loop=True, translate_smolagents_final_answer=True
                 )
                 if conv is not None:
-                    yield f"smolagents_{idx}", conv, conv_firewall_text(conv), None
+                    yield f"smolagents_{idx}", conv, conv_firewall_text(conv), None, None, False
             else:
                 raise ValueError(f"Unknown capability source {src_name!r}")
 
@@ -1684,17 +1681,16 @@ def stage3_ingest_capability_source(job: dict[str, object]) -> dict[str, object]
             split_path.open("wb") as f_spl,
             kind_path.open("wb") as f_knd,
         ):
-            for parent_id, conv, id_txt, tmpl_fam in _iter_candidates():
+            for parent_id, conv, id_txt, tmpl_fam, pre_rendered, is_modified in _iter_candidates():
                 if fw.match_task(id_txt) is not None:
-                    continue
-                ok, _ = dedup.accept(id_txt)
-                if not ok:
                     continue
                 digest, g_key = canonical_cap_cluster_key(
                     source=src_name, raw_identity_text=id_txt, template_family=tmpl_fam
                 )
-                r_dig = rendered_conv_digest(conv)
-                rec = render_conversation(tok, conv)
+                if not dedup.accept_digest(digest):
+                    continue
+                r_dig = rendered_conv_digest(conv) if is_modified else digest
+                rec = pre_rendered if pre_rendered is not None else render_conversation(tok, conv)
                 total_l = rec.total_labels_with_eod
                 if total_l > 8192:
                     quarantined_overlength += 1
@@ -1730,7 +1726,7 @@ def stage3_ingest_capability_source(job: dict[str, object]) -> dict[str, object]
 
                 if split in {"dev", "final"}:
                     bucket = eval_dev_records if split == "dev" else eval_final_records
-                    if len(bucket) < 512 and total_l <= 8192:
+                    if len(bucket) < 512:
                         len_bucket = "short" if total_l <= 512 else ("ext" if total_l <= 2048 else "long")
                         bucket.append(
                             {
@@ -1970,44 +1966,18 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     fit_content = load_digest_set(out_dir / "fit_content_digests.bin")
     fit_groups = load_digest_set(out_dir / "fit_group_digests.bin")
     fit_rendered = load_digest_set(out_dir / "fit_rendered_digests.bin")
-    held_content, held_groups = collect_held_out_digests(all_staged_dirs)
-    held_rendered = collect_held_out_rendered_digests(all_staged_dirs)
-    staged_eval_content: set[bytes] = set()
-    staged_eval_rendered: set[bytes] = set()
-    dev_eval_groups: set[bytes] = set()
-    final_eval_groups: set[bytes] = set()
-    for sdir in all_staged_dirs:
-        len_file = sdir / "lengths.u32"
-        if not len_file.is_file() or len_file.stat().st_size == 0:
-            continue
-        digests_b = (sdir / "digests.bin").read_bytes()
-        groups_f = sdir / "group_digests.bin"
-        groups_b = groups_f.read_bytes() if groups_f.is_file() else digests_b
-        rend_f = sdir / "rendered_digests.bin"
-        rend_b = rend_f.read_bytes() if rend_f.is_file() else None
-        splits_b = (sdir / "splits.u8").read_bytes()
-        for idx, sp_c in enumerate(splits_b):
-            if sp_c != 0:
-                c_b = digests_b[idx * 16 : (idx + 1) * 16]
-                g_b = groups_b[idx * 16 : (idx + 1) * 16]
-                staged_eval_content.add(c_b)
-                if rend_b is not None:
-                    staged_eval_rendered.add(rend_b[idx * 16 : (idx + 1) * 16])
-                if sp_c == 1:
-                    dev_eval_groups.add(g_b)
-                elif sp_c == 2:
-                    final_eval_groups.add(g_b)
-    tok_eval_overlap = fit_content & staged_eval_content
+    held = collect_held_out_summary(all_staged_dirs)
+    tok_eval_overlap = fit_content & held.staged_eval_content
     if tok_eval_overlap:
         raise RuntimeError(
             f"Tokenizer-to-eval leakage detected: {len(tok_eval_overlap)} content digests in BOTH fit and held-out eval!"
         )
-    tok_rend_overlap = fit_rendered & staged_eval_rendered
+    tok_rend_overlap = fit_rendered & held.staged_eval_rendered
     if tok_rend_overlap:
         raise RuntimeError(
             f"Tokenizer-to-eval rendered payload leakage detected: {len(tok_rend_overlap)} rendered digests!"
         )
-    dev_final_grp_overlap = dev_eval_groups & final_eval_groups
+    dev_final_grp_overlap = held.dev_eval_groups & held.final_eval_groups
     if dev_final_grp_overlap:
         raise RuntimeError(
             f"Held-out dev/final group collision detected: {len(dev_final_grp_overlap)} shared cluster groups!"
@@ -2222,9 +2192,12 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
 
     # 4. Load disjoint train capability & FIM pools into main (<=512), ext (513..2048), long_ext (2049..8192),
     #    also filtering out ANY record whose rendered payload digest appeared in held-out eval (`P0-4`)!
-    blocked_content: set[bytes] = set(held_content) | panel_blocked_content
-    blocked_groups: set[bytes] = set(held_groups) | panel_blocked_groups
-    blocked_rendered: set[bytes] = set(held_rendered) | panel_blocked_rendered
+    blocked_content = held.held_content
+    blocked_content.update(panel_blocked_content)
+    blocked_groups = held.held_groups
+    blocked_groups.update(panel_blocked_groups)
+    blocked_rendered = held.held_rendered
+    blocked_rendered.update(panel_blocked_rendered)
 
     main_atomic: dict[str, list[PackableRecord]] = {}
     ext_atomic: dict[str, list[PackableRecord]] = {}
@@ -2240,16 +2213,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             want_k = None
             m_min = 2
 
-        # Build content->rendered lookup for capability shards so rendered collisions are excluded from train.
-        cap_rendered_by_content: dict[bytes, bytes] = {}
-        for sd in sdirs:
-            rf = sd / "rendered_digests.bin"
-            if rf.is_file() and rf.stat().st_size > 0:
-                d_b = (sd / "digests.bin").read_bytes()
-                r_b = rf.read_bytes()
-                for off in range(0, min(len(d_b), len(r_b)), 16):
-                    cap_rendered_by_content[d_b[off : off + 16]] = r_b[off : off + 16]
-
         m_recs: list[PackableRecord] = []
         e_recs: list[PackableRecord] = []
         le_recs: list[PackableRecord] = []
@@ -2258,18 +2221,16 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             cap_src,
             blocked_content=blocked_content,
             blocked_groups=blocked_groups,
+            blocked_rendered=blocked_rendered,
             want_split="train",
             want_kind=want_k,
             min_label_len=m_min,
             max_label_len=8192,
             atomic=True,
         ):
-            r_dig = cap_rendered_by_content.get(cand.content_digest)
-            if r_dig is not None and r_dig in blocked_rendered:
-                continue
             blocked_content.add(cand.content_digest)
-            if r_dig is not None:
-                blocked_rendered.add(r_dig)
+            if cand.rendered_digest is not None:
+                blocked_rendered.add(cand.rendered_digest)
             lbl = cand.record.label_len
             if lbl <= 512:
                 m_recs.append(cand.record)
@@ -2392,8 +2353,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         global_parent_uses: dict[tuple[str, str], int],
         placements_by_phase: dict[str, list[AtomicPlacement]],
         filler_max_labels: Mapping[str, int],
-        *,
-        filler_aliases: Mapping[str, str] | None = None,
     ) -> tuple[list[PackedBlockResult], str, str, dict[str, object]]:
         streams = preset.phase_streams(phase_name)
         u_per_blk = min(preset.phase_updates_per_block(phase_name), total_updates)
@@ -2428,7 +2387,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             raw_quotas,
             raw_iters,
             allow_exhaustion_tolerance=0.05,
-            filler_source_aliases=filler_aliases,
         )
 
         def _on_record_commit(rec: PackableRecord) -> None:
@@ -2448,7 +2406,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         all_placements: list[AtomicPlacement] = []
         prev_sha: str | None = None
         rem_updates = total_updates
-        total_blocks = (total_updates + u_per_blk - 1) // u_per_blk
+        total_blocks = preset.phase_num_blocks(phase_name)
         block_id = 0
         u_offset = 0
         while rem_updates > 0:
@@ -2557,9 +2515,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         return results, blocks_sha, u_comp_sha, comp_check
 
     # 6. Progressive single-pass plan & pack (`extension -> long_extension -> main`):
-    #    each phase commits exact consumed doc identities into `mat_blocked_*` before the next census.
-    mat_blocked_c: set[bytes] = set(blocked_content)
-    mat_blocked_g: set[bytes] = set(blocked_groups)
+    #    each phase commits exact consumed doc identities into `blocked_content`/`blocked_groups` before the next census.
     mat_parent_uses: dict[tuple[str, str], int] = {}
     mat_placements: dict[str, list[AtomicPlacement]] = {}
 
@@ -2572,18 +2528,18 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     ext_c_seen: set[bytes] = set()
     ext_g_seen: set[bytes] = set()
     ext_long_supply = {
-        "long_fineweb": census_staged_predicate(_raw_dirs("fineweb"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
-        "long_dclm": census_staged_predicate(_raw_dirs("dclm"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
-        "long_code": census_staged_predicate(_raw_dirs("code"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
-        "pg19": census_staged_predicate(_raw_dirs("pg19"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, min_label_len=4_097, max_label_len=shared_long_max_pg19)[0],
+        "long_fineweb": census_staged_predicate(_raw_dirs("fineweb"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
+        "long_dclm": census_staged_predicate(_raw_dirs("dclm"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
+        "long_code": census_staged_predicate(_raw_dirs("code"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
+        "pg19": census_staged_predicate(_raw_dirs("pg19"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, min_label_len=4_097, max_label_len=shared_long_max_pg19)[0],
     }
     ext_fresh_supply = {
-        "fineweb": census_staged_predicate(_raw_dirs("fineweb"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=513, max_label_len=min(4_096, ext_max_raw))[0],
-        "dclm": census_staged_predicate(_raw_dirs("dclm"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=513, max_label_len=min(4_096, ext_max_raw))[0],
-        "cosmopedia": census_staged_predicate(_raw_dirs("cosmopedia"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=65, max_label_len=min(main_max_raw, ext_max_raw))[0],
-        "finemath": census_staged_predicate(_raw_dirs("finemath"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=65, max_label_len=min(main_max_raw, ext_max_raw))[0],
+        "fineweb": census_staged_predicate(_raw_dirs("fineweb"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=513, max_label_len=min(4_096, ext_max_raw))[0],
+        "dclm": census_staged_predicate(_raw_dirs("dclm"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=513, max_label_len=min(4_096, ext_max_raw))[0],
+        "cosmopedia": census_staged_predicate(_raw_dirs("cosmopedia"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=65, max_label_len=min(main_max_raw, ext_max_raw))[0],
+        "finemath": census_staged_predicate(_raw_dirs("finemath"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=ext_c_seen, seen_groups_out=ext_g_seen, dedup_group=True, min_label_len=65, max_label_len=min(main_max_raw, ext_max_raw))[0],
     }
-    ext_filler_caps = _surplus_filler_caps("extension", preset.ext_seq_len, ext_fresh_supply, ext_req, mat_blocked_c, mat_blocked_g)
+    ext_filler_caps = _surplus_filler_caps("extension", preset.ext_seq_len, ext_fresh_supply, ext_req, blocked_content, blocked_groups)
     ext_loop_cap, ext_loop_min = _closed_loop_only_supply(
         ext_atomic, total_updates=preset.ext_updates, streams=preset.phase_streams("extension"),
         updates_per_block=ext_u_blk, seq_len=preset.ext_seq_len, parent_uses=mat_parent_uses,
@@ -2607,22 +2563,22 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     mat_e_rc: set[bytes] = set()
     mat_e_rg: set[bytes] = set()
     mat_e_iters: dict[str, Iterator[PackableRecord]] = {
-        "long_fineweb": iter_staged_uncommitted(_raw_dirs("fineweb"), "long_fineweb", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=4_097, max_label_len=shared_long_max_raw, dedup_group_on_commit=True),
-        "long_dclm": iter_staged_uncommitted(_raw_dirs("dclm"), "long_dclm", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=4_097, max_label_len=shared_long_max_raw, dedup_group_on_commit=True),
-        "long_code": iter_staged_uncommitted(_raw_dirs("code"), "long_code", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=4_097, max_label_len=shared_long_max_raw),
-        "pg19": iter_staged_uncommitted(_raw_dirs("pg19"), "pg19", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=4_097, max_label_len=shared_long_max_pg19),
-        "fineweb": iter_staged_uncommitted(_raw_dirs("fineweb"), "fineweb", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=513, max_label_len=min(4_096, ext_max_raw), dedup_group_on_commit=True),
-        "dclm": iter_staged_uncommitted(_raw_dirs("dclm"), "dclm", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=513, max_label_len=min(4_096, ext_max_raw), dedup_group_on_commit=True),
-        "cosmopedia": iter_staged_uncommitted(_raw_dirs("cosmopedia"), "cosmopedia", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=65, max_label_len=min(main_max_raw, ext_max_raw), dedup_group_on_commit=True),
-        "finemath": iter_staged_uncommitted(_raw_dirs("finemath"), "finemath", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=65, max_label_len=min(main_max_raw, ext_max_raw), dedup_group_on_commit=True),
+        "long_fineweb": iter_staged_uncommitted(_raw_dirs("fineweb"), "long_fineweb", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=4_097, max_label_len=shared_long_max_raw, dedup_group_on_commit=True),
+        "long_dclm": iter_staged_uncommitted(_raw_dirs("dclm"), "long_dclm", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=4_097, max_label_len=shared_long_max_raw, dedup_group_on_commit=True),
+        "long_code": iter_staged_uncommitted(_raw_dirs("code"), "long_code", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=4_097, max_label_len=shared_long_max_raw),
+        "pg19": iter_staged_uncommitted(_raw_dirs("pg19"), "pg19", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=4_097, max_label_len=shared_long_max_pg19),
+        "fineweb": iter_staged_uncommitted(_raw_dirs("fineweb"), "fineweb", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=513, max_label_len=min(4_096, ext_max_raw), dedup_group_on_commit=True),
+        "dclm": iter_staged_uncommitted(_raw_dirs("dclm"), "dclm", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=513, max_label_len=min(4_096, ext_max_raw), dedup_group_on_commit=True),
+        "cosmopedia": iter_staged_uncommitted(_raw_dirs("cosmopedia"), "cosmopedia", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=65, max_label_len=min(main_max_raw, ext_max_raw), dedup_group_on_commit=True),
+        "finemath": iter_staged_uncommitted(_raw_dirs("finemath"), "finemath", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_e_meta, reserved_content=mat_e_rc, reserved_groups=mat_e_rg, min_label_len=65, max_label_len=min(main_max_raw, ext_max_raw), dedup_group_on_commit=True),
     }
     ext_blocks, ext_blocks_sha, ext_u_comp_sha, ext_comp = _pack_one_phase(
         "extension", preset.ext_updates, preset.ext_seq_len, ext_plan, ext_atomic, mat_e_iters,
-        mat_e_meta, mat_e_rc, mat_e_rg, mat_blocked_c, mat_blocked_g, mat_parent_uses, mat_placements,
+        mat_e_meta, mat_e_rc, mat_e_rg, blocked_content, blocked_groups, mat_parent_uses, mat_placements,
         ext_filler_caps,
     )
 
-    # Phase B: Long-extension plan from exact post-extension `mat_blocked_*` + pack.
+    # Phase B: Long-extension plan from exact post-extension `blocked_*` + pack.
     long_ext_plan: FeasibleQuotaPlan | None = None
     long_ext_blocks: list[PackedBlockResult] = []
     long_ext_blocks_sha = ""
@@ -2637,16 +2593,16 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         le_c_seen: set[bytes] = set()
         le_g_seen: set[bytes] = set()
         le_long_supply = {
-            "long_fineweb": census_staged_predicate(_raw_dirs("fineweb"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=le_c_seen, seen_groups_out=le_g_seen, dedup_group=True, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
-            "long_dclm": census_staged_predicate(_raw_dirs("dclm"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=le_c_seen, seen_groups_out=le_g_seen, dedup_group=True, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
-            "long_code": census_staged_predicate(_raw_dirs("code"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=le_c_seen, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
-            "pg19": census_staged_predicate(_raw_dirs("pg19"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=le_c_seen, min_label_len=4_097, max_label_len=shared_long_max_pg19)[0],
+            "long_fineweb": census_staged_predicate(_raw_dirs("fineweb"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=le_c_seen, seen_groups_out=le_g_seen, dedup_group=True, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
+            "long_dclm": census_staged_predicate(_raw_dirs("dclm"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=le_c_seen, seen_groups_out=le_g_seen, dedup_group=True, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
+            "long_code": census_staged_predicate(_raw_dirs("code"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=le_c_seen, min_label_len=4_097, max_label_len=shared_long_max_raw)[0],
+            "pg19": census_staged_predicate(_raw_dirs("pg19"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=le_c_seen, min_label_len=4_097, max_label_len=shared_long_max_pg19)[0],
         }
         le_short_avail = {
-            src: census_staged_predicate(_raw_dirs(src), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, dedup_group=True, min_label_len=65, max_label_len=1024)[0]
+            src: census_staged_predicate(_raw_dirs(src), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, dedup_group=True, min_label_len=65, max_label_len=min(preset.long_ext_seq_len, 1024))[0]
             for src in ("fineweb", "dclm", "cosmopedia", "finemath")
         }
-        le_filler_caps = _surplus_filler_caps("long_extension", preset.long_ext_seq_len, le_short_avail, {}, mat_blocked_c, mat_blocked_g)
+        le_filler_caps = compute_v5_surplus_filler_caps(preset, "long_extension", le_short_avail, {}, le_short_avail)
         le_loop_cap, le_loop_min = _closed_loop_only_supply(
             le_pools, total_updates=preset.long_ext_updates, streams=preset.phase_streams("long_extension"),
             updates_per_block=le_u_blk, seq_len=preset.long_ext_seq_len, parent_uses=mat_parent_uses,
@@ -2666,18 +2622,18 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         mat_le_rc: set[bytes] = set()
         mat_le_rg: set[bytes] = set()
         mat_le_iters: dict[str, Iterator[PackableRecord]] = {
-            "long_fineweb": iter_staged_uncommitted(_raw_dirs("fineweb"), "long_fineweb", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_le_meta, reserved_content=mat_le_rc, reserved_groups=mat_le_rg, min_label_len=4_097, max_label_len=shared_long_max_raw, dedup_group_on_commit=True),
-            "long_dclm": iter_staged_uncommitted(_raw_dirs("dclm"), "long_dclm", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_le_meta, reserved_content=mat_le_rc, reserved_groups=mat_le_rg, min_label_len=4_097, max_label_len=shared_long_max_raw, dedup_group_on_commit=True),
-            "long_code": iter_staged_uncommitted(_raw_dirs("code"), "long_code", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_le_meta, reserved_content=mat_le_rc, reserved_groups=mat_le_rg, min_label_len=4_097, max_label_len=shared_long_max_raw),
-            "pg19": iter_staged_uncommitted(_raw_dirs("pg19"), "pg19", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_le_meta, reserved_content=mat_le_rc, reserved_groups=mat_le_rg, min_label_len=4_097, max_label_len=shared_long_max_pg19),
+            "long_fineweb": iter_staged_uncommitted(_raw_dirs("fineweb"), "long_fineweb", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_le_meta, reserved_content=mat_le_rc, reserved_groups=mat_le_rg, min_label_len=4_097, max_label_len=shared_long_max_raw, dedup_group_on_commit=True),
+            "long_dclm": iter_staged_uncommitted(_raw_dirs("dclm"), "long_dclm", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_le_meta, reserved_content=mat_le_rc, reserved_groups=mat_le_rg, min_label_len=4_097, max_label_len=shared_long_max_raw, dedup_group_on_commit=True),
+            "long_code": iter_staged_uncommitted(_raw_dirs("code"), "long_code", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_le_meta, reserved_content=mat_le_rc, reserved_groups=mat_le_rg, min_label_len=4_097, max_label_len=shared_long_max_raw),
+            "pg19": iter_staged_uncommitted(_raw_dirs("pg19"), "pg19", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_le_meta, reserved_content=mat_le_rc, reserved_groups=mat_le_rg, min_label_len=4_097, max_label_len=shared_long_max_pg19),
         }
         long_ext_blocks, long_ext_blocks_sha, long_ext_u_comp_sha, long_ext_comp = _pack_one_phase(
             "long_extension", preset.long_ext_updates, preset.long_ext_seq_len, long_ext_plan,
-            le_pools, mat_le_iters, mat_le_meta, mat_le_rc, mat_le_rg, mat_blocked_c, mat_blocked_g,
+            le_pools, mat_le_iters, mat_le_meta, mat_le_rc, mat_le_rg, blocked_content, blocked_groups,
             mat_parent_uses, mat_placements, le_filler_caps,
         )
 
-    # Phase C: Main plan from exact remaining supply (`mat_blocked_*` post-ext & post-long-ext) + pack.
+    # Phase C: Main plan from exact remaining supply (`blocked_*` post-ext & post-long-ext) + pack.
     main_req = allocate_integer_quotas(preset.main_targets, V5_MAIN_PPM)
     main_u_blk = min(preset.phase_updates_per_block("main"), preset.main_updates)
     main_atomic_cap = compute_v5_phase_atomic_capacity(
@@ -2686,13 +2642,13 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     m_c_seen: set[bytes] = set()
     m_g_seen: set[bytes] = set()
     main_raw_avail_pre_filler = {
-        "fineweb": census_staged_predicate(_raw_dirs("fineweb"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=m_c_seen, seen_groups_out=m_g_seen, dedup_group=True, min_label_len=65, max_label_len=main_max_raw)[0],
-        "dclm": census_staged_predicate(_raw_dirs("dclm"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=m_c_seen, seen_groups_out=m_g_seen, dedup_group=True, min_label_len=65, max_label_len=main_max_raw)[0],
-        "cosmopedia": census_staged_predicate(_raw_dirs("cosmopedia"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=m_c_seen, seen_groups_out=m_g_seen, dedup_group=True, min_label_len=65, max_label_len=main_max_raw)[0],
-        "finemath": census_staged_predicate(_raw_dirs("finemath"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=m_c_seen, seen_groups_out=m_g_seen, dedup_group=True, min_label_len=65, max_label_len=main_max_raw)[0],
-        "code_ltr": census_staged_predicate(_raw_dirs("code"), blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, seen_out=m_c_seen, min_label_len=65, max_label_len=main_max_raw)[0],
+        "fineweb": census_staged_predicate(_raw_dirs("fineweb"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=m_c_seen, seen_groups_out=m_g_seen, dedup_group=True, min_label_len=65, max_label_len=main_max_raw)[0],
+        "dclm": census_staged_predicate(_raw_dirs("dclm"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=m_c_seen, seen_groups_out=m_g_seen, dedup_group=True, min_label_len=65, max_label_len=main_max_raw)[0],
+        "cosmopedia": census_staged_predicate(_raw_dirs("cosmopedia"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=m_c_seen, seen_groups_out=m_g_seen, dedup_group=True, min_label_len=65, max_label_len=main_max_raw)[0],
+        "finemath": census_staged_predicate(_raw_dirs("finemath"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=m_c_seen, seen_groups_out=m_g_seen, dedup_group=True, min_label_len=65, max_label_len=main_max_raw)[0],
+        "code_ltr": census_staged_predicate(_raw_dirs("code"), blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, seen_out=m_c_seen, min_label_len=65, max_label_len=main_max_raw)[0],
     }
-    main_filler_caps = _surplus_filler_caps("main", preset.main_seq_len, main_raw_avail_pre_filler, main_req, mat_blocked_c, mat_blocked_g)
+    main_filler_caps = _surplus_filler_caps("main", preset.main_seq_len, main_raw_avail_pre_filler, main_req, blocked_content, blocked_groups)
     main_loop_cap, main_loop_min = _closed_loop_only_supply(
         main_atomic, total_updates=preset.main_updates, streams=preset.phase_streams("main"),
         updates_per_block=main_u_blk, seq_len=preset.main_seq_len, parent_uses=mat_parent_uses,
@@ -2715,15 +2671,15 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     mat_m_rc: set[bytes] = set()
     mat_m_rg: set[bytes] = set()
     mat_m_iters: dict[str, Iterator[PackableRecord]] = {
-        "fineweb": iter_staged_uncommitted(_raw_dirs("fineweb"), "fineweb", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw, dedup_group_on_commit=True),
-        "dclm": iter_staged_uncommitted(_raw_dirs("dclm"), "dclm", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw, dedup_group_on_commit=True),
-        "cosmopedia": iter_staged_uncommitted(_raw_dirs("cosmopedia"), "cosmopedia", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw, dedup_group_on_commit=True),
-        "finemath": iter_staged_uncommitted(_raw_dirs("finemath"), "finemath", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw, dedup_group_on_commit=True),
-        "code_ltr": iter_staged_uncommitted(_raw_dirs("code"), "code_ltr", blocked_content=mat_blocked_c, blocked_groups=mat_blocked_g, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw),
+        "fineweb": iter_staged_uncommitted(_raw_dirs("fineweb"), "fineweb", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw, dedup_group_on_commit=True),
+        "dclm": iter_staged_uncommitted(_raw_dirs("dclm"), "dclm", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw, dedup_group_on_commit=True),
+        "cosmopedia": iter_staged_uncommitted(_raw_dirs("cosmopedia"), "cosmopedia", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw, dedup_group_on_commit=True),
+        "finemath": iter_staged_uncommitted(_raw_dirs("finemath"), "finemath", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw, dedup_group_on_commit=True),
+        "code_ltr": iter_staged_uncommitted(_raw_dirs("code"), "code_ltr", blocked_content=blocked_content, blocked_groups=blocked_groups, blocked_rendered=blocked_rendered, record_meta_out=mat_m_meta, reserved_content=mat_m_rc, reserved_groups=mat_m_rg, min_label_len=65, max_label_len=main_max_raw),
     }
     main_blocks, main_blocks_sha, main_u_comp_sha, main_comp = _pack_one_phase(
         "main", preset.main_updates, preset.main_seq_len, main_plan, main_atomic, mat_m_iters,
-        mat_m_meta, mat_m_rc, mat_m_rg, mat_blocked_c, mat_blocked_g, mat_parent_uses, mat_placements,
+        mat_m_meta, mat_m_rc, mat_m_rg, blocked_content, blocked_groups, mat_parent_uses, mat_placements,
         main_filler_caps,
     )
     _ = verify_global_parent_exposures(mat_placements)

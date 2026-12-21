@@ -5,8 +5,8 @@ stress testing, and kernel-level CUDA profiler breakdowns across parallel Modal 
 
 Usage:
   uv run modal run tools/modal_benchmark.py
-  uv run modal run tools/modal_benchmark.py --sizes 150,350 --lengths 512,2048
-  uv run modal run tools/modal_benchmark.py --corpus-subdir scaling_v49k
+  uv run modal run tools/modal_benchmark.py --pilots c6,c8 --lengths 512,2048
+  uv run modal run tools/modal_benchmark.py --corpus-subdir scaling_v5/sota_v5_21b/b01
   uv run modal run tools/modal_benchmark.py --baseline tmp/benchmark_reports/prev/report.json
   uv run modal run tools/modal_benchmark.py --gpu H200! --no-parallel
 """
@@ -48,7 +48,11 @@ from aro.nn_utils import (
     seed_all,
 )
 from aro.train import modal_train as mt
-from aro.train.sota_717m import ARCH_717M_SPECS, build_717m_aro_cfg
+from aro.train.sota_717m import (
+    ARCH_717M_SPECS,
+    PRESET_TO_ARCH_SCHED,
+    build_717m_aro_cfg,
+)
 from aro.train.train_lm import (
     CudaGraphStepRunner,
     StridedBlockReader,
@@ -79,12 +83,8 @@ _DEFAULT_PILOT_SHARDS: tuple[tuple[str, int, tuple[int, ...]], ...] = (
     ("717m_pilot_14l", 131_072, (512, 2048)),
 )
 _PILOT_TO_ARCH: dict[str, Arch717MName] = {
-    "717m_pilot_c6": "c6",
-    "717m_pilot_c8": "c8",
-    "717m_pilot_14l": "14l",
-    "c6": "c6",
-    "c8": "c8",
-    "14l": "14l",
+    **{name: name for name in ARCH_717M_SPECS},
+    **{preset: arch for preset, (arch, sched) in PRESET_TO_ARCH_SCHED.items() if sched == "pilot"},
 }
 
 app = modal.App("aro-gpu-benchmark")
@@ -151,13 +151,14 @@ def _available_benchmark_steps(
     return avail
 
 
-def _read_benchmark_batch(
+def _read_benchmark_batch(  # noqa: PLR0913
     data: torch.Tensor | StridedBlockReader,
     step_idx: int,
     batch: int,
     length: int,
     *,
     allow_benchmark_wrap: bool = False,
+    unique_avail: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Read one production-identical `(xb, yb)` batch (concatenating consecutive 65k updates for GA8).
 
@@ -177,7 +178,7 @@ def _read_benchmark_batch(
         reads = batch // streams
         eff_step = step_idx
         if allow_benchmark_wrap:
-            avail = _available_benchmark_steps(data, batch)
+            avail = _available_benchmark_steps(data, batch) if unique_avail is None else unique_avail
             assert avail is not None  # noqa: S101
             eff_step = step_idx % avail
         xs: list[torch.Tensor] = []
@@ -482,7 +483,10 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     if accum <= 0 or batch % accum != 0:
         raise ValueError(f"grad_accum={accum} must be a positive divisor of batch={batch}")
     micro = batch // accum
-    x_full, y_full = _read_benchmark_batch(data, 0, batch, length, allow_benchmark_wrap=True)
+    unique_avail = _available_benchmark_steps(data, batch)
+    x_full, y_full = _read_benchmark_batch(
+        data, 0, batch, length, allow_benchmark_wrap=True, unique_avail=unique_avail
+    )
     x, y = x_full[:micro], y_full[:micro]
     torch.cuda.reset_peak_memory_stats()
     parity = _parity(model, x[:1].cuda(), y[:1].cuda(), fp8=fp8)
@@ -510,7 +514,9 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 model.forward_loss, opt, (x.cuda(), y.cuda()), grad_accum_steps=accum
             )
         launches = get_triton_launch_counts()
-        check_x, check_y = _read_benchmark_batch(data, 1, batch, length, allow_benchmark_wrap=True)
+        check_x, check_y = _read_benchmark_batch(
+            data, 1, batch, length, allow_benchmark_wrap=True, unique_avail=unique_avail
+        )
 
         def run_batch(xb: torch.Tensor, yb: torch.Tensor) -> torch.Tensor:
             if accum == 1:
@@ -539,12 +545,13 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 "parity": parity,
             }
         steps_requested = warmup + timed + 10
-        unique_avail = _available_benchmark_steps(data, batch)
         wrapped_for_bench = unique_avail is not None and steps_requested > unique_avail
         batches = [
-            (xb.contiguous().pin_memory(), yb.contiguous().pin_memory())
+            (xb.contiguous(), yb.contiguous())
             for xb, yb in (
-                _read_benchmark_batch(data, i, batch, length, allow_benchmark_wrap=True)
+                _read_benchmark_batch(
+                    data, i, batch, length, allow_benchmark_wrap=True, unique_avail=unique_avail
+                )
                 for i in range(steps_requested)
             )
         ]
@@ -645,7 +652,6 @@ def _bench(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "attention_kernels_ms": attention_ms,
         "eods_per_step": eods / len(batches),
         "readout_kernels_ms": readout_ms,
-        "readout_triton_only_ms": readout_ms,
         "forward_backward_ms": round(ms - update_ms, 3),
         "kernels": kernels,
     }

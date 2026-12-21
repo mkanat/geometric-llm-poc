@@ -20,6 +20,7 @@ py_library(
         "//src/aro:__pkg__",
         "//src/aro/train:__pkg__",
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         "@pypi//tokenizers",
@@ -46,12 +47,63 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_data",
+    srcs = ["posttrain_data.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+        ":posttrain_sources",
+        ":scaling_corpus",
+        "@pypi//numpy",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
+    name = "posttrain_sources",
+    srcs = ["posttrain_sources.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+        ":v5_recipe",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "posttrain_tasks",
+    srcs = ["posttrain_tasks.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
     name = "scaling_corpus",
     srcs = ["scaling_corpus.py"],
     imports = ["../.."],
     visibility = [
         "//src/aro/train:__pkg__",
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         "//src/aro:spec_parsing",
@@ -67,6 +119,7 @@ py_library(
     visibility = [
         "//src/aro/train:__pkg__",
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         ":chat_format",
@@ -99,6 +152,7 @@ py_library(
     visibility = [
         "//src/aro/train:__pkg__",
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         ":benchmark_registry",
@@ -116,6 +170,7 @@ py_library(
     visibility = [
         "//src/aro/train:__pkg__",
         "//tests:__pkg__",
+        "//tools:__pkg__",
     ],
     deps = [
         ":chat_format",
@@ -135,6 +190,9 @@ pyright_test(
         ":chat_format",
         ":data",
         ":local_tool_fixtures",
+        ":posttrain_data",
+        ":posttrain_sources",
+        ":posttrain_tasks",
         ":scaling_corpus",
         ":sota_corpus",
         ":v5_packer",

@@ -12,6 +12,7 @@ Pure-geometry, zero-Transformer, zero-transcendental forward architecture:
 
 from __future__ import annotations
 
+import contextvars
 import math
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -105,6 +106,17 @@ _RETIRED_CONFIG_KEYS: dict[str, object] = {
     "projection_precision": "fp32",
     "legacy_frame_sqrt": False,
 }
+
+
+def _checkpoint_preserving_ctx[T](fn: Callable[..., T], *args: object) -> T:
+    """Run non-reentrant checkpoint preserving Python ContextVars (e.g., Hopper/FP8 mode) across autograd worker threads."""
+    ctx = contextvars.copy_context()
+    ckpt_fn = cast("Callable[..., T]", _ckpt_mod.checkpoint)
+
+    def _wrapped(*call_args: object) -> T:
+        return ctx.run(fn, *call_args)
+
+    return ckpt_fn(_wrapped, *args, use_reentrant=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -523,7 +535,6 @@ class AROLanguageModel(nn.Module):
             if (use_compiled and not use_ckpt_layers and self._compiled_layer_fns is not None)
             else [layer.forward for layer in self._typed_layers]
         )
-        ckpt_layer = cast("Callable[..., tuple[Tensor, Tensor]]", _ckpt_mod.checkpoint)
         for idx, layer_fn in enumerate(layer_fns):
             packed = None if self._capture_weights is None else self._capture_weights[idx]
             if packed is not None:
@@ -549,7 +560,7 @@ class AROLanguageModel(nn.Module):
                         starts=st,
                     )
 
-                x, s = ckpt_layer(
+                x, s = _checkpoint_preserving_ctx(
                     _run_layer,
                     x,
                     s,
@@ -557,7 +568,6 @@ class AROLanguageModel(nn.Module):
                     roles,
                     packed,
                     starts,
-                    use_reentrant=False,
                 )
             else:
                 x, s = layer_fn(
@@ -687,8 +697,7 @@ class AROLanguageModel(nn.Module):
             pts_c = sel_pts[start:end]
             tgt_c = sel_targets[start:end]
             if use_ckpt:
-                ckpt_fn = cast("Callable[..., Tensor]", _ckpt_mod.checkpoint)
-                lp_c = ckpt_fn(
+                lp_c = _checkpoint_preserving_ctx(
                     self._selected_chunk_lp,
                     pts_c,
                     frame.vocab_centroid,
@@ -696,7 +705,6 @@ class AROLanguageModel(nn.Module):
                     frame.vocab_sq_norms,
                     frame.vocab_scale_sq,
                     tgt_c,
-                    use_reentrant=False,
                 )
             else:
                 lp_c = self._selected_chunk_lp(
@@ -741,7 +749,7 @@ class AROLanguageModel(nn.Module):
         lp_c = lp_v.gather(-1, targets_chunk.unsqueeze(-1)).squeeze(-1)
         return lp_c, kl_c
 
-    def forward_action_log_probs_and_kl(  # noqa: PLR0914
+    def forward_action_log_probs_and_kl(
         self,
         ids: Tensor,
         targets: Tensor,
@@ -771,13 +779,12 @@ class AROLanguageModel(nn.Module):
         use_ckpt = torch.is_grad_enabled() and (
             sel_pts.requires_grad or self.token_emb.requires_grad or self.log_gamma.requires_grad
         )
-        ckpt_fn = cast("Callable[..., tuple[Tensor, Tensor]]", _ckpt_mod.checkpoint)
         lp_chunks: list[Tensor] = []
         kl_chunks: list[Tensor] = []
         for start in range(0, n_sel, chunk_size):
             end = min(n_sel, start + chunk_size)
             if use_ckpt:
-                lp_c, kl_c = ckpt_fn(
+                lp_c, kl_c = _checkpoint_preserving_ctx(
                     self._selected_chunk_lp_and_kl,
                     sel_pts[start:end],
                     sel_ref_pts[start:end],
@@ -791,7 +798,6 @@ class AROLanguageModel(nn.Module):
                     ref_frame.vocab_sq_norms,
                     ref_frame.vocab_scale_sq,
                     ref_model,
-                    use_reentrant=False,
                 )
             else:
                 lp_c, kl_c = self._selected_chunk_lp_and_kl(

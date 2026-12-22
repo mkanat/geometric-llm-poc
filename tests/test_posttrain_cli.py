@@ -1174,3 +1174,23 @@ def test_p1_3_locked_lite_192_campaign_completes_under_25_usd(tmp_path: Path) ->
     eval_panels = [d["eval_panel_override"] for d in fake.call_details if d["stage"] == "eval"]
     assert eval_panels == ["dev", "dev", "dev", "locked"]
     assert res["final_parent"] == "runs/rl.pt"
+
+
+def test_posttrain_worker_cuda_microbatch_and_chunk_defaults() -> None:
+    """CUDA post-training packs 8,192-token microbatches and 1,024-position readout chunks by default."""
+    import torch  # noqa: PLC0415
+
+    from aro.train import posttrain_worker as pw  # noqa: PLC0415
+
+    cuda_dev = torch.device("cuda")
+    cpu_dev = torch.device("cpu")
+    assert pw._default_micro_windows(512, 128, cuda_dev, {}) == 16  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_windows(2048, 32, cuda_dev, {}) == 4  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_windows(512, 128, cpu_dev, {}) == 1  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_windows(512, 128, cuda_dev, {"micro_batch_windows": 2}) == 2  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_pairs(2048, 32, cuda_dev, {}) == 4  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_pairs(2048, 32, cpu_dev, {}) == 1  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_pairs(2048, 32, cuda_dev, {"micro_batch_pairs": 2}) == 2  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_chunk_size(cuda_dev, {}) == 1024  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_chunk_size(cpu_dev, {}) == 256  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_chunk_size(cuda_dev, {"chunk_size": 512}) == 512  # pyright: ignore[reportPrivateUsage]

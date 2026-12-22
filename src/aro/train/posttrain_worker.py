@@ -16,6 +16,7 @@ import json
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -56,7 +57,8 @@ from aro.data.scaling_corpus import (
     token_utf8_byte_lengths,
 )
 from aro.inference import StaticInferenceSession
-from aro.nn_utils import backward_loss, highest_precision_scope
+from aro.kernels import fast_hopper_mode, hopper_fp8_mode
+from aro.nn_utils import backward_loss, highest_precision_scope, module_device
 from aro.train.distributed import (
     allreduce_any_bool_,
     allreduce_sum_tensor_,
@@ -122,7 +124,7 @@ from aro.train.public_eval import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
 
     from tokenizers import Tokenizer
 
@@ -437,6 +439,45 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913, PLR0914
     return cache, header
 
 
+_CUDA_DEFAULT_MICROBATCH_TOKENS = 8_192
+_CUDA_DEFAULT_CHUNK_SIZE = 1_024
+
+
+@contextmanager
+def _cuda_fast_train_ctx(dev: torch.device, *, fp8: bool = True) -> Generator[None]:
+    if dev.type != "cuda":
+        yield
+        return
+    with fast_hopper_mode(), hopper_fp8_mode("safe" if fp8 else "off"):  # pragma: no cover
+        yield
+
+
+def _default_micro_windows(
+    bucket_len: int, local_windows: int, dev: torch.device, payload: dict[str, object]
+) -> int:
+    if "micro_batch_windows" in payload:
+        return max(1, min(local_windows, int(str(payload["micro_batch_windows"]))))
+    if dev.type == "cuda":
+        return max(1, min(local_windows, _CUDA_DEFAULT_MICROBATCH_TOKENS // max(1, bucket_len)))
+    return 1
+
+
+def _default_micro_pairs(
+    slot_len: int, local_pairs: int, dev: torch.device, payload: dict[str, object]
+) -> int:
+    if "micro_batch_pairs" in payload:
+        return max(1, min(local_pairs, int(str(payload["micro_batch_pairs"]))))
+    if dev.type == "cuda":
+        return max(1, min(local_pairs, _CUDA_DEFAULT_MICROBATCH_TOKENS // max(1, slot_len)))
+    return 1
+
+
+def _default_chunk_size(dev: torch.device, payload: dict[str, object]) -> int:
+    if "chunk_size" in payload:
+        return int(str(payload["chunk_size"]))
+    return _CUDA_DEFAULT_CHUNK_SIZE if dev.type == "cuda" else 256
+
+
 def _hourly_rate_from_payload(payload: dict[str, object], world_size: int, device_type: str) -> float:
     if device_type == "cpu":
         return 0.0
@@ -461,11 +502,11 @@ def _run_sft_stage(  # noqa: PLR0913
     stop_deadline_unix: float | None = None,
     device_type: str = "cpu",
 ) -> dict[str, object]:
+    dev = module_device(model)
     total_steps = int(str(payload["total_steps"]))
     seg_end_raw = payload.get("segment_end_step")
     seg_end = None if seg_end_raw is None else int(str(seg_end_raw))
     batch_positions = int(str(payload.get("batch_positions", 65_536)))
-    micro_windows = max(1, int(str(payload.get("micro_batch_windows", 1))))
     long_frac_raw = payload.get("long_sft_fraction")
     long_frac = None if long_frac_raw is None else float(str(long_frac_raw))
     allow_wrap = bool(payload.get("allow_fixture"))
@@ -486,6 +527,7 @@ def _run_sft_stage(  # noqa: PLR0913
 
     def _batch_fn(step: int, rank: int) -> list[object]:
         b_len, local_windows, b_step = step_plan[step]
+        micro_windows = _default_micro_windows(b_len, local_windows, dev, payload)
         b = read_batch(
             build_dir,
             b_step,
@@ -510,7 +552,7 @@ def _run_sft_stage(  # noqa: PLR0913
         emb_lr_scale=float(str(payload.get("emb_lr_scale", 1.0))),
         radial_lr_scale=float(str(payload.get("radial_lr_scale", 1.0))),
         save_every=int(str(payload.get("save_every", 0))),
-        chunk_size=int(str(payload.get("chunk_size", 256))),
+        chunk_size=_default_chunk_size(dev, payload),
         parent_sha256=parent_sha256,
         input_sha256=manifest_sha256,
         lineage_sha256=str(payload.get("lineage_sha256", "")),
@@ -520,15 +562,16 @@ def _run_sft_stage(  # noqa: PLR0913
         checkpoint_interval_s=float(str(payload.get("checkpoint_interval_s", 600.0))),
         hourly_usd_rate=_hourly_rate_from_payload(payload, ctx.world_size, device_type),
     )
-    res = run_stage(
-        model,
-        run_cfg,
-        ctx,
-        _batch_fn,
-        attempt_dir=attempt_dir,
-        resume_from=resume_from,
-        runs_root=output_root,
-    )
+    with _cuda_fast_train_ctx(dev, fp8=True):
+        res = run_stage(
+            model,
+            run_cfg,
+            ctx,
+            _batch_fn,
+            attempt_dir=attempt_dir,
+            resume_from=resume_from,
+            runs_root=output_root,
+        )
     return asdict(res)
 
 
@@ -559,9 +602,9 @@ def _run_pref_stage(  # noqa: PLR0913
     if batch_pairs <= 0 or batch_pairs % ctx.world_size != 0:
         raise ValueError(f"batch_pairs={batch_pairs} must be a positive multiple of world_size={ctx.world_size}")
     local_pairs = batch_pairs // ctx.world_size
-    micro_pairs = max(1, int(str(payload.get("micro_batch_pairs", 1))))
+    micro_pairs = _default_micro_pairs(manifest.pref_slot_len, local_pairs, dev, payload)
     pref_mode = cast("PrefLossMode", str(payload.get("pref_mode", "simpo")))
-    chunk_size = int(str(payload.get("chunk_size", 256)))
+    chunk_size = _default_chunk_size(dev, payload)
     allow_wrap = bool(payload.get("allow_fixture"))
 
     ref_cache: ReferenceScoreCache | None = None
@@ -614,17 +657,18 @@ def _run_pref_stage(  # noqa: PLR0913
         checkpoint_interval_s=float(str(payload.get("checkpoint_interval_s", 600.0))),
         hourly_usd_rate=_hourly_rate_from_payload(payload, ctx.world_size, device_type),
     )
-    res = run_stage(
-        model,
-        run_cfg,
-        ctx,
-        _batch_fn,
-        attempt_dir=attempt_dir,
-        resume_from=resume_from,
-        ref_cache=ref_cache,
-        expected_ref_header=ref_header,
-        runs_root=output_root,
-    )
+    with _cuda_fast_train_ctx(dev, fp8=True):
+        res = run_stage(
+            model,
+            run_cfg,
+            ctx,
+            _batch_fn,
+            attempt_dir=attempt_dir,
+            resume_from=resume_from,
+            ref_cache=ref_cache,
+            expected_ref_header=ref_header,
+            runs_root=output_root,
+        )
     return asdict(res)
 
 
@@ -940,9 +984,9 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
         grad_clip=float(str(payload.get("grad_clip", 1.0))),
         policy_cfg=PolicyLossConfig(kl_coeff=kl_coeff, action_budget_h=max_new_tokens),
         max_replay_ratio_err=float(str(payload.get("max_replay_ratio_err", 1.0e-2))),
-        replay_microbatch_size=int(str(payload.get("replay_microbatch_size", 2))),
+        replay_microbatch_size=int(str(payload.get("replay_microbatch_size", 8 if dev.type == "cuda" else 2))),
         save_every_batches=int(str(payload.get("save_every_batches", 8))),
-        chunk_size=int(str(payload.get("chunk_size", 256))),
+        chunk_size=_default_chunk_size(dev, payload),
         parent_sha256=parent_sha256,
         input_sha256=f"rl_seed:{seed}:H:{max_new_tokens}",
         lineage_sha256=str(payload.get("lineage_sha256", "")),
@@ -994,38 +1038,48 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     short_rates: list[float] = []
     long_rates: list[float] = []
     truncated = False
+    cal_chunk_size = _default_chunk_size(dev, payload)
     probe_model = copy.deepcopy(model)
     _ = probe_model.train()
-    for b_len in sorted(manifest.buckets):
-        if b_len > probe_model.cfg.max_seq_len:
-            continue
-        if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-            truncated = True
-            break
-        b = read_batch(
-            build_dir, 0, ctx.rank, world_size=ctx.world_size, bucket_len=b_len, local_batch=1, allow_wrap=allow_wrap
-        )
-        x_d, y_d, m_d = b.x.to(dev), b.y.to(dev), b.mask.to(dev)
-        probe_model.zero_grad(set_to_none=True)
-        lp_w = probe_model.forward_action_log_probs(x_d, y_d, m_d)
-        if lp_w.numel() > 0:
-            backward_loss(-lp_w.mean())
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-        t_b0 = time.perf_counter()
-        for _ in range(timed_iters):
+    with _cuda_fast_train_ctx(dev, fp8=True):
+        for b_len in sorted(manifest.buckets):
+            if b_len > probe_model.cfg.max_seq_len:
+                continue
+            if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                truncated = True
+                break
+            avail_w = max(1, manifest.buckets[b_len].num_windows // max(1, ctx.world_size))
+            cal_local_batch = _default_micro_windows(b_len, avail_w, dev, payload)
+            b = read_batch(
+                build_dir,
+                0,
+                ctx.rank,
+                world_size=ctx.world_size,
+                bucket_len=b_len,
+                local_batch=cal_local_batch,
+                allow_wrap=allow_wrap,
+            )
+            x_d, y_d, m_d = b.x.to(dev), b.y.to(dev), b.mask.to(dev)
             probe_model.zero_grad(set_to_none=True)
-            lp_t = probe_model.forward_action_log_probs(x_d, y_d, m_d)
-            if lp_t.numel() > 0:
-                backward_loss(-lp_t.mean())
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-        dt = max(1e-6, time.perf_counter() - t_b0)
-        pos_per_s = (float(x_d.numel()) * timed_iters) / dt
-        if b_len >= 4096:
-            long_rates.append(pos_per_s)
-        else:
-            short_rates.append(pos_per_s)
+            lp_w = probe_model.forward_action_log_probs(x_d, y_d, m_d, chunk_size=cal_chunk_size)
+            if lp_w.numel() > 0:
+                backward_loss(-lp_w.mean())
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            t_b0 = time.perf_counter()
+            for _ in range(timed_iters):
+                probe_model.zero_grad(set_to_none=True)
+                lp_t = probe_model.forward_action_log_probs(x_d, y_d, m_d, chunk_size=cal_chunk_size)
+                if lp_t.numel() > 0:
+                    backward_loss(-lp_t.mean())
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            dt = max(1e-6, time.perf_counter() - t_b0)
+            pos_per_s = (float(x_d.numel()) * timed_iters) / dt
+            if b_len >= 4096:
+                long_rates.append(pos_per_s)
+            else:
+                short_rates.append(pos_per_s)
 
     # 2. Mini LR probe selecting lowest finite post-step loss across [0.5x, 1.0x, 1.5x] peak_lr.
     cal_steps = int(str(payload.get("calibrate_steps", 2)))
@@ -1077,7 +1131,9 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             allow_subprocess=not enforce_c8,
         )
         metered_sb = _MeteredSandboxBackend(raw_sb)
-        cal_rl_batches = int(str(payload.get("calibrate_rollout_batches", 8 if enforce_c8 else 1)))
+        cal_rl_batches = int(str(payload.get("calibrate_rollout_batches", 2 if enforce_c8 else 1)))
+        cal_rl_group = 4 if (enforce_c8 and dev.type == "cuda") else 2
+        cal_rl_pairs = 4 if (enforce_c8 and dev.type == "cuda") else 1
         cal_rl_cap = int(str(payload.get("rl_max_new_tokens", 256 if enforce_c8 else 16)))
         sess = StaticInferenceSession(model)
         if dev.type == "cuda":
@@ -1086,16 +1142,20 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         total_act_toks = 0
         total_trajs = 0
         for b_idx in range(cal_rl_batches):
-            m_probe = make_math(42 + b_idx, level=1, split="train")
-            g_probe = make_grounded(142 + b_idx, tok, 256, variant="normal", split="train")
-            p_tasks = [
-                replace(m_probe, max_new_tokens=min(cal_rl_cap, model.cfg.max_seq_len - 128)),
-                replace(g_probe, max_new_tokens=min(cal_rl_cap, 96)),
-            ]
+            p_tasks: list[Task] = []
+            for p_i in range(cal_rl_pairs):
+                m_probe = make_math(42 + b_idx * 31 + p_i, level=1, split="train")
+                g_probe = make_grounded(142 + b_idx * 31 + p_i, tok, 256, variant="normal", split="train")
+                p_tasks.extend(
+                    (
+                        replace(m_probe, max_new_tokens=min(cal_rl_cap, model.cfg.max_seq_len - 128)),
+                        replace(g_probe, max_new_tokens=min(cal_rl_cap, 96)),
+                    )
+                )
             rb = collect(
                 sess,
                 p_tasks,
-                group_size=2,
+                group_size=cal_rl_group,
                 policy_version=b_idx,
                 tok=tok,
                 byte_table=bt,
@@ -1112,7 +1172,7 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             # Include replay forward+backward pass in end-to-end RL rate!
             probe_model.zero_grad(set_to_none=True)
             sel_lp = probe_model.forward_action_log_probs(
-                mb.ids.to(dev), mb.targets.to(dev), mb.action_mask.to(dev)
+                mb.ids.to(dev), mb.targets.to(dev), mb.action_mask.to(dev), chunk_size=cal_chunk_size
             )
             if sel_lp.numel() > 0:
                 backward_loss(-sel_lp.mean())

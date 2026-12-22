@@ -192,6 +192,7 @@ py_library(
         ":posttrain_sandbox",
         ":public_eval",
         "//src/aro:inference",
+        "//src/aro:kernels",
         "//src/aro:nn_utils",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",

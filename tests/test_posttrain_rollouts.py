@@ -568,3 +568,54 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
     )
     assert dl_batch.truncated_by_deadline
     _ = ToolWorldState
+
+
+def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-prompt single-turn tasks with equal max_new_tokens batch into one `sample_actions` call."""
+    from dataclasses import replace  # noqa: PLC0415
+
+    tok, bt, model = _tiny_tok_and_model()
+    session = StaticInferenceSession(model)
+    t0 = make_math(101, level=1, split="train")
+    t1 = make_math(102, level=1, split="train")
+    tasks = [replace(t0, max_new_tokens=6), replace(t1, max_new_tokens=6)]
+    call_prompt_counts: list[int] = []
+    real_sample = session.sample_actions
+
+    def _spy_sample(  # noqa: PLR0913
+        prompt_ids: list[tuple[int, ...]],
+        *,
+        max_new_tokens: int,
+        group_size: int = 1,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        im_end_token_id: int = IM_END_ID,
+        seeds: list[int] | None = None,
+    ) -> ActionBatch:
+        call_prompt_counts.append(len(prompt_ids))
+        return real_sample(
+            prompt_ids,
+            max_new_tokens=max_new_tokens,
+            group_size=group_size,
+            temperature=temperature,
+            top_k=top_k,
+            im_end_token_id=im_end_token_id,
+            seeds=seeds,
+        )
+
+    monkeypatch.setattr(session, "sample_actions", _spy_sample)
+    batch = collect(
+        session,
+        tasks,
+        group_size=2,
+        policy_version=0,
+        tok=tok,
+        byte_table=bt,
+        verifier=lambda _t, _a, _w: (1.0, None),
+        seed=42,
+    )
+    assert call_prompt_counts == [2]
+    assert [tr.task_id for tr in batch.trajectories] == [t0.task_id, t0.task_id, t1.task_id, t1.task_id]
+    assert [tr.group_id for tr in batch.trajectories] == [0, 0, 1, 1]

@@ -44,7 +44,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_RESULTS_DIR = _REPO_ROOT / "results/public_evals"
 _DEFAULT_ARO_CKPT = _REPO_ROOT / "tmp/aro_3b_cooled.pt"
 _DEFAULT_ARO717_CKPT = _REPO_ROOT / "tmp/aro_717m_7b_cooled.pt"
-_DEFAULT_ARO717_21B_CKPT = _REPO_ROOT / "tmp/aro_717m_21b_cooled.pt"
+_DEFAULT_ARO717_21B_CKPT = _REPO_ROOT / "tmp/aro_717m_cd2_21b_cooled.pt"
 _DEFAULT_OLMO3_CKPT = _REPO_ROOT / "tmp/olmo3_3b_cooled.pt"
 _DEFAULT_TOKENIZER = _REPO_ROOT / "tmp/sota_v4_tokenizer.json"
 _DEFAULT_V5_TOKENIZER = _REPO_ROOT / "tmp/sota_v5_tokenizer.json"
@@ -205,7 +205,8 @@ class EvalStore:
         if not ids:
             return "", ""
         aro = (
-            next((r for r in ids if "aro717" in r and "21b" in r), None)
+            next((r for r in ids if "aro717" in r and "cd2" in r), None)
+            or next((r for r in ids if "aro717" in r and "21b" in r), None)
             or next((r for r in ids if "aro717" in r), None)
             or ids[0]
         )

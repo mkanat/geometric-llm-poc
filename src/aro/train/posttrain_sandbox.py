@@ -1,12 +1,13 @@
 """Bounded asynchronous code-verification sandbox broker (`POST_TRAINING.md` §4, §7).
 
 Lives inside `aro.train` so Modal GPU images mounting `aro` always ship both the broker and the
-standalone child runner source without relying on external `tools/` mounts. Executes untrusted
-candidate code in fresh disposable sandboxes (`block_network=True`, hard 1 CPU / 512 MiB limits,
-unprivileged `nobody`, no secrets/mounts/ports/GPU, 3s wall / 10s outer TTL, 64 KiB output cap),
-isolates the trusted receipt channel via a duplicated descriptor + per-invocation startup handshake
-nonce (so candidate stdout cannot forge receipts and startup/interpreter failures like exit 127 are
-always classified as `infra_error=True`), and compares typed outputs strictly broker-side.
+standalone child runner source without relying on external `tools/` mounts. Security isolation relies
+on fresh disposable networkless `nobody` containers (`block_network=True`, hard 1 CPU / 512 MiB
+limits, no secrets/mounts/ports/GPU, 3s wall / 10s outer TTL, 64 KiB output cap) and keeping private
+expected outputs strictly broker-side. The child redirects candidate stdout/stderr into `cap_fd` and
+emits a startup handshake line so startup/interpreter infrastructure failures (such as exit 127) are
+classified as `infra_error=True` rather than candidate failures (not cryptographic authentication
+against arbitrary code in the same Python process).
 """
 
 from __future__ import annotations
@@ -78,6 +79,18 @@ class SandboxVerdict:
     status: str
     failure_reason: str | None = None
     infra_error: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PythonScriptResult:
+    """Broker-verified outcome of executing a standalone Python script via `run_python`."""
+
+    ok: bool
+    stdout: str
+    error: str | None = None
+    truncated: bool = False
+    infra_error: bool = False
+    stderr: str = ""
 
 
 class SandboxBackend(Protocol):
@@ -206,104 +219,70 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
         )
 
 
-def _evaluate_one(job: SandboxJob, backend: SandboxBackend, timeout_s: float) -> SandboxVerdict:  # noqa: PLR0911
-    # Private `expected_outputs` NEVER leave the trusted broker!
+def _clean_utf8(text: str) -> str:
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _run_child_receipt(  # noqa: PLR0911
+    req_payload: dict[str, object],
+    backend: SandboxBackend,
+    timeout_s: float,
+) -> tuple[dict[str, object] | None, str, str | None, bool]:
+    """Execute one child request and validate the startup handshake, limits, exit status, and JSON receipt."""
     nonce = secrets.token_hex(16)
     handshake_line = f"{HANDSHAKE_PREFIX}{nonce}\n".encode()
-    req_bytes = json.dumps(
-        {
-            "language": job.language,
-            "code": job.code,
-            "function_name": job.function_name,
-            "case_args": [list(a) for a in job.case_args],
-            "nonce": nonce,
-        },
-        allow_nan=False,
-    ).encode("utf-8")
+    req_bytes = json.dumps({**req_payload, "nonce": nonce}, allow_nan=False).encode("utf-8")
     raw = backend.run(req_bytes, timeout_s=timeout_s)
     if raw.infra_error is not None:
-        return SandboxVerdict(
-            job_id=job.job_id,
-            passed=False,
-            reward=0.0,
-            status="infra_error",
-            failure_reason=raw.infra_error,
-            infra_error=True,
-        )
+        return None, "infra_error", raw.infra_error, True
     # Require verified post-rlimit startup handshake BEFORE classifying exit/timeout as candidate failure!
     # Missing handshake (e.g. exit 127 "python not found", su failure, broken image) is an INFRA error.
     if not raw.stdout.startswith(handshake_line):
         err_msg = raw.stderr.decode("utf-8", errors="replace").strip()
         detail = f"missing_startup_handshake:exit={raw.exit_code}" + (f":{err_msg[:160]}" if err_msg else "")
-        return SandboxVerdict(
-            job_id=job.job_id,
-            passed=False,
-            reward=0.0,
-            status="infra_error",
-            failure_reason=detail,
-            infra_error=True,
-        )
+        return None, "infra_error", detail, True
     body_bytes = raw.stdout[len(handshake_line) :]
     if raw.timed_out:
-        return SandboxVerdict(
-            job_id=job.job_id,
-            passed=False,
-            reward=0.0,
-            status="timeout",
-            failure_reason="wall_timeout",
-        )
+        return None, "timeout", "wall_timeout", False
     if len(body_bytes) > MAX_STREAM_BYTES:
-        return SandboxVerdict(
-            job_id=job.job_id,
-            passed=False,
-            reward=0.0,
-            status="output_overflow",
-            failure_reason="stdout_cap_exceeded",
-        )
+        return None, "output_overflow", "stdout_cap_exceeded", False
     if raw.exit_code in {-9, 137}:
-        return SandboxVerdict(
-            job_id=job.job_id,
-            passed=False,
-            reward=0.0,
-            status="oom_or_killed",
-            failure_reason=f"exit_code={raw.exit_code}",
-        )
+        return None, "oom_or_killed", f"exit_code={raw.exit_code}", False
     if raw.exit_code != 0:
-        return SandboxVerdict(
-            job_id=job.job_id,
-            passed=False,
-            reward=0.0,
-            status="nonzero_exit",
-            failure_reason=f"exit_code={raw.exit_code}",
-        )
+        return None, "nonzero_exit", f"exit_code={raw.exit_code}", False
     try:
         receipt = cast("object", json.loads(body_bytes.decode("utf-8")))
     except (UnicodeDecodeError, ValueError, RecursionError):
-        return SandboxVerdict(
-            job_id=job.job_id,
-            passed=False,
-            reward=0.0,
-            status="bad_receipt",
-            failure_reason="invalid_child_json",
-        )
+        return None, "bad_receipt", "invalid_child_json", False
     if not isinstance(receipt, dict):
-        return SandboxVerdict(
-            job_id=job.job_id,
-            passed=False,
-            reward=0.0,
-            status="bad_receipt",
-            failure_reason="non_object_receipt",
-        )
+        return None, "bad_receipt", "non_object_receipt", False
     rec_map = cast("dict[str, object]", receipt)
     if str(rec_map.get("nonce", "")) != nonce:
+        return None, "bad_receipt", "receipt_nonce_mismatch", False
+    return rec_map, str(rec_map.get("status", "unknown")), None, False
+
+
+def _evaluate_one(job: SandboxJob, backend: SandboxBackend, timeout_s: float) -> SandboxVerdict:
+    # Private `expected_outputs` NEVER leave the trusted broker!
+    rec_map, status, err_detail, is_infra = _run_child_receipt(
+        {
+            "language": job.language,
+            "code": job.code,
+            "function_name": job.function_name,
+            "case_args": [list(a) for a in job.case_args],
+        },
+        backend,
+        timeout_s,
+    )
+    if rec_map is None:
         return SandboxVerdict(
             job_id=job.job_id,
             passed=False,
             reward=0.0,
-            status="bad_receipt",
-            failure_reason="receipt_nonce_mismatch",
+            status=status,
+            failure_reason=err_detail,
+            infra_error=is_infra,
         )
-    status = str(rec_map.get("status", "unknown"))
     if status != "ok":
         return SandboxVerdict(
             job_id=job.job_id,
@@ -337,6 +316,42 @@ def _evaluate_one(job: SandboxJob, backend: SandboxBackend, timeout_s: float) ->
         reward=verdict.reward,
         status="ok" if verdict.passed else "wrong_answer",
         failure_reason=verdict.failure_reason,
+    )
+
+
+def execute_python_script(
+    code: str,
+    *,
+    backend: SandboxBackend,
+    timeout_s: float = WALL_TIMEOUT_SECONDS,
+) -> PythonScriptResult:
+    """Execute one untrusted Python script inside `backend` and return captured stdout or error."""
+    rec_map, status, err_detail, is_infra = _run_child_receipt(
+        {"mode": "exec_script", "language": "python", "code": code},
+        backend,
+        timeout_s,
+    )
+    if is_infra:
+        return PythonScriptResult(
+            ok=False,
+            stdout="",
+            error=_clean_utf8(err_detail) if err_detail is not None else None,
+            infra_error=True,
+        )
+    if rec_map is None:
+        err_msg = f"{status}: {err_detail}" if err_detail else status
+        return PythonScriptResult(ok=False, stdout="", error=_clean_utf8(err_msg))
+    stdout = _clean_utf8(str(rec_map.get("stdout", "")))
+    stderr = _clean_utf8(str(rec_map.get("stderr", "")))
+    truncated = bool(rec_map.get("truncated", False))
+    if status == "ok":
+        return PythonScriptResult(ok=True, stdout=stdout, truncated=truncated, stderr=stderr)
+    return PythonScriptResult(
+        ok=False,
+        stdout=stdout,
+        error=_clean_utf8(str(rec_map.get("error", status))),
+        truncated=truncated,
+        stderr=stderr,
     )
 
 

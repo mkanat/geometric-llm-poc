@@ -616,3 +616,123 @@ def test_kv_batched_eval_matches_serial_and_handles_fallbacks() -> None:
     )
     assert ser_dl.truncated_by_deadline is True
     assert ser_dl.cases == ()
+
+
+def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
+    """SFT promotion rejects low pass rates or low valid_stop_rate on chat, chat_broad, and code_broad even vs 0/32 base."""
+    base_zero = _make_report(
+        "base",
+        {"chat": [0.0] * 32, "chat_broad": [0.0] * 32, "code_broad": [0.0] * 32},
+        panel_kind="dev",
+        raw_scored_targets=1000,
+    )
+
+    # 1/32 chat beats 0/32 base on delta, yet MUST be rejected by SFT chat floor (0.50).
+    weak_chat = _make_report(
+        "sft",
+        {"chat": [1.0, *([0.0] * 31)], "chat_broad": [1.0] * 32, "code_broad": [1.0] * 32},
+        panel_kind="dev",
+        raw_scored_targets=1000,
+    )
+    r_chat = promotion_report("sft", base_zero, weak_chat, n_resamples=200)
+    assert r_chat.primary_delta.delta > 0.0
+    assert r_chat.promote is False
+    assert any("sft 'chat' pass_rate" in r for r in r_chat.reasons)
+
+    # 0/32 chat_broad MUST be rejected even when chat is 32/32.
+    weak_chat_broad = _make_report(
+        "sft",
+        {"chat": [1.0] * 32, "chat_broad": [0.0] * 32, "code_broad": [1.0] * 32},
+        panel_kind="dev",
+        raw_scored_targets=1000,
+    )
+    r_cb = promotion_report("sft", base_zero, weak_chat_broad, n_resamples=200)
+    assert r_cb.promote is False
+    assert any("sft 'chat_broad' pass_rate" in r for r in r_cb.reasons)
+
+    # 0/32 code_broad MUST be rejected even when chat and chat_broad are 32/32.
+    weak_code_broad = _make_report(
+        "sft",
+        {"chat": [1.0] * 32, "chat_broad": [1.0] * 32, "code_broad": [0.0] * 32},
+        panel_kind="dev",
+        raw_scored_targets=1000,
+    )
+    r_codeb = promotion_report("sft", base_zero, weak_code_broad, n_resamples=200)
+    assert r_codeb.promote is False
+    assert any("sft 'code_broad' pass_rate" in r for r in r_codeb.reasons)
+
+    # Low valid_stop_rate (< 0.90) MUST be rejected even when pass_rate meets floor.
+    low_stop_base = _make_report(
+        "sft",
+        {"chat": [1.0] * 32, "chat_broad": [1.0] * 32, "code_broad": [1.0] * 32},
+        panel_kind="dev",
+        raw_scored_targets=1000,
+    )
+    bad_stop_domains = dict(low_stop_base.domains)
+    bad_stop_domains["chat"] = DomainMetrics("chat", 32, 0, 32, 1.0, 1.0, 0.85, 16.0)
+    low_stop_child = StageEvalReport(
+        stage=low_stop_base.stage,
+        checkpoint_sha256=low_stop_base.checkpoint_sha256,
+        panel_id=low_stop_base.panel_id,
+        panel_sha256=low_stop_base.panel_sha256,
+        panel_kind=low_stop_base.panel_kind,
+        domains=bad_stop_domains,
+        cases=low_stop_base.cases,
+        public_macro=low_stop_base.public_macro,
+        raw_bpb=low_stop_base.raw_bpb,
+        raw_scored_targets=low_stop_base.raw_scored_targets,
+        raw_scored_utf8_bytes=low_stop_base.raw_scored_utf8_bytes,
+        long_context_doc_count=low_stop_base.long_context_doc_count,
+    )
+    r_stop = promotion_report("sft", base_zero, low_stop_child, n_resamples=200)
+    assert r_stop.promote is False
+    assert any("sft 'chat' valid_stop_rate" in r for r in r_stop.reasons)
+
+    # Meeting exact floors (chat=0.50, chat_broad=0.50, code_broad=0.25, valid_stop_rate=1.0) promotes!
+    exact_floor = _make_report(
+        "sft",
+        {
+            "chat": [1.0] * 16 + [0.0] * 16,
+            "chat_broad": [1.0] * 16 + [0.0] * 16,
+            "code_broad": [1.0] * 8 + [0.0] * 24,
+        },
+        panel_kind="dev",
+        raw_scored_targets=1000,
+    )
+    r_ok = promotion_report("sft", base_zero, exact_floor, n_resamples=200)
+    assert r_ok.promote is True
+
+
+def test_round4_sft_promotion_enforces_valid_stop_rate_on_all_generative_domains() -> None:
+    """SFT promotion rejects broken valid_stop_rate (0.0) on ordinary `code` even when chat/chat_broad/code_broad pass."""
+    base_with_code = _make_report(
+        "base",
+        {"chat": [0.0] * 32, "chat_broad": [0.0] * 32, "code_broad": [0.0] * 32, "code": [0.0] * 32},
+        panel_kind="dev",
+        raw_scored_targets=1000,
+    )
+    child_with_code = _make_report(
+        "sft",
+        {"chat": [1.0] * 32, "chat_broad": [1.0] * 32, "code_broad": [1.0] * 32, "code": [1.0] * 32},
+        panel_kind="dev",
+        raw_scored_targets=1000,
+    )
+    broken_code_domains = dict(child_with_code.domains)
+    broken_code_domains["code"] = DomainMetrics("code", 32, 0, 32, 1.0, 1.0, 0.0, 16.0)
+    broken_code_child = StageEvalReport(
+        stage=child_with_code.stage,
+        checkpoint_sha256=child_with_code.checkpoint_sha256,
+        panel_id=child_with_code.panel_id,
+        panel_sha256=child_with_code.panel_sha256,
+        panel_kind=child_with_code.panel_kind,
+        domains=broken_code_domains,
+        cases=child_with_code.cases,
+        public_macro=child_with_code.public_macro,
+        raw_bpb=child_with_code.raw_bpb,
+        raw_scored_targets=child_with_code.raw_scored_targets,
+        raw_scored_utf8_bytes=child_with_code.raw_scored_utf8_bytes,
+        long_context_doc_count=child_with_code.long_context_doc_count,
+    )
+    r_code_stop = promotion_report("sft", base_with_code, broken_code_child, n_resamples=200)
+    assert r_code_stop.promote is False
+    assert any("sft 'code' valid_stop_rate" in r for r in r_code_stop.reasons)

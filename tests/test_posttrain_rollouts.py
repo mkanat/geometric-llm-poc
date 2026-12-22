@@ -619,3 +619,198 @@ def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
     assert call_prompt_counts == [2]
     assert [tr.task_id for tr in batch.trajectories] == [t0.task_id, t0.task_id, t1.task_id, t1.task_id]
     assert [tr.group_id for tr in batch.trajectories] == [0, 0, 1, 1]
+
+
+def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-turn `run_python` rollouts execute scripts in sandbox, support error recovery, enforce tool usage, and propagate infra errors."""
+    from dataclasses import replace  # noqa: PLC0415
+
+    from aro.data.chat_format import ToolCall, canonical_json, encode_literal  # noqa: PLC0415
+    from aro.data.posttrain_tasks import make_python_tool_task  # noqa: PLC0415
+    from aro.train.posttrain_rewards import verify_math  # noqa: PLC0415
+    from aro.train.posttrain_rollouts import step_python_tool_turn  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import (  # noqa: PLC0415
+        SandboxInfraError,
+        SandboxRawResult,
+        SubprocessSandboxBackend,
+    )
+
+    tok, bt, model = _tiny_tok_and_model()
+    session = StaticInferenceSession(model)
+    backend = SubprocessSandboxBackend()
+    py_task = replace(make_python_tool_task(19, split="train", include_debug_turn=True), max_new_tokens=128)
+    assert py_task.reference_conversation is not None
+    expected_ans = str(py_task.private_key["expected_answer"])
+    buggy_call = py_task.reference_conversation.turns[2].tool_calls[0]
+    golden_call = py_task.reference_conversation.turns[4].tool_calls[0]
+
+    def _turn_ids(content: str = "", calls: tuple[ToolCall, ...] = ()) -> tuple[int, ...]:
+        ids: list[int] = []
+        if content:
+            ids.extend(encode_literal(tok, content))
+        for c in calls:
+            ids.extend((TOOL_CALL_OPEN_ID, *encode_literal(tok, canonical_json(c.to_wire_dict())), TOOL_CALL_CLOSE_ID))
+        ids.append(IM_END_ID)
+        return tuple(ids)
+
+    # 1. Direct `step_python_tool_turn` error paths + infra error propagation.
+    bad_stop_out = step_python_tool_turn(
+        _turn_ids("no end")[:-1], bt, tok, backend=backend, used_call_ids=set()
+    )
+    assert bad_stop_out[1] is not None
+    assert bad_stop_out[1].startswith("bad_stop:")
+
+    two_calls = (
+        ToolCall(id="c1", name="run_python", arguments={"code": "print(1)"}),
+        ToolCall(id="c2", name="run_python", arguments={"code": "print(2)"}),
+    )
+    assert step_python_tool_turn(_turn_ids(calls=two_calls), bt, tok, backend=backend, used_call_ids=set())[1] == (
+        "multiple_python_calls_in_one_turn"
+    )
+    assert step_python_tool_turn(
+        _turn_ids(calls=(golden_call,)), bt, tok, backend=backend, used_call_ids=set(), allow_tool_calls=False
+    )[1] == "max_python_tool_turns_exceeded"
+    bad_schema = ToolCall(id="c3", name="wrong_tool", arguments={"code": "print(1)"})
+    assert step_python_tool_turn(
+        _turn_ids(calls=(bad_schema,)), bt, tok, backend=backend, used_call_ids=set()
+    )[1] == "undeclared_tool:wrong_tool"
+    assert step_python_tool_turn(
+        _turn_ids(calls=(golden_call,)), bt, tok, backend=backend, used_call_ids={golden_call.id}
+    )[1] == "reused_call_id"
+    bad_args = ToolCall(id="c4", name="run_python", arguments={"src": "print(1)"})
+    assert step_python_tool_turn(
+        _turn_ids(calls=(bad_args,)), bt, tok, backend=backend, used_call_ids=set()
+    )[1] == "invalid_python_tool_args"
+
+    class _InfraFailBackend:
+        @staticmethod
+        def run(payload_bytes: bytes, *, timeout_s: float) -> SandboxRawResult:
+            _ = (payload_bytes, timeout_s)
+            return SandboxRawResult(exit_code=127, stdout=b"", stderr=b"missing python")
+
+    with pytest.raises(SandboxInfraError, match="run_python sandbox failure"):
+        _ = step_python_tool_turn(
+            _turn_ids(calls=(golden_call,)), bt, tok, backend=_InfraFailBackend(), used_call_ids=set()
+        )
+
+    # 2. Missing `sandbox_backend` for python_repl task raises ValueError.
+    with pytest.raises(ValueError, match="requires sandbox_backend"):
+        _ = collect(
+            session,
+            [py_task],
+            group_size=1,
+            policy_version=0,
+            tok=tok,
+            byte_table=bt,
+            verifier=lambda _t, _a, _w: (1.0, None),
+        )
+
+    # 3. Full multi-turn collect: sample 0 recovers from buggy -> golden -> final answer (reward 1.0);
+    #    sample 1 skips run_python completely -> reward 0.0 ("missing_python_tool_call").
+    scripted_turn0 = [
+        _turn_ids(calls=(buggy_call,)),
+        _turn_ids(content=f"\\boxed{{{expected_ans}}}"),
+    ]
+    scripted_followups = [
+        _turn_ids(calls=(golden_call,)),
+        _turn_ids(content=f"The result is \\boxed{{{expected_ans}}}."),
+    ]
+    call_idx = 0
+
+    def _fake_sample(  # noqa: PLR0913
+        prompt_ids: list[tuple[int, ...]],
+        *,
+        max_new_tokens: int,
+        group_size: int = 1,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        im_end_token_id: int = IM_END_ID,
+        seeds: list[int] | None = None,
+    ) -> ActionBatch:
+        nonlocal call_idx
+        _ = (max_new_tokens, temperature, top_k, im_end_token_id, seeds)
+        if call_idx == 0:
+            call_idx += 1
+            acts = tuple(scripted_turn0[:group_size])
+            stops: tuple[Literal["im_end", "eod_error", "max_tokens"], ...] = tuple(
+                "im_end" for _ in acts
+            )
+            return ActionBatch(
+                prompt_ids=tuple(prompt_ids[0] for _ in acts),
+                action_ids=acts,
+                behavior_log_probs=tuple(tuple(-0.1 for _ in a) for a in acts),
+                stop_reasons=stops,
+                group_indices=tuple(0 for _ in acts),
+            )
+        act = scripted_followups[call_idx - 1]
+        call_idx += 1
+        return ActionBatch(
+            prompt_ids=(prompt_ids[0],),
+            action_ids=(act,),
+            behavior_log_probs=(tuple(-0.1 for _ in act),),
+            stop_reasons=("im_end",),
+            group_indices=(0,),
+        )
+
+    monkeypatch.setattr(session, "sample_actions", _fake_sample)
+
+    def _verify_py(t: Task, act_ids: tuple[int, ...], _w: ToolWorldState | None) -> tuple[float, str | None]:
+        from aro.data.chat_format import parse_assistant_turn_ids  # noqa: PLC0415
+
+        parsed = parse_assistant_turn_ids(act_ids, bt)
+        out = verify_math(parsed.content, str(t.private_key["expected_answer"]), answer_format="integer")
+        return out.reward, out.failure_reason
+
+    rb = collect(
+        session,
+        [py_task],
+        group_size=2,
+        policy_version=0,
+        tok=tok,
+        byte_table=bt,
+        verifier=_verify_py,
+        sandbox_backend=backend,
+        seed=42,
+    )
+    assert len(rb.trajectories) == 2
+    assert rb.trajectories[0].num_turns == 3
+    assert rb.trajectories[0].reward == pytest.approx(1.0)
+    assert rb.trajectories[0].failure_reason is None
+    # Host tool responses must NOT be masked as assistant actions!
+    assert sum(rb.trajectories[0].action_mask) == len(scripted_turn0[0]) + len(scripted_followups[0]) + len(
+        scripted_followups[1]
+    )
+    assert rb.trajectories[1].num_turns == 1
+    assert rb.trajectories[1].reward == pytest.approx(0.0)
+    assert rb.trajectories[1].failure_reason == "missing_python_tool_call"
+
+    # 4. Unpaired UTF-16 surrogates, `__main__`, and `sys.exit(0)` flow cleanly through `step_python_tool_turn`!
+    surr_call = ToolCall(id="c_surr", name="run_python", arguments={"code": 'raise ValueError("\\ud800")\n'})
+    surr_used: set[str] = set()
+    surr_host, surr_err, surr_done = step_python_tool_turn(
+        _turn_ids(calls=(surr_call,)), bt, tok, backend=backend, used_call_ids=surr_used
+    )
+    assert surr_host is not None
+    assert surr_err is None
+    assert surr_done is False
+    assert surr_call.id in surr_used
+    assert "ValueError" in tok.decode(list(surr_host), skip_special_tokens=False)
+
+    exit0_call = ToolCall(
+        id="c_exit0",
+        name="run_python",
+        arguments={"code": 'import sys\nif __name__ == "__main__":\n    print(42)\n    sys.exit(0)\n'},
+    )
+    exit0_used: set[str] = set()
+    exit0_host, exit0_err, exit0_done = step_python_tool_turn(
+        _turn_ids(calls=(exit0_call,)), bt, tok, backend=backend, used_call_ids=exit0_used
+    )
+    assert exit0_host is not None
+    assert exit0_err is None
+    assert exit0_done is False
+    assert exit0_call.id in exit0_used
+    decoded_exit0 = tok.decode(list(exit0_host), skip_special_tokens=False)
+    assert '"ok":true' in decoded_exit0
+    assert "42" in decoded_exit0

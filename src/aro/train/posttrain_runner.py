@@ -49,6 +49,8 @@ from aro.train.posttrain_state import (
     resume_boundary,
     save_boundary,
     save_recovery_fork_record,
+    write_boundary_meta_sidecar,
+    write_infer_checkpoint,
 )
 from aro.train.train_lm import WsdSchedule, cpu_state_dict, write_checkpoint, wsd_lr
 
@@ -62,7 +64,9 @@ if TYPE_CHECKING:
     from aro.train.posttrain_losses import LossTerms
 
 _RADIAL_PARAM_SUFFIXES: tuple[str, ...] = (".beta_raw", ".log_gamma_time", ".time_ruler_tau_raw")
-_EMBEDDING_PARAM_NAMES: frozenset[str] = frozenset({"token_emb", "log_gamma"})
+_EMBEDDING_PARAM_NAMES: frozenset[str] = frozenset({"token_emb"})
+_RES_ALPHA_SUFFIX = ".res_alpha_s"
+_ROLE_PAIRS_SUFFIX = ".w_role_pairs"
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,12 +132,16 @@ def build_posttrain_optimizer(  # noqa: PLR0913
     weight_decay: float = 0.01,
     emb_lr_scale: float = 1.0,
     radial_lr_scale: float = 1.0,
+    res_alpha_lr_scale: float = 1.0,
+    role_pairs_lr_scale: float = 1.0,
     betas: tuple[float, float] = (0.9, 0.95),
     use_fused: bool = False,
 ) -> torch.optim.AdamW:
-    """Build fresh AdamW with separate decay, embedding/head, radial-metric, and no-decay groups."""
+    """Build fresh AdamW with separate decay, embedding, res_alpha, role_pairs, radial-metric, and no-decay groups."""
     decay_params: list[torch.nn.Parameter] = []
     emb_params: list[torch.nn.Parameter] = []
+    res_alpha_params: list[torch.nn.Parameter] = []
+    role_pairs_params: list[torch.nn.Parameter] = []
     radial_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
 
@@ -142,6 +150,10 @@ def build_posttrain_optimizer(  # noqa: PLR0913
             continue
         if name in _EMBEDDING_PARAM_NAMES:
             emb_params.append(param)
+        elif name.endswith(_RES_ALPHA_SUFFIX):
+            res_alpha_params.append(param)
+        elif name.endswith(_ROLE_PAIRS_SUFFIX):
+            role_pairs_params.append(param)
         elif name.endswith(_RADIAL_PARAM_SUFFIXES):
             radial_params.append(param)
         elif param.ndim == 2 and (".scalar_branch." in name or name.startswith("readout.scalar_branch.") or name == "init_s.weight"):
@@ -152,6 +164,8 @@ def build_posttrain_optimizer(  # noqa: PLR0913
     candidates: tuple[tuple[str, list[torch.nn.Parameter], float, float], ...] = (
         ("decay", decay_params, weight_decay, 1.0),
         ("embedding", emb_params, 0.0, emb_lr_scale),
+        ("res_alpha", res_alpha_params, 0.0, res_alpha_lr_scale),
+        ("role_pairs", role_pairs_params, 0.0, role_pairs_lr_scale),
         ("radial_metric", radial_params, 0.0, radial_lr_scale),
         ("no_decay", no_decay_params, 0.0, 1.0),
     )
@@ -457,6 +471,8 @@ class StageRunConfig:
     weight_decay: float = 0.01
     emb_lr_scale: float = 1.0
     radial_lr_scale: float = 1.0
+    res_alpha_lr_scale: float = 1.0
+    role_pairs_lr_scale: float = 1.0
     save_every: int = 0
     chunk_size: int = 256
     parent_sha256: str = ""
@@ -513,6 +529,8 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         weight_decay=cfg.weight_decay,
         emb_lr_scale=cfg.emb_lr_scale,
         radial_lr_scale=cfg.radial_lr_scale,
+        res_alpha_lr_scale=cfg.res_alpha_lr_scale,
+        role_pairs_lr_scale=cfg.role_pairs_lr_scale,
     )
     sched = make_posttrain_wsd(cfg.peak_lr, cfg.total_steps)
     start_step = 0
@@ -569,10 +587,11 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     stopped_reason: str | None = None
     last_boundary: Path | None = resume_from
     last_infer: Path | None = (
-        attempt_dir / f"checkpoint_step_{start_step:06d}.pt"
-        if resume_from is not None and (attempt_dir / f"checkpoint_step_{start_step:06d}.pt").is_file()
+        resume_from.parent / f"checkpoint_step_{start_step:06d}.pt"
+        if resume_from is not None and (resume_from.parent / f"checkpoint_step_{start_step:06d}.pt").is_file()
         else None
     )
+    last_infer_sha = ""
     log_path = attempt_dir / "telemetry.jsonl"
     ref_sha = expected_ref_header.digest() if expected_ref_header is not None else ""
     _ = model.train()
@@ -610,6 +629,7 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     },
                 )
             last_infer = None
+            last_infer_sha = ""
             break
         committed_step = step + 1
         if res.stepped:
@@ -672,7 +692,7 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     tokenizer_sha256=cfg.tokenizer_sha256,
                     corpus_sha256=cfg.corpus_sha256,
                 )
-                last_boundary, last_infer = save_boundary(
+                saved = save_boundary(
                     attempt_dir,
                     model,
                     opt,
@@ -681,13 +701,18 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     per_rank_rng_states=per_rank_rng,
                     runs_root=runs_root,
                 )
+                last_boundary = saved.resume_path
+                last_infer = saved.infer_path
+                last_infer_sha = saved.infer_sha256
                 last_save_t = now_t
             barrier(ctx)
         if deadline_hit:
             stopped_reason = "wall_clock_deadline_reached"
             break
 
-    infer_sha = sha256_file(last_infer) if (last_infer is not None and last_infer.is_file()) else ""
+    infer_sha = last_infer_sha or (
+        sha256_file(last_infer) if (ctx.is_primary and last_infer is not None and last_infer.is_file()) else ""
+    )
     return StageRunResult(
         stage=cfg.stage,
         steps_completed=committed_step,
@@ -856,6 +881,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     last_good_sha = ""
     last_boundary: Path | None = resume_from
     last_infer: Path | None = None
+    last_infer_sha = ""
 
     if resume_from is not None:
         snap = resume_boundary(
@@ -915,7 +941,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 corpus_sha256=cfg.corpus_sha256,
                 lr_scale=eff_lr_scale,
             )
-            last_good_boundary, last_infer = save_boundary(
+            saved_init = save_boundary(
                 attempt_dir,
                 model,
                 opt,
@@ -924,7 +950,10 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 per_rank_rng_states=init_rng,
                 runs_root=runs_root,
             )
-            last_good_sha = sha256_file(last_good_boundary)
+            last_good_boundary = saved_init.resume_path
+            last_infer = saved_init.infer_path
+            last_good_sha = saved_init.resume_sha256
+            last_infer_sha = saved_init.infer_sha256
         else:
             last_good_boundary = attempt_dir / "resume_step_000000.pt"
         barrier(ctx)
@@ -947,7 +976,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     _ = model.train()
 
     def _commit_rl_boundary(cursor_batch: int, spend_now: float) -> None:
-        nonlocal last_boundary, last_infer, last_good_boundary, last_good_sha, last_save_t, last_saved_step
+        nonlocal last_boundary, last_infer, last_infer_sha, last_good_boundary, last_good_sha, last_save_t, last_saved_step
         per_rank_rng = _gather_per_rank_rng(ctx, dev)
         if ctx.is_primary:
             snap_out = BoundarySnapshot(
@@ -972,7 +1001,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 recent_group_mixed=tuple(recent_mixed),
                 lr_scale=eff_lr_scale,
             )
-            last_boundary, last_infer = save_boundary(
+            saved_rl = save_boundary(
                 attempt_dir,
                 model,
                 opt,
@@ -981,10 +1010,13 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 per_rank_rng_states=per_rank_rng,
                 runs_root=runs_root,
             )
+            last_boundary = saved_rl.resume_path
+            last_infer = saved_rl.infer_path
+            last_infer_sha = saved_rl.infer_sha256
             last_save_t = time.monotonic()
             if bad_second_mb_streak == 0:
                 last_good_boundary = last_boundary
-                last_good_sha = sha256_file(last_boundary)
+                last_good_sha = saved_rl.resume_sha256
         else:
             last_boundary = attempt_dir / f"resume_step_{step_idx:06d}.pt"
             if bad_second_mb_streak == 0:
@@ -1067,6 +1099,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 stopped_reason = "nonfinite_update_detected"
                 nonfinite_hit = True
                 last_infer = None
+                last_infer_sha = ""
                 break
             act_n = int(res.metrics.get("action_tokens", 0.0))
             sampled += act_n
@@ -1137,15 +1170,16 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 scored = restored.scored_tokens
                 recovery_ckpt = attempt_dir / f"recovery_step_{restored.step:06d}_from_{failed_step:06d}.pt"
                 last_boundary = recovery_ckpt
-                last_infer = last_good_boundary.parent / f"checkpoint_step_{restored.step:06d}.pt"
+                last_infer = attempt_dir / f"checkpoint_step_{restored.step:06d}.pt"
                 if ctx.is_primary:
-                    # Persist a distinct half-LR recovery checkpoint so Modal resume applies `fork_snap.lr_scale` directly!
+                    # Persist a self-contained half-LR recovery checkpoint + paired infer checkpoint + sidecar!
                     attempt_dir.mkdir(parents=True, exist_ok=True)
+                    model_cpu = cpu_state_dict(model)
                     write_checkpoint(
                         recovery_ckpt,
                         {
                             "snapshot": asdict(fork_snap),
-                            "model_state": cpu_state_dict(model),
+                            "model_state": model_cpu,
                             "optimizer_state": opt.state_dict(),
                             "per_rank_rng_states": restored_rng,
                             "rl_recovery_fork": True,
@@ -1153,6 +1187,11 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                             "source_clean_boundary": str(last_good_boundary),
                         },
                     )
+                    write_infer_checkpoint(last_infer, model_cpu, model, fork_snap)
+                    recovery_sha, infer_sha = write_boundary_meta_sidecar(
+                        recovery_ckpt, last_infer, fork_snap
+                    )
+                    last_infer_sha = infer_sha
                     # Preserve failed attempt record, atomically repoint latest_boundary.json, and record half-LR fork!
                     fail_dir = attempt_dir / "failed_attempts"
                     fail_dir.mkdir(parents=True, exist_ok=True)
@@ -1174,7 +1213,13 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         encoding="utf-8",
                     )
                     _ = publish_authoritative_boundary(
-                        attempt_dir, recovery_ckpt, last_infer, fork_snap, runs_root=runs_root
+                        attempt_dir,
+                        recovery_ckpt,
+                        last_infer,
+                        fork_snap,
+                        runs_root=runs_root,
+                        resume_sha256=recovery_sha,
+                        infer_sha256=infer_sha,
                     )
                     _ = save_recovery_fork_record(
                         attempt_dir,
@@ -1224,7 +1269,9 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             stopped_reason = "wall_clock_deadline_reached"
             break
 
-    infer_sha = sha256_file(last_infer) if (last_infer is not None and last_infer.is_file()) else ""
+    infer_sha = last_infer_sha or (
+        sha256_file(last_infer) if (ctx.is_primary and last_infer is not None and last_infer.is_file()) else ""
+    )
     return StageRunResult(
         stage="rl",
         steps_completed=step_idx,

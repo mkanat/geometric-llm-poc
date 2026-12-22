@@ -118,6 +118,7 @@ py_library(
     deps = [
         ":posttrain_rewards",
         ":posttrain_runner",
+        ":posttrain_sandbox",
         "//src/aro:inference",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_tasks",

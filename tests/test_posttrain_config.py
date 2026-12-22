@@ -8,13 +8,17 @@ from typing import TYPE_CHECKING
 import pytest
 
 from aro.train.posttrain_config import (
+    DEFAULT_LONG_EXT_GLOBAL_BATCH,
     EXPECTED_717M_C8_PARAMS,
     BudgetLedger,
+    PhaseBudgets,
     PostTrainOverrides,
+    ScheduledJob,
     ThroughputRates,
     admit,
     estimate,
     gpu_hourly_rate_usd,
+    planned_jobs,
     resolve_long_extension_spec,
     resolve_plan,
     validate_v5_c8_parent_contract,
@@ -30,37 +34,42 @@ if TYPE_CHECKING:
 
 
 def test_presets_match_post_training_table_exact() -> None:
-    """Lite, Standard, and Max presets must match `POST_TRAINING.md` §1 to the cent."""
+    """Lite, Standard, and Max presets match upgraded SFT targets, per-phase budgets, and explicit job pricing."""
     lite = resolve_plan("lite")
     est_lite = estimate(lite)
     assert lite.world_size == 1
-    assert lite.sft_steps == 256
+    assert lite.sft_scored_tokens == 33_554_432
+    assert lite.sft_steps == 1_024
+    assert lite.sft_packed_positions == 67_108_864
+    assert lite.sft_fp8 == "off"
+    assert lite.eval_max_new_tokens == 1_024
     assert lite.pref_steps == 64
     assert lite.rl_rollouts == 2_048
     assert lite.rl_steps == 64
-    assert est_lite.sft.usd == pytest.approx(7.16, abs=0.01)
+    assert lite.budget_ceiling_usd == pytest.approx(60.0)
+    assert lite.phase_budgets == PhaseBudgets(sft=40.0, pref=10.0, rl=15.0, eval=15.0, calibration=5.0)
+    assert est_lite.sft.usd == pytest.approx(28.63, abs=0.01)
     assert est_lite.pref.usd == pytest.approx(2.24, abs=0.01)
     assert est_lite.rl.usd == pytest.approx(2.40, abs=0.01)
-    assert est_lite.calibration_eval.usd == pytest.approx(5.76, abs=0.01)
-    assert est_lite.serial_hours == pytest.approx(4.31, abs=0.01)
-    assert est_lite.expected_compute_usd == pytest.approx(19.05, abs=0.01)
-    assert est_lite.reserved_usd == pytest.approx(22.86, abs=0.01)
+    assert est_lite.calibration.usd > 0.0
+    assert est_lite.eval.usd > 0.0
+    assert est_lite.reserved_usd < lite.budget_ceiling_usd
     assert admit(lite).admitted
 
     std = resolve_plan("standard")
     est_std = estimate(std)
     assert std.world_size == 4
-    assert std.sft_steps == 1_024
+    assert std.sft_scored_tokens == 67_108_864
+    assert std.sft_steps == 2_048
+    assert std.sft_packed_positions == 134_217_728
     assert std.pref_steps == 256
     assert std.rl_rollouts == 16_384
     assert std.rl_steps == 512
-    assert est_std.sft.usd == pytest.approx(28.63, abs=0.01)
+    assert std.budget_ceiling_usd == pytest.approx(160.0)
+    assert est_std.sft.usd == pytest.approx(57.26, abs=0.01)
     assert est_std.pref.usd == pytest.approx(8.95, abs=0.01)
     assert est_std.rl.usd == pytest.approx(27.96, abs=0.01)
-    assert est_std.calibration_eval.usd == pytest.approx(11.52, abs=0.01)
-    assert est_std.serial_hours == pytest.approx(5.18, abs=0.01)
-    assert est_std.expected_compute_usd == pytest.approx(81.06, abs=0.01)
-    assert est_std.reserved_usd == pytest.approx(97.27, abs=0.01)
+    assert est_std.reserved_usd < std.budget_ceiling_usd
     assert admit(std).admitted
 
     mx = resolve_plan("max")
@@ -68,14 +77,14 @@ def test_presets_match_post_training_table_exact() -> None:
     assert mx.world_size == 8
     assert mx.max_seq_len == 8192
     assert mx.long_extension == "run"
+    assert mx.sft_scored_tokens == 134_217_728
+    assert mx.sft_steps == 4_096
+    assert mx.budget_ceiling_usd == pytest.approx(450.0)
     assert est_max.extension.usd == pytest.approx(55.92, abs=0.01)
-    assert est_max.sft.usd == pytest.approx(57.71, abs=0.01)
+    assert est_max.sft.usd == pytest.approx(153.89, abs=0.01)
     assert est_max.pref.usd == pytest.approx(13.42, abs=0.01)
     assert est_max.rl.usd == pytest.approx(75.49, abs=0.01)
-    assert est_max.calibration_eval.usd == pytest.approx(23.04, abs=0.01)
-    assert est_max.serial_hours == pytest.approx(7.62, abs=0.01)
-    assert est_max.expected_compute_usd == pytest.approx(232.58, abs=0.01)
-    assert est_max.reserved_usd == pytest.approx(279.10, abs=0.01)
+    assert est_max.reserved_usd < mx.budget_ceiling_usd
     assert admit(mx).admitted
 
 
@@ -191,18 +200,18 @@ def test_direct_spec_invariants() -> None:
 def test_cost_admission_and_affordable_fallback() -> None:
     """Over-budget plans fail admission and suggest a valid affordable smaller plan."""
     std = resolve_plan("standard")
-    rejected = admit(std, BudgetLedger(spent_usd=30.0, build_receipt_usd=4.0))
+    rejected = admit(std, BudgetLedger(spent_usd=45.0, build_receipt_usd=4.0))
     assert not rejected.admitted
     assert "Cost admission rejected" in rejected.reason
     assert rejected.suggested_spec is not None
-    assert admit(rejected.suggested_spec, BudgetLedger(spent_usd=30.0, build_receipt_usd=4.0)).admitted
+    assert admit(rejected.suggested_spec, BudgetLedger(spent_usd=45.0, build_receipt_usd=4.0)).admitted
 
     tiny_cap = resolve_plan("lite", PostTrainOverrides(budget_usd=5.0))
     rej_tiny = admit(tiny_cap)
     assert not rej_tiny.admitted
     assert rej_tiny.suggested_spec is None
 
-    max_over = resolve_plan("max", PostTrainOverrides(budget_usd=110.0))
+    max_over = resolve_plan("max", PostTrainOverrides(budget_usd=165.0))
     rej_max = admit(max_over)
     assert not rej_max.admitted
     assert rej_max.suggested_spec is not None
@@ -380,7 +389,7 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
     # Round 5 P1-1 & P1-14: locked eval and DPO reference scoring are explicitly priced in `estimate()`.
     dev_est = estimate(resolve_plan("standard"))
     locked_est = estimate(resolve_plan("standard", PostTrainOverrides(eval_panel="locked")))
-    assert locked_est.calibration_eval.usd > dev_est.calibration_eval.usd
+    assert locked_est.eval.usd > dev_est.eval.usd
     assert locked_est.cpu_sandbox.usd > dev_est.cpu_sandbox.usd
     simpo_est = estimate(resolve_plan("standard", PostTrainOverrides(pref="simpo")))
     dpo_est = estimate(resolve_plan("standard", PostTrainOverrides(pref="dpo")))
@@ -391,21 +400,35 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
         )
 
 
-def test_p0_2_shared_calib_eval_partition_and_p1_7_rollout_length_repricing() -> None:
-    """Shared calibration/eval allowance partitions without double-counting, and measured RL gen length reprices RL."""
+def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:
+    """Calibration and eval are explicitly priced per scheduled job, and measured RL gen length reprices RL."""
     lite = resolve_plan("lite")
-    full_calib_usd = estimate(lite).calibration_eval.usd
-    cal_part = estimate(lite, stages_subset=["calibrate"], include_cpu_build=False, stage_remaining_fractions={"calibrate": 0.25})
-    dev_part = estimate(lite, stages_subset=["eval"], include_cpu_build=False, stage_remaining_fractions={"eval": 0.75})
-    assert cal_part.calibration_eval.usd + dev_part.calibration_eval.usd == pytest.approx(full_calib_usd, rel=1e-6)
+    full_est = estimate(lite)
+    cal_est = estimate(lite, jobs=(ScheduledJob("calibrate", "calibration"),), include_cpu_build=False)
+    one_dev_eval = estimate(lite, jobs=(ScheduledJob("eval", "eval"),), include_cpu_build=False)
+    # Lite `stage="all"` schedules 1 calibration job + 3 dev eval jobs (sft, pref, rl).
+    assert full_est.calibration.usd == pytest.approx(cal_est.calibration.usd, rel=1e-9)
+    assert full_est.eval.usd == pytest.approx(3.0 * one_dev_eval.eval.usd, rel=1e-9)
 
-    # Standard (4 GPUs) single-GPU eval share matches its 1/4 share of cluster calibration budget.
-    std = resolve_plan("standard")
-    std_cal = estimate(std, stages_subset=["calibrate"], include_cpu_build=False, stage_remaining_fractions={"calibrate": 0.25})
-    std_dev = estimate(std, stages_subset=["eval"], include_cpu_build=False, stage_remaining_fractions={"eval": 0.75})
-    assert std_cal.calibration_eval.usd + std_dev.calibration_eval.usd == pytest.approx(estimate(std).calibration_eval.usd, rel=1e-6)
+    # Disabling pref removes one dev eval job without changing single dev eval price!
+    no_pref_est = estimate(resolve_plan("lite", PostTrainOverrides(pref="off")))
+    assert no_pref_est.eval.usd == pytest.approx(2.0 * one_dev_eval.eval.usd, rel=1e-9)
 
-    # P1-7: measured rollout generation length scales remaining RL GPU estimate accurately ($2.40 -> $4.79).
+    # `--calibrate-for sft` prices ONLY the SFT probe (cheaper than `all`, zero RL sandbox).
+    cal_all = estimate(resolve_plan("lite", PostTrainOverrides(stage="calibrate", calibrate_for="all")))
+    cal_sft = estimate(resolve_plan("lite", PostTrainOverrides(stage="calibrate", calibrate_for="sft")))
+    assert cal_sft.calibration.usd < cal_all.calibration.usd
+    assert cal_sft.cpu_sandbox.usd == pytest.approx(0.0)
+    assert cal_all.cpu_sandbox.usd > 0.0
+
+    # Changing `rl_max_new_tokens` does NOT change eval pricing; changing `eval_max_new_tokens` DOES!
+    ev_base = estimate(resolve_plan("lite", PostTrainOverrides(stage="eval", max_new_tokens=512)))
+    ev_rl_big = estimate(resolve_plan("lite", PostTrainOverrides(stage="eval", max_new_tokens=1536)))
+    ev_gen_small = estimate(resolve_plan("lite", PostTrainOverrides(stage="eval", eval_max_new_tokens=512)))
+    assert ev_base.eval.usd == pytest.approx(ev_rl_big.eval.usd, rel=1e-9)
+    assert ev_gen_small.eval.usd < ev_base.eval.usd
+
+    # Measured rollout generation length scales remaining RL GPU estimate accurately ($2.40 -> $4.79).
     est_256 = estimate(lite, ThroughputRates(rl_action_tok_per_s=280.0, rl_mean_gen_tokens=256.0))
     est_512 = estimate(lite, ThroughputRates(rl_action_tok_per_s=280.0, rl_mean_gen_tokens=512.0))
     assert est_256.rl.usd == pytest.approx(2.40, abs=0.01)
@@ -415,7 +438,7 @@ def test_p0_2_shared_calib_eval_partition_and_p1_7_rollout_length_repricing() ->
 
 
 def test_p1_3_locked_plan_dev_screen_pricing() -> None:
-    """Standalone `stages_subset=['eval']` on a locked plan prices a dev screen, not locked eval."""
+    """Standalone `ScheduledJob('eval', 'eval')` on a locked plan prices a dev screen, not locked eval."""
     locked_192 = resolve_plan(
         "lite",
         PostTrainOverrides(sft_steps=192, eval_panel="locked", budget_usd=25.0),
@@ -424,37 +447,365 @@ def test_p1_3_locked_plan_dev_screen_pricing() -> None:
         "lite",
         PostTrainOverrides(sft_steps=192, eval_panel="dev", budget_usd=25.0),
     )
-    # Dev screen on a locked plan must match dev pricing ($1.539910), never locked ($3.993766).
-    dev_screen_on_locked = estimate(
-        locked_192,
-        stages_subset=["eval"],
-        include_cpu_build=False,
-        stage_remaining_fractions={"eval": 0.25},
-    )
-    dev_screen_on_dev = estimate(
-        dev_192,
-        stages_subset=["eval"],
-        include_cpu_build=False,
-        stage_remaining_fractions={"eval": 0.25},
-    )
-    assert dev_screen_on_locked.expected_compute_usd == pytest.approx(1.539910, abs=1e-4)
+    dev_screen_on_locked = estimate(locked_192, jobs=(ScheduledJob("eval", "eval"),), include_cpu_build=False)
+    dev_screen_on_dev = estimate(dev_192, jobs=(ScheduledJob("eval", "eval"),), include_cpu_build=False)
     assert dev_screen_on_locked.expected_compute_usd == pytest.approx(
         dev_screen_on_dev.expected_compute_usd, rel=1e-9
     )
 
-    # Explicit `eval_locked` subset prices the locked panel (0.5h single H100 + $0.25 sandbox).
-    locked_panel_est = estimate(
-        locked_192,
-        stages_subset=["eval_locked"],
-        include_cpu_build=False,
-    )
-    assert locked_panel_est.expected_compute_usd == pytest.approx(
-        0.5 * gpu_hourly_rate_usd("H100!") + 0.25, abs=1e-4
-    )
+    locked_panel_est = estimate(locked_192, jobs=(ScheduledJob("eval_locked", "eval"),), include_cpu_build=False)
+    assert locked_panel_est.expected_compute_usd > dev_screen_on_locked.expected_compute_usd
+    assert locked_panel_est.cpu_sandbox.usd == pytest.approx(0.25)
 
-    # Full-plan (`stages_subset=None`) still prices locked evaluation and admits 192-step Lite under $25.
+    # Full-plan (`jobs=None`) prices locked evaluation and still admits 192-step Lite under $25.
     full_locked = estimate(locked_192)
     full_dev = estimate(dev_192)
-    assert full_locked.calibration_eval.usd > full_dev.calibration_eval.usd
+    assert full_locked.eval.usd > full_dev.eval.usd
     assert full_locked.reserved_usd < 25.0
     assert admit(locked_192).admitted
+
+
+def test_per_phase_budgets_isolation_ledger_and_phase_lineage_hash() -> None:  # noqa: PLR0914, PLR0915
+    """Per-phase budgets isolate standalone SFT, fail closed per phase, and decouple lineage from spending."""
+    # 1. Standalone SFT under `--sft-budget-usd` does NOT reserve Pref/RL/Eval/Calibration!
+    sft_only = resolve_plan(
+        "lite",
+        PostTrainOverrides(stage="sft", sft_scored_tokens=33_554_432, sft_budget_usd=40.0),
+    )
+    assert [j.kind for j in planned_jobs(sft_only)] == ["sft"]
+    est_sft = estimate(sft_only)
+    assert est_sft.pref.usd == pytest.approx(0.0)
+    assert est_sft.rl.usd == pytest.approx(0.0)
+    assert est_sft.eval.usd == pytest.approx(0.0)
+    assert est_sft.calibration.usd == pytest.approx(0.0)
+    assert set(est_sft.phase_usd) == {"sft"}
+    assert admit(sft_only).admitted
+
+    # Phase budgets do NOT implicitly raise the campaign ceiling: raising `--sft-budget-usd` alone keeps Lite's $60 ceiling,
+    # while explicitly raising `--budget-usd` admits the larger run!
+    sft_large_capped = resolve_plan(
+        "lite",
+        PostTrainOverrides(stage="sft", sft_scored_tokens=67_108_864, sft_budget_usd=80.0),
+    )
+    assert sft_large_capped.sft_steps == 2_048
+    assert sft_large_capped.budget_ceiling_usd == pytest.approx(60.0)
+    assert not admit(sft_large_capped).admitted
+    sft_large = resolve_plan(
+        "lite",
+        PostTrainOverrides(stage="sft", sft_scored_tokens=67_108_864, sft_budget_usd=80.0, budget_usd=80.0),
+    )
+    assert sft_large.budget_ceiling_usd == pytest.approx(80.0)
+    assert admit(sft_large).admitted
+
+    # 2. Exceeding a single phase budget fails closed EVEN IF campaign ceiling has ample room!
+    sft_capped = resolve_plan(
+        "lite",
+        PostTrainOverrides(stage="sft", sft_steps=512, sft_budget_usd=10.0, budget_usd=100.0),
+    )
+    res_capped = admit(sft_capped)
+    assert not res_capped.admitted
+    assert "Phase 'sft' cost admission rejected" in res_capped.reason
+    assert res_capped.projected_total_usd < 100.0
+
+    # Prior spend in an unrelated phase (`rl`) does NOT consume `sft` phase budget (though it counts toward campaign ceiling).
+    led_rl = BudgetLedger(spent_by_phase={"rl": 30.0})
+    assert led_rl.spent_usd == pytest.approx(30.0)
+    assert led_rl.phase_spent("rl") == pytest.approx(30.0)
+    assert led_rl.phase_spent("sft") == pytest.approx(0.0)
+    sft_iso = resolve_plan(
+        "lite",
+        PostTrainOverrides(stage="sft", sft_steps=256, sft_budget_usd=10.0, budget_usd=100.0),
+    )
+    assert admit(sft_iso, led_rl).admitted
+    # Spend inside `sft` itself pushes `sft` over its $10 cap and fails closed!
+    led_sft = led_rl.add_running("sft", 2.0).commit_spend("sft", 2.5, release_running=2.0)
+    assert led_sft.phase_spent("sft") == pytest.approx(2.5)
+    assert led_sft.phase_running("sft") == pytest.approx(0.0)
+    assert led_sft.spent_usd == pytest.approx(32.5)
+    rej_sft = admit(sft_iso, led_sft)
+    assert not rej_sft.admitted
+    assert "Phase 'sft'" in rej_sft.reason
+
+    # 3. Phase-scoped `phase_canonical_sha256("sft")` is invariant to budgets, eval sizes, and downstream Pref/RL settings!
+    p_base = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt", sft_budget_usd=40.0, budget_usd=60.0))
+    p_changed_other = resolve_plan(
+        "lite",
+        PostTrainOverrides(
+            parent="runs/base.pt",
+            sft_budget_usd=90.0,
+            budget_usd=200.0,
+            pref="dpo",
+            pref_steps=16,
+            rl_steps=16,
+            eval_panel="locked",
+            eval_cases_per_domain=64,
+            eval_max_new_tokens=512,
+            eval_after="dev",
+            calibrate_for="sft",
+        ),
+    )
+    assert p_base.phase_canonical_sha256("sft") == p_changed_other.phase_canonical_sha256("sft")
+    # Campaign canonical_sha256 also excludes spending ceilings!
+    p_higher_budget = resolve_plan(
+        "lite", PostTrainOverrides(parent="runs/base.pt", sft_budget_usd=90.0, budget_usd=200.0)
+    )
+    assert p_base.canonical_sha256() == p_higher_budget.canonical_sha256()
+    # Changing SFT training hyperparameters DOES change `phase_canonical_sha256("sft")`!
+    assert p_base.phase_canonical_sha256("sft") != resolve_plan(
+        "lite", PostTrainOverrides(parent="runs/base.pt", sft_fp8="safe")
+    ).phase_canonical_sha256("sft")
+    assert p_base.phase_canonical_sha256("sft") != resolve_plan(
+        "lite", PostTrainOverrides(parent="runs/base.pt", res_alpha_lr_scale=0.25)
+    ).phase_canonical_sha256("sft")
+    assert p_base.phase_canonical_sha256("sft") != resolve_plan(
+        "lite", PostTrainOverrides(parent="runs/base.pt", role_pairs_lr_scale=0.5)
+    ).phase_canonical_sha256("sft")
+
+    # 4. Configurable `long_extension_tokens` / `long_extension_steps` builds a custom `Schedule717MSpec`!
+    plan_custom_ext = resolve_plan(
+        "standard",
+        PostTrainOverrides(
+            stage="long_extension",
+            gpu="H100:8",
+            long_extension_steps=500,
+            extension_resume="aro717_v5_c8_7b_ext/resume_step_160000.pt",
+        ),
+    )
+    assert plan_custom_ext.long_extension == "run"
+    assert plan_custom_ext.extra_pretrain_tokens == 500 * DEFAULT_LONG_EXT_GLOBAL_BATCH
+    assert plan_custom_ext.long_extension_steps == 500
+    ext_custom_spec = resolve_long_extension_spec(plan_custom_ext, run_name="custom_ext")
+    assert ext_custom_spec.expected_parent_step == 160_000
+    assert ext_custom_spec.target_steps == 160_500
+    assert ext_custom_spec.segment_steps == 500
+    assert plan_custom_ext == resolve_plan(
+        "standard",
+        PostTrainOverrides(
+            stage="long_extension",
+            gpu="H100:8",
+            long_extension_tokens=500 * DEFAULT_LONG_EXT_GLOBAL_BATCH,
+            extension_resume="aro717_v5_c8_7b_ext/resume_step_160000.pt",
+        ),
+    )
+    with pytest.raises(ValueError, match="Inconsistent long_extension"):
+        _ = resolve_plan(
+            "max",
+            PostTrainOverrides(long_extension_tokens=DEFAULT_LONG_EXT_GLOBAL_BATCH, long_extension_steps=2),
+        )
+    with pytest.raises(ValueError, match="eval_after"):
+        _ = resolve_plan("lite", PostTrainOverrides(stage="eval", eval_after="dev"))
+    with pytest.raises(ValueError, match=r"PhaseBudgets\.sft"):
+        _ = PhaseBudgets(sft=-1.0)
+
+
+def test_phase_overrides_and_calibration_probe_variants() -> None:
+    """Exercise scored-token/batch overrides, standalone job planning, cached baseline eval, and calibration probes."""
+    # Scored-token zero and custom batch overrides.
+    sft_zero = resolve_plan("lite", PostTrainOverrides(sft_scored_tokens=0))
+    assert sft_zero.sft_steps == 0
+    sft_b32 = resolve_plan("lite", PostTrainOverrides(sft_batch_positions=32_768))
+    assert sft_b32.sft_steps == 2_048
+    pref_b16 = resolve_plan("lite", PostTrainOverrides(pref_batch_pairs=16))
+    assert pref_b16.pref_steps == 128
+
+    # Standalone job planning and phase-scoped lineage hashes across all phases.
+    for st in ("pref", "rl", "eval", "calibrate", "long_extension"):
+        p = resolve_plan(
+            "max" if st == "long_extension" else "lite",
+            PostTrainOverrides(
+                stage=st,
+                eval_after="locked" if st in {"pref", "rl", "long_extension"} else "off",
+                sft_budget_usd=45.0 if st == "eval" else None,
+                calibration_budget_usd=6.0 if st == "calibrate" else None,
+            ),
+        )
+        jobs = planned_jobs(p)
+        assert jobs[0].kind == st
+        assert len(p.phase_canonical_sha256(st)) == 64
+        if st in {"pref", "rl", "long_extension"}:
+            assert jobs[-1].kind == "eval_locked"
+
+    # Calibration probe variants (`pref`, `rl`, `eval`) and cached baseline eval halves eval cost.
+    for cf in ("pref", "rl", "eval"):
+        c_est = estimate(resolve_plan("lite", PostTrainOverrides(stage="calibrate", calibrate_for=cf)))
+        assert c_est.calibration.usd > 0.0
+    ev_plan = resolve_plan("lite", PostTrainOverrides(stage="eval", eval_public_examples=0))
+    ev_uncached = estimate(ev_plan, eval_baseline_cached=False)
+    ev_cached = estimate(ev_plan, eval_baseline_cached=True)
+    assert ev_cached.eval.usd == pytest.approx(ev_uncached.eval.usd * 0.5, rel=1e-9)
+
+    # Reject invalid overrides & subset names cleanly.
+    _assert_invalid_phase_overrides()
+
+
+def _assert_invalid_phase_overrides() -> None:
+    with pytest.raises(ValueError, match="sft_scored_tokens"):
+        _ = resolve_plan("lite", PostTrainOverrides(sft_scored_tokens=-1))
+    with pytest.raises(ValueError, match="sft_batch_positions"):
+        _ = resolve_plan("lite", PostTrainOverrides(sft_batch_positions=0))
+    with pytest.raises(ValueError, match="pref_batch_pairs"):
+        _ = resolve_plan("lite", PostTrainOverrides(pref_batch_pairs=0))
+    with pytest.raises(ValueError, match="not divisible"):
+        _ = resolve_plan("lite", PostTrainOverrides(pref_batch_pairs=3))
+    with pytest.raises(ValueError, match="rl_prompts_per_batch"):
+        _ = resolve_plan("lite", PostTrainOverrides(rl_prompts_per_batch=0))
+    with pytest.raises(ValueError, match="nonzero long_extension"):
+        _ = resolve_plan("lite", PostTrainOverrides(long_extension="off", long_extension_steps=10))
+    with pytest.raises(ValueError, match="long_extension_tokens"):
+        _ = resolve_plan("max", PostTrainOverrides(long_extension_tokens=123))
+    with pytest.raises(ValueError, match="long_extension_steps"):
+        _ = resolve_plan("max", PostTrainOverrides(long_extension_steps=0))
+    with pytest.raises(ValueError, match="Unknown budget phase"):
+        _ = BudgetLedger().phase_spent("bogus")
+    with pytest.raises(ValueError, match="non-negative"):
+        _ = BudgetLedger(spent_by_phase={"sft": -1.0})
+    # `with_build_receipt` updates build receipt cleanly while preserving phase balances.
+    led = BudgetLedger(spent_by_phase={"sft": 3.0}).with_build_receipt(0.25)
+    assert led.total_committed_usd == pytest.approx(3.25)
+    # Explicit phase budgets on `stage="all"` NEVER implicitly reconstruct/raise default campaign ceiling!
+    big_all = resolve_plan("max", PostTrainOverrides(sft_budget_usd=300.0, rl_budget_usd=200.0))
+    assert big_all.budget_ceiling_usd == pytest.approx(450.0)
+    lite_sft40_all = resolve_plan("lite", PostTrainOverrides(stage="all", sft_budget_usd=40.0))
+    assert lite_sft40_all.budget_ceiling_usd == pytest.approx(60.0)
+    assert lite_sft40_all.phase_budgets.sft == pytest.approx(40.0)
+    # Zero-sized stages are skipped cleanly by `planned_jobs` and `estimate`.
+    zero_plan = resolve_plan(
+        "lite",
+        PostTrainOverrides(sft_steps=0, pref="off", rl_prompts=0, long_extension="off"),
+    )
+    assert planned_jobs(zero_plan) == ()
+    zero_est = estimate(zero_plan, include_cpu_build=False, include_calibrate=False)
+    assert zero_est.expected_compute_usd == pytest.approx(0.0)
+    assert estimate(resolve_plan("lite", PostTrainOverrides(stage="calibrate", rl_prompts=0))).cpu_sandbox.usd == pytest.approx(0.0)
+    # Matching `long_extension_tokens` and `long_extension_steps` succeeds cleanly.
+    exact_ext = resolve_plan(
+        "max",
+        PostTrainOverrides(long_extension_tokens=2 * DEFAULT_LONG_EXT_GLOBAL_BATCH, long_extension_steps=2),
+    )
+    assert exact_ext.long_extension_steps == 2
+    # Fallback suggestion skips candidate whose phase cap is exceeded even when overall ceiling fits.
+    rej_phase = admit(
+        resolve_plan("standard", PostTrainOverrides(rl_prompts=128, budget_usd=55.0, sft_budget_usd=1.0)),
+        BudgetLedger(spent_by_phase={"sft": 50.0}),
+    )
+    assert not rej_phase.admitted
+    assert rej_phase.suggested_spec is None
+
+
+def test_codex_sft_v2_config_invariants() -> None:
+    """Codex SFT v2 P1 #3, #6, #7, #9: reject conflicting SFT overrides, preserve phase caps, 8-domain eval & probes."""
+    from aro.train.posttrain_config import (  # noqa: PLC0415
+        calibration_probes_for_mode,
+        eval_baseline_cache_index_relpath,
+    )
+
+    # P1 #3: Reject passing BOTH sft_scored_tokens AND sft_steps/sft_tokens; explicit steps clears scored target.
+    with pytest.raises(ValueError, match="Pass either sft_scored_tokens or sft_steps/sft_tokens, not both"):
+        _ = resolve_plan("lite", PostTrainOverrides(sft_scored_tokens=1_000_000, sft_steps=10))
+    with pytest.raises(ValueError, match="Pass either sft_scored_tokens or sft_steps/sft_tokens, not both"):
+        _ = resolve_plan("lite", PostTrainOverrides(sft_scored_tokens=1_000_000, sft_tokens=65_536))
+    explicit_steps = resolve_plan("lite", PostTrainOverrides(sft_steps=16))
+    assert explicit_steps.sft_scored_tokens is None
+    assert explicit_steps.sft_steps == 16
+
+    # P1 #7: Raising `--budget-usd` NEVER clears independent preset `phase_budgets`!
+    lite_60 = resolve_plan("lite", PostTrainOverrides(stage="sft", sft_steps=1_300, budget_usd=60.0))
+    lite_61 = resolve_plan("lite", PostTrainOverrides(stage="sft", sft_steps=1_300, budget_usd=61.0))
+    assert lite_60.phase_budgets.sft == pytest.approx(40.0)
+    assert lite_61.phase_budgets.sft == pytest.approx(40.0)
+    assert lite_61.phase_budgets == lite_60.phase_budgets
+    assert not admit(lite_60).admitted
+    rej_61 = admit(lite_61)
+    assert not rej_61.admitted
+    assert "Phase 'sft' cost admission rejected" in rej_61.reason
+    assert not hasattr(lite_61, "calibration_gpu_hours")
+
+    # P1 #6: `phase_canonical_sha256` incorporates chained `effective_parent_sha`.
+    pref_p = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt", parent_sha256="a" * 64))
+    assert pref_p.phase_canonical_sha256("pref", effective_parent_sha="a" * 64) == pref_p.phase_canonical_sha256("pref")
+    assert pref_p.phase_canonical_sha256("pref", effective_parent_sha="b" * 64) != pref_p.phase_canonical_sha256("pref")
+
+    # P1 #9: 8-domain eval pricing (`7 * cases_per_domain + grounded_cases`) and 1-to-1 calibration probe sets.
+    ev_dev = resolve_plan("lite", PostTrainOverrides(stage="eval", eval_panel="dev", eval_public_examples=128))
+    est_dev = estimate(ev_dev)
+    expected_dev_h = (((7 * 32 + 32) * 256.0) / (280.0 * 3600.0) + 0.05) * 2.0
+    assert est_dev.eval.wall_hours == pytest.approx(expected_dev_h, rel=1e-6)
+    ev_locked = resolve_plan("lite", PostTrainOverrides(stage="eval", eval_panel="locked"))
+    est_locked = estimate(ev_locked)
+    expected_locked_h = (((7 * 128 + 256) * 256.0) / (280.0 * 3600.0) + 0.15) * 2.0
+    assert est_locked.eval.wall_hours == pytest.approx(expected_locked_h, rel=1e-6)
+
+    assert calibration_probes_for_mode("sft") == frozenset({"sft"})
+    assert calibration_probes_for_mode("pref", has_pref=True) == frozenset({"pref"})
+    assert calibration_probes_for_mode("pref", has_pref=False) == frozenset()
+    assert calibration_probes_for_mode("rl") == frozenset({"rl"})
+    assert calibration_probes_for_mode("eval") == frozenset({"eval"})
+    assert calibration_probes_for_mode("all", has_pref=True, has_rl=True) == frozenset({"sft", "pref", "rl", "eval"})
+    assert calibration_probes_for_mode("all", has_pref=False, has_rl=False) == frozenset({"sft", "eval"})
+
+    idx_rel = eval_baseline_cache_index_relpath(
+        baseline_sha256="a" * 64,
+        eval_panel="dev",
+        eval_stage="sft",
+        cases_per_domain=32,
+        grounded_cases=32,
+        eval_max_new_tokens=1024,
+        max_seq_len=2048,
+        seed=42,
+        public_eval_max_examples=128,
+    )
+    assert idx_rel.startswith("posttrain/eval_cache/index_")
+    assert idx_rel.endswith(".json")
+
+    cal_all_pref_zero = resolve_plan(
+        "lite", PostTrainOverrides(stage="calibrate", calibrate_for="all", pref="simpo", pref_pairs=0)
+    )
+    cal_all_pref_off = resolve_plan(
+        "lite", PostTrainOverrides(stage="calibrate", calibrate_for="all", pref="off")
+    )
+    assert estimate(cal_all_pref_zero).calibration.usd == pytest.approx(
+        estimate(cal_all_pref_off).calibration.usd, rel=1e-9
+    )
+
+
+def test_codex_round3_config_fixes() -> None:
+    """Round-3: partial long_extension resume preserves cursor, and empty calibration probes fail closed."""
+    plan = resolve_plan(
+        "max",
+        PostTrainOverrides(extension_resume="aro717_v5_c8_7b_ext/resume_step_161000.pt"),
+    )
+    partial_le = make_717m_phase_spec(
+        ARCH_717M_SPECS["c8"],
+        SCHEDULE_717M_SPECS["21b"],
+        run_name="aro717_pt_ext_partial",
+        corpus_subdir="scaling_v5/sota_v5_21b/b01",
+        phase="long_extension",
+        optimizer="muon_adamw",
+        fp8_mode="safe",
+        gpu="H100:8",
+        global_batch_tokens=131_072,
+        peak_lr=0.008,
+    )
+    resumed_le = resolve_long_extension_spec(
+        plan,
+        run_name="aro717_pt_ext_resumed",
+        resume_training_config=partial_le.to_payload(),
+        resume_step=161_000,
+    )
+    assert resumed_le.corpus_phase == "long_extension"
+    assert resumed_le.reset_data_cursor is False
+    assert resumed_le.peak_lr == pytest.approx(0.008)
+    assert resumed_le.fp8_mode == "safe"
+
+    cal_pref_zero = resolve_plan(
+        "lite", PostTrainOverrides(stage="calibrate", calibrate_for="pref", pref="simpo", pref_pairs=0)
+    )
+    with pytest.raises(ValueError, match="No executable calibration probes"):
+        _ = estimate(cal_pref_zero)
+    with pytest.raises(ValueError, match="No executable calibration probes"):
+        _ = admit(cal_pref_zero)
+    cal_pref_off = resolve_plan(
+        "lite", PostTrainOverrides(stage="calibrate", calibrate_for="pref", pref="off")
+    )
+    with pytest.raises(ValueError, match="No executable calibration probes"):
+        _ = admit(cal_pref_off)

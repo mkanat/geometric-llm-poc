@@ -14,13 +14,20 @@ from aro.data.chat_format import (
     EOD_ID,
     IM_END_ID,
     PAD_ID,
+    ChatTurn,
+    ToolResponse,
     parse_assistant_turn_ids,
     render_generation_prefix,
     render_tool_continuation,
 )
-from aro.data.posttrain_tasks import advance, expected_next_call
+from aro.data.posttrain_tasks import (
+    PYTHON_TOOL_DECLARATION,
+    advance,
+    expected_next_call,
+)
 from aro.train.posttrain_rewards import verify_tool_turn
 from aro.train.posttrain_runner import OnlineRolloutMinibatch
+from aro.train.posttrain_sandbox import SandboxInfraError, execute_python_script
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -29,16 +36,20 @@ if TYPE_CHECKING:
 
     from aro.data.posttrain_tasks import Task, ToolWorldState
     from aro.inference import StaticInferenceSession
+    from aro.train.posttrain_sandbox import SandboxBackend
 
 __all__ = [
+    "PYTHON_TOOL_MAX_TURNS",
     "RolloutBatch",
     "RolloutTrajectory",
     "collect",
     "shard_global_minibatches",
+    "step_python_tool_turn",
     "step_tool_world_turn",
 ]
 
 _MAX_VERIFY_WORKERS = 8
+PYTHON_TOOL_MAX_TURNS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +202,59 @@ def step_tool_world_turn(
     return next_world, render_tool_continuation(tok, tool_turn), None, False
 
 
+def step_python_tool_turn(  # noqa: PLR0911, PLR0913
+    turn_ids: tuple[int, ...],
+    byte_table: Sequence[bytes],
+    tok: Tokenizer,
+    *,
+    backend: SandboxBackend,
+    used_call_ids: set[str],
+    allow_tool_calls: bool = True,
+) -> tuple[tuple[int, ...] | None, str | None, bool]:
+    """Validate and execute one `run_python` tool call turn in `backend`.
+
+    Returns `(host_continuation_ids, error_reason, is_done)`.
+    Raises `SandboxInfraError` if sandbox infrastructure fails.
+    """
+    p = parse_assistant_turn_ids(turn_ids, byte_table)
+    if p.stop_reason != "im_end":
+        return None, f"bad_stop:{p.stop_reason}", True
+    if not p.tool_calls:
+        return None, None, True
+    if not allow_tool_calls:
+        return None, "max_python_tool_turns_exceeded", True
+    if len(p.tool_calls) != 1:
+        return None, "multiple_python_calls_in_one_turn", True
+    (call,) = p.tool_calls
+    if call.id in used_call_ids:
+        return None, "reused_call_id", True
+    if call.name != PYTHON_TOOL_DECLARATION.name:
+        return None, f"undeclared_tool:{call.name}", True
+    if set(call.arguments.keys()) != {"code"} or not isinstance(call.arguments["code"], str):
+        return None, "invalid_python_tool_args", True
+    res = execute_python_script(call.arguments["code"], backend=backend)
+    if res.infra_error:
+        raise SandboxInfraError(f"run_python sandbox failure: {res.error}")
+    used_call_ids.add(call.id)
+    tool_turn = ChatTurn(
+        role="tool",
+        content="",
+        tool_responses=(
+            ToolResponse(
+                id=call.id,
+                name=PYTHON_TOOL_DECLARATION.name,
+                content={
+                    "ok": res.ok,
+                    "stdout": res.stdout,
+                    "error": res.error,
+                    "truncated": res.truncated,
+                },
+            ),
+        ),
+    )
+    return render_tool_continuation(tok, tool_turn), None, False
+
+
 @dataclass(slots=True)
 class _PendingTrajectory:
     task: Task
@@ -205,13 +269,14 @@ class _PendingTrajectory:
     preset_result: tuple[float, str | None] | None = None
 
 
-def _finish_tool_sample_turns(  # noqa: PLR0913, PLR0914
+def _finish_multiturn_sample_turns(  # noqa: PLR0913, PLR0914, PLR0915
     session: StaticInferenceSession,
     task: Task,
     *,
     group_id: int,
     base_prompt: tuple[int, ...],
-    world_init: ToolWorldState,
+    world_init: ToolWorldState | None,
+    sandbox_backend: SandboxBackend | None,
     act0: tuple[int, ...],
     lps0: tuple[float, ...],
     stop_r: str,
@@ -222,6 +287,7 @@ def _finish_tool_sample_turns(  # noqa: PLR0913, PLR0914
     tok: Tokenizer,
     stop_deadline_unix: float | None,
 ) -> _PendingTrajectory | None:
+    is_python_tool = world_init is None
     world_state = world_init
     hist_ids: list[int] = [*base_prompt, *act0]
     hist_mask: list[bool] = [*([False] * len(base_prompt)), *([True] * len(act0))]
@@ -230,11 +296,34 @@ def _finish_tool_sample_turns(  # noqa: PLR0913, PLR0914
     turns_taken = 1
     actions_used = len(act0)
     tool_err: str | None = None
+    used_py_call_ids: set[str] = set()
+
+    def _step_turn(
+        act_ids: tuple[int, ...], *, allow_more_calls: bool
+    ) -> tuple[tuple[int, ...] | None, str | None, bool]:
+        nonlocal world_state
+        if is_python_tool:
+            assert sandbox_backend is not None  # noqa: S101
+            return step_python_tool_turn(
+                act_ids,
+                byte_table,
+                tok,
+                backend=sandbox_backend,
+                used_call_ids=used_py_call_ids,
+                allow_tool_calls=allow_more_calls,
+            )
+        assert world_state is not None  # noqa: S101
+        world_state, h_ids, err, done_flag = step_tool_world_turn(
+            world_state,
+            act_ids,
+            byte_table,
+            tok,
+            allow_tool_calls=allow_more_calls,
+        )
+        return h_ids, err, done_flag
 
     if stop_r == "im_end":
-        world_state, host_ids, tool_err, done = step_tool_world_turn(
-            world_state, act0, byte_table, tok, allow_tool_calls=eff_max_turns > 1
-        )
+        host_ids, tool_err, done = _step_turn(act0, allow_more_calls=eff_max_turns > 1)
         if not done and host_ids is not None and len(hist_ids) + len(host_ids) < session.model.cfg.max_seq_len:
             hist_ids.extend(host_ids)
             hist_mask.extend([False] * len(host_ids))
@@ -268,13 +357,7 @@ def _finish_tool_sample_turns(  # noqa: PLR0913, PLR0914
                 hist_lps.extend(lps)
                 if stop_r != "im_end":
                     break
-                world_state, host_ids, tool_err, done = step_tool_world_turn(
-                    world_state,
-                    act,
-                    byte_table,
-                    tok,
-                    allow_tool_calls=(turn_idx + 1) < eff_max_turns,
-                )
+                host_ids, tool_err, done = _step_turn(act, allow_more_calls=(turn_idx + 1) < eff_max_turns)
                 if done or host_ids is None or len(hist_ids) + len(host_ids) >= session.model.cfg.max_seq_len:
                     break
                 hist_ids.extend(host_ids)
@@ -286,6 +369,8 @@ def _finish_tool_sample_turns(  # noqa: PLR0913, PLR0914
         preset = (0.0, "premature_eod")
     elif tool_err is not None:
         preset = (0.0, tool_err)
+    elif is_python_tool and not used_py_call_ids:
+        preset = (0.0, "missing_python_tool_call")
     return _PendingTrajectory(
         task=task,
         group_id=group_id,
@@ -310,6 +395,7 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     byte_table: Sequence[bytes],
     verifier: Callable[[Task, tuple[int, ...], ToolWorldState | None], tuple[float, str | None]],
     tool_worlds: dict[str, ToolWorldState] | None = None,
+    sandbox_backend: SandboxBackend | None = None,
     global_group_ids: Sequence[int] | None = None,
     seed: int = 42,
     cumulative_action_budget: int | None = None,
@@ -340,7 +426,7 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     single_groups: dict[int, list[tuple[int, Task, int, tuple[int, ...], list[int]]]] = {}
     tool_items: list[tuple[int, Task, int, tuple[int, ...], list[int]]] = []
     for item in prepared:
-        if item[1].task_id in worlds:
+        if item[1].task_id in worlds or item[1].private_key.get("tool_kind") == "python_repl":
             tool_items.append(item)
         else:
             single_groups.setdefault(item[1].max_new_tokens, []).append(item)
@@ -391,9 +477,12 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             truncated = True
             break
 
-        # Multi-turn stateful tool world: share Turn-0 prompt prefill across ALL `group_size` samples!
-        world_init = worlds[task.task_id]
-        eff_max_turns = world_init.max_turns + 1
+        # Multi-turn stateful tool world or `run_python`: share Turn-0 prompt prefill across ALL `group_size` samples!
+        is_python_tool = task.private_key.get("tool_kind") == "python_repl"
+        world_init = None if is_python_tool else worlds[task.task_id]
+        if is_python_tool and sandbox_backend is None:
+            raise ValueError(f"python_repl task {task.task_id!r} requires sandbox_backend")
+        eff_max_turns = (PYTHON_TOOL_MAX_TURNS + 1) if is_python_tool else (world_init.max_turns + 1)  # pyright: ignore[reportOptionalMemberAccess]
         cum_budget = (
             cumulative_action_budget
             if cumulative_action_budget is not None
@@ -427,12 +516,13 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             seeds=seeds,
         )
         for s_idx in range(group_size):
-            pend_traj = _finish_tool_sample_turns(
+            pend_traj = _finish_multiturn_sample_turns(
                 session,
                 task,
                 group_id=g_idx,
                 base_prompt=base_prompt,
                 world_init=world_init,
+                sandbox_backend=sandbox_backend,
                 act0=turn0_batch.action_ids[s_idx],
                 lps0=turn0_batch.behavior_log_probs[s_idx],
                 stop_r=turn0_batch.stop_reasons[s_idx],

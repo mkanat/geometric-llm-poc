@@ -13,9 +13,10 @@ import hashlib
 import json
 import math
 import random
+import re
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from aro.data.chat_format import (
     ChatConversation,
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
 
     from tokenizers import Tokenizer
 
-type TaskDomain = Literal["math", "code", "tools", "grounded"]
+type TaskDomain = Literal["chat", "math", "code", "tools", "grounded"]
 type GroundedVariant = Literal["normal", "swapped", "missing", "reordered"]
 type TaskSplit = Literal["train", "dev", "locked"]
 
@@ -171,6 +172,35 @@ def make_math(  # noqa: PLR0914
     )
 
 
+def _make_unique_panel(  # noqa: PLR0913
+    ns_base: int,
+    seed: int,
+    count: int,
+    make_candidate: Callable[[int, int], Task],
+    *,
+    split: TaskSplit,
+    max_attempts: int,
+    label: str,
+) -> list[Task]:
+    """Generate `count` deterministic tasks with strictly unique `canonical_key` values."""
+    tasks: list[Task] = []
+    seen_canon: set[str] = set()
+    for i in range(count):
+        base_seed = ns_base + seed * 10_000 + i
+        chosen: Task | None = None
+        for attempt in range(max_attempts):
+            cand = make_candidate(base_seed + attempt * 10_000_000, i)
+            canon = str(cand.private_key["canonical_key"])
+            if canon not in seen_canon:
+                seen_canon.add(canon)
+                chosen = cand
+                break
+        if chosen is None:  # pragma: no cover - parameter pools vastly exceed panel sizes
+            raise ValueError(f"Exhausted unique {label} candidates at split={split!r}, index={i}")
+        tasks.append(chosen)
+    return tasks
+
+
 def make_unique_math_panel(
     ns_base: int,
     seed: int,
@@ -179,23 +209,15 @@ def make_unique_math_panel(
     split: TaskSplit,
 ) -> list[Task]:
     """Generate `count` deterministic math tasks with strictly unique `canonical_key` values."""
-    tasks: list[Task] = []
-    seen_canon: set[str] = set()
-    for i in range(count):
-        level = (i % 3) + 1
-        base_seed = ns_base + seed * 10_000 + i
-        chosen: Task | None = None
-        for attempt in range(256):
-            cand = make_math(base_seed + attempt * 10_000_000, level=level, split=split)
-            canon = str(cand.private_key["canonical_key"])
-            if canon not in seen_canon:
-                seen_canon.add(canon)
-                chosen = cand
-                break
-        if chosen is None:
-            raise ValueError(f"Exhausted unique math candidates at split={split!r}, index={i}")
-        tasks.append(chosen)
-    return tasks
+    return _make_unique_panel(
+        ns_base,
+        seed,
+        count,
+        lambda cand_seed, idx: make_math(cand_seed, level=(idx % 3) + 1, split=split),
+        split=split,
+        max_attempts=256,
+        label="math",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1017,3 +1039,1536 @@ def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConvers
         )
     )
     return ChatConversation(turns=tuple(turns))
+
+
+# ---------------------------------------------------------------------------
+# Compositional instruction-following Chat generator + strict verifier
+# ---------------------------------------------------------------------------
+
+_CHAT_SENTENCE_RE = re.compile(r"[^.!?]+[.!?]")
+_CHAT_FORBIDDEN_WORDS: tuple[str, ...] = (
+    "legacy",
+    "obsolete",
+    "pending",
+    "unknown",
+    "draft",
+    "manual",
+    "cached",
+    "temporary",
+    "unverified",
+    "archived",
+    "retired",
+    "skipped",
+)
+_CHAT_REQUIRED_WORDS: tuple[str, ...] = (
+    "verified",
+    "active",
+    "confirmed",
+    "ready",
+    "current",
+    "stable",
+    "approved",
+    "complete",
+    "nominal",
+    "audited",
+)
+
+# Strictly partitioned by split: tag prefixes, topics, and template families never overlap across splits.
+_CHAT_SPLIT_TAGS: dict[TaskSplit, tuple[str, ...]] = {
+    "train": ("REPORT", "BRIEF", "NOTE", "PLAN", "RECORD", "SPEC"),
+    "dev": ("AUDIT", "LOG", "CHECK", "ACTION"),
+    "locked": ("CASE", "MEMO", "DOSSIER", "LEDGER"),
+}
+_CHAT_SPLIT_ITEMS: dict[TaskSplit, tuple[str, ...]] = {
+    "train": ("Harbor", "Cedar", "Granite", "Lantern", "Quartz", "Beacon", "Summit", "Vertex"),
+    "dev": ("Cobalt", "Alder", "Saffron", "Osprey", "Tundra", "Rivet"),
+    "locked": ("Balsam", "Flint", "Nimbus", "Sable", "Canyon", "Prism"),
+}
+_CHAT_SPLIT_OWNERS: dict[TaskSplit, tuple[str, ...]] = {
+    "train": ("Mina Patel", "Owen Brooks", "Clara Silva", "Liam Cho", "Nora Hayes", "Tariq Amin"),
+    "dev": ("Gina Morales", "Evan Ross", "Sonia Kim", "Victor Hale"),
+    "locked": ("Tessa Lin", "Marco Bell", "Asha Verma", "Caleb Reid"),
+}
+_CHAT_SPLIT_REGIONS: dict[TaskSplit, tuple[str, ...]] = {
+    "train": ("north", "west", "central", "coastal", "metro", "valley"),
+    "dev": ("alpine", "harbor", "delta", "ridge"),
+    "locked": ("highland", "bay", "plains", "fjord"),
+}
+
+
+def verify_compositional_chat(task: Task, text: str) -> tuple[bool, str | None]:  # noqa: PLR0911, PLR0912, PLR0914
+    """Strictly verify compositional chat constraints without repairing blank lines or preambles."""
+    constraints = cast("dict[str, object]", task.private_key["constraints"])
+    cleaned = text.removesuffix("\r\n") if text.endswith("\r\n") else text.removesuffix("\n")
+    lines = cleaned.split("\n")
+
+    if bool(constraints.get("no_blank_lines", False)) and any(not ln.strip() for ln in lines):
+        return False, "blank_line_present"
+
+    exact_lines = constraints.get("exact_lines")
+    if isinstance(exact_lines, int) and len(lines) != exact_lines:
+        return False, "wrong_line_count"
+
+    first_line = constraints.get("first_line")
+    if isinstance(first_line, str) and (not lines or lines[0] != first_line):
+        return False, "wrong_first_line"
+
+    list_kind = str(constraints.get("list_kind", "none"))
+    kv_values: dict[str, str] = {}
+    if list_kind != "none":
+        start_i = int(str(constraints.get("list_start_line", 0)))
+        count = int(str(constraints.get("list_count", 0)))
+        if len(lines) < start_i + count:
+            return False, "too_few_list_items"
+        item_lines = lines[start_i : start_i + count]
+        if list_kind == "bullet":
+            prefix = str(constraints["bullet_prefix"])
+            for idx, ln in enumerate(item_lines):
+                if not (ln.startswith(prefix) and bool(ln[len(prefix) :].strip())):
+                    return False, f"invalid_bullet_{idx + 1}"
+        elif list_kind == "numbered":
+            for idx, ln in enumerate(item_lines):
+                pref = f"{idx + 1}. "
+                if not (ln.startswith(pref) and bool(ln[len(pref) :].strip())):
+                    return False, f"invalid_numbered_{idx + 1}"
+        elif list_kind == "kv":
+            kv_keys = [str(k) for k in cast("list[object]", constraints["kv_keys"])]
+            if len(kv_keys) != len(item_lines):
+                return False, "kv_key_count_mismatch"
+            for key, ln in zip(kv_keys, item_lines, strict=True):
+                pref = f"{key}: "
+                val_part = ln[len(pref) :]
+                if not (ln.startswith(pref) and bool(val_part.strip())):
+                    return False, f"invalid_kv_{key}"
+                kv_values[key] = val_part
+
+    exact_sents = constraints.get("exact_sentences")
+    if isinstance(exact_sents, int):
+        if "\n" in cleaned or cleaned != cleaned.strip():
+            return False, "not_single_paragraph"
+        matches = list(_CHAT_SENTENCE_RE.finditer(cleaned))
+        rebuilt = "".join(m.group(0) for m in matches)
+        if rebuilt != cleaned or len(matches) != exact_sents:
+            return False, "wrong_sentence_count"
+        if any(len(m.group(0).strip().split()) < 2 for m in matches):
+            return False, "degenerate_sentence"
+
+    for word in [str(w) for w in cast("list[object]", constraints.get("required_words", []))]:
+        if re.search(rf"(?i)\b{re.escape(word)}\b", cleaned) is None:
+            return False, f"missing_required_word:{word}"
+
+    low = cleaned.lower()
+    for word in [str(w) for w in cast("list[object]", constraints.get("forbidden_words", []))]:
+        if word.lower() in low:
+            return False, f"forbidden_word_present:{word}"
+
+    for fact_tok in [str(f) for f in cast("list[object]", constraints.get("must_contain_facts", []))]:
+        if re.search(rf"(?i)(?<!\w){re.escape(fact_tok)}(?!\w)", cleaned) is None:
+            return False, f"missing_fact:{fact_tok}"
+
+    for key, exp_fact in cast("dict[str, object]", constraints.get("kv_expected_facts", {})).items():
+        if isinstance(exp_fact, str) and (
+            re.search(rf"(?i)(?<!\w){re.escape(exp_fact)}(?!\w)", kv_values.get(key, "")) is None
+        ):
+            return False, f"kv_fact_mismatch:{key}:{exp_fact}"
+
+    return True, None
+
+
+def _format_list_lines(
+    kind: Literal["bullet", "numbered", "kv"],
+    items: Sequence[str],
+    *,
+    bullet_prefix: str = "- ",
+    kv_keys: Sequence[str] = (),
+) -> list[str]:
+    if kind == "bullet":
+        return [f"{bullet_prefix}{it}" for it in items]
+    if kind == "numbered":
+        return [f"{i + 1}. {it}" for i, it in enumerate(items)]
+    return [f"{k}: {it}" for k, it in zip(kv_keys, items, strict=True)]
+
+
+_CHAT_SPLIT_FAMILIES: dict[TaskSplit, tuple[str, ...]] = {
+    "train": (
+        "train_header_dash_bullets",
+        "train_header_numbered",
+        "train_kv_header_item_lead",
+        "train_bare_bullets",
+        "train_single_para_2_3",
+        "train_multiturn_dash_to_numbered",
+    ),
+    "dev": (
+        "dev_header_star_bullets",
+        "dev_bare_numbered",
+        "dev_kv_bare_subject_owner",
+        "dev_multiturn_dash_to_star",
+    ),
+    "locked": (
+        "locked_header_dot_bullets",
+        "locked_kv_header_record",
+        "locked_single_para_4_5",
+        "locked_multiturn_numbered_to_dot",
+    ),
+}
+
+
+def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0912, PLR0914, PLR0915
+    """Generate a split-partitioned, self-verified compositional instruction-following chat task."""
+    rng = _rng_for(f"comp_chat_{split}", seed)
+    tags = _CHAT_SPLIT_TAGS[split]
+    items_pool = _CHAT_SPLIT_ITEMS[split]
+    owners = _CHAT_SPLIT_OWNERS[split]
+    regions = _CHAT_SPLIT_REGIONS[split]
+
+    tag_prefix = rng.choice(tags)
+    tag_num = rng.randint(1000, 9999)
+    header = f"{tag_prefix}-{tag_num}"
+    subject = rng.choice(items_pool)
+    owner = rng.choice(owners)
+    region = rng.choice(regions)
+    units = rng.randint(12, 95)
+    latency = rng.randint(15, 240)
+    req_word = rng.choice(_CHAT_REQUIRED_WORDS)
+    forb_word = rng.choice(_CHAT_FORBIDDEN_WORDS)
+
+    # Every single clause is 100% grounded in `facts_block` — zero fabricated claims.
+    fact_clauses = [
+        f"Subject {subject} has status {req_word}",
+        f"Owner is {owner}",
+        f"Zone is {region}",
+        f"Units count is {units}",
+        f"Latency is {latency} ms",
+    ]
+    facts_block = (
+        f"Facts:\n"
+        f"- Subject: {subject}\n"
+        f"- Owner: {owner}\n"
+        f"- Zone: {region}\n"
+        f"- Units: {units}\n"
+        f"- Latency: {latency} ms\n"
+        f"- Status: {req_word}"
+    )
+
+    families = _CHAT_SPLIT_FAMILIES[split]
+    family_name = rng.choice(families)
+    prompt_turns: list[ChatTurn] = []
+    constraints: dict[str, JsonValue] = {}
+    golden = ""
+
+    if family_name == "train_header_dash_bullets":
+        n_items = rng.randint(2, 5)
+        marker = "- "
+        body_lines = _format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker)
+        golden = "\n".join([header, *body_lines])
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Rewrite these facts with `{header}` alone on line 1, followed immediately on line 2 "
+            f"(no blank line) by exactly {n_items} bullet lines starting with `- `. "
+            f"Include the word `{req_word}` and avoid the word `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "bullet",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "bullet_prefix": marker,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "train_header_numbered":
+        n_items = rng.randint(2, 5)
+        body_lines = _format_list_lines("numbered", fact_clauses[:n_items])
+        golden = "\n".join([header, *body_lines])
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Start with `{header}` on line 1, followed immediately (no blank line) by a "
+            f"numbered list `1. ` through `{n_items}. ` summarizing the facts. "
+            f"Include `{req_word}` and exclude `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "numbered",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "train_kv_header_item_lead":
+        kv_rows = [
+            ("Item", f"{subject} ({req_word})", subject),
+            ("Lead", owner, owner),
+            ("Region", region, region),
+            ("Count", str(units), str(units)),
+        ]
+        n_items = rng.randint(2, 4)
+        chosen_kv = kv_rows[:n_items]
+        keys = [k for k, _, _ in chosen_kv]
+        vals = [v for _, v, _ in chosen_kv]
+        kv_expected_facts: dict[str, JsonValue] = {k: fact for k, _, fact in chosen_kv}
+        golden = "\n".join([header, *_format_list_lines("kv", vals, kv_keys=keys)])
+        keys_str = ", ".join(f"`{k}: `" for k in keys)
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Begin with `{header}` on line 1 and immediately list {n_items} fields with prefixes "
+            f"{keys_str} (no blank lines, no extra text). Include `{req_word}` and omit `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "kv",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "kv_keys": list(keys),
+            "kv_expected_facts": kv_expected_facts,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "train_bare_bullets":
+        n_items = rng.randint(2, 5)
+        marker = rng.choice(("- ", "* "))
+        golden = "\n".join(_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker))
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Respond with ONLY {n_items} bullet lines starting with `{marker}` (no heading, no blank lines). "
+            f"Include `{req_word}` and do not use `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "no_blank_lines": True,
+            "exact_lines": n_items,
+            "list_kind": "bullet",
+            "list_start_line": 0,
+            "list_count": n_items,
+            "bullet_prefix": marker,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "train_single_para_2_3":
+        n_sents = rng.randint(2, 3)
+        sents = [f"{c}." for c in fact_clauses[:n_sents]]
+        golden = " ".join(sents)
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Summarize the facts in a single paragraph with no line breaks containing exactly "
+            f"{n_sents} sentences. Include the word `{req_word}` and never use `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "no_blank_lines": True,
+            "exact_lines": 1,
+            "list_kind": "none",
+            "exact_sentences": n_sents,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "train_multiturn_dash_to_numbered":
+        n_items = rng.randint(2, 4)
+        new_forb = rng.choice([w for w in _CHAT_FORBIDDEN_WORDS if w != forb_word])
+        turn1_prompt = (
+            f"{facts_block}\n\n"
+            f"Write `{header}` on line 1 followed immediately by {n_items} bullets starting with `- `. "
+            f"Include `{req_word}` and avoid `{forb_word}`."
+        )
+        turn1_reply = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="- ")])
+        turn2_prompt = (
+            f"Revise that output: keep `{header}` on line 1 with no blank lines, but switch the "
+            f"{n_items} items to a numbered list (`1. ` .. `{n_items}. `) and also avoid `{new_forb}`."
+        )
+        golden = "\n".join([header, *_format_list_lines("numbered", fact_clauses[:n_items])])
+        prompt_turns = [
+            ChatTurn(role="user", content=turn1_prompt),
+            ChatTurn(role="assistant", content=turn1_reply),
+            ChatTurn(role="user", content=turn2_prompt),
+        ]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "numbered",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word, new_forb],
+        }
+    elif family_name == "dev_header_star_bullets":
+        n_items = rng.randint(2, 5)
+        marker = "* "
+        golden = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker)])
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Place `{header}` alone on the first line, then immediately list {n_items} facts as "
+            f"asterisk bullets prefixed with `* ` (no blank lines). Keep `{req_word}` and omit `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "bullet",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "bullet_prefix": marker,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "dev_bare_numbered":
+        n_items = rng.randint(2, 5)
+        golden = "\n".join(_format_list_lines("numbered", fact_clauses[:n_items]))
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Output ONLY a numbered list `1. ` through `{n_items}. ` with no title line and no blank lines, "
+            f"stating the facts above. Include `{req_word}` and avoid `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "no_blank_lines": True,
+            "exact_lines": n_items,
+            "list_kind": "numbered",
+            "list_start_line": 0,
+            "list_count": n_items,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "dev_kv_bare_subject_owner":
+        kv_rows = [
+            ("Subject", f"{subject} ({req_word})", subject),
+            ("Owner", owner, owner),
+            ("Zone", region, region),
+            ("Units", str(units), str(units)),
+        ]
+        n_items = rng.randint(3, 4)
+        chosen_kv = kv_rows[:n_items]
+        keys = [k for k, _, _ in chosen_kv]
+        vals = [v for _, v, _ in chosen_kv]
+        kv_expected_facts = {k: fact for k, _, fact in chosen_kv}
+        golden = "\n".join(_format_list_lines("kv", vals, kv_keys=keys))
+        keys_str = ", ".join(f"`{k}: `" for k in keys)
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Return ONLY {n_items} key-value lines (no header line, no blank lines) prefixed with "
+            f"{keys_str} in that exact order. Use `{req_word}` and do not write `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "no_blank_lines": True,
+            "exact_lines": n_items,
+            "list_kind": "kv",
+            "list_start_line": 0,
+            "list_count": n_items,
+            "kv_keys": list(keys),
+            "kv_expected_facts": kv_expected_facts,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "dev_multiturn_dash_to_star":
+        n_items = rng.randint(2, 4)
+        new_forb = rng.choice([w for w in _CHAT_FORBIDDEN_WORDS if w != forb_word])
+        turn1_prompt = (
+            f"{facts_block}\n\n"
+            f"Write `{header}` on line 1 followed immediately by {n_items} bullets starting with `- `. "
+            f"Include `{req_word}` and avoid `{forb_word}`."
+        )
+        turn1_reply = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="- ")])
+        turn2_prompt = (
+            f"Update that note: preserve `{header}` on line 1 with no blank lines, change every bullet "
+            f"prefix to `* `, and also avoid the word `{new_forb}`."
+        )
+        golden = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="* ")])
+        prompt_turns = [
+            ChatTurn(role="user", content=turn1_prompt),
+            ChatTurn(role="assistant", content=turn1_reply),
+            ChatTurn(role="user", content=turn2_prompt),
+        ]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "bullet",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "bullet_prefix": "* ",
+            "required_words": [req_word],
+            "forbidden_words": [forb_word, new_forb],
+        }
+    elif family_name == "locked_header_dot_bullets":
+        n_items = rng.randint(2, 5)
+        marker = "• "
+        golden = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker)])
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Format a compact summary with `{header}` on line 1 and immediately (no blank line) "
+            f"{n_items} dot-bullet lines prefixed with `• `. Include `{req_word}` and forbid `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "bullet",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "bullet_prefix": marker,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "locked_kv_header_record":
+        kv_rows = [
+            ("Project", f"{subject} ({req_word})", subject),
+            ("Contact", owner, owner),
+            ("Area", region, region),
+            ("Allocation", str(units), str(units)),
+            ("Latency", f"{latency} ms", str(latency)),
+        ]
+        n_items = rng.randint(3, 5)
+        chosen_kv = kv_rows[:n_items]
+        keys = [k for k, _, _ in chosen_kv]
+        vals = [v for _, v, _ in chosen_kv]
+        kv_expected_facts = {k: fact for k, _, fact in chosen_kv}
+        golden = "\n".join([header, *_format_list_lines("kv", vals, kv_keys=keys)])
+        keys_str = ", ".join(f"`{k}: `" for k in keys)
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Emit `{header}` on line 1 followed immediately (no blank lines) by {n_items} record lines "
+            f"using prefixes {keys_str} in order. Include `{req_word}` and exclude `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "kv",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "kv_keys": list(keys),
+            "kv_expected_facts": kv_expected_facts,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    elif family_name == "locked_single_para_4_5":
+        n_sents = rng.randint(4, 5)
+        sents = [f"{c}." for c in fact_clauses[:n_sents]]
+        golden = " ".join(sents)
+        prompt_text = (
+            f"{facts_block}\n\n"
+            f"Combine the supplied facts into one continuous single-line paragraph with exactly "
+            f"{n_sents} sentences and no line breaks. Include `{req_word}` and avoid `{forb_word}`."
+        )
+        prompt_turns = [ChatTurn(role="user", content=prompt_text)]
+        constraints = {
+            "no_blank_lines": True,
+            "exact_lines": 1,
+            "list_kind": "none",
+            "exact_sentences": n_sents,
+            "required_words": [req_word],
+            "forbidden_words": [forb_word],
+        }
+    else:
+        # locked_multiturn_numbered_to_dot
+        n_items = rng.randint(2, 4)
+        new_forb = rng.choice([w for w in _CHAT_FORBIDDEN_WORDS if w != forb_word])
+        turn1_prompt = (
+            f"{facts_block}\n\n"
+            f"Write `{header}` on line 1 followed immediately by a numbered list `1. ` .. `{n_items}. `. "
+            f"Include `{req_word}` and avoid `{forb_word}`."
+        )
+        turn1_reply = "\n".join([header, *_format_list_lines("numbered", fact_clauses[:n_items])])
+        turn2_prompt = (
+            f"Reformat that answer: keep `{header}` on line 1 with no blank lines, convert the "
+            f"{n_items} items to `• ` bullets, and also avoid `{new_forb}`."
+        )
+        golden = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="• ")])
+        prompt_turns = [
+            ChatTurn(role="user", content=turn1_prompt),
+            ChatTurn(role="assistant", content=turn1_reply),
+            ChatTurn(role="user", content=turn2_prompt),
+        ]
+        constraints = {
+            "first_line": header,
+            "no_blank_lines": True,
+            "exact_lines": 1 + n_items,
+            "list_kind": "bullet",
+            "list_start_line": 1,
+            "list_count": n_items,
+            "bullet_prefix": "• ",
+            "required_words": [req_word],
+            "forbidden_words": [forb_word, new_forb],
+        }
+
+    # Require every key supplied fact value that appears in the golden answer (subject, owner, zone, numbers).
+    constraints["must_contain_facts"] = list(
+        dict.fromkeys(
+            val
+            for val in (subject, owner, region, str(units), str(latency))
+            if re.search(rf"(?i)(?<!\w){re.escape(val)}(?!\w)", golden) is not None
+        )
+    )
+
+    canon = f"comp_chat:{split}:{family_name}:{header}:{subject}:{owner}:{units}:{latency}"
+    asst_turn = ChatTurn(role="assistant", content=golden)
+    task = Task(
+        task_id=f"comp_chat_{split}_{seed}",
+        group_id=f"comp_chat_{split}_{seed}",
+        domain="chat",
+        prompt_turns=tuple(prompt_turns),
+        private_key={
+            "family": family_name,
+            "constraints": constraints,
+            "canonical_key": canon,
+        },
+        max_new_tokens=192,
+        reference_conversation=ChatConversation(turns=(*prompt_turns, asst_turn)),
+    )
+    ok, err = verify_compositional_chat(task, golden)
+    if not ok:  # pragma: no cover - self-verification guard
+        raise RuntimeError(f"Generated compositional chat failed self-verification ({err}): {task.task_id}")
+    return task
+
+
+# ---------------------------------------------------------------------------
+# Broad Python Code generator (6 categories, 12 parameterized families)
+# ---------------------------------------------------------------------------
+
+
+def _jcase(args: Sequence[JsonValue], expected: JsonValue) -> JsonValue:
+    return {"args": list(args), "expected": expected}
+
+
+def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
+    family: int,
+    p1: int,
+    p2: int,
+    rng: random.Random,
+) -> tuple[str, str, str, str, str, list[JsonValue]]:
+    """Return `(category, fn_name, prompt, golden, wrong, cases)` for one broad Python family."""
+    if family == 0:
+        # String manipulation: filter & normalize prefixed tokens within length bounds.
+        min_len = 2 + (p1 % 8)
+        max_len = min_len + 3 + ((p1 // 8) % 10)
+        letter = "abcdefghiklmnoprstvw"[p2 % 20]
+        sort_out = (p2 // 20) % 2 == 1
+        fn_name = "filter_words"
+        order_txt = "sorted alphabetically" if sort_out else "in their original order"
+        prompt = (
+            f"Write a Python function `{fn_name}(text: str) -> list[str]` that splits `text` on whitespace, "
+            f"strips leading/trailing `.,;:!?`, lowercases each word, and returns a list of words starting "
+            f"with `{letter}` whose length is between {min_len} and {max_len} inclusive {order_txt}."
+        )
+        ret_expr = "sorted(out)" if sort_out else "out"
+        golden = (
+            f"def {fn_name}(text: str) -> list[str]:\n"
+            f"    out: list[str] = []\n"
+            f"    for raw in text.split():\n"
+            f"        w = raw.strip('.,;:!?').lower()\n"
+            f"        if w.startswith('{letter}') and {min_len} <= len(w) <= {max_len}:\n"
+            f"            out.append(w)\n"
+            f"    return {ret_expr}\n"
+        )
+        wrong = golden.replace(f"{min_len} <= len(w)", f"{min_len} < len(w)")
+        exact_w = letter + "x" * (min_len - 1)
+        mid_w = letter.upper() + "ab" + "z" * (min_len - 1)
+        too_long_w = letter + "q" * (max_len + 1)
+        short_w = letter if min_len > 1 else ""
+        inputs = [
+            "",
+            f"{exact_w}. other {mid_w}! {too_long_w}",
+            f"{short_w}, {exact_w}? {exact_w.upper()};",
+            f"no match here {mid_w}, {exact_w}",
+        ]
+
+        def _g0(s: str) -> list[str]:
+            res = [
+                w
+                for raw in s.split()
+                if (w := raw.strip(".,;:!?").lower()).startswith(letter) and min_len <= len(w) <= max_len
+            ]
+            return sorted(res) if sort_out else res
+
+        cases: list[JsonValue] = [_jcase([s], cast("JsonValue", _g0(s))) for s in inputs]
+        return "strings", fn_name, prompt, golden, wrong, cases
+
+    if family == 1:
+        # String manipulation: conditional run-length encoding with configurable delimiter, wrapper, and separator.
+        min_run = 2 + (p1 % 7)
+        delim = ("", ":", "-", "_", "|", "/", "#", "@", ".", "=")[p2 % 10]
+        count_first = (p2 // 10) % 2 == 1
+        open_b, close_b = (("", ""), ("(", ")"), ("[", "]"), ("{", "}"))[(p1 // 7) % 4]
+        join_sep = ("", " ", ",", ";")[(p2 // 20) % 4]
+        fn_name = "compress_runs"
+        core_desc = f"<count>{delim}<char>" if count_first else f"<char>{delim}<count>"
+        fmt_desc = f"`{open_b}{core_desc}{close_b}`"
+        open_esc = open_b.replace("{", "{{").replace("}", "}}")
+        close_esc = close_b.replace("{", "{{").replace("}", "}}")
+        fmt_py = (
+            f"f'{open_esc}{{n}}{delim}{{s[i]}}{close_esc}'"
+            if count_first
+            else f"f'{open_esc}{{s[i]}}{delim}{{n}}{close_esc}'"
+        )
+        sep_desc = f" joined by `{join_sep}`" if join_sep else ""
+        prompt = (
+            f"Write a Python function `{fn_name}(s: str) -> str` that groups consecutive identical characters, "
+            f"encodes any maximal run of length >= {min_run} as {fmt_desc} while leaving shorter runs unchanged, "
+            f"and returns all pieces{sep_desc}."
+        )
+        golden = (
+            f"def {fn_name}(s: str) -> str:\n"
+            f"    if not s:\n"
+            f"        return ''\n"
+            f"    out: list[str] = []\n"
+            f"    i = 0\n"
+            f"    while i < len(s):\n"
+            f"        j = i + 1\n"
+            f"        while j < len(s) and s[j] == s[i]:\n"
+            f"            j += 1\n"
+            f"        n = j - i\n"
+            f"        out.append({fmt_py} if n >= {min_run} else s[i:j])\n"
+            f"        i = j\n"
+            f"    return {join_sep!r}.join(out)\n"
+        )
+        wrong = golden.replace(f"n >= {min_run}", f"n > {min_run}")
+
+        def _g1(s: str) -> str:
+            out: list[str] = []
+            i = 0
+            while i < len(s):
+                j = i + 1
+                while j < len(s) and s[j] == s[i]:
+                    j += 1
+                n = j - i
+                piece = (
+                    (f"{open_b}{n}{delim}{s[i]}{close_b}" if count_first else f"{open_b}{s[i]}{delim}{n}{close_b}")
+                    if n >= min_run
+                    else s[i:j]
+                )
+                out.append(piece)
+                i = j
+            return join_sep.join(out)
+
+        inputs = ["", "a", "a" * min_run + "b" + "c" * (min_run + 1), "x" * (min_run - 1) + "y" * min_run]
+        cases = [_jcase([s], _g1(s)) for s in inputs]
+        return "strings", fn_name, prompt, golden, wrong, cases
+
+    if family == 2:
+        # Dict / frequency aggregation: bounded scaled category totals.
+        thresh = -25 + (p1 % 80)
+        scale = 1 + (p2 % 9)
+        upper_cap = thresh + 10 + ((p2 // 9) % 40)
+        fn_name = "sum_by_key"
+        prompt = (
+            f"Write a Python function `{fn_name}(pairs: list[list[object]]) -> dict[str, int]` where each "
+            f"item is `[key, value]`, summing `value * {scale}` for integer values in `[{thresh}, {upper_cap}]` "
+            f"per string key and omitting keys with no qualifying values."
+        )
+        golden = (
+            f"def {fn_name}(pairs: list[list[object]]) -> dict[str, int]:\n"
+            f"    totals: dict[str, int] = {{}}\n"
+            f"    for k, v in pairs:\n"
+            f"        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and {thresh} <= v <= {upper_cap}:\n"
+            f"            totals[k] = totals.get(k, 0) + v * {scale}\n"
+            f"    return totals\n"
+        )
+        wrong = golden.replace(f"{thresh} <= v", f"{thresh} < v")
+
+        def _g2(ps: list[list[JsonValue]]) -> dict[str, JsonValue]:
+            totals: dict[str, int] = {}
+            for item in ps:
+                k, v = item[0], item[1]
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and thresh <= v <= upper_cap:
+                    totals[k] = totals.get(k, 0) + v * scale
+            return {k: v for k, v in totals.items()}
+
+        raw_ps: list[list[list[JsonValue]]] = [
+            [],
+            [["a", thresh], ["b", thresh - 1], ["a", thresh + 3], ["c", upper_cap + 1]],
+            [["x", thresh - 2], ["y", thresh], ["y", upper_cap]],
+        ]
+        cases = [_jcase([cast("JsonValue", ps)], _g2(ps)) for ps in raw_ps]
+        return "dicts", fn_name, prompt, golden, wrong, cases
+
+    if family == 3:
+        # Dict / frequency aggregation: top-k frequent words with min_len, min_freq, and excluded letter.
+        k_val = 1 + (p1 % 8)
+        min_wlen = 1 + ((p1 // 8) % 6)
+        min_freq = 1 + (p2 % 4)
+        exclude_ch = "qxzjvwykbfpg"[(p2 // 4) % 12]
+        fn_name = "top_k_words"
+        prompt = (
+            f"Write a Python function `{fn_name}(words: list[str]) -> list[str]` that lowercases words, "
+            f"ignores words shorter than {min_wlen} or containing `{exclude_ch}`, keeps words appearing "
+            f"at least {min_freq} times, and returns up to {k_val} words by descending frequency then alphabetically."
+        )
+        golden = (
+            f"def {fn_name}(words: list[str]) -> list[str]:\n"
+            f"    counts: dict[str, int] = {{}}\n"
+            f"    for w in words:\n"
+            f"        lw = w.lower()\n"
+            f"        if len(lw) >= {min_wlen} and '{exclude_ch}' not in lw:\n"
+            f"            counts[lw] = counts.get(lw, 0) + 1\n"
+            f"    ranked = sorted(((w, c) for w, c in counts.items() if c >= {min_freq}), key=lambda kv: (-kv[1], kv[0]))\n"
+            f"    return [w for w, _ in ranked[:{k_val}]]\n"
+        )
+        wrong = golden.replace(f"len(lw) >= {min_wlen}", f"len(lw) > {min_wlen}")
+
+        def _g3(ws: list[str]) -> list[str]:
+            counts: dict[str, int] = {}
+            for w in ws:
+                lw = w.lower()
+                if len(lw) >= min_wlen and exclude_ch not in lw:
+                    counts[lw] = counts.get(lw, 0) + 1
+            ranked = sorted(((w, c) for w, c in counts.items() if c >= min_freq), key=lambda kv: (-kv[1], kv[0]))
+            return [w for w, _ in ranked[:k_val]]
+
+        ex_w = "a" * min_wlen
+        long_ok = "m" * (min_wlen + 1)
+        banned_w = exclude_ch + "m" * min_wlen
+        word_cases = [
+            [],
+            [ex_w] * (min_freq + 1) + [long_ok] * min_freq + [banned_w] * (min_freq + 2),
+            [ex_w.upper()] * min_freq + ["radar"] * (min_freq + 1) + ["solar"] * min_freq,
+            ["ant", "oar", ex_w, long_ok] * min_freq,
+        ]
+        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _g3(ws))) for ws in word_cases]
+        return "dicts", fn_name, prompt, golden, wrong, cases
+
+    if family == 4:
+        # Sliding window: maximum or minimum sum over fixed-length window k.
+        win_k = 2 + (p1 % 8)
+        is_min = (p1 // 8) % 2 == 1
+        fallback = -99 + (p2 % 199)
+        fn_name = "min_window_sum" if is_min else "max_window_sum"
+        ext_word = "minimum" if is_min else "maximum"
+        cmp_op = "<" if is_min else ">"
+        prompt = (
+            f"Write a Python function `{fn_name}(nums: list[int]) -> int` returning the {ext_word} sum of "
+            f"any contiguous subarray of length {win_k}, or {fallback} if `len(nums) < {win_k}`."
+        )
+        golden = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    if len(nums) < {win_k}:\n"
+            f"        return {fallback}\n"
+            f"    cur = sum(nums[:{win_k}])\n"
+            f"    best = cur\n"
+            f"    for i in range({win_k}, len(nums)):\n"
+            f"        cur += nums[i] - nums[i - {win_k}]\n"
+            f"        if cur {cmp_op} best:\n"
+            f"            best = cur\n"
+            f"    return best\n"
+        )
+        wrong = golden.replace("len(nums)):", "len(nums) - 1):")
+
+        def _g4(xs: list[int]) -> int:
+            if len(xs) < win_k:
+                return fallback
+            sums = [sum(xs[i : i + win_k]) for i in range(len(xs) - win_k + 1)]
+            return min(sums) if is_min else max(sums)
+
+        tail_edge = [50] * win_k + [-50] if is_min else [1] * win_k + [50]
+        win_inputs = [
+            [],
+            [1] * (win_k - 1),
+            tail_edge,
+            [-5, -2, -3, -1, 10, 20, -4, 7],
+            [rng.randint(-10, 15) for _ in range(win_k + 4)],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], _g4(xs)) for xs in win_inputs]
+        return "sliding_window", fn_name, prompt, golden, wrong, cases
+
+    if family == 5:
+        # Two-pointer: count pairs (i < j) among elements >= min_val with nums[i] + nums[j] <= limit.
+        min_val = -40 + (p2 % 80)
+        limit = 2 * min_val + 2 + (p1 % 80)
+        fn_name = "count_pairs_at_most"
+        prompt = (
+            f"Write a Python function `{fn_name}(nums: list[int]) -> int` returning the number of index "
+            f"pairs `(i, j)` with `i < j`, both elements `>= {min_val}`, and `nums[i] + nums[j] <= {limit}`."
+        )
+        golden = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    arr = sorted(x for x in nums if x >= {min_val})\n"
+            f"    lo, hi = 0, len(arr) - 1\n"
+            f"    total = 0\n"
+            f"    while lo < hi:\n"
+            f"        if arr[lo] + arr[hi] <= {limit}:\n"
+            f"            total += hi - lo\n"
+            f"            lo += 1\n"
+            f"        else:\n"
+            f"            hi -= 1\n"
+            f"    return total\n"
+        )
+        wrong = golden.replace(f"<= {limit}", f"< {limit}")
+
+        def _g5(xs: list[int]) -> int:
+            filt = [x for x in xs if x >= min_val]
+            n = len(filt)
+            return sum(1 for i in range(n) for j in range(i + 1, n) if filt[i] + filt[j] <= limit)
+
+        p_inputs = [
+            [],
+            [min_val],
+            [min_val - 3, min_val, limit - min_val, limit - min_val + 1],
+            [min_val, min_val + 1, limit - min_val - 1, limit],
+            [rng.randint(min_val - 5, limit - min_val + 5) for _ in range(6)],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], _g5(xs)) for xs in p_inputs]
+        return "sliding_window", fn_name, prompt, golden, wrong, cases
+
+    if family == 6:
+        # Sorting / deduplication: preserve order of first occurrence within [min_v, max_v].
+        min_v = -40 + (p1 % 100)
+        max_v = min_v + 5 + (p2 % 60)
+        fn_name = "dedupe_in_range"
+        prompt = (
+            f"Write a Python function `{fn_name}(nums: list[int]) -> list[int]` returning the distinct "
+            f"elements in `[{min_v}, {max_v}]` in order of their first appearance."
+        )
+        golden = (
+            f"def {fn_name}(nums: list[int]) -> list[int]:\n"
+            f"    seen: set[int] = set()\n"
+            f"    out: list[int] = []\n"
+            f"    for x in nums:\n"
+            f"        if {min_v} <= x <= {max_v} and x not in seen:\n"
+            f"            seen.add(x)\n"
+            f"            out.append(x)\n"
+            f"    return out\n"
+        )
+        wrong = golden.replace(f"{min_v} <= x", f"{min_v} < x")
+
+        def _g6(xs: list[int]) -> list[int]:
+            seen: set[int] = set()
+            out: list[int] = []
+            for x in xs:
+                if min_v <= x <= max_v and x not in seen:
+                    seen.add(x)
+                    out.append(x)
+            return out
+
+        d_inputs = [
+            [],
+            [min_v + 2, min_v, min_v - 1, max_v + 1, min_v + 2, min_v],
+            [min_v - 3, min_v, max_v, min_v + 1],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], cast("JsonValue", _g6(xs))) for xs in d_inputs]
+        return "sorting_dedup", fn_name, prompt, golden, wrong, cases
+
+    if family == 7:
+        # Sorting / deduplication: merge overlapping or near-touching intervals and filter by minimum span.
+        gap = p1 % 50
+        min_width = p2 % 30
+        desc_out = (p2 // 30) % 2 == 1
+        fn_name = "merge_intervals"
+        gap_txt = "overlapping or touching" if gap == 0 else f"overlapping or separated by at most {gap}"
+        order_txt = "in descending order of start" if desc_out else "in ascending order of start"
+        prompt = (
+            f"Write a Python function `{fn_name}(intervals: list[list[int]]) -> list[list[int]]` that "
+            f"sorts `[start, end]` integer intervals, merges any {gap_txt} intervals (`cur[0] <= prev[1] + {gap}`), "
+            f"keeps merged intervals with `end - start >= {min_width}`, and returns them {order_txt}."
+        )
+        ret_expr = "list(reversed(out))" if desc_out else "out"
+        golden = (
+            f"def {fn_name}(intervals: list[list[int]]) -> list[list[int]]:\n"
+            f"    if not intervals:\n"
+            f"        return []\n"
+            f"    ordered = sorted(intervals)\n"
+            f"    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]\n"
+            f"    for lo, hi in ordered[1:]:\n"
+            f"        if lo <= merged[-1][1] + {gap}:\n"
+            f"            merged[-1][1] = max(merged[-1][1], hi)\n"
+            f"        else:\n"
+            f"            merged.append([lo, hi])\n"
+            f"    out = [iv for iv in merged if iv[1] - iv[0] >= {min_width}]\n"
+            f"    return {ret_expr}\n"
+        )
+        wrong = golden.replace(f"<= merged[-1][1] + {gap}", f"< merged[-1][1] + {gap}")
+
+        def _g7(ivs: list[list[int]]) -> list[list[int]]:
+            if not ivs:
+                return []
+            ordered = sorted(ivs)
+            merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+            for lo, hi in ordered[1:]:
+                if lo <= merged[-1][1] + gap:
+                    merged[-1][1] = max(merged[-1][1], hi)
+                else:
+                    merged.append([lo, hi])
+            out = [iv for iv in merged if iv[1] - iv[0] >= min_width]
+            return list(reversed(out)) if desc_out else out
+
+        span = max(2, min_width + 3)
+        iv_inputs = [
+            [],
+            [[1, 1 + span], [1 + span + gap, 1 + 2 * span + gap], [200 + 2 * gap, 200 + 2 * gap + span]],
+            [[50, 50 + span], [1, 4], [2, 3], [50 + span + gap, 50 + 2 * span + gap]],
+        ]
+        cases = [_jcase([cast("JsonValue", ivs)], cast("JsonValue", _g7(ivs))) for ivs in iv_inputs]
+        return "sorting_dedup", fn_name, prompt, golden, wrong, cases
+
+    if family == 8:
+        # Boundary-condition loop: longest contiguous streak of elements in [thresh, upper].
+        thresh = -50 + (p1 % 120)
+        upper = thresh + 5 + (p2 % 50)
+        fn_name = "longest_streak"
+        prompt = (
+            f"Write a Python function `{fn_name}(nums: list[int]) -> int` returning the length of the "
+            f"longest contiguous run of elements in `[{thresh}, {upper}]`."
+        )
+        golden = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    best = 0\n"
+            f"    cur = 0\n"
+            f"    for x in nums:\n"
+            f"        if {thresh} <= x <= {upper}:\n"
+            f"            cur += 1\n"
+            f"            if cur > best:\n"
+            f"                best = cur\n"
+            f"        else:\n"
+            f"            cur = 0\n"
+            f"    return best\n"
+        )
+        wrong = golden.replace(f"{thresh} <= x", f"{thresh} < x")
+
+        def _g8(xs: list[int]) -> int:
+            best = cur = 0
+            for x in xs:
+                if thresh <= x <= upper:
+                    cur += 1
+                    best = max(best, cur)
+                else:
+                    cur = 0
+            return best
+
+        s_inputs = [
+            [],
+            [thresh - 1, thresh, thresh + 1, upper, upper + 1],
+            [thresh + 2, thresh - 2, thresh, thresh, upper],
+            [thresh - 5, upper + 3],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], _g8(xs)) for xs in s_inputs]
+        return "boundary_loops", fn_name, prompt, golden, wrong, cases
+
+    if family == 9:
+        # Boundary-condition loop: clamp to [lo, hi] and scale.
+        lo_v = -30 + (p1 % 40)
+        hi_v = lo_v + 4 + (p2 % 30)
+        scale = 2 + ((p1 + p2) % 5)
+        fn_name = "clamp_and_scale"
+        prompt = (
+            f"Write a Python function `{fn_name}(nums: list[int]) -> list[int]` that clamps each element "
+            f"to the closed interval `[{lo_v}, {hi_v}]` and multiplies the clamped value by {scale}."
+        )
+        golden = (
+            f"def {fn_name}(nums: list[int]) -> list[int]:\n"
+            f"    return [min({hi_v}, max({lo_v}, x)) * {scale} for x in nums]\n"
+        )
+        wrong = (
+            f"def {fn_name}(nums: list[int]) -> list[int]:\n"
+            f"    return [x * {scale} for x in nums if {lo_v} <= x <= {hi_v}]\n"
+        )
+
+        def _g9(xs: list[int]) -> list[int]:
+            return [min(hi_v, max(lo_v, x)) * scale for x in xs]
+
+        c_inputs = [
+            [],
+            [lo_v - 5, lo_v, (lo_v + hi_v) // 2, hi_v, hi_v + 5],
+            [lo_v - 1, hi_v + 1],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], cast("JsonValue", _g9(xs))) for xs in c_inputs]
+        return "boundary_loops", fn_name, prompt, golden, wrong, cases
+
+    if family == 10:
+        # Debugging / bug-fix: off-by-one binary search returning `index + offset` or `not_found`.
+        not_found = -(1 + (p1 % 100))
+        offset = p2 % 25
+        fn_name = "find_sorted"
+        ret_hit = f"mid + {offset}" if offset > 0 else "mid"
+        wrong = (
+            f"def {fn_name}(nums: list[int], target: int) -> int:\n"
+            f"    lo, hi = 0, len(nums) - 1\n"
+            f"    while lo < hi:\n"
+            f"        mid = (lo + hi) // 2\n"
+            f"        if nums[mid] == target:\n"
+            f"            return {ret_hit}\n"
+            f"        if nums[mid] < target:\n"
+            f"            lo = mid + 1\n"
+            f"        else:\n"
+            f"            hi = mid - 1\n"
+            f"    return {not_found}\n"
+        )
+        golden = wrong.replace("while lo < hi:", "while lo <= hi:")
+        idx_desc = f"`index + {offset}` of `target`" if offset > 0 else "the index of `target`"
+        prompt = (
+            f"Fix the bug in the Python function below so `{fn_name}(nums: list[int], target: int) -> int` "
+            f"returns {idx_desc} in sorted list `nums`, or `{not_found}` if not present.\n\n"
+            f"```python\n{wrong}```"
+        )
+        base = -10 + ((p2 // 25) % 25)
+        arr = [base, base + 3, base + 7, base + 12, base + 20]
+        bs_cases: list[tuple[list[int], int, int]] = [
+            ([], base, not_found),
+            ([base], base, offset),
+            (arr, arr[0], offset),
+            (arr, arr[-1], len(arr) - 1 + offset),
+            (arr, base + 4, not_found),
+        ]
+        cases = [_jcase([cast("JsonValue", a), t], e) for a, t, e in bs_cases]
+        return "debugging", fn_name, prompt, golden, wrong, cases
+
+    # family == 11: Debugging / bug-fix: init-to-zero bug on max drop (negative values) or max gain (positive values).
+    floor_val = p1 % 80
+    mult = 1 + (p2 % 20)
+    is_gain = (p1 // 80) % 2 == 1
+    if is_gain:
+        fn_name = "max_gain"
+        wrong = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    low = 0\n"
+            f"    best = {floor_val}\n"
+            f"    for x in nums:\n"
+            f"        if x < low:\n"
+            f"            low = x\n"
+            f"        elif (x - low) * {mult} > best:\n"
+            f"            best = (x - low) * {mult}\n"
+            f"    return best\n"
+        )
+        golden = (
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    if not nums:\n"
+            f"        return {floor_val}\n"
+            f"    low = nums[0]\n"
+            f"    best = {floor_val}\n"
+            f"    for x in nums[1:]:\n"
+            f"        if x < low:\n"
+            f"            low = x\n"
+            f"        elif (x - low) * {mult} > best:\n"
+            f"            best = (x - low) * {mult}\n"
+            f"    return best\n"
+        )
+        prompt = (
+            f"Fix the bug in the Python function below so `{fn_name}(nums: list[int]) -> int` returns "
+            f"`max({floor_val}, max_{{i < j}} (nums[j] - nums[i]) * {mult})` even when all numbers are positive.\n\n"
+            f"```python\n{wrong}```"
+        )
+
+        def _g11_gain(xs: list[int]) -> int:
+            if not xs:
+                return floor_val
+            low = xs[0]
+            best = floor_val
+            for x in xs[1:]:
+                if x < low:
+                    low = x
+                elif (x - low) * mult > best:
+                    best = (x - low) * mult
+            return best
+
+        off = 5 + ((p2 // 20) % 10)
+        gain_span = floor_val + 4
+        mg_inputs = [
+            [],
+            [off],
+            [off, off + 2, off + gain_span],
+            [off + 10, off + 3, off + 9, off + 2],
+            [-4, 2, 10 + floor_val, 3],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], _g11_gain(xs)) for xs in mg_inputs]
+        return "debugging", fn_name, prompt, golden, wrong, cases
+
+    fn_name = "max_drop"
+    wrong = (
+        f"def {fn_name}(nums: list[int]) -> int:\n"
+        f"    peak = 0\n"
+        f"    best = {floor_val}\n"
+        f"    for x in nums:\n"
+        f"        if x > peak:\n"
+        f"            peak = x\n"
+        f"        elif (peak - x) * {mult} > best:\n"
+        f"            best = (peak - x) * {mult}\n"
+        f"    return best\n"
+    )
+    golden = (
+        f"def {fn_name}(nums: list[int]) -> int:\n"
+        f"    if not nums:\n"
+        f"        return {floor_val}\n"
+        f"    peak = nums[0]\n"
+        f"    best = {floor_val}\n"
+        f"    for x in nums[1:]:\n"
+        f"        if x > peak:\n"
+        f"            peak = x\n"
+        f"        elif (peak - x) * {mult} > best:\n"
+        f"            best = (peak - x) * {mult}\n"
+        f"    return best\n"
+    )
+    prompt = (
+        f"Fix the bug in the Python function below so `{fn_name}(nums: list[int]) -> int` returns "
+        f"`max({floor_val}, max_{{i < j}} (nums[i] - nums[j]) * {mult})` even when all numbers are negative.\n\n"
+        f"```python\n{wrong}```"
+    )
+
+    def _g11_drop(xs: list[int]) -> int:
+        if not xs:
+            return floor_val
+        peak = xs[0]
+        best = floor_val
+        for x in xs[1:]:
+            if x > peak:
+                peak = x
+            elif (peak - x) * mult > best:
+                best = (peak - x) * mult
+        return best
+
+    off = 5 + ((p2 // 20) % 10)
+    drop_span = floor_val + 4
+    md_inputs = [
+        [],
+        [-off],
+        [-off, -off - drop_span, -off - 2],
+        [-10 - floor_val, -2, -9 - floor_val, -1],
+        [4, 10 + floor_val, 3, 8],
+    ]
+    cases = [_jcase([cast("JsonValue", xs)], _g11_drop(xs)) for xs in md_inputs]
+    return "debugging", fn_name, prompt, golden, wrong, cases
+
+
+def make_broad_code(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0914
+    """Generate a diverse split-partitioned Python coding task across 6 categories with unit tests."""
+    rng = _rng_for(f"broad_code_{split}", seed)
+    category = ""
+    fn_name = ""
+    prompt = ""
+    golden = ""
+    wrong = ""
+    cases: list[JsonValue] = []
+    canon = ""
+    for _ in range(512):
+        family = rng.randrange(12)
+        p1 = rng.randint(0, 9999)
+        p2 = rng.randint(0, 9999)
+        category, fn_name, prompt, golden, wrong, cases = _build_broad_code_family(family, p1, p2, rng)
+        p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
+        canon = f"broad_code:{category}:{fn_name}:{p_digest}"
+        if _split_bucket(canon) != split:
+            cases = []
+            continue
+        break
+    if not cases:  # pragma: no cover - unreachable with 512 draws
+        raise RuntimeError(f"Failed to generate broad Python code task for split={split!r}, seed={seed}")
+
+    user_turn = ChatTurn(role="user", content=prompt)
+    asst_turn = ChatTurn(role="assistant", content=f"```python\n{golden}```")
+    return Task(
+        task_id=f"broad_code_{split}_{seed}",
+        group_id=canon,
+        domain="code",
+        prompt_turns=(user_turn,),
+        private_key={
+            "language": "python",
+            "category": category,
+            "function_name": fn_name,
+            "cases": cases,
+            "golden_solution": golden,
+            "wrong_mutation": wrong,
+            "canonical_key": canon,
+        },
+        max_new_tokens=256,
+        reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
+    )
+
+
+def make_unique_broad_code_panel(
+    ns_base: int,
+    seed: int,
+    count: int,
+    *,
+    split: TaskSplit = "train",
+) -> list[Task]:
+    """Generate `count` deterministic broad Python tasks with strictly unique prompts and canonical keys."""
+    return _make_unique_panel(
+        ns_base,
+        seed,
+        count,
+        lambda cand_seed, _idx: make_broad_code(cand_seed, split=split),
+        split=split,
+        max_attempts=512,
+        label="broad_code",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Python-interpreter tool-calling tasks (`run_python`, clean + debug-and-fix)
+# ---------------------------------------------------------------------------
+
+PYTHON_TOOL_DECLARATION = ToolDeclaration(
+    name="run_python",
+    description="Execute a Python 3 script in an isolated sandbox and return captured stdout or any error.",
+    parameters={
+        "type": "object",
+        "properties": {"code": {"type": "string"}},
+        "required": ["code"],
+    },
+)
+
+_PYTOOL_LABELS: tuple[str, ...] = ("alpha", "bravo", "cedar", "delta", "ember", "flint", "grove", "haven")
+_PYTOOL_KEEP_SETS: tuple[tuple[str, str], ...] = (
+    ("aeiou", "vowels (a, e, i, o, u)"),
+    ("abcdefghijklm", "letters in a-m"),
+    ("nopqrstuvwxyz", "letters in n-z"),
+    ("rstlne", "letters in r, s, t, l, n, e"),
+)
+
+
+def _is_prime_int(n: int) -> bool:
+    if n < 2:
+        return False
+    d = 2
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 1
+    return True
+
+
+def _build_python_tool_family(  # noqa: PLR0914
+    family: int,
+    rng: random.Random,
+) -> tuple[str, str, int, str, str, str]:
+    """Return `(family_name, user_prompt, expected_int, golden_code, buggy_code, buggy_error)`."""
+    if family == 0:
+        lo = rng.randint(15, 95)
+        hi = lo + rng.randint(45, 160)
+        a = rng.randint(3, 29)
+        b = rng.randint(5, 47)
+        m = rng.randint(13, 89)
+        ans = sum((i * a + b) % m for i in range(lo, hi + 1))
+        prompt = (
+            f"Compute the sum of `(i * {a} + {b}) % {m}` for all integers `i` from `{lo}` to `{hi}` inclusive. "
+            "Use the `run_python` tool to calculate the exact value and place the final integer inside \\boxed{...}."
+        )
+        golden = f"total = sum((i * {a} + {b}) % {m} for i in range({lo}, {hi} + 1))\nprint(total)\n"
+        buggy = f"total = sum((i * {a} + {b}) % {m} for i in range({lo}, {hi} + 1))\nprint(totl)\n"
+        return "arith_combo", prompt, ans, golden, buggy, "NameError: name 'totl' is not defined"
+
+    if family == 1:
+        n_rows = rng.randint(5, 7)
+        labels = rng.sample(_PYTOOL_LABELS, n_rows)
+        rows = [(lbl, rng.randint(2, 24), rng.randint(11, 89)) for lbl in labels]
+        thresh = rng.randint(6, 15)
+        ans = sum(q * p for _, q, p in rows if q >= thresh)
+        rows_txt = ", ".join(f"({lbl!r}, {q}, {p})" for lbl, q, p in rows)
+        prompt = (
+            f"Given order records `(item, qty, unit_price)`: `[{rows_txt}]`, compute the total revenue "
+            f"`sum(qty * unit_price)` over records with `qty >= {thresh}`. "
+            "Use the `run_python` tool and write the final integer inside \\boxed{...}."
+        )
+        golden = f"rows = [{rows_txt}]\nans = sum(q * p for _, q, p in rows if q >= {thresh})\nprint(ans)\n"
+        buggy = f"rows = [{rows_txt}]\nans = sum(q * p for q, p in rows if q >= {thresh})\nprint(ans)\n"
+        return (
+            "table_stats",
+            prompt,
+            ans,
+            golden,
+            buggy,
+            "ValueError: too many values to unpack (expected 2, got 3)",
+        )
+
+    if family == 2:
+        lo = rng.randint(20, 160)
+        hi = lo + rng.randint(60, 190)
+        ans = sum(n for n in range(lo, hi + 1) if _is_prime_int(n))
+        prompt = (
+            f"Find the sum of all prime numbers between `{lo}` and `{hi}` inclusive. "
+            "Use the `run_python` tool and place the final integer inside \\boxed{...}."
+        )
+        golden = (
+            "def is_prime(n: int) -> bool:\n"
+            "    if n < 2:\n"
+            "        return False\n"
+            "    d = 2\n"
+            "    while d * d <= n:\n"
+            "        if n % d == 0:\n"
+            "            return False\n"
+            "        d += 1\n"
+            "    return True\n\n"
+            f"print(sum(n for n in range({lo}, {hi} + 1) if is_prime(n)))\n"
+        )
+        buggy = golden.replace("    d = 2\n", "    d = 0\n", 1)
+        return "prime_divisors", prompt, ans, golden, buggy, "ZeroDivisionError: division by zero"
+
+    # family == 3: string_transform
+    length = rng.randint(18, 30)
+    alpha = "abcdefghijklmnopqrstuvwxyz"
+    keep_str, keep_desc = rng.choice(_PYTOOL_KEEP_SETS)
+    keep_set = set(keep_str)
+    text = "".join(rng.choice(alpha) for _ in range(length))
+    while not any(ch in keep_set for ch in text):
+        text = "".join(rng.choice(alpha) for _ in range(length))
+    ans = sum((idx + 1) * (ord(ch) - 96) for idx, ch in enumerate(text) if ch in keep_set)
+    prompt = (
+        f"For the lowercase string `{text}`, compute the weighted checksum "
+        f"`sum((idx + 1) * (ord(ch) - 96))` using 0-based index `idx` over characters that are {keep_desc}. "
+        "Use the `run_python` tool and write the final integer inside \\boxed{...}."
+    )
+    golden = (
+        f"s = {text!r}\n"
+        f"keep = set({keep_str!r})\n"
+        "print(sum((i + 1) * (ord(c) - 96) for i, c in enumerate(s) if c in keep))\n"
+    )
+    buggy = (
+        f"s = {text!r}\n"
+        f"keep = set({keep_str!r})\n"
+        "print(sum((i + 1) * (ord(c) - 'a') for i, c in enumerate(s) if c in keep))\n"
+    )
+    return (
+        "string_transform",
+        prompt,
+        ans,
+        golden,
+        buggy,
+        "TypeError: unsupported operand type(s) for -: 'int' and 'str'",
+    )
+
+
+def make_python_tool_task(  # noqa: PLR0914
+    seed: int,
+    *,
+    split: TaskSplit = "train",
+    include_debug_turn: bool | None = None,
+) -> Task:
+    """Generate a split-partitioned `run_python` tool-calling task with clean or error-recovery reference trace."""
+    rng = _rng_for(f"pytool_{split}", seed)
+    family_name = ""
+    prompt = ""
+    ans = 0
+    golden = ""
+    buggy = ""
+    buggy_err = ""
+    canon = ""
+    for _ in range(512):
+        fam = rng.randrange(4)
+        family_name, prompt, ans, golden, buggy, buggy_err = _build_python_tool_family(fam, rng)
+        p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
+        canon = f"pytool:{family_name}:{p_digest}"
+        if _split_bucket(canon) == split:
+            break
+    else:  # pragma: no cover - unreachable with 512 draws
+        raise RuntimeError(f"Failed to generate python tool task for split={split!r}, seed={seed}")
+
+    sys_turn = ChatTurn(
+        role="system",
+        content=(
+            "You may call the `run_python` tool to execute Python 3 code in an isolated sandbox and inspect stdout, "
+            "then write the final answer inside \\boxed{...}."
+        ),
+        tools=(PYTHON_TOOL_DECLARATION,),
+    )
+    user_turn = ChatTurn(role="user", content=prompt)
+    use_debug = (rng.random() < 0.30) if include_debug_turn is None else include_debug_turn
+
+    turns: list[ChatTurn] = [sys_turn, user_turn]
+    if use_debug:
+        turns.extend(
+            (
+                ChatTurn(
+                    role="assistant",
+                    content="",
+                    tool_calls=(ToolCall(id="call_py_1", name="run_python", arguments={"code": buggy}),),
+                ),
+                ChatTurn(
+                    role="tool",
+                    content="",
+                    tool_responses=(
+                        ToolResponse(
+                            id="call_py_1",
+                            name="run_python",
+                            content={"ok": False, "stdout": "", "error": buggy_err, "truncated": False},
+                        ),
+                    ),
+                ),
+                ChatTurn(
+                    role="assistant",
+                    content="",
+                    tool_calls=(ToolCall(id="call_py_2", name="run_python", arguments={"code": golden}),),
+                ),
+                ChatTurn(
+                    role="tool",
+                    content="",
+                    tool_responses=(
+                        ToolResponse(
+                            id="call_py_2",
+                            name="run_python",
+                            content={"ok": True, "stdout": f"{ans}\n", "error": None, "truncated": False},
+                        ),
+                    ),
+                ),
+                ChatTurn(
+                    role="assistant",
+                    content=f"After fixing the script error, the computed result is \\boxed{{{ans}}}.",
+                ),
+            )
+        )
+    else:
+        turns.extend(
+            (
+                ChatTurn(
+                    role="assistant",
+                    content="",
+                    tool_calls=(ToolCall(id="call_py_1", name="run_python", arguments={"code": golden}),),
+                ),
+                ChatTurn(
+                    role="tool",
+                    content="",
+                    tool_responses=(
+                        ToolResponse(
+                            id="call_py_1",
+                            name="run_python",
+                            content={"ok": True, "stdout": f"{ans}\n", "error": None, "truncated": False},
+                        ),
+                    ),
+                ),
+                ChatTurn(role="assistant", content=f"The computed result is \\boxed{{{ans}}}."),
+            )
+        )
+
+    return Task(
+        task_id=f"pytool_{family_name}_{split}_{seed}",
+        group_id=canon,
+        domain="tools",
+        prompt_turns=(sys_turn, user_turn),
+        private_key={
+            "tool_kind": "python_repl",
+            "family": family_name,
+            "expected_answer": str(ans),
+            "answer_format": "integer",
+            "canonical_key": canon,
+            "reference_code": golden,
+            "has_debug_turn": use_debug,
+        },
+        max_new_tokens=256,
+        reference_conversation=ChatConversation(turns=tuple(turns)),
+    )
+
+
+def make_unique_python_tool_panel(
+    ns_base: int,
+    seed: int,
+    count: int,
+    *,
+    split: TaskSplit = "train",
+) -> list[Task]:
+    """Generate `count` deterministic `run_python` tasks with strictly unique prompts and canonical keys."""
+    return _make_unique_panel(
+        ns_base,
+        seed,
+        count,
+        lambda cand_seed, _idx: make_python_tool_task(cand_seed, split=split),
+        split=split,
+        max_attempts=512,
+        label="python_tool",
+    )

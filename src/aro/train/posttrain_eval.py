@@ -26,7 +26,16 @@ if TYPE_CHECKING:
 
     from aro.models.aro_lm import AROLanguageModel
 
-type EvalDomain = Literal["math", "code", "tools", "grounding", "chat", "preference"]
+type EvalDomain = Literal[
+    "math",
+    "code",
+    "tools",
+    "grounding",
+    "chat",
+    "preference",
+    "chat_broad",
+    "code_broad",
+]
 type StageName = Literal["long_extension", "sft", "pref", "rl"]
 
 PRIMARY_METRIC_BY_STAGE: dict[StageName, str] = {
@@ -39,6 +48,12 @@ VERIFIED_RL_DOMAINS: tuple[EvalDomain, ...] = ("math", "code", "tools", "groundi
 MAX_PUBLIC_MACRO_REGRESSION = 0.01
 MAX_PROTECTED_DOMAIN_REGRESSION = 0.02
 MAX_RAW_BPB_REL_RISE = 0.02
+SFT_MIN_VALID_STOP_RATE = 0.90
+SFT_MIN_PASS_RATE_BY_DOMAIN: dict[str, float] = {
+    "chat": 0.50,
+    "chat_broad": 0.50,
+    "code_broad": 0.25,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -765,6 +780,23 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         reasons.append(
             f"long_extension grounding_long did not improve ({domain_deltas['grounding_long'].delta:+.4f})"
         )
+
+    if stage == "sft":
+        for dom_name, min_pass in SFT_MIN_PASS_RATE_BY_DOMAIN.items():
+            dm = child.domains.get(dom_name)
+            if dm is None or dm.eligible <= 0:
+                continue
+            if dm.pass_rate + 1e-12 < min_pass:
+                reasons.append(
+                    f"sft {dom_name!r} pass_rate {dm.pass_rate:.4f} < required {min_pass:.2f}"
+                )
+        for dom_name, dm in sorted(child.domains.items()):
+            if dom_name == "preference" or dm.eligible <= 0:
+                continue
+            if dm.valid_stop_rate + 1e-12 < SFT_MIN_VALID_STOP_RATE:
+                reasons.append(
+                    f"sft {dom_name!r} valid_stop_rate {dm.valid_stop_rate:.4f} < required {SFT_MIN_VALID_STOP_RATE:.2f}"
+                )
 
     if primary_delta.delta <= 0.0:
         reasons.append(f"primary metric {primary_metric!r} did not improve ({primary_delta.delta:+.4f})")

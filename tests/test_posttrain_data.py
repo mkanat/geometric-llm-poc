@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
 from tokenizers import Tokenizer
@@ -42,6 +42,8 @@ from aro.data.posttrain_data import (
     publish_complete_marker,
     read_batch,
     read_pref_batch,
+    resolve_steps_for_scored_target,
+    scheduled_prefix_stats,
     verify_build,
 )
 from aro.data.posttrain_sources import (
@@ -49,21 +51,32 @@ from aro.data.posttrain_sources import (
     QuarantineCounter,
     SourceSpec,
     adapt_code,
+    adapt_codefeedback,
+    adapt_hotpotqa,
     adapt_math,
     adapt_pair,
+    is_concise_code_conversation,
+    make_concise_python_conversation,
 )
 from aro.data.posttrain_tasks import (
     advance,
+    make_broad_code,
     make_code,
+    make_compositional_chat,
     make_grounded,
     make_math,
     make_tool_world,
     make_tool_world_reference_conversation,
+    make_unique_broad_code_panel,
+    verify_compositional_chat,
 )
 from aro.data.scaling_corpus import token_id_byte_table
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
     from pathlib import Path
+
+    from aro.data.chat_format import JsonValue
 
 
 def _tiny_v5_tokenizer() -> Tokenizer:
@@ -926,19 +939,19 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
 
     # 4. P1-6: Non-wrapping scheduler & production validation reject undersized bucket batches (both Codex repros)!
     balanced_domains = {
-        "chat": 2500,
-        "reasoning": 1500,
-        "math": 1500,
-        "code": 2000,
-        "tools": 1500,
-        "grounded": 1000,
+        "chat": 3800,
+        "code": 3100,
+        "reasoning": 1000,
+        "math": 1200,
+        "tools": 500,
+        "grounded": 400,
     }
     lite_bad = PostTrainManifest(
         "lite_bad",
         "t",
         {
             1024: BucketStats(1024, 32, 32768, 32768, 1.0, 5000, "", "", ""),
-            2048: BucketStats(2048, 8176, 16744448, 16744448, 1.0, 5000, "", "", ""),
+            2048: BucketStats(2048, 32_752, 67_076_096, 67_076_096, 1.0, 5000, "", "", ""),
         },
         balanced_domains,
         100,
@@ -953,15 +966,15 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         pref_source_counts={"ultrafeedback": 1024, "orca_dpo": 512, "local_verified_code": 512},
     )
     with pytest.raises(ValueError, match="Insufficient complete SFT"):
-        _ = plan_bucket_schedule(lite_bad, total_steps=256, batch_positions=65_536, world_size=1, allow_wrap=False)
+        _ = plan_bucket_schedule(lite_bad, total_steps=1024, batch_positions=65_536, world_size=1, allow_wrap=False)
     with pytest.raises(ValueError, match="Insufficient complete SFT"):
-        validate_production_release(lite_bad, tier="lite")
+        _ = validate_production_release(lite_bad, tier="lite")
 
     max_bad = PostTrainManifest(
         "max_bad",
         "t",
         {
-            2048: BucketStats(2048, 50_000, 102_400_000, 102_400_000, 1.0, 5000, "", "", ""),
+            2048: BucketStats(2048, 131_072, 268_435_456, 268_435_456, 1.0, 5000, "", "", ""),
             8192: BucketStats(8192, 1, 8192, 8192, 1.0, 5000, "", "", ""),
         },
         balanced_domains,
@@ -987,7 +1000,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             allow_wrap=False,
         )
     with pytest.raises(ValueError, match="requires occupied >=4096"):
-        validate_production_release(max_bad, tier="max")
+        _ = validate_production_release(max_bad, tier="max")
 
     # Long quota shortage (has >=1 complete long batch, but < want_long) and short quota shortage both fail loudly!
     max_few_long = PostTrainManifest(
@@ -1063,7 +1076,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         "t",
         {
             1024: BucketStats(1024, 32, 32768, 32768, 1.0, 5000, "", "", ""),
-            2048: BucketStats(2048, 8192, 16777216, 16777216, 1.0, 5000, "", "", ""),
+            2048: BucketStats(2048, 32_768, 67_108_864, 67_108_864, 1.0, 5000, "", "", ""),
         },
         balanced_domains,
         100,
@@ -1077,7 +1090,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         "",
         pref_source_counts={"ultrafeedback": 1024, "orca_dpo": 512, "local_verified_math": 512},
     )
-    validate_production_release(lite_good, tier="lite")
+    _ = validate_production_release(lite_good, tier="lite")
 
     lite_skewed = PostTrainManifest(
         "lite_skewed",
@@ -1096,7 +1109,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         pref_source_counts=lite_good.pref_source_counts,
     )
     with pytest.raises(ValueError, match="outside ±2pp tolerance"):
-        validate_production_release(lite_skewed, tier="lite")
+        _ = validate_production_release(lite_skewed, tier="lite")
 
     # Interleaving spreads UltraFeedback, Orca, and Local across the prefix (not all local first!).
     uf_pairs = [
@@ -1128,20 +1141,39 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     }
     assert first_four_groups == {"ultrafeedback", "orca_dpo", "local"}
 
-    # Full scored-token production build (`hf_rows_per_source=None`) hits all 6 SFT shares within ±2pp (including 10% grounded)!
+    # Full SFT v2 scored-token production build hits all 6 domain shares (36/30/10/12/8/4 ±2pp) and local caps!
     tok_file = tmp_path / "tok.json"
     tok.save(str(tok_file))
 
-    def _balanced_hf(spec: SourceSpec) -> list[dict[str, object]]:
-        if spec.name in {"smoltalk2_magpie", "smoltalk2_everyday", "smoltalk2_persona_if"}:
+    def _sft_v2_hf(spec: SourceSpec) -> list[dict[str, object]]:  # noqa: PLR0911
+        if spec.name in {
+            "smoltalk2_magpie",
+            "smoltalk2_everyday",
+            "smoltalk2_persona_if",
+            "smoltalk_constraints",
+            "smoltalk2_systemchats_nothink",
+            "smoltalk2_rewrite",
+            "smoltalk2_summarize",
+            "smoltalk2_table_gpt",
+        }:
             return [
                 {
                     "messages": [
-                        {"role": "user", "content": f"Chat prompt {spec.name} {i}"},
-                        {"role": "assistant", "content": f"Detailed helpful chat reply number {i} covering key points clearly."},
+                        {"role": "user", "content": f"Prompt {spec.name} {i}"},
+                        {"role": "assistant", "content": f"Concise accurate answer {i} for {spec.name} with clear details."},
                     ]
                 }
                 for i in range(400)
+            ]
+        if spec.name in {"smoltalk2_system_think", "smoltalk2_multiturn_think"}:
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Think carefully {spec.name} {i}?"},
+                        {"role": "assistant", "content": f"<think>Step {i} analysis.</think>Final conclusion {i}."},
+                    ]
+                }
+                for i in range(200)
             ]
         if spec.name == "openthoughts3":
             return [
@@ -1160,16 +1192,75 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
                     "generated_solution": f"Multiplying gives {(i + 3) * 4}, adding 1 gives \\boxed{{{(i + 3) * 4 + 1}}}",
                     "expected_answer": str((i + 3) * 4 + 1),
                 }
-                for i in range(200)
+                for i in range(300)
             ]
         if spec.name == "magicoder_oss":
             langs = ("javascript", "typescript", "rust", "go", "java", "cpp", "python")
             return [
                 {
-                    "problem": f"Write helper {i}.",
+                    "problem": f"Write magicoder helper {i}.",
                     "solution": f"```{langs[i % len(langs)]}\n// helper {i}\nreturn x + {i};\n```",
                 }
+                for i in range(300)
+            ]
+        if spec.name == "opencodeinstruct":
+            return [
+                {
+                    "input": f"Write verified Python fn {i}.",
+                    "output": (
+                        f"```python\ndef fn_{i}(x: int) -> int:\n    return x * 2 + {i}\n```"
+                        if i % 2 == 0
+                        else f'Here is a documented solution:\n```python\ndef fn_{i}(x: int) -> int:\n    """Docstring for fn_{i}."""\n    return x * 2 + {i}\n```'
+                    ),
+                    "tests_execution_status": '["pass", "pass"]',
+                }
+                for i in range(300)
+            ]
+        if spec.name == "codefeedback":
+            cf_langs = ("javascript", "typescript", "java", "cpp", "go", "rust", "sql")
+            return [
+                {
+                    "query": f"Write codefeedback helper {i}.",
+                    "answer": f"```{cf_langs[i % len(cf_langs)]}\n// cf {i}\nreturn {i};\n```",
+                    "resource": "code_alpaca",
+                    "lang": cf_langs[i % len(cf_langs)],
+                }
                 for i in range(200)
+            ]
+        if spec.name == "smoltalk2_hermes":
+            return [
+                {
+                    "chat_template_kwargs": {
+                        "xml_tools": [
+                            {
+                                "name": "lookup_price",
+                                "description": "Look up item price",
+                                "parameters": {"type": "object", "properties": {"item": {"type": "string"}}},
+                            }
+                        ]
+                    },
+                    "messages": [
+                        {"role": "user", "content": f"Check price for item-{i}."},
+                        {"role": "assistant", "content": f'<tool_call>{{"name": "lookup_price", "arguments": {{"item": "item-{i}"}}}}</tool_call>'},
+                        {"role": "tool", "content": f'<tool_response>{{"price": {10 + i}}}</tool_response>'},
+                        {"role": "assistant", "content": f"The price of item-{i} is {10 + i} credits."},
+                    ],
+                }
+                for i in range(200)
+            ]
+        if spec.name == "hotpotqa":
+            return [
+                {
+                    "id": f"hp_{i}",
+                    "question": f"Which city hosts hub {i}?",
+                    "answer": f"City-{i}",
+                    "supporting_facts": {"title": [f"Hub {i}"], "sent_id": [0]},
+                    "context": {
+                        "title": [f"Hub {i}", f"Noise {i}"],
+                        "sentences": [[f"Hub {i} is located in City-{i}."], ["Unrelated archive sentence."]],
+                    },
+                }
+                for i in range(100)
             ]
         if spec.name in {"ultrafeedback", "orca_dpo"}:
             return [
@@ -1184,47 +1275,67 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             ]
         return []
 
-    scored_man, _ = build_posttrain_release(
+    scored_man, scored_rec = build_posttrain_release(
         tier="lite",
-        build_id="pt_scored_mix",
+        build_id="pt_scored_mix_v2",
         tokenizer_path=tok_file,
         out_root=tmp_path,
         is_fixture=False,
-        hf_loader=_balanced_hf,
-        min_sft_positions=8192,
-        min_pref_pairs=16,
-        required_bucket=512,
+        hf_loader=_sft_v2_hf,
+        sft_scored_tokens=8_000,
+        pref_pairs=16,
         eval_exclusion_cases=4,
     )
     tot_sc = sum(scored_man.domain_scored_tokens.values())
-    assert 0.08 <= scored_man.domain_scored_tokens["grounded"] / float(tot_sc) <= 0.12
+    assert set(scored_man.buckets.keys()) == {2048}
+    assert 0.36 <= scored_man.domain_scored_tokens["chat"] / float(tot_sc) <= 0.40
+    assert 0.29 <= scored_man.domain_scored_tokens["code"] / float(tot_sc) <= 0.33
+    assert 0.03 <= scored_man.domain_scored_tokens["tools"] / float(tot_sc) <= 0.07
+    assert 0.02 <= scored_man.domain_scored_tokens["grounded"] / float(tot_sc) <= 0.06
+    assert scored_man.local_scored_tokens / float(tot_sc) <= 0.10
+    assert scored_man.local_records / float(scored_man.total_records) <= 0.25
+    assert scored_man.python_scored_tokens > 0
+    assert scored_man.concise_python_scored_tokens / float(scored_man.python_scored_tokens) >= 0.25
+    assert scored_man.think_scored_tokens > 0
     assert scored_man.pref_pairs == 16
+    assert scored_rec["sft_scored_tokens_target"] == 8_000
+    assert float(str(scored_rec["concise_python_share"])) >= 0.25
 
 
 def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify chat weights + shortfall reallocation, Python<=40% code mix, Smolagents adapter, and pre-firewall overlength skip."""
+    """Verify SFT v2 source shares, direct-chat forbid_think, HF redistribution, Smolagents, concise code, and overlength fastpath."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
 
     tok = _tiny_v5_tokenizer()
     tok_file = tmp_path / "tok.json"
     tok.save(str(tok_file))
 
-    # P0-3 & P0-4 weights check.
-    chat_weights = dict(mbp._DOMAIN_HF_SOURCE_WEIGHTS["chat"])  # pyright: ignore[reportPrivateUsage]
-    assert chat_weights == {
-        "smoltalk2_magpie": pytest.approx(0.65),
-        "smoltalk2_everyday": pytest.approx(0.10),
-        "smoltalk2_persona_if": pytest.approx(0.25),
-    }
-    code_weights = dict(mbp._DOMAIN_HF_SOURCE_WEIGHTS["code"])  # pyright: ignore[reportPrivateUsage]
-    assert code_weights == {
-        "magicoder_oss": pytest.approx(0.25),
-        "opencodeinstruct": pytest.approx(0.20),
-    }
+    # Verify SFT v2 shares sum cleanly to 1.00, local shares stay <= 10%, and tiers derive from resolve_plan.
+    from aro.train.posttrain_config import resolve_plan  # noqa: PLC0415
 
-    # P0-3: Everyday shortfall is reallocated to Magpie so chat hits full scored-token quota.
+    assert sum(mbp.TARGET_SFT_DOMAIN_SHARES.values()) == pytest.approx(1.0)
+    assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) == pytest.approx(0.0494)
+    assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) <= mbp.MAX_LOCAL_SCORED_SHARE
+    assert mbp.MAX_LOCAL_CODE_EXAMPLES == 2_500
+    for dom, target in mbp.TARGET_SFT_DOMAIN_SHARES.items():
+        hf_sum = sum(w for _, w in mbp.SFT_V2_HF_SOURCE_SHARES[dom])
+        loc_sum = mbp.SFT_V2_LOCAL_SHARES.get(dom, 0.0)
+        assert hf_sum + loc_sum == pytest.approx(target), f"Domain {dom} mismatch"
+    assert pytest.approx(0.100) == mbp.SFT_V2_MAGICODER_PYTHON_SHARE + mbp.SFT_V2_MAGICODER_NON_PYTHON_SHARE
+    for t_name in ("lite", "standard", "max"):
+        spec = resolve_plan(t_name)
+        reqs = mbp.PRODUCTION_TIER_REQUIREMENTS[t_name]
+        assert reqs["sft_scored_tokens"] == spec.sft_scored_tokens
+        assert reqs["sft_positions"] == spec.sft_packed_positions
+        assert reqs["pref_pairs"] == spec.pref_pairs
+        assert reqs["required_bucket"] == spec.max_seq_len
+        assert reqs["world_size"] == spec.world_size
+        assert reqs["batch_positions"] == spec.sft_batch_positions
+    assert not hasattr(mbp, "MAX_PYTHON_CODE_SHARE")
+
+    # Direct-answer chat enforces forbid_think=True AND shortfall redistributes to compatible chat HF sources!
     def _short_everyday_loader(spec: SourceSpec) -> list[dict[str, object]]:
         if spec.name == "smoltalk2_everyday":
             return [
@@ -1233,14 +1344,20 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
                         {"role": "user", "content": "Everyday question 0"},
                         {"role": "assistant", "content": "Short everyday reply."},
                     ]
-                }
+                },
+                {
+                    "messages": [
+                        {"role": "user", "content": "Everyday think leak"},
+                        {"role": "assistant", "content": "<think>Hidden</think>Leaked think reply."},
+                    ]
+                },
             ]
-        if spec.name == "smoltalk2_persona_if":
+        if spec.name == "smoltalk_constraints":
             return [
                 {
                     "messages": [
-                        {"role": "user", "content": f"Persona prompt {i}"},
-                        {"role": "assistant", "content": f"Persona reply number {i} with clear details."},
+                        {"role": "user", "content": f"Constraint prompt {i}"},
+                        {"role": "assistant", "content": f"Constraint reply number {i} following rules."},
                     ]
                 }
                 for i in range(40)
@@ -1257,29 +1374,26 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
             ]
         return []
 
-    chat_rows, _, _, _ = mbp.ingest_pinned_hf_sources(
+    chat_shortfalls: dict[str, int] = {}
+    chat_rows, _, _, chat_stats = mbp.ingest_pinned_hf_sources(
         tok,
         target_scored_tokens_per_source={
             "smoltalk2_everyday": 400,
-            "smoltalk2_persona_if": 200,
+            "smoltalk_constraints": 200,
             "smoltalk2_magpie": 400,
         },
         max_sft_bucket=512,
         target_pref_pairs=0,
         loader=_short_everyday_loader,
+        shortfalls_out=chat_shortfalls,
     )
-    total_chat_scored = sum(
-        sum(1 for m in (r.assistant_action_mask or ()) if m) for r in chat_rows
-    )
-    magpie_scored = sum(
-        sum(1 for m in (r.assistant_action_mask or ()) if m)
-        for r in chat_rows
-        if r.source == "smoltalk2_magpie"
-    )
+    assert chat_stats["smoltalk2_everyday"]["accepted"] == 1
+    assert all(r.conversation is not None and r.conversation.turns[-1].think is None for r in chat_rows)
+    assert "smoltalk2_everyday" in chat_shortfalls
+    total_chat_scored = sum(sum(1 for m in (r.assistant_action_mask or ()) if m) for r in chat_rows)
     assert total_chat_scored >= 1_000
-    assert magpie_scored > 400
 
-    # P1-2: Smolagents `final_answer` closed tool-loop row is accepted cleanly and translated.
+    # Smolagents `final_answer` closed tool-loop row is accepted cleanly and translated.
     smolagents_row: dict[str, object] = {
         "chat_template_kwargs": {
             "xml_tools": [
@@ -1322,95 +1436,62 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
     assert len(sa_rows) == 1
     assert sa_stats["smoltalk2_smolagents"]["accepted"] == 1
     assert sa_stats["smoltalk2_smolagents"]["rejected"] == {}
+    assert sa_rows[0].conversation is not None
     assert sa_rows[0].conversation.turns[-1].role == "assistant"
     assert sa_rows[0].conversation.turns[-1].content == "Seattle"
     assert not sa_rows[0].conversation.turns[-1].tool_calls
 
-    # P0-4: Even with 100%-Python Magicoder + OpenCodeInstruct streams, Python code share stays <= 40%!
-    def _python_heavy_hf(spec: SourceSpec) -> list[dict[str, object]]:
-        rows_out: list[dict[str, object]] = []
-        if spec.name in {"smoltalk2_magpie", "smoltalk2_everyday", "smoltalk2_persona_if"}:
-            rows_out = [
-                {
-                    "messages": [
-                        {"role": "user", "content": f"Chat pytest {spec.name} {i}"},
-                        {"role": "assistant", "content": f"Helpful chat answer {i} for python share check."},
-                    ]
-                }
-                for i in range(400)
-            ]
-        elif spec.name == "openthoughts3":
-            rows_out = [
-                {
-                    "conversations": [
-                        {"from": "human", "value": f"Reason pytest {i}?"},
-                        {"from": "gpt", "value": f"<think>Step {i}.</think>Result {i}."},
-                    ]
-                }
-                for i in range(200)
-            ]
-        elif spec.name == "openmathinstruct2":
-            rows_out = [
-                {
-                    "problem": f"Compute {i + 5} * 3.",
-                    "generated_solution": f"Answer is \\boxed{{{(i + 5) * 3}}}",
-                    "expected_answer": str((i + 5) * 3),
-                }
-                for i in range(200)
-            ]
-        elif spec.name == "magicoder_oss":
-            # Realistic Magicoder mix (~75% Python, ~25% JS) that exceeded 40% under old 0.60 weight.
-            rows_out = [
-                {
-                    "problem": f"Write helper {i}.",
-                    "solution": (
-                        f"```javascript\nfunction helper_{i}(x) {{ return x + {i}; }}\n```"
-                        if i % 4 == 0
-                        else f"```python\ndef helper_{i}(x: int) -> int:\n    return x + {i}\n```"
-                    ),
-                }
-                for i in range(200)
-            ]
-        elif spec.name == "opencodeinstruct":
-            rows_out = [
-                {
-                    "input": f"Write verified Python fn {i}.",
-                    "output": f"```python\ndef fn_{i}(x: int) -> int:\n    return x * 2 + {i}\n```",
-                    "average_test_score": 1.0,
-                    "test_results": ["pass"],
-                }
-                for i in range(200)
-            ]
-        elif spec.name in {"ultrafeedback", "orca_dpo"}:
-            rows_out = [
-                {
-                    "question": f"Compare {spec.name} py {i}?",
-                    "chosen": f"Strong answer {i} for {spec.name}.",
-                    "rejected": f"Weak answer {i} for {spec.name}.",
-                    "score_chosen": 5.0,
-                    "score_rejected": 1.0,
-                }
-                for i in range(64)
-            ]
-        return rows_out
+    # OpenCodeInstruct converts 100%-verbose passing Python rows on the FIRST pass to reach >=40% concise share!
+    oci_consumed = 0
 
-    py_man, _ = mbp.build_posttrain_release(
-        tier="lite",
-        build_id="pt_py_share_gate",
-        tokenizer_path=tok_file,
-        out_root=tmp_path,
-        is_fixture=False,
-        hf_loader=_python_heavy_hf,
-        min_sft_positions=8192,
-        min_pref_pairs=16,
-        required_bucket=512,
-        eval_exclusion_cases=4,
+    def _oci_verbose_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        if spec.name != "opencodeinstruct":
+            return []
+        out: list[dict[str, object]] = []
+        for i in range(80):
+            code_body = (
+                f"Here is a verbose implementation:\n"
+                f"```python\ndef f_{i}(x: int) -> int:\n"
+                f'    """Compute x + {i}.\n    :param x: input value\n    :return: shifted value\n    """\n'
+                f"    # Keep helpful inline comment.\n"
+                f"    return x + {i}\n```\nThis handles all integer inputs cleanly."
+            )
+            out.append(
+                {
+                    "input": f"Implement f_{i}(x).",
+                    "output": code_body,
+                    "tests_execution_status": '["pass", "pass"]',
+                }
+            )
+        return out
+
+    def _counting_oci_loader(spec: SourceSpec) -> Iterator[dict[str, object]]:
+        nonlocal oci_consumed
+        for item in _oci_verbose_loader(spec):
+            oci_consumed += 1
+            yield item
+
+    oci_rows, _, _, oci_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"opencodeinstruct": 1_000},
+        max_sft_bucket=1024,
+        target_pref_pairs=0,
+        loader=_counting_oci_loader,
+        shuffle_buffer_size=1,
     )
-    code_tot = sum(py_man.code_lang_scored_tokens.values())
-    assert code_tot > 0
-    assert py_man.code_lang_scored_tokens.get("python", 0) / float(code_tot) <= mbp.MAX_PYTHON_CODE_SHARE
+    oci_tot = sum(sum(1 for m in (r.assistant_action_mask or ()) if m) for r in oci_rows)
+    oci_concise = sum(
+        sum(1 for m in (r.assistant_action_mask or ()) if m)
+        for r in oci_rows
+        if r.conversation is not None and is_concise_code_conversation(r.conversation)
+    )
+    assert oci_tot >= 1_000
+    assert oci_concise / float(oci_tot) >= 0.35
+    assert int(str(oci_stats["opencodeinstruct"]["concise_scored_tokens"])) == oci_concise
+    # First-pass conversion stops immediately once target is met without scanning the full stream!
+    assert oci_consumed < 40
 
-    # P2: Both huge char-overlength and moderate token-overlength rows skip `passes_v5_firewall_and_holdout`!
+    # Both huge char-overlength and moderate token-overlength rows skip `passes_v5_firewall_and_holdout`!
     fw_calls: list[ChatConversation] = []
     real_fw = mbp.passes_v5_firewall_and_holdout
 
@@ -1424,21 +1505,18 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
         if spec.name != "openthoughts3":
             return []
         return [
-            # Giant row rejected by char-length fast path (> 128 * 8 = 1024 chars).
             {
                 "conversations": [
                     {"from": "human", "value": "Giant reasoning problem?"},
                     {"from": "gpt", "value": f"<think>{'step ' * 500}</think>Done."},
                 ]
             },
-            # Moderate overlength row (< 1024 chars, but > 128 tokens) rejected by render length check.
             {
                 "conversations": [
                     {"from": "human", "value": "Moderate reasoning problem?"},
                     {"from": "gpt", "value": f"<think>{'x1 y2 z3 ' * 40}</think>Done."},
                 ]
             },
-            # Short valid row that fits in L=128.
             {
                 "conversations": [
                     {"from": "human", "value": "Short reasoning problem?"},
@@ -1457,3 +1535,1691 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
     assert len(ot_rows) == 1
     assert len(fw_calls) == 1
     assert ot_stats["openthoughts3"]["rejected"] == {"overlength": 2}
+
+
+def test_sft_v2_new_adapters_and_concise_code_helper() -> None:  # noqa: PLR0915
+    """Verify all 7 new pinned sources, adapt_hotpotqa, adapt_codefeedback, tests_execution_status, and concise code."""
+    for name in (
+        "smoltalk_constraints",
+        "smoltalk2_systemchats_nothink",
+        "smoltalk2_rewrite",
+        "smoltalk2_summarize",
+        "smoltalk2_table_gpt",
+        "hotpotqa",
+        "codefeedback",
+    ):
+        assert name in POSTTRAIN_SOURCES
+        assert len(POSTTRAIN_SOURCES[name].hf_revision) == 40
+    assert len(POSTTRAIN_SOURCES) == 21
+
+    # adapt_hotpotqa: valid rows format [DOC-XX] and verify supporting facts; invalid rows quarantine cleanly.
+    hq_c = QuarantineCounter()
+    hq_good_0 = adapt_hotpotqa(
+        {
+            "id": "hp-0",
+            "question": "Which river runs through Veridia?",
+            "answer": "Silver River",
+            "supporting_facts": {"title": ["Veridia", "Silver River"], "sent_id": [0, 1]},
+            "context": {
+                "title": ["Distractor", "Veridia", "Silver River"],
+                "sentences": [
+                    ["Unrelated town fact."],
+                    ["Veridia lies along a major river."],
+                    ["Origins in the north.", "Silver River runs directly through Veridia."],
+                ],
+            },
+        },
+        hq_c,
+    )
+    assert hq_good_0 is not None
+    assert "[DOC-01] Distractor:" in hq_good_0.turns[0].content
+    assert "[DOC-02] Veridia:" in hq_good_0.turns[0].content
+    assert "[DOC-03] Silver River:" in hq_good_0.turns[0].content
+    assert "DOC-02" in hq_good_0.turns[1].content
+    assert "DOC-03" in hq_good_0.turns[1].content
+    assert "DOC-01" not in hq_good_0.turns[1].content
+    assert "Silver River" in hq_good_0.turns[1].content
+
+    # Missing supporting title or out-of-range sent_id rejected.
+    assert (
+        adapt_hotpotqa(
+            {
+                "id": "hp-bad-title",
+                "question": "Q?",
+                "answer": "A",
+                "supporting_facts": {"title": ["Missing"], "sent_id": [0]},
+                "context": {"title": ["Present"], "sentences": [["Text."]]},
+            },
+            hq_c,
+        )
+        is None
+    )
+    assert (
+        adapt_hotpotqa(
+            {
+                "id": "hp-bad-sid",
+                "question": "Q?",
+                "answer": "A",
+                "supporting_facts": {"title": ["Present"], "sent_id": [3]},
+                "context": {"title": ["Present"], "sentences": [["Only one sentence."]]},
+            },
+            hq_c,
+        )
+        is None
+    )
+    assert adapt_hotpotqa({"question": "", "answer": "A"}, hq_c) is None
+    assert adapt_hotpotqa({"question": "Q?", "answer": "A", "context": {"title": "bad", "sentences": []}, "supporting_facts": {"title": [], "sent_id": []}}, hq_c) is None
+    assert adapt_hotpotqa({"question": "Q?", "answer": "A", "context": {"title": ["T"], "sentences": [[""]]}, "supporting_facts": {"title": ["T"], "sent_id": [0]}}, hq_c) is None
+    assert adapt_hotpotqa({"question": "Q?", "answer": "A", "context": {"title": ["T"], "sentences": [["Ok."]]}, "supporting_facts": {"title": ["T"], "sent_id": [True]}}, hq_c) is None
+    assert adapt_hotpotqa({"question": "Q?", "answer": "A", "context": {"title": [""], "sentences": [["Ok."]]}, "supporting_facts": {"title": [""], "sent_id": [0]}}, hq_c) is None
+    assert hq_c.accepted == 1
+    assert hq_c.reasons["missing_supporting_fact_in_context"] == 2
+
+    # adapt_codefeedback: rejects Magicoder/OSS-Instruct overlap, unknown lang, or mismatched/empty fence.
+    cf_c = QuarantineCounter()
+    cf_ok = adapt_codefeedback(
+        {
+            "query": "Write a Rust sum helper.",
+            "answer": "```rust\npub fn add(a: i64, b: i64) -> i64 { a + b }\n```",
+            "resource": "code_alpaca",
+            "lang": "Rust",
+        },
+        cf_c,
+    )
+    assert cf_ok is not None
+    assert cf_ok[1] == "rust"
+    cf_no_hint = adapt_codefeedback(
+        {"query": "Write Go helper.", "answer": "```go\nfunc add(a, b int) int { return a + b }\n```", "resource": "other"},
+        cf_c,
+    )
+    assert cf_no_hint is not None
+    assert cf_no_hint[1] == "go"
+    assert adapt_codefeedback({"query": "", "answer": "```go\nx\n```"}, cf_c) is None
+    assert adapt_codefeedback({"query": "Q", "answer": "```cobol\nx\n```", "lang": "cobol"}, cf_c) is None
+    assert (
+        adapt_codefeedback(
+            {
+                "query": "Write JS.",
+                "answer": "```js\nconst f = () => 1;\n```",
+                "resource": "Magicoder-OSS-Instruct-75K",
+                "lang": "javascript",
+            },
+            cf_c,
+        )
+        is None
+    )
+    assert (
+        adapt_codefeedback(
+            {
+                "query": "Write Go.",
+                "answer": "```go\nfunc f() int { return 1 }\n```",
+                "resource": "oss-instruct-v2",
+                "lang": "go",
+            },
+            cf_c,
+        )
+        is None
+    )
+    assert (
+        adapt_codefeedback(
+            {
+                "query": "Write Go.",
+                "answer": "```python\ndef f(): return 1\n```",
+                "resource": "code_alpaca",
+                "lang": "go",
+            },
+            cf_c,
+        )
+        is None
+    )
+    assert (
+        adapt_codefeedback(
+            {
+                "query": "Write Go.",
+                "answer": "```go\n   \n```",
+                "resource": "code_alpaca",
+                "lang": "go",
+            },
+            cf_c,
+        )
+        is None
+    )
+    assert cf_c.accepted == 2
+    assert cf_c.reasons["overlapping_magicoder_resource"] == 2
+    assert cf_c.reasons["missing_or_mismatched_code_fence"] == 2
+
+    # adapt_code parses OpenCodeInstruct `tests_execution_status` (both list and JSON string).
+    oci_c = QuarantineCounter()
+    assert (
+        adapt_code(
+            {
+                "input": "Write double(x).",
+                "output": "```python\ndef double(x: int) -> int:\n    return x * 2\n```",
+                "tests_execution_status": '["pass", "pass"]',
+            },
+            source_name="opencodeinstruct",
+            counter=oci_c,
+        )
+        is not None
+    )
+    assert (
+        adapt_code(
+            {
+                "input": "Write double(x).",
+                "output": "```python\ndef double(x: int) -> int:\n    return x * 2\n```",
+                "tests_execution_status": ["passed", "ok"],
+            },
+            source_name="opencodeinstruct",
+            counter=oci_c,
+        )
+        is not None
+    )
+    assert (
+        adapt_code(
+            {
+                "input": "Write double(x).",
+                "output": "```python\ndef double(x: int) -> int:\n    return x * 2\n```",
+                "tests_execution_status": '["pass", "fail"]',
+            },
+            source_name="opencodeinstruct",
+            counter=oci_c,
+        )
+        is None
+    )
+    assert (
+        adapt_code(
+            {
+                "input": "Write double(x).",
+                "output": "```python\ndef double(x: int) -> int:\n    return x * 2\n```",
+                "tests_execution_status": "not-json",
+            },
+            source_name="opencodeinstruct",
+            counter=oci_c,
+        )
+        is None
+    )
+
+    # is_concise_code_conversation distinguishes concise executable blocks from bloated docstrings/prose.
+    concise_conv = ChatConversation(
+        turns=(
+            ChatTurn("user", "Write add(a, b)."),
+            ChatTurn("assistant", "```python\ndef add(a: int, b: int) -> int:\n    return a + b\n```"),
+        )
+    )
+    one_line_intro = ChatConversation(
+        turns=(
+            ChatTurn("user", "Write add(a, b)."),
+            ChatTurn("assistant", "Here is the function:\n```python\ndef add(a: int, b: int) -> int:\n    return a + b\n```"),
+        )
+    )
+    sphinx_bloat = ChatConversation(
+        turns=(
+            ChatTurn("user", "Write add(a, b)."),
+            ChatTurn(
+                "assistant",
+                '```python\ndef add(a: int, b: int) -> int:\n    """Add.\n    :param a: first\n    """\n    return a + b\n```',
+            ),
+        )
+    )
+    long_prose = ChatConversation(
+        turns=(
+            ChatTurn("user", "Write add(a, b)."),
+            ChatTurn("assistant", "Line 1.\nLine 2.\n```python\ndef add(a, b): return a + b\n```"),
+        )
+    )
+    assert (
+        adapt_code(
+            {
+                "input": "Write double(x).",
+                "output": "```python\ndef double(x: int) -> int:\n    return x * 2\n```",
+                "tests_execution_status": [],
+            },
+            source_name="opencodeinstruct",
+            counter=oci_c,
+        )
+        is None
+    )
+    assert is_concise_code_conversation(concise_conv) is True
+    assert is_concise_code_conversation(one_line_intro) is True
+    assert is_concise_code_conversation(sphinx_bloat) is False
+    assert is_concise_code_conversation(long_prose) is False
+    assert is_concise_code_conversation(ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\nx=1\n```", think="t")))) is False
+    assert is_concise_code_conversation(ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\n" + "x = 1\n" * 120 + "```")))) is False
+    assert is_concise_code_conversation(ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "plain text no fence")))) is False
+    assert is_concise_code_conversation(ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\n   \n```")))) is False
+    assert is_concise_code_conversation(ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\nx=1\n```\nLine A.\nLine B.")))) is False
+
+
+def test_compositional_chat_and_broad_code_generators_and_exclusions() -> None:  # noqa: PLR0912, PLR0914, PLR0915
+    """Verify compositional chat self-verification & holdouts, broad Python exec tests, and frozen exclusions."""
+    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
+    from tools.modal_build_posttrain import (  # noqa: PLC0415
+        EXPANDED_BROAD_CODE_SEED_OFFSET,
+        EXPANDED_COMP_CHAT_SEED_OFFSET,
+        build_frozen_eval_exclusions,
+    )
+
+    tok = _tiny_v5_tokenizer()
+
+    # 1. Compositional chat: self-verified, split-disjoint, never reproduces SUMMARY- + deprecated eval template.
+    split_prompts: dict[str, set[str]] = {"train": set(), "dev": set(), "locked": set()}
+    saw_multiturn = False
+    saw_sentences = False
+    saw_kv = False
+    saw_numbered = False
+    saw_bullets = False
+    for sp in ("train", "dev", "locked"):
+        for s in range(60):
+            t = make_compositional_chat(seed=1000 + s, split=sp)
+            assert t.domain == "chat"
+            assert t.reference_conversation is not None
+            golden = t.reference_conversation.turns[-1].content
+            ok, err = verify_compositional_chat(t, golden)
+            assert ok, f"Golden failed self-verification: {err}"
+            full_prompt = "\n".join(turn.content for turn in t.prompt_turns)
+            assert "SUMMARY-" not in full_prompt
+            assert "SUMMARY-" not in golden
+            assert "deprecated" not in full_prompt.lower()
+            assert "deprecated" not in golden.lower()
+            split_prompts[sp].add(full_prompt)
+            c = cast("dict[str, object]", t.private_key["constraints"])
+            if len(t.prompt_turns) > 1:
+                saw_multiturn = True
+            if c.get("exact_sentences") is not None:
+                saw_sentences = True
+            if c.get("list_kind") == "kv":
+                saw_kv = True
+            if c.get("list_kind") == "numbered":
+                saw_numbered = True
+            if c.get("list_kind") == "bullet":
+                saw_bullets = True
+                # Bad bullet prefix rejected.
+                lines_g = golden.split("\n")
+                start_l = int(str(c.get("list_start_line", 0)))
+                lines_g[start_l] = "BAD " + lines_g[start_l]
+                ok_b, err_b = verify_compositional_chat(t, "\n".join(lines_g))
+                assert not ok_b
+                assert err_b == "invalid_bullet_1"
+            if c.get("list_kind") == "numbered":
+                lines_g = golden.split("\n")
+                start_l = int(str(c.get("list_start_line", 0)))
+                lines_g[start_l] = "9. wrong"
+                ok_n, err_n = verify_compositional_chat(t, "\n".join(lines_g))
+                assert not ok_n
+                assert err_n == "invalid_numbered_1"
+            if c.get("list_kind") == "kv":
+                lines_g = golden.split("\n")
+                start_l = int(str(c.get("list_start_line", 0)))
+                lines_g[start_l] = "WrongKey: val"
+                ok_k, err_k = verify_compositional_chat(t, "\n".join(lines_g))
+                assert not ok_k
+                assert err_k is not None
+                assert err_k.startswith("invalid_kv_")
+            if c.get("exact_sentences") is not None:
+                ok_s, err_s = verify_compositional_chat(t, f"{golden} Extra sentence.")
+                assert not ok_s
+                assert err_s == "wrong_sentence_count"
+            # Strict verifier rejects blank-line injection after header and wrong header!
+            if isinstance(c.get("first_line"), str) and "\n" in golden:
+                broken = golden.replace("\n", "\n\n", 1)
+                bad_ok, bad_err = verify_compositional_chat(t, broken)
+                assert not bad_ok
+                assert bad_err in {"blank_line_present", "wrong_line_count"}
+                bad_hdr, bad_hdr_err = verify_compositional_chat(t, "WRONG-0000\n" + golden.split("\n", 1)[1])
+                assert not bad_hdr
+                assert bad_hdr_err == "wrong_first_line"
+            # Strict verifier rejects missing required words & forbidden words!
+            req_ws = cast("list[str]", c.get("required_words", []))
+            if req_ws:
+                no_req = golden.replace(req_ws[0], "otherword").replace(req_ws[0].capitalize(), "Otherword")
+                ok_r, err_r = verify_compositional_chat(t, no_req)
+                assert not ok_r
+                assert err_r is not None
+                assert err_r.startswith("missing_required_word:")
+            forb = cast("list[str]", c.get("forbidden_words", []))
+            if forb:
+                bad_f, _ = verify_compositional_chat(t, f"{golden} {forb[0]}")
+                assert not bad_f
+
+    assert saw_multiturn
+    assert saw_sentences
+    assert saw_kv
+    assert saw_numbered
+    assert saw_bullets
+    assert split_prompts["train"].isdisjoint(split_prompts["dev"])
+    assert split_prompts["train"].isdisjoint(split_prompts["locked"])
+    assert split_prompts["dev"].isdisjoint(split_prompts["locked"])
+
+    # 2. Broad Python code: all 6 categories, golden passes all tests, wrong mutation fails >=1, strictly split-disjoint!
+    seen_categories: set[str] = set()
+    bc_prompts: dict[str, set[str]] = {"train": set(), "dev": set(), "locked": set()}
+    for sp in ("train", "dev", "locked"):
+        for s in range(72):
+            t = make_broad_code(seed=2000 + s, split=sp)
+            assert t.domain == "code"
+            assert t.private_key["language"] == "python"
+            seen_categories.add(str(t.private_key["category"]))
+            bc_prompts[sp].add(t.prompt_turns[0].content)
+            fn_name = str(t.private_key["function_name"])
+            g_src = str(t.private_key["golden_solution"])
+            w_src = str(t.private_key["wrong_mutation"])
+            ns_g: dict[str, object] = {}
+            ns_w: dict[str, object] = {}
+            exec(g_src, ns_g)  # noqa: S102
+            exec(w_src, ns_w)  # noqa: S102
+            g_fn = ns_g[fn_name]
+            w_fn = ns_w[fn_name]
+            assert callable(g_fn)
+            assert callable(w_fn)
+            diffs = 0
+            for case in cast("list[dict[str, object]]", t.private_key["cases"]):
+                args = cast("list[object]", case["args"])
+                exp = case["expected"]
+                assert g_fn(*args) == exp
+                if w_fn(*args) != exp:
+                    diffs += 1
+            assert diffs >= 1, f"Wrong mutation matched golden on {t.task_id} ({fn_name})"
+
+    assert seen_categories == {"strings", "dicts", "sliding_window", "sorting_dedup", "boundary_loops", "debugging"}
+    assert bc_prompts["train"].isdisjoint(bc_prompts["dev"])
+    assert bc_prompts["train"].isdisjoint(bc_prompts["locked"])
+    assert bc_prompts["dev"].isdisjoint(bc_prompts["locked"])
+
+    # 3. Frozen eval exclusions cover expanded broad_code (via make_unique_broad_code_panel) & compositional_chat panels!
+    excls = build_frozen_eval_exclusions(tok, seed=42, cases_per_domain=4, grounded_budgets=(256,))
+    eval_splits: tuple[tuple[Literal["dev", "locked"], int], ...] = (
+        ("dev", 5_000_000),
+        ("locked", 9_000_000),
+    )
+    for sp, ns_base in eval_splits:
+        bc_panel = make_unique_broad_code_panel(ns_base + EXPANDED_BROAD_CODE_SEED_OFFSET, 42, 4, split=sp)
+        bc = bc_panel[2]
+        cc = make_compositional_chat(ns_base + EXPANDED_COMP_CHAT_SEED_OFFSET + 42 * 10_000 + 2, split=sp)
+        assert task_prompt_fingerprint(bc) in excls
+        assert task_prompt_fingerprint(cc) in excls
+
+
+def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """Verify balanced mixed-2K packing, intermediate checkpoint mix, zero repetition, resolve_steps, pref_pairs=0, and local caps."""
+    import json  # noqa: PLC0415
+
+    from aro.data.posttrain_data import BucketStats  # noqa: PLC0415
+    from tools.modal_build_posttrain import (  # noqa: PLC0415
+        build_posttrain_release,
+        validate_production_release,
+    )
+
+    tok = _tiny_v5_tokenizer()
+
+    # Build a synthetic multi-domain dataset with both sparse (short answer, long prompt) and dense (long answer) records.
+    rows: list[PostTrainRow] = []
+    for i in range(160):
+        dom = ("chat", "code", "math", "tools")[i % 4]
+        src = f"hf_{dom}"
+        if (i // 4) % 2 == 0:
+            # Sparse: longer prompt, short answer.
+            user_txt = f"{dom} prompt {i}: " + ("context detail " * 14)
+            asst_txt = f"Short answer {i}."
+        else:
+            # Dense: short prompt, longer answer.
+            user_txt = f"{dom} dense prompt {i}."
+            asst_txt = f"Detailed step-by-step response {i}: " + ("important explanation " * 18)
+        conv = ChatConversation(turns=(ChatTurn("user", user_txt), ChatTurn("assistant", asst_txt)))
+        rows.append(PostTrainRow(f"r_{i}", f"g_{i}", dom, src, conv))
+
+    out_dir = tmp_path / "balanced_2k"
+    recipe = PostTrainBuildRecipe(
+        build_id="pt_bal_2k",
+        buckets=(512,),
+        seed=42,
+        batch_positions=2048,  # 4 windows per update
+        balance_block_updates=4,
+    )
+    man = build_shards(rows, recipe, tok, out_dir)
+    assert verify_build(out_dir) == man
+    assert man.total_records == 160
+    assert man.local_records == 0
+    assert man.local_scored_tokens == 0
+    assert sum(man.scored_tokens_by_source.values()) == sum(man.domain_scored_tokens.values())
+    assert len(man.update_scored_tokens) >= 4
+
+    # Zero unintended record repetition across all packed windows!
+    seen_rids: list[str] = []
+    for line in (out_dir / "sft_L512" / "meta.jsonl").read_text(encoding="utf-8").splitlines():
+        m = cast("dict[str, object]", json.loads(line))
+        seen_rids.extend(cast("list[str]", m["record_ids"]))
+    assert len(seen_rids) == len(set(seen_rids)) == 160
+
+    # Per-update scored-token density is tightly balanced across updates!
+    upd_sc = man.update_scored_tokens
+    mean_u = sum(upd_sc) / float(len(upd_sc))
+    assert min(upd_sc) >= mean_u * 0.75
+    assert max(upd_sc) <= mean_u * 1.25
+
+    # Intermediate checkpoint (50% of updates) has representative domain mix across all 4 domains!
+    half_steps = len(upd_sc) // 2
+    half_stats = scheduled_prefix_stats(
+        man, out_dir, total_steps=half_steps, batch_positions=2048, world_size=1, allow_wrap=False
+    )
+    half_shares = cast("dict[str, float]", half_stats["domain_shares"])
+    assert set(half_shares.keys()) == {"chat", "code", "math", "tools"}
+    for d in ("chat", "code", "math", "tools"):
+        assert 0.12 <= half_shares[d] <= 0.40
+
+    # resolve_steps_for_scored_target resolves exact cumulative step count over complete batches (both non-wrap and wrap)!
+    target_sc = sum(upd_sc[:half_steps])
+    resolved = resolve_steps_for_scored_target(man, out_dir, target_sc, 2048, 1, 512, allow_wrap=False)
+    assert resolved == half_steps
+    resolved_plus = resolve_steps_for_scored_target(man, out_dir, target_sc + 1, 2048, 1, 512, allow_wrap=False)
+    assert resolved_plus == half_steps + 1
+    wrapped_steps = resolve_steps_for_scored_target(man, out_dir, sum(upd_sc) * 2, 2048, 1, 512, allow_wrap=True)
+    assert wrapped_steps >= len(upd_sc) * 2
+    with pytest.raises(ValueError, match="Insufficient SFT scored tokens"):
+        _ = resolve_steps_for_scored_target(
+            man, out_dir, sum(upd_sc) + 10_000, 2048, 1, 512, allow_wrap=False
+        )
+    with pytest.raises(ValueError, match="positive"):
+        _ = resolve_steps_for_scored_target(man, out_dir, 0, 2048, 1, 512)
+    with pytest.raises(ValueError, match="No occupied SFT bucket"):
+        _ = resolve_steps_for_scored_target(man, out_dir, 100, 100, 1, 512)
+    with pytest.raises(ValueError, match="requires occupied >=4096"):
+        _ = resolve_steps_for_scored_target(man, out_dir, 100, 2048, 1, 512, long_fraction=0.125, allow_wrap=False)
+
+    # Multi-bucket build exercises multi-bucket `update_scored_tokens` and `long_fraction > 0` resolution!
+    mb_dir = tmp_path / "multi_bucket_res"
+    mb_rows: list[PostTrainRow] = []
+    for i in range(160):
+        c_short = ChatConversation(turns=(ChatTurn("user", f"Short {i}"), ChatTurn("assistant", f"Ans {i} " * 12)))
+        mb_rows.append(PostTrainRow(f"s_{i}", f"gs_{i}", "chat", "hf_chat", c_short))
+    for i in range(6):
+        c_long = ChatConversation(
+            turns=(
+                ChatTurn("user", f"Long doc {i}: " + ("clause text " * 220)),
+                ChatTurn("assistant", f"Grounded summary {i}: " + ("evidence detail " * 30)),
+            )
+        )
+        mb_rows.append(PostTrainRow(f"l_{i}", f"gl_{i}", "grounded", "hf_grounded", c_long))
+    mb_man = build_shards(
+        mb_rows,
+        PostTrainBuildRecipe("pt_mb", buckets=(2048, 4096), batch_positions=4096, balance_block_updates=2),
+        tok,
+        mb_dir,
+    )
+    assert 2048 in mb_man.buckets
+    assert 4096 in mb_man.buckets
+    assert len(mb_man.update_scored_tokens) >= 2
+    mb_steps = resolve_steps_for_scored_target(
+        mb_man, mb_dir, 100, 4096, 1, 4096, long_fraction=0.5, allow_wrap=False
+    )
+    assert mb_steps >= 1
+
+    # SFT-only build (`pref_pairs=0`) skips preference shards cleanly and passes validation!
+    tok_file = tmp_path / "tok_sft_only.json"
+    tok.save(str(tok_file))
+    pref_sources_touched: list[str] = []
+
+    def _sft_only_hf(spec: SourceSpec) -> list[dict[str, object]]:  # noqa: PLR0911
+        if spec.domain == "preference":
+            pref_sources_touched.append(spec.name)
+            return []
+        if spec.name in {
+            "smoltalk2_magpie",
+            "smoltalk2_everyday",
+            "smoltalk2_persona_if",
+            "smoltalk_constraints",
+            "smoltalk2_systemchats_nothink",
+            "smoltalk2_rewrite",
+            "smoltalk2_summarize",
+            "smoltalk2_table_gpt",
+        }:
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"SFT-only {spec.name} {i}"},
+                        {"role": "assistant", "content": f"Clear concise answer {i} for {spec.name}."},
+                    ]
+                }
+                for i in range(400)
+            ]
+        if spec.name in {"smoltalk2_system_think", "smoltalk2_multiturn_think"}:
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Think {spec.name} {i}?"},
+                        {"role": "assistant", "content": f"<think>Step {i}.</think>Done {i}."},
+                    ]
+                }
+                for i in range(200)
+            ]
+        if spec.name == "openthoughts3":
+            return [
+                {
+                    "conversations": [
+                        {"from": "human", "value": f"OT {i}?"},
+                        {"from": "gpt", "value": f"<think>Reason {i}.</think>Ans {i}."},
+                    ]
+                }
+                for i in range(200)
+            ]
+        if spec.name == "openmathinstruct2":
+            return [
+                {
+                    "problem": f"Compute {i + 2} * 5.",
+                    "generated_solution": f"Result is \\boxed{{{(i + 2) * 5}}}",
+                    "expected_answer": str((i + 2) * 5),
+                }
+                for i in range(250)
+            ]
+        if spec.name == "magicoder_oss":
+            langs = ("javascript", "typescript", "rust", "go", "java", "cpp", "python")
+            return [
+                {
+                    "problem": f"Helper {i}.",
+                    "solution": f"```{langs[i % len(langs)]}\n// {i}\nreturn {i};\n```",
+                }
+                for i in range(250)
+            ]
+        if spec.name == "opencodeinstruct":
+            return [
+                {
+                    "input": f"Write py_{i}(x).",
+                    "output": f"```python\ndef py_{i}(x: int) -> int:\n    return x + {i}\n```",
+                    "tests_execution_status": '["pass"]',
+                }
+                for i in range(250)
+            ]
+        if spec.name == "codefeedback":
+            return [
+                {
+                    "query": f"Write rust_{i}.",
+                    "answer": f"```rust\npub fn r_{i}(x: i64) -> i64 {{ x + {i} }}\n```",
+                    "resource": "code_alpaca",
+                    "lang": "rust",
+                }
+                for i in range(200)
+            ]
+        if spec.name == "smoltalk2_hermes":
+            return [
+                {
+                    "chat_template_kwargs": {
+                        "xml_tools": [
+                            {
+                                "name": "ping",
+                                "description": "Ping host",
+                                "parameters": {"type": "object", "properties": {"h": {"type": "string"}}},
+                            }
+                        ]
+                    },
+                    "messages": [
+                        {"role": "user", "content": f"Ping host-{i}."},
+                        {"role": "assistant", "content": f'<tool_call>{{"name": "ping", "arguments": {{"h": "host-{i}"}}}}</tool_call>'},
+                        {"role": "tool", "content": '<tool_response>{"ok": true}</tool_response>'},
+                        {"role": "assistant", "content": f"Host host-{i} is online."},
+                    ],
+                }
+                for i in range(200)
+            ]
+        if spec.name == "hotpotqa":
+            return [
+                {
+                    "id": f"hpo_{i}",
+                    "question": f"Who built site {i}?",
+                    "answer": f"Team-{i}",
+                    "supporting_facts": {"title": [f"Site {i}"], "sent_id": [0]},
+                    "context": {
+                        "title": [f"Site {i}"],
+                        "sentences": [[f"Site {i} was built by Team-{i}."]],
+                    },
+                }
+                for i in range(100)
+            ]
+        return []
+
+    sft_only_man, sft_only_rec = build_posttrain_release(
+        tier="lite",
+        build_id="pt_sft_only",
+        tokenizer_path=tok_file,
+        out_root=tmp_path,
+        is_fixture=False,
+        hf_loader=_sft_only_hf,
+        sft_scored_tokens=16_000,
+        pref_pairs=0,
+        eval_exclusion_cases=4,
+    )
+    assert sft_only_man.pref_pairs == 0
+    assert pref_sources_touched == []
+    assert not (tmp_path / "posttrain" / "data" / "pt_sft_only" / "pref_L2048").exists()
+    assert sft_only_rec["pref_pairs_target"] == 0
+
+    # Synthetic cap enforcement rejects >10% local scored share AND >25% local record share!
+    v2_domains = {"chat": 3800, "code": 3100, "reasoning": 1000, "math": 1200, "tools": 500, "grounded": 400}
+    bad_local_scored = PostTrainManifest(
+        "bad_loc_sc",
+        "t",
+        {2048: BucketStats(2048, 32_768, 67_108_864, 67_108_864, 1.0, 10_000, "", "", "")},
+        v2_domains,
+        100,
+        0,
+        0,
+        0,
+        0,
+        2048,
+        "",
+        "",
+        "",
+        scored_tokens_by_source={"local_chat": 1_500, "smoltalk2": 8_500},  # 15% > 10%
+        local_records=10,
+        total_records=100,
+    )
+    with pytest.raises(ValueError, match="local scored-token share"):
+        _ = validate_production_release(bad_local_scored, tier="lite", min_pref_pairs=0)
+
+    bad_local_recs = PostTrainManifest(
+        "bad_loc_rec",
+        "t",
+        {2048: BucketStats(2048, 32_768, 67_108_864, 67_108_864, 1.0, 10_000, "", "", "")},
+        v2_domains,
+        100,
+        0,
+        0,
+        0,
+        0,
+        2048,
+        "",
+        "",
+        "",
+        scored_tokens_by_source={"local_chat": 500, "smoltalk2": 9_500},  # 5% <= 10%
+        local_records=30,  # 30% > 25%
+        total_records=100,
+    )
+    with pytest.raises(ValueError, match="local record share"):
+        _ = validate_production_release(bad_local_recs, tier="lite", min_pref_pairs=0)
+
+    # Concise Python share validation rejects <25% concise Python share!
+    bad_concise_py = PostTrainManifest(
+        "bad_concise_py",
+        "t",
+        {2048: BucketStats(2048, 32_768, 67_108_864, 67_108_864, 1.0, 10_000, "", "", "")},
+        v2_domains,
+        100,
+        0,
+        0,
+        0,
+        0,
+        2048,
+        "",
+        "",
+        "",
+        code_lang_scored_tokens={"python": 2_000},
+        scored_tokens_by_source={"local_chat": 400, "smoltalk2": 9_600},
+        local_records=10,
+        total_records=100,
+        concise_python_scored_tokens=300,  # 15% < 25%
+    )
+    with pytest.raises(ValueError, match="concise Python share"):
+        _ = validate_production_release(bad_concise_py, tier="lite", min_pref_pairs=0)
+
+
+def test_compositional_chat_verifier_rejects_each_constraint_violation() -> None:
+    """`verify_compositional_chat` fails closed on line count, list count, kv count, paragraph/sentence, and missing fact."""
+    from aro.data.chat_format import ChatTurn  # noqa: PLC0415
+    from aro.data.posttrain_tasks import Task, verify_compositional_chat  # noqa: PLC0415
+
+    def _task(constraints: dict[str, JsonValue]) -> Task:
+        return Task(
+            task_id="t",
+            group_id="g",
+            domain="chat",
+            prompt_turns=(ChatTurn(role="user", content="test"),),
+            private_key={"family": "test", "constraints": constraints, "canonical_key": "k"},
+            max_new_tokens=64,
+        )
+
+    assert verify_compositional_chat(_task({"exact_lines": 3}), "a\nb") == (False, "wrong_line_count")
+    assert verify_compositional_chat(
+        _task({"list_kind": "bullet", "list_start_line": 1, "list_count": 2, "bullet_prefix": "- "}),
+        "HDR\n- one",
+    ) == (False, "too_few_list_items")
+    assert verify_compositional_chat(
+        _task({"list_kind": "kv", "list_start_line": 0, "list_count": 2, "kv_keys": ["K1"]}),
+        "K1: a\nK2: b",
+    ) == (False, "kv_key_count_mismatch")
+    assert verify_compositional_chat(_task({"exact_sentences": 2}), "Line one.\nLine two.") == (
+        False,
+        "not_single_paragraph",
+    )
+    assert verify_compositional_chat(_task({"exact_sentences": 2}), "One. Two.") == (
+        False,
+        "degenerate_sentence",
+    )
+    assert verify_compositional_chat(_task({"must_contain_facts": ["alpha-9"]}), "Missing fact.") == (
+        False,
+        "missing_fact:alpha-9",
+    )
+    assert verify_compositional_chat(_task({"list_kind": "other", "list_start_line": 0, "list_count": 1}), "ok") == (
+        True,
+        None,
+    )
+
+
+def test_resolve_steps_for_scored_target_edge_cases(tmp_path: Path) -> None:
+    """`resolve_steps_for_scored_target` handles wrap doubling, missing long buckets, and insufficient batch capacity."""
+    from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
+    from aro.data.posttrain_data import (  # noqa: PLC0415
+        PostTrainBuildRecipe,
+        PostTrainRow,
+        build_shards,
+        resolve_steps_for_scored_target,
+    )
+
+    tok = _tiny_v5_tokenizer()
+    rows = [
+        PostTrainRow(
+            f"r{i}",
+            f"g{i}",
+            "chat",
+            "smol",
+            ChatConversation(
+                turns=(ChatTurn(role="user", content=f"Compute {i} + 4"), ChatTurn(role="assistant", content=f"{i + 4}"))
+            ),
+        )
+        for i in range(6)
+    ]
+    b_dir = tmp_path / "b_edge"
+    man = build_shards(
+        rows,
+        PostTrainBuildRecipe("b_edge", buckets=(512,), batch_positions=1024),
+        tok,
+        b_dir,
+        is_fixture=True,
+    )
+    # Wrapping doubles `hi` cleanly for large targets (`target_scored_tokens` far above initial estimate).
+    steps_wrap = resolve_steps_for_scored_target(man, b_dir, 50_000, batch_positions=1024, world_size=1, allow_wrap=True)
+    assert steps_wrap > 10
+    with pytest.raises(ValueError, match="must be positive"):
+        _ = resolve_steps_for_scored_target(man, b_dir, 0, batch_positions=1024, world_size=1)
+    # Requesting long_fraction without >=4096 buckets fails closed.
+    with pytest.raises(ValueError, match=">=4096"):
+        _ = resolve_steps_for_scored_target(
+            man, b_dir, 1, batch_positions=1024, world_size=1, long_fraction=0.25, allow_wrap=False
+        )
+    # Batch larger than total available windows fails closed.
+    with pytest.raises(ValueError, match="Insufficient complete SFT"):
+        _ = resolve_steps_for_scored_target(man, b_dir, 1, batch_positions=65_536, world_size=1, allow_wrap=False)
+    # Exceeding available scored tokens without wrap fails closed.
+    with pytest.raises(ValueError, match="Insufficient SFT scored tokens"):
+        _ = resolve_steps_for_scored_target(man, b_dir, 99_999, batch_positions=512, world_size=1, allow_wrap=False)
+    # `adapt_hotpotqa` rejects mismatched context arrays cleanly.
+    from aro.data.posttrain_sources import adapt_hotpotqa  # noqa: PLC0415
+
+    assert (
+        adapt_hotpotqa(
+            {
+                "question": "Who?",
+                "answer": "Bob",
+                "context": {"title": ["A"], "sentences": []},
+                "supporting_facts": {"title": ["A"], "sent_id": [0]},
+            }
+        )
+        is None
+    )
+
+
+def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepack_deficit(  # noqa: PLR0914, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify unique broad_code panels, fact-faithful split-disjoint chat, concise Python conversion, and pre-packing deficit guard."""
+    import ast  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    # 1. P1 #8a: make_unique_broad_code_panel yields 32/32 unique dev and 128/128 unique locked with ZERO overlap!
+    dev_panel = make_unique_broad_code_panel(5_000_000 + mbp.EXPANDED_BROAD_CODE_SEED_OFFSET, 42, 32, split="dev")
+    locked_panel = make_unique_broad_code_panel(9_000_000 + mbp.EXPANDED_BROAD_CODE_SEED_OFFSET, 42, 128, split="locked")
+    dev_prompts = {t.prompt_turns[0].content for t in dev_panel}
+    locked_prompts = {t.prompt_turns[0].content for t in locked_panel}
+    dev_canons = {str(t.private_key["canonical_key"]) for t in dev_panel}
+    locked_canons = {str(t.private_key["canonical_key"]) for t in locked_panel}
+    dev_groups = {t.group_id for t in dev_panel}
+    locked_groups = {t.group_id for t in locked_panel}
+    assert len(dev_prompts) == 32
+    assert len(dev_canons) == 32
+    assert len(dev_groups) == 32
+    assert len(locked_prompts) == 128
+    assert len(locked_canons) == 128
+    assert len(locked_groups) == 128
+    assert dev_prompts.isdisjoint(locked_prompts)
+    assert dev_canons.isdisjoint(locked_canons)
+    # Every task's golden solution passes all cases and wrong_mutation fails >= 1 case.
+    for t in (*dev_panel[:12], *locked_panel[:12]):
+        fn_name = str(t.private_key["function_name"])
+        ns_g: dict[str, object] = {}
+        ns_w: dict[str, object] = {}
+        exec(str(t.private_key["golden_solution"]), ns_g)  # noqa: S102
+        exec(str(t.private_key["wrong_mutation"]), ns_w)  # noqa: S102
+        g_fn = ns_g[fn_name]
+        w_fn = ns_w[fn_name]
+        assert callable(g_fn)
+        assert callable(w_fn)
+        diffs = 0
+        for case in cast("list[dict[str, object]]", t.private_key["cases"]):
+            args = cast("list[object]", case["args"])
+            exp = case["expected"]
+            assert g_fn(*args) == exp
+            if w_fn(*args) != exp:
+                diffs += 1
+        assert diffs >= 1
+
+    # 2. P1 #8b: make_compositional_chat has ZERO fabricated facts and strictly split-disjoint families!
+    families_by_split: dict[str, set[str]] = {"train": set(), "dev": set(), "locked": set()}
+    for sp in ("train", "dev", "locked"):
+        for s in range(100):
+            t = make_compositional_chat(seed=42 + s, split=sp)
+            assert t.reference_conversation is not None
+            families_by_split[sp].add(str(t.private_key["family"]))
+            golden = t.reference_conversation.turns[-1].content
+            first_user = t.prompt_turns[0].content
+            assert "backup routing" not in golden.lower()
+            assert "inspection" not in golden.lower()
+            assert "headroom" not in golden.lower()
+            assert "percent" not in golden.lower()
+            # Every number mentioned in golden (other than header tag or numbered list index) must appear in the Facts block!
+            facts_part = first_user.split("\n\n", 1)[0]
+            constraints = cast("dict[str, object]", t.private_key["constraints"])
+            hdr = str(constraints.get("first_line", ""))
+            for ln in golden.splitlines():
+                if hdr and ln == hdr:
+                    continue
+                body_ln = ln
+                if constraints.get("list_kind") == "numbered":
+                    body_ln = ln.split(". ", 1)[1]
+                for tok_num in [tok_s for tok_s in body_ln.replace(".", "").split() if tok_s.isdigit()]:
+                    assert tok_num in facts_part, f"Unstated number {tok_num!r} in golden {golden!r} vs {facts_part!r}"
+    assert families_by_split["train"].isdisjoint(families_by_split["dev"])
+    assert families_by_split["train"].isdisjoint(families_by_split["locked"])
+    assert families_by_split["dev"].isdisjoint(families_by_split["locked"])
+    assert len(families_by_split["train"]) == 6
+    assert len(families_by_split["dev"]) == 4
+    assert len(families_by_split["locked"]) == 4
+
+    # 3. P1 #2: make_concise_python_conversation strips unsolicited Sphinx/module/class docstrings & prose, keeps comments & syntax, skips explicit doc requests!
+    verbose_py = ChatConversation(
+        turns=(
+            ChatTurn("user", "Write a Python function sum_even(nums) returning the sum of even integers."),
+            ChatTurn(
+                "assistant",
+                "Sure! Here is a clean solution:\n"
+                + "```python\n"
+                + '"""Module docstring."""\n\n'
+                + "def sum_even(nums: list[int]) -> int:\n"
+                + '    """Sum even numbers.\n\n'
+                + "    :param nums: list of integers\n"
+                + "    :return: sum of even integers\n"
+                + '    """\n\n'
+                + "    # Filter evens.\n"
+                + "    return sum(x for x in nums if x % 2 == 0)\n"
+                + "```\n"
+                + "This runs in O(n) time and O(1) auxiliary space.",
+            ),
+        )
+    )
+    concise = make_concise_python_conversation(verbose_py)
+    assert concise is not None
+    assert is_concise_code_conversation(concise) is True
+    reply = concise.turns[-1].content
+    assert reply.startswith("```python\n")
+    assert reply.endswith("\n```")
+    assert ":param" not in reply
+    assert '"""' not in reply
+    assert "# Filter evens." in reply
+    assert "Sure!" not in reply
+    extracted_src = reply.removeprefix("```python\n").removesuffix("\n```")
+    _ = ast.parse(extracted_src)
+
+    # Skips conversion when user explicitly asks for docstrings, documentation, or explanation!
+    for doc_prompt in (
+        "Write sum_even(nums) with Sphinx docstrings.",
+        "Implement sum_even(nums) and explain how it works step-by-step.",
+        "Document the function sum_even(nums) cleanly.",
+    ):
+        req_doc_conv = ChatConversation(
+            turns=(ChatTurn("user", doc_prompt), verbose_py.turns[-1])
+        )
+        assert make_concise_python_conversation(req_doc_conv) is None
+
+    # Rejects think/tool turns, invalid Python syntax, non-Python fences, multiple fences, overly long code, and stub-only docstrings.
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\nx = 1\n```", think="t")))
+        )
+        is None
+    )
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\n   \n```")))
+        )
+        is None
+    )
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", '```python\ndef f(): """doc"""; return 1\n```')))
+        )
+        is None
+    )
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", '```python\ndef f():\n    x = 1; """doc"""\n    return x\n```')))
+        )
+        is None
+    )
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", '```python\ndef f():\n    """doc"""  # keep\n    return 1\n```')))
+        )
+        is None
+    )
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(
+                turns=(
+                    ChatTurn("user", "Q"),
+                    ChatTurn("assistant", "```python\nx = '" + ("a" * 1_205) + "'\n```"),
+                )
+            )
+        )
+        is None
+    )
+    assert make_concise_python_conversation(
+        ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\ndef broken(:\n```")))
+    ) is None
+    assert make_concise_python_conversation(
+        ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```javascript\nconst x = 1;\n```")))
+    ) is None
+    assert make_concise_python_conversation(
+        ChatConversation(
+            turns=(
+                ChatTurn("user", "Q"),
+                ChatTurn("assistant", "```python\nx = 1\n```\n```python\ny = 2\n```"),
+            )
+        )
+    ) is None
+    assert make_concise_python_conversation(
+        ChatConversation(
+            turns=(
+                ChatTurn("user", "Q"),
+                ChatTurn("assistant", "```python\n" + "\n".join(f"x_{i} = {i}" for i in range(40)) + "\n```"),
+            )
+        )
+    ) is None
+    assert make_concise_python_conversation(
+        ChatConversation(
+            turns=(
+                ChatTurn("user", "Q"),
+                ChatTurn("assistant", '```python\ndef stub():\n    """only doc"""\n```'),
+            )
+        )
+    ) is None
+
+    # 4. P0 #1: Unrecoverable ingestion deficit fails closed BEFORE packing (build_shards is never called)!
+    tok = _tiny_v5_tokenizer()
+    tok_file = tmp_path / "tok_deficit.json"
+    tok.save(str(tok_file))
+
+    pack_called = False
+
+    def _forbid_build_shards(*_args: object, **_kwargs: object) -> object:
+        nonlocal pack_called
+        pack_called = True
+        raise AssertionError("build_shards must not be called on unrecoverable deficit")
+
+    monkeypatch.setattr(mbp, "build_shards", _forbid_build_shards)
+
+    def _deficit_tools_loader(spec: SourceSpec) -> list[dict[str, object]]:  # noqa: PLR0911
+        if spec.domain == "tools":
+            return []  # Unrecoverable tools deficit!
+        if spec.domain == "chat":
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Chat {spec.name} {i}"},
+                        {"role": "assistant", "content": f"Concise answer {i} for {spec.name}."},
+                    ]
+                }
+                for i in range(200)
+            ]
+        if spec.name in {"smoltalk2_system_think", "smoltalk2_multiturn_think"}:
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Reason {spec.name} {i}"},
+                        {"role": "assistant", "content": f"<think>Step {i}</think>Done {i}."},
+                    ]
+                }
+                for i in range(100)
+            ]
+        if spec.name == "openthoughts3":
+            return [
+                {
+                    "conversations": [
+                        {"from": "human", "value": f"OT {i}"},
+                        {"from": "gpt", "value": f"<think>Think {i}</think>Result {i}."},
+                    ]
+                }
+                for i in range(100)
+            ]
+        if spec.name == "openmathinstruct2":
+            return [
+                {
+                    "problem": f"Compute {i} + 1.",
+                    "generated_solution": f"Answer is \\boxed{{{i + 1}}}",
+                    "expected_answer": str(i + 1),
+                }
+                for i in range(150)
+            ]
+        if spec.name == "opencodeinstruct":
+            return [
+                {
+                    "input": f"Write f_{i}(x).",
+                    "output": f"```python\ndef f_{i}(x: int) -> int:\n    return x + {i}\n```",
+                    "tests_execution_status": '["pass"]',
+                }
+                for i in range(150)
+            ]
+        if spec.name == "magicoder_oss":
+            return [
+                {"problem": f"Helper {i}", "solution": f"```rust\npub fn h_{i}(x: i64) -> i64 {{ x + {i} }}\n```"}
+                for i in range(150)
+            ]
+        if spec.name == "codefeedback":
+            return [
+                {
+                    "query": f"CF {i}",
+                    "answer": f"```go\nfunc g_{i}(x int) int {{ return x + {i} }}\n```",
+                    "resource": "code_alpaca",
+                    "lang": "go",
+                }
+                for i in range(100)
+            ]
+        if spec.name == "smoltalk2_table_gpt":
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Table {i}"},
+                        {"role": "assistant", "content": f"Table result {i}."},
+                    ]
+                }
+                for i in range(100)
+            ]
+        return []
+
+    with pytest.raises(ValueError, match="Unrecoverable SFT ingestion deficit before packing"):
+        _ = mbp.build_posttrain_release(
+            tier="lite",
+            build_id="pt_deficit_fail",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            hf_loader=_deficit_tools_loader,
+            sft_scored_tokens=8_000,
+            pref_pairs=0,
+            eval_exclusion_cases=4,
+        )
+    assert pack_called is False
+
+    # Compact PostTrainRow validation: missing user_fp/tokens fails closed, compact firewall & bytes-mask counting work!
+    from array import array  # noqa: PLC0415
+
+    import aro.data.posttrain_data as pd_mod  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="Compact PostTrainRow"):
+        _ = build_shards(
+            [PostTrainRow("bad_compact", "g0", "chat", "hf", conversation=None)],
+            PostTrainBuildRecipe("pt_bad_compact", buckets=(128,)),
+            tok,
+            tmp_path / "bad_compact",
+        )
+    c_rec = render_training_record(
+        tok,
+        ChatConversation(turns=(ChatTurn("user", "Compact ok"), ChatTurn("assistant", "Yes."))),
+    )
+    compact_ok = PostTrainRow(
+        "c_ok",
+        "g_ok",
+        "chat",
+        "hf",
+        conversation=None,
+        body_ids=array("H", c_rec.record.body_ids),
+        assistant_action_mask=bytes(1 if m else 0 for m in c_rec.assistant_action_mask),
+        user_fp=normalize_fingerprint("Compact ok"),
+    )
+    compact_fw = PostTrainRow(
+        "c_fw",
+        "g_fw",
+        "chat",
+        "hf",
+        conversation=None,
+        body_ids=array("H", c_rec.record.body_ids),
+        assistant_action_mask=bytes(1 if m else 0 for m in c_rec.assistant_action_mask),
+        user_fp=normalize_fingerprint("Blocked compact"),
+    )
+    man_compact = build_shards(
+        [compact_ok, compact_fw],
+        PostTrainBuildRecipe(
+            "pt_compact",
+            buckets=(128,),
+            firewall_fingerprints=frozenset({normalize_fingerprint("Blocked compact")}),
+        ),
+        tok,
+        tmp_path / "compact_build",
+    )
+    assert man_compact.dropped_firewall == 1
+    assert man_compact.total_records == 1
+    # Exercise multi-item BFD open-bin remainder helper & long-prose / overlength concise guards.
+    assert pd_mod._bfd_open_bin_remainders([60, 40, 28, 128], 128) == [0, 0]  # pyright: ignore[reportPrivateUsage]
+    assert is_concise_code_conversation(
+        ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "x" * 130 + "\n```python\nx=1\n```")))
+    ) is False
+    assert is_concise_code_conversation(
+        ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\nx = '" + "a" * 1450 + "'\n```")))
+    ) is False
+
+
+def test_round2_converted_python_final_content_holdout_routing() -> None:
+    """Converted concise Python rows whose final content routes outside train are quarantined and replenished."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+    from aro.data.sota_corpus import ExactDocDeduplicator  # noqa: PLC0415
+    from aro.data.v5_recipe import route_v5_group_split  # noqa: PLC0415
+    from aro.data.v5_stage_helpers import conv_firewall_text  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+
+    def _verbose_oci_row(idx: int) -> dict[str, object]:
+        return {
+            "input": f"Implement helper_{idx}(x) returning x + {idx}.",
+            "output": (
+                f"Here is a documented solution:\n"
+                f"```python\ndef helper_{idx}(x: int) -> int:\n"
+                f'    """Return x shifted by {idx}.\n    :param x: integer input\n    :return: shifted result\n    """\n'
+                f"    return x + {idx}\n```\nThis runs in constant time."
+            ),
+            "tests_execution_status": '["pass", "pass"]',
+        }
+
+    bad_row: dict[str, object] | None = None
+    bad_prompt = ""
+    good_rows: list[dict[str, object]] = []
+    for idx in range(5_000):
+        raw = _verbose_oci_row(idx)
+        adapted = adapt_code(raw, source_name="opencodeinstruct")
+        assert adapted is not None
+        orig_conv, _ = adapted
+        orig_digest = ExactDocDeduplicator.content_digest(conv_firewall_text(orig_conv), preserve_code_format=False)
+        if route_v5_group_split(orig_digest, is_capability=True) != "train":
+            continue
+        concise_conv = make_concise_python_conversation(orig_conv)
+        assert concise_conv is not None
+        concise_digest = ExactDocDeduplicator.content_digest(
+            conv_firewall_text(concise_conv), preserve_code_format=False
+        )
+        concise_split = route_v5_group_split(concise_digest, is_capability=True)
+        if concise_split != "train" and bad_row is None:
+            bad_row = raw
+            bad_prompt = str(raw["input"])
+        elif concise_split == "train" and len(good_rows) < 25:
+            good_rows.append(raw)
+        if bad_row is not None and len(good_rows) >= 25:
+            break
+    assert bad_row is not None, "Failed to find verbose Python row whose converted form routes outside train"
+
+    def _converted_holdout_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        return [bad_row, *good_rows] if spec.name == "opencodeinstruct" else []
+
+    oci_rows, _, _, oci_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"opencodeinstruct": 250},
+        max_sft_bucket=1024,
+        target_pref_pairs=0,
+        loader=_converted_holdout_loader,
+        shuffle_buffer_size=1,
+    )
+    oci_rejected = cast("dict[str, int]", oci_stats["opencodeinstruct"]["rejected"])
+    assert oci_rejected.get("firewall_or_holdout", 0) >= 1
+    assert sum(sum(1 for m in (r.assistant_action_mask or ()) if m) for r in oci_rows) >= 250
+    for r in oci_rows:
+        assert r.conversation is not None
+        assert r.conversation.turns[0].content != bad_prompt
+        assert mbp.passes_v5_firewall_and_holdout(r.conversation, None) is True
+
+
+def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(tmp_path: Path) -> None:
+    """Reusing an existing build ID fails closed if requested scored tokens or preference pairs exceed the release."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    tok_file = tmp_path / "tok_reuse.json"
+    tok.save(str(tok_file))
+    extra_rows: list[PostTrainRow] = []
+    for i in range(28):
+        for dom in ("chat", "code", "reasoning", "math", "grounded"):
+            conv = ChatConversation(
+                turns=(
+                    ChatTurn("user", f"Reuse prompt {dom} {i}."),
+                    ChatTurn("assistant", f"Detailed accurate response for {dom} item {i}: " + ("token " * 12)),
+                )
+            )
+            extra_rows.append(PostTrainRow(f"re_{dom}_{i}", f"rg_{dom}_{i}", dom, f"hf_{dom}", conv))
+        tool_conv = ChatConversation(
+            turns=(
+                ChatTurn(
+                    "system",
+                    "Use tools when needed.",
+                    tools=(
+                        ToolDeclaration(
+                            "lookup",
+                            "Lookup metric",
+                            {"type": "object", "properties": {"id": {"type": "integer"}}},
+                        ),
+                    ),
+                ),
+                ChatTurn("user", f"Lookup metric {i}."),
+                ChatTurn("assistant", "", tool_calls=(ToolCall(f"c_{i}", "lookup", {"id": i}),)),
+                ChatTurn("tool", "", tool_responses=(ToolResponse(f"c_{i}", "lookup", {"value": i + 7}),)),
+                ChatTurn("assistant", f"The metric {i} value is {i + 7} " + ("detail " * 8)),
+            ),
+        )
+        extra_rows.append(
+            PostTrainRow(
+                f"re_tools_{i}",
+                f"rg_tools_{i}",
+                "tools",
+                "hf_tools",
+                tool_conv,
+                is_closed_tool_loop=True,
+            )
+        )
+
+    base_man, base_rec = mbp.build_posttrain_release(
+        tier="lite",
+        build_id="pt_reuse_guard",
+        tokenizer_path=tok_file,
+        out_root=tmp_path,
+        extra_rows=extra_rows,
+        local_count_per_domain=0,
+        is_fixture=False,
+        sft_scored_tokens=4_000,
+        pref_pairs=0,
+        eval_exclusion_cases=0,
+        enforce_domain_shares=False,
+    )
+    assert base_rec["reused"] is False
+    assert base_man.pref_pairs == 0
+
+    reused_man, reused_rec = mbp.build_posttrain_release(
+        tier="lite",
+        build_id="pt_reuse_guard",
+        tokenizer_path=tok_file,
+        out_root=tmp_path,
+        is_fixture=False,
+        sft_scored_tokens=4_000,
+        pref_pairs=0,
+        enforce_domain_shares=False,
+    )
+    assert reused_rec["reused"] is True
+    assert reused_man == base_man
+
+    # Reusing a release built with relaxed shares under strict production share checks MUST fail!
+    with pytest.raises(ValueError, match="tolerance"):
+        _ = mbp.build_posttrain_release(
+            tier="lite",
+            build_id="pt_reuse_guard",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            sft_scored_tokens=4_000,
+            pref_pairs=0,
+            enforce_domain_shares=True,
+        )
+
+    # Reusing a 2048-only release with `include_long_buckets=True` MUST fail!
+    with pytest.raises(ValueError, match="bucket L=8192"):
+        _ = mbp.build_posttrain_release(
+            tier="lite",
+            build_id="pt_reuse_guard",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            include_long_buckets=True,
+            sft_scored_tokens=4_000,
+            pref_pairs=0,
+            enforce_domain_shares=False,
+        )
+
+    # Requesting more scored tokens than schedulable in complete batches MUST fail even when raw bucket total >= target!
+    raw_bucket_scored = sum(b.scored_tokens for b in base_man.buckets.values())
+    n_win = base_man.buckets[2048].num_windows
+    k_unaligned = max(c for c in range(2, raw_bucket_scored // 2048 + 1) if n_win % c != 0)
+    unschedulable_target = min(raw_bucket_scored, k_unaligned * 2048 + 2047)
+    assert unschedulable_target <= raw_bucket_scored
+    with pytest.raises(ValueError, match="complete batches"):
+        _ = mbp.build_posttrain_release(
+            tier="lite",
+            build_id="pt_reuse_guard",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            sft_scored_tokens=unschedulable_target,
+            pref_pairs=0,
+            enforce_domain_shares=False,
+        )
+
+    with pytest.raises(ValueError, match="SFT scored tokens"):
+        _ = mbp.build_posttrain_release(
+            tier="lite",
+            build_id="pt_reuse_guard",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            sft_scored_tokens=45_000_000,
+            pref_pairs=0,
+            enforce_domain_shares=False,
+        )
+    with pytest.raises(ValueError, match="SFT scored tokens"):
+        _ = mbp.build_posttrain_release(
+            tier="lite",
+            build_id="pt_reuse_guard",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            sft_scored_tokens=None,
+            pref_pairs=0,
+            enforce_domain_shares=False,
+        )
+    with pytest.raises(ValueError, match="preference pairs"):
+        _ = mbp.build_posttrain_release(
+            tier="lite",
+            build_id="pt_reuse_guard",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            sft_scored_tokens=4_000,
+            pref_pairs=2048,
+            enforce_domain_shares=False,
+        )
+    with pytest.raises(ValueError, match="preference pairs"):
+        _ = mbp.build_posttrain_release(
+            tier="lite",
+            build_id="pt_reuse_guard",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            sft_scored_tokens=4_000,
+            pref_pairs=None,
+            enforce_domain_shares=False,
+        )
+
+
+def test_round2_compositional_chat_verifier_enforces_zone_and_numeric_facts() -> None:
+    """Replacing the stated zone with 'Atlantis' (or mutating numeric facts) fails 100% of dev and locked cases."""
+    import re  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+    from aro.data.posttrain_tasks import Task  # noqa: PLC0415
+
+    zone_counts: dict[str, int] = {"dev": 0, "locked": 0}
+    panel_specs: tuple[tuple[Literal["dev", "locked"], int, int], ...] = (
+        ("dev", 5_000_000 + mbp.EXPANDED_COMP_CHAT_SEED_OFFSET, 32),
+        ("locked", 9_000_000 + mbp.EXPANDED_COMP_CHAT_SEED_OFFSET, 128),
+    )
+    for split, base_offset, count in panel_specs:
+        for i in range(count):
+            t = make_compositional_chat(base_offset + 42 * 10_000 + i, split=split)
+            assert t.reference_conversation is not None
+            golden = t.reference_conversation.turns[-1].content
+            assert verify_compositional_chat(t, golden) == (True, None)
+            facts_txt = t.prompt_turns[0].content.split("\n\n", 1)[0]
+            zone_m = re.search(r"^- Zone: (.+)$", facts_txt, flags=re.MULTILINE)
+            units_m = re.search(r"^- Units: (\d+)$", facts_txt, flags=re.MULTILINE)
+            lat_m = re.search(r"^- Latency: (\d+) ms$", facts_txt, flags=re.MULTILINE)
+            assert zone_m is not None
+            assert units_m is not None
+            assert lat_m is not None
+            zone_val = zone_m.group(1)
+            units_val = units_m.group(1)
+            lat_val = lat_m.group(1)
+            if re.search(rf"(?i)(?<!\w){re.escape(zone_val)}(?!\w)", golden) is not None:
+                zone_counts[split] += 1
+                bad_zone = re.sub(rf"(?i)(?<!\w){re.escape(zone_val)}(?!\w)", "Atlantis", golden)
+                assert bad_zone != golden
+                assert verify_compositional_chat(t, bad_zone) == (False, f"missing_fact:{zone_val}")
+            if re.search(rf"(?<!\w){re.escape(units_val)}(?!\w)", golden) is not None:
+                bad_units = re.sub(rf"(?<!\w){re.escape(units_val)}(?!\w)", "999", golden)
+                assert verify_compositional_chat(t, bad_units) == (False, f"missing_fact:{units_val}")
+            if re.search(rf"(?<!\w){re.escape(lat_val)}(?!\w)", golden) is not None:
+                bad_lat = re.sub(rf"(?<!\w){re.escape(lat_val)}(?!\w)", "888", golden)
+                assert verify_compositional_chat(t, bad_lat) == (False, f"missing_fact:{lat_val}")
+    assert zone_counts["dev"] >= 20
+    assert zone_counts["locked"] >= 100
+    # Numeric fact must not falsely match substring inside 4-digit header tag!
+    hdr_task = Task(
+        "t_hdr_num",
+        "g_hdr_num",
+        "chat",
+        (ChatTurn("user", "p"),),
+        {"constraints": {"must_contain_facts": ["42"]}},
+        32,
+    )
+    assert verify_compositional_chat(hdr_task, "AUDIT-4215\nUnits: 99") == (False, "missing_fact:42")
+
+
+def test_python_tool_tasks_split_disjoint_frozen_exclusions_and_local_allocation() -> None:
+    """`make_python_tool_task` is split-disjoint, unique in panels, frozen in exclusions, and allocated in local tools SFT."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+    from aro.data.posttrain_tasks import (  # noqa: PLC0415
+        make_python_tool_task,
+        make_unique_python_tool_panel,
+        task_prompt_fingerprint,
+    )
+
+    tok = _tiny_v5_tokenizer()
+    train_p = make_unique_python_tool_panel(10_000, 42, 16, split="train")
+    dev_p = make_unique_python_tool_panel(5_000_000 + mbp.EXPANDED_PYTHON_TOOL_SEED_OFFSET, 42, 16, split="dev")
+    locked_p = make_unique_python_tool_panel(9_000_000 + mbp.EXPANDED_PYTHON_TOOL_SEED_OFFSET, 42, 16, split="locked")
+
+    train_keys = {str(t.private_key["canonical_key"]) for t in train_p}
+    dev_keys = {str(t.private_key["canonical_key"]) for t in dev_p}
+    locked_keys = {str(t.private_key["canonical_key"]) for t in locked_p}
+    assert len(train_keys) == 16
+    assert len(dev_keys) == 16
+    assert len(locked_keys) == 16
+    assert not (train_keys & dev_keys)
+    assert not (train_keys & locked_keys)
+    assert not (dev_keys & locked_keys)
+
+    # Clean 1-turn and debug 2-turn traces both form closed tool loops.
+    clean_t = make_python_tool_task(7, split="train", include_debug_turn=False)
+    debug_t = make_python_tool_task(7, split="train", include_debug_turn=True)
+    assert clean_t.reference_conversation is not None
+    assert debug_t.reference_conversation is not None
+    assert len(clean_t.reference_conversation.turns) == 5
+    assert len(debug_t.reference_conversation.turns) == 7
+
+    # Frozen eval exclusions cover both dev and locked python tool panels.
+    excl = mbp.build_frozen_eval_exclusions(tok, seed=42, cases_per_domain=4, grounded_budgets=(256,))
+    for t in (*dev_p[:4], *locked_p[:4]):
+        assert task_prompt_fingerprint(t) in excl
+
+    # Local tool allocation emits BOTH `local_tools` (warehouse) and `local_python_tool` (run_python) closed loops.
+    rows, scored = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="tools",
+        target_scored_tokens=2_500,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=excl,
+        seen_sft_fps=set(),
+        compact=False,
+    )
+    assert scored >= 2_500
+    sources = {r.source for r in rows}
+    assert sources == {"local_tools", "local_python_tool"}
+    assert all(r.is_closed_tool_loop for r in rows)
+
+
+def test_round3_utf8_docstring_strip_preserves_same_line_code() -> None:
+    """AST byte-offset handling never deletes executable code sharing a line with a multibyte docstring."""
+    import aro.data.posttrain_sources as pts  # noqa: PLC0415
+
+    cjk_same_line = 'def f(x):\n    """增加一个单位"""; x += 1\n    return x'
+    stripped = pts._strip_python_docstrings(cjk_same_line)  # pyright: ignore[reportPrivateUsage]
+    assert stripped is not None
+    assert "x += 1" in stripped
+    ns: dict[str, object] = {}
+    exec(stripped, ns, ns)  # noqa: S102
+    fn = cast("Callable[[int], int]", ns["f"])
+    assert fn(10) == 11
+
+    conv = ChatConversation(
+        turns=(
+            ChatTurn("user", "Write a Python function f(x) that increments x by 1."),
+            ChatTurn("assistant", f"```python\n{cjk_same_line}\n```"),
+        )
+    )
+    assert pts.make_concise_python_conversation(conv) is None
+
+    # Leading code before a docstring on a continuation line is also preserved.
+    leading_same_line = 'def g(\n    x\n): """增加"""; return x + 2'
+    stripped_lead = pts._strip_python_docstrings(leading_same_line)  # pyright: ignore[reportPrivateUsage]
+    assert stripped_lead is not None
+    assert "return x + 2" in stripped_lead
+
+
+def test_round4_docstring_strip_unicode_line_sep_and_dunder_doc() -> None:  # noqa: PLR0914
+    """Docstring stripping uses Python physical line breaks (not U+2028) and refuses to strip `__doc__` readers."""
+    import aro.data.posttrain_sources as pts  # noqa: PLC0415
+
+    # U+2028 inside a comment must NOT shift AST line numbers or turn `# ... return 1` into executable code.
+    ls_comment = 'def f():\n    """Return 42."""\n    # old version\u2028    return 1\n    return 42\n'
+    stripped = pts._strip_python_docstrings(ls_comment)  # pyright: ignore[reportPrivateUsage]
+    assert stripped is not None
+    ns: dict[str, object] = {}
+    exec(stripped, ns, ns)  # noqa: S102
+    fn = cast("Callable[[], int]", ns["f"])
+    assert fn() == 42
+
+    # U+2028 before and inside a multilingual docstring must not raise UnicodeDecodeError or drop code.
+    ls_multilingual = '# note\u2028still comment\ndef g():\n    """增加\u2028说明"""\n    return 42\n'
+    stripped_ml = pts._strip_python_docstrings(ls_multilingual)  # pyright: ignore[reportPrivateUsage]
+    assert stripped_ml is not None
+    ns_ml: dict[str, object] = {}
+    exec(stripped_ml, ns_ml, ns_ml)  # noqa: S102
+    fn_ml = cast("Callable[[], int]", ns_ml["g"])
+    assert fn_ml() == 42
+
+    # Functions referencing `__doc__` must NOT have their docstrings stripped.
+    doc_reader = 'def f():\n    """orange"""\n    return f.__doc__\n'
+    assert pts._strip_python_docstrings(doc_reader) is None  # pyright: ignore[reportPrivateUsage]
+    doc_conv = ChatConversation(
+        turns=(
+            ChatTurn("user", "Write a Python function f()."),
+            ChatTurn("assistant", f"```python\n{doc_reader}```"),
+        )
+    )
+    assert pts.make_concise_python_conversation(doc_conv) is None
+    getdoc_reader = (
+        "import inspect\n\n"
+        "def help_text():\n"
+        '    """Print the current status."""\n'
+        "    return inspect.getdoc(help_text)\n"
+    )
+    assert pts._strip_python_docstrings(getdoc_reader) is None  # pyright: ignore[reportPrivateUsage]
+    cmd_reader = (
+        "import cmd\n\n"
+        "class Shell(cmd.Cmd):\n"
+        "    def do_status(self, arg):\n"
+        '        """Print the current status."""\n'
+        '        print("ready")\n'
+    )
+    assert pts._strip_python_docstrings(cmd_reader) is None  # pyright: ignore[reportPrivateUsage]
+    help_reader = 'def f():\n    """Help text."""\n    help(f)\n'
+    assert pts._strip_python_docstrings(help_reader) is None  # pyright: ignore[reportPrivateUsage]
+    builtins_help = 'import builtins\n\ndef status():\n    """Print status."""\n    print("ready")\n\nbuiltins.help(status)\n'
+    assert pts._strip_python_docstrings(builtins_help) is None  # pyright: ignore[reportPrivateUsage]
+    unittest_short = (
+        "import unittest\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_a(self):\n"
+        '        """Describe test."""\n'
+        "        return self.shortDescription()\n"
+    )
+    assert pts._strip_python_docstrings(unittest_short) is None  # pyright: ignore[reportPrivateUsage]
+    # Round 8: prompt requesting `__doc__` AND arbitrary stdlib XML-RPC docstring introspection are never stripped!
+    xmlrpc_src = (
+        "from xmlrpc.server import SimpleXMLRPCDispatcher\n\n"
+        "def add(a, b):\n"
+        '    """Add two numbers."""\n'
+        "    return a + b\n"
+    )
+    assert pts._strip_python_docstrings(xmlrpc_src) is None  # pyright: ignore[reportPrivateUsage]
+    prompt_dunder_conv = ChatConversation(
+        turns=(
+            ChatTurn("user", 'Write `add(a, b)` so `add.__doc__ == "Add two numbers."`.'),
+            ChatTurn("assistant", '```python\ndef add(a, b):\n    """Add two numbers."""\n    return a + b\n```'),
+        )
+    )
+    assert pts.make_concise_python_conversation(prompt_dunder_conv) is None
+
+
+def test_round3_kv_chat_rejects_swapped_owner_zone() -> None:
+    """Swapping Owner/Zone fails 100% of dev and locked KV chat cases."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    kv_checked: dict[str, int] = {"dev": 0, "locked": 0}
+    panel_specs: tuple[tuple[Literal["dev", "locked"], int, int, str, str], ...] = (
+        ("dev", 5_000_000 + mbp.EXPANDED_COMP_CHAT_SEED_OFFSET, 64, "Owner", "Zone"),
+        ("locked", 9_000_000 + mbp.EXPANDED_COMP_CHAT_SEED_OFFSET, 128, "Contact", "Area"),
+    )
+    for split, base_offset, count, owner_key, zone_key in panel_specs:
+        for i in range(count):
+            t = make_compositional_chat(base_offset + 42 * 10_000 + i, split=split)
+            constraints = cast("dict[str, object]", t.private_key["constraints"])
+            if constraints.get("list_kind") != "kv":
+                continue
+            kv_checked[split] += 1
+            assert t.reference_conversation is not None
+            golden = t.reference_conversation.turns[-1].content
+            assert verify_compositional_chat(t, golden) == (True, None)
+            lines = golden.split("\n")
+            o_idx = next(idx for idx, ln in enumerate(lines) if ln.startswith(f"{owner_key}: "))
+            z_idx = next(idx for idx, ln in enumerate(lines) if ln.startswith(f"{zone_key}: "))
+            o_val = lines[o_idx].removeprefix(f"{owner_key}: ")
+            z_val = lines[z_idx].removeprefix(f"{zone_key}: ")
+            swapped = list(lines)
+            swapped[o_idx] = f"{owner_key}: {z_val}"
+            swapped[z_idx] = f"{zone_key}: {o_val}"
+            ok, reason = verify_compositional_chat(t, "\n".join(swapped))
+            assert ok is False
+            assert reason == f"kv_fact_mismatch:{owner_key}:{o_val}"
+    assert kv_checked["dev"] >= 10
+    assert kv_checked["locked"] >= 20
+
+
+def test_round3_string_transform_buggy_always_raises_type_error() -> None:
+    """`string_transform` buggy script raises TypeError across hundreds of seeds (including Lite 43 and Max 42)."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+    from aro.data.posttrain_tasks import make_python_tool_task  # noqa: PLC0415
+
+    checked_st = 0
+    for seed in (*range(1, 300), 42, 43, 5_000_000 + mbp.EXPANDED_PYTHON_TOOL_SEED_OFFSET + 43 * 10_000):
+        for split in ("train", "dev", "locked"):
+            tsk = make_python_tool_task(seed, split=split, include_debug_turn=True)
+            if tsk.private_key["family"] != "string_transform":
+                continue
+            checked_st += 1
+            assert tsk.reference_conversation is not None
+            buggy_code = str(tsk.reference_conversation.turns[2].tool_calls[0].arguments["code"])
+            ns: dict[str, object] = {}
+            with pytest.raises(TypeError):
+                exec(buggy_code, ns, ns)  # noqa: S102
+    assert checked_st >= 150

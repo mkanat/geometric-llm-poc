@@ -42,6 +42,7 @@ py_library(
         "//src/aro/data:v5_recipe",
         "//src/aro/data:v5_stage_helpers",
         "//src/aro/train:modal_train",
+        "//src/aro/train:posttrain_config",
         "@pypi//modal",
         "@pypi//tokenizers",
     ],
@@ -52,6 +53,7 @@ py_library(
     srcs = ["modal_posttrain.py"],
     visibility = ["//tests:__pkg__"],
     deps = [
+        "//src/aro/data:posttrain_data",
         "//src/aro/data:scaling_corpus",
         "//src/aro/train:modal_train",
         "//src/aro/train:posttrain_config",

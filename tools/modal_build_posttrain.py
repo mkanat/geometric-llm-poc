@@ -15,7 +15,9 @@ import hashlib
 import importlib
 import json
 import math
+import random
 import time
+from array import array
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -36,27 +38,42 @@ from aro.data.posttrain_data import (
     PostTrainBuildRecipe,
     PostTrainRow,
     build_shards,
+    load_bucket_metas,
+    matches_exclusion_fingerprints,
+    matches_pair_exclusion_fingerprints,
     normalize_fingerprint,
     plan_bucket_schedule,
     publish_complete_marker,
+    resolve_steps_for_scored_target,
+    scheduled_prefix_stats,
     verify_build,
+    verify_exclusion_payload,
 )
 from aro.data.posttrain_sources import (
     POSTTRAIN_SOURCES,
     QuarantineCounter,
     SourceSpec,
     adapt_code,
+    adapt_codefeedback,
+    adapt_hotpotqa,
     adapt_math,
     adapt_pair,
     build_validated_preference_pair,
+    is_concise_code_conversation,
+    make_concise_python_conversation,
 )
 from aro.data.posttrain_tasks import (
+    make_broad_code,
     make_code,
+    make_compositional_chat,
     make_grounded,
     make_math,
+    make_python_tool_task,
     make_tool_world,
     make_tool_world_reference_conversation,
+    make_unique_broad_code_panel,
     make_unique_math_panel,
+    make_unique_python_tool_panel,
     task_prompt_fingerprint,
 )
 from aro.data.scaling_corpus import (
@@ -68,9 +85,10 @@ from aro.data.sota_corpus import BenchmarkFirewall, ExactDocDeduplicator
 from aro.data.v5_recipe import route_v5_group_split
 from aro.data.v5_stage_helpers import conv_firewall_text
 from aro.train import modal_train as mt
+from aro.train.posttrain_config import resolve_plan
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from tokenizers import Tokenizer
 
@@ -86,44 +104,42 @@ CPU_USD_PER_HOUR = 0.316512
 MIN_PRODUCTION_UTILIZATION = 0.90
 DEFAULT_V5_FIREWALL_RELPATH = "scaling_v5/sota_v5_21b/b01/firewall_bin"
 
+
+def _tier_requirements(tier: BuildTier) -> dict[str, int]:
+    spec = resolve_plan(tier)
+    assert spec.sft_scored_tokens is not None  # noqa: S101
+    return {
+        "sft_scored_tokens": spec.sft_scored_tokens,
+        "sft_positions": spec.sft_packed_positions,
+        "pref_pairs": spec.pref_pairs,
+        "required_bucket": spec.max_seq_len,
+        "world_size": spec.world_size,
+        "batch_positions": spec.sft_batch_positions,
+    }
+
+
 PRODUCTION_TIER_REQUIREMENTS: dict[BuildTier, dict[str, int]] = {
-    "lite": {
-        "sft_positions": 16_777_216,
-        "pref_pairs": 2_048,
-        "required_bucket": 2048,
-        "world_size": 1,
-        "batch_positions": 65_536,
-    },
-    "standard": {
-        "sft_positions": 67_108_864,
-        "pref_pairs": 8_192,
-        "required_bucket": 2048,
-        "world_size": 4,
-        "batch_positions": 65_536,
-    },
-    "max": {
-        "sft_positions": 100_663_296,
-        "pref_pairs": 12_288,
-        "required_bucket": 8192,
-        "world_size": 8,
-        "batch_positions": 65_536,
-    },
+    tier: _tier_requirements(tier) for tier in ("lite", "standard", "max")
 }
 TARGET_SFT_DOMAIN_SHARES: dict[str, float] = {
-    "chat": 0.25,
-    "reasoning": 0.15,
-    "math": 0.15,
-    "code": 0.20,
-    "tools": 0.15,
-    "grounded": 0.10,
+    "chat": 0.38,
+    "code": 0.31,
+    "reasoning": 0.10,
+    "math": 0.12,
+    "tools": 0.05,
+    "grounded": 0.04,
 }
 SFT_SHARE_TOLERANCE = 0.02
 REQUIRED_PRODUCTION_DOMAINS: tuple[str, ...] = tuple(TARGET_SFT_DOMAIN_SHARES.keys())
-MAX_PYTHON_CODE_SHARE = 0.40
+MAX_LOCAL_SCORED_SHARE = 0.10
+MAX_LOCAL_RECORD_SHARE = 0.25
+MAX_LOCAL_CODE_EXAMPLES = 2_500
+OPENCODEINSTRUCT_CONCISE_SHARE = 0.40
+MIN_CONCISE_PYTHON_SHARE = 0.25
+DEFAULT_HF_SHUFFLE_BUFFER = 2_048
 MIN_CLOSED_TOOL_LOOP_SHARE = 0.75
 MIN_LOCAL_PREF_SHARE = 0.20
 _CODE_LANGS: tuple[str, ...] = ("python", "javascript", "typescript", "java", "cpp", "go", "rust", "sql")
-_NON_PY_CODE_LANGS: tuple[str, ...] = ("javascript", "typescript", "java", "cpp", "go", "rust", "sql")
 _GROUNDED_VARIANTS: tuple[Literal["normal", "swapped", "missing", "reordered"], ...] = (
     "normal",
     "swapped",
@@ -131,33 +147,71 @@ _GROUNDED_VARIANTS: tuple[Literal["normal", "swapped", "missing", "reordered"], 
     "reordered",
 )
 
-# Per-domain HF source weights used for scored-token production SFT allocation (`POST_TRAINING.md` §3).
-_DOMAIN_HF_SOURCE_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
+# SFT v2 source allocations as fractions of TOTAL SFT scored tokens (ordered scarce -> abundant per domain).
+SFT_V2_HF_SOURCE_SHARES: dict[str, tuple[tuple[str, float], ...]] = {
     "chat": (
-        ("smoltalk2_everyday", 0.10),
-        ("smoltalk2_persona_if", 0.25),
-        ("smoltalk2_magpie", 0.65),
+        ("smoltalk2_everyday", 0.005),
+        ("smoltalk2_rewrite", 0.020),
+        ("smoltalk2_summarize", 0.020),
+        ("smoltalk2_systemchats_nothink", 0.035),
+        ("smoltalk_constraints", 0.070),
+        ("smoltalk2_persona_if", 0.090),
+        ("smoltalk2_magpie", 0.130),
+    ),
+    "code": (
+        ("codefeedback", 0.040),
+        ("magicoder_oss", 0.100),
+        ("opencodeinstruct", 0.166),
     ),
     "reasoning": (
-        ("openthoughts3", 0.50),
-        ("smoltalk2_system_think", 0.25),
-        ("smoltalk2_multiturn_think", 0.25),
+        ("smoltalk2_system_think", 0.030),
+        ("smoltalk2_multiturn_think", 0.030),
+        ("openthoughts3", 0.040),
     ),
-    "math": (("openmathinstruct2", 0.85),),
-    "code": (
-        ("magicoder_oss", 0.25),
-        ("opencodeinstruct", 0.20),
-    ),
+    "math": (("openmathinstruct2", 0.116),),
     "tools": (
-        ("smoltalk2_hermes", 0.35),
-        ("smoltalk2_smolagents", 0.35),
-        ("synth_apigen", 0.15),
+        ("smoltalk2_smolagents", 0.0006),
+        ("synth_apigen", 0.0110),
+        ("smoltalk2_hermes", 0.0140),
+    ),
+    "grounded": (
+        ("hotpotqa", 0.010),
+        ("smoltalk2_table_gpt", 0.023),
     ),
 }
+SFT_V2_MAGICODER_PYTHON_SHARE = 0.015
+SFT_V2_MAGICODER_NON_PYTHON_SHARE = 0.085
+SFT_V2_LOCAL_SHARES: dict[str, float] = {
+    "chat": 0.010,
+    "code": 0.004,
+    "math": 0.004,
+    "tools": 0.0244,
+    "grounded": 0.007,
+}
+SFT_V2_LOCAL_PYTHON_TOOL_SHARE = 0.010
 
-# Match exact eval seed namespaces from posttrain_worker.py so frozen exclusions cover both panels.
+_DIRECT_CHAT_SMOLTALK_SOURCES: frozenset[str] = frozenset(
+    {
+        "smoltalk2_magpie",
+        "smoltalk2_everyday",
+        "smoltalk2_persona_if",
+        "smoltalk_constraints",
+        "smoltalk2_systemchats_nothink",
+        "smoltalk2_rewrite",
+        "smoltalk2_summarize",
+        "smoltalk2_table_gpt",
+    }
+)
+_THINK_SMOLTALK_SOURCES: frozenset[str] = frozenset(
+    {"smoltalk2_system_think", "smoltalk2_multiturn_think"}
+)
+
+# Match exact eval seed namespaces from posttrain_worker.py so frozen exclusions cover original + expanded panels.
 _DEV_EVAL_SEED_OFFSET = 5_000_000
 _LOCKED_EVAL_SEED_OFFSET = 9_000_000
+EXPANDED_BROAD_CODE_SEED_OFFSET = 500_000
+EXPANDED_COMP_CHAT_SEED_OFFSET = 600_000
+EXPANDED_PYTHON_TOOL_SEED_OFFSET = 700_000
 
 app = modal.App("aro-posttrain-build")
 _cpu_image = (
@@ -240,11 +294,20 @@ def build_frozen_eval_exclusions(  # noqa: PLR0914
     )
     for split, ns_base in panels:
         math_tasks = make_unique_math_panel(ns_base, seed, cases_per_domain, split=split)
+        broad_code_tasks = make_unique_broad_code_panel(
+            ns_base + EXPANDED_BROAD_CODE_SEED_OFFSET, seed, cases_per_domain, split=split
+        )
+        python_tool_tasks = make_unique_python_tool_panel(
+            ns_base + EXPANDED_PYTHON_TOOL_SEED_OFFSET, seed, cases_per_domain, split=split
+        )
         for i in range(cases_per_domain):
             m = math_tasks[i]
             c = make_code(ns_base + 100_000 + seed * 10_000 + i, language="python", split=split)
             p_c = make_code(ns_base + 400_000 + seed * 10_000 + i, language="python", split=split)
-            tasks_to_hash = [m, c, p_c]
+            bc = broad_code_tasks[i]
+            cc = make_compositional_chat(ns_base + EXPANDED_COMP_CHAT_SEED_OFFSET + seed * 10_000 + i, split=split)
+            pt = python_tool_tasks[i]
+            tasks_to_hash = [m, c, p_c, bc, cc, pt]
 
             # Freeze 4-to-8 call tool worlds matching eval's short and long `required_calls` schedules.
             tool_cfgs: set[tuple[int, int]] = {(4, 0)}
@@ -263,9 +326,11 @@ def build_frozen_eval_exclusions(  # noqa: PLR0914
 
             for tsk in tasks_to_hash:
                 fps.add(task_prompt_fingerprint(tsk))
-                user_txt = "\n".join(x.content for x in tsk.prompt_turns if x.role == "user")
-                if user_txt:
-                    fps.add(normalize_fingerprint(user_txt))
+                user_turns = [x.content for x in tsk.prompt_turns if x.role == "user"]
+                if user_turns:
+                    fps.add(normalize_fingerprint("\n".join(user_turns)))
+                    if len(user_turns) > 1:
+                        fps.add(normalize_fingerprint(user_turns[0]))
             req_tag = f"SUMMARY-{ns_base + seed + i}"
             chat_prompt_str = (
                 f"Write a short status note starting with `{req_tag}` on line 1, "
@@ -483,15 +548,9 @@ def build_local_preference_pairs(  # noqa: PLR0913
         if pair is None:
             continue
         p_fp = normalize_fingerprint("\n".join(t.content for t in pair.prompt_turns if t.role == "user"))
-        p_rendered_fp = hashlib.sha256(
-            "\n---\n".join(f"{t.role}:{t.content}" for t in pair.prompt_turns).encode("utf-8")
-        ).hexdigest()
-        p_full_fp = normalize_fingerprint(
-            "\n".join(t.content for t in (*pair.prompt_turns, pair.chosen_turn, pair.rejected_turn))
-        )
-        if p_fp in excl or p_rendered_fp in excl or p_full_fp in excl:
+        if excl and matches_pair_exclusion_fingerprints(pair, p_fp, excl):
             continue
-        if p_fp in sft_fps or p_fp in pair_fps or p_full_fp in pair_fps:
+        if p_fp in sft_fps or p_fp in pair_fps:
             continue
         if firewall is not None and not (
             passes_v5_firewall_and_holdout(pair.chosen_conversation, firewall)
@@ -499,7 +558,6 @@ def build_local_preference_pairs(  # noqa: PLR0913
         ):
             continue
         pair_fps.add(p_fp)
-        pair_fps.add(p_full_fp)
         pairs.append(pair)
     return pairs
 
@@ -532,7 +590,7 @@ def interleave_preference_pairs(pairs: Sequence[PreferencePair]) -> list[Prefere
     return out
 
 
-def build_local_seed_rows(  # noqa: PLR0914
+def build_local_seed_rows(
     tok: Tokenizer,
     *,
     tier: BuildTier,
@@ -584,12 +642,11 @@ def build_local_seed_rows(  # noqa: PLR0914
         t_turns = (4, 6, 8)[i % 3] if use_long else 4
         t_ctx = 3600 if (use_long and i % 3 == 2) else 0
         t_world = make_tool_world(seed + i, turns=t_turns, split="train", tok=tok, context_budget=t_ctx)
-        t_task = t_world.to_task()
         t_conv = make_tool_world_reference_conversation(t_world)
         rows.append(
             PostTrainRow(
-                t_task.task_id,
-                t_task.group_id,
+                t_world.world_id,
+                t_world.world_id,
                 "tools",
                 "local_tools",
                 t_conv,
@@ -598,10 +655,35 @@ def build_local_seed_rows(  # noqa: PLR0914
     return rows
 
 
-def _build_local_domain_topup_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+def _iter_shuffled_stream(
+    stream: Iterable[Mapping[str, object]],
+    *,
+    seed: int,
+    tag: str,
+    buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
+) -> Iterator[Mapping[str, object]]:
+    """Deterministically shuffle an HF stream via a bounded sliding buffer."""
+    if buffer_size <= 1:
+        yield from stream
+        return
+    digest = hashlib.blake2b(f"hf_shuffle:{seed}:{tag}".encode(), digest_size=8).digest()
+    rng = random.Random(int.from_bytes(digest, "little"))  # noqa: S311
+    buf: list[Mapping[str, object]] = []
+    for item in stream:
+        if len(buf) < buffer_size:
+            buf.append(item)
+        else:
+            pick = rng.randrange(buffer_size)
+            yield buf[pick]
+            buf[pick] = item
+    rng.shuffle(buf)
+    yield from buf
+
+
+def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
-    domain: Literal["reasoning", "math", "code", "tools", "grounded"],
+    domain: Literal["chat", "math", "code", "tools", "grounded"],
     target_scored_tokens: int,
     seed: int,
     max_bucket: int,
@@ -609,52 +691,71 @@ def _build_local_domain_topup_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     firewall: BenchmarkFirewall | None,
     excluded_fingerprints: frozenset[str],
     seen_sft_fps: set[str],
-    prefer_non_python: bool = False,
+    max_examples: int | None = None,
+    compact: bool = False,
 ) -> tuple[list[PostTrainRow], int]:
-    """Generate accepted, deduplicated, packable local SFT rows for `domain` until hitting `target_scored_tokens`."""
+    """Generate explicitly allocated local SFT rows for `domain` (bounded by scored budget and example cap)."""
     if target_scored_tokens <= 0:
         return [], 0
     rows: list[PostTrainRow] = []
     scored_acc = 0
-    code_langs = _NON_PY_CODE_LANGS if prefer_non_python else _CODE_LANGS
-    max_attempts = max(target_scored_tokens // 4, 256)
+    py_tool_scored_acc = 0
+    py_tool_target = (
+        round(target_scored_tokens * (SFT_V2_LOCAL_PYTHON_TOOL_SHARE / SFT_V2_LOCAL_SHARES["tools"]))
+        if domain == "tools"
+        else 0
+    )
+    wh_tool_target = max(0, target_scored_tokens - py_tool_target) if domain == "tools" else 0
+    wh_tool_scored_acc = 0
+    example_cap = max_examples if max_examples is not None else max(target_scored_tokens // 4, 256)
+    max_attempts = max(example_cap * 4, target_scored_tokens // 4, 256)
     seed_base = {
-        "reasoning": 1_100_000,
+        "chat": 1_000_000,
         "math": 1_200_000,
         "code": 1_300_000,
         "tools": 1_400_000,
         "grounded": 1_500_000,
     }[domain]
     for idx in range(max_attempts):
-        if scored_acc >= target_scored_tokens:
+        if scored_acc >= target_scored_tokens or len(rows) >= example_cap:
             break
         code_lang = ""
-        if domain == "reasoning":
-            tsk = make_math(seed + seed_base + idx, level=(idx % 3) + 1, request_think=True, split="train")
+        if domain == "chat":
+            tsk = make_compositional_chat(seed + seed_base + idx, split="train")
             conv = tsk.reference_conversation
-            row_id, group_id, src = tsk.task_id, tsk.group_id, "local_math"
+            row_id, group_id, src = tsk.task_id, tsk.group_id, "local_chat"
         elif domain == "math":
             tsk = make_math(seed + seed_base + idx, level=(idx % 3) + 1, request_think=False, split="train")
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_math"
         elif domain == "code":
-            code_lang = code_langs[idx % len(code_langs)]
-            tsk = make_code(seed + seed_base + idx, language=code_lang, split="train")
+            code_lang = "python"
+            if idx % 2 == 0:
+                tsk = make_code(seed + seed_base + idx, language="python", split="train")
+            else:
+                tsk = make_broad_code(seed + seed_base + 50_000 + idx, split="train")
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_code"
         elif domain == "tools":
-            t_turns = (4, 6, 8)[idx % 3] if use_long else 4
-            t_ctx = 3600 if (use_long and idx % 3 == 2) else 0
-            w = make_tool_world(
-                seed + seed_base + idx,
-                turns=t_turns,
-                split="train",
-                tok=tok if t_ctx > 0 else None,
-                context_budget=t_ctx,
+            want_py = py_tool_scored_acc < py_tool_target and (
+                wh_tool_scored_acc >= wh_tool_target or idx % 2 == 1
             )
-            t_task = w.to_task()
-            conv = make_tool_world_reference_conversation(w)
-            row_id, group_id, src = t_task.task_id, t_task.group_id, "local_tools"
+            if want_py:
+                tsk = make_python_tool_task(seed + seed_base + 500_000 + idx, split="train")
+                conv = tsk.reference_conversation
+                row_id, group_id, src = tsk.task_id, tsk.group_id, "local_python_tool"
+            else:
+                t_turns = (4, 6, 8)[idx % 3] if use_long else 4
+                t_ctx = 3600 if (use_long and idx % 3 == 2) else 0
+                w = make_tool_world(
+                    seed + seed_base + idx,
+                    turns=t_turns,
+                    split="train",
+                    tok=tok if t_ctx > 0 else None,
+                    context_budget=t_ctx,
+                )
+                conv = make_tool_world_reference_conversation(w)
+                row_id, group_id, src = w.world_id, w.world_id, "local_tools"
         else:
             g_var = _GROUNDED_VARIANTS[idx % 4]
             budget = (256, 256, 4096, 7168)[(idx // 4) % 4] if use_long else 256
@@ -664,10 +765,9 @@ def _build_local_domain_topup_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if conv is None:
             continue
         user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
-        full_fp = normalize_fingerprint(
-            "\n".join(t.content for t in conv.turns if t.role in {"user", "assistant"})
-        )
-        if user_fp in excluded_fingerprints or full_fp in excluded_fingerprints or user_fp in seen_sft_fps:
+        if user_fp in seen_sft_fps or (
+            excluded_fingerprints and matches_exclusion_fingerprints(conv, user_fp, excluded_fingerprints)
+        ):
             continue
         if firewall is not None and not passes_v5_firewall_and_holdout(conv, firewall):
             continue
@@ -678,19 +778,29 @@ def _build_local_domain_topup_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if row_scored <= 0:
             continue
         seen_sft_fps.add(user_fp)
+        is_closed_loop = not conv.call_only and any(t.role == "tool" for t in conv.turns)
+        is_concise = is_concise_code_conversation(conv) if (domain == "code" and code_lang == "python") else False
         rows.append(
             PostTrainRow(
                 row_id=row_id,
                 group_id=group_id,
                 domain=domain,
                 source=src,
-                conversation=conv,
+                conversation=None if compact else conv,
                 code_lang=code_lang,
-                body_ids=rendered.record.body_ids,
-                assistant_action_mask=rendered.assistant_action_mask,
+                body_ids=array("H", rendered.record.body_ids),
+                assistant_action_mask=bytes(1 if m else 0 for m in rendered.assistant_action_mask),
+                user_fp=user_fp,
+                is_closed_tool_loop=is_closed_loop,
+                is_concise_code=is_concise if (domain == "code" and code_lang == "python") else None,
+                scored_tokens=row_scored,
             )
         )
         scored_acc += row_scored
+        if src == "local_python_tool":
+            py_tool_scored_acc += row_scored
+        elif src == "local_tools":
+            wh_tool_scored_acc += row_scored
     return rows, scored_acc
 
 
@@ -698,11 +808,57 @@ def _conv_text_chars(conv: ChatConversation) -> int:
     return sum(len(t.content) + (len(t.think) if t.think is not None else 0) for t in conv.turns)
 
 
+def _adapt_sft_hf_row(  # noqa: PLR0911
+    name: str,
+    raw_row: Mapping[str, object],
+    counter: QuarantineCounter,
+) -> tuple[ChatConversation | None, str]:
+    """Dispatch one raw HF row to its pinned strict adapter, returning `(conv, code_lang)`."""
+    if name in _DIRECT_CHAT_SMOLTALK_SOURCES:
+        return adapt_smoltalk2_row(raw_row, forbid_think=True), ""
+    if name in _THINK_SMOLTALK_SOURCES:
+        return adapt_smoltalk2_row(raw_row, require_think=True), ""
+    if name == "smoltalk2_hermes":
+        return adapt_smoltalk2_row(raw_row, forbid_think=True, require_closed_tool_loop=True), ""
+    if name == "smoltalk2_smolagents":
+        return (
+            adapt_smoltalk2_row(
+                raw_row,
+                require_closed_tool_loop=True,
+                translate_smolagents_final_answer=True,
+            ),
+            "",
+        )
+    if name == "openthoughts3":
+        return adapt_openthoughts_row(raw_row), ""
+    if name == "synth_apigen":
+        return adapt_synth_apigen_row(raw_row), ""
+    if name == "openmathinstruct2":
+        return adapt_math(raw_row, for_rl=False, counter=counter), ""
+    if name == "hotpotqa":
+        return adapt_hotpotqa(raw_row, counter=counter), ""
+    if name in {"magicoder_oss", "opencodeinstruct"}:
+        adapted = adapt_code(raw_row, source_name=name, counter=counter)
+        return (adapted[0], adapted[1]) if adapted is not None else (None, "")
+    if name == "codefeedback":
+        adapted = adapt_codefeedback(raw_row, counter=counter)
+        return (adapted[0], adapted[1]) if adapted is not None else (None, "")
+    return None, ""
+
+
+_SELF_COUNTING_ADAPTERS: frozenset[str] = frozenset(
+    {"openmathinstruct2", "magicoder_oss", "opencodeinstruct", "codefeedback", "hotpotqa"}
+)
+
+
 def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
     target_rows_per_source: Mapping[str, int] | None = None,
     target_scored_tokens_per_source: Mapping[str, int] | None = None,
+    magicoder_python_target: int | None = None,
+    magicoder_non_python_target: int | None = None,
+    opencodeinstruct_concise_share: float = OPENCODEINSTRUCT_CONCISE_SHARE,
     max_sft_bucket: int | None = None,
     target_pref_pairs: int,
     pref_slot_len: int = 2048,
@@ -713,8 +869,12 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     loader: DatasetLoader = _load_hf_stream,
     ultrafeedback_share: float = 0.50,
     orca_share: float = 0.25,
+    seed: int = 42,
+    shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
+    shortfalls_out: dict[str, int] | None = None,
+    compact: bool = False,
 ) -> tuple[list[PostTrainRow], list[PreferencePair], dict[str, str], dict[str, dict[str, object]]]:
-    """Stream pinned HF datasets (by row count or scored-token budget) and enforce 50/25/25 pref quotas."""
+    """Stream pinned HF datasets with deterministic shuffle buffers, first-pass concise Python conversion, and same-domain redistribution."""
     rows: list[PostTrainRow] = []
     pairs: list[PreferencePair] = []
     pair_fps: set[str] = set() if seen_pair_fps is None else seen_pair_fps
@@ -730,42 +890,77 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         else (target_rows_per_source or {})
     )
 
-    chat_shortfall = 0
+    # Track same-domain HF shortfalls so exhausted sources redistribute strictly to compatible HF sources.
+    domain_shortfall: dict[str, int] = {}
+    code_py_shortfall = 0
+    code_non_py_shortfall = 0
+
     for name, base_limit in source_limits.items():
-        limit = base_limit + (chat_shortfall if use_scored_budget and name == "smoltalk2_magpie" else 0)
-        if limit <= 0:
-            continue
         spec = POSTTRAIN_SOURCES[name]
+        eff_limit = base_limit
+        py_limit = 0
+        non_py_limit = 0
+        split_magicoder = (
+            use_scored_budget
+            and name == "magicoder_oss"
+            and (magicoder_python_target is not None or magicoder_non_python_target is not None)
+        )
+        if use_scored_budget:
+            if spec.domain == "code":
+                if split_magicoder:
+                    py_limit = max(0, magicoder_python_target or 0) + code_py_shortfall
+                    non_py_limit = max(0, magicoder_non_python_target or 0) + code_non_py_shortfall
+                    code_py_shortfall = 0
+                    code_non_py_shortfall = 0
+                    eff_limit = py_limit + non_py_limit
+                elif name == "opencodeinstruct":
+                    eff_limit = base_limit + code_py_shortfall
+                    code_py_shortfall = 0
+                elif name == "codefeedback":
+                    eff_limit = base_limit + code_non_py_shortfall
+                    code_non_py_shortfall = 0
+            else:
+                eff_limit = base_limit + domain_shortfall.pop(spec.domain, 0)
+        if eff_limit <= 0:
+            continue
+
         counter = QuarantineCounter()
         kept = 0
         kept_scored = 0
-        for idx, raw_row in enumerate(loader(spec)):
-            if (kept_scored >= limit) if use_scored_budget else (kept >= limit):
+        kept_py = 0
+        kept_non_py = 0
+        kept_concise_py = 0
+        kept_py_for_concise = 0
+
+        stream = _iter_shuffled_stream(
+            loader(spec), seed=seed, tag=name, buffer_size=shuffle_buffer_size
+        )
+        for idx, raw_row in enumerate(stream):
+            if use_scored_budget:
+                if split_magicoder:
+                    if kept_py >= py_limit and kept_non_py >= non_py_limit:
+                        break
+                elif kept_scored >= eff_limit:
+                    break
+            elif kept >= eff_limit:
                 break
-            conv: ChatConversation | None = None
-            code_lang = ""
-            if name == "smoltalk2_smolagents":
-                conv = adapt_smoltalk2_row(
-                    raw_row,
-                    require_closed_tool_loop=True,
-                    translate_smolagents_final_answer=True,
-                )
-            elif name.startswith("smoltalk2_"):
-                conv = adapt_smoltalk2_row(raw_row)
-            elif name == "openthoughts3":
-                conv = adapt_openthoughts_row(raw_row)
-            elif name == "synth_apigen":
-                conv = adapt_synth_apigen_row(raw_row)
-            elif name == "openmathinstruct2":
-                conv = adapt_math(raw_row, for_rl=False, counter=counter)
-            elif name in {"magicoder_oss", "opencodeinstruct"}:
-                adapted = adapt_code(raw_row, source_name=name, counter=counter)
-                if adapted is not None:
-                    conv, code_lang = adapted
+
+            conv, code_lang = _adapt_sft_hf_row(name, raw_row, counter)
             if conv is None:
-                if name not in {"openmathinstruct2", "magicoder_oss", "opencodeinstruct"}:
+                if name not in _SELF_COUNTING_ADAPTERS:
                     counter.reject("invalid_row")
                 continue
+            # CodeFeedback supplements the non-Python HF quota in scored SFT mode.
+            if use_scored_budget and name == "codefeedback" and code_lang == "python":
+                counter.reject("python_skipped_for_non_python_quota")
+                continue
+            if split_magicoder:
+                if code_lang == "python" and kept_py >= py_limit:
+                    counter.reject("python_quota_full")
+                    continue
+                if code_lang != "python" and kept_non_py >= non_py_limit:
+                    counter.reject("non_python_quota_full")
+                    continue
             if max_sft_bucket is not None and _conv_text_chars(conv) > max_sft_bucket * 8:
                 counter.reject("overlength")
                 continue
@@ -773,11 +968,34 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if user_fp in excl_fps or user_fp in sft_fps:
                 counter.reject("excluded_or_duplicate")
                 continue
-            pre_body: tuple[int, ...] | None = None
-            pre_mask: tuple[bool, ...] | None = None
+
+            # Deterministically convert qualifying passing Python rows on the FIRST pass to reach concise share.
+            final_conv = conv
+            converted_concise = False
+            is_concise: bool | None = None
+            if spec.domain == "code" and code_lang == "python":
+                is_concise = is_concise_code_conversation(conv)
+                want_concise = (
+                    use_scored_budget
+                    and opencodeinstruct_concise_share > 0.0
+                    and name in {"opencodeinstruct", "magicoder_oss"}
+                    and (
+                        kept_py_for_concise == 0
+                        or (kept_concise_py / float(kept_py_for_concise)) < opencodeinstruct_concise_share
+                    )
+                )
+                if want_concise and not is_concise:
+                    concise_cand = make_concise_python_conversation(conv)
+                    if concise_cand is not None:
+                        final_conv = concise_cand
+                        is_concise = True
+                        converted_concise = True
+
+            pre_body: Sequence[int] | None = None
+            pre_mask: Sequence[bool] | bytes | None = None
             row_scored = 0
             if use_scored_budget or max_sft_bucket is not None:
-                rendered = render_training_record(tok, conv)
+                rendered = render_training_record(tok, final_conv)
                 if max_sft_bucket is not None and len(rendered.record.body_ids) + 2 > max_sft_bucket + 1:
                     counter.reject("overlength")
                     continue
@@ -785,104 +1003,161 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if row_scored <= 0:
                     counter.reject("zero_scored_tokens")
                     continue
-                pre_body = rendered.record.body_ids
-                pre_mask = rendered.assistant_action_mask
+                pre_body = array("H", rendered.record.body_ids)
+                pre_mask = bytes(1 if m else 0 for m in rendered.assistant_action_mask)
             if not passes_v5_firewall_and_holdout(conv, firewall):
                 counter.reject("firewall_or_holdout")
                 continue
+            if converted_concise and not passes_v5_firewall_and_holdout(final_conv, firewall):
+                counter.reject("firewall_or_holdout")
+                continue
+            if excl_fps and matches_exclusion_fingerprints(final_conv, user_fp, excl_fps):
+                counter.reject("excluded_or_duplicate")
+                continue
+
+            is_closed_loop = not final_conv.call_only and any(t.role == "tool" for t in final_conv.turns)
+            row_obj = PostTrainRow(
+                row_id=f"{name}:{idx}",
+                group_id=f"{name}:{idx}",
+                domain=spec.domain,
+                source=name,
+                conversation=None if (compact and pre_body is not None and pre_mask is not None) else final_conv,
+                code_lang=code_lang,
+                body_ids=pre_body,
+                assistant_action_mask=pre_mask,
+                user_fp=user_fp,
+                is_closed_tool_loop=is_closed_loop,
+                is_concise_code=is_concise,
+                scored_tokens=row_scored if (use_scored_budget or max_sft_bucket is not None) else None,
+            )
+
+            sft_fps.add(user_fp)
+            rows.append(row_obj)
+            kept += 1
             if use_scored_budget or max_sft_bucket is not None:
                 kept_scored += row_scored
-            sft_fps.add(user_fp)
-            # Preserve `"reasoning"` distinctly from `"chat"` (`POST_TRAINING.md` §3)!
-            rows.append(
-                PostTrainRow(
-                    row_id=f"{name}:{idx}",
-                    group_id=f"{name}:{idx}",
-                    domain=spec.domain,
-                    source=name,
-                    conversation=conv,
-                    code_lang=code_lang,
-                    body_ids=pre_body,
-                    assistant_action_mask=pre_mask,
-                )
-            )
-            kept += 1
-        if use_scored_budget and spec.domain == "chat" and name != "smoltalk2_magpie" and kept_scored < limit:
-            chat_shortfall += limit - kept_scored
+                if spec.domain == "code" and code_lang == "python" and name in {"opencodeinstruct", "magicoder_oss"}:
+                    kept_py_for_concise += row_scored
+                    if is_concise:
+                        kept_concise_py += row_scored
+                if split_magicoder:
+                    if code_lang == "python":
+                        kept_py += row_scored
+                    else:
+                        kept_non_py += row_scored
+
+        if use_scored_budget:
+            if split_magicoder:
+                py_sf = max(0, py_limit - kept_py)
+                non_py_sf = max(0, non_py_limit - kept_non_py)
+                code_py_shortfall += py_sf
+                code_non_py_shortfall += non_py_sf
+                if shortfalls_out is not None:
+                    if py_sf > 0:
+                        shortfalls_out["magicoder_oss_python"] = py_sf
+                    if non_py_sf > 0:
+                        shortfalls_out["magicoder_oss_non_python"] = non_py_sf
+            elif kept_scored < eff_limit:
+                sf = eff_limit - kept_scored
+                if shortfalls_out is not None:
+                    shortfalls_out[name] = sf
+                if name == "codefeedback":
+                    code_non_py_shortfall += sf
+                elif name == "opencodeinstruct":
+                    code_py_shortfall += sf
+                else:
+                    domain_shortfall[spec.domain] = domain_shortfall.get(spec.domain, 0) + sf
+
         if kept > 0:
             consumed_revs[name] = spec.hf_revision
-        quarantine_stats[name] = {"accepted": kept, "rejected": dict(counter.reasons)}
+        q_entry: dict[str, object] = {"accepted": kept, "rejected": dict(counter.reasons)}
+        if use_scored_budget:
+            q_entry["scored_tokens"] = kept_scored
+            if name == "opencodeinstruct" and opencodeinstruct_concise_share > 0.0:
+                q_entry["concise_scored_tokens"] = kept_concise_py
+            if split_magicoder:
+                q_entry["python_scored_tokens"] = kept_py
+                q_entry["non_python_scored_tokens"] = kept_non_py
+                if opencodeinstruct_concise_share > 0.0:
+                    q_entry["concise_python_scored_tokens"] = kept_concise_py
+        quarantine_stats[name] = q_entry
 
-    # Collect post-dedup packable survivors matching exact 50% UltraFeedback + 25% Orca shares (remaining 25% local).
-    pref_targets: tuple[tuple[str, int], ...] = (
-        ("ultrafeedback", round(target_pref_pairs * ultrafeedback_share)),
-        ("orca_dpo", round(target_pref_pairs * orca_share)),
-    )
-    for p_name, p_limit in pref_targets:
-        if p_limit <= 0:
-            continue
-        spec = POSTTRAIN_SOURCES[p_name]
-        counter = QuarantineCounter()
-        kept_p = 0
-        for raw_row in loader(spec):
-            if kept_p >= p_limit:
-                break
-            pair = adapt_pair(
-                raw_row,
-                source=p_name,
-                tok=tok,
-                max_slot_len=pref_slot_len,
-                counter=counter,
+    # Collect post-dedup packable preference survivors ONLY when `target_pref_pairs > 0`.
+    if target_pref_pairs > 0:
+        pref_targets: tuple[tuple[str, int], ...] = (
+            ("ultrafeedback", round(target_pref_pairs * ultrafeedback_share)),
+            ("orca_dpo", round(target_pref_pairs * orca_share)),
+        )
+        for p_name, p_limit in pref_targets:
+            if p_limit <= 0:
+                continue
+            spec = POSTTRAIN_SOURCES[p_name]
+            counter = QuarantineCounter()
+            kept_p = 0
+            p_stream = _iter_shuffled_stream(
+                loader(spec), seed=seed, tag=p_name, buffer_size=shuffle_buffer_size
             )
-            if pair is None:
-                continue
-            p_fp = normalize_fingerprint("\n".join(t.content for t in pair.prompt_turns if t.role == "user"))
-            if p_fp in excl_fps or p_fp in sft_fps or p_fp in pair_fps:
-                counter.reject("duplicate_or_excluded_pair")
-                continue
-            if not passes_v5_firewall_and_holdout(pair.chosen_conversation, firewall):
-                counter.reject("firewall_or_holdout")
-                continue
-            if not passes_v5_firewall_and_holdout(pair.rejected_conversation, firewall):
-                counter.reject("firewall_or_holdout")
-                continue
-            pair_fps.add(p_fp)
-            pairs.append(pair)
-            kept_p += 1
-        if kept_p > 0:
-            consumed_revs[p_name] = spec.hf_revision
-        quarantine_stats[p_name] = {"accepted": kept_p, "rejected": dict(counter.reasons)}
+            for raw_row in p_stream:
+                if kept_p >= p_limit:
+                    break
+                pair = adapt_pair(
+                    raw_row,
+                    source=p_name,
+                    tok=tok,
+                    max_slot_len=pref_slot_len,
+                    counter=counter,
+                )
+                if pair is None:
+                    continue
+                p_fp = normalize_fingerprint("\n".join(t.content for t in pair.prompt_turns if t.role == "user"))
+                if (
+                    (excl_fps and matches_pair_exclusion_fingerprints(pair, p_fp, excl_fps))
+                    or p_fp in sft_fps
+                    or p_fp in pair_fps
+                ):
+                    counter.reject("duplicate_or_excluded_pair")
+                    continue
+                if not passes_v5_firewall_and_holdout(pair.chosen_conversation, firewall):
+                    counter.reject("firewall_or_holdout")
+                    continue
+                if not passes_v5_firewall_and_holdout(pair.rejected_conversation, firewall):
+                    counter.reject("firewall_or_holdout")
+                    continue
+                pair_fps.add(p_fp)
+                pairs.append(pair)
+                kept_p += 1
+            if kept_p > 0:
+                consumed_revs[p_name] = spec.hf_revision
+            quarantine_stats[p_name] = {"accepted": kept_p, "rejected": dict(counter.reasons)}
 
     return rows, pairs, consumed_revs, quarantine_stats
 
 
-def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914
+def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     manifest: PostTrainManifest,
     *,
     tier: BuildTier,
     min_sft_positions: int | None = None,
+    min_sft_scored_tokens: int | None = None,
     min_pref_pairs: int | None = None,
     required_bucket: int | None = None,
     include_long_buckets: bool = False,
     enforce_domain_shares: bool = True,
-    world_size: int | None = None,
     batch_positions: int | None = None,
-) -> None:
-    """Enforce production position volume, schedulable complete batches, 6-domain ±2pp shares, and preference mix."""
+    build_dir: Path | None = None,
+    meta_by_bucket: Mapping[int, Sequence[dict[str, object]]] | None = None,
+) -> int | None:
+    """Enforce production SFT volume, complete schedulable batches, 6-domain ±2pp shares, local caps, and preference mix."""
     reqs = PRODUCTION_TIER_REQUIREMENTS[tier]
-    need_pos = reqs["sft_positions"] if min_sft_positions is None else min_sft_positions
     need_pairs = reqs["pref_pairs"] if min_pref_pairs is None else min_pref_pairs
     use_long = include_long_buckets or tier == "max"
     need_bucket = (
         8192 if use_long and required_bucket is None
         else (reqs["required_bucket"] if required_bucket is None else required_bucket)
     )
+    eff_max_seq = 8192 if use_long else 2048
+    eff_long_frac = 0.125 if use_long else None
 
-    total_pos = sum(b.total_positions for b in manifest.buckets.values())
-    if total_pos < need_pos:
-        raise ValueError(
-            f"Production {tier!r} build has {total_pos} packed SFT positions < required {need_pos}"
-        )
     if need_bucket not in manifest.buckets or manifest.buckets[need_bucket].num_windows == 0:
         raise ValueError(
             f"Production {tier!r} build missing occupied required SFT bucket L={need_bucket}"
@@ -892,31 +1167,56 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914
     ):
         raise ValueError(f"Production {tier!r} build requires occupied >=4096 long SFT buckets")
 
-    # Validate that the resolved non-wrapping distributed SFT schedule never runs out of complete batches!
-    eff_batch_pos = (
-        batch_positions
-        if batch_positions is not None
-        else min(reqs["batch_positions"], need_pos)
-    )
-    eff_world_size = (
-        world_size
-        if world_size is not None
-        else (reqs["world_size"] if eff_batch_pos >= reqs["batch_positions"] else 1)
-    )
-    eff_steps = max(1, need_pos // eff_batch_pos)
-    eff_max_seq = 8192 if use_long else 2048
-    eff_long_frac = 0.125 if use_long else None
-    _ = plan_bucket_schedule(
-        manifest,
-        total_steps=eff_steps,
-        batch_positions=eff_batch_pos,
-        world_size=eff_world_size,
-        max_seq_len=eff_max_seq,
-        long_fraction=eff_long_frac,
-        allow_wrap=False,
-    )
+    planned_steps: int | None = None
+    total_pos = sum(b.total_positions for b in manifest.buckets.values())
+    total_bucket_scored = sum(b.scored_tokens for b in manifest.buckets.values())
+    if min_sft_scored_tokens is not None:
+        if total_bucket_scored < min_sft_scored_tokens:
+            raise ValueError(
+                f"Production {tier!r} build has {total_bucket_scored} SFT scored tokens < required {min_sft_scored_tokens}"
+            )
+        eff_batch_pos = (
+            batch_positions
+            if batch_positions is not None
+            else min(reqs["batch_positions"], max(need_bucket, total_pos))
+        )
+        eff_world_size = reqs["world_size"] if eff_batch_pos >= reqs["batch_positions"] else 1
+        if build_dir is not None:
+            planned_steps = resolve_steps_for_scored_target(
+                manifest,
+                build_dir,
+                min_sft_scored_tokens,
+                eff_batch_pos,
+                eff_world_size,
+                max_seq_len=eff_max_seq,
+                long_fraction=eff_long_frac,
+                allow_wrap=False,
+                meta_by_bucket=meta_by_bucket,
+            )
+    if min_sft_positions is not None or min_sft_scored_tokens is None:
+        need_pos = reqs["sft_positions"] if min_sft_positions is None else min_sft_positions
+        if total_pos < need_pos:
+            raise ValueError(
+                f"Production {tier!r} build has {total_pos} packed SFT positions < required {need_pos}"
+            )
+        eff_batch_pos = (
+            batch_positions
+            if batch_positions is not None
+            else min(reqs["batch_positions"], need_pos)
+        )
+        eff_world_size = reqs["world_size"] if eff_batch_pos >= reqs["batch_positions"] else 1
+        eff_steps = max(1, need_pos // eff_batch_pos)
+        _ = plan_bucket_schedule(
+            manifest,
+            total_steps=eff_steps,
+            batch_positions=eff_batch_pos,
+            world_size=eff_world_size,
+            max_seq_len=eff_max_seq,
+            long_fraction=eff_long_frac,
+            allow_wrap=False,
+        )
 
-    if manifest.pref_pairs < need_pairs:
+    if need_pairs > 0 and manifest.pref_pairs < need_pairs:
         raise ValueError(
             f"Production {tier!r} build has {manifest.pref_pairs} preference pairs < required {need_pairs}"
         )
@@ -925,10 +1225,8 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914
     ]
     if missing_domains:
         raise ValueError(f"Production {tier!r} build missing scored tokens for domains: {missing_domains}")
+    total_scored = sum(manifest.domain_scored_tokens.get(d, 0) for d in REQUIRED_PRODUCTION_DOMAINS)
     if enforce_domain_shares:
-        total_scored = sum(manifest.domain_scored_tokens.get(d, 0) for d in REQUIRED_PRODUCTION_DOMAINS)
-        if total_scored <= 0:
-            raise ValueError(f"Production {tier!r} build has zero SFT scored tokens")
         bad_shares: list[str] = []
         for dom, target_share in TARGET_SFT_DOMAIN_SHARES.items():
             actual = manifest.domain_scored_tokens.get(dom, 0) / float(total_scored)
@@ -938,14 +1236,19 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914
             raise ValueError(
                 f"Production {tier!r} build SFT scored-token shares outside ±2pp tolerance: {', '.join(bad_shares)}"
             )
-    # Enforce Python <= 40% of code scored tokens when code language stats exist.
-    code_tot = sum(manifest.code_lang_scored_tokens.values())
-    if code_tot > 0:
-        py_share = manifest.code_lang_scored_tokens.get("python", 0) / float(code_tot)
-        if py_share > MAX_PYTHON_CODE_SHARE + 1e-6:
+        local_scored_share = manifest.local_scored_tokens / float(total_scored)
+        if local_scored_share > MAX_LOCAL_SCORED_SHARE + 1e-6:
             raise ValueError(
-                f"Production {tier!r} build Python code share {py_share:.3f} exceeds max {MAX_PYTHON_CODE_SHARE:.2f}"
+                f"Production {tier!r} build local scored-token share {local_scored_share:.3f} "
+                + f"exceeds max {MAX_LOCAL_SCORED_SHARE:.2f}"
             )
+        if manifest.total_records > 0:
+            local_rec_share = manifest.local_records / float(manifest.total_records)
+            if local_rec_share > MAX_LOCAL_RECORD_SHARE + 1e-6:
+                raise ValueError(
+                    f"Production {tier!r} build local record share {local_rec_share:.3f} "
+                    + f"exceeds max {MAX_LOCAL_RECORD_SHARE:.2f}"
+                )
     # Enforce >= 75% closed tool loops out of tools scored tokens.
     if manifest.tools_total_scored_tokens > 0:
         closed_share = manifest.tools_closed_scored_tokens / float(manifest.tools_total_scored_tokens)
@@ -953,8 +1256,16 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914
             raise ValueError(
                 f"Production {tier!r} build closed tool-loop share {closed_share:.3f} < required {MIN_CLOSED_TOOL_LOOP_SHARE:.2f}"
             )
-    # Enforce locally verified preference pairs share (>= 20% of packed pairs across all local_verified_* domains).
-    if manifest.pref_pairs > 0 and manifest.pref_source_counts:
+    # Enforce realized concise Python share when Python scored tokens are tracked in scored builds.
+    if enforce_domain_shares and manifest.python_scored_tokens > 0:
+        concise_py_share = manifest.concise_python_scored_tokens / float(manifest.python_scored_tokens)
+        if concise_py_share < MIN_CONCISE_PYTHON_SHARE - 1e-6:
+            raise ValueError(
+                f"Production {tier!r} build concise Python share {concise_py_share:.3f} "
+                + f"< required {MIN_CONCISE_PYTHON_SHARE:.2f}"
+            )
+    # Enforce locally verified preference pairs share ONLY when preference pairs are required/present.
+    if need_pairs > 0 and manifest.pref_pairs > 0 and manifest.pref_source_counts:
         local_pref = sum(
             cnt for src, cnt in manifest.pref_source_counts.items() if src.startswith("local_verified_")
         )
@@ -963,17 +1274,106 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914
             raise ValueError(
                 f"Production {tier!r} build local verified preference share {local_share:.3f} < required {MIN_LOCAL_PREF_SHARE:.2f}"
             )
+    return planned_steps
 
 
-def _verify_reused_release(
+def _row_scored_tokens(row: PostTrainRow, tok: Tokenizer) -> int:
+    if row.scored_tokens is not None:
+        return row.scored_tokens
+    mask = row.assistant_action_mask
+    if mask is not None:
+        return mask.count(1) if isinstance(mask, (bytes, bytearray)) else sum(1 for m in mask if m)
+    if row.conversation is not None:
+        return sum(1 for m in render_training_record(tok, row.conversation).assistant_action_mask if m)
+    return 0
+
+
+def _check_unrecoverable_ingestion_deficits(
+    rows: Sequence[PostTrainRow],
+    tok: Tokenizer,
+    *,
+    tier: BuildTier,
+    target_total_scored: int,
+    target_scored_req: int | None,
+) -> None:
+    """Fail closed immediately after ingestion (before packing) if any domain has an unrecoverable deficit."""
+    domain_scored: dict[str, int] = {}
+    hf_domain_scored: dict[str, int] = {}
+    for row in rows:
+        sc = _row_scored_tokens(row, tok)
+        domain_scored[row.domain] = domain_scored.get(row.domain, 0) + sc
+        if not (row.source == "local" or row.source.startswith("local_")):
+            hf_domain_scored[row.domain] = hf_domain_scored.get(row.domain, 0) + sc
+    total_ingested = sum(domain_scored.get(d, 0) for d in REQUIRED_PRODUCTION_DOMAINS)
+    if total_ingested <= 0:
+        raise ValueError(
+            f"Unrecoverable SFT ingestion deficit before packing for {tier!r}: zero scored tokens ingested"
+        )
+    bad_deficits: list[str] = []
+    for dom, target_share in TARGET_SFT_DOMAIN_SHARES.items():
+        actual_tok = domain_scored.get(dom, 0)
+        expected_tok = round(target_total_scored * target_share)
+        deficit_share = (
+            (expected_tok - actual_tok) / float(target_total_scored) if target_total_scored > 0 else 0.0
+        )
+        hf_target_share = sum(w for _, w in SFT_V2_HF_SOURCE_SHARES[dom])
+        hf_expected_tok = round(target_total_scored * hf_target_share)
+        hf_actual_tok = hf_domain_scored.get(dom, 0)
+        hf_deficit_share = (
+            (hf_expected_tok - hf_actual_tok) / float(target_total_scored) if target_total_scored > 0 else 0.0
+        )
+        actual_share = actual_tok / float(total_ingested)
+        if (
+            actual_tok <= 0
+            or deficit_share > SFT_SHARE_TOLERANCE + 1e-9
+            or hf_deficit_share > SFT_SHARE_TOLERANCE + 1e-9
+            or abs(actual_share - target_share) > SFT_SHARE_TOLERANCE + 1e-9
+        ):
+            bad_deficits.append(
+                f"{dom}={actual_tok}/{expected_tok} (hf={hf_actual_tok}/{hf_expected_tok}, "
+                + f"share={actual_share:.3f}, target={target_share:.2f}±{SFT_SHARE_TOLERANCE:.2f})"
+            )
+    if bad_deficits:
+        raise ValueError(
+            f"Unrecoverable SFT ingestion deficit before packing for {tier!r}: {', '.join(bad_deficits)}"
+        )
+    if target_scored_req is not None and total_ingested < target_scored_req:
+        raise ValueError(
+            f"Unrecoverable SFT ingestion deficit before packing for {tier!r}: "
+            + f"ingested {total_ingested} scored tokens < required {target_scored_req}"
+        )
+
+
+def _verify_exclusion_artifact(out_dir: Path, manifest: PostTrainManifest) -> None:
+    expected_sha = manifest.exclusion_sha256
+    if not expected_sha:
+        return
+    excl_path = out_dir / "eval_exclusions.json"
+    if not excl_path.is_file():
+        raise ValueError(
+            f"Build {manifest.build_id!r} missing required eval_exclusions.json (expected SHA {expected_sha[:12]})"
+        )
+    raw = cast("dict[str, object]", json.loads(excl_path.read_text(encoding="utf-8")))
+    _ = verify_exclusion_payload(raw, manifest)
+
+
+def _verify_reused_release(  # noqa: PLR0913
     out_dir: Path,
     *,
     expected_tok_sha: str,
     tier: BuildTier,
     seed: int,
     is_fixture: bool,
+    min_sft_positions: int | None = None,
+    min_sft_scored_tokens: int | None = None,
+    min_pref_pairs: int | None = None,
+    required_bucket: int | None = None,
+    include_long_buckets: bool = False,
+    batch_positions: int | None = None,
+    enforce_domain_shares: bool = True,
 ) -> PostTrainManifest:
     verified = verify_build(out_dir, require_complete=True)
+    _verify_exclusion_artifact(out_dir, verified)
     if verified.tokenizer_sha256 != expected_tok_sha:
         raise ValueError(
             f"Existing build {verified.build_id!r} tokenizer_sha256={verified.tokenizer_sha256[:12]} "
@@ -991,6 +1391,32 @@ def _verify_reused_release(
         raise ValueError(
             f"Existing build {verified.build_id!r} has tier={old_rec.get('tier')!r}, "
             + f"seed={old_rec.get('seed')!r}; requested tier={tier!r}, seed={seed}"
+        )
+    if not is_fixture:
+        _ = validate_production_release(
+            verified,
+            tier=tier,
+            min_sft_positions=min_sft_positions,
+            min_sft_scored_tokens=min_sft_scored_tokens,
+            min_pref_pairs=min_pref_pairs,
+            required_bucket=required_bucket,
+            include_long_buckets=include_long_buckets,
+            enforce_domain_shares=enforce_domain_shares,
+            batch_positions=batch_positions,
+            build_dir=out_dir,
+        )
+        return verified
+    if min_sft_scored_tokens is not None:
+        actual_scored = sum(b.scored_tokens for b in verified.buckets.values())
+        if actual_scored < min_sft_scored_tokens:
+            raise ValueError(
+                f"Existing build {verified.build_id!r} has {actual_scored} SFT scored tokens "
+                + f"< requested {min_sft_scored_tokens}"
+            )
+    if min_pref_pairs is not None and verified.pref_pairs < min_pref_pairs:
+        raise ValueError(
+            f"Existing build {verified.build_id!r} has {verified.pref_pairs} preference pairs "
+            + f"< requested {min_pref_pairs}"
         )
     return verified
 
@@ -1012,22 +1438,82 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     include_long_buckets: bool = False,
     hf_loader: DatasetLoader | None = None,
     hf_rows_per_source: Mapping[str, int] | None = None,
+    sft_scored_tokens: int | None = None,
+    pref_pairs: int | None = None,
     min_sft_positions: int | None = None,
     min_pref_pairs: int | None = None,
     required_bucket: int | None = None,
     eval_exclusion_cases: int | None = None,
     enforce_domain_shares: bool | None = None,
+    shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
     pre_publish_hook: Callable[[], None] | None = None,
 ) -> tuple[PostTrainManifest, dict[str, object]]:
     """Build, verify staged shards, write `build_receipt.json`, and publish `COMPLETE.json` strictly LAST."""
     t0 = time.perf_counter()
     tok = load_verified_tokenizer(tokenizer_path)
     tok_sha = sha256_file(tokenizer_path)
+    reqs = PRODUCTION_TIER_REQUIREMENTS[tier]
+    target_pairs_total = (
+        pref_pairs
+        if pref_pairs is not None
+        else (min_pref_pairs if min_pref_pairs is not None else reqs["pref_pairs"])
+    )
+    if target_pairs_total < 0:
+        raise ValueError(f"pref_pairs must be >= 0, got {target_pairs_total}")
+    if sft_scored_tokens is not None:
+        if sft_scored_tokens <= 0:
+            raise ValueError(f"sft_scored_tokens must be positive, got {sft_scored_tokens}")
+        target_scored_req: int | None = sft_scored_tokens
+    elif min_sft_positions is None:
+        target_scored_req = reqs["sft_scored_tokens"]
+    else:
+        target_scored_req = None
+
+    use_long = tier == "max" or include_long_buckets
+    base_buckets: tuple[int, ...] = (2048, 4096, 8192) if use_long else (2048,)
+    if required_bucket is not None and required_bucket not in base_buckets:
+        buckets = tuple(sorted((*base_buckets, required_bucket)))
+    else:
+        buckets = base_buckets
+    max_bucket = max(buckets)
+
+    eff_batch_pos = reqs["batch_positions"]
+    if min_sft_positions is not None:
+        eff_batch_pos = min(eff_batch_pos, min_sft_positions)
+    elif target_scored_req is not None and target_scored_req < eff_batch_pos:
+        # Small test/smoke builds: pick the largest multiple of `max_bucket` <= `eff_batch_pos` that fits.
+        eff_batch_pos = max(max_bucket, min(eff_batch_pos, (max(1, target_scored_req // max_bucket) * max_bucket)))
+    if eff_batch_pos % max_bucket != 0:
+        eff_batch_pos = max(max_bucket, (eff_batch_pos // max_bucket) * max_bucket)
+    check_shares = (
+        (hf_rows_per_source is None) if enforce_domain_shares is None else enforce_domain_shares
+    )
+
     sub_dir = "fixtures" if is_fixture else "data"
     out_dir = out_root / "posttrain" / sub_dir / build_id
     if (out_dir / "COMPLETE.json").is_file():
+        reuse_min_pairs = (
+            (pref_pairs if pref_pairs is not None else min_pref_pairs)
+            if is_fixture
+            else target_pairs_total
+        )
         verified = _verify_reused_release(
-            out_dir, expected_tok_sha=tok_sha, tier=tier, seed=seed, is_fixture=is_fixture
+            out_dir,
+            expected_tok_sha=tok_sha,
+            tier=tier,
+            seed=seed,
+            is_fixture=is_fixture,
+            min_sft_positions=min_sft_positions,
+            min_sft_scored_tokens=(
+                sft_scored_tokens
+                if is_fixture
+                else (target_scored_req if min_sft_positions is None else None)
+            ),
+            min_pref_pairs=reuse_min_pairs,
+            required_bucket=required_bucket,
+            include_long_buckets=include_long_buckets,
+            batch_positions=eff_batch_pos,
+            enforce_domain_shares=check_shares,
         )
         receipt: dict[str, object] = {
             "build_id": build_id,
@@ -1051,11 +1537,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     elif require_firewall:
         raise ValueError("Production build requires benchmark_firewall_dir pointing to v5 firewall_bin")
 
-    use_long = tier == "max" or include_long_buckets
-    buckets = (512, 1024, 2048, 4096, 8192) if use_long else (512, 1024, 2048)
-    max_bucket = max(buckets)
-
-    # Freeze complete dev and locked evaluation panels BEFORE building training shards!
+    # Freeze complete dev and locked evaluation panels (original + expanded) BEFORE building training shards!
     excl_n = (8 if is_fixture else 128) if eval_exclusion_cases is None else eval_exclusion_cases
     excl_budgets = (256, 4096, 7168) if (not is_fixture or use_long) else (256,)
     frozen_eval_fps: frozenset[str] = (
@@ -1071,9 +1553,6 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     extra_fw: frozenset[str] = frozenset() if firewall_fingerprints is None else firewall_fingerprints
     combined_exclusions: frozenset[str] = frozen_eval_fps | extra_fw
 
-    reqs = PRODUCTION_TIER_REQUIREMENTS[tier]
-    need_pos = reqs["sft_positions"] if min_sft_positions is None else min_sft_positions
-    target_pairs_total = reqs["pref_pairs"] if min_pref_pairs is None else min_pref_pairs
     use_scored_sft = not is_fixture and hf_rows_per_source is None and (hf_loader is not None or not extra_rows)
 
     local_rows = build_local_seed_rows(
@@ -1084,38 +1563,80 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         include_long_buckets=include_long_buckets,
     )
     if fw is not None:
-        local_rows = [r for r in local_rows if passes_v5_firewall_and_holdout(r.conversation, fw)]
+        local_rows = [
+            r
+            for r in local_rows
+            if r.conversation is None or passes_v5_firewall_and_holdout(r.conversation, fw)
+        ]
     filtered_extra_rows = (
-        [r for r in extra_rows if passes_v5_firewall_and_holdout(r.conversation, fw)]
+        [
+            r
+            for r in extra_rows
+            if r.conversation is None or passes_v5_firewall_and_holdout(r.conversation, fw)
+        ]
         if fw is not None
         else list(extra_rows)
     )
     sft_fps: set[str] = {
-        normalize_fingerprint("\n".join(t.content for t in r.conversation.turns if t.role == "user"))
+        r.user_fp
+        or normalize_fingerprint(
+            "\n".join(t.content for t in (r.conversation.turns if r.conversation is not None else ()) if t.role == "user")
+        )
         for r in (*local_rows, *filtered_extra_rows)
     }
 
     consumed_revs: dict[str, str] = {}
     quarantine_stats: dict[str, dict[str, object]] = {}
+    shortfalls: dict[str, int] = {}
     hf_rows: list[PostTrainRow] = []
     hf_pairs: list[PreferencePair] = []
     pair_fps: set[str] = set()
-    topup_rows: list[PostTrainRow] = []
+    allocated_local_rows: list[PostTrainRow] = []
 
     if not is_fixture and (hf_loader is not None or not extra_rows):
         loader_fn = _load_hf_stream if hf_loader is None else hf_loader
         if use_scored_sft:
-            eff_batch_pos = min(reqs["batch_positions"], need_pos)
-            target_positions = need_pos + len(buckets) * eff_batch_pos
-            target_total_scored = max(2_000, round(target_positions * 0.45))
+            if target_scored_req is not None:
+                # Add one complete batch of scored headroom so non-wrapping scheduled updates cover target_scored_req.
+                headroom = max(512, round(eff_batch_pos * 0.55))
+                target_total_scored = target_scored_req + headroom
+            else:
+                assert min_sft_positions is not None  # noqa: S101
+                target_positions = min_sft_positions + len(buckets) * eff_batch_pos
+                target_total_scored = max(2_000, round(target_positions * 0.45))
+
             scored_targets: dict[str, int] = {}
-            for dom, src_weights in _DOMAIN_HF_SOURCE_WEIGHTS.items():
-                dom_budget = round(target_total_scored * TARGET_SFT_DOMAIN_SHARES[dom])
-                for src_name, src_w in src_weights:
-                    scored_targets[src_name] = max(1, round(dom_budget * src_w))
+            for src_list in SFT_V2_HF_SOURCE_SHARES.values():
+                for src_name, total_share in src_list:
+                    scored_targets[src_name] = max(1, round(target_total_scored * total_share))
+            mag_py_target = max(1, round(target_total_scored * SFT_V2_MAGICODER_PYTHON_SHARE))
+            mag_non_py_target = max(1, round(target_total_scored * SFT_V2_MAGICODER_NON_PYTHON_SHARE))
+
+            # Generate capped local code FIRST so any Standard/Max cap shortfall shifts cleanly to HF OpenCodeInstruct.
+            local_code_budget = round(target_total_scored * SFT_V2_LOCAL_SHARES["code"])
+            local_code_rows, local_code_scored = _build_local_allocated_rows(
+                tok,
+                domain="code",
+                target_scored_tokens=local_code_budget,
+                seed=seed,
+                max_bucket=max_bucket,
+                use_long=use_long,
+                firewall=fw,
+                excluded_fingerprints=combined_exclusions,
+                seen_sft_fps=sft_fps,
+                max_examples=MAX_LOCAL_CODE_EXAMPLES,
+                compact=True,
+            )
+            allocated_local_rows.extend(local_code_rows)
+            local_code_shortfall = max(0, local_code_budget - local_code_scored)
+            if local_code_shortfall > 0:
+                scored_targets["opencodeinstruct"] = scored_targets.get("opencodeinstruct", 0) + local_code_shortfall
+
             hf_rows, hf_pairs, consumed_revs, quarantine_stats = ingest_pinned_hf_sources(
                 tok,
                 target_scored_tokens_per_source=scored_targets,
+                magicoder_python_target=mag_py_target,
+                magicoder_non_python_target=mag_non_py_target,
                 max_sft_bucket=max_bucket,
                 target_pref_pairs=target_pairs_total,
                 firewall=fw,
@@ -1123,62 +1644,37 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 seen_sft_prompt_fps=sft_fps,
                 seen_pair_fps=pair_fps,
                 loader=loader_fn,
+                seed=seed,
+                shuffle_buffer_size=shuffle_buffer_size,
+                shortfalls_out=shortfalls,
+                compact=True,
             )
-            # Measure actual scored tokens per domain across local + HF + extra rows, then top up
-            # local reasoning/math/code/tools/grounded to hit exact 25/15/15/20/15/10 scored-token shares!
-            dom_scored: dict[str, int] = dict.fromkeys(REQUIRED_PRODUCTION_DOMAINS, 0)
-            code_lang_toks: dict[str, int] = {}
-            rendered_local: list[PostTrainRow] = []
-            for r in (*local_rows, *filtered_extra_rows):
-                row_item = r
-                if row_item.body_ids is None or row_item.assistant_action_mask is None:
-                    rec = render_training_record(tok, row_item.conversation)
-                    row_item = PostTrainRow(
-                        row_id=row_item.row_id,
-                        group_id=row_item.group_id,
-                        domain=row_item.domain,
-                        source=row_item.source,
-                        conversation=row_item.conversation,
-                        code_lang=row_item.code_lang,
-                        body_ids=rec.record.body_ids,
-                        assistant_action_mask=rec.assistant_action_mask,
-                    )
-                rendered_local.append(row_item)
-            local_rows = rendered_local[: len(local_rows)]
-            filtered_extra_rows = rendered_local[len(local_rows) :]
-            for r in (*local_rows, *hf_rows, *filtered_extra_rows):
-                assert r.body_ids is not None and r.assistant_action_mask is not None  # noqa: S101, PT018
-                if len(r.body_ids) + 2 > max_bucket + 1:
-                    continue
-                n_sc = sum(1 for m in r.assistant_action_mask if m)
-                dom_scored[r.domain] = dom_scored.get(r.domain, 0) + n_sc
-                if r.domain == "code" and r.code_lang:
-                    code_lang_toks[r.code_lang] = code_lang_toks.get(r.code_lang, 0) + n_sc
-            eff_total = (
-                round(dom_scored["chat"] / TARGET_SFT_DOMAIN_SHARES["chat"])
-                if dom_scored["chat"] > 0
-                else target_total_scored
-            )
-            py_toks = code_lang_toks.get("python", 0)
-            code_tot = sum(code_lang_toks.values())
-            prefer_non_py = code_tot > 0 and (py_toks / float(code_tot)) > 0.32
-            for dom_name in ("reasoning", "math", "code", "tools", "grounded"):
-                need_dom = max(0, round(eff_total * TARGET_SFT_DOMAIN_SHARES[dom_name]) - dom_scored[dom_name])
-                if need_dom > 0:
-                    added, added_sc = _build_local_domain_topup_rows(
-                        tok,
-                        domain=dom_name,
-                        target_scored_tokens=need_dom,
-                        seed=seed,
-                        max_bucket=max_bucket,
-                        use_long=use_long,
-                        firewall=fw,
-                        excluded_fingerprints=combined_exclusions,
-                        seen_sft_fps=sft_fps,
-                        prefer_non_python=(dom_name == "code" and prefer_non_py),
-                    )
-                    topup_rows.extend(added)
-                    dom_scored[dom_name] += added_sc
+
+            # Generate remaining explicit local SFT allocations (never unrestricted deficit backfill!).
+            for dom_name in ("chat", "math", "tools", "grounded"):
+                local_budget = round(target_total_scored * SFT_V2_LOCAL_SHARES[dom_name])
+                added, _ = _build_local_allocated_rows(
+                    tok,
+                    domain=dom_name,
+                    target_scored_tokens=local_budget,
+                    seed=seed,
+                    max_bucket=max_bucket,
+                    use_long=use_long,
+                    firewall=fw,
+                    excluded_fingerprints=combined_exclusions,
+                    seen_sft_fps=sft_fps,
+                    compact=True,
+                )
+                allocated_local_rows.extend(added)
+
+            if check_shares:
+                _check_unrecoverable_ingestion_deficits(
+                    (*local_rows, *hf_rows, *allocated_local_rows, *filtered_extra_rows),
+                    tok,
+                    tier=tier,
+                    target_total_scored=target_total_scored,
+                    target_scored_req=target_scored_req,
+                )
         else:
             hf_rows, hf_pairs, consumed_revs, quarantine_stats = ingest_pinned_hf_sources(
                 tok,
@@ -1189,25 +1685,31 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 seen_sft_prompt_fps=sft_fps,
                 seen_pair_fps=pair_fps,
                 loader=loader_fn,
+                seed=seed,
+                shuffle_buffer_size=shuffle_buffer_size,
+                compact=True,
             )
 
-    # Generate accepted, deduplicated, packable local preference pairs across math/code/tools/grounded
-    # filling the exact remaining 25% quota after UltraFeedback (50%) and Orca (25%), then interleave!
-    uf_orca_target = round(target_pairs_total * 0.50) + round(target_pairs_total * 0.25)
-    local_pair_target = (
-        max(1, target_pairs_total - uf_orca_target)
-        if not is_fixture
-        else (local_count_per_domain or 8)
-    )
-    local_pairs = build_local_preference_pairs(
-        tok,
-        target_pairs=local_pair_target,
-        seed=seed,
-        firewall=fw,
-        excluded_fingerprints=combined_exclusions,
-        seen_sft_prompt_fps=sft_fps,
-        seen_pair_fps=pair_fps,
-    )
+    # Generate accepted, deduplicated, packable local preference pairs ONLY when target_pairs_total > 0.
+    if target_pairs_total > 0:
+        uf_orca_target = round(target_pairs_total * 0.50) + round(target_pairs_total * 0.25)
+        local_pair_target = (
+            max(1, target_pairs_total - uf_orca_target)
+            if not is_fixture
+            else (local_count_per_domain or 8)
+        )
+        local_pairs = build_local_preference_pairs(
+            tok,
+            target_pairs=local_pair_target,
+            seed=seed,
+            firewall=fw,
+            excluded_fingerprints=combined_exclusions,
+            seen_sft_prompt_fps=sft_fps,
+            seen_pair_fps=pair_fps,
+        )
+    else:
+        local_pairs = []
+
     filtered_extra_pairs = (
         [
             p
@@ -1218,8 +1720,19 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if fw is not None
         else list(extra_pairs)
     )
-    all_rows = [*local_rows, *hf_rows, *topup_rows, *filtered_extra_rows]
+    all_rows: list[PostTrainRow] = []
+    all_rows.extend(local_rows)
+    local_rows.clear()
+    all_rows.extend(hf_rows)
+    hf_rows.clear()
+    all_rows.extend(allocated_local_rows)
+    allocated_local_rows.clear()
+    all_rows.extend(filtered_extra_rows)
+    filtered_extra_rows.clear()
     all_pairs = interleave_preference_pairs([*hf_pairs, *local_pairs, *filtered_extra_pairs])
+    hf_pairs.clear()
+    local_pairs.clear()
+    filtered_extra_pairs.clear()
 
     recipe = PostTrainBuildRecipe(
         build_id=build_id,
@@ -1227,6 +1740,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         min_utilization=0.0 if is_fixture else MIN_PRODUCTION_UTILIZATION,
         seed=seed,
         firewall_fingerprints=combined_exclusions,
+        batch_positions=eff_batch_pos,
+        exclusion_cases_per_domain=excl_n,
     )
     _ = build_shards(
         all_rows,
@@ -1239,6 +1754,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         is_fixture=is_fixture,
         tier=tier,
     )
+    all_rows.clear()
+    all_pairs.clear()
     _ = atomic_write_json(
         out_dir / "eval_exclusions.json",
         {
@@ -1251,19 +1768,56 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     if pre_publish_hook is not None:
         pre_publish_hook()
     staged = verify_build(out_dir, require_complete=False, verify_masks=True)
+    _verify_exclusion_artifact(out_dir, staged)
+    meta_by_bucket: dict[int, list[dict[str, object]]] | None = None
+    planned_steps: int | None = None
     if not is_fixture:
-        check_shares = (
-            (hf_rows_per_source is None) if enforce_domain_shares is None else enforce_domain_shares
-        )
-        validate_production_release(
+        if target_scored_req is not None and staged.buckets:
+            meta_by_bucket = load_bucket_metas(out_dir, sorted(staged.buckets))
+        planned_steps = validate_production_release(
             staged,
             tier=tier,
             min_sft_positions=min_sft_positions,
-            min_pref_pairs=min_pref_pairs,
+            min_sft_scored_tokens=target_scored_req if min_sft_positions is None else None,
+            min_pref_pairs=target_pairs_total,
             required_bucket=required_bucket,
             include_long_buckets=include_long_buckets,
             enforce_domain_shares=check_shares,
+            batch_positions=eff_batch_pos,
+            build_dir=out_dir,
+            meta_by_bucket=meta_by_bucket,
         )
+
+    tot_scored = sum(staged.domain_scored_tokens.values())
+    sched_prefix_summary: dict[str, object] | None = None
+    if staged.update_scored_tokens and staged.buckets and target_scored_req is not None and not is_fixture:
+        eff_max_seq = 8192 if use_long else 2048
+        eff_long_frac = 0.125 if use_long else None
+        eff_world_size = reqs["world_size"] if eff_batch_pos >= reqs["batch_positions"] else 1
+        if planned_steps is None:
+            planned_steps = resolve_steps_for_scored_target(
+                staged,
+                out_dir,
+                target_scored_req,
+                eff_batch_pos,
+                eff_world_size,
+                max_seq_len=eff_max_seq,
+                long_fraction=eff_long_frac,
+                allow_wrap=False,
+                meta_by_bucket=meta_by_bucket,
+            )
+        sched_prefix_summary = scheduled_prefix_stats(
+            staged,
+            out_dir,
+            total_steps=planned_steps,
+            batch_positions=eff_batch_pos,
+            world_size=eff_world_size,
+            max_seq_len=eff_max_seq,
+            long_fraction=eff_long_frac,
+            allow_wrap=False,
+            meta_by_bucket=meta_by_bucket,
+        )
+
     elapsed_s = time.perf_counter() - t0
     receipt = {
         "build_id": build_id,
@@ -1278,8 +1832,26 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "manifest_digest": hashlib.sha256(
             json.dumps(asdict(staged), sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest(),
+        "sft_scored_tokens_target": target_scored_req,
+        "sft_scored_tokens_actual": tot_scored,
+        "pref_pairs_target": target_pairs_total,
+        "local_scored_share": round(staged.local_scored_tokens / float(tot_scored), 5) if tot_scored > 0 else 0.0,
+        "local_record_share": (
+            round(staged.local_records / float(staged.total_records), 5) if staged.total_records > 0 else 0.0
+        ),
+        "think_scored_tokens": staged.think_scored_tokens,
+        "think_scored_share": round(staged.think_scored_tokens / float(tot_scored), 5) if tot_scored > 0 else 0.0,
+        "python_scored_tokens": staged.python_scored_tokens,
+        "concise_python_scored_tokens": staged.concise_python_scored_tokens,
+        "concise_python_share": (
+            round(staged.concise_python_scored_tokens / float(staged.python_scored_tokens), 5)
+            if staged.python_scored_tokens > 0
+            else 0.0
+        ),
         "source_revisions": consumed_revs,
         "quarantine": quarantine_stats,
+        "shortfalls": shortfalls,
+        "scheduled_prefix": sched_prefix_summary,
     }
     _ = atomic_write_json(out_dir / "build_receipt.json", receipt)
     _ = publish_complete_marker(out_dir, verify=False)
@@ -1307,6 +1879,8 @@ def run_modal_build(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal remot
     seed: int = 42,
     is_fixture: bool = False,  # noqa: FBT001, FBT002
     include_long_buckets: bool = False,  # noqa: FBT001, FBT002
+    sft_scored_tokens: int | None = None,
+    pref_pairs: int | None = None,
 ) -> dict[str, object]:
     """Execute CPU-only post-training build on Modal with reload-before-check and two-phase commit -> reload -> verify -> complete."""
     _runs_vol.reload()
@@ -1328,6 +1902,8 @@ def run_modal_build(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal remot
         seed=seed,
         is_fixture=is_fixture,
         include_long_buckets=include_long_buckets,
+        sft_scored_tokens=sft_scored_tokens,
+        pref_pairs=pref_pairs,
         pre_publish_hook=_commit_and_reload,
     )
     _runs_vol.commit()
@@ -1343,6 +1919,8 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
     seed: int = 42,
     fixture: bool = False,  # noqa: FBT001, FBT002
     include_long_buckets: bool = False,  # noqa: FBT001, FBT002
+    sft_scored_tokens: int | None = None,
+    pref_pairs: int | None = None,
 ) -> None:
     """Trigger the CPU-only Modal post-training data build."""
     res = run_modal_build.remote(
@@ -1353,5 +1931,7 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
         seed,
         fixture,
         include_long_buckets,
+        sft_scored_tokens,
+        pref_pairs,
     )
     print(json.dumps(res, indent=2, sort_keys=True))  # noqa: T201

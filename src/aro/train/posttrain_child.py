@@ -1,8 +1,10 @@
-"""Standalone isolated sandbox child runner for candidate code verification (`POST_TRAINING.md` §4).
+"""Standalone sandbox child runner for candidate code verification (`POST_TRAINING.md` §4).
 
-Uses only Python standard library modules so it runs inside a minimal `python -I -S` sandbox image
-with strict `resource` limits, duplicated private receipt descriptor, bounded stdout/stderr capture
-(64 KiB cap), per-invocation startup handshake nonce, and zero self-reported pass flags.
+Uses only Python standard library modules so it runs inside a disposable networkless `nobody`
+container (`python -I -S`) with strict `resource` limits, broker-side private expected outputs,
+`cap_fd` stdout/stderr separation (64 KiB cap), and a startup handshake distinguishing startup or
+interpreter infrastructure failures (such as exit 127) from candidate code failures. Isolation comes
+from the disposable container and broker-side evaluation rather than in-process authentication.
 """
 
 from __future__ import annotations
@@ -13,9 +15,11 @@ import os
 import resource
 import signal
 import sys
+import types
 from typing import cast
 
 MAX_OUTPUT_BYTES = 65_536
+MAX_SCRIPT_STDOUT_BYTES = 4_096
 CPU_LIMIT_SECONDS = 2
 NOFILE_LIMIT = 32
 FSIZE_LIMIT_BYTES = 1_048_576
@@ -36,6 +40,10 @@ def apply_resource_limits(*, strict_container_limits: bool = False) -> None:  # 
         resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
 
 
+def _clean_utf8(text: str) -> str:  # pragma: no cover - subprocess child sanitization
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _execute_python_raw(  # pragma: no cover - subprocess child execution
     code: str,
     function_name: str,
@@ -46,11 +54,11 @@ def _execute_python_raw(  # pragma: no cover - subprocess child execution
     try:
         compiled = compile(code, "<candidate>", "exec")
     except SyntaxError as exc:
-        return {"status": "syntax_error", "error": f"{type(exc).__name__}: {exc}", "invoked_cases": 0}
+        return {"status": "syntax_error", "error": _clean_utf8(f"{type(exc).__name__}: {exc}"), "invoked_cases": 0}
     try:
         exec(compiled, ns, ns)  # noqa: S102
     except Exception as exc:  # noqa: BLE001
-        return {"status": "runtime_error", "error": f"{type(exc).__name__}: {exc}", "invoked_cases": 0}
+        return {"status": "runtime_error", "error": _clean_utf8(f"{type(exc).__name__}: {exc}"), "invoked_cases": 0}
 
     fn_obj = ns.get(function_name)
     if not callable(fn_obj):
@@ -67,10 +75,29 @@ def _execute_python_raw(  # pragma: no cover - subprocess child execution
         except Exception as exc:  # noqa: BLE001
             return {
                 "status": "runtime_error",
-                "error": f"case {idx}: {type(exc).__name__}: {exc}",
+                "error": _clean_utf8(f"case {idx}: {type(exc).__name__}: {exc}"),
                 "invoked_cases": len(outputs),
             }
     return {"status": "ok", "outputs": outputs, "invoked_cases": len(outputs)}
+
+
+def _execute_python_script_raw(code: str) -> dict[str, object]:  # pragma: no cover - subprocess child execution
+    """Execute a standalone Python script in a fresh registered `__main__` module and return status/error receipt."""
+    try:
+        compiled = compile(code, "<script>", "exec")
+    except SyntaxError as exc:
+        return {"status": "syntax_error", "error": _clean_utf8(f"{type(exc).__name__}: {exc}")}
+    main_mod = types.ModuleType("__main__")
+    sys.modules["__main__"] = main_mod
+    try:
+        exec(compiled, main_mod.__dict__, main_mod.__dict__)  # noqa: S102
+    except SystemExit as exc:
+        if exc.code is None or exc.code == 0:
+            return {"status": "ok"}
+        return {"status": "runtime_error", "error": _clean_utf8(f"SystemExit: {exc.code}")}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "runtime_error", "error": _clean_utf8(f"{type(exc).__name__}: {exc}")}
+    return {"status": "ok"}
 
 
 def _write_all(fd: int, data: bytes) -> None:  # pragma: no cover - subprocess child I/O
@@ -78,6 +105,36 @@ def _write_all(fd: int, data: bytes) -> None:  # pragma: no cover - subprocess c
     while view:
         written = os.write(fd, view)
         view = view[written:]
+
+
+def _open_capture_fd(name: str, target_fd: int) -> int:  # pragma: no cover - subprocess child I/O
+    fd = os.memfd_create(name)
+    os.set_inheritable(fd, False)  # noqa: FBT003
+    _ = os.dup2(fd, target_fd)
+    return fd
+
+
+def _encode_receipt(result: dict[str, object], captured_bytes: int, nonce: str) -> bytes:  # pragma: no cover - subprocess child I/O
+    result["nonce"] = nonce
+    try:
+        encoded = (json.dumps(result, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        err_res: dict[str, object] = {
+            "status": "non_json_output",
+            "error": _clean_utf8(str(exc)),
+            "invoked_cases": result.get("invoked_cases", 0),
+            "nonce": nonce,
+        }
+        return (json.dumps(err_res, allow_nan=False) + "\n").encode("utf-8")
+    if len(encoded) + captured_bytes > MAX_OUTPUT_BYTES and result.get("status") == "ok":
+        overflow_res: dict[str, object] = {
+            "status": "output_overflow",
+            "error": f"combined output exceeded {MAX_OUTPUT_BYTES} bytes",
+            "invoked_cases": result.get("invoked_cases", 0),
+            "nonce": nonce,
+        }
+        return (json.dumps(overflow_res, allow_nan=False) + "\n").encode("utf-8")
+    return encoded
 
 
 def main() -> int:  # pragma: no cover - subprocess child entrypoint
@@ -91,22 +148,23 @@ def main() -> int:  # pragma: no cover - subprocess child entrypoint
     req = cast("dict[str, object]", json.loads(raw.decode("utf-8")))
     nonce = str(req["nonce"])
 
-    # Save trusted receipt channel on a private descriptor and capture candidate stdout+stderr into an in-memory fd.
+    # Save trusted receipt channel on a private descriptor and capture candidate stdout/stderr separately.
     receipt_fd = os.dup(1)
     os.set_inheritable(receipt_fd, False)  # noqa: FBT003
-    cap_fd = os.memfd_create("aro_candidate_io")
-    os.set_inheritable(cap_fd, False)  # noqa: FBT003
-    _ = os.dup2(cap_fd, 1)
-    _ = os.dup2(cap_fd, 2)
+    cap_out_fd = _open_capture_fd("aro_candidate_out", 1)
+    cap_err_fd = _open_capture_fd("aro_candidate_err", 2)
 
     _write_all(receipt_fd, f"ARO_HANDSHAKE:{nonce}\n".encode())
     lang = str(req.get("language", "python"))
+    mode = str(req.get("mode", "call_function"))
     if lang != "python":
         result: dict[str, object] = {
             "status": "unsupported_language",
             "error": f"language={lang!r}",
             "invoked_cases": 0,
         }
+    elif mode == "exec_script":
+        result = _execute_python_script_raw(str(req["code"]))
     else:
         result = _execute_python_raw(
             str(req["code"]),
@@ -117,35 +175,22 @@ def main() -> int:  # pragma: no cover - subprocess child entrypoint
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(OSError, ValueError):
             _ = stream.flush()
-    captured_bytes = os.fstat(cap_fd).st_size
-    os.close(cap_fd)
+    out_bytes = os.fstat(cap_out_fd).st_size
+    err_bytes = os.fstat(cap_err_fd).st_size
+    captured_bytes = out_bytes + err_bytes
+    if mode == "exec_script" and captured_bytes <= MAX_OUTPUT_BYTES:
+        result["stdout"] = os.pread(cap_out_fd, MAX_SCRIPT_STDOUT_BYTES, 0).decode("utf-8", errors="replace")
+        result["stderr"] = os.pread(cap_err_fd, MAX_SCRIPT_STDOUT_BYTES, 0).decode("utf-8", errors="replace")
+        result["truncated"] = out_bytes > MAX_SCRIPT_STDOUT_BYTES
+    os.close(cap_out_fd)
+    os.close(cap_err_fd)
     if captured_bytes > MAX_OUTPUT_BYTES:
         result = {
             "status": "output_overflow",
             "error": f"candidate stdout/stderr ({captured_bytes} bytes) exceeded {MAX_OUTPUT_BYTES} bytes",
             "invoked_cases": result.get("invoked_cases", 0),
         }
-    result["nonce"] = nonce
-    try:
-        encoded_receipt = (json.dumps(result, allow_nan=False) + "\n").encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        non_json_res: dict[str, object] = {
-            "status": "non_json_output",
-            "error": str(exc),
-            "invoked_cases": result.get("invoked_cases", 0),
-            "nonce": nonce,
-        }
-        encoded_receipt = (json.dumps(non_json_res, allow_nan=False) + "\n").encode("utf-8")
-    else:
-        if len(encoded_receipt) + captured_bytes > MAX_OUTPUT_BYTES and result.get("status") == "ok":
-            overflow_res: dict[str, object] = {
-                "status": "output_overflow",
-                "error": f"combined output exceeded {MAX_OUTPUT_BYTES} bytes",
-                "invoked_cases": result.get("invoked_cases", 0),
-                "nonce": nonce,
-            }
-            encoded_receipt = (json.dumps(overflow_res, allow_nan=False) + "\n").encode("utf-8")
-    _write_all(receipt_fd, encoded_receipt)
+    _write_all(receipt_fd, _encode_receipt(result, captured_bytes, nonce))
     os.close(receipt_fd)
     return 0
 

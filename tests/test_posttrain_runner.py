@@ -61,15 +61,64 @@ def _tiny_model(seed: int = 19) -> AROLanguageModel:
 
 
 def test_optimizer_groups() -> None:
-    """Separate decay/embedding/radial/no-decay groups respect LR scales."""
+    """Separate decay/embedding/res_alpha/role_pairs/radial/no-decay groups isolate `token_emb` from `log_gamma`."""
+    from aro.train.posttrain_runner import set_optimizer_lr  # noqa: PLC0415
+
     m = _tiny_model()
-    opt = build_posttrain_optimizer(m, lr=1e-4, weight_decay=0.01, emb_lr_scale=0.25, radial_lr_scale=0.5)
+    opt = build_posttrain_optimizer(
+        m,
+        lr=1e-4,
+        weight_decay=0.01,
+        emb_lr_scale=0.25,
+        radial_lr_scale=0.5,
+        res_alpha_lr_scale=0.2,
+        role_pairs_lr_scale=0.4,
+    )
     by_name = {str(cast("dict[str, object]", g)["name"]): cast("dict[str, object]", g) for g in opt.param_groups}
-    assert set(by_name) == {"decay", "embedding", "radial_metric", "no_decay"}
+    assert set(by_name) == {"decay", "embedding", "res_alpha", "role_pairs", "radial_metric", "no_decay"}
     assert float(str(by_name["decay"]["weight_decay"])) == pytest.approx(0.01)
     assert float(str(by_name["embedding"]["weight_decay"])) == pytest.approx(0.0)
+    assert float(str(by_name["res_alpha"]["weight_decay"])) == pytest.approx(0.0)
+    assert float(str(by_name["role_pairs"]["weight_decay"])) == pytest.approx(0.0)
+    assert float(str(by_name["radial_metric"]["weight_decay"])) == pytest.approx(0.0)
+    assert float(str(by_name["no_decay"]["weight_decay"])) == pytest.approx(0.0)
     assert float(str(by_name["embedding"]["lr"])) == pytest.approx(2.5e-5)
+    assert float(str(by_name["res_alpha"]["lr"])) == pytest.approx(2.0e-5)
+    assert float(str(by_name["role_pairs"]["lr"])) == pytest.approx(4.0e-5)
     assert float(str(by_name["radial_metric"]["lr"])) == pytest.approx(5.0e-5)
+    assert float(str(by_name["no_decay"]["lr"])) == pytest.approx(1.0e-4)
+
+    # `token_emb` is separated from `log_gamma` (which lives in `no_decay` at 1.0x LR).
+    emb_ids = {id(p) for p in cast("list[torch.nn.Parameter]", by_name["embedding"]["params"])}
+    no_decay_ids = {id(p) for p in cast("list[torch.nn.Parameter]", by_name["no_decay"]["params"])}
+    res_alpha_ids = {id(p) for p in cast("list[torch.nn.Parameter]", by_name["res_alpha"]["params"])}
+    role_pairs_ids = {id(p) for p in cast("list[torch.nn.Parameter]", by_name["role_pairs"]["params"])}
+    assert emb_ids == {id(m.token_emb)}
+    assert id(m.log_gamma) in no_decay_ids
+    expected_res_alpha = {id(p) for n, p in m.named_parameters() if n.endswith(".res_alpha_s")}
+    expected_role_pairs = {id(p) for n, p in m.named_parameters() if n.endswith(".w_role_pairs")}
+    assert len(expected_res_alpha) == 4
+    assert len(expected_role_pairs) == 2
+    assert res_alpha_ids == expected_res_alpha
+    assert role_pairs_ids == expected_role_pairs
+
+    set_optimizer_lr(opt, 2e-4)
+    assert float(str(by_name["embedding"]["lr"])) == pytest.approx(5.0e-5)
+    assert float(str(by_name["res_alpha"]["lr"])) == pytest.approx(4.0e-5)
+    assert float(str(by_name["role_pairs"]["lr"])) == pytest.approx(8.0e-5)
+    assert float(str(by_name["radial_metric"]["lr"])) == pytest.approx(1.0e-4)
+    assert float(str(by_name["no_decay"]["lr"])) == pytest.approx(2.0e-4)
+
+    # `StageRunConfig` carries `res_alpha_lr_scale` and `role_pairs_lr_scale` cleanly.
+    cfg = StageRunConfig(
+        stage="sft",
+        total_steps=2,
+        peak_lr=1e-4,
+        res_alpha_lr_scale=0.25,
+        role_pairs_lr_scale=0.5,
+    )
+    assert cfg.res_alpha_lr_scale == pytest.approx(0.25)
+    assert cfg.role_pairs_lr_scale == pytest.approx(0.5)
 
 
 def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # noqa: PLR0914
@@ -575,6 +624,28 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR091
     assert r_xs2.steps_completed == 0
     for p, p0 in zip(m_xseg.parameters(), xseg_init, strict=True):
         torch.testing.assert_close(p, p0, rtol=0.0, atol=0.0)
+    # Consecutive 2nd RL divergence recovery across attempt dirs (att_2 -> att_3) succeeds cleanly with self-contained infer ckpt + sidecar!
+    assert r_xs2.last_boundary_path is not None
+    r_xs3 = train_online(
+        m_xseg,
+        OnlineRlConfig(
+            num_rollout_batches=4,
+            segment_end_batch=4,
+            peak_lr=5e-1,
+            policy_cfg=PolicyLossConfig(mode="dr_grpo", action_budget_h=16, clip_low=0.999, clip_high=1.001),
+            max_clip_frac=0.0,
+            consecutive_guard_limit=2,
+        ),
+        DistributedContext(),
+        _collect_xseg,
+        attempt_dir=tmp_path / "rl_xseg_att3",
+        resume_from=Path(r_xs2.last_boundary_path),
+    )
+    assert r_xs3.stopped_early_reason == "rl_divergence_guard_triggered"
+    assert r_xs3.last_boundary_path is not None
+    rec3_path = Path(r_xs3.last_boundary_path)
+    assert rec3_path.with_suffix(".meta.json").is_file()
+    assert (rec3_path.parent / "checkpoint_step_000000.pt").is_file()
     # Round 4 P1-8 + P1-6: durable `latest_boundary.json` points to persisted half-LR recovery checkpoint!
     latest_meta = cast("dict[str, object]", json.loads((xseg_dir / "latest_boundary.json").read_text(encoding="utf-8")))
     assert str(latest_meta["resume_path"]).startswith("recovery_step_000000_from_")
@@ -825,6 +896,28 @@ def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(  # noq
     assert resolved_resume.parent.resolve() == att2.resolve()
     assert resolved_resume.name.startswith("recovery_step_000000_from_")
     assert r2.last_boundary_path == str(resolved_resume)
+    # Round-4: Recovery fork writes `.meta.json` sidecar + `latest_boundary.json` SHAs and avoids `torch.load`!
+    from aro.data.scaling_corpus import sha256_file  # noqa: PLC0415
+    from tools.modal_posttrain import LocalVolumeProbe  # noqa: PLC0415
+
+    assert resolved_resume.with_suffix(".meta.json").is_file()
+    expected_rec_sha = sha256_file(resolved_resume)
+    expected_inf_sha = sha256_file(att1 / "checkpoint_step_000000.pt")
+    assert latest["resume_sha256"] == expected_rec_sha
+    assert latest["infer_sha256"] == expected_inf_sha
+    orig_torch_load = torch.load
+
+    def _forbid_torch_load(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("torch.load must NOT be called when recovery fork .meta.json exists")
+
+    monkeypatch.setattr(torch, "load", _forbid_torch_load)
+    rec_meta = LocalVolumeProbe(tmp_path).read_checkpoint_meta(str(resolved_resume))
+    monkeypatch.setattr(torch, "load", orig_torch_load)
+    assert rec_meta is not None
+    assert rec_meta["resume_sha256"] == expected_rec_sha
+    assert rec_meta["infer_sha256"] == expected_inf_sha
+    assert float(str(cast("dict[str, object]", rec_meta["snapshot"])["lr_scale"])) == pytest.approx(0.5)
+
     rec_raw = cast("dict[str, object]", torch.load(resolved_resume, map_location="cpu", weights_only=True))
     assert rec_raw["rl_recovery_fork"] is True
     assert float(str(cast("dict[str, object]", rec_raw["snapshot"])["lr_scale"])) == pytest.approx(0.5)

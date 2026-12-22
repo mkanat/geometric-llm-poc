@@ -7,6 +7,7 @@ from typing import cast
 
 import pytest
 
+from aro.data.posttrain_tasks import make_python_tool_task
 from aro.train import posttrain_child
 from aro.train.posttrain_sandbox import (
     CHILD_RUNNER_SOURCE,
@@ -17,6 +18,7 @@ from aro.train.posttrain_sandbox import (
     SandboxRawResult,
     SubprocessSandboxBackend,
     build_modal_exec_command,
+    execute_python_script,
     qualify_sandbox_backend,
     verify_batch,
 )
@@ -191,3 +193,167 @@ def test_fake_backend_receipt_guards_and_private_expectations() -> None:
     broken = _FakeBackend([(SandboxRawResult(127, b"", b"python not found"), False), (SandboxRawResult(127, b"", b""), False)])
     with pytest.raises(SandboxInfraError, match="qualification failed"):
         qualify_sandbox_backend(broken)
+
+
+def test_execute_python_script_and_python_tool_task_traces() -> None:  # noqa: PLR0914, PLR0915
+    """`execute_python_script` captures stdout, truncates at 4 KiB, reports syntax/runtime/infra errors, and matches all 4 task families."""
+    backend = SubprocessSandboxBackend()
+
+    ok = execute_python_script("print(6 * 7)\n", backend=backend)
+    assert ok.ok is True
+    assert ok.stdout == "42\n"
+    assert ok.error is None
+    assert ok.truncated is False
+    assert ok.infra_error is False
+
+    syn = execute_python_script("def broken(:\n", backend=backend)
+    assert syn.ok is False
+    assert syn.infra_error is False
+    assert syn.error is not None
+    assert "SyntaxError" in syn.error
+
+    rt = execute_python_script("print('before')\n1 / 0\n", backend=backend)
+    assert rt.ok is False
+    assert rt.stdout == "before\n"
+    assert rt.error is not None
+    assert "ZeroDivisionError" in rt.error
+
+    trunc = execute_python_script("print('x' * 5000, end='')\n", backend=backend)
+    assert trunc.ok is True
+    assert len(trunc.stdout) == posttrain_child.MAX_SCRIPT_STDOUT_BYTES
+    assert trunc.truncated is True
+
+    ov = execute_python_script("print('z' * 70000)\n", backend=backend)
+    assert ov.ok is False
+    assert ov.infra_error is False
+    assert ov.error is not None
+    assert "exceeded" in ov.error
+
+    to = execute_python_script("import time\ntime.sleep(2.0)\n", backend=backend, timeout_s=0.25)
+    assert to.ok is False
+    assert to.infra_error is False
+    assert to.error is not None
+    assert "timeout" in to.error
+
+    fake = _FakeBackend(
+        [
+            (SandboxRawResult(127, b"", b"python missing"), False),
+            (SandboxRawResult(0, b"{not json", b""), True),
+        ]
+    )
+    inf = execute_python_script("print(1)", backend=fake)
+    assert inf.ok is False
+    assert inf.infra_error is True
+    bad = execute_python_script("print(1)", backend=fake)
+    assert bad.ok is False
+    assert bad.infra_error is False
+    assert bad.error is not None
+    assert "bad_receipt" in bad.error
+
+    # Verify EVERY `make_python_tool_task` family's golden AND buggy debug scripts match real CPython output/errors!
+    seen_families: set[str] = set()
+    for seed in range(1, 80):
+        tsk = make_python_tool_task(seed, split="train", include_debug_turn=True)
+        fam = str(tsk.private_key["family"])
+        if fam in seen_families:
+            continue
+        seen_families.add(fam)
+        assert tsk.reference_conversation is not None
+        buggy_code = str(tsk.reference_conversation.turns[2].tool_calls[0].arguments["code"])
+        resp_content = cast("dict[str, object]", tsk.reference_conversation.turns[3].tool_responses[0].content)
+        expected_bug_err = str(resp_content["error"])
+        golden_code = str(tsk.private_key["reference_code"])
+        expected_ans = str(tsk.private_key["expected_answer"])
+
+        bug_res = execute_python_script(buggy_code, backend=backend)
+        assert bug_res.ok is False
+        assert bug_res.error == expected_bug_err
+
+        gold_res = execute_python_script(golden_code, backend=backend)
+        assert gold_res.ok is True
+        assert gold_res.stdout.strip() == expected_ans
+        if len(seen_families) == 4:
+            break
+    assert seen_families == {"arith_combo", "table_stats", "prime_divisors", "string_transform"}
+
+
+def test_execute_python_script_main_guard_system_exit_and_surrogates() -> None:
+    """`execute_python_script` runs `__main__`, preserves `sys.exit(0)` stdout, reports `sys.exit(2)`, and sanitizes surrogates."""
+    backend = SubprocessSandboxBackend()
+
+    main_res = execute_python_script(
+        'if __name__ == "__main__":\n    print("main_ran")\n',
+        backend=backend,
+    )
+    assert main_res.ok is True
+    assert main_res.stdout == "main_ran\n"
+    assert main_res.error is None
+
+    exit0 = execute_python_script(
+        'import sys\nprint("done")\nsys.exit(0)\n',
+        backend=backend,
+    )
+    assert exit0.ok is True
+    assert exit0.stdout == "done\n"
+    assert exit0.error is None
+
+    exit2 = execute_python_script(
+        'import sys\nprint("partial")\nsys.exit(2)\n',
+        backend=backend,
+    )
+    assert exit2.ok is False
+    assert exit2.stdout == "partial\n"
+    assert exit2.error == "SystemExit: 2"
+    assert exit2.infra_error is False
+
+    surr = execute_python_script(
+        'raise ValueError("\\ud800")\n',
+        backend=backend,
+    )
+    assert surr.ok is False
+    assert surr.infra_error is False
+    assert surr.error is not None
+    assert "ValueError" in surr.error
+    _ = surr.error.encode("utf-8")
+
+    # Host broker also sanitizes unpaired surrogates if a receipt contains JSON-escaped surrogates directly.
+    surr_backend = _FakeBackend(
+        [
+            (
+                SandboxRawResult(
+                    0,
+                    b'{"status":"runtime_error","nonce":"__NONCE__","stdout":"hi\\ud800","error":"err\\udc00"}',
+                    b"",
+                ),
+                True,
+            )
+        ]
+    )
+    surr_host = execute_python_script("pass", backend=surr_backend)
+    assert surr_host.ok is False
+    assert surr_host.error is not None
+    _ = surr_host.stdout.encode("utf-8")
+    _ = surr_host.error.encode("utf-8")
+
+
+def test_round4_execute_python_script_stderr_separation_and_main_module() -> None:
+    """`execute_python_script` isolates stderr from stdout and registers the script as `sys.modules['__main__']`."""
+    backend = SubprocessSandboxBackend()
+
+    sep = execute_python_script(
+        'import sys; print("diag", file=sys.stderr); print(42)\n',
+        backend=backend,
+    )
+    assert sep.ok is True
+    assert sep.stdout == "42\n"
+    assert "diag" not in sep.stdout
+    assert "diag" in sep.stderr
+    assert sep.truncated is False
+
+    main_mod = execute_python_script(
+        "x = 42\nimport __main__\nprint(__main__.x)\n",
+        backend=backend,
+    )
+    assert main_mod.ok is True
+    assert main_mod.stdout == "42\n"
+    assert main_mod.stderr == ""

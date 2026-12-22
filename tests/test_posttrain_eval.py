@@ -556,3 +556,63 @@ def test_round5_eval_short_vs_long_grounding_gate_locked_long_docs_and_deadline(
         stop_deadline_unix=0.0,
     )
     assert lc_trunc.truncated_by_deadline is True
+
+
+def test_kv_batched_eval_matches_serial_and_handles_fallbacks() -> None:
+    """KV-cached batched greedy eval matches serial greedy decoding and preserves deadline/fallback semantics."""
+    model = _tiny_model().eval()
+    kv_outs: dict[str, tuple[int, ...]] = {}
+    serial_outs: dict[str, tuple[int, ...]] = {}
+
+    kv_cases = (
+        EvalCase("a", "g1", "math", (0, 5, 6), max_new_tokens=4, stop_token_ids=(3, 0)),
+        EvalCase("b", "g2", "math", (0, 7, 8, 9, 10), max_new_tokens=4, stop_token_ids=(3, 0)),
+    )
+    serial_cases = (
+        EvalCase("a", "g1", "math", (0, 5, 6), max_new_tokens=4, stop_token_ids=(3, 4, 0)),
+        EvalCase("b", "g2", "math", (0, 7, 8, 9, 10), max_new_tokens=4, stop_token_ids=(3, 4, 0)),
+    )
+    ok = VerificationVerdict(passed=True, score=1.0, valid_stop=True)
+    _ = evaluate_stage(
+        model,
+        EvalPanel("kv", "dev", kv_cases),
+        lambda c, g: (kv_outs.__setitem__(c.case_id, g), ok)[1],
+        stage="sft",
+        checkpoint_sha256="a" * 64,
+    )
+    _ = evaluate_stage(
+        model,
+        EvalPanel("ser", "dev", serial_cases),
+        lambda c, g: (serial_outs.__setitem__(c.case_id, g), ok)[1],
+        stage="sft",
+        checkpoint_sha256="a" * 64,
+    )
+    for cid in ("a", "b"):
+        if 4 not in serial_outs[cid]:
+            assert kv_outs[cid] == serial_outs[cid]
+
+    # Multi-turn tools KV path and deadline truncation on a serial-only (preference) panel.
+    tool_rep = evaluate_stage(
+        model,
+        EvalPanel("kv_tool", "dev", (EvalCase("t_kv", "gt", "tools", (0, 5, 6), max_new_tokens=3, stop_token_ids=(3, 0), max_turns=2),)),
+        lambda _c, _g: ok,
+        stage="sft",
+        checkpoint_sha256="a" * 64,
+        tool_responder=lambda _c, _ids, turn_idx: ((11, 12), turn_idx >= 1),
+    )
+    assert tool_rep.domains["tools"].eligible == 1
+
+    ser_dl = evaluate_stage(
+        model,
+        EvalPanel(
+            "ser_dl",
+            "dev",
+            (EvalCase("p0", "gp", "preference", (0, 5, 6), max_new_tokens=2, chosen_ids=(0, 5, 6, 7), rejected_ids=(0, 5, 6, 8)),),
+        ),
+        lambda _c, _g: ok,
+        stage="pref",
+        checkpoint_sha256="a" * 64,
+        stop_deadline_unix=0.0,
+    )
+    assert ser_dl.truncated_by_deadline is True
+    assert ser_dl.cases == ()

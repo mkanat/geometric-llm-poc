@@ -276,6 +276,15 @@ def _score_branch_mean_lp(
     return float(-branch_nll.mean().item())
 
 
+def _kv_stop_id(case: EvalCase, eod_id: int | None, max_seq_len: int) -> int | None:
+    if eod_id is None or case.max_new_tokens <= 0:
+        return None
+    if len(case.prompt_ids) + case.max_new_tokens > max_seq_len:
+        return None
+    non_eod = [t for t in case.stop_token_ids if t != eod_id]
+    return non_eod[0] if len(non_eod) == 1 else None
+
+
 def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
     model: AROLanguageModel,
     session: StaticInferenceSession,
@@ -300,24 +309,38 @@ def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
             failure_reason=None if passed else "rejected_preferred",
             context_budget=case.context_budget,
         )
+    eod_id = model.cfg.eod_token_id
     if case.domain == "tools" and tool_responder is not None and case.max_turns > 1:
         running = list(case.prompt_ids)
         total_out_tokens = 0
         last_turn_ids: tuple[int, ...] = ()
         remaining = case.max_new_tokens
+        non_eod = [t for t in case.stop_token_ids if t != eod_id] if eod_id is not None else []
+        kv_im_end = non_eod[0] if len(non_eod) == 1 else None
         for turn_idx in range(case.max_turns):
             if remaining <= 0:
                 break
-            prompt_t = torch.tensor([running], dtype=torch.long, device=dev)
-            full_out = session.generate(
-                prompt_t,
-                max_new_tokens=remaining,
-                temperature=0.0,
-                top_k=0,
-                stop_token_ids=case.stop_token_ids,
-            )
-            turn_slice = full_out[0, len(running) :].cpu()
-            turn_ids = tuple(cast("list[int]", turn_slice.tolist()))
+            kv_budget = min(remaining, model.cfg.max_seq_len - len(running))
+            if kv_im_end is not None and kv_budget > 0:
+                turn_ids = session.sample_actions(
+                    [running],
+                    max_new_tokens=kv_budget,
+                    group_size=1,
+                    temperature=0.0,
+                    top_k=0,
+                    im_end_token_id=kv_im_end,
+                ).action_ids[0]
+            else:
+                prompt_t = torch.tensor([running], dtype=torch.long, device=dev)
+                full_out = session.generate(
+                    prompt_t,
+                    max_new_tokens=remaining,
+                    temperature=0.0,
+                    top_k=0,
+                    stop_token_ids=case.stop_token_ids,
+                )
+                turn_slice = full_out[0, len(running) :].cpu()
+                turn_ids = tuple(cast("list[int]", turn_slice.tolist()))
             running.extend(turn_ids)
             total_out_tokens += len(turn_ids)
             last_turn_ids = turn_ids
@@ -362,7 +385,7 @@ def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
     )
 
 
-def evaluate_stage(  # noqa: PLR0913, PLR0914
+def evaluate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     panel: EvalPanel,
     verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
@@ -378,7 +401,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
     """Evaluate `model` on `panel` using strict FP32: generative, preference-likelihood, and multi-turn tools."""
     was_training = model.training
     dev = module_device(model)
-    results: list[EvalCaseResult] = []
+    results_by_idx: dict[int, EvalCaseResult] = {}
     excluded_by_domain: dict[str, int] = {}
     truncated = False
     raw_nll_sum = 0.0
@@ -392,14 +415,62 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
         _ = model.eval()
         try:
             session = StaticInferenceSession(model)
-            for case in panel.cases:
-                if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-                    truncated = True
-                    break
+            eod_id = model.cfg.eod_token_id
+            kv_groups: dict[tuple[int, int], list[tuple[int, EvalCase]]] = {}
+            serial_cases: list[tuple[int, EvalCase]] = []
+            for c_idx, case in enumerate(panel.cases):
                 if not case.eligible:
                     excluded_by_domain[case.domain] = excluded_by_domain.get(case.domain, 0) + 1
                     continue
-                results.append(_eval_one_case(model, session, case, verifier, dev, tool_responder))
+                is_pref = case.chosen_ids is not None and case.rejected_ids is not None
+                is_multi_tool = case.domain == "tools" and tool_responder is not None and case.max_turns > 1
+                im_end_id = (
+                    None
+                    if (is_pref or is_multi_tool)
+                    else _kv_stop_id(case, eod_id, model.cfg.max_seq_len)
+                )
+                if im_end_id is not None:
+                    kv_groups.setdefault((case.max_new_tokens, im_end_id), []).append((c_idx, case))
+                else:
+                    serial_cases.append((c_idx, case))
+
+            eval_batch_size = 32 if dev.type == "cuda" else 8
+            for (m_tok, im_end_id), grp in kv_groups.items():
+                for off in range(0, len(grp), eval_batch_size):
+                    if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                        truncated = True
+                        break
+                    chunk = grp[off : off + eval_batch_size]
+                    act_batch = session.sample_actions(
+                        [c.prompt_ids for _, c in chunk],
+                        max_new_tokens=m_tok,
+                        group_size=1,
+                        temperature=0.0,
+                        top_k=0,
+                        im_end_token_id=im_end_id,
+                    )
+                    for row_i, (c_idx, case) in enumerate(chunk):
+                        gen_ids = act_batch.action_ids[row_i]
+                        verdict = verifier(case, gen_ids)
+                        results_by_idx[c_idx] = EvalCaseResult(
+                            case_id=case.case_id,
+                            group_id=case.group_id,
+                            domain=case.domain,
+                            passed=verdict.passed,
+                            score=float(verdict.score),
+                            valid_stop=verdict.valid_stop,
+                            output_tokens=len(gen_ids),
+                            failure_reason=verdict.failure_reason,
+                            context_budget=case.context_budget,
+                        )
+                if truncated:
+                    break
+
+            for c_idx, case in serial_cases:
+                if truncated or (stop_deadline_unix is not None and time.time() >= stop_deadline_unix):
+                    truncated = True
+                    break
+                results_by_idx[c_idx] = _eval_one_case(model, session, case, verifier, dev, tool_responder)
 
             if not truncated:
                 raw_nll_sum, raw_targets, raw_bytes, raw_bpb = _score_raw_windows_fp64(
@@ -409,6 +480,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
                 if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
                     truncated = True
                 else:
+                    lc_trunc: list[bool] = []
                     lc_scores = score_long_context(
                         model,
                         panel.long_docs,
@@ -417,19 +489,26 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
                         session=session,
                         corrupt=len(panel.long_docs) >= 2,
                         require_fp32=True,
+                        stop_deadline_unix=stop_deadline_unix,
+                        truncated_out=lc_trunc,
                     )
-                    long_intact = {
-                        s.context_len: float(np.mean(s.intact)) / float(panel.long_target_window)
-                        for s in lc_scores
-                    }
-                    long_corrupt = {
-                        s.context_len: float(np.mean(s.corrupted)) / float(panel.long_target_window)
-                        for s in lc_scores
-                        if s.corrupted is not None
-                    }
+                    if lc_trunc:
+                        truncated = True
+                    else:
+                        long_intact = {
+                            s.context_len: float(np.mean(s.intact)) / float(panel.long_target_window)
+                            for s in lc_scores
+                        }
+                        long_corrupt = {
+                            s.context_len: float(np.mean(s.corrupted)) / float(panel.long_target_window)
+                            for s in lc_scores
+                            if s.corrupted is not None
+                        }
         finally:
             if was_training:
                 _ = model.train()
+
+    results = [results_by_idx[i] for i in sorted(results_by_idx)]
 
     by_domain: dict[str, list[EvalCaseResult]] = {}
     for res in results:

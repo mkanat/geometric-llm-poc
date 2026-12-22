@@ -1624,27 +1624,35 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     ):
         seq_i = 0
 
-        def _fake_gen(
+        from aro.inference import ActionBatch  # noqa: PLC0415
+
+        def _fake_sample_actions(
             self: StaticInferenceSession,
-            prompt_t: torch.Tensor,
+            prompt_ids: list[list[int]],
             _seq: list[tuple[int, ...]] = scripted_seq,
             _pfx: list[int] = tool_prefix_ids,
             **kwargs: object,
-        ) -> torch.Tensor:
+        ) -> ActionBatch:
             nonlocal seq_i
             _ = (self, kwargs)
-            got_head = [int(prompt_t[(0, j)].item()) for j in range(min(len(_pfx), int(prompt_t.shape[1])))]
-            is_tool_prompt = got_head == _pfx
-            if is_tool_prompt and seq_i < len(_seq):
-                toks = _seq[seq_i]
-                seq_i += 1
-            else:
-                toks = (IM_END_ID,)
-            add_t = torch.tensor([list(toks)], dtype=prompt_t.dtype, device=prompt_t.device)
-            return torch.cat([prompt_t, add_t], dim=1)
+            acts: list[tuple[int, ...]] = []
+            for p_row in prompt_ids:
+                got_head = [int(t) for t in p_row[: len(_pfx)]]
+                if got_head == _pfx and seq_i < len(_seq):
+                    acts.append(_seq[seq_i])
+                    seq_i += 1
+                else:
+                    acts.append((IM_END_ID,))
+            return ActionBatch(
+                prompt_ids=tuple(tuple(int(t) for t in p) for p in prompt_ids),
+                action_ids=tuple(acts),
+                behavior_log_probs=tuple(tuple(0.0 for _ in a) for a in acts),
+                stop_reasons=tuple("im_end" for _ in acts),
+                group_indices=tuple(range(len(acts))),
+            )
 
         with monkeypatch.context() as mp:
-            mp.setattr(StaticInferenceSession, "generate", _fake_gen)
+            mp.setattr(StaticInferenceSession, "sample_actions", _fake_sample_actions)
             ev_out = _run_stage_cli(
                 {
                     "stage": "eval",

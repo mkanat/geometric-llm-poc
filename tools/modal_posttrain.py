@@ -1537,13 +1537,19 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     # Read resume cursor BEFORE admission so completed work is NEVER re-priced!
     res_stage, res_step, res_cursor = _read_resume_snapshot_cursor(plan.resume_from, probe)
     planned_stages = _planned_stages(plan)
+    pending_eval_stage = None if pending_eval_info is None else str(pending_eval_info.get("stage", ""))
     remaining_stages_for_admission: list[str] = []
     remaining_fracs: dict[str, float] = {}
-    if plan.stage == "all" and plan.long_extension == "run" and "long_extension" not in completed_stages:
+    if (
+        plan.stage == "all"
+        and plan.long_extension == "run"
+        and "long_extension" not in completed_stages
+        and pending_eval_stage != "long_extension"
+    ):
         remaining_stages_for_admission.append("long_extension")
     resume_idx = planned_stages.index(res_stage) if (res_stage and res_stage in planned_stages) else 0
     for idx, st_n in enumerate(planned_stages):
-        if st_n in completed_stages or idx < resume_idx:
+        if st_n in completed_stages or st_n == pending_eval_stage or idx < resume_idx:
             continue
         remaining_stages_for_admission.append(st_n)
         if plan.resume_from is not None and idx == resume_idx and res_stage == st_n:

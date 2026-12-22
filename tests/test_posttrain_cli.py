@@ -1194,3 +1194,93 @@ def test_posttrain_worker_cuda_microbatch_and_chunk_defaults() -> None:
     assert pw._default_chunk_size(cuda_dev, {}) == 1024  # pyright: ignore[reportPrivateUsage]
     assert pw._default_chunk_size(cpu_dev, {}) == 256  # pyright: ignore[reportPrivateUsage]
     assert pw._default_chunk_size(cuda_dev, {"chunk_size": 512}) == 512  # pyright: ignore[reportPrivateUsage]
+
+
+def test_pending_eval_resume_does_not_double_count_stage_or_eval(tmp_path: Path) -> None:
+    """Resuming a stage waiting on `pending_eval` excludes its completed training and avoids double-charging its eval slot."""
+    probe = LocalVolumeProbe(tmp_path / "vol")
+    plan = resolve_plan(
+        "lite",
+        PostTrainOverrides(
+            sft_steps=192,
+            eval_panel="locked",
+            parent="runs/base.pt",
+            parent_sha256="a" * 64,
+            budget_usd=25.0,
+        ),
+    )
+    probe.write_json(
+        "posttrain/pend_sft/campaign_manifest.json",
+        {
+            "run_name": "pend_sft",
+            "plan_sha256": plan.canonical_sha256(),
+            "accepted_parent": "runs/base.pt",
+            "accepted_parent_sha256": "a" * 64,
+            "completed_stages": [],
+            "pending_eval": {
+                "stage": "sft",
+                "candidate": "runs/sft_192.pt",
+                "candidate_sha256": "b" * 64,
+                "eval_panel": "dev",
+            },
+        },
+    )
+    probe.write_json(
+        "posttrain/pend_sft/campaign_ledger.json",
+        {"spent_usd": 4.65, "running_usd": 0.0, "build_receipt_usd": 0.12},
+    )
+
+    class _RealisticLiteExec(_FakeExecutor):
+        @override
+        def run_posttrain_segment(
+            self,
+            stage: str,
+            plan: PostTrainSpec,
+            *,
+            parent_path: str,
+            parent_sha256: str | None,
+            attempt_dir: str,
+            segment_end: int | None = None,
+            resume_from: str | None = None,
+            eval_stage: str | None = None,
+            eval_panel_override: str | None = None,
+            baseline_path: str | None = None,
+            baseline_sha256: str | None = None,
+            timeout_s: int = 3600,
+            stop_deadline_s: int | None = None,
+            checkpoint_interval_s: int = 600,
+        ) -> dict[str, object]:
+            out = super().run_posttrain_segment(
+                stage,
+                plan,
+                parent_path=parent_path,
+                parent_sha256=parent_sha256,
+                attempt_dir=attempt_dir,
+                segment_end=segment_end,
+                resume_from=resume_from,
+                eval_stage=eval_stage,
+                eval_panel_override=eval_panel_override,
+                baseline_path=baseline_path,
+                baseline_sha256=baseline_sha256,
+                timeout_s=timeout_s,
+                stop_deadline_s=stop_deadline_s,
+                checkpoint_interval_s=checkpoint_interval_s,
+            )
+            out["spend_usd"] = 1.0
+            return out
+
+    fake = _RealisticLiteExec(pref_promoted=True, rl_promoted=True, locked_promoted=True)
+    res = execute_orchestration(
+        plan,
+        dry_run=False,
+        run_name="pend_sft",
+        executor=fake,
+        volume_probe=probe,
+    )
+    est = cast("dict[str, object]", res["estimate"])
+    sft_est = cast("dict[str, object]", est["sft"])
+    cal_est = cast("dict[str, object]", est["calibration_eval"])
+    assert float(str(sft_est["usd"])) == pytest.approx(0.0)
+    assert float(str(cal_est["wall_hours"])) == pytest.approx(0.75 * 1.25 + 0.5)
+    assert res.get("halted_reason") is None
+    assert [c[0] for c in fake.calls] == ["eval", "pref", "eval", "rl", "eval", "eval"]

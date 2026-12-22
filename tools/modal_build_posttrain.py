@@ -159,8 +159,8 @@ SFT_V2_HF_SOURCE_SHARES: dict[str, tuple[tuple[str, float], ...]] = {
         ("smoltalk2_magpie", 0.130),
     ),
     "code": (
-        ("codefeedback", 0.040),
         ("magicoder_oss", 0.100),
+        ("codefeedback", 0.040),
         ("opencodeinstruct", 0.166),
     ),
     "reasoning": (
@@ -914,8 +914,9 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     code_non_py_shortfall = 0
                     eff_limit = py_limit + non_py_limit
                 elif name == "opencodeinstruct":
-                    eff_limit = base_limit + code_py_shortfall
+                    eff_limit = base_limit + code_py_shortfall + code_non_py_shortfall
                     code_py_shortfall = 0
+                    code_non_py_shortfall = 0
                 elif name == "codefeedback":
                     eff_limit = base_limit + code_non_py_shortfall
                     code_non_py_shortfall = 0

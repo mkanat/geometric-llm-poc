@@ -164,9 +164,9 @@ SFT_V2_HF_SOURCE_SHARES: dict[str, tuple[tuple[str, float], ...]] = {
         ("opencodeinstruct", 0.166),
     ),
     "reasoning": (
-        ("smoltalk2_system_think", 0.030),
-        ("smoltalk2_multiturn_think", 0.030),
-        ("openthoughts3", 0.040),
+        ("openthoughts3", 0.015),
+        ("smoltalk2_multiturn_think", 0.025),
+        ("smoltalk2_system_think", 0.060),
     ),
     "math": (("openmathinstruct2", 0.116),),
     "tools": (
@@ -175,8 +175,8 @@ SFT_V2_HF_SOURCE_SHARES: dict[str, tuple[tuple[str, float], ...]] = {
         ("smoltalk2_hermes", 0.0140),
     ),
     "grounded": (
-        ("hotpotqa", 0.010),
-        ("smoltalk2_table_gpt", 0.023),
+        ("smoltalk2_table_gpt", 0.015),
+        ("hotpotqa", 0.018),
     ),
 }
 SFT_V2_MAGICODER_PYTHON_SHARE = 0.015
@@ -1339,9 +1339,10 @@ def _check_unrecoverable_ingestion_deficits(
             f"Unrecoverable SFT ingestion deficit before packing for {tier!r}: {', '.join(bad_deficits)}"
         )
     if target_scored_req is not None and total_ingested < target_scored_req:
+        dom_summary = ", ".join(f"{d}={domain_scored.get(d, 0)}" for d in REQUIRED_PRODUCTION_DOMAINS)
         raise ValueError(
             f"Unrecoverable SFT ingestion deficit before packing for {tier!r}: "
-            + f"ingested {total_ingested} scored tokens < required {target_scored_req}"
+            + f"ingested {total_ingested} scored tokens < required {target_scored_req} ({dom_summary})"
         )
 
 

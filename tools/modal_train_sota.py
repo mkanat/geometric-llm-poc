@@ -48,6 +48,7 @@ from aro.train.sota_717m import (
 if TYPE_CHECKING:
     from aro.kernels import FP8Mode
     from aro.train.sota_717m import Arch717MSpec, Schedule717MSpec
+    from aro.train.train_lm import CooldownCurve
 
 app = modal.App("aro-train-sota")
 _image = mt.build_modal_image()
@@ -424,6 +425,18 @@ def _run_lr_sweep(
     _ = sys.stdout.write(f"[lr_sweep] saved -> {out_path}\n")
 
 
+def _resolve_extra_milestones(
+    extra_milestones: str,
+    cd_curve: CooldownCurve,
+    preset: str,
+) -> tuple[int, ...]:
+    if extra_milestones:
+        return tuple(int(x.strip()) for x in extra_milestones.split(",") if x.strip())
+    if cd_curve == "one_minus_sqrt" and preset == "717m_21b":
+        return (159_500, 159_750)
+    return ()
+
+
 @app.local_entrypoint()
 def main(  # noqa: PLR0913, PLR0914, PLR0915
     *,
@@ -437,12 +450,16 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
     global_batch_tokens: int = V5_READER_UPDATE_TOKENS,
     gpu: str = "H100!",
     peak_lr: float = 0.0,
+    min_lr: float = 0.0,
+    cooldown_curve: str = "linear",
+    extra_milestones: str = "",
     lr_sweep: str = "",
     pilot_updates: int = 500,
     target_updates: int = 0,
     cooldown_updates: int = 0,
     segment_steps: int = 0,
     resume_main_step: int = 0,
+    extension_parent: str = "",
     skip_main: bool = False,
     enable_long_extension: bool = False,
     fresh: bool = False,
@@ -454,8 +471,15 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
         raise ValueError(f"Unsupported optimizer {optimizer!r}; expected 'muon_adamw' or 'adamw'")
     if fp8_mode not in {"off", "safe"}:
         raise ValueError(f"Unsupported fp8_mode {fp8_mode!r}; expected 'off' or 'safe'")
+    if cooldown_curve not in {"linear", "one_minus_sqrt"}:
+        raise ValueError(
+            f"Unsupported cooldown_curve {cooldown_curve!r}; expected 'linear' or 'one_minus_sqrt'"
+        )
     opt_mode: Literal["muon_adamw", "adamw"] = "muon_adamw" if optimizer == "muon_adamw" else "adamw"
     fp8_typed: FP8Mode = "safe" if fp8_mode == "safe" else "off"
+    cd_curve: CooldownCurve = "one_minus_sqrt" if cooldown_curve == "one_minus_sqrt" else "linear"
+    parsed_extra_milestones = _resolve_extra_milestones(extra_milestones, cd_curve, preset)
+    ext_min_lr = min_lr if min_lr > 0.0 else None
 
     # Derive default corpus_subdir from the selected schedule (`smoke_v5` vs `sota_v5_21b`) (`P0-I`).
     resolved_corpus = corpus_subdir or sched_spec.default_corpus_subdir
@@ -533,6 +557,9 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
             global_batch_tokens=global_batch_tokens,
             segment_steps_override=segment_steps,
             peak_lr=peak_lr,
+            min_lr_override=ext_min_lr,
+            cooldown_curve=cd_curve,
+            extra_milestone_steps=parsed_extra_milestones,
         )
         if sched_spec.ext_updates > 0
         else None
@@ -556,8 +583,10 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
         else None
     )
     main_updates_eff = target_updates if target_updates > 0 else sched_spec.main_updates
+    main_toks = 0 if skip_main else main_updates_eff * V5_READER_UPDATE_TOKENS
+    ext_toks = (sched_spec.ext_updates * V5_READER_UPDATE_TOKENS) if ext_spec is not None else 0
     long_toks = (sched_spec.long_ext_updates * V5_READER_UPDATE_TOKENS) if long_ext_spec is not None else 0
-    total_toks = (main_updates_eff + sched_spec.ext_updates) * V5_READER_UPDATE_TOKENS + long_toks
+    total_toks = main_toks + ext_toks + long_toks
     world_size = main_spec.world_size
     scale_eff = 1.0 if world_size == 1 else (0.80 if world_size <= 4 else 0.75)
     est_tps = arch_spec.est_tok_per_s * world_size * scale_eff
@@ -570,6 +599,8 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
         "main_run": main_run,
         "ext_run": ext_run if ext_spec is not None else None,
         "long_ext_run": long_ext_run if long_ext_spec is not None else None,
+        "extension_parent": extension_parent or None,
+        "skip_main": skip_main,
         "corpus_subdir": resolved_corpus,
         "optimizer": opt_mode,
         "fp8_mode": fp8_typed,
@@ -578,6 +609,9 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
         "microbatch_tokens": DEFAULT_MICROBATCH_TOKENS,
         "gpu": gpu,
         "peak_lr": main_spec.peak_lr,
+        "ext_min_lr": None if ext_spec is None else ext_spec.resolved_min_lr,
+        "cooldown_curve": cd_curve,
+        "extra_milestone_steps": list(parsed_extra_milestones),
         "main_steps": main_spec.target_steps,
         "ext_steps": 0 if ext_spec is None else (ext_spec.target_steps - main_spec.target_steps),
         "long_ext_steps": 0 if long_ext_spec is None else (long_ext_spec.target_steps - (ext_spec.target_steps if ext_spec is not None else main_spec.target_steps)),
@@ -606,9 +640,12 @@ def main(  # noqa: PLR0913, PLR0914, PLR0915
         )
 
     if ext_spec is not None:
+        ext_initial_resume = (
+            extension_parent or f"{main_run}/resume_step_{main_spec.target_steps:06d}.pt"
+        )
         final_res = _run_phase_loop(
             ext_spec,
-            initial_resume=f"{main_run}/resume_step_{main_spec.target_steps:06d}.pt",
+            initial_resume=ext_initial_resume,
             initial_reset_cursor=True,
             auto_resume=not fresh,
         )

@@ -15,9 +15,11 @@ import pytest
 import torch
 from torch import nn
 
-from aro.data.scaling_corpus import verify_corpus_manifest
+from aro.data.scaling_corpus import sha256_file, verify_corpus_manifest
+from aro.data.v5_recipe import write_v5_complete_marker, write_v5_root_manifest
 from aro.kernels import fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     HybridMuonAdamW,
     ModelOptimizerConfig,
@@ -29,11 +31,14 @@ from aro.nn_utils import (
 from aro.train.modal_train import run_modal_scaling_segment
 from aro.train.scaling_runner import (
     ScalingJobSpec,
+    average_inference_checkpoints,
     check_cost_admission,
+    compute_run_lineage_sha256,
     copy_aro_body_weights,
     current_git_revision,
     init_scaling_model,
     run_scaling_segment,
+    save_inference_checkpoint,
 )
 from aro.train.train_lm import (
     BlockManifest,
@@ -925,10 +930,12 @@ def test_checkpoint_payloads_keep_their_keys_and_resume_bitwise(
         "dev_scored_utf8_bytes",
         "distinct_tokens_seen",
         "lineage_sha256",
+        "phase",
         "step",
         "tokenizer_hash",
         "tokens_seen",
     ]
+    assert cast("dict[str, object]", milestone["summary"])["phase"] == spec.corpus_phase
     assert sorted(cast("dict[str, object]", milestone["state_dict"])) == sorted(
         cast("dict[str, object]", resume["model_state"])
     )
@@ -1237,3 +1244,254 @@ def test_metrics_jsonl_stream_and_pilot_cooldown_override(
     assert pilot_spec.target_steps == 2500
     assert pilot_spec.cooldown_start_step == 2250
     assert pilot_spec.cooldown_steps == 250
+
+
+def _make_child_v5_release(parent_dir: Path, child_dir: Path, *, parent_root_override: str | None = None) -> str:
+    """Copy a certified v5 release into a new child directory with declared parent_manifest_root_sha256."""
+    _ = shutil.copytree(parent_dir, child_dir)
+    raw = cast("dict[str, object]", json.loads((child_dir / "manifest.json").read_text(encoding="utf-8")))
+    parent_root = str(raw["manifest_root_sha256"]) if parent_root_override is None else parent_root_override
+    fields_map = {k: v for k, v in raw.items() if k != "manifest_root_sha256"}
+    fields_map["recipe_sha256"] = "c" * 64
+    fields_map["parent_manifest_root_sha256"] = parent_root
+    child_root, _ = write_v5_root_manifest(child_dir, fields_map, write_complete_marker=False)
+    _ = write_v5_complete_marker(child_dir, fields_map, child_root)
+    return child_root
+
+
+def test_cooldown_v2_child_release_transition_lineage_and_strict_same_phase(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """Child cooldown release accepts main->extension with new min_lr/curve, enforces strict same-phase resume."""
+    data_root = tmp_path / "data"
+    parent_dir = data_root / "b01"
+    vocab_size = 128
+    _ = write_tiny_v5_corpus(
+        parent_dir,
+        vocab_size=vocab_size,
+        main_updates=8,
+        ext_updates=8,
+        update_tokens=32,
+        seq_len=8,
+        ext_seq_len=16,
+        dev_tokens=256,
+        final_tokens=256,
+    )
+    child_dir = data_root / "cd2_01"
+    child_root = _make_child_v5_release(parent_dir, child_dir)
+    unrelated_dir = data_root / "unrelated_01"
+    _ = _make_child_v5_release(parent_dir, unrelated_dir, parent_root_override="0" * 64)
+
+    parent_manifest = verify_corpus_manifest(parent_dir, phase="main", verify_train=False)
+    child_manifest = verify_corpus_manifest(child_dir, phase="extension", verify_train=False)
+    assert child_manifest.train.sha256 == child_root
+    assert child_manifest.parent_manifest_root_sha256 == parent_manifest.train.sha256
+    assert child_root != parent_manifest.train.sha256
+
+    out_root = tmp_path / "runs"
+    mcfg = _tiny_aro_cfg(eod_token_id=0) | {"vocab_size": vocab_size, "max_seq_len": 16}
+    main_spec = _tiny_segment_spec(
+        "b01",
+        run_name="b01_main",
+        model_cfg=mcfg,
+        corpus_phase="main",
+        target_steps=2,
+        segment_steps=2,
+        microbatch_size=2,
+        grad_accum_steps=2,
+        seq_len=8,
+        peak_lr=1e-2,
+        min_lr=1e-3,
+        warmup_steps=1,
+        eval_every=2,
+        eval_batches=1,
+        precision="fp32",
+    )
+
+    # Legacy payloads missing cooldown_curve/extra_milestone_steps default cleanly, and invalid curve fails.
+    legacy_payload = main_spec.to_payload()
+    _ = legacy_payload.pop("cooldown_curve")
+    _ = legacy_payload.pop("extra_milestone_steps")
+    assert ScalingJobSpec.from_payload(legacy_payload) == main_spec
+    with pytest.raises(ValueError, match="cooldown_curve"):
+        _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"cooldown_curve": "cosine"})
+
+    # Lineage SHA-256 is unchanged for linear (no cooldown_curve key) and distinct for one_minus_sqrt.
+    lin_sha = compute_run_lineage_sha256(main_spec, parent_manifest)
+    sqrt_sha = compute_run_lineage_sha256(
+        replace(main_spec, cooldown_curve="one_minus_sqrt"), parent_manifest
+    )
+    assert lin_sha != sqrt_sha
+
+    res_main = run_scaling_segment(main_spec, data_root=data_root, output_root=out_root, device="cpu")
+    assert res_main.completed is True
+    main_inf = _load_payload(out_root / "b01_main" / "step_000002.pt")
+    assert cast("dict[str, object]", main_inf["summary"])["phase"] == "main"
+
+    # Transition main -> extension onto declared child release with new min_lr, 1-sqrt curve, and tail extra milestone.
+    ext_spec = replace(
+        main_spec,
+        run_name="cd2_ext",
+        corpus_subdir="cd2_01",
+        corpus_phase="extension",
+        target_steps=5,
+        segment_steps=2,
+        microbatch_size=2,
+        grad_accum_steps=1,
+        seq_len=16,
+        min_lr=1e-5,
+        cooldown_start_step=2,
+        cooldown_steps=3,
+        cooldown_curve="one_minus_sqrt",
+        extra_milestone_steps=(3,),
+        resume_from="b01_main/resume_step_000002.pt",
+        reset_data_cursor=True,
+        expected_parent_step=2,
+        expected_parent_phase="main",
+    )
+    res_ext1 = run_scaling_segment(ext_spec, data_root=data_root, output_root=out_root, device="cpu")
+    assert res_ext1.completed is False
+    assert res_ext1.end_step == 4
+    ext_dir = out_root / "cd2_ext"
+    # Extra milestone step 3 saved lightweight inference checkpoint ONLY (no heavy resume checkpoint).
+    assert (ext_dir / "step_000003.pt").is_file()
+    assert not (ext_dir / "resume_step_000003.pt").is_file()
+    step3_inf = _load_payload(ext_dir / "step_000003.pt")
+    assert cast("dict[str, object]", step3_inf["summary"])["phase"] == "extension"
+    # Segment end step 4 saved both resume and inference checkpoints with cooldown_curve recorded.
+    step4_res = _load_payload(ext_dir / "resume_step_000004.pt")
+    assert cast("dict[str, object]", step4_res["schedule_state"])["cooldown_curve"] == "one_minus_sqrt"
+
+    # Unrelated child release (wrong parent_manifest_root_sha256) is rejected on main -> extension.
+    with pytest.raises(ValueError, match="corpus_manifest_hash"):
+        _ = run_scaling_segment(
+            replace(ext_spec, run_name="bad_parent_ext", corpus_subdir="unrelated_01"),
+            data_root=data_root,
+            output_root=out_root,
+            device="cpu",
+        )
+
+    # Same-phase extension -> extension resume rejects any min_lr, cooldown_curve, or corpus_manifest mismatch!
+    ext_seg2 = replace(
+        ext_spec,
+        resume_from="cd2_ext/resume_step_000004.pt",
+        reset_data_cursor=False,
+    )
+    with pytest.raises(ValueError, match="resolved_min_lr"):
+        _ = run_scaling_segment(
+            replace(ext_seg2, min_lr=2e-5), data_root=data_root, output_root=out_root, device="cpu"
+        )
+    with pytest.raises(ValueError, match="cooldown_curve"):
+        _ = run_scaling_segment(
+            replace(ext_seg2, cooldown_curve="linear"),
+            data_root=data_root,
+            output_root=out_root,
+            device="cpu",
+        )
+    with pytest.raises(ValueError, match="corpus_manifest_hash"):
+        _ = run_scaling_segment(
+            replace(ext_seg2, corpus_subdir="b01"),
+            data_root=data_root,
+            output_root=out_root,
+            device="cpu",
+        )
+
+    # Valid same-phase extension -> extension finishes at step 5 with exact min_lr=1e-5.
+    res_ext2 = run_scaling_segment(ext_seg2, data_root=data_root, output_root=out_root, device="cpu")
+    assert res_ext2.completed is True
+    assert res_ext2.end_step == 5
+    assert res_ext2.history[-1].lr == pytest.approx(1e-5)
+
+    # Deleting step_000005.pt and re-running reconstructs inference checkpoint with `"phase": "extension"`.
+    (ext_dir / "step_000005.pt").unlink()
+    _ = run_scaling_segment(
+        replace(ext_seg2, resume_from="cd2_ext/resume_step_000005.pt"),
+        data_root=data_root,
+        output_root=out_root,
+        device="cpu",
+    )
+    rebuilt_inf = _load_payload(ext_dir / "step_000005.pt")
+    assert cast("dict[str, object]", rebuilt_inf["summary"])["phase"] == "extension"
+
+
+def test_average_inference_checkpoints_weighted_sum_and_buffers(tmp_path: Path) -> None:  # noqa: PLR0914
+    """Sequential CPU checkpoint averaging computes exact weighted sum and preserves frame_contrasts."""
+    spec = _tiny_segment_spec("unused", run_name="avg_src", corpus_phase="extension", precision="fp32")
+    m1 = init_scaling_model(replace(spec, seed=1))
+    m2 = init_scaling_model(replace(spec, seed=2))
+    m3 = init_scaling_model(replace(spec, seed=3))
+    weights = (0.20, 0.30, 0.50)
+    paths: list[Path] = []
+    for step, model in ((159_500, m1), (159_750, m2), (160_000, m3)):
+        p = tmp_path / f"step_{step:06d}.pt"
+        save_inference_checkpoint(
+            p,
+            model,
+            spec,
+            {
+                "step": step,
+                "phase": "extension",
+                "tokens_seen": 20_971_520_000,
+                "lineage_sha256": "a" * 64,
+                "dev_bpb": 0.9999,
+                "dev_nll": 1.9999,
+                "dev_ppl": 7.388,
+                "dev_scored_targets": 262_144,
+                "dev_capability": {"chat": 0.5},
+                "dev_long_context": {"bpb": 1.1},
+            },
+        )
+        paths.append(p)
+
+    # Without explicit dev_metrics, stale terminal dev metrics MUST NOT be inherited.
+    out_no_metrics = tmp_path / "step_160000_avg3_no_metrics.pt"
+    no_metrics_sha = average_inference_checkpoints(list(zip(paths, weights, strict=True)), out_no_metrics)
+    assert no_metrics_sha == sha256_file(out_no_metrics)
+    loaded_no_metrics = load_checkpoint(out_no_metrics, device="cpu")
+    summary_no_metrics = cast("dict[str, object]", loaded_no_metrics.payload["summary"])
+    assert summary_no_metrics["phase"] == "extension"
+    assert summary_no_metrics["lineage_sha256"] == "a" * 64
+    for stale_key in (
+        "dev_bpb",
+        "dev_nll",
+        "dev_ppl",
+        "dev_scored_targets",
+        "dev_capability",
+        "dev_long_context",
+    ):
+        assert stale_key not in summary_no_metrics
+
+    # With explicit dev_metrics, ONLY the newly evaluated dev metrics are recorded.
+    out_path = tmp_path / "step_160000_avg3.pt"
+    out_sha = average_inference_checkpoints(
+        list(zip(paths, weights, strict=True)),
+        out_path,
+        dev_metrics={"dev_bpb": 0.8712, "dev_nll": 1.2345},
+    )
+    assert out_sha == sha256_file(out_path)
+
+    loaded = load_checkpoint(out_path, device="cpu")
+    for name, param in loaded.model.named_parameters():
+        expected = (
+            weights[0] * dict(m1.named_parameters())[name]
+            + weights[1] * dict(m2.named_parameters())[name]
+            + weights[2] * dict(m3.named_parameters())[name]
+        )
+        assert torch.allclose(param, expected, atol=1e-6), name
+    assert torch.equal(loaded.model.frame_contrasts, m3.frame_contrasts)
+
+    summary = cast("dict[str, object]", loaded.payload["summary"])
+    assert summary["phase"] == "extension"
+    assert summary["dev_bpb"] == pytest.approx(0.8712)
+    assert summary["dev_nll"] == pytest.approx(1.2345)
+    assert "dev_ppl" not in summary
+    assert "dev_capability" not in summary
+    assert "dev_long_context" not in summary
+    assert summary["lineage_sha256"] == "a" * 64
+    avg_meta = cast("dict[str, object]", summary["averaging"])
+    assert avg_meta["weights"] == [0.2, 0.3, 0.5]
+    sources = cast("list[dict[str, object]]", avg_meta["sources"])
+    assert [s["sha256"] for s in sources] == [sha256_file(p) for p in paths]
+
+    with pytest.raises(ValueError, match="non-empty"):
+        _ = average_inference_checkpoints([], out_path)
+    with pytest.raises(ValueError, match=r"sum to 1\.0"):
+        _ = average_inference_checkpoints([(paths[0], 0.5), (paths[1], 0.4)], out_path)

@@ -389,3 +389,72 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
         _ = resolve_long_extension_spec(
             plan, run_name="incomp", resume_training_config=completed_ext.to_payload(), resume_step=10
         )
+
+
+def test_p0_2_shared_calib_eval_partition_and_p1_7_rollout_length_repricing() -> None:
+    """Shared calibration/eval allowance partitions without double-counting, and measured RL gen length reprices RL."""
+    lite = resolve_plan("lite")
+    full_calib_usd = estimate(lite).calibration_eval.usd
+    cal_part = estimate(lite, stages_subset=["calibrate"], include_cpu_build=False, stage_remaining_fractions={"calibrate": 0.25})
+    dev_part = estimate(lite, stages_subset=["eval"], include_cpu_build=False, stage_remaining_fractions={"eval": 0.75})
+    assert cal_part.calibration_eval.usd + dev_part.calibration_eval.usd == pytest.approx(full_calib_usd, rel=1e-6)
+
+    # Standard (4 GPUs) single-GPU eval share matches its 1/4 share of cluster calibration budget.
+    std = resolve_plan("standard")
+    std_cal = estimate(std, stages_subset=["calibrate"], include_cpu_build=False, stage_remaining_fractions={"calibrate": 0.25})
+    std_dev = estimate(std, stages_subset=["eval"], include_cpu_build=False, stage_remaining_fractions={"eval": 0.75})
+    assert std_cal.calibration_eval.usd + std_dev.calibration_eval.usd == pytest.approx(estimate(std).calibration_eval.usd, rel=1e-6)
+
+    # P1-7: measured rollout generation length scales remaining RL GPU estimate accurately ($2.40 -> $4.79).
+    est_256 = estimate(lite, ThroughputRates(rl_action_tok_per_s=280.0, rl_mean_gen_tokens=256.0))
+    est_512 = estimate(lite, ThroughputRates(rl_action_tok_per_s=280.0, rl_mean_gen_tokens=512.0))
+    assert est_256.rl.usd == pytest.approx(2.40, abs=0.01)
+    assert est_512.rl.usd == pytest.approx(4.79, abs=0.01)
+    with pytest.raises(ValueError, match="rl_mean_gen_tokens"):
+        _ = ThroughputRates(rl_mean_gen_tokens=0.0)
+
+
+def test_p1_3_locked_plan_dev_screen_pricing() -> None:
+    """Standalone `stages_subset=['eval']` on a locked plan prices a dev screen, not locked eval."""
+    locked_192 = resolve_plan(
+        "lite",
+        PostTrainOverrides(sft_steps=192, eval_panel="locked", budget_usd=25.0),
+    )
+    dev_192 = resolve_plan(
+        "lite",
+        PostTrainOverrides(sft_steps=192, eval_panel="dev", budget_usd=25.0),
+    )
+    # Dev screen on a locked plan must match dev pricing ($1.539910), never locked ($3.993766).
+    dev_screen_on_locked = estimate(
+        locked_192,
+        stages_subset=["eval"],
+        include_cpu_build=False,
+        stage_remaining_fractions={"eval": 0.25},
+    )
+    dev_screen_on_dev = estimate(
+        dev_192,
+        stages_subset=["eval"],
+        include_cpu_build=False,
+        stage_remaining_fractions={"eval": 0.25},
+    )
+    assert dev_screen_on_locked.expected_compute_usd == pytest.approx(1.539910, abs=1e-4)
+    assert dev_screen_on_locked.expected_compute_usd == pytest.approx(
+        dev_screen_on_dev.expected_compute_usd, rel=1e-9
+    )
+
+    # Explicit `eval_locked` subset prices the locked panel (0.5h single H100 + $0.25 sandbox).
+    locked_panel_est = estimate(
+        locked_192,
+        stages_subset=["eval_locked"],
+        include_cpu_build=False,
+    )
+    assert locked_panel_est.expected_compute_usd == pytest.approx(
+        0.5 * gpu_hourly_rate_usd("H100!") + 0.25, abs=1e-4
+    )
+
+    # Full-plan (`stages_subset=None`) still prices locked evaluation and admits 192-step Lite under $25.
+    full_locked = estimate(locked_192)
+    full_dev = estimate(dev_192)
+    assert full_locked.calibration_eval.usd > full_dev.calibration_eval.usd
+    assert full_locked.reserved_usd < 25.0
+    assert admit(locked_192).admitted

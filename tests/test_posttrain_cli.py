@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
 import pytest
 from tokenizers import Tokenizer
@@ -942,3 +942,235 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     assert res_dl.get("halted_reason") is None
     assert len(fake_dl.calls) == 2
     assert fake_dl.calls[1][3] == "runs/sft_dl_64.pt"
+
+
+def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noqa: PLR0914
+    """Regression coverage for P0-1, P0-2, P0-4, P1-3, P1-4, P1-7, P1-8 from Codex double-check."""
+    from pathlib import Path as _Path  # noqa: PLC0415
+
+    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from tools.modal_build_posttrain import build_frozen_eval_exclusions  # noqa: PLC0415
+
+    # P0-1: CPU probe image uses `mt.build_modal_image()` (same image spec as GPU image, with tokenizers/numpy).
+
+    assert type(mp_mod._cpu_probe_image) is type(mp_mod._gpu_image)  # pyright: ignore[reportPrivateUsage]
+    assert mp_mod.__file__ is not None
+    assert "_cpu_probe_image = mt.build_modal_image()" in _Path(mp_mod.__file__).read_text(encoding="utf-8")
+
+    # P0-2: Fresh $25 Lite campaign passes BOTH dry-run AND full auto-calibrated execution under $25!
+    lite_plan = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt"))
+    dry = execute_orchestration(lite_plan, dry_run=True)
+    assert dry["admitted"] is True
+    assert float(str(dry["projected_total_usd"])) == pytest.approx(22.86, abs=0.01)
+
+    probe_lite = LocalVolumeProbe(tmp_path / "lite_cal_probe")
+    probe_lite.write_json("posttrain/data/pt01/build_receipt.json", {"cost_usd": 0.16})
+
+    class _LiteRealisticExecutor(_FakeExecutor):
+        @override
+        def run_posttrain_segment(
+            self,
+            stage: str,
+            plan: PostTrainSpec,
+            *,
+            parent_path: str,
+            parent_sha256: str | None,
+            attempt_dir: str,
+            segment_end: int | None = None,
+            resume_from: str | None = None,
+            eval_stage: str | None = None,
+            eval_panel_override: str | None = None,
+            baseline_path: str | None = None,
+            baseline_sha256: str | None = None,
+            timeout_s: int = 3_600,
+            stop_deadline_s: int | None = None,
+            checkpoint_interval_s: int = 600,
+        ) -> dict[str, object]:
+            out = super().run_posttrain_segment(
+                stage,
+                plan,
+                parent_path=parent_path,
+                parent_sha256=parent_sha256,
+                attempt_dir=attempt_dir,
+                segment_end=segment_end,
+                resume_from=resume_from,
+                eval_stage=eval_stage,
+                eval_panel_override=eval_panel_override,
+                baseline_path=baseline_path,
+                baseline_sha256=baseline_sha256,
+                timeout_s=timeout_s,
+                stop_deadline_s=stop_deadline_s,
+                checkpoint_interval_s=checkpoint_interval_s,
+            )
+            spend_by_stage = {"calibrate": 0.50, "sft": 3.58, "pref": 2.24, "rl": 2.40, "eval": 1.00}
+            out["spend_usd"] = spend_by_stage[stage]
+            if stage == "calibrate":
+                probe_lite.write_json(
+                    "posttrain/lite_auto/calibration_receipt.json",
+                    {
+                        "short_sft_pos_per_s": 3000.0,
+                        "long_sft_pos_per_s": 800.0,
+                        "pref_pos_per_s": 2400.0,
+                        "rl_action_tok_per_s": 280.0,
+                        "observed_mean_gen_tokens": 256.0,
+                        "truncated_by_deadline": False,
+                    },
+                )
+            return out
+
+    fake_lite = _LiteRealisticExecutor(pref_promoted=True, rl_promoted=True)
+    res_lite = execute_orchestration(
+        lite_plan,
+        dry_run=False,
+        run_name="lite_auto",
+        executor=fake_lite,
+        volume_probe=probe_lite,
+        auto_calibrate=True,
+    )
+    assert res_lite.get("halted_reason") is None
+    assert [c[0] for c in fake_lite.calls] == ["calibrate", "sft", "sft", "eval", "pref", "eval", "rl", "eval"]
+    assert res_lite["final_parent"] == "runs/rl.pt"
+
+    # P1-7: `_load_calibration_rates` carries `observed_mean_gen_tokens` into RL repricing and ignores truncated receipts!
+    probe_reprice = LocalVolumeProbe(tmp_path / "reprice")
+    probe_reprice.write_json(
+        "posttrain/r512/calibration_receipt.json",
+        {
+            "short_sft_pos_per_s": 3000.0,
+            "long_sft_pos_per_s": 800.0,
+            "pref_pos_per_s": 2400.0,
+            "rl_action_tok_per_s": 280.0,
+            "observed_mean_gen_tokens": 512.0,
+            "truncated_by_deadline": False,
+        },
+    )
+    rates_512 = mp_mod._load_calibration_rates(lite_plan, probe_reprice, "r512")  # pyright: ignore[reportPrivateUsage]
+    assert rates_512 is not None
+    assert rates_512.rl_mean_gen_tokens == pytest.approx(512.0)
+    assert estimate(lite_plan, rates_512).rl.usd == pytest.approx(4.79, abs=0.01)
+    probe_reprice.write_json(
+        "posttrain/rtrunc/calibration_receipt.json",
+        {"short_sft_pos_per_s": 3000.0, "rl_action_tok_per_s": 280.0, "truncated_by_deadline": True},
+    )
+    assert mp_mod._load_calibration_rates(lite_plan, probe_reprice, "rtrunc") is None  # pyright: ignore[reportPrivateUsage]
+
+    # P1-8: Eval payload sets `public_eval_max_examples=128` for dev and `0` for locked!
+    dev_ev = build_stage_worker_payload(
+        "eval", lite_plan, parent_path="runs/sft.pt", parent_sha256="a" * 64, attempt_dir="a", eval_panel_override="dev"
+    )
+    lk_ev = build_stage_worker_payload(
+        "eval", lite_plan, parent_path="runs/sft.pt", parent_sha256="a" * 64, attempt_dir="a", eval_panel_override="locked"
+    )
+    assert dev_ev["public_eval_max_examples"] == 128
+    assert lk_ev["public_eval_max_examples"] == 0
+
+    # P0-4 + P1-3 + P1-4: Real populated build exclusions verify cleanly, cover 256/256 locked grounding prompts,
+    # and locked math panel has 128 distinct canonical problems all present in frozen exclusions!
+    tok_path = _write_tiny_tokenizer(tmp_path / "tok_pt.json")
+    man_fix, _ = build_posttrain_release(
+        tier="lite",
+        build_id="pt_excl_check",
+        tokenizer_path=tok_path,
+        out_root=tmp_path,
+        local_count_per_domain=4,
+        is_fixture=True,
+    )
+    loaded_excl = posttrain_worker._load_build_exclusions(  # pyright: ignore[reportPrivateUsage]
+        tmp_path / "posttrain" / "fixtures" / "pt_excl_check",
+        manifest=man_fix,
+    )
+    assert len(loaded_excl) > 0
+
+    from aro.data.scaling_corpus import load_verified_tokenizer  # noqa: PLC0415
+
+    tok = load_verified_tokenizer(tok_path)
+    frozen_128 = build_frozen_eval_exclusions(tok, seed=42, cases_per_domain=128, grounded_budgets=(256,))
+    lk_panel, lk_tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok,
+        panel_id="lk_check",
+        panel_kind="locked",
+        cases_per_domain=128,
+        seed=42,
+        max_new_tokens=32,
+        grounded_budget=256,
+        model_max_seq_len=2048,
+    )
+    lk_grounded = [lk_tasks[c.case_id] for c in lk_panel.cases if c.domain == "grounding"]
+    assert len(lk_grounded) == 256
+    assert sum(1 for t in lk_grounded if task_prompt_fingerprint(t) in frozen_128) == 256
+
+    lk_math = [lk_tasks[c.case_id] for c in lk_panel.cases if c.domain == "math"]
+    assert len(lk_math) == 128
+    assert len({str(t.private_key["canonical_key"]) for t in lk_math}) == 128
+    assert sum(1 for t in lk_math if task_prompt_fingerprint(t) in frozen_128) == 128
+
+
+def test_p1_3_locked_lite_192_campaign_completes_under_25_usd(tmp_path: Path) -> None:
+    """A 192-step locked Lite campaign under $25 completes all dev screens + locked eval without double-charging."""
+    locked_plan = resolve_plan(
+        "lite",
+        PostTrainOverrides(
+            sft_steps=192,
+            eval_panel="locked",
+            parent="runs/base.pt",
+            budget_usd=25.0,
+        ),
+    )
+    probe = LocalVolumeProbe(tmp_path / "locked_lite_probe")
+    probe.write_json("posttrain/data/pt01/build_receipt.json", {"cost_usd": 0.16})
+
+    class _LockedLiteExecutor(_FakeExecutor):
+        @override
+        def run_posttrain_segment(
+            self,
+            stage: str,
+            plan: PostTrainSpec,
+            *,
+            parent_path: str,
+            parent_sha256: str | None,
+            attempt_dir: str,
+            segment_end: int | None = None,
+            resume_from: str | None = None,
+            eval_stage: str | None = None,
+            eval_panel_override: str | None = None,
+            baseline_path: str | None = None,
+            baseline_sha256: str | None = None,
+            timeout_s: int = 3_600,
+            stop_deadline_s: int | None = None,
+            checkpoint_interval_s: int = 600,
+        ) -> dict[str, object]:
+            out = super().run_posttrain_segment(
+                stage,
+                plan,
+                parent_path=parent_path,
+                parent_sha256=parent_sha256,
+                attempt_dir=attempt_dir,
+                segment_end=segment_end,
+                resume_from=resume_from,
+                eval_stage=eval_stage,
+                eval_panel_override=eval_panel_override,
+                baseline_path=baseline_path,
+                baseline_sha256=baseline_sha256,
+                timeout_s=timeout_s,
+                stop_deadline_s=stop_deadline_s,
+                checkpoint_interval_s=checkpoint_interval_s,
+            )
+            if stage == "eval" and eval_panel_override == "locked":
+                out["spend_usd"] = 2.55
+            else:
+                out["spend_usd"] = {"sft": 2.68, "pref": 2.24, "rl": 2.40, "eval": 1.20}[stage]
+            return out
+
+    fake = _LockedLiteExecutor(pref_promoted=True, rl_promoted=True, locked_promoted=True)
+    res = execute_orchestration(
+        locked_plan,
+        dry_run=False,
+        run_name="lite_locked_192",
+        executor=fake,
+        volume_probe=probe,
+    )
+    assert res.get("halted_reason") is None
+    eval_panels = [d["eval_panel_override"] for d in fake.call_details if d["stage"] == "eval"]
+    assert eval_panels == ["dev", "dev", "dev", "locked"]
+    assert res["final_parent"] == "runs/rl.pt"

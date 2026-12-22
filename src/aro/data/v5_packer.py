@@ -1339,20 +1339,42 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
         u_labels = 0
         r_labels = 0
         placed_n = 0
-        n1 = len(selected_p1)
         min_sep = max(1, total_updates // 4)
-        needs_pass2 = max_uses == 2 and (src_budget is None or p1_labels < src_budget)
-        for idx, rec in enumerate(selected_p1):
+        half_u = total_updates // 2
+
+        # Pass 2 selection: compute concrete replay records fitting the remaining quota BEFORE
+        # placing Pass 1, so sub-record residuals never reserve the final quarter unnecessarily.
+        rem_budget = None if src_budget is None else (src_budget - p1_labels)
+        selected_p2: list[PackableRecord] = []
+        if max_uses == 2 and (rem_budget is None or rem_budget > 0):
+            p2_cands = sorted(
+                (r for r in selected_p1 if parent_ledger.get((src, r.parent_id), 0) + 1 < max_uses),
+                key=lambda r: hashlib.blake2b(
+                    f"{seed}:p2:{src}:{r.parent_id}".encode("utf-8"), digest_size=8
+                ).digest(),
+            )
+            p2_rem = rem_budget
+            for rec in p2_cands:
+                if p2_rem is not None and rec.label_len > p2_rem:
+                    continue
+                selected_p2.append(rec)
+                if p2_rem is not None:
+                    p2_rem -= rec.label_len
+                    if p2_rem <= 0:
+                        break
+
+        replayed_ids = {r.parent_id for r in selected_p2}
+        replayed_p1 = [r for r in selected_p1 if r.parent_id in replayed_ids]
+        single_use_p1 = [r for r in selected_p1 if r.parent_id not in replayed_ids]
+
+        # Place copy 1 of replayed records uniformly across the first half `[0, total_updates // 2)`.
+        n_rep = len(replayed_p1)
+        for idx, rec in enumerate(replayed_p1):
             is_full = seq_len is not None and rec.label_len == seq_len
             cands_p1 = all_updates if is_full else safe_partial_updates
-            # When Pass 2 replay is needed, spread Pass 1 over `[0, total_updates - min_sep)` so
-            # every Pass-1 placement retains a valid `>= 25%`-separated Pass-2 slot.
-            if needs_pass2:
-                p1_end = bisect.bisect_right(cands_p1, max(0, total_updates - 1 - min_sep))
-                p1_span = max(1, p1_end)
-            else:
-                p1_span = max(1, len(cands_p1))
-            ideal = int(((idx + 0.5) * p1_span) / n1)
+            p1_end = bisect.bisect_left(cands_p1, half_u)
+            p1_span = max(1, p1_end)
+            ideal = int(((idx + 0.5) * p1_span) / n_rep)
             placed_u = _place_in_pool(rec, src, ideal)
             if placed_u is not None:
                 pkey = (src, rec.parent_id)
@@ -1365,39 +1387,48 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
                     r_labels += rec.label_len
                 placed_n += 1
 
-        # Pass 2 runs ONLY if `max_uses == 2` and (budget is None OR remaining deficit > 0).
-        rem_budget = None if src_budget is None else (src_budget - (u_labels + r_labels))
-        if max_uses == 2 and (rem_budget is None or rem_budget > 0):
-            pass2 = sorted(
-                (r for r in selected_p1 if parent_ledger.get((src, r.parent_id), 0) < max_uses),
-                key=lambda r: hashlib.blake2b(
-                    f"{seed}:p2:{src}:{r.parent_id}".encode("utf-8"), digest_size=8
-                ).digest(),
-            )
-            n2 = max(1, len(pass2))
-            for idx, rec in enumerate(pass2):
-                if rem_budget is not None and rec.label_len > rem_budget:
-                    continue
-                p1_u = first_update.get(rec.parent_id)
-                if p1_u is None:
-                    continue
-                min_u = p1_u + min_sep
-                is_full = seq_len is not None and rec.label_len == seq_len
-                cands = all_updates if is_full else safe_partial_updates
-                lo = bisect.bisect_left(cands, min_u)
-                if lo >= len(cands):
-                    continue
-                ideal = int(((idx + 0.5) * (len(cands) - lo)) / n2)
-                placed_u = _place_in_pool(rec, src, ideal, lo=lo, allow_skip=True)
-                if placed_u is not None:
-                    pkey = (src, rec.parent_id)
-                    parent_ledger[pkey] = parent_ledger.get(pkey, 0) + 1
+        # Spread single-use records uniformly across the complete `[0, total_updates)` phase.
+        n_single = len(single_use_p1)
+        for idx, rec in enumerate(single_use_p1):
+            is_full = seq_len is not None and rec.label_len == seq_len
+            cands_p1 = all_updates if is_full else safe_partial_updates
+            p1_span = max(1, len(cands_p1))
+            ideal = int(((idx + 0.5) * p1_span) / n_single)
+            placed_u = _place_in_pool(rec, src, ideal)
+            if placed_u is not None:
+                pkey = (src, rec.parent_id)
+                prior = parent_ledger.get(pkey, 0)
+                parent_ledger[pkey] = prior + 1
+                first_update[rec.parent_id] = placed_u
+                if prior == 0:
+                    u_labels += rec.label_len
+                else:
                     r_labels += rec.label_len
-                    placed_n += 1
-                    if rem_budget is not None:
-                        rem_budget -= rec.label_len
-                        if rem_budget <= 0:
-                            break
+                placed_n += 1
+
+        # Place copy 2 of replayed records in `[total_updates // 2, total_updates)` with `>= min_sep`,
+        # ideally offset by half the phase (`p1_u + half_u`) so every quarter has equal density.
+        for rec in selected_p2:
+            if parent_ledger.get((src, rec.parent_id), 0) >= max_uses:
+                continue
+            p1_u = first_update.get(rec.parent_id)
+            if p1_u is None:
+                continue
+            min_u = max(half_u, p1_u + min_sep)
+            is_full = seq_len is not None and rec.label_len == seq_len
+            cands = all_updates if is_full else safe_partial_updates
+            lo = bisect.bisect_left(cands, min_u)
+            if lo >= len(cands):
+                continue
+            target_u = max(min_u, p1_u + half_u)
+            ideal_pos = min(len(cands) - 1, bisect.bisect_left(cands, target_u))
+            ideal = max(0, ideal_pos - lo)
+            placed_u = _place_in_pool(rec, src, ideal, lo=lo, allow_skip=True)
+            if placed_u is not None:
+                pkey = (src, rec.parent_id)
+                parent_ledger[pkey] = parent_ledger.get(pkey, 0) + 1
+                r_labels += rec.label_len
+                placed_n += 1
 
         unique_labels_by_src[src] = u_labels
         replay_labels_by_src[src] = r_labels

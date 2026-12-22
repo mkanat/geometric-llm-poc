@@ -124,3 +124,37 @@ def test_sharded_manifest_with_no_blocks_is_rejected(tmp_path: Path) -> None:
     _ = manifest_path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ValueError, match="lists no training blocks"):
         _ = verify_corpus_manifest(corpus_dir, phase="extension")
+
+
+def test_verify_corpus_manifest_loads_extension_only_child_release(tmp_path: Path) -> None:
+    import shutil  # noqa: PLC0415
+
+    parent_dir = write_tiny_v5_corpus(tmp_path / "b01", main_updates=8, ext_updates=4, seq_len=16, ext_seq_len=32)
+    parent_manifest = verify_corpus_manifest(parent_dir, phase="main")
+    assert parent_manifest.parent_manifest_root_sha256 is None
+
+    # Build an extension-only child release (`cd2_01`) with NO `main/` directory or main metadata.
+    child_dir = tmp_path / "cd2_01"
+    child_dir.mkdir()
+    for name in ("tokenizer.json", "token_byte_lengths.bin", "COMPLETE.json"):
+        _ = shutil.copy2(parent_dir / name, child_dir / name)
+    _ = shutil.copytree(parent_dir / "eval", child_dir / "eval")
+    _ = shutil.copytree(parent_dir / "extension", child_dir / "extension")
+
+    parent_raw = cast("dict[str, object]", json.loads((parent_dir / "manifest.json").read_text(encoding="utf-8")))
+    child_raw: dict[str, object] = {
+        k: v
+        for k, v in parent_raw.items()
+        if not k.startswith("main_") and k != "manifest_root_sha256"
+    }
+    child_raw["parent_manifest_root_sha256"] = parent_manifest.train.sha256
+    child_raw["parent_main_blocks_sha256"] = parent_raw["main_blocks_sha256"]
+    child_raw["manifest_root_sha256"] = "c" * 64
+    _ = atomic_write_json(child_dir / "manifest.json", child_raw)
+
+    assert not (child_dir / "main").exists()
+    child_manifest = verify_corpus_manifest(child_dir, phase="extension")
+    assert child_manifest.parent_manifest_root_sha256 == parent_manifest.train.sha256
+    assert child_manifest.train.sha256 == "c" * 64
+    assert child_manifest.train.filename == "extension/blocks.json"
+    assert child_manifest.seq_len == 32

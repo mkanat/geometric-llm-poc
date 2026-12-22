@@ -66,6 +66,10 @@ if TYPE_CHECKING:
 type JsonObject = dict[str, object]
 
 
+def _wall_time() -> float:
+    return time.time()
+
+
 @dataclass(frozen=True, slots=True)
 class LongContextScores:
     """Per-document sums of the final-window target NLL at one context length (float64 arrays)."""
@@ -120,6 +124,8 @@ def score_long_context(  # noqa: PLR0913
     corrupt: bool = False,
     require_fp32: bool = False,
     batch_size: int = 8,
+    stop_deadline_unix: float | None = None,
+    truncated_out: list[bool] | None = None,
 ) -> tuple[LongContextScores, ...]:
     """Score every doc's identical final `target_window` targets at each length in `context_lens`."""
     if not docs:
@@ -137,9 +143,13 @@ def score_long_context(  # noqa: PLR0913
         )
     dev = module_device(model)
 
-    def _score_windows(windows: Sequence[Sequence[int]]) -> NDArray[np.float64]:
+    def _score_windows(windows: Sequence[Sequence[int]]) -> NDArray[np.float64] | None:
         chunks: list[NDArray[np.float64]] = []
         for b0 in range(0, len(windows), batch_size):
+            if stop_deadline_unix is not None and _wall_time() >= stop_deadline_unix:
+                if truncated_out is not None:
+                    truncated_out.append(True)
+                return None
             seqs = torch.tensor(windows[b0 : b0 + batch_size], dtype=torch.long, device=dev)
             inputs, targets = seqs[:, :-1], seqs[:, -target_window:]
             lp = (
@@ -153,7 +163,13 @@ def score_long_context(  # noqa: PLR0913
     out: list[LongContextScores] = []
     for ctx_len in context_lens:
         intact = _score_windows([d[-(ctx_len + 1) :] for d in docs])
-        corrupted = _score_windows(corrupt_oldest_half(docs, ctx_len)) if corrupt else None
+        if intact is None:
+            return tuple(out)
+        corrupted: NDArray[np.float64] | None = None
+        if corrupt:
+            corrupted = _score_windows(corrupt_oldest_half(docs, ctx_len))
+            if corrupted is None:
+                return tuple(out)
         out.append(LongContextScores(ctx_len, intact, corrupted))
     return tuple(out)
 
@@ -395,6 +411,8 @@ def score_token_spans(  # noqa: PLR0913
     max_batch_size: int = 64,
     max_context_tokens: int = 1024,
     details_out: list[_SpanDetail] | None = None,
+    stop_deadline_unix: float | None = None,
+    truncated_out: list[bool] | None = None,
 ) -> tuple[list[float], list[bool]]:
     """Score log-prob sum and greedy exact-match over each ``(full_ids, start)`` span."""
     if min(max_batch_tokens, max_batch_size, max_context_tokens) <= 0:
@@ -411,6 +429,10 @@ def score_token_spans(  # noqa: PLR0913
 
     cursor = 0
     while cursor < len(prepared):
+        if stop_deadline_unix is not None and _wall_time() >= stop_deadline_unix:
+            if truncated_out is not None:
+                truncated_out.append(True)
+            return sums_out, exact_out
         batch: list[_PreparedSpan] = []
         max_inp = 0
         while cursor < len(prepared) and len(batch) < max_batch_size:
@@ -442,6 +464,7 @@ def evaluate_choice_task(  # noqa: PLR0913, PLR0914
     max_batch_tokens: int = 16_384,
     task: str = "",
     predictions_out: list[JsonObject] | None = None,
+    stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     """Evaluate a multiple-choice task on acc, byte-normalized acc_norm, and gold BPB."""
     if not examples:
@@ -450,9 +473,16 @@ def evaluate_choice_task(  # noqa: PLR0913, PLR0914
     pairs = [pair for ex in examples for pair in ex.pairs()]
     flat_spans = [encode_continuation_span(tok, *pair) for pair in pairs]
     flat_bytes = [continuation_utf8_bytes(target) for _, target in pairs]
+    truncated_flags: list[bool] = []
     log_probs, _ = score_token_spans(
-        model, flat_spans, max_batch_tokens=max_batch_tokens
+        model,
+        flat_spans,
+        max_batch_tokens=max_batch_tokens,
+        stop_deadline_unix=stop_deadline_unix,
+        truncated_out=truncated_flags,
     )
+    if truncated_flags:
+        return {"n_examples": 0, "truncated_by_deadline": True}
 
     correct_raw = correct_norm = gold_tok = gold_bytes = cursor = 0
     gold_nll_sum = 0.0
@@ -513,13 +543,14 @@ def evaluate_choice_task(  # noqa: PLR0913, PLR0914
 
 
 @torch.no_grad()
-def evaluate_lambada(
+def evaluate_lambada(  # noqa: PLR0913
     model: AROLanguageModel,
     tok: Tokenizer,
     examples: Sequence[LambadaExample],
     *,
     max_batch_tokens: int = 16_384,
     predictions_out: list[JsonObject] | None = None,
+    stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     """Evaluate LAMBADA exact greedy last-word accuracy, NLL, PPL, and UTF-8 BPB."""
     if not examples:
@@ -528,9 +559,17 @@ def evaluate_lambada(
     spans = [encode_continuation_span(tok, ex.prompt, ex.target) for ex in examples]
     n_bytes = [continuation_utf8_bytes(ex.target) for ex in examples]
     details: list[_SpanDetail] | None = [] if predictions_out is not None else None
+    truncated_flags: list[bool] = []
     log_probs, exact_matches = score_token_spans(
-        model, spans, max_batch_tokens=max_batch_tokens, details_out=details
+        model,
+        spans,
+        max_batch_tokens=max_batch_tokens,
+        details_out=details,
+        stop_deadline_unix=stop_deadline_unix,
+        truncated_out=truncated_flags,
     )
+    if truncated_flags:
+        return {"n_examples": 0, "truncated_by_deadline": True}
     if predictions_out is not None and details is not None:
         for idx, ex in enumerate(examples):
             det = details[idx]
@@ -601,6 +640,7 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
     tail_tokens: int = 32,
     task: str = "wikitext103",
     predictions_out: list[JsonObject] | None = None,
+    stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     """Matched-target zero-shot long-context BPB/NLL/PPL across `lengths`."""
     return _evaluate_long_ids(
@@ -611,6 +651,7 @@ def evaluate_long_lm_texts(  # noqa: PLR0913
         tail_tokens,
         task=task,
         predictions_out=predictions_out,
+        stop_deadline_unix=stop_deadline_unix,
     )
 
 
@@ -623,6 +664,7 @@ def _evaluate_long_ids(  # noqa: PLR0913
     *,
     task: str = "wikitext103",
     predictions_out: list[JsonObject] | None = None,
+    stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     if not lengths or min(lengths) <= 0 or tail_tokens <= 0:
         msg = "context and tail lengths must be positive"
@@ -640,6 +682,7 @@ def _evaluate_long_ids(  # noqa: PLR0913
             raise ValueError(msg)
     total_targets = len(eligible) * tail_tokens
     total_bytes = sum(byte_lengths[i] for span in eligible for i in span[-tail_tokens:])
+    truncated_flags: list[bool] = []
     scored = score_long_context(
         model,
         eligible,
@@ -647,7 +690,11 @@ def _evaluate_long_ids(  # noqa: PLR0913
         tail_tokens,
         session=StaticInferenceSession(model),
         require_fp32=True,
+        stop_deadline_unix=stop_deadline_unix,
+        truncated_out=truncated_flags,
     )
+    if truncated_flags:
+        return {"n_docs": 0, "lengths": {}, "truncated_by_deadline": True}
     if predictions_out is not None:
         for doc_idx, span in enumerate(eligible):
             doc_bytes = sum(byte_lengths[i] for i in span[-tail_tokens:])
@@ -1007,25 +1054,37 @@ def _require_cuda() -> torch.device:
     return torch.device("cuda")
 
 
-def _score_single_task(
+def _score_single_task(  # noqa: PLR0913
     model: AROLanguageModel,
     tok: Tokenizer,
     task: str,
     items: Sequence[JsonObject],
     *,
     predictions_out: list[JsonObject] | None = None,
+    stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     if task == "lambada_openai":
         lambada_exs = [
             LambadaExample(str(r["prompt"]), str(r["target"])) for r in items
         ]
         return evaluate_lambada(
-            model, tok, lambada_exs, predictions_out=predictions_out
+            model,
+            tok,
+            lambada_exs,
+            predictions_out=predictions_out,
+            stop_deadline_unix=stop_deadline_unix,
         )
     if task == "pg19":
         docs = (cast("list[int]", r["token_ids"]) for r in items)
         return _evaluate_long_ids(
-            model, tok, docs, (128, 256, 512, 1024), 32, task="pg19", predictions_out=predictions_out
+            model,
+            tok,
+            docs,
+            (128, 256, 512, 1024),
+            32,
+            task="pg19",
+            predictions_out=predictions_out,
+            stop_deadline_unix=stop_deadline_unix,
         )
     if task == "wikitext103":
         texts = [str(r["text"]) for r in items]
@@ -1037,6 +1096,7 @@ def _score_single_task(
             tail_tokens=32,
             task="wikitext103",
             predictions_out=predictions_out,
+            stop_deadline_unix=stop_deadline_unix,
         )
     choice_exs = [
         ChoiceExample(
@@ -1048,7 +1108,12 @@ def _score_single_task(
         for r in items
     ]
     return evaluate_choice_task(
-        model, tok, choice_exs, task=task, predictions_out=predictions_out
+        model,
+        tok,
+        choice_exs,
+        task=task,
+        predictions_out=predictions_out,
+        stop_deadline_unix=stop_deadline_unix,
     )
 
 

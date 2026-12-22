@@ -63,11 +63,7 @@ MAX_RL_BATCHES_PER_SEGMENT = 64
 
 app = modal.App("aro-posttrain")
 _gpu_image = mt.build_modal_image()
-_cpu_probe_image = (
-    modal.Image.debian_slim(python_version="3.15")
-    .uv_pip_install("torch==2.16.0")
-    .add_local_python_source("aro")
-)
+_cpu_probe_image = mt.build_modal_image()
 _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=True, version=2)
 _runs_vol = modal.Volume.from_name(mt.RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 
@@ -308,6 +304,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "eval_cases_per_domain": eval_cases,
                 "eval_grounded_cases": LOCKED_GROUNDED_EVAL_CASES if is_locked else eval_cases,
                 "eval_max_new_tokens": min(512, plan.rl_max_new_tokens),
+                "public_eval_max_examples": 0 if is_locked else 128,
                 "rl_rollout_batches": plan.rl_rollout_batches,
                 "rl_prompts_per_batch": plan.rl_prompts_per_batch,
                 "baseline_checkpoint": baseline_path,
@@ -586,19 +583,34 @@ def _result_spend_usd(
     return max(reported_gpu, wall_gpu) + sandbox_usd
 
 
+def _total_calib_eval_slots(plan: PostTrainSpec, planned_stages: list[str]) -> int:
+    """Count shared calibration + dev-screen slots splitting `plan.calibration_gpu_hours`."""
+    n_dev_evals = sum(1 for s in planned_stages if s in {"sft", "pref", "rl"})
+    if plan.long_extension == "run":
+        n_dev_evals += 1
+    return 1 + n_dev_evals
+
+
+def _calib_eval_fraction(slots_remaining: int, total_slots: int) -> float:
+    return float(max(0, slots_remaining)) / float(max(1, total_slots))
+
+
 def _load_calibration_rates(
     plan: PostTrainSpec,
     probe: VolumeProbe,
     run_name: str,
 ) -> ThroughputRates | None:
     rec = probe.read_json(f"posttrain/{run_name}/calibration_receipt.json")
-    if rec is None:
+    if rec is None or bool(rec.get("truncated_by_deadline")):
         return None
     base = default_rates_for_tier(plan.tier, gpu=plan.gpu)
     short_sft = float(str(rec.get("short_sft_pos_per_s", base.short_sft_pos_per_s)))
     long_sft = float(str(rec.get("long_sft_pos_per_s", base.long_sft_pos_per_s)))
     pref_rate = float(str(rec.get("pref_pos_per_s", base.pref_pos_per_s)))
     rl_rate = float(str(rec.get("rl_action_tok_per_s", base.rl_action_tok_per_s)))
+    obs_gen_raw = rec.get("observed_mean_gen_tokens")
+    obs_gen = float(str(obs_gen_raw)) if obs_gen_raw is not None else None
+    rl_mean_gen = obs_gen if (obs_gen is not None and obs_gen > 0.0) else None
     if short_sft > 0.0 and long_sft > 0.0 and pref_rate > 0.0 and rl_rate > 0.0:
         return ThroughputRates(
             long_ext_pos_per_s=base.long_ext_pos_per_s,
@@ -607,6 +619,7 @@ def _load_calibration_rates(
             pref_pos_per_s=pref_rate,
             rl_action_tok_per_s=rl_rate,
             gpu_usd_per_hour=base.gpu_usd_per_hour,
+            rl_mean_gen_tokens=rl_mean_gen,
         )
     return None
 
@@ -729,12 +742,20 @@ def _run_bounded_stage(  # noqa: PLR0911, PLR0913, PLR0914, PLR0915
     baseline_path: str | None = None,
     baseline_sha256: str | None = None,
     volume_ledger_relpath: str | None = None,
+    stage_fraction: float | None = None,
 ) -> tuple[dict[str, object], BudgetLedger, str | None]:
     """Execute a stage in bounded segments, reserving exact worst-case authorized liability per call."""
     target, seg_cap = _stage_target_and_cap(stage, plan)
     eff_eval_panel = (eval_panel_override or plan.eval_panel) if stage == "eval" else None
     est_stage_key = "eval_locked" if (stage == "eval" and eff_eval_panel == "locked") else stage
-    stage_est = estimate(plan, rates, stages_subset=[est_stage_key], include_cpu_build=False)
+    stage_fracs = {est_stage_key: stage_fraction} if stage_fraction is not None else None
+    stage_est = estimate(
+        plan,
+        rates,
+        stages_subset=[est_stage_key],
+        include_cpu_build=False,
+        stage_remaining_fractions=stage_fracs,
+    )
     stage_est_usd = stage_est.expected_compute_usd
     done = initial_done
     resume_cursor = initial_resume
@@ -900,7 +921,7 @@ class _CampaignPointers:
     locked_verdict: str | None = None
 
 
-def _run_long_extension_branch(  # noqa: PLR0913, PLR0914, PLR0915
+def _run_long_extension_branch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     plan: PostTrainSpec,
     *,
     attempt_id: str,
@@ -937,8 +958,16 @@ def _run_long_extension_branch(  # noqa: PLR0913, PLR0914, PLR0915
         plan, cal_rates, stages_subset=["long_extension"], include_cpu_build=False
     ).expected_compute_usd
     ext_seg_est = ext_est_total / 2.0
+    total_slots = _total_calib_eval_slots(plan, planned_stages)
+    post_ext_stages = [*planned_stages, "eval"]
+    if plan.eval_panel == "locked":
+        post_ext_stages.append("eval_locked")
     post_ext_downstream = estimate(
-        plan, cal_rates, stages_subset=[*planned_stages, "eval"], include_cpu_build=False
+        plan,
+        cal_rates,
+        stages_subset=post_ext_stages,
+        include_cpu_build=False,
+        stage_remaining_fractions={"eval": _calib_eval_fraction(1 + len(planned_stages), total_slots)},
     ).expected_compute_usd
     for seg_idx in range(8):
         rem_ext_est = max(ext_seg_est, ext_est_total - seg_idx * ext_seg_est)
@@ -998,6 +1027,20 @@ def _run_long_extension_branch(  # noqa: PLR0913, PLR0914, PLR0915
     }
     if persist_campaign:
         probe.write_json(manifest_rel, campaign_state)
+    ext_eval_ds_stages = [*planned_stages, "eval"] if planned_stages else []
+    if plan.eval_panel == "locked":
+        ext_eval_ds_stages.append("eval_locked")
+    ext_eval_downstream = (
+        estimate(
+            plan,
+            cal_rates,
+            stages_subset=ext_eval_ds_stages,
+            include_cpu_build=False,
+            stage_remaining_fractions={"eval": _calib_eval_fraction(len(planned_stages), total_slots)},
+        ).expected_compute_usd
+        if ext_eval_ds_stages
+        else 0.0
+    )
     ext_eval, ledger, halt = _run_bounded_stage(
         "eval",
         plan,
@@ -1010,13 +1053,14 @@ def _run_long_extension_branch(  # noqa: PLR0913, PLR0914, PLR0915
         initial_resume=None,
         probe=probe,
         plan_sha=plan_sha,
-        downstream_est_usd=post_ext_downstream,
+        downstream_est_usd=ext_eval_downstream,
         rates=cal_rates,
         eval_stage="long_extension",
         eval_panel_override="dev",
         baseline_path=ptrs.active_parent,
         baseline_sha256=ptrs.active_parent_sha,
         volume_ledger_relpath=vol_ledger_rel,
+        stage_fraction=_calib_eval_fraction(1, total_slots),
     )
     stage_outputs["eval_long_extension"] = ext_eval
     if halt is not None or not bool(ext_eval.get("promoted", False)):
@@ -1108,10 +1152,22 @@ def _run_pending_dev_eval(  # noqa: PLR0913
     p_cand = str(pending_eval_info["candidate"])
     p_sha = None if not pending_eval_info.get("candidate_sha256") else str(pending_eval_info["candidate_sha256"])
     p_panel = str(pending_eval_info.get("eval_panel", "dev"))
+    total_slots = _total_calib_eval_slots(plan, planned_stages)
     rem_after = [s for s in planned_stages if s not in completed_stages and s != p_stage]
+    if plan.long_extension == "run" and "long_extension" not in completed_stages and p_stage != "long_extension":
+        rem_after = ["long_extension", *rem_after]
+    ds_stages = [*rem_after, "eval"] if rem_after else []
+    if plan.eval_panel == "locked":
+        ds_stages.append("eval_locked")
     ds_usd = (
-        estimate(plan, cal_rates, stages_subset=[*rem_after, "eval"], include_cpu_build=False).expected_compute_usd
-        if rem_after
+        estimate(
+            plan,
+            cal_rates,
+            stages_subset=ds_stages,
+            include_cpu_build=False,
+            stage_remaining_fractions={"eval": _calib_eval_fraction(len(rem_after), total_slots)},
+        ).expected_compute_usd
+        if ds_stages
         else 0.0
     )
     eval_out, ledger, eval_halt = _run_bounded_stage(
@@ -1133,6 +1189,7 @@ def _run_pending_dev_eval(  # noqa: PLR0913
         baseline_path=ptrs.active_parent,
         baseline_sha256=ptrs.active_parent_sha,
         volume_ledger_relpath=vol_ledger_rel,
+        stage_fraction=_calib_eval_fraction(1, total_slots) if p_panel == "dev" else None,
     )
     stage_outputs[f"eval_{p_stage}"] = eval_out
     if eval_halt is not None:
@@ -1159,7 +1216,7 @@ def _run_pending_dev_eval(  # noqa: PLR0913
     return ledger, None
 
 
-def _run_training_stages(  # noqa: PLR0912, PLR0913, PLR0914
+def _run_training_stages(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     plan: PostTrainSpec,
     *,
     attempt_id: str,
@@ -1185,6 +1242,7 @@ def _run_training_stages(  # noqa: PLR0912, PLR0913, PLR0914
     manifest_rel: str,
 ) -> tuple[BudgetLedger, str | None, bool]:
     """Execute planned training/eval stages and per-stage dev selection. Returns `(ledger, halt, score_only)`."""
+    total_slots = _total_calib_eval_slots(plan, planned_stages)
     for idx in range(resume_idx, len(planned_stages)):
         st_name = planned_stages[idx]
         if st_name in completed_stages:
@@ -1197,11 +1255,19 @@ def _run_training_stages(  # noqa: PLR0912, PLR0913, PLR0914
             downstream_with_eval = [*downstream, "eval"]
             if plan.eval_panel == "locked":
                 downstream_with_eval.append("eval_locked")
+            ds_fracs: dict[str, float] | None = {
+                "eval": _calib_eval_fraction(1 + len(downstream), total_slots)
+            }
         else:
             downstream_with_eval = downstream
+            ds_fracs = None
         downstream_usd = (
             estimate(
-                plan, cal_rates, stages_subset=downstream_with_eval, include_cpu_build=False
+                plan,
+                cal_rates,
+                stages_subset=downstream_with_eval,
+                include_cpu_build=False,
+                stage_remaining_fractions=ds_fracs,
             ).expected_compute_usd
             if downstream_with_eval
             else 0.0
@@ -1247,9 +1313,20 @@ def _run_training_stages(  # noqa: PLR0912, PLR0913, PLR0914
             }
             if persist_campaign:
                 probe.write_json(manifest_rel, campaign_state)
-            eval_downstream = [*downstream, "eval_locked"] if plan.eval_panel == "locked" else downstream
+            eval_downstream = [*downstream, "eval"] if downstream else []
+            if plan.eval_panel == "locked":
+                eval_downstream.append("eval_locked")
+            eval_ds_fracs: dict[str, float] | None = (
+                {"eval": _calib_eval_fraction(len(downstream), total_slots)} if downstream else None
+            )
             eval_downstream_usd = (
-                estimate(plan, cal_rates, stages_subset=eval_downstream, include_cpu_build=False).expected_compute_usd
+                estimate(
+                    plan,
+                    cal_rates,
+                    stages_subset=eval_downstream,
+                    include_cpu_build=False,
+                    stage_remaining_fractions=eval_ds_fracs,
+                ).expected_compute_usd
                 if eval_downstream
                 else 0.0
             )
@@ -1272,6 +1349,7 @@ def _run_training_stages(  # noqa: PLR0912, PLR0913, PLR0914
                 baseline_path=ptrs.active_parent,
                 baseline_sha256=ptrs.active_parent_sha,
                 volume_ledger_relpath=vol_ledger_rel,
+                stage_fraction=_calib_eval_fraction(1, total_slots),
             )
             stage_outputs[f"eval_{st_name}"] = eval_out
             if eval_halt is not None:
@@ -1471,18 +1549,24 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
             tgt, _ = _stage_target_and_cap(st_n, plan)
             done_u = res_cursor if st_n == "rl" else res_step
             remaining_fracs[st_n] = max(0.0, float(tgt - done_u) / float(max(1, tgt)))
+    total_slots = _total_calib_eval_slots(plan, planned_stages)
+    is_resumed_admission = bool(
+        completed_stages
+        or pending_eval_info is not None
+        or pending_locked_eval is not None
+        or (plan.resume_from is not None and res_stage)
+    )
     if plan.stage == "all" and (remaining_stages_for_admission or pending_eval_info is not None):
+        rem_dev_evals = len(remaining_stages_for_admission) + (1 if pending_eval_info is not None else 0)
         remaining_stages_for_admission.append("eval")
+        if is_resumed_admission or cal_rates is not None:
+            remaining_fracs["eval"] = _calib_eval_fraction(rem_dev_evals, total_slots)
     if plan.stage == "all" and plan.eval_panel == "locked" and (
         remaining_stages_for_admission or pending_locked_eval is not None
     ):
         remaining_stages_for_admission.append("eval_locked")
 
-    use_subset = (
-        remaining_stages_for_admission
-        if (completed_stages or pending_locked_eval is not None or (plan.resume_from is not None and res_stage))
-        else None
-    )
+    use_subset = remaining_stages_for_admission if is_resumed_admission else None
     decision = admit(
         plan,
         ledger,
@@ -1570,7 +1654,19 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     should_auto_cal = is_modal_prod if auto_calibrate is None else auto_calibrate
     is_fresh_campaign = not completed_stages and pending_eval_info is None and ptrs.pending_locked_eval is None
     if should_auto_cal and plan.stage == "all" and cal_rates is None and is_fresh_campaign:
-        cal_ds_usd = estimate(plan, None, stages_subset=[*planned_stages, "eval"], include_cpu_build=False).expected_compute_usd
+        rem_dev_evals = total_slots - 1
+        post_cal_subset = (["long_extension"] if plan.long_extension == "run" else []) + [*planned_stages, "eval"]
+        if plan.eval_panel == "locked":
+            post_cal_subset.append("eval_locked")
+        post_cal_fracs = dict(remaining_fracs)
+        post_cal_fracs["eval"] = _calib_eval_fraction(rem_dev_evals, total_slots)
+        cal_ds_usd = estimate(
+            plan,
+            None,
+            stages_subset=post_cal_subset,
+            include_cpu_build=False,
+            stage_remaining_fractions=post_cal_fracs,
+        ).expected_compute_usd
         cal_out, ledger, cal_halt = _run_bounded_stage(
             "calibrate",
             plan,
@@ -1586,6 +1682,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
             downstream_est_usd=cal_ds_usd,
             rates=None,
             volume_ledger_relpath=vol_ledger_rel,
+            stage_fraction=_calib_eval_fraction(1, total_slots),
         )
         stage_outputs["calibrate"] = cal_out
         if cal_halt is not None:
@@ -1596,7 +1693,13 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
             summary["halted_reason"] = cal_halt
             return summary
         cal_rates = _load_calibration_rates(plan, probe, run_name)
-        re_decision = admit(plan, ledger, rates=cal_rates, stages_subset=use_subset, stage_remaining_fractions=remaining_fracs or None)
+        re_decision = admit(
+            plan,
+            ledger,
+            rates=cal_rates,
+            stages_subset=post_cal_subset,
+            stage_remaining_fractions=post_cal_fracs,
+        )
         if not re_decision.admitted:
             summary["stage_outputs"] = stage_outputs
             summary["final_parent"] = ptrs.active_parent

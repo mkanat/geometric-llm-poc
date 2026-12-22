@@ -575,10 +575,11 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR091
     assert r_xs2.steps_completed == 0
     for p, p0 in zip(m_xseg.parameters(), xseg_init, strict=True):
         torch.testing.assert_close(p, p0, rtol=0.0, atol=0.0)
-    # Round 4 P1-8: durable `latest_boundary.json` points to clean step 0 (streak 0), AND half-LR `recovery_fork.json` exists!
+    # Round 4 P1-8 + P1-6: durable `latest_boundary.json` points to persisted half-LR recovery checkpoint!
     latest_meta = cast("dict[str, object]", json.loads((xseg_dir / "latest_boundary.json").read_text(encoding="utf-8")))
-    assert latest_meta["resume_path"] == "resume_step_000000.pt"
+    assert str(latest_meta["resume_path"]).startswith("recovery_step_000000_from_")
     assert cast("dict[str, object]", latest_meta["snapshot"])["bad_second_mb_streak"] == 0
+    assert float(str(cast("dict[str, object]", latest_meta["snapshot"])["lr_scale"])) == pytest.approx(0.5)
     rec_fork = cast("dict[str, object]", json.loads((xseg_dir / "recovery_fork.json").read_text(encoding="utf-8")))
     assert float(str(rec_fork["recommended_lr"])) == pytest.approx(2.5e-1)
     assert any((xseg_dir / "failed_attempts").glob("divergent_step_*.json"))
@@ -761,7 +762,9 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR091
     assert pr_mod._overflow_safe_grad_norm([torch.tensor([float("inf")])])[1] is False  # pyright: ignore[reportPrivateUsage]
 
 
-def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(tmp_path: Path) -> None:
+def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(  # noqa: PLR0914, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Round 5 P1-9 & P1-11: distinct attempt dirs resolve clean pointer, half-LR fork preserves lineage, unix deadline halts cleanly."""
     ids = torch.tensor([[0, 5, 6, 7, 8], [0, 5, 9, 10, 11]], dtype=torch.long)
     targets = torch.tensor([[5, 6, 7, 8, 2], [5, 9, 10, 11, 2]], dtype=torch.long)
@@ -819,17 +822,22 @@ def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(tmp_pat
     assert latest["path_base"] == "runs_root"
     resolved_resume = tmp_path / str(latest["resume_path"])
     assert resolved_resume.is_file()
-    assert resolved_resume.resolve() == (att1 / "resume_step_000000.pt").resolve()
+    assert resolved_resume.parent.resolve() == att2.resolve()
+    assert resolved_resume.name.startswith("recovery_step_000000_from_")
+    assert r2.last_boundary_path == str(resolved_resume)
+    rec_raw = cast("dict[str, object]", torch.load(resolved_resume, map_location="cpu", weights_only=True))
+    assert rec_raw["rl_recovery_fork"] is True
+    assert float(str(cast("dict[str, object]", rec_raw["snapshot"])["lr_scale"])) == pytest.approx(0.5)
     assert float(str(cast("dict[str, object]", latest["snapshot"])["lr_scale"])) == pytest.approx(0.5)
 
-    # Consume half-LR recovery fork in `att3` with UNCHANGED `lineage_sha256` & `peak_lr`!
+    # Consume half-LR recovery fork in `att3` with UNCHANGED `lineage_sha256`, `peak_lr`, AND default `lr_scale=1.0`
+    # (just like Modal resume!) — half LR MUST apply automatically from the persisted recovery checkpoint!
     r3 = train_online(
         m_cross,
         OnlineRlConfig(
             num_rollout_batches=4,
             segment_end_batch=1,
             peak_lr=5e-1,
-            lr_scale=r2.recommended_lr_scale,
             lineage_sha256="lin_cross_rl",
             max_clip_frac=1.0,
             max_sampled_kl=10.0,
@@ -845,6 +853,70 @@ def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(tmp_pat
     t_lines = [cast("dict[str, object]", json.loads(ln)) for ln in (att3 / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()]
     assert float(str(t_lines[0]["lr_scale"])) == pytest.approx(0.5)
     assert float(str(t_lines[0]["lr"])) <= 2.5e-1 + 1e-12
+
+    # P1-5: RL early deadline exits (both rollout-None and pre-batch deadline) MUST commit completed unsaved updates!
+    m_rl_commit = _tiny_model(84)
+
+    def _collect_one_then_none(b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
+        if b >= 1:
+            return None
+        with torch.no_grad():
+            olp = m_rl_commit.forward_action_log_probs(ids, targets, None)
+        mb = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]))
+        return mb, mb
+
+    r_rl_flush = train_online(
+        m_rl_commit,
+        OnlineRlConfig(
+            num_rollout_batches=4,
+            peak_lr=1e-3,
+            save_every_batches=8,
+            max_clip_frac=1.0,
+            max_sampled_kl=10.0,
+        ),
+        DistributedContext(),
+        _collect_one_then_none,
+        attempt_dir=tmp_path / "rl_dl_flush",
+    )
+    assert r_rl_flush.stopped_early_reason == "wall_clock_deadline_reached"
+    assert r_rl_flush.steps_completed == 2
+    assert r_rl_flush.last_boundary_path is not None
+    assert Path(r_rl_flush.last_boundary_path).name == "resume_step_000002.pt"
+    flush_raw = cast("dict[str, object]", torch.load(r_rl_flush.last_boundary_path, map_location="cpu", weights_only=True))
+    flush_snap = cast("dict[str, object]", flush_raw["snapshot"])
+    assert int(str(flush_snap["step"])) == 2
+    assert int(str(flush_snap["data_cursor"])) == 1
+
+    # Also verify pre-batch deadline (`p0_pre_dl`) commits unsaved completed updates from batch 0!
+    m_rl_pre = _tiny_model(85)
+    pre_ticks = iter([-1.0, -1.0, 1.0])
+    monkeypatch.setattr(
+        posttrain_runner_mod,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, time=lambda: next(pre_ticks, 1.0)),
+    )
+    r_rl_pre_flush = train_online(
+        m_rl_pre,
+        OnlineRlConfig(
+            num_rollout_batches=4,
+            peak_lr=1e-3,
+            save_every_batches=8,
+            stop_deadline_unix=0.0,
+            max_clip_frac=1.0,
+            max_sampled_kl=10.0,
+        ),
+        DistributedContext(),
+        lambda _b, pv: (
+            OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_pre.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+            OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_pre.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
+        ),
+        attempt_dir=tmp_path / "rl_pre_dl_flush",
+    )
+    monkeypatch.undo()
+    assert r_rl_pre_flush.stopped_early_reason == "wall_clock_deadline_reached"
+    assert r_rl_pre_flush.steps_completed == 2
+    assert r_rl_pre_flush.last_boundary_path is not None
+    assert Path(r_rl_pre_flush.last_boundary_path).name == "resume_step_000002.pt"
 
     # P1-11: Absolute `stop_deadline_unix` in the past halts before running a step (or when collect returns None).
     r_pre = run_stage(

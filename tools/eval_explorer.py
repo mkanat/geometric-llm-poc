@@ -44,6 +44,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_RESULTS_DIR = _REPO_ROOT / "results/public_evals"
 _DEFAULT_ARO_CKPT = _REPO_ROOT / "tmp/aro_3b_cooled.pt"
 _DEFAULT_ARO717_CKPT = _REPO_ROOT / "tmp/aro_717m_7b_cooled.pt"
+_DEFAULT_ARO717_21B_CKPT = _REPO_ROOT / "tmp/aro_717m_21b_cooled.pt"
 _DEFAULT_OLMO3_CKPT = _REPO_ROOT / "tmp/olmo3_3b_cooled.pt"
 _DEFAULT_TOKENIZER = _REPO_ROOT / "tmp/sota_v4_tokenizer.json"
 _DEFAULT_V5_TOKENIZER = _REPO_ROOT / "tmp/sota_v5_tokenizer.json"
@@ -82,7 +83,12 @@ AUDIT_TAGS: tuple[dict[str, str], ...] = (
     {"id": "data_noise", "label": "Data Noise/Typo"},
     {"id": "model_error", "label": "Interesting Model Error"},
 )
-_VALID_TAG_IDS = frozenset(t["id"] for t in AUDIT_TAGS) | {"pref_aro", "pref_tie", "pref_olmo3"}
+_VALID_TAG_IDS = frozenset(t["id"] for t in AUDIT_TAGS) | {
+    "pref_aro",
+    "pref_tie",
+    "pref_baseline",
+    "pref_olmo3",
+}
 
 
 def _item_key(task: str, index: int) -> str:
@@ -194,17 +200,23 @@ class EvalStore:
         return sorted(self._runs)
 
     def default_pair(self) -> tuple[str, str]:
-        """Pick default Model A / Model B runs (preferring newest ARO 717M vs OLMo 3)."""
+        """Pick default Model A / Model B runs (preferring ARO 717M 21B vs Qwen3.5-0.8B-Base)."""
         ids = self.run_ids
         if not ids:
             return "", ""
-        aro = next((r for r in ids if "aro717" in r), None) or next(
-            (r for r in ids if "aro" in r and "3b" in r), ids[0]
+        aro = (
+            next((r for r in ids if "aro717" in r and "21b" in r), None)
+            or next((r for r in ids if "aro717" in r), None)
+            or ids[0]
         )
-        olmo = next((r for r in ids if "olmo3" in r and r != aro), "")
-        if not olmo and len(ids) > 1:
-            olmo = next(r for r in ids if r != aro)
-        return aro, olmo
+        baseline = (
+            next((r for r in ids if "qwen3.5" in r and r != aro), "")
+            or next((r for r in ids if "qwen3" in r and r != aro), "")
+            or next((r for r in ids if "lfm2" in r and r != aro), "")
+        )
+        if not baseline and len(ids) > 1:
+            baseline = next(r for r in ids if r != aro)
+        return aro, baseline
 
     def tasks_for(self, run_a: str) -> list[str]:
         """Return tasks present in `run_a` in canonical display order."""
@@ -231,41 +243,15 @@ class EvalStore:
         return json.dumps(self._audit, indent=2, sort_keys=True).encode("utf-8")
 
     def generations_payload(self) -> JsonObject:
-        """Load pre-generated side-by-side completions joined with any saved preference votes."""
-        gen_path = self.results_dir / "generations.json"
+        """Load pre-generated ARO 717M 21B vs comparable baseline completions."""
+        gen_path = self.results_dir / "generations_21b.json"
         if not gen_path.is_file():
-            return {"available": False, "items": []}
+            return {"available": False, "items": [], "models": []}
         raw = cast("dict[str, object]", json.loads(gen_path.read_text(encoding="utf-8")))
         base_items = [dict(it) for it in cast("list[dict[str, object]]", raw.get("items", []))]
-        g717_path = self.results_dir / "generations_aro717.json"
-        if g717_path.is_file():
-            g717 = cast("dict[str, object]", json.loads(g717_path.read_text(encoding="utf-8")))
-            by_id = {
-                str(it["id"]): it
-                for it in cast("list[dict[str, object]]", g717.get("items", []))
-            }
-            for it in base_items:
-                ni = by_id.pop(str(it["id"]), None)
-                if ni is not None:
-                    g_obj = cast("dict[str, object]", ni["greedy"])
-                    s_obj = cast("dict[str, object]", ni["sampled"])
-                    it["aro717"] = {"greedy": str(g_obj["text"]), "sampled": str(s_obj["text"])}
-            for iid, ni in by_id.items():
-                g_obj = cast("dict[str, object]", ni["greedy"])
-                s_obj = cast("dict[str, object]", ni["sampled"])
-                base_items.append(
-                    {
-                        "id": iid,
-                        "category": ni["category"],
-                        "title": ni["title"],
-                        "prompt": ni["prompt"],
-                        "reference": None,
-                        "aro717": {"greedy": str(g_obj["text"]), "sampled": str(s_obj["text"])},
-                    }
-                )
         items_out: list[JsonObject] = []
         for item in base_items:
-            key = f"gen:{item['id']}"
+            key = f"gen21b:{item['id']}"
             items_out.append({**item, "key": key, "audit": self._audit.get(key)})
         return {**raw, "available": True, "items": items_out}
 
@@ -816,7 +802,7 @@ class _GenerateRequest:
 def _parse_generate_request(raw: dict[str, object]) -> _GenerateRequest:
     return _GenerateRequest(
         prompt=str(raw.get("prompt", "")),
-        which=str(raw.get("model", "aro717")),
+        which=str(raw.get("model", "aro717_21b")),
         max_new_tokens=int(cast("int", raw.get("max_new_tokens", 160))),
         temperature=float(cast("float", raw.get("temperature", 0.7))),
         top_k=int(cast("int", raw.get("top_k", 40))),
@@ -825,16 +811,28 @@ def _parse_generate_request(raw: dict[str, object]) -> _GenerateRequest:
     )
 
 
-def _run_generate_request(
-    raw: dict[str, object],
-    aro717_gen: LocalAROGenerator,
-    aro_gen: LocalAROGenerator,
-    olmo_gen: LocalOLMo3Generator,
-) -> JsonObject:
+@dataclass(frozen=True, slots=True)
+class _PlaygroundGenerators:
+    aro717_21b: LocalAROGenerator
+    aro717: LocalAROGenerator
+    aro: LocalAROGenerator
+    olmo: LocalOLMo3Generator
+
+
+def _run_generate_request(raw: dict[str, object], gens: _PlaygroundGenerators) -> JsonObject:
     req = _parse_generate_request(raw)
     out_res: JsonObject = {"prompt": req.prompt, "chat_mode": req.chat_mode}
-    if req.which in {"aro717", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
-        out_res["aro717"] = aro717_gen.generate(
+    if req.which in {"aro717_21b", "aro717_21b_vs_7b", "aro717_21b_vs_olmo3", "all"}:
+        out_res["aro717_21b"] = gens.aro717_21b.generate(
+            req.prompt,
+            max_new_tokens=req.max_new_tokens,
+            temperature=req.temperature,
+            top_k=req.top_k,
+            seed=req.seed,
+            chat_mode=req.chat_mode,
+        )
+    if req.which in {"aro717", "aro717_21b_vs_7b", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
+        out_res["aro717"] = gens.aro717.generate(
             req.prompt,
             max_new_tokens=req.max_new_tokens,
             temperature=req.temperature,
@@ -843,15 +841,15 @@ def _run_generate_request(
             chat_mode=req.chat_mode,
         )
     if req.which in {"aro", "both", "aro717_vs_aro", "all"}:
-        out_res["aro"] = aro_gen.generate(
+        out_res["aro"] = gens.aro.generate(
             req.prompt,
             max_new_tokens=req.max_new_tokens,
             temperature=req.temperature,
             top_k=req.top_k,
             seed=req.seed,
         )
-    if req.which in {"olmo3", "both", "aro717_vs_olmo3", "all"}:
-        out_res["olmo3"] = olmo_gen.generate(
+    if req.which in {"olmo3", "both", "aro717_21b_vs_olmo3", "aro717_vs_olmo3", "all"}:
+        out_res["olmo3"] = gens.olmo.generate(
             req.prompt,
             max_new_tokens=req.max_new_tokens,
             temperature=req.temperature,
@@ -861,19 +859,28 @@ def _run_generate_request(
     return out_res
 
 
-def _iter_stream_generate_request(
-    raw: dict[str, object],
-    aro717_gen: LocalAROGenerator,
-    aro_gen: LocalAROGenerator,
-    olmo_gen: LocalOLMo3Generator,
-) -> Iterator[JsonObject]:
+def _iter_stream_generate_request(raw: dict[str, object], gens: _PlaygroundGenerators) -> Iterator[JsonObject]:
     req = _parse_generate_request(raw)
     targets: list[tuple[str, Iterator[JsonObject]]] = []
-    if req.which in {"aro717", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
+    if req.which in {"aro717_21b", "aro717_21b_vs_7b", "aro717_21b_vs_olmo3", "all"}:
+        targets.append(
+            (
+                "aro717_21b",
+                gens.aro717_21b.stream_generate(
+                    req.prompt,
+                    max_new_tokens=req.max_new_tokens,
+                    temperature=req.temperature,
+                    top_k=req.top_k,
+                    seed=req.seed,
+                    chat_mode=req.chat_mode,
+                ),
+            )
+        )
+    if req.which in {"aro717", "aro717_21b_vs_7b", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
         targets.append(
             (
                 "aro717",
-                aro717_gen.stream_generate(
+                gens.aro717.stream_generate(
                     req.prompt,
                     max_new_tokens=req.max_new_tokens,
                     temperature=req.temperature,
@@ -887,7 +894,7 @@ def _iter_stream_generate_request(
         targets.append(
             (
                 "aro",
-                aro_gen.stream_generate(
+                gens.aro.stream_generate(
                     req.prompt,
                     max_new_tokens=req.max_new_tokens,
                     temperature=req.temperature,
@@ -896,11 +903,11 @@ def _iter_stream_generate_request(
                 ),
             )
         )
-    if req.which in {"olmo3", "both", "aro717_vs_olmo3", "all"}:
+    if req.which in {"olmo3", "both", "aro717_21b_vs_olmo3", "aro717_vs_olmo3", "all"}:
         targets.append(
             (
                 "olmo3",
-                olmo_gen.stream_generate(
+                gens.olmo.stream_generate(
                     req.prompt,
                     max_new_tokens=req.max_new_tokens,
                     temperature=req.temperature,
@@ -925,9 +932,7 @@ def _iter_stream_generate_request(
 def _make_handler(
     store: EvalStore,
     ui_html_path: Path,
-    aro717_gen: LocalAROGenerator,
-    aro_gen: LocalAROGenerator,
-    olmo_gen: LocalOLMo3Generator,
+    gens: _PlaygroundGenerators,
 ) -> type[BaseHTTPRequestHandler]:
     class _Handler(BaseHTTPRequestHandler):
         @override
@@ -964,9 +969,10 @@ def _make_handler(
                         "default_run_b": def_b,
                         "tasks": store.tasks_for(def_a),
                         "audit_tags": list(AUDIT_TAGS),
-                        "playground_aro717_available": aro717_gen.available,
-                        "playground_aro_available": aro_gen.available,
-                        "playground_olmo3_available": olmo_gen.available,
+                        "playground_aro717_21b_available": gens.aro717_21b.available,
+                        "playground_aro717_available": gens.aro717.available,
+                        "playground_aro_available": gens.aro.available,
+                        "playground_olmo3_available": gens.olmo.available,
                     }
                 )
                 return
@@ -1019,7 +1025,7 @@ def _make_handler(
                 return
             if parsed.path == "/api/generate":
                 try:
-                    out_res = _run_generate_request(raw, aro717_gen, aro_gen, olmo_gen)
+                    out_res = _run_generate_request(raw, gens)
                 except (FileNotFoundError, ValueError) as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
@@ -1032,7 +1038,7 @@ def _make_handler(
                 self.send_header("X-Accel-Buffering", "no")
                 self.end_headers()
                 try:
-                    for ev in _iter_stream_generate_request(raw, aro717_gen, aro_gen, olmo_gen):
+                    for ev in _iter_stream_generate_request(raw, gens):
                         _ = self.wfile.write((json.dumps(ev) + "\n").encode("utf-8"))
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
@@ -1050,6 +1056,7 @@ def main() -> None:
     """Launch the local Eval Explorer HTTP server."""
     parser = argparse.ArgumentParser(description="Interactive Eval Explorer for public benchmark traces.")
     _ = parser.add_argument("--results-dir", type=Path, default=_DEFAULT_RESULTS_DIR)
+    _ = parser.add_argument("--aro717-21b-checkpoint", type=Path, default=_DEFAULT_ARO717_21B_CKPT)
     _ = parser.add_argument("--aro717-checkpoint", type=Path, default=_DEFAULT_ARO717_CKPT)
     _ = parser.add_argument("--aro-checkpoint", type=Path, default=_DEFAULT_ARO_CKPT)
     _ = parser.add_argument("--olmo3-checkpoint", type=Path, default=_DEFAULT_OLMO3_CKPT)
@@ -1066,19 +1073,23 @@ def main() -> None:
             f"No predictions.jsonl.gz files found under {store.results_dir}. "
             + "Run public_eval.py with --save-predictions first."
         )
-    aro717_gen = LocalAROGenerator(cast("Path", args.aro717_checkpoint), cast("Path", args.v5_tokenizer))
-    aro_gen = LocalAROGenerator(cast("Path", args.aro_checkpoint), cast("Path", args.tokenizer))
-    olmo_gen = LocalOLMo3Generator(cast("Path", args.olmo3_checkpoint), cast("Path", args.tokenizer))
+    gens = _PlaygroundGenerators(
+        aro717_21b=LocalAROGenerator(cast("Path", args.aro717_21b_checkpoint), cast("Path", args.v5_tokenizer)),
+        aro717=LocalAROGenerator(cast("Path", args.aro717_checkpoint), cast("Path", args.v5_tokenizer)),
+        aro=LocalAROGenerator(cast("Path", args.aro_checkpoint), cast("Path", args.tokenizer)),
+        olmo=LocalOLMo3Generator(cast("Path", args.olmo3_checkpoint), cast("Path", args.tokenizer)),
+    )
     host = cast("str", args.host)
     port = cast("int", args.port)
     open_browser = cast("bool", args.open)
-    server = ThreadingHTTPServer((host, port), _make_handler(store, _UI_HTML_PATH, aro717_gen, aro_gen, olmo_gen))
+    server = ThreadingHTTPServer((host, port), _make_handler(store, _UI_HTML_PATH, gens))
     url = f"http://{host}:{port}/"
     _ = sys.stdout.write(
         f"[eval_explorer] Loaded {len(store.run_ids)} run(s): {', '.join(store.run_ids)}\n"
-        + f"[eval_explorer] Live CPU playground: ARO717={'ready' if aro717_gen.available else 'unavailable'}, "
-        + f"ARO150={'ready' if aro_gen.available else 'unavailable'}, "
-        + f"OLMo3={'ready' if olmo_gen.available else 'unavailable'}\n"
+        + f"[eval_explorer] Live CPU playground: ARO717-21B={'ready' if gens.aro717_21b.available else 'unavailable'}, "
+        + f"ARO717-7B={'ready' if gens.aro717.available else 'unavailable'}, "
+        + f"ARO150={'ready' if gens.aro.available else 'unavailable'}, "
+        + f"OLMo3={'ready' if gens.olmo.available else 'unavailable'}\n"
         + f"[eval_explorer] Serving at {url} (Ctrl-C to stop)\n"
     )
     _ = sys.stdout.flush()

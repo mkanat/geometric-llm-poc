@@ -88,6 +88,7 @@ class ThroughputRates:
     pref_pos_per_s: float = 2_400.0
     rl_action_tok_per_s: float = 240.0
     gpu_usd_per_hour: float = MODAL_H100_WITH_CPU_MEM_USD_PER_HOUR
+    rl_mean_gen_tokens: float | None = None
 
     def __post_init__(self) -> None:
         """Ensure all throughput rates and hourly GPU pricing are strictly positive."""
@@ -101,6 +102,10 @@ class ThroughputRates:
         ):
             if not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"{name} must be finite and positive")
+        if self.rl_mean_gen_tokens is not None and (
+            not math.isfinite(self.rl_mean_gen_tokens) or self.rl_mean_gen_tokens <= 0.0
+        ):
+            raise ValueError("rl_mean_gen_tokens must be finite and positive")
 
 
 TIER_DEFAULT_RL_RATES: dict[PostTrainTier, float] = {
@@ -691,7 +696,7 @@ def default_rates_for_tier(tier: PostTrainTier, gpu: str = "H100!") -> Throughpu
     )
 
 
-def estimate(  # noqa: PLR0914, PLR0915
+def estimate(  # noqa: PLR0912, PLR0914, PLR0915
     plan: PostTrainSpec,
     rates: ThroughputRates | None = None,
     *,
@@ -714,7 +719,7 @@ def estimate(  # noqa: PLR0914, PLR0915
         run_pref = "pref" in ss and plan.pref_method != "off"
         run_rl = "rl" in ss
         run_calib = bool(ss & {"calibrate", "eval", "eval_locked"})
-        run_locked = "eval_locked" in ss or (ss == {"eval"} and plan.eval_panel == "locked")
+        run_locked = "eval_locked" in ss
         run_cpu_build = False
         run_sandbox = run_rl and plan.rl_rollouts > 0
     else:
@@ -752,17 +757,33 @@ def estimate(  # noqa: PLR0914, PLR0915
         # Sharded forward-only reference cache scoring adds ~1/3 of a training pass across world_size.
         pref_h *= 4.0 / 3.0
     rl_f = _frac("rl")
+    eff_rl_mean_gen = float(plan.rl_mean_gen_tokens) if r.rl_mean_gen_tokens is None else r.rl_mean_gen_tokens
     rl_h = (
-        (plan.rl_rollouts * plan.rl_mean_gen_tokens * rl_f)
+        (plan.rl_rollouts * eff_rl_mean_gen * rl_f)
         / (r.rl_action_tok_per_s * plan.world_size * 3600.0)
         if run_rl and plan.rl_rollouts > 0
         else 0.0
     )
     if plan.rl_kl_coeff > 0.0 and rl_h > 0.0:
         rl_h *= 1.15
-    base_calib_h = (plan.calibration_gpu_hours * _frac("eval")) if (run_calib and ss != {"eval_locked"}) else 0.0
+    if run_calib and ss != {"eval_locked"}:
+        if "calibrate" in ss and "eval" not in ss:
+            calib_f = _frac("calibrate") if "calibrate" in fracs else _frac("eval")
+        elif "calibrate" in ss and "eval" in ss:
+            calib_f = (
+                min(1.0, _frac("calibrate") + _frac("eval"))
+                if ("calibrate" in fracs or "eval" in fracs)
+                else 1.0
+            )
+        else:
+            calib_f = _frac("eval")
+        base_calib_h = plan.calibration_gpu_hours * calib_f
+    else:
+        base_calib_h = 0.0
     locked_eval_h = (1.0 if plan.max_seq_len >= 8192 else 0.5) if run_locked else 0.0
-    calib_h = base_calib_h + locked_eval_h
+    single_gpu_eval = ss <= {"eval", "eval_locked"} and bool(ss)
+    eval_wall_h = base_calib_h * float(plan.world_size) if single_gpu_eval else base_calib_h
+    calib_h = eval_wall_h + locked_eval_h
     cpu_h = plan.cpu_build_hours if run_cpu_build else 0.0
     if run_cpu_build:
         cpu_usd = plan.extra_cpu_sandbox_usd
@@ -785,9 +806,7 @@ def estimate(  # noqa: PLR0914, PLR0915
     sft_est = StageCostEstimate("sft", sft_h, sft_h * agg_usd_per_h)
     pref_est = StageCostEstimate("pref", pref_h, pref_h * agg_usd_per_h)
     rl_est = StageCostEstimate("rl", rl_h, rl_h * agg_usd_per_h)
-    # Standalone / per-stage evaluation runs on 1 GPU when priced separately (`eval` / `eval_locked` subset).
-    eval_rate_usd_per_h = r.gpu_usd_per_hour if ss <= {"eval", "eval_locked"} and bool(ss) else agg_usd_per_h
-    calib_usd = base_calib_h * eval_rate_usd_per_h + locked_eval_h * r.gpu_usd_per_hour
+    calib_usd = base_calib_h * agg_usd_per_h + locked_eval_h * r.gpu_usd_per_hour
     calib_est = StageCostEstimate("calibration_eval", calib_h, calib_usd)
     cpu_est = StageCostEstimate("cpu_sandbox", cpu_h, cpu_usd)
 

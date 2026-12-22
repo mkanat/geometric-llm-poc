@@ -171,6 +171,33 @@ def make_math(  # noqa: PLR0914
     )
 
 
+def make_unique_math_panel(
+    ns_base: int,
+    seed: int,
+    count: int,
+    *,
+    split: TaskSplit,
+) -> list[Task]:
+    """Generate `count` deterministic math tasks with strictly unique `canonical_key` values."""
+    tasks: list[Task] = []
+    seen_canon: set[str] = set()
+    for i in range(count):
+        level = (i % 3) + 1
+        base_seed = ns_base + seed * 10_000 + i
+        chosen: Task | None = None
+        for attempt in range(256):
+            cand = make_math(base_seed + attempt * 10_000_000, level=level, split=split)
+            canon = str(cand.private_key["canonical_key"])
+            if canon not in seen_canon:
+                seen_canon.add(canon)
+                chosen = cand
+                break
+        if chosen is None:
+            raise ValueError(f"Exhausted unique math candidates at split={split!r}, index={i}")
+        tasks.append(chosen)
+    return tasks
+
+
 # ---------------------------------------------------------------------------
 # Multi-language pure-function Code generator (pretested + symmetric mutations)
 # ---------------------------------------------------------------------------

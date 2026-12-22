@@ -1199,3 +1199,261 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     tot_sc = sum(scored_man.domain_scored_tokens.values())
     assert 0.08 <= scored_man.domain_scored_tokens["grounded"] / float(tot_sc) <= 0.12
     assert scored_man.pref_pairs == 16
+
+
+def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0914, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify chat weights + shortfall reallocation, Python<=40% code mix, Smolagents adapter, and pre-firewall overlength skip."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    tok_file = tmp_path / "tok.json"
+    tok.save(str(tok_file))
+
+    # P0-3 & P0-4 weights check.
+    chat_weights = dict(mbp._DOMAIN_HF_SOURCE_WEIGHTS["chat"])  # pyright: ignore[reportPrivateUsage]
+    assert chat_weights == {
+        "smoltalk2_magpie": pytest.approx(0.65),
+        "smoltalk2_everyday": pytest.approx(0.10),
+        "smoltalk2_persona_if": pytest.approx(0.25),
+    }
+    code_weights = dict(mbp._DOMAIN_HF_SOURCE_WEIGHTS["code"])  # pyright: ignore[reportPrivateUsage]
+    assert code_weights == {
+        "magicoder_oss": pytest.approx(0.25),
+        "opencodeinstruct": pytest.approx(0.20),
+    }
+
+    # P0-3: Everyday shortfall is reallocated to Magpie so chat hits full scored-token quota.
+    def _short_everyday_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        if spec.name == "smoltalk2_everyday":
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": "Everyday question 0"},
+                        {"role": "assistant", "content": "Short everyday reply."},
+                    ]
+                }
+            ]
+        if spec.name == "smoltalk2_persona_if":
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Persona prompt {i}"},
+                        {"role": "assistant", "content": f"Persona reply number {i} with clear details."},
+                    ]
+                }
+                for i in range(40)
+            ]
+        if spec.name == "smoltalk2_magpie":
+            return [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Magpie prompt {i}"},
+                        {"role": "assistant", "content": f"Magpie reply number {i} with helpful details."},
+                    ]
+                }
+                for i in range(120)
+            ]
+        return []
+
+    chat_rows, _, _, _ = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={
+            "smoltalk2_everyday": 400,
+            "smoltalk2_persona_if": 200,
+            "smoltalk2_magpie": 400,
+        },
+        max_sft_bucket=512,
+        target_pref_pairs=0,
+        loader=_short_everyday_loader,
+    )
+    total_chat_scored = sum(
+        sum(1 for m in (r.assistant_action_mask or ()) if m) for r in chat_rows
+    )
+    magpie_scored = sum(
+        sum(1 for m in (r.assistant_action_mask or ()) if m)
+        for r in chat_rows
+        if r.source == "smoltalk2_magpie"
+    )
+    assert total_chat_scored >= 1_000
+    assert magpie_scored > 400
+
+    # P1-2: Smolagents `final_answer` closed tool-loop row is accepted cleanly and translated.
+    smolagents_row: dict[str, object] = {
+        "chat_template_kwargs": {
+            "xml_tools": [
+                {
+                    "name": "web_search",
+                    "description": "Search the web",
+                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+                },
+                {
+                    "name": "final_answer",
+                    "description": "Return final answer",
+                    "parameters": {"type": "object", "properties": {"answer": {"type": "string"}}},
+                },
+            ]
+        },
+        "messages": [
+            {"role": "user", "content": "What is the hub for Project Aurora?"},
+            {
+                "role": "assistant",
+                "content": '<tool_call>{"name": "web_search", "arguments": {"query": "Project Aurora hub"}}</tool_call>',
+            },
+            {"role": "tool", "content": '<tool_response>{"hub": "Seattle"}</tool_response>'},
+            {
+                "role": "assistant",
+                "content": '<tool_call>{"name": "final_answer", "arguments": {"answer": "Seattle"}}</tool_call>',
+            },
+        ],
+    }
+
+    def _smolagents_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        return [smolagents_row] if spec.name == "smoltalk2_smolagents" else []
+
+    sa_rows, _, _, sa_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_rows_per_source={"smoltalk2_smolagents": 5},
+        max_sft_bucket=1024,
+        target_pref_pairs=0,
+        loader=_smolagents_loader,
+    )
+    assert len(sa_rows) == 1
+    assert sa_stats["smoltalk2_smolagents"]["accepted"] == 1
+    assert sa_stats["smoltalk2_smolagents"]["rejected"] == {}
+    assert sa_rows[0].conversation.turns[-1].role == "assistant"
+    assert sa_rows[0].conversation.turns[-1].content == "Seattle"
+    assert not sa_rows[0].conversation.turns[-1].tool_calls
+
+    # P0-4: Even with 100%-Python Magicoder + OpenCodeInstruct streams, Python code share stays <= 40%!
+    def _python_heavy_hf(spec: SourceSpec) -> list[dict[str, object]]:
+        rows_out: list[dict[str, object]] = []
+        if spec.name in {"smoltalk2_magpie", "smoltalk2_everyday", "smoltalk2_persona_if"}:
+            rows_out = [
+                {
+                    "messages": [
+                        {"role": "user", "content": f"Chat pytest {spec.name} {i}"},
+                        {"role": "assistant", "content": f"Helpful chat answer {i} for python share check."},
+                    ]
+                }
+                for i in range(400)
+            ]
+        elif spec.name == "openthoughts3":
+            rows_out = [
+                {
+                    "conversations": [
+                        {"from": "human", "value": f"Reason pytest {i}?"},
+                        {"from": "gpt", "value": f"<think>Step {i}.</think>Result {i}."},
+                    ]
+                }
+                for i in range(200)
+            ]
+        elif spec.name == "openmathinstruct2":
+            rows_out = [
+                {
+                    "problem": f"Compute {i + 5} * 3.",
+                    "generated_solution": f"Answer is \\boxed{{{(i + 5) * 3}}}",
+                    "expected_answer": str((i + 5) * 3),
+                }
+                for i in range(200)
+            ]
+        elif spec.name == "magicoder_oss":
+            # Realistic Magicoder mix (~75% Python, ~25% JS) that exceeded 40% under old 0.60 weight.
+            rows_out = [
+                {
+                    "problem": f"Write helper {i}.",
+                    "solution": (
+                        f"```javascript\nfunction helper_{i}(x) {{ return x + {i}; }}\n```"
+                        if i % 4 == 0
+                        else f"```python\ndef helper_{i}(x: int) -> int:\n    return x + {i}\n```"
+                    ),
+                }
+                for i in range(200)
+            ]
+        elif spec.name == "opencodeinstruct":
+            rows_out = [
+                {
+                    "input": f"Write verified Python fn {i}.",
+                    "output": f"```python\ndef fn_{i}(x: int) -> int:\n    return x * 2 + {i}\n```",
+                    "average_test_score": 1.0,
+                    "test_results": ["pass"],
+                }
+                for i in range(200)
+            ]
+        elif spec.name in {"ultrafeedback", "orca_dpo"}:
+            rows_out = [
+                {
+                    "question": f"Compare {spec.name} py {i}?",
+                    "chosen": f"Strong answer {i} for {spec.name}.",
+                    "rejected": f"Weak answer {i} for {spec.name}.",
+                    "score_chosen": 5.0,
+                    "score_rejected": 1.0,
+                }
+                for i in range(64)
+            ]
+        return rows_out
+
+    py_man, _ = mbp.build_posttrain_release(
+        tier="lite",
+        build_id="pt_py_share_gate",
+        tokenizer_path=tok_file,
+        out_root=tmp_path,
+        is_fixture=False,
+        hf_loader=_python_heavy_hf,
+        min_sft_positions=8192,
+        min_pref_pairs=16,
+        required_bucket=512,
+        eval_exclusion_cases=4,
+    )
+    code_tot = sum(py_man.code_lang_scored_tokens.values())
+    assert code_tot > 0
+    assert py_man.code_lang_scored_tokens.get("python", 0) / float(code_tot) <= mbp.MAX_PYTHON_CODE_SHARE
+
+    # P2: Both huge char-overlength and moderate token-overlength rows skip `passes_v5_firewall_and_holdout`!
+    fw_calls: list[ChatConversation] = []
+    real_fw = mbp.passes_v5_firewall_and_holdout
+
+    def _spy_fw(conv: ChatConversation, _firewall: object) -> bool:
+        fw_calls.append(conv)
+        return real_fw(conv, None)
+
+    monkeypatch.setattr(mbp, "passes_v5_firewall_and_holdout", _spy_fw)
+
+    def _ot_overlength_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        if spec.name != "openthoughts3":
+            return []
+        return [
+            # Giant row rejected by char-length fast path (> 128 * 8 = 1024 chars).
+            {
+                "conversations": [
+                    {"from": "human", "value": "Giant reasoning problem?"},
+                    {"from": "gpt", "value": f"<think>{'step ' * 500}</think>Done."},
+                ]
+            },
+            # Moderate overlength row (< 1024 chars, but > 128 tokens) rejected by render length check.
+            {
+                "conversations": [
+                    {"from": "human", "value": "Moderate reasoning problem?"},
+                    {"from": "gpt", "value": f"<think>{'x1 y2 z3 ' * 40}</think>Done."},
+                ]
+            },
+            # Short valid row that fits in L=128.
+            {
+                "conversations": [
+                    {"from": "human", "value": "Short reasoning problem?"},
+                    {"from": "gpt", "value": "<think>Quick check.</think>42."},
+                ]
+            },
+        ]
+
+    ot_rows, _, _, ot_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_rows_per_source={"openthoughts3": 5},
+        max_sft_bucket=128,
+        target_pref_pairs=0,
+        loader=_ot_overlength_loader,
+    )
+    assert len(ot_rows) == 1
+    assert len(fw_calls) == 1
+    assert ot_stats["openthoughts3"]["rejected"] == {"overlength": 2}

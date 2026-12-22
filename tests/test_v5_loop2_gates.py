@@ -2966,3 +2966,170 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
         _ = _load_or_cache_task("hellaswag", cache_root)
     with pytest.raises(ValueError, match="unsupported task"):
         _ = _load_or_cache_task("nonexistent_task_xyz", cache_root)
+
+
+def test_cooldown_v2_scheduler_residual_replay_uniform_tail_and_packed_accounting(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """Regression gates for Codex §1.1 & §5 reasoning-starvation fix and scheduled-vs-packed parity."""
+    from aro.data.v5_recipe import verify_cooldown_v2_tail_composition  # noqa: PLC0415
+
+    # 1. Exact 1-label residual reproduction (`budget = 1,000,001` for 1,000 x 1,000-label records):
+    #    MUST place 0 replay labels AND populate the final quarter uniformly (~250 records, NOT 0!).
+    total_updates = 32_000
+    updates_per_block = 4_000
+    recs_1k = [
+        PackableRecord("system_think", f"st_{i}", (40,) * 999, atomic=True, kind="reasoning")
+        for i in range(1_000)
+    ]
+    sched_res, rep_res = schedule_atomic_updates_with_report(
+        {"system_think": recs_1k},
+        total_updates=total_updates,
+        streams=32,
+        updates_per_block=updates_per_block,
+        seq_len=2048,
+        budget_by_source={"system_think": 1_000_001},
+        max_uses_by_source={"system_think": 2},
+        seed=42,
+    )
+    assert rep_res.unique_labels_by_source["system_think"] == 1_000_000
+    assert rep_res.replay_labels_by_source["system_think"] == 0
+    final_q_count = sum(len(v) for u, v in sched_res.items() if u >= 24_000)
+    assert 240 <= final_q_count <= 260
+    # Verify block-end safety across all 8 blocks.
+    assert all((u + 1) % updates_per_block != 0 for u in sched_res)
+    per_block_counts = [
+        sum(r.label_len for u, recs in sched_res.items() if b * updates_per_block <= u < (b + 1) * updates_per_block for r in recs)
+        for b in range(8)
+    ]
+    assert all(c > 0 for c in per_block_counts)
+    res_blocks_meta: list[dict[str, object]] = [
+        {"block_id": b, "scored_targets": 262_144_000, "targets_by_source": {"system_think": per_block_counts[b]}}
+        for b in range(8)
+    ]
+    tail_res = verify_cooldown_v2_tail_composition(res_blocks_meta, reasoning_sources=("system_think",))
+    assert float(cast("float", tail_res["tail_relative_drift"])) < 0.05
+
+    # 2. Genuine partial replay (`100` unique records, `budget = 150,000` -> 50 single-use + 50 replayed):
+    #    Replayed copies stay in `[0, U//2)` and `[U//2, U)` with `>= U//4` separation AND uniform quarters.
+    recs_100 = [
+        PackableRecord("multiturn_think", f"mt_{i}", (41,) * 999, atomic=True, kind="reasoning")
+        for i in range(100)
+    ]
+    sched_rep, rep_partial = schedule_atomic_updates_with_report(
+        {"multiturn_think": recs_100},
+        total_updates=800,
+        streams=16,
+        updates_per_block=100,
+        seq_len=2048,
+        budget_by_source={"multiturn_think": 150_000},
+        max_uses_by_source={"multiturn_think": 2},
+        seed=42,
+    )
+    assert rep_partial.unique_labels_by_source["multiturn_think"] == 100_000
+    assert rep_partial.replay_labels_by_source["multiturn_think"] == 50_000
+    by_parent: dict[str, list[int]] = {}
+    for u, u_recs in sched_rep.items():
+        for r in u_recs:
+            by_parent.setdefault(r.parent_id, []).append(u)
+    replayed_parents = [sorted(us) for us in by_parent.values() if len(us) == 2]
+    assert len(replayed_parents) == 50
+    for u1, u2 in replayed_parents:
+        assert u1 < 400
+        assert u2 >= 400
+        assert u2 - u1 >= 200
+    quarter_counts = [
+        sum(len(v) for u, v in sched_rep.items() if q * 200 <= u < (q + 1) * 200)
+        for q in range(4)
+    ]
+    assert sum(quarter_counts) == 150
+    for qc in quarter_counts:
+        assert abs(qc - 37.5) <= 3.0
+
+    # 3. Exact scheduled-vs-packed label & replay accounting across 4 packed blocks (mixed residual + replay).
+    u_per_blk = 8
+    n_blks = 4
+    tot_u = u_per_blk * n_blks
+    streams = 4
+    seq_len = 64
+    pools: dict[str, list[PackableRecord]] = {
+        "system_think": [PackableRecord("system_think", f"s_{i}", (40,) * 19, atomic=True, kind="reasoning") for i in range(16)],
+        "multiturn_think": [PackableRecord("multiturn_think", f"m_{i}", (41,) * 19, atomic=True, kind="reasoning") for i in range(8)],
+        "openthoughts": [PackableRecord("openthoughts", f"o_{i}", (42,) * 19, atomic=True, kind="reasoning") for i in range(8)],
+    }
+    budgets = {"system_think": 16 * 20 + 1, "multiturn_think": 12 * 20, "openthoughts": 8 * 20}
+    max_uses = {"system_think": 2, "multiturn_think": 2, "openthoughts": 1}
+    cap_est = compute_schedulable_atomic_capacity(
+        pools,
+        total_updates=tot_u,
+        streams=streams,
+        updates_per_block=u_per_blk,
+        seq_len=seq_len,
+        max_uses_by_source=max_uses,
+        budget_by_source=budgets,
+        joint=True,
+        seed=42,
+    )
+    full_sched, full_rep = schedule_atomic_updates_with_report(
+        pools,
+        total_updates=tot_u,
+        streams=streams,
+        updates_per_block=u_per_blk,
+        seq_len=seq_len,
+        max_uses_by_source=max_uses,
+        budget_by_source=budgets,
+        seed=42,
+    )
+    assert cap_est == full_rep.total_labels_by_source
+    assert full_rep.total_labels_by_source == {
+        "system_think": 320,
+        "multiturn_think": 240,
+        "openthoughts": 160,
+    }
+    assert full_rep.replay_labels_by_source == {
+        "system_think": 0,
+        "multiturn_think": 80,
+        "openthoughts": 0,
+    }
+
+    blens = np.full(128, 2, dtype="<u2")
+    blens[:32] = 0
+    raw_stream = iter(
+        PackableRecord("fineweb", f"fw_{i}", (50,) * 15, atomic=False) for i in range(2_000)
+    )
+    filler_pool = LengthIndexedFillerPool(
+        [PackableRecord("fineweb", f"fl_{k}_{j}", (60,) * (k - 1), atomic=False) for k in range(2, 65) for j in range(16)]
+    )
+    seen_parents: set[tuple[str, str]] = set()
+    packed_by_src: dict[str, int] = {}
+    packed_replay = 0
+    packed_meta: list[dict[str, object]] = []
+    for b_id in range(n_blks):
+        u_lo = b_id * u_per_blk
+        blk_atom = {u - u_lo: recs for u, recs in full_sched.items() if u_lo <= u < u_lo + u_per_blk}
+        res = pack_v5_block(
+            root_dir=tmp_path / "cd2_pack",
+            subdir="extension",
+            block_id=b_id,
+            updates=u_per_blk,
+            streams=streams,
+            seq_len=seq_len,
+            atomic_by_update=blk_atom,
+            raw_stream=raw_stream,
+            filler_records=filler_pool,
+            byte_lengths=blens,
+            tokenizer_sha256="a" * 64,
+            byte_table_sha256="b" * 64,
+            source_revision="cd2",
+            provenance="test",
+            deduplication="test",
+            seen_atomic_parents=seen_parents,
+        )
+        packed_replay += res.replay_targets
+        for k, v in res.targets_by_source.items():
+            packed_by_src[k] = packed_by_src.get(k, 0) + v
+        packed_meta.append(
+            {"block_id": b_id, "scored_targets": res.scored_targets, "targets_by_source": res.targets_by_source}
+        )
+    for src, expected_lbls in full_rep.total_labels_by_source.items():
+        assert packed_by_src[src] == expected_lbls
+    assert packed_replay == full_rep.total_replay_labels
+    _ = verify_cooldown_v2_tail_composition(packed_meta)

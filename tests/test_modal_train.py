@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 from dataclasses import asdict
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from aro.train.scaling_runner import ScalingJobSpec
 
 import modal
 import pytest
@@ -286,3 +293,109 @@ def test_posttrain_torchrun_worker_dispatch(
     )
     assert res["ok"] is True
     assert "aro.train.posttrain_worker" in seen_cmd
+
+
+def test_modal_train_sota_cooldown_v2_dry_run_and_extension_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cooldown V2 launcher wires min_lr, 1-sqrt curve, auto tail milestones, extension_parent, and skip-main cost."""
+    from aro.train.sota_717m import make_717m_phase_spec, resolve_717m_preset  # noqa: PLC0415
+
+    arch, sched = resolve_717m_preset("717m_21b", arch_override="c8")
+    ext_spec = make_717m_phase_spec(
+        arch,
+        sched,
+        run_name="cd2_ext",
+        corpus_subdir="scaling_v5/sota_v5_21b/cd2_01",
+        phase="extension",
+        optimizer="muon_adamw",
+        fp8_mode="safe",
+        gpu="H100:8",
+        global_batch_tokens=131_072,
+        segment_steps_override=3_200,
+        peak_lr=0.01,
+        min_lr_override=1e-5,
+        cooldown_curve="one_minus_sqrt",
+        extra_milestone_steps=(159_500, 159_750),
+    )
+    assert ext_spec.expected_parent_step == 144_000
+    assert ext_spec.target_steps == 160_000
+    assert ext_spec.min_lr == pytest.approx(1e-5)
+    assert ext_spec.cooldown_curve == "one_minus_sqrt"
+    assert ext_spec.extra_milestone_steps == (159_500, 159_750)
+    assert ext_spec.model_cfg["readout_log2_power"] == 7
+    assert ext_spec.model_cfg["attn_log2_power"] == 4
+
+    class _EntryInfo(Protocol):
+        raw_f: Callable[..., None]
+
+    class _ModalEntry(Protocol):
+        info: _EntryInfo
+
+    mod_path = Path(__file__).resolve().parents[1] / "tools" / "modal_train_sota.py"
+    spec = importlib.util.spec_from_file_location("modal_train_sota_under_test", mod_path)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    entry_fn = cast("_ModalEntry", vars(mod)["main"]).info.raw_f
+
+    entry_fn(
+        preset="717m_21b",
+        arch="c8",
+        run_name="aro717_v5_c8_cd2_21b",
+        corpus_subdir="scaling_v5/sota_v5_21b/cd2_01",
+        extension_parent="orig_main/resume_step_144000.pt",
+        skip_main=True,
+        optimizer="muon_adamw",
+        fp8_mode="safe",
+        peak_lr=0.01,
+        min_lr=1e-5,
+        cooldown_curve="one_minus_sqrt",
+        global_batch_tokens=131_072,
+        segment_steps=3_200,
+        gpu="H100:8",
+        dry_run=True,
+    )
+    out = capsys.readouterr().out
+    plan_line = next(ln for ln in out.splitlines() if ln.startswith("[modal_train_sota] plan="))
+    plan = cast("dict[str, object]", json.loads(plan_line.removeprefix("[modal_train_sota] plan=")))
+    assert plan["total_tokens"] == 2_097_152_000
+    assert float(str(plan["est_h100_usd"])) < 100.0
+    assert plan["ext_min_lr"] == pytest.approx(1e-5)
+    assert plan["cooldown_curve"] == "one_minus_sqrt"
+    assert plan["extra_milestone_steps"] == [159_500, 159_750]
+    assert plan["extension_parent"] == "orig_main/resume_step_144000.pt"
+
+    # Non-dry-run with skip_main=True launches ONLY extension phase with extension_parent override.
+    launched: list[tuple[str, str | None, bool]] = []
+
+    def _fake_phase_loop(
+        phase_spec: ScalingJobSpec,
+        *,
+        initial_resume: str | None,
+        initial_reset_cursor: bool,
+        auto_resume: bool = True,
+    ) -> dict[str, object]:
+        _ = auto_resume
+        launched.append((phase_spec.corpus_phase, initial_resume, initial_reset_cursor))
+        return {"completed": True}
+
+    monkeypatch.setattr(mod, "_run_phase_loop", _fake_phase_loop)
+    monkeypatch.chdir(tmp_path)
+    entry_fn(
+        preset="717m_21b",
+        arch="c8",
+        run_name="aro717_v5_c8_cd2_21b",
+        corpus_subdir="scaling_v5/sota_v5_21b/cd2_01",
+        extension_parent="orig_main/resume_step_144000.pt",
+        skip_main=True,
+        peak_lr=0.01,
+        min_lr=1e-5,
+        cooldown_curve="one_minus_sqrt",
+        global_batch_tokens=131_072,
+        segment_steps=3_200,
+        gpu="H100:8",
+        dry_run=False,
+    )
+    assert launched == [("extension", "orig_main/resume_step_144000.pt", True)]

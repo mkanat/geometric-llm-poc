@@ -10,6 +10,25 @@ py_binary(
 )
 
 py_library(
+    name = "modal_build_corpus",
+    srcs = ["modal_build_corpus.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:local_tool_fixtures",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/data:sota_corpus",
+        "//src/aro/data:v5_packer",
+        "//src/aro/data:v5_recipe",
+        "//src/aro/data:v5_stage_helpers",
+        "@pypi//modal",
+        "@pypi//numpy",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
     name = "modal_build_posttrain",
     srcs = ["modal_build_posttrain.py"],
     visibility = ["//tests:__pkg__"],
@@ -43,13 +62,34 @@ py_library(
 )
 
 py_library(
+    name = "modal_train_sota",
+    srcs = ["modal_train_sota.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/train:distributed",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:scaling_runner",
+        "//src/aro/train:sota_717m",
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "run_observer",
     srcs = ["run_observer.py"],
 )
 
 exports_files(
-    ["run_observer.py"],
-    visibility = ["//src/observer:__pkg__"],
+    [
+        "modal_train_sota.py",
+        "run_observer.py",
+    ],
+    visibility = [
+        "//src/observer:__pkg__",
+        "//tests:__pkg__",
+    ],
 )
 
 py_library(
@@ -79,8 +119,10 @@ pyright_test(
     name = "pyright_test",
     deps = [
         ":basedpyright_cli",
+        ":modal_build_corpus",
         ":modal_build_posttrain",
         ":modal_posttrain",
+        ":modal_train_sota",
         ":run_observer",
         ":runfiles",
         ":tools",

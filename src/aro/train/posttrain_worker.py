@@ -27,6 +27,7 @@ import torch.distributed as dist
 from aro.data.chat_format import (
     EOD_ID,
     IM_END_ID,
+    V5_SPECIAL_TOKENS,
     ChatTurn,
     parse_assistant_turn_ids,
     render_generation_prefix,
@@ -44,6 +45,7 @@ from aro.data.posttrain_tasks import (
     make_grounded,
     make_math,
     make_tool_world,
+    make_unique_math_panel,
     task_prompt_fingerprint,
 )
 from aro.data.scaling_corpus import (
@@ -51,6 +53,7 @@ from aro.data.scaling_corpus import (
     load_verified_tokenizer,
     sha256_file,
     token_id_byte_table,
+    token_utf8_byte_lengths,
 )
 from aro.inference import StaticInferenceSession
 from aro.nn_utils import backward_loss, highest_precision_scope
@@ -114,7 +117,6 @@ from aro.train.public_eval import (
     evaluate_choice_task,
     evaluate_lambada,
     evaluate_long_lm_texts,
-    load_pg19_eval,
     load_strict_fp32_master,
     stable_digest,
 )
@@ -218,6 +220,10 @@ def _expected_corpus_hash(payload: dict[str, object], tok_path: Path | None, *, 
     if enforce_c8 and tok_path is not None:
         man_path = tok_path.parent / "manifest.json"
         if man_path.is_file():
+            raw = cast("dict[str, object]", json.loads(man_path.read_text(encoding="utf-8")))
+            root_sha = raw.get("manifest_root_sha256")
+            if isinstance(root_sha, str) and root_sha:
+                return root_sha
             return sha256_file(man_path)
     return None
 
@@ -637,15 +643,15 @@ def _load_build_exclusions(
         if expected_sha:
             raise ValueError(f"Missing required eval_exclusions.json at {p} (expected SHA {expected_sha[:12]})")
         return frozenset()
+    raw = cast("dict[str, object]", json.loads(p.read_text(encoding="utf-8")))
+    fps = frozenset(str(x) for x in cast("list[object]", raw.get("fingerprints", [])))
     if expected_sha:
-        actual_sha = sha256_file(p)
+        actual_sha = hashlib.sha256("\n".join(sorted(fps)).encode("utf-8")).hexdigest()
         if actual_sha != expected_sha:
             raise ValueError(
                 f"eval_exclusions.json SHA-256 mismatch: got {actual_sha[:12]}, expected {expected_sha[:12]}"
             )
-    raw = cast("dict[str, object]", json.loads(p.read_text(encoding="utf-8")))
-    fps = cast("list[object]", raw.get("fingerprints", []))
-    return frozenset(str(x) for x in fps)
+    return fps
 
 
 def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
@@ -987,11 +993,15 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     # 1. Warmed per-bucket forward+backward steady-state timing (excluding init & checkpoint overhead!).
     short_rates: list[float] = []
     long_rates: list[float] = []
+    truncated = False
     probe_model = copy.deepcopy(model)
     _ = probe_model.train()
     for b_len in sorted(manifest.buckets):
         if b_len > probe_model.cfg.max_seq_len:
             continue
+        if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+            truncated = True
+            break
         b = read_batch(
             build_dir, 0, ctx.rank, world_size=ctx.world_size, bucket_len=b_len, local_batch=1, allow_wrap=allow_wrap
         )
@@ -1022,40 +1032,44 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     best_lr = base_lr
     best_loss = float("inf")
     consumed_total = 0
-    for mult in (0.5, 1.0, 1.5):
-        cand_lr = base_lr * mult
-        cand_model = copy.deepcopy(model)
-        cal_payload = dict(payload)
-        cal_payload["total_steps"] = cal_steps
-        cal_payload["segment_end_step"] = cal_steps
-        cal_payload["peak_lr"] = cand_lr
-        cal_payload["save_every"] = 0
-        out = _run_sft_stage(
-            cand_model,
-            cal_payload,
-            ctx,
-            build_dir=build_dir,
-            manifest=manifest,
-            manifest_sha256=manifest_sha256,
-            parent_sha256=parent_sha256,
-            tokenizer_sha256=tokenizer_sha256,
-            corpus_sha256=corpus_sha256,
-            attempt_dir=attempt_dir / f"probe_lr_{mult:.1f}",
-            output_root=output_root,
-            resume_from=None,
-            stop_deadline_unix=stop_deadline_unix,
-        )
-        consumed_total += int(str(out.get("consumed_tokens", 0)))
-        loss_val = float(str(out.get("final_loss", 0.0)))
-        if out.get("stopped_early_reason") is None and loss_val > 0.0 and loss_val < best_loss:
-            best_loss = loss_val
-            best_lr = cand_lr
+    if not truncated:
+        for mult in (0.5, 1.0, 1.5):
+            cand_lr = base_lr * mult
+            cand_model = copy.deepcopy(model)
+            cal_payload = dict(payload)
+            cal_payload["total_steps"] = cal_steps
+            cal_payload["segment_end_step"] = cal_steps
+            cal_payload["peak_lr"] = cand_lr
+            cal_payload["save_every"] = 0
+            out = _run_sft_stage(
+                cand_model,
+                cal_payload,
+                ctx,
+                build_dir=build_dir,
+                manifest=manifest,
+                manifest_sha256=manifest_sha256,
+                parent_sha256=parent_sha256,
+                tokenizer_sha256=tokenizer_sha256,
+                corpus_sha256=corpus_sha256,
+                attempt_dir=attempt_dir / f"probe_lr_{mult:.1f}",
+                output_root=output_root,
+                resume_from=None,
+                stop_deadline_unix=stop_deadline_unix,
+            )
+            consumed_total += int(str(out.get("consumed_tokens", 0)))
+            if out.get("stopped_early_reason") == "wall_clock_deadline_reached":
+                truncated = True
+                break
+            loss_val = float(str(out.get("final_loss", 0.0)))
+            if out.get("stopped_early_reason") is None and loss_val > 0.0 and loss_val < best_loss:
+                best_loss = loss_val
+                best_lr = cand_lr
 
     # 3. Representative rollout + verify + replay AND eval slice timing when tokenizer is available.
     rl_tok_per_s = 0.0
     observed_mean_gen_tokens = 0.0
     eval_cases_per_s = 0.0
-    if tok_path is not None:
+    if tok_path is not None and not truncated:
         tok = load_verified_tokenizer(tok_path)
         bt = token_id_byte_table(tok)
         raw_sb = _resolve_sandbox_backend(
@@ -1089,7 +1103,10 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 seed=42 + b_idx,
                 stop_deadline_unix=stop_deadline_unix,
             )
-            if rb.truncated_by_deadline or not rb.trajectories:
+            if rb.truncated_by_deadline:
+                truncated = True
+                break
+            if not rb.trajectories:
                 break
             mb = rb.to_single_minibatch()
             # Include replay forward+backward pass in end-to-end RL rate!
@@ -1108,41 +1125,47 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         observed_mean_gen_tokens = total_act_toks / float(max(1, total_trajs))
 
         # Timed representative eval slice.
-        eval_slice_n = max(1, min(4, int(str(payload.get("eval_cases_per_domain", 2 if enforce_c8 else 1)))))
-        ev_panel, ev_tasks, _, ev_chat = build_eval_panel_and_tasks(
-            tok,
-            panel_id="calibrate_eval_slice",
-            panel_kind="dev",
-            cases_per_domain=eval_slice_n,
-            seed=42,
-            max_new_tokens=min(32, cal_rl_cap),
-            grounded_budget=256,
-            model_max_seq_len=model.cfg.max_seq_len,
-        )
-        # Score non-tool/non-code subset + preference cases cleanly for fast eval throughput calibration.
-        slice_cases = tuple(c for c in ev_panel.cases if c.domain in {"math", "grounding", "chat", "preference"})
-        slice_panel = EvalPanel("calibrate_eval_slice", "dev", slice_cases)
-        t_e0 = time.perf_counter()
-        _ = evaluate_stage(
-            model,
-            slice_panel,
-            lambda case, gids: _verify_eval_case(
-                case,
-                gids,
-                task_map=ev_tasks,
-                chat_constraints=ev_chat,
-                bt=bt,
-                sandbox_backend=metered_sb,
-            ),
-            stage="sft",
-            checkpoint_sha256=parent_sha256,
-            stop_deadline_unix=stop_deadline_unix,
-        )
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-        dt_e = max(1e-6, time.perf_counter() - t_e0)
-        eval_cases_per_s = len(slice_cases) / dt_e
+        if not truncated:
+            eval_slice_n = max(1, min(4, int(str(payload.get("eval_cases_per_domain", 2 if enforce_c8 else 1)))))
+            ev_panel, ev_tasks, _, ev_chat = build_eval_panel_and_tasks(
+                tok,
+                panel_id="calibrate_eval_slice",
+                panel_kind="dev",
+                cases_per_domain=eval_slice_n,
+                seed=42,
+                max_new_tokens=min(32, cal_rl_cap),
+                grounded_budget=256,
+                model_max_seq_len=model.cfg.max_seq_len,
+            )
+            # Score non-tool/non-code subset + preference cases cleanly for fast eval throughput calibration.
+            slice_cases = tuple(c for c in ev_panel.cases if c.domain in {"math", "grounding", "chat", "preference"})
+            slice_panel = EvalPanel("calibrate_eval_slice", "dev", slice_cases)
+            t_e0 = time.perf_counter()
+            ev_rep = evaluate_stage(
+                model,
+                slice_panel,
+                lambda case, gids: _verify_eval_case(
+                    case,
+                    gids,
+                    task_map=ev_tasks,
+                    chat_constraints=ev_chat,
+                    bt=bt,
+                    sandbox_backend=metered_sb,
+                ),
+                stage="sft",
+                checkpoint_sha256=parent_sha256,
+                stop_deadline_unix=stop_deadline_unix,
+            )
+            if ev_rep.truncated_by_deadline:
+                truncated = True
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            dt_e = max(1e-6, time.perf_counter() - t_e0)
+            eval_cases_per_s = len(slice_cases) / dt_e
 
+    any_trunc = bool(
+        allreduce_any_bool_(torch.tensor(truncated, device=dev, dtype=torch.bool), ctx).item()
+    )
     short_pos_s = sum(short_rates) / float(len(short_rates)) if short_rates else 0.0
     long_pos_s = sum(long_rates) / float(len(long_rates)) if long_rates else short_pos_s * 0.25
     receipt: dict[str, object] = {
@@ -1156,8 +1179,11 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "eval_cases_per_s": round(eval_cases_per_s, 2),
         "recommended_lr": best_lr,
         "final_loss": 0.0 if best_loss == float("inf") else best_loss,
+        "truncated_by_deadline": any_trunc,
     }
-    if ctx.is_primary:
+    if any_trunc:
+        receipt["stopped_early_reason"] = "wall_clock_deadline_reached"
+    elif ctx.is_primary:
         receipt_rel = payload.get("calibration_receipt_relpath")
         receipt_path = (
             _resolve_path(str(receipt_rel), output_root)
@@ -1236,7 +1262,7 @@ def _verify_chat_constraints(text: str, required_tag: str, forbidden_word: str) 
     return True, None
 
 
-def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0913, PLR0914
+def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     tok_path: Path | None,
     *,
@@ -1245,7 +1271,8 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0913, PLR0914
     tok_sha: str = "",
     require_locked_corpus: bool = False,
 ) -> tuple[list[tuple[int, ...]], list[int], list[tuple[int, ...]], tuple[int, ...]]:
-    """Load real matched v5 raw BPB windows and PG-19 long documents adjacent to `tok_path`."""
+    """Load real matched v5 raw BPB windows (`eval/dev.bin`/`final.bin`) and disjoint `eval/long_docs.json` slices."""
+    _ = tok_sha
     raw_windows: list[tuple[int, ...]] = []
     raw_bytes: list[int] = []
     long_docs: list[tuple[int, ...]] = []
@@ -1255,43 +1282,67 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0913, PLR0914
             raise ValueError("Locked evaluation requires tokenizer_path pointing to verified corpus eval artifacts")
         return raw_windows, raw_bytes, long_docs, long_lens
     eval_dir = tok_path.parent / "eval"
-    raw_bin = eval_dir / ("final_raw.bin" if panel_kind == "locked" else "dev_raw.bin")
+    raw_bin = eval_dir / ("final.bin" if panel_kind == "locked" else "dev.bin")
     if raw_bin.is_file():
+        bt_path = tok_path.parent / "token_byte_lengths.bin"
+        if bt_path.is_file():
+            blens = np.frombuffer(bt_path.read_bytes(), dtype="<u2")
+        elif require_locked_corpus and panel_kind == "locked":
+            raise ValueError(f"Locked evaluation missing required token_byte_lengths.bin at {bt_path}")
+        else:
+            blens = np.asarray(
+                token_utf8_byte_lengths(tok, special_ids=set(range(len(V5_SPECIAL_TOKENS)))),
+                dtype="<u2",
+            )
         win_len = min(max_seq_len, 2048)
         stride = win_len + 1
         arr = np.fromfile(raw_bin, dtype="<u2", count=128 * stride)
         n_win = int(arr.size) // stride
         if n_win > 0:
-            rows_list = cast("list[list[int]]", arr[: n_win * stride].reshape(n_win, stride).tolist())
-            for row in rows_list:
+            rows_arr = arr[: n_win * stride].reshape(n_win, stride)
+            rows_list = cast("list[list[int]]", rows_arr.tolist())
+            for r_idx, row in enumerate(rows_list):
                 raw_windows.append(tuple(row))
-                decoded = tok.decode(row[1:], skip_special_tokens=False)
-                raw_bytes.append(max(1, len(decoded.encode("utf-8"))))
+                n_bytes = int(np.sum(blens[rows_arr[r_idx, 1:]], dtype=np.int64))
+                raw_bytes.append(max(1, n_bytes))
     elif require_locked_corpus and panel_kind == "locked":
         raise ValueError(f"Locked evaluation missing required raw eval binary at {raw_bin}")
 
-    pg19_path = eval_dir / "pg19_eval.json"
-    if pg19_path.is_file() and max_seq_len >= 2048:
-        eff_tok_sha = tok_sha or sha256_file(tok_path)
-        pg_items, _ = load_pg19_eval(pg19_path, eff_tok_sha)
-        need_len = max_seq_len + 1
-        for row in pg_items:
-            tids = cast("list[int]", row.get("token_ids", []))
-            if len(tids) >= need_len:
-                long_docs.append(tuple(int(x) for x in tids[:need_len]))
-                if len(long_docs) >= 64:
-                    break
+    long_docs_path = eval_dir / "long_docs.json"
+    if long_docs_path.is_file() and max_seq_len >= 2048:
+        raw_ld = cast("list[dict[str, object]]", json.loads(long_docs_path.read_text(encoding="utf-8")))
+        eff_ctx = max_seq_len
+        need_len = eff_ctx + 1
+        eligible = [
+            tuple(int(x) for x in tids[:need_len])
+            for row in raw_ld
+            if len(tids := cast("list[int]", row.get("token_ids", []))) >= need_len
+        ]
+        min_needed = 96 if panel_kind == "locked" else 2
+        if eff_ctx > 2048 and len(eligible) < min_needed:
+            eff_ctx = 2048
+            need_len = eff_ctx + 1
+            eligible = [
+                tuple(int(x) for x in tids[:need_len])
+                for row in raw_ld
+                if len(tids := cast("list[int]", row.get("token_ids", []))) >= need_len
+            ]
+        # Disjoint dev (0..31) and locked (32..95) slices give locked promotion 64 fresh long windows!
+        long_docs = eligible[32:96] if panel_kind == "locked" else eligible[:32]
         if len(long_docs) >= 2:
-            if max_seq_len >= 8192:
+            if eff_ctx >= 8192:
                 long_lens = (2048, 4096, 8192)
-            elif max_seq_len >= 4096:
+            elif eff_ctx >= 4096:
                 long_lens = (2048, 4096)
             else:
                 long_lens = (1024, 2048)
     elif require_locked_corpus and panel_kind == "locked":
-        raise ValueError(f"Locked evaluation missing required PG-19 long-context artifact at {pg19_path}")
-    if require_locked_corpus and panel_kind == "locked" and len(long_docs) < 2:
-        raise ValueError(f"Locked evaluation requires >=2 PG-19 long documents of length >= {max_seq_len + 1}")
+        raise ValueError(f"Locked evaluation missing required long-context artifact at {long_docs_path}")
+    if require_locked_corpus and panel_kind == "locked" and len(long_docs) < 64:
+        raise ValueError(
+            f"Locked evaluation requires >=64 disjoint long documents of length >= {max_seq_len + 1} "
+            + f"(or >= 2049), got {len(long_docs)}"
+        )
     return raw_windows, raw_bytes, long_docs, long_lens
 
 
@@ -1305,7 +1356,7 @@ def _load_verified_cached_public_task(cache_dir: Path, task: str) -> list[dict[s
     return items
 
 
-def _score_cached_public_macro(  # noqa: PLR0913
+def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     tok: Tokenizer,
     *,
@@ -1313,6 +1364,7 @@ def _score_cached_public_macro(  # noqa: PLR0913
     max_examples: int = 0,
     require_complete: bool = False,
     details_out: dict[str, object] | None = None,
+    stop_deadline_unix: float | None = None,
 ) -> float | None:
     """Verify cache digests and score pinned public benchmarks including BoolQ and WikiText-103."""
     if not cache_dir.is_dir():
@@ -1326,8 +1378,12 @@ def _score_cached_public_macro(  # noqa: PLR0913
     accs: list[float] = []
     scored_tasks: list[str] = []
     wt_bpb: float | None = None
+    truncated = False
     with highest_precision_scope(enabled=True), torch.no_grad():
         for task in POSTTRAIN_PUBLIC_EVAL_TASKS:
+            if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                truncated = True
+                break
             p = cache_dir / f"{task}.json"
             if not p.is_file():
                 continue
@@ -1347,7 +1403,11 @@ def _score_cached_public_macro(  # noqa: PLR0913
                     lengths=wt_lens,
                     tail_tokens=tail_toks,
                     task="wikitext103",
+                    stop_deadline_unix=stop_deadline_unix,
                 )
+                if bool(wt_res.get("truncated_by_deadline")):
+                    truncated = True
+                    break
                 wt_lengths = cast("dict[str, dict[str, object]]", wt_res.get("lengths", {}))
                 bpb_raw = wt_lengths.get(str(max(wt_lens)), {}).get("bpb_on")
                 if bpb_raw is not None:
@@ -1355,7 +1415,12 @@ def _score_cached_public_macro(  # noqa: PLR0913
                 scored_tasks.append(task)
             elif task == "lambada_openai":
                 exs = [LambadaExample(str(r["prompt"]), str(r["target"])) for r in items]
-                res = evaluate_lambada(model, tok, exs)
+                res = evaluate_lambada(
+                    model, tok, exs, stop_deadline_unix=stop_deadline_unix
+                )
+                if bool(res.get("truncated_by_deadline")):
+                    truncated = True
+                    break
                 accs.append(float(str(res["acc"])))
                 scored_tasks.append(task)
             else:
@@ -1368,13 +1433,19 @@ def _score_cached_public_macro(  # noqa: PLR0913
                     )
                     for r in items
                 ]
-                res = evaluate_choice_task(model, tok, c_exs, task=task)
+                res = evaluate_choice_task(
+                    model, tok, c_exs, task=task, stop_deadline_unix=stop_deadline_unix
+                )
+                if bool(res.get("truncated_by_deadline")):
+                    truncated = True
+                    break
                 accs.append(float(str(res.get("acc_norm", res["acc"]))))
                 scored_tasks.append(task)
     if details_out is not None:
         details_out["scored_tasks"] = scored_tasks
         details_out["wikitext103_bpb"] = wt_bpb
-    return None if not accs else sum(accs) / float(len(accs))
+        details_out["truncated_by_deadline"] = truncated
+    return None if (truncated or not accs) else sum(accs) / float(len(accs))
 
 
 def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
@@ -1433,8 +1504,9 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
         if user_txt and normalize_fingerprint(user_txt) in train_prompt_fingerprints:
             contamination += 1
 
+    math_tasks = make_unique_math_panel(ns_base, seed, cases_per_domain, split=panel_kind)
     for i in range(cases_per_domain):
-        m = make_math(ns_base + seed * 10_000 + i, level=(i % 3) + 1, split=panel_kind)
+        m = math_tasks[i]
         m_prompt = render_generation_prefix(tok, m.prompt_turns)
         task_map[m.task_id] = m
 
@@ -1789,6 +1861,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 failed_tool_cases=failed_tool_cases,
             )
 
+        pub_details = {} if pub_details_out is None else pub_details_out
         pub_macro = pub_macro_override
         if pub_macro is None and ctx.is_primary:
             pub_macro = _score_cached_public_macro(
@@ -1797,7 +1870,26 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 cache_dir=pub_cache_dir,
                 max_examples=int(str(payload.get("public_eval_max_examples", 0))),
                 require_complete=require_locked_evidence,
-                details_out=pub_details_out,
+                details_out=pub_details,
+                stop_deadline_unix=stop_deadline_unix,
+            )
+        pub_trunc = bool(pub_details.get("truncated_by_deadline", False))
+        if ctx.world_size > 1 and dist.is_initialized():
+            pub_trunc = bool(
+                allreduce_any_bool_(torch.tensor(pub_trunc, device=dev, dtype=torch.bool), ctx).item()
+            )
+        if pub_trunc:
+            return StageEvalReport(
+                stage=eval_stage_name,
+                checkpoint_sha256=ckpt_sha,
+                panel_id=panel.panel_id,
+                panel_sha256=panel_sha,
+                panel_kind=panel.panel_kind,
+                domains={},
+                cases=(),
+                public_macro=None,
+                contamination_hits=panel.contamination_hits,
+                truncated_by_deadline=True,
             )
 
         if ctx.world_size <= 1 or not dist.is_initialized():

@@ -56,6 +56,7 @@ from aro.data.posttrain_tasks import (
     make_math,
     make_tool_world,
     make_tool_world_reference_conversation,
+    make_unique_math_panel,
     task_prompt_fingerprint,
 )
 from aro.data.scaling_corpus import (
@@ -133,9 +134,9 @@ _GROUNDED_VARIANTS: tuple[Literal["normal", "swapped", "missing", "reordered"], 
 # Per-domain HF source weights used for scored-token production SFT allocation (`POST_TRAINING.md` §3).
 _DOMAIN_HF_SOURCE_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
     "chat": (
-        ("smoltalk2_magpie", 0.50),
-        ("smoltalk2_everyday", 0.25),
+        ("smoltalk2_everyday", 0.10),
         ("smoltalk2_persona_if", 0.25),
+        ("smoltalk2_magpie", 0.65),
     ),
     "reasoning": (
         ("openthoughts3", 0.50),
@@ -144,7 +145,7 @@ _DOMAIN_HF_SOURCE_WEIGHTS: dict[str, tuple[tuple[str, float], ...]] = {
     ),
     "math": (("openmathinstruct2", 0.85),),
     "code": (
-        ("magicoder_oss", 0.60),
+        ("magicoder_oss", 0.25),
         ("opencodeinstruct", 0.20),
     ),
     "tools": (
@@ -223,7 +224,7 @@ def passes_v5_firewall_and_holdout(
     return True
 
 
-def build_frozen_eval_exclusions(
+def build_frozen_eval_exclusions(  # noqa: PLR0914
     tok: Tokenizer,
     *,
     seed: int = 42,
@@ -238,9 +239,9 @@ def build_frozen_eval_exclusions(
         ("locked", _LOCKED_EVAL_SEED_OFFSET),
     )
     for split, ns_base in panels:
-        seen_g_seeds: set[int] = set()
+        math_tasks = make_unique_math_panel(ns_base, seed, cases_per_domain, split=split)
         for i in range(cases_per_domain):
-            m = make_math(ns_base + seed * 10_000 + i, level=(i % 3) + 1, split=split)
+            m = math_tasks[i]
             c = make_code(ns_base + 100_000 + seed * 10_000 + i, language="python", split=split)
             p_c = make_code(ns_base + 400_000 + seed * 10_000 + i, language="python", split=split)
             tasks_to_hash = [m, c, p_c]
@@ -260,14 +261,6 @@ def build_frozen_eval_exclusions(
                 )
                 tasks_to_hash.append(w.to_task())
 
-            # Freeze all 4 grounding variants across every requested budget for each unique grounding world seed.
-            g_seed = ns_base + 200_000 + seed * 10_000 + (i // 2)
-            if g_seed not in seen_g_seeds:
-                seen_g_seeds.add(g_seed)
-                for b in grounded_budgets:
-                    for gv in _GROUNDED_VARIANTS:
-                        tasks_to_hash.append(make_grounded(g_seed, tok, b, variant=gv, split=split))
-
             for tsk in tasks_to_hash:
                 fps.add(task_prompt_fingerprint(tsk))
                 user_txt = "\n".join(x.content for x in tsk.prompt_turns if x.role == "user")
@@ -279,6 +272,18 @@ def build_frozen_eval_exclusions(
                 "followed by exactly 2 bullet lines starting with `- `, and do not use the word `deprecated`."
             )
             fps.add(normalize_fingerprint(chat_prompt_str))
+
+        # Freeze ALL locked grounding worlds (128 worlds = 256 twin prompts) and dev grounding worlds independently.
+        n_g_worlds = cases_per_domain if split == "locked" else (cases_per_domain + 1) // 2
+        for pair_idx in range(n_g_worlds):
+            g_seed = ns_base + 200_000 + seed * 10_000 + pair_idx
+            for b in grounded_budgets:
+                for gv in _GROUNDED_VARIANTS:
+                    g_tsk = make_grounded(g_seed, tok, b, variant=gv, split=split)
+                    fps.add(task_prompt_fingerprint(g_tsk))
+                    user_txt = "\n".join(x.content for x in g_tsk.prompt_turns if x.role == "user")
+                    if user_txt:
+                        fps.add(normalize_fingerprint(user_txt))
     return frozenset(fps)
 
 
@@ -689,6 +694,10 @@ def _build_local_domain_topup_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     return rows, scored_acc
 
 
+def _conv_text_chars(conv: ChatConversation) -> int:
+    return sum(len(t.content) + (len(t.think) if t.think is not None else 0) for t in conv.turns)
+
+
 def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -721,7 +730,9 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         else (target_rows_per_source or {})
     )
 
-    for name, limit in source_limits.items():
+    chat_shortfall = 0
+    for name, base_limit in source_limits.items():
+        limit = base_limit + (chat_shortfall if use_scored_budget and name == "smoltalk2_magpie" else 0)
         if limit <= 0:
             continue
         spec = POSTTRAIN_SOURCES[name]
@@ -733,7 +744,13 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 break
             conv: ChatConversation | None = None
             code_lang = ""
-            if name.startswith("smoltalk2_"):
+            if name == "smoltalk2_smolagents":
+                conv = adapt_smoltalk2_row(
+                    raw_row,
+                    require_closed_tool_loop=True,
+                    translate_smolagents_final_answer=True,
+                )
+            elif name.startswith("smoltalk2_"):
                 conv = adapt_smoltalk2_row(raw_row)
             elif name == "openthoughts3":
                 conv = adapt_openthoughts_row(raw_row)
@@ -749,8 +766,8 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if name not in {"openmathinstruct2", "magicoder_oss", "opencodeinstruct"}:
                     counter.reject("invalid_row")
                 continue
-            if not passes_v5_firewall_and_holdout(conv, firewall):
-                counter.reject("firewall_or_holdout")
+            if max_sft_bucket is not None and _conv_text_chars(conv) > max_sft_bucket * 8:
+                counter.reject("overlength")
                 continue
             user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
             if user_fp in excl_fps or user_fp in sft_fps:
@@ -758,6 +775,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 continue
             pre_body: tuple[int, ...] | None = None
             pre_mask: tuple[bool, ...] | None = None
+            row_scored = 0
             if use_scored_budget or max_sft_bucket is not None:
                 rendered = render_training_record(tok, conv)
                 if max_sft_bucket is not None and len(rendered.record.body_ids) + 2 > max_sft_bucket + 1:
@@ -767,9 +785,13 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if row_scored <= 0:
                     counter.reject("zero_scored_tokens")
                     continue
-                kept_scored += row_scored
                 pre_body = rendered.record.body_ids
                 pre_mask = rendered.assistant_action_mask
+            if not passes_v5_firewall_and_holdout(conv, firewall):
+                counter.reject("firewall_or_holdout")
+                continue
+            if use_scored_budget or max_sft_bucket is not None:
+                kept_scored += row_scored
             sft_fps.add(user_fp)
             # Preserve `"reasoning"` distinctly from `"chat"` (`POST_TRAINING.md` §3)!
             rows.append(
@@ -785,6 +807,8 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 )
             )
             kept += 1
+        if use_scored_budget and spec.domain == "chat" and name != "smoltalk2_magpie" and kept_scored < limit:
+            chat_shortfall += limit - kept_scored
         if kept > 0:
             consumed_revs[name] = spec.hf_revision
         quarantine_stats[name] = {"accepted": kept, "rejected": dict(counter.reasons)}

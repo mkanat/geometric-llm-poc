@@ -68,6 +68,7 @@ class PackedCorpusManifest:
     long_docs_filename: str
     long_docs_count: int
     long_docs_sha256: str
+    parent_manifest_root_sha256: str | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -171,6 +172,9 @@ def _load_sharded_manifest(
         long_docs_filename=long_docs_name,
         long_docs_count=int(str(raw["long_eval_docs"])),
         long_docs_sha256=str(raw["long_docs_sha256"]),
+        parent_manifest_root_sha256=(
+            str(raw["parent_manifest_root_sha256"]) if raw.get("parent_manifest_root_sha256") else None
+        ),
     )
 
 

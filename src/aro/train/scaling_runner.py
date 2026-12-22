@@ -40,6 +40,7 @@ from aro.geometry import (
 )
 from aro.kernels import aro_runtime_mode, fast_hopper_mode, hopper_fp8_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
+from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     HybridMuonAdamW,
     ModelOptimizerConfig,
@@ -93,6 +94,7 @@ if TYPE_CHECKING:
     from aro.kernels import FP8Mode
     from aro.nn_utils import OptimizerMode, PrecisionMode
     from aro.spec_parsing import ModelKind
+    from aro.train.train_lm import CooldownCurve
 
 type BpbAccountingKind = Literal["exact_target_bytes", "split_ratio_estimate"]
 type BatchReaderMode = Literal["contiguous", "strided"]
@@ -116,6 +118,7 @@ class ScalingJobSpec:
     warmup_steps: int = 100
     cooldown_start_step: int | None = None
     cooldown_steps: int = 0
+    cooldown_curve: CooldownCurve = "linear"
     weight_decay: float = 0.05
     emb_weight_decay: float | None = None
     optimizer_mode: OptimizerMode = "adamw"
@@ -129,6 +132,7 @@ class ScalingJobSpec:
     freeze_embeddings: bool = False
     resume_from: str | None = None
     milestone_steps: tuple[int, ...] = ()
+    extra_milestone_steps: tuple[int, ...] = ()
     eval_every: int = 250
     eval_batches: int = 8
     use_cuda_graph: bool = True
@@ -163,6 +167,7 @@ class ScalingJobSpec:
         """Serialize this spec to a plain JSON-safe dictionary."""
         raw = asdict(self)
         raw["milestone_steps"] = list(self.milestone_steps)
+        raw["extra_milestone_steps"] = list(self.extra_milestone_steps)
         return raw
 
     @staticmethod
@@ -192,6 +197,11 @@ class ScalingJobSpec:
             warmup_steps=int(str(raw.get("warmup_steps", 100))),
             cooldown_start_step=opt_int("cooldown_start_step"),
             cooldown_steps=int(str(raw.get("cooldown_steps", 0))),
+            cooldown_curve=parse_choice(
+                "cooldown_curve",
+                raw.get("cooldown_curve", "linear"),
+                ("linear", "one_minus_sqrt"),
+            ),
             weight_decay=float(str(raw.get("weight_decay", 0.05))),
             emb_weight_decay=float(str(emb_wd_raw)) if emb_wd_raw is not None else None,
             optimizer_mode=parse_choice(
@@ -212,6 +222,9 @@ class ScalingJobSpec:
             resume_from=str(resume_raw) if resume_raw is not None else None,
             milestone_steps=tuple(
                 int(str(x)) for x in cast("list[object]", raw.get("milestone_steps", []))
+            ),
+            extra_milestone_steps=tuple(
+                int(str(x)) for x in cast("list[object]", raw.get("extra_milestone_steps", []))
             ),
             eval_every=int(str(raw.get("eval_every", 250))),
             eval_batches=int(str(raw.get("eval_batches", 8))),
@@ -390,9 +403,96 @@ def save_inference_checkpoint(
     )
 
 
+def average_inference_checkpoints(  # noqa: PLR0914
+    paths_and_weights: Sequence[tuple[Path, float]],
+    out_path: Path,
+    *,
+    dev_metrics: dict[str, object] | None = None,
+) -> str:
+    """Sequentially average inference checkpoints on CPU, preserving terminal fixed buffers.
+
+    Loads the terminal checkpoint as the base model (retaining fixed buffers such as
+    `frame_contrasts` unchanged), streams each source checkpoint on CPU via `mmap=True` to
+    accumulate the weighted parameter sum, records source hashes/weights and `"phase"` in
+    `summary`, and returns the SHA-256 hex digest of `out_path`.
+    """
+    if not paths_and_weights:
+        raise ValueError("paths_and_weights must be non-empty")
+    weight_sum = sum(w for _, w in paths_and_weights)
+    if any(not math.isfinite(w) or w <= 0.0 for _, w in paths_and_weights) or not math.isclose(
+        weight_sum, 1.0, rel_tol=0.0, abs_tol=1e-6
+    ):
+        raise ValueError(f"Averaging weights must be positive and sum to 1.0, got sum={weight_sum}")
+
+    terminal_path, _ = paths_and_weights[-1]
+    terminal_loaded = load_checkpoint(terminal_path, device="cpu")
+    averaged_model = terminal_loaded.model
+    terminal_payload = terminal_loaded.payload
+    model_kind: ModelKind = parse_choice("model_kind", terminal_payload["model_kind"], MODEL_KINDS)
+    model_cfg_raw = dict(cast("dict[str, object]", terminal_payload["model_cfg"]))
+    precision = terminal_payload.get("precision")
+    training_seq_len = terminal_payload.get("training_seq_len")
+    terminal_summary = dict(cast("dict[str, object]", terminal_payload.get("summary", {})))
+    del terminal_loaded, terminal_payload
+
+    named_params = tuple(averaged_model.named_parameters())
+    sources: list[dict[str, object]] = []
+    for idx, (ckpt_path, weight) in enumerate(paths_and_weights):
+        ckpt_sha = sha256_file(ckpt_path)
+        raw = cast(
+            "dict[str, object]",
+            torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True),
+        )
+        if raw.get("model_cfg") != model_cfg_raw:
+            raise ValueError(f"Checkpoint {ckpt_path} model_cfg differs from terminal checkpoint")
+        state = cast("dict[str, Tensor]", raw["state_dict"])
+        summary = cast("dict[str, object]", raw.get("summary", {}))
+        sources.append(
+            {
+                "path": ckpt_path.name,
+                "sha256": ckpt_sha,
+                "weight": float(weight),
+                "step": summary.get("step"),
+            }
+        )
+        with torch.no_grad():
+            for name, param in named_params:
+                src_t = state[name]
+                if idx == 0:
+                    _ = param.copy_(src_t)
+                    _ = param.mul_(float(weight))
+                else:
+                    _ = param.add_(src_t, alpha=float(weight))
+        del raw, state
+
+    base_summary = {
+        k: v
+        for k, v in terminal_summary.items()
+        if not k.startswith("dev_") and not k.startswith("final_dev_")
+    }
+    out_summary: dict[str, object] = {
+        **base_summary,
+        "phase": str(terminal_summary.get("phase") or "extension"),
+        "averaging": {
+            "method": "weighted_parameter_average",
+            "sources": sources,
+            "weights": [float(w) for _, w in paths_and_weights],
+        },
+    }
+    if dev_metrics is not None:
+        out_summary.update(dev_metrics)
+    extra_meta: dict[str, object] = {"summary": out_summary}
+    if precision is not None:
+        extra_meta["precision"] = precision
+    if training_seq_len is not None:
+        extra_meta["training_seq_len"] = training_seq_len
+    save_model_checkpoint(out_path, averaged_model, model_kind=model_kind, **extra_meta)
+    return sha256_file(out_path)
+
+
 def compute_run_lineage_sha256(spec: ScalingJobSpec, manifest: PackedCorpusManifest) -> str:
     """Compute canonical SHA-256 over ALL immutable training, trajectory, eval, and corpus semantics."""
-    payload = {
+    payload: dict[str, object] = {
         "model_kind": spec.model_kind,
         "model_cfg": spec.model_cfg,
         "corpus_manifest_hash": manifest.train.sha256,
@@ -428,6 +528,8 @@ def compute_run_lineage_sha256(spec: ScalingJobSpec, manifest: PackedCorpusManif
         "emb_seed": spec.emb_seed,
         "body_seed": spec.body_seed,
     }
+    if spec.cooldown_curve != "linear":
+        payload["cooldown_curve"] = spec.cooldown_curve
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
@@ -507,6 +609,7 @@ def _save_resume_checkpoint(
             "warmup_steps": snap.spec.warmup_steps,
             "cooldown_start_step": snap.spec.cooldown_start_step,
             "cooldown_steps": snap.spec.cooldown_steps,
+            "cooldown_curve": snap.spec.cooldown_curve,
         },
         "data_cursor": snap.data_cursor,
         "batch_reader_mode": snap.spec.batch_reader_mode,
@@ -590,7 +693,7 @@ def _model_cfg_compatible_for_transition(
     )
 
 
-def _validate_resume_lineage(  # noqa: PLR0912
+def _validate_resume_lineage(  # noqa: PLR0912, PLR0914, PLR0915
     raw: dict[str, object],
     spec: ScalingJobSpec,
     manifest: PackedCorpusManifest,
@@ -599,8 +702,6 @@ def _validate_resume_lineage(  # noqa: PLR0912
     """Validate checkpoint compatibility with the current corpus, model config, and phase."""
     if str(raw["tokenizer_hash"]) != manifest.tokenizer_sha256:
         raise ValueError("Resume checkpoint tokenizer_hash does not match corpus manifest")
-    if str(raw["corpus_manifest_hash"]) != manifest.train.sha256:
-        raise ValueError("Resume checkpoint corpus_manifest_hash does not match corpus manifest")
 
     saved_model_cfg = raw.get("model_config")
     if saved_model_cfg is None or not isinstance(saved_model_cfg, dict):
@@ -614,6 +715,14 @@ def _validate_resume_lineage(  # noqa: PLR0912
 
     saved_phase = saved_spec.corpus_phase
     is_phase_transition = saved_phase != spec.corpus_phase
+    is_main_to_extension = saved_phase == "main" and spec.corpus_phase == "extension"
+
+    allowed_manifest_hashes = {manifest.train.sha256}
+    if is_main_to_extension and manifest.parent_manifest_root_sha256 is not None:
+        allowed_manifest_hashes.add(manifest.parent_manifest_root_sha256)
+    if str(raw["corpus_manifest_hash"]) not in allowed_manifest_hashes:
+        raise ValueError("Resume checkpoint corpus_manifest_hash does not match corpus manifest")
+
     if not _model_cfg_compatible_for_transition(
         restored_cfg, expected_model_cfg, is_phase_transition=is_phase_transition
     ):
@@ -629,7 +738,15 @@ def _validate_resume_lineage(  # noqa: PLR0912
         )
     if not is_phase_transition and saved_spec.seq_len != spec.seq_len:
         raise ValueError(f"Resume checkpoint seq_len={saved_spec.seq_len} != current {spec.seq_len}")
-    for field_name in (
+
+    resumed_step = int(str(raw["global_step"]))
+    saved_already_cooled = (
+        saved_spec.cooldown_start_step is not None
+        and saved_spec.cooldown_steps > 0
+        and saved_spec.cooldown_start_step < resumed_step
+    )
+    allow_cooldown_override = is_main_to_extension and not saved_already_cooled
+    locked_fields: tuple[str, ...] = (
         "batch_reader_mode",
         "optimizer_mode",
         "precision",
@@ -639,7 +756,6 @@ def _validate_resume_lineage(  # noqa: PLR0912
         "beta2",
         "eval_tokens",
         "peak_lr",
-        "resolved_min_lr",
         "adamw_lr_scale",
         "grad_clip",
         "warmup_steps",
@@ -648,7 +764,10 @@ def _validate_resume_lineage(  # noqa: PLR0912
         "seed",
         "emb_seed",
         "body_seed",
-    ):
+    )
+    if not allow_cooldown_override:
+        locked_fields = (*locked_fields, "resolved_min_lr", "cooldown_curve")
+    for field_name in locked_fields:
         saved_val = cast("object", getattr(saved_spec, field_name))
         cur_val = cast("object", getattr(spec, field_name))
         if saved_val != cur_val:
@@ -656,7 +775,6 @@ def _validate_resume_lineage(  # noqa: PLR0912
                 f"Resume checkpoint {field_name}={saved_val!r} != current {cur_val!r}"
             )
 
-    resumed_step = int(str(raw["global_step"]))
     if resumed_step > spec.target_steps:
         raise ValueError(
             f"Resume checkpoint step {resumed_step} overshoots requested target_steps={spec.target_steps}"
@@ -687,11 +805,6 @@ def _validate_resume_lineage(  # noqa: PLR0912
     else:
         saved_cd = (saved_spec.cooldown_start_step, saved_spec.cooldown_steps)
         cur_cd = (spec.cooldown_start_step, spec.cooldown_steps)
-        saved_already_cooled = (
-            saved_spec.cooldown_start_step is not None
-            and saved_spec.cooldown_steps > 0
-            and saved_spec.cooldown_start_step < resumed_step
-        )
         cur_retroactive_cool = (
             spec.cooldown_start_step is not None
             and spec.cooldown_steps > 0
@@ -947,6 +1060,7 @@ def prepare_segment_runtime(  # noqa: PLR0914
             warmup_steps=spec.warmup_steps,
             cooldown_start_step=spec.cooldown_start_step,
             cooldown_steps=spec.cooldown_steps,
+            cooldown_curve=spec.cooldown_curve,
         ),
         loss_fn=loss_fn,
         graph_runner=graph_runner,
@@ -1226,6 +1340,7 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
     step_metrics: tuple[Tensor, Tensor, float, int, int, float, int],
     *,
     is_milestone: bool,
+    save_resume: bool = True,
 ) -> tuple[float, int]:
     loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target = step_metrics
     st.nonfinite_any_t = allreduce_any_bool_(st.nonfinite_any_t, rt.dist_ctx)
@@ -1310,41 +1425,43 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
         res_ms_path = run_dir / f"resume_step_{st.global_step:06d}.pt"
         opt_sd = (
             rt.muon_sharder.consolidate_optimizer_state_dict()
-            if rt.muon_sharder is not None
+            if (save_resume and rt.muon_sharder is not None)
             else None
         )
         barrier(rt.dist_ctx)
         if rt.dist_ctx.is_primary:
             # Always publish the full resumable checkpoint BEFORE the inference checkpoint so
             # preemption can never leave an inference milestone without a resumable parent.
-            _save_resume_checkpoint(
-                res_ms_path,
-                _ResumeSnapshot(
-                    model=rt.model,
-                    opt=rt.opt,
-                    spec=spec,
-                    manifest=rt.manifest,
-                    lineage_sha256=rt.lineage_sha256,
-                    global_step=st.global_step,
-                    tokens_seen=st.tokens_seen,
-                    distinct_tokens_seen=st.distinct_tokens,
-                    data_cursor=st.data_cursor,
-                    history=st.history,
-                    dev=rt.dev,
-                    parent_checkpoint_sha256=st.parent_checkpoint_sha256,
-                    phase_origin_checkpoint_sha256=st.phase_origin_checkpoint_sha256,
-                    attempt_id=st.attempt_id,
-                    cumulative_clipped_steps=st.cumulative_clipped_steps,
-                    nonfinite_events=st.nonfinite_events,
-                    optimizer_state_override=opt_sd,
-                ),
-            )
+            if save_resume:
+                _save_resume_checkpoint(
+                    res_ms_path,
+                    _ResumeSnapshot(
+                        model=rt.model,
+                        opt=rt.opt,
+                        spec=spec,
+                        manifest=rt.manifest,
+                        lineage_sha256=rt.lineage_sha256,
+                        global_step=st.global_step,
+                        tokens_seen=st.tokens_seen,
+                        distinct_tokens_seen=st.distinct_tokens,
+                        data_cursor=st.data_cursor,
+                        history=st.history,
+                        dev=rt.dev,
+                        parent_checkpoint_sha256=st.parent_checkpoint_sha256,
+                        phase_origin_checkpoint_sha256=st.phase_origin_checkpoint_sha256,
+                        attempt_id=st.attempt_id,
+                        cumulative_clipped_steps=st.cumulative_clipped_steps,
+                        nonfinite_events=st.nonfinite_events,
+                        optimizer_state_override=opt_sd,
+                    ),
+                )
             save_inference_checkpoint(
                 ms_path,
                 rt.model,
                 spec,
                 {
                     "step": st.global_step,
+                    "phase": spec.corpus_phase,
                     "tokens_seen": st.tokens_seen,
                     "distinct_tokens_seen": st.distinct_tokens,
                     "dev_nll": st.dev_nll,
@@ -1653,6 +1770,7 @@ def _ensure_inference_checkpoint_from_resume(  # noqa: PLR0913
             "training_seq_len": spec.seq_len,
             "summary": {
                 "step": resumed_step,
+                "phase": spec.corpus_phase,
                 "tokens_seen": int(str(ckpt_raw["tokens_seen"])),
                 "distinct_tokens_seen": int(str(ckpt_raw["distinct_tokens_seen"])),
                 "dev_nll": last_h.dev_nll if last_h is not None else 0.0,
@@ -1916,9 +2034,11 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
         last_eval_t = t0
         steps_since_eval = 0
         milestones = frozenset(spec.milestone_steps)
+        extra_milestones = frozenset(spec.extra_milestone_steps)
 
         for step in range(start_step + 1, end_target + 1):
-            is_milestone = step in milestones or step == end_target
+            is_full_milestone = step in milestones or step == end_target
+            is_milestone = is_full_milestone or step in extra_milestones
             is_eval_step = step == 1 or step % spec.eval_every == 0 or is_milestone
             prev_cursor = st.data_cursor
             loss_t, grad_norm_t, lr_now, st.data_cursor, eod_count = execute_step_update(
@@ -1947,6 +2067,7 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
                     run_dir,
                     (loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target),
                     is_milestone=is_milestone,
+                    save_resume=is_full_milestone,
                 )
 
         return _finalize_segment_result(

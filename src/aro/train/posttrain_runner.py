@@ -12,7 +12,7 @@ import hashlib
 import json
 import math
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -50,7 +50,7 @@ from aro.train.posttrain_state import (
     save_boundary,
     save_recovery_fork_record,
 )
-from aro.train.train_lm import WsdSchedule, wsd_lr
+from aro.train.train_lm import WsdSchedule, cpu_state_dict, write_checkpoint, wsd_lr
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -943,16 +943,71 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     rl_log_path = attempt_dir / "telemetry.jsonl"
     t_start = time.monotonic()
     last_save_t = t_start
+    last_saved_step = step_idx
     _ = model.train()
+
+    def _commit_rl_boundary(cursor_batch: int, spend_now: float) -> None:
+        nonlocal last_boundary, last_infer, last_good_boundary, last_good_sha, last_save_t, last_saved_step
+        per_rank_rng = _gather_per_rank_rng(ctx, dev)
+        if ctx.is_primary:
+            snap_out = BoundarySnapshot(
+                stage="rl",
+                step=step_idx,
+                policy_version=cursor_batch,
+                data_cursor=cursor_batch,
+                consumed_tokens=consumed,
+                scored_tokens=scored,
+                sampled_tokens=sampled,
+                spend_usd=spend_now,
+                parent_sha256=cfg.parent_sha256,
+                input_sha256=cfg.input_sha256,
+                lineage_sha256=cfg.lineage_sha256,
+                bad_second_mb_streak=bad_second_mb_streak,
+                tokenizer_sha256=cfg.tokenizer_sha256,
+                corpus_sha256=cfg.corpus_sha256,
+                last_good_boundary_path=str(last_good_boundary),
+                last_good_boundary_sha256=last_good_sha,
+                scheduled_steps=scheduled_steps,
+                executed_steps=executed_steps,
+                recent_group_mixed=tuple(recent_mixed),
+                lr_scale=eff_lr_scale,
+            )
+            last_boundary, last_infer = save_boundary(
+                attempt_dir,
+                model,
+                opt,
+                snap_out,
+                dev=dev,
+                per_rank_rng_states=per_rank_rng,
+                runs_root=runs_root,
+            )
+            last_save_t = time.monotonic()
+            if bad_second_mb_streak == 0:
+                last_good_boundary = last_boundary
+                last_good_sha = sha256_file(last_boundary)
+        else:
+            last_boundary = attempt_dir / f"resume_step_{step_idx:06d}.pt"
+            if bad_second_mb_streak == 0:
+                last_good_boundary = last_boundary
+        last_saved_step = step_idx
+        barrier(ctx)
 
     for batch_idx in range(start_batch, end_batch):
         p0_pre_dl = ctx.is_primary and cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix
         if bool(allreduce_any_bool_(torch.tensor(p0_pre_dl, device=dev, dtype=torch.bool), ctx).item()):
+            if step_idx > last_saved_step:
+                elapsed_dl = time.monotonic() - t_start
+                spend_dl = round(prior_spend + (elapsed_dl / 3600.0) * cfg.hourly_usd_rate, 6)
+                _commit_rl_boundary(batch_idx, spend_dl)
             stopped_reason = "wall_clock_deadline_reached"
             break
         policy_version = batch_idx
         pair = collect_pair_fn(batch_idx, policy_version)
         if pair is None:
+            if step_idx > last_saved_step:
+                elapsed_dl = time.monotonic() - t_start
+                spend_dl = round(prior_spend + (elapsed_dl / 3600.0) * cfg.hourly_usd_rate, 6)
+                _commit_rl_boundary(batch_idx, spend_dl)
             stopped_reason = "wall_clock_deadline_reached"
             break
         mb1, mb2 = pair
@@ -1076,12 +1131,28 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     last_good_boundary, model, opt, dev=dev, expected_stage="rl", rank=ctx.rank
                 )
                 fork_snap = replace(restored, lr_scale=fork_scale)
+                restored_rng = _gather_per_rank_rng(ctx, dev)
                 step_idx = restored.step
                 consumed = restored.consumed_tokens
                 scored = restored.scored_tokens
-                last_boundary = last_good_boundary
+                recovery_ckpt = attempt_dir / f"recovery_step_{restored.step:06d}_from_{failed_step:06d}.pt"
+                last_boundary = recovery_ckpt
                 last_infer = last_good_boundary.parent / f"checkpoint_step_{restored.step:06d}.pt"
                 if ctx.is_primary:
+                    # Persist a distinct half-LR recovery checkpoint so Modal resume applies `fork_snap.lr_scale` directly!
+                    attempt_dir.mkdir(parents=True, exist_ok=True)
+                    write_checkpoint(
+                        recovery_ckpt,
+                        {
+                            "snapshot": asdict(fork_snap),
+                            "model_state": cpu_state_dict(model),
+                            "optimizer_state": opt.state_dict(),
+                            "per_rank_rng_states": restored_rng,
+                            "rl_recovery_fork": True,
+                            "failed_step": failed_step,
+                            "source_clean_boundary": str(last_good_boundary),
+                        },
+                    )
                     # Preserve failed attempt record, atomically repoint latest_boundary.json, and record half-LR fork!
                     fail_dir = attempt_dir / "failed_attempts"
                     fail_dir.mkdir(parents=True, exist_ok=True)
@@ -1094,6 +1165,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                                 "sampled_kl": last_sampled_kl,
                                 "restored_step": restored.step,
                                 "restored_boundary": str(last_good_boundary),
+                                "recovery_boundary": str(recovery_ckpt),
                                 "lr_scale_applied": fork_scale,
                             },
                             sort_keys=True,
@@ -1102,11 +1174,11 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         encoding="utf-8",
                     )
                     _ = publish_authoritative_boundary(
-                        attempt_dir, last_good_boundary, last_infer, fork_snap, runs_root=runs_root
+                        attempt_dir, recovery_ckpt, last_infer, fork_snap, runs_root=runs_root
                     )
                     _ = save_recovery_fork_record(
                         attempt_dir,
-                        clean_boundary_path=last_good_boundary,
+                        clean_boundary_path=recovery_ckpt,
                         failed_step=failed_step,
                         recommended_lr=cfg.peak_lr * fork_scale,
                         lr_scale_applied=fork_scale,
@@ -1144,48 +1216,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             or (bad_second_mb_streak == 0 and (batch_idx + 1) % save_every == 0)
         )
         if should_save:
-            per_rank_rng = _gather_per_rank_rng(ctx, dev)
-            if ctx.is_primary:
-                snap = BoundarySnapshot(
-                    stage="rl",
-                    step=step_idx,
-                    policy_version=policy_version + 1,
-                    data_cursor=batch_idx + 1,
-                    consumed_tokens=consumed,
-                    scored_tokens=scored,
-                    sampled_tokens=sampled,
-                    spend_usd=spend_now,
-                    parent_sha256=cfg.parent_sha256,
-                    input_sha256=cfg.input_sha256,
-                    lineage_sha256=cfg.lineage_sha256,
-                    bad_second_mb_streak=bad_second_mb_streak,
-                    tokenizer_sha256=cfg.tokenizer_sha256,
-                    corpus_sha256=cfg.corpus_sha256,
-                    last_good_boundary_path=str(last_good_boundary),
-                    last_good_boundary_sha256=last_good_sha,
-                    scheduled_steps=scheduled_steps,
-                    executed_steps=executed_steps,
-                    recent_group_mixed=tuple(recent_mixed),
-                    lr_scale=eff_lr_scale,
-                )
-                last_boundary, last_infer = save_boundary(
-                    attempt_dir,
-                    model,
-                    opt,
-                    snap,
-                    dev=dev,
-                    per_rank_rng_states=per_rank_rng,
-                    runs_root=runs_root,
-                )
-                last_save_t = now_t
-                if bad_second_mb_streak == 0:
-                    last_good_boundary = last_boundary
-                    last_good_sha = sha256_file(last_boundary)
-            else:
-                last_boundary = attempt_dir / f"resume_step_{step_idx:06d}.pt"
-                if bad_second_mb_streak == 0:
-                    last_good_boundary = last_boundary
-            barrier(ctx)
+            _commit_rl_boundary(batch_idx + 1, spend_now)
         if zero_sig_hit:
             stopped_reason = "rl_zero_signal_guard_triggered"
             break

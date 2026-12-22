@@ -19,6 +19,7 @@ from aro.train.scaling_runner import ScalingJobSpec
 
 if TYPE_CHECKING:
     from aro.kernels import FP8Mode
+    from aro.train.train_lm import CooldownCurve
 
 type Arch717MName = Literal["c6", "c8", "14l"]
 type Schedule717MName = Literal["smoke", "pilot", "7b", "21b"]
@@ -223,6 +224,9 @@ def make_717m_phase_spec(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     resume_from: str | None = None,
     reset_data_cursor: bool = False,
     peak_lr: float = 0.0,
+    min_lr_override: float | None = None,
+    cooldown_curve: CooldownCurve = "linear",
+    extra_milestone_steps: tuple[int, ...] = (),
     target_updates_override: int = 0,
     cooldown_updates_override: int = 0,
 ) -> ScalingJobSpec:
@@ -347,10 +351,11 @@ def make_717m_phase_spec(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         grad_accum_steps=grad_accum,
         seq_len=seq_len,
         peak_lr=lr,
-        min_lr=0.1 * lr,
+        min_lr=min_lr_override if min_lr_override is not None else 0.1 * lr,
         warmup_steps=warmup_steps,
         cooldown_start_step=cooldown_start,
         cooldown_steps=cooldown_steps,
+        cooldown_curve=cooldown_curve,
         weight_decay=sched.weight_decay,
         emb_weight_decay=sched.emb_weight_decay,
         optimizer_mode=optimizer,
@@ -364,6 +369,7 @@ def make_717m_phase_spec(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         resume_from=resume_from,
         reset_data_cursor=reset_data_cursor,
         milestone_steps=milestones,
+        extra_milestone_steps=extra_milestone_steps,
         eval_every=eval_every,
         eval_batches=max(1, sched.eval_tokens // global_batch_tokens),
         eval_tokens=sched.eval_tokens,

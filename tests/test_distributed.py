@@ -1894,23 +1894,38 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     tok.save(str(tok_path))
     tok_sha = sha256_file(tok_path)
 
-    # 1. Real v5 raw BPB binary (`dev_raw.bin`) & PG-19 long-doc eval JSON adjacent to tokenizer!
-    raw_arr = np.tile(np.array([0, 10, 11, 12, 13, 14, 15, 16, 17], dtype="<u2"), 600)
-    _ = (eval_dir / "dev_raw.bin").write_bytes(raw_arr.tobytes())
-    pg19_docs = [
-        {"token_ids": [((i + j) % 40) + 10 for j in range(4200)]}
-        for i in range(2)
+    # 1. Real v5 raw BPB binary (`eval/dev.bin`/`eval/final.bin`), `token_byte_lengths.bin`, and disjoint `eval/long_docs.json`!
+    raw_arr = np.tile(np.array([0, 40, 41, 42, 43, 44, 45, 46, 47], dtype="<u2"), 600)
+    _ = (eval_dir / "dev.bin").write_bytes(raw_arr.tobytes())
+    _ = (eval_dir / "final.bin").write_bytes(raw_arr.tobytes())
+    blens = np.full(tok.get_vocab_size(), 3, dtype="<u2")
+    blens[: len(V5_SPECIAL_TOKENS)] = 0
+    _ = (corpus_dir / "token_byte_lengths.bin").write_bytes(blens.tobytes())
+    long_docs_100 = [
+        {"doc_id": i, "num_tokens": 2080, "num_utf8_bytes": 2080 * 3, "token_ids": [40 + i, *(((i + j) % 40) + 40 for j in range(2079))]}
+        for i in range(100)
     ]
-    _ = (eval_dir / "pg19_eval.json").write_text(
-        json.dumps({"tokenizer_sha256": tok_sha, "docs": pg19_docs}), encoding="utf-8"
-    )
-    rw, rb, ldocs, llens = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
-        tok, tok_path, panel_kind="dev", max_seq_len=4096
+    _ = (eval_dir / "long_docs.json").write_text(json.dumps(long_docs_100), encoding="utf-8")
+    rw, rb, ldocs_dev, llens_dev = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
+        tok, tok_path, panel_kind="dev", max_seq_len=2048
     )
     assert len(rw) >= 1
     assert len(rb) == len(rw)
-    assert len(ldocs) == 2
-    assert llens == (2048, 4096)
+    assert rb[0] == int(np.sum(blens[np.asarray(rw[0][1:], dtype=np.int64)], dtype=np.int64))
+    assert len(ldocs_dev) == 32
+    assert llens_dev == (1024, 2048)
+    _, _, ldocs_lk, llens_lk = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
+        tok, tok_path, panel_kind="locked", max_seq_len=2048, require_locked_corpus=True
+    )
+    assert len(ldocs_lk) == 64
+    assert llens_lk == (1024, 2048)
+    assert set(ldocs_dev).isdisjoint(set(ldocs_lk))
+    # 8K model on 2080-token v5 `eval/long_docs.json` cleanly falls back to 2048 context with 64 disjoint docs!
+    _, _, ldocs_8k_fb, llens_8k_fb = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
+        tok, tok_path, panel_kind="locked", max_seq_len=8192, require_locked_corpus=True
+    )
+    assert len(ldocs_8k_fb) == 64
+    assert llens_8k_fb == (1024, 2048)
 
     # 2. Cached public benchmark macro scorer verifies digests and scores LAMBADA + PIQA + BoolQ + WikiText-103!
     from aro.train.public_eval import stable_digest as pub_stable_digest  # noqa: PLC0415
@@ -1949,6 +1964,16 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     assert 0.0 <= pub_macro <= 1.0
     assert "boolq" in cast("list[object]", pub_details["scored_tasks"])
     assert "wikitext103" in cast("list[object]", pub_details["scored_tasks"])
+    # P1-8: Expired `stop_deadline_unix` stops `_score_cached_public_macro` immediately before running public tasks!
+    dl_pub_det: dict[str, object] = {}
+    assert (
+        posttrain_worker._score_cached_public_macro(  # pyright: ignore[reportPrivateUsage]
+            m_small, tok, cache_dir=pub_cache, max_examples=1, details_out=dl_pub_det, stop_deadline_unix=1.0
+        )
+        is None
+    )
+    assert dl_pub_det["truncated_by_deadline"] is True
+    assert dl_pub_det["scored_tasks"] == []
     # Round 5 P1-2: `require_complete=True` rejects missing public tasks, AND tampered cache digest fails closed!
     with pytest.raises(ValueError, match="missing required cached public benchmark"):
         _ = posttrain_worker._score_cached_public_macro(  # pyright: ignore[reportPrivateUsage]
@@ -2208,11 +2233,14 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     assert posttrain_worker._deadline_unix_from_payload({"stop_deadline_s": 50.0}, 100.0) == pytest.approx(150.0)  # pyright: ignore[reportPrivateUsage]
     assert posttrain_worker._deadline_unix_from_payload({}, 100.0) is None  # pyright: ignore[reportPrivateUsage]
     man_file = tmp_path / "manifest.json"
-    _ = man_file.write_text('{"v":1}', encoding="utf-8")
+    _ = man_file.write_text('{"manifest_root_sha256":"' + ("9" * 64) + '","schema":"sota_v5"}', encoding="utf-8")
     tok_fake = tmp_path / "tok.json"
     _ = tok_fake.write_text("{}", encoding="utf-8")
     assert posttrain_worker._expected_corpus_hash({"expected_corpus_manifest_hash": "abc"}, tok_fake, enforce_c8=True) == "abc"  # pyright: ignore[reportPrivateUsage]
-    assert posttrain_worker._expected_corpus_hash({}, tok_fake, enforce_c8=True) is not None  # pyright: ignore[reportPrivateUsage]
+    # P0-3: `_expected_corpus_hash` reads canonical `manifest_root_sha256` from v5 `manifest.json` (not file SHA)!
+    assert posttrain_worker._expected_corpus_hash({}, tok_fake, enforce_c8=True) == "9" * 64  # pyright: ignore[reportPrivateUsage]
+    _ = man_file.write_text('{"v":1}', encoding="utf-8")
+    assert posttrain_worker._expected_corpus_hash({}, tok_fake, enforce_c8=True) == sha256_file(man_file)  # pyright: ignore[reportPrivateUsage]
     assert posttrain_worker._expected_corpus_hash({}, tok_fake, enforce_c8=False) is None  # pyright: ignore[reportPrivateUsage]
 
     # Locked eval corpus/public-cache fail-closed checks + deadline-truncated eval + base_report_path reload.
@@ -2220,38 +2248,43 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         _ = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
             tok, None, panel_kind="locked", max_seq_len=2048, require_locked_corpus=True
         )
-    with pytest.raises(ValueError, match=r"final_raw\.bin"):
+    with pytest.raises(ValueError, match=r"final\.bin"):
         _ = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
             tok, tok_fake, panel_kind="locked", max_seq_len=2048, require_locked_corpus=True
         )
     eval_sub = tmp_path / "eval"
     eval_sub.mkdir(exist_ok=True)
-    _ = (eval_sub / "final_raw.bin").write_bytes(np.arange(64, dtype="<u2").tobytes())
-    with pytest.raises(ValueError, match=r"pg19_eval\.json"):
+    _ = (eval_sub / "final.bin").write_bytes(np.arange(64, dtype="<u2").tobytes())
+    with pytest.raises(ValueError, match=r"token_byte_lengths\.bin"):
         _ = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
             tok, tok_fake, panel_kind="locked", max_seq_len=2048, require_locked_corpus=True
         )
-    tok_fake_sha = sha256_file(tok_fake)
-    _ = (eval_sub / "pg19_eval.json").write_text(
-        json.dumps({"tokenizer_sha256": tok_fake_sha, "docs": [{"token_ids": [1] * 2050}]}),
+    _ = (tmp_path / "token_byte_lengths.bin").write_bytes(blens.tobytes())
+    with pytest.raises(ValueError, match=r"long_docs\.json"):
+        _ = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
+            tok, tok_fake, panel_kind="locked", max_seq_len=2048, require_locked_corpus=True
+        )
+    _ = (eval_sub / "long_docs.json").write_text(
+        json.dumps([{"token_ids": [1] * 2050} for _ in range(40)]),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match=">=2 PG-19"):
+    with pytest.raises(ValueError, match=">=64 disjoint"):
         _ = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
-            tok, tok_fake, panel_kind="locked", max_seq_len=2048, tok_sha=tok_fake_sha, require_locked_corpus=True
+            tok, tok_fake, panel_kind="locked", max_seq_len=2048, require_locked_corpus=True
         )
-    _ = (eval_sub / "pg19_eval.json").write_text(
-        json.dumps({"tokenizer_sha256": tok_fake_sha, "docs": [{"token_ids": [1] * 8200} for _ in range(2)]}),
+    _ = (eval_sub / "long_docs.json").write_text(
+        json.dumps([{"token_ids": [1] * 8200} for _ in range(96)]),
         encoding="utf-8",
     )
     _, _, ld2, ll2 = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
-        tok, tok_fake, panel_kind="locked", max_seq_len=2048, tok_sha=tok_fake_sha, require_locked_corpus=True
+        tok, tok_fake, panel_kind="locked", max_seq_len=2048, require_locked_corpus=True
     )
-    assert len(ld2) == 2
+    assert len(ld2) == 64
     assert ll2 == (1024, 2048)
-    _, _, _, ll8 = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
-        tok, tok_fake, panel_kind="locked", max_seq_len=8192, tok_sha=tok_fake_sha, require_locked_corpus=True
+    _, _, ld8, ll8 = posttrain_worker._load_corpus_raw_and_long_eval(  # pyright: ignore[reportPrivateUsage]
+        tok, tok_fake, panel_kind="locked", max_seq_len=8192, require_locked_corpus=True
     )
+    assert len(ld8) == 64
     assert ll8 == (2048, 4096, 8192)
     with pytest.raises(ValueError, match="public eval cache directory"):
         _ = posttrain_worker._score_cached_public_macro(  # pyright: ignore[reportPrivateUsage]
@@ -2264,6 +2297,8 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             "parent_checkpoint": str(ckpt_p),
             "baseline_checkpoint": str(ckpt_p),
             "tokenizer_path": str(tok_path),
+            "public_eval_cache_dir": str(pub_cache),
+            "public_eval_max_examples": 1,
             "attempt_relpath": "exp_eval",
             "enforce_c8_contract": False,
             "eval_cases_per_domain": 1,
@@ -2275,6 +2310,53 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         device_type="cpu",
     )
     assert exp_eval_out.get("stopped_early_reason") == "wall_clock_deadline_reached"
+    assert cast("dict[str, object]", exp_eval_out["public_eval_details"]).get("scored_tasks") == []
+
+    # P1-7: Truncated calibration propagates `truncated_by_deadline` + `wall_clock_deadline_reached` WITHOUT publishing receipt!
+    from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
+    from aro.data.posttrain_data import PostTrainBuildRecipe, PostTrainRow, build_shards  # noqa: PLC0415
+
+    cal_bdir = tmp_path / "cal_trunc_build"
+    _ = build_shards(
+        [
+            PostTrainRow(
+                "rc0",
+                "gc0",
+                "chat",
+                "s",
+                ChatConversation((ChatTurn("user", "hi"), ChatTurn("assistant", "ok"))),
+            )
+        ],
+        PostTrainBuildRecipe("cal_b0", buckets=(64,)),
+        tok,
+        cal_bdir,
+        tokenizer_sha256=tok_sha,
+        is_fixture=True,
+    )
+    cal_rec_rel = "posttrain/cal_trunc/calibration_receipt.json"
+    _, cal_trunc_out = posttrain_worker.run_worker_payload(
+        {
+            "stage": "calibrate",
+            "parent_checkpoint": str(ckpt_p),
+            "parent_sha256": ckpt_sha,
+            "build_relpath": str(cal_bdir),
+            "tokenizer_path": str(tok_path),
+            "attempt_relpath": "att_cal_trunc",
+            "calibration_receipt_relpath": cal_rec_rel,
+            "peak_lr": 1e-4,
+            "total_steps": 2,
+            "batch_positions": 64,
+            "enforce_c8_contract": False,
+            "allow_fixture": True,
+            "stop_deadline_unix": 1.0,
+        },
+        data_root=tmp_path,
+        output_root=tmp_path,
+        device_type="cpu",
+    )
+    assert cal_trunc_out.get("truncated_by_deadline") is True
+    assert cal_trunc_out.get("stopped_early_reason") == "wall_clock_deadline_reached"
+    assert not (tmp_path / cal_rec_rel).exists()
     _, base_rep_out = posttrain_worker.run_worker_payload(
         {
             "stage": "eval",

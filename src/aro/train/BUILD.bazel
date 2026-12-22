@@ -6,7 +6,10 @@ py_library(
     name = "distributed",
     srcs = ["distributed.py"],
     imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
     deps = [
         "@pypi//torch",
     ],
@@ -224,7 +227,10 @@ py_library(
     name = "scaling_runner",
     srcs = ["scaling_runner.py"],
     imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
     deps = [
         ":distributed",
         ":train_lm",
@@ -234,6 +240,7 @@ py_library(
         "//src/aro:spec_parsing",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
+        "//src/aro/models:checkpoint",
         "@pypi//numpy",
         "@pypi//torch",
     ],
@@ -243,7 +250,10 @@ py_library(
     name = "sota_717m",
     srcs = ["sota_717m.py"],
     imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
     deps = [
         ":distributed",
         ":scaling_runner",

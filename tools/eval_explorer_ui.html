@@ -233,23 +233,18 @@
   <div id="generationsView" class="hidden">
     <section class="card">
       <div class="row" style="justify-content:space-between; margin-bottom:10px;">
-        <strong>Live Playground <span class="muted" style="font-weight:400">(runs locally on your CPU — compare ARO vs OLMo 3 live on any prompt)</span></strong>
+        <strong>Live Playground <span class="muted" style="font-weight:400">(runs ARO 717.9M @ 21B locally on your CPU with streaming)</span></strong>
         <span id="pgStatus" class="muted mono"></span>
       </div>
-      <textarea id="pgPrompt" rows="4" style="width:100%; font-family:ui-monospace,monospace; font-size:13px;" placeholder="Type any prompt (base pretrained models, no instruction tuning)...">Once upon a time in a quiet coastal town, an old astronomer built a telescope out of salvaged brass lenses. On the first clear night of autumn,</textarea>
+      <textarea id="pgPrompt" rows="4" style="width:100%; font-family:ui-monospace,monospace; font-size:13px;" placeholder="Type any prompt (base pretrained model, no instruction tuning)...">Once upon a time in a quiet coastal town, an old astronomer built a telescope out of salvaged brass lenses. On the first clear night of autumn,</textarea>
       <div class="row" style="margin-top:10px; justify-content:space-between;">
         <div class="row">
           <label class="muted">Model:
             <select id="pgModel">
-              <option value="aro717">ARO 717.9M @ 7B (c8 v5)</option>
-              <option value="aro717_vs_olmo3">ARO 717.9M @ 7B vs OLMo 3 151M</option>
-              <option value="aro717_vs_aro">ARO 717.9M @ 7B vs ARO 150.6M</option>
-              <option value="both">ARO 150.6M vs OLMo 3 151M</option>
-              <option value="aro">ARO 150.6M only</option>
-              <option value="olmo3">OLMo 3 151.0M only</option>
+              <option value="aro717_21b">ARO 717.9M @ 21B (c8 v5)</option>
             </select>
           </label>
-          <label class="row muted" style="gap:4px; cursor:pointer;" title="Wrap prompt in v5 <|im_start|>user ... assistant header (ARO 717M only)">
+          <label class="row muted" style="gap:4px; cursor:pointer;" title="Wrap prompt in v5 <|im_start|>user ... assistant header">
             <input id="pgChatMode" type="checkbox" /> v5 Chat
           </label>
           <label class="muted">Tokens: <input id="pgTokens" type="number" min="16" max="384" value="160" style="width:72px;" /></label>
@@ -274,14 +269,22 @@
       <label class="muted">Category:
         <select id="genCategory"><option value="all">All categories</option></select>
       </label>
+      <label class="muted">Compare against:
+        <select id="genBaseline">
+          <option value="all">All baselines (Qwen3.5 + Qwen3 + LFM2)</option>
+          <option value="qwen3_5_0_8b">Qwen3.5-0.8B-Base (2026)</option>
+          <option value="qwen3_0_6b">Qwen3-0.6B-Base (36T)</option>
+          <option value="lfm2_700m">LFM2-700M (10T+)</option>
+        </select>
+      </label>
       <label class="muted">Sampling:
         <select id="genMode">
           <option value="sampled">Sampled (T=0.7, top_k=40)</option>
           <option value="greedy">Greedy (T=0.0)</option>
         </select>
       </label>
-      <label class="row muted" style="gap:6px; cursor:pointer;">
-        <input id="genBlind" type="checkbox" /> Blind mode (hide &amp; randomize ARO vs OLMo 3 labels)
+      <label class="row muted" style="gap:6px; cursor:pointer;" title="Available when comparing against a single baseline">
+        <input id="genBlind" type="checkbox" /> Blind mode (1v1)
       </label>
       <span id="genVoteSummary" class="muted mono" style="margin-left:auto;"></span>
     </section>
@@ -310,6 +313,7 @@ const state = {
   activeTab: 'benchmarks',
   genData: null,
   genCategory: 'all',
+  genBaseline: 'all',
   genMode: 'sampled',
   genBlind: false,
 };
@@ -365,28 +369,13 @@ async function init() {
     meta.audit_tags.map(t => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join('');
 
   bindControls();
-  const aro717Ok = !!meta.playground_aro717_available;
-  const aroOk = !!meta.playground_aro_available;
-  const olmoOk = !!meta.playground_olmo3_available;
+  const aro71721bOk = !!meta.playground_aro717_21b_available;
   const pgModelEl = document.getElementById('pgModel');
-  const readyNames = [];
-  if (aro717Ok) readyNames.push('ARO 717M @ 7B');
-  if (aroOk) readyNames.push('ARO 150M');
-  if (olmoOk) readyNames.push('OLMo 3 151M');
-  if (aro717Ok) {
-    pgModelEl.value = 'aro717';
-    document.getElementById('pgStatus').textContent = 'Ready: ' + readyNames.join(' + ') + ' (local CPU)';
-  } else if (aroOk && olmoOk) {
-    pgModelEl.value = 'both';
-    document.getElementById('pgStatus').textContent = 'Ready: ARO + OLMo 3 (local CPU)';
-  } else if (aroOk) {
-    pgModelEl.value = 'aro';
-    document.getElementById('pgStatus').textContent = 'Ready: ARO 150M (local CPU)';
-  } else if (olmoOk) {
-    pgModelEl.value = 'olmo3';
-    document.getElementById('pgStatus').textContent = 'Ready: OLMo 3 (local CPU)';
+  if (aro71721bOk) {
+    pgModelEl.value = 'aro717_21b';
+    document.getElementById('pgStatus').textContent = 'Ready: ARO 717M @ 21B (local CPU)';
   } else {
-    document.getElementById('pgStatus').textContent = 'No local checkpoints found in tmp/';
+    document.getElementById('pgStatus').textContent = 'tmp/aro_717m_21b_cooled.pt not found';
     document.getElementById('pgRunBtn').disabled = true;
   }
   await refreshAll();
@@ -430,6 +419,7 @@ async function runPlayground() {
   const modelSel = document.getElementById('pgModel').value;
   const promptText = document.getElementById('pgPrompt').value;
   const MODEL_META = {
+    aro717_21b: ['ARO 717.9M @ 21B (c8 v5)', '#60a5fa'],
     aro717: ['ARO 717.9M @ 7B (c8 v5)', '#34d399'],
     aro: ['ARO 150.6M @ 3B (v4)', 'var(--aro)'],
     olmo3: ['OLMo 3 151.0M @ 3B (v4)', 'var(--olmo)'],
@@ -576,57 +566,59 @@ function renderGenerations() {
   const cont = document.getElementById('generationsContainer');
   const data = state.genData;
   if (!data || !data.available || !data.items.length) {
-    cont.innerHTML = `<div class="card muted">No pre-generated side-by-side showcase found yet (results/public_evals/generations.json). Run <code>uv run python tools/generate_compare.py</code> or use the Live Playground above!</div>`;
+    cont.innerHTML = `<div class="card muted">No 21B showcase generations found yet (results/public_evals/generations_21b.json). Use the Live Playground above!</div>`;
     return;
   }
-  let vAro = 0, vTie = 0, vOlmo = 0;
+  const modelsMeta = (data.models || [
+    { key: 'aro717_21b', label: 'ARO 717M @ 21B (c8 v5)', color: '#60a5fa' },
+    { key: 'qwen3_5_0_8b', label: 'Qwen3.5-0.8B-Base (2026)', color: '#34d399' },
+    { key: 'qwen3_0_6b', label: 'Qwen3-0.6B-Base (36T)', color: '#f59e0b' },
+    { key: 'lfm2_700m', label: 'LFM2-700M (10T+)', color: '#c084fc' },
+  ]);
+  const byKey = Object.fromEntries(modelsMeta.map(m => [m.key, m]));
+  let vAro = 0, vTie = 0, vBase = 0;
   for (const it of data.items) {
     const tags = (it.audit && it.audit.tags) || [];
     if (tags.includes('pref_aro')) vAro++;
     else if (tags.includes('pref_tie')) vTie++;
-    else if (tags.includes('pref_olmo3')) vOlmo++;
+    else if (tags.includes('pref_baseline')) vBase++;
   }
   document.getElementById('genVoteSummary').textContent = state.genBlind
-    ? `Votes cast: ${vAro + vTie + vOlmo} (uncheck Blind mode to reveal tally)`
-    : `Your votes — ARO: ${vAro} · Tie: ${vTie} · OLMo 3: ${vOlmo}`;
+    ? `Votes cast: ${vAro + vTie + vBase} (uncheck Blind mode to reveal tally)`
+    : `Your votes — ARO 21B: ${vAro} · Tie: ${vTie} · Baseline: ${vBase}`;
 
   const shown = data.items.filter(it => state.genCategory === 'all' || it.category === state.genCategory);
   cont.innerHTML = shown.map(it => {
-    const swap = state.genBlind && deterministicSwap(it.id);
-    const leftModel = swap ? 'olmo3' : 'aro';
-    const rightModel = swap ? 'aro' : 'olmo3';
-    const leftText = (it[leftModel] || {})[state.genMode] || '';
-    const rightText = (it[rightModel] || {})[state.genMode] || '';
-    const leftLabel = state.genBlind ? 'Model Left' : (leftModel === 'aro' ? 'ARO 150.6M (pure geometric)' : 'OLMo 3 151.0M (upstream)');
-    const rightLabel = state.genBlind ? 'Model Right' : (rightModel === 'aro' ? 'ARO 150.6M (pure geometric)' : 'OLMo 3 151.0M (upstream)');
-    const leftColor = state.genBlind ? 'var(--text)' : (leftModel === 'aro' ? 'var(--aro)' : 'var(--olmo)');
-    const rightColor = state.genBlind ? 'var(--text)' : (rightModel === 'aro' ? 'var(--aro)' : 'var(--olmo)');
-    const leftVoteTag = leftModel === 'aro' ? 'pref_aro' : 'pref_olmo3';
-    const rightVoteTag = rightModel === 'aro' ? 'pref_aro' : 'pref_olmo3';
     const tags = new Set((it.audit && it.audit.tags) || []);
     const note = (it.audit && it.audit.note) || '';
-    const refHtml = it.reference
-      ? `<details style="margin-top:8px;"><summary class="muted" style="cursor:pointer;font-size:12px;">Show real Wikipedia continuation (ground truth reference)</summary><div class="gen-text" style="margin-top:6px;color:#a7f3d0;">${esc(it.reference)}</div></details>`
-      : '';
-    const aro717Text = (it.aro717 || {})[state.genMode] || '';
-    const aro717Panel = aro717Text
-      ? `<div class="subpanel" style="margin-bottom:10px; border-color:rgba(52,211,153,0.45);">
-          <div style="margin-bottom:6px; font-weight:600; color:#34d399;">ARO 717.9M @ 7B (c8 v5)</div>
-          <div class="gen-text"><span class="gen-cont-part">${esc(aro717Text)}</span></div>
-        </div>`
-      : '';
-    const pairPanels = (leftText || rightText)
-      ? `<div class="grid2">
-        <div class="subpanel">
-          <div style="margin-bottom:6px; font-weight:600; color:${leftColor};">${esc(leftLabel)}</div>
-          <div class="gen-text"><span class="gen-cont-part">${esc(leftText)}</span></div>
-        </div>
-        <div class="subpanel">
-          <div style="margin-bottom:6px; font-weight:600; color:${rightColor};">${esc(rightLabel)}</div>
-          <div class="gen-text"><span class="gen-cont-part">${esc(rightText)}</span></div>
-        </div>
-      </div>`
-      : '';
+    let panelKeys = state.genBaseline === 'all'
+      ? modelsMeta.map(m => m.key)
+      : ['aro717_21b', state.genBaseline];
+    const isOneVsOne = panelKeys.length === 2;
+    const blindActive = isOneVsOne && state.genBlind;
+    if (blindActive && deterministicSwap(it.id)) {
+      panelKeys = [panelKeys[1], panelKeys[0]];
+    }
+    const panelsHtml = panelKeys.map((k, idx) => {
+      const m = byKey[k] || { label: k, color: 'var(--text)' };
+      const txt = (it[k] || {})[state.genMode] || '';
+      const lbl = blindActive ? (idx === 0 ? 'Model Left' : 'Model Right') : m.label;
+      const col = blindActive ? 'var(--text)' : m.color;
+      const border = (!blindActive && k === 'aro717_21b') ? 'border-color:rgba(96,165,250,0.5);' : '';
+      return `<div class="subpanel" style="${border}">
+        <div style="margin-bottom:6px; font-weight:600; color:${col};">${esc(lbl)}</div>
+        <div class="gen-text"><span class="gen-cont-part">${esc(txt)}</span></div>
+      </div>`;
+    }).join('');
+    const leftKey = panelKeys[0];
+    const leftVote = leftKey === 'aro717_21b' ? 'pref_aro' : 'pref_baseline';
+    const rightVote = leftKey === 'aro717_21b' ? 'pref_baseline' : 'pref_aro';
+    const voteBar = isOneVsOne
+      ? `<button class="tag-btn ${tags.has(leftVote) ? 'active good-tag' : ''}" onclick="voteGen('${esc(it.key)}','${leftVote}')">Prefer ${blindActive ? 'Left' : (leftKey === 'aro717_21b' ? 'ARO 21B' : (byKey[leftKey]?.label || leftKey))}</button>
+         <button class="tag-btn ${tags.has('pref_tie') ? 'active' : ''}" onclick="voteGen('${esc(it.key)}','pref_tie')">Tie</button>
+         <button class="tag-btn ${tags.has(rightVote) ? 'active good-tag' : ''}" onclick="voteGen('${esc(it.key)}','${rightVote}')">Prefer ${blindActive ? 'Right' : (panelKeys[1] === 'aro717_21b' ? 'ARO 21B' : (byKey[panelKeys[1]]?.label || panelKeys[1]))}</button>`
+      : `<button class="tag-btn ${tags.has('pref_aro') ? 'active good-tag' : ''}" onclick="voteGen('${esc(it.key)}','pref_aro')">ARO 21B Competitive/Best</button>
+         <button class="tag-btn ${tags.has('pref_baseline') ? 'active' : ''}" onclick="voteGen('${esc(it.key)}','pref_baseline')">Baseline Clearly Better</button>`;
     return `<article class="card">
       <div class="row" style="justify-content:space-between; margin-bottom:8px;">
         <div>
@@ -636,14 +628,10 @@ function renderGenerations() {
         <span class="muted mono">${esc(it.id)}</span>
       </div>
       <div class="prompt-box" style="max-height:190px;"><span class="muted" style="font-size:11px;">PROMPT:</span>\n${esc(it.prompt)}</div>
-      ${aro717Panel}
-      ${pairPanels}
-      ${refHtml}
+      <div class="grid2">${panelsHtml}</div>
       <div class="audit-bar">
-        <span class="muted" style="font-size:12px;">Preference:</span>
-        <button class="tag-btn ${tags.has(leftVoteTag) ? 'active good-tag' : ''}" onclick="voteGen('${esc(it.key)}','${leftVoteTag}')">Prefer ${state.genBlind ? 'Left' : (leftModel === 'aro' ? 'ARO' : 'OLMo 3')}</button>
-        <button class="tag-btn ${tags.has('pref_tie') ? 'active' : ''}" onclick="voteGen('${esc(it.key)}','pref_tie')">Tie</button>
-        <button class="tag-btn ${tags.has(rightVoteTag) ? 'active good-tag' : ''}" onclick="voteGen('${esc(it.key)}','${rightVoteTag}')">Prefer ${state.genBlind ? 'Right' : (rightModel === 'aro' ? 'ARO' : 'OLMo 3')}</button>
+        <span class="muted" style="font-size:12px;">Notes / Vote:</span>
+        ${voteBar}
         <input class="note-input" value="${esc(note)}" placeholder="Notes on fluency, factuality, repetition, memory..." onchange="saveGenNote('${esc(it.key)}', this.value)" />
       </div>
     </article>`;
@@ -693,6 +681,7 @@ function bindControls() {
     runPlayground();
   };
   document.getElementById('genCategory').onchange = e => { state.genCategory = e.target.value; renderGenerations(); };
+  document.getElementById('genBaseline').onchange = e => { state.genBaseline = e.target.value; renderGenerations(); };
   document.getElementById('genMode').onchange = e => { state.genMode = e.target.value; renderGenerations(); };
   document.getElementById('genBlind').onchange = e => { state.genBlind = e.target.checked; renderGenerations(); };
 
@@ -897,8 +886,8 @@ function renderLambadaBody(item) {
   };
   return `<div class="prompt-box">${esc(a.prompt)} <span class="blank-hl">[${esc(a.target.trim())}]</span></div>
     <div class="grid2">
-      ${renderTop5(a, 'Model A (ARO)', 'bar-fill-a')}
-      ${b ? renderTop5(b, 'Model B (OLMo 3)', 'bar-fill-b') : ''}
+      ${renderTop5(a, `Model A (${esc(state.runA)})`, 'bar-fill-a')}
+      ${b ? renderTop5(b, `Model B (${esc(state.runB)})`, 'bar-fill-b') : ''}
     </div>`;
 }
 

@@ -21,7 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
@@ -56,6 +56,7 @@ V5_ROUTING_VERSION = "v5_route_2"
 V5_ADAPTER_VERSION = "v5_adapt_2"
 V5_REPLAY_POLICY_VERSION = "v5_replay_2"
 V5_EVAL_POLICY_VERSION = "v5_eval_2"
+V5_COOLDOWN_V2_VERSION = "v5_cd2_1"
 
 type V5SplitKind = Literal["train", "dev", "final", "long"]
 type V5PhaseName = Literal["main", "extension", "long_extension"]
@@ -161,6 +162,28 @@ V5_LONG_EXT_PPM: dict[str, int] = {
     "hermes": 10_000,
     "smolagents": 10_000,
     "local_loops": 5_000,
+}
+
+# Cooldown V2 (`v5_cd2_1`) L=2,048 extension-only mixture (sums to 1,000,000 PPM).
+V5_COOLDOWN_V2_PPM: dict[str, int] = {
+    "long_fineweb": 290_000,
+    "fineweb": 155_000,
+    "long_dclm": 150_000,
+    "dclm": 70_000,
+    "cosmopedia": 110_000,
+    "finemath": 85_000,
+    "long_code": 35_000,
+    "code_ltr": 45_000,
+    "code_psm": 20_000,
+    "magpie": 15_000,
+    "persona_if": 2_000,
+    "system_think": 12_000,
+    "multiturn_think": 5_500,
+    "openthoughts": 3_000,
+    "hermes": 1_500,
+    "smolagents": 100,
+    "local_loops": 100,
+    "synth_apigen": 800,
 }
 
 V5_RAW_EVAL_PPM: dict[str, int] = {
@@ -757,10 +780,17 @@ def verify_packed_phase_composition(  # noqa: PLR0912
 
 def verify_global_parent_exposures(
     placements_by_phase: Mapping[str, Sequence[AtomicPlacement]],
+    *,
+    prior_parent_uses: Mapping[tuple[str, str], int] | None = None,
 ) -> dict[str, int]:
     """Certify that no atomic `(source, parent_id)` exceeds `max_cluster_uses(source)` globally across phases."""
     counts: dict[tuple[str, str], int] = {}
     max_seen_by_src: dict[str, int] = {}
+    if prior_parent_uses is not None:
+        for (src, pid), prior_c in prior_parent_uses.items():
+            c = int(prior_c)
+            counts[(src, pid)] = c
+            max_seen_by_src[src] = max(max_seen_by_src.get(src, 0), c)
     for _phase, pls in placements_by_phase.items():
         for pl in pls:
             key = (pl.source, pl.parent_id)
@@ -1087,10 +1117,168 @@ def compute_v5_phase_atomic_capacity(
     )
 
 
+def cooldown_v2_recipe_sha256(
+    preset: V5CorpusPreset,
+    parent_manifest_root_sha256: str,
+) -> str:
+    """Return full 64-hex SHA-256 over the Cooldown V2 extension recipe and parent lineage."""
+    if not parent_manifest_root_sha256:
+        raise ValueError("parent_manifest_root_sha256 must be non-empty")
+    payload = {
+        "cooldown_v2_version": V5_COOLDOWN_V2_VERSION,
+        "parent_manifest_root_sha256": parent_manifest_root_sha256,
+        "preset_name": preset.preset_name,
+        "vocab_size": preset.vocab_size,
+        "ext_updates": preset.ext_updates,
+        "ext_updates_per_block": preset.phase_updates_per_block("extension"),
+        "ext_seq_len": preset.ext_seq_len,
+        "update_tokens": preset.update_tokens,
+        "seed": preset.seed,
+        "file_order_seed": preset.seed + 1009,
+        "formatter_version": FORMATTER_VERSION,
+        "routing_version": V5_ROUTING_VERSION,
+        "adapter_version": V5_ADAPTER_VERSION,
+        "benchmark_registry_sha256": benchmark_registry_sha256(),
+        "revisions": V5_SOURCE_REVISIONS,
+        "code_languages": sorted(V5_CODE_LANGUAGES),
+        "smoltalk2_splits": V5_SMOLTALK2_SPLITS,
+        "max_cluster_uses_2": sorted(V5_MAX_CLUSTER_USES_2),
+        "cooldown_v2_ppm": V5_COOLDOWN_V2_PPM,
+    }
+    return stable_pack_digest(payload)
+
+
+def verify_cooldown_v2_tail_composition(  # noqa: PLR0912, PLR0914
+    blocks_meta: Sequence[Mapping[str, object]],
+    *,
+    reasoning_sources: Sequence[str] = ("system_think", "multiturn_think", "openthoughts"),
+    max_tail_rel_drift: float = 0.10,
+    update_targets_by_source: Sequence[Mapping[str, int]] | None = None,
+    final_tail_updates: int = 1_000,
+    max_final_updates_rel_drift: float = 0.20,
+) -> dict[str, object]:
+    """Certify balanced capability exposure across blocks, final quarter, and final 1,000 reader updates.
+
+    Verifies:
+      (a) Positive exposure for every funded reasoning source in every full block.
+      (b) Aggregate reasoning share in the final quarter (last 2 of 8 blocks / final 8,000 updates)
+          within `+-max_tail_rel_drift` (default 10% relative) of the realized phase share.
+      (c) When `update_targets_by_source` is provided, positive and bounded-drift exposure for
+          `chat`, `reasoning`, and `tools` across the final `final_tail_updates` (default 1,000)
+          reader updates.
+    """
+    if not blocks_meta:
+        raise ValueError("blocks_meta must be non-empty")
+
+    blk_totals: list[int] = []
+    blk_maps: list[dict[str, int]] = []
+    phase_by_src: dict[str, int] = dict.fromkeys(reasoning_sources, 0)
+    phase_total = 0
+
+    for blk in blocks_meta:
+        tbs_raw = cast("Mapping[str, object]", blk["targets_by_source"])
+        tbs = {str(k): int(str(v)) for k, v in tbs_raw.items()}
+        blk_total = int(str(blk["scored_targets"])) if "scored_targets" in blk else sum(tbs.values())
+        if blk_total <= 0:
+            raise ValueError("Block scored_targets must be positive")
+        blk_totals.append(blk_total)
+        blk_maps.append(tbs)
+        phase_total += blk_total
+        for src in reasoning_sources:
+            phase_by_src[src] += tbs.get(src, 0)
+
+    funded_sources = [src for src in reasoning_sources if phase_by_src[src] > 0]
+    if not funded_sources:
+        raise ValueError(f"No funded reasoning sources found among {tuple(reasoning_sources)}")
+
+    max_blk_targets = max(blk_totals)
+    per_block_reasoning: list[dict[str, int]] = []
+    for idx, (blk_total, tbs) in enumerate(zip(blk_totals, blk_maps, strict=True)):
+        row = {src: tbs.get(src, 0) for src in funded_sources}
+        per_block_reasoning.append(row)
+        if blk_total == max_blk_targets:
+            for src in funded_sources:
+                if row[src] <= 0:
+                    raise ValueError(
+                        f"Full block {idx} has zero exposure for funded reasoning source {src!r}"
+                    )
+
+    tail_blocks = max(1, len(blocks_meta) // 4)
+    tail_total = sum(blk_totals[-tail_blocks:])
+    tail_reasoning = sum(
+        tbs.get(src, 0) for tbs in blk_maps[-tail_blocks:] for src in funded_sources
+    )
+    phase_reasoning = sum(phase_by_src[src] for src in funded_sources)
+    phase_share = float(phase_reasoning) / float(phase_total)
+    tail_share = float(tail_reasoning) / float(tail_total)
+    rel_drift = abs(tail_share - phase_share) / phase_share
+    if rel_drift > max_tail_rel_drift:
+        raise ValueError(
+            f"Final-quarter reasoning share drifted by {rel_drift:.2%} relative "
+            + f"(tail={tail_share:.6f}, phase={phase_share:.6f} > tol={max_tail_rel_drift:.0%})"
+        )
+
+    report: dict[str, object] = {
+        "num_blocks": len(blocks_meta),
+        "tail_blocks": tail_blocks,
+        "funded_reasoning_sources": funded_sources,
+        "phase_reasoning_share": round(phase_share, 8),
+        "tail_reasoning_share": round(tail_share, 8),
+        "tail_relative_drift": round(rel_drift, 6),
+        "per_block_reasoning_targets": per_block_reasoning,
+    }
+
+    if update_targets_by_source is not None:
+        tail_u = min(final_tail_updates, len(update_targets_by_source))
+        tail_start = len(update_targets_by_source) - tail_u
+        required_classes = ("chat", "reasoning", "tools")
+        phase_cls_targets = dict.fromkeys(required_classes, 0)
+        tail_cls_targets = dict.fromkeys(required_classes, 0)
+        phase_u_total = 0
+        tail_u_total = 0
+        for u_idx, u_map in enumerate(update_targets_by_source):
+            in_tail = u_idx >= tail_start
+            for src, cnt in u_map.items():
+                phase_u_total += cnt
+                if in_tail:
+                    tail_u_total += cnt
+                cls_name = V5_SOURCE_CAPABILITY_CLASS.get(src)
+                if cls_name in phase_cls_targets:
+                    phase_cls_targets[cls_name] += cnt
+                    if in_tail:
+                        tail_cls_targets[cls_name] += cnt
+        final_u_shares: dict[str, dict[str, object]] = {}
+        for cls_name in required_classes:
+            if tail_cls_targets[cls_name] <= 0:
+                raise ValueError(
+                    f"Final {tail_u} reader updates have zero exposure for capability class {cls_name!r}"
+                )
+            phase_cls_share = float(phase_cls_targets[cls_name]) / float(phase_u_total)
+            tail_cls_share = float(tail_cls_targets[cls_name]) / float(tail_u_total)
+            cls_rel_drift = abs(tail_cls_share - phase_cls_share) / phase_cls_share
+            if cls_rel_drift > max_final_updates_rel_drift:
+                raise ValueError(
+                    f"Final {tail_u} reader updates {cls_name!r} share drifted by {cls_rel_drift:.2%} relative "
+                    + f"(tail={tail_cls_share:.6f}, phase={phase_cls_share:.6f} > tol={max_final_updates_rel_drift:.0%})"
+                )
+            final_u_shares[cls_name] = {
+                "phase_share": round(phase_cls_share, 8),
+                "tail_share": round(tail_cls_share, 8),
+                "tail_targets": tail_cls_targets[cls_name],
+                "relative_drift": round(cls_rel_drift, 6),
+            }
+        report["final_updates_window"] = tail_u
+        report["final_updates_capability_shares"] = final_u_shares
+
+    return report
+
+
 __all__ = [
     "V5_ADAPTER_VERSION",
     "V5_CLOSED_TOOL_LOOP_SOURCES",
     "V5_CODE_LANGUAGES",
+    "V5_COOLDOWN_V2_PPM",
+    "V5_COOLDOWN_V2_VERSION",
     "V5_EVAL_POLICY_VERSION",
     "V5_EXT_PPM",
     "V5_FIT_BYTES",
@@ -1112,10 +1300,12 @@ __all__ = [
     "build_v5_preset",
     "compute_v5_phase_atomic_capacity",
     "compute_v5_surplus_filler_caps",
+    "cooldown_v2_recipe_sha256",
     "max_cluster_uses",
     "plan_feasible_phase_quotas",
     "plan_v5_long_eval_doc_quotas",
     "route_v5_group_split",
+    "verify_cooldown_v2_tail_composition",
     "verify_global_parent_exposures",
     "verify_packed_phase_composition",
     "verify_reader_order_prefix_composition",

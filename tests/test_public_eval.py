@@ -562,3 +562,133 @@ def test_predictions_out_captures_choice_lambada_and_long_lm(
     ]
     assert decoded == preds
     assert gzip.decompress(pe.encode_predictions_jsonl_gz([])) == b""
+
+
+def test_p1_4_intra_task_public_eval_deadline_stops_after_first_batch(
+    model: AROLanguageModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An expired intra-task deadline stops multi-batch choice, LAMBADA, and long-LM scoring after batch 1."""
+    tok = _byte_level()
+    real_score_batch = pe._score_batch  # pyright: ignore[reportPrivateUsage]
+    now = [1000.0]
+    deadline = 1005.0
+    batch_calls = [0]
+
+    def _counting_score_batch(
+        mdl: AROLanguageModel,
+        batch: Sequence[pe._PreparedSpan],  # pyright: ignore[reportPrivateUsage]
+        device: torch.device,
+        *,
+        capture_details: bool = False,
+    ) -> list[tuple[int, float, bool, pe._SpanDetail | None]]:  # pyright: ignore[reportPrivateUsage]
+        batch_calls[0] += 1
+        out = real_score_batch(mdl, batch, device, capture_details=capture_details)
+        now[0] = deadline + 1.0
+        return out
+
+    monkeypatch.setattr(pe, "_wall_time", lambda: now[0])
+    monkeypatch.setattr(pe, "_score_batch", _counting_score_batch)
+
+    # 1. Multi-batch choice task stops after batch 1 and reports truncation.
+    choice_exs = [
+        pe.ChoiceExample(prompt=f"prompt {i} hello world", choices=(" yes", " no"), answer=0)
+        for i in range(6)
+    ]
+    c_res = pe.evaluate_choice_task(
+        model, tok, choice_exs, max_batch_tokens=20, task="boolq", stop_deadline_unix=deadline
+    )
+    assert batch_calls[0] == 1
+    assert c_res["truncated_by_deadline"] is True
+    assert c_res["n_examples"] == 0
+
+    # 2. Multi-batch LAMBADA stops after batch 1 and reports truncation.
+    now[0] = 1000.0
+    batch_calls[0] = 0
+    lam_exs = [pe.LambadaExample(prompt=f"the quick brown fox {i}", target=" jumps") for i in range(6)]
+    l_res = pe.evaluate_lambada(
+        model, tok, lam_exs, max_batch_tokens=25, stop_deadline_unix=deadline
+    )
+    assert batch_calls[0] == 1
+    assert l_res["truncated_by_deadline"] is True
+    assert l_res["n_examples"] == 0
+
+    # 3. Multi-length long-LM stops after first batch and reports truncation.
+    now[0] = 1000.0
+    lm_batches = [0]
+    real_nll_sums = pe._target_nll_sums  # pyright: ignore[reportPrivateUsage]
+
+    def _counting_nll_sums(
+        lp: torch.Tensor, targets: torch.Tensor, *, require_fp32: bool
+    ) -> object:
+        lm_batches[0] += 1
+        res = real_nll_sums(lp, targets, require_fp32=require_fp32)
+        now[0] = deadline + 1.0
+        return res
+
+    monkeypatch.setattr(pe, "_target_nll_sums", _counting_nll_sums)
+    wt_res = pe.evaluate_long_lm_texts(
+        model, tok, ["abcdefghij" * 2], lengths=(2, 4, 8), tail_tokens=2, stop_deadline_unix=deadline
+    )
+    assert lm_batches[0] == 1
+    assert wt_res["truncated_by_deadline"] is True
+    assert wt_res["n_docs"] == 0
+
+
+def test_p1_4_worker_cached_public_macro_intra_task_deadline(
+    model: AROLanguageModel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Worker `_score_cached_public_macro` stops mid-task on deadline and reports `truncated_by_deadline=True`."""
+    import time as _time  # noqa: PLC0415
+
+    from aro.train import posttrain_worker as pw  # noqa: PLC0415
+
+    tok = _byte_level()
+    real_score_batch = pe._score_batch  # pyright: ignore[reportPrivateUsage]
+    deadline = _time.time() + 3600.0
+    now = [deadline - 10.0]
+    batch_calls = [0]
+
+    def _counting_score_batch(
+        mdl: AROLanguageModel,
+        batch: Sequence[pe._PreparedSpan],  # pyright: ignore[reportPrivateUsage]
+        device: torch.device,
+        *,
+        capture_details: bool = False,
+    ) -> list[tuple[int, float, bool, pe._SpanDetail | None]]:  # pyright: ignore[reportPrivateUsage]
+        batch_calls[0] += 1
+        out = real_score_batch(mdl, batch, device, capture_details=capture_details)
+        now[0] = deadline + 1.0
+        return out
+
+    monkeypatch.setattr(pe, "_wall_time", lambda: now[0])
+    monkeypatch.setattr(pe, "_score_batch", _counting_score_batch)
+
+    # Force >1 batch via `evaluate_choice_task`'s default `max_batch_size=64` (>64 spans = 33 2-choice items).
+    hs_items = [
+        {"prompt": f"Activity {i}: do step", "choices": [" one", " two"], "answer": 0}
+        for i in range(40)
+    ]
+    _ = (tmp_path / "hellaswag.json").write_text(
+        json.dumps({"task": "hellaswag", "sha256": pe.stable_digest(hs_items), "items": hs_items}),
+        encoding="utf-8",
+    )
+    boolq_items = [
+        {"prompt": f"Passage {i}\nQuestion: ok?\nAnswer:", "choices": [" no", " yes"], "answer": 1}
+        for i in range(4)
+    ]
+    _ = (tmp_path / "boolq.json").write_text(
+        json.dumps({"task": "boolq", "sha256": pe.stable_digest(boolq_items), "items": boolq_items}),
+        encoding="utf-8",
+    )
+    details: dict[str, object] = {}
+    macro = pw._score_cached_public_macro(  # pyright: ignore[reportPrivateUsage]
+        model,
+        tok,
+        cache_dir=tmp_path,
+        details_out=details,
+        stop_deadline_unix=deadline,
+    )
+    assert macro is None
+    assert batch_calls[0] == 1
+    assert details["truncated_by_deadline"] is True
+    assert details["scored_tasks"] == []

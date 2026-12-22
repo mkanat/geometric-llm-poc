@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import math
 from typing import TYPE_CHECKING, cast
 
@@ -21,6 +22,7 @@ from aro.nn_utils import (
     step_optimizer,
 )
 from aro.train.train_lm import (
+    WsdSchedule,
     eager_accum_step,
     exact_masked_text_bpb,
     load_token_tensor,
@@ -28,6 +30,7 @@ from aro.train.train_lm import (
     next_strided_packed_batch,
     save_model_checkpoint,
     write_checkpoint,
+    wsd_lr,
 )
 from tests.tiny_corpus import write_tiny_v5_corpus
 
@@ -282,3 +285,44 @@ def test_write_checkpoint_never_leaves_a_torn_file(tmp_path: Path) -> None:
         write_checkpoint(path, {"global_step": 2, "bad": lambda: None})
     assert sorted(p.name for p in path.parent.iterdir()) == ["resume_latest.pt"]
     assert torch.load(path, weights_only=True) == {"global_step": 1}
+
+
+def test_wsd_lr_one_minus_sqrt_curve_and_boundaries() -> None:
+    linear = WsdSchedule(
+        peak_lr=1e-2,
+        min_lr=1e-5,
+        warmup_steps=500,
+        cooldown_start_step=144_000,
+        cooldown_steps=16_000,
+    )
+    sqrt_cd = WsdSchedule(
+        peak_lr=1e-2,
+        min_lr=1e-5,
+        warmup_steps=500,
+        cooldown_start_step=144_000,
+        cooldown_steps=16_000,
+        cooldown_curve="one_minus_sqrt",
+    )
+    assert linear.cooldown_curve == "linear"
+    # Warmup and stable plateau are identical across curves.
+    for step in (0, 249, 499, 500, 143_999):
+        assert wsd_lr(step, sqrt_cd) == pytest.approx(wsd_lr(step, linear))
+    assert wsd_lr(143_999, sqrt_cd) == pytest.approx(1e-2)
+
+    # Exact Codex V2 cooldown trajectory checkpoints (`step` is 0-based; global step = step + 1).
+    assert wsd_lr(144_000, sqrt_cd) == pytest.approx(
+        1e-5 + (1e-2 - 1e-5) * (1.0 - math.sqrt(1.0 / 16_000.0))
+    )
+    assert wsd_lr(147_999, sqrt_cd) == pytest.approx(0.005005)
+    assert wsd_lr(159_499, sqrt_cd) == pytest.approx(1.673326e-4, rel=1e-4)
+    assert wsd_lr(159_749, sqrt_cd) == pytest.approx(8.8354e-5, rel=1e-4)
+    assert wsd_lr(159_999, sqrt_cd) == pytest.approx(1e-5)
+    # Post-cooldown clamps cleanly at min_lr.
+    assert wsd_lr(160_000, sqrt_cd) == pytest.approx(1e-5)
+    assert wsd_lr(200_000, sqrt_cd) == pytest.approx(1e-5)
+    # Interior points are strictly lower than linear decay and monotonically decreasing.
+    sample_steps = (144_000, 148_000, 152_000, 156_000, 159_499, 159_749, 159_999)
+    lrs = [wsd_lr(s, sqrt_cd) for s in sample_steps]
+    assert all(a > b for a, b in itertools.pairwise(lrs))
+    for s in sample_steps[:-1]:
+        assert wsd_lr(s, sqrt_cd) < wsd_lr(s, linear)

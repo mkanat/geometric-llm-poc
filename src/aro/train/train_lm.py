@@ -7,7 +7,7 @@ import json
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast, final
+from typing import TYPE_CHECKING, Literal, cast, final
 
 import torch
 
@@ -232,6 +232,9 @@ class StridedBlockReader:
         return windows[:, :-1], windows[:, 1:]
 
 
+type CooldownCurve = Literal["linear", "one_minus_sqrt"]
+
+
 @dataclass(frozen=True, slots=True)
 class WsdSchedule:
     """Warmup-Stable-Decay learning rate schedule parameters."""
@@ -241,10 +244,11 @@ class WsdSchedule:
     warmup_steps: int
     cooldown_start_step: int | None = None
     cooldown_steps: int = 0
+    cooldown_curve: CooldownCurve = "linear"
 
 
 def wsd_lr(step: int, sched: WsdSchedule) -> float:
-    """Compute Warmup-Stable-Decay learning rate (linear warmup, constant stable, linear cooldown)."""
+    """Compute Warmup-Stable-Decay learning rate (linear warmup, constant stable, linear or 1-sqrt cooldown)."""
     if step < sched.warmup_steps:
         return sched.peak_lr * float(step + 1) / float(max(1, sched.warmup_steps))
     if (
@@ -254,7 +258,8 @@ def wsd_lr(step: int, sched: WsdSchedule) -> float:
     ):
         return sched.peak_lr
     progress = min(1.0, float(step - sched.cooldown_start_step + 1) / float(sched.cooldown_steps))
-    return sched.peak_lr + (sched.min_lr - sched.peak_lr) * progress
+    mult = (1.0 - math.sqrt(progress)) if sched.cooldown_curve == "one_minus_sqrt" else (1.0 - progress)
+    return sched.min_lr + (sched.peak_lr - sched.min_lr) * mult
 
 
 def is_wsd_stable_step(step: int, sched: WsdSchedule) -> bool:

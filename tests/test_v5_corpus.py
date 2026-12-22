@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
@@ -15,6 +15,7 @@ from tokenizers import Tokenizer
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+from aro.data.benchmark_registry import benchmark_registry_sha256
 from aro.data.chat_format import (
     EOD_ID,
     FIM_MIDDLE_ID,
@@ -75,18 +76,23 @@ from aro.data.v5_packer import (
     write_v5_blocks_manifest,
 )
 from aro.data.v5_recipe import (
+    V5_COOLDOWN_V2_PPM,
+    V5_COOLDOWN_V2_VERSION,
     V5_EXT_PPM,
     V5_FIT_BYTES,
     V5_LONG_EXT_PPM,
     V5_MAIN_PPM,
+    V5_SEED,
     V5CorpusPreset,
     build_v5_preset,
     compute_v5_phase_atomic_capacity,
     compute_v5_surplus_filler_caps,
+    cooldown_v2_recipe_sha256,
     max_cluster_uses,
     plan_feasible_phase_quotas,
     plan_v5_long_eval_doc_quotas,
     route_v5_group_split,
+    verify_cooldown_v2_tail_composition,
     verify_packed_phase_composition,
     write_v5_capability_eval_panel,
     write_v5_raw_eval_split,
@@ -1221,3 +1227,724 @@ def test_v5_scheduler_full_pass2_replay_preserves_quarter_phase_separation() -> 
         us_s = sorted(us)
         assert len(us_s) == 2
         assert us_s[1] - us_s[0] >= total_updates // 4
+
+
+def test_cooldown_v2_recipe_b01_invariance_tail_verifier_and_builder_helpers(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """Verify b01 hash invariance, Cooldown V2 recipe/tail checks, frozen-eval exclusions, and Stage 3 job specs."""
+    from dataclasses import asdict  # noqa: PLC0415
+
+    from aro.data.scaling_corpus import LongDocumentRecord, atomic_write_json  # noqa: PLC0415
+    from aro.data.sota_corpus import ExactDocDeduplicator  # noqa: PLC0415
+    from aro.data.v5_stage_helpers import rendered_token_ids_digest  # noqa: PLC0415
+    from tools.modal_build_corpus import (  # noqa: PLC0415
+        _build_frozen_eval_exclusion_digests,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+        build_cooldown_v2_stage3_jobs,
+    )
+
+    # 1. Verified `b01` hashes MUST stay byte-identical.
+    full = build_v5_preset("sota_v5_21b")
+    assert full.recipe_sha256() == "19bfd16739f593d4d51ff681edf69782bf1eab69f88a6fc44162d8eebe9f7a70"
+    assert benchmark_registry_sha256() == "099a0fa13a42f4033d8015a20a5b2d8cef673da79b1180ddb22ba9b876088b66"
+
+    # 2. Cooldown V2 mixture sums to 1,000,000, excludes PG-19, plans cleanly, and binds parent root.
+    assert V5_COOLDOWN_V2_VERSION == "v5_cd2_1"
+    assert sum(V5_COOLDOWN_V2_PPM.values()) == 1_000_000
+    assert "pg19" not in V5_COOLDOWN_V2_PPM
+    assert V5_COOLDOWN_V2_PPM["code_ltr"] == 45_000
+    cd2_plan = plan_feasible_phase_quotas(
+        "extension", full.ext_targets, V5_COOLDOWN_V2_PPM, dict.fromkeys(V5_COOLDOWN_V2_PPM, 10_000_000_000)
+    )
+    assert sum(cd2_plan.feasible_targets.values()) == full.ext_targets
+    b01_root = "8b8671d7fd5beb4611ca4384c1e6a2f34e0884fc59525ddc8f58bbc04d9d38ac"
+    r1 = cooldown_v2_recipe_sha256(full, b01_root)
+    r2 = cooldown_v2_recipe_sha256(full, "1" * 64)
+    assert len(r1) == 64
+    assert r1 != r2
+    assert r1 != full.recipe_sha256()
+
+    # 3. Tail composition verifier passes balanced 8-block release and catches b01 starvation/drift.
+    def _make_cd2_blocks(
+        overrides: dict[int, dict[str, int]] | None = None,
+    ) -> list[dict[str, object]]:
+        out_blks: list[dict[str, object]] = []
+        for b in range(8):
+            tbs = {
+                "long_fineweb": 256_769_000,
+                "system_think": 3_145_000,
+                "multiturn_think": 1_443_000,
+                "openthoughts": 787_000,
+            }
+            if overrides and b in overrides:
+                tbs.update(overrides[b])
+            out_blks.append({"block_id": b, "scored_targets": 262_144_000, "targets_by_source": tbs})
+        return out_blks
+
+    tail_rep = verify_cooldown_v2_tail_composition(_make_cd2_blocks())
+    assert tail_rep["tail_blocks"] == 2
+    assert tail_rep["tail_relative_drift"] == pytest.approx(0.0)
+
+    with pytest.raises(ValueError, match="zero exposure for funded reasoning source 'system_think'"):
+        _ = verify_cooldown_v2_tail_composition(_make_cd2_blocks({7: {"system_think": 0}}))
+
+    with pytest.raises(ValueError, match="Final-quarter reasoning share drifted"):
+        _ = verify_cooldown_v2_tail_composition(
+            _make_cd2_blocks(
+                {
+                    6: {"system_think": 100_000, "multiturn_think": 100_000},
+                    7: {"system_think": 100_000, "multiturn_think": 100_000},
+                }
+            )
+        )
+
+    # 4. Frozen-eval exclusion digest builder covers dev.bin, final.bin, long_docs.json, and capability JSONLs.
+    tok, _, _, blens = _train_tiny_v5_tokenizer(tmp_path / "tok")
+    eval_dir = tmp_path / "eval"
+    dev_text = "The year 2026 has 12345 numbers and 3.14159 constants in mathematics.\n"
+    dev_ids = tok.encode(dev_text, add_special_tokens=False).ids
+    fin_ids = tok.encode("    def compute_norm(xs: list[float]) -> float:\n", add_special_tokens=False).ids
+    _ = write_v5_raw_eval_split(eval_dir / "dev.bin", [dev_ids], min_labels=len(dev_ids), byte_lengths=blens)
+    _ = write_v5_raw_eval_split(eval_dir / "final.bin", [fin_ids], min_labels=len(fin_ids), byte_lengths=blens)
+    long_ids = tuple([40, 41, 42, 43] * 8)
+    _ = atomic_write_json(
+        eval_dir / "long_docs.json",
+        [asdict(LongDocumentRecord(0, len(long_ids), 64, long_ids))],
+    )
+    cap_conv = ChatConversation(
+        turns=(ChatTurn(role="user", content="Hello world!"), ChatTurn(role="assistant", content="Hi there."))
+    )
+    cap_rec = render_conversation(tok, cap_conv)
+    fim_hex = "ab" * 16
+    _ = write_v5_capability_eval_panel(eval_dir / "dev_capability.jsonl", [("magpie", "p0", cap_rec)])
+    _ = write_v5_capability_eval_panel(eval_dir / "final_capability.jsonl", [("code_psm", fim_hex, cap_rec)])
+
+    f_content, f_tokens, f_long_pfx, pfx_len = _build_frozen_eval_exclusion_digests(eval_dir, tok)
+    assert rendered_token_ids_digest(dev_ids) in f_tokens
+    assert rendered_token_ids_digest(fin_ids) in f_tokens
+    assert rendered_token_ids_digest(cap_rec.body_ids) in f_tokens
+    assert rendered_token_ids_digest(long_ids) in f_long_pfx
+    assert pfx_len == len(long_ids)
+    assert ExactDocDeduplicator.content_digest(dev_text, preserve_code_format=False) in f_content
+    assert bytes.fromhex(fim_hex) in f_content
+
+    # 5. Stage 3 Cooldown V2 job specs preserve holdout seed 42, shuffle seed 42+1009, and exact selectors.
+    raw_jobs, cap_jobs = build_cooldown_v2_stage3_jobs(
+        full,
+        run_dir_rel="scaling_v5/sota_v5_21b/cd2_01",
+        build_spec_sha256="s" * 64,
+        stage3_upstream={"tokenizer_sha256": "t" * 64},
+        frozen_long_prefix_len=2080,
+    )
+    raw_sources = {str(j["source"]) for j in raw_jobs}
+    assert raw_sources == {"fineweb", "dclm", "code", "cosmopedia", "finemath"}
+    assert "pg19" not in raw_sources
+    assert sum(1 for j in raw_jobs if j["source"] == "fineweb") == 10
+    assert sum(1 for j in raw_jobs if j["source"] == "code") == 10
+    assert sum(1 for j in cap_jobs if j["source"] == "openthoughts") == 6
+    for j in (*raw_jobs, *cap_jobs):
+        assert j["seed"] == V5_SEED
+        assert j["file_order_seed"] == V5_SEED + 1009
+        assert j["cooldown_v2"] is True
+    fw_job = next(j for j in raw_jobs if j["source"] == "fineweb")
+    assert fw_job["fineweb_min_int_score"] == 3
+    assert int(str(fw_job["target_high_score_tokens"])) >= int(str(fw_job["target_short_train_tokens"])) // 2
+    code_job = next(j for j in raw_jobs if j["source"] == "code")
+    assert code_job["python_only_short_code"] is True
+    assert int(str(code_job["target_fim_main_tokens"])) > 0
+    assert int(str(code_job["target_fim_ext_tokens"])) > int(str(code_job["target_fim_main_tokens"]))
+    cosmo_job = next(j for j in raw_jobs if j["source"] == "cosmopedia")
+    assert cosmo_job["cosmopedia_formats"] == ["textbook", "textbook_unconditionned_topic"]
+    assert all(j["max_cap_label_len"] == 2048 for j in cap_jobs)
+
+
+def test_cooldown_v2_p0_1_parent_firewall_index_and_main_blocks_verification(tmp_path: Path) -> None:  # noqa: PLR0914
+    """P0-1: Stage 0 validates root `firewall_index.json` (not nested binary index) and `main/blocks.json`."""
+    from dataclasses import asdict  # noqa: PLC0415
+
+    from aro.data.scaling_corpus import (  # noqa: PLC0415
+        LongDocumentRecord,
+        atomic_write_json,
+        sha256_file,
+    )
+    from aro.data.sota_corpus import BenchmarkFirewall  # noqa: PLC0415
+    from aro.data.v5_recipe import (  # noqa: PLC0415
+        write_v5_capability_eval_panel,
+        write_v5_raw_eval_split,
+        write_v5_root_manifest,
+    )
+    from tools.modal_build_corpus import (  # noqa: PLC0415
+        _verify_cd2_parent_artifacts,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+    )
+
+    parent_dir = tmp_path / "b01"
+    parent_dir.mkdir()
+    tok, tok_sha, _, blens = _train_tiny_v5_tokenizer(parent_dir)
+    bt_sha = sha256_file(parent_dir / "token_byte_lengths.bin")
+
+    # Build a real binary firewall whose nested firewall_bin/firewall_index.json DIFFERS from root firewall_index.json!
+    fw = BenchmarkFirewall(ngram_words=13)
+    _ = fw.add_benchmark_texts("dummy", ["alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu"])
+    _ = fw.save_binary(parent_dir / "firewall_bin")
+    fw.close()
+    root_fw_sha = atomic_write_json(
+        parent_dir / "firewall_index.json",
+        {"schema": "root_firewall_summary_v1", "tasks": {"dummy": 1}},
+    )
+    nested_fw_sha = sha256_file(parent_dir / "firewall_bin" / "firewall_index.json")
+    assert root_fw_sha != nested_fw_sha
+
+    raw_docs_m = [PackableRecord("fineweb", f"m{i}", tuple([40] * 63), atomic=False) for i in range(64)]
+    main_res = pack_v5_block(
+        root_dir=parent_dir,
+        subdir="main",
+        block_id=0,
+        updates=2,
+        streams=2,
+        seq_len=64,
+        atomic_by_update={},
+        raw_stream=raw_docs_m,
+        filler_records=[],
+        byte_lengths=blens,
+        tokenizer_sha256=tok_sha,
+        byte_table_sha256=bt_sha,
+        source_revision="r" * 64,
+        provenance="main",
+        deduplication="dedup",
+    )
+    main_blocks_sha = write_v5_blocks_manifest(parent_dir, "main", [main_res])
+
+    raw_docs_e = [PackableRecord("long_fineweb", f"e{i}", tuple([41] * 63), atomic=False) for i in range(64)]
+    ext_res = pack_v5_block(
+        root_dir=parent_dir,
+        subdir="extension",
+        block_id=0,
+        updates=2,
+        streams=2,
+        seq_len=64,
+        atomic_by_update={},
+        raw_stream=raw_docs_e,
+        filler_records=[],
+        byte_lengths=blens,
+        tokenizer_sha256=tok_sha,
+        byte_table_sha256=bt_sha,
+        source_revision="r" * 64,
+        provenance="ext",
+        deduplication="dedup",
+    )
+    ext_blocks_sha = write_v5_blocks_manifest(parent_dir, "extension", [ext_res])
+
+    dev_ids = tok.encode("Educational science text for dev split evaluation.\n", add_special_tokens=False).ids
+    fin_ids = tok.encode("Educational math text for final split evaluation.\n", add_special_tokens=False).ids
+    dev_stats = write_v5_raw_eval_split(parent_dir / "eval" / "dev.bin", [dev_ids], min_labels=len(dev_ids), byte_lengths=blens)
+    fin_stats = write_v5_raw_eval_split(parent_dir / "eval" / "final.bin", [fin_ids], min_labels=len(fin_ids), byte_lengths=blens)
+    cap_rec = render_conversation(
+        tok,
+        ChatConversation(
+            turns=(ChatTurn(role="user", content="Hi"), ChatTurn(role="assistant", content="Hello!"))
+        ),
+    )
+    _ = write_v5_capability_eval_panel(parent_dir / "eval" / "dev_capability.jsonl", [("magpie", "magpie_0", cap_rec)])
+    _ = write_v5_capability_eval_panel(parent_dir / "eval" / "final_capability.jsonl", [("magpie", "magpie_1", cap_rec)])
+    long_docs_sha = atomic_write_json(
+        parent_dir / "eval" / "long_docs.json",
+        [asdict(LongDocumentRecord(0, 8, 16, (40,) * 8))],
+    )
+
+    _ = write_v5_root_manifest(
+        parent_dir,
+        {
+            "schema": "sota_v5",
+            "preset_name": "smoke_v5",
+            "seed": V5_SEED,
+            "recipe_sha256": "1" * 64,
+            "tokenizer_sha256": tok_sha,
+            "byte_table_sha256": bt_sha,
+            "firewall_index_sha256": root_fw_sha,
+            "eod_token_id": EOD_ID,
+            "vocab_size": tok.get_vocab_size(),
+            "main_blocks_sha256": main_blocks_sha,
+            "extension_blocks_sha256": ext_blocks_sha,
+            "main_tokens": main_res.scored_targets,
+            "extension_tokens": ext_res.scored_targets,
+            "extension_utf8_bytes": ext_res.record.utf8_bytes,
+            "long_eval_docs": 1,
+            "long_docs_sha256": long_docs_sha,
+            "dev_stats": {
+                "filename": dev_stats.filename,
+                "num_tokens": dev_stats.num_tokens,
+                "num_utf8_bytes": dev_stats.num_utf8_bytes,
+                "num_docs": dev_stats.num_docs,
+                "sha256": dev_stats.sha256,
+            },
+            "final_stats": {
+                "filename": fin_stats.filename,
+                "num_tokens": fin_stats.num_tokens,
+                "num_utf8_bytes": fin_stats.num_utf8_bytes,
+                "num_docs": fin_stats.num_docs,
+                "sha256": fin_stats.sha256,
+            },
+        },
+        write_complete_marker=True,
+    )
+
+    # Must succeed even though parent_dir/firewall_bin/firewall_index.json has a different SHA-256!
+    parent_raw, verified_fw_path, verified_main_sha = _verify_cd2_parent_artifacts(parent_dir)
+    assert verified_fw_path == parent_dir / "firewall_index.json"
+    assert verified_main_sha == main_blocks_sha
+    assert str(parent_raw["firewall_index_sha256"]) == root_fw_sha
+
+    # Tampering main/blocks.json must be caught!
+    orig_main_blocks = (parent_dir / "main" / "blocks.json").read_bytes()
+    _ = (parent_dir / "main" / "blocks.json").write_bytes(orig_main_blocks + b" ")
+    with pytest.raises(RuntimeError, match=r"main/blocks\.json missing or mismatched"):
+        _ = _verify_cd2_parent_artifacts(parent_dir)
+    _ = (parent_dir / "main" / "blocks.json").write_bytes(orig_main_blocks)
+
+    # Tampering root firewall_index.json must be caught!
+    _ = (parent_dir / "firewall_index.json").write_text('{"tampered": true}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"firewall_index\.json missing or mismatched"):
+        _ = _verify_cd2_parent_artifacts(parent_dir)
+
+
+def test_cooldown_v2_p0_2_magpie_first_exchange_exclusion_and_routing(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """P0-2: V2 multi-turn Magpie sharing a b01 first-exchange frozen eval or holdout route is excluded."""
+    from dataclasses import asdict  # noqa: PLC0415
+
+    from aro.data.chat_format import adapt_smoltalk2_row  # noqa: PLC0415
+    from aro.data.scaling_corpus import LongDocumentRecord, atomic_write_json  # noqa: PLC0415
+    from aro.data.v5_stage_helpers import (  # noqa: PLC0415
+        canonical_cap_cluster_key,
+        conv_firewall_text,
+        rendered_conv_digest,
+        rendered_token_ids_digest,
+    )
+    from tools.modal_build_corpus import (  # noqa: PLC0415
+        _build_frozen_eval_exclusion_digests,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+        _extract_first_exchange_body_ids,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+        _system_turn_prefix,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+        evaluate_magpie_cd2_row,
+    )
+
+    tok, _, _, blens = _train_tiny_v5_tokenizer(tmp_path / "tok")
+    sys_pfx = _system_turn_prefix(tok)
+
+    def _find_row_with_splits(
+        *,
+        want_full_split: str,
+        want_first_split: str,
+        with_system: bool,
+        cap_bucket_sz: int = 1_000,
+    ) -> dict[str, object]:
+        for i in range(5_000):
+            msgs: list[dict[str, str]] = []
+            if with_system:
+                msgs.append({"role": "system", "content": f"You are assistant number {i}."})
+            msgs.extend(
+                [
+                    {"role": "user", "content": f"Explain prime factorization example {i}."},
+                    {"role": "assistant", "content": f"Example {i} factors cleanly into primes."},
+                    {"role": "user", "content": f"Give a second follow-up example for {i}."},
+                    {"role": "assistant", "content": f"Sure, another factor example for {i} is 6 = 2 * 3."},
+                ]
+            )
+            row: dict[str, object] = {"messages": msgs}
+            c_full = adapt_smoltalk2_row(row, first_exchange_only=False, forbid_think=True)
+            c_first = adapt_smoltalk2_row(row, first_exchange_only=True, forbid_think=True)
+            assert c_full is not None
+            assert c_first is not None
+            _, g_full = canonical_cap_cluster_key(
+                source="magpie", raw_identity_text=conv_firewall_text(c_full)
+            )
+            r_first = rendered_conv_digest(c_first)
+            sp_full = route_v5_group_split(
+                g_full, is_capability=True, seed=V5_SEED, cap_holdout_bucket_size=cap_bucket_sz
+            )
+            sp_first = route_v5_group_split(
+                r_first, is_capability=True, seed=V5_SEED, cap_holdout_bucket_size=cap_bucket_sz
+            )
+            if sp_full == want_full_split and sp_first == want_first_split:
+                return row
+        raise AssertionError("Failed to find matching routing example")
+
+    # 1. Multi-turn Magpie rows (with and without system turn) whose first exchange is in frozen b01 eval.
+    frozen_row_nosys = _find_row_with_splits(want_full_split="train", want_first_split="train", with_system=False)
+    frozen_row_sys = _find_row_with_splits(want_full_split="train", want_first_split="train", with_system=True)
+    clean_row = _find_row_with_splits(want_full_split="train", want_first_split="train", with_system=False)
+    # Make clean_row distinct from frozen_row_nosys.
+    clean_msgs = list(cast("list[dict[str, str]]", clean_row["messages"]))
+    for offset in range(1, 500):
+        cand_row: dict[str, object] = {
+            "messages": [
+                {"role": "user", "content": f"Distinct clean math prompt {offset}."},
+                {"role": "assistant", "content": f"Clean answer {offset}."},
+                {"role": "user", "content": f"Follow up {offset}."},
+                {"role": "assistant", "content": f"Second clean answer {offset}."},
+            ]
+        }
+        c_full = adapt_smoltalk2_row(cand_row, first_exchange_only=False, forbid_think=True)
+        c_first = adapt_smoltalk2_row(cand_row, first_exchange_only=True, forbid_think=True)
+        assert c_full is not None
+        assert c_first is not None
+        _, g_f = canonical_cap_cluster_key(source="magpie", raw_identity_text=conv_firewall_text(c_full))
+        r_1 = rendered_conv_digest(c_first)
+        if (
+            route_v5_group_split(g_f, is_capability=True, seed=V5_SEED, cap_holdout_bucket_size=1_000) == "train"
+            and route_v5_group_split(r_1, is_capability=True, seed=V5_SEED, cap_holdout_bucket_size=1_000) == "train"
+        ):
+            clean_row = cand_row
+            break
+    assert clean_msgs
+
+    c_first_nosys = adapt_smoltalk2_row(frozen_row_nosys, first_exchange_only=True, forbid_think=True)
+    c_first_sys = adapt_smoltalk2_row(frozen_row_sys, first_exchange_only=True, forbid_think=True)
+    assert c_first_nosys is not None
+    assert c_first_sys is not None
+    rec_first_nosys = render_conversation(tok, c_first_nosys)
+    rec_first_sys = render_conversation(tok, c_first_sys)
+
+    eval_dir = tmp_path / "eval"
+    dummy_ids = tok.encode("Plain raw evaluation document text.\n", add_special_tokens=False).ids
+    _ = write_v5_raw_eval_split(eval_dir / "dev.bin", [dummy_ids], min_labels=len(dummy_ids), byte_lengths=blens)
+    _ = write_v5_raw_eval_split(eval_dir / "final.bin", [dummy_ids], min_labels=len(dummy_ids), byte_lengths=blens)
+    _ = atomic_write_json(eval_dir / "long_docs.json", [asdict(LongDocumentRecord(0, 8, 16, (40,) * 8))])
+    # Non-hex parent_id like real b01 (`magpie_21969`)!
+    _ = write_v5_capability_eval_panel(
+        eval_dir / "dev_capability.jsonl", [("magpie", "magpie_21969", rec_first_nosys)]
+    )
+    _ = write_v5_capability_eval_panel(
+        eval_dir / "final_capability.jsonl", [("magpie", "magpie_42001", rec_first_sys)]
+    )
+
+    f_content, f_tokens, _, _ = _build_frozen_eval_exclusion_digests(eval_dir, tok)
+    assert rendered_token_ids_digest(rec_first_nosys.body_ids) in f_tokens
+    assert rendered_token_ids_digest(rec_first_sys.body_ids) in f_tokens
+
+    # Both multi-turn V2 Magpie rows MUST be excluded because their first exchange is in frozen eval!
+    dec_nosys = evaluate_magpie_cd2_row(
+        frozen_row_nosys,
+        tok=tok,
+        cap_bucket_sz=1_000,
+        frozen_content=f_content,
+        frozen_tokens=f_tokens,
+        system_turn_prefix=sys_pfx,
+    )
+    assert dec_nosys is not None
+    assert dec_nosys.accepted is False
+
+    dec_sys = evaluate_magpie_cd2_row(
+        frozen_row_sys,
+        tok=tok,
+        cap_bucket_sz=1_000,
+        frozen_content=f_content,
+        frozen_tokens=f_tokens,
+        system_turn_prefix=sys_pfx,
+    )
+    assert dec_sys is not None
+    assert dec_sys.accepted is False
+
+    # Stage 4 token-level prefix extraction matches exact first-exchange body_ids for both!
+    c_full_nosys = adapt_smoltalk2_row(frozen_row_nosys, first_exchange_only=False, forbid_think=True)
+    c_full_sys = adapt_smoltalk2_row(frozen_row_sys, first_exchange_only=False, forbid_think=True)
+    assert c_full_nosys is not None
+    assert c_full_sys is not None
+    pfx_nosys = _extract_first_exchange_body_ids(
+        render_conversation(tok, c_full_nosys).body_ids, system_turn_prefix=sys_pfx
+    )
+    pfx_sys = _extract_first_exchange_body_ids(
+        render_conversation(tok, c_full_sys).body_ids, system_turn_prefix=sys_pfx
+    )
+    assert pfx_nosys is not None
+    assert rendered_token_ids_digest(pfx_nosys) in f_tokens
+    assert pfx_sys is not None
+    assert rendered_token_ids_digest(pfx_sys) in f_tokens
+
+    # 2. Holdout routing: full routes to train, first exchange routes to dev -> MUST be excluded!
+    holdout_first_row = _find_row_with_splits(want_full_split="train", want_first_split="dev", with_system=False)
+    dec_holdout = evaluate_magpie_cd2_row(
+        holdout_first_row,
+        tok=tok,
+        cap_bucket_sz=1_000,
+        frozen_content=set(),
+        frozen_tokens=set(),
+        system_turn_prefix=sys_pfx,
+    )
+    assert dec_holdout is not None
+    assert dec_holdout.accepted is False
+    assert dec_holdout.routed_holdout is True
+
+    # 3. Clean multi-turn Magpie row (both renderings route to train, neither in frozen eval) -> accepted full!
+    dec_clean = evaluate_magpie_cd2_row(
+        clean_row,
+        tok=tok,
+        cap_bucket_sz=1_000,
+        frozen_content=f_content,
+        frozen_tokens=f_tokens,
+        system_turn_prefix=sys_pfx,
+    )
+    assert dec_clean is not None
+    assert dec_clean.accepted is True
+    assert dec_clean.record is not None
+    assert len(dec_clean.record.body_ids) > len(
+        cast(
+            "np.ndarray",
+            _extract_first_exchange_body_ids(dec_clean.record.body_ids, system_turn_prefix=sys_pfx),
+        )
+    )
+
+
+def test_cooldown_v2_p1_1_historical_main_exposure_reconstruction_and_caps(tmp_path: Path) -> None:  # noqa: PLR0914
+    """P1-1: Reconstruct historical main exposures so max_uses=1 gets 0 and max_uses=2 gets <=1 in V2."""
+    from aro.data.chat_format import adapt_smoltalk2_row  # noqa: PLC0415
+    from aro.data.v5_recipe import verify_global_parent_exposures  # noqa: PLC0415
+    from tools.modal_build_corpus import (  # noqa: PLC0415
+        _system_turn_prefix,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
+        reconstruct_parent_main_exposures,
+    )
+
+    parent_dir = tmp_path / "b01"
+    tok, _, _, blens = _train_tiny_v5_tokenizer(tmp_path / "tok")
+    sys_pfx = _system_turn_prefix(tok)
+
+    # Construct real rendered records: synth_apigen (max_uses=1), system_think (max_uses=2), magpie (max_uses=2).
+    apigen_seen_rec = render_conversation(
+        tok,
+        ChatConversation(
+            turns=(
+                ChatTurn(role="user", content="Call weather tool for Boston."),
+                ChatTurn(role="assistant", content="Calling weather for Boston now."),
+            )
+        ),
+    )
+    apigen_fresh_rec = render_conversation(
+        tok,
+        ChatConversation(
+            turns=(
+                ChatTurn(role="user", content="Call stock tool for AAPL."),
+                ChatTurn(role="assistant", content="Calling stock lookup for AAPL."),
+            )
+        ),
+    )
+    think_seen_rec = render_conversation(
+        tok,
+        ChatConversation(
+            turns=(
+                ChatTurn(role="user", content="Compute 17 * 23."),
+                ChatTurn(role="assistant", think="17 * 20 = 340 and 17 * 3 = 51.", content="391"),
+            )
+        ),
+    )
+    think_fresh_rec = render_conversation(
+        tok,
+        ChatConversation(
+            turns=(
+                ChatTurn(role="user", content="Compute 19 * 21."),
+                ChatTurn(role="assistant", think="20^2 - 1 = 399.", content="399"),
+            )
+        ),
+    )
+    magpie_row: dict[str, object] = {
+        "messages": [
+            {"role": "user", "content": "What is a prime number?"},
+            {"role": "assistant", "content": "A prime number has exactly two positive divisors."},
+            {"role": "user", "content": "Name the smallest one."},
+            {"role": "assistant", "content": "The smallest prime number is 2."},
+        ]
+    }
+    magpie_first = adapt_smoltalk2_row(magpie_row, first_exchange_only=True, forbid_think=True)
+    magpie_full = adapt_smoltalk2_row(magpie_row, first_exchange_only=False, forbid_think=True)
+    assert magpie_first is not None
+    assert magpie_full is not None
+    magpie_first_rec = render_conversation(tok, magpie_first)
+    magpie_full_rec = render_conversation(tok, magpie_full)
+
+    # Pack synthetic parent `main/train-00000.bin` containing seen apigen, seen system_think, and magpie first-exchange.
+    main_atomics = {
+        0: [
+            PackableRecord("synth_apigen", "api_seen", apigen_seen_rec.body_ids, atomic=True, kind="tool_call_only"),
+            PackableRecord("system_think", "think_seen", think_seen_rec.body_ids, atomic=True, kind="reasoning"),
+        ],
+        1: [
+            PackableRecord("magpie", "mag_seen", magpie_first_rec.body_ids, atomic=True, kind="chat"),
+        ],
+    }
+    fillers = [
+        PackableRecord("fineweb", f"f_{k}_{j}", tuple([45] * (k - 1)), atomic=False)
+        for k in range(2, 256)
+        for j in range(4)
+    ]
+    raw_docs = [PackableRecord("fineweb", f"r_{i}", tuple([50] * 63), atomic=False) for i in range(64)]
+    main_res = pack_v5_block(
+        root_dir=parent_dir,
+        subdir="main",
+        block_id=0,
+        updates=4,
+        streams=4,
+        seq_len=256,
+        atomic_by_update=main_atomics,
+        raw_stream=raw_docs,
+        filler_records=fillers,
+        byte_lengths=blens,
+        tokenizer_sha256="a" * 64,
+        byte_table_sha256="b" * 64,
+        source_revision="r" * 64,
+        provenance="main",
+        deduplication="dedup",
+    )
+    main_blocks_sha = write_v5_blocks_manifest(parent_dir, "main", [main_res])
+
+    # Cooldown V2 candidate pools (including multi-turn magpie matching the main first-exchange!).
+    v2_candidates = {
+        "synth_apigen": [
+            PackableRecord("synth_apigen", "api_seen_v2", apigen_seen_rec.body_ids, atomic=True, kind="tool_call_only"),
+            PackableRecord("synth_apigen", "api_fresh_v2", apigen_fresh_rec.body_ids, atomic=True, kind="tool_call_only"),
+        ],
+        "system_think": [
+            PackableRecord("system_think", "think_seen_v2", think_seen_rec.body_ids, atomic=True, kind="reasoning"),
+            PackableRecord("system_think", "think_fresh_v2", think_fresh_rec.body_ids, atomic=True, kind="reasoning"),
+        ],
+        "magpie": [
+            PackableRecord("magpie", "mag_seen_v2", magpie_full_rec.body_ids, atomic=True, kind="chat"),
+        ],
+    }
+
+    historical = reconstruct_parent_main_exposures(
+        parent_dir,
+        v2_candidates,
+        expected_main_blocks_sha256=main_blocks_sha,
+        system_turn_prefix=sys_pfx,
+    )
+    assert historical == {
+        ("synth_apigen", "api_seen_v2"): 1,
+        ("system_think", "think_seen_v2"): 1,
+        ("magpie", "mag_seen_v2"): 1,
+    }
+
+    # Schedule V2 with large budgets so Pass-2 replay would occur if unconstrained.
+    ledger = dict(historical)
+    sched, sched_rep = schedule_atomic_updates_with_report(
+        v2_candidates,
+        total_updates=16,
+        streams=4,
+        updates_per_block=8,
+        seq_len=256,
+        budget_by_source={"synth_apigen": 10_000, "system_think": 10_000, "magpie": 10_000},
+        max_uses_by_source={"synth_apigen": 1, "system_think": 2, "magpie": 2},
+        global_parent_uses=ledger,
+        seed=V5_SEED,
+    )
+    placed_counts: dict[tuple[str, str], int] = {}
+    for recs_u in sched.values():
+        for r in recs_u:
+            placed_counts[(r.source, r.parent_id)] = placed_counts.get((r.source, r.parent_id), 0) + 1
+
+    # synth_apigen (max_uses=1) already in main MUST get 0 additional uses!
+    assert placed_counts.get(("synth_apigen", "api_seen_v2"), 0) == 0
+    assert placed_counts.get(("synth_apigen", "api_fresh_v2"), 0) == 1
+    # system_think & magpie (max_uses=2) already in main get at most 1 additional use (counted as replay)!
+    assert placed_counts.get(("system_think", "think_seen_v2"), 0) == 1
+    assert placed_counts.get(("system_think", "think_fresh_v2"), 0) == 2
+    assert placed_counts.get(("magpie", "mag_seen_v2"), 0) == 1
+    assert sched_rep.replay_labels_by_source["magpie"] == len(magpie_full_rec.body_ids) + 1
+    assert sched_rep.unique_labels_by_source["magpie"] == 0
+
+    # Pack V2 extension block with historical seen_atomic_parents and verify global exposures.
+    v2_dir = tmp_path / "cd2_01"
+    v2_fillers = [
+        PackableRecord("fineweb", f"vf_{k}_{j}", tuple([46] * (k - 1)), atomic=False)
+        for k in range(2, 256)
+        for j in range(6)
+    ]
+    v2_raw = [PackableRecord("fineweb", f"vr_{i}", tuple([51] * 63), atomic=False) for i in range(256)]
+    ext_res = pack_v5_block(
+        root_dir=v2_dir,
+        subdir="extension",
+        block_id=0,
+        updates=16,
+        streams=4,
+        seq_len=256,
+        atomic_by_update=sched,
+        raw_stream=v2_raw,
+        filler_records=v2_fillers,
+        byte_lengths=blens,
+        tokenizer_sha256="a" * 64,
+        byte_table_sha256="b" * 64,
+        source_revision="r" * 64,
+        provenance="cd2",
+        deduplication="dedup",
+        seen_atomic_parents=set(historical.keys()),
+    )
+    # Replay targets include the 1st V2 use of historically seen parents + 2nd V2 use of fresh system_think.
+    expected_replay = (
+        (len(think_seen_rec.body_ids) + 1)
+        + (len(think_fresh_rec.body_ids) + 1)
+        + (len(magpie_full_rec.body_ids) + 1)
+    )
+    assert ext_res.replay_targets == expected_replay
+
+    max_global = verify_global_parent_exposures({"extension": ext_res.placements}, prior_parent_uses=historical)
+    assert max_global == {"magpie": 2, "synth_apigen": 1, "system_think": 2}
+
+    # Global verifier MUST reject violating max_uses=1 across main + extension!
+    bad_apigen_pl = AtomicPlacement(0, 0, 0, 1, 10, "synth_apigen", "api_seen_v2", "tool_call_only")
+    with pytest.raises(ValueError, match="Global parent exposure cap violated"):
+        _ = verify_global_parent_exposures(
+            {"extension": (*ext_res.placements, bad_apigen_pl)},
+            prior_parent_uses=historical,
+        )
+
+
+def test_cooldown_v2_p2_final_1000_updates_verifier_and_stage3_retries() -> None:
+    """P2: Verify final-1000-updates chat/reasoning/tools certification and Stage 3 retries=0."""
+    import inspect  # noqa: PLC0415
+
+    from tools import modal_build_corpus as mbc  # noqa: PLC0415
+
+    # 1. Stage 3 Modal functions must have retries=0 (no expensive deterministic ingestion retries).
+    src_text = inspect.getsource(mbc)
+    for fn_name in ("def stage3_ingest_raw_shard", "def stage3_ingest_capability_source"):
+        pos = src_text.index(fn_name)
+        decorator_block = src_text[max(0, pos - 350) : pos]
+        assert "retries=0" in decorator_block
+        assert "max_retries" not in decorator_block
+
+    # 2. verify_cooldown_v2_tail_composition certifies final 1,000 reader updates for chat, reasoning, tools.
+    blocks_ok: list[dict[str, object]] = [
+        {
+            "block_id": b,
+            "scored_targets": 262_144_000,
+            "targets_by_source": {
+                "long_fineweb": 250_000_000,
+                "magpie": 4_000_000,
+                "system_think": 3_145_000,
+                "multiturn_think": 1_443_000,
+                "openthoughts": 787_000,
+                "hermes": 655_000,
+            },
+        }
+        for b in range(8)
+    ]
+    balanced_updates = [
+        {"long_fineweb": 62_900, "magpie": 1_114, "system_think": 1_344, "hermes": 178}
+        for _ in range(2_000)
+    ]
+    rep = verify_cooldown_v2_tail_composition(blocks_ok, update_targets_by_source=balanced_updates)
+    assert rep["final_updates_window"] == 1_000
+    final_shares = cast("dict[str, dict[str, object]]", rep["final_updates_capability_shares"])
+    assert set(final_shares.keys()) == {"chat", "reasoning", "tools"}
+    for cls_name in ("chat", "reasoning", "tools"):
+        assert float(str(final_shares[cls_name]["relative_drift"])) == pytest.approx(0.0)
+
+    # Zero tools in the final 1,000 updates MUST fail!
+    starved_tools = [
+        {"long_fineweb": 62_900, "magpie": 1_114, "system_think": 1_344, "hermes": 178 if u < 1_000 else 0}
+        for u in range(2_000)
+    ]
+    with pytest.raises(ValueError, match="Final 1000 reader updates have zero exposure for capability class 'tools'"):
+        _ = verify_cooldown_v2_tail_composition(blocks_ok, update_targets_by_source=starved_tools)
+
+    # Severe drift in chat during final 1,000 updates MUST fail!
+    drifted_chat = [
+        {"long_fineweb": 62_900, "magpie": 1_600 if u < 1_000 else 600, "system_think": 1_344, "hermes": 178}
+        for u in range(2_000)
+    ]
+    with pytest.raises(ValueError, match="Final 1000 reader updates 'chat' share drifted"):
+        _ = verify_cooldown_v2_tail_composition(blocks_ok, update_targets_by_source=drifted_chat)

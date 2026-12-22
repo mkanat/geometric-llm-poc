@@ -548,6 +548,8 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     assert contam_panel.contamination_hits >= 1
     assert posttrain_worker._verify_chat_constraints("SUMMARY-1\n- a\n- b", "SUMMARY-1", "deprecated") == (True, None)  # pyright: ignore[reportPrivateUsage]
     assert posttrain_worker._verify_chat_constraints("SUMMARY-1\n- a\n- b\n", "SUMMARY-1", "deprecated") == (True, None)  # pyright: ignore[reportPrivateUsage]
+    assert posttrain_worker._verify_chat_constraints("SUMMARY-1\n\n- a\n- b", "SUMMARY-1", "deprecated") == (True, None)  # pyright: ignore[reportPrivateUsage]
+    assert posttrain_worker._verify_chat_constraints("SUMMARY-1\n- a\n\n- b", "SUMMARY-1", "deprecated")[0] is False  # pyright: ignore[reportPrivateUsage]
     assert posttrain_worker._verify_chat_constraints("x", "SUMMARY-1", "deprecated")[0] is False  # pyright: ignore[reportPrivateUsage]
     assert posttrain_worker._verify_chat_constraints("SUMMARY-1\n- only one", "SUMMARY-1", "deprecated")[1] == "wrong_line_count"  # pyright: ignore[reportPrivateUsage]
     # Round 4 P1-17: extra trailing prose, leading blank lines, and empty bullets MUST fail!
@@ -601,7 +603,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     assert "promotion" in eval_res
     assert eval_res["baseline_cache_hit"] is False
     rep_domains = cast("dict[str, object]", cast("dict[str, object]", eval_res["report"])["domains"])
-    assert {"chat", "code", "chat_broad", "code_broad"} <= set(rep_domains)
+    assert {"chat", "code", "chat_broad", "code_broad", "python_tool"} <= set(rep_domains)
     # Second eval against the same baseline + frozen panel reuses the cached baseline report!
     eval_res_cached = _run_stage_cli(
         {
@@ -1230,7 +1232,7 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         assert p.returncode == 0, err
     merged_out = cast("dict[str, object]", json.loads(out_p.read_text(encoding="utf-8")))
     merged_rep = cast("dict[str, object]", merged_out["report"])
-    assert len(cast("list[object]", merged_rep["cases"])) == 16
+    assert len(cast("list[object]", merged_rep["cases"])) == 18
     assert merged_rep["public_macro"] is not None
 
     # Verify comparative eval fails closed on mismatched baseline corpus lineage (P1-7).

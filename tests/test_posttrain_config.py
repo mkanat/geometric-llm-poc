@@ -725,14 +725,14 @@ def test_codex_sft_v2_config_invariants() -> None:
     assert pref_p.phase_canonical_sha256("pref", effective_parent_sha="a" * 64) == pref_p.phase_canonical_sha256("pref")
     assert pref_p.phase_canonical_sha256("pref", effective_parent_sha="b" * 64) != pref_p.phase_canonical_sha256("pref")
 
-    # P1 #9: 8-domain eval pricing (`7 * cases_per_domain + grounded_cases`) and 1-to-1 calibration probe sets.
+    # P1 #9: 9-domain eval pricing (`8 * cases_per_domain + grounded_cases`) and 1-to-1 calibration probe sets.
     ev_dev = resolve_plan("lite", PostTrainOverrides(stage="eval", eval_panel="dev", eval_public_examples=128))
     est_dev = estimate(ev_dev)
-    expected_dev_h = (((7 * 32 + 32) * 256.0) / (280.0 * 3600.0) + 0.05) * 2.0
+    expected_dev_h = (((8 * 32 + 32) * 256.0) / (280.0 * 3600.0) + 0.05) * 2.0
     assert est_dev.eval.wall_hours == pytest.approx(expected_dev_h, rel=1e-6)
     ev_locked = resolve_plan("lite", PostTrainOverrides(stage="eval", eval_panel="locked"))
     est_locked = estimate(ev_locked)
-    expected_locked_h = (((7 * 128 + 256) * 256.0) / (280.0 * 3600.0) + 0.15) * 2.0
+    expected_locked_h = (((8 * 128 + 256) * 256.0) / (280.0 * 3600.0) + 0.15) * 2.0
     assert est_locked.eval.wall_hours == pytest.approx(expected_locked_h, rel=1e-6)
 
     assert calibration_probes_for_mode("sft") == frozenset({"sft"})

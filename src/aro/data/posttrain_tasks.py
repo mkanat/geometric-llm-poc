@@ -1440,12 +1440,12 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         }
     elif family_name == "dev_kv_bare_subject_owner":
         kv_rows = [
-            ("Subject", f"{subject} ({req_word})", subject),
+            ("Subject", subject, subject),
             ("Owner", owner, owner),
             ("Zone", region, region),
-            ("Units", str(units), str(units)),
+            ("Status", req_word, req_word),
         ]
-        n_items = rng.randint(3, 4)
+        n_items = 4
         chosen_kv = kv_rows[:n_items]
         keys = [k for k, _, _ in chosen_kv]
         vals = [v for _, v, _ in chosen_kv]
@@ -1522,13 +1522,13 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         }
     elif family_name == "locked_kv_header_record":
         kv_rows = [
-            ("Project", f"{subject} ({req_word})", subject),
+            ("Project", subject, subject),
             ("Contact", owner, owner),
             ("Area", region, region),
+            ("Status", req_word, req_word),
             ("Allocation", str(units), str(units)),
-            ("Latency", f"{latency} ms", str(latency)),
         ]
-        n_items = rng.randint(3, 5)
+        n_items = rng.randint(4, 5)
         chosen_kv = kv_rows[:n_items]
         keys = [k for k, _, _ in chosen_kv]
         vals = [v for _, v, _ in chosen_kv]

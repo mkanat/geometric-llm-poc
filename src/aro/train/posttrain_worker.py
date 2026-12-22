@@ -52,6 +52,7 @@ from aro.data.posttrain_tasks import (
     make_tool_world,
     make_unique_broad_code_panel,
     make_unique_math_panel,
+    make_unique_python_tool_panel,
     task_prompt_fingerprint,
     verify_compositional_chat,
 )
@@ -98,8 +99,10 @@ from aro.train.posttrain_rewards import (
     verify_tool_turn,
 )
 from aro.train.posttrain_rollouts import (
+    PYTHON_TOOL_MAX_TURNS,
     collect,
     shard_global_minibatches,
+    step_python_tool_turn,
     step_tool_world_turn,
 )
 from aro.train.posttrain_runner import (
@@ -1503,10 +1506,12 @@ def _private_task_digest(task: Task, world: ToolWorldState | None = None) -> str
 
 
 def _verify_chat_constraints(text: str, required_tag: str, forbidden_word: str) -> tuple[bool, str | None]:
-    """Strictly verify exact 3-line structure: header tag on line 1, 2 nonempty `- ` bullets, no extra text/blank lines."""
-    # Allow ONLY one trailing newline normalization; preserve leading/middle blank lines and extra prose!
+    """Verify header tag on line 1, optional single blank line, 2 nonempty `- ` bullets, and no forbidden word."""
+    # Allow one trailing newline and an optional Markdown blank line between header and bullets; reject extra prose.
     cleaned = text.removesuffix("\r\n") if text.endswith("\r\n") else text.removesuffix("\n")
     lines = cleaned.split("\n")
+    if len(lines) == 4 and lines[1] == "":
+        lines = [lines[0], lines[2], lines[3]]
     if len(lines) != 3:
         return False, "wrong_line_count"
     if lines[0] != required_tag:
@@ -1765,6 +1770,11 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
         if include_expanded
         else []
     )
+    python_tool_tasks = (
+        make_unique_python_tool_panel(ns_base + 700_000, seed, cases_per_domain, split=panel_kind)
+        if include_expanded
+        else []
+    )
     for i in range(cases_per_domain):
         m = math_tasks[i]
         m_prompt = render_generation_prefix(tok, m.prompt_turns)
@@ -1856,6 +1866,10 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
             cc_prompt = render_generation_prefix(tok, cc.prompt_turns)
             task_map[cc.task_id] = cc
             _check_contam(cc)
+            pt = python_tool_tasks[i]
+            pt_prompt = render_generation_prefix(tok, pt.prompt_turns)
+            task_map[pt.task_id] = pt
+            _check_contam(pt)
             cases.extend(
                 [
                     EvalCase(
@@ -1873,6 +1887,15 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
                         cc_prompt,
                         max_new_tokens=max_new_tokens,
                         private_digest=_private_task_digest(cc),
+                    ),
+                    EvalCase(
+                        pt.task_id,
+                        pt.group_id,
+                        "python_tool",
+                        pt_prompt,
+                        max_new_tokens=max_new_tokens,
+                        max_turns=PYTHON_TOOL_MAX_TURNS + 1,
+                        private_digest=_private_task_digest(pt),
                     ),
                 ]
             )
@@ -2124,22 +2147,34 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         pub_details_out: dict[str, object] | None = None,
     ) -> StageEvalReport:
         active_worlds: dict[str, ToolWorldState] = dict(world_map)
+        active_py_calls: dict[str, set[str]] = {}
         failed_tool_cases: set[str] = set()
 
         def _respond_tool(
-            case: EvalCase, turn_ids: tuple[int, ...], _turn_idx: int
+            case: EvalCase, turn_ids: tuple[int, ...], turn_idx: int
         ) -> tuple[tuple[int, ...] | None, bool]:
-            w = active_worlds.get(case.case_id)
-            if w is None:
-                return None, True
-            next_w, host_ids, err, done = step_tool_world_turn(w, turn_ids, bt, tok)
+            if case.domain == "python_tool":
+                used_ids = active_py_calls.setdefault(case.case_id, set())
+                host_ids, err, done = step_python_tool_turn(
+                    turn_ids,
+                    bt,
+                    tok,
+                    backend=metered_backend,
+                    used_call_ids=used_ids,
+                    allow_tool_calls=(turn_idx < PYTHON_TOOL_MAX_TURNS),
+                )
+                if err is None and (done or host_ids is None) and not used_ids:
+                    failed_tool_cases.add(case.case_id)
+            else:
+                next_w, host_ids, err, done = step_tool_world_turn(active_worlds[case.case_id], turn_ids, bt, tok)
+                if err is None and not done and host_ids is not None:
+                    active_worlds[case.case_id] = next_w
             if err is not None:
                 if not err.startswith("bad_stop:"):
                     failed_tool_cases.add(case.case_id)
                 return None, True
             if done or host_ids is None:
                 return None, True
-            active_worlds[case.case_id] = next_w
             return host_ids, False
 
         def _verify(case: EvalCase, gen_ids: tuple[int, ...]) -> VerificationVerdict:

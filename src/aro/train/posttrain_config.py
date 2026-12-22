@@ -1272,8 +1272,8 @@ def _eval_job_hours_and_sandbox(
         )
         pub_h = (0.15 if eff_pub == 0 else 0.05 * (float(eff_pub) / float(DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES))) * seq_mult
         sandbox_usd = DEV_EVAL_SANDBOX_USD
-    # 7 per-domain buckets (math, code, tools, chat, preference, code_broad, chat_broad) + grounding = 8 domains.
-    total_cases = 7 * cases_per_domain + grounded_cases
+    # 8 per-domain buckets (math, code, tools, python_tool, chat, preference, code_broad, chat_broad) + grounding = 9 domains.
+    total_cases = 8 * cases_per_domain + grounded_cases
     mean_gen_tokens = 0.25 * float(plan.eval_max_new_tokens)
     gen_h = (float(total_cases) * mean_gen_tokens * seq_mult) / (rates.eval_tok_per_s * 3600.0)
     models_mult = 1.0 if baseline_cached else 2.0

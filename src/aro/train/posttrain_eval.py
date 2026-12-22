@@ -30,6 +30,7 @@ type EvalDomain = Literal[
     "math",
     "code",
     "tools",
+    "python_tool",
     "grounding",
     "chat",
     "preference",
@@ -325,7 +326,7 @@ def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
             context_budget=case.context_budget,
         )
     eod_id = model.cfg.eod_token_id
-    if case.domain == "tools" and tool_responder is not None and case.max_turns > 1:
+    if case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1:
         running = list(case.prompt_ids)
         total_out_tokens = 0
         last_turn_ids: tuple[int, ...] = ()
@@ -438,7 +439,7 @@ def evaluate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     excluded_by_domain[case.domain] = excluded_by_domain.get(case.domain, 0) + 1
                     continue
                 is_pref = case.chosen_ids is not None and case.rejected_ids is not None
-                is_multi_tool = case.domain == "tools" and tool_responder is not None and case.max_turns > 1
+                is_multi_tool = case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1
                 im_end_id = (
                     None
                     if (is_pref or is_multi_tool)

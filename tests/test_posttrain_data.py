@@ -1316,7 +1316,7 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
     from aro.train.posttrain_config import resolve_plan  # noqa: PLC0415
 
     assert sum(mbp.TARGET_SFT_DOMAIN_SHARES.values()) == pytest.approx(1.0)
-    assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) == pytest.approx(0.0494)
+    assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) == pytest.approx(0.055)
     assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) <= mbp.MAX_LOCAL_SCORED_SHARE
     assert mbp.MAX_LOCAL_CODE_EXAMPLES == 2_500
     for dom, target in mbp.TARGET_SFT_DOMAIN_SHARES.items():

@@ -171,8 +171,8 @@ SFT_V2_HF_SOURCE_SHARES: dict[str, tuple[tuple[str, float], ...]] = {
     "math": (("openmathinstruct2", 0.116),),
     "tools": (
         ("smoltalk2_smolagents", 0.0006),
+        ("smoltalk2_hermes", 0.0084),
         ("synth_apigen", 0.0110),
-        ("smoltalk2_hermes", 0.0140),
     ),
     "grounded": (
         ("smoltalk2_table_gpt", 0.015),
@@ -185,10 +185,10 @@ SFT_V2_LOCAL_SHARES: dict[str, float] = {
     "chat": 0.010,
     "code": 0.004,
     "math": 0.004,
-    "tools": 0.0244,
+    "tools": 0.0300,
     "grounded": 0.007,
 }
-SFT_V2_LOCAL_PYTHON_TOOL_SHARE = 0.010
+SFT_V2_LOCAL_PYTHON_TOOL_SHARE = 0.015
 
 _DIRECT_CHAT_SMOLTALK_SOURCES: frozenset[str] = frozenset(
     {

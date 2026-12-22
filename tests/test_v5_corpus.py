@@ -1892,6 +1892,83 @@ def test_cooldown_v2_p1_1_historical_main_exposure_reconstruction_and_caps(tmp_p
         )
 
 
+def test_cooldown_v2_p1_1_fim_parent_alias_reconstruction(tmp_path: Path) -> None:  # noqa: PLR0914
+    """P1-1: CD2 FIM excerpt (seed=1051) detects historical b01 main FIM parent (seed=42) via saved alias."""
+    from aro.data.chat_format import build_psm_fim_example  # noqa: PLC0415
+    from aro.data.scaling_corpus import atomic_write_json  # noqa: PLC0415
+    from tools.modal_build_corpus import (  # noqa: PLC0415
+        build_cd2_fim_main_alias,
+        load_cd2_fim_main_aliases,
+        reconstruct_parent_main_exposures,
+    )
+
+    tok, _, _, blens = _train_tiny_v5_tokenizer(tmp_path / "tok")
+    raw_docs = [PackableRecord("fineweb", f"r_{i}", tuple([50] * 63), atomic=False) for i in range(64)]
+
+    code_text = "\n".join(
+        f"def compute_item_{i}(x: int, y: int) -> int:\n    return (x + {i}) * (y + {i + 1})"
+        for i in range(40)
+    )
+    fim_pid = "ab" * 16
+    b01_fim = build_psm_fim_example(
+        tok, code_text, fim_pid, min_total_labels=128, max_total_labels=512, seed=V5_SEED
+    )
+    cd2_fim = build_psm_fim_example(
+        tok, code_text, fim_pid, min_total_labels=513, max_total_labels=2048, seed=V5_SEED + 1009
+    )
+    assert b01_fim is not None
+    assert cd2_fim is not None
+    assert b01_fim.body_ids != cd2_fim.body_ids
+
+    fim_parent_dir = tmp_path / "parent_fim"
+    fim_main_res = pack_v5_block(
+        root_dir=fim_parent_dir,
+        subdir="main",
+        block_id=0,
+        updates=4,
+        streams=4,
+        seq_len=512,
+        atomic_by_update={
+            0: [PackableRecord("code_psm", fim_pid, b01_fim.body_ids, atomic=True, kind="fim_psm")]
+        },
+        raw_stream=raw_docs,
+        filler_records=[
+            PackableRecord("fineweb", f"ff_{k}_{j}", tuple([45] * (k - 1)), atomic=False)
+            for k in range(2, 512)
+            for j in range(4)
+        ],
+        byte_lengths=blens,
+        tokenizer_sha256="a" * 64,
+        byte_table_sha256="b" * 64,
+        source_revision="r" * 64,
+        provenance="main",
+        deduplication="dedup",
+    )
+    fim_main_sha = write_v5_blocks_manifest(fim_parent_dir, "main", [fim_main_res])
+    alias = build_cd2_fim_main_alias(tok, code_text, fim_pid, seed=V5_SEED)
+    assert alias is not None
+    code_stage_dir = tmp_path / "code_shard_000"
+    _ = atomic_write_json(code_stage_dir / "cd2_fim_main_aliases.json", [alias], indent=0)
+    loaded_aliases = load_cd2_fim_main_aliases([code_stage_dir])
+
+    cd2_fim_candidates = {
+        "code_psm": [PackableRecord("code_psm", fim_pid, cd2_fim.body_ids, atomic=True, kind="fim_psm")]
+    }
+    assert (
+        reconstruct_parent_main_exposures(
+            fim_parent_dir, cd2_fim_candidates, expected_main_blocks_sha256=fim_main_sha
+        )
+        == {}
+    )
+    fim_hist = reconstruct_parent_main_exposures(
+        fim_parent_dir,
+        cd2_fim_candidates,
+        expected_main_blocks_sha256=fim_main_sha,
+        extra_parent_spans=loaded_aliases,
+    )
+    assert fim_hist == {("code_psm", fim_pid): 1}
+
+
 def test_cooldown_v2_p2_final_1000_updates_verifier_and_stage3_retries() -> None:
     """P2: Verify final-1000-updates chat/reasoning/tools certification and Stage 3 retries=0."""
     import inspect  # noqa: PLC0415

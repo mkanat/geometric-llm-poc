@@ -1173,6 +1173,7 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
     scanned_docs = 0
     eval_dev_fim: list[dict[str, object]] = []
     eval_final_fim: list[dict[str, object]] = []
+    fim_main_aliases: list[list[object]] = []
     max_low_score_short_toks = max(0, target_short_train_tokens - target_high_score_tokens)
     filler_target = max(200_000, target_short_train_tokens // 4) if (cooldown_v2 and src_name in {"fineweb", "dclm"}) else 0
 
@@ -1405,7 +1406,7 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
                 ):
                     continue
                 digest, g_key = canonical_raw_cluster_key(
-                    text, url=url, repo_name=repo_name, is_code=is_code
+                    text, url=url, repo_name=repo_name, is_code=(src_name == "code")
                 )
                 split = route_v5_group_split(
                     g_key,
@@ -1531,6 +1532,13 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
                         if fim is not None:
                             if cooldown_v2 and rendered_token_ids_digest(fim.body_ids) in frozen_tokens:
                                 continue
+                            orig_fim_alias = (
+                                build_cd2_fim_main_alias(tok, text, digest.hex(), seed=seed)
+                                if (cooldown_v2 and not want_fim_eval)
+                                else None
+                            )
+                            if orig_fim_alias is not None and bytes.fromhex(str(orig_fim_alias[1])) in frozen_tokens:
+                                continue
                             if want_fim_eval:
                                 fim_r_dig = _emit(fim.body_ids, digest, g_key, split, "fim_psm")
                                 dest = eval_dev_fim if split == "dev" else eval_final_fim
@@ -1549,6 +1557,8 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
                                 )
                             else:
                                 _ = _emit(fim.body_ids, digest, g_key, "train", "fim_psm")
+                                if orig_fim_alias is not None:
+                                    fim_main_aliases.append(orig_fim_alias)
                                 tl = fim.total_labels_with_eod
                                 if tl <= 512:
                                     fim_main_toks += tl
@@ -1587,6 +1597,9 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
     fin_fim_path = stage_dir / "eval_final_fim.json"
     _ = atomic_write_json(dev_fim_path, eval_dev_fim, indent=0)
     _ = atomic_write_json(fin_fim_path, eval_final_fim, indent=0)
+    fim_aliases_path = stage_dir / "cd2_fim_main_aliases.json"
+    if cooldown_v2 and src_name == "code":
+        _ = atomic_write_json(fim_aliases_path, fim_main_aliases, indent=0)
     deficits: dict[str, list[int]] = {}
     for q_name, got_v, req_v in (
         ("train_tokens", train_toks, target_train_tokens),
@@ -1646,6 +1659,8 @@ def stage3_ingest_raw_shard(job: dict[str, object]) -> dict[str, object]:  # noq
         "eval_dev_fim.json": dev_fim_path,
         "eval_final_fim.json": fin_fim_path,
     }
+    if cooldown_v2 and src_name == "code":
+        raw_out_files["cd2_fim_main_aliases.json"] = fim_aliases_path
     receipt = write_stage_receipt(
         done_marker,
         build_spec_sha256=spec_sha,
@@ -3304,12 +3319,50 @@ def _verify_cd2_parent_artifacts(parent_dir: Path) -> tuple[dict[str, object], P
     return parent_raw, fw_idx_path, parent_main_blocks_sha
 
 
+def build_cd2_fim_main_alias(
+    tok: Tokenizer,
+    text: str,
+    parent_id_hex: str,
+    *,
+    seed: int = V5_SEED,
+) -> list[object] | None:
+    """Recompute the original `b01` main FIM identity (`seed=42`, 128..512 labels) for a CD2 code parent."""
+    orig = build_psm_fim_example(
+        tok, text, parent_id_hex, min_total_labels=128, max_total_labels=512, seed=seed
+    )
+    if orig is None or not orig.body_ids:
+        return None
+    orig_dig = rendered_token_ids_digest(orig.body_ids).hex()
+    return [parent_id_hex, orig_dig, len(orig.body_ids), int(orig.body_ids[0]), int(orig.body_ids[-1])]
+
+
+def load_cd2_fim_main_aliases(
+    code_stage_dirs: Sequence[Path],
+) -> dict[tuple[str, str], list[tuple[bytes, int, int, int]]]:
+    """Load per-parent historical `b01` main FIM span identities persisted by CD2 Stage 3 code shards."""
+    aliases: dict[tuple[str, str], list[tuple[bytes, int, int, int]]] = {}
+    for sdir in code_stage_dirs:
+        alias_path = sdir / "cd2_fim_main_aliases.json"
+        if not alias_path.is_file():
+            continue
+        rows = cast("list[list[object]]", json.loads(alias_path.read_text(encoding="utf-8")))
+        for row in rows:
+            pid_hex = str(row[0])
+            dig = bytes.fromhex(str(row[1]))
+            span_len = int(cast("int", row[2]))
+            first_tok = int(cast("int", row[3]))
+            last_tok = int(cast("int", row[4]))
+            aliases.setdefault(("code_psm", pid_hex), []).append((dig, span_len, first_tok, last_tok))
+    return aliases
+
+
 def reconstruct_parent_main_exposures(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     parent_dir: Path,
     candidates_by_source: Mapping[str, Sequence[PackableRecord]],
     *,
     expected_main_blocks_sha256: str | None = None,
     system_turn_prefix: Sequence[int] | None = None,
+    extra_parent_spans: Mapping[tuple[str, str], Sequence[tuple[bytes, int, int, int]]] | None = None,
     eod_id: int = EOD_ID,
     max_workers: int = 8,
 ) -> dict[tuple[str, str], int]:
@@ -3337,6 +3390,20 @@ def reconstruct_parent_main_exposures(  # noqa: PLR0912, PLR0913, PLR0914, PLR09
     valid_first_toks: set[int] = set()
     valid_last_toks: set[int] = set()
 
+    def _register_identity(
+        span_id: tuple[bytes, int, int, int],
+        parent_key: tuple[str, str],
+        seen_for_parent: set[bytes],
+    ) -> None:
+        dig, n, first_tok, last_tok = span_id
+        if n <= 0 or n > max_main_body_len or dig in seen_for_parent:
+            return
+        seen_for_parent.add(dig)
+        digest_to_parents.setdefault(dig, []).append(parent_key)
+        valid_lens.add(n)
+        valid_first_toks.add(first_tok)
+        valid_last_toks.add(last_tok)
+
     def _register_span(
         span_arr: NDArray[np.uint16],
         parent_key: tuple[str, str],
@@ -3345,15 +3412,12 @@ def reconstruct_parent_main_exposures(  # noqa: PLR0912, PLR0913, PLR0914, PLR09
         n = int(span_arr.size)
         if n <= 0 or n > max_main_body_len:
             return
-        dig = rendered_token_ids_digest(span_arr)
-        if dig in seen_for_parent:
-            return
-        seen_for_parent.add(dig)
-        digest_to_parents.setdefault(dig, []).append(parent_key)
-        valid_lens.add(n)
         span_mv = memoryview(np.ascontiguousarray(span_arr, dtype="<u2")).cast("B").cast("H")
-        valid_first_toks.add(span_mv[0])
-        valid_last_toks.add(span_mv[-1])
+        _register_identity(
+            (rendered_token_ids_digest(span_arr), n, span_mv[0], span_mv[-1]),
+            parent_key,
+            seen_for_parent,
+        )
 
     for src, recs in candidates_by_source.items():
         for rec in recs:
@@ -3365,6 +3429,9 @@ def reconstruct_parent_main_exposures(  # noqa: PLR0912, PLR0913, PLR0914, PLR09
                 first_ex = _extract_first_exchange_body_ids(body_arr, system_turn_prefix=system_turn_prefix)
                 if first_ex is not None:
                     _register_span(first_ex, pkey, seen_d)
+            if extra_parent_spans is not None:
+                for span_id in extra_parent_spans.get(pkey, ()):
+                    _register_identity(span_id, pkey, seen_d)
 
     if not digest_to_parents:
         return {}
@@ -3963,11 +4030,13 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
     # 3b. Reconstruct historical exposure ledger from parent `main/` binaries (`P1-1`).
     t_hist = time.perf_counter()
     parent_dir = Path(_REMOTE_DATA_MOUNT) / str(build_spec["parent_build"])
+    fim_main_aliases = load_cd2_fim_main_aliases(_raw_dirs("code"))
     historical_parent_uses = reconstruct_parent_main_exposures(
         parent_dir,
         ext_atomic,
         expected_main_blocks_sha256=parent_main_blocks_sha,
         system_turn_prefix=sys_turn_prefix,
+        extra_parent_spans=fim_main_aliases,
     )
     historical_seen_parents: set[tuple[str, str]] = {
         k for k, v in historical_parent_uses.items() if v > 0

@@ -270,6 +270,8 @@ py_test(
         "//src/aro/data:scaling_corpus",
         "//src/aro/data:sota_corpus",
         "//src/aro/data:v5_stage_helpers",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:modal_train",
         "//src/aro/train:posttrain_config",
         "//src/aro/train:posttrain_sandbox",
         "//src/aro/train:posttrain_worker",

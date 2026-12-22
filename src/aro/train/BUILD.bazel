@@ -184,6 +184,7 @@ py_library(
     deps = [
         ":distributed",
         ":distributed_worker",
+        ":modal_train",
         ":posttrain_config",
         ":posttrain_eval",
         ":posttrain_losses",
@@ -192,6 +193,7 @@ py_library(
         ":posttrain_runner",
         ":posttrain_sandbox",
         ":public_eval",
+        "//src/aro:geometry",
         "//src/aro:inference",
         "//src/aro:kernels",
         "//src/aro:nn_utils",

@@ -569,14 +569,16 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
             volume_probe=_StubReleaseProbe(tmp_path / "stub_low"),
         )
 
-    # Mid-stage bounded segment budget cap (Codex Round 3 #1): $35 Standard SFT with $10/seg stops after ONE call!
-    # After seg 1 spends $10, remaining 3 segs project $10 + 1.20 * $30 = $46 > $35 -> halts at $10!
+    # Mid-stage bounded segment budget cap (Codex Round 3 #1): $100 Standard SFT with $30/seg stops after ONE call!
+    # After seg 1 spends $30, remaining 3 segs project $30 + 1.20 * $90 = $138 > $100 -> halts at $30!
     ledger_mid = tmp_path / "ledger_mid.json"
     plan_mid_sft = resolve_plan(
         "standard",
-        PostTrainOverrides(stage="sft", sft_steps=512, parent="runs/base.pt", budget_usd=35.0),
+        PostTrainOverrides(
+            stage="sft", sft_steps=2048, parent="runs/base.pt", budget_usd=100.0, sft_budget_usd=100.0
+        ),
     )
-    fake_mid = _FakeExecutor(sft_seg_spend=10.0)
+    fake_mid = _FakeExecutor(sft_seg_spend=30.0)
     res_mid = execute_orchestration(
         plan_mid_sft,
         dry_run=False,
@@ -585,9 +587,9 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
         volume_probe=_StubReleaseProbe(tmp_path / "stub_mid"),
     )
     assert len(fake_mid.calls) == 1
-    assert [c[2] for c in fake_mid.calls] == [128]
-    assert "budget_exhausted_before_sft_seg_256" in str(res_mid.get("halted_reason", ""))
-    assert load_ledger(ledger_mid).spent_usd == pytest.approx(10.0)
+    assert [c[2] for c in fake_mid.calls] == [512]
+    assert "budget_exhausted_before_sft_seg_1024" in str(res_mid.get("halted_reason", ""))
+    assert load_ledger(ledger_mid).spent_usd == pytest.approx(30.0)
     assert load_ledger(ledger_mid).running_usd == pytest.approx(0.0)
 
     # Tiny $0.04 budget on 1-step Standard SFT CANNOT launch a 4xH100 3600s job (Round 3 #1)!
@@ -1230,7 +1232,7 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noq
     assert res_lite.get("halted_reason") is None
     assert [c[0] for c in fake_lite.calls] == [
         "calibrate",
-        *["sft"] * 8,
+        *["sft"] * 2,
         "eval",
         "pref",
         "eval",
@@ -1393,24 +1395,63 @@ def test_p1_3_locked_lite_192_campaign_completes_under_25_usd(tmp_path: Path) ->
     assert res["final_parent"] == "runs/rl.pt"
 
 
-def test_posttrain_worker_cuda_microbatch_and_chunk_defaults() -> None:
-    """CUDA post-training packs 8,192-token microbatches and 1,024-position readout chunks by default."""
+def test_posttrain_worker_cuda_microbatch_and_chunk_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CUDA post-training packs 16,384-token L<=2048 microbatches (8,192 for L>2048), 2,048 chunks, and portable compile cache."""
     import torch  # noqa: PLC0415
 
+    from aro.models.aro_lm import AROLanguageModel, AROLMConfig  # noqa: PLC0415
+    from aro.train import modal_train as mt_mod  # noqa: PLC0415
     from aro.train import posttrain_worker as pw  # noqa: PLC0415
 
     cuda_dev = torch.device("cuda")
     cpu_dev = torch.device("cpu")
-    assert pw._default_micro_windows(512, 128, cuda_dev, {}) == 16  # pyright: ignore[reportPrivateUsage]
-    assert pw._default_micro_windows(2048, 32, cuda_dev, {}) == 4  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_windows(512, 128, cuda_dev, {}) == 32  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_windows(2048, 32, cuda_dev, {}) == 8  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_windows(4096, 8, cuda_dev, {}) == 2  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_windows(8192, 4, cuda_dev, {}) == 1  # pyright: ignore[reportPrivateUsage]
     assert pw._default_micro_windows(512, 128, cpu_dev, {}) == 1  # pyright: ignore[reportPrivateUsage]
     assert pw._default_micro_windows(512, 128, cuda_dev, {"micro_batch_windows": 2}) == 2  # pyright: ignore[reportPrivateUsage]
-    assert pw._default_micro_pairs(2048, 32, cuda_dev, {}) == 4  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_pairs(2048, 32, cuda_dev, {}) == 8  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_micro_pairs(4096, 8, cuda_dev, {}) == 2  # pyright: ignore[reportPrivateUsage]
     assert pw._default_micro_pairs(2048, 32, cpu_dev, {}) == 1  # pyright: ignore[reportPrivateUsage]
     assert pw._default_micro_pairs(2048, 32, cuda_dev, {"micro_batch_pairs": 2}) == 2  # pyright: ignore[reportPrivateUsage]
-    assert pw._default_chunk_size(cuda_dev, {}) == 1024  # pyright: ignore[reportPrivateUsage]
+    assert pw._default_chunk_size(cuda_dev, {}) == 2048  # pyright: ignore[reportPrivateUsage]
     assert pw._default_chunk_size(cpu_dev, {}) == 256  # pyright: ignore[reportPrivateUsage]
     assert pw._default_chunk_size(cuda_dev, {"chunk_size": 512}) == 512  # pyright: ignore[reportPrivateUsage]
+
+    tiny_model = AROLanguageModel(
+        AROLMConfig(vocab_size=64, max_seq_len=32, n_layers=1, num_channels=2, spatial_dim=8, scalar_dim=16, n_heads=2)
+    )
+    events: list[str] = []
+
+    def _fake_compile() -> None:
+        events.append("compile")
+
+    def _fake_prewarm(b_len: int, _dev: torch.device, _dt: torch.dtype) -> None:
+        events.append(f"prewarm:{b_len}")
+
+    def _fake_save(d: Path, k: str) -> dict[str, object]:
+        events.append(f"save:{d.name}:{k.startswith('pt_sft_')}")
+        return {"saved": True}
+
+    monkeypatch.setattr(tiny_model, "compile_backbone_layers", _fake_compile)
+    monkeypatch.setattr(pw, "prewarm_static_geometry_cache", _fake_prewarm)
+    monkeypatch.setattr(mt_mod, "save_portable_compile_cache", _fake_save)
+    with pw._posttrain_compile_scope(  # pyright: ignore[reportPrivateUsage]
+        tiny_model,
+        stage="sft",
+        bucket_lens=(32, 32),
+        dev=cpu_dev,
+        payload={"use_compile": True},
+        output_root=tmp_path,
+        is_primary=True,
+    ):
+        pass
+    assert events == ["prewarm:32", "compile", "save:.compile_artifacts_strict:True"]
+    # Exercise activation-checkpointed backbone path (`checkpoint_layers=True` used for L>2048).
+    tiny_ids = torch.zeros((1, 8), dtype=torch.long)
+    pts_ckpt, _ = tiny_model._forward_points(tiny_ids, checkpoint_layers=True)  # pyright: ignore[reportPrivateUsage]
+    torch.autograd.backward(pts_ckpt.sum())
 
 
 def test_pending_eval_resume_does_not_double_count_stage_or_eval(tmp_path: Path) -> None:
@@ -1716,13 +1757,13 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
         "standard",
         PostTrainOverrides(
             stage="sft",
-            sft_steps=512,
+            sft_steps=2048,
             parent="runs/base.pt",
-            sft_budget_usd=35.0,
-            budget_usd=160.0,
+            sft_budget_usd=100.0,
+            budget_usd=200.0,
         ),
     )
-    fake_phase = _FakeExecutor(sft_seg_spend=10.0)
+    fake_phase = _FakeExecutor(sft_seg_spend=30.0)
     res_phase = execute_orchestration(
         plan_phase_cap,
         dry_run=False,
@@ -1731,10 +1772,10 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
         volume_probe=_StubReleaseProbe(tmp_path / "stub_phase"),
     )
     assert len(fake_phase.calls) == 1
-    assert "phase_budget_exhausted_before_sft_seg_256" in str(res_phase.get("halted_reason", ""))
+    assert "phase_budget_exhausted_before_sft_seg_1024" in str(res_phase.get("halted_reason", ""))
     reloaded = load_ledger(led_phase_path)
-    assert reloaded.spent_usd == pytest.approx(10.0)
-    assert reloaded.phase_spent("sft") == pytest.approx(10.0)
+    assert reloaded.spent_usd == pytest.approx(30.0)
+    assert reloaded.phase_spent("sft") == pytest.approx(30.0)
     assert reloaded.phase_spent("eval") == pytest.approx(0.0)
 
     # 5. Standalone `--stage long_extension` runs dynamically beyond the old 8-segment cap!
@@ -1819,6 +1860,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
             "lite",
             PostTrainOverrides(
                 stage="sft",
+                gpu="H100!",
                 build_id="pt_exact",
                 sft_scored_tokens=target_sc,
                 sft_batch_positions=4096,
@@ -1833,6 +1875,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
             "lite",
             PostTrainOverrides(
                 stage="sft",
+                gpu="H100!",
                 build_id="pt_exact",
                 sft_scored_tokens=target_sc,
                 sft_batch_positions=2048,
@@ -1851,6 +1894,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
                 "lite",
                 PostTrainOverrides(
                     stage="sft",
+                    gpu="H100!",
                     build_id="pt_exact",
                     sft_scored_tokens=man.buckets[2048].scored_tokens + 10_000,
                     sft_batch_positions=4096,
@@ -2386,7 +2430,7 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
         "max_seq_len": p_cal.max_seq_len,
         "parent_sha256": parent_sha,
         "build_id": "pt_cal_id",
-        "world_size": 1,
+        "world_size": p_cal.world_size,
         "batch_positions": 65_536,
         "lineage_sha256": p_cal.phase_canonical_sha256("calibrate"),
         "probes_executed": ["sft"],
@@ -2407,7 +2451,7 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
         ("parent_sha256", ""),
         ("parent_sha256", None),
         ("build_id", "wrong_build"),
-        ("world_size", 4),
+        ("world_size", 1),
         ("batch_positions", 32_768),
         ("probes_executed", "sft"),
         ("probes_executed", []),
@@ -2653,6 +2697,7 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         "lite",
         PostTrainOverrides(
             stage="sft",
+            gpu="H100!",
             eval_after="dev",
             build_id="pt_r3",
             sft_scored_tokens=target_sc,
@@ -2676,6 +2721,7 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         "lite",
         PostTrainOverrides(
             stage="rl",
+            gpu="H100!",
             build_id="pt_r3",
             sft_scored_tokens=target_sc,
             sft_batch_positions=2048,
@@ -2717,6 +2763,7 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
                 "lite",
                 PostTrainOverrides(
                     stage="sft",
+                    gpu="H100!",
                     build_id="pt_r3",
                     sft_steps=avail_batches + 1,
                     sft_batch_positions=2048,
@@ -2737,7 +2784,7 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
                     build_id="pt_r3",
                     pref="simpo",
                     pref_steps=1,
-                    pref_batch_pairs=2,
+                    pref_batch_pairs=4,
                     parent="runs/base.pt",
                 ),
             ),
@@ -2807,7 +2854,7 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         "max_seq_len": p_cal.max_seq_len,
         "parent_sha256": parent_sha,
         "build_id": "pt_r4_cal",
-        "world_size": 1,
+        "world_size": p_cal.world_size,
         "batch_positions": 65_536,
         "lineage_sha256": p_cal.phase_canonical_sha256("calibrate"),
         "probes_executed": ["sft"],
@@ -2866,6 +2913,7 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         "lite",
         PostTrainOverrides(
             stage="sft",
+            gpu="H100!",
             eval_after="dev",
             build_id="pt_r4",
             sft_scored_tokens=target_sc,
@@ -2887,6 +2935,7 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         "lite",
         PostTrainOverrides(
             stage="eval",
+            gpu="H100!",
             build_id="pt_r4",
             sft_scored_tokens=target_sc,
             sft_batch_positions=2048,
@@ -2926,6 +2975,7 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
             "lite",
             PostTrainOverrides(
                 stage=missing_stage,
+                gpu="H100!",
                 build_id="pt_r4",
                 sft_scored_tokens=target_sc,
                 sft_batch_positions=2048,

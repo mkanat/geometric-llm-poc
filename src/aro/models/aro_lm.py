@@ -680,7 +680,7 @@ class AROLanguageModel(nn.Module):
                 out_shape, device=ids.device, dtype=work_float_dtype(self.token_emb.dtype)
             )
 
-        pred_pts, frame = self._forward_points(ids, checkpoint_layers=int(ids.shape[1]) >= 1024)
+        pred_pts, frame = self._forward_points(ids, checkpoint_layers=int(ids.shape[1]) > 2048)
         if positions is None:
             sel_pts = pred_pts.reshape(batch * seq_len, self.cfg.num_channels, self.cfg.spatial_dim)
         elif positions.dtype == torch.bool:
@@ -770,7 +770,7 @@ class AROLanguageModel(nn.Module):
         if n_sel == 0:
             z = torch.zeros((0,), device=ids.device, dtype=work_float_dtype(self.token_emb.dtype))
             return z, z
-        pred_pts, frame = self._forward_points(ids, checkpoint_layers=int(ids.shape[1]) >= 1024)
+        pred_pts, frame = self._forward_points(ids, checkpoint_layers=int(ids.shape[1]) > 2048)
         with torch.no_grad():
             ref_pts, ref_frame = ref_model._forward_points(ids)
         sel_pts = pred_pts[mask]

@@ -37,7 +37,7 @@ def test_presets_match_post_training_table_exact() -> None:
     """Lite, Standard, and Max presets match upgraded SFT targets, per-phase budgets, and explicit job pricing."""
     lite = resolve_plan("lite")
     est_lite = estimate(lite)
-    assert lite.world_size == 1
+    assert (lite.gpu, lite.world_size) == ("H100:4", 4)
     assert lite.sft_scored_tokens == 33_554_432
     assert lite.sft_steps == 1_024
     assert lite.sft_packed_positions == 67_108_864
@@ -441,11 +441,11 @@ def test_p1_3_locked_plan_dev_screen_pricing() -> None:
     """Standalone `ScheduledJob('eval', 'eval')` on a locked plan prices a dev screen, not locked eval."""
     locked_192 = resolve_plan(
         "lite",
-        PostTrainOverrides(sft_steps=192, eval_panel="locked", budget_usd=25.0),
+        PostTrainOverrides(sft_steps=192, eval_panel="locked", budget_usd=30.0),
     )
     dev_192 = resolve_plan(
         "lite",
-        PostTrainOverrides(sft_steps=192, eval_panel="dev", budget_usd=25.0),
+        PostTrainOverrides(sft_steps=192, eval_panel="dev", budget_usd=30.0),
     )
     dev_screen_on_locked = estimate(locked_192, jobs=(ScheduledJob("eval", "eval"),), include_cpu_build=False)
     dev_screen_on_dev = estimate(dev_192, jobs=(ScheduledJob("eval", "eval"),), include_cpu_build=False)
@@ -457,11 +457,11 @@ def test_p1_3_locked_plan_dev_screen_pricing() -> None:
     assert locked_panel_est.expected_compute_usd > dev_screen_on_locked.expected_compute_usd
     assert locked_panel_est.cpu_sandbox.usd == pytest.approx(0.25)
 
-    # Full-plan (`jobs=None`) prices locked evaluation and still admits 192-step Lite under $25.
+    # Full-plan (`jobs=None`) prices locked evaluation and still admits 192-step Lite under $30.
     full_locked = estimate(locked_192)
     full_dev = estimate(dev_192)
     assert full_locked.eval.usd > full_dev.eval.usd
-    assert full_locked.reserved_usd < 25.0
+    assert full_locked.reserved_usd < 30.0
     assert admit(locked_192).admitted
 
 

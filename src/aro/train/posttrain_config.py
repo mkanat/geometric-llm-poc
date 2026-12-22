@@ -699,8 +699,8 @@ def _base_preset(tier: PostTrainTier) -> PostTrainSpec:
         return PostTrainSpec(
             tier="lite",
             stage="all",
-            gpu="H100!",
-            world_size=1,
+            gpu="H100:4",
+            world_size=4,
             max_seq_len=2048,
             long_extension="off",
             extension_resume=None,

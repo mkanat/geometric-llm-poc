@@ -63,6 +63,7 @@ from aro.data.scaling_corpus import (
     token_id_byte_table,
     token_utf8_byte_lengths,
 )
+from aro.geometry import prewarm_static_geometry_cache
 from aro.inference import StaticInferenceSession
 from aro.kernels import fast_hopper_mode, hopper_fp8_mode
 from aro.nn_utils import backward_loss, highest_precision_scope, module_device
@@ -73,6 +74,10 @@ from aro.train.distributed import (
     broadcast_module_params,
 )
 from aro.train.distributed_worker import torchrun_process_group
+from aro.train.modal_train import (
+    portable_compile_cache_scope_for_tag,
+    posttrain_compile_workload_tag,
+)
 from aro.train.posttrain_config import (
     LOCKED_EVAL_CASES_PER_DOMAIN,
     MODAL_CPU_MEM_4C_16G_USD_PER_HOUR,
@@ -452,8 +457,9 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913, PLR0914
     return cache, header
 
 
-_CUDA_DEFAULT_MICROBATCH_TOKENS = 8_192
-_CUDA_DEFAULT_CHUNK_SIZE = 1_024
+_CUDA_DEFAULT_MICROBATCH_TOKENS = 16_384
+_CUDA_LONG_MICROBATCH_TOKENS = 8_192
+_CUDA_DEFAULT_CHUNK_SIZE = 2_048
 
 
 @contextmanager
@@ -465,13 +471,54 @@ def _cuda_fast_train_ctx(dev: torch.device, *, fp8: bool = True) -> Generator[No
         yield
 
 
+@contextmanager
+def _posttrain_compile_scope(  # noqa: PLR0913
+    model: AROLanguageModel,
+    *,
+    stage: str,
+    bucket_lens: Sequence[int],
+    dev: torch.device,
+    payload: dict[str, object],
+    output_root: Path,
+    is_primary: bool,
+) -> Generator[None]:
+    """Restore/save portable Inductor cache, prewarm geometry, compile backbone layers, and enter CUDA train ctx."""
+    use_compile = bool(payload.get("use_compile", dev.type == "cuda"))
+    fp8 = str(payload.get("sft_fp8", "off")) == "safe"
+    uniq_lens = sorted(set(bucket_lens))
+    max_len = max(uniq_lens, default=model.cfg.max_seq_len)
+    mb_tokens = _CUDA_DEFAULT_MICROBATCH_TOKENS if max_len <= 2048 else _CUDA_LONG_MICROBATCH_TOKENS
+    tag = posttrain_compile_workload_tag(
+        stage,
+        asdict(model.cfg),
+        dtype=str(model.token_emb.dtype),
+        fp8=fp8,
+        bucket_lens=uniq_lens,
+        microbatch_tokens=mb_tokens,
+    )
+    with portable_compile_cache_scope_for_tag(
+        tag,
+        use_compile=use_compile,
+        output_root=output_root,
+        dev=dev,
+        save_on_miss=is_primary,
+    ):
+        if use_compile:
+            for b_len in uniq_lens:
+                prewarm_static_geometry_cache(b_len, dev, model.token_emb.dtype)
+            model.compile_backbone_layers()
+        with _cuda_fast_train_ctx(dev, fp8=fp8):
+            yield
+
+
 def _default_micro_windows(
     bucket_len: int, local_windows: int, dev: torch.device, payload: dict[str, object]
 ) -> int:
     if "micro_batch_windows" in payload:
         return max(1, min(local_windows, int(str(payload["micro_batch_windows"]))))
     if dev.type == "cuda":
-        return max(1, min(local_windows, _CUDA_DEFAULT_MICROBATCH_TOKENS // max(1, bucket_len)))
+        budget = _CUDA_DEFAULT_MICROBATCH_TOKENS if bucket_len <= 2048 else _CUDA_LONG_MICROBATCH_TOKENS
+        return max(1, min(local_windows, budget // max(1, bucket_len)))
     return 1
 
 
@@ -481,7 +528,8 @@ def _default_micro_pairs(
     if "micro_batch_pairs" in payload:
         return max(1, min(local_pairs, int(str(payload["micro_batch_pairs"]))))
     if dev.type == "cuda":
-        return max(1, min(local_pairs, _CUDA_DEFAULT_MICROBATCH_TOKENS // max(1, slot_len)))
+        budget = _CUDA_DEFAULT_MICROBATCH_TOKENS if slot_len <= 2048 else _CUDA_LONG_MICROBATCH_TOKENS
+        return max(1, min(local_pairs, budget // max(1, slot_len)))
     return 1
 
 
@@ -579,7 +627,15 @@ def _run_sft_stage(  # noqa: PLR0913
         checkpoint_interval_s=float(str(payload.get("checkpoint_interval_s", 600.0))),
         hourly_usd_rate=_hourly_rate_from_payload(payload, ctx.world_size, device_type),
     )
-    with _cuda_fast_train_ctx(dev, fp8=str(payload.get("sft_fp8", "off")) == "safe"):
+    with _posttrain_compile_scope(
+        model,
+        stage="sft",
+        bucket_lens=[b_len for b_len, _ in schedule],
+        dev=dev,
+        payload=payload,
+        output_root=output_root,
+        is_primary=ctx.is_primary,
+    ):
         res = run_stage(
             model,
             run_cfg,
@@ -706,7 +762,15 @@ def _run_pref_stage(  # noqa: PLR0913
         checkpoint_interval_s=float(str(payload.get("checkpoint_interval_s", 600.0))),
         hourly_usd_rate=_hourly_rate_from_payload(payload, ctx.world_size, device_type),
     )
-    with _cuda_fast_train_ctx(dev, fp8=str(payload.get("sft_fp8", "off")) == "safe"):
+    with _posttrain_compile_scope(
+        model,
+        stage="pref",
+        bucket_lens=(manifest.pref_slot_len,),
+        dev=dev,
+        payload=payload,
+        output_root=output_root,
+        is_primary=ctx.is_primary,
+    ):
         res = run_stage(
             model,
             run_cfg,
@@ -1107,7 +1171,6 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     timed_iters = int(str(payload.get("calibrate_timed_iters", 20 if enforce_c8 else 2)))
     calibrate_for = cast("CalibrateForMode", str(payload.get("calibrate_for", "all")))
     sft_fp8_mode = str(payload.get("sft_fp8", "off"))
-    use_fp8 = sft_fp8_mode == "safe"
     pref_mode = str(payload.get("pref_mode", "simpo"))
     plan_pref_pairs = int(str(payload.get("pref_pairs", manifest.pref_pairs)))
     has_pref = manifest.pref_pairs > 0 and plan_pref_pairs > 0 and pref_mode != "off"
@@ -1143,10 +1206,17 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 role_pairs_lr_scale=float(str(payload.get("role_pairs_lr_scale", 1.0))),
             ),
         )
-        with _cuda_fast_train_ctx(dev, fp8=use_fp8):
-            for b_len in sorted(manifest.buckets):
-                if b_len > probe_model.cfg.max_seq_len:
-                    continue
+        sft_probe_lens = [b_len for b_len in sorted(manifest.buckets) if b_len <= probe_model.cfg.max_seq_len]
+        with _posttrain_compile_scope(
+            probe_model,
+            stage="sft",
+            bucket_lens=sft_probe_lens,
+            dev=dev,
+            payload=payload,
+            output_root=output_root,
+            is_primary=ctx.is_primary,
+        ):
+            for b_len in sft_probe_lens:
                 if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
                     truncated = True
                     break
@@ -1218,7 +1288,15 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             )
             px_d, py_d = px.to(dev), py.to(dev)
             cm_d, rm_d = cm.to(dev), rm.to(dev)
-            with _cuda_fast_train_ctx(dev, fp8=use_fp8):
+            with _posttrain_compile_scope(
+                pref_probe_model,
+                stage="pref",
+                bucket_lens=(manifest.pref_slot_len,),
+                dev=dev,
+                payload=payload,
+                output_root=output_root,
+                is_primary=ctx.is_primary,
+            ):
                 pref_probe_model.zero_grad(set_to_none=True)
                 lp_pw = pref_probe_model.forward_action_log_probs(px_d, py_d, None, chunk_size=cal_chunk_size)
                 pw_mask = (cm_d | rm_d).to(lp_pw.dtype)
@@ -1406,6 +1484,7 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "gpu": str(payload.get("gpu", "H100!")),
         "calibrate_for": calibrate_for,
         "sft_fp8": sft_fp8_mode,
+        "use_compile": bool(payload.get("use_compile", dev.type == "cuda")),
         "parent_sha256": parent_sha256,
         "build_id": manifest.build_id,
         "world_size": ctx.world_size,

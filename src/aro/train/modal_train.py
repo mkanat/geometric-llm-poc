@@ -105,6 +105,7 @@ _COMPILED_SOURCE_RELPATHS: tuple[str, ...] = (
     "nn_utils.py",
     "train/posttrain_losses.py",
     "train/posttrain_runner.py",
+    "train/posttrain_worker.py",
     "train/train_lm.py",
 )
 
@@ -130,13 +131,7 @@ def _compiled_code_fingerprint() -> str:
     return h.hexdigest()[:16]
 
 
-def compile_cache_key_for_spec(
-    spec: ScalingJobSpec,
-    dev: torch.device,
-    *,
-    libdevice_sha: str = "none",
-) -> str:
-    """Compute the portable compile-cache key for `spec` (including code fingerprint, `fp8_mode`, and local GA)."""
+def _spec_compile_workload_tag(spec: ScalingJobSpec) -> str:
     local_accum = spec.grad_accum_steps // max(1, spec.world_size)
     cfg_sig = hashlib.sha256(
         json.dumps(
@@ -154,7 +149,17 @@ def compile_cache_key_for_spec(
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()[:12]
-    return portable_compile_cache_key(f"seg_{cfg_sig}", dev, libdevice_sha=libdevice_sha)
+    return f"seg_{cfg_sig}"
+
+
+def compile_cache_key_for_spec(
+    spec: ScalingJobSpec,
+    dev: torch.device,
+    *,
+    libdevice_sha: str = "none",
+) -> str:
+    """Compute the portable compile-cache key for `spec` (including code fingerprint, `fp8_mode`, and local GA)."""
+    return portable_compile_cache_key(_spec_compile_workload_tag(spec), dev, libdevice_sha=libdevice_sha)
 
 
 def save_portable_compile_cache(artifact_dir: Path, cache_key: str) -> dict[str, object]:
@@ -199,6 +204,59 @@ def load_portable_compile_cache(artifact_dir: Path, cache_key: str) -> dict[str,
     }
 
 
+def posttrain_compile_workload_tag(  # noqa: PLR0913
+    stage: str,
+    model_cfg: dict[str, object],
+    *,
+    dtype: str,
+    fp8: bool,
+    bucket_lens: Sequence[int],
+    microbatch_tokens: int,
+) -> str:
+    """Build a deterministic portable compile-cache workload tag for compiled post-training stages."""
+    cfg_sig = hashlib.sha256(
+        json.dumps(
+            {
+                "stage": stage,
+                "cfg": model_cfg,
+                "dtype": dtype,
+                "fp8": fp8,
+                "bucket_lens": sorted(set(bucket_lens)),
+                "microbatch_tokens": microbatch_tokens,
+                "code_sha": _compiled_code_fingerprint(),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"pt_{stage}_{cfg_sig}"
+
+
+@contextmanager
+def portable_compile_cache_scope_for_tag(
+    workload_tag: str,
+    *,
+    use_compile: bool,
+    output_root: Path,
+    dev: torch.device,
+    save_on_miss: bool = True,
+) -> Generator[None]:
+    """Configure Triton libdevice, restore a tagged portable compile cache if present, and export on miss."""
+    _, lib_sha = configure_triton_libdevice()
+    artifact_dir = output_root / ".compile_artifacts_strict"
+    cache_key: str | None = None
+    cache_loaded = False
+    if use_compile:
+        cache_key = portable_compile_cache_key(workload_tag, dev, libdevice_sha=lib_sha)
+        cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        if succeeded and save_on_miss and cache_key is not None and not cache_loaded:
+            _ = save_portable_compile_cache(artifact_dir, cache_key)
+
+
 @contextmanager
 def portable_compile_cache_scope(
     spec: ScalingJobSpec,
@@ -208,21 +266,15 @@ def portable_compile_cache_scope(
     save_on_miss: bool = True,
 ) -> Generator[None]:
     """Configure Triton libdevice, restore portable compile cache if present, and export on miss."""
-    _, lib_sha = configure_triton_libdevice()
-    artifact_dir = output_root / ".compile_artifacts_strict"
-    cache_key: str | None = None
-    cache_loaded = False
-    if spec.use_compile:
-        dev = resolve_device(device)
-        cache_key = compile_cache_key_for_spec(spec, dev, libdevice_sha=lib_sha)
-        cache_loaded = bool(load_portable_compile_cache(artifact_dir, cache_key)["loaded"])
-    succeeded = False
-    try:
+    dev = resolve_device(device) if spec.use_compile else torch.device("cpu")
+    with portable_compile_cache_scope_for_tag(
+        _spec_compile_workload_tag(spec),
+        use_compile=spec.use_compile,
+        output_root=output_root,
+        dev=dev,
+        save_on_miss=save_on_miss,
+    ):
         yield
-        succeeded = True
-    finally:
-        if succeeded and save_on_miss and cache_key is not None and not cache_loaded:
-            _ = save_portable_compile_cache(artifact_dir, cache_key)
 
 
 def build_modal_image(extra_pip: Sequence[str] = ()) -> modal.Image:

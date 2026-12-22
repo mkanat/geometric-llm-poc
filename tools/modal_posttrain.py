@@ -694,9 +694,10 @@ def _compute_segment_timeout_and_liability(  # noqa: PLR0913
     headroom_after_downstream = max(0.0, avail_usd - downstream_reserved_usd)
     rate_per_s = (gpu_hourly_rate_usd(gpu) * world_size) / 3600.0
     min_viable_usd = (MIN_SEGMENT_TIMEOUT_SECONDS + DEFAULT_SHUTDOWN_MARGIN_SECONDS) * rate_per_s + sandbox_allowance_usd
+    preferred_floor_usd = (300 + DEFAULT_SHUTDOWN_MARGIN_SECONDS) * rate_per_s + sandbox_allowance_usd
     target_alloc = max(
-        min_viable_usd,
-        seg_est_usd * 1.50 + DEFAULT_SHUTDOWN_MARGIN_SECONDS * rate_per_s + sandbox_allowance_usd,
+        preferred_floor_usd,
+        seg_est_usd * 2.00 + DEFAULT_SHUTDOWN_MARGIN_SECONDS * rate_per_s + sandbox_allowance_usd,
     )
     seg_alloc = min(avail_usd, max(min_viable_usd, min(headroom_after_downstream, target_alloc)))
     timeout_s = affordable_timeout_seconds(

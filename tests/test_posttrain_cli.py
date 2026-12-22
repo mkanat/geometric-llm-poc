@@ -510,14 +510,14 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     with pytest.raises(ValueError, match="rl_max_new_tokens"):
         _ = resolve_plan("lite", PostTrainOverrides(max_new_tokens=1900))
 
-    # Round 4 P0-2: 1-step Standard SFT against $20 ceiling MUST authorize segment-scoped timeout (< 300s, NOT 3600s!)
-    # and reserve the exact authorized liability in `running_usd`!
+    # Round 4 P0-2: 1-step Standard SFT against $20 ceiling MUST authorize segment-scoped timeout (<= 300s, NOT 3600s!)
+    # while leaving >= 180s stop_deadline_s past container startup/checkpoint load.
     ledger_1step = tmp_path / "ledger_1step.json"
     plan_1step = resolve_plan("standard", PostTrainOverrides(stage="sft", sft_steps=1, parent="runs/base.pt", budget_usd=20.0))
     fake_1step = _FakeExecutor(sft_seg_spend=0.05)
     _ = execute_orchestration(plan_1step, dry_run=False, ledger_path=ledger_1step, executor=fake_1step)
-    assert int(str(fake_1step.call_details[0]["timeout_s"])) <= 120
-    assert fake_1step.call_details[0]["stop_deadline_s"] is not None
+    assert int(str(fake_1step.call_details[0]["timeout_s"])) <= 300
+    assert int(str(fake_1step.call_details[0]["stop_deadline_s"])) >= 180
 
     # Round 4 P1-4: rejected standalone comparative eval MUST return accepted baseline (NOT rejected candidate!),
     # and score-only eval (no baseline) returns `score_only=True, final_parent=None`!

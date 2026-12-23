@@ -160,7 +160,7 @@ def pyright_test(name, deps = [], srcs = [], **kwargs):
             ":" + name + "_sources",
             "//:pyproject.toml",
             "//tools:basedpyright_cli",
-        ],
+        ] + kwargs.pop("data", []),
         deps = [
             ":" + name + "_deps",
             "//tools:runfiles",

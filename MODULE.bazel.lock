@@ -410,9 +410,10 @@
     "@@rules_lean+//lean:lake.bzl%lake": {
       "general": {
         "bzlTransitiveDigest": "S09RiAoob5WBh3LeYsbePbTxLR//yHPgxSzHI1Ry+os=",
-        "usagesDigest": "C7QzYLRWVIgr8vchdsi/RHge1rPVpSDCYaNzPCvz2FM=",
+        "usagesDigest": "pCzf2Jjh9KJJ8w4mG2GewsvPBIr4Zi7wL5IV75Kbb4k=",
         "recordedInputs": [
-          "FILE:@@//space/lean-toolchain 32041a819f6cae66777e74d0192fe085aca70cf6933c88130ce8a5a15166341e"
+          "REPO_MAPPING:,space_ai +http_archive+space_ai",
+          "FILE:@@+http_archive+space_ai//space/lean-toolchain 32041a819f6cae66777e74d0192fe085aca70cf6933c88130ce8a5a15166341e"
         ],
         "generatedRepoSpecs": {
           "lean_dist_4_37_0": {
@@ -424,9 +425,9 @@
           "space_lean": {
             "repoRuleId": "@@rules_lean+//lean:lake.bzl%lake_workspace",
             "attributes": {
-              "lean_toolchain": "@@//space:lean-toolchain",
-              "lakefile": "@@//space:lakefile.toml",
-              "lake_manifest": "@@//space:lake-manifest.json",
+              "lean_toolchain": "@@+http_archive+space_ai//space:lean-toolchain",
+              "lakefile": "@@+http_archive+space_ai//space:lakefile.toml",
+              "lake_manifest": "@@+http_archive+space_ai//space:lake-manifest.json",
               "allow_source_build": false,
               "cache_roots": [],
               "olean_cache": "",

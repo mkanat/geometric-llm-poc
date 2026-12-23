@@ -162,25 +162,34 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
 
         app = modal.App.lookup(self._app_name, create_if_missing=True)
         img = modal.Image.debian_slim(python_version="3.15").run_commands("id nobody")
-        sb = modal.Sandbox.create(
-            app=app,
-            image=img,
-            cpu=(1.0, 1.0),
-            memory=(512, 512),
-            timeout=SANDBOX_OUTER_TTL_SECONDS,
-            block_network=True,
-        )
-        try:
-            return self._exec_in_sandbox(sb, payload_bytes, timeout_s)
-        except Exception as exc:  # noqa: BLE001
-            return SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error=str(exc))
-        finally:
-            sb.terminate()
+        last_res = SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error="sandbox_not_run")
+        for attempt in range(2):
+            sb = modal.Sandbox.create(
+                app=app,
+                image=img,
+                cpu=(1.0, 1.0),
+                memory=(512, 512),
+                timeout=SANDBOX_OUTER_TTL_SECONDS,
+                block_network=True,
+            )
+            try:
+                last_res = self._exec_in_sandbox(sb, payload_bytes, timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                last_res = SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error=str(exc))
+            finally:
+                sb.terminate()
+            transient_startup_blip = last_res.infra_error is not None or (
+                last_res.exit_code == -1 and not last_res.stdout
+            )
+            if not transient_startup_blip or attempt == 1:
+                return last_res
+        return last_res
 
     def _exec_in_sandbox(
         self, sb: modal.Sandbox, payload_bytes: bytes, timeout_s: float
     ) -> SandboxRawResult:
-        exec_timeout = max(1, min(SANDBOX_OUTER_TTL_SECONDS, math.ceil(timeout_s)))
+        # Child enforces `timeout_s` via SIGALRM; add 2s headroom for Modal `su` + Python startup handshake.
+        exec_timeout = max(5, min(SANDBOX_OUTER_TTL_SECONDS, math.ceil(timeout_s) + 2))
         proc = sb.exec(*build_modal_exec_command(self._child_src), timeout=exec_timeout, text=False)
         proc.stdin.write(payload_bytes)
         proc.stdin.write_eof()

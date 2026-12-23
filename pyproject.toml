@@ -98,7 +98,7 @@ extend-select = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["aro", "observer", "space", "tests", "tools"]
+known-first-party = ["aro", "experiments", "observer", "space", "tests", "tools"]
 required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.flake8-type-checking]

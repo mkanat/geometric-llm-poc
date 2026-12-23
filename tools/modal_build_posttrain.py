@@ -18,9 +18,10 @@ import math
 import random
 import time
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import modal
 
@@ -93,6 +94,12 @@ if TYPE_CHECKING:
     from aro.data.posttrain_data import PostTrainManifest
     from aro.data.posttrain_sources import PreferencePair
 
+    class _ParquetBatchProto(Protocol):
+        def to_pylist(self) -> list[dict[str, object]]: ...
+
+    class _ParquetFileProto(Protocol):
+        def iter_batches(self, *, batch_size: int) -> Iterable[_ParquetBatchProto]: ...
+
 type BuildTier = Literal["lite", "standard", "max"]
 type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
 
@@ -100,6 +107,15 @@ type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
 CPU_USD_PER_HOUR = 0.316512
 MIN_PRODUCTION_UTILIZATION = 0.90
 DEFAULT_V5_FIREWALL_RELPATH = "scaling_v5/sota_v5_21b/b01/firewall_bin"
+DEFAULT_HF_CACHE_RELPATH = "posttrain/hf_cache"
+HF_CACHE_MAX_SHARDS: dict[str, int] = {
+    # Giant multi-million-row repos: 8 shards (~625K OpenCodeInstruct / ~85K OpenThoughts3 rows) gives >10x Max headroom.
+    "opencodeinstruct": 8,
+    "openthoughts3": 8,
+}
+_HF_META_JSON_NAMES: frozenset[str] = frozenset(
+    {"dataset_infos.json", "dataset_dict.json", "state.json", "config.json"}
+)
 
 
 def _tier_requirements(tier: BuildTier) -> dict[str, int]:
@@ -214,10 +230,61 @@ app = modal.App("aro-posttrain-build")
 _cpu_image = (
     modal.Image.debian_slim(python_version="3.15")
     .uv_pip_install("numpy", "tokenizers>=0.23.3,<1.0", "datasets", "pyarrow", "torch==2.16.0")
+    .env({"HF_HUB_DOWNLOAD_TIMEOUT": "120", "HF_HUB_ETAG_TIMEOUT": "60"})
     .add_local_python_source("aro")
 )
+_hf_secret = modal.Secret.from_name("huggingface-secret")
 _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=True, version=2)
 _runs_vol = modal.Volume.from_name(mt.RUNS_VOLUME_NAME, create_if_missing=True, version=2)
+
+
+def select_hf_source_files(
+    spec: SourceSpec,
+    repo_files: Sequence[str],
+    *,
+    max_shards: int | None = None,
+) -> tuple[Literal["parquet", "json"], list[str]]:
+    """Select deterministic Parquet or JSON/JSONL data files in `repo_files` matching `spec`."""
+    data_files: list[str] = []
+    for path in sorted(repo_files):
+        low = path.lower()
+        name = Path(path).name.lower()
+        if low.endswith(".parquet") or (low.endswith((".jsonl", ".json")) and name not in _HF_META_JSON_NAMES):
+            data_files.append(path)
+
+    if spec.hf_config:
+        cfg_matches = [p for p in data_files if spec.hf_config in Path(p).parts[:-1]]
+        if cfg_matches:
+            data_files = cfg_matches
+
+    split_prefix = f"{spec.hf_split}-"
+    split_dot = f"{spec.hf_split}."
+    split_matches = [
+        p
+        for p in data_files
+        if Path(p).name.startswith(split_prefix)
+        or Path(p).name.startswith(split_dot)
+        or Path(p).stem == spec.hf_split
+    ]
+    if split_matches:
+        data_files = split_matches
+
+    pq_files = [p for p in data_files if p.lower().endswith(".parquet")]
+    if pq_files:
+        fmt: Literal["parquet", "json"] = "parquet"
+        chosen = pq_files
+    else:
+        json_files = [p for p in data_files if p.lower().endswith((".jsonl", ".json"))]
+        if not json_files:
+            raise ValueError(
+                f"No parquet/json files matched source {spec.name!r} "
+                + f"(repo={spec.hf_repo!r}, config={spec.hf_config!r}, split={spec.hf_split!r})"
+            )
+        fmt = "json"
+        chosen = json_files
+    if max_shards is not None and max_shards > 0:
+        chosen = chosen[:max_shards]
+    return fmt, chosen
 
 
 def _load_hf_stream(spec: SourceSpec) -> Iterable[Mapping[str, object]]:  # pragma: no cover - live HF network
@@ -230,6 +297,54 @@ def _load_hf_stream(spec: SourceSpec) -> Iterable[Mapping[str, object]]:  # prag
         revision=spec.hf_revision,
         streaming=True,
     )
+
+
+def _iter_local_cached_rows(fmt: str, local_files: Sequence[Path]) -> Iterator[Mapping[str, object]]:
+    """Stream dicts directly from local Parquet or JSON/JSONL mirror files with zero network or `datasets` overhead."""
+    if fmt == "parquet":
+        pq_mod = importlib.import_module("pyarrow.parquet")
+        pf_cls = cast("Callable[[Path], _ParquetFileProto]", pq_mod.ParquetFile)
+        for path in local_files:
+            pf = pf_cls(path)
+            for batch in pf.iter_batches(batch_size=1024):
+                yield from batch.to_pylist()
+        return
+
+    for path in local_files:
+        with path.open("r", encoding="utf-8") as fh:
+            first_ch = ""
+            while True:
+                ch = fh.read(1)
+                if not ch or not ch.isspace():
+                    first_ch = ch
+                    break
+            _ = fh.seek(0)
+            if first_ch == "[":
+                yield from cast("list[dict[str, object]]", json.load(fh))
+            else:
+                for line in fh:
+                    if line.strip():
+                        yield cast("dict[str, object]", json.loads(line))
+
+
+def _make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
+    """Return a `DatasetLoader` reading completed local volume mirrors offline-first, else live HF."""
+    if hf_cache_dir is None:
+        return _load_hf_stream
+
+    def _loader(spec: SourceSpec) -> Iterable[Mapping[str, object]]:
+        src_dir = hf_cache_dir / spec.name / spec.hf_revision
+        marker = src_dir / "COMPLETE.json"
+        if marker.is_file():
+            meta = cast("dict[str, object]", json.loads(marker.read_text(encoding="utf-8")))
+            fmt = str(meta["format"])
+            rel_files = [str(f) for f in cast("list[object]", meta["files"])]
+            local_files = [src_dir / f for f in rel_files]
+            if local_files and all(p.is_file() for p in local_files):
+                return _iter_local_cached_rows(fmt, local_files)
+        return _load_hf_stream(spec)
+
+    return _loader
 
 
 def _first_exchange_conv(conv: ChatConversation) -> ChatConversation | None:
@@ -1858,10 +1973,108 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     image=_cpu_image,
     cpu=4.0,
     memory=16384,
+    timeout=3600,
+    retries=0,
+    min_containers=0,
+    scaledown_window=2,
+    secrets=[_hf_secret],
+    volumes={mt.REMOTE_DATA_MOUNT: _data_vol},
+)
+def run_modal_cache_hf(  # noqa: PLR0914  # pragma: no cover - Modal remote HF mirror
+    source_names: list[str] | None = None,
+    force: bool = False,  # noqa: FBT001, FBT002
+) -> dict[str, object]:
+    """Mirror pinned post-training HF dataset shards onto `aro-data:/posttrain/hf_cache` once for offline builds."""
+    _data_vol.reload()
+    hf_hub = importlib.import_module("huggingface_hub")
+    list_files_fn = cast("Callable[..., Sequence[str]]", hf_hub.list_repo_files)
+    dl_fn = cast("Callable[..., str]", hf_hub.hf_hub_download)
+    cache_root = Path(mt.REMOTE_DATA_MOUNT) / DEFAULT_HF_CACHE_RELPATH
+    names = list(POSTTRAIN_SOURCES.keys()) if source_names is None else list(source_names)
+    t_all = time.perf_counter()
+    results: dict[str, dict[str, object]] = {}
+
+    for name in names:
+        spec = POSTTRAIN_SOURCES[name]
+        src_dir = cache_root / spec.name / spec.hf_revision
+        marker = src_dir / "COMPLETE.json"
+        if marker.is_file() and not force:
+            existing = cast("dict[str, object]", json.loads(marker.read_text(encoding="utf-8")))
+            results[name] = {
+                "cached": True,
+                "reused": True,
+                "format": existing.get("format"),
+                "num_files": len(cast("list[object]", existing.get("files", []))),
+            }
+            print(f"[hf_cache] reuse {name} ({results[name]['num_files']} files)", flush=True)  # noqa: T201
+            continue
+
+        t0 = time.perf_counter()
+        repo_files = list(list_files_fn(spec.hf_repo, repo_type="dataset", revision=spec.hf_revision))
+        fmt, chosen = select_hf_source_files(spec, repo_files, max_shards=HF_CACHE_MAX_SHARDS.get(name))
+        src_dir.mkdir(parents=True, exist_ok=True)
+
+        def _download_one(rel_path: str, *, _spec: SourceSpec = spec, _dir: Path = src_dir) -> int:
+            local_path = Path(
+                dl_fn(
+                    repo_id=_spec.hf_repo,
+                    filename=rel_path,
+                    repo_type="dataset",
+                    revision=_spec.hf_revision,
+                    local_dir=str(_dir),
+                )
+            )
+            return local_path.stat().st_size
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            sizes = list(pool.map(_download_one, chosen))
+
+        total_bytes = sum(sizes)
+        _ = atomic_write_json(
+            marker,
+            {
+                "source": spec.name,
+                "hf_repo": spec.hf_repo,
+                "hf_config": spec.hf_config,
+                "hf_split": spec.hf_split,
+                "hf_revision": spec.hf_revision,
+                "format": fmt,
+                "files": chosen,
+                "total_bytes": total_bytes,
+            },
+        )
+        _data_vol.commit()
+        elapsed = round(time.perf_counter() - t0, 2)
+        results[name] = {
+            "cached": True,
+            "reused": False,
+            "format": fmt,
+            "num_files": len(chosen),
+            "total_mb": round(total_bytes / (1024 * 1024), 2),
+            "elapsed_s": elapsed,
+        }
+        print(  # noqa: T201
+            f"[hf_cache] cached {name}: {len(chosen)} {fmt} files, "
+            + f"{results[name]['total_mb']} MiB in {elapsed}s",
+            flush=True,
+        )
+
+    return {
+        "cache_root": str(cache_root),
+        "elapsed_s": round(time.perf_counter() - t_all, 2),
+        "sources": results,
+    }
+
+
+@app.function(
+    image=_cpu_image,
+    cpu=4.0,
+    memory=16384,
     timeout=7200,
     retries=0,
     min_containers=0,
     scaledown_window=2,
+    secrets=[_hf_secret],
     volumes={
         mt.REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
         mt.REMOTE_RUNS_MOUNT: _runs_vol,
@@ -1880,9 +2093,11 @@ def run_modal_build(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal remot
     local_seed_offset: int = 0,
 ) -> dict[str, object]:
     """Execute CPU-only post-training build on Modal with reload-before-check and two-phase commit -> reload -> verify -> complete."""
+    _data_vol.reload()
     _runs_vol.reload()
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_relpath
     fw_dir = Path(mt.REMOTE_DATA_MOUNT) / firewall_relpath
+    hf_cache_dir = Path(mt.REMOTE_DATA_MOUNT) / DEFAULT_HF_CACHE_RELPATH
     runs_root = Path(mt.REMOTE_RUNS_MOUNT)
 
     def _commit_and_reload() -> None:
@@ -1900,6 +2115,7 @@ def run_modal_build(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal remot
         local_seed_offset=local_seed_offset,
         is_fixture=is_fixture,
         include_long_buckets=include_long_buckets,
+        hf_loader=_make_cached_hf_loader(hf_cache_dir),
         sft_scored_tokens=sft_scored_tokens,
         pref_pairs=pref_pairs,
         pre_publish_hook=_commit_and_reload,
@@ -1920,8 +2136,14 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
     sft_scored_tokens: int | None = None,
     pref_pairs: int | None = None,
     local_seed_offset: int = 0,
+    cache_hf: bool = False,  # noqa: FBT001, FBT002
+    force_cache: bool = False,  # noqa: FBT001, FBT002
 ) -> None:
-    """Trigger the CPU-only Modal post-training data build."""
+    """Trigger the CPU-only Modal post-training HF cache mirror and/or data build."""
+    if cache_hf:
+        cache_res = run_modal_cache_hf.remote(force=force_cache)
+        print(json.dumps(cache_res, indent=2, sort_keys=True))  # noqa: T201
+        return
     res = run_modal_build.remote(
         cast("BuildTier", tier),
         build_id,

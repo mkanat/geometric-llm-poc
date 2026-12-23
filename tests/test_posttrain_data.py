@@ -3283,3 +3283,53 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
     g_miss = make_grounded(300, tok, 256, variant="missing", split="train")
     assert g_miss.reference_conversation is not None
     assert g_miss.reference_conversation.turns[-1].think is None
+
+
+def test_hf_cache_file_selection_and_offline_loader(tmp_path: Path) -> None:
+    """`select_hf_source_files` matches all HF repo layouts and `_make_cached_hf_loader` reads locally."""
+    import json  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+    from aro.data.posttrain_sources import POSTTRAIN_SOURCES  # noqa: PLC0415
+
+    fmt_st, files_st = mbp.select_hf_source_files(
+        POSTTRAIN_SOURCES["smoltalk2_everyday"],
+        [
+            "README.md",
+            "SFT/smoltalk_smollm3_everyday_conversations_no_think-00000-of-00001.parquet",
+            "Mid/OpenThoughts3_1.2M-00000-of-00113.parquet",
+        ],
+    )
+    assert fmt_st == "parquet"
+    assert files_st == ["SFT/smoltalk_smollm3_everyday_conversations_no_think-00000-of-00001.parquet"]
+
+    fmt_oc, files_oc = mbp.select_hf_source_files(
+        POSTTRAIN_SOURCES["opencodeinstruct"],
+        [f"data/train-{i:05d}-of-00064.parquet" for i in range(12)],
+        max_shards=mbp.HF_CACHE_MAX_SHARDS["opencodeinstruct"],
+    )
+    assert fmt_oc == "parquet"
+    assert len(files_oc) == 8
+
+    fmt_mg, files_mg = mbp.select_hf_source_files(
+        POSTTRAIN_SOURCES["magicoder_oss"],
+        ["README.md", "dataset_infos.json", "data-oss_instruct-decontaminated.jsonl"],
+    )
+    assert fmt_mg == "json"
+    assert files_mg == ["data-oss_instruct-decontaminated.jsonl"]
+
+    with pytest.raises(ValueError, match="No parquet/json files matched"):
+        _ = mbp.select_hf_source_files(POSTTRAIN_SOURCES["magicoder_oss"], ["README.md"])
+
+    # Verify offline loader reads completed local mirror without network.
+    spec = POSTTRAIN_SOURCES["magicoder_oss"]
+    src_dir = tmp_path / spec.name / spec.hf_revision
+    src_dir.mkdir(parents=True)
+    _ = (src_dir / "sample.jsonl").write_text('{"problem": "p1", "solution": "s1"}\n', encoding="utf-8")
+    _ = (src_dir / "COMPLETE.json").write_text(
+        json.dumps({"format": "json", "files": ["sample.jsonl"]}),
+        encoding="utf-8",
+    )
+    loader = mbp._make_cached_hf_loader(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    rows = list(loader(spec))
+    assert rows == [{"problem": "p1", "solution": "s1"}]

@@ -1601,6 +1601,10 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             for src_list in SFT_V2_HF_SOURCE_SHARES.values():
                 for src_name, total_share in src_list:
                     scored_targets[src_name] = max(1, round(target_total_scored * total_share))
+            if max_bucket <= 2048 and "openthoughts3" in scored_targets:
+                # Most OpenThoughts3 traces exceed L=2048; shift its 1.5% reasoning share to L=2048-friendly SmolTalk2 think.
+                ot_tok = scored_targets.pop("openthoughts3")
+                scored_targets["smoltalk2_system_think"] = scored_targets.get("smoltalk2_system_think", 0) + ot_tok
             mag_py_target = max(1, round(target_total_scored * SFT_V2_MAGICODER_PYTHON_SHARE))
             mag_non_py_target = max(1, round(target_total_scored * SFT_V2_MAGICODER_NON_PYTHON_SHARE))
 

@@ -1120,7 +1120,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
         grad_clip=float(str(payload.get("grad_clip", 1.0))),
         policy_cfg=PolicyLossConfig(kl_coeff=kl_coeff, action_budget_h=max_new_tokens),
         max_replay_ratio_err=float(str(payload.get("max_replay_ratio_err", 1.0e-2))),
-        replay_microbatch_size=int(str(payload.get("replay_microbatch_size", 8 if dev.type == "cuda" else 2))),
+        replay_microbatch_size=int(str(payload.get("replay_microbatch_size", 2))),
         save_every_batches=int(str(payload.get("save_every_batches", 8))),
         chunk_size=_default_chunk_size(dev, payload),
         parent_sha256=parent_sha256,

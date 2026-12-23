@@ -27,8 +27,6 @@ import modal
 from aro.data.chat_format import (
     ChatConversation,
     ChatTurn,
-    ToolCall,
-    ToolResponse,
     adapt_openthoughts_row,
     adapt_smoltalk2_row,
     adapt_synth_apigen_row,
@@ -92,7 +90,6 @@ if TYPE_CHECKING:
 
     from tokenizers import Tokenizer
 
-    from aro.data.chat_format import JsonValue
     from aro.data.posttrain_data import PostTrainManifest
     from aro.data.posttrain_sources import PreferencePair
 
@@ -168,7 +165,7 @@ SFT_V2_HF_SOURCE_SHARES: dict[str, tuple[tuple[str, float], ...]] = {
         ("smoltalk2_multiturn_think", 0.025),
         ("smoltalk2_system_think", 0.060),
     ),
-    "math": (("openmathinstruct2", 0.116),),
+    "math": (("openmathinstruct2", 0.100),),
     "tools": (
         ("smoltalk2_smolagents", 0.0006),
         ("smoltalk2_hermes", 0.0084),
@@ -184,7 +181,7 @@ SFT_V2_MAGICODER_NON_PYTHON_SHARE = 0.085
 SFT_V2_LOCAL_SHARES: dict[str, float] = {
     "chat": 0.010,
     "code": 0.004,
-    "math": 0.004,
+    "math": 0.020,
     "tools": 0.0300,
     "grounded": 0.007,
 }
@@ -366,6 +363,53 @@ def _wrong_math_answer(expected_answer: str, idx: int) -> str:
     return str(int(expected_answer) + delta)
 
 
+def _make_local_tools_pref_candidate(
+    sub_idx: int,
+    seed: int,
+    tok: Tokenizer,
+    pref_slot_len: int,
+) -> PreferencePair | None:
+    w = make_tool_world(seed + 250_000 + sub_idx, turns=4, split="train")
+    ref_conv = make_tool_world_reference_conversation(w)
+    prompt_turns = ref_conv.turns[:-1]
+    chosen = ref_conv.turns[-1]
+    if sub_idx % 2 == 0:
+        delta = max(1, w.backup_handling_fee) * (1 if (sub_idx // 2) % 2 == 0 else -1)
+        wrong_total = max(1, w.expected_final_total + delta)
+        wrong_within = wrong_total <= w.budget_limit
+    else:
+        wrong_total = w.expected_final_total
+        wrong_within = not w.within_budget
+    wrong_cmp = "<=" if wrong_within else ">"
+    wrong_tail = (
+        f"Total = {wrong_total}. Compare {wrong_total} {wrong_cmp} {w.budget_limit} -> "
+        f"within_budget = {'true' if wrong_within else 'false'}."
+    )
+    wrong_json = json.dumps(
+        {
+            "total_cost": wrong_total,
+            "within_budget": wrong_within,
+            "warehouse": w.backup_warehouse,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if chosen.think is not None:
+        head, sep, _ = chosen.think.rpartition("Total = ")
+        wrong_think: str | None = f"{head}{wrong_tail}" if sep else chosen.think
+    else:
+        wrong_think = None
+    return build_validated_preference_pair(
+        prompt_turns,
+        chosen,
+        ChatTurn(role="assistant", content=wrong_json, think=wrong_think),
+        source="local_verified_tools",
+        score_gap=4.0,
+        tok=tok,
+        max_slot_len=pref_slot_len,
+    )
+
+
 def _make_local_pref_candidate(  # noqa: PLR0914
     domain: Literal["code", "math", "tools", "grounded"],
     sub_idx: int,
@@ -403,9 +447,11 @@ def _make_local_pref_candidate(  # noqa: PLR0914
         exp_ans = str(m_task.private_key["expected_answer"])
         wrong_ans = _wrong_math_answer(exp_ans, sub_idx)
         wrong_content = chosen.content.replace(f"\\boxed{{{exp_ans}}}", f"\\boxed{{{wrong_ans}}}")
-        wrong_think = (
-            chosen.think.replace(exp_ans, wrong_ans) if chosen.think is not None else None
-        )
+        if chosen.think is not None:
+            head, sep, tail = chosen.think.rpartition(exp_ans)
+            wrong_think: str | None = f"{head}{wrong_ans}{tail}" if sep else chosen.think
+        else:
+            wrong_think = None
         return build_validated_preference_pair(
             m_task.prompt_turns,
             chosen,
@@ -416,72 +462,7 @@ def _make_local_pref_candidate(  # noqa: PLR0914
             max_slot_len=pref_slot_len,
         )
     if domain == "tools":
-        w = make_tool_world(seed + 250_000 + sub_idx, turns=4, split="train")
-        quote_tool = w.tools[-1]
-        call_args: dict[str, JsonValue] = {"warehouse": w.backup_warehouse, "quantity": w.quantity}
-        prompt_turns = (
-            ChatTurn(
-                role="system",
-                content="Use the shipment tool and report the exact total cost and budget status as JSON.",
-                tools=(quote_tool,),
-            ),
-            ChatTurn(
-                role="user",
-                content=(
-                    f"Order {w.quantity} units of {w.sku} at {w.unit_price} credits/unit from warehouse "
-                    f"{w.backup_warehouse}. Budget limit: {w.budget_limit} credits. "
-                    'Reply with JSON {"total_cost": <int>, "within_budget": <bool>, "warehouse": <str>}.'
-                ),
-            ),
-            ChatTurn(
-                role="assistant",
-                content="",
-                tool_calls=(ToolCall(id="c0", name=quote_tool.name, arguments=call_args),),
-            ),
-            ChatTurn(
-                role="tool",
-                tool_responses=(
-                    ToolResponse(
-                        id="c0",
-                        name=quote_tool.name,
-                        content={
-                            "warehouse": w.backup_warehouse,
-                            "quantity": w.quantity,
-                            "shipping_cost": w.quantity * w.shipping_per_unit,
-                            "handling_fee": w.backup_handling_fee,
-                        },
-                    ),
-                ),
-            ),
-        )
-        chosen_json = json.dumps(
-            {
-                "total_cost": w.expected_final_total,
-                "within_budget": w.within_budget,
-                "warehouse": w.backup_warehouse,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        wrong_total = w.expected_final_total - max(1, w.backup_handling_fee)
-        wrong_json = json.dumps(
-            {
-                "total_cost": wrong_total,
-                "within_budget": not w.within_budget,
-                "warehouse": w.primary_warehouse,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        return build_validated_preference_pair(
-            prompt_turns,
-            ChatTurn(role="assistant", content=chosen_json),
-            ChatTurn(role="assistant", content=wrong_json),
-            source="local_verified_tools",
-            score_gap=4.0,
-            tok=tok,
-            max_slot_len=pref_slot_len,
-        )
+        return _make_local_tools_pref_candidate(sub_idx, seed, tok, pref_slot_len)
     g_var = _GROUNDED_VARIANTS[sub_idx % 4]
     g_task = make_grounded(seed + 350_000 + sub_idx, tok, 420, variant=g_var, split="train")
     if g_task.reference_conversation is None:
@@ -492,17 +473,24 @@ def _make_local_pref_candidate(  # noqa: PLR0914
             {"answer": 420 + (sub_idx % 97), "evidence_ids": ["DOC-10", "DOC-11"]},
             separators=(",", ":"),
         )
+        wrong_think_g: str | None = None
     else:
         exp_val = int(str(g_task.private_key["answer"]))
+        wrong_val = exp_val + 17 + (sub_idx % 29)
         ev_ids = [str(x) for x in cast("list[object]", g_task.private_key["evidence_ids"])]
         wrong_json = json.dumps(
-            {"answer": exp_val + 17 + (sub_idx % 29), "evidence_ids": ev_ids},
+            {"answer": wrong_val, "evidence_ids": ev_ids},
             separators=(",", ":"),
+        )
+        wrong_think_g = (
+            chosen.think.replace(f"Total = {exp_val}.", f"Total = {wrong_val}.")
+            if chosen.think is not None
+            else None
         )
     return build_validated_preference_pair(
         g_task.prompt_turns,
         chosen,
-        ChatTurn(role="assistant", content=wrong_json),
+        ChatTurn(role="assistant", content=wrong_json, think=wrong_think_g),
         source="local_verified_grounded",
         score_gap=4.0,
         tok=tok,
@@ -725,7 +713,7 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_chat"
         elif domain == "math":
-            tsk = make_math(seed + seed_base + idx, level=(idx % 3) + 1, request_think=False, split="train")
+            tsk = make_math(seed + seed_base + idx, level=(idx % 3) + 1, request_think=(idx % 2 == 1), split="train")
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_math"
         elif domain == "code":
@@ -1435,6 +1423,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     benchmark_firewall_dir: Path | None = None,
     require_firewall: bool = False,
     seed: int = 42,
+    local_seed_offset: int = 0,
     local_count_per_domain: int | None = None,
     is_fixture: bool = False,
     include_long_buckets: bool = False,
@@ -1557,10 +1546,11 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
     use_scored_sft = not is_fixture and hf_rows_per_source is None and (hf_loader is not None or not extra_rows)
 
+    local_seed = seed + local_seed_offset
     local_rows = build_local_seed_rows(
         tok,
         tier=tier,
-        seed=seed,
+        seed=local_seed,
         count_per_domain=(0 if use_scored_sft and local_count_per_domain is None else local_count_per_domain),
         include_long_buckets=include_long_buckets,
     )
@@ -1620,7 +1610,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 tok,
                 domain="code",
                 target_scored_tokens=local_code_budget,
-                seed=seed,
+                seed=local_seed,
                 max_bucket=max_bucket,
                 use_long=use_long,
                 firewall=fw,
@@ -1659,7 +1649,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     tok,
                     domain=dom_name,
                     target_scored_tokens=local_budget,
-                    seed=seed,
+                    seed=local_seed,
                     max_bucket=max_bucket,
                     use_long=use_long,
                     firewall=fw,
@@ -1703,7 +1693,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         local_pairs = build_local_preference_pairs(
             tok,
             target_pairs=local_pair_target,
-            seed=seed,
+            seed=local_seed,
             firewall=fw,
             excluded_fingerprints=combined_exclusions,
             seen_sft_prompt_fps=sft_fps,
@@ -1883,6 +1873,7 @@ def run_modal_build(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal remot
     include_long_buckets: bool = False,  # noqa: FBT001, FBT002
     sft_scored_tokens: int | None = None,
     pref_pairs: int | None = None,
+    local_seed_offset: int = 0,
 ) -> dict[str, object]:
     """Execute CPU-only post-training build on Modal with reload-before-check and two-phase commit -> reload -> verify -> complete."""
     _runs_vol.reload()
@@ -1902,6 +1893,7 @@ def run_modal_build(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal remot
         benchmark_firewall_dir=fw_dir,
         require_firewall=not is_fixture,
         seed=seed,
+        local_seed_offset=local_seed_offset,
         is_fixture=is_fixture,
         include_long_buckets=include_long_buckets,
         sft_scored_tokens=sft_scored_tokens,
@@ -1923,6 +1915,7 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
     include_long_buckets: bool = False,  # noqa: FBT001, FBT002
     sft_scored_tokens: int | None = None,
     pref_pairs: int | None = None,
+    local_seed_offset: int = 0,
 ) -> None:
     """Trigger the CPU-only Modal post-training data build."""
     res = run_modal_build.remote(
@@ -1935,5 +1928,6 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
         include_long_buckets,
         sft_scored_tokens,
         pref_pairs,
+        local_seed_offset,
     )
     print(json.dumps(res, indent=2, sort_keys=True))  # noqa: T201

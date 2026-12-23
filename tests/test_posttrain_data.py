@@ -571,7 +571,7 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     out = tmp_path / "verify_checks"
     man = build_shards(
         [row],
-        PostTrainBuildRecipe("b", buckets=(128,), firewall_fingerprints=frozenset({fw_fp})),
+        PostTrainBuildRecipe("b", buckets=(256,), firewall_fingerprints=frozenset({fw_fp})),
         tok,
         out,
         pairs=[fw_pair, big_pair, ok_pair],
@@ -582,18 +582,18 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     assert man.pref_pairs == 1
 
     with pytest.raises(ValueError, match="rank="):
-        _ = read_batch(out, step=0, rank=2, world_size=2, bucket_len=128)
+        _ = read_batch(out, step=0, rank=2, world_size=2, bucket_len=256)
     with pytest.raises(ValueError, match="step"):
-        _ = read_batch(out, step=-1, rank=0, world_size=1, bucket_len=128)
+        _ = read_batch(out, step=-1, rank=0, world_size=1, bucket_len=256)
     with pytest.raises(ValueError, match="rank="):
         _ = read_pref_batch(out, step=0, rank=2, world_size=2, slot_len=128)
     # Round 4 P1-12: undersized shards refuse silent wrap when allow_wrap=False, and long_fraction > 0 refuses short-only builds!
     with pytest.raises(ValueError, match="Undersized SFT bucket"):
-        _ = read_batch(out, step=5, rank=0, world_size=1, bucket_len=128, allow_wrap=False)
+        _ = read_batch(out, step=5, rank=0, world_size=1, bucket_len=256, allow_wrap=False)
     with pytest.raises(ValueError, match="Undersized preference shard"):
         _ = read_pref_batch(out, step=5, rank=0, world_size=1, slot_len=128, allow_wrap=False)
     with pytest.raises(ValueError, match="requires occupied >=4096"):
-        _ = plan_bucket_schedule(man, total_steps=4, batch_positions=128, world_size=1, long_fraction=0.125)
+        _ = plan_bucket_schedule(man, total_steps=4, batch_positions=256, world_size=1, long_fraction=0.125)
     # Round 4 P2-1: multi-turn preference pair (shared user/assistant/user history + 2 distinct final answers) passes verify_build!
     mt_pair = adapt_pair(
         {
@@ -627,17 +627,17 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
         _ = verify_build(out)
     _ = (out / "pref_L128" / "ids.bin").write_bytes(p_orig)
 
-    m_orig = (out / "sft_L128" / "meta.jsonl").read_bytes()
-    _ = (out / "sft_L128" / "meta.jsonl").write_bytes(b"bad")
+    m_orig = (out / "sft_L256" / "meta.jsonl").read_bytes()
+    _ = (out / "sft_L256" / "meta.jsonl").write_bytes(b"bad")
     with pytest.raises(ValueError, match=r"Corrupt meta\.jsonl"):
         _ = verify_build(out)
-    _ = (out / "sft_L128" / "meta.jsonl").write_bytes(m_orig)
+    _ = (out / "sft_L256" / "meta.jsonl").write_bytes(m_orig)
 
-    i_orig = (out / "sft_L128" / "ids.bin").read_bytes()
-    _ = (out / "sft_L128" / "ids.bin").write_bytes(b"bad")
+    i_orig = (out / "sft_L256" / "ids.bin").read_bytes()
+    _ = (out / "sft_L256" / "ids.bin").write_bytes(b"bad")
     with pytest.raises(ValueError, match=r"Corrupt ids\.bin"):
         _ = verify_build(out)
-    _ = (out / "sft_L128" / "ids.bin").write_bytes(i_orig)
+    _ = (out / "sft_L256" / "ids.bin").write_bytes(i_orig)
 
     _ = (out / "manifest.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="manifest_sha256 mismatch"):
@@ -645,7 +645,7 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
 
     # Build without preference pairs and verify empty-window / semantic corruption guards.
     no_pref = tmp_path / "no_pref"
-    man_np = build_shards([row], PostTrainBuildRecipe("np", buckets=(128,)), tok, no_pref)
+    man_np = build_shards([row], PostTrainBuildRecipe("np", buckets=(256,)), tok, no_pref)
     assert man_np.pref_pairs == 0
     assert verify_build(no_pref).pref_pairs == 0
     assert pack_windows([], 16) == []
@@ -674,7 +674,7 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     import numpy as np  # noqa: PLC0415
 
     sem_dir = tmp_path / "pref_sem"
-    _ = build_shards([row], PostTrainBuildRecipe("s", buckets=(128,)), tok, sem_dir, pairs=[ok_pair], pref_slot_len=128)
+    _ = build_shards([row], PostTrainBuildRecipe("s", buckets=(256,)), tok, sem_dir, pairs=[ok_pair], pref_slot_len=128)
 
     def _rehash_pref() -> None:
         mp = sem_dir / "manifest.json"
@@ -730,7 +730,7 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     assert verify_build(sem_dir).pref_pairs == 1
 
     # SFT semantic guards: leading EOD missing, scored PAD/EOD, and scored count mismatch.
-    s_dir = sem_dir / "sft_L128"
+    s_dir = sem_dir / "sft_L256"
     s_ids_orig = (s_dir / "ids.bin").read_bytes()
     s_mask_orig = (s_dir / "mask.bin").read_bytes()
 
@@ -738,8 +738,8 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
         mp = sem_dir / "manifest.json"
         m_obj = cast("dict[str, object]", json.loads(mp.read_text(encoding="utf-8")))
         b_map = cast("dict[str, dict[str, object]]", m_obj["buckets"])
-        b_map["128"]["ids_sha256"] = hashlib.sha256((s_dir / "ids.bin").read_bytes()).hexdigest()
-        b_map["128"]["mask_sha256"] = hashlib.sha256((s_dir / "mask.bin").read_bytes()).hexdigest()
+        b_map["256"]["ids_sha256"] = hashlib.sha256((s_dir / "ids.bin").read_bytes()).hexdigest()
+        b_map["256"]["mask_sha256"] = hashlib.sha256((s_dir / "mask.bin").read_bytes()).hexdigest()
         _ = mp.write_text(json.dumps(m_obj), encoding="utf-8")
         _ = (sem_dir / "COMPLETE.json").write_text(
             json.dumps({"build_id": str(m_obj["build_id"]), "manifest_sha256": hashlib.sha256(mp.read_bytes()).hexdigest()}),
@@ -924,7 +924,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         orca_n = round(total_req * 0.25)
         local_need = total_req - uf_n - orca_n
         local_pairs = build_local_preference_pairs(
-            tok, target_pairs=local_need, seed=42, excluded_fingerprints=excls
+            tok, target_pairs=local_need, seed=42, pref_slot_len=4096, excluded_fingerprints=excls
         )
         assert len(local_pairs) == local_need, f"{tier_name} fell short: {len(local_pairs)} < {local_need}"
         src_set = {p.source for p in local_pairs}
@@ -934,6 +934,9 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             "local_verified_tools",
             "local_verified_grounded",
         }
+        # Numeric grounding preference pairs survive matching think-mode validation (not just abstentions!).
+        grounded_pairs = [p for p in local_pairs if p.source == "local_verified_grounded"]
+        assert any(p.chosen_conversation.turns[-1].think is not None for p in grounded_pairs)
         assert len({p.pair_id for p in local_pairs}) == local_need
         assert uf_n + orca_n + len(local_pairs) == total_req
 
@@ -1282,7 +1285,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         out_root=tmp_path,
         is_fixture=False,
         hf_loader=_sft_v2_hf,
-        sft_scored_tokens=8_000,
+        sft_scored_tokens=32_000,
         pref_pairs=16,
         eval_exclusion_cases=4,
     )
@@ -1298,7 +1301,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     assert scored_man.concise_python_scored_tokens / float(scored_man.python_scored_tokens) >= 0.25
     assert scored_man.think_scored_tokens > 0
     assert scored_man.pref_pairs == 16
-    assert scored_rec["sft_scored_tokens_target"] == 8_000
+    assert scored_rec["sft_scored_tokens_target"] == 32_000
     assert float(str(scored_rec["concise_python_share"])) >= 0.25
 
 
@@ -1316,7 +1319,7 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
     from aro.train.posttrain_config import resolve_plan  # noqa: PLC0415
 
     assert sum(mbp.TARGET_SFT_DOMAIN_SHARES.values()) == pytest.approx(1.0)
-    assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) == pytest.approx(0.055)
+    assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) == pytest.approx(0.071)
     assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) <= mbp.MAX_LOCAL_SCORED_SHARE
     assert mbp.MAX_LOCAL_CODE_EXAMPLES == 2_500
     for dom, target in mbp.TARGET_SFT_DOMAIN_SHARES.items():
@@ -2182,7 +2185,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         out_root=tmp_path,
         is_fixture=False,
         hf_loader=_sft_only_hf,
-        sft_scored_tokens=16_000,
+        sft_scored_tokens=32_000,
         pref_pairs=0,
         eval_exclusion_cases=4,
     )
@@ -3206,11 +3209,14 @@ def test_round3_kv_chat_rejects_swapped_owner_zone() -> None:
 
 
 def test_round3_string_transform_buggy_always_raises_type_error() -> None:
-    """`string_transform` buggy script raises TypeError across hundreds of seeds (including Lite 43 and Max 42)."""
+    """`string_transform` debug turns raise TypeError or SyntaxError with non-empty `<think>` diagnoses."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
     from aro.data.posttrain_tasks import make_python_tool_task  # noqa: PLC0415
 
     checked_st = 0
+    saw_type_err = False
+    saw_syntax_err = False
+    saw_two_fail = False
     for seed in (*range(1, 300), 42, 43, 5_000_000 + mbp.EXPANDED_PYTHON_TOOL_SEED_OFFSET + 43 * 10_000):
         for split in ("train", "dev", "locked"):
             tsk = make_python_tool_task(seed, split=split, include_debug_turn=True)
@@ -3218,8 +3224,62 @@ def test_round3_string_transform_buggy_always_raises_type_error() -> None:
                 continue
             checked_st += 1
             assert tsk.reference_conversation is not None
-            buggy_code = str(tsk.reference_conversation.turns[2].tool_calls[0].arguments["code"])
+            turns = tsk.reference_conversation.turns
+            if len(turns) == 9:
+                saw_two_fail = True
+            buggy_code = str(turns[2].tool_calls[0].arguments["code"])
+            # Next assistant turn always carries a concrete `<think>` diagnosis before re-running!
+            assert turns[4].think is not None
+            assert turns[4].think.strip()
             ns: dict[str, object] = {}
-            with pytest.raises(TypeError):
+            with pytest.raises((TypeError, SyntaxError)) as exc_info:
                 exec(buggy_code, ns, ns)  # noqa: S102
+            if isinstance(exc_info.value, TypeError):
+                saw_type_err = True
+            else:
+                saw_syntax_err = True
     assert checked_st >= 150
+    assert saw_type_err
+    assert saw_syntax_err
+    assert saw_two_fail
+
+
+def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
+    """Math (levels 1-3), warehouse finals (4/8 calls), and numeric grounding emit step-by-step `<think>` traces."""
+    from aro.data.posttrain_tasks import (  # noqa: PLC0415
+        make_grounded,
+        make_math,
+        make_tool_world,
+        make_tool_world_reference_conversation,
+    )
+
+    tok = _tiny_v5_tokenizer()
+    for lvl in (1, 2, 3):
+        t = make_math(100 + lvl, level=lvl, request_think=False, split="train")
+        assert t.private_key["require_think"] is False
+        assert t.reference_conversation is not None
+        asst = t.reference_conversation.turns[-1]
+        assert asst.think is not None
+        assert str(t.private_key["expected_answer"]) in asst.think
+
+    for n_turns in (4, 6, 8):
+        w = make_tool_world(200 + n_turns, turns=n_turns, split="train")
+        conv = make_tool_world_reference_conversation(w)
+        final_turn = conv.turns[-1]
+        assert final_turn.think is not None
+        assert f"Total = {w.expected_final_total}." in final_turn.think
+        assert f"within_budget = {'true' if w.within_budget else 'false'}." in final_turn.think
+        if w.tariff_fee > 0:
+            assert f"Add tariff {w.tariff_fee}:" in final_turn.think
+        if w.carrier_fee > 0:
+            assert f"Add carrier {w.carrier_fee}:" in final_turn.think
+
+    for g_var in ("normal", "swapped", "reordered"):
+        g = make_grounded(300, tok, 256, variant=g_var, split="train")
+        assert g.reference_conversation is not None
+        asst = g.reference_conversation.turns[-1]
+        assert asst.think is not None
+        assert f"Total = {g.private_key['answer']}." in asst.think
+    g_miss = make_grounded(300, tok, 256, variant="missing", split="train")
+    assert g_miss.reference_conversation is not None
+    assert g_miss.reference_conversation.turns[-1].think is None

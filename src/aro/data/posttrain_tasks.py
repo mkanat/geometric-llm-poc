@@ -77,6 +77,39 @@ def _rng_for(tag: str, seed: int) -> random.Random:
 # ---------------------------------------------------------------------------
 
 
+def _mul_by_place(n: int, factor: int) -> str:
+    """Decompose `n * factor` left-to-right into single-digit/power-of-10 place-value products."""
+    if n < 10 or factor in {0, 1, 10, 100}:
+        return f"{n} * {factor} = {n * factor}"
+    parts: list[int] = []
+    place = 1
+    rem = n
+    while rem > 0:
+        d = rem % 10
+        if d:
+            parts.append(d * place)
+        rem //= 10
+        place *= 10
+    parts.reverse()
+    if len(parts) <= 1:
+        return f"{n} * {factor} = {n * factor}"
+    terms = ", ".join(f"{p} * {factor} = {p * factor}" for p in parts)
+    sum_expr = " + ".join(str(p * factor) for p in parts)
+    return f"{terms}; {sum_expr} = {n * factor}"
+
+
+def _decompose_product(a: int, b: int) -> str:
+    """Decompose `a * b` left-to-right into easy partial products shared across math, tools, and grounding."""
+    hi, lo = (a, b) if a >= b else (b, a)
+    if lo < 10 or lo % 10 == 0:
+        return _mul_by_place(hi, lo)
+    tens = (lo // 10) * 10
+    ones = lo % 10
+    p_tens = hi * tens
+    p_ones = hi * ones
+    return f"{_mul_by_place(hi, tens)}; {_mul_by_place(hi, ones)}; {p_tens} + {p_ones} = {a * b}"
+
+
 def make_math(  # noqa: PLR0914
     seed: int,
     level: int = 1,
@@ -110,9 +143,10 @@ def make_math(  # noqa: PLR0914
             canon = f"math1:{lo_f}:{hi_f}:{c}"
             if _split_bucket(canon) == split:
                 break
-        ans = a * b - c
+        prod = a * b
+        ans = prod - c
         prompt = f"Compute {a} * {b} - {c}.{think_instr}"
-        think_body = f"{a} * {b} = {a * b}. Subtracting {c} gives {ans}."
+        think_body = f"{_decompose_product(a, b)}. {prod} - {c} = {ans}."
         answer_str = str(ans)
         sol_text = f"The result is \\boxed{{{answer_str}}}."
         answer_format = "integer"
@@ -132,7 +166,20 @@ def make_math(  # noqa: PLR0914
         frac = f1 + f2
         prompt = f"Express {n1}/{d1} + {n2}/{d2} as a reduced fraction or integer.{think_instr}"
         answer_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
-        think_body = f"Common denominator {d1 * d2}: ({n1 * d2} + {n2 * d1})/{d1 * d2} reduces to {answer_str}."
+        c1, c2 = n1 * d2, n2 * d1
+        num, den = c1 + c2, d1 * d2
+        g_red = math.gcd(num, den)
+        if g_red > 1:
+            red_step = (
+                f"gcd({num}, {den}) = {g_red}, so {num}/{g_red} = {frac.numerator}, "
+                f"{den}/{g_red} = {frac.denominator}, giving {answer_str}."
+            )
+        else:
+            red_step = f"gcd({num}, {den}) = 1, giving {answer_str}."
+        think_body = (
+            f"Cross-products: {_decompose_product(n1, d2)}; {_decompose_product(n2, d1)}. "
+            f"Numerator: {c1} + {c2} = {num}. Denominator: {_decompose_product(d1, d2)}. {red_step}"
+        )
         sol_text = f"The reduced value is \\boxed{{{answer_str}}}."
         answer_format = "reduced_rational"
     else:
@@ -149,12 +196,19 @@ def make_math(  # noqa: PLR0914
         sign = f"+ {b}" if b >= 0 else f"- {abs(b)}"
         prompt = f"Solve for x: {a}x {sign} = {rhs}.{think_instr}"
         answer_str = str(x)
-        think_body = f"{a}x = {rhs - b}, so x = {rhs - b} / {a} = {x}."
+        diff = rhs - b
+        if b > 0:
+            iso_step = f"Subtract {b}: {rhs} - {b} = {diff}, so {a}x = {diff}."
+        elif b < 0:
+            iso_step = f"Add {abs(b)}: {rhs} + {abs(b)} = {diff}, so {a}x = {diff}."
+        else:
+            iso_step = f"{a}x = {diff}."
+        think_body = f"{iso_step} Divide by {a}: {diff} / {a} = {x}."
         sol_text = f"Therefore x = \\boxed{{{answer_str}}}."
         answer_format = "integer"
 
     user_turn = ChatTurn(role="user", content=prompt)
-    asst_turn = ChatTurn(role="assistant", content=sol_text, think=think_body if request_think else None)
+    asst_turn = ChatTurn(role="assistant", content=sol_text, think=think_body)
     return Task(
         task_id=f"math_l{level}_{split}_{seed}",
         group_id=f"math_l{level}_{split}_{seed}",
@@ -624,7 +678,16 @@ def make_grounded(  # noqa: PLR0914, PLR0915
         separators=(",", ":"),
     )
     user_turn = ChatTurn(role="user", content=prompt_body)
-    asst_turn = ChatTurn(role="assistant", content=ref_json)
+    if insufficient:
+        asst_turn = ChatTurn(role="assistant", content=ref_json)
+    else:
+        ev_str = ", ".join(str(x) for x in evidence_ids)
+        g_think = (
+            f"Active records for Project {project} at hub {city_a} (lead {lead}): "
+            f"{ev_str} give units = {units}, unit_cost = {active_cost}. "
+            f"{_decompose_product(active_cost, units)}. Total = {total}."
+        )
+        asst_turn = ChatTurn(role="assistant", content=ref_json, think=g_think)
     return Task(
         task_id=f"grounded_{split}_{seed}_{budget}_{variant}",
         group_id=f"grounded_{split}_{seed}_{budget}",
@@ -637,7 +700,7 @@ def make_grounded(  # noqa: PLR0914, PLR0915
             "variant": variant,
             "canonical_key": canon,
         },
-        max_new_tokens=96,
+        max_new_tokens=192,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
     )
 
@@ -1024,9 +1087,35 @@ def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConvers
         turns.append(ChatTurn(role="assistant", content="", tool_calls=(call,)))
         w, tool_turn = advance(w, [call])
         turns.append(tool_turn)
+    item_cost = world.quantity * world.unit_price
+    ship_cost = world.quantity * world.shipping_per_unit
+    cur_total = item_cost + ship_cost
+    think_steps: list[str] = [
+        f"Online warehouse: {world.backup_warehouse}. Items: {_decompose_product(world.quantity, world.unit_price)}.",
+        f"Add shipping {ship_cost}: {item_cost} + {ship_cost} = {cur_total}.",
+    ]
+    next_total = cur_total + world.backup_handling_fee
+    think_steps.append(
+        f"Add handling {world.backup_handling_fee} (once): {cur_total} + {world.backup_handling_fee} = {next_total}."
+    )
+    cur_total = next_total
+    if world.tariff_fee > 0:
+        next_total = cur_total + world.tariff_fee
+        think_steps.append(f"Add tariff {world.tariff_fee}: {cur_total} + {world.tariff_fee} = {next_total}.")
+        cur_total = next_total
+    if world.carrier_fee > 0:
+        next_total = cur_total + world.carrier_fee
+        think_steps.append(f"Add carrier {world.carrier_fee}: {cur_total} + {world.carrier_fee} = {next_total}.")
+        cur_total = next_total
+    cmp_op = "<=" if world.within_budget else ">"
+    think_steps.append(
+        f"Total = {cur_total}. Compare {cur_total} {cmp_op} {world.budget_limit} -> "
+        + f"within_budget = {'true' if world.within_budget else 'false'}."
+    )
     turns.append(
         ChatTurn(
             role="assistant",
+            think=" ".join(think_steps),
             content=json.dumps(
                 {
                     "total_cost": world.expected_final_total,
@@ -2435,6 +2524,64 @@ def _build_python_tool_family(  # noqa: PLR0914
     )
 
 
+_PYTOOL_NAME_TYPOS: tuple[str, ...] = ("totl", "res_val", "out_sum", "subtotal", "acc_val")
+
+
+def _syntax_bug_for_script(code: str) -> tuple[str, str]:
+    """Strip one closing parenthesis on the last `print(...)` line to produce a realistic SyntaxError."""
+    lines = code.splitlines()
+    for idx in range(len(lines) - 1, -1, -1):
+        if "print(" in lines[idx] and lines[idx].rstrip().endswith(")"):
+            broken = lines[idx].rstrip()[:-1]
+            patched = [*lines[:idx], broken, *lines[idx + 1 :]]
+            return "\n".join(patched) + "\n", f"SyntaxError: '(' was never closed (<script>, line {idx + 1})"
+    return code + "(\n", f"SyntaxError: '(' was never closed (<script>, line {len(lines) + 1})"
+
+
+def _family_error_diagnosis(family_name: str, err: str) -> str:
+    if family_name == "arith_combo":
+        return f"The sandbox raised {err}. I will replace the undefined variable name with `total` and re-run."
+    if family_name == "table_stats":
+        return (
+            f"The sandbox raised {err}. Each tuple has 3 elements `(item, qty, unit_price)`, "
+            "so I will unpack `(_, q, p)` and re-run."
+        )
+    if family_name == "prime_divisors":
+        return f"The sandbox raised {err}. Trial division must start at `d = 2` instead of `0`, so I will fix `d = 2` and re-run."
+    return f"The sandbox raised {err}. `ord(c)` is an integer, so I will subtract `96` instead of `'a'` and re-run."
+
+
+def _build_python_debug_steps(
+    family_name: str,
+    golden: str,
+    default_buggy: str,
+    default_err: str,
+    dbg_rng: random.Random,
+) -> list[tuple[str, str, str]]:
+    """Return 1 or 2 `(buggy_code, buggy_error, fix_think)` failure steps leading to `golden`."""
+    # Vary NameError identifier on arith_combo so the model generalizes beyond `totl`.
+    fam_buggy = default_buggy
+    fam_err = default_err
+    if family_name == "arith_combo":
+        bad_var = dbg_rng.choice(_PYTOOL_NAME_TYPOS)
+        fam_buggy = default_buggy.replace("print(totl)", f"print({bad_var})", 1)
+        fam_err = f"NameError: name {bad_var!r} is not defined"
+    fam_diag = _family_error_diagnosis(family_name, fam_err)
+
+    roll = dbg_rng.random()
+    if roll < 0.25:
+        # Two-failure recovery (call 1 SyntaxError -> call 2 runtime error -> call 3 golden), matching 3-call budget.
+        syn_code, syn_err = _syntax_bug_for_script(fam_buggy)
+        syn_diag = f"The sandbox raised {syn_err}. I will add the missing closing parenthesis and re-run."
+        return [(syn_code, syn_err, syn_diag), (fam_buggy, fam_err, fam_diag)]
+    if roll < 0.55:
+        # Single-failure SyntaxError recovery directly to golden.
+        syn_code, syn_err = _syntax_bug_for_script(golden)
+        syn_diag = f"The sandbox raised {syn_err}. I will close the parenthesis on `print(...)` and re-run."
+        return [(syn_code, syn_err, syn_diag)]
+    return [(fam_buggy, fam_err, fam_diag)]
+
+
 def make_python_tool_task(  # noqa: PLR0914
     seed: int,
     *,
@@ -2473,35 +2620,48 @@ def make_python_tool_task(  # noqa: PLR0914
 
     turns: list[ChatTurn] = [sys_turn, user_turn]
     if use_debug:
+        dbg_rng = _rng_for(f"pytool_debug_{split}", seed)
+        fail_steps = _build_python_debug_steps(family_name, golden, buggy, buggy_err, dbg_rng)
+        prev_think: str | None = None
+        for step_idx, (step_code, step_err, fix_think) in enumerate(fail_steps, start=1):
+            call_id = f"call_py_{step_idx}"
+            turns.extend(
+                (
+                    ChatTurn(
+                        role="assistant",
+                        content="",
+                        think=prev_think,
+                        tool_calls=(ToolCall(id=call_id, name="run_python", arguments={"code": step_code}),),
+                    ),
+                    ChatTurn(
+                        role="tool",
+                        content="",
+                        tool_responses=(
+                            ToolResponse(
+                                id=call_id,
+                                name="run_python",
+                                content={"ok": False, "stdout": "", "error": step_err, "truncated": False},
+                            ),
+                        ),
+                    ),
+                )
+            )
+            prev_think = fix_think
+        final_call_id = f"call_py_{len(fail_steps) + 1}"
         turns.extend(
             (
                 ChatTurn(
                     role="assistant",
                     content="",
-                    tool_calls=(ToolCall(id="call_py_1", name="run_python", arguments={"code": buggy}),),
+                    think=prev_think,
+                    tool_calls=(ToolCall(id=final_call_id, name="run_python", arguments={"code": golden}),),
                 ),
                 ChatTurn(
                     role="tool",
                     content="",
                     tool_responses=(
                         ToolResponse(
-                            id="call_py_1",
-                            name="run_python",
-                            content={"ok": False, "stdout": "", "error": buggy_err, "truncated": False},
-                        ),
-                    ),
-                ),
-                ChatTurn(
-                    role="assistant",
-                    content="",
-                    tool_calls=(ToolCall(id="call_py_2", name="run_python", arguments={"code": golden}),),
-                ),
-                ChatTurn(
-                    role="tool",
-                    content="",
-                    tool_responses=(
-                        ToolResponse(
-                            id="call_py_2",
+                            id=final_call_id,
                             name="run_python",
                             content={"ok": True, "stdout": f"{ans}\n", "error": None, "truncated": False},
                         ),

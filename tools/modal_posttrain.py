@@ -1163,6 +1163,7 @@ def _compute_segment_timeout_and_liability(  # noqa: PLR0913
     gpu: str,
     world_size: int,
     sandbox_allowance_usd: float = 0.0,
+    seg_multiplier: float = 2.00,
 ) -> tuple[int, float]:
     """Derive a segment-scoped timeout and exact maximum authorized liability strictly <= avail_usd - downstream_reserved_usd."""
     headroom_after_downstream = max(0.0, avail_usd - downstream_reserved_usd)
@@ -1170,7 +1171,7 @@ def _compute_segment_timeout_and_liability(  # noqa: PLR0913
     preferred_floor_usd = (300 + DEFAULT_SHUTDOWN_MARGIN_SECONDS) * rate_per_s + sandbox_allowance_usd
     target_alloc = max(
         preferred_floor_usd,
-        seg_est_usd * 2.00 + DEFAULT_SHUTDOWN_MARGIN_SECONDS * rate_per_s + sandbox_allowance_usd,
+        seg_est_usd * seg_multiplier + DEFAULT_SHUTDOWN_MARGIN_SECONDS * rate_per_s + sandbox_allowance_usd,
     )
     seg_alloc = min(headroom_after_downstream, target_alloc)
     timeout_s = affordable_timeout_seconds(
@@ -1249,6 +1250,7 @@ def _bound_segment_budget(  # noqa: PLR0913
         return 0, 0.0, f"budget_exhausted_before_{halt_tag}"
     avail_camp = plan.budget_ceiling_usd - c_used
 
+    seg_mult = 3.50 if stage == "eval" else 2.00
     t_camp, liab_camp = _compute_segment_timeout_and_liability(
         seg_est_usd=seg_est_usd,
         avail_usd=avail_camp,
@@ -1256,6 +1258,7 @@ def _bound_segment_budget(  # noqa: PLR0913
         gpu=gpu,
         world_size=world_size,
         sandbox_allowance_usd=sandbox_allowance_usd,
+        seg_multiplier=seg_mult,
     )
     if avail_phase is not None:
         t_phase, liab_phase = _compute_segment_timeout_and_liability(
@@ -1265,6 +1268,7 @@ def _bound_segment_budget(  # noqa: PLR0913
             gpu=gpu,
             world_size=world_size,
             sandbox_allowance_usd=sandbox_allowance_usd,
+            seg_multiplier=seg_mult,
         )
         timeout_s, liability = (t_phase, liab_phase) if t_phase < t_camp else (t_camp, liab_camp)
     else:

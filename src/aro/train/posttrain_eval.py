@@ -47,10 +47,15 @@ type StageName = Literal["long_extension", "sft", "pref", "rl"]
 
 PRIMARY_METRIC_BY_STAGE: dict[StageName, str] = {
     "long_extension": "grounding",
-    "sft": "chat",
+    "sft": "sft_core",
     "pref": "preference",
     "rl": "macro_verified",
 }
+SFT_CORE_CELLS: tuple[str, ...] = (
+    "math",
+    "grounding_answerable",
+    "tools",
+)
 VERIFIED_RL_DOMAINS: tuple[EvalDomain, ...] = (
     "math",
     "code",
@@ -63,12 +68,23 @@ VERIFIED_RL_DOMAINS: tuple[EvalDomain, ...] = (
 MAX_PUBLIC_MACRO_REGRESSION = 0.01
 MAX_PROTECTED_DOMAIN_REGRESSION = 0.02
 MAX_RAW_BPB_REL_RISE = 0.02
-SFT_MIN_VALID_STOP_RATE = 0.90
-SFT_MIN_PASS_RATE_BY_DOMAIN: dict[str, float] = {
-    "chat": 0.50,
-    "chat_broad": 0.50,
-    "code_broad": 0.25,
+SFT_MIN_VALID_STOP_RATE = 0.95
+SFT_MIN_PASS_RATE_BY_DOMAIN: dict[EvalDomain, float] = {
+    "chat": 0.95,
+    "chat_broad": 0.80,
+    "code": 0.95,
+    "code_broad": 0.85,
+    "preference": 0.95,
+    "python_tool": 0.95,
+    "math": 0.10,
+    "grounding": 0.35,
+    "tools": 0.15,
 }
+SFT_REQUIRED_DOMAINS: tuple[EvalDomain, ...] = tuple(SFT_MIN_PASS_RATE_BY_DOMAIN)
+SFT_MIN_GROUNDING_MISSING_PASS_RATE = 0.95
+SFT_MIN_GROUNDING_ANSWERABLE_PASS_RATE = 0.15
+SFT_MATH_LEVELS: tuple[str, ...] = ("math_l1", "math_l2", "math_l3")
+SFT_MIN_TOOLS_CHAIN_PASS_RATE = 0.98
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +248,20 @@ class PromotionReport:
     promote: bool
     confirmed_claim: bool
     reasons: tuple[str, ...]
+    reference_primary_delta: PairedDelta | None = None
+
+
+def is_tools_chain_ok(case: EvalCaseResult) -> bool:
+    """Return True when a warehouse `tools` case completed its multi-turn tool chain without chain errors."""
+    if case.passed:
+        return True
+    fr = case.failure_reason
+    if fr is None:
+        return True
+    return not (
+        fr in {"invalid_intermediate_tool_call", "expected_final_answer"}
+        or fr.startswith(("transition_sequence_mismatch", "bad_stop:"))
+    )
 
 
 def summarize_domain(
@@ -773,31 +803,37 @@ def _pair_cases_by_cell(
         c_val = 1.0 if cc.passed else 0.0
         p_by_cell.setdefault(pc.domain, {}).setdefault(pc.group_id, []).append(p_val)
         c_by_cell.setdefault(pc.domain, {}).setdefault(cc.group_id, []).append(c_val)
-        if pc.domain == "grounding" and pc.context_budget > 0:
-            sub_cell = "grounding_short" if pc.context_budget < 4096 else "grounding_long"
-            p_by_cell.setdefault(sub_cell, {}).setdefault(pc.group_id, []).append(p_val)
-            c_by_cell.setdefault(sub_cell, {}).setdefault(cc.group_id, []).append(c_val)
+        if pc.domain == "grounding":
+            if pc.context_budget > 0:
+                sub_cell = "grounding_short" if pc.context_budget < 4096 else "grounding_long"
+                p_by_cell.setdefault(sub_cell, {}).setdefault(pc.group_id, []).append(p_val)
+                c_by_cell.setdefault(sub_cell, {}).setdefault(cc.group_id, []).append(c_val)
+            ans_cell = "grounding_missing" if pc.case_id.endswith("_missing") else "grounding_answerable"
+            p_by_cell.setdefault(ans_cell, {}).setdefault(pc.group_id, []).append(p_val)
+            c_by_cell.setdefault(ans_cell, {}).setdefault(cc.group_id, []).append(c_val)
 
     return {cell: _to_group_arrays(p_by_cell[cell], c_by_cell[cell]) for cell in sorted(p_by_cell)}
 
 
-def _macro_verified_delta_from_arrays(
+def _macro_cells_delta_from_arrays(
     arrays_by_cell: Mapping[str, _GroupArrays],
+    cells: Sequence[str],
     *,
+    metric_name: str,
     n_resamples: int,
     seed: int,
 ) -> PairedDelta:
-    doms = sorted(d for d in VERIFIED_RL_DOMAINS if d in arrays_by_cell)
-    if not doms:
-        raise ValueError("No matched verified RL cases for macro_verified")
+    present = sorted(c for c in cells if c in arrays_by_cell)
+    if not present:
+        raise ValueError(f"No matched cases for primary metric {metric_name!r}")
     rng = np.random.default_rng(seed)
     boot_total = np.zeros(n_resamples, dtype=np.float64)
     p_macro = 0.0
     c_macro = 0.0
     total_cases = 0
     total_groups = 0
-    for dom in doms:
-        p_sums, c_sums, counts, n_cases = arrays_by_cell[dom]
+    for cell in present:
+        p_sums, c_sums, counts, n_cases = arrays_by_cell[cell]
         n_g = len(p_sums)
         total_cases += n_cases
         total_groups += n_g
@@ -805,11 +841,11 @@ def _macro_verified_delta_from_arrays(
         c_macro += float(c_sums.sum() / n_cases)
         idx = rng.integers(0, n_g, size=(n_resamples, n_g))
         boot_total += (c_sums - p_sums)[idx].sum(axis=1) / counts[idx].sum(axis=1)
-    p_macro /= float(len(doms))
-    c_macro /= float(len(doms))
-    boot_macro = boot_total / float(len(doms))
+    p_macro /= float(len(present))
+    c_macro /= float(len(present))
+    boot_macro = boot_total / float(len(present))
     return PairedDelta(
-        metric="macro_verified",
+        metric=metric_name,
         parent_mean=p_macro,
         child_mean=c_macro,
         delta=c_macro - p_macro,
@@ -821,12 +857,147 @@ def _macro_verified_delta_from_arrays(
     )
 
 
+def _select_primary_delta(
+    stage: StageName,
+    arrays_by_cell: Mapping[str, _GroupArrays],
+    *,
+    domain_deltas: Mapping[str, PairedDelta] | None = None,
+    n_resamples: int,
+    seed: int,
+) -> PairedDelta:
+    primary_metric = PRIMARY_METRIC_BY_STAGE[stage]
+    if primary_metric == "macro_verified":
+        return _macro_cells_delta_from_arrays(
+            arrays_by_cell,
+            VERIFIED_RL_DOMAINS,
+            metric_name="macro_verified",
+            n_resamples=n_resamples,
+            seed=seed,
+        )
+    if primary_metric == "sft_core":
+        return _macro_cells_delta_from_arrays(
+            arrays_by_cell,
+            SFT_CORE_CELLS,
+            metric_name="sft_core",
+            n_resamples=n_resamples,
+            seed=seed,
+        )
+    if domain_deltas is not None:
+        if primary_metric not in domain_deltas:
+            raise ValueError(
+                f"Primary metric {primary_metric!r} for stage {stage!r} missing from evaluated domains"
+            )
+        return domain_deltas[primary_metric]
+    if primary_metric not in arrays_by_cell:
+        raise ValueError(
+            f"Primary metric {primary_metric!r} for stage {stage!r} missing from reference evaluated domains"
+        )
+    return _bootstrap_group_arrays(
+        arrays_by_cell[primary_metric],
+        metric=primary_metric,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+
+
+def _check_sft_promotion_floors(  # noqa: PLR0912
+    child: StageEvalReport,
+    domain_deltas: Mapping[str, PairedDelta],
+    reasons: list[str],
+) -> None:
+    missing_sft_doms = [
+        d
+        for d in SFT_REQUIRED_DOMAINS
+        if (dm := child.domains.get(d)) is None or dm.eligible <= 0 or d not in domain_deltas
+    ]
+    if missing_sft_doms:
+        reasons.append(f"{child.panel_kind} SFT promotion missing required domains: {missing_sft_doms}")
+    missing_core = [c for c in SFT_CORE_CELLS if c not in domain_deltas]
+    if missing_core:
+        reasons.append(f"sft promotion missing required core cells: {missing_core}")
+    if "grounding" in domain_deltas and "grounding_missing" not in domain_deltas:
+        reasons.append("sft promotion missing required grounding subcell: 'grounding_missing'")
+    for dom_name, min_pass in (
+        *SFT_MIN_PASS_RATE_BY_DOMAIN.items(),
+        ("grounding_missing", SFT_MIN_GROUNDING_MISSING_PASS_RATE),
+        ("grounding_answerable", SFT_MIN_GROUNDING_ANSWERABLE_PASS_RATE),
+    ):
+        cell_delta = domain_deltas.get(dom_name)
+        if cell_delta is not None and cell_delta.child_mean + 1e-12 < min_pass:
+            reasons.append(
+                f"sft {dom_name!r} pass_rate {cell_delta.child_mean:.4f} < required {min_pass:.2f}"
+            )
+    for dom_name, dm in sorted(child.domains.items()):
+        if dom_name == "preference" or dm.eligible <= 0:
+            continue
+        if dm.valid_stop_rate + 1e-12 < SFT_MIN_VALID_STOP_RATE:
+            reasons.append(
+                f"sft {dom_name!r} valid_stop_rate {dm.valid_stop_rate:.4f} < required {SFT_MIN_VALID_STOP_RATE:.2f}"
+            )
+    math_cases = [c for c in child.cases if c.domain == "math"]
+    math_by_level = {
+        lvl: [c for c in math_cases if c.case_id.startswith(f"{lvl}_")]
+        for lvl in SFT_MATH_LEVELS
+    }
+    if any(math_by_level.values()):
+        for lvl, lvl_cases in math_by_level.items():
+            if not lvl_cases:
+                reasons.append(f"sft {lvl!r} missing from math evaluation panel")
+            elif not any(c.passed for c in lvl_cases):
+                reasons.append(f"sft {lvl!r} pass_rate 0.0000 must be > 0.0")
+    tools_cases = [c for c in child.cases if c.domain == "tools"]
+    if tools_cases:
+        chain_ok = sum(1 for c in tools_cases if is_tools_chain_ok(c))
+        chain_rate = chain_ok / float(len(tools_cases))
+        if chain_rate + 1e-12 < SFT_MIN_TOOLS_CHAIN_PASS_RATE:
+            reasons.append(
+                f"sft 'tools' chain_pass_rate {chain_rate:.4f} < required {SFT_MIN_TOOLS_CHAIN_PASS_RATE:.2f}"
+            )
+
+
+def _check_reference_promotion(  # noqa: PLR0913
+    stage: StageName,
+    primary_metric: str,
+    reference_report: StageEvalReport,
+    child: StageEvalReport,
+    *,
+    n_resamples: int,
+    seed: int,
+    reasons: list[str],
+) -> tuple[PairedDelta, bool]:
+    if reference_report.panel_sha256 != child.panel_sha256:
+        raise ValueError("Reference and child reports must come from the exact same frozen panel")
+    ref_arrays = _pair_cases_by_cell(reference_report, child)
+    ref_primary_delta = _select_primary_delta(
+        stage,
+        ref_arrays,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+    if reference_report.truncated_by_deadline:
+        reasons.append("reference evaluation truncated by wall-clock deadline")
+    if reference_report.contamination_hits > 0:
+        reasons.append(f"contamination detected on reference: {reference_report.contamination_hits}")
+    if ref_primary_delta.delta <= 0.0:
+        reasons.append(
+            f"primary metric {primary_metric!r} did not improve vs reference ({ref_primary_delta.delta:+.4f})"
+        )
+    ref_positive_ci = ref_primary_delta.ci95_low > 0.0
+    if child.panel_kind == "locked" and not ref_positive_ci:
+        reasons.append(
+            f"locked primary 95% CI lower bound vs reference {ref_primary_delta.ci95_low:+.4f} is not positive"
+        )
+    return ref_primary_delta, ref_positive_ci
+
+
 def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     stage: StageName,
     parent: StageEvalReport,
     child: StageEvalReport,
     *,
     base: StageEvalReport | None = None,
+    reference_report: StageEvalReport | None = None,
+    require_reference: bool | None = None,
     n_resamples: int = 10_000,
     seed: int = 42,
 ) -> PromotionReport:
@@ -841,17 +1012,13 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         cell: _bootstrap_group_arrays(arr, metric=cell, n_resamples=n_resamples, seed=seed)
         for cell, arr in arrays_by_cell.items()
     }
-
-    if primary_metric == "macro_verified":
-        primary_delta = _macro_verified_delta_from_arrays(
-            arrays_by_cell, n_resamples=n_resamples, seed=seed
-        )
-    else:
-        if primary_metric not in domain_deltas:
-            raise ValueError(
-                f"Primary metric {primary_metric!r} for stage {stage!r} missing from evaluated domains"
-            )
-        primary_delta = domain_deltas[primary_metric]
+    primary_delta = _select_primary_delta(
+        stage,
+        arrays_by_cell,
+        domain_deltas=domain_deltas,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
 
     reasons: list[str] = []
     if parent.truncated_by_deadline or child.truncated_by_deadline:
@@ -868,6 +1035,12 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
             if missing_rl:
                 reasons.append(f"locked RL promotion missing verified domains: {missing_rl}")
             for d_name in VERIFIED_RL_DOMAINS:
+                if d_name in domain_deltas and domain_deltas[d_name].n_groups < 128:
+                    reasons.append(
+                        f"locked cell {d_name!r} independent groups {domain_deltas[d_name].n_groups} < required 128"
+                    )
+        elif primary_metric == "sft_core":
+            for d_name in SFT_CORE_CELLS:
                 if d_name in domain_deltas and domain_deltas[d_name].n_groups < 128:
                     reasons.append(
                         f"locked cell {d_name!r} independent groups {domain_deltas[d_name].n_groups} < required 128"
@@ -922,21 +1095,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         )
 
     if stage == "sft":
-        for dom_name, min_pass in SFT_MIN_PASS_RATE_BY_DOMAIN.items():
-            dm = child.domains.get(dom_name)
-            if dm is None or dm.eligible <= 0:
-                continue
-            if dm.pass_rate + 1e-12 < min_pass:
-                reasons.append(
-                    f"sft {dom_name!r} pass_rate {dm.pass_rate:.4f} < required {min_pass:.2f}"
-                )
-        for dom_name, dm in sorted(child.domains.items()):
-            if dom_name == "preference" or dm.eligible <= 0:
-                continue
-            if dm.valid_stop_rate + 1e-12 < SFT_MIN_VALID_STOP_RATE:
-                reasons.append(
-                    f"sft {dom_name!r} valid_stop_rate {dm.valid_stop_rate:.4f} < required {SFT_MIN_VALID_STOP_RATE:.2f}"
-                )
+        _check_sft_promotion_floors(child, domain_deltas, reasons)
 
     if primary_delta.delta <= 0.0:
         reasons.append(f"primary metric {primary_metric!r} did not improve ({primary_delta.delta:+.4f})")
@@ -947,13 +1106,29 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
             f"locked primary 95% CI lower bound {primary_delta.ci95_low:+.4f} is not positive"
         )
 
+    ref_primary_delta: PairedDelta | None = None
+    ref_positive_ci = True
+    need_ref = (stage == "sft") if require_reference is None else require_reference
+    if reference_report is not None:
+        ref_primary_delta, ref_positive_ci = _check_reference_promotion(
+            stage,
+            primary_metric,
+            reference_report,
+            child,
+            n_resamples=n_resamples,
+            seed=seed,
+            reasons=reasons,
+        )
+    elif need_ref:
+        ref_positive_ci = False
+        reasons.append(f"{stage} promotion requires reference_report for comparison")
+
     promote = len(reasons) == 0
-    confirmed_claim = promote and positive_ci and not child.exploratory
+    confirmed_claim = promote and positive_ci and ref_positive_ci and not child.exploratory
 
     cum_vs_base: dict[str, float] = {}
     if base is not None:
-        shared_domains = sorted(set(parent.domains) & set(child.domains))
-        for dom in shared_domains:
+        for dom in sorted(set(parent.domains) & set(child.domains)):
             if dom in base.domains and base.domains[dom].eligible > 0 and child.domains[dom].eligible > 0:
                 cum_vs_base[dom] = child.domains[dom].mean_score - base.domains[dom].mean_score
         if base.public_macro is not None and child.public_macro is not None:
@@ -977,4 +1152,5 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         promote=promote,
         confirmed_claim=confirmed_claim,
         reasons=tuple(reasons),
+        reference_primary_delta=ref_primary_delta,
     )

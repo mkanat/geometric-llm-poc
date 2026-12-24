@@ -33,6 +33,7 @@ py_library(
     srcs = ["modal_build_posttrain.py"],
     visibility = ["//tests:__pkg__"],
     deps = [
+        "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
         "//src/aro/data:posttrain_sources",

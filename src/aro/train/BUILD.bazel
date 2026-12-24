@@ -108,12 +108,12 @@ py_library(
     ],
     deps = [
         ":posttrain_sandbox",
-        ":public_eval",
         "//src/aro:inference",
         "//src/aro:kernels",
         "//src/aro:nn_utils",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
+        "//src/aro/data:ifeval_verifier",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "@pypi//tokenizers",

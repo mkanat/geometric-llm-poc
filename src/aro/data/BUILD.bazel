@@ -35,6 +35,17 @@ py_library(
 )
 
 py_library(
+    name = "ifeval_verifier",
+    srcs = ["ifeval_verifier.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+)
+
+py_library(
     name = "local_tool_fixtures",
     srcs = ["local_tool_fixtures.py"],
     imports = ["../.."],
@@ -94,6 +105,7 @@ py_library(
     ],
     deps = [
         ":chat_format",
+        ":ifeval_verifier",
         "@pypi//tokenizers",
     ],
 )
@@ -190,6 +202,7 @@ pyright_test(
         ":benchmark_registry",
         ":chat_format",
         ":data",
+        ":ifeval_verifier",
         ":local_tool_fixtures",
         ":posttrain_data",
         ":posttrain_sources",

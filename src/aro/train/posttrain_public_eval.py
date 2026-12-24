@@ -8,18 +8,21 @@ deterministic verifiers, and isolated sandbox execution for code benchmarks).
 from __future__ import annotations
 
 import ast
-import json
+import builtins
+import math
 import re
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 
 from aro.data.benchmark_registry import (
-    POSTTRAIN_BENCHMARK_SPECS_BY_TASK,
-    posttrain_benchmark_registry_sha256,
+    POSTTRAIN_PUBLIC_TASKS,
+    load_verified_posttrain_suite,
 )
 from aro.data.chat_format import (
     EOD_ID,
@@ -28,7 +31,8 @@ from aro.data.chat_format import (
     parse_assistant_turn_ids,
     render_generation_prefix,
 )
-from aro.data.scaling_corpus import atomic_write_json, token_id_byte_table
+from aro.data.ifeval_verifier import check_ifeval_instruction
+from aro.data.scaling_corpus import token_id_byte_table
 from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.kernels import aro_runtime_mode
 from aro.nn_utils import highest_precision_scope, module_device
@@ -37,332 +41,92 @@ from aro.train.posttrain_sandbox import (
     SandboxInfraError,
     execute_python_script,
 )
-from aro.train.public_eval import stable_digest
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from tokenizers import Tokenizer
 
+    from aro.data.chat_format import ParsedAssistantTurn
     from aro.models.aro_lm import AROLanguageModel
     from aro.train.posttrain_sandbox import SandboxBackend
 
 type JsonObject = dict[str, object]
+type Gsm8kExtractionSource = Literal["boxed", "hashes", "fallback", "none"]
 
-POSTTRAIN_PUBLIC_TASKS: tuple[str, ...] = (
-    "ifeval",
-    "gsm8k",
-    "openai_humaneval",
-    "mbpp",
-)
-DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH = f"eval_cache/posttrain_v1_{posttrain_benchmark_registry_sha256()[:12]}"
+PUBLIC_EVAL_SCORER_VERSION = "v2"
+PUBLIC_GATE_EXPECTED_COUNTS: dict[str, int] = {
+    "ifeval": 541,
+    "gsm8k": 1319,
+    "openai_humaneval": 164,
+    "mbpp": 500,
+}
+PUBLIC_GATE_BASELINE_GSM8K_CLEAN_BOXED = 0.0
+PUBLIC_GATE_MIN_IFEVAL_STRICT = 0.39
+PUBLIC_GATE_MAX_IFEVAL_THINK_RATE = 0.01
+PUBLIC_GATE_MIN_IFEVAL_VALID_STOP = 0.80
+PUBLIC_GATE_MIN_GSM8K_ACC = 0.03
+PUBLIC_GATE_MIN_GSM8K_VALID_STOP = 0.88
+PUBLIC_GATE_MIN_HUMANEVAL_PASSED = 12
+PUBLIC_GATE_MIN_MBPP_PASS_AT_1 = 0.06
+PUBLIC_GATE_MAX_COMBINED_CODE_CAPS = 24
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_OPEN_CODE_FENCE_RE = re.compile(r"```(?:python|py)?[ \t\r]*(?:\n(.*))?$", re.DOTALL | re.IGNORECASE)
+_EXC_NAME_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::|$)")
+_ARITY_MISMATCH_RE = re.compile(
+    r"(?:positional argument|required positional argument|unexpected keyword argument"
+    + r"|required keyword-only argument|multiple values for argument)",
+    re.IGNORECASE,
+)
+_BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
 _BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
 _HASH_ANS_RE = re.compile(r"####\s*([^\n]+)")
 _NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
-_ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.", re.IGNORECASE)
-_SENT_SPLIT_RE = re.compile(r"[.!?]+(?:\s+|$)")
-_HIGHLIGHT_RE = re.compile(r"\*{1,2}[^*\n]+\*{1,2}")
-_PLACEHOLDER_RE = re.compile(r"\[[^\]]+\]")
-_TITLE_RE = re.compile(r"<<[^\n<>]+>>")
-_WORD_RE = re.compile(r"\w+", re.UNICODE)
-_ASCII_WORD_RE = re.compile(r"[A-Za-z]+")
-
-# Unicode script ranges + Latin-script function words covering all 21 IFEval non-English languages plus English.
-_SCRIPT_RANGES: dict[str, tuple[tuple[int, int], ...]] = {
-    "ar": ((0x0600, 0x06FF), (0x0750, 0x077F)),
-    "fa": ((0x0600, 0x06FF),),
-    "ur": ((0x0600, 0x06FF),),
-    "bn": ((0x0980, 0x09FF),),
-    "gu": ((0x0A80, 0x0AFF),),
-    "hi": ((0x0900, 0x097F),),
-    "mr": ((0x0900, 0x097F),),
-    "ne": ((0x0900, 0x097F),),
-    "kn": ((0x0C80, 0x0CFF),),
-    "ko": ((0xAC00, 0xD7AF), (0x1100, 0x11FF)),
-    "pa": ((0x0A00, 0x0A7F),),
-    "ta": ((0x0B80, 0x0BFF),),
-    "te": ((0x0C00, 0x0C7F),),
-    "th": ((0x0E00, 0x0E7F),),
-    "bg": ((0x0400, 0x04FF),),
-    "ru": ((0x0400, 0x04FF),),
-}
-_LATIN_LANG_MARKERS: dict[str, frozenset[str]] = {
-    "en": frozenset({"the", "and", "that", "with", "for", "this", "from", "have", "are", "was"}),
-    "de": frozenset({"und", "der", "die", "das", "ist", "nicht", "mit", "ein", "eine", "auch", "sich", "für"}),
-    "fi": frozenset({"ja", "on", "ei", "että", "oli", "kun", "se", "hän", "ovat", "myös", "tai", "mutta"}),
-    "it": frozenset({"che", "non", "per", "una", "con", "sono", "della", "anche", "come", "nel", "gli", "alla"}),
-    "pt": frozenset({"que", "não", "para", "uma", "com", "por", "mais", "como", "dos", "das", "são", "também"}),
-    "sw": frozenset({"na", "ya", "wa", "kwa", "ni", "katika", "za", "la", "au", "kama", "lakini", "pia"}),
-    "vi": frozenset({"của", "và", "là", "trong", "có", "được", "không", "cho", "với", "một", "các", "những"}),
-}
-_ARABIC_PERSIAN_CHARS = frozenset("پچژگکی")
-_URDU_CHARS = frozenset("ٹڈڑںےہھ")
-_BG_MARKERS = frozenset({"че", "от", "за", "на", "се", "със", "или", "това", "като", "ще"})  # noqa: RUF001
-_RU_MARKERS = frozenset({"что", "это", "как", "для", "или", "все", "при", "его", "она", "они", "быть"})  # noqa: RUF001
-
-
-def write_verified_suite_json(cache_dir: Path, task: str, items: Sequence[JsonObject]) -> tuple[Path, str]:
-    """Write one SHA-256 verified post-training benchmark cache JSON atomically."""
-    spec = POSTTRAIN_BENCHMARK_SPECS_BY_TASK[task]
-    item_list = list(items)
-    sha = stable_digest(item_list)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    out_path = cache_dir / f"{task}.json"
-    _ = atomic_write_json(
-        out_path,
-        {
-            "task": task,
-            "hf_repo": spec.hf_repo,
-            "hf_config": spec.hf_config,
-            "hf_split": spec.hf_split,
-            "hf_revision": spec.hf_revision,
-            "count": len(item_list),
-            "sha256": sha,
-            "items": item_list,
-        },
-    )
-    return out_path, sha
-
-
-def load_verified_posttrain_suite(cache_dir: Path, task: str) -> tuple[list[JsonObject], str]:
-    """Load and SHA-256 verify one offline cached post-training benchmark JSON (never hits network)."""
-    spec = POSTTRAIN_BENCHMARK_SPECS_BY_TASK[task]
-    path = cache_dir / f"{task}.json"
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"Missing offline post-training eval cache for {task!r} at {path}; run cache builder first"
-        )
-    raw = cast("JsonObject", json.loads(path.read_text(encoding="utf-8")))
-    items = cast("list[JsonObject]", raw.get("items", []))
-    actual_sha = stable_digest(items)
-    if (
-        raw.get("task") != task
-        or raw.get("hf_revision") != spec.hf_revision
-        or not items
-        or actual_sha != str(raw.get("sha256", ""))
-    ):
-        raise ValueError(f"Corrupt or mismatched offline eval cache for {task!r} at {path}")
-    return items, actual_sha
+_STRICT_DECIMAL_RE = re.compile(r"^[-+]?\d+(?:\.\d+)?$")
+_VALID_THOUSANDS_RE = re.compile(r"^\d{1,3}(?:,\d{3})+$")
 
 
 # ---------------------------------------------------------------------------
-# IFEval deterministic verifier (all 25 official instruction types + loose)
+# IFEval loose scoring (instruction verification lives in aro.data.ifeval_verifier)
 # ---------------------------------------------------------------------------
-
-
-def _check_relation(count: int, target: int, relation: str) -> bool:
-    rel = relation.strip().lower()
-    if rel == "less than":
-        return count < target
-    return count >= target
-
-
-def _count_sentences(text: str) -> int:
-    cleaned = _ABBREV_RE.sub("abbr", text.strip())
-    if not cleaned:
-        return 0
-    parts = [p.strip() for p in _SENT_SPLIT_RE.split(cleaned) if p.strip()]
-    return max(1, len(parts))
-
-
-def _detect_language_match(text: str, lang: str) -> bool:  # noqa: PLR0911
-    """Deterministic script + function-word language matcher for all 21 IFEval non-English languages + English."""
-    target = lang.strip().lower()
-    stripped = text.strip()
-    if not stripped:
-        return False
-    if target in _SCRIPT_RANGES:
-        ranges = _SCRIPT_RANGES[target]
-        alpha_chars = [ch for ch in stripped if ch.isalpha()]
-        if not alpha_chars:
-            return False
-        in_script = sum(1 for ch in alpha_chars if any(lo <= ord(ch) <= hi for lo, hi in ranges))
-        if (in_script / float(len(alpha_chars))) < 0.50:
-            return False
-        if target == "fa" and not (set(stripped) & _ARABIC_PERSIAN_CHARS):
-            return False
-        if target == "ur" and not (set(stripped) & _URDU_CHARS):
-            return False
-        if target == "bg":
-            words = set(_WORD_RE.findall(stripped.lower()))
-            return len(words & _BG_MARKERS) >= len(words & _RU_MARKERS)
-        if target == "ru":
-            words = set(_WORD_RE.findall(stripped.lower()))
-            return len(words & _RU_MARKERS) >= len(words & _BG_MARKERS)
-        return True
-
-    words = [m.group(0).lower() for m in _WORD_RE.finditer(stripped)]
-    if not words:
-        return False
-    if target == "vi":
-        has_vi_diacritics = any(ord(ch) > 0x0100 for ch in stripped if ch.isalpha())
-        hits = sum(1 for w in words if w in _LATIN_LANG_MARKERS["vi"])
-        return has_vi_diacritics or hits >= 2
-    if target in _LATIN_LANG_MARKERS:
-        target_hits = sum(1 for w in words if w in _LATIN_LANG_MARKERS[target])
-        en_hits = sum(1 for w in words if w in _LATIN_LANG_MARKERS["en"])
-        if target == "en":
-            return target_hits >= 1
-        return target_hits >= 2 and target_hits >= en_hits
-    return False
-
-
-def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
-    response: str, instruction_id: str, kwargs: Mapping[str, object]
-) -> bool:
-    """Verify one official Google IFEval instruction deterministically."""
-    text = response.strip()
-
-    if instruction_id == "punctuation:no_comma":
-        return "," not in response
-
-    if instruction_id == "change_case:english_capital":
-        return bool(_ASCII_WORD_RE.search(text)) and response == response.upper()
-
-    if instruction_id == "change_case:english_lowercase":
-        return bool(_ASCII_WORD_RE.search(text)) and response == response.lower()
-
-    if instruction_id == "change_case:capital_word_frequency":
-        words = [m.group(0) for m in _ASCII_WORD_RE.finditer(response)]
-        cap_count = sum(1 for w in words if w.isupper())
-        return _check_relation(
-            cap_count,
-            int(str(kwargs.get("capital_frequency", 0))),
-            str(kwargs.get("capital_relation", "at least")),
-        )
-
-    if instruction_id == "combination:repeat_prompt":
-        prompt_to_repeat = str(kwargs.get("prompt_to_repeat", "")).strip()
-        return bool(prompt_to_repeat) and text.lower().startswith(prompt_to_repeat.lower())
-
-    if instruction_id == "combination:two_responses":
-        parts = [p.strip() for p in response.split("******") if p.strip()]
-        return len(parts) == 2 and parts[0].lower() != parts[1].lower()
-
-    if instruction_id == "detectable_content:number_placeholders":
-        return len(_PLACEHOLDER_RE.findall(response)) >= int(str(kwargs.get("num_placeholders", 1)))
-
-    if instruction_id == "detectable_content:postscript":
-        marker = str(kwargs.get("postscript_marker", "P.S.")).strip()
-        low_m = marker.lower()
-        if low_m == "p.p.s":
-            pat = r"\s*p\.\s?p\.\s?s\."
-        elif low_m in {"p.s.", "p.s"}:
-            pat = r"\s*p\.\s?s\."
-        else:
-            pat = re.escape(marker)
-        return re.search(pat, response, re.IGNORECASE) is not None
-
-    if instruction_id == "detectable_format:constrained_response":
-        return any(opt in text for opt in ("My answer is yes.", "My answer is no.", "My answer is maybe."))
-
-    if instruction_id == "detectable_format:json_format":
-        cand = text
-        if cand.startswith("```"):
-            cand = re.sub(r"^```(?:json)?\s*\n?", "", cand, flags=re.IGNORECASE)
-            cand = re.sub(r"\n?```\s*$", "", cand)
-        try:
-            _ = cast("object", json.loads(cand.strip()))
-        except json.JSONDecodeError:
-            return False
-        return True
-
-    if instruction_id == "detectable_format:multiple_sections":
-        spliter = str(kwargs.get("section_spliter", "Section")).strip()
-        num_sec = int(str(kwargs.get("num_sections", 1)))
-        matches = re.findall(rf"\s?{re.escape(spliter)}\s?\d+\s?", response)
-        return len(matches) >= num_sec
-
-    if instruction_id == "detectable_format:number_bullet_lists":
-        num_b = int(str(kwargs.get("num_bullets", 1)))
-        bullets = re.findall(r"^\s*\*[^\*].*$", response, re.MULTILINE) + re.findall(
-            r"^\s*-.*$", response, re.MULTILINE
-        )
-        return len(bullets) == num_b
-
-    if instruction_id == "detectable_format:number_highlighted_sections":
-        return len(_HIGHLIGHT_RE.findall(response)) >= int(str(kwargs.get("num_highlights", 1)))
-
-    if instruction_id == "detectable_format:title":
-        return any(m.group(0)[2:-2].strip() for m in _TITLE_RE.finditer(response))
-
-    if instruction_id == "keywords:existence":
-        kws = [str(x) for x in cast("Sequence[object]", kwargs.get("keywords", []))]
-        return all(re.search(re.escape(k), response, re.IGNORECASE) is not None for k in kws)
-
-    if instruction_id == "keywords:forbidden_words":
-        forb = [str(x) for x in cast("Sequence[object]", kwargs.get("forbidden_words", []))]
-        return all(re.search(rf"\b{re.escape(w)}\b", response, re.IGNORECASE) is None for w in forb)
-
-    if instruction_id == "keywords:frequency":
-        keyword = str(kwargs.get("keyword", ""))
-        cnt = len(re.findall(re.escape(keyword), response, re.IGNORECASE)) if keyword else 0
-        return _check_relation(cnt, int(str(kwargs.get("frequency", 1))), str(kwargs.get("relation", "at least")))
-
-    if instruction_id == "keywords:letter_frequency":
-        letter = str(kwargs.get("letter", "")).lower()
-        cnt = response.lower().count(letter) if letter else 0
-        return _check_relation(
-            cnt, int(str(kwargs.get("let_frequency", 1))), str(kwargs.get("let_relation", "at least"))
-        )
-
-    if instruction_id == "language:response_language":
-        return _detect_language_match(response, str(kwargs.get("language", "en")))
-
-    if instruction_id == "length_constraints:nth_paragraph_first_word":
-        num_p = int(str(kwargs.get("num_paragraphs", 1)))
-        nth = int(str(kwargs.get("nth_paragraph", 1)))
-        first_w = str(kwargs.get("first_word", "")).strip().lower()
-        paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-        if len(paras) != num_p or not (1 <= nth <= len(paras)):
-            return False
-        first_tok = paras[nth - 1].split()[0].strip(".,!?;:\"'()[]{}").lower() if paras[nth - 1].split() else ""
-        return first_tok == first_w
-
-    if instruction_id == "length_constraints:number_paragraphs":
-        num_p = int(str(kwargs.get("num_paragraphs", 1)))
-        parts = re.split(r"\s?\*\*\*\s?", text)
-        non_empty = [p for p in parts if p.strip()]
-        return len(parts) == num_p and len(non_empty) == num_p
-
-    if instruction_id == "length_constraints:number_sentences":
-        return _check_relation(
-            _count_sentences(response),
-            int(str(kwargs.get("num_sentences", 1))),
-            str(kwargs.get("relation", "at least")),
-        )
-
-    if instruction_id == "length_constraints:number_words":
-        words = _WORD_RE.findall(response)
-        return _check_relation(
-            len(words), int(str(kwargs.get("num_words", 1))), str(kwargs.get("relation", "at least"))
-        )
-
-    if instruction_id == "startend:end_checker":
-        end_phrase = str(kwargs.get("end_phrase", "")).strip().lower()
-        cleaned = text.strip().strip('"').strip().lower()
-        return bool(end_phrase) and cleaned.endswith(end_phrase)
-
-    if instruction_id == "startend:quotation":
-        return len(text) > 1 and text[0] == '"' and text[-1] == '"'
-
-    raise ValueError(f"Unsupported IFEval instruction_id: {instruction_id!r}")
 
 
 def _ifeval_loose_variants(response: str) -> tuple[str, ...]:
+    out: list[str] = []
+    no_stars = response.replace("*", "")
+    if no_stars.strip():
+        out.append(no_stars)
     lines = response.split("\n")
-    trimmed = (
-        "\n".join(lines[1:]).strip() if len(lines) > 1 else "",
-        "\n".join(lines[:-1]).strip() if len(lines) > 1 else "",
-        "\n".join(lines[1:-1]).strip() if len(lines) > 2 else "",
-    )
-    out: list[str] = [response.replace("*", "")]
-    for v in trimmed:
-        out.extend((v, v.replace("*", "")))
+    if len(lines) > 1:
+        trimmed = [
+            "\n".join(lines[1:]).strip(),
+            "\n".join(lines[:-1]).strip(),
+        ]
+        if len(lines) > 2:
+            trimmed.append("\n".join(lines[1:-1]).strip())
+        for v in trimmed:
+            if not v:
+                continue
+            out.append(v)
+            v_no_stars = v.replace("*", "")
+            if v_no_stars.strip():
+                out.append(v_no_stars)
     return tuple(out)
+
+
+def score_ifeval_item_v1_historical(
+    response: str,
+    instruction_id_list: Sequence[str],
+    kwargs_list: Sequence[Mapping[str, object]],
+) -> tuple[bool, list[bool]]:
+    """Compute legacy v1 strict IFEval score (without the v2 nonempty-response gate) for delta tracking."""
+    v1_insts = [
+        check_ifeval_instruction(response, iid, kw)
+        for iid, kw in zip(instruction_id_list, kwargs_list, strict=True)
+    ]
+    return all(v1_insts), v1_insts
 
 
 def score_ifeval_item(
@@ -371,16 +135,17 @@ def score_ifeval_item(
     kwargs_list: Sequence[Mapping[str, object]],
 ) -> tuple[bool, list[bool], bool, list[bool]]:
     """Score one IFEval response returning `(strict_prompt, strict_insts, loose_prompt, loose_insts)`."""
+    has_text = bool(response.strip())
     strict_insts = [
-        check_ifeval_instruction(response, iid, kw)
+        has_text and check_ifeval_instruction(response, iid, kw)
         for iid, kw in zip(instruction_id_list, kwargs_list, strict=True)
     ]
-    variants = _ifeval_loose_variants(response)
+    variants = _ifeval_loose_variants(response) if has_text else ()
     loose_insts = [
         ok or any(check_ifeval_instruction(v, iid, kw) for v in variants)
         for ok, iid, kw in zip(strict_insts, instruction_id_list, kwargs_list, strict=True)
     ]
-    return all(strict_insts), strict_insts, all(loose_insts), loose_insts
+    return has_text and all(strict_insts), strict_insts, has_text and all(loose_insts), loose_insts
 
 
 # ---------------------------------------------------------------------------
@@ -410,22 +175,56 @@ def parse_gsm8k_gold(answer_field: str) -> Decimal:
     return val
 
 
-def extract_gsm8k_answer(response: str) -> Decimal | None:
-    r"""Extract numeric answer preferring `\boxed{...}`, then `#### <num>`, then final number."""
+def extract_gsm8k_answer_with_source(
+    response: str,
+) -> tuple[Decimal | None, Gsm8kExtractionSource]:
+    r"""Extract numeric answer and provenance (`boxed`, `hashes`, `fallback`, or `none`)."""
     boxed = [m.group(1) for m in _BOXED_RE.finditer(response)]
     if boxed:
         nums = [m.group(0) for m in _NUM_RE.finditer(boxed[-1])]
         if nums:
-            return _parse_decimal(nums[-1])
+            return _parse_decimal(nums[-1]), "boxed"
     hash_m = [m.group(1) for m in _HASH_ANS_RE.finditer(response)]
     if hash_m:
         nums = [m.group(0) for m in _NUM_RE.finditer(hash_m[-1])]
         if nums:
-            return _parse_decimal(nums[-1])
+            return _parse_decimal(nums[-1]), "hashes"
     nums = [m.group(0) for m in _NUM_RE.finditer(response)]
     if nums:
-        return _parse_decimal(nums[-1])
-    return None
+        return _parse_decimal(nums[-1]), "fallback"
+    return None, "none"
+
+
+def extract_gsm8k_strict_boxed(response: str) -> Decimal | None:
+    r"""Extract a full signed decimal from the last `\boxed{...}` payload, rejecting partial parses."""
+    boxed = [m.group(1) for m in _BOXED_RE.finditer(response)]
+    if not boxed:
+        return None
+    cleaned = boxed[-1].strip()
+    if cleaned.endswith("."):
+        cleaned = cleaned[:-1].strip()
+    if cleaned.endswith("%"):
+        cleaned = cleaned[:-1].strip()
+    if cleaned.startswith("$"):
+        cleaned = cleaned[1:].strip()
+    if cleaned.endswith("$"):
+        cleaned = cleaned[:-1].strip()
+    sign = ""
+    if cleaned.startswith(("+", "-")):
+        sign = cleaned[0]
+        cleaned = cleaned[1:].removeprefix("$")
+    if "," in cleaned:
+        int_part, dot, frac_part = cleaned.partition(".")
+        if not _VALID_THOUSANDS_RE.match(int_part):
+            return None
+        cleaned = f"{int_part.replace(',', '')}{dot}{frac_part}"
+    cleaned = f"{sign}{cleaned}"
+    if not _STRICT_DECIMAL_RE.match(cleaned):
+        return None
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:  # pragma: no cover - regex already guarantees a valid signed decimal
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -433,50 +232,210 @@ def extract_gsm8k_answer(response: str) -> Decimal | None:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class _ParsedCode:
+    tree: ast.Module
+    cand_start_line: int
+    tests_start_line: int
+    cand_mode: Literal["top_level", "reindented_body", "indented_body"] = "top_level"
+
+
+def _parse_ast_or_none(source: str) -> ast.Module | None:
+    try:
+        return ast.parse(source)
+    except SyntaxError:
+        return None
+
+
+def _extract_python_candidate_with_fence(response: str) -> tuple[str, bool]:
+    m = _CODE_FENCE_RE.search(response)
+    if m is not None:
+        return m.group(1), True
+    return response, False
+
+
 def extract_python_candidate(response: str) -> str:
     """Extract the Python snippet from fenced markdown or fall back to raw response text."""
-    fences = [m.group(1) for m in _CODE_FENCE_RE.finditer(response)]
-    if fences:
-        return fences[0]
-    return response
+    return _extract_python_candidate_with_fence(response)[0]
 
 
-def assemble_humaneval_script(prompt: str, entry_point: str, response: str, test_src: str) -> tuple[str | None, str | None]:
-    """Assemble an executable HumanEval test script, handling full function or indented body completions."""
-    cand = extract_python_candidate(response)
+def _assemble_humaneval_from_cand(
+    prompt: str, entry_point: str, cand: str, test_src: str
+) -> tuple[str | None, str | None, _ParsedCode | None]:
     if not cand.strip():
-        return None, "extraction_error"
+        return None, "extraction_error", None
     if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", cand, re.MULTILINE):
         # Include any typing/helper imports from prompt header before the `def <entry_point>` line.
         def_match = re.search(rf"^def\s+{re.escape(entry_point)}\b", prompt, re.MULTILINE)
         header = prompt[: def_match.start()] if def_match is not None else ""
-        full_code = f"{header}\n{cand}\n"
+        prefix = f"{header}\n"
+        full_code = f"{prefix}{cand}\n"
+        cand_mode: Literal["top_level", "reindented_body", "indented_body"] = "top_level"
     else:
         body_lines = cand.splitlines()
-        if body_lines and not body_lines[0].startswith((" ", "\t")):
+        if not body_lines[0].startswith((" ", "\t")):
             cand = "\n".join(f"    {ln}" if ln.strip() else "" for ln in body_lines)
-        full_code = f"{prompt}\n{cand}\n"
+            cand_mode = "reindented_body"
+        else:
+            cand_mode = "indented_body"
+        prefix = f"{prompt}\n"
+        full_code = f"{prefix}{cand}\n"
     script = f"{full_code}\n{test_src}\ncheck({entry_point})\n"
-    try:
-        _ = ast.parse(script)
-    except SyntaxError:
-        return None, "syntax_error"
-    return script, None
+    tree = _parse_ast_or_none(script)
+    if tree is None:
+        return None, "syntax_error", None
+    return (
+        script,
+        None,
+        _ParsedCode(
+            tree=tree,
+            cand_start_line=prefix.count("\n") + 1,
+            tests_start_line=full_code.count("\n") + 2,
+            cand_mode=cand_mode,
+        ),
+    )
 
 
-def assemble_mbpp_script(test_setup_code: str, response: str, test_list: Sequence[str]) -> tuple[str | None, str | None]:
-    """Assemble an executable MBPP test script with AST syntax pre-check."""
-    cand = extract_python_candidate(response)
+def assemble_humaneval_script(
+    prompt: str, entry_point: str, response: str, test_src: str
+) -> tuple[str | None, str | None]:
+    """Assemble an executable HumanEval test script, handling full function or indented body completions."""
+    script, err, _ = _assemble_humaneval_from_cand(
+        prompt, entry_point, extract_python_candidate(response), test_src
+    )
+    return script, err
+
+
+def _assemble_mbpp_from_cand(
+    test_setup_code: str, cand: str, test_list: Sequence[str]
+) -> tuple[str | None, str | None, _ParsedCode | None]:
     if not cand.strip():
-        return None, "extraction_error"
+        return None, "extraction_error", None
     setup = f"{test_setup_code}\n" if test_setup_code.strip() else ""
+    prefix = f"{setup}{cand}\n\n"
     tests = "\n".join(str(t) for t in test_list)
-    script = f"{setup}{cand}\n\n{tests}\n"
-    try:
-        _ = ast.parse(script)
-    except SyntaxError:
-        return None, "syntax_error"
-    return script, None
+    script = f"{prefix}{tests}\n"
+    tree = _parse_ast_or_none(script)
+    if tree is None:
+        return None, "syntax_error", None
+    return (
+        script,
+        None,
+        _ParsedCode(
+            tree=tree,
+            cand_start_line=1,
+            tests_start_line=prefix.count("\n") + 1,
+        ),
+    )
+
+
+def assemble_mbpp_script(
+    test_setup_code: str, response: str, test_list: Sequence[str]
+) -> tuple[str | None, str | None]:
+    """Assemble an executable MBPP test script with AST syntax pre-check."""
+    script, err, _ = _assemble_mbpp_from_cand(
+        test_setup_code, extract_python_candidate(response), test_list
+    )
+    return script, err
+
+
+def _has_tail_hit(text: str) -> bool:
+    return len(text) > 100 and text[-40:] in text[:-40]
+
+
+def _has_repeated_line(text: str) -> bool:
+    counts: dict[str, int] = {}
+    for raw_line in text.splitlines():
+        norm = " ".join(raw_line.split()).lower()
+        if len(norm) < 4 or not any(ch.isalnum() for ch in norm):
+            continue
+        cnt = counts.get(norm, 0) + 1
+        if cnt >= 3:
+            return True
+        counts[norm] = cnt
+    return False
+
+
+def _extract_unclosed_fence_body(response: str) -> str | None:
+    if response.count("```") % 2 == 0:
+        return None
+    m = _OPEN_CODE_FENCE_RE.match(response, response.rfind("```"))
+    return None if m is None else (m.group(1) or "")
+
+
+def _extract_exception_name(raw_error: str) -> str:
+    m = _EXC_NAME_RE.match(raw_error.strip())
+    return m.group(1) if m is not None else "RuntimeError"
+
+
+def _is_arity_mismatch(exc_name: str, raw_error: str) -> bool:
+    return exc_name == "TypeError" and _ARITY_MISMATCH_RE.search(raw_error) is not None
+
+
+def _defined_names(stmts: Sequence[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+    for node in stmts:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name.split(".", maxsplit=1)[0] for alias in node.names)
+    return names
+
+
+def _expected_entry_point_from_stmts(stmts: Sequence[ast.stmt]) -> str | None:
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in _BUILTIN_NAMES:
+                return node.func.id
+    return None
+
+
+def _is_missing_entry(  # noqa: PLR0911
+    *,
+    task: str,
+    parsed_code: _ParsedCode,
+    entry_point: str | None,
+) -> bool:
+    if task == "openai_humaneval":
+        if not entry_point or parsed_code.cand_mode == "indented_body":
+            return False
+        if parsed_code.cand_mode == "reindented_body":
+            entry_def = next(
+                (
+                    n
+                    for n in parsed_code.tree.body
+                    if n.lineno < parsed_code.cand_start_line
+                    and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and n.name == entry_point
+                ),
+                None,
+            )
+            if entry_def is None:
+                return False
+            cand_stmts = [n for n in entry_def.body if n.lineno >= parsed_code.cand_start_line]
+            if any(isinstance(n, ast.Return) for n in cand_stmts):
+                return False
+        else:
+            cand_stmts = [
+                n
+                for n in parsed_code.tree.body
+                if parsed_code.cand_start_line <= n.lineno < parsed_code.tests_start_line
+            ]
+        if entry_point in _defined_names(cand_stmts):
+            return False
+        return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for n in cand_stmts)
+    solution_stmts = [n for n in parsed_code.tree.body if n.lineno < parsed_code.tests_start_line]
+    test_stmts = [n for n in parsed_code.tree.body if n.lineno >= parsed_code.tests_start_line]
+    mbpp_entry = entry_point or _expected_entry_point_from_stmts(test_stmts)
+    if not mbpp_entry:
+        return False
+    return mbpp_entry not in _defined_names(solution_stmts)
 
 
 def _run_code_scripts(
@@ -485,38 +444,39 @@ def _run_code_scripts(
     backend: SandboxBackend,
     max_workers: int = 8,
     timeout_s: float = WALL_TIMEOUT_SECONDS,
-) -> dict[int, tuple[bool, str | None]]:
-    outcomes: dict[int, tuple[bool, str | None]] = {}
+) -> dict[int, tuple[bool, str | None, str | None]]:
+    outcomes: dict[int, tuple[bool, str | None, str | None]] = {}
     runnable: list[tuple[int, str]] = []
     for idx, script, pre_err in scripts:
         if script is None:
-            outcomes[idx] = (False, pre_err or "extraction_error")
+            outcomes[idx] = (False, pre_err or "extraction_error", None)
         else:
             runnable.append((idx, script))
     if not runnable:
         return outcomes
 
-    def _exec_one(item: tuple[int, str]) -> tuple[int, bool, str | None]:
+    def _exec_one(item: tuple[int, str]) -> tuple[int, bool, str | None, str | None]:
         idx, src = item
         res = execute_python_script(src, backend=backend, timeout_s=timeout_s)
         if res.infra_error:
             raise SandboxInfraError(f"Code eval sandbox infra error on item {idx}: {res.error}")
         if res.ok:
-            return idx, True, None
-        err = (res.error or "runtime_error").lower()
+            return idx, True, None, None
+        raw_err = res.error or "RuntimeError"
+        err = raw_err.lower()
         if "timeout" in err or "timed_out" in err:
-            return idx, False, "timeout"
-        return idx, False, "runtime_or_assertion_error"
+            return idx, False, "timeout", raw_err
+        return idx, False, "runtime_or_assertion_error", raw_err
 
     workers = min(max_workers, len(runnable))
     if workers <= 1:
         for item in runnable:
-            idx, ok, err = _exec_one(item)
-            outcomes[idx] = (ok, err)
+            idx, ok, err, raw_err = _exec_one(item)
+            outcomes[idx] = (ok, err, raw_err)
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for idx, ok, err in pool.map(_exec_one, runnable):
-                outcomes[idx] = (ok, err)
+            for idx, ok, err, raw_err in pool.map(_exec_one, runnable):
+                outcomes[idx] = (ok, err, raw_err)
     return outcomes
 
 
@@ -570,6 +530,68 @@ def _batched_greedy_generate(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(slots=True)
+class _TurnTelemetry:
+    """Shared per-turn assistant parsing and telemetry accumulator for public eval tasks."""
+
+    valid_stops: int = 0
+    tail_hits: int = 0
+    think_started: int = 0
+    think_completed: int = 0
+    invalid_ctrl: int = 0
+    spurious_tool: int = 0
+    tot_toks: int = 0
+    tot_hidden_toks: int = 0
+    tot_visible_toks: int = 0
+
+    def record(
+        self,
+        gids: Sequence[int],
+        stop_r: str,
+        bt: Sequence[bytes],
+    ) -> tuple[ParsedAssistantTurn, bool, bool, JsonObject]:
+        parsed = parse_assistant_turn_ids(gids, bt)
+        started_think = bool(gids) and gids[0] == THINK_OPEN_ID
+        completed_think = parsed.think is not None
+        tail_hit = _has_tail_hit(parsed.content)
+        self.tot_toks += len(gids)
+        self.tot_hidden_toks += parsed.hidden_tokens
+        self.tot_visible_toks += parsed.visible_tokens
+        self.valid_stops += int(stop_r == "im_end")
+        self.think_started += int(started_think)
+        self.think_completed += int(completed_think)
+        self.invalid_ctrl += int(parsed.stop_reason in {"invalid_control", "eod_error"})
+        self.spurious_tool += int(bool(parsed.tool_calls))
+        self.tail_hits += int(tail_hit)
+        pred_fields: JsonObject = {
+            "stop_reason": stop_r,
+            "parsed_stop_reason": parsed.stop_reason,
+            "used_think": started_think,
+            "completed_think": completed_think,
+            "spurious_tool_calls": len(parsed.tool_calls),
+            "output_tokens": len(gids),
+            "hidden_tokens": parsed.hidden_tokens,
+            "visible_tokens": parsed.visible_tokens,
+            "tail_hit": tail_hit,
+            "response": parsed.content,
+        }
+        return parsed, started_think, completed_think, pred_fields
+
+    def summary(self, n_items: int) -> JsonObject:
+        denom = float(n_items)
+        return {
+            "tail_hit_rate": self.tail_hits / denom,
+            "valid_stop_rate": self.valid_stops / denom,
+            "think_used_rate": self.think_started / denom,
+            "think_completed_rate": self.think_completed / denom,
+            "invalid_control_rate": self.invalid_ctrl / denom,
+            "spurious_tool_call_rate": self.spurious_tool / denom,
+            "mean_output_tokens": self.tot_toks / denom,
+            "mean_hidden_tokens": self.tot_hidden_toks / denom,
+            "mean_visible_tokens": self.tot_visible_toks / denom,
+        }
+
+
 def _gsm8k_fail_reason(
     *, started_think: bool, completed_think: bool, parsed_stop: str, has_tool_calls: bool
 ) -> str:
@@ -580,7 +602,381 @@ def _gsm8k_fail_reason(
     return parsed_stop
 
 
-def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+def _eval_ifeval_task(  # noqa: PLR0913, PLR0914
+    session: StaticInferenceSession,
+    tok: Tokenizer,
+    bt: Sequence[bytes],
+    subset: Sequence[JsonObject],
+    *,
+    max_new_tokens: int,
+    max_seq_len: int,
+    batch_size: int,
+    preds_all: list[JsonObject] | None,
+    t0: float,
+) -> JsonObject:
+    n_items = len(subset)
+    prefs = [
+        (EOD_ID, *render_generation_prefix(tok, (ChatTurn(role="user", content=str(r["prompt"])),)))
+        for r in subset
+    ]
+    gen_ids, stops = _batched_greedy_generate(
+        session, prefs, max_new_tokens=max_new_tokens, max_seq_len=max_seq_len, batch_size=batch_size
+    )
+    telemetry = _TurnTelemetry()
+    s_prompt_ok = 0
+    l_prompt_ok = 0
+    v1_s_prompt_ok = 0
+    s_inst_ok = 0
+    l_inst_ok = 0
+    inst_total = 0
+    clean_stop_strict_ok = 0
+    empty_responses = 0
+    repeated_lines = 0
+    inst_passed_by_id: dict[str, int] = {}
+    inst_total_by_id: dict[str, int] = {}
+
+    for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
+        parsed, _, _, shared_pred = telemetry.record(gids, stop_r, bt)
+        has_text = bool(parsed.content.strip())
+        empty_responses += int(not has_text)
+        repeated_lines += int(_has_repeated_line(parsed.content))
+        iids = [str(x) for x in cast("Sequence[object]", row["instruction_id_list"])]
+        kws = [cast("Mapping[str, object]", x) for x in cast("Sequence[object]", row["kwargs"])]
+        sp, si, lp, li = score_ifeval_item(parsed.content, iids, kws)
+        v1_sp = sp if has_text else score_ifeval_item_v1_historical(parsed.content, iids, kws)[0]
+        s_prompt_ok += int(sp)
+        l_prompt_ok += int(lp)
+        v1_s_prompt_ok += int(v1_sp)
+        clean_stop_strict_ok += int(sp and stop_r == "im_end")
+        s_inst_ok += sum(int(x) for x in si)
+        l_inst_ok += sum(int(x) for x in li)
+        inst_total += len(iids)
+        for iid, passed_i in zip(iids, si, strict=True):
+            inst_total_by_id[iid] = inst_total_by_id.get(iid, 0) + 1
+            inst_passed_by_id[iid] = inst_passed_by_id.get(iid, 0) + int(passed_i)
+        if preds_all is not None:
+            preds_all.append(
+                {
+                    "task": "ifeval",
+                    "index": idx,
+                    "key": row.get("key"),
+                    "strict_prompt": sp,
+                    "historical_v1_strict_prompt": v1_sp,
+                    "loose_prompt": lp,
+                    "strict_insts": si,
+                    **shared_pred,
+                }
+            )
+    per_instruction_acc: dict[str, dict[str, int | float]] = {
+        iid: {
+            "passed": inst_passed_by_id[iid],
+            "total": inst_total_by_id[iid],
+            "acc": inst_passed_by_id[iid] / float(inst_total_by_id[iid]),
+        }
+        for iid in sorted(inst_total_by_id)
+    }
+    return {
+        "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
+        "n": n_items,
+        "n_instructions": inst_total,
+        "prompt_level_strict_acc": s_prompt_ok / float(n_items),
+        "historical_v1_strict_acc": v1_s_prompt_ok / float(n_items),
+        "inst_level_strict_acc": s_inst_ok / float(max(1, inst_total)),
+        "prompt_level_loose_acc": l_prompt_ok / float(n_items),
+        "inst_level_loose_acc": l_inst_ok / float(max(1, inst_total)),
+        "clean_stop_strict_acc": clean_stop_strict_ok / float(n_items),
+        "empty_response_rate": empty_responses / float(n_items),
+        "repeated_line_rate": repeated_lines / float(n_items),
+        **telemetry.summary(n_items),
+        "per_instruction_acc": per_instruction_acc,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+def _eval_gsm8k_task(  # noqa: PLR0913, PLR0914
+    session: StaticInferenceSession,
+    tok: Tokenizer,
+    bt: Sequence[bytes],
+    subset: Sequence[JsonObject],
+    *,
+    max_new_tokens: int,
+    max_seq_len: int,
+    batch_size: int,
+    preds_all: list[JsonObject] | None,
+    t0: float,
+) -> JsonObject:
+    n_items = len(subset)
+    prefs = [
+        (
+            EOD_ID,
+            *render_generation_prefix(
+                tok,
+                (
+                    ChatTurn(
+                        role="user",
+                        content=(
+                            f"{row['question']}\n\n"
+                            r"Solve this step by step and write the final numeric answer inside \boxed{...}."
+                        ),
+                    ),
+                ),
+            ),
+        )
+        for row in subset
+    ]
+    gen_ids, stops = _batched_greedy_generate(
+        session, prefs, max_new_tokens=max_new_tokens, max_seq_len=max_seq_len, batch_size=batch_size
+    )
+    telemetry = _TurnTelemetry()
+    correct = 0
+    clean_stop_boxed_ok = 0
+    extract_fail = 0
+    failed_by_reason: dict[str, int] = {}
+    src_counts: dict[str, int] = {"boxed": 0, "hashes": 0, "fallback": 0, "none": 0}
+
+    for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
+        parsed, started_think, completed_think, shared_pred = telemetry.record(gids, stop_r, bt)
+        gold = parse_gsm8k_gold(str(row["answer"]))
+        pred, pred_src = extract_gsm8k_answer_with_source(parsed.content)
+        src_counts[pred_src] += 1
+        if pred is None:
+            extract_fail += 1
+            reason = _gsm8k_fail_reason(
+                started_think=started_think,
+                completed_think=completed_think,
+                parsed_stop=parsed.stop_reason,
+                has_tool_calls=bool(parsed.tool_calls),
+            )
+            key = f"{stop_r}/{reason}"
+            failed_by_reason[key] = failed_by_reason.get(key, 0) + 1
+            ok = False
+        else:
+            ok = pred == gold
+        correct += int(ok)
+        strict_boxed = extract_gsm8k_strict_boxed(parsed.content)
+        clean_boxed_ok = strict_boxed is not None and strict_boxed == gold and stop_r == "im_end"
+        clean_stop_boxed_ok += int(clean_boxed_ok)
+        if preds_all is not None:
+            preds_all.append(
+                {
+                    "task": "gsm8k",
+                    "index": idx,
+                    "passed": ok,
+                    "clean_stop_boxed": clean_boxed_ok,
+                    "gold": str(gold),
+                    "pred": None if pred is None else str(pred),
+                    "strict_boxed_pred": None if strict_boxed is None else str(strict_boxed),
+                    "extraction_source": pred_src,
+                    **shared_pred,
+                }
+            )
+    return {
+        "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
+        "n": n_items,
+        "passed": correct,
+        "acc": correct / float(n_items),
+        "clean_stop_boxed_acc": clean_stop_boxed_ok / float(n_items),
+        "extraction_source_counts": src_counts,
+        "extraction_fail_counts": failed_by_reason,
+        "extraction_fail_rate": extract_fail / float(n_items),
+        "truncation_rate": (n_items - telemetry.valid_stops) / float(n_items),
+        **telemetry.summary(n_items),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+def _classify_code_failure(  # noqa: PLR0911, PLR0913
+    *,
+    task: str,
+    row: JsonObject,
+    response: str,
+    has_closed_fence: bool,
+    parsed_code: _ParsedCode | None,
+    stop_r: str,
+    err_cat: str,
+    raw_err: str | None,
+) -> tuple[str, str | None, bool]:
+    """Classify one non-passing code output into `(detailed_cat, exc_name, unclosed_prefix_compiles)`."""
+    if stop_r == "overlength":
+        return "prompt_overflow", None, False
+    if err_cat == "extraction_error":
+        return "extraction_error", None, False
+    if err_cat == "syntax_error":
+        unclosed_body = None if has_closed_fence else _extract_unclosed_fence_body(response)
+        if unclosed_body is not None:
+            if task == "openai_humaneval":
+                compiles = (
+                    _assemble_humaneval_from_cand(
+                        str(row["prompt"]), str(row["entry_point"]), unclosed_body, str(row["test"])
+                    )[0]
+                    is not None
+                )
+            else:
+                compiles = (
+                    _assemble_mbpp_from_cand(
+                        str(row.get("test_setup_code", "")),
+                        unclosed_body,
+                        cast("Sequence[str]", row["test_list"]),
+                    )[0]
+                    is not None
+                )
+            return "unclosed_fence", None, compiles
+        return "invalid_python", None, False
+    if err_cat == "timeout":
+        return "timeout", None, False
+    exc_name = _extract_exception_name(raw_err or "")
+    entry_point = str(row["entry_point"]) if task == "openai_humaneval" else None
+    if parsed_code is not None and _is_missing_entry(
+        task=task,
+        parsed_code=parsed_code,
+        entry_point=entry_point,
+    ):
+        return "missing_entry", exc_name, False
+    if exc_name == "AssertionError":
+        return "assertion_error", exc_name, False
+    if _is_arity_mismatch(exc_name, raw_err or ""):
+        return "arity_mismatch", exc_name, False
+    return "runtime_error", exc_name, False
+
+
+def _eval_code_task(  # noqa: PLR0913, PLR0914
+    task: str,
+    session: StaticInferenceSession,
+    tok: Tokenizer,
+    bt: Sequence[bytes],
+    subset: Sequence[JsonObject],
+    *,
+    sandbox_backend: SandboxBackend,
+    max_new_tokens: int,
+    max_seq_len: int,
+    batch_size: int,
+    preds_all: list[JsonObject] | None,
+    t0: float,
+) -> JsonObject:
+    n_items = len(subset)
+    prefs: list[tuple[int, ...]] = []
+    for row in subset:
+        if task == "openai_humaneval":
+            user_msg = (
+                "Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n"
+                f"```python\n{row['prompt']}```"
+            )
+        else:
+            tests_preview = "\n".join(str(t) for t in cast("Sequence[object]", row["test_list"]))
+            user_msg = (
+                f"{row['text']}\n\nYour code should pass these tests:\n"
+                f"```python\n{tests_preview}\n```\n\n"
+                "Return only the Python solution inside a ```python``` block."
+            )
+        prefs.append((EOD_ID, *render_generation_prefix(tok, (ChatTurn(role="user", content=user_msg),))))
+
+    gen_ids, stops = _batched_greedy_generate(
+        session, prefs, max_new_tokens=max_new_tokens, max_seq_len=max_seq_len, batch_size=batch_size
+    )
+    scripts: list[tuple[int, str | None, str | None]] = []
+    assembled: list[tuple[str, bool, _ParsedCode | None]] = []
+    valid_stops = 0
+    tot_toks = 0
+    for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
+        tot_toks += len(gids)
+        valid_stops += int(stop_r == "im_end")
+        resp_text = parse_assistant_turn_ids(gids, bt).content
+        cand, has_closed = _extract_python_candidate_with_fence(resp_text)
+        if task == "openai_humaneval":
+            sc, pre_err, pcode = _assemble_humaneval_from_cand(
+                str(row["prompt"]),
+                str(row["entry_point"]),
+                cand,
+                str(row["test"]),
+            )
+        else:
+            sc, pre_err, pcode = _assemble_mbpp_from_cand(
+                str(row.get("test_setup_code", "")),
+                cand,
+                cast("Sequence[str]", row["test_list"]),
+            )
+        scripts.append((idx, sc, pre_err))
+        assembled.append((resp_text, has_closed, pcode))
+
+    outcomes = _run_code_scripts(scripts, backend=sandbox_backend)
+    passed = 0
+    tail_hits = 0
+    unclosed_fence_prefix_compiles = 0
+    err_counts: dict[str, int] = {
+        "syntax_error": 0,
+        "runtime_or_assertion_error": 0,
+        "timeout": 0,
+        "extraction_error": 0,
+    }
+    detailed_err_counts: dict[str, int] = {
+        "prompt_overflow": 0,
+        "unclosed_fence": 0,
+        "invalid_python": 0,
+        "extraction_error": 0,
+        "missing_entry": 0,
+        "arity_mismatch": 0,
+        "assertion_error": 0,
+        "runtime_error": 0,
+        "timeout": 0,
+    }
+    exception_counts: dict[str, int] = {}
+    for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
+        ok, err_cat, raw_err = outcomes[idx]
+        resp_text, has_closed, pcode = assembled[idx]
+        tail_hit = _has_tail_hit(resp_text)
+        tail_hits += int(tail_hit)
+        passed += int(ok)
+        detailed_cat: str | None = None
+        exc_name: str | None = None
+        if not ok and err_cat is not None:
+            err_counts[err_cat] = err_counts.get(err_cat, 0) + 1
+            detailed_cat, exc_name, prefix_compiles = _classify_code_failure(
+                task=task,
+                row=row,
+                response=resp_text,
+                has_closed_fence=has_closed,
+                parsed_code=pcode,
+                stop_r=stop_r,
+                err_cat=err_cat,
+                raw_err=raw_err,
+            )
+            detailed_err_counts[detailed_cat] = detailed_err_counts.get(detailed_cat, 0) + 1
+            if exc_name is not None:
+                exception_counts[exc_name] = exception_counts.get(exc_name, 0) + 1
+            unclosed_fence_prefix_compiles += int(prefix_compiles)
+        if preds_all is not None:
+            preds_all.append(
+                {
+                    "task": task,
+                    "index": idx,
+                    "task_id": row.get("task_id"),
+                    "passed": ok,
+                    "failure_reason": err_cat,
+                    "detailed_failure_reason": detailed_cat,
+                    "exception": exc_name,
+                    "stop_reason": stop_r,
+                    "output_tokens": len(gids),
+                    "tail_hit": tail_hit,
+                    "response": resp_text,
+                }
+            )
+    return {
+        "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
+        "n": n_items,
+        "passed": passed,
+        "pass_at_1": passed / float(n_items),
+        "error_counts": err_counts,
+        "detailed_error_counts": detailed_err_counts,
+        "exception_counts": dict(sorted(exception_counts.items())),
+        "unclosed_fence_prefix_compiles": unclosed_fence_prefix_compiles,
+        "tail_hit_rate": tail_hits / float(n_items),
+        "valid_stop_rate": valid_stops / float(n_items),
+        "mean_output_tokens": tot_toks / float(n_items),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+def evaluate_posttrain_public_suite(  # noqa: PLR0913
     model: AROLanguageModel,
     tok: Tokenizer,
     *,
@@ -612,255 +1008,47 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             items, sha = load_verified_posttrain_suite(cache_dir, task)
             task_shas[task] = sha
             subset = items[:max_examples] if max_examples > 0 else items
-            n_items = len(subset)
 
             if task == "ifeval":
-                prefs = [
-                    (EOD_ID, *render_generation_prefix(tok, (ChatTurn(role="user", content=str(r["prompt"])),)))
-                    for r in subset
-                ]
-                gen_ids, stops = _batched_greedy_generate(
-                    session, prefs, max_new_tokens=max_new_tokens, max_seq_len=max_seq_len, batch_size=batch_size
+                results[task] = _eval_ifeval_task(
+                    session,
+                    tok,
+                    bt,
+                    subset,
+                    max_new_tokens=max_new_tokens,
+                    max_seq_len=max_seq_len,
+                    batch_size=batch_size,
+                    preds_all=preds_all,
+                    t0=t0,
                 )
-                s_prompt_ok = 0
-                l_prompt_ok = 0
-                s_inst_ok = 0
-                l_inst_ok = 0
-                inst_total = 0
-                valid_stops = 0
-                think_started = 0
-                think_completed = 0
-                invalid_ctrl = 0
-                spurious_tool = 0
-                tot_toks = 0
-                for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
-                    tot_toks += len(gids)
-                    if stop_r == "im_end":
-                        valid_stops += 1
-                    parsed = parse_assistant_turn_ids(gids, bt)
-                    started_think = bool(gids) and gids[0] == THINK_OPEN_ID
-                    completed_think = parsed.think is not None
-                    think_started += int(started_think)
-                    think_completed += int(completed_think)
-                    invalid_ctrl += int(parsed.stop_reason in {"invalid_control", "eod_error"})
-                    spurious_tool += int(bool(parsed.tool_calls))
-                    iids = [str(x) for x in cast("Sequence[object]", row["instruction_id_list"])]
-                    kws = [cast("Mapping[str, object]", x) for x in cast("Sequence[object]", row["kwargs"])]
-                    sp, si, lp, li = score_ifeval_item(parsed.content, iids, kws)
-                    s_prompt_ok += int(sp)
-                    l_prompt_ok += int(lp)
-                    s_inst_ok += sum(int(x) for x in si)
-                    l_inst_ok += sum(int(x) for x in li)
-                    inst_total += len(iids)
-                    if preds_all is not None:
-                        preds_all.append(
-                            {
-                                "task": task,
-                                "index": idx,
-                                "key": row.get("key"),
-                                "strict_prompt": sp,
-                                "loose_prompt": lp,
-                                "stop_reason": stop_r,
-                                "parsed_stop_reason": parsed.stop_reason,
-                                "used_think": started_think,
-                                "completed_think": completed_think,
-                                "spurious_tool_calls": len(parsed.tool_calls),
-                                "output_tokens": len(gids),
-                                "response": parsed.content,
-                            }
-                        )
-                results[task] = {
-                    "n": n_items,
-                    "n_instructions": inst_total,
-                    "prompt_level_strict_acc": s_prompt_ok / float(n_items),
-                    "inst_level_strict_acc": s_inst_ok / float(max(1, inst_total)),
-                    "prompt_level_loose_acc": l_prompt_ok / float(n_items),
-                    "inst_level_loose_acc": l_inst_ok / float(max(1, inst_total)),
-                    "valid_stop_rate": valid_stops / float(n_items),
-                    "think_used_rate": think_started / float(n_items),
-                    "think_completed_rate": think_completed / float(n_items),
-                    "invalid_control_rate": invalid_ctrl / float(n_items),
-                    "spurious_tool_call_rate": spurious_tool / float(n_items),
-                    "mean_output_tokens": tot_toks / float(n_items),
-                    "elapsed_s": round(time.monotonic() - t0, 2),
-                }
-
             elif task == "gsm8k":
-                prefs = [
-                    (
-                        EOD_ID,
-                        *render_generation_prefix(
-                            tok,
-                            (
-                                ChatTurn(
-                                    role="user",
-                                    content=(
-                                        f"{row['question']}\n\n"
-                                        r"Solve this step by step and write the final numeric answer inside \boxed{...}."
-                                    ),
-                                ),
-                            ),
-                        ),
-                    )
-                    for row in subset
-                ]
-                gen_ids, stops = _batched_greedy_generate(
-                    session, prefs, max_new_tokens=max_new_tokens, max_seq_len=max_seq_len, batch_size=batch_size
+                results[task] = _eval_gsm8k_task(
+                    session,
+                    tok,
+                    bt,
+                    subset,
+                    max_new_tokens=max_new_tokens,
+                    max_seq_len=max_seq_len,
+                    batch_size=batch_size,
+                    preds_all=preds_all,
+                    t0=t0,
                 )
-                correct = 0
-                extract_fail = 0
-                failed_by_reason: dict[str, int] = {}
-                truncated = 0
-                valid_stops = 0
-                think_started = 0
-                think_completed = 0
-                invalid_ctrl = 0
-                spurious_tool = 0
-                tot_toks = 0
-                for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
-                    tot_toks += len(gids)
-                    if stop_r == "im_end":
-                        valid_stops += 1
-                    else:
-                        truncated += 1
-                    parsed = parse_assistant_turn_ids(gids, bt)
-                    started_think = bool(gids) and gids[0] == THINK_OPEN_ID
-                    completed_think = parsed.think is not None
-                    think_started += int(started_think)
-                    think_completed += int(completed_think)
-                    invalid_ctrl += int(parsed.stop_reason in {"invalid_control", "eod_error"})
-                    spurious_tool += int(bool(parsed.tool_calls))
-                    gold = parse_gsm8k_gold(str(row["answer"]))
-                    pred = extract_gsm8k_answer(parsed.content)
-                    if pred is None:
-                        extract_fail += 1
-                        reason = _gsm8k_fail_reason(
-                            started_think=started_think,
-                            completed_think=completed_think,
-                            parsed_stop=parsed.stop_reason,
-                            has_tool_calls=bool(parsed.tool_calls),
-                        )
-                        key = f"{stop_r}/{reason}"
-                        failed_by_reason[key] = failed_by_reason.get(key, 0) + 1
-                        ok = False
-                    else:
-                        ok = pred == gold
-                    correct += int(ok)
-                    if preds_all is not None:
-                        preds_all.append(
-                            {
-                                "task": task,
-                                "index": idx,
-                                "passed": ok,
-                                "gold": str(gold),
-                                "pred": None if pred is None else str(pred),
-                                "stop_reason": stop_r,
-                                "parsed_stop_reason": parsed.stop_reason,
-                                "used_think": started_think,
-                                "completed_think": completed_think,
-                                "spurious_tool_calls": len(parsed.tool_calls),
-                                "output_tokens": len(gids),
-                                "response": parsed.content,
-                            }
-                        )
-                results[task] = {
-                    "n": n_items,
-                    "passed": correct,
-                    "acc": correct / float(n_items),
-                    "extraction_fail_counts": failed_by_reason,
-                    "extraction_fail_rate": extract_fail / float(n_items),
-                    "truncation_rate": truncated / float(n_items),
-                    "valid_stop_rate": valid_stops / float(n_items),
-                    "think_used_rate": think_started / float(n_items),
-                    "think_completed_rate": think_completed / float(n_items),
-                    "invalid_control_rate": invalid_ctrl / float(n_items),
-                    "spurious_tool_call_rate": spurious_tool / float(n_items),
-                    "mean_output_tokens": tot_toks / float(n_items),
-                    "elapsed_s": round(time.monotonic() - t0, 2),
-                }
-
             elif task in {"openai_humaneval", "mbpp"}:
                 if sandbox_backend is None:
                     raise ValueError(f"Evaluating {task!r} requires a SandboxBackend")
-                prefs: list[tuple[int, ...]] = []
-                for row in subset:
-                    if task == "openai_humaneval":
-                        user_msg = (
-                            "Complete the following Python function. Return only valid Python code inside a ```python``` block.\n\n"
-                            f"```python\n{row['prompt']}```"
-                        )
-                    else:
-                        tests_preview = "\n".join(str(t) for t in cast("Sequence[object]", row["test_list"]))
-                        user_msg = (
-                            f"{row['text']}\n\nYour code should pass these tests:\n"
-                            f"```python\n{tests_preview}\n```\n\n"
-                            "Return only the Python solution inside a ```python``` block."
-                        )
-                    prefs.append((EOD_ID, *render_generation_prefix(tok, (ChatTurn(role="user", content=user_msg),))))
-
-                gen_ids, stops = _batched_greedy_generate(
-                    session, prefs, max_new_tokens=max_new_tokens, max_seq_len=max_seq_len, batch_size=batch_size
+                results[task] = _eval_code_task(
+                    task,
+                    session,
+                    tok,
+                    bt,
+                    subset,
+                    sandbox_backend=sandbox_backend,
+                    max_new_tokens=max_new_tokens,
+                    max_seq_len=max_seq_len,
+                    batch_size=batch_size,
+                    preds_all=preds_all,
+                    t0=t0,
                 )
-                scripts: list[tuple[int, str | None, str | None]] = []
-                parsed_texts: list[str] = []
-                valid_stops = 0
-                tot_toks = 0
-                for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
-                    tot_toks += len(gids)
-                    if stop_r == "im_end":
-                        valid_stops += 1
-                    parsed = parse_assistant_turn_ids(gids, bt)
-                    parsed_texts.append(parsed.content)
-                    if task == "openai_humaneval":
-                        sc, pre_err = assemble_humaneval_script(
-                            str(row["prompt"]),
-                            str(row["entry_point"]),
-                            parsed.content,
-                            str(row["test"]),
-                        )
-                    else:
-                        sc, pre_err = assemble_mbpp_script(
-                            str(row.get("test_setup_code", "")),
-                            parsed.content,
-                            cast("Sequence[str]", row["test_list"]),
-                        )
-                    scripts.append((idx, sc, pre_err))
-
-                outcomes = _run_code_scripts(scripts, backend=sandbox_backend)
-                passed = 0
-                err_counts: dict[str, int] = {
-                    "syntax_error": 0,
-                    "runtime_or_assertion_error": 0,
-                    "timeout": 0,
-                    "extraction_error": 0,
-                }
-                for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
-                    ok, err_cat = outcomes[idx]
-                    passed += int(ok)
-                    if not ok and err_cat is not None:
-                        err_counts[err_cat] = err_counts.get(err_cat, 0) + 1
-                    if preds_all is not None:
-                        preds_all.append(
-                            {
-                                "task": task,
-                                "index": idx,
-                                "task_id": row.get("task_id"),
-                                "passed": ok,
-                                "failure_reason": err_cat,
-                                "stop_reason": stop_r,
-                                "output_tokens": len(gids),
-                                "response": parsed_texts[idx],
-                            }
-                        )
-                results[task] = {
-                    "n": n_items,
-                    "passed": passed,
-                    "pass_at_1": passed / float(n_items),
-                    "error_counts": err_counts,
-                    "valid_stop_rate": valid_stops / float(n_items),
-                    "mean_output_tokens": tot_toks / float(n_items),
-                    "elapsed_s": round(time.monotonic() - t0, 2),
-                }
             else:
                 raise ValueError(f"Unsupported post-training public task: {task!r}")
 
@@ -868,3 +1056,165 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 progress_fn(f"[posttrain_public_eval] finished {task}: {results[task]}")
 
     return results, task_shas, preds_all
+
+
+# ---------------------------------------------------------------------------
+# Independent checkpoint-bound 4-suite public release gate
+# ---------------------------------------------------------------------------
+
+
+def _finite_number(mapping: Mapping[str, object], key: str) -> float | None:
+    val = mapping.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _check_gate_min(
+    suite: Mapping[str, object], suite_name: str, key: str, threshold: float, reasons: list[str]
+) -> None:
+    val = _finite_number(suite, key)
+    if val is None:
+        reasons.append(f"{suite_name} missing numeric {key!r}")
+    elif val + 1e-12 < threshold:
+        reasons.append(f"{suite_name}.{key} {val:.4f} < required {threshold:.4f}")
+
+
+def _check_gate_max(
+    suite: Mapping[str, object], suite_name: str, key: str, threshold: float, reasons: list[str]
+) -> None:
+    val = _finite_number(suite, key)
+    if val is None:
+        reasons.append(f"{suite_name} missing numeric {key!r}")
+    elif val - 1e-12 > threshold:
+        reasons.append(f"{suite_name}.{key} {val:.4f} > allowed {threshold:.4f}")
+
+
+def _suite_code_caps(suite: Mapping[str, object]) -> float | None:
+    n_val = _finite_number(suite, "n")
+    vsr = _finite_number(suite, "valid_stop_rate")
+    if n_val is None or n_val <= 0.0 or vsr is None or not (0.0 <= vsr <= 1.0):
+        return None
+    return (1.0 - vsr) * n_val
+
+
+def _require_suite(
+    results: Mapping[str, object], suite_name: str, reasons: list[str]
+) -> Mapping[str, object] | None:
+    raw = results.get(suite_name)
+    if not isinstance(raw, Mapping):
+        reasons.append(f"missing required suite {suite_name!r}")
+        return None
+    suite = cast("Mapping[str, object]", raw)
+    if suite.get("scorer_version") != PUBLIC_EVAL_SCORER_VERSION:
+        reasons.append(
+            f"{suite_name} scorer_version {suite.get('scorer_version')!r} != {PUBLIC_EVAL_SCORER_VERSION!r}"
+        )
+    expected_n = PUBLIC_GATE_EXPECTED_COUNTS[suite_name]
+    actual_n = suite.get("n")
+    if isinstance(actual_n, bool) or not isinstance(actual_n, int) or actual_n != expected_n:
+        reasons.append(f"{suite_name}.n {actual_n!r} != required full suite count {expected_n}")
+    return suite
+
+
+def _check_public_suite_gates(
+    results: Mapping[str, object],
+    reasons: list[str],
+    *,
+    baseline_gsm8k_clean_boxed_acc: float,
+) -> None:
+    ifeval = _require_suite(results, "ifeval", reasons)
+    if ifeval is not None:
+        _check_gate_min(ifeval, "ifeval", "prompt_level_strict_acc", PUBLIC_GATE_MIN_IFEVAL_STRICT, reasons)
+        _check_gate_max(ifeval, "ifeval", "think_used_rate", PUBLIC_GATE_MAX_IFEVAL_THINK_RATE, reasons)
+        _check_gate_min(ifeval, "ifeval", "valid_stop_rate", PUBLIC_GATE_MIN_IFEVAL_VALID_STOP, reasons)
+
+    gsm8k = _require_suite(results, "gsm8k", reasons)
+    if gsm8k is not None:
+        _check_gate_min(gsm8k, "gsm8k", "acc", PUBLIC_GATE_MIN_GSM8K_ACC, reasons)
+        _check_gate_min(gsm8k, "gsm8k", "valid_stop_rate", PUBLIC_GATE_MIN_GSM8K_VALID_STOP, reasons)
+        clean_boxed = _finite_number(gsm8k, "clean_stop_boxed_acc")
+        if clean_boxed is None:
+            reasons.append("gsm8k missing numeric 'clean_stop_boxed_acc'")
+        elif clean_boxed <= baseline_gsm8k_clean_boxed_acc + 1e-12:
+            reasons.append(
+                f"gsm8k.clean_stop_boxed_acc {clean_boxed:.4f} did not improve over baseline "
+                + f"{baseline_gsm8k_clean_boxed_acc:.4f}"
+            )
+
+    he_suite = _require_suite(results, "openai_humaneval", reasons)
+    if he_suite is not None:
+        he_passed = _finite_number(he_suite, "passed")
+        if he_passed is None:
+            reasons.append("openai_humaneval missing numeric 'passed'")
+        elif he_passed + 1e-12 < PUBLIC_GATE_MIN_HUMANEVAL_PASSED:
+            reasons.append(
+                f"openai_humaneval.passed {he_passed:.0f} < required {PUBLIC_GATE_MIN_HUMANEVAL_PASSED}"
+            )
+
+    mbpp_suite = _require_suite(results, "mbpp", reasons)
+    if mbpp_suite is not None:
+        _check_gate_min(mbpp_suite, "mbpp", "pass_at_1", PUBLIC_GATE_MIN_MBPP_PASS_AT_1, reasons)
+
+    if he_suite is not None and mbpp_suite is not None:
+        he_caps = _suite_code_caps(he_suite)
+        mb_caps = _suite_code_caps(mbpp_suite)
+        if he_caps is None or mb_caps is None:
+            reasons.append("code suites missing valid 'n' or 'valid_stop_rate' for combined cap check")
+        elif he_caps + mb_caps > PUBLIC_GATE_MAX_COMBINED_CODE_CAPS + 1e-9:
+            reasons.append(
+                f"combined code caps {he_caps + mb_caps:.2f} > allowed {PUBLIC_GATE_MAX_COMBINED_CODE_CAPS}"
+            )
+
+
+def evaluate_public_release_gate(
+    report: Mapping[str, object],
+    *,
+    expected_checkpoint_sha256: str,
+    baseline_gsm8k_clean_boxed_acc: float = PUBLIC_GATE_BASELINE_GSM8K_CLEAN_BOXED,
+) -> dict[str, object]:
+    """Evaluate the independent checkpoint-bound 4-suite public release gate (IFEval/GSM8K/HumanEval/MBPP)."""
+    reasons: list[str] = []
+    expected_sha = expected_checkpoint_sha256.strip().lower()
+    if not expected_sha:
+        reasons.append("expected_checkpoint_sha256 must be non-empty")
+
+    if report.get("ok") is False:
+        reasons.append("public eval report marked ok=False")
+    top_scorer = report.get("scorer_version")
+    if top_scorer is not None and top_scorer != PUBLIC_EVAL_SCORER_VERSION:
+        reasons.append(f"report scorer_version {top_scorer!r} != {PUBLIC_EVAL_SCORER_VERSION!r}")
+    if "max_examples" in report:
+        max_ex = report.get("max_examples")
+        if isinstance(max_ex, bool) or not isinstance(max_ex, int) or max_ex != 0:
+            reasons.append(f"public eval report truncated with max_examples={max_ex!r} (must be 0)")
+
+    actual_sha = ""
+    model_raw = report.get("model")
+    if not isinstance(model_raw, Mapping):
+        reasons.append("report missing 'model' metadata")
+    else:
+        model_meta = cast("Mapping[str, object]", model_raw)
+        actual_sha = str(model_meta.get("checkpoint_sha256") or "").strip().lower()
+        if not actual_sha or actual_sha != expected_sha:
+            reasons.append(f"checkpoint_sha256 mismatch: got {actual_sha!r}, expected {expected_sha!r}")
+        if model_meta.get("checkpoint_sha256_verified") is not True:
+            reasons.append("model.checkpoint_sha256_verified is not True")
+
+    results_raw = report.get("results")
+    if not isinstance(results_raw, Mapping):
+        reasons.append("report missing 'results' mapping")
+    else:
+        _check_public_suite_gates(
+            cast("Mapping[str, object]", results_raw),
+            reasons,
+            baseline_gsm8k_clean_boxed_acc=baseline_gsm8k_clean_boxed_acc,
+        )
+
+    return {
+        "release": len(reasons) == 0,
+        "checkpoint_sha256": actual_sha,
+        "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
+        "reasons": reasons,
+    }

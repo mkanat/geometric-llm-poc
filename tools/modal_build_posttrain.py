@@ -11,21 +11,45 @@ independently via `verify_build(require_complete=False)`, and publishes `COMPLET
 
 from __future__ import annotations
 
+import ast
+import builtins
 import hashlib
 import importlib
 import json
 import math
 import random
+import re
+import sys
 import time
+import unicodedata
 from array import array
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
 import modal
 
+from aro.data.benchmark_registry import (
+    DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH,
+    POSTTRAIN_BENCHMARK_SPECS_BY_TASK,
+    POSTTRAIN_PUBLIC_TASKS,
+    load_verified_posttrain_suite,
+)
 from aro.data.chat_format import (
+    EOD_ID,
+    IM_END_ID,
+    IM_START_ID,
+    PAD_ID,
+    THINK_CLOSE_ID,
+    THINK_OPEN_ID,
+    TOOL_CALL_CLOSE_ID,
+    TOOL_CALL_OPEN_ID,
+    TOOL_RESP_CLOSE_ID,
+    TOOL_RESP_OPEN_ID,
+    TOOLS_CLOSE_ID,
+    TOOLS_OPEN_ID,
     ChatConversation,
     ChatTurn,
     adapt_openthoughts_row,
@@ -58,21 +82,30 @@ from aro.data.posttrain_sources import (
     adapt_math,
     adapt_pair,
     build_validated_preference_pair,
+    extract_row_unit_tests,
+    has_unrequested_repetition,
     is_concise_code_conversation,
+    is_long_form_chat_request,
     make_concise_python_conversation,
+    math_problem_source_kind,
+    prepare_explicit_think_conversation,
+    verify_python_code_tests_batch,
 )
 from aro.data.posttrain_tasks import (
     make_broad_code,
     make_code,
     make_compositional_chat,
+    make_contract_code,
     make_grounded,
     make_math,
+    make_primitive_math,
     make_python_tool_task,
     make_tool_world,
     make_tool_world_reference_conversation,
     make_unique_broad_code_panel,
     make_unique_math_panel,
     make_unique_python_tool_panel,
+    make_verified_if,
     make_word_problem,
     task_prompt_fingerprint,
 )
@@ -80,6 +113,7 @@ from aro.data.scaling_corpus import (
     atomic_write_json,
     load_verified_tokenizer,
     sha256_file,
+    token_id_byte_table,
 )
 from aro.data.sota_corpus import BenchmarkFirewall, ExactDocDeduplicator
 from aro.data.v5_recipe import route_v5_group_split
@@ -95,9 +129,17 @@ if TYPE_CHECKING:
 
     from tokenizers import Tokenizer
 
+    from aro.data.chat_format import TrainingRecord
     from aro.data.posttrain_data import PostTrainManifest
     from aro.data.posttrain_sources import PreferencePair
-    from aro.data.posttrain_tasks import ArithmeticDifficulty
+    from aro.data.posttrain_tasks import (
+        ArithmeticDifficulty,
+        ContractCodeStyle,
+        GroundedVariant,
+        PrimitiveMathOp,
+        Task,
+        VerifiedIFCategory,
+    )
 
     class _ParquetBatchProto(Protocol):
         def to_pylist(self) -> list[dict[str, object]]: ...
@@ -129,29 +171,6 @@ _GROUNDED_VARIANTS: tuple[Literal["normal", "swapped", "missing", "reordered"], 
     "swapped",
     "missing",
     "reordered",
-)
-# Dedicated 20-slot SFT training schedule: 17/20 (85%) answerable + 3/20 (15%) missing.
-_GROUNDED_TRAIN_VARIANTS: tuple[Literal["normal", "swapped", "missing", "reordered"], ...] = (
-    "normal",
-    "swapped",
-    "reordered",
-    "normal",
-    "swapped",
-    "reordered",
-    "missing",
-    "normal",
-    "swapped",
-    "reordered",
-    "normal",
-    "swapped",
-    "reordered",
-    "missing",
-    "normal",
-    "swapped",
-    "reordered",
-    "normal",
-    "swapped",
-    "missing",
 )
 
 
@@ -279,6 +298,12 @@ def _iter_local_cached_rows(fmt: str, local_files: Sequence[Path]) -> Iterator[M
                         yield cast("dict[str, object]", json.loads(line))
 
 
+def _cached_hf_split_matches(meta: Mapping[str, object], spec: SourceSpec) -> bool:
+    """Verify a cached HF mirror's recorded split matches `spec.hf_split` (guarding split upgrades)."""
+    raw_split = meta.get("hf_split")
+    return isinstance(raw_split, str) and raw_split.strip() == spec.hf_split
+
+
 def _make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
     """Return a `DatasetLoader` reading completed local volume mirrors offline-first, else live HF."""
     if hf_cache_dir is None:
@@ -289,14 +314,683 @@ def _make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
         marker = src_dir / "COMPLETE.json"
         if marker.is_file():
             meta = cast("dict[str, object]", json.loads(marker.read_text(encoding="utf-8")))
-            fmt = str(meta["format"])
-            rel_files = [str(f) for f in cast("list[object]", meta["files"])]
-            local_files = [src_dir / f for f in rel_files]
-            if local_files and all(p.is_file() for p in local_files):
-                return _iter_local_cached_rows(fmt, local_files)
+            if _cached_hf_split_matches(meta, spec):
+                fmt = str(meta["format"])
+                rel_files = [str(f) for f in cast("list[object]", meta["files"])]
+                local_files = [src_dir / f for f in rel_files]
+                if local_files and all(p.is_file() for p in local_files):
+                    return _iter_local_cached_rows(fmt, local_files)
         return _load_hf_stream(spec)
 
     return _loader
+
+
+_PUB_WS_RE = re.compile(r"\s+")
+_PUB_WORD_RE = re.compile(r"\w+", re.UNICODE)
+_PUB_MATH_TOK_RE = re.compile(r"(?:\d+(?:\.\d+)?|[+\-*/=%$]|[a-zA-Z]+)")
+_PUB_PY_FENCE_RE = re.compile(r"```(?:python|py|python3)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_PY_BUILTINS: frozenset[str] = frozenset(dir(builtins))
+
+
+def _norm_public_text(text: str) -> str:
+    return _PUB_WS_RE.sub(" ", unicodedata.normalize("NFKC", text).strip().lower())
+
+
+def _math_op_num_signature(norm: str) -> str:
+    return " ".join(_PUB_MATH_TOK_RE.findall(norm))
+
+
+def _strip_leading_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        return body[1:]
+    return body
+
+
+class _AstDocstringStripper(ast.NodeTransformer):
+    @override
+    def visit_Module(self, node: ast.Module) -> ast.AST:
+        _ = self.generic_visit(node)
+        node.body = [
+            s for s in _strip_leading_docstring(node.body) if not isinstance(s, (ast.Import, ast.ImportFrom))
+        ]
+        return node
+
+    @override
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        _ = self.generic_visit(node)
+        node.body = _strip_leading_docstring(node.body)
+        return node
+
+    @override
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        _ = self.generic_visit(node)
+        node.body = _strip_leading_docstring(node.body)
+        return node
+
+    @override
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        _ = self.generic_visit(node)
+        node.body = _strip_leading_docstring(node.body)
+        return node
+
+
+class _AstAlphaRenamer(ast.NodeTransformer):
+    def __init__(self) -> None:
+        self._map: dict[str, str] = {}
+
+    def _slot(self, name: str) -> str:
+        if name in _PY_BUILTINS or name.startswith("__"):
+            return name
+        mapped = self._map.get(name)
+        if mapped is None:
+            mapped = f"v{len(self._map)}"
+            self._map[name] = mapped
+        return mapped
+
+    @override
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node.name = self._slot(node.name)
+        node.returns = None
+        return self.generic_visit(node)
+
+    @override
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        node.name = self._slot(node.name)
+        node.returns = None
+        return self.generic_visit(node)
+
+    @override
+    def visit_arg(self, node: ast.arg) -> ast.AST:
+        node.arg = self._slot(node.arg)
+        node.annotation = None
+        return node
+
+    @override
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        node.id = self._slot(node.id)
+        return node
+
+
+def _python_ast_fingerprints(code: str) -> tuple[str | None, str | None]:
+    """Return `(exact_ast_fp, alpha_renamed_ast_fp)` for nontrivial Python snippets after removing docstrings/imports."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None, None
+    cleaned = cast("ast.AST", _AstDocstringStripper().visit(tree))
+    node_count = sum(1 for _ in ast.walk(cleaned))
+    if node_count < 12:
+        return None, None
+    exact_fp = hashlib.sha256(ast.dump(cleaned, include_attributes=False).encode("utf-8")).hexdigest()[:24]
+    if node_count < 25:
+        return exact_fp, None
+    renamed = cast("ast.AST", _AstAlphaRenamer().visit(cleaned))
+    renamed_fp = hashlib.sha256(ast.dump(renamed, include_attributes=False).encode("utf-8")).hexdigest()[:24]
+    return exact_fp, renamed_fp
+
+
+def _discover_public_eval_cache_dir(data_mount: Path) -> Path | None:
+    """Locate the pinned offline post-training public benchmark cache dir if all suite JSONs are present."""
+    cache_dir = data_mount / DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH
+    if cache_dir.is_dir() and all((cache_dir / f"{t}.json").is_file() for t in POSTTRAIN_PUBLIC_TASKS):
+        return cache_dir
+    return None
+
+
+def _collect_json_strings(val: object, out: list[str]) -> None:
+    if isinstance(val, str):
+        if val.strip():
+            out.append(val)
+    elif isinstance(val, dict):
+        for v in cast("dict[object, object]", val).values():
+            _collect_json_strings(v, out)
+    elif isinstance(val, list):
+        for item in cast("list[object]", val):
+            _collect_json_strings(item, out)
+
+
+_MIN_PROMPT_SUBSTR_CHARS = 20
+
+
+@dataclass(slots=True)
+class PublicBenchmarkContaminationFilter:
+    """Fast multi-layer contamination firewall over offline pinned IFEval, GSM8K, HumanEval, and MBPP suites."""
+
+    suite_meta: dict[str, dict[str, object]] = field(default_factory=dict)
+    _exact_texts: dict[str, tuple[str, str]] = field(default_factory=dict)
+    _math_sigs: dict[str, tuple[str, str]] = field(default_factory=dict)
+    _ast_fps: dict[str, tuple[str, str]] = field(default_factory=dict)
+    _doc_ngram_lens: list[int] = field(default_factory=list)
+    _doc_meta: list[tuple[str, str]] = field(default_factory=list)
+    _ngram_index: dict[tuple[str, ...], list[int]] = field(default_factory=dict)
+    _prompt_entries: list[tuple[str, str, str, str, tuple[str, ...]]] = field(default_factory=list)
+    _prompt_trigram_index: dict[tuple[str, str, str], list[int]] = field(default_factory=dict)
+    _prompt_fallback_idxs: list[int] = field(default_factory=list)
+    _prompt_index_dirty: bool = False
+    total_checked: int = 0
+    total_rejected: int = 0
+    rejected_by_task: dict[str, int] = field(default_factory=dict)
+    rejected_by_reason: dict[str, int] = field(default_factory=dict)
+    rejected_by_source: dict[str, int] = field(default_factory=dict)
+    rejected_samples: list[dict[str, str]] = field(default_factory=list)
+
+    def _index_text(
+        self,
+        task: str,
+        item_id: str,
+        text: str,
+        *,
+        index_math: bool = False,
+        is_prompt: bool = False,
+    ) -> None:
+        norm = _norm_public_text(text)
+        if len(norm) >= 12 and norm not in self._exact_texts:
+            self._exact_texts[norm] = (task, item_id)
+        if index_math:
+            sig = _math_op_num_signature(norm)
+            if len(sig) >= 16 and sig not in self._math_sigs:
+                self._math_sigs[sig] = (task, item_id)
+        words = _PUB_WORD_RE.findall(norm)
+        if is_prompt and len(norm) >= _MIN_PROMPT_SUBSTR_CHARS:
+            w_tuple = tuple(words)
+            w_norm = " ".join(w_tuple)
+            self._prompt_entries.append((task, item_id, norm, w_norm, w_tuple))
+            self._prompt_index_dirty = True
+        if len(words) >= 5:
+            ngrams = frozenset(tuple(words[i : i + 5]) for i in range(len(words) - 4))
+            if len(ngrams) >= 3:
+                doc_idx = len(self._doc_ngram_lens)
+                self._doc_ngram_lens.append(len(ngrams))
+                self._doc_meta.append((task, item_id))
+                for ng in ngrams:
+                    self._ngram_index.setdefault(ng, []).append(doc_idx)
+
+    def _ensure_prompt_index(self) -> None:
+        """Build rarest-3-word-shingle inverted index over all indexed reference prompts for O(words) lookup."""
+        if not self._prompt_index_dirty:
+            return
+        self._prompt_trigram_index.clear()
+        self._prompt_fallback_idxs.clear()
+        df: Counter[tuple[str, str, str]] = Counter()
+        for _task, _item_id, _norm, _w_norm, w_tuple in self._prompt_entries:
+            if len(w_tuple) >= 3:
+                seen_tg = {(w_tuple[i], w_tuple[i + 1], w_tuple[i + 2]) for i in range(len(w_tuple) - 2)}
+                for tg in seen_tg:
+                    df[tg] += 1
+        for p_idx, (_task, _item_id, _norm, _w_norm, w_tuple) in enumerate(self._prompt_entries):
+            if len(w_tuple) >= 3:
+                rarest = min(
+                    ((w_tuple[i], w_tuple[i + 1], w_tuple[i + 2]) for i in range(len(w_tuple) - 2)),
+                    key=lambda tg: (df[tg], tg),
+                )
+                self._prompt_trigram_index.setdefault(rarest, []).append(p_idx)
+            else:
+                self._prompt_fallback_idxs.append(p_idx)
+        self._prompt_index_dirty = False
+
+    def _index_code(self, task: str, item_id: str, code: str) -> None:
+        exact_fp, renamed_fp = _python_ast_fingerprints(code)
+        if exact_fp is not None and exact_fp not in self._ast_fps:
+            self._ast_fps[exact_fp] = (task, item_id)
+        if renamed_fp is not None and renamed_fp not in self._ast_fps:
+            self._ast_fps[renamed_fp] = (task, item_id)
+
+    def _index_suite_item(self, task: str, idx: int, item: Mapping[str, object]) -> None:
+        if task == "ifeval":
+            self._index_text(task, str(item.get("key", idx)), str(item.get("prompt", "")), is_prompt=True)
+            return
+        if task == "gsm8k":
+            item_id = f"gsm8k:{idx}"
+            self._index_text(task, item_id, str(item.get("question", "")), index_math=True, is_prompt=True)
+            ans = str(item.get("answer", ""))
+            if len(ans.strip()) >= 24:
+                self._index_text(task, item_id, ans, index_math=True)
+            return
+        if task == "openai_humaneval":
+            item_id = str(item.get("task_id", idx))
+            prompt = str(item.get("prompt", ""))
+            sol = str(item.get("canonical_solution", ""))
+            test = str(item.get("test", ""))
+            self._index_text(task, item_id, prompt, is_prompt=True)
+            if sol.strip():
+                self._index_text(task, item_id, sol)
+                self._index_code(task, item_id, sol)
+                self._index_code(task, item_id, f"{prompt}\n{sol}")
+            if test.strip():
+                self._index_text(task, item_id, test)
+            return
+        if task == "mbpp":
+            item_id = str(item.get("task_id", idx))
+            code = str(item.get("code", ""))
+            setup = str(item.get("test_setup_code", ""))
+            tests = "\n".join(str(t) for t in cast("list[object]", item.get("test_list", [])))
+            self._index_text(task, item_id, str(item.get("text", "")), is_prompt=True)
+            if code.strip():
+                self._index_text(task, item_id, code)
+                self._index_code(task, item_id, code)
+            if tests.strip():
+                self._index_text(task, item_id, tests)
+            if setup.strip():
+                self._index_text(task, item_id, setup)
+
+    @classmethod
+    def from_cache_dir(
+        cls,
+        cache_dir: Path,
+        *,
+        tasks: Sequence[str] = POSTTRAIN_PUBLIC_TASKS,
+    ) -> PublicBenchmarkContaminationFilter:
+        """Load, revision/SHA-256 verify, and index ALL pinned public benchmark JSON files from `cache_dir`."""
+        if not tasks:
+            raise ValueError("PublicBenchmarkContaminationFilter requires at least one pinned benchmark task")
+        filt = cls()
+        for task in tasks:
+            items, actual_sha = load_verified_posttrain_suite(cache_dir, task)
+            filt.suite_meta[task] = {
+                "hf_revision": POSTTRAIN_BENCHMARK_SPECS_BY_TASK[task].hf_revision,
+                "count": len(items),
+                "sha256": actual_sha,
+            }
+            for idx, item in enumerate(items):
+                filt._index_suite_item(task, idx, item)
+        filt._ensure_prompt_index()
+        return filt
+
+    def _match_prompt_substring(self, norm: str, words: Sequence[str]) -> tuple[str, str, str] | None:
+        """Check word-boundary normalized substring containment using the rarest-3-word shingle index."""
+        if not self._prompt_entries:
+            return None
+        self._ensure_prompt_index()
+        cand_padded: str | None = None
+        if self._prompt_trigram_index and len(words) >= 3:
+            for i in range(len(words) - 2):
+                refs = self._prompt_trigram_index.get((words[i], words[i + 1], words[i + 2]))
+                if refs is None:
+                    continue
+                if cand_padded is None:
+                    cand_padded = f" {' '.join(words)} "
+                for p_idx in refs:
+                    task, item_id, _ref_norm, ref_word_norm, _ref_words = self._prompt_entries[p_idx]
+                    if ref_word_norm and f" {ref_word_norm} " in cand_padded:
+                        return task, item_id, "prompt_substring_containment"
+        for p_idx in self._prompt_fallback_idxs:
+            task, item_id, ref_norm, ref_word_norm, _ref_words = self._prompt_entries[p_idx]
+            if ref_word_norm:
+                if cand_padded is None:
+                    cand_padded = f" {' '.join(words)} "
+                if f" {ref_word_norm} " in cand_padded:
+                    return task, item_id, "prompt_substring_containment"
+            elif re.search(rf"(?<!\w){re.escape(ref_norm)}(?!\w)", norm) is not None:
+                return task, item_id, "prompt_substring_containment"
+        return None
+
+    def match_text(  # noqa: PLR0911, PLR0912, PLR0914
+        self,
+        text: str,
+        *,
+        check_math: bool = False,
+        check_code: bool = False,
+    ) -> tuple[str, str, str] | None:
+        """Return `(task, item_id, reason)` if `text` collides with any indexed public benchmark item."""
+        norm = _norm_public_text(text)
+        if not norm:
+            return None
+        if len(norm) >= 12:
+            exact = self._exact_texts.get(norm)
+            if exact is not None:
+                return exact[0], exact[1], "exact_text"
+        if check_math and self._math_sigs:
+            sig = _math_op_num_signature(norm)
+            if len(sig) >= 16:
+                m_hit = self._math_sigs.get(sig)
+                if m_hit is not None:
+                    return m_hit[0], m_hit[1], "math_signature"
+        if check_code and self._ast_fps:
+            blocks = [m.group(1) for m in _PUB_PY_FENCE_RE.finditer(text)]
+            if not blocks and "def " in text:
+                blocks = [text]
+            for blk in blocks:
+                exact_fp, renamed_fp = _python_ast_fingerprints(blk)
+                if exact_fp is not None and exact_fp in self._ast_fps:
+                    task, item_id = self._ast_fps[exact_fp]
+                    return task, item_id, "ast_fingerprint"
+                if renamed_fp is not None and renamed_fp in self._ast_fps:
+                    task, item_id = self._ast_fps[renamed_fp]
+                    return task, item_id, "ast_fingerprint"
+
+        words = _PUB_WORD_RE.findall(norm)
+        substr_hit = self._match_prompt_substring(norm, words)
+        if substr_hit is not None:
+            return substr_hit
+
+        if self._ngram_index and len(words) >= 5:
+            c_ngrams = frozenset(tuple(words[i : i + 5]) for i in range(len(words) - 4))
+            if len(c_ngrams) >= 3:
+                hits: dict[int, int] = {}
+                for ng in c_ngrams:
+                    doc_ids = self._ngram_index.get(ng)
+                    if doc_ids is not None:
+                        for doc_idx in doc_ids:
+                            hits[doc_idx] = hits.get(doc_idx, 0) + 1
+                c_len = len(c_ngrams)
+                for doc_idx, inter in hits.items():
+                    b_len = self._doc_ngram_lens[doc_idx]
+                    jaccard = inter / float(c_len + b_len - inter)
+                    if jaccard >= 0.80:
+                        task, item_id = self._doc_meta[doc_idx]
+                        return task, item_id, "jaccard_5gram"
+                    if b_len >= 8 and (inter / float(b_len)) >= 0.90:
+                        task, item_id = self._doc_meta[doc_idx]
+                        return task, item_id, "prompt_containment"
+        return None
+
+    @staticmethod
+    def _iter_conversation_spans(conv: ChatConversation) -> Iterator[tuple[str, bool, bool]]:  # noqa: PLR0912
+        """Yield `(span, check_math, check_code)` covering system, user, assistant think/content/calls, and tool responses."""
+        sys_parts: list[str] = []
+        user_parts: list[str] = []
+        asst_parts: list[str] = []
+        think_parts: list[str] = []
+        for t in conv.turns:
+            if t.role == "system":
+                if t.content:
+                    sys_parts.append(t.content)
+                    yield t.content, True, ("def " in t.content or "```" in t.content)
+            elif t.role == "user":
+                if t.content:
+                    user_parts.append(t.content)
+                    yield t.content, True, ("def " in t.content or "```" in t.content)
+            elif t.role == "assistant":
+                if t.think:
+                    think_parts.append(t.think)
+                    yield t.think, True, ("def " in t.think or "```" in t.think)
+                if t.content:
+                    asst_parts.append(t.content)
+                    yield t.content, True, ("def " in t.content or "```" in t.content)
+                for tc in t.tool_calls:
+                    arg_strs: list[str] = []
+                    _collect_json_strings(tc.arguments, arg_strs)
+                    for s in arg_strs:
+                        yield s, True, ("def " in s or "```" in s)
+            elif t.role == "tool":
+                if t.content:
+                    yield t.content, True, ("def " in t.content or "```" in t.content)
+                for tr in t.tool_responses:
+                    resp_txt = (
+                        tr.content
+                        if isinstance(tr.content, str)
+                        else json.dumps(tr.content, ensure_ascii=False, sort_keys=True)
+                    )
+                    if resp_txt:
+                        yield resp_txt, True, ("def " in resp_txt or "```" in resp_txt)
+                    if not isinstance(tr.content, str):
+                        resp_strs: list[str] = []
+                        _collect_json_strings(tr.content, resp_strs)
+                        for s in resp_strs:
+                            yield s, True, ("def " in s or "```" in s)
+
+        sys_text = "\n".join(sys_parts)
+        user_text = "\n".join(user_parts)
+        asst_text = "\n".join(asst_parts)
+        think_text = "\n".join(think_parts)
+        if len(user_parts) > 1:
+            yield user_text, True, ("def " in user_text or "```" in user_text)
+        if len(asst_parts) > 1:
+            yield asst_text, True, ("def " in asst_text or "```" in asst_text)
+        if sys_text and user_text:
+            yield f"{sys_text}\n{user_text}", False, False
+        if user_text and asst_text:
+            yield f"{user_text}\n{asst_text}", False, False
+        if think_text and asst_text:
+            yield f"{think_text}\n{asst_text}", False, False
+
+    def check_conversations(
+        self,
+        convs: Sequence[ChatConversation],
+        *,
+        source: str = "",
+        row_id: str = "",
+    ) -> str | None:
+        """Check one logical row/pair across system, user, assistant think/content, and tool fields."""
+        self.total_checked += 1
+        seen_spans: set[tuple[str, bool, bool]] = set()
+        hit: tuple[str, str, str] | None = None
+        for conv in convs:
+            for span, check_math, check_code in self._iter_conversation_spans(conv):
+                key = (span, check_math, check_code)
+                if key in seen_spans:
+                    continue
+                seen_spans.add(key)
+                hit = self.match_text(span, check_math=check_math, check_code=check_code)
+                if hit is not None:
+                    break
+            if hit is not None:
+                break
+        if hit is None:
+            return None
+        task, item_id, reason = hit
+        tag = f"{task}:{reason}"
+        self.total_rejected += 1
+        self.rejected_by_task[task] = self.rejected_by_task.get(task, 0) + 1
+        self.rejected_by_reason[tag] = self.rejected_by_reason.get(tag, 0) + 1
+        if source:
+            self.rejected_by_source[source] = self.rejected_by_source.get(source, 0) + 1
+        if len(self.rejected_samples) < 200:
+            self.rejected_samples.append(
+                {"row_id": row_id, "source": source, "task": task, "item_id": item_id, "reason": reason}
+            )
+        return f"{tag}:{item_id}"
+
+    def check_conversation(
+        self,
+        conv: ChatConversation,
+        *,
+        source: str = "",
+        row_id: str = "",
+    ) -> str | None:
+        """Check all fields of one conversation against all 4 indexed public suites."""
+        return self.check_conversations((conv,), source=source, row_id=row_id)
+
+    def summary(self) -> dict[str, object]:
+        """Return structured contamination accounting for `build_receipt.json`."""
+        return {
+            "suites": dict(self.suite_meta),
+            "total_checked": self.total_checked,
+            "total_rejected": self.total_rejected,
+            "rejected_by_task": dict(sorted(self.rejected_by_task.items())),
+            "rejected_by_reason": dict(sorted(self.rejected_by_reason.items())),
+            "rejected_by_source": dict(sorted(self.rejected_by_source.items())),
+            "rejected_samples": list(self.rejected_samples),
+        }
+
+
+_DECODE_SPLIT_SPECIAL_IDS: frozenset[int] = frozenset(
+    {
+        IM_START_ID,
+        IM_END_ID,
+        THINK_OPEN_ID,
+        THINK_CLOSE_ID,
+        TOOL_CALL_OPEN_ID,
+        TOOL_CALL_CLOSE_ID,
+        TOOL_RESP_OPEN_ID,
+        TOOL_RESP_CLOSE_ID,
+        TOOLS_OPEN_ID,
+        TOOLS_CLOSE_ID,
+    }
+)
+_TURN_ROLE_PREFIXES: tuple[str, ...] = ("system\n", "user\n", "assistant\n", "tool\n")
+
+
+def _match_decoded_segment(
+    seg_ids: Sequence[int],
+    byte_table: Sequence[bytes],
+    public_filter: PublicBenchmarkContaminationFilter,
+) -> tuple[str, tuple[str, str, str] | None]:
+    """Decode one control-delimited token segment, strip turn role prefix, and check against `public_filter`."""
+    raw = b"".join(byte_table[t] for t in seg_ids).decode("utf-8", errors="replace")
+    for role_pref in _TURN_ROLE_PREFIXES:
+        if raw.startswith(role_pref):
+            raw = raw[len(role_pref) :]
+            break
+    seg = raw.strip()
+    if not seg:
+        return "", None
+    hit = public_filter.match_text(seg, check_math=True, check_code=("def " in seg or "```" in seg))
+    if hit is not None:
+        return seg, hit
+    if seg.startswith("{") and seg.endswith("}"):
+        try:
+            parsed_obj = cast("object", json.loads(seg))
+        except ValueError:
+            parsed_obj = None
+        if isinstance(parsed_obj, dict):
+            nested_strs: list[str] = []
+            _collect_json_strings(cast("dict[object, object]", parsed_obj), nested_strs)
+            for ns in nested_strs:
+                nhit = public_filter.match_text(ns, check_math=True, check_code=("def " in ns or "```" in ns))
+                if nhit is not None:
+                    return seg, nhit
+    return seg, None
+
+
+def _check_decoded_record_tokens(
+    rec_ids: Sequence[int],
+    byte_table: Sequence[bytes],
+    public_filter: PublicBenchmarkContaminationFilter,
+) -> tuple[str, str, str] | None:
+    """Decode one packed record span on control-token boundaries and run `public_filter.match_text`."""
+    seg_texts: list[str] = []
+    seg_start = 0
+    n_ids = len(rec_ids)
+    for pos in range(n_ids + 1):
+        if pos < n_ids and rec_ids[pos] not in _DECODE_SPLIT_SPECIAL_IDS:
+            continue
+        if pos > seg_start:
+            seg, hit = _match_decoded_segment(rec_ids[seg_start:pos], byte_table, public_filter)
+            if hit is not None:
+                return hit
+            if seg:
+                seg_texts.append(seg)
+        seg_start = pos + 1
+    if len(seg_texts) > 1:
+        return public_filter.match_text("\n".join(seg_texts))
+    return None
+
+
+def _clear_decoded_row_spans(  # noqa: PLR0913
+    buf: Sequence[int],
+    row_start: int,
+    row_end: int,
+    *,
+    label: str,
+    global_row_idx: int,
+    byte_table: Sequence[bytes],
+    public_filter: PublicBenchmarkContaminationFilter,
+) -> int:
+    """Check every EOD-delimited record span inside one packed window/slot row and return record count."""
+    checked = 0
+    pos = row_start
+    while pos < row_end:
+        tid = buf[pos]
+        if tid == PAD_ID:
+            break
+        if tid == EOD_ID:
+            pos += 1
+            continue
+        span_start = pos
+        while pos < row_end and buf[pos] != EOD_ID and buf[pos] != PAD_ID:
+            pos += 1
+        checked += 1
+        hit = _check_decoded_record_tokens(buf[span_start:pos], byte_table, public_filter)
+        if hit is not None:
+            task, item_id, reason = hit
+            raise ValueError(
+                f"Decoded-shard public benchmark contamination in {label} row {global_row_idx}: "
+                + f"{task}:{reason}:{item_id}"
+            )
+    return checked
+
+
+def _clear_single_shard(  # noqa: PLR0913
+    label: str,
+    ids_path: Path,
+    *,
+    row_len: int,
+    n_rows: int,
+    byte_table: Sequence[bytes],
+    public_filter: PublicBenchmarkContaminationFilter,
+) -> int:
+    """Stream-read `ids_path` in bounded 1024-row chunks and verify every packed record span."""
+    checked = 0
+    chunk_rows = 1024
+    row_bytes = row_len * 2
+    with ids_path.open("rb") as fh:
+        rows_done = 0
+        while rows_done < n_rows:
+            take = min(chunk_rows, n_rows - rows_done)
+            raw = fh.read(take * row_bytes)
+            if len(raw) != take * row_bytes:
+                raise ValueError(f"Truncated shard {ids_path} during decoded-shard public clearance")
+            buf = array("H")
+            buf.frombytes(raw)
+            if sys.byteorder != "little":
+                buf.byteswap()
+            for local_r in range(take):
+                row_start = local_r * row_len
+                checked += _clear_decoded_row_spans(
+                    buf,
+                    row_start,
+                    row_start + row_len,
+                    label=label,
+                    global_row_idx=rows_done + local_r,
+                    byte_table=byte_table,
+                    public_filter=public_filter,
+                )
+            rows_done += take
+    return checked
+
+
+def _clear_decoded_shards_against_public_filter(
+    out_dir: Path,
+    manifest: PostTrainManifest,
+    tok: Tokenizer,
+    public_filter: PublicBenchmarkContaminationFilter,
+) -> dict[str, int]:
+    """Decode every packed SFT and preference record span from binary shards and fail closed on any public overlap."""
+    byte_table = token_id_byte_table(tok)
+    checked_sft = 0
+    checked_pref = 0
+    for b_len in sorted(manifest.buckets):
+        b_stats = manifest.buckets[b_len]
+        if b_stats.num_windows > 0:
+            checked_sft += _clear_single_shard(
+                f"sft_L{b_len}",
+                out_dir / f"sft_L{b_len}" / "ids.bin",
+                row_len=b_len + 1,
+                n_rows=b_stats.num_windows,
+                byte_table=byte_table,
+                public_filter=public_filter,
+            )
+    if manifest.pref_pairs > 0:
+        checked_pref += _clear_single_shard(
+            f"pref_L{manifest.pref_slot_len}",
+            out_dir / f"pref_L{manifest.pref_slot_len}" / "ids.bin",
+            row_len=manifest.pref_slot_len + 1,
+            n_rows=manifest.pref_pairs,
+            byte_table=byte_table,
+            public_filter=public_filter,
+        )
+    return {
+        "checked_records": checked_sft + checked_pref,
+        "checked_sft_records": checked_sft,
+        "checked_pref_records": checked_pref,
+        "hits": 0,
+    }
 
 
 def _first_exchange_conv(conv: ChatConversation) -> ChatConversation | None:
@@ -572,6 +1266,7 @@ def build_local_preference_pairs(  # noqa: PLR0913
     seed: int = 42,
     pref_slot_len: int = 2048,
     firewall: BenchmarkFirewall | None = None,
+    public_filter: PublicBenchmarkContaminationFilter | None = None,
     excluded_fingerprints: frozenset[str] | None = None,
     seen_sft_prompt_fps: set[str] | None = None,
     seen_pair_fps: set[str] | None = None,
@@ -610,6 +1305,16 @@ def build_local_preference_pairs(  # noqa: PLR0913
         if firewall is not None and not (
             passes_v5_firewall_and_holdout(pair.chosen_conversation, firewall)
             and passes_v5_firewall_and_holdout(pair.rejected_conversation, firewall)
+        ):
+            continue
+        if (
+            public_filter is not None
+            and public_filter.check_conversations(
+                (pair.chosen_conversation, pair.rejected_conversation),
+                source=pair.source,
+                row_id=pair.pair_id,
+            )
+            is not None
         ):
             continue
         pair_fps.add(p_fp)
@@ -733,6 +1438,333 @@ def _iter_shuffled_stream(
     yield from buf
 
 
+_LOCAL_STRATUM_EXHAUST_MISSES = 256
+_VERIFIED_IF_STRATA: tuple[tuple[VerifiedIFCategory, float], ...] = (
+    ("combo", 0.20),
+    ("paragraphs", 0.20),
+    ("keywords_case", 0.20),
+    ("placeholders_lists", 0.15),
+    ("lengths", 0.15),
+    ("format_endings", 0.10),
+)
+_PRIMITIVE_MATH_STRATA: tuple[PrimitiveMathOp, ...] = ("mul", "add_sub", "div_reduce", "compare")
+_ARITHMETIC_DIFFICULTY_STRATA: tuple[tuple[ArithmeticDifficulty, float], ...] = (
+    ("c0", 0.10),
+    ("c1", 0.20),
+    ("c2", 0.30),
+    ("c3", 0.40),
+)
+_WORD_PROBLEM_STRATA: tuple[Literal["c1", "c2", "c3"], ...] = ("c1", "c2", "c3")
+_CONTRACT_CODE_STRATA: tuple[tuple[ContractCodeStyle, float], ...] = (
+    ("prose", 0.40),
+    ("docstring", 0.30),
+    ("examples", 0.30),
+)
+_GROUNDED_ANSWERABLE_VARIANTS: tuple[GroundedVariant, ...] = ("normal", "swapped", "reordered")
+
+type _LocalSample = tuple[ChatConversation | None, str, str, str, str, str | None]
+type _LocalSampler = Callable[[int, int], _LocalSample]
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalStratum:
+    """One weighted local SFT stratum pairing its reporting key with a typed candidate sampler."""
+
+    key: str
+    weight: float
+    sample: _LocalSampler
+
+
+def _task_sample(
+    tsk: Task,
+    src: str,
+    code_lang: str = "",
+    *,
+    with_canon: bool = True,
+) -> _LocalSample:
+    canon = str(tsk.private_key["canonical_key"]) if with_canon else None
+    return tsk.reference_conversation, tsk.task_id, tsk.group_id, src, code_lang, canon
+
+
+def _sample_comp_chat(draw_seed: int, _draw_idx: int) -> _LocalSample:
+    return _task_sample(make_compositional_chat(draw_seed, split="train"), "local_chat", with_canon=False)
+
+
+def _make_if_sampler(cat: VerifiedIFCategory) -> _LocalSampler:
+    def _sample(draw_seed: int, _draw_idx: int) -> _LocalSample:
+        return _task_sample(make_verified_if(draw_seed, category=cat, split="train"), "local_if")
+
+    return _sample
+
+
+def _make_prim_math_sampler(op: PrimitiveMathOp) -> _LocalSampler:
+    def _sample(draw_seed: int, _draw_idx: int) -> _LocalSample:
+        return _task_sample(make_primitive_math(draw_seed, op=op, split="train"), "local_math_prim")
+
+    return _sample
+
+
+def _make_math_sampler(lvl: int, diff: ArithmeticDifficulty) -> _LocalSampler:
+    def _sample(draw_seed: int, draw_idx: int) -> _LocalSample:
+        tsk = make_math(draw_seed, level=lvl, request_think=(draw_idx % 10 == 9), split="train", difficulty=diff)
+        return _task_sample(tsk, "local_math")
+
+    return _sample
+
+
+def _make_word_problem_sampler(diff: Literal["c1", "c2", "c3"]) -> _LocalSampler:
+    def _sample(draw_seed: int, _draw_idx: int) -> _LocalSample:
+        return _task_sample(make_word_problem(draw_seed, split="train", difficulty=diff), "local_math_word")
+
+    return _sample
+
+
+def _sample_basic_code(draw_seed: int, _draw_idx: int) -> _LocalSample:
+    return _task_sample(make_code(draw_seed, language="python", split="train"), "local_code", "python")
+
+
+def _make_broad_code_sampler(fam: int) -> _LocalSampler:
+    def _sample(draw_seed: int, _draw_idx: int) -> _LocalSample:
+        return _task_sample(make_broad_code(draw_seed, split="train", family=fam), "local_code_broad", "python")
+
+    return _sample
+
+
+def _make_contract_code_sampler(style: ContractCodeStyle) -> _LocalSampler:
+    def _sample(draw_seed: int, _draw_idx: int) -> _LocalSample:
+        return _task_sample(make_contract_code(draw_seed, style=style, split="train"), "local_code_contract", "python")
+
+    return _sample
+
+
+def _sample_py_tool(draw_seed: int, _draw_idx: int) -> _LocalSample:
+    return _task_sample(make_python_tool_task(draw_seed, split="train"), "local_python_tool")
+
+
+def _make_warehouse_tool_sampler(tok: Tokenizer, *, use_long: bool, is_easy: bool) -> _LocalSampler:
+    def _sample(draw_seed: int, draw_idx: int) -> _LocalSample:
+        t_turns = (4, 6, 8)[draw_idx % 3] if use_long else 4
+        t_ctx = 3600 if (use_long and draw_idx % 3 == 2) else 0
+        w = make_tool_world(
+            draw_seed,
+            turns=t_turns,
+            split="train",
+            tok=tok if t_ctx > 0 else None,
+            context_budget=t_ctx,
+            train_easy=is_easy,
+        )
+        return make_tool_world_reference_conversation(w), w.world_id, w.world_id, "local_tools", "", None
+
+    return _sample
+
+
+def _make_grounded_sampler(
+    tok: Tokenizer,
+    *,
+    use_long: bool,
+    var: GroundedVariant,
+    is_easy: bool,
+) -> _LocalSampler:
+    def _sample(draw_seed: int, draw_idx: int) -> _LocalSample:
+        budget = (256, 256, 4096, 7168)[draw_idx % 4] if use_long else 256
+        tsk = make_grounded(
+            draw_seed,
+            tok,
+            budget,
+            variant=var,
+            split="train",
+            train_easy=is_easy,
+        )
+        return _task_sample(tsk, "local_grounded", with_canon=False)
+
+    return _sample
+
+
+def _allocate_int_targets(total: int, weights: Sequence[float]) -> list[int]:
+    """Apportion `total` into non-negative integers summing exactly to `total` via largest remainder."""
+    if total <= 0 or not weights:
+        return [0] * len(weights)
+    w_sum = sum(weights)
+    if w_sum <= 0.0:
+        return [0] * len(weights)
+    exact = [total * (w / w_sum) for w in weights]
+    floors = [math.floor(x) for x in exact]
+    rem = total - sum(floors)
+    if rem > 0:
+        order = sorted(range(len(weights)), key=lambda i: (-(exact[i] - floors[i]), i))
+        for i in order[:rem]:
+            floors[i] += 1
+    return floors
+
+
+def _pick_deficit_stratum(
+    targets: Sequence[int],
+    accs: Sequence[int],
+    exhausted: Sequence[bool],
+) -> int | None:
+    """Return index of non-exhausted stratum with largest positive relative remaining token deficit."""
+    best_i: int | None = None
+    best_key: tuple[float, int, int] | None = None
+    for i, (tgt, acc, ex) in enumerate(zip(targets, accs, exhausted, strict=True)):
+        if ex or tgt <= 0:
+            continue
+        rem = tgt - acc
+        if rem <= 0:
+            continue
+        key = (rem / float(tgt), rem, -i)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_i = i
+    return best_i
+
+
+def _build_local_domain_strata(
+    domain: Literal["chat", "math", "code", "tools", "grounded"],
+    data_cfg: PostTrainDataConfig,
+    *,
+    tok: Tokenizer,
+    use_long: bool,
+) -> tuple[list[_LocalStratum], dict[int, int]]:
+    """Build `(strata, rollover_next)` for retained-scored-token-deficit local allocation."""
+    strata: list[_LocalStratum] = []
+    rollover: dict[int, int] = {}
+
+    if domain == "chat":
+        strata.append(_LocalStratum("comp_chat", 0.20, _sample_comp_chat))
+        strata.extend(
+            _LocalStratum(f"if:{cat}", 0.80 * w, _make_if_sampler(cat))
+            for cat, w in _VERIFIED_IF_STRATA
+        )
+        return strata, rollover
+
+    if domain == "math":
+        strata.extend(
+            _LocalStratum(f"prim:{op}", (4.0 / 18.0) * 0.25, _make_prim_math_sampler(op))
+            for op in _PRIMITIVE_MATH_STRATA
+        )
+        for lvl, lw in ((1, 0.40), (2, 0.30), (3, 0.30)):
+            lvl_start = len(strata)
+            strata.extend(
+                _LocalStratum(f"math:l{lvl}:{diff}", (6.0 / 18.0) * lw * dw, _make_math_sampler(lvl, diff))
+                for diff, dw in _ARITHMETIC_DIFFICULTY_STRATA
+            )
+            for offset in range(3):
+                rollover[lvl_start + offset] = lvl_start + offset + 1
+        strata.extend(
+            _LocalStratum(f"word:{wp_d}", (8.0 / 18.0) / 3.0, _make_word_problem_sampler(wp_d))
+            for wp_d in _WORD_PROBLEM_STRATA
+        )
+        return strata, rollover
+
+    if domain == "code":
+        strata.append(_LocalStratum("code:basic", 0.10, _sample_basic_code))
+        strata.extend(
+            _LocalStratum(f"code:broad:{fam}", 0.45 / 18.0, _make_broad_code_sampler(fam))
+            for fam in range(18)
+        )
+        strata.extend(
+            _LocalStratum(f"code:contract:{style}", 0.45 * sw, _make_contract_code_sampler(style))
+            for style, sw in _CONTRACT_CODE_STRATA
+        )
+        return strata, rollover
+
+    if domain == "tools":
+        tools_local_share = data_cfg.local_shares.get("tools", 0.0)
+        py_frac = (
+            max(0.0, min(1.0, data_cfg.local_python_tool_share / tools_local_share))
+            if tools_local_share > 0.0
+            else 0.0
+        )
+        wh_frac = max(0.0, 1.0 - py_frac)
+        if py_frac > 0.0:
+            strata.append(_LocalStratum("tools:py", py_frac, _sample_py_tool))
+        if wh_frac > 0.0:
+            strata.extend(
+                (
+                    _LocalStratum(
+                        "tools:wh:easy",
+                        wh_frac * 0.5,
+                        _make_warehouse_tool_sampler(tok, use_long=use_long, is_easy=True),
+                    ),
+                    _LocalStratum(
+                        "tools:wh:std",
+                        wh_frac * 0.5,
+                        _make_warehouse_tool_sampler(tok, use_long=use_long, is_easy=False),
+                    ),
+                )
+            )
+        return strata, rollover
+
+    # domain == "grounded": 25% missing + 75% answerable (normal/swapped/reordered, 1/3 easy & 2/3 standard).
+    strata.append(
+        _LocalStratum(
+            "grounded:missing:std",
+            0.25,
+            _make_grounded_sampler(tok, use_long=use_long, var="missing", is_easy=False),
+        )
+    )
+    for var in _GROUNDED_ANSWERABLE_VARIANTS:
+        strata.extend(
+            (
+                _LocalStratum(
+                    f"grounded:{var}:easy",
+                    0.75 / 9.0,
+                    _make_grounded_sampler(tok, use_long=use_long, var=var, is_easy=True),
+                ),
+                _LocalStratum(
+                    f"grounded:{var}:std",
+                    (0.75 * 2.0) / 9.0,
+                    _make_grounded_sampler(tok, use_long=use_long, var=var, is_easy=False),
+                ),
+            )
+        )
+    return strata, rollover
+
+
+def _render_and_check_bucket(
+    tok: Tokenizer,
+    conv: ChatConversation,
+    max_sft_bucket: int | None,
+    counter: QuarantineCounter | None = None,
+) -> tuple[TrainingRecord, int] | None:
+    """Render `conv`, enforce `max_sft_bucket` and positive scored tokens, and return `(rendered, scored_tokens)`."""
+    rendered = render_training_record(tok, conv)
+    if max_sft_bucket is not None and len(rendered.record.body_ids) + 2 > max_sft_bucket + 1:
+        if counter is not None:
+            counter.reject("overlength")
+        return None
+    scored = sum(e - s for s, e in rendered.assistant_spans)
+    if scored <= 0:
+        if counter is not None:
+            counter.reject("zero_scored_tokens")
+        return None
+    return rendered, scored
+
+
+def _pick_grounded_stratum(
+    rec_counts: Sequence[int],
+    exhausted: Sequence[bool],
+    ans_weights: Sequence[float],
+) -> int | None:
+    """Enforce <=25% missing by accepted record count while balancing 75% answerable variants & widths."""
+    total_recs = sum(rec_counts)
+    missing_recs = rec_counts[0]
+    if not exhausted[0] and (missing_recs + 1) * 4 <= total_recs + 1:
+        return 0
+    ans_recs = total_recs - missing_recs
+    best_i: int | None = None
+    best_key: tuple[float, int, int] | None = None
+    for i in range(1, len(rec_counts)):
+        if exhausted[i]:
+            continue
+        deficit = (ans_recs + 1) * ans_weights[i - 1] - rec_counts[i]
+        key = (deficit, -rec_counts[i], -i)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_i = i
+    return best_i
+
+
 def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -747,30 +1779,36 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     data_cfg: PostTrainDataConfig,
     max_examples: int | None = None,
     compact: bool = False,
+    public_filter: PublicBenchmarkContaminationFilter | None = None,
+    alloc_stats_out: dict[str, object] | None = None,
+    fail_on_stratum_exhaustion: bool = False,
 ) -> tuple[list[PostTrainRow], int]:
-    """Generate explicitly allocated local SFT rows for `domain` (bounded by scored budget and example cap)."""
+    """Generate explicitly allocated local SFT rows without silent cross-bucket rollover."""
     if target_scored_tokens <= 0:
         return [], 0
+    strata, rollover_next = _build_local_domain_strata(domain, data_cfg, tok=tok, use_long=use_long)
+    if not strata:
+        return [], 0
+    targets = _allocate_int_targets(target_scored_tokens, [s.weight for s in strata])
+    initial_targets = list(targets)
+    n_strata = len(strata)
+    accs = [0] * n_strata
+    rec_counts = [0] * n_strata
+    draw_counts = [0] * n_strata
+    consec_misses = [0] * n_strata
+    exhausted = [False] * n_strata
+    deviations: list[dict[str, object]] = []
+    exhausted_non_rollover: list[dict[str, object]] = []
+    ans_weights: list[float] = []
+    if domain == "grounded":
+        ans_w_sum = sum(s.weight for s in strata[1:])
+        ans_weights = [s.weight / ans_w_sum for s in strata[1:]] if ans_w_sum > 0.0 else []
+
     rows: list[PostTrainRow] = []
     scored_acc = 0
-    py_tool_scored_acc = 0
-    tools_local_share = data_cfg.local_shares.get("tools", 0.0)
-    py_tool_target = (
-        round(target_scored_tokens * (data_cfg.local_python_tool_share / tools_local_share))
-        if (domain == "tools" and tools_local_share > 0.0)
-        else 0
-    )
-    wh_tool_target = max(0, target_scored_tokens - py_tool_target) if domain == "tools" else 0
-    wh_tool_scored_acc = 0
-    wp_math_target = round(target_scored_tokens * 0.40) if domain == "math" else 0
-    arith_math_target = max(0, target_scored_tokens - wp_math_target) if domain == "math" else 0
-    wp_math_scored_acc = 0
-    arith_math_scored_acc = 0
-    wp_math_idx = 0
-    arith_math_idx = 0
-    seen_math_canons: set[str] = set()
+    seen_canons: set[str] = set()
     example_cap = max_examples if max_examples is not None else max(target_scored_tokens // 4, 256)
-    max_attempts = max(example_cap * 4, target_scored_tokens // 4, 256)
+    max_attempts = max(example_cap * 8, target_scored_tokens // 2, 4_096)
     seed_base = {
         "chat": 1_000_000,
         "math": 1_200_000,
@@ -778,130 +1816,435 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "tools": 1_400_000,
         "grounded": 1_500_000,
     }[domain]
-    for idx in range(max_attempts):
+
+    for _ in range(max_attempts):
         if scored_acc >= target_scored_tokens or len(rows) >= example_cap:
             break
-        code_lang = ""
-        math_canon: str | None = None
-        if domain == "chat":
-            tsk = make_compositional_chat(seed + seed_base + idx, split="train")
-            conv = tsk.reference_conversation
-            row_id, group_id, src = tsk.task_id, tsk.group_id, "local_chat"
-        elif domain == "math":
-            want_wp = wp_math_scored_acc < wp_math_target and (
-                arith_math_scored_acc >= arith_math_target
-                or (wp_math_scored_acc * 3 <= arith_math_scored_acc * 2)
+        s_idx = (
+            _pick_grounded_stratum(rec_counts, exhausted, ans_weights)
+            if domain == "grounded"
+            else _pick_deficit_stratum(targets, accs, exhausted)
+        )
+        if s_idx is None:
+            break
+        d_idx = draw_counts[s_idx]
+        draw_counts[s_idx] = d_idx + 1
+        draw_seed = seed + seed_base + s_idx * 100_000 + d_idx
+        conv, row_id, group_id, src, code_lang, canon_key = strata[s_idx].sample(draw_seed, d_idx)
+
+        accepted = False
+        if conv is not None and (canon_key is None or canon_key not in seen_canons):
+            user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
+            passes_filters = (
+                user_fp not in seen_sft_fps
+                and not (excluded_fingerprints and matches_exclusion_fingerprints(conv, user_fp, excluded_fingerprints))
+                and (firewall is None or passes_v5_firewall_and_holdout(conv, firewall))
+                and (public_filter is None or public_filter.check_conversation(conv, source=src, row_id=row_id) is None)
             )
-            if want_wp:
-                wp_diff: Literal["c1", "c2", "c3"] = ("c1", "c2", "c3")[wp_math_idx % 3]
-                tsk = make_word_problem(seed + seed_base + 200_000 + wp_math_idx, split="train", difficulty=wp_diff)
-                wp_math_idx += 1
-                src = "local_math_word"
+            if passes_filters:
+                checked = _render_and_check_bucket(tok, conv, max_bucket)
+                if checked is not None:
+                    rendered, row_scored = checked
+                    seen_sft_fps.add(user_fp)
+                    if canon_key is not None:
+                        seen_canons.add(canon_key)
+                    is_closed_loop = not conv.call_only and any(t.role == "tool" for t in conv.turns)
+                    is_concise: bool | None = True if domain == "code" else None
+                    rows.append(
+                        PostTrainRow(
+                            row_id=row_id,
+                            group_id=group_id,
+                            domain=domain,
+                            source=src,
+                            conversation=None if compact else conv,
+                            code_lang=code_lang,
+                            body_ids=array("H", rendered.record.body_ids),
+                            assistant_action_mask=bytes(rendered.assistant_action_mask),
+                            user_fp=user_fp,
+                            is_closed_tool_loop=is_closed_loop,
+                            is_concise_code=is_concise,
+                            scored_tokens=row_scored,
+                        )
+                    )
+                    accs[s_idx] += row_scored
+                    rec_counts[s_idx] += 1
+                    scored_acc += row_scored
+                    consec_misses[s_idx] = 0
+                    accepted = True
+
+        if not accepted:
+            consec_misses[s_idx] += 1
+            if consec_misses[s_idx] >= _LOCAL_STRATUM_EXHAUST_MISSES:
+                exhausted[s_idx] = True
+                intended = targets[s_idx]
+                residual = max(0, intended - accs[s_idx])
+                targets[s_idx] = accs[s_idx]
+                nxt: int | None = rollover_next.get(s_idx)
+                while nxt is not None and exhausted[nxt]:
+                    nxt = rollover_next.get(nxt)
+                if nxt is not None and residual > 0:
+                    targets[nxt] += residual
+                    deviations.append(
+                        {
+                            "from": strata[s_idx].key,
+                            "to": strata[nxt].key,
+                            "rolled_tokens": residual,
+                            "accepted_tokens": accs[s_idx],
+                            "intended_tokens": intended,
+                        }
+                    )
+                elif residual > 0 or domain == "grounded":
+                    dev: dict[str, object] = {
+                        "from": strata[s_idx].key,
+                        "to": None,
+                        "unfilled_tokens": residual,
+                        "accepted_tokens": accs[s_idx],
+                        "intended_tokens": intended,
+                        "accepted_records": rec_counts[s_idx],
+                    }
+                    deviations.append(dev)
+                    exhausted_non_rollover.append(dev)
+
+    if alloc_stats_out is not None:
+        dom_stats: dict[str, object] = {
+            "target_tokens": target_scored_tokens,
+            "actual_tokens": scored_acc,
+            "records": len(rows),
+            "strata_intended_tokens": {s.key: initial_targets[i] for i, s in enumerate(strata)},
+            "strata_tokens": {s.key: accs[i] for i, s in enumerate(strata)},
+            "strata_records": {s.key: rec_counts[i] for i, s in enumerate(strata)},
+            "deviations": deviations,
+        }
+        if domain == "grounded":
+            tot_r = len(rows)
+            miss_r = rec_counts[0]
+            dom_stats["allocation_mode"] = "record_capped_missing"
+            dom_stats["missing_records"] = miss_r
+            dom_stats["answerable_records"] = tot_r - miss_r
+            dom_stats["missing_record_share"] = round(miss_r / float(tot_r), 5) if tot_r > 0 else 0.0
+            dom_stats["strata_intended_record_shares"] = {s.key: round(s.weight, 5) for s in strata}
+        alloc_stats_out[domain] = dom_stats
+
+    if fail_on_stratum_exhaustion and exhausted_non_rollover:
+        details = ", ".join(
+            f"{d['from']} (realized={d['accepted_tokens']} / intended={d['intended_tokens']} tokens, "
+            + f"records={d['accepted_records']})"
+            for d in exhausted_non_rollover
+        )
+        raise ValueError(
+            f"Local {domain!r} allocation exhausted non-rollover strata without silent rollover: {details}"
+        )
+    return rows, scored_acc
+
+
+_OPENMATH_MIN_SCORED = 16
+_OPENMATH_MAX_SCORED = 384
+_CHAT_ORDINARY_TURN_MAX_TOKENS = 512
+_CHAT_LONG_FORM_TURN_MAX_TOKENS = 768
+_SYSTEM_THINK_MAX_TOKENS = 256
+_OCI_TEST_VERIFY_BATCH_SIZE = 64
+
+
+def _count_span_think_and_visible(body_ids: Sequence[int], span: tuple[int, int]) -> tuple[bool, int, int]:
+    """Return `(has_think_block, think_body_tokens, visible_content_tokens)` for one rendered assistant turn span."""
+    seg = body_ids[span[0] : span[1]]
+    if not seg or seg[0] != THINK_OPEN_ID:
+        return False, 0, len(seg)
+    try:
+        close_idx = seg.index(THINK_CLOSE_ID)
+    except ValueError:
+        return False, len(seg) - 1, 0
+    think_toks = close_idx - 1
+    tail = seg[close_idx + 1 :]
+    vis_toks = len(tail) - (1 if tail and tail[-1] == IM_END_ID else 0)
+    return True, think_toks, max(0, vis_toks)
+
+
+def _check_chat_turn_limits_and_repetition(
+    conv: ChatConversation,
+    body_ids: Sequence[int] | None,
+    assistant_spans: Sequence[tuple[int, int]] | None,
+    *,
+    is_think_source: bool,
+    counter: QuarantineCounter,
+) -> bool:
+    """Enforce per-turn assistant scored-token limits, think-budget cap, and O(N) unrequested-repetition rejection."""
+    asst_pairs: list[tuple[str, ChatTurn]] = []
+    last_user = ""
+    for t in conv.turns:
+        if t.role == "user":
+            last_user = t.content
+        elif t.role == "assistant":
+            asst_pairs.append((last_user, t))
+
+    for idx, (prev_user, turn) in enumerate(asst_pairs):
+        if has_unrequested_repetition(turn.content, prev_user):
+            counter.reject("unrequested_repetition")
+            return False
+        if is_think_source and turn.think and has_unrequested_repetition(turn.think, prev_user):
+            counter.reject("unrequested_repetition")
+            return False
+        if body_ids is not None and assistant_spans is not None and idx < len(assistant_spans):
+            span = assistant_spans[idx]
+            if is_think_source:
+                has_blk, think_toks, vis_toks = _count_span_think_and_visible(body_ids, span)
+                if not has_blk or think_toks <= 0 or think_toks > _SYSTEM_THINK_MAX_TOKENS or vis_toks <= 0:
+                    counter.reject("think_overlength_or_empty")
+                    return False
             else:
-                # Curriculum C0-C3 over compact 2-4 equality arithmetic with balanced reducible/irreducible L2.
-                arith_diff: ArithmeticDifficulty = ("c0", "c1", "c2", "c3")[(arith_math_idx // 3) % 4]
-                tsk = make_math(
-                    seed + seed_base + arith_math_idx,
-                    level=(arith_math_idx % 3) + 1,
-                    request_think=((arith_math_idx // 12) % 4 == 3),
-                    split="train",
-                    difficulty=arith_diff,
+                turn_scored = span[1] - span[0]
+                limit = (
+                    _CHAT_LONG_FORM_TURN_MAX_TOKENS
+                    if is_long_form_chat_request(prev_user)
+                    else _CHAT_ORDINARY_TURN_MAX_TOKENS
                 )
-                arith_math_idx += 1
-                src = "local_math"
-            math_canon = str(tsk.private_key["canonical_key"])
-            if math_canon in seen_math_canons:
+                if turn_scored > limit:
+                    counter.reject("assistant_turn_overlength")
+                    return False
+    return True
+
+
+@dataclass(slots=True)
+class _OpenMathPoolEntry:
+    idx: int
+    row_scored: int
+    row: PostTrainRow
+
+
+def _ingest_openmath_scored(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+    tok: Tokenizer,
+    *,
+    stream: Iterable[Mapping[str, object]],
+    eff_limit: int,
+    max_sft_bucket: int | None,
+    firewall: BenchmarkFirewall | None,
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    excl_fps: frozenset[str],
+    sft_fps: set[str],
+    counter: QuarantineCounter,
+    compact: bool,
+) -> tuple[list[PostTrainRow], int, dict[str, int]]:
+    """Ingest OpenMathInstruct-2 in scored mode: known augmented sources only, 16..384 tokens, shortest tokenized dedup, GSM-first."""
+    gsm_pool: dict[str, _OpenMathPoolEntry] = {}
+    math_pool: dict[str, _OpenMathPoolEntry] = {}
+    gsm_tokens = 0
+    math_tokens = 0
+    gsm_new_key_cap = max(int(eff_limit * 1.25), eff_limit + 50_000)
+    math_cap = min(eff_limit, max(int(eff_limit * 0.25), 50_000))
+
+    for idx, raw_row in enumerate(stream):
+        src_kind = math_problem_source_kind(raw_row)
+        cached_fp: str | None = None
+        if src_kind == "augmented_math":
+            if gsm_tokens >= gsm_new_key_cap or math_tokens >= math_cap:
                 continue
-            conv = tsk.reference_conversation
-            row_id, group_id = tsk.task_id, tsk.group_id
-        elif domain == "code":
-            code_lang = "python"
-            if idx % 4 == 0:
-                tsk = make_code(seed + seed_base + idx, language="python", split="train")
-            else:
-                tsk = make_broad_code(seed + seed_base + 50_000 + idx, split="train")
-            conv = tsk.reference_conversation
-            row_id, group_id, src = tsk.task_id, tsk.group_id, "local_code"
-        elif domain == "tools":
-            want_py = py_tool_scored_acc < py_tool_target and (
-                wh_tool_scored_acc >= wh_tool_target or idx % 3 == 2
-            )
-            if want_py:
-                tsk = make_python_tool_task(seed + seed_base + 500_000 + idx, split="train")
-                conv = tsk.reference_conversation
-                row_id, group_id, src = tsk.task_id, tsk.group_id, "local_python_tool"
-            else:
-                t_turns = (4, 6, 8)[idx % 3] if use_long else 4
-                t_ctx = 3600 if (use_long and idx % 3 == 2) else 0
-                w = make_tool_world(
-                    seed + seed_base + idx,
-                    turns=t_turns,
-                    split="train",
-                    tok=tok if t_ctx > 0 else None,
-                    context_budget=t_ctx,
-                    train_easy=(idx % 2 == 0),
-                )
-                conv = make_tool_world_reference_conversation(w)
-                row_id, group_id, src = w.world_id, w.world_id, "local_tools"
-        else:
-            g_var = _GROUNDED_TRAIN_VARIANTS[idx % len(_GROUNDED_TRAIN_VARIANTS)]
-            budget = (256, 256, 4096, 7168)[(idx // len(_GROUNDED_TRAIN_VARIANTS)) % 4] if use_long else 256
-            tsk = make_grounded(
-                seed + seed_base + idx,
-                tok,
-                budget,
-                variant=g_var,
-                split="train",
-                train_easy=((idx // len(_GROUNDED_TRAIN_VARIANTS)) % 3 == 0 and g_var != "missing"),
-            )
-            conv = tsk.reference_conversation
-            row_id, group_id, src = tsk.task_id, tsk.group_id, "local_grounded"
+        elif src_kind == "augmented_gsm8k" and gsm_tokens >= gsm_new_key_cap:
+            raw_prob = raw_row.get("problem")
+            if isinstance(raw_prob, str) and raw_prob.strip():
+                cached_fp = normalize_fingerprint(raw_prob)
+                if cached_fp not in gsm_pool:
+                    continue
+        conv = adapt_math(
+            raw_row,
+            counter=counter,
+            elementary_only=True,
+            require_known_source=True,
+            source_kind=src_kind,
+        )
         if conv is None:
             continue
-        user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
-        if user_fp in seen_sft_fps or (
-            excluded_fingerprints and matches_exclusion_fingerprints(conv, user_fp, excluded_fingerprints)
-        ):
+        user_fp = (
+            cached_fp
+            if cached_fp is not None
+            else normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
+        )
+        if user_fp in excl_fps or user_fp in sft_fps:
+            counter.reject("excluded_or_duplicate")
             continue
-        if firewall is not None and not passes_v5_firewall_and_holdout(conv, firewall):
+
+        pool = gsm_pool if src_kind == "augmented_gsm8k" else math_pool
+        existing = pool.get(user_fp)
+        checked = _render_and_check_bucket(tok, conv, max_sft_bucket, counter)
+        if checked is None:
             continue
-        rendered = render_training_record(tok, conv)
-        if len(rendered.record.body_ids) + 2 > max_bucket + 1:
+        rendered, row_scored = checked
+        if row_scored < _OPENMATH_MIN_SCORED or row_scored > _OPENMATH_MAX_SCORED:
+            counter.reject("openmath_length_out_of_range")
             continue
-        row_scored = sum(1 for m in rendered.assistant_action_mask if m)
-        if row_scored <= 0:
+        if existing is not None and row_scored >= existing.row_scored:
+            counter.reject("duplicate_longer_derivation")
             continue
-        seen_sft_fps.add(user_fp)
-        if math_canon is not None:
-            seen_math_canons.add(math_canon)
-        is_closed_loop = not conv.call_only and any(t.role == "tool" for t in conv.turns)
-        is_concise: bool | None = is_concise_code_conversation(conv) if domain == "code" else None
+        if not passes_v5_firewall_and_holdout(conv, firewall):
+            counter.reject("firewall_or_holdout")
+            continue
+        if public_filter is not None and public_filter.check_conversation(
+            conv, source="openmathinstruct2", row_id=f"openmathinstruct2:{idx}"
+        ) is not None:
+            counter.reject("public_benchmark_contamination")
+            continue
+        if excl_fps and matches_exclusion_fingerprints(conv, user_fp, excl_fps):
+            counter.reject("excluded_or_duplicate")
+            continue
+
+        row_obj = PostTrainRow(
+            row_id=f"openmathinstruct2:{idx}",
+            group_id=f"openmathinstruct2:{idx}",
+            domain="math",
+            source="openmathinstruct2",
+            conversation=None if compact else conv,
+            code_lang="",
+            body_ids=array("H", rendered.record.body_ids),
+            assistant_action_mask=bytes(rendered.assistant_action_mask),
+            user_fp=user_fp,
+            is_closed_tool_loop=False,
+            is_concise_code=None,
+            scored_tokens=row_scored,
+        )
+        delta = row_scored - (existing.row_scored if existing is not None else 0)
+        first_idx = existing.idx if existing is not None else idx
+        pool[user_fp] = _OpenMathPoolEntry(idx=first_idx, row_scored=row_scored, row=row_obj)
+        if src_kind == "augmented_gsm8k":
+            gsm_tokens += delta
+            if gsm_tokens >= gsm_new_key_cap and math_pool:
+                math_pool.clear()
+                math_tokens = 0
+        else:
+            math_tokens += delta
+
+    selected: list[PostTrainRow] = []
+    kept_scored = 0
+    src_tokens: dict[str, int] = {}
+    ordered_pools: tuple[tuple[str, list[_OpenMathPoolEntry]], ...] = (
+        ("augmented_gsm8k", sorted(gsm_pool.values(), key=lambda e: e.idx)),
+        ("augmented_math", sorted(math_pool.values(), key=lambda e: (e.row_scored, e.idx))),
+    )
+    for kind, entries in ordered_pools:
+        for entry in entries:
+            if kept_scored >= eff_limit:
+                break
+            if entry.row.user_fp in sft_fps:
+                continue
+            sft_fps.add(entry.row.user_fp)
+            selected.append(entry.row)
+            kept_scored += entry.row_scored
+            src_tokens[kind] = src_tokens.get(kind, 0) + entry.row_scored
+        if kept_scored >= eff_limit:
+            break
+    return selected, kept_scored, src_tokens
+
+
+@dataclass(slots=True)
+class _PendingOciRewrite:
+    idx: int
+    orig_conv: ChatConversation
+    concise_conv: ChatConversation
+    rewritten_code: str
+    tests: tuple[str, ...]
+    user_fp: str
+    concise_body: Sequence[int]
+    concise_mask: Sequence[bool] | bytes
+    concise_scored: int
+
+
+@dataclass(slots=True)
+class _StandardSourceCounts:
+    kept: int = 0
+    kept_scored: int = 0
+    kept_py: int = 0
+    kept_non_py: int = 0
+    kept_concise_py: int = 0
+    kept_py_for_concise: int = 0
+
+
+def _flush_oci_rewrite_batch(  # noqa: PLR0913
+    pending: list[_PendingOciRewrite],
+    *,
+    source_name: str,
+    split_magicoder: bool,
+    tok: Tokenizer,
+    eff_limit: int,
+    py_limit: int,
+    non_concise_py_limit: int,
+    max_sft_bucket: int | None,
+    excl_fps: frozenset[str],
+    sft_fps: set[str],
+    counter: QuarantineCounter,
+    compact: bool,
+    rows: list[PostTrainRow],
+    counts: _StandardSourceCounts,
+) -> None:
+    """Verify buffered rewritten Python rows in isolated per-item processes; fall back only within explanatory quota."""
+    if not pending:
+        return
+    verdicts = verify_python_code_tests_batch([(p.rewritten_code, p.tests) for p in pending])
+    for item, passed in zip(pending, verdicts, strict=True):
+        if split_magicoder and counts.kept_py >= py_limit:
+            break
+        if not split_magicoder and counts.kept_scored >= eff_limit:
+            break
+        if item.user_fp in sft_fps:
+            counter.reject("excluded_or_duplicate")
+            continue
+        if passed:
+            sft_fps.add(item.user_fp)
+            rows.append(
+                PostTrainRow(
+                    row_id=f"{source_name}:{item.idx}",
+                    group_id=f"{source_name}:{item.idx}",
+                    domain="code",
+                    source=source_name,
+                    conversation=None if compact else item.concise_conv,
+                    code_lang="python",
+                    body_ids=item.concise_body,
+                    assistant_action_mask=item.concise_mask,
+                    user_fp=item.user_fp,
+                    is_closed_tool_loop=False,
+                    is_concise_code=True,
+                    scored_tokens=item.concise_scored,
+                )
+            )
+            counts.kept += 1
+            counts.kept_scored += item.concise_scored
+            counts.kept_py_for_concise += item.concise_scored
+            counts.kept_concise_py += item.concise_scored
+            if split_magicoder:
+                counts.kept_py += item.concise_scored
+            continue
+
+        counter.reject("concise_rewrite_failed_tests")
+        if (counts.kept_py_for_concise - counts.kept_concise_py) >= non_concise_py_limit:
+            continue
+        # Fall back to original ONLY inside the non-concise explanatory quota (firewall/public_filter already verified).
+        orig_checked = _render_and_check_bucket(tok, item.orig_conv, max_sft_bucket, counter)
+        if orig_checked is None:
+            continue
+        orig_rendered, orig_scored = orig_checked
+        if excl_fps and matches_exclusion_fingerprints(item.orig_conv, item.user_fp, excl_fps):
+            counter.reject("excluded_or_duplicate")
+            continue
+        sft_fps.add(item.user_fp)
         rows.append(
             PostTrainRow(
-                row_id=row_id,
-                group_id=group_id,
-                domain=domain,
-                source=src,
-                conversation=None if compact else conv,
-                code_lang=code_lang,
-                body_ids=array("H", rendered.record.body_ids),
-                assistant_action_mask=bytes(1 if m else 0 for m in rendered.assistant_action_mask),
-                user_fp=user_fp,
-                is_closed_tool_loop=is_closed_loop,
-                is_concise_code=is_concise,
-                scored_tokens=row_scored,
+                row_id=f"{source_name}:{item.idx}",
+                group_id=f"{source_name}:{item.idx}",
+                domain="code",
+                source=source_name,
+                conversation=None if compact else item.orig_conv,
+                code_lang="python",
+                body_ids=array("H", orig_rendered.record.body_ids),
+                assistant_action_mask=bytes(orig_rendered.assistant_action_mask),
+                user_fp=item.user_fp,
+                is_closed_tool_loop=False,
+                is_concise_code=False,
+                scored_tokens=orig_scored,
             )
         )
-        scored_acc += row_scored
-        if src == "local_python_tool":
-            py_tool_scored_acc += row_scored
-        elif src == "local_tools":
-            wh_tool_scored_acc += row_scored
-        elif src == "local_math_word":
-            wp_math_scored_acc += row_scored
-        elif src == "local_math":
-            arith_math_scored_acc += row_scored
-    return rows, scored_acc
+        counts.kept += 1
+        counts.kept_scored += orig_scored
+        counts.kept_py_for_concise += orig_scored
+        if split_magicoder:
+            counts.kept_py += orig_scored
+    pending.clear()
 
 
 def _conv_text_chars(conv: ChatConversation) -> int:
@@ -951,6 +2294,314 @@ _SELF_COUNTING_ADAPTERS: frozenset[str] = frozenset(
 )
 
 
+def _try_make_pending_oci_rewrite(  # noqa: PLR0913
+    *,
+    idx: int,
+    name: str,
+    conv: ChatConversation,
+    concise_cand: ChatConversation,
+    row_tests: tuple[str, ...],
+    user_fp: str,
+    tok: Tokenizer,
+    max_sft_bucket: int | None,
+    firewall: BenchmarkFirewall | None,
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    excl_fps: frozenset[str],
+    counter: QuarantineCounter,
+) -> _PendingOciRewrite | None:
+    c_checked = _render_and_check_bucket(tok, concise_cand, max_sft_bucket, counter)
+    if c_checked is None:
+        return None
+    c_rendered, c_scored = c_checked
+    if not passes_v5_firewall_and_holdout(conv, firewall) or not passes_v5_firewall_and_holdout(concise_cand, firewall):
+        counter.reject("firewall_or_holdout")
+        return None
+    if (
+        public_filter is not None
+        and public_filter.check_conversations((conv, concise_cand), source=name, row_id=f"{name}:{idx}") is not None
+    ):
+        counter.reject("public_benchmark_contamination")
+        return None
+    if excl_fps and matches_exclusion_fingerprints(concise_cand, user_fp, excl_fps):
+        counter.reject("excluded_or_duplicate")
+        return None
+    return _PendingOciRewrite(
+        idx=idx,
+        orig_conv=conv,
+        concise_conv=concise_cand,
+        rewritten_code=concise_cand.turns[-1].content.removeprefix("```python\n").removesuffix("\n```"),
+        tests=row_tests,
+        user_fp=user_fp,
+        concise_body=array("H", c_rendered.record.body_ids),
+        concise_mask=bytes(c_rendered.assistant_action_mask),
+        concise_scored=c_scored,
+    )
+
+
+def _adapt_and_precheck_hf_row(  # noqa: PLR0911, PLR0913
+    name: str,
+    raw_row: Mapping[str, object],
+    *,
+    use_scored_budget: bool,
+    split_magicoder: bool,
+    py_limit: int,
+    non_py_limit: int,
+    counts: _StandardSourceCounts,
+    max_sft_bucket: int | None,
+    excl_fps: frozenset[str],
+    sft_fps: set[str],
+    is_sys_think: bool,
+    counter: QuarantineCounter,
+) -> tuple[ChatConversation, ChatConversation, str, bool, str] | None:
+    """Adapt one HF row and run cheap pre-render filters, returning `(orig, final, code_lang, converted, user_fp)`."""
+    conv, code_lang = _adapt_sft_hf_row(name, raw_row, counter)
+    if conv is None:
+        if name not in _SELF_COUNTING_ADAPTERS:
+            counter.reject("invalid_row")
+        return None
+    if use_scored_budget and name == "codefeedback" and code_lang == "python":
+        counter.reject("python_skipped_for_non_python_quota")
+        return None
+    if split_magicoder and code_lang == "python" and counts.kept_py >= py_limit:
+        counter.reject("python_quota_full")
+        return None
+    if split_magicoder and code_lang != "python" and counts.kept_non_py >= non_py_limit:
+        counter.reject("non_python_quota_full")
+        return None
+    if max_sft_bucket is not None and _conv_text_chars(conv) > max_sft_bucket * 8:
+        counter.reject("overlength")
+        return None
+    orig_user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
+    if orig_user_fp in excl_fps or orig_user_fp in sft_fps:
+        counter.reject("excluded_or_duplicate")
+        return None
+    if not is_sys_think:
+        return conv, conv, code_lang, False, orig_user_fp
+    prepped = prepare_explicit_think_conversation(conv)
+    if prepped is None:
+        counter.reject("think_format_or_content_rejected")
+        return None
+    if prepped is conv:
+        return conv, conv, code_lang, False, orig_user_fp
+    user_fp = normalize_fingerprint("\n".join(t.content for t in prepped.turns if t.role == "user"))
+    if user_fp in excl_fps or user_fp in sft_fps:
+        counter.reject("excluded_or_duplicate")
+        return None
+    return conv, prepped, code_lang, True, user_fp
+
+
+def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+    tok: Tokenizer,
+    *,
+    name: str,
+    spec: SourceSpec,
+    stream: Iterator[Mapping[str, object]],
+    use_scored_budget: bool,
+    split_magicoder: bool,
+    eff_limit: int,
+    py_limit: int,
+    non_py_limit: int,
+    opencodeinstruct_concise_share: float,
+    max_sft_bucket: int | None,
+    firewall: BenchmarkFirewall | None,
+    public_filter: PublicBenchmarkContaminationFilter | None,
+    excl_fps: frozenset[str],
+    sft_fps: set[str],
+    counter: QuarantineCounter,
+    compact: bool,
+    rows: list[PostTrainRow],
+) -> _StandardSourceCounts:
+    """Stream, filter, optionally rewrite/test, and collect rows for one standard SFT HF source."""
+    counts = _StandardSourceCounts()
+    py_concise_budget_base = py_limit if split_magicoder else eff_limit
+    non_concise_py_limit = (
+        max(0, round(py_concise_budget_base * (1.0 - opencodeinstruct_concise_share)))
+        if (use_scored_budget and opencodeinstruct_concise_share > 0.0)
+        else py_concise_budget_base
+    )
+    pending_oci: list[_PendingOciRewrite] = []
+    pending_oci_tokens = 0
+    is_direct_chat = name in _DIRECT_CHAT_SMOLTALK_SOURCES
+    is_sys_think = name == "smoltalk2_system_think"
+    concise_source = name in {"opencodeinstruct", "magicoder_oss"}
+
+    for idx, raw_row in enumerate(stream):
+        if use_scored_budget:
+            if split_magicoder and counts.kept_py >= py_limit and counts.kept_non_py >= non_py_limit:
+                break
+            if not split_magicoder and counts.kept_scored >= eff_limit:
+                break
+        elif counts.kept >= eff_limit:
+            break
+
+        prechecked = _adapt_and_precheck_hf_row(
+            name,
+            raw_row,
+            use_scored_budget=use_scored_budget,
+            split_magicoder=split_magicoder,
+            py_limit=py_limit,
+            non_py_limit=non_py_limit,
+            counts=counts,
+            max_sft_bucket=max_sft_bucket,
+            excl_fps=excl_fps,
+            sft_fps=sft_fps,
+            is_sys_think=is_sys_think,
+            counter=counter,
+        )
+        if prechecked is None:
+            continue
+        conv, final_conv, code_lang, converted, user_fp = prechecked
+        is_concise: bool | None = None
+
+        if spec.domain == "code" and code_lang == "python":
+            is_concise = is_concise_code_conversation(conv)
+            if not is_concise and use_scored_budget and opencodeinstruct_concise_share > 0.0 and concise_source:
+                non_concise_full = (counts.kept_py_for_concise - counts.kept_concise_py) >= non_concise_py_limit
+                want_concise = (
+                    non_concise_full
+                    or counts.kept_py_for_concise == 0
+                    or (counts.kept_concise_py / float(counts.kept_py_for_concise)) < opencodeinstruct_concise_share
+                )
+                row_tests = extract_row_unit_tests(raw_row) if want_concise else ()
+                concise_cand = make_concise_python_conversation(conv) if row_tests else None
+                if concise_cand is not None:
+                    pending_item = _try_make_pending_oci_rewrite(
+                        idx=idx,
+                        name=name,
+                        conv=conv,
+                        concise_cand=concise_cand,
+                        row_tests=row_tests,
+                        user_fp=user_fp,
+                        tok=tok,
+                        max_sft_bucket=max_sft_bucket,
+                        firewall=firewall,
+                        public_filter=public_filter,
+                        excl_fps=excl_fps,
+                        counter=counter,
+                    )
+                    if pending_item is not None:
+                        pending_oci.append(pending_item)
+                        pending_oci_tokens += pending_item.concise_scored
+                    flush_budget_reached = (
+                        counts.kept_py + pending_oci_tokens >= py_limit
+                        if split_magicoder
+                        else counts.kept_scored + pending_oci_tokens >= eff_limit
+                    )
+                    if len(pending_oci) >= _OCI_TEST_VERIFY_BATCH_SIZE or (pending_oci and flush_budget_reached):
+                        _flush_oci_rewrite_batch(
+                            pending_oci,
+                            source_name=name,
+                            split_magicoder=split_magicoder,
+                            tok=tok,
+                            eff_limit=eff_limit,
+                            py_limit=py_limit,
+                            non_concise_py_limit=non_concise_py_limit,
+                            max_sft_bucket=max_sft_bucket,
+                            excl_fps=excl_fps,
+                            sft_fps=sft_fps,
+                            counter=counter,
+                            compact=compact,
+                            rows=rows,
+                            counts=counts,
+                        )
+                        pending_oci_tokens = 0
+                    continue
+                if non_concise_full:
+                    counter.reject(
+                        "missing_unit_tests_for_concise_rewrite" if not row_tests else "non_concise_quota_full"
+                    )
+                    continue
+
+        rendered: TrainingRecord | None = None
+        row_scored = 0
+        if use_scored_budget or max_sft_bucket is not None:
+            checked = _render_and_check_bucket(tok, final_conv, max_sft_bucket, counter)
+            if checked is None:
+                continue
+            rendered, row_scored = checked
+        if (is_direct_chat or is_sys_think) and not _check_chat_turn_limits_and_repetition(
+            final_conv,
+            rendered.record.body_ids if rendered is not None else None,
+            rendered.assistant_spans if rendered is not None else None,
+            is_think_source=is_sys_think,
+            counter=counter,
+        ):
+            continue
+        if not passes_v5_firewall_and_holdout(conv, firewall) or (
+            converted and not passes_v5_firewall_and_holdout(final_conv, firewall)
+        ):
+            counter.reject("firewall_or_holdout")
+            continue
+        if (
+            public_filter is not None
+            and public_filter.check_conversations(
+                (conv, final_conv) if converted else (conv,),
+                source=name,
+                row_id=f"{name}:{idx}",
+            )
+            is not None
+        ):
+            counter.reject("public_benchmark_contamination")
+            continue
+        if excl_fps and matches_exclusion_fingerprints(final_conv, user_fp, excl_fps):
+            counter.reject("excluded_or_duplicate")
+            continue
+
+        pre_body: Sequence[int] | None = array("H", rendered.record.body_ids) if rendered is not None else None
+        pre_mask: Sequence[bool] | bytes | None = (
+            bytes(rendered.assistant_action_mask) if rendered is not None else None
+        )
+        is_closed_loop = not final_conv.call_only and any(t.role == "tool" for t in final_conv.turns)
+        rows.append(
+            PostTrainRow(
+                row_id=f"{name}:{idx}",
+                group_id=f"{name}:{idx}",
+                domain=spec.domain,
+                source=name,
+                conversation=None if (compact and pre_body is not None and pre_mask is not None) else final_conv,
+                code_lang=code_lang,
+                body_ids=pre_body,
+                assistant_action_mask=pre_mask,
+                user_fp=user_fp,
+                is_closed_tool_loop=is_closed_loop,
+                is_concise_code=is_concise,
+                scored_tokens=row_scored if rendered is not None else None,
+            )
+        )
+        sft_fps.add(user_fp)
+        counts.kept += 1
+        if rendered is not None:
+            counts.kept_scored += row_scored
+            if spec.domain == "code" and code_lang == "python" and concise_source:
+                counts.kept_py_for_concise += row_scored
+                if is_concise:
+                    counts.kept_concise_py += row_scored
+            if split_magicoder:
+                if code_lang == "python":
+                    counts.kept_py += row_scored
+                else:
+                    counts.kept_non_py += row_scored
+
+    if pending_oci and (counts.kept_py < py_limit if split_magicoder else counts.kept_scored < eff_limit):
+        _flush_oci_rewrite_batch(
+            pending_oci,
+            source_name=name,
+            split_magicoder=split_magicoder,
+            tok=tok,
+            eff_limit=eff_limit,
+            py_limit=py_limit,
+            non_concise_py_limit=non_concise_py_limit,
+            max_sft_bucket=max_sft_bucket,
+            excl_fps=excl_fps,
+            sft_fps=sft_fps,
+            counter=counter,
+            compact=compact,
+            rows=rows,
+            counts=counts,
+        )
+    return counts
+
+
 def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -963,6 +2614,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     target_pref_pairs: int,
     pref_slot_len: int = 2048,
     firewall: BenchmarkFirewall | None = None,
+    public_filter: PublicBenchmarkContaminationFilter | None = None,
     excluded_fingerprints: frozenset[str] | None = None,
     seen_sft_prompt_fps: set[str] | None = None,
     seen_pair_fps: set[str] | None = None,
@@ -974,7 +2626,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     shortfalls_out: dict[str, int] | None = None,
     compact: bool = False,
 ) -> tuple[list[PostTrainRow], list[PreferencePair], dict[str, str], dict[str, dict[str, object]]]:
-    """Stream pinned HF datasets with deterministic shuffle buffers, first-pass concise Python conversion, and same-domain redistribution."""
+    """Stream pinned HF datasets with deterministic shuffle buffers, v5 cleaning/verification, and same-domain redistribution."""
     rows: list[PostTrainRow] = []
     pairs: list[PreferencePair] = []
     pair_fps: set[str] = set() if seen_pair_fps is None else seen_pair_fps
@@ -1031,121 +2683,53 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         kept_py = 0
         kept_non_py = 0
         kept_concise_py = 0
-        kept_py_for_concise = 0
+        openmath_src_tokens: dict[str, int] | None = None
 
         stream = _iter_shuffled_stream(
             loader(spec), seed=seed, tag=name, buffer_size=shuffle_buffer_size
         )
-        for idx, raw_row in enumerate(stream):
-            if use_scored_budget:
-                if split_magicoder:
-                    if kept_py >= py_limit and kept_non_py >= non_py_limit:
-                        break
-                elif kept_scored >= eff_limit:
-                    break
-            elif kept >= eff_limit:
-                break
 
-            conv, code_lang = _adapt_sft_hf_row(name, raw_row, counter)
-            if conv is None:
-                if name not in _SELF_COUNTING_ADAPTERS:
-                    counter.reject("invalid_row")
-                continue
-            # CodeFeedback supplements the non-Python HF quota in scored SFT mode.
-            if use_scored_budget and name == "codefeedback" and code_lang == "python":
-                counter.reject("python_skipped_for_non_python_quota")
-                continue
-            if split_magicoder:
-                if code_lang == "python" and kept_py >= py_limit:
-                    counter.reject("python_quota_full")
-                    continue
-                if code_lang != "python" and kept_non_py >= non_py_limit:
-                    counter.reject("non_python_quota_full")
-                    continue
-            if max_sft_bucket is not None and _conv_text_chars(conv) > max_sft_bucket * 8:
-                counter.reject("overlength")
-                continue
-            user_fp = normalize_fingerprint("\n".join(t.content for t in conv.turns if t.role == "user"))
-            if user_fp in excl_fps or user_fp in sft_fps:
-                counter.reject("excluded_or_duplicate")
-                continue
-
-            # Deterministically convert qualifying passing Python rows on the FIRST pass to reach concise share.
-            final_conv = conv
-            converted_concise = False
-            is_concise: bool | None = None
-            if spec.domain == "code" and code_lang == "python":
-                is_concise = is_concise_code_conversation(conv)
-                want_concise = (
-                    use_scored_budget
-                    and opencodeinstruct_concise_share > 0.0
-                    and name in {"opencodeinstruct", "magicoder_oss"}
-                    and (
-                        kept_py_for_concise == 0
-                        or (kept_concise_py / float(kept_py_for_concise)) < opencodeinstruct_concise_share
-                    )
-                )
-                if want_concise and not is_concise:
-                    concise_cand = make_concise_python_conversation(conv)
-                    if concise_cand is not None:
-                        final_conv = concise_cand
-                        is_concise = True
-                        converted_concise = True
-
-            pre_body: Sequence[int] | None = None
-            pre_mask: Sequence[bool] | bytes | None = None
-            row_scored = 0
-            if use_scored_budget or max_sft_bucket is not None:
-                rendered = render_training_record(tok, final_conv)
-                if max_sft_bucket is not None and len(rendered.record.body_ids) + 2 > max_sft_bucket + 1:
-                    counter.reject("overlength")
-                    continue
-                row_scored = sum(1 for m in rendered.assistant_action_mask if m)
-                if row_scored <= 0:
-                    counter.reject("zero_scored_tokens")
-                    continue
-                pre_body = array("H", rendered.record.body_ids)
-                pre_mask = bytes(1 if m else 0 for m in rendered.assistant_action_mask)
-            if not passes_v5_firewall_and_holdout(conv, firewall):
-                counter.reject("firewall_or_holdout")
-                continue
-            if converted_concise and not passes_v5_firewall_and_holdout(final_conv, firewall):
-                counter.reject("firewall_or_holdout")
-                continue
-            if excl_fps and matches_exclusion_fingerprints(final_conv, user_fp, excl_fps):
-                counter.reject("excluded_or_duplicate")
-                continue
-
-            is_closed_loop = not final_conv.call_only and any(t.role == "tool" for t in final_conv.turns)
-            row_obj = PostTrainRow(
-                row_id=f"{name}:{idx}",
-                group_id=f"{name}:{idx}",
-                domain=spec.domain,
-                source=name,
-                conversation=None if (compact and pre_body is not None and pre_mask is not None) else final_conv,
-                code_lang=code_lang,
-                body_ids=pre_body,
-                assistant_action_mask=pre_mask,
-                user_fp=user_fp,
-                is_closed_tool_loop=is_closed_loop,
-                is_concise_code=is_concise,
-                scored_tokens=row_scored if (use_scored_budget or max_sft_bucket is not None) else None,
+        if use_scored_budget and name == "openmathinstruct2":
+            om_rows, kept_scored, openmath_src_tokens = _ingest_openmath_scored(
+                tok,
+                stream=stream,
+                eff_limit=eff_limit,
+                max_sft_bucket=max_sft_bucket,
+                firewall=firewall,
+                public_filter=public_filter,
+                excl_fps=excl_fps,
+                sft_fps=sft_fps,
+                counter=counter,
+                compact=compact,
             )
-
-            sft_fps.add(user_fp)
-            rows.append(row_obj)
-            kept += 1
-            if use_scored_budget or max_sft_bucket is not None:
-                kept_scored += row_scored
-                if spec.domain == "code" and code_lang == "python" and name in {"opencodeinstruct", "magicoder_oss"}:
-                    kept_py_for_concise += row_scored
-                    if is_concise:
-                        kept_concise_py += row_scored
-                if split_magicoder:
-                    if code_lang == "python":
-                        kept_py += row_scored
-                    else:
-                        kept_non_py += row_scored
+            rows.extend(om_rows)
+            kept = len(om_rows)
+        else:
+            src_counts = _ingest_standard_hf_source(
+                tok,
+                name=name,
+                spec=spec,
+                stream=stream,
+                use_scored_budget=use_scored_budget,
+                split_magicoder=split_magicoder,
+                eff_limit=eff_limit,
+                py_limit=py_limit,
+                non_py_limit=non_py_limit,
+                opencodeinstruct_concise_share=opencodeinstruct_concise_share,
+                max_sft_bucket=max_sft_bucket,
+                firewall=firewall,
+                public_filter=public_filter,
+                excl_fps=excl_fps,
+                sft_fps=sft_fps,
+                counter=counter,
+                compact=compact,
+                rows=rows,
+            )
+            kept = src_counts.kept
+            kept_scored = src_counts.kept_scored
+            kept_py = src_counts.kept_py
+            kept_non_py = src_counts.kept_non_py
+            kept_concise_py = src_counts.kept_concise_py
 
         if use_scored_budget:
             if split_magicoder:
@@ -1174,6 +2758,13 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         q_entry: dict[str, object] = {"accepted": kept, "rejected": dict(counter.reasons)}
         if use_scored_budget:
             q_entry["scored_tokens"] = kept_scored
+            if openmath_src_tokens is not None:
+                q_entry["openmath_source_tokens"] = dict(openmath_src_tokens)
+                om_total_tok = sum(openmath_src_tokens.values())
+                om_gsm_tok = openmath_src_tokens.get("augmented_gsm8k", 0)
+                q_entry["gsm_derived_token_share"] = (
+                    round(om_gsm_tok / float(om_total_tok), 5) if om_total_tok > 0 else 0.0
+                )
             if name == "opencodeinstruct" and opencodeinstruct_concise_share > 0.0:
                 q_entry["concise_scored_tokens"] = kept_concise_py
             if split_magicoder:
@@ -1223,6 +2814,17 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     continue
                 if not passes_v5_firewall_and_holdout(pair.rejected_conversation, firewall):
                     counter.reject("firewall_or_holdout")
+                    continue
+                if (
+                    public_filter is not None
+                    and public_filter.check_conversations(
+                        (pair.chosen_conversation, pair.rejected_conversation),
+                        source=p_name,
+                        row_id=pair.pair_id,
+                    )
+                    is not None
+                ):
+                    counter.reject("public_benchmark_contamination")
                     continue
                 pair_fps.add(p_fp)
                 pairs.append(pair)
@@ -1397,17 +2999,18 @@ def _row_scored_tokens(row: PostTrainRow, tok: Tokenizer) -> int:
     if mask is not None:
         return mask.count(1) if isinstance(mask, (bytes, bytearray)) else sum(1 for m in mask if m)
     if row.conversation is not None:
-        return sum(1 for m in render_training_record(tok, row.conversation).assistant_action_mask if m)
+        return sum(e - s for s, e in render_training_record(tok, row.conversation).assistant_spans)
     return 0
 
 
-def _check_unrecoverable_ingestion_deficits(
+def _check_unrecoverable_ingestion_deficits(  # noqa: PLR0913, PLR0914
     rows: Sequence[PostTrainRow],
     tok: Tokenizer,
     *,
     data_cfg: PostTrainDataConfig,
     target_total_scored: int,
     target_scored_req: int | None,
+    quarantine_stats: Mapping[str, Mapping[str, object]] | None = None,
 ) -> None:
     """Fail closed immediately after ingestion (before packing) if any domain has an unrecoverable deficit."""
     domain_scored: dict[str, int] = {}
@@ -1450,6 +3053,15 @@ def _check_unrecoverable_ingestion_deficits(
         raise ValueError(
             f"Unrecoverable SFT ingestion deficit before packing: {', '.join(bad_deficits)}"
         )
+    if quarantine_stats is not None:
+        om_q = quarantine_stats.get("openmathinstruct2")
+        if om_q is not None and "gsm_derived_token_share" in om_q:
+            om_scored = int(str(om_q.get("scored_tokens", 0)))
+            gsm_share = float(str(om_q["gsm_derived_token_share"]))
+            if om_scored > 0 and gsm_share < 0.80 - 1e-6:
+                raise ValueError(
+                    f"OpenMathInstruct-2 gsm_derived_token_share={gsm_share:.4f} < required 0.80"
+                )
     if target_scored_req is not None and total_ingested < target_scored_req:
         dom_summary = ", ".join(f"{d}={domain_scored.get(d, 0)}" for d in data_cfg.required_domains)
         raise ValueError(
@@ -1506,6 +3118,17 @@ def _verify_reused_release(  # noqa: PLR0913
             + f"seed={old_rec.get('seed')!r}; requested data_config_sha256={expected_cfg_sha!r}, seed={seed}"
         )
     if not is_fixture:
+        pub_c = old_rec.get("public_contamination")
+        dec_c = old_rec.get("decoded_shard_public_clearance")
+        if (
+            not isinstance(pub_c, dict)
+            or not isinstance(dec_c, dict)
+            or int(str(cast("dict[str, object]", dec_c).get("hits", -1))) != 0
+        ):
+            raise ValueError(
+                f"Existing production build {verified.build_id!r} missing verified public_contamination "
+                + "or decoded_shard_public_clearance in build_receipt.json"
+            )
         _ = validate_production_release(
             verified,
             data_cfg=data_cfg,
@@ -1542,6 +3165,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     out_root: Path,
     extra_rows: Sequence[PostTrainRow] = (),
     benchmark_firewall_dir: Path | None = None,
+    public_eval_cache_dir: Path | None = None,
     require_firewall: bool = False,
     seed: int = 42,
     local_seed_offset: int | None = None,
@@ -1654,6 +3278,19 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     elif require_firewall:
         raise ValueError("Production build requires benchmark_firewall_dir pointing to v5 firewall_bin")
 
+    if not is_fixture:
+        if public_eval_cache_dir is None:
+            raise ValueError(
+                "Production build requires public_eval_cache_dir containing all 4 verified public benchmark suites"
+            )
+        pub_filter: PublicBenchmarkContaminationFilter | None = (
+            PublicBenchmarkContaminationFilter.from_cache_dir(public_eval_cache_dir)
+        )
+    elif public_eval_cache_dir is not None:
+        pub_filter = PublicBenchmarkContaminationFilter.from_cache_dir(public_eval_cache_dir)
+    else:
+        pub_filter = None
+
     # Freeze complete dev and locked evaluation panels (original + expanded) BEFORE building training shards!
     excl_n = (8 if is_fixture else 128) if eval_exclusion_cases is None else eval_exclusion_cases
     excl_budgets = (256, 4096, 7168) if (not is_fixture or use_long) else (256,)
@@ -1688,6 +3325,13 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             for r in local_rows
             if r.conversation is None or passes_v5_firewall_and_holdout(r.conversation, fw)
         ]
+    if pub_filter is not None:
+        local_rows = [
+            r
+            for r in local_rows
+            if r.conversation is None
+            or pub_filter.check_conversation(r.conversation, source=r.source, row_id=r.row_id) is None
+        ]
     filtered_extra_rows = (
         [
             r
@@ -1697,6 +3341,13 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if fw is not None
         else list(extra_rows)
     )
+    if pub_filter is not None:
+        filtered_extra_rows = [
+            r
+            for r in filtered_extra_rows
+            if r.conversation is None
+            or pub_filter.check_conversation(r.conversation, source=r.source, row_id=r.row_id) is None
+        ]
     sft_fps: set[str] = {
         r.user_fp
         or normalize_fingerprint(
@@ -1707,6 +3358,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
     consumed_revs: dict[str, str] = {}
     quarantine_stats: dict[str, dict[str, object]] = {}
+    local_alloc_stats: dict[str, object] = {}
     shortfalls: dict[str, int] = {}
     hf_rows: list[PostTrainRow] = []
     hf_pairs: list[PreferencePair] = []
@@ -1760,6 +3412,9 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 data_cfg=data_cfg,
                 max_examples=data_cfg.max_local_code_examples,
                 compact=True,
+                public_filter=pub_filter,
+                alloc_stats_out=local_alloc_stats,
+                fail_on_stratum_exhaustion=check_shares,
             )
             allocated_local_rows.extend(local_code_rows)
             local_code_shortfall = max(0, local_code_budget - local_code_scored)
@@ -1775,6 +3430,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 max_sft_bucket=max_bucket,
                 target_pref_pairs=target_pairs_total,
                 firewall=fw,
+                public_filter=pub_filter,
                 excluded_fingerprints=frozen_eval_fps,
                 seen_sft_prompt_fps=sft_fps,
                 seen_pair_fps=pair_fps,
@@ -1800,6 +3456,9 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     seen_sft_fps=sft_fps,
                     data_cfg=data_cfg,
                     compact=True,
+                    public_filter=pub_filter,
+                    alloc_stats_out=local_alloc_stats,
+                    fail_on_stratum_exhaustion=check_shares,
                 )
                 allocated_local_rows.extend(added)
 
@@ -1810,6 +3469,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     data_cfg=data_cfg,
                     target_total_scored=target_total_scored,
                     target_scored_req=target_scored_req,
+                    quarantine_stats=quarantine_stats,
                 )
         else:
             hf_rows, hf_pairs, consumed_revs, quarantine_stats = ingest_pinned_hf_sources(
@@ -1818,6 +3478,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
                 target_pref_pairs=target_pairs_total,
                 firewall=fw,
+                public_filter=pub_filter,
                 excluded_fingerprints=frozen_eval_fps,
                 seen_sft_prompt_fps=sft_fps,
                 seen_pair_fps=pair_fps,
@@ -1840,6 +3501,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             target_pairs=local_pair_target,
             seed=local_seed,
             firewall=fw,
+            public_filter=pub_filter,
             excluded_fingerprints=frozen_eval_fps,
             seen_sft_prompt_fps=sft_fps,
             seen_pair_fps=pair_fps,
@@ -1894,6 +3556,11 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         pre_publish_hook()
     staged = verify_build(out_dir, require_complete=False, verify_masks=True)
     _verify_exclusion_artifact(out_dir, staged)
+    decoded_shard_clearance: dict[str, int] | None = (
+        _clear_decoded_shards_against_public_filter(out_dir, staged, tok, pub_filter)
+        if pub_filter is not None
+        else None
+    )
     meta_by_bucket: dict[int, list[dict[str, object]]] | None = None
     planned_steps: int | None = None
     if not is_fixture:
@@ -1943,6 +3610,12 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             meta_by_bucket=meta_by_bucket,
         )
 
+    om_q_receipt = quarantine_stats.get("openmathinstruct2")
+    om_gsm_share: float | None = (
+        float(str(om_q_receipt["gsm_derived_token_share"]))
+        if om_q_receipt is not None and "gsm_derived_token_share" in om_q_receipt
+        else None
+    )
     elapsed_s = time.perf_counter() - t0
     receipt = {
         "build_id": build_id,
@@ -1973,8 +3646,12 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if staged.python_scored_tokens > 0
             else 0.0
         ),
+        "gsm_derived_token_share": om_gsm_share,
         "source_revisions": consumed_revs,
         "quarantine": quarantine_stats,
+        "local_allocation": local_alloc_stats,
+        "public_contamination": pub_filter.summary() if pub_filter is not None else None,
+        "decoded_shard_public_clearance": decoded_shard_clearance,
         "shortfalls": shortfalls,
         "scheduled_prefix": sched_prefix_summary,
     }
@@ -2014,14 +3691,16 @@ def run_modal_cache_hf(  # noqa: PLR0914  # pragma: no cover - Modal remote HF m
         marker = src_dir / "COMPLETE.json"
         if marker.is_file() and not force:
             existing = cast("dict[str, object]", json.loads(marker.read_text(encoding="utf-8")))
-            results[name] = {
-                "cached": True,
-                "reused": True,
-                "format": existing.get("format"),
-                "num_files": len(cast("list[object]", existing.get("files", []))),
-            }
-            print(f"[hf_cache] reuse {name} ({results[name]['num_files']} files)", flush=True)  # noqa: T201
-            continue
+            if _cached_hf_split_matches(existing, spec):
+                results[name] = {
+                    "cached": True,
+                    "reused": True,
+                    "hf_split": spec.hf_split,
+                    "format": existing.get("format"),
+                    "num_files": len(cast("list[object]", existing.get("files", []))),
+                }
+                print(f"[hf_cache] reuse {name} ({results[name]['num_files']} files, split={spec.hf_split})", flush=True)  # noqa: T201
+                continue
 
         t0 = time.perf_counter()
         repo_files = list(list_files_fn(spec.hf_repo, repo_type="dataset", revision=spec.hf_revision))
@@ -2104,9 +3783,15 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
     _data_vol.reload()
     _runs_vol.reload()
     data_cfg = PostTrainDataConfig.from_dict(data_config)
-    tok_path = Path(mt.REMOTE_DATA_MOUNT) / data_cfg.tokenizer_relpath
-    fw_dir = Path(mt.REMOTE_DATA_MOUNT) / data_cfg.firewall_relpath
-    hf_cache_dir = Path(mt.REMOTE_DATA_MOUNT) / DEFAULT_HF_CACHE_RELPATH
+    data_mount = Path(mt.REMOTE_DATA_MOUNT)
+    tok_path = data_mount / data_cfg.tokenizer_relpath
+    fw_dir = data_mount / data_cfg.firewall_relpath
+    hf_cache_dir = data_mount / DEFAULT_HF_CACHE_RELPATH
+    public_eval_cache_dir = (
+        data_mount / DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH
+        if not is_fixture
+        else _discover_public_eval_cache_dir(data_mount)
+    )
     runs_root = Path(mt.REMOTE_RUNS_MOUNT)
 
     def _commit_and_reload() -> None:
@@ -2119,6 +3804,7 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
         tokenizer_path=tok_path,
         out_root=runs_root,
         benchmark_firewall_dir=fw_dir,
+        public_eval_cache_dir=public_eval_cache_dir,
         require_firewall=not is_fixture,
         seed=seed,
         is_fixture=is_fixture,
@@ -2132,7 +3818,7 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
 @app.local_entrypoint()
 def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
     config: str = "configs/posttrain/data.json",
-    build_id: str = "pt_cd2_v4",
+    build_id: str = "pt_cd2_v5",
     seed: int = 42,
     fixture: bool = False,  # noqa: FBT001, FBT002
     cache_hf: bool = False,  # noqa: FBT001, FBT002

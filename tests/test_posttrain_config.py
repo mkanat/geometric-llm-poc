@@ -92,26 +92,31 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     spec = loaded.spec
     data_cfg = loaded.data_config
 
-    assert loaded.run_name == "aro717_v5_c8_cd2_pt_v4_sft"
+    assert loaded.run_name == "aro717_v5_c8_cd2_pt_v5_sft"
+    assert loaded.spec.build_id == "pt_cd2_v5"
     assert loaded.tokenizer_relpath == "scaling_v5/sota_v5_21b/b01/tokenizer.json"
     assert loaded.required_milestone == "21b"
     assert loaded.expected_corpus_manifest_hash is not None
     assert len(loaded.expected_corpus_manifest_hash) == 64
+    assert spec.eval_reference_checkpoint == "posttrain/aro717_v5_c8_cd2_pt_v4_sft_bb141100/sft/checkpoint_step_002791.pt"
+    assert spec.eval_reference_sha256 == "9232c813ea4919a8cb4d66b5f0bcb6cad64dfea9f151219fea7f9f171a86fe6a"
     assert loaded.pilot_batches == 8
     assert loaded.pilot_min_mixed_frac == pytest.approx(0.25)
 
     assert data_cfg == load_data_config(DEFAULT_DATA_CONFIG_PATH)
     assert data_cfg.required_domains == ("chat", "code", "reasoning", "math", "tools", "grounded")
     assert data_cfg.use_long_buckets is False
-    assert data_cfg.nominal_sft_positions == 2_048 * 65_536
+    assert data_cfg.nominal_sft_positions == 3_072 * 65_536
     assert PostTrainDataConfig.from_dict(data_cfg.to_dict()) == data_cfg
     assert len(data_cfg.canonical_sha256()) == 64
 
     assert (spec.gpu, spec.world_size) == ("H100:4", 4)
     assert spec.stage == "sft"
-    assert spec.sft_scored_tokens == 67_108_864
-    assert spec.sft_steps == 2_048
-    assert spec.sft_packed_positions == 134_217_728
+    assert spec.sft_scored_tokens == 100_663_296
+    assert spec.sft_steps == 3_072
+    assert spec.sft_packed_positions == 201_326_592
+    assert spec.dev_eval_cases_per_domain == 128
+    assert spec.cpu_build_hours == pytest.approx(2.0)
     assert spec.pref_method == "simpo"
     assert spec.pref_steps == 64
     assert spec.pref_positions == 2_048 * 2_048
@@ -124,14 +129,14 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     assert spec.phase_budgets == PhaseBudgets(sft=40.0, pref=10.0, rl=30.0, eval=15.0, calibration=5.0)
 
     est = estimate(spec)
-    assert est.sft.usd == pytest.approx(57.26, abs=0.01)
+    assert est.sft.usd == pytest.approx(85.89, abs=0.01)
     assert est.pref.usd == pytest.approx(0.0)
     assert est.rl.usd == pytest.approx(0.0)
     assert est.calibration.usd == pytest.approx(0.0)
     assert est.eval.usd > 0.0
-    # Checked-in campaign has sft_budget=40 < 1.2 * $57.26 (intentionally enforces phase ceiling or calibration repricing),
-    # while raising sft phase budget admits cleanly.
-    spec_ok = replace(spec, phase_budgets=replace(spec.phase_budgets, sft=75.0))
+    # Checked-in campaign has sft_budget=40 < 1.2 * $85.89 (intentionally enforces phase ceiling or calibration repricing),
+    # while raising sft phase budget and total ceiling admits cleanly.
+    spec_ok = replace(spec, budget_ceiling_usd=130.0, phase_budgets=replace(spec.phase_budgets, sft=110.0))
     assert admit(spec_ok).admitted
 
 

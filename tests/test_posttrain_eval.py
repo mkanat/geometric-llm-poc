@@ -111,16 +111,24 @@ def _make_report(  # noqa: PLR0913
     contamination_hits: int = 0,
     raw_scored_targets: int = 131_072,
     long_context_doc_count: int = 64,
+    grounding_variants: tuple[str, ...] | None = None,
 ) -> StageEvalReport:
     cases: list[EvalCaseResult] = []
     domains: dict[str, DomainMetrics] = {}
     for dom, scores in scores_by_domain.items():
         dom_lit = cast("EvalDomain", dom)
         for i, sc in enumerate(scores):
+            if dom == "grounding" and grounding_variants is not None:
+                var = grounding_variants[i % len(grounding_variants)]
+                cid = f"grounded_{panel_kind}_{i}_{var}"
+                gid = f"grounded_{panel_kind}_{i // 2}"
+            else:
+                cid = f"{dom}_{i}"
+                gid = f"{dom}_world_{i // 2}"
             cases.append(
                 EvalCaseResult(
-                    case_id=f"{dom}_{i}",
-                    group_id=f"{dom}_world_{i // 2}",
+                    case_id=cid,
+                    group_id=gid,
                     domain=dom_lit,
                     passed=sc >= 0.5,
                     score=sc,
@@ -157,29 +165,73 @@ def _make_report(  # noqa: PLR0913
     )
 
 
-def test_paired_delta_and_promotion_success() -> None:  # noqa: PLR0914
+def _full_sft_scores(n: int = 256, default: float = 1.0) -> dict[str, list[float]]:
+    return {
+        dom: [default] * n
+        for dom in ("chat", "chat_broad", "code", "code_broad", "preference", "python_tool", "math", "grounding", "tools")
+    }
+
+
+def test_paired_delta_and_promotion_success() -> None:  # noqa: PLR0914, PLR0915
     """Cluster-paired bootstrap keeps twins together, enforces per-cell locked quotas, and separates exploratory dev."""
-    # Full-quota locked SFT confirmation (128 independent groups = 256 cases, 131,072 raw targets, 10,000 resamples).
-    parent = _make_report("base", {"chat": [0.0] * 256, "math": [0.5] * 256, "code": [0.5] * 256})
+    # Full-quota locked SFT confirmation (all 9 required domains, 128 independent groups per SFT core cell).
+    g_vars = ("normal", "swapped", "missing", "reordered")
+    parent = _make_report("base", _full_sft_scores(256, 0.0), grounding_variants=g_vars)
     good_sft = _make_report(
         "sft",
-        {"chat": [1.0] * 256, "math": [0.5] * 256, "code": [0.5] * 256},
+        _full_sft_scores(256, 1.0),
         public_macro=0.595,
         raw_bpb=0.91,
+        grounding_variants=g_vars,
     )
-    promo = promotion_report("sft", parent, good_sft, base=parent, n_resamples=10_000, seed=7)
+    # Missing reference_report on SFT MUST reject promotion by default!
+    no_ref_promo = promotion_report("sft", parent, good_sft, base=parent, n_resamples=200, seed=7)
+    assert no_ref_promo.promote is False
+    assert no_ref_promo.confirmed_claim is False
+    assert any("requires reference_report" in r for r in no_ref_promo.reasons)
+
+    promo = promotion_report(
+        "sft", parent, good_sft, base=parent, reference_report=parent, n_resamples=10_000, seed=7
+    )
     assert promo.promote is True
     assert promo.confirmed_claim is True
-    assert promo.primary_delta.n_groups == 128
-    assert promo.primary_delta.n_cases == 256
+    assert promo.primary_metric == "sft_core"
+    assert promo.domain_deltas["math"].n_groups == 128
+    assert promo.domain_deltas["grounding_answerable"].n_groups == 128
+    assert promo.domain_deltas["tools"].n_groups == 128
     assert promo.primary_delta.delta == pytest.approx(1.0)
     assert promo.cumulative_vs_base["chat"] == pytest.approx(1.0)
     assert promo.cumulative_vs_base["raw_bpb_rel"] == pytest.approx((0.91 - 0.90) / 0.90)
 
-    # Small dev panel promotes as exploratory (`confirmed_claim=False`).
-    dev_p = _make_report("base", {"chat": [0.0] * 8, "math": [0.5] * 8}, panel_kind="dev", raw_scored_targets=1000)
-    dev_c = _make_report("sft", {"chat": [1.0] * 8, "math": [0.5] * 8}, panel_kind="dev", raw_scored_targets=1000)
-    dev_promo = promotion_report("sft", dev_p, dev_c, n_resamples=200)
+    # Underpowered locked SFT (32 groups per core cell < 128) or missing required domain MUST NOT confirm!
+    sft_under_p = _make_report("base", _full_sft_scores(64, 0.0))
+    sft_under_c = _make_report("sft", _full_sft_scores(64, 1.0))
+    sft_under_promo = promotion_report("sft", sft_under_p, sft_under_c, n_resamples=10_000)
+    assert sft_under_promo.promote is False
+    assert any("locked cell 'math'" in r for r in sft_under_promo.reasons)
+
+    sft_partial_p = _make_report("base", {"math": [0.0] * 256, "grounding": [0.0] * 256, "tools": [0.0] * 256})
+    sft_partial_c = _make_report("sft", {"math": [1.0] * 256, "grounding": [1.0] * 256, "tools": [1.0] * 256})
+    sft_partial_promo = promotion_report("sft", sft_partial_p, sft_partial_c, n_resamples=10_000)
+    assert sft_partial_promo.promote is False
+    assert any("locked SFT promotion missing required domains" in r for r in sft_partial_promo.reasons)
+
+    # Small dev panel with all 9 required SFT domains & grounding variants promotes as exploratory (`confirmed_claim=False`).
+    dev_p = _make_report(
+        "base",
+        _full_sft_scores(8, 0.0),
+        panel_kind="dev",
+        raw_scored_targets=1000,
+        grounding_variants=g_vars,
+    )
+    dev_c = _make_report(
+        "sft",
+        _full_sft_scores(8, 1.0),
+        panel_kind="dev",
+        raw_scored_targets=1000,
+        grounding_variants=g_vars,
+    )
+    dev_promo = promotion_report("sft", dev_p, dev_c, reference_report=dev_p, n_resamples=200)
     assert dev_promo.promote is True
     assert dev_promo.confirmed_claim is False
 
@@ -261,8 +313,17 @@ def test_paired_delta_and_promotion_success() -> None:  # noqa: PLR0914
 
 def test_promotion_rejection_and_mismatch_guards() -> None:
     """Contamination, regressions, weak locked CIs, and mismatched panels all reject cleanly."""
-    parent = _make_report("base", {"chat": [0.0] * 20, "math": [0.5] * 20, "code": [0.5] * 20})
-    base_good = {"chat": [1.0] * 20, "math": [0.5] * 20, "code": [0.5] * 20}
+    parent = _make_report(
+        "base",
+        {"chat": [0.0] * 20, "math": [0.0] * 20, "grounding": [0.0] * 20, "tools": [0.0] * 20, "code": [1.0] * 20},
+    )
+    base_good = {
+        "chat": [1.0] * 20,
+        "math": [1.0] * 20,
+        "grounding": [1.0] * 20,
+        "tools": [1.0] * 20,
+        "code": [1.0] * 20,
+    }
 
     assert not promotion_report("sft", parent, _make_report("sft", base_good, contamination_hits=1), n_resamples=200).promote
 
@@ -277,7 +338,7 @@ def test_promotion_rejection_and_mismatch_guards() -> None:
     r_dom = promotion_report(
         "sft",
         parent,
-        _make_report("sft", {"chat": [1.0] * 20, "math": [0.4] * 20, "code": [0.5] * 20}),
+        _make_report("sft", {**base_good, "code": [0.0] * 20}),
         n_resamples=200,
     )
     assert not r_dom.promote
@@ -286,7 +347,16 @@ def test_promotion_rejection_and_mismatch_guards() -> None:
     r_noisy = promotion_report(
         "sft",
         parent,
-        _make_report("sft", {"chat": [1.0, 0.0, *([0.0] * 18)], "math": [0.5] * 20, "code": [0.5] * 20}),
+        _make_report(
+            "sft",
+            {
+                "chat": [1.0] * 20,
+                "math": [1.0, *([0.0] * 19)],
+                "grounding": [0.0] * 20,
+                "tools": [0.0] * 20,
+                "code": [1.0] * 20,
+            },
+        ),
         n_resamples=500,
         seed=1,
     )
@@ -302,16 +372,23 @@ def test_promotion_rejection_and_mismatch_guards() -> None:
         _ = promotion_report("sft", parent, diff_panel)
     with pytest.raises(ValueError, match="n_resamples"):
         _ = promotion_report("sft", parent, parent, n_resamples=10)
+    no_ground = _make_report("base", {"chat": [0.0] * 20, "math": [0.5] * 20, "code": [0.5] * 20})
     with pytest.raises(ValueError, match="Primary metric"):
-        _ = promotion_report("long_extension", parent, parent, n_resamples=200)
+        _ = promotion_report("long_extension", no_ground, no_ground, n_resamples=200)
     with pytest.raises(ValueError, match="Primary metric"):
         _ = promotion_report("pref", parent, parent, n_resamples=200)
 
 
-def test_eval_edge_cases() -> None:  # noqa: PLR0914
+def test_eval_edge_cases() -> None:  # noqa: PLR0914, PLR0915
     """Subset/group mismatches, missing RL domains, optional metrics, and minimal eval panels."""
-    parent = _make_report("base", {"chat": [0.0] * 20, "math": [0.5] * 20, "code": [0.5] * 20})
-    subset_child = _make_report("sft", {"chat": [1.0] * 10, "math": [0.5] * 20, "code": [0.5] * 20})
+    parent = _make_report(
+        "base",
+        {"chat": [0.0] * 20, "math": [0.5] * 20, "grounding": [0.5] * 20, "tools": [0.5] * 20},
+    )
+    subset_child = _make_report(
+        "sft",
+        {"chat": [1.0] * 10, "math": [0.5] * 20, "grounding": [0.5] * 20, "tools": [0.5] * 20},
+    )
     with pytest.raises(ValueError, match="different eligible subsets"):
         _ = promotion_report("sft", parent, subset_child, n_resamples=200)
     bad_group_cases = tuple(
@@ -332,20 +409,32 @@ def test_eval_edge_cases() -> None:  # noqa: PLR0914
     with pytest.raises(ValueError, match="Group ID"):
         _ = promotion_report("sft", parent, bad_group, n_resamples=200)
     chat_only = _make_report("sft", {"chat": [0.0] * 8}, public_macro=0.6, raw_bpb=0.9)
-    with pytest.raises(ValueError, match="No matched verified RL cases"):
+    with pytest.raises(ValueError, match="No matched cases for primary metric 'macro_verified'"):
         _ = promotion_report("rl", chat_only, chat_only, n_resamples=200)
+    with pytest.raises(ValueError, match="No matched cases for primary metric 'sft_core'"):
+        _ = promotion_report("sft", chat_only, chat_only, n_resamples=200)
 
     # Locked promotion REQUIRES both `public_macro` and `raw_bpb` (#21); dev panel allows omitting them.
+    sft_core_base = _make_report(
+        "base",
+        {"math": [0.0] * 8, "grounding": [0.0] * 8, "tools": [0.0] * 8},
+        public_macro=0.6,
+        raw_bpb=0.9,
+    )
     no_metrics_p = StageEvalReport(
         stage="base",
         checkpoint_sha256="a" * 64,
         panel_id="p",
-        panel_sha256=chat_only.panel_sha256,
+        panel_sha256=sft_core_base.panel_sha256,
         panel_kind="locked",
-        domains=chat_only.domains,
-        cases=chat_only.cases,
+        domains=sft_core_base.domains,
+        cases=sft_core_base.cases,
     )
-    no_metrics_c = _make_report("sft", {"chat": [1.0] * 8}, panel_sha=chat_only.panel_sha256)
+    no_metrics_c = _make_report(
+        "sft",
+        {"math": [1.0] * 8, "grounding": [1.0] * 8, "tools": [1.0] * 8},
+        panel_sha=sft_core_base.panel_sha256,
+    )
     p_no = promotion_report("sft", no_metrics_p, no_metrics_c, base=no_metrics_p, n_resamples=200)
     assert p_no.promote is False
     assert any("public_macro" in r for r in p_no.reasons)
@@ -372,8 +461,8 @@ def test_eval_edge_cases() -> None:  # noqa: PLR0914
     # Strict locked quotas reject small/incomplete locked reports (Round 3 #8, Round 4 P1-3).
     strict_p = promotion_report(
         "sft",
-        _make_report("base", {"chat": [0.0] * 20}, raw_scored_targets=1000),
-        _make_report("sft", {"chat": [1.0] * 20}, raw_scored_targets=1000),
+        _make_report("base", {"math": [0.0] * 20, "grounding": [0.0] * 20, "tools": [0.0] * 20}, raw_scored_targets=1000),
+        _make_report("sft", {"math": [1.0] * 20, "grounding": [1.0] * 20, "tools": [1.0] * 20}, raw_scored_targets=1000),
         n_resamples=200,
     )
     assert strict_p.promote is False
@@ -452,8 +541,16 @@ def test_eval_short_preference_and_exhausted_tool_budget() -> None:
     )
     assert short_tool.domains["tools"].eligible == 1
     # Promotion rejects truncated evals, low resample counts, mismatched locked domains, and missing short grounding control.
-    p_base = _make_report("base", {"chat": [0.0] * 10, "math": [0.5] * 10}, panel_kind="locked")
-    c_trunc = _make_report("sft", {"chat": [1.0] * 10, "math": [0.5] * 10}, panel_kind="locked")
+    p_base = _make_report(
+        "base",
+        {"chat": [0.0] * 10, "math": [0.0] * 10, "grounding": [0.0] * 10, "tools": [0.0] * 10},
+        panel_kind="locked",
+    )
+    c_trunc = _make_report(
+        "sft",
+        {"chat": [1.0] * 10, "math": [1.0] * 10, "grounding": [1.0] * 10, "tools": [1.0] * 10},
+        panel_kind="locked",
+    )
     c_trunc = StageEvalReport(
         stage=c_trunc.stage,
         checkpoint_sha256=c_trunc.checkpoint_sha256,
@@ -509,8 +606,8 @@ def test_eval_short_preference_and_exhausted_tool_budget() -> None:
 def test_round5_eval_short_vs_long_grounding_gate_locked_long_docs_and_deadline() -> None:
     """Round 5 P1-2, P1-3, P1-11: locked SFT requires long docs, short grounding regression blocks long_extension, deadline truncates."""
     # P1-2: Locked SFT with zero long-context docs MUST be rejected!
-    p_nolong = _make_report("base", {"chat": [0.0] * 256}, long_context_doc_count=0)
-    c_nolong = _make_report("sft", {"chat": [1.0] * 256}, long_context_doc_count=0)
+    p_nolong = _make_report("base", _full_sft_scores(256, 0.0), long_context_doc_count=0)
+    c_nolong = _make_report("sft", _full_sft_scores(256, 1.0), long_context_doc_count=0)
     r_nolong = promotion_report("sft", p_nolong, c_nolong, n_resamples=10_000)
     assert r_nolong.promote is False
     assert any("matched long windows" in r for r in r_nolong.reasons)
@@ -636,102 +733,159 @@ def test_kv_batched_eval_matches_serial_and_handles_fallbacks() -> None:
     assert ser_dl.cases == ()
 
 
-def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
-    """SFT promotion rejects low pass rates or low valid_stop_rate on chat, chat_broad, and code_broad even vs 0/32 base."""
+def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:  # noqa: PLR0914
+    """SFT gate uses `sft_core`, rejects v4-like arithmetic/grounding/tool failures, and requires >=0.95 valid stops."""
+    g_vars = ("normal", "swapped", "missing", "reordered")
     base_zero = _make_report(
         "base",
-        {"chat": [0.0] * 32, "chat_broad": [0.0] * 32, "code_broad": [0.0] * 32},
+        _full_sft_scores(32, 0.0),
         panel_kind="dev",
         raw_scored_targets=1000,
+        grounding_variants=g_vars,
     )
 
-    # 1/32 chat beats 0/32 base on delta, yet MUST be rejected by SFT chat floor (0.50).
-    weak_chat = _make_report(
+    # 1. Exact v4-like failure profile: saturated chat/code/pref/pytool + 8/8 missing grounding,
+    #    but math=1/32 (3.1%), grounding_answerable=1/24 (4.2%), tools=3/32 (9.4%), chat_broad=25/32 (78.1%) -> REJECT!
+    v4_grounding = [
+        1.0 if g_vars[i % 4] == "missing" or i == 3 else 0.0
+        for i in range(32)
+    ]
+    v4_like = _make_report(
         "sft",
-        {"chat": [1.0, *([0.0] * 31)], "chat_broad": [1.0] * 32, "code_broad": [1.0] * 32},
+        {
+            "chat": [1.0] * 32,
+            "chat_broad": [1.0] * 25 + [0.0] * 7,
+            "code": [1.0] * 32,
+            "code_broad": [1.0] * 29 + [0.0] * 3,
+            "preference": [1.0] * 32,
+            "python_tool": [1.0] * 32,
+            "math": [1.0] + [0.0] * 31,
+            "grounding": v4_grounding,
+            "tools": [1.0] * 3 + [0.0] * 29,
+        },
         panel_kind="dev",
         raw_scored_targets=1000,
+        grounding_variants=g_vars,
     )
-    r_chat = promotion_report("sft", base_zero, weak_chat, n_resamples=200)
-    assert r_chat.primary_delta.delta > 0.0
-    assert r_chat.promote is False
-    assert any("sft 'chat' pass_rate" in r for r in r_chat.reasons)
+    r_v4 = promotion_report("sft", base_zero, v4_like, n_resamples=200)
+    assert r_v4.primary_metric == "sft_core"
+    assert r_v4.primary_delta.delta > 0.0
+    assert r_v4.promote is False
+    assert any("sft 'chat_broad' pass_rate" in r for r in r_v4.reasons)
+    assert any("sft 'math' pass_rate" in r for r in r_v4.reasons)
+    assert any("sft 'grounding' pass_rate" in r for r in r_v4.reasons)
+    assert any("sft 'grounding_answerable' pass_rate" in r for r in r_v4.reasons)
+    assert any("sft 'tools' pass_rate" in r for r in r_v4.reasons)
 
-    # 0/32 chat_broad MUST be rejected even when chat is 32/32.
-    weak_chat_broad = _make_report(
+    # 2. Weak `grounding_missing` (< 0.95) is rejected even when overall grounding >= 0.35 and answerable >= 0.15.
+    weak_missing_g = [
+        0.0 if (g_vars[i % 4] == "missing" and i == 2) else 1.0
+        for i in range(32)
+    ]
+    r_miss = promotion_report(
         "sft",
-        {"chat": [1.0] * 32, "chat_broad": [0.0] * 32, "code_broad": [1.0] * 32},
-        panel_kind="dev",
-        raw_scored_targets=1000,
+        base_zero,
+        _make_report(
+            "sft",
+            {**_full_sft_scores(n=32), "grounding": weak_missing_g},
+            panel_kind="dev",
+            raw_scored_targets=1000,
+            grounding_variants=g_vars,
+        ),
+        n_resamples=200,
     )
-    r_cb = promotion_report("sft", base_zero, weak_chat_broad, n_resamples=200)
-    assert r_cb.promote is False
-    assert any("sft 'chat_broad' pass_rate" in r for r in r_cb.reasons)
+    assert r_miss.promote is False
+    assert any("sft 'grounding_missing' pass_rate" in r for r in r_miss.reasons)
 
-    # 0/32 code_broad MUST be rejected even when chat and chat_broad are 32/32.
-    weak_code_broad = _make_report(
-        "sft",
-        {"chat": [1.0] * 32, "chat_broad": [1.0] * 32, "code_broad": [0.0] * 32},
+    # 3. Missing ANY required SFT core cell (e.g., grounding has only `_missing` -> no `grounding_answerable`) rejects!
+    only_missing_p = _make_report(
+        "base",
+        {"math": [0.0] * 8, "grounding": [0.0] * 8, "tools": [0.0] * 8},
         panel_kind="dev",
         raw_scored_targets=1000,
+        grounding_variants=("missing",),
     )
-    r_codeb = promotion_report("sft", base_zero, weak_code_broad, n_resamples=200)
-    assert r_codeb.promote is False
-    assert any("sft 'code_broad' pass_rate" in r for r in r_codeb.reasons)
+    only_missing_c = _make_report(
+        "sft",
+        {"math": [1.0] * 8, "grounding": [1.0] * 8, "tools": [1.0] * 8},
+        panel_kind="dev",
+        raw_scored_targets=1000,
+        grounding_variants=("missing",),
+    )
+    r_no_ans = promotion_report("sft", only_missing_p, only_missing_c, n_resamples=200)
+    assert r_no_ans.promote is False
+    assert any("missing required core cells" in r for r in r_no_ans.reasons)
 
-    # Low valid_stop_rate (< 0.90) MUST be rejected even when pass_rate meets floor.
-    low_stop_base = _make_report(
+    # 4. Low valid_stop_rate (< 0.95, e.g. 0.92) MUST be rejected even when every pass rate is 1.0.
+    full_pass = _make_report(
         "sft",
-        {"chat": [1.0] * 32, "chat_broad": [1.0] * 32, "code_broad": [1.0] * 32},
+        _full_sft_scores(n=32),
         panel_kind="dev",
         raw_scored_targets=1000,
+        grounding_variants=g_vars,
     )
-    bad_stop_domains = dict(low_stop_base.domains)
-    bad_stop_domains["chat"] = DomainMetrics("chat", 32, 0, 32, 1.0, 1.0, 0.85, 16.0)
+    bad_stop_domains = dict(full_pass.domains)
+    bad_stop_domains["chat"] = DomainMetrics("chat", 32, 0, 32, 1.0, 1.0, 0.92, 16.0)
     low_stop_child = StageEvalReport(
-        stage=low_stop_base.stage,
-        checkpoint_sha256=low_stop_base.checkpoint_sha256,
-        panel_id=low_stop_base.panel_id,
-        panel_sha256=low_stop_base.panel_sha256,
-        panel_kind=low_stop_base.panel_kind,
+        stage=full_pass.stage,
+        checkpoint_sha256=full_pass.checkpoint_sha256,
+        panel_id=full_pass.panel_id,
+        panel_sha256=full_pass.panel_sha256,
+        panel_kind=full_pass.panel_kind,
         domains=bad_stop_domains,
-        cases=low_stop_base.cases,
-        public_macro=low_stop_base.public_macro,
-        raw_bpb=low_stop_base.raw_bpb,
-        raw_scored_targets=low_stop_base.raw_scored_targets,
-        raw_scored_utf8_bytes=low_stop_base.raw_scored_utf8_bytes,
-        long_context_doc_count=low_stop_base.long_context_doc_count,
+        cases=full_pass.cases,
+        public_macro=full_pass.public_macro,
+        raw_bpb=full_pass.raw_bpb,
+        raw_scored_targets=full_pass.raw_scored_targets,
+        raw_scored_utf8_bytes=full_pass.raw_scored_utf8_bytes,
+        long_context_doc_count=full_pass.long_context_doc_count,
     )
     r_stop = promotion_report("sft", base_zero, low_stop_child, n_resamples=200)
     assert r_stop.promote is False
     assert any("sft 'chat' valid_stop_rate" in r for r in r_stop.reasons)
 
-    # Meeting exact floors (chat=0.50, chat_broad=0.50, code_broad=0.25, valid_stop_rate=1.0) promotes!
-    exact_floor = _make_report(
+    # 5. Report meeting ALL floors + positive `sft_core` delta promotes cleanly!
+    #    32 cases: chat=31/32 (0.96875), chat_broad=26/32 (0.8125), code=31/32, code_broad=28/32 (0.875),
+    #    preference=31/32, python_tool=31/32, math=4/32 (0.125), tools=5/32 (0.15625),
+    #    grounding: all 8 missing pass (1.0) + 4/24 answerable pass (0.1667) -> 12/32 overall (0.375).
+    passing_grounding = [
+        1.0 if (g_vars[i % 4] == "missing" or i in {0, 1, 3, 4}) else 0.0
+        for i in range(32)
+    ]
+    passing_child = _make_report(
         "sft",
         {
-            "chat": [1.0] * 16 + [0.0] * 16,
-            "chat_broad": [1.0] * 16 + [0.0] * 16,
-            "code_broad": [1.0] * 8 + [0.0] * 24,
+            "chat": [1.0] * 31 + [0.0],
+            "chat_broad": [1.0] * 26 + [0.0] * 6,
+            "code": [1.0] * 31 + [0.0],
+            "code_broad": [1.0] * 28 + [0.0] * 4,
+            "preference": [1.0] * 31 + [0.0],
+            "python_tool": [1.0] * 31 + [0.0],
+            "math": [1.0] * 4 + [0.0] * 28,
+            "grounding": passing_grounding,
+            "tools": [1.0] * 5 + [0.0] * 27,
         },
         panel_kind="dev",
         raw_scored_targets=1000,
+        grounding_variants=g_vars,
     )
-    r_ok = promotion_report("sft", base_zero, exact_floor, n_resamples=200)
+    r_ok = promotion_report("sft", base_zero, passing_child, reference_report=base_zero, n_resamples=200)
     assert r_ok.promote is True
+    assert r_ok.primary_metric == "sft_core"
+    assert r_ok.primary_delta.delta > 0.0
 
 
 def test_round4_sft_promotion_enforces_valid_stop_rate_on_all_generative_domains() -> None:
-    """SFT promotion rejects broken valid_stop_rate (0.0) on ordinary `code` even when chat/chat_broad/code_broad pass."""
+    """SFT promotion rejects broken valid_stop_rate (0.0) on ordinary `code` even when all pass rates are 1.0."""
     base_with_code = _make_report(
         "base",
-        {"chat": [0.0] * 32, "chat_broad": [0.0] * 32, "code_broad": [0.0] * 32, "code": [0.0] * 32},
+        _full_sft_scores(32, 0.0),
         panel_kind="dev",
         raw_scored_targets=1000,
     )
     child_with_code = _make_report(
         "sft",
-        {"chat": [1.0] * 32, "chat_broad": [1.0] * 32, "code_broad": [1.0] * 32, "code": [1.0] * 32},
+        _full_sft_scores(32, 1.0),
         panel_kind="dev",
         raw_scored_targets=1000,
     )
@@ -824,3 +978,240 @@ def test_compiled_and_batched_multiturn_eval_parity() -> None:
         stop_deadline_unix=0.0,
     )
     assert rep_trunc.truncated_by_deadline is True
+
+
+def _replace_cases(
+    report: StageEvalReport,
+    cases: tuple[EvalCaseResult, ...],
+) -> StageEvalReport:
+    return StageEvalReport(
+        stage=report.stage,
+        checkpoint_sha256=report.checkpoint_sha256,
+        panel_id=report.panel_id,
+        panel_sha256=report.panel_sha256,
+        panel_kind=report.panel_kind,
+        domains=report.domains,
+        cases=cases,
+        public_macro=report.public_macro,
+        raw_bpb=report.raw_bpb,
+        raw_scored_targets=report.raw_scored_targets,
+        raw_scored_utf8_bytes=report.raw_scored_utf8_bytes,
+        long_context_doc_count=report.long_context_doc_count,
+        contamination_hits=report.contamination_hits,
+        truncated_by_deadline=report.truncated_by_deadline,
+    )
+
+
+def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_reference() -> None:  # noqa: PLR0914, PLR0915
+    """P1 #9: dev requires all 9 SFT domains + grounding subcells, nonzero math levels, >=0.98 tool chains, and beating reference."""
+    g_vars = ("normal", "swapped", "missing", "reordered")
+
+    # 1. Missing non-core domain on dev (e.g. `code_broad` omitted) MUST reject!
+    partial_scores_p = {k: v for k, v in _full_sft_scores(32, 0.0).items() if k != "code_broad"}
+    partial_scores_c = {k: v for k, v in _full_sft_scores(32, 1.0).items() if k != "code_broad"}
+    r_dev_missing_dom = promotion_report(
+        "sft",
+        _make_report("base", partial_scores_p, panel_kind="dev", raw_scored_targets=1000, grounding_variants=g_vars),
+        _make_report("sft", partial_scores_c, panel_kind="dev", raw_scored_targets=1000, grounding_variants=g_vars),
+        n_resamples=200,
+    )
+    assert r_dev_missing_dom.promote is False
+    assert any("dev SFT promotion missing required domains" in r and "code_broad" in r for r in r_dev_missing_dom.reasons)
+
+    # 2. Grounding present on dev without `_missing` subcell MUST reject!
+    r_dev_no_missing_g = promotion_report(
+        "sft",
+        _make_report("base", _full_sft_scores(32, 0.0), panel_kind="dev", raw_scored_targets=1000, grounding_variants=("normal", "swapped")),
+        _make_report("sft", _full_sft_scores(32, 1.0), panel_kind="dev", raw_scored_targets=1000, grounding_variants=("normal", "swapped")),
+        n_resamples=200,
+    )
+    assert r_dev_no_missing_g.promote is False
+    assert any("grounding_missing" in r for r in r_dev_no_missing_g.reasons)
+
+    # 3. Level-prefixed math cases: zero pass rate on math_l1 (while L2/L3 pass) MUST reject; all 3 nonzero passes!
+    base_dev = _make_report("base", _full_sft_scores(32, 0.0), panel_kind="dev", raw_scored_targets=1000, grounding_variants=g_vars)
+    child_dev = _make_report("sft", _full_sft_scores(32, 1.0), panel_kind="dev", raw_scored_targets=1000, grounding_variants=g_vars)
+    lvls = ("math_l1", "math_l2", "math_l3")
+
+    def _with_math_levels(rep: StageEvalReport, *, zero_level: str | None = None, drop_level: str | None = None) -> StageEvalReport:
+        new_cases: list[EvalCaseResult] = []
+        m_idx = 0
+        for c in rep.cases:
+            if c.domain != "math":
+                new_cases.append(c)
+                continue
+            pool = [lv for lv in lvls if lv != drop_level]
+            lv = pool[m_idx % len(pool)]
+            m_idx += 1
+            passed = False if lv == zero_level else c.passed
+            new_cases.append(
+                EvalCaseResult(
+                    case_id=f"{lv}_dev_{m_idx}",
+                    group_id=c.group_id,
+                    domain=c.domain,
+                    passed=passed,
+                    score=1.0 if passed else 0.0,
+                    valid_stop=c.valid_stop,
+                    output_tokens=c.output_tokens,
+                    failure_reason=None if passed else "wrong_answer",
+                    context_budget=c.context_budget,
+                )
+            )
+        return _replace_cases(rep, tuple(new_cases))
+
+    p_lvl = _with_math_levels(base_dev)
+    c_zero_l1 = _with_math_levels(child_dev, zero_level="math_l1")
+    r_zero_l1 = promotion_report("sft", p_lvl, c_zero_l1, n_resamples=200)
+    assert r_zero_l1.promote is False
+    assert any("sft 'math_l1' pass_rate 0.0000" in r for r in r_zero_l1.reasons)
+
+    p_drop_l3 = _with_math_levels(base_dev, drop_level="math_l3")
+    c_drop_l3 = _with_math_levels(child_dev, drop_level="math_l3")
+    r_drop_l3 = promotion_report("sft", p_drop_l3, c_drop_l3, n_resamples=200)
+    assert r_drop_l3.promote is False
+    assert any("sft 'math_l3' missing" in r for r in r_drop_l3.reasons)
+
+    c_all_lvls = _with_math_levels(child_dev)
+    assert promotion_report("sft", p_lvl, c_all_lvls, reference_report=p_lvl, n_resamples=200).promote is True
+
+    # 4. Warehouse tools chain pass rate < 0.98 MUST reject; final_json_mismatch keeps chain_pass_rate == 1.0!
+    def _with_tool_failure(rep: StageEvalReport, reason: str, fail_count: int) -> StageEvalReport:
+        new_cases: list[EvalCaseResult] = []
+        seen_t = 0
+        for c in rep.cases:
+            if c.domain == "tools" and seen_t < fail_count:
+                seen_t += 1
+                new_cases.append(
+                    EvalCaseResult(
+                        case_id=c.case_id,
+                        group_id=c.group_id,
+                        domain=c.domain,
+                        passed=False,
+                        score=0.0,
+                        valid_stop=True,
+                        output_tokens=c.output_tokens,
+                        failure_reason=reason,
+                        context_budget=c.context_budget,
+                    )
+                )
+            else:
+                new_cases.append(c)
+        return _replace_cases(rep, tuple(new_cases))
+
+    r_bad_chain = promotion_report(
+        "sft",
+        base_dev,
+        _with_tool_failure(child_dev, "invalid_intermediate_tool_call", 1),
+        n_resamples=200,
+    )
+    assert r_bad_chain.promote is False
+    assert any("sft 'tools' chain_pass_rate" in r for r in r_bad_chain.reasons)
+
+    r_bad_seq = promotion_report(
+        "sft",
+        base_dev,
+        _with_tool_failure(child_dev, "transition_sequence_mismatch:[]", 1),
+        n_resamples=200,
+    )
+    assert r_bad_seq.promote is False
+    assert any("sft 'tools' chain_pass_rate" in r for r in r_bad_seq.reasons)
+
+    # 20/32 final_json_mismatch -> tools pass_rate = 12/32 = 0.375 >= 0.15 AND chain_pass_rate = 1.0 >= 0.98 -> PASS!
+    r_json_only = promotion_report(
+        "sft",
+        base_dev,
+        _with_tool_failure(child_dev, "final_json_mismatch", 20),
+        reference_report=base_dev,
+        n_resamples=200,
+    )
+    assert r_json_only.promote is True
+
+    # 5. Reference report comparison (e.g. frozen v4 baseline in addition to CD2 parent):
+    #    Panel SHA mismatch raises ValueError; failure to beat reference rejects; locked requires positive CI vs reference!
+    diff_ref = _make_report(
+        "sft",
+        _full_sft_scores(32, 0.5),
+        panel_kind="dev",
+        panel_sha="z" * 64,
+        raw_scored_targets=1000,
+        grounding_variants=g_vars,
+    )
+    with pytest.raises(ValueError, match="Reference and child reports must come from the exact same frozen panel"):
+        _ = promotion_report("sft", base_dev, child_dev, reference_report=diff_ref, n_resamples=200)
+
+    r_tie_ref = promotion_report("sft", base_dev, child_dev, reference_report=child_dev, n_resamples=200)
+    assert r_tie_ref.promote is False
+    assert r_tie_ref.reference_primary_delta is not None
+    assert r_tie_ref.reference_primary_delta.delta == pytest.approx(0.0)
+    assert any("did not improve vs reference" in r for r in r_tie_ref.reasons)
+
+    # Locked comparison against both base parent (0.0) and v4 reference (0.25) promotes with confirmed_claim=True!
+    locked_parent = _make_report("base", _full_sft_scores(256, 0.0), grounding_variants=g_vars)
+    locked_v4_ref = _make_report(
+        "sft",
+        {
+            **_full_sft_scores(256, 1.0),
+            "math": [1.0] * 32 + [0.0] * 224,
+            "grounding": [1.0 if g_vars[i % 4] == "missing" else 0.0 for i in range(256)],
+            "tools": [1.0] * 32 + [0.0] * 224,
+        },
+        grounding_variants=g_vars,
+    )
+    locked_v5_child = _make_report("sft", _full_sft_scores(256, 1.0), grounding_variants=g_vars)
+    r_locked_ref_ok = promotion_report(
+        "sft",
+        locked_parent,
+        locked_v5_child,
+        base=locked_parent,
+        reference_report=locked_v4_ref,
+        n_resamples=10_000,
+        seed=7,
+    )
+    assert r_locked_ref_ok.promote is True
+    assert r_locked_ref_ok.confirmed_claim is True
+    assert r_locked_ref_ok.reference_primary_delta is not None
+    assert r_locked_ref_ok.reference_primary_delta.ci95_low > 0.0
+
+    # Locked child with tiny noisy edge over reference (non-positive 95% CI vs reference) MUST reject!
+    locked_near_ref = _make_report(
+        "sft",
+        {
+            **_full_sft_scores(256, 1.0),
+            "math": [0.0, *([1.0] * 255)],
+            "tools": [1.0, 0.0, *([1.0] * 254)],
+        },
+        grounding_variants=g_vars,
+    )
+    locked_noisy_child = _make_report(
+        "sft",
+        {
+            **_full_sft_scores(256, 1.0),
+            "math": [1.0, *([1.0] * 255)],
+            "tools": [0.0, 1.0, *([1.0] * 254)],
+        },
+        grounding_variants=g_vars,
+    )
+    r_locked_noisy_ref = promotion_report(
+        "sft",
+        locked_parent,
+        locked_noisy_child,
+        reference_report=locked_near_ref,
+        n_resamples=10_000,
+        seed=7,
+    )
+    assert r_locked_noisy_ref.promote is False
+    assert r_locked_noisy_ref.confirmed_claim is False
+    assert any("CI lower bound vs reference" in r for r in r_locked_noisy_ref.reasons)
+
+    # Contaminated or truncated reference report also rejects cleanly.
+    bad_ref = _make_report(
+        "sft",
+        _full_sft_scores(32, 0.0),
+        panel_kind="dev",
+        raw_scored_targets=1000,
+        contamination_hits=1,
+        grounding_variants=g_vars,
+    )
+    r_contam_ref = promotion_report("sft", base_dev, child_dev, reference_report=bad_ref, n_resamples=200)
+    assert r_contam_ref.promote is False
+    assert any("contamination detected on reference" in r for r in r_contam_ref.reasons)

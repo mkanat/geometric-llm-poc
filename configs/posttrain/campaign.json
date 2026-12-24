@@ -1,6 +1,6 @@
 {
-  "run_name": "aro717_v5_c8_cd2_pt_v4_sft",
-  "build_id": "pt_cd2_v4",
+  "run_name": "aro717_v5_c8_cd2_pt_v5_sft",
+  "build_id": "pt_cd2_v5",
   "stage": "sft",
   "gpu": "H100:4",
   "max_seq_len": 2048,
@@ -17,7 +17,7 @@
   "radial_lr_scale": 1.0,
   "res_alpha_lr_scale": 1.0,
   "role_pairs_lr_scale": 1.0,
-  "cpu_build_hours": 0.5,
+  "cpu_build_hours": 2.0,
   "extra_cpu_sandbox_usd": 2.0,
   "budget_ceiling_usd": 100.0,
   "phase_budgets": {

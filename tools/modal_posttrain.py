@@ -529,9 +529,11 @@ def build_stage_worker_payload(  # noqa: PLR0913
             if plan.eval_public_examples is None
             else plan.eval_public_examples
         )
+        eff_eval_stage = eval_stage or "sft"
+        is_sft_eval = eff_eval_stage == "sft"
         base.update(
             {
-                "eval_stage": eval_stage or "sft",
+                "eval_stage": eff_eval_stage,
                 "eval_panel": eff_panel,
                 "eval_cases_per_domain": eval_cases,
                 "eval_grounded_cases": LOCKED_GROUNDED_EVAL_CASES if is_locked else eval_cases,
@@ -541,6 +543,10 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "rl_prompts_per_batch": plan.rl_prompts_per_batch,
                 "baseline_checkpoint": baseline_path,
                 "baseline_sha256": baseline_sha256,
+                "reference_checkpoint": plan.eval_reference_checkpoint if is_sft_eval else None,
+                "reference_sha256": plan.eval_reference_sha256 if is_sft_eval else None,
+                "reference_report_path": plan.eval_reference_report_path if is_sft_eval else None,
+                "require_reference_report": is_sft_eval,
                 "sandbox_backend": "modal",
             }
         )

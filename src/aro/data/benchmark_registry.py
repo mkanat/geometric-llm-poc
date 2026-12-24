@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
 BENCHMARK_REGISTRY_VERSION = "v5_reg_1"
 
@@ -198,26 +201,109 @@ POSTTRAIN_BENCHMARK_SPECS: tuple[BenchmarkDatasetSpec, ...] = (
 POSTTRAIN_BENCHMARK_SPECS_BY_TASK: dict[str, BenchmarkDatasetSpec] = {
     spec.task: spec for spec in POSTTRAIN_BENCHMARK_SPECS
 }
+POSTTRAIN_PUBLIC_TASKS: tuple[str, ...] = tuple(spec.task for spec in POSTTRAIN_BENCHMARK_SPECS)
+
+
+def stable_json_sha256(obj: object) -> str:
+    """Compute a deterministic SHA-256 digest of a JSON-serializable object."""
+    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def benchmark_registry_sha256() -> str:
     """Return a stable SHA-256 fingerprint covering every pinned benchmark revision and schema."""
-    payload = {
-        "version": BENCHMARK_REGISTRY_VERSION,
-        "specs": [asdict(s) for s in PINNED_BENCHMARK_SPECS],
-    }
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(blob).hexdigest()
+    return stable_json_sha256(
+        {
+            "version": BENCHMARK_REGISTRY_VERSION,
+            "specs": [asdict(s) for s in PINNED_BENCHMARK_SPECS],
+        }
+    )
 
 
 def posttrain_benchmark_registry_sha256() -> str:
     """Return a stable SHA-256 fingerprint covering every pinned post-training public benchmark spec."""
+    return stable_json_sha256(
+        {
+            "version": POSTTRAIN_BENCHMARK_REGISTRY_VERSION,
+            "specs": [asdict(s) for s in POSTTRAIN_BENCHMARK_SPECS],
+        }
+    )
+
+
+DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH = f"eval_cache/posttrain_v1_{posttrain_benchmark_registry_sha256()[:12]}"
+
+
+def write_verified_posttrain_suite(
+    cache_dir: Path,
+    task: str,
+    items: Sequence[dict[str, object]],
+) -> tuple[Path, str]:
+    """Atomically write one revision- and SHA-256-verified post-training public benchmark suite JSON."""
+    if task not in POSTTRAIN_BENCHMARK_SPECS_BY_TASK:
+        raise ValueError(f"Unknown post-training public benchmark task {task!r}")
+    spec = POSTTRAIN_BENCHMARK_SPECS_BY_TASK[task]
+    item_list = [dict(item) for item in items]
+    sha = stable_json_sha256(item_list)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out_path = cache_dir / f"{task}.json"
     payload = {
-        "version": POSTTRAIN_BENCHMARK_REGISTRY_VERSION,
-        "specs": [asdict(s) for s in POSTTRAIN_BENCHMARK_SPECS],
+        "task": task,
+        "hf_repo": spec.hf_repo,
+        "hf_config": spec.hf_config,
+        "hf_split": spec.hf_split,
+        "hf_revision": spec.hf_revision,
+        "count": len(item_list),
+        "sha256": sha,
+        "items": item_list,
     }
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(blob).hexdigest()
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(cache_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            _ = fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return out_path, sha
+
+
+def load_verified_posttrain_suite(cache_dir: Path, task: str) -> tuple[list[dict[str, object]], str]:
+    """Load and revision/SHA-256 verify one offline cached post-training benchmark JSON."""
+    if task not in POSTTRAIN_BENCHMARK_SPECS_BY_TASK:
+        raise ValueError(f"Unknown post-training public benchmark task {task!r}")
+    spec = POSTTRAIN_BENCHMARK_SPECS_BY_TASK[task]
+    path = cache_dir / f"{task}.json"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Missing offline post-training eval cache for {task!r} at {path}; run cache builder first"
+        )
+    try:
+        raw_obj = cast("object", json.loads(path.read_text(encoding="utf-8")))
+    except ValueError as exc:
+        raise ValueError(f"Corrupt JSON in offline eval cache for {task!r} at {path}") from exc
+    if not isinstance(raw_obj, dict):
+        raise ValueError(f"Corrupt offline eval cache for {task!r} at {path}: expected JSON object")  # noqa: TRY004
+    raw = cast("dict[str, object]", raw_obj)
+    items_obj = raw.get("items")
+    if not isinstance(items_obj, list) or not items_obj:
+        raise ValueError(f"Corrupt or empty offline eval cache for {task!r} at {path}")
+    items = cast("list[dict[str, object]]", items_obj)
+    actual_sha = stable_json_sha256(items)
+    if (
+        raw.get("task") != task
+        or raw.get("hf_revision") != spec.hf_revision
+        or actual_sha != str(raw.get("sha256", ""))
+        or ("count" in raw and raw.get("count") != len(items))
+    ):
+        raise ValueError(
+            f"Corrupt or mismatched offline eval cache for {task!r} at {path} "
+            + f"(expected revision={spec.hf_revision}, computed sha256={actual_sha[:12]})"
+        )
+    return items, actual_sha
 
 
 def clean_hellaswag_text(text: str) -> str:

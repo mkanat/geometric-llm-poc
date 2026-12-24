@@ -580,6 +580,8 @@ class ParsedAssistantTurn:
     content: str
     tool_calls: tuple[ToolCall, ...]
     stop_reason: Literal["im_end", "eod_error", "max_tokens", "invalid_control"]
+    hidden_tokens: int = 0
+    visible_tokens: int = 0
 
 
 def _decode_ids(ids: Sequence[int], byte_table: Sequence[bytes]) -> str:
@@ -626,19 +628,27 @@ def parse_assistant_turn_ids(  # noqa: PLR0911, PLR0912
     pos = 0
     n = len(generated_ids)
     think_text: str | None = None
+    hidden_tokens = 0
     if pos < n and generated_ids[pos] == THINK_OPEN_ID:
         pos += 1
         start = pos
         while pos < n and generated_ids[pos] >= NUM_V5_SPECIAL_TOKENS:
             pos += 1
+        hidden_tokens = pos - start
         if pos >= n or generated_ids[pos] != THINK_CLOSE_ID:
-            return ParsedAssistantTurn(None, "", (), "invalid_control" if pos < n else "max_tokens")
+            return ParsedAssistantTurn(
+                None,
+                "",
+                (),
+                "invalid_control" if pos < n else "max_tokens",
+                hidden_tokens=hidden_tokens,
+            )
         try:
             think_text = _decode_ids(generated_ids[start:pos], byte_table)
         except UnicodeDecodeError:
-            return ParsedAssistantTurn(None, "", (), "invalid_control")
+            return ParsedAssistantTurn(None, "", (), "invalid_control", hidden_tokens=hidden_tokens)
         if not think_text.strip():
-            return ParsedAssistantTurn(None, "", (), "invalid_control")
+            return ParsedAssistantTurn(None, "", (), "invalid_control", hidden_tokens=hidden_tokens)
         pos += 1
 
     calls: list[ToolCall] = []
@@ -651,53 +661,66 @@ def parse_assistant_turn_ids(  # noqa: PLR0911, PLR0912
                 pos += 1
             if pos >= n or generated_ids[pos] != TOOL_CALL_CLOSE_ID:
                 return ParsedAssistantTurn(
-                    think_text, "", (), "invalid_control" if pos < n else "max_tokens"
+                    think_text,
+                    "",
+                    (),
+                    "invalid_control" if pos < n else "max_tokens",
+                    hidden_tokens=hidden_tokens,
                 )
             try:
                 raw_call = _decode_ids(generated_ids[start:pos], byte_table)
                 parsed = _parse_strict_unique_json(raw_call)
                 if not isinstance(parsed, dict):
-                    return ParsedAssistantTurn(think_text, "", (), "invalid_control")
+                    return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
                 if frozenset(parsed.keys()) != _STRICT_CALL_ENVELOPE_KEYS:
-                    return ParsedAssistantTurn(think_text, "", (), "invalid_control")
+                    return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
                 cid = parsed.get("id")
                 name = parsed.get("name")
                 args = parsed.get("arguments")
                 if not isinstance(cid, str) or not isinstance(name, str) or not isinstance(args, dict):
-                    return ParsedAssistantTurn(think_text, "", (), "invalid_control")
+                    return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
                 if cid in seen_call_ids:
-                    return ParsedAssistantTurn(think_text, "", (), "invalid_control")
+                    return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
                 seen_call_ids.add(cid)
                 calls.append(ToolCall(id=cid, name=name, arguments=args))
             except (ValueError, UnicodeDecodeError, RecursionError):
-                return ParsedAssistantTurn(think_text, "", (), "invalid_control")
+                return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
             pos += 1
         if pos >= n:
-            return ParsedAssistantTurn(think_text, "", (), "max_tokens")
+            return ParsedAssistantTurn(think_text, "", (), "max_tokens", hidden_tokens=hidden_tokens)
         if generated_ids[pos] == IM_END_ID:
             if pos + 1 != n:
-                return ParsedAssistantTurn(think_text, "", (), "invalid_control")
-            return ParsedAssistantTurn(think_text, "", tuple(calls), "im_end")
+                return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
+            return ParsedAssistantTurn(think_text, "", tuple(calls), "im_end", hidden_tokens=hidden_tokens)
         if generated_ids[pos] == EOD_ID:
-            return ParsedAssistantTurn(think_text, "", (), "eod_error")
-        return ParsedAssistantTurn(think_text, "", (), "invalid_control")
+            return ParsedAssistantTurn(think_text, "", (), "eod_error", hidden_tokens=hidden_tokens)
+        return ParsedAssistantTurn(think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens)
 
     start = pos
     while pos < n and generated_ids[pos] >= NUM_V5_SPECIAL_TOKENS:
         pos += 1
+    visible_tokens = pos - start
     try:
         content = _decode_ids(generated_ids[start:pos], byte_table)
     except UnicodeDecodeError:
-        return ParsedAssistantTurn(think_text, "", (), "invalid_control")
+        return ParsedAssistantTurn(
+            think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens, visible_tokens=visible_tokens
+        )
     if pos >= n:
-        return ParsedAssistantTurn(think_text, content, (), "max_tokens")
-    if generated_ids[pos] == IM_END_ID:
+        stop: Literal["im_end", "eod_error", "max_tokens", "invalid_control"] = "max_tokens"
+    elif generated_ids[pos] == IM_END_ID:
         if pos + 1 != n or not content.strip():
-            return ParsedAssistantTurn(think_text, "", (), "invalid_control")
-        return ParsedAssistantTurn(think_text, content, (), "im_end")
-    if generated_ids[pos] == EOD_ID:
-        return ParsedAssistantTurn(think_text, content, (), "eod_error")
-    return ParsedAssistantTurn(think_text, content, (), "invalid_control")
+            return ParsedAssistantTurn(
+                think_text, "", (), "invalid_control", hidden_tokens=hidden_tokens, visible_tokens=visible_tokens
+            )
+        stop = "im_end"
+    elif generated_ids[pos] == EOD_ID:
+        stop = "eod_error"
+    else:
+        stop = "invalid_control"
+    return ParsedAssistantTurn(
+        think_text, content, (), stop, hidden_tokens=hidden_tokens, visible_tokens=visible_tokens
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -22,9 +22,12 @@ import modal
 import torch
 
 from aro.data.benchmark_registry import (
+    DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH,
     POSTTRAIN_BENCHMARK_SPECS_BY_TASK,
+    POSTTRAIN_PUBLIC_TASKS,
     posttrain_benchmark_registry_sha256,
     validate_benchmark_rows,
+    write_verified_posttrain_suite,
 )
 from aro.data.scaling_corpus import (
     atomic_write_json,
@@ -33,10 +36,9 @@ from aro.data.scaling_corpus import (
 )
 from aro.train import modal_train as mt
 from aro.train.posttrain_public_eval import (
-    DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH,
-    POSTTRAIN_PUBLIC_TASKS,
+    PUBLIC_EVAL_SCORER_VERSION,
     evaluate_posttrain_public_suite,
-    write_verified_suite_json,
+    evaluate_public_release_gate,
 )
 from aro.train.posttrain_sandbox import ModalSandboxBackend, qualify_sandbox_backend
 from aro.train.public_eval import (
@@ -159,7 +161,7 @@ def cache_all_eval_suites_remote(
             continue
         t_t = time.monotonic()
         items = _fetch_posttrain_task_items(task)
-        _, sha = write_verified_suite_json(pt_cache_dir, task, items)
+        _, sha = write_verified_posttrain_suite(pt_cache_dir, task, items)
         pt_summary[task] = {
             "reused": False,
             "count": len(items),
@@ -250,6 +252,7 @@ def run_posttrain_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa
     elapsed_s = round(time.monotonic() - t0, 2)
     report: JsonObject = {
         "ok": True,
+        "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "run_id": str(request["run_id"]),
         "device": torch.cuda.get_device_name(dev),
         "checkpoint": checkpoint_rel,
@@ -264,6 +267,14 @@ def run_posttrain_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa
         "results": results,
         "elapsed_s": elapsed_s,
     }
+    gate_expected_sha = (
+        str(request.get("checkpoint_sha256") or "").strip().lower()
+        or str(model_meta.get("checkpoint_sha256") or "").strip().lower()
+    )
+    report["release_gate"] = evaluate_public_release_gate(
+        report,
+        expected_checkpoint_sha256=gate_expected_sha,
+    )
     if preds is not None:
         report["predictions_jsonl_gz"] = encode_predictions_jsonl_gz(preds)
     return report
@@ -312,4 +323,6 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal CLI entrypoint
     if isinstance(preds_gz, bytes):
         _ = (out_dir / "predictions.jsonl.gz").write_bytes(preds_gz)
     _ = atomic_write_json(out_dir / "posttrain_report.json", report)
+    if isinstance(report.get("release_gate"), dict):
+        _ = atomic_write_json(out_dir / "release_gate.json", report["release_gate"])
     print(json.dumps(report, indent=2, sort_keys=True))  # noqa: T201

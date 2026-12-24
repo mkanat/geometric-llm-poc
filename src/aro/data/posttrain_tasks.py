@@ -27,6 +27,12 @@ from aro.data.chat_format import (
     ToolResponse,
     encode_literal,
 )
+from aro.data.ifeval_verifier import (
+    ASCII_WORD_RE,
+    WORD_RE,
+    check_ifeval_instruction,
+    count_sentences,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -37,6 +43,16 @@ type TaskDomain = Literal["chat", "math", "code", "tools", "grounded"]
 type GroundedVariant = Literal["normal", "swapped", "missing", "reordered"]
 type TaskSplit = Literal["train", "dev", "locked"]
 type ArithmeticDifficulty = Literal["c0", "c1", "c2", "c3"]
+type PrimitiveMathOp = Literal["mul", "add_sub", "div_reduce", "compare"]
+type VerifiedIFCategory = Literal[
+    "combo",
+    "paragraphs",
+    "keywords_case",
+    "placeholders_lists",
+    "lengths",
+    "format_endings",
+]
+type ContractCodeStyle = Literal["prose", "docstring", "examples"]
 
 
 def _split_bucket(canonical_key: str) -> TaskSplit:
@@ -74,48 +90,292 @@ def _rng_for(tag: str, seed: int) -> random.Random:
 
 
 # ---------------------------------------------------------------------------
-# Math generator (split-partitioned exact integer / reduced rational / linear)
+# Shared deterministic base-10 arithmetic trace renderer
 # ---------------------------------------------------------------------------
 
 
-def _place_parts(n: int) -> list[int]:
-    """Return descending non-zero base-10 place-value terms for positive integer `n`."""
-    parts: list[int] = []
-    place = 1
-    rem = n
-    while rem > 0:
-        d = rem % 10
-        if d:
-            parts.append(d * place)
-        rem //= 10
-        place *= 10
-    parts.reverse()
-    return parts
+def _pow10(exp: int) -> int:
+    """Return exact integer `10 ** exp` for non-negative `exp` with concrete `int` return type."""
+    val = 1
+    for _ in range(exp):
+        val *= 10
+    return val
 
 
-def _compact_product(a: int, b: int) -> str:
-    """Format `a * b` in 1-2 compact equalities (e.g. `43 * 28 = 860 + 344 = 1204`)."""
-    hi, lo = (a, b) if a >= b else (b, a)
-    if lo < 10 or lo % 10 == 0:
-        if hi >= 10 and 2 <= lo < 10 and hi % 10 != 0:
-            parts = _place_parts(hi)
-            terms = " + ".join(str(p * lo) for p in parts)
-            return f"{a} * {b} = {terms} = {a * b}"
-        return f"{a} * {b} = {a * b}"
-    tens = (lo // 10) * 10
-    ones = lo % 10
-    return f"{a} * {b} = {hi * tens} + {hi * ones} = {a * b}"
+def _is_pow10(n: int) -> bool:
+    """Return True iff `n` is a positive integer power of ten (`1, 10, 100, ...`)."""
+    if n <= 0:
+        return False
+    s = str(n)
+    return s[0] == "1" and all(ch == "0" for ch in s[1:])
 
 
-def _compact_reduce_fraction(num: int, den: int) -> str:
-    """Format fraction reduction compactly without repetitive no-common-factor boilerplate."""
+def _fmt_rhs(n: int) -> str:
+    """Wrap negative integers in parentheses when used on the right of an infix operator."""
+    return f"({n})" if n < 0 else str(n)
+
+
+def _mul_complexity(n: int) -> tuple[int, int]:
+    """Rank multiplier complexity by nonzero digit count first, then total digit width."""
+    s = str(n)
+    return (sum(1 for ch in s if ch != "0"), len(s))
+
+
+def render_add_steps(a: int, b: int) -> str:
+    """Render deterministic base-10 right-to-left column addition with explicit carries."""
+    if a == 0 or b == 0:
+        return f"{a} + {_fmt_rhs(b)} = {a + b}"
+    if a < 0 and b < 0:
+        ua, ub = -a, -b
+        return f"{a} + ({b}) = -({ua} + {ub})\n{render_add_steps(ua, ub)}\n{a} + ({b}) = {a + b}"
+    if a < 0:
+        if b == -a:
+            return f"{a} + {b} = 0"
+        return f"{a} + {b} = {b} - {-a}\n{render_sub_steps(b, -a)}"
+    if b < 0:
+        if a == -b:
+            return f"{a} + ({b}) = 0"
+        return f"{a} + ({b}) = {a} - {-b}\n{render_sub_steps(a, -b)}"
+    if a < 10 and b < 10:
+        return f"{a} + {b} = {a + b}"
+
+    da = [int(ch) for ch in reversed(str(a))]
+    db = [int(ch) for ch in reversed(str(b))]
+    width = max(len(da), len(db))
+    carry = 0
+    steps: list[str] = []
+    for i in range(width):
+        x = da[i] if i < len(da) else 0
+        y = db[i] if i < len(db) else 0
+        col_sum = x + y + carry
+        expr = f"{x} + {y} + {carry}" if carry else f"{x} + {y}"
+        if col_sum >= 10 and i < width - 1:
+            steps.append(f"{expr} = {col_sum} carry {col_sum // 10}")
+            carry = col_sum // 10
+        else:
+            steps.append(f"{expr} = {col_sum}")
+            carry = 0
+    return f"{a} + {b}: {', '.join(steps)} -> {a + b}"
+
+
+def render_sub_steps(a: int, b: int) -> str:
+    """Render deterministic base-10 right-to-left column subtraction with explicit borrows."""
+    if b == 0:
+        return f"{a} - 0 = {a}"
+    if a == b:
+        return f"{a} - {_fmt_rhs(b)} = 0"
+    if a == 0:
+        return f"0 - {_fmt_rhs(b)} = {-b}"
+    if b < 0:
+        return f"{a} - ({b}) = {a} + {-b}\n{render_add_steps(a, -b)}"
+    if a < 0:
+        ua = -a
+        return f"{a} - {b} = -({ua} + {b})\n{render_add_steps(ua, b)}\n{a} - {b} = {a - b}"
+    if a < b:
+        return f"{a} - {b} = -({b} - {a})\n{render_sub_steps(b, a)}\n{a} - {b} = {a - b}"
+    if a < 10 and b < 10:
+        return f"{a} - {b} = {a - b}"
+
+    da = [int(ch) for ch in reversed(str(a))]
+    db = [int(ch) for ch in reversed(str(b))]
+    borrow = 0
+    steps: list[str] = []
+    for i, x_orig in enumerate(da):
+        y = db[i] if i < len(db) else 0
+        x_after = x_orig - borrow
+        if x_after < y:
+            x_eff = x_after + 10
+            diff = x_eff - y
+            if borrow:
+                steps.append(f"borrow 1 ({x_orig} + 10 - 1 = {x_eff}): {x_eff} - {y} = {diff}")
+            else:
+                steps.append(f"borrow 1: {x_eff} - {y} = {diff}")
+            borrow = 1
+        else:
+            diff = x_after - y
+            if borrow and x_after == 0 and y == 0 and i == len(da) - 1:
+                steps.append(f"{x_orig} - 1 = 0")
+            elif borrow:
+                steps.append(f"{x_orig} - 1 = {x_after}, {x_after} - {y} = {diff}")
+            else:
+                steps.append(f"{x_orig} - {y} = {diff}")
+            borrow = 0
+    return f"{a} - {b}: {'; '.join(steps)} -> {a - b}"
+
+
+def _render_mul_by_digit(n: int, digit: int) -> str:
+    """Render right-to-left base-10 multiplication of multi-digit `n` by single digit `digit` (2..9)."""
+    digits = [int(ch) for ch in reversed(str(n))]
+    carry = 0
+    steps: list[str] = []
+    for i, d in enumerate(digits):
+        val = d * digit + carry
+        expr = f"{d} * {digit} + {carry}" if carry else f"{d} * {digit}"
+        if val >= 10 and i < len(digits) - 1:
+            steps.append(f"{expr} = {val} carry {val // 10}")
+            carry = val // 10
+        else:
+            steps.append(f"{expr} = {val}")
+            carry = 0
+    return f"{n} * {digit}: {', '.join(steps)} -> {n * digit}"
+
+
+def render_mul_steps(a: int, b: int) -> str:
+    """Render deterministic base-10 digit-by-digit multiplication with carries, shifts, and column sums."""
+    if a == 0 or b == 0:
+        return f"{a} * {_fmt_rhs(b)} = 0"
+    ua, ub = abs(a), abs(b)
+    if (ua < 10 and ub < 10) or _is_pow10(ua) or _is_pow10(ub):
+        return f"{a} * {_fmt_rhs(b)} = {a * b}"
+
+    m, k = (ub, ua) if _mul_complexity(ua) < _mul_complexity(ub) else (ua, ub)
+    lines: list[str] = []
+    if k < 10:
+        lines.append(_render_mul_by_digit(m, k))
+        lines.append(f"Product: {a} * {_fmt_rhs(b)} = {a * b}")
+        return "\n".join(lines)
+
+    shifted_rows: list[int] = []
+    for pos, ch in enumerate(reversed(str(k))):
+        d = int(ch)
+        if d == 0:
+            continue
+        place = _pow10(pos)
+        if d == 1:
+            shifted = m * place
+            lines.append(f"{m} * {place} = {shifted}")
+            shifted_rows.append(shifted)
+        else:
+            lines.append(_render_mul_by_digit(m, d))
+            row_val = m * d
+            if place > 1:
+                shifted = row_val * place
+                lines.append(f"{row_val} * {place} = {shifted}")
+                shifted_rows.append(shifted)
+            else:
+                shifted_rows.append(row_val)
+
+    acc = shifted_rows[0]
+    for nxt in shifted_rows[1:]:
+        lines.append(render_add_steps(acc, nxt))
+        acc += nxt
+    lines.append(f"Product: {a} * {_fmt_rhs(b)} = {a * b}")
+    return "\n".join(lines)
+
+
+def render_div_steps(dividend: int, divisor: int) -> str:
+    """Render signed/unsigned base-10 long division showing quotient, remainder, and check equation."""
+    if divisor == 0:
+        raise ValueError("divisor must be nonzero")
+    if dividend == 0:
+        return f"0 / {_fmt_rhs(divisor)} = 0 (check: {divisor} * 0 + 0 = 0)"
+    ua, ub = abs(dividend), abs(divisor)
+    uq, _ = divmod(ua, ub)
+    q = -uq if (dividend < 0) ^ (divisor < 0) else uq
+    r = dividend - divisor * q
+    if ua < ub:
+        return f"{ua} < {ub}: quotient 0, remainder {r} (check: {divisor} * 0 + {_fmt_rhs(r)} = {dividend})"
+
+    steps: list[str] = []
+    rem = 0
+    started = False
+    for ch in str(ua):
+        cur = rem * 10 + int(ch)
+        if not started and cur < ub:
+            rem = cur
+            continue
+        started = True
+        qd = cur // ub
+        new_rem = cur - qd * ub
+        steps.append(f"{cur} = {ub} * {qd} + {new_rem}")
+        rem = new_rem
+    summary = (
+        f"{dividend} / {_fmt_rhs(divisor)} = {q}"
+        if r == 0
+        else f"Quotient {q}, remainder {r}"
+    )
+    return f"{ua} / {ub}: {'; '.join(steps)}\n{summary} (check: {divisor} * {_fmt_rhs(q)} + {_fmt_rhs(r)} = {dividend})"
+
+
+def render_gcd_steps(a: int, b: int) -> str:
+    """Render Euclidean-algorithm remainder steps until 0."""
+    x, y = abs(a), abs(b)
+    if x == 0 or y == 0:
+        return f"gcd({x}, {y}) = {x or y}"
+    hi, lo = (x, y) if x >= y else (y, x)
+    steps: list[str] = []
+    while lo > 0:
+        q, rem = divmod(hi, lo)
+        steps.append(f"{hi} = {lo} * {q} + {rem}")
+        hi, lo = lo, rem
+    return f"Euclidean: {'; '.join(steps)} -> gcd({x}, {y}) = {hi}"
+
+
+def render_reduce_fraction_steps(num: int, den: int) -> str:
+    """Render Euclidean GCD and exact division steps to reduce `num/den` to lowest terms."""
+    if den == 0:
+        raise ValueError("denominator must be nonzero")
+    if den < 0:
+        num, den = -num, -den
+    if num == 0:
+        return f"0/{den} = 0"
+    if den == 1:
+        return f"{num}/1 = {num}"
     g = math.gcd(abs(num), den)
-    frac = Fraction(num, den)
-    if frac.denominator == 1:
-        return f"{num}/{den} = {frac.numerator}."
-    if g > 1:
-        return f"{num}/{den} = ({num} / {g})/({den} / {g}) = {frac.numerator}/{frac.denominator}."
-    return f"gcd({num}, {den}) = 1."
+    lines: list[str] = [render_gcd_steps(abs(num), den)]
+    if g == 1:
+        lines.append(f"{num}/{den} is already reduced.")
+    else:
+        lines.append(render_div_steps(num, g))
+        if den == g:
+            lines.append(f"{den} / {g} = 1")
+            lines.append(f"{num}/{den} = {num // g}")
+        else:
+            lines.append(render_div_steps(den, g))
+            lines.append(f"{num}/{den} = {num // g}/{den // g}")
+    return "\n".join(lines)
+
+
+def render_cmp_steps(a: int, b: int) -> str:
+    """Compare two integers by sign, digit count, and first differing digit (`<=` equality accepted)."""
+    if a == b:
+        return f"Compare {a} vs {b}: identical digits -> {a} == {b} ({a} <= {b} is true)."
+    if a < 0 <= b:
+        return f"Compare {a} vs {b}: negative < non-negative -> {a} < {b} ({a} <= {b} is true)."
+    if b < 0 <= a:
+        return f"Compare {a} vs {b}: non-negative > negative -> {a} > {b} ({a} <= {b} is false)."
+    le_txt = "true" if a <= b else "false"
+    if a >= 0:
+        sa, sb = str(a), str(b)
+        rel = "<" if a < b else ">"
+        if len(sa) != len(sb):
+            return f"Compare {a} vs {b}: {len(sa)} vs {len(sb)} digits -> {a} {rel} {b} ({a} <= {b} is {le_txt})."
+        idx = next(i for i in range(len(sa)) if sa[i] != sb[i])
+        place = _pow10(len(sa) - 1 - idx)
+        return (
+            f"Compare {a} vs {b}: {len(sa)} digits each, {place}s digit "
+            f"{sa[idx]} {rel} {sb[idx]} -> {a} {rel} {b} ({a} <= {b} is {le_txt})."
+        )
+    ua, ub = -a, -b
+    sa, sb = str(ua), str(ub)
+    rel = "<" if a < b else ">"
+    if len(sa) != len(sb):
+        return (
+            f"Compare {a} vs {b}: both negative, magnitudes {len(sa)} vs {len(sb)} digits "
+            f"-> {a} {rel} {b} ({a} <= {b} is {le_txt})."
+        )
+    idx = next(i for i in range(len(sa)) if sa[i] != sb[i])
+    place = _pow10(len(sa) - 1 - idx)
+    mag_rel = "<" if sa[idx] < sb[idx] else ">"
+    return (
+        f"Compare {a} vs {b}: both negative, {len(sa)} digits each, {place}s magnitude digit "
+        f"{sa[idx]} {mag_rel} {sb[idx]} -> {a} {rel} {b} ({a} <= {b} is {le_txt})."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Math generator (split-partitioned exact integer / reduced rational / linear)
+# ---------------------------------------------------------------------------
 
 
 _MATH_L1_RANGES: dict[ArithmeticDifficulty, tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = {
@@ -146,7 +406,7 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
     split: TaskSplit = "train",
     difficulty: ArithmeticDifficulty = "c3",
 ) -> Task:
-    """Generate a deterministic split-partitioned math task with compact 2-4 equality traces."""
+    """Generate a deterministic split-partitioned math task with base-10 step-by-step traces."""
     if level not in {1, 2, 3}:
         raise ValueError(f"level must be 1, 2, or 3; got {level}")
     if difficulty != "c3" and split != "train":
@@ -179,7 +439,7 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         prod = a * b
         ans = prod - c
         prompt = f"Compute {a} * {b} - {c}.{think_instr}"
-        think_body = f"{_compact_product(a, b)}.\n{prod} - {c} = {ans}."
+        think_body = f"{render_mul_steps(a, b)}\n{render_sub_steps(prod, c)}"
         answer_str = str(ans)
         sol_text = f"The result is \\boxed{{{answer_str}}}."
         answer_format = "integer"
@@ -205,12 +465,24 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         frac = f1 + f2
         prompt = f"Express {n1}/{d1} + {n2}/{d2} as a reduced fraction or integer.{think_instr}"
         answer_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
-        c1, c2 = n1 * d2, n2 * d1
-        num, den = c1 + c2, d1 * d2
-        think_body = (
-            f"{n1}/{d1} + {n2}/{d2} = ({c1} + {c2})/{den} = {num}/{den}.\n"
-            f"{_compact_reduce_fraction(num, den)}"
-        )
+        if d1 == d2:
+            num, den = n1 + n2, d1
+            think_body = (
+                f"{render_add_steps(n1, n2)}\n"
+                f"{n1}/{d1} + {n2}/{d2} = {num}/{den}\n"
+                f"{render_reduce_fraction_steps(num, den)}"
+            )
+        else:
+            c1, c2 = n1 * d2, n2 * d1
+            num, den = c1 + c2, d1 * d2
+            think_body = (
+                f"{render_mul_steps(n1, d2)}\n"
+                f"{render_mul_steps(n2, d1)}\n"
+                f"{render_mul_steps(d1, d2)}\n"
+                f"{render_add_steps(c1, c2)}\n"
+                f"{n1}/{d1} + {n2}/{d2} = {num}/{den}\n"
+                f"{render_reduce_fraction_steps(num, den)}"
+            )
         sol_text = f"The reduced value is \\boxed{{{answer_str}}}."
         answer_format = "reduced_rational"
     else:
@@ -229,8 +501,18 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         prompt = f"Solve for x: {a}x {sign} = {rhs}.{think_instr}"
         answer_str = str(x)
         diff = rhs - b
-        iso_expr = f"{rhs} - {b}" if b > 0 else (f"{rhs} + {abs(b)}" if b < 0 else f"{rhs}")
-        think_body = f"{a}x = {iso_expr} = {diff}.\nx = {diff} / {a} = {x}."
+        iso_step = (
+            render_sub_steps(rhs, b)
+            if b > 0
+            else (render_add_steps(rhs, -b) if b < 0 else f"{a}x = {rhs}")
+        )
+        sub_check = f"{a * x} + {b} = {rhs}" if b >= 0 else f"{a * x} - {abs(b)} = {rhs}"
+        think_body = (
+            f"Isolate {a}x: {iso_step}\n"
+            f"{a}x = {diff}\n"
+            f"{render_div_steps(diff, a)}\n"
+            f"Verify x = {x}: {a} * {_fmt_rhs(x)} = {a * x}, {sub_check}"
+        )
         sol_text = f"Therefore x = \\boxed{{{answer_str}}}."
         answer_format = "integer"
 
@@ -252,7 +534,221 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
             "level": level,
             "require_think": request_think,
         },
-        max_new_tokens=256,
+        max_new_tokens=640 if level == 2 else 384,
+        reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
+    )
+
+
+_PRIMITIVE_MATH_OPS: tuple[PrimitiveMathOp, ...] = ("mul", "add_sub", "div_reduce", "compare")
+
+
+def _sample_primitive_mul(rng: random.Random) -> tuple[str, str, str, str]:
+    """Sample `(prompt, trace, answer_str, canon)` for primitive multiplication (1-3 x 1-3 digits + edges)."""
+    mode = rng.randrange(10)
+    if mode == 0:
+        a = rng.choice((0, 1, 10, 100, 1000, -10))
+        b = rng.randint(-99, 999)
+    elif mode <= 3:
+        a = rng.randint(10, 999)
+        b = rng.randint(2, 9)
+        if rng.random() < 0.5:
+            a, b = b, a
+    elif mode <= 6:
+        a = rng.randint(11, 99)
+        b = rng.randint(11, 99)
+    else:
+        a = rng.randint(100, 999)
+        b = rng.randint(11, 299)
+        if rng.random() < 0.15:
+            b = -b
+    lo_f, hi_f = (a, b) if a <= b else (b, a)
+    canon = f"prim_mul:{lo_f}:{hi_f}"
+    prompt = f"Compute {a} * {_fmt_rhs(b)}. Write the final answer inside \\boxed{{...}}."
+    trace = render_mul_steps(a, b)
+    return prompt, trace, str(a * b), canon
+
+
+def _sample_primitive_add_sub(rng: random.Random) -> tuple[str, str, str, str]:
+    """Sample `(prompt, trace, answer_str, canon)` for multi-carry add, cross-zero borrow, signed, and zero."""
+    mode = rng.randrange(4)
+    if mode == 0:
+        # Multi-carry addition (2-4 digits, biased toward carries including boundary rollovers).
+        if rng.random() < 0.25:
+            a = rng.choice((99, 199, 299, 999, 1999, 2099)) + rng.randint(-2, 0)
+            b = rng.randint(1, 999)
+        else:
+            a = rng.randint(15, 4999)
+            b = rng.randint(15, 4999)
+        lo_f, hi_f = (a, b) if a <= b else (b, a)
+        canon = f"prim_add:{lo_f}:{hi_f}"
+        prompt = f"Compute {a} + {b}. Write the final answer inside \\boxed{{...}}."
+        return prompt, render_add_steps(a, b), str(a + b), canon
+    if mode == 1:
+        # Cross-zero borrow subtraction (e.g., 1004 - 237, 2000 - 418, 1204 - 226).
+        thousands = rng.randint(1, 5)
+        zeros_kind = rng.randrange(3)
+        if zeros_kind == 0:
+            a = thousands * 1000
+        elif zeros_kind == 1:
+            a = thousands * 1000 + rng.randint(1, 9)
+        else:
+            a = thousands * 1000 + rng.randint(1, 9) * 100 + rng.randint(0, 9)
+        b = rng.randint(7, a - 1)
+        canon = f"prim_sub:{a}:{b}"
+        prompt = f"Compute {a} - {b}. Write the final answer inside \\boxed{{...}}."
+        return prompt, render_sub_steps(a, b), str(a - b), canon
+    if mode == 2:
+        # General subtraction including `a < b` negative differences.
+        a = rng.randint(5, 2500)
+        b = rng.randint(5, 2500)
+        canon = f"prim_sub:{a}:{b}"
+        prompt = f"Compute {a} - {b}. Write the final answer inside \\boxed{{...}}."
+        return prompt, render_sub_steps(a, b), str(a - b), canon
+    # Signed addition / subtraction and zero operands.
+    a = rng.randint(-400, 400)
+    b = rng.randint(-400, 400)
+    if rng.random() < 0.15:
+        if rng.random() < 0.5:
+            a = 0
+        else:
+            b = 0
+    if rng.random() < 0.5:
+        lo_f, hi_f = (a, b) if a <= b else (b, a)
+        canon = f"prim_add:{lo_f}:{hi_f}"
+        prompt = f"Compute {a} + {_fmt_rhs(b)}. Write the final answer inside \\boxed{{...}}."
+        return prompt, render_add_steps(a, b), str(a + b), canon
+    canon = f"prim_sub:{a}:{b}"
+    prompt = f"Compute {a} - {_fmt_rhs(b)}. Write the final answer inside \\boxed{{...}}."
+    return prompt, render_sub_steps(a, b), str(a - b), canon
+
+
+def _sample_primitive_div_reduce(rng: random.Random) -> tuple[str, str, str, str, Literal["integer", "reduced_rational"]]:
+    """Sample exact division, quotient/remainder, Euclidean GCD, or fraction reduction."""
+    mode = rng.randrange(4)
+    if mode == 0:
+        d = rng.randint(2, 35)
+        q = rng.randint(-45, 45)
+        a = d * q
+        canon = f"prim_div_exact:{a}:{d}"
+        prompt = f"Compute {a} / {d}. Write the final answer inside \\boxed{{...}}."
+        return prompt, render_div_steps(a, d), str(q), canon, "integer"
+    if mode == 1:
+        d = rng.randint(3, 35)
+        q = rng.randint(2, 65)
+        r = rng.randint(1, d - 1)
+        a = d * q + r
+        ask_rem = bool(rng.getrandbits(1))
+        kind = "rem" if ask_rem else "quot"
+        canon = f"prim_div_qr:{kind}:{a}:{d}"
+        if ask_rem:
+            prompt = f"What is the remainder when {a} is divided by {d}? Write the final answer inside \\boxed{{...}}."
+            ans = str(r)
+        else:
+            prompt = f"What is the integer quotient when {a} is divided by {d}? Write the final answer inside \\boxed{{...}}."
+            ans = str(q)
+        return prompt, render_div_steps(a, d), ans, canon, "integer"
+    if mode == 2:
+        if rng.random() < 0.5:
+            g = rng.randint(2, 18)
+            a = g * rng.randint(2, 24)
+            b = g * rng.randint(2, 24)
+        else:
+            a = rng.randint(15, 450)
+            b = rng.randint(12, 450)
+        lo_f, hi_f = (a, b) if a <= b else (b, a)
+        canon = f"prim_gcd:{lo_f}:{hi_f}"
+        prompt = f"Compute gcd({a}, {b}). Write the final answer inside \\boxed{{...}}."
+        return prompt, render_gcd_steps(a, b), str(math.gcd(a, b)), canon, "integer"
+    if rng.random() < 0.55:
+        g = rng.randint(2, 16)
+        num = g * rng.randint(1, 28)
+        den = g * rng.randint(2, 24)
+    else:
+        num = rng.randint(3, 360)
+        den = rng.randint(4, 240)
+    frac = Fraction(num, den)
+    ans = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
+    canon = f"prim_red:{num}:{den}"
+    prompt = f"Reduce the fraction {num}/{den} to lowest terms. Write the final answer inside \\boxed{{...}}."
+    return prompt, render_reduce_fraction_steps(num, den), ans, canon, "reduced_rational"
+
+
+def _sample_primitive_compare(rng: random.Random) -> tuple[str, str, str, str]:
+    """Sample integer comparisons across tight `-1/0/+1` margins, digit-width jumps, negatives, and wide gaps."""
+    margin_kind = rng.randrange(4)
+    if margin_kind < 2:
+        a = rng.randint(10, 9999)
+        b = a + rng.choice((-1, 0, 1))
+    elif margin_kind == 2:
+        base_edge = rng.choice((9, 10, 99, 100, 999, 1000))
+        a = base_edge + rng.randint(-5, 5)
+        b = base_edge + rng.randint(-5, 5)
+    else:
+        a = rng.randint(-500, 5000)
+        delta = rng.choice((-200, -50, -10, 10, 50, 200)) + rng.randint(-9, 9)
+        b = a + delta
+    rel = rng.choice(("<=", "<=", ">", "=="))
+    ok = (a <= b) if rel == "<=" else ((a > b) if rel == ">" else (a == b))
+    ans = "true" if ok else "false"
+    canon = f"prim_cmp:{rel}:{a}:{b}"
+    prompt = f"Is {a} {rel} {b}? Answer true or false inside \\boxed{{...}}."
+    trace = f"{render_cmp_steps(a, b)}\nTherefore {a} {rel} {b} is {ans}."
+    return prompt, trace, ans, canon
+
+
+def make_primitive_math(
+    seed: int,
+    *,
+    op: PrimitiveMathOp | None = None,
+    split: TaskSplit = "train",
+) -> Task:
+    """Generate a split-partitioned primitive base-10 arithmetic task (`mul`, `add_sub`, `div_reduce`, `compare`)."""
+    if op is not None and op not in _PRIMITIVE_MATH_OPS:
+        raise ValueError(f"Unsupported primitive math op {op!r}; expected {_PRIMITIVE_MATH_OPS}")
+    rng = _rng_for(f"prim_math_{op or 'any'}_{split}", seed)
+    chosen_op: PrimitiveMathOp = _PRIMITIVE_MATH_OPS[rng.randrange(len(_PRIMITIVE_MATH_OPS))] if op is None else op
+
+    prompt = ""
+    trace = ""
+    answer_str = ""
+    canon = ""
+    answer_format: Literal["integer", "reduced_rational", "boolean"] = "integer"
+    for _ in range(256):
+        if chosen_op == "mul":
+            prompt, trace, answer_str, canon = _sample_primitive_mul(rng)
+            answer_format = "integer"
+        elif chosen_op == "add_sub":
+            prompt, trace, answer_str, canon = _sample_primitive_add_sub(rng)
+            answer_format = "integer"
+        elif chosen_op == "div_reduce":
+            prompt, trace, answer_str, canon, answer_format = _sample_primitive_div_reduce(rng)
+        else:
+            prompt, trace, answer_str, canon = _sample_primitive_compare(rng)
+            answer_format = "boolean"
+        if _split_bucket(canon) == split:
+            break
+
+    final_line = (
+        f"The answer is \\boxed{{{answer_str}}}."
+        if chosen_op == "compare"
+        else f"The result is \\boxed{{{answer_str}}}."
+    )
+    user_turn = ChatTurn(role="user", content=prompt)
+    asst_turn = ChatTurn(role="assistant", content=f"{trace}\n{final_line}")
+    return Task(
+        task_id=f"prim_math_{chosen_op}_{split}_{seed}",
+        group_id=canon,
+        domain="math",
+        prompt_turns=(user_turn,),
+        private_key={
+            "expected_answer": answer_str,
+            "answer_format": answer_format,
+            "canonical_key": canon,
+            "math_kind": "primitive",
+            "primitive_op": chosen_op,
+            "require_think": False,
+        },
+        max_new_tokens=384,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
     )
 
@@ -261,13 +757,538 @@ _WORD_PROB_NAMES: tuple[str, ...] = ("Maya", "Liam", "Nora", "Owen", "Priya", "T
 _WORD_PROB_ITEMS: tuple[str, ...] = ("pencils", "markers", "stickers", "bolts", "tiles", "folders")
 
 
-def make_word_problem(  # noqa: PLR0912, PLR0914, PLR0915
+def _wp_step(label: str, unit: str, body: str) -> str:
+    """Format one labeled binary arithmetic step with explicit quantity name and unit."""
+    return f"{label} ({unit}):\n{body}"
+
+
+def _build_word_problem_original(  # noqa: PLR0912, PLR0914, PLR0915
+    fam: int,
+    rng: random.Random,
+    hi_mul: int,
+    hi_small: int,
+    name: str,
+    item: str,
+) -> tuple[str, str, str, int, str]:
+    """Build one of the 6 core word-problem families upgraded to base-10 binary traces."""
+    phrasing = rng.randrange(2)
+    if fam == 0:
+        boxes = rng.randint(4, hi_mul)
+        per_box = rng.randint(3, hi_small)
+        total = boxes * per_box
+        sold = rng.randint(5, max(6, total - 4))
+        ask_sold = bool(rng.getrandbits(1))
+        if ask_sold:
+            rem = total - sold
+            ans = sold
+            canon = f"wp0:sold:{boxes}:{per_box}:{rem}"
+            prompt = (
+                f"After selling some {item}, a store has {rem} {item} left from {boxes} full boxes of {per_box} {item} each. "
+                + f"How many {item} were sold? Write the final answer inside \\boxed{{...}}."
+                if phrasing == 0
+                else f"A store started with {boxes} boxes holding {per_box} {item} apiece and ended the day with {rem} {item}. "
+                + f"How many {item} did it sell? Write the final answer inside \\boxed{{...}}."
+            )
+            trace = "\n".join(
+                (
+                    _wp_step(f"Initial {item}", item, render_mul_steps(boxes, per_box)),
+                    _wp_step(f"Sold {item}", item, render_sub_steps(total, rem)),
+                )
+            )
+        else:
+            ans = total - sold
+            canon = f"wp0:rem:{boxes}:{per_box}:{sold}"
+            prompt = (
+                f"A store has {boxes} boxes with {per_box} {item} each. "
+                + f"It sells {sold} {item}. How many {item} remain? "
+                + "Write the final answer inside \\boxed{...}."
+                if phrasing == 0
+                else f"A shop sells {sold} {item} out of an inventory of {boxes} crates containing {per_box} {item} per crate. "
+                + f"How many {item} are left? Write the final answer inside \\boxed{{...}}."
+            )
+            trace = "\n".join(
+                (
+                    _wp_step(f"Total {item}", item, render_mul_steps(boxes, per_box)),
+                    _wp_step(f"Remaining {item}", item, render_sub_steps(total, sold)),
+                )
+            )
+        return "inventory_sales", prompt, trace, ans, canon
+
+    if fam == 1:
+        q1 = rng.randint(2, hi_small)
+        p1 = rng.randint(3, hi_small)
+        q2 = rng.randint(2, hi_small)
+        p2 = rng.randint(2, max(4, hi_small // 2 + 2))
+        c1, c2 = q1 * p1, q2 * p2
+        spent = c1 + c2
+        paid = ((spent // 10) + rng.randint(1, 5)) * 10
+        ans = paid - spent
+        canon = f"wp1:{q1}:{p1}:{q2}:{p2}:{paid}"
+        prompt = (
+            f"{name} buys {q1} notebooks at ${p1} each and {q2} pens at ${p2} each. "
+            + f"{name} pays with ${paid}. How many dollars in change does {name} receive? "
+            + "Write the final answer inside \\boxed{...}."
+            if phrasing == 0
+            else f"{name} hands a cashier ${paid} after picking up {q2} pens costing ${p2} each and {q1} notebooks at ${p1} apiece. "
+            + f"How many dollars does {name} get back in change? Write the final answer inside \\boxed{{...}}."
+        )
+        trace = "\n".join(
+            (
+                _wp_step("Notebooks cost", "dollars", render_mul_steps(q1, p1)),
+                _wp_step("Pens cost", "dollars", render_mul_steps(q2, p2)),
+                _wp_step("Total spent", "dollars", render_add_steps(c1, c2)),
+                _wp_step("Change received", "dollars", render_sub_steps(paid, spent)),
+            )
+        )
+        return "shopping_change", prompt, trace, ans, canon
+
+    if fam == 2:
+        r1 = rng.randint(4, hi_mul)
+        h1 = rng.randint(2, 7)
+        r2 = rng.randint(3, hi_mul)
+        h2 = rng.randint(2, 6)
+        p1_v, p2_v = r1 * h1, r2 * h2
+        ans = p1_v + p2_v
+        canon = f"wp2:{r1}:{h1}:{r2}:{h2}"
+        prompt = (
+            f"A workshop makes {r1} parts per hour for {h1} hours, then makes {r2} parts per hour for {h2} hours. "
+            + "How many parts does it make in total? Write the final answer inside \\boxed{...}."
+            if phrasing == 0
+            else f"During an afternoon shift a line produces {r2} parts per hour for {h2} hours, following a morning run of {h1} hours at {r1} parts per hour. "
+            + "How many parts are produced altogether? Write the final answer inside \\boxed{...}."
+        )
+        trace = "\n".join(
+            (
+                _wp_step("Phase 1 output", "parts", render_mul_steps(r1, h1)),
+                _wp_step("Phase 2 output", "parts", render_mul_steps(r2, h2)),
+                _wp_step("Total output", "parts", render_add_steps(p1_v, p2_v)),
+            )
+        )
+        return "two_phase_rate", prompt, trace, ans, canon
+
+    if fam == 3:
+        box_size = rng.randint(4, 12)
+        full_boxes = rng.randint(3, hi_small)
+        kept = rng.randint(4, 24)
+        per_tray = rng.randint(4, hi_small)
+        total_needed = full_boxes * box_size + kept
+        batches = (total_needed + per_tray - 1) // per_tray
+        baked = batches * per_tray
+        rem = baked - kept
+        ans = rem // box_size
+        canon = f"wp3:{batches}:{per_tray}:{kept}:{box_size}"
+        prompt = (
+            f"A bakery bakes {batches} trays of {per_tray} muffins, sets aside {kept} muffins, "
+            + f"and packs the rest into boxes of {box_size}. How many full boxes can it pack? "
+            + "Write the final answer inside \\boxed{...}."
+            if phrasing == 0
+            else f"Each gift box holds {box_size} muffins. If a bakery makes {batches} trays with {per_tray} muffins per tray and keeps {kept} for display, "
+            + "how many complete gift boxes can be filled? Write the final answer inside \\boxed{...}."
+        )
+        trace = "\n".join(
+            (
+                _wp_step("Total baked", "muffins", render_mul_steps(batches, per_tray)),
+                _wp_step("Left to pack", "muffins", render_sub_steps(baked, kept)),
+                _wp_step("Full boxes", "boxes", render_div_steps(rem, box_size)),
+            )
+        )
+        return "pack_boxes", prompt, trace, ans, canon
+
+    if fam == 4:
+        weekly = rng.randint(5, hi_mul)
+        weeks = rng.randint(3, 9)
+        bonus = rng.randint(10, 45)
+        w_save = weekly * weeks
+        saved = w_save + bonus
+        short = rng.randint(10, 75)
+        goal = saved + short
+        ans = short
+        canon = f"wp4:{weekly}:{weeks}:{bonus}:{goal}"
+        prompt = (
+            f"{name} saves ${weekly} per week for {weeks} weeks and receives a ${bonus} gift. "
+            + f"If the bicycle costs ${goal}, how many more dollars does {name} need? "
+            + "Write the final answer inside \\boxed{...}."
+            if phrasing == 0
+            else f"A bicycle is priced at ${goal}. {name} has a ${bonus} gift and puts aside ${weekly} each week for {weeks} weeks. "
+            + f"How many additional dollars must {name} save? Write the final answer inside \\boxed{{...}}."
+        )
+        trace = "\n".join(
+            (
+                _wp_step("Weekly savings", "dollars", render_mul_steps(weekly, weeks)),
+                _wp_step("Total saved", "dollars", render_add_steps(w_save, bonus)),
+                _wp_step("Still needed", "dollars", render_sub_steps(goal, saved)),
+            )
+        )
+        return "savings_goal", prompt, trace, ans, canon
+
+    red = rng.randint(4, hi_mul)
+    mult = rng.randint(2, 4)
+    blue = red * mult
+    diff = rng.randint(2, max(3, blue - 3))
+    green = blue - diff
+    red_blue = red + blue
+    ans = red_blue + green
+    canon = f"wp5:{red}:{mult}:{diff}"
+    prompt = (
+        f"A jar holds {red} red marbles, {mult} times as many blue marbles as red, "
+        + f"and {diff} fewer green marbles than blue. How many marbles are in the jar in total? "
+        + "Write the final answer inside \\boxed{...}."
+        if phrasing == 0
+        else f"There are {diff} fewer green marbles than blue marbles in a jar, {mult} times as many blue marbles as red marbles, "
+        + f"and {red} red marbles. What is the total number of marbles? Write the final answer inside \\boxed{{...}}."
+    )
+    trace = "\n".join(
+        (
+            _wp_step("Blue marbles", "marbles", render_mul_steps(red, mult)),
+            _wp_step("Green marbles", "marbles", render_sub_steps(blue, diff)),
+            _wp_step("Red plus blue", "marbles", render_add_steps(red, blue)),
+            _wp_step("Total marbles", "marbles", render_add_steps(red_blue, green)),
+        )
+    )
+    return "marble_ratios", prompt, trace, ans, canon
+
+
+def _build_word_problem_extended(  # noqa: PLR0912, PLR0914, PLR0915
+    fam: int,
+    rng: random.Random,
+    hi_mul: int,
+    hi_small: int,
+    name: str,
+    item: str,
+) -> tuple[str, str, str, int, str]:
+    """Build one of the 9 expanded word-problem families (rates, nested diffs, reverse %, remainder fractions, cents, time, unequal groups, comparisons, distractors)."""
+    phrasing = rng.randrange(2)
+    other_name = rng.choice([n for n in _WORD_PROB_NAMES if n != name])
+
+    if fam == 6:
+        # Unit rates with exact divisibility.
+        pack_qty = rng.randint(3, min(12, hi_small))
+        unit_price = rng.randint(4, hi_mul)
+        pack_cost = pack_qty * unit_price
+        want_qty = rng.randint(4, hi_mul)
+        while want_qty == pack_qty:
+            want_qty = rng.randint(4, hi_mul)
+        ans = unit_price * want_qty
+        canon = f"wp_unit_rate:{pack_qty}:{unit_price}:{want_qty}"
+        prompt = (
+            f"A pack of {pack_qty} {item} costs ${pack_cost}. At the same unit rate, how many dollars do {want_qty} {item} cost? "
+            + "Write the final answer inside \\boxed{...}."
+            if phrasing == 0
+            else f"{name} wants to buy {want_qty} {item}. The supply shop sells {pack_qty} {item} for ${pack_cost} with a constant per-item price. "
+            + "What is the cost in dollars? Write the final answer inside \\boxed{...}."
+        )
+        trace = "\n".join(
+            (
+                _wp_step("Unit price", "dollars per item", render_div_steps(pack_cost, pack_qty)),
+                _wp_step(f"Cost of {want_qty} {item}", "dollars", render_mul_steps(unit_price, want_qty)),
+            )
+        )
+        return "unit_rate", prompt, trace, ans, canon
+
+    if fam == 7:
+        # Nested differences (A -> B -> C; vary unknown target: C or sum A+B+C).
+        a_val = rng.randint(15, hi_mul * 2 + 20)
+        d1 = rng.randint(4, hi_small + 8)
+        d2 = rng.randint(3, hi_small + 6)
+        b_more = bool(rng.getrandbits(1))
+        b_val = a_val + d1 if b_more else a_val - min(d1, a_val - 5)
+        d1_eff = abs(b_val - a_val)
+        c_more = bool(rng.getrandbits(1))
+        c_val = b_val + d2 if c_more else b_val - min(d2, b_val - 3)
+        d2_eff = abs(c_val - b_val)
+        ask_total = bool(rng.getrandbits(1))
+        third_name = rng.choice([n for n in _WORD_PROB_NAMES if n not in {name, other_name}])
+        b_rel = f"{d1_eff} more" if b_more else f"{d1_eff} fewer"
+        c_rel = f"{d2_eff} more" if c_more else f"{d2_eff} fewer"
+        canon = f"wp_nested_diff:{int(ask_total)}:{a_val}:{b_val}:{c_val}"
+        if ask_total:
+            ab = a_val + b_val
+            ans = ab + c_val
+            prompt = (
+                f"{name} collected {a_val} {item}. {other_name} collected {b_rel} {item} than {name}, "
+                f"and {third_name} collected {c_rel} {item} than {other_name}. "
+                f"How many {item} did all three collect together? Write the final answer inside \\boxed{{...}}."
+            )
+            step_b = render_add_steps(a_val, d1_eff) if b_more else render_sub_steps(a_val, d1_eff)
+            step_c = render_add_steps(b_val, d2_eff) if c_more else render_sub_steps(b_val, d2_eff)
+            trace = "\n".join(
+                (
+                    _wp_step(f"{other_name}'s {item}", item, step_b),
+                    _wp_step(f"{third_name}'s {item}", item, step_c),
+                    _wp_step(f"{name} and {other_name}", item, render_add_steps(a_val, b_val)),
+                    _wp_step("Combined total", item, render_add_steps(ab, c_val)),
+                )
+            )
+        else:
+            ans = c_val
+            prompt = (
+                f"{third_name} has {c_rel} {item} than {other_name}. {other_name} has {b_rel} {item} than {name}, "
+                + f"who has {a_val} {item}. How many {item} does {third_name} have? "
+                + "Write the final answer inside \\boxed{...}."
+                if phrasing == 0
+                else f"{name} owns {a_val} {item}, {other_name} owns {b_rel} than {name}, and {third_name} owns {c_rel} than {other_name}. "
+                + f"How many {item} does {third_name} own? Write the final answer inside \\boxed{{...}}."
+            )
+            step_b = render_add_steps(a_val, d1_eff) if b_more else render_sub_steps(a_val, d1_eff)
+            step_c = render_add_steps(b_val, d2_eff) if c_more else render_sub_steps(b_val, d2_eff)
+            trace = "\n".join(
+                (
+                    _wp_step(f"{other_name}'s {item}", item, step_b),
+                    _wp_step(f"{third_name}'s {item}", item, step_c),
+                )
+            )
+        return "nested_difference", prompt, trace, ans, canon
+
+    if fam == 8:
+        # Reverse percentage (exact integer divisibility chosen at generation time!).
+        pct = rng.choice((10, 20, 25, 50))
+        is_increase = bool(rng.getrandbits(1))
+        factor_num = (100 + pct) if is_increase else (100 - pct)
+        g_pf = math.gcd(factor_num, 100)
+        red_num = factor_num // g_pf
+        red_den = 100 // g_pf
+        unit_k = rng.randint(3, max(8, hi_mul // 2 + 4))
+        orig = unit_k * red_den
+        new_val = unit_k * red_num
+        ans = orig
+        canon = f"wp_rev_pct:{'inc' if is_increase else 'dec'}:{pct}:{orig}"
+        if is_increase:
+            prompt = (
+                f"After a {pct}% price increase, a jacket sells for ${new_val}. What was the original price in dollars? "
+                + "Write the final answer inside \\boxed{...}."
+                if phrasing == 0
+                else f"Attendance rose by {pct}% this month to {new_val} visitors. How many visitors attended before the increase? "
+                + "Write the final answer inside \\boxed{...}."
+            )
+            eff_pct_step = _wp_step("New percentage of original", "percent", render_add_steps(100, pct))
+        else:
+            prompt = (
+                f"After a {pct}% discount, a coat costs ${new_val}. What was the original price in dollars before the discount? "
+                + "Write the final answer inside \\boxed{...}."
+                if phrasing == 0
+                else f"A {pct}% reduction brought a monthly fee down to ${new_val}. What was the fee in dollars before the reduction? "
+                + "Write the final answer inside \\boxed{...}."
+            )
+            eff_pct_step = _wp_step("Remaining percentage of original", "percent", render_sub_steps(100, pct))
+        scaled = new_val * 100
+        trace = "\n".join(
+            (
+                eff_pct_step,
+                _wp_step("Scale by 100", "percent-units", render_mul_steps(new_val, 100)),
+                _wp_step("Original value", "units", render_div_steps(scaled, factor_num)),
+            )
+        )
+        return "reverse_percentage", prompt, trace, ans, canon
+
+    if fam == 9:
+        # Fractions of a remainder (exact divisibility guaranteed by construction).
+        d1 = rng.choice((2, 3, 4, 5))
+        d2 = rng.choice((2, 3, 4, 5))
+        k_mult = rng.randint(2, max(5, hi_small // 2 + 2))
+        total = d1 * d2 * k_mult
+        used1 = total // d1
+        rem1 = total - used1
+        used2 = rem1 // d2
+        ans = rem1 - used2
+        canon = f"wp_frac_rem:{total}:{d1}:{d2}"
+        prompt = (
+            f"{name} starts with {total} {item}. {name} gives away 1/{d1} of them, then uses 1/{d2} of the remaining {item}. "
+            + f"How many {item} does {name} have left? Write the final answer inside \\boxed{{...}}."
+            if phrasing == 0
+            else f"Out of {total} {item}, 1/{d1} are shipped first, and then 1/{d2} of what remains are damaged. "
+            + f"How many undamaged {item} are left? Write the final answer inside \\boxed{{...}}."
+        )
+        trace = "\n".join(
+            (
+                _wp_step(f"First fraction (1/{d1})", item, render_div_steps(total, d1)),
+                _wp_step("Remainder after first step", item, render_sub_steps(total, used1)),
+                _wp_step(f"Second fraction (1/{d2} of remainder)", item, render_div_steps(rem1, d2)),
+                _wp_step("Final remaining", item, render_sub_steps(rem1, used2)),
+            )
+        )
+        return "fraction_of_remainder", prompt, trace, ans, canon
+
+    if fam == 10:
+        # Money in cents (convert dollars.cents -> exact integer cents).
+        q1 = rng.randint(2, min(9, hi_small))
+        p1_cents = rng.randint(1, 4) * 100 + rng.choice((15, 25, 35, 45, 55, 65, 75, 85, 95))
+        q2 = rng.randint(2, min(8, hi_small))
+        p2_cents = rng.choice((35, 45, 55, 65, 75, 85, 95, 115, 125))
+        c1 = q1 * p1_cents
+        c2 = q2 * p2_cents
+        total_cents = c1 + c2
+        paid_dollars = (total_cents // 100) + rng.randint(1, 5)
+        paid_cents = paid_dollars * 100
+        ask_change = bool(rng.getrandbits(1))
+        p1_str = f"${p1_cents // 100}.{p1_cents % 100:02d}"
+        p2_str = f"${p2_cents // 100}.{p2_cents % 100:02d}"
+        canon = f"wp_cents:{int(ask_change)}:{q1}:{p1_cents}:{q2}:{p2_cents}:{paid_dollars}"
+        if ask_change:
+            ans = paid_cents - total_cents
+            prompt = (
+                f"{name} buys {q1} snacks at {p1_str} each and {q2} drinks at {p2_str} each, and pays with ${paid_dollars}.00. "
+                "How many cents in change does "
+                f"{name} receive? Write the final answer inside \\boxed{{...}}."
+            )
+            trace = "\n".join(
+                (
+                    _wp_step("Snacks cost", "cents", render_mul_steps(q1, p1_cents)),
+                    _wp_step("Drinks cost", "cents", render_mul_steps(q2, p2_cents)),
+                    _wp_step("Total cost", "cents", render_add_steps(c1, c2)),
+                    _wp_step("Amount paid", "cents", render_mul_steps(paid_dollars, 100)),
+                    _wp_step("Change", "cents", render_sub_steps(paid_cents, total_cents)),
+                )
+            )
+        else:
+            ans = total_cents
+            prompt = (
+                f"At a kiosk, {q1} muffins cost {p1_str} each and {q2} apples cost {p2_str} each. "
+                "What is the total cost in cents? Write the final answer inside \\boxed{...}."
+            )
+            trace = "\n".join(
+                (
+                    _wp_step("Muffins cost", "cents", render_mul_steps(q1, p1_cents)),
+                    _wp_step("Apples cost", "cents", render_mul_steps(q2, p2_cents)),
+                    _wp_step("Total cost", "cents", render_add_steps(c1, c2)),
+                )
+            )
+        return "money_in_cents", prompt, trace, ans, canon
+
+    if fam == 11:
+        # Elapsed time in minutes with break subtraction.
+        start_h = rng.randint(7, 13)
+        start_m = rng.choice((0, 10, 15, 20, 25, 30, 35, 40, 45, 50))
+        dur_min = rng.randint(75, 285)
+        start_total = start_h * 60 + start_m
+        end_total = start_total + dur_min
+        end_h, end_m = divmod(end_total, 60)
+        brk = rng.randint(10, 45)
+        ans = dur_min - brk
+        canon = f"wp_time:{start_total}:{end_total}:{brk}"
+        prompt = (
+            f"A seminar runs from {start_h}:{start_m:02d} to {end_h}:{end_m:02d} on the same day, with a {brk}-minute break in the middle. "
+            + "How many minutes of active seminar time are there? Write the final answer inside \\boxed{...}."
+            if phrasing == 0
+            else f"{name} works from {start_h}:{start_m:02d} until {end_h}:{end_m:02d}, pausing for a {brk}-minute lunch break. "
+            + f"How many minutes does {name} spend working? Write the final answer inside \\boxed{{...}}."
+        )
+        start_h_min = start_h * 60
+        end_h_min = end_h * 60
+        trace = "\n".join(
+            (
+                _wp_step("Start hours in minutes", "minutes", render_mul_steps(start_h, 60)),
+                _wp_step("Start time from midnight", "minutes", render_add_steps(start_h_min, start_m)),
+                _wp_step("End hours in minutes", "minutes", render_mul_steps(end_h, 60)),
+                _wp_step("End time from midnight", "minutes", render_add_steps(end_h_min, end_m)),
+                _wp_step("Total span", "minutes", render_sub_steps(end_total, start_total)),
+                _wp_step("Active time after break", "minutes", render_sub_steps(dur_min, brk)),
+            )
+        )
+        return "elapsed_time", prompt, trace, ans, canon
+
+    if fam == 12:
+        # Unequal groups / ratio sharing (exact integer shares).
+        r_a = rng.randint(2, 5)
+        r_b = rng.randint(2, 6)
+        while r_a == r_b:
+            r_b = rng.randint(2, 6)
+        parts = r_a + r_b
+        share_unit = rng.randint(4, max(10, hi_mul // 2 + 4))
+        total = parts * share_unit
+        ask_first = bool(rng.getrandbits(1))
+        ans = (r_a * share_unit) if ask_first else (r_b * share_unit)
+        target_person = name if ask_first else other_name
+        target_ratio = r_a if ask_first else r_b
+        canon = f"wp_unequal:{r_a}:{r_b}:{share_unit}:{int(ask_first)}"
+        prompt = (
+            f"{name} and {other_name} split {total} {item} in the ratio {r_a}:{r_b}. "
+            + f"How many {item} does {target_person} receive? Write the final answer inside \\boxed{{...}}."
+            if phrasing == 0
+            else f"A prize of {total} {item} is divided between {name} ({r_a} parts) and {other_name} ({r_b} parts). "
+            + f"How many {item} go to {target_person}? Write the final answer inside \\boxed{{...}}."
+        )
+        trace = "\n".join(
+            (
+                _wp_step("Total ratio parts", "parts", render_add_steps(r_a, r_b)),
+                _wp_step("Value of one part", item, render_div_steps(total, parts)),
+                _wp_step(f"{target_person}'s share", item, render_mul_steps(target_ratio, share_unit)),
+            )
+        )
+        return "unequal_groups", prompt, trace, ans, canon
+
+    if fam == 13:
+        # Comparison gap between two multi-step totals.
+        n1 = rng.randint(3, hi_small)
+        k1 = rng.randint(4, hi_mul)
+        n2 = rng.randint(3, hi_small)
+        k2 = rng.randint(4, hi_mul)
+        t1 = n1 * k1
+        t2 = n2 * k2
+        if t1 == t2:
+            k1 += 2
+            t1 = n1 * k1
+        hi_v, lo_v = (t1, t2) if t1 > t2 else (t2, t1)
+        ans = hi_v - lo_v
+        canon = f"wp_cmp_gap:{min(t1, t2)}:{max(t1, t2)}:{n1}:{k1}:{n2}:{k2}"
+        prompt = (
+            f"Team A packs {n1} crates of {k1} {item} each, while Team B packs {n2} crates of {k2} {item} each. "
+            + f"How many more {item} does the larger shipment have than the smaller shipment? "
+            + "Write the final answer inside \\boxed{...}."
+            if phrasing == 0
+            else f"{name} stacks {n1} boxes of {k1} {item} and {other_name} stacks {n2} boxes of {k2} {item}. "
+            + f"What is the positive difference between their total counts of {item}? Write the final answer inside \\boxed{{...}}."
+        )
+        trace = "\n".join(
+            (
+                _wp_step("First total", item, render_mul_steps(n1, k1)),
+                _wp_step("Second total", item, render_mul_steps(n2, k2)),
+                render_cmp_steps(t1, t2),
+                _wp_step("Difference", item, render_sub_steps(hi_v, lo_v)),
+            )
+        )
+        return "comparison_gap", prompt, trace, ans, canon
+
+    # fam == 14: Irrelevant distractor numbers (must ignore unasked numbers!).
+    rows = rng.randint(3, hi_small)
+    per_row = rng.randint(4, hi_mul)
+    added = rng.randint(5, hi_mul)
+    distractor_age = rng.randint(18, 65)
+    distractor_other = rng.randint(12, 95)
+    distractor_room = rng.randint(101, 499)
+    base_total = rows * per_row
+    ans = base_total + added
+    canon = f"wp_distract:{rows}:{per_row}:{added}"
+    prompt = (
+        f"In room {distractor_room}, {name} (age {distractor_age}) arranges {rows} shelves with {per_row} {item} on each shelf "
+        + f"and adds {added} extra {item} from a cart. Across the hall are {distractor_other} folders. "
+        + f"How many {item} did {name} arrange in room {distractor_room}? Write the final answer inside \\boxed{{...}}."
+        if phrasing == 0
+        else f"{name} keeps {distractor_other} notebooks in locker {distractor_room}. For a project, {name} buys {rows} kits of {per_row} {item} each "
+        + f"plus {added} loose {item}. Ignoring unrelated items, how many {item} does {name} have for the project? "
+        + "Write the final answer inside \\boxed{...}."
+    )
+    distractor_note = (
+        f"Ignore unrelated numbers ({distractor_room}, {distractor_age}, {distractor_other})."
+        if phrasing == 0
+        else f"Ignore unrelated numbers ({distractor_other}, {distractor_room})."
+    )
+    trace = "\n".join(
+        (
+            distractor_note,
+            _wp_step(f"Grouped {item}", item, render_mul_steps(rows, per_row)),
+            _wp_step(f"Total {item}", item, render_add_steps(base_total, added)),
+        )
+    )
+    return "distractor_numbers", prompt, trace, ans, canon
+
+
+def make_word_problem(  # noqa: PLR0914
     seed: int,
     *,
     split: TaskSplit = "train",
     difficulty: Literal["c1", "c2", "c3"] = "c2",
 ) -> Task:
-    """Generate a verified elementary multi-step math word problem (2-4 ops, GSM8K-style)."""
+    """Generate a verified multi-step math word problem across 15 diverse families with base-10 traces."""
     if difficulty != "c2" and split != "train":
         raise ValueError(f"Word problem difficulty={difficulty!r} is only permitted on split='train'")
     rng = _rng_for(f"word_prob_{split}_{difficulty}", seed)
@@ -280,120 +1301,16 @@ def make_word_problem(  # noqa: PLR0912, PLR0914, PLR0915
     ans = 0
     canon = ""
     for _ in range(256):
-        fam = rng.randrange(6)
+        fam = rng.randrange(15)
         name = rng.choice(_WORD_PROB_NAMES)
         item = rng.choice(_WORD_PROB_ITEMS)
-        if fam == 0:
-            boxes = rng.randint(4, hi_mul)
-            per_box = rng.randint(3, hi_small)
-            total = boxes * per_box
-            sold = rng.randint(5, max(6, total - 4))
-            ans = total - sold
-            canon = f"wp0:{boxes}:{per_box}:{sold}"
-            fam_name = "inventory_sales"
-            prompt = (
-                f"A store has {boxes} boxes with {per_box} {item} each. "
-                f"It sells {sold} {item}. How many {item} remain? "
-                "Write the final answer inside \\boxed{...}."
-            )
-            think_body = f"Total {item}: {_compact_product(boxes, per_box)}.\nRemaining: {total} - {sold} = {ans}."
-        elif fam == 1:
-            q1 = rng.randint(2, hi_small)
-            p1 = rng.randint(3, hi_small)
-            q2 = rng.randint(2, hi_small)
-            p2 = rng.randint(2, max(4, hi_small // 2 + 2))
-            c1, c2 = q1 * p1, q2 * p2
-            spent = c1 + c2
-            paid = ((spent // 10) + rng.randint(1, 5)) * 10
-            ans = paid - spent
-            canon = f"wp1:{q1}:{p1}:{q2}:{p2}:{paid}"
-            fam_name = "shopping_change"
-            prompt = (
-                f"{name} buys {q1} notebooks at ${p1} each and {q2} pens at ${p2} each. "
-                f"{name} pays with ${paid}. How many dollars in change does {name} receive? "
-                "Write the final answer inside \\boxed{...}."
-            )
-            think_body = (
-                f"Notebooks: {q1} * {p1} = {c1}. Pens: {q2} * {p2} = {c2}.\n"
-                f"Total spent: {c1} + {c2} = {spent}.\nChange: {paid} - {spent} = {ans}."
-            )
-        elif fam == 2:
-            r1 = rng.randint(4, hi_mul)
-            h1 = rng.randint(2, 7)
-            r2 = rng.randint(3, hi_mul)
-            h2 = rng.randint(2, 6)
-            p1_v, p2_v = r1 * h1, r2 * h2
-            ans = p1_v + p2_v
-            canon = f"wp2:{r1}:{h1}:{r2}:{h2}"
-            fam_name = "two_phase_rate"
-            prompt = (
-                f"A workshop makes {r1} parts per hour for {h1} hours, then makes {r2} parts per hour for {h2} hours. "
-                "How many parts does it make in total? Write the final answer inside \\boxed{...}."
-            )
-            think_body = (
-                f"Phase 1: {_compact_product(r1, h1)}.\n"
-                f"Phase 2: {_compact_product(r2, h2)}.\n"
-                f"Total: {p1_v} + {p2_v} = {ans}."
-            )
-        elif fam == 3:
-            box_size = rng.randint(4, 12)
-            full_boxes = rng.randint(3, hi_small)
-            kept = rng.randint(4, 24)
-            per_tray = rng.randint(4, hi_small)
-            total_needed = full_boxes * box_size + kept
-            batches = (total_needed + per_tray - 1) // per_tray
-            baked = batches * per_tray
-            rem = baked - kept
-            ans = rem // box_size
-            canon = f"wp3:{batches}:{per_tray}:{kept}:{box_size}"
-            fam_name = "pack_boxes"
-            prompt = (
-                f"A bakery bakes {batches} trays of {per_tray} muffins, sets aside {kept} muffins, "
-                f"and packs the rest into boxes of {box_size}. How many full boxes can it pack? "
-                "Write the final answer inside \\boxed{...}."
-            )
-            think_body = (
-                f"Baked: {_compact_product(batches, per_tray)}.\n"
-                f"Left to pack: {baked} - {kept} = {rem}.\n"
-                f"Full boxes: {rem} // {box_size} = {ans}."
-            )
-        elif fam == 4:
-            weekly = rng.randint(5, hi_mul)
-            weeks = rng.randint(3, 9)
-            bonus = rng.randint(10, 45)
-            saved = weekly * weeks + bonus
-            short = rng.randint(10, 75)
-            goal = saved + short
-            ans = short
-            canon = f"wp4:{weekly}:{weeks}:{bonus}:{goal}"
-            fam_name = "savings_goal"
-            prompt = (
-                f"{name} saves ${weekly} per week for {weeks} weeks and receives a ${bonus} gift. "
-                f"If the bicycle costs ${goal}, how many more dollars does {name} need? "
-                "Write the final answer inside \\boxed{...}."
-            )
-            think_body = (
-                f"Weekly savings: {_compact_product(weekly, weeks)}.\n"
-                f"Total saved: {weekly * weeks} + {bonus} = {saved}.\n"
-                f"Still needed: {goal} - {saved} = {ans}."
+        if fam < 6:
+            fam_name, prompt, think_body, ans, canon = _build_word_problem_original(
+                fam, rng, hi_mul, hi_small, name, item
             )
         else:
-            red = rng.randint(4, hi_mul)
-            mult = rng.randint(2, 4)
-            blue = red * mult
-            diff = rng.randint(2, max(3, blue - 3))
-            green = blue - diff
-            ans = red + blue + green
-            canon = f"wp5:{red}:{mult}:{diff}"
-            fam_name = "marble_ratios"
-            prompt = (
-                f"A jar holds {red} red marbles, {mult} times as many blue marbles as red, "
-                f"and {diff} fewer green marbles than blue. How many marbles are in the jar in total? "
-                "Write the final answer inside \\boxed{...}."
-            )
-            think_body = (
-                f"Blue: {red} * {mult} = {blue}. Green: {blue} - {diff} = {green}.\n"
-                f"Total: {red} + {blue} + {green} = {ans}."
+            fam_name, prompt, think_body, ans, canon = _build_word_problem_extended(
+                fam, rng, hi_mul, hi_small, name, item
             )
         if _split_bucket(canon) == split:
             break
@@ -414,7 +1331,7 @@ def make_word_problem(  # noqa: PLR0912, PLR0914, PLR0915
             "difficulty": difficulty,
             "require_think": False,
         },
-        max_new_tokens=256,
+        max_new_tokens=512,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
     )
 
@@ -878,7 +1795,7 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         asst_turn = ChatTurn(role="assistant", content=ref_json)
     else:
         ev_str = ", ".join(str(x) for x in evidence_ids)
-        g_think = f"{ev_str} establish {units} units at {active_cost} each.\n{_compact_product(units, active_cost)}."
+        g_think = f"{ev_str} establish {units} units at {active_cost} each.\n{render_mul_steps(units, active_cost)}."
         asst_turn = ChatTurn(role="assistant", content=ref_json, think=g_think)
     return Task(
         task_id=f"grounded_{split}_{seed}_{budget}_{variant}",
@@ -892,7 +1809,7 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             "variant": variant,
             "canonical_key": canon,
         },
-        max_new_tokens=256,
+        max_new_tokens=384,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
     )
 
@@ -1063,7 +1980,7 @@ def _world_to_task(
             "required_transitions": req_trans,
             "canonical_key": world.canonical_key,
         },
-        max_new_tokens=160,
+        max_new_tokens=512 if world.max_turns <= 4 else 768,
     )
 
 
@@ -1126,7 +2043,10 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
             break
 
     total = quantity * (unit_price + ship_per_unit) + handling_fee + tariff_fee + carrier_fee
-    budget_limit = total + (rng.randint(10, 60) if rng.random() < 0.5 else -rng.randint(10, 40))
+    if split == "train" and rng.random() < 0.25:
+        budget_limit = total + rng.choice((-1, 0, 1))
+    else:
+        budget_limit = total + (rng.randint(10, 60) if rng.random() < 0.5 else -rng.randint(10, 40))
 
     # Optional long-context operations catalog for 4K / 8K Max tool-world training and evaluation.
     catalog_context = ""
@@ -1292,21 +2212,30 @@ def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConvers
         turns.append(tool_turn)
     item_cost = world.quantity * world.unit_price
     ship_cost = world.quantity * world.shipping_per_unit
-    cmp_op = "<=" if world.within_budget else ">"
-    sum_terms = [item_cost, ship_cost, world.backup_handling_fee]
+    running = item_cost + ship_cost
+    fees_note = f"Shipping: {ship_cost}. Handling: {world.backup_handling_fee}."
     if world.tariff_fee > 0:
-        sum_terms.append(world.tariff_fee)
+        fees_note += f" Tariff: {world.tariff_fee}."
     if world.carrier_fee > 0:
-        sum_terms.append(world.carrier_fee)
-    sum_expr = " + ".join(str(x) for x in sum_terms)
-    think_str = (
-        f"Online warehouse: {world.backup_warehouse}.\n"
-        f"Items: {_compact_product(world.quantity, world.unit_price)}.\n"
-        f"Shipping: {ship_cost}. Handling: {world.backup_handling_fee}.\n"
-        f"Total = {sum_expr} = {world.expected_final_total}. "
-        f"{world.expected_final_total} {cmp_op} {world.budget_limit} -> "
-        f"within_budget = {'true' if world.within_budget else 'false'}."
-    )
+        fees_note += f" Carrier: {world.carrier_fee}."
+    think_lines: list[str] = [
+        f"Online warehouse: {world.backup_warehouse}.",
+        f"Items: {render_mul_steps(world.quantity, world.unit_price)}",
+        fees_note,
+        render_add_steps(item_cost, ship_cost),
+        render_add_steps(running, world.backup_handling_fee),
+    ]
+    running += world.backup_handling_fee
+    if world.tariff_fee > 0:
+        think_lines.append(render_add_steps(running, world.tariff_fee))
+        running += world.tariff_fee
+    if world.carrier_fee > 0:
+        think_lines.append(render_add_steps(running, world.carrier_fee))
+        running += world.carrier_fee
+    think_lines.append(f"Total = {world.expected_final_total}.")
+    think_lines.append(render_cmp_steps(world.expected_final_total, world.budget_limit))
+    think_lines.append(f"within_budget = {'true' if world.within_budget else 'false'}.")
+    think_str = "\n".join(think_lines)
     turns.append(
         ChatTurn(
             role="assistant",
@@ -1477,7 +2406,7 @@ _CHAT_SPLIT_FAMILIES: dict[TaskSplit, tuple[str, ...]] = {
     "train": (
         "train_header_bullets",
         "train_header_numbered",
-        "train_kv_header_item_lead",
+        "train_kv_crossed",
         "train_bare_bullets",
         "train_single_para_2_3",
         "train_multiturn_list_revision",
@@ -1495,6 +2424,27 @@ _CHAT_SPLIT_FAMILIES: dict[TaskSplit, tuple[str, ...]] = {
         "locked_multiturn_numbered_to_dot",
     ),
 }
+# Diverse train KV key vocabularies holding out dev (`Subject/Owner/Zone/Status`) and locked (`Project/Contact/Area/Status/Allocation`).
+_TRAIN_KV_VOCABS: tuple[tuple[str, str, str, str, str, str], ...] = (
+    ("Item", "Lead", "Region", "Count", "Delay", "State"),
+    ("Entity", "Assignee", "Sector", "Quantity", "Response", "Condition"),
+    ("Target", "Custodian", "Site", "Volume", "Timing", "Status"),
+    ("Asset", "Steward", "District", "Load", "Metric", "Status"),
+)
+_TRAIN_REVISION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("- ", "+ "),
+    ("- ", "• "),
+    ("- ", "numbered"),
+    ("* ", "- "),
+    ("* ", "+ "),
+    ("* ", "numbered"),
+    ("+ ", "- "),
+    ("+ ", "* "),
+    ("+ ", "• "),
+    ("numbered", "- "),
+    ("numbered", "+ "),
+    ("numbered", "* "),
+)
 
 
 def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0912, PLR0914, PLR0915
@@ -1543,7 +2493,9 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     if family_name == "train_header_bullets":
         n_items = rng.randint(2, 5)
         marker = rng.choice(("- ", "* ", "+ ", "• "))
-        body_lines = _format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker)
+        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_items - 1)]
+        rng.shuffle(chosen_clauses)
+        body_lines = _format_list_lines("bullet", chosen_clauses, bullet_prefix=marker)
         golden = "\n".join([header, *body_lines])
         prompt_text = (
             f"{facts_block}\n\n"
@@ -1565,7 +2517,9 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         }
     elif family_name == "train_header_numbered":
         n_items = rng.randint(2, 5)
-        body_lines = _format_list_lines("numbered", fact_clauses[:n_items])
+        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_items - 1)]
+        rng.shuffle(chosen_clauses)
+        body_lines = _format_list_lines("numbered", chosen_clauses)
         golden = "\n".join([header, *body_lines])
         prompt_text = (
             f"{facts_block}\n\n"
@@ -1584,42 +2538,92 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             "required_words": [req_word],
             "forbidden_words": [forb_word],
         }
-    elif family_name == "train_kv_header_item_lead":
-        kv_rows = [
-            ("Item", f"{subject} ({req_word})", subject),
-            ("Lead", owner, owner),
-            ("Region", region, region),
-            ("Count", str(units), str(units)),
-        ]
-        n_items = rng.randint(2, 4)
-        chosen_kv = kv_rows[:n_items]
+    elif family_name == "train_kv_crossed":
+        # Cross header presence (50% bare KV starting on line 1, 50% headed), 2-6 fields, key vocab, order, and status placement.
+        k_item, k_lead, k_reg, k_cnt, k_lat, k_stat = rng.choice(_TRAIN_KV_VOCABS)
+        has_header = bool(rng.getrandbits(1))
+        status_standalone = bool(rng.getrandbits(1))
+        if status_standalone:
+            other_rows = [
+                (k_item, subject, subject),
+                (k_lead, owner, owner),
+                (k_reg, region, region),
+                (k_cnt, str(units), str(units)),
+                (k_lat, f"{latency} ms", str(latency)),
+            ]
+            n_items = rng.randint(2, 6)
+            chosen_kv = [(k_stat, req_word, req_word), *rng.sample(other_rows, n_items - 1)]
+        else:
+            other_rows = [
+                (k_lead, owner, owner),
+                (k_reg, region, region),
+                (k_cnt, str(units), str(units)),
+                (k_lat, f"{latency} ms", str(latency)),
+            ]
+            n_items = rng.randint(2, 5)
+            chosen_kv = [(k_item, f"{subject} ({req_word})", subject), *rng.sample(other_rows, n_items - 1)]
+        rng.shuffle(chosen_kv)
         keys = [k for k, _, _ in chosen_kv]
         vals = [v for _, v, _ in chosen_kv]
         kv_expected_facts: dict[str, JsonValue] = {k: fact for k, _, fact in chosen_kv}
-        golden = "\n".join([header, *_format_list_lines("kv", vals, kv_keys=keys)])
+        kv_lines = _format_list_lines("kv", vals, kv_keys=keys)
         keys_str = ", ".join(f"`{k}: `" for k in keys)
-        prompt_text = (
-            f"{facts_block}\n\n"
-            f"Begin with `{header}` on line 1 and immediately list {n_items} fields with prefixes "
-            f"{keys_str} (no blank lines, no extra text). Include `{req_word}` and omit `{forb_word}`."
-        )
+        forb_words: list[JsonValue] = [forb_word]
+        if rng.random() < 0.5:
+            extra_forb = rng.choice([w for w in _CHAT_FORBIDDEN_WORDS if w != forb_word])
+            forb_words.append(extra_forb)
+            forb_txt = f"avoid `{forb_word}` and `{extra_forb}`"
+        else:
+            forb_txt = f"omit `{forb_word}`"
+        if has_header:
+            golden = "\n".join([header, *kv_lines])
+            prompt_text = (
+                f"{facts_block}\n\n"
+                f"Begin with `{header}` on line 1 and immediately list {n_items} key-value fields with prefixes "
+                f"{keys_str} in that exact order (no blank lines, no extra text). Include `{req_word}` and {forb_txt}."
+            )
+            constraints = {
+                "first_line": header,
+                "no_blank_lines": True,
+                "exact_lines": 1 + n_items,
+                "list_kind": "kv",
+                "list_start_line": 1,
+                "list_count": n_items,
+                "kv_keys": list(keys),
+                "kv_expected_facts": kv_expected_facts,
+                "required_words": [req_word],
+                "forbidden_words": forb_words,
+            }
+        else:
+            golden = "\n".join(kv_lines)
+            bare_phrasing = rng.randrange(2)
+            prompt_text = (
+                f"{facts_block}\n\n"
+                + f"Return ONLY {n_items} key-value lines (no header line, no blank lines) prefixed with "
+                + f"{keys_str} in that exact order. Use `{req_word}` and {forb_txt}."
+                if bare_phrasing == 0
+                else f"{facts_block}\n\n"
+                + f"Output {n_items} key-value lines starting directly on line 1 (no title, no blank lines, no commentary) "
+                + f"with exact prefixes {keys_str} in order. Include `{req_word}` and {forb_txt}."
+            )
+            constraints = {
+                "no_blank_lines": True,
+                "exact_lines": n_items,
+                "list_kind": "kv",
+                "list_start_line": 0,
+                "list_count": n_items,
+                "kv_keys": list(keys),
+                "kv_expected_facts": kv_expected_facts,
+                "required_words": [req_word],
+                "forbidden_words": forb_words,
+            }
         prompt_turns = [ChatTurn(role="user", content=prompt_text)]
-        constraints = {
-            "first_line": header,
-            "no_blank_lines": True,
-            "exact_lines": 1 + n_items,
-            "list_kind": "kv",
-            "list_start_line": 1,
-            "list_count": n_items,
-            "kv_keys": list(keys),
-            "kv_expected_facts": kv_expected_facts,
-            "required_words": [req_word],
-            "forbidden_words": [forb_word],
-        }
     elif family_name == "train_bare_bullets":
         n_items = rng.randint(2, 5)
-        marker = rng.choice(("- ", "* "))
-        golden = "\n".join(_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker))
+        marker = rng.choice(("- ", "* ", "+ ", "• "))
+        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_items - 1)]
+        rng.shuffle(chosen_clauses)
+        golden = "\n".join(_format_list_lines("bullet", chosen_clauses, bullet_prefix=marker))
         prompt_text = (
             f"{facts_block}\n\n"
             f"Respond with ONLY {n_items} bullet lines starting with `{marker}` (no heading, no blank lines). "
@@ -1638,7 +2642,9 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         }
     elif family_name == "train_single_para_2_3":
         n_sents = rng.randint(2, 3)
-        sents = [f"{c}." for c in fact_clauses[:n_sents]]
+        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_sents - 1)]
+        rng.shuffle(chosen_clauses)
+        sents = [f"{c}." for c in chosen_clauses]
         golden = " ".join(sents)
         prompt_text = (
             f"{facts_block}\n\n"
@@ -1657,37 +2663,71 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     elif family_name == "train_multiturn_list_revision":
         n_items = rng.randint(2, 4)
         new_forb = rng.choice([w for w in _CHAT_FORBIDDEN_WORDS if w != forb_word])
-        turn1_prompt = (
-            f"{facts_block}\n\n"
-            f"Write `{header}` on line 1 followed immediately by {n_items} bullets starting with `- `. "
-            f"Include `{req_word}` and avoid `{forb_word}`."
+        src_style, dst_style = rng.choice(_TRAIN_REVISION_PAIRS)
+        has_header = bool(rng.getrandbits(1))
+        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_items - 1)]
+        src_lines = (
+            _format_list_lines("numbered", chosen_clauses)
+            if src_style == "numbered"
+            else _format_list_lines("bullet", chosen_clauses, bullet_prefix=src_style)
         )
-        turn1_reply = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="- ")])
-        # Keep the exact dash-to-star edit held out while teaching marker changes.
-        marker = rng.choice(("", "", "+ ", "• "))
-        target_style = f"bullets starting with `{marker}`" if marker else f"a numbered list (`1. ` .. `{n_items}. `)"
-        turn2_prompt = (
-            f"Revise that output: keep `{header}` on line 1 with no blank lines, but switch the "
-            f"{n_items} items to {target_style} and also avoid `{new_forb}`."
+        dst_lines = (
+            _format_list_lines("numbered", chosen_clauses)
+            if dst_style == "numbered"
+            else _format_list_lines("bullet", chosen_clauses, bullet_prefix=dst_style)
         )
-        revised = _format_list_lines("bullet" if marker else "numbered", fact_clauses[:n_items], bullet_prefix=marker)
-        golden = "\n".join([header, *revised])
+        src_desc = f"a numbered list `1. ` .. `{n_items}. `" if src_style == "numbered" else f"{n_items} bullets starting with `{src_style}`"
+        dst_desc = f"a numbered list (`1. ` .. `{n_items}. `)" if dst_style == "numbered" else f"bullets starting with `{dst_style}`"
+        if has_header:
+            turn1_prompt = (
+                f"{facts_block}\n\n"
+                f"Write `{header}` on line 1 followed immediately by {src_desc}. "
+                f"Include `{req_word}` and avoid `{forb_word}`."
+            )
+            turn1_reply = "\n".join([header, *src_lines])
+            turn2_prompt = (
+                f"Revise that output: keep `{header}` on line 1 with no blank lines, switch the "
+                f"{n_items} items to {dst_desc}, and also avoid `{new_forb}`."
+            )
+            golden = "\n".join([header, *dst_lines])
+            constraints = {
+                "first_line": header,
+                "no_blank_lines": True,
+                "exact_lines": 1 + n_items,
+                "list_kind": "numbered" if dst_style == "numbered" else "bullet",
+                "bullet_prefix": "" if dst_style == "numbered" else dst_style,
+                "list_start_line": 1,
+                "list_count": n_items,
+                "required_words": [req_word],
+                "forbidden_words": [forb_word, new_forb],
+            }
+        else:
+            turn1_prompt = (
+                f"{facts_block}\n\n"
+                f"Output ONLY {src_desc} with no header line and no blank lines. "
+                f"Include `{req_word}` and avoid `{forb_word}`."
+            )
+            turn1_reply = "\n".join(src_lines)
+            turn2_prompt = (
+                f"Revise that output: keep no header line and no blank lines, convert the "
+                f"{n_items} items to {dst_desc}, and also avoid `{new_forb}`."
+            )
+            golden = "\n".join(dst_lines)
+            constraints = {
+                "no_blank_lines": True,
+                "exact_lines": n_items,
+                "list_kind": "numbered" if dst_style == "numbered" else "bullet",
+                "bullet_prefix": "" if dst_style == "numbered" else dst_style,
+                "list_start_line": 0,
+                "list_count": n_items,
+                "required_words": [req_word],
+                "forbidden_words": [forb_word, new_forb],
+            }
         prompt_turns = [
             ChatTurn(role="user", content=turn1_prompt),
             ChatTurn(role="assistant", content=turn1_reply),
             ChatTurn(role="user", content=turn2_prompt),
         ]
-        constraints = {
-            "first_line": header,
-            "no_blank_lines": True,
-            "exact_lines": 1 + n_items,
-            "list_kind": "bullet" if marker else "numbered",
-            "bullet_prefix": marker,
-            "list_start_line": 1,
-            "list_count": n_items,
-            "required_words": [req_word],
-            "forbidden_words": [forb_word, new_forb],
-        }
     elif family_name == "dev_header_star_bullets":
         n_items = rng.randint(2, 5)
         marker = "* "
@@ -1919,6 +2959,2392 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
 
 
 # ---------------------------------------------------------------------------
+# Self-verified Instruction-Following generator (6 IFEval-compatible buckets)
+# ---------------------------------------------------------------------------
+
+_VERIFIED_IF_CATEGORIES: tuple[VerifiedIFCategory, ...] = (
+    "combo",
+    "paragraphs",
+    "keywords_case",
+    "placeholders_lists",
+    "lengths",
+    "format_endings",
+)
+_IF_FORBIDDEN_POOL: tuple[str, ...] = (
+    "obsolete",
+    "luxury",
+    "secret",
+    "urgent",
+    "broken",
+    "ancient",
+    "frozen",
+    "hollow",
+    "shadow",
+    "velvet",
+    "marble",
+    "copper",
+    "silent",
+    "sudden",
+    "random",
+    "boring",
+    "tricky",
+    "clumsy",
+    "fragile",
+    "hidden",
+    "narrow",
+    "bitter",
+    "shallow",
+    "plastic",
+    "quartz",
+    "crimson",
+    "phantom",
+    "glacier",
+    "canyon",
+    "velour",
+    "banquet",
+    "compassion",
+    "turmoil",
+    "nebula",
+    "verdict",
+    "scarlet",
+    "whistle",
+    "lantern",
+    "cobalt",
+    "trophy",
+    "cipher",
+    "citadel",
+    "mirage",
+    "falcon",
+    "bronze",
+    "tundra",
+    "riddle",
+    "anchor",
+)
+_IF_END_PHRASES: tuple[str, ...] = (
+    "Any other questions?",
+    "Please confirm receipt.",
+    "Reach out anytime for updates.",
+    "That concludes the briefing.",
+    "Let me know how you would like to proceed.",
+    "Happy to share more details.",
+    "Thanks for reviewing these notes.",
+    "Send along any follow up items.",
+    "We appreciate your steady support.",
+    "Feel free to suggest revisions.",
+    "End of operational summary.",
+    "Keep this checklist close at hand.",
+    "Let the team know if conditions shift.",
+    "Ready for the next review cycle.",
+    "Please file a copy in the logbook.",
+    "Hope this outline helps your crew.",
+    "Share feedback after the first trial.",
+    "All steps are ready for rollout.",
+    "Contact the coordinator with questions.",
+    "Thank you for keeping standards high.",
+)
+_IF_OPENERS: tuple[str, ...] = (
+    "First",
+    "Second",
+    "Meanwhile",
+    "Next",
+    "Overall",
+    "Notably",
+    "Clearly",
+    "Finally",
+    "Beyond",
+    "Inside",
+    "Additionally",
+    "Importantly",
+    "Practically",
+    "Regularly",
+    "Carefully",
+    "Steadily",
+    "Beforehand",
+    "Throughout",
+    "Gradually",
+    "Consistently",
+    "Specifically",
+    "Ultimately",
+    "Routine",
+    "Consistent",
+)
+_IF_ORGS: tuple[str, ...] = (
+    "Alder Creek Collective",
+    "Bayside Civic Trust",
+    "Cedar Ridge Center",
+    "Driftwood Commons",
+    "Elmwood Guild",
+    "Fairview Alliance",
+    "Glenwood Hub",
+    "Harborview Cooperative",
+    "Ironwood Workshop",
+    "Juniper Basin Group",
+    "Kestrel Point Studio",
+    "Linden Park Network",
+    "Mapleton District",
+    "Northgate Council",
+    "Oakridge Association",
+    "Pinehurst Chapter",
+    "Quarry Hill Society",
+    "Riverbend Depot",
+    "Silverleaf Coalition",
+    "Timberline Station",
+    "Upland Conservancy",
+    "Valley Forge Guild",
+    "Westbrook Initiative",
+    "Willow Creek Bureau",
+    "Birchwood Commons",
+    "Clearwater Exchange",
+    "Meadowbrook League",
+    "Redwood Stewards",
+)
+_IF_CITIES: tuple[str, ...] = (
+    "Asheville",
+    "Bellingham",
+    "Boise",
+    "Burlington",
+    "Chattanooga",
+    "Duluth",
+    "Eugene",
+    "Flagstaff",
+    "Ithaca",
+    "Madison",
+    "Missoula",
+    "Olympia",
+    "Portland",
+    "Providence",
+    "Roanoke",
+    "Santa Fe",
+    "Savannah",
+    "Spokane",
+    "Tacoma",
+    "Traverse City",
+    "Tucson",
+    "Winona",
+    "Ann Arbor",
+    "Bend",
+)
+_IF_AUDIENCES: tuple[str, ...] = (
+    "new volunteers",
+    "weekend coordinators",
+    "shift leads",
+    "neighborhood residents",
+    "seasonal interns",
+    "operations trainees",
+    "committee members",
+    "field stewards",
+    "incoming staff",
+    "workshop attendees",
+    "site supervisors",
+    "first time participants",
+    "local organizers",
+    "returning helpers",
+)
+_IF_SEASONS: tuple[str, ...] = (
+    "spring opening",
+    "early summer",
+    "midsummer",
+    "late summer",
+    "autumn transition",
+    "late autumn",
+    "winter preparation",
+    "midwinter",
+    "first quarter review",
+    "second quarter rollout",
+    "third quarter audit",
+    "fourth quarter handoff",
+)
+_IF_FRAMINGS: tuple[str, ...] = (
+    "orientation brief",
+    "handbook note",
+    "field memo",
+    "shift guide",
+    "reference summary",
+    "onboarding sheet",
+    "practical overview",
+    "operations checklist",
+    "staff handout",
+    "seasonal bulletin",
+    "coordinator note",
+    "quick start guide",
+    "training brief",
+    "dispatch summary",
+    "team primer",
+    "maintenance note",
+)
+_IF_FOCUSES: tuple[str, ...] = (
+    "daily routines",
+    "preventive upkeep",
+    "safety checks",
+    "seasonal handoffs",
+    "quality verification",
+    "common troubleshooting",
+    "equipment care",
+    "team coordination",
+)
+_IF_SECTION_MARKERS: tuple[str, ...] = ("Section", "SECTION", "Part", "PART", "Step", "Stage", "Phase", "Module")
+_IF_POSTSCRIPT_MARKERS: tuple[str, ...] = ("P.S.", "P.P.S")
+_IF_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "about",
+        "after",
+        "again",
+        "along",
+        "around",
+        "before",
+        "below",
+        "between",
+        "during",
+        "every",
+        "first",
+        "keeps",
+        "other",
+        "should",
+        "their",
+        "there",
+        "these",
+        "those",
+        "through",
+        "under",
+        "using",
+        "where",
+        "which",
+        "while",
+        "within",
+        "without",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _IFContext:
+    org: str
+    city: str
+    audience: str
+    season: str
+    framing: str
+    focus: str
+
+
+@dataclass(frozen=True, slots=True)
+class _IFTopic:
+    topic_id: str
+    subject: str
+    noun_phrase: str
+    sentences: tuple[str, ...]
+    alt_sentences: tuple[str, ...]
+    deep_sentences: tuple[str, ...]
+    placeholders: tuple[str, ...]
+    json_fields: dict[str, JsonValue]
+
+
+_IF_TOPICS: tuple[_IFTopic, ...] = (
+    _IFTopic(
+        topic_id="botanical_garden",
+        subject="maintaining a neighborhood botanical garden",
+        noun_phrase="neighborhood botanical garden",
+        sentences=(
+            "Volunteers water raised vegetable beds early each morning before sunlight warms the soil.",
+            "Compost bins turn kitchen scraps and dry autumn leaves into dark fertile humus.",
+            "Cedar mulch around perennial shrubs reduces evaporation during hot summer afternoons.",
+            "Pathway gravel drains heavy rain away from delicate root systems along every border.",
+            "Native milkweed and lavender beds attract pollinators throughout the growing season.",
+            "Label stakes mark planting dates and watering intervals for rotating weekend caretakers.",
+            "Rain barrels beside the tool shed capture roof runoff for hand watering seedlings.",
+            "Pruning shears stay sharp and sanitized so fruit branches heal cleanly after winter.",
+            "Seasonal seed swaps let nearby residents share hardy herbs and heirloom tomatoes.",
+            "Shade cloth stretches over leafy greens when temperatures climb above ninety degrees.",
+            "Soil tests every spring guide balanced mineral amendments without synthetic sprays.",
+            "Benches near the pond give visitors a quiet spot to sketch blooming irises.",
+        ),
+        alt_sentences=(
+            "Urban planners view small gardens primarily as cooling pockets that lower block temperatures.",
+            "Shared plots cut neighborhood stormwater surges by letting rain soak into deep loam.",
+            "Local schools use garden beds as outdoor laboratories for measuring plant growth rates.",
+            "Modest municipal grants cover fencing lumber and durable hoses for several seasons.",
+        ),
+        deep_sentences=(
+            "Checking drip emitter pressure weekly catches clogged nozzles before tender lettuce rows wilt overnight.",
+            "Rotating nightshade crops across separate raised frames slows soilborne blight buildup across consecutive summers.",
+            "Rinsing muddy hand trowels before hanging them inside the shed stops rust from pitting steel blades.",
+            "Recording first frost dates in a shared binder helps new growers time garlic planting accurately.",
+            "Edging turf borders neatly along gravel paths keeps creeping grass from invading herb beds.",
+            "Deadheading faded perennial blooms channels root energy into steady late summer flowering displays.",
+            "Storing bulk potting bark under breathable tarps prevents sour mold growth after autumn downpours.",
+            "Mapping sunny and shaded microclimates guides where heat loving peppers and cool ferns thrive best.",
+            "Sifting finished compost through quarter inch wire screens yields fine topdressing for fragile seedlings.",
+            "Securing climbing bean trellises with sturdy twine prevents gusty afternoon winds from snapping vines.",
+            "Flushing garden hoses and draining brass splitters before winter freezes keeps spigot threads intact.",
+            "Posting clear harvest signs shows visitors which ripe herbs are ready for community kitchen baskets.",
+            "Checking perimeter rabbit fencing after heavy storms seals small gaps before young sprouts disappear.",
+            "Pairing experienced plot stewards with new neighbors builds steady weekend attendance all year.",
+        ),
+        placeholders=(
+            "Plot stewards at [garden_name] coordinate weekly watering shifts.",
+            "Contact [coordinator] before adding new perennials to shared borders.",
+            "Open workdays gather every [meeting_day] morning beside the shed.",
+            "Drip lines in [water_zone] run for twenty minutes at sunrise.",
+            "Return clean trowels and gloves to [tool_locker] before locking up.",
+            "Deposit chopped stems into [compost_bay] and cover with dry straw.",
+            "Our planting target for [season_goal] emphasizes drought tolerant herbs.",
+        ),
+        json_fields={
+            "topic": "neighborhood botanical garden",
+            "primary_task": "morning watering and mulch maintenance",
+            "recommended_plants": ["lavender", "milkweed", "rosemary"],
+            "volunteer_shift_hours": 2,
+        },
+    ),
+    _IFTopic(
+        topic_id="bike_share",
+        subject="servicing a municipal bike share fleet",
+        noun_phrase="municipal bike share fleet",
+        sentences=(
+            "Technicians inspect tire pressure and brake pads at docking stations each weekday morning.",
+            "Worn chains get replaced before stretched links skip gears on steep downtown hills.",
+            "Solar panels mounted on station kiosks power electronic locks without grid trenching.",
+            "Rebalancing vans move extra bicycles from downhill commuter hubs back to residential ridges.",
+            "Sealed hub gears protect shifting mechanisms from winter road salt and gritty rain.",
+            "Reflective sidewalls and steady hub dynamos keep evening riders visible at intersections.",
+            "Diagnostic logs flag sticky latches so repair crews swap faulty docks within hours.",
+            "Puncture resistant casings cut roadside flat repairs across busy commercial corridors.",
+            "Fenders and full chain guards help office commuters arrive clean during damp commutes.",
+            "Spare wheels stay pretrued in the depot workshop for rapid morning turnarounds.",
+            "Rider feedback tags highlight loose bells or squeaking rotors for immediate bench review.",
+            "Quarterly frame inspections check welds and headsets to extend fleet service life.",
+        ),
+        alt_sentences=(
+            "Transit agencies treat shared bikes as flexible feeders connecting outer blocks to rail stops.",
+            "Predictable docking density matters more to daily riders than flashy frame styling.",
+            "Transparent pass pricing encourages short errands rather than single weekend trips.",
+            "Clear lane markings near docks reduce sidewalk congestion during peak commuting waves.",
+        ),
+        deep_sentences=(
+            "Testing rear coaster and drum brakes on wet pavement confirms reliable stopping power before deployment.",
+            "Cleaning magnetic lock pins with dry lint free rags resolves stubborn dock release faults quickly.",
+            "Checking seatpost quick release clamps keeps saddles from slipping downward during bumpy rides.",
+            "Tracking battery voltage on station solar controllers flags shaded kiosks needing seasonal panel tilts.",
+            "Lubricating internal gear cables each autumn prevents sluggish shifting when frosty mornings arrive.",
+            "Tightening front basket struts stops cargo racks from rattling loudly across brick downtown streets.",
+            "Swapping scuffed grip sleeves improves wet weather handling for daily rail station commuters.",
+            "Auditing dock occupancy patterns every Friday guides weekend rebalancing vans toward busy park trails.",
+            "Truing minor wheel wobbles early prevents broken spokes and uneven rim wear across older frames.",
+            "Washing road grime from chainrings during weekly depot sweeps doubles drivetrain service intervals.",
+            "Inspecting kickstand springs keeps parked bikes upright inside cramped repair staging bays.",
+            "Logging replacement tube batches helps fleet managers spot weak valve stems across suppliers.",
+            "Verifying bright rear tail LEDs stay lit while paused at red signals boosts evening rider confidence.",
+            "Standardizing hex bolt sizes across dock anchors lets field crews finish roadside swaps rapidly.",
+        ),
+        placeholders=(
+            "Fleet operations in [depot_city] log daily station health checks.",
+            "Report bent rims or worn cables directly to [lead_mechanic].",
+            "Docking kiosk [station_id] needs three additional bicycles before noon.",
+            "Field vans complete rebalancing routes during [shift_window].",
+            "Inflate every commuter tire to [tire_psi] pounds per square inch.",
+            "Tag retired frames under [fleet_code] in the warehouse ledger.",
+            "Schedule quarterly torque inspections ahead of [audit_date].",
+        ),
+        json_fields={
+            "topic": "municipal bike share service",
+            "inspection_cycle": "daily station rounds",
+            "priority_parts": ["brake pads", "tires", "chains"],
+            "target_turnaround_hours": 4,
+        },
+    ),
+    _IFTopic(
+        topic_id="sourdough_schedule",
+        subject="planning a weekend sourdough baking schedule",
+        noun_phrase="weekend sourdough baking schedule",
+        sentences=(
+            "Feeding the starter with equal weights of warm water and flour wakes active yeast.",
+            "Autolyse rests flour and water together so gluten strands hydrate before salt arrives.",
+            "Gentle stretch and fold intervals build dough strength without tearing delicate gas bubbles.",
+            "Room temperature controls bulk fermentation speed more strongly than exact clock minutes.",
+            "Preshaping rounds on a lightly floured counter creates surface tension for tall oven spring.",
+            "Overnight cold proofing in lined baskets deepens tangy flavor and simplifies clean scoring.",
+            "Preheating a heavy Dutch oven traps steam during the crucial first twenty baking minutes.",
+            "Shallow razor slashes guide crust expansion along predictable decorative ridges.",
+            "Removing the lid midway lets the crust caramelize to a deep chestnut color.",
+            "Cooling baked loaves on wire racks prevents trapped steam from softening the crumb.",
+            "Recording hydration ratios and room warmth makes future loaves consistently repeatable.",
+            "Whole rye flour adds nutty aroma when blended at ten percent of total flour weight.",
+        ),
+        alt_sentences=(
+            "Busy home bakers often prefer chill schedules that pause dough overnight in the refrigerator.",
+            "Digital kitchen scales eliminate cup measurement drift across humid and dry seasons.",
+            "Simpler country loaves with modest hydration forgive minor shaping mistakes effortlessly.",
+            "Storing sliced bread in linen bags preserves crisp crust better than sealed containers.",
+        ),
+        deep_sentences=(
+            "Checking starter float readiness at peak dome ensures vigorous rise throughout bulk fermentation.",
+            "Warming mixing water slightly on chilly winter mornings keeps dough near seventy eight degrees.",
+            "Dissolving fine sea salt evenly during the second fold strengthens gluten without slowing wild yeast.",
+            "Watching dough volume rise by fifty percent beats relying rigidly on fixed kitchen timer alarms.",
+            "Using a bench scraper with brisk confident strokes builds taut skins without dusting excessive flour.",
+            "Chilling shaped loaves for twelve to sixteen hours gives blistered golden crusts after baking.",
+            "Sliding parchment slings into hot cast iron kettles lowers raw dough safely without burning knuckles.",
+            "Tossing two ice cubes under parchment edges creates quick steam bursts for open airy ears.",
+            "Checking internal loaf temperatures near two hundred eight degrees confirms gums are fully set.",
+            "Resting finished boules for two full hours prevents gummy slices when serrated knives cut inside.",
+            "Refreshing reserve starter jars weekly keeps lively acidity balanced between infrequent bakes.",
+            "Blending ten percent toasted whole wheat adds warm caramel notes without weighing down open crumb.",
+            "Scrubbing proofing basket liners with dry stiff brushes removes dough flecks without soggy mildew.",
+            "Drafting a backward timeline from Sunday lunch keeps feeding and folding steps calm and predictable.",
+        ),
+        placeholders=(
+            "Weekend baking notes prepared by [baker_name] track dough timing.",
+            "Mix [flour_blend] with filtered water at lukewarm temperature.",
+            "This country boule targets [hydration_pct] percent hydration.",
+            "Allow bulk fermentation to run for [bulk_hours] hours with folds.",
+            "Preheat the cast iron pot to [oven_temp] degrees before scoring.",
+            "Dust [proof_basket] lightly with rice flour to prevent sticking.",
+            "Log crumb observations and crust color from [bake_date].",
+        ),
+        json_fields={
+            "topic": "weekend sourdough schedule",
+            "hydration_percent": 74,
+            "key_stages": ["feed", "autolyse", "bulk", "cold proof"],
+            "bake_minutes": 42,
+        },
+    ),
+    _IFTopic(
+        topic_id="tidepool_notes",
+        subject="observing coastal tidepools safely at low tide",
+        noun_phrase="coastal tidepool field outing",
+        sentences=(
+            "Checking official tide charts ensures walkers arrive an hour before the lowest waterline.",
+            "Sturdy grippy footwear protects ankles on slick kelp beds and sharp barnacle ledges.",
+            "Watching incoming ocean swells prevents surprise sneaker waves from trapping shoreline visitors.",
+            "Stepping on bare rock instead of mussel clusters avoids crushing fragile intertidal habitats.",
+            "Green sea anemones close their tentacles when gentle water ripples brush past their rims.",
+            "Hermit crabs carry borrowed snail shells across shallow sandy crevices in search of algae.",
+            "Ochre sea stars cling tightly beneath shaded overhangs until rising surf returns.",
+            "Keeping wet hands out of pools avoids transferring sunscreen oils to sensitive gill tissues.",
+            "Returning lifted cobbles to their exact resting position shields small crabs from gulls.",
+            "Field notebooks and macro lenses let observers study tiny blennies without removing animals.",
+            "Layered windbreakers keep coastal explorers comfortable when afternoon sea breezes strengthen.",
+            "Leaving shells and driftwood untouched preserves shelter materials along the upper beach.",
+        ),
+        alt_sentences=(
+            "Marine educators emphasize quiet observation so shy octopuses emerge from rock pockets.",
+            "Seasonal minus tides expose deeper urchin zones rarely visible during ordinary months.",
+            "Community citizen science logs help biologists monitor sea star recovery along rocky headlands.",
+            "Short briefing signs at trailheads sharply reduce accidental trampling on busy holiday mornings.",
+        ),
+        deep_sentences=(
+            "Checking local swell height alongside tide tables warns explorers when surging surf makes benches hazardous.",
+            "Designating one group member to scan outer reefs catches rising sets before paths flood behind.",
+            "Polarized sunglasses cut harsh surface glare so camouflaged sculpins stand out against pebble bottoms.",
+            "Rinsing salty tripod legs and boots with fresh tap water afterward stops corrosion on metal clasps.",
+            "Kneeling gently on dry upper ledges lets observers sketch delicate nudibranchs without crushing barnacles.",
+            "Recording water clarity and kelp canopy health gives marine monitors useful year over year baselines.",
+            "Keeping dogs leashed back on sandy upper flats prevents startled shorebirds from abandoning nests.",
+            "Packing dry woolen socks and a thermos warms cold hands quickly once ocean spray chills fingers.",
+            "Mapping exit staircases before descending rocky shelves prevents hurried scrambles during incoming floods.",
+            "Avoid prying limpets or chitons off basalt boulders because exposed undersides dry rapidly in wind.",
+            "Using waterproof paper field sheets keeps pencil sketches legible even under misty coastal drizzle.",
+            "Noting red algae blooms alongside anemone counts helps educators explain seasonal upwelling cycles.",
+            "Sharing parking turnout etiquette keeps narrow coastal access roads clear for rescue vehicles.",
+            "Scheduling departure thirty minutes past low slack leaves ample buffer before surge channels refill.",
+        ),
+        placeholders=(
+            "Low tide survey along [beach_name] starts one hour before trough.",
+            "Field checklist assigned to [observer_name] for shoreline transects.",
+            "Lowest water level arrives at [tide_time] according to harbor tables.",
+            "Focus species counts inside rocky bench [zone_code] near the headland.",
+            "Record surface reading of [water_temp] degrees before moving on.",
+            "Photograph healthy clusters of [species_focus] without touching stones.",
+            "Check back in with [safety_lead] before the incoming tide rises.",
+        ),
+        json_fields={
+            "topic": "coastal tidepool field guide",
+            "best_window": "one hour before low tide",
+            "wildlife": ["sea stars", "anemones", "hermit crabs"],
+            "leave_no_trace": True,
+        },
+    ),
+    _IFTopic(
+        topic_id="backyard_telescope",
+        subject="setting up a backyard refractor telescope",
+        noun_phrase="backyard refractor telescope setup",
+        sentences=(
+            "Carrying the optical tube outdoors thirty minutes early lets glass lenses reach air equilibrium.",
+            "Leveling the tripod legs on firm grass reduces high magnification vibrations during viewing.",
+            "Aligning the red dot finder on a distant streetlight simplifies aiming at faint star clusters.",
+            "Starting with the widest eyepiece gives a bright field before switching to tighter magnification.",
+            "Dim red flashlights preserve night adapted vision while checking printed star atlases.",
+            "Lunar craters reveal dramatic ridge shadows along the terminator line during quarter phases.",
+            "Dew shields slip over front objectives to slow moisture buildup on cool clear nights.",
+            "Balanced mount counterweights let slow motion cables track planets smoothly across the eyepiece.",
+            "Stepping away from porch lamps boosts contrast on nebulae and open galactic clusters.",
+            "Covering eyepieces promptly inside padded cases keeps dust specks off antireflective coatings.",
+            "Sketching Saturn rings or Jupiter cloud belts trains the eye to catch fleeting steady moments.",
+            "Allowing chilled optics to warm inside capped tubes prevents condensation when returning indoors.",
+        ),
+        alt_sentences=(
+            "Beginners often see more detail through binoculars than through shaky overmagnified scopes.",
+            "Local astronomy clubs host open star parties where newcomers test mounts before buying gear.",
+            "Atmospheric steadiness matters more for planetary sharpness than sheer aperture diameter alone.",
+            "Short observing lists of five bright targets keep cool autumn sessions relaxed and rewarding.",
+        ),
+        deep_sentences=(
+            "Tightening tripod spreader trays locks metal legs rigidly so light breezes never jitter planetary views.",
+            "Confirming diagonal mirror thumbscrews are snug prevents heavy glass eyepieces from slipping onto lawns.",
+            "Using an adjustable observing stool lets viewers stay steady enough to catch faint cloud detail.",
+            "Focusing carefully on a bright neighboring star before slewing to dim galaxies sharpens faint cores.",
+            "Avoiding views directly over warm house rooftops sidesteps rising heat plumes that blur crisp moons.",
+            "Checking star diffraction rings slightly inside and outside focus verifies clean optical alignment quickly.",
+            "Packing a gentle rubber air blower removes stray pollen grains without scratching delicate lens coatings.",
+            "Grouping targets by constellation reduces frantic mount swings and preserves calm dark adaptation.",
+            "Testing manual slow motion clutches in daylight makes midnight tracking adjustments intuitive and smooth.",
+            "Choosing transparent moonless evenings reveals faint double star colors hidden during bright full phases.",
+            "Using simple green or neutral filters dims dazzling lunar highlands for comfortable extended sketching.",
+            "Keeping spare button cells for red dot finders saves clear sessions when old batteries fade.",
+            "Logging eyepiece focal lengths beside drawings builds reliable references for future seasonal returns.",
+            "Storing optical tubes horizontally in padded dry closets prevents dust from settling on inner baffles.",
+        ),
+        placeholders=(
+            "Night sky session logged by [observer_id] under clear skies.",
+            "Set the tripod on level ground at [site_name] away from glare.",
+            "Center [target_object] first using the twenty five millimeter eyepiece.",
+            "Mount [scope_model] securely and verify counterweight balance.",
+            "Record seeing conditions and transparency for [session_date].",
+            "Step up to [eyepiece_mm] millimeters once atmospheric shimmer calms.",
+            "Summarize cloud bands or star colors inside [sky_note].",
+        ),
+        json_fields={
+            "topic": "backyard refractor setup",
+            "cooldown_minutes": 30,
+            "starter_targets": ["lunar terminator", "jupiter", "pleiades"],
+            "flashlight_color": "red",
+        },
+    ),
+    _IFTopic(
+        topic_id="library_book_repair",
+        subject="running a public library book repair workshop",
+        noun_phrase="public library book repair workshop",
+        sentences=(
+            "Archival pH neutral paste mends torn paper edges without yellowing pages over decades.",
+            "Japanese tissue strips bridge split inner hinges while keeping bindings flexible during reading.",
+            "Bone folders smooth glued endpapers flat so air bubbles never wrinkle inside covers.",
+            "Waxed paper barriers protect adjacent leaves while repaired spines dry overnight under weights.",
+            "Soft vinyl erasers lift stray pencil notes gently without scuffing delicate printed ink.",
+            "Tight linen thread reinforces loose signatures when heavy reference volumes see constant checkout.",
+            "Sorting damaged returns into minor tears and full recasing speeds up weekly volunteer tables.",
+            "Clear archival tape stays reserved for circulating paperbacks rather than rare local histories.",
+            "Pressing repaired hardcovers between smooth wooden boards restores crisp square spine joints.",
+            "Sharp scalpels trim frayed cloth corners neatly before fresh bookcloth patches go on.",
+            "Simple repair cards tucked inside volumes track fix dates and materials for future staff.",
+            "Teaching patrons to pull books by the middle spine prevents top headband tears.",
+        ),
+        alt_sentences=(
+            "Replacing heavily worn popular novels sometimes costs less staff time than rebuilding bindings.",
+            "Preservation labs reserve intensive sewing for out of print regional titles and photo albums.",
+            "Clean dry shelving with moderate humidity prevents far more damage than any bench adhesive.",
+            "Hands on mending clinics build strong patron appreciation for shared civic collections.",
+        ),
+        deep_sentences=(
+            "Inspecting grain direction on replacement endpapers keeps freshly glued hinges opening smoothly without warping.",
+            "Measuring spine widths precisely with metal rulers ensures cloth backstrips wrap neatly around text blocks.",
+            "Keeping glue brushes soaking in clean water jars stops dried paste from stiffening soft bristles.",
+            "Tearing archival mending tissue along a wet hairline produces feathered edges that blend invisibly into pages.",
+            "Flagging moldy or waterlogged returns separately protects clean workshop benches from stray fungal spores.",
+            "Reinforcing heavy hardcover corners with rounded cloth tips prevents cardboard boards from fraying again.",
+            "Storing brass pressing weights beside padded blocks gives volunteers uniform pressure across tall folios.",
+            "Checking barcode and spine label legibility before reshelving ensures circulation scanners read smoothly.",
+            "Using blunt microspatulas lifts stubborn old tape strips safely without tearing printed text underneath.",
+            "Recording total mended volumes each month demonstrates clear budget savings to library trustees.",
+            "Arranging clean cutting mats and steel straightedges at every bench speeds safe paper trimming.",
+            "Separating loose map inserts into archival sleeves keeps delicate folds intact during patron checkout.",
+            "Teaching volunteers to apply thin paste films avoids sticky bleed along inner gutter margins.",
+            "Reviewing local history items with reference librarians ensures rare bindings receive specialized conservation.",
+        ),
+        placeholders=(
+            "Mending table at [branch_name] opens every Wednesday afternoon.",
+            "Log spine work completed on [item_barcode] in the catalog note.",
+            "Ask [repair_lead] before trimming margins on older editions.",
+            "Apply a thin coat of [adhesive_type] along the inner hinge.",
+            "Leave pressed volumes under bricks for [dry_hours] hours minimum.",
+            "Return mended books to [shelf_code] once endpapers feel dry.",
+            "Inventory linen thread and tissue sheets before [workshop_date].",
+        ),
+        json_fields={
+            "topic": "library book repair workshop",
+            "adhesive": "ph neutral pva",
+            "tools": ["bone folder", "waxed paper", "linen thread"],
+            "drying_hours": 12,
+        },
+    ),
+    _IFTopic(
+        topic_id="rainwater_cistern",
+        subject="installing a residential rainwater harvesting cistern",
+        noun_phrase="residential rainwater harvesting cistern",
+        sentences=(
+            "Leaf screens mounted inside roof gutters block twigs before water enters downspouts.",
+            "First flush diverters route dusty initial runoff away from clean storage tanks.",
+            "Opaque food grade barrels prevent sunlight from triggering green algae blooms inside.",
+            "Compacted gravel pads support full tank weight evenly without tilting fittings over time.",
+            "Fine stainless mesh over overflow pipes keeps mosquitoes out of stored rainwater.",
+            "Elevated spigots let watering cans fill quickly under steady gravity pressure.",
+            "Overflow channels direct excess storm water safely away from house foundations.",
+            "Seasonal downspout flushing removes roof grit before autumn rains arrive in earnest.",
+            "Gravity drip hoses linked to cistern valves hydrate ornamental beds slowly and evenly.",
+            "Draining exposed pipes ahead of hard freezes prevents cracked brass valves in winter.",
+            "Simple sight gauges mounted along tank walls show remaining storage volume at a glance.",
+            "Connecting twin barrels with bottom balance pipes doubles capacity across narrow side yards.",
+        ),
+        alt_sentences=(
+            "Roof material choice matters because metal panels shed cleaner runoff than aging shingles.",
+            "Municipal water rebates often reimburse homeowners for half of verified cistern hardware.",
+            "Stormwater engineers favor distributed barrels because they ease pressure on street drains.",
+            "Nonpotable garden tanks require clear labeling so nobody mistakes spigots for drinking taps.",
+        ),
+        deep_sentences=(
+            "Calculating catchment roof square footage estimates realistic storage gains from each inch of rainfall.",
+            "Strapping tall slimline tanks securely to exterior framing studs prevents tipping on sloped ground.",
+            "Installing bulkhead gaskets snugly with silicone grease stops slow seepage around lower brass valves.",
+            "Pitching downspout inlet pipes smoothly toward barrels prevents standing puddles that invite insects.",
+            "Checking overflow discharge aprons after cloudbursts verifies mulch beds are not washing toward sidewalks.",
+            "Cleaning fine stainless basket filters twice each season maintains steady flow during heavy downpours.",
+            "Adding a simple ball valve ahead of drip manifolds makes seasonal pressure maintenance quick.",
+            "Painting exposed PVC intake lines with exterior latex shields plastic walls from harsh ultraviolet rays.",
+            "Testing hose bib clearance above garden wheelbarrows guarantees comfortable bucket filling without crouching.",
+            "Flushing bottom sediment ports once yearly clears fine roof grit before it clogs irrigation emitters.",
+            "Verifying local setback codes ensures cistern placement respects property lines and utility easements.",
+            "Keeping spare rubber washers inside the garden shed makes quick leak fixes effortless in summer.",
+            "Recording monthly water meter drops lets homeowners quantify real outdoor irrigation savings accurately.",
+            "Disconnecting diverter hoses during peak pollen weeks keeps yellow pine dust out of storage tanks.",
+        ),
+        placeholders=(
+            "Cistern pad layout for [property_zone] uses compacted crushed rock.",
+            "Primary polyethylene barrel stores [tank_gallons] gallons of runoff.",
+            "Verify gutter slope and mesh clips with [installer_name].",
+            "Route excess storm water toward [overflow_path] away from footings.",
+            "Empty first flush chambers and rinse screens on [flush_date].",
+            "Install brass shutoff fitting sized at [valve_size] inches.",
+            "Connect gravity drip line from tank outlet to [garden_bed].",
+        ),
+        json_fields={
+            "topic": "rainwater harvesting cistern",
+            "pretreatment": ["leaf screen", "first flush diverter"],
+            "storage_gallons": 110,
+            "winterize_required": True,
+        },
+    ),
+    _IFTopic(
+        topic_id="acoustic_guitar",
+        subject="performing a basic acoustic guitar setup",
+        noun_phrase="basic acoustic guitar setup",
+        sentences=(
+            "Fresh phosphor bronze strings restore bright harmonic sustain across all six courses.",
+            "Winding strings neatly downward around tuning posts stabilizes pitch during heavy strumming.",
+            "Checking neck relief with a capo and feeler gauge reveals whether truss rod adjustment helps.",
+            "Quarter turn wrench movements adjust bow safely without stressing glued fingerboard joints.",
+            "Conditioning dry rosewood fretboards lightly with mineral oil prevents seasonal edge cracks.",
+            "Measuring string height at the twelfth fret balances comfortable fretting with clean resonance.",
+            "Filing nut slots carefully keeps open chords in tune without introducing first fret buzz.",
+            "Polishing tarnished frets with fine masking tape makes string bends feel silky smooth.",
+            "Case humidifiers hold spruce soundboards near forty five percent relative humidity in winter.",
+            "Snug bridge pins seat ball ends firmly against the internal maple bridge plate.",
+            "Wiping strings with a dry microfiber cloth after practice doubles usable string life.",
+            "Stretching fresh strings gently upward settles wrap coils so tuning locks in quickly.",
+        ),
+        alt_sentences=(
+            "Major saddle sanding or bridge regluing belongs on a trained luthier bench rather than home tables.",
+            "Lighter gauge strings ease finger fatigue for new learners while sacrificing a bit of bass punch.",
+            "Regular humidity checks protect wooden instruments far more reliably than expensive hard cases alone.",
+            "Keeping simple setup notes lets players compare string brands objectively over several months.",
+        ),
+        deep_sentences=(
+            "Inspecting tuning machine bushings and tiny gear screws stops metallic rattles on loud open chords.",
+            "Checking intonation with a strobe tuner at fret twelve reveals whether saddle compensation looks true.",
+            "Placing a clean padded neck cradle under the headstock protects delicate finish coats on bench tops.",
+            "Tightening strap buttons firmly prevents sudden drops while players shift posture during practice.",
+            "Inspecting interior spruce braces with a small mirror catches loose glue seams before tops belly.",
+            "Graphite pencil dust rubbed lightly inside nut slots helps wound strings glide smoothly during tuning.",
+            "Trimming excess string ends close to tuning posts keeps fingertips safe from sharp wire pokes.",
+            "Measuring bridge saddle protrusion confirms ample break angle for crisp projection and warm sustain.",
+            "Testing every single fret across all six strings quickly locates isolated high frets causing buzz.",
+            "Checking pickup battery clips before swapping strings avoids unstringing again during gig prep.",
+            "Cleaning sticky sweat residue off glossy neck backs restores effortless left hand position shifts.",
+            "Verifying soundhole hygrometers against salt calibration packs keeps winter moisture alerts accurate.",
+            "Replacing cracked plastic bridge pins with dense bone or ebony upgrades seating reliability cleanly.",
+            "Giving adjusted wooden necks twenty four hours to settle yields reliable final action measurements.",
+        ),
+        placeholders=(
+            "Bench setup sheet for acoustic guitar [instrument_id] starts with cleaning.",
+            "Install fresh [string_gauge] phosphor bronze strings across all pegs.",
+            "Confirm bridge pin seating and nut slot depth with [tech_name].",
+            "Keep case humidifier steady near [humidity_pct] percent.",
+            "Measure low string height at [action_mm] millimeters over fret twelve.",
+            "Log truss rod turns and tuning stability on [service_date].",
+            "Record player strumming preferences inside [owner_note].",
+        ),
+        json_fields={
+            "topic": "acoustic guitar setup",
+            "target_humidity_percent": 45,
+            "checks": ["neck relief", "action height", "bridge pins"],
+            "string_alloy": "phosphor bronze",
+        },
+    ),
+    _IFTopic(
+        topic_id="winter_trail",
+        subject="packing safely for a winter day hike",
+        noun_phrase="winter day hike preparation",
+        sentences=(
+            "Moisture wicking merino base layers pull perspiration away before chilly ridges cool skin.",
+            "Insulating midlayers and windproof shells trap warmth during sudden gusts along exposed passes.",
+            "Microspikes tucked into an outer pocket provide instant traction on packed icy switchbacks.",
+            "Insulated bottles stored upside down slow lid freezing when trail temperatures dip below freezing.",
+            "High calorie trail snacks keep steady energy flowing without requiring stove preparation.",
+            "Paper topographic maps and compasses remain reliable backups when cold drains phone batteries.",
+            "Headlamps with fresh lithium cells guard against early winter sunsets along shaded canyons.",
+            "Dry spare mittens sealed inside waterproof sacks rescue numb fingers after snow squalls.",
+            "Telling a trusted friend your trailhead and turnaround hour ensures timely overdue checks.",
+            "Sunscreen and dark sunglasses block intense glare reflecting upward from fresh snowfields.",
+            "Compact foam sitting pads insulate hikers from frozen logs during brief lunch stops.",
+            "Turning around early whenever trail drift deepens keeps every group member warm and strong.",
+        ),
+        alt_sentences=(
+            "Short winter daylight windows reward early trailhead starts over ambitious mileage goals.",
+            "Cotton sweatshirts stay home because damp fabric loses insulating power almost immediately.",
+            "Checking avalanche bulletins before entering steep slopes prevents avoidable backcountry hazards.",
+            "Group pace should match the slowest hiker so nobody sweats heavily while waiting at junctions.",
+        ),
+        deep_sentences=(
+            "Testing microspike rubber harnesses over insulated winter boots at home avoids frozen trailhead struggles.",
+            "Venting jacket zippers early on steep climbs prevents sweat soaked layers from chilling stops later.",
+            "Carrying trekking poles fitted with wide snow baskets improves balance across drifted stream crossings.",
+            "Tucking spare battery packs inside inner chest pockets preserves phone charge during subzero mornings.",
+            "Packing a lightweight emergency bivy sack adds vital heat retention if someone twists an ankle.",
+            "Checking trailhead road plowing reports before dawn avoids getting stranded on icy forest switchbacks.",
+            "Applying lip balm and wind barrier salve protects cheeks from raw gusts above treeline.",
+            "Choosing waterproof gaiters over ankle cuffs stops wet slush from trickling inside hiking socks.",
+            "Keeping hot ginger tea in vacuum flasks boosts morale and core warmth during ridge breaks.",
+            "Preloading offline topographic tiles guarantees crisp navigation even in deep mountain shadow zones.",
+            "Inspecting headlamp lock switches prevents accidental battery drain inside crowded outer pack pockets.",
+            "Monitoring toe and fingertip sensation regularly catches mild frostnip before numbness sets in.",
+            "Spacing snack breaks every forty five minutes maintains steady heat production on crisp ascents.",
+            "Leaving dry spare boots and wool socks inside the parked car makes post hike drives cozy.",
+        ),
+        placeholders=(
+            "Winter day hike along [trail_name] requires full traction gear.",
+            "Share emergency return times with [hiker_lead] prior to departure.",
+            "Every hiker commits to turning back by [turnaround_time] sharp.",
+            "Expect brisk wind gusts near [elevation_ft] feet along the ridge.",
+            "Pack at least [water_liters] liters inside insulated sleeves.",
+            "Review forecast notes from [weather_check] the evening before.",
+            "Keep daypack load near [pack_weight] pounds for agile footing.",
+        ),
+        json_fields={
+            "topic": "winter day hike packing",
+            "essentials": ["microspikes", "headlamp", "paper map", "spare mittens"],
+            "cotton_allowed": False,
+            "battery_type": "lithium",
+        },
+    ),
+    _IFTopic(
+        topic_id="tool_coop",
+        subject="organizing a neighborhood tool lending library",
+        noun_phrase="neighborhood tool lending library",
+        sentences=(
+            "Barcoded inventory tags link every drill and ladder cleanly to member checkout records.",
+            "Pegboard outlines behind hanging wrenches show volunteers immediately which tools remain out.",
+            "Battery chargers stay clustered on a dedicated metal bench so packs stay topped up.",
+            "One week loan limits keep high demand pressure washers circulating fairly across households.",
+            "Laminated safety cards tucked inside tool cases remind borrowers about eye and ear protection.",
+            "Quick intake checks verify power cords and blade guards before returning gear to shelves.",
+            "Sliding membership dues let renters and homeowners access costly saws without heavy outlays.",
+            "Weekend open hours match when residents actually tackle home repairs and yard projects.",
+            "Donation drives accept sturdy hand tools while declining unsafe frayed corded machines.",
+            "Repair volunteers host monthly clinics to sharpen mower blades and tighten loose handles.",
+            "Clear late reminder emails encourage prompt returns without harsh punitive fines.",
+            "Seasonal shelves highlight pruning loppers in spring and snow shovels before cold snaps.",
+        ),
+        alt_sentences=(
+            "Shared neighborhood workshops save apartment dwellers precious closet space and redundant purchases.",
+            "Starting small with fifty reliable hand tools builds trust faster than stocking specialty machines.",
+            "Insurance policies and simple liability waivers protect community organizers from costly disputes.",
+            "Partnering with local hardware stores often brings discounted replacement bits and sandpaper.",
+        ),
+        deep_sentences=(
+            "Color coding battery brands on dedicated charger rails prevents volunteers from forcing mismatched packs.",
+            "Weighing fastener kits and blade boxes at return confirms expensive accessories stay intact.",
+            "Mounting heavy miter saws on rolling locking carts protects volunteer backs during busy Saturday shifts.",
+            "Tracking checkout frequency across categories shows coordinators which popular sanders need duplicate units.",
+            "Storing flammable finishing oils inside vented metal cabinets keeps shared community rooms code compliant.",
+            "Printing large clear diagrams of safe table saw stances boosts confidence for cautious beginners.",
+            "Checking extension cord ground prongs during intake spots damaged plugs before borrowers head home.",
+            "Creating short seasonal bundles for gutter cleaning or deck staining simplifies member planning.",
+            "Maintaining a visible waitlist board helps households reserve popular tile cutters weeks in advance.",
+            "Sanitizing shared safety goggles and ear muffs after each loan keeps protective gear welcoming.",
+            "Logging repair parts costs per machine helps stewards decide when aging drills deserve retirement.",
+            "Hosting short tool orientation tours during open hours turns casual visitors into loyal members.",
+            "Labeling storage bins with both text and crisp photos makes reshelving effortless for new volunteers.",
+            "Sharing simple project guides beside checkout counters sparks creative home repairs across the block.",
+        ),
+        placeholders=(
+            "Member desk at [coop_name] processes tool loans on Saturdays.",
+            "Verify current membership status for [member_id] at checkout.",
+            "Inspect cord insulation and safety switch on [tool_sku].",
+            "Return borrowed items clean and dry by [due_date].",
+            "Flag dull blades or missing bits for [steward_name].",
+            "Restock checked drills neatly inside [shelf_bay].",
+            "Next monthly skill share covers [clinic_topic] basics.",
+        ),
+        json_fields={
+            "topic": "neighborhood tool lending library",
+            "loan_days": 7,
+            "intake_checks": ["power cord", "blade guard", "battery charge"],
+            "open_days": ["Wednesday", "Saturday"],
+        },
+    ),
+    _IFTopic(
+        topic_id="solar_microgrid",
+        subject="operating a small community solar battery microgrid",
+        noun_phrase="community solar battery microgrid",
+        sentences=(
+            "Rooftop photovoltaic arrays charge lithium iron phosphate banks across sunny midday peaks.",
+            "Smart inverters hold frequency steady when local loads shift smoothly from grid to island mode.",
+            "Load shedding relays prioritize medical refrigeration and lighting during extended storms.",
+            "Shading audits trim nearby branches so panel strings avoid mismatched current bottlenecks.",
+            "Thermal sensors inside battery cabinets verify cooling fans keep cells within safe bounds.",
+            "Daily telemetry summaries compare solar generation against neighborhood evening demand curves.",
+            "Manual transfer switches give utility lineworkers clear physical isolation during street repairs.",
+            "Keeping reserve state of charge above twenty percent extends battery cycle longevity significantly.",
+            "Annual connector checks confirm rooftop conduits remain weatherproof after summer heat.",
+            "Community dashboards explain peak tariff hours so families run laundry during sunny windows.",
+            "Surge protectors guard inverter boards against nearby summer lightning transients.",
+            "Routine black start drills confirm backup circuits energize smoothly within seconds.",
+        ),
+        alt_sentences=(
+            "Modest community batteries stabilize fragile rural feeders more cheaply than full line rebuilds.",
+            "Clear governance rules decide upfront how stored kilowatts get rationed during multi day outages.",
+            "Right sizing storage for critical circuits avoids overpaying for rarely used surplus capacity.",
+            "Transparent maintenance reserves ensure inverter replacements stay funded ten years later.",
+        ),
+        deep_sentences=(
+            "Verifying balanced charge across battery modules prevents single weak cells from throttling total output.",
+            "Cleaning dusty intake filters on hybrid inverters improves cooling efficiency during hot August peaks.",
+            "Documenting breaker panel schedules inside weatherproof sleeves helps emergency responders isolate feeders safely.",
+            "Monitoring round trip storage efficiency flags rising resistance inside aging busbar lugs early.",
+            "Testing automated alert texts before storm season guarantees on call operators receive outage warnings.",
+            "Washing bird droppings and spring pollen off low tilt arrays restores lost midday harvest quickly.",
+            "Checking ground fault protection logs monthly keeps rooftop string circuits safe after windstorms.",
+            "Coordinating heavy pump schedules around sunny afternoon surpluses lowers evening battery cycling wear.",
+            "Maintaining spare DC fuses and torque wrenches inside the control shed speeds rapid fault recovery.",
+            "Comparing predicted weather irradiance against real generation spots tripped string breakers within hours.",
+            "Training two backup neighborhood operators eliminates single points of failure during holiday travel.",
+            "Posting plain language outage tiers lets residents know exactly when nonessential outlets shed automatically.",
+            "Reviewing annual firmware release notes ensures grid interconnect profiles remain utility compliant.",
+            "Running seasonal thermal camera scans across combiner boxes detects loose terminals before arcing starts.",
+        ),
+        placeholders=(
+            "Microgrid controller at [site_code] monitors bus voltage continuously.",
+            "Escalate inverter fault alarms directly to [operator_name].",
+            "Maintain storm reserve floor at [reserve_pct] percent charge.",
+            "Schedule quarterly islanding transition test on [drill_date].",
+            "Array nameplate output equals [panel_kw] kilowatts under full sun.",
+            "Critical loads on [priority_bus] stay powered during outages.",
+            "Archive hourly generation charts inside [log_channel].",
+        ),
+        json_fields={
+            "topic": "community solar microgrid",
+            "chemistry": "lithium iron phosphate",
+            "reserve_floor_percent": 20,
+            "critical_loads": ["refrigeration", "lighting", "communications"],
+        },
+    ),
+    _IFTopic(
+        topic_id="indoor_herbs",
+        subject="growing culinary herbs on a sunny windowsill",
+        noun_phrase="windowsill culinary herb garden",
+        sentences=(
+            "South facing windows supply the six bright hours basil and thyme need daily.",
+            "Terracotta pots with drainage holes let excess water escape before roots rot.",
+            "Coarse potting mix blended with perlite keeps container soil light and airy.",
+            "Rotating planters a quarter turn weekly prevents stems from leaning sharply toward glass.",
+            "Pinching flower buds off sweet basil redirects plant energy into tender leafy shoots.",
+            "Checking soil moisture with a fingertip stops overwatering on cool cloudy weeks.",
+            "Mint thrives in its own separate pot because vigorous runners crowd slower neighbors.",
+            "Harvesting upper stem tips encourages bushy branching across chives and oregano.",
+            "Pebble trays beneath saucers raise gentle humidity around plants during dry winter heating.",
+            "Diluted organic liquid fertilizer once monthly replenishes nutrients washed from small pots.",
+            "Inspecting leaf undersides early catches tiny aphids before populations spread indoors.",
+            "Keeping foliage slightly back from frosty windowpanes protects leaves during cold nights.",
+        ),
+        alt_sentences=(
+            "Compact LED clip lamps easily rescue dim north apartments during short December days.",
+            "Starting with nursery seedlings skips slow indoor germination for woody herbs like rosemary.",
+            "Grouping thirsty basil away from dry loving sage makes weekly watering routines simpler.",
+            "Fresh homegrown snips cut food waste compared with buying oversized grocery bunches.",
+        ),
+        deep_sentences=(
+            "Snipping woody thyme stems just above healthy leaf nodes encourages dense compact kitchen growth.",
+            "Leaving at least two thirds of foliage intact during harvest keeps small potted plants vigorous.",
+            "Flushing mineral salt crust from terracotta rims every two months protects tender root tips.",
+            "Using room temperature tap water avoids shocking tropical basil roots during chilly January mornings.",
+            "Spacing pots slightly apart allows gentle air circulation that discourages powdery mildew indoors.",
+            "Wiping dusty glass panes inside and out noticeably boosts usable winter light across sills.",
+            "Rooting healthy rosemary or oregano cuttings in clean jars refreshes leggy mature pots cheaply.",
+            "Choosing wide shallow bowls suits spreading creeping thyme far better than narrow deep cups.",
+            "Checking saucers ten minutes after watering ensures standing puddles never drown delicate roots.",
+            "Blending worm castings into fresh top soil restores gentle trace nutrients without burning leaves.",
+            "Starting flat leaf parsley in taller pots accommodates its deep taproot without cramped curling.",
+            "Placing cork trivets underneath damp clay saucers protects painted wood sills from moisture rings.",
+            "Labeling sowing dates on wooden craft sticks reminds cooks when fast cilantro needs replanting.",
+            "Moving sensitive basil back during bitter polar nights prevents blackened frost damaged leaves.",
+        ),
+        placeholders=(
+            "Place terracotta pots along the [window_side] kitchen sill.",
+            "Pinch growing tips on [herb_variety] every ten days.",
+            "Fill clean containers with [soil_mix] and coarse perlite.",
+            "Test soil dampness every [water_day] before adding water.",
+            "Care calendar maintained by [grower_name] tracks feedings.",
+            "Supplement winter daylight to reach [light_hours] hours daily.",
+            "Repot crowded rootballs into [pot_size] inch planters.",
+        ),
+        json_fields={
+            "topic": "windowsill culinary herbs",
+            "sunlight_hours": 6,
+            "beginner_herbs": ["basil", "chives", "mint", "thyme"],
+            "drainage_required": True,
+        },
+    ),
+    _IFTopic(
+        topic_id="kiln_firing",
+        subject="loading and firing a studio ceramics kiln",
+        noun_phrase="studio ceramics kiln firing",
+        sentences=(
+            "Completely bone dry greenware enters bisque firings so trapped moisture never cracks walls.",
+            "Kiln wash brushed neatly onto shelves catches accidental glaze drips during hot cycles.",
+            "Three refractory posts spaced evenly beneath each shelf keep heavy stacks level.",
+            "Witness cones placed near peepholes confirm real heat work across top and bottom zones.",
+            "Leaving fingertip gaps between glazed mugs stops melted silica from fusing rims together.",
+            "Slow initial candling ramps drive off residual atmospheric humidity safely below boiling.",
+            "Overhead exhaust vents pull fumes outside the studio throughout medium and high stages.",
+            "Wiping glaze cleanly off foot rings ensures bowls lift smoothly off shelves after cooling.",
+            "Waiting until kiln interiors drop under two hundred degrees prevents thermal craze cracks.",
+            "Logging peak temperatures and ramp durations helps potters diagnose uneven glaze colors.",
+            "Vacuuming loose clay crumbs from heating element grooves prolongs wire element lifespan.",
+            "Pairing similar height bowls on each tier maximizes usable kiln capacity per firing.",
+        ),
+        alt_sentences=(
+            "Shared studio kilns work best when members sign glaze test tiles before loading production runs.",
+            "Electric kilns deliver predictable oxidation colors while gas kilns unlock smoky reduction finishes.",
+            "Rushing lid opening for eager students ruins more pots than almost any wheel throwing mistake.",
+            "Routine thermocouple checks keep digital controllers aligned with physical witness cones.",
+        ),
+        deep_sentences=(
+            "Grinding stubborn glaze beads off kiln shelves with silicon carbide stones keeps future bases flat.",
+            "Brushing three thin overlapping kiln wash coats prevents flaking chips from dropping onto bowls below.",
+            "Checking soft firebrick lids for loose pins stops fragile brick dust from spotting glossy ware.",
+            "Placing thick sculptural pieces on lower tiers gives trapped steam extra time to escape gently.",
+            "Testing element resistance with a multimeter twice yearly identifies worn coils before slow firings stall.",
+            "Keeping dark welder shade glasses near peepholes protects studio eyes during glowing peak checks.",
+            "Spacing tall pitchers safely away from glowing side elements prevents localized blistering on glazes.",
+            "Verifying relay click patterns during ramp starts catches sticking switches before overfiring occurs.",
+            "Placing catch cookies underneath experimental runny glazes saves pricey cordierite shelves from ruin.",
+            "Allowing slow controlled cooling through quartz inversion avoids subtle hairline cracks in flat plates.",
+            "Posting clear hot kiln warning cones around the room prevents accidental burns during crowded classes.",
+            "Sorting bisque shelves by glaze firing cone eliminates catastrophic low fire meltdowns in high loads.",
+            "Inspecting power cord plugs for warm discoloration catches loose wall outlet contacts early.",
+            "Archiving glaze recipes beside firing graphs helps studio members reproduce favorite celadon tones.",
+        ),
+        placeholders=(
+            "Kiln load schedule in [studio_room] posts every Friday noon.",
+            "Verify shelf post stability with [kiln_tech] prior to firing.",
+            "Program digital controller to reach [cone_target] smoothly.",
+            "Inspect all pieces staged for the [cycle_type] firing.",
+            "Confirm exhaust hood draw via [vent_check] before start.",
+            "Keep lid latched until [cool_time] after peak shutoff.",
+            "Record witness cone bend angles under [batch_id].",
+        ),
+        json_fields={
+            "topic": "studio ceramics kiln firing",
+            "cone_check": "witness cones at peepholes",
+            "safety_steps": ["bone dry check", "wipe foot rings", "run vent"],
+            "open_below_f": 200,
+        },
+    ),
+    _IFTopic(
+        topic_id="weather_station",
+        subject="calibrating a backyard amateur weather station",
+        noun_phrase="backyard amateur weather station",
+        sentences=(
+            "Mounting temperature sensors inside white louvered radiation shields blocks direct solar heating.",
+            "Placing rain gauges well clear of tall trees prevents canopy drip from skewing totals.",
+            "Positioning anemometers on open masts captures steady wind speed free of roof eddies.",
+            "Leveling tipping bucket funnels with a bullseye bubble ensures accurate rainfall counts.",
+            "Comparing barometric pressure readings against nearby airport reports anchors local sea level offsets.",
+            "Inspecting spider webs inside rain funnels monthly prevents clogged drainage tips.",
+            "Grass ground cover below sensors avoids artificial heat spikes radiating off dark asphalt.",
+            "Backup lithium batteries keep wireless transmitters logging overnight through winter storms.",
+            "Checking solar radiation vents after hailstorms confirms plastic louvers stayed intact.",
+            "Archiving minute data locally preserves clean graphs even when home internet drops out.",
+            "Replacing bearings inside spinning wind cups restores responsiveness to light morning breezes.",
+            "Sharing vetted readings with regional hydrology networks improves neighborhood flood awareness.",
+        ),
+        alt_sentences=(
+            "Careful siting matters far more than buying expensive sensors mounted awkwardly near chimneys.",
+            "Simple manual rain cylinders beside automated buckets catch calibration drift within one season.",
+            "Urban backyard readings often run warmer overnight than open rural airport weather fields.",
+            "Consistent metadata notes about nearby tree growth help analysts interpret multi year trends.",
+        ),
+        deep_sentences=(
+            "Pouring a measured syringe of water slowly through tipping buckets checks exact hundredth inch counts.",
+            "Orienting wind vanes squarely toward true geographic north rather than magnetic north eliminates directional bias.",
+            "Checking console clock synchronization keeps five minute observation timestamps aligned with regional networks.",
+            "Wiping fine dust from small photovoltaic charging strips maximizes winter battery voltage across cloudy weeks.",
+            "Inspecting hygrometer filter membranes annually prevents salt spray or pollen from slowing humidity tracking.",
+            "Securing guy wires cleanly around tall aluminum masts dampens wobble that skews peak gust readings.",
+            "Comparing dawn minimum temperatures against an ice water bath verifies thermometer zero point stability.",
+            "Checking coaxial and sensor cables for squirrel chew marks prevents mysterious midday data dropouts.",
+            "Elevating radiation shields roughly five feet above mowed turf matches standard climatology siting rules.",
+            "Recording station elevation accurately from topographic benchmarks anchors local sea level pressure math.",
+            "Tightening stainless hose clamps after winter gales keeps crossarms level through spring squall lines.",
+            "Installing bird spikes gently around funnel rims stops perching sparrows from fouling rain sensors.",
+            "Backing up console memory cards each quarter protects multi year precipitation records from corruption.",
+            "Flagging temporary snow cover around bucket funnels keeps meltwater spikes from mimicking warm rain.",
+        ),
+        placeholders=(
+            "Calibration log for weather station [station_name] updates monthly.",
+            "Anemometer cups sit mounted at [mast_height] feet above turf.",
+            "Adjust sea level pressure against [ref_airport] hourly reports.",
+            "Funnel cleaning completed by [operator_id] after storm fronts.",
+            "Current barometer correction factor equals [offset_hpa] hectopascals.",
+            "Verify tipping bucket level and batteries on [check_date].",
+            "Export daily summary tables directly to [archive_path].",
+        ),
+        json_fields={
+            "topic": "backyard weather station calibration",
+            "surface": "short grass",
+            "sensors": ["thermometer", "tipping rain gauge", "anemometer"],
+            "check_interval_days": 30,
+        },
+    ),
+    _IFTopic(
+        topic_id="ferry_etiquette",
+        subject="boarding a regional commuter ferry smoothly",
+        noun_phrase="regional commuter ferry crossing",
+        sentences=(
+            "Arriving ten minutes before departure leaves time to scan passes and settle calmly.",
+            "Allowing arriving passengers and cyclists to disembark first clears gangways rapidly.",
+            "Parking bicycles along designated deck racks keeps main walkways open for strollers.",
+            "Keeping phone calls brief or stepping onto outer decks preserves quiet indoor cabins.",
+            "Stowing backpacks under bench seats frees neighboring spots during busy morning crossings.",
+            "Listening closely to crew announcements helps travelers prepare for rough harbor wakes.",
+            "Holding railings firmly while climbing exterior stairs prevents slips on sea spray.",
+            "Disposing coffee cups inside sorted bins keeps wind from blowing litter overboard.",
+            "Closing heavy weather doors snugly behind you blocks chilly gusts from indoor riders.",
+            "Checking evening return timetables avoids long waits at exposed terminal piers.",
+            "Yielding accessible main deck seating helps older passengers stay balanced underway.",
+            "Following crew hand signals during vehicle loading speeds dock turnarounds for everyone.",
+        ),
+        alt_sentences=(
+            "Waterfront commuters value ferries for predictable schedules immune to highway gridlock.",
+            "Clear deck signage reduces confusion for first time weekend visitors carrying bulky luggage.",
+            "Covered waiting shelters make winter crossings far more inviting for regular riders.",
+            "Integrated transit cards simplify transferring directly from ferry docks onto local buses.",
+        ),
+        deep_sentences=(
+            "Having transit passes out before reaching ticket turnstiles keeps morning boarding queues moving briskly.",
+            "Stepping smoothly off gangway aprons onto open foredecks avoids bottlenecks near entry ramps.",
+            "Checking marine fog advisories on mobile alerts warns commuters early about slower harbor crossings.",
+            "Wearing muted headphones during podcasts or video calls maintains peaceful reading spaces indoors.",
+            "Securing folded strollers beside marked bulkhead straps keeps center aisles unobstructed during swells.",
+            "Waiting for crew members to latch safety chains before approaching bow rails ensures safe docking.",
+            "Sharing long cafeteria tables politely during rush hour lets solo riders enjoy comfortable seating.",
+            "Clearing damp raincoats and umbrellas off empty cushions keeps benches dry for later arrivals.",
+            "Noting lifejacket storage cabinets during occasional crossings builds calm readiness for emergencies.",
+            "Walking bicycles steadily across wet steel ramps prevents sudden tire slips near terminal gates.",
+            "Bringing reusable travel mugs cuts single use cup waste across busy commuter galley counters.",
+            "Moving smoothly toward exit doors only after vessels tie securely avoids crowding narrow stairwells.",
+            "Reporting spilled drinks promptly to deck stewards prevents hazardous slick spots in indoor cabins.",
+            "Allowing extra buffer minutes on windy holiday Fridays ensures relaxed connections to connecting trains.",
+        ),
+        placeholders=(
+            "Commuter guidelines for the [route_name] crossing apply daily.",
+            "Board promptly at [terminal_pier] ten minutes ahead of sailing.",
+            "Morning express vessel departs at [departure_time] sharp.",
+            "Secure commuter bicycles along [bike_deck] using provided straps.",
+            "Notify [crew_contact] immediately regarding accessibility needs.",
+            "Tap transit cards for [fare_zone] before crossing the gate.",
+            "Last weekday evening ferry leaves at [return_boat].",
+        ),
+        json_fields={
+            "topic": "commuter ferry etiquette",
+            "arrive_early_minutes": 10,
+            "courtesies": ["disembark first", "stow bags", "quiet cabin"],
+            "bike_racks_provided": True,
+        },
+    ),
+    _IFTopic(
+        topic_id="seed_archive",
+        subject="cataloging a community heirloom seed archive",
+        noun_phrase="community heirloom seed archive",
+        sentences=(
+            "Harvesting fully ripened pods during dry weather ensures strong embryo viability.",
+            "Drying cleaned seeds on labeled coffee filters prevents mold inside airtight jars.",
+            "Silica desiccant packets inside glass containers absorb stray moisture during humid summers.",
+            "Recording harvest year and garden location keeps regional adaptation lineages transparent.",
+            "Cool dark pantry shelves preserve germination rates far better than warm sunny counters.",
+            "Testing ten sample seeds on damp paper towels checks viability each late winter.",
+            "Keeping open pollinated squash varieties spaced apart prevents unintended cross pollination.",
+            "Envelopes stamped with sowing depth and spacing help beginner borrowers succeed quickly.",
+            "Returning fresh seed from thriving plants replenishes rare varieties for future neighbors.",
+            "Screening dried chaff through nested kitchen sieves separates clean kernels efficiently.",
+            "Digital inventory sheets highlight low stock cultivars needing priority grow outs.",
+            "Small batch envelopes prevent hoarding so more households sample unusual regional beans.",
+        ),
+        alt_sentences=(
+            "Local seed libraries protect flavor diversity rarely found inside commercial garden centers.",
+            "Simple crops like peas and lettuce make ideal starter varieties for first time savers.",
+            "Clear germination test dates keep community drawers trustworthy from year to year.",
+            "Autumn harvest workshops pair experienced savers with curious neighbors learning wet fermentation.",
+        ),
+        deep_sentences=(
+            "Fermenting tomato pulp in labeled glass jars dissolves gelatinous coats and kills surface pathogens.",
+            "Freezing thoroughly dried bean lots for seventy two hours halts hidden weevil larvae before storage.",
+            "Sorting accession folders by botanical family helps coordinators prevent accidental cross pollination risks.",
+            "Writing indelible pencil backup tags protects drawer labels if damp basement air smudges printer ink.",
+            "Checking relative humidity gauges inside archive cabinets verifies storage air stays safely crisp.",
+            "Weighing thousand seed samples quickly estimates packet counts without tedious hand counting.",
+            "Recording days to maturity beside regional flavor notes helps short season gardeners pick winners.",
+            "Cleaning winnowing trays thoroughly between varieties stops stray lettuce seeds from contaminating lots.",
+            "Auditing older seed envelopes each February retires low vigor stock before spring checkout rushes.",
+            "Using glassine inner liners protects oily herb seeds from sticking inside ordinary paper packets.",
+            "Tracking isolation distances on grower intake forms strengthens genetic purity across rare corn lines.",
+            "Sharing simple blossom bagging guides equips home volunteers to save true to type peppers.",
+            "Rotating fresh silica gel beads through a warm oven restores crisp drying capacity cheaply.",
+            "Hosting spring checkout mornings builds lively conversation around regional culinary heritage crops.",
+        ),
+        placeholders=(
+            "Catalog entries for [archive_name] follow standard harvest tags.",
+            "Verify dry weight and germination rate for [cultivar_id].",
+            "Seed lot contributed by [grower_name] after autumn curing.",
+            "Stamp [harvest_year] clearly across every paper packet.",
+            "Store sealed glass jars inside cabinet [jar_location].",
+            "Winter paper towel test measured [germ_pct] percent sprouting.",
+            "Print planting depth of [sow_depth] inches on checkout cards.",
+        ),
+        json_fields={
+            "topic": "community seed archive",
+            "storage": "cool dark airtight glass",
+            "starter_crops": ["peas", "beans", "lettuce", "tomatoes"],
+            "viability_test_sample": 10,
+        },
+    ),
+    _IFTopic(
+        topic_id="canoe_restoration",
+        subject="restoring a classic wood and canvas canoe",
+        noun_phrase="wood and canvas canoe restoration",
+        sentences=(
+            "Removing brittle cracked canvas exposes cedar ribs and planking for careful inspection.",
+            "Steaming fresh white cedar strips inside a simple box lets replacement ribs bend cleanly.",
+            "Brass tacks clenched smoothly over a backing iron hold new planking snug against ribs.",
+            "Sanding interior varnish lightly prepares seasoned wood for fresh marine spar coats.",
+            "Stretching heavy cotton duck tightly over the hull removes wrinkles before tacking gunwales.",
+            "Rubbing traditional silica filler paste into canvas weave creates a smooth waterproof skin.",
+            "Curing filled hulls for several warm weeks ensures finish enamel bonds without blistering.",
+            "Ash thwarts and woven cane seats add crisp rigidity along the central cockpit beam.",
+            "Three thin coats of marine enamel protect outer hulls against rocky river landings.",
+            "Checking stem tips carefully catches hidden rot where rainwater often lingers.",
+            "Storing finished canoes upside down on padded racks prevents hull twist over winter.",
+            "Labeling removed brass hardware in small jars simplifies accurate reassembly months later.",
+        ),
+        alt_sentences=(
+            "Patient workshop prep takes longer than painting yet determines how gracefully hulls age.",
+            "Many paddlers cherish wood canvas boats because quiet hulls glide smoothly across glassy lakes.",
+            "Rebuilding an existing vintage frame preserves skilled historic joinery at modest material cost.",
+            "Simple fiberglass cloth repairs sometimes add weight while traditional canvas remains easily renewable.",
+        ),
+        deep_sentences=(
+            "Measuring hull rocker and beam width before stripping prevents subtle distortion while ribs stay loose.",
+            "Replacing split inwales with clear straight grained spruce restores crisp longitudinal stiffness along rails.",
+            "Scarfing new gunwale tips at a twelve to one slope creates clean invisible waterproof joints.",
+            "Checking brass stem bands for bent screw holes ensures tight alignment along rocky bow curves.",
+            "Wiping raw cedar interiors with boiled linseed oil nourishes dry vintage fibers before varnishing.",
+            "Clamping temporary spreader bars across gunwales holds graceful beam symmetry during canvas stretching.",
+            "Sanding cured canvas filler lightly with fine grit paper builds a satin glasslike hull finish.",
+            "Bedding deck screws and keel bolts in flexible marine sealant stops capillary rot along seams.",
+            "Soaking natural strand cane briefly in warm water lets hand woven seats tighten drum taut overnight.",
+            "Adding thin sacrificial outer ash keel strips shields tender painted hulls on gravelly portages.",
+            "Priming filled canvas with flat marine undercoat highlights tiny pinholes needing touchup glazing.",
+            "Matching replacement cedar planking thickness carefully avoids unsightly ridges beneath taut cotton cloth.",
+            "Photographing original builder serial numbers stamped on stems preserves valuable craft provenance.",
+            "Weighing finished boats on shop scales confirms light trim handling for solo shoulder carries.",
+        ),
+        placeholders=(
+            "Restoration log for wooden canoe [boat_name] tracks hull repairs.",
+            "Confirm steam bent rib fitment with [builder_name].",
+            "Order unbleached cotton duck rated at [canvas_oz] ounces.",
+            "Allow hull filler to cure for [cure_weeks] weeks indoors.",
+            "Finish outer hull with three thin coats of [paint_color].",
+            "Replace [rib_count] cracked ribs along the midship section.",
+            "Target calm lake trials ahead of [launch_date].",
+        ),
+        json_fields={
+            "topic": "wood canvas canoe restoration",
+            "hull_woods": ["white cedar", "ash"],
+            "finish_coats": 3,
+            "storage": "upside down on padded racks",
+        },
+    ),
+    _IFTopic(
+        topic_id="beeswax_candles",
+        subject="making hand dipped beeswax taper candles",
+        noun_phrase="hand dipped beeswax taper candle craft",
+        sentences=(
+            "Filtering raw cappings wax through fine cheesecloth removes stray hive specks cleanly.",
+            "Melting wax inside a dedicated water bath prevents overheating and preserves honey aroma.",
+            "Braided square cotton wicks match beeswax viscosity so tapers burn evenly without dripping.",
+            "Holding molten dipping vats near one hundred sixty degrees builds smooth uniform coats.",
+            "Pausing briefly between dips lets each thin layer cool before adding the next pass.",
+            "Trimming thickened wax drips from bottom tips keeps finished pairs straight and balanced.",
+            "Dipping pairs connected over wooden frames speeds production and produces matching dinner tapers.",
+            "Hanging finished candles vertically overnight lets cores harden completely without bending.",
+            "Warming metal dipping cans slowly avoids trapped air bubbles along smooth outer walls.",
+            "Cutting wicks to one quarter inch before lighting ensures a steady smoke free flame.",
+            "Draft free tables keep tall tapers burning cleanly without tunneling down one side.",
+            "Wrapping cured candles in kraft paper protects delicate surfaces during pantry storage.",
+        ),
+        alt_sentences=(
+            "Pure beeswax burns brighter and slower than paraffin while requiring zero artificial fragrance.",
+            "Dedicated thrift shop pots keep sticky wax residue completely away from everyday cooking pans.",
+            "Natural white bloom appears gradually on pure beeswax and buffs away effortlessly with cloth.",
+            "Small batch dipping sessions make pleasant winter afternoon crafts for patient small groups.",
+        ),
+        deep_sentences=(
+            "Tying small brass washers to bottom wick ends keeps slender tapers hanging plumb during early passes.",
+            "Checking digital probe thermometers every fifteen minutes keeps molten vats from scorching honey notes.",
+            "Covering worktables with heavy kraft rolls simplifies cleanup when stray wax droplets harden quickly.",
+            "Topping off dipping tanks with prewarmed reserve wax preserves full candle height across long batches.",
+            "Submerging wicks steadily without jerky ripples avoids trapped air collars along slender shoulders.",
+            "Testing wick gauge on a trial burn verifies a clean dry wax pool without smoking soot.",
+            "Spacing cooling racks away from chilly exterior doors prevents sudden surface cracking on fresh layers.",
+            "Rolling warm candle bases gently across a heated iron plate levels bottoms for snug brass holders.",
+            "Blending light cappings wax with darker brood comb wax creates rich amber seasonal gradients.",
+            "Labeling storage cartons with batch date and wick size makes future reorders completely repeatable.",
+            "Never pouring leftover molten wax down kitchen drains prevents costly solid plumbing blockages.",
+            "Allowing newly dipped tapers to cure forty eight hours yields noticeably longer steady burn times.",
+            "Storing finished beeswax flat in cool dark cupboards keeps golden honey scents vibrant for months.",
+            "Pairing tall tapers with simple drip catchers protects polished dining linens during breezy dinners.",
+        ),
+        placeholders=(
+            "Dipping batch [batch_code] uses filtered local apiary wax.",
+            "Temperature checks monitored by [maker_name] during dipping.",
+            "Hold melted wax steady near [vat_temp] degrees Fahrenheit.",
+            "Cut braided cotton spool [wick_size] to sixteen inch lengths.",
+            "Complete [dip_count] calm passes to reach standard taper width.",
+            "Pack wrapped pairs into storage boxes after [cure_day].",
+            "Trim base edges flat for [candle_len] inch dinner tapers.",
+        ),
+        json_fields={
+            "topic": "hand dipped beeswax tapers",
+            "vat_temp_f": 160,
+            "wick_type": "square braided cotton",
+            "trim_wick_inches": 0.25,
+        },
+    ),
+    _IFTopic(
+        topic_id="train_timetable",
+        subject="coordinating a regional commuter rail timetable",
+        noun_phrase="regional commuter rail timetable",
+        sentences=(
+            "Clockface departures at predictable minute marks help daily riders memorize schedules effortlessly.",
+            "Matched bus arrivals at suburban stations cut transfer waits down to five calm minutes.",
+            "Short schedule recovery buffers absorb minor door delays without cascading into late trains.",
+            "Express skips serve distant towns quickly while local stops preserve frequent inner service.",
+            "Single track passing sidings dictate tight timing symmetry between northbound and southbound runs.",
+            "Clear platform audio boards show car crowding levels so passengers spread evenly along trains.",
+            "Dedicated turnback tracks at terminal hubs keep delayed arrivals from blocking outgoing departures.",
+            "Off peak maintenance windows give track crews safe daylight hours for signal inspections.",
+            "Consistent weekend frequencies encourage recreational riders to leave personal cars parked at home.",
+            "Real time departure feeds let commuters check platform numbers before stepping onto concourses.",
+            "Simple fare zones speed ticket inspections across bustling multi city rail corridors.",
+            "Seasonal timetable reviews incorporate ridership counts to refine peak carriage lengths.",
+        ),
+        alt_sentences=(
+            "Reliable on time performance builds deeper commuter loyalty than slightly faster peak speeds.",
+            "Pulsed regional hubs let passengers switch smoothly between branch lines without long waits.",
+            "Coordinating freight windows overnight keeps daytime passenger punctuality consistently high.",
+            "Clear graphic route maps printed on station pillars help occasional travelers navigate rapidly.",
+        ),
+        deep_sentences=(
+            "Auditing dwell times at busy downtown stops identifies doors needing wider platform queuing zones.",
+            "Aligning crew shift relief points with major interchange hubs eliminates mid route staffing delays.",
+            "Publishing stringline distance time charts lets dispatchers spot tight junction conflicts at a glance.",
+            "Reserving midday layover sidings near central terminals lets extra rush hour trains deploy smoothly.",
+            "Coordinating seasonal leaf fall adhesion schedules prevents slippery autumn rails from eroding reliability.",
+            "Integrating bicycle car placement diagrams onto digital screens speeds smooth boarding for cyclists.",
+            "Testing fallback shuttle plans before weekend track closures keeps regular commuters informed early.",
+            "Balancing express overtaking loops prevents slow local trains from sitting idly at suburban platforms.",
+            "Synchronizing ticket machine clocks with dispatch control ensures accurate transfer window validation.",
+            "Grouping minor station stop adjustments into twice yearly timetable updates reduces rider confusion.",
+            "Tracking ninety fifth percentile trip times flags bottlenecks hidden by clean average punctuality scores.",
+            "Designing consistent platform assignments lets habitual morning riders walk straight to preferred doors.",
+            "Coordinating late evening last train departures with theater districts boosts off peak farebox recovery.",
+            "Collecting station agent delay notes weekly surfaces recurring gate or signal glitches rapidly.",
+        ),
+        placeholders=(
+            "Clockface timetable draft for [line_name] starts next quarter.",
+            "Review passing siding windows with [planner_id] before release.",
+            "Peak trains depart every [headway_min] minutes on the hour.",
+            "Timed bus connections meet arrivals at [hub_station].",
+            "Include [buffer_min] minutes of recovery margin before terminal.",
+            "Publish updated pocket guides ahead of [effective_date].",
+            "Assign [car_count] coaches to morning express departures.",
+        ),
+        json_fields={
+            "topic": "regional rail timetable",
+            "clockface_headway_minutes": 15,
+            "priorities": ["punctuality", "timed transfers", "recovery buffers"],
+            "real_time_feed": True,
+        },
+    ),
+    _IFTopic(
+        topic_id="civic_composting",
+        subject="managing a neighborhood drop off composting hub",
+        noun_phrase="neighborhood drop off composting hub",
+        sentences=(
+            "Balancing wet vegetable scraps with dry wood shavings keeps aerated bins smelling earthy.",
+            "Three bay wooden systems rotate fresh inputs cleanly into active heating and curing stages.",
+            "Long stem thermometers verify core temperatures climb high enough to neutralize weed seeds.",
+            "Locking hardware cloth liners along bin bases blocks burrowing rodents from entering bays.",
+            "Clear photo signs at drop off totes show members which scraps belong inside bins.",
+            "Chopping fibrous corn cobs and melons speeds microbial breakdown across every turning cycle.",
+            "Turning piles weekly introduces oxygen pockets that prevent sour anaerobic odors.",
+            "Checking moisture by squeezing a handful confirms mixes feel damp like wrung sponges.",
+            "Screened finished compost returns dark crumbly soil amendment back to participating families.",
+            "Weighing weekly drop offs lets coordinators track tons diverted from municipal landfills.",
+            "Covered brown bins beside intake scales keep dry sawdust ready during rainy weeks.",
+            "Short orientation chats onboard new neighbors quickly and prevent plastic stickers entering bays.",
+        ),
+        alt_sentences=(
+            "Local drop off hubs slash collection truck mileage by processing organics within walking distance.",
+            "Consistent carbon supply from nearby woodshops matters more than fancy rotating tumblers.",
+            "Visible finished compost giveaway days keep volunteers motivated throughout cold winter months.",
+            "Simple volunteer shift rosters prevent burnout by sharing weekly pile turning across teams.",
+        ),
+        deep_sentences=(
+            "Aerating compacted bottom corners with sturdy pitchforks revives sluggish heating after heavy spring rains.",
+            "Keeping dedicated wash stations stocked with scrub brushes helps members rinse collection buckets cleanly.",
+            "Capping every freshly added food bucket with four inches of dry sawdust locks away fruit fly scents.",
+            "Checking curing bay temperatures confirms mature piles have cooled near ambient air before screening.",
+            "Storing wooden sifting frames on raised hooks keeps wire mesh dry and taut between harvest days.",
+            "Separating woody brush twigs for shredder days stops bulky sticks from jamming hand turned bays.",
+            "Logging moisture adjustments alongside weekly probe charts trains new captains to read microbial balance.",
+            "Installing durable hinged lids on intake bins shields food scraps from raccoons and urban crows.",
+            "Testing finished humus with quick radish seed jars confirms compost is mature and plant safe.",
+            "Maintaining clear pathway mulch around turning zones prevents muddy ruts during soggy autumn shifts.",
+            "Posting monthly diversion totals on neighborhood bulletin boards celebrates collective waste reduction wins.",
+            "Checking thermometer calibration in boiling water twice yearly keeps pathogen reduction records trustworthy.",
+            "Swapping worn cotton work gloves regularly protects volunteer hands while handling rough wood chips.",
+            "Coordinating surplus cured compost deliveries to school gardens builds strong civic partnerships nearby.",
+        ),
+        placeholders=(
+            "Drop off totes at [hub_name] accept fruit and coffee scraps.",
+            "Log core bay temperatures with [site_captain] every Sunday.",
+            "Turn active pile inside [bay_number] and add two buckets sawdust.",
+            "Probe reading reached [core_temp] degrees at center depth.",
+            "Sift cured compost for member pickup on [shift_date].",
+            "Restock dry browns using [carbon_source] from partner shops.",
+            "Weekly scale sheet logged [diverted_lbs] pounds diverted.",
+        ),
+        json_fields={
+            "topic": "neighborhood composting hub",
+            "bay_count": 3,
+            "inputs": ["vegetable scraps", "coffee grounds", "wood shavings"],
+            "weekly_turning": True,
+        },
+    ),
+)
+
+
+def _pick_absent_forbidden(response: str, rng: random.Random, count: int) -> list[str]:
+    """Select `count` distinct forbidden words verified absent from `response`."""
+    candidates = [w for w in _IF_FORBIDDEN_POOL if re.search(rf"\b{re.escape(w)}\b", response, re.IGNORECASE) is None]
+    return rng.sample(candidates, min(count, len(candidates)))
+
+
+def _pick_present_keywords(response: str, rng: random.Random, count: int) -> list[str]:
+    """Select `count` distinct substantive words (>= 5 letters) present in `response`."""
+    words = list(
+        dict.fromkeys(
+            m.group(0).lower()
+            for m in ASCII_WORD_RE.finditer(response)
+            if len(m.group(0)) >= 5 and m.group(0).lower() not in _IF_STOPWORDS
+        )
+    )
+    return rng.sample(words, min(count, len(words)))
+
+
+def _sample_if_context(rng: random.Random) -> _IFContext:
+    """Sample a rich, natural operational context orthogonal to `_IF_TOPICS`."""
+    return _IFContext(
+        org=rng.choice(_IF_ORGS),
+        city=rng.choice(_IF_CITIES),
+        audience=rng.choice(_IF_AUDIENCES),
+        season=rng.choice(_IF_SEASONS),
+        framing=rng.choice(_IF_FRAMINGS),
+        focus=rng.choice(_IF_FOCUSES),
+    )
+
+
+def _if_topic_sentences(topic: _IFTopic, ctx: _IFContext, rng: random.Random) -> list[str]:
+    """Return 32 distinct, zero-comma, 100% single-topic sentences anchored to `topic` and `ctx`."""
+    lead_a = (
+        f"This {ctx.framing} prepares {ctx.audience} at {ctx.org} in {ctx.city} for "
+        f"{topic.subject} with emphasis on {ctx.focus} during {ctx.season}."
+    )
+    lead_b = (
+        f"Teams supporting the {topic.noun_phrase} for {ctx.org} review {ctx.focus} milestones "
+        f"throughout {ctx.season} so {ctx.audience} in {ctx.city} follow consistent practices."
+    )
+    body_pool = [*topic.sentences, *topic.alt_sentences, *topic.deep_sentences]
+    rng.shuffle(body_pool)
+    mid = min(14, len(body_pool))
+    return [lead_a, *body_pool[:mid], lead_b, *body_pool[mid:]]
+
+
+def _if_topic_placeholders(topic: _IFTopic, ctx: _IFContext, rng: random.Random) -> list[str]:
+    """Return 12 coherent, single-topic placeholder lines for `topic` and `ctx`."""
+    extras = [
+        f"Coordinate {ctx.season} plans for the {topic.noun_phrase} at {ctx.org} with [lead_contact].",
+        f"File {ctx.city} audit logs covering {ctx.focus} for the {topic.noun_phrase} under [record_id].",
+        f"Brief {ctx.audience} on {topic.subject} using checklist edition [guide_rev].",
+        f"Confirm seasonal inventory counts for the {topic.noun_phrase} ahead of [cutoff_date].",
+        f"Send follow up reports on {ctx.focus} for {ctx.org} directly to [team_inbox].",
+    ]
+    pool = [*topic.placeholders, *extras]
+    rng.shuffle(pool)
+    return pool
+
+
+def _if_prompt_opening(
+    topic: _IFTopic,
+    ctx: _IFContext,
+    tier: Literal["short", "medium", "long"],
+    rng: random.Random,
+) -> str:
+    """Render one varied, natural prompt opening reflecting `topic`, `ctx`, and requested length tier."""
+    if tier == "long":
+        adj = rng.choice(("comprehensive full length", "in depth comprehensive", "thorough long form", "complete detailed"))
+    elif tier == "medium":
+        adj = rng.choice(("detailed", "thorough", "extended", "well rounded"))
+    else:
+        adj = rng.choice(("concise", "practical", "clear", "focused"))
+    tpl = rng.randrange(8)
+    if tpl == 0:
+        return (
+            f"Write a {adj} {ctx.framing} on {topic.subject} for {ctx.audience} at {ctx.org} in {ctx.city} "
+            f"ahead of {ctx.season}, emphasizing {ctx.focus}."
+        )
+    if tpl == 1:
+        return (
+            f"Prepare a {adj} {ctx.framing} covering {topic.subject} tailored to {ctx.audience} with {ctx.org} "
+            f"({ctx.city}, {ctx.season}) focusing on {ctx.focus}."
+        )
+    if tpl == 2:
+        return (
+            f"Draft a {adj} {ctx.framing} for {ctx.org} in {ctx.city} helping {ctx.audience} handle {ctx.focus} "
+            f"when {topic.subject} during {ctx.season}."
+        )
+    if tpl == 3:
+        return (
+            f"Create a {adj} {ctx.framing} about {topic.subject} aimed at {ctx.audience} supporting {ctx.org} "
+            f"in {ctx.city} for {ctx.season}, highlighting {ctx.focus}."
+        )
+    if tpl == 4:
+        return (
+            f"For {ctx.org} ({ctx.city}), compose a {adj} {ctx.framing} guiding {ctx.audience} on {topic.subject} "
+            f"with attention to {ctx.focus} this {ctx.season}."
+        )
+    if tpl == 5:
+        return (
+            f"As {ctx.season} approaches in {ctx.city}, write a {adj} {ctx.framing} for {ctx.audience} at {ctx.org} "
+            f"explaining {topic.subject} and {ctx.focus}."
+        )
+    if tpl == 6:
+        return (
+            f"Outline a {adj} {ctx.framing} on {ctx.focus} for the {topic.noun_phrase} at {ctx.org} in {ctx.city}, "
+            f"written for {ctx.audience} during {ctx.season}."
+        )
+    return (
+        f"Produce a {adj} {ctx.framing} addressing {topic.subject} for {ctx.org} in {ctx.city} so {ctx.audience} "
+        f"can manage {ctx.focus} throughout {ctx.season}."
+    )
+
+
+def _pick_if_length_tier(rng: random.Random) -> tuple[Literal["short", "medium", "long"], int]:
+    """Sample length tier matching ~80% <=256 tok, ~15% 257-448 tok, ~5% >448 tok."""
+    roll = rng.randrange(100)
+    if roll < 80:
+        return "short", 384
+    if roll < 95:
+        return "medium", 512
+    return "long", 768
+
+
+def _tier_sent_count(
+    tier: Literal["short", "medium", "long"],
+    rng: random.Random,
+    *,
+    all_caps: bool = False,
+) -> int:
+    """Select single-topic sentence count targeting <=256 (short), 257-448 (medium), or >448 (long) tokens."""
+    if all_caps:
+        if tier == "short":
+            return rng.randint(2, 4)
+        if tier == "medium":
+            return rng.randint(8, 10)
+        return rng.randint(13, 15)
+    if tier == "short":
+        return rng.randint(4, 7)
+    if tier == "medium":
+        return rng.randint(16, 20)
+    return rng.randint(27, 30)
+
+
+def _maybe_append_if_combos(  # noqa: PLR0912, PLR0913, PLR0917
+    rng: random.Random,
+    response: str,
+    instructions: list[str],
+    checks: list[tuple[str, dict[str, JsonValue]]],
+    *,
+    allow_no_comma: bool = True,
+    allow_forb: bool = True,
+    allow_exist: bool = True,
+    allow_word_bound: bool = False,
+    allow_sent_bound: bool = False,
+    allow_letter_freq: bool = False,
+    allow_highlights: bool = False,
+) -> str:
+    """Attach 1-2 compatible secondary constraints safely (text mutations before observational counts)."""
+    existing_ids = {iid for iid, _ in checks}
+    pool: list[str] = []
+    if allow_no_comma and "punctuation:no_comma" not in existing_ids:
+        pool.append("no_comma")
+    if allow_highlights and "detectable_format:number_highlighted_sections" not in existing_ids:
+        pool.append("highlights")
+    if allow_forb and "keywords:forbidden_words" not in existing_ids:
+        pool.append("forb")
+    if allow_exist and "keywords:existence" not in existing_ids:
+        pool.append("exist")
+    if allow_word_bound and "length_constraints:number_words" not in existing_ids:
+        pool.append("words")
+    if allow_sent_bound and "length_constraints:number_sentences" not in existing_ids:
+        pool.append("sents")
+    if allow_letter_freq and "keywords:letter_frequency" not in existing_ids:
+        pool.append("letter")
+    if not pool:
+        return response
+
+    n_extra = min(len(pool), rng.choice((1, 1, 2)))
+    chosen = rng.sample(pool, n_extra)
+    out = response
+
+    # Phase 1: text-mutating constraints first.
+    if "no_comma" in chosen:
+        out = out.replace(",", "")
+        instructions.append(
+            rng.choice(
+                (
+                    "Do not use any commas in your response.",
+                    "Avoid using commas anywhere in your answer.",
+                    "Write the entire reply without any commas.",
+                )
+            )
+        )
+        checks.append(("punctuation:no_comma", {}))
+    if "highlights" in chosen:
+        # Highlight 2 distinct mid-sentence words (never at start of a line so bullet regex is unaffected).
+        cand_words = _pick_present_keywords(out, rng, 6)
+        hl_done = 0
+        for cw in cand_words:
+            if hl_done >= 2:
+                break
+            patched, n_sub = re.subn(rf"(?<= )({re.escape(cw)})(?= )", r"*\1*", out, count=1)
+            if n_sub == 1:
+                out = patched
+                hl_done += 1
+        if hl_done >= 1:
+            instructions.append(
+                f"Highlight at least {hl_done} key terms using markdown italics like *term*."
+            )
+            checks.append(("detectable_format:number_highlighted_sections", {"num_highlights": hl_done}))
+
+    # Phase 2: purely observational constraints measured on final `out`.
+    if "forb" in chosen:
+        forb = _pick_absent_forbidden(out, rng, rng.randint(2, 3))
+        forb_txt = ", ".join(f'"{w}"' for w in forb)
+        instructions.append(
+            rng.choice(
+                (
+                    f"Do not include the words {forb_txt}.",
+                    f"Avoid using the forbidden words {forb_txt}.",
+                    f"Make sure none of these words appear: {forb_txt}.",
+                )
+            )
+        )
+        checks.append(("keywords:forbidden_words", {"forbidden_words": list(forb)}))
+    if "exist" in chosen:
+        kws = _pick_present_keywords(out, rng, rng.randint(2, 3))
+        if kws:
+            kws_txt = ", ".join(f'"{w}"' for w in kws)
+            instructions.append(
+                rng.choice(
+                    (
+                        f"Include the keywords {kws_txt}.",
+                        f"Your answer must contain the terms {kws_txt}.",
+                        f"Be sure to mention {kws_txt}.",
+                    )
+                )
+            )
+            checks.append(("keywords:existence", {"keywords": list(kws)}))
+    if "words" in chosen:
+        wc = len(WORD_RE.findall(out))
+        if rng.random() < 0.5 and wc >= 25:
+            target = max(15, wc - rng.randint(0, 8))
+            instructions.append(f"Write at least {target} words.")
+            checks.append(("length_constraints:number_words", {"num_words": target, "relation": "at least"}))
+        else:
+            target = wc + rng.randint(6, 24)
+            instructions.append(f"Keep your response to less than {target} words.")
+            checks.append(("length_constraints:number_words", {"num_words": target, "relation": "less than"}))
+    if "sents" in chosen:
+        sc = count_sentences(out)
+        if rng.random() < 0.5 and sc >= 3:
+            target_s = max(2, sc - rng.randint(0, 1))
+            instructions.append(f"Include at least {target_s} sentences.")
+            checks.append(("length_constraints:number_sentences", {"num_sentences": target_s, "relation": "at least"}))
+        else:
+            target_s = sc + rng.randint(1, 3)
+            instructions.append(f"Use less than {target_s} sentences.")
+            checks.append(("length_constraints:number_sentences", {"num_sentences": target_s, "relation": "less than"}))
+    if "letter" in chosen:
+        ltr = rng.choice("bcdfghklmnprstvw")
+        cnt = out.lower().count(ltr)
+        if cnt >= 3 and rng.random() < 0.5:
+            target_l = max(2, cnt - rng.randint(0, 2))
+            instructions.append(f'Ensure the letter "{ltr}" appears at least {target_l} times.')
+            checks.append(
+                ("keywords:letter_frequency", {"letter": ltr, "let_frequency": target_l, "let_relation": "at least"})
+            )
+        else:
+            target_l = cnt + rng.randint(1, 4)
+            instructions.append(f'Keep the letter "{ltr}" to less than {target_l} occurrences.')
+            checks.append(
+                ("keywords:letter_frequency", {"letter": ltr, "let_frequency": target_l, "let_relation": "less than"})
+            )
+    return out
+
+
+def _finalize_if_canon(cat: VerifiedIFCategory, sub_tag: str, topic_id: str, tier: str, prompt: str) -> str:
+    p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
+    return f"vif:{cat}:{sub_tag}:{topic_id}:{tier}:{p_digest}"
+
+
+def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
+    cat: VerifiedIFCategory,
+    rng: random.Random,
+) -> tuple[str, str, list[tuple[str, dict[str, JsonValue]]], str, int, str]:
+    """Build `(prompt, response, checks, canon, max_new_tokens, topic_id)` for one verified IF category."""
+    topic = rng.choice(_IF_TOPICS)
+    ctx = _sample_if_context(rng)
+    tier, max_toks = _pick_if_length_tier(rng)
+    sents = _if_topic_sentences(topic, ctx, rng)
+    opening = _if_prompt_opening(topic, ctx, tier, rng)
+    add_combo = rng.random() < 0.55
+    instructions: list[str] = []
+    checks: list[tuple[str, dict[str, JsonValue]]] = []
+
+    if cat == "combo":
+        if rng.random() < 0.5:
+            # Dual outputs separated by `******` using disjoint halves of the SAME topic.
+            case_mode = rng.randrange(4) if add_combo else -1
+            is_upper = case_mode == 1
+            if is_upper:
+                if tier == "short":
+                    n_a, n_b = rng.randint(1, 2), rng.randint(1, 2)
+                elif tier == "medium":
+                    n_a, n_b = rng.randint(4, 5), rng.randint(4, 5)
+                else:
+                    n_a, n_b = rng.randint(6, 7), rng.randint(6, 7)
+            elif tier == "short":
+                n_a = rng.randint(2, 3)
+                n_b = rng.randint(2, 4)
+            elif tier == "medium":
+                n_a = rng.randint(8, 10)
+                n_b = rng.randint(8, 10)
+            else:
+                n_a = rng.randint(13, 15)
+                n_b = rng.randint(14, 15)
+            part_a = " ".join(sents[:n_a])
+            part_b = " ".join(sents[n_a : n_a + n_b])
+            response = f"{part_a}\n******\n{part_b}"
+            instructions.append(
+                f"{opening} Provide two distinct responses separated by six asterisks `******` on its own line."
+            )
+            checks.append(("combination:two_responses", {}))
+            if add_combo:
+                if case_mode == 0:
+                    response = response.lower()
+                    instructions.append("Use all lowercase letters for your entire response.")
+                    checks.append(("change_case:english_lowercase", {}))
+                elif case_mode == 1:
+                    response = response.upper()
+                    instructions.append("Use ALL CAPITAL LETTERS for your entire response.")
+                    checks.append(("change_case:english_capital", {}))
+                else:
+                    response = _maybe_append_if_combos(
+                        rng,
+                        response,
+                        instructions,
+                        checks,
+                        allow_word_bound=True,
+                        allow_letter_freq=True,
+                    )
+            prompt = " ".join(instructions)
+            canon = _finalize_if_canon(cat, "two", topic.topic_id, tier, prompt)
+            return prompt, response, checks, canon, max_toks, topic.topic_id
+
+        # Literal prompt echo (`combination:repeat_prompt`).
+        n_s = rng.randint(3, 6) if tier == "short" else (rng.randint(15, 19) if tier == "medium" else rng.randint(25, 29))
+        base_req = opening
+        body = " ".join(sents[:n_s])
+        response = f"{base_req}\n\n{body}"
+        echo_instr = rng.choice(
+            (
+                "First repeat the request below word for word without changing it, then give your answer after a blank line:",
+                "Begin by echoing the exact prompt below verbatim, leave one blank line, and then provide your response:",
+                "Copy the request below identically at the start of your reply, followed by a blank line and your full answer:",
+            )
+        )
+        instructions.append(f"{echo_instr}\n{base_req}")
+        checks.append(("combination:repeat_prompt", {"prompt_to_repeat": base_req}))
+        if add_combo:
+            response = _maybe_append_if_combos(
+                rng,
+                response,
+                instructions,
+                checks,
+                allow_no_comma=("," not in base_req),
+                allow_word_bound=True,
+                allow_sent_bound=True,
+                allow_letter_freq=True,
+            )
+        prompt = "\n".join(instructions)
+        canon = _finalize_if_canon(cat, "rep", topic.topic_id, tier, prompt)
+        return prompt, response, checks, canon, max_toks, topic.topic_id
+
+    if cat == "paragraphs":
+        if tier == "short":
+            num_p = rng.randint(2, 4)
+            per_p = 2 if num_p >= 3 else rng.randint(2, 3)
+        elif tier == "medium":
+            num_p = rng.randint(3, 5)
+            per_p = 6 if num_p == 3 else (5 if num_p == 4 else 4)
+        else:
+            num_p = rng.randint(4, 6)
+            per_p = 7 if num_p == 4 else (6 if num_p == 5 else 5)
+        paras = [" ".join(sents[i * per_p : (i + 1) * per_p]) for i in range(num_p)]
+        if rng.random() < 0.5:
+            response = "\n***\n".join(paras)
+            instructions.append(
+                f"{opening} Structure the reply as exactly {num_p} paragraphs separated by the markdown divider `***` "
+                + "(place `***` only between paragraphs, never before the first or after the last)."
+            )
+            checks.append(("length_constraints:number_paragraphs", {"num_paragraphs": num_p}))
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_word_bound=True,
+                    allow_letter_freq=True,
+                    allow_highlights=True,
+                )
+            prompt = " ".join(instructions)
+            canon = _finalize_if_canon(cat, "div", topic.topic_id, tier, prompt)
+            return prompt, response, checks, canon, max_toks, topic.topic_id
+
+        nth = rng.randint(1, num_p)
+        opener = rng.choice(_IF_OPENERS)
+        target_para = paras[nth - 1]
+        paras[nth - 1] = f"{opener} {target_para[0].lower()}{target_para[1:]}"
+        response = "\n\n".join(paras)
+        instructions.append(
+            f"{opening} Write exactly {num_p} paragraphs separated by blank lines. "
+            + f'Paragraph {nth} must start with the word "{opener}".'
+        )
+        checks.append(
+            (
+                "length_constraints:nth_paragraph_first_word",
+                {"num_paragraphs": num_p, "nth_paragraph": nth, "first_word": opener},
+            )
+        )
+        if add_combo:
+            response = _maybe_append_if_combos(
+                rng,
+                response,
+                instructions,
+                checks,
+                allow_word_bound=True,
+                allow_sent_bound=True,
+                allow_letter_freq=True,
+            )
+        prompt = " ".join(instructions)
+        canon = _finalize_if_canon(cat, "nth", topic.topic_id, tier, prompt)
+        return prompt, response, checks, canon, max_toks, topic.topic_id
+
+    if cat == "keywords_case":
+        sub = rng.randrange(6)
+        all_upper = sub == 4 and bool(rng.getrandbits(1))
+        n_s = _tier_sent_count(tier, rng, all_caps=all_upper)
+        response = " ".join(sents[:n_s])
+        if sub == 0:
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_exist=False,
+                    allow_word_bound=True,
+                    allow_sent_bound=True,
+                    allow_highlights=True,
+                )
+            kws = _pick_present_keywords(response, rng, rng.randint(2, 4))
+            kws_txt = ", ".join(f'"{w}"' for w in kws)
+            instructions.insert(0, f"{opening} Your answer must include the keywords {kws_txt}.")
+            checks.insert(0, ("keywords:existence", {"keywords": list(kws)}))
+        elif sub == 1:
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_forb=False,
+                    allow_word_bound=True,
+                    allow_sent_bound=True,
+                    allow_highlights=True,
+                )
+            forb = _pick_absent_forbidden(response, rng, rng.randint(2, 4))
+            forb_txt = ", ".join(f'"{w}"' for w in forb)
+            instructions.insert(0, f"{opening} Do not use any of the forbidden words {forb_txt}.")
+            checks.insert(0, ("keywords:forbidden_words", {"forbidden_words": list(forb)}))
+        elif sub == 2:
+            kw = _pick_present_keywords(response, rng, 1)[0]
+            use_at_least = bool(rng.getrandbits(1))
+            if use_at_least:
+                extra_sent = f"Careful attention to {kw} makes {topic.subject} smoother during {ctx.season}."
+                response = f"{response} {extra_sent}"
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_word_bound=True,
+                )
+            cnt = len(re.findall(re.escape(kw), response, re.IGNORECASE))
+            if use_at_least:
+                target_f = max(2, cnt)
+                instructions.insert(0, f'{opening} Use the word "{kw}" at least {target_f} times.')
+                checks.insert(0, ("keywords:frequency", {"keyword": kw, "frequency": target_f, "relation": "at least"}))
+            else:
+                target_f = cnt + rng.randint(1, 2)
+                instructions.insert(0, f'{opening} Use the word "{kw}" less than {target_f} times.')
+                checks.insert(0, ("keywords:frequency", {"keyword": kw, "frequency": target_f, "relation": "less than"}))
+        elif sub == 3:
+            letter = rng.choice("bcdfghklmnprstvw")
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_word_bound=True,
+                    allow_sent_bound=True,
+                )
+            cnt = response.lower().count(letter)
+            if cnt >= 3 and rng.random() < 0.5:
+                target_l = max(2, cnt - rng.randint(0, 2))
+                instructions.insert(0, f'{opening} Ensure the letter "{letter}" appears at least {target_l} times.')
+                checks.insert(
+                    0,
+                    ("keywords:letter_frequency", {"letter": letter, "let_frequency": target_l, "let_relation": "at least"}),
+                )
+            else:
+                target_l = cnt + rng.randint(1, 4)
+                instructions.insert(0, f'{opening} Ensure the letter "{letter}" appears less than {target_l} times.')
+                checks.insert(
+                    0,
+                    ("keywords:letter_frequency", {"letter": letter, "let_frequency": target_l, "let_relation": "less than"}),
+                )
+        elif sub == 4:
+            if all_upper:
+                response = response.upper()
+                instructions.append(f"{opening} Use ALL CAPITAL LETTERS for the entire response.")
+                checks.append(("change_case:english_capital", {}))
+            else:
+                response = response.lower()
+                instructions.append(f"{opening} Use only lowercase letters with zero capitals.")
+                checks.append(("change_case:english_lowercase", {}))
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_word_bound=True,
+                    allow_sent_bound=True,
+                )
+        else:
+            # Capital word frequency: capitalize 2-6 substantive words, then run non-mutating combos and count.
+            n_cap = rng.randint(2, 4 if tier == "short" else 7)
+            kws = _pick_present_keywords(response, rng, n_cap)
+            for kw in kws:
+                response = re.sub(rf"\b{re.escape(kw)}\b", kw.upper(), response, count=1, flags=re.IGNORECASE)
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_exist=False,
+                    allow_word_bound=True,
+                )
+            cap_cnt = sum(1 for m in ASCII_WORD_RE.finditer(response) if m.group(0).isupper())
+            if rng.random() < 0.6 and cap_cnt >= 2:
+                instructions.insert(0, f"{opening} Write at least {cap_cnt} words in ALL CAPITAL LETTERS.")
+                checks.insert(
+                    0,
+                    (
+                        "change_case:capital_word_frequency",
+                        {"capital_frequency": cap_cnt, "capital_relation": "at least"},
+                    ),
+                )
+            else:
+                cap_bound = cap_cnt + rng.randint(1, 2)
+                instructions.insert(0, f"{opening} Use ALL CAPITAL LETTERS for less than {cap_bound} words.")
+                checks.insert(
+                    0,
+                    (
+                        "change_case:capital_word_frequency",
+                        {"capital_frequency": cap_bound, "capital_relation": "less than"},
+                    ),
+                )
+        prompt = " ".join(instructions)
+        canon = _finalize_if_canon(cat, f"s{sub}", topic.topic_id, tier, prompt)
+        return prompt, response, checks, canon, max_toks, topic.topic_id
+
+    if cat == "placeholders_lists":
+        ph_rows = _if_topic_placeholders(topic, ctx, rng)
+        sub = rng.randrange(2)
+        if sub == 0:
+            if tier == "short":
+                n_ph = rng.randint(3, 6)
+                chosen_ph = ph_rows[:n_ph]
+                extra_sents: list[str] = []
+            elif tier == "medium":
+                n_ph = rng.randint(6, 9)
+                chosen_ph = ph_rows[:n_ph]
+                extra_sents = sents[:12]
+            else:
+                n_ph = rng.randint(8, len(ph_rows))
+                chosen_ph = ph_rows[:n_ph]
+                extra_sents = sents[:20]
+
+            use_bullets = add_combo and rng.random() < 0.6
+            if use_bullets:
+                b_mark = rng.choice(("* ", "- "))
+                intro = f"Reusable checklist for the {topic.noun_phrase} at {ctx.org} ({ctx.city}):"
+                if extra_sents:
+                    # Pair placeholder bullets with concise same-topic guidance sentences per bullet so exact bullet count matches!
+                    n_bul = len(chosen_ph)
+                    per_b = max(1, len(extra_sents) // n_bul)
+                    body_lines = [
+                        f"{b_mark}{chosen_ph[i]} {' '.join(extra_sents[i * per_b : (i + 1) * per_b])}".strip()
+                        for i in range(n_bul)
+                    ]
+                else:
+                    n_bul = len(chosen_ph)
+                    body_lines = [f"{b_mark}{line}" for line in chosen_ph]
+                response = "\n".join([intro, *body_lines])
+                instructions.append(
+                    f"{opening} Format it as a reusable template containing at least {n_ph} bracketed placeholders "
+                    + f"(such as `[name]`) and exactly {n_bul} markdown bullet points starting with `{b_mark}`."
+                )
+                checks.append(("detectable_content:number_placeholders", {"num_placeholders": n_ph}))
+                checks.append(("detectable_format:number_bullet_lists", {"num_bullets": n_bul}))
+            else:
+                response = " ".join([*chosen_ph, *extra_sents])
+                instructions.append(
+                    f"{opening} Include at least {n_ph} bracketed placeholders (like `[date]` or `[location]`)."
+                )
+                checks.append(("detectable_content:number_placeholders", {"num_placeholders": n_ph}))
+                if add_combo:
+                    response = _maybe_append_if_combos(
+                        rng,
+                        response,
+                        instructions,
+                        checks,
+                        allow_word_bound=True,
+                        allow_letter_freq=True,
+                    )
+            prompt = " ".join(instructions)
+            canon = _finalize_if_canon(cat, "ph", topic.topic_id, tier, prompt)
+            return prompt, response, checks, canon, max_toks, topic.topic_id
+
+        # Exact markdown bullet list (`detectable_format:number_bullet_lists`).
+        b_mark = rng.choice(("* ", "- "))
+        intro = f"Operational checklist for {topic.subject} at {ctx.org} in {ctx.city}:"
+        if tier == "short":
+            n_bul = rng.randint(3, 6)
+            use_ph = add_combo and rng.random() < 0.5
+            if use_ph:
+                chosen_ph = ph_rows[:n_bul]
+                body_lines = [f"{b_mark}{line}" for line in chosen_ph]
+                response = "\n".join([intro, *body_lines])
+                instructions.append(
+                    f"{opening} Present exactly {n_bul} bullet points starting with `{b_mark}` "
+                    + f"and include at least {n_bul} bracketed placeholders."
+                )
+                checks.append(("detectable_format:number_bullet_lists", {"num_bullets": n_bul}))
+                checks.append(("detectable_content:number_placeholders", {"num_placeholders": n_bul}))
+            else:
+                body_lines = [f"{b_mark}{s}" for s in sents[:n_bul]]
+                response = "\n".join([intro, *body_lines])
+                instructions.append(
+                    f"{opening} Use exactly {n_bul} markdown bullet points starting with `{b_mark}`."
+                )
+                checks.append(("detectable_format:number_bullet_lists", {"num_bullets": n_bul}))
+                if add_combo:
+                    response = _maybe_append_if_combos(
+                        rng,
+                        response,
+                        instructions,
+                        checks,
+                        allow_word_bound=True,
+                        allow_letter_freq=True,
+                    )
+        else:
+            n_bul = rng.randint(5, 7) if tier == "medium" else rng.randint(6, 9)
+            n_tot = _tier_sent_count(tier, rng)
+            chunk = max(2, n_tot // n_bul)
+            body_lines: list[str] = []
+            use_ph = add_combo and rng.random() < 0.45
+            for i in range(n_bul):
+                seg = " ".join(sents[i * chunk : (i + 1) * chunk])
+                if use_ph and i < len(ph_rows):
+                    body_lines.append(f"{b_mark}{ph_rows[i]} {seg}".strip())
+                else:
+                    body_lines.append(f"{b_mark}{seg}".strip())
+            response = "\n".join([intro, *body_lines])
+            if use_ph:
+                n_ph_req = min(n_bul, len(ph_rows))
+                instructions.append(
+                    f"{opening} Organize the guide into exactly {n_bul} markdown bullet points starting with "
+                    + f"`{b_mark}` and include at least {n_ph_req} bracketed placeholders."
+                )
+                checks.append(("detectable_format:number_bullet_lists", {"num_bullets": n_bul}))
+                checks.append(("detectable_content:number_placeholders", {"num_placeholders": n_ph_req}))
+            else:
+                instructions.append(
+                    f"{opening} Organize the guide into exactly {n_bul} detailed markdown bullet points starting with `{b_mark}`."
+                )
+                checks.append(("detectable_format:number_bullet_lists", {"num_bullets": n_bul}))
+                if add_combo:
+                    response = _maybe_append_if_combos(
+                        rng,
+                        response,
+                        instructions,
+                        checks,
+                        allow_word_bound=True,
+                        allow_letter_freq=True,
+                    )
+        prompt = " ".join(instructions)
+        canon = _finalize_if_canon(cat, "bul", topic.topic_id, tier, prompt)
+        return prompt, response, checks, canon, max_toks, topic.topic_id
+
+    if cat == "lengths":
+        n_s = _tier_sent_count(tier, rng)
+        response = " ".join(sents[:n_s])
+        if rng.random() < 0.60:
+            # Strict single-topic word-count constraint (ZERO cross-topic filler!).
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_highlights=True,
+                    allow_letter_freq=True,
+                )
+            wc = len(WORD_RE.findall(response))
+            sc = count_sentences(response)
+            if tier != "short" or rng.random() < 0.55:
+                target_w = max(20, wc - rng.randint(0, 12))
+                instructions.insert(0, f"{opening} Your response must contain at least {target_w} words.")
+                checks.insert(
+                    0, ("length_constraints:number_words", {"num_words": target_w, "relation": "at least"})
+                )
+            else:
+                target_w = wc + rng.randint(5, 18)
+                instructions.insert(0, f"{opening} Keep your response to less than {target_w} words.")
+                checks.insert(
+                    0, ("length_constraints:number_words", {"num_words": target_w, "relation": "less than"})
+                )
+            if add_combo and rng.random() < 0.45:
+                target_s = max(2, sc - rng.randint(0, 1))
+                instructions.append(f"Include at least {target_s} sentences.")
+                checks.append(("length_constraints:number_sentences", {"num_sentences": target_s, "relation": "at least"}))
+            prompt = " ".join(instructions)
+            canon = _finalize_if_canon(cat, "w", topic.topic_id, tier, prompt)
+            return prompt, response, checks, canon, max_toks, topic.topic_id
+
+        # Strict single-topic sentence-count constraint.
+        if add_combo:
+            response = _maybe_append_if_combos(
+                rng,
+                response,
+                instructions,
+                checks,
+                allow_word_bound=True,
+                allow_highlights=True,
+                allow_letter_freq=True,
+            )
+        sc = count_sentences(response)
+        if tier != "short" or rng.random() < 0.55:
+            target_s = max(2, sc - rng.randint(0, 2))
+            instructions.insert(0, f"{opening} Write at least {target_s} sentences.")
+            checks.insert(
+                0, ("length_constraints:number_sentences", {"num_sentences": target_s, "relation": "at least"})
+            )
+        else:
+            target_s = sc + rng.randint(1, 3)
+            instructions.insert(0, f"{opening} Use less than {target_s} sentences.")
+            checks.insert(
+                0, ("length_constraints:number_sentences", {"num_sentences": target_s, "relation": "less than"})
+            )
+        prompt = " ".join(instructions)
+        canon = _finalize_if_canon(cat, "s", topic.topic_id, tier, prompt)
+        return prompt, response, checks, canon, max_toks, topic.topic_id
+
+    # cat == "format_endings": strict JSON, exact end phrase, double quotations, or titled sections/postscript.
+    sub = rng.randrange(4)
+    if sub == 0:
+        payload: dict[str, JsonValue] = dict(topic.json_fields)
+        payload["organization"] = ctx.org
+        payload["city"] = ctx.city
+        payload["audience"] = ctx.audience
+        payload["season"] = ctx.season
+        payload["focus"] = ctx.focus
+        if tier == "medium":
+            payload["operational_notes"] = list(sents[:12])
+        elif tier == "long":
+            payload["operational_notes"] = list(sents[:14])
+            payload["seasonal_checks"] = list(sents[14:24])
+        fenced = bool(rng.getrandbits(1))
+        raw_json = json.dumps(payload, indent=2)
+        if add_combo and rng.random() < 0.45:
+            raw_json = raw_json.lower()
+            response = f"```json\n{raw_json}\n```" if fenced else raw_json
+            instructions.append(
+                f"{opening} Respond strictly in valid JSON format with no extra prose, using only lowercase letters."
+            )
+            checks.append(("detectable_format:json_format", {}))
+            checks.append(("change_case:english_lowercase", {}))
+        else:
+            response = f"```json\n{raw_json}\n```" if fenced else raw_json
+            instructions.append(
+                f"{opening} Respond strictly in valid JSON format with no preamble or commentary."
+            )
+            checks.append(("detectable_format:json_format", {}))
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_no_comma=False,
+                    allow_letter_freq=True,
+                )
+        prompt = " ".join(instructions)
+        canon = _finalize_if_canon(cat, "json", topic.topic_id, tier, prompt)
+        return prompt, response, checks, canon, max_toks, topic.topic_id
+
+    if sub == 1:
+        n_s = _tier_sent_count(tier, rng)
+        end_phrase = rng.choice(_IF_END_PHRASES)
+        body = " ".join(sents[:n_s])
+        response = f"{body} {end_phrase}"
+        instructions.append(
+            f'{opening} Your response must end with the exact phrase "{end_phrase}" and nothing after it.'
+        )
+        checks.append(("startend:end_checker", {"end_phrase": end_phrase}))
+        if add_combo:
+            if rng.random() < 0.45:
+                response = f'"{response}"'
+                instructions.append("Wrap your entire response in double quotation marks.")
+                checks.append(("startend:quotation", {}))
+            else:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_no_comma=("," not in end_phrase),
+                    allow_word_bound=True,
+                    allow_sent_bound=True,
+                    allow_letter_freq=True,
+                )
+        prompt = " ".join(instructions)
+        canon = _finalize_if_canon(cat, "end", topic.topic_id, tier, prompt)
+        return prompt, response, checks, canon, max_toks, topic.topic_id
+
+    if sub == 2:
+        n_s = _tier_sent_count(tier, rng)
+        body = " ".join(sents[:n_s]).replace('"', "")
+        use_end = add_combo and rng.random() < 0.45
+        if use_end:
+            end_phrase = rng.choice(_IF_END_PHRASES)
+            response = f'"{body} {end_phrase}"'
+            instructions.append(
+                f'{opening} Wrap your entire response in double quotation marks and end the quoted text with "{end_phrase}".'
+            )
+            checks.append(("startend:quotation", {}))
+            checks.append(("startend:end_checker", {"end_phrase": end_phrase}))
+        else:
+            response = f'"{body}"'
+            instructions.append(f"{opening} Wrap your entire response in double quotation marks.")
+            checks.append(("startend:quotation", {}))
+            if add_combo:
+                response = _maybe_append_if_combos(
+                    rng,
+                    response,
+                    instructions,
+                    checks,
+                    allow_word_bound=True,
+                    allow_sent_bound=True,
+                    allow_letter_freq=True,
+                )
+        prompt = " ".join(instructions)
+        canon = _finalize_if_canon(cat, "quot", topic.topic_id, tier, prompt)
+        return prompt, response, checks, canon, max_toks, topic.topic_id
+
+    # sub == 3: Structured title + sections or postscript (`title`, `multiple_sections`, `postscript`).
+    n_s = _tier_sent_count(tier, rng)
+    chosen_s = sents[:n_s]
+    title_txt = f"{topic.noun_phrase.title()} {ctx.framing.title()} for {ctx.org}"
+    if rng.random() < 0.55:
+        spliter = rng.choice(_IF_SECTION_MARKERS)
+        n_sec = rng.randint(2, 3) if tier == "short" else (rng.randint(3, 4) if tier == "medium" else rng.randint(4, 5))
+        per_sec = max(1, len(chosen_s) // n_sec)
+        sec_blocks: list[str] = []
+        for idx in range(n_sec):
+            chunk = chosen_s[idx * per_sec :] if idx == n_sec - 1 else chosen_s[idx * per_sec : (idx + 1) * per_sec]
+            sec_blocks.append(f"{spliter} {idx + 1}\n{' '.join(chunk)}")
+        response = f"<<{title_txt}>>\n\n" + "\n\n".join(sec_blocks)
+        instructions.append(
+            f"{opening} Begin with a title wrapped in double angle brackets like `<<Title>>` and divide the answer into "
+            + f"at least {n_sec} sections labeled `{spliter} 1`, `{spliter} 2`, and so on."
+        )
+        checks.append(("detectable_format:title", {}))
+        checks.append(("detectable_format:multiple_sections", {"section_spliter": spliter, "num_sections": n_sec}))
+    else:
+        ps_mark = rng.choice(_IF_POSTSCRIPT_MARKERS)
+        ps_prefix = "P.P.S." if ps_mark == "P.P.S" else ps_mark
+        ps_line = f"{ps_prefix} Share any {ctx.season} feedback on the {topic.noun_phrase} with {ctx.org} in {ctx.city}."
+        response = f"<<{title_txt}>>\n\n{' '.join(chosen_s)}\n\n{ps_line}"
+        instructions.append(
+            f"{opening} Include a title enclosed in double angle brackets `<<...>>` and finish with a postscript "
+            + f"starting with `{ps_prefix}`."
+        )
+        checks.append(("detectable_format:title", {}))
+        checks.append(("detectable_content:postscript", {"postscript_marker": ps_mark}))
+    if add_combo:
+        response = _maybe_append_if_combos(
+            rng,
+            response,
+            instructions,
+            checks,
+            allow_word_bound=True,
+            allow_letter_freq=True,
+            allow_highlights=True,
+        )
+    prompt = " ".join(instructions)
+    canon = _finalize_if_canon(cat, "struct", topic.topic_id, tier, prompt)
+    return prompt, response, checks, canon, max_toks, topic.topic_id
+
+
+def make_verified_if(
+    seed: int,
+    *,
+    category: VerifiedIFCategory | None = None,
+    split: TaskSplit = "train",
+) -> Task:
+    """Generate a split-partitioned, self-verified IFEval-compatible chat task with zero hidden think blocks."""
+    if category is not None and category not in _VERIFIED_IF_CATEGORIES:
+        raise ValueError(f"Unsupported verified IF category {category!r}; expected {_VERIFIED_IF_CATEGORIES}")
+    rng = _rng_for(f"verified_if_{category or 'any'}_{split}", seed)
+    if category is None:
+        roll = rng.randrange(100)
+        if roll < 20:
+            chosen_cat: VerifiedIFCategory = "combo"
+        elif roll < 40:
+            chosen_cat = "paragraphs"
+        elif roll < 60:
+            chosen_cat = "keywords_case"
+        elif roll < 75:
+            chosen_cat = "placeholders_lists"
+        elif roll < 90:
+            chosen_cat = "lengths"
+        else:
+            chosen_cat = "format_endings"
+    else:
+        chosen_cat = category
+
+    prompt = ""
+    response = ""
+    checks: list[tuple[str, dict[str, JsonValue]]] = []
+    canon = ""
+    max_toks = 512
+    topic_id = ""
+    for _ in range(256):
+        prompt, response, checks, canon, max_toks, topic_id = _build_verified_if_sample(chosen_cat, rng)
+        if _split_bucket(canon) == split:
+            break
+
+    for iid, kw in checks:
+        if not response.strip() or not check_ifeval_instruction(response, iid, kw):  # pragma: no cover - invariant verified by construction
+            raise RuntimeError(f"Self-verification failed for {iid!r} ({kw!r}) on seed={seed}")
+
+    user_turn = ChatTurn(role="user", content=prompt)
+    asst_turn = ChatTurn(role="assistant", content=response)
+    ifeval_checks: list[JsonValue] = [[iid, kw] for iid, kw in checks]
+    return Task(
+        task_id=f"verified_if_{chosen_cat}_{split}_{seed}",
+        group_id=canon,
+        domain="chat",
+        prompt_turns=(user_turn,),
+        private_key={
+            "category": chosen_cat,
+            "topic_id": topic_id,
+            "ifeval_checks": ifeval_checks,
+            "canonical_key": canon,
+        },
+        max_new_tokens=max_toks,
+        reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Broad Python Code generator (6 categories, 12 parameterized families)
 # ---------------------------------------------------------------------------
 
@@ -1927,13 +5353,1064 @@ def _jcase(args: Sequence[JsonValue], expected: JsonValue) -> JsonValue:
     return {"args": list(args), "expected": expected}
 
 
-def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
+def _digit_sum_base(x: int, base: int) -> int:
+    total = 0
+    rem = abs(x)
+    while rem > 0:
+        total += rem % base
+        rem //= base
+    return total
+
+
+def _build_broad_code_fam12_expanded(
+    p1: int, p2: int, rng: random.Random
+) -> tuple[str, str, str, str, str, list[JsonValue]]:
+    min_run = 1 + (p1 % 8)
+    max_run = min_run + 2 + rng.randrange(17)
+    count_first = (p1 // 8) % 2 == 1
+    case_fold = (p1 // 16) % 2 == 1
+    count_scale = 1 + rng.randrange(4)
+    param = ("s", "text", "data", "seq")[p2 % 4]
+    fn_name = ("rle_runs", "encode_runs", "group_runs", "char_runs")[(p2 // 4) % 4]
+    cnt_expr = f"cnt * {count_scale}" if count_scale > 1 else "cnt"
+    pair_expr = f"[{cnt_expr}, cur]" if count_first else f"[cur, {cnt_expr}]"
+    cnt_label = f"count * {count_scale}" if count_scale > 1 else "count"
+    pair_desc = f"`[{cnt_label}, char]`" if count_first else f"`[char, {cnt_label}]`"
+    norm_line = f"    src = {param}.lower()\n" if case_fold else f"    src = {param}\n"
+    case_desc = "after lowercasing" if case_fold else "preserving case"
+    golden = (
+        f"def {fn_name}({param}: str) -> list[list[object]]:\n"
+        f"{norm_line}"
+        f"    if not src:\n"
+        f"        return []\n"
+        f"    out: list[list[object]] = []\n"
+        f"    cur, cnt = src[0], 1\n"
+        f"    for ch in src[1:]:\n"
+        f"        if ch == cur:\n"
+        f"            cnt += 1\n"
+        f"        else:\n"
+        f"            if {min_run} <= cnt <= {max_run}:\n"
+        f"                out.append({pair_expr})\n"
+        f"            cur, cnt = ch, 1\n"
+        f"    if {min_run} <= cnt <= {max_run}:\n"
+        f"        out.append({pair_expr})\n"
+        f"    return out\n"
+    )
+    wrong = golden.replace(
+        f"    if {min_run} <= cnt <= {max_run}:\n        out.append({pair_expr})\n    return out\n",
+        "    return out\n",
+    )
+    prompt = (
+        f"Write a Python function `{fn_name}({param}: str) -> list[list[object]]` that run-length encodes "
+        f"consecutive identical characters in `{param}` ({case_desc}) as {pair_desc} pairs, keeping only runs with "
+        f"`{min_run} <= count <= {max_run}` (return `[]` for empty input)."
+    )
+
+    def _ref(s: str) -> list[JsonValue]:
+        src = s.lower() if case_fold else s
+        if not src:
+            return []
+        out: list[JsonValue] = []
+        cur, cnt = src[0], 1
+        for ch in src[1:]:
+            if ch == cur:
+                cnt += 1
+            else:
+                if min_run <= cnt <= max_run:
+                    val = cnt * count_scale
+                    out.append([val, cur] if count_first else [cur, val])
+                cur, cnt = ch, 1
+        if min_run <= cnt <= max_run:
+            val = cnt * count_scale
+            out.append([val, cur] if count_first else [cur, val])
+        return out
+
+    c_a = chr(ord("a") + (p2 % 8))
+    c_b = chr(ord("k") + ((p2 // 8) % 8))
+    tail = c_a.upper() + c_a * (min_run - 1) if (case_fold and min_run >= 2) else c_a * min_run
+    rle_inputs = ["", c_a * min_run, c_a * max(1, min_run - 1) + c_b * (max_run + 1) + tail]
+    cases = [_jcase([inp], _ref(inp)) for inp in rle_inputs]
+    return "strings", fn_name, prompt, golden, wrong, cases
+
+
+def _build_broad_code_fam13_expanded(
+    p1: int, p2: int, rng: random.Random
+) -> tuple[str, str, str, str, str, list[JsonValue]]:
+    min_val = -50 + (p1 % 101)
+    max_val = min_val + 8 + rng.randrange(61)
+    scale = 1 + rng.randrange(6)
+    desc = (p2 % 2) == 1
+    param = ("pairs", "entries", "records")[(p2 // 2) % 3]
+    fn_name = ("sum_by_key", "aggregate_keys", "tally_keys")[(p2 // 6) % 3]
+    val_expr = f"v * {scale}" if scale > 1 else "v"
+    scale_txt = f"multiplying each qualifying value by `{scale}` and summing" if scale > 1 else "summing values"
+    order_txt = "reverse alphabetical order of `key`" if desc else "alphabetical order of `key`"
+    sort_expr = "sorted(totals, reverse=True)" if desc else "sorted(totals)"
+    golden = (
+        f"def {fn_name}({param}: list[list[object]]) -> list[list[object]]:\n"
+        f"    totals: dict[str, int] = {{}}\n"
+        f"    for k, v in {param}:\n"
+        f"        if {min_val} <= v <= {max_val}:\n"
+        f"            totals[k] = totals.get(k, 0) + {val_expr}\n"
+        f"    return [[k, totals[k]] for k in {sort_expr}]\n"
+    )
+    wrong = golden.replace(f"if {min_val} <= v <= {max_val}:", f"if {min_val} < v <= {max_val}:")
+    prompt = (
+        f"Write a Python function `{fn_name}({param}: list[list[object]]) -> list[list[object]]` that "
+        f"takes `[key, value]` pairs, keeps entries with `{min_val} <= value <= {max_val}`, {scale_txt} per key, "
+        f"and returns `[[key, total], ...]` sorted in {order_txt}."
+    )
+
+    def _ref(ps: list[list[JsonValue]]) -> list[JsonValue]:
+        totals: dict[str, int] = {}
+        for pair in ps:
+            k = str(pair[0])
+            v = int(str(pair[1]))
+            if min_val <= v <= max_val:
+                totals[k] = totals.get(k, 0) + v * scale
+        keys = sorted(totals, reverse=desc)
+        return [[k, totals[k]] for k in keys]
+
+    k1 = f"k{p2 % 7}"
+    k2 = f"m{(p2 // 7) % 7}"
+    k3 = f"a{(p2 // 49) % 7}"
+    agg_inputs: list[list[list[JsonValue]]] = [
+        [],
+        [[k1, min_val], [k2, min_val - 1], [k3, min_val + 2], [k3, max_val + 1]],
+        [[k2, min_val], [k3, max_val], [k2, min_val + 3]],
+    ]
+    cases = [_jcase([cast("JsonValue", inp)], _ref(inp)) for inp in agg_inputs]
+    return "dicts", fn_name, prompt, golden, wrong, cases
+
+
+def _build_broad_code_fam14_expanded(
+    p1: int, p2: int, rng: random.Random
+) -> tuple[str, str, str, str, str, list[JsonValue]]:
+    gap = p1 % 26
+    min_len = rng.randrange(21)
+    max_len = min_len + 12 + rng.randrange(49)
+    desc = (p2 % 2) == 1
+    fn_name = ("merge_spans", "coalesce_ranges", "combine_spans")[(p2 // 2) % 3]
+    param = ("intervals", "spans", "ranges")[(p2 // 6) % 3]
+    ret_expr = "list(reversed(out))" if desc else "out"
+    gap_desc = f"overlapping or within `{gap}`" if gap > 0 else "overlapping"
+    order_desc = "descending by start" if desc else "ascending by start"
+    golden = (
+        f"def {fn_name}({param}: list[list[int]]) -> list[list[int]]:\n"
+        f"    if not {param}:\n"
+        f"        return []\n"
+        f"    ordered = sorted({param})\n"
+        f"    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]\n"
+        f"    for lo, hi in ordered[1:]:\n"
+        f"        if lo <= merged[-1][1] + {gap}:\n"
+        f"            if hi > merged[-1][1]:\n"
+        f"                merged[-1][1] = hi\n"
+        f"        else:\n"
+        f"            merged.append([lo, hi])\n"
+        f"    out = [iv for iv in merged if {min_len} <= iv[1] - iv[0] <= {max_len}]\n"
+        f"    return {ret_expr}\n"
+    )
+    wrong = golden.replace(
+        "            if hi > merged[-1][1]:\n                merged[-1][1] = hi\n",
+        "            merged[-1][1] = hi\n",
+    )
+    prompt = (
+        f"Write a Python function `{fn_name}({param}: list[list[int]]) -> list[list[int]]` that "
+        f"merges all {gap_desc} closed integer intervals `[start, end]`, keeps merged spans with "
+        f"`{min_len} <= end - start <= {max_len}`, and returns them sorted {order_desc}."
+    )
+
+    def _ref(ivs: list[list[int]]) -> list[JsonValue]:
+        if not ivs:
+            return []
+        ordered = sorted(ivs)
+        merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+        for lo, hi in ordered[1:]:
+            if lo <= merged[-1][1] + gap:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        out = [iv for iv in merged if min_len <= iv[1] - iv[0] <= max_len]
+        if desc:
+            out.reverse()
+        return [cast("JsonValue", m) for m in out]
+
+    b0 = (p2 % 11) - 4
+    wide = min_len + 8
+    iv_inputs = [
+        [],
+        [[b0, b0 + min_len]],
+        [[b0 + 5, b0 + 7], [b0, b0 + wide], [b0 + 2, b0 + 4]],
+        [[b0 + max_len + gap + 8, b0 + 2 * max_len + gap + 12], [b0, b0 + min_len + 1], [b0 + min_len + 1 + gap, b0 + min_len + 4 + gap]],
+    ]
+    cases = [_jcase([cast("JsonValue", iv)], _ref(iv)) for iv in iv_inputs]
+    return "sorting_dedup", fn_name, prompt, golden, wrong, cases
+
+
+def _build_broad_code_fam15_expanded(
+    p1: int, p2: int, rng: random.Random
+) -> tuple[str, str, str, str, str, list[JsonValue]]:
+    s_a = 1 + (p1 % 2)
+    s_b = rng.randint(s_a + 1, 6)
+    s_c = rng.randint(s_b + 1, 11)
+    steps_t = (s_a, s_b, s_c)
+    mod_choices = (0, 97, 101, 251, 509, 997, 1000, 1009, 2003, 4001, 7919, 10007, 65521, 100003)
+    mod = rng.choice(mod_choices)
+    neg_val = -rng.randrange(21)
+    fn_name = ("count_step_ways", "climb_ways", "step_combinations", "stair_ways")[p2 % 4]
+    param = ("n", "steps", "target", "height")[(p2 // 4) % 4]
+    mod_line = f"                dp[i] = (dp[i] + dp[i - s]) % {mod}\n" if mod else "                dp[i] += dp[i - s]\n"
+    mod_txt = f" modulo `{mod}`" if mod else ""
+    golden = (
+        f"def {fn_name}({param}: int) -> int:\n"
+        f"    if {param} < 0:\n"
+        f"        return {neg_val}\n"
+        f"    dp = [0] * ({param} + 1)\n"
+        f"    dp[0] = 1\n"
+        f"    for i in range(1, {param} + 1):\n"
+        f"        for s in ({s_a}, {s_b}, {s_c}):\n"
+        f"            if i >= s:\n"
+        f"{mod_line}"
+        f"    return dp[{param}]\n"
+    )
+    wrong = golden.replace(f"for s in ({s_a}, {s_b}, {s_c}):", f"for s in ({s_a}, {s_b}):")
+    prompt = (
+        f"Write a Python function `{fn_name}({param}: int) -> int` that returns the number of ordered ways{mod_txt} "
+        f"to reach `{param}` taking `{s_a}`, `{s_b}`, or `{s_c}` steps at a time (`{neg_val}` for `{param} < 0`, `1` for `{param} == 0`)."
+    )
+
+    def _ref(n: int) -> int:
+        if n < 0:
+            return neg_val
+        dp = [0] * (n + 1)
+        dp[0] = 1
+        for i in range(1, n + 1):
+            for s in steps_t:
+                if i >= s:
+                    dp[i] = (dp[i] + dp[i - s]) % mod if mod else (dp[i] + dp[i - s])
+        return dp[n]
+
+    extra_n = s_c + 2 + (p2 % 4)
+    cases = [_jcase([n], _ref(n)) for n in (-1, 0, s_a, s_b, s_c, extra_n)]
+    return "dp_recursion", fn_name, prompt, golden, wrong, cases
+
+
+def _build_broad_code_fam16_expanded(
+    p1: int, p2: int, rng: random.Random
+) -> tuple[str, str, str, str, str, list[JsonValue]]:  # noqa: PLR0914
+    # 24 (base, divisor) pairs across base 8 and base 10 where `divisor` does not divide `base - 1`.
+    base_div_pairs: tuple[tuple[int, int], ...] = (
+        (10, 2),
+        (10, 4),
+        (10, 5),
+        (10, 6),
+        (10, 7),
+        (10, 8),
+        (10, 10),
+        (10, 11),
+        (10, 12),
+        (10, 13),
+        (10, 14),
+        (10, 15),
+        (8, 2),
+        (8, 3),
+        (8, 4),
+        (8, 5),
+        (8, 6),
+        (8, 8),
+        (8, 9),
+        (8, 10),
+        (8, 11),
+        (8, 12),
+        (8, 13),
+        (8, 15),
+    )
+    base, divisor = base_div_pairs[p1 % len(base_div_pairs)]
+    rem_target = rng.randrange(divisor)
+    filt_idx = (p1 // len(base_div_pairs)) % 4
+    agg_idx = (p1 // (len(base_div_pairs) * 4)) % 3
+    helper = ("_digit_sum", "digit_sum", "_sum_digits", "base_digit_sum")[p2 % 4]
+    param = ("nums", "values", "items", "arr")[(p2 // 4) % 4]
+
+    filt_specs: tuple[tuple[str, str, Callable[[int], bool]], ...] = (
+        ("x > 0", "strictly positive integers `x`", lambda x: x > 0),
+        ("x >= 0", "non-negative integers `x`", lambda x: x >= 0),
+        ("x != 0", "nonzero integers `x`", lambda x: x != 0),
+        ("", "integers `x`", lambda _x: True),
+    )
+    filt_code, filt_desc, filt_fn = filt_specs[filt_idx]
+    base_desc = "decimal (base 10)" if base == 10 else "octal (base 8)"
+    cond_g = f"{filt_code} and {helper}(x) % {divisor} == {rem_target}" if filt_code else f"{helper}(x) % {divisor} == {rem_target}"
+    cond_w = f"{filt_code} and x % {divisor} == {rem_target}" if filt_code else f"x % {divisor} == {rem_target}"
+    rem_desc = f"divisible by `{divisor}`" if rem_target == 0 else f"congruent to `{rem_target}` modulo `{divisor}`"
+
+    if agg_idx == 0:
+        fn_name = "sum_digit_div"
+        body_g = f"    return sum(x for x in {param} if {cond_g})\n"
+        body_w = f"    return sum(x for x in {param} if {cond_w})\n"
+        agg_desc = "the sum of all"
+    elif agg_idx == 1:
+        fn_name = "count_digit_div"
+        body_g = f"    return sum(1 for x in {param} if {cond_g})\n"
+        body_w = f"    return sum(1 for x in {param} if {cond_w})\n"
+        agg_desc = "the count of all"
+    else:
+        fn_name = "max_digit_div"
+        body_g = (
+            f"    qual = [x for x in {param} if {cond_g}]\n"
+            f"    return max(qual) if qual else 0\n"
+        )
+        body_w = (
+            f"    qual = [x for x in {param} if {cond_w}]\n"
+            f"    return max(qual) if qual else 0\n"
+        )
+        agg_desc = "the maximum of all (or `0` if none qualify)"
+
+    golden = (
+        f"def {helper}(x: int) -> int:\n"
+        f"    total = 0\n"
+        f"    x = abs(x)\n"
+        f"    while x > 0:\n"
+        f"        total += x % {base}\n"
+        f"        x //= {base}\n"
+        f"    return total\n\n"
+        f"def {fn_name}({param}: list[int]) -> int:\n"
+        f"{body_g}"
+    )
+    wrong = f"def {fn_name}({param}: list[int]) -> int:\n{body_w}"
+    prompt = (
+        f"Write a Python function `{fn_name}({param}: list[int]) -> int` (using a helper function `{helper}` "
+        f"for {base_desc} digit sums of `abs(x)`) that returns {agg_desc} {filt_desc} in `{param}` "
+        f"whose {base_desc} digit sum is {rem_desc}."
+    )
+
+    def _ref(xs: list[int]) -> int:
+        qual = [x for x in xs if filt_fn(x) and _digit_sum_base(x, base) % divisor == rem_target]
+        if agg_idx == 0:
+            return sum(qual)
+        if agg_idx == 1:
+            return len(qual)
+        return max(qual) if qual else 0
+
+    witnesses: list[int] = []
+    cand = 1
+    while len(witnesses) < 2:
+        if _digit_sum_base(cand, base) % divisor == rem_target and cand % divisor != rem_target:
+            witnesses.append(cand)
+        cand += 1
+    probe_a, probe_b = witnesses[0], witnesses[1]
+    mf_inputs = [
+        [],
+        [probe_a],
+        [-probe_a, 0, divisor],
+        [-probe_b, probe_a, probe_b, divisor * base + 1],
+    ]
+    cases = [_jcase([cast("JsonValue", xs)], _ref(xs)) for xs in mf_inputs]
+    return "multi_function", fn_name, prompt, golden, wrong, cases
+
+
+def _build_broad_code_fam17_expanded(
+    p1: int, p2: int, rng: random.Random
+) -> tuple[str, str, str, str, str, list[JsonValue]]:
+    default_val = -(1 + (p1 % 250))
+    mode = (p1 // 250) % 4
+    min_filter: int | None = rng.choice((None, -20, -10, -5, 0, 1, 5, 10))
+    scale = 1 + rng.randrange(5)
+    param = ("nums", "values", "arr", "items")[p2 % 4]
+    if mode == 0:
+        fn_name, need, idx_py, desc = "second_largest", 2, -2, "second-largest"
+    elif mode == 1:
+        fn_name, need, idx_py, desc = "second_smallest", 2, 1, "second-smallest"
+    elif mode == 2:
+        fn_name, need, idx_py, desc = "third_largest", 3, -3, "third-largest"
+    else:
+        fn_name, need, idx_py, desc = "third_smallest", 3, 2, "third-smallest"
+
+    filt_txt = f" among elements `>= {min_filter}`" if min_filter is not None else ""
+    src_expr = f"[x for x in {param} if x >= {min_filter}]" if min_filter is not None else param
+    ret_expr = f"uniq[{idx_py}] * {scale}" if scale > 1 else f"uniq[{idx_py}]"
+    scale_txt = f" multiplied by `{scale}`" if scale > 1 else ""
+    golden = (
+        f"def {fn_name}({param}: list[int]) -> int:\n"
+        f"    uniq = sorted(set({src_expr}))\n"
+        f"    if len(uniq) < {need}:\n"
+        f"        return {default_val}\n"
+        f"    return {ret_expr}\n"
+    )
+    wrong_ret = f"vals[{idx_py}] * {scale}" if scale > 1 else f"vals[{idx_py}]"
+    wrong = (
+        f"def {fn_name}({param}: list[int]) -> int:\n"
+        f"    vals = sorted({src_expr})\n"
+        f"    if len(vals) < {need}:\n"
+        f"        return {default_val}\n"
+        f"    return {wrong_ret}\n"
+    )
+    prompt = (
+        f"Write a Python function `{fn_name}({param}: list[int]) -> int` that returns the {desc} "
+        f"distinct integer in `{param}`{filt_txt}{scale_txt}, or `{default_val}` if fewer than {need} distinct qualifying values exist."
+    )
+
+    def _ref(xs: list[int]) -> int:
+        filt = [x for x in xs if min_filter is None or x >= min_filter]
+        u = sorted(set(filt))
+        return default_val if len(u) < need else u[idx_py] * scale
+
+    b = (max(0, min_filter) + 1) if min_filter is not None else ((p2 % 20) - 8)
+    sl_inputs = [
+        [],
+        [b],
+        [b, b, b, b],
+        [b - 5, b, b, b + 2, b + 2, b + 5, b + 5, b + 9, b + 9],
+        [b - 12, b + 1, b + 1, b + 4, b + 4, b + 8, b + 8],
+    ]
+    cases = [_jcase([cast("JsonValue", xs)], _ref(xs)) for xs in sl_inputs]
+    return "boundary_loops", fn_name, prompt, golden, wrong, cases
+
+
+def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
     family: int,
     p1: int,
     p2: int,
     rng: random.Random,
 ) -> tuple[str, str, str, str, str, list[JsonValue]]:
+    """Train-only expanded semantic parameterizations for broad Python families (dev/locked stay untouched)."""
+    if family == 12:
+        return _build_broad_code_fam12_expanded(p1, p2, rng)
+    if family == 13:
+        return _build_broad_code_fam13_expanded(p1, p2, rng)
+    if family == 14:
+        return _build_broad_code_fam14_expanded(p1, p2, rng)
+    if family == 15:
+        return _build_broad_code_fam15_expanded(p1, p2, rng)
+    if family == 16:
+        return _build_broad_code_fam16_expanded(p1, p2, rng)
+    if family == 17:
+        return _build_broad_code_fam17_expanded(p1, p2, rng)
+
+    if family == 0:
+        min_len = 2 + (p1 % 8)
+        max_len = min_len + 3 + ((p1 // 8) % 10)
+        letter = "abcdefghiklmnoprstvw"[p2 % 20]
+        sort_out = rng.randrange(2) == 1
+        match_mode = rng.choice(("startswith", "endswith", "contains"))
+        dedupe = rng.randrange(2) == 1
+        fn_name = rng.choice(("filter_words", "select_words", "matching_words"))
+        param = rng.choice(("text", "sentence", "raw"))
+        order_txt = "sorted alphabetically" if sort_out else "in order of first appearance"
+        uniq_txt = "unique " if dedupe else ""
+        cond_py = (
+            f"w.startswith('{letter}')"
+            if match_mode == "startswith"
+            else (f"w.endswith('{letter}')" if match_mode == "endswith" else f"'{letter}' in w")
+        )
+        cond_desc = (
+            f"starting with `{letter}`"
+            if match_mode == "startswith"
+            else (f"ending with `{letter}`" if match_mode == "endswith" else f"containing `{letter}`")
+        )
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: str) -> list[str]` that splits `{param}` on whitespace, "
+            f"strips leading/trailing `.,;:!?`, lowercases each word, and returns a list of {uniq_txt}words "
+            f"{cond_desc} whose length is between {min_len} and {max_len} inclusive, {order_txt}."
+        )
+        ret_expr = "sorted(out)" if sort_out else "out"
+        if dedupe:
+            golden = (
+                f"def {fn_name}({param}: str) -> list[str]:\n"
+                f"    seen: set[str] = set()\n"
+                f"    out: list[str] = []\n"
+                f"    for raw in {param}.split():\n"
+                f"        w = raw.strip('.,;:!?').lower()\n"
+                f"        if {cond_py} and {min_len} <= len(w) <= {max_len} and w not in seen:\n"
+                f"            seen.add(w)\n"
+                f"            out.append(w)\n"
+                f"    return {ret_expr}\n"
+            )
+        else:
+            golden = (
+                f"def {fn_name}({param}: str) -> list[str]:\n"
+                f"    out: list[str] = []\n"
+                f"    for raw in {param}.split():\n"
+                f"        w = raw.strip('.,;:!?').lower()\n"
+                f"        if {cond_py} and {min_len} <= len(w) <= {max_len}:\n"
+                f"            out.append(w)\n"
+                f"    return {ret_expr}\n"
+            )
+        wrong = golden.replace(f"{min_len} <= len(w)", f"{min_len} < len(w)")
+        filler = "x" if letter != "x" else "y"
+        exact_w = (letter + filler * (min_len - 1)) if match_mode != "endswith" else (filler * (min_len - 1) + letter)
+        mid_w = (letter.upper() + "ab" + filler * (min_len - 1)) if match_mode != "endswith" else ("ab" + filler * (min_len - 1) + letter.upper())
+        too_long_w = (letter + "q" * (max_len + 1)) if match_mode != "endswith" else ("q" * (max_len + 1) + letter)
+        inputs = ["", f"{exact_w}. other {mid_w}! {too_long_w}", f"{letter}, {exact_w}? {exact_w.upper()};"]
+
+        def _g0(s: str) -> list[str]:
+            seen_s: set[str] = set()
+            res: list[str] = []
+            for raw_t in s.split():
+                w = raw_t.strip(".,;:!?").lower()
+                ok = w.startswith(letter) if match_mode == "startswith" else (w.endswith(letter) if match_mode == "endswith" else letter in w)
+                if ok and min_len <= len(w) <= max_len:
+                    if not dedupe or w not in seen_s:
+                        seen_s.add(w)
+                        res.append(w)
+            return sorted(res) if sort_out else res
+
+        cases = [_jcase([s], cast("JsonValue", _g0(s))) for s in inputs]
+        return "strings", fn_name, prompt, golden, wrong, cases
+
+    if family == 1:
+        min_run = 2 + (p1 % 8)
+        delim = ("", ":", "-", "_", "|", "/", "#", "@", ".", "=")[p2 % 10]
+        count_first = rng.randrange(2) == 1
+        open_b, close_b = (("", ""), ("(", ")"), ("[", "]"), ("{", "}"))[rng.randrange(4)]
+        join_sep = ("", " ", ",", ";", "|")[rng.randrange(5)]
+        case_fold = rng.randrange(2) == 1
+        fn_name = rng.choice(("compress_runs", "encode_streaks", "pack_runs"))
+        param = rng.choice(("s", "text", "raw"))
+        core_desc = f"<count>{delim}<char>" if count_first else f"<char>{delim}<count>"
+        fmt_desc = f"`{open_b}{core_desc}{close_b}`"
+        open_esc = open_b.replace("{", "{{").replace("}", "}}")
+        close_esc = close_b.replace("{", "{{").replace("}", "}}")
+        fmt_py = (
+            f"f'{open_esc}{{n}}{delim}{{src[i]}}{close_esc}'"
+            if count_first
+            else f"f'{open_esc}{{src[i]}}{delim}{{n}}{close_esc}'"
+        )
+        sep_desc = f" joined by `{join_sep}`" if join_sep else ""
+        cf_desc = " (lowercasing first)" if case_fold else ""
+        src_line = f"    src = {param}.lower()\n" if case_fold else f"    src = {param}\n"
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: str) -> str` that groups consecutive identical characters{cf_desc}, "
+            f"encodes any maximal run of length >= {min_run} as {fmt_desc} while leaving shorter runs unchanged, "
+            f"and returns all pieces{sep_desc}."
+        )
+        golden = (
+            f"def {fn_name}({param}: str) -> str:\n"
+            f"{src_line}"
+            f"    if not src:\n"
+            f"        return ''\n"
+            f"    out: list[str] = []\n"
+            f"    i = 0\n"
+            f"    while i < len(src):\n"
+            f"        j = i + 1\n"
+            f"        while j < len(src) and src[j] == src[i]:\n"
+            f"            j += 1\n"
+            f"        n = j - i\n"
+            f"        out.append({fmt_py} if n >= {min_run} else src[i:j])\n"
+            f"        i = j\n"
+            f"    return {join_sep!r}.join(out)\n"
+        )
+        wrong = golden.replace(f"n >= {min_run}", f"n > {min_run}")
+
+        def _g1(s: str) -> str:
+            src = s.lower() if case_fold else s
+            out: list[str] = []
+            i = 0
+            while i < len(src):
+                j = i + 1
+                while j < len(src) and src[j] == src[i]:
+                    j += 1
+                n = j - i
+                piece = (
+                    (f"{open_b}{n}{delim}{src[i]}{close_b}" if count_first else f"{open_b}{src[i]}{delim}{n}{close_b}")
+                    if n >= min_run
+                    else src[i:j]
+                )
+                out.append(piece)
+                i = j
+            return join_sep.join(out)
+
+        inputs = ["", "a", "A" + "a" * (min_run - 1) + "b" + "c" * (min_run + 1), "x" * (min_run - 1) + "y" * min_run]
+        cases = [_jcase([s], _g1(s)) for s in inputs]
+        return "strings", fn_name, prompt, golden, wrong, cases
+
+    if family == 2:
+        thresh = -40 + (p1 % 100)
+        scale = 1 + (p2 % 9)
+        upper_cap = thresh + 10 + ((p2 // 9) % 50)
+        fn_name = rng.choice(("sum_by_key", "scaled_key_totals", "bounded_key_sums"))
+        param = rng.choice(("pairs", "entries", "records"))
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[list[object]]) -> dict[str, int]` where each "
+            f"item is `[key, value]`, summing `value * {scale}` for integer values in `[{thresh}, {upper_cap}]` "
+            f"per string key and omitting keys with no qualifying values."
+        )
+        golden = (
+            f"def {fn_name}({param}: list[list[object]]) -> dict[str, int]:\n"
+            f"    totals: dict[str, int] = {{}}\n"
+            f"    for k, v in {param}:\n"
+            f"        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and {thresh} <= v <= {upper_cap}:\n"
+            f"            totals[k] = totals.get(k, 0) + v * {scale}\n"
+            f"    return totals\n"
+        )
+        wrong = golden.replace(f"{thresh} <= v", f"{thresh} < v")
+
+        def _g2(ps: list[list[JsonValue]]) -> dict[str, JsonValue]:
+            totals: dict[str, int] = {}
+            for item in ps:
+                k, v = item[0], item[1]
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and thresh <= v <= upper_cap:
+                    totals[k] = totals.get(k, 0) + v * scale
+            return {k: v for k, v in totals.items()}
+
+        # Key `'z'` has ONLY `thresh`, so `<=` vs `<` always separates even when `thresh == 0`!
+        raw_ps: list[list[list[JsonValue]]] = [
+            [],
+            [["a", thresh], ["b", thresh - 1], ["a", thresh + 3], ["c", upper_cap + 1], ["z", thresh]],
+            [["x", thresh - 2], ["y", thresh], ["y", upper_cap]],
+        ]
+        cases = [_jcase([cast("JsonValue", ps)], _g2(ps)) for ps in raw_ps]
+        return "dicts", fn_name, prompt, golden, wrong, cases
+
+    if family == 3:
+        k_val = 1 + (p1 % 10)
+        min_wlen = 1 + ((p1 // 10) % 7)
+        max_wlen = min_wlen + 4 + rng.randrange(9)
+        min_freq = 1 + (p2 % 5)
+        exclude_ch = "qxzjvwykbfpgcdh"[rng.randrange(15)]
+        fn_name = rng.choice(("top_k_words", "most_frequent_words", "rank_words"))
+        param = rng.choice(("words", "tokens", "items"))
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[str]) -> list[str]` that lowercases words, "
+            f"keeps words of length `[{min_wlen}, {max_wlen}]` not containing `{exclude_ch}` that appear "
+            f"at least {min_freq} times, and returns up to {k_val} words by descending frequency then alphabetically."
+        )
+        golden = (
+            f"def {fn_name}({param}: list[str]) -> list[str]:\n"
+            f"    counts: dict[str, int] = {{}}\n"
+            f"    for w in {param}:\n"
+            f"        lw = w.lower()\n"
+            f"        if {min_wlen} <= len(lw) <= {max_wlen} and '{exclude_ch}' not in lw:\n"
+            f"            counts[lw] = counts.get(lw, 0) + 1\n"
+            f"    ranked = sorted(((w, c) for w, c in counts.items() if c >= {min_freq}), key=lambda kv: (-kv[1], kv[0]))\n"
+            f"    return [w for w, _ in ranked[:{k_val}]]\n"
+        )
+        wrong = golden.replace(f"{min_wlen} <= len(lw)", f"{min_wlen} < len(lw)")
+
+        def _g3(ws: list[str]) -> list[str]:
+            counts: dict[str, int] = {}
+            for w in ws:
+                lw = w.lower()
+                if min_wlen <= len(lw) <= max_wlen and exclude_ch not in lw:
+                    counts[lw] = counts.get(lw, 0) + 1
+            ranked = sorted(((w, c) for w, c in counts.items() if c >= min_freq), key=lambda kv: (-kv[1], kv[0]))
+            return [w for w, _ in ranked[:k_val]]
+
+        ex_w = "a" * min_wlen
+        long_ok = "m" * (min_wlen + 1)
+        too_long = "e" * (max_wlen + 2)
+        banned_w = exclude_ch + "m" * min_wlen
+        word_cases = [
+            [],
+            [ex_w] * (min_freq + 2) + [long_ok] * min_freq + [banned_w] * (min_freq + 3) + [too_long] * (min_freq + 2),
+            [ex_w.upper()] * min_freq + ["m" * (min_wlen + 2)] * (min_freq + 1) + ["n" * (min_wlen + 1)] * min_freq,
+        ]
+        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _g3(ws))) for ws in word_cases]
+        return "dicts", fn_name, prompt, golden, wrong, cases
+
+    if family == 4:
+        win_k = 2 + (p1 % 9)
+        is_min = (p1 // 9) % 2 == 1
+        fallback = -150 + rng.randrange(301)
+        scale = 1 + rng.randrange(5)
+        fn_name = "min_window_sum" if is_min else "max_window_sum"
+        param = rng.choice(("nums", "values", "arr", "seq"))
+        ext_word = "minimum" if is_min else "maximum"
+        cmp_op = "<" if is_min else ">"
+        scale_txt = f" multiplied by `{scale}`" if scale > 1 else ""
+        ret_expr = f"best * {scale}" if scale > 1 else "best"
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[int]) -> int` returning the {ext_word} sum{scale_txt} "
+            f"of any contiguous subarray of length {win_k}, or `{fallback}` if `len({param}) < {win_k}`."
+        )
+        golden = (
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    if len({param}) < {win_k}:\n"
+            f"        return {fallback}\n"
+            f"    cur = sum({param}[:{win_k}])\n"
+            f"    best = cur\n"
+            f"    for i in range({win_k}, len({param})):\n"
+            f"        cur += {param}[i] - {param}[i - {win_k}]\n"
+            f"        if cur {cmp_op} best:\n"
+            f"            best = cur\n"
+            f"    return {ret_expr}\n"
+        )
+        wrong = golden.replace(f"len({param})):", f"len({param}) - 1):")
+
+        def _g4(xs: list[int]) -> int:
+            if len(xs) < win_k:
+                return fallback
+            sums = [sum(xs[i : i + win_k]) for i in range(len(xs) - win_k + 1)]
+            return (min(sums) if is_min else max(sums)) * scale
+
+        tail_edge = [50] * win_k + [-50] if is_min else [1] * win_k + [50]
+        win_inputs = [[], [1] * (win_k - 1), tail_edge, [-5, -2, -3, -1, 10, 20, -4, 7]]
+        cases = [_jcase([cast("JsonValue", xs)], _g4(xs)) for xs in win_inputs]
+        return "sliding_window", fn_name, prompt, golden, wrong, cases
+
+    if family == 5:
+        min_val = -50 + (p2 % 101)
+        strict_min = rng.randrange(2) == 1
+        min_ok = min_val + 1 if strict_min else min_val
+        limit = 2 * min_ok + 2 + (p1 % 100)
+        fn_name = rng.choice(("count_pairs_at_most", "bounded_pair_count", "pair_sum_count"))
+        param = rng.choice(("nums", "values", "arr"))
+        min_op = ">" if strict_min else ">="
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[int]) -> int` returning the number of index "
+            f"pairs `(i, j)` with `i < j`, both elements `{min_op} {min_val}`, and `{param}[i] + {param}[j] <= {limit}`."
+        )
+        golden = (
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    arr = sorted(x for x in {param} if x {min_op} {min_val})\n"
+            f"    lo, hi = 0, len(arr) - 1\n"
+            f"    total = 0\n"
+            f"    while lo < hi:\n"
+            f"        if arr[lo] + arr[hi] <= {limit}:\n"
+            f"            total += hi - lo\n"
+            f"            lo += 1\n"
+            f"        else:\n"
+            f"            hi -= 1\n"
+            f"    return total\n"
+        )
+        wrong = golden.replace(f"<= {limit}", f"< {limit}")
+
+        def _g5(xs: list[int]) -> int:
+            filt = [x for x in xs if (x > min_val if strict_min else x >= min_val)]
+            n = len(filt)
+            return sum(1 for i in range(n) for j in range(i + 1, n) if filt[i] + filt[j] <= limit)
+
+        p_inputs = [
+            [],
+            [min_ok],
+            [min_val - 2, min_ok, limit - min_ok, limit - min_ok + 1],
+            [min_ok, min_ok + 1, limit - min_ok - 1, limit],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], _g5(xs)) for xs in p_inputs]
+        return "sliding_window", fn_name, prompt, golden, wrong, cases
+
+    if family == 6:
+        min_v = -60 + (p1 % 121)
+        max_v = min_v + 5 + (p2 % 80)
+        scale = 1 + rng.randrange(4)
+        fn_name = rng.choice(("dedupe_in_range", "unique_in_bounds", "distinct_in_range"))
+        param = rng.choice(("nums", "values", "items"))
+        app_expr = f"x * {scale}" if scale > 1 else "x"
+        scale_txt = f" multiplied by `{scale}`" if scale > 1 else ""
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[int]) -> list[int]` returning the distinct "
+            f"elements in `[{min_v}, {max_v}]`{scale_txt} in order of their first appearance."
+        )
+        golden = (
+            f"def {fn_name}({param}: list[int]) -> list[int]:\n"
+            f"    seen: set[int] = set()\n"
+            f"    out: list[int] = []\n"
+            f"    for x in {param}:\n"
+            f"        if {min_v} <= x <= {max_v} and x not in seen:\n"
+            f"            seen.add(x)\n"
+            f"            out.append({app_expr})\n"
+            f"    return out\n"
+        )
+        wrong = golden.replace(f"{min_v} <= x", f"{min_v} < x")
+
+        def _g6(xs: list[int]) -> list[int]:
+            seen: set[int] = set()
+            out: list[int] = []
+            for x in xs:
+                if min_v <= x <= max_v and x not in seen:
+                    seen.add(x)
+                    out.append(x * scale)
+            return out
+
+        d_inputs = [[], [min_v + 2, min_v, min_v - 1, max_v + 1, min_v + 2, min_v], [min_v - 3, min_v, max_v]]
+        cases = [_jcase([cast("JsonValue", xs)], cast("JsonValue", _g6(xs))) for xs in d_inputs]
+        return "sorting_dedup", fn_name, prompt, golden, wrong, cases
+
+    if family == 7:
+        gap = p1 % 81
+        min_width = p2 % 41
+        desc_out = rng.randrange(2) == 1
+        fn_name = rng.choice(("merge_intervals", "coalesce_intervals", "union_intervals"))
+        param = rng.choice(("intervals", "ranges", "spans"))
+        gap_txt = "overlapping or touching" if gap == 0 else f"overlapping or separated by at most {gap}"
+        order_txt = "in descending order of start" if desc_out else "in ascending order of start"
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[list[int]]) -> list[list[int]]` that "
+            f"sorts `[start, end]` integer intervals, merges any {gap_txt} intervals (`cur[0] <= prev[1] + {gap}`), "
+            f"keeps merged intervals with `end - start >= {min_width}`, and returns them {order_txt}."
+        )
+        ret_expr = "list(reversed(out))" if desc_out else "out"
+        golden = (
+            f"def {fn_name}({param}: list[list[int]]) -> list[list[int]]:\n"
+            f"    if not {param}:\n"
+            f"        return []\n"
+            f"    ordered = sorted({param})\n"
+            f"    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]\n"
+            f"    for lo, hi in ordered[1:]:\n"
+            f"        if lo <= merged[-1][1] + {gap}:\n"
+            f"            merged[-1][1] = max(merged[-1][1], hi)\n"
+            f"        else:\n"
+            f"            merged.append([lo, hi])\n"
+            f"    out = [iv for iv in merged if iv[1] - iv[0] >= {min_width}]\n"
+            f"    return {ret_expr}\n"
+        )
+        wrong = golden.replace(f"<= merged[-1][1] + {gap}", f"< merged[-1][1] + {gap}")
+
+        def _g7(ivs: list[list[int]]) -> list[list[int]]:
+            if not ivs:
+                return []
+            ordered = sorted(ivs)
+            merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+            for lo, hi in ordered[1:]:
+                if lo <= merged[-1][1] + gap:
+                    merged[-1][1] = max(merged[-1][1], hi)
+                else:
+                    merged.append([lo, hi])
+            out = [iv for iv in merged if iv[1] - iv[0] >= min_width]
+            return list(reversed(out)) if desc_out else out
+
+        span = max(2, min_width + 3)
+        iv_inputs = [
+            [],
+            [[1, 1 + span], [1 + span + gap, 1 + 2 * span + gap], [200 + 2 * gap, 200 + 2 * gap + span]],
+            [[50, 50 + span], [1, 4], [2, 3], [50 + span + gap, 50 + 2 * span + gap]],
+        ]
+        cases = [_jcase([cast("JsonValue", ivs)], cast("JsonValue", _g7(ivs))) for ivs in iv_inputs]
+        return "sorting_dedup", fn_name, prompt, golden, wrong, cases
+
+    if family == 8:
+        thresh = -100 + (p1 % 201)
+        upper = thresh + 5 + (p2 % 81)
+        fn_name = rng.choice(("longest_streak", "max_valid_run", "longest_in_range"))
+        param = rng.choice(("nums", "values", "readings", "series"))
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[int]) -> int` returning the length of the "
+            f"longest contiguous run of elements in `[{thresh}, {upper}]`."
+        )
+        golden = (
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    best = 0\n"
+            f"    cur = 0\n"
+            f"    for x in {param}:\n"
+            f"        if {thresh} <= x <= {upper}:\n"
+            f"            cur += 1\n"
+            f"            if cur > best:\n"
+            f"                best = cur\n"
+            f"        else:\n"
+            f"            cur = 0\n"
+            f"    return best\n"
+        )
+        wrong = golden.replace(f"{thresh} <= x", f"{thresh} < x")
+
+        def _g8(xs: list[int]) -> int:
+            best = cur = 0
+            for x in xs:
+                if thresh <= x <= upper:
+                    cur += 1
+                    best = max(best, cur)
+                else:
+                    cur = 0
+            return best
+
+        s_inputs = [
+            [],
+            [thresh - 1, thresh, thresh + 1, upper, upper + 1],
+            [thresh + 2, thresh - 2, thresh, thresh, upper],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], _g8(xs)) for xs in s_inputs]
+        return "boundary_loops", fn_name, prompt, golden, wrong, cases
+
+    if family == 9:
+        lo_v = -80 + (p1 % 161)
+        hi_v = lo_v + 4 + (p2 % 71)
+        scale = 1 + rng.randrange(9)
+        offset = -15 + rng.randrange(31)
+        fn_name = rng.choice(("clamp_and_scale", "clip_and_transform", "bound_values"))
+        param = rng.choice(("nums", "values", "arr"))
+        if offset == 0:
+            expr_c = f"min({hi_v}, max({lo_v}, x)) * {scale}"
+            expr_w = f"x * {scale}"
+            off_txt = ""
+        elif offset > 0:
+            expr_c = f"min({hi_v}, max({lo_v}, x)) * {scale} + {offset}"
+            expr_w = f"x * {scale} + {offset}"
+            off_txt = f" and adds `{offset}`"
+        else:
+            expr_c = f"min({hi_v}, max({lo_v}, x)) * {scale} - {abs(offset)}"
+            expr_w = f"x * {scale} - {abs(offset)}"
+            off_txt = f" and subtracts `{abs(offset)}`"
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[int]) -> list[int]` that clamps each element "
+            f"to the closed interval `[{lo_v}, {hi_v}]`, multiplies the clamped value by `{scale}`{off_txt}."
+        )
+        golden = f"def {fn_name}({param}: list[int]) -> list[int]:\n    return [{expr_c} for x in {param}]\n"
+        wrong = (
+            f"def {fn_name}({param}: list[int]) -> list[int]:\n"
+            f"    return [{expr_w} for x in {param} if {lo_v} <= x <= {hi_v}]\n"
+        )
+
+        def _g9(xs: list[int]) -> list[int]:
+            return [min(hi_v, max(lo_v, x)) * scale + offset for x in xs]
+
+        c_inputs = [[], [lo_v - 5, lo_v, (lo_v + hi_v) // 2, hi_v, hi_v + 5], [lo_v - 1, hi_v + 1]]
+        cases = [_jcase([cast("JsonValue", xs)], cast("JsonValue", _g9(xs))) for xs in c_inputs]
+        return "boundary_loops", fn_name, prompt, golden, wrong, cases
+
+    if family == 10:
+        not_found = -(1 + (p1 % 200))
+        offset = p2 % 51
+        fn_name = rng.choice(("find_sorted", "binary_lookup", "search_sorted"))
+        arr_p = rng.choice(("nums", "arr", "values"))
+        tgt_p = rng.choice(("target", "key", "goal"))
+        ret_hit = f"mid + {offset}" if offset > 0 else "mid"
+        wrong = (
+            f"def {fn_name}({arr_p}: list[int], {tgt_p}: int) -> int:\n"
+            f"    lo, hi = 0, len({arr_p}) - 1\n"
+            f"    while lo < hi:\n"
+            f"        mid = (lo + hi) // 2\n"
+            f"        if {arr_p}[mid] == {tgt_p}:\n"
+            f"            return {ret_hit}\n"
+            f"        if {arr_p}[mid] < {tgt_p}:\n"
+            f"            lo = mid + 1\n"
+            f"        else:\n"
+            f"            hi = mid - 1\n"
+            f"    return {not_found}\n"
+        )
+        golden = wrong.replace("while lo < hi:", "while lo <= hi:")
+        idx_desc = f"`index + {offset}` of `{tgt_p}`" if offset > 0 else f"the index of `{tgt_p}`"
+        prompt = (
+            f"Fix the bug in the Python function below so `{fn_name}({arr_p}: list[int], {tgt_p}: int) -> int` "
+            f"returns {idx_desc} in sorted list `{arr_p}`, or `{not_found}` if not present.\n\n"
+            f"```python\n{wrong}```"
+        )
+        base = -10 + ((p2 // 51) % 25)
+        arr = [base, base + 3, base + 7, base + 12, base + 20]
+        bs_cases: list[tuple[list[int], int, int]] = [
+            ([], base, not_found),
+            ([base], base, offset),
+            (arr, arr[0], offset),
+            (arr, arr[-1], len(arr) - 1 + offset),
+            (arr, base + 4, not_found),
+        ]
+        cases = [_jcase([cast("JsonValue", a), t], e) for a, t, e in bs_cases]
+        return "debugging", fn_name, prompt, golden, wrong, cases
+
+    # family == 11: debugging init-to-zero bug on max gain / max drop.
+    floor_val = p1 % 151
+    mult = 1 + (p2 % 30)
+    is_gain = rng.randrange(2) == 1
+    param = rng.choice(("nums", "prices", "series", "values"))
+    if is_gain:
+        fn_name = rng.choice(("max_gain", "best_profit", "largest_rise"))
+        wrong = (
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    low = 0\n"
+            f"    best = {floor_val}\n"
+            f"    for x in {param}:\n"
+            f"        if x < low:\n"
+            f"            low = x\n"
+            f"        elif (x - low) * {mult} > best:\n"
+            f"            best = (x - low) * {mult}\n"
+            f"    return best\n"
+        )
+        golden = (
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    if not {param}:\n"
+            f"        return {floor_val}\n"
+            f"    low = {param}[0]\n"
+            f"    best = {floor_val}\n"
+            f"    for x in {param}[1:]:\n"
+            f"        if x < low:\n"
+            f"            low = x\n"
+            f"        elif (x - low) * {mult} > best:\n"
+            f"            best = (x - low) * {mult}\n"
+            f"    return best\n"
+        )
+        prompt = (
+            f"Fix the bug in the Python function below so `{fn_name}({param}: list[int]) -> int` returns "
+            f"`max({floor_val}, max_{{i < j}} ({param}[j] - {param}[i]) * {mult})` even when all numbers are positive.\n\n"
+            f"```python\n{wrong}```"
+        )
+
+        def _g11_gain(xs: list[int]) -> int:
+            if not xs:
+                return floor_val
+            low = xs[0]
+            best = floor_val
+            for x in xs[1:]:
+                if x < low:
+                    low = x
+                elif (x - low) * mult > best:
+                    best = (x - low) * mult
+            return best
+
+        off = 5 + rng.randrange(12)
+        gain_span = floor_val + 4
+        mg_inputs = [[], [off], [off, off + 2, off + gain_span], [off + 10, off + 3, off + 9, off + 2]]
+        cases = [_jcase([cast("JsonValue", xs)], _g11_gain(xs)) for xs in mg_inputs]
+        return "debugging", fn_name, prompt, golden, wrong, cases
+
+    fn_name = rng.choice(("max_drop", "worst_drawdown", "largest_fall"))
+    wrong = (
+        f"def {fn_name}({param}: list[int]) -> int:\n"
+        f"    peak = 0\n"
+        f"    best = {floor_val}\n"
+        f"    for x in {param}:\n"
+        f"        if x > peak:\n"
+        f"            peak = x\n"
+        f"        elif (peak - x) * {mult} > best:\n"
+        f"            best = (peak - x) * {mult}\n"
+        f"    return best\n"
+    )
+    golden = (
+        f"def {fn_name}({param}: list[int]) -> int:\n"
+        f"    if not {param}:\n"
+        f"        return {floor_val}\n"
+        f"    peak = {param}[0]\n"
+        f"    best = {floor_val}\n"
+        f"    for x in {param}[1:]:\n"
+        f"        if x > peak:\n"
+        f"            peak = x\n"
+        f"        elif (peak - x) * {mult} > best:\n"
+        f"            best = (peak - x) * {mult}\n"
+        f"    return best\n"
+    )
+    prompt = (
+        f"Fix the bug in the Python function below so `{fn_name}({param}: list[int]) -> int` returns "
+        f"`max({floor_val}, max_{{i < j}} ({param}[i] - {param}[j]) * {mult})` even when all numbers are negative.\n\n"
+        f"```python\n{wrong}```"
+    )
+
+    def _g11_drop(xs: list[int]) -> int:
+        if not xs:
+            return floor_val
+        peak = xs[0]
+        best = floor_val
+        for x in xs[1:]:
+            if x > peak:
+                peak = x
+            elif (peak - x) * mult > best:
+                best = (peak - x) * mult
+        return best
+
+    off = 5 + rng.randrange(12)
+    drop_span = floor_val + 4
+    md_inputs = [[], [-off], [-off, -off - drop_span, -off - 2], [-10 - floor_val, -2, -9 - floor_val, -1]]
+    cases = [_jcase([cast("JsonValue", xs)], _g11_drop(xs)) for xs in md_inputs]
+    return "debugging", fn_name, prompt, golden, wrong, cases
+
+
+def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
+    family: int,
+    p1: int,
+    p2: int,
+    rng: random.Random,
+    *,
+    expanded: bool = False,
+) -> tuple[str, str, str, str, str, list[JsonValue]]:
     """Return `(category, fn_name, prompt, golden, wrong, cases)` for one broad Python family."""
+    if expanded:
+        return _build_broad_code_train_expanded(family, p1, p2, rng)
     if family == 0:
         # String manipulation: filter & normalize prefixed tokens within length bounds.
         min_len = 2 + (p1 % 8)
@@ -2779,9 +7256,18 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
     return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
 
-def make_broad_code(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0914
+def make_broad_code(
+    seed: int,
+    *,
+    split: TaskSplit = "train",
+    family: int | None = None,
+) -> Task:  # noqa: PLR0914
     """Generate a diverse split-partitioned Python coding task across 8 categories (18 families) with unit tests."""
-    rng = _rng_for(f"broad_code_{split}", seed)
+    if family is not None and not 0 <= family < 18:
+        raise ValueError(f"Broad code family must be in 0..17, got {family}")
+    rng_tag = f"broad_code_{split}" if family is None else f"broad_code_{split}_f{family}"
+    rng = _rng_for(rng_tag, seed)
+    expanded = split == "train"
     category = ""
     fn_name = ""
     prompt = ""
@@ -2790,10 +7276,12 @@ def make_broad_code(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: 
     cases: list[JsonValue] = []
     canon = ""
     for _ in range(512):
-        family = rng.randrange(18)
+        fam = rng.randrange(18) if family is None else family
         p1 = rng.randint(0, 9999)
         p2 = rng.randint(0, 9999)
-        category, fn_name, prompt, golden, wrong, cases = _build_broad_code_family(family, p1, p2, rng)
+        category, fn_name, prompt, golden, wrong, cases = _build_broad_code_family(
+            fam, p1, p2, rng, expanded=expanded
+        )
         p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
         canon = f"broad_code:{category}:{fn_name}:{p_digest}"
         if _split_bucket(canon) != split:
@@ -2820,6 +7308,1138 @@ def make_broad_code(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: 
             "canonical_key": canon,
         },
         max_new_tokens=256,
+        reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Contract-driven Python Code generator (prose / HumanEval-docstring / MBPP-asserts)
+# ---------------------------------------------------------------------------
+
+_CONTRACT_CODE_STYLES: tuple[ContractCodeStyle, ...] = ("prose", "docstring", "examples")
+
+
+def _format_contract_prompt(  # noqa: PLR0913
+    style: ContractCodeStyle,
+    *,
+    fn_name: str,
+    imports_src: str,
+    sig_args: str,
+    ret_type: str,
+    prose_desc: str,
+    doc_summary: str,
+    cases: Sequence[JsonValue],
+) -> str:
+    """Format one contract-code prompt as prose (40%), HumanEval docstring (30%), or MBPP asserts (30%)."""
+    if style == "prose":
+        return f"{prose_desc} Return only the Python solution inside a single ```python``` block."
+
+    preview = [cast("dict[str, JsonValue]", c) for c in cases[:3]]
+    if style == "docstring":
+        doctest_lines: list[str] = []
+        for item in preview:
+            args_list = cast("list[JsonValue]", item["args"])
+            args_txt = ", ".join(repr(a) for a in args_list)
+            doctest_lines.append(f"    >>> {fn_name}({args_txt})")
+            doctest_lines.append(f"    {item['expected']!r}")
+        imp_block = f"{imports_src}\n\n" if imports_src else ""
+        stub = (
+            f"{imp_block}def {fn_name}({sig_args}) -> {ret_type}:\n"
+            + f'    """{doc_summary}\n\n'
+            + "\n".join(doctest_lines)
+            + '\n    """\n'
+        )
+        return (
+            "Complete the following Python function. Return only valid Python code inside a single ```python``` block.\n\n"
+            f"```python\n{stub}```"
+        )
+
+    assert_lines: list[str] = []
+    for item in preview:
+        args_list = cast("list[JsonValue]", item["args"])
+        args_txt = ", ".join(repr(a) for a in args_list)
+        assert_lines.append(f"assert {fn_name}({args_txt}) == {item['expected']!r}")
+    return (
+        f"{prose_desc}\n\n"
+        + "Your code should pass these tests:\n"
+        + "```python\n"
+        + "\n".join(assert_lines)
+        + "\n```\n\n"
+        + "Return only the Python solution inside a single ```python``` block."
+    )
+
+
+def _contract_canon(fam: int, fn_name: str, sig_args: str, prose: str) -> str:
+    digest = hashlib.blake2b(f"{fn_name}|{sig_args}|{prose}".encode("utf-8"), digest_size=8).hexdigest()
+    return f"cc{fam}:{digest}"
+
+
+def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
+    fam: int,
+    rng: random.Random,
+) -> tuple[str, str, str, str, str, str, str, str, list[JsonValue], str]:
+    """Build contract-code families 0..6 (multi-arg arithmetic, math, parsing, regex, running stats, window, matrix)."""
+    if fam == 0:
+        # Multi-arg arithmetic / number theory: count or sum integers in [lo, hi] (or [lo, hi)) divisible by d1 or d2, excluding excl.
+        d1 = rng.randint(2, 13)
+        d2 = rng.randint(2, 19)
+        while d2 == d1:
+            d2 = rng.randint(2, 19)
+        d3_cand = rng.randint(3, 17)
+        excl = rng.choice((0, d1 + d2, d1 * d2, d3_cand))
+        incl_hi = bool(rng.getrandbits(1))
+        agg_mode = rng.choice(("count", "sum"))
+        scale = 1 if agg_mode == "count" else rng.randint(1, 5)
+        p_lo, p_hi = rng.choice((("lo", "hi"), ("start", "end"), ("low", "high")))
+        fn_name = (
+            rng.choice(("count_multiples", "count_divisible", "num_multiples"))
+            if agg_mode == "count"
+            else rng.choice(("sum_multiples", "total_divisible", "sum_matching_ints"))
+        )
+        sig_args = f"{p_lo}: int, {p_hi}: int"
+        bound_desc = f"`{p_lo} <= x <= {p_hi}`" if incl_hi else f"`{p_lo} <= x < {p_hi}`"
+        range_expr = f"range({p_lo}, {p_hi} + 1)" if incl_hi else f"range({p_lo}, {p_hi})"
+        empty_cond = f"{p_lo} > {p_hi}" if incl_hi else f"{p_lo} >= {p_hi}"
+        excl_txt = f", excluding multiples of `{excl}`" if excl else ""
+        cond = f"(x % {d1} == 0 or x % {d2} == 0) and x % {excl} != 0" if excl else f"x % {d1} == 0 or x % {d2} == 0"
+        if agg_mode == "count":
+            goal_txt = "how many integers `x`"
+            doc_act = "Count integers"
+            acc_expr = "total += 1"
+        else:
+            goal_txt = f"the sum of `x * {scale}` over integers `x`" if scale > 1 else "the sum of integers `x`"
+            doc_act = f"Sum x * {scale} for integers" if scale > 1 else "Sum integers"
+            acc_expr = f"total += x * {scale}" if scale > 1 else "total += x"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> int` returning {goal_txt} "
+            f"with {bound_desc} that are divisible by `{d1}` or `{d2}`{excl_txt} (return `0` if the range is empty)."
+        )
+        doc = f"{doc_act} satisfying {bound_desc} divisible by {d1} or {d2}{excl_txt}."
+        golden = (
+            f"def {fn_name}({sig_args}) -> int:\n"
+            f"    if {empty_cond}:\n"
+            f"        return 0\n"
+            f"    total = 0\n"
+            f"    for x in {range_expr}:\n"
+            f"        if {cond}:\n"
+            f"            {acc_expr}\n"
+            f"    return total\n"
+        )
+
+        def _f0(lo_v: int, hi_v: int) -> int:
+            if (lo_v > hi_v) if incl_hi else (lo_v >= hi_v):
+                return 0
+            stop = hi_v + 1 if incl_hi else hi_v
+            vals = [x for x in range(lo_v, stop) if (x % d1 == 0 or x % d2 == 0) and (excl == 0 or x % excl != 0)]
+            return len(vals) if agg_mode == "count" else sum(x * scale for x in vals)
+
+        b = rng.randint(-6, 6)
+        raw_c = [(1, 20), (b, b + 35), (10, 5), (0, d1 * d2 + 3)]
+        cases = [_jcase([lo_v, hi_v], _f0(lo_v, hi_v)) for lo_v, hi_v in raw_c]
+        return "multi_arg_div_count", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(0, fn_name, sig_args, prose)
+
+    if fam == 1:
+        # `import math`: bounded list GCD or LCM with configurable min/max bounds, fallback, and output scale.
+        use_lcm = bool(rng.getrandbits(1))
+        min_val = rng.randint(1, 35)
+        max_val = min_val + rng.randint(15, 110)
+        fallback = rng.choice((-1, 0, 1, 2, 10, 100))
+        scale_out = rng.randint(1, 5)
+        param = rng.choice(("nums", "values", "items"))
+        op_name = "lcm" if use_lcm else "gcd"
+        fn_name = (
+            rng.choice(("list_lcm", "bounded_lcm", "range_lcm"))
+            if use_lcm
+            else rng.choice(("list_gcd", "bounded_gcd", "range_gcd"))
+        )
+        sig_args = f"{param}: list[int]"
+        scale_txt = f" multiplied by `{scale_out}`" if scale_out > 1 else ""
+        ret_expr = f"math.{op_name}(*qual) * {scale_out}" if scale_out > 1 else f"math.{op_name}(*qual)"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> int` using `math.{op_name}` to return the {op_name.upper()} "
+            f"of all integers `x` in `{param}` with `{min_val} <= x <= {max_val}`{scale_txt}, or `{fallback}` if none qualify."
+        )
+        doc = f"Return {op_name.upper()} of ints in [{min_val}, {max_val}]{scale_txt}, or {fallback} if none."
+        golden = (
+            "import math\n\n"
+            f"def {fn_name}({sig_args}) -> int:\n"
+            f"    qual = [x for x in {param} if {min_val} <= x <= {max_val}]\n"
+            "    if not qual:\n"
+            f"        return {fallback}\n"
+            f"    return {ret_expr}\n"
+        )
+
+        def _f1(xs: list[int]) -> int:
+            qual = [x for x in xs if min_val <= x <= max_val]
+            if not qual:
+                return fallback
+            val = math.lcm(*qual) if use_lcm else math.gcd(*qual)
+            return val * scale_out
+
+        g = rng.randint(2, 6)
+        m1 = ((min_val + g - 1) // g) * g
+        m2 = min(max_val, m1 + g)
+        m3 = min(max_val, m1 + 2 * g)
+        raw_xs = [[], [min_val - 1, max_val + 1], [m1, m2, m3], [min_val, min_val + 1, max_val + 5]]
+        cases = [_jcase([cast("JsonValue", xs)], _f1(xs)) for xs in raw_xs]
+        return "math_gcd_lcm", fn_name, "import math", sig_args, "int", prose, doc, golden, cases, _contract_canon(1, fn_name, sig_args, prose)
+
+    if fam == 2:
+        # String parsing / normalization: parse `k<kv_sep>v` pairs separated by `item_sep` with threshold & aggregation.
+        item_sep = rng.choice((";", ",", "|", "/", "&"))
+        kv_sep = rng.choice(("=", ":", "->"))
+        thresh = rng.randint(-30, 60)
+        cmp_op = rng.choice((">=", ">", "<="))
+        agg = rng.choice(("sum", "count", "max"))
+        mult = rng.randint(1, 5) if agg == "sum" else 1
+        param = rng.choice(("raw", "text", "record"))
+        fn_name = (
+            rng.choice(("sum_kv_records", "total_kv_values", "aggregate_kv"))
+            if agg == "sum"
+            else (rng.choice(("count_kv_records", "count_matching_kv")) if agg == "count" else rng.choice(("max_kv_value", "peak_kv_value")))
+        )
+        sig_args = f"{param}: str"
+        if agg == "sum":
+            agg_desc = f"returns the sum of `value * {mult}`" if mult > 1 else "returns the sum of values"
+            init_code = "    total = 0\n"
+            upd_code = f"            total += val * {mult}\n" if mult > 1 else "            total += val\n"
+            ret_code = "    return total\n"
+        elif agg == "count":
+            agg_desc = "returns the count of qualifying pairs"
+            init_code = "    total = 0\n"
+            upd_code = "            total += 1\n"
+            ret_code = "    return total\n"
+        else:
+            agg_desc = "returns the maximum qualifying value (or `0` if none qualify)"
+            init_code = "    vals: list[int] = []\n"
+            upd_code = "            vals.append(val)\n"
+            ret_code = "    return max(vals) if vals else 0\n"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> int` that splits `{param}` on `{item_sep}`, "
+            f"parses each `key{kv_sep}value` token (stripping surrounding spaces and skipping tokens without `{kv_sep}`), "
+            f"keeps integer values satisfying `value {cmp_op} {thresh}`, and {agg_desc}."
+        )
+        doc = f"Split {param} by '{item_sep}', parse key{kv_sep}int pairs with value {cmp_op} {thresh}, and {agg_desc}."
+        golden = (
+            f"def {fn_name}({sig_args}) -> int:\n"
+            f"{init_code}"
+            f"    for part in {param}.split({item_sep!r}):\n"
+            "        part = part.strip()\n"
+            f"        if {kv_sep!r} not in part:\n"
+            "            continue\n"
+            f"        _, val_s = part.split({kv_sep!r}, 1)\n"
+            "        val = int(val_s.strip())\n"
+            f"        if val {cmp_op} {thresh}:\n"
+            f"{upd_code}"
+            f"{ret_code}"
+        )
+
+        def _f2(s: str) -> int:
+            vals: list[int] = []
+            for part in s.split(item_sep):
+                p = part.strip()
+                if kv_sep in p:
+                    _, vs = p.split(kv_sep, 1)
+                    v = int(vs.strip())
+                    ok = (v >= thresh) if cmp_op == ">=" else ((v > thresh) if cmp_op == ">" else (v <= thresh))
+                    if ok:
+                        vals.append(v)
+            if agg == "sum":
+                return sum(v * mult for v in vals)
+            if agg == "count":
+                return len(vals)
+            return max(vals) if vals else 0
+
+        s1 = f"a{kv_sep}{thresh}{item_sep} b{kv_sep}{thresh - 3}{item_sep} c{kv_sep}{thresh + 7}"
+        s2 = f"x{kv_sep}{thresh + 1}{item_sep} badtoken{item_sep} y{kv_sep}{thresh - 1}"
+        s3 = f"only{kv_sep}{thresh + 4}"
+        cases = [_jcase([s], _f2(s)) for s in ("", s1, s2, s3)]
+        return "kv_string_parse", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(2, fn_name, sig_args, prose)
+
+    if fam == 3:
+        # `import re`: extract signed/unsigned integers in [lo_v, hi_v] and aggregate.
+        allow_neg = bool(rng.getrandbits(1))
+        lo_v = rng.randint(-25, 35) if allow_neg else rng.randint(1, 35)
+        hi_v = lo_v + rng.randint(10, 90)
+        agg = rng.choice(("sum", "count", "sorted_unique"))
+        param = rng.choice(("text", "raw", "line"))
+        pat = r"-?\d+" if allow_neg else r"\d+"
+        kind_txt = "signed" if allow_neg else "unsigned"
+        sig_args = f"{param}: str"
+        if agg == "sum":
+            fn_name = rng.choice(("sum_extracted_ints", "sum_bounded_ints", "total_regex_ints"))
+            ret_t = "int"
+            goal_txt = f"return the sum of extracted integers in `[{lo_v}, {hi_v}]`"
+            body_l = f"    return sum(n for n in nums if {lo_v} <= n <= {hi_v})\n"
+        elif agg == "count":
+            fn_name = rng.choice(("count_extracted_ints", "count_bounded_ints", "num_regex_ints"))
+            ret_t = "int"
+            goal_txt = f"return how many extracted integers lie in `[{lo_v}, {hi_v}]`"
+            body_l = f"    return sum(1 for n in nums if {lo_v} <= n <= {hi_v})\n"
+        else:
+            fn_name = rng.choice(("unique_extracted_ints", "sorted_bounded_ints", "extract_unique_ints"))
+            ret_t = "list[int]"
+            goal_txt = f"return the sorted distinct extracted integers in `[{lo_v}, {hi_v}]`"
+            body_l = f"    return sorted({{n for n in nums if {lo_v} <= n <= {hi_v}}})\n"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> {ret_t}` using `re` to extract all {kind_txt} integers "
+            f"from `{param}` and {goal_txt}."
+        )
+        doc = f"Extract all {kind_txt} integers from {param} and {goal_txt}."
+        golden = (
+            "import re\n\n"
+            f"def {fn_name}({sig_args}) -> {ret_t}:\n"
+            f"    nums = [int(tok) for tok in re.findall(r'{pat}', {param})]\n"
+            f"{body_l}"
+        )
+
+        def _f3(s: str) -> JsonValue:
+            xs = [int(m.group(0)) for m in re.finditer(pat, s) if lo_v <= int(m.group(0)) <= hi_v]
+            if agg == "sum":
+                return sum(xs)
+            if agg == "count":
+                return len(xs)
+            return cast("JsonValue", sorted(set(xs)))
+
+        raw_t = [
+            "no digits here",
+            f"id={lo_v - 3}, ok={lo_v}, bonus={hi_v}, over={hi_v + 9}",
+            f"delta {-abs(lo_v) - 4} gain {lo_v + 5} dup {lo_v + 5} end {lo_v + 1}",
+        ]
+        cases = [_jcase([t], _f3(t)) for t in raw_t]
+        return "regex_int_extract", fn_name, "import re", sig_args, ret_t, prose, doc, golden, cases, _contract_canon(3, fn_name, sig_args, prose)
+
+    if fam == 4:
+        # Running balance / accumulation threshold crossing with configurable comparator, per-step bias, index offset, and fallback.
+        op_s = rng.choice(("<", "<=", ">", ">="))
+        step_offset = rng.randint(0, 12)
+        not_found = -rng.randint(1, 25)
+        step_bias = rng.randint(-5, 5)
+        p_st, p_ds, p_lim = rng.choice((("start", "deltas", "limit"), ("initial", "changes", "threshold"), ("balance", "steps", "target")))
+        fn_name = (
+            rng.choice(("first_below_limit", "crossing_index", "find_limit_breach"))
+            if op_s in {"<", "<="}
+            else rng.choice(("first_above_limit", "reach_threshold", "find_target_step"))
+        )
+        sig_args = f"{p_st}: int, {p_ds}: list[int], {p_lim}: int"
+        bias_txt = (
+            ""
+            if step_bias == 0
+            else (f" plus a fixed per-step adjustment of `+{step_bias}`" if step_bias > 0 else f" plus a fixed per-step adjustment of `{step_bias}`")
+        )
+        upd_line = f"        bal += d + {step_bias}\n" if step_bias > 0 else (f"        bal += d - {abs(step_bias)}\n" if step_bias < 0 else "        bal += d\n")
+        ret_hit = f"idx + {step_offset}" if step_offset > 0 else "idx"
+        idx_txt = f"`index + {step_offset}`" if step_offset > 0 else "0-based index"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> int` that applies each change in `{p_ds}`{bias_txt} "
+            f"to `{p_st}` in order and returns the first {idx_txt} where the running balance is `{op_s} {p_lim}`, "
+            f"or `{not_found}` if it never crosses."
+        )
+        doc = f"Apply {p_ds}{bias_txt} to {p_st}; return first {idx_txt} where balance {op_s} {p_lim}, else {not_found}."
+        golden = (
+            f"def {fn_name}({sig_args}) -> int:\n"
+            f"    bal = {p_st}\n"
+            f"    for idx, d in enumerate({p_ds}):\n"
+            f"{upd_line}"
+            f"        if bal {op_s} {p_lim}:\n"
+            f"            return {ret_hit}\n"
+            f"    return {not_found}\n"
+        )
+
+        def _f4(st: int, ds: list[int], lim: int) -> int:
+            bal = st
+            for idx, d in enumerate(ds):
+                bal += d + step_bias
+                hit = (
+                    (bal < lim)
+                    if op_s == "<"
+                    else ((bal <= lim) if op_s == "<=" else ((bal > lim) if op_s == ">" else (bal >= lim)))
+                )
+                if hit:
+                    return idx + step_offset
+            return not_found
+
+        base_s = rng.randint(5, 25)
+        lim_v = rng.randint(-5, 5)
+        if op_s in {"<", "<="}:
+            raw_4: list[tuple[int, list[int], int]] = [
+                (base_s, [], lim_v),
+                (base_s, [-3 - step_bias, -(base_s - lim_v - 3) - step_bias, -2 - step_bias], lim_v),
+                (base_s, [2 - step_bias, 3 - step_bias, -1 - step_bias], lim_v),
+                (lim_v + 2, [-2 - step_bias, -1 - step_bias], lim_v),
+            ]
+        else:
+            raw_4 = [
+                (lim_v - 10, [], lim_v),
+                (lim_v - 10, [4 - step_bias, 6 - step_bias, 3 - step_bias], lim_v),
+                (lim_v - 10, [1 - step_bias, 2 - step_bias], lim_v),
+                (lim_v - 2, [2 - step_bias, 1 - step_bias], lim_v),
+            ]
+        cases = [_jcase([st, cast("JsonValue", ds), lim], _f4(st, ds, lim)) for st, ds, lim in raw_4]
+        return "running_balance_cross", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(4, fn_name, sig_args, prose)
+
+    if fam == 5:
+        # Rolling window stats with stride, bias, and optional lower filter.
+        stat_mode = rng.choice(("max", "min", "sum", "range", "floor_avg"))
+        stride = rng.randint(1, 4)
+        bias = rng.randint(-10, 10)
+        use_min_out = bool(rng.getrandbits(1))
+        min_out = rng.randint(-25, 25) if use_min_out else None
+        p_arr, p_k = rng.choice((("nums", "k"), ("values", "size"), ("arr", "win")))
+        fn_name = f"rolling_{stat_mode}" if stride == 1 else f"strided_{stat_mode}"
+        sig_args = f"{p_arr}: list[int], {p_k}: int"
+        stat_expr = {
+            "max": "max(w)",
+            "min": "min(w)",
+            "sum": "sum(w)",
+            "range": "max(w) - min(w)",
+            "floor_avg": f"sum(w) // {p_k}",
+        }[stat_mode]
+        stat_desc = {
+            "max": "`max`",
+            "min": "`min`",
+            "sum": "`sum`",
+            "range": "spread (`max - min`)",
+            "floor_avg": f"integer floor average (`sum // {p_k}`)",
+        }[stat_mode]
+        val_expr = f"{stat_expr} + {bias}" if bias > 0 else (f"{stat_expr} - {abs(bias)}" if bias < 0 else stat_expr)
+        bias_txt = "" if bias == 0 else (f" plus `{bias}`" if bias > 0 else f" minus `{abs(bias)}`")
+        stride_txt = f" stepping by stride `{stride}`" if stride > 1 else ""
+        filt_txt = f", keeping only results `>= {min_out}`" if min_out is not None else ""
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> list[int]` returning the {stat_desc}{bias_txt} "
+            f"for each contiguous window of length `{p_k}`{stride_txt}{filt_txt} "
+            f"(return `[]` if `{p_k} <= 0` or `{p_k} > len({p_arr})`)."
+        )
+        doc = f"Compute rolling {stat_mode}{bias_txt} over length-{p_k} windows (stride {stride}){filt_txt}."
+        append_block = (
+            f"        if val >= {min_out}:\n            out.append(val)\n"
+            if min_out is not None
+            else "        out.append(val)\n"
+        )
+        golden = (
+            f"def {fn_name}({sig_args}) -> list[int]:\n"
+            f"    if {p_k} <= 0 or {p_k} > len({p_arr}):\n"
+            "        return []\n"
+            "    out: list[int] = []\n"
+            f"    for i in range(0, len({p_arr}) - {p_k} + 1, {stride}):\n"
+            f"        w = {p_arr}[i : i + {p_k}]\n"
+            f"        val = {val_expr}\n"
+            f"{append_block}"
+            "    return out\n"
+        )
+
+        def _f5(xs: list[int], k: int) -> list[int]:
+            if k <= 0 or k > len(xs):
+                return []
+            out: list[int] = []
+            for i in range(0, len(xs) - k + 1, stride):
+                w = xs[i : i + k]
+                raw = (
+                    max(w)
+                    if stat_mode == "max"
+                    else (min(w) if stat_mode == "min" else (sum(w) if stat_mode == "sum" else (max(w) - min(w) if stat_mode == "range" else sum(w) // k)))
+                )
+                val = raw + bias
+                if min_out is None or val >= min_out:
+                    out.append(val)
+            return out
+
+        k_v = rng.randint(2, 4)
+        arr = [rng.randint(-8, 14) for _ in range(k_v + stride * 2 + 2)]
+        raw_5: list[tuple[list[int], int]] = [([], 2), ([1, 2], 3), (arr, k_v), (arr, 1)]
+        cases = [_jcase([cast("JsonValue", xs), k], cast("JsonValue", _f5(xs, k))) for xs, k in raw_5]
+        return "rolling_window_stat", fn_name, "", sig_args, "list[int]", prose, doc, golden, cases, _contract_canon(5, fn_name, sig_args, prose)
+
+    # fam == 6: Nested list / matrix transforms with scale, offset, and threshold filtering.
+    mat_mode = rng.choice(("col_sums", "row_maxes", "row_mins", "row_sums", "transpose"))
+    scale = rng.randint(1, 7)
+    offset = rng.randint(-15, 25)
+    min_cell = rng.randint(-12, 12)
+    param = rng.choice(("grid", "matrix", "rows"))
+    sig_args = f"{param}: list[list[int]]"
+    aff_txt = (
+        f"transformed as `val * {scale} + {offset}`"
+        if offset > 0
+        else (f"transformed as `val * {scale} - {abs(offset)}`" if offset < 0 else (f"multiplied by `{scale}`" if scale > 1 else "unchanged"))
+    )
+
+    def _aff_py(expr: str) -> str:
+        base_e = f"({expr}) * {scale}" if scale > 1 else expr
+        if offset > 0:
+            return f"{base_e} + {offset}"
+        if offset < 0:
+            return f"{base_e} - {abs(offset)}"
+        return base_e
+
+    if mat_mode == "col_sums":
+        fn_name = rng.choice(("column_sums", "col_totals", "sum_columns"))
+        ret_t = "list[int]"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> list[int]` returning, for each column of rectangular "
+            f"matrix `{param}`, the sum of entries `>= {min_cell}` in that column, {aff_txt} "
+            f"(return `[]` if `{param}` or its first row is empty)."
+        )
+        doc = f"For each column, sum cells >= {min_cell} and return each total {aff_txt}."
+        golden = (
+            f"def {fn_name}({sig_args}) -> list[int]:\n"
+            f"    if not {param} or not {param}[0]:\n"
+            "        return []\n"
+            f"    cols = len({param}[0])\n"
+            "    out: list[int] = []\n"
+            "    for c in range(cols):\n"
+            f"        s = sum(row[c] for row in {param} if row[c] >= {min_cell})\n"
+            f"        out.append({_aff_py('s')})\n"
+            "    return out\n"
+        )
+        g1 = [[rng.randint(min_cell - 4, min_cell + 10) for _ in range(3)] for _ in range(2)]
+        g2 = [[rng.randint(min_cell - 2, min_cell + 9) for _ in range(2)] for _ in range(3)]
+        raw_m: list[list[list[int]]] = [[], [[]], g1, g2]
+        cases = [
+            _jcase(
+                [cast("JsonValue", g)],
+                cast("JsonValue", [] if not g or not g[0] else [sum(r[c] for r in g if r[c] >= min_cell) * scale + offset for c in range(len(g[0]))]),
+            )
+            for g in raw_m
+        ]
+    elif mat_mode in {"row_maxes", "row_mins", "row_sums"}:
+        op_py = "max" if mat_mode == "row_maxes" else ("min" if mat_mode == "row_mins" else "sum")
+        fn_name = rng.choice(
+            {
+                "row_maxes": ("row_maxima", "row_peaks", "max_per_row"),
+                "row_mins": ("row_minima", "row_lows", "min_per_row"),
+                "row_sums": ("row_totals", "sum_rows", "row_sums"),
+            }[mat_mode]
+        )
+        ret_t = "list[int]"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> list[int]` that filters each row of `{param}` to "
+            f"entries `>= {min_cell}`, skips rows with no qualifying entries, and returns `{op_py}` of each "
+            f"qualifying row {aff_txt}."
+        )
+        doc = f"Keep cells >= {min_cell} per row, skip empty results, and return {op_py} {aff_txt}."
+        golden = (
+            f"def {fn_name}({sig_args}) -> list[int]:\n"
+            "    out: list[int] = []\n"
+            f"    for row in {param}:\n"
+            f"        qual = [x for x in row if x >= {min_cell}]\n"
+            "        if qual:\n"
+            f"            val = {op_py}(qual)\n"
+            f"            out.append({_aff_py('val')})\n"
+            "    return out\n"
+        )
+        g1 = [[rng.randint(min_cell - 4, min_cell + 10) for _ in range(3)] for _ in range(2)]
+        g2 = [[], [min_cell - 3, min_cell - 1], [min_cell, min_cell + 6]]
+        raw_m = [[], g1, g2]
+
+        def _row_ref(g: list[list[int]]) -> list[int]:
+            res: list[int] = []
+            for row in g:
+                q = [x for x in row if x >= min_cell]
+                if q:
+                    v = max(q) if op_py == "max" else (min(q) if op_py == "min" else sum(q))
+                    res.append(v * scale + offset)
+            return res
+
+        cases = [_jcase([cast("JsonValue", g)], cast("JsonValue", _row_ref(g))) for g in raw_m]
+    else:
+        fn_name = rng.choice(("transpose_grid", "transpose_scaled", "flip_matrix"))
+        ret_t = "list[list[int]]"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> list[list[int]]` returning the transpose of "
+            f"rectangular matrix `{param}` with every cell clamped below at `{min_cell}` (`max(x, {min_cell})`) "
+            f"and {aff_txt} (return `[]` for empty input)."
+        )
+        doc = f"Return transposed {param} with cells clamped to >= {min_cell} and {aff_txt}."
+        cell_e = _aff_py(f"max(row[c], {min_cell})")
+        golden = (
+            f"def {fn_name}({sig_args}) -> list[list[int]]:\n"
+            f"    if not {param} or not {param}[0]:\n"
+            "        return []\n"
+            f"    return [[{cell_e} for row in {param}] for c in range(len({param}[0]))]\n"
+        )
+        g1 = [[rng.randint(min_cell - 4, min_cell + 9) for _ in range(3)] for _ in range(2)]
+        g2 = [[rng.randint(min_cell - 3, min_cell + 7) for _ in range(2)] for _ in range(3)]
+        raw_m = [[], g1, g2]
+        cases = [
+            _jcase(
+                [cast("JsonValue", g)],
+                cast("JsonValue", [] if not g or not g[0] else [[max(r[c], min_cell) * scale + offset for r in g] for c in range(len(g[0]))]),
+            )
+            for g in raw_m
+        ]
+    return "matrix_transform", fn_name, "", sig_args, ret_t, prose, doc, golden, cases, _contract_canon(6, fn_name, sig_args, prose)
+
+
+def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
+    fam: int,
+    rng: random.Random,
+) -> tuple[str, str, str, str, str, str, str, str, list[JsonValue], str]:
+    """Build contract-code families 7..14 (Counter, defaultdict, bisect, itertools, intervals, stack, base, intersperse)."""
+    if fam == 7:
+        # `from collections import Counter`: frequent items with length bound, cap, case fold, and ordering knobs.
+        case_fold = bool(rng.getrandbits(1))
+        min_wlen = rng.randint(1, 6)
+        max_out = rng.randint(1, 10)
+        count_asc = bool(rng.getrandbits(1))
+        strip_p = bool(rng.getrandbits(1))
+        p_it, p_mc = rng.choice((("items", "min_count"), ("words", "threshold"), ("tokens", "min_freq")))
+        fn_name = rng.choice(("frequent_items", "top_repeated", "filter_frequent", "rank_frequent"))
+        sig_args = f"{p_it}: list[str], {p_mc}: int"
+        norm_steps: list[str] = []
+        if strip_p:
+            norm_steps.append("stripping `.,!?`")
+        if case_fold:
+            norm_steps.append("lowercasing")
+        norm_txt = f" ({' and '.join(norm_steps)})" if norm_steps else ""
+        ord_txt = "ascending count then alphabetically" if count_asc else "descending count then alphabetically"
+        key_expr = "(kv[1], kv[0])" if count_asc else "(-kv[1], kv[0])"
+        norm_expr = "x.strip('.,!?').lower()" if (strip_p and case_fold) else ("x.strip('.,!?')" if strip_p else ("x.lower()" if case_fold else "x"))
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> list[str]` using `collections.Counter` to normalize "
+            f"each string in `{p_it}`{norm_txt}, keep strings of length `>= {min_wlen}` appearing at least "
+            f"`{p_mc}` times, sort by {ord_txt}, and return up to `{max_out}` results."
+        )
+        doc = f"Normalize {p_it}{norm_txt}, keep len >= {min_wlen} with count >= {p_mc}, sort by {ord_txt}, cap at {max_out}."
+        golden = (
+            "from collections import Counter\n\n"
+            f"def {fn_name}({sig_args}) -> list[str]:\n"
+            f"    cleaned = [w for x in {p_it} if len(w := {norm_expr}) >= {min_wlen}]\n"
+            "    counts = Counter(cleaned)\n"
+            f"    ranked = sorted(((k, v) for k, v in counts.items() if v >= {p_mc}), key=lambda kv: {key_expr})\n"
+            f"    return [k for k, _ in ranked[:{max_out}]]\n"
+        )
+
+        def _f7(ws: list[str], mc: int) -> list[str]:
+            cnts: dict[str, int] = {}
+            for x in ws:
+                w = x.strip(".,!?") if strip_p else x
+                if case_fold:
+                    w = w.lower()
+                if len(w) >= min_wlen:
+                    cnts[w] = cnts.get(w, 0) + 1
+            ranked = sorted(((k, v) for k, v in cnts.items() if v >= mc), key=lambda kv: (kv[1], kv[0]) if count_asc else (-kv[1], kv[0]))
+            return [k for k, _ in ranked[:max_out]]
+
+        w_pool = rng.sample(("cedar", "birch", "maple", "alder", "aspen", "larch", "spruce"), 4)
+        mc_v = rng.randint(2, 3)
+        raw_7: list[tuple[list[str], int]] = [
+            ([], mc_v),
+            ([f"{w_pool[0]}!", w_pool[0].upper(), w_pool[1], w_pool[1], "a"], 2),
+            ([w_pool[0]] * mc_v + [w_pool[1]] * (mc_v + 1) + [w_pool[2]] * mc_v + [w_pool[3]], mc_v),
+        ]
+        cases = [_jcase([cast("JsonValue", ws), mc], cast("JsonValue", _f7(ws, mc))) for ws, mc in raw_7]
+        return "counter_freq_filter", fn_name, "from collections import Counter", sig_args, "list[str]", prose, doc, golden, cases, _contract_canon(7, fn_name, sig_args, prose)
+
+    if fam == 8:
+        # `from collections import defaultdict`: group normalized words by first/last char or length with range and ordering.
+        min_len = rng.randint(1, 7)
+        max_len = min_len + rng.randint(2, 12)
+        key_mode = rng.choice(("first", "last"))
+        dedupe = bool(rng.getrandbits(1))
+        rev_items = bool(rng.getrandbits(1))
+        upper_c = bool(rng.getrandbits(1))
+        param = rng.choice(("words", "tokens", "items"))
+        fn_name = (
+            rng.choice(("group_by_initial", "bucket_by_first", "index_by_prefix"))
+            if key_mode == "first"
+            else rng.choice(("group_by_ending", "bucket_by_last", "index_by_suffix"))
+        )
+        sig_args = f"{param}: list[str]"
+        case_w = "uppercases" if upper_c else "lowercases"
+        case_m = "upper" if upper_c else "lower"
+        key_desc = "first character" if key_mode == "first" else "last character"
+        key_idx = "0" if key_mode == "first" else "-1"
+        uniq_w = "unique " if dedupe else ""
+        ord_w = "reverse-alphabetically" if rev_items else "alphabetically"
+        sort_call = "sorted(v, reverse=True)" if rev_items else "sorted(v)"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> dict[str, list[str]]` using `collections.defaultdict` "
+            f"that {case_w} strings in `{param}`, keeps those with length in `[{min_len}, {max_len}]`, groups {uniq_w}words "
+            f"by their {key_desc}, and sorts each group's list {ord_w} (keys sorted ascending)."
+        )
+        doc = f"Group {uniq_w}{case_m} words of len in [{min_len}, {max_len}] by {key_desc}, sorted {ord_w}."
+        if dedupe:
+            golden = (
+                "from collections import defaultdict\n\n"
+                f"def {fn_name}({sig_args}) -> dict[str, list[str]]:\n"
+                "    groups: defaultdict[str, set[str]] = defaultdict(set)\n"
+                f"    for w in {param}:\n"
+                f"        nw = w.{case_m}()\n"
+                f"        if {min_len} <= len(nw) <= {max_len}:\n"
+                f"            groups[nw[{key_idx}]].add(nw)\n"
+                f"    return {{k: {sort_call} for k, v in sorted(groups.items())}}\n"
+            )
+        else:
+            golden = (
+                "from collections import defaultdict\n\n"
+                f"def {fn_name}({sig_args}) -> dict[str, list[str]]:\n"
+                "    groups: defaultdict[str, list[str]] = defaultdict(list)\n"
+                f"    for w in {param}:\n"
+                f"        nw = w.{case_m}()\n"
+                f"        if {min_len} <= len(nw) <= {max_len}:\n"
+                f"            groups[nw[{key_idx}]].append(nw)\n"
+                f"    return {{k: {sort_call} for k, v in sorted(groups.items())}}\n"
+            )
+
+        def _f8(ws: list[str]) -> dict[str, JsonValue]:
+            gs: dict[str, list[str]] = {}
+            for w in ws:
+                nw = w.upper() if upper_c else w.lower()
+                if min_len <= len(nw) <= max_len:
+                    k = nw[0] if key_mode == "first" else nw[-1]
+                    gs.setdefault(k, []).append(nw)
+            return {
+                k: cast("JsonValue", sorted(set(v) if dedupe else v, reverse=rev_items))
+                for k, v in sorted(gs.items())
+            }
+
+        raw_8 = [
+            [],
+            ["a", "ant", "Apple", "apricot", "ant", "bear", "birch"],
+            ["Cedar", "clay", "oak", "olive", "c", "cypress"],
+        ]
+        cases = [_jcase([cast("JsonValue", ws)], _f8(ws)) for ws in raw_8]
+        return "defaultdict_group", fn_name, "from collections import defaultdict", sig_args, "dict[str, list[str]]", prose, doc, golden, cases, _contract_canon(8, fn_name, sig_args, prose)
+
+    if fam == 9:
+        # `import bisect`: count elements in sorted list within shifted open/closed/half-open interval, scaled by weight.
+        lo_inc = bool(rng.getrandbits(1))
+        hi_inc = bool(rng.getrandbits(1))
+        lo_shift = rng.randint(-12, 12)
+        hi_shift = rng.randint(-12, 12)
+        weight = rng.randint(1, 6)
+        p_arr, p_lo, p_hi = rng.choice((("nums", "lo", "hi"), ("arr", "low", "high"), ("values", "left", "right")))
+        fn_name = rng.choice(("count_in_sorted_range", "sorted_interval_count", "bisect_window_count"))
+        sig_args = f"{p_arr}: list[int], {p_lo}: int, {p_hi}: int"
+        lo_expr = f"{p_lo} + {lo_shift}" if lo_shift > 0 else (f"{p_lo} - {abs(lo_shift)}" if lo_shift < 0 else p_lo)
+        hi_expr = f"{p_hi} + {hi_shift}" if hi_shift > 0 else (f"{p_hi} - {abs(hi_shift)}" if hi_shift < 0 else p_hi)
+        lo_op = "<=" if lo_inc else "<"
+        hi_op = "<=" if hi_inc else "<"
+        b_desc = f"`({lo_expr}) {lo_op} x {hi_op} ({hi_expr})`"
+        w_txt = f" multiplied by `{weight}`" if weight > 1 else ""
+        left_fn = "bisect_left" if lo_inc else "bisect_right"
+        right_fn = "bisect_right" if hi_inc else "bisect_left"
+        ret_e = f"max(0, right_i - left_i) * {weight}" if weight > 1 else "max(0, right_i - left_i)"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> int` using `bisect` to count how many elements `x` "
+            f"in ascending sorted `{p_arr}` satisfy {b_desc}, returning that count{w_txt}."
+        )
+        doc = f"Count elements in sorted {p_arr} satisfying {b_desc} using bisect{w_txt}."
+        golden = (
+            "import bisect\n\n"
+            f"def {fn_name}({sig_args}) -> int:\n"
+            f"    low_b = {lo_expr}\n"
+            f"    high_b = {hi_expr}\n"
+            f"    left_i = bisect.{left_fn}({p_arr}, low_b)\n"
+            f"    right_i = bisect.{right_fn}({p_arr}, high_b)\n"
+            f"    return {ret_e}\n"
+        )
+
+        def _f9(xs: list[int], lo_a: int, hi_a: int) -> int:
+            lb = lo_a + lo_shift
+            hb = hi_a + hi_shift
+            cnt = sum(1 for x in xs if (lb <= x if lo_inc else lb < x) and (x <= hb if hi_inc else x < hb))
+            return cnt * weight
+
+        b0 = rng.randint(-5, 10)
+        s_arr = sorted([b0, b0 + 2, b0 + 2, b0 + 5, b0 + 8, b0 + 12, b0 + 16])
+        raw_9: list[tuple[list[int], int, int]] = [
+            ([], b0, b0 + 5),
+            (s_arr, b0 + 2 - lo_shift, b0 + 8 - hi_shift),
+            (s_arr, b0 + 14 - lo_shift, b0 + 2 - hi_shift),
+            (s_arr, b0 - lo_shift, b0 + 16 - hi_shift),
+        ]
+        cases = [_jcase([cast("JsonValue", xs), la, ha], _f9(xs, la, ha)) for xs, la, ha in raw_9]
+        return "bisect_range_count", fn_name, "import bisect", sig_args, "int", prose, doc, golden, cases, _contract_canon(9, fn_name, sig_args, prose)
+
+    if fam == 10:
+        # `from itertools import combinations`: count pairs or triples among filtered elements matching relation & optional modulus.
+        r_size = rng.choice((2, 3))
+        op_s = rng.choice(("==", "<=", ">=", "<", ">"))
+        min_elem = rng.randint(-15, 20)
+        mod_check = rng.choice((0, 2, 3, 4, 5))
+        p_arr, p_tgt = rng.choice((("nums", "target"), ("values", "goal"), ("items", "limit")))
+        fn_name = rng.choice(("count_tuple_sums", "count_comb_sums", "matching_comb_count"))
+        sig_args = f"{p_arr}: list[int], {p_tgt}: int"
+        kind_w = "pairs" if r_size == 2 else "triples"
+        mod_txt = f" and divisible by `{mod_check}`" if mod_check else ""
+        cond_py = f"s {op_s} {p_tgt} and s % {mod_check} == 0" if mod_check else f"s {op_s} {p_tgt}"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> int` using `itertools.combinations` that first "
+            f"keeps elements `>= {min_elem}` from `{p_arr}` and returns the number of index {kind_w} whose sum `s` "
+            f"satisfies `s {op_s} {p_tgt}`{mod_txt}."
+        )
+        doc = f"Filter {p_arr} to >= {min_elem} and count {r_size}-combinations with sum {op_s} {p_tgt}{mod_txt}."
+        golden = (
+            "from itertools import combinations\n\n"
+            f"def {fn_name}({sig_args}) -> int:\n"
+            f"    filt = [x for x in {p_arr} if x >= {min_elem}]\n"
+            "    total = 0\n"
+            f"    for comb in combinations(filt, {r_size}):\n"
+            "        s = sum(comb)\n"
+            f"        if {cond_py}:\n"
+            "            total += 1\n"
+            "    return total\n"
+        )
+
+        def _f10(xs: list[int], tgt: int) -> int:
+            filt = [x for x in xs if x >= min_elem]
+            n = len(filt)
+            tot = 0
+            if r_size == 2:
+                sums = [filt[i] + filt[j] for i in range(n) for j in range(i + 1, n)]
+            else:
+                sums = [filt[i] + filt[j] + filt[k] for i in range(n) for j in range(i + 1, n) for k in range(j + 1, n)]
+            for s in sums:
+                ok = (s == tgt) if op_s == "==" else ((s <= tgt) if op_s == "<=" else ((s >= tgt) if op_s == ">=" else ((s < tgt) if op_s == "<" else (s > tgt))))
+                if ok and (mod_check == 0 or s % mod_check == 0):
+                    tot += 1
+            return tot
+
+        arr = [min_elem - 3, *[rng.randint(min_elem, min_elem + 12) for _ in range(5)]]
+        tgt_v = sum(arr[1 : 1 + r_size])
+        raw_10: list[tuple[list[int], int]] = [([], tgt_v), (arr[: r_size - 1], tgt_v), (arr, tgt_v), (arr, tgt_v + 2)]
+        cases = [_jcase([cast("JsonValue", xs), t], _f10(xs, t)) for xs, t in raw_10]
+        return "itertools_pair_target", fn_name, "from itertools import combinations", sig_args, "int", prose, doc, golden, cases, _contract_canon(10, fn_name, sig_args, prose)
+
+    if fam == 11:
+        # Interval covered length (closed or half-open) with merge gap tolerance, minimum span filter, and output scale.
+        closed_iv = bool(rng.getrandbits(1))
+        gap_tol = rng.randint(0, 8)
+        min_span = rng.randint(0, 12)
+        scale = rng.randint(1, 5)
+        param = rng.choice(("intervals", "spans", "ranges"))
+        fn_name = rng.choice(("total_covered_length", "union_span_size", "merged_coverage"))
+        sig_args = f"{param}: list[list[int]]"
+        iv_desc = "closed `[start, end]` integer intervals (size `end - start + 1`)" if closed_iv else "half-open `[start, end)` intervals (size `end - start`)"
+        merge_lim = gap_tol + (1 if closed_iv else 0)
+        size_expr = "cur_hi - cur_lo + 1" if closed_iv else "cur_hi - cur_lo"
+        gap_txt = f" (merging spans separated by gap `<= {gap_tol}`)" if gap_tol > 0 else ""
+        min_txt = f", counting only merged spans of size `>= {min_span}`" if min_span > 0 else ""
+        scale_txt = f", multiplied by `{scale}`" if scale > 1 else ""
+        ret_expr = f"total * {scale}" if scale > 1 else "total"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> int` returning the total covered size of the union of "
+            f"{iv_desc}{gap_txt}{min_txt}{scale_txt} (return `0` for empty input)."
+        )
+        doc = f"Return total union size of {iv_desc}{gap_txt}{min_txt}{scale_txt}."
+        golden = (
+            f"def {fn_name}({sig_args}) -> int:\n"
+            f"    if not {param}:\n"
+            "        return 0\n"
+            f"    ordered = sorted({param})\n"
+            "    total = 0\n"
+            "    cur_lo, cur_hi = ordered[0][0], ordered[0][1]\n"
+            "    for lo, hi in ordered[1:]:\n"
+            f"        if lo <= cur_hi + {merge_lim}:\n"
+            "            if hi > cur_hi:\n"
+            "                cur_hi = hi\n"
+            "        else:\n"
+            f"            span = {size_expr}\n"
+            f"            if span >= {min_span}:\n"
+            "                total += span\n"
+            "            cur_lo, cur_hi = lo, hi\n"
+            f"    last_span = {size_expr}\n"
+            f"    if last_span >= {min_span}:\n"
+            "        total += last_span\n"
+            f"    return {ret_expr}\n"
+        )
+
+        def _f11(ivs: list[list[int]]) -> int:
+            if not ivs:
+                return 0
+            ordered = sorted(ivs)
+            total = 0
+            cur_lo, cur_hi = ordered[0][0], ordered[0][1]
+            for lo, hi in ordered[1:]:
+                if lo <= cur_hi + merge_lim:
+                    cur_hi = max(cur_hi, hi)
+                else:
+                    sp = (cur_hi - cur_lo + 1) if closed_iv else (cur_hi - cur_lo)
+                    if sp >= min_span:
+                        total += sp
+                    cur_lo, cur_hi = lo, hi
+            sp = (cur_hi - cur_lo + 1) if closed_iv else (cur_hi - cur_lo)
+            if sp >= min_span:
+                total += sp
+            return total * scale
+
+        b0 = rng.randint(-5, 10)
+        w0 = max(4, min_span + 2)
+        raw_11 = [
+            [],
+            [[b0, b0 + w0], [b0 + 2, b0 + w0 + 4]],
+            [[b0 + 30, b0 + 30 + w0], [b0, b0 + 2], [b0 + 2 + merge_lim, b0 + 2 + merge_lim + w0]],
+        ]
+        cases = [_jcase([cast("JsonValue", ivs)], _f11(ivs)) for ivs in raw_11]
+        return "interval_covered_len", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(11, fn_name, sig_args, prose)
+
+    if fam == 12:
+        # Stack: maximum balanced bracket nesting depth with configurable bracket set, invalid code, empty code, and scale.
+        br_choice = rng.randrange(4)
+        br_maps: tuple[tuple[dict[str, str], str], ...] = (
+            ({")": "("}, "`()`"),
+            ({")": "(", "]": "["}, "`()` and `[]`"),
+            ({")": "(", "]": "[", "}": "{"}, "`()`, `[]`, and `{}`"),
+            ({")": "(", "]": "[", "}": "{", ">": "<"}, "`()`, `[]`, `{}`, and `<>`"),
+        )
+        pairs_map, br_txt = br_maps[br_choice]
+        invalid_code = -rng.randint(1, 50)
+        empty_code = rng.randint(0, 12)
+        scale = rng.randint(1, 5)
+        param = rng.choice(("s", "text", "expr"))
+        fn_name = rng.choice(("max_bracket_depth", "nesting_depth", "balanced_depth"))
+        sig_args = f"{param}: str"
+        scale_txt = f" multiplied by `{scale}`" if scale > 1 else ""
+        empty_txt = f" (`{empty_code}` if no brackets appear)" if empty_code > 0 else ""
+        ret_valid = f"best * {scale}" if scale > 1 else "best"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> int` returning the maximum nesting depth{scale_txt} "
+            f"of balanced {br_txt} in `{param}` (ignoring other characters){empty_txt}, or `{invalid_code}` if unbalanced."
+        )
+        doc = f"Return max balanced nesting depth{scale_txt} for {br_txt}{empty_txt}, or {invalid_code} if unbalanced."
+        pairs_lit = "{" + ", ".join(f"{k!r}: {v!r}" for k, v in pairs_map.items()) + "}"
+        empty_ret = f"    if best == 0:\n        return {empty_code}\n" if empty_code > 0 else ""
+        golden = (
+            f"def {fn_name}({sig_args}) -> int:\n"
+            f"    pairs = {pairs_lit}\n"
+            "    opens = set(pairs.values())\n"
+            "    stack: list[str] = []\n"
+            "    best = 0\n"
+            f"    for ch in {param}:\n"
+            "        if ch in opens:\n"
+            "            stack.append(ch)\n"
+            "            if len(stack) > best:\n"
+            "                best = len(stack)\n"
+            "        elif ch in pairs:\n"
+            "            if not stack or stack[-1] != pairs[ch]:\n"
+            f"                return {invalid_code}\n"
+            "            stack.pop()\n"
+            "    if stack:\n"
+            f"        return {invalid_code}\n"
+            f"{empty_ret}"
+            f"    return {ret_valid}\n"
+        )
+
+        def _f12(s: str) -> int:
+            opens = set(pairs_map.values())
+            st: list[str] = []
+            best = 0
+            for ch in s:
+                if ch in opens:
+                    st.append(ch)
+                    best = max(best, len(st))
+                elif ch in pairs_map:
+                    if not st or st[-1] != pairs_map[ch]:
+                        return invalid_code
+                    _ = st.pop()
+            if st:
+                return invalid_code
+            if best == 0:
+                return empty_code
+            return best * scale
+
+        raw_12 = (
+            ["", "(a(b)c)", "((x)((y)))", ")(", "(()"]
+            if br_choice == 0
+            else (
+                ["", "a(b[c])e", "([)]", "(([x]))", "([]"]
+                if br_choice == 1
+                else (
+                    ["", "a(b[c]{d})e", "([)]", "(([{x}]))", "(()"]
+                    if br_choice == 2
+                    else ["", "a(b[c]{<d>})e", "(<)>", "(([{<x>}]))", "<()"]
+                )
+            )
+        )
+        cases = [_jcase([s], _f12(s)) for s in raw_12]
+        return "stack_bracket_depth", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(12, fn_name, sig_args, prose)
+
+    if fam == 13:
+        # Base conversion with arbitrary base 2..16, case, zero-padding width, optional prefix, and negative handling.
+        base = rng.randint(2, 16)
+        lower_c = bool(rng.getrandbits(1))
+        min_width = rng.randint(1, 8)
+        prefix = rng.choice(("", "0x", "b:", "#", "v_"))
+        signed_neg = bool(rng.getrandbits(1))
+        param = rng.choice(("n", "num", "value"))
+        fn_name = rng.choice((f"to_base_{base}", f"format_base_{base}", f"encode_base_{base}"))
+        sig_args = f"{param}: int"
+        alpha = "0123456789abcdef" if lower_c else "0123456789ABCDEF"
+        case_w = "lowercase" if lower_c else "uppercase"
+        pad_txt = f", left-padded with `'0'` to at least `{min_width}` digits" if min_width > 1 else ""
+        pref_txt = f" prefixed with `{prefix}`" if prefix else ""
+        neg_txt = "with a leading `-` for negative inputs" if signed_neg else "using `abs(n)` for negative inputs"
+        prose = (
+            f"Write a Python function `{fn_name}({sig_args}) -> str` converting an integer `{param}` to its "
+            f"{case_w} base-{base} string representation{pad_txt}{pref_txt}, {neg_txt}."
+        )
+        doc = f"Convert integer {param} to {case_w} base-{base}{pad_txt}{pref_txt} ({neg_txt})."
+        pad_line = f"    digits = ''.join(reversed(out)).rjust({min_width}, '0')\n" if min_width > 1 else "    digits = ''.join(reversed(out))\n"
+        sign_line = f"    sign = '-' if {param} < 0 else ''\n" if signed_neg else "    sign = ''\n"
+        golden = (
+            f"def {fn_name}({sig_args}) -> str:\n"
+            f"    alphabet = {alpha!r}\n"
+            f"{sign_line}"
+            f"    rem = abs({param})\n"
+            "    if rem == 0:\n"
+            "        out = ['0']\n"
+            "    else:\n"
+            "        out = []\n"
+            "        while rem > 0:\n"
+            f"            out.append(alphabet[rem % {base}])\n"
+            f"            rem //= {base}\n"
+            f"{pad_line}"
+            f"    return f'{{sign}}{prefix}{{digits}}'\n"
+        )
+
+        def _f13_base(n: int) -> str:
+            sign = "-" if (signed_neg and n < 0) else ""
+            rem = abs(n)
+            if rem == 0:
+                out: list[str] = ["0"]
+            else:
+                out = []
+                while rem > 0:
+                    out.append(alpha[rem % base])
+                    rem //= base
+            digits = "".join(reversed(out)).rjust(min_width, "0") if min_width > 1 else "".join(reversed(out))
+            return f"{sign}{prefix}{digits}"
+
+        v1 = rng.randint(base, base * 4)
+        v2 = rng.randint(base * 5, base * 18)
+        cases = [_jcase([n], _f13_base(n)) for n in (0, -v1, base - 1, v1, v2)]
+        return "base_convert", fn_name, "", sig_args, "str", prose, doc, golden, cases, _contract_canon(13, fn_name, sig_args, prose)
+
+    # fam == 14: Two-sequence / filtered intersperse with repeat count, end wrapping, min filter, and element scaling.
+    repeat_sep = rng.randint(1, 4)
+    wrap_ends = bool(rng.getrandbits(1))
+    min_keep = rng.randint(-20, 20)
+    elem_scale = rng.randint(1, 4)
+    p_arr, p_sep = rng.choice((("nums", "sep"), ("values", "delim"), ("items", "pad")))
+    fn_name = rng.choice(("intersperse_value", "insert_separators", "weave_delimiter"))
+    sig_args = f"{p_arr}: list[int], {p_sep}: int"
+    rep_txt = f"`{repeat_sep}` copies of `{p_sep}`" if repeat_sep > 1 else f"`{p_sep}`"
+    wrap_txt = f" and wraps the start and end with `{p_sep}` when non-empty" if wrap_ends else ""
+    scale_txt = f" (multiplying each kept element by `{elem_scale}`)" if elem_scale > 1 else ""
+    prose = (
+        f"Write a Python function `{fn_name}({sig_args}) -> list[int]` that keeps elements `>= {min_keep}` from "
+        f"`{p_arr}`{scale_txt}, inserts {rep_txt} between every two consecutive kept elements{wrap_txt}, "
+        "and returns `[]` if no elements qualify."
+    )
+    doc = f"Keep elements >= {min_keep}{scale_txt}, insert {rep_txt} between adjacent items{wrap_txt}."
+    filt_e = f"[x * {elem_scale} for x in {p_arr} if x >= {min_keep}]" if elem_scale > 1 else f"[x for x in {p_arr} if x >= {min_keep}]"
+    wrap_open = f"    out: list[int] = [{p_sep}, kept[0]]\n" if wrap_ends else "    out: list[int] = [kept[0]]\n"
+    wrap_close = f"    out.append({p_sep})\n    return out\n" if wrap_ends else "    return out\n"
+    sep_ins = f"        out.extend([{p_sep}] * {repeat_sep})\n" if repeat_sep > 1 else f"        out.append({p_sep})\n"
+    golden = (
+        f"def {fn_name}({sig_args}) -> list[int]:\n"
+        f"    kept = {filt_e}\n"
+        "    if not kept:\n"
+        "        return []\n"
+        f"{wrap_open}"
+        "    for x in kept[1:]:\n"
+        f"{sep_ins}"
+        "        out.append(x)\n"
+        f"{wrap_close}"
+    )
+
+    def _f14_inter(xs: list[int], sep: int) -> list[int]:
+        kept = [x * elem_scale for x in xs if x >= min_keep]
+        if not kept:
+            return []
+        out = [sep, kept[0]] if wrap_ends else [kept[0]]
+        for x in kept[1:]:
+            out.extend([sep] * repeat_sep)
+            out.append(x)
+        if wrap_ends:
+            out.append(sep)
+        return out
+
+    sep_v = rng.randint(-5, 9)
+    a1 = [min_keep - 3, min_keep, min_keep + 2, min_keep + 5]
+    raw_14: list[tuple[list[int], int]] = [([], sep_v), ([min_keep - 1], sep_v), ([min_keep], sep_v), (a1, sep_v)]
+    cases = [_jcase([cast("JsonValue", xs), sp], cast("JsonValue", _f14_inter(xs, sp))) for xs, sp in raw_14]
+    return "two_seq_intersperse", fn_name, "", sig_args, "list[int]", prose, doc, golden, cases, _contract_canon(14, fn_name, sig_args, prose)
+
+
+def make_contract_code(  # noqa: PLR0914
+    seed: int,
+    *,
+    style: ContractCodeStyle | None = None,
+    split: TaskSplit = "train",
+) -> Task:
+    """Generate a contract-driven Python coding task mixing prose (40%), HumanEval docstring (30%), and MBPP asserts (30%)."""
+    if style is not None and style not in _CONTRACT_CODE_STYLES:
+        raise ValueError(f"Unsupported contract code style {style!r}; expected {_CONTRACT_CODE_STYLES}")
+    rng = _rng_for(f"contract_code_{style or 'any'}_{split}", seed)
+    if style is None:
+        roll = rng.randrange(10)
+        if roll < 4:
+            chosen_style: ContractCodeStyle = "prose"
+        elif roll < 7:
+            chosen_style = "docstring"
+        else:
+            chosen_style = "examples"
+    else:
+        chosen_style = style
+
+    family_name = ""
+    fn_name = ""
+    imports_src = ""
+    sig_args = ""
+    ret_type = ""
+    prose_desc = ""
+    doc_summary = ""
+    golden = ""
+    cases: list[JsonValue] = []
+    canon = ""
+    for _ in range(256):
+        fam = rng.randrange(15)
+        (
+            family_name,
+            fn_name,
+            imports_src,
+            sig_args,
+            ret_type,
+            prose_desc,
+            doc_summary,
+            golden,
+            cases,
+            canon,
+        ) = (_build_contract_code_family_a if fam < 7 else _build_contract_code_family_b)(fam, rng)
+        if _split_bucket(canon) == split:
+            break
+
+    prompt = _format_contract_prompt(
+        chosen_style,
+        fn_name=fn_name,
+        imports_src=imports_src,
+        sig_args=sig_args,
+        ret_type=ret_type,
+        prose_desc=prose_desc,
+        doc_summary=doc_summary,
+        cases=cases,
+    )
+    user_turn = ChatTurn(role="user", content=prompt)
+    asst_turn = ChatTurn(role="assistant", content=f"```python\n{golden}```")
+    return Task(
+        task_id=f"contract_code_{family_name}_{chosen_style}_{split}_{seed}",
+        group_id=canon,
+        domain="code",
+        prompt_turns=(user_turn,),
+        private_key={
+            "language": "python",
+            "code_kind": "contract",
+            "style": chosen_style,
+            "family": family_name,
+            "function_name": fn_name,
+            "cases": cases,
+            "golden_solution": golden,
+            "canonical_key": canon,
+        },
+        max_new_tokens=384,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
     )
 
@@ -3309,3 +8929,43 @@ def make_unique_python_tool_panel(
         max_attempts=512,
         label="python_tool",
     )
+
+
+__all__ = [
+    "PYTHON_TOOL_DECLARATION",
+    "ArithmeticDifficulty",
+    "ContractCodeStyle",
+    "GroundedVariant",
+    "PrimitiveMathOp",
+    "Task",
+    "TaskDomain",
+    "TaskSplit",
+    "ToolWorldState",
+    "VerifiedIFCategory",
+    "advance",
+    "expected_next_call",
+    "make_broad_code",
+    "make_code",
+    "make_compositional_chat",
+    "make_contract_code",
+    "make_grounded",
+    "make_math",
+    "make_primitive_math",
+    "make_python_tool_task",
+    "make_tool_world",
+    "make_tool_world_reference_conversation",
+    "make_unique_broad_code_panel",
+    "make_unique_math_panel",
+    "make_unique_python_tool_panel",
+    "make_verified_if",
+    "make_word_problem",
+    "render_add_steps",
+    "render_cmp_steps",
+    "render_div_steps",
+    "render_gcd_steps",
+    "render_mul_steps",
+    "render_reduce_fraction_steps",
+    "render_sub_steps",
+    "task_prompt_fingerprint",
+    "verify_compositional_chat",
+]

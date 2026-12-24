@@ -1,8 +1,11 @@
 {
   "panel": "dev",
   "eval_after": "dev",
-  "dev_cases_per_domain": 32,
+  "dev_cases_per_domain": 128,
   "max_new_tokens": 1024,
   "public_examples": 128,
-  "calibrate_for": "sft"
+  "calibrate_for": "sft",
+  "reference_checkpoint": "posttrain/aro717_v5_c8_cd2_pt_v4_sft_bb141100/sft/checkpoint_step_002791.pt",
+  "reference_sha256": "9232c813ea4919a8cb4d66b5f0bcb6cad64dfea9f151219fea7f9f171a86fe6a",
+  "reference_report_path": null
 }

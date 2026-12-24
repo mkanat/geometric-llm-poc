@@ -13,6 +13,7 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel
 from tokenizers.trainers import BpeTrainer
 
+from aro.data.benchmark_registry import write_verified_posttrain_suite
 from aro.data.chat_format import (
     EOD_ID,
     IM_END_ID,
@@ -57,8 +58,15 @@ from aro.data.posttrain_sources import (
     adapt_hotpotqa,
     adapt_math,
     adapt_pair,
+    extract_row_unit_tests,
+    extract_terminal_math,
+    has_unrequested_repetition,
     is_concise_code_conversation,
+    is_long_form_chat_request,
     make_concise_python_conversation,
+    math_problem_source_kind,
+    prepare_explicit_think_conversation,
+    verify_python_code_tests_batch,
 )
 from aro.data.posttrain_tasks import (
     advance,
@@ -111,6 +119,77 @@ def _tiny_v5_tokenizer() -> Tokenizer:
 
 def _byte_table(tok: Tokenizer) -> list[bytes]:
     return [tok.decode([i], skip_special_tokens=False).encode("utf-8") for i in range(tok.get_vocab_size())]
+
+
+def _write_verified_mock_public_cache(
+    cache_dir: Path,
+    *,
+    extra_suites: dict[str, list[dict[str, object]]] | None = None,
+) -> Path:
+    """Write a revision + SHA-256 verified 4-suite public benchmark cache directory for tests."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    suites: dict[str, list[dict[str, object]]] = {
+        "ifeval": [
+            {
+                "key": 101,
+                "prompt": "Write a friendly letter to your neighbor about recycling plastic bottles without using commas.",
+            }
+        ],
+        "gsm8k": [
+            {
+                "question": "Janet's ducks lay 16 eggs per day. She eats 3 for breakfast and bakes muffins with 4. She sells the remainder at $2 per egg.",
+                "answer": "16 - 3 - 4 = 9 eggs. 9 * 2 = 18. #### 18",
+            }
+        ],
+        "openai_humaneval": [
+            {
+                "task_id": "HumanEval/0",
+                "prompt": "from typing import List\n\ndef has_close_elements(numbers: List[float], threshold: float) -> bool:\n",
+                "canonical_solution": (
+                    "    for idx, elem in enumerate(numbers):\n"
+                    "        for idx2, elem2 in enumerate(numbers):\n"
+                    "            if idx != idx2:\n"
+                    "                distance = abs(elem - elem2)\n"
+                    "                if distance < threshold:\n"
+                    "                    return True\n"
+                    "    return False\n"
+                ),
+                "test": "def check(candidate):\n    assert candidate([1.0, 2.0, 3.9, 4.0], 0.3) == True\n",
+            }
+        ],
+        "mbpp": [
+            {
+                "task_id": 11,
+                "text": "Write a python function to remove first and last occurrence of a given character from the string.",
+                "code": (
+                    "def remove_Occ(s, ch):\n"
+                    "    for i in range(len(s)):\n"
+                    "        if s[i] == ch:\n"
+                    "            s = s[0:i] + s[i+1:]\n"
+                    "            break\n"
+                    "    for i in range(len(s)-1, -1, -1):\n"
+                    "        if s[i] == ch:\n"
+                    "            s = s[0:i] + s[i+1:]\n"
+                    "            break\n"
+                    "    return s\n"
+                ),
+                "test_list": ['assert remove_Occ("hello", "l") == "heo"'],
+                "test_setup_code": "",
+            },
+            {
+                "task_id": 12,
+                "text": "Write a function to swap two numbers.",
+                "code": "def swap_nums(a, b):\n    return b, a\n",
+                "test_list": ["assert swap_nums(1, 2) == (2, 1)"],
+                "test_setup_code": "",
+            },
+        ],
+    }
+    if extra_suites:
+        suites.update(extra_suites)
+    for task, items in suites.items():
+        _ = write_verified_posttrain_suite(cache_dir, task, items)
+    return cache_dir
 
 
 def test_training_record_action_mask_prefix_and_strict_parser() -> None:  # noqa: PLR0914
@@ -552,7 +631,7 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     assert adapt_pair({"chosen": [{"role": "bad", "content": "x"}], "rejected": [{"role": "user", "content": "y"}]}) is None
     assert adapt_code({"problem": "x", "solution": "```unknown\nfoo\n```"}) is None
 
-    t0 = make_math(seed=1, level=1)
+    t0 = make_math(seed=1, level=1, difficulty="c0")
     assert t0.reference_conversation is not None
     row = PostTrainRow("r0", "g0", "math", "local", t0.reference_conversation)
     fw_pair = adapt_pair({"pair_id": "fw", "question": "Q", "chosen": "Good", "rejected": "Bad"})
@@ -1111,7 +1190,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         "",
         pref_source_counts=short_good.pref_source_counts,
     )
-    with pytest.raises(ValueError, match="outside ±2pp tolerance"):
+    with pytest.raises(ValueError, match="outside ±1pp tolerance"):
         _ = validate_production_release(short_skewed, data_cfg=short_cfg)
 
     # Interleaving spreads UltraFeedback, Orca, and Local across the prefix (not all local first!).
@@ -1192,8 +1271,13 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             return [
                 {
                     "problem": f"Compute {i + 3} * 4 + 1.",
-                    "generated_solution": f"Multiplying gives {(i + 3) * 4}, adding 1 gives \\boxed{{{(i + 3) * 4 + 1}}}",
+                    "generated_solution": (
+                        f"First multiply {i + 3} * 4 = {(i + 3) * 4}. "
+                        + f"Then add {(i + 3) * 4} + 1 = {(i + 3) * 4 + 1}. "
+                        + f"Final: \\boxed{{{(i + 3) * 4 + 1}}}"
+                    ),
                     "expected_answer": str((i + 3) * 4 + 1),
+                    "problem_source": "augmented_gsm8k",
                 }
                 for i in range(300)
             ]
@@ -1202,7 +1286,11 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             return [
                 {
                     "problem": f"Write magicoder helper {i}.",
-                    "solution": f"```{langs[i % len(langs)]}\n// helper {i}\nreturn x + {i};\n```",
+                    "solution": (
+                        f"```python\ndef helper_{i}(x: int) -> int:\n    return x + {i}\n```"
+                        if langs[i % len(langs)] == "python"
+                        else f"```{langs[i % len(langs)]}\n// helper {i}\nreturn x + {i};\n```"
+                    ),
                 }
                 for i in range(300)
             ]
@@ -1216,6 +1304,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
                         else f'Here is a documented solution:\n```python\ndef fn_{i}(x: int) -> int:\n    """Docstring for fn_{i}."""\n    return x * 2 + {i}\n```'
                     ),
                     "tests_execution_status": '["pass", "pass"]',
+                    "unit_tests": f'["assert fn_{i}(3) == {6 + i}"]',
                 }
                 for i in range(300)
             ]
@@ -1279,14 +1368,16 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         return []
 
     base_data_cfg = _default_data_cfg()
+    pub_cache_v2 = _write_verified_mock_public_cache(tmp_path / "pub_cache_v2")
     scored_man, scored_rec = build_posttrain_release(
         data_cfg=base_data_cfg,
         build_id="pt_scored_mix_v2",
         tokenizer_path=tok_file,
         out_root=tmp_path,
+        public_eval_cache_dir=pub_cache_v2,
         is_fixture=False,
         hf_loader=_sft_v2_hf,
-        sft_scored_tokens=32_000,
+        sft_scored_tokens=48_000,
         pref_pairs=16,
         eval_exclusion_cases=4,
     )
@@ -1301,7 +1392,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     assert scored_man.concise_python_scored_tokens / float(scored_man.python_scored_tokens) >= base_data_cfg.min_concise_python_share
     assert scored_man.think_scored_tokens > 0
     assert scored_man.pref_pairs == 16
-    assert scored_rec["sft_scored_tokens_target"] == 32_000
+    assert scored_rec["sft_scored_tokens_target"] == 48_000
     assert float(str(scored_rec["concise_python_share"])) >= base_data_cfg.min_concise_python_share
 
 
@@ -1318,9 +1409,9 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
     # Verify `configs/posttrain/data.json` shares sum cleanly to 1.00, local shares stay <= cap, and builder uses config.
     data_cfg = _default_data_cfg()
     assert sum(data_cfg.domain_shares.values()) == pytest.approx(1.0)
-    assert sum(data_cfg.local_shares.values()) == pytest.approx(0.070)
+    assert sum(data_cfg.local_shares.values()) == pytest.approx(0.365)
     assert sum(data_cfg.local_shares.values()) <= data_cfg.max_local_scored_share
-    assert data_cfg.max_local_code_examples == 8_000
+    assert data_cfg.max_local_code_examples == 60_000
     for dom, target in data_cfg.domain_shares.items():
         hf_sum = sum(data_cfg.hf_source_shares[dom].values())
         loc_sum = data_cfg.local_shares.get(dom, 0.0)
@@ -1456,6 +1547,7 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
                     "input": f"Implement f_{i}(x).",
                     "output": code_body,
                     "tests_execution_status": '["pass", "pass"]',
+                    "unit_tests": f'["assert f_{i}(3) == {3 + i}"]',
                 }
             )
         return out
@@ -2124,8 +2216,13 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
             return [
                 {
                     "problem": f"Compute {i + 2} * 5.",
-                    "generated_solution": f"Result is \\boxed{{{(i + 2) * 5}}}",
+                    "generated_solution": (
+                        f"First compute {i + 2} * 5 = {(i + 2) * 5}. "
+                        + f"Check that {(i + 2) * 5} + 0 = {(i + 2) * 5}. "
+                        + f"Final: \\boxed{{{(i + 2) * 5}}}"
+                    ),
                     "expected_answer": str((i + 2) * 5),
+                    "problem_source": "augmented_gsm8k",
                 }
                 for i in range(450)
             ]
@@ -2134,7 +2231,11 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
             return [
                 {
                     "problem": f"Helper {i}.",
-                    "solution": f"```{langs[i % len(langs)]}\n// {i}\nreturn {i};\n```",
+                    "solution": (
+                        f"```python\ndef m_helper_{i}(x: int) -> int:\n    return x + {i}\n```"
+                        if langs[i % len(langs)] == "python"
+                        else f"```{langs[i % len(langs)]}\n// {i}\nreturn {i};\n```"
+                    ),
                 }
                 for i in range(250)
             ]
@@ -2145,7 +2246,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
                     "output": f"```python\ndef py_{i}(x: int) -> int:\n    return x + {i}\n```",
                     "tests_execution_status": '["pass"]',
                 }
-                for i in range(250)
+                for i in range(450)
             ]
         if spec.name == "codefeedback":
             return [
@@ -2195,14 +2296,16 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         return []
 
     sft_only_cfg = replace(_default_data_cfg(), sft_scored_tokens=33_554_432, world_size=1, pref_pairs=0)
+    pub_cache_sft_only = _write_verified_mock_public_cache(tmp_path / "pub_cache_sft_only")
     sft_only_man, sft_only_rec = build_posttrain_release(
         data_cfg=sft_only_cfg,
         build_id="pt_sft_only",
         tokenizer_path=tok_file,
         out_root=tmp_path,
+        public_eval_cache_dir=pub_cache_sft_only,
         is_fixture=False,
         hf_loader=_sft_only_hf,
-        sft_scored_tokens=32_000,
+        sft_scored_tokens=48_000,
         pref_pairs=0,
         eval_exclusion_cases=4,
     )
@@ -2227,7 +2330,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         "",
         "",
         "",
-        scored_tokens_by_source={"local_chat": 1_500, "smoltalk2": 8_500},  # 15% > 8%
+        scored_tokens_by_source={"local_chat": 4_500, "smoltalk2": 5_500},  # 45% > 38%
         local_records=10,
         total_records=100,
     )
@@ -2248,8 +2351,8 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         "",
         "",
         "",
-        scored_tokens_by_source={"local_chat": 500, "smoltalk2": 9_500},  # 5% <= 8%
-        local_records=45,  # 45% > 24%
+        scored_tokens_by_source={"local_chat": 500, "smoltalk2": 9_500},  # 5% <= 38%
+        local_records=75,  # 75% > 65%
         total_records=100,
     )
     with pytest.raises(ValueError, match="local record share"):
@@ -2631,8 +2734,12 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
             return [
                 {
                     "problem": f"Compute {i} + 1.",
-                    "generated_solution": f"Answer is \\boxed{{{i + 1}}}",
+                    "generated_solution": (
+                        f"Start with {i} and add 1 to get {i} + 1 = {i + 1}. "
+                        + f"Confirm {i + 1} + 0 = {i + 1}. Final: \\boxed{{{i + 1}}}"
+                    ),
                     "expected_answer": str(i + 1),
+                    "problem_source": "augmented_gsm8k",
                 }
                 for i in range(150)
             ]
@@ -2672,12 +2779,14 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
             ]
         return []
 
+    pub_cache_deficit = _write_verified_mock_public_cache(tmp_path / "pub_cache_deficit")
     with pytest.raises(ValueError, match="Unrecoverable SFT ingestion deficit before packing"):
         _ = mbp.build_posttrain_release(
             data_cfg=replace(_default_data_cfg(), share_tolerance=0.005),
             build_id="pt_deficit_fail",
             tokenizer_path=tok_file,
             out_root=tmp_path,
+            public_eval_cache_dir=pub_cache_deficit,
             is_fixture=False,
             hf_loader=_deficit_tools_loader,
             sft_scored_tokens=8_000,
@@ -2763,6 +2872,7 @@ def test_round2_converted_python_final_content_holdout_routing() -> None:
                 f"    return x + {idx}\n```\nThis runs in constant time."
             ),
             "tests_execution_status": '["pass", "pass"]',
+            "unit_tests": f'["assert helper_{idx}(1) == {1 + idx}"]',
         }
 
     bad_row: dict[str, object] | None = None
@@ -2811,7 +2921,7 @@ def test_round2_converted_python_final_content_holdout_routing() -> None:
         assert mbp.passes_v5_firewall_and_holdout(r.conversation, None) is True
 
 
-def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(tmp_path: Path) -> None:
+def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(tmp_path: Path) -> None:  # noqa: PLR0914
     """Reusing an existing build ID fails closed if requested scored tokens or preference pairs exceed the release."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
 
@@ -2859,11 +2969,13 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
         )
 
     reuse_cfg = replace(_default_data_cfg(), pref_pairs=2048)
+    pub_cache_reuse = _write_verified_mock_public_cache(tmp_path / "pub_cache_reuse")
     base_man, base_rec = mbp.build_posttrain_release(
         data_cfg=reuse_cfg,
         build_id="pt_reuse_guard",
         tokenizer_path=tok_file,
         out_root=tmp_path,
+        public_eval_cache_dir=pub_cache_reuse,
         extra_rows=extra_rows,
         local_count_per_domain=0,
         is_fixture=False,
@@ -3108,7 +3220,7 @@ def test_round3_utf8_docstring_strip_preserves_same_line_code() -> None:
     import aro.data.posttrain_sources as pts  # noqa: PLC0415
 
     cjk_same_line = 'def f(x):\n    """增加一个单位"""; x += 1\n    return x'
-    stripped = pts._strip_python_docstrings(cjk_same_line)  # pyright: ignore[reportPrivateUsage]
+    stripped = pts._strip_python_docstrings_and_demos(cjk_same_line)  # pyright: ignore[reportPrivateUsage]
     assert stripped is not None
     assert "x += 1" in stripped
     ns: dict[str, object] = {}
@@ -3126,7 +3238,7 @@ def test_round3_utf8_docstring_strip_preserves_same_line_code() -> None:
 
     # Leading code before a docstring on a continuation line is also preserved.
     leading_same_line = 'def g(\n    x\n): """增加"""; return x + 2'
-    stripped_lead = pts._strip_python_docstrings(leading_same_line)  # pyright: ignore[reportPrivateUsage]
+    stripped_lead = pts._strip_python_docstrings_and_demos(leading_same_line)  # pyright: ignore[reportPrivateUsage]
     assert stripped_lead is not None
     assert "return x + 2" in stripped_lead
 
@@ -3137,7 +3249,7 @@ def test_round4_docstring_strip_unicode_line_sep_and_dunder_doc() -> None:  # no
 
     # U+2028 inside a comment must NOT shift AST line numbers or turn `# ... return 1` into executable code.
     ls_comment = 'def f():\n    """Return 42."""\n    # old version\u2028    return 1\n    return 42\n'
-    stripped = pts._strip_python_docstrings(ls_comment)  # pyright: ignore[reportPrivateUsage]
+    stripped = pts._strip_python_docstrings_and_demos(ls_comment)  # pyright: ignore[reportPrivateUsage]
     assert stripped is not None
     ns: dict[str, object] = {}
     exec(stripped, ns, ns)  # noqa: S102
@@ -3146,7 +3258,7 @@ def test_round4_docstring_strip_unicode_line_sep_and_dunder_doc() -> None:  # no
 
     # U+2028 before and inside a multilingual docstring must not raise UnicodeDecodeError or drop code.
     ls_multilingual = '# note\u2028still comment\ndef g():\n    """增加\u2028说明"""\n    return 42\n'
-    stripped_ml = pts._strip_python_docstrings(ls_multilingual)  # pyright: ignore[reportPrivateUsage]
+    stripped_ml = pts._strip_python_docstrings_and_demos(ls_multilingual)  # pyright: ignore[reportPrivateUsage]
     assert stripped_ml is not None
     ns_ml: dict[str, object] = {}
     exec(stripped_ml, ns_ml, ns_ml)  # noqa: S102
@@ -3155,7 +3267,7 @@ def test_round4_docstring_strip_unicode_line_sep_and_dunder_doc() -> None:  # no
 
     # Functions referencing `__doc__` must NOT have their docstrings stripped.
     doc_reader = 'def f():\n    """orange"""\n    return f.__doc__\n'
-    assert pts._strip_python_docstrings(doc_reader) is None  # pyright: ignore[reportPrivateUsage]
+    assert pts._strip_python_docstrings_and_demos(doc_reader) is None  # pyright: ignore[reportPrivateUsage]
     doc_conv = ChatConversation(
         turns=(
             ChatTurn("user", "Write a Python function f()."),
@@ -3169,7 +3281,7 @@ def test_round4_docstring_strip_unicode_line_sep_and_dunder_doc() -> None:  # no
         '    """Print the current status."""\n'
         "    return inspect.getdoc(help_text)\n"
     )
-    assert pts._strip_python_docstrings(getdoc_reader) is None  # pyright: ignore[reportPrivateUsage]
+    assert pts._strip_python_docstrings_and_demos(getdoc_reader) is None  # pyright: ignore[reportPrivateUsage]
     cmd_reader = (
         "import cmd\n\n"
         "class Shell(cmd.Cmd):\n"
@@ -3177,11 +3289,11 @@ def test_round4_docstring_strip_unicode_line_sep_and_dunder_doc() -> None:  # no
         '        """Print the current status."""\n'
         '        print("ready")\n'
     )
-    assert pts._strip_python_docstrings(cmd_reader) is None  # pyright: ignore[reportPrivateUsage]
+    assert pts._strip_python_docstrings_and_demos(cmd_reader) is None  # pyright: ignore[reportPrivateUsage]
     help_reader = 'def f():\n    """Help text."""\n    help(f)\n'
-    assert pts._strip_python_docstrings(help_reader) is None  # pyright: ignore[reportPrivateUsage]
+    assert pts._strip_python_docstrings_and_demos(help_reader) is None  # pyright: ignore[reportPrivateUsage]
     builtins_help = 'import builtins\n\ndef status():\n    """Print status."""\n    print("ready")\n\nbuiltins.help(status)\n'
-    assert pts._strip_python_docstrings(builtins_help) is None  # pyright: ignore[reportPrivateUsage]
+    assert pts._strip_python_docstrings_and_demos(builtins_help) is None  # pyright: ignore[reportPrivateUsage]
     unittest_short = (
         "import unittest\n\n"
         "class T(unittest.TestCase):\n"
@@ -3189,7 +3301,7 @@ def test_round4_docstring_strip_unicode_line_sep_and_dunder_doc() -> None:  # no
         '        """Describe test."""\n'
         "        return self.shortDescription()\n"
     )
-    assert pts._strip_python_docstrings(unittest_short) is None  # pyright: ignore[reportPrivateUsage]
+    assert pts._strip_python_docstrings_and_demos(unittest_short) is None  # pyright: ignore[reportPrivateUsage]
     # Round 8: prompt requesting `__doc__` AND arbitrary stdlib XML-RPC docstring introspection are never stripped!
     xmlrpc_src = (
         "from xmlrpc.server import SimpleXMLRPCDispatcher\n\n"
@@ -3197,7 +3309,7 @@ def test_round4_docstring_strip_unicode_line_sep_and_dunder_doc() -> None:  # no
         '    """Add two numbers."""\n'
         "    return a + b\n"
     )
-    assert pts._strip_python_docstrings(xmlrpc_src) is None  # pyright: ignore[reportPrivateUsage]
+    assert pts._strip_python_docstrings_and_demos(xmlrpc_src) is None  # pyright: ignore[reportPrivateUsage]
     prompt_dunder_conv = ChatConversation(
         turns=(
             ChatTurn("user", 'Write `add(a, b)` so `add.__doc__ == "Add two numbers."`.'),
@@ -3308,9 +3420,9 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
     with pytest.raises(ValueError, match="only permitted on split='train'"):
         _ = make_math(1, level=1, split="dev", difficulty="c1")
 
-    # Verified word problems cover all 6 families, reject non-train difficulty overrides, and partition cleanly.
+    # Verified word problems cover all 15 families, reject non-train difficulty overrides, and partition cleanly.
     wp_fams: set[str] = set()
-    for s in range(60):
+    for s in range(240):
         wp = make_word_problem(s, split="train", difficulty=("c1", "c2", "c3")[s % 3])
         assert wp.domain == "math"
         assert wp.private_key["math_kind"] == "word_problem"
@@ -3327,6 +3439,15 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
         "pack_boxes",
         "savings_goal",
         "marble_ratios",
+        "unit_rate",
+        "nested_difference",
+        "reverse_percentage",
+        "fraction_of_remainder",
+        "money_in_cents",
+        "elapsed_time",
+        "unequal_groups",
+        "comparison_gap",
+        "distractor_numbers",
     }
     with pytest.raises(ValueError, match="only permitted on split='train'"):
         _ = make_word_problem(1, split="dev", difficulty="c1")
@@ -3398,9 +3519,1522 @@ def test_hf_cache_file_selection_and_offline_loader(tmp_path: Path) -> None:
     src_dir.mkdir(parents=True)
     _ = (src_dir / "sample.jsonl").write_text('{"problem": "p1", "solution": "s1"}\n', encoding="utf-8")
     _ = (src_dir / "COMPLETE.json").write_text(
-        json.dumps({"format": "json", "files": ["sample.jsonl"]}),
+        json.dumps({"format": "json", "files": ["sample.jsonl"], "hf_split": spec.hf_split}),
         encoding="utf-8",
     )
+    assert not mbp._cached_hf_split_matches({"format": "json", "files": ["sample.jsonl"]}, spec)  # pyright: ignore[reportPrivateUsage]
     loader = mbp._make_cached_hf_loader(tmp_path)  # pyright: ignore[reportPrivateUsage]
     rows = list(loader(spec))
     assert rows == [{"problem": "p1", "solution": "s1"}]
+
+
+def test_v5_math_filter_chat_cleaning_and_explicit_think() -> None:
+    """Verify OpenMathInstruct-2 train_2M pin, elementary math filter, O(N) repetition check, and explicit think prep."""
+    omi = POSTTRAIN_SOURCES["openmathinstruct2"]
+    assert omi.hf_repo == "nvidia/OpenMathInstruct-2"
+    assert omi.hf_revision == "469216e3f46f4dacf476b382e192485ea51a143e"
+    assert omi.hf_split == "train_2M"
+
+    assert math_problem_source_kind({"problem_source": "augmented_gsm8k"}) == "augmented_gsm8k"
+    assert math_problem_source_kind({"problem_source": "augmented_math"}) == "augmented_math"
+    assert math_problem_source_kind({"problem_source": "gsm8k"}) == "raw_gsm8k"
+    assert math_problem_source_kind({"problem_source": "math"}) == "raw_math"
+    assert math_problem_source_kind({}) == "other"
+
+    # Elementary filter keeps augmented_gsm8k / augmented_math / untagged numeric rows with valid steps.
+    ok_gsm = adapt_math(
+        {
+            "problem": "A shop sells 12 notebooks at $3 each and 4 pens at $1 each. Total?",
+            "generated_solution": "Notebooks cost 12 * 3 = 36. Adding 4 gives 36 + 4 = 40. Final: \\boxed{40}.",
+            "expected_answer": "$40$",
+            "problem_source": "augmented_gsm8k",
+        },
+        elementary_only=True,
+    )
+    assert ok_gsm is not None
+
+    # Chained expressions, decimals, fractions, negative numbers, and dates/times do NOT false-positive!
+    ok_chained = adapt_math(
+        {
+            "problem": "On 2024-05-01 at 12:30, compute 2 + 3 * 4 and note 1.5 + 2.5 = 4.0.",
+            "generated_solution": "Order of ops: 2 + 3 * 4 = 14, and 10 - 2 + 3 = 11. Answer is \\boxed{-3/4}.",
+            "expected_answer": "-3/4",
+            "problem_source": "augmented_math",
+        },
+        elementary_only=True,
+    )
+    assert ok_chained is not None
+
+    # Rejects raw gsm8k/math, non-numeric expected answers, advanced math/trig/matrices/proofs, and bad equalities.
+    rejected_rows: list[dict[str, object]] = [
+        {
+            "problem": "Raw gsm8k 2+2?",
+            "generated_solution": "2 + 2 = 4, so \\boxed{4}.",
+            "expected_answer": "4",
+            "problem_source": "gsm8k",
+        },
+        {
+            "problem": "Raw math 2+2?",
+            "generated_solution": "2 + 2 = 4, so \\boxed{4}.",
+            "expected_answer": "4",
+            "problem_source": "math",
+        },
+        {
+            "problem": "Simplify x + x.",
+            "generated_solution": "We get \\boxed{2x}.",
+            "expected_answer": "2x",
+            "problem_source": "augmented_math",
+        },
+        {
+            "problem": "Evaluate \\sin(30).",
+            "generated_solution": "We know \\sin(30) = 0.5, so \\boxed{0.5}.",
+            "expected_answer": "0.5",
+            "problem_source": "augmented_math",
+        },
+        {
+            "problem": "Find determinant of \\begin{pmatrix}1 & 0 \\\\ 0 & 2\\end{pmatrix}.",
+            "generated_solution": "Product is \\boxed{2}.",
+            "expected_answer": "2",
+            "problem_source": "augmented_math",
+        },
+        {
+            "problem": "Compute 12 * 3.",
+            "generated_solution": "Step: 12 * 3 = 40. Thus \\boxed{36}.",
+            "expected_answer": "36",
+            "problem_source": "augmented_gsm8k",
+        },
+        {
+            "problem": "Compute 15 + 7.",
+            "generated_solution": "Adding gives 15 + 7 = 25, so \\boxed{22}.",
+            "expected_answer": "22",
+            "problem_source": "augmented_gsm8k",
+        },
+    ]
+    for bad_row in rejected_rows:
+        ctr = QuarantineCounter()
+        assert adapt_math(bad_row, counter=ctr, elementary_only=True) is None
+        assert ctr.reasons
+
+    # Chat long-form detection and O(N) repetition detector.
+    assert is_long_form_chat_request("Write a detailed report comparing two energy grids.")
+    assert is_long_form_chat_request("Give me a step-by-step guide to baking sourdough.")
+    assert not is_long_form_chat_request("What is the capital of Peru?")
+
+    rep_lines = "\n".join(["This line repeats verbatim four times."] * 4)
+    assert has_unrequested_repetition(rep_lines, "Summarize the weather.")
+    assert not has_unrequested_repetition(rep_lines, "Repeat the placeholder line 4 times.")
+    assert not has_unrequested_repetition(f"```python\n{rep_lines}\n```", "Show code.")
+    assert not has_unrequested_repetition(
+        '[\n  {"item_name": "alpha", "value": 1},\n  {"item_name": "alpha", "value": 1},\n'
+        + '  {"item_name": "alpha", "value": 1},\n  {"item_name": "alpha", "value": 1}\n]',
+        "Return JSON.",
+    )
+
+    chunk = "This exact sentence is clearly longer than forty characters in length. "
+    assert has_unrequested_repetition(f"Intro. {chunk * 3} End.", "Explain gravity.")
+    assert not has_unrequested_repetition(f"Intro. {chunk * 2} End.", "Explain gravity.")
+    assert not has_unrequested_repetition(f"Intro. {chunk * 3} End.", "Echo this exact sentence 3 times.")
+
+    # Explicit think preparation: rejects strict format and missing think/visible; appends cue once.
+    good_think = ChatConversation(
+        turns=(
+            ChatTurn("user", "How many prime numbers are below 10?"),
+            ChatTurn("assistant", "There are 4 primes: 2, 3, 5, and 7.", think="Check 2, 3, 5, 7."),
+        )
+    )
+    prepped = prepare_explicit_think_conversation(good_think)
+    assert prepped is not None
+    assert "think block" in prepped.turns[0].content.lower()
+    # Calling again does NOT double-append the cue and returns the conversation unchanged without copying.
+    prepped_again = prepare_explicit_think_conversation(prepped)
+    assert prepped_again is not None
+    assert prepped_again is prepped
+    assert prepped_again.turns[0].content == prepped.turns[0].content
+
+    for bad_think in (
+        ChatConversation(
+            turns=(
+                ChatTurn("user", "Respond in valid JSON only with key answer."),
+                ChatTurn("assistant", '{"answer": 4}', think="Count primes."),
+            )
+        ),
+        ChatConversation(
+            turns=(
+                ChatTurn("user", "Reply in exactly 5 words."),
+                ChatTurn("assistant", "One two three four five.", think="Count words."),
+            )
+        ),
+        ChatConversation(
+            turns=(
+                ChatTurn("user", "Solve it."),
+                ChatTurn("assistant", "42", think=None),
+            )
+        ),
+        ChatConversation(
+            turns=(
+                ChatTurn("system", "Use tools.", tools=(ToolDeclaration("f", "Run f", {"type": "object"}),)),
+                ChatTurn("user", "Solve it."),
+                ChatTurn("assistant", "", think="Reasoning only", tool_calls=(ToolCall("c1", "f", {}),)),
+            ),
+            call_only=True,
+        ),
+    ):
+        assert prepare_explicit_think_conversation(bad_think) is None
+
+
+def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:
+    """Verify strengthened AST concise Python checks, demo stripping, unit-test extraction, and isolated batch verification."""
+    # Strengthened is_concise_code_conversation rejects top-level print/assert/__main__/example comment/numbered dupes.
+    for bad_py in (
+        "```python\ndef f(x: int) -> int:\n    return x + 1\n\n# Example usage\n```",
+        "```python\ndef f(x: int) -> int:\n    return x + 1\n\nprint(f(2))\n```",
+        "```python\ndef f(x: int) -> int:\n    return x + 1\n\nassert f(2) == 3\n```",
+        '```python\ndef f(x: int) -> int:\n    return x + 1\n\nif __name__ == "__main__":\n    f(2)\n```',
+        "```python\ndef solve(x: int) -> int:\n    return x\n\ndef solve_2(x: int) -> int:\n    return x + 1\n```",
+    ):
+        assert not is_concise_code_conversation(ChatConversation(turns=(ChatTurn("user", "Write f."), ChatTurn("assistant", bad_py))))
+
+    # Single numbered name like fn_0 is allowed.
+    assert is_concise_code_conversation(
+        ChatConversation(
+            turns=(ChatTurn("user", "Write fn_0."), ChatTurn("assistant", "```python\ndef fn_0(x: int) -> int:\n    return x + 1\n```"))
+        )
+    )
+
+    # make_concise_python_conversation strips docstrings + demos + trailing demo fixtures while keeping imports/constants/helpers.
+    verbose_with_demos = ChatConversation(
+        turns=(
+            ChatTurn("user", "Write a function scale_sum(nums) that sums numbers multiplied by FACTOR."),
+            ChatTurn(
+                "assistant",
+                (
+                    "Here is the solution:\n"
+                    "```python\n"
+                    "import math\n\n"
+                    "FACTOR = 3\n\n"
+                    "def _scale(v: int) -> int:\n"
+                    '    """Helper docstring."""\n'
+                    "    return v * FACTOR\n\n"
+                    "def scale_sum(nums: list[int]) -> int:\n"
+                    '    """Return scaled total."""\n'
+                    "    return int(math.fsum(_scale(x) for x in nums))\n\n"
+                    "# Example usage\n"
+                    "sample = [1, 2, 3]\n"
+                    "print(scale_sum(sample))  # prints 18\n"
+                    "assert scale_sum([2]) == 6\n"
+                    'if __name__ == "__main__":\n'
+                    "    print(scale_sum([4]))\n"
+                    "```\nThis runs in O(n) time."
+                ),
+            ),
+        )
+    )
+    rewritten = make_concise_python_conversation(verbose_with_demos)
+    assert rewritten is not None
+    assert is_concise_code_conversation(rewritten)
+    body = rewritten.turns[-1].content
+    assert "import math" in body
+    assert "FACTOR = 3" in body
+    assert "def _scale" in body
+    assert "def scale_sum" in body
+    assert "print(" not in body
+    assert "assert " not in body
+    assert "__main__" not in body
+    assert "Example usage" not in body
+    assert "sample =" not in body
+
+    # Rejects competing numbered defs, unsafe top-level side effects, and explicit tutorial/test requests.
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(
+                turns=(
+                    ChatTurn("user", "Write solve."),
+                    ChatTurn("assistant", "```python\ndef solve(x):\n    return x\n\ndef solve_2(x):\n    return x\n```"),
+                )
+            )
+        )
+        is None
+    )
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(
+                turns=(
+                    ChatTurn("user", "Write solve."),
+                    ChatTurn("assistant", "```python\nDATA = open('x.txt').read()\ndef solve():\n    return DATA\n```"),
+                )
+            )
+        )
+        is None
+    )
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(
+                turns=(
+                    ChatTurn("user", "Write a function and provide example usage with unit tests."),
+                    ChatTurn("assistant", verbose_with_demos.turns[-1].content),
+                )
+            )
+        )
+        is None
+    )
+    # Rejects embedded triple backticks inside Python code body.
+    assert (
+        make_concise_python_conversation(
+            ChatConversation(
+                turns=(
+                    ChatTurn("user", "Write f."),
+                    ChatTurn("assistant", '```python\ndef f():\n    return "```"\n```'),
+                )
+            )
+        )
+        is None
+    )
+
+    # Unit-test extraction and isolated batch execution (including infinite loop timeout isolation!).
+    assert extract_row_unit_tests({"unit_tests": '["assert f(1) == 2", "assert f(2) == 3"]'}) == (
+        "assert f(1) == 2",
+        "assert f(2) == 3",
+    )
+    assert extract_row_unit_tests({"tests_list": ["assert g(0) == 0"]}) == ("assert g(0) == 0",)
+    assert extract_row_unit_tests({"unit_tests": "assert h(3) == 9"}) == ("assert h(3) == 9",)
+    assert extract_row_unit_tests({"unit_tests": "not valid json"}) == ()
+
+    assert verify_python_code_tests_batch([]) == []
+    verdicts = verify_python_code_tests_batch(
+        [
+            ("import math\nFACTOR = 3\ndef scale_sum(nums):\n    return int(math.fsum(x * FACTOR for x in nums))", ["assert scale_sum([1, 2, 3]) == 18"]),
+            ("def bad(x):\n    return x + 1", ["assert bad(1) == 99"]),
+            ("def hang():\n    while True:\n        pass", ["hang()"]),
+            ("def good(x):\n    return x * x", ["assert good(4) == 16"]),
+        ],
+        timeout_s=10.0,
+    )
+    assert verdicts == [True, False, False, True]
+
+
+def test_v5_hf_cache_split_check_and_local_deficit_allocation(  # noqa: PLR0914, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify HF cache split validation for openmathinstruct2 and token-deficit local allocation across all v5 domains."""
+    import json  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    # Stale train_1M (or missing hf_split) cache for openmathinstruct2 must NOT be reused when spec requires train_2M.
+    om_spec = POSTTRAIN_SOURCES["openmathinstruct2"]
+    om_dir = tmp_path / om_spec.name / om_spec.hf_revision
+    om_dir.mkdir(parents=True)
+    _ = (om_dir / "part.jsonl").write_text('{"problem": "1+1", "generated_solution": "\\\\boxed{2}", "expected_answer": "2"}\n', encoding="utf-8")
+    _ = (om_dir / "COMPLETE.json").write_text(json.dumps({"format": "json", "files": ["part.jsonl"]}), encoding="utf-8")
+    assert not mbp._cached_hf_split_matches({"format": "json", "files": ["part.jsonl"]}, om_spec)  # pyright: ignore[reportPrivateUsage]
+    assert not mbp._cached_hf_split_matches({"format": "json", "files": ["part.jsonl"], "hf_split": "train_1M"}, om_spec)  # pyright: ignore[reportPrivateUsage]
+    assert mbp._cached_hf_split_matches({"format": "json", "files": ["part.jsonl"], "hf_split": "train_2M"}, om_spec)  # pyright: ignore[reportPrivateUsage]
+
+    fallback_calls: list[str] = []
+
+    def _fake_live_hf(spec: SourceSpec) -> list[dict[str, object]]:
+        fallback_calls.append(spec.name)
+        return [{"problem": "live", "generated_solution": "\\boxed{9}", "expected_answer": "9"}]
+
+    monkeypatch.setattr(mbp, "_load_hf_stream", _fake_live_hf)
+    loader = mbp._make_cached_hf_loader(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    live_rows = list(loader(om_spec))
+    assert fallback_calls == ["openmathinstruct2"]
+    assert live_rows[0]["problem"] == "live"
+
+    _ = (om_dir / "COMPLETE.json").write_text(
+        json.dumps({"format": "json", "files": ["part.jsonl"], "hf_split": "train_2M"}),
+        encoding="utf-8",
+    )
+    cached_rows = list(loader(om_spec))
+    assert len(cached_rows) == 1
+    assert cached_rows[0]["problem"] == "1+1"
+    assert fallback_calls == ["openmathinstruct2"]
+
+    # Retained-scored-token-deficit allocation covers all new v5 local generators across all 5 domains.
+    tok = _tiny_v5_tokenizer()
+    data_cfg = _default_data_cfg()
+    alloc_stats: dict[str, object] = {}
+
+    chat_rows, chat_tok = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="chat",
+        target_scored_tokens=10_000,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=alloc_stats,
+    )
+    assert chat_tok >= 10_000
+    assert {r.source for r in chat_rows} == {"local_chat", "local_if"}
+    chat_strata = cast("dict[str, int]", cast("dict[str, object]", alloc_stats["chat"])["strata_tokens"])
+    assert all(chat_strata[f"if:{cat}"] > 0 for cat, _ in mbp._VERIFIED_IF_STRATA)  # pyright: ignore[reportPrivateUsage]
+
+    math_rows, math_tok = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="math",
+        target_scored_tokens=4_500,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=alloc_stats,
+    )
+    assert math_tok >= 4_500
+    assert {r.source for r in math_rows} == {"local_math_prim", "local_math", "local_math_word"}
+    math_strata = cast("dict[str, int]", cast("dict[str, object]", alloc_stats["math"])["strata_tokens"])
+    assert all(math_strata[f"prim:{op}"] > 0 for op in ("mul", "add_sub", "div_reduce", "compare"))
+    assert all(math_strata[f"word:{d}"] > 0 for d in ("c1", "c2", "c3"))
+
+    code_rows, code_tok = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="code",
+        target_scored_tokens=10_000,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=alloc_stats,
+    )
+    assert code_tok >= 10_000
+    assert {r.source for r in code_rows} == {"local_code", "local_code_broad", "local_code_contract"}
+    code_strata = cast("dict[str, int]", cast("dict[str, object]", alloc_stats["code"])["strata_tokens"])
+    assert all(code_strata[f"code:broad:{fam}"] > 0 for fam in range(18))
+    assert all(code_strata[f"code:contract:{st}"] > 0 for st in ("prose", "docstring", "examples"))
+
+    tool_rows, tool_tok = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="tools",
+        target_scored_tokens=2_500,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=alloc_stats,
+    )
+    assert tool_tok >= 2_500
+    assert {r.source for r in tool_rows} == {"local_python_tool", "local_tools"}
+
+    grd_rows, grd_tok = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="grounded",
+        target_scored_tokens=2_000,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=alloc_stats,
+    )
+    assert grd_tok >= 2_000
+    assert {r.source for r in grd_rows} == {"local_grounded"}
+    grd_strata = cast("dict[str, int]", cast("dict[str, object]", alloc_stats["grounded"])["strata_tokens"])
+    assert grd_strata["grounded:missing:std"] > 0
+    assert grd_strata["grounded:normal:easy"] > 0
+
+
+def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewall(  # noqa: PLR0914, PLR0915
+    tmp_path: Path,
+) -> None:
+    """Verify chat caps/repetition, think prep, OpenMath GSM8K prioritization, OCI test re-verification, and 4-suite contamination filter."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+
+    # 1. Build verified mock 4-suite offline public benchmark cache dir and test all contamination match layers!
+    pub_dir = _write_verified_mock_public_cache(tmp_path / "public_cache")
+
+    pub_filter = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(pub_dir)
+    # Exact IFEval prompt match.
+    assert pub_filter.match_text(
+        "Write a friendly letter to your neighbor about recycling plastic bottles without using commas."
+    ) is not None
+    # Near 5-gram Jaccard match (>= 0.80).
+    assert pub_filter.match_text(
+        "Write a friendly letter to your neighbor about recycling plastic bottles without using commas!"
+    ) is not None
+    # GSM8K math signature match.
+    assert pub_filter.match_text(
+        "Janet's ducks lay 16 eggs per day. She eats 3 for breakfast and bakes muffins with 4. She sells the remainder at $2 per egg.",
+        check_math=True,
+    ) is not None
+    # HumanEval alpha-renamed AST structural match!
+    renamed_he = (
+        "```python\n"
+        "def close_vals(xs, eps):\n"
+        "    for i, a in enumerate(xs):\n"
+        "        for j, b in enumerate(xs):\n"
+        "            if i != j:\n"
+        "                gap = abs(a - b)\n"
+        "                if gap < eps:\n"
+        "                    return True\n"
+        "    return False\n"
+        "```"
+    )
+    assert pub_filter.match_text(renamed_he, check_code=True) is not None
+    # Clean unrelated conversation passes, and `check_conversations` counts once per logical row/pair!
+    clean_conv = ChatConversation(
+        turns=(ChatTurn("user", "What color is the clear daytime sky?"), ChatTurn("assistant", "Blue."))
+    )
+    clean_alt = ChatConversation(
+        turns=(ChatTurn("user", "What color is the clear daytime sky?"), ChatTurn("assistant", "Clear blue."))
+    )
+    assert pub_filter.check_conversation(clean_conv, source="smoltalk2_magpie", row_id="clean:0") is None
+    before_checked = pub_filter.total_checked
+    assert pub_filter.check_conversations((clean_conv, clean_alt), source="ultrafeedback", row_id="pair:0") is None
+    assert pub_filter.total_checked == before_checked + 1
+
+    # 2. Chat per-turn scored token caps (512 ordinary vs 768 long-form), repetition filter, and system_think prep!
+    def _chat_and_think_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        if spec.name == "smoltalk2_magpie":
+            return [
+                # Ordinary request with ~589 assistant scored tokens (>512) -> rejected!
+                {
+                    "messages": [
+                        {"role": "user", "content": "Give me a quick answer about Mars."},
+                        {"role": "assistant", "content": " ".join(f"Mars fact {k} about red dust." for k in range(25))},
+                    ]
+                },
+                # Long-form request with ~589 assistant scored tokens (512 < 589 <= 768) -> ACCEPTED!
+                {
+                    "messages": [
+                        {"role": "user", "content": "Write a detailed report about Mars exploration."},
+                        {"role": "assistant", "content": " ".join(f"Detail-{k} about Mars rovers." for k in range(25))},
+                    ]
+                },
+                # Unrequested repetition -> rejected!
+                {
+                    "messages": [
+                        {"role": "user", "content": "Tell me about Venus."},
+                        {"role": "assistant", "content": "\n".join(["Venus has a thick carbon dioxide atmosphere."] * 5)},
+                    ]
+                },
+                # Contaminated IFEval prompt -> rejected by public_filter!
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Write a friendly letter to your neighbor about recycling plastic bottles without using commas.",
+                        },
+                        {"role": "assistant", "content": "Hello neighbor please recycle plastic bottles every week."},
+                    ]
+                },
+                # Clean ordinary chat row -> ACCEPTED!
+                {
+                    "messages": [
+                        {"role": "user", "content": "What orbits Earth?"},
+                        {"role": "assistant", "content": "The Moon orbits Earth."},
+                    ]
+                },
+            ]
+        if spec.name == "smoltalk2_system_think":
+            return [
+                # Strict format -> rejected by prepare_explicit_think_conversation!
+                {
+                    "messages": [
+                        {"role": "user", "content": "Reply in valid JSON only with key x."},
+                        {"role": "assistant", "content": '<think>Check x.</think>{"x": 1}'},
+                    ]
+                },
+                # Overlong think (>256 tokens) -> rejected!
+                {
+                    "messages": [
+                        {"role": "user", "content": "Why is ice less dense than water?"},
+                        {"role": "assistant", "content": f"<think>{' '.join(f'Hydrogen-bond-{k}' for k in range(120))}</think>Ice forms a lattice."},
+                    ]
+                },
+                # Clean explicit think rows -> ACCEPTED with explicit think cue appended!
+                *[
+                    {
+                        "messages": [
+                            {"role": "user", "content": f"Explain physics concept {k} about buoyancy in fresh water."},
+                            {
+                                "role": "assistant",
+                                "content": f"<think>Compare object and water densities for case {k}.</think>Lower density floats in case {k}.",
+                            },
+                        ]
+                    }
+                    for k in range(4)
+                ],
+            ]
+        return []
+
+    ct_rows, _, _, ct_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"smoltalk2_magpie": 5_000, "smoltalk2_system_think": 5_000},
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=_chat_and_think_loader,
+        public_filter=pub_filter,
+        shuffle_buffer_size=1,
+    )
+    mag_rows = [r for r in ct_rows if r.source == "smoltalk2_magpie"]
+    thk_rows = [r for r in ct_rows if r.source == "smoltalk2_system_think"]
+    assert len(mag_rows) == 2
+    mag_rej = cast("dict[str, int]", ct_stats["smoltalk2_magpie"]["rejected"])
+    assert mag_rej.get("assistant_turn_overlength", 0) == 1
+    assert mag_rej.get("unrequested_repetition", 0) == 1
+    assert mag_rej.get("public_benchmark_contamination", 0) == 1
+    assert len(thk_rows) >= 2
+    assert all(
+        r.conversation is not None and "think block" in r.conversation.turns[0].content.lower()
+        for r in thk_rows
+    )
+    thk_rej = cast("dict[str, int]", ct_stats["smoltalk2_system_think"]["rejected"])
+    assert thk_rej.get("think_format_or_content_rejected", 0) == 1
+    assert thk_rej.get("think_overlength_or_empty", 0) == 1
+
+    # 3. OpenMathInstruct-2 scored ingestion: dedups keeping shortest derivation, prioritizes augmented_gsm8k >=80%, drops raw!
+    def _openmath_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        if spec.name != "openmathinstruct2":
+            return []
+        rows: list[dict[str, object]] = [
+            # Raw gsm8k -> must be rejected!
+            {
+                "problem": "Raw gsm8k problem 0: what is 5 + 7?",
+                "generated_solution": "Adding five and seven yields twelve, so the final answer is \\boxed{12}.",
+                "expected_answer": "12",
+                "problem_source": "gsm8k",
+            },
+            # Duplicate question: longer derivation first, shorter derivation second -> shortest kept!
+            {
+                "problem": "A box holds 8 apples and you buy 5 boxes. How many apples?",
+                "generated_solution": "First note each box contains 8 apples and there are 5 full boxes in total. Multiplying 8 by 5 equals 40 apples altogether. Thus the total count is \\boxed{40}.",
+                "expected_answer": "40",
+                "problem_source": "augmented_gsm8k",
+            },
+            {
+                "problem": "A box holds 8 apples and you buy 5 boxes. How many apples?",
+                "generated_solution": "Each box has 8 apples. Compute 8 * 5 = 40. Final: \\boxed{40}.",
+                "expected_answer": "40",
+                "problem_source": "augmented_gsm8k",
+            },
+        ]
+        # 15 augmented_gsm8k rows + 15 augmented_math rows.
+        for i in range(15):
+            ans = (i + 4) * 6
+            rows.extend(
+                (
+                    {
+                        "problem": f"A farmer packs {i + 4} crates with 6 pears each. Total pears?",
+                        "generated_solution": f"There are {i + 4} crates with 6 pears each. Multiplying {i + 4} * 6 = {ans}. Final: \\boxed{{{ans}}}.",
+                        "expected_answer": str(ans),
+                        "problem_source": "augmented_gsm8k",
+                    },
+                    {
+                        "problem": f"Find the value of ({i + 10}) * 3 + 2.",
+                        "generated_solution": f"First compute {i + 10} * 3 = {(i + 10) * 3}. Next add {(i + 10) * 3} + 2 = {(i + 10) * 3 + 2}. Final: \\boxed{{{(i + 10) * 3 + 2}}}.",
+                        "expected_answer": str((i + 10) * 3 + 2),
+                        "problem_source": "augmented_math",
+                    },
+                )
+            )
+        return rows
+
+    om_rows, _, _, om_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"openmathinstruct2": 320},
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=_openmath_loader,
+        public_filter=pub_filter,
+        shuffle_buffer_size=1,
+    )
+    om_src_toks = cast("dict[str, int]", om_stats["openmathinstruct2"]["openmath_source_tokens"])
+    assert om_src_toks["augmented_gsm8k"] > 0
+    assert om_src_toks["augmented_gsm8k"] / float(sum(om_src_toks.values())) >= 0.80
+    # Verify shortest duplicate derivation won (never keeping both copies of the 8*5 question).
+    apple_rows = [r for r in om_rows if r.conversation is not None and "8 apples" in r.conversation.turns[0].content]
+    assert len(apple_rows) <= 1
+    if apple_rows and apple_rows[0].conversation is not None:
+        assert "altogether" not in apple_rows[0].conversation.turns[-1].content
+
+    # 4. OpenCodeInstruct batched unit-test verification: passing rewrites kept concise; failing rewrites fall back ONLY inside non-concise quota!
+    def _oci_test_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        if spec.name != "opencodeinstruct":
+            return []
+        return [
+            # Row 0: verbose + docstring + demo print -> rewrite passes unit tests -> kept concise!
+            {
+                "input": "Write add_ten(x).",
+                "output": (
+                    "Sure! Here is `add_ten`:\n"
+                    "```python\n"
+                    "def add_ten(x: int) -> int:\n"
+                    '    """Add ten."""\n'
+                    "    return x + 10\n"
+                    "print(add_ten(5))\n"
+                    "```"
+                ),
+                "tests_execution_status": '["pass"]',
+                "unit_tests": '["assert add_ten(5) == 15"]',
+            },
+            # Rows 1..4: rewrite strips unreferenced trailing demo fixture that test depends on -> rewrite fails unit tests!
+            *[
+                {
+                    "input": f"Write get_val_{k}(x).",
+                    "output": (
+                        f"Here is `get_val_{k}`:\n"
+                        "```python\n"
+                        f"def get_val_{k}(x: int) -> int:\n"
+                        f'    """Return x + {k + 1}."""\n'
+                        f"    return x + {k + 1}\n"
+                        "# Example usage\n"
+                        f"demo_v_{k} = {k + 5}\n"
+                        f"print(get_val_{k}(demo_v_{k}))\n"
+                        "```"
+                    ),
+                    "tests_execution_status": '["pass"]',
+                    "unit_tests": f'["assert get_val_{k}(demo_v_{k}) == {2 * k + 6}"]',
+                }
+                for k in range(4)
+            ],
+        ]
+
+    # With concise_share=1.0 (non_concise_py_limit=0): only passing rewrite (Row 0) survives; failing rewrites rejected!
+    oci_strict_rows, _, _, oci_strict_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"opencodeinstruct": 2_000},
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=_oci_test_loader,
+        opencodeinstruct_concise_share=1.0,
+        shuffle_buffer_size=1,
+    )
+    assert len(oci_strict_rows) == 1
+    assert oci_strict_rows[0].is_concise_code is True
+    assert oci_strict_rows[0].conversation is not None
+    assert "print(" not in oci_strict_rows[0].conversation.turns[-1].content
+    strict_rej = cast("dict[str, int]", oci_strict_stats["opencodeinstruct"]["rejected"])
+    assert strict_rej.get("concise_rewrite_failed_tests", 0) >= 2
+
+    # With concise_share=0.5 (positive non_concise_py_limit): Row 1 falls back to original inside explanatory quota!
+    oci_flex_rows, _, _, _ = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"opencodeinstruct": 2_000},
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=_oci_test_loader,
+        opencodeinstruct_concise_share=0.5,
+        shuffle_buffer_size=1,
+    )
+    assert any(r.is_concise_code is True for r in oci_flex_rows)
+    assert any(r.is_concise_code is False for r in oci_flex_rows)
+    assert int(str(pub_filter.summary()["total_rejected"])) > 0
+
+    # 5. End-to-end fixture build with `public_eval_cache_dir` emits `public_contamination` in `build_receipt.json`!
+    tok_file = tmp_path / "tok_v5.json"
+    tok.save(str(tok_file))
+    _, pub_rec = mbp.build_posttrain_release(
+        data_cfg=_default_data_cfg(),
+        build_id="pt_v5_pub_receipt",
+        tokenizer_path=tok_file,
+        out_root=tmp_path,
+        local_count_per_domain=4,
+        is_fixture=True,
+        public_eval_cache_dir=pub_dir,
+        eval_exclusion_cases=4,
+    )
+    pub_contam = cast("dict[str, object]", pub_rec["public_contamination"])
+    assert set(cast("dict[str, object]", pub_contam["suites"]).keys()) == {
+        "ifeval",
+        "gsm8k",
+        "openai_humaneval",
+        "mbpp",
+    }
+
+    # 6. `_discover_public_eval_cache_dir` resolves only the pinned `DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH` with all 4 JSONs.
+    from aro.data.benchmark_registry import (  # noqa: PLC0415
+        DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH,
+        POSTTRAIN_PUBLIC_TASKS,
+    )
+
+    mock_mount = tmp_path / "mock_data_mount"
+    stale_dir = mock_mount / "eval_cache" / "posttrain_v1_zzzzzzzzzzzz"
+    stale_dir.mkdir(parents=True)
+    for task in POSTTRAIN_PUBLIC_TASKS:
+        _ = (stale_dir / f"{task}.json").write_text("{}", encoding="utf-8")
+    assert mbp._discover_public_eval_cache_dir(mock_mount) is None  # pyright: ignore[reportPrivateUsage]
+
+    pinned_dir = mock_mount / DEFAULT_POSTTRAIN_EVAL_CACHE_RELPATH
+    pinned_dir.mkdir(parents=True)
+    for task in POSTTRAIN_PUBLIC_TASKS[:-1]:
+        _ = (pinned_dir / f"{task}.json").write_text("{}", encoding="utf-8")
+    assert mbp._discover_public_eval_cache_dir(mock_mount) is None  # pyright: ignore[reportPrivateUsage]
+
+    _ = (pinned_dir / f"{POSTTRAIN_PUBLIC_TASKS[-1]}.json").write_text("{}", encoding="utf-8")
+    assert mbp._discover_public_eval_cache_dir(mock_mount) == pinned_dir  # pyright: ignore[reportPrivateUsage]
+
+
+def test_codex_v5_p0_3_public_firewall_sha_short_wrapped_all_fields_and_decoded_shard_clearance(  # noqa: PLR0914
+    tmp_path: Path,
+) -> None:
+    """Verify SHA/revision suite verification, mandatory prod cache, short wrapped MBPP catches, all-field inspection, and decoded-shard clearance."""
+    import json  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    pub_dir = _write_verified_mock_public_cache(tmp_path / "verified_pub")
+    pub_filter = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(pub_dir)
+    assert set(pub_filter.suite_meta.keys()) == {"ifeval", "gsm8k", "openai_humaneval", "mbpp"}
+
+    # 1. Missing suite, mismatched revision, mismatched SHA, and empty items MUST fail immediately!
+    missing_dir = _write_verified_mock_public_cache(tmp_path / "missing_one")
+    (missing_dir / "mbpp.json").unlink()
+    with pytest.raises(FileNotFoundError, match="mbpp"):
+        _ = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(missing_dir)
+
+    bad_rev_dir = _write_verified_mock_public_cache(tmp_path / "bad_rev")
+    raw_if = cast("dict[str, object]", json.loads((bad_rev_dir / "ifeval.json").read_text(encoding="utf-8")))
+    raw_if["hf_revision"] = "0" * 40
+    _ = (bad_rev_dir / "ifeval.json").write_text(json.dumps(raw_if), encoding="utf-8")
+    with pytest.raises(ValueError, match="mismatched offline eval cache"):
+        _ = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(bad_rev_dir)
+
+    bad_sha_dir = _write_verified_mock_public_cache(tmp_path / "bad_sha")
+    raw_gsm = cast("dict[str, object]", json.loads((bad_sha_dir / "gsm8k.json").read_text(encoding="utf-8")))
+    raw_gsm["sha256"] = "f" * 64
+    _ = (bad_sha_dir / "gsm8k.json").write_text(json.dumps(raw_gsm), encoding="utf-8")
+    with pytest.raises(ValueError, match="mismatched offline eval cache"):
+        _ = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(bad_sha_dir)
+
+    # 2. Short 7-word MBPP prompt wrapped in prefix + suffix is caught via word-boundary substring containment (zero escapes)!
+    short_mbpp = "Write a function to swap two numbers."
+    wrapped_mbpp = f"Please solve this problem:\n{short_mbpp}\nReturn Python code."
+    hit_mbpp = pub_filter.match_text(wrapped_mbpp)
+    assert hit_mbpp is not None
+    assert hit_mbpp[0] == "mbpp"
+    # Word boundaries strictly respected (partial suffix token does NOT false-match).
+    assert pub_filter.match_text("Please solve: Write a function to swap two numbership.") is None
+
+    # 3. ALL conversation fields inspected: system, user, assistant.think, assistant.content, tool_calls, and tool_responses!
+    decl = ToolDeclaration("run", "Run tool", {"type": "object", "properties": {"q": {"type": "string"}}})
+    field_cases: tuple[tuple[str, ChatConversation], ...] = (
+        (
+            "system",
+            ChatConversation(
+                turns=(
+                    ChatTurn("system", f"Task context: {short_mbpp}"),
+                    ChatTurn("user", "Help me out."),
+                    ChatTurn("assistant", "Sure."),
+                )
+            ),
+        ),
+        (
+            "user",
+            ChatConversation(
+                turns=(
+                    ChatTurn("user", wrapped_mbpp),
+                    ChatTurn("assistant", "Sure."),
+                )
+            ),
+        ),
+        (
+            "think",
+            ChatConversation(
+                turns=(
+                    ChatTurn("user", "Solve a coding exercise."),
+                    ChatTurn("assistant", "Done.", think=f"Recall: {wrapped_mbpp}"),
+                )
+            ),
+        ),
+        (
+            "assistant_content",
+            ChatConversation(
+                turns=(
+                    ChatTurn("user", "Show a classic problem."),
+                    ChatTurn("assistant", f"Consider this prompt: {short_mbpp}"),
+                )
+            ),
+        ),
+        (
+            "tool_call",
+            ChatConversation(
+                turns=(
+                    ChatTurn("system", "Use tools.", tools=(decl,)),
+                    ChatTurn("user", "Check query."),
+                    ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "run", {"q": wrapped_mbpp}),)),
+                    ChatTurn("tool", "", tool_responses=(ToolResponse("c0", "run", {"ok": True}),)),
+                    ChatTurn("assistant", "Finished."),
+                )
+            ),
+        ),
+        (
+            "tool_response",
+            ChatConversation(
+                turns=(
+                    ChatTurn("system", "Use tools.", tools=(decl,)),
+                    ChatTurn("user", "Check query."),
+                    ChatTurn("assistant", "", tool_calls=(ToolCall("c0", "run", {"q": "benign"}),)),
+                    ChatTurn("tool", "", tool_responses=(ToolResponse("c0", "run", {"text": wrapped_mbpp}),)),
+                    ChatTurn("assistant", "Finished."),
+                )
+            ),
+        ),
+    )
+    for label, conv in field_cases:
+        res = pub_filter.check_conversation(conv, source="unit_test", row_id=f"field:{label}")
+        assert res is not None, f"Public contamination in {label!r} escaped check_conversation!"
+
+    # 4. Post-packing decoded-shard clearance pass catches contaminated packed records and blocks publication!
+    tok = _tiny_v5_tokenizer()
+    tok_file = tmp_path / "tok_clear.json"
+    tok.save(str(tok_file))
+    leaked_conv = ChatConversation(
+        turns=(
+            ChatTurn("user", wrapped_mbpp),
+            ChatTurn("assistant", "```python\ndef f(a, b):\n    return b, a\n```"),
+        )
+    )
+    dirty_dir = tmp_path / "dirty_shard"
+    dirty_man = build_shards(
+        [PostTrainRow("leak0", "g0", "code", "hf", leaked_conv)],
+        PostTrainBuildRecipe("pt_dirty", buckets=(256,)),
+        tok,
+        dirty_dir,
+        publish_complete=False,
+    )
+    with pytest.raises(ValueError, match="Decoded-shard public benchmark contamination"):
+        _ = mbp._clear_decoded_shards_against_public_filter(dirty_dir, dirty_man, tok, pub_filter)  # pyright: ignore[reportPrivateUsage]
+
+    # Clean fixture build with `public_eval_cache_dir` emits `decoded_shard_public_clearance` with hits == 0!
+    _, clean_rec = mbp.build_posttrain_release(
+        data_cfg=_default_data_cfg(),
+        build_id="pt_clean_clearance",
+        tokenizer_path=tok_file,
+        out_root=tmp_path,
+        public_eval_cache_dir=pub_dir,
+        local_count_per_domain=4,
+        is_fixture=True,
+        eval_exclusion_cases=2,
+    )
+    clr = cast("dict[str, int]", clean_rec["decoded_shard_public_clearance"])
+    assert clr["hits"] == 0
+    assert clr["checked_records"] > 0
+
+    # Production build (`is_fixture=False`) without `public_eval_cache_dir` fails closed!
+    with pytest.raises(ValueError, match="public_eval_cache_dir"):
+        _ = mbp.build_posttrain_release(
+            data_cfg=_default_data_cfg(),
+            build_id="pt_missing_pub_prod",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            eval_exclusion_cases=0,
+        )
+
+
+def test_codex_v5_p0_4_isolated_code_verification_and_mandatory_concise_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify per-candidate process isolation (decimal state, RLIMIT_FSIZE, env stripping, throughput) and mandatory tests for concise rewrites."""
+    import time  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    monkeypatch.setenv("ARO_SECRET_TOKEN_TEST", "should_never_leak")
+    abs_target = tmp_path / "attempt_write.txt"
+
+    # 1. Codex's exact cross-candidate decimal precision mutation + file-write blocking + env stripping + os._exit(0) guard!
+    verdicts = verify_python_code_tests_batch(
+        [
+            # Candidate 0 mutates decimal context precision to 5.
+            (
+                "import decimal\ndecimal.getcontext().prec = 5\ndef get_prec():\n    return decimal.getcontext().prec\n",
+                ["assert get_prec() == 5"],
+            ),
+            # Candidate 1 MUST still see Python's fresh default precision == 28!
+            (
+                "import decimal\ndef get_default_prec():\n    return decimal.getcontext().prec\n",
+                ["assert get_default_prec() == 28"],
+            ),
+            # Candidate 2 attempts relative file write in read-only cwd -> MUST fail!
+            (
+                "def evil_rel():\n    with open('evil.txt', 'w') as f:\n        f.write('pwn')\n    return True\n",
+                ["assert evil_rel()"],
+            ),
+            # Candidate 3 attempts absolute file write -> blocked by RLIMIT_FSIZE=0!
+            (
+                f"def evil_abs():\n    with open({str(abs_target)!r}, 'w') as f:\n        f.write('payload')\n    return True\n",
+                ["assert evil_abs()"],
+            ),
+            # Candidate 4 checks process env is empty (zero leaked build secrets!).
+            (
+                "import os\ndef env_clean():\n    return 'ARO_SECRET_TOKEN_TEST' not in os.environ and len(os.environ) == 0\n",
+                ["assert env_clean()"],
+            ),
+            # Candidate 5 attempts os._exit(0) bypass before failing assertion -> MUST fail!
+            (
+                "import os\ndef cheat():\n    os._exit(0)\n",
+                ["cheat()", "assert False"],
+            ),
+            # Candidate 6 spams stdout -> discarded to /dev/null cleanly without accumulating in parent!
+            (
+                "def loud(x):\n    print('X' * 500_000)\n    return x + 1\n",
+                ["assert loud(41) == 42"],
+            ),
+        ],
+        timeout_s=15.0,
+    )
+    assert verdicts == [True, True, False, False, True, False, True]
+    assert not abs_target.exists() or abs_target.stat().st_size == 0
+
+    # 2. Fast batch throughput: 64 independent candidates complete well under 3s!
+    t0 = time.perf_counter()
+    batch_64 = [(f"def fn_{i}(x):\n    return x + {i}\n", [f"assert fn_{i}(10) == {10 + i}"]) for i in range(64)]
+    res_64 = verify_python_code_tests_batch(batch_64, timeout_s=15.0)
+    elapsed_64 = time.perf_counter() - t0
+    assert res_64 == [True] * 64
+    assert elapsed_64 < 5.0
+
+    # 3. Untestable verbose Python rows (Magicoder & untestable OpenCodeInstruct) NEVER convert to concise!
+    tok = _tiny_v5_tokenizer()
+
+    def _untestable_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        if spec.name == "opencodeinstruct":
+            return [
+                # Verbose with NO unit_tests -> MUST NOT be rewritten into concise!
+                {
+                    "input": "Write triple(x).",
+                    "output": (
+                        "Sure! Here is `triple`:\n"
+                        "```python\n"
+                        "def triple(x: int) -> int:\n"
+                        '    """Multiply x by 3."""\n'
+                        "    return x * 3\n"
+                        "```\n"
+                    ),
+                    "tests_execution_status": '["pass"]',
+                },
+                # Already concise untouched -> allowed in concise quota without rewrite!
+                {
+                    "input": "Write double(x).",
+                    "output": "```python\ndef double(x: int) -> int:\n    return x * 2\n```",
+                    "tests_execution_status": '["pass"]',
+                },
+            ]
+        if spec.name == "magicoder_oss":
+            return [
+                # Verbose Magicoder Python row without unit_tests -> NEVER rewritten into concise!
+                {
+                    "problem": "Write quad(x).",
+                    "solution": (
+                        "Here is a documented solution:\n"
+                        "```python\n"
+                        "def quad(x: int) -> int:\n"
+                        '    """Multiply x by 4."""\n'
+                        "    return x * 4\n"
+                        "```\n"
+                    ),
+                }
+            ]
+        return []
+
+    # With concise_share=1.0 (zero explanatory quota): untestable verbose rows are rejected; untouched concise row survives!
+    strict_rows, _, _, strict_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"opencodeinstruct": 2_000, "magicoder_oss": 2_000},
+        magicoder_python_target=2_000,
+        magicoder_non_python_target=0,
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=_untestable_loader,
+        opencodeinstruct_concise_share=1.0,
+        shuffle_buffer_size=1,
+    )
+    assert len(strict_rows) == 1
+    assert strict_rows[0].source == "opencodeinstruct"
+    assert strict_rows[0].is_concise_code is True
+    assert strict_rows[0].conversation is not None
+    assert "def double" in strict_rows[0].conversation.turns[-1].content
+    oci_rej = cast("dict[str, int]", strict_stats["opencodeinstruct"]["rejected"])
+    mag_rej = cast("dict[str, int]", strict_stats["magicoder_oss"]["rejected"])
+    assert oci_rej.get("missing_unit_tests_for_concise_rewrite", 0) == 1
+    assert mag_rej.get("missing_unit_tests_for_concise_rewrite", 0) == 1
+
+    # With concise_share=0.5: untestable verbose rows enter ONLY untouched in non-concise explanatory quota!
+    flex_rows, _, _, _ = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"opencodeinstruct": 2_000, "magicoder_oss": 2_000},
+        magicoder_python_target=2_000,
+        magicoder_non_python_target=0,
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=_untestable_loader,
+        opencodeinstruct_concise_share=0.5,
+        shuffle_buffer_size=1,
+    )
+    triple_rows = [r for r in flex_rows if r.conversation is not None and "def triple" in r.conversation.turns[-1].content]
+    quad_rows = [r for r in flex_rows if r.conversation is not None and "def quad" in r.conversation.turns[-1].content]
+    assert len(triple_rows) == 1
+    assert triple_rows[0].is_concise_code is False
+    assert triple_rows[0].conversation is not None
+    assert '"""Multiply x by 3."""' in triple_rows[0].conversation.turns[-1].content
+    assert len(quad_rows) == 1
+    assert quad_rows[0].is_concise_code is False
+    assert quad_rows[0].conversation is not None
+    assert '"""Multiply x by 4."""' in quad_rows[0].conversation.turns[-1].content
+
+
+def test_codex_v5_p1_5_grounded_record_cap_and_no_silent_cross_bucket_rollover(  # noqa: PLR0914
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify record-based <=25% missing grounding cap, no silent cross-bucket rollover, and retained per-stratum counts."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    data_cfg = _default_data_cfg()
+
+    # 1. Grounding enforces <=25% missing BY ACCEPTED RECORD COUNT while meeting full token budget!
+    grd_stats: dict[str, object] = {}
+    grd_rows, grd_scored = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="grounded",
+        target_scored_tokens=8_000,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=grd_stats,
+        fail_on_stratum_exhaustion=True,
+    )
+    assert grd_scored >= 8_000
+    g_info = cast("dict[str, object]", grd_stats["grounded"])
+    g_recs = cast("dict[str, int]", g_info["strata_records"])
+    tot_r = len(grd_rows)
+    miss_r = g_recs["grounded:missing:std"]
+    assert miss_r <= tot_r * 0.25 + 1e-9
+    assert miss_r / float(tot_r) >= 0.20
+    # Answerable records are balanced across normal/swapped/reordered and easy/std widths.
+    for var in ("normal", "swapped", "reordered"):
+        assert g_recs[f"grounded:{var}:easy"] > 0
+        assert g_recs[f"grounded:{var}:std"] > g_recs[f"grounded:{var}:easy"]
+
+    # 2. Exhausting `if:combo` MUST NOT dump its budget into `comp_chat` and MUST fail loudly when `fail_on_stratum_exhaustion=True`!
+    real_build_strata = mbp._build_local_domain_strata  # pyright: ignore[reportPrivateUsage]
+    dup_conv = ChatConversation(
+        turns=(ChatTurn("user", "Identical exhausting prompt"), ChatTurn("assistant", "Identical reply."))
+    )
+
+    def _dup_sampler(_draw_seed: int, _draw_idx: int) -> tuple[ChatConversation | None, str, str, str, str, str | None]:
+        return dup_conv, "dup:0", "dup:0", "local_if", "", "dup_canon"
+
+    def _exhausting_chat_strata(
+        domain: Literal["chat", "math", "code", "tools", "grounded"],
+        cfg: PostTrainDataConfig,
+        *,
+        tok: Tokenizer,
+        use_long: bool,
+    ) -> tuple[list[mbp._LocalStratum], dict[int, int]]:  # pyright: ignore[reportPrivateUsage]
+        strata, roll = real_build_strata(domain, cfg, tok=tok, use_long=use_long)
+        if domain == "chat":
+            strata = [
+                mbp._LocalStratum(s.key, s.weight, _dup_sampler if s.key == "if:combo" else s.sample)  # pyright: ignore[reportPrivateUsage]
+                for s in strata
+            ]
+        return strata, roll
+
+    monkeypatch.setattr(mbp, "_build_local_domain_strata", _exhausting_chat_strata)
+
+    chat_stats: dict[str, object] = {}
+    _, _ = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="chat",
+        target_scored_tokens=6_000,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=chat_stats,
+        fail_on_stratum_exhaustion=False,
+    )
+    c_info = cast("dict[str, object]", chat_stats["chat"])
+    c_toks = cast("dict[str, int]", c_info["strata_tokens"])
+    c_intended = cast("dict[str, int]", c_info["strata_intended_tokens"])
+    # comp_chat MUST stay bounded near its intended 20% target (never absorbing if:combo's residual!).
+    assert c_toks["comp_chat"] < c_intended["comp_chat"] + 400
+    c_devs = cast("list[dict[str, object]]", c_info["deviations"])
+    assert any(d["from"] == "if:combo" and d["to"] is None for d in c_devs)
+
+    with pytest.raises(ValueError, match=r"exhausted non-rollover strata.*if:combo"):
+        _ = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+            tok,
+            domain="chat",
+            target_scored_tokens=6_000,
+            seed=42,
+            max_bucket=2048,
+            use_long=False,
+            firewall=None,
+            excluded_fingerprints=frozenset(),
+            seen_sft_fps=set(),
+            data_cfg=data_cfg,
+            fail_on_stratum_exhaustion=True,
+        )
+
+    # 3. Exhausting `code:contract:prose` MUST NOT dump into `docstring` and MUST fail loudly!
+    def _exhausting_code_strata(
+        domain: Literal["chat", "math", "code", "tools", "grounded"],
+        cfg: PostTrainDataConfig,
+        *,
+        tok: Tokenizer,
+        use_long: bool,
+    ) -> tuple[list[mbp._LocalStratum], dict[int, int]]:  # pyright: ignore[reportPrivateUsage]
+        strata, roll = real_build_strata(domain, cfg, tok=tok, use_long=use_long)
+        if domain == "code":
+            strata = [
+                mbp._LocalStratum(s.key, s.weight, _dup_sampler if s.key == "code:contract:prose" else s.sample)  # pyright: ignore[reportPrivateUsage]
+                for s in strata
+            ]
+        return strata, roll
+
+    monkeypatch.setattr(mbp, "_build_local_domain_strata", _exhausting_code_strata)
+    with pytest.raises(ValueError, match=r"exhausted non-rollover strata.*code:contract:prose"):
+        _ = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+            tok,
+            domain="code",
+            target_scored_tokens=8_000,
+            seed=42,
+            max_bucket=2048,
+            use_long=False,
+            firewall=None,
+            excluded_fingerprints=frozenset(),
+            seen_sft_fps=set(),
+            data_cfg=data_cfg,
+            fail_on_stratum_exhaustion=True,
+        )
+
+    # 4. Intra-level `make_math` c0 -> c1 rollover STILL works cleanly and records exact rollover!
+    def _exhausting_math_c0_strata(
+        domain: Literal["chat", "math", "code", "tools", "grounded"],
+        cfg: PostTrainDataConfig,
+        *,
+        tok: Tokenizer,
+        use_long: bool,
+    ) -> tuple[list[mbp._LocalStratum], dict[int, int]]:  # pyright: ignore[reportPrivateUsage]
+        strata, roll = real_build_strata(domain, cfg, tok=tok, use_long=use_long)
+        if domain == "math":
+            strata = [
+                mbp._LocalStratum(s.key, s.weight, _dup_sampler if s.key == "math:l1:c0" else s.sample)  # pyright: ignore[reportPrivateUsage]
+                for s in strata
+            ]
+        return strata, roll
+
+    monkeypatch.setattr(mbp, "_build_local_domain_strata", _exhausting_math_c0_strata)
+    m_stats: dict[str, object] = {}
+    _, m_tok = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="math",
+        target_scored_tokens=6_000,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=m_stats,
+        fail_on_stratum_exhaustion=True,
+    )
+    assert m_tok >= 6_000
+    m_devs = cast("list[dict[str, object]]", cast("dict[str, object]", m_stats["math"])["deviations"])
+    assert any(d["from"] == "math:l1:c0" and d["to"] == "math:l1:c1" for d in m_devs)
+
+
+def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_share(  # noqa: PLR0914
+    tmp_path: Path,
+) -> None:
+    """Verify division contradiction checks, 2..8 step bounds, known-source enforcement, token-length dedup, and gsm_derived_token_share."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    # 1. Exact division contradiction checks (including Codex's `12 / 3 = 3`, divide-by-zero, and `\frac{12}{3} = 3`).
+    for bad_div in (
+        "First compute 12 / 3 = 3. Then add 3 + 0 = 3. So \\boxed{3}.",
+        "First compute 12 / 0 = 0. Then add 0 + 3 = 3. So \\boxed{3}.",
+        "First compute 7 / 2 = 3. Then add 3 + 0 = 3. So \\boxed{3}.",
+        "First compute \\frac{12}{3} = 3. Then add 3 + 0 = 3. So \\boxed{3}.",
+    ):
+        ctr = QuarantineCounter()
+        assert (
+            adapt_math(
+                {
+                    "problem": "Divide 12 by 3.",
+                    "generated_solution": bad_div,
+                    "expected_answer": "3",
+                    "problem_source": "augmented_gsm8k",
+                },
+                counter=ctr,
+                elementary_only=True,
+                require_known_source=True,
+            )
+            is None
+        )
+        assert ctr.reasons.get("contradictory_arithmetic", 0) == 1
+
+    # Valid exact integer division, decimal division, and fraction reduction MUST pass!
+    for ok_div, ans in (
+        ("First compute 12 / 3 = 4. Then add 4 + 2 = 6. Final: \\boxed{6}.", "6"),
+        ("First compute 7 / 2 = 3.5. Next add 3.5 + 0.5 = 4. Final: \\boxed{4}.", "4"),
+        ("First reduce 6 / 4 = 3 / 2. Then compute 3 / 2 = 1.5. Final: \\boxed{3/2}.", "3/2"),
+    ):
+        assert (
+            adapt_math(
+                {
+                    "problem": "Division check.",
+                    "generated_solution": ok_div,
+                    "expected_answer": ans,
+                    "problem_source": "augmented_gsm8k",
+                },
+                elementary_only=True,
+                require_known_source=True,
+            )
+            is not None
+        )
+
+    # 1b. Inline `\boxed{ans}` with benign unit trailer is normalized to strict terminal `\boxed{ans}`,
+    # while comma-formatted thousands, `x` multiplication before fractions, and `$ remainder` are NOT false contradictions.
+    norm_conv = adapt_math(
+        {
+            "problem": "Maria has 5 rows of 12 tulips plus 8 more.",
+            "generated_solution": (
+                "The 5 rows hold 5 * 12 = 60 tulips.\n"
+                "Adding 8 more gives 60 + 8 = 68 tulips.\n\n"
+                "Thus, Maria needs to purchase \\boxed{68} tulips in total."
+            ),
+            "expected_answer": "68",
+            "problem_source": "augmented_gsm8k",
+        },
+        elementary_only=True,
+        require_known_source=True,
+    )
+    assert norm_conv is not None
+    assert norm_conv.turns[-1].content.endswith("purchase 68 tulips in total.\n\\boxed{68}")
+    assert extract_terminal_math(norm_conv.turns[-1].content) == ("68", None)
+    # Non-benign trailers (alternative numbers, contradiction words, multi-sentence) stay rejected!
+    for bad_trailer in (
+        "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4} is wrong. It should be 5.",
+        "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4} or 5 apples.",
+        "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4} hours and 30 minutes.",
+        "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So $$\\boxed{4}$$\nThat completes the derivation.",
+        "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4}\nLet us verify this result.",
+    ):
+        assert (
+            adapt_math(
+                {
+                    "problem": "Bad trailer test.",
+                    "generated_solution": bad_trailer,
+                    "expected_answer": "4",
+                    "problem_source": "augmented_gsm8k",
+                },
+                elementary_only=True,
+                require_known_source=True,
+            )
+            is None
+        )
+    for ok_comma_or_rem, ans in (
+        (
+            "Multiply per day by days: 850 * 18 = 15,300.\nNext verify $10,000 + 5,300 = 15,300$.\nSo \\boxed{15300}.",
+            "15300",
+        ),
+        (
+            "First find goldfish: 24 x 1/4 = 6 goldfish.\nThen add 6 + 4 = 10.\nThus, there are \\boxed{10} fish.",
+            "10",
+        ),
+        (
+            "Divide savings: $270 / 105 = 2$ remainder $60.\nMultiply 2 * 3 = 6.\nSo \\boxed{6}.",
+            "6",
+        ),
+    ):
+        assert (
+            adapt_math(
+                {
+                    "problem": "Comma/fraction/remainder check.",
+                    "generated_solution": ok_comma_or_rem,
+                    "expected_answer": ans,
+                    "problem_source": "augmented_gsm8k",
+                },
+                elementary_only=True,
+                require_known_source=True,
+            )
+            is not None
+        )
+
+    # 2. Step-count bounds: require 2 <= step_count <= 8!
+    for bad_steps_sol in (
+        "\\boxed{4}",
+        "Compute 2 + 2 = 4. So \\boxed{4}.",
+        "\n".join(f"Step {k}: {k} + 1 = {k + 1}." for k in range(1, 10)) + "\nSo \\boxed{4}.",
+    ):
+        ctr = QuarantineCounter()
+        assert (
+            adapt_math(
+                {
+                    "problem": "Step count test.",
+                    "generated_solution": bad_steps_sol,
+                    "expected_answer": "4",
+                    "problem_source": "augmented_gsm8k",
+                },
+                counter=ctr,
+                elementary_only=True,
+                require_known_source=True,
+            )
+            is None
+        )
+        assert ctr.reasons.get("step_count_out_of_range", 0) == 1
+
+    eight_steps = "\n".join(f"Step {k}: {k} + 1 = {k + 1}." for k in range(1, 9)) + "\nSo \\boxed{9}."
+    assert (
+        adapt_math(
+            {
+                "problem": "8-step test.",
+                "generated_solution": eight_steps,
+                "expected_answer": "9",
+                "problem_source": "augmented_gsm8k",
+            },
+            elementary_only=True,
+            require_known_source=True,
+        )
+        is not None
+    )
+
+    # 3. `require_known_source=True` rejects unknown/other ancestry as well as raw benchmark sources.
+    ctr_unk = QuarantineCounter()
+    assert (
+        adapt_math(
+            {
+                "problem": "Unknown source test.",
+                "generated_solution": "Step 1: 2 + 3 = 5. Step 2: 5 + 1 = 6. Final: \\boxed{6}.",
+                "expected_answer": "6",
+                "problem_source": "custom_unknown",
+            },
+            counter=ctr_unk,
+            elementary_only=True,
+            require_known_source=True,
+        )
+        is None
+    )
+    assert ctr_unk.reasons.get("unknown_math_source", 0) == 1
+
+    # 4. `_ingest_openmath_scored` compares strictly by TOKEN length (not char length!) and scans the full stream without early stop!
+    tok = _tiny_v5_tokenizer()
+    # Construct two valid derivations for the same question:
+    # - A has FEWER chars but MORE tokens (rare punctuation/digits -> 1 byte per token).
+    # - B has MORE chars but FEWER tokens (trained corpus phrases from `_tiny_v5_tokenizer`!).
+    sol_more_toks = "Step 1: 99 + 1 = 100. Step 2: 100 - 21 = 79. Final: \\boxed{79}."
+    sol_fewer_toks = "Compute 12 * 7 - 5. Write the final answer inside. Final: \\boxed{79}."
+    tok_a = sum(
+        e - s
+        for s, e in render_training_record(
+            tok, ChatConversation((ChatTurn("user", "Tok-len test"), ChatTurn("assistant", sol_more_toks)))
+        ).assistant_spans
+    )
+    tok_b = sum(
+        e - s
+        for s, e in render_training_record(
+            tok, ChatConversation((ChatTurn("user", "Tok-len test"), ChatTurn("assistant", sol_fewer_toks)))
+        ).assistant_spans
+    )
+    assert len(sol_fewer_toks) > len(sol_more_toks)
+    assert tok_b < tok_a
+
+    def _tok_len_openmath_loader(spec: SourceSpec) -> list[dict[str, object]]:
+        if spec.name != "openmathinstruct2":
+            return []
+        rows: list[dict[str, object]] = [
+            # Unknown ancestry row -> MUST be rejected in scored mode!
+            {
+                "problem": "Unknown ancestry problem",
+                "generated_solution": "Step 1: 4 + 4 = 8. Step 2: 8 + 1 = 9. Final: \\boxed{9}.",
+                "expected_answer": "9",
+                "problem_source": "unrecognized",
+            },
+            # Target question: fewer-char/more-token version FIRST!
+            {
+                "problem": "Tok-len test",
+                "generated_solution": sol_more_toks,
+                "expected_answer": "79",
+                "problem_source": "augmented_gsm8k",
+            },
+        ]
+        # Filler rows exceeding eff_limit * 1.15 BEFORE the shorter-tokenized duplicate arrives!
+        for i in range(12):
+            v = (i + 3) * 5
+            rows.append(
+                {
+                    "problem": f"Filler gsm problem {i}",
+                    "generated_solution": f"Compute {i + 3} * 5 = {v}. Verify {v} + 0 = {v}. Final: \\boxed{{{v}}}.",
+                    "expected_answer": str(v),
+                    "problem_source": "augmented_gsm8k",
+                }
+            )
+        # Shorter-TOKENIZED (longer-char!) duplicate arrives LATE in stream -> MUST win!
+        rows.append(
+            {
+                "problem": "Tok-len test",
+                "generated_solution": sol_fewer_toks,
+                "expected_answer": "79",
+                "problem_source": "augmented_gsm8k",
+            }
+        )
+        return rows
+
+    om_rows, _, _, om_stats = mbp.ingest_pinned_hf_sources(
+        tok,
+        target_scored_tokens_per_source={"openmathinstruct2": 200},
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=_tok_len_openmath_loader,
+        shuffle_buffer_size=1,
+    )
+    tok_test_rows = [r for r in om_rows if r.conversation is not None and r.conversation.turns[0].content == "Tok-len test"]
+    assert len(tok_test_rows) == 1
+    assert tok_test_rows[0].conversation is not None
+    assert tok_test_rows[0].conversation.turns[-1].content == sol_fewer_toks
+    om_q = om_stats["openmathinstruct2"]
+    assert float(str(om_q["gsm_derived_token_share"])) == pytest.approx(1.0)
+    assert cast("dict[str, int]", om_q["rejected"]).get("unknown_math_source", 0) == 1
+
+    # 5. Low GSM-derived share (< 0.80) fails `_check_unrecoverable_ingestion_deficits`!
+    tok_file = tmp_path / "tok_gsm_gate.json"
+    tok.save(str(tok_file))
+    data_cfg = _default_data_cfg()
+    dummy_rows = [
+        PostTrainRow(
+            f"d_{dom}_{k}",
+            f"g_{dom}_{k}",
+            dom,
+            "hf_src",
+            ChatConversation((ChatTurn("user", f"u {dom} {k}"), ChatTurn("assistant", f"a {dom} {k} " * 20))),
+        )
+        for dom in data_cfg.required_domains
+        for k in range(10)
+    ]
+    with pytest.raises(ValueError, match="gsm_derived_token_share"):
+        mbp._check_unrecoverable_ingestion_deficits(  # pyright: ignore[reportPrivateUsage]
+            dummy_rows,
+            tok,
+            data_cfg=replace(data_cfg, share_tolerance=1.0),
+            target_total_scored=1_000,
+            target_scored_req=None,
+            quarantine_stats={"openmathinstruct2": {"scored_tokens": 500, "gsm_derived_token_share": 0.50}},
+        )

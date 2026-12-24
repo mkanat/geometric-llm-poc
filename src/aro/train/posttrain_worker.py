@@ -83,6 +83,8 @@ from aro.train.modal_train import (
     posttrain_compile_workload_tag,
 )
 from aro.train.posttrain_config import (
+    DEFAULT_EVAL_MAX_NEW_TOKENS,
+    EVAL_BASELINE_CACHE_VERSION,
     LOCKED_EVAL_CASES_PER_DOMAIN,
     MODAL_CPU_MEM_4C_16G_USD_PER_HOUR,
     calibration_probes_for_mode,
@@ -98,6 +100,7 @@ from aro.train.posttrain_eval import (
     StageEvalReport,
     VerificationVerdict,
     evaluate_stage,
+    is_tools_chain_ok,
     promotion_report,
     summarize_domain,
 )
@@ -914,7 +917,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             elif kind == "math_word":
                 wp_diff: Literal["c1", "c2", "c3"] = ("c1", "c2")[occ % 2]
                 t_wp = make_word_problem(cur_seed, split="train", difficulty=wp_diff)
-                cand = replace(t_wp, max_new_tokens=min(max_new_tokens, 384))
+                cand = replace(t_wp, max_new_tokens=min(max_new_tokens, max(512, t_wp.max_new_tokens)))
             elif kind == "math_arithmetic":
                 m_diff: ArithmeticDifficulty = ("c1", "c2")[occ % 2]
                 t_m = make_math(
@@ -924,7 +927,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     split="train",
                     difficulty=m_diff,
                 )
-                cand = replace(t_m, max_new_tokens=min(max_new_tokens, 256))
+                cand = replace(t_m, max_new_tokens=min(max_new_tokens, max(512, t_m.max_new_tokens)))
             elif kind == "grounded_answerable":
                 eff_budget = (
                     (grounded_budget, grounded_budget, 4096, 7168)[occ % 4]
@@ -974,11 +977,15 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
-                    # Intermediate tool calls emit ~40 tokens; reserve 64 call + 96 host tokens per call so final arithmetic has up to 320 tokens.
+                    # Intermediate tool calls emit ~40 tokens; reserve 64 call + 96 host tokens per call so final arithmetic has generous budget.
                     tool_turn_reserve = t_turns * (64 + 96)
                     safe_turn = max(
                         64,
-                        min(max_new_tokens, 320, model_max_seq_len - prompt_len - tool_turn_reserve),
+                        min(
+                            max_new_tokens,
+                            max(512, t.max_new_tokens),
+                            model_max_seq_len - prompt_len - tool_turn_reserve,
+                        ),
                     )
                     cand = replace(t, max_new_tokens=safe_turn)
                 else:
@@ -2587,6 +2594,120 @@ def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
     )
 
 
+def _rate_bucket(cases: Sequence[EvalCaseResult]) -> dict[str, object]:
+    total = len(cases)
+    passed = sum(1 for c in cases if c.passed)
+    return {
+        "passed": passed,
+        "total": total,
+        "pass_rate": passed / float(total),
+    }
+
+
+def _failure_reason_counts(cases: Sequence[EvalCaseResult]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for c in cases:
+        if not c.passed:
+            key = c.failure_reason or "unknown"
+            counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _summarize_math_diagnostics(math_cases: Sequence[EvalCaseResult]) -> dict[str, object]:
+    math_by_level: dict[str, list[EvalCaseResult]] = {
+        lvl: [] for lvl in ("math_l1", "math_l2", "math_l3")
+    }
+    for c in math_cases:
+        if c.case_id[7:8] == "_" and (lvl := c.case_id[:7]) in math_by_level:
+            math_by_level[lvl].append(c)
+    by_level: dict[str, object] = {
+        lvl: _rate_bucket(sub) for lvl, sub in math_by_level.items() if sub
+    }
+    all_levels_nonzero = all(
+        bool(sub) and any(c.passed for c in sub) for sub in math_by_level.values()
+    )
+    return {
+        **_rate_bucket(math_cases),
+        "by_level": by_level,
+        "all_levels_nonzero": all_levels_nonzero,
+        "failure_reasons": _failure_reason_counts(math_cases),
+    }
+
+
+def _summarize_grounding_diagnostics(grounding_cases: Sequence[EvalCaseResult]) -> dict[str, object]:
+    grounding_by_var: dict[str, list[EvalCaseResult]] = {
+        var: [] for var in ("missing", "normal", "swapped", "reordered")
+    }
+    answerable_sub: list[EvalCaseResult] = []
+    for c in grounding_cases:
+        _, sep, suffix = c.case_id.rpartition("_")
+        if sep and suffix in grounding_by_var:
+            grounding_by_var[suffix].append(c)
+        if not (sep and suffix == "missing"):
+            answerable_sub.append(c)
+    by_variant: dict[str, dict[str, object]] = {
+        var: _rate_bucket(sub) for var, sub in grounding_by_var.items() if sub
+    }
+    g_diag: dict[str, object] = {
+        **_rate_bucket(grounding_cases),
+        "by_variant": by_variant,
+        "failure_reasons": _failure_reason_counts(grounding_cases),
+    }
+    if answerable_sub:
+        g_diag["answerable"] = _rate_bucket(answerable_sub)
+        g_diag["answerable_failure_reasons"] = _failure_reason_counts(answerable_sub)
+    if "missing" in by_variant:
+        g_diag["missing"] = dict(by_variant["missing"])
+    return g_diag
+
+
+def _summarize_eval_domain_diagnostics(report: StageEvalReport) -> dict[str, object]:
+    """Summarize per-level math, per-variant grounding, warehouse chain, and failure-reason diagnostics."""
+    by_dom: dict[str, list[EvalCaseResult]] = {}
+    for c in report.cases:
+        by_dom.setdefault(c.domain, []).append(c)
+
+    out: dict[str, object] = {}
+    if math_cases := by_dom.get("math"):
+        out["math"] = _summarize_math_diagnostics(math_cases)
+    if grounding_cases := by_dom.get("grounding"):
+        out["grounding"] = _summarize_grounding_diagnostics(grounding_cases)
+    if tools_cases := by_dom.get("tools"):
+        chain_ok = sum(1 for c in tools_cases if is_tools_chain_ok(c))
+        json_mismatch_count = sum(
+            1 for c in tools_cases if not c.passed and c.failure_reason == "final_json_mismatch"
+        )
+        out["tools"] = {
+            **_rate_bucket(tools_cases),
+            "chain_passed": chain_ok,
+            "chain_pass_rate": chain_ok / float(len(tools_cases)),
+            "json_mismatch_count": json_mismatch_count,
+            "failure_reasons": _failure_reason_counts(tools_cases),
+        }
+    if chat_broad_cases := by_dom.get("chat_broad"):
+        kv_violations = sum(
+            1
+            for c in chat_broad_cases
+            if not c.passed
+            and c.failure_reason is not None
+            and (
+                c.failure_reason == "kv_key_count_mismatch"
+                or c.failure_reason.startswith(("invalid_kv_", "kv_fact_mismatch:"))
+            )
+        )
+        out["chat_broad"] = {
+            **_rate_bucket(chat_broad_cases),
+            "kv_violation_count": kv_violations,
+            "failure_reasons": _failure_reason_counts(chat_broad_cases),
+        }
+    if code_broad_cases := by_dom.get("code_broad"):
+        out["code_broad"] = {
+            **_rate_bucket(code_broad_cases),
+            "failure_reasons": _failure_reason_counts(code_broad_cases),
+        }
+    return out
+
+
 def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     payload: dict[str, object],
@@ -2611,7 +2732,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     grounded_cases_raw = payload.get("eval_grounded_cases")
     grounded_cases = None if grounded_cases_raw is None else int(str(grounded_cases_raw))
     seed = int(str(payload.get("seed", 42)))
-    max_new_tokens = int(str(payload.get("eval_max_new_tokens", 32)))
+    default_eval_cap = min(DEFAULT_EVAL_MAX_NEW_TOKENS, max(32, model.cfg.max_seq_len - 256))
+    max_new_tokens = int(str(payload.get("eval_max_new_tokens", default_eval_cap)))
     eval_stage_name = cast("StageName", str(payload.get("eval_stage", "sft")))
     # Always use 256 as the short grounding cell across ALL stages (including `long_extension`)!
     grounded_budget = int(str(payload.get("grounded_budget", 256)))
@@ -2826,6 +2948,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "checkpoint": str(payload["parent_checkpoint"]),
         "checkpoint_sha256": checkpoint_sha256,
         "report": asdict(child_report),
+        "domain_diagnostics": _summarize_eval_domain_diagnostics(child_report),
         "public_eval_details": child_pub_details,
         "promoted": False,
     }
@@ -2836,70 +2959,74 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             _ = atomic_write_json(attempt_dir / "eval_report.json", out)
         return out
 
-    baseline_raw = payload.get("baseline_checkpoint")
-    if baseline_raw:
-        base_path = _resolve_path(str(baseline_raw), data_root)
-        base_sha = payload.get("baseline_sha256")
-        if enforce_c8 and base_sha is None:
-            raise ValueError("Production eval baseline requires explicit baseline_sha256")
-        base_sha_key = str(base_sha) if base_sha is not None else sha256_file(base_path)
+    def _eval_or_load_cached_checkpoint_report(
+        ckpt_raw: str,
+        *,
+        expected_sha: object,
+        public_macro_override: object,
+        label: str,
+        write_index: bool,
+    ) -> tuple[StageEvalReport | None, bool, bool]:
+        """Evaluate or load a SHA-256-verified cached `StageEvalReport` for a comparison checkpoint."""
+        ckpt_p = _resolve_path(ckpt_raw, output_root)
+        if not ckpt_p.is_file():
+            ckpt_p = _resolve_path(ckpt_raw, data_root)
+        if not ckpt_p.is_file():
+            raise ValueError(f"Missing required {label} checkpoint at {ckpt_p}")
+        if enforce_c8 and expected_sha is None:
+            raise ValueError(f"Production {label} requires explicit sha256")
+        sha_key = str(expected_sha).strip().lower() if expected_sha is not None else sha256_file(ckpt_p)
         cache_key = stable_digest(
             {
-                "baseline_sha256": base_sha_key,
+                "cache_version": EVAL_BASELINE_CACHE_VERSION,
+                "baseline_sha256": sha_key,
                 "panel_sha256": panel_sha,
                 "public_eval_max_examples": int(str(payload.get("public_eval_max_examples", 0))),
                 "eval_stage": eval_stage_name,
-                "baseline_public_macro": payload.get("baseline_public_macro"),
+                "baseline_public_macro": public_macro_override,
             }
         )[:24]
         cache_file = output_root / "posttrain" / "eval_cache" / f"{cache_key}.json"
-        cached_parent: StageEvalReport | None = None
+        cached_rep: StageEvalReport | None = None
         if ctx.is_primary and cache_file.is_file():
             raw_cached = cast("dict[str, object]", json.loads(cache_file.read_text(encoding="utf-8")))
             cand_cached = _stage_eval_report_from_dict(raw_cached)
             if (
-                cand_cached.checkpoint_sha256 == base_sha_key
+                cand_cached.checkpoint_sha256 == sha_key
                 and cand_cached.panel_sha256 == panel_sha
                 and not cand_cached.truncated_by_deadline
             ):
-                cached_parent = cand_cached
-        cache_hit = cached_parent is not None
+                cached_rep = cand_cached
+        hit = cached_rep is not None
         if ctx.world_size > 1 and dist.is_initialized():
-            cache_hit = bool(
-                allreduce_any_bool_(torch.tensor(cache_hit, device=dev, dtype=torch.bool), ctx).item()
-            )
-        out["baseline_cache_hit"] = cache_hit
-        parent_report: StageEvalReport | None = cached_parent
-        if not cache_hit:
-            base_model, base_meta = load_strict_fp32_master(
-                base_path, None if base_sha is None else str(base_sha), dev
-            )
-            _ = _validate_checkpoint_lineage(
-                base_model,
-                base_meta,
-                enforce_c8=enforce_c8,
-                expected_max_seq_len=None,
-                expected_tok_sha=tok_sha,
-                expected_corpus_sha=corpus_sha or None,
-                label="Eval baseline",
-            )
-            parent_report = _run_eval_for(
-                base_model,
-                str(base_meta["checkpoint_sha256"]),
-                None
-                if payload.get("baseline_public_macro") is None
-                else float(str(payload["baseline_public_macro"])),
-            )
-            if parent_report.truncated_by_deadline:
-                out["stopped_early_reason"] = "wall_clock_deadline_reached"
-                out["sandbox_spend_usd"] = _global_sandbox_spend_usd(metered_backend, ctx, dev)
-                if ctx.is_primary:
-                    _ = atomic_write_json(attempt_dir / "eval_report.json", out)
-                return out
-            if ctx.is_primary:
-                _ = atomic_write_json(cache_file, asdict(parent_report))
+            hit = bool(allreduce_any_bool_(torch.tensor(hit, device=dev, dtype=torch.bool), ctx).item())
+        if hit:
+            return cached_rep, True, False
+        eval_model, eval_meta = load_strict_fp32_master(
+            ckpt_p, None if expected_sha is None else str(expected_sha), dev
+        )
+        _ = _validate_checkpoint_lineage(
+            eval_model,
+            eval_meta,
+            enforce_c8=enforce_c8,
+            expected_max_seq_len=None,
+            expected_tok_sha=tok_sha,
+            expected_corpus_sha=corpus_sha or None,
+            label=label,
+        )
+        rep = _run_eval_for(
+            eval_model,
+            str(eval_meta["checkpoint_sha256"]),
+            None if public_macro_override is None else float(str(public_macro_override)),
+        )
+        del eval_model
+        if rep.truncated_by_deadline:
+            return None, False, True
+        if ctx.is_primary:
+            _ = atomic_write_json(cache_file, asdict(rep))
+            if write_index:
                 idx_rel = eval_baseline_cache_index_relpath(
-                    baseline_sha256=base_sha_key,
+                    baseline_sha256=sha_key,
                     eval_panel=panel_kind,
                     eval_stage=eval_stage_name,
                     cases_per_domain=cases_per_domain,
@@ -2913,11 +3040,48 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     output_root / idx_rel,
                     {
                         "cache_key": cache_key,
-                        "baseline_sha256": base_sha_key,
+                        "baseline_sha256": sha_key,
                         "panel_sha256": panel_sha,
                         "truncated_by_deadline": False,
                     },
                 )
+        return rep, False, False
+
+    baseline_raw = payload.get("baseline_checkpoint")
+    if baseline_raw:
+        parent_report, cache_hit, parent_trunc = _eval_or_load_cached_checkpoint_report(
+            str(baseline_raw),
+            expected_sha=payload.get("baseline_sha256"),
+            public_macro_override=payload.get("baseline_public_macro"),
+            label="Eval baseline",
+            write_index=True,
+        )
+        out["baseline_cache_hit"] = cache_hit
+        if parent_trunc:
+            out["stopped_early_reason"] = "wall_clock_deadline_reached"
+            out["sandbox_spend_usd"] = _global_sandbox_spend_usd(metered_backend, ctx, dev)
+            if ctx.is_primary:
+                _ = atomic_write_json(attempt_dir / "eval_report.json", out)
+            return out
+
+        ref_report: StageEvalReport | None = None
+        ref_rep_raw = payload.get("reference_report_path")
+        ref_ckpt_raw = payload.get("reference_checkpoint")
+        if not ref_rep_raw and ref_ckpt_raw:
+            ref_report, ref_cache_hit, ref_trunc = _eval_or_load_cached_checkpoint_report(
+                str(ref_ckpt_raw),
+                expected_sha=payload.get("reference_sha256"),
+                public_macro_override=None,
+                label="Eval reference",
+                write_index=False,
+            )
+            out["reference_cache_hit"] = ref_cache_hit
+            if ref_trunc:
+                out["stopped_early_reason"] = "wall_clock_deadline_reached"
+                out["sandbox_spend_usd"] = _global_sandbox_spend_usd(metered_backend, ctx, dev)
+                if ctx.is_primary:
+                    _ = atomic_write_json(attempt_dir / "eval_report.json", out)
+                return out
 
         if ctx.is_primary:
             assert parent_report is not None  # noqa: S101
@@ -2934,11 +3098,29 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     )
             elif bool(payload.get("is_initial_base_comparison")):
                 orig_base_report = parent_report
+            if ref_rep_raw:
+                ref_p = _resolve_path(str(ref_rep_raw), output_root)
+                if not ref_p.is_file():
+                    raise ValueError(f"Missing required reference_report_path at {ref_p}")
+                raw_ref = cast("dict[str, object]", json.loads(ref_p.read_text(encoding="utf-8")))
+                ref_payload = (
+                    cast("dict[str, object]", raw_ref["report"])
+                    if isinstance(raw_ref.get("report"), dict)
+                    else raw_ref
+                )
+                ref_report = _stage_eval_report_from_dict(ref_payload)
+            elif ref_report is not None:
+                ref_rep_file = attempt_dir / "reference_report.json"
+                _ = atomic_write_json(ref_rep_file, asdict(ref_report))
+                out["reference_report_path"] = str(ref_rep_file)
+            req_ref = bool(payload.get("require_reference_report", eval_stage_name == "sft"))
             promo = promotion_report(
                 eval_stage_name,
                 parent_report,
                 child_report,
                 base=orig_base_report,
+                reference_report=ref_report,
+                require_reference=req_ref,
                 n_resamples=int(str(payload.get("bootstrap_resamples", 10_000))),
                 seed=seed,
             )

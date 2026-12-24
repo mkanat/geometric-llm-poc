@@ -603,7 +603,10 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
         "eval",
     )
     assert "report" in eval_res
+    assert "domain_diagnostics" in eval_res
     assert "promotion" in eval_res
+    diag = cast("dict[str, object]", eval_res["domain_diagnostics"])
+    assert {"math", "grounding", "tools", "chat_broad", "code_broad"} <= set(diag)
     assert eval_res["baseline_cache_hit"] is False
     rep_domains = cast("dict[str, object]", cast("dict[str, object]", eval_res["report"])["domains"])
     assert {"chat", "code", "chat_broad", "code_broad", "python_tool"} <= set(rep_domains)
@@ -2409,6 +2412,282 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
                 "parent_checkpoint": str(ckpt_p),
                 "parent_sha256": ckpt_sha,
                 "attempt_relpath": "att_rl_pilot_notok",
+                "enforce_c8_contract": False,
+            },
+            data_root=tmp_path,
+            output_root=tmp_path,
+            device_type="cpu",
+        )
+
+
+def test_eval_domain_diagnostics_summary() -> None:
+    """`_summarize_eval_domain_diagnostics` reports math levels, grounding variants, warehouse chain, and KV/failure counts."""
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_eval import EvalCaseResult, StageEvalReport  # noqa: PLC0415
+
+    cases = (
+        EvalCaseResult("math_l1_dev_1", "g_m1", "math", passed=True, score=1.0, valid_stop=True, output_tokens=20),
+        EvalCaseResult("math_l2_dev_2", "g_m2", "math", passed=False, score=0.0, valid_stop=True, output_tokens=20, failure_reason="wrong_answer"),
+        EvalCaseResult("math_l3_dev_3", "g_m3", "math", passed=False, score=0.0, valid_stop=True, output_tokens=20, failure_reason="wrong_answer"),
+        EvalCaseResult("grounded_dev_1_256_normal", "g_g1", "grounding", passed=False, score=0.0, valid_stop=True, output_tokens=30, failure_reason="wrong_grounded_answer"),
+        EvalCaseResult("grounded_dev_1_256_swapped", "g_g1", "grounding", passed=False, score=0.0, valid_stop=True, output_tokens=30, failure_reason="wrong_evidence_set"),
+        EvalCaseResult("grounded_dev_2_256_missing", "g_g2", "grounding", passed=True, score=1.0, valid_stop=True, output_tokens=12),
+        EvalCaseResult("grounded_dev_2_256_reordered", "g_g2", "grounding", passed=True, score=1.0, valid_stop=True, output_tokens=30),
+        EvalCaseResult("tool_world_1", "g_t1", "tools", passed=True, score=1.0, valid_stop=True, output_tokens=50),
+        EvalCaseResult("tool_world_2", "g_t2", "tools", passed=False, score=0.0, valid_stop=True, output_tokens=50, failure_reason="final_json_mismatch"),
+        EvalCaseResult("tool_world_3", "g_t3", "tools", passed=False, score=0.0, valid_stop=True, output_tokens=50, failure_reason="invalid_intermediate_tool_call"),
+        EvalCaseResult("tool_world_4", "g_t4", "tools", passed=False, score=0.0, valid_stop=True, output_tokens=50, failure_reason="transition_sequence_mismatch:[]"),
+        EvalCaseResult("comp_chat_dev_1", "g_cb1", "chat_broad", passed=False, score=0.0, valid_stop=True, output_tokens=25, failure_reason="blank_line_present"),
+        EvalCaseResult("comp_chat_dev_2", "g_cb2", "chat_broad", passed=False, score=0.0, valid_stop=True, output_tokens=25, failure_reason="invalid_kv_Status"),
+        EvalCaseResult("comp_chat_dev_3", "g_cb3", "chat_broad", passed=False, score=0.0, valid_stop=True, output_tokens=25, failure_reason="kv_fact_mismatch:Owner:Ada"),
+        EvalCaseResult("broad_code_dev_1", "g_codeb1", "code_broad", passed=False, score=0.0, valid_stop=True, output_tokens=40, failure_reason="case_mismatch:2"),
+    )
+    rep = StageEvalReport(
+        stage="sft",
+        checkpoint_sha256="a" * 64,
+        panel_id="dev",
+        panel_sha256="b" * 64,
+        panel_kind="dev",
+        domains={},
+        cases=cases,
+    )
+    diag = posttrain_worker._summarize_eval_domain_diagnostics(rep)  # pyright: ignore[reportPrivateUsage]
+
+    math_d = cast("dict[str, object]", diag["math"])
+    assert math_d["passed"] == 1
+    assert math_d["total"] == 3
+    assert math_d["all_levels_nonzero"] is False
+    by_lvl = cast("dict[str, dict[str, object]]", math_d["by_level"])
+    assert by_lvl["math_l1"] == {"passed": 1, "total": 1, "pass_rate": 1.0}
+    assert by_lvl["math_l2"] == {"passed": 0, "total": 1, "pass_rate": 0.0}
+    assert by_lvl["math_l3"] == {"passed": 0, "total": 1, "pass_rate": 0.0}
+    assert math_d["failure_reasons"] == {"wrong_answer": 2}
+
+    all_lvl_rep = StageEvalReport(
+        stage="sft",
+        checkpoint_sha256="a" * 64,
+        panel_id="dev",
+        panel_sha256="b" * 64,
+        panel_kind="dev",
+        domains={},
+        cases=(
+            EvalCaseResult("math_l1_dev_1", "g_m1", "math", passed=True, score=1.0, valid_stop=True, output_tokens=20),
+            EvalCaseResult("math_l2_dev_2", "g_m2", "math", passed=True, score=1.0, valid_stop=True, output_tokens=20),
+            EvalCaseResult("math_l3_dev_3", "g_m3", "math", passed=True, score=1.0, valid_stop=True, output_tokens=20),
+        ),
+    )
+    all_lvl_diag = posttrain_worker._summarize_eval_domain_diagnostics(all_lvl_rep)  # pyright: ignore[reportPrivateUsage]
+    assert cast("dict[str, object]", all_lvl_diag["math"])["all_levels_nonzero"] is True
+
+    gr_d = cast("dict[str, object]", diag["grounding"])
+    assert gr_d["passed"] == 2
+    assert gr_d["total"] == 4
+    assert gr_d["missing"] == {"passed": 1, "total": 1, "pass_rate": 1.0}
+    assert gr_d["answerable"] == {"passed": 1, "total": 3, "pass_rate": pytest.approx(1.0 / 3.0)}
+    assert gr_d["answerable_failure_reasons"] == {"wrong_evidence_set": 1, "wrong_grounded_answer": 1}
+    by_var = cast("dict[str, dict[str, object]]", gr_d["by_variant"])
+    assert by_var["normal"]["pass_rate"] == pytest.approx(0.0)
+    assert by_var["swapped"]["pass_rate"] == pytest.approx(0.0)
+    assert by_var["missing"]["pass_rate"] == pytest.approx(1.0)
+    assert by_var["reordered"]["pass_rate"] == pytest.approx(1.0)
+
+    tools_d = cast("dict[str, object]", diag["tools"])
+    assert tools_d["chain_passed"] == 2
+    assert tools_d["chain_pass_rate"] == pytest.approx(0.5)
+    assert tools_d["json_mismatch_count"] == 1
+    assert tools_d["failure_reasons"] == {
+        "final_json_mismatch": 1,
+        "invalid_intermediate_tool_call": 1,
+        "transition_sequence_mismatch:[]": 1,
+    }
+
+    cb_d = cast("dict[str, object]", diag["chat_broad"])
+    assert cb_d["kv_violation_count"] == 2
+    assert cb_d["failure_reasons"] == {
+        "blank_line_present": 1,
+        "invalid_kv_Status": 1,
+        "kv_fact_mismatch:Owner:Ada": 1,
+    }
+    assert cast("dict[str, object]", diag["code_broad"])["failure_reasons"] == {"case_mismatch:2": 1}
+
+
+def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_run_eval_stage` wires `reference_report_path` cleanly and defaults `eval_max_new_tokens` to 1024 (not 32)."""
+    from tokenizers import Tokenizer  # noqa: PLC0415
+    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
+    from tokenizers.models import BPE  # noqa: PLC0415
+    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
+    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
+
+    from aro.data.chat_format import IM_END_ID, V5_SPECIAL_TOKENS  # noqa: PLC0415
+    from aro.inference import ActionBatch, StaticInferenceSession  # noqa: PLC0415
+    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
+
+    tok = Tokenizer(BPE(unk_token=None))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
+    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
+    tok.train_from_iterator(
+        ["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"],
+        trainer=BpeTrainer(
+            vocab_size=384,
+            min_frequency=1,
+            special_tokens=list(V5_SPECIAL_TOKENS),
+            initial_alphabet=ByteLevel.alphabet(),
+        ),
+    )
+    tok.encode_special_tokens = True
+    tok_path = tmp_path / "tok.json"
+    tok.save(str(tok_path))
+
+    ckpt_p = tmp_path / "parent.pt"
+    m = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=tok.get_vocab_size(),
+            max_seq_len=2048,
+            num_channels=4,
+            spatial_dim=8,
+            emergent_frame_dim=8,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=16,
+            eod_token_id=0,
+        )
+    )
+    save_model_checkpoint(ckpt_p, m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
+    ckpt_sha = sha256_file(ckpt_p)
+
+    seen_budgets: list[int] = []
+
+    def _instant_sample(
+        self: StaticInferenceSession,
+        prompt_ids: list[list[int]],
+        max_new_tokens: int = 1,
+        **_kwargs: object,
+    ) -> ActionBatch:
+        _ = self
+        seen_budgets.append(max_new_tokens)
+        acts = tuple((IM_END_ID,) for _ in prompt_ids)
+        return ActionBatch(
+            prompt_ids=tuple(tuple(int(t) for t in p) for p in prompt_ids),
+            action_ids=acts,
+            behavior_log_probs=tuple((0.0,) for _ in acts),
+            stop_reasons=tuple("im_end" for _ in acts),
+            group_indices=tuple(range(len(acts))),
+        )
+
+    monkeypatch.setattr(StaticInferenceSession, "sample_actions", _instant_sample)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+
+    # 1. Omitting `eval_max_new_tokens` uses generous 1024-token default (never truncating to 32!).
+    _, out1 = posttrain_worker.run_worker_payload(
+        {
+            "stage": "eval",
+            "eval_stage": "sft",
+            "eval_panel": "dev",
+            "eval_cases_per_domain": 1,
+            "parent_checkpoint": str(ckpt_p),
+            "parent_sha256": ckpt_sha,
+            "baseline_checkpoint": str(ckpt_p),
+            "baseline_sha256": ckpt_sha,
+            "tokenizer_path": str(tok_path),
+            "bootstrap_resamples": 100,
+            "sandbox_backend": "subprocess",
+            "attempt_relpath": "att_default_budget",
+            "enforce_c8_contract": False,
+        },
+        data_root=tmp_path,
+        output_root=tmp_path,
+        device_type="cpu",
+    )
+    assert max(seen_budgets) == 1024
+    # Omitting reference on SFT eval rejects promotion cleanly (`sft promotion requires reference_report`).
+    promo1 = cast("dict[str, object]", out1["promotion"])
+    assert out1["promoted"] is False
+    assert any("requires reference_report" in str(r) for r in cast("list[object]", promo1["reasons"]))
+
+    # 1b. Passing `reference_checkpoint` evaluates & caches the frozen reference checkpoint and persists `reference_report.json`.
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+    _, out_ref_ckpt = posttrain_worker.run_worker_payload(
+        {
+            "stage": "eval",
+            "eval_stage": "sft",
+            "eval_panel": "dev",
+            "eval_cases_per_domain": 1,
+            "parent_checkpoint": str(ckpt_p),
+            "parent_sha256": ckpt_sha,
+            "baseline_checkpoint": str(ckpt_p),
+            "baseline_sha256": ckpt_sha,
+            "reference_checkpoint": str(ckpt_p),
+            "reference_sha256": ckpt_sha,
+            "tokenizer_path": str(tok_path),
+            "bootstrap_resamples": 100,
+            "sandbox_backend": "subprocess",
+            "attempt_relpath": "att_ref_ckpt",
+            "enforce_c8_contract": False,
+        },
+        data_root=tmp_path,
+        output_root=tmp_path,
+        device_type="cpu",
+    )
+    assert out_ref_ckpt["reference_cache_hit"] is True  # shares verified cache with identical baseline ckpt
+    assert Path(str(out_ref_ckpt["reference_report_path"])).is_file()
+    promo_rc = cast("dict[str, object]", out_ref_ckpt["promotion"])
+    assert promo_rc["reference_primary_delta"] is not None
+    assert any("did not improve vs reference" in str(r) for r in cast("list[object]", promo_rc["reasons"]))
+
+    # 2. Passing `reference_report_path` compares against that frozen reference report and populates `reference_primary_delta`.
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+    _, out2 = posttrain_worker.run_worker_payload(
+        {
+            "stage": "eval",
+            "eval_stage": "sft",
+            "eval_panel": "dev",
+            "eval_cases_per_domain": 1,
+            "parent_checkpoint": str(ckpt_p),
+            "parent_sha256": ckpt_sha,
+            "baseline_checkpoint": str(ckpt_p),
+            "baseline_sha256": ckpt_sha,
+            "reference_report_path": str(out1["baseline_report_path"]),
+            "tokenizer_path": str(tok_path),
+            "bootstrap_resamples": 100,
+            "sandbox_backend": "subprocess",
+            "attempt_relpath": "att_ref_compare",
+            "enforce_c8_contract": False,
+        },
+        data_root=tmp_path,
+        output_root=tmp_path,
+        device_type="cpu",
+    )
+    promo2 = cast("dict[str, object]", out2["promotion"])
+    assert promo2["reference_primary_delta"] is not None
+    assert any("did not improve vs reference" in str(r) for r in cast("list[object]", promo2["reasons"]))
+
+    # 3. Missing `reference_report_path` fails closed with ValueError.
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+    with pytest.raises(ValueError, match="Missing required reference_report_path"):
+        _ = posttrain_worker.run_worker_payload(
+            {
+                "stage": "eval",
+                "eval_stage": "sft",
+                "eval_panel": "dev",
+                "eval_cases_per_domain": 1,
+                "parent_checkpoint": str(ckpt_p),
+                "parent_sha256": ckpt_sha,
+                "baseline_checkpoint": str(ckpt_p),
+                "baseline_sha256": ckpt_sha,
+                "reference_report_path": "does_not_exist.json",
+                "tokenizer_path": str(tok_path),
+                "bootstrap_resamples": 100,
+                "sandbox_backend": "subprocess",
+                "attempt_relpath": "att_ref_missing",
                 "enforce_c8_contract": False,
             },
             data_root=tmp_path,

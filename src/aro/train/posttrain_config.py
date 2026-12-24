@@ -519,6 +519,9 @@ class PostTrainSpec:
     eval_max_new_tokens: int = DEFAULT_EVAL_MAX_NEW_TOKENS
     eval_after: EvalAfterMode = "off"
     eval_public_examples: int | None = None
+    eval_reference_checkpoint: str | None = None
+    eval_reference_sha256: str | None = None
+    eval_reference_report_path: str | None = None
     calibrate_for: CalibrateForMode = "all"
     seed: int = 42
     build_id: str = "pt_cd2_v4"
@@ -619,19 +622,7 @@ class PostTrainSpec:
         if not math.isfinite(self.default_rl_action_tok_per_s) or self.default_rl_action_tok_per_s <= 0.0:
             raise ValueError("default_rl_action_tok_per_s must be finite and positive")
 
-    def __post_init__(self) -> None:
-        """Validate all post-training stage counts, divisibility, and budget invariants."""
-        _ = gpu_hourly_rate_usd(self.gpu)
-        _ = self.world_size
-        self._validate_extension_and_sft()
-        self._validate_pref()
-        self._validate_rl()
-        if self.rl_max_new_tokens <= 0 or self.rl_mean_gen_tokens <= 0:
-            raise ValueError("RL generation token budgets must be positive")
-        if self.rl_max_new_tokens > self.max_seq_len - 256:
-            raise ValueError(
-                f"rl_max_new_tokens={self.rl_max_new_tokens} exceeds max_seq_len - 256 ({self.max_seq_len - 256})"
-            )
+    def _validate_eval(self) -> None:
         if self.eval_max_new_tokens <= 0 or self.eval_max_new_tokens > self.max_seq_len - 256:
             raise ValueError(
                 f"eval_max_new_tokens={self.eval_max_new_tokens} must lie in [1, {self.max_seq_len - 256}]"
@@ -642,6 +633,27 @@ class PostTrainSpec:
             raise ValueError(f"eval_public_examples must be non-negative, got {self.eval_public_examples}")
         if self.stage in {"calibrate", "eval"} and self.eval_after != "off":
             raise ValueError(f"eval_after={self.eval_after!r} cannot be combined with stage={self.stage!r}")
+        if self.eval_reference_sha256 is not None and not _is_hex_sha256(self.eval_reference_sha256):
+            raise ValueError(
+                f"eval_reference_sha256 must be 64 lowercase hex chars, got {self.eval_reference_sha256!r}"
+            )
+        if self.eval_reference_checkpoint is not None and self.eval_reference_sha256 is None:
+            raise ValueError("eval_reference_checkpoint requires explicit eval_reference_sha256")
+
+    def __post_init__(self) -> None:
+        """Validate all post-training stage counts, divisibility, and budget invariants."""
+        _ = gpu_hourly_rate_usd(self.gpu)
+        _ = self.world_size
+        self._validate_extension_and_sft()
+        self._validate_pref()
+        self._validate_rl()
+        self._validate_eval()
+        if self.rl_max_new_tokens <= 0 or self.rl_mean_gen_tokens <= 0:
+            raise ValueError("RL generation token budgets must be positive")
+        if self.rl_max_new_tokens > self.max_seq_len - 256:
+            raise ValueError(
+                f"rl_max_new_tokens={self.rl_max_new_tokens} exceeds max_seq_len - 256 ({self.max_seq_len - 256})"
+            )
         if not math.isfinite(self.rl_kl_coeff) or self.rl_kl_coeff < 0.0:
             raise ValueError("rl_kl_coeff must be finite and non-negative")
         for lr_val in (
@@ -748,6 +760,9 @@ class PostTrainSpec:
                     "dev_eval_cases_per_domain": self.dev_eval_cases_per_domain,
                     "eval_max_new_tokens": self.eval_max_new_tokens,
                     "eval_public_examples": self.eval_public_examples,
+                    "eval_reference_checkpoint": self.eval_reference_checkpoint,
+                    "eval_reference_sha256": self.eval_reference_sha256,
+                    "eval_reference_report_path": self.eval_reference_report_path,
                 }
             )
         elif norm == "calibration":
@@ -873,6 +888,9 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
             "max_new_tokens",
             "public_examples",
             "calibrate_for",
+            "reference_checkpoint",
+            "reference_sha256",
+            "reference_report_path",
         ),
     )
 
@@ -881,6 +899,7 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         raise TypeError("PostTrainCampaignConfig.phase_budgets must be a JSON object")
     phase_budgets = PhaseBudgets.from_dict(cast("Mapping[str, object]", pb_raw))
     parent_sha_raw = _optional_str(camp, "parent_sha256", "PostTrainCampaignConfig")
+    eval_ref_sha_raw = _optional_str(eval_raw, "reference_sha256", "EvalConfig")
     milestone_raw = _optional_str(camp, "required_milestone", "PostTrainCampaignConfig")
     milestone: RequiredMilestone | None = None
     if milestone_raw is not None:
@@ -929,6 +948,9 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         eval_max_new_tokens=_require_int(eval_raw, "max_new_tokens", "EvalConfig"),
         eval_after=parse_choice("EvalConfig.eval_after", eval_raw["eval_after"], EVAL_AFTER_MODES),
         eval_public_examples=_optional_int(eval_raw, "public_examples", "EvalConfig"),
+        eval_reference_checkpoint=_optional_str(eval_raw, "reference_checkpoint", "EvalConfig"),
+        eval_reference_sha256=None if eval_ref_sha_raw is None else eval_ref_sha_raw.lower(),
+        eval_reference_report_path=_optional_str(eval_raw, "reference_report_path", "EvalConfig"),
         calibrate_for=parse_choice("EvalConfig.calibrate_for", eval_raw["calibrate_for"], CALIBRATE_FOR_MODES),
         seed=_require_int(camp, "seed", "PostTrainCampaignConfig"),
         build_id=_require_str(camp, "build_id", "PostTrainCampaignConfig"),
@@ -1213,6 +1235,9 @@ def calibration_probes_for_mode(
     return frozenset(out)
 
 
+EVAL_BASELINE_CACHE_VERSION = "eod_chat_v3_sft_gate"
+
+
 def eval_baseline_cache_index_relpath(  # noqa: PLR0913
     *,
     baseline_sha256: str,
@@ -1228,7 +1253,7 @@ def eval_baseline_cache_index_relpath(  # noqa: PLR0913
     """Return deterministic `/runs`-relative index path for a cached baseline eval report."""
     blob = json.dumps(
         {
-            "prompt_format": "eod_chat_v2",
+            "prompt_format": EVAL_BASELINE_CACHE_VERSION,
             "baseline_sha256": baseline_sha256,
             "eval_panel": eval_panel,
             "eval_stage": eval_stage,

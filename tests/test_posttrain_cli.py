@@ -14,6 +14,7 @@ from tokenizers.models import BPE
 from tokenizers.pre_tokenizers import ByteLevel
 from tokenizers.trainers import BpeTrainer
 
+from aro.data.benchmark_registry import write_verified_posttrain_suite
 from aro.data.chat_format import V5_SPECIAL_TOKENS, ChatConversation, ChatTurn
 from aro.data.posttrain_data import BucketStats, PostTrainManifest, verify_build
 from aro.data.scaling_corpus import sha256_file
@@ -172,6 +173,45 @@ class _StubReleaseProbe(LocalVolumeProbe):
             manifest_sha256="",
             resolved_sft_steps=self._resolved_sft_steps if target_scored_tokens is not None else None,
         )
+
+
+def _write_verified_mock_public_cache(cache_dir: Path) -> Path:
+    """Create a minimal SHA-256 + revision verified 4-suite public benchmark cache dir for production build tests."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    suites: dict[str, list[dict[str, object]]] = {
+        "ifeval": [
+            {
+                "key": 901,
+                "prompt": "Write a friendly letter to your neighbor about recycling plastic bottles without using commas.",
+            }
+        ],
+        "gsm8k": [
+            {
+                "question": "Janet's ducks lay 16 eggs per day. She eats 3 for breakfast and bakes muffins with 4. She sells the remainder at $2 per egg.",
+                "answer": "16 - 3 - 4 = 9 eggs. 9 * 2 = 18. #### 18",
+            }
+        ],
+        "openai_humaneval": [
+            {
+                "task_id": "HumanEval/0",
+                "prompt": "from typing import List\n\ndef has_close_elements(numbers: List[float], threshold: float) -> bool:\n",
+                "canonical_solution": "    return any(abs(a - b) < threshold for i, a in enumerate(numbers) for j, b in enumerate(numbers) if i != j)\n",
+                "test": "def check(candidate):\n    assert candidate([1.0, 2.0, 3.9, 4.0], 0.3) is True\n",
+            }
+        ],
+        "mbpp": [
+            {
+                "task_id": 11,
+                "text": "Write a function to swap two numbers.",
+                "code": "def swap_nums(a, b):\n    return b, a\n",
+                "test_list": ["assert swap_nums(1, 2) == (2, 1)"],
+                "test_setup_code": "",
+            }
+        ],
+    }
+    for task, items in suites.items():
+        _ = write_verified_posttrain_suite(cache_dir, task, items)
+    return cache_dir
 
 
 def _write_tiny_tokenizer(path: Path) -> Path:
@@ -537,11 +577,29 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
             ]
         return []
 
+    # Production build WITHOUT `public_eval_cache_dir` MUST fail closed (P0 #3)!
+    with pytest.raises(ValueError, match="public_eval_cache_dir"):
+        _ = build_posttrain_release(
+            data_cfg=base_data_cfg,
+            build_id="pt_prod_no_pub",
+            tokenizer_path=tok_path,
+            out_root=tmp_path,
+            local_count_per_domain=8,
+            is_fixture=False,
+            hf_loader=_mock_hf,
+            hf_rows_per_source={"smoltalk2_magpie": 400},
+            min_sft_positions=2048,
+            min_pref_pairs=4,
+            required_bucket=512,
+        )
+
+    pub_cache = _write_verified_mock_public_cache(tmp_path / "pub_eval_cache")
     prod_man, prod_rec = build_posttrain_release(
         data_cfg=base_data_cfg,
         build_id="pt_prod",
         tokenizer_path=tok_path,
         out_root=tmp_path,
+        public_eval_cache_dir=pub_cache,
         local_count_per_domain=8,
         is_fixture=False,
         hf_loader=_mock_hf,
@@ -559,6 +617,9 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
     assert prod_man.pref_pairs >= 4
     assert prod_man.domain_scored_tokens.get("reasoning", 0) > 0
     assert (tmp_path / "posttrain" / "data" / "pt_prod" / "eval_exclusions.json").is_file()
+    clearance = cast("dict[str, int]", prod_rec["decoded_shard_public_clearance"])
+    assert clearance["hits"] == 0
+    assert clearance["checked_records"] > 0
     revs = cast("dict[str, str]", prod_rec["source_revisions"])
     assert "smoltalk2_magpie" in revs
     assert "ultrafeedback" in revs
@@ -570,6 +631,7 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
             build_id="pt_prod_fail",
             tokenizer_path=tok_path,
             out_root=tmp_path,
+            public_eval_cache_dir=pub_cache,
             local_count_per_domain=8,
             is_fixture=False,
             hf_loader=_mock_hf,
@@ -3330,3 +3392,21 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
     )
     with pytest.raises(ValueError, match="seed 43 != manifest seed 42"):
         _ = execute_orchestration(standalone_bad_excl, dry_run=False, executor=fake_never, volume_probe=probe_r5)
+
+    # 12. Production campaign wires frozen v4 reference checkpoint + require_reference_report into BOTH dev and locked SFT evals!
+    loaded_prod = load_cli_config(build_arg_parser().parse_args(["--config", str(DEFAULT_CAMPAIGN_CONFIG_PATH)]))
+    for ev_panel in ("dev", "locked"):
+        ev_payload = build_stage_worker_payload(
+            "eval",
+            loaded_prod.spec,
+            parent_path="posttrain/candidate.pt",
+            parent_sha256="a" * 64,
+            baseline_path=str(loaded_prod.spec.parent_path),
+            baseline_sha256=loaded_prod.spec.parent_sha256,
+            attempt_dir=f"posttrain/eval_{ev_panel}",
+            eval_stage="sft",
+            eval_panel_override=ev_panel,
+        )
+        assert ev_payload["reference_checkpoint"] == loaded_prod.spec.eval_reference_checkpoint
+        assert ev_payload["reference_sha256"] == loaded_prod.spec.eval_reference_sha256
+        assert ev_payload["require_reference_report"] is True

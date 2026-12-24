@@ -265,6 +265,7 @@ py_test(
     srcs = ["test_posttrain_cli.py"],
     data = ["//configs/posttrain:posttrain_configs"],
     deps = [
+        "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
         "//src/aro/data:posttrain_sources",
@@ -302,6 +303,7 @@ py_test(
     srcs = ["test_posttrain_data.py"],
     data = ["//configs/posttrain:posttrain_configs"],
     deps = [
+        "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
         "//src/aro/data:posttrain_sources",
@@ -347,6 +349,9 @@ py_test(
     deps = [
         ":test_posttrain_data",
         "//src/aro/data:benchmark_registry",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:ifeval_verifier",
+        "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/train:posttrain_eval",
         "//src/aro/train:posttrain_public_eval",
@@ -361,6 +366,9 @@ py_test(
     srcs = ["test_posttrain_rewards.py"],
     deps = [
         "//src/aro/data:chat_format",
+        "//src/aro/data:ifeval_verifier",
+        "//src/aro/data:posttrain_tasks",
+        "//src/aro/train:posttrain_public_eval",
         "//src/aro/train:posttrain_rewards",
         "@pypi//pytest",
         "@pypi//tokenizers",

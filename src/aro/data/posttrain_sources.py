@@ -8,10 +8,17 @@ preference pairs with explicit revision locking and quarantine counters.
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -24,11 +31,12 @@ from aro.data.chat_format import (
 from aro.data.v5_recipe import V5_SOURCE_REVISIONS
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from tokenizers import Tokenizer
 
 type PostTrainDomain = Literal["chat", "reasoning", "math", "code", "tools", "grounded", "preference"]
+type MathProblemSourceKind = Literal["augmented_gsm8k", "augmented_math", "raw_gsm8k", "raw_math", "other"]
 
 _CODE_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+#.-]*)\n(.*?)```", re.DOTALL)
 _FINAL_ANSWER_RE = re.compile(r"(?<![A-Za-z0-9_])(?:final\s+answer|answer)\s*[:=]\s*([^\n]+)", re.IGNORECASE)
@@ -214,7 +222,7 @@ POSTTRAIN_SOURCES: dict[str, SourceSpec] = {
         domain="math",
         hf_repo="nvidia/OpenMathInstruct-2",
         hf_config=None,
-        hf_split="train_1M",
+        hf_split="train_2M",
         hf_revision="469216e3f46f4dacf476b382e192485ea51a143e",
         license_note="CC-BY-4.0",
     ),
@@ -418,10 +426,229 @@ def _reject(counter: QuarantineCounter | None, reason: str) -> None:
         counter.reject(reason)
 
 
-def adapt_math(
+_ELEMENTARY_NUMERIC_ANSWER_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:/\d+)?$")
+_ADVANCED_MATH_RE = re.compile(
+    r"(?:\\begin\{(?:[pbvBV]?matrix|smallmatrix|array)\}"
+    + r"|\\(?:sin|cos|tan|csc|sec|cot|lim|int|binom|det)\b"
+    + r"|\b(?:eigenvalues?|theorems?|lemmas?|proofs?|prove\s+that|matrix|matrices|complex\s+numbers?|polynomials?)\b)",
+    re.IGNORECASE,
+)
+_INT_TOKEN_PAT = r"(?:\d{1,3}(?:,\d{3})+|\d{1,9})"
+_SIGNED_INT_TOKEN_PAT = rf"-?{_INT_TOKEN_PAT}"
+_BINARY_INT_EQ_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\n,;:.$(\[{])|(?<=\s))"
+    + rf"({_SIGNED_INT_TOKEN_PAT})\s*(\+|-|\u2212|\*|\u00d7|\\times|\\cdot|/|\u00f7|\\div)\s*({_INT_TOKEN_PAT})\s*=\s*({_SIGNED_INT_TOKEN_PAT})"
+    + r"(?=$|[\s;.!?$)\]}]|,(?!\d))"
+)
+_BINARY_FRAC_EQ_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\n,;:.$(\[{])|(?<=\s))"
+    + rf"\\frac\{{\s*({_SIGNED_INT_TOKEN_PAT})\s*\}}\{{\s*({_SIGNED_INT_TOKEN_PAT})\s*\}}\s*=\s*({_SIGNED_INT_TOKEN_PAT})"
+    + r"(?=$|[\s;.!?$)\]}]|,(?!\d))"
+)
+_X_MUL_PREFIX_RE = re.compile(r"(?:\d|[)\]}])\s+[xX]$")
+_X_MUL_SUFFIX_RE = re.compile(r"^[xX](?:\s|$)")
+_LEADING_MATH_CLOSE_RE = re.compile(r"^(?:\$\$|\$|\\\)|\\\])+")
+_BENIGN_TRAILER_FORBIDDEN_RE = re.compile(
+    r"\b(?:or|wrong|incorrect|mistake|wait|but|however|actually|instead|should|not|final|answer)\b",
+    re.IGNORECASE,
+)
+_BINARY_EQ_CONT_PREFIX_ENDINGS: tuple[str, ...] = (
+    "+",
+    "-",
+    "\u2212",
+    "*",
+    "\u00d7",
+    "/",
+    "^",
+    "=",
+    "(",
+    "[",
+    "%",
+    "\\times",
+    "\\cdot",
+    "\\div",
+    "\\pm",
+    "\\mp",
+    "\\over",
+)
+_BINARY_EQ_CONT_SUFFIX_STARTS: tuple[str, ...] = (
+    "+",
+    "-",
+    "\u2212",
+    "*",
+    "\u00d7",
+    "/",
+    "^",
+    "(",
+    "\\times",
+    "\\cdot",
+    "\\div",
+)
+_MOD_SUFFIX_RE = re.compile(r"^\s*\(?\s*mod(?:ulo)?\b", re.IGNORECASE)
+_REMAINDER_SUFFIX_RE = re.compile(
+    r"^\s*(?:\$\$|\$|\\\)|\\\])?\s*(?:with\s+)?(?:remainder|rem\b|r\s*\d)",
+    re.IGNORECASE,
+)
+_ELEMENTARY_MIN_STEPS = 2
+_ELEMENTARY_MAX_STEPS = 8
+_LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*\u2022]+|\d+[.)]|step\s+\d+\s*[:.)])\s+", re.IGNORECASE)
+_SENT_SPLIT_RE = re.compile(r"(?<!\d)[.!?]+\s+|(?<=\d)[!?]+\s+|(?<=\d)\.\s+(?=[A-Za-z])")
+_EQ_CLAUSE_SPLIT_RE = re.compile(r"[;,]|\b(?:and|then)\b", re.IGNORECASE)
+_FINAL_LEADIN_RE = re.compile(
+    r"^(?:(?:so|thus|hence|therefore|finally)[,\s]*)?"
+    + r"(?:(?:the\s+)?(?:final(?:\s+answer)?|answer)(?:\s+is)?\s*[:=]?\s*)?$",
+    re.IGNORECASE,
+)
+_DELIM_ONLY_RE = re.compile(r"^[\s$\\\[\]().,;:!?*#_-]+$")
+
+
+def math_problem_source_kind(row: Mapping[str, object]) -> MathProblemSourceKind:
+    """Classify an OpenMathInstruct-2 row's `problem_source` field into canonical source buckets."""
+    raw = row.get("problem_source")
+    if not isinstance(raw, str):
+        return "other"
+    norm = raw.strip().lower()
+    if norm == "augmented_gsm8k":
+        return "augmented_gsm8k"
+    if norm == "augmented_math":
+        return "augmented_math"
+    if norm == "gsm8k":
+        return "raw_gsm8k"
+    if norm == "math":
+        return "raw_math"
+    return "other"
+
+
+def _is_standalone_eq_span(text: str, start: int, end: int, *, leading_negative: bool = False) -> tuple[bool, str]:
+    """Check whether `text[start:end]` is a clean standalone equality (not part of a larger expression/decimal/mod)."""
+    if start >= 2 and text[start - 1] in {":", ","} and text[start - 2].isdigit():
+        return False, ""
+    suffix = text[end:]
+    if suffix.startswith(".") and len(suffix) >= 2 and suffix[1].isdigit():
+        return False, ""
+    if suffix.startswith("!"):
+        return False, ""
+    prefix = text[:start].rstrip()
+    if any(prefix.endswith(tok) for tok in _BINARY_EQ_CONT_PREFIX_ENDINGS):
+        return False, ""
+    if _X_MUL_PREFIX_RE.search(prefix) is not None:
+        return False, ""
+    if prefix.endswith(".") and len(prefix) >= 2 and prefix[-2].isdigit():
+        return False, ""
+    if leading_negative and prefix and (prefix[-1].isalnum() or prefix[-1] in {")", "]", "}"}):
+        return False, ""
+    suffix_l = suffix.lstrip()
+    if any(suffix_l.startswith(tok) for tok in _BINARY_EQ_CONT_SUFFIX_STARTS):
+        return False, ""
+    if _X_MUL_SUFFIX_RE.match(suffix_l) is not None:
+        return False, ""
+    if _MOD_SUFFIX_RE.match(suffix_l) is not None:
+        return False, ""
+    return True, suffix_l
+
+
+def _parse_int_tok(raw: str) -> int:
+    return int(raw.replace(",", ""))
+
+
+def _has_contradictory_binary_equality(text: str) -> bool:
+    """Return True if `text` contains a clean standalone binary integer equality `A op B = C` with `lhs != rhs`."""
+    for m in _BINARY_INT_EQ_RE.finditer(text):
+        a_str = m.group(1)
+        ok_span, suffix_l = _is_standalone_eq_span(
+            text, m.start(), m.end(), leading_negative=a_str.startswith("-")
+        )
+        if not ok_span:
+            continue
+        a_val = _parse_int_tok(a_str)
+        op = m.group(2)
+        b_val = _parse_int_tok(m.group(3))
+        c_val = _parse_int_tok(m.group(4))
+        if op in {"/", "\u00f7", "\\div"}:
+            if _REMAINDER_SUFFIX_RE.match(suffix_l) is not None:
+                continue
+            if b_val == 0 or a_val != b_val * c_val:
+                return True
+            continue
+        if op == "+":
+            lhs = a_val + b_val
+        elif op in {"-", "\u2212"}:
+            lhs = a_val - b_val
+        else:
+            lhs = a_val * b_val
+        if lhs != c_val:
+            return True
+    for m in _BINARY_FRAC_EQ_RE.finditer(text):
+        ok_span, suffix_l = _is_standalone_eq_span(text, m.start(), m.end())
+        if not ok_span or _REMAINDER_SUFFIX_RE.match(suffix_l) is not None:
+            continue
+        a_val = _parse_int_tok(m.group(1))
+        b_val = _parse_int_tok(m.group(2))
+        c_val = _parse_int_tok(m.group(3))
+        if b_val == 0 or a_val != b_val * c_val:
+            return True
+    return False
+
+
+def _normalize_inline_boxed_math_solution(solution: str) -> str | None:
+    """Rewrite a single inline `\\boxed{ans}` followed by a benign unit clause into strict terminal `\\boxed{ans}`."""
+    if _FINAL_ANSWER_RE.search(solution) is not None:
+        return None
+    boxed, box_end, unclosed = _extract_balanced_boxed(solution)
+    if unclosed or len(boxed) != 1:
+        return None
+    ans = boxed[0].strip()
+    if not ans:
+        return None
+    trailing = solution[box_end:].rstrip().lstrip(" \t")
+    rest = _LEADING_MATH_CLOSE_RE.sub("", trailing).lstrip(" \t")
+    if not rest or len(rest) > 120 or "\n" in rest or "\r" in rest:
+        return None
+    if any(ch.isdigit() for ch in rest) or any(ch in rest for ch in "=\\{}<>"):
+        return None
+    body = rest.rstrip(".!?\"')$ \t")
+    if not body or any(ch in body for ch in ".!?"):
+        return None
+    if _BENIGN_TRAILER_FORBIDDEN_RE.search(body) is not None:
+        return None
+    box_start = solution.find("\\boxed{")
+    unboxed = f"{solution[:box_start]}{ans}{solution[box_end:].rstrip()}"
+    return f"{unboxed}\n\\boxed{{{ans}}}"
+
+
+def _count_math_reasoning_steps(solution: str) -> int:
+    """Count substantive derivation lines/sentences/equations before `\\boxed{...}`."""
+    box_idx = solution.find("\\boxed{")
+    prefix = solution[:box_idx] if box_idx != -1 else solution
+    steps = 0
+    for raw_line in prefix.splitlines():
+        line = _LIST_PREFIX_RE.sub("", raw_line.strip()).strip()
+        if not line:
+            continue
+        for raw_sent in _SENT_SPLIT_RE.split(line):
+            sent = raw_sent.strip(" \t\r\n.,;:!?$()[]{}")
+            if (
+                not sent
+                or len(sent) < 3
+                or _DELIM_ONLY_RE.match(sent) is not None
+                or _FINAL_LEADIN_RE.match(sent) is not None
+            ):
+                continue
+            if "=" in sent:
+                eq_parts = [part for part in _EQ_CLAUSE_SPLIT_RE.split(sent) if "=" in part]
+                steps += max(1, len(eq_parts))
+            else:
+                steps += 1
+    return steps
+
+
+def adapt_math(  # noqa: PLR0911
     row: Mapping[str, object],
     *,
     counter: QuarantineCounter | None = None,
+    elementary_only: bool = False,
+    require_known_source: bool = False,
+    source_kind: MathProblemSourceKind | None = None,
 ) -> ChatConversation | None:
     """Adapt an OpenMathInstruct-2 row, verifying extracted answer against original ground truth."""
     problem = row.get("problem")
@@ -437,12 +664,42 @@ def adapt_math(
     ):
         _reject(counter, "missing_fields")
         return None
+    if elementary_only or require_known_source:
+        kind = math_problem_source_kind(row) if source_kind is None else source_kind
+        if kind in {"raw_gsm8k", "raw_math"}:
+            _reject(counter, "raw_benchmark_source")
+            return None
+        if require_known_source and kind not in {"augmented_gsm8k", "augmented_math"}:
+            _reject(counter, "unknown_math_source")
+            return None
+    if elementary_only and "\\boxed{" not in solution:
+        _reject(counter, "missing_boxed_answer")
+        return None
     raw_extracted, err = extract_terminal_math(solution)
+    if err == "trailing_text_after_boxed":
+        norm_sol = _normalize_inline_boxed_math_solution(solution)
+        if norm_sol is not None:
+            solution = norm_sol
+            raw_extracted, err = extract_terminal_math(solution)
     extracted = _canonical_math_answer(raw_extracted) if err is None and raw_extracted is not None else None
     exp_canon = _canonical_math_answer(expected)
     if extracted is None or exp_canon is None or extracted != exp_canon:
         _reject(counter, "answer_mismatch")
         return None
+    if elementary_only:
+        if _ELEMENTARY_NUMERIC_ANSWER_RE.match(exp_canon) is None:
+            _reject(counter, "non_numeric_answer")
+            return None
+        if _ADVANCED_MATH_RE.search(problem) is not None or _ADVANCED_MATH_RE.search(solution) is not None:
+            _reject(counter, "advanced_math_filtered")
+            return None
+        if _has_contradictory_binary_equality(solution):
+            _reject(counter, "contradictory_arithmetic")
+            return None
+        steps = _count_math_reasoning_steps(solution)
+        if steps < _ELEMENTARY_MIN_STEPS or steps > _ELEMENTARY_MAX_STEPS:
+            _reject(counter, "step_count_out_of_range")
+            return None
     _accept(counter)
     return ChatConversation(
         turns=(
@@ -450,6 +707,161 @@ def adapt_math(
             ChatTurn(role="assistant", content=solution.strip()),
         )
     )
+
+
+_LONG_FORM_KEYWORD_RE = re.compile(
+    r"\b(?:essay|article|blog\s+post|short\s+story|detailed\s+guide|comprehensive\s+guide|step[- ]by[- ]step\s+guide"
+    + r"|in[- ]depth|long[- ]form|detailed\s+report|detailed\s+walkthrough|thorough\s+explanation"
+    + r"|comprehensive\s+overview|speech|script|narrative|chapter)\b",
+    re.IGNORECASE,
+)
+_LONG_FORM_WORDS_RE = re.compile(
+    r"\b(?:at\s+least|more\s+than|over|around|approximately|minimum\s+of|write\s+(?:a|an))?\s*"
+    + r"(\d{3,4})[- ]?words?\b",
+    re.IGNORECASE,
+)
+_LONG_FORM_PARAS_RE = re.compile(
+    r"\b(?:at\s+least|write|in|with)\s+(\d+)\s+paragraphs?\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_REPEAT_REQUEST_RE = re.compile(
+    r"\b(?:repeat|echo|duplicate|placeholders?|same\s+line|verbatim|word\s+for\s+word)\b",
+    re.IGNORECASE,
+)
+_TABLE_SEP_LINE_RE = re.compile(r"^[\s|:-]+$")
+_JSON_KV_LINE_RE = re.compile(r'^\s*"[^"]+"\s*:')
+_STRICT_FORMAT_REQUEST_RE = re.compile(
+    r"(?:\b(?:json(?:\s+only|\s+format)?|valid\s+json|output\s+(?:only\s+)?json)\b"
+    + r"|\b(?:exact(?:ly)?|at\s+least|at\s+most|no\s+more\s+than|less\s+than|fewer\s+than)\s+\d+\s+"
+    + r"(?:words?|sentences?|lines?|paragraphs?|bullets?|bullet\s+points?|characters?|letters?)\b"
+    + r"|\b(?:word|sentence|paragraph|line|character)\s+(?:count|limit)\b"
+    + r"|\b(?:all\s+(?:uppercase|lowercase|caps|capital\s+letters?)|only\s+(?:uppercase|lowercase)\s+letters?|in\s+all\s+caps)\b"
+    + r"|\b(?:no\s+commas?|without\s+(?:any\s+)?commas?|do\s+not\s+use\s+(?:any\s+)?commas?)\b"
+    + r"|\b(?:no\s+blank\s+lines?|end\s+with\s+the\s+exact\s+phrase"
+    + r"|wrap\s+(?:your\s+)?entire\s+response\s+in\s+(?:double\s+)?quot(?:es|ation\s+marks?)"
+    + r"|repeat\s+the\s+(?:prompt|request)\s+(?:verbatim|word\s+for\s+word))\b"
+    + r"|\*{3,6})",
+    re.IGNORECASE,
+)
+_THINK_CUE_PRESENT_RE = re.compile(
+    r"(?:\bthink\s+block\b|<think>|\bthink\s+carefully\s+inside\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_THINK_CUE = " Think carefully inside a think block before giving your final answer."
+_REPEAT_CHUNK_MIN = 40
+_REPEAT_ANCHOR_LEN = 20
+_REPEAT_MAX_PERIOD = 4_096
+
+
+def is_long_form_chat_request(user_text: str) -> bool:
+    """Return True when `user_text` explicitly requests a long-form answer (essay, guide, >=250 words, >=4 paragraphs)."""
+    if not user_text.strip():
+        return False
+    if _LONG_FORM_KEYWORD_RE.search(user_text) is not None:
+        return True
+    for m in _LONG_FORM_WORDS_RE.finditer(user_text):
+        if int(m.group(1)) >= 250:
+            return True
+    return any(int(m.group(1)) >= 4 for m in _LONG_FORM_PARAS_RE.finditer(user_text))
+
+
+def _has_consecutive_triple_repeat(text: str) -> bool:
+    """Linear-time O(N) detector for a consecutive 3x repeat of any >=40-char substring."""
+    n = len(text)
+    if n < _REPEAT_CHUNK_MIN * 3:
+        return False
+    max_period = min(n // 3, _REPEAT_MAX_PERIOD)
+    for g in range(0, n - _REPEAT_CHUNK_MIN * 2, _REPEAT_ANCHOR_LEN):
+        anchor = text[g : g + _REPEAT_ANCHOR_LEN]
+        limit = min(n, g + max_period + _REPEAT_ANCHOR_LEN)
+        search_pos = g + _REPEAT_CHUNK_MIN
+        checks = 0
+        while checks < 4 and search_pos < limit:
+            nxt = text.find(anchor, search_pos, limit)
+            if nxt == -1:
+                break
+            checks += 1
+            period = nxt - g
+            if g + 2 * period <= n and text[g : g + period] == text[g + period : g + 2 * period]:
+                # Count matching positions extending left of `g` and right of `g + period`.
+                left = 0
+                max_left = min(g, period)
+                while left < max_left and text[g - 1 - left] == text[g + period - 1 - left]:
+                    left += 1
+                need_right = period - left
+                right = 0
+                max_right = min(need_right, n - (g + 2 * period))
+                while right < max_right and text[g + period + right] == text[g + 2 * period + right]:
+                    right += 1
+                if left + right >= period:
+                    return True
+            search_pos = nxt + 1
+    return False
+
+
+def has_unrequested_repetition(text: str, user_text: str) -> bool:
+    """Detect >=4 identical nontrivial lines or consecutive 3x >=40-char chunk repeats in O(N) time."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if _EXPLICIT_REPEAT_REQUEST_RE.search(user_text) is not None:
+        return False
+    # Exempt pure JSON payloads.
+    if (stripped.startswith("{") and stripped.endswith("}")) or (
+        stripped.startswith("[") and stripped.endswith("]")
+    ):
+        try:
+            _ = cast("object", json.loads(stripped))
+        except ValueError:
+            pass
+        else:
+            return False
+
+    non_code = _CODE_FENCE_RE.sub("\n", stripped)
+    line_counts: dict[str, int] = {}
+    prose_lines: list[str] = []
+    for raw_ln in non_code.splitlines():
+        norm_ln = " ".join(raw_ln.strip().split())
+        if not norm_ln:
+            continue
+        # Exempt markdown table rows and structured JSON key/value lines.
+        if (norm_ln.count("|") >= 2) or _TABLE_SEP_LINE_RE.match(norm_ln) or _JSON_KV_LINE_RE.match(norm_ln):
+            continue
+        prose_lines.append(norm_ln)
+        if len(norm_ln) >= 12:
+            cnt = line_counts.get(norm_ln, 0) + 1
+            if cnt >= 4:
+                return True
+            line_counts[norm_ln] = cnt
+
+    return _has_consecutive_triple_repeat("\n".join(prose_lines))
+
+
+def prepare_explicit_think_conversation(conv: ChatConversation) -> ChatConversation | None:
+    """Validate explicit think+answer turns, reject strict-format prompts, and append an explicit think cue."""
+    has_asst = False
+    first_user_idx: int | None = None
+    for idx, turn in enumerate(conv.turns):
+        if turn.role in {"system", "user"}:
+            if _STRICT_FORMAT_REQUEST_RE.search(turn.content) is not None:
+                return None
+            if turn.role == "user" and first_user_idx is None:
+                first_user_idx = idx
+        elif turn.role == "assistant":
+            has_asst = True
+            if turn.think is None or not turn.think.strip() or not turn.content.strip():
+                return None
+    if not has_asst or first_user_idx is None:
+        return None
+    u0 = conv.turns[first_user_idx]
+    if _THINK_CUE_PRESENT_RE.search(u0.content) is not None:
+        return conv
+    turns_out = list(conv.turns)
+    turns_out[first_user_idx] = ChatTurn(
+        role="user",
+        content=u0.content.rstrip() + _EXPLICIT_THINK_CUE,
+    )
+    return ChatConversation(turns=tuple(turns_out), call_only=conv.call_only)
 
 
 def _detect_code_language(solution: str, hint: str | None) -> str | None:
@@ -554,9 +966,26 @@ _DOC_OR_EXPLAIN_REQUEST_RE = re.compile(
     r"(?:\b(?:docstrings?|documentation|well[- ]documented"
     + r"|document\s+(?:the|your|this|each)\s+(?:code|function|class|method|solution)"
     + r"|explain(?:ing|s)?|explanations?|walkthrough|commentary|step[- ]by[- ]step"
-    + r"|describe\s+(?:how|the\s+approach|your\s+solution)|sphinx|args\s+and\s+returns|help)\b"
+    + r"|describe\s+(?:how|the\s+approach|your\s+solution)|sphinx|args\s+and\s+returns|help"
+    + r"|tutorials?|example\s+usage|usage\s+examples?"
+    + r"|(?:include|provide|show|add|write|give)\s+(?:an?\s+|some\s+|several\s+|usage\s+)?examples?"
+    + r"|(?:write|include|provide|add|create|generate)\s+(?:comprehensive\s+|some\s+)?(?:unit\s+)?tests?"
+    + r"|unit\s+test\s+suite|unittest|pytest|doctest)\b"
     + r"|__doc__)",
     re.IGNORECASE,
+)
+_EXAMPLE_COMMENT_RE = re.compile(
+    r"#\s*(?:example\s+usage|usage\s+example|sample\s+usage|example\s*:|test\s+cases?|driver\s+code)\b",
+    re.IGNORECASE,
+)
+_DEMO_COMMENT_LINE_RE = re.compile(
+    r"^\s*#\s*(?:example(?:\s+usage)?|usage(?:\s+example)?|sample\s+(?:usage|input|output)"
+    + r"|test(?:\s+cases?|\s+the\s+function|\s+code)?|driver\s+code|output\s*:)\b.*$",
+    re.IGNORECASE,
+)
+_NUMBERED_DEF_SUFFIX_RE = re.compile(r"(?:_?v|_)?\d+$")
+_UNSAFE_TOP_CALL_NAMES: frozenset[str] = frozenset(
+    {"open", "input", "exec", "eval", "compile", "__import__", "breakpoint"}
 )
 
 
@@ -612,16 +1041,34 @@ def _uses_docstring_introspection(tree: ast.AST, code: str) -> bool:
     return False
 
 
-def _strip_python_docstrings(code: str) -> str | None:
-    """Strip module, class, and function docstrings using `ast.parse` while preserving comments and syntax."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return None
-    if _uses_docstring_introspection(tree, code):
-        return None
-    lines = _PY_LINE_SPLIT_RE.split(code)
+def _safe_drop_node_lines(
+    node: ast.AST,
+    lines: Sequence[str],
+    drop_lines: set[int],
+    *,
+    allow_trailing_comment: bool = True,
+) -> bool:
+    start_ln = getattr(node, "lineno", None)
+    end_ln = getattr(node, "end_lineno", None) or start_ln
+    col_off = getattr(node, "col_offset", None)
+    end_col = getattr(node, "end_col_offset", None)
+    if not isinstance(start_ln, int) or not isinstance(end_ln, int) or not isinstance(col_off, int):
+        return False
+    start_prefix = lines[start_ln - 1].encode("utf-8")[:col_off].decode("utf-8", errors="strict")
+    if start_prefix.strip():
+        return False
+    if isinstance(end_col, int):
+        end_suffix = lines[end_ln - 1].encode("utf-8")[end_col:].decode("utf-8", errors="strict")
+        if end_suffix.strip() and not (allow_trailing_comment and end_suffix.lstrip().startswith("#")):
+            return False
+    for ln_idx in range(start_ln - 1, end_ln):
+        drop_lines.add(ln_idx)
+    return True
+
+
+def _collect_docstring_drop_lines(tree: ast.Module, lines: Sequence[str]) -> tuple[set[int], bool]:
     drop_lines: set[int] = set()
+    dropped_module_doc = False
     for node in ast.walk(tree):
         if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
@@ -634,28 +1081,207 @@ def _strip_python_docstrings(code: str) -> str | None:
             and isinstance(first.value.value, str)
         ):
             continue
-        start_ln = first.lineno
-        end_ln = first.end_lineno or start_ln
-        if not isinstance(node, ast.Module) and start_ln <= node.lineno:
+        if not isinstance(node, ast.Module) and first.lineno <= node.lineno:
             continue
-        start_prefix = lines[start_ln - 1].encode("utf-8")[: first.col_offset].decode("utf-8", errors="strict")
-        if start_prefix.strip():
+        if not _safe_drop_node_lines(first, lines, drop_lines, allow_trailing_comment=False):
             continue
-        end_col = first.end_col_offset
-        if end_col is not None:
-            end_suffix = lines[end_ln - 1].encode("utf-8")[end_col:].decode("utf-8", errors="strict")
-            if end_suffix.strip():
-                continue
-        for ln_idx in range(start_ln - 1, end_ln):
-            drop_lines.add(ln_idx)
+        end_ln = first.end_lineno or first.lineno
         if end_ln < len(lines) and not lines[end_ln].strip():
             drop_lines.add(end_ln)
+        if isinstance(node, ast.Module):
+            dropped_module_doc = True
+    return drop_lines, dropped_module_doc
 
-    return "\n".join(ln.rstrip() for idx, ln in enumerate(lines) if idx not in drop_lines).strip("\n")
+
+def _is_main_guard(node: ast.stmt) -> bool:
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq) and len(test.comparators) == 1):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
 
 
-def is_concise_code_conversation(conv: ChatConversation) -> bool:
-    """Return True when the final assistant reply is a concise executable code block without docstring bloat."""
+def _is_print_call(node: ast.stmt) -> bool:
+    return (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "print"
+    )
+
+
+def _has_competing_duplicate_defs(tree: ast.Module) -> bool:
+    """Return True if module defines duplicate or competing numbered defs (e.g. `foo` + `foo_2` or `foo_1` + `foo_2`)."""
+    top_names = [
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    if len(top_names) != len(set(top_names)):
+        return True
+    by_base: dict[str, list[str]] = {}
+    for name in top_names:
+        base = _NUMBERED_DEF_SUFFIX_RE.sub("", name)
+        if base:
+            by_base.setdefault(base, []).append(name)
+    return any(len(group) >= 2 and any(n != base for n in group) for base, group in by_base.items())
+
+
+def _has_unsafe_call(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in _UNSAFE_TOP_CALL_NAMES:
+            return True
+    return False
+
+
+def _is_demo_bare_expr(node: ast.Expr, defined_names: set[str]) -> bool:
+    val = node.value
+    if isinstance(val, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set)):
+        return True
+    if isinstance(val, ast.Call) and isinstance(val.func, ast.Name):
+        return val.func.id in defined_names
+    return False
+
+
+def _assign_simple_target_names(stmt: ast.Assign | ast.AnnAssign) -> list[str] | None:
+    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+    names: list[str] = []
+    for tgt in targets:
+        if isinstance(tgt, ast.Name):
+            names.append(tgt.id)
+        elif isinstance(tgt, (ast.Tuple, ast.List)) and all(isinstance(e, ast.Name) for e in tgt.elts):
+            names.extend(cast("ast.Name", e).id for e in tgt.elts)
+        else:
+            return None
+    return names
+
+
+def _strip_python_docstrings_and_demos(code: str) -> str | None:  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
+    """Strip unrequested docstrings and top-level demo/print/assert/main-guard statements while preserving behavior."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    if _uses_docstring_introspection(tree, code) or _has_competing_duplicate_defs(tree):
+        return None
+
+    lines = _PY_LINE_SPLIT_RE.split(code)
+    drop_lines, dropped_module_doc = _collect_docstring_drop_lines(tree, lines)
+
+    first_def_idx: int | None = None
+    defined_names: set[str] = set()
+    referenced_in_defs: set[str] = set()
+    for idx, stmt in enumerate(tree.body):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if first_def_idx is None:
+                first_def_idx = idx
+            defined_names.add(stmt.name)
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                    referenced_in_defs.add(sub.id)
+    if first_def_idx is None:
+        return None
+
+    drop_stmt_idxs: set[int] = set()
+    for idx, stmt in enumerate(tree.body):
+        if idx == 0 and dropped_module_doc:
+            continue
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.TypeAlias)):
+            continue
+        if isinstance(stmt, ast.Assert) or _is_main_guard(stmt) or _is_print_call(stmt):
+            drop_stmt_idxs.add(idx)
+            continue
+        if isinstance(stmt, ast.Expr):
+            if idx > first_def_idx and _is_demo_bare_expr(stmt, defined_names):
+                drop_stmt_idxs.add(idx)
+                continue
+            return None
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            if _has_unsafe_call(stmt):
+                return None
+            continue
+        return None
+
+    # Drop trailing unreferenced demo fixture assignments (e.g. `arr = [1, 2]; print(solve(arr))`).
+    if drop_stmt_idxs or any(
+        _EXAMPLE_COMMENT_RE.search(ln) is not None
+        for ln_idx, ln in enumerate(lines)
+        if ln_idx not in drop_lines
+    ):
+        for idx in range(len(tree.body) - 1, first_def_idx, -1):
+            if idx in drop_stmt_idxs:
+                continue
+            stmt = tree.body[idx]
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                break
+            names = _assign_simple_target_names(stmt)
+            val = stmt.value
+            if (
+                names is None
+                or any(n in referenced_in_defs for n in names)
+                or isinstance(val, ast.Lambda)
+                or (isinstance(val, ast.Name) and val.id in defined_names)
+            ):
+                break
+            drop_stmt_idxs.add(idx)
+
+    for idx in drop_stmt_idxs:
+        if not _safe_drop_node_lines(tree.body[idx], lines, drop_lines, allow_trailing_comment=True):
+            return None
+
+    kept_lines: list[str] = []
+    blank_run = 0
+    for ln_idx, ln in enumerate(lines):
+        if ln_idx in drop_lines or _DEMO_COMMENT_LINE_RE.match(ln) is not None:
+            continue
+        trimmed = ln.rstrip()
+        if not trimmed:
+            blank_run += 1
+            if blank_run <= 2:
+                kept_lines.append("")
+        else:
+            blank_run = 0
+            kept_lines.append(trimmed)
+    cleaned = "\n".join(kept_lines).strip("\n")
+    if not cleaned:
+        return None
+    try:
+        _ = ast.parse(cleaned)
+    except SyntaxError:
+        return None
+    return cleaned
+
+
+def _python_body_is_clean_concise(body: str) -> bool:
+    """Verify a Python code block parses cleanly and contains no demos, top-level prints/asserts, or duplicate defs."""
+    if _EXAMPLE_COMMENT_RE.search(body) is not None:
+        return False
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return False
+    if _has_competing_duplicate_defs(tree):
+        return False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assert) or _is_main_guard(stmt) or _is_print_call(stmt):
+            return False
+    return True
+
+
+def is_concise_code_conversation(conv: ChatConversation) -> bool:  # noqa: PLR0911
+    """Return True when the final assistant reply is a concise executable code block without docstring/demo bloat."""
     last = conv.turns[-1]
     if last.role != "assistant" or last.think is not None or last.tool_calls:
         return False
@@ -677,11 +1303,15 @@ def is_concise_code_conversation(conv: ChatConversation) -> bool:
         return False
     if after and len([ln for ln in after.splitlines() if ln.strip()]) > 1:
         return False
-    return not any(marker in body for marker in _CONCISE_CODE_BLOAT_MARKERS)
+    if any(marker in body for marker in _CONCISE_CODE_BLOAT_MARKERS):
+        return False
+    if _LANG_ALIASES.get(m.group(1).strip().lower()) == "python":
+        return _python_body_is_clean_concise(body)
+    return True
 
 
 def make_concise_python_conversation(conv: ChatConversation) -> ChatConversation | None:  # noqa: PLR0911
-    """Convert a passing Python code conversation into a concise code-only block when no docs/explanation were requested."""
+    """Convert a passing Python code conversation into a concise code-only block when no docs/demos/tests were requested."""
     last = conv.turns[-1]
     if last.role != "assistant" or last.think is not None or last.tool_calls:
         return None
@@ -697,14 +1327,269 @@ def make_concise_python_conversation(conv: ChatConversation) -> ChatConversation
     raw_code = m.group(2).strip("\r\n")
     if not raw_code.strip():
         return None
-    cleaned = _strip_python_docstrings(raw_code)
-    if cleaned is None:
+    cleaned = _strip_python_docstrings_and_demos(raw_code)
+    if (
+        cleaned is None
+        or "```" in cleaned
+        or any(marker in cleaned for marker in _CONCISE_CODE_BLOAT_MARKERS)
+        or _EXAMPLE_COMMENT_RE.search(cleaned) is not None
+    ):
         return None
     rendered = f"```python\n{cleaned}\n```"
     if len(rendered) > _CONCISE_PYTHON_MAX_CHARS or len(cleaned.splitlines()) > _CONCISE_CODE_MAX_LINES:
         return None
-    out = ChatConversation(turns=(*conv.turns[:-1], ChatTurn(role="assistant", content=rendered)))
-    return out if is_concise_code_conversation(out) else None
+    return ChatConversation(turns=(*conv.turns[:-1], ChatTurn(role="assistant", content=rendered)))
+
+
+def extract_row_unit_tests(row: Mapping[str, object]) -> tuple[str, ...]:
+    """Extract executable Python unit-test strings from `unit_tests` or `tests_list` (JSON or Python list)."""
+    raw = row.get("unit_tests") if "unit_tests" in row else row.get("tests_list")
+    if raw is None:
+        return ()
+    parsed: object = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return ()
+        try:
+            parsed = cast("object", json.loads(s))
+        except ValueError:
+            if s.startswith("["):
+                try:
+                    parsed = cast("object", ast.literal_eval(s))
+                except (SyntaxError, ValueError):
+                    return ()
+            elif s.startswith("assert "):
+                return (s,)
+            else:
+                return ()
+    if isinstance(parsed, (list, tuple)):
+        out = [
+            item.strip()
+            for item in cast("Sequence[object]", parsed)
+            if isinstance(item, str) and item.strip()
+        ]
+        return tuple(out)
+    return ()
+
+
+_BATCH_TEST_RUNNER_SRC = """
+import contextlib, json, os, pwd, resource, select, signal, sys, time
+
+PASS_EXIT = 42
+PER_ITEM_TIMEOUT_S = 1.0
+MAX_WORKERS = 4
+AS_LIMIT_BYTES = 512 * 1024 * 1024
+NOFILE_LIMIT = 32
+
+out_fd = os.dup(1)
+devnull_fd = os.open(os.devnull, os.O_RDWR)
+raw_in = sys.stdin.read()
+with contextlib.suppress(Exception):
+    sys.stdin.close()
+items = json.loads(raw_in)
+results = [False] * len(items)
+
+nobody_uid = None
+nobody_gid = None
+if hasattr(os, "geteuid") and os.geteuid() == 0:
+    with contextlib.suppress(KeyError):
+        pw = pwd.getpwnam("nobody")
+        nobody_uid = pw.pw_uid
+        nobody_gid = pw.pw_gid
+
+def _run_child(code, tests, close_fds):
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    with contextlib.suppress(OSError):
+        os.setpgrp()
+    os.dup2(devnull_fd, 0)
+    os.dup2(devnull_fd, 1)
+    os.dup2(devnull_fd, 2)
+    for fd in close_fds:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    os.environ.clear()
+    if nobody_uid is not None and nobody_gid is not None:
+        try:
+            os.setgroups([])
+            os.setgid(nobody_gid)
+            os.setuid(nobody_uid)
+        except OSError:
+            os._exit(1)
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_CPU, (1, 1))
+    soft_as, hard_as = resource.getrlimit(resource.RLIMIT_AS)
+    cap_as = AS_LIMIT_BYTES if hard_as == resource.RLIM_INFINITY else min(AS_LIMIT_BYTES, hard_as)
+    if soft_as == resource.RLIM_INFINITY or soft_as > cap_as:
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_AS, (cap_as, cap_as))
+    soft_nf, hard_nf = resource.getrlimit(resource.RLIMIT_NOFILE)
+    cap_nf = NOFILE_LIMIT if hard_nf == resource.RLIM_INFINITY else min(NOFILE_LIMIT, hard_nf)
+    if soft_nf == resource.RLIM_INFINITY or soft_nf > cap_nf:
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (cap_nf, cap_nf))
+    def _on_alarm(_sig, _frame):
+        os._exit(124)
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, PER_ITEM_TIMEOUT_S)
+    ok = False
+    try:
+        ns = {"__name__": "__aro_test__"}
+        exec(compile(code, "<candidate>", "exec"), ns, ns)
+        for test_src in tests:
+            exec(compile(test_src, "<test>", "exec"), ns, ns)
+        ok = True
+    except BaseException:
+        ok = False
+    os._exit(PASS_EXIT if ok else 1)
+
+has_pidfd = hasattr(os, "pidfd_open")
+active = {}
+next_idx = 0
+n_items = len(items)
+
+def _on_coordinator_term(_sig, _frame):
+    for child_pid in list(active):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(child_pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.kill(child_pid, signal.SIGKILL)
+    os._exit(143)
+
+signal.signal(signal.SIGTERM, _on_coordinator_term)
+
+def _reap_pid(pid, status):
+    idx, _dl, pfd = active.pop(pid)
+    if pfd is not None:
+        with contextlib.suppress(OSError):
+            os.close(pfd)
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pid, signal.SIGKILL)
+    results[idx] = os.WIFEXITED(status) and os.WEXITSTATUS(status) == PASS_EXIT
+
+while next_idx < n_items or active:
+    while next_idx < n_items and len(active) < MAX_WORKERS:
+        item = items[next_idx]
+        code = item.get("code", "")
+        tests = item.get("tests", [])
+        cur_idx = next_idx
+        next_idx += 1
+        if not code or not tests:
+            results[cur_idx] = False
+            continue
+        extra_fds = [devnull_fd, out_fd]
+        for _i, _dl, pfd in active.values():
+            if pfd is not None:
+                extra_fds.append(pfd)
+        pid = os.fork()
+        if pid == 0:
+            _run_child(code, tests, extra_fds)
+        pfd = None
+        if has_pidfd:
+            with contextlib.suppress(OSError):
+                pfd = os.pidfd_open(pid, 0)
+        active[pid] = (cur_idx, time.monotonic() + PER_ITEM_TIMEOUT_S + 0.15, pfd)
+
+    if not active:
+        break
+
+    reaped_any = False
+    while active:
+        try:
+            r_pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if r_pid == 0:
+            break
+        if r_pid in active:
+            _reap_pid(r_pid, status)
+            reaped_any = True
+
+    now = time.monotonic()
+    for pid in list(active):
+        _idx, dl, _pfd = active[pid]
+        if now >= dl:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, signal.SIGKILL)
+            try:
+                _, st = os.waitpid(pid, 0)
+            except ChildProcessError:
+                st = 1
+            if pid in active:
+                _reap_pid(pid, st)
+            reaped_any = True
+
+    if active and not reaped_any:
+        min_rem = max(0.001, min(dl - time.monotonic() for _i, dl, _p in active.values()))
+        pfds = [pfd for _i, _dl, pfd in active.values() if pfd is not None]
+        if len(pfds) == len(active):
+            select.select(pfds, [], [], min_rem)
+        else:
+            time.sleep(min(0.002, min_rem))
+
+os.close(devnull_fd)
+with os.fdopen(out_fd, "wb") as out_fh:
+    out_fh.write(json.dumps(results).encode("utf-8"))
+    out_fh.flush()
+"""
+
+
+def verify_python_code_tests_batch(
+    items: Sequence[tuple[str, Sequence[str]]],
+    *,
+    timeout_s: float = 30.0,
+) -> list[bool]:
+    """Execute each `(code, tests)` candidate in its own forked, rlimited, env-free, devnull-isolated process."""
+    if not items:
+        return []
+    payload = json.dumps(
+        [{"code": code, "tests": list(tests)} for code, tests in items],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    work_dir = tempfile.mkdtemp(prefix="aro_code_verify_")
+    try:
+        os.chmod(work_dir, 0o555)
+        proc = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-I", "-S", "-c", _BATCH_TEST_RUNNER_SRC],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=work_dir,
+            env={},
+            start_new_session=True,
+            close_fds=True,
+        )
+        timed_out = False
+        stdout = b""
+        try:
+            stdout, _ = proc.communicate(input=payload, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                _ = proc.communicate(timeout=0.5)
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    _ = proc.communicate(timeout=2)
+    finally:
+        with contextlib.suppress(OSError):
+            os.chmod(work_dir, 0o700)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    if not timed_out and proc.returncode == 0:
+        try:
+            parsed = cast("object", json.loads(stdout.decode("utf-8")))
+        except (UnicodeDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, list) and len(cast("list[object]", parsed)) == len(items):
+            return [bool(v) for v in cast("list[object]", parsed)]
+    return [False] * len(items)
 
 
 def adapt_code(  # noqa: PLR0911
@@ -1111,6 +1996,7 @@ def adapt_pair(  # noqa: PLR0911, PLR0913
 
 __all__ = [
     "POSTTRAIN_SOURCES",
+    "MathProblemSourceKind",
     "PostTrainDomain",
     "PreferencePair",
     "QuarantineCounter",
@@ -1121,8 +2007,14 @@ __all__ = [
     "adapt_math",
     "adapt_pair",
     "build_validated_preference_pair",
+    "extract_row_unit_tests",
     "extract_terminal_math",
+    "has_unrequested_repetition",
     "is_concise_code_conversation",
+    "is_long_form_chat_request",
     "make_concise_python_conversation",
+    "math_problem_source_kind",
+    "prepare_explicit_think_conversation",
     "strip_outer_math_delims",
+    "verify_python_code_tests_batch",
 ]

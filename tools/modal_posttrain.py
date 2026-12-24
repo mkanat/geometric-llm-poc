@@ -511,6 +511,8 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "role_pairs_lr_scale": plan.role_pairs_lr_scale,
                 "rl_max_new_tokens": plan.rl_max_new_tokens,
                 "rl_rollouts": plan.rl_rollouts,
+                "prompts_per_batch": plan.rl_prompts_per_batch,
+                "group_size": plan.group_size,
                 "pref_mode": plan.pref_method,
                 "pref_pairs": plan.pref_pairs,
                 "batch_pairs": plan.pref_batch_pairs,

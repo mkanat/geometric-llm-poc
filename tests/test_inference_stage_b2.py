@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from aro.inference import StaticInferenceSession
+from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.kernels import fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, lm_log_probs
 from aro.models.checkpoint import load_checkpoint
@@ -401,3 +401,81 @@ def test_tiled_prefill_fork_state_and_sample_actions() -> None:  # noqa: PLR0914
     with pytest.raises(ValueError, match="eod_token_id"):
         _ = no_eod_sess.sample_actions([[5, 6], [5, 6, 7]], max_new_tokens=2)
     _ = no_eod_sess.sample_actions([[5, 6], [7, 8]], max_new_tokens=2, group_size=1)
+
+
+def test_compile_decode_layers_and_per_prompt_token_limits() -> None:  # noqa: PLR0914
+    """Verify compiled per-layer decode parity across shapes/EOD/weight-updates and per-prompt token caps."""
+    seed_all(17)
+    cfg = AROLMConfig(
+        vocab_size=32,
+        num_channels=4,
+        spatial_dim=4,
+        n_layers=2,
+        n_heads=2,
+        scalar_dim=8,
+        max_seq_len=32,
+        eod_token_id=0,
+    )
+    model = AROLanguageModel(cfg).eval()
+    compiled_layers = compile_decode_layers(model)
+    with pytest.raises(ValueError, match="compiled decode layers"):
+        _ = StaticInferenceSession(model, compiled_decode_layers=compiled_layers[:1])
+
+    eager_sess = StaticInferenceSession(model)
+    comp_sess = StaticInferenceSession(model, compiled_decode_layers=compiled_layers)
+
+    # Compare multi-step decode across singleton (bsz=1) and batched (bsz=3) with EOD reset & changing capacities.
+    for bsz, cap in ((1, 16), (3, 24)):
+        prompt = torch.randint(1, 30, (bsz, 5))
+        prompt[:, 0] = 0
+        _, st_e = eager_sess.prefill_points(prompt, max_capacity=cap)
+        _, st_c = comp_sess.prefill_points(prompt, max_capacity=cap)
+        step_toks = [
+            torch.full((bsz, 1), 7, dtype=torch.long),
+            torch.zeros((bsz, 1), dtype=torch.long),  # EOD document reset
+            torch.full((bsz, 1), 9, dtype=torch.long),
+        ]
+        for tok_in in step_toks:
+            pts_e = eager_sess.decode_step_points(tok_in, st_e)
+            pts_c = comp_sess.decode_step_points(tok_in, st_c)
+            torch.testing.assert_close(pts_c, pts_e, atol=1e-5, rtol=1e-5)
+
+    # Reusing compiled_layers on a fresh session after weight mutation reflects the NEW weights accurately!
+    with torch.no_grad():
+        _ = model.token_emb.add_(0.05)
+    eager_after = StaticInferenceSession(model)
+    comp_after = StaticInferenceSession(model, compiled_decode_layers=compiled_layers)
+    p2 = torch.tensor([[0, 3, 4, 5], [0, 6, 7, 8]], dtype=torch.long)
+    _, st_e2 = eager_after.prefill_points(p2, max_capacity=16)
+    _, st_c2 = comp_after.prefill_points(p2, max_capacity=16)
+    tok_next = torch.tensor([[11], [12]], dtype=torch.long)
+    torch.testing.assert_close(
+        comp_after.decode_step_points(tok_next, st_c2),
+        eager_after.decode_step_points(tok_next, st_e2),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # Per-prompt `max_new_tokens_per_prompt` enforces independent row caps and stop reasons cleanly.
+    ab = comp_after.sample_actions(
+        [[0, 3, 4], [0, 5, 6, 7, 8]],
+        max_new_tokens=6,
+        max_new_tokens_per_prompt=[2, 5],
+        group_size=2,
+        temperature=1.0,
+        top_k=0,
+        im_end_token_id=2,
+        seeds=[10, 11, 12, 13],
+        check_every=2,
+    )
+    assert len(ab.action_ids) == 4
+    for row in (0, 1):
+        assert 1 <= len(ab.action_ids[row]) <= 2
+        assert len(ab.behavior_log_probs[row]) == len(ab.action_ids[row])
+    for row in (2, 3):
+        assert 1 <= len(ab.action_ids[row]) <= 5
+        assert len(ab.behavior_log_probs[row]) == len(ab.action_ids[row])
+    with pytest.raises(ValueError, match="per-prompt token limits"):
+        _ = comp_after.sample_actions([[0, 3]], max_new_tokens=4, max_new_tokens_per_prompt=[2, 3])
+    with pytest.raises(ValueError, match="positive"):
+        _ = comp_after.sample_actions([[0, 3]], max_new_tokens=4, max_new_tokens_per_prompt=[0])

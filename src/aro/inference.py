@@ -337,6 +337,42 @@ def _alloc_layer_state(
     )
 
 
+def _make_compiled_decode_layer(
+    layer: AROLayer,
+) -> Callable[
+    [StaticInferenceSession, _LayerStaticCache, _LayerDecodeState, Tensor, Tensor, _StepMasks, Tensor],
+    tuple[Tensor, Tensor],
+]:
+    def _step(  # noqa: PLR0913, PLR0917
+        sess: StaticInferenceSession,
+        l_stat: _LayerStaticCache,
+        l_st: _LayerDecodeState,
+        x_t: Tensor,
+        s_t: Tensor,
+        step: _StepMasks,
+        n_len_m: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        return sess.decode_layer_step(layer, l_stat, l_st, x_t, s_t, step, n_len_m)
+
+    return cast(
+        "Callable[[StaticInferenceSession, _LayerStaticCache, _LayerDecodeState, Tensor, Tensor, _StepMasks, Tensor], tuple[Tensor, Tensor]]",
+        torch.compile(_step, dynamic=True),
+    )
+
+
+def compile_decode_layers(
+    model: _AROModelProto,
+) -> tuple[
+    Callable[
+        [StaticInferenceSession, _LayerStaticCache, _LayerDecodeState, Tensor, Tensor, _StepMasks, Tensor],
+        tuple[Tensor, Tensor],
+    ],
+    ...,
+]:
+    """Compile each backbone layer's incremental decode step once (`dynamic=True`) for reuse across sessions."""
+    return tuple(_make_compiled_decode_layer(layer) for layer in model.aro_layers)
+
+
 @final
 class StaticInferenceSession:
     """Immutable eval-mode inference session with selected-row readout and exact `O(t)` decoding."""
@@ -354,13 +390,54 @@ class StaticInferenceSession:
     eod_token_id: int | None
     _param_versions: tuple[tuple[int, int, torch.device, torch.dtype], ...]
     _compiled_layers: tuple[Callable[..., tuple[Tensor, Tensor]], ...] | None
+    _compiled_decode_layers: (
+        tuple[
+            Callable[
+                [
+                    StaticInferenceSession,
+                    _LayerStaticCache,
+                    _LayerDecodeState,
+                    Tensor,
+                    Tensor,
+                    _StepMasks,
+                    Tensor,
+                ],
+                tuple[Tensor, Tensor],
+            ],
+            ...,
+        ]
+        | None
+    )
 
     @torch.inference_mode()
-    def __init__(self, model: _AROModelProto) -> None:
+    def __init__(
+        self,
+        model: _AROModelProto,
+        *,
+        compiled_decode_layers: Sequence[
+            Callable[
+                [
+                    StaticInferenceSession,
+                    _LayerStaticCache,
+                    _LayerDecodeState,
+                    Tensor,
+                    Tensor,
+                    _StepMasks,
+                    Tensor,
+                ],
+                tuple[Tensor, Tensor],
+            ]
+        ]
+        | None = None,
+    ) -> None:
         """Freeze static vocabulary, spatial-frame, readout, and per-layer constants for `model`."""
         if fast_hopper_enabled():
             raise RuntimeError(
                 "StaticInferenceSession requires strict reference mode; exit fast_hopper_mode() first"
+            )
+        if compiled_decode_layers is not None and len(compiled_decode_layers) != len(model.aro_layers):
+            raise ValueError(
+                f"Expected {len(model.aro_layers)} compiled decode layers, got {len(compiled_decode_layers)}"
             )
         self.model = model
         self._param_versions = model.param_versions()
@@ -382,6 +459,9 @@ class StaticInferenceSession:
         ).to(self.model_dtype)
         self.readout_gamma = alg_positive(model.log_gamma.detach().to(self.work_dtype))
         self._compiled_layers = None
+        self._compiled_decode_layers = (
+            None if compiled_decode_layers is None else tuple(compiled_decode_layers)
+        )
 
     def verify_state_fresh(self, state: IncrementalDecodeState) -> None:
         """Reject decode states created under a different session or stale weight generation."""
@@ -776,6 +856,25 @@ class StaticInferenceSession:
             reset=reset,
         )
 
+    def decode_layer_step(  # noqa: PLR0913, PLR0917
+        self,
+        layer: AROLayer,
+        l_stat: _LayerStaticCache,
+        l_st: _LayerDecodeState,
+        x_t: Tensor,
+        s_t: Tensor,
+        step: _StepMasks,
+        n_len_m: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Run one incremental decode layer (attention + FFN) for eager or compiled execution."""
+        x_t, s_t = self._step_attention_layer(layer, l_stat, l_st, (x_t, s_t), step)
+        self._reset_anchor(l_st.ffn_anchor, x_t[:, :, :1, :], step)
+        x_a = x_t - l_st.ffn_anchor
+        _ = l_st.ffn_centroid_sum.add_(x_a.mean(dim=2, keepdim=True))
+        return layer.geom_ffn.forward_centered(
+            x_t, x_a - (l_st.ffn_centroid_sum / n_len_m), s_t, w_12=l_stat.w_12
+        )
+
     def _decode_step_core(
         self, next_token_id: Tensor, cur_pos_idx: Tensor, state: IncrementalDecodeState
     ) -> Tensor:
@@ -783,16 +882,16 @@ class StaticInferenceSession:
         n_len_m = step.n_len_w.to(self.model_dtype).view(-1, 1, 1, 1)
         x_t = self.emb[next_token_id]
         s_t = self.init_scalar_table[next_token_id]
-        for layer, l_stat, l_st in zip(
-            self.model.aro_layers, self.layer_static, state.layers, strict=True
-        ):
-            x_t, s_t = self._step_attention_layer(layer, l_stat, l_st, (x_t, s_t), step)
-            self._reset_anchor(l_st.ffn_anchor, x_t[:, :, :1, :], step)
-            x_a = x_t - l_st.ffn_anchor
-            _ = l_st.ffn_centroid_sum.add_(x_a.mean(dim=2, keepdim=True))
-            x_t, s_t = layer.geom_ffn.forward_centered(
-                x_t, x_a - (l_st.ffn_centroid_sum / n_len_m), s_t, w_12=l_stat.w_12
-            )
+        if self._compiled_decode_layers is not None:
+            for fn, l_stat, l_st in zip(
+                self._compiled_decode_layers, self.layer_static, state.layers, strict=True
+            ):
+                x_t, s_t = fn(self, l_stat, l_st, x_t, s_t, step, n_len_m)
+        else:
+            for layer, l_stat, l_st in zip(
+                self.model.aro_layers, self.layer_static, state.layers, strict=True
+            ):
+                x_t, s_t = self.decode_layer_step(layer, l_stat, l_st, x_t, s_t, step, n_len_m)
         self._reset_anchor(state.readout_anchor, x_t[:, :, :1, :], step)
         x_ra = x_t - state.readout_anchor
         _ = state.readout_centroid_sum.add_(x_ra.mean(dim=2, keepdim=True))
@@ -1065,6 +1164,7 @@ class StaticInferenceSession:
         seeds: Sequence[int] | None = None,
         tile_size: int = 256,
         check_every: int = 8,
+        max_new_tokens_per_prompt: Sequence[int] | None = None,
     ) -> ActionBatch:
         """Prefill once per prompt with EOD left-fill, fork by `group_size`, and sample exact behavior actions.
 
@@ -1078,13 +1178,23 @@ class StaticInferenceSession:
         total_rows = n_prompts * group_size
         if seeds is not None and len(seeds) != total_rows:
             raise ValueError(f"Expected {total_rows} per-trajectory seeds, got {len(seeds)}")
+        if max_new_tokens_per_prompt is not None:
+            if len(max_new_tokens_per_prompt) != n_prompts:
+                raise ValueError(
+                    f"Expected {n_prompts} per-prompt token limits, got {len(max_new_tokens_per_prompt)}"
+                )
+            if any(m <= 0 for m in max_new_tokens_per_prompt):
+                raise ValueError("Every per-prompt max_new_tokens limit must be positive")
+            eff_max_new = max(max_new_tokens_per_prompt)
+        else:
+            eff_max_new = max_new_tokens
 
         padded = self._left_fill_eod_prompts(prompt_ids)
         prompt_cap = int(padded.shape[1])
-        total_cap = prompt_cap + max_new_tokens
+        total_cap = prompt_cap + eff_max_new
         if total_cap > self.model.cfg.max_seq_len:
             raise ValueError(
-                f"Prompt ({prompt_cap}) + max_new_tokens ({max_new_tokens}) exceeds max_seq_len ({self.model.cfg.max_seq_len})"
+                f"Prompt ({prompt_cap}) + max_new_tokens ({eff_max_new}) exceeds max_seq_len ({self.model.cfg.max_seq_len})"
             )
         pts_p, state_p = self._prefill_points_unchecked(
             padded, max_capacity=total_cap, tile_size=tile_size
@@ -1096,6 +1206,15 @@ class StaticInferenceSession:
             pts, state = pts_p, state_p
 
         dev = self.emb.device
+        row_limits = (
+            torch.tensor(
+                [int(m) for m in max_new_tokens_per_prompt for _ in range(group_size)],
+                dtype=torch.long,
+                device=dev,
+            )
+            if max_new_tokens_per_prompt is not None
+            else None
+        )
         gens = (
             [torch.Generator(device=dev).manual_seed(int(s)) for s in seeds]
             if seeds is not None
@@ -1104,15 +1223,15 @@ class StaticInferenceSession:
         greedy = temperature <= 0.0
         eff_temp = 1.0 if greedy else temperature
         # Keep sampled token IDs, selected log-probs, stop codes, and lengths on-device until completion barrier!
-        ids_buf = torch.full((total_rows, max_new_tokens), im_end_token_id, dtype=torch.long, device=dev)
-        lps_buf = torch.zeros((total_rows, max_new_tokens), dtype=torch.float64, device=dev)
+        ids_buf = torch.full((total_rows, eff_max_new), im_end_token_id, dtype=torch.long, device=dev)
+        lps_buf = torch.zeros((total_rows, eff_max_new), dtype=torch.float64, device=dev)
         finished_t = torch.zeros((total_rows,), dtype=torch.bool, device=dev)
         stop_code_t = torch.zeros((total_rows,), dtype=torch.uint8, device=dev)  # 0=max_tokens, 1=im_end, 2=eod_error
         lengths_t = torch.zeros((total_rows,), dtype=torch.long, device=dev)
         im_end_fill = torch.full((total_rows,), im_end_token_id, dtype=torch.long, device=dev)
 
         steps_executed = 0
-        for step in range(max_new_tokens):
+        for step in range(eff_max_new):
             steps_executed = step + 1
             d2_hat = self._d2_hat_from_points(pts).squeeze(1)
             if greedy:
@@ -1180,10 +1299,12 @@ class StaticInferenceSession:
                 torch.where(newly_eod, torch.full_like(stop_code_t, 2), stop_code_t),
             )
             finished_t = finished_t | newly_im_end | newly_eod
+            if row_limits is not None:
+                finished_t |= active & (lengths_t >= row_limits)
 
             if (step + 1) % max(1, check_every) == 0 and bool(finished_t.all().item()):
                 break
-            if step + 1 < max_new_tokens:
+            if step + 1 < eff_max_new:
                 pts = self._decode_step_unchecked(step_toks_1d.unsqueeze(1), state)
 
         # Single bulk host transfer after decoding barrier.

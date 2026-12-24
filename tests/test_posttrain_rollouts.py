@@ -814,3 +814,231 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
     decoded_exit0 = tok.decode(list(exit0_host), skip_special_tokens=False)
     assert '"ok":true' in decoded_exit0
     assert "42" in decoded_exit0
+
+
+def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(  # noqa: PLR0914, PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify balanced 4-rank tool/code sharding, capacity-safe chunking, batched continuations, parallel sandboxes, & seeds."""
+    import json  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+    from dataclasses import replace  # noqa: PLC0415
+    from typing import cast  # noqa: PLC0415
+
+    from aro.data.chat_format import ToolCall, canonical_json, encode_literal  # noqa: PLC0415
+    from aro.data.posttrain_tasks import make_python_tool_task  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import (  # noqa: PLC0415
+        SandboxInfraError,
+        SandboxRawResult,
+    )
+
+    tok, bt, model = _tiny_tok_and_model()
+    session = StaticInferenceSession(model)
+
+    # 1. Realistic 16-task Batch 0 pattern (4 math, 4 code, 4 grounded, 3 warehouse + 1 python_repl) at world_size=4:
+    #    EVERY rank must get exactly 1 multi-turn `tools` task and 1 `code` task across (mb1, mb2)!
+    base_math = make_math(1, level=1, split="train")
+    batch0_tasks: list[Task] = []
+    for i in range(16):
+        kind = i % 4
+        if kind == 0:
+            batch0_tasks.append(Task(f"m_{i}", f"g_{i}", "math", base_math.prompt_turns, {}, max_new_tokens=1024))
+        elif kind == 1:
+            batch0_tasks.append(Task(f"c_{i}", f"g_{i}", "code", base_math.prompt_turns, {}, max_new_tokens=1024))
+        elif kind == 2:
+            batch0_tasks.append(Task(f"gr_{i}", f"g_{i}", "grounded", base_math.prompt_turns, {}, max_new_tokens=512))
+        else:
+            batch0_tasks.append(
+                Task(
+                    f"tl_{i}",
+                    f"g_{i}",
+                    "tools",
+                    base_math.prompt_turns,
+                    {"tool_kind": "python_repl"} if i == 7 else {},
+                    max_new_tokens=256,
+                )
+            )
+
+    shards = [shard_global_minibatches(batch0_tasks, world_size=4, rank=r) for r in range(4)]
+    for r in range(4):
+        rank_tasks = [t for _, t in (*shards[r][0], *shards[r][1])]
+        assert sum(1 for t in rank_tasks if t.domain == "tools") == 1
+        assert sum(1 for t in rank_tasks if t.domain == "code") == 1
+        assert len(rank_tasks) == 4
+    # Deterministic on repeat call
+    assert shards == [shard_global_minibatches(batch0_tasks, world_size=4, rank=r) for r in range(4)]
+
+    # 2. Capacity-safe chunking + `task_seed_offsets` preservation!
+    #    Two individually legal tasks whose combined max(prompt)+max(budget) > max_seq_len MUST split cleanly!
+    max_sl = model.cfg.max_seq_len
+    short_big = Task("t_sb", "g_sb", "math", base_math.prompt_turns, {}, max_new_tokens=max_sl - 40)
+    long_small = Task("t_ls", "g_ls", "grounded", base_math.prompt_turns, {}, max_new_tokens=20)
+    custom_prompts = {
+        "t_sb": (EOD_ID, *([5] * 20)),           # 21 + (max_sl - 40) = max_sl - 19 <= max_sl
+        "t_ls": (EOD_ID, *([6] * (max_sl - 30))),  # (max_sl - 29) + 20 = max_sl - 9 <= max_sl, combined > max_sl!
+    }
+    seen_calls: list[tuple[int, list[int] | None]] = []
+
+    def _cap_spy(
+        prompt_ids: list[tuple[int, ...]],
+        *,
+        max_new_tokens: int,
+        group_size: int = 1,
+        seeds: list[int] | None = None,
+        **kwargs: object,
+    ) -> ActionBatch:
+        _ = (max_new_tokens, kwargs)
+        assert max(len(p) for p in prompt_ids) + max_new_tokens <= model.cfg.max_seq_len
+        seen_calls.append((len(prompt_ids), None if seeds is None else list(seeds)))
+        n_rows = len(prompt_ids) * group_size
+        return ActionBatch(
+            prompt_ids=tuple(tuple(p) for p in prompt_ids for _ in range(group_size)),
+            action_ids=tuple((IM_END_ID,) for _ in range(n_rows)),
+            behavior_log_probs=tuple((-0.5,) for _ in range(n_rows)),
+            stop_reasons=tuple("im_end" for _ in range(n_rows)),
+            group_indices=tuple(i for i in range(len(prompt_ids)) for _ in range(group_size)),
+        )
+
+    monkeypatch.setattr(session, "sample_actions", _cap_spy)
+    _ = collect(
+        session,
+        [short_big, long_small],
+        group_size=2,
+        policy_version=3,
+        tok=tok,
+        byte_table=bt,
+        verifier=lambda _t, _a, _w: (1.0, None),
+        global_group_ids=[10, 20],
+        seed=500,
+        task_seed_offsets=[0, 31],
+        prompt_ids_by_task=custom_prompts,
+    )
+    assert [c[0] for c in seen_calls] == [1, 1]
+    assert seen_calls[0][1] == [500 + 0 + 10 * 1009 + 3 * 100_003 + s for s in range(2)]
+    assert seen_calls[1][1] == [500 + 31 + 20 * 1009 + 3 * 100_003 + s for s in range(2)]
+    with pytest.raises(ValueError, match="task_seed_offsets"):
+        _ = collect(
+            session,
+            [short_big],
+            group_size=1,
+            policy_version=0,
+            tok=tok,
+            byte_table=bt,
+            verifier=lambda _t, _a, _w: (1.0, None),
+            task_seed_offsets=[0, 31],
+        )
+
+    # 3. Batched multi-turn continuations across BOTH surviving samples + concurrent out-of-order `run_python` sandbox!
+    py_task = replace(make_python_tool_task(77, split="train"), max_new_tokens=32)
+
+    def _turn_ids(content: str = "", calls: tuple[ToolCall, ...] = ()) -> tuple[int, ...]:
+        out: list[int] = []
+        if content:
+            out.extend(encode_literal(tok, content))
+        for c in calls:
+            out.append(TOOL_CALL_OPEN_ID)
+            out.extend(encode_literal(tok, canonical_json({"id": c.id, "name": c.name, "arguments": c.arguments})))
+            out.append(TOOL_CALL_CLOSE_ID)
+        out.append(IM_END_ID)
+        return tuple(out)
+
+    py_call0 = _turn_ids(calls=(ToolCall("p0", "run_python", {"code": "print(1)"}),))
+    py_call1 = _turn_ids(calls=(ToolCall("p1", "run_python", {"code": "print(2)"}),))
+    py_final = _turn_ids(content=f"Answer: {py_task.private_key['expected_answer']}")
+
+    barrier_ev = threading.Barrier(2, timeout=5.0)
+    concurrent_hits = 0
+    hit_lock = threading.Lock()
+
+    class _ConcurrentFakeBackend:
+        def run(self, payload_bytes: bytes, *, timeout_s: float) -> SandboxRawResult:
+            nonlocal concurrent_hits
+            _ = timeout_s
+            req = cast("dict[str, object]", json.loads(payload_bytes.decode("utf-8")))
+            nonce = str(req["nonce"])
+            # Prove BOTH trajectories hit the sandbox concurrently!
+            _ = barrier_ev.wait()
+            with hit_lock:
+                concurrent_hits += 1
+            body = json.dumps({"nonce": nonce, "status": "ok", "stdout": "42\n", "stderr": "", "truncated": False})
+            return SandboxRawResult(exit_code=0, stdout=f"ARO_HANDSHAKE:{nonce}\n{body}".encode(), stderr=b"")
+
+    mt_call_shapes: list[tuple[int, int, list[int] | None]] = []
+
+    def _batched_mt_sample(
+        prompt_ids: list[tuple[int, ...]],
+        *,
+        max_new_tokens: int,
+        group_size: int = 1,
+        seeds: list[int] | None = None,
+        **kwargs: object,
+    ) -> ActionBatch:
+        _ = (max_new_tokens, kwargs)
+        mt_call_shapes.append((len(prompt_ids), group_size, None if seeds is None else list(seeds)))
+        if len(mt_call_shapes) == 1:
+            acts = (py_call0, py_call1)
+        else:
+            acts = (py_final, py_final)
+        return ActionBatch(
+            prompt_ids=tuple(tuple(p) for p in prompt_ids for _ in range(group_size)),
+            action_ids=acts,
+            behavior_log_probs=tuple(tuple(-0.2 for _ in a) for a in acts),
+            stop_reasons=("im_end", "im_end"),
+            group_indices=(0, 0) if group_size == 2 else (0, 1),
+        )
+
+    monkeypatch.setattr(session, "sample_actions", _batched_mt_sample)
+    rb_mt = collect(
+        session,
+        [py_task],
+        group_size=2,
+        policy_version=0,
+        tok=tok,
+        byte_table=bt,
+        verifier=lambda _t, _a, _w: (1.0, None),
+        sandbox_backend=_ConcurrentFakeBackend(),
+        seed=42,
+    )
+    # Turn 0 ran (1 prompt x group_size=2), Turn 1 batched BOTH surviving trajectories in ONE (2 prompts x group_size=1) call!
+    assert [(n_p, g) for n_p, g, _ in mt_call_shapes] == [(1, 2), (2, 1)]
+    assert mt_call_shapes[1][2] == [s + 17 for s in (mt_call_shapes[0][2] or [])]
+    assert concurrent_hits == 2
+    assert [tr.num_turns for tr in rb_mt.trajectories] == [2, 2]
+    assert all(tr.reward == pytest.approx(1.0) for tr in rb_mt.trajectories)
+
+    # 4. SandboxInfraError from concurrent run_python propagates unchanged!
+    class _BrokenBackend:
+        def run(self, payload_bytes: bytes, *, timeout_s: float) -> SandboxRawResult:
+            _ = (payload_bytes, timeout_s)
+            return SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error="boom")
+
+    mt_call_shapes.clear()
+    with pytest.raises(SandboxInfraError, match="boom"):
+        _ = collect(
+            session,
+            [py_task],
+            group_size=2,
+            policy_version=0,
+            tok=tok,
+            byte_table=bt,
+            verifier=lambda _t, _a, _w: (1.0, None),
+            sandbox_backend=_BrokenBackend(),
+            seed=42,
+        )
+
+    # 5. Deadline expiring before continuation turn cleanly returns truncated_by_deadline=True!
+    mt_call_shapes.clear()
+    rb_trunc = collect(
+        session,
+        [py_task],
+        group_size=2,
+        policy_version=0,
+        tok=tok,
+        byte_table=bt,
+        verifier=lambda _t, _a, _w: (1.0, None),
+        sandbox_backend=_ConcurrentFakeBackend(),
+        seed=42,
+        stop_deadline_unix=0.0,
+    )
+    assert rb_trunc.truncated_by_deadline is True
+    assert rb_trunc.trajectories == ()

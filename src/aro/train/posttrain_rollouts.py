@@ -31,11 +31,12 @@ from aro.train.posttrain_sandbox import SandboxInfraError, execute_python_script
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from concurrent.futures import Future
 
     from tokenizers import Tokenizer
 
     from aro.data.posttrain_tasks import Task, ToolWorldState
-    from aro.inference import StaticInferenceSession
+    from aro.inference import ActionBatch, StaticInferenceSession
     from aro.train.posttrain_sandbox import SandboxBackend
 
 __all__ = [
@@ -150,16 +151,44 @@ def shard_global_minibatches(
             mb_global[toggle % 2].append(item)
             toggle += 1
 
+    tool_counts = [0] * world_size
+    code_counts = [0] * world_size
+    loads = [0] * world_size
+
     def _assign_half(half: list[tuple[int, Task]]) -> list[tuple[int, Task]]:
         per_rank = len(half) // world_size
-        loads = [0] * world_size
         counts = [0] * world_size
         assigned: list[list[tuple[int, Task]]] = [[] for _ in range(world_size)]
-        for orig_idx, task in sorted(half, key=lambda it: (-it[1].max_new_tokens, it[0])):
+        ranked = sorted(
+            half,
+            key=lambda it: (
+                -int(it[1].domain == "tools"),
+                -int(it[1].domain == "code"),
+                -(it[1].max_new_tokens * (4 if it[1].domain == "tools" else 1)),
+                it[0],
+            ),
+        )
+        for orig_idx, task in ranked:
+            is_tool = task.domain == "tools"
+            is_code = task.domain == "code"
+            est_work = task.max_new_tokens * (4 if is_tool else 1)
             eligible = [r for r in range(world_size) if counts[r] < per_rank]
-            target_r = min(eligible, key=lambda r: (loads[r], counts[r], r))
+            target_r = min(
+                eligible,
+                key=lambda r: (
+                    tool_counts[r] if is_tool else 0,
+                    code_counts[r] if is_code else 0,
+                    loads[r],
+                    counts[r],
+                    r,
+                ),
+            )
             assigned[target_r].append((orig_idx, task))
-            loads[target_r] += task.max_new_tokens
+            if is_tool:
+                tool_counts[target_r] += 1
+            if is_code:
+                code_counts[target_r] += 1
+            loads[target_r] += est_work
             counts[target_r] += 1
         return sorted(assigned[rank], key=operator.itemgetter(0))
 
@@ -269,123 +298,480 @@ class _PendingTrajectory:
     preset_result: tuple[float, str | None] | None = None
 
 
-def _finish_multiturn_sample_turns(  # noqa: PLR0913, PLR0914, PLR0915
-    session: StaticInferenceSession,
-    task: Task,
-    *,
-    group_id: int,
-    base_prompt: tuple[int, ...],
-    world_init: ToolWorldState | None,
-    sandbox_backend: SandboxBackend | None,
-    act0: tuple[int, ...],
-    lps0: tuple[float, ...],
-    stop_r: str,
-    eff_max_turns: int,
-    cum_budget: int,
-    sample_seed: int,
-    byte_table: Sequence[bytes],
-    tok: Tokenizer,
-    stop_deadline_unix: float | None,
-) -> _PendingTrajectory | None:
-    is_python_tool = world_init is None
-    world_state = world_init
-    hist_ids: list[int] = [*base_prompt, *act0]
-    hist_mask: list[bool] = [*([False] * len(base_prompt)), *([True] * len(act0))]
-    hist_lps: list[float] = [*([0.0] * len(base_prompt)), *lps0]
-    last_act: tuple[int, ...] = act0
-    turns_taken = 1
-    actions_used = len(act0)
+_MAX_BATCH_TRAJECTORIES = 32
+
+
+@dataclass(slots=True)
+class _LiveMultiTurn:
+    local_i: int
+    sample_idx: int
+    task: Task
+    group_id: int
+    is_python_tool: bool
+    world_state: ToolWorldState | None
+    used_py_call_ids: set[str]
+    hist_ids: list[int]
+    hist_mask: list[bool]
+    hist_lps: list[float]
+    last_act: tuple[int, ...]
+    stop_reason: str
+    turns_taken: int
+    actions_used: int
+    eff_max_turns: int
+    cum_budget: int
+    sample_seed: int
     tool_err: str | None = None
-    used_py_call_ids: set[str] = set()
 
-    def _step_turn(
-        act_ids: tuple[int, ...], *, allow_more_calls: bool
-    ) -> tuple[tuple[int, ...] | None, str | None, bool]:
-        nonlocal world_state
-        if is_python_tool:
-            assert sandbox_backend is not None  # noqa: S101
-            return step_python_tool_turn(
-                act_ids,
-                byte_table,
-                tok,
-                backend=sandbox_backend,
-                used_call_ids=used_py_call_ids,
-                allow_tool_calls=allow_more_calls,
-            )
-        assert world_state is not None  # noqa: S101
-        world_state, h_ids, err, done_flag = step_tool_world_turn(
-            world_state,
-            act_ids,
-            byte_table,
-            tok,
-            allow_tool_calls=allow_more_calls,
+    def to_pending(self) -> _PendingTrajectory:
+        preset: tuple[float, str | None] | None = None
+        if self.stop_reason == "eod_error":
+            preset = (0.0, "premature_eod")
+        elif self.tool_err is not None:
+            preset = (0.0, self.tool_err)
+        elif self.is_python_tool and not self.used_py_call_ids:
+            preset = (0.0, "missing_python_tool_call")
+        return _PendingTrajectory(
+            task=self.task,
+            group_id=self.group_id,
+            full_ids=tuple(self.hist_ids),
+            action_mask=tuple(self.hist_mask),
+            behavior_log_probs=tuple(self.hist_lps),
+            stop_reason=self.stop_reason,
+            num_turns=self.turns_taken,
+            last_act=self.last_act,
+            world_state=self.world_state,
+            preset_result=preset,
         )
-        return h_ids, err, done_flag
 
-    if stop_r == "im_end":
-        host_ids, tool_err, done = _step_turn(act0, allow_more_calls=eff_max_turns > 1)
-        if not done and host_ids is not None and len(hist_ids) + len(host_ids) < session.model.cfg.max_seq_len:
-            hist_ids.extend(host_ids)
-            hist_mask.extend([False] * len(host_ids))
-            hist_lps.extend([0.0] * len(host_ids))
-            for turn_idx in range(1, eff_max_turns):
-                if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-                    return None
-                rem_ctx = session.model.cfg.max_seq_len - len(hist_ids)
-                rem_act = cum_budget - actions_used
-                step_budget = min(task.max_new_tokens, rem_ctx, rem_act)
-                if step_budget <= 0:
-                    stop_r = "max_tokens"
-                    break
-                act_batch = session.sample_actions(
-                    [hist_ids],
-                    max_new_tokens=step_budget,
-                    group_size=1,
-                    temperature=1.0,
-                    top_k=0,
-                    im_end_token_id=IM_END_ID,
-                    seeds=[sample_seed + turn_idx * 17],
-                )
-                act = act_batch.action_ids[0]
-                lps = act_batch.behavior_log_probs[0]
-                stop_r = act_batch.stop_reasons[0]
-                last_act = act
-                turns_taken += 1
-                actions_used += len(act)
-                hist_ids.extend(act)
-                hist_mask.extend([True] * len(act))
-                hist_lps.extend(lps)
-                if stop_r != "im_end":
-                    break
-                host_ids, tool_err, done = _step_turn(act, allow_more_calls=(turn_idx + 1) < eff_max_turns)
-                if done or host_ids is None or len(hist_ids) + len(host_ids) >= session.model.cfg.max_seq_len:
-                    break
-                hist_ids.extend(host_ids)
-                hist_mask.extend([False] * len(host_ids))
-                hist_lps.extend([0.0] * len(host_ids))
 
-    preset: tuple[float, str | None] | None = None
-    if stop_r == "eod_error":
-        preset = (0.0, "premature_eod")
-    elif tool_err is not None:
-        preset = (0.0, tool_err)
-    elif is_python_tool and not used_py_call_ids:
-        preset = (0.0, "missing_python_tool_call")
-    return _PendingTrajectory(
-        task=task,
-        group_id=group_id,
-        full_ids=tuple(hist_ids),
-        action_mask=tuple(hist_mask),
-        behavior_log_probs=tuple(hist_lps),
-        stop_reason=stop_r,
-        num_turns=turns_taken,
-        last_act=last_act,
-        world_state=world_state,
-        preset_result=preset,
+def _chunk_by_capacity[T](  # noqa: PLR0913
+    items: Sequence[T],
+    *,
+    prompt_len_fn: Callable[[T], int],
+    budget_fn: Callable[[T], int],
+    rows_per_item: int,
+    max_seq_len: int,
+    max_rows: int = _MAX_BATCH_TRAJECTORIES,
+) -> list[list[T]]:
+    """Pack items into rectangular capacity-safe chunks (`max_prompt + max_budget <= max_seq_len`, rows <= max_rows)."""
+    chunks: list[list[T]] = []
+    chunk_meta: list[tuple[int, int, int]] = []  # (rows, max_prompt, max_budget)
+    for item in items:
+        p_len = prompt_len_fn(item)
+        bud = budget_fn(item)
+        placed = False
+        for idx, (cur_rows, cur_p, cur_b) in enumerate(chunk_meta):
+            new_rows = cur_rows + rows_per_item
+            new_p = max(cur_p, p_len)
+            new_b = max(cur_b, bud)
+            if new_rows <= max_rows and new_p + new_b <= max_seq_len:
+                chunks[idx].append(item)
+                chunk_meta[idx] = (new_rows, new_p, new_b)
+                placed = True
+                break
+        if not placed:
+            chunks.append([item])
+            chunk_meta.append((rows_per_item, p_len, bud))
+    return chunks
+
+
+def _call_sample_actions(
+    session: StaticInferenceSession,
+    prompts: Sequence[Sequence[int]],
+    budgets: Sequence[int],
+    *,
+    group_size: int,
+    seeds: Sequence[int],
+) -> ActionBatch:
+    if len(set(budgets)) == 1:
+        return session.sample_actions(
+            prompts,
+            max_new_tokens=budgets[0],
+            group_size=group_size,
+            temperature=1.0,
+            top_k=0,
+            im_end_token_id=IM_END_ID,
+            seeds=seeds,
+        )
+    return session.sample_actions(
+        prompts,
+        max_new_tokens=max(budgets),
+        group_size=group_size,
+        temperature=1.0,
+        top_k=0,
+        im_end_token_id=IM_END_ID,
+        seeds=seeds,
+        max_new_tokens_per_prompt=budgets,
     )
 
 
-def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+def _step_multiturn_round(  # noqa: PLR0913
+    active: list[_LiveMultiTurn],
+    *,
+    pool: ThreadPoolExecutor,
+    byte_table: Sequence[bytes],
+    tok: Tokenizer,
+    sandbox_backend: SandboxBackend | None,
+    max_seq_len: int,
+    finalize_fn: Callable[[_LiveMultiTurn], None],
+) -> list[tuple[_LiveMultiTurn, int]]:
+    """Step all active multi-turn environments (parallel `run_python` sandboxes) and return surviving `(live, budget)`."""
+    py_futs: dict[int, Future[tuple[tuple[int, ...] | None, str | None, bool]]] = {}
+    world_steps: dict[int, tuple[tuple[int, ...] | None, str | None, bool]] = {}
+    for idx, live in enumerate(active):
+        allow_more = live.turns_taken < live.eff_max_turns
+        if live.is_python_tool:
+            assert sandbox_backend is not None  # noqa: S101
+            py_futs[idx] = pool.submit(
+                step_python_tool_turn,
+                live.last_act,
+                byte_table,
+                tok,
+                backend=sandbox_backend,
+                used_call_ids=live.used_py_call_ids,
+                allow_tool_calls=allow_more,
+            )
+        else:
+            assert live.world_state is not None  # noqa: S101
+            next_world, h_ids, err, done_flag = step_tool_world_turn(
+                live.world_state,
+                live.last_act,
+                byte_table,
+                tok,
+                allow_tool_calls=allow_more,
+            )
+            live.world_state = next_world
+            world_steps[idx] = (h_ids, err, done_flag)
+
+    next_round: list[tuple[_LiveMultiTurn, int]] = []
+    for idx, live in enumerate(active):
+        host_ids, tool_err, done = py_futs[idx].result() if idx in py_futs else world_steps[idx]
+        live.tool_err = tool_err
+        if done or host_ids is None or len(live.hist_ids) + len(host_ids) >= max_seq_len:
+            finalize_fn(live)
+            continue
+        live.hist_ids.extend(host_ids)
+        live.hist_mask.extend([False] * len(host_ids))
+        live.hist_lps.extend([0.0] * len(host_ids))
+        rem_ctx = max_seq_len - len(live.hist_ids)
+        rem_act = live.cum_budget - live.actions_used
+        step_budget = min(live.task.max_new_tokens, rem_ctx, rem_act)
+        if step_budget <= 0:
+            live.stop_reason = "max_tokens"
+            finalize_fn(live)
+            continue
+        next_round.append((live, step_budget))
+    return next_round
+
+
+def _run_multiturn_continuations(  # noqa: PLR0913
+    session: StaticInferenceSession,
+    active: list[_LiveMultiTurn],
+    *,
+    pool: ThreadPoolExecutor,
+    byte_table: Sequence[bytes],
+    tok: Tokenizer,
+    sandbox_backend: SandboxBackend | None,
+    max_seq_len: int,
+    stop_deadline_unix: float | None,
+    finalize_fn: Callable[[_LiveMultiTurn], None],
+) -> bool:
+    """Run lockstep batched multi-turn environment steps & continuations; returns True if deadline truncated."""
+    while active:
+        next_round = _step_multiturn_round(
+            active,
+            pool=pool,
+            byte_table=byte_table,
+            tok=tok,
+            sandbox_backend=sandbox_backend,
+            max_seq_len=max_seq_len,
+            finalize_fn=finalize_fn,
+        )
+        if not next_round:
+            return False
+        cont_chunks = _chunk_by_capacity(
+            next_round,
+            prompt_len_fn=lambda it: len(it[0].hist_ids),
+            budget_fn=operator.itemgetter(1),
+            rows_per_item=1,
+            max_seq_len=max_seq_len,
+        )
+        next_active: list[_LiveMultiTurn] = []
+        for chunk in cont_chunks:
+            if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                return True
+            act_batch = _call_sample_actions(
+                session,
+                [live.hist_ids for live, _ in chunk],
+                [bud for _, bud in chunk],
+                group_size=1,
+                seeds=[live.sample_seed + live.turns_taken * 17 for live, _ in chunk],
+            )
+            for c_idx, (live, _bud) in enumerate(chunk):
+                act = act_batch.action_ids[c_idx]
+                lps = act_batch.behavior_log_probs[c_idx]
+                stop_r = act_batch.stop_reasons[c_idx]
+                live.last_act = act
+                live.stop_reason = stop_r
+                live.turns_taken += 1
+                live.actions_used += len(act)
+                live.hist_ids.extend(act)
+                live.hist_mask.extend([True] * len(act))
+                live.hist_lps.extend(lps)
+                if stop_r == "im_end":
+                    next_active.append(live)
+                else:
+                    finalize_fn(live)
+        active = next_active
+    return False
+
+
+def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+    session: StaticInferenceSession,
+    tasks: Sequence[Task],
+    *,
+    pool: ThreadPoolExecutor,
+    group_size: int,
+    policy_version: int,
+    tok: Tokenizer,
+    byte_table: Sequence[bytes],
+    verifier: Callable[[Task, tuple[int, ...], ToolWorldState | None], tuple[float, str | None]],
+    worlds: dict[str, ToolWorldState],
+    sandbox_backend: SandboxBackend | None,
+    global_group_ids: Sequence[int] | None,
+    seed: int,
+    task_seed_offsets: Sequence[int] | None,
+    cumulative_action_budget: int | None,
+    stop_deadline_unix: float | None,
+    prompt_ids_by_task: Mapping[str, tuple[int, ...]] | None,
+) -> RolloutBatch:
+    max_seq_len = session.model.cfg.max_seq_len
+    pending_slots: list[list[_PendingTrajectory | None]] = [
+        [None] * group_size for _ in range(len(tasks))
+    ]
+    verify_futs: dict[tuple[int, int], Future[tuple[float, str | None]]] = {}
+
+    def _record_pending(local_i: int, s_idx: int, pend: _PendingTrajectory) -> None:
+        pending_slots[local_i][s_idx] = pend
+        if pend.preset_result is None:
+            verify_futs[(local_i, s_idx)] = pool.submit(
+                verifier, pend.task, pend.last_act, pend.world_state
+            )
+
+    def _finalize_live(live: _LiveMultiTurn) -> None:
+        _record_pending(live.local_i, live.sample_idx, live.to_pending())
+
+    # Prepare per-task prompts and exact per-trajectory seeds upfront.
+    prepared: list[tuple[int, Task, int, tuple[int, ...], list[int]]] = []
+    for local_i, task in enumerate(tasks):
+        g_idx = local_i if global_group_ids is None else global_group_ids[local_i]
+        seed_off = 0 if task_seed_offsets is None else task_seed_offsets[local_i]
+        if prompt_ids_by_task is not None and task.task_id in prompt_ids_by_task:
+            base_prompt = prompt_ids_by_task[task.task_id]
+        else:
+            base_prompt = (EOD_ID, *render_generation_prefix(tok, task.prompt_turns))
+        seeds = [seed + seed_off + g_idx * 1009 + policy_version * 100_003 + s for s in range(group_size)]
+        prepared.append((local_i, task, g_idx, base_prompt, seeds))
+
+    single_items: list[tuple[int, Task, int, tuple[int, ...], list[int]]] = []
+    tool_items: list[tuple[int, Task, int, tuple[int, ...], list[int]]] = []
+    for item in prepared:
+        if item[1].task_id in worlds or item[1].private_key.get("tool_kind") == "python_repl":
+            tool_items.append(item)
+        else:
+            single_items.append(item)
+
+    # 1. Batch capacity-compatible single-turn tasks and submit verification immediately so
+    #    single-turn code sandboxes overlap with multi-turn GPU rollouts!
+    single_chunks = _chunk_by_capacity(
+        single_items,
+        prompt_len_fn=lambda it: len(it[3]),
+        budget_fn=lambda it: it[1].max_new_tokens,
+        rows_per_item=group_size,
+        max_seq_len=max_seq_len,
+    )
+    for chunk in single_chunks:
+        if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+            return RolloutBatch(policy_version=policy_version, trajectories=(), truncated_by_deadline=True)
+        batch = _call_sample_actions(
+            session,
+            [it[3] for it in chunk],
+            [it[1].max_new_tokens for it in chunk],
+            group_size=group_size,
+            seeds=[s for it in chunk for s in it[4]],
+        )
+        for c_idx, (local_i, task, g_idx, base_prompt, _seeds) in enumerate(chunk):
+            row_base = c_idx * group_size
+            for s_idx in range(group_size):
+                row = row_base + s_idx
+                act = batch.action_ids[row]
+                lps = batch.behavior_log_probs[row]
+                stop_r = batch.stop_reasons[row]
+                preset = (0.0, "premature_eod") if stop_r == "eod_error" else None
+                _record_pending(
+                    local_i,
+                    s_idx,
+                    _PendingTrajectory(
+                        task=task,
+                        group_id=g_idx,
+                        full_ids=(*base_prompt, *act),
+                        action_mask=(*([False] * len(base_prompt)), *([True] * len(act))),
+                        behavior_log_probs=(*([0.0] * len(base_prompt)), *lps),
+                        stop_reason=stop_r,
+                        num_turns=1,
+                        last_act=act,
+                        world_state=None,
+                        preset_result=preset,
+                    ),
+                )
+
+    # 2. Multi-turn stateful tool worlds & `run_python`: batch Turn-0 + lockstep continuations!
+    turn0_ready: list[tuple[int, Task, int, tuple[int, ...], list[int], bool, ToolWorldState | None, int, int, int]] = []
+    for local_i, task, g_idx, base_prompt, seeds in tool_items:
+        is_python_tool = task.private_key.get("tool_kind") == "python_repl"
+        world_init = None if is_python_tool else worlds[task.task_id]
+        if is_python_tool and sandbox_backend is None:
+            raise ValueError(f"python_repl task {task.task_id!r} requires sandbox_backend")
+        eff_max_turns = (PYTHON_TOOL_MAX_TURNS + 1) if is_python_tool else (world_init.max_turns + 1)  # pyright: ignore[reportOptionalMemberAccess]
+        cum_budget = (
+            cumulative_action_budget
+            if cumulative_action_budget is not None
+            else task.max_new_tokens * eff_max_turns
+        )
+        turn0_budget = min(task.max_new_tokens, max_seq_len - len(base_prompt), cum_budget)
+        if turn0_budget <= 0:
+            for s_idx in range(group_size):
+                _record_pending(
+                    local_i,
+                    s_idx,
+                    _PendingTrajectory(
+                        task=task,
+                        group_id=g_idx,
+                        full_ids=base_prompt,
+                        action_mask=tuple([False] * len(base_prompt)),
+                        behavior_log_probs=tuple([0.0] * len(base_prompt)),
+                        stop_reason="max_tokens",
+                        num_turns=0,
+                        last_act=(),
+                        world_state=world_init,
+                    ),
+                )
+            continue
+        turn0_ready.append(
+            (
+                local_i,
+                task,
+                g_idx,
+                base_prompt,
+                seeds,
+                is_python_tool,
+                world_init,
+                eff_max_turns,
+                cum_budget,
+                turn0_budget,
+            )
+        )
+
+    active: list[_LiveMultiTurn] = []
+    turn0_chunks = _chunk_by_capacity(
+        turn0_ready,
+        prompt_len_fn=lambda it: len(it[3]),
+        budget_fn=operator.itemgetter(9),
+        rows_per_item=group_size,
+        max_seq_len=max_seq_len,
+    )
+    for chunk in turn0_chunks:
+        if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+            return RolloutBatch(policy_version=policy_version, trajectories=(), truncated_by_deadline=True)
+        turn0_batch = _call_sample_actions(
+            session,
+            [it[3] for it in chunk],
+            [it[9] for it in chunk],
+            group_size=group_size,
+            seeds=[s for it in chunk for s in it[4]],
+        )
+        for c_idx, (
+            local_i,
+            task,
+            g_idx,
+            base_prompt,
+            seeds,
+            is_python_tool,
+            world_init,
+            eff_max_turns,
+            cum_budget,
+            _turn0_budget,
+        ) in enumerate(chunk):
+            row_base = c_idx * group_size
+            for s_idx in range(group_size):
+                row = row_base + s_idx
+                act0 = turn0_batch.action_ids[row]
+                lps0 = turn0_batch.behavior_log_probs[row]
+                stop_r = turn0_batch.stop_reasons[row]
+                live = _LiveMultiTurn(
+                    local_i=local_i,
+                    sample_idx=s_idx,
+                    task=task,
+                    group_id=g_idx,
+                    is_python_tool=is_python_tool,
+                    world_state=world_init,
+                    used_py_call_ids=set(),
+                    hist_ids=[*base_prompt, *act0],
+                    hist_mask=[*([False] * len(base_prompt)), *([True] * len(act0))],
+                    hist_lps=[*([0.0] * len(base_prompt)), *lps0],
+                    last_act=act0,
+                    stop_reason=stop_r,
+                    turns_taken=1,
+                    actions_used=len(act0),
+                    eff_max_turns=eff_max_turns,
+                    cum_budget=cum_budget,
+                    sample_seed=seeds[s_idx],
+                )
+                if stop_r == "im_end":
+                    active.append(live)
+                else:
+                    _finalize_live(live)
+
+    if _run_multiturn_continuations(
+        session,
+        active,
+        pool=pool,
+        byte_table=byte_table,
+        tok=tok,
+        sandbox_backend=sandbox_backend,
+        max_seq_len=max_seq_len,
+        stop_deadline_unix=stop_deadline_unix,
+        finalize_fn=_finalize_live,
+    ):
+        return RolloutBatch(policy_version=policy_version, trajectories=(), truncated_by_deadline=True)
+
+    trajectories_list: list[RolloutTrajectory] = []
+    for local_i, slot in enumerate(pending_slots):
+        for s_idx, pend in enumerate(slot):
+            assert pend is not None  # noqa: S101
+            if pend.preset_result is not None:
+                reward, fail_r = pend.preset_result
+            else:
+                reward, fail_r = verify_futs[(local_i, s_idx)].result()
+            trajectories_list.append(
+                RolloutTrajectory(
+                    task_id=pend.task.task_id,
+                    group_id=pend.group_id,
+                    domain=pend.task.domain,
+                    policy_version=policy_version,
+                    full_ids=pend.full_ids,
+                    action_mask=pend.action_mask,
+                    behavior_log_probs=pend.behavior_log_probs,
+                    reward=reward,
+                    stop_reason=pend.stop_reason,
+                    failure_reason=fail_r,
+                    num_turns=pend.num_turns,
+                )
+            )
+    return RolloutBatch(policy_version=policy_version, trajectories=tuple(trajectories_list))
+
+
+def collect(  # noqa: PLR0913
     session: StaticInferenceSession,
     tasks: Sequence[Task],
     *,
@@ -398,185 +784,41 @@ def collect(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     sandbox_backend: SandboxBackend | None = None,
     global_group_ids: Sequence[int] | None = None,
     seed: int = 42,
+    task_seed_offsets: Sequence[int] | None = None,
     cumulative_action_budget: int | None = None,
     stop_deadline_unix: float | None = None,
     prompt_ids_by_task: Mapping[str, tuple[int, ...]] | None = None,
 ) -> RolloutBatch:
-    """Collect `group_size` raw trajectories per task at T=1 full-support with shared Turn-0 prefill & parallel verification."""
+    """Collect `group_size` raw trajectories per task at T=1 full-support with batched multi-turn & parallel sandboxes."""
     if not tasks or group_size < 1:
         raise ValueError("collect requires non-empty tasks and positive group_size")
     if global_group_ids is not None and len(global_group_ids) != len(tasks):
         raise ValueError("global_group_ids length must match tasks")
+    if task_seed_offsets is not None and len(task_seed_offsets) != len(tasks):
+        raise ValueError("task_seed_offsets length must match tasks")
     worlds = {} if tool_worlds is None else tool_worlds
-    pending_slots: list[list[_PendingTrajectory]] = [[] for _ in range(len(tasks))]
+    pool = ThreadPoolExecutor(max_workers=_MAX_VERIFY_WORKERS)
     truncated = False
-
-    # Prepare per-task prompts and exact per-trajectory seeds upfront.
-    prepared: list[tuple[int, Task, int, tuple[int, ...], list[int]]] = []
-    for local_i, task in enumerate(tasks):
-        g_idx = local_i if global_group_ids is None else global_group_ids[local_i]
-        if prompt_ids_by_task is not None and task.task_id in prompt_ids_by_task:
-            base_prompt = prompt_ids_by_task[task.task_id]
-        else:
-            base_prompt = (EOD_ID, *render_generation_prefix(tok, task.prompt_turns))
-        seeds = [seed + g_idx * 1009 + policy_version * 100_003 + s for s in range(group_size)]
-        prepared.append((local_i, task, g_idx, base_prompt, seeds))
-
-    # Batch single-turn tasks grouped by `max_new_tokens` (up to 32 parallel trajectories per call).
-    single_groups: dict[int, list[tuple[int, Task, int, tuple[int, ...], list[int]]]] = {}
-    tool_items: list[tuple[int, Task, int, tuple[int, ...], list[int]]] = []
-    for item in prepared:
-        if item[1].task_id in worlds or item[1].private_key.get("tool_kind") == "python_repl":
-            tool_items.append(item)
-        else:
-            single_groups.setdefault(item[1].max_new_tokens, []).append(item)
-
-    max_prompts_per_call = max(1, 32 // group_size)
-    for m_tok, grp in single_groups.items():
-        for off in range(0, len(grp), max_prompts_per_call):
-            if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-                truncated = True
-                break
-            chunk = grp[off : off + max_prompts_per_call]
-            batch = session.sample_actions(
-                [it[3] for it in chunk],
-                max_new_tokens=m_tok,
-                group_size=group_size,
-                temperature=1.0,
-                top_k=0,
-                im_end_token_id=IM_END_ID,
-                seeds=[s for it in chunk for s in it[4]],
-            )
-            for c_idx, (local_i, task, g_idx, base_prompt, _seeds) in enumerate(chunk):
-                row_base = c_idx * group_size
-                for s_idx in range(group_size):
-                    row = row_base + s_idx
-                    act = batch.action_ids[row]
-                    lps = batch.behavior_log_probs[row]
-                    stop_r = batch.stop_reasons[row]
-                    preset = (0.0, "premature_eod") if stop_r == "eod_error" else None
-                    pending_slots[local_i].append(
-                        _PendingTrajectory(
-                            task=task,
-                            group_id=g_idx,
-                            full_ids=(*base_prompt, *act),
-                            action_mask=(*([False] * len(base_prompt)), *([True] * len(act))),
-                            behavior_log_probs=(*([0.0] * len(base_prompt)), *lps),
-                            stop_reason=stop_r,
-                            num_turns=1,
-                            last_act=act,
-                            world_state=None,
-                            preset_result=preset,
-                        )
-                    )
-        if truncated:
-            break
-
-    for local_i, task, g_idx, base_prompt, seeds in tool_items:
-        if truncated or (stop_deadline_unix is not None and time.time() >= stop_deadline_unix):
-            truncated = True
-            break
-
-        # Multi-turn stateful tool world or `run_python`: share Turn-0 prompt prefill across ALL `group_size` samples!
-        is_python_tool = task.private_key.get("tool_kind") == "python_repl"
-        world_init = None if is_python_tool else worlds[task.task_id]
-        if is_python_tool and sandbox_backend is None:
-            raise ValueError(f"python_repl task {task.task_id!r} requires sandbox_backend")
-        eff_max_turns = (PYTHON_TOOL_MAX_TURNS + 1) if is_python_tool else (world_init.max_turns + 1)  # pyright: ignore[reportOptionalMemberAccess]
-        cum_budget = (
-            cumulative_action_budget
-            if cumulative_action_budget is not None
-            else task.max_new_tokens * eff_max_turns
-        )
-        turn0_budget = min(task.max_new_tokens, session.model.cfg.max_seq_len - len(base_prompt), cum_budget)
-        if turn0_budget <= 0:
-            for _ in range(group_size):
-                pending_slots[local_i].append(
-                    _PendingTrajectory(
-                        task=task,
-                        group_id=g_idx,
-                        full_ids=base_prompt,
-                        action_mask=tuple([False] * len(base_prompt)),
-                        behavior_log_probs=tuple([0.0] * len(base_prompt)),
-                        stop_reason="max_tokens",
-                        num_turns=0,
-                        last_act=(),
-                        world_state=world_init,
-                    )
-                )
-            continue
-
-        turn0_batch = session.sample_actions(
-            [base_prompt],
-            max_new_tokens=turn0_budget,
+    try:
+        res = _collect_in_pool(
+            session,
+            tasks,
+            pool=pool,
             group_size=group_size,
-            temperature=1.0,
-            top_k=0,
-            im_end_token_id=IM_END_ID,
-            seeds=seeds,
-        )
-        for s_idx in range(group_size):
-            pend_traj = _finish_multiturn_sample_turns(
-                session,
-                task,
-                group_id=g_idx,
-                base_prompt=base_prompt,
-                world_init=world_init,
-                sandbox_backend=sandbox_backend,
-                act0=turn0_batch.action_ids[s_idx],
-                lps0=turn0_batch.behavior_log_probs[s_idx],
-                stop_r=turn0_batch.stop_reasons[s_idx],
-                eff_max_turns=eff_max_turns,
-                cum_budget=cum_budget,
-                sample_seed=seeds[s_idx],
-                byte_table=byte_table,
-                tok=tok,
-                stop_deadline_unix=stop_deadline_unix,
-            )
-            if pend_traj is None:
-                truncated = True
-                break
-            pending_slots[local_i].append(pend_traj)
-        if truncated:
-            break
-
-    pending = [traj for slot in pending_slots for traj in slot]
-
-    if truncated:
-        return RolloutBatch(policy_version=policy_version, trajectories=(), truncated_by_deadline=True)
-
-    # Parallelize verification (especially code sandboxes) across trajectories preserving exact order!
-    verify_indices = [i for i, p in enumerate(pending) if p.preset_result is None]
-    results: list[tuple[float, str | None]] = [
-        p.preset_result if p.preset_result is not None else (0.0, None) for p in pending
-    ]
-    if len(verify_indices) > 1:
-        with ThreadPoolExecutor(max_workers=min(_MAX_VERIFY_WORKERS, len(verify_indices))) as pool:
-            futs = [
-                (i, pool.submit(verifier, pending[i].task, pending[i].last_act, pending[i].world_state))
-                for i in verify_indices
-            ]
-            for i, fut in futs:
-                results[i] = fut.result()
-    else:
-        for i in verify_indices:
-            p = pending[i]
-            results[i] = verifier(p.task, p.last_act, p.world_state)
-
-    trajectories = tuple(
-        RolloutTrajectory(
-            task_id=p.task.task_id,
-            group_id=p.group_id,
-            domain=p.task.domain,
             policy_version=policy_version,
-            full_ids=p.full_ids,
-            action_mask=p.action_mask,
-            behavior_log_probs=p.behavior_log_probs,
-            reward=results[i][0],
-            stop_reason=p.stop_reason,
-            failure_reason=results[i][1],
-            num_turns=p.num_turns,
+            tok=tok,
+            byte_table=byte_table,
+            verifier=verifier,
+            worlds=worlds,
+            sandbox_backend=sandbox_backend,
+            global_group_ids=global_group_ids,
+            seed=seed,
+            task_seed_offsets=task_seed_offsets,
+            cumulative_action_budget=cumulative_action_budget,
+            stop_deadline_unix=stop_deadline_unix,
+            prompt_ids_by_task=prompt_ids_by_task,
         )
-        for i, p in enumerate(pending)
-    )
-    return RolloutBatch(policy_version=policy_version, trajectories=trajectories)
+        truncated = res.truncated_by_deadline
+        return res
+    finally:
+        pool.shutdown(wait=not truncated, cancel_futures=truncated)

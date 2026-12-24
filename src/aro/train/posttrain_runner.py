@@ -814,8 +814,9 @@ def _validate_rollout_pair_before_update(  # noqa: PLR0913
     max_replay_ratio_err: float,
     chunk_size: int,
     replay_microbatch_size: int = 2,
-) -> None:
+) -> float:
     """Validate BOTH minibatches' policy version, finite scores, and microbatched frozen replay ratio before stepping."""
+    worst_err = 0.0
     for mb in (mb1, mb2):
         if mb.policy_version != expected_policy_version:
             raise ValueError(
@@ -834,6 +835,8 @@ def _validate_rollout_pair_before_update(  # noqa: PLR0913
                 raise ValueError(
                     f"Frozen-policy replay ratio error {max_err:.4e} exceeds limit {max_replay_ratio_err:.4e}"
                 )
+            worst_err = max(worst_err, max_err)
+    return worst_err
 
 
 def _local_group_signal_counts(mb: OnlineRolloutMinibatch) -> tuple[int, int]:
@@ -1034,6 +1037,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             stopped_reason = "wall_clock_deadline_reached"
             break
         policy_version = batch_idx
+        t_b0 = time.monotonic()
         pair = collect_pair_fn(batch_idx, policy_version)
         if pair is None:
             if step_idx > last_saved_step:
@@ -1042,8 +1046,9 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 _commit_rl_boundary(batch_idx, spend_dl)
             stopped_reason = "wall_clock_deadline_reached"
             break
+        t_col1 = time.monotonic()
         mb1, mb2 = pair
-        _validate_rollout_pair_before_update(
+        replay_ratio_err = _validate_rollout_pair_before_update(
             model,
             mb1,
             mb2,
@@ -1052,6 +1057,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             chunk_size=cfg.chunk_size,
             replay_microbatch_size=cfg.replay_microbatch_size,
         )
+        t_val1 = time.monotonic()
         g_tot1, g_mix1 = _local_group_signal_counts(mb1)
         g_tot2, g_mix2 = _local_group_signal_counts(mb2)
         g_vec = torch.tensor([float(g_tot1 + g_tot2), float(g_mix1 + g_mix2)], device=dev, dtype=torch.float64)
@@ -1130,6 +1136,11 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         elapsed_s = now_t - t_start
         spend_now = round(prior_spend + (elapsed_s / 3600.0) * cfg.hourly_usd_rate, 6)
         mixed_frac = sum(recent_mixed) / float(len(recent_mixed)) if recent_mixed else 1.0
+        peak_mem_gb = (
+            round(torch.cuda.max_memory_allocated(dev) / (1024.0**3), 2)
+            if dev.type == "cuda"  # pragma: no cover - CUDA telemetry
+            else 0.0
+        )
         if ctx.is_primary:
             record_interval(
                 rl_log_path,
@@ -1144,6 +1155,12 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     "loss": losses[-1] if losses else 0.0,
                     "clip_frac": last_clip_frac,
                     "sampled_kl": last_sampled_kl,
+                    "replay_ratio_err": replay_ratio_err,
+                    "collect_s": round(t_col1 - t_b0, 3),
+                    "validate_s": round(t_val1 - t_col1, 3),
+                    "replay_s": round(now_t - t_val1, 3),
+                    "batch_s": round(now_t - t_b0, 3),
+                    "peak_cuda_gb": peak_mem_gb,
                     "bad_second_mb_streak": bad_second_mb_streak,
                     "mixed_group_frac": mixed_frac,
                     "consumed_tokens": consumed,

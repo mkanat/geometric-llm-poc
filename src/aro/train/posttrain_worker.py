@@ -64,7 +64,7 @@ from aro.data.scaling_corpus import (
     token_utf8_byte_lengths,
 )
 from aro.geometry import prewarm_static_geometry_cache
-from aro.inference import StaticInferenceSession
+from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.kernels import fast_hopper_mode, hopper_fp8_mode
 from aro.nn_utils import backward_loss, highest_precision_scope, module_device
 from aro.train.distributed import (
@@ -105,6 +105,7 @@ from aro.train.posttrain_rewards import (
 )
 from aro.train.posttrain_rollouts import (
     PYTHON_TOOL_MAX_TURNS,
+    RolloutBatch,
     collect,
     shard_global_minibatches,
     step_python_tool_turn,
@@ -117,6 +118,7 @@ from aro.train.posttrain_runner import (
     StageRunConfig,
     build_posttrain_optimizer,
     build_reference_score_cache,
+    max_replay_ratio_error,
     run_stage,
     train_online,
 )
@@ -141,7 +143,7 @@ from aro.train.public_eval import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
     from tokenizers import Tokenizer
 
@@ -1017,6 +1019,76 @@ def _resolve_sandbox_backend(kind: str, *, allow_subprocess: bool = False) -> Sa
     raise ValueError(f"Unsupported sandbox_backend {kind!r}; expected 'modal'")
 
 
+def _collect_rl_pair(  # noqa: PLR0913
+    model: AROLanguageModel,
+    ctx: DistributedContext,
+    *,
+    batch_idx: int,
+    policy_version: int,
+    tok: Tokenizer,
+    byte_table: Sequence[bytes],
+    sandbox_backend: SandboxBackend,
+    prompts_per_batch: int,
+    group_size: int,
+    grounded_budget: int,
+    max_new_tokens: int,
+    seed: int,
+    exclusions: frozenset[str],
+    dev: torch.device,
+    compiled_decode_layers: Sequence[Callable[..., tuple[torch.Tensor, torch.Tensor]]] | None = None,
+    stop_deadline_unix: float | None = None,
+) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
+    """Collect both balanced RL minibatches in one batched rollout pass while preserving per-half seeds & padding."""
+    prompt_ids: dict[str, tuple[int, ...]] = {}
+    all_tasks, worlds = _make_rl_task_batch(
+        tok,
+        seed=seed,
+        batch_idx=batch_idx,
+        prompts_per_batch=prompts_per_batch,
+        grounded_budget=grounded_budget,
+        max_new_tokens=max_new_tokens,
+        model_max_seq_len=model.cfg.max_seq_len,
+        excluded_fingerprints=exclusions,
+        prompt_ids_out=prompt_ids,
+    )
+    mb1_pairs, mb2_pairs = shard_global_minibatches(all_tasks, world_size=ctx.world_size, rank=ctx.rank)
+    session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode_layers)
+    combined_pairs = [*mb1_pairs, *mb2_pairs]
+    local_tasks = [t for _, t in combined_pairs]
+    global_ids = [idx for idx, _ in combined_pairs]
+    seed_offsets = [0] * len(mb1_pairs) + [31] * len(mb2_pairs)
+    batch = collect(
+        session,
+        local_tasks,
+        group_size=group_size,
+        policy_version=policy_version,
+        tok=tok,
+        byte_table=byte_table,
+        verifier=lambda task, ids, world: score_task_ids(
+            task, ids, world, byte_table=byte_table, sandbox_backend=sandbox_backend
+        ),
+        tool_worlds=worlds,
+        sandbox_backend=sandbox_backend,
+        global_group_ids=global_ids,
+        seed=seed + batch_idx * 997,
+        task_seed_offsets=seed_offsets,
+        cumulative_action_budget=max_new_tokens,
+        stop_deadline_unix=stop_deadline_unix,
+        prompt_ids_by_task=prompt_ids,
+    )
+    any_trunc = bool(
+        allreduce_any_bool_(
+            torch.tensor(batch.truncated_by_deadline, device=dev, dtype=torch.bool), ctx
+        ).item()
+    )
+    if any_trunc:
+        return None
+    cut = len(mb1_pairs) * group_size
+    mb1 = RolloutBatch(policy_version, batch.trajectories[:cut]).to_single_minibatch()
+    mb2 = RolloutBatch(policy_version, batch.trajectories[cut:]).to_single_minibatch()
+    return mb1, mb2
+
+
 def _run_rl_stage(  # noqa: PLR0913, PLR0914
     model: AROLanguageModel,
     payload: dict[str, object],
@@ -1044,6 +1116,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     kl_coeff = float(str(payload.get("kl_coeff", 0.0)))
     seed = int(str(payload.get("seed", 42)))
     grounded_budget = int(str(payload.get("grounded_budget", 256)))
+    use_compile = bool(payload.get("use_compile", dev.type == "cuda"))
     bt = token_id_byte_table(tok)
     enforce_c8 = bool(payload.get("enforce_c8_contract", True))
     raw_backend = _resolve_sandbox_backend(
@@ -1053,6 +1126,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     if enforce_c8 and ctx.is_primary:
         qualify_sandbox_backend(metered_backend)
     exclusions = _load_build_exclusions(build_dir, manifest=manifest)
+    compiled_decode = compile_decode_layers(model) if use_compile else None
 
     ref_model: AROLanguageModel | None = None
     if kl_coeff > 0.0:
@@ -1064,53 +1138,24 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     def _collect_pair(
         batch_idx: int, policy_version: int
     ) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
-        prompt_ids: dict[str, tuple[int, ...]] = {}
-        all_tasks, worlds = _make_rl_task_batch(
-            tok,
-            seed=seed,
+        return _collect_rl_pair(
+            model,
+            ctx,
             batch_idx=batch_idx,
+            policy_version=policy_version,
+            tok=tok,
+            byte_table=bt,
+            sandbox_backend=metered_backend,
             prompts_per_batch=prompts_per_batch,
+            group_size=group_size,
             grounded_budget=grounded_budget,
             max_new_tokens=max_new_tokens,
-            model_max_seq_len=model.cfg.max_seq_len,
-            excluded_fingerprints=exclusions,
-            prompt_ids_out=prompt_ids,
+            seed=seed,
+            exclusions=exclusions,
+            dev=dev,
+            compiled_decode_layers=compiled_decode,
+            stop_deadline_unix=stop_deadline_unix,
         )
-        mb1_pairs, mb2_pairs = shard_global_minibatches(
-            all_tasks, world_size=ctx.world_size, rank=ctx.rank
-        )
-        session = StaticInferenceSession(model)
-        out_mbs: list[OnlineRolloutMinibatch] = []
-        for half_idx, pairs_slice in enumerate((mb1_pairs, mb2_pairs)):
-            local_tasks = [t for _, t in pairs_slice]
-            global_ids = [idx for idx, _ in pairs_slice]
-            batch = collect(
-                session,
-                local_tasks,
-                group_size=group_size,
-                policy_version=policy_version,
-                tok=tok,
-                byte_table=bt,
-                verifier=lambda task, ids, world: score_task_ids(
-                    task, ids, world, byte_table=bt, sandbox_backend=metered_backend
-                ),
-                tool_worlds=worlds,
-                sandbox_backend=metered_backend,
-                global_group_ids=global_ids,
-                seed=seed + batch_idx * 997 + half_idx * 31,
-                cumulative_action_budget=max_new_tokens,
-                stop_deadline_unix=stop_deadline_unix,
-                prompt_ids_by_task=prompt_ids,
-            )
-            any_trunc = bool(
-                allreduce_any_bool_(
-                    torch.tensor(batch.truncated_by_deadline, device=dev, dtype=torch.bool), ctx
-                ).item()
-            )
-            if any_trunc:
-                return None
-            out_mbs.append(batch.to_single_minibatch())
-        return out_mbs[0], out_mbs[1]
 
     rl_cfg = OnlineRlConfig(
         num_rollout_batches=num_batches,
@@ -1145,6 +1190,180 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     out = asdict(res)
     out["sandbox_spend_usd"] = _global_sandbox_spend_usd(metered_backend, ctx, dev)
     return out
+
+
+def _run_cuda_rl_calibration_probe(  # noqa: PLR0913, PLR0914
+    rl_probe_model: AROLanguageModel,
+    payload: dict[str, object],
+    ctx: DistributedContext,
+    *,
+    tok: Tokenizer,
+    bt: Sequence[bytes],
+    metered_sb: _MeteredSandboxBackend,
+    build_dir: Path,
+    manifest: PostTrainManifest,
+    cal_rl_cap: int,
+    cal_chunk_size: int,
+    cal_rl_batches: int,
+    dev: torch.device,
+    stop_deadline_unix: float | None,
+) -> tuple[float, float, bool]:  # pragma: no cover - live CUDA production RL probe
+    cal_prompts = int(str(payload.get("prompts_per_batch", max(16, 2 * ctx.world_size))))
+    cal_group = int(str(payload.get("group_size", 4)))
+    cal_grounded = int(str(payload.get("grounded_budget", 256)))
+    cal_replay_mb = int(str(payload.get("replay_microbatch_size", 2)))
+    cal_exclusions = _load_build_exclusions(build_dir, manifest=manifest)
+    use_rl_compile = bool(payload.get("use_compile", True))
+    cal_compiled_decode = compile_decode_layers(rl_probe_model) if use_rl_compile else None
+    total_act_toks = 0
+    total_trajs = 0
+    t_r0 = 0.0
+    warm_idx = 1 if cal_rl_batches >= 2 else 0
+    for b_idx in range(cal_rl_batches):
+        if b_idx == warm_idx:
+            torch.cuda.synchronize(dev)
+            barrier(ctx)
+            t_r0 = time.perf_counter()
+        pair = _collect_rl_pair(
+            rl_probe_model,
+            ctx,
+            batch_idx=b_idx,
+            policy_version=b_idx,
+            tok=tok,
+            byte_table=bt,
+            sandbox_backend=metered_sb,
+            prompts_per_batch=cal_prompts,
+            group_size=cal_group,
+            grounded_budget=cal_grounded,
+            max_new_tokens=cal_rl_cap,
+            seed=int(str(payload.get("seed", 42))),
+            exclusions=cal_exclusions,
+            dev=dev,
+            compiled_decode_layers=cal_compiled_decode,
+            stop_deadline_unix=stop_deadline_unix,
+        )
+        if pair is None:
+            return 0.0, 0.0, True
+        for mb in pair:
+            _ = max_replay_ratio_error(
+                rl_probe_model,
+                mb,
+                chunk_size=cal_chunk_size,
+                replay_microbatch_size=cal_replay_mb,
+            )
+            rl_probe_model.zero_grad(set_to_none=True)
+            bsz_m = int(mb.ids.shape[0])
+            cap_m = 1 if int(mb.ids.shape[1]) >= 1024 else max(1, cal_replay_mb)
+            for off in range(0, bsz_m, cap_m):
+                end = min(bsz_m, off + cap_m)
+                m_d = mb.action_mask[off:end].to(dev)
+                if not bool(m_d.any().item()):
+                    continue
+                sel_lp = rl_probe_model.forward_action_log_probs(
+                    mb.ids[off:end].to(dev),
+                    mb.targets[off:end].to(dev),
+                    m_d,
+                    chunk_size=cal_chunk_size,
+                )
+                if sel_lp.numel() > 0:
+                    backward_loss(-sel_lp.mean())
+            if b_idx >= warm_idx:
+                total_act_toks += int(mb.action_mask.sum().item())
+                total_trajs += bsz_m
+    if t_r0 <= 0.0:
+        return 0.0, 0.0, False
+    torch.cuda.synchronize(dev)
+    barrier(ctx)
+    dt_r = max(1e-6, time.perf_counter() - t_r0)
+    tot_vec = torch.tensor([float(total_act_toks), float(total_trajs)], device=dev, dtype=torch.float64)
+    _ = allreduce_sum_tensor_(tot_vec, ctx)
+    global_act = float(tot_vec[0].item())
+    global_trajs = float(tot_vec[1].item())
+    return global_act / (float(ctx.world_size) * dt_r), global_act / max(1.0, global_trajs), False
+
+
+def _run_rl_calibration_probe(  # noqa: PLR0913
+    model: AROLanguageModel,
+    payload: dict[str, object],
+    ctx: DistributedContext,
+    *,
+    tok: Tokenizer,
+    bt: Sequence[bytes],
+    metered_sb: _MeteredSandboxBackend,
+    build_dir: Path,
+    manifest: PostTrainManifest,
+    cal_rl_cap: int,
+    cal_chunk_size: int,
+    enforce_c8: bool,
+    dev: torch.device,
+    stop_deadline_unix: float | None,
+) -> tuple[float, float, bool]:
+    """Time representative RL rollout + verify + validation + replay; returns `(tok_per_s, mean_gen, truncated)`."""
+    rl_probe_model = copy.deepcopy(model)
+    _ = rl_probe_model.train()
+    cal_rl_batches = int(str(payload.get("calibrate_rollout_batches", 2 if enforce_c8 else 1)))
+    try:
+        if enforce_c8 and dev.type == "cuda":  # pragma: no cover - live CUDA production RL probe
+            return _run_cuda_rl_calibration_probe(
+                rl_probe_model,
+                payload,
+                ctx,
+                tok=tok,
+                bt=bt,
+                metered_sb=metered_sb,
+                build_dir=build_dir,
+                manifest=manifest,
+                cal_rl_cap=cal_rl_cap,
+                cal_chunk_size=cal_chunk_size,
+                cal_rl_batches=cal_rl_batches,
+                dev=dev,
+                stop_deadline_unix=stop_deadline_unix,
+            )
+        sess = StaticInferenceSession(model)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        t_r0 = time.perf_counter()
+        total_act_toks = 0
+        total_trajs = 0
+        for b_idx in range(cal_rl_batches):
+            m_probe = make_math(42 + b_idx * 31, level=1, split="train")
+            g_probe = make_grounded(142 + b_idx * 31, tok, 256, variant="normal", split="train")
+            p_tasks = [
+                replace(m_probe, max_new_tokens=min(cal_rl_cap, model.cfg.max_seq_len - 128)),
+                replace(g_probe, max_new_tokens=min(cal_rl_cap, 96)),
+            ]
+            rb = collect(
+                sess,
+                p_tasks,
+                group_size=2,
+                policy_version=b_idx,
+                tok=tok,
+                byte_table=bt,
+                verifier=lambda t, ids, w: score_task_ids(t, ids, w, byte_table=bt, sandbox_backend=metered_sb),
+                seed=42 + b_idx,
+                stop_deadline_unix=stop_deadline_unix,
+            )
+            if rb.truncated_by_deadline:
+                return 0.0, 0.0, True
+            if not rb.trajectories:
+                break
+            mb = rb.to_single_minibatch()
+            rl_probe_model.zero_grad(set_to_none=True)
+            sel_lp = rl_probe_model.forward_action_log_probs(
+                mb.ids.to(dev), mb.targets.to(dev), mb.action_mask.to(dev), chunk_size=cal_chunk_size
+            )
+            if sel_lp.numel() > 0:
+                backward_loss(-sel_lp.mean())
+            total_act_toks += int(mb.action_mask.sum().item())
+            total_trajs += len(rb.trajectories)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        dt_r = max(1e-6, time.perf_counter() - t_r0)
+        return total_act_toks / dt_r, total_act_toks / float(max(1, total_trajs)), False
+    finally:
+        del rl_probe_model
+        if dev.type == "cuda":  # pragma: no cover
+            torch.cuda.empty_cache()
 
 
 def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
@@ -1374,62 +1593,21 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         metered_sb = _MeteredSandboxBackend(raw_sb)
         cal_rl_cap = int(str(payload.get("rl_max_new_tokens", 256 if enforce_c8 else 16)))
         if run_rl_probe:
-            rl_probe_model = copy.deepcopy(model)
-            _ = rl_probe_model.train()
-            cal_rl_batches = int(str(payload.get("calibrate_rollout_batches", 2 if enforce_c8 else 1)))
-            cal_rl_group = 4 if (enforce_c8 and dev.type == "cuda") else 2
-            cal_rl_pairs = 4 if (enforce_c8 and dev.type == "cuda") else 1
-            sess = StaticInferenceSession(model)
-            if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
-            t_r0 = time.perf_counter()
-            total_act_toks = 0
-            total_trajs = 0
-            for b_idx in range(cal_rl_batches):
-                p_tasks: list[Task] = []
-                for p_i in range(cal_rl_pairs):
-                    m_probe = make_math(42 + b_idx * 31 + p_i, level=1, split="train")
-                    g_probe = make_grounded(142 + b_idx * 31 + p_i, tok, 256, variant="normal", split="train")
-                    p_tasks.extend(
-                        (
-                            replace(m_probe, max_new_tokens=min(cal_rl_cap, model.cfg.max_seq_len - 128)),
-                            replace(g_probe, max_new_tokens=min(cal_rl_cap, 96)),
-                        )
-                    )
-                rb = collect(
-                    sess,
-                    p_tasks,
-                    group_size=cal_rl_group,
-                    policy_version=b_idx,
-                    tok=tok,
-                    byte_table=bt,
-                    verifier=lambda t, ids, w: score_task_ids(t, ids, w, byte_table=bt, sandbox_backend=metered_sb),
-                    seed=42 + b_idx,
-                    stop_deadline_unix=stop_deadline_unix,
-                )
-                if rb.truncated_by_deadline:
-                    truncated = True
-                    break
-                if not rb.trajectories:
-                    break
-                mb = rb.to_single_minibatch()
-                # Include replay forward+backward pass in end-to-end RL rate!
-                rl_probe_model.zero_grad(set_to_none=True)
-                sel_lp = rl_probe_model.forward_action_log_probs(
-                    mb.ids.to(dev), mb.targets.to(dev), mb.action_mask.to(dev), chunk_size=cal_chunk_size
-                )
-                if sel_lp.numel() > 0:
-                    backward_loss(-sel_lp.mean())
-                total_act_toks += int(mb.action_mask.sum().item())
-                total_trajs += len(rb.trajectories)
-            if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
-            dt_r = max(1e-6, time.perf_counter() - t_r0)
-            rl_tok_per_s = total_act_toks / dt_r
-            observed_mean_gen_tokens = total_act_toks / float(max(1, total_trajs))
-            del rl_probe_model
-            if dev.type == "cuda":  # pragma: no cover
-                torch.cuda.empty_cache()
+            rl_tok_per_s, observed_mean_gen_tokens, truncated = _run_rl_calibration_probe(
+                model,
+                payload,
+                ctx,
+                tok=tok,
+                bt=bt,
+                metered_sb=metered_sb,
+                build_dir=build_dir,
+                manifest=manifest,
+                cal_rl_cap=cal_rl_cap,
+                cal_chunk_size=cal_chunk_size,
+                enforce_c8=enforce_c8,
+                dev=dev,
+                stop_deadline_unix=stop_deadline_unix,
+            )
 
         # Timed representative eval slice.
         if run_eval_probe and not truncated:

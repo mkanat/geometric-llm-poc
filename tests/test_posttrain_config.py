@@ -92,7 +92,7 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     spec = loaded.spec
     data_cfg = loaded.data_config
 
-    assert loaded.run_name == "aro717_v5_c8_cd2_pt"
+    assert loaded.run_name == "aro717_v5_c8_cd2_pt_v4_sft"
     assert loaded.tokenizer_relpath == "scaling_v5/sota_v5_21b/b01/tokenizer.json"
     assert loaded.required_milestone == "21b"
     assert loaded.expected_corpus_manifest_hash is not None
@@ -108,7 +108,7 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     assert len(data_cfg.canonical_sha256()) == 64
 
     assert (spec.gpu, spec.world_size) == ("H100:4", 4)
-    assert spec.stage == "all"
+    assert spec.stage == "sft"
     assert spec.sft_scored_tokens == 67_108_864
     assert spec.sft_steps == 2_048
     assert spec.sft_packed_positions == 134_217_728
@@ -125,9 +125,9 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
 
     est = estimate(spec)
     assert est.sft.usd == pytest.approx(57.26, abs=0.01)
-    assert est.pref.usd == pytest.approx(2.24, abs=0.01)
-    assert est.rl.usd == pytest.approx(0.56, abs=0.01)
-    assert est.calibration.usd > 0.0
+    assert est.pref.usd == pytest.approx(0.0)
+    assert est.rl.usd == pytest.approx(0.0)
+    assert est.calibration.usd == pytest.approx(0.0)
     assert est.eval.usd > 0.0
     # Checked-in campaign has sft_budget=40 < 1.2 * $57.26 (intentionally enforces phase ceiling or calibration repricing),
     # while raising sft phase budget admits cleanly.

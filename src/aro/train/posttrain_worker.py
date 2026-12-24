@@ -70,7 +70,9 @@ from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.kernels import fast_hopper_mode, hopper_fp8_mode
 from aro.nn_utils import backward_loss, highest_precision_scope, module_device
 from aro.train.distributed import (
+    CoalescedGradAllReducer,
     allreduce_any_bool_,
+    allreduce_max_float,
     allreduce_sum_tensor_,
     barrier,
     broadcast_module_params,
@@ -99,7 +101,7 @@ from aro.train.posttrain_eval import (
     promotion_report,
     summarize_domain,
 )
-from aro.train.posttrain_losses import PairLossConfig, PolicyLossConfig
+from aro.train.posttrain_losses import PairLossConfig, PolicyLossConfig, masked_nll
 from aro.train.posttrain_rewards import (
     verify_grounded,
     verify_math,
@@ -122,6 +124,7 @@ from aro.train.posttrain_runner import (
     build_reference_score_cache,
     max_replay_ratio_error,
     run_stage,
+    step_update,
     train_online,
 )
 from aro.train.posttrain_sandbox import (
@@ -156,7 +159,7 @@ if TYPE_CHECKING:
     from aro.train.distributed import DistributedContext
     from aro.train.posttrain_config import CalibrateForMode
     from aro.train.posttrain_eval import EvalDomain, StageName
-    from aro.train.posttrain_losses import PrefLossMode
+    from aro.train.posttrain_losses import LossTerms, PrefLossMode
     from aro.train.posttrain_runner import OnlineRolloutMinibatch
     from aro.train.posttrain_sandbox import SandboxBackend, SandboxRawResult
 
@@ -1728,6 +1731,12 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             ),
         )
         sft_probe_lens = [b_len for b_len in sorted(manifest.buckets) if b_len <= probe_model.cfg.max_seq_len]
+        sft_reducer = CoalescedGradAllReducer(probe_params, dev)
+
+        def _cal_sft_terms(mb: object) -> LossTerms:
+            mx, my, mm = cast("tuple[torch.Tensor, torch.Tensor, torch.Tensor]", mb)
+            return masked_nll(probe_model.forward_action_log_probs(mx, my, mm, chunk_size=cal_chunk_size))
+
         with _posttrain_compile_scope(
             probe_model,
             stage="sft",
@@ -1738,7 +1747,8 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             is_primary=ctx.is_primary,
         ):
             for b_len in sft_probe_lens:
-                if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                expired = bool(stop_deadline_unix is not None and time.time() >= stop_deadline_unix)
+                if bool(allreduce_any_bool_(torch.tensor(expired, device=dev, dtype=torch.bool), ctx).item()):
                     truncated = True
                     break
                 avail_w = max(1, manifest.buckets[b_len].num_windows // max(1, ctx.world_size))
@@ -1755,50 +1765,53 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 x_d, y_d, m_d = b.x.to(dev), b.y.to(dev), b.mask.to(dev)
                 accum_steps = max(1, batch_positions // max(1, ctx.world_size * cal_local_batch * b_len))
                 eff_accum = 1 if (not enforce_c8 and timed_iters < accum_steps) else accum_steps
-                n_micro = max(1, timed_iters // eff_accum) * eff_accum
-                inv_accum = 1.0 / float(eff_accum)
-                probe_model.zero_grad(set_to_none=True)
-                lp_w = probe_model.forward_action_log_probs(x_d, y_d, m_d, chunk_size=cal_chunk_size)
-                w_loss = -lp_w.mean() if lp_w.numel() > 0 else None
-                w_val = float(w_loss.detach().item()) if w_loss is not None else 0.0
-                if w_loss is not None and not math.isfinite(w_val):
+                n_opt_steps = max(1, timed_iters // eff_accum)
+                n_micro = n_opt_steps * eff_accum
+                warm_res = step_update(
+                    probe_model,
+                    probe_opt,
+                    sft_reducer,
+                    ctx,
+                    [(x_d, y_d, m_d)],
+                    _cal_sft_terms,
+                    grad_clip=grad_clip,
+                    params=probe_params,
+                )
+                if warm_res.skipped_reason == "nonfinite":
                     sft_nonfinite = True
-                elif w_loss is not None:
-                    backward_loss(w_loss)
-                    _ = torch.nn.utils.clip_grad_norm_(probe_params, grad_clip)
-                    _ = probe_opt.step()
-                    sft_final_loss = w_val
+                elif warm_res.stepped:
+                    sft_final_loss = warm_res.loss
                 if dev.type == "cuda":
                     torch.cuda.synchronize(dev)
+                barrier(ctx)
+                step_mbs: list[object] = [(x_d, y_d, m_d)] * eff_accum
                 t_b0 = time.perf_counter()
-                had_grad = False
-                for mb_i in range(n_micro):
-                    if mb_i % eff_accum == 0:
-                        probe_model.zero_grad(set_to_none=True)
-                        had_grad = False
-                    lp_t = probe_model.forward_action_log_probs(x_d, y_d, m_d, chunk_size=cal_chunk_size)
-                    t_loss = -lp_t.mean() if lp_t.numel() > 0 else None
-                    t_val = float(t_loss.detach().item()) if t_loss is not None else 0.0
-                    if t_loss is not None and not math.isfinite(t_val):
+                for _ in range(n_opt_steps):
+                    st = step_update(
+                        probe_model,
+                        probe_opt,
+                        sft_reducer,
+                        ctx,
+                        step_mbs,
+                        _cal_sft_terms,
+                        grad_clip=grad_clip,
+                        params=probe_params,
+                    )
+                    if st.skipped_reason == "nonfinite":
                         sft_nonfinite = True
-                    elif t_loss is not None:
-                        sft_final_loss = t_val
-                        backward_loss(t_loss * inv_accum)
-                        had_grad = True
-                    if (mb_i + 1) % eff_accum == 0 and had_grad:
-                        _ = torch.nn.utils.clip_grad_norm_(probe_params, grad_clip)
-                        _ = probe_opt.step()
+                    elif st.stepped:
+                        sft_final_loss = st.loss
                         sft_probe_steps += 1
                 if dev.type == "cuda":
                     torch.cuda.synchronize(dev)
-                dt = max(1e-6, time.perf_counter() - t_b0)
+                dt = max(1e-6, allreduce_max_float(time.perf_counter() - t_b0, dev, ctx))
                 consumed_total += int(x_d.numel()) * n_micro
                 pos_per_s = (float(x_d.numel()) * n_micro) / dt
                 if b_len >= 4096:
                     long_rates.append(pos_per_s)
                 else:
                     short_rates.append(pos_per_s)
-        del probe_opt, probe_params, probe_model
+        del probe_opt, probe_params, probe_model, sft_reducer
         if dev.type == "cuda":  # pragma: no cover
             torch.cuda.empty_cache()
 
@@ -2299,11 +2312,11 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
     )
     for i in range(cases_per_domain):
         m = math_tasks[i]
-        m_prompt = render_generation_prefix(tok, m.prompt_turns)
+        m_prompt = (EOD_ID, *render_generation_prefix(tok, m.prompt_turns))
         task_map[m.task_id] = m
 
         c_t = make_code(ns_base + 100_000 + seed * 10_000 + i, language="python", split=panel_kind)
-        c_t_prompt = render_generation_prefix(tok, c_t.prompt_turns)
+        c_t_prompt = (EOD_ID, *render_generation_prefix(tok, c_t.prompt_turns))
         task_map[c_t.task_id] = c_t
 
         t_turns = (4, 4, 6, 8)[i % 4] if use_long else 4
@@ -2316,7 +2329,7 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
             context_budget=t_ctx,
         )
         t = w.to_task()
-        t_prompt = render_generation_prefix(tok, t.prompt_turns)
+        t_prompt = (EOD_ID, *render_generation_prefix(tok, t.prompt_turns))
         task_map[t.task_id] = t
         world_map[t.task_id] = w
 
@@ -2331,9 +2344,9 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
             f"Write a short status note starting with `{req_tag}` on line 1, "
             f"followed by exactly 2 bullet lines starting with `- `, and do not use the word `{forb_word}`."
         )
-        c_prompt = render_generation_prefix(tok, (ChatTurn(role="user", content=chat_prompt_str),))
+        c_prompt = (EOD_ID, *render_generation_prefix(tok, (ChatTurn(role="user", content=chat_prompt_str),)))
         pref_task = make_code(ns_base + 400_000 + seed * 10_000 + i, language="python", split=panel_kind)
-        pref_prompt = render_generation_prefix(tok, pref_task.prompt_turns)
+        pref_prompt = (EOD_ID, *render_generation_prefix(tok, pref_task.prompt_turns))
         c_gold = f"```python\n{pref_task.private_key['golden_solution']}```"
         c_bad = f"```python\n{pref_task.private_key['wrong_mutation']}```"
         c_ids = (*tok.encode(c_gold, add_special_tokens=False).ids, IM_END_ID)
@@ -2381,15 +2394,15 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
         )
         if include_expanded:
             bc = broad_code_tasks[i]
-            bc_prompt = render_generation_prefix(tok, bc.prompt_turns)
+            bc_prompt = (EOD_ID, *render_generation_prefix(tok, bc.prompt_turns))
             task_map[bc.task_id] = bc
             _check_contam(bc)
             cc = make_compositional_chat(ns_base + 600_000 + seed * 10_000 + i, split=panel_kind)
-            cc_prompt = render_generation_prefix(tok, cc.prompt_turns)
+            cc_prompt = (EOD_ID, *render_generation_prefix(tok, cc.prompt_turns))
             task_map[cc.task_id] = cc
             _check_contam(cc)
             pt = python_tool_tasks[i]
-            pt_prompt = render_generation_prefix(tok, pt.prompt_turns)
+            pt_prompt = (EOD_ID, *render_generation_prefix(tok, pt.prompt_turns))
             task_map[pt.task_id] = pt
             _check_contam(pt)
             cases.extend(
@@ -2433,7 +2446,7 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
         )
         g_var = g_var_pairs[(pair_idx // 4) % 2][g_i % 2]
         g = make_grounded(g_seed, tok, eff_g_budget, variant=g_var, split=panel_kind)
-        g_prompt = render_generation_prefix(tok, g.prompt_turns)
+        g_prompt = (EOD_ID, *render_generation_prefix(tok, g.prompt_turns))
         task_map[g.task_id] = g
         _check_contam(g)
         cases.append(

@@ -23,6 +23,7 @@ from aro.data.benchmark_registry import (
 )
 from aro.data.chat_format import (
     EOD_ID,
+    THINK_OPEN_ID,
     ChatTurn,
     parse_assistant_turn_ids,
     render_generation_prefix,
@@ -569,6 +570,16 @@ def _batched_greedy_generate(
 # ---------------------------------------------------------------------------
 
 
+def _gsm8k_fail_reason(
+    *, started_think: bool, completed_think: bool, parsed_stop: str, has_tool_calls: bool
+) -> str:
+    if started_think and not completed_think:
+        return "unclosed_think"
+    if parsed_stop == "im_end":
+        return "tool_call" if has_tool_calls else "no_visible_number"
+    return parsed_stop
+
+
 def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     tok: Tokenizer,
@@ -617,12 +628,22 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 l_inst_ok = 0
                 inst_total = 0
                 valid_stops = 0
+                think_started = 0
+                think_completed = 0
+                invalid_ctrl = 0
+                spurious_tool = 0
                 tot_toks = 0
                 for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
                     tot_toks += len(gids)
                     if stop_r == "im_end":
                         valid_stops += 1
                     parsed = parse_assistant_turn_ids(gids, bt)
+                    started_think = bool(gids) and gids[0] == THINK_OPEN_ID
+                    completed_think = parsed.think is not None
+                    think_started += int(started_think)
+                    think_completed += int(completed_think)
+                    invalid_ctrl += int(parsed.stop_reason in {"invalid_control", "eod_error"})
+                    spurious_tool += int(bool(parsed.tool_calls))
                     iids = [str(x) for x in cast("Sequence[object]", row["instruction_id_list"])]
                     kws = [cast("Mapping[str, object]", x) for x in cast("Sequence[object]", row["kwargs"])]
                     sp, si, lp, li = score_ifeval_item(parsed.content, iids, kws)
@@ -640,6 +661,10 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                                 "strict_prompt": sp,
                                 "loose_prompt": lp,
                                 "stop_reason": stop_r,
+                                "parsed_stop_reason": parsed.stop_reason,
+                                "used_think": started_think,
+                                "completed_think": completed_think,
+                                "spurious_tool_calls": len(parsed.tool_calls),
                                 "output_tokens": len(gids),
                                 "response": parsed.content,
                             }
@@ -652,6 +677,10 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     "prompt_level_loose_acc": l_prompt_ok / float(n_items),
                     "inst_level_loose_acc": l_inst_ok / float(max(1, inst_total)),
                     "valid_stop_rate": valid_stops / float(n_items),
+                    "think_used_rate": think_started / float(n_items),
+                    "think_completed_rate": think_completed / float(n_items),
+                    "invalid_control_rate": invalid_ctrl / float(n_items),
+                    "spurious_tool_call_rate": spurious_tool / float(n_items),
                     "mean_output_tokens": tot_toks / float(n_items),
                     "elapsed_s": round(time.monotonic() - t0, 2),
                 }
@@ -680,8 +709,13 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 )
                 correct = 0
                 extract_fail = 0
+                failed_by_reason: dict[str, int] = {}
                 truncated = 0
                 valid_stops = 0
+                think_started = 0
+                think_completed = 0
+                invalid_ctrl = 0
+                spurious_tool = 0
                 tot_toks = 0
                 for idx, (row, gids, stop_r) in enumerate(zip(subset, gen_ids, stops, strict=True)):
                     tot_toks += len(gids)
@@ -690,10 +724,24 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     else:
                         truncated += 1
                     parsed = parse_assistant_turn_ids(gids, bt)
+                    started_think = bool(gids) and gids[0] == THINK_OPEN_ID
+                    completed_think = parsed.think is not None
+                    think_started += int(started_think)
+                    think_completed += int(completed_think)
+                    invalid_ctrl += int(parsed.stop_reason in {"invalid_control", "eod_error"})
+                    spurious_tool += int(bool(parsed.tool_calls))
                     gold = parse_gsm8k_gold(str(row["answer"]))
                     pred = extract_gsm8k_answer(parsed.content)
                     if pred is None:
                         extract_fail += 1
+                        reason = _gsm8k_fail_reason(
+                            started_think=started_think,
+                            completed_think=completed_think,
+                            parsed_stop=parsed.stop_reason,
+                            has_tool_calls=bool(parsed.tool_calls),
+                        )
+                        key = f"{stop_r}/{reason}"
+                        failed_by_reason[key] = failed_by_reason.get(key, 0) + 1
                         ok = False
                     else:
                         ok = pred == gold
@@ -707,6 +755,10 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                                 "gold": str(gold),
                                 "pred": None if pred is None else str(pred),
                                 "stop_reason": stop_r,
+                                "parsed_stop_reason": parsed.stop_reason,
+                                "used_think": started_think,
+                                "completed_think": completed_think,
+                                "spurious_tool_calls": len(parsed.tool_calls),
                                 "output_tokens": len(gids),
                                 "response": parsed.content,
                             }
@@ -715,9 +767,14 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     "n": n_items,
                     "passed": correct,
                     "acc": correct / float(n_items),
+                    "extraction_fail_counts": failed_by_reason,
                     "extraction_fail_rate": extract_fail / float(n_items),
                     "truncation_rate": truncated / float(n_items),
                     "valid_stop_rate": valid_stops / float(n_items),
+                    "think_used_rate": think_started / float(n_items),
+                    "think_completed_rate": think_completed / float(n_items),
+                    "invalid_control_rate": invalid_ctrl / float(n_items),
+                    "spurious_tool_call_rate": spurious_tool / float(n_items),
                     "mean_output_tokens": tot_toks / float(n_items),
                     "elapsed_s": round(time.monotonic() - t0, 2),
                 }

@@ -286,6 +286,14 @@ def test_evaluate_posttrain_public_suite_end_to_end(tmp_path: Path) -> None:
         progress_fn=msgs.append,
     )
     assert set(results) == {"ifeval", "gsm8k", "openai_humaneval", "mbpp"}
+    for task_k in ("ifeval", "gsm8k"):
+        assert "think_used_rate" in results[task_k]
+        assert "think_completed_rate" in results[task_k]
+        assert "invalid_control_rate" in results[task_k]
+        assert "spurious_tool_call_rate" in results[task_k]
+    failures = cast("dict[str, int]", results["gsm8k"]["extraction_fail_counts"])
+    gsm_count = int(str(results["gsm8k"]["n"]))
+    assert sum(failures.values()) / gsm_count == pytest.approx(float(str(results["gsm8k"]["extraction_fail_rate"])))
     assert set(shas) == set(results)
     assert preds is not None
     assert len(preds) == 4

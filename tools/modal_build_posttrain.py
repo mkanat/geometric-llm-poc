@@ -803,7 +803,7 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 tsk = make_math(
                     seed + seed_base + arith_math_idx,
                     level=(arith_math_idx % 3) + 1,
-                    request_think=(arith_math_idx % 4 == 3),
+                    request_think=((arith_math_idx // 12) % 4 == 3),
                     split="train",
                     difficulty=arith_diff,
                 )
@@ -852,7 +852,7 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 budget,
                 variant=g_var,
                 split="train",
-                train_easy=(idx % 2 == 0 and g_var != "missing"),
+                train_easy=((idx // len(_GROUNDED_TRAIN_VARIANTS)) % 3 == 0 and g_var != "missing"),
             )
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_grounded"

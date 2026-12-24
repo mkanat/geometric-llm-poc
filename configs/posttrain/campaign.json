@@ -1,7 +1,7 @@
 {
-  "run_name": "aro717_v5_c8_cd2_pt",
+  "run_name": "aro717_v5_c8_cd2_pt_v4_sft",
   "build_id": "pt_cd2_v4",
-  "stage": "all",
+  "stage": "sft",
   "gpu": "H100:4",
   "max_seq_len": 2048,
   "seed": 42,

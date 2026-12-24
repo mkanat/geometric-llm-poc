@@ -939,14 +939,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         assert uf_n + orca_n + len(local_pairs) == total_req
 
     # 4. P1-6: Non-wrapping scheduler & production validation reject undersized bucket batches (both Codex repros)!
-    balanced_domains = {
-        "chat": 3500,
-        "code": 3000,
-        "reasoning": 1000,
-        "math": 1400,
-        "tools": 600,
-        "grounded": 500,
-    }
+    balanced_domains = {d: round(w * 10_000) for d, w in _default_data_cfg().domain_shares.items()}
     short_cfg = replace(_default_data_cfg(), sft_scored_tokens=33_554_432, world_size=1, pref_pairs=2048)
     long_cfg = replace(
         _default_data_cfg(),
@@ -1300,18 +1293,16 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     assert scored_rec["data_config_sha256"] == base_data_cfg.canonical_sha256()
     tot_sc = sum(scored_man.domain_scored_tokens.values())
     assert set(scored_man.buckets.keys()) == {2048}
-    assert 0.33 <= scored_man.domain_scored_tokens["chat"] / float(tot_sc) <= 0.37
-    assert 0.28 <= scored_man.domain_scored_tokens["code"] / float(tot_sc) <= 0.32
-    assert 0.04 <= scored_man.domain_scored_tokens["tools"] / float(tot_sc) <= 0.08
-    assert 0.03 <= scored_man.domain_scored_tokens["grounded"] / float(tot_sc) <= 0.07
-    assert scored_man.local_scored_tokens / float(tot_sc) <= 0.14
-    assert scored_man.local_records / float(scored_man.total_records) <= 0.25
+    for domain, share in base_data_cfg.domain_shares.items():
+        assert scored_man.domain_scored_tokens[domain] / tot_sc == pytest.approx(share, abs=base_data_cfg.share_tolerance)
+    assert scored_man.local_scored_tokens / tot_sc <= base_data_cfg.max_local_scored_share
+    assert scored_man.local_records / scored_man.total_records <= base_data_cfg.max_local_record_share
     assert scored_man.python_scored_tokens > 0
-    assert scored_man.concise_python_scored_tokens / float(scored_man.python_scored_tokens) >= 0.25
+    assert scored_man.concise_python_scored_tokens / float(scored_man.python_scored_tokens) >= base_data_cfg.min_concise_python_share
     assert scored_man.think_scored_tokens > 0
     assert scored_man.pref_pairs == 16
     assert scored_rec["sft_scored_tokens_target"] == 32_000
-    assert float(str(scored_rec["concise_python_share"])) >= 0.25
+    assert float(str(scored_rec["concise_python_share"])) >= base_data_cfg.min_concise_python_share
 
 
 def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0914, PLR0915
@@ -1327,9 +1318,9 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
     # Verify `configs/posttrain/data.json` shares sum cleanly to 1.00, local shares stay <= cap, and builder uses config.
     data_cfg = _default_data_cfg()
     assert sum(data_cfg.domain_shares.values()) == pytest.approx(1.0)
-    assert sum(data_cfg.local_shares.values()) == pytest.approx(0.117)
+    assert sum(data_cfg.local_shares.values()) == pytest.approx(0.070)
     assert sum(data_cfg.local_shares.values()) <= data_cfg.max_local_scored_share
-    assert data_cfg.max_local_code_examples == 2_500
+    assert data_cfg.max_local_code_examples == 8_000
     for dom, target in data_cfg.domain_shares.items():
         hf_sum = sum(data_cfg.hf_source_shares[dom].values())
         loc_sum = data_cfg.local_shares.get(dom, 0.0)
@@ -2136,7 +2127,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
                     "generated_solution": f"Result is \\boxed{{{(i + 2) * 5}}}",
                     "expected_answer": str((i + 2) * 5),
                 }
-                for i in range(250)
+                for i in range(450)
             ]
         if spec.name == "magicoder_oss":
             langs = ("javascript", "typescript", "rust", "go", "java", "cpp", "python")
@@ -2220,8 +2211,8 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     assert not (tmp_path / "posttrain" / "data" / "pt_sft_only" / "pref_L2048").exists()
     assert sft_only_rec["pref_pairs_target"] == 0
 
-    # Synthetic cap enforcement rejects >14% local scored share AND >40% local record share!
-    v2_domains = {"chat": 3500, "code": 3000, "reasoning": 1000, "math": 1400, "tools": 600, "grounded": 500}
+    # Exercise both synthetic caps independently.
+    v2_domains = {d: round(w * 10_000) for d, w in sft_only_cfg.domain_shares.items()}
     bad_local_scored = PostTrainManifest(
         "bad_loc_sc",
         "t",
@@ -2236,7 +2227,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         "",
         "",
         "",
-        scored_tokens_by_source={"local_chat": 1_500, "smoltalk2": 8_500},  # 15% > 14%
+        scored_tokens_by_source={"local_chat": 1_500, "smoltalk2": 8_500},  # 15% > 8%
         local_records=10,
         total_records=100,
     )
@@ -2257,14 +2248,14 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         "",
         "",
         "",
-        scored_tokens_by_source={"local_chat": 500, "smoltalk2": 9_500},  # 5% <= 14%
-        local_records=45,  # 45% > 40%
+        scored_tokens_by_source={"local_chat": 500, "smoltalk2": 9_500},  # 5% <= 8%
+        local_records=45,  # 45% > 24%
         total_records=100,
     )
     with pytest.raises(ValueError, match="local record share"):
         _ = validate_production_release(bad_local_recs, data_cfg=sft_only_cfg, min_pref_pairs=0)
 
-    # Concise Python share validation rejects <25% concise Python share!
+    # Concise Python share validation rejects <35% concise Python share!
     bad_concise_py = PostTrainManifest(
         "bad_concise_py",
         "t",
@@ -2283,7 +2274,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         scored_tokens_by_source={"local_chat": 400, "smoltalk2": 9_600},
         local_records=10,
         total_records=100,
-        concise_python_scored_tokens=300,  # 15% < 25%
+        concise_python_scored_tokens=300,  # 15% < 35%
     )
     with pytest.raises(ValueError, match="concise Python share"):
         _ = validate_production_release(bad_concise_py, data_cfg=sft_only_cfg, min_pref_pairs=0)
@@ -2683,7 +2674,7 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
 
     with pytest.raises(ValueError, match="Unrecoverable SFT ingestion deficit before packing"):
         _ = mbp.build_posttrain_release(
-            data_cfg=_default_data_cfg(),
+            data_cfg=replace(_default_data_cfg(), share_tolerance=0.005),
             build_id="pt_deficit_fail",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -2867,7 +2858,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
             )
         )
 
-    reuse_cfg = _default_data_cfg()
+    reuse_cfg = replace(_default_data_cfg(), pref_pairs=2048)
     base_man, base_rec = mbp.build_posttrain_release(
         data_cfg=reuse_cfg,
         build_id="pt_reuse_guard",
@@ -3287,7 +3278,7 @@ def test_round3_string_transform_buggy_always_raises_type_error() -> None:
 
 
 def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
-    """Math (C0-C3 + word problems), warehouse finals, and numeric grounding emit compact default `<think>` traces."""
+    """Only explicitly requested math traces are hidden. Structured JSON tasks retain separate work."""
     from aro.data.posttrain_tasks import (  # noqa: PLC0415
         make_grounded,
         make_math,
@@ -3302,10 +3293,12 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
         assert t.private_key["require_think"] is False
         assert t.reference_conversation is not None
         asst = t.reference_conversation.turns[-1]
-        assert asst.think is not None
-        assert str(t.private_key["expected_answer"]) in asst.think
-        if lvl == 2:
-            assert "has no common factor" not in asst.think
+        assert asst.think is None
+        hidden = make_math(100 + lvl, level=lvl, request_think=True, split="train")
+        assert hidden.reference_conversation is not None
+        requested = hidden.reference_conversation.turns[-1]
+        assert requested.think
+        assert asst.content == f"{requested.think}\n{requested.content}"
 
     # Curriculum C0-C3 + balanced reducible/irreducible L2 + non-train rejection.
     for diff in ("c0", "c1", "c2", "c3"):
@@ -3322,7 +3315,10 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
         assert wp.domain == "math"
         assert wp.private_key["math_kind"] == "word_problem"
         assert wp.reference_conversation is not None
-        assert wp.reference_conversation.turns[-1].think is not None
+        assert wp.reference_conversation.turns[-1].think is None
+        assert wp.reference_conversation.turns[-1].content.endswith(
+            "\nThe answer is \\boxed{" + str(wp.private_key["expected_answer"]) + "}."
+        )
         wp_fams.add(str(wp.private_key["family"]))
     assert wp_fams == {
         "inventory_sales",
@@ -3354,8 +3350,10 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
     with pytest.raises(ValueError, match="only permitted on split='train'"):
         _ = make_grounded(300, tok, 256, variant="normal", split="dev", train_easy=True)
     g_miss = make_grounded(300, tok, 256, variant="missing", split="train")
+    g_norm = make_grounded(300, tok, 256, variant="normal", split="train")
     assert g_miss.reference_conversation is not None
     assert g_miss.reference_conversation.turns[-1].think is None
+    assert g_miss.prompt_turns[0].content.count("[DOC-") == g_norm.prompt_turns[0].content.count("[DOC-")
 
 
 def test_hf_cache_file_selection_and_offline_loader(tmp_path: Path) -> None:

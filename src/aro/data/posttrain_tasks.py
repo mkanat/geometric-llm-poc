@@ -188,7 +188,7 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         n1, d1, n2, d2 = 1, 2, 1, 3
         f1 = Fraction(n1, d1)
         f2 = Fraction(n2, d2)
-        want_reducible: bool | None = (seed % 2 == 0) if split == "train" else None
+        want_reducible: bool | None = bool(rng.getrandbits(1)) if split == "train" else None
         for attempt in range(256):
             n1, d1 = rng.randint(n_lo, n_hi), rng.randint(d_lo, d_hi)
             n2, d2 = rng.randint(n_lo, n_hi), rng.randint(d_lo, d_hi)
@@ -235,7 +235,11 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         answer_format = "integer"
 
     user_turn = ChatTurn(role="user", content=prompt)
-    asst_turn = ChatTurn(role="assistant", content=sol_text, think=think_body)
+    asst_turn = ChatTurn(
+        role="assistant",
+        content=sol_text if request_think else f"{think_body}\n{sol_text}",
+        think=think_body if request_think else None,
+    )
     return Task(
         task_id=f"math_l{level}_{split}_{seed}" if difficulty == "c3" else f"math_l{level}_{difficulty}_{split}_{seed}",
         group_id=f"math_l{level}_{split}_{seed}",
@@ -395,7 +399,7 @@ def make_word_problem(  # noqa: PLR0912, PLR0914, PLR0915
             break
 
     user_turn = ChatTurn(role="user", content=prompt)
-    asst_turn = ChatTurn(role="assistant", content=f"The answer is \\boxed{{{ans}}}.", think=think_body)
+    asst_turn = ChatTurn(role="assistant", content=f"{think_body}\nThe answer is \\boxed{{{ans}}}.")
     return Task(
         task_id=f"word_prob_{fam_name}_{split}_{seed}",
         group_id=canon,
@@ -810,7 +814,16 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         + f"with deprecated unit cost {foil_cost} credits (superseded).",
     )
     if variant == "missing":
-        facts = facts[:2]
+        other_proj = rng.choice([p for p in _GROUNDED_PROJECTS if p != project])
+        other_city = rng.choice([c for c in _GROUNDED_CITIES if c not in {city_a, city_b}])
+        facts = [
+            facts[0],
+            facts[1],
+            (
+                "unrelated_price",
+                f"Current unit cost for Project {other_proj} at hub {other_city} is {active_cost} credits.",
+            ),
+        ]
 
     docs: list[tuple[str, str]] = [*facts, distractor]
     rng_pos = _rng_for("grounded_reorder" if variant == "reordered" else "grounded_order", seed)
@@ -1289,6 +1302,7 @@ def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConvers
     think_str = (
         f"Online warehouse: {world.backup_warehouse}.\n"
         f"Items: {_compact_product(world.quantity, world.unit_price)}.\n"
+        f"Shipping: {ship_cost}. Handling: {world.backup_handling_fee}.\n"
         f"Total = {sum_expr} = {world.expected_final_total}. "
         f"{world.expected_final_total} {cmp_op} {world.budget_limit} -> "
         f"within_budget = {'true' if world.within_budget else 'false'}."
@@ -1461,12 +1475,12 @@ def _format_list_lines(
 
 _CHAT_SPLIT_FAMILIES: dict[TaskSplit, tuple[str, ...]] = {
     "train": (
-        "train_header_dash_bullets",
+        "train_header_bullets",
         "train_header_numbered",
         "train_kv_header_item_lead",
         "train_bare_bullets",
         "train_single_para_2_3",
-        "train_multiturn_dash_to_numbered",
+        "train_multiturn_list_revision",
     ),
     "dev": (
         "dev_header_star_bullets",
@@ -1526,15 +1540,15 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     constraints: dict[str, JsonValue] = {}
     golden = ""
 
-    if family_name == "train_header_dash_bullets":
+    if family_name == "train_header_bullets":
         n_items = rng.randint(2, 5)
-        marker = "- "
+        marker = rng.choice(("- ", "* ", "+ ", "• "))
         body_lines = _format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix=marker)
         golden = "\n".join([header, *body_lines])
         prompt_text = (
             f"{facts_block}\n\n"
             f"Rewrite these facts with `{header}` alone on line 1, followed immediately on line 2 "
-            f"(no blank line) by exactly {n_items} bullet lines starting with `- `. "
+            f"(no blank line) by exactly {n_items} bullet lines starting with `{marker}`. "
             f"Include the word `{req_word}` and avoid the word `{forb_word}`."
         )
         prompt_turns = [ChatTurn(role="user", content=prompt_text)]
@@ -1640,7 +1654,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             "required_words": [req_word],
             "forbidden_words": [forb_word],
         }
-    elif family_name == "train_multiturn_dash_to_numbered":
+    elif family_name == "train_multiturn_list_revision":
         n_items = rng.randint(2, 4)
         new_forb = rng.choice([w for w in _CHAT_FORBIDDEN_WORDS if w != forb_word])
         turn1_prompt = (
@@ -1649,11 +1663,15 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             f"Include `{req_word}` and avoid `{forb_word}`."
         )
         turn1_reply = "\n".join([header, *_format_list_lines("bullet", fact_clauses[:n_items], bullet_prefix="- ")])
+        # Keep the exact dash-to-star edit held out while teaching marker changes.
+        marker = rng.choice(("", "", "+ ", "• "))
+        target_style = f"bullets starting with `{marker}`" if marker else f"a numbered list (`1. ` .. `{n_items}. `)"
         turn2_prompt = (
             f"Revise that output: keep `{header}` on line 1 with no blank lines, but switch the "
-            f"{n_items} items to a numbered list (`1. ` .. `{n_items}. `) and also avoid `{new_forb}`."
+            f"{n_items} items to {target_style} and also avoid `{new_forb}`."
         )
-        golden = "\n".join([header, *_format_list_lines("numbered", fact_clauses[:n_items])])
+        revised = _format_list_lines("bullet" if marker else "numbered", fact_clauses[:n_items], bullet_prefix=marker)
+        golden = "\n".join([header, *revised])
         prompt_turns = [
             ChatTurn(role="user", content=turn1_prompt),
             ChatTurn(role="assistant", content=turn1_reply),
@@ -1663,7 +1681,8 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             "first_line": header,
             "no_blank_lines": True,
             "exact_lines": 1 + n_items,
-            "list_kind": "numbered",
+            "list_kind": "bullet" if marker else "numbered",
+            "bullet_prefix": marker,
             "list_start_line": 1,
             "list_count": n_items,
             "required_words": [req_word],

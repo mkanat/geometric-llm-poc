@@ -273,7 +273,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
     from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
 
-    from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
+    from aro.data.chat_format import EOD_ID, V5_SPECIAL_TOKENS  # noqa: PLC0415
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
     from aro.train.posttrain_config import load_data_config  # noqa: PLC0415
@@ -303,6 +303,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     _man, _rec = build_posttrain_release(
         data_cfg=data_cfg,
         build_id="chain01",
+        pref_pairs=16,
         tokenizer_path=tok_path,
         out_root=data_r,
         local_count_per_domain=4,
@@ -534,6 +535,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     assert len(locked_panel.raw_windows) == 0
     assert len(dev_panel.raw_windows) >= 2
     assert set(dev_tasks).isdisjoint(set(locked_tasks))
+    assert all(c.prompt_ids[0] == EOD_ID for c in dev_panel.cases)
     assert {c.prompt_ids for c in dev_panel.cases}.isdisjoint({c.prompt_ids for c in locked_panel.cases})
     planted_fp = frozenset({task_prompt_fingerprint(next(iter(dev_tasks.values())))})
     contam_panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(

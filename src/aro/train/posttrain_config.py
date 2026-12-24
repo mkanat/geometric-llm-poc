@@ -1228,6 +1228,7 @@ def eval_baseline_cache_index_relpath(  # noqa: PLR0913
     """Return deterministic `/runs`-relative index path for a cached baseline eval report."""
     blob = json.dumps(
         {
+            "prompt_format": "eod_chat_v2",
             "baseline_sha256": baseline_sha256,
             "eval_panel": eval_panel,
             "eval_stage": eval_stage,

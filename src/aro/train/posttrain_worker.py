@@ -44,7 +44,6 @@ from aro.data.posttrain_data import (
     verify_exclusion_payload,
 )
 from aro.data.posttrain_tasks import (
-    make_broad_code,
     make_code,
     make_compositional_chat,
     make_grounded,
@@ -815,9 +814,9 @@ def _load_build_exclusions(
     )
 
 
-RL_RECIPE_VERSION = "v3"
+RL_RECIPE_VERSION = "v4"
 type _RlSlotKind = Literal[
-    "code_broad",
+    "code_basic",
     "chat_broad",
     "math_word",
     "python_tool",
@@ -825,28 +824,29 @@ type _RlSlotKind = Literal[
     "grounded_answerable",
     "warehouse",
 ]
-# 16-slot RL v3 mixture: 11/16 on external capability drivers (4 code_broad, 4 chat_broad, 3 math_word)
-# plus 2 python_tool, 1 easier math_arithmetic, 1 easier answerable grounding, 1 easier warehouse.
+# Pilot-calibrated 16-slot RL v4 mixture (empirically >=35% mixed groups):
+# 4 python_tool (75% mixed), 4 math_word (26% mixed), 3 grounded_answerable (29% mixed),
+# 2 math_arithmetic (29% mixed), 1 code_basic (30% mixed), 1 chat_broad, 1 warehouse.
 _RL_TASK_CYCLE: tuple[_RlSlotKind, ...] = (
-    "code_broad",
+    "code_basic",
     "chat_broad",
-    "math_word",
     "python_tool",
-    "code_broad",
-    "chat_broad",
     "math_word",
-    "warehouse",
-    "code_broad",
-    "chat_broad",
-    "math_word",
-    "python_tool",
-    "code_broad",
-    "chat_broad",
-    "math_arithmetic",
     "grounded_answerable",
+    "math_arithmetic",
+    "python_tool",
+    "math_word",
+    "grounded_answerable",
+    "warehouse",
+    "python_tool",
+    "math_word",
+    "grounded_answerable",
+    "math_arithmetic",
+    "python_tool",
+    "math_word",
 )
 _RL_SLOT_KINDS: tuple[_RlSlotKind, ...] = (
-    "code_broad",
+    "code_basic",
     "chat_broad",
     "math_word",
     "python_tool",
@@ -909,9 +909,9 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             cur_seed = base + i + attempt * 10_000_000
             cand_prefix: tuple[int, ...] | None = None
             cand_world: ToolWorldState | None = None
-            if kind == "code_broad":
-                t_bc = make_broad_code(cur_seed, split="train")
-                cand = replace(t_bc, max_new_tokens=min(max_new_tokens, 512))
+            if kind == "code_basic":
+                t_c = make_code(cur_seed, language="python", split="train")
+                cand = replace(t_c, max_new_tokens=min(max_new_tokens, 256))
             elif kind == "chat_broad":
                 t_ch = make_compositional_chat(cur_seed, split="train")
                 cand = replace(t_ch, max_new_tokens=min(max_new_tokens, 256))

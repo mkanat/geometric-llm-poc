@@ -1068,10 +1068,10 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             m_small, tok, cache_dir=tamper_dir, max_examples=1
         )
 
-    # 3. Extended 8K RL v3 task batching (4 code_broad, 4 chat_broad, 3 math_word, 2 py_tool, 1 math, 1 grd, 1 wh)!
+    # 3. Extended 8K RL v4 pilot-calibrated task batching (4 py_tool, 4 math_word, 3 grd, 2 math, 1 code, 1 chat, 1 wh)!
     from aro.train.posttrain_rollouts import shard_global_minibatches, task_rl_stratum  # noqa: PLC0415
 
-    assert posttrain_worker.RL_RECIPE_VERSION == "v3"
+    assert posttrain_worker.RL_RECIPE_VERSION == "v4"
     rl_tasks, _rl_worlds = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
         tok,
         seed=42,
@@ -1086,16 +1086,16 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         st = task_rl_stratum(t)
         strata_counts[st] = strata_counts.get(st, 0) + 1
     assert strata_counts == {
-        "code_broad": 4,
-        "chat_broad": 4,
-        "math_word": 3,
-        "python_tool": 2,
-        "math_arithmetic": 1,
-        "grounded_answerable": 1,
+        "python_tool": 4,
+        "math_word": 4,
+        "grounded_answerable": 3,
+        "math_arithmetic": 2,
+        "code_basic": 1,
+        "chat_broad": 1,
         "warehouse": 1,
     }
     py_tool_tasks = [t for t in rl_tasks if t.private_key.get("tool_kind") == "python_repl"]
-    assert len(py_tool_tasks) == 2
+    assert len(py_tool_tasks) == 4
     rl_wh = [t for t in rl_tasks if t.domain == "tools" and t.private_key.get("tool_kind") != "python_repl"]
     assert len(rl_wh) == 1
     assert all(t.max_new_tokens >= 256 for t in rl_wh)
@@ -2346,11 +2346,11 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
     )
     assert ok is True
     assert res["stage"] == "rl_pilot"
-    assert res["recipe_version"] == "v3"
+    assert res["recipe_version"] == "v4"
     assert res["batches_completed"] == 1
     assert res["total_groups"] == 2
     assert isinstance(res["strata"], dict)
-    assert set(cast("dict[str, object]", res["strata"]).keys()) == {"code_broad", "chat_broad"}
+    assert set(cast("dict[str, object]", res["strata"]).keys()) == {"code_basic", "chat_broad"}
     rep_file = tmp_path / "att_rl_pilot" / "rl_pilot_report.json"
     assert rep_file.is_file()
     disk_rep = cast("dict[str, object]", json.loads(rep_file.read_text(encoding="utf-8")))

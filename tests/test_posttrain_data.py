@@ -2274,7 +2274,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
             bad_polish_low, tier="lite", sft_profile="arithmetic_polish", min_pref_pairs=0
         )
 
-    # Synthetic cap enforcement rejects >14% local scored share AND >25% local record share!
+    # Synthetic cap enforcement rejects >14% local scored share AND >40% local record share!
     v2_domains = {"chat": 3500, "code": 3000, "reasoning": 1000, "math": 1400, "tools": 600, "grounded": 500}
     bad_local_scored = PostTrainManifest(
         "bad_loc_sc",
@@ -2312,7 +2312,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         "",
         "",
         scored_tokens_by_source={"local_chat": 500, "smoltalk2": 9_500},  # 5% <= 10%
-        local_records=30,  # 30% > 25%
+        local_records=45,  # 45% > 40%
         total_records=100,
     )
     with pytest.raises(ValueError, match="local record share"):

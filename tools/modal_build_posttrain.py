@@ -252,7 +252,7 @@ SFT_BUILD_PROFILES: dict[SftProfileName, SftBuildProfile] = {
         magicoder_non_python_share=0.080,
         local_scored_min=0.0,
         local_scored_max=0.14,
-        max_local_record_share=0.25,
+        max_local_record_share=0.40,
     ),
     "arithmetic_polish": SftBuildProfile(
         name="arithmetic_polish",

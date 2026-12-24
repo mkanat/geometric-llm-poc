@@ -161,7 +161,6 @@ class PostTrainManifest:
     local_records: int = 0
     total_records: int = 0
     think_scored_tokens: int = 0
-    update_scored_tokens: tuple[int, ...] = ()
     concise_python_scored_tokens: int = 0
 
     @property
@@ -544,7 +543,7 @@ def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
     batch_positions: int,
     balance_block_updates: int,
     min_utilization: float,
-) -> tuple[BucketStats, list[int]]:
+) -> BucketStats:
     """Pack items in stratified balanced update blocks and stream-write shard files with bounded RAM."""
     b_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.blake2b(f"pack_blocks:{seed}:{b_len}".encode(), digest_size=8).digest()
@@ -582,7 +581,6 @@ def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
     total_windows = 0
     total_used_pos = 0
     total_scored = 0
-    window_scored_list: list[int] = []
     carry_wins: list[PackedWindow] = []
 
     with ids_tmp.open("wb") as f_ids, mask_tmp.open("wb") as f_mask, meta_tmp.open("wb") as f_meta:
@@ -640,7 +638,6 @@ def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
             for w in ordered_wins:
                 total_used_pos += w.used_positions
                 total_scored += w.scored_tokens
-                window_scored_list.append(w.scored_tokens)
 
         if bit_carry.size > 0:
             tail_bytes = np.packbits(bit_carry, bitorder="little").tobytes()
@@ -655,7 +652,7 @@ def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
     util = total_used_pos / float(total_pos)
     if util < min_utilization:
         raise ValueError(f"Bucket L={b_len} utilization {util:.3f} < required {min_utilization:.3f}")
-    stats = BucketStats(
+    return BucketStats(
         bucket_len=b_len,
         num_windows=total_windows,
         used_positions=total_used_pos,
@@ -666,44 +663,6 @@ def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
         mask_sha256=mask_hasher.hexdigest(),
         meta_sha256=meta_hasher.hexdigest(),
     )
-    return stats, window_scored_list
-
-
-def _compute_update_scored_tokens(
-    bucket_stats: Mapping[int, BucketStats],
-    window_scored_by_bucket: Mapping[int, Sequence[int]],
-    batch_positions: int,
-) -> tuple[int, ...]:
-    if batch_positions <= 0:
-        return ()
-    valid = [b for b in sorted(bucket_stats) if batch_positions % b == 0]
-    if not valid:
-        return ()
-    cap = {b: bucket_stats[b].num_windows // (batch_positions // b) for b in valid}
-    schedulable = [b for b in valid if cap[b] > 0]
-    if not schedulable:
-        return ()
-    if len(schedulable) == 1:
-        b = schedulable[0]
-        wpu = batch_positions // b
-        w_sc = window_scored_by_bucket[b]
-        return tuple(sum(w_sc[i * wpu : (i + 1) * wpu]) for i in range(cap[b]))
-    # Multi-bucket build: summarize per-update scored tokens in proportional bucket order.
-    total_steps = sum(cap[b] for b in schedulable)
-    sched = _plan_bucket_schedule_from_buckets(
-        bucket_stats,
-        total_steps=total_steps,
-        batch_positions=batch_positions,
-        world_size=1,
-        allow_wrap=False,
-    )
-    cursors = dict.fromkeys(schedulable, 0)
-    out: list[int] = []
-    for b_len, wpu in sched:
-        cur = cursors[b_len]
-        out.append(sum(window_scored_by_bucket[b_len][cur : cur + wpu]))
-        cursors[b_len] = cur + wpu
-    return tuple(out)
 
 
 def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
@@ -827,12 +786,11 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
 
     _backfill_larger_buckets(bucket_records, sorted_buckets)
     bucket_stats: dict[int, BucketStats] = {}
-    window_scored_by_bucket: dict[int, list[int]] = {}
     for b_len in sorted_buckets:
         recs = bucket_records[b_len]
         if not recs:
             continue
-        st, win_sc = _pack_and_write_bucket_balanced(
+        bucket_stats[b_len] = _pack_and_write_bucket_balanced(
             recs,
             b_len,
             out_dir / f"sft_L{b_len}",
@@ -841,11 +799,6 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
             balance_block_updates=recipe.balance_block_updates,
             min_utilization=recipe.min_utilization,
         )
-        bucket_stats[b_len] = st
-        window_scored_by_bucket[b_len] = win_sc
-    update_scored = _compute_update_scored_tokens(
-        bucket_stats, window_scored_by_bucket, recipe.batch_positions
-    )
 
     packed_pairs: list[PackedPrefSlot] = []
     seen_pair_fps: set[str] = set()
@@ -937,7 +890,6 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         local_records=local_records,
         total_records=total_records,
         think_scored_tokens=think_scored,
-        update_scored_tokens=update_scored,
         concise_python_scored_tokens=concise_python_scored,
     )
     payload: dict[str, object] = {
@@ -969,7 +921,6 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         "local_records": manifest.local_records,
         "total_records": manifest.total_records,
         "think_scored_tokens": manifest.think_scored_tokens,
-        "update_scored_tokens": list(manifest.update_scored_tokens),
         "concise_python_scored_tokens": manifest.concise_python_scored_tokens,
     }
     _ = atomic_write_json(out_dir / "manifest.json", payload)
@@ -1310,9 +1261,6 @@ def _verify_build_raw(  # noqa: PLR0912, PLR0914, PLR0915
         local_records=int(str(raw["local_records"])),
         total_records=int(str(raw["total_records"])),
         think_scored_tokens=int(str(raw["think_scored_tokens"])),
-        update_scored_tokens=tuple(
-            int(str(x)) for x in cast("list[object]", raw["update_scored_tokens"])
-        ),
         concise_python_scored_tokens=int(str(raw["concise_python_scored_tokens"])),
     )
     return manifest, raw, man_sha
@@ -1504,16 +1452,23 @@ def _pick_group_bucket(
     return b_len
 
 
-def _plan_bucket_schedule_from_buckets(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
-    buckets: Mapping[int, BucketStats],
+def plan_bucket_schedule(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+    manifest: PostTrainManifest,
     *,
     total_steps: int,
     batch_positions: int,
     world_size: int,
     max_seq_len: int | None = None,
     long_fraction: float | None = None,
-    allow_wrap: bool = False,
+    allow_wrap: bool | None = None,
 ) -> list[tuple[int, int]]:
+    """Return deterministic per-step `(bucket_len, local_windows_per_step)` covering valid occupied buckets.
+
+    When `allow_wrap` is False (default for non-fixture builds), caps every bucket to its available
+    complete distributed batches and raises `ValueError` if total or long-context quotas exceed capacity.
+    """
+    buckets = manifest.buckets
+    eff_allow_wrap = manifest.is_fixture if allow_wrap is None else allow_wrap
     occupied = sorted(buckets.keys())
     if not occupied:
         raise ValueError("PostTrainManifest contains no occupied SFT buckets")
@@ -1528,7 +1483,7 @@ def _plan_bucket_schedule_from_buckets(  # noqa: PLR0912, PLR0913, PLR0914, PLR0
             + f"batch_positions={batch_positions} across world_size={world_size}"
         )
     cap_steps: dict[int, int] | None = None
-    if not allow_wrap:
+    if not eff_allow_wrap:
         cap_steps = {
             b: buckets[b].num_windows // (batch_positions // b) for b in valid
         }
@@ -1603,32 +1558,6 @@ def _plan_bucket_schedule_from_buckets(  # noqa: PLR0912, PLR0913, PLR0914, PLR0
             b_len = _pick_group_bucket(schedulable, weights, credits, used, cap_steps)
             schedule.append((b_len, batch_positions // (world_size * b_len)))
     return schedule
-
-
-def plan_bucket_schedule(  # noqa: PLR0913
-    manifest: PostTrainManifest,
-    *,
-    total_steps: int,
-    batch_positions: int,
-    world_size: int,
-    max_seq_len: int | None = None,
-    long_fraction: float | None = None,
-    allow_wrap: bool | None = None,
-) -> list[tuple[int, int]]:
-    """Return deterministic per-step `(bucket_len, local_windows_per_step)` covering valid occupied buckets.
-
-    When `allow_wrap` is False (default for non-fixture builds), caps every bucket to its available
-    complete distributed batches and raises `ValueError` if total or long-context quotas exceed capacity.
-    """
-    return _plan_bucket_schedule_from_buckets(
-        manifest.buckets,
-        total_steps=total_steps,
-        batch_positions=batch_positions,
-        world_size=world_size,
-        max_seq_len=max_seq_len,
-        long_fraction=long_fraction,
-        allow_wrap=manifest.is_fixture if allow_wrap is None else allow_wrap,
-    )
 
 
 def _read_bucket_window_meta(build_dir: Path, bucket_len: int) -> list[dict[str, object]]:

@@ -15,8 +15,7 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, cast
 
 from aro.train.distributed import parse_modal_gpu_count
-from aro.train.scaling_runner import ScalingJobSpec as ScalingJobSpec  # noqa: PLC0414
-from aro.train.scaling_runner import check_cost_admission
+from aro.train.scaling_runner import ScalingJobSpec, check_cost_admission
 from aro.train.sota_717m import (
     ARCH_717M_SPECS,
     SCHEDULE_717M_SPECS,
@@ -68,7 +67,7 @@ def normalize_budget_phase(phase: str) -> BudgetPhase:
         return "calibration"
     if phase in {"eval", "eval_locked"}:
         return "eval"
-    if phase in {"extension", "long_extension"}:
+    if phase == "long_extension":
         return "long_extension"
     if phase == "sft":
         return "sft"
@@ -1366,7 +1365,7 @@ def estimate(  # noqa: PLR0913, PLR0914, PLR0915
     cpu_build_h = plan.cpu_build_hours if run_cpu_build else 0.0
     cpu_build_usd = cpu_build_h * MODAL_CPU_MEM_4C_16G_USD_PER_HOUR
 
-    ext_est = StageCostEstimate("extension", ext_h, ext_h * agg_usd_per_h)
+    ext_est = StageCostEstimate("long_extension", ext_h, ext_h * agg_usd_per_h)
     sft_est = StageCostEstimate("sft", sft_h, sft_h * agg_usd_per_h)
     pref_est = StageCostEstimate("pref", pref_h, pref_h * agg_usd_per_h)
     rl_est = StageCostEstimate("rl", rl_h, rl_h * agg_usd_per_h)
@@ -1462,7 +1461,6 @@ def admit(  # noqa: PLR0913
     *,
     jobs: Sequence[ScheduledJob] | None = None,
     include_cpu_build: bool | None = None,
-    include_calibrate: bool | None = None,
     stage_remaining_fractions: Mapping[str, float] | None = None,
     eval_baseline_cached: bool = False,
 ) -> AdmissionResult:
@@ -1474,7 +1472,6 @@ def admit(  # noqa: PLR0913
         rates,
         jobs=jobs,
         include_cpu_build=eff_cpu_build,
-        include_calibrate=include_calibrate,
         stage_remaining_fractions=stage_remaining_fractions,
         eval_baseline_cached=eval_baseline_cached,
     )
@@ -1531,24 +1528,22 @@ def resolve_long_extension_spec(
     plan: PostTrainSpec,
     *,
     run_name: str,
-    resume_training_config: Mapping[str, object] | None = None,
-    require_resume_config: bool = False,
+    resume_training_config: Mapping[str, object] | None,
     resume_step: int | None = None,
 ) -> ScalingJobSpec:
     """Build the `717M c8` `long_extension` `ScalingJobSpec` from `sota_717m` (`POST_TRAINING.md` §2.1).
 
     Supports configurable `extra_pretrain_tokens` by constructing a matching `Schedule717MSpec`
-    when `plan.extra_pretrain_tokens != DEFAULT_LONG_EXT_TOKENS`. In production
-    (`require_resume_config=True`), requires real saved `resume_training_config` from the
-    completed `extension` checkpoint on the mounted volume.
+    when `plan.extra_pretrain_tokens != DEFAULT_LONG_EXT_TOKENS`. Always requires real saved
+    `resume_training_config` loaded from the completed `extension` or partial `long_extension` checkpoint.
     """
     if plan.long_extension != "run":
         raise ValueError(f"resolve_long_extension_spec requires long_extension='run', got {plan.long_extension!r}")
     if not plan.extension_resume:
         raise ValueError("long_extension='run' requires extension_resume pointing to the completed extension checkpoint")
-    if require_resume_config and resume_training_config is None:
+    if resume_training_config is None:
         raise ValueError(
-            "Production long_extension requires real saved training_config loaded from the extension resume checkpoint"
+            "long_extension requires real saved training_config loaded from the extension resume checkpoint"
         )
 
     base_sched = SCHEDULE_717M_SPECS["21b"]
@@ -1562,80 +1557,64 @@ def resolve_long_extension_spec(
             segment_updates=min(base_sched.segment_updates, long_ext_updates),
         )
 
-    if resume_training_config is not None:
-        saved = ScalingJobSpec.from_payload(dict(resume_training_config))
-        if saved.corpus_phase == "extension":
-            if resume_step is not None and saved.target_steps > 0 and resume_step < saved.target_steps:
-                raise ValueError(
-                    f"extension_resume is incomplete: step={resume_step} < extension target_steps={saved.target_steps}"
-                )
-            reset_cursor = True
-        elif saved.corpus_phase == "long_extension":
-            reset_cursor = False
-        else:
+    saved = ScalingJobSpec.from_payload(dict(resume_training_config))
+    if saved.corpus_phase == "extension":
+        if resume_step is not None and saved.target_steps > 0 and resume_step < saved.target_steps:
             raise ValueError(
-                "long_extension must resume from completed 'extension' phase or partial 'long_extension' phase, "
-                + f"got {saved.corpus_phase!r}"
+                f"extension_resume is incomplete: step={resume_step} < extension target_steps={saved.target_steps}"
             )
-        validate_v5_c8_parent_contract(
-            saved.model_cfg,
-            num_params=EXPECTED_717M_C8_PARAMS,
-            expected_max_seq_len=None,
+        reset_cursor = True
+    elif saved.corpus_phase == "long_extension":
+        reset_cursor = False
+    else:
+        raise ValueError(
+            "long_extension must resume from completed 'extension' phase or partial 'long_extension' phase, "
+            + f"got {saved.corpus_phase!r}"
         )
-        c8 = ARCH_717M_SPECS["c8"]
-        eff_batch = saved.microbatch_size * saved.grad_accum_steps * saved.seq_len
-        if plan.extra_pretrain_tokens % eff_batch != 0:
-            raise ValueError(
-                f"extra_pretrain_tokens={plan.extra_pretrain_tokens} must be divisible by inherited "
-                + f"global_batch_tokens={eff_batch}"
-            )
-        base_spec = make_717m_phase_spec(
-            c8,
-            sched,
-            run_name=run_name,
-            corpus_subdir=saved.corpus_subdir,
-            phase="long_extension",
-            optimizer=saved.optimizer_mode,
-            fp8_mode=saved.fp8_mode,
-            gpu=plan.gpu,
-            global_batch_tokens=eff_batch,
-            resume_from=plan.extension_resume,
-            reset_data_cursor=reset_cursor,
-            peak_lr=saved.peak_lr,
+    validate_v5_c8_parent_contract(
+        saved.model_cfg,
+        num_params=EXPECTED_717M_C8_PARAMS,
+        expected_max_seq_len=None,
+    )
+    c8 = ARCH_717M_SPECS["c8"]
+    eff_batch = saved.microbatch_size * saved.grad_accum_steps * saved.seq_len
+    if plan.extra_pretrain_tokens % eff_batch != 0:
+        raise ValueError(
+            f"extra_pretrain_tokens={plan.extra_pretrain_tokens} must be divisible by inherited "
+            + f"global_batch_tokens={eff_batch}"
         )
-        return replace(
-            base_spec,
-            batch_reader_mode=saved.batch_reader_mode,
-            precision=saved.precision,
-            weight_decay=saved.weight_decay,
-            emb_weight_decay=saved.emb_weight_decay,
-            beta2=saved.beta2,
-            eval_tokens=saved.eval_tokens,
-            min_lr=saved.min_lr,
-            cooldown_curve=saved.cooldown_curve,
-            adamw_lr_scale=saved.adamw_lr_scale,
-            grad_clip=saved.grad_clip,
-            warmup_steps=saved.warmup_steps,
-            fast_hopper=saved.fast_hopper,
-            freeze_embeddings=saved.freeze_embeddings,
-            seed=saved.seed,
-            emb_seed=saved.emb_seed,
-            body_seed=saved.body_seed,
-        )
-
-    return make_717m_phase_spec(
-        ARCH_717M_SPECS["c8"],
+    base_spec = make_717m_phase_spec(
+        c8,
         sched,
         run_name=run_name,
-        corpus_subdir="scaling_v5/sota_v5_21b/b01",
+        corpus_subdir=saved.corpus_subdir,
         phase="long_extension",
-        optimizer="muon_adamw",
-        fp8_mode="safe",
+        optimizer=saved.optimizer_mode,
+        fp8_mode=saved.fp8_mode,
         gpu=plan.gpu,
-        global_batch_tokens=DEFAULT_LONG_EXT_GLOBAL_BATCH,
+        global_batch_tokens=eff_batch,
         resume_from=plan.extension_resume,
-        reset_data_cursor=True,
-        peak_lr=0.0,
+        reset_data_cursor=reset_cursor,
+        peak_lr=saved.peak_lr,
+    )
+    return replace(
+        base_spec,
+        batch_reader_mode=saved.batch_reader_mode,
+        precision=saved.precision,
+        weight_decay=saved.weight_decay,
+        emb_weight_decay=saved.emb_weight_decay,
+        beta2=saved.beta2,
+        eval_tokens=saved.eval_tokens,
+        min_lr=saved.min_lr,
+        cooldown_curve=saved.cooldown_curve,
+        adamw_lr_scale=saved.adamw_lr_scale,
+        grad_clip=saved.grad_clip,
+        warmup_steps=saved.warmup_steps,
+        fast_hopper=saved.fast_hopper,
+        freeze_embeddings=saved.freeze_embeddings,
+        seed=saved.seed,
+        emb_seed=saved.emb_seed,
+        body_seed=saved.body_seed,
     )
 
 
@@ -1647,7 +1626,7 @@ def validate_v5_c8_parent_contract(  # noqa: PLR0912, PLR0913
     parent_summary: Mapping[str, object] | None = None,
     expected_corpus_manifest_hash: str | None = None,
     expected_tokenizer_sha256: str | None = None,
-    required_milestone: Literal["21b", "7b_qual", "long_extension"] | None = None,
+    required_milestone: Literal["21b", "long_extension"] | None = None,
 ) -> None:
     """Verify complete probability- & geometry-affecting fields + lineage against canonical 717M c8 contract."""
     if num_params != EXPECTED_717M_C8_PARAMS:
@@ -1710,11 +1689,4 @@ def validate_v5_c8_parent_contract(  # noqa: PLR0912, PLR0913
             ):
                 raise ValueError(
                     f"Production 21B post-training requires >=20B tokens_seen, got phase={phase!r}, tokens_seen={tokens_seen}"
-                )
-            elif required_milestone == "7b_qual" and (
-                phase not in {"main", "extension", "long_extension", "sft", "pref", "rl"}
-                or (phase in {"main", "extension"} and tokens_seen < 6_000_000_000)
-            ):
-                raise ValueError(
-                    f"7B qualification requires >=6B tokens_seen, got phase={phase!r}, tokens_seen={tokens_seen}"
                 )

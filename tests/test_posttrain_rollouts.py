@@ -593,6 +593,7 @@ def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
         top_k: int = 0,
         im_end_token_id: int = IM_END_ID,
         seeds: list[int] | None = None,
+        max_new_tokens_per_prompt: list[int] | None = None,
     ) -> ActionBatch:
         call_prompt_counts.append(len(prompt_ids))
         return real_sample(
@@ -603,6 +604,7 @@ def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
             top_k=top_k,
             im_end_token_id=im_end_token_id,
             seeds=seeds,
+            max_new_tokens_per_prompt=max_new_tokens_per_prompt,
         )
 
     monkeypatch.setattr(session, "sample_actions", _spy_sample)
@@ -615,10 +617,17 @@ def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
         byte_table=bt,
         verifier=lambda _t, _a, _w: (1.0, None),
         seed=42,
+        strata_by_task={t0.task_id: "math_arithmetic", t1.task_id: "math_word"},
     )
     assert call_prompt_counts == [2]
     assert [tr.task_id for tr in batch.trajectories] == [t0.task_id, t0.task_id, t1.task_id, t1.task_id]
     assert [tr.group_id for tr in batch.trajectories] == [0, 0, 1, 1]
+    assert [tr.stratum for tr in batch.trajectories] == [
+        "math_arithmetic",
+        "math_arithmetic",
+        "math_word",
+        "math_word",
+    ]
 
 
 def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PLR0915
@@ -728,9 +737,10 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
         top_k: int = 0,
         im_end_token_id: int = IM_END_ID,
         seeds: list[int] | None = None,
+        max_new_tokens_per_prompt: list[int] | None = None,
     ) -> ActionBatch:
         nonlocal call_idx
-        _ = (max_new_tokens, temperature, top_k, im_end_token_id, seeds)
+        _ = (max_new_tokens, temperature, top_k, im_end_token_id, seeds, max_new_tokens_per_prompt)
         if call_idx == 0:
             call_idx += 1
             acts = tuple(scripted_turn0[:group_size])

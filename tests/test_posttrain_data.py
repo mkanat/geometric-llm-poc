@@ -189,16 +189,7 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
     assert adapt_math({"problem": "1+1", "generated_solution": "Final Answer: 5\n\\boxed{12}", "expected_answer": "12"}, counter=mc) is None
     assert adapt_math({"problem": "1+1", "generated_solution": "No answer", "expected_answer": "2"}, counter=mc) is None
     assert adapt_math({"problem": "", "generated_solution": "x", "expected_answer": "1"}, counter=mc) is None
-    assert (
-        adapt_math(
-            {"problem": "1+1", "generated_solution": "\\boxed{2}", "expected_answer": "2", "majority_vote_only": True},
-            for_rl=True,
-            counter=mc,
-        )
-        is None
-    )
     assert mc.accepted == 3
-    assert mc.reasons["majority_vote_quarantined_from_rl"] == 1
 
     cc = QuarantineCounter()
     py_res = adapt_code({"problem": "Sum", "solution": "```python\ndef f(): return 1\n```"}, counter=cc)
@@ -1322,17 +1313,12 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
     assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) == pytest.approx(0.117)
     assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) <= mbp.MAX_LOCAL_SCORED_SHARE
     assert mbp.MAX_LOCAL_CODE_EXAMPLES == 2_500
-    for prof_name, prof in mbp.SFT_BUILD_PROFILES.items():
-        assert sum(prof.domain_shares.values()) == pytest.approx(1.0), prof_name
-        assert prof.local_scored_min <= sum(prof.local_shares.values()) <= prof.local_scored_max
-        for dom, target in prof.domain_shares.items():
-            hf_sum = sum(w for _, w in prof.hf_source_shares[dom])
-            loc_sum = prof.local_shares.get(dom, 0.0)
-            assert hf_sum + loc_sum == pytest.approx(target), f"Profile {prof_name} domain {dom} mismatch"
-        mag_target = dict(prof.hf_source_shares["code"])["magicoder_oss"]
-        assert prof.magicoder_python_share + prof.magicoder_non_python_share == pytest.approx(mag_target)
-    with pytest.raises(ValueError, match="Unknown sft_profile"):
-        _ = mbp.resolve_sft_profile("unknown_profile")
+    for dom, target in mbp.TARGET_SFT_DOMAIN_SHARES.items():
+        hf_sum = sum(w for _, w in mbp.SFT_V2_HF_SOURCE_SHARES[dom])
+        loc_sum = mbp.SFT_V2_LOCAL_SHARES.get(dom, 0.0)
+        assert hf_sum + loc_sum == pytest.approx(target), f"Domain {dom} mismatch"
+    mag_target = dict(mbp.SFT_V2_HF_SOURCE_SHARES["code"])["magicoder_oss"]
+    assert pytest.approx(mag_target) == mbp.SFT_V2_MAGICODER_PYTHON_SHARE + mbp.SFT_V2_MAGICODER_NON_PYTHON_SHARE
     for t_name in ("lite", "standard", "max"):
         spec = resolve_plan(t_name)
         reqs = mbp.PRODUCTION_TIER_REQUIREMENTS[t_name]
@@ -2010,7 +1996,8 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     assert man.local_records == 0
     assert man.local_scored_tokens == 0
     assert sum(man.scored_tokens_by_source.values()) == sum(man.domain_scored_tokens.values())
-    assert len(man.update_scored_tokens) >= 4
+    n_updates = man.buckets[512].num_windows // (2048 // 512)
+    assert n_updates >= 4
 
     # Zero unintended record repetition across all packed windows!
     seen_rids: list[str] = []
@@ -2020,7 +2007,11 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     assert len(seen_rids) == len(set(seen_rids)) == 160
 
     # Per-update scored-token density is tightly balanced across updates!
-    upd_sc = man.update_scored_tokens
+    full_stats = scheduled_prefix_stats(
+        man, out_dir, total_steps=n_updates, batch_positions=2048, world_size=1, allow_wrap=False
+    )
+    upd_sc = cast("list[int]", full_stats["update_scored_tokens"])
+    assert len(upd_sc) == n_updates
     mean_u = sum(upd_sc) / float(len(upd_sc))
     assert min(upd_sc) >= mean_u * 0.75
     assert max(upd_sc) <= mean_u * 1.25
@@ -2054,7 +2045,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     with pytest.raises(ValueError, match="requires occupied >=4096"):
         _ = resolve_steps_for_scored_target(man, out_dir, 100, 2048, 1, 512, long_fraction=0.125, allow_wrap=False)
 
-    # Multi-bucket build exercises multi-bucket `update_scored_tokens` and `long_fraction > 0` resolution!
+    # Multi-bucket build exercises `long_fraction > 0` resolution!
     mb_dir = tmp_path / "multi_bucket_res"
     mb_rows: list[PostTrainRow] = []
     for i in range(160):
@@ -2076,7 +2067,6 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     )
     assert 2048 in mb_man.buckets
     assert 4096 in mb_man.buckets
-    assert len(mb_man.update_scored_tokens) >= 2
     mb_steps = resolve_steps_for_scored_target(
         mb_man, mb_dir, 100, 4096, 1, 4096, long_fraction=0.5, allow_wrap=False
     )
@@ -2219,60 +2209,6 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     assert pref_sources_touched == []
     assert not (tmp_path / "posttrain" / "data" / "pt_sft_only" / "pref_L2048").exists()
     assert sft_only_rec["pref_pairs_target"] == 0
-
-    # Verify arithmetic_polish continuation profile builds, records profile digest, and rejects mismatched-profile reuse!
-    polish_man, polish_rec = build_posttrain_release(
-        tier="lite",
-        build_id="pt_polish_only",
-        tokenizer_path=tok_file,
-        out_root=tmp_path,
-        is_fixture=False,
-        hf_loader=_sft_only_hf,
-        sft_scored_tokens=32_000,
-        pref_pairs=0,
-        eval_exclusion_cases=4,
-        sft_profile="arithmetic_polish",
-    )
-    assert polish_man.pref_pairs == 0
-    assert polish_rec["sft_profile"] == "arithmetic_polish"
-    assert isinstance(polish_rec["sft_profile_digest"], str)
-    with pytest.raises(ValueError, match="sft_profile="):
-        _ = build_posttrain_release(
-            tier="lite",
-            build_id="pt_polish_only",
-            tokenizer_path=tok_file,
-            out_root=tmp_path,
-            is_fixture=False,
-            hf_loader=_sft_only_hf,
-            sft_scored_tokens=32_000,
-            pref_pairs=0,
-            eval_exclusion_cases=4,
-            sft_profile="balanced",
-        )
-    # Also exercise arithmetic_polish local_scored_min failure path cleanly!
-    pol_domains = {"chat": 1900, "code": 1500, "reasoning": 500, "math": 2600, "tools": 2000, "grounded": 1500}
-    bad_polish_low = PostTrainManifest(
-        "bad_pol_low",
-        "t",
-        {2048: BucketStats(2048, 32_768, 67_108_864, 67_108_864, 1.0, 10_000, "", "", "")},
-        pol_domains,
-        100,
-        0,
-        0,
-        0,
-        0,
-        2048,
-        "",
-        "",
-        "",
-        scored_tokens_by_source={"local_math": 4_000, "openmathinstruct2": 6_000},
-        local_records=40,
-        total_records=100,
-    )
-    with pytest.raises(ValueError, match=r"below min 0\.53"):
-        _ = validate_production_release(
-            bad_polish_low, tier="lite", sft_profile="arithmetic_polish", min_pref_pairs=0
-        )
 
     # Synthetic cap enforcement rejects >14% local scored share AND >40% local record share!
     v2_domains = {"chat": 3500, "code": 3000, "reasoning": 1000, "math": 1400, "tools": 600, "grounded": 500}
@@ -3336,15 +3272,14 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
 
     tok = _tiny_v5_tokenizer()
     for lvl in (1, 2, 3):
-        for style in ("compact", "verbose"):
-            t = make_math(100 + lvl, level=lvl, request_think=False, split="train", trace_style=style)
-            assert t.private_key["require_think"] is False
-            assert t.reference_conversation is not None
-            asst = t.reference_conversation.turns[-1]
-            assert asst.think is not None
-            assert str(t.private_key["expected_answer"]) in asst.think
-            if style == "compact" and lvl == 2:
-                assert "has no common factor" not in asst.think
+        t = make_math(100 + lvl, level=lvl, request_think=False, split="train")
+        assert t.private_key["require_think"] is False
+        assert t.reference_conversation is not None
+        asst = t.reference_conversation.turns[-1]
+        assert asst.think is not None
+        assert str(t.private_key["expected_answer"]) in asst.think
+        if lvl == 2:
+            assert "has no common factor" not in asst.think
 
     # Curriculum C0-C3 + balanced reducible/irreducible L2 + non-train rejection.
     for diff in ("c0", "c1", "c2", "c3"):
@@ -3381,9 +3316,6 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
         assert final_turn.think is not None
         assert f"= {w.expected_final_total}." in final_turn.think
         assert f"within_budget = {'true' if w.within_budget else 'false'}." in final_turn.think
-        conv_v = make_tool_world_reference_conversation(w, trace_style="verbose")
-        assert conv_v.turns[-1].think is not None
-        assert f"Total = {w.expected_final_total}." in conv_v.turns[-1].think
     with pytest.raises(ValueError, match="only permitted on split='train'"):
         _ = make_tool_world(1, turns=4, split="dev", train_easy=True)
 
@@ -3393,10 +3325,6 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
         asst = g.reference_conversation.turns[-1]
         assert asst.think is not None
         assert f"= {g.private_key['answer']}." in asst.think
-        g_v = make_grounded(300, tok, 256, variant=g_var, split="train", trace_style="verbose")
-        assert g_v.reference_conversation is not None
-        assert g_v.reference_conversation.turns[-1].think is not None
-        assert f"Total = {g_v.private_key['answer']}." in g_v.reference_conversation.turns[-1].think
     with pytest.raises(ValueError, match="only permitted on split='train'"):
         _ = make_grounded(300, tok, 256, variant="normal", split="dev", train_easy=True)
     g_miss = make_grounded(300, tok, 256, variant="missing", split="train")
@@ -3452,44 +3380,3 @@ def test_hf_cache_file_selection_and_offline_loader(tmp_path: Path) -> None:
     loader = mbp._make_cached_hf_loader(tmp_path)  # pyright: ignore[reportPrivateUsage]
     rows = list(loader(spec))
     assert rows == [{"problem": "p1", "solution": "s1"}]
-
-
-def test_arithmetic_decomposition_edge_cases() -> None:
-    """Verify running-total add/sub, iterative prime fraction reduction, and L3 division checks on all edge cases."""
-    import aro.data.posttrain_tasks as pt_tasks  # noqa: PLC0415
-
-    # Carry/borrow across zeros, zero operands, equal operands, crossing zero, negative operands, multiples of 10.
-    assert pt_tasks._decompose_add(4410, 1176) == (  # pyright: ignore[reportPrivateUsage]
-        "4410 + 1000 = 5410, 5410 + 100 = 5510, 5510 + 70 = 5580, 5580 + 6 = 5586"
-    )
-    assert pt_tasks._decompose_add(0, 125) == "0 + 125 = 125"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_add(40, 0) == "40 + 0 = 40"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_add(50, 30) == "50 + 30 = 80"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_add(50, -15) == "50 - 10 = 40, 40 - 5 = 35"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_sub(1000, 179) == "1000 - 100 = 900, 900 - 70 = 830, 830 - 9 = 821"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_sub(84, 175) == "84 - 100 = -16, -16 - 70 = -86, -86 - 5 = -91"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_sub(42, 42) == "42 - 42 = 0"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_sub(42, 0) == "42 - 0 = 42"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_sub(42, 20) == "42 - 20 = 22"  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_sub(10, -25) == "10 + 20 = 30, 30 + 5 = 35"  # pyright: ignore[reportPrivateUsage]
-
-    # Iterative prime-factor fraction reduction: coprime, repeated factors, multiple distinct factors, improper, integer.
-    assert "no common factor" in pt_tasks._decompose_reduce_fraction(17, 15)  # pyright: ignore[reportPrivateUsage]
-    assert "giving 17/15." in pt_tasks._decompose_reduce_fraction(17, 15)  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_reduce_fraction(148, 84) == (  # pyright: ignore[reportPrivateUsage]
-        "Reduce 148/84: /2 -> 74/42, /2 -> 37/21; coprime, giving 37/21."
-    )
-    assert pt_tasks._decompose_reduce_fraction(210, 30) == (  # pyright: ignore[reportPrivateUsage]
-        "Reduce 210/30: /2 -> 105/15, /3 -> 35/5, /5 -> 7/1 = 7."
-    )
-    assert pt_tasks._decompose_reduce_fraction(13, 1) == "13/1 = 13."  # pyright: ignore[reportPrivateUsage]
-
-    # L3 integer division check: small quotient, multiple of 10, positive 2-digit, negative 2-digit.
-    assert pt_tasks._decompose_div_check(64, 16, 4) == "Divide by 16: 16 * 4 = 64, so x = 4."  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_div_check(140, 7, 20) == "Divide by 7: 7 * 20 = 140, so x = 20."  # pyright: ignore[reportPrivateUsage]
-    assert pt_tasks._decompose_div_check(351, 13, 27) == (  # pyright: ignore[reportPrivateUsage]
-        "Divide by 13: 13 * 20 = 260, remainder 351 - 260 = 91, 13 * 7 = 91, so x = 20 + 7 = 27."
-    )
-    assert pt_tasks._decompose_div_check(-322, 14, -23) == (  # pyright: ignore[reportPrivateUsage]
-        "Divide by 14: 14 * -20 = -280, remainder -322 - (-280) = -42, 14 * -3 = -42, so x = -20 - 3 = -23."
-    )

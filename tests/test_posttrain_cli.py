@@ -794,6 +794,26 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     assert saved_led.spent_usd == pytest.approx(101.0)
 
     # Failed long_extension eval promotion halts cleanly instead of running 8K SFT on unextended parent!
+    from aro.train.sota_717m import (  # noqa: PLC0415
+        ARCH_717M_SPECS,
+        SCHEDULE_717M_SPECS,
+        make_717m_phase_spec,
+    )
+
+    ext_base_spec = make_717m_phase_spec(
+        ARCH_717M_SPECS["c8"],
+        SCHEDULE_717M_SPECS["21b"],
+        run_name="aro717_v5_c8_ext",
+        corpus_subdir="scaling_v5/sota_v5_21b/b01",
+        phase="extension",
+        optimizer="muon_adamw",
+        fp8_mode="safe",
+        gpu="H100:8",
+        global_batch_tokens=131_072,
+        peak_lr=0.008,
+    )
+    ext_resume_ckpt = tmp_path / "resume_160k.pt"
+    torch.save({"step": 160_000, "training_config": ext_base_spec.to_payload()}, ext_resume_ckpt)
     ns_max = build_arg_parser().parse_args(
         [
             "--tier",
@@ -801,7 +821,7 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
             "--parent",
             "runs/base_21b.pt",
             "--extension-resume",
-            "runs/resume_160k.pt",
+            str(ext_resume_ckpt),
             "--sft-steps",
             "64",
             "--pref-steps",
@@ -843,7 +863,7 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     assert fake.ext_specs[0]["reset_data_cursor"] is True
     assert fake.ext_specs[1]["reset_data_cursor"] is False
     assert [(c[0], c[1], c[4]) for c in fake.calls] == [
-        ("long_extension", "runs/resume_160k.pt", None),
+        ("long_extension", str(ext_resume_ckpt), None),
         ("long_extension", "runs/ext_seg1.pt", None),
         ("eval", "runs/ext_8k.pt", "long_extension"),
         ("sft", "runs/ext_8k.pt", None),
@@ -1046,12 +1066,12 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
         attempt_dir="att",
         eval_panel_override="locked",
         expected_corpus_manifest_hash="d" * 64,
-        required_milestone="7b_qual",
+        required_milestone="long_extension",
     )
     assert lk_payload["eval_cases_per_domain"] == 128
     assert lk_payload["eval_grounded_cases"] == 256
     assert lk_payload["expected_corpus_manifest_hash"] == "d" * 64
-    assert lk_payload["required_milestone"] == "7b_qual"
+    assert lk_payload["required_milestone"] == "long_extension"
     sft_payload = build_stage_worker_payload("sft", lite_p, parent_path="runs/p.pt", parent_sha256="a" * 64, attempt_dir="a")
     assert "rl_max_new_tokens" not in sft_payload
     assert "sandbox_backend" not in sft_payload
@@ -1143,11 +1163,10 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noq
     from aro.train import posttrain_worker  # noqa: PLC0415
     from tools.modal_build_posttrain import build_frozen_eval_exclusions  # noqa: PLC0415
 
-    # P0-1: CPU probe image uses `mt.build_modal_image()` (same image spec as GPU image, with tokenizers/numpy).
-
-    assert type(mp_mod._cpu_probe_image) is type(mp_mod._gpu_image)  # pyright: ignore[reportPrivateUsage]
+    # P0-1: CPU probe function shares `_gpu_image` (`mt.build_modal_image()`, with tokenizers/numpy) without duplication.
     assert mp_mod.__file__ is not None
-    assert "_cpu_probe_image = mt.build_modal_image()" in _Path(mp_mod.__file__).read_text(encoding="utf-8")
+    assert not hasattr(mp_mod, "_cpu_probe_image")
+    assert "_gpu_image = mt.build_modal_image()" in _Path(mp_mod.__file__).read_text(encoding="utf-8")
 
     # P0-2: Fresh upgraded Lite campaign passes BOTH dry-run AND full auto-calibrated execution under $60!
     lite_plan = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt"))
@@ -1779,13 +1798,35 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
     assert reloaded.phase_spent("eval") == pytest.approx(0.0)
 
     # 5. Standalone `--stage long_extension` runs dynamically beyond the old 8-segment cap!
+    import torch as _torch_ext  # noqa: PLC0415
+
+    from aro.train.sota_717m import (  # noqa: PLC0415
+        ARCH_717M_SPECS,
+        SCHEDULE_717M_SPECS,
+        make_717m_phase_spec,
+    )
+
+    ext_only_ckpt = tmp_path / "resume_160k_standalone.pt"
+    ext_only_base = make_717m_phase_spec(
+        ARCH_717M_SPECS["c8"],
+        SCHEDULE_717M_SPECS["21b"],
+        run_name="aro717_ext_only",
+        corpus_subdir="scaling_v5/sota_v5_21b/b01",
+        phase="extension",
+        optimizer="muon_adamw",
+        fp8_mode="safe",
+        gpu="H100:8",
+        global_batch_tokens=131_072,
+        peak_lr=0.008,
+    )
+    _torch_ext.save({"step": 160_000, "training_config": ext_only_base.to_payload()}, ext_only_ckpt)
     plan_ext_only = resolve_plan(
         "standard",
         PostTrainOverrides(
             stage="long_extension",
             gpu="H100:8",
             long_extension_steps=1_280,
-            extension_resume="runs/resume_160k.pt",
+            extension_resume=str(ext_only_ckpt),
             parent="runs/base_21b.pt",
             long_extension_budget_usd=300.0,
             budget_usd=300.0,
@@ -2368,12 +2409,8 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     assert ok_path == str(inf_p)
     assert ok_sha == inf_sha
 
-    # Removing sidecar and substituting sibling inference checkpoint with unverified `latest_boundary.json` MUST FAIL!
+    # Removing sidecar and substituting sibling inference checkpoint MUST FAIL!
     res_p.with_suffix(".meta.json").unlink()
-    _ = (b_dir / "latest_boundary.json").write_text(
-        json.dumps({"resume_path": res_p.name, "infer_path": inf_p.name, "snapshot": snap_short}),
-        encoding="utf-8",
-    )
     _ = inf_p.write_bytes(b"substituted-sibling-checkpoint")
     with pytest.raises(ValueError, match="verified resume_sha256"):
         _ = mp_mod._recover_completed_boundary_checkpoint(  # pyright: ignore[reportPrivateUsage]
@@ -2386,13 +2423,13 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
             min_scored_tokens=999,
             probe=probe_b,
         )
-    # `latest_boundary.json` carrying BOTH `resume_sha256` AND original `infer_sha256` still catches substituted inference file!
-    _ = (b_dir / "latest_boundary.json").write_text(
+    # Restoring `.meta.json` sidecar with original `infer_sha256` catches the substituted inference file!
+    _ = res_p.with_suffix(".meta.json").write_text(
         json.dumps(
             {
-                "resume_path": res_p.name,
-                "infer_path": inf_p.name,
+                "resume_filename": res_p.name,
                 "resume_sha256": res_sha,
+                "infer_checkpoint": inf_p.name,
                 "infer_sha256": inf_sha,
                 "snapshot": snap_short,
             }
@@ -2868,7 +2905,7 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     for bad_patch in (
         {"final_loss": 0.0},
         {"final_loss": -1.0},
-        {"stopped_early_reason": "calibration_lr_probe_failed"},
+        {"stopped_early_reason": "calibration_sft_probe_failed"},
         {"calibration_failed": True},
     ):
         mut = {**good_rec, **bad_patch}
@@ -3385,7 +3422,6 @@ def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(t
         max_all,
         run_name="cd2_long",
         resume_training_config=cd2_ext_base.to_payload(),
-        require_resume_config=True,
         resume_step=cd2_ext_base.target_steps,
     )
     assert cd2_long.cooldown_curve == "one_minus_sqrt"

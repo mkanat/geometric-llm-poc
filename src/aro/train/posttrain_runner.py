@@ -14,7 +14,7 @@ import json
 import math
 import operator
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -46,15 +46,12 @@ from aro.train.posttrain_losses import (
 from aro.train.posttrain_state import (
     BoundarySnapshot,
     capture_local_rng_state,
-    publish_authoritative_boundary,
     record_interval,
     resume_boundary,
     save_boundary,
     save_recovery_fork_record,
-    write_boundary_meta_sidecar,
-    write_infer_checkpoint,
 )
-from aro.train.train_lm import WsdSchedule, cpu_state_dict, write_checkpoint, wsd_lr
+from aro.train.train_lm import WsdSchedule, wsd_lr
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -712,8 +709,6 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             stopped_reason = "wall_clock_deadline_reached"
             break
 
-    if dev.type == "cuda":  # pragma: no cover - live CUDA hang diagnostics
-        faulthandler.cancel_dump_traceback_later()
     infer_sha = last_infer_sha or (
         sha256_file(last_infer) if (ctx.is_primary and last_infer is not None and last_infer.is_file()) else ""
     )
@@ -845,101 +840,73 @@ def _validate_rollout_pair_before_update(  # noqa: PLR0913
     return worst_err
 
 
-def _local_group_signal_flags(mb: OnlineRolloutMinibatch) -> list[tuple[int, bool]]:
-    """Return deterministic `(group_id, is_mixed)` flags for every group in `mb`."""
-    gids = sorted(set(cast("list[int]", mb.group_ids.tolist())))  # pyright: ignore[reportUnknownMemberType]
-    flags: list[tuple[int, bool]] = []
-    for gid in gids:
-        r_g = mb.rewards[mb.group_ids == gid]
-        is_mixed = int(r_g.numel()) > 1 and float((r_g.max() - r_g.min()).item()) > 0.0
-        flags.append((gid, is_mixed))
-    return flags
+type _GroupRolloutSummary = tuple[
+    int,
+    str | None,
+    str | None,
+    bool,
+    bool,
+    bool,
+    float,
+    int,
+    int,
+]
 
 
-def _global_group_signal_flags(
-    mbs: Sequence[OnlineRolloutMinibatch], ctx: DistributedContext
-) -> list[bool]:
-    """Gather exact per-group mixed indicators across ranks in deterministic `group_id` order."""
-    local: list[tuple[int, bool]] = []
-    for mb in mbs:
-        local.extend(_local_group_signal_flags(mb))
-    if ctx.world_size > 1 and dist.is_initialized():
-        gathered: list[list[tuple[int, bool]] | None] = [None] * ctx.world_size
-        dist.all_gather_object(gathered, local)
-        all_items = [item for part in gathered if part is not None for item in part]
-    else:
-        all_items = local
-    all_items.sort(key=operator.itemgetter(0))
-    return [is_mix for _, is_mix in all_items]
-
-
-def _local_keyed_rollout_stats(
+def _local_group_rollout_summaries(
     mbs: Sequence[OnlineRolloutMinibatch],
-    *,
-    use_strata: bool = False,
-) -> dict[str, tuple[int, int, int, int, float, int, int]]:
-    """Return per-key `(groups, mixed, all_zero, all_one, reward_sum, rollouts, action_tokens)`."""
-    out: dict[str, list[float]] = {}
+) -> list[_GroupRolloutSummary]:
+    """Summarize each local RL group once: `(gid, domain, stratum, mixed, all_zero, all_one, r_sum, n_r, tok_n)`."""
+    out: list[_GroupRolloutSummary] = []
     for mb in mbs:
-        keys = mb.strata if (use_strata and len(mb.strata) == int(mb.rewards.shape[0])) else mb.domains
-        if len(keys) != int(mb.rewards.shape[0]):
-            continue
-        gid_list = cast("list[int]", mb.group_ids.tolist())  # pyright: ignore[reportUnknownMemberType]
-        rew_list = cast("list[float]", mb.rewards.tolist())  # pyright: ignore[reportUnknownMemberType]
-        tok_list = cast("list[int]", mb.action_mask.sum(dim=1).tolist())  # pyright: ignore[reportUnknownMemberType]
-        by_gid: dict[int, tuple[str, list[float], int]] = {}
-        for key, gid, rew, tok_n in zip(keys, gid_list, rew_list, tok_list, strict=True):
-            if gid not in by_gid:
-                by_gid[gid] = (key, [rew], tok_n)
+        bsz = int(mb.rewards.shape[0])
+        doms = mb.domains if len(mb.domains) == bsz else None
+        strats = mb.strata if len(mb.strata) == bsz else doms
+        gids = cast("list[int]", mb.group_ids.tolist())  # pyright: ignore[reportUnknownMemberType]
+        rews = cast("list[float]", mb.rewards.tolist())  # pyright: ignore[reportUnknownMemberType]
+        toks = cast("list[int]", mb.action_mask.sum(dim=1).tolist())  # pyright: ignore[reportUnknownMemberType]
+        by_gid: dict[int, tuple[str | None, str | None, list[float], int]] = {}
+        for idx, gid in enumerate(gids):
+            entry = by_gid.get(gid)
+            if entry is None:
+                by_gid[gid] = (
+                    None if doms is None else doms[idx],
+                    None if strats is None else strats[idx],
+                    [rews[idx]],
+                    toks[idx],
+                )
             else:
-                prev_k, prev_r, prev_t = by_gid[gid]
-                prev_r.append(rew)
-                by_gid[gid] = (prev_k, prev_r, prev_t + tok_n)
-        for key, r_vals, tok_sum in by_gid.values():
-            acc = out.setdefault(key, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-            acc[0] += 1.0
+                entry[2].append(rews[idx])
+                by_gid[gid] = (entry[0], entry[1], entry[2], entry[3] + toks[idx])
+        for gid, (dom, strat, r_vals, tok_sum) in sorted(by_gid.items()):
             r_min, r_max = min(r_vals), max(r_vals)
-            if len(r_vals) > 1 and r_max > r_min:
-                acc[1] += 1.0
-            elif r_max <= 0.0:
-                acc[2] += 1.0
-            elif r_min >= 1.0:
-                acc[3] += 1.0
-            acc[4] += sum(r_vals)
-            acc[5] += float(len(r_vals))
-            acc[6] += float(tok_sum)
-    return {
-        key: (int(v[0]), int(v[1]), int(v[2]), int(v[3]), float(v[4]), int(v[5]), int(v[6]))
-        for key, v in out.items()
-    }
+            is_mixed = len(r_vals) > 1 and r_max > r_min
+            all_zero = (not is_mixed) and r_max <= 0.0
+            all_one = (not is_mixed) and (not all_zero) and r_min >= 1.0
+            out.append((gid, dom, strat, is_mixed, all_zero, all_one, sum(r_vals), len(r_vals), tok_sum))
+    return out
 
 
-def _global_domain_rollout_stats(
-    mbs: Sequence[OnlineRolloutMinibatch],
-    ctx: DistributedContext,
+def _aggregate_group_stats(
+    groups: Sequence[_GroupRolloutSummary],
     *,
-    use_strata: bool = False,
+    use_strata: bool,
 ) -> dict[str, dict[str, float | int]]:
-    local = _local_keyed_rollout_stats(mbs, use_strata=use_strata)
-    if ctx.world_size > 1 and dist.is_initialized():
-        gathered: list[dict[str, tuple[int, int, int, int, float, int, int]] | None] = [None] * ctx.world_size
-        dist.all_gather_object(gathered, local)
-        parts = [g for g in gathered if g is not None]
-    else:
-        parts = [local]
     merged: dict[str, list[float]] = {}
-    for part in parts:
-        for dom, (g, mx, az, ao, r_sum, n_r, tok_s) in part.items():
-            acc = merged.setdefault(dom, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-            acc[0] += g
-            acc[1] += mx
-            acc[2] += az
-            acc[3] += ao
-            acc[4] += r_sum
-            acc[5] += n_r
-            acc[6] += tok_s
+    for g in groups:
+        key = g[2] if use_strata else g[1]
+        if key is None:
+            continue
+        acc = merged.setdefault(key, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        acc[0] += 1.0
+        acc[1] += 1.0 if g[3] else 0.0
+        acc[2] += 1.0 if g[4] else 0.0
+        acc[3] += 1.0 if g[5] else 0.0
+        acc[4] += g[6]
+        acc[5] += float(g[7])
+        acc[6] += float(g[8])
     return {
-        dom: {
+        k: {
             "groups": int(v[0]),
             "mixed": int(v[1]),
             "mixed_rate": round(v[1] / max(1.0, v[0]), 4),
@@ -948,8 +915,27 @@ def _global_domain_rollout_stats(
             "mean_reward": round(v[4] / max(1.0, v[5]), 4),
             "mean_tokens": round(v[6] / max(1.0, v[5]), 1),
         }
-        for dom, v in sorted(merged.items())
+        for k, v in sorted(merged.items())
     }
+
+
+def _global_rollout_batch_stats(
+    mbs: Sequence[OnlineRolloutMinibatch],
+    ctx: DistributedContext,
+) -> tuple[list[bool], dict[str, dict[str, float | int]], dict[str, dict[str, float | int]]]:
+    """Gather all per-group RL summaries in ONE barrier and derive mixed flags, domain stats, and stratum stats."""
+    local = _local_group_rollout_summaries(mbs)
+    if ctx.world_size > 1 and dist.is_initialized():
+        gathered: list[list[_GroupRolloutSummary] | None] = [None] * ctx.world_size
+        dist.all_gather_object(gathered, local)
+        all_groups = [item for part in gathered if part is not None for item in part]
+    else:
+        all_groups = local
+    all_groups.sort(key=operator.itemgetter(0))
+    batch_flags = [g[3] for g in all_groups]
+    domain_stats = _aggregate_group_stats(all_groups, use_strata=False)
+    stratum_stats = _aggregate_group_stats(all_groups, use_strata=True)
+    return batch_flags, domain_stats, stratum_stats
 
 
 def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
@@ -1162,14 +1148,11 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             replay_microbatch_size=cfg.replay_microbatch_size,
         )
         t_val1 = time.monotonic()
-        batch_flags = _global_group_signal_flags((mb1, mb2), ctx)
+        batch_flags, domain_stats, stratum_stats = _global_rollout_batch_stats((mb1, mb2), ctx)
         batch_g_mix = sum(1 for is_m in batch_flags if is_m)
         recent_mixed.extend(batch_flags)
         if len(recent_mixed) > cfg.signal_window_groups:
             recent_mixed = recent_mixed[-cfg.signal_window_groups :]
-
-        domain_stats = _global_domain_rollout_stats((mb1, mb2), ctx, use_strata=False)
-        stratum_stats = _global_domain_rollout_stats((mb1, mb2), ctx, use_strata=True)
 
         nonfinite_hit = False
         last_clip_frac = 0.0
@@ -1322,31 +1305,31 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 step_idx = restored.step
                 consumed = restored.consumed_tokens
                 scored = restored.scored_tokens
-                recovery_ckpt = attempt_dir / f"recovery_step_{restored.step:06d}_from_{failed_step:06d}.pt"
+                recovery_name = f"recovery_step_{restored.step:06d}_from_{failed_step:06d}.pt"
+                recovery_ckpt = attempt_dir / recovery_name
                 last_boundary = recovery_ckpt
                 last_infer = attempt_dir / f"checkpoint_step_{restored.step:06d}.pt"
                 if ctx.is_primary:
                     # Persist a self-contained half-LR recovery checkpoint + paired infer checkpoint + sidecar!
-                    attempt_dir.mkdir(parents=True, exist_ok=True)
-                    model_cpu = cpu_state_dict(model)
-                    write_checkpoint(
-                        recovery_ckpt,
-                        {
-                            "snapshot": asdict(fork_snap),
-                            "model_state": model_cpu,
-                            "optimizer_state": opt.state_dict(),
-                            "per_rank_rng_states": restored_rng,
+                    saved_rec = save_boundary(
+                        attempt_dir,
+                        model,
+                        opt,
+                        fork_snap,
+                        dev=dev,
+                        per_rank_rng_states=restored_rng,
+                        runs_root=runs_root,
+                        resume_filename=recovery_name,
+                        extra_payload={
                             "rl_recovery_fork": True,
                             "failed_step": failed_step,
                             "source_clean_boundary": str(last_good_boundary),
                         },
                     )
-                    write_infer_checkpoint(last_infer, model_cpu, model, fork_snap)
-                    recovery_sha, infer_sha = write_boundary_meta_sidecar(
-                        recovery_ckpt, last_infer, fork_snap
-                    )
-                    last_infer_sha = infer_sha
-                    # Preserve failed attempt record, atomically repoint latest_boundary.json, and record half-LR fork!
+                    last_boundary = saved_rec.resume_path
+                    last_infer = saved_rec.infer_path
+                    last_infer_sha = saved_rec.infer_sha256
+                    # Preserve failed attempt record and record half-LR recovery fork metadata!
                     fail_dir = attempt_dir / "failed_attempts"
                     fail_dir.mkdir(parents=True, exist_ok=True)
                     _ = (fail_dir / f"divergent_step_{failed_step:06d}.json").write_text(
@@ -1358,7 +1341,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                                 "sampled_kl": last_sampled_kl,
                                 "restored_step": restored.step,
                                 "restored_boundary": str(last_good_boundary),
-                                "recovery_boundary": str(recovery_ckpt),
+                                "recovery_boundary": str(saved_rec.resume_path),
                                 "lr_scale_applied": fork_scale,
                             },
                             sort_keys=True,
@@ -1366,18 +1349,9 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         ),
                         encoding="utf-8",
                     )
-                    _ = publish_authoritative_boundary(
-                        attempt_dir,
-                        recovery_ckpt,
-                        last_infer,
-                        fork_snap,
-                        runs_root=runs_root,
-                        resume_sha256=recovery_sha,
-                        infer_sha256=infer_sha,
-                    )
                     _ = save_recovery_fork_record(
                         attempt_dir,
-                        clean_boundary_path=recovery_ckpt,
+                        clean_boundary_path=saved_rec.resume_path,
                         failed_step=failed_step,
                         recommended_lr=cfg.peak_lr * fork_scale,
                         lr_scale_applied=fork_scale,
@@ -1423,8 +1397,6 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             stopped_reason = "wall_clock_deadline_reached"
             break
 
-    if dev.type == "cuda":  # pragma: no cover - live CUDA hang diagnostics
-        faulthandler.cancel_dump_traceback_later()
     infer_sha = last_infer_sha or (
         sha256_file(last_infer) if (ctx.is_primary and last_infer is not None and last_infer.is_file()) else ""
     )

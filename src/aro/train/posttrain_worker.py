@@ -13,6 +13,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -129,7 +130,7 @@ from aro.train.posttrain_sandbox import (
     SandboxJob,
     SubprocessSandboxBackend,
     qualify_sandbox_backend,
-    verify_batch,
+    verify_one,
 )
 from aro.train.public_eval import CACHE_DIR as PUBLIC_EVAL_CACHE_DIR
 from aro.train.public_eval import DEFAULT_TASKS as PUBLIC_EVAL_TASKS
@@ -229,11 +230,9 @@ def _resolve_path(raw: str, base_root: Path) -> Path:
     return p if p.is_absolute() else base_root / p
 
 
-def _deadline_unix_from_payload(payload: dict[str, object], t0_unix: float) -> float | None:
+def _deadline_unix_from_payload(payload: dict[str, object]) -> float | None:
     if payload.get("stop_deadline_unix") is not None:
         return float(str(payload["stop_deadline_unix"]))
-    if payload.get("stop_deadline_s") is not None:
-        return t0_unix + float(str(payload["stop_deadline_s"]))
     return None
 
 
@@ -259,7 +258,7 @@ def _validate_checkpoint_lineage(  # noqa: PLR0913
     expected_max_seq_len: int | None,
     expected_tok_sha: str,
     expected_corpus_sha: str | None,
-    required_milestone: Literal["21b", "7b_qual", "long_extension"] | None = None,
+    required_milestone: Literal["21b", "long_extension"] | None = None,
     label: str = "Parent checkpoint",
 ) -> tuple[str, str]:
     ckpt_tok_sha = str(meta.get("checkpoint_tokenizer_sha256") or "")
@@ -320,10 +319,8 @@ def _validate_parent_and_build(
 
     expected_corpus_sha = _expected_corpus_hash(payload, tok_path, enforce_c8=enforce_c8)
     req_milestone_raw = payload.get("required_milestone")
-    if req_milestone_raw is None and payload.get("long_extension_mode") == "reuse":
-        req_milestone_raw = "long_extension"
     req_milestone = cast(
-        "Literal['21b', '7b_qual', 'long_extension'] | None",
+        "Literal['21b', 'long_extension'] | None",
         None if req_milestone_raw is None else str(req_milestone_raw),
     )
     ckpt_tok_sha, ckpt_corpus_sha = _validate_checkpoint_lineage(
@@ -565,7 +562,6 @@ def _run_sft_stage(  # noqa: PLR0913
     resume_from: Path | None,
     stop_deadline_unix: float | None = None,
     device_type: str = "cpu",
-    compute_prefix_stats: bool = True,
 ) -> dict[str, object]:
     dev = module_device(model)
     total_steps = int(str(payload["total_steps"]))
@@ -661,8 +657,7 @@ def _run_sft_stage(  # noqa: PLR0913
         )
     out = asdict(res)
     if (
-        compute_prefix_stats
-        and total_steps > 0
+        total_steps > 0
         and ctx.is_primary
         and res.steps_completed >= total_steps
         and res.stopped_early_reason is None
@@ -885,6 +880,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     excluded_fingerprints: frozenset[str] | None = None,
     compute_max_new_tokens: bool = True,
     prompt_ids_out: dict[str, tuple[int, ...]] | None = None,
+    strata_out: dict[str, str] | None = None,
 ) -> tuple[list[Task], dict[str, ToolWorldState]]:
     """Build split-partitioned RL v3 tasks (4 code_broad, 4 chat_broad, 3 math_word, 2 py_tool, 1 math, 1 grd, 1 wh)."""
     excl: frozenset[str] = frozenset() if excluded_fingerprints is None else excluded_fingerprints
@@ -994,6 +990,8 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     worlds[cand.task_id] = cand_world
                 if prompt_ids_out is not None and cand_prefix is not None:
                     prompt_ids_out[cand.task_id] = (EOD_ID, *cand_prefix)
+                if strata_out is not None:
+                    strata_out[cand.task_id] = kind
                 placed = True
                 break
         if not placed:
@@ -1081,7 +1079,7 @@ def score_task_ids(  # noqa: PLR0911, PLR0913
         case_args=case_args,
         expected_outputs=expected_outs,
     )
-    verdict = verify_batch([job], sandbox_backend, max_concurrency=1)[0]
+    verdict = verify_one(job, sandbox_backend)
     if verdict.infra_error:
         raise SandboxInfraError(f"Sandbox infrastructure failure on {task.task_id}: {verdict.failure_reason}")
     return verdict.reward, verdict.failure_reason
@@ -1097,8 +1095,8 @@ def _resolve_sandbox_backend(kind: str, *, allow_subprocess: bool = False) -> Sa
     raise ValueError(f"Unsupported sandbox_backend {kind!r}; expected 'modal'")
 
 
-def _collect_rl_pair(  # noqa: PLR0913
-    model: AROLanguageModel,
+def _collect_rl_batch(  # noqa: PLR0913
+    session: StaticInferenceSession,
     ctx: DistributedContext,
     *,
     batch_idx: int,
@@ -1113,11 +1111,11 @@ def _collect_rl_pair(  # noqa: PLR0913
     seed: int,
     exclusions: frozenset[str],
     dev: torch.device,
-    compiled_decode_layers: Sequence[Callable[..., tuple[torch.Tensor, torch.Tensor]]] | None = None,
     stop_deadline_unix: float | None = None,
-) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
-    """Collect both balanced RL minibatches in one batched rollout pass while preserving per-half seeds & padding."""
+) -> tuple[RolloutBatch, int] | None:
+    """Collect one sharded RL rollout batch with explicit strata; return `(batch, mb1_cut)` or `None` if truncated."""
     prompt_ids: dict[str, tuple[int, ...]] = {}
+    strata_by_task: dict[str, str] = {}
     all_tasks, worlds = _make_rl_task_batch(
         tok,
         seed=seed,
@@ -1125,12 +1123,12 @@ def _collect_rl_pair(  # noqa: PLR0913
         prompts_per_batch=prompts_per_batch,
         grounded_budget=grounded_budget,
         max_new_tokens=max_new_tokens,
-        model_max_seq_len=model.cfg.max_seq_len,
+        model_max_seq_len=session.model.cfg.max_seq_len,
         excluded_fingerprints=exclusions,
         prompt_ids_out=prompt_ids,
+        strata_out=strata_by_task,
     )
     mb1_pairs, mb2_pairs = shard_global_minibatches(all_tasks, world_size=ctx.world_size, rank=ctx.rank)
-    session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode_layers)
     combined_pairs = [*mb1_pairs, *mb2_pairs]
     local_tasks = [t for _, t in combined_pairs]
     global_ids = [idx for idx, _ in combined_pairs]
@@ -1153,6 +1151,7 @@ def _collect_rl_pair(  # noqa: PLR0913
         cumulative_action_budget=max_new_tokens,
         stop_deadline_unix=stop_deadline_unix,
         prompt_ids_by_task=prompt_ids,
+        strata_by_task=strata_by_task,
     )
     any_trunc = bool(
         allreduce_any_bool_(
@@ -1161,7 +1160,50 @@ def _collect_rl_pair(  # noqa: PLR0913
     )
     if any_trunc:
         return None
-    cut = len(mb1_pairs) * group_size
+    return batch, len(mb1_pairs) * group_size
+
+
+def _collect_rl_pair(  # noqa: PLR0913
+    model: AROLanguageModel,
+    ctx: DistributedContext,
+    *,
+    batch_idx: int,
+    policy_version: int,
+    tok: Tokenizer,
+    byte_table: Sequence[bytes],
+    sandbox_backend: SandboxBackend,
+    prompts_per_batch: int,
+    group_size: int,
+    grounded_budget: int,
+    max_new_tokens: int,
+    seed: int,
+    exclusions: frozenset[str],
+    dev: torch.device,
+    compiled_decode_layers: Sequence[Callable[..., tuple[torch.Tensor, torch.Tensor]]] | None = None,
+    stop_deadline_unix: float | None = None,
+) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch] | None:
+    """Collect both balanced RL minibatches in one batched rollout pass while preserving per-half seeds & padding."""
+    session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode_layers)
+    collected = _collect_rl_batch(
+        session,
+        ctx,
+        batch_idx=batch_idx,
+        policy_version=policy_version,
+        tok=tok,
+        byte_table=byte_table,
+        sandbox_backend=sandbox_backend,
+        prompts_per_batch=prompts_per_batch,
+        group_size=group_size,
+        grounded_budget=grounded_budget,
+        max_new_tokens=max_new_tokens,
+        seed=seed,
+        exclusions=exclusions,
+        dev=dev,
+        stop_deadline_unix=stop_deadline_unix,
+    )
+    if collected is None:
+        return None
+    batch, cut = collected
     mb1 = RolloutBatch(policy_version, batch.trajectories[:cut]).to_single_minibatch()
     mb2 = RolloutBatch(policy_version, batch.trajectories[cut:]).to_single_minibatch()
     return mb1, mb2
@@ -1310,50 +1352,27 @@ def _run_rl_pilot_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     truncated = False
     batches_done = 0
     for b_idx in range(num_batches):
-        prompt_ids: dict[str, tuple[int, ...]] = {}
-        all_tasks, worlds = _make_rl_task_batch(
-            tok,
-            seed=seed,
-            batch_idx=b_idx,
-            prompts_per_batch=prompts_per_batch,
-            grounded_budget=grounded_budget,
-            max_new_tokens=max_new_tokens,
-            model_max_seq_len=model.cfg.max_seq_len,
-            excluded_fingerprints=exclusions,
-            prompt_ids_out=prompt_ids,
-        )
-        mb1_pairs, mb2_pairs = shard_global_minibatches(all_tasks, world_size=ctx.world_size, rank=ctx.rank)
-        combined_pairs = [*mb1_pairs, *mb2_pairs]
-        local_tasks = [t for _, t in combined_pairs]
-        global_ids = [idx for idx, _ in combined_pairs]
-        seed_offsets = [0] * len(mb1_pairs) + [31] * len(mb2_pairs)
-        batch = collect(
+        collected = _collect_rl_batch(
             session,
-            local_tasks,
-            group_size=group_size,
+            ctx,
+            batch_idx=b_idx,
             policy_version=0,
             tok=tok,
             byte_table=bt,
-            verifier=lambda task, ids, world: score_task_ids(
-                task, ids, world, byte_table=bt, sandbox_backend=metered_backend
-            ),
-            tool_worlds=worlds,
             sandbox_backend=metered_backend,
-            global_group_ids=global_ids,
-            seed=seed + b_idx * 997,
-            task_seed_offsets=seed_offsets,
-            cumulative_action_budget=max_new_tokens,
+            prompts_per_batch=prompts_per_batch,
+            group_size=group_size,
+            grounded_budget=grounded_budget,
+            max_new_tokens=max_new_tokens,
+            seed=seed,
+            exclusions=exclusions,
+            dev=dev,
             stop_deadline_unix=stop_deadline_unix,
-            prompt_ids_by_task=prompt_ids,
         )
-        any_trunc = bool(
-            allreduce_any_bool_(
-                torch.tensor(batch.truncated_by_deadline, device=dev, dtype=torch.bool), ctx
-            ).item()
-        )
-        if any_trunc:
+        if collected is None:
             truncated = True
             break
+        batch, _ = collected
         batches_done += 1
         for traj in batch.trajectories:
             local_records.append(
@@ -1658,17 +1677,14 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     *,
     build_dir: Path,
     manifest: PostTrainManifest,
-    manifest_sha256: str,
     parent_sha256: str,
     tok_path: Path | None,
-    tokenizer_sha256: str,
-    corpus_sha256: str,
     attempt_dir: Path,
     output_root: Path,
     dev: torch.device,
     stop_deadline_unix: float | None = None,
 ) -> dict[str, object]:
-    """Run warmed per-bucket timing, LR sweep, rollout+verify+replay & eval slice probes, and persist receipt."""
+    """Run warmed per-bucket SFT/Pref timing, RL rollout+replay & eval slice probes, and persist receipt."""
     base_lr = float(str(payload["peak_lr"]))
     allow_wrap = bool(payload.get("allow_fixture"))
     enforce_c8 = bool(payload.get("enforce_c8_contract", True))
@@ -1692,6 +1708,10 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     long_rates: list[float] = []
     pref_pos_s = 0.0
     truncated = False
+    sft_final_loss = 0.0
+    sft_nonfinite = False
+    sft_probe_steps = 0
+    consumed_total = 0
     batch_positions = int(str(payload.get("batch_positions", 65_536)))
     cal_chunk_size = _default_chunk_size(dev, payload)
     grad_clip = float(str(payload.get("grad_clip", 1.0)))
@@ -1742,10 +1762,15 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 inv_accum = 1.0 / float(eff_accum)
                 probe_model.zero_grad(set_to_none=True)
                 lp_w = probe_model.forward_action_log_probs(x_d, y_d, m_d, chunk_size=cal_chunk_size)
-                if lp_w.numel() > 0:
-                    backward_loss(-lp_w.mean())
+                w_loss = -lp_w.mean() if lp_w.numel() > 0 else None
+                w_val = float(w_loss.detach().item()) if w_loss is not None else 0.0
+                if w_loss is not None and not math.isfinite(w_val):
+                    sft_nonfinite = True
+                elif w_loss is not None:
+                    backward_loss(w_loss)
                     _ = torch.nn.utils.clip_grad_norm_(probe_params, grad_clip)
                     _ = probe_opt.step()
+                    sft_final_loss = w_val
                 if dev.type == "cuda":
                     torch.cuda.synchronize(dev)
                 t_b0 = time.perf_counter()
@@ -1755,15 +1780,22 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         probe_model.zero_grad(set_to_none=True)
                         had_grad = False
                     lp_t = probe_model.forward_action_log_probs(x_d, y_d, m_d, chunk_size=cal_chunk_size)
-                    if lp_t.numel() > 0:
-                        backward_loss((-lp_t.mean()) * inv_accum)
+                    t_loss = -lp_t.mean() if lp_t.numel() > 0 else None
+                    t_val = float(t_loss.detach().item()) if t_loss is not None else 0.0
+                    if t_loss is not None and not math.isfinite(t_val):
+                        sft_nonfinite = True
+                    elif t_loss is not None:
+                        sft_final_loss = t_val
+                        backward_loss(t_loss * inv_accum)
                         had_grad = True
                     if (mb_i + 1) % eff_accum == 0 and had_grad:
                         _ = torch.nn.utils.clip_grad_norm_(probe_params, grad_clip)
                         _ = probe_opt.step()
+                        sft_probe_steps += 1
                 if dev.type == "cuda":
                     torch.cuda.synchronize(dev)
                 dt = max(1e-6, time.perf_counter() - t_b0)
+                consumed_total += int(x_d.numel()) * n_micro
                 pos_per_s = (float(x_d.numel()) * n_micro) / dt
                 if b_len >= 4096:
                     long_rates.append(pos_per_s)
@@ -1822,51 +1854,9 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if dev.type == "cuda":  # pragma: no cover
                 torch.cuda.empty_cache()
 
-    # 2. Mini LR probe selecting lowest finite post-step loss across [0.5x, 1.0x, 1.5x] peak_lr.
-    cal_steps = int(str(payload.get("calibrate_steps", 2))) if run_sft_probe else 0
-    best_lr = base_lr
-    best_loss = float("inf")
-    consumed_total = 0
-    if run_sft_probe and not truncated:
-        for mult in (0.5, 1.0, 1.5):
-            cand_lr = base_lr * mult
-            cand_model = copy.deepcopy(model)
-            cal_payload = dict(payload)
-            cal_payload["total_steps"] = cal_steps
-            cal_payload["segment_end_step"] = cal_steps
-            cal_payload["sft_scored_tokens"] = None
-            cal_payload["peak_lr"] = cand_lr
-            cal_payload["sft_fp8"] = sft_fp8_mode
-            cal_payload["save_every"] = 0
-            out = _run_sft_stage(
-                cand_model,
-                cal_payload,
-                ctx,
-                build_dir=build_dir,
-                manifest=manifest,
-                manifest_sha256=manifest_sha256,
-                parent_sha256=parent_sha256,
-                tokenizer_sha256=tokenizer_sha256,
-                corpus_sha256=corpus_sha256,
-                attempt_dir=attempt_dir / f"probe_lr_{mult:.1f}",
-                output_root=output_root,
-                resume_from=None,
-                stop_deadline_unix=stop_deadline_unix,
-                compute_prefix_stats=False,
-            )
-            consumed_total += int(str(out.get("consumed_tokens", 0)))
-            if out.get("stopped_early_reason") == "wall_clock_deadline_reached":
-                truncated = True
-                break
-            loss_val = float(str(out.get("final_loss", 0.0)))
-            if out.get("stopped_early_reason") is None and loss_val > 0.0 and loss_val < best_loss:
-                best_loss = loss_val
-                best_lr = cand_lr
-
-    # 3. Representative rollout + verify + replay AND eval slice timing when requested and tokenizer is available.
+    # 2. Representative rollout + verify + replay AND eval slice timing when requested and tokenizer is available.
     rl_tok_per_s = 0.0
     observed_mean_gen_tokens = 0.0
-    eval_cases_per_s = 0.0
     eval_tok_per_s = 0.0
     if tok_path is not None and not truncated and (run_rl_probe or run_eval_probe):
         tok = load_verified_tokenizer(tok_path)
@@ -1933,15 +1923,18 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             dt_e = max(1e-6, time.perf_counter() - t_e0)
-            eval_cases_per_s = len(slice_cases) / dt_e
             eval_out_toks = sum(c.output_tokens for c in ev_rep.cases)
             eval_tok_per_s = float(eval_out_toks) / dt_e
 
-    any_trunc = bool(
-        allreduce_any_bool_(torch.tensor(truncated, device=dev, dtype=torch.bool), ctx).item()
+    cal_flags = allreduce_any_bool_(
+        torch.tensor([truncated, sft_nonfinite], device=dev, dtype=torch.bool), ctx
     )
+    any_trunc, any_sft_nonfinite = cast("list[bool]", cal_flags.tolist())  # pyright: ignore[reportUnknownMemberType]
     short_pos_s = sum(short_rates) / float(len(short_rates)) if short_rates else 0.0
     long_pos_s = sum(long_rates) / float(len(long_rates)) if long_rates else short_pos_s * 0.25
+    sft_probe_failed = run_sft_probe and not any_trunc and (
+        any_sft_nonfinite or not math.isfinite(sft_final_loss) or sft_final_loss <= 0.0
+    )
     receipt: dict[str, object] = {
         "stage": "calibrate",
         "gpu": str(payload.get("gpu", "H100!")),
@@ -1955,11 +1948,9 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "max_seq_len": model.cfg.max_seq_len,
         "lineage_sha256": str(payload.get("lineage_sha256", "")),
         "probes_executed": sorted(probes),
-        "steps_completed": cal_steps,
+        "steps_completed": sft_probe_steps,
         "consumed_tokens": consumed_total,
-        "eval_cases_per_s": round(eval_cases_per_s, 2),
-        "recommended_lr": best_lr,
-        "final_loss": 0.0 if best_loss == float("inf") else best_loss,
+        "final_loss": 0.0 if sft_probe_failed else sft_final_loss,
         "truncated_by_deadline": any_trunc,
     }
     if short_pos_s > 0.0:
@@ -1972,11 +1963,10 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         receipt["observed_mean_gen_tokens"] = round(observed_mean_gen_tokens, 2)
     if run_eval_probe and eval_tok_per_s > 0.0:
         receipt["eval_tok_per_s"] = round(eval_tok_per_s, 2)
-    lr_probe_failed = run_sft_probe and not any_trunc and best_loss == float("inf")
     if any_trunc:
         receipt["stopped_early_reason"] = "wall_clock_deadline_reached"
-    elif lr_probe_failed:
-        receipt["stopped_early_reason"] = "calibration_lr_probe_failed"
+    elif sft_probe_failed:
+        receipt["stopped_early_reason"] = "calibration_sft_probe_failed"
         receipt["calibration_failed"] = True
     elif ctx.is_primary:
         receipt_rel = payload.get("calibration_receipt_relpath")
@@ -1998,11 +1988,11 @@ def _verify_eval_case(  # noqa: PLR0913
     bt: Sequence[bytes],
     sandbox_backend: SandboxBackend,
     world: ToolWorldState | None = None,
-    failed_tool_cases: set[str] | None = None,
+    tool_failed: bool = False,
 ) -> VerificationVerdict:
     parsed_any = parse_assistant_turn_ids(gen_ids, bt)
     valid_stop = parsed_any.stop_reason == "im_end"
-    if failed_tool_cases is not None and case.case_id in failed_tool_cases:
+    if tool_failed:
         return VerificationVerdict(
             passed=False,
             score=0.0,
@@ -2723,7 +2713,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         def _verify(case: EvalCase, gen_ids: tuple[int, ...]) -> VerificationVerdict:
             with tool_state_lock:
                 cur_world = active_worlds.get(case.case_id)
-                cur_failed = set(failed_tool_cases)
+                tool_failed = case.case_id in failed_tool_cases
             return _verify_eval_case(
                 case,
                 gen_ids,
@@ -2732,7 +2722,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 bt=bt,
                 sandbox_backend=metered_backend,
                 world=cur_world,
-                failed_tool_cases=cur_failed,
+                tool_failed=tool_failed,
             )
 
         pub_details = {} if pub_details_out is None else pub_details_out
@@ -2869,9 +2859,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 allreduce_any_bool_(torch.tensor(cache_hit, device=dev, dtype=torch.bool), ctx).item()
             )
         out["baseline_cache_hit"] = cache_hit
-        if cache_hit:
-            parent_report = cached_parent if cached_parent is not None else child_report
-        else:
+        parent_report: StageEvalReport | None = cached_parent
+        if not cache_hit:
             base_model, base_meta = load_strict_fp32_master(
                 base_path, None if base_sha is None else str(base_sha), dev
             )
@@ -2921,6 +2910,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 )
 
         if ctx.is_primary:
+            assert parent_report is not None  # noqa: S101
             base_rep_file = attempt_dir / "baseline_report.json"
             _ = atomic_write_json(base_rep_file, asdict(parent_report))
             out["baseline_report_path"] = str(base_rep_file)
@@ -2959,8 +2949,7 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
 ) -> tuple[bool, dict[str, object]]:
     """Execute one distributed post-training stage inside a managed `torchrun` process group."""
     t0 = time.perf_counter()
-    t0_unix = time.time()
-    stop_deadline_unix = _deadline_unix_from_payload(payload, t0_unix)
+    stop_deadline_unix = _deadline_unix_from_payload(payload)
     with torchrun_process_group(device_type) as (ctx, dev_str):
         dev = torch.device(dev_str)
         ckpt_path = _resolve_path(str(payload["parent_checkpoint"]), output_root)
@@ -3068,11 +3057,8 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 ctx,
                 build_dir=build_dir,
                 manifest=manifest,
-                manifest_sha256=manifest_sha,
                 parent_sha256=parent_sha,
                 tok_path=tok_path,
-                tokenizer_sha256=tok_sha,
-                corpus_sha256=corpus_sha,
                 attempt_dir=attempt_dir,
                 output_root=output_root,
                 dev=dev,

@@ -213,7 +213,6 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
     response: str, instruction_id: str, kwargs: Mapping[str, object]
 ) -> bool:
     """Verify one official Google IFEval instruction deterministically."""
-    kw = {k: v for k, v in kwargs.items() if v is not None}
     text = response.strip()
 
     if instruction_id == "punctuation:no_comma":
@@ -230,12 +229,12 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         cap_count = sum(1 for w in words if w.isupper())
         return _check_relation(
             cap_count,
-            int(str(kw.get("capital_frequency", 0))),
-            str(kw.get("capital_relation", "at least")),
+            int(str(kwargs.get("capital_frequency", 0))),
+            str(kwargs.get("capital_relation", "at least")),
         )
 
     if instruction_id == "combination:repeat_prompt":
-        prompt_to_repeat = str(kw.get("prompt_to_repeat", "")).strip()
+        prompt_to_repeat = str(kwargs.get("prompt_to_repeat", "")).strip()
         return bool(prompt_to_repeat) and text.lower().startswith(prompt_to_repeat.lower())
 
     if instruction_id == "combination:two_responses":
@@ -243,10 +242,10 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         return len(parts) == 2 and parts[0].lower() != parts[1].lower()
 
     if instruction_id == "detectable_content:number_placeholders":
-        return len(_PLACEHOLDER_RE.findall(response)) >= int(str(kw.get("num_placeholders", 1)))
+        return len(_PLACEHOLDER_RE.findall(response)) >= int(str(kwargs.get("num_placeholders", 1)))
 
     if instruction_id == "detectable_content:postscript":
-        marker = str(kw.get("postscript_marker", "P.S.")).strip()
+        marker = str(kwargs.get("postscript_marker", "P.S.")).strip()
         low_m = marker.lower()
         if low_m == "p.p.s":
             pat = r"\s*p\.\s?p\.\s?s\."
@@ -271,51 +270,51 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         return True
 
     if instruction_id == "detectable_format:multiple_sections":
-        spliter = str(kw.get("section_spliter", "Section")).strip()
-        num_sec = int(str(kw.get("num_sections", 1)))
+        spliter = str(kwargs.get("section_spliter", "Section")).strip()
+        num_sec = int(str(kwargs.get("num_sections", 1)))
         matches = re.findall(rf"\s?{re.escape(spliter)}\s?\d+\s?", response)
         return len(matches) >= num_sec
 
     if instruction_id == "detectable_format:number_bullet_lists":
-        num_b = int(str(kw.get("num_bullets", 1)))
+        num_b = int(str(kwargs.get("num_bullets", 1)))
         bullets = re.findall(r"^\s*\*[^\*].*$", response, re.MULTILINE) + re.findall(
             r"^\s*-.*$", response, re.MULTILINE
         )
         return len(bullets) == num_b
 
     if instruction_id == "detectable_format:number_highlighted_sections":
-        return len(_HIGHLIGHT_RE.findall(response)) >= int(str(kw.get("num_highlights", 1)))
+        return len(_HIGHLIGHT_RE.findall(response)) >= int(str(kwargs.get("num_highlights", 1)))
 
     if instruction_id == "detectable_format:title":
         return any(m.group(0)[2:-2].strip() for m in _TITLE_RE.finditer(response))
 
     if instruction_id == "keywords:existence":
-        kws = [str(x) for x in cast("Sequence[object]", kw.get("keywords", []))]
+        kws = [str(x) for x in cast("Sequence[object]", kwargs.get("keywords", []))]
         return all(re.search(re.escape(k), response, re.IGNORECASE) is not None for k in kws)
 
     if instruction_id == "keywords:forbidden_words":
-        forb = [str(x) for x in cast("Sequence[object]", kw.get("forbidden_words", []))]
+        forb = [str(x) for x in cast("Sequence[object]", kwargs.get("forbidden_words", []))]
         return all(re.search(rf"\b{re.escape(w)}\b", response, re.IGNORECASE) is None for w in forb)
 
     if instruction_id == "keywords:frequency":
-        keyword = str(kw.get("keyword", ""))
+        keyword = str(kwargs.get("keyword", ""))
         cnt = len(re.findall(re.escape(keyword), response, re.IGNORECASE)) if keyword else 0
-        return _check_relation(cnt, int(str(kw.get("frequency", 1))), str(kw.get("relation", "at least")))
+        return _check_relation(cnt, int(str(kwargs.get("frequency", 1))), str(kwargs.get("relation", "at least")))
 
     if instruction_id == "keywords:letter_frequency":
-        letter = str(kw.get("letter", "")).lower()
+        letter = str(kwargs.get("letter", "")).lower()
         cnt = response.lower().count(letter) if letter else 0
         return _check_relation(
-            cnt, int(str(kw.get("let_frequency", 1))), str(kw.get("let_relation", "at least"))
+            cnt, int(str(kwargs.get("let_frequency", 1))), str(kwargs.get("let_relation", "at least"))
         )
 
     if instruction_id == "language:response_language":
-        return _detect_language_match(response, str(kw.get("language", "en")))
+        return _detect_language_match(response, str(kwargs.get("language", "en")))
 
     if instruction_id == "length_constraints:nth_paragraph_first_word":
-        num_p = int(str(kw.get("num_paragraphs", 1)))
-        nth = int(str(kw.get("nth_paragraph", 1)))
-        first_w = str(kw.get("first_word", "")).strip().lower()
+        num_p = int(str(kwargs.get("num_paragraphs", 1)))
+        nth = int(str(kwargs.get("nth_paragraph", 1)))
+        first_w = str(kwargs.get("first_word", "")).strip().lower()
         paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
         if len(paras) != num_p or not (1 <= nth <= len(paras)):
             return False
@@ -323,7 +322,7 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         return first_tok == first_w
 
     if instruction_id == "length_constraints:number_paragraphs":
-        num_p = int(str(kw.get("num_paragraphs", 1)))
+        num_p = int(str(kwargs.get("num_paragraphs", 1)))
         parts = re.split(r"\s?\*\*\*\s?", text)
         non_empty = [p for p in parts if p.strip()]
         return len(parts) == num_p and len(non_empty) == num_p
@@ -331,18 +330,18 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
     if instruction_id == "length_constraints:number_sentences":
         return _check_relation(
             _count_sentences(response),
-            int(str(kw.get("num_sentences", 1))),
-            str(kw.get("relation", "at least")),
+            int(str(kwargs.get("num_sentences", 1))),
+            str(kwargs.get("relation", "at least")),
         )
 
     if instruction_id == "length_constraints:number_words":
         words = _WORD_RE.findall(response)
         return _check_relation(
-            len(words), int(str(kw.get("num_words", 1))), str(kw.get("relation", "at least"))
+            len(words), int(str(kwargs.get("num_words", 1))), str(kwargs.get("relation", "at least"))
         )
 
     if instruction_id == "startend:end_checker":
-        end_phrase = str(kw.get("end_phrase", "")).strip().lower()
+        end_phrase = str(kwargs.get("end_phrase", "")).strip().lower()
         cleaned = text.strip().strip('"').strip().lower()
         return bool(end_phrase) and cleaned.endswith(end_phrase)
 
@@ -354,14 +353,13 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
 
 def _ifeval_loose_variants(response: str) -> tuple[str, ...]:
     lines = response.split("\n")
-    base_variants = (
-        response,
+    trimmed = (
         "\n".join(lines[1:]).strip() if len(lines) > 1 else "",
         "\n".join(lines[:-1]).strip() if len(lines) > 1 else "",
         "\n".join(lines[1:-1]).strip() if len(lines) > 2 else "",
     )
-    out: list[str] = []
-    for v in base_variants:
+    out: list[str] = [response.replace("*", "")]
+    for v in trimmed:
         out.extend((v, v.replace("*", "")))
     return tuple(out)
 
@@ -378,8 +376,8 @@ def score_ifeval_item(
     ]
     variants = _ifeval_loose_variants(response)
     loose_insts = [
-        any(check_ifeval_instruction(v, iid, kw) for v in variants)
-        for iid, kw in zip(instruction_id_list, kwargs_list, strict=True)
+        ok or any(check_ifeval_instruction(v, iid, kw) for v in variants)
+        for ok, iid, kw in zip(strict_insts, instruction_id_list, kwargs_list, strict=True)
     ]
     return all(strict_insts), strict_insts, all(loose_insts), loose_insts
 
@@ -507,8 +505,6 @@ def _run_code_scripts(
         err = (res.error or "runtime_error").lower()
         if "timeout" in err or "timed_out" in err:
             return idx, False, "timeout"
-        if "syntax" in err:
-            return idx, False, "syntax_error"
         return idx, False, "runtime_or_assertion_error"
 
     workers = min(max_workers, len(runnable))
@@ -651,12 +647,12 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 results[task] = {
                     "n": n_items,
                     "n_instructions": inst_total,
-                    "prompt_level_strict_acc": s_prompt_ok / float(max(1, n_items)),
+                    "prompt_level_strict_acc": s_prompt_ok / float(n_items),
                     "inst_level_strict_acc": s_inst_ok / float(max(1, inst_total)),
-                    "prompt_level_loose_acc": l_prompt_ok / float(max(1, n_items)),
+                    "prompt_level_loose_acc": l_prompt_ok / float(n_items),
                     "inst_level_loose_acc": l_inst_ok / float(max(1, inst_total)),
-                    "valid_stop_rate": valid_stops / float(max(1, n_items)),
-                    "mean_output_tokens": tot_toks / float(max(1, n_items)),
+                    "valid_stop_rate": valid_stops / float(n_items),
+                    "mean_output_tokens": tot_toks / float(n_items),
                     "elapsed_s": round(time.monotonic() - t0, 2),
                 }
 
@@ -718,11 +714,11 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 results[task] = {
                     "n": n_items,
                     "passed": correct,
-                    "acc": correct / float(max(1, n_items)),
-                    "extraction_fail_rate": extract_fail / float(max(1, n_items)),
-                    "truncation_rate": truncated / float(max(1, n_items)),
-                    "valid_stop_rate": valid_stops / float(max(1, n_items)),
-                    "mean_output_tokens": tot_toks / float(max(1, n_items)),
+                    "acc": correct / float(n_items),
+                    "extraction_fail_rate": extract_fail / float(n_items),
+                    "truncation_rate": truncated / float(n_items),
+                    "valid_stop_rate": valid_stops / float(n_items),
+                    "mean_output_tokens": tot_toks / float(n_items),
                     "elapsed_s": round(time.monotonic() - t0, 2),
                 }
 
@@ -802,10 +798,10 @@ def evaluate_posttrain_public_suite(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 results[task] = {
                     "n": n_items,
                     "passed": passed,
-                    "pass_at_1": passed / float(max(1, n_items)),
+                    "pass_at_1": passed / float(n_items),
                     "error_counts": err_counts,
-                    "valid_stop_rate": valid_stops / float(max(1, n_items)),
-                    "mean_output_tokens": tot_toks / float(max(1, n_items)),
+                    "valid_stop_rate": valid_stops / float(n_items),
+                    "mean_output_tokens": tot_toks / float(n_items),
                     "elapsed_s": round(time.monotonic() - t0, 2),
                 }
             else:

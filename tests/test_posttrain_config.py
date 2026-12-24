@@ -227,7 +227,23 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
         "max",
         PostTrainOverrides(extension_resume="aro717_v5_c8_7b_ext/resume_step_160000.pt"),
     )
-    ext_spec = resolve_long_extension_spec(plan, run_name="aro717_pt_ext")
+    completed_ext = make_717m_phase_spec(
+        ARCH_717M_SPECS["c8"],
+        SCHEDULE_717M_SPECS["21b"],
+        run_name="aro717_v5_c8_7b_ext",
+        corpus_subdir="scaling_v5/sota_v5_21b/b01",
+        phase="extension",
+        optimizer="muon_adamw",
+        fp8_mode="safe",
+        gpu="H100:8",
+        global_batch_tokens=131_072,
+        peak_lr=0.008,
+    )
+    ext_spec = resolve_long_extension_spec(
+        plan,
+        run_name="aro717_pt_ext",
+        resume_training_config=completed_ext.to_payload(),
+    )
     assert ext_spec.corpus_phase == "long_extension"
     assert ext_spec.seq_len == 8192
     assert ext_spec.target_steps == 164_000
@@ -236,6 +252,9 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
     assert ext_spec.reset_data_cursor is True
     assert ext_spec.model_cfg["num_channels"] == 8
     assert ext_spec.model_cfg["max_seq_len"] == 8192
+    assert ext_spec.peak_lr == pytest.approx(0.008)
+    assert ext_spec.fp8_mode == "safe"
+    assert ext_spec.optimizer_mode == "muon_adamw"
 
     validate_v5_c8_parent_contract(
         ext_spec.model_cfg,
@@ -253,33 +272,9 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
             ext_spec.model_cfg, num_params=EXPECTED_717M_C8_PARAMS, expected_max_seq_len=2048
         )
     with pytest.raises(ValueError, match="long_extension='run'"):
-        _ = resolve_long_extension_spec(resolve_plan("standard"), run_name="bad")
+        _ = resolve_long_extension_spec(resolve_plan("standard"), run_name="bad", resume_training_config=None)
     with pytest.raises(ValueError, match="extension_resume"):
-        _ = resolve_long_extension_spec(resolve_plan("max"), run_name="bad")
-
-    # Deriving long_extension from completed `extension` checkpoint preserves exact LR/optimizer/fp8/seeds.
-    completed_ext = make_717m_phase_spec(
-        ARCH_717M_SPECS["c8"],
-        SCHEDULE_717M_SPECS["21b"],
-        run_name="aro717_v5_c8_7b_ext",
-        corpus_subdir="scaling_v5/sota_v5_21b/b01",
-        phase="extension",
-        optimizer="muon_adamw",
-        fp8_mode="safe",
-        gpu="H100:8",
-        global_batch_tokens=131_072,
-        peak_lr=0.008,
-    )
-    derived = resolve_long_extension_spec(
-        plan,
-        run_name="aro717_pt_ext_derived",
-        resume_training_config=completed_ext.to_payload(),
-    )
-    assert derived.peak_lr == pytest.approx(0.008)
-    assert derived.fp8_mode == "safe"
-    assert derived.optimizer_mode == "muon_adamw"
-    assert derived.corpus_phase == "long_extension"
-    assert derived.reset_data_cursor is True
+        _ = resolve_long_extension_spec(resolve_plan("max"), run_name="bad", resume_training_config=None)
 
     # Rejects non-extension source phase or non-c8 geometry.
     main_spec = make_717m_phase_spec(
@@ -329,9 +324,9 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
     assert gpu_hourly_rate_usd("A100-80GB") == pytest.approx(3.005712)
     assert gpu_hourly_rate_usd("L40S") == pytest.approx(2.307312)
     with pytest.raises(ValueError, match="real saved training_config"):
-        _ = resolve_long_extension_spec(plan, run_name="need_cfg", require_resume_config=True)
+        _ = resolve_long_extension_spec(plan, run_name="need_cfg", resume_training_config=None)
 
-    # Parent summary lineage & milestone checks (21b vs 7b_qual vs long_extension) + zero-timeout liability.
+    # Parent summary lineage & milestone checks (21b vs long_extension) + zero-timeout liability.
     from aro.train.posttrain_config import segment_authorized_liability_usd  # noqa: PLC0415
 
     assert segment_authorized_liability_usd(0, "H100!", 1) == pytest.approx(0.0)
@@ -364,13 +359,6 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
             num_params=EXPECTED_717M_C8_PARAMS,
             parent_summary={"phase": "extension", "tokens_seen": 7_000_000_000},
             required_milestone="21b",
-        )
-    with pytest.raises(ValueError, match=">=6B"):
-        validate_v5_c8_parent_contract(
-            ext_spec.model_cfg,
-            num_params=EXPECTED_717M_C8_PARAMS,
-            parent_summary={"phase": "main", "tokens_seen": 1_000_000_000},
-            required_milestone="7b_qual",
         )
     short_cfg = dict(ext_spec.model_cfg)
     short_cfg["max_seq_len"] = 2048
@@ -577,7 +565,23 @@ def test_per_phase_budgets_isolation_ledger_and_phase_lineage_hash() -> None:  #
     assert plan_custom_ext.long_extension == "run"
     assert plan_custom_ext.extra_pretrain_tokens == 500 * DEFAULT_LONG_EXT_GLOBAL_BATCH
     assert plan_custom_ext.long_extension_steps == 500
-    ext_custom_spec = resolve_long_extension_spec(plan_custom_ext, run_name="custom_ext")
+    custom_resume_spec = make_717m_phase_spec(
+        ARCH_717M_SPECS["c8"],
+        SCHEDULE_717M_SPECS["21b"],
+        run_name="aro717_v5_c8_7b_ext",
+        corpus_subdir="scaling_v5/sota_v5_21b/b01",
+        phase="extension",
+        optimizer="muon_adamw",
+        fp8_mode="safe",
+        gpu="H100:8",
+        global_batch_tokens=131_072,
+        peak_lr=3e-4,
+    )
+    ext_custom_spec = resolve_long_extension_spec(
+        plan_custom_ext,
+        run_name="custom_ext",
+        resume_training_config=custom_resume_spec.to_payload(),
+    )
     assert ext_custom_spec.expected_parent_step == 160_000
     assert ext_custom_spec.target_steps == 160_500
     assert ext_custom_spec.segment_steps == 500

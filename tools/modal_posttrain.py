@@ -73,10 +73,10 @@ if TYPE_CHECKING:
         PostTrainStage,
         PostTrainTier,
         PrefMethod,
-        ScalingJobSpec,
         ScheduledJobKind,
         SftFp8Mode,
     )
+    from aro.train.scaling_runner import ScalingJobSpec
 
 SEGMENT_TIMEOUT_SECONDS = 3_600
 MIN_SEGMENT_TIMEOUT_SECONDS = 60
@@ -88,7 +88,6 @@ MAX_RL_BATCHES_PER_SEGMENT = 64
 
 app = modal.App("aro-posttrain")
 _gpu_image = mt.build_modal_image()
-_cpu_probe_image = mt.build_modal_image()
 _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=True, version=2)
 _runs_vol = modal.Volume.from_name(mt.RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 
@@ -371,8 +370,6 @@ class ModalVolumeProbe:  # pragma: no cover - live Modal CPU volume probe
 def _build_verified_boundary_meta(
     raw: dict[str, object],
     actual_sha: str,
-    *,
-    infer_sha256: str = "",
 ) -> dict[str, object]:
     snap = cast("dict[str, object]", raw["snapshot"])
     out: dict[str, object] = {
@@ -381,11 +378,9 @@ def _build_verified_boundary_meta(
         "snapshot": snap,
     }
     infer_name = str(raw.get("infer_checkpoint") or "")
-    if not infer_name and raw.get("infer_path"):
-        infer_name = Path(str(raw["infer_path"])).name
     if infer_name:
         out["infer_checkpoint"] = infer_name
-    eff_infer_sha = infer_sha256 or str(raw.get("infer_sha256") or "")
+    eff_infer_sha = str(raw.get("infer_sha256") or "")
     if eff_infer_sha:
         out["infer_sha256"] = eff_infer_sha
     return out
@@ -403,18 +398,6 @@ def _extract_checkpoint_meta_file(path: Path) -> dict[str, object]:
             )
         if isinstance(raw_sc.get("snapshot"), dict):
             return _build_verified_boundary_meta(raw_sc, actual_sha)
-    latest = path.parent / "latest_boundary.json"
-    if latest.is_file():
-        raw_lb = cast("dict[str, object]", json.loads(latest.read_text(encoding="utf-8")))
-        lb_sha = str(raw_lb.get("resume_sha256") or "")
-        lb_infer_sha = str(raw_lb.get("infer_sha256") or "")
-        if (
-            isinstance(raw_lb.get("snapshot"), dict)
-            and Path(str(raw_lb.get("resume_path", ""))).name == path.name
-            and lb_sha == actual_sha
-            and lb_infer_sha
-        ):
-            return _build_verified_boundary_meta(raw_lb, actual_sha, infer_sha256=lb_infer_sha)
     import torch  # noqa: PLC0415
 
     raw = cast("dict[str, object]", torch.load(path, map_location="cpu", weights_only=True))
@@ -473,10 +456,8 @@ def build_stage_worker_payload(  # noqa: PLR0913
         "lineage_sha256": plan.phase_canonical_sha256(stage, effective_parent_sha=parent_sha256),
         "seed": plan.seed,
         "resume_from": resume_from,
-        "stop_deadline_s": stop_deadline_s,
         "stop_deadline_unix": eff_deadline_unix,
         "checkpoint_interval_s": checkpoint_interval_s,
-        "long_extension_mode": plan.long_extension,
     }
     if stage == "sft":
         base.update(
@@ -499,12 +480,8 @@ def build_stage_worker_payload(  # noqa: PLR0913
         base.update(
             {
                 "calibrate_for": plan.calibrate_for,
-                "total_steps": plan.sft_steps,
-                "segment_end_step": plan.sft_steps if segment_end is None else segment_end,
                 "batch_positions": plan.sft_batch_positions,
-                "sft_scored_tokens": plan.sft_scored_tokens,
                 "sft_fp8": plan.sft_fp8,
-                "long_sft_fraction": plan.long_sft_fraction,
                 "peak_lr": plan.sft_lr,
                 "emb_lr_scale": plan.emb_lr_scale,
                 "radial_lr_scale": plan.radial_lr_scale,
@@ -516,7 +493,6 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "group_size": plan.group_size,
                 "pref_mode": plan.pref_method,
                 "pref_pairs": plan.pref_pairs,
-                "batch_pairs": plan.pref_batch_pairs,
                 "eval_max_new_tokens": plan.eval_max_new_tokens,
                 "eval_cases_per_domain": min(8, plan.dev_eval_cases_per_domain),
                 "sandbox_backend": "modal",
@@ -724,7 +700,7 @@ def build_arg_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     _ = p.add_argument("--eval-budget-usd", type=float, default=None)
     _ = p.add_argument("--calibration-budget-usd", type=float, default=None)
     _ = p.add_argument("--expected-corpus-hash", default=None)
-    _ = p.add_argument("--milestone", choices=("21b", "7b_qual", "long_extension"), default=None)
+    _ = p.add_argument("--milestone", choices=("21b", "long_extension"), default=None)
     _ = p.add_argument("--dry-run", action="store_true")
     _ = p.add_argument("--ledger-path", type=Path, default=None)
     _ = p.add_argument("--build-receipt-path", type=Path, default=None)
@@ -946,11 +922,6 @@ def _load_calibration_rates(  # noqa: PLR0911, PLR0912, PLR0914
         if not math.isfinite(sft_loss) or sft_loss <= 0.0:
             return None
     base = default_rates_for_tier(plan.tier, gpu=plan.gpu)
-    long_ext = (
-        float(str(rec["long_ext_pos_per_s"]))
-        if rec.get("long_ext_pos_per_s") is not None
-        else base.long_ext_pos_per_s
-    )
     short_sft = (
         float(str(rec["short_sft_pos_per_s"]))
         if ("sft" in probes_exec and rec.get("short_sft_pos_per_s") is not None)
@@ -979,9 +950,9 @@ def _load_calibration_rates(  # noqa: PLR0911, PLR0912, PLR0914
     obs_gen_raw = rec.get("observed_mean_gen_tokens") if "rl" in probes_exec else None
     obs_gen = float(str(obs_gen_raw)) if obs_gen_raw is not None else None
     rl_mean_gen = obs_gen if (obs_gen is not None and obs_gen > 0.0) else None
-    if min(long_ext, short_sft, long_sft, pref_rate, rl_rate, eval_rate) > 0.0:
+    if min(short_sft, long_sft, pref_rate, rl_rate, eval_rate) > 0.0:
         return ThroughputRates(
-            long_ext_pos_per_s=long_ext,
+            long_ext_pos_per_s=base.long_ext_pos_per_s,
             short_sft_pos_per_s=short_sft,
             long_sft_pos_per_s=long_sft,
             pref_pos_per_s=pref_rate,
@@ -1518,7 +1489,7 @@ class _CampaignPointers:
     locked_verdict: str | None = None
 
 
-def _run_long_extension_branch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+def _run_long_extension_branch(  # noqa: PLR0913, PLR0914, PLR0915
     plan: PostTrainSpec,
     *,
     ext_spec: ScalingJobSpec,
@@ -1625,19 +1596,13 @@ def _run_long_extension_branch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             break
         raw_end = ext_res.get("end_step")
         if raw_end is not None:
-            end_step_val = int(str(raw_end))
-            if end_step_val >= ext_start_step:
-                new_done = end_step_val - ext_start_step
-                if new_done <= ext_done_steps:
-                    break
-                observed_usd_per_step = max(
-                    observed_usd_per_step, ext_spend / float(max(1, new_done - ext_done_steps))
-                )
-                ext_done_steps = new_done
-            else:
-                if end_step_val <= ext_done_steps:
-                    break
-                ext_done_steps = end_step_val
+            new_done = int(str(raw_end)) - ext_start_step
+            if new_done <= ext_done_steps:
+                break
+            observed_usd_per_step = max(
+                observed_usd_per_step, ext_spend / float(max(1, new_done - ext_done_steps))
+            )
+            ext_done_steps = new_done
         else:
             ext_done_steps = min(ext_total_steps, ext_done_steps + seg_steps)
         ext_payload["resume_from"] = str(next_resume)
@@ -2448,20 +2413,20 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     ext_step: int | None = None
     if pre_halt is None and any(j.kind == "long_extension" for j in remaining_jobs) and plan.extension_resume:
         ext_train_cfg, ext_step = _load_extension_resume_meta(plan.extension_resume, probe)
-        ext_spec = resolve_long_extension_spec(
-            plan,
-            run_name=f"{attempt_id}_long_ext",
-            resume_training_config=ext_train_cfg,
-            require_resume_config=is_modal_prod,
-            resume_step=ext_step,
-        )
-        if ext_step is not None:
-            ext_start = ext_spec.expected_parent_step or 0
-            ext_total = max(1, ext_spec.target_steps - ext_start)
-            if ext_step > ext_start:
-                remaining_fracs["long_extension"] = max(
-                    0.0, float(ext_spec.target_steps - ext_step) / float(ext_total)
-                )
+        if ext_train_cfg is not None or not dry_run:
+            ext_spec = resolve_long_extension_spec(
+                plan,
+                run_name=f"{attempt_id}_long_ext",
+                resume_training_config=ext_train_cfg,
+                resume_step=ext_step,
+            )
+            if ext_step is not None:
+                ext_start = ext_spec.expected_parent_step or 0
+                ext_total = max(1, ext_spec.target_steps - ext_start)
+                if ext_step > ext_start:
+                    remaining_fracs["long_extension"] = max(
+                        0.0, float(ext_spec.target_steps - ext_step) / float(ext_total)
+                    )
     eval_cache_memo: dict[tuple[str | None, EvalPanelKind, str], bool] = {}
     admit_eval_cached = _compute_admit_eval_cached(
         plan,
@@ -2933,7 +2898,7 @@ def _inspect_release_dir(
 
 
 @app.function(
-    image=_cpu_probe_image,
+    image=_gpu_image,
     cpu=1.0,
     memory=2048,
     timeout=120,
@@ -3080,7 +3045,6 @@ def build_rl_pilot_payload(  # noqa: PLR0913
     expected_corpus_manifest_hash: str | None = None,
     tokenizer_relpath: str = "scaling_v5/sota_v5_21b/b01/tokenizer.json",
     gpu: str = "H100:4",
-    world_size: int = 4,
 ) -> dict[str, object]:
     """Construct the worker payload for a zero-update frozen-policy RL sampling pilot."""
     return {
@@ -3100,8 +3064,6 @@ def build_rl_pilot_payload(  # noqa: PLR0913
         "min_mixed_frac": min_mixed_frac,
         "sandbox_backend": "modal",
         "gpu": gpu,
-        "world_size": world_size,
-        "hourly_usd_rate": gpu_hourly_rate_usd(gpu) * world_size,
     }
 
 
@@ -3186,7 +3148,6 @@ def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI 
             seed=42 if seed is None else seed,
             expected_corpus_manifest_hash=expected_corpus_hash,
             gpu=use_gpu,
-            world_size=world_size,
         )
         res_p = run_modal_posttrain_worker.with_options(
             gpu=use_gpu,

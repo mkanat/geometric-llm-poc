@@ -37,7 +37,6 @@ type TaskDomain = Literal["chat", "math", "code", "tools", "grounded"]
 type GroundedVariant = Literal["normal", "swapped", "missing", "reordered"]
 type TaskSplit = Literal["train", "dev", "locked"]
 type ArithmeticDifficulty = Literal["c0", "c1", "c2", "c3"]
-type TraceStyle = Literal["compact", "verbose"]
 
 
 def _split_bucket(canonical_key: str) -> TaskSplit:
@@ -94,104 +93,6 @@ def _place_parts(n: int) -> list[int]:
     return parts
 
 
-def _decompose_add(a: int, b: int) -> str:
-    """Decompose `a + b` into compact running totals by place value for non-trivial multi-digit operands."""
-    if b < 0:
-        return _decompose_sub(a, -b)
-    if a == 0 or b == 0:
-        return f"{a} + {b} = {a + b}"
-    parts = _place_parts(b)
-    if len(parts) <= 1:
-        return f"{a} + {b} = {a + b}"
-    cur = a
-    steps: list[str] = []
-    for p in parts:
-        nxt = cur + p
-        steps.append(f"{cur} + {p} = {nxt}")
-        cur = nxt
-    return ", ".join(steps)
-
-
-def _decompose_sub(a: int, b: int) -> str:
-    """Decompose `a - b` into compact running totals by place value, including borrows and negative results."""
-    if b < 0:
-        return _decompose_add(a, -b)
-    if b == 0 or a == b:
-        return f"{a} - {b} = {a - b}"
-    parts = _place_parts(b)
-    if len(parts) <= 1:
-        return f"{a} - {b} = {a - b}"
-    cur = a
-    steps: list[str] = []
-    for p in parts:
-        nxt = cur - p
-        steps.append(f"{cur} - {p} = {nxt}")
-        cur = nxt
-    return ", ".join(steps)
-
-
-def _decompose_reduce_fraction(num: int, den: int) -> str:
-    """Iteratively divide out common prime factors in `{2, 3, 5, 7, 11, 13}` and verify against `Fraction`."""
-    cur_n, cur_d = num, den
-    steps: list[str] = []
-    for prime in (2, 3, 5, 7, 11, 13):
-        while cur_n % prime == 0 and cur_d % prime == 0:
-            cur_n //= prime
-            cur_d //= prime
-            steps.append(f"/{prime} -> {cur_n}/{cur_d}")
-    frac = Fraction(num, den)
-    assert (cur_n, cur_d) == (frac.numerator, frac.denominator)  # noqa: S101
-    ans_str = str(cur_n) if cur_d == 1 else f"{cur_n}/{cur_d}"
-    if steps:
-        tail = f" = {ans_str}." if cur_d == 1 else f"; coprime, giving {ans_str}."
-        return f"Reduce {num}/{den}: {', '.join(steps)}{tail}"
-    if cur_d == 1:
-        return f"{num}/{den} = {ans_str}."
-    return f"{num}/{den} has no common factor in 2,3,5,7,11,13, giving {ans_str}."
-
-
-def _decompose_div_check(diff: int, divisor: int, quotient: int) -> str:
-    """Decompose exact integer division `diff / divisor = quotient` via tens+ones multiplication check."""
-    if abs(quotient) < 10 or quotient % 10 == 0:
-        return f"Divide by {divisor}: {divisor} * {quotient} = {diff}, so x = {quotient}."
-    sign = -1 if quotient < 0 else 1
-    tens = sign * ((abs(quotient) // 10) * 10)
-    ones = quotient - tens
-    p_tens = divisor * tens
-    rem = diff - p_tens
-    ones_expr = f"+ {ones}" if ones >= 0 else f"- {abs(ones)}"
-    rem_sub = f"{diff} - ({p_tens})" if p_tens < 0 else f"{diff} - {p_tens}"
-    return (
-        f"Divide by {divisor}: {divisor} * {tens} = {p_tens}, "
-        f"remainder {rem_sub} = {rem}, {divisor} * {ones} = {rem}, "
-        f"so x = {tens} {ones_expr} = {quotient}."
-    )
-
-
-def _mul_by_place(n: int, factor: int) -> str:
-    """Decompose `n * factor` left-to-right into single-digit/power-of-10 place-value products."""
-    if n < 10 or factor in {0, 1, 10, 100}:
-        return f"{n} * {factor} = {n * factor}"
-    parts = _place_parts(n)
-    if len(parts) <= 1:
-        return f"{n} * {factor} = {n * factor}"
-    terms = ", ".join(f"{p} * {factor} = {p * factor}" for p in parts)
-    sum_expr = " + ".join(str(p * factor) for p in parts)
-    return f"{terms}; {sum_expr} = {n * factor}"
-
-
-def _decompose_product(a: int, b: int) -> str:
-    """Decompose `a * b` left-to-right into easy partial products (verbose variant)."""
-    hi, lo = (a, b) if a >= b else (b, a)
-    if lo < 10 or lo % 10 == 0:
-        return _mul_by_place(hi, lo)
-    tens = (lo // 10) * 10
-    ones = lo % 10
-    p_tens = hi * tens
-    p_ones = hi * ones
-    return f"{_mul_by_place(hi, tens)}; {_mul_by_place(hi, ones)}; {_decompose_add(p_tens, p_ones)}"
-
-
 def _compact_product(a: int, b: int) -> str:
     """Format `a * b` in 1-2 compact equalities (e.g. `43 * 28 = 860 + 344 = 1204`)."""
     hi, lo = (a, b) if a >= b else (b, a)
@@ -244,9 +145,8 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
     request_think: bool = False,
     split: TaskSplit = "train",
     difficulty: ArithmeticDifficulty = "c3",
-    trace_style: TraceStyle = "compact",
 ) -> Task:
-    """Generate a deterministic split-partitioned math task with compact 2-4 equality default traces."""
+    """Generate a deterministic split-partitioned math task with compact 2-4 equality traces."""
     if level not in {1, 2, 3}:
         raise ValueError(f"level must be 1, 2, or 3; got {level}")
     if difficulty != "c3" and split != "train":
@@ -279,10 +179,7 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         prod = a * b
         ans = prod - c
         prompt = f"Compute {a} * {b} - {c}.{think_instr}"
-        if trace_style == "verbose":
-            think_body = f"{_decompose_product(a, b)}. {_decompose_sub(prod, c)}."
-        else:
-            think_body = f"{_compact_product(a, b)}.\n{prod} - {c} = {ans}."
+        think_body = f"{_compact_product(a, b)}.\n{prod} - {c} = {ans}."
         answer_str = str(ans)
         sol_text = f"The result is \\boxed{{{answer_str}}}."
         answer_format = "integer"
@@ -310,17 +207,10 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         answer_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
         c1, c2 = n1 * d2, n2 * d1
         num, den = c1 + c2, d1 * d2
-        if trace_style == "verbose":
-            red_step = _decompose_reduce_fraction(num, den)
-            think_body = (
-                f"Cross-products: {_decompose_product(n1, d2)}; {_decompose_product(n2, d1)}. "
-                f"Numerator: {_decompose_add(c1, c2)}. Denominator: {_decompose_product(d1, d2)}. {red_step}"
-            )
-        else:
-            think_body = (
-                f"{n1}/{d1} + {n2}/{d2} = ({c1} + {c2})/{den} = {num}/{den}.\n"
-                f"{_compact_reduce_fraction(num, den)}"
-            )
+        think_body = (
+            f"{n1}/{d1} + {n2}/{d2} = ({c1} + {c2})/{den} = {num}/{den}.\n"
+            f"{_compact_reduce_fraction(num, den)}"
+        )
         sol_text = f"The reduced value is \\boxed{{{answer_str}}}."
         answer_format = "reduced_rational"
     else:
@@ -339,17 +229,8 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         prompt = f"Solve for x: {a}x {sign} = {rhs}.{think_instr}"
         answer_str = str(x)
         diff = rhs - b
-        if trace_style == "verbose":
-            if b > 0:
-                iso_step = f"Subtract {b}: {_decompose_sub(rhs, b)}, so {a}x = {diff}."
-            elif b < 0:
-                iso_step = f"Add {abs(b)}: {_decompose_add(rhs, abs(b))}, so {a}x = {diff}."
-            else:
-                iso_step = f"{a}x = {diff}."
-            think_body = f"{iso_step} {_decompose_div_check(diff, a, x)}"
-        else:
-            iso_expr = f"{rhs} - {b}" if b > 0 else (f"{rhs} + {abs(b)}" if b < 0 else f"{rhs}")
-            think_body = f"{a}x = {iso_expr} = {diff}.\nx = {diff} / {a} = {x}."
+        iso_expr = f"{rhs} - {b}" if b > 0 else (f"{rhs} + {abs(b)}" if b < 0 else f"{rhs}")
+        think_body = f"{a}x = {iso_expr} = {diff}.\nx = {diff} / {a} = {x}."
         sol_text = f"Therefore x = \\boxed{{{answer_str}}}."
         answer_format = "integer"
 
@@ -685,7 +566,7 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
     aux: int,
     flip_op: bool,  # noqa: FBT001
     rng: random.Random,
-) -> tuple[str, str, str, list[list[int]], Callable[[list[int]], int], Callable[[list[int]], int]]:
+) -> tuple[str, str, str, list[list[int]], Callable[[list[int]], int]]:
     """Build one verified multi-language task variant with boundary tests and non-equivalent mutation."""
     lo_op = ">=" if flip_op else ">"
     wrong_lo_op = ">" if flip_op else ">="
@@ -701,8 +582,6 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
         prompt = f"{header} returning the sum of elements `x` with `{k} {lo_sym} x {hi_op} {cap}`."
         def g_fn(xs: list[int]) -> int:
             return sum(x for x in xs if (k <= x < cap if flip_op else k < x <= cap))
-        def w_fn(xs: list[int]) -> int:
-            return sum(x for x in xs if (k < x < cap if flip_op else k <= x <= cap))
         raw_inputs = [
             [],
             [k - 1, k, k + 1],
@@ -715,8 +594,6 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
         prompt = f"{header} returning `{aux}` times the sum of elements {rel_txt}."
         def g_fn(xs: list[int]) -> int:
             return sum(x * aux for x in xs if (x >= k if flip_op else x > k))
-        def w_fn(xs: list[int]) -> int:
-            return sum(x * aux for x in xs if (x > k if flip_op else x >= k))
         raw_inputs = [
             [],
             [k - 1, k, k + 1],
@@ -728,8 +605,6 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
         prompt = f"{header} returning the count of elements `x` with `{k} {lo_sym} x {hi_op} {cap}`."
         def g_fn(xs: list[int]) -> int:
             return sum(1 for x in xs if (k <= x < cap if flip_op else k < x <= cap))
-        def w_fn(xs: list[int]) -> int:
-            return sum(1 for x in xs if (k < x < cap if flip_op else k <= x <= cap))
         raw_inputs = [
             [],
             [k - 1, k, k + 1],
@@ -741,8 +616,6 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
         prompt = f"{header} returning the sum of `(x + {aux})` over all elements `x {lo_op} {k}`."
         def g_fn(xs: list[int]) -> int:
             return sum(x + aux for x in xs if (x >= k if flip_op else x > k))
-        def w_fn(xs: list[int]) -> int:
-            return sum(x + aux for x in xs if (x > k if flip_op else x >= k))
         raw_inputs = [
             [],
             [k - 1, k, k + 1],
@@ -754,8 +627,6 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
         prompt = f"{header} returning the sum of `(x - {aux})` over all elements `x {lo_op} {k}`."
         def g_fn(xs: list[int]) -> int:
             return sum(x - aux for x in xs if (x >= k if flip_op else x > k))
-        def w_fn(xs: list[int]) -> int:
-            return sum(x - aux for x in xs if (x > k if flip_op else x >= k))
         raw_inputs = [
             [],
             [k - 1, k, k + 1],
@@ -767,8 +638,6 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
         prompt = f"{header} returning the sum of elements `x {lo_op} {k}` that are not divisible by {aux}."
         def g_fn(xs: list[int]) -> int:
             return sum(x for x in xs if (x >= k if flip_op else x > k) and x % aux != 0)
-        def w_fn(xs: list[int]) -> int:
-            return sum(x for x in xs if (x > k if flip_op else x >= k) and x % aux != 0)
         mult_above = k + (aux - (k % aux))
         raw_inputs = [
             [],
@@ -777,7 +646,7 @@ def _build_code_variant(  # noqa: PLR0912, PLR0913, PLR0914, PLR0917
             [k - aux, k, k + aux],
             [rng.randint(k - 8, k + aux + 8) for _ in range(6)],
         ]
-    return golden, wrong, prompt, raw_inputs, g_fn, w_fn
+    return golden, wrong, prompt, raw_inputs, g_fn
 
 
 def make_code(  # noqa: PLR0912, PLR0914
@@ -819,12 +688,9 @@ def make_code(  # noqa: PLR0912, PLR0914
             canon = f"{lang}:v{variant}:{lo_incl}:{aux}"
         if _split_bucket(canon) != split:
             continue
-        golden, wrong, prompt, raw_inputs, g_fn, w_fn = _build_code_variant(
+        golden, wrong, prompt, raw_inputs, g_fn = _build_code_variant(
             lang, variant, k, aux, flip_op, rng
         )
-        # Pretest golden and require an explicit counterexample where wrong != golden!
-        if not any(g_fn(a) != w_fn(a) for a in raw_inputs):
-            continue
         cases = [{"args": [list(a)], "expected": g_fn(a)} for a in raw_inputs]
         break
     if not cases:  # pragma: no cover - unreachable with 512 draws
@@ -894,7 +760,6 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     variant: GroundedVariant = "normal",
     split: TaskSplit = "train",
     train_easy: bool = False,
-    trace_style: TraceStyle = "compact",
 ) -> Task:
     """Generate a split-partitioned multi-document grounding task (strictly zero EOD in prompt)."""
     if budget < 256:
@@ -1000,14 +865,7 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         asst_turn = ChatTurn(role="assistant", content=ref_json)
     else:
         ev_str = ", ".join(str(x) for x in evidence_ids)
-        if trace_style == "verbose":
-            g_think = (
-                f"Active records for Project {project} at hub {city_a} (lead {lead}): "
-                f"{ev_str} give units = {units}, unit_cost = {active_cost}. "
-                f"{_decompose_product(active_cost, units)}. Total = {total}."
-            )
-        else:
-            g_think = f"{ev_str} establish {units} units at {active_cost} each.\n{_compact_product(units, active_cost)}."
+        g_think = f"{ev_str} establish {units} units at {active_cost} each.\n{_compact_product(units, active_cost)}."
         asst_turn = ChatTurn(role="assistant", content=ref_json, think=g_think)
     return Task(
         task_id=f"grounded_{split}_{seed}_{budget}_{variant}",
@@ -1408,9 +1266,7 @@ def expected_next_call(world: ToolWorldState) -> tuple[str, dict[str, JsonValue]
     return None
 
 
-def make_tool_world_reference_conversation(
-    world: ToolWorldState, *, trace_style: TraceStyle = "compact"
-) -> ChatConversation:
+def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConversation:
     """Build a complete verified multi-call + final-JSON recovery trajectory using `advance`."""
     seq = world.required_call_sequence()
     task = _world_to_task(world, seq)
@@ -1424,44 +1280,19 @@ def make_tool_world_reference_conversation(
     item_cost = world.quantity * world.unit_price
     ship_cost = world.quantity * world.shipping_per_unit
     cmp_op = "<=" if world.within_budget else ">"
-    if trace_style == "verbose":
-        cur_total = item_cost + ship_cost
-        think_steps: list[str] = [
-            f"Online warehouse: {world.backup_warehouse}. Items: {_decompose_product(world.quantity, world.unit_price)}.",
-            f"Add shipping {ship_cost}: {_decompose_add(item_cost, ship_cost)}.",
-        ]
-        next_total = cur_total + world.backup_handling_fee
-        think_steps.append(
-            f"Add handling {world.backup_handling_fee} (once): {_decompose_add(cur_total, world.backup_handling_fee)}."
-        )
-        cur_total = next_total
-        if world.tariff_fee > 0:
-            next_total = cur_total + world.tariff_fee
-            think_steps.append(f"Add tariff {world.tariff_fee}: {_decompose_add(cur_total, world.tariff_fee)}.")
-            cur_total = next_total
-        if world.carrier_fee > 0:
-            next_total = cur_total + world.carrier_fee
-            think_steps.append(f"Add carrier {world.carrier_fee}: {_decompose_add(cur_total, world.carrier_fee)}.")
-            cur_total = next_total
-        think_steps.append(
-            f"Total = {cur_total}. Compare {cur_total} {cmp_op} {world.budget_limit} -> "
-            + f"within_budget = {'true' if world.within_budget else 'false'}."
-        )
-        think_str = " ".join(think_steps)
-    else:
-        sum_terms = [item_cost, ship_cost, world.backup_handling_fee]
-        if world.tariff_fee > 0:
-            sum_terms.append(world.tariff_fee)
-        if world.carrier_fee > 0:
-            sum_terms.append(world.carrier_fee)
-        sum_expr = " + ".join(str(x) for x in sum_terms)
-        think_str = (
-            f"Online warehouse: {world.backup_warehouse}.\n"
-            f"Items: {_compact_product(world.quantity, world.unit_price)}.\n"
-            f"Total = {sum_expr} = {world.expected_final_total}. "
-            f"{world.expected_final_total} {cmp_op} {world.budget_limit} -> "
-            f"within_budget = {'true' if world.within_budget else 'false'}."
-        )
+    sum_terms = [item_cost, ship_cost, world.backup_handling_fee]
+    if world.tariff_fee > 0:
+        sum_terms.append(world.tariff_fee)
+    if world.carrier_fee > 0:
+        sum_terms.append(world.carrier_fee)
+    sum_expr = " + ".join(str(x) for x in sum_terms)
+    think_str = (
+        f"Online warehouse: {world.backup_warehouse}.\n"
+        f"Items: {_compact_product(world.quantity, world.unit_price)}.\n"
+        f"Total = {sum_expr} = {world.expected_final_total}. "
+        f"{world.expected_final_total} {cmp_op} {world.budget_limit} -> "
+        f"within_budget = {'true' if world.within_budget else 'false'}."
+    )
     turns.append(
         ChatTurn(
             role="assistant",
@@ -2053,7 +1884,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
 
     canon = f"comp_chat:{split}:{family_name}:{header}:{subject}:{owner}:{units}:{latency}"
     asst_turn = ChatTurn(role="assistant", content=golden)
-    task = Task(
+    return Task(
         task_id=f"comp_chat_{split}_{seed}",
         group_id=f"comp_chat_{split}_{seed}",
         domain="chat",
@@ -2066,10 +1897,6 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         max_new_tokens=192,
         reference_conversation=ChatConversation(turns=(*prompt_turns, asst_turn)),
     )
-    ok, err = verify_compositional_chat(task, golden)
-    if not ok:  # pragma: no cover - self-verification guard
-        raise RuntimeError(f"Generated compositional chat failed self-verification ({err}): {task.task_id}")
-    return task
 
 
 # ---------------------------------------------------------------------------
@@ -2115,7 +1942,7 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
         exact_w = letter + "x" * (min_len - 1)
         mid_w = letter.upper() + "ab" + "z" * (min_len - 1)
         too_long_w = letter + "q" * (max_len + 1)
-        short_w = letter if min_len > 1 else ""
+        short_w = letter
         inputs = [
             "",
             f"{exact_w}. other {mid_w}! {too_long_w}",

@@ -421,7 +421,6 @@ def _reject(counter: QuarantineCounter | None, reason: str) -> None:
 def adapt_math(
     row: Mapping[str, object],
     *,
-    for_rl: bool = False,
     counter: QuarantineCounter | None = None,
 ) -> ChatConversation | None:
     """Adapt an OpenMathInstruct-2 row, verifying extracted answer against original ground truth."""
@@ -437,12 +436,6 @@ def adapt_math(
         or not expected.strip()
     ):
         _reject(counter, "missing_fields")
-        return None
-    is_majority = bool(row.get("majority_vote_only", False)) or str(
-        row.get("problem_source", "")
-    ).startswith("augmented")
-    if for_rl and is_majority:
-        _reject(counter, "majority_vote_quarantined_from_rl")
         return None
     raw_extracted, err = extract_terminal_math(solution)
     extracted = _canonical_math_answer(raw_extracted) if err is None and raw_extracted is not None else None
@@ -658,12 +651,7 @@ def _strip_python_docstrings(code: str) -> str | None:
         if end_ln < len(lines) and not lines[end_ln].strip():
             drop_lines.add(end_ln)
 
-    cleaned = "\n".join(ln.rstrip() for idx, ln in enumerate(lines) if idx not in drop_lines).strip("\n")
-    try:
-        _ = ast.parse(cleaned)
-    except SyntaxError:  # pragma: no cover - guarded by standalone statement check above
-        return None
-    return cleaned
+    return "\n".join(ln.rstrip() for idx, ln in enumerate(lines) if idx not in drop_lines).strip("\n")
 
 
 def is_concise_code_conversation(conv: ChatConversation) -> bool:
@@ -1057,11 +1045,9 @@ def adapt_pair(  # noqa: PLR0911, PLR0913
     max_length_ratio: float = 2.0,
     tok: Tokenizer | None = None,
     max_slot_len: int | None = None,
-    require_scores: bool | None = None,
     counter: QuarantineCounter | None = None,
 ) -> PreferencePair | None:
     """Adapt UltraFeedback/Orca/local preference rows with strict score, think, and token-length checks."""
-    must_have_scores = (source == "ultrafeedback") if require_scores is None else require_scores
     score_c = row.get("score_chosen")
     score_r = row.get("score_rejected")
     has_scores = (
@@ -1070,7 +1056,7 @@ def adapt_pair(  # noqa: PLR0911, PLR0913
         and isinstance(score_r, (int, float))
         and not isinstance(score_r, bool)
     )
-    if must_have_scores and not has_scores:
+    if source == "ultrafeedback" and not has_scores:
         _reject(counter, "missing_scores")
         return None
     score_gap: float | None = None

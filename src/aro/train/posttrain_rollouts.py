@@ -43,28 +43,12 @@ __all__ = [
     "PYTHON_TOOL_MAX_TURNS",
     "RolloutBatch",
     "RolloutTrajectory",
+    "chunk_by_capacity",
     "collect",
     "shard_global_minibatches",
     "step_python_tool_turn",
     "step_tool_world_turn",
-    "task_rl_stratum",
 ]
-
-
-def task_rl_stratum(task: Task) -> str:
-    """Return the canonical fine-grained RL monitoring stratum for `task`."""
-    explicit = task.private_key.get("rl_stratum")
-    if isinstance(explicit, str) and explicit:
-        return explicit
-    if task.domain == "code":
-        return "code_broad" if task.task_id.startswith("broad_code_") else "code_basic"
-    if task.domain == "chat":
-        return "chat_broad"
-    if task.domain == "math":
-        return "math_word" if task.private_key.get("math_kind") == "word_problem" else "math_arithmetic"
-    if task.domain == "grounded":
-        return "grounded_missing" if bool(task.private_key.get("insufficient", False)) else "grounded_answerable"
-    return "python_tool" if task.private_key.get("tool_kind") == "python_repl" else "warehouse"
 
 
 _MAX_VERIFY_WORKERS = 8
@@ -376,7 +360,7 @@ class _LiveMultiTurn:
         )
 
 
-def _chunk_by_capacity[T](  # noqa: PLR0913
+def chunk_by_capacity[T](  # noqa: PLR0913
     items: Sequence[T],
     *,
     prompt_len_fn: Callable[[T], int],
@@ -415,16 +399,7 @@ def _call_sample_actions(
     group_size: int,
     seeds: Sequence[int],
 ) -> ActionBatch:
-    if len(set(budgets)) == 1:
-        return session.sample_actions(
-            prompts,
-            max_new_tokens=budgets[0],
-            group_size=group_size,
-            temperature=1.0,
-            top_k=0,
-            im_end_token_id=IM_END_ID,
-            seeds=seeds,
-        )
+    per_prompt = None if len(set(budgets)) == 1 else budgets
     return session.sample_actions(
         prompts,
         max_new_tokens=max(budgets),
@@ -433,7 +408,7 @@ def _call_sample_actions(
         top_k=0,
         im_end_token_id=IM_END_ID,
         seeds=seeds,
-        max_new_tokens_per_prompt=budgets,
+        max_new_tokens_per_prompt=per_prompt,
     )
 
 
@@ -521,7 +496,7 @@ def _run_multiturn_continuations(  # noqa: PLR0913
         )
         if not next_round:
             return False
-        cont_chunks = _chunk_by_capacity(
+        cont_chunks = chunk_by_capacity(
             next_round,
             prompt_len_fn=lambda it: len(it[0].hist_ids),
             budget_fn=operator.itemgetter(1),
@@ -576,6 +551,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     cumulative_action_budget: int | None,
     stop_deadline_unix: float | None,
     prompt_ids_by_task: Mapping[str, tuple[int, ...]] | None,
+    strata_by_task: Mapping[str, str] | None,
 ) -> RolloutBatch:
     max_seq_len = session.model.cfg.max_seq_len
     pending_slots: list[list[_PendingTrajectory | None]] = [
@@ -615,7 +591,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
     # 1. Batch capacity-compatible single-turn tasks and submit verification immediately so
     #    single-turn code sandboxes overlap with multi-turn GPU rollouts!
-    single_chunks = _chunk_by_capacity(
+    single_chunks = chunk_by_capacity(
         single_items,
         prompt_len_fn=lambda it: len(it[3]),
         budget_fn=lambda it: it[1].max_new_tokens,
@@ -705,7 +681,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         )
 
     active: list[_LiveMultiTurn] = []
-    turn0_chunks = _chunk_by_capacity(
+    turn0_chunks = chunk_by_capacity(
         turn0_ready,
         prompt_len_fn=lambda it: len(it[3]),
         budget_fn=operator.itemgetter(9),
@@ -798,7 +774,11 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     stop_reason=pend.stop_reason,
                     failure_reason=fail_r,
                     num_turns=pend.num_turns,
-                    stratum=task_rl_stratum(pend.task),
+                    stratum=(
+                        strata_by_task[pend.task.task_id]
+                        if (strata_by_task is not None and pend.task.task_id in strata_by_task)
+                        else pend.task.domain
+                    ),
                 )
             )
     return RolloutBatch(policy_version=policy_version, trajectories=tuple(trajectories_list))
@@ -821,6 +801,7 @@ def collect(  # noqa: PLR0913
     cumulative_action_budget: int | None = None,
     stop_deadline_unix: float | None = None,
     prompt_ids_by_task: Mapping[str, tuple[int, ...]] | None = None,
+    strata_by_task: Mapping[str, str] | None = None,
 ) -> RolloutBatch:
     """Collect `group_size` raw trajectories per task at T=1 full-support with batched multi-turn & parallel sandboxes."""
     if not tasks or group_size < 1:
@@ -850,6 +831,7 @@ def collect(  # noqa: PLR0913
             cumulative_action_budget=cumulative_action_budget,
             stop_deadline_unix=stop_deadline_unix,
             prompt_ids_by_task=prompt_ids_by_task,
+            strata_by_task=strata_by_task,
         )
         truncated = res.truncated_by_deadline
         return res

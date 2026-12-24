@@ -8,6 +8,7 @@ denominator accounting, matched eligible subsets, group-paired 10,000-resample b
 from __future__ import annotations
 
 import math
+import operator
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ import torch
 
 from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.nn_utils import highest_precision_scope, module_device
+from aro.train.posttrain_rollouts import chunk_by_capacity
 from aro.train.public_eval import score_long_context, stable_digest
 
 if TYPE_CHECKING:
@@ -49,7 +51,6 @@ PRIMARY_METRIC_BY_STAGE: dict[StageName, str] = {
     "pref": "preference",
     "rl": "macro_verified",
 }
-VERIFIED_RL_DOMAINS_V1: tuple[EvalDomain, ...] = ("math", "code", "tools", "grounding")
 VERIFIED_RL_DOMAINS: tuple[EvalDomain, ...] = (
     "math",
     "code",
@@ -338,38 +339,24 @@ def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
             failure_reason=None if passed else "rejected_preferred",
             context_budget=case.context_budget,
         )
-    eod_id = model.cfg.eod_token_id
     if case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1:
         running = list(case.prompt_ids)
         total_out_tokens = 0
         last_turn_ids: tuple[int, ...] = ()
         remaining = case.max_new_tokens
-        non_eod = [t for t in case.stop_token_ids if t != eod_id] if eod_id is not None else []
-        kv_im_end = non_eod[0] if len(non_eod) == 1 else None
         for turn_idx in range(case.max_turns):
             if remaining <= 0:
                 break
-            kv_budget = min(remaining, model.cfg.max_seq_len - len(running))
-            if kv_im_end is not None and kv_budget > 0:
-                turn_ids = session.sample_actions(
-                    [running],
-                    max_new_tokens=kv_budget,
-                    group_size=1,
-                    temperature=0.0,
-                    top_k=0,
-                    im_end_token_id=kv_im_end,
-                ).action_ids[0]
-            else:
-                prompt_t = torch.tensor([running], dtype=torch.long, device=dev)
-                full_out = session.generate(
-                    prompt_t,
-                    max_new_tokens=remaining,
-                    temperature=0.0,
-                    top_k=0,
-                    stop_token_ids=case.stop_token_ids,
-                )
-                turn_slice = full_out[0, len(running) :].cpu()
-                turn_ids = tuple(cast("list[int]", turn_slice.tolist()))
+            prompt_t = torch.tensor([running], dtype=torch.long, device=dev)
+            full_out = session.generate(
+                prompt_t,
+                max_new_tokens=remaining,
+                temperature=0.0,
+                top_k=0,
+                stop_token_ids=case.stop_token_ids,
+            )
+            turn_slice = full_out[0, len(running) :].cpu()
+            turn_ids = tuple(cast("list[int]", turn_slice.tolist()))
             running.extend(turn_ids)
             total_out_tokens += len(turn_ids)
             last_turn_ids = turn_ids
@@ -424,33 +411,7 @@ class _LiveEvalToolCase:
     last_turn: tuple[int, ...] = ()
 
 
-def _chunk_eval_by_capacity(
-    items: Sequence[tuple[_LiveEvalToolCase, int]],
-    *,
-    max_seq_len: int,
-    max_batch: int,
-) -> list[list[tuple[_LiveEvalToolCase, int]]]:
-    chunks: list[list[tuple[_LiveEvalToolCase, int]]] = []
-    meta: list[tuple[int, int, int]] = []
-    for item in items:
-        p_len = len(item[0].running)
-        bud = item[1]
-        placed = False
-        for idx, (cnt, cur_p, cur_b) in enumerate(meta):
-            new_p = max(cur_p, p_len)
-            new_b = max(cur_b, bud)
-            if cnt + 1 <= max_batch and new_p + new_b <= max_seq_len:
-                chunks[idx].append(item)
-                meta[idx] = (cnt + 1, new_p, new_b)
-                placed = True
-                break
-        if not placed:
-            chunks.append([item])
-            meta.append((1, p_len, bud))
-    return chunks
-
-
-def _eval_multiturn_batched(  # noqa: PLR0912, PLR0913
+def _eval_multiturn_batched(  # noqa: PLR0913
     session: StaticInferenceSession,
     cases_with_idx: Sequence[tuple[int, EvalCase]],
     *,
@@ -480,32 +441,30 @@ def _eval_multiturn_batched(  # noqa: PLR0912, PLR0913
         if not round_items:
             break
 
-        chunks = _chunk_eval_by_capacity(round_items, max_seq_len=max_seq_len, max_batch=eval_batch_size)
+        chunks = chunk_by_capacity(
+            round_items,
+            prompt_len_fn=lambda it: len(it[0].running),
+            budget_fn=operator.itemgetter(1),
+            rows_per_item=1,
+            max_seq_len=max_seq_len,
+            max_rows=eval_batch_size,
+        )
         stepped: list[_LiveEvalToolCase] = []
         for chunk in chunks:
             if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
                 return True
             prompts = [live.running for live, _ in chunk]
             budgets = [bud for _, bud in chunk]
-            if len(set(budgets)) == 1:
-                act_batch = session.sample_actions(
-                    prompts,
-                    max_new_tokens=budgets[0],
-                    group_size=1,
-                    temperature=0.0,
-                    top_k=0,
-                    im_end_token_id=im_end_id,
-                )
-            else:
-                act_batch = session.sample_actions(
-                    prompts,
-                    max_new_tokens=max(budgets),
-                    max_new_tokens_per_prompt=budgets,
-                    group_size=1,
-                    temperature=0.0,
-                    top_k=0,
-                    im_end_token_id=im_end_id,
-                )
+            per_prompt = None if len(set(budgets)) == 1 else budgets
+            act_batch = session.sample_actions(
+                prompts,
+                max_new_tokens=max(budgets),
+                max_new_tokens_per_prompt=per_prompt,
+                group_size=1,
+                temperature=0.0,
+                top_k=0,
+                im_end_token_id=im_end_id,
+            )
             for row_i, (live, _bud) in enumerate(chunk):
                 turn_ids = act_batch.action_ids[row_i]
                 live.running.extend(turn_ids)
@@ -827,12 +786,10 @@ def _macro_verified_delta_from_arrays(
     *,
     n_resamples: int,
     seed: int,
-    domains: Sequence[EvalDomain] = VERIFIED_RL_DOMAINS,
-    metric_name: str = "macro_verified",
 ) -> PairedDelta:
-    doms = sorted(d for d in domains if d in arrays_by_cell)
+    doms = sorted(d for d in VERIFIED_RL_DOMAINS if d in arrays_by_cell)
     if not doms:
-        raise ValueError(f"No matched verified RL cases for {metric_name}")
+        raise ValueError("No matched verified RL cases for macro_verified")
     rng = np.random.default_rng(seed)
     boot_total = np.zeros(n_resamples, dtype=np.float64)
     p_macro = 0.0
@@ -852,7 +809,7 @@ def _macro_verified_delta_from_arrays(
     c_macro /= float(len(doms))
     boot_macro = boot_total / float(len(doms))
     return PairedDelta(
-        metric=metric_name,
+        metric="macro_verified",
         parent_mean=p_macro,
         child_mean=c_macro,
         delta=c_macro - p_macro,
@@ -907,7 +864,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         if child.raw_scored_targets < 131_072:
             reasons.append(f"locked child raw_scored_targets {child.raw_scored_targets} < required 131072")
         if primary_metric == "macro_verified":
-            missing_rl = [d for d in VERIFIED_RL_DOMAINS_V1 if d not in domain_deltas]
+            missing_rl = [d for d in VERIFIED_RL_DOMAINS if d not in domain_deltas]
             if missing_rl:
                 reasons.append(f"locked RL promotion missing verified domains: {missing_rl}")
             for d_name in VERIFIED_RL_DOMAINS:
@@ -1021,48 +978,3 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         confirmed_claim=confirmed_claim,
         reasons=tuple(reasons),
     )
-
-
-def summarize_posttrain_diagnostics(report: StageEvalReport) -> dict[str, object]:
-    """Break down grounding (answerable vs missing), tool protocol vs final-answer, and math by level."""
-    g_missing = [c for c in report.cases if c.domain == "grounding" and "_missing" in c.case_id]
-    g_answerable = [c for c in report.cases if c.domain == "grounding" and "_missing" not in c.case_id]
-
-    def _slice_stats(items: Sequence[EvalCaseResult]) -> dict[str, object]:
-        n = len(items)
-        passed = sum(1 for c in items if c.passed)
-        fails: dict[str, int] = {}
-        for c in items:
-            if not c.passed:
-                reason = c.failure_reason or "unknown"
-                fails[reason] = fails.get(reason, 0) + 1
-        return {
-            "eligible": n,
-            "passed": passed,
-            "pass_rate": (passed / float(n)) if n > 0 else 0.0,
-            "valid_stop_rate": (sum(1 for c in items if c.valid_stop) / float(n)) if n > 0 else 0.0,
-            "failure_reasons": fails,
-        }
-
-    tool_cases = [c for c in report.cases if c.domain == "tools"]
-    tool_protocol_ok = sum(
-        1 for c in tool_cases if c.passed or c.failure_reason == "final_json_mismatch"
-    )
-    tool_stats = _slice_stats(tool_cases)
-    tool_stats["protocol_valid"] = tool_protocol_ok
-    tool_stats["protocol_valid_rate"] = (
-        (tool_protocol_ok / float(len(tool_cases))) if tool_cases else 0.0
-    )
-
-    math_by_level: dict[str, dict[str, object]] = {}
-    for lvl in ("l1", "l2", "l3"):
-        lvl_cases = [c for c in report.cases if c.domain == "math" and f"math_{lvl}_" in c.case_id]
-        if lvl_cases:
-            math_by_level[lvl] = _slice_stats(lvl_cases)
-
-    return {
-        "grounding_missing": _slice_stats(g_missing),
-        "grounding_answerable": _slice_stats(g_answerable),
-        "tools_warehouse": tool_stats,
-        "math_by_level": math_by_level,
-    }

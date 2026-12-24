@@ -371,7 +371,6 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     )
     assert cal_res["promoted"] is False
     assert float(str(cal_res["short_sft_pos_per_s"])) > 0.0
-    assert float(str(cal_res["eval_cases_per_s"])) > 0.0
     assert float(str(cal_res["eval_tok_per_s"])) > 0.0
     assert (data_r / "posttrain" / "chain_camp" / "calibration_receipt.json").is_file()
 
@@ -1069,9 +1068,10 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         )
 
     # 3. Extended 8K RL v4 pilot-calibrated task batching (4 py_tool, 4 math_word, 3 grd, 2 math, 1 code, 1 chat, 1 wh)!
-    from aro.train.posttrain_rollouts import shard_global_minibatches, task_rl_stratum  # noqa: PLC0415
+    from aro.train.posttrain_rollouts import shard_global_minibatches  # noqa: PLC0415
 
     assert posttrain_worker.RL_RECIPE_VERSION == "v4"
+    rl_strata: dict[str, str] = {}
     rl_tasks, _rl_worlds = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
         tok,
         seed=42,
@@ -1080,10 +1080,11 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         grounded_budget=256,
         max_new_tokens=512,
         model_max_seq_len=8192,
+        strata_out=rl_strata,
     )
     strata_counts: dict[str, int] = {}
     for t in rl_tasks:
-        st = task_rl_stratum(t)
+        st = rl_strata[t.task_id]
         strata_counts[st] = strata_counts.get(st, 0) + 1
     assert strata_counts == {
         "python_tool": 4,
@@ -1102,11 +1103,19 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     # 4 consecutive 4-prompt batches reproduce the exact same 16-slot stratum cycle!
     chunked_strata: list[str] = []
     for sub_b in range(4):
+        sub_strata: dict[str, str] = {}
         sub_tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
-            tok, seed=42, batch_idx=sub_b, prompts_per_batch=4, grounded_budget=256, max_new_tokens=512, model_max_seq_len=8192
+            tok,
+            seed=42,
+            batch_idx=sub_b,
+            prompts_per_batch=4,
+            grounded_budget=256,
+            max_new_tokens=512,
+            model_max_seq_len=8192,
+            strata_out=sub_strata,
         )
-        chunked_strata.extend(task_rl_stratum(t) for t in sub_tasks)
-    assert chunked_strata == [task_rl_stratum(t) for t in rl_tasks]
+        chunked_strata.extend(sub_strata[t.task_id] for t in sub_tasks)
+    assert chunked_strata == [rl_strata[t.task_id] for t in rl_tasks]
     # Sharding balances 16 prompts cleanly across 4 ranks (2 per minibatch per rank).
     for r_i in range(4):
         mb1_r, mb2_r = shard_global_minibatches(rl_tasks, world_size=4, rank=r_i)
@@ -1386,9 +1395,8 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     _ = met.run(b"{}", timeout_s=1.0)
     assert met.calls == 1
     assert met.total_wall_s >= 0.0
-    assert posttrain_worker._deadline_unix_from_payload({"stop_deadline_unix": 1234.5}, 100.0) == pytest.approx(1234.5)  # pyright: ignore[reportPrivateUsage]
-    assert posttrain_worker._deadline_unix_from_payload({"stop_deadline_s": 50.0}, 100.0) == pytest.approx(150.0)  # pyright: ignore[reportPrivateUsage]
-    assert posttrain_worker._deadline_unix_from_payload({}, 100.0) is None  # pyright: ignore[reportPrivateUsage]
+    assert posttrain_worker._deadline_unix_from_payload({"stop_deadline_unix": 1234.5}) == pytest.approx(1234.5)  # pyright: ignore[reportPrivateUsage]
+    assert posttrain_worker._deadline_unix_from_payload({}) is None  # pyright: ignore[reportPrivateUsage]
     man_file = tmp_path / "manifest.json"
     _ = man_file.write_text('{"manifest_root_sha256":"' + ("9" * 64) + '","schema":"sota_v5"}', encoding="utf-8")
     tok_fake = tmp_path / "tok.json"
@@ -1695,7 +1703,7 @@ def test_posttrain_worker_public_cache_and_lineage_edges(tmp_path: Path) -> None
         chat_constraints={},
         bt=bt,
         sandbox_backend=SubprocessSandboxBackend(),
-        failed_tool_cases={"t0"},
+        tool_failed=True,
     )
     assert v_failed_tool.failure_reason == "invalid_intermediate_tool_call"
     from aro.train.posttrain_runner import ReferenceCacheHeader  # noqa: PLC0415
@@ -2053,12 +2061,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     assert m2 is not None
     assert m2["resume_sha256"] == sha256_file(step2_res)
     assert m2["infer_sha256"] == sha256_file(step2_inf)
-    # Even if step 2's `.meta.json` is absent, `latest_boundary.json` SHAs still avoid `torch.load`!
-    step2_res.with_suffix(".meta.json").unlink()
-    m2_lb = probe_se.read_checkpoint_meta(str(step2_res))
-    assert m2_lb is not None
-    assert m2_lb["resume_sha256"] == sha256_file(step2_res)
-    assert m2_lb["infer_sha256"] == sha256_file(step2_inf)
     monkeypatch.setattr(torch, "load", orig_torch_load)
 
     # Round-3: Calibration receipt records `"gpu"` and executes real AdamW step during SFT timing!
@@ -2207,8 +2209,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         device_type="cpu",
     )
     monkeypatch.setattr(torch.optim.AdamW, "step", orig_step)
-    # 1 warmup + 2 accumulated timing steps (4 microbatches / 2) + 3 LR probes (1 step each) = 6 (NOT 8!)
-    assert accum_step_calls == 6
+    # 1 warmup + 2 accumulated timing steps (4 microbatches / 2) = 3!
+    assert accum_step_calls == 3
 
     # Round-4: Calibration with injected nonfinite param MUST NOT write `calibration_receipt.json` and marks failed!
     m_nan = AROLanguageModel(cfg)
@@ -2225,7 +2227,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             "calibration_receipt_relpath": nan_receipt_rel,
             "peak_lr": 1e-4,
             "total_steps": 1,
-            "calibrate_steps": 1,
             "calibrate_timed_iters": 1,
             "batch_positions": 64,
             "enforce_c8_contract": False,
@@ -2234,16 +2235,13 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         DistributedContext(),
         build_dir=bdir,
         manifest=man_nonfix,
-        manifest_sha256="b" * 64,
         parent_sha256=ckpt_sha,
         tok_path=tok_path,
-        tokenizer_sha256=tok_sha,
-        corpus_sha256="a" * 64,
         attempt_dir=tmp_path / "att_cal_nan",
         output_root=tmp_path,
         dev=torch.device("cpu"),
     )
-    assert cal_nan["stopped_early_reason"] == "calibration_lr_probe_failed"
+    assert cal_nan["stopped_early_reason"] == "calibration_sft_probe_failed"
     assert cal_nan["calibration_failed"] is True
     assert float(str(cal_nan["final_loss"])) == pytest.approx(0.0)
     assert not (tmp_path / nan_receipt_rel).exists()
@@ -2381,7 +2379,6 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
             "group_size": 2,
             "max_new_tokens": 8,
             "min_mixed_frac": 0.25,
-            "hourly_usd_rate": 10.0,
             "sandbox_backend": "subprocess",
             "enforce_c8_contract": False,
         },

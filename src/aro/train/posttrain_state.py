@@ -70,31 +70,28 @@ def _resolvable_pointer(target_path: Path, attempt_dir: Path, runs_root: Path | 
     return os.path.relpath(resolved_t, attempt_dir.resolve())
 
 
-def publish_authoritative_boundary(  # noqa: PLR0913
+def _publish_authoritative_boundary(  # noqa: PLR0913
     attempt_dir: Path,
     resume_path: Path,
     infer_path: Path,
     snapshot: BoundarySnapshot,
     *,
-    runs_root: Path | None = None,
-    resume_sha256: str | None = None,
-    infer_sha256: str | None = None,
-) -> Path:
+    runs_root: Path | None,
+    resume_sha256: str,
+    infer_sha256: str,
+) -> None:
     """Atomically publish `latest_boundary.json` pointing to the authoritative clean boundary."""
-    attempt_dir.mkdir(parents=True, exist_ok=True)
-    target = attempt_dir / "latest_boundary.json"
-    payload: dict[str, object] = {
-        "resume_path": _resolvable_pointer(resume_path, attempt_dir, runs_root),
-        "infer_path": _resolvable_pointer(infer_path, attempt_dir, runs_root),
-        "path_base": "runs_root" if runs_root is not None else "attempt_dir",
-        "snapshot": asdict(snapshot),
-    }
-    if resume_sha256 is not None:
-        payload["resume_sha256"] = resume_sha256
-    if infer_sha256 is not None:
-        payload["infer_sha256"] = infer_sha256
-    _ = atomic_write_json(target, payload)
-    return target
+    _ = atomic_write_json(
+        attempt_dir / "latest_boundary.json",
+        {
+            "resume_path": _resolvable_pointer(resume_path, attempt_dir, runs_root),
+            "infer_path": _resolvable_pointer(infer_path, attempt_dir, runs_root),
+            "path_base": "runs_root" if runs_root is not None else "attempt_dir",
+            "snapshot": asdict(snapshot),
+            "resume_sha256": resume_sha256,
+            "infer_sha256": infer_sha256,
+        },
+    )
 
 
 def save_recovery_fork_record(  # noqa: PLR0913
@@ -133,7 +130,7 @@ class SavedBoundary:
     infer_sha256: str
 
 
-def write_boundary_meta_sidecar(
+def _write_boundary_meta_sidecar(
     resume_path: Path,
     infer_path: Path,
     snapshot: BoundarySnapshot,
@@ -154,7 +151,7 @@ def write_boundary_meta_sidecar(
     return resume_sha, infer_sha
 
 
-def write_infer_checkpoint(
+def _write_infer_checkpoint(
     infer_path: Path,
     model_cpu: dict[str, torch.Tensor],
     model: AROLanguageModel,
@@ -194,10 +191,12 @@ def save_boundary(  # noqa: PLR0913
     dev: torch.device,
     per_rank_rng_states: dict[str, dict[str, object]] | None = None,
     runs_root: Path | None = None,
+    resume_filename: str | None = None,
+    extra_payload: dict[str, object] | None = None,
 ) -> SavedBoundary:
     """Atomically write both a full resumable boundary checkpoint (with per-rank RNG) and an inference checkpoint."""
     attempt_dir.mkdir(parents=True, exist_ok=True)
-    resume_path = attempt_dir / f"resume_step_{snapshot.step:06d}.pt"
+    resume_path = attempt_dir / (resume_filename or f"resume_step_{snapshot.step:06d}.pt")
     infer_path = attempt_dir / f"checkpoint_step_{snapshot.step:06d}.pt"
     rng_states = (
         per_rank_rng_states
@@ -211,10 +210,12 @@ def save_boundary(  # noqa: PLR0913
         "optimizer_state": opt.state_dict(),
         "per_rank_rng_states": rng_states,
     }
+    if extra_payload:
+        payload.update(extra_payload)
     write_checkpoint(resume_path, payload)
-    write_infer_checkpoint(infer_path, model_cpu, model, snapshot)
-    resume_sha, infer_sha = write_boundary_meta_sidecar(resume_path, infer_path, snapshot)
-    _ = publish_authoritative_boundary(
+    _write_infer_checkpoint(infer_path, model_cpu, model, snapshot)
+    resume_sha, infer_sha = _write_boundary_meta_sidecar(resume_path, infer_path, snapshot)
+    _publish_authoritative_boundary(
         attempt_dir,
         resume_path,
         infer_path,

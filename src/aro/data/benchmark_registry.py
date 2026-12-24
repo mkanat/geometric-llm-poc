@@ -363,9 +363,6 @@ def extract_firewall_spans(task: str, row: Mapping[str, object]) -> BenchmarkFir
             ),
         )
 
-    if task == "wikitext103":
-        return BenchmarkFirewallSpans(fields=(str(row["text"]),))
-
     if task == "gsm8k":
         q = str(row["question"])
         a = str(row["answer"])
@@ -382,18 +379,6 @@ def extract_firewall_spans(task: str, row: Mapping[str, object]) -> BenchmarkFir
         return BenchmarkFirewallSpans(
             fields=(prompt, sol),
             code_spans=(prompt, sol, f"{prompt}\n{sol}", test),
-        )
-
-    if task == "ifeval":
-        return BenchmarkFirewallSpans(fields=(str(row["prompt"]),))
-
-    if task == "mbpp":
-        text = str(row["text"])
-        code = str(row["code"])
-        tests = "\n".join(str(t) for t in cast("Sequence[object]", row["test_list"]))
-        return BenchmarkFirewallSpans(
-            fields=(text, code),
-            code_spans=(code, f"{text}\n{code}", tests),
         )
 
     if task in {"pg19_val", "pg19_test"}:

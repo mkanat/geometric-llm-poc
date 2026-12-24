@@ -12,16 +12,9 @@ from aro.data.benchmark_registry import (
     POSTTRAIN_BENCHMARK_SPECS,
     POSTTRAIN_BENCHMARK_SPECS_BY_TASK,
     benchmark_registry_sha256,
-    extract_firewall_spans,
     posttrain_benchmark_registry_sha256,
 )
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.train.posttrain_eval import (
-    DomainMetrics,
-    EvalCaseResult,
-    StageEvalReport,
-    summarize_posttrain_diagnostics,
-)
 from aro.train.posttrain_public_eval import (
     assemble_humaneval_script,
     assemble_mbpp_script,
@@ -52,14 +45,6 @@ def test_posttrain_benchmark_registry_preserves_v5_sha_and_pins_four_suites() ->
     assert set(POSTTRAIN_BENCHMARK_SPECS_BY_TASK) == {"ifeval", "gsm8k", "openai_humaneval", "mbpp"}
     assert all(len(s.hf_revision) == 40 for s in POSTTRAIN_BENCHMARK_SPECS)
     assert len(posttrain_benchmark_registry_sha256()) == 64
-
-    if_spans = extract_firewall_spans("ifeval", {"prompt": "Write a poem with no commas."})
-    assert if_spans.fields == ("Write a poem with no commas.",)
-    mb_spans = extract_firewall_spans(
-        "mbpp",
-        {"text": "Double x", "code": "def f(x): return 2*x", "test_list": ["assert f(2) == 4"]},
-    )
-    assert "def f(x): return 2*x" in mb_spans.code_spans
 
 
 def test_ifeval_all_25_official_instruction_checkers_and_loose_scoring() -> None:  # noqa: PLR0915
@@ -229,8 +214,8 @@ def test_gsm8k_humaneval_mbpp_verifiers_and_cache_integrity(tmp_path: Path) -> N
         _ = load_verified_posttrain_suite(tmp_path, "gsm8k")
 
 
-def test_evaluate_posttrain_public_suite_end_to_end_and_diagnostics(tmp_path: Path) -> None:
-    """Run all 4 offline-cached public post-training tasks end-to-end on a tiny ARO model + check diagnostics."""
+def test_evaluate_posttrain_public_suite_end_to_end(tmp_path: Path) -> None:
+    """Run all 4 offline-cached public post-training tasks end-to-end on a tiny ARO model."""
     tok = pt_data._tiny_v5_tokenizer()  # pyright: ignore[reportPrivateUsage]
     cfg = AROLMConfig(
         vocab_size=tok.get_vocab_size(),
@@ -337,34 +322,3 @@ def test_evaluate_posttrain_public_suite_end_to_end_and_diagnostics(tmp_path: Pa
     assert out_to[0] == (False, "timeout")
     with pytest.raises(SandboxInfraError, match="sandbox infra error"):
         _ = _run_code_scripts([(0, "x = 1\n", None)], backend=_InfraFailBackend(), max_workers=1)
-
-    # Verify posttrain_eval diagnostics breakdown (grounding missing vs answerable, tools protocol, math L1-L3).
-    rep = StageEvalReport(
-        stage="rl",
-        checkpoint_sha256="a" * 64,
-        panel_id="dev",
-        panel_sha256="b" * 64,
-        panel_kind="dev",
-        domains={"grounding": DomainMetrics("grounding", 2, 0, 1, 0.5, 0.5, 1.0, 50.0)},
-        cases=(
-            EvalCaseResult("grounded_dev_1_256_missing", "g1", "grounding", passed=True, score=1.0, valid_stop=True, output_tokens=20),
-            EvalCaseResult("grounded_dev_1_256_normal", "g1", "grounding", passed=False, score=0.0, valid_stop=True, output_tokens=80, failure_reason="wrong_grounded_answer"),
-            EvalCaseResult("tool_1", "t1", "tools", passed=False, score=0.0, valid_stop=True, output_tokens=120, failure_reason="final_json_mismatch"),
-            EvalCaseResult("tool_2", "t2", "tools", passed=True, score=1.0, valid_stop=True, output_tokens=110),
-            EvalCaseResult("math_l1_dev_1", "m1", "math", passed=False, score=0.0, valid_stop=True, output_tokens=90, failure_reason="wrong_answer"),
-            EvalCaseResult("math_l3_dev_2", "m2", "math", passed=True, score=1.0, valid_stop=True, output_tokens=60),
-        ),
-    )
-    diag = summarize_posttrain_diagnostics(rep)
-    g_miss = diag["grounding_missing"]
-    g_ans = diag["grounding_answerable"]
-    t_wh = diag["tools_warehouse"]
-    assert isinstance(g_miss, dict)
-    assert g_miss["passed"] == 1
-    assert g_miss["eligible"] == 1
-    assert isinstance(g_ans, dict)
-    assert g_ans["passed"] == 0
-    assert g_ans["eligible"] == 1
-    assert isinstance(t_wh, dict)
-    assert t_wh["protocol_valid"] == 2
-    assert t_wh["passed"] == 1

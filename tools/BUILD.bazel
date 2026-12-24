@@ -58,6 +58,7 @@ py_library(
         "//src/aro/train:modal_train",
         "//src/aro/train:posttrain_config",
         "//src/aro/train:posttrain_worker",  # keep
+        "//src/aro/train:scaling_runner",
         "@pypi//modal",
         "@pypi//torch",
     ],

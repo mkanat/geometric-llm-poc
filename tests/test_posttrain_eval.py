@@ -200,11 +200,29 @@ def test_paired_delta_and_promotion_success() -> None:  # noqa: PLR0914
     # Full-quota locked RL confirmation (128 independent groups PER verified RL domain = 256 cases each!).
     rl_base = _make_report(
         "sft",
-        {"chat": [1.0] * 256, "math": [0.0] * 256, "code": [0.0] * 256, "tools": [0.0] * 256, "grounding": [0.0] * 256},
+        {
+            "chat": [1.0] * 256,
+            "math": [0.0] * 256,
+            "code": [0.0] * 256,
+            "tools": [0.0] * 256,
+            "python_tool": [0.0] * 256,
+            "grounding": [0.0] * 256,
+            "chat_broad": [0.0] * 256,
+            "code_broad": [0.0] * 256,
+        },
     )
     rl_good = _make_report(
         "rl",
-        {"chat": [1.0] * 256, "math": [1.0] * 256, "code": [1.0] * 256, "tools": [1.0] * 256, "grounding": [1.0] * 256},
+        {
+            "chat": [1.0] * 256,
+            "math": [1.0] * 256,
+            "code": [1.0] * 256,
+            "tools": [1.0] * 256,
+            "python_tool": [1.0] * 256,
+            "grounding": [1.0] * 256,
+            "chat_broad": [1.0] * 256,
+            "code_broad": [1.0] * 256,
+        },
     )
     rl_promo = promotion_report("rl", rl_base, rl_good, n_resamples=10_000)
     assert rl_promo.promote is True
@@ -212,7 +230,7 @@ def test_paired_delta_and_promotion_success() -> None:  # noqa: PLR0914
     assert rl_promo.primary_metric == "macro_verified"
     assert rl_promo.primary_delta.delta == pytest.approx(1.0)
 
-    # Missing ANY of the 4 verified RL domains (`math`, `code`, `tools`, `grounding`) blocks locked RL promotion!
+    # Missing ANY of the verified RL domains blocks locked RL promotion!
     rl_partial_base = _make_report("sft", {"chat": [1.0] * 20, "math": [0.0] * 20, "code": [0.0] * 20})
     rl_partial_good = _make_report("rl", {"chat": [1.0] * 20, "math": [1.0] * 20, "code": [1.0] * 20})
     rl_partial_promo = promotion_report("rl", rl_partial_base, rl_partial_good, n_resamples=300)

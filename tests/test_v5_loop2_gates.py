@@ -989,7 +989,6 @@ def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: P
     )
     assert extract_firewall_spans("winogrande", {"sentence": "A _ B", "option1": "x", "option2": "y"}).fields == ("A _ B", "A x B", "A y B")
     assert extract_firewall_spans("boolq", {"passage": "p", "question": "q"}).fields == ("p", "q")
-    assert extract_firewall_spans("wikitext103", {"text": "t"}).fields == ("t",)
     assert extract_firewall_spans("gsm8k", {"question": "2+2", "answer": "4"}).math_spans == ("2+2", "4")
     assert extract_firewall_spans("openai_humaneval", {"prompt": "def f():", "canonical_solution": "return 1", "test": "assert f()==1"}).code_spans[0] == "def f():"
     assert extract_firewall_spans("pg19_val", {"text": "book"}).fields == ("book",)

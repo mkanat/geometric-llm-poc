@@ -91,7 +91,6 @@ class PythonScriptResult:
     error: str | None = None
     truncated: bool = False
     infra_error: bool = False
-    stderr: str = ""
 
 
 class SandboxBackend(Protocol):
@@ -213,15 +212,14 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
     def run(self, payload_bytes: bytes, *, timeout_s: float) -> SandboxRawResult:
         """Launch a fresh Modal Sandbox with a hard client wall timeout, execute as `nobody`, and terminate."""
         app, img = self._ensure_app_and_img()
-        last_res = SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error="sandbox_not_run")
-        for attempt in range(3):
-            last_res = self._run_attempt_bounded(app, img, payload_bytes, timeout_s)
-            transient_startup_blip = last_res.infra_error is not None or (
-                last_res.exit_code == -1 and not last_res.stdout
+        for _ in range(2):
+            res = self._run_attempt_bounded(app, img, payload_bytes, timeout_s)
+            transient_startup_blip = res.infra_error is not None or (
+                res.exit_code == -1 and not res.stdout
             )
-            if not transient_startup_blip or attempt == 2:
-                return last_res
-        return last_res
+            if not transient_startup_blip:
+                return res
+        return self._run_attempt_bounded(app, img, payload_bytes, timeout_s)
 
     def _exec_in_sandbox(
         self, sb: modal.Sandbox, payload_bytes: bytes, timeout_s: float
@@ -314,8 +312,12 @@ def _run_child_receipt(  # noqa: PLR0911
     return rec_map, str(rec_map.get("status", "unknown")), None, False
 
 
-def _evaluate_one(job: SandboxJob, backend: SandboxBackend, timeout_s: float) -> SandboxVerdict:
-    # Private `expected_outputs` NEVER leave the trusted broker!
+def verify_one(
+    job: SandboxJob,
+    backend: SandboxBackend,
+    timeout_s: float = WALL_TIMEOUT_SECONDS,
+) -> SandboxVerdict:
+    """Verify one candidate code job inside `backend`, keeping private expectations broker-side."""
     rec_map, status, err_detail, is_infra = _run_child_receipt(
         {
             "language": job.language,
@@ -394,16 +396,14 @@ def execute_python_script(
         err_msg = f"{status}: {err_detail}" if err_detail else status
         return PythonScriptResult(ok=False, stdout="", error=_clean_utf8(err_msg))
     stdout = _clean_utf8(str(rec_map.get("stdout", "")))
-    stderr = _clean_utf8(str(rec_map.get("stderr", "")))
     truncated = bool(rec_map.get("truncated", False))
     if status == "ok":
-        return PythonScriptResult(ok=True, stdout=stdout, truncated=truncated, stderr=stderr)
+        return PythonScriptResult(ok=True, stdout=stdout, truncated=truncated)
     return PythonScriptResult(
         ok=False,
         stdout=stdout,
         error=_clean_utf8(str(rec_map.get("error", status))),
         truncated=truncated,
-        stderr=stderr,
     )
 
 
@@ -450,7 +450,7 @@ def verify_batch(
     if not jobs:
         return []
     if max_concurrency == 1 or len(jobs) == 1:
-        return [_evaluate_one(job, backend, timeout_s) for job in jobs]
+        return [verify_one(job, backend, timeout_s) for job in jobs]
     with ThreadPoolExecutor(max_workers=min(max_concurrency, len(jobs))) as pool:
-        futs = [pool.submit(_evaluate_one, job, backend, timeout_s) for job in jobs]
+        futs = [pool.submit(verify_one, job, backend, timeout_s) for job in jobs]
         return [f.result() for f in futs]

@@ -214,12 +214,12 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
         """Launch a fresh Modal Sandbox with a hard client wall timeout, execute as `nobody`, and terminate."""
         app, img = self._ensure_app_and_img()
         last_res = SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error="sandbox_not_run")
-        for attempt in range(2):
+        for attempt in range(3):
             last_res = self._run_attempt_bounded(app, img, payload_bytes, timeout_s)
             transient_startup_blip = last_res.infra_error is not None or (
                 last_res.exit_code == -1 and not last_res.stdout
             )
-            if not transient_startup_blip or attempt == 1:
+            if not transient_startup_blip or attempt == 2:
                 return last_res
         return last_res
 

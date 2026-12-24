@@ -32,6 +32,7 @@ from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.kernels import aro_runtime_mode
 from aro.nn_utils import highest_precision_scope, module_device
 from aro.train.posttrain_sandbox import (
+    WALL_TIMEOUT_SECONDS,
     SandboxInfraError,
     execute_python_script,
 )
@@ -483,8 +484,8 @@ def _run_code_scripts(
     scripts: Sequence[tuple[int, str | None, str | None]],
     *,
     backend: SandboxBackend,
-    max_workers: int = 16,
-    timeout_s: float = 10.0,
+    max_workers: int = 8,
+    timeout_s: float = WALL_TIMEOUT_SECONDS,
 ) -> dict[int, tuple[bool, str | None]]:
     outcomes: dict[int, tuple[bool, str | None]] = {}
     runnable: list[tuple[int, str]] = []

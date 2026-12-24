@@ -33,6 +33,7 @@ from aro.data.posttrain_data import (
 )
 from aro.data.scaling_corpus import atomic_write_json, sha256_file
 from aro.train import modal_train as mt
+from aro.train.distributed import parse_modal_gpu_count
 from aro.train.posttrain_config import (
     DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES,
     DEFAULT_SHUTDOWN_MARGIN_SECONDS,
@@ -3063,6 +3064,47 @@ def run_modal_posttrain_worker(  # pragma: no cover - Modal remote GPU dispatch
     return out
 
 
+def build_rl_pilot_payload(  # noqa: PLR0913
+    *,
+    parent_checkpoint: str,
+    parent_sha256: str,
+    build_id: str,
+    run_name: str,
+    num_rollout_batches: int = 14,
+    prompts_per_batch: int = 16,
+    group_size: int = 4,
+    max_new_tokens: int = 1024,
+    min_mixed_frac: float = 0.25,
+    seed: int = 42,
+    expected_max_seq_len: int = 2048,
+    expected_corpus_manifest_hash: str | None = None,
+    tokenizer_relpath: str = "scaling_v5/sota_v5_21b/b01/tokenizer.json",
+    gpu: str = "H100:4",
+    world_size: int = 4,
+) -> dict[str, object]:
+    """Construct the worker payload for a zero-update frozen-policy RL sampling pilot."""
+    return {
+        "stage": "rl_pilot",
+        "parent_checkpoint": parent_checkpoint,
+        "parent_sha256": parent_sha256,
+        "attempt_relpath": f"posttrain/{run_name}/rl_pilot",
+        "build_relpath": f"posttrain/data/{build_id}",
+        "tokenizer_path": f"{mt.REMOTE_DATA_MOUNT}/{tokenizer_relpath}",
+        "expected_max_seq_len": expected_max_seq_len,
+        "expected_corpus_manifest_hash": expected_corpus_manifest_hash,
+        "seed": seed,
+        "num_rollout_batches": num_rollout_batches,
+        "prompts_per_batch": prompts_per_batch,
+        "group_size": group_size,
+        "max_new_tokens": max_new_tokens,
+        "min_mixed_frac": min_mixed_frac,
+        "sandbox_backend": "modal",
+        "gpu": gpu,
+        "world_size": world_size,
+        "hourly_usd_rate": gpu_hourly_rate_usd(gpu) * world_size,
+    }
+
+
 @app.local_entrypoint()
 def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI entrypoint
     tier: str = "standard",
@@ -3118,12 +3160,40 @@ def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI 
     calibration_budget_usd: float | None = None,
     expected_corpus_hash: str | None = None,
     milestone: str | None = None,
+    pilot_batches: int = 14,
+    pilot_min_mixed_frac: float = 0.25,
     dry_run: bool = False,  # noqa: FBT001, FBT002
     ledger_path: str | None = None,
     build_receipt_path: str | None = None,
     run_name: str = "aro717_pt",
 ) -> None:
     """Typed Modal local entrypoint invoked by `modal run tools/modal_posttrain.py ...`."""
+    if stage == "rl_pilot":
+        if not parent or not parent_sha256:
+            raise ValueError("--stage rl_pilot requires --parent and --parent-sha256")
+        use_gpu = gpu or "H100:4"
+        world_size = parse_modal_gpu_count(use_gpu)
+        pilot_payload = build_rl_pilot_payload(
+            parent_checkpoint=parent,
+            parent_sha256=parent_sha256,
+            build_id=build_id,
+            run_name=run_name,
+            num_rollout_batches=pilot_batches,
+            prompts_per_batch=rl_prompts_per_batch or 16,
+            group_size=group_size or 4,
+            max_new_tokens=max_new_tokens or 1024,
+            min_mixed_frac=pilot_min_mixed_frac,
+            seed=42 if seed is None else seed,
+            expected_corpus_manifest_hash=expected_corpus_hash,
+            gpu=use_gpu,
+            world_size=world_size,
+        )
+        res_p = run_modal_posttrain_worker.with_options(
+            gpu=use_gpu,
+            timeout=SEGMENT_TIMEOUT_SECONDS,
+        ).remote(pilot_payload, world_size=world_size)
+        print(json.dumps(res_p, indent=2, sort_keys=True))  # noqa: T201
+        return
     ov = PostTrainOverrides(
         stage=cast("PostTrainStage | None", stage),
         gpu=gpu,

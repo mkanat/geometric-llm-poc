@@ -252,7 +252,7 @@ def test_execute_python_script_and_python_tool_task_traces() -> None:  # noqa: P
 
     # Verify EVERY `make_python_tool_task` family's golden AND buggy debug scripts match real CPython output/errors!
     seen_families: set[str] = set()
-    for seed in range(1, 80):
+    for seed in range(1, 240):
         tsk = make_python_tool_task(seed, split="train", include_debug_turn=True)
         fam = str(tsk.private_key["family"])
         if fam in seen_families:
@@ -272,9 +272,25 @@ def test_execute_python_script_and_python_tool_task_traces() -> None:  # noqa: P
         gold_res = execute_python_script(golden_code, backend=backend)
         assert gold_res.ok is True
         assert gold_res.stdout.strip() == expected_ans
-        if len(seen_families) == 4:
+        if fam == "debug_snippet_py":
+            # Supplied buggy snippet in the user prompt MUST produce a different result than golden!
+            prompt_txt = tsk.prompt_turns[1].content
+            shown_bug = prompt_txt.split("```python\n", 1)[1].split("```", 1)[0]
+            shown_res = execute_python_script(shown_bug, backend=backend)
+            assert shown_res.ok is True
+            assert shown_res.stdout.strip() != expected_ans
+        if len(seen_families) == 8:
             break
-    assert seen_families == {"arith_combo", "table_stats", "prime_divisors", "string_transform"}
+    assert seen_families == {
+        "arith_combo",
+        "table_stats",
+        "prime_divisors",
+        "string_transform",
+        "word_problem_py",
+        "structured_records_py",
+        "debug_snippet_py",
+        "grounded_records_py",
+    }
 
 
 def test_execute_python_script_main_guard_system_exit_and_surrogates() -> None:

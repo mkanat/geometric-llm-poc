@@ -44,6 +44,7 @@ from aro.data.posttrain_data import (
     verify_exclusion_payload,
 )
 from aro.data.posttrain_tasks import (
+    make_broad_code,
     make_code,
     make_compositional_chat,
     make_grounded,
@@ -53,6 +54,7 @@ from aro.data.posttrain_tasks import (
     make_unique_broad_code_panel,
     make_unique_math_panel,
     make_unique_python_tool_panel,
+    make_word_problem,
     task_prompt_fingerprint,
     verify_compositional_chat,
 )
@@ -149,7 +151,7 @@ if TYPE_CHECKING:
 
     from aro.data.chat_format import JsonValue, ParsedAssistantTurn
     from aro.data.posttrain_data import PostTrainManifest
-    from aro.data.posttrain_tasks import Task, ToolWorldState
+    from aro.data.posttrain_tasks import ArithmeticDifficulty, Task, ToolWorldState
     from aro.models.aro_lm import AROLanguageModel
     from aro.train.distributed import DistributedContext
     from aro.train.posttrain_config import CalibrateForMode
@@ -813,27 +815,47 @@ def _load_build_exclusions(
     )
 
 
-RL_RECIPE_VERSION = "v2"
-_RL_TASK_CYCLE: tuple[Literal["math", "grounded", "warehouse", "code", "python_tool"], ...] = (
-    "math",
-    "grounded",
-    "warehouse",
-    "math",
-    "grounded",
-    "warehouse",
-    "code",
-    "math",
-    "grounded",
-    "warehouse",
-    "math",
-    "grounded",
-    "warehouse",
+RL_RECIPE_VERSION = "v3"
+type _RlSlotKind = Literal[
+    "code_broad",
+    "chat_broad",
+    "math_word",
     "python_tool",
-    "math",
-    "grounded",
+    "math_arithmetic",
+    "grounded_answerable",
+    "warehouse",
+]
+# 16-slot RL v3 mixture: 11/16 on external capability drivers (4 code_broad, 4 chat_broad, 3 math_word)
+# plus 2 python_tool, 1 easier math_arithmetic, 1 easier answerable grounding, 1 easier warehouse.
+_RL_TASK_CYCLE: tuple[_RlSlotKind, ...] = (
+    "code_broad",
+    "chat_broad",
+    "math_word",
+    "python_tool",
+    "code_broad",
+    "chat_broad",
+    "math_word",
+    "warehouse",
+    "code_broad",
+    "chat_broad",
+    "math_word",
+    "python_tool",
+    "code_broad",
+    "chat_broad",
+    "math_arithmetic",
+    "grounded_answerable",
+)
+_RL_SLOT_KINDS: tuple[_RlSlotKind, ...] = (
+    "code_broad",
+    "chat_broad",
+    "math_word",
+    "python_tool",
+    "math_arithmetic",
+    "grounded_answerable",
+    "warehouse",
 )
 _RL_CYCLE_COUNTS: dict[str, int] = {
-    k: sum(1 for item in _RL_TASK_CYCLE if item == k) for k in ("math", "grounded", "warehouse", "code", "python_tool")
+    k: sum(1 for item in _RL_TASK_CYCLE if item == k) for k in _RL_SLOT_KINDS
 }
 _RL_PREFIX_OCC: tuple[int, ...] = tuple(
     sum(1 for prev in _RL_TASK_CYCLE[:idx] if prev == kind) for idx, kind in enumerate(_RL_TASK_CYCLE)
@@ -845,7 +867,7 @@ _RL_ANSWERABLE_GROUNDED: tuple[Literal["normal", "swapped", "reordered"], ...] =
 )
 
 
-def _rl_slot_kind_and_occ(global_idx: int) -> tuple[Literal["math", "grounded", "warehouse", "code", "python_tool"], int]:
+def _rl_slot_kind_and_occ(global_idx: int) -> tuple[_RlSlotKind, int]:
     cycle, pos = divmod(global_idx, len(_RL_TASK_CYCLE))
     kind = _RL_TASK_CYCLE[pos]
     return kind, cycle * _RL_CYCLE_COUNTS[kind] + _RL_PREFIX_OCC[pos]
@@ -864,7 +886,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     compute_max_new_tokens: bool = True,
     prompt_ids_out: dict[str, tuple[int, ...]] | None = None,
 ) -> tuple[list[Task], dict[str, ToolWorldState]]:
-    """Build split-partitioned rebalanced RL tasks (5 math, 5 grounded [4 ans/1 miss], 4 warehouse, 1 code, 1 py)."""
+    """Build split-partitioned RL v3 tasks (4 code_broad, 4 chat_broad, 3 math_word, 2 py_tool, 1 math, 1 grd, 1 wh)."""
     excl: frozenset[str] = frozenset() if excluded_fingerprints is None else excluded_fingerprints
     tasks: list[Task] = []
     worlds: dict[str, ToolWorldState] = {}
@@ -887,30 +909,36 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             cur_seed = base + i + attempt * 10_000_000
             cand_prefix: tuple[int, ...] | None = None
             cand_world: ToolWorldState | None = None
-            if kind == "math":
+            if kind == "code_broad":
+                t_bc = make_broad_code(cur_seed, split="train")
+                cand = replace(t_bc, max_new_tokens=min(max_new_tokens, 512))
+            elif kind == "chat_broad":
+                t_ch = make_compositional_chat(cur_seed, split="train")
+                cand = replace(t_ch, max_new_tokens=min(max_new_tokens, 256))
+            elif kind == "math_word":
+                wp_diff: Literal["c1", "c2", "c3"] = ("c1", "c2")[occ % 2]
+                t_wp = make_word_problem(cur_seed, split="train", difficulty=wp_diff)
+                cand = replace(t_wp, max_new_tokens=min(max_new_tokens, 384))
+            elif kind == "math_arithmetic":
+                m_diff: ArithmeticDifficulty = ("c1", "c2")[occ % 2]
                 t_m = make_math(
                     cur_seed,
                     level=(occ % 3) + 1,
                     request_think=(occ % 4 == 3),
                     split="train",
+                    difficulty=m_diff,
                 )
-                cand = replace(t_m, max_new_tokens=max_new_tokens)
-            elif kind == "code":
-                t_c = make_code(cur_seed, language="python", split="train")
-                cand = replace(t_c, max_new_tokens=max_new_tokens)
-            elif kind == "grounded":
-                # 5 grounded slots per 16-prompt cycle (4 answerable + 1 missing), decoupled across short/4K/8K lengths.
-                g_block, g_pos = divmod(occ, 5)
-                if use_long:
-                    eff_budget = (grounded_budget, grounded_budget, 4096, 7168)[g_block % 4]
-                else:
-                    eff_budget = grounded_budget
-                g_var: Literal["normal", "swapped", "missing", "reordered"] = (
-                    "missing"
-                    if g_pos == 4
-                    else (_RL_ANSWERABLE_GROUNDED[g_block % 3] if g_pos == 3 else _RL_ANSWERABLE_GROUNDED[g_pos])
+                cand = replace(t_m, max_new_tokens=min(max_new_tokens, 256))
+            elif kind == "grounded_answerable":
+                eff_budget = (
+                    (grounded_budget, grounded_budget, 4096, 7168)[occ % 4]
+                    if use_long
+                    else grounded_budget
                 )
-                t_g = make_grounded(cur_seed, tok, eff_budget, variant=g_var, split="train")
+                g_var = _RL_ANSWERABLE_GROUNDED[occ % 3]
+                t_g = make_grounded(
+                    cur_seed, tok, eff_budget, variant=g_var, split="train", train_easy=True
+                )
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t_g.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
@@ -931,14 +959,21 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 else:
                     cand = t_py
             else:
-                # 4 warehouse tool worlds per 16-prompt cycle (4/4/6/8-turn with 4K/8K catalog when extended).
+                # Curriculum warehouse tool worlds (easy operand range on train; 4/4/6/8-turn when extended).
                 if use_long:
                     t_turns = (4, 4, 6, 8)[occ % 4]
                     t_ctx = (0, 0, 3072, 5632)[occ % 4]
                 else:
                     t_turns = 4
                     t_ctx = 0
-                w = make_tool_world(cur_seed, turns=t_turns, split="train", tok=tok, context_budget=t_ctx)
+                w = make_tool_world(
+                    cur_seed,
+                    turns=t_turns,
+                    split="train",
+                    tok=tok,
+                    context_budget=t_ctx,
+                    train_easy=True,
+                )
                 t = w.to_task()
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t.prompt_turns)
@@ -980,6 +1015,9 @@ def score_task_ids(  # noqa: PLR0911, PLR0913
     if p.stop_reason != "im_end":
         return 0.0, f"bad_stop:{p.stop_reason}"
     pk = task.private_key
+    if task.domain == "chat":
+        passed_c, reason_c = verify_compositional_chat(task, p.content)
+        return (1.0, None) if passed_c else (0.0, reason_c)
     if task.domain == "math":
         ans_fmt = cast(
             "Literal['expression', 'integer', 'reduced_rational']",
@@ -1229,6 +1267,213 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
     )
     out = asdict(res)
     out["sandbox_spend_usd"] = _global_sandbox_spend_usd(metered_backend, ctx, dev)
+    return out
+
+
+def _run_rl_pilot_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+    model: AROLanguageModel,
+    payload: dict[str, object],
+    ctx: DistributedContext,
+    *,
+    tok: Tokenizer,
+    build_dir: Path | None,
+    manifest: PostTrainManifest | None,
+    parent_sha256: str,
+    attempt_dir: Path,
+    dev: torch.device,
+    stop_deadline_unix: float | None = None,
+    device_type: str = "cpu",
+) -> dict[str, object]:
+    """Run a zero-update frozen-policy RL sampling pilot to verify per-stratum mixed-group signal."""
+    t_pilot0 = time.perf_counter()
+    num_batches = int(str(payload.get("num_rollout_batches", 14)))
+    prompts_per_batch = int(str(payload.get("prompts_per_batch", 16)))
+    group_size = int(str(payload.get("group_size", 4)))
+    max_new_tokens = int(str(payload.get("max_new_tokens", 1024)))
+    seed = int(str(payload.get("seed", 42)))
+    grounded_budget = int(str(payload.get("grounded_budget", 256)))
+    min_mixed_frac = float(str(payload.get("min_mixed_frac", 0.25)))
+    use_compile = bool(payload.get("use_compile", dev.type == "cuda"))
+    bt = token_id_byte_table(tok)
+    enforce_c8 = bool(payload.get("enforce_c8_contract", True))
+    raw_backend = _resolve_sandbox_backend(
+        str(payload.get("sandbox_backend", "modal")), allow_subprocess=not enforce_c8
+    )
+    metered_backend = _MeteredSandboxBackend(raw_backend)
+    if enforce_c8 and ctx.is_primary:
+        qualify_sandbox_backend(metered_backend)
+    exclusions = _load_build_exclusions(build_dir, manifest=manifest)
+    compiled_decode = compile_decode_layers(model) if use_compile else None
+    session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode)
+
+    local_records: list[dict[str, object]] = []
+    truncated = False
+    batches_done = 0
+    for b_idx in range(num_batches):
+        prompt_ids: dict[str, tuple[int, ...]] = {}
+        all_tasks, worlds = _make_rl_task_batch(
+            tok,
+            seed=seed,
+            batch_idx=b_idx,
+            prompts_per_batch=prompts_per_batch,
+            grounded_budget=grounded_budget,
+            max_new_tokens=max_new_tokens,
+            model_max_seq_len=model.cfg.max_seq_len,
+            excluded_fingerprints=exclusions,
+            prompt_ids_out=prompt_ids,
+        )
+        mb1_pairs, mb2_pairs = shard_global_minibatches(all_tasks, world_size=ctx.world_size, rank=ctx.rank)
+        combined_pairs = [*mb1_pairs, *mb2_pairs]
+        local_tasks = [t for _, t in combined_pairs]
+        global_ids = [idx for idx, _ in combined_pairs]
+        seed_offsets = [0] * len(mb1_pairs) + [31] * len(mb2_pairs)
+        batch = collect(
+            session,
+            local_tasks,
+            group_size=group_size,
+            policy_version=0,
+            tok=tok,
+            byte_table=bt,
+            verifier=lambda task, ids, world: score_task_ids(
+                task, ids, world, byte_table=bt, sandbox_backend=metered_backend
+            ),
+            tool_worlds=worlds,
+            sandbox_backend=metered_backend,
+            global_group_ids=global_ids,
+            seed=seed + b_idx * 997,
+            task_seed_offsets=seed_offsets,
+            cumulative_action_budget=max_new_tokens,
+            stop_deadline_unix=stop_deadline_unix,
+            prompt_ids_by_task=prompt_ids,
+        )
+        any_trunc = bool(
+            allreduce_any_bool_(
+                torch.tensor(batch.truncated_by_deadline, device=dev, dtype=torch.bool), ctx
+            ).item()
+        )
+        if any_trunc:
+            truncated = True
+            break
+        batches_done += 1
+        for traj in batch.trajectories:
+            local_records.append(
+                {
+                    "batch_idx": b_idx,
+                    "group_id": traj.group_id,
+                    "domain": traj.domain,
+                    "stratum": traj.stratum or traj.domain,
+                    "reward": traj.reward,
+                    "stop_reason": traj.stop_reason,
+                    "failure_reason": traj.failure_reason,
+                    "action_tokens": sum(1 for m in traj.action_mask if m),
+                }
+            )
+
+    if ctx.world_size > 1 and dist.is_initialized():
+        gathered: list[list[dict[str, object]] | None] = [None] * ctx.world_size
+        dist.all_gather_object(gathered, local_records)
+        all_recs = [r for part in gathered if part is not None for r in part]
+    else:
+        all_recs = local_records
+
+    by_group: dict[tuple[int, int], list[dict[str, object]]] = {}
+    for r in all_recs:
+        key = (int(str(r["batch_idx"])), int(str(r["group_id"])))
+        by_group.setdefault(key, []).append(r)
+
+    per_stratum_raw: dict[str, dict[str, object]] = {}
+    total_groups = 0
+    total_mixed = 0
+    for grp in by_group.values():
+        st = str(grp[0]["stratum"])
+        entry = per_stratum_raw.setdefault(
+            st,
+            {
+                "groups": 0,
+                "mixed": 0,
+                "all_zero": 0,
+                "all_one": 0,
+                "rollouts": 0,
+                "successes": 0,
+                "truncations": 0,
+                "invalid_stops": 0,
+                "tokens": 0,
+                "failures": {},
+            },
+        )
+        rews = [float(str(x["reward"])) for x in grp]
+        total_groups += 1
+        entry["groups"] = int(str(entry["groups"])) + 1
+        if len(rews) > 1 and max(rews) > min(rews):
+            total_mixed += 1
+            entry["mixed"] = int(str(entry["mixed"])) + 1
+        elif max(rews) <= 0.0:
+            entry["all_zero"] = int(str(entry["all_zero"])) + 1
+        elif min(rews) >= 1.0:
+            entry["all_one"] = int(str(entry["all_one"])) + 1
+        fails = cast("dict[str, int]", entry["failures"])
+        for x in grp:
+            entry["rollouts"] = int(str(entry["rollouts"])) + 1
+            if float(str(x["reward"])) > 0.0:
+                entry["successes"] = int(str(entry["successes"])) + 1
+            stop_r = str(x["stop_reason"])
+            if stop_r == "max_tokens":
+                entry["truncations"] = int(str(entry["truncations"])) + 1
+            if stop_r != "im_end":
+                entry["invalid_stops"] = int(str(entry["invalid_stops"])) + 1
+            entry["tokens"] = int(str(entry["tokens"])) + int(str(x["action_tokens"]))
+            fr = x["failure_reason"]
+            if fr is not None:
+                fr_s = str(fr)
+                fails[fr_s] = fails.get(fr_s, 0) + 1
+
+    elapsed_s = time.perf_counter() - t_pilot0
+    hourly_rate = _hourly_rate_from_payload(payload, ctx.world_size, device_type)
+    gpu_spend = (elapsed_s / 3600.0) * hourly_rate if hourly_rate > 0.0 else 0.0
+    sb_spend = _global_sandbox_spend_usd(metered_backend, ctx, dev)
+    strata_summary: dict[str, dict[str, object]] = {}
+    for st in sorted(per_stratum_raw):
+        e = per_stratum_raw[st]
+        g_n = max(1, int(str(e["groups"])))
+        r_n = max(1, int(str(e["rollouts"])))
+        fails = cast("dict[str, int]", e["failures"])
+        top_fails = dict(sorted(fails.items(), key=lambda kv: (-kv[1], kv[0]))[:5])
+        strata_summary[st] = {
+            "groups": int(str(e["groups"])),
+            "mixed": int(str(e["mixed"])),
+            "mixed_rate": round(int(str(e["mixed"])) / float(g_n), 4),
+            "all_zero": int(str(e["all_zero"])),
+            "all_one": int(str(e["all_one"])),
+            "rollouts": int(str(e["rollouts"])),
+            "success_rate": round(int(str(e["successes"])) / float(r_n), 4),
+            "truncation_rate": round(int(str(e["truncations"])) / float(r_n), 4),
+            "invalid_stop_rate": round(int(str(e["invalid_stops"])) / float(r_n), 4),
+            "mean_output_tokens": round(int(str(e["tokens"])) / float(r_n), 1),
+            "top_failure_reasons": top_fails,
+        }
+    mixed_frac = total_mixed / float(total_groups) if total_groups > 0 else 0.0
+    out: dict[str, object] = {
+        "stage": "rl_pilot",
+        "recipe_version": RL_RECIPE_VERSION,
+        "checkpoint": str(payload["parent_checkpoint"]),
+        "checkpoint_sha256": parent_sha256,
+        "batches_completed": batches_done,
+        "total_groups": total_groups,
+        "total_mixed": total_mixed,
+        "mixed_group_frac": round(mixed_frac, 4),
+        "min_mixed_frac": min_mixed_frac,
+        "gate_passed": (not truncated) and total_groups > 0 and mixed_frac >= min_mixed_frac,
+        "mixed_groups_per_usd": round(total_mixed / max(1e-6, gpu_spend + sb_spend), 2)
+        if (gpu_spend + sb_spend) > 0.0
+        else 0.0,
+        "strata": strata_summary,
+        "sandbox_spend_usd": sb_spend,
+        "promoted": False,
+    }
+    if truncated:
+        out["stopped_early_reason"] = "wall_clock_deadline_reached"
+    if ctx.is_primary:
+        _ = atomic_write_json(attempt_dir / "rl_pilot_report.json", out)
     return out
 
 
@@ -1766,13 +2011,6 @@ def _verify_eval_case(  # noqa: PLR0913
         )
     if case.case_id in task_map:
         task_obj = task_map[case.case_id]
-        if task_obj.domain == "chat":
-            if not valid_stop:
-                return VerificationVerdict(
-                    passed=False, score=0.0, valid_stop=False, failure_reason=f"bad_chat:{parsed_any.stop_reason}"
-                )
-            passed_c, reason_c = verify_compositional_chat(task_obj, parsed_any.content)
-            return VerificationVerdict(passed=passed_c, score=1.0 if passed_c else 0.0, valid_stop=True, failure_reason=reason_c)
         rew, err = score_task_ids(
             task_obj,
             gen_ids,
@@ -2800,6 +3038,23 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
                 attempt_dir=attempt_dir,
                 output_root=output_root,
                 resume_from=resume_from,
+                dev=dev,
+                stop_deadline_unix=stop_deadline_unix,
+                device_type=device_type,
+            )
+        elif stage_str == "rl_pilot":
+            if tok_path is None:
+                raise ValueError("RL pilot stage requires tokenizer_path")
+            tok = load_verified_tokenizer(tok_path)
+            result = _run_rl_pilot_stage(
+                model,
+                payload,
+                ctx,
+                tok=tok,
+                build_dir=build_dir,
+                manifest=manifest,
+                parent_sha256=parent_sha,
+                attempt_dir=attempt_dir,
                 dev=dev,
                 stop_deadline_unix=stop_deadline_unix,
                 device_type=device_type,

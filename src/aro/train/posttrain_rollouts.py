@@ -47,7 +47,25 @@ __all__ = [
     "shard_global_minibatches",
     "step_python_tool_turn",
     "step_tool_world_turn",
+    "task_rl_stratum",
 ]
+
+
+def task_rl_stratum(task: Task) -> str:
+    """Return the canonical fine-grained RL monitoring stratum for `task`."""
+    explicit = task.private_key.get("rl_stratum")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    if task.domain == "code":
+        return "code_broad" if task.task_id.startswith("broad_code_") else "code_basic"
+    if task.domain == "chat":
+        return "chat_broad"
+    if task.domain == "math":
+        return "math_word" if task.private_key.get("math_kind") == "word_problem" else "math_arithmetic"
+    if task.domain == "grounded":
+        return "grounded_missing" if bool(task.private_key.get("insufficient", False)) else "grounded_answerable"
+    return "python_tool" if task.private_key.get("tool_kind") == "python_repl" else "warehouse"
+
 
 _MAX_VERIFY_WORKERS = 8
 PYTHON_TOOL_MAX_TURNS = 3
@@ -68,6 +86,7 @@ class RolloutTrajectory:
     stop_reason: str
     failure_reason: str | None
     num_turns: int
+    stratum: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +141,7 @@ def _pack_trajectories(
         rewards=rewards_t,
         group_ids=gids_t,
         domains=tuple(t.domain for t in trajs),
+        strata=tuple(t.stratum or t.domain for t in trajs),
     )
 
 
@@ -778,6 +798,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     stop_reason=pend.stop_reason,
                     failure_reason=fail_r,
                     num_turns=pend.num_turns,
+                    stratum=task_rl_stratum(pend.task),
                 )
             )
     return RolloutBatch(policy_version=policy_version, trajectories=tuple(trajectories_list))

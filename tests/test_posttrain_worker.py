@@ -1068,8 +1068,11 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             m_small, tok, cache_dir=tamper_dir, max_examples=1
         )
 
-    # 3. Extended 8K RL task batching decouples grounding budget from variant (Round 5 P1-12) + verified exclusions (P1-4)!
-    rl_tasks, rl_worlds = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
+    # 3. Extended 8K RL v3 task batching (4 code_broad, 4 chat_broad, 3 math_word, 2 py_tool, 1 math, 1 grd, 1 wh)!
+    from aro.train.posttrain_rollouts import shard_global_minibatches, task_rl_stratum  # noqa: PLC0415
+
+    assert posttrain_worker.RL_RECIPE_VERSION == "v3"
+    rl_tasks, _rl_worlds = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
         tok,
         seed=42,
         batch_idx=0,
@@ -1078,45 +1081,38 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         max_new_tokens=512,
         model_max_seq_len=8192,
     )
-    tool_turns = sorted(w.max_turns for w in rl_worlds.values())
-    assert tool_turns == [4, 4, 6, 8]
+    strata_counts: dict[str, int] = {}
+    for t in rl_tasks:
+        st = task_rl_stratum(t)
+        strata_counts[st] = strata_counts.get(st, 0) + 1
+    assert strata_counts == {
+        "code_broad": 4,
+        "chat_broad": 4,
+        "math_word": 3,
+        "python_tool": 2,
+        "math_arithmetic": 1,
+        "grounded_answerable": 1,
+        "warehouse": 1,
+    }
     py_tool_tasks = [t for t in rl_tasks if t.private_key.get("tool_kind") == "python_repl"]
-    assert len(py_tool_tasks) == 1
-    # Verify exact 16-slot permanent rebalanced mixture (5 math, 5 grounded [4 ans/1 miss], 4 warehouse, 1 code, 1 py)!
-    assert sum(1 for t in rl_tasks if t.domain == "math") == 5
-    assert sum(1 for t in rl_tasks if t.domain == "code") == 1
-    rl_grounded = [t for t in rl_tasks if t.domain == "grounded"]
-    assert len(rl_grounded) == 5
-    assert sum(1 for t in rl_grounded if bool(t.private_key["insufficient"])) == 1
+    assert len(py_tool_tasks) == 2
     rl_wh = [t for t in rl_tasks if t.domain == "tools" and t.private_key.get("tool_kind") != "python_repl"]
-    assert len(rl_wh) == 4
+    assert len(rl_wh) == 1
     assert all(t.max_new_tokens >= 256 for t in rl_wh)
-    # 4 consecutive 4-prompt batches reproduce the exact same 16-slot domain/kind cycle!
-    chunked_domains: list[str] = []
+    # 4 consecutive 4-prompt batches reproduce the exact same 16-slot stratum cycle!
+    chunked_strata: list[str] = []
     for sub_b in range(4):
         sub_tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
             tok, seed=42, batch_idx=sub_b, prompts_per_batch=4, grounded_budget=256, max_new_tokens=512, model_max_seq_len=8192
         )
-        chunked_domains.extend(
-            "python_tool" if t.private_key.get("tool_kind") == "python_repl" else t.domain for t in sub_tasks
-        )
-    orig_domains = [
-        "python_tool" if t.private_key.get("tool_kind") == "python_repl" else t.domain for t in rl_tasks
-    ]
-    assert chunked_domains == orig_domains
-    # Warehouse-aware sharding distributes 4 warehouse worlds strictly 1 per GPU across 4 ranks!
-    from aro.train.posttrain_rollouts import shard_global_minibatches  # noqa: PLC0415
-
-    wh_per_rank: list[int] = []
+        chunked_strata.extend(task_rl_stratum(t) for t in sub_tasks)
+    assert chunked_strata == [task_rl_stratum(t) for t in rl_tasks]
+    # Sharding balances 16 prompts cleanly across 4 ranks (2 per minibatch per rank).
     for r_i in range(4):
         mb1_r, mb2_r = shard_global_minibatches(rl_tasks, world_size=4, rank=r_i)
         assert len(mb1_r) == 2
         assert len(mb2_r) == 2
-        wh_per_rank.append(
-            sum(1 for _, t in (*mb1_r, *mb2_r) if t.domain == "tools" and t.private_key.get("tool_kind") != "python_repl")
-        )
-    assert wh_per_rank == [1, 1, 1, 1]
-    # Score `python_repl` task cleanly via `score_task_ids` (exact boxed answer passes, pending tool call fails).
+    # Score `chat_broad` and `python_repl` tasks cleanly via shared `score_task_ids` (proving RL/eval parity!).
     from aro.data.chat_format import (  # noqa: PLC0415
         IM_END_ID,
         TOOL_CALL_CLOSE_ID,
@@ -1130,6 +1126,18 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
 
     bt_local = token_id_byte_table(tok)
     sb_local = SubprocessSandboxBackend()
+    chat_t0 = next(t for t in rl_tasks if t.domain == "chat")
+    assert chat_t0.reference_conversation is not None
+    chat_gold_ids = (*encode_literal(tok, chat_t0.reference_conversation.turns[-1].content), IM_END_ID)
+    assert posttrain_worker.score_task_ids(
+        chat_t0, chat_gold_ids, None, byte_table=bt_local, sandbox_backend=sb_local
+    ) == (1.0, None)
+    bad_chat_ids = (*encode_literal(tok, "wrong"), IM_END_ID)
+    bad_rew, bad_err = posttrain_worker.score_task_ids(
+        chat_t0, bad_chat_ids, None, byte_table=bt_local, sandbox_backend=sb_local
+    )
+    assert bad_rew == pytest.approx(0.0)
+    assert bad_err is not None
     py_t0 = py_tool_tasks[0]
     py_ans = str(py_t0.private_key["expected_answer"])
     good_py_ids = (*encode_literal(tok, f"\\boxed{{{py_ans}}}"), IM_END_ID)
@@ -1142,22 +1150,24 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     assert posttrain_worker.score_task_ids(
         py_t0, unfinished_py_ids, None, byte_table=bt_local, sandbox_backend=sb_local
     ) == (0.0, "unfinished_python_tool_call")
-    # Across 12 batches (60 grounded slots), EVERY length bucket (256, 4096, 7168) sees exact 80/20 answerable/missing and all 4 variants!
+    # Across 12 batches (12 warehouse + 12 answerable grounded slots), 8K cycles all warehouse turns and all answerable variants/budgets!
+    wh_turns_seen: list[int] = []
     variants_by_budget: dict[str, dict[str, int]] = {"256": {}, "4096": {}, "7168": {}}
     for b_i in range(12):
-        bt_tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
+        bt_tasks, bt_worlds = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
             tok, seed=42, batch_idx=b_i, prompts_per_batch=16, grounded_budget=256, max_new_tokens=512, model_max_seq_len=8192
         )
+        wh_turns_seen.extend(w.max_turns for w in bt_worlds.values())
         for t_g in bt_tasks:
             if t_g.domain == "grounded":
+                assert bool(t_g.private_key["insufficient"]) is False
                 var_s = str(t_g.private_key["variant"])
                 for b_tag, bucket_counts in variants_by_budget.items():
                     if f"_{b_tag}_" in t_g.task_id:
                         bucket_counts[var_s] = bucket_counts.get(var_s, 0) + 1
+    assert sorted(wh_turns_seen[:4]) == [4, 4, 6, 8]
     for b_tag, counts in variants_by_budget.items():
-        assert set(counts) == {"normal", "swapped", "missing", "reordered"}, b_tag
-        tot_b = sum(counts.values())
-        assert counts["missing"] * 5 == tot_b, (b_tag, counts)
+        assert set(counts) == {"normal", "swapped", "reordered"}, b_tag
         assert counts["normal"] == counts["swapped"] == counts["reordered"], (b_tag, counts)
     first_fp = task_prompt_fingerprint(rl_tasks[0])
     rl_tasks_excl, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
@@ -2237,3 +2247,190 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     assert cal_nan["calibration_failed"] is True
     assert float(str(cal_nan["final_loss"])) == pytest.approx(0.0)
     assert not (tmp_path / nan_receipt_rel).exists()
+
+
+def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zero-update `rl_pilot` stage collects frozen-policy rollouts, writes per-stratum report, and respects deadlines."""
+    import json  # noqa: PLC0415
+
+    from tokenizers import Tokenizer  # noqa: PLC0415
+    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
+    from tokenizers.models import BPE  # noqa: PLC0415
+    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
+    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
+
+    import tools.modal_posttrain as mpt  # noqa: PLC0415
+    from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
+    from aro.data.scaling_corpus import sha256_file  # noqa: PLC0415
+    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
+
+    tok = Tokenizer(BPE(unk_token=None))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
+    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
+    tok.train_from_iterator(
+        ["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"],
+        trainer=BpeTrainer(
+            vocab_size=384,
+            min_frequency=1,
+            special_tokens=list(V5_SPECIAL_TOKENS),
+            initial_alphabet=ByteLevel.alphabet(),
+        ),
+    )
+    tok.encode_special_tokens = True
+    tok_path = tmp_path / "tok.json"
+    tok.save(str(tok_path))
+    tok_sha = sha256_file(tok_path)
+
+    cfg = AROLMConfig(
+        vocab_size=tok.get_vocab_size(),
+        spatial_dim=4,
+        emergent_frame_dim=4,
+        num_channels=4,
+        scalar_dim=16,
+        n_heads=2,
+        n_layers=1,
+        max_seq_len=2048,
+        eod_token_id=0,
+    )
+    m = AROLanguageModel(cfg)
+    ckpt_p = tmp_path / "base.pt"
+    save_model_checkpoint(
+        ckpt_p,
+        m,
+        model_kind="aro",
+        precision="fp32",
+        training_seq_len=2048,
+        summary={"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64},
+    )
+    ckpt_sha = sha256_file(ckpt_p)
+
+    # Payload builder smoke check.
+    p_payload = mpt.build_rl_pilot_payload(
+        parent_checkpoint="ckpt.pt",
+        parent_sha256="b" * 64,
+        build_id="pt_test",
+        run_name="run_test",
+        num_rollout_batches=2,
+    )
+    assert p_payload["stage"] == "rl_pilot"
+    assert p_payload["num_rollout_batches"] == 2
+    assert p_payload["min_mixed_frac"] == pytest.approx(0.25)
+
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+    ok, res = posttrain_worker.run_worker_payload(
+        {
+            "stage": "rl_pilot",
+            "parent_checkpoint": str(ckpt_p),
+            "parent_sha256": ckpt_sha,
+            "tokenizer_path": str(tok_path),
+            "attempt_relpath": "att_rl_pilot",
+            "num_rollout_batches": 1,
+            "prompts_per_batch": 2,
+            "group_size": 2,
+            "max_new_tokens": 8,
+            "min_mixed_frac": 0.25,
+            "sandbox_backend": "subprocess",
+            "enforce_c8_contract": False,
+        },
+        data_root=tmp_path,
+        output_root=tmp_path,
+        device_type="cpu",
+    )
+    assert ok is True
+    assert res["stage"] == "rl_pilot"
+    assert res["recipe_version"] == "v3"
+    assert res["batches_completed"] == 1
+    assert res["total_groups"] == 2
+    assert isinstance(res["strata"], dict)
+    assert set(cast("dict[str, object]", res["strata"]).keys()) == {"code_broad", "chat_broad"}
+    rep_file = tmp_path / "att_rl_pilot" / "rl_pilot_report.json"
+    assert rep_file.is_file()
+    disk_rep = cast("dict[str, object]", json.loads(rep_file.read_text(encoding="utf-8")))
+    assert disk_rep["total_groups"] == 2
+
+    # Exercise mixed-group, all-one, success_rate, and gate_passed branches deterministically across threads.
+    calls_by_task: dict[str, int] = {}
+
+    def _stub_score(task: object, *_a: object, **_kw: object) -> tuple[float, str | None]:
+        tid = str(getattr(task, "task_id", ""))
+        n = calls_by_task.get(tid, 0)
+        calls_by_task[tid] = n + 1
+        if str(getattr(task, "domain", "")) == "chat":
+            return (1.0, None)
+        return (1.0, None) if n == 0 else (0.0, "wrong_answer")
+
+    monkeypatch.setattr(posttrain_worker, "score_task_ids", _stub_score)
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+    ok_m, res_m = posttrain_worker.run_worker_payload(
+        {
+            "stage": "rl_pilot",
+            "parent_checkpoint": str(ckpt_p),
+            "parent_sha256": ckpt_sha,
+            "tokenizer_path": str(tok_path),
+            "attempt_relpath": "att_rl_pilot_mixed",
+            "num_rollout_batches": 1,
+            "prompts_per_batch": 2,
+            "group_size": 2,
+            "max_new_tokens": 8,
+            "min_mixed_frac": 0.25,
+            "hourly_usd_rate": 10.0,
+            "sandbox_backend": "subprocess",
+            "enforce_c8_contract": False,
+        },
+        data_root=tmp_path,
+        output_root=tmp_path,
+        device_type="cpu",
+    )
+    assert ok_m is True
+    assert int(str(res_m["total_mixed"])) >= 1
+    assert res_m["gate_passed"] is True
+    assert float(str(res_m["mixed_groups_per_usd"])) >= 0.0
+
+    # Exercise immediate deadline truncation cleanly.
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+    ok_d, res_d = posttrain_worker.run_worker_payload(
+        {
+            "stage": "rl_pilot",
+            "parent_checkpoint": str(ckpt_p),
+            "parent_sha256": ckpt_sha,
+            "tokenizer_path": str(tok_path),
+            "attempt_relpath": "att_rl_pilot_deadline",
+            "num_rollout_batches": 1,
+            "prompts_per_batch": 2,
+            "group_size": 2,
+            "max_new_tokens": 8,
+            "stop_deadline_unix": 1.0,
+            "sandbox_backend": "subprocess",
+            "enforce_c8_contract": False,
+        },
+        data_root=tmp_path,
+        output_root=tmp_path,
+        device_type="cpu",
+    )
+    assert ok_d is True
+    assert res_d["stopped_early_reason"] == "wall_clock_deadline_reached"
+    assert res_d["gate_passed"] is False
+
+    # Missing tokenizer fails fast.
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+    with pytest.raises(ValueError, match="RL pilot stage requires tokenizer_path"):
+        _ = posttrain_worker.run_worker_payload(
+            {
+                "stage": "rl_pilot",
+                "parent_checkpoint": str(ckpt_p),
+                "parent_sha256": ckpt_sha,
+                "attempt_relpath": "att_rl_pilot_notok",
+                "enforce_c8_contract": False,
+            },
+            data_root=tmp_path,
+            output_root=tmp_path,
+            device_type="cpu",
+        )

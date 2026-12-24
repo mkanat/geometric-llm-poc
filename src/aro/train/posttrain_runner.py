@@ -12,6 +12,7 @@ import faulthandler
 import hashlib
 import json
 import math
+import operator
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -743,6 +744,7 @@ class OnlineRolloutMinibatch:
     rewards: Tensor
     group_ids: Tensor
     domains: tuple[str, ...] = ()
+    strata: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -843,35 +845,58 @@ def _validate_rollout_pair_before_update(  # noqa: PLR0913
     return worst_err
 
 
-def _local_group_signal_counts(mb: OnlineRolloutMinibatch) -> tuple[int, int]:
-    """Return `(total_groups, mixed_reward_groups)` in `mb`."""
-    gids = set(cast("list[int]", mb.group_ids.tolist()))  # pyright: ignore[reportUnknownMemberType]
-    mixed = 0
+def _local_group_signal_flags(mb: OnlineRolloutMinibatch) -> list[tuple[int, bool]]:
+    """Return deterministic `(group_id, is_mixed)` flags for every group in `mb`."""
+    gids = sorted(set(cast("list[int]", mb.group_ids.tolist())))  # pyright: ignore[reportUnknownMemberType]
+    flags: list[tuple[int, bool]] = []
     for gid in gids:
         r_g = mb.rewards[mb.group_ids == gid]
-        if int(r_g.numel()) > 1 and float((r_g.max() - r_g.min()).item()) > 0.0:
-            mixed += 1
-    return len(gids), mixed
+        is_mixed = int(r_g.numel()) > 1 and float((r_g.max() - r_g.min()).item()) > 0.0
+        flags.append((gid, is_mixed))
+    return flags
 
 
-def _local_domain_rollout_stats(
+def _global_group_signal_flags(
+    mbs: Sequence[OnlineRolloutMinibatch], ctx: DistributedContext
+) -> list[bool]:
+    """Gather exact per-group mixed indicators across ranks in deterministic `group_id` order."""
+    local: list[tuple[int, bool]] = []
+    for mb in mbs:
+        local.extend(_local_group_signal_flags(mb))
+    if ctx.world_size > 1 and dist.is_initialized():
+        gathered: list[list[tuple[int, bool]] | None] = [None] * ctx.world_size
+        dist.all_gather_object(gathered, local)
+        all_items = [item for part in gathered if part is not None for item in part]
+    else:
+        all_items = local
+    all_items.sort(key=operator.itemgetter(0))
+    return [is_mix for _, is_mix in all_items]
+
+
+def _local_keyed_rollout_stats(
     mbs: Sequence[OnlineRolloutMinibatch],
-) -> dict[str, tuple[int, int, int, int, float, int]]:
-    """Return per-domain `(groups, mixed, all_zero, all_one, reward_sum, rollouts)` for local minibatches."""
+    *,
+    use_strata: bool = False,
+) -> dict[str, tuple[int, int, int, int, float, int, int]]:
+    """Return per-key `(groups, mixed, all_zero, all_one, reward_sum, rollouts, action_tokens)`."""
     out: dict[str, list[float]] = {}
     for mb in mbs:
-        if len(mb.domains) != int(mb.rewards.shape[0]):
+        keys = mb.strata if (use_strata and len(mb.strata) == int(mb.rewards.shape[0])) else mb.domains
+        if len(keys) != int(mb.rewards.shape[0]):
             continue
         gid_list = cast("list[int]", mb.group_ids.tolist())  # pyright: ignore[reportUnknownMemberType]
         rew_list = cast("list[float]", mb.rewards.tolist())  # pyright: ignore[reportUnknownMemberType]
-        by_gid: dict[int, tuple[str, list[float]]] = {}
-        for dom, gid, rew in zip(mb.domains, gid_list, rew_list, strict=True):
+        tok_list = cast("list[int]", mb.action_mask.sum(dim=1).tolist())  # pyright: ignore[reportUnknownMemberType]
+        by_gid: dict[int, tuple[str, list[float], int]] = {}
+        for key, gid, rew, tok_n in zip(keys, gid_list, rew_list, tok_list, strict=True):
             if gid not in by_gid:
-                by_gid[gid] = (dom, [rew])
+                by_gid[gid] = (key, [rew], tok_n)
             else:
-                by_gid[gid][1].append(rew)
-        for dom, r_vals in by_gid.values():
-            acc = out.setdefault(dom, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                prev_k, prev_r, prev_t = by_gid[gid]
+                prev_r.append(rew)
+                by_gid[gid] = (prev_k, prev_r, prev_t + tok_n)
+        for key, r_vals, tok_sum in by_gid.values():
+            acc = out.setdefault(key, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             acc[0] += 1.0
             r_min, r_max = min(r_vals), max(r_vals)
             if len(r_vals) > 1 and r_max > r_min:
@@ -882,39 +907,46 @@ def _local_domain_rollout_stats(
                 acc[3] += 1.0
             acc[4] += sum(r_vals)
             acc[5] += float(len(r_vals))
+            acc[6] += float(tok_sum)
     return {
-        dom: (int(v[0]), int(v[1]), int(v[2]), int(v[3]), float(v[4]), int(v[5]))
-        for dom, v in out.items()
+        key: (int(v[0]), int(v[1]), int(v[2]), int(v[3]), float(v[4]), int(v[5]), int(v[6]))
+        for key, v in out.items()
     }
 
 
 def _global_domain_rollout_stats(
-    mbs: Sequence[OnlineRolloutMinibatch], ctx: DistributedContext
+    mbs: Sequence[OnlineRolloutMinibatch],
+    ctx: DistributedContext,
+    *,
+    use_strata: bool = False,
 ) -> dict[str, dict[str, float | int]]:
-    local = _local_domain_rollout_stats(mbs)
+    local = _local_keyed_rollout_stats(mbs, use_strata=use_strata)
     if ctx.world_size > 1 and dist.is_initialized():
-        gathered: list[dict[str, tuple[int, int, int, int, float, int]] | None] = [None] * ctx.world_size
+        gathered: list[dict[str, tuple[int, int, int, int, float, int, int]] | None] = [None] * ctx.world_size
         dist.all_gather_object(gathered, local)
         parts = [g for g in gathered if g is not None]
     else:
         parts = [local]
     merged: dict[str, list[float]] = {}
     for part in parts:
-        for dom, (g, mx, az, ao, r_sum, n_r) in part.items():
-            acc = merged.setdefault(dom, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        for dom, (g, mx, az, ao, r_sum, n_r, tok_s) in part.items():
+            acc = merged.setdefault(dom, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             acc[0] += g
             acc[1] += mx
             acc[2] += az
             acc[3] += ao
             acc[4] += r_sum
             acc[5] += n_r
+            acc[6] += tok_s
     return {
         dom: {
             "groups": int(v[0]),
             "mixed": int(v[1]),
+            "mixed_rate": round(v[1] / max(1.0, v[0]), 4),
             "all_zero": int(v[2]),
             "all_one": int(v[3]),
             "mean_reward": round(v[4] / max(1.0, v[5]), 4),
+            "mean_tokens": round(v[6] / max(1.0, v[5]), 1),
         }
         for dom, v in sorted(merged.items())
     }
@@ -1130,18 +1162,14 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             replay_microbatch_size=cfg.replay_microbatch_size,
         )
         t_val1 = time.monotonic()
-        g_tot1, g_mix1 = _local_group_signal_counts(mb1)
-        g_tot2, g_mix2 = _local_group_signal_counts(mb2)
-        g_vec = torch.tensor([float(g_tot1 + g_tot2), float(g_mix1 + g_mix2)], device=dev, dtype=torch.float64)
-        _ = allreduce_sum_tensor_(g_vec, ctx)
-        batch_g_tot = int(g_vec[0].item())
-        batch_g_mix = int(g_vec[1].item())
-        recent_mixed.extend([True] * batch_g_mix)
-        recent_mixed.extend([False] * max(0, batch_g_tot - batch_g_mix))
+        batch_flags = _global_group_signal_flags((mb1, mb2), ctx)
+        batch_g_mix = sum(1 for is_m in batch_flags if is_m)
+        recent_mixed.extend(batch_flags)
         if len(recent_mixed) > cfg.signal_window_groups:
             recent_mixed = recent_mixed[-cfg.signal_window_groups :]
 
-        domain_stats = _global_domain_rollout_stats((mb1, mb2), ctx)
+        domain_stats = _global_domain_rollout_stats((mb1, mb2), ctx, use_strata=False)
+        stratum_stats = _global_domain_rollout_stats((mb1, mb2), ctx, use_strata=True)
 
         nonfinite_hit = False
         last_clip_frac = 0.0
@@ -1231,6 +1259,9 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         )
         valid_gnorms = [g for g in mb_grad_norms if g is not None]
         max_gnorm = max(valid_gnorms) if valid_gnorms else 0.0
+        batch_elapsed_s = now_t - t_b0
+        batch_spend_usd = (batch_elapsed_s / 3600.0) * cfg.hourly_usd_rate
+        mixed_per_usd = round(batch_g_mix / max(1e-6, batch_spend_usd), 2) if cfg.hourly_usd_rate > 0.0 else 0.0
         if ctx.is_primary:
             record_interval(
                 rl_log_path,
@@ -1249,13 +1280,15 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     "grad_norm": max_gnorm,
                     "nonzero_adv_tokens": batch_nz_tokens,
                     "domain_stats": domain_stats,
+                    "stratum_stats": stratum_stats,
+                    "mixed_groups_per_usd": mixed_per_usd,
                     "clip_frac": last_clip_frac,
                     "sampled_kl": last_sampled_kl,
                     "replay_ratio_err": replay_ratio_err,
                     "collect_s": round(t_col1 - t_b0, 3),
                     "validate_s": round(t_val1 - t_col1, 3),
                     "replay_s": round(now_t - t_val1, 3),
-                    "batch_s": round(now_t - t_b0, 3),
+                    "batch_s": round(batch_elapsed_s, 3),
                     "peak_cuda_gb": peak_mem_gb,
                     "bad_second_mb_streak": bad_second_mb_streak,
                     "mixed_group_frac": mixed_frac,

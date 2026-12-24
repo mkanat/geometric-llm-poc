@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 type TaskDomain = Literal["chat", "math", "code", "tools", "grounded"]
 type GroundedVariant = Literal["normal", "swapped", "missing", "reordered"]
 type TaskSplit = Literal["train", "dev", "locked"]
+type ArithmeticDifficulty = Literal["c0", "c1", "c2", "c3"]
+type TraceStyle = Literal["compact", "verbose"]
 
 
 def _split_bucket(canonical_key: str) -> TaskSplit:
@@ -179,7 +181,7 @@ def _mul_by_place(n: int, factor: int) -> str:
 
 
 def _decompose_product(a: int, b: int) -> str:
-    """Decompose `a * b` left-to-right into easy partial products shared across math, tools, and grounding."""
+    """Decompose `a * b` left-to-right into easy partial products (verbose variant)."""
     hi, lo = (a, b) if a >= b else (b, a)
     if lo < 10 or lo % 10 == 0:
         return _mul_by_place(hi, lo)
@@ -190,17 +192,67 @@ def _decompose_product(a: int, b: int) -> str:
     return f"{_mul_by_place(hi, tens)}; {_mul_by_place(hi, ones)}; {_decompose_add(p_tens, p_ones)}"
 
 
-def make_math(  # noqa: PLR0914
+def _compact_product(a: int, b: int) -> str:
+    """Format `a * b` in 1-2 compact equalities (e.g. `43 * 28 = 860 + 344 = 1204`)."""
+    hi, lo = (a, b) if a >= b else (b, a)
+    if lo < 10 or lo % 10 == 0:
+        if hi >= 10 and 2 <= lo < 10 and hi % 10 != 0:
+            parts = _place_parts(hi)
+            terms = " + ".join(str(p * lo) for p in parts)
+            return f"{a} * {b} = {terms} = {a * b}"
+        return f"{a} * {b} = {a * b}"
+    tens = (lo // 10) * 10
+    ones = lo % 10
+    return f"{a} * {b} = {hi * tens} + {hi * ones} = {a * b}"
+
+
+def _compact_reduce_fraction(num: int, den: int) -> str:
+    """Format fraction reduction compactly without repetitive no-common-factor boilerplate."""
+    g = math.gcd(abs(num), den)
+    frac = Fraction(num, den)
+    if frac.denominator == 1:
+        return f"{num}/{den} = {frac.numerator}."
+    if g > 1:
+        return f"{num}/{den} = ({num} / {g})/({den} / {g}) = {frac.numerator}/{frac.denominator}."
+    return f"gcd({num}, {den}) = 1."
+
+
+_MATH_L1_RANGES: dict[ArithmeticDifficulty, tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = {
+    "c0": ((2, 9), (2, 9), (1, 20)),
+    "c1": ((11, 49), (2, 9), (5, 50)),
+    "c2": ((12, 79), (7, 29), (10, 120)),
+    "c3": ((12, 195), (7, 95), (15, 250)),
+}
+_MATH_L2_RANGES: dict[ArithmeticDifficulty, tuple[tuple[int, int], tuple[int, int]]] = {
+    "c0": ((1, 5), (2, 6)),
+    "c1": ((1, 9), (2, 9)),
+    "c2": ((1, 14), (2, 12)),
+    "c3": ((1, 19), (2, 15)),
+}
+_MATH_L3_RANGES: dict[ArithmeticDifficulty, tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = {
+    "c0": ((2, 9), (1, 9), (-9, 9)),
+    "c1": ((2, 9), (-9, 15), (-20, 20)),
+    "c2": ((2, 12), (-15, 20), (-30, 30)),
+    "c3": ((2, 19), (-25, 35), (-40, 40)),
+}
+
+
+def make_math(  # noqa: PLR0912, PLR0914, PLR0915
     seed: int,
     level: int = 1,
     *,
     request_think: bool = False,
     split: TaskSplit = "train",
+    difficulty: ArithmeticDifficulty = "c3",
+    trace_style: TraceStyle = "compact",
 ) -> Task:
-    """Generate a deterministic split-partitioned math task with an exact canonical answer key."""
+    """Generate a deterministic split-partitioned math task with compact 2-4 equality default traces."""
     if level not in {1, 2, 3}:
         raise ValueError(f"level must be 1, 2, or 3; got {level}")
-    rng = _rng_for(f"math_l{level}_{split}", seed)
+    if difficulty != "c3" and split != "train":
+        raise ValueError(f"Curriculum difficulty={difficulty!r} is only permitted on split='train'")
+    rng_tag = f"math_l{level}_{split}" if difficulty == "c3" else f"math_l{level}_{split}_{difficulty}"
+    rng = _rng_for(rng_tag, seed)
     think_instr = (
         " Check your work inside a think block, then write the final answer inside \\boxed{...}."
         if request_think
@@ -214,11 +266,12 @@ def make_math(  # noqa: PLR0914
     sol_text = ""
 
     if level == 1:
-        a, b, c = 12, 7, 15
+        (a_lo, a_hi), (b_lo, b_hi), (c_lo, c_hi) = _MATH_L1_RANGES[difficulty]
+        a, b, c = a_lo, b_lo, c_lo
         for _ in range(256):
-            a = rng.randint(12, 195)
-            b = rng.randint(7, 95)
-            c = rng.randint(15, 250)
+            a = rng.randint(a_lo, a_hi)
+            b = rng.randint(b_lo, b_hi)
+            c = rng.randint(c_lo, c_hi)
             lo_f, hi_f = (a, b) if a <= b else (b, a)
             canon = f"math1:{lo_f}:{hi_f}:{c}"
             if _split_bucket(canon) == split:
@@ -226,17 +279,26 @@ def make_math(  # noqa: PLR0914
         prod = a * b
         ans = prod - c
         prompt = f"Compute {a} * {b} - {c}.{think_instr}"
-        think_body = f"{_decompose_product(a, b)}. {_decompose_sub(prod, c)}."
+        if trace_style == "verbose":
+            think_body = f"{_decompose_product(a, b)}. {_decompose_sub(prod, c)}."
+        else:
+            think_body = f"{_compact_product(a, b)}.\n{prod} - {c} = {ans}."
         answer_str = str(ans)
         sol_text = f"The result is \\boxed{{{answer_str}}}."
         answer_format = "integer"
     elif level == 2:
+        (n_lo, n_hi), (d_lo, d_hi) = _MATH_L2_RANGES[difficulty]
         n1, d1, n2, d2 = 1, 2, 1, 3
         f1 = Fraction(n1, d1)
         f2 = Fraction(n2, d2)
-        for _ in range(256):
-            n1, d1 = rng.randint(1, 19), rng.randint(2, 15)
-            n2, d2 = rng.randint(1, 19), rng.randint(2, 15)
+        want_reducible: bool | None = (seed % 2 == 0) if split == "train" else None
+        for attempt in range(256):
+            n1, d1 = rng.randint(n_lo, n_hi), rng.randint(d_lo, d_hi)
+            n2, d2 = rng.randint(n_lo, n_hi), rng.randint(d_lo, d_hi)
+            raw_num, raw_den = n1 * d2 + n2 * d1, d1 * d2
+            is_red = math.gcd(raw_num, raw_den) > 1
+            if want_reducible is not None and attempt < 192 and is_red != want_reducible:
+                continue
             f1 = Fraction(n1, d1)
             f2 = Fraction(n2, d2)
             p1, p2 = (f1, f2) if f1 <= f2 else (f2, f1)
@@ -248,19 +310,26 @@ def make_math(  # noqa: PLR0914
         answer_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
         c1, c2 = n1 * d2, n2 * d1
         num, den = c1 + c2, d1 * d2
-        red_step = _decompose_reduce_fraction(num, den)
-        think_body = (
-            f"Cross-products: {_decompose_product(n1, d2)}; {_decompose_product(n2, d1)}. "
-            f"Numerator: {_decompose_add(c1, c2)}. Denominator: {_decompose_product(d1, d2)}. {red_step}"
-        )
+        if trace_style == "verbose":
+            red_step = _decompose_reduce_fraction(num, den)
+            think_body = (
+                f"Cross-products: {_decompose_product(n1, d2)}; {_decompose_product(n2, d1)}. "
+                f"Numerator: {_decompose_add(c1, c2)}. Denominator: {_decompose_product(d1, d2)}. {red_step}"
+            )
+        else:
+            think_body = (
+                f"{n1}/{d1} + {n2}/{d2} = ({c1} + {c2})/{den} = {num}/{den}.\n"
+                f"{_compact_reduce_fraction(num, den)}"
+            )
         sol_text = f"The reduced value is \\boxed{{{answer_str}}}."
         answer_format = "reduced_rational"
     else:
-        a, x, b = 2, 1, 3
+        (a_lo, a_hi), (x_lo, x_hi), (b_lo, b_hi) = _MATH_L3_RANGES[difficulty]
+        a, x, b = a_lo, 1, 3
         for _ in range(256):
-            a = rng.randint(2, 19)
-            x = rng.randint(-25, 35)
-            b = rng.randint(-40, 40)
+            a = rng.randint(a_lo, a_hi)
+            x = rng.randint(x_lo, x_hi)
+            b = rng.randint(b_lo, b_hi)
             g_lin = math.gcd(a, abs(b))
             canon = f"math3:{a // g_lin}:{b // g_lin}:{x}"
             if _split_bucket(canon) == split:
@@ -270,20 +339,24 @@ def make_math(  # noqa: PLR0914
         prompt = f"Solve for x: {a}x {sign} = {rhs}.{think_instr}"
         answer_str = str(x)
         diff = rhs - b
-        if b > 0:
-            iso_step = f"Subtract {b}: {_decompose_sub(rhs, b)}, so {a}x = {diff}."
-        elif b < 0:
-            iso_step = f"Add {abs(b)}: {_decompose_add(rhs, abs(b))}, so {a}x = {diff}."
+        if trace_style == "verbose":
+            if b > 0:
+                iso_step = f"Subtract {b}: {_decompose_sub(rhs, b)}, so {a}x = {diff}."
+            elif b < 0:
+                iso_step = f"Add {abs(b)}: {_decompose_add(rhs, abs(b))}, so {a}x = {diff}."
+            else:
+                iso_step = f"{a}x = {diff}."
+            think_body = f"{iso_step} {_decompose_div_check(diff, a, x)}"
         else:
-            iso_step = f"{a}x = {diff}."
-        think_body = f"{iso_step} {_decompose_div_check(diff, a, x)}"
+            iso_expr = f"{rhs} - {b}" if b > 0 else (f"{rhs} + {abs(b)}" if b < 0 else f"{rhs}")
+            think_body = f"{a}x = {iso_expr} = {diff}.\nx = {diff} / {a} = {x}."
         sol_text = f"Therefore x = \\boxed{{{answer_str}}}."
         answer_format = "integer"
 
     user_turn = ChatTurn(role="user", content=prompt)
     asst_turn = ChatTurn(role="assistant", content=sol_text, think=think_body)
     return Task(
-        task_id=f"math_l{level}_{split}_{seed}",
+        task_id=f"math_l{level}_{split}_{seed}" if difficulty == "c3" else f"math_l{level}_{difficulty}_{split}_{seed}",
         group_id=f"math_l{level}_{split}_{seed}",
         domain="math",
         prompt_turns=(user_turn,),
@@ -293,6 +366,168 @@ def make_math(  # noqa: PLR0914
             "canonical_key": canon,
             "level": level,
             "require_think": request_think,
+        },
+        max_new_tokens=256,
+        reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
+    )
+
+
+_WORD_PROB_NAMES: tuple[str, ...] = ("Maya", "Liam", "Nora", "Owen", "Priya", "Toby", "Elena", "Sam")
+_WORD_PROB_ITEMS: tuple[str, ...] = ("pencils", "markers", "stickers", "bolts", "tiles", "folders")
+
+
+def make_word_problem(  # noqa: PLR0912, PLR0914, PLR0915
+    seed: int,
+    *,
+    split: TaskSplit = "train",
+    difficulty: Literal["c1", "c2", "c3"] = "c2",
+) -> Task:
+    """Generate a verified elementary multi-step math word problem (2-4 ops, GSM8K-style)."""
+    if difficulty != "c2" and split != "train":
+        raise ValueError(f"Word problem difficulty={difficulty!r} is only permitted on split='train'")
+    rng = _rng_for(f"word_prob_{split}_{difficulty}", seed)
+    hi_mul = {"c1": 12, "c2": 28, "c3": 55}[difficulty]
+    hi_small = {"c1": 8, "c2": 14, "c3": 24}[difficulty]
+
+    fam_name = ""
+    prompt = ""
+    think_body = ""
+    ans = 0
+    canon = ""
+    for _ in range(256):
+        fam = rng.randrange(6)
+        name = rng.choice(_WORD_PROB_NAMES)
+        item = rng.choice(_WORD_PROB_ITEMS)
+        if fam == 0:
+            boxes = rng.randint(4, hi_mul)
+            per_box = rng.randint(3, hi_small)
+            total = boxes * per_box
+            sold = rng.randint(5, max(6, total - 4))
+            ans = total - sold
+            canon = f"wp0:{boxes}:{per_box}:{sold}"
+            fam_name = "inventory_sales"
+            prompt = (
+                f"A store has {boxes} boxes with {per_box} {item} each. "
+                f"It sells {sold} {item}. How many {item} remain? "
+                "Write the final answer inside \\boxed{...}."
+            )
+            think_body = f"Total {item}: {_compact_product(boxes, per_box)}.\nRemaining: {total} - {sold} = {ans}."
+        elif fam == 1:
+            q1 = rng.randint(2, hi_small)
+            p1 = rng.randint(3, hi_small)
+            q2 = rng.randint(2, hi_small)
+            p2 = rng.randint(2, max(4, hi_small // 2 + 2))
+            c1, c2 = q1 * p1, q2 * p2
+            spent = c1 + c2
+            paid = ((spent // 10) + rng.randint(1, 5)) * 10
+            ans = paid - spent
+            canon = f"wp1:{q1}:{p1}:{q2}:{p2}:{paid}"
+            fam_name = "shopping_change"
+            prompt = (
+                f"{name} buys {q1} notebooks at ${p1} each and {q2} pens at ${p2} each. "
+                f"{name} pays with ${paid}. How many dollars in change does {name} receive? "
+                "Write the final answer inside \\boxed{...}."
+            )
+            think_body = (
+                f"Notebooks: {q1} * {p1} = {c1}. Pens: {q2} * {p2} = {c2}.\n"
+                f"Total spent: {c1} + {c2} = {spent}.\nChange: {paid} - {spent} = {ans}."
+            )
+        elif fam == 2:
+            r1 = rng.randint(4, hi_mul)
+            h1 = rng.randint(2, 7)
+            r2 = rng.randint(3, hi_mul)
+            h2 = rng.randint(2, 6)
+            p1_v, p2_v = r1 * h1, r2 * h2
+            ans = p1_v + p2_v
+            canon = f"wp2:{r1}:{h1}:{r2}:{h2}"
+            fam_name = "two_phase_rate"
+            prompt = (
+                f"A workshop makes {r1} parts per hour for {h1} hours, then makes {r2} parts per hour for {h2} hours. "
+                "How many parts does it make in total? Write the final answer inside \\boxed{...}."
+            )
+            think_body = (
+                f"Phase 1: {_compact_product(r1, h1)}.\n"
+                f"Phase 2: {_compact_product(r2, h2)}.\n"
+                f"Total: {p1_v} + {p2_v} = {ans}."
+            )
+        elif fam == 3:
+            box_size = rng.randint(4, 12)
+            full_boxes = rng.randint(3, hi_small)
+            kept = rng.randint(4, 24)
+            per_tray = rng.randint(4, hi_small)
+            total_needed = full_boxes * box_size + kept
+            batches = (total_needed + per_tray - 1) // per_tray
+            baked = batches * per_tray
+            rem = baked - kept
+            ans = rem // box_size
+            canon = f"wp3:{batches}:{per_tray}:{kept}:{box_size}"
+            fam_name = "pack_boxes"
+            prompt = (
+                f"A bakery bakes {batches} trays of {per_tray} muffins, sets aside {kept} muffins, "
+                f"and packs the rest into boxes of {box_size}. How many full boxes can it pack? "
+                "Write the final answer inside \\boxed{...}."
+            )
+            think_body = (
+                f"Baked: {_compact_product(batches, per_tray)}.\n"
+                f"Left to pack: {baked} - {kept} = {rem}.\n"
+                f"Full boxes: {rem} // {box_size} = {ans}."
+            )
+        elif fam == 4:
+            weekly = rng.randint(5, hi_mul)
+            weeks = rng.randint(3, 9)
+            bonus = rng.randint(10, 45)
+            saved = weekly * weeks + bonus
+            short = rng.randint(10, 75)
+            goal = saved + short
+            ans = short
+            canon = f"wp4:{weekly}:{weeks}:{bonus}:{goal}"
+            fam_name = "savings_goal"
+            prompt = (
+                f"{name} saves ${weekly} per week for {weeks} weeks and receives a ${bonus} gift. "
+                f"If the bicycle costs ${goal}, how many more dollars does {name} need? "
+                "Write the final answer inside \\boxed{...}."
+            )
+            think_body = (
+                f"Weekly savings: {_compact_product(weekly, weeks)}.\n"
+                f"Total saved: {weekly * weeks} + {bonus} = {saved}.\n"
+                f"Still needed: {goal} - {saved} = {ans}."
+            )
+        else:
+            red = rng.randint(4, hi_mul)
+            mult = rng.randint(2, 4)
+            blue = red * mult
+            diff = rng.randint(2, max(3, blue - 3))
+            green = blue - diff
+            ans = red + blue + green
+            canon = f"wp5:{red}:{mult}:{diff}"
+            fam_name = "marble_ratios"
+            prompt = (
+                f"A jar holds {red} red marbles, {mult} times as many blue marbles as red, "
+                f"and {diff} fewer green marbles than blue. How many marbles are in the jar in total? "
+                "Write the final answer inside \\boxed{...}."
+            )
+            think_body = (
+                f"Blue: {red} * {mult} = {blue}. Green: {blue} - {diff} = {green}.\n"
+                f"Total: {red} + {blue} + {green} = {ans}."
+            )
+        if _split_bucket(canon) == split:
+            break
+
+    user_turn = ChatTurn(role="user", content=prompt)
+    asst_turn = ChatTurn(role="assistant", content=f"The answer is \\boxed{{{ans}}}.", think=think_body)
+    return Task(
+        task_id=f"word_prob_{fam_name}_{split}_{seed}",
+        group_id=canon,
+        domain="math",
+        prompt_turns=(user_turn,),
+        private_key={
+            "expected_answer": str(ans),
+            "answer_format": "integer",
+            "canonical_key": canon,
+            "math_kind": "word_problem",
+            "family": fam_name,
+            "difficulty": difficulty,
+            "require_think": False,
         },
         max_new_tokens=256,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
@@ -651,42 +886,52 @@ _GROUNDED_CITIES = (
 )
 
 
-def make_grounded(  # noqa: PLR0914, PLR0915
+def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     seed: int,
     tok: Tokenizer,
     budget: int,
     *,
     variant: GroundedVariant = "normal",
     split: TaskSplit = "train",
+    train_easy: bool = False,
+    trace_style: TraceStyle = "compact",
 ) -> Task:
     """Generate a split-partitioned multi-document grounding task (strictly zero EOD in prompt)."""
     if budget < 256:
         raise ValueError(f"Grounding budget must be >= 256 tokens, got {budget}")
-    rng = _rng_for(f"grounded_{split}", seed)
+    if train_easy and split != "train":
+        raise ValueError("train_easy is only permitted on split='train'")
+    rng = _rng_for(f"grounded_{split}_easy" if train_easy else f"grounded_{split}", seed)
     lead = _GROUNDED_NAMES[0]
     distractor_lead = _GROUNDED_NAMES[1]
     project = _GROUNDED_PROJECTS[0]
     city_a, city_b = _GROUNDED_CITIES[0], _GROUNDED_CITIES[1]
-    base_cost = 120
-    swap_cost = 150
-    units = 3
+    base_cost = 10 if train_easy else 120
+    swap_cost = 25 if train_easy else 150
+    units = 2 if train_easy else 3
     canon = ""
     for _ in range(256):
         lead = rng.choice(_GROUNDED_NAMES)
         distractor_lead = rng.choice([n for n in _GROUNDED_NAMES if n != lead])
         project = rng.choice(_GROUNDED_PROJECTS)
         city_a, city_b = rng.sample(_GROUNDED_CITIES, 2)
-        base_cost = rng.randint(120, 980)
-        swap_cost = base_cost + rng.randint(15, 115)
-        units = rng.randint(3, 19)
+        if train_easy:
+            base_cost = rng.randint(10, 99)
+            swap_cost = base_cost + rng.randint(5, 35)
+            units = rng.randint(2, 9)
+        else:
+            base_cost = rng.randint(120, 980)
+            swap_cost = base_cost + rng.randint(15, 115)
+            units = rng.randint(3, 19)
         canon = f"grounded:{lead}:{project}:{city_a}:{base_cost}:{units}"
         if _split_bucket(canon) == split:
             break
     active_cost = swap_cost if variant == "swapped" else base_cost
     # Sample foil price INDEPENDENTLY (never an offset from base_cost!) and reject accidental equality.
-    foil_cost = rng.randint(120, 1100)
+    foil_lo, foil_hi = (10, 140) if train_easy else (120, 1100)
+    foil_cost = rng.randint(foil_lo, foil_hi)
     while foil_cost in {base_cost, swap_cost}:
-        foil_cost = rng.randint(120, 1100)
+        foil_cost = rng.randint(foil_lo, foil_hi)
     total = active_cost * units
 
     facts: list[tuple[str, str]] = [
@@ -755,11 +1000,14 @@ def make_grounded(  # noqa: PLR0914, PLR0915
         asst_turn = ChatTurn(role="assistant", content=ref_json)
     else:
         ev_str = ", ".join(str(x) for x in evidence_ids)
-        g_think = (
-            f"Active records for Project {project} at hub {city_a} (lead {lead}): "
-            f"{ev_str} give units = {units}, unit_cost = {active_cost}. "
-            f"{_decompose_product(active_cost, units)}. Total = {total}."
-        )
+        if trace_style == "verbose":
+            g_think = (
+                f"Active records for Project {project} at hub {city_a} (lead {lead}): "
+                f"{ev_str} give units = {units}, unit_cost = {active_cost}. "
+                f"{_decompose_product(active_cost, units)}. Total = {total}."
+            )
+        else:
+            g_think = f"{ev_str} establish {units} units at {active_cost} each.\n{_compact_product(units, active_cost)}."
         asst_turn = ChatTurn(role="assistant", content=ref_json, think=g_think)
     return Task(
         task_id=f"grounded_{split}_{seed}_{budget}_{variant}",
@@ -948,27 +1196,30 @@ def _world_to_task(
     )
 
 
-def make_tool_world(  # noqa: PLR0914
+def make_tool_world(  # noqa: PLR0913, PLR0914
     seed: int,
     turns: int = 4,
     *,
     split: TaskSplit = "train",
     tok: Tokenizer | None = None,
     context_budget: int = 0,
+    train_easy: bool = False,
 ) -> ToolWorldState:
     """Construct a split-partitioned stateful 4-to-8 turn warehouse recovery tool world."""
     if not 4 <= turns <= 8:
         raise ValueError(f"Tool world turns must be in 4..8, got {turns}")
-    rng = _rng_for(f"tool_world_{turns}_{split}", seed)
+    if train_easy and split != "train":
+        raise ValueError("train_easy is only permitted on split='train'")
+    rng = _rng_for(f"tool_world_{turns}_{split}_easy" if train_easy else f"tool_world_{turns}_{split}", seed)
     warehouses_pool = ["west", "central", "east", "north", "south", "pacific"]
     sku = "SKU-100"
-    quantity = 4
-    unit_price = 8
+    quantity = 2 if train_easy else 4
+    unit_price = 5 if train_easy else 8
     primary = "west"
     backup = "east"
     extra_offline: tuple[str, ...] = ()
-    handling_fee = 10
-    ship_per_unit = 2
+    handling_fee = 5 if train_easy else 10
+    ship_per_unit = 1 if train_easy else 2
     tariff_fee = 0
     carrier_fee = 0
     canon = ""
@@ -981,16 +1232,24 @@ def make_tool_world(  # noqa: PLR0914
 
     for _ in range(256):
         sku = f"SKU-{rng.randint(100, 9999)}"
-        quantity = rng.randint(4, 25)
-        unit_price = rng.randint(8, 45)
+        if train_easy:
+            quantity = rng.randint(2, 9)
+            unit_price = rng.randint(3, 20)
+            handling_fee = rng.randint(5, 20)
+            ship_per_unit = rng.randint(1, 5)
+            tariff_fee = rng.randint(3, 12) if turns >= 6 else 0
+            carrier_fee = rng.randint(3, 10) if turns >= 7 else 0
+        else:
+            quantity = rng.randint(4, 25)
+            unit_price = rng.randint(8, 45)
+            handling_fee = rng.randint(10, 45)
+            ship_per_unit = rng.randint(2, 9)
+            tariff_fee = rng.randint(5, 25) if turns >= 6 else 0
+            carrier_fee = rng.randint(4, 20) if turns >= 7 else 0
         picked = rng.sample(warehouses_pool, 2 + n_extra_offline)
         primary = picked[0]
         extra_offline = tuple(picked[1 : 1 + n_extra_offline])
         backup = picked[-1]
-        handling_fee = rng.randint(10, 45)
-        ship_per_unit = rng.randint(2, 9)
-        tariff_fee = rng.randint(5, 25) if turns >= 6 else 0
-        carrier_fee = rng.randint(4, 20) if turns >= 7 else 0
         canon = f"tool:{turns}:{sku}:{quantity}:{unit_price}:{primary}:{backup}:{handling_fee}:{ship_per_unit}"
         if _split_bucket(canon) == split:
             break
@@ -1149,7 +1408,9 @@ def expected_next_call(world: ToolWorldState) -> tuple[str, dict[str, JsonValue]
     return None
 
 
-def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConversation:
+def make_tool_world_reference_conversation(
+    world: ToolWorldState, *, trace_style: TraceStyle = "compact"
+) -> ChatConversation:
     """Build a complete verified multi-call + final-JSON recovery trajectory using `advance`."""
     seq = world.required_call_sequence()
     task = _world_to_task(world, seq)
@@ -1162,33 +1423,49 @@ def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConvers
         turns.append(tool_turn)
     item_cost = world.quantity * world.unit_price
     ship_cost = world.quantity * world.shipping_per_unit
-    cur_total = item_cost + ship_cost
-    think_steps: list[str] = [
-        f"Online warehouse: {world.backup_warehouse}. Items: {_decompose_product(world.quantity, world.unit_price)}.",
-        f"Add shipping {ship_cost}: {_decompose_add(item_cost, ship_cost)}.",
-    ]
-    next_total = cur_total + world.backup_handling_fee
-    think_steps.append(
-        f"Add handling {world.backup_handling_fee} (once): {_decompose_add(cur_total, world.backup_handling_fee)}."
-    )
-    cur_total = next_total
-    if world.tariff_fee > 0:
-        next_total = cur_total + world.tariff_fee
-        think_steps.append(f"Add tariff {world.tariff_fee}: {_decompose_add(cur_total, world.tariff_fee)}.")
-        cur_total = next_total
-    if world.carrier_fee > 0:
-        next_total = cur_total + world.carrier_fee
-        think_steps.append(f"Add carrier {world.carrier_fee}: {_decompose_add(cur_total, world.carrier_fee)}.")
-        cur_total = next_total
     cmp_op = "<=" if world.within_budget else ">"
-    think_steps.append(
-        f"Total = {cur_total}. Compare {cur_total} {cmp_op} {world.budget_limit} -> "
-        + f"within_budget = {'true' if world.within_budget else 'false'}."
-    )
+    if trace_style == "verbose":
+        cur_total = item_cost + ship_cost
+        think_steps: list[str] = [
+            f"Online warehouse: {world.backup_warehouse}. Items: {_decompose_product(world.quantity, world.unit_price)}.",
+            f"Add shipping {ship_cost}: {_decompose_add(item_cost, ship_cost)}.",
+        ]
+        next_total = cur_total + world.backup_handling_fee
+        think_steps.append(
+            f"Add handling {world.backup_handling_fee} (once): {_decompose_add(cur_total, world.backup_handling_fee)}."
+        )
+        cur_total = next_total
+        if world.tariff_fee > 0:
+            next_total = cur_total + world.tariff_fee
+            think_steps.append(f"Add tariff {world.tariff_fee}: {_decompose_add(cur_total, world.tariff_fee)}.")
+            cur_total = next_total
+        if world.carrier_fee > 0:
+            next_total = cur_total + world.carrier_fee
+            think_steps.append(f"Add carrier {world.carrier_fee}: {_decompose_add(cur_total, world.carrier_fee)}.")
+            cur_total = next_total
+        think_steps.append(
+            f"Total = {cur_total}. Compare {cur_total} {cmp_op} {world.budget_limit} -> "
+            + f"within_budget = {'true' if world.within_budget else 'false'}."
+        )
+        think_str = " ".join(think_steps)
+    else:
+        sum_terms = [item_cost, ship_cost, world.backup_handling_fee]
+        if world.tariff_fee > 0:
+            sum_terms.append(world.tariff_fee)
+        if world.carrier_fee > 0:
+            sum_terms.append(world.carrier_fee)
+        sum_expr = " + ".join(str(x) for x in sum_terms)
+        think_str = (
+            f"Online warehouse: {world.backup_warehouse}.\n"
+            f"Items: {_compact_product(world.quantity, world.unit_price)}.\n"
+            f"Total = {sum_expr} = {world.expected_final_total}. "
+            f"{world.expected_final_total} {cmp_op} {world.budget_limit} -> "
+            f"within_budget = {'true' if world.within_budget else 'false'}."
+        )
     turns.append(
         ChatTurn(
             role="assistant",
-            think=" ".join(think_steps),
+            think=think_str,
             content=json.dumps(
                 {
                     "total_cost": world.expected_final_total,
@@ -2283,124 +2560,381 @@ def _build_broad_code_family(  # noqa: PLR0912, PLR0914, PLR0915
         cases = [_jcase([cast("JsonValue", a), t], e) for a, t, e in bs_cases]
         return "debugging", fn_name, prompt, golden, wrong, cases
 
-    # family == 11: Debugging / bug-fix: init-to-zero bug on max drop (negative values) or max gain (positive values).
-    floor_val = p1 % 80
-    mult = 1 + (p2 % 20)
-    is_gain = (p1 // 80) % 2 == 1
-    if is_gain:
-        fn_name = "max_gain"
+    if family == 11:
+        # Debugging / bug-fix: init-to-zero bug on max drop (negative values) or max gain (positive values).
+        floor_val = p1 % 80
+        mult = 1 + (p2 % 20)
+        is_gain = (p1 // 80) % 2 == 1
+        if is_gain:
+            fn_name = "max_gain"
+            wrong = (
+                f"def {fn_name}(nums: list[int]) -> int:\n"
+                f"    low = 0\n"
+                f"    best = {floor_val}\n"
+                f"    for x in nums:\n"
+                f"        if x < low:\n"
+                f"            low = x\n"
+                f"        elif (x - low) * {mult} > best:\n"
+                f"            best = (x - low) * {mult}\n"
+                f"    return best\n"
+            )
+            golden = (
+                f"def {fn_name}(nums: list[int]) -> int:\n"
+                f"    if not nums:\n"
+                f"        return {floor_val}\n"
+                f"    low = nums[0]\n"
+                f"    best = {floor_val}\n"
+                f"    for x in nums[1:]:\n"
+                f"        if x < low:\n"
+                f"            low = x\n"
+                f"        elif (x - low) * {mult} > best:\n"
+                f"            best = (x - low) * {mult}\n"
+                f"    return best\n"
+            )
+            prompt = (
+                f"Fix the bug in the Python function below so `{fn_name}(nums: list[int]) -> int` returns "
+                f"`max({floor_val}, max_{{i < j}} (nums[j] - nums[i]) * {mult})` even when all numbers are positive.\n\n"
+                f"```python\n{wrong}```"
+            )
+
+            def _g11_gain(xs: list[int]) -> int:
+                if not xs:
+                    return floor_val
+                low = xs[0]
+                best = floor_val
+                for x in xs[1:]:
+                    if x < low:
+                        low = x
+                    elif (x - low) * mult > best:
+                        best = (x - low) * mult
+                return best
+
+            off = 5 + ((p2 // 20) % 10)
+            gain_span = floor_val + 4
+            mg_inputs = [
+                [],
+                [off],
+                [off, off + 2, off + gain_span],
+                [off + 10, off + 3, off + 9, off + 2],
+                [-4, 2, 10 + floor_val, 3],
+            ]
+            cases = [_jcase([cast("JsonValue", xs)], _g11_gain(xs)) for xs in mg_inputs]
+            return "debugging", fn_name, prompt, golden, wrong, cases
+
+        fn_name = "max_drop"
         wrong = (
             f"def {fn_name}(nums: list[int]) -> int:\n"
-            f"    low = 0\n"
+            f"    peak = 0\n"
             f"    best = {floor_val}\n"
             f"    for x in nums:\n"
-            f"        if x < low:\n"
-            f"            low = x\n"
-            f"        elif (x - low) * {mult} > best:\n"
-            f"            best = (x - low) * {mult}\n"
+            f"        if x > peak:\n"
+            f"            peak = x\n"
+            f"        elif (peak - x) * {mult} > best:\n"
+            f"            best = (peak - x) * {mult}\n"
             f"    return best\n"
         )
         golden = (
             f"def {fn_name}(nums: list[int]) -> int:\n"
             f"    if not nums:\n"
             f"        return {floor_val}\n"
-            f"    low = nums[0]\n"
+            f"    peak = nums[0]\n"
             f"    best = {floor_val}\n"
             f"    for x in nums[1:]:\n"
-            f"        if x < low:\n"
-            f"            low = x\n"
-            f"        elif (x - low) * {mult} > best:\n"
-            f"            best = (x - low) * {mult}\n"
+            f"        if x > peak:\n"
+            f"            peak = x\n"
+            f"        elif (peak - x) * {mult} > best:\n"
+            f"            best = (peak - x) * {mult}\n"
             f"    return best\n"
         )
         prompt = (
             f"Fix the bug in the Python function below so `{fn_name}(nums: list[int]) -> int` returns "
-            f"`max({floor_val}, max_{{i < j}} (nums[j] - nums[i]) * {mult})` even when all numbers are positive.\n\n"
+            f"`max({floor_val}, max_{{i < j}} (nums[i] - nums[j]) * {mult})` even when all numbers are negative.\n\n"
             f"```python\n{wrong}```"
         )
 
-        def _g11_gain(xs: list[int]) -> int:
+        def _g11_drop(xs: list[int]) -> int:
             if not xs:
                 return floor_val
-            low = xs[0]
+            peak = xs[0]
             best = floor_val
             for x in xs[1:]:
-                if x < low:
-                    low = x
-                elif (x - low) * mult > best:
-                    best = (x - low) * mult
+                if x > peak:
+                    peak = x
+                elif (peak - x) * mult > best:
+                    best = (peak - x) * mult
             return best
 
         off = 5 + ((p2 // 20) % 10)
-        gain_span = floor_val + 4
-        mg_inputs = [
+        drop_span = floor_val + 4
+        md_inputs = [
             [],
-            [off],
-            [off, off + 2, off + gain_span],
-            [off + 10, off + 3, off + 9, off + 2],
-            [-4, 2, 10 + floor_val, 3],
+            [-off],
+            [-off, -off - drop_span, -off - 2],
+            [-10 - floor_val, -2, -9 - floor_val, -1],
+            [4, 10 + floor_val, 3, 8],
         ]
-        cases = [_jcase([cast("JsonValue", xs)], _g11_gain(xs)) for xs in mg_inputs]
+        cases = [_jcase([cast("JsonValue", xs)], _g11_drop(xs)) for xs in md_inputs]
         return "debugging", fn_name, prompt, golden, wrong, cases
 
-    fn_name = "max_drop"
-    wrong = (
-        f"def {fn_name}(nums: list[int]) -> int:\n"
-        f"    peak = 0\n"
-        f"    best = {floor_val}\n"
-        f"    for x in nums:\n"
-        f"        if x > peak:\n"
-        f"            peak = x\n"
-        f"        elif (peak - x) * {mult} > best:\n"
-        f"            best = (peak - x) * {mult}\n"
-        f"    return best\n"
-    )
+    if family == 12:
+        # Strings: run-length encoding filtered by minimum run length (tests flush-at-end boundary).
+        min_run = 1 + (p1 % 2)
+        fn_name = "rle_runs"
+        golden = (
+            f"def {fn_name}(s: str) -> list[list[object]]:\n"
+            f"    if not s:\n"
+            f"        return []\n"
+            f"    out: list[list[object]] = []\n"
+            f"    cur, cnt = s[0], 1\n"
+            f"    for ch in s[1:]:\n"
+            f"        if ch == cur:\n"
+            f"            cnt += 1\n"
+            f"        else:\n"
+            f"            if cnt >= {min_run}:\n"
+            f"                out.append([cur, cnt])\n"
+            f"            cur, cnt = ch, 1\n"
+            f"    if cnt >= {min_run}:\n"
+            f"        out.append([cur, cnt])\n"
+            f"    return out\n"
+        )
+        wrong = (
+            f"def {fn_name}(s: str) -> list[list[object]]:\n"
+            f"    if not s:\n"
+            f"        return []\n"
+            f"    out: list[list[object]] = []\n"
+            f"    cur, cnt = s[0], 1\n"
+            f"    for ch in s[1:]:\n"
+            f"        if ch == cur:\n"
+            f"            cnt += 1\n"
+            f"        else:\n"
+            f"            if cnt >= {min_run}:\n"
+            f"                out.append([cur, cnt])\n"
+            f"            cur, cnt = ch, 1\n"
+            f"    return out\n"
+        )
+        c_a = chr(ord("a") + (p2 % 10))
+        c_b = chr(ord("k") + ((p2 // 10) % 10))
+        c_c = chr(ord("u") + ((p2 // 100) % 6))
+        prompt = (
+            f"Write a Python function `{fn_name}(s: str) -> list[list[object]]` that run-length encodes "
+            f"consecutive identical characters in `s` as `[char, count]` pairs, keeping only runs with "
+            f"`count >= {min_run}` (return `[]` for empty `s`)."
+        )
+
+        def _g12(s: str) -> list[JsonValue]:
+            if not s:
+                return []
+            out: list[JsonValue] = []
+            cur, cnt = s[0], 1
+            for ch in s[1:]:
+                if ch == cur:
+                    cnt += 1
+                else:
+                    if cnt >= min_run:
+                        out.append([cur, cnt])
+                    cur, cnt = ch, 1
+            if cnt >= min_run:
+                out.append([cur, cnt])
+            return out
+
+        rle_inputs = ["", c_a, c_a * 3 + c_b + c_c * 2, c_b * 2 + c_a * 4]
+        cases = [_jcase([s], _g12(s)) for s in rle_inputs]
+        return "strings", fn_name, prompt, golden, wrong, cases
+
+    if family == 13:
+        # Dicts/aggregation: filter `(key, val)` pairs by `val >= min_val`, sum per key, return sorted `[key, total]`.
+        min_val = (p1 % 15) - 3
+        fn_name = "sum_by_key"
+        golden = (
+            f"def {fn_name}(pairs: list[list[object]]) -> list[list[object]]:\n"
+            f"    totals: dict[str, int] = {{}}\n"
+            f"    for k, v in pairs:\n"
+            f"        if v >= {min_val}:\n"
+            f"            totals[k] = totals.get(k, 0) + v\n"
+            f"    return [[k, totals[k]] for k in sorted(totals)]\n"
+        )
+        wrong = golden.replace(f"if v >= {min_val}:", f"if v > {min_val}:")
+        k1 = f"k{p2 % 7}"
+        k2 = f"m{(p2 // 7) % 7}"
+        k3 = f"a{(p2 // 49) % 7}"
+        prompt = (
+            f"Write a Python function `{fn_name}(pairs: list[list[object]]) -> list[list[object]]` that "
+            f"takes `[key, value]` pairs, keeps entries with `value >= {min_val}`, sums values per key, "
+            f"and returns `[[key, total], ...]` sorted alphabetically by `key`."
+        )
+
+        def _g13(pairs: list[list[JsonValue]]) -> list[JsonValue]:
+            totals: dict[str, int] = {}
+            for pair in pairs:
+                k = str(pair[0])
+                v = int(str(pair[1]))
+                if v >= min_val:
+                    totals[k] = totals.get(k, 0) + v
+            return [[k, totals[k]] for k in sorted(totals)]
+
+        agg_inputs: list[list[list[JsonValue]]] = [
+            [],
+            [[k1, min_val], [k1, min_val + 4], [k2, min_val - 1], [k3, min_val + 2]],
+            [[k2, min_val], [k3, min_val], [k2, min_val + 3]],
+        ]
+        cases = [_jcase([cast("JsonValue", inp)], _g13(inp)) for inp in agg_inputs]
+        return "dicts", fn_name, prompt, golden, wrong, cases
+
+    if family == 14:
+        # Sorting & intervals: merge overlapping closed intervals (or within `gap`).
+        gap = p1 % 2
+        fn_name = "merge_spans"
+        golden = (
+            f"def {fn_name}(intervals: list[list[int]]) -> list[list[int]]:\n"
+            f"    if not intervals:\n"
+            f"        return []\n"
+            f"    ordered = sorted(intervals)\n"
+            f"    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]\n"
+            f"    for lo, hi in ordered[1:]:\n"
+            f"        if lo <= merged[-1][1] + {gap}:\n"
+            f"            if hi > merged[-1][1]:\n"
+            f"                merged[-1][1] = hi\n"
+            f"        else:\n"
+            f"            merged.append([lo, hi])\n"
+            f"    return merged\n"
+        )
+        wrong = golden.replace(
+            "            if hi > merged[-1][1]:\n                merged[-1][1] = hi\n",
+            "            merged[-1][1] = hi\n",
+        )
+        b0 = (p2 % 11) - 4
+        gap_desc = "overlapping or adjacent (within 1)" if gap == 1 else "overlapping"
+        prompt = (
+            f"Write a Python function `{fn_name}(intervals: list[list[int]]) -> list[list[int]]` that "
+            f"merges all {gap_desc} closed integer intervals `[start, end]` and returns the merged list "
+            "sorted by start."
+        )
+
+        def _g14(intervals: list[list[int]]) -> list[JsonValue]:
+            if not intervals:
+                return []
+            ordered = sorted(intervals)
+            merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+            for lo, hi in ordered[1:]:
+                if lo <= merged[-1][1] + gap:
+                    merged[-1][1] = max(merged[-1][1], hi)
+                else:
+                    merged.append([lo, hi])
+            return [cast("JsonValue", m) for m in merged]
+
+        iv_inputs = [
+            [],
+            [[b0, b0 + 2]],
+            [[b0 + 5, b0 + 7], [b0, b0 + 10], [b0 + 2, b0 + 4]],
+            [[b0 + 12, b0 + 15], [b0, b0 + 3], [b0 + 4, b0 + 6]],
+        ]
+        cases = [_jcase([cast("JsonValue", iv)], _g14(iv)) for iv in iv_inputs]
+        return "sorting_dedup", fn_name, prompt, golden, wrong, cases
+
+    if family == 15:
+        # Dynamic programming: count ordered ways to reach `n` using steps `(1, 2, big_step)`.
+        big_step = 3 + (p1 % 2)
+        fn_name = "count_step_ways"
+        golden = (
+            f"def {fn_name}(n: int) -> int:\n"
+            f"    if n < 0:\n"
+            f"        return 0\n"
+            f"    dp = [0] * (n + 1)\n"
+            f"    dp[0] = 1\n"
+            f"    for i in range(1, n + 1):\n"
+            f"        for s in (1, 2, {big_step}):\n"
+            f"            if i >= s:\n"
+            f"                dp[i] += dp[i - s]\n"
+            f"    return dp[n]\n"
+        )
+        wrong = golden.replace(f"for s in (1, 2, {big_step}):", "for s in (1, 2):")
+        prompt = (
+            f"Write a Python function `{fn_name}(n: int) -> int` that returns the number of ordered ways "
+            f"to climb `n` steps taking `1`, `2`, or `{big_step}` steps at a time (`0` for `n < 0`, `1` for `n == 0`)."
+        )
+
+        def _g15(n: int) -> int:
+            if n < 0:
+                return 0
+            dp = [0] * (n + 1)
+            dp[0] = 1
+            for i in range(1, n + 1):
+                for s in (1, 2, big_step):
+                    if i >= s:
+                        dp[i] += dp[i - s]
+            return dp[n]
+
+        extra_n = 5 + (p2 % 5)
+        cases = [_jcase([n], _g15(n)) for n in (-1, 0, 1, 2, big_step, extra_n)]
+        return "dp_recursion", fn_name, prompt, golden, wrong, cases
+
+    if family == 16:
+        # Multi-function: cooperating helper `digit_sum` + main aggregator `sum_digit_div`.
+        # Skip divisors 3 and 9 where `x % d == 0` is mathematically equivalent to `digit_sum(x) % d == 0`.
+        divisor = (2, 4, 5, 7)[p1 % 4]
+        fn_name = "sum_digit_div"
+        golden = (
+            "def _digit_sum(x: int) -> int:\n"
+            "    total = 0\n"
+            "    x = abs(x)\n"
+            "    while x > 0:\n"
+            "        total += x % 10\n"
+            "        x //= 10\n"
+            "    return total\n\n"
+            f"def {fn_name}(nums: list[int]) -> int:\n"
+            f"    return sum(x for x in nums if x > 0 and _digit_sum(x) % {divisor} == 0)\n"
+        )
+        wrong = f"def {fn_name}(nums: list[int]) -> int:\n    return sum(x for x in nums if x > 0 and x % {divisor} == 0)\n"
+        prompt = (
+            f"Write a Python function `{fn_name}(nums: list[int]) -> int` (using a helper function for digit sums) "
+            f"that returns the sum of all strictly positive integers `x` in `nums` whose decimal digit sum is "
+            f"divisible by `{divisor}`."
+        )
+
+        def _g16(xs: list[int]) -> int:
+            return sum(x for x in xs if x > 0 and sum(int(ch) for ch in str(x)) % divisor == 0)
+
+        # Include a number whose digit sum is divisible by `divisor` while `x % divisor != 0` (e.g. 10 + (divisor - 1)).
+        probe_a = 10 + (divisor - 1)
+        probe_b = 20 + ((2 * divisor - 2) % 10)
+        shift = (p2 % 5) * 10
+        mf_inputs = [[], [-12, 0, divisor], [probe_a, probe_b, divisor * 10 + 1, 100 + shift]]
+        cases = [_jcase([cast("JsonValue", xs)], _g16(xs)) for xs in mf_inputs]
+        return "multi_function", fn_name, prompt, golden, wrong, cases
+
+    # family == 17: Boundary loops — second-largest DISTINCT integer (dedup + negatives + short list).
+    default_val = -(1 + (p1 % 50))
+    fn_name = "second_largest"
     golden = (
         f"def {fn_name}(nums: list[int]) -> int:\n"
-        f"    if not nums:\n"
-        f"        return {floor_val}\n"
-        f"    peak = nums[0]\n"
-        f"    best = {floor_val}\n"
-        f"    for x in nums[1:]:\n"
-        f"        if x > peak:\n"
-        f"            peak = x\n"
-        f"        elif (peak - x) * {mult} > best:\n"
-        f"            best = (peak - x) * {mult}\n"
-        f"    return best\n"
+        f"    uniq = sorted(set(nums))\n"
+        f"    if len(uniq) < 2:\n"
+        f"        return {default_val}\n"
+        f"    return uniq[-2]\n"
+    )
+    wrong = (
+        f"def {fn_name}(nums: list[int]) -> int:\n"
+        f"    if len(nums) < 2:\n"
+        f"        return {default_val}\n"
+        f"    return sorted(nums)[-2]\n"
     )
     prompt = (
-        f"Fix the bug in the Python function below so `{fn_name}(nums: list[int]) -> int` returns "
-        f"`max({floor_val}, max_{{i < j}} (nums[i] - nums[j]) * {mult})` even when all numbers are negative.\n\n"
-        f"```python\n{wrong}```"
+        f"Write a Python function `{fn_name}(nums: list[int]) -> int` that returns the second-largest "
+        f"distinct integer in `nums`, or `{default_val}` if `nums` has fewer than 2 distinct values."
     )
 
-    def _g11_drop(xs: list[int]) -> int:
-        if not xs:
-            return floor_val
-        peak = xs[0]
-        best = floor_val
-        for x in xs[1:]:
-            if x > peak:
-                peak = x
-            elif (peak - x) * mult > best:
-                best = (peak - x) * mult
-        return best
+    def _g17(xs: list[int]) -> int:
+        u = sorted(set(xs))
+        return default_val if len(u) < 2 else u[-2]
 
-    off = 5 + ((p2 // 20) % 10)
-    drop_span = floor_val + 4
-    md_inputs = [
-        [],
-        [-off],
-        [-off, -off - drop_span, -off - 2],
-        [-10 - floor_val, -2, -9 - floor_val, -1],
-        [4, 10 + floor_val, 3, 8],
-    ]
-    cases = [_jcase([cast("JsonValue", xs)], _g11_drop(xs)) for xs in md_inputs]
-    return "debugging", fn_name, prompt, golden, wrong, cases
+    b = (p2 % 20) - 8
+    sl_inputs = [[], [b], [b, b, b], [b, b + 5, b + 5, b + 2], [-20, -3, -3, -9]]
+    cases = [_jcase([cast("JsonValue", xs)], _g17(xs)) for xs in sl_inputs]
+    return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
 
 def make_broad_code(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0914
-    """Generate a diverse split-partitioned Python coding task across 6 categories with unit tests."""
+    """Generate a diverse split-partitioned Python coding task across 8 categories (18 families) with unit tests."""
     rng = _rng_for(f"broad_code_{split}", seed)
     category = ""
     fn_name = ""
@@ -2410,7 +2944,7 @@ def make_broad_code(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: 
     cases: list[JsonValue] = []
     canon = ""
     for _ in range(512):
-        family = rng.randrange(12)
+        family = rng.randrange(18)
         p1 = rng.randint(0, 9999)
         p2 = rng.randint(0, 9999)
         category, fn_name, prompt, golden, wrong, cases = _build_broad_code_family(family, p1, p2, rng)
@@ -2563,37 +3097,153 @@ def _build_python_tool_family(  # noqa: PLR0914
         buggy = golden.replace("    d = 2\n", "    d = 0\n", 1)
         return "prime_divisors", prompt, ans, golden, buggy, "ZeroDivisionError: division by zero"
 
-    # family == 3: string_transform
-    length = rng.randint(18, 30)
-    alpha = "abcdefghijklmnopqrstuvwxyz"
-    keep_str, keep_desc = rng.choice(_PYTOOL_KEEP_SETS)
-    keep_set = set(keep_str)
-    text = "".join(rng.choice(alpha) for _ in range(length))
-    while not any(ch in keep_set for ch in text):
+    if family == 3:
+        length = rng.randint(18, 30)
+        alpha = "abcdefghijklmnopqrstuvwxyz"
+        keep_str, keep_desc = rng.choice(_PYTOOL_KEEP_SETS)
+        keep_set = set(keep_str)
         text = "".join(rng.choice(alpha) for _ in range(length))
-    ans = sum((idx + 1) * (ord(ch) - 96) for idx, ch in enumerate(text) if ch in keep_set)
+        while not any(ch in keep_set for ch in text):
+            text = "".join(rng.choice(alpha) for _ in range(length))
+        ans = sum((idx + 1) * (ord(ch) - 96) for idx, ch in enumerate(text) if ch in keep_set)
+        prompt = (
+            f"For the lowercase string `{text}`, compute the weighted checksum "
+            f"`sum((idx + 1) * (ord(ch) - 96))` using 0-based index `idx` over characters that are {keep_desc}. "
+            "Use the `run_python` tool and write the final integer inside \\boxed{...}."
+        )
+        golden = (
+            f"s = {text!r}\n"
+            f"keep = set({keep_str!r})\n"
+            "print(sum((i + 1) * (ord(c) - 96) for i, c in enumerate(s) if c in keep))\n"
+        )
+        buggy = (
+            f"s = {text!r}\n"
+            f"keep = set({keep_str!r})\n"
+            "print(sum((i + 1) * (ord(c) - 'a') for i, c in enumerate(s) if c in keep))\n"
+        )
+        return (
+            "string_transform",
+            prompt,
+            ans,
+            golden,
+            buggy,
+            "TypeError: unsupported operand type(s) for -: 'int' and 'str'",
+        )
+
+    if family == 4:
+        # Translate a multi-step word problem into executable Python calculations.
+        boxes = rng.randint(14, 65)
+        per_box = rng.randint(12, 48)
+        unit_cost = rng.randint(7, 35)
+        sold = rng.randint(40, boxes * per_box - 25)
+        sell_price = unit_cost + rng.randint(4, 19)
+        overhead = rng.randint(120, 650)
+        ans = sold * sell_price - (boxes * per_box * unit_cost + overhead)
+        prompt = (
+            f"A distributor buys {boxes} boxes containing {per_box} parts each at ${unit_cost} per part, "
+            f"plus ${overhead} in shipping overhead. It sells {sold} parts at ${sell_price} each. "
+            "What is the net profit (revenue minus total cost, in dollars)? "
+            "Use the `run_python` tool and place the final integer inside \\boxed{...}."
+        )
+        golden = (
+            f"cost = {boxes} * {per_box} * {unit_cost} + {overhead}\n"
+            f"rev = {sold} * {sell_price}\n"
+            "print(rev - cost)\n"
+        )
+        buggy = (
+            f"cost = {boxes} * {per_box} * {unit_cost} + {overhead}\n"
+            f"rev = {sold} * {sell_price}\n"
+            "print(revenue - cost)\n"
+        )
+        return "word_problem_py", prompt, ans, golden, buggy, "NameError: name 'revenue' is not defined"
+
+    if family == 5:
+        # Structured JSON-like record filtering and aggregation.
+        depts = ("ops", "eng", "sales")
+        target_dept = rng.choice(depts)
+        recs = [
+            {
+                "dept": rng.choice(depts),
+                "active": rng.random() < 0.7,
+                "units": rng.randint(5, 45),
+                "rate": rng.randint(12, 95),
+            }
+            for _ in range(7)
+        ]
+        recs[0]["dept"] = target_dept
+        recs[0]["active"] = True
+        ans = sum(int(r["units"]) * int(r["rate"]) for r in recs if r["dept"] == target_dept and r["active"])
+        recs_lit = repr(recs)
+        prompt = (
+            f"Given records `records = {recs_lit}`, compute the total `units * rate` across all records "
+            f"where `dept == {target_dept!r}` and `active` is `True`. "
+            "Use the `run_python` tool and place the final integer inside \\boxed{...}."
+        )
+        golden = (
+            f"records = {recs_lit}\n"
+            f"print(sum(r['units'] * r['rate'] for r in records if r['dept'] == {target_dept!r} and r['active']))\n"
+        )
+        buggy = (
+            f"records = {recs_lit}\n"
+            f"print(sum(r['unit'] * r['rate'] for r in records if r['dept'] == {target_dept!r} and r['active']))\n"
+        )
+        return "structured_records_py", prompt, ans, golden, buggy, "KeyError: 'unit'"
+
+    if family == 6:
+        # Debugging a buggy snippet supplied in the user prompt and running the corrected version.
+        lo = rng.randint(10, 45)
+        hi = lo + rng.randint(35, 95)
+        mod = rng.randint(3, 9)
+        # Ensure `hi` satisfies `i % mod == rem` so omitting `hi` always changes the answer by `hi * hi`.
+        rem = hi % mod
+        ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
+        shown_bug = (
+            "total = 0\n"
+            f"for i in range({lo}, {hi}):\n"
+            f"    if i % {mod} == {rem}:\n"
+            "        total += i * i\n"
+            "print(total)\n"
+        )
+        prompt = (
+            f"The snippet below is meant to compute `sum(i * i for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
+            "inclusive of both endpoints, but has an off-by-one bug:\n"
+            f"```python\n{shown_bug}```\n"
+            "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
+        )
+        golden = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1)")
+        buggy = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1, 0)")
+        return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
+
+    # family == 7: Calculator-assisted grounding over active vs superseded records (separate augmented track).
+    lead = rng.choice(_GROUNDED_NAMES)
+    distractor_lead = rng.choice([n for n in _GROUNDED_NAMES if n != lead])
+    project = rng.choice(_GROUNDED_PROJECTS)
+    city_a, city_b = rng.sample(_GROUNDED_CITIES, 2)
+    units = rng.randint(14, 65)
+    active_cost = rng.randint(145, 985)
+    foil_cost = rng.randint(145, 985)
+    while foil_cost == active_cost:
+        foil_cost = rng.randint(145, 985)
+    surcharge = rng.randint(25, 350)
+    ans = units * active_cost + surcharge
     prompt = (
-        f"For the lowercase string `{text}`, compute the weighted checksum "
-        f"`sum((idx + 1) * (ord(ch) - 96))` using 0-based index `idx` over characters that are {keep_desc}. "
-        "Use the `run_python` tool and write the final integer inside \\boxed{...}."
+        f"[DOC-11] Legacy memo: Project {project} previously listed {distractor_lead} at hub {city_b} "
+        f"with deprecated unit cost {foil_cost} credits (superseded).\n"
+        f"[DOC-17] Project {project} is assigned to lead {lead} at hub {city_a} with {units} authorized units.\n"
+        f"[DOC-23] Active unit cost for Project {project} at hub {city_a} is {active_cost} credits, "
+        f"with a flat hub surcharge of {surcharge} credits.\n\n"
+        f"Using only the active records above, use the `run_python` tool to compute "
+        f"`units * unit_cost + surcharge` for Project {project} at hub {city_a}, and write the final integer inside \\boxed{{...}}."
     )
-    golden = (
-        f"s = {text!r}\n"
-        f"keep = set({keep_str!r})\n"
-        "print(sum((i + 1) * (ord(c) - 96) for i, c in enumerate(s) if c in keep))\n"
-    )
-    buggy = (
-        f"s = {text!r}\n"
-        f"keep = set({keep_str!r})\n"
-        "print(sum((i + 1) * (ord(c) - 'a') for i, c in enumerate(s) if c in keep))\n"
-    )
+    golden = f"print({units} * {active_cost} + {surcharge})\n"
+    buggy = f"print({units} * {str(active_cost)!r} + {surcharge})\n"
     return (
-        "string_transform",
+        "grounded_records_py",
         prompt,
         ans,
         golden,
         buggy,
-        "TypeError: unsupported operand type(s) for -: 'int' and 'str'",
+        'TypeError: can only concatenate str (not "int") to str',
     )
 
 
@@ -2621,6 +3271,14 @@ def _family_error_diagnosis(family_name: str, err: str) -> str:
         )
     if family_name == "prime_divisors":
         return f"The sandbox raised {err}. Trial division must start at `d = 2` instead of `0`, so I will fix `d = 2` and re-run."
+    if family_name == "word_problem_py":
+        return f"The sandbox raised {err}. I will use the defined variable `rev` and re-run."
+    if family_name == "structured_records_py":
+        return f"The sandbox raised {err}. The record key is `'units'`, not `'unit'`, so I will fix it and re-run."
+    if family_name == "debug_snippet_py":
+        return f"The sandbox raised {err}. `range` step cannot be 0, so I will remove the step argument and re-run."
+    if family_name == "grounded_records_py":
+        return f"The sandbox raised {err}. Unit cost must be an integer rather than a string, so I will fix it and re-run."
     return f"The sandbox raised {err}. `ord(c)` is an integer, so I will subtract `96` instead of `'a'` and re-run."
 
 
@@ -2671,7 +3329,7 @@ def make_python_tool_task(  # noqa: PLR0914
     buggy_err = ""
     canon = ""
     for _ in range(512):
-        fam = rng.randrange(4)
+        fam = rng.randrange(8)
         family_name, prompt, ans, golden, buggy, buggy_err = _build_python_tool_family(fam, rng)
         p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
         canon = f"pytool:{family_name}:{p_digest}"

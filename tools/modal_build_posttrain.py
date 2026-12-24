@@ -73,6 +73,7 @@ from aro.data.posttrain_tasks import (
     make_unique_broad_code_panel,
     make_unique_math_panel,
     make_unique_python_tool_panel,
+    make_word_problem,
     task_prompt_fingerprint,
 )
 from aro.data.scaling_corpus import (
@@ -93,6 +94,7 @@ if TYPE_CHECKING:
 
     from aro.data.posttrain_data import PostTrainManifest
     from aro.data.posttrain_sources import PreferencePair
+    from aro.data.posttrain_tasks import ArithmeticDifficulty
 
     class _ParquetBatchProto(Protocol):
         def to_pylist(self) -> list[dict[str, object]]: ...
@@ -245,7 +247,7 @@ SFT_BUILD_PROFILES: dict[SftProfileName, SftBuildProfile] = {
             "tools": 0.038,
             "grounded": 0.022,
         },
-        local_python_tool_share=0.010,
+        local_python_tool_share=0.015,
         magicoder_python_share=0.015,
         magicoder_non_python_share=0.080,
         local_scored_min=0.0,
@@ -726,7 +728,7 @@ def _make_local_pref_candidate(  # noqa: PLR0914
             separators=(",", ":"),
         )
         wrong_think_g = (
-            chosen.think.replace(f"Total = {exp_val}.", f"Total = {wrong_val}.")
+            chosen.think.replace(f"= {exp_val}.", f"= {wrong_val}.")
             if chosen.think is not None
             else None
         )
@@ -940,6 +942,12 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     )
     wh_tool_target = max(0, target_scored_tokens - py_tool_target) if domain == "tools" else 0
     wh_tool_scored_acc = 0
+    wp_math_target = round(target_scored_tokens * 0.40) if domain == "math" else 0
+    arith_math_target = max(0, target_scored_tokens - wp_math_target) if domain == "math" else 0
+    wp_math_scored_acc = 0
+    arith_math_scored_acc = 0
+    wp_math_idx = 0
+    arith_math_idx = 0
     seen_math_canons: set[str] = set()
     example_cap = max_examples if max_examples is not None else max(target_scored_tokens // 4, 256)
     max_attempts = max(example_cap * 4, target_scored_tokens // 4, 256)
@@ -960,15 +968,35 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_chat"
         elif domain == "math":
-            tsk = make_math(seed + seed_base + idx, level=(idx % 3) + 1, request_think=(idx % 4 == 3), split="train")
+            want_wp = wp_math_scored_acc < wp_math_target and (
+                arith_math_scored_acc >= arith_math_target
+                or (wp_math_scored_acc * 3 <= arith_math_scored_acc * 2)
+            )
+            if want_wp:
+                wp_diff: Literal["c1", "c2", "c3"] = ("c1", "c2", "c3")[wp_math_idx % 3]
+                tsk = make_word_problem(seed + seed_base + 200_000 + wp_math_idx, split="train", difficulty=wp_diff)
+                wp_math_idx += 1
+                src = "local_math_word"
+            else:
+                # Curriculum C0-C3 over compact 2-4 equality arithmetic with balanced reducible/irreducible L2.
+                arith_diff: ArithmeticDifficulty = ("c0", "c1", "c2", "c3")[(arith_math_idx // 3) % 4]
+                tsk = make_math(
+                    seed + seed_base + arith_math_idx,
+                    level=(arith_math_idx % 3) + 1,
+                    request_think=(arith_math_idx % 4 == 3),
+                    split="train",
+                    difficulty=arith_diff,
+                )
+                arith_math_idx += 1
+                src = "local_math"
             math_canon = str(tsk.private_key["canonical_key"])
             if math_canon in seen_math_canons:
                 continue
             conv = tsk.reference_conversation
-            row_id, group_id, src = tsk.task_id, tsk.group_id, "local_math"
+            row_id, group_id = tsk.task_id, tsk.group_id
         elif domain == "code":
             code_lang = "python"
-            if idx % 2 == 0:
+            if idx % 4 == 0:
                 tsk = make_code(seed + seed_base + idx, language="python", split="train")
             else:
                 tsk = make_broad_code(seed + seed_base + 50_000 + idx, split="train")
@@ -976,7 +1004,7 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_code"
         elif domain == "tools":
             want_py = py_tool_scored_acc < py_tool_target and (
-                wh_tool_scored_acc >= wh_tool_target or idx % 4 == 3
+                wh_tool_scored_acc >= wh_tool_target or idx % 3 == 2
             )
             if want_py:
                 tsk = make_python_tool_task(seed + seed_base + 500_000 + idx, split="train")
@@ -991,13 +1019,21 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     split="train",
                     tok=tok if t_ctx > 0 else None,
                     context_budget=t_ctx,
+                    train_easy=(idx % 2 == 0),
                 )
                 conv = make_tool_world_reference_conversation(w)
                 row_id, group_id, src = w.world_id, w.world_id, "local_tools"
         else:
             g_var = _GROUNDED_TRAIN_VARIANTS[idx % len(_GROUNDED_TRAIN_VARIANTS)]
             budget = (256, 256, 4096, 7168)[(idx // len(_GROUNDED_TRAIN_VARIANTS)) % 4] if use_long else 256
-            tsk = make_grounded(seed + seed_base + idx, tok, budget, variant=g_var, split="train")
+            tsk = make_grounded(
+                seed + seed_base + idx,
+                tok,
+                budget,
+                variant=g_var,
+                split="train",
+                train_easy=(idx % 2 == 0 and g_var != "missing"),
+            )
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_grounded"
         if conv is None:
@@ -1041,6 +1077,10 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             py_tool_scored_acc += row_scored
         elif src == "local_tools":
             wh_tool_scored_acc += row_scored
+        elif src == "local_math_word":
+            wp_math_scored_acc += row_scored
+        elif src == "local_math":
+            arith_math_scored_acc += row_scored
     return rows, scored_acc
 
 
@@ -1639,11 +1679,18 @@ def _verify_reused_release(  # noqa: PLR0913
         raise ValueError(f"Existing build {verified.build_id!r} missing required build_receipt.json")
     old_rec = cast("dict[str, object]", json.loads(receipt_path.read_text(encoding="utf-8")))
     old_profile = str(old_rec.get("sft_profile", "balanced"))
-    if old_rec.get("tier") != tier or int(str(old_rec.get("seed", -1))) != seed or old_profile != sft_profile:
+    req_digest = resolve_sft_profile(sft_profile).digest()
+    old_digest = old_rec.get("sft_profile_digest")
+    if (
+        old_rec.get("tier") != tier
+        or int(str(old_rec.get("seed", -1))) != seed
+        or old_profile != sft_profile
+        or (old_digest is not None and str(old_digest) != req_digest)
+    ):
         raise ValueError(
             f"Existing build {verified.build_id!r} has tier={old_rec.get('tier')!r}, "
-            + f"seed={old_rec.get('seed')!r}, sft_profile={old_profile!r}; "
-            + f"requested tier={tier!r}, seed={seed}, sft_profile={sft_profile!r}"
+            + f"seed={old_rec.get('seed')!r}, sft_profile={old_profile!r}, digest={old_digest!r}; "
+            + f"requested tier={tier!r}, seed={seed}, sft_profile={sft_profile!r}, digest={req_digest!r}"
         )
     if not is_fixture:
         _ = validate_production_release(

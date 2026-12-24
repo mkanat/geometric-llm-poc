@@ -1903,7 +1903,7 @@ def test_compositional_chat_and_broad_code_generators_and_exclusions() -> None: 
     seen_categories: set[str] = set()
     bc_prompts: dict[str, set[str]] = {"train": set(), "dev": set(), "locked": set()}
     for sp in ("train", "dev", "locked"):
-        for s in range(72):
+        for s in range(120):
             t = make_broad_code(seed=2000 + s, split=sp)
             assert t.domain == "code"
             assert t.private_key["language"] == "python"
@@ -1929,7 +1929,27 @@ def test_compositional_chat_and_broad_code_generators_and_exclusions() -> None: 
                     diffs += 1
             assert diffs >= 1, f"Wrong mutation matched golden on {t.task_id} ({fn_name})"
 
-    assert seen_categories == {"strings", "dicts", "sliding_window", "sorting_dedup", "boundary_loops", "debugging"}
+    assert seen_categories == {
+        "strings",
+        "dicts",
+        "sliding_window",
+        "sorting_dedup",
+        "boundary_loops",
+        "debugging",
+        "dp_recursion",
+        "multi_function",
+    }
+    # Families 12..17 must never fall into family 11's `max_gain`/`max_drop` branch.
+    import random as _rnd  # noqa: PLC0415
+
+    from aro.data import posttrain_tasks as _pt_tasks  # noqa: PLC0415
+
+    for fam_id in range(12, 18):
+        for p1_probe in (0, 80, 160, 240):
+            _, f_name, _, _, _, _ = _pt_tasks._build_broad_code_family(  # pyright: ignore[reportPrivateUsage]
+                fam_id, p1_probe, 7, _rnd.Random(fam_id)  # noqa: S311
+            )
+            assert f_name not in {"max_gain", "max_drop"}
     assert bc_prompts["train"].isdisjoint(bc_prompts["dev"])
     assert bc_prompts["train"].isdisjoint(bc_prompts["locked"])
     assert bc_prompts["dev"].isdisjoint(bc_prompts["locked"])
@@ -3277,7 +3297,7 @@ def test_round3_string_transform_buggy_always_raises_type_error() -> None:
     saw_type_err = False
     saw_syntax_err = False
     saw_two_fail = False
-    for seed in (*range(1, 300), 42, 43, 5_000_000 + mbp.EXPANDED_PYTHON_TOOL_SEED_OFFSET + 43 * 10_000):
+    for seed in (*range(1, 650), 42, 43, 5_000_000 + mbp.EXPANDED_PYTHON_TOOL_SEED_OFFSET + 43 * 10_000):
         for split in ("train", "dev", "locked"):
             tsk = make_python_tool_task(seed, split=split, include_debug_turn=True)
             if tsk.private_key["family"] != "string_transform":
@@ -3305,41 +3325,80 @@ def test_round3_string_transform_buggy_always_raises_type_error() -> None:
 
 
 def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
-    """Math (levels 1-3), warehouse finals (4/8 calls), and numeric grounding emit step-by-step `<think>` traces."""
+    """Math (C0-C3 + word problems), warehouse finals, and numeric grounding emit compact default `<think>` traces."""
     from aro.data.posttrain_tasks import (  # noqa: PLC0415
         make_grounded,
         make_math,
         make_tool_world,
         make_tool_world_reference_conversation,
+        make_word_problem,
     )
 
     tok = _tiny_v5_tokenizer()
     for lvl in (1, 2, 3):
-        t = make_math(100 + lvl, level=lvl, request_think=False, split="train")
-        assert t.private_key["require_think"] is False
-        assert t.reference_conversation is not None
-        asst = t.reference_conversation.turns[-1]
-        assert asst.think is not None
-        assert str(t.private_key["expected_answer"]) in asst.think
+        for style in ("compact", "verbose"):
+            t = make_math(100 + lvl, level=lvl, request_think=False, split="train", trace_style=style)
+            assert t.private_key["require_think"] is False
+            assert t.reference_conversation is not None
+            asst = t.reference_conversation.turns[-1]
+            assert asst.think is not None
+            assert str(t.private_key["expected_answer"]) in asst.think
+            if style == "compact" and lvl == 2:
+                assert "has no common factor" not in asst.think
+
+    # Curriculum C0-C3 + balanced reducible/irreducible L2 + non-train rejection.
+    for diff in ("c0", "c1", "c2", "c3"):
+        for lvl in (1, 2, 3):
+            tm = make_math(40 + lvl, level=lvl, split="train", difficulty=diff)
+            assert tm.reference_conversation is not None
+    with pytest.raises(ValueError, match="only permitted on split='train'"):
+        _ = make_math(1, level=1, split="dev", difficulty="c1")
+
+    # Verified word problems cover all 6 families, reject non-train difficulty overrides, and partition cleanly.
+    wp_fams: set[str] = set()
+    for s in range(60):
+        wp = make_word_problem(s, split="train", difficulty=("c1", "c2", "c3")[s % 3])
+        assert wp.domain == "math"
+        assert wp.private_key["math_kind"] == "word_problem"
+        assert wp.reference_conversation is not None
+        assert wp.reference_conversation.turns[-1].think is not None
+        wp_fams.add(str(wp.private_key["family"]))
+    assert wp_fams == {
+        "inventory_sales",
+        "shopping_change",
+        "two_phase_rate",
+        "pack_boxes",
+        "savings_goal",
+        "marble_ratios",
+    }
+    with pytest.raises(ValueError, match="only permitted on split='train'"):
+        _ = make_word_problem(1, split="dev", difficulty="c1")
 
     for n_turns in (4, 6, 8):
-        w = make_tool_world(200 + n_turns, turns=n_turns, split="train")
+        w = make_tool_world(200 + n_turns, turns=n_turns, split="train", train_easy=(n_turns == 4))
         conv = make_tool_world_reference_conversation(w)
         final_turn = conv.turns[-1]
         assert final_turn.think is not None
-        assert f"Total = {w.expected_final_total}." in final_turn.think
+        assert f"= {w.expected_final_total}." in final_turn.think
         assert f"within_budget = {'true' if w.within_budget else 'false'}." in final_turn.think
-        if w.tariff_fee > 0:
-            assert f"Add tariff {w.tariff_fee}:" in final_turn.think
-        if w.carrier_fee > 0:
-            assert f"Add carrier {w.carrier_fee}:" in final_turn.think
+        conv_v = make_tool_world_reference_conversation(w, trace_style="verbose")
+        assert conv_v.turns[-1].think is not None
+        assert f"Total = {w.expected_final_total}." in conv_v.turns[-1].think
+    with pytest.raises(ValueError, match="only permitted on split='train'"):
+        _ = make_tool_world(1, turns=4, split="dev", train_easy=True)
 
     for g_var in ("normal", "swapped", "reordered"):
-        g = make_grounded(300, tok, 256, variant=g_var, split="train")
+        g = make_grounded(300, tok, 256, variant=g_var, split="train", train_easy=(g_var == "normal"))
         assert g.reference_conversation is not None
         asst = g.reference_conversation.turns[-1]
         assert asst.think is not None
-        assert f"Total = {g.private_key['answer']}." in asst.think
+        assert f"= {g.private_key['answer']}." in asst.think
+        g_v = make_grounded(300, tok, 256, variant=g_var, split="train", trace_style="verbose")
+        assert g_v.reference_conversation is not None
+        assert g_v.reference_conversation.turns[-1].think is not None
+        assert f"Total = {g_v.private_key['answer']}." in g_v.reference_conversation.turns[-1].think
+    with pytest.raises(ValueError, match="only permitted on split='train'"):
+        _ = make_grounded(300, tok, 256, variant="normal", split="dev", train_easy=True)
     g_miss = make_grounded(300, tok, 256, variant="missing", split="train")
     assert g_miss.reference_conversation is not None
     assert g_miss.reference_conversation.turns[-1].think is None

@@ -49,7 +49,16 @@ PRIMARY_METRIC_BY_STAGE: dict[StageName, str] = {
     "pref": "preference",
     "rl": "macro_verified",
 }
-VERIFIED_RL_DOMAINS: tuple[EvalDomain, ...] = ("math", "code", "tools", "grounding")
+VERIFIED_RL_DOMAINS_V1: tuple[EvalDomain, ...] = ("math", "code", "tools", "grounding")
+VERIFIED_RL_DOMAINS: tuple[EvalDomain, ...] = (
+    "math",
+    "code",
+    "tools",
+    "python_tool",
+    "grounding",
+    "chat_broad",
+    "code_broad",
+)
 MAX_PUBLIC_MACRO_REGRESSION = 0.01
 MAX_PROTECTED_DOMAIN_REGRESSION = 0.02
 MAX_RAW_BPB_REL_RISE = 0.02
@@ -818,10 +827,12 @@ def _macro_verified_delta_from_arrays(
     *,
     n_resamples: int,
     seed: int,
+    domains: Sequence[EvalDomain] = VERIFIED_RL_DOMAINS,
+    metric_name: str = "macro_verified",
 ) -> PairedDelta:
-    doms = sorted(d for d in VERIFIED_RL_DOMAINS if d in arrays_by_cell)
+    doms = sorted(d for d in domains if d in arrays_by_cell)
     if not doms:
-        raise ValueError("No matched verified RL cases for macro_verified")
+        raise ValueError(f"No matched verified RL cases for {metric_name}")
     rng = np.random.default_rng(seed)
     boot_total = np.zeros(n_resamples, dtype=np.float64)
     p_macro = 0.0
@@ -841,7 +852,7 @@ def _macro_verified_delta_from_arrays(
     c_macro /= float(len(doms))
     boot_macro = boot_total / float(len(doms))
     return PairedDelta(
-        metric="macro_verified",
+        metric=metric_name,
         parent_mean=p_macro,
         child_mean=c_macro,
         delta=c_macro - p_macro,
@@ -896,7 +907,7 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         if child.raw_scored_targets < 131_072:
             reasons.append(f"locked child raw_scored_targets {child.raw_scored_targets} < required 131072")
         if primary_metric == "macro_verified":
-            missing_rl = [d for d in VERIFIED_RL_DOMAINS if d not in domain_deltas]
+            missing_rl = [d for d in VERIFIED_RL_DOMAINS_V1 if d not in domain_deltas]
             if missing_rl:
                 reasons.append(f"locked RL promotion missing verified domains: {missing_rl}")
             for d_name in VERIFIED_RL_DOMAINS:

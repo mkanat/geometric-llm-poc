@@ -244,8 +244,35 @@ def test_verify_math_answer_format_and_delimiters() -> None:
     assert verify_math(r"\boxed{1$2}", "12").passed is False
     assert verify_math("nonanswer: 12", "12").passed is False
     assert verify_math(r"\boxed{6/5 + 7/6}", "71/30", answer_format="reduced_rational").passed is False
-    assert verify_math(r"\boxed{142/60}", "71/30", answer_format="reduced_rational").passed is False
-    assert verify_math(r"\boxed{71/30}", "71/30", answer_format="reduced_rational").passed is True
+    unred_ok = verify_math(r"\boxed{142/60}", "71/30", answer_format="reduced_rational")
+    assert unred_ok.passed is False
+    assert unred_ok.failure_reason == "unreduced_rational_answer"
+    assert unred_ok.diagnostics == {
+        "value_correct": True,
+        "reduced_form": False,
+        "exact_num_den": False,
+        "final_correct": False,
+    }
+    wrong_unred = verify_math(r"\boxed{18/42}", "67/42", answer_format="reduced_rational")
+    assert wrong_unred.passed is False
+    assert wrong_unred.failure_reason == "wrong_answer"
+    assert wrong_unred.diagnostics == {
+        "value_correct": False,
+        "reduced_form": False,
+        "exact_num_den": False,
+        "final_correct": False,
+    }
+    zero_den = verify_math(r"\boxed{3/0}", "3/2", answer_format="reduced_rational")
+    assert zero_den.passed is False
+    assert zero_den.failure_reason == "unsolved_rational_answer"
+    exact_red = verify_math(r"\boxed{71/30}", "71/30", answer_format="reduced_rational")
+    assert exact_red.passed is True
+    assert exact_red.diagnostics == {
+        "value_correct": True,
+        "reduced_form": True,
+        "exact_num_den": True,
+        "final_correct": True,
+    }
     assert verify_math(r"\boxed{\frac{71}{30}}", "71/30", answer_format="reduced_rational").passed is True
     assert verify_math(r"\boxed{-\frac{3}{4}}", "-3/4", answer_format="reduced_rational").passed is True
     assert verify_math(r"\boxed{\frac{6}{4}}", "3/2", answer_format="reduced_rational").passed is False

@@ -1,0 +1,8 @@
+{
+  "panel": "dev",
+  "eval_after": "dev",
+  "dev_cases_per_domain": 32,
+  "max_new_tokens": 1024,
+  "public_examples": 128,
+  "calibrate_for": "all"
+}

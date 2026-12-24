@@ -263,6 +263,7 @@ py_test(
     name = "test_posttrain_cli",
     size = "small",
     srcs = ["test_posttrain_cli.py"],
+    data = ["//configs/posttrain:posttrain_configs"],
     deps = [
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
@@ -287,6 +288,7 @@ py_test(
     name = "test_posttrain_config",
     size = "small",
     srcs = ["test_posttrain_config.py"],
+    data = ["//configs/posttrain:posttrain_configs"],
     deps = [
         "//src/aro/train:posttrain_config",
         "//src/aro/train:sota_717m",
@@ -298,6 +300,7 @@ py_test(
     name = "test_posttrain_data",
     size = "small",
     srcs = ["test_posttrain_data.py"],
+    data = ["//configs/posttrain:posttrain_configs"],
     deps = [
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
@@ -418,6 +421,7 @@ py_test(
     name = "test_posttrain_worker",
     size = "small",
     srcs = ["test_posttrain_worker.py"],
+    data = ["//configs/posttrain:posttrain_configs"],
     deps = [
         "//src/aro:inference",
         "//src/aro:nn_utils",
@@ -428,6 +432,7 @@ py_test(
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
         "//src/aro/train:distributed",
+        "//src/aro/train:posttrain_config",
         "//src/aro/train:posttrain_eval",
         "//src/aro/train:posttrain_losses",
         "//src/aro/train:posttrain_runner",

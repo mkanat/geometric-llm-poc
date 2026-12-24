@@ -65,6 +65,7 @@ py_library(
         ":distributed",
         ":scaling_runner",
         ":sota_717m",
+        "//src/aro:spec_parsing",
     ],
 )
 

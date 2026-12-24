@@ -149,7 +149,6 @@ class PostTrainManifest:
     pref_meta_sha256: str = ""
     is_fixture: bool = False
     assistant_header_ids: tuple[int, ...] = ()
-    tier: str = ""
     seed: int = 42
     exclusion_sha256: str = ""
     exclusion_cases_per_domain: int | None = None
@@ -676,7 +675,6 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
     tokenizer_sha256: str | None = None,
     publish_complete: bool = True,
     is_fixture: bool = False,
-    tier: str = "",
 ) -> PostTrainManifest:
     """Build deterministic EOD-isolated SFT & preference shards, optionally publishing `COMPLETE.json`."""
     sorted_buckets = tuple(sorted(recipe.buckets))
@@ -878,7 +876,6 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         pref_meta_sha256=pref_meta_sha,
         is_fixture=is_fixture,
         assistant_header_ids=asst_hdr,
-        tier=tier,
         seed=recipe.seed,
         exclusion_sha256=excl_sha,
         exclusion_cases_per_domain=recipe.exclusion_cases_per_domain,
@@ -909,7 +906,6 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         "pref_meta_sha256": manifest.pref_meta_sha256,
         "is_fixture": manifest.is_fixture,
         "assistant_header_ids": list(manifest.assistant_header_ids),
-        "tier": manifest.tier,
         "seed": manifest.seed,
         "exclusion_sha256": manifest.exclusion_sha256,
         "exclusion_cases_per_domain": manifest.exclusion_cases_per_domain,
@@ -1236,7 +1232,6 @@ def _verify_build_raw(  # noqa: PLR0912, PLR0914, PLR0915
         pref_meta_sha256=pref_meta_sha,
         is_fixture=bool(raw["is_fixture"]),
         assistant_header_ids=asst_hdr,
-        tier=str(raw["tier"]),
         seed=int(str(raw["seed"])),
         exclusion_sha256=str(raw["exclusion_sha256"]),
         exclusion_cases_per_domain=(

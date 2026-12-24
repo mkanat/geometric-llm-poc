@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
@@ -71,12 +73,19 @@ from aro.data.posttrain_tasks import (
     verify_compositional_chat,
 )
 from aro.data.scaling_corpus import token_id_byte_table
+from aro.train.posttrain_config import load_data_config
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from pathlib import Path
 
     from aro.data.chat_format import JsonValue
+    from aro.train.posttrain_config import PostTrainDataConfig
+
+_DEFAULT_DATA_CONFIG_PATH = Path(__file__).resolve().parent.parent / "configs" / "posttrain" / "data.json"
+
+
+def _default_data_cfg() -> PostTrainDataConfig:
+    return load_data_config(_DEFAULT_DATA_CONFIG_PATH)
 
 
 def _tiny_v5_tokenizer() -> Tokenizer:
@@ -851,7 +860,6 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     from aro.data.posttrain_data import BucketStats  # noqa: PLC0415
     from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
     from tools.modal_build_posttrain import (  # noqa: PLC0415
-        PRODUCTION_TIER_REQUIREMENTS,
         build_frozen_eval_exclusions,
         build_local_preference_pairs,
         build_posttrain_release,
@@ -909,15 +917,14 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     for lang in ("javascript", "typescript", "java", "cpp", "go", "rust", "sql"):
         uniq_prompts = {make_code(seed=70_000 + i, language=lang, split="train").prompt_turns[0].content for i in range(500)}
         assert len(uniq_prompts) >= 480
-    for tier_name, reqs in PRODUCTION_TIER_REQUIREMENTS.items():
-        total_req = reqs["pref_pairs"]
+    for total_req in (2048, 4096, 12288):
         uf_n = round(total_req * 0.50)
         orca_n = round(total_req * 0.25)
         local_need = total_req - uf_n - orca_n
         local_pairs = build_local_preference_pairs(
             tok, target_pairs=local_need, seed=42, pref_slot_len=4096, excluded_fingerprints=excls
         )
-        assert len(local_pairs) == local_need, f"{tier_name} fell short: {len(local_pairs)} < {local_need}"
+        assert len(local_pairs) == local_need, f"{total_req} fell short: {len(local_pairs)} < {local_need}"
         src_set = {p.source for p in local_pairs}
         assert src_set == {
             "local_verified_code",
@@ -940,8 +947,17 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         "tools": 600,
         "grounded": 500,
     }
-    lite_bad = PostTrainManifest(
-        "lite_bad",
+    short_cfg = replace(_default_data_cfg(), sft_scored_tokens=33_554_432, world_size=1, pref_pairs=2048)
+    long_cfg = replace(
+        _default_data_cfg(),
+        sft_scored_tokens=134_217_728,
+        max_seq_len=8192,
+        include_long_buckets=True,
+        world_size=8,
+        pref_pairs=12_288,
+    )
+    short_bad = PostTrainManifest(
+        "short_bad",
         "t",
         {
             1024: BucketStats(1024, 32, 32768, 32768, 1.0, 5000, "", "", ""),
@@ -960,12 +976,12 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         pref_source_counts={"ultrafeedback": 1024, "orca_dpo": 512, "local_verified_code": 512},
     )
     with pytest.raises(ValueError, match="Insufficient complete SFT"):
-        _ = plan_bucket_schedule(lite_bad, total_steps=1024, batch_positions=65_536, world_size=1, allow_wrap=False)
+        _ = plan_bucket_schedule(short_bad, total_steps=1024, batch_positions=65_536, world_size=1, allow_wrap=False)
     with pytest.raises(ValueError, match="Insufficient complete SFT"):
-        _ = validate_production_release(lite_bad, tier="lite")
+        _ = validate_production_release(short_bad, data_cfg=short_cfg)
 
-    max_bad = PostTrainManifest(
-        "max_bad",
+    long_bad = PostTrainManifest(
+        "long_bad",
         "t",
         {
             2048: BucketStats(2048, 131_072, 268_435_456, 268_435_456, 1.0, 5000, "", "", ""),
@@ -985,7 +1001,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     )
     with pytest.raises(ValueError, match="requires occupied >=4096"):
         _ = plan_bucket_schedule(
-            max_bad,
+            long_bad,
             total_steps=1536,
             batch_positions=65_536,
             world_size=8,
@@ -994,7 +1010,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             allow_wrap=False,
         )
     with pytest.raises(ValueError, match="requires occupied >=4096"):
-        _ = validate_production_release(max_bad, tier="max")
+        _ = validate_production_release(long_bad, data_cfg=long_cfg)
 
     # Long quota shortage (has >=1 complete long batch, but < want_long) and short quota shortage both fail loudly!
     max_few_long = PostTrainManifest(
@@ -1065,8 +1081,8 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     )
 
     # 5. P1-5: 6-domain ±2pp validation rejects skewed grounded share, interleaving mixes all sources, and scored-token builder passes!
-    lite_good = PostTrainManifest(
-        "lite_good",
+    short_good = PostTrainManifest(
+        "short_good",
         "t",
         {
             1024: BucketStats(1024, 32, 32768, 32768, 1.0, 5000, "", "", ""),
@@ -1084,12 +1100,12 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         "",
         pref_source_counts={"ultrafeedback": 1024, "orca_dpo": 512, "local_verified_math": 512},
     )
-    _ = validate_production_release(lite_good, tier="lite")
+    _ = validate_production_release(short_good, data_cfg=short_cfg)
 
-    lite_skewed = PostTrainManifest(
-        "lite_skewed",
+    short_skewed = PostTrainManifest(
+        "short_skewed",
         "t",
-        lite_good.buckets,
+        short_good.buckets,
         {**balanced_domains, "grounded": 100},
         100,
         0,
@@ -1100,10 +1116,10 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         "",
         "",
         "",
-        pref_source_counts=lite_good.pref_source_counts,
+        pref_source_counts=short_good.pref_source_counts,
     )
     with pytest.raises(ValueError, match="outside ±2pp tolerance"):
-        _ = validate_production_release(lite_skewed, tier="lite")
+        _ = validate_production_release(short_skewed, data_cfg=short_cfg)
 
     # Interleaving spreads UltraFeedback, Orca, and Local across the prefix (not all local first!).
     uf_pairs = [
@@ -1269,8 +1285,9 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             ]
         return []
 
+    base_data_cfg = _default_data_cfg()
     scored_man, scored_rec = build_posttrain_release(
-        tier="lite",
+        data_cfg=base_data_cfg,
         build_id="pt_scored_mix_v2",
         tokenizer_path=tok_file,
         out_root=tmp_path,
@@ -1280,6 +1297,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         pref_pairs=16,
         eval_exclusion_cases=4,
     )
+    assert scored_rec["data_config_sha256"] == base_data_cfg.canonical_sha256()
     tot_sc = sum(scored_man.domain_scored_tokens.values())
     assert set(scored_man.buckets.keys()) == {2048}
     assert 0.33 <= scored_man.domain_scored_tokens["chat"] / float(tot_sc) <= 0.37
@@ -1306,28 +1324,19 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath(  # noqa: PLR0
     tok_file = tmp_path / "tok.json"
     tok.save(str(tok_file))
 
-    # Verify SFT v2 shares sum cleanly to 1.00, local shares stay <= 10%, and tiers derive from resolve_plan.
-    from aro.train.posttrain_config import resolve_plan  # noqa: PLC0415
-
-    assert sum(mbp.TARGET_SFT_DOMAIN_SHARES.values()) == pytest.approx(1.0)
-    assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) == pytest.approx(0.117)
-    assert sum(mbp.SFT_V2_LOCAL_SHARES.values()) <= mbp.MAX_LOCAL_SCORED_SHARE
-    assert mbp.MAX_LOCAL_CODE_EXAMPLES == 2_500
-    for dom, target in mbp.TARGET_SFT_DOMAIN_SHARES.items():
-        hf_sum = sum(w for _, w in mbp.SFT_V2_HF_SOURCE_SHARES[dom])
-        loc_sum = mbp.SFT_V2_LOCAL_SHARES.get(dom, 0.0)
+    # Verify `configs/posttrain/data.json` shares sum cleanly to 1.00, local shares stay <= cap, and builder uses config.
+    data_cfg = _default_data_cfg()
+    assert sum(data_cfg.domain_shares.values()) == pytest.approx(1.0)
+    assert sum(data_cfg.local_shares.values()) == pytest.approx(0.117)
+    assert sum(data_cfg.local_shares.values()) <= data_cfg.max_local_scored_share
+    assert data_cfg.max_local_code_examples == 2_500
+    for dom, target in data_cfg.domain_shares.items():
+        hf_sum = sum(data_cfg.hf_source_shares[dom].values())
+        loc_sum = data_cfg.local_shares.get(dom, 0.0)
         assert hf_sum + loc_sum == pytest.approx(target), f"Domain {dom} mismatch"
-    mag_target = dict(mbp.SFT_V2_HF_SOURCE_SHARES["code"])["magicoder_oss"]
-    assert pytest.approx(mag_target) == mbp.SFT_V2_MAGICODER_PYTHON_SHARE + mbp.SFT_V2_MAGICODER_NON_PYTHON_SHARE
-    for t_name in ("lite", "standard", "max"):
-        spec = resolve_plan(t_name)
-        reqs = mbp.PRODUCTION_TIER_REQUIREMENTS[t_name]
-        assert reqs["sft_scored_tokens"] == spec.sft_scored_tokens
-        assert reqs["sft_positions"] == spec.sft_packed_positions
-        assert reqs["pref_pairs"] == spec.pref_pairs
-        assert reqs["required_bucket"] == spec.max_seq_len
-        assert reqs["world_size"] == spec.world_size
-        assert reqs["batch_positions"] == spec.sft_batch_positions
+    mag_target = data_cfg.hf_source_shares["code"]["magicoder_oss"]
+    assert pytest.approx(mag_target) == data_cfg.magicoder_python_share + data_cfg.magicoder_non_python_share
+    assert not hasattr(mbp, "TARGET_SFT_DOMAIN_SHARES")
     assert not hasattr(mbp, "MAX_PYTHON_CODE_SHARE")
 
     # Direct-answer chat enforces forbid_think=True AND shortfall redistributes to compatible chat HF sources!
@@ -2194,8 +2203,9 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
             ]
         return []
 
+    sft_only_cfg = replace(_default_data_cfg(), sft_scored_tokens=33_554_432, world_size=1, pref_pairs=0)
     sft_only_man, sft_only_rec = build_posttrain_release(
-        tier="lite",
+        data_cfg=sft_only_cfg,
         build_id="pt_sft_only",
         tokenizer_path=tok_file,
         out_root=tmp_path,
@@ -2226,12 +2236,12 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         "",
         "",
         "",
-        scored_tokens_by_source={"local_chat": 1_500, "smoltalk2": 8_500},  # 15% > 10%
+        scored_tokens_by_source={"local_chat": 1_500, "smoltalk2": 8_500},  # 15% > 14%
         local_records=10,
         total_records=100,
     )
     with pytest.raises(ValueError, match="local scored-token share"):
-        _ = validate_production_release(bad_local_scored, tier="lite", min_pref_pairs=0)
+        _ = validate_production_release(bad_local_scored, data_cfg=sft_only_cfg, min_pref_pairs=0)
 
     bad_local_recs = PostTrainManifest(
         "bad_loc_rec",
@@ -2247,12 +2257,12 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         "",
         "",
         "",
-        scored_tokens_by_source={"local_chat": 500, "smoltalk2": 9_500},  # 5% <= 10%
+        scored_tokens_by_source={"local_chat": 500, "smoltalk2": 9_500},  # 5% <= 14%
         local_records=45,  # 45% > 40%
         total_records=100,
     )
     with pytest.raises(ValueError, match="local record share"):
-        _ = validate_production_release(bad_local_recs, tier="lite", min_pref_pairs=0)
+        _ = validate_production_release(bad_local_recs, data_cfg=sft_only_cfg, min_pref_pairs=0)
 
     # Concise Python share validation rejects <25% concise Python share!
     bad_concise_py = PostTrainManifest(
@@ -2276,7 +2286,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         concise_python_scored_tokens=300,  # 15% < 25%
     )
     with pytest.raises(ValueError, match="concise Python share"):
-        _ = validate_production_release(bad_concise_py, tier="lite", min_pref_pairs=0)
+        _ = validate_production_release(bad_concise_py, data_cfg=sft_only_cfg, min_pref_pairs=0)
 
 
 def test_compositional_chat_verifier_rejects_each_constraint_violation() -> None:
@@ -2673,7 +2683,7 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
 
     with pytest.raises(ValueError, match="Unrecoverable SFT ingestion deficit before packing"):
         _ = mbp.build_posttrain_release(
-            tier="lite",
+            data_cfg=_default_data_cfg(),
             build_id="pt_deficit_fail",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -2857,8 +2867,9 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
             )
         )
 
+    reuse_cfg = _default_data_cfg()
     base_man, base_rec = mbp.build_posttrain_release(
-        tier="lite",
+        data_cfg=reuse_cfg,
         build_id="pt_reuse_guard",
         tokenizer_path=tok_file,
         out_root=tmp_path,
@@ -2871,10 +2882,11 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
         enforce_domain_shares=False,
     )
     assert base_rec["reused"] is False
+    assert base_rec["data_config_sha256"] == reuse_cfg.canonical_sha256()
     assert base_man.pref_pairs == 0
 
     reused_man, reused_rec = mbp.build_posttrain_release(
-        tier="lite",
+        data_cfg=reuse_cfg,
         build_id="pt_reuse_guard",
         tokenizer_path=tok_file,
         out_root=tmp_path,
@@ -2886,10 +2898,23 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
     assert reused_rec["reused"] is True
     assert reused_man == base_man
 
+    # Reusing a release with a modified `PostTrainDataConfig` MUST fail on `data_config_sha256`!
+    with pytest.raises(ValueError, match="data_config_sha256"):
+        _ = mbp.build_posttrain_release(
+            data_cfg=replace(reuse_cfg, share_tolerance=0.05),
+            build_id="pt_reuse_guard",
+            tokenizer_path=tok_file,
+            out_root=tmp_path,
+            is_fixture=False,
+            sft_scored_tokens=4_000,
+            pref_pairs=0,
+            enforce_domain_shares=False,
+        )
+
     # Reusing a release built with relaxed shares under strict production share checks MUST fail!
     with pytest.raises(ValueError, match="tolerance"):
         _ = mbp.build_posttrain_release(
-            tier="lite",
+            data_cfg=reuse_cfg,
             build_id="pt_reuse_guard",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -2902,7 +2927,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
     # Reusing a 2048-only release with `include_long_buckets=True` MUST fail!
     with pytest.raises(ValueError, match="bucket L=8192"):
         _ = mbp.build_posttrain_release(
-            tier="lite",
+            data_cfg=reuse_cfg,
             build_id="pt_reuse_guard",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -2921,7 +2946,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
     assert unschedulable_target <= raw_bucket_scored
     with pytest.raises(ValueError, match="complete batches"):
         _ = mbp.build_posttrain_release(
-            tier="lite",
+            data_cfg=reuse_cfg,
             build_id="pt_reuse_guard",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -2933,7 +2958,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
 
     with pytest.raises(ValueError, match="SFT scored tokens"):
         _ = mbp.build_posttrain_release(
-            tier="lite",
+            data_cfg=reuse_cfg,
             build_id="pt_reuse_guard",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -2944,7 +2969,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
         )
     with pytest.raises(ValueError, match="SFT scored tokens"):
         _ = mbp.build_posttrain_release(
-            tier="lite",
+            data_cfg=reuse_cfg,
             build_id="pt_reuse_guard",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -2955,7 +2980,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
         )
     with pytest.raises(ValueError, match="preference pairs"):
         _ = mbp.build_posttrain_release(
-            tier="lite",
+            data_cfg=reuse_cfg,
             build_id="pt_reuse_guard",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -2966,7 +2991,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
         )
     with pytest.raises(ValueError, match="preference pairs"):
         _ = mbp.build_posttrain_release(
-            tier="lite",
+            data_cfg=reuse_cfg,
             build_id="pt_reuse_guard",
             tokenizer_path=tok_file,
             out_root=tmp_path,
@@ -3078,6 +3103,7 @@ def test_python_tool_tasks_split_disjoint_frozen_exclusions_and_local_allocation
         firewall=None,
         excluded_fingerprints=excl,
         seen_sft_fps=set(),
+        data_cfg=_default_data_cfg(),
         compact=False,
     )
     assert scored >= 2_500

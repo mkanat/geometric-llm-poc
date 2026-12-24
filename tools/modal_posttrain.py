@@ -1,9 +1,9 @@
 """Local CLI and Modal orchestrator for ARO 717M c8 post-training (`POST_TRAINING.md` §1, §7).
 
 Supports both `modal run tools/modal_posttrain.py ...` (via typed `@app.local_entrypoint()`) and
-direct Python CLI invocation (`--dry-run` preview with zero GPU allocation), preset tiers
-(`lite`/`standard`/`max`), per-phase budgets and independent stage execution, dynamic Modal
-GPU/CPU/RAM sizing via `.with_options(...)`, single-GPU evaluation dispatch, durable campaign
+direct Python CLI invocation (`--dry-run` preview with zero GPU allocation), explicit schema-validated
+config files (`configs/posttrain/*.json`), per-phase budgets and independent stage execution, dynamic
+Modal GPU/CPU/RAM sizing via `.with_options(...)`, single-GPU evaluation dispatch, durable campaign
 manifests + authoritative volume ledgers, automatic build-receipt folding, worst-case
 authorized-liability budget reservation, absolute worker stop deadlines with orderly segment
 continuation, phase-scoped checkpoint lineage hashes, and durable dev-screen + final-locked
@@ -33,8 +33,8 @@ from aro.data.posttrain_data import (
 )
 from aro.data.scaling_corpus import atomic_write_json, sha256_file
 from aro.train import modal_train as mt
-from aro.train.distributed import parse_modal_gpu_count
 from aro.train.posttrain_config import (
+    DEFAULT_CAMPAIGN_CONFIG_PATH,
     DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES,
     DEFAULT_SHUTDOWN_MARGIN_SECONDS,
     DEV_EVAL_SANDBOX_USD,
@@ -42,20 +42,19 @@ from aro.train.posttrain_config import (
     LOCKED_EVAL_SANDBOX_USD,
     LOCKED_GROUNDED_EVAL_CASES,
     BudgetLedger,
-    PostTrainOverrides,
     ScheduledJob,
     ThroughputRates,
     admit,
     affordable_timeout_seconds,
     calibration_probes_for_mode,
-    default_rates_for_tier,
+    default_rates_for_spec,
     estimate,
     eval_baseline_cache_index_relpath,
     gpu_hourly_rate_usd,
+    load_posttrain_config,
     normalize_budget_phase,
     planned_jobs,
     resolve_long_extension_spec,
-    resolve_plan,
     segment_authorized_liability_usd,
     single_gpu_spec,
 )
@@ -65,16 +64,12 @@ if TYPE_CHECKING:
 
     from aro.train.posttrain_config import (
         BudgetPhase,
-        CalibrateForMode,
         EvalAfterMode,
         EvalPanelKind,
-        LongExtensionMode,
+        LoadedPostTrainConfig,
         PostTrainSpec,
         PostTrainStage,
-        PostTrainTier,
-        PrefMethod,
         ScheduledJobKind,
-        SftFp8Mode,
     )
     from aro.train.scaling_runner import ScalingJobSpec
 
@@ -352,7 +347,6 @@ class ModalVolumeProbe:  # pragma: no cover - live Modal CPU volume probe
             pref_chosen_mask_sha256="",
             pref_rejected_mask_sha256="",
             is_fixture=bool(res["is_fixture"]),
-            tier=str(res["tier"]),
             seed=int(str(res["seed"])),
             exclusion_sha256=str(res["exclusion_sha256"]),
             exclusion_cases_per_domain=None if excl_cases_raw is None else int(str(excl_cases_raw)),
@@ -443,7 +437,6 @@ def build_stage_worker_payload(  # noqa: PLR0913
     )
     base: dict[str, object] = {
         "stage": stage,
-        "tier": plan.tier,
         "gpu": eval_gpu,
         "parent_checkpoint": parent_path,
         "parent_sha256": parent_sha256,
@@ -641,126 +634,83 @@ class ModalStageExecutor:
         return worker_fn.remote(payload, world_size=use_world)
 
 
-def build_arg_parser() -> argparse.ArgumentParser:  # noqa: PLR0915
-    """Build the full post-training CLI parser."""
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the post-training CLI parser (explicit config file + runtime routing flags)."""
     p = argparse.ArgumentParser(description="ARO 717M c8 post-training orchestrator")
-    _ = p.add_argument("--tier", choices=("lite", "standard", "max"), default="standard")
-    _ = p.add_argument("--build-id", default="pt01")
-    _ = p.add_argument("--parent", default=None)
-    _ = p.add_argument("--parent-sha256", default=None)
-    _ = p.add_argument("--baseline", default=None)
-    _ = p.add_argument("--baseline-sha256", default=None)
+    _ = p.add_argument("--config", type=Path, default=DEFAULT_CAMPAIGN_CONFIG_PATH)
     _ = p.add_argument(
         "--stage",
         choices=("calibrate", "long_extension", "sft", "pref", "rl", "eval", "all"),
         default=None,
     )
-    _ = p.add_argument("--gpu", default=None)
-    _ = p.add_argument("--long-extension", choices=("off", "run", "reuse"), default=None)
-    _ = p.add_argument("--extension-resume", default=None)
-    _ = p.add_argument("--long-extension-tokens", type=int, default=None)
-    _ = p.add_argument("--long-extension-steps", type=int, default=None)
-    _ = p.add_argument("--sft-tokens", type=int, default=None)
-    _ = p.add_argument("--sft-scored-tokens", type=int, default=None)
-    _ = p.add_argument("--sft-steps", type=int, default=None)
-    _ = p.add_argument("--sft-batch-positions", type=int, default=None)
-    _ = p.add_argument("--sft-fp8", choices=("safe", "off"), default=None)
-    _ = p.add_argument("--pref", choices=("simpo", "dpo", "dpo-mean", "off"), default=None)
-    _ = p.add_argument("--pref-pairs", type=int, default=None)
-    _ = p.add_argument("--pref-steps", type=int, default=None)
-    _ = p.add_argument("--pref-batch-pairs", type=int, default=None)
-    _ = p.add_argument("--rl-prompts", type=int, default=None)
-    _ = p.add_argument("--rl-steps", type=int, default=None)
-    _ = p.add_argument("--rl-prompts-per-batch", type=int, default=None)
-    _ = p.add_argument("--group-size", type=int, default=None)
-    _ = p.add_argument("--rollouts", type=int, default=None)
-    _ = p.add_argument("--max-new-tokens", type=int, default=None)
-    _ = p.add_argument("--kl", type=float, default=None)
-    _ = p.add_argument("--sft-lr", type=float, default=None)
-    _ = p.add_argument("--pref-lr", type=float, default=None)
-    _ = p.add_argument("--rl-lr", type=float, default=None)
-    _ = p.add_argument("--emb-lr-scale", type=float, default=None)
-    _ = p.add_argument("--radial-lr-scale", type=float, default=None)
-    _ = p.add_argument("--res-alpha-lr-scale", type=float, default=None)
-    _ = p.add_argument("--role-pairs-lr-scale", type=float, default=None)
-    _ = p.add_argument("--seed", type=int, default=None)
+    _ = p.add_argument("--run-name", default=None)
+    _ = p.add_argument("--build-id", default=None)
+    _ = p.add_argument("--parent", default=None)
+    _ = p.add_argument("--parent-sha256", default=None)
+    _ = p.add_argument("--baseline", default=None)
+    _ = p.add_argument("--baseline-sha256", default=None)
     _ = p.add_argument("--resume", default=None)
+    _ = p.add_argument("--eval-stage", choices=("long_extension", "sft", "pref", "rl"), default=None)
     _ = p.add_argument("--eval-panel", choices=("dev", "locked"), default=None)
     _ = p.add_argument("--eval-after", choices=("off", "dev", "locked"), default=None)
-    _ = p.add_argument("--eval-max-new-tokens", type=int, default=None)
-    _ = p.add_argument("--eval-cases-per-domain", type=int, default=None)
-    _ = p.add_argument("--eval-public-examples", type=int, default=None)
-    _ = p.add_argument("--eval-stage", choices=("long_extension", "sft", "pref", "rl"), default=None)
-    _ = p.add_argument("--calibrate-for", choices=("all", "sft", "pref", "rl", "eval"), default=None)
-    _ = p.add_argument("--budget-usd", type=float, default=None)
-    _ = p.add_argument("--sft-budget-usd", type=float, default=None)
-    _ = p.add_argument("--pref-budget-usd", type=float, default=None)
-    _ = p.add_argument("--rl-budget-usd", type=float, default=None)
-    _ = p.add_argument("--long-extension-budget-usd", type=float, default=None)
-    _ = p.add_argument("--eval-budget-usd", type=float, default=None)
-    _ = p.add_argument("--calibration-budget-usd", type=float, default=None)
-    _ = p.add_argument("--expected-corpus-hash", default=None)
-    _ = p.add_argument("--milestone", choices=("21b", "long_extension"), default=None)
     _ = p.add_argument("--dry-run", action="store_true")
     _ = p.add_argument("--ledger-path", type=Path, default=None)
     _ = p.add_argument("--build-receipt-path", type=Path, default=None)
-    _ = p.add_argument("--run-name", default="aro717_pt")
     return p
 
 
-def plan_from_cli_args(ns: argparse.Namespace) -> PostTrainSpec:
-    """Resolve CLI namespace into a validated `PostTrainSpec`."""
+def _apply_runtime_overrides(  # noqa: PLR0913
+    loaded: LoadedPostTrainConfig,
+    *,
+    stage: str | None = None,
+    run_name: str | None = None,
+    build_id: str | None = None,
+    parent: str | None = None,
+    parent_sha256: str | None = None,
+    resume: str | None = None,
+    eval_panel: str | None = None,
+    eval_after: str | None = None,
+) -> LoadedPostTrainConfig:
+    """Apply provided runtime routing overrides onto a loaded campaign config."""
+    spec = loaded.spec
+    eff_stage = spec.stage if stage is None else cast("PostTrainStage", stage)
+    eff_eval_after: EvalAfterMode = (
+        ("off" if eff_stage in {"calibrate", "eval"} else spec.eval_after)
+        if eval_after is None
+        else cast("EvalAfterMode", eval_after)
+    )
+    updated_spec = replace(
+        spec,
+        stage=eff_stage,
+        build_id=spec.build_id if build_id is None else build_id,
+        parent_path=spec.parent_path if parent is None else parent,
+        parent_sha256=spec.parent_sha256 if parent_sha256 is None else parent_sha256.lower(),
+        resume_from=spec.resume_from if resume is None else resume,
+        eval_panel=spec.eval_panel if eval_panel is None else cast("EvalPanelKind", eval_panel),
+        eval_after=eff_eval_after,
+    )
+    return replace(
+        loaded,
+        spec=updated_spec,
+        run_name=loaded.run_name if run_name is None else run_name,
+    )
+
+
+def load_cli_config(ns: argparse.Namespace) -> LoadedPostTrainConfig:
+    """Load campaign config from `--config` and apply CLI runtime routing overrides."""
     d = cast("dict[str, object]", vars(ns))
-    ov = PostTrainOverrides(
-        stage=cast("PostTrainStage | None", d["stage"]),
-        gpu=cast("str | None", d["gpu"]),
-        long_extension=cast("LongExtensionMode | None", d["long_extension"]),
-        extension_resume=cast("str | None", d["extension_resume"]),
-        long_extension_tokens=cast("int | None", d["long_extension_tokens"]),
-        long_extension_steps=cast("int | None", d["long_extension_steps"]),
-        sft_tokens=cast("int | None", d["sft_tokens"]),
-        sft_scored_tokens=cast("int | None", d["sft_scored_tokens"]),
-        sft_steps=cast("int | None", d["sft_steps"]),
-        sft_batch_positions=cast("int | None", d["sft_batch_positions"]),
-        sft_fp8=cast("SftFp8Mode | None", d["sft_fp8"]),
-        pref=cast("PrefMethod | None", d["pref"]),
-        pref_pairs=cast("int | None", d["pref_pairs"]),
-        pref_steps=cast("int | None", d["pref_steps"]),
-        pref_batch_pairs=cast("int | None", d["pref_batch_pairs"]),
-        rl_prompts=cast("int | None", d["rl_prompts"]),
-        rl_steps=cast("int | None", d["rl_steps"]),
-        rl_prompts_per_batch=cast("int | None", d["rl_prompts_per_batch"]),
-        group_size=cast("int | None", d["group_size"]),
-        rollouts=cast("int | None", d["rollouts"]),
-        max_new_tokens=cast("int | None", d["max_new_tokens"]),
-        kl=cast("float | None", d["kl"]),
-        sft_lr=cast("float | None", d["sft_lr"]),
-        pref_lr=cast("float | None", d["pref_lr"]),
-        rl_lr=cast("float | None", d["rl_lr"]),
-        emb_lr_scale=cast("float | None", d["emb_lr_scale"]),
-        radial_lr_scale=cast("float | None", d["radial_lr_scale"]),
-        res_alpha_lr_scale=cast("float | None", d["res_alpha_lr_scale"]),
-        role_pairs_lr_scale=cast("float | None", d["role_pairs_lr_scale"]),
-        seed=cast("int | None", d["seed"]),
-        resume=cast("str | None", d["resume"]),
-        eval_panel=cast("EvalPanelKind | None", d["eval_panel"]),
-        eval_after=cast("EvalAfterMode | None", d["eval_after"]),
-        eval_max_new_tokens=cast("int | None", d["eval_max_new_tokens"]),
-        eval_cases_per_domain=cast("int | None", d["eval_cases_per_domain"]),
-        eval_public_examples=cast("int | None", d["eval_public_examples"]),
-        calibrate_for=cast("CalibrateForMode | None", d["calibrate_for"]),
-        budget_usd=cast("float | None", d["budget_usd"]),
-        sft_budget_usd=cast("float | None", d["sft_budget_usd"]),
-        pref_budget_usd=cast("float | None", d["pref_budget_usd"]),
-        rl_budget_usd=cast("float | None", d["rl_budget_usd"]),
-        long_extension_budget_usd=cast("float | None", d["long_extension_budget_usd"]),
-        eval_budget_usd=cast("float | None", d["eval_budget_usd"]),
-        calibration_budget_usd=cast("float | None", d["calibration_budget_usd"]),
+    loaded = load_posttrain_config(Path(cast("Path | str", d["config"])))
+    return _apply_runtime_overrides(
+        loaded,
+        stage=cast("str | None", d["stage"]),
+        run_name=cast("str | None", d["run_name"]),
         build_id=cast("str | None", d["build_id"]),
         parent=cast("str | None", d["parent"]),
         parent_sha256=cast("str | None", d["parent_sha256"]),
+        resume=cast("str | None", d["resume"]),
+        eval_panel=cast("str | None", d["eval_panel"]),
+        eval_after=cast("str | None", d["eval_after"]),
     )
-    return resolve_plan(cast("PostTrainTier", str(d["tier"])), ov)
 
 
 def _parse_phase_map(raw: object) -> dict[str, float]:
@@ -921,7 +871,7 @@ def _load_calibration_rates(  # noqa: PLR0911, PLR0912, PLR0914
         sft_loss = float(str(rec.get("final_loss", 0.0)))
         if not math.isfinite(sft_loss) or sft_loss <= 0.0:
             return None
-    base = default_rates_for_tier(plan.tier, gpu=plan.gpu)
+    base = default_rates_for_spec(plan)
     short_sft = (
         float(str(rec["short_sft_pos_per_s"]))
         if ("sft" in probes_exec and rec.get("short_sft_pos_per_s") is not None)
@@ -2216,7 +2166,7 @@ def _qualify_release_capacity(
     probe: VolumeProbe,
     release_rel: str,
 ) -> None:
-    """Validate release existence, tier, frozen exclusions, and stage capacities before GPU admission."""
+    """Validate release existence, frozen exclusions, and stage capacities before GPU admission."""
     need_jobs = [
         j.kind for j in remaining_jobs if j.kind in {"sft", "pref", "rl", "eval", "eval_locked", "calibrate"}
     ]
@@ -2228,10 +2178,6 @@ def _qualify_release_capacity(
         )
     if release_manifest.is_fixture:
         raise ValueError(f"Refusing fixture release {plan.build_id!r} for production post-training")
-    if release_manifest.tier and release_manifest.tier != plan.tier:
-        raise ValueError(
-            f"Release {plan.build_id!r} tier={release_manifest.tier!r} != requested tier={plan.tier!r}"
-        )
     _verify_release_exclusions(plan, remaining_jobs, release_manifest, probe=probe, release_rel=release_rel)
     if "sft" in need_jobs:
         _ = plan_bucket_schedule(
@@ -2292,6 +2238,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     eval_stage_override: str | None = None,
     expected_corpus_manifest_hash: str | None = None,
     required_milestone: str | None = None,
+    tokenizer_relpath: str = "scaling_v5/sota_v5_21b/b01/tokenizer.json",
     auto_calibrate: bool | None = None,
 ) -> dict[str, object]:
     """Preview (if `dry_run`) or execute admitted jobs with per-phase budgets, durable state & eval gates."""
@@ -2336,11 +2283,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
             if plan.stage in {"all", "sft"}:
                 raise ValueError(release_info.sft_resolve_error)
         elif release_info.resolved_sft_steps is not None and release_info.resolved_sft_steps != plan.sft_steps:
-            plan = replace(
-                plan,
-                sft_steps=release_info.resolved_sft_steps,
-                sft_packed_positions=release_info.resolved_sft_steps * plan.sft_batch_positions,
-            )
+            plan = replace(plan, sft_steps=release_info.resolved_sft_steps)
     plan_sha = plan.canonical_sha256()
     prior_state = _extract_prior_campaign_state(prior_campaign, plan, plan_sha)
 
@@ -2402,7 +2345,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     )
     if pre_halt is None and any(j.kind == "long_extension" for j in remaining_jobs) and not plan.extension_resume:
         raise ValueError(
-            "long_extension='run' requires --extension-resume pointing to the completed extension checkpoint"
+            "long_extension='run' requires extension_resume pointing to the completed extension checkpoint"
         )
     if not is_offline_local_dry_run and pre_halt is None:
         _qualify_release_capacity(
@@ -2463,7 +2406,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         "projected_total_usd": round(decision.projected_total_usd, 4),
         "phase_projected_usd": {k: round(v, 4) for k, v in decision.phase_projected_usd.items()},
         "reason": decision.reason,
-        "suggested_tier": None if decision.suggested_spec is None else decision.suggested_spec.tier,
+        "suggested_rl_prompts": None if decision.suggested_spec is None else decision.suggested_spec.rl_prompts,
         "volume_roles": {
             mt.REMOTE_DATA_MOUNT: {"volume": mt.DATA_VOLUME_NAME, "read_only": True},
             mt.REMOTE_RUNS_MOUNT: {"volume": mt.RUNS_VOLUME_NAME, "read_only": False},
@@ -2486,7 +2429,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         raise ValueError(
             f"Budget admission failed: {decision.reason}"
             + (
-                f" (affordable suggestion: tier={decision.suggested_spec.tier})"
+                f" (affordable suggestion: rl_prompts={decision.suggested_spec.rl_prompts})"
                 if decision.suggested_spec is not None
                 else ""
             )
@@ -2504,6 +2447,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         raise ValueError("Production Modal comparative eval requires explicit --baseline-sha256 before dispatch")
     exec_impl: StageExecutor = (
         ModalStageExecutor(
+            tokenizer_relpath=tokenizer_relpath,
             run_name=run_name,
             expected_corpus_manifest_hash=expected_corpus_manifest_hash,
             required_milestone=required_milestone,
@@ -2877,7 +2821,6 @@ def _inspect_release_dir(
         "sft_resolve_error": insp.sft_resolve_error,
         "tokenizer_sha256": manifest.tokenizer_sha256,
         "is_fixture": manifest.is_fixture,
-        "tier": manifest.tier,
         "seed": manifest.seed,
         "exclusion_sha256": manifest.exclusion_sha256,
         "exclusion_cases_per_domain": manifest.exclusion_cases_per_domain,
@@ -3069,154 +3012,81 @@ def build_rl_pilot_payload(  # noqa: PLR0913
 
 @app.local_entrypoint()
 def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI entrypoint
-    tier: str = "standard",
-    build_id: str = "pt01",
+    config: str = "configs/posttrain/campaign.json",
+    stage: str | None = None,
+    run_name: str | None = None,
+    build_id: str | None = None,
     parent: str | None = None,
     parent_sha256: str | None = None,
     baseline: str | None = None,
     baseline_sha256: str | None = None,
-    stage: str | None = None,
-    gpu: str | None = None,
-    long_extension: str | None = None,
-    extension_resume: str | None = None,
-    long_extension_tokens: int | None = None,
-    long_extension_steps: int | None = None,
-    sft_tokens: int | None = None,
-    sft_scored_tokens: int | None = None,
-    sft_steps: int | None = None,
-    sft_batch_positions: int | None = None,
-    sft_fp8: str | None = None,
-    pref: str | None = None,
-    pref_pairs: int | None = None,
-    pref_steps: int | None = None,
-    pref_batch_pairs: int | None = None,
-    rl_prompts: int | None = None,
-    rl_steps: int | None = None,
-    rl_prompts_per_batch: int | None = None,
-    group_size: int | None = None,
-    rollouts: int | None = None,
-    max_new_tokens: int | None = None,
-    kl: float | None = None,
-    sft_lr: float | None = None,
-    pref_lr: float | None = None,
-    rl_lr: float | None = None,
-    emb_lr_scale: float | None = None,
-    radial_lr_scale: float | None = None,
-    res_alpha_lr_scale: float | None = None,
-    role_pairs_lr_scale: float | None = None,
-    seed: int | None = None,
     resume: str | None = None,
+    eval_stage: str | None = None,
     eval_panel: str | None = None,
     eval_after: str | None = None,
-    eval_max_new_tokens: int | None = None,
-    eval_cases_per_domain: int | None = None,
-    eval_public_examples: int | None = None,
-    eval_stage: str | None = None,
-    calibrate_for: str | None = None,
-    budget_usd: float | None = None,
-    sft_budget_usd: float | None = None,
-    pref_budget_usd: float | None = None,
-    rl_budget_usd: float | None = None,
-    long_extension_budget_usd: float | None = None,
-    eval_budget_usd: float | None = None,
-    calibration_budget_usd: float | None = None,
-    expected_corpus_hash: str | None = None,
-    milestone: str | None = None,
-    pilot_batches: int = 14,
-    pilot_min_mixed_frac: float = 0.25,
     dry_run: bool = False,  # noqa: FBT001, FBT002
     ledger_path: str | None = None,
     build_receipt_path: str | None = None,
-    run_name: str = "aro717_pt",
 ) -> None:
     """Typed Modal local entrypoint invoked by `modal run tools/modal_posttrain.py ...`."""
+    loaded = load_posttrain_config(Path(config))
     if stage == "rl_pilot":
-        if not parent or not parent_sha256:
-            raise ValueError("--stage rl_pilot requires --parent and --parent-sha256")
-        use_gpu = gpu or "H100:4"
-        world_size = parse_modal_gpu_count(use_gpu)
-        pilot_payload = build_rl_pilot_payload(
-            parent_checkpoint=parent,
-            parent_sha256=parent_sha256,
-            build_id=build_id,
+        loaded = _apply_runtime_overrides(
+            loaded,
             run_name=run_name,
-            num_rollout_batches=pilot_batches,
-            prompts_per_batch=rl_prompts_per_batch or 16,
-            group_size=group_size or 4,
-            max_new_tokens=max_new_tokens or 1024,
-            min_mixed_frac=pilot_min_mixed_frac,
-            seed=42 if seed is None else seed,
-            expected_corpus_manifest_hash=expected_corpus_hash,
-            gpu=use_gpu,
+            build_id=build_id,
+            parent=parent,
+            parent_sha256=parent_sha256,
+        )
+        plan = loaded.spec
+        if not plan.parent_path or not plan.parent_sha256:
+            raise ValueError("--stage rl_pilot requires parent_path and parent_sha256")
+        pilot_payload = build_rl_pilot_payload(
+            parent_checkpoint=plan.parent_path,
+            parent_sha256=plan.parent_sha256,
+            build_id=plan.build_id,
+            run_name=loaded.run_name,
+            num_rollout_batches=loaded.pilot_batches,
+            prompts_per_batch=plan.rl_prompts_per_batch,
+            group_size=plan.group_size,
+            max_new_tokens=plan.rl_max_new_tokens,
+            min_mixed_frac=loaded.pilot_min_mixed_frac,
+            seed=plan.seed,
+            expected_max_seq_len=plan.max_seq_len,
+            expected_corpus_manifest_hash=loaded.expected_corpus_manifest_hash,
+            tokenizer_relpath=loaded.tokenizer_relpath,
+            gpu=plan.gpu,
         )
         res_p = run_modal_posttrain_worker.with_options(
-            gpu=use_gpu,
+            gpu=plan.gpu,
             timeout=SEGMENT_TIMEOUT_SECONDS,
-        ).remote(pilot_payload, world_size=world_size)
+        ).remote(pilot_payload, world_size=plan.world_size)
         print(json.dumps(res_p, indent=2, sort_keys=True))  # noqa: T201
         return
-    ov = PostTrainOverrides(
-        stage=cast("PostTrainStage | None", stage),
-        gpu=gpu,
-        long_extension=cast("LongExtensionMode | None", long_extension),
-        extension_resume=extension_resume,
-        long_extension_tokens=long_extension_tokens,
-        long_extension_steps=long_extension_steps,
-        sft_tokens=sft_tokens,
-        sft_scored_tokens=sft_scored_tokens,
-        sft_steps=sft_steps,
-        sft_batch_positions=sft_batch_positions,
-        sft_fp8=cast("SftFp8Mode | None", sft_fp8),
-        pref=cast("PrefMethod | None", pref),
-        pref_pairs=pref_pairs,
-        pref_steps=pref_steps,
-        pref_batch_pairs=pref_batch_pairs,
-        rl_prompts=rl_prompts,
-        rl_steps=rl_steps,
-        rl_prompts_per_batch=rl_prompts_per_batch,
-        group_size=group_size,
-        rollouts=rollouts,
-        max_new_tokens=max_new_tokens,
-        kl=kl,
-        sft_lr=sft_lr,
-        pref_lr=pref_lr,
-        rl_lr=rl_lr,
-        emb_lr_scale=emb_lr_scale,
-        radial_lr_scale=radial_lr_scale,
-        res_alpha_lr_scale=res_alpha_lr_scale,
-        role_pairs_lr_scale=role_pairs_lr_scale,
-        seed=seed,
-        resume=resume,
-        eval_panel=cast("EvalPanelKind | None", eval_panel),
-        eval_after=cast("EvalAfterMode | None", eval_after),
-        eval_max_new_tokens=eval_max_new_tokens,
-        eval_cases_per_domain=eval_cases_per_domain,
-        eval_public_examples=eval_public_examples,
-        calibrate_for=cast("CalibrateForMode | None", calibrate_for),
-        budget_usd=budget_usd,
-        sft_budget_usd=sft_budget_usd,
-        pref_budget_usd=pref_budget_usd,
-        rl_budget_usd=rl_budget_usd,
-        long_extension_budget_usd=long_extension_budget_usd,
-        eval_budget_usd=eval_budget_usd,
-        calibration_budget_usd=calibration_budget_usd,
+    loaded = _apply_runtime_overrides(
+        loaded,
+        stage=stage,
+        run_name=run_name,
         build_id=build_id,
         parent=parent,
         parent_sha256=parent_sha256,
+        resume=resume,
+        eval_panel=eval_panel,
+        eval_after=eval_after,
     )
-    plan = resolve_plan(cast("PostTrainTier", tier), ov)
     res = execute_orchestration(
-        plan,
+        loaded.spec,
         dry_run=dry_run,
-        run_name=run_name,
+        run_name=loaded.run_name,
         ledger_path=None if ledger_path is None else Path(ledger_path),
         build_receipt_path=None if build_receipt_path is None else Path(build_receipt_path),
         use_remote_probe=True,
         baseline_path=baseline,
         baseline_sha256=baseline_sha256,
         eval_stage_override=eval_stage,
-        expected_corpus_manifest_hash=expected_corpus_hash,
-        required_milestone=milestone,
+        expected_corpus_manifest_hash=loaded.expected_corpus_manifest_hash,
+        required_milestone=loaded.required_milestone,
+        tokenizer_relpath=loaded.tokenizer_relpath,
     )
     print(json.dumps(res, indent=2, sort_keys=True))  # noqa: T201
 
@@ -3225,18 +3095,19 @@ def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments and run local `--dry-run` or Modal post-training orchestration."""
     ns = build_arg_parser().parse_args(argv)
     d = cast("dict[str, object]", vars(ns))
-    plan = plan_from_cli_args(ns)
+    loaded = load_cli_config(ns)
     res = execute_orchestration(
-        plan,
+        loaded.spec,
         dry_run=bool(d["dry_run"]),
-        run_name=str(d["run_name"]),
+        run_name=loaded.run_name,
         ledger_path=cast("Path | None", d["ledger_path"]),
         build_receipt_path=cast("Path | None", d["build_receipt_path"]),
         baseline_path=cast("str | None", d["baseline"]),
         baseline_sha256=cast("str | None", d["baseline_sha256"]),
         eval_stage_override=cast("str | None", d["eval_stage"]),
-        expected_corpus_manifest_hash=cast("str | None", d["expected_corpus_hash"]),
-        required_milestone=cast("str | None", d["milestone"]),
+        expected_corpus_manifest_hash=loaded.expected_corpus_manifest_hash,
+        required_milestone=loaded.required_milestone,
+        tokenizer_relpath=loaded.tokenizer_relpath,
     )
     print(json.dumps(res, indent=2, sort_keys=True))  # noqa: T201
     return 0

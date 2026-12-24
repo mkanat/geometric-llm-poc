@@ -1,9 +1,9 @@
-"""Post-training configuration, per-phase budget pricing, admission control, and 717M c8 parent contracts.
+"""Explicit config-file post-training specifications, budget pricing, admission control, and 717M c8 contracts.
 
-Single source of truth for the Lite / Standard / Max post-training presets, CLI overrides,
-published Modal GPU pricing, per-phase and campaign admission checks, explicit per-job cost
-projections, phase-scoped checkpoint lineage hashes, and `717M c8` parent & `long_extension`
-contracts (`POST_TRAINING.md` §1-§2).
+Single source of truth for schema-validated post-training configuration files (campaign, data build,
+SFT, preference, RL, and evaluation), published Modal GPU pricing, per-phase and campaign admission
+checks, explicit per-job cost projections, phase-scoped checkpoint lineage hashes, and `717M c8`
+parent & `long_extension` contracts.
 """
 
 from __future__ import annotations
@@ -12,8 +12,10 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from aro.spec_parsing import parse_bool, parse_choice, reject_unknown_keys
 from aro.train.distributed import parse_modal_gpu_count
 from aro.train.scaling_runner import ScalingJobSpec, check_cost_admission
 from aro.train.sota_717m import (
@@ -27,7 +29,6 @@ from aro.train.sota_717m import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-type PostTrainTier = Literal["lite", "standard", "max"]
 type PostTrainStage = Literal["calibrate", "long_extension", "sft", "pref", "rl", "eval", "all"]
 type LongExtensionMode = Literal["off", "run", "reuse"]
 type PrefMethod = Literal["simpo", "dpo", "dpo-mean", "off"]
@@ -37,6 +38,24 @@ type SftFp8Mode = Literal["safe", "off"]
 type CalibrateForMode = Literal["all", "sft", "pref", "rl", "eval"]
 type BudgetPhase = Literal["sft", "pref", "rl", "long_extension", "eval", "calibration"]
 type ScheduledJobKind = Literal["calibrate", "long_extension", "sft", "pref", "rl", "eval", "eval_locked"]
+type RequiredMilestone = Literal["21b", "long_extension"]
+
+POSTTRAIN_STAGES: tuple[PostTrainStage, ...] = (
+    "calibrate",
+    "long_extension",
+    "sft",
+    "pref",
+    "rl",
+    "eval",
+    "all",
+)
+LONG_EXTENSION_MODES: tuple[LongExtensionMode, ...] = ("off", "run", "reuse")
+PREF_METHODS: tuple[PrefMethod, ...] = ("simpo", "dpo", "dpo-mean", "off")
+EVAL_PANEL_KINDS: tuple[EvalPanelKind, ...] = ("dev", "locked")
+EVAL_AFTER_MODES: tuple[EvalAfterMode, ...] = ("off", "dev", "locked")
+SFT_FP8_MODES: tuple[SftFp8Mode, ...] = ("safe", "off")
+CALIBRATE_FOR_MODES: tuple[CalibrateForMode, ...] = ("all", "sft", "pref", "rl", "eval")
+REQUIRED_MILESTONES: tuple[RequiredMilestone, ...] = ("21b", "long_extension")
 
 PHASE_BUDGET_FIELDS: tuple[BudgetPhase, ...] = (
     "sft",
@@ -59,6 +78,9 @@ MODAL_GPU_WITH_CPU_MEM_USD_PER_HOUR: dict[str, float] = {
     "A100-80GB": 3.005712,
     "L40S": 2.307312,
 }
+
+DEFAULT_CAMPAIGN_CONFIG_PATH = Path("configs/posttrain/campaign.json")
+DEFAULT_DATA_CONFIG_PATH = Path("configs/posttrain/data.json")
 
 
 def normalize_budget_phase(phase: str) -> BudgetPhase:
@@ -112,6 +134,269 @@ DEFAULT_LONG_EXT_GLOBAL_BATCH = 131_072
 DEFAULT_EVAL_MAX_NEW_TOKENS = 1_024
 DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES = 128
 DEFAULT_SHUTDOWN_MARGIN_SECONDS = 30.0
+DEFAULT_RL_ACTION_TOK_PER_S = 1_200.0
+
+
+def nominal_sft_steps_for_scored_tokens(scored_tokens: int, batch_positions: int) -> int:
+    """Return nominal initial SFT step estimate for `scored_tokens` before exact build manifest lookup."""
+    if scored_tokens < 0:
+        raise ValueError(f"sft_scored_tokens must be non-negative, got {scored_tokens}")
+    if batch_positions <= 0:
+        raise ValueError(f"sft_batch_positions must be positive, got {batch_positions}")
+    if scored_tokens == 0:
+        return 0
+    return math.ceil(float(scored_tokens) / (float(batch_positions) * DEFAULT_SFT_SCORED_DENSITY))
+
+
+def _load_json_object(path: Path, label: str) -> dict[str, object]:
+    raw = cast("object", json.loads(path.read_text(encoding="utf-8")))
+    if not isinstance(raw, dict):
+        raise TypeError(f"{label} at {path} must be a JSON object")
+    return {str(k): v for k, v in cast("dict[object, object]", raw).items()}
+
+
+def _load_schema_object(path: Path, label: str, known_keys: tuple[str, ...]) -> dict[str, object]:
+    raw = _load_json_object(path, label)
+    reject_unknown_keys(label, raw, known_keys)
+    missing = [k for k in known_keys if k not in raw]
+    if missing:
+        raise ValueError(f"Missing required {label} keys: {missing}")
+    return raw
+
+
+def _require_int(raw: Mapping[str, object], key: str, label: str) -> int:
+    val = raw[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"{label}.{key} must be an integer, got {val!r}")
+    return val
+
+
+def _optional_int(raw: Mapping[str, object], key: str, label: str) -> int | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"{label}.{key} must be an integer or null, got {val!r}")
+    return val
+
+
+def _require_float(raw: Mapping[str, object], key: str, label: str) -> float:
+    val = raw[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"{label}.{key} must be a number, got {val!r}")
+    return float(val)
+
+
+def _optional_float(raw: Mapping[str, object], key: str, label: str) -> float | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"{label}.{key} must be a number or null, got {val!r}")
+    return float(val)
+
+
+def _require_str(raw: Mapping[str, object], key: str, label: str) -> str:
+    val = raw[key]
+    if not isinstance(val, str):
+        raise TypeError(f"{label}.{key} must be a string, got {val!r}")
+    return val
+
+
+def _optional_str(raw: Mapping[str, object], key: str, label: str) -> str | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise TypeError(f"{label}.{key} must be a string or null, got {val!r}")
+    return val
+
+
+def _parse_float_map(raw: object, label: str) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        raise TypeError(f"{label} must be a mapping of string -> float")
+    out: dict[str, float] = {}
+    for k, v in cast("dict[object, object]", raw).items():
+        if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise TypeError(f"{label}[{k!r}] must be a numeric share, got {v!r}")
+        out[k] = float(v)
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class PostTrainDataConfig:
+    """Explicit schema-validated configuration for post-training data builds (`data.json`)."""
+
+    sft_scored_tokens: int
+    pref_pairs: int
+    max_seq_len: int
+    include_long_buckets: bool
+    batch_positions: int
+    world_size: int
+    local_seed_offset: int
+    tokenizer_relpath: str
+    firewall_relpath: str
+    share_tolerance: float
+    max_local_scored_share: float
+    max_local_record_share: float
+    max_local_code_examples: int
+    opencodeinstruct_concise_share: float
+    min_concise_python_share: float
+    min_closed_tool_loop_share: float
+    min_local_pref_share: float
+    domain_shares: dict[str, float]
+    hf_source_shares: dict[str, dict[str, float]]
+    magicoder_python_share: float
+    magicoder_non_python_share: float
+    local_shares: dict[str, float]
+    local_python_tool_share: float
+
+    def __post_init__(self) -> None:  # noqa: PLR0912
+        """Validate all data-build sizes, buckets, caps, and domain/source share invariants."""
+        if self.sft_scored_tokens <= 0:
+            raise ValueError(f"sft_scored_tokens must be positive, got {self.sft_scored_tokens}")
+        if self.pref_pairs < 0:
+            raise ValueError(f"pref_pairs must be non-negative, got {self.pref_pairs}")
+        if self.max_seq_len not in {2048, 4096, 8192}:
+            raise ValueError(f"max_seq_len must be 2048, 4096, or 8192; got {self.max_seq_len}")
+        if self.batch_positions <= 0 or self.batch_positions % self.max_seq_len != 0:
+            raise ValueError("batch_positions must be a positive multiple of max_seq_len")
+        if self.world_size < 1:
+            raise ValueError(f"world_size must be >= 1, got {self.world_size}")
+        if self.max_local_code_examples < 0:
+            raise ValueError(f"max_local_code_examples must be >= 0, got {self.max_local_code_examples}")
+        for name, val in (
+            ("share_tolerance", self.share_tolerance),
+            ("max_local_scored_share", self.max_local_scored_share),
+            ("max_local_record_share", self.max_local_record_share),
+            ("opencodeinstruct_concise_share", self.opencodeinstruct_concise_share),
+            ("min_concise_python_share", self.min_concise_python_share),
+            ("min_closed_tool_loop_share", self.min_closed_tool_loop_share),
+            ("min_local_pref_share", self.min_local_pref_share),
+            ("magicoder_python_share", self.magicoder_python_share),
+            ("magicoder_non_python_share", self.magicoder_non_python_share),
+            ("local_python_tool_share", self.local_python_tool_share),
+        ):
+            if not math.isfinite(val) or not 0.0 <= val <= 1.0:
+                raise ValueError(f"{name} must lie in [0, 1], got {val!r}")
+        if not self.domain_shares:
+            raise ValueError("domain_shares must be non-empty")
+        for dom, share in self.domain_shares.items():
+            if not math.isfinite(share) or share <= 0.0:
+                raise ValueError(f"domain_shares[{dom!r}] must be finite and positive, got {share!r}")
+        dom_sum = sum(self.domain_shares.values())
+        if abs(dom_sum - 1.0) > 1e-3:
+            raise ValueError(f"domain_shares must sum to 1.0 (±1e-3), got {dom_sum:.6f}")
+        for dom in self.domain_shares:
+            if dom not in self.hf_source_shares:
+                raise ValueError(f"hf_source_shares missing domain {dom!r}")
+            for src, w in self.hf_source_shares[dom].items():
+                if not math.isfinite(w) or w < 0.0:
+                    raise ValueError(f"hf_source_shares[{dom!r}][{src!r}] must be non-negative, got {w!r}")
+        for dom, w in self.local_shares.items():
+            if dom not in self.domain_shares:
+                raise ValueError(f"local_shares references unknown domain {dom!r}")
+            if not math.isfinite(w) or w < 0.0:
+                raise ValueError(f"local_shares[{dom!r}] must be non-negative, got {w!r}")
+        if self.local_python_tool_share > self.local_shares.get("tools", 0.0) + 1e-9:
+            raise ValueError("local_python_tool_share cannot exceed local_shares['tools']")
+
+    @property
+    def required_domains(self) -> tuple[str, ...]:
+        """Ordered domain names required in every production build."""
+        return tuple(self.domain_shares.keys())
+
+    @property
+    def use_long_buckets(self) -> bool:
+        """Whether 4096/8192 long-context buckets are required."""
+        return self.include_long_buckets or self.max_seq_len >= 4096
+
+    @property
+    def nominal_sft_positions(self) -> int:
+        """Nominal packed SFT positions implied by `sft_scored_tokens` and `batch_positions`."""
+        return nominal_sft_steps_for_scored_tokens(self.sft_scored_tokens, self.batch_positions) * self.batch_positions
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize into a JSON-compatible dictionary."""
+        return asdict(self)
+
+    def canonical_sha256(self) -> str:
+        """Return a stable SHA-256 over all data build settings for fail-closed reuse validation."""
+        blob = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> PostTrainDataConfig:
+        """Parse and validate a `PostTrainDataConfig` from a JSON object (rejecting unknown keys)."""
+        known = (
+            "sft_scored_tokens",
+            "pref_pairs",
+            "max_seq_len",
+            "include_long_buckets",
+            "batch_positions",
+            "world_size",
+            "local_seed_offset",
+            "tokenizer_relpath",
+            "firewall_relpath",
+            "share_tolerance",
+            "max_local_scored_share",
+            "max_local_record_share",
+            "max_local_code_examples",
+            "opencodeinstruct_concise_share",
+            "min_concise_python_share",
+            "min_closed_tool_loop_share",
+            "min_local_pref_share",
+            "domain_shares",
+            "hf_source_shares",
+            "magicoder_python_share",
+            "magicoder_non_python_share",
+            "local_shares",
+            "local_python_tool_share",
+        )
+        reject_unknown_keys("PostTrainDataConfig", raw, known)
+        missing = [k for k in known if k not in raw]
+        if missing:
+            raise ValueError(f"Missing required PostTrainDataConfig keys: {missing}")
+        hf_raw = raw["hf_source_shares"]
+        if not isinstance(hf_raw, dict):
+            raise TypeError("PostTrainDataConfig.hf_source_shares must be a mapping")
+        hf_shares: dict[str, dict[str, float]] = {}
+        for dom, src_map in cast("dict[object, object]", hf_raw).items():
+            if not isinstance(dom, str):
+                raise TypeError(f"hf_source_shares domain key must be str, got {dom!r}")
+            hf_shares[dom] = _parse_float_map(src_map, f"PostTrainDataConfig.hf_source_shares[{dom!r}]")
+        return cls(
+            sft_scored_tokens=_require_int(raw, "sft_scored_tokens", "PostTrainDataConfig"),
+            pref_pairs=_require_int(raw, "pref_pairs", "PostTrainDataConfig"),
+            max_seq_len=_require_int(raw, "max_seq_len", "PostTrainDataConfig"),
+            include_long_buckets=parse_bool("PostTrainDataConfig.include_long_buckets", raw["include_long_buckets"]),
+            batch_positions=_require_int(raw, "batch_positions", "PostTrainDataConfig"),
+            world_size=_require_int(raw, "world_size", "PostTrainDataConfig"),
+            local_seed_offset=_require_int(raw, "local_seed_offset", "PostTrainDataConfig"),
+            tokenizer_relpath=_require_str(raw, "tokenizer_relpath", "PostTrainDataConfig"),
+            firewall_relpath=_require_str(raw, "firewall_relpath", "PostTrainDataConfig"),
+            share_tolerance=_require_float(raw, "share_tolerance", "PostTrainDataConfig"),
+            max_local_scored_share=_require_float(raw, "max_local_scored_share", "PostTrainDataConfig"),
+            max_local_record_share=_require_float(raw, "max_local_record_share", "PostTrainDataConfig"),
+            max_local_code_examples=_require_int(raw, "max_local_code_examples", "PostTrainDataConfig"),
+            opencodeinstruct_concise_share=_require_float(
+                raw, "opencodeinstruct_concise_share", "PostTrainDataConfig"
+            ),
+            min_concise_python_share=_require_float(raw, "min_concise_python_share", "PostTrainDataConfig"),
+            min_closed_tool_loop_share=_require_float(raw, "min_closed_tool_loop_share", "PostTrainDataConfig"),
+            min_local_pref_share=_require_float(raw, "min_local_pref_share", "PostTrainDataConfig"),
+            domain_shares=_parse_float_map(raw["domain_shares"], "PostTrainDataConfig.domain_shares"),
+            hf_source_shares=hf_shares,
+            magicoder_python_share=_require_float(raw, "magicoder_python_share", "PostTrainDataConfig"),
+            magicoder_non_python_share=_require_float(raw, "magicoder_non_python_share", "PostTrainDataConfig"),
+            local_shares=_parse_float_map(raw["local_shares"], "PostTrainDataConfig.local_shares"),
+            local_python_tool_share=_require_float(raw, "local_python_tool_share", "PostTrainDataConfig"),
+        )
+
+
+def load_data_config(path: Path) -> PostTrainDataConfig:
+    """Load and validate a `PostTrainDataConfig` JSON file."""
+    return PostTrainDataConfig.from_dict(_load_json_object(path, "PostTrainDataConfig"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +421,19 @@ class PhaseBudgets:
         """Return the configured USD ceiling for `phase` (or `None` if unset)."""
         key = normalize_budget_phase(phase)
         return cast("float | None", getattr(self, key))
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> PhaseBudgets:
+        """Parse per-phase ceilings from JSON (rejecting unknown keys)."""
+        reject_unknown_keys("PhaseBudgets", raw, PHASE_BUDGET_FIELDS)
+        return cls(
+            sft=_optional_float(raw, "sft", "PhaseBudgets"),
+            pref=_optional_float(raw, "pref", "PhaseBudgets"),
+            rl=_optional_float(raw, "rl", "PhaseBudgets"),
+            long_extension=_optional_float(raw, "long_extension", "PhaseBudgets"),
+            eval=_optional_float(raw, "eval", "PhaseBudgets"),
+            calibration=_optional_float(raw, "calibration", "PhaseBudgets"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,13 +468,6 @@ class ThroughputRates:
             raise ValueError("rl_mean_gen_tokens must be finite and positive")
 
 
-TIER_DEFAULT_RL_RATES: dict[PostTrainTier, float] = {
-    "lite": 1_600.0,
-    "standard": 1_200.0,
-    "max": 800.0,
-}
-
-
 @dataclass(frozen=True, slots=True)
 class ScheduledJob:
     """One explicit job in a post-training plan, shared by cost admission and orchestration."""
@@ -190,60 +481,94 @@ class ScheduledJob:
 class PostTrainSpec:
     """Resolved, validated specification for a complete or single-stage post-training run."""
 
-    tier: PostTrainTier
-    stage: PostTrainStage
-    gpu: str
-    world_size: int
-    max_seq_len: int
-    long_extension: LongExtensionMode
-    extension_resume: str | None
-    extra_pretrain_tokens: int
-    sft_packed_positions: int
-    sft_batch_positions: int
-    sft_steps: int
-    long_sft_fraction: float
-    pref_method: PrefMethod
-    pref_pairs: int
-    pref_batch_pairs: int
-    pref_steps: int
-    pref_slot_positions: int
-    rl_prompts: int
-    group_size: int
-    rl_prompts_per_batch: int
-    rl_rollouts: int
-    rl_rollout_batches: int
-    rl_steps: int
-    rl_mean_gen_tokens: int
-    rl_max_new_tokens: int
-    rl_kl_coeff: float
-    sft_lr: float
-    pref_lr: float
-    rl_lr: float
-    emb_lr_scale: float
-    radial_lr_scale: float
-    cpu_build_hours: float
-    extra_cpu_sandbox_usd: float
-    budget_ceiling_usd: float
-    dev_eval_cases_per_domain: int
-    eval_panel: EvalPanelKind
-    seed: int
-    build_id: str
-    parent_path: str | None
-    parent_sha256: str | None
-    resume_from: str | None
-    sft_scored_tokens: int | None = None
+    stage: PostTrainStage = "all"
+    gpu: str = "H100:4"
+    max_seq_len: int = 2048
+    long_extension: LongExtensionMode = "off"
+    extension_resume: str | None = None
+    extra_pretrain_tokens: int = 0
+    sft_batch_positions: int = DEFAULT_SFT_BATCH_POSITIONS
+    sft_steps: int = 2_048
+    sft_scored_tokens: int | None = 67_108_864
     sft_fp8: SftFp8Mode = "off"
+    long_sft_fraction: float = 0.0
+    pref_method: PrefMethod = "simpo"
+    pref_pairs: int = 2_048
+    pref_batch_pairs: int = DEFAULT_PREF_BATCH_PAIRS
+    pref_slot_positions: int = DEFAULT_PREF_SLOT_POSITIONS
+    rl_prompts: int = 512
+    group_size: int = 4
+    rl_prompts_per_batch: int = DEFAULT_RL_PROMPTS_PER_BATCH
+    rl_mean_gen_tokens: int = 256
+    rl_max_new_tokens: int = 1_024
+    rl_kl_coeff: float = 0.0
+    default_rl_action_tok_per_s: float = DEFAULT_RL_ACTION_TOK_PER_S
+    sft_lr: float = 2.0e-5
+    pref_lr: float = 3.0e-6
+    rl_lr: float = 3.0e-6
+    emb_lr_scale: float = 1.0
+    radial_lr_scale: float = 1.0
+    res_alpha_lr_scale: float = 1.0
+    role_pairs_lr_scale: float = 1.0
+    cpu_build_hours: float = 0.50
+    extra_cpu_sandbox_usd: float = 2.00
+    budget_ceiling_usd: float = 100.0
+    phase_budgets: PhaseBudgets = field(default_factory=PhaseBudgets)
+    dev_eval_cases_per_domain: int = 32
+    eval_panel: EvalPanelKind = "dev"
     eval_max_new_tokens: int = DEFAULT_EVAL_MAX_NEW_TOKENS
     eval_after: EvalAfterMode = "off"
     eval_public_examples: int | None = None
     calibrate_for: CalibrateForMode = "all"
-    res_alpha_lr_scale: float = 1.0
-    role_pairs_lr_scale: float = 1.0
-    phase_budgets: PhaseBudgets = field(default_factory=PhaseBudgets)
+    seed: int = 42
+    build_id: str = "pt_cd2_v4"
+    parent_path: str | None = None
+    parent_sha256: str | None = None
+    resume_from: str | None = None
 
-    def _validate_extension_and_sft(self) -> None:  # noqa: PLR0912
-        if self.world_size < 1:
-            raise ValueError(f"world_size must be >= 1, got {self.world_size}")
+    @property
+    def world_size(self) -> int:
+        """Number of GPUs parsed from `self.gpu`."""
+        return parse_modal_gpu_count(self.gpu)
+
+    @property
+    def sft_packed_positions(self) -> int:
+        """Total SFT packed positions (`sft_steps * sft_batch_positions`)."""
+        return self.sft_steps * self.sft_batch_positions
+
+    @property
+    def pref_steps(self) -> int:
+        """Total preference optimizer steps."""
+        if self.pref_method == "off":
+            return 0
+        return self.pref_pairs // self.pref_batch_pairs
+
+    @property
+    def pref_positions(self) -> int:
+        """Total preference training positions including both branches."""
+        return self.pref_pairs * self.pref_slot_positions
+
+    @property
+    def rl_rollouts(self) -> int:
+        """Total RL sampled completions (`rl_prompts * group_size`)."""
+        return self.rl_prompts * self.group_size
+
+    @property
+    def rl_rollout_batches(self) -> int:
+        """Number of RL rollout batches (`rl_prompts // rl_prompts_per_batch`)."""
+        return self.rl_prompts // self.rl_prompts_per_batch
+
+    @property
+    def rl_steps(self) -> int:
+        """Total RL optimizer updates (`2 * rl_rollout_batches`)."""
+        return self.rl_rollout_batches * DEFAULT_RL_MINIBATCHES_PER_ROLLOUT
+
+    @property
+    def long_extension_steps(self) -> int:
+        """Total optimizer updates in the `long_extension` phase at `DEFAULT_LONG_EXT_GLOBAL_BATCH`."""
+        return self.extra_pretrain_tokens // DEFAULT_LONG_EXT_GLOBAL_BATCH
+
+    def _validate_extension_and_sft(self) -> None:
         if self.max_seq_len not in {2048, 4096, 8192}:
             raise ValueError(f"max_seq_len must be 2048, 4096, or 8192; got {self.max_seq_len}")
         if self.stage == "long_extension" and self.long_extension != "run":
@@ -263,10 +588,8 @@ class PostTrainSpec:
             raise ValueError("long_extension='off' must have extra_pretrain_tokens=0")
         if self.sft_batch_positions <= 0 or self.sft_batch_positions % self.max_seq_len != 0:
             raise ValueError("sft_batch_positions must be a positive multiple of max_seq_len")
-        if self.sft_packed_positions < 0 or self.sft_packed_positions % self.sft_batch_positions != 0:
-            raise ValueError("sft_packed_positions must be divisible by sft_batch_positions")
-        if self.sft_steps * self.sft_batch_positions != self.sft_packed_positions:
-            raise ValueError("sft_steps * sft_batch_positions must equal sft_packed_positions")
+        if self.sft_steps < 0:
+            raise ValueError(f"sft_steps must be non-negative, got {self.sft_steps}")
         if self.sft_scored_tokens is not None and self.sft_scored_tokens < 0:
             raise ValueError(f"sft_scored_tokens must be non-negative, got {self.sft_scored_tokens}")
         if not 0.0 <= self.long_sft_fraction <= 1.0:
@@ -274,15 +597,13 @@ class PostTrainSpec:
 
     def _validate_pref(self) -> None:
         if self.pref_method == "off":
-            if self.pref_pairs != 0 or self.pref_steps != 0:
-                raise ValueError("pref_method='off' requires pref_pairs=0 and pref_steps=0")
+            if self.pref_pairs != 0:
+                raise ValueError("pref_method='off' requires pref_pairs=0")
             return
         if self.pref_batch_pairs <= 0 or self.pref_batch_pairs % self.world_size != 0:
             raise ValueError("pref_batch_pairs must be a positive multiple of world_size")
         if self.pref_pairs < 0 or self.pref_pairs % self.pref_batch_pairs != 0:
             raise ValueError("pref_pairs must be divisible by pref_batch_pairs")
-        if self.pref_steps * self.pref_batch_pairs != self.pref_pairs:
-            raise ValueError("pref_steps * pref_batch_pairs must equal pref_pairs")
 
     def _validate_rl(self) -> None:
         if self.group_size < 2:
@@ -295,16 +616,13 @@ class PostTrainSpec:
             )
         if self.rl_prompts < 0 or self.rl_prompts % self.rl_prompts_per_batch != 0:
             raise ValueError("rl_prompts must be divisible by rl_prompts_per_batch")
-        if self.rl_rollouts != self.rl_prompts * self.group_size:
-            raise ValueError("rl_rollouts must equal rl_prompts * group_size")
-        if self.rl_rollout_batches != self.rl_prompts // self.rl_prompts_per_batch:
-            raise ValueError("rl_rollout_batches must equal rl_prompts // rl_prompts_per_batch")
-        if self.rl_steps != self.rl_rollout_batches * DEFAULT_RL_MINIBATCHES_PER_ROLLOUT:
-            raise ValueError("rl_steps must equal 2 * rl_rollout_batches")
+        if not math.isfinite(self.default_rl_action_tok_per_s) or self.default_rl_action_tok_per_s <= 0.0:
+            raise ValueError("default_rl_action_tok_per_s must be finite and positive")
 
     def __post_init__(self) -> None:
         """Validate all post-training stage counts, divisibility, and budget invariants."""
         _ = gpu_hourly_rate_usd(self.gpu)
+        _ = self.world_size
         self._validate_extension_and_sft()
         self._validate_pref()
         self._validate_rl()
@@ -342,16 +660,6 @@ class PostTrainSpec:
         if self.parent_sha256 is not None and not _is_hex_sha256(self.parent_sha256):
             raise ValueError(f"parent_sha256 must be 64 lowercase hex chars, got {self.parent_sha256!r}")
 
-    @property
-    def pref_positions(self) -> int:
-        """Total preference training positions including both branches."""
-        return self.pref_pairs * self.pref_slot_positions
-
-    @property
-    def long_extension_steps(self) -> int:
-        """Total optimizer updates in the `long_extension` phase at `DEFAULT_LONG_EXT_GLOBAL_BATCH`."""
-        return self.extra_pretrain_tokens // DEFAULT_LONG_EXT_GLOBAL_BATCH
-
     def canonical_sha256(self) -> str:
         """Return a stable SHA-256 over the campaign plan (excluding routing and spending ceilings)."""
         d = asdict(self)
@@ -373,7 +681,6 @@ class PostTrainSpec:
         eff_parent_sha = self.parent_sha256 if effective_parent_sha is None else effective_parent_sha
         payload: dict[str, object] = {
             "phase": norm,
-            "tier": self.tier,
             "world_size": self.world_size,
             "max_seq_len": self.max_seq_len,
             "long_extension": self.long_extension,
@@ -463,56 +770,189 @@ class PostTrainSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class PostTrainOverrides:
-    """Explicit CLI/programmatic overrides applied on top of a named tier preset."""
+class LoadedPostTrainConfig:
+    """Complete resolved post-training configuration loaded from `campaign.json` and its aspect configs."""
 
-    stage: PostTrainStage | None = None
-    gpu: str | None = None
-    long_extension: LongExtensionMode | None = None
-    extension_resume: str | None = None
-    long_extension_tokens: int | None = None
-    long_extension_steps: int | None = None
-    sft_tokens: int | None = None
-    sft_scored_tokens: int | None = None
-    sft_steps: int | None = None
-    sft_batch_positions: int | None = None
-    sft_fp8: SftFp8Mode | None = None
-    pref: PrefMethod | None = None
-    pref_pairs: int | None = None
-    pref_steps: int | None = None
-    pref_batch_pairs: int | None = None
-    rl_prompts: int | None = None
-    rl_steps: int | None = None
-    rl_prompts_per_batch: int | None = None
-    group_size: int | None = None
-    rollouts: int | None = None
-    max_new_tokens: int | None = None
-    kl: float | None = None
-    seed: int | None = None
-    resume: str | None = None
-    eval_panel: EvalPanelKind | None = None
-    eval_after: EvalAfterMode | None = None
-    eval_max_new_tokens: int | None = None
-    eval_cases_per_domain: int | None = None
-    eval_public_examples: int | None = None
-    calibrate_for: CalibrateForMode | None = None
-    budget_usd: float | None = None
-    sft_budget_usd: float | None = None
-    pref_budget_usd: float | None = None
-    rl_budget_usd: float | None = None
-    long_extension_budget_usd: float | None = None
-    eval_budget_usd: float | None = None
-    calibration_budget_usd: float | None = None
-    build_id: str | None = None
-    parent: str | None = None
-    parent_sha256: str | None = None
-    sft_lr: float | None = None
-    pref_lr: float | None = None
-    rl_lr: float | None = None
-    emb_lr_scale: float | None = None
-    radial_lr_scale: float | None = None
-    res_alpha_lr_scale: float | None = None
-    role_pairs_lr_scale: float | None = None
+    spec: PostTrainSpec
+    data_config: PostTrainDataConfig
+    run_name: str
+    expected_corpus_manifest_hash: str | None
+    tokenizer_relpath: str
+    required_milestone: RequiredMilestone | None
+    pilot_batches: int
+    pilot_min_mixed_frac: float
+
+
+def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa: PLR0914
+    """Load and validate `campaign.json` and its linked aspect config files (`data`/`sft`/`pref`/`rl`/`eval`)."""
+    base_dir = campaign_path.parent
+    camp = _load_schema_object(
+        campaign_path,
+        "PostTrainCampaignConfig",
+        (
+            "run_name",
+            "build_id",
+            "stage",
+            "gpu",
+            "max_seq_len",
+            "seed",
+            "parent_path",
+            "parent_sha256",
+            "expected_corpus_manifest_hash",
+            "tokenizer_relpath",
+            "required_milestone",
+            "long_extension",
+            "extension_resume",
+            "extra_pretrain_tokens",
+            "emb_lr_scale",
+            "radial_lr_scale",
+            "res_alpha_lr_scale",
+            "role_pairs_lr_scale",
+            "cpu_build_hours",
+            "extra_cpu_sandbox_usd",
+            "budget_ceiling_usd",
+            "phase_budgets",
+            "data_config",
+            "sft_config",
+            "pref_config",
+            "rl_config",
+            "eval_config",
+        ),
+    )
+
+    def _aspect_path(key: str) -> Path:
+        raw_p = Path(_require_str(camp, key, "PostTrainCampaignConfig"))
+        return raw_p if raw_p.is_absolute() else base_dir / raw_p
+
+    data_cfg = load_data_config(_aspect_path("data_config"))
+    sft_raw = _load_schema_object(
+        _aspect_path("sft_config"),
+        "SftConfig",
+        ("scored_tokens", "steps", "batch_positions", "fp8", "long_sft_fraction", "lr"),
+    )
+    sft_batch = _require_int(sft_raw, "batch_positions", "SftConfig")
+    sft_scored = _optional_int(sft_raw, "scored_tokens", "SftConfig")
+    sft_steps_raw = _optional_int(sft_raw, "steps", "SftConfig")
+    if sft_scored is not None and sft_steps_raw is not None:
+        raise ValueError("SftConfig must set either scored_tokens or steps, not both")
+    if sft_steps_raw is not None:
+        sft_steps = sft_steps_raw
+    elif sft_scored is not None:
+        sft_steps = nominal_sft_steps_for_scored_tokens(sft_scored, sft_batch)
+    else:
+        raise ValueError("SftConfig must set scored_tokens or steps")
+
+    pref_raw = _load_schema_object(
+        _aspect_path("pref_config"),
+        "PrefConfig",
+        ("method", "pairs", "batch_pairs", "slot_positions", "lr"),
+    )
+    rl_raw = _load_schema_object(
+        _aspect_path("rl_config"),
+        "RlConfig",
+        (
+            "prompts",
+            "group_size",
+            "prompts_per_batch",
+            "mean_gen_tokens",
+            "max_new_tokens",
+            "kl_coeff",
+            "lr",
+            "default_action_tok_per_s",
+            "pilot_batches",
+            "pilot_min_mixed_frac",
+        ),
+    )
+    eval_raw = _load_schema_object(
+        _aspect_path("eval_config"),
+        "EvalConfig",
+        (
+            "panel",
+            "eval_after",
+            "dev_cases_per_domain",
+            "max_new_tokens",
+            "public_examples",
+            "calibrate_for",
+        ),
+    )
+
+    pb_raw = camp["phase_budgets"]
+    if not isinstance(pb_raw, dict):
+        raise TypeError("PostTrainCampaignConfig.phase_budgets must be a JSON object")
+    phase_budgets = PhaseBudgets.from_dict(cast("Mapping[str, object]", pb_raw))
+    parent_sha_raw = _optional_str(camp, "parent_sha256", "PostTrainCampaignConfig")
+    milestone_raw = _optional_str(camp, "required_milestone", "PostTrainCampaignConfig")
+    milestone: RequiredMilestone | None = None
+    if milestone_raw is not None:
+        parsed_milestone: RequiredMilestone = parse_choice(
+            "PostTrainCampaignConfig.required_milestone", milestone_raw, REQUIRED_MILESTONES
+        )
+        milestone = parsed_milestone
+    spec = PostTrainSpec(
+        stage=parse_choice("PostTrainCampaignConfig.stage", camp["stage"], POSTTRAIN_STAGES),
+        gpu=_require_str(camp, "gpu", "PostTrainCampaignConfig"),
+        max_seq_len=_require_int(camp, "max_seq_len", "PostTrainCampaignConfig"),
+        long_extension=parse_choice(
+            "PostTrainCampaignConfig.long_extension", camp["long_extension"], LONG_EXTENSION_MODES
+        ),
+        extension_resume=_optional_str(camp, "extension_resume", "PostTrainCampaignConfig"),
+        extra_pretrain_tokens=_require_int(camp, "extra_pretrain_tokens", "PostTrainCampaignConfig"),
+        sft_batch_positions=sft_batch,
+        sft_steps=sft_steps,
+        sft_scored_tokens=sft_scored,
+        sft_fp8=parse_choice("SftConfig.fp8", sft_raw["fp8"], SFT_FP8_MODES),
+        long_sft_fraction=_require_float(sft_raw, "long_sft_fraction", "SftConfig"),
+        pref_method=parse_choice("PrefConfig.method", pref_raw["method"], PREF_METHODS),
+        pref_pairs=_require_int(pref_raw, "pairs", "PrefConfig"),
+        pref_batch_pairs=_require_int(pref_raw, "batch_pairs", "PrefConfig"),
+        pref_slot_positions=_require_int(pref_raw, "slot_positions", "PrefConfig"),
+        rl_prompts=_require_int(rl_raw, "prompts", "RlConfig"),
+        group_size=_require_int(rl_raw, "group_size", "RlConfig"),
+        rl_prompts_per_batch=_require_int(rl_raw, "prompts_per_batch", "RlConfig"),
+        rl_mean_gen_tokens=_require_int(rl_raw, "mean_gen_tokens", "RlConfig"),
+        rl_max_new_tokens=_require_int(rl_raw, "max_new_tokens", "RlConfig"),
+        rl_kl_coeff=_require_float(rl_raw, "kl_coeff", "RlConfig"),
+        default_rl_action_tok_per_s=_require_float(rl_raw, "default_action_tok_per_s", "RlConfig"),
+        sft_lr=_require_float(sft_raw, "lr", "SftConfig"),
+        pref_lr=_require_float(pref_raw, "lr", "PrefConfig"),
+        rl_lr=_require_float(rl_raw, "lr", "RlConfig"),
+        emb_lr_scale=_require_float(camp, "emb_lr_scale", "PostTrainCampaignConfig"),
+        radial_lr_scale=_require_float(camp, "radial_lr_scale", "PostTrainCampaignConfig"),
+        res_alpha_lr_scale=_require_float(camp, "res_alpha_lr_scale", "PostTrainCampaignConfig"),
+        role_pairs_lr_scale=_require_float(camp, "role_pairs_lr_scale", "PostTrainCampaignConfig"),
+        cpu_build_hours=_require_float(camp, "cpu_build_hours", "PostTrainCampaignConfig"),
+        extra_cpu_sandbox_usd=_require_float(camp, "extra_cpu_sandbox_usd", "PostTrainCampaignConfig"),
+        budget_ceiling_usd=_require_float(camp, "budget_ceiling_usd", "PostTrainCampaignConfig"),
+        phase_budgets=phase_budgets,
+        dev_eval_cases_per_domain=_require_int(eval_raw, "dev_cases_per_domain", "EvalConfig"),
+        eval_panel=parse_choice("EvalConfig.panel", eval_raw["panel"], EVAL_PANEL_KINDS),
+        eval_max_new_tokens=_require_int(eval_raw, "max_new_tokens", "EvalConfig"),
+        eval_after=parse_choice("EvalConfig.eval_after", eval_raw["eval_after"], EVAL_AFTER_MODES),
+        eval_public_examples=_optional_int(eval_raw, "public_examples", "EvalConfig"),
+        calibrate_for=parse_choice("EvalConfig.calibrate_for", eval_raw["calibrate_for"], CALIBRATE_FOR_MODES),
+        seed=_require_int(camp, "seed", "PostTrainCampaignConfig"),
+        build_id=_require_str(camp, "build_id", "PostTrainCampaignConfig"),
+        parent_path=_optional_str(camp, "parent_path", "PostTrainCampaignConfig"),
+        parent_sha256=None if parent_sha_raw is None else parent_sha_raw.lower(),
+    )
+    pilot_batches = _require_int(rl_raw, "pilot_batches", "RlConfig")
+    pilot_min_mixed_frac = _require_float(rl_raw, "pilot_min_mixed_frac", "RlConfig")
+    if pilot_batches <= 0:
+        raise ValueError(f"RlConfig.pilot_batches must be positive, got {pilot_batches}")
+    if not math.isfinite(pilot_min_mixed_frac) or not 0.0 <= pilot_min_mixed_frac <= 1.0:
+        raise ValueError(f"RlConfig.pilot_min_mixed_frac must lie in [0, 1], got {pilot_min_mixed_frac!r}")
+    return LoadedPostTrainConfig(
+        spec=spec,
+        data_config=data_cfg,
+        run_name=_require_str(camp, "run_name", "PostTrainCampaignConfig"),
+        expected_corpus_manifest_hash=_optional_str(
+            camp, "expected_corpus_manifest_hash", "PostTrainCampaignConfig"
+        ),
+        tokenizer_relpath=_require_str(camp, "tokenizer_relpath", "PostTrainCampaignConfig"),
+        required_milestone=milestone,
+        pilot_batches=pilot_batches,
+        pilot_min_mixed_frac=pilot_min_mixed_frac,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,7 +1119,7 @@ def affordable_timeout_seconds(  # noqa: PLR0913
 
 @dataclass(frozen=True, slots=True)
 class AdmissionResult:
-    """Cost admission verdict with per-phase projections and an affordable fallback suggestion."""
+    """Cost admission verdict with per-phase projections and optional affordable fallback."""
 
     admitted: bool
     estimate: CostEstimate
@@ -693,433 +1133,11 @@ def _is_hex_sha256(val: str) -> bool:
     return len(val) == 64 and all(ch in "0123456789abcdef" for ch in val)
 
 
-def _base_preset(tier: PostTrainTier) -> PostTrainSpec:
-    if tier == "lite":
-        return PostTrainSpec(
-            tier="lite",
-            stage="all",
-            gpu="H100:4",
-            world_size=4,
-            max_seq_len=2048,
-            long_extension="off",
-            extension_resume=None,
-            extra_pretrain_tokens=0,
-            sft_packed_positions=67_108_864,
-            sft_batch_positions=DEFAULT_SFT_BATCH_POSITIONS,
-            sft_steps=1_024,
-            sft_scored_tokens=33_554_432,
-            sft_fp8="off",
-            long_sft_fraction=0.0,
-            pref_method="simpo",
-            pref_pairs=2_048,
-            pref_batch_pairs=DEFAULT_PREF_BATCH_PAIRS,
-            pref_steps=64,
-            pref_slot_positions=DEFAULT_PREF_SLOT_POSITIONS,
-            rl_prompts=1_024,
-            group_size=4,
-            rl_prompts_per_batch=DEFAULT_RL_PROMPTS_PER_BATCH,
-            rl_rollouts=4_096,
-            rl_rollout_batches=64,
-            rl_steps=128,
-            rl_mean_gen_tokens=256,
-            rl_max_new_tokens=1_024,
-            rl_kl_coeff=0.0,
-            sft_lr=2.0e-5,
-            pref_lr=3.0e-6,
-            rl_lr=3.0e-6,
-            emb_lr_scale=1.0,
-            radial_lr_scale=1.0,
-            res_alpha_lr_scale=1.0,
-            role_pairs_lr_scale=1.0,
-            cpu_build_hours=0.50,
-            extra_cpu_sandbox_usd=1.50,
-            budget_ceiling_usd=60.0,
-            phase_budgets=PhaseBudgets(sft=40.0, pref=10.0, rl=15.0, eval=15.0, calibration=5.0),
-            dev_eval_cases_per_domain=32,
-            eval_panel="dev",
-            eval_max_new_tokens=DEFAULT_EVAL_MAX_NEW_TOKENS,
-            eval_after="off",
-            calibrate_for="all",
-            seed=42,
-            build_id="pt01",
-            parent_path=None,
-            parent_sha256=None,
-            resume_from=None,
-        )
-    if tier == "standard":
-        return PostTrainSpec(
-            tier="standard",
-            stage="all",
-            gpu="H100:4",
-            world_size=4,
-            max_seq_len=2048,
-            long_extension="off",
-            extension_resume=None,
-            extra_pretrain_tokens=0,
-            sft_packed_positions=134_217_728,
-            sft_batch_positions=DEFAULT_SFT_BATCH_POSITIONS,
-            sft_steps=2_048,
-            sft_scored_tokens=67_108_864,
-            sft_fp8="off",
-            long_sft_fraction=0.0,
-            pref_method="simpo",
-            pref_pairs=8_192,
-            pref_batch_pairs=DEFAULT_PREF_BATCH_PAIRS,
-            pref_steps=256,
-            pref_slot_positions=DEFAULT_PREF_SLOT_POSITIONS,
-            rl_prompts=4_096,
-            group_size=4,
-            rl_prompts_per_batch=DEFAULT_RL_PROMPTS_PER_BATCH,
-            rl_rollouts=16_384,
-            rl_rollout_batches=256,
-            rl_steps=512,
-            rl_mean_gen_tokens=320,
-            rl_max_new_tokens=1_536,
-            rl_kl_coeff=0.0,
-            sft_lr=2.0e-5,
-            pref_lr=3.0e-6,
-            rl_lr=3.0e-6,
-            emb_lr_scale=1.0,
-            radial_lr_scale=1.0,
-            res_alpha_lr_scale=1.0,
-            role_pairs_lr_scale=1.0,
-            cpu_build_hours=1.00,
-            extra_cpu_sandbox_usd=4.00,
-            budget_ceiling_usd=160.0,
-            phase_budgets=PhaseBudgets(sft=75.0, pref=15.0, rl=50.0, eval=25.0, calibration=10.0),
-            dev_eval_cases_per_domain=64,
-            eval_panel="dev",
-            eval_max_new_tokens=DEFAULT_EVAL_MAX_NEW_TOKENS,
-            eval_after="off",
-            calibrate_for="all",
-            seed=42,
-            build_id="pt01",
-            parent_path=None,
-            parent_sha256=None,
-            resume_from=None,
-        )
-    return PostTrainSpec(
-        tier="max",
-        stage="all",
-        gpu="H100:8",
-        world_size=8,
-        max_seq_len=8192,
-        long_extension="run",
-        extension_resume=None,
-        extra_pretrain_tokens=DEFAULT_LONG_EXT_TOKENS,
-        sft_packed_positions=268_435_456,
-        sft_batch_positions=DEFAULT_SFT_BATCH_POSITIONS,
-        sft_steps=4_096,
-        sft_scored_tokens=134_217_728,
-        sft_fp8="off",
-        long_sft_fraction=0.125,
-        pref_method="simpo",
-        pref_pairs=12_288,
-        pref_batch_pairs=DEFAULT_PREF_BATCH_PAIRS,
-        pref_steps=384,
-        pref_slot_positions=DEFAULT_PREF_SLOT_POSITIONS,
-        rl_prompts=6_144,
-        group_size=4,
-        rl_prompts_per_batch=DEFAULT_RL_PROMPTS_PER_BATCH,
-        rl_rollouts=24_576,
-        rl_rollout_batches=384,
-        rl_steps=768,
-        rl_mean_gen_tokens=384,
-        rl_max_new_tokens=3_072,
-        rl_kl_coeff=0.0,
-        sft_lr=2.0e-5,
-        pref_lr=3.0e-6,
-        rl_lr=3.0e-6,
-        emb_lr_scale=1.0,
-        radial_lr_scale=1.0,
-        res_alpha_lr_scale=1.0,
-        role_pairs_lr_scale=1.0,
-        cpu_build_hours=1.50,
-        extra_cpu_sandbox_usd=7.00,
-        budget_ceiling_usd=450.0,
-        phase_budgets=PhaseBudgets(
-            sft=200.0, pref=20.0, rl=110.0, long_extension=75.0, eval=35.0, calibration=15.0
-        ),
-        dev_eval_cases_per_domain=128,
-        eval_panel="dev",
-        eval_max_new_tokens=DEFAULT_EVAL_MAX_NEW_TOKENS,
-        eval_after="off",
-        calibrate_for="all",
-        seed=42,
-        build_id="pt01",
-        parent_path=None,
-        parent_sha256=None,
-        resume_from=None,
-    )
-
-
-def _nominal_steps_for_scored_tokens(scored_tokens: int, batch_positions: int) -> int:
-    if scored_tokens < 0:
-        raise ValueError(f"sft_scored_tokens must be non-negative, got {scored_tokens}")
-    if scored_tokens == 0:
-        return 0
-    return math.ceil(float(scored_tokens) / (float(batch_positions) * DEFAULT_SFT_SCORED_DENSITY))
-
-
-def _resolve_sft_counts(
-    base: PostTrainSpec, ov: PostTrainOverrides
-) -> tuple[int, int, int, int | None]:
-    batch = base.sft_batch_positions if ov.sft_batch_positions is None else ov.sft_batch_positions
-    if batch <= 0:
-        raise ValueError(f"sft_batch_positions must be positive, got {batch}")
-    if ov.sft_scored_tokens is not None and (ov.sft_tokens is not None or ov.sft_steps is not None):
-        raise ValueError("Pass either sft_scored_tokens or sft_steps/sft_tokens, not both")
-    if ov.sft_tokens is not None and ov.sft_steps is not None:
-        if ov.sft_tokens != ov.sft_steps * batch:
-            raise ValueError(
-                f"Inconsistent SFT overrides: sft_tokens={ov.sft_tokens} != "
-                + f"sft_steps({ov.sft_steps}) * batch({batch})"
-            )
-        return ov.sft_tokens, batch, ov.sft_steps, None
-    if ov.sft_tokens is not None:
-        if ov.sft_tokens < 0 or ov.sft_tokens % batch != 0:
-            raise ValueError(f"sft_tokens={ov.sft_tokens} must be a non-negative multiple of {batch}")
-        return ov.sft_tokens, batch, ov.sft_tokens // batch, None
-    if ov.sft_steps is not None:
-        if ov.sft_steps < 0:
-            raise ValueError(f"sft_steps must be non-negative, got {ov.sft_steps}")
-        return ov.sft_steps * batch, batch, ov.sft_steps, None
-    if ov.sft_scored_tokens is not None:
-        steps = _nominal_steps_for_scored_tokens(ov.sft_scored_tokens, batch)
-        return steps * batch, batch, steps, ov.sft_scored_tokens
-    if batch != base.sft_batch_positions and base.sft_scored_tokens is not None:
-        steps = _nominal_steps_for_scored_tokens(base.sft_scored_tokens, batch)
-        return steps * batch, batch, steps, base.sft_scored_tokens
-    return base.sft_packed_positions, batch, base.sft_steps, base.sft_scored_tokens
-
-
-def _resolve_pref_counts(
-    base: PostTrainSpec, ov: PostTrainOverrides
-) -> tuple[PrefMethod, int, int, int]:
-    method = base.pref_method if ov.pref is None else ov.pref
-    batch = base.pref_batch_pairs if ov.pref_batch_pairs is None else ov.pref_batch_pairs
-    if method == "off":
-        if ov.pref_pairs not in {None, 0} or ov.pref_steps not in {None, 0}:
-            raise ValueError("pref='off' cannot be combined with nonzero pref_pairs or pref_steps")
-        return "off", 0, batch, 0
-    if batch <= 0:
-        raise ValueError(f"pref_batch_pairs must be positive, got {batch}")
-    if ov.pref_pairs is not None and ov.pref_steps is not None:
-        if ov.pref_pairs != ov.pref_steps * batch:
-            raise ValueError(
-                f"Inconsistent preference overrides: pref_pairs={ov.pref_pairs} != "
-                + f"pref_steps({ov.pref_steps}) * batch({batch})"
-            )
-        return method, ov.pref_pairs, batch, ov.pref_steps
-    if ov.pref_pairs is not None:
-        if ov.pref_pairs < 0 or ov.pref_pairs % batch != 0:
-            raise ValueError(f"pref_pairs={ov.pref_pairs} must be a non-negative multiple of {batch}")
-        return method, ov.pref_pairs, batch, ov.pref_pairs // batch
-    if ov.pref_steps is not None:
-        if ov.pref_steps < 0:
-            raise ValueError(f"pref_steps must be non-negative, got {ov.pref_steps}")
-        return method, ov.pref_steps * batch, batch, ov.pref_steps
-    if batch != base.pref_batch_pairs:
-        if base.pref_pairs % batch != 0:
-            raise ValueError(f"preset pref_pairs={base.pref_pairs} is not divisible by pref_batch_pairs={batch}")
-        return method, base.pref_pairs, batch, base.pref_pairs // batch
-    return method, base.pref_pairs, batch, base.pref_steps
-
-
-def _resolve_rl_counts(
-    base: PostTrainSpec, ov: PostTrainOverrides
-) -> tuple[int, int, int, int, int, int]:
-    group = base.group_size if ov.group_size is None else ov.group_size
-    if group < 2:
-        raise ValueError(f"group_size must be >= 2, got {group}")
-    ppb = base.rl_prompts_per_batch if ov.rl_prompts_per_batch is None else ov.rl_prompts_per_batch
-    if ppb <= 0:
-        raise ValueError(f"rl_prompts_per_batch must be positive, got {ppb}")
-    mpr = DEFAULT_RL_MINIBATCHES_PER_ROLLOUT
-    prompts_from_steps: int | None = None
-    if ov.rl_steps is not None:
-        if ov.rl_steps < 0 or ov.rl_steps % mpr != 0:
-            raise ValueError(f"rl_steps={ov.rl_steps} must be an even non-negative integer")
-        prompts_from_steps = (ov.rl_steps // mpr) * ppb
-    prompts_from_rollouts: int | None = None
-    if ov.rollouts is not None:
-        if ov.rollouts < 0 or ov.rollouts % group != 0:
-            raise ValueError(f"rollouts={ov.rollouts} must be divisible by group_size={group}")
-        prompts_from_rollouts = ov.rollouts // group
-    candidates = [x for x in (ov.rl_prompts, prompts_from_steps, prompts_from_rollouts) if x is not None]
-    if candidates and len(set(candidates)) > 1:
-        raise ValueError(
-            "Inconsistent RL overrides: "
-            + f"rl_prompts={ov.rl_prompts}, rl_steps={ov.rl_steps}, rollouts={ov.rollouts}, group_size={group}"
-        )
-    prompts = candidates[0] if candidates else base.rl_prompts
-    if prompts < 0 or prompts % ppb != 0:
-        raise ValueError(f"rl_prompts={prompts} must be divisible by rl_prompts_per_batch={ppb}")
-    rollout_batches = prompts // ppb
-    return prompts, group, ppb, prompts * group, rollout_batches, rollout_batches * mpr
-
-
-def _resolve_long_extension_tokens(
-    long_ext: LongExtensionMode, ov: PostTrainOverrides
-) -> int:
-    if long_ext != "run":
-        if ov.long_extension_tokens not in {None, 0} or ov.long_extension_steps not in {None, 0}:
-            raise ValueError(
-                f"long_extension={long_ext!r} cannot be combined with nonzero long_extension_tokens/steps"
-            )
-        return 0
-    batch = DEFAULT_LONG_EXT_GLOBAL_BATCH
-    if ov.long_extension_tokens is not None and ov.long_extension_steps is not None:
-        if ov.long_extension_tokens != ov.long_extension_steps * batch:
-            raise ValueError(
-                f"Inconsistent long_extension overrides: tokens={ov.long_extension_tokens} != "
-                + f"steps({ov.long_extension_steps}) * {batch}"
-            )
-        return ov.long_extension_tokens
-    if ov.long_extension_tokens is not None:
-        if ov.long_extension_tokens <= 0 or ov.long_extension_tokens % batch != 0:
-            raise ValueError(
-                f"long_extension_tokens={ov.long_extension_tokens} must be a positive multiple of {batch}"
-            )
-        return ov.long_extension_tokens
-    if ov.long_extension_steps is not None:
-        if ov.long_extension_steps <= 0:
-            raise ValueError(f"long_extension_steps must be positive, got {ov.long_extension_steps}")
-        return ov.long_extension_steps * batch
-    return DEFAULT_LONG_EXT_TOKENS
-
-
-def _resolve_budgets(
-    base: PostTrainSpec,
-    ov: PostTrainOverrides,
-    *,
-    long_ext: LongExtensionMode,
-) -> tuple[float, PhaseBudgets]:
-    phase_budgets = PhaseBudgets(
-        sft=base.phase_budgets.sft if ov.sft_budget_usd is None else ov.sft_budget_usd,
-        pref=base.phase_budgets.pref if ov.pref_budget_usd is None else ov.pref_budget_usd,
-        rl=base.phase_budgets.rl if ov.rl_budget_usd is None else ov.rl_budget_usd,
-        long_extension=(
-            ov.long_extension_budget_usd
-            if ov.long_extension_budget_usd is not None
-            else (base.phase_budgets.long_extension if long_ext == "run" else None)
-        ),
-        eval=base.phase_budgets.eval if ov.eval_budget_usd is None else ov.eval_budget_usd,
-        calibration=(
-            base.phase_budgets.calibration
-            if ov.calibration_budget_usd is None
-            else ov.calibration_budget_usd
-        ),
-    )
-    budget_ceiling = base.budget_ceiling_usd if ov.budget_usd is None else ov.budget_usd
-    return budget_ceiling, phase_budgets
-
-
-def resolve_plan(  # noqa: PLR0914
-    tier: PostTrainTier,
-    overrides: PostTrainOverrides | None = None,
-) -> PostTrainSpec:
-    """Resolve a named tier plus explicit overrides into a validated `PostTrainSpec`."""
-    base = _base_preset(tier)
-    ov = PostTrainOverrides() if overrides is None else overrides
-
-    stage = base.stage if ov.stage is None else ov.stage
-    eval_panel = base.eval_panel if ov.eval_panel is None else ov.eval_panel
-    eval_after = base.eval_after if ov.eval_after is None else ov.eval_after
-
-    gpu = base.gpu if ov.gpu is None else ov.gpu
-    world_size = parse_modal_gpu_count(gpu)
-    if ov.long_extension is not None:
-        long_ext = ov.long_extension
-    elif stage == "long_extension":
-        long_ext = "run"
-    else:
-        long_ext = base.long_extension
-    extra_pretrain = _resolve_long_extension_tokens(long_ext, ov)
-    if long_ext in {"run", "reuse"}:
-        max_seq_len = 8192
-        long_sft_frac = base.long_sft_fraction if base.long_sft_fraction > 0.0 else 0.125
-    else:
-        max_seq_len = 2048
-        long_sft_frac = 0.0
-
-    sft_pos, sft_batch, sft_steps, sft_scored = _resolve_sft_counts(base, ov)
-    pref_method, pref_pairs, pref_batch, pref_steps = _resolve_pref_counts(base, ov)
-    rl_prompts, group_size, rl_ppb, rl_rollouts, rl_batches, rl_steps = _resolve_rl_counts(base, ov)
-
-    # Preserve Standard's configured H=1536; only reduce if a long-context tier is explicitly overridden to 2K.
-    default_max_new = (
-        min(base.rl_max_new_tokens, max_seq_len - 512)
-        if base.rl_max_new_tokens > max_seq_len - 256
-        else base.rl_max_new_tokens
-    )
-    resolved_max_new = default_max_new if ov.max_new_tokens is None else ov.max_new_tokens
-    resolved_eval_max_new = (
-        base.eval_max_new_tokens if ov.eval_max_new_tokens is None else ov.eval_max_new_tokens
-    )
-    budget_ceiling, phase_budgets = _resolve_budgets(base, ov, long_ext=long_ext)
-    parent_sha = ov.parent_sha256.lower() if ov.parent_sha256 is not None else base.parent_sha256
-    return PostTrainSpec(
-        tier=tier,
-        stage=stage,
-        gpu=gpu,
-        world_size=world_size,
-        max_seq_len=max_seq_len,
-        long_extension=long_ext,
-        extension_resume=base.extension_resume if ov.extension_resume is None else ov.extension_resume,
-        extra_pretrain_tokens=extra_pretrain,
-        sft_packed_positions=sft_pos,
-        sft_batch_positions=sft_batch,
-        sft_steps=sft_steps,
-        sft_scored_tokens=sft_scored,
-        sft_fp8=base.sft_fp8 if ov.sft_fp8 is None else ov.sft_fp8,
-        long_sft_fraction=long_sft_frac,
-        pref_method=pref_method,
-        pref_pairs=pref_pairs,
-        pref_batch_pairs=pref_batch,
-        pref_steps=pref_steps,
-        pref_slot_positions=base.pref_slot_positions,
-        rl_prompts=rl_prompts,
-        group_size=group_size,
-        rl_prompts_per_batch=rl_ppb,
-        rl_rollouts=rl_rollouts,
-        rl_rollout_batches=rl_batches,
-        rl_steps=rl_steps,
-        rl_mean_gen_tokens=base.rl_mean_gen_tokens,
-        rl_max_new_tokens=resolved_max_new,
-        rl_kl_coeff=base.rl_kl_coeff if ov.kl is None else ov.kl,
-        sft_lr=base.sft_lr if ov.sft_lr is None else ov.sft_lr,
-        pref_lr=base.pref_lr if ov.pref_lr is None else ov.pref_lr,
-        rl_lr=base.rl_lr if ov.rl_lr is None else ov.rl_lr,
-        emb_lr_scale=base.emb_lr_scale if ov.emb_lr_scale is None else ov.emb_lr_scale,
-        radial_lr_scale=base.radial_lr_scale if ov.radial_lr_scale is None else ov.radial_lr_scale,
-        res_alpha_lr_scale=base.res_alpha_lr_scale if ov.res_alpha_lr_scale is None else ov.res_alpha_lr_scale,
-        role_pairs_lr_scale=base.role_pairs_lr_scale if ov.role_pairs_lr_scale is None else ov.role_pairs_lr_scale,
-        cpu_build_hours=base.cpu_build_hours,
-        extra_cpu_sandbox_usd=base.extra_cpu_sandbox_usd,
-        budget_ceiling_usd=budget_ceiling,
-        phase_budgets=phase_budgets,
-        dev_eval_cases_per_domain=(
-            base.dev_eval_cases_per_domain if ov.eval_cases_per_domain is None else ov.eval_cases_per_domain
-        ),
-        eval_panel=eval_panel,
-        eval_max_new_tokens=resolved_eval_max_new,
-        eval_after=eval_after,
-        eval_public_examples=ov.eval_public_examples,
-        calibrate_for=base.calibrate_for if ov.calibrate_for is None else ov.calibrate_for,
-        seed=base.seed if ov.seed is None else ov.seed,
-        build_id=base.build_id if ov.build_id is None else ov.build_id,
-        parent_path=base.parent_path if ov.parent is None else ov.parent,
-        parent_sha256=parent_sha,
-        resume_from=base.resume_from if ov.resume is None else ov.resume,
-    )
-
-
-def default_rates_for_tier(tier: PostTrainTier, gpu: str = "H100!") -> ThroughputRates:
-    """Return the baseline per-GPU throughput rates and GPU hourly rate for `tier`."""
+def default_rates_for_spec(plan: PostTrainSpec) -> ThroughputRates:
+    """Return baseline per-GPU throughput rates and GPU hourly rate for `plan`."""
     return ThroughputRates(
-        rl_action_tok_per_s=TIER_DEFAULT_RL_RATES[tier],
-        gpu_usd_per_hour=gpu_hourly_rate_usd(gpu),
+        rl_action_tok_per_s=plan.default_rl_action_tok_per_s,
+        gpu_usd_per_hour=gpu_hourly_rate_usd(plan.gpu),
     )
 
 
@@ -1290,7 +1308,7 @@ def estimate(  # noqa: PLR0913, PLR0914, PLR0915
     eval_baseline_cached: bool = False,
 ) -> CostEstimate:
     """Project wall hours and USD spend for explicit scheduled jobs using per-GPU rates."""
-    r = default_rates_for_tier(plan.tier, gpu=plan.gpu) if rates is None else rates
+    r = default_rates_for_spec(plan) if rates is None else rates
     agg_usd_per_h = plan.world_size * r.gpu_usd_per_hour
     fracs: Mapping[str, float] = {} if stage_remaining_fractions is None else stage_remaining_fractions
 
@@ -1411,47 +1429,22 @@ def _suggest_affordable_plan(
     ledger: BudgetLedger,
     rates: ThroughputRates | None,
 ) -> PostTrainSpec | None:
-    """Find the largest affordable variant without silently dropping a domain."""
-    candidates: list[PostTrainSpec] = []
-    if plan.rl_prompts > plan.rl_prompts_per_batch:
-        half_prompts = max(
-            plan.rl_prompts_per_batch,
-            ((plan.rl_prompts // 2) // plan.rl_prompts_per_batch) * plan.rl_prompts_per_batch,
-        )
-        candidates.append(
-            resolve_plan(
-                plan.tier,
-                PostTrainOverrides(
-                    stage=plan.stage,
-                    gpu=plan.gpu,
-                    long_extension=plan.long_extension,
-                    rl_prompts=half_prompts,
-                    group_size=plan.group_size,
-                    budget_usd=plan.budget_ceiling_usd,
-                ),
-            )
-        )
-    if plan.tier == "max":
-        candidates.append(
-            resolve_plan("standard", PostTrainOverrides(budget_usd=plan.budget_ceiling_usd))
-        )
-    if plan.tier in {"max", "standard"}:
-        candidates.append(
-            resolve_plan("lite", PostTrainOverrides(budget_usd=plan.budget_ceiling_usd))
-        )
-    for cand in candidates:
-        est = estimate(cand, rates, include_cpu_build=ledger.build_receipt_usd <= 0.0)
-        if ledger.total_committed_usd + ledger.running_usd + est.reserved_usd > plan.budget_ceiling_usd:
-            continue
-        phase_ok = True
-        for p_name, p_est in est.phase_usd.items():
-            p_cap = cand.phase_budgets.for_phase(p_name)
-            if p_cap is not None and ledger.phase_spent(p_name) + ledger.phase_running(p_name) + 1.20 * p_est > p_cap:
-                phase_ok = False
-                break
-        if phase_ok:
-            return cand
-    return None
+    """Suggest halving RL prompts if that brings the plan within budget without dropping a domain."""
+    if plan.rl_prompts <= plan.rl_prompts_per_batch:
+        return None
+    half_prompts = max(
+        plan.rl_prompts_per_batch,
+        ((plan.rl_prompts // 2) // plan.rl_prompts_per_batch) * plan.rl_prompts_per_batch,
+    )
+    cand = replace(plan, rl_prompts=half_prompts)
+    est = estimate(cand, rates, include_cpu_build=ledger.build_receipt_usd <= 0.0)
+    if ledger.total_committed_usd + ledger.running_usd + est.reserved_usd > plan.budget_ceiling_usd:
+        return None
+    for p_name, p_est in est.phase_usd.items():
+        p_cap = cand.phase_budgets.for_phase(p_name)
+        if p_cap is not None and ledger.phase_spent(p_name) + ledger.phase_running(p_name) + 1.20 * p_est > p_cap:
+            return None
+    return cand
 
 
 def admit(  # noqa: PLR0913
@@ -1531,7 +1524,7 @@ def resolve_long_extension_spec(
     resume_training_config: Mapping[str, object] | None,
     resume_step: int | None = None,
 ) -> ScalingJobSpec:
-    """Build the `717M c8` `long_extension` `ScalingJobSpec` from `sota_717m` (`POST_TRAINING.md` §2.1).
+    """Build the `717M c8` `long_extension` `ScalingJobSpec` from `sota_717m`.
 
     Supports configurable `extra_pretrain_tokens` by constructing a matching `Schedule717MSpec`
     when `plan.extra_pretrain_tokens != DEFAULT_LONG_EXT_TOKENS`. Always requires real saved
@@ -1626,7 +1619,7 @@ def validate_v5_c8_parent_contract(  # noqa: PLR0912, PLR0913
     parent_summary: Mapping[str, object] | None = None,
     expected_corpus_manifest_hash: str | None = None,
     expected_tokenizer_sha256: str | None = None,
-    required_milestone: Literal["21b", "long_extension"] | None = None,
+    required_milestone: RequiredMilestone | None = None,
 ) -> None:
     """Verify complete probability- & geometry-affecting fields + lineage against canonical 717M c8 contract."""
     if num_params != EXPECTED_717M_C8_PARAMS:

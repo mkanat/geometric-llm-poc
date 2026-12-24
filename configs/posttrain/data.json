@@ -1,0 +1,70 @@
+{
+  "sft_scored_tokens": 67108864,
+  "pref_pairs": 2048,
+  "max_seq_len": 2048,
+  "include_long_buckets": false,
+  "batch_positions": 65536,
+  "world_size": 4,
+  "local_seed_offset": 0,
+  "tokenizer_relpath": "scaling_v5/sota_v5_21b/b01/tokenizer.json",
+  "firewall_relpath": "scaling_v5/sota_v5_21b/b01/firewall_bin",
+  "share_tolerance": 0.02,
+  "max_local_scored_share": 0.14,
+  "max_local_record_share": 0.40,
+  "max_local_code_examples": 2500,
+  "opencodeinstruct_concise_share": 0.40,
+  "min_concise_python_share": 0.25,
+  "min_closed_tool_loop_share": 0.75,
+  "min_local_pref_share": 0.20,
+  "domain_shares": {
+    "chat": 0.35,
+    "code": 0.30,
+    "reasoning": 0.10,
+    "math": 0.14,
+    "tools": 0.06,
+    "grounded": 0.05
+  },
+  "hf_source_shares": {
+    "chat": {
+      "smoltalk2_everyday": 0.005,
+      "smoltalk2_rewrite": 0.018,
+      "smoltalk2_summarize": 0.018,
+      "smoltalk2_systemchats_nothink": 0.032,
+      "smoltalk_constraints": 0.064,
+      "smoltalk2_persona_if": 0.085,
+      "smoltalk2_magpie": 0.120
+    },
+    "code": {
+      "magicoder_oss": 0.095,
+      "codefeedback": 0.038,
+      "opencodeinstruct": 0.163
+    },
+    "reasoning": {
+      "openthoughts3": 0.015,
+      "smoltalk2_multiturn_think": 0.025,
+      "smoltalk2_system_think": 0.060
+    },
+    "math": {
+      "openmathinstruct2": 0.095
+    },
+    "tools": {
+      "smoltalk2_smolagents": 0.0006,
+      "smoltalk2_hermes": 0.0094,
+      "synth_apigen": 0.0120
+    },
+    "grounded": {
+      "smoltalk2_table_gpt": 0.013,
+      "hotpotqa": 0.015
+    }
+  },
+  "magicoder_python_share": 0.015,
+  "magicoder_non_python_share": 0.080,
+  "local_shares": {
+    "chat": 0.008,
+    "code": 0.004,
+    "math": 0.045,
+    "tools": 0.038,
+    "grounded": 0.022
+  },
+  "local_python_tool_share": 0.015
+}

@@ -221,10 +221,10 @@ def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # 
         torch.testing.assert_close(pa, ps, rtol=0.0, atol=0.0)
 
     # `--resume` is transient and MUST NOT invalidate `PostTrainSpec.canonical_sha256()`!
-    from aro.train.posttrain_config import PostTrainOverrides, resolve_plan  # noqa: PLC0415
+    from aro.train.posttrain_config import PostTrainSpec  # noqa: PLC0415
 
-    p_no_res = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt"))
-    p_with_res = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt", resume="runs/b.pt"))
+    p_no_res = PostTrainSpec(parent_path="runs/base.pt")
+    p_with_res = PostTrainSpec(parent_path="runs/base.pt", resume_from="runs/b.pt")
     assert p_no_res.canonical_sha256() == p_with_res.canonical_sha256()
 
     # Resume fresh model `m_b` from step 2 (with populated AdamW exp_avg/exp_avg_sq!) to step 4.

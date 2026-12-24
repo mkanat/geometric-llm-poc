@@ -276,6 +276,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_config import load_data_config  # noqa: PLC0415
     from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
     from tools.modal_build_posttrain import build_posttrain_release  # noqa: PLC0415
 
@@ -298,8 +299,9 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
 
     # 1. Build verified fixture release via the real builder!
     data_r = tmp_path / "runs"
+    data_cfg = load_data_config(Path(__file__).resolve().parent.parent / "configs" / "posttrain" / "data.json")
     _man, _rec = build_posttrain_release(
-        tier="lite",
+        data_cfg=data_cfg,
         build_id="chain01",
         tokenizer_path=tok_path,
         out_root=data_r,
@@ -1653,7 +1655,7 @@ def test_posttrain_worker_public_cache_and_lineage_edges(tmp_path: Path) -> None
             {"parameters": 1, "checkpoint_tokenizer_sha256": "c" * 64, "checkpoint_corpus_manifest_hash": "b" * 64},
             tmp_path,
         )
-    bdir = tmp_path / "b_tier"
+    bdir = tmp_path / "b_build"
     _ = build_shards(
         [
             PostTrainRow(
@@ -1668,19 +1670,11 @@ def test_posttrain_worker_public_cache_and_lineage_edges(tmp_path: Path) -> None
         tok,
         bdir,
         tokenizer_sha256="c" * 64,
-        tier="lite",
         is_fixture=False,
     )
-    with pytest.raises(ValueError, match="tier="):
-        _ = posttrain_worker._validate_parent_and_build(  # pyright: ignore[reportPrivateUsage]
-            {"enforce_c8_contract": False, "build_relpath": str(bdir), "tier": "max"},
-            m,
-            {"parameters": 1, "checkpoint_tokenizer_sha256": "c" * 64, "checkpoint_corpus_manifest_hash": "b" * 64},
-            tmp_path,
-        )
     with pytest.raises(ValueError, match="checkpoint"):
         _ = posttrain_worker._validate_parent_and_build(  # pyright: ignore[reportPrivateUsage]
-            {"enforce_c8_contract": False, "build_relpath": str(bdir), "tier": "lite"},
+            {"enforce_c8_contract": False, "build_relpath": str(bdir)},
             m,
             {"parameters": 1, "checkpoint_tokenizer_sha256": "e" * 64, "checkpoint_corpus_manifest_hash": "b" * 64},
             tmp_path,
@@ -1814,7 +1808,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         pref_slot_len=64,
         tokenizer_sha256=tok_sha,
         is_fixture=False,
-        tier="lite",
     )
     cfg = AROLMConfig(
         vocab_size=tok.get_vocab_size(),
@@ -1852,7 +1845,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         _ = posttrain_worker.run_worker_payload(
             {
                 "stage": "sft",
-                "tier": "lite",
                 "parent_checkpoint": str(ckpt_p),
                 "parent_sha256": ckpt_sha,
                 "build_relpath": str(bdir),
@@ -1875,7 +1867,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     _, sft_ok = posttrain_worker.run_worker_payload(
         {
             "stage": "sft",
-            "tier": "lite",
             "parent_checkpoint": str(ckpt_p),
             "parent_sha256": ckpt_sha,
             "build_relpath": str(bdir),
@@ -1911,7 +1902,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     _, cal_sft = posttrain_worker.run_worker_payload(
         {
             "stage": "calibrate",
-            "tier": "lite",
             "calibrate_for": "sft",
             "sft_fp8": "off",
             "parent_checkpoint": str(ckpt_p),
@@ -1952,7 +1942,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     _, cal_pref = posttrain_worker.run_worker_payload(
         {
             "stage": "calibrate",
-            "tier": "lite",
             "calibrate_for": "pref",
             "pref_mode": "simpo",
             "sft_fp8": "off",
@@ -1986,7 +1975,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         _ = posttrain_worker.run_worker_payload(
             {
                 "stage": "calibrate",
-                "tier": "lite",
                 "calibrate_for": "pref",
                 "pref_mode": "simpo",
                 "pref_pairs": 0,
@@ -2015,7 +2003,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     _, sft_mid = posttrain_worker.run_worker_payload(
         {
             "stage": "sft",
-            "tier": "lite",
             "parent_checkpoint": str(ckpt_p),
             "parent_sha256": ckpt_sha,
             "build_relpath": str(bdir),
@@ -2078,7 +2065,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     _, cal_gpu_spy = posttrain_worker.run_worker_payload(
         {
             "stage": "calibrate",
-            "tier": "lite",
             "gpu": "H200",
             "calibrate_for": "sft",
             "sft_fp8": "off",
@@ -2125,7 +2111,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         _ = posttrain_worker.run_worker_payload(
             {
                 "stage": "eval",
-                "tier": "lite",
                 "eval_stage": "sft",
                 "eval_panel": "dev",
                 "seed": 43,
@@ -2155,7 +2140,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         _ = posttrain_worker.run_worker_payload(
             {
                 "stage": "eval",
-                "tier": "lite",
                 "eval_stage": "sft",
                 "eval_panel": "dev",
                 "seed": 42,
@@ -2187,7 +2171,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     _ = posttrain_worker.run_worker_payload(
         {
             "stage": "calibrate",
-            "tier": "lite",
             "calibrate_for": "sft",
             "sft_fp8": "off",
             "parent_checkpoint": str(ckpt_p),
@@ -2221,7 +2204,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         m_nan,
         {
             "stage": "calibrate",
-            "tier": "lite",
             "calibrate_for": "sft",
             "sft_fp8": "off",
             "calibration_receipt_relpath": nan_receipt_rel,

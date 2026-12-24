@@ -1,0 +1,12 @@
+filegroup(
+    name = "posttrain_configs",
+    srcs = [
+        "campaign.json",
+        "data.json",
+        "eval.json",
+        "pref.json",
+        "rl.json",
+        "sft.json",
+    ],
+    visibility = ["//tests:__pkg__"],
+)

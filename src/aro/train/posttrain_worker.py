@@ -341,9 +341,6 @@ def _validate_parent_and_build(
     manifest, manifest_sha = verify_build_with_sha(build_dir, require_complete=True, verify_masks=False)
     if manifest.is_fixture and not payload.get("allow_fixture"):
         raise ValueError(f"Refusing fixture build {manifest.build_id!r} without allow_fixture=True")
-    req_tier = str(payload.get("tier") or "")
-    if req_tier and manifest.tier and not payload.get("allow_fixture") and manifest.tier != req_tier:
-        raise ValueError(f"Build manifest tier={manifest.tier!r} != requested tier={req_tier!r}")
     if tok_sha and manifest.tokenizer_sha256 != tok_sha:
         raise ValueError(
             f"Build manifest tokenizer_sha256={manifest.tokenizer_sha256[:12]} != expected {tok_sha[:12]}"

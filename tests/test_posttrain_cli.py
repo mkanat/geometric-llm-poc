@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast, override
 
@@ -19,13 +20,17 @@ from aro.data.scaling_corpus import sha256_file
 from aro.data.sota_corpus import ExactDocDeduplicator
 from aro.data.v5_stage_helpers import conv_firewall_text
 from aro.train.posttrain_config import (
+    DEFAULT_CAMPAIGN_CONFIG_PATH,
+    DEFAULT_DATA_CONFIG_PATH,
     BudgetLedger,
-    PostTrainOverrides,
+    PhaseBudgets,
+    PostTrainSpec,
     ScheduledJob,
     admit,
+    default_rates_for_spec,
     estimate,
     gpu_hourly_rate_usd,
-    resolve_plan,
+    load_data_config,
 )
 from tools import modal_posttrain as mp_mod
 from tools.modal_build_posttrain import (
@@ -40,9 +45,9 @@ from tools.modal_posttrain import (
     build_arg_parser,
     build_stage_worker_payload,
     execute_orchestration,
+    load_cli_config,
     load_ledger,
     main,
-    plan_from_cli_args,
     save_ledger,
 )
 
@@ -50,17 +55,71 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from aro.data.posttrain_sources import SourceSpec
-    from aro.train.posttrain_config import PostTrainSpec
+
+
+def _spec(**overrides: object) -> PostTrainSpec:
+    """Construct a 2K `PostTrainSpec` with explicit fields for orchestration tests."""
+    base = PostTrainSpec(
+        stage="all",
+        gpu="H100:4",
+        max_seq_len=2048,
+        sft_steps=1_024,
+        sft_scored_tokens=33_554_432,
+        pref_method="simpo",
+        pref_pairs=2_048,
+        pref_batch_pairs=32,
+        rl_prompts=1_024,
+        group_size=4,
+        rl_prompts_per_batch=16,
+        rl_max_new_tokens=1_024,
+        budget_ceiling_usd=60.0,
+        phase_budgets=PhaseBudgets(sft=40.0, pref=10.0, rl=15.0, eval=15.0, calibration=5.0),
+    )
+    eff = dict(overrides)
+    if "sft_steps" in eff and "sft_scored_tokens" not in eff:
+        eff["sft_scored_tokens"] = None
+    if eff.get("pref_method") == "off" and "pref_pairs" not in eff:
+        eff["pref_pairs"] = 0
+    return replace(base, **eff)  # type: ignore[arg-type]
+
+
+def _ext_8k_spec(**overrides: object) -> PostTrainSpec:
+    """Construct an 8K `long_extension='run'` `PostTrainSpec` for orchestration tests."""
+    base = PostTrainSpec(
+        stage="all",
+        gpu="H100:8",
+        max_seq_len=8192,
+        long_extension="run",
+        extra_pretrain_tokens=524_288_000,
+        sft_steps=4_096,
+        sft_scored_tokens=134_217_728,
+        long_sft_fraction=0.125,
+        pref_method="simpo",
+        pref_pairs=12_288,
+        pref_batch_pairs=32,
+        rl_prompts=2_048,
+        group_size=8,
+        rl_prompts_per_batch=16,
+        rl_max_new_tokens=3_072,
+        budget_ceiling_usd=450.0,
+        phase_budgets=PhaseBudgets(sft=220.0, pref=30.0, rl=60.0, long_extension=90.0, eval=40.0, calibration=15.0),
+    )
+    eff = dict(overrides)
+    if "sft_steps" in eff and "sft_scored_tokens" not in eff:
+        eff["sft_scored_tokens"] = None
+    if eff.get("pref_method") == "off" and "pref_pairs" not in eff:
+        eff["pref_pairs"] = 0
+    return replace(base, **eff)  # type: ignore[arg-type]
 
 
 class _StubReleaseProbe(LocalVolumeProbe):
-    """Test-only `LocalVolumeProbe` providing a verified synthetic manifest for `pt01`."""
+    """Test-only `LocalVolumeProbe` providing a verified synthetic manifest for the default build ID."""
 
     def __init__(
         self,
         root: Path | None = None,
         *,
-        stub_build_id: str = "pt01",
+        stub_build_id: str = "pt_cd2_v4",
         resolved_sft_steps: int | None = None,
     ) -> None:
         super().__init__(root)
@@ -107,7 +166,6 @@ class _StubReleaseProbe(LocalVolumeProbe):
             pref_ids_sha256="",
             pref_chosen_mask_sha256="",
             pref_rejected_mask_sha256="",
-            tier="",
         )
         return ReleaseInspection(
             manifest=manifest,
@@ -333,8 +391,9 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
         return real_publish(out_dir, verify=verify)
 
     monkeypatch.setattr("tools.modal_build_posttrain.publish_complete_marker", _wrapped_publish)
+    base_data_cfg = load_data_config(DEFAULT_DATA_CONFIG_PATH)
     man, receipt = build_posttrain_release(
-        tier="lite",
+        data_cfg=base_data_cfg,
         build_id="pt_unit",
         tokenizer_path=tok_path,
         out_root=tmp_path,
@@ -350,7 +409,7 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
     assert man == verify_build(tmp_path / "posttrain" / "fixtures" / "pt_unit")
 
     man2, receipt2 = build_posttrain_release(
-        tier="lite",
+        data_cfg=base_data_cfg,
         build_id="pt_unit",
         tokenizer_path=tok_path,
         out_root=tmp_path,
@@ -360,20 +419,21 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
     assert receipt2["reused"] is True
     assert man2 == man
 
-    # Reuse rejects mismatched tier, seed, or tokenizer SHA.
-    with pytest.raises(ValueError, match="tier="):
+    # Reuse rejects mismatched data_cfg, seed, or tokenizer SHA.
+    alt_data_cfg = replace(base_data_cfg, sft_scored_tokens=base_data_cfg.sft_scored_tokens + 65_536)
+    with pytest.raises(ValueError, match="data_config"):
         _ = build_posttrain_release(
-            tier="standard", build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, is_fixture=True
+            data_cfg=alt_data_cfg, build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, is_fixture=True
         )
     with pytest.raises(ValueError, match="seed="):
         _ = build_posttrain_release(
-            tier="lite", build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, seed=99, is_fixture=True
+            data_cfg=base_data_cfg, build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, seed=99, is_fixture=True
         )
     tok2_path = _write_tiny_tokenizer(tmp_path / "tok2.json")
     _ = tok2_path.write_text(tok2_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="tokenizer_sha256"):
         _ = build_posttrain_release(
-            tier="lite", build_id="pt_unit", tokenizer_path=tok2_path, out_root=tmp_path, is_fixture=True
+            data_cfg=base_data_cfg, build_id="pt_unit", tokenizer_path=tok2_path, out_root=tmp_path, is_fixture=True
         )
 
     # Missing `build_receipt.json` fails reuse loudly, and `require_firewall=True` rejects missing `firewall_bin`!
@@ -382,12 +442,12 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
     rec_path.unlink()
     with pytest.raises(ValueError, match="build_receipt"):
         _ = build_posttrain_release(
-            tier="lite", build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, is_fixture=True
+            data_cfg=base_data_cfg, build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, is_fixture=True
         )
     _ = rec_path.write_text(saved_rec_text, encoding="utf-8")
     with pytest.raises(ValueError, match="BenchmarkFirewall"):
         _ = build_posttrain_release(
-            tier="lite",
+            data_cfg=base_data_cfg,
             build_id="pt_need_fw",
             tokenizer_path=tok_path,
             out_root=tmp_path,
@@ -478,7 +538,7 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
         return []
 
     prod_man, prod_rec = build_posttrain_release(
-        tier="lite",
+        data_cfg=base_data_cfg,
         build_id="pt_prod",
         tokenizer_path=tok_path,
         out_root=tmp_path,
@@ -506,7 +566,7 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
     # Production build that fails volume gate NEVER publishes COMPLETE.json!
     with pytest.raises(ValueError, match="packed SFT positions"):
         _ = build_posttrain_release(
-            tier="lite",
+            data_cfg=base_data_cfg,
             build_id="pt_prod_fail",
             tokenizer_path=tok_path,
             out_root=tmp_path,
@@ -528,16 +588,16 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     parent_sha = "a" * 64
     rc = main(
         [
-            "--tier",
-            "standard",
+            "--config",
+            str(DEFAULT_CAMPAIGN_CONFIG_PATH),
+            "--stage",
+            "pref",
             "--build-id",
-            "pt01",
+            "pt_cd2_v4",
             "--parent",
             "runs/base.pt",
             "--parent-sha256",
             parent_sha,
-            "--budget-usd",
-            "160",
             "--dry-run",
         ]
     )
@@ -545,38 +605,54 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     out = cast("dict[str, object]", json.loads(capsys.readouterr().out))
     assert out["dry_run"] is True
     assert out["admitted"] is True
+    assert "suggested_rl_prompts" in out
+    assert "suggested_tier" not in out
     vol_roles = cast("dict[str, dict[str, object]]", out["volume_roles"])
     assert vol_roles["/data"]["read_only"] is True
     assert vol_roles["/runs"]["read_only"] is False
 
     # Paid build receipt is NOT double-counted in `admit()` against `estimate()` CPU build!
-    plan_std_cap = resolve_plan("standard", PostTrainOverrides(parent="runs/base.pt", budget_usd=160.0))
+    plan_std_cap = _spec(
+        sft_steps=2_048,
+        pref_pairs=8_192,
+        rl_prompts=4_096,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=160.0,
+        phase_budgets=PhaseBudgets(),
+    )
     est_no_build = estimate(plan_std_cap, include_cpu_build=False)
     est_with_build = estimate(plan_std_cap, include_cpu_build=True)
     assert est_with_build.expected_compute_usd > est_no_build.expected_compute_usd
     admit_with_receipt = admit(plan_std_cap, BudgetLedger(spent_usd=0.0, build_receipt_usd=1.5))
     assert admit_with_receipt.projected_total_usd == pytest.approx(1.5 + est_no_build.reserved_usd)
 
-    # Rejected initial budget admission fails before invoking any executor.
-    ns_low = build_arg_parser().parse_args(
-        ["--tier", "standard", "--sft-steps", "2048", "--parent", "runs/base.pt", "--budget-usd", "30"]
+    # Rejected initial budget admission fails before invoking any executor (and formats rl_prompts suggestion).
+    plan_low = _spec(
+        stage="rl",
+        rl_prompts=4_096,
+        group_size=8,
+        default_rl_action_tok_per_s=280.0,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=30.0,
+        phase_budgets=PhaseBudgets(rl=60.0),
     )
-    with pytest.raises(ValueError, match="Budget admission failed"):
+    with pytest.raises(ValueError, match=r"Budget admission failed.*rl_prompts=2048"):
         _ = execute_orchestration(
-            plan_from_cli_args(ns_low),
+            plan_low,
             dry_run=False,
             executor=_FakeExecutor(),
             volume_probe=_StubReleaseProbe(tmp_path / "stub_low"),
         )
 
-    # Mid-stage bounded segment budget cap (Codex Round 3 #1): $100 Standard SFT with $30/seg stops after ONE call!
+    # Mid-stage bounded segment budget cap (Codex Round 3 #1): $100 SFT with $30/seg stops after ONE call!
     # After seg 1 spends $30, remaining 3 segs project $30 + 1.20 * $90 = $138 > $100 -> halts at $30!
     ledger_mid = tmp_path / "ledger_mid.json"
-    plan_mid_sft = resolve_plan(
-        "standard",
-        PostTrainOverrides(
-            stage="sft", sft_steps=2048, parent="runs/base.pt", budget_usd=100.0, sft_budget_usd=100.0
-        ),
+    plan_mid_sft = _spec(
+        stage="sft",
+        sft_steps=2_048,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=100.0,
+        phase_budgets=PhaseBudgets(sft=100.0),
     )
     fake_mid = _FakeExecutor(sft_seg_spend=30.0)
     res_mid = execute_orchestration(
@@ -592,10 +668,9 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     assert load_ledger(ledger_mid).spent_usd == pytest.approx(30.0)
     assert load_ledger(ledger_mid).running_usd == pytest.approx(0.0)
 
-    # Tiny $0.04 budget on 1-step Standard SFT CANNOT launch a 4xH100 3600s job (Round 3 #1)!
-    plan_tiny_budget = resolve_plan(
-        "standard",
-        PostTrainOverrides(stage="sft", sft_steps=1, parent="runs/base.pt", budget_usd=0.04),
+    # Tiny $0.04 budget on 1-step SFT CANNOT launch a 4xH100 3600s job (Round 3 #1)!
+    plan_tiny_budget = _spec(
+        stage="sft", sft_steps=1, parent_path="runs/base.pt", budget_ceiling_usd=0.04, phase_budgets=PhaseBudgets()
     )
     fake_tiny = _FakeExecutor()
     res_tiny = execute_orchestration(
@@ -610,19 +685,16 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     # NaN budget, negative ledger, B200 hourly rate, and 2K max_new_tokens guard (Round 3 #1, #2, #21)!
     assert gpu_hourly_rate_usd("B200") == pytest.approx(7.808112)
     with pytest.raises(ValueError, match="budget_ceiling_usd"):
-        _ = resolve_plan("lite", PostTrainOverrides(budget_usd=float("nan")))
+        _ = _spec(budget_ceiling_usd=float("nan"))
     with pytest.raises(ValueError, match="BudgetLedger"):
         _ = BudgetLedger(spent_usd=-1.0)
-    plan_max_no_ext = resolve_plan("max", PostTrainOverrides(long_extension="off", parent="runs/base.pt"))
-    assert plan_max_no_ext.max_seq_len == 2048
-    assert plan_max_no_ext.rl_max_new_tokens == 1536
     with pytest.raises(ValueError, match="rl_max_new_tokens"):
-        _ = resolve_plan("lite", PostTrainOverrides(max_new_tokens=1900))
+        _ = _spec(rl_max_new_tokens=1900)
 
-    # Round 4 P0-2: 1-step Standard SFT against $20 ceiling MUST authorize segment-scoped timeout (<= 300s, NOT 3600s!)
+    # Round 4 P0-2: 1-step SFT against $20 ceiling MUST authorize segment-scoped timeout (<= 300s, NOT 3600s!)
     # while leaving >= 180s stop_deadline_s past container startup/checkpoint load.
     ledger_1step = tmp_path / "ledger_1step.json"
-    plan_1step = resolve_plan("standard", PostTrainOverrides(stage="sft", sft_steps=1, parent="runs/base.pt", budget_usd=20.0))
+    plan_1step = _spec(stage="sft", sft_steps=1, parent_path="runs/base.pt", budget_ceiling_usd=20.0)
     fake_1step = _FakeExecutor(sft_seg_spend=0.05)
     _ = execute_orchestration(
         plan_1step,
@@ -636,7 +708,7 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
 
     # Round 4 P1-4: rejected standalone comparative eval MUST return accepted baseline (NOT rejected candidate!),
     # and score-only eval (no baseline) returns `score_only=True, final_parent=None`!
-    plan_eval_rej = resolve_plan("lite", PostTrainOverrides(stage="eval", parent="runs/candidate.pt", budget_usd=20.0))
+    plan_eval_rej = _spec(stage="eval", parent_path="runs/candidate.pt", budget_ceiling_usd=20.0)
     stub_eval_rej = _StubReleaseProbe(tmp_path / "stub_eval_rej")
     res_eval_rej = execute_orchestration(
         plan_eval_rej,
@@ -655,17 +727,14 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     assert res_eval_score["final_parent"] is None
 
     # Round 4 P1-2: `--stage all --eval-panel locked` runs DEV screens per stage + final LOCKED release comparison!
-    plan_locked_all = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="all",
-            eval_panel="locked",
-            sft_steps=2,
-            pref_steps=2,
-            rl_steps=2,
-            parent="runs/base.pt",
-            budget_usd=100.0,
-        ),
+    plan_locked_all = _spec(
+        stage="all",
+        eval_panel="locked",
+        sft_steps=2,
+        pref_pairs=64,
+        rl_prompts=16,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=100.0,
     )
     fake_locked = _FakeExecutor(pref_promoted=True, rl_promoted=True)
     res_locked = execute_orchestration(
@@ -681,9 +750,14 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     # Round 4 P1-5: volume-probed campaign resume skips completed stages, preserves promoted parent, and prices ONLY remaining work!
     probe_root = tmp_path / "vol_probe"
     probe = _StubReleaseProbe(probe_root)
-    plan_res_all = resolve_plan(
-        "standard",
-        PostTrainOverrides(stage="all", parent="runs/base.pt", budget_usd=100.0),
+    plan_res_all = _spec(
+        stage="all",
+        sft_steps=2_048,
+        pref_pairs=8_192,
+        rl_prompts=4_096,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=100.0,
+        phase_budgets=PhaseBudgets(),
     )
     # Record SFT completed & promoted to `runs/sft_promoted.pt`, plus $30 already spent -> full from-scratch would exceed $100,
     # but remaining-work admission succeeds AND dispatches pref/rl from `runs/sft_promoted.pt`!
@@ -708,10 +782,7 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     torch.save({"snapshot": {"stage": "pref", "step": 0, "data_cursor": 0}}, fake_pref_res)
     fake_res_camp = _FakeExecutor(pref_promoted=True, rl_promoted=True)
     res_camp_out = execute_orchestration(
-        resolve_plan(
-            "standard",
-            PostTrainOverrides(stage="all", parent="runs/base.pt", resume="runs/fake_pref_res.pt", budget_usd=100.0),
-        ),
+        replace(plan_res_all, resume_from="runs/fake_pref_res.pt"),
         dry_run=False,
         run_name="res_camp",
         ledger_path=res_led,
@@ -742,9 +813,12 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
 
     late_ckpt = tmp_path / "resume_step_000128.pt"
     torch.save({"snapshot": {"stage": "sft", "step": 128, "data_cursor": 128}}, late_ckpt)
-    plan_late = resolve_plan(
-        "standard",
-        PostTrainOverrides(stage="sft", sft_steps=129, parent="runs/base.pt", resume=str(late_ckpt), budget_usd=50.0),
+    plan_late = _spec(
+        stage="sft",
+        sft_steps=129,
+        parent_path="runs/base.pt",
+        resume_from=str(late_ckpt),
+        budget_ceiling_usd=50.0,
     )
     fake_late = _FakeExecutor(sft_seg_spend=1.0)
     res_late = execute_orchestration(
@@ -765,8 +839,8 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
         volume_probe=_StubReleaseProbe(tmp_path / "stub_late2"),
     )
     assert res_late["attempt_id"] != res_late2["attempt_id"]
-    p_all = resolve_plan("lite", PostTrainOverrides(stage="all", parent="runs/base.pt"))
-    p_rl_only = resolve_plan("lite", PostTrainOverrides(stage="rl", parent="runs/base.pt", resume=str(late_ckpt)))
+    p_all = _spec(stage="all", parent_path="runs/base.pt")
+    p_rl_only = _spec(stage="rl", parent_path="runs/base.pt", resume_from=str(late_ckpt))
     assert p_all.canonical_sha256() == p_rl_only.canonical_sha256()
 
     # Budget exhaustion BETWEEN stages halts cleanly before pref/rl/eval & preserves running_usd + build_receipt!
@@ -774,12 +848,15 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     receipt_p = tmp_path / "build_receipt.json"
     _ = receipt_p.write_text(json.dumps({"cost_usd": 1.5}), encoding="utf-8")
     save_ledger(ledger_over, BudgetLedger(spent_usd=0.0, running_usd=2.0, build_receipt_usd=0.0))
-    ns_std = build_arg_parser().parse_args(
-        ["--tier", "standard", "--parent", "runs/base.pt", "--sft-steps", "64", "--budget-usd", "105"]
+    plan_over = _spec(
+        sft_steps=64,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=105.0,
+        phase_budgets=PhaseBudgets(),
     )
     fake_over = _FakeExecutor(sft_seg_spend=101.0)
     res_over = execute_orchestration(
-        plan_from_cli_args(ns_std),
+        plan_over,
         dry_run=False,
         ledger_path=ledger_over,
         build_receipt_path=receipt_p,
@@ -814,25 +891,15 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     )
     ext_resume_ckpt = tmp_path / "resume_160k.pt"
     torch.save({"step": 160_000, "training_config": ext_base_spec.to_payload()}, ext_resume_ckpt)
-    ns_max = build_arg_parser().parse_args(
-        [
-            "--tier",
-            "max",
-            "--parent",
-            "runs/base_21b.pt",
-            "--extension-resume",
-            str(ext_resume_ckpt),
-            "--sft-steps",
-            "64",
-            "--pref-steps",
-            "32",
-            "--rl-steps",
-            "8",
-            "--budget-usd",
-            "300",
-        ]
+    plan_max = _ext_8k_spec(
+        parent_path="runs/base_21b.pt",
+        extension_resume=str(ext_resume_ckpt),
+        sft_steps=64,
+        pref_pairs=1_024,
+        rl_prompts=64,
+        budget_ceiling_usd=300.0,
+        phase_budgets=PhaseBudgets(),
     )
-    plan_max = plan_from_cli_args(ns_max)
     fake_ext_fail = _FakeExecutor(ext_promoted=False, ext_segments=2)
     res_ext_fail = execute_orchestration(
         plan_max,
@@ -901,8 +968,8 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
 
     monkeypatch.setattr("tools.modal_posttrain.run_modal_posttrain_worker.with_options", _fake_with_options)
     monkeypatch.setattr("tools.modal_posttrain.run_modal_long_extension_segment.with_options", _fake_with_options)
-    std_plan = resolve_plan("standard", PostTrainOverrides(sft_steps=300, parent="runs/base.pt"))
-    modal_exec = ModalStageExecutor()
+    std_plan = _spec(sft_steps=300, parent_path="runs/base.pt")
+    modal_exec = ModalStageExecutor(tokenizer_relpath="custom/tok.json")
     seg_out = modal_exec.run_posttrain_segment(
         "sft",
         std_plan,
@@ -915,8 +982,11 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     assert sized_calls[-1]["gpu"] == "H100:4"
     assert sized_calls[-1]["cpu"] == pytest.approx(16.0)
     assert sized_calls[-1]["memory"] == 65_536
-    assert cast("dict[str, object]", remote_payloads[-1]["payload"])["total_steps"] == 300
-    assert cast("dict[str, object]", remote_payloads[-1]["payload"])["segment_end_step"] == 128
+    sft_remote_pl = cast("dict[str, object]", remote_payloads[-1]["payload"])
+    assert sft_remote_pl["total_steps"] == 300
+    assert sft_remote_pl["segment_end_step"] == 128
+    assert str(sft_remote_pl["tokenizer_path"]).endswith("/custom/tok.json")
+    assert "tier" not in sft_remote_pl
     assert float(str(seg_out["spend_usd"])) == pytest.approx(3.0)
     ext_out = modal_exec.run_long_extension_segment({"run_name": "ext"}, plan_max)
     assert float(str(ext_out["spend_usd"])) == pytest.approx(3.0)
@@ -934,13 +1004,14 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     for st in ("calibrate", "sft", "pref", "rl", "eval"):
         p = build_stage_worker_payload(st, std_plan, parent_path="runs/p.pt", parent_sha256=parent_sha, attempt_dir="a")
         assert p["stage"] == st
+        assert "tier" not in p
     with pytest.raises(ValueError, match="Unsupported post-training stage"):
         _ = build_stage_worker_payload("bad", std_plan, parent_path="runs/p.pt", parent_sha256=parent_sha, attempt_dir="a")
 
-    ns_nop = build_arg_parser().parse_args(["--tier", "lite", "--stage", "sft", "--sft-steps", "4"])
+    plan_nop = _spec(stage="sft", sft_steps=4, parent_path=None)
     with pytest.raises(ValueError, match="--parent"):
         _ = execute_orchestration(
-            plan_from_cli_args(ns_nop),
+            plan_nop,
             dry_run=False,
             executor=fake,
             volume_probe=_StubReleaseProbe(tmp_path / "stub_nop"),
@@ -955,17 +1026,14 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
 
     # P0-2 (1): Locked rejection durably reverts `campaign_manifest.json` so restart returns baseline (NOT rejected RL!).
     probe_rej = _StubReleaseProbe(tmp_path / "p_rej")
-    plan_lk = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="all",
-            eval_panel="locked",
-            sft_steps=2,
-            pref_steps=2,
-            rl_steps=2,
-            parent="runs/base.pt",
-            budget_usd=100.0,
-        ),
+    plan_lk = _spec(
+        stage="all",
+        eval_panel="locked",
+        sft_steps=2,
+        pref_pairs=64,
+        rl_prompts=16,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=100.0,
     )
 
     fake_lk = _FakeExecutor(pref_promoted=False, rl_promoted=True, locked_promoted=False)
@@ -1011,17 +1079,14 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
 
     # P0-2 (3): Pending-eval recovery for rejected `long_extension` MUST NOT mark `long_extension` complete!
     probe_ext = _StubReleaseProbe(tmp_path / "p_ext")
-    plan_max_p = resolve_plan(
-        "max",
-        PostTrainOverrides(
-            stage="all",
-            extension_resume="runs/ext_160k.pt",
-            sft_steps=2,
-            pref_steps=2,
-            rl_steps=2,
-            parent="runs/base.pt",
-            budget_usd=300.0,
-        ),
+    plan_max_p = _ext_8k_spec(
+        stage="all",
+        extension_resume="runs/ext_160k.pt",
+        sft_steps=2,
+        pref_pairs=64,
+        rl_prompts=16,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=300.0,
     )
     probe_ext.write_json(
         "posttrain/ext_pend/campaign_manifest.json",
@@ -1043,7 +1108,7 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     assert "long_extension" not in cast("list[object]", man_after["completed_stages"])
 
     # P0-3: `_result_spend_usd` ALWAYS enforces wall-clock lower bound + sandbox spend, AND `load_ledger` prefers volume ledger!
-    std_p = resolve_plan("standard", PostTrainOverrides(parent="runs/base.pt"))
+    std_p = _spec(parent_path="runs/base.pt")
     sp_actual = mp_mod._result_spend_usd({"spend_usd": 0.10, "sandbox_spend_usd": 0.05}, std_p, stage="sft", wall_elapsed_s=120.0)  # pyright: ignore[reportPrivateUsage]
     expected_wall = (120.0 / 3600.0) * gpu_hourly_rate_usd("H100:4") * 4
     assert sp_actual == pytest.approx(expected_wall + 0.05, rel=1e-5)
@@ -1056,8 +1121,8 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     assert loaded_led.spent_usd == pytest.approx(42.0)
     assert loaded_led.running_usd == pytest.approx(3.0)
 
-    # P1-1 & P1-7: Locked eval payload uses 128/256 independent worlds regardless of tier; payloads pass corpus/milestone!
-    lite_p = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt"))
+    # P1-1 & P1-7: Locked eval payload uses 128/256 independent worlds; payloads pass corpus/milestone!
+    lite_p = _spec(parent_path="runs/base.pt")
     lk_payload = build_stage_worker_payload(
         "eval",
         lite_p,
@@ -1075,13 +1140,18 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     sft_payload = build_stage_worker_payload("sft", lite_p, parent_path="runs/p.pt", parent_sha256="a" * 64, attempt_dir="a")
     assert "rl_max_new_tokens" not in sft_payload
     assert "sandbox_backend" not in sft_payload
+    assert "tier" not in sft_payload
 
     # P1-8: Resuming at completed stage boundary (`step == sft_steps`) recovers committed inference ckpt & runs pending eval!
     b_dir = tmp_path / "done_bound"
     b_dir.mkdir()
-    plan_done = resolve_plan(
-        "lite",
-        PostTrainOverrides(stage="all", sft_steps=2, pref="off", rl_steps=2, parent="runs/base.pt", budget_usd=50.0),
+    plan_done = _spec(
+        stage="all",
+        sft_steps=2,
+        pref_method="off",
+        rl_prompts=16,
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=50.0,
     )
     res_ckpt = b_dir / "resume_step_000002.pt"
     inf_ckpt = b_dir / "checkpoint_step_000002.pt"
@@ -1106,18 +1176,7 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
         ),
         encoding="utf-8",
     )
-    plan_done_res = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="all",
-            sft_steps=2,
-            pref="off",
-            rl_steps=2,
-            parent="runs/base.pt",
-            resume=str(res_ckpt),
-            budget_usd=50.0,
-        ),
-    )
+    plan_done_res = replace(plan_done, resume_from=str(res_ckpt))
     fake_done = _FakeExecutor(rl_promoted=False)
     res_done = execute_orchestration(
         plan_done_res,
@@ -1142,7 +1201,7 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     assert fake_cal.calls[0][0] == "calibrate"
 
     # P1-11: Orderly `wall_clock_deadline_reached` with resumable checkpoint continues to next segment (NOT fatal halt!).
-    plan_dl = resolve_plan("lite", PostTrainOverrides(stage="sft", sft_steps=128, parent="runs/base.pt", budget_usd=25.0))
+    plan_dl = _spec(stage="sft", sft_steps=128, parent_path="runs/base.pt", budget_ceiling_usd=25.0)
     fake_dl = _FakeExecutor(sft_seg_spend=1.0, sft_deadline_first_step=64)
     res_dl = execute_orchestration(
         plan_dl,
@@ -1168,14 +1227,14 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noq
     assert not hasattr(mp_mod, "_cpu_probe_image")
     assert "_gpu_image = mt.build_modal_image()" in _Path(mp_mod.__file__).read_text(encoding="utf-8")
 
-    # P0-2: Fresh upgraded Lite campaign passes BOTH dry-run AND full auto-calibrated execution under $60!
-    lite_plan = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt"))
+    # P0-2: Fresh 2K campaign passes BOTH dry-run AND full auto-calibrated execution under $60!
+    lite_plan = _spec(parent_path="runs/base.pt")
     dry = execute_orchestration(lite_plan, dry_run=True)
     assert dry["admitted"] is True
     assert float(str(dry["projected_total_usd"])) == pytest.approx(admit(lite_plan).projected_total_usd, abs=0.01)
 
     probe_lite = _StubReleaseProbe(tmp_path / "lite_cal_probe", resolved_sft_steps=1_024)
-    probe_lite.write_json("posttrain/data/pt01/build_receipt.json", {"cost_usd": 0.16})
+    probe_lite.write_json("posttrain/data/pt_cd2_v4/build_receipt.json", {"cost_usd": 0.16})
 
     class _LiteRealisticExecutor(_FakeExecutor):
         @override
@@ -1307,7 +1366,7 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noq
     # and locked math panel has 128 distinct canonical problems all present in frozen exclusions!
     tok_path = _write_tiny_tokenizer(tmp_path / "tok_pt.json")
     man_fix, _ = build_posttrain_release(
-        tier="lite",
+        data_cfg=load_data_config(DEFAULT_DATA_CONFIG_PATH),
         build_id="pt_excl_check",
         tokenizer_path=tok_path,
         out_root=tmp_path,
@@ -1344,19 +1403,16 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noq
     assert sum(1 for t in lk_math if task_prompt_fingerprint(t) in frozen_128) == 128
 
 
-def test_p1_3_locked_lite_192_campaign_completes_under_25_usd(tmp_path: Path) -> None:
-    """A 192-step locked Lite campaign under $25 completes all dev screens + locked eval without double-charging."""
-    locked_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            sft_steps=192,
-            eval_panel="locked",
-            parent="runs/base.pt",
-            budget_usd=25.0,
-        ),
+def test_p1_3_locked_192_campaign_completes_under_25_usd(tmp_path: Path) -> None:
+    """A 192-step locked campaign under $25 completes all dev screens + locked eval without double-charging."""
+    locked_plan = _spec(
+        sft_steps=192,
+        eval_panel="locked",
+        parent_path="runs/base.pt",
+        budget_ceiling_usd=25.0,
     )
-    probe = _StubReleaseProbe(tmp_path / "locked_lite_probe")
-    probe.write_json("posttrain/data/pt01/build_receipt.json", {"cost_usd": 0.16})
+    probe = _StubReleaseProbe(tmp_path / "locked_probe")
+    probe.write_json("posttrain/data/pt_cd2_v4/build_receipt.json", {"cost_usd": 0.16})
 
     class _LockedLiteExecutor(_FakeExecutor):
         @override
@@ -1476,15 +1532,12 @@ def test_posttrain_worker_cuda_microbatch_and_chunk_defaults(tmp_path: Path, mon
 def test_pending_eval_resume_does_not_double_count_stage_or_eval(tmp_path: Path) -> None:
     """Resuming a stage waiting on `pending_eval` excludes its completed training and avoids double-charging its eval slot."""
     probe = _StubReleaseProbe(tmp_path / "vol")
-    plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            sft_steps=192,
-            eval_panel="locked",
-            parent="runs/base.pt",
-            parent_sha256="a" * 64,
-            budget_usd=25.0,
-        ),
+    plan = _spec(
+        sft_steps=192,
+        eval_panel="locked",
+        parent_path="runs/base.pt",
+        parent_sha256="a" * 64,
+        budget_ceiling_usd=25.0,
     )
     probe.write_json(
         "posttrain/pend_sft/campaign_manifest.json",
@@ -1573,72 +1626,72 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
     """Workstream 1: standalone `--stage sft --eval-after`, rejected SFT hard-stop, phase budgets, CLI flags, dynamic long-ext."""
     parent_sha = "a" * 64
 
-    # 1. CLI parses all new Workstream 1 flags with canonical `--sft-fp8 safe`.
+    # 1. CLI parses `--config` + runtime routing flags cleanly, rejects removed `--tier`, and defaults eval_after="off" for eval/calibrate.
     ns = build_arg_parser().parse_args(
         [
-            "--tier",
-            "lite",
+            "--config",
+            str(DEFAULT_CAMPAIGN_CONFIG_PATH),
             "--stage",
             "sft",
-            "--eval-after",
-            "dev",
+            "--run-name",
+            "custom_run",
+            "--build-id",
+            "pt_custom",
             "--parent",
             "runs/base.pt",
             "--parent-sha256",
-            parent_sha,
-            "--sft-scored-tokens",
-            "33554432",
-            "--sft-batch-positions",
-            "65536",
-            "--sft-lr",
-            "0.00002",
-            "--sft-fp8",
-            "safe",
-            "--pref-lr",
-            "0.000004",
-            "--rl-lr",
-            "0.000002",
-            "--res-alpha-lr-scale",
-            "0.25",
-            "--role-pairs-lr-scale",
-            "0.5",
-            "--eval-max-new-tokens",
-            "768",
-            "--eval-cases-per-domain",
-            "48",
-            "--calibrate-for",
-            "sft",
-            "--sft-budget-usd",
-            "40",
-            "--eval-budget-usd",
-            "15",
-            "--pref-budget-usd",
-            "10",
-            "--rl-budget-usd",
-            "15",
-            "--calibration-budget-usd",
-            "5",
+            parent_sha.upper(),
+            "--resume",
+            "runs/sft_res.pt",
+            "--eval-panel",
+            "locked",
+            "--eval-after",
+            "dev",
         ]
     )
-    plan_cli = plan_from_cli_args(ns)
-    assert plan_cli.stage == "sft"
-    assert plan_cli.eval_after == "dev"
-    assert plan_cli.sft_scored_tokens == 33_554_432
-    assert plan_cli.sft_steps == 1_024
-    assert plan_cli.sft_fp8 == "safe"
-    assert plan_cli.eval_max_new_tokens == 768
-    assert plan_cli.dev_eval_cases_per_domain == 48
-    assert plan_cli.calibrate_for == "sft"
-    assert plan_cli.res_alpha_lr_scale == pytest.approx(0.25)
-    assert plan_cli.role_pairs_lr_scale == pytest.approx(0.5)
-    assert plan_cli.phase_budgets.sft == pytest.approx(40.0)
-    assert plan_cli.phase_budgets.eval == pytest.approx(15.0)
+    loaded_cli = load_cli_config(ns)
+    assert loaded_cli.run_name == "custom_run"
+    assert loaded_cli.spec.stage == "sft"
+    assert loaded_cli.spec.build_id == "pt_custom"
+    assert loaded_cli.spec.parent_path == "runs/base.pt"
+    assert loaded_cli.spec.parent_sha256 == parent_sha
+    assert loaded_cli.spec.resume_from == "runs/sft_res.pt"
+    assert loaded_cli.spec.eval_panel == "locked"
+    assert loaded_cli.spec.eval_after == "dev"
 
-    # `--sft-tokens` resolves exact step counts from batch positions.
-    ns_pos = build_arg_parser().parse_args(["--tier", "lite", "--sft-tokens", "131072"])
-    assert plan_from_cli_args(ns_pos).sft_steps == 2
+    # `--stage eval` / `--stage calibrate` with checked-in `eval_after="dev"` default `eval_after="off"`,
+    # while explicit `--stage eval --eval-after dev` fails closed.
+    ns_ev_auto = build_arg_parser().parse_args(["--config", str(DEFAULT_CAMPAIGN_CONFIG_PATH), "--stage", "eval"])
+    assert load_cli_config(ns_ev_auto).spec.eval_after == "off"
+    ns_ev_bad = build_arg_parser().parse_args(
+        ["--config", str(DEFAULT_CAMPAIGN_CONFIG_PATH), "--stage", "eval", "--eval-after", "dev"]
+    )
+    with pytest.raises(ValueError, match="eval_after"):
+        _ = load_cli_config(ns_ev_bad)
+    with pytest.raises(SystemExit):
+        _ = build_arg_parser().parse_args(["--tier", "lite"])
 
-    # Worker payload carries all new fields and uses phase-scoped `phase_canonical_sha256`.
+    plan_cli = _spec(
+        stage="sft",
+        eval_after="dev",
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        sft_scored_tokens=33_554_432,
+        sft_steps=1_024,
+        sft_batch_positions=65_536,
+        sft_lr=0.00002,
+        sft_fp8="safe",
+        pref_lr=0.000004,
+        rl_lr=0.000002,
+        res_alpha_lr_scale=0.25,
+        role_pairs_lr_scale=0.5,
+        eval_max_new_tokens=768,
+        dev_eval_cases_per_domain=48,
+        calibrate_for="sft",
+        phase_budgets=PhaseBudgets(sft=40.0, pref=10.0, rl=15.0, eval=15.0, calibration=5.0),
+    )
+
+    # Worker payload carries all fields and uses phase-scoped `phase_canonical_sha256`.
     sft_payload = build_stage_worker_payload(
         "sft", plan_cli, parent_path="runs/base.pt", parent_sha256=parent_sha, attempt_dir="att/sft"
     )
@@ -1647,6 +1700,7 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
     assert sft_payload["sft_scored_tokens"] == 33_554_432
     assert sft_payload["res_alpha_lr_scale"] == pytest.approx(0.25)
     assert sft_payload["role_pairs_lr_scale"] == pytest.approx(0.5)
+    assert "tier" not in sft_payload
 
     cal_payload = build_stage_worker_payload(
         "calibrate", plan_cli, parent_path="runs/base.pt", parent_sha256=parent_sha, attempt_dir="att/cal"
@@ -1662,17 +1716,13 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
     assert ev_payload["eval_cases_per_domain"] == 48
 
     # 2. `--stage sft --eval-after dev`: rejected returns distinct `candidate_checkpoint` vs `final_parent`; promoted updates `final_parent`.
-    plan_sft_eval = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            eval_after="dev",
-            sft_steps=4,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            sft_budget_usd=40.0,
-            eval_budget_usd=15.0,
-        ),
+    plan_sft_eval = _spec(
+        stage="sft",
+        eval_after="dev",
+        sft_steps=4,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        phase_budgets=PhaseBudgets(sft=40.0, eval=15.0),
     )
     fake_sft_rej = _FakeExecutor(sft_promoted=False, sft_seg_spend=0.5)
     res_sft_rej = execute_orchestration(
@@ -1701,9 +1751,7 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
     assert res_sft_ok["final_parent"] == "runs/sft.pt"
 
     # Standalone `--stage sft` (no eval) also returns distinct `candidate_checkpoint` while keeping `final_parent` unchanged!
-    plan_sft_plain = resolve_plan(
-        "lite", PostTrainOverrides(stage="sft", sft_steps=4, parent="runs/base.pt", parent_sha256=parent_sha)
-    )
+    plan_sft_plain = _spec(stage="sft", sft_steps=4, parent_path="runs/base.pt", parent_sha256=parent_sha)
     res_plain = execute_orchestration(
         plan_sft_plain,
         dry_run=False,
@@ -1714,17 +1762,14 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
     assert res_plain["final_parent"] == "runs/base.pt"
 
     # 3. CRITICAL: Rejected SFT in `--stage all` HARD-STOPS chain with `halted_reason="sft_not_promoted"` (fresh AND pending_eval)!
-    plan_all_small = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="all",
-            sft_steps=4,
-            pref_steps=4,
-            rl_steps=4,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=60.0,
-        ),
+    plan_all_small = _spec(
+        stage="all",
+        sft_steps=4,
+        pref_pairs=128,
+        rl_prompts=32,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        budget_ceiling_usd=60.0,
     )
     fake_all_rej = _FakeExecutor(sft_promoted=False, pref_promoted=True, rl_promoted=True, sft_seg_spend=0.5)
     res_all_rej = execute_orchestration(
@@ -1772,15 +1817,12 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
 
     # 4. Per-phase budget exhaustion mid-stage halts SFT even when campaign ceiling has room, and persists `spent_by_phase`!
     led_phase_path = tmp_path / "phase_ledger.json"
-    plan_phase_cap = resolve_plan(
-        "standard",
-        PostTrainOverrides(
-            stage="sft",
-            sft_steps=2048,
-            parent="runs/base.pt",
-            sft_budget_usd=100.0,
-            budget_usd=200.0,
-        ),
+    plan_phase_cap = _spec(
+        stage="sft",
+        sft_steps=2_048,
+        parent_path="runs/base.pt",
+        phase_budgets=PhaseBudgets(sft=100.0),
+        budget_ceiling_usd=200.0,
     )
     fake_phase = _FakeExecutor(sft_seg_spend=30.0)
     res_phase = execute_orchestration(
@@ -1820,17 +1862,14 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
         peak_lr=0.008,
     )
     _torch_ext.save({"step": 160_000, "training_config": ext_only_base.to_payload()}, ext_only_ckpt)
-    plan_ext_only = resolve_plan(
-        "standard",
-        PostTrainOverrides(
-            stage="long_extension",
-            gpu="H100:8",
-            long_extension_steps=1_280,
-            extension_resume=str(ext_only_ckpt),
-            parent="runs/base_21b.pt",
-            long_extension_budget_usd=300.0,
-            budget_usd=300.0,
-        ),
+    plan_ext_only = _ext_8k_spec(
+        stage="long_extension",
+        gpu="H100:8",
+        extra_pretrain_tokens=1_280 * 131_072,
+        extension_resume=str(ext_only_ckpt),
+        parent_path="runs/base_21b.pt",
+        phase_budgets=PhaseBudgets(long_extension=300.0),
+        budget_ceiling_usd=300.0,
     )
     fake_ext_10 = _FakeExecutor(ext_segments=10, ext_seg_spend=2.0)
     res_ext_10 = execute_orchestration(plan_ext_only, dry_run=False, executor=fake_ext_10)
@@ -1884,7 +1923,6 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
         build_dir,
         tokenizer_sha256=sha256_file(tok_path),
         is_fixture=False,
-        tier="lite",
     )
     probe_sc = LocalVolumeProbe(vol_root)
     probe_sc.write_json("posttrain/data/pt_exact/eval_exclusions.json", {"seed": 42, "cases_per_domain": 128, "fingerprints": []})
@@ -1897,31 +1935,25 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     )
     assert want_b2k > want_b4k
     dry_4k = execute_orchestration(
-        resolve_plan(
-            "lite",
-            PostTrainOverrides(
-                stage="sft",
-                gpu="H100!",
-                build_id="pt_exact",
-                sft_scored_tokens=target_sc,
-                sft_batch_positions=4096,
-                parent="runs/base.pt",
-            ),
+        _spec(
+            stage="sft",
+            gpu="H100!",
+            build_id="pt_exact",
+            sft_scored_tokens=target_sc,
+            sft_batch_positions=4096,
+            parent_path="runs/base.pt",
         ),
         dry_run=True,
         volume_probe=probe_sc,
     )
     dry_2k = execute_orchestration(
-        resolve_plan(
-            "lite",
-            PostTrainOverrides(
-                stage="sft",
-                gpu="H100!",
-                build_id="pt_exact",
-                sft_scored_tokens=target_sc,
-                sft_batch_positions=2048,
-                parent="runs/base.pt",
-            ),
+        _spec(
+            stage="sft",
+            gpu="H100!",
+            build_id="pt_exact",
+            sft_scored_tokens=target_sc,
+            sft_batch_positions=2048,
+            parent_path="runs/base.pt",
         ),
         dry_run=True,
         volume_probe=probe_sc,
@@ -1931,16 +1963,13 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     # Insufficient capacity fails closed BEFORE admission!
     with pytest.raises(ValueError, match="Insufficient SFT scored tokens"):
         _ = execute_orchestration(
-            resolve_plan(
-                "lite",
-                PostTrainOverrides(
-                    stage="sft",
-                    gpu="H100!",
-                    build_id="pt_exact",
-                    sft_scored_tokens=man.buckets[2048].scored_tokens + 10_000,
-                    sft_batch_positions=4096,
-                    parent="runs/base.pt",
-                ),
+            _spec(
+                stage="sft",
+                gpu="H100!",
+                build_id="pt_exact",
+                sft_scored_tokens=man.buckets[2048].scored_tokens + 10_000,
+                sft_batch_positions=4096,
+                parent_path="runs/base.pt",
             ),
             dry_run=True,
             volume_probe=probe_sc,
@@ -1956,13 +1985,13 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
 
     monkeypatch.setattr(mp_mod, "ModalVolumeProbe", _SpyModalProbe)
     _ = execute_orchestration(
-        resolve_plan("lite", PostTrainOverrides(stage="sft", sft_steps=2, parent="runs/base.pt")),
+        _spec(stage="sft", sft_steps=2, parent_path="runs/base.pt"),
         dry_run=True,
         use_remote_probe=False,
     )
     assert remote_probe_calls == []
     _ = execute_orchestration(
-        resolve_plan("lite", PostTrainOverrides(stage="sft", sft_steps=2, parent="runs/base.pt")),
+        _spec(stage="sft", sft_steps=2, parent_path="runs/base.pt"),
         dry_run=True,
         use_remote_probe=True,
     )
@@ -1971,17 +2000,14 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     # 3. P1 #5: Interrupted standalone `--stage sft --eval-after dev` recovers pending_eval (NOT 0 jobs!),
     #    and rejected standalone SFT blocks subsequent `--stage all` from advancing to Pref/RL!
     probe_sa = _StubReleaseProbe(tmp_path / "vol_sa")
-    plan_sa = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            eval_after="dev",
-            sft_steps=4,
-            pref_steps=4,
-            rl_steps=4,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
+    plan_sa = _spec(
+        stage="sft",
+        eval_after="dev",
+        sft_steps=4,
+        pref_pairs=128,
+        rl_prompts=32,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
     )
     probe_sa.write_json(
         "posttrain/sa_pend/campaign_manifest.json",
@@ -2015,17 +2041,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     assert man_sa["candidate_checkpoint"] == "runs/sft_cand.pt"
 
     # Switching the SAME rejected campaign to `--stage all` MUST halt with `sft_not_promoted` and launch ZERO jobs!
-    plan_sa_all = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="all",
-            sft_steps=4,
-            pref_steps=4,
-            rl_steps=4,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
-    )
+    plan_sa_all = replace(plan_sa, stage="all", eval_after="off")
     fake_after_rej = _FakeExecutor(pref_promoted=True, rl_promoted=True)
     res_after_rej = execute_orchestration(
         plan_sa_all, dry_run=False, run_name="sa_pend", executor=fake_after_rej, volume_probe=probe_sa
@@ -2036,10 +2052,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
 
     # Standalone `--stage sft --eval-after locked` with pending_eval schedules exactly ONE `eval_locked` job.
     probe_sa_lk = _StubReleaseProbe(tmp_path / "vol_sa_lk")
-    plan_sa_lk = resolve_plan(
-        "lite",
-        PostTrainOverrides(stage="sft", eval_after="locked", sft_steps=4, parent="runs/base.pt", parent_sha256=parent_sha),
-    )
+    plan_sa_lk = _spec(stage="sft", eval_after="locked", sft_steps=4, parent_path="runs/base.pt", parent_sha256=parent_sha)
     probe_sa_lk.write_json(
         "posttrain/sa_lk/campaign_manifest.json",
         {
@@ -2187,7 +2200,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
         )
 
     # Chained `pref` worker payload hashes the effective chained parent SHA (not original `plan.parent_sha256`).
-    chained_plan = resolve_plan("lite", PostTrainOverrides(parent="runs/base.pt", parent_sha256="a" * 64))
+    chained_plan = _spec(parent_path="runs/base.pt", parent_sha256="a" * 64)
     p_base_pl = build_stage_worker_payload("pref", chained_plan, parent_path="runs/sft1.pt", parent_sha256="c" * 64, attempt_dir="a")
     p_alt_pl = build_stage_worker_payload("pref", chained_plan, parent_path="runs/sft2.pt", parent_sha256="d" * 64, attempt_dir="a")
     assert p_base_pl["lineage_sha256"] != p_alt_pl["lineage_sha256"]
@@ -2205,7 +2218,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
 
     # 6. P1 #9: Calibration receipt rejects mismatched `sft_fp8`, `max_seq_len`, or `parent_sha256`; baseline cache index halves dry-run eval cost!
     probe_id = _StubReleaseProbe(tmp_path / "vol_id")
-    plan_fp8_off = resolve_plan("lite", PostTrainOverrides(stage="eval", parent="runs/sft.pt", parent_sha256=parent_sha, sft_fp8="off"))
+    plan_fp8_off = _spec(stage="eval", parent_path="runs/sft.pt", parent_sha256=parent_sha, sft_fp8="off")
     probe_id.write_json(
         "posttrain/id_chk/calibration_receipt.json",
         {"sft_fp8": "safe", "max_seq_len": 2048, "parent_sha256": parent_sha, "short_sft_pos_per_s": 5000.0},
@@ -2266,7 +2279,6 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     import torch  # noqa: PLC0415
 
     from aro.train.posttrain_config import (  # noqa: PLC0415
-        default_rates_for_tier,
         eval_baseline_cache_index_relpath,
     )
 
@@ -2275,9 +2287,7 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
 
     # 1. P1 #1: Missing release fails closed when SFT is scheduled with scored tokens on remote/probed/non-dry-run;
     #    local offline dry-run without probe still works; missing release never invokes `resolve_steps_for_scored_target`!
-    lite_sft_scored = resolve_plan(
-        "lite", PostTrainOverrides(stage="sft", build_id="pt_missing", parent="runs/base.pt", parent_sha256=parent_sha)
-    )
+    lite_sft_scored = _spec(stage="sft", build_id="pt_missing", parent_path="runs/base.pt", parent_sha256=parent_sha)
     dry_offline = execute_orchestration(lite_sft_scored, dry_run=True)
     assert dry_offline["admitted"] is True
     assert cast("dict[str, object]", dry_offline["plan"])["sft_steps"] == 1_024
@@ -2302,35 +2312,28 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
 
     monkeypatch.setattr(mp_mod, "resolve_steps_for_scored_target", _forbid_resolve)
     forbid_probe = LocalVolumeProbe(tmp_path / "forbid_vol")
-    p_long_ext_only = resolve_plan(
-        "max",
-        PostTrainOverrides(
-            stage="long_extension",
-            build_id="pt_missing",
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            extension_resume="runs/resume_160k.pt",
-        ),
+    p_long_ext_only = _ext_8k_spec(
+        stage="long_extension",
+        build_id="pt_missing",
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        extension_resume="runs/resume_160k.pt",
     )
     assert execute_orchestration(p_long_ext_only, dry_run=True, volume_probe=forbid_probe)["dry_run"] is True
     # Missing release fails closed for standalone `rl` and `eval` without calling `resolve_steps_for_scored_target`!
     for need_rel_stage in ("eval", "rl"):
-        p_need_rel = resolve_plan(
-            "lite",
-            PostTrainOverrides(
-                stage=need_rel_stage,
-                build_id="pt_missing",
-                parent="runs/base.pt",
-                parent_sha256=parent_sha,
-            ),
+        p_need_rel = _spec(
+            stage=need_rel_stage,
+            build_id="pt_missing",
+            parent_path="runs/base.pt",
+            parent_sha256=parent_sha,
         )
         with pytest.raises(ValueError, match="Release 'pt_missing' not found"):
             _ = execute_orchestration(p_need_rel, dry_run=True, volume_probe=forbid_probe)
 
     # Already-promoted SFT under `--stage all` (with pref off) with missing release fails closed before RL/eval!
-    p_all_done = resolve_plan(
-        "lite",
-        PostTrainOverrides(stage="all", pref="off", build_id="pt_missing", parent="runs/base.pt", parent_sha256=parent_sha),
+    p_all_done = _spec(
+        stage="all", pref_method="off", build_id="pt_missing", parent_path="runs/base.pt", parent_sha256=parent_sha
     )
     forbid_probe.write_json(
         "posttrain/sft_done_skip/campaign_manifest.json",
@@ -2451,15 +2454,12 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     # 3. P1 #3: Calibration receipt requires non-empty parent_sha256 + build_id + world_size + batch_positions + probes_executed,
     #    and ONLY consumes rates for probes in `probes_executed`!
     probe_cal = LocalVolumeProbe(tmp_path / "r2_cal")
-    p_cal = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            build_id="pt_cal_id",
-            sft_batch_positions=65_536,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
+    p_cal = _spec(
+        stage="sft",
+        build_id="pt_cal_id",
+        sft_batch_positions=65_536,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
     )
     base_rec: dict[str, object] = {
         "gpu": p_cal.gpu,
@@ -2507,7 +2507,7 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     eval_only_rec["probes_executed"] = ["eval"]
     probe_cal.write_json("posttrain/eval_only/calibration_receipt.json", eval_only_rec)
     rates_ev = mp_mod._load_calibration_rates(p_cal, probe_cal, "eval_only")  # pyright: ignore[reportPrivateUsage]
-    defaults = default_rates_for_tier(p_cal.tier, gpu=p_cal.gpu)
+    defaults = default_rates_for_spec(p_cal)
     assert rates_ev is not None
     assert rates_ev.eval_tok_per_s == pytest.approx(888.0)
     assert rates_ev.short_sft_pos_per_s == pytest.approx(defaults.short_sft_pos_per_s)
@@ -2517,9 +2517,8 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
 
     # 4. P1 #5: Legacy/partial manifest with `completed_stages=["sft"]` WITHOUT affirmative `"promoted"` verdict HALTS with `sft_not_promoted`!
     probe_verdict = LocalVolumeProbe(tmp_path / "r2_verdict")
-    p_all_v = resolve_plan(
-        "lite",
-        PostTrainOverrides(stage="all", sft_steps=4, pref_steps=4, rl_steps=4, parent="runs/base.pt", parent_sha256=parent_sha),
+    p_all_v = _spec(
+        stage="all", sft_steps=4, pref_pairs=128, rl_prompts=32, parent_path="runs/base.pt", parent_sha256=parent_sha
     )
     probe_verdict.write_json(
         "posttrain/no_verdict/campaign_manifest.json",
@@ -2542,10 +2541,7 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
 
     # Standalone `pending_eval` persists AND restores original `baseline` + `baseline_sha256` across restart!
     probe_pb = _StubReleaseProbe(tmp_path / "r2_pend_base")
-    p_sa_b = resolve_plan(
-        "lite",
-        PostTrainOverrides(stage="sft", eval_after="dev", sft_steps=4, parent="runs/base.pt", parent_sha256=parent_sha),
-    )
+    p_sa_b = _spec(stage="sft", eval_after="dev", sft_steps=4, parent_path="runs/base.pt", parent_sha256=parent_sha)
     custom_base = "runs/custom_baseline.pt"
     custom_base_sha = "b" * 64
     fake_fail_eval = _FakeExecutor(sft_promoted=True, fail_on_call_idx=1, sft_seg_spend=0.5)
@@ -2580,34 +2576,20 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     # 5. P1 #9: Cached-baseline campaign admitted under tight ceiling executes SFT + eval WITHOUT halting on uncached downstream!
     probe_cb = _StubReleaseProbe(tmp_path / "r2_cached_ds")
     base_cb_sha = "d" * 64
-    p_cb_ref = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            eval_after="dev",
-            sft_steps=2,
-            parent="runs/base.pt",
-            parent_sha256=base_cb_sha,
-            eval_public_examples=0,
-        ),
+    p_cb_ref = _spec(
+        stage="sft",
+        eval_after="dev",
+        sft_steps=2,
+        parent_path="runs/base.pt",
+        parent_sha256=base_cb_sha,
+        eval_public_examples=0,
     )
     cached_reserved = estimate(p_cb_ref, eval_baseline_cached=True).reserved_usd
     uncached_reserved = estimate(p_cb_ref, eval_baseline_cached=False).reserved_usd
     tight_ceiling = round(0.5 * (cached_reserved + uncached_reserved), 4)
     assert cached_reserved < tight_ceiling < uncached_reserved
 
-    p_cb = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            eval_after="dev",
-            sft_steps=2,
-            parent="runs/base.pt",
-            parent_sha256=base_cb_sha,
-            eval_public_examples=0,
-            budget_usd=tight_ceiling,
-        ),
-    )
+    p_cb = replace(p_cb_ref, budget_ceiling_usd=tight_ceiling)
     cb_idx_rel = eval_baseline_cache_index_relpath(
         baseline_sha256=base_cb_sha,
         eval_panel="dev",
@@ -2716,7 +2698,6 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         pairs=(),
         tokenizer_sha256=sha256_file(tok_path),
         is_fixture=False,
-        tier="lite",
     )
     avail_batches = man_r3.buckets[2048].num_windows
     assert avail_batches >= 3
@@ -2730,21 +2711,19 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     resolved_steps = resolve_steps_for_scored_target(
         man_r3, rel_dir, target_sc, batch_positions=2048, world_size=1, max_seq_len=2048, long_fraction=0.0
     )
-    sft_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            gpu="H100!",
-            eval_after="dev",
-            build_id="pt_r3",
-            sft_scored_tokens=target_sc,
-            sft_batch_positions=2048,
-            pref="off",
-            rl_steps=2,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=60.0,
-        ),
+    sft_plan = _spec(
+        stage="sft",
+        gpu="H100!",
+        eval_after="dev",
+        build_id="pt_r3",
+        sft_scored_tokens=target_sc,
+        sft_steps=resolved_steps + 5,
+        sft_batch_positions=2048,
+        pref_method="off",
+        rl_prompts=16,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        budget_ceiling_usd=60.0,
     )
     assert sft_plan.sft_steps != resolved_steps
     fake_sft = _FakeExecutor(sft_promoted=True, sft_seg_spend=0.5)
@@ -2754,21 +2733,7 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     assert sft_out["final_parent"] == "runs/sft.pt"
     assert cast("dict[str, object]", sft_out["plan"])["sft_steps"] == resolved_steps
 
-    rl_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="rl",
-            gpu="H100!",
-            build_id="pt_r3",
-            sft_scored_tokens=target_sc,
-            sft_batch_positions=2048,
-            pref="off",
-            rl_steps=2,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=60.0,
-        ),
-    )
+    rl_plan = replace(sft_plan, stage="rl", eval_after="off")
     fake_rl = _FakeExecutor(rl_promoted=True)
     rl_out = execute_orchestration(
         rl_plan, dry_run=False, run_name="r3_camp", executor=fake_rl, volume_probe=probe_r3
@@ -2785,10 +2750,7 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     # (a) Missing release with explicit `sft_steps=2`:
     with pytest.raises(ValueError, match="Release 'pt_absent' not found"):
         _ = execute_orchestration(
-            resolve_plan(
-                "lite",
-                PostTrainOverrides(stage="sft", build_id="pt_absent", sft_steps=2, parent="runs/base.pt"),
-            ),
+            _spec(stage="sft", build_id="pt_absent", sft_steps=2, parent_path="runs/base.pt"),
             dry_run=False,
             executor=fake_never,
             volume_probe=probe_r3,
@@ -2796,16 +2758,13 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     # (b) More SFT updates than complete batches (`avail_batches + 1` vs `avail_batches`):
     with pytest.raises(ValueError, match="Insufficient complete SFT distributed batches"):
         _ = execute_orchestration(
-            resolve_plan(
-                "lite",
-                PostTrainOverrides(
-                    stage="sft",
-                    gpu="H100!",
-                    build_id="pt_r3",
-                    sft_steps=avail_batches + 1,
-                    sft_batch_positions=2048,
-                    parent="runs/base.pt",
-                ),
+            _spec(
+                stage="sft",
+                gpu="H100!",
+                build_id="pt_r3",
+                sft_steps=avail_batches + 1,
+                sft_batch_positions=2048,
+                parent_path="runs/base.pt",
             ),
             dry_run=False,
             executor=fake_never,
@@ -2814,16 +2773,13 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     # (c) Pref on zero-pair release:
     with pytest.raises(ValueError, match="Insufficient preference pairs"):
         _ = execute_orchestration(
-            resolve_plan(
-                "lite",
-                PostTrainOverrides(
-                    stage="pref",
-                    build_id="pt_r3",
-                    pref="simpo",
-                    pref_steps=1,
-                    pref_batch_pairs=4,
-                    parent="runs/base.pt",
-                ),
+            _spec(
+                stage="pref",
+                build_id="pt_r3",
+                pref_method="simpo",
+                pref_pairs=4,
+                pref_batch_pairs=4,
+                parent_path="runs/base.pt",
             ),
             dry_run=False,
             executor=fake_never,
@@ -2832,16 +2788,13 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     # (d) Pref calibration on zero-pair release fails BEFORE admitting/reserving $0.11!
     with pytest.raises(ValueError, match="No executable calibration probes"):
         _ = execute_orchestration(
-            resolve_plan(
-                "lite",
-                PostTrainOverrides(
-                    stage="calibrate",
-                    calibrate_for="pref",
-                    build_id="pt_r3",
-                    pref="simpo",
-                    pref_pairs=32,
-                    parent="runs/base.pt",
-                ),
+            _spec(
+                stage="calibrate",
+                calibrate_for="pref",
+                build_id="pt_r3",
+                pref_method="simpo",
+                pref_pairs=32,
+                parent_path="runs/base.pt",
             ),
             dry_run=False,
             executor=fake_never,
@@ -2875,15 +2828,12 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
 
     # 1. `_load_calibration_rates` rejects receipts with `final_loss=0.0`, `stopped_early_reason`, or `calibration_failed`.
     probe_cal = LocalVolumeProbe(tmp_path / "r4_cal")
-    p_cal = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            build_id="pt_r4_cal",
-            sft_batch_positions=65_536,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
+    p_cal = _spec(
+        stage="sft",
+        build_id="pt_r4_cal",
+        sft_batch_positions=65_536,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
     )
     good_rec: dict[str, object] = {
         "gpu": p_cal.gpu,
@@ -2938,7 +2888,6 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         pairs=(),
         tokenizer_sha256=sha256_file(tok_path),
         is_fixture=False,
-        tier="lite",
     )
     probe_r4 = LocalVolumeProbe(vol_r4)
     probe_r4.write_json("posttrain/data/pt_r4/eval_exclusions.json", {"seed": 42, "cases_per_domain": 128, "fingerprints": []})
@@ -2946,21 +2895,18 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     _ = resolve_steps_for_scored_target(
         man_r4, rel_dir, target_sc, batch_positions=2048, world_size=1, max_seq_len=2048, long_fraction=0.0
     )
-    sft_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            gpu="H100!",
-            eval_after="dev",
-            build_id="pt_r4",
-            sft_scored_tokens=target_sc,
-            sft_batch_positions=2048,
-            pref="off",
-            rl_steps=2,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=60.0,
-        ),
+    sft_plan = _spec(
+        stage="sft",
+        gpu="H100!",
+        eval_after="dev",
+        build_id="pt_r4",
+        sft_scored_tokens=target_sc,
+        sft_batch_positions=2048,
+        pref_method="off",
+        rl_prompts=16,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        budget_ceiling_usd=60.0,
     )
     sft_out = execute_orchestration(
         sft_plan, dry_run=False, run_name="r4_camp", executor=_FakeExecutor(sft_promoted=True, sft_seg_spend=0.5), volume_probe=probe_r4
@@ -2968,21 +2914,7 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     assert sft_out["final_parent"] == "runs/sft.pt"
 
     # 3. Standalone `--stage eval --parent runs/base.pt` after a promoted SFT campaign MUST dispatch AND report `runs/base.pt`!
-    eval_base_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="eval",
-            gpu="H100!",
-            build_id="pt_r4",
-            sft_scored_tokens=target_sc,
-            sft_batch_positions=2048,
-            pref="off",
-            rl_steps=2,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=60.0,
-        ),
-    )
+    eval_base_plan = replace(sft_plan, stage="eval", eval_after="off")
     fake_eval_base = _FakeExecutor()
     eval_base_out = execute_orchestration(
         eval_base_plan,
@@ -3008,21 +2940,7 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     shutil.rmtree(rel_dir)
     fake_never = _FakeExecutor()
     for missing_stage in ("rl", "eval"):
-        p_miss = resolve_plan(
-            "lite",
-            PostTrainOverrides(
-                stage=missing_stage,
-                gpu="H100!",
-                build_id="pt_r4",
-                sft_scored_tokens=target_sc,
-                sft_batch_positions=2048,
-                pref="off",
-                rl_steps=2,
-                parent="runs/base.pt",
-                parent_sha256=parent_sha,
-                budget_usd=60.0,
-            ),
-        )
+        p_miss = replace(sft_plan, stage=missing_stage, eval_after="off")
         with pytest.raises(ValueError, match="Release 'pt_r4' not found"):
             _ = execute_orchestration(
                 p_miss, dry_run=False, run_name="r4_camp", executor=fake_never, volume_probe=probe_r4
@@ -3071,31 +2989,25 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
             )
 
     probe_6w = _SixWindowProbe(tmp_path / "vol_6w")
-    cal_6w_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="calibrate",
-            calibrate_for="sft",
-            build_id="pt_6win",
-            sft_batch_positions=8_192,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
+    cal_6w_plan = _spec(
+        stage="calibrate",
+        calibrate_for="sft",
+        build_id="pt_6win",
+        sft_batch_positions=8_192,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
     )
     with pytest.raises(ValueError, match="Insufficient complete SFT distributed batches"):
         _ = execute_orchestration(cal_6w_plan, dry_run=False, executor=fake_never, volume_probe=probe_6w)
     assert fake_never.calls == []
 
     # 5. Explicit `--resume missing.pt` fails closed instead of silently running from step 0!
-    miss_res_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            sft_steps=2,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            resume="runs/missing_resume.pt",
-        ),
+    miss_res_plan = _spec(
+        stage="sft",
+        sft_steps=2,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        resume_from="runs/missing_resume.pt",
     )
     with pytest.raises(ValueError, match="Explicit --resume checkpoint not found or unreadable"):
         _ = execute_orchestration(
@@ -3129,17 +3041,14 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     assert meta_ext is not None
     assert meta_ext["step"] == 163_990
 
-    full_ext_plan = resolve_plan(
-        "max",
-        PostTrainOverrides(
-            stage="long_extension",
-            gpu="H100:8",
-            extension_resume=str(ext_ckpt),
-            parent="runs/base_21b.pt",
-            parent_sha256=parent_sha,
-            budget_usd=300.0,
-            long_extension_budget_usd=300.0,
-        ),
+    full_ext_plan = _ext_8k_spec(
+        stage="long_extension",
+        gpu="H100:8",
+        extension_resume=str(ext_ckpt),
+        parent_path="runs/base_21b.pt",
+        parent_sha256=parent_sha,
+        budget_ceiling_usd=300.0,
+        phase_budgets=PhaseBudgets(long_extension=300.0),
     )
     full_ext_est = estimate(
         full_ext_plan,
@@ -3152,17 +3061,8 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     )
     assert partial_ext_usd == pytest.approx(full_ext_est * (10.0 / 4000.0), rel=1e-5)
     # A tight ceiling well below full 4000-step cost admits and executes ONLY the remaining 10 updates with `reset_data_cursor=False`!
-    tight_ext_plan = resolve_plan(
-        "max",
-        PostTrainOverrides(
-            stage="long_extension",
-            gpu="H100:8",
-            extension_resume=str(ext_ckpt),
-            parent="runs/base_21b.pt",
-            parent_sha256=parent_sha,
-            budget_usd=5.0,
-            long_extension_budget_usd=5.0,
-        ),
+    tight_ext_plan = replace(
+        full_ext_plan, budget_ceiling_usd=5.0, phase_budgets=PhaseBudgets(long_extension=5.0)
     )
     assert full_ext_est > 5.0
     fake_partial_ext = _FakeExecutor(ext_segments=1, ext_seg_spend=0.5)
@@ -3175,8 +3075,8 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     assert fake_partial_ext.ext_specs[0]["target_steps"] == 164_000
 
 
-def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
-    """Round 5 fixes: tier/exclusion pre-admission checks, incompatible-stage resume rejection, chained partial ext, Max cal order."""
+def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_order(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """Round 5 fixes: fixture/exclusion pre-admission checks, incompatible-stage resume rejection, chained partial ext, 8K cal order."""
     from dataclasses import asdict  # noqa: PLC0415
 
     import torch  # noqa: PLC0415
@@ -3195,7 +3095,7 @@ def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(t
     tok_path = _write_tiny_tokenizer(tmp_path / "tok.json")
     tok = load_verified_tokenizer(tok_path)
     vol_r5 = tmp_path / "vol_r5"
-    rel_dir = vol_r5 / "posttrain" / "data" / "pt_r5_lite"
+    rel_dir = vol_r5 / "posttrain" / "data" / "pt_r5_rel"
     rows = [
         PostTrainRow(
             f"r5_{i}",
@@ -3213,55 +3113,58 @@ def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(t
     ]
     _ = build_shards(
         rows,
-        PostTrainBuildRecipe("pt_r5_lite", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
+        PostTrainBuildRecipe("pt_r5_rel", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
         tok,
         rel_dir,
         pairs=(),
         tokenizer_sha256=sha256_file(tok_path),
         is_fixture=False,
-        tier="lite",
     )
     _ = atomic_write_json(rel_dir / "eval_exclusions.json", {"seed": 42, "cases_per_domain": 4, "fingerprints": []})
+    fix_dir = vol_r5 / "posttrain" / "data" / "pt_r5_fixture"
+    _ = build_shards(
+        rows,
+        PostTrainBuildRecipe("pt_r5_fixture", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
+        tok,
+        fix_dir,
+        pairs=(),
+        tokenizer_sha256=sha256_file(tok_path),
+        is_fixture=True,
+    )
     probe_r5 = LocalVolumeProbe(vol_r5)
     parent_sha = "e" * 64
     fake_never = _FakeExecutor()
 
-    # 1. Standard RL against a Lite release fails BEFORE touching campaign_manifest.json!
+    # 1. Fixture release fails BEFORE touching campaign_manifest.json!
     sft_manifest_rel = "posttrain/r5_camp/campaign_manifest.json"
     probe_r5.write_json(sft_manifest_rel, {"stage_verdicts": {"sft": "promoted"}, "active_parent": "runs/sft.pt"})
-    bad_tier_rl = resolve_plan(
-        "standard",
-        PostTrainOverrides(
-            stage="rl",
-            build_id="pt_r5_lite",
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=300.0,
-        ),
+    bad_fix_rl = _spec(
+        stage="rl",
+        build_id="pt_r5_fixture",
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        budget_ceiling_usd=300.0,
     )
-    with pytest.raises(ValueError, match="tier='lite' != requested tier='standard'"):
+    with pytest.raises(ValueError, match="Refusing fixture release 'pt_r5_fixture'"):
         _ = execute_orchestration(
-            bad_tier_rl, dry_run=False, run_name="r5_camp", executor=fake_never, volume_probe=probe_r5
+            bad_fix_rl, dry_run=False, run_name="r5_camp", executor=fake_never, volume_probe=probe_r5
         )
     assert fake_never.calls == []
     kept_man = probe_r5.read_json(sft_manifest_rel)
     assert kept_man is not None
     assert kept_man["stage_verdicts"] == {"sft": "promoted"}
 
-    # 2. SFT with --eval-after dev --eval-cases-per-domain 160 against a 4-frozen release fails BEFORE training!
-    bad_eval_cases = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            eval_after="dev",
-            eval_cases_per_domain=160,
-            build_id="pt_r5_lite",
-            sft_steps=1,
-            sft_batch_positions=2048,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=60.0,
-        ),
+    # 2. SFT with eval_after="dev" and dev_eval_cases_per_domain=160 against a 4-frozen release fails BEFORE training!
+    bad_eval_cases = _spec(
+        stage="sft",
+        eval_after="dev",
+        dev_eval_cases_per_domain=160,
+        build_id="pt_r5_rel",
+        sft_steps=1,
+        sft_batch_positions=2048,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        budget_ceiling_usd=60.0,
     )
     with pytest.raises(ValueError, match="froze 4 cases_per_domain < requested eval cases_per_domain=160"):
         _ = execute_orchestration(bad_eval_cases, dry_run=False, executor=fake_never, volume_probe=probe_r5)
@@ -3285,31 +3188,25 @@ def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(t
         corpus_sha256="c",
     )
     torch.save({"snapshot": asdict(snap_rl)}, rl_ckpt)
-    sft_with_rl_res = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            build_id="pt_r5_lite",
-            sft_steps=1,
-            sft_batch_positions=2048,
-            resume=str(rl_ckpt),
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
+    sft_with_rl_res = _spec(
+        stage="sft",
+        build_id="pt_r5_rel",
+        sft_steps=1,
+        sft_batch_positions=2048,
+        resume_from=str(rl_ckpt),
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
     )
     with pytest.raises(ValueError, match="stage 'rl' does not match requested stage 'sft'"):
         _ = execute_orchestration(sft_with_rl_res, dry_run=False, executor=fake_never, volume_probe=probe_r5)
     assert fake_never.calls == []
 
-    # 4. Automatic Max `all` schedules `long_extension` BEFORE `calibrate` so calibration runs on the 8K extended model!
-    max_all = resolve_plan(
-        "max",
-        PostTrainOverrides(
-            stage="all",
-            extension_resume="runs/step_160000.pt",
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
+    # 4. Automatic 8K `all` schedules `long_extension` BEFORE `calibrate` so calibration runs on the 8K extended model!
+    max_all = _ext_8k_spec(
+        stage="all",
+        extension_resume="runs/step_160000.pt",
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
     )
     max_kinds = [j.kind for j in planned_jobs(max_all, include_calibrate=True)]
     assert max_kinds.index("long_extension") < max_kinds.index("calibrate") < max_kinds.index("sft")
@@ -3322,20 +3219,17 @@ def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(t
     )
     assert part_ds == pytest.approx(full_ds * (10.0 / 4000.0), rel=1e-5)
 
-    # 6. Round 6: `--stage all --rl-steps 0 --pref off --resume <RL ckpt>` fails closed instead of silently starting SFT!
-    sft_only_all = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="all",
-            pref="off",
-            rl_steps=0,
-            build_id="pt_r5_lite",
-            sft_steps=1,
-            sft_batch_positions=2048,
-            resume=str(rl_ckpt),
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
+    # 6. Round 6: `stage="all"` with `rl_prompts=0`, `pref_method="off"`, and `<RL ckpt>` resume fails closed!
+    sft_only_all = _spec(
+        stage="all",
+        pref_method="off",
+        rl_prompts=0,
+        build_id="pt_r5_rel",
+        sft_steps=1,
+        sft_batch_positions=2048,
+        resume_from=str(rl_ckpt),
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
     )
     with pytest.raises(ValueError, match="stage 'rl' does not match requested stage 'all'"):
         _ = execute_orchestration(sft_only_all, dry_run=False, executor=fake_never, volume_probe=probe_r5)
@@ -3357,20 +3251,16 @@ def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(t
         pairs=(),
         tokenizer_sha256=sha256_file(tok_path),
         is_fixture=False,
-        tier="lite",
     )
-    bad_excl_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            eval_after="dev",
-            build_id="pt_r6_bad_excl",
-            sft_steps=1,
-            sft_batch_positions=2048,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=60.0,
-        ),
+    bad_excl_plan = _spec(
+        stage="sft",
+        eval_after="dev",
+        build_id="pt_r6_bad_excl",
+        sft_steps=1,
+        sft_batch_positions=2048,
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
+        budget_ceiling_usd=60.0,
     )
     with pytest.raises(ValueError, match=r"missing required eval_exclusions\.json"):
         _ = execute_orchestration(bad_excl_plan, dry_run=False, executor=fake_never, volume_probe=probe_r5)
@@ -3381,17 +3271,14 @@ def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(t
         _ = execute_orchestration(bad_excl_plan, dry_run=False, executor=fake_never, volume_probe=probe_r5)
     assert fake_never.calls == []
 
-    # 8. Round 6: Missing `--extension-resume` fails closed BEFORE mutating campaign_manifest.json or admitting dry-run!
-    no_ext_res = resolve_plan(
-        "max",
-        PostTrainOverrides(
-            stage="all",
-            extension_resume="",
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-        ),
+    # 8. Round 6: Missing `extension_resume` fails closed BEFORE mutating campaign_manifest.json or admitting dry-run!
+    no_ext_res = _ext_8k_spec(
+        stage="all",
+        extension_resume="",
+        parent_path="runs/base.pt",
+        parent_sha256=parent_sha,
     )
-    with pytest.raises(ValueError, match="requires --extension-resume"):
+    with pytest.raises(ValueError, match="requires extension_resume"):
         _ = execute_orchestration(no_ext_res, dry_run=True, volume_probe=probe_r5)
 
     # 9. Round 6: `resolve_long_extension_spec` preserves `cooldown_curve='one_minus_sqrt'` from CD2!
@@ -3427,30 +3314,14 @@ def test_round5_release_tier_eval_panel_resume_stage_and_max_calibration_order(t
     assert cd2_long.cooldown_curve == "one_minus_sqrt"
 
     # 10. Round 7: Standalone SFT (eval_after="off") ALSO rejects corrupted `eval_exclusions.json`,
-    #     AND `--stage calibrate --calibrate-for sft` receipt is reused by `--stage sft` (default calibrate_for="all")!
-    standalone_bad_excl = resolve_plan(
-        "lite",
-        PostTrainOverrides(
-            stage="sft",
-            eval_after="off",
-            build_id="pt_r6_bad_excl",
-            sft_steps=1,
-            sft_batch_positions=2048,
-            parent="runs/base.pt",
-            parent_sha256=parent_sha,
-            budget_usd=60.0,
-        ),
-    )
+    #     AND `stage="calibrate", calibrate_for="sft"` receipt is reused by `stage="sft"` (default calibrate_for="all")!
+    standalone_bad_excl = replace(bad_excl_plan, eval_after="off")
     with pytest.raises(ValueError, match=r"eval_exclusions\.json SHA-256 mismatch"):
         _ = execute_orchestration(standalone_bad_excl, dry_run=False, executor=fake_never, volume_probe=probe_r5)
-    cal_sft_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(stage="calibrate", calibrate_for="sft", parent="runs/base.pt", parent_sha256=parent_sha),
+    cal_sft_plan = _spec(
+        stage="calibrate", calibrate_for="sft", parent_path="runs/base.pt", parent_sha256=parent_sha
     )
-    sft_default_cal_plan = resolve_plan(
-        "lite",
-        PostTrainOverrides(stage="sft", parent="runs/base.pt", parent_sha256=parent_sha),
-    )
+    sft_default_cal_plan = _spec(stage="sft", parent_path="runs/base.pt", parent_sha256=parent_sha)
     assert cal_sft_plan.phase_canonical_sha256("calibrate") == sft_default_cal_plan.phase_canonical_sha256("calibrate")
 
     # 11. Round 8: Tampering `eval_exclusions.json` seed (42 -> 43) with untouched fingerprints fails closed before admission!

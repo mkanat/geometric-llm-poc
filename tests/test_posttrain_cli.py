@@ -1267,7 +1267,7 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noq
     rates_512 = mp_mod._load_calibration_rates(lite_plan, probe_reprice, "r512")  # pyright: ignore[reportPrivateUsage]
     assert rates_512 is not None
     assert rates_512.rl_mean_gen_tokens == pytest.approx(512.0)
-    assert estimate(lite_plan, rates_512).rl.usd == pytest.approx(4.79, abs=0.01)
+    assert estimate(lite_plan, rates_512).rl.usd == pytest.approx(9.59, abs=0.01)
     probe_reprice.write_json(
         "posttrain/rtrunc/calibration_receipt.json",
         {"short_sft_pos_per_s": 3000.0, "rl_action_tok_per_s": 280.0, "truncated_by_deadline": True},

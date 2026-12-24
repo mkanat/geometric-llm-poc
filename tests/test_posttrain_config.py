@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from aro.train.posttrain_config import PostTrainSpec
 
 
-def test_presets_match_post_training_table_exact() -> None:
+def test_presets_match_post_training_table_exact() -> None:  # noqa: PLR0915
     """Lite, Standard, and Max presets match upgraded SFT targets, per-phase budgets, and explicit job pricing."""
     lite = resolve_plan("lite")
     est_lite = estimate(lite)
@@ -44,13 +44,14 @@ def test_presets_match_post_training_table_exact() -> None:
     assert lite.sft_fp8 == "off"
     assert lite.eval_max_new_tokens == 1_024
     assert lite.pref_steps == 64
-    assert lite.rl_rollouts == 2_048
-    assert lite.rl_steps == 64
+    assert lite.rl_rollouts == 4_096
+    assert lite.rl_steps == 128
+    assert lite.rl_lr == pytest.approx(3.0e-6)
     assert lite.budget_ceiling_usd == pytest.approx(60.0)
     assert lite.phase_budgets == PhaseBudgets(sft=40.0, pref=10.0, rl=15.0, eval=15.0, calibration=5.0)
     assert est_lite.sft.usd == pytest.approx(28.63, abs=0.01)
     assert est_lite.pref.usd == pytest.approx(2.24, abs=0.01)
-    assert est_lite.rl.usd == pytest.approx(2.40, abs=0.01)
+    assert est_lite.rl.usd == pytest.approx(0.84, abs=0.01)
     assert est_lite.calibration.usd > 0.0
     assert est_lite.eval.usd > 0.0
     assert est_lite.reserved_usd < lite.budget_ceiling_usd
@@ -68,7 +69,8 @@ def test_presets_match_post_training_table_exact() -> None:
     assert std.budget_ceiling_usd == pytest.approx(160.0)
     assert est_std.sft.usd == pytest.approx(57.26, abs=0.01)
     assert est_std.pref.usd == pytest.approx(8.95, abs=0.01)
-    assert est_std.rl.usd == pytest.approx(27.96, abs=0.01)
+    assert est_std.rl.usd == pytest.approx(5.59, abs=0.01)
+    assert std.rl_lr == pytest.approx(3.0e-6)
     assert est_std.reserved_usd < std.budget_ceiling_usd
     assert admit(std).admitted
 
@@ -83,7 +85,8 @@ def test_presets_match_post_training_table_exact() -> None:
     assert est_max.extension.usd == pytest.approx(55.92, abs=0.01)
     assert est_max.sft.usd == pytest.approx(153.89, abs=0.01)
     assert est_max.pref.usd == pytest.approx(13.42, abs=0.01)
-    assert est_max.rl.usd == pytest.approx(75.49, abs=0.01)
+    assert est_max.rl.usd == pytest.approx(15.10, abs=0.01)
+    assert mx.rl_lr == pytest.approx(3.0e-6)
     assert est_max.reserved_usd < mx.budget_ceiling_usd
     assert admit(mx).admitted
 
@@ -94,7 +97,7 @@ def test_override_invariance_and_savings() -> None:
     p2 = resolve_plan("standard", PostTrainOverrides(rl_steps=256, rollouts=8_192))
     assert p1 == p2
     assert p1.canonical_sha256() == p2.canonical_sha256()
-    assert estimate(resolve_plan("standard")).rl.usd - estimate(p1).rl.usd == pytest.approx(13.98, abs=0.05)
+    assert estimate(resolve_plan("standard")).rl.usd - estimate(p1).rl.usd == pytest.approx(2.80, abs=0.05)
 
     s1 = resolve_plan("lite", PostTrainOverrides(sft_tokens=8_388_608))
     s2 = resolve_plan("lite", PostTrainOverrides(sft_steps=128))
@@ -200,11 +203,11 @@ def test_direct_spec_invariants() -> None:
 def test_cost_admission_and_affordable_fallback() -> None:
     """Over-budget plans fail admission and suggest a valid affordable smaller plan."""
     std = resolve_plan("standard")
-    rejected = admit(std, BudgetLedger(spent_usd=45.0, build_receipt_usd=4.0))
+    rejected = admit(std, BudgetLedger(spent_usd=70.0, build_receipt_usd=4.0))
     assert not rejected.admitted
     assert "Cost admission rejected" in rejected.reason
     assert rejected.suggested_spec is not None
-    assert admit(rejected.suggested_spec, BudgetLedger(spent_usd=45.0, build_receipt_usd=4.0)).admitted
+    assert admit(rejected.suggested_spec, BudgetLedger(spent_usd=70.0, build_receipt_usd=4.0)).admitted
 
     tiny_cap = resolve_plan("lite", PostTrainOverrides(budget_usd=5.0))
     rej_tiny = admit(tiny_cap)
@@ -428,11 +431,11 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:
     assert ev_base.eval.usd == pytest.approx(ev_rl_big.eval.usd, rel=1e-9)
     assert ev_gen_small.eval.usd < ev_base.eval.usd
 
-    # Measured rollout generation length scales remaining RL GPU estimate accurately ($2.40 -> $4.79).
+    # Measured rollout generation length scales remaining RL GPU estimate accurately ($4.79 -> $9.59 for 1024x4).
     est_256 = estimate(lite, ThroughputRates(rl_action_tok_per_s=280.0, rl_mean_gen_tokens=256.0))
     est_512 = estimate(lite, ThroughputRates(rl_action_tok_per_s=280.0, rl_mean_gen_tokens=512.0))
-    assert est_256.rl.usd == pytest.approx(2.40, abs=0.01)
-    assert est_512.rl.usd == pytest.approx(4.79, abs=0.01)
+    assert est_256.rl.usd == pytest.approx(4.79, abs=0.01)
+    assert est_512.rl.usd == pytest.approx(9.59, abs=0.01)
     with pytest.raises(ValueError, match="rl_mean_gen_tokens"):
         _ = ThroughputRates(rl_mean_gen_tokens=0.0)
 

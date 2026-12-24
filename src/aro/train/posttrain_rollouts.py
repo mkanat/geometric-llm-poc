@@ -142,9 +142,14 @@ def shard_global_minibatches(
         raise ValueError(
             f"Global two-minibatch sharding requires len(tasks)={len(tasks)} to be a positive multiple of 2*world_size={2 * world_size}"
         )
+
+    def _is_warehouse_tool(task: Task) -> bool:
+        return task.domain == "tools" and task.private_key.get("tool_kind") != "python_repl"
+
     by_dom: dict[str, list[tuple[int, Task]]] = {}
     for orig_idx, task in enumerate(tasks):
-        by_dom.setdefault(task.domain, []).append((orig_idx, task))
+        strat_key = "tools_warehouse" if _is_warehouse_tool(task) else task.domain
+        by_dom.setdefault(strat_key, []).append((orig_idx, task))
     mb_global: tuple[list[tuple[int, Task]], list[tuple[int, Task]]] = ([], [])
     toggle = 0
     for dom in sorted(by_dom):
@@ -152,6 +157,7 @@ def shard_global_minibatches(
             mb_global[toggle % 2].append(item)
             toggle += 1
 
+    warehouse_counts = [0] * world_size
     tool_counts = [0] * world_size
     code_counts = [0] * world_size
     loads = [0] * world_size
@@ -163,20 +169,23 @@ def shard_global_minibatches(
         ranked = sorted(
             half,
             key=lambda it: (
+                -int(_is_warehouse_tool(it[1])),
                 -int(it[1].domain == "tools"),
                 -int(it[1].domain == "code"),
-                -(it[1].max_new_tokens * (4 if it[1].domain == "tools" else 1)),
+                -(it[1].max_new_tokens * (5 if _is_warehouse_tool(it[1]) else (4 if it[1].domain == "tools" else 1))),
                 it[0],
             ),
         )
         for orig_idx, task in ranked:
+            is_wh = _is_warehouse_tool(task)
             is_tool = task.domain == "tools"
             is_code = task.domain == "code"
-            est_work = task.max_new_tokens * (4 if is_tool else 1)
+            est_work = task.max_new_tokens * (5 if is_wh else (4 if is_tool else 1))
             eligible = [r for r in range(world_size) if counts[r] < per_rank]
             target_r = min(
                 eligible,
                 key=lambda r: (
+                    warehouse_counts[r] if is_wh else 0,
                     tool_counts[r] if is_tool else 0,
                     code_counts[r] if is_code else 0,
                     loads[r],
@@ -185,6 +194,8 @@ def shard_global_minibatches(
                 ),
             )
             assigned[target_r].append((orig_idx, task))
+            if is_wh:
+                warehouse_counts[target_r] += 1
             if is_tool:
                 tool_counts[target_r] += 1
             if is_code:

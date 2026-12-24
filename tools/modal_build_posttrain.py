@@ -19,7 +19,7 @@ import random
 import time
 from array import array
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
@@ -101,6 +101,7 @@ if TYPE_CHECKING:
         def iter_batches(self, *, batch_size: int) -> Iterable[_ParquetBatchProto]: ...
 
 type BuildTier = Literal["lite", "standard", "max"]
+type SftProfileName = Literal["balanced", "arithmetic_polish"]
 type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
 
 # Modal 4 physical CPU cores ($0.04716/core-h) + 16 GiB RAM ($0.007992/GiB-h).
@@ -134,18 +135,7 @@ def _tier_requirements(tier: BuildTier) -> dict[str, int]:
 PRODUCTION_TIER_REQUIREMENTS: dict[BuildTier, dict[str, int]] = {
     tier: _tier_requirements(tier) for tier in ("lite", "standard", "max")
 }
-TARGET_SFT_DOMAIN_SHARES: dict[str, float] = {
-    "chat": 0.38,
-    "code": 0.31,
-    "reasoning": 0.10,
-    "math": 0.12,
-    "tools": 0.05,
-    "grounded": 0.04,
-}
 SFT_SHARE_TOLERANCE = 0.02
-REQUIRED_PRODUCTION_DOMAINS: tuple[str, ...] = tuple(TARGET_SFT_DOMAIN_SHARES.keys())
-MAX_LOCAL_SCORED_SHARE = 0.10
-MAX_LOCAL_RECORD_SHARE = 0.25
 MAX_LOCAL_CODE_EXAMPLES = 2_500
 OPENCODEINSTRUCT_CONCISE_SHARE = 0.40
 MIN_CONCISE_PYTHON_SHARE = 0.25
@@ -153,55 +143,193 @@ DEFAULT_HF_SHUFFLE_BUFFER = 2_048
 MIN_CLOSED_TOOL_LOOP_SHARE = 0.75
 MIN_LOCAL_PREF_SHARE = 0.20
 _CODE_LANGS: tuple[str, ...] = ("python", "javascript", "typescript", "java", "cpp", "go", "rust", "sql")
+# Keep `_GROUNDED_VARIANTS` immutable for frozen eval exclusions and seed fixtures.
 _GROUNDED_VARIANTS: tuple[Literal["normal", "swapped", "missing", "reordered"], ...] = (
     "normal",
     "swapped",
     "missing",
     "reordered",
 )
+# Dedicated 20-slot SFT training schedule: 17/20 (85%) answerable + 3/20 (15%) missing.
+_GROUNDED_TRAIN_VARIANTS: tuple[Literal["normal", "swapped", "missing", "reordered"], ...] = (
+    "normal",
+    "swapped",
+    "reordered",
+    "normal",
+    "swapped",
+    "reordered",
+    "missing",
+    "normal",
+    "swapped",
+    "reordered",
+    "normal",
+    "swapped",
+    "reordered",
+    "missing",
+    "normal",
+    "swapped",
+    "reordered",
+    "normal",
+    "swapped",
+    "missing",
+)
 
-# SFT v2 source allocations as fractions of TOTAL SFT scored tokens (ordered scarce -> abundant per domain).
-SFT_V2_HF_SOURCE_SHARES: dict[str, tuple[tuple[str, float], ...]] = {
-    "chat": (
-        ("smoltalk2_everyday", 0.005),
-        ("smoltalk2_rewrite", 0.020),
-        ("smoltalk2_summarize", 0.020),
-        ("smoltalk2_systemchats_nothink", 0.035),
-        ("smoltalk_constraints", 0.070),
-        ("smoltalk2_persona_if", 0.090),
-        ("smoltalk2_magpie", 0.130),
+
+@dataclass(frozen=True, slots=True)
+class SftBuildProfile:
+    """Single source of truth for SFT domain targets, HF/local allocations, and release validation bounds."""
+
+    name: SftProfileName
+    domain_shares: dict[str, float]
+    hf_source_shares: dict[str, tuple[tuple[str, float], ...]]
+    local_shares: dict[str, float]
+    local_python_tool_share: float
+    magicoder_python_share: float
+    magicoder_non_python_share: float
+    local_scored_min: float
+    local_scored_max: float
+    max_local_record_share: float
+
+    def digest(self) -> str:
+        """Return a stable SHA-256 over this profile's complete recipe parameters."""
+        blob = json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()
+
+
+SFT_BUILD_PROFILES: dict[SftProfileName, SftBuildProfile] = {
+    "balanced": SftBuildProfile(
+        name="balanced",
+        domain_shares={
+            "chat": 0.35,
+            "code": 0.30,
+            "reasoning": 0.10,
+            "math": 0.14,
+            "tools": 0.06,
+            "grounded": 0.05,
+        },
+        hf_source_shares={
+            "chat": (
+                ("smoltalk2_everyday", 0.005),
+                ("smoltalk2_rewrite", 0.018),
+                ("smoltalk2_summarize", 0.018),
+                ("smoltalk2_systemchats_nothink", 0.032),
+                ("smoltalk_constraints", 0.064),
+                ("smoltalk2_persona_if", 0.085),
+                ("smoltalk2_magpie", 0.120),
+            ),
+            "code": (
+                ("magicoder_oss", 0.095),
+                ("codefeedback", 0.038),
+                ("opencodeinstruct", 0.163),
+            ),
+            "reasoning": (
+                ("openthoughts3", 0.015),
+                ("smoltalk2_multiturn_think", 0.025),
+                ("smoltalk2_system_think", 0.060),
+            ),
+            "math": (("openmathinstruct2", 0.095),),
+            "tools": (
+                ("smoltalk2_smolagents", 0.0006),
+                ("smoltalk2_hermes", 0.0094),
+                ("synth_apigen", 0.0120),
+            ),
+            "grounded": (
+                ("smoltalk2_table_gpt", 0.013),
+                ("hotpotqa", 0.015),
+            ),
+        },
+        local_shares={
+            "chat": 0.008,
+            "code": 0.004,
+            "math": 0.045,
+            "tools": 0.038,
+            "grounded": 0.022,
+        },
+        local_python_tool_share=0.010,
+        magicoder_python_share=0.015,
+        magicoder_non_python_share=0.080,
+        local_scored_min=0.0,
+        local_scored_max=0.14,
+        max_local_record_share=0.25,
     ),
-    "code": (
-        ("magicoder_oss", 0.100),
-        ("codefeedback", 0.040),
-        ("opencodeinstruct", 0.166),
-    ),
-    "reasoning": (
-        ("openthoughts3", 0.015),
-        ("smoltalk2_multiturn_think", 0.025),
-        ("smoltalk2_system_think", 0.060),
-    ),
-    "math": (("openmathinstruct2", 0.100),),
-    "tools": (
-        ("smoltalk2_smolagents", 0.0006),
-        ("smoltalk2_hermes", 0.0084),
-        ("synth_apigen", 0.0110),
-    ),
-    "grounded": (
-        ("smoltalk2_table_gpt", 0.015),
-        ("hotpotqa", 0.018),
+    "arithmetic_polish": SftBuildProfile(
+        name="arithmetic_polish",
+        domain_shares={
+            "chat": 0.19,
+            "code": 0.15,
+            "reasoning": 0.05,
+            "math": 0.26,
+            "tools": 0.20,
+            "grounded": 0.15,
+        },
+        hf_source_shares={
+            "chat": (
+                ("smoltalk2_everyday", 0.004),
+                ("smoltalk2_rewrite", 0.010),
+                ("smoltalk2_summarize", 0.010),
+                ("smoltalk2_systemchats_nothink", 0.018),
+                ("smoltalk_constraints", 0.034),
+                ("smoltalk2_persona_if", 0.044),
+                ("smoltalk2_magpie", 0.060),
+            ),
+            "code": (
+                ("magicoder_oss", 0.045),
+                ("codefeedback", 0.020),
+                ("opencodeinstruct", 0.075),
+            ),
+            "reasoning": (
+                ("openthoughts3", 0.007),
+                ("smoltalk2_multiturn_think", 0.013),
+                ("smoltalk2_system_think", 0.030),
+            ),
+            "math": (("openmathinstruct2", 0.040),),
+            "tools": (
+                ("smoltalk2_smolagents", 0.0006),
+                ("smoltalk2_hermes", 0.0084),
+                ("synth_apigen", 0.0110),
+            ),
+            "grounded": (
+                ("smoltalk2_table_gpt", 0.009),
+                ("hotpotqa", 0.011),
+            ),
+        },
+        local_shares={
+            "chat": 0.010,
+            "code": 0.010,
+            "math": 0.220,
+            "tools": 0.180,
+            "grounded": 0.130,
+        },
+        local_python_tool_share=0.020,
+        magicoder_python_share=0.008,
+        magicoder_non_python_share=0.037,
+        local_scored_min=0.53,
+        local_scored_max=0.57,
+        max_local_record_share=0.90,
     ),
 }
-SFT_V2_MAGICODER_PYTHON_SHARE = 0.015
-SFT_V2_MAGICODER_NON_PYTHON_SHARE = 0.085
-SFT_V2_LOCAL_SHARES: dict[str, float] = {
-    "chat": 0.010,
-    "code": 0.004,
-    "math": 0.020,
-    "tools": 0.0300,
-    "grounded": 0.007,
-}
-SFT_V2_LOCAL_PYTHON_TOOL_SHARE = 0.015
+
+# Module-level canonical aliases pointing directly to the default `balanced` profile.
+_DEFAULT_PROFILE = SFT_BUILD_PROFILES["balanced"]
+TARGET_SFT_DOMAIN_SHARES: dict[str, float] = _DEFAULT_PROFILE.domain_shares
+REQUIRED_PRODUCTION_DOMAINS: tuple[str, ...] = tuple(TARGET_SFT_DOMAIN_SHARES.keys())
+MAX_LOCAL_SCORED_SHARE = _DEFAULT_PROFILE.local_scored_max
+MAX_LOCAL_RECORD_SHARE = _DEFAULT_PROFILE.max_local_record_share
+SFT_V2_HF_SOURCE_SHARES: dict[str, tuple[tuple[str, float], ...]] = _DEFAULT_PROFILE.hf_source_shares
+SFT_V2_MAGICODER_PYTHON_SHARE = _DEFAULT_PROFILE.magicoder_python_share
+SFT_V2_MAGICODER_NON_PYTHON_SHARE = _DEFAULT_PROFILE.magicoder_non_python_share
+SFT_V2_LOCAL_SHARES: dict[str, float] = _DEFAULT_PROFILE.local_shares
+SFT_V2_LOCAL_PYTHON_TOOL_SHARE = _DEFAULT_PROFILE.local_python_tool_share
+
+
+def resolve_sft_profile(name: str) -> SftBuildProfile:
+    """Resolve a named SFT build profile (`balanced` or `arithmetic_polish`)."""
+    if name == "balanced":
+        return SFT_BUILD_PROFILES["balanced"]
+    if name == "arithmetic_polish":
+        return SFT_BUILD_PROFILES["arithmetic_polish"]
+    raise ValueError(f"Unknown sft_profile {name!r}; expected one of {sorted(SFT_BUILD_PROFILES)}")
+
 
 _DIRECT_CHAT_SMOLTALK_SOURCES: frozenset[str] = frozenset(
     {
@@ -796,6 +924,7 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     seen_sft_fps: set[str],
     max_examples: int | None = None,
     compact: bool = False,
+    profile: SftBuildProfile = _DEFAULT_PROFILE,
 ) -> tuple[list[PostTrainRow], int]:
     """Generate explicitly allocated local SFT rows for `domain` (bounded by scored budget and example cap)."""
     if target_scored_tokens <= 0:
@@ -803,13 +932,15 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     rows: list[PostTrainRow] = []
     scored_acc = 0
     py_tool_scored_acc = 0
+    tools_local_share = profile.local_shares["tools"]
     py_tool_target = (
-        round(target_scored_tokens * (SFT_V2_LOCAL_PYTHON_TOOL_SHARE / SFT_V2_LOCAL_SHARES["tools"]))
-        if domain == "tools"
+        round(target_scored_tokens * (profile.local_python_tool_share / tools_local_share))
+        if (domain == "tools" and tools_local_share > 0.0)
         else 0
     )
     wh_tool_target = max(0, target_scored_tokens - py_tool_target) if domain == "tools" else 0
     wh_tool_scored_acc = 0
+    seen_math_canons: set[str] = set()
     example_cap = max_examples if max_examples is not None else max(target_scored_tokens // 4, 256)
     max_attempts = max(example_cap * 4, target_scored_tokens // 4, 256)
     seed_base = {
@@ -823,12 +954,16 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if scored_acc >= target_scored_tokens or len(rows) >= example_cap:
             break
         code_lang = ""
+        math_canon: str | None = None
         if domain == "chat":
             tsk = make_compositional_chat(seed + seed_base + idx, split="train")
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_chat"
         elif domain == "math":
-            tsk = make_math(seed + seed_base + idx, level=(idx % 3) + 1, request_think=(idx % 2 == 1), split="train")
+            tsk = make_math(seed + seed_base + idx, level=(idx % 3) + 1, request_think=(idx % 4 == 3), split="train")
+            math_canon = str(tsk.private_key["canonical_key"])
+            if math_canon in seen_math_canons:
+                continue
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_math"
         elif domain == "code":
@@ -841,7 +976,7 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_code"
         elif domain == "tools":
             want_py = py_tool_scored_acc < py_tool_target and (
-                wh_tool_scored_acc >= wh_tool_target or idx % 2 == 1
+                wh_tool_scored_acc >= wh_tool_target or idx % 4 == 3
             )
             if want_py:
                 tsk = make_python_tool_task(seed + seed_base + 500_000 + idx, split="train")
@@ -860,8 +995,8 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 conv = make_tool_world_reference_conversation(w)
                 row_id, group_id, src = w.world_id, w.world_id, "local_tools"
         else:
-            g_var = _GROUNDED_VARIANTS[idx % 4]
-            budget = (256, 256, 4096, 7168)[(idx // 4) % 4] if use_long else 256
+            g_var = _GROUNDED_TRAIN_VARIANTS[idx % len(_GROUNDED_TRAIN_VARIANTS)]
+            budget = (256, 256, 4096, 7168)[(idx // len(_GROUNDED_TRAIN_VARIANTS)) % 4] if use_long else 256
             tsk = make_grounded(seed + seed_base + idx, tok, budget, variant=g_var, split="train")
             conv = tsk.reference_conversation
             row_id, group_id, src = tsk.task_id, tsk.group_id, "local_grounded"
@@ -881,6 +1016,8 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if row_scored <= 0:
             continue
         seen_sft_fps.add(user_fp)
+        if math_canon is not None:
+            seen_math_canons.add(math_canon)
         is_closed_loop = not conv.call_only and any(t.role == "tool" for t in conv.turns)
         is_concise = is_concise_code_conversation(conv) if (domain == "code" and code_lang == "python") else False
         rows.append(
@@ -1241,6 +1378,7 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     manifest: PostTrainManifest,
     *,
     tier: BuildTier,
+    sft_profile: SftProfileName = "balanced",
     min_sft_positions: int | None = None,
     min_sft_scored_tokens: int | None = None,
     min_pref_pairs: int | None = None,
@@ -1251,7 +1389,8 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     build_dir: Path | None = None,
     meta_by_bucket: Mapping[int, Sequence[dict[str, object]]] | None = None,
 ) -> int | None:
-    """Enforce production SFT volume, complete schedulable batches, 6-domain ±2pp shares, local caps, and preference mix."""
+    """Enforce production SFT volume, complete schedulable batches, profile 6-domain ±2pp shares, local caps, and preference mix."""
+    profile = resolve_sft_profile(sft_profile)
     reqs = PRODUCTION_TIER_REQUIREMENTS[tier]
     need_pairs = reqs["pref_pairs"] if min_pref_pairs is None else min_pref_pairs
     use_long = include_long_buckets or tier == "max"
@@ -1332,26 +1471,31 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     total_scored = sum(manifest.domain_scored_tokens.get(d, 0) for d in REQUIRED_PRODUCTION_DOMAINS)
     if enforce_domain_shares:
         bad_shares: list[str] = []
-        for dom, target_share in TARGET_SFT_DOMAIN_SHARES.items():
+        for dom, target_share in profile.domain_shares.items():
             actual = manifest.domain_scored_tokens.get(dom, 0) / float(total_scored)
             if abs(actual - target_share) > SFT_SHARE_TOLERANCE + 1e-9:
                 bad_shares.append(f"{dom}={actual:.3f} (target {target_share:.2f}±{SFT_SHARE_TOLERANCE:.2f})")
         if bad_shares:
             raise ValueError(
-                f"Production {tier!r} build SFT scored-token shares outside ±2pp tolerance: {', '.join(bad_shares)}"
+                f"Production {tier!r} ({profile.name}) build SFT scored-token shares outside ±2pp tolerance: {', '.join(bad_shares)}"
             )
         local_scored_share = manifest.local_scored_tokens / float(total_scored)
-        if local_scored_share > MAX_LOCAL_SCORED_SHARE + 1e-6:
+        if local_scored_share > profile.local_scored_max + 1e-6:
             raise ValueError(
-                f"Production {tier!r} build local scored-token share {local_scored_share:.3f} "
-                + f"exceeds max {MAX_LOCAL_SCORED_SHARE:.2f}"
+                f"Production {tier!r} ({profile.name}) build local scored-token share {local_scored_share:.3f} "
+                + f"exceeds max {profile.local_scored_max:.2f}"
+            )
+        if profile.local_scored_min > 0.0 and local_scored_share < profile.local_scored_min - 1e-6:
+            raise ValueError(
+                f"Production {tier!r} ({profile.name}) build local scored-token share {local_scored_share:.3f} "
+                + f"below min {profile.local_scored_min:.2f}"
             )
         if manifest.total_records > 0:
             local_rec_share = manifest.local_records / float(manifest.total_records)
-            if local_rec_share > MAX_LOCAL_RECORD_SHARE + 1e-6:
+            if local_rec_share > profile.max_local_record_share + 1e-6:
                 raise ValueError(
-                    f"Production {tier!r} build local record share {local_rec_share:.3f} "
-                    + f"exceeds max {MAX_LOCAL_RECORD_SHARE:.2f}"
+                    f"Production {tier!r} ({profile.name}) build local record share {local_rec_share:.3f} "
+                    + f"exceeds max {profile.max_local_record_share:.2f}"
                 )
     # Enforce >= 75% closed tool loops out of tools scored tokens.
     if manifest.tools_total_scored_tokens > 0:
@@ -1392,13 +1536,14 @@ def _row_scored_tokens(row: PostTrainRow, tok: Tokenizer) -> int:
     return 0
 
 
-def _check_unrecoverable_ingestion_deficits(
+def _check_unrecoverable_ingestion_deficits(  # noqa: PLR0913
     rows: Sequence[PostTrainRow],
     tok: Tokenizer,
     *,
     tier: BuildTier,
     target_total_scored: int,
     target_scored_req: int | None,
+    profile: SftBuildProfile = _DEFAULT_PROFILE,
 ) -> None:
     """Fail closed immediately after ingestion (before packing) if any domain has an unrecoverable deficit."""
     domain_scored: dict[str, int] = {}
@@ -1414,13 +1559,13 @@ def _check_unrecoverable_ingestion_deficits(
             f"Unrecoverable SFT ingestion deficit before packing for {tier!r}: zero scored tokens ingested"
         )
     bad_deficits: list[str] = []
-    for dom, target_share in TARGET_SFT_DOMAIN_SHARES.items():
+    for dom, target_share in profile.domain_shares.items():
         actual_tok = domain_scored.get(dom, 0)
         expected_tok = round(target_total_scored * target_share)
         deficit_share = (
             (expected_tok - actual_tok) / float(target_total_scored) if target_total_scored > 0 else 0.0
         )
-        hf_target_share = sum(w for _, w in SFT_V2_HF_SOURCE_SHARES[dom])
+        hf_target_share = sum(w for _, w in profile.hf_source_shares[dom])
         hf_expected_tok = round(target_total_scored * hf_target_share)
         hf_actual_tok = hf_domain_scored.get(dom, 0)
         hf_deficit_share = (
@@ -1469,6 +1614,7 @@ def _verify_reused_release(  # noqa: PLR0913
     tier: BuildTier,
     seed: int,
     is_fixture: bool,
+    sft_profile: SftProfileName = "balanced",
     min_sft_positions: int | None = None,
     min_sft_scored_tokens: int | None = None,
     min_pref_pairs: int | None = None,
@@ -1492,15 +1638,18 @@ def _verify_reused_release(  # noqa: PLR0913
     if not receipt_path.is_file():
         raise ValueError(f"Existing build {verified.build_id!r} missing required build_receipt.json")
     old_rec = cast("dict[str, object]", json.loads(receipt_path.read_text(encoding="utf-8")))
-    if old_rec.get("tier") != tier or int(str(old_rec.get("seed", -1))) != seed:
+    old_profile = str(old_rec.get("sft_profile", "balanced"))
+    if old_rec.get("tier") != tier or int(str(old_rec.get("seed", -1))) != seed or old_profile != sft_profile:
         raise ValueError(
             f"Existing build {verified.build_id!r} has tier={old_rec.get('tier')!r}, "
-            + f"seed={old_rec.get('seed')!r}; requested tier={tier!r}, seed={seed}"
+            + f"seed={old_rec.get('seed')!r}, sft_profile={old_profile!r}; "
+            + f"requested tier={tier!r}, seed={seed}, sft_profile={sft_profile!r}"
         )
     if not is_fixture:
         _ = validate_production_release(
             verified,
             tier=tier,
+            sft_profile=sft_profile,
             min_sft_positions=min_sft_positions,
             min_sft_scored_tokens=min_sft_scored_tokens,
             min_pref_pairs=min_pref_pairs,
@@ -1551,11 +1700,13 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     required_bucket: int | None = None,
     eval_exclusion_cases: int | None = None,
     enforce_domain_shares: bool | None = None,
+    sft_profile: SftProfileName = "balanced",
     shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
     pre_publish_hook: Callable[[], None] | None = None,
 ) -> tuple[PostTrainManifest, dict[str, object]]:
     """Build, verify staged shards, write `build_receipt.json`, and publish `COMPLETE.json` strictly LAST."""
     t0 = time.perf_counter()
+    profile = resolve_sft_profile(sft_profile)
     tok = load_verified_tokenizer(tokenizer_path)
     tok_sha = sha256_file(tokenizer_path)
     reqs = PRODUCTION_TIER_REQUIREMENTS[tier]
@@ -1609,6 +1760,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             tier=tier,
             seed=seed,
             is_fixture=is_fixture,
+            sft_profile=profile.name,
             min_sft_positions=min_sft_positions,
             min_sft_scored_tokens=(
                 sft_scored_tokens
@@ -1624,6 +1776,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         receipt: dict[str, object] = {
             "build_id": build_id,
             "tier": tier,
+            "sft_profile": profile.name,
+            "sft_profile_digest": profile.digest(),
             "seed": seed,
             "is_fixture": is_fixture,
             "tokenizer_sha256": tok_sha,
@@ -1713,18 +1867,18 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 target_total_scored = max(2_000, round(target_positions * 0.45))
 
             scored_targets: dict[str, int] = {}
-            for src_list in SFT_V2_HF_SOURCE_SHARES.values():
+            for src_list in profile.hf_source_shares.values():
                 for src_name, total_share in src_list:
                     scored_targets[src_name] = max(1, round(target_total_scored * total_share))
             if max_bucket <= 2048 and "openthoughts3" in scored_targets:
-                # Most OpenThoughts3 traces exceed L=2048; shift its 1.5% reasoning share to L=2048-friendly SmolTalk2 think.
+                # Most OpenThoughts3 traces exceed L=2048; shift its reasoning share to L=2048-friendly SmolTalk2 think.
                 ot_tok = scored_targets.pop("openthoughts3")
                 scored_targets["smoltalk2_system_think"] = scored_targets.get("smoltalk2_system_think", 0) + ot_tok
-            mag_py_target = max(1, round(target_total_scored * SFT_V2_MAGICODER_PYTHON_SHARE))
-            mag_non_py_target = max(1, round(target_total_scored * SFT_V2_MAGICODER_NON_PYTHON_SHARE))
+            mag_py_target = max(1, round(target_total_scored * profile.magicoder_python_share))
+            mag_non_py_target = max(1, round(target_total_scored * profile.magicoder_non_python_share))
 
             # Generate capped local code FIRST so any Standard/Max cap shortfall shifts cleanly to HF OpenCodeInstruct.
-            local_code_budget = round(target_total_scored * SFT_V2_LOCAL_SHARES["code"])
+            local_code_budget = round(target_total_scored * profile.local_shares["code"])
             local_code_rows, local_code_scored = _build_local_allocated_rows(
                 tok,
                 domain="code",
@@ -1737,6 +1891,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 seen_sft_fps=sft_fps,
                 max_examples=MAX_LOCAL_CODE_EXAMPLES,
                 compact=True,
+                profile=profile,
             )
             allocated_local_rows.extend(local_code_rows)
             local_code_shortfall = max(0, local_code_budget - local_code_scored)
@@ -1763,7 +1918,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
             # Generate remaining explicit local SFT allocations (never unrestricted deficit backfill!).
             for dom_name in ("chat", "math", "tools", "grounded"):
-                local_budget = round(target_total_scored * SFT_V2_LOCAL_SHARES[dom_name])
+                local_budget = round(target_total_scored * profile.local_shares[dom_name])
                 added, _ = _build_local_allocated_rows(
                     tok,
                     domain=dom_name,
@@ -1775,6 +1930,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     excluded_fingerprints=combined_exclusions,
                     seen_sft_fps=sft_fps,
                     compact=True,
+                    profile=profile,
                 )
                 allocated_local_rows.extend(added)
 
@@ -1785,6 +1941,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     tier=tier,
                     target_total_scored=target_total_scored,
                     target_scored_req=target_scored_req,
+                    profile=profile,
                 )
         else:
             hf_rows, hf_pairs, consumed_revs, quarantine_stats = ingest_pinned_hf_sources(
@@ -1888,6 +2045,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         planned_steps = validate_production_release(
             staged,
             tier=tier,
+            sft_profile=profile.name,
             min_sft_positions=min_sft_positions,
             min_sft_scored_tokens=target_scored_req if min_sft_positions is None else None,
             min_pref_pairs=target_pairs_total,
@@ -1933,6 +2091,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     receipt = {
         "build_id": build_id,
         "tier": tier,
+        "sft_profile": profile.name,
+        "sft_profile_digest": profile.digest(),
         "seed": seed,
         "is_fixture": is_fixture,
         "include_long_buckets": include_long_buckets,
@@ -2091,6 +2251,7 @@ def run_modal_build(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal remot
     sft_scored_tokens: int | None = None,
     pref_pairs: int | None = None,
     local_seed_offset: int = 0,
+    sft_profile: SftProfileName = "balanced",
 ) -> dict[str, object]:
     """Execute CPU-only post-training build on Modal with reload-before-check and two-phase commit -> reload -> verify -> complete."""
     _data_vol.reload()
@@ -2118,6 +2279,7 @@ def run_modal_build(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal remot
         hf_loader=_make_cached_hf_loader(hf_cache_dir),
         sft_scored_tokens=sft_scored_tokens,
         pref_pairs=pref_pairs,
+        sft_profile=sft_profile,
         pre_publish_hook=_commit_and_reload,
     )
     _runs_vol.commit()
@@ -2136,6 +2298,7 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
     sft_scored_tokens: int | None = None,
     pref_pairs: int | None = None,
     local_seed_offset: int = 0,
+    sft_profile: str = "balanced",
     cache_hf: bool = False,  # noqa: FBT001, FBT002
     force_cache: bool = False,  # noqa: FBT001, FBT002
 ) -> None:
@@ -2155,5 +2318,6 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
         sft_scored_tokens,
         pref_pairs,
         local_seed_offset,
+        cast("SftProfileName", sft_profile),
     )
     print(json.dumps(res, indent=2, sort_keys=True))  # noqa: T201

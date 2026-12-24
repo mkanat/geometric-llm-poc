@@ -813,6 +813,44 @@ def _load_build_exclusions(
     )
 
 
+RL_RECIPE_VERSION = "v2"
+_RL_TASK_CYCLE: tuple[Literal["math", "grounded", "warehouse", "code", "python_tool"], ...] = (
+    "math",
+    "grounded",
+    "warehouse",
+    "math",
+    "grounded",
+    "warehouse",
+    "code",
+    "math",
+    "grounded",
+    "warehouse",
+    "math",
+    "grounded",
+    "warehouse",
+    "python_tool",
+    "math",
+    "grounded",
+)
+_RL_CYCLE_COUNTS: dict[str, int] = {
+    k: sum(1 for item in _RL_TASK_CYCLE if item == k) for k in ("math", "grounded", "warehouse", "code", "python_tool")
+}
+_RL_PREFIX_OCC: tuple[int, ...] = tuple(
+    sum(1 for prev in _RL_TASK_CYCLE[:idx] if prev == kind) for idx, kind in enumerate(_RL_TASK_CYCLE)
+)
+_RL_ANSWERABLE_GROUNDED: tuple[Literal["normal", "swapped", "reordered"], ...] = (
+    "normal",
+    "swapped",
+    "reordered",
+)
+
+
+def _rl_slot_kind_and_occ(global_idx: int) -> tuple[Literal["math", "grounded", "warehouse", "code", "python_tool"], int]:
+    cycle, pos = divmod(global_idx, len(_RL_TASK_CYCLE))
+    kind = _RL_TASK_CYCLE[pos]
+    return kind, cycle * _RL_CYCLE_COUNTS[kind] + _RL_PREFIX_OCC[pos]
+
+
 def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -826,17 +864,11 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     compute_max_new_tokens: bool = True,
     prompt_ids_out: dict[str, tuple[int, ...]] | None = None,
 ) -> tuple[list[Task], dict[str, ToolWorldState]]:
-    """Build split-partitioned RL tasks with 50/25/25 short/4K/8K allocation decoupled from evidence variants."""
+    """Build split-partitioned rebalanced RL tasks (5 math, 5 grounded [4 ans/1 miss], 4 warehouse, 1 code, 1 py)."""
     excl: frozenset[str] = frozenset() if excluded_fingerprints is None else excluded_fingerprints
     tasks: list[Task] = []
     worlds: dict[str, ToolWorldState] = {}
     base = RL_SEED_OFFSET + seed * 100_000 + batch_idx * prompts_per_batch
-    g_variants: tuple[Literal["normal", "swapped", "missing", "reordered"], ...] = (
-        "normal",
-        "swapped",
-        "missing",
-        "reordered",
-    )
     use_long = model_max_seq_len >= 8192
 
     def _is_excluded(t: Task) -> bool:
@@ -848,28 +880,37 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         return bool(user_txt) and normalize_fingerprint(user_txt) in excl
 
     for i in range(prompts_per_batch):
-        kind = i % 4
-        slot_num = batch_idx * max(1, prompts_per_batch // 4) + (i // 4)
+        global_idx = batch_idx * prompts_per_batch + i
+        kind, occ = _rl_slot_kind_and_occ(global_idx)
         placed = False
         for attempt in range(32):
             cur_seed = base + i + attempt * 10_000_000
             cand_prefix: tuple[int, ...] | None = None
-            if kind == 0:
-                t_m = make_math(cur_seed, level=(slot_num % 3) + 1, request_think=(slot_num % 2 == 1), split="train")
+            cand_world: ToolWorldState | None = None
+            if kind == "math":
+                t_m = make_math(
+                    cur_seed,
+                    level=(occ % 3) + 1,
+                    request_think=(occ % 4 == 3),
+                    split="train",
+                )
                 cand = replace(t_m, max_new_tokens=max_new_tokens)
-                cand_world: ToolWorldState | None = None
-            elif kind == 1:
+            elif kind == "code":
                 t_c = make_code(cur_seed, language="python", split="train")
                 cand = replace(t_c, max_new_tokens=max_new_tokens)
-                cand_world = None
-            elif kind == 2:
-                # Decouple context budget (`(slot_num // 4) % 4`) from evidence variant (`slot_num % 4`)
-                # so EVERY length (short/4K/8K) sees all 4 variants equally (zero length->missing shortcut!).
+            elif kind == "grounded":
+                # 5 grounded slots per 16-prompt cycle (4 answerable + 1 missing), decoupled across short/4K/8K lengths.
+                g_block, g_pos = divmod(occ, 5)
                 if use_long:
-                    eff_budget = (grounded_budget, grounded_budget, 4096, 7168)[(slot_num // 4) % 4]
+                    eff_budget = (grounded_budget, grounded_budget, 4096, 7168)[g_block % 4]
                 else:
                     eff_budget = grounded_budget
-                t_g = make_grounded(cur_seed, tok, eff_budget, variant=g_variants[slot_num % 4], split="train")
+                g_var: Literal["normal", "swapped", "missing", "reordered"] = (
+                    "missing"
+                    if g_pos == 4
+                    else (_RL_ANSWERABLE_GROUNDED[g_block % 3] if g_pos == 3 else _RL_ANSWERABLE_GROUNDED[g_pos])
+                )
+                t_g = make_grounded(cur_seed, tok, eff_budget, variant=g_var, split="train")
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t_g.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
@@ -877,8 +918,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     cand = replace(t_g, max_new_tokens=min(safe_ans, max(96, max_new_tokens // 2)))
                 else:
                     cand = t_g
-                cand_world = None
-            elif slot_num % 4 == 1:
+            elif kind == "python_tool":
                 t_py = make_python_tool_task(cur_seed, split="train")
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t_py.prompt_turns)
@@ -890,12 +930,11 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     cand = replace(t_py, max_new_tokens=safe_py)
                 else:
                     cand = t_py
-                cand_world = None
             else:
-                # Short/4K/8K warehouse tool worlds (25% 4-call, 25% run_python, 25% 6-call 4K, 25% 8-call 8K when extended).
+                # 4 warehouse tool worlds per 16-prompt cycle (4/4/6/8-turn with 4K/8K catalog when extended).
                 if use_long:
-                    t_turns = (4, 4, 6, 8)[slot_num % 4]
-                    t_ctx = (0, 0, 3072, 5632)[slot_num % 4]
+                    t_turns = (4, 4, 6, 8)[occ % 4]
+                    t_ctx = (0, 0, 3072, 5632)[occ % 4]
                 else:
                     t_turns = 4
                     t_ctx = 0
@@ -904,10 +943,11 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
-                    host_reserve = t_turns * 96
+                    # Intermediate tool calls emit ~40 tokens; reserve 64 call + 96 host tokens per call so final arithmetic has up to 320 tokens.
+                    tool_turn_reserve = t_turns * (64 + 96)
                     safe_turn = max(
                         64,
-                        min(max_new_tokens, 256, (model_max_seq_len - prompt_len - host_reserve) // (t_turns + 1)),
+                        min(max_new_tokens, 320, model_max_seq_len - prompt_len - tool_turn_reserve),
                     )
                     cand = replace(t, max_new_tokens=safe_turn)
                 else:
@@ -1169,7 +1209,7 @@ def _run_rl_stage(  # noqa: PLR0913, PLR0914
         save_every_batches=int(str(payload.get("save_every_batches", 8))),
         chunk_size=_default_chunk_size(dev, payload),
         parent_sha256=parent_sha256,
-        input_sha256=f"rl_seed:{seed}:H:{max_new_tokens}",
+        input_sha256=f"rl_{RL_RECIPE_VERSION}_seed:{seed}:H:{max_new_tokens}",
         lineage_sha256=str(payload.get("lineage_sha256", "")),
         tokenizer_sha256=tokenizer_sha256,
         corpus_sha256=corpus_sha256,

@@ -1079,9 +1079,43 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         model_max_seq_len=8192,
     )
     tool_turns = sorted(w.max_turns for w in rl_worlds.values())
-    assert tool_turns == [4, 6, 8]
+    assert tool_turns == [4, 4, 6, 8]
     py_tool_tasks = [t for t in rl_tasks if t.private_key.get("tool_kind") == "python_repl"]
     assert len(py_tool_tasks) == 1
+    # Verify exact 16-slot permanent rebalanced mixture (5 math, 5 grounded [4 ans/1 miss], 4 warehouse, 1 code, 1 py)!
+    assert sum(1 for t in rl_tasks if t.domain == "math") == 5
+    assert sum(1 for t in rl_tasks if t.domain == "code") == 1
+    rl_grounded = [t for t in rl_tasks if t.domain == "grounded"]
+    assert len(rl_grounded) == 5
+    assert sum(1 for t in rl_grounded if bool(t.private_key["insufficient"])) == 1
+    rl_wh = [t for t in rl_tasks if t.domain == "tools" and t.private_key.get("tool_kind") != "python_repl"]
+    assert len(rl_wh) == 4
+    assert all(t.max_new_tokens >= 256 for t in rl_wh)
+    # 4 consecutive 4-prompt batches reproduce the exact same 16-slot domain/kind cycle!
+    chunked_domains: list[str] = []
+    for sub_b in range(4):
+        sub_tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
+            tok, seed=42, batch_idx=sub_b, prompts_per_batch=4, grounded_budget=256, max_new_tokens=512, model_max_seq_len=8192
+        )
+        chunked_domains.extend(
+            "python_tool" if t.private_key.get("tool_kind") == "python_repl" else t.domain for t in sub_tasks
+        )
+    orig_domains = [
+        "python_tool" if t.private_key.get("tool_kind") == "python_repl" else t.domain for t in rl_tasks
+    ]
+    assert chunked_domains == orig_domains
+    # Warehouse-aware sharding distributes 4 warehouse worlds strictly 1 per GPU across 4 ranks!
+    from aro.train.posttrain_rollouts import shard_global_minibatches  # noqa: PLC0415
+
+    wh_per_rank: list[int] = []
+    for r_i in range(4):
+        mb1_r, mb2_r = shard_global_minibatches(rl_tasks, world_size=4, rank=r_i)
+        assert len(mb1_r) == 2
+        assert len(mb2_r) == 2
+        wh_per_rank.append(
+            sum(1 for _, t in (*mb1_r, *mb2_r) if t.domain == "tools" and t.private_key.get("tool_kind") != "python_repl")
+        )
+    assert wh_per_rank == [1, 1, 1, 1]
     # Score `python_repl` task cleanly via `score_task_ids` (exact boxed answer passes, pending tool call fails).
     from aro.data.chat_format import (  # noqa: PLC0415
         IM_END_ID,
@@ -1108,16 +1142,23 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     assert posttrain_worker.score_task_ids(
         py_t0, unfinished_py_ids, None, byte_table=bt_local, sandbox_backend=sb_local
     ) == (0.0, "unfinished_python_tool_call")
-    # Across 4 batches (16 grounded slots), budget 4096 sees ALL 4 evidence variants (zero 4K->missing shortcut)!
-    variants_at_4k: set[str] = set()
-    for b_i in range(4):
+    # Across 12 batches (60 grounded slots), EVERY length bucket (256, 4096, 7168) sees exact 80/20 answerable/missing and all 4 variants!
+    variants_by_budget: dict[str, dict[str, int]] = {"256": {}, "4096": {}, "7168": {}}
+    for b_i in range(12):
         bt_tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
             tok, seed=42, batch_idx=b_i, prompts_per_batch=16, grounded_budget=256, max_new_tokens=512, model_max_seq_len=8192
         )
         for t_g in bt_tasks:
-            if t_g.domain == "grounded" and "_4096_" in t_g.task_id:
-                variants_at_4k.add(str(t_g.private_key["variant"]))
-    assert variants_at_4k == {"normal", "swapped", "missing", "reordered"}
+            if t_g.domain == "grounded":
+                var_s = str(t_g.private_key["variant"])
+                for b_tag, bucket_counts in variants_by_budget.items():
+                    if f"_{b_tag}_" in t_g.task_id:
+                        bucket_counts[var_s] = bucket_counts.get(var_s, 0) + 1
+    for b_tag, counts in variants_by_budget.items():
+        assert set(counts) == {"normal", "swapped", "missing", "reordered"}, b_tag
+        tot_b = sum(counts.values())
+        assert counts["missing"] * 5 == tot_b, (b_tag, counts)
+        assert counts["normal"] == counts["swapped"] == counts["reordered"], (b_tag, counts)
     first_fp = task_prompt_fingerprint(rl_tasks[0])
     rl_tasks_excl, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
         tok,

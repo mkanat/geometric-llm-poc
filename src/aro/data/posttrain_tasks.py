@@ -77,10 +77,8 @@ def _rng_for(tag: str, seed: int) -> random.Random:
 # ---------------------------------------------------------------------------
 
 
-def _mul_by_place(n: int, factor: int) -> str:
-    """Decompose `n * factor` left-to-right into single-digit/power-of-10 place-value products."""
-    if n < 10 or factor in {0, 1, 10, 100}:
-        return f"{n} * {factor} = {n * factor}"
+def _place_parts(n: int) -> list[int]:
+    """Return descending non-zero base-10 place-value terms for positive integer `n`."""
     parts: list[int] = []
     place = 1
     rem = n
@@ -91,6 +89,88 @@ def _mul_by_place(n: int, factor: int) -> str:
         rem //= 10
         place *= 10
     parts.reverse()
+    return parts
+
+
+def _decompose_add(a: int, b: int) -> str:
+    """Decompose `a + b` into compact running totals by place value for non-trivial multi-digit operands."""
+    if b < 0:
+        return _decompose_sub(a, -b)
+    if a == 0 or b == 0:
+        return f"{a} + {b} = {a + b}"
+    parts = _place_parts(b)
+    if len(parts) <= 1:
+        return f"{a} + {b} = {a + b}"
+    cur = a
+    steps: list[str] = []
+    for p in parts:
+        nxt = cur + p
+        steps.append(f"{cur} + {p} = {nxt}")
+        cur = nxt
+    return ", ".join(steps)
+
+
+def _decompose_sub(a: int, b: int) -> str:
+    """Decompose `a - b` into compact running totals by place value, including borrows and negative results."""
+    if b < 0:
+        return _decompose_add(a, -b)
+    if b == 0 or a == b:
+        return f"{a} - {b} = {a - b}"
+    parts = _place_parts(b)
+    if len(parts) <= 1:
+        return f"{a} - {b} = {a - b}"
+    cur = a
+    steps: list[str] = []
+    for p in parts:
+        nxt = cur - p
+        steps.append(f"{cur} - {p} = {nxt}")
+        cur = nxt
+    return ", ".join(steps)
+
+
+def _decompose_reduce_fraction(num: int, den: int) -> str:
+    """Iteratively divide out common prime factors in `{2, 3, 5, 7, 11, 13}` and verify against `Fraction`."""
+    cur_n, cur_d = num, den
+    steps: list[str] = []
+    for prime in (2, 3, 5, 7, 11, 13):
+        while cur_n % prime == 0 and cur_d % prime == 0:
+            cur_n //= prime
+            cur_d //= prime
+            steps.append(f"/{prime} -> {cur_n}/{cur_d}")
+    frac = Fraction(num, den)
+    assert (cur_n, cur_d) == (frac.numerator, frac.denominator)  # noqa: S101
+    ans_str = str(cur_n) if cur_d == 1 else f"{cur_n}/{cur_d}"
+    if steps:
+        tail = f" = {ans_str}." if cur_d == 1 else f"; coprime, giving {ans_str}."
+        return f"Reduce {num}/{den}: {', '.join(steps)}{tail}"
+    if cur_d == 1:
+        return f"{num}/{den} = {ans_str}."
+    return f"{num}/{den} has no common factor in 2,3,5,7,11,13, giving {ans_str}."
+
+
+def _decompose_div_check(diff: int, divisor: int, quotient: int) -> str:
+    """Decompose exact integer division `diff / divisor = quotient` via tens+ones multiplication check."""
+    if abs(quotient) < 10 or quotient % 10 == 0:
+        return f"Divide by {divisor}: {divisor} * {quotient} = {diff}, so x = {quotient}."
+    sign = -1 if quotient < 0 else 1
+    tens = sign * ((abs(quotient) // 10) * 10)
+    ones = quotient - tens
+    p_tens = divisor * tens
+    rem = diff - p_tens
+    ones_expr = f"+ {ones}" if ones >= 0 else f"- {abs(ones)}"
+    rem_sub = f"{diff} - ({p_tens})" if p_tens < 0 else f"{diff} - {p_tens}"
+    return (
+        f"Divide by {divisor}: {divisor} * {tens} = {p_tens}, "
+        f"remainder {rem_sub} = {rem}, {divisor} * {ones} = {rem}, "
+        f"so x = {tens} {ones_expr} = {quotient}."
+    )
+
+
+def _mul_by_place(n: int, factor: int) -> str:
+    """Decompose `n * factor` left-to-right into single-digit/power-of-10 place-value products."""
+    if n < 10 or factor in {0, 1, 10, 100}:
+        return f"{n} * {factor} = {n * factor}"
+    parts = _place_parts(n)
     if len(parts) <= 1:
         return f"{n} * {factor} = {n * factor}"
     terms = ", ".join(f"{p} * {factor} = {p * factor}" for p in parts)
@@ -107,7 +187,7 @@ def _decompose_product(a: int, b: int) -> str:
     ones = lo % 10
     p_tens = hi * tens
     p_ones = hi * ones
-    return f"{_mul_by_place(hi, tens)}; {_mul_by_place(hi, ones)}; {p_tens} + {p_ones} = {a * b}"
+    return f"{_mul_by_place(hi, tens)}; {_mul_by_place(hi, ones)}; {_decompose_add(p_tens, p_ones)}"
 
 
 def make_math(  # noqa: PLR0914
@@ -146,7 +226,7 @@ def make_math(  # noqa: PLR0914
         prod = a * b
         ans = prod - c
         prompt = f"Compute {a} * {b} - {c}.{think_instr}"
-        think_body = f"{_decompose_product(a, b)}. {prod} - {c} = {ans}."
+        think_body = f"{_decompose_product(a, b)}. {_decompose_sub(prod, c)}."
         answer_str = str(ans)
         sol_text = f"The result is \\boxed{{{answer_str}}}."
         answer_format = "integer"
@@ -168,17 +248,10 @@ def make_math(  # noqa: PLR0914
         answer_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
         c1, c2 = n1 * d2, n2 * d1
         num, den = c1 + c2, d1 * d2
-        g_red = math.gcd(num, den)
-        if g_red > 1:
-            red_step = (
-                f"gcd({num}, {den}) = {g_red}, so {num}/{g_red} = {frac.numerator}, "
-                f"{den}/{g_red} = {frac.denominator}, giving {answer_str}."
-            )
-        else:
-            red_step = f"gcd({num}, {den}) = 1, giving {answer_str}."
+        red_step = _decompose_reduce_fraction(num, den)
         think_body = (
             f"Cross-products: {_decompose_product(n1, d2)}; {_decompose_product(n2, d1)}. "
-            f"Numerator: {c1} + {c2} = {num}. Denominator: {_decompose_product(d1, d2)}. {red_step}"
+            f"Numerator: {_decompose_add(c1, c2)}. Denominator: {_decompose_product(d1, d2)}. {red_step}"
         )
         sol_text = f"The reduced value is \\boxed{{{answer_str}}}."
         answer_format = "reduced_rational"
@@ -198,12 +271,12 @@ def make_math(  # noqa: PLR0914
         answer_str = str(x)
         diff = rhs - b
         if b > 0:
-            iso_step = f"Subtract {b}: {rhs} - {b} = {diff}, so {a}x = {diff}."
+            iso_step = f"Subtract {b}: {_decompose_sub(rhs, b)}, so {a}x = {diff}."
         elif b < 0:
-            iso_step = f"Add {abs(b)}: {rhs} + {abs(b)} = {diff}, so {a}x = {diff}."
+            iso_step = f"Add {abs(b)}: {_decompose_add(rhs, abs(b))}, so {a}x = {diff}."
         else:
             iso_step = f"{a}x = {diff}."
-        think_body = f"{iso_step} Divide by {a}: {diff} / {a} = {x}."
+        think_body = f"{iso_step} {_decompose_div_check(diff, a, x)}"
         sol_text = f"Therefore x = \\boxed{{{answer_str}}}."
         answer_format = "integer"
 
@@ -221,7 +294,7 @@ def make_math(  # noqa: PLR0914
             "level": level,
             "require_think": request_think,
         },
-        max_new_tokens=256 if request_think else 128,
+        max_new_tokens=256,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
     )
 
@@ -700,7 +773,7 @@ def make_grounded(  # noqa: PLR0914, PLR0915
             "variant": variant,
             "canonical_key": canon,
         },
-        max_new_tokens=192,
+        max_new_tokens=256,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
     )
 
@@ -1092,20 +1165,20 @@ def make_tool_world_reference_conversation(world: ToolWorldState) -> ChatConvers
     cur_total = item_cost + ship_cost
     think_steps: list[str] = [
         f"Online warehouse: {world.backup_warehouse}. Items: {_decompose_product(world.quantity, world.unit_price)}.",
-        f"Add shipping {ship_cost}: {item_cost} + {ship_cost} = {cur_total}.",
+        f"Add shipping {ship_cost}: {_decompose_add(item_cost, ship_cost)}.",
     ]
     next_total = cur_total + world.backup_handling_fee
     think_steps.append(
-        f"Add handling {world.backup_handling_fee} (once): {cur_total} + {world.backup_handling_fee} = {next_total}."
+        f"Add handling {world.backup_handling_fee} (once): {_decompose_add(cur_total, world.backup_handling_fee)}."
     )
     cur_total = next_total
     if world.tariff_fee > 0:
         next_total = cur_total + world.tariff_fee
-        think_steps.append(f"Add tariff {world.tariff_fee}: {cur_total} + {world.tariff_fee} = {next_total}.")
+        think_steps.append(f"Add tariff {world.tariff_fee}: {_decompose_add(cur_total, world.tariff_fee)}.")
         cur_total = next_total
     if world.carrier_fee > 0:
         next_total = cur_total + world.carrier_fee
-        think_steps.append(f"Add carrier {world.carrier_fee}: {cur_total} + {world.carrier_fee} = {next_total}.")
+        think_steps.append(f"Add carrier {world.carrier_fee}: {_decompose_add(cur_total, world.carrier_fee)}.")
         cur_total = next_total
     cmp_op = "<=" if world.within_budget else ">"
     think_steps.append(

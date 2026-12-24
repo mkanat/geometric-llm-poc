@@ -97,6 +97,29 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_public_eval",
+    srcs = ["posttrain_public_eval.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":posttrain_sandbox",
+        ":public_eval",
+        "//src/aro:inference",
+        "//src/aro:kernels",
+        "//src/aro:nn_utils",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:chat_format",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/models:aro_lm",
+        "@pypi//tokenizers",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "posttrain_rewards",
     srcs = ["posttrain_rewards.py"],
     imports = ["../.."],
@@ -188,6 +211,7 @@ py_library(
         ":posttrain_config",
         ":posttrain_eval",
         ":posttrain_losses",
+        ":posttrain_public_eval",
         ":posttrain_rewards",
         ":posttrain_rollouts",
         ":posttrain_runner",
@@ -211,7 +235,10 @@ py_library(
     name = "public_eval",
     srcs = ["public_eval.py"],
     imports = ["../.."],
-    visibility = ["//tests:__pkg__"],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
     deps = [
         ":modal_train",
         "//src/aro:inference",
@@ -302,6 +329,7 @@ pyright_test(
         ":posttrain_config",
         ":posttrain_eval",
         ":posttrain_losses",
+        ":posttrain_public_eval",
         ":posttrain_rewards",
         ":posttrain_rollouts",
         ":posttrain_runner",

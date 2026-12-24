@@ -338,6 +338,21 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_public_eval",
+    size = "small",
+    srcs = ["test_posttrain_public_eval.py"],
+    deps = [
+        ":test_posttrain_data",
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/models:aro_lm",
+        "//src/aro/train:posttrain_eval",
+        "//src/aro/train:posttrain_public_eval",
+        "//src/aro/train:posttrain_sandbox",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_posttrain_rewards",
     size = "small",
     srcs = ["test_posttrain_rewards.py"],
@@ -653,6 +668,7 @@ pyright_test(
         ":test_posttrain_data",
         ":test_posttrain_eval",
         ":test_posttrain_losses",
+        ":test_posttrain_public_eval",
         ":test_posttrain_rewards",
         ":test_posttrain_rollouts",
         ":test_posttrain_runner",

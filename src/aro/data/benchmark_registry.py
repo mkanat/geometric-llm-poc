@@ -160,12 +160,61 @@ BENCHMARK_SPECS_BY_TASK: dict[str, BenchmarkDatasetSpec] = {
     spec.task: spec for spec in PINNED_BENCHMARK_SPECS
 }
 
+POSTTRAIN_BENCHMARK_REGISTRY_VERSION = "v5_pt_reg_1"
+
+# Dedicated post-training public benchmark specs (separate from v5 pretrain `PINNED_BENCHMARK_SPECS`
+# so v5 corpus hashes and base `public_eval_cache` remain strictly immutable).
+POSTTRAIN_BENCHMARK_SPECS: tuple[BenchmarkDatasetSpec, ...] = (
+    BenchmarkDatasetSpec(
+        task="ifeval",
+        hf_repo="google/IFEval",
+        hf_config="default",
+        hf_split="train",
+        hf_revision="966cd89545d6b6acfd7638bc708b98261ca58e84",
+        required_columns=("key", "prompt", "instruction_id_list", "kwargs"),
+        expected_min_rows=541,
+    ),
+    BENCHMARK_SPECS_BY_TASK["gsm8k"],
+    BenchmarkDatasetSpec(
+        task="openai_humaneval",
+        hf_repo="openai/openai_humaneval",
+        hf_config=None,
+        hf_split="test",
+        hf_revision="7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544",
+        required_columns=("task_id", "prompt", "canonical_solution", "test", "entry_point"),
+        expected_min_rows=164,
+    ),
+    BenchmarkDatasetSpec(
+        task="mbpp",
+        hf_repo="google-research-datasets/mbpp",
+        hf_config="full",
+        hf_split="test",
+        hf_revision="4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+        required_columns=("task_id", "text", "code", "test_list", "test_setup_code"),
+        expected_min_rows=500,
+    ),
+)
+
+POSTTRAIN_BENCHMARK_SPECS_BY_TASK: dict[str, BenchmarkDatasetSpec] = {
+    spec.task: spec for spec in POSTTRAIN_BENCHMARK_SPECS
+}
+
 
 def benchmark_registry_sha256() -> str:
     """Return a stable SHA-256 fingerprint covering every pinned benchmark revision and schema."""
     payload = {
         "version": BENCHMARK_REGISTRY_VERSION,
         "specs": [asdict(s) for s in PINNED_BENCHMARK_SPECS],
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def posttrain_benchmark_registry_sha256() -> str:
+    """Return a stable SHA-256 fingerprint covering every pinned post-training public benchmark spec."""
+    payload = {
+        "version": POSTTRAIN_BENCHMARK_REGISTRY_VERSION,
+        "specs": [asdict(s) for s in POSTTRAIN_BENCHMARK_SPECS],
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
@@ -333,6 +382,18 @@ def extract_firewall_spans(task: str, row: Mapping[str, object]) -> BenchmarkFir
         return BenchmarkFirewallSpans(
             fields=(prompt, sol),
             code_spans=(prompt, sol, f"{prompt}\n{sol}", test),
+        )
+
+    if task == "ifeval":
+        return BenchmarkFirewallSpans(fields=(str(row["prompt"]),))
+
+    if task == "mbpp":
+        text = str(row["text"])
+        code = str(row["code"])
+        tests = "\n".join(str(t) for t in cast("Sequence[object]", row["test_list"]))
+        return BenchmarkFirewallSpans(
+            fields=(text, code),
+            code_spans=(code, f"{text}\n{code}", tests),
         )
 
     if task in {"pg19_val", "pg19_test"}:

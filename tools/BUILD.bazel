@@ -64,6 +64,22 @@ py_library(
 )
 
 py_library(
+    name = "modal_posttrain_public_eval",
+    srcs = ["modal_posttrain_public_eval.py"],
+    visibility = ["//tests:__pkg__"],
+    deps = [
+        "//src/aro/data:benchmark_registry",
+        "//src/aro/data:scaling_corpus",
+        "//src/aro/train:modal_train",
+        "//src/aro/train:posttrain_public_eval",
+        "//src/aro/train:posttrain_sandbox",
+        "//src/aro/train:public_eval",
+        "@pypi//modal",
+        "@pypi//torch",
+    ],
+)
+
+py_library(
     name = "modal_train_sota",
     srcs = ["modal_train_sota.py"],
     visibility = ["//tests:__pkg__"],
@@ -124,6 +140,7 @@ pyright_test(
         ":modal_build_corpus",
         ":modal_build_posttrain",
         ":modal_posttrain",
+        ":modal_posttrain_public_eval",
         ":modal_train_sota",
         ":run_observer",
         ":runfiles",

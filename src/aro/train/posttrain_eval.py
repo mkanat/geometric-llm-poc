@@ -1010,3 +1010,48 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         confirmed_claim=confirmed_claim,
         reasons=tuple(reasons),
     )
+
+
+def summarize_posttrain_diagnostics(report: StageEvalReport) -> dict[str, object]:
+    """Break down grounding (answerable vs missing), tool protocol vs final-answer, and math by level."""
+    g_missing = [c for c in report.cases if c.domain == "grounding" and "_missing" in c.case_id]
+    g_answerable = [c for c in report.cases if c.domain == "grounding" and "_missing" not in c.case_id]
+
+    def _slice_stats(items: Sequence[EvalCaseResult]) -> dict[str, object]:
+        n = len(items)
+        passed = sum(1 for c in items if c.passed)
+        fails: dict[str, int] = {}
+        for c in items:
+            if not c.passed:
+                reason = c.failure_reason or "unknown"
+                fails[reason] = fails.get(reason, 0) + 1
+        return {
+            "eligible": n,
+            "passed": passed,
+            "pass_rate": (passed / float(n)) if n > 0 else 0.0,
+            "valid_stop_rate": (sum(1 for c in items if c.valid_stop) / float(n)) if n > 0 else 0.0,
+            "failure_reasons": fails,
+        }
+
+    tool_cases = [c for c in report.cases if c.domain == "tools"]
+    tool_protocol_ok = sum(
+        1 for c in tool_cases if c.passed or c.failure_reason == "final_json_mismatch"
+    )
+    tool_stats = _slice_stats(tool_cases)
+    tool_stats["protocol_valid"] = tool_protocol_ok
+    tool_stats["protocol_valid_rate"] = (
+        (tool_protocol_ok / float(len(tool_cases))) if tool_cases else 0.0
+    )
+
+    math_by_level: dict[str, dict[str, object]] = {}
+    for lvl in ("l1", "l2", "l3"):
+        lvl_cases = [c for c in report.cases if c.domain == "math" and f"math_{lvl}_" in c.case_id]
+        if lvl_cases:
+            math_by_level[lvl] = _slice_stats(lvl_cases)
+
+    return {
+        "grounding_missing": _slice_stats(g_missing),
+        "grounding_answerable": _slice_stats(g_answerable),
+        "tools_warehouse": tool_stats,
+        "math_by_level": math_by_level,
+    }

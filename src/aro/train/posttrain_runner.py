@@ -742,6 +742,7 @@ class OnlineRolloutMinibatch:
     old_lp: Tensor
     rewards: Tensor
     group_ids: Tensor
+    domains: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -851,6 +852,72 @@ def _local_group_signal_counts(mb: OnlineRolloutMinibatch) -> tuple[int, int]:
         if int(r_g.numel()) > 1 and float((r_g.max() - r_g.min()).item()) > 0.0:
             mixed += 1
     return len(gids), mixed
+
+
+def _local_domain_rollout_stats(
+    mbs: Sequence[OnlineRolloutMinibatch],
+) -> dict[str, tuple[int, int, int, int, float, int]]:
+    """Return per-domain `(groups, mixed, all_zero, all_one, reward_sum, rollouts)` for local minibatches."""
+    out: dict[str, list[float]] = {}
+    for mb in mbs:
+        if len(mb.domains) != int(mb.rewards.shape[0]):
+            continue
+        gid_list = cast("list[int]", mb.group_ids.tolist())  # pyright: ignore[reportUnknownMemberType]
+        rew_list = cast("list[float]", mb.rewards.tolist())  # pyright: ignore[reportUnknownMemberType]
+        by_gid: dict[int, tuple[str, list[float]]] = {}
+        for dom, gid, rew in zip(mb.domains, gid_list, rew_list, strict=True):
+            if gid not in by_gid:
+                by_gid[gid] = (dom, [rew])
+            else:
+                by_gid[gid][1].append(rew)
+        for dom, r_vals in by_gid.values():
+            acc = out.setdefault(dom, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            acc[0] += 1.0
+            r_min, r_max = min(r_vals), max(r_vals)
+            if len(r_vals) > 1 and r_max > r_min:
+                acc[1] += 1.0
+            elif r_max <= 0.0:
+                acc[2] += 1.0
+            elif r_min >= 1.0:
+                acc[3] += 1.0
+            acc[4] += sum(r_vals)
+            acc[5] += float(len(r_vals))
+    return {
+        dom: (int(v[0]), int(v[1]), int(v[2]), int(v[3]), float(v[4]), int(v[5]))
+        for dom, v in out.items()
+    }
+
+
+def _global_domain_rollout_stats(
+    mbs: Sequence[OnlineRolloutMinibatch], ctx: DistributedContext
+) -> dict[str, dict[str, float | int]]:
+    local = _local_domain_rollout_stats(mbs)
+    if ctx.world_size > 1 and dist.is_initialized():
+        gathered: list[dict[str, tuple[int, int, int, int, float, int]] | None] = [None] * ctx.world_size
+        dist.all_gather_object(gathered, local)
+        parts = [g for g in gathered if g is not None]
+    else:
+        parts = [local]
+    merged: dict[str, list[float]] = {}
+    for part in parts:
+        for dom, (g, mx, az, ao, r_sum, n_r) in part.items():
+            acc = merged.setdefault(dom, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            acc[0] += g
+            acc[1] += mx
+            acc[2] += az
+            acc[3] += ao
+            acc[4] += r_sum
+            acc[5] += n_r
+    return {
+        dom: {
+            "groups": int(v[0]),
+            "mixed": int(v[1]),
+            "all_zero": int(v[2]),
+            "all_one": int(v[3]),
+            "mean_reward": round(v[4] / max(1.0, v[5]), 4),
+        }
+        for dom, v in sorted(merged.items())
+    }
 
 
 def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
@@ -966,7 +1033,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         last_boundary = last_good_boundary
 
     sched = make_posttrain_wsd(cfg.peak_lr * eff_lr_scale, cfg.num_rollout_batches * 2)
-    skipped = 0
+    skipped = max(0, scheduled_steps - executed_steps)
     losses: list[float] = []
     stopped_reason: str | None = None
     end_batch = (
@@ -1074,12 +1141,23 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if len(recent_mixed) > cfg.signal_window_groups:
             recent_mixed = recent_mixed[-cfg.signal_window_groups :]
 
+        domain_stats = _global_domain_rollout_stats((mb1, mb2), ctx)
+
         nonfinite_hit = False
         last_clip_frac = 0.0
         last_sampled_kl = 0.0
+        mb_losses: list[float | None] = []
+        mb_grad_norms: list[float | None] = []
+        batch_last_loss: float | None = None
+        batch_nz_tokens = 0
         for mb_pos, mb in enumerate((mb1, mb2)):
             set_optimizer_lr(opt, wsd_lr(step_idx, sched))
             adv_full = advantages(mb.rewards.to(dev), mb.group_ids.to(dev), mode=cfg.policy_cfg.mode)
+            nz_mask = adv_full.ne(0.0).to(mb.action_mask.device)
+            local_nz = int((mb.action_mask & nz_mask.unsqueeze(-1)).sum().item())
+            nz_t = torch.tensor([float(local_nz)], device=dev, dtype=torch.float64)
+            _ = allreduce_sum_tensor_(nz_t, ctx)
+            batch_nz_tokens += int(nz_t[0].item())
             bsz = int(mb.ids.shape[0])
             mb_cap = 1 if int(mb.ids.shape[1]) >= 1024 else max(1, cfg.replay_microbatch_size)
             sub_batches: list[tuple[OnlineRolloutMinibatch, Tensor, int, int]] = [
@@ -1119,10 +1197,15 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if res.stepped:
                 executed_steps += 1
                 losses.append(res.loss)
+                mb_losses.append(res.loss)
+                mb_grad_norms.append(res.grad_norm)
+                batch_last_loss = res.loss
                 consumed += act_n
                 scored += act_n
             else:
                 skipped += 1
+                mb_losses.append(None)
+                mb_grad_norms.append(None)
             if mb_pos == 1 and act_n > 0:
                 last_clip_frac = res.metrics.get("clip_frac", 0.0)
                 last_sampled_kl = res.metrics.get("sampled_kl", 0.0)
@@ -1146,6 +1229,8 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if dev.type == "cuda"  # pragma: no cover - CUDA telemetry
             else 0.0
         )
+        valid_gnorms = [g for g in mb_grad_norms if g is not None]
+        max_gnorm = max(valid_gnorms) if valid_gnorms else 0.0
         if ctx.is_primary:
             record_interval(
                 rl_log_path,
@@ -1155,9 +1240,15 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     "step": step_idx,
                     "scheduled_steps": scheduled_steps,
                     "executed_steps": executed_steps,
+                    "skipped_steps": skipped,
                     "lr": wsd_lr(max(0, step_idx - 1), sched),
                     "lr_scale": eff_lr_scale,
-                    "loss": losses[-1] if losses else 0.0,
+                    "loss": batch_last_loss,
+                    "mb_losses": mb_losses,
+                    "mb_grad_norms": mb_grad_norms,
+                    "grad_norm": max_gnorm,
+                    "nonzero_adv_tokens": batch_nz_tokens,
+                    "domain_stats": domain_stats,
                     "clip_frac": last_clip_frac,
                     "sampled_kl": last_sampled_kl,
                     "replay_ratio_err": replay_ratio_err,
@@ -1178,8 +1269,8 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 f"[rl] batch={batch_idx + 1}/{end_batch} step={step_idx} "
                 + f"batch_s={now_t - t_b0:.1f} collect_s={t_col1 - t_b0:.1f} "
                 + f"val_s={t_val1 - t_col1:.1f} rep_s={now_t - t_val1:.1f} "
-                + f"err={replay_ratio_err:.2e} mixed={mixed_frac:.3f} "
-                + f"mem={peak_mem_gb:.1f}GB spend=${spend_now:.2f}",
+                + f"err={replay_ratio_err:.2e} gnorm={max_gnorm:.2e} nz_tok={batch_nz_tokens} "
+                + f"mixed={mixed_frac:.3f} mem={peak_mem_gb:.1f}GB spend=${spend_now:.2f}",
                 flush=True,
             )
 

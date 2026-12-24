@@ -1030,3 +1030,69 @@ def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(  # noq
     )
     assert r_rl_none.stopped_early_reason == "wall_clock_deadline_reached"
     assert r_rl_none.steps_completed == 0
+
+
+def test_rl_telemetry_honest_loss_domain_stats_and_cumulative_skips(tmp_path: Path) -> None:
+    """Verify skipped batches log loss=None (never stale), record grad_norm/nz_tokens/domain_stats, and keep cumulative skips on resume."""
+    import json  # noqa: PLC0415
+    from typing import cast  # noqa: PLC0415
+
+    model = _tiny_model(93)
+    ids = torch.tensor([[0, 3, 4, 5, 6], [0, 3, 4, 7, 8]], dtype=torch.long)
+    targets = torch.tensor([[3, 4, 5, 6, 2], [3, 4, 7, 8, 2]], dtype=torch.long)
+    mask = torch.tensor([[False, False, True, True, True], [False, False, True, True, True]], dtype=torch.bool)
+
+    def _collect(b_idx: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+        with torch.no_grad():
+            olp = model.forward_action_log_probs(ids, targets, None)
+        # Batch 0: mb1 mixed (math), mb2 constant 0 (tools). Batch 1: both constant 1 (code) -> fully skipped!
+        if b_idx == 0:
+            mb1 = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]), domains=("math", "math"))
+            mb2 = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([0.0, 0.0]), torch.tensor([1, 1]), domains=("tools", "tools"))
+            return mb1, mb2
+        mb_c = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 1.0]), torch.tensor([2, 2]), domains=("code", "code"))
+        return mb_c, mb_c
+
+    rl_dir = tmp_path / "rl_tel"
+    r1 = train_online(
+        model,
+        OnlineRlConfig(num_rollout_batches=2, segment_end_batch=1, peak_lr=1e-4, signal_window_groups=0),
+        DistributedContext(),
+        _collect,
+        attempt_dir=rl_dir,
+    )
+    assert r1.steps_completed == 2
+    assert r1.skipped_steps == 1
+    assert r1.last_boundary_path is not None
+
+    r2 = train_online(
+        model,
+        OnlineRlConfig(num_rollout_batches=2, segment_end_batch=2, peak_lr=1e-4, signal_window_groups=0),
+        DistributedContext(),
+        _collect,
+        attempt_dir=rl_dir,
+        resume_from=Path(r1.last_boundary_path),
+    )
+    # Cumulative skipped steps across both segments = 1 (batch 0 mb2) + 2 (batch 1 mb1+mb2) = 3!
+    assert r2.steps_completed == 4
+    assert r2.skipped_steps == 3
+
+    rows = [
+        cast("dict[str, object]", json.loads(line))
+        for line in (rl_dir / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 2
+    assert rows[0]["loss"] is not None
+    assert rows[0]["mb_losses"] is not None
+    assert rows[0]["nonzero_adv_tokens"] == 6
+    assert float(str(rows[0]["grad_norm"])) > 0.0
+    ds0 = cast("dict[str, dict[str, object]]", rows[0]["domain_stats"])
+    assert ds0["math"]["mixed"] == 1
+    assert ds0["tools"]["all_zero"] == 1
+    # Fully skipped batch 1 MUST log `loss: None` (never batch 0's stale loss!) and `nonzero_adv_tokens: 0`!
+    assert rows[1]["loss"] is None
+    assert rows[1]["mb_losses"] == [None, None]
+    assert rows[1]["nonzero_adv_tokens"] == 0
+    ds1 = cast("dict[str, dict[str, object]]", rows[1]["domain_stats"])
+    assert ds1["code"]["all_one"] == 2

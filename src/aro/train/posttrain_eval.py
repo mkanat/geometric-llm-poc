@@ -9,22 +9,26 @@ from __future__ import annotations
 
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 import torch
 
-from aro.inference import StaticInferenceSession
+from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.nn_utils import highest_precision_scope, module_device
 from aro.train.public_eval import score_long_context, stable_digest
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from concurrent.futures import Future
 
     from numpy.typing import NDArray
 
     from aro.models.aro_lm import AROLanguageModel
+
+_EVAL_POOL_WORKERS = 8
 
 type EvalDomain = Literal[
     "math",
@@ -401,7 +405,216 @@ def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
     )
 
 
-def evaluate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+@dataclass(slots=True)
+class _LiveEvalToolCase:
+    c_idx: int
+    case: EvalCase
+    running: list[int]
+    remaining: int
+    total_out: int = 0
+    last_turn: tuple[int, ...] = ()
+
+
+def _chunk_eval_by_capacity(
+    items: Sequence[tuple[_LiveEvalToolCase, int]],
+    *,
+    max_seq_len: int,
+    max_batch: int,
+) -> list[list[tuple[_LiveEvalToolCase, int]]]:
+    chunks: list[list[tuple[_LiveEvalToolCase, int]]] = []
+    meta: list[tuple[int, int, int]] = []
+    for item in items:
+        p_len = len(item[0].running)
+        bud = item[1]
+        placed = False
+        for idx, (cnt, cur_p, cur_b) in enumerate(meta):
+            new_p = max(cur_p, p_len)
+            new_b = max(cur_b, bud)
+            if cnt + 1 <= max_batch and new_p + new_b <= max_seq_len:
+                chunks[idx].append(item)
+                meta[idx] = (cnt + 1, new_p, new_b)
+                placed = True
+                break
+        if not placed:
+            chunks.append([item])
+            meta.append((1, p_len, bud))
+    return chunks
+
+
+def _eval_multiturn_batched(  # noqa: PLR0912, PLR0913
+    session: StaticInferenceSession,
+    cases_with_idx: Sequence[tuple[int, EvalCase]],
+    *,
+    im_end_id: int,
+    max_seq_len: int,
+    eval_batch_size: int,
+    pool: ThreadPoolExecutor,
+    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]],
+    verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
+    verify_futs: dict[int, tuple[EvalCase, int, Future[VerificationVerdict]]],
+    stop_deadline_unix: float | None,
+) -> bool:
+    """Batch multi-turn KV-compatible eval cases in lockstep turns with parallel tool execution."""
+    active = [
+        _LiveEvalToolCase(c_idx=c_idx, case=case, running=list(case.prompt_ids), remaining=case.max_new_tokens)
+        for c_idx, case in cases_with_idx
+    ]
+    turn_idx = 0
+    while active:
+        round_items: list[tuple[_LiveEvalToolCase, int]] = []
+        for live in active:
+            kv_budget = min(live.remaining, max_seq_len - len(live.running))
+            if turn_idx >= live.case.max_turns or kv_budget <= 0:
+                verify_futs[live.c_idx] = (live.case, live.total_out, pool.submit(verifier, live.case, live.last_turn))
+            else:
+                round_items.append((live, kv_budget))
+        if not round_items:
+            break
+
+        chunks = _chunk_eval_by_capacity(round_items, max_seq_len=max_seq_len, max_batch=eval_batch_size)
+        stepped: list[_LiveEvalToolCase] = []
+        for chunk in chunks:
+            if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                return True
+            prompts = [live.running for live, _ in chunk]
+            budgets = [bud for _, bud in chunk]
+            if len(set(budgets)) == 1:
+                act_batch = session.sample_actions(
+                    prompts,
+                    max_new_tokens=budgets[0],
+                    group_size=1,
+                    temperature=0.0,
+                    top_k=0,
+                    im_end_token_id=im_end_id,
+                )
+            else:
+                act_batch = session.sample_actions(
+                    prompts,
+                    max_new_tokens=max(budgets),
+                    max_new_tokens_per_prompt=budgets,
+                    group_size=1,
+                    temperature=0.0,
+                    top_k=0,
+                    im_end_token_id=im_end_id,
+                )
+            for row_i, (live, _bud) in enumerate(chunk):
+                turn_ids = act_batch.action_ids[row_i]
+                live.running.extend(turn_ids)
+                live.total_out += len(turn_ids)
+                live.last_turn = turn_ids
+                live.remaining -= len(turn_ids)
+                stepped.append(live)
+
+        resp_futs = [pool.submit(tool_responder, live.case, live.last_turn, turn_idx) for live in stepped]
+        next_active: list[_LiveEvalToolCase] = []
+        for live, fut in zip(stepped, resp_futs, strict=True):
+            host_ids, done = fut.result()
+            if done or host_ids is None:
+                verify_futs[live.c_idx] = (live.case, live.total_out, pool.submit(verifier, live.case, live.last_turn))
+            else:
+                live.running.extend(host_ids)
+                next_active.append(live)
+        active = next_active
+        turn_idx += 1
+    return False
+
+
+def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
+    model: AROLanguageModel,
+    session: StaticInferenceSession,
+    panel: EvalPanel,
+    *,
+    dev: torch.device,
+    pool: ThreadPoolExecutor,
+    verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
+    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]] | None,
+    stop_deadline_unix: float | None,
+) -> tuple[dict[int, EvalCaseResult], dict[str, int], bool]:
+    results_by_idx: dict[int, EvalCaseResult] = {}
+    excluded_by_domain: dict[str, int] = {}
+    verify_futs: dict[int, tuple[EvalCase, int, Future[VerificationVerdict]]] = {}
+    eod_id = model.cfg.eod_token_id
+    max_seq_len = model.cfg.max_seq_len
+    kv_groups: dict[tuple[int, int], list[tuple[int, EvalCase]]] = {}
+    multi_tool_groups: dict[int, list[tuple[int, EvalCase]]] = {}
+    serial_cases: list[tuple[int, EvalCase]] = []
+
+    for c_idx, case in enumerate(panel.cases):
+        if not case.eligible:
+            excluded_by_domain[case.domain] = excluded_by_domain.get(case.domain, 0) + 1
+            continue
+        is_pref = case.chosen_ids is not None and case.rejected_ids is not None
+        is_multi_tool = case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1
+        if is_multi_tool:
+            non_eod = [t for t in case.stop_token_ids if t != eod_id] if eod_id is not None else []
+            kv_im_end = non_eod[0] if len(non_eod) == 1 else None
+            if kv_im_end is not None and case.max_new_tokens > 0 and len(case.prompt_ids) < max_seq_len:
+                multi_tool_groups.setdefault(kv_im_end, []).append((c_idx, case))
+            else:
+                serial_cases.append((c_idx, case))
+            continue
+        im_end_id = None if is_pref else _kv_stop_id(case, eod_id, max_seq_len)
+        if im_end_id is not None:
+            kv_groups.setdefault((case.max_new_tokens, im_end_id), []).append((c_idx, case))
+        else:
+            serial_cases.append((c_idx, case))
+
+    eval_batch_size = 32 if dev.type == "cuda" else 8
+    for (m_tok, im_end_id), grp in kv_groups.items():
+        for off in range(0, len(grp), eval_batch_size):
+            if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+                return results_by_idx, excluded_by_domain, True
+            chunk = grp[off : off + eval_batch_size]
+            act_batch = session.sample_actions(
+                [c.prompt_ids for _, c in chunk],
+                max_new_tokens=m_tok,
+                group_size=1,
+                temperature=0.0,
+                top_k=0,
+                im_end_token_id=im_end_id,
+            )
+            for row_i, (c_idx, case) in enumerate(chunk):
+                gen_ids = act_batch.action_ids[row_i]
+                verify_futs[c_idx] = (case, len(gen_ids), pool.submit(verifier, case, gen_ids))
+
+    if tool_responder is not None:
+        for im_end_id, mt_cases in multi_tool_groups.items():
+            if _eval_multiturn_batched(
+                session,
+                mt_cases,
+                im_end_id=im_end_id,
+                max_seq_len=max_seq_len,
+                eval_batch_size=eval_batch_size,
+                pool=pool,
+                tool_responder=tool_responder,
+                verifier=verifier,
+                verify_futs=verify_futs,
+                stop_deadline_unix=stop_deadline_unix,
+            ):
+                return results_by_idx, excluded_by_domain, True
+
+    for c_idx, case in serial_cases:
+        if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
+            return results_by_idx, excluded_by_domain, True
+        results_by_idx[c_idx] = _eval_one_case(model, session, case, verifier, dev, tool_responder)
+
+    for c_idx, (case, out_len, fut) in verify_futs.items():
+        verdict = fut.result()
+        results_by_idx[c_idx] = EvalCaseResult(
+            case_id=case.case_id,
+            group_id=case.group_id,
+            domain=case.domain,
+            passed=verdict.passed,
+            score=float(verdict.score),
+            valid_stop=verdict.valid_stop,
+            output_tokens=out_len,
+            failure_reason=verdict.failure_reason,
+            context_budget=case.context_budget,
+        )
+    return results_by_idx, excluded_by_domain, False
+
+
+def evaluate_stage(  # noqa: PLR0913, PLR0914
     model: AROLanguageModel,
     panel: EvalPanel,
     verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
@@ -413,6 +626,7 @@ def evaluate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     | None = None,
     stop_deadline_unix: float | None = None,
     panel_sha256: str | None = None,
+    use_compile: bool = False,
 ) -> StageEvalReport:
     """Evaluate `model` on `panel` using strict FP32: generative, preference-likelihood, and multi-turn tools."""
     was_training = model.training
@@ -429,64 +643,20 @@ def evaluate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
     with highest_precision_scope(enabled=True), torch.no_grad():
         _ = model.eval()
+        pool = ThreadPoolExecutor(max_workers=_EVAL_POOL_WORKERS)
         try:
-            session = StaticInferenceSession(model)
-            eod_id = model.cfg.eod_token_id
-            kv_groups: dict[tuple[int, int], list[tuple[int, EvalCase]]] = {}
-            serial_cases: list[tuple[int, EvalCase]] = []
-            for c_idx, case in enumerate(panel.cases):
-                if not case.eligible:
-                    excluded_by_domain[case.domain] = excluded_by_domain.get(case.domain, 0) + 1
-                    continue
-                is_pref = case.chosen_ids is not None and case.rejected_ids is not None
-                is_multi_tool = case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1
-                im_end_id = (
-                    None
-                    if (is_pref or is_multi_tool)
-                    else _kv_stop_id(case, eod_id, model.cfg.max_seq_len)
-                )
-                if im_end_id is not None:
-                    kv_groups.setdefault((case.max_new_tokens, im_end_id), []).append((c_idx, case))
-                else:
-                    serial_cases.append((c_idx, case))
-
-            eval_batch_size = 32 if dev.type == "cuda" else 8
-            for (m_tok, im_end_id), grp in kv_groups.items():
-                for off in range(0, len(grp), eval_batch_size):
-                    if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-                        truncated = True
-                        break
-                    chunk = grp[off : off + eval_batch_size]
-                    act_batch = session.sample_actions(
-                        [c.prompt_ids for _, c in chunk],
-                        max_new_tokens=m_tok,
-                        group_size=1,
-                        temperature=0.0,
-                        top_k=0,
-                        im_end_token_id=im_end_id,
-                    )
-                    for row_i, (c_idx, case) in enumerate(chunk):
-                        gen_ids = act_batch.action_ids[row_i]
-                        verdict = verifier(case, gen_ids)
-                        results_by_idx[c_idx] = EvalCaseResult(
-                            case_id=case.case_id,
-                            group_id=case.group_id,
-                            domain=case.domain,
-                            passed=verdict.passed,
-                            score=float(verdict.score),
-                            valid_stop=verdict.valid_stop,
-                            output_tokens=len(gen_ids),
-                            failure_reason=verdict.failure_reason,
-                            context_budget=case.context_budget,
-                        )
-                if truncated:
-                    break
-
-            for c_idx, case in serial_cases:
-                if truncated or (stop_deadline_unix is not None and time.time() >= stop_deadline_unix):
-                    truncated = True
-                    break
-                results_by_idx[c_idx] = _eval_one_case(model, session, case, verifier, dev, tool_responder)
+            compiled_decode = compile_decode_layers(model) if use_compile else None
+            session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode)
+            results_by_idx, excluded_by_domain, truncated = _evaluate_cases_in_pool(
+                model,
+                session,
+                panel,
+                dev=dev,
+                pool=pool,
+                verifier=verifier,
+                tool_responder=tool_responder,
+                stop_deadline_unix=stop_deadline_unix,
+            )
 
             if not truncated:
                 raw_nll_sum, raw_targets, raw_bytes, raw_bpb = _score_raw_windows_fp64(
@@ -521,6 +691,7 @@ def evaluate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                             if s.corrupted is not None
                         }
         finally:
+            pool.shutdown(wait=not truncated, cancel_futures=truncated)
             if was_training:
                 _ = model.train()
 

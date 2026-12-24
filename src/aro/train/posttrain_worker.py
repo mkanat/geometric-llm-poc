@@ -2406,12 +2406,15 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         active_worlds: dict[str, ToolWorldState] = dict(world_map)
         active_py_calls: dict[str, set[str]] = {}
         failed_tool_cases: set[str] = set()
+        tool_state_lock = threading.Lock()
+        use_eval_compile = bool(payload.get("use_compile", dev.type == "cuda"))
 
         def _respond_tool(
             case: EvalCase, turn_ids: tuple[int, ...], turn_idx: int
         ) -> tuple[tuple[int, ...] | None, bool]:
             if case.domain == "python_tool":
-                used_ids = active_py_calls.setdefault(case.case_id, set())
+                with tool_state_lock:
+                    used_ids = active_py_calls.setdefault(case.case_id, set())
                 host_ids, err, done = step_python_tool_turn(
                     turn_ids,
                     bt,
@@ -2421,20 +2424,28 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     allow_tool_calls=(turn_idx < PYTHON_TOOL_MAX_TURNS),
                 )
                 if err is None and (done or host_ids is None) and not used_ids:
-                    failed_tool_cases.add(case.case_id)
+                    with tool_state_lock:
+                        failed_tool_cases.add(case.case_id)
             else:
-                next_w, host_ids, err, done = step_tool_world_turn(active_worlds[case.case_id], turn_ids, bt, tok)
+                with tool_state_lock:
+                    cur_w = active_worlds[case.case_id]
+                next_w, host_ids, err, done = step_tool_world_turn(cur_w, turn_ids, bt, tok)
                 if err is None and not done and host_ids is not None:
-                    active_worlds[case.case_id] = next_w
+                    with tool_state_lock:
+                        active_worlds[case.case_id] = next_w
             if err is not None:
                 if not err.startswith("bad_stop:"):
-                    failed_tool_cases.add(case.case_id)
+                    with tool_state_lock:
+                        failed_tool_cases.add(case.case_id)
                 return None, True
             if done or host_ids is None:
                 return None, True
             return host_ids, False
 
         def _verify(case: EvalCase, gen_ids: tuple[int, ...]) -> VerificationVerdict:
+            with tool_state_lock:
+                cur_world = active_worlds.get(case.case_id)
+                cur_failed = set(failed_tool_cases)
             return _verify_eval_case(
                 case,
                 gen_ids,
@@ -2442,8 +2453,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 chat_constraints=chat_constraints,
                 bt=bt,
                 sandbox_backend=metered_backend,
-                world=active_worlds.get(case.case_id),
-                failed_tool_cases=failed_tool_cases,
+                world=cur_world,
+                failed_tool_cases=cur_failed,
             )
 
         pub_details = {} if pub_details_out is None else pub_details_out
@@ -2488,6 +2499,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 tool_responder=_respond_tool,
                 stop_deadline_unix=stop_deadline_unix,
                 panel_sha256=panel_sha,
+                use_compile=use_eval_compile,
             )
 
         # Shard cases cleanly across ALL ranks when world_size > 1 (zero idle GPUs!).
@@ -2514,6 +2526,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             tool_responder=_respond_tool,
             stop_deadline_unix=stop_deadline_unix,
             panel_sha256=panel_sha,
+            use_compile=use_eval_compile,
         )
         gathered: list[StageEvalReport | None] = [None] * ctx.world_size
         dist.all_gather_object(gathered, local_rep)

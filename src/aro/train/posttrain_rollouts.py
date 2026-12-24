@@ -121,6 +121,7 @@ def _pack_trajectories(
         old_lp=old_lp_t,
         rewards=rewards_t,
         group_ids=gids_t,
+        domains=tuple(t.domain for t in trajs),
     )
 
 

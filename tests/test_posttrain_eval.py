@@ -736,3 +736,73 @@ def test_round4_sft_promotion_enforces_valid_stop_rate_on_all_generative_domains
     r_code_stop = promotion_report("sft", base_with_code, broken_code_child, n_resamples=200)
     assert r_code_stop.promote is False
     assert any("sft 'code' valid_stop_rate" in r for r in r_code_stop.reasons)
+
+
+def test_compiled_and_batched_multiturn_eval_parity() -> None:
+    """Verify compiled eval decode matches eager greedy outputs and batches multi-turn tool evals."""
+    import threading  # noqa: PLC0415
+
+    model = _tiny_model()
+    _ = model.eval()
+    panel = EvalPanel(
+        "compiled_mt_parity",
+        "dev",
+        (
+            EvalCase("m0", "gm0", "math", (0, 4, 5), max_new_tokens=3, stop_token_ids=(2, 0)),
+            EvalCase("m1", "gm1", "math", (0, 6, 7, 8), max_new_tokens=3, stop_token_ids=(2, 0)),
+            EvalCase("t0", "gt0", "tools", (0, 4, 5), max_new_tokens=6, stop_token_ids=(2, 0), max_turns=2),
+            EvalCase("t1", "gt1", "tools", (0, 6, 7, 8), max_new_tokens=4, stop_token_ids=(2, 0), max_turns=2),
+            EvalCase("p0", "gp0", "python_tool", (0, 5, 6), max_new_tokens=5, stop_token_ids=(2, 0), max_turns=2),
+        ),
+    )
+
+    eager_out: dict[str, tuple[int, ...]] = {}
+    comp_out: dict[str, tuple[int, ...]] = {}
+    lock = threading.Lock()
+
+    def _resp(case: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[tuple[int, ...] | None, bool]:
+        if turn_idx == 0 and case.case_id in {"t0", "t1", "p0"}:
+            return ((11, 12), False)
+        return (None, True)
+
+    def _ver_eager(case: EvalCase, gen_ids: tuple[int, ...]) -> VerificationVerdict:
+        with lock:
+            eager_out[case.case_id] = gen_ids
+        return VerificationVerdict(passed=True, score=1.0, valid_stop=True)
+
+    def _ver_comp(case: EvalCase, gen_ids: tuple[int, ...]) -> VerificationVerdict:
+        with lock:
+            comp_out[case.case_id] = gen_ids
+        return VerificationVerdict(passed=True, score=1.0, valid_stop=True)
+
+    rep_eager = evaluate_stage(
+        model,
+        panel,
+        _ver_eager,
+        stage="rl",
+        checkpoint_sha256="a" * 64,
+        tool_responder=_resp,
+        use_compile=False,
+    )
+    rep_comp = evaluate_stage(
+        model,
+        panel,
+        _ver_comp,
+        stage="rl",
+        checkpoint_sha256="a" * 64,
+        tool_responder=_resp,
+        use_compile=True,
+    )
+    assert comp_out == eager_out
+    assert [c.output_tokens for c in rep_comp.cases] == [c.output_tokens for c in rep_eager.cases]
+    # Deadline truncation inside batched multi-turn returns truncated_by_deadline=True cleanly.
+    rep_trunc = evaluate_stage(
+        model,
+        EvalPanel("mt_dl", "dev", panel.cases[2:]),
+        _ver_comp,
+        stage="rl",
+        checkpoint_sha256="a" * 64,
+        tool_responder=_resp,
+        stop_deadline_unix=0.0,
+    )
+    assert rep_trunc.truncated_by_deadline is True

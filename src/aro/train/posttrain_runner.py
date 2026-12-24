@@ -8,6 +8,7 @@ and RL divergence guards (`POST_TRAINING.md` §2.6, §3, §4, §7).
 
 from __future__ import annotations
 
+import faulthandler
 import hashlib
 import json
 import math
@@ -710,6 +711,8 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             stopped_reason = "wall_clock_deadline_reached"
             break
 
+    if dev.type == "cuda":  # pragma: no cover - live CUDA hang diagnostics
+        faulthandler.cancel_dump_traceback_later()
     infer_sha = last_infer_sha or (
         sha256_file(last_infer) if (ctx.is_primary and last_infer is not None and last_infer.is_file()) else ""
     )
@@ -1028,6 +1031,8 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         barrier(ctx)
 
     for batch_idx in range(start_batch, end_batch):
+        if dev.type == "cuda":  # pragma: no cover - live CUDA hang diagnostics
+            faulthandler.dump_traceback_later(180.0, repeat=True)
         p0_pre_dl = ctx.is_primary and cfg.stop_deadline_unix is not None and time.time() >= cfg.stop_deadline_unix
         if bool(allreduce_any_bool_(torch.tensor(p0_pre_dl, device=dev, dtype=torch.bool), ctx).item()):
             if step_idx > last_saved_step:
@@ -1169,6 +1174,14 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     "spend_usd": spend_now,
                 },
             )
+            print(
+                f"[rl] batch={batch_idx + 1}/{end_batch} step={step_idx} "
+                + f"batch_s={now_t - t_b0:.1f} collect_s={t_col1 - t_b0:.1f} "
+                + f"val_s={t_val1 - t_col1:.1f} rep_s={now_t - t_val1:.1f} "
+                + f"err={replay_ratio_err:.2e} mixed={mixed_frac:.3f} "
+                + f"mem={peak_mem_gb:.1f}GB spend=${spend_now:.2f}",
+                flush=True,
+            )
 
         if bad_second_mb_streak >= cfg.consecutive_guard_limit:
             stopped_reason = "rl_divergence_guard_triggered"
@@ -1286,6 +1299,8 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             stopped_reason = "wall_clock_deadline_reached"
             break
 
+    if dev.type == "cuda":  # pragma: no cover - live CUDA hang diagnostics
+        faulthandler.cancel_dump_traceback_later()
     infer_sha = last_infer_sha or (
         sha256_file(last_infer) if (ctx.is_primary and last_infer is not None and last_infer.is_file()) else ""
     )

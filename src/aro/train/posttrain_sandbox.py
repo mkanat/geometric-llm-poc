@@ -20,6 +20,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -155,29 +156,66 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
         """Store Modal app name and embedded child source for fresh per-candidate sandboxes."""
         self._app_name: str = app_name
         self._child_src: str = CHILD_RUNNER_SOURCE
+        self._init_lock: threading.Lock = threading.Lock()
+        self._app: modal.App | None = None
+        self._img: modal.Image | None = None
 
-    def run(self, payload_bytes: bytes, *, timeout_s: float) -> SandboxRawResult:
-        """Launch a fresh Modal Sandbox, execute `python -I -S` as `nobody`, and terminate in `finally`."""
+    def _ensure_app_and_img(self) -> tuple[modal.App, modal.Image]:
         import modal  # noqa: PLC0415
 
-        app = modal.App.lookup(self._app_name, create_if_missing=True)
-        img = modal.Image.debian_slim(python_version="3.15").run_commands("id nobody")
+        with self._init_lock:
+            if self._app is None:
+                self._app = modal.App.lookup(self._app_name, create_if_missing=True)
+            if self._img is None:
+                self._img = modal.Image.debian_slim(python_version="3.15").run_commands("id nobody")
+            return self._app, self._img
+
+    def _run_attempt_bounded(
+        self, app: modal.App, img: modal.Image, payload_bytes: bytes, timeout_s: float
+    ) -> SandboxRawResult:
+        import modal  # noqa: PLC0415
+
+        attempt_timeout_s = max(20.0, float(SANDBOX_OUTER_TTL_SECONDS) + 15.0)
+        done_evt = threading.Event()
+        res_box: list[SandboxRawResult] = []
+        sb_box: list[modal.Sandbox | None] = [None]
+
+        def _worker() -> None:
+            sb: modal.Sandbox | None = None
+            try:
+                sb = modal.Sandbox.create(
+                    app=app,
+                    image=img,
+                    cpu=(1.0, 1.0),
+                    memory=(512, 512),
+                    timeout=SANDBOX_OUTER_TTL_SECONDS,
+                    block_network=True,
+                )
+                sb_box[0] = sb
+                res_box.append(self._exec_in_sandbox(sb, payload_bytes, timeout_s))
+            except Exception as exc:  # noqa: BLE001
+                res_box.append(SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error=str(exc)))
+            finally:
+                if sb is not None:
+                    with contextlib.suppress(Exception):
+                        sb.terminate()
+                done_evt.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        if not done_evt.wait(attempt_timeout_s):
+            hung_sb = sb_box[0]
+            if hung_sb is not None:
+                threading.Thread(target=_terminate_quiet, args=(hung_sb,), daemon=True).start()
+            return SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error="sandbox_client_timeout")
+        return res_box[0]
+
+    def run(self, payload_bytes: bytes, *, timeout_s: float) -> SandboxRawResult:
+        """Launch a fresh Modal Sandbox with a hard client wall timeout, execute as `nobody`, and terminate."""
+        app, img = self._ensure_app_and_img()
         last_res = SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error="sandbox_not_run")
         for attempt in range(2):
-            sb = modal.Sandbox.create(
-                app=app,
-                image=img,
-                cpu=(1.0, 1.0),
-                memory=(512, 512),
-                timeout=SANDBOX_OUTER_TTL_SECONDS,
-                block_network=True,
-            )
-            try:
-                last_res = self._exec_in_sandbox(sb, payload_bytes, timeout_s)
-            except Exception as exc:  # noqa: BLE001
-                last_res = SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error=str(exc))
-            finally:
-                sb.terminate()
+            last_res = self._run_attempt_bounded(app, img, payload_bytes, timeout_s)
             transient_startup_blip = last_res.infra_error is not None or (
                 last_res.exit_code == -1 and not last_res.stdout
             )
@@ -226,6 +264,11 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
             stderr=b"".join(err_chunks),
             timed_out=exit_code == -1,
         )
+
+
+def _terminate_quiet(sb: modal.Sandbox) -> None:  # pragma: no cover - live Modal cleanup
+    with contextlib.suppress(Exception):
+        sb.terminate()
 
 
 def _clean_utf8(text: str) -> str:

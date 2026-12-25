@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
+from typing import TYPE_CHECKING
+
 import pytest
 import torch
 
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig, lm_log_probs
-from aro.nn_utils import seed_all
+from aro.nn_utils import backward_loss, seed_all
 from aro.train.posttrain_losses import (
     PairLossConfig,
     PairScores,
@@ -17,6 +20,9 @@ from aro.train.posttrain_losses import (
     pair_loss,
     selected_policy_loss,
 )
+
+if TYPE_CHECKING:
+    from aro.train.posttrain_losses import PrefLossMode
 
 
 def _tiny_fp64_model() -> AROLanguageModel:
@@ -296,3 +302,23 @@ def test_advantages_and_policy_loss_clipping_and_fixed_h() -> None:  # noqa: PLR
         _ = PolicyLossConfig(clip_low=1.1, clip_high=1.2)
     with pytest.raises(ValueError, match="kl_coeff"):
         _ = PolicyLossConfig(kl_coeff=-0.01)
+
+
+@pytest.mark.parametrize(("mode", "z", "scale"), [("simpo", 1.5, 2.0), ("dpo", 0.25, 0.1), ("dpo-mean", 3.0, 2.0)])
+@pytest.mark.parametrize("anchor", [0.0, 0.1])
+def test_unequal_length_preference_oracle(mode: PrefLossMode, z: float, scale: float, anchor: float) -> None:
+    """Chosen has higher mean but lower sum. Compare independent derivatives w.r.t. the two sums."""
+    chosen = torch.tensor([-3.0], dtype=torch.float64, requires_grad=True)
+    rejected = torch.tensor([-2.0], dtype=torch.float64, requires_grad=True)
+    nc, nr = torch.tensor([3]), torch.tensor([1])
+    scores = PairScores(chosen, nc, rejected, nr)
+    ref = ReferencePairScores(torch.tensor([-4.5]), nc, torch.tensor([-1.0]), nr)
+    result = pair_loss(scores, None if mode == "simpo" else ref, PairLossConfig(mode=mode, anchor_lambda=anchor))
+    assert result.metrics["margin"] == pytest.approx(z, abs=1e-12)
+    assert result.numerator.item() == pytest.approx(math.log1p(math.exp(-z)) + anchor, abs=1e-12)
+    backward_loss(result.numerator)
+    q = scale / (1.0 + math.exp(z))
+    assert chosen.grad is not None
+    assert rejected.grad is not None
+    assert chosen.grad.item() == pytest.approx(-q / (1 if mode == "dpo" else 3) - anchor / 3, abs=1e-12)
+    assert rejected.grad.item() == pytest.approx(q, abs=1e-12)

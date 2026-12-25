@@ -1255,3 +1255,21 @@ def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_referen
     assert r_locked_noisy_ref.confirmed_claim is False
     assert r_locked_noisy_ref.reference_primary_delta is not None
     assert r_locked_noisy_ref.reference_primary_delta.ci95_low <= 0.0
+
+
+def test_frozen_roster_rejects_shared_omissions() -> None:
+    """A missing case on both sides must not turn a tie into a gain."""
+    from aro.train.posttrain_eval import validate_eval_roster  # noqa: PLC0415
+
+    parent = _make_report("pref", {"preference": [0.0, 1.0]}, panel_kind="dev")
+    panel = EvalPanel(parent.panel_id, "dev", tuple(
+        EvalCase(c.case_id, c.group_id, c.domain, (0, 4), 0) for c in parent.cases
+    ))
+    validate_eval_roster(panel, parent)
+    a, b = parent.cases
+    for cases in ((a,), (a, a), (a, replace(b, case_id="unknown")), (a, replace(b, group_id="wrong"))):
+        with pytest.raises(ValueError, match=r"roster|Duplicate"):
+            validate_eval_roster(panel, replace(parent, cases=cases))
+    short = replace(parent, cases=(a,))
+    with pytest.raises(ValueError, match="roster"):
+        _ = promotion_report("pref", short, short)

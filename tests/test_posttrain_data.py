@@ -5085,3 +5085,79 @@ def test_v5_pilot1_codex_data_fixes() -> None:  # noqa: PLR0914, PLR0915
     assert max(pt_fams.values()) - min(pt_fams.values()) <= 1
     assert 0.10 <= pt_dbg_cnt / 320.0 <= 0.25
     assert pt_two_fail >= 5
+
+
+def test_tool_preference_reasoning_format() -> None:
+    """Identical reasoning and JSON layout prevent a winner shortcut unrelated to the tool decision."""
+    import json  # noqa: PLC0415
+
+    from tools.modal_build_posttrain import build_local_preference_pairs  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    pairs = build_local_preference_pairs(tok, target_pairs=64, pref_slot_len=4096)
+    tools = [p for p in pairs if p.source == "local_verified_tools"]
+    assert len(tools) >= 8
+    for pair in tools:
+        assert pair.chosen_turn.think == pair.rejected_turn.think
+        assert pair.chosen_turn.content != pair.rejected_turn.content
+        good = cast("dict[str, object]", json.loads(pair.chosen_turn.content))
+        bad = cast("dict[str, object]", json.loads(pair.rejected_turn.content))
+        assert list(good) == list(bad)
+
+
+def test_targeted_preference_mixture_and_splits() -> None:
+    """Check realized quotas, split isolation, and the two sides of each generated constraint."""
+    from collections import Counter  # noqa: PLC0415
+
+    from aro.data.posttrain_preferences import (  # noqa: PLC0415
+        preference_panel,
+        verify_contract_contrasts,
+    )
+    from tools.modal_build_posttrain import build_local_preference_pairs  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    held = (*preference_panel(42, "dev", 128), *preference_panel(42, "locked", 128))
+    verify_contract_contrasts(held)
+    prompts = {row.prompt for row in held}
+    assert len(prompts) == 256
+    # Byte-level fixtures need more room for the multi-turn tool transcript.
+    pairs = build_local_preference_pairs(tok, target_pairs=2048, pref_slot_len=4096, targeted=True)
+    assert len({p.pair_id for p in pairs}) == 2048
+    assert prompts.isdisjoint(p.prompt_turns[-1].content for p in pairs)
+    kinds = Counter(p.source.removeprefix("local_verified_") for p in pairs)
+    assert kinds == {
+        "inline": 320, "lines": 320, "outputs": 128, "paragraphs": 128, "prefix": 128,
+        "minimum": 64, "maximum": 64, "kv": 192, "stars": 192,
+        "rename": 192, "missing": 128, "extra": 64, "math": 32, "tools": 32, "grounded": 32, "code": 32,
+    }
+    stars: Counter[tuple[int, int]] = Counter()
+    for pair in pairs:
+        kind = pair.source.removeprefix("local_verified_")
+        good, bad = pair.chosen_turn.content, pair.rejected_turn.content
+        prompt = pair.prompt_turns[-1].content
+        if kind in {"inline", "lines"}:
+            assert prompt.endswith(good)
+            assert bad.startswith(good)
+            assert len(bad) > len(good)
+        elif kind == "kv":
+            assert good.count("\n") == 3
+            assert bad.replace("\n\n", "\n") == good
+        elif kind == "stars":
+            n = good.count("\n* ")
+            stars[(n, bad.count("\n* ") - n)] += 1
+            assert f"exactly {n} " in prompt
+        elif kind in {"minimum", "maximum"}:
+            assert f"{len(good.split())} whitespace-separated" in prompt
+            assert len(bad.split()) - len(good.split()) == (-1 if kind == "minimum" else 1)
+        elif kind == "outputs":
+            assert good.splitlines()[::2] == prompt.splitlines()[-2:]
+            assert bad == good.splitlines()[0]
+        elif kind == "paragraphs":
+            assert good.splitlines()[1] in prompt
+            assert good.splitlines()[1] != bad.splitlines()[1]
+        elif kind == "prefix":
+            assert good.split()[0] in prompt
+            assert bad.split()[0] not in prompt
+        elif kind == "code":
+            assert good.startswith("```python")
+    assert stars == {(n, delta): 24 for n in range(2, 6) for delta in (-1, 1)}

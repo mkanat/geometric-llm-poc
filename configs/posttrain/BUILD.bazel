@@ -2,8 +2,11 @@ filegroup(
     name = "posttrain_configs",
     srcs = [
         "campaign.json",
+        "campaign_pref.json",
         "data.json",
+        "data_pref.json",
         "eval.json",
+        "eval_pref.json",
         "pref.json",
         "rl.json",
         "sft.json",

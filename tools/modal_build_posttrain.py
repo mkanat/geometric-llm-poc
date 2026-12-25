@@ -72,6 +72,13 @@ from aro.data.posttrain_data import (
     verify_build,
     verify_exclusion_payload,
 )
+from aro.data.posttrain_preferences import (
+    HARD_MIX,
+    TARGETED_SOURCE_COUNTS,
+    make_contrast,
+    preference_panel,
+    verify_contract_contrasts,
+)
 from aro.data.posttrain_sources import (
     POSTTRAIN_SOURCES,
     QuarantineCounter,
@@ -132,6 +139,7 @@ if TYPE_CHECKING:
 
     from aro.data.chat_format import TrainingRecord
     from aro.data.posttrain_data import PostTrainManifest
+    from aro.data.posttrain_preferences import Contrast
     from aro.data.posttrain_sources import PreferencePair
     from aro.data.posttrain_tasks import (
         ArithmeticDifficulty,
@@ -1052,6 +1060,8 @@ def build_frozen_eval_exclusions(  # noqa: PLR0914
         ("locked", _LOCKED_EVAL_SEED_OFFSET),
     )
     for split, ns_base in panels:
+        for contrast in preference_panel(seed, split, cases_per_domain):
+            fps.update(normalize_fingerprint(text) for text in (contrast.prompt, contrast.chosen, contrast.rejected))
         math_tasks = make_unique_math_panel(ns_base, seed, cases_per_domain, split=split)
         broad_code_tasks = make_unique_broad_code_panel(
             ns_base + EXPANDED_BROAD_CODE_SEED_OFFSET, seed, cases_per_domain, split=split
@@ -1142,11 +1152,6 @@ def _make_local_tools_pref_candidate(
     else:
         wrong_total = w.expected_final_total
         wrong_within = not w.within_budget
-    wrong_cmp = "<=" if wrong_within else ">"
-    wrong_tail = (
-        f"Total = {wrong_total}. Compare {wrong_total} {wrong_cmp} {w.budget_limit} -> "
-        f"within_budget = {'true' if wrong_within else 'false'}."
-    )
     wrong_json = json.dumps(
         {
             "total_cost": wrong_total,
@@ -1156,15 +1161,11 @@ def _make_local_tools_pref_candidate(
         sort_keys=True,
         separators=(",", ":"),
     )
-    if chosen.think is not None:
-        head, sep, _ = chosen.think.rpartition("Total = ")
-        wrong_think: str | None = f"{head}{wrong_tail}" if sep else chosen.think
-    else:
-        wrong_think = None
+    # Hold the trace fixed. Only the final structured decision is under comparison.
     return build_validated_preference_pair(
         prompt_turns,
         chosen,
-        ChatTurn(role="assistant", content=wrong_json, think=wrong_think),
+        ChatTurn(role="assistant", content=wrong_json, think=chosen.think),
         source="local_verified_tools",
         score_gap=4.0,
         tok=tok,
@@ -1267,7 +1268,7 @@ def _make_local_pref_candidate(  # noqa: PLR0914
     )
 
 
-def build_local_preference_pairs(  # noqa: PLR0913
+def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914
     tok: Tokenizer,
     *,
     target_pairs: int,
@@ -1278,6 +1279,7 @@ def build_local_preference_pairs(  # noqa: PLR0913
     excluded_fingerprints: frozenset[str] | None = None,
     seen_sft_prompt_fps: set[str] | None = None,
     seen_pair_fps: set[str] | None = None,
+    targeted: bool = False,
 ) -> list[PreferencePair]:
     """Generate `target_pairs` accepted, deduplicated, firewalled, packable local pairs across 4 domains."""
     if target_pairs <= 0:
@@ -1293,16 +1295,33 @@ def build_local_preference_pairs(  # noqa: PLR0913
     )
     sub_counts: dict[str, int] = dict.fromkeys(domains, 0)
     pairs: list[PreferencePair] = []
+    if targeted and target_pairs != 2048:
+        raise ValueError("Targeted preference build requires 2048 pairs")
+    contracts: list[Contrast] = []
+    variants: Counter[str] = Counter()
     max_attempts = max(target_pairs * 16, 1024)
     for attempt in range(max_attempts):
         if len(pairs) >= target_pairs:
             break
-        dom = domains[attempt % len(domains)]
-        sub_idx = sub_counts[dom]
-        sub_counts[dom] = sub_idx + 1
-        pair = _make_local_pref_candidate(
-            dom, sub_idx, seed=seed, tok=tok, pref_slot_len=pref_slot_len
-        )
+        step, offset = divmod(len(pairs), 32)
+        contrast = None
+        if targeted and offset < len(HARD_MIX):
+            kind = HARD_MIX[offset]
+            contrast = make_contrast(kind, seed, attempt, split="train", variant=variants[kind])
+            pair = build_validated_preference_pair(
+                (ChatTurn("user", contrast.prompt),),
+                ChatTurn("assistant", contrast.chosen),
+                ChatTurn("assistant", contrast.rejected),
+                source=f"local_verified_{kind}", tok=tok, max_slot_len=pref_slot_len,
+            )
+        else:
+            slot = step * 2 + offset - len(HARD_MIX) if targeted else attempt
+            dom = domains[slot % len(domains)]
+            sub_idx = sub_counts[dom]
+            sub_counts[dom] = sub_idx + 1
+            if targeted and dom == "code":
+                sub_idx *= len(_CODE_LANGS)  # Only Python for the retention slice.
+            pair = _make_local_pref_candidate(dom, sub_idx, seed=seed, tok=tok, pref_slot_len=pref_slot_len)
         if pair is None:
             continue
         p_fp = normalize_fingerprint("\n".join(t.content for t in pair.prompt_turns if t.role == "user"))
@@ -1310,7 +1329,7 @@ def build_local_preference_pairs(  # noqa: PLR0913
             continue
         if p_fp in sft_fps or p_fp in pair_fps:
             continue
-        if firewall is not None and not (
+        if (targeted or firewall is not None) and not (
             passes_v5_firewall_and_holdout(pair.chosen_conversation, firewall)
             and passes_v5_firewall_and_holdout(pair.rejected_conversation, firewall)
         ):
@@ -1325,8 +1344,16 @@ def build_local_preference_pairs(  # noqa: PLR0913
             is not None
         ):
             continue
+        if contrast is not None:
+            variants[contrast.kind] += 1
+            if contrast.tests:
+                contracts.append(contrast)
         pair_fps.add(p_fp)
         pairs.append(pair)
+    if targeted:
+        if len(pairs) != target_pairs:
+            raise ValueError(f"Targeted preference stratum exhausted at pair {len(pairs)}")
+        verify_contract_contrasts(contracts)
     return pairs
 
 
@@ -3214,6 +3241,9 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if pref_pairs is not None
         else (min_pref_pairs if min_pref_pairs is not None else data_cfg.pref_pairs)
     )
+    if data_cfg.targeted_preferences and target_pairs_total != 2048:
+        raise ValueError("Targeted preference build requires 2048 pairs")
+    hf_pref_pairs = 0 if data_cfg.targeted_preferences else target_pairs_total
     if target_pairs_total < 0:
         raise ValueError(f"pref_pairs must be >= 0, got {target_pairs_total}")
     if sft_scored_tokens is not None:
@@ -3323,6 +3353,10 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if excl_n > 0
         else frozenset()
     )
+
+    if data_cfg.targeted_preferences:
+        for split in ("dev", "locked"):
+            verify_contract_contrasts(preference_panel(seed, split, excl_n))
 
     use_scored_sft = not is_fixture and hf_rows_per_source is None and (hf_loader is not None or not extra_rows)
 
@@ -3447,7 +3481,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 magicoder_non_python_target=mag_non_py_target,
                 opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
                 max_sft_bucket=max_bucket,
-                target_pref_pairs=target_pairs_total,
+                target_pref_pairs=hf_pref_pairs,
                 firewall=fw,
                 public_filter=pub_filter,
                 excluded_fingerprints=frozen_eval_fps,
@@ -3495,7 +3529,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 tok,
                 target_rows_per_source=hf_rows_per_source,
                 opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
-                target_pref_pairs=target_pairs_total,
+                target_pref_pairs=hf_pref_pairs,
                 firewall=fw,
                 public_filter=pub_filter,
                 excluded_fingerprints=frozen_eval_fps,
@@ -3517,7 +3551,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         )
         local_pairs = build_local_preference_pairs(
             tok,
-            target_pairs=local_pair_target,
+            targeted=data_cfg.targeted_preferences,
+            target_pairs=target_pairs_total if data_cfg.targeted_preferences else local_pair_target,
             seed=local_seed,
             firewall=fw,
             public_filter=pub_filter,
@@ -3575,6 +3610,10 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         pre_publish_hook()
     staged = verify_build(out_dir, require_complete=False, verify_masks=True)
     _verify_exclusion_artifact(out_dir, staged)
+    if data_cfg.targeted_preferences and (
+        staged.pref_pairs != 2048 or staged.pref_source_counts != TARGETED_SOURCE_COUNTS
+    ):
+        raise ValueError("Targeted preference mixture changed during packing")
     decoded_shard_clearance: dict[str, int] | None = (
         _clear_decoded_shards_against_public_filter(out_dir, staged, tok, pub_filter)
         if pub_filter is not None

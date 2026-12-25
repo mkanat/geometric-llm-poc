@@ -881,3 +881,16 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
             parent_summary={"phase": "main", "tokens_seen": 0},
             required_milestone="long_extension",
         )
+
+
+def test_targeted_preference_campaign() -> None:
+    """The separate preference job pins the frozen v5 SFT parent and requests the full release."""
+    cfg = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign_pref.json"))
+    assert cfg.spec.stage == "pref"
+    assert cfg.spec.pref_method == "simpo"
+    assert cfg.spec.pref_steps == 64
+    assert cfg.data_config.targeted_preferences
+    assert cfg.spec.targeted_preferences
+    assert cfg.spec.pref_pairs == cfg.data_config.pref_pairs == 2048
+    assert cfg.spec.parent_sha256 == "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643"
+    assert [j.kind for j in planned_jobs(cfg.spec, include_calibrate=False)] == ["pref", "eval"]

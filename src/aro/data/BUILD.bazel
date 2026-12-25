@@ -79,6 +79,21 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_preferences",
+    srcs = ["posttrain_preferences.py"],
+    imports = ["../.."],
+    visibility = [
+        "//src/aro/train:__pkg__",
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":posttrain_sources",
+        ":posttrain_tasks",
+    ],
+)
+
+py_library(
     name = "posttrain_sources",
     srcs = ["posttrain_sources.py"],
     imports = ["../.."],
@@ -205,6 +220,7 @@ pyright_test(
         ":ifeval_verifier",
         ":local_tool_fixtures",
         ":posttrain_data",
+        ":posttrain_preferences",
         ":posttrain_sources",
         ":posttrain_tasks",
         ":scaling_corpus",

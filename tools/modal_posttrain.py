@@ -31,6 +31,7 @@ from aro.data.posttrain_data import (
     verify_build_with_sha,
     verify_exclusion_payload,
 )
+from aro.data.posttrain_preferences import TARGETED_SOURCE_COUNTS
 from aro.data.scaling_corpus import atomic_write_json, sha256_file
 from aro.train import modal_train as mt
 from aro.train.posttrain_config import (
@@ -486,6 +487,9 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "group_size": plan.group_size,
                 "pref_mode": plan.pref_method,
                 "pref_pairs": plan.pref_pairs,
+                "pref_slot_positions": (
+                    plan.pref_slot_positions if plan.calibrate_for in {"pref", "all"} and plan.pref_steps else None
+                ),
                 "eval_max_new_tokens": plan.eval_max_new_tokens,
                 "eval_cases_per_domain": min(8, plan.dev_eval_cases_per_domain),
                 "sandbox_backend": "modal",
@@ -498,13 +502,15 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "total_steps": plan.pref_steps,
                 "segment_end_step": plan.pref_steps if segment_end is None else segment_end,
                 "batch_pairs": plan.pref_batch_pairs,
+                "pref_dev_cases": plan.dev_eval_cases_per_domain,
+                "pref_slot_positions": plan.pref_slot_positions,
                 "pref_mode": plan.pref_method,
                 "peak_lr": plan.pref_lr,
                 "emb_lr_scale": plan.emb_lr_scale,
                 "radial_lr_scale": plan.radial_lr_scale,
                 "res_alpha_lr_scale": plan.res_alpha_lr_scale,
                 "role_pairs_lr_scale": plan.role_pairs_lr_scale,
-                "save_every": min(64, max(1, plan.pref_steps)),
+                "save_every": min(32, max(1, plan.pref_steps)),
             }
         )
     elif stage == "rl":
@@ -529,7 +535,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
             if plan.eval_public_examples is None
             else plan.eval_public_examples
         )
-        eff_eval_stage = eval_stage or "sft"
+        eff_eval_stage = eval_stage or ("pref" if plan.targeted_preferences else "sft")
         is_sft_eval = eff_eval_stage == "sft"
         base.update(
             {
@@ -2202,6 +2208,20 @@ def _qualify_release_capacity(
             f"Insufficient preference pairs in release {plan.build_id!r}: "
             + f"available={release_manifest.pref_pairs} < required={plan.pref_pairs}"
         )
+    probe_pref = (
+        "calibrate" in need_jobs
+        and plan.calibrate_for in {"pref", "all"}
+        and release_manifest.pref_pairs > 0
+        and plan.pref_steps > 0
+    )
+    if ("pref" in need_jobs or probe_pref) and release_manifest.pref_slot_len != plan.pref_slot_positions:
+        raise ValueError(
+            f"pref_slot_positions={plan.pref_slot_positions} != release width {release_manifest.pref_slot_len}"
+        )
+    if ("pref" in need_jobs or probe_pref) and plan.targeted_preferences and (
+        release_manifest.pref_pairs != 2048 or release_manifest.pref_source_counts != TARGETED_SOURCE_COUNTS
+    ):
+        raise ValueError("Release does not match the targeted preference mixture")
     if "calibrate" in need_jobs:
         has_pref = (
             release_manifest.pref_pairs > 0
@@ -2248,6 +2268,8 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     auto_calibrate: bool | None = None,
 ) -> dict[str, object]:
     """Preview (if `dry_run`) or execute admitted jobs with per-phase budgets, durable state & eval gates."""
+    if plan.stage == "eval" and plan.targeted_preferences and eval_stage_override is None:
+        eval_stage_override = "pref"
     is_modal_prod = executor is None and not dry_run
     use_remote = is_modal_prod or use_remote_probe
     persist_campaign = is_modal_prod or volume_probe is not None

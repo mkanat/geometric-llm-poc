@@ -336,7 +336,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     # 1. Build verified fixture release via the real builder!
     data_r = tmp_path / "runs"
     data_cfg = load_data_config(Path(__file__).resolve().parent.parent / "configs" / "posttrain" / "data.json")
-    _man, _rec = build_posttrain_release(
+    chain_manifest, _rec = build_posttrain_release(
         data_cfg=data_cfg,
         build_id="chain01",
         pref_pairs=16,
@@ -363,6 +363,33 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     )
     save_model_checkpoint(ckpt_p, parent_m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
     base_sha = sha256_file(ckpt_p)
+    frozen = posttrain_worker._load_build_exclusions(  # pyright: ignore[reportPrivateUsage]
+        data_r / build_rel, manifest=chain_manifest, expected_seed=42, min_cases_per_domain=8,
+    )
+    with pytest.raises(ValueError, match="not frozen"):
+        _ = posttrain_worker.targeted_preference_cases(tok, "dev", 42, 8, exclusions=frozenset())
+    panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id="pref", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8,
+        grounded_budget=256, targeted_preferences=True, preference_exclusions=frozen,
+    )
+    expected = [c.case_id for c in panel.cases if c.domain == "preference"]
+    assert len(expected) == 8
+    with monkeypatch.context() as patch:
+        from aro.train import posttrain_eval  # noqa: PLC0415
+
+        def _perfect(_model: AROLanguageModel, case: posttrain_eval.EvalCase, _dev: torch.device) -> posttrain_eval.EvalCaseResult:
+            return posttrain_eval.EvalCaseResult(case.case_id, case.group_id, case.domain, passed=True, score=1.0, valid_stop=True, output_tokens=1)
+
+        patch.setattr(posttrain_worker, "score_preference_case", _perfect)
+        with pytest.raises(ValueError, match="saturated"):
+            posttrain_worker._screen_preference_parent(  # pyright: ignore[reportPrivateUsage]
+                parent_m, tok, seed=42, count=8, exclusions=frozen, parent_sha=base_sha,
+                attempt_dir=tmp_path, ctx=DistributedContext(), dev=torch.device("cpu"),
+            )
+        receipt = cast("dict[str, object]", json.loads((tmp_path / "preference_parent.json").read_text()))
+        assert receipt["passed"] == receipt["eligible"] == 8
+        assert receipt["parent_sha256"] == base_sha
+        assert [r["case_id"] for r in cast("list[dict[str, str]]", receipt["cases"])] == sorted(expected)
 
     def _run_stage_cli(spec_dict: dict[str, object], name: str) -> dict[str, object]:
         spec_p = tmp_path / f"{name}_spec.json"
@@ -462,6 +489,27 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     dpo_cache_file = dpo_caches[0]
     dpo_cache_bytes = dpo_cache_file.read_bytes()
     dpo_cache_mtime = dpo_cache_file.stat().st_mtime_ns
+    from aro.train.posttrain_runner import ReferenceCacheHeader  # noqa: PLC0415
+
+    raw_cache = cast("dict[str, object]", json.loads(dpo_cache_bytes))
+    hdr = cast("dict[str, str]", raw_cache["header"])
+    header = ReferenceCacheHeader(hdr["sft_sha256"], hdr["tokenizer_sha256"], hdr["pairs_sha256"])
+    corrupt_path = tmp_path / "bad_cache.json"
+    reversed_scores = {
+        key: list(reversed(cast("list[object]", raw_cache[key])))
+        for key in ("chosen_sums", "rejected_sums", "chosen_counts", "rejected_counts")
+    }
+    for change, error in (
+        (reversed_scores, "digest"),
+        ({"chosen_counts": list[int]()}, "cardinality"),
+        ({"header": {**hdr, "reduction": "mean"}}, "reduction"),
+        ({"chosen_sums": [float("nan")] * chain_manifest.pref_pairs}, "Nonfinite"),
+    ):
+        _ = corrupt_path.write_text(json.dumps({**raw_cache, **change}), encoding="utf-8")
+        with pytest.raises(ValueError, match=error):
+            _ = posttrain_worker._load_dpo_cache(  # pyright: ignore[reportPrivateUsage]
+                corrupt_path, header, chain_manifest, data_r / build_rel
+            )
 
     def _forbid_ref_recompute(*_a: object, **_kw: object) -> object:
         raise AssertionError("DPO reference score cache should be reused, not recomputed")
@@ -2865,6 +2913,10 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
     with pytest.raises(ValueError, match="same frozen panel"):
         _ = run_with_report(eval_max_new_tokens=5, attempt_relpath="att_wrong_budget")
     inner = cast("dict[str, object]", out1["report"])
+    partial = {**inner, "cases": cast("list[object]", inner["cases"])[:-1]}
+    _ = wrapped.write_text(json.dumps({**out1, "report": partial}), encoding="utf-8")
+    with pytest.raises(ValueError, match="roster mismatch"):
+        _ = run_with_report(reference_report_path=str(wrapped), attempt_relpath="att_missing_case")
     _ = wrapped.write_text(
         json.dumps({**out1, "report": {**inner, "checkpoint_sha256": "b" * 64}}), encoding="utf-8"
     )

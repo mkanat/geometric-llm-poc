@@ -36,6 +36,7 @@ py_library(
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_preferences",
         "//src/aro/data:posttrain_sources",
         "//src/aro/data:posttrain_tasks",
         "//src/aro/data:scaling_corpus",
@@ -55,6 +56,7 @@ py_library(
     visibility = ["//tests:__pkg__"],
     deps = [
         "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_preferences",
         "//src/aro/data:scaling_corpus",
         "//src/aro/train:modal_train",
         "//src/aro/train:posttrain_config",

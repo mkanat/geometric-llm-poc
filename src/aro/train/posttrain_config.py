@@ -250,11 +250,14 @@ class PostTrainDataConfig:
     magicoder_non_python_share: float
     local_shares: dict[str, float]
     local_python_tool_share: float
+    targeted_preferences: bool = False
 
     def __post_init__(self) -> None:  # noqa: PLR0912
         """Validate all data-build sizes, buckets, caps, and domain/source share invariants."""
         if self.sft_scored_tokens <= 0:
             raise ValueError(f"sft_scored_tokens must be positive, got {self.sft_scored_tokens}")
+        if self.targeted_preferences and self.pref_pairs != 2048:
+            raise ValueError("Targeted preferences require exactly 2048 pairs")
         if self.pref_pairs < 0:
             raise ValueError(f"pref_pairs must be non-negative, got {self.pref_pairs}")
         if self.max_seq_len not in {2048, 4096, 8192}:
@@ -318,7 +321,10 @@ class PostTrainDataConfig:
 
     def to_dict(self) -> dict[str, object]:
         """Serialize into a JSON-compatible dictionary."""
-        return asdict(self)
+        payload = asdict(self)
+        if not self.targeted_preferences:
+            del payload["targeted_preferences"]  # Preserve historical data configuration hashes.
+        return payload
 
     def canonical_sha256(self) -> str:
         """Return a stable SHA-256 over all data build settings for fail-closed reuse validation."""
@@ -353,7 +359,7 @@ class PostTrainDataConfig:
             "local_shares",
             "local_python_tool_share",
         )
-        reject_unknown_keys("PostTrainDataConfig", raw, known)
+        reject_unknown_keys("PostTrainDataConfig", raw, (*known, "targeted_preferences"))
         missing = [k for k in known if k not in raw]
         if missing:
             raise ValueError(f"Missing required PostTrainDataConfig keys: {missing}")
@@ -368,6 +374,7 @@ class PostTrainDataConfig:
         return cls(
             sft_scored_tokens=_require_int(raw, "sft_scored_tokens", "PostTrainDataConfig"),
             pref_pairs=_require_int(raw, "pref_pairs", "PostTrainDataConfig"),
+            targeted_preferences=parse_bool("PostTrainDataConfig.targeted_preferences", raw.get("targeted_preferences", False)),
             max_seq_len=_require_int(raw, "max_seq_len", "PostTrainDataConfig"),
             include_long_buckets=parse_bool("PostTrainDataConfig.include_long_buckets", raw["include_long_buckets"]),
             batch_positions=_require_int(raw, "batch_positions", "PostTrainDataConfig"),
@@ -493,6 +500,7 @@ class PostTrainSpec:
     sft_fp8: SftFp8Mode = "off"
     long_sft_fraction: float = 0.0
     pref_method: PrefMethod = "simpo"
+    targeted_preferences: bool = False
     pref_pairs: int = 2_048
     pref_batch_pairs: int = DEFAULT_PREF_BATCH_PAIRS
     pref_slot_positions: int = DEFAULT_PREF_SLOT_POSITIONS
@@ -599,6 +607,8 @@ class PostTrainSpec:
             raise ValueError("long_sft_fraction must lie in [0, 1]")
 
     def _validate_pref(self) -> None:
+        if not 0 < self.pref_slot_positions <= self.max_seq_len:
+            raise ValueError("pref_slot_positions must be positive and fit max_seq_len")
         if self.pref_method == "off":
             if self.pref_pairs != 0:
                 raise ValueError("pref_method='off' requires pref_pairs=0")
@@ -677,6 +687,8 @@ class PostTrainSpec:
     def canonical_sha256(self) -> str:
         """Return a stable SHA-256 over the campaign plan (excluding routing and spending ceilings)."""
         d = asdict(self)
+        if not self.targeted_preferences:
+            del d["targeted_preferences"]
         for key in (
             "resume_from",
             "stage",
@@ -720,6 +732,8 @@ class PostTrainSpec:
                 }
             )
         elif norm == "pref":
+            if self.targeted_preferences:
+                payload["targeted_preferences"] = True
             payload.update(
                 {
                     "pref_method": self.pref_method,
@@ -924,6 +938,7 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         sft_fp8=parse_choice("SftConfig.fp8", sft_raw["fp8"], SFT_FP8_MODES),
         long_sft_fraction=_require_float(sft_raw, "long_sft_fraction", "SftConfig"),
         pref_method=parse_choice("PrefConfig.method", pref_raw["method"], PREF_METHODS),
+        targeted_preferences=data_cfg.targeted_preferences,
         pref_pairs=_require_int(pref_raw, "pairs", "PrefConfig"),
         pref_batch_pairs=_require_int(pref_raw, "batch_pairs", "PrefConfig"),
         pref_slot_positions=_require_int(pref_raw, "slot_positions", "PrefConfig"),
@@ -1237,7 +1252,7 @@ def calibration_probes_for_mode(
     return frozenset(out)
 
 
-EVAL_BASELINE_CACHE_VERSION = "eod_chat_v3_sft_gate"
+EVAL_BASELINE_CACHE_VERSION = "eod_chat_v4_pref_roster"
 
 
 def eval_baseline_cache_index_relpath(  # noqa: PLR0913

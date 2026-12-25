@@ -221,7 +221,17 @@ Paths below are relative to the repository root. They are starting points for th
 
 ### Preference training (`$preference-review`)
 
-This section describes the ARO code and configuration at commit `8c306bf`. Use paths as starting points and follow live callers. Design notes, defaults and effective jobs can diverge. Verify each point against the artifacts of the run under review.
+The default `campaign.json` still selects SFT with zero preference pairs. For the v5 SimPO follow-up, use [campaign_pref.json](../../configs/posttrain/campaign_pref.json). Preview it locally with
+
+```sh
+PYTHONPATH=src:. .venv/bin/python tools/modal_posttrain.py --config configs/posttrain/campaign_pref.json --dry-run
+```
+
+The production CPU builder takes `--config configs/posttrain/data_pref.json --build-id pt_cd2_v5_pref`. It needs the pinned sources, v5 firewall and public evaluation cache. Publish a fresh release. The manifest must contain 640 ending pairs, 512 instruction pairs, 384 chat pairs, 384 Python contracts and 128 retention pairs. The builder checks both branches of each Python contract in the sandbox and freezes both held-out splits. Keep the previous SFT release and checkpoint immutable.
+
+The worker records the pinned v5 SFT parent's 128 dev comparisons in `preference_parent.json` before the first update. A perfect parent score blocks training. The four-GPU preset schedules 64 updates of 32 pairs with 2,048 positions per pair and a $10 preference phase cap. The automatic dev comparison covers the final checkpoint. Compare `checkpoint_step_000032.pt` separately under the same budget using `--stage eval --eval-stage pref`, a distinct run name, the candidate path and SHA as `--parent` and `--parent-sha256`, and the original SFT path and SHA as `--baseline` and `--baseline-sha256`. Keep the locked split for confirmation. A dev gain alone does not establish release quality.
+
+Rescore both sides on the same frozen panel. Earlier Python-only preference scores are historical measurements. For DPO, regenerate the reference cache from the frozen SFT parent. The resume boundary now binds the ordered scores and counts, so a boundary written with the previous header-only identity requires restarting that preference stage.
 
 | Start at repository root | What to reconcile |
 |---|---|
@@ -230,7 +240,7 @@ This section describes the ARO code and configuration at commit `8c306bf`. Use p
 | `tools/modal_build_posttrain.py`, `src/aro/data/posttrain_sources.py` and `posttrain_data.py` | Follow `adapt_pair`, local generation, `build_validated_preference_pair`, split exclusions, `pack_preference_pair` and `read_pref_batch`. Check actual scheduled mixture, final assistant masks, EOD boundaries and wrapped indices. `_read_pref_rows_checked` already shifts both masks with the labels |
 | `src/aro/train/posttrain_worker.py` and `posttrain_runner.py` | Follow `_run_pref_stage`, `_build_or_load_dpo_ref_cache`, `ReferenceCacheHeader`, cache verification and runner reduction. Confirm reference identity at stage entry and resume, per-rank slicing and global denominator |
 | `src/aro/train/posttrain_losses.py` | Inspect `PairLossConfig`, `PairScores`, `ReferencePairScores`, `pair_loss` and `LossTerms`. Defaults here use absolute SimPO γ=0.5, β=2 for SimPO and dpo-mean, 0.1 for dpo, and chosen anchor λ=0.1. Trace whether a requested override actually reaches construction |
-| `src/aro/train/posttrain_eval.py` and `build_eval_panel_and_tasks` in the worker | `_score_branch_mean_lp` takes full IDs plus prompt length. Check the actual prefix and stop span. `_eval_one_case` uses strict chosen mean > rejected mean. Training SimPO win rate uses that direction while its margin includes γ. DPO training wins are reference-relative. The worker builds Python golden-vs-mutated pairs. Check mutation validity, shared template families, and coverage before generalizing to chat or other domains |
+| `src/aro/train/posttrain_eval.py` and `build_eval_panel_and_tasks` in the worker | `score_preference_case` compares mean log probabilities including the stop under a shared prompt. Ties fail. SimPO training uses that direction with γ in the margin. DPO training wins are reference-relative. Preference evaluation uses the stopping, formatting and contract cases in `posttrain_preferences.py`. SFT keeps its historical Python guard. Check the complete eligible roster and grouping before interpreting deltas |
 | `src/aro/train/posttrain_state.py` | Inspect `save_boundary`, `resume_boundary`, RNG, lineage, recovery forks and the distinction between inference and resume artifacts |
 | `src/aro/train/posttrain_{rollouts,rewards}.py` and worker paths when relevant | Separate downstream RL from pref. Verify selected parent, private keys, behavior snapshot, group rewards, action mask, step budget and independent verifier |
 | `tests/BUILD.bazel` and `tests/test_posttrain_*.py` | Start with losses, data, runner, worker, eval, config and CLI. Include public eval, rewards, sandbox, rollouts and affected builder or distribution tests when relevant. Check the actual target graph |

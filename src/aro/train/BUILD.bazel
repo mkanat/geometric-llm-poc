@@ -225,6 +225,7 @@ py_library(
         "//src/aro:nn_utils",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_preferences",
         "//src/aro/data:posttrain_tasks",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",

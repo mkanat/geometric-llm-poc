@@ -14,7 +14,7 @@ import json
 import math
 import operator
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -114,6 +114,11 @@ class ReferenceScoreCache:
     rejected_sums: tuple[float, ...]
     rejected_counts: tuple[int, ...]
 
+    def digest(self) -> str:
+        """Bind the ordered branch scores to their frozen header for disk and resume checks."""
+        blob = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
     def slice_batch(self, indices: Sequence[int], device: torch.device, dtype: torch.dtype) -> ReferencePairScores:
         """Materialize a `ReferencePairScores` tensor batch for `indices`."""
         return ReferencePairScores(
@@ -197,6 +202,16 @@ def make_posttrain_wsd(peak_lr: float, total_steps: int) -> WsdSchedule:
     )
 
 
+def _pair_scores(lp: Tensor, chosen: Tensor, rejected: Tensor) -> PairScores:
+    # Use the same accumulator and reduction order for cached and live DPO scores.
+    return PairScores(
+        chosen_sum=(lp * chosen).sum(dim=-1),
+        chosen_count=chosen.sum(dim=-1),
+        rejected_sum=(lp * rejected).sum(dim=-1),
+        rejected_count=rejected.sum(dim=-1),
+    )
+
+
 @torch.no_grad()
 def build_reference_score_cache(
     ref_model: AROLanguageModel,
@@ -207,28 +222,27 @@ def build_reference_score_cache(
 ) -> ReferenceScoreCache:
     """Precompute two frozen reference log-prob scalars per pair so DPO needs no resident ref model."""
     was_training = ref_model.training
-    _ = ref_model.eval()
+    # ARO has no dropout. Its compiled training regions and grad-enabled kernels
+    # must match the policy forward even when the reference weights are identical.
+    _ = ref_model.train()
     c_sums: list[float] = []
     c_cnts: list[int] = []
     r_sums: list[float] = []
     r_cnts: list[int] = []
     try:
         for x, y, c_mask, r_mask in batches:
-            lp = ref_model.forward_action_log_probs(x, y, None, chunk_size=chunk_size).to(torch.float64)
-            c_m = c_mask.to(torch.float64)
-            r_m = r_mask.to(torch.float64)
-            cs = (lp * c_m).sum(dim=-1)
-            rs = (lp * r_m).sum(dim=-1)
-            cc = c_mask.sum(dim=-1)
-            rc = r_mask.sum(dim=-1)
+            with torch.enable_grad():
+                lp = ref_model.forward_action_log_probs(x, y, None, chunk_size=chunk_size).detach().to(torch.float64)
+            scores = _pair_scores(lp, c_mask, r_mask)
+            cs, cc = scores.chosen_sum, scores.chosen_count
+            rs, rc = scores.rejected_sum, scores.rejected_count
             for i in range(int(x.shape[0])):
                 c_sums.append(float(cs[i].item()))
                 c_cnts.append(int(cc[i].item()))
                 r_sums.append(float(rs[i].item()))
                 r_cnts.append(int(rc[i].item()))
     finally:
-        if was_training:
-            _ = ref_model.train()
+        _ = ref_model.train(was_training)
     return ReferenceScoreCache(
         header=header,
         chosen_sums=tuple(c_sums),
@@ -240,6 +254,13 @@ def build_reference_score_cache(
 
 def verify_reference_cache(cache: ReferenceScoreCache, expected: ReferenceCacheHeader) -> None:
     """Reject a reference pair cache on any SFT SHA, tokenizer SHA, or pair digest mismatch."""
+    n = len(cache.chosen_sums)
+    if not n or not n == len(cache.rejected_sums) == len(cache.chosen_counts) == len(cache.rejected_counts):
+        raise ValueError("Invalid DPO cache cardinality")
+    if any(not math.isfinite(x) for x in (*cache.chosen_sums, *cache.rejected_sums)):
+        raise ValueError("Nonfinite DPO reference scores")
+    if any(x <= 0 for x in (*cache.chosen_counts, *cache.rejected_counts)):
+        raise ValueError("Invalid DPO response counts")
     if cache.header != expected:
         raise ValueError(
             f"Stale reference score cache: got {cache.header.digest()[:12]}, expected {expected.digest()[:12]}"
@@ -546,7 +567,7 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             expected_parent_sha256=cfg.parent_sha256 or None,
             expected_input_sha256=cfg.input_sha256 or None,
             expected_reference_sha256=(
-                expected_ref_header.digest() if expected_ref_header is not None else None
+                ref_cache.digest() if ref_cache is not None else None
             ),
             rank=ctx.rank,
         )
@@ -568,14 +589,9 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             "tuple[Tensor, Tensor, Tensor, Tensor, Sequence[int]]", mb
         )
         lp = model.forward_action_log_probs(x.to(dev), y.to(dev), None, chunk_size=cfg.chunk_size)
-        cm = c_mask.to(dev, dtype=lp.dtype)
-        rm = r_mask.to(dev, dtype=lp.dtype)
-        scores = PairScores(
-            chosen_sum=(lp * cm).sum(dim=-1),
-            chosen_count=cm.sum(dim=-1),
-            rejected_sum=(lp * rm).sum(dim=-1),
-            rejected_count=rm.sum(dim=-1),
-        )
+        if ref_cache is not None:
+            lp = lp.to(torch.float64)
+        scores = _pair_scores(lp, c_mask.to(dev), r_mask.to(dev))
         ref_scores = None if ref_cache is None else ref_cache.slice_batch(pair_idxs, dev, lp.dtype)
         terms = pair_loss(scores, ref_scores, cfg.pair_cfg or PairLossConfig())
         terms.metrics["consumed_tokens"] = float(x.numel())
@@ -592,7 +608,7 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     )
     last_infer_sha = ""
     log_path = attempt_dir / "telemetry.jsonl"
-    ref_sha = expected_ref_header.digest() if expected_ref_header is not None else ""
+    ref_sha = ref_cache.digest() if ref_cache is not None else ""
     _ = model.train()
 
     end_step = cfg.total_steps if cfg.segment_end_step is None else min(cfg.total_steps, cfg.segment_end_step)

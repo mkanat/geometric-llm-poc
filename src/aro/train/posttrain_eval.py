@@ -336,6 +336,30 @@ def _score_branch_mean_lp(
     return float(-branch_nll.mean().item())
 
 
+def score_preference_case(model: AROLanguageModel, case: EvalCase, dev: torch.device) -> EvalCaseResult:
+    """Rank two complete continuations, including their stops, using the same prefix."""
+    if case.chosen_ids is None or case.rejected_ids is None:
+        raise ValueError("Preference case requires both branches")
+    if min(len(case.chosen_ids), len(case.rejected_ids)) <= len(case.prompt_ids):
+        raise ValueError("Preference branch must extend non-empty prompt_ids")
+    if any(ids[:len(case.prompt_ids)] != case.prompt_ids for ids in (case.chosen_ids, case.rejected_ids)):
+        raise ValueError("Preference case has inconsistent prompts")
+    c_lp = _score_branch_mean_lp(model, len(case.prompt_ids), case.chosen_ids, dev)
+    r_lp = _score_branch_mean_lp(model, len(case.prompt_ids), case.rejected_ids, dev)
+    passed = c_lp > r_lp
+    return EvalCaseResult(
+        case_id=case.case_id,
+        group_id=case.group_id,
+        domain=case.domain,
+        passed=passed,
+        score=1.0 if passed else 0.0,
+        valid_stop=True,
+        output_tokens=len(case.chosen_ids) - len(case.prompt_ids),
+        failure_reason=None if passed else "rejected_preferred",
+        context_budget=case.context_budget,
+    )
+
+
 def _kv_stop_id(case: EvalCase, eod_id: int | None, max_seq_len: int) -> int | None:
     if eod_id is None or case.max_new_tokens <= 0:
         return None
@@ -345,7 +369,7 @@ def _kv_stop_id(case: EvalCase, eod_id: int | None, max_seq_len: int) -> int | N
     return non_eod[0] if len(non_eod) == 1 else None
 
 
-def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
+def _eval_one_case(  # noqa: PLR0913, PLR0917
     model: AROLanguageModel,
     session: StaticInferenceSession,
     case: EvalCase,
@@ -355,20 +379,7 @@ def _eval_one_case(  # noqa: PLR0913, PLR0914, PLR0917
     | None,
 ) -> EvalCaseResult:
     if case.chosen_ids is not None and case.rejected_ids is not None:
-        c_lp = _score_branch_mean_lp(model, len(case.prompt_ids), case.chosen_ids, dev)
-        r_lp = _score_branch_mean_lp(model, len(case.prompt_ids), case.rejected_ids, dev)
-        passed = c_lp > r_lp
-        return EvalCaseResult(
-            case_id=case.case_id,
-            group_id=case.group_id,
-            domain=case.domain,
-            passed=passed,
-            score=1.0 if passed else 0.0,
-            valid_stop=True,
-            output_tokens=len(case.chosen_ids) - len(case.prompt_ids),
-            failure_reason=None if passed else "rejected_preferred",
-            context_budget=case.context_budget,
-        )
+        return score_preference_case(model, case, dev)
     if case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1:
         running = list(case.prompt_ids)
         total_out_tokens = 0
@@ -780,6 +791,38 @@ def _index_cases_strict(cases: Sequence[EvalCaseResult]) -> dict[str, EvalCaseRe
     return out
 
 
+def validate_eval_roster(panel: EvalPanel, report: StageEvalReport) -> None:
+    """Require one result per eligible case, with the original grouping and exclusions."""
+    if report.panel_id != panel.panel_id or report.panel_kind != panel.panel_kind:
+        raise ValueError("Evaluation roster belongs to a different panel")
+    expected = {c.case_id: c for c in panel.cases}
+    if len(expected) != len(panel.cases):
+        raise ValueError("Duplicate case_id in frozen evaluation panel")
+    actual = _index_cases_strict(report.cases)
+    eligible = {k for k, c in expected.items() if c.eligible}
+    missing = eligible - actual.keys()
+    extra = actual.keys() - eligible
+    if extra or (missing and not report.truncated_by_deadline):
+        raise ValueError(f"Evaluation roster mismatch: {len(missing)} missing, {len(extra)} unexpected")
+    groups: dict[str, list[EvalCaseResult]] = {}
+    excluded: dict[str, int] = {}
+    for case in panel.cases:
+        if not case.eligible:
+            excluded[case.domain] = excluded.get(case.domain, 0) + 1
+            continue
+        row = actual.get(case.case_id)
+        if row is None:
+            continue
+        if (case.group_id, case.domain, case.context_budget) != (row.group_id, row.domain, row.context_budget):
+            raise ValueError(f"Evaluation roster metadata mismatch on {case.case_id}")
+        groups.setdefault(case.domain, []).append(row)
+    if not report.truncated_by_deadline and report.domains != {
+        dom: summarize_domain(dom, groups.get(dom, ()), excluded.get(dom, 0))
+        for dom in groups.keys() | excluded.keys()
+    }:
+        raise ValueError("Evaluation roster and domain summaries disagree")
+
+
 def _pair_cases_by_cell(
     parent: StageEvalReport,
     child: StageEvalReport,
@@ -788,6 +831,9 @@ def _pair_cases_by_cell(
     c_map = _index_cases_strict(child.cases)
     if p_map.keys() != c_map.keys():
         raise ValueError("Parent and child scored different eligible subsets")
+    for report in (parent, child):
+        if not report.truncated_by_deadline and sum(dm.eligible for dm in report.domains.values()) != len(report.cases):
+            raise ValueError("Evaluation roster disagrees with eligible case count")
     shared_ids = sorted(p_map)
     if not shared_ids:
         return {}

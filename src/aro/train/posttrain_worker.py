@@ -31,6 +31,7 @@ from aro.data.chat_format import (
     IM_END_ID,
     V5_SPECIAL_TOKENS,
     ChatTurn,
+    encode_literal,
     parse_assistant_turn_ids,
     render_generation_prefix,
 )
@@ -44,6 +45,7 @@ from aro.data.posttrain_data import (
     verify_build_with_sha,
     verify_exclusion_payload,
 )
+from aro.data.posttrain_preferences import preference_panel
 from aro.data.posttrain_tasks import (
     make_code,
     make_compositional_chat,
@@ -102,7 +104,9 @@ from aro.train.posttrain_eval import (
     evaluate_stage,
     is_tools_chain_ok,
     promotion_report,
+    score_preference_case,
     summarize_domain,
+    validate_eval_roster,
 )
 from aro.train.posttrain_losses import PairLossConfig, PolicyLossConfig, masked_nll
 from aro.train.posttrain_rewards import (
@@ -129,6 +133,7 @@ from aro.train.posttrain_runner import (
     run_stage,
     step_update,
     train_online,
+    verify_reference_cache,
 )
 from aro.train.posttrain_sandbox import (
     ModalSandboxBackend,
@@ -345,6 +350,9 @@ def _validate_parent_and_build(
     build_dir = _resolve_path(str(build_rel), data_root)
     # Fast digest + publication receipt check on workers (structural masks verified at immutable publication!).
     manifest, manifest_sha = verify_build_with_sha(build_dir, require_complete=True, verify_masks=False)
+    width = payload.get("pref_slot_positions")
+    if width is not None and manifest.pref_pairs and int(str(width)) != manifest.pref_slot_len:
+        raise ValueError(f"pref_slot_positions={width} != release width {manifest.pref_slot_len}")
     if manifest.is_fixture and not payload.get("allow_fixture"):
         raise ValueError(f"Refusing fixture build {manifest.build_id!r} without allow_fixture=True")
     if tok_sha and manifest.tokenizer_sha256 != tok_sha:
@@ -371,9 +379,13 @@ def _merge_dpo_ref_shards(
     r_cnts = [0] * pref_pairs
     for item in gathered:
         if item is None:
-            continue
+            raise ValueError("Missing DPO reference shard")
         idxs, cs, cc, rs, rc = item
+        if not len(idxs) == len(cs) == len(cc) == len(rs) == len(rc):
+            raise ValueError("Mismatched DPO shard lengths")
         for j, pair_idx in enumerate(idxs):
+            if not 0 <= pair_idx < pref_pairs or c_cnts[pair_idx] or cc[j] <= 0:
+                raise ValueError(f"Invalid or duplicate DPO row {pair_idx}")
             c_sums[pair_idx] = cs[j]
             c_cnts[pair_idx] = cc[j]
             r_sums[pair_idx] = rs[j]
@@ -387,6 +399,42 @@ def _merge_dpo_ref_shards(
     )
 
 
+def _load_dpo_cache(
+    path: Path,
+    header: ReferenceCacheHeader,
+    manifest: PostTrainManifest,
+    build_dir: Path,
+) -> ReferenceScoreCache:
+    raw = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
+    if raw.get("header") != asdict(header):
+        raise ValueError("Stale DPO reference header or reduction")
+
+    def _values(key: str) -> list[object]:
+        values = raw.get(key)
+        if not isinstance(values, list) or len(cast("list[object]", values)) != manifest.pref_pairs:
+            raise ValueError(f"Invalid DPO cache cardinality for {key}")
+        return cast("list[object]", values)
+
+    cache = ReferenceScoreCache(
+        header=header,
+        chosen_sums=tuple(float(str(x)) for x in _values("chosen_sums")),
+        chosen_counts=tuple(int(str(x)) for x in _values("chosen_counts")),
+        rejected_sums=tuple(float(str(x)) for x in _values("rejected_sums")),
+        rejected_counts=tuple(int(str(x)) for x in _values("rejected_counts")),
+    )
+    verify_reference_cache(cache, header)
+    if cache.digest() != raw.get("sha256"):
+        raise ValueError("Corrupt DPO cache digest")
+    for start in range(0, manifest.pref_pairs, 256):
+        end = min(start + 256, manifest.pref_pairs)
+        _, _, cm, rm = read_pref_rows(build_dir, range(start, end), slot_len=manifest.pref_slot_len)
+        if not torch.equal(cm.sum(-1), torch.tensor(cache.chosen_counts[start:end])) or not torch.equal(
+            rm.sum(-1), torch.tensor(cache.rejected_counts[start:end])
+        ):
+            raise ValueError("DPO reference counts disagree with packed masks")
+    return cache
+
+
 def _build_or_load_dpo_ref_cache(  # noqa: PLR0913, PLR0914
     model: AROLanguageModel,
     build_dir: Path,
@@ -397,8 +445,13 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913, PLR0914
     attempt_dir: Path,
     ctx: DistributedContext,
     dev: torch.device,
+    micro_pairs: int,
+    local_pairs: int,
 ) -> tuple[ReferenceScoreCache, ReferenceCacheHeader]:
-    pairs_key = f"{manifest.pref_ids_sha256}:{manifest.pref_chosen_mask_sha256}:{manifest.pref_rejected_mask_sha256}"
+    pairs_key = stable_digest((
+        "dpo-v2", chunk_size, micro_pairs, local_pairs, manifest.pref_pairs, manifest.pref_slot_len, manifest.pref_meta_sha256,
+        manifest.pref_ids_sha256, manifest.pref_chosen_mask_sha256, manifest.pref_rejected_mask_sha256,
+    ))
     header = ReferenceCacheHeader(
         sft_sha256=parent_sha256,
         tokenizer_sha256=manifest.tokenizer_sha256,
@@ -406,37 +459,18 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913, PLR0914
     )
     cache_path = attempt_dir / f"dpo_ref_cache_{header.digest()[:12]}.json"
     if cache_path.is_file():
-        raw = cast("dict[str, object]", json.loads(cache_path.read_text(encoding="utf-8")))
-        hdr = cast("dict[str, object]", raw["header"])
-        loaded_hdr = ReferenceCacheHeader(
-            sft_sha256=str(hdr["sft_sha256"]),
-            tokenizer_sha256=str(hdr["tokenizer_sha256"]),
-            pairs_sha256=str(hdr["pairs_sha256"]),
-        )
-        cache = ReferenceScoreCache(
-            header=loaded_hdr,
-            chosen_sums=tuple(float(str(x)) for x in cast("list[object]", raw["chosen_sums"])),
-            chosen_counts=tuple(int(str(x)) for x in cast("list[object]", raw["chosen_counts"])),
-            rejected_sums=tuple(float(str(x)) for x in cast("list[object]", raw["rejected_sums"])),
-            rejected_counts=tuple(int(str(x)) for x in cast("list[object]", raw["rejected_counts"])),
-        )
-        return cache, header
+        return _load_dpo_cache(cache_path, header, manifest, build_dir), header
 
-    # Shard reference scoring across `world_size` ranks (`pair_idx % world_size == rank`) + all_gather!
-    local_indices = [i for i in range(manifest.pref_pairs) if i % ctx.world_size == ctx.rank]
+    # Match the policy microbatch shapes, including short final microbatches.
+    local_indices = [i for i in range(manifest.pref_pairs) if (i // local_pairs) % ctx.world_size == ctx.rank]
     batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
     if local_indices:
         px, py, cm, rm = read_pref_rows(build_dir, local_indices, slot_len=manifest.pref_slot_len)
-        mb_sz = min(4, len(local_indices))
-        batches = [
-            (
-                px[off : off + mb_sz].to(dev),
-                py[off : off + mb_sz].to(dev),
-                cm[off : off + mb_sz].to(dev),
-                rm[off : off + mb_sz].to(dev),
-            )
-            for off in range(0, len(local_indices), mb_sz)
-        ]
+        for start in range(0, len(local_indices), local_pairs):
+            end = min(start + local_pairs, len(local_indices))
+            for off in range(start, end, micro_pairs):
+                rows = slice(off, min(off + micro_pairs, end))
+                batches.append((px[rows].to(dev), py[rows].to(dev), cm[rows].to(dev), rm[rows].to(dev)))
     local_cache = build_reference_score_cache(model, batches, header, chunk_size=chunk_size)
     if ctx.world_size > 1 and dist.is_initialized():
         local_pack = (
@@ -454,8 +488,9 @@ def _build_or_load_dpo_ref_cache(  # noqa: PLR0913, PLR0914
     else:
         cache = local_cache
 
+    verify_reference_cache(cache, header)
     if ctx.is_primary:
-        _ = atomic_write_json(cache_path, asdict(cache))
+        _ = atomic_write_json(cache_path, {**asdict(cache), "sha256": cache.digest()})
     barrier(ctx)
     return cache, header
 
@@ -713,17 +748,6 @@ def _run_pref_stage(  # noqa: PLR0913
 
     ref_cache: ReferenceScoreCache | None = None
     ref_header: ReferenceCacheHeader | None = None
-    if pref_mode in {"dpo", "dpo-mean"}:
-        ref_cache, ref_header = _build_or_load_dpo_ref_cache(
-            model,
-            build_dir,
-            manifest,
-            parent_sha256=parent_sha256,
-            chunk_size=chunk_size,
-            attempt_dir=attempt_dir,
-            ctx=ctx,
-            dev=dev,
-        )
 
     def _batch_fn(step: int, rank: int) -> list[object]:
         px, py, cm, rm, wrapped_idxs = read_pref_batch(
@@ -772,6 +796,20 @@ def _run_pref_stage(  # noqa: PLR0913
         output_root=output_root,
         is_primary=ctx.is_primary,
     ):
+        if pref_mode in {"dpo", "dpo-mean"}:
+            ref_cache, ref_header = _build_or_load_dpo_ref_cache(
+                model,
+                build_dir,
+                manifest,
+                parent_sha256=parent_sha256,
+                chunk_size=chunk_size,
+                attempt_dir=attempt_dir,
+                ctx=ctx,
+                dev=dev,
+                micro_pairs=micro_pairs,
+                local_pairs=local_pairs,
+            )
+
         res = run_stage(
             model,
             run_cfg,
@@ -2257,6 +2295,60 @@ def _score_cached_public_macro(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     return None if (truncated or not accs) else sum(accs) / float(len(accs))
 
 
+def targeted_preference_cases(
+    tok: Tokenizer, split: Literal["dev", "locked"], seed: int, count: int,
+    *, exclusions: frozenset[str] | None = None,
+) -> tuple[EvalCase, ...]:
+    """Freeze the same targeted comparisons for parent screening and candidate evaluation."""
+    cases: list[EvalCase] = []
+    for i, row in enumerate(preference_panel(seed, split, count)):
+        if exclusions is not None and any(
+            normalize_fingerprint(text) not in exclusions for text in (row.prompt, row.chosen, row.rejected)
+        ):
+            raise ValueError("Targeted preference panel was not frozen in this release")
+        prompt = (EOD_ID, *render_generation_prefix(tok, (ChatTurn("user", row.prompt),)))
+        chosen = (*prompt, *encode_literal(tok, row.chosen), IM_END_ID)
+        rejected = (*prompt, *encode_literal(tok, row.rejected), IM_END_ID)
+        if chosen == rejected:
+            raise ValueError("Identical rendered preference branches")
+        cid = f"{split}_pref_v1_{row.kind}_{seed}_{i}"
+        cases.append(EvalCase(
+            cid, cid, "preference", prompt, 0, chosen_ids=chosen, rejected_ids=rejected,
+            private_digest=stable_digest(asdict(row)),
+        ))
+    return tuple(cases)
+
+
+def _screen_preference_parent(  # noqa: PLR0913
+    model: AROLanguageModel, tok: Tokenizer, *, seed: int, count: int, exclusions: frozenset[str],
+    parent_sha: str, attempt_dir: Path, ctx: DistributedContext, dev: torch.device,
+) -> None:
+    cases = targeted_preference_cases(tok, "dev", seed, count, exclusions=exclusions)
+    was_training = model.training
+    try:
+        _ = model.eval()
+        with highest_precision_scope(enabled=True), torch.no_grad():
+            local = [score_preference_case(model, c, dev) for c in cases[ctx.rank::ctx.world_size]]
+    finally:
+        _ = model.train(was_training)
+    rows = local
+    if ctx.world_size > 1:
+        gathered: list[list[EvalCaseResult]] = [[] for _ in range(ctx.world_size)]
+        dist.all_gather_object(gathered, local)
+        rows = [row for shard in gathered for row in shard]
+    passed = sum(row.passed for row in rows)
+    if ctx.is_primary:
+        _ = atomic_write_json(attempt_dir / "preference_parent.json", {
+            "parent_sha256": parent_sha,
+            "cases_sha256": stable_digest([asdict(c) for c in cases]),
+            "cases": [asdict(row) for row in sorted(rows, key=lambda r: r.case_id)],
+            "passed": passed,
+            "eligible": count,
+        })
+    if passed == count:
+        raise ValueError("Preference dev panel is saturated on the parent; no positive gain is possible")
+
+
 def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
@@ -2272,9 +2364,15 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
     grounded_cases: int | None = None,
     require_locked_corpus: bool = False,
     include_expanded: bool = True,
+    targeted_preferences: bool = False,
+    preference_exclusions: frozenset[str] | None = None,
 ) -> tuple[EvalPanel, dict[str, Task], dict[str, ToolWorldState], dict[str, tuple[str, str]]]:
     """Construct split-partitioned dev vs locked eval panels preserving matched short/4K/8K cells."""
     ns_base = LOCKED_EVAL_SEED_OFFSET if panel_kind == "locked" else DEV_EVAL_SEED_OFFSET
+    targeted = (
+        targeted_preference_cases(tok, panel_kind, seed, cases_per_domain, exclusions=preference_exclusions)
+        if targeted_preferences else ()
+    )
     cases: list[EvalCase] = []
     task_map: dict[str, Task] = {}
     world_map: dict[str, ToolWorldState] = {}
@@ -2312,6 +2410,11 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
         if user_txt and normalize_fingerprint(user_txt) in train_prompt_fingerprints:
             contamination += 1
 
+    if targeted and train_prompt_fingerprints:
+        contamination += sum(
+            normalize_fingerprint(row.prompt) in train_prompt_fingerprints
+            for row in preference_panel(seed, panel_kind, cases_per_domain)
+        )
     math_tasks = make_unique_math_panel(ns_base, seed, cases_per_domain, split=panel_kind)
     broad_code_tasks = (
         make_unique_broad_code_panel(ns_base + 500_000, seed, cases_per_domain, split=panel_kind)
@@ -2359,6 +2462,8 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
         )
         c_prompt = (EOD_ID, *render_generation_prefix(tok, (ChatTurn(role="user", content=chat_prompt_str),)))
         pref_task = make_code(ns_base + 400_000 + seed * 10_000 + i, language="python", split=panel_kind)
+        if not targeted:
+            _check_contam(pref_task)
         pref_prompt = (EOD_ID, *render_generation_prefix(tok, pref_task.prompt_turns))
         c_gold = f"```python\n{pref_task.private_key['golden_solution']}```"
         c_bad = f"```python\n{pref_task.private_key['wrong_mutation']}```"
@@ -2393,7 +2498,7 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
                     max_new_tokens=max_new_tokens,
                     private_digest=chat_digest,
                 ),
-                EvalCase(
+                targeted[i] if targeted else EvalCase(
                     case_id=f"{panel_kind}_pref_{seed + i}",
                     group_id=f"{panel_kind}_pref_g_{seed + i}",
                     domain="preference",
@@ -2501,9 +2606,14 @@ def _merge_sharded_eval_reports(  # noqa: PLR0913
     panel_sha256: str | None = None,
 ) -> StageEvalReport:
     """Reassemble rank-sharded `StageEvalReport`s into one exact canonical report matching `full_panel`."""
+    if not shard_reports:
+        raise ValueError("Missing evaluation shards")
+    expected_panel_sha = full_panel.sha256() if panel_sha256 is None else panel_sha256
     all_cases: list[EvalCaseResult] = []
     excluded_by_domain: dict[str, int] = {}
     for rep in shard_reports:
+        if rep.stage != stage or rep.checkpoint_sha256 != checkpoint_sha256 or rep.panel_sha256 != expected_panel_sha:
+            raise ValueError("Evaluation shard belongs to a different stage, checkpoint or panel")
         all_cases.extend(rep.cases)
         for d, dm in rep.domains.items():
             if dm.excluded > 0:
@@ -2519,11 +2629,11 @@ def _merge_sharded_eval_reports(  # noqa: PLR0913
         for dom in all_domains
     }
     primary_rep = shard_reports[0]
-    return StageEvalReport(
+    merged = StageEvalReport(
         stage=stage,
         checkpoint_sha256=checkpoint_sha256,
         panel_id=full_panel.panel_id,
-        panel_sha256=full_panel.sha256() if panel_sha256 is None else panel_sha256,
+        panel_sha256=expected_panel_sha,
         panel_kind=full_panel.panel_kind,
         domains=domain_metrics,
         cases=tuple(all_cases),
@@ -2538,6 +2648,8 @@ def _merge_sharded_eval_reports(  # noqa: PLR0913
         contamination_hits=full_panel.contamination_hits,
         truncated_by_deadline=any(r.truncated_by_deadline for r in shard_reports),
     )
+    validate_eval_roster(full_panel, merged)
+    return merged
 
 
 def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
@@ -2887,6 +2999,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         tokenizer_path=tok_path,
         grounded_cases=grounded_cases,
         require_locked_corpus=require_locked_evidence,
+        targeted_preferences=eval_stage_name == "pref",
+        preference_exclusions=exclusions if build_dir is not None and not allow_fixture else None,
     )
     panel_sha = panel.sha256()
     ref_rep_raw = payload.get("reference_report_path")
@@ -2897,13 +3011,14 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         )
         if ref_report.panel_sha256 != panel_sha:
             raise ValueError("Reference and child reports must come from the exact same frozen panel")
+        validate_eval_roster(panel, ref_report)
     pub_cache_dir = (
         _resolve_path(str(payload["public_eval_cache_dir"]), data_root)
         if payload.get("public_eval_cache_dir")
         else PUBLIC_EVAL_CACHE_DIR
     )
 
-    def _run_eval_for(
+    def _run_eval_for(  # noqa: PLR0915
         mdl: AROLanguageModel,
         ckpt_sha: str,
         pub_macro_override: float | None,
@@ -3034,14 +3149,18 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             )
             gathered: list[StageEvalReport | None] = [None] * ctx.world_size
             dist.all_gather_object(gathered, local_rep)
+            if None in gathered:
+                raise ValueError("Missing evaluation shard")
             rep = _merge_sharded_eval_reports(
                 panel,
                 eval_stage_name,
                 ckpt_sha,
-                [r for r in gathered if r is not None],
+                cast("list[StageEvalReport]", gathered),
                 pub_macro,
                 panel_sha256=panel_sha,
             )
+        if not distributed:
+            validate_eval_roster(panel, rep)
         if chat_transcripts_out is not None:
             chat_transcripts_out.extend(
                 _collect_ordered_chat_transcripts(panel, local_chat_transcripts, ctx, distributed=distributed)
@@ -3121,6 +3240,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 and cand_cached.panel_sha256 == panel_sha
                 and not cand_cached.truncated_by_deadline
             ):
+                validate_eval_roster(panel, cand_cached)
                 cached_rep = cand_cached
         hit = cached_rep is not None
         if ctx.world_size > 1 and dist.is_initialized():
@@ -3297,6 +3417,18 @@ def run_worker_payload(  # noqa: PLR0912, PLR0914, PLR0915
         elif stage_str == "pref":
             if build_dir is None or manifest is None:
                 raise ValueError("Preference stage requires build_relpath")
+            if not manifest.is_fixture and resume_from is None:
+                if tok_path is None:
+                    raise ValueError("Preference parent screening requires tokenizer_path")
+                seed = int(str(payload.get("seed", 42)))
+                count = int(str(payload.get("pref_dev_cases", 128)))
+                exclusions = _load_build_exclusions(
+                    build_dir, manifest=manifest, expected_seed=seed, min_cases_per_domain=count
+                )
+                _screen_preference_parent(
+                    model, load_verified_tokenizer(tok_path), seed=seed, count=count, exclusions=exclusions,
+                    parent_sha=parent_sha, attempt_dir=attempt_dir, ctx=ctx, dev=dev,
+                )
             result = _run_pref_stage(
                 model,
                 payload,

@@ -3487,3 +3487,29 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
         assert pref_ev["reference_checkpoint"] is None
         assert pref_ev["reference_sha256"] is None
         assert pref_ev["require_reference_report"] is False
+
+
+def test_preference_width_admission(tmp_path: Path) -> None:
+    """Only the physical width of the published slot may be costed and dispatched."""
+    for width in (0, -1, 4096):
+        with pytest.raises(ValueError, match="pref_slot_positions"):
+            _ = _spec(stage="pref", pref_slot_positions=width)
+    probe = _StubReleaseProbe(tmp_path)
+    release = probe.inspect_release("pt_cd2_v4")
+    assert release is not None
+    with pytest.raises(ValueError, match="targeted preference mixture"):
+        mp_mod._qualify_release_capacity(  # pyright: ignore[reportPrivateUsage]
+            _spec(stage="pref", targeted_preferences=True, pref_pairs=2048),
+            (ScheduledJob("pref", "pref"),),
+            replace(release.manifest, pref_pairs=2048),
+            probe=probe,
+            release_rel="pt_cd2_v4",
+        )
+    with pytest.raises(ValueError, match="pref_slot_positions"):
+        mp_mod._qualify_release_capacity(  # pyright: ignore[reportPrivateUsage]
+            _spec(stage="pref", pref_slot_positions=1024),
+            (ScheduledJob("pref", "pref"),),
+            release.manifest,
+            probe=probe,
+            release_rel="pt_cd2_v4",
+        )

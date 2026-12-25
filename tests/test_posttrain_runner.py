@@ -7,7 +7,7 @@ import math
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -36,6 +36,9 @@ from aro.train.posttrain_runner import (
     verify_reference_cache,
 )
 from aro.train.posttrain_state import resume_boundary
+
+if TYPE_CHECKING:
+    from aro.train.posttrain_losses import PrefLossMode
 
 
 def _tiny_model(seed: int = 19) -> AROLanguageModel:
@@ -1141,3 +1144,28 @@ def test_rl_telemetry_honest_loss_domain_stats_and_cumulative_skips(tmp_path: Pa
     assert rows[1]["nonzero_adv_tokens"] == 0
     ds1 = cast("dict[str, dict[str, object]]", rows[1]["domain_stats"])
     assert ds1["code"]["all_one"] == 2
+
+
+@pytest.mark.parametrize("mode", ["dpo", "dpo-mean"])
+def test_unchanged_dpo_reference_is_an_exact_tie(tmp_path: Path, mode: PrefLossMode) -> None:
+    """Match cached reductions on uneven FP32 responses, including shuffled rows."""
+    model = _tiny_model()
+    x = torch.randint(3, 48, (8, 32))
+    x[:, (0, 16)] = 0
+    y = x.roll(-1, 1)
+    cm = torch.zeros_like(x, dtype=torch.bool)
+    rm = torch.zeros_like(cm)
+    cm[:, 2:15] = True
+    rm[:, 18:28] = True
+    header = ReferenceCacheHeader("model", "tok", "pairs")
+    cache = build_reference_score_cache(model, [(x, y, cm, rm)], header)
+    order = [4, 0, 5, 3, 2, 7, 6, 1]
+    res = run_stage(
+        model, StageRunConfig(stage="pref", total_steps=1, peak_lr=1e-5, pair_cfg=PairLossConfig(mode=mode, anchor_lambda=0)),
+        DistributedContext(), lambda _s, _r: [(x[order], y[order], cm[order], rm[order], order)],
+        attempt_dir=tmp_path, ref_cache=cache, expected_ref_header=header,
+    )
+    assert res.final_loss == pytest.approx(math.log(2), abs=1e-13)
+    row = cast("dict[str, dict[str, float]]", json.loads((tmp_path / "telemetry.jsonl").read_text(encoding="utf-8")))
+    assert row["metrics"]["win_rate"] == pytest.approx(0.0, abs=0)
+    assert row["metrics"]["margin"] == pytest.approx(0.0, abs=0)

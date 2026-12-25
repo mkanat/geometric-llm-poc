@@ -2501,6 +2501,18 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         f"Units count is {units}",
         f"Latency is {latency} ms",
     ]
+
+    def grouped_facts(count: int) -> list[str]:
+        """Fit all the facts into the requested number of items or sentences."""
+        if count == 5:
+            return fact_clauses
+        totals = f"Unit count is {units} and latency is {latency} ms"
+        if count == 4:
+            return [*fact_clauses[:3], totals]
+        if count == 3:
+            return [fact_clauses[0], f"{owner} owns {subject} in zone {region}", totals]
+        return [f"{subject} in zone {region} is owned by {owner} and has status {req_word}", totals]
+
     facts_block = (
         f"Facts:\n"
         f"- Subject: {subject}\n"
@@ -2520,7 +2532,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     if family_name == "train_header_bullets":
         n_items = rng.randint(2, 5)
         marker = rng.choice(("- ", "* ", "+ ", "• "))
-        chosen_clauses = fact_clauses[:n_items]
+        chosen_clauses = grouped_facts(n_items)
         body_lines = _format_list_lines("bullet", chosen_clauses, bullet_prefix=marker)
         golden = "\n".join([header, *body_lines])
         prompt_text = (
@@ -2543,7 +2555,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         }
     elif family_name == "train_header_numbered":
         n_items = rng.randint(2, 5)
-        chosen_clauses = fact_clauses[:n_items]
+        chosen_clauses = grouped_facts(n_items)
         body_lines = _format_list_lines("numbered", chosen_clauses)
         golden = "\n".join([header, *body_lines])
         prompt_text = (
@@ -2646,7 +2658,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     elif family_name == "train_bare_bullets":
         n_items = rng.randint(2, 5)
         marker = rng.choice(("- ", "* ", "+ ", "• "))
-        chosen_clauses = fact_clauses[:n_items]
+        chosen_clauses = grouped_facts(n_items)
         golden = "\n".join(_format_list_lines("bullet", chosen_clauses, bullet_prefix=marker))
         prompt_text = (
             f"{facts_block}\n\n"
@@ -2666,7 +2678,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         }
     elif family_name == "train_single_para_2_3":
         n_sents = rng.randint(2, 3)
-        chosen_clauses = fact_clauses[:n_sents]
+        chosen_clauses = grouped_facts(n_sents)
         sents = [f"{c}." for c in chosen_clauses]
         golden = " ".join(sents)
         prompt_text = (
@@ -2688,7 +2700,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         new_forb = rng.choice([w for w in _CHAT_FORBIDDEN_WORDS if w != forb_word])
         src_style, dst_style = rng.choice(_TRAIN_REVISION_PAIRS)
         has_header = bool(rng.getrandbits(1))
-        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_items - 1)]
+        chosen_clauses = grouped_facts(n_items)
         src_lines = (
             _format_list_lines("numbered", chosen_clauses)
             if src_style == "numbered"
@@ -2955,12 +2967,14 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             "forbidden_words": [forb_word, new_forb],
         }
 
-    # Require every key supplied fact value that appears in the golden answer (subject, owner, zone, numbers).
+    # Training rewrites must cover the input even if a reference drops a fact. KV tasks
+    # request a subset of fields. Preserve the historical dev and locked rubrics.
+    require_all = split == "train" and constraints.get("list_kind") != "kv"
     constraints["must_contain_facts"] = list(
         dict.fromkeys(
             val
             for val in (subject, owner, region, str(units), str(latency))
-            if re.search(rf"(?i)(?<!\w){re.escape(val)}(?!\w)", golden) is not None
+            if require_all or re.search(rf"(?i)(?<!\w){re.escape(val)}(?!\w)", golden) is not None
         )
     )
 
@@ -3839,26 +3853,52 @@ _IF_FRAMINGS: tuple[str, ...] = (
     "reference summary",
     "onboarding sheet",
     "practical overview",
-    "operations checklist",
+    "operations note",
     "staff handout",
     "seasonal bulletin",
     "coordinator note",
-    "quick start guide",
+    "quick reference",
     "training brief",
     "dispatch summary",
     "team primer",
     "maintenance note",
 )
-_IF_FOCUSES: tuple[str, ...] = (
-    "daily routines",
-    "preventive upkeep",
-    "safety checks",
-    "seasonal handoffs",
-    "quality verification",
-    "common troubleshooting",
-    "equipment care",
-    "team coordination",
-)
+# Both variants must stand alone for the two-response constraint. Keep commas
+# out of the templates so the no-comma variant remains grammatical.
+_IF_FOCUS_ACTIONS: dict[str, tuple[str, str]] = {
+    "daily routines": (
+        "Check each morning whether {problem} and if so {correction}.",
+        "Add a daily reminder to {correction} if {problem}.",
+    ),
+    "preventive checks": (
+        "Check whether {problem} before you begin and if so {correction}.",
+        "Make it a standing rule to {correction} if {problem}.",
+    ),
+    "incident reporting": (
+        "If {problem} then {correction} and log the incident with the shift lead.",
+        "Notify the coordinator and {correction} whenever {problem}.",
+    ),
+    "seasonal handoffs": (
+        "At the seasonal handoff tell the incoming team to {correction} if {problem}.",
+        "Give the next season's lead written instructions to {correction} if {problem}.",
+    ),
+    "quality verification": (
+        "Check for this defect before signing off and {correction} if {problem}.",
+        "Withhold signoff and {correction} if {problem}.",
+    ),
+    "common troubleshooting": (
+        "If {problem} then {correction}.",
+        "The first step when {problem} is to {correction}.",
+    ),
+    "follow-up checks": (
+        "If {problem} then {correction} and schedule a follow-up check.",
+        "Ask the lead to {correction} if {problem} and record the result in the follow-up log.",
+    ),
+    "team coordination": (
+        "Assign one person to check whether {problem} and another to {correction} if needed.",
+        "Have the shift lead alert the team and delegate someone to {correction} if {problem}.",
+    ),
+}
 _IF_SECTION_MARKERS: tuple[str, ...] = ("Section", "SECTION", "Part", "PART", "Step", "Stage", "Phase", "Module")
 _IF_POSTSCRIPT_MARKERS: tuple[str, ...] = ("P.S.", "P.P.S")
 _IF_STOPWORDS: frozenset[str] = frozenset(
@@ -3906,6 +3946,8 @@ class _IFContext:
 @dataclass(frozen=True, slots=True)
 class _IFTopic:
     topic_id: str
+    problem: str
+    correction: str
     subject: str
     noun_phrase: str
     sentences: tuple[str, ...]
@@ -3918,6 +3960,8 @@ class _IFTopic:
 _IF_TOPICS: tuple[_IFTopic, ...] = (
     _IFTopic(
         topic_id="botanical_garden",
+        problem="a bed stays dry after watering",
+        correction="check its drip line for blocked emitters",
         subject="maintaining a neighborhood botanical garden",
         noun_phrase="neighborhood botanical garden",
         sentences=(
@@ -3974,6 +4018,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="bike_share",
+        problem="a brake lever touches the handlebar",
+        correction="remove the bike from service for a brake inspection",
         subject="servicing a municipal bike share fleet",
         noun_phrase="municipal bike share fleet",
         sentences=(
@@ -4030,6 +4076,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="sourdough_schedule",
+        problem="the starter has not risen by Saturday morning",
+        correction="delay mixing and move the planned Sunday bake back accordingly",
         subject="planning a weekend sourdough baking schedule",
         noun_phrase="weekend sourdough baking schedule",
         sentences=(
@@ -4086,6 +4134,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="tidepool_notes",
+        problem="waves reach the return path",
+        correction="end the outing and move to higher ground",
         subject="observing coastal tidepools safely at low tide",
         noun_phrase="coastal tidepool field outing",
         sentences=(
@@ -4142,6 +4192,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="backyard_telescope",
+        problem="a centered target disappears at higher magnification",
+        correction="return to the low power eyepiece and recenter the target",
         subject="setting up a backyard refractor telescope",
         noun_phrase="backyard refractor telescope setup",
         sentences=(
@@ -4198,6 +4250,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="library_book_repair",
+        problem="a page tears at the binding",
+        correction="set the book aside for a conservator",
         subject="running a public library book repair workshop",
         noun_phrase="public library book repair workshop",
         sentences=(
@@ -4254,6 +4308,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="rainwater_cistern",
+        problem="the inlet screen is clogged",
+        correction="clear the screen before the next rainfall",
         subject="installing a residential rainwater harvesting cistern",
         noun_phrase="residential rainwater harvesting cistern",
         sentences=(
@@ -4310,6 +4366,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="acoustic_guitar",
+        problem="open strings buzz after tuning",
+        correction="check the string seating at the nut and bridge",
         subject="performing a basic acoustic guitar setup",
         noun_phrase="basic acoustic guitar setup",
         sentences=(
@@ -4366,6 +4424,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="winter_trail",
+        problem="a spare layer gets wet in the pack",
+        correction="replace it with a dry layer in a waterproof bag before leaving",
         subject="packing safely for a winter day hike",
         noun_phrase="winter day hike preparation",
         sentences=(
@@ -4422,6 +4482,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="tool_coop",
+        problem="a returned tool has a cracked handle",
+        correction="mark it unavailable until repaired",
         subject="organizing a neighborhood tool lending library",
         noun_phrase="neighborhood tool lending library",
         sentences=(
@@ -4478,6 +4540,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="solar_microgrid",
+        problem="the battery monitor loses its connection",
+        correction="ask the site technician to verify the readings before resuming dispatch",
         subject="operating a small community solar battery microgrid",
         noun_phrase="community solar battery microgrid",
         sentences=(
@@ -4534,6 +4598,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="indoor_herbs",
+        problem="water collects in the saucer",
+        correction="empty the saucer and check the drainage holes",
         subject="growing culinary herbs on a sunny windowsill",
         noun_phrase="windowsill culinary herb garden",
         sentences=(
@@ -4590,6 +4656,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="kiln_firing",
+        problem="a shelf has a visible crack",
+        correction="set it aside for inspection before loading the kiln",
         subject="loading and firing a studio ceramics kiln",
         noun_phrase="studio ceramics kiln firing",
         sentences=(
@@ -4646,6 +4714,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="weather_station",
+        problem="rainfall totals stay at zero during rain",
+        correction="inspect the rain gauge inlet for debris",
         subject="calibrating a backyard amateur weather station",
         noun_phrase="backyard amateur weather station",
         sentences=(
@@ -4702,6 +4772,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="ferry_etiquette",
+        problem="the boarding line blocks the exit",
+        correction="move the line behind the marked waiting area",
         subject="boarding a regional commuter ferry smoothly",
         noun_phrase="regional commuter ferry crossing",
         sentences=(
@@ -4758,6 +4830,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="seed_archive",
+        problem="a packet lacks a collection date",
+        correction="check the original field log before adding the packet to the archive",
         subject="cataloging a community heirloom seed archive",
         noun_phrase="community heirloom seed archive",
         sentences=(
@@ -4814,6 +4888,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="canoe_restoration",
+        problem="the canvas wrinkles over a rib",
+        correction="check the rib alignment before fastening the canvas",
         subject="restoring a classic wood and canvas canoe",
         noun_phrase="wood and canvas canoe restoration",
         sentences=(
@@ -4870,6 +4946,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="beeswax_candles",
+        problem="a taper develops a ridge",
+        correction="check the dip depth and cooling interval before the next coat",
         subject="making hand dipped beeswax taper candles",
         noun_phrase="hand dipped beeswax taper candle craft",
         sentences=(
@@ -4926,6 +5004,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="train_timetable",
+        problem="a revised arrival misses the connecting train",
+        correction="flag the transfer for the scheduling team before publication",
         subject="coordinating a regional commuter rail timetable",
         noun_phrase="regional commuter rail timetable",
         sentences=(
@@ -4982,6 +5062,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
     ),
     _IFTopic(
         topic_id="civic_composting",
+        problem="a bin contains plastic packaging",
+        correction="separate the packaging before turning the pile",
         subject="managing a neighborhood drop off composting hub",
         noun_phrase="neighborhood drop off composting hub",
         sentences=(
@@ -5050,8 +5132,8 @@ def _pick_present_keywords(response: str, rng: random.Random, count: int) -> lis
     words = list(
         dict.fromkeys(
             m.group(0).lower()
-            for m in ASCII_WORD_RE.finditer(response)
-            if len(m.group(0)) >= 5 and m.group(0).lower() not in _IF_STOPWORDS
+            for m in re.finditer(r"\b[A-Za-z]{5,}\b", response)
+            if m.group(0).lower() not in _IF_STOPWORDS
         )
     )
     return rng.sample(words, min(count, len(words)))
@@ -5065,28 +5147,24 @@ def _sample_if_context(rng: random.Random) -> _IFContext:
         audience=rng.choice(_IF_AUDIENCES),
         season=rng.choice(_IF_SEASONS),
         framing=rng.choice(_IF_FRAMINGS),
-        focus=rng.choice(_IF_FOCUSES),
+        focus=rng.choice(tuple(_IF_FOCUS_ACTIONS)),
     )
+
+
+def _if_action(topic: _IFTopic, ctx: _IFContext, *, alternate: bool = False) -> str:
+    """Give an actionable response to the requested focus even in a one-sentence answer."""
+    return _IF_FOCUS_ACTIONS[ctx.focus][int(alternate)].format(problem=topic.problem, correction=topic.correction)
 
 
 def _if_topic_sentences(topic: _IFTopic, ctx: _IFContext, rng: random.Random) -> list[str]:
-    """Return 32 distinct, zero-comma, 100% single-topic sentences anchored to `topic` and `ctx`."""
-    lead_a = (
-        f"This {ctx.framing} prepares {ctx.audience} at {ctx.org} in {ctx.city} for "
-        f"{topic.subject} with emphasis on {ctx.focus} during {ctx.season}."
-    )
-    lead_b = (
-        f"Teams supporting the {topic.noun_phrase} for {ctx.org} review {ctx.focus} milestones "
-        f"throughout {ctx.season} so {ctx.audience} in {ctx.city} follow consistent practices."
-    )
+    """Start with the requested intervention before adding background facts."""
     body_pool = [*topic.sentences, *topic.alt_sentences, *topic.deep_sentences]
     rng.shuffle(body_pool)
-    mid = min(14, len(body_pool))
-    return [lead_a, *body_pool[:mid], lead_b, *body_pool[mid:]]
+    return [_if_action(topic, ctx), *body_pool]
 
 
 def _if_topic_placeholders(topic: _IFTopic, ctx: _IFContext, rng: random.Random) -> list[str]:
-    """Return 12 coherent, single-topic placeholder lines for `topic` and `ctx`."""
+    """Start the fillable template with a concrete check and an accountable lead."""
     extras = [
         f"Coordinate {ctx.season} plans for the {topic.noun_phrase} at {ctx.org} with [lead_contact].",
         f"File {ctx.city} audit logs covering {ctx.focus} for the {topic.noun_phrase} under [record_id].",
@@ -5096,7 +5174,7 @@ def _if_topic_placeholders(topic: _IFTopic, ctx: _IFContext, rng: random.Random)
     ]
     pool = [*topic.placeholders, *extras]
     rng.shuffle(pool)
-    return pool
+    return [f"[lead_name]: {_if_action(topic, ctx)}", *pool]
 
 
 def _if_prompt_opening(
@@ -5359,7 +5437,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                 n_a = rng.randint(13, 15)
                 n_b = rng.randint(14, 15)
             part_a = " ".join(sents[:n_a])
-            part_b = " ".join(sents[n_a : n_a + n_b])
+            part_b = " ".join([_if_action(topic, ctx, alternate=True), *sents[n_a : n_a + n_b - 1]])
             response = f"{part_a}\n******\n{part_b}"
             instructions.append(
                 f"{opening} Provide two distinct responses separated by six asterisks `******` on its own line."
@@ -5515,11 +5593,8 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             instructions.insert(0, f"{opening} Do not use any of the forbidden words {forb_txt}.")
             checks.insert(0, ("keywords:forbidden_words", {"forbidden_words": list(forb)}))
         elif sub == 2:
-            kw = _pick_present_keywords(response, rng, 1)[0]
+            candidates = _pick_present_keywords(response, rng, 16)
             use_at_least = bool(rng.getrandbits(1))
-            if use_at_least:
-                extra_sent = f"Careful attention to {kw} makes {topic.subject} smoother during {ctx.season}."
-                response = f"{response} {extra_sent}"
             if add_combo:
                 response = _maybe_append_if_combos(
                     rng,
@@ -5528,13 +5603,18 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                     checks,
                     allow_word_bound=True,
                 )
-            cnt = len(re.findall(re.escape(kw), response, re.IGNORECASE))
             if use_at_least:
-                target_f = max(2, cnt)
-                instructions.insert(0, f'{opening} Use the word "{kw}" at least {target_f} times.')
+                # Derive the request from naturally occurring whole words in the final answer.
+                words = re.findall(r"\b[A-Za-z]{5,}\b", response.lower())
+                kw = max(candidates, key=words.count)
+                target_f = words.count(kw)
+                bound = "once" if target_f == 1 else f"{target_f} times"
+                instructions.insert(0, f'{opening} Use the word "{kw}" at least {bound}.')
                 checks.insert(0, ("keywords:frequency", {"keyword": kw, "frequency": target_f, "relation": "at least"}))
             else:
-                target_f = cnt + rng.randint(1, 2)
+                # Satisfy both the whole-word request and the benchmark's substring check.
+                kw = candidates[0]
+                target_f = response.lower().count(kw) + rng.randint(1, 2)
                 instructions.insert(0, f'{opening} Use the word "{kw}" less than {target_f} times.')
                 checks.insert(0, ("keywords:frequency", {"keyword": kw, "frequency": target_f, "relation": "less than"}))
         elif sub == 3:
@@ -5822,11 +5902,12 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
         payload["audience"] = ctx.audience
         payload["season"] = ctx.season
         payload["focus"] = ctx.focus
+        payload["recommended_action"] = _if_action(topic, ctx)
         if tier == "medium":
-            payload["operational_notes"] = list(sents[:12])
+            payload["operational_notes"] = list(sents[1:13])
         elif tier == "long":
-            payload["operational_notes"] = list(sents[:14])
-            payload["seasonal_checks"] = list(sents[14:24])
+            payload["operational_notes"] = list(sents[1:15])
+            payload["seasonal_checks"] = list(sents[15:25])
         fenced = bool(rng.getrandbits(1))
         raw_json = json.dumps(payload, indent=2)
         if add_combo and rng.random() < 0.45:
@@ -5997,6 +6078,8 @@ def make_verified_if(
         prompt, response, checks, canon, max_toks, topic_id = _build_verified_if_sample(chosen_cat, rng)
         if _split_bucket(canon) == split:
             break
+    else:
+        raise RuntimeError(f"No verified IF example routed to {split} for seed={seed}")
 
     for iid, kw in checks:
         if not response.strip() or not check_ifeval_instruction(response, iid, kw):  # pragma: no cover - invariant verified by construction
@@ -8607,10 +8690,13 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             ret_code = "    return max(vals) if vals else 0\n"
         prose = (
             f"Write a Python function `{fn_name}({sig_args}) -> int` that splits `{param}` on `{item_sep}`, "
-            f"parses each `key{kv_sep}value` token (stripping surrounding spaces and skipping tokens without `{kv_sep}`), "
+            f"parses each `key{kv_sep}value` token (strip spaces and skip missing separators or values rejected by `int`), "
             f"keeps integer values satisfying `value {cmp_op} {thresh}`, and {agg_desc}."
         )
-        doc = f"Split {param} by '{item_sep}', parse key{kv_sep}int pairs with value {cmp_op} {thresh}, and {agg_desc}."
+        doc = (
+            f"Split {param} by '{item_sep}', skipping missing '{kv_sep}' separators and values rejected by int. "
+            f"Keep key{kv_sep}int pairs with value {cmp_op} {thresh}. The function {agg_desc}."
+        )
         golden = (
             f"def {fn_name}({sig_args}) -> int:\n"
             f"{init_code}"
@@ -8619,22 +8705,18 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             f"        if {kv_sep!r} not in part:\n"
             "            continue\n"
             f"        _, val_s = part.split({kv_sep!r}, 1)\n"
-            "        val = int(val_s.strip())\n"
+            "        try:\n"
+            "            val = int(val_s.strip())\n"
+            "        except ValueError:\n"
+            "            continue\n"
             f"        if val {cmp_op} {thresh}:\n"
             f"{upd_code}"
             f"{ret_code}"
         )
 
-        def _f2(s: str) -> int:
-            vals: list[int] = []
-            for part in s.split(item_sep):
-                p = part.strip()
-                if kv_sep in p:
-                    _, vs = p.split(kv_sep, 1)
-                    v = int(vs.strip())
-                    ok = (v >= thresh) if cmp_op == ">=" else ((v > thresh) if cmp_op == ">" else (v <= thresh))
-                    if ok:
-                        vals.append(v)
+        def _aggregate_values(*numbers: int) -> int:
+            # The oracle receives known numeric inputs, independent of the generated parser.
+            vals = [v for v in numbers if {">=": v >= thresh, ">": v > thresh, "<=": v <= thresh}[cmp_op]]
             if agg == "sum":
                 return sum(v * mult for v in vals)
             if agg == "count":
@@ -8642,9 +8724,14 @@ def _build_contract_code_family_a(  # noqa: PLR0912, PLR0914, PLR0915
             return max(vals) if vals else 0
 
         s1 = f"a{kv_sep}{thresh}{item_sep} b{kv_sep}{thresh - 3}{item_sep} c{kv_sep}{thresh + 7}"
-        s2 = f"x{kv_sep}{thresh + 1}{item_sep} badtoken{item_sep} y{kv_sep}{thresh - 1}"
-        s3 = f"only{kv_sep}{thresh + 4}"
-        cases = [_jcase([s], _f2(s)) for s in ("", s1, s2, s3)]
+        s2 = f"x{kv_sep}{thresh + 1}{item_sep} badtoken{item_sep} z{kv_sep}word{item_sep} y{kv_sep}{thresh - 1}"
+        s3 = f"empty{kv_sep}{item_sep} a{kv_sep} +9 {item_sep} b{kv_sep} -17{item_sep} c{kv_sep}3.5"
+        cases = [
+            _jcase([""], 0),
+            _jcase([s1], _aggregate_values(thresh, thresh - 3, thresh + 7)),
+            _jcase([s2], _aggregate_values(thresh + 1, thresh - 1)),
+            _jcase([s3], _aggregate_values(9, -17)),
+        ]
         return "kv_string_parse", fn_name, "", sig_args, "int", prose, doc, golden, cases, _contract_canon(2, fn_name, sig_args, prose)
 
     if fam == 3:
@@ -9502,6 +9589,8 @@ def make_contract_code(  # noqa: PLR0914
         ) = (_build_contract_code_family_a if fam < 7 else _build_contract_code_family_b)(fam, rng)
         if _split_bucket(canon) == split:
             break
+    else:
+        raise RuntimeError(f"No contract code example routed to {split} for seed={seed}")
 
     prompt = _format_contract_prompt(
         chosen_style,

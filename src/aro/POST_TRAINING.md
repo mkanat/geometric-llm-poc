@@ -204,6 +204,8 @@ Use the walkthrough for the stage under review alongside the corresponding skill
 
 ### Supervised fine-tuning (`$sft-review`)
 
+See the [v5 corpus audit and rebuild checks](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) before reusing a data release or treating B01 capability results as independent post-SFT evidence. A new build needs a fresh ID and the current SFT build policy.
+
 Paths below are relative to the repository root. They are starting points for the ARO pipeline. Verify against the revision under review. The historical reports illustrate diagnostic methods and do not establish current defects.
 
 1. **Resolve the experiment.** Read applicable instructions, including `src/aro/AGENTS.md` for ARO work. Compare `configs/posttrain/` with `src/aro/train/posttrain_config.py`, the launch payload and `_run_sft_stage` in `src/aro/train/posttrain_worker.py`. Trace parent, manifest, tokenizer, world size, step plan, long-bucket share, fixture wrapping, segment limits and resume state.

@@ -25,7 +25,7 @@ import unicodedata
 from array import array
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
@@ -79,6 +79,7 @@ from aro.data.posttrain_preferences import (
     preference_panel,
     verify_contract_contrasts,
 )
+from aro.data.posttrain_quality import sft_rejection
 from aro.data.posttrain_sources import (
     POSTTRAIN_SOURCES,
     QuarantineCounter,
@@ -160,6 +161,8 @@ type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
 
 # Modal 4 physical CPU cores ($0.04716/core-h) + 16 GiB RAM ($0.007992/GiB-h).
 CPU_USD_PER_HOUR = 0.316512
+# Bump whenever changing the examples admitted by a build with the same config and seed.
+_SFT_BUILD_POLICY = "assistant-prefix-and-quality-v1"
 MIN_PRODUCTION_UTILIZATION = 0.90
 DEFAULT_V5_FIREWALL_RELPATH = "scaling_v5/sota_v5_21b/b01/firewall_bin"
 DEFAULT_HF_CACHE_RELPATH = "posttrain/hf_cache"
@@ -1002,40 +1005,17 @@ def _clear_decoded_shards_against_public_filter(
     }
 
 
-def _first_exchange_conv(conv: ChatConversation) -> ChatConversation | None:
-    """Extract the first user+assistant exchange ONLY when the first assistant turn is a completed text answer."""
-    if conv.call_only:
-        return None
-    turns = conv.turns
-    out: list[ChatTurn] = []
-    seen_user = False
-    for t in turns:
-        if t.role == "system" and not seen_user:
-            out.append(t)
-        elif t.role == "user" and not seen_user:
-            out.append(t)
-            seen_user = True
-        elif t.role == "assistant" and seen_user:
-            # Tool-calling assistant turns have pending calls and cannot terminate a closed conversation!
-            if t.tool_calls or not t.content.strip():
-                return None
-            out.append(t)
-            break
-    if not seen_user or not out or out[-1].role != "assistant":
-        return None
-    return ChatConversation(turns=tuple(out))
-
-
 def passes_v5_firewall_and_holdout(
     conv: ChatConversation,
     firewall: BenchmarkFirewall | None,
 ) -> bool:
-    """Apply canonical v5 content-digest holdout routing & `BenchmarkFirewall` to full + completed first-exchange renders."""
-    candidates: list[ChatConversation] = [conv]
-    first_ex = _first_exchange_conv(conv)
-    if first_ex is not None and len(first_ex.turns) < len(conv.turns):
-        candidates.append(first_ex)
-    for cand in candidates:
+    """Screen every assistant endpoint, including call-only prefixes of longer tool traces."""
+    for end, turn in enumerate(conv.turns, start=1):
+        if turn.role != "assistant":
+            continue
+        cand = conv if end == len(conv.turns) else ChatConversation(
+            turns=conv.turns[:end], call_only=bool(turn.tool_calls)
+        )
         fw_text = conv_firewall_text(cand)
         digest = ExactDocDeduplicator.content_digest(fw_text, preserve_code_format=False)
         if route_v5_group_split(digest, is_capability=True) != "train":
@@ -1882,6 +1862,8 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             passes_filters = (
                 user_fp not in seen_sft_fps
                 and not (excluded_fingerprints and matches_exclusion_fingerprints(conv, user_fp, excluded_fingerprints))
+                # Local generators are split by construction. Production additionally
+                # supplies the benchmark firewall and checks all capability prefixes.
                 and (firewall is None or passes_v5_firewall_and_holdout(conv, firewall))
                 and (public_filter is None or public_filter.check_conversation(conv, source=src, row_id=row_id) is None)
             )
@@ -2098,6 +2080,9 @@ def _ingest_openmath_scored(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             source_kind=src_kind,
         )
         if conv is None:
+            continue
+        if issue := sft_rejection("openmathinstruct2", conv):
+            counter.reject(issue)
             continue
         user_fp = (
             cached_fp
@@ -2355,6 +2340,9 @@ def _try_make_pending_oci_rewrite(  # noqa: PLR0913
     excl_fps: frozenset[str],
     counter: QuarantineCounter,
 ) -> _PendingOciRewrite | None:
+    if issue := sft_rejection(name, concise_cand):
+        counter.reject(issue)
+        return None
     c_checked = _render_and_check_bucket(tok, concise_cand, max_sft_bucket, counter)
     if c_checked is None:
         return None
@@ -2497,6 +2485,9 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if prechecked is None:
             continue
         conv, final_conv, code_lang, converted, user_fp = prechecked
+        if issue := sft_rejection(name, final_conv):
+            counter.reject(issue)
+            continue
         is_concise: bool | None = None
 
         if spec.domain == "code" and code_lang == "python":
@@ -3163,6 +3154,10 @@ def _verify_reused_release(  # noqa: PLR0913
             f"Existing build {verified.build_id!r} has data_config_sha256={old_rec.get('data_config_sha256')!r}, "
             + f"seed={old_rec.get('seed')!r}; requested data_config_sha256={expected_cfg_sha!r}, seed={seed}"
         )
+    if old_rec.get("sft_build_policy") != _SFT_BUILD_POLICY:
+        raise ValueError(
+            f"Existing build {verified.build_id!r} predates the current SFT build policy. Use a new build ID."
+        )
     if not is_fixture:
         pub_c = old_rec.get("public_contamination")
         dec_c = old_rec.get("decoded_shard_public_clearance")
@@ -3307,6 +3302,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         )
         receipt: dict[str, object] = {
             "build_id": build_id,
+            "sft_build_policy": _SFT_BUILD_POLICY,
             "data_config_sha256": data_cfg_sha,
             "seed": seed,
             "is_fixture": is_fixture,
@@ -3385,15 +3381,23 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if r.conversation is None
             or pub_filter.check_conversation(r.conversation, source=r.source, row_id=r.row_id) is None
         ]
-    filtered_extra_rows = (
-        [
-            r
-            for r in extra_rows
-            if r.conversation is None or passes_v5_firewall_and_holdout(r.conversation, fw)
-        ]
-        if fw is not None
-        else list(extra_rows)
-    )
+    # External production rows need the same reviewable conversation as source
+    # adapters. Always pack it afresh so supplied token IDs cannot bypass the checks.
+    filtered_extra_rows: list[PostTrainRow] = []
+    extra_rejected = QuarantineCounter()
+    for row in extra_rows:
+        if row.conversation is None:
+            if not is_fixture:
+                raise ValueError("Production extra rows require a conversation for SFT screening")
+            filtered_extra_rows.append(row)
+            continue
+        if issue := sft_rejection(row.source, row.conversation):
+            extra_rejected.reject(issue)
+            continue
+        if (fw is not None or not is_fixture) and not passes_v5_firewall_and_holdout(row.conversation, fw):
+            extra_rejected.reject("firewall_or_holdout")
+            continue
+        filtered_extra_rows.append(replace(row, body_ids=None, assistant_action_mask=None, user_fp="", scored_tokens=None))
     if pub_filter is not None:
         filtered_extra_rows = [
             r
@@ -3677,6 +3681,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     elapsed_s = time.perf_counter() - t0
     receipt = {
         "build_id": build_id,
+        "sft_build_policy": _SFT_BUILD_POLICY,
         "data_config_sha256": data_cfg_sha,
         "seed": seed,
         "is_fixture": is_fixture,
@@ -3707,6 +3712,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "gsm_derived_token_share": om_gsm_share,
         "source_revisions": consumed_revs,
         "quarantine": quarantine_stats,
+        "extra_rejections": extra_rejected.reasons,
         "local_allocation": local_alloc_stats,
         "public_contamination": pub_filter.summary() if pub_filter is not None else None,
         "decoded_shard_public_clearance": decoded_shard_clearance,

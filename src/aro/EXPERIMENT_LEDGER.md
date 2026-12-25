@@ -210,6 +210,11 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - **Local candidate.** Fast Hopper stores scalar residuals and attention/FFN output projections in BF16. Spatial residuals, RMSNorm arithmetic, residual gain reductions and master weights stay FP32. Packed attention adds a half-tile-aligned 128-key window with 256-key and full fallbacks, and combines scale gradients in the bipolar kernel. Geometric FFN backward now accumulates four tokens per partial. Native NLL gathers its target and uses 2,048-entry forward tiles. A 4,096-entry backward tile consumed 254 registers, so retain 1,024. Muon math and the two 32,768-token microbatches for 350M at 65,536 are unchanged.
 - **Local evidence.** Triton 3.9 SM90a PTX and SASS passed 242 signatures with zero spills and at most 82,944 B shared memory. Single-sequence CPU checks at both sizes and L=128/512 passed the benchmark gates. Worst relative gradient L2 was 0.01133, worst strict/fast Sim(N) errors were 1.24e-5/0.01895. EOD deltas and prefix gradients were exactly zero, including packed Triton interpreter checks at L=512/2048. On the same reduced 120-step CPU screen described above, final-20 mean fast minus strict loss was −0.00348 AdamW and −0.00162 Muon with finite norms. This is a rounding screen. CUDA Graph replay, H100 timing and memory, full-size training parity and real-corpus performance remain unverified.
 
+## SFT v5 corpus review (2026-12-25, offline)
+
+- [Audit and rebuild checks](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) cover all 773,628 packed records. Thirty complete B01 Hermes call-only records appear inside scheduled SFT conversations. Exclude these from claims of independent post-SFT evaluation.
+- Replay of the new build policy blocked those 30 targets. Preserve v5 and its preference parent. Verify a separately versioned release before claiming a data improvement. This review ran no training and made no change to the scaling scoreboard.
+
 ## 3. Structural Dead Ends vs. Single-Scale Negative Screens
 
 ### Structural Dead Ends (Do Not Re-Run Without Fixing the Root Mechanism)

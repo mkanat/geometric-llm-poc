@@ -540,6 +540,42 @@ class _FakeExecutor:
         }
 
 
+def test_holdout_routes_intermediate_calls_and_text_as_complete_examples() -> None:
+    """A training-routed full trajectory must never contain a held-out assistant prefix."""
+    from aro.data.posttrain_tasks import (  # noqa: PLC0415
+        make_tool_world,
+        make_tool_world_reference_conversation,
+    )
+
+    def is_train(conv: ChatConversation) -> bool:
+        digest = ExactDocDeduplicator.content_digest(conv_firewall_text(conv), preserve_code_format=False)
+        return route_v5_group_split(digest, is_capability=True) == "train"
+
+    seen: set[str] = set()
+    for seed in range(500):
+        trace = make_tool_world_reference_conversation(make_tool_world(seed))
+        full = ChatConversation(turns=(*trace.turns, ChatTurn("user", "Thanks"), ChatTurn("assistant", "Any time.")))
+        if not is_train(full):
+            continue
+        prefixes = [
+            ChatConversation(turns=trace.turns[:end], call_only=bool(turn.tool_calls))
+            for end, turn in enumerate(trace.turns, start=1)
+            if turn.role == "assistant"
+        ]
+        for idx, prefix in enumerate(prefixes):
+            if not is_train(prefix):
+                seen.add(("first" if idx == 0 else "later") if prefix.call_only else "text")
+                assert not passes_v5_firewall_and_holdout(prefix, None)
+                assert not passes_v5_firewall_and_holdout(full, None)
+                break
+        else:
+            seen.add("clean")
+            assert passes_v5_firewall_and_holdout(full, None)
+        if len(seen) == 4:
+            break
+    assert seen == {"clean", "first", "later", "text"}
+
+
 def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -593,6 +629,7 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
         is_fixture=True,
     )
     assert receipt2["reused"] is True
+    assert receipt2["sft_build_policy"] == receipt["sft_build_policy"]
     assert man2 == man
 
     # Reuse rejects mismatched data_cfg, seed, or tokenizer SHA.
@@ -617,6 +654,13 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
     saved_rec_text = rec_path.read_text(encoding="utf-8")
     rec_path.unlink()
     with pytest.raises(ValueError, match="build_receipt"):
+        _ = build_posttrain_release(
+            data_cfg=base_data_cfg, build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, is_fixture=True
+        )
+    old_receipt = cast("dict[str, object]", json.loads(saved_rec_text))
+    del old_receipt["sft_build_policy"]
+    _ = rec_path.write_text(json.dumps(old_receipt), encoding="utf-8")
+    with pytest.raises(ValueError, match="new build ID"):
         _ = build_posttrain_release(
             data_cfg=base_data_cfg, build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, is_fixture=True
         )

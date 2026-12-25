@@ -269,8 +269,10 @@ py_test(
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
         "//src/aro/data:posttrain_sources",
+        "//src/aro/data:posttrain_tasks",
         "//src/aro/data:scaling_corpus",
         "//src/aro/data:sota_corpus",
+        "//src/aro/data:v5_recipe",
         "//src/aro/data:v5_stage_helpers",
         "//src/aro/models:aro_lm",
         "//src/aro/train:modal_train",
@@ -362,6 +364,18 @@ py_test(
         "//src/aro/train:posttrain_eval",
         "//src/aro/train:posttrain_public_eval",
         "//src/aro/train:posttrain_sandbox",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
+    name = "test_posttrain_quality",
+    size = "small",
+    srcs = ["test_posttrain_quality.py"],
+    deps = [
+        "//src/aro/data:chat_format",
+        "//src/aro/data:posttrain_quality",
+        "//src/aro/data:posttrain_tasks",
         "@pypi//pytest",
     ],
 )
@@ -689,6 +703,7 @@ pyright_test(
         ":test_posttrain_eval",
         ":test_posttrain_losses",
         ":test_posttrain_public_eval",
+        ":test_posttrain_quality",
         ":test_posttrain_rewards",
         ":test_posttrain_rollouts",
         ":test_posttrain_runner",

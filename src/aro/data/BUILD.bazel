@@ -94,6 +94,20 @@ py_library(
 )
 
 py_library(
+    name = "posttrain_quality",
+    srcs = ["posttrain_quality.py"],
+    imports = ["../.."],
+    visibility = [
+        "//tests:__pkg__",
+        "//tools:__pkg__",
+    ],
+    deps = [
+        ":chat_format",
+        ":ifeval_verifier",
+    ],
+)
+
+py_library(
     name = "posttrain_sources",
     srcs = ["posttrain_sources.py"],
     imports = ["../.."],
@@ -221,6 +235,7 @@ pyright_test(
         ":local_tool_fixtures",
         ":posttrain_data",
         ":posttrain_preferences",
+        ":posttrain_quality",
         ":posttrain_sources",
         ":posttrain_tasks",
         ":scaling_corpus",

@@ -3935,6 +3935,35 @@ def test_v5_hf_cache_split_check_and_local_deficit_allocation(tmp_path: Path) ->
     assert man.tools_closed_scored_tokens == man.tools_total_scored_tokens > 0
 
 
+def test_quality_quarantine_replenishes_from_later_rows() -> None:
+    """A rejected answer must neither consume the budget nor block the corrected prompt."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    def load(_spec: SourceSpec) -> list[dict[str, object]]:
+        return [
+            {
+                "problem": f"Write a function that returns the number {n}.",
+                "solution": f"```python\ndef answer():\n    return {value}\n```",
+            }
+            for n in range(20)
+            for value in ("bad(", str(n))
+        ]
+
+    rows, _, _, counts = mbp.ingest_pinned_hf_sources(
+        _tiny_v5_tokenizer(),
+        target_rows_per_source={"magicoder_oss": 2},
+        target_pref_pairs=0,
+        loader=load,
+        shuffle_buffer_size=1,
+        compact=True,
+        max_sft_bucket=2048,
+    )
+    assert len(rows) == 2
+    assert all(r.conversation is None for r in rows)
+    assert counts["magicoder_oss"]["accepted"] == 2
+    assert cast("dict[str, int]", counts["magicoder_oss"]["rejected"])["python_syntax"] >= 2
+
+
 def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewall(  # noqa: PLR0914, PLR0915
     tmp_path: Path,
 ) -> None:

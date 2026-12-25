@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 type JsonObject = dict[str, object]
 type Gsm8kExtractionSource = Literal["boxed", "hashes", "fallback", "none"]
 
-PUBLIC_EVAL_SCORER_VERSION = "v2"
+PUBLIC_EVAL_SCORER_VERSION = "v3"
 PUBLIC_GATE_EXPECTED_COUNTS: dict[str, int] = {
     "ifeval": 541,
     "gsm8k": 1319,
@@ -264,33 +264,48 @@ def _assemble_humaneval_from_cand(
 ) -> tuple[str | None, str | None, _ParsedCode | None]:
     if not cand.strip():
         return None, "extraction_error", None
+    def_match = re.search(rf"^def\s+{re.escape(entry_point)}\b", prompt, re.MULTILINE)
+    header = prompt[: def_match.start()] if def_match is not None else ""
     if re.search(rf"^\s*def\s+{re.escape(entry_point)}\b", cand, re.MULTILINE):
         # Include any typing/helper imports from prompt header before the `def <entry_point>` line.
-        def_match = re.search(rf"^def\s+{re.escape(entry_point)}\b", prompt, re.MULTILINE)
-        header = prompt[: def_match.start()] if def_match is not None else ""
         prefix = f"{header}\n"
-        full_code = f"{prefix}{cand}\n"
+        cand_src = f"{prefix}{cand}\n"
         cand_mode: Literal["top_level", "reindented_body", "indented_body"] = "top_level"
     else:
         body_lines = cand.splitlines()
-        if not body_lines[0].startswith((" ", "\t")):
+        first_nonempty = next((ln for ln in body_lines if ln.strip()), "")
+        if not first_nonempty.startswith((" ", "\t")):
             cand = "\n".join(f"    {ln}" if ln.strip() else "" for ln in body_lines)
             cand_mode = "reindented_body"
         else:
             cand_mode = "indented_body"
         prefix = f"{prompt}\n"
-        full_code = f"{prefix}{cand}\n"
-    script = f"{full_code}\n{test_src}\ncheck({entry_point})\n"
-    tree = _parse_ast_or_none(script)
-    if tree is None:
+        cand_src = f"{prefix}{cand}\n"
+    test_ns_src = f"{header}\n{test_src}\n"
+    cand_tree = _parse_ast_or_none(cand_src)
+    if cand_tree is None or _parse_ast_or_none(test_ns_src) is None:
         return None, "syntax_error", None
+    # Execute candidate and test suite in separate namespaces so candidate code cannot overwrite
+    # prompt helpers (e.g. HumanEval/38 encode_cyclic, HumanEval/50 encode_shift, HumanEval/32 poly)
+    # or `check`; bind only `entry_point` into the test namespace (needed by HumanEval/33 sort_third).
+    script = (
+        "_aro_cand_ns: dict[str, object] = {'__name__': '__aro_candidate__'}\n"
+        f"exec(compile({cand_src!r}, '<candidate>', 'exec'), _aro_cand_ns)\n"
+        f"if {entry_point!r} not in _aro_cand_ns or not callable(_aro_cand_ns[{entry_point!r}]):\n"
+        f"    raise NameError('name ' + {entry_point!r} + ' is not defined')\n"
+        f"_aro_candidate = _aro_cand_ns[{entry_point!r}]\n"
+        "_aro_test_ns: dict[str, object] = {'__name__': '__aro_test__'}\n"
+        f"exec(compile({test_ns_src!r}, '<test>', 'exec'), _aro_test_ns)\n"
+        f"_aro_test_ns[{entry_point!r}] = _aro_candidate\n"
+        "_aro_test_ns['check'](_aro_candidate)\n"
+    )
     return (
         script,
         None,
         _ParsedCode(
-            tree=tree,
+            tree=cand_tree,
             cand_start_line=prefix.count("\n") + 1,
-            tests_start_line=full_code.count("\n") + 2,
+            tests_start_line=cand_src.count("\n") + 2,
             cand_mode=cand_mode,
         ),
     )

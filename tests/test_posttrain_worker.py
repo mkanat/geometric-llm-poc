@@ -2665,6 +2665,21 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
     assert code_b_d["passed"] == 1
     assert sum(cast("dict[str, int]", code_b_d["failure_reasons"]).values()) == 2
 
+    chat_tx_path = Path(str(ev_out["chat_transcripts_path"]))
+    assert chat_tx_path.is_file()
+    chat_tx = [
+        cast("dict[str, object]", json.loads(ln))
+        for ln in chat_tx_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    expected_chat_cases = [c for c in rep_cases if c["domain"] in {"chat", "chat_broad"}]
+    assert [r["case_id"] for r in chat_tx] == [c["case_id"] for c in expected_chat_cases]
+    assert [r["passed"] for r in chat_tx] == [c["passed"] for c in expected_chat_cases]
+    assert [r["failure_reason"] for r in chat_tx] == [c["failure_reason"] for c in expected_chat_cases]
+    assert all(isinstance(r["prompt"], str) and bool(r["prompt"]) for r in chat_tx)
+    assert all(isinstance(r["content"], str) and isinstance(r["raw_output"], str) for r in chat_tx)
+    assert any(r["domain"] == "chat_broad" and r["passed"] is True and bool(r["content"]) for r in chat_tx)
+
 
 def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -2719,6 +2719,80 @@ def _summarize_eval_domain_diagnostics(report: StageEvalReport) -> dict[str, obj
     return out
 
 
+def _build_chat_transcript_record(
+    case: EvalCase,
+    gen_ids: tuple[int, ...],
+    verdict: VerificationVerdict,
+    *,
+    tok: Tokenizer,
+    bt: Sequence[bytes],
+) -> dict[str, object]:
+    """Build a JSON-serializable transcript record for a dev/locked `chat` or `chat_broad` case."""
+    parsed = parse_assistant_turn_ids(gen_ids, bt)
+    return {
+        "case_id": case.case_id,
+        "domain": case.domain,
+        "group_id": case.group_id,
+        "passed": verdict.passed,
+        "failure_reason": verdict.failure_reason,
+        "stop_reason": parsed.stop_reason,
+        "output_tokens": len(gen_ids),
+        "prompt": tok.decode(list(case.prompt_ids), skip_special_tokens=False),
+        "raw_output": tok.decode(list(gen_ids), skip_special_tokens=False),
+        "content": parsed.content,
+    }
+
+
+def _collect_ordered_chat_transcripts(
+    panel: EvalPanel,
+    local_transcripts: dict[str, dict[str, object]],
+    ctx: DistributedContext,
+    *,
+    distributed: bool,
+) -> list[dict[str, object]]:
+    """Gather rank-local chat transcripts (if distributed) and return them in canonical `panel.cases` order."""
+    merged = local_transcripts
+    if distributed:
+        gathered_chat: list[dict[str, dict[str, object]] | None] = [None] * ctx.world_size
+        dist.all_gather_object(gathered_chat, local_transcripts)
+        merged_all: dict[str, dict[str, object]] = {}
+        for shard_chat in gathered_chat:
+            if shard_chat is not None:
+                merged_all.update(shard_chat)
+        merged = merged_all
+    return [merged[c.case_id] for c in panel.cases if c.case_id in merged]
+
+
+def _shard_eval_panel(panel: EvalPanel, ctx: DistributedContext) -> EvalPanel:
+    """Slice `panel.cases` across distributed ranks while keeping raw/long-doc scoring on rank 0."""
+    return EvalPanel(
+        panel_id=panel.panel_id,
+        panel_kind=panel.panel_kind,
+        cases=tuple(c for i, c in enumerate(panel.cases) if i % ctx.world_size == ctx.rank),
+        raw_windows=panel.raw_windows if ctx.is_primary else (),
+        raw_window_utf8_bytes=panel.raw_window_utf8_bytes if ctx.is_primary else (),
+        long_docs=panel.long_docs if ctx.is_primary else (),
+        long_context_lens=panel.long_context_lens if ctx.is_primary else (),
+        long_target_window=panel.long_target_window,
+        contamination_hits=panel.contamination_hits,
+        verifier_version=panel.verifier_version,
+    )
+
+
+def _record_chat_transcript_if_needed(
+    chat_transcripts_out: list[dict[str, object]] | None,
+    local_chat_transcripts: dict[str, dict[str, object]],
+    lock: threading.Lock,
+    rec_args: tuple[EvalCase, tuple[int, ...], VerificationVerdict, Tokenizer, Sequence[bytes]],
+) -> None:
+    case, gen_ids, verdict, tok, bt = rec_args
+    if chat_transcripts_out is None or case.domain not in {"chat", "chat_broad"}:
+        return
+    rec = _build_chat_transcript_record(case, gen_ids, verdict, tok=tok, bt=bt)
+    with lock:
+        local_chat_transcripts[case.case_id] = rec
+
+
 def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     payload: dict[str, object],
@@ -2813,10 +2887,12 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         ckpt_sha: str,
         pub_macro_override: float | None,
         pub_details_out: dict[str, object] | None = None,
+        chat_transcripts_out: list[dict[str, object]] | None = None,
     ) -> StageEvalReport:
         active_worlds: dict[str, ToolWorldState] = dict(world_map)
         active_py_calls: dict[str, set[str]] = {}
         failed_tool_reasons: dict[str, str] = {}
+        local_chat_transcripts: dict[str, dict[str, object]] = {}
         tool_state_lock = threading.Lock()
         use_eval_compile = bool(payload.get("use_compile", dev.type == "cuda"))
 
@@ -2860,7 +2936,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             with tool_state_lock:
                 cur_world = active_worlds.get(case.case_id)
                 tool_err = failed_tool_reasons.get(case.case_id)
-            return _verify_eval_case(
+            verdict = _verify_eval_case(
                 case,
                 gen_ids,
                 task_map=task_map,
@@ -2871,6 +2947,10 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 tool_failed=tool_err is not None,
                 tool_failure_reason=tool_err or None,
             )
+            _record_chat_transcript_if_needed(
+                chat_transcripts_out, local_chat_transcripts, tool_state_lock, (case, gen_ids, verdict, tok, bt)
+            )
+            return verdict
 
         pub_details = {} if pub_details_out is None else pub_details_out
         pub_macro = pub_macro_override
@@ -2903,8 +2983,9 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 truncated_by_deadline=True,
             )
 
-        if ctx.world_size <= 1 or not dist.is_initialized():
-            return evaluate_stage(
+        distributed = ctx.world_size > 1 and dist.is_initialized()
+        if not distributed:
+            rep = evaluate_stage(
                 mdl,
                 panel,
                 _verify,
@@ -2916,46 +2997,44 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 panel_sha256=panel_sha,
                 use_compile=use_eval_compile,
             )
-
-        # Shard cases cleanly across ALL ranks when world_size > 1 (zero idle GPUs!).
-        local_cases = tuple(c for i, c in enumerate(panel.cases) if i % ctx.world_size == ctx.rank)
-        local_panel = EvalPanel(
-            panel_id=panel.panel_id,
-            panel_kind=panel.panel_kind,
-            cases=local_cases,
-            raw_windows=panel.raw_windows if ctx.is_primary else (),
-            raw_window_utf8_bytes=panel.raw_window_utf8_bytes if ctx.is_primary else (),
-            long_docs=panel.long_docs if ctx.is_primary else (),
-            long_context_lens=panel.long_context_lens if ctx.is_primary else (),
-            long_target_window=panel.long_target_window,
-            contamination_hits=panel.contamination_hits,
-            verifier_version=panel.verifier_version,
-        )
-        local_rep = evaluate_stage(
-            mdl,
-            local_panel,
-            _verify,
-            stage=eval_stage_name,
-            checkpoint_sha256=ckpt_sha,
-            public_macro=pub_macro if ctx.is_primary else None,
-            tool_responder=_respond_tool,
-            stop_deadline_unix=stop_deadline_unix,
-            panel_sha256=panel_sha,
-            use_compile=use_eval_compile,
-        )
-        gathered: list[StageEvalReport | None] = [None] * ctx.world_size
-        dist.all_gather_object(gathered, local_rep)
-        valid_reps = [r for r in gathered if r is not None]
-        return _merge_sharded_eval_reports(
-            panel, eval_stage_name, ckpt_sha, valid_reps, pub_macro, panel_sha256=panel_sha
-        )
+        else:
+            # Shard cases cleanly across ALL ranks when world_size > 1 (zero idle GPUs!).
+            local_rep = evaluate_stage(
+                mdl,
+                _shard_eval_panel(panel, ctx),
+                _verify,
+                stage=eval_stage_name,
+                checkpoint_sha256=ckpt_sha,
+                public_macro=pub_macro if ctx.is_primary else None,
+                tool_responder=_respond_tool,
+                stop_deadline_unix=stop_deadline_unix,
+                panel_sha256=panel_sha,
+                use_compile=use_eval_compile,
+            )
+            gathered: list[StageEvalReport | None] = [None] * ctx.world_size
+            dist.all_gather_object(gathered, local_rep)
+            rep = _merge_sharded_eval_reports(
+                panel,
+                eval_stage_name,
+                ckpt_sha,
+                [r for r in gathered if r is not None],
+                pub_macro,
+                panel_sha256=panel_sha,
+            )
+        if chat_transcripts_out is not None:
+            chat_transcripts_out.extend(
+                _collect_ordered_chat_transcripts(panel, local_chat_transcripts, ctx, distributed=distributed)
+            )
+        return rep
 
     child_pub_details: dict[str, object] = {}
+    child_chat_transcripts: list[dict[str, object]] = []
     child_report = _run_eval_for(
         model,
         checkpoint_sha256,
         None if payload.get("public_macro") is None else float(str(payload["public_macro"])),
         child_pub_details,
+        child_chat_transcripts,
     )
     out: dict[str, object] = {
         "stage": "eval",
@@ -2967,6 +3046,16 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "public_eval_details": child_pub_details,
         "promoted": False,
     }
+    if ctx.is_primary and child_chat_transcripts:
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        chat_transcripts_path = attempt_dir / f"{panel_kind}_chat_transcripts.jsonl"
+        chat_tmp = chat_transcripts_path.with_suffix(".jsonl.tmp")
+        _ = chat_tmp.write_text(
+            "".join(json.dumps(rec, sort_keys=True) + "\n" for rec in child_chat_transcripts),
+            encoding="utf-8",
+        )
+        _ = chat_tmp.replace(chat_transcripts_path)
+        out["chat_transcripts_path"] = str(chat_transcripts_path)
     if child_report.truncated_by_deadline:
         out["stopped_early_reason"] = "wall_clock_deadline_reached"
         out["sandbox_spend_usd"] = _global_sandbox_spend_usd(metered_backend, ctx, dev)

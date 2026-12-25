@@ -694,7 +694,7 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
 
     # 1. IFEval diagnostics (v2 nonempty strict + historical v1 strict side-by-side)
     ifev = results["ifeval"]
-    assert ifev["scorer_version"] == PUBLIC_EVAL_SCORER_VERSION == "v2"
+    assert ifev["scorer_version"] == PUBLIC_EVAL_SCORER_VERSION
     assert ifev["prompt_level_strict_acc"] == pytest.approx(2.0 / 3.0)
     assert ifev["historical_v1_strict_acc"] == pytest.approx(1.0)
     assert ifev["clean_stop_strict_acc"] == pytest.approx(1.0 / 3.0)
@@ -716,7 +716,7 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
 
     # 2. GSM8K diagnostics (`\boxed{1/2}` with gold=2 counts in historical `acc` but NOT `clean_stop_boxed_acc`)
     gsm = results["gsm8k"]
-    assert gsm["scorer_version"] == "v2"
+    assert gsm["scorer_version"] == PUBLIC_EVAL_SCORER_VERSION
     assert gsm["acc"] == pytest.approx(4.0 / 5.0)
     assert gsm["clean_stop_boxed_acc"] == pytest.approx(1.0 / 5.0)
     assert gsm["extraction_source_counts"] == {"boxed": 2, "hashes": 1, "fallback": 1, "none": 1}
@@ -730,7 +730,7 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
 
     # 3. HumanEval granular error taxonomy
     he = results["openai_humaneval"]
-    assert he["scorer_version"] == "v2"
+    assert he["scorer_version"] == PUBLIC_EVAL_SCORER_VERSION
     assert he["passed"] == 1
     assert he["error_counts"] == {
         "syntax_error": 5,
@@ -765,7 +765,7 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
 
     # 4. MBPP granular error taxonomy
     mb = results["mbpp"]
-    assert mb["scorer_version"] == "v2"
+    assert mb["scorer_version"] == PUBLIC_EVAL_SCORER_VERSION
     assert mb["passed"] == 1
     assert mb["error_counts"] == {
         "syntax_error": 1,
@@ -799,7 +799,7 @@ def test_evaluate_public_release_gate() -> None:
     def _v5_target_report() -> dict[str, object]:
         return {
             "ok": True,
-            "scorer_version": "v2",
+            "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
             "max_examples": 0,
             "model": {
                 "checkpoint_sha256": good_sha,
@@ -807,28 +807,28 @@ def test_evaluate_public_release_gate() -> None:
             },
             "results": {
                 "ifeval": {
-                    "scorer_version": "v2",
+                    "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
                     "n": 541,
                     "prompt_level_strict_acc": 0.42,
                     "think_used_rate": 0.005,
                     "valid_stop_rate": 0.85,
                 },
                 "gsm8k": {
-                    "scorer_version": "v2",
+                    "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
                     "n": 1319,
                     "acc": 0.05,
                     "clean_stop_boxed_acc": 0.02,
                     "valid_stop_rate": 0.92,
                 },
                 "openai_humaneval": {
-                    "scorer_version": "v2",
+                    "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
                     "n": 164,
                     "passed": 14,
                     "pass_at_1": 14 / 164,
                     "valid_stop_rate": 154 / 164,  # 10 caps
                 },
                 "mbpp": {
-                    "scorer_version": "v2",
+                    "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
                     "n": 500,
                     "passed": 35,
                     "pass_at_1": 0.07,
@@ -849,14 +849,14 @@ def test_evaluate_public_release_gate() -> None:
     assert ok_gate == {
         "release": True,
         "checkpoint_sha256": good_sha,
-        "scorer_version": "v2",
+        "scorer_version": PUBLIC_EVAL_SCORER_VERSION,
         "reasons": [],
     }
 
-    # Top-level report & checkpoint SHA binding rules (each isolated).
+    # Top-level report & checkpoint SHA binding rules (each isolated, including legacy v2 rejection).
     _assert_rejected(_v5_target_report(), expected_sha="")
     _assert_rejected(_v5_target_report(), expected_sha="b" * 64)
-    for top_key, bad_val in (("ok", False), ("scorer_version", "v1"), ("max_examples", 20)):
+    for top_key, bad_val in (("ok", False), ("scorer_version", "v2"), ("max_examples", 20)):
         rep = _v5_target_report()
         rep[top_key] = bad_val
         _assert_rejected(rep)
@@ -873,7 +873,7 @@ def test_evaluate_public_release_gate() -> None:
         rep = _v5_target_report()
         del _results(rep)[suite_name]
         _assert_rejected(rep)
-        for field, bad_val in (("n", 20), ("scorer_version", "v1")):
+        for field, bad_val in (("n", 20), ("scorer_version", "v2")):
             rep = _v5_target_report()
             _results(rep)[suite_name][field] = bad_val
             _assert_rejected(rep)
@@ -912,3 +912,109 @@ def test_evaluate_public_release_gate() -> None:
         rep = _v5_target_report()
         del _results(rep)[suite_name][field]
         _assert_rejected(rep)
+
+
+def test_humaneval_helper_namespace_isolation_rejects_shadowing() -> None:
+    """HumanEval tests execute in an isolated namespace so candidates cannot overwrite prompt helpers or `check`."""
+    from aro.train.posttrain_sandbox import execute_python_script  # noqa: PLC0415
+
+    backend = SubprocessSandboxBackend()
+
+    def _run_he(prompt: str, entry_point: str, response: str, test_src: str) -> bool:
+        script, err = assemble_humaneval_script(prompt, entry_point, response, test_src)
+        assert err is None
+        assert script is not None
+        return execute_python_script(script, backend=backend).ok
+
+    # HumanEval/38: exact prompt + test; bogus answer redefines `encode_cyclic` to identity.
+    he38_prompt = (
+        "def encode_cyclic(s: str):\n"
+        "    groups = [s[(3 * i):min((3 * i + 3), len(s))] for i in range((len(s) + 2) // 3)]\n"
+        "    groups = [(group[1:] + group[0]) if len(group) == 3 else group for group in groups]\n"
+        "    return ''.join(groups)\n\n"
+        "def decode_cyclic(s: str):\n"
+        "    '''Decode cyclic.'''\n"
+    )
+    he38_test = (
+        "def check(candidate):\n"
+        "    for sample in ('abc', 'abcdefg', 'hello world'):\n"
+        "        assert candidate(encode_cyclic(sample)) == sample\n"
+    )
+    he38_bogus = (
+        "```python\n"
+        "def encode_cyclic(s: str) -> str:\n"
+        "    groups = [s[(3 * i):min((3 * i + 3), len(s))] for i in range((len(s) + 2) // 3)]\n"
+        "    return ''.join(groups)\n\n"
+        "def decode_cyclic(s: str) -> str:\n"
+        "    return encode_cyclic(s)\n"
+        "```"
+    )
+    assert not _run_he(he38_prompt, "decode_cyclic", he38_bogus, he38_test)
+    assert _run_he(he38_prompt, "decode_cyclic", "```python\n    return encode_cyclic(encode_cyclic(s))\n```", he38_test)
+
+    # HumanEval/50: exact prompt + test; bogus answer redefines `encode_shift` to self-inverse reverse+pad.
+    he50_prompt = (
+        "def encode_shift(s: str):\n"
+        "    return ''.join([chr(((ord(ch) + 5 - ord('a')) % 26) + ord('a')) for ch in s])\n\n"
+        "def decode_shift(s: str):\n"
+        "    '''Decode shift.'''\n"
+    )
+    he50_test = (
+        "def check(candidate):\n"
+        "    for sample in ('abc', 'xyzhello', 'abcdefghij'):\n"
+        "        assert candidate(encode_shift(sample)) == sample\n"
+    )
+    he50_bogus = (
+        "```python\n"
+        "def encode_shift(s: str) -> str:\n"
+        "    return s[::-1].rjust(5, '0')\n\n"
+        "def decode_shift(s: str) -> str:\n"
+        "    return s[::-1].rjust(5, '0')\n"
+        "```"
+    )
+    he50_canon = (
+        "```python\n"
+        "    return ''.join([chr(((ord(ch) - 5 - ord('a')) % 26) + ord('a')) for ch in s])\n"
+        "```"
+    )
+    assert not _run_he(he50_prompt, "decode_shift", he50_bogus, he50_test)
+    assert _run_he(he50_prompt, "decode_shift", he50_canon, he50_test)
+
+    # HumanEval/32 helper shadowing (`poly`) and candidate `check` tampering both fail.
+    he32_prompt = (
+        "import math\n\n"
+        "def poly(xs: list, x: float):\n"
+        "    return sum([coeff * math.pow(x, i) for i, coeff in enumerate(xs)])\n\n"
+        "def find_zero(xs: list):\n"
+        "    '''Find root.'''\n"
+    )
+    he32_test = "def check(candidate):\n    assert abs(poly([1, 2], candidate([1, 2]))) < 1e-4\n"
+    assert not _run_he(
+        he32_prompt,
+        "find_zero",
+        "```python\ndef poly(xs, x): return 0.0\ndef find_zero(xs): return 99.0\n```",
+        he32_test,
+    )
+    assert not _run_he(
+        he32_prompt,
+        "find_zero",
+        "```python\ndef check(candidate): pass\ndef find_zero(xs): return 99.0\n```",
+        he32_test,
+    )
+
+    # HumanEval/33 (`sort_third`): official test calls `sort_third` directly by name alongside `candidate`.
+    he33_prompt = "def sort_third(l: list):\n    '''Sort indices divisible by 3.'''\n"
+    he33_test = (
+        "def check(candidate):\n"
+        "    assert tuple(candidate([1, 2, 3])) == tuple(sort_third([1, 2, 3]))\n"
+        "    assert tuple(candidate([5, 6, 3, 4, 8, 9, 2])) == (2, 6, 3, 4, 8, 9, 5)\n"
+    )
+    he33_canon = (
+        "```python\n"
+        "def sort_third(l: list):\n"
+        "    l = list(l)\n"
+        "    l[::3] = sorted(l[::3])\n"
+        "    return l\n"
+        "```"
+    )
+    assert _run_he(he33_prompt, "sort_third", he33_canon, he33_test)

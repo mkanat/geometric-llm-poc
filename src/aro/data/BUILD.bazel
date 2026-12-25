@@ -88,6 +88,7 @@ py_library(
         "//tools:__pkg__",
     ],
     deps = [
+        ":chat_format",
         ":posttrain_sources",
         ":posttrain_tasks",
     ],

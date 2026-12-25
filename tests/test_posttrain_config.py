@@ -532,12 +532,17 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:  # 
     )
     full_est = estimate(base)
     cal_est = estimate(base, jobs=(ScheduledJob("calibrate", "calibration"),), include_cpu_build=False)
-    one_dev_eval = estimate(base, jobs=(ScheduledJob("eval", "eval"),), include_cpu_build=False)
+    one_dev_eval = estimate(base, jobs=(ScheduledJob("eval", "eval", eval_stage="sft"),), include_cpu_build=False)
+    pref_eval = estimate(base, jobs=(ScheduledJob("eval", "eval", eval_stage="pref"),), include_cpu_build=False)
     assert full_est.calibration.usd == pytest.approx(cal_est.calibration.usd, rel=1e-9)
-    assert full_est.eval.usd == pytest.approx(3.0 * one_dev_eval.eval.usd, rel=1e-9)
+    assert full_est.eval.usd == pytest.approx(2.0 * one_dev_eval.eval.usd + pref_eval.eval.usd, rel=1e-9)
 
     no_pref_est = estimate(replace(base, pref_method="off", pref_pairs=0))
     assert no_pref_est.eval.usd == pytest.approx(2.0 * one_dev_eval.eval.usd, rel=1e-9)
+    no_pref_locked = replace(base, pref_method="off", pref_pairs=0, eval_panel="locked")
+    assert estimate(no_pref_locked).eval.usd == pytest.approx(
+        no_pref_est.eval.usd + estimate(no_pref_locked, jobs=(ScheduledJob("eval_locked", "eval", eval_stage="rl"),)).eval.usd
+    )
 
     cal_all = estimate(replace(base, stage="calibrate", calibrate_for="all"))
     cal_sft = estimate(replace(base, stage="calibrate", calibrate_for="sft"))
@@ -690,6 +695,10 @@ def test_per_phase_budgets_job_planning_and_lineage_hashes() -> None:
     assert p_base.canonical_sha256() != replace(p_base, sft_fp8="safe").canonical_sha256()
     assert p_base.phase_canonical_sha256("sft") != replace(p_base, sft_fp8="safe").phase_canonical_sha256("sft")
     assert p_base.phase_canonical_sha256("pref", effective_parent_sha="b" * 64) != p_base.phase_canonical_sha256("pref")
+    for stage in ("pref", "calibrate"):
+        assert p_base.phase_canonical_sha256(stage) != replace(
+            p_base, pref_slot_positions=p_base.pref_slot_positions // 2,
+        ).phase_canonical_sha256(stage)
 
     for st in ("sft", "pref", "rl", "eval", "calibrate", "long_extension"):
         p = (
@@ -890,6 +899,25 @@ def test_targeted_preference_campaign() -> None:
     assert cfg.spec.pref_method == "simpo"
     assert cfg.spec.pref_steps == 64
     assert cfg.data_config.targeted_preferences
+    assert cfg.data_config.targeted_preference_version == 2
+    assert cfg.data_config.preference_parent_build_id == "pt_cd2_v5"
+    assert cfg.data_config.preference_parent_manifest_sha256 == "dba370e3540f6197db5d2f201b15b9491339d6a48a5ce51431c5e1660ca871df"
+    for bad in ("", "..", "/root/x", "../x"):
+        with pytest.raises(ValueError, match="pinned SFT parent"):
+            _ = replace(cfg.data_config, preference_parent_build_id=bad)
+    with pytest.raises(ValueError, match="pinned SFT parent"):
+        _ = replace(cfg.data_config, preference_parent_manifest_sha256=None)
+    other = replace(cfg.data_config, preference_parent_manifest_sha256="a" * 64)
+    assert cfg.data_config.canonical_sha256() != other.canonical_sha256()
+    assert cfg.spec.build_id == "pt_cd2_v5_pref_v2"
+    legacy = cfg.data_config.to_dict()
+    del legacy["targeted_preference_version"]
+    with pytest.raises(ValueError, match="fresh build"):
+        _ = PostTrainDataConfig.from_dict(legacy)
+    pref = estimate(cfg.spec, jobs=(ScheduledJob("eval", "eval", eval_stage="pref"),))
+    sft = estimate(cfg.spec, jobs=(ScheduledJob("eval", "eval", eval_stage="sft"),))
+    assert pref.eval.wall_hours > sft.eval.wall_hours
+    assert pref.cpu_sandbox.usd > sft.cpu_sandbox.usd
     assert cfg.spec.targeted_preferences
     assert cfg.spec.pref_pairs == cfg.data_config.pref_pairs == 2048
     assert cfg.spec.parent_sha256 == "f448f9663460e32a5756f70f067a8416db96bdf771d8bd226d7210f1b4fe0643"

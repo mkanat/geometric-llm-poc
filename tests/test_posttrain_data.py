@@ -5134,11 +5134,13 @@ def test_tool_preference_reasoning_format() -> None:
         assert list(good) == list(bad)
 
 
-def test_targeted_preference_mixture_and_splits() -> None:
+def test_targeted_preference_mixture_and_splits(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
     """Check realized quotas, split isolation, and the two sides of each generated constraint."""
     from collections import Counter  # noqa: PLC0415
 
+    from aro.data.posttrain_data import index_sft_users  # noqa: PLC0415
     from aro.data.posttrain_preferences import (  # noqa: PLC0415
+        make_contrast,
         preference_panel,
         verify_contract_contrasts,
     )
@@ -5149,16 +5151,55 @@ def test_targeted_preference_mixture_and_splits() -> None:
     verify_contract_contrasts(held)
     prompts = {row.prompt for row in held}
     assert len(prompts) == 256
+    # A prior SFT release can contain a candidate prompt after a different first turn.
+    duplicate = make_contrast("inline", 42, 0, split="train").prompt
+    conv = ChatConversation(turns=(
+        ChatTurn("system", "Setup"), ChatTurn("user", "First"), ChatTurn("assistant", "Response"),
+        ChatTurn("user", duplicate), ChatTurn("assistant", "Answer"),
+    ))
+    manifest = build_shards(
+        [PostTrainRow("p", "p", "chat", "local", conv)], PostTrainBuildRecipe("parent"), tok, tmp_path / "parent",
+    )
+    prior = index_sft_users(tmp_path / "parent", manifest, tok)
+    assert prior.turn_count == len(prior.digests) == 2
+    assert prior.contains(tok, duplicate)
+    assert prior.contains(tok, "First")
+    assert not prior.contains(tok, "Response")
+    # A malformed parent must stop the scan instead of silently clearing candidates.
+    original = (tmp_path / "parent/sft_L2048/ids.bin").read_bytes()
+    damaged = tmp_path / "damaged/sft_L2048/ids.bin"
+    damaged.parent.mkdir(parents=True)
+    _ = damaged.write_bytes(original.replace(IM_END_ID.to_bytes(2, "little"), bytes(2)))
+    with pytest.raises(ValueError, match="Unterminated user turn"):
+        _ = index_sft_users(tmp_path / "damaged", manifest, tok)
+    _ = damaged.write_bytes(bytes(len(original)))
+    with pytest.raises(ValueError, match="No user turns"):
+        _ = index_sft_users(tmp_path / "damaged", manifest, tok)
+    skipped: Counter[str] = Counter()
     # Byte-level fixtures need more room for the multi-turn tool transcript.
-    pairs = build_local_preference_pairs(tok, target_pairs=2048, pref_slot_len=4096, targeted=True)
+    pairs = build_local_preference_pairs(
+        tok, target_pairs=2048, pref_slot_len=4096, targeted=True, parent_users=prior, parent_skipped=skipped,
+    )
+    assert skipped == {"local_verified_inline": 1}
+    assert all(t.content != duplicate for pair in pairs for t in pair.prompt_turns if t.role == "user")
     assert len({p.pair_id for p in pairs}) == 2048
     assert prompts.isdisjoint(p.prompt_turns[-1].content for p in pairs)
-    kinds = Counter(p.source.removeprefix("local_verified_") for p in pairs)
+    kinds = Counter(p.source.removeprefix("local_verified_").split("_")[0] for p in pairs)
     assert kinds == {
         "inline": 320, "lines": 320, "outputs": 128, "paragraphs": 128, "prefix": 128,
         "minimum": 64, "maximum": 64, "kv": 192, "stars": 192,
-        "rename": 192, "missing": 128, "extra": 64, "math": 32, "tools": 32, "grounded": 32, "code": 32,
+        "rename": 128, "missing": 128, "extra": 128, "math": 32, "tools": 32, "grounded": 32, "code": 32,
     }
+    counts = Counter(p.source.removeprefix("local_verified_") for p in pairs)
+    assert counts["inline_cut"] == counts["lines_cut"] == counts["lines"] == 160
+    assert counts["kv"] == counts["kv_joined"] == counts["kv_header"] == 48
+    assert counts["kv_missing"] == counts["kv_suffix"] == 24
+    assert counts["stars_suffix"] == 16
+    assert {(counts[f"{name}_body"], counts[f"{name}_scalar"], counts[f"{name}_range"])
+            for name in ("rename", "extra", "missing")} == {(32, 16, 16)}
+    assert counts["stars_plain"] == counts["stars_header"] == 32
+    assert counts["outputs_gaps"] == 32
+    assert counts["paragraphs_prose"] == counts["outputs_prose"] == counts["outputs_extra"] == 16
     stars: Counter[tuple[int, int]] = Counter()
     for pair in pairs:
         kind = pair.source.removeprefix("local_verified_")
@@ -5168,13 +5209,24 @@ def test_targeted_preference_mixture_and_splits() -> None:
             assert prompt.endswith(good)
             assert bad.startswith(good)
             assert len(bad) > len(good)
+        elif kind.endswith("_cut"):
+            assert good.startswith(bad)
+            assert len(good) > len(bad)
+        elif kind.endswith(("_body", "_range", "_scalar")):
+            assert good.splitlines()[1] == bad.splitlines()[1]
+            assert good.splitlines()[2] != bad.splitlines()[2]
+            assert ("if values " in bad) == kind.endswith("_scalar")
+            assert ("if i " in bad) == kind.endswith("_range")
+            assert "if i " not in good
         elif kind == "kv":
             assert good.count("\n") == 3
             assert bad.replace("\n\n", "\n") == good
-        elif kind == "stars":
+        elif kind.startswith("stars"):
             n = good.count("\n* ")
-            stars[(n, bad.count("\n* ") - n)] += 1
+            stars[(n, sum(line.startswith("* ") for line in bad.splitlines()) - n)] += 1
             assert f"exactly {n} " in prompt
+            if kind == "stars_plain":
+                assert bad == prompt.splitlines()[-1]
         elif kind in {"minimum", "maximum"}:
             assert f"{len(good.split())} whitespace-separated" in prompt
             assert len(bad.split()) - len(good.split()) == (-1 if kind == "minimum" else 1)
@@ -5189,4 +5241,8 @@ def test_targeted_preference_mixture_and_splits() -> None:
             assert bad.split()[0] not in prompt
         elif kind == "code":
             assert good.startswith("```python")
-    assert stars == {(n, delta): 24 for n in range(2, 6) for delta in (-1, 1)}
+    assert stars == {(n, delta): count for n in range(2, 6) for delta, count in ((-n, 8), (-1, 4), (0, 28), (1, 8))}
+    assert all(
+        pair.rejected_turn.content == pair.chosen_turn.content.partition("\n")[2]
+        for pair in pairs if pair.source.endswith("_suffix")
+    )

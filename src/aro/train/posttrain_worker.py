@@ -45,7 +45,7 @@ from aro.data.posttrain_data import (
     verify_build_with_sha,
     verify_exclusion_payload,
 )
-from aro.data.posttrain_preferences import preference_panel
+from aro.data.posttrain_preferences import preference_generation_task, preference_panel
 from aro.data.posttrain_tasks import (
     make_code,
     make_compositional_chat,
@@ -130,6 +130,7 @@ from aro.train.posttrain_runner import (
     build_posttrain_optimizer,
     build_reference_score_cache,
     max_replay_ratio_error,
+    preference_log_probs,
     run_stage,
     step_update,
     train_online,
@@ -1058,6 +1059,9 @@ def score_task_ids(  # noqa: PLR0911, PLR0913
     if p.stop_reason != "im_end":
         return 0.0, f"bad_stop:{p.stop_reason}"
     pk = task.private_key
+    if "preference_kind" in pk:
+        verdict = _verify_preference_turn(task, p, sandbox_backend)
+        return verdict.score, verdict.failure_reason
     if task.domain == "chat":
         passed_c, reason_c = verify_compositional_chat(task, p.content)
         return (1.0, None) if passed_c else (0.0, reason_c)
@@ -1109,13 +1113,62 @@ def score_task_ids(  # noqa: PLR0911, PLR0913
         )
         return out.reward, out.failure_reason
 
+    return _score_code_answer(task, p.content, sandbox_backend)
+
+
+def _verify_preference_turn(
+    task: Task, parsed: ParsedAssistantTurn, backend: SandboxBackend,
+) -> VerificationVerdict:
+    """Keep the independent content grade even if the model ran out of tokens."""
+    valid = parsed.stop_reason == "im_end"
+    reward, reason = (
+        (0.0, "unexpected_tool_call") if parsed.tool_calls
+        else score_preference_answer(task, parsed.content, backend)
+    )
+    passed = reward > 0.0 and valid
+    return VerificationVerdict(
+        passed, float(passed), valid, reason if valid else f"bad_stop:{parsed.stop_reason}",
+        content_passed=reward > 0.0,
+    )
+
+
+def score_preference_answer(  # noqa: PLR0911
+    task: Task, answer: str, sandbox_backend: SandboxBackend
+) -> tuple[float, str | None]:
+    """Grade visible content independently of the stop, with private calls for Python."""
+    key = task.private_key
+    if "preference_kind" not in key:
+        raise ValueError("Expected a targeted preference task")
+    if not answer.strip():
+        return 0.0, "empty_answer"
+    if task.domain == "code":
+        return _score_code_answer(task, answer, sandbox_backend)
+    kind = str(key["preference_kind"])
+    if kind in {"minimum", "maximum"}:
+        count = len(answer.split())
+        bound = int(str(key["word_bound"]))
+        if (kind == "minimum" and count < bound) or (kind == "maximum" and count > bound):
+            return 0.0, "word_bound"
+        answer = " ".join(answer.split())
+    answers = cast("list[str]", key["answers"])
+    if answer in answers:
+        return 1.0, None
+    if any(target.startswith(answer) for target in answers):
+        return 0.0, "premature_ending"
+    if any(answer.startswith(target) for target in answers):
+        return 0.0, "extra_text"
+    return 0.0, "content_or_format"
+
+
+def _score_code_answer(task: Task, answer: str, sandbox_backend: SandboxBackend) -> tuple[float, str | None]:
+    pk = task.private_key
     raw_cases = cast("list[dict[str, object]]", pk["cases"])
     case_args = tuple(tuple(cast("list[JsonValue]", c["args"])) for c in raw_cases)
     expected_outs = tuple(cast("JsonValue", c["expected"]) for c in raw_cases)
-    fences = cast("list[str]", _CODE_FENCE_RE.findall(p.content))
+    fences = cast("list[str]", _CODE_FENCE_RE.findall(answer))
     if len(fences) > 1:
         return 0.0, "ambiguous_code_fences"
-    code_src = fences[0] if fences else p.content
+    code_src = fences[0] if fences else answer
     job = SandboxJob(
         job_id=task.task_id,
         language=str(pk.get("language", "python")),
@@ -1889,7 +1942,9 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 is_primary=ctx.is_primary,
             ):
                 pref_probe_model.zero_grad(set_to_none=True)
-                lp_pw = pref_probe_model.forward_action_log_probs(px_d, py_d, None, chunk_size=cal_chunk_size)
+                lp_pw = preference_log_probs(
+                    pref_probe_model, px_d, py_d, cm_d, rm_d, mode=pref_mode, chunk_size=cal_chunk_size
+                )
                 pw_mask = (cm_d | rm_d).to(lp_pw.dtype)
                 if bool(pw_mask.any().item()):
                     backward_loss(-(lp_pw * pw_mask).sum() / pw_mask.sum().clamp_min(1.0))
@@ -1898,7 +1953,9 @@ def _run_calibrate_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 t_p0 = time.perf_counter()
                 for _ in range(timed_iters):
                     pref_probe_model.zero_grad(set_to_none=True)
-                    lp_pt = pref_probe_model.forward_action_log_probs(px_d, py_d, None, chunk_size=cal_chunk_size)
+                    lp_pt = preference_log_probs(
+                        pref_probe_model, px_d, py_d, cm_d, rm_d, mode=pref_mode, chunk_size=cal_chunk_size
+                    )
                     if bool(pw_mask.any().item()):
                         backward_loss(-(lp_pt * pw_mask).sum() / pw_mask.sum().clamp_min(1.0))
                 if dev.type == "cuda":
@@ -2062,6 +2119,8 @@ def _verify_eval_case(  # noqa: PLR0913
         )
     if case.case_id in task_map:
         task_obj = task_map[case.case_id]
+        if case.domain == "preference_generation":
+            return _verify_preference_turn(task_obj, parsed_any, sandbox_backend)
         rew, err = score_task_ids(
             task_obj,
             gen_ids,
@@ -2311,7 +2370,7 @@ def targeted_preference_cases(
         rejected = (*prompt, *encode_literal(tok, row.rejected), IM_END_ID)
         if chosen == rejected:
             raise ValueError("Identical rendered preference branches")
-        cid = f"{split}_pref_v1_{row.kind}_{seed}_{i}"
+        cid = f"{split}_pref_v2_{row.kind}_{seed}_{i}"
         cases.append(EvalCase(
             cid, cid, "preference", prompt, 0, chosen_ids=chosen, rejected_ids=rejected,
             private_digest=stable_digest(asdict(row)),
@@ -2579,11 +2638,21 @@ def build_eval_panel_and_tasks(  # noqa: PLR0913, PLR0914, PLR0915
             )
         )
 
+    if targeted:
+        for ranked, row in zip(targeted, preference_panel(seed, panel_kind, cases_per_domain), strict=True):
+            task = preference_generation_task(row, ranked.case_id, max_new_tokens)
+            task_map[task.task_id] = task
+            cases.append(EvalCase(
+                task.task_id, task.group_id, "preference_generation", ranked.prompt_ids,
+                max_new_tokens, private_digest=_private_task_digest(task),
+            ))
+
     return (
         EvalPanel(
             panel_id=panel_id,
             panel_kind=panel_kind,
             cases=tuple(cases),
+            verifier_version="preference_generation_v2" if targeted else "v1",
             raw_windows=tuple(raw_windows),
             raw_window_utf8_bytes=tuple(raw_bytes),
             long_docs=tuple(long_docs),
@@ -2678,6 +2747,8 @@ def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
             output_tokens=int(str(c["output_tokens"])),
             failure_reason=None if c.get("failure_reason") is None else str(c["failure_reason"]),
             context_budget=int(str(c.get("context_budget", 0))),
+            chosen_sum=None if c.get("chosen_sum") is None else float(str(c["chosen_sum"])),
+            rejected_sum=None if c.get("rejected_sum") is None else float(str(c["rejected_sum"])),
         )
         for c in cast("list[dict[str, object]]", raw["cases"])
     )
@@ -2792,13 +2863,44 @@ def _summarize_grounding_diagnostics(grounding_cases: Sequence[EvalCaseResult]) 
     return g_diag
 
 
-def _summarize_eval_domain_diagnostics(report: StageEvalReport) -> dict[str, object]:
+def _summarize_preference_generations(
+    cases: Sequence[EvalCaseResult], ranks: Sequence[EvalCaseResult],
+    task_map: dict[str, Task] | None,
+) -> dict[str, object]:
+    ranked = {r.case_id: r.passed for r in ranks}
+
+    def _counts(rows: Sequence[EvalCaseResult]) -> dict[str, object]:
+        return {
+            **_rate_bucket(rows),
+            "matched_rankings": sum(c.group_id in ranked for c in rows),
+            "ranking_wins": sum(ranked.get(c.group_id, False) for c in rows),
+            "ranking_wins_without_generation_pass": sum(
+                ranked.get(c.group_id, False) and not c.passed for c in rows
+            ),
+            "failure_reasons": _failure_reason_counts(rows),
+        }
+
+    by_family: dict[str, list[EvalCaseResult]] = {}
+    if task_map is not None:
+        for case in cases:
+            name = str(task_map[case.case_id].private_key["preference_kind"])
+            by_family.setdefault(name, []).append(case)
+    return {**_counts(cases), "by_family": {k: _counts(v) for k, v in by_family.items()}}
+
+
+def _summarize_eval_domain_diagnostics(
+    report: StageEvalReport, task_map: dict[str, Task] | None = None,
+) -> dict[str, object]:
     """Summarize per-level math, per-variant grounding, warehouse chain, and failure-reason diagnostics."""
     by_dom: dict[str, list[EvalCaseResult]] = {}
     for c in report.cases:
         by_dom.setdefault(c.domain, []).append(c)
 
     out: dict[str, object] = {}
+    if generations := by_dom.get("preference_generation"):
+        out["preference_generation"] = _summarize_preference_generations(
+            generations, by_dom.get("preference", ()), task_map,
+        )
     if math_cases := by_dom.get("math"):
         out["math"] = _summarize_math_diagnostics(math_cases)
     if grounding_cases := by_dom.get("grounding"):
@@ -2918,6 +3020,61 @@ def _record_chat_transcript_if_needed(
         local_chat_transcripts[case.case_id] = rec
 
 
+def _write_dev_preference_evidence(  # noqa: PLR0913, PLR0917
+    directory: Path, role: Literal["parent", "candidate"], panel: EvalPanel,
+    report: StageEvalReport, task_map: dict[str, Task], records: Sequence[dict[str, object]], tok: Tokenizer,
+) -> None:
+    """Publish the dev-only paired evidence with visible answers and independent stop fields."""
+    if panel.panel_kind != "dev" or report.panel_kind != "dev" or report.truncated_by_deadline:
+        raise ValueError("Preference exports require a complete dev report")
+    by_id = {r.case_id: r for r in report.cases}
+    captured = {str(r["case_id"]): r for r in records}
+    ranks = [c for c in panel.cases if c.domain == "preference" and c.eligible]
+    if len(captured) != len(records) or set(captured) != {f"{c.case_id}_generation" for c in ranks}:
+        raise ValueError("Incomplete preference generation evidence")
+    roster: list[dict[str, object]] = []
+    scores: list[dict[str, object]] = []
+    protocol = stable_digest({"panel": report.panel_sha256, "scoring": "fp32_greedy_mean_im_end_v2"})
+    for c in ranks:
+        rank = by_id[c.case_id]
+        gen = by_id[f"{c.case_id}_generation"]
+        rec = captured[gen.case_id]
+        task = task_map[gen.case_id]
+        if c.chosen_ids is None or c.rejected_ids is None or rank.chosen_sum is None or rank.rejected_sum is None:
+            raise ValueError("Missing preference branch scores")
+        if gen.group_id != c.case_id or (rec["stop_reason"] == "im_end") != gen.valid_stop:
+            raise ValueError("Mismatched preference case or stop reason")
+        if (not isinstance(rec["content_passed"], bool)
+            or (rec["tool_calls"] != 0 and rec["content_passed"])
+            or (rec["content_passed"] and gen.valid_stop) != gen.passed):
+            raise ValueError("Preference generation evidence disagrees with its report")
+        shared = {
+            "id": c.case_id, "panel": report.panel_sha256,
+            "chosen_tokens": len(c.chosen_ids) - len(c.prompt_ids),
+            "rejected_tokens": len(c.rejected_ids) - len(c.prompt_ids),
+        }
+        roster.append({
+            **shared, "group_id": c.group_id, "family": task.private_key["preference_kind"],
+            "prompt": task.prompt_turns[0].content,
+            "chosen": tok.decode(list(c.chosen_ids[len(c.prompt_ids):-1]), skip_special_tokens=False),
+            "rejected": tok.decode(list(c.rejected_ids[len(c.prompt_ids):-1]), skip_special_tokens=False),
+        })
+        scores.append({
+            **shared, "protocol": protocol, "checkpoint": report.checkpoint_sha256,
+            "chosen_sum": rank.chosen_sum, "rejected_sum": rank.rejected_sum,
+            "passed": rec["content_passed"], "valid_stop": gen.valid_stop,
+            "output_tokens": gen.output_tokens, "generated": rec["content"],
+            "stop_reason": rec["stop_reason"], "tool_calls": rec["tool_calls"],
+            "failure_reason": gen.failure_reason,
+        })
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name, rows in (("roster", roster), (role, scores)):
+        dest = directory / f"{name}.jsonl"
+        tmp = dest.with_suffix(".jsonl.tmp")
+        _ = tmp.write_text("".join(json.dumps(row, allow_nan=False) + "\n" for row in rows), encoding="utf-8")
+        _ = tmp.replace(dest)
+
+
 def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     payload: dict[str, object],
@@ -3003,6 +3160,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         preference_exclusions=exclusions if build_dir is not None and not allow_fixture else None,
     )
     panel_sha = panel.sha256()
+    export_dev_preferences = panel_kind == "dev" and eval_stage_name == "pref"
+    evidence_dir = attempt_dir / "dev_preference"
     ref_rep_raw = payload.get("reference_report_path")
     ref_report = None
     if ref_rep_raw and payload.get("baseline_checkpoint"):
@@ -3018,17 +3177,20 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         else PUBLIC_EVAL_CACHE_DIR
     )
 
-    def _run_eval_for(  # noqa: PLR0915
+    def _run_eval_for(  # noqa: PLR0913, PLR0915
         mdl: AROLanguageModel,
         ckpt_sha: str,
         pub_macro_override: float | None,
         pub_details_out: dict[str, object] | None = None,
         chat_transcripts_out: list[dict[str, object]] | None = None,
+        *,
+        preference_answers: list[dict[str, object]] | None = None,
     ) -> StageEvalReport:
         active_worlds: dict[str, ToolWorldState] = dict(world_map)
         active_py_calls: dict[str, set[str]] = {}
         failed_tool_reasons: dict[str, str] = {}
         local_chat_transcripts: dict[str, dict[str, object]] = {}
+        local_answers: dict[str, dict[str, object]] = {}
         tool_state_lock = threading.Lock()
         use_eval_compile = bool(payload.get("use_compile", dev.type == "cuda"))
 
@@ -3086,6 +3248,14 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             _record_chat_transcript_if_needed(
                 chat_transcripts_out, local_chat_transcripts, tool_state_lock, (case, gen_ids, verdict, tok, bt)
             )
+            if preference_answers is not None and case.domain == "preference_generation":
+                visible = parse_assistant_turn_ids(gen_ids, bt)
+                with tool_state_lock:
+                    local_answers[case.case_id] = {
+                        "case_id": case.case_id, "content_passed": verdict.content_passed,
+                        "content": visible.content, "stop_reason": visible.stop_reason,
+                        "tool_calls": len(visible.tool_calls),
+                    }
             return verdict
 
         pub_details = {} if pub_details_out is None else pub_details_out
@@ -3165,16 +3335,20 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             chat_transcripts_out.extend(
                 _collect_ordered_chat_transcripts(panel, local_chat_transcripts, ctx, distributed=distributed)
             )
+        if preference_answers is not None:
+            preference_answers.extend(_collect_ordered_chat_transcripts(panel, local_answers, ctx, distributed=distributed))
         return rep
 
     child_pub_details: dict[str, object] = {}
     child_chat_transcripts: list[dict[str, object]] = []
+    child_answers: list[dict[str, object]] = []
     child_report = _run_eval_for(
         model,
         checkpoint_sha256,
         None if payload.get("public_macro") is None else float(str(payload["public_macro"])),
         child_pub_details,
         child_chat_transcripts,
+        preference_answers=child_answers if export_dev_preferences else None,
     )
     out: dict[str, object] = {
         "stage": "eval",
@@ -3182,7 +3356,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "checkpoint": str(payload["parent_checkpoint"]),
         "checkpoint_sha256": checkpoint_sha256,
         "report": asdict(child_report),
-        "domain_diagnostics": _summarize_eval_domain_diagnostics(child_report),
+        "domain_diagnostics": _summarize_eval_domain_diagnostics(child_report, task_map),
         "public_eval_details": child_pub_details,
         "promoted": False,
     }
@@ -3203,7 +3377,12 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             _ = atomic_write_json(attempt_dir / "eval_report.json", out)
         return out
 
-    def _eval_or_load_cached_checkpoint_report(
+    if ctx.is_primary and export_dev_preferences:
+        role = "candidate" if payload.get("baseline_checkpoint") else "parent"
+        _write_dev_preference_evidence(evidence_dir, role, panel, child_report, task_map, child_answers, tok)
+        out["dev_preference_path"] = str(evidence_dir)
+
+    def _eval_or_load_cached_checkpoint_report(  # noqa: PLR0912
         ckpt_raw: str,
         *,
         expected_sha: object,
@@ -3232,6 +3411,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         )[:24]
         cache_file = output_root / "posttrain" / "eval_cache" / f"{cache_key}.json"
         cached_rep: StageEvalReport | None = None
+        answers: list[dict[str, object]] = []
         if ctx.is_primary and cache_file.is_file():
             raw_cached = cast("dict[str, object]", json.loads(cache_file.read_text(encoding="utf-8")))
             cand_cached = _stage_eval_report_from_dict(raw_cached)
@@ -3242,6 +3422,11 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             ):
                 validate_eval_roster(panel, cand_cached)
                 cached_rep = cand_cached
+                if export_dev_preferences and write_index:
+                    answers = cast("list[dict[str, object]]", raw_cached["dev_preference_answers"])
+                    if stable_digest(answers) != raw_cached.get("dev_preference_answers_sha256"):
+                        raise ValueError("Cached preference answers failed their digest check")
+                    _write_dev_preference_evidence(evidence_dir, "parent", panel, cand_cached, task_map, answers, tok)
         hit = cached_rep is not None
         if ctx.world_size > 1 and dist.is_initialized():
             hit = bool(allreduce_any_bool_(torch.tensor(hit, device=dev, dtype=torch.bool), ctx).item())
@@ -3263,12 +3448,19 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             eval_model,
             str(eval_meta["checkpoint_sha256"]),
             None if public_macro_override is None else float(str(public_macro_override)),
+            preference_answers=answers if export_dev_preferences else None,
         )
         del eval_model
         if rep.truncated_by_deadline:
             return None, False, True
         if ctx.is_primary:
-            _ = atomic_write_json(cache_file, asdict(rep))
+            cache_data = asdict(rep)
+            if export_dev_preferences:
+                cache_data["dev_preference_answers"] = answers
+                cache_data["dev_preference_answers_sha256"] = stable_digest(answers)
+                if write_index:
+                    _write_dev_preference_evidence(evidence_dir, "parent", panel, rep, task_map, answers, tok)
+            _ = atomic_write_json(cache_file, cache_data)
             if write_index:
                 idx_rel = eval_baseline_cache_index_relpath(
                     baseline_sha256=sha_key,
@@ -3331,6 +3523,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             base_rep_file = attempt_dir / "baseline_report.json"
             _ = atomic_write_json(base_rep_file, asdict(parent_report))
             out["baseline_report_path"] = str(base_rep_file)
+            if eval_stage_name == "pref":
+                out["baseline_domain_diagnostics"] = _summarize_eval_domain_diagnostics(parent_report, task_map)
             orig_base_report: StageEvalReport | None = None
             base_rep_raw = payload.get("base_report_path")
             if base_rep_raw:

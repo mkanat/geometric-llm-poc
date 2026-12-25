@@ -40,6 +40,7 @@ type EvalDomain = Literal[
     "grounding",
     "chat",
     "preference",
+    "preference_generation",
     "chat_broad",
     "code_broad",
 ]
@@ -160,6 +161,7 @@ class VerificationVerdict:
     score: float
     valid_stop: bool
     failure_reason: str | None = None
+    content_passed: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +177,8 @@ class EvalCaseResult:
     output_tokens: int
     failure_reason: str | None = None
     context_budget: int = 0
+    chosen_sum: float | None = None
+    rejected_sum: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,7 +325,7 @@ def _score_raw_windows_fp64(
     return nll_sum, total_targets, total_bytes, bpb
 
 
-def _score_branch_mean_lp(
+def _score_branch_sum_lp(
     model: AROLanguageModel,
     prompt_len: int,
     full_ids: Sequence[int],
@@ -333,7 +337,10 @@ def _score_branch_mean_lp(
     targets = torch.tensor([full_ids[1:]], dtype=torch.long, device=dev)
     nll = model.forward_token_nll(ids, targets).to(torch.float64)[0]
     branch_nll = nll[prompt_len - 1 :]
-    return float(-branch_nll.mean().item())
+    value = float(-branch_nll.sum().item())
+    if not math.isfinite(value) or value > 0:
+        raise ValueError("Invalid preference log probability sum")
+    return value
 
 
 def score_preference_case(model: AROLanguageModel, case: EvalCase, dev: torch.device) -> EvalCaseResult:
@@ -344,9 +351,10 @@ def score_preference_case(model: AROLanguageModel, case: EvalCase, dev: torch.de
         raise ValueError("Preference branch must extend non-empty prompt_ids")
     if any(ids[:len(case.prompt_ids)] != case.prompt_ids for ids in (case.chosen_ids, case.rejected_ids)):
         raise ValueError("Preference case has inconsistent prompts")
-    c_lp = _score_branch_mean_lp(model, len(case.prompt_ids), case.chosen_ids, dev)
-    r_lp = _score_branch_mean_lp(model, len(case.prompt_ids), case.rejected_ids, dev)
-    passed = c_lp > r_lp
+    prefix = len(case.prompt_ids)
+    c_lp = _score_branch_sum_lp(model, prefix, case.chosen_ids, dev)
+    r_lp = _score_branch_sum_lp(model, prefix, case.rejected_ids, dev)
+    passed = c_lp / (len(case.chosen_ids) - prefix) > r_lp / (len(case.rejected_ids) - prefix)
     return EvalCaseResult(
         case_id=case.case_id,
         group_id=case.group_id,
@@ -357,6 +365,8 @@ def score_preference_case(model: AROLanguageModel, case: EvalCase, dev: torch.de
         output_tokens=len(case.chosen_ids) - len(case.prompt_ids),
         failure_reason=None if passed else "rejected_preferred",
         context_budget=case.context_budget,
+        chosen_sum=c_lp,
+        rejected_sum=r_lp,
     )
 
 
@@ -1036,6 +1046,16 @@ def _check_reference_promotion(  # noqa: PLR0913
     return ref_primary_delta, ref_positive_ci
 
 
+def _check_preference_generations(report: StageEvalReport, reasons: list[str]) -> None:
+    """Require one independently generated answer for each ranked prompt."""
+    ranks = {c.case_id for c in report.cases if c.domain == "preference"}
+    generations = [c for c in report.cases if c.domain == "preference_generation"]
+    if len(generations) != len(ranks) or {c.group_id for c in generations} != ranks:
+        reasons.append("preference promotion requires a generation for every ranked prompt")
+    if any(c.passed and not c.valid_stop for c in generations):
+        reasons.append("preference generation passed without a valid stop")
+
+
 def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     stage: StageName,
     parent: StageEvalReport,
@@ -1069,6 +1089,9 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     reasons: list[str] = []
     if parent.truncated_by_deadline or child.truncated_by_deadline:
         reasons.append("evaluation truncated by wall-clock deadline")
+    if stage == "pref":
+        _check_preference_generations(parent, reasons)
+        _check_preference_generations(child, reasons)
     if child.panel_kind == "locked":
         if set(parent.domains.keys()) != set(child.domains.keys()):
             reasons.append("locked promotion has mismatched evaluated domains between parent and child")

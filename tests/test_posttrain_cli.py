@@ -1893,10 +1893,8 @@ def test_pending_eval_resume_does_not_double_count_stage_or_eval(tmp_path: Path)
     sft_est = cast("dict[str, object]", est["sft"])
     eval_est = cast("dict[str, object]", est["eval"])
     assert float(str(sft_est["usd"])) == pytest.approx(0.0)
-    expected_eval_h = (
-        3.0 * estimate(plan, jobs=(ScheduledJob("eval", "eval"),), include_cpu_build=False).eval.wall_hours
-        + estimate(plan, jobs=(ScheduledJob("eval_locked", "eval"),), include_cpu_build=False).eval.wall_hours
-    )
+    # All evaluation jobs remain, each priced for the stage it evaluates.
+    expected_eval_h = estimate(plan, include_cpu_build=False).eval.wall_hours
     assert float(str(eval_est["wall_hours"])) == pytest.approx(expected_eval_h, rel=1e-6)
     assert res.get("halted_reason") is None
     assert [c[0] for c in fake.calls] == ["eval", "pref", "eval", "rl", "eval", "eval"]

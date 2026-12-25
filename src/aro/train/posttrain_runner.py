@@ -202,6 +202,29 @@ def make_posttrain_wsd(peak_lr: float, total_steps: int) -> WsdSchedule:
     )
 
 
+def preference_log_probs(  # noqa: PLR0913
+    model: AROLanguageModel,
+    x: Tensor,
+    y: Tensor,
+    chosen: Tensor,
+    rejected: Tensor,
+    *,
+    mode: str,
+    chunk_size: int,
+) -> Tensor:
+    """Score both responses with full context and full-vocabulary normalization.
+
+    SimPO needs the readout only at scored positions. Scatter back into the
+    packed layout to preserve the per-row reductions. DPO keeps the same dense
+    readout shape and chunk boundaries as the frozen reference cache.
+    """
+    if mode != "simpo":
+        return model.forward_action_log_probs(x, y, None, chunk_size=chunk_size)
+    mask = chosen | rejected
+    selected = model.forward_action_log_probs(x, y, mask, chunk_size=chunk_size)
+    return selected.new_zeros(x.shape).masked_scatter(mask, selected)
+
+
 def _pair_scores(lp: Tensor, chosen: Tensor, rejected: Tensor) -> PairScores:
     # Use the same accumulator and reduction order for cached and live DPO scores.
     return PairScores(
@@ -588,12 +611,16 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         x, y, c_mask, r_mask, pair_idxs = cast(
             "tuple[Tensor, Tensor, Tensor, Tensor, Sequence[int]]", mb
         )
-        lp = model.forward_action_log_probs(x.to(dev), y.to(dev), None, chunk_size=cfg.chunk_size)
+        pair_cfg = cfg.pair_cfg or PairLossConfig()
+        cm, rm = c_mask.to(dev), r_mask.to(dev)
+        lp = preference_log_probs(
+            model, x.to(dev), y.to(dev), cm, rm, mode=pair_cfg.mode, chunk_size=cfg.chunk_size
+        )
         if ref_cache is not None:
             lp = lp.to(torch.float64)
-        scores = _pair_scores(lp, c_mask.to(dev), r_mask.to(dev))
+        scores = _pair_scores(lp, cm, rm)
         ref_scores = None if ref_cache is None else ref_cache.slice_batch(pair_idxs, dev, lp.dtype)
-        terms = pair_loss(scores, ref_scores, cfg.pair_cfg or PairLossConfig())
+        terms = pair_loss(scores, ref_scores, pair_cfg)
         terms.metrics["consumed_tokens"] = float(x.numel())
         return terms
 

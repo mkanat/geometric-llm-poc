@@ -1257,6 +1257,44 @@ def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_referen
     assert r_locked_noisy_ref.reference_primary_delta.ci95_low <= 0.0
 
 
+def test_preference_promotion_requires_matched_generations_and_protects_them() -> None:
+    def _pref(rank: float, generated: float) -> StageEvalReport:
+        report = _make_report("pref", {
+            "preference": [rank] * 4,
+            "preference_generation": [generated] * 4,
+        }, panel_kind="dev")
+        return replace(report, cases=tuple(
+            replace(c, group_id=c.case_id.replace("preference_generation_", "preference_"))
+            for c in report.cases
+        ))
+
+    parent = _pref(0.0, 1.0)
+    candidate = _pref(1.0, 1.0)
+    ok = promotion_report("pref", parent, candidate, n_resamples=200)
+    assert ok.promote
+    assert ok.primary_metric == "preference"
+    assert ok.domain_deltas["preference_generation"].delta == 0
+    dropped = promotion_report("pref", parent, _pref(1.0, 0.0), n_resamples=200)
+    assert not dropped.promote
+    assert any("preference_generation" in s for s in dropped.reasons)
+    rank_only = promotion_report(
+        "pref", _make_report("pref", {"preference": [0.0, 0.0]}, panel_kind="dev"),
+        _make_report("pref", {"preference": [1.0, 1.0]}, panel_kind="dev"), n_resamples=200,
+    )
+    assert not rank_only.promote
+    assert any("every ranked prompt" in s for s in rank_only.reasons)
+
+    def _broken(report: StageEvalReport, change: str) -> StageEvalReport:
+        last = report.cases[-1]
+        bad = replace(last, group_id="other") if change == "mismatch" else replace(last, valid_stop=False)
+        return replace(report, cases=(*report.cases[:-1], bad))
+
+    for change in ("mismatch", "invalid"):
+        assert not promotion_report(
+            "pref", _broken(parent, change), _broken(candidate, change), n_resamples=200,
+        ).promote
+
+
 def test_frozen_roster_rejects_shared_omissions() -> None:
     """A missing case on both sides must not turn a tie into a gain."""
     from aro.train.posttrain_eval import validate_eval_roster  # noqa: PLC0415

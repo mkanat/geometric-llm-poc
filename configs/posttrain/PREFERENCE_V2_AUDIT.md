@@ -1,0 +1,82 @@
+# ARO preference training and grading audit
+
+25 December 2026 · Offline diagnosis and CPU verification
+
+The v5 SFT parent preferred the full answer to a repeated last line in **11 of 11** two-line copy tasks. Given only the prompts, it stopped after the first line on all 11. Replacing the repeated line with a first-line-only alternative produced **0 of 11** ranking wins. The original targeted recipe had 320 two-line training pairs and zero early endings.
+
+The [revised campaign](campaign_pref.json) starts from v5 SFT step 3,970 (`f448f9663460…`). It needs a new preference data release and a trained candidate to measure an effect. The original SimPO run used a different SFT parent.
+
+## Evidence from the historical run
+
+The archived SFT04 → pref01 run consumed 2,048 pairs over 64 steps. All 64 global scored-token counts matched the packed batches. Maximum absolute error in the reconstructed SimPO margin was below 2 × 10⁻⁷. The archived preference panel had no headroom at 32/32 correct for both checkpoints. Its verdicts and lengths cannot reconstruct missing answer text.
+
+A separate replay retained answers to 128 diagnostic dev prompts. The following checks used those same answers with the same 192-token cap. Passing requires a valid stop.
+
+| Measure | SFT04 | pref01 step 64 |
+| --- | ---: | ---: |
+| Valid stop | 74 | 92 |
+| Original diagnostic content checks and valid stop | 29 | 34 |
+| Rechecked content and valid stop | 21 | 25 |
+| Python behavior and valid stop, out of 30 | 18 | 17 |
+
+The recheck examined facts in word-limited notices and executed Python functions on visible and private cases. A correct signature can hide a count/sum error. Six answers gained a pass and two lost one. The net gain of 3.1 percentage points has a paired 95% bootstrap interval of −0.8 to +7.0 points by case and −2.4 to +11.6 by 12 task families (4,000 draws). These measurements support improved stopping. The task-quality change remains uncertain. The intervals describe this panel and exclude variation across training runs.
+
+## What changed in v2
+
+[The generator](../../src/aro/data/posttrain_preferences.py) uses independent training and evaluation topics and seeds. It selects the next failure type by **accepted** example count so filtering and replacement preserve quotas. Every 32-pair batch contains 30 targeted pairs and two retention pairs.
+
+| Slice | Pairs | What the rejected answers exercise |
+| --- | ---: | --- |
+| Endings | 640 | Inline and two-line copying, each with 160 repetitions and 160 early endings |
+| Instructions | 512 | Missing or wrong separators, extra prose, omitted prefixes, incorrect facts and length constraints |
+| Structured chat | 384 | Joined fields, missing first or last fields, omitted headings and list markers, changed or repeated facts |
+| Python | 384 | 192 name or arity violations, 96 count/sum swaps, 48 list/scalar comparisons and 48 computations over indices |
+| Retention | 128 | 32 each for Python, math, tools and grounding |
+
+The preference review compared the v5 parent's original outputs with both training fixtures. The old fixture had a matching rejection for **1 of 11** observed combinations of task family and error pattern. The v2 fixture covered **11 of 11**. The result held under both grading methods. The revised fixture also covered all nine observed combinations for the v5 parent on the revised panel. A text pattern is a screening heuristic. It cannot certify that a specific failure will disappear after training.
+
+The same check on the original SFT04 and pref01 answers exposed another failure. On requests for two separated responses, SFT04 continued the first line with unrelated prose four times and pref01 did so once. The builder now includes 16 independent examples of this error, balanced between short and long notices. This brought the coverage counts to 5 of 5 for SFT04 and 6 of 6 for pref01 without changing the revised dev panel. These older checkpoints were trained on different data.
+
+The local fixture used the actual v5 tokenizer and the pinned SFT manifest (`dba370e3540f…`). The builder scanned 823,088 complete user turns, including turns inside longer conversations. It rejected five math and two code candidates and replaced them. An independent scan found zero exact matches with the 2,048 packed prompts or the 128 revised dev prompts. The available public cache had zero hits across 4,096 branches. These checks cannot rule out paraphrases or earlier pretraining exposure. The production builder must also apply the full v5 firewall and pinned sources.
+
+The fixture has 2,048 distinct prompts and 164,619 scored tokens. No exact or folded training prompt matched either diagnostic dev panel. Of 144 pairs whose difference disappears after Unicode, case and whitespace folding, 64 test identifier case, 48 test blank lines in fields and 32 test separator spacing. Preserve these differences in the reader. By scored tokens, 843 chosen answers are longer, 748 shorter and 457 tied. The better of always choosing shorter or longer scores 52.3% with half credit on ties, down from 60.6% on the original targeted fixture. Length remains predictive within individual length and arity tasks.
+
+An independent check read the decoded training examples, derived the requirements from the user turn and graded both alternatives. All 1,536 targeted text pairs and 384 targeted Python pairs passed the direction check. The Python check used an isolated interpreter and additional calls. The 128 retention pairs were outside this check.
+
+## Revised dev protocol
+
+Every ranked prompt also gets an independent generation without access to the alternatives. Both sides use the same roster and decoder. The grader checks required text and facts, or runs three visible and six private Python calls in isolation. Hidden inputs include duplicate and boundary values, negative numbers and previously untested list sizes. A second implementation derives results from the public instruction and uses additional inputs. Keep the content verdict and termination separate.
+
+The v5 SFT parent won **93/128** rankings, stopped correctly on **127/128** and generated **41/128** correct answers with valid stops. It failed to generate a passing answer on 54 ranking wins. For two-line copies it won 6/11 rankings and generated 0/11 complete copies. Both the current grader and the independent check agreed with the saved grades on all 128 dev answers. This was a greedy CPU replay at the campaign cap of 1,024 generated tokens. Changes to prompts, alternatives and budgets preclude a direct comparison with the older diagnostic.
+
+### Historical checkpoints on the revised panel
+
+Replaying the **same two historical checkpoints** at that cap gives a second diagnostic of the earlier run. The current and independent graders agreed with the recorded content grades on all 256 answers. No revised dev prompt matched any of the 96,515 user turns in the SFT04 release. The revised pairs cover 6/6 observed family and error combinations for SFT04 and 5/5 for pref01 on these prompts. Neither checkpoint trained on the revised pairs.
+
+| Revised dev measure | SFT04 | pref01 | Gains | Losses |
+| --- | ---: | ---: | ---: | ---: |
+| Strict ranking wins | 92 | 91 | 0 | 1 |
+| Valid stops | 114 | 120 | 9 | 3 |
+| Correct with valid stop | 24 | 27 | 7 | 4 |
+| Inline copies, out of 11 | 4 | 8 | 4 | 0 |
+| Python behavior, out of 30 | 18 | 17 | 1 | 2 |
+
+The net change in task correctness was +2.3 percentage points. The paired 95% interval is −2.3 to +7.0 points by case and −2.4 to +9.3 by family. Four inline copies account for the entire net gain and offset a one-case decline on Python. Two word-limited answers improved and two regressed. The panels share task templates, so they cannot be pooled as independent replications. The observation gives no basis to declare an overall quality gain or diagnose a broken SimPO loss.
+
+## Training checks
+
+Only 164,619 of the 4,194,304 packed positions need vocabulary scores. SimPO now runs the full backbone and normalizes over the full vocabulary at each scored position, including answer stops. The training and calibration paths share the same implementation. DPO retains the dense readout used in its reference cache.
+
+On the v5 SFT parent, sampling one pair from each of the 53 sources gave identical rankings with the fixed-width SimPO readout, the dense packed readout and separate forwards for each branch. The largest absolute difference against dense packed scores was below 0.00079 nats per token and 0.000058 in the mean gap. Changing only the preceding chosen response left the rejected token scores bitwise unchanged on all 53 pairs. This sample weights rare sources heavily.
+
+On CPU, a tiny random model and the v5 tokenizer gave identical first-update losses, margins and counts with both readouts on the same 32 pairs. The global gradient norms differed by less than 10⁻⁸. A separate test compares parameter gradients on uneven, padded examples. The worker rejected a checkpoint from the earlier fixture when its input digest failed to match the revised data.
+
+The small model completed the full 64-update schedule. Restarting at step 32 reproduced every subsequent loss, margin and token count. All 1,578,885 final model parameters matched exactly. On four CPU threads, gradient norms differed by less than 2.81 × 10⁻¹⁰ and Adam's moment estimates by less than 1.87 × 10⁻⁹. Two one-thread restarts produced byte-identical step 33 telemetry, inference and resume files. GPU throughput and v5 training outcomes remain unmeasured.
+
+## Reproduce and evaluate
+
+Use [the preference review walkthrough](../../src/aro/POST_TRAINING.md#preference-training-preference-review) and the installed `$preference-review` skill. The optional ARO exporter supports a local `preview` of the recipe with `--sft-build`, then `pairs` on the actual release, `dev` with a verified checkpoint and `regrade` for stored answers. Keep private exports, including `dev_preference/`, out of Git. Compare controls and input digests before joining data. Use `updates` to reconcile global denominators, score counts and the final boundary. Use the original code and skill revisions when reproducing historical results.
+
+The portable review at `post-training-skills` revision `4552c29` can check revised pairs against earlier outputs. Use `--proposal` with each verified plan. This keeps the original training history, checkpoint results and dev split intact. Compare the same task labels and inspect failures by family under both grading methods. On a worker integration test the review read both checkpoints and their raw answers directly from `dev_preference/`. Reusing the baseline cache produced byte-identical exports.
+
+Ranking remains the predeclared primary measure. A missing paired generation, invalid success or regression over two percentage points in the protected generation domain blocks promotion. Report uncertainty and regressions by family even if overall ranking improves. Treat these panels as development diagnostics. Reserve locked confirmation for a separately authorized evaluation.

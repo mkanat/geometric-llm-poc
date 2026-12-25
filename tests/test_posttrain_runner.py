@@ -13,14 +13,16 @@ import pytest
 import torch
 
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.nn_utils import seed_all
+from aro.nn_utils import backward_loss, seed_all
 from aro.train import posttrain_runner as posttrain_runner_mod
 from aro.train.distributed import CoalescedGradAllReducer, DistributedContext
 from aro.train.posttrain_losses import (
     LossTerms,
     PairLossConfig,
+    PairScores,
     PolicyLossConfig,
     advantages,
+    pair_loss,
     selected_policy_loss,
 )
 from aro.train.posttrain_runner import (
@@ -30,6 +32,7 @@ from aro.train.posttrain_runner import (
     StageRunConfig,
     build_posttrain_optimizer,
     build_reference_score_cache,
+    preference_log_probs,
     run_stage,
     step_update,
     train_online,
@@ -279,6 +282,65 @@ def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # 
         _ = resume_boundary(
             ckpt_step2, m_b, opt_b, dev=torch.device("cpu"), expected_stage="sft", expected_input_sha256="wrong"
         )
+
+
+def test_simpo_readout_matches_dense_values_loss_and_gradients() -> None:
+    """Different arm lengths, padding, EOD and partial readout chunks preserve the objective."""
+    m = _tiny_model()
+    ids = torch.tensor([[0, 4, 5, 6, 0, 4, 7, 0, 0, 0], [0, 8, 9, 0, 8, 3, 2, 7, 0, 0]])
+    x, y = ids[:, :-1], ids[:, 1:]
+    cm = torch.tensor([[0, 1, 1, 1, 0, 0, 0, 0, 0], [0, 1, 1, 0, 0, 0, 0, 0, 0]], dtype=torch.bool)
+    rm = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 0, 0], [0, 0, 0, 0, 1, 1, 1, 1, 0]], dtype=torch.bool)
+    dense = m.forward_action_log_probs(x, y, None, chunk_size=4)
+    sparse = preference_log_probs(m, x, y, cm, rm, mode="simpo", chunk_size=4)
+    torch.testing.assert_close(sparse, dense.masked_fill(~(cm | rm), 0))
+
+    def objective(lp: torch.Tensor) -> torch.Tensor:
+        scores = PairScores((lp * cm).sum(1), cm.sum(1), (lp * rm).sum(1), rm.sum(1))
+        return pair_loss(scores, None, PairLossConfig(mode="simpo")).numerator
+
+    expected, actual = objective(dense), objective(sparse)
+    torch.testing.assert_close(actual, expected)
+    backward_loss(expected)
+    gradients = [p.grad.detach().clone() if p.grad is not None else None for p in m.parameters()]
+    m.zero_grad(set_to_none=True)
+    backward_loss(actual)
+    for parameter, gradient in zip(m.parameters(), gradients, strict=True):
+        torch.testing.assert_close(parameter.grad, gradient, atol=1e-5, rtol=1e-5)
+
+
+def test_simpo_resume_restores_optimizer_and_pair_cursor(tmp_path: Path) -> None:
+    """Changing prompt IDs and response lengths expose skipped or replayed rows after restart."""
+    cfg = StageRunConfig(
+        stage="pref", total_steps=4, peak_lr=3e-3, save_every=2, chunk_size=3,
+        pair_cfg=PairLossConfig(mode="simpo"), input_sha256="pairs", parent_sha256="sft",
+    )
+
+    def batch(step: int, _rank: int) -> list[object]:
+        ids = torch.tensor([[0, 4 + step, 9, 2, 0, 4 + step, 10, 11, 2, 0]])
+        short = torch.tensor([[False, True, True, False, False, False, False, False, False]])
+        long = torch.tensor([[False, False, False, False, False, True, True, True, False]])
+        chosen, rejected = (short, long) if step % 2 else (long, short)
+        return [(ids[:, :-1], ids[:, 1:], chosen, rejected, [step])]
+
+    full = tmp_path / "full"
+    resumed = tmp_path / "resumed"
+    run = run_stage(_tiny_model(39), cfg, DistributedContext(), batch, attempt_dir=full)
+    tail = run_stage(
+        _tiny_model(40), cfg, DistributedContext(), batch, attempt_dir=resumed,
+        resume_from=full / "resume_step_000002.pt",
+    )
+    assert tail.losses == run.losses[2:]
+    assert tail.consumed_tokens == run.consumed_tokens == 36
+    assert tail.scored_tokens == run.scored_tokens == 20
+
+    def state(directory: Path) -> tuple[object, object]:
+        saved = cast("dict[str, object]", torch.load(directory / "resume_step_000004.pt", weights_only=True))
+        optimizer = cast("dict[str, object]", saved["optimizer_state"])
+        assert optimizer["state"]
+        return saved["model_state"], optimizer["state"]
+
+    torch.testing.assert_close(state(resumed), state(full), rtol=0.0, atol=0.0)
 
 
 def test_preference_dpo_cache_and_stale_rejection(tmp_path: Path) -> None:

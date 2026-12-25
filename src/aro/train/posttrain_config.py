@@ -251,6 +251,9 @@ class PostTrainDataConfig:
     local_shares: dict[str, float]
     local_python_tool_share: float
     targeted_preferences: bool = False
+    targeted_preference_version: int | None = None
+    preference_parent_build_id: str | None = None
+    preference_parent_manifest_sha256: str | None = None
 
     def __post_init__(self) -> None:  # noqa: PLR0912
         """Validate all data-build sizes, buckets, caps, and domain/source share invariants."""
@@ -258,6 +261,9 @@ class PostTrainDataConfig:
             raise ValueError(f"sft_scored_tokens must be positive, got {self.sft_scored_tokens}")
         if self.targeted_preferences and self.pref_pairs != 2048:
             raise ValueError("Targeted preferences require exactly 2048 pairs")
+        if self.targeted_preference_version != (2 if self.targeted_preferences else None):
+            raise ValueError("Targeted preferences require targeted_preference_version 2 and a fresh build")
+        self._validate_preference_parent()
         if self.pref_pairs < 0:
             raise ValueError(f"pref_pairs must be non-negative, got {self.pref_pairs}")
         if self.max_seq_len not in {2048, 4096, 8192}:
@@ -314,6 +320,15 @@ class PostTrainDataConfig:
         """Whether 4096/8192 long-context buckets are required."""
         return self.include_long_buckets or self.max_seq_len >= 4096
 
+    def _validate_preference_parent(self) -> None:
+        build = self.preference_parent_build_id
+        sha = self.preference_parent_manifest_sha256
+        if self.targeted_preferences:
+            if not build or Path(build).name != build or build == ".." or not sha or not _is_hex_sha256(sha):
+                raise ValueError("Targeted preferences require a pinned SFT parent build ID and manifest SHA-256")
+        elif build is not None or sha is not None:
+            raise ValueError("SFT parent exclusions apply only to targeted preferences")
+
     @property
     def nominal_sft_positions(self) -> int:
         """Nominal packed SFT positions implied by `sft_scored_tokens` and `batch_positions`."""
@@ -324,6 +339,9 @@ class PostTrainDataConfig:
         payload = asdict(self)
         if not self.targeted_preferences:
             del payload["targeted_preferences"]  # Preserve historical data configuration hashes.
+            del payload["targeted_preference_version"]
+            del payload["preference_parent_build_id"]
+            del payload["preference_parent_manifest_sha256"]
         return payload
 
     def canonical_sha256(self) -> str:
@@ -359,7 +377,11 @@ class PostTrainDataConfig:
             "local_shares",
             "local_python_tool_share",
         )
-        reject_unknown_keys("PostTrainDataConfig", raw, (*known, "targeted_preferences"))
+        optional = (
+            "targeted_preferences", "targeted_preference_version",
+            "preference_parent_build_id", "preference_parent_manifest_sha256",
+        )
+        reject_unknown_keys("PostTrainDataConfig", raw, (*known, *optional))
         missing = [k for k in known if k not in raw]
         if missing:
             raise ValueError(f"Missing required PostTrainDataConfig keys: {missing}")
@@ -375,6 +397,18 @@ class PostTrainDataConfig:
             sft_scored_tokens=_require_int(raw, "sft_scored_tokens", "PostTrainDataConfig"),
             pref_pairs=_require_int(raw, "pref_pairs", "PostTrainDataConfig"),
             targeted_preferences=parse_bool("PostTrainDataConfig.targeted_preferences", raw.get("targeted_preferences", False)),
+            targeted_preference_version=(
+                _require_int(raw, "targeted_preference_version", "PostTrainDataConfig")
+                if "targeted_preference_version" in raw else None
+            ),
+            preference_parent_build_id=(
+                _require_str(raw, "preference_parent_build_id", "PostTrainDataConfig")
+                if "preference_parent_build_id" in raw else None
+            ),
+            preference_parent_manifest_sha256=(
+                _require_str(raw, "preference_parent_manifest_sha256", "PostTrainDataConfig")
+                if "preference_parent_manifest_sha256" in raw else None
+            ),
             max_seq_len=_require_int(raw, "max_seq_len", "PostTrainDataConfig"),
             include_long_buckets=parse_bool("PostTrainDataConfig.include_long_buckets", raw["include_long_buckets"]),
             batch_positions=_require_int(raw, "batch_positions", "PostTrainDataConfig"),
@@ -782,6 +816,8 @@ class PostTrainSpec:
                 }
             )
         elif norm == "calibration":
+            if self.pref_method != "off" and self.pref_pairs:
+                payload["pref_slot_positions"] = self.pref_slot_positions
             payload.update(
                 {
                     "sft_batch_positions": self.sft_batch_positions,
@@ -796,6 +832,8 @@ class PostTrainSpec:
                     "eval_max_new_tokens": self.eval_max_new_tokens,
                 }
             )
+        if norm in {"pref", "calibration"} and self.pref_method == "simpo" and self.pref_pairs:
+            payload["simpo_readout"] = "scored_positions_v1"
         blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(blob).hexdigest()
 
@@ -1271,6 +1309,7 @@ def eval_baseline_cache_index_relpath(  # noqa: PLR0913
     blob = json.dumps(
         {
             "prompt_format": EVAL_BASELINE_CACHE_VERSION,
+            **({"preference_panel": 2} if eval_stage == "pref" else {}),
             "baseline_sha256": baseline_sha256,
             "eval_panel": eval_panel,
             "eval_stage": eval_stage,
@@ -1316,6 +1355,7 @@ def _eval_job_hours_and_sandbox(
     *,
     is_locked: bool,
     baseline_cached: bool,
+    preference_generation: bool,
 ) -> tuple[float, float]:
     """Estimate single-GPU wall hours and sandbox USD for one explicit dev or locked evaluation job."""
     seq_mult = 2.0 if plan.max_seq_len >= 8192 else 1.0
@@ -1334,6 +1374,10 @@ def _eval_job_hours_and_sandbox(
         sandbox_usd = DEV_EVAL_SANDBOX_USD
     # 8 per-domain buckets (math, code, tools, python_tool, chat, preference, code_broad, chat_broad) + grounding = 9 domains.
     total_cases = 8 * cases_per_domain + grounded_cases
+    if preference_generation:
+        # One independent generation for every ranking, including three Python families of twelve.
+        total_cases += cases_per_domain
+        sandbox_usd *= 1.125  # Extra quarter-domain of submissions beside the two code domains.
     mean_gen_tokens = 0.25 * float(plan.eval_max_new_tokens)
     gen_h = (float(total_cases) * mean_gen_tokens * seq_mult) / (rates.eval_tok_per_s * 3600.0)
     models_mult = 1.0 if baseline_cached else 2.0
@@ -1419,6 +1463,14 @@ def estimate(  # noqa: PLR0913, PLR0914, PLR0915
                 r,
                 is_locked=(job.kind == "eval_locked"),
                 baseline_cached=eval_baseline_cached,
+                preference_generation=job.eval_stage == "pref" or (
+                    job.eval_stage is None and (
+                        plan.stage == "pref"
+                        or (plan.stage == "eval" and plan.targeted_preferences)
+                        # A final comparison can select any promoted stage.
+                        or (plan.stage == "all" and plan.pref_steps > 0)
+                    )
+                ),
             )
             eval_h += e_h * ev_f
             eval_sandbox_usd += e_sb * ev_f

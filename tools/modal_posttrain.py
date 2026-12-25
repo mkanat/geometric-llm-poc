@@ -1266,7 +1266,7 @@ def _run_bounded_stage(  # noqa: PLR0911, PLR0913, PLR0914, PLR0915
     stage_est = estimate(
         plan,
         rates,
-        jobs=(ScheduledJob(est_job_kind, phase),),
+        jobs=(ScheduledJob(est_job_kind, phase, eval_stage=eval_stage),),
         include_cpu_build=False,
         eval_baseline_cached=eval_cached,
     )
@@ -2371,6 +2371,8 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         res_cursor=res_cursor,
         include_calibrate=will_auto_cal,
     )
+    if plan.stage == "eval" and eval_stage_override is not None:
+        remaining_jobs = [replace(job, eval_stage=eval_stage_override) for job in remaining_jobs]
     if pre_halt is None and any(j.kind == "long_extension" for j in remaining_jobs) and not plan.extension_resume:
         raise ValueError(
             "long_extension='run' requires extension_resume pointing to the completed extension checkpoint"

@@ -29,6 +29,7 @@ from aro.data.chat_format import (
     THINK_CLOSE_ID,
     THINK_OPEN_ID,
     ChatConversation,
+    encode_literal,
     render_training_record,
 )
 from aro.data.posttrain_sources import is_concise_code_conversation
@@ -180,6 +181,49 @@ class SftBatch:
     x: torch.Tensor
     y: torch.Tensor
     mask: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class SftUserIndex:
+    """Exact user turns from every packed parent window, including multi-turn chats."""
+
+    turn_count: int
+    digests: frozenset[bytes]
+
+    def contains(self, tok: Tokenizer, text: str) -> bool:
+        """Compare only user content, independently of surrounding system and tool messages."""
+        wire = np.asarray(encode_literal(tok, text), dtype="<u2").tobytes()
+        return hashlib.sha256(wire).digest() in self.digests
+
+
+def index_sft_users(build: Path, manifest: PostTrainManifest, tok: Tokenizer) -> SftUserIndex:
+    """Scan a verified release in bounded chunks and refuse turns crossing window boundaries."""
+    prefix = [IM_START_ID, *encode_literal(tok, "user\n")]
+    found: set[bytes] = set()
+    count = 0
+    for width, info in manifest.buckets.items():
+        row_len = width + 1
+        ids = np.memmap(
+            build / f"sft_L{width}/ids.bin", dtype="<u2", mode="r", shape=(info.num_windows, row_len),
+        )
+        for start in range(0, info.num_windows, 1024):
+            batch = np.asarray(ids[start:start + 1024], dtype=np.uint16).reshape(-1)
+            heads = np.flatnonzero(np.equal(batch, IM_START_ID))
+            heads = heads[heads % row_len <= row_len - len(prefix)]
+            for offset, token in enumerate(prefix[1:], 1):
+                heads = heads[batch[heads + offset] == token]
+            ends = np.flatnonzero(np.equal(batch, IM_END_ID))
+            offsets = np.searchsorted(ends, heads)
+            if (offsets >= len(ends)).any() or np.not_equal(heads // row_len, ends[offsets] // row_len).any():
+                raise ValueError("Unterminated user turn in SFT parent release")
+            starts = cast("list[int]", (heads + len(prefix)).tolist())
+            stops = cast("list[int]", ends[offsets].tolist())
+            for lo, hi in zip(starts, stops, strict=True):
+                found.add(hashlib.sha256(batch[lo:hi].astype("<u2", copy=False).tobytes()).digest())
+            count += len(heads)
+    if not count:
+        raise ValueError("No user turns in SFT parent release")
+    return SftUserIndex(count, frozenset(found))
 
 
 def normalize_fingerprint(text: str) -> str:

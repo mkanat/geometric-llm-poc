@@ -351,6 +351,18 @@ py_test(
 )
 
 py_test(
+    name = "test_posttrain_preferences",
+    size = "small",
+    srcs = ["test_posttrain_preferences.py"],
+    deps = [
+        "//src/aro/data:posttrain_preferences",
+        "//src/aro/train:posttrain_sandbox",
+        "//src/aro/train:posttrain_worker",
+        "@pypi//pytest",
+    ],
+)
+
+py_test(
     name = "test_posttrain_public_eval",
     size = "small",
     srcs = ["test_posttrain_public_eval.py"],
@@ -702,6 +714,7 @@ pyright_test(
         ":test_posttrain_data",
         ":test_posttrain_eval",
         ":test_posttrain_losses",
+        ":test_posttrain_preferences",
         ":test_posttrain_public_eval",
         ":test_posttrain_quality",
         ":test_posttrain_rewards",

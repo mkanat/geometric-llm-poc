@@ -61,6 +61,7 @@ from aro.data.posttrain_data import (
     PostTrainBuildRecipe,
     PostTrainRow,
     build_shards,
+    index_sft_users,
     load_bucket_metas,
     matches_exclusion_fingerprints,
     matches_pair_exclusion_fingerprints,
@@ -70,6 +71,7 @@ from aro.data.posttrain_data import (
     resolve_steps_for_scored_target,
     scheduled_prefix_stats,
     verify_build,
+    verify_build_with_sha,
     verify_exclusion_payload,
 )
 from aro.data.posttrain_preferences import (
@@ -77,6 +79,7 @@ from aro.data.posttrain_preferences import (
     TARGETED_SOURCE_COUNTS,
     make_contrast,
     preference_panel,
+    targeted_source,
     verify_contract_contrasts,
 )
 from aro.data.posttrain_quality import sft_rejection
@@ -139,7 +142,7 @@ if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
     from aro.data.chat_format import TrainingRecord
-    from aro.data.posttrain_data import PostTrainManifest
+    from aro.data.posttrain_data import PostTrainManifest, SftUserIndex
     from aro.data.posttrain_preferences import Contrast
     from aro.data.posttrain_sources import PreferencePair
     from aro.data.posttrain_tasks import (
@@ -1248,7 +1251,7 @@ def _make_local_pref_candidate(  # noqa: PLR0914
     )
 
 
-def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914
+def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok: Tokenizer,
     *,
     target_pairs: int,
@@ -1259,6 +1262,8 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914
     excluded_fingerprints: frozenset[str] | None = None,
     seen_sft_prompt_fps: set[str] | None = None,
     seen_pair_fps: set[str] | None = None,
+    parent_users: SftUserIndex | None = None,
+    parent_skipped: Counter[str] | None = None,
     targeted: bool = False,
 ) -> list[PreferencePair]:
     """Generate `target_pairs` accepted, deduplicated, firewalled, packable local pairs across 4 domains."""
@@ -1277,7 +1282,7 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914
     pairs: list[PreferencePair] = []
     if targeted and target_pairs != 2048:
         raise ValueError("Targeted preference build requires 2048 pairs")
-    contracts: list[Contrast] = []
+    contrasts: list[Contrast] = []
     variants: Counter[str] = Counter()
     max_attempts = max(target_pairs * 16, 1024)
     for attempt in range(max_attempts):
@@ -1292,7 +1297,7 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914
                 (ChatTurn("user", contrast.prompt),),
                 ChatTurn("assistant", contrast.chosen),
                 ChatTurn("assistant", contrast.rejected),
-                source=f"local_verified_{kind}", tok=tok, max_slot_len=pref_slot_len,
+                source=targeted_source(kind, variants[kind]), tok=tok, max_slot_len=pref_slot_len,
             )
         else:
             slot = step * 2 + offset - len(HARD_MIX) if targeted else attempt
@@ -1308,6 +1313,12 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914
         if excl and matches_pair_exclusion_fingerprints(pair, p_fp, excl):
             continue
         if p_fp in sft_fps or p_fp in pair_fps:
+            continue
+        if parent_users is not None and any(
+            parent_users.contains(tok, turn.content) for turn in pair.prompt_turns if turn.role == "user"
+        ):
+            if parent_skipped is not None:
+                parent_skipped[pair.source] += 1
             continue
         if (targeted or firewall is not None) and not (
             passes_v5_firewall_and_holdout(pair.chosen_conversation, firewall)
@@ -1326,14 +1337,13 @@ def build_local_preference_pairs(  # noqa: PLR0912, PLR0913, PLR0914
             continue
         if contrast is not None:
             variants[contrast.kind] += 1
-            if contrast.tests:
-                contracts.append(contrast)
+            contrasts.append(contrast)
         pair_fps.add(p_fp)
         pairs.append(pair)
     if targeted:
         if len(pairs) != target_pairs:
             raise ValueError(f"Targeted preference stratum exhausted at pair {len(pairs)}")
-        verify_contract_contrasts(contracts)
+        verify_contract_contrasts(contrasts)
     return pairs
 
 
@@ -3158,6 +3168,13 @@ def _verify_reused_release(  # noqa: PLR0913
         raise ValueError(
             f"Existing build {verified.build_id!r} predates the current SFT build policy. Use a new build ID."
         )
+    if data_cfg.targeted_preferences:
+        parent = cast("dict[str, object] | None", old_rec.get("preference_parent"))
+        if not isinstance(parent, dict) or (
+            parent.get("manifest_sha256") != data_cfg.preference_parent_manifest_sha256
+            or parent.get("build_id") != data_cfg.preference_parent_build_id
+        ):
+            raise ValueError("Missing or incorrect SFT parent exclusion receipt")
     if not is_fixture:
         pub_c = old_rec.get("public_contamination")
         dec_c = old_rec.get("decoded_shard_public_clearance")
@@ -3207,6 +3224,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     extra_rows: Sequence[PostTrainRow] = (),
     benchmark_firewall_dir: Path | None = None,
     public_eval_cache_dir: Path | None = None,
+    preference_parent_dir: Path | None = None,
     require_firewall: bool = False,
     seed: int = 42,
     local_seed_offset: int | None = None,
@@ -3350,9 +3368,25 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         else frozenset()
     )
 
+    parent_users = None
+    parent_skipped: Counter[str] = Counter()
     if data_cfg.targeted_preferences:
+        parent_id = data_cfg.preference_parent_build_id
+        if not parent_id:
+            raise ValueError("Missing preference parent build ID")
+        prior_dir = preference_parent_dir or out_root / "posttrain" / "data" / parent_id
+        prior, prior_sha = verify_build_with_sha(prior_dir)
+        if (prior_sha != data_cfg.preference_parent_manifest_sha256 or prior.build_id != parent_id
+            or prior.tokenizer_sha256 != tok_sha or (prior.is_fixture and not is_fixture)):
+            raise ValueError("SFT parent release does not match targeted preference configuration")
+        parent_users = index_sft_users(prior_dir, prior, tok)
         for split in ("dev", "locked"):
-            verify_contract_contrasts(preference_panel(seed, split, excl_n))
+            panel = preference_panel(seed, split, excl_n)
+            verify_contract_contrasts(panel)
+            if any(parent_users.contains(tok, row.prompt) for row in panel):
+                raise ValueError("Targeted evaluation prompt found in the parent SFT release")
+    elif preference_parent_dir is not None:
+        raise ValueError("Preference parent overrides require targeted preferences")
 
     use_scored_sft = not is_fixture and hf_rows_per_source is None and (hf_loader is not None or not extra_rows)
 
@@ -3556,6 +3590,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         local_pairs = build_local_preference_pairs(
             tok,
             targeted=data_cfg.targeted_preferences,
+            parent_users=parent_users,
+            parent_skipped=parent_skipped,
             target_pairs=target_pairs_total if data_cfg.targeted_preferences else local_pair_target,
             seed=local_seed,
             firewall=fw,
@@ -3696,6 +3732,13 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "sft_scored_tokens_target": target_scored_req,
         "sft_scored_tokens_actual": tot_scored,
         "pref_pairs_target": target_pairs_total,
+        "preference_parent": {
+            "build_id": data_cfg.preference_parent_build_id,
+            "manifest_sha256": data_cfg.preference_parent_manifest_sha256,
+            "user_turns": parent_users.turn_count,
+            "distinct_user_turns": len(parent_users.digests),
+            "excluded_candidates": dict(parent_skipped),
+        } if parent_users is not None else None,
         "local_scored_share": round(staged.local_scored_tokens / float(tot_scored), 5) if tot_scored > 0 else 0.0,
         "local_record_share": (
             round(staged.local_records / float(staged.total_records), 5) if staged.total_records > 0 else 0.0

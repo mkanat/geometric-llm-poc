@@ -299,7 +299,7 @@ def test_posttrain_two_rank_rl_constant_rank_and_collective_divergence_guard(tmp
                 torch.testing.assert_close(v0, sd1[k], rtol=0.0, atol=0.0)
 
 
-def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
+def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real builder -> worker -> promoted checkpoint CPU chain across calibrate, sft, pref(dpo), rl, and eval."""
@@ -368,7 +368,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
     )
     with pytest.raises(ValueError, match="not frozen"):
         _ = posttrain_worker.targeted_preference_cases(tok, "dev", 42, 8, exclusions=frozenset())
-    panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+    panel, pref_tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
         tok, panel_id="pref", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8,
         grounded_budget=256, targeted_preferences=True, preference_exclusions=frozen,
     )
@@ -554,6 +554,25 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
 
     bt = token_id_byte_table(tok)
     sb = SubprocessSandboxBackend()
+    generations = {c.group_id: c for c in panel.cases if c.domain == "preference_generation"}
+    assert set(generations) == set(expected)
+    for rank in (c for c in panel.cases if c.domain == "preference"):
+        gen = generations[rank.case_id]
+        assert gen.prompt_ids == rank.prompt_ids
+        assert gen.max_new_tokens == 8
+        assert gen.chosen_ids is None
+        assert gen.rejected_ids is None
+        for branch, correct in ((rank.chosen_ids, True), (rank.rejected_ids, False)):
+            assert branch is not None
+            answer = branch[len(rank.prompt_ids):]
+            for stopped in (True, False):
+                verdict = posttrain_worker._verify_eval_case(  # pyright: ignore[reportPrivateUsage]
+                    gen, answer if stopped else answer[:-1],
+                    task_map=pref_tasks, chat_constraints={}, bt=bt, sandbox_backend=sb,
+                )
+                assert verdict.content_passed == correct
+                assert verdict.valid_stop == stopped
+                assert verdict.passed == (correct and stopped)
     m_t = make_math(1, level=1)
     m_ids = (*tok.encode(f"\\boxed{{{m_t.private_key['expected_answer']}}}", add_special_tokens=False).ids, IM_END_ID)
     assert posttrain_worker.score_task_ids(m_t, m_ids, None, byte_table=bt, sandbox_backend=sb)[0] == pytest.approx(1.0)
@@ -683,6 +702,60 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0914, PLR0915
         "eval_cached",
     )
     assert eval_res_cached["baseline_cache_hit"] is True
+
+    # Check both a fresh comparison and a cache hit, including the dev data for independent review.
+    for cached in (False, True):
+        label = f"eval_pref_{cached}"
+        pref_eval = _run_stage_cli({
+            "stage": "eval", "eval_stage": "pref",
+            "parent_checkpoint": str(pref_res["checkpoint"]),
+            "parent_sha256": str(pref_res["checkpoint_sha256"]),
+            "baseline_checkpoint": str(ckpt_p), "baseline_sha256": base_sha,
+            "tokenizer_path": str(tok_path), "eval_panel": "dev",
+            "eval_cases_per_domain": 2, "eval_max_new_tokens": 4, "bootstrap_resamples": 200,
+            "sandbox_backend": "subprocess", "attempt_relpath": label,
+            "enforce_c8_contract": False,
+        }, label)
+        assert pref_eval["baseline_cache_hit"] == cached
+        folder = Path(str(pref_eval["dev_preference_path"]))
+        for role in ("parent", "candidate", "roster"):
+            file = folder / f"{role}.jsonl"
+            if cached:
+                assert file.read_bytes() == (data_r / "eval_pref_False/dev_preference" / file.name).read_bytes()
+            evidence = [cast("dict[str, object]", json.loads(line)) for line in file.read_text().splitlines()]
+            assert [row["id"] for row in evidence] == expected[:2]
+            if role == "roster":
+                assert [row["family"] for row in evidence] == ["inline", "lines"]
+                assert all("Copy the following notice" in str(row["prompt"]) for row in evidence)
+                assert all("private_key" not in row for row in evidence)
+            else:
+                assert all({"passed", "valid_stop", "chosen_sum", "rejected_sum", "generated"} <= set(row) for row in evidence)
+                assert all((row["stop_reason"] == "im_end") == row["valid_stop"] for row in evidence)
+                assert all(isinstance(row["tool_calls"], int) for row in evidence)
+                assert all(row["checkpoint"] == (base_sha if role == "parent" else pref_res["checkpoint_sha256"]) for row in evidence)
+                assert all("raw_output" not in row for row in evidence)
+        for key in ("baseline_domain_diagnostics", "domain_diagnostics"):
+            stats = cast("dict[str, dict[str, object]]", pref_eval[key])["preference_generation"]
+            assert stats["total"] == stats["matched_rankings"] == 2
+            assert "ranking_wins_without_generation_pass" in stats
+
+    # A matching panel and checkpoint cannot authenticate changed answer text.
+    pref_cache, = (
+        p for p in (data_r / "posttrain/eval_cache").glob("*.json")
+        if "dev_preference_answers_sha256" in p.read_text()
+    )
+    original_cache = pref_cache.read_bytes()
+    damaged = cast("dict[str, object]", json.loads(original_cache))
+    cast("list[dict[str, object]]", damaged["dev_preference_answers"])[0]["content"] = "changed"
+    _ = pref_cache.write_text(json.dumps(damaged))
+    replay = cast("dict[str, object]", json.loads((tmp_path / "eval_pref_True_spec.json").read_text()))
+    replay["attempt_relpath"] = "eval_pref_corrupt"
+    try:
+        with pytest.raises(ValueError, match="Cached preference answers failed"):
+            _ = _run_stage_cli(replay, "eval_pref_corrupt")
+        assert not (data_r / "eval_pref_corrupt/dev_preference/parent.jsonl").exists()
+    finally:
+        _ = pref_cache.write_bytes(original_cache)
 
     # Focused 1-run pass/fail integration check for multi-turn warehouse tools AND `chat` domain constraints!
     from aro.data.chat_format import TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID  # noqa: PLC0415

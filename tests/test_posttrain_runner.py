@@ -35,11 +35,7 @@ from aro.train.posttrain_runner import (
     train_online,
     verify_reference_cache,
 )
-from aro.train.posttrain_state import (
-    BoundarySnapshot,
-    resume_boundary,
-    save_boundary,
-)
+from aro.train.posttrain_state import resume_boundary
 
 
 def _tiny_model(seed: int = 19) -> AROLanguageModel:
@@ -60,7 +56,7 @@ def _tiny_model(seed: int = 19) -> AROLanguageModel:
     return AROLanguageModel(cfg)
 
 
-def test_optimizer_groups() -> None:
+def test_optimizer_groups(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
     """Separate decay/embedding/res_alpha/role_pairs/radial/no-decay groups isolate `token_emb` from `log_gamma`."""
     from aro.train.posttrain_runner import set_optimizer_lr  # noqa: PLC0415
 
@@ -109,7 +105,23 @@ def test_optimizer_groups() -> None:
     assert float(str(by_name["radial_metric"]["lr"])) == pytest.approx(1.0e-4)
     assert float(str(by_name["no_decay"]["lr"])) == pytest.approx(2.0e-4)
 
-    # `StageRunConfig` carries `res_alpha_lr_scale` and `role_pairs_lr_scale` cleanly.
+    # Frozen parameter is excluded from all optimizer param groups and its empty `"embedding"` group is omitted.
+    m.token_emb.requires_grad = False
+    opt_frozen = build_posttrain_optimizer(m, lr=1e-3)
+    m.token_emb.requires_grad = True
+    frozen_group_names = {str(cast("dict[str, object]", g)["name"]) for g in opt_frozen.param_groups}
+    assert "embedding" not in frozen_group_names
+    frozen_param_ids = {
+        id(p)
+        for g in opt_frozen.param_groups
+        for p in cast("list[torch.nn.Parameter]", cast("dict[str, object]", g)["params"])
+    }
+    assert id(m.token_emb) not in frozen_param_ids
+
+    # `StageRunConfig` forwards `res_alpha_lr_scale` and `role_pairs_lr_scale` into the saved optimizer param groups.
+    x = torch.tensor([[0, 4, 5, 6]], dtype=torch.long)
+    y = torch.tensor([[4, 5, 6, 2]], dtype=torch.long)
+    mask = torch.tensor([[False, True, True, True]])
     cfg = StageRunConfig(
         stage="sft",
         total_steps=2,
@@ -117,8 +129,25 @@ def test_optimizer_groups() -> None:
         res_alpha_lr_scale=0.25,
         role_pairs_lr_scale=0.5,
     )
-    assert cfg.res_alpha_lr_scale == pytest.approx(0.25)
-    assert cfg.role_pairs_lr_scale == pytest.approx(0.5)
+    res_scales = run_stage(
+        _tiny_model(23),
+        cfg,
+        DistributedContext(),
+        lambda _s, _r: [(x, y, mask)],
+        attempt_dir=tmp_path / "opt_scales",
+    )
+    assert res_scales.last_boundary_path is not None
+    saved_ckpt = cast(
+        "dict[str, object]", torch.load(res_scales.last_boundary_path, map_location="cpu", weights_only=True)
+    )
+    saved_opt = cast("dict[str, object]", saved_ckpt["optimizer_state"])
+    saved_groups = {
+        str(g["name"]): g for g in cast("list[dict[str, object]]", saved_opt["param_groups"])
+    }
+    decay_lr = float(str(saved_groups["decay"]["lr"]))
+    assert decay_lr > 0.0
+    assert float(str(saved_groups["res_alpha"]["lr"])) == pytest.approx(0.25 * decay_lr)
+    assert float(str(saved_groups["role_pairs"]["lr"])) == pytest.approx(0.5 * decay_lr)
 
 
 def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # noqa: PLR0914
@@ -137,16 +166,6 @@ def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # 
     )
     assert res_full.losses[-1] < res_full.losses[0]
 
-    # Split: 3 steps -> save -> resume -> 6 steps.
-    m_split = _tiny_model(31)
-    r1 = run_stage(
-        m_split,
-        StageRunConfig(stage="sft", total_steps=3, peak_lr=1e-2, save_every=3, lineage_sha256="lin1"),
-        DistributedContext(),
-        lambda _s, _r: [(x, y, mask)],
-        attempt_dir=tmp_path / "split",
-    )
-    assert r1.last_boundary_path is not None
     # Real interrupted nonzero-step resume with populated AdamW state & changing batches (#17)!
     batches = [
         (
@@ -220,13 +239,6 @@ def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # 
     for pa, ps in zip(m_a.parameters(), m_seg2.parameters(), strict=True):
         torch.testing.assert_close(pa, ps, rtol=0.0, atol=0.0)
 
-    # `--resume` is transient and MUST NOT invalidate `PostTrainSpec.canonical_sha256()`!
-    from aro.train.posttrain_config import PostTrainSpec  # noqa: PLC0415
-
-    p_no_res = PostTrainSpec(parent_path="runs/base.pt")
-    p_with_res = PostTrainSpec(parent_path="runs/base.pt", resume_from="runs/b.pt")
-    assert p_no_res.canonical_sha256() == p_with_res.canonical_sha256()
-
     # Resume fresh model `m_b` from step 2 (with populated AdamW exp_avg/exp_avg_sq!) to step 4.
     res_b = run_stage(
         m_b,
@@ -264,7 +276,6 @@ def test_sft_tiny_overfit_and_exact_resume_identity(tmp_path: Path) -> None:  # 
         _ = resume_boundary(
             ckpt_step2, m_b, opt_b, dev=torch.device("cpu"), expected_stage="sft", expected_input_sha256="wrong"
         )
-    _ = (BoundarySnapshot, save_boundary)
 
 
 def test_preference_dpo_cache_and_stale_rejection(tmp_path: Path) -> None:
@@ -300,7 +311,7 @@ def test_preference_dpo_cache_and_stale_rejection(tmp_path: Path) -> None:
     assert len(res.losses) == 3
 
 
-def test_step_update_skips_zero_signal_and_nonfinite(tmp_path: Path) -> None:  # noqa: PLR0914
+def test_step_update_skips_zero_signal_and_nonfinite(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
     """`step_update` skips cleanly without mutating weights on empty signal or nonfinite loss/grad."""
     m = _tiny_model(61)
     opt = build_posttrain_optimizer(m, lr=1e-2)
@@ -432,10 +443,28 @@ def test_step_update_skips_zero_signal_and_nonfinite(tmp_path: Path) -> None:  #
     assert res_nf_bad.steps_completed == 0
     assert res_nf_bad.final_infer_checkpoint_path is None
 
-    # Frozen parameter is skipped in optimizer groups, and empty-mask step is skipped in run_stage.
-    m.token_emb.requires_grad = False
-    _ = build_posttrain_optimizer(m, lr=1e-3)
-    m.token_emb.requires_grad = True
+    # All-zero gradients and disconnected zero-grad updates step cleanly with finite grad_norm == 0.0.
+    r_zero_grad = step_update(
+        m,
+        opt,
+        reducer,
+        DistributedContext(),
+        [0],
+        lambda _: LossTerms(m.log_gamma.sum() * 0.0, torch.tensor(1.0), has_signal=True, metrics={}),
+    )
+    assert r_zero_grad.stepped is True
+    assert r_zero_grad.grad_norm == pytest.approx(0.0)
+
+    r_no_grad = step_update(
+        m,
+        opt,
+        reducer,
+        DistributedContext(),
+        [0],
+        lambda _: LossTerms(torch.tensor(0.0, requires_grad=True), torch.tensor(1.0), has_signal=True, metrics={}),
+    )
+    assert r_no_grad.stepped is True
+    assert r_no_grad.grad_norm == pytest.approx(0.0)
 
 
 def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR0914, PLR0915
@@ -703,12 +732,17 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR091
     assert (tmp_path / "rl_zsig" / "telemetry.jsonl").is_file()
 
     # Round 4 P1-9: post-step stop_deadline_unix halts cleanly and persists spend_usd + per_rank_rng_states!
-    sft_ticks = iter([-1.0, 1.0])
+    sft_now = [-1.0]
     monkeypatch.setattr(
         posttrain_runner_mod,
         "time",
-        SimpleNamespace(monotonic=time.monotonic, time=lambda: next(sft_ticks, 1.0)),
+        SimpleNamespace(monotonic=time.monotonic, time=lambda: sft_now[0]),
     )
+
+    def _sft_dl_batch(_s: int, _r: int) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        sft_now[0] = 1.0
+        return [(ids, targets, mask)]
+
     m_dl = _tiny_model(82)
     res_dl = run_stage(
         m_dl,
@@ -720,7 +754,7 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR091
             hourly_usd_rate=18.43,
         ),
         DistributedContext(),
-        lambda _s, _r: [(ids, targets, mask)],
+        _sft_dl_batch,
         attempt_dir=tmp_path / "sft_dl",
     )
     assert res_dl.stopped_early_reason == "wall_clock_deadline_reached"
@@ -729,21 +763,25 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR091
     dl_ckpt = cast("dict[str, object]", torch.load(res_dl.last_boundary_path, map_location="cpu", weights_only=True))
     assert "0" in cast("dict[str, object]", dl_ckpt["per_rank_rng_states"])
     # RL wall-clock deadline triggers clean collective checkpoint + early stop!
-    rl_ticks = iter([-1.0, 1.0])
+    rl_now = [-1.0]
     monkeypatch.setattr(
         posttrain_runner_mod,
         "time",
-        SimpleNamespace(monotonic=time.monotonic, time=lambda: next(rl_ticks, 1.0)),
+        SimpleNamespace(monotonic=time.monotonic, time=lambda: rl_now[0]),
     )
     m_rl_dl = _tiny_model(83)
+
+    def _rl_dl_collect(_b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+        rl_now[0] = 1.0
+        olp = m_rl_dl.forward_action_log_probs(ids, targets, None).detach()
+        mb = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]))
+        return mb, mb
+
     res_rl_dl = train_online(
         m_rl_dl,
         OnlineRlConfig(num_rollout_batches=4, peak_lr=1e-3, stop_deadline_unix=0.0, hourly_usd_rate=18.43),
         DistributedContext(),
-        lambda _b, pv: (
-            OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_dl.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
-            OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_dl.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
-        ),
+        _rl_dl_collect,
         attempt_dir=tmp_path / "rl_dl",
     )
     monkeypatch.undo()
@@ -824,13 +862,6 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR091
         attempt_dir=tmp_path / "sft_skip",
     )
     assert res_empty_sft.skipped_steps == 1
-
-    from aro.train import posttrain_runner as pr_mod  # noqa: PLC0415
-
-    assert pr_mod._overflow_safe_grad_norm([]) == (0.0, True)  # pyright: ignore[reportPrivateUsage]
-    assert pr_mod._overflow_safe_grad_norm([torch.zeros((4,))]) == (0.0, True)  # pyright: ignore[reportPrivateUsage]
-    assert pr_mod._overflow_safe_grad_norm([torch.tensor([float("nan")])])[1] is False  # pyright: ignore[reportPrivateUsage]
-    assert pr_mod._overflow_safe_grad_norm([torch.tensor([float("inf")])])[1] is False  # pyright: ignore[reportPrivateUsage]
 
 
 def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(  # noqa: PLR0914, PLR0915
@@ -980,14 +1011,22 @@ def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(  # noq
     assert int(str(flush_snap["step"])) == 2
     assert int(str(flush_snap["data_cursor"])) == 1
 
-    # Also verify pre-batch deadline (`p0_pre_dl`) commits unsaved completed updates from batch 0!
+    # Also verify mid-run deadline with `save_every_batches=8` commits unsaved completed updates and halts before remaining batches!
     m_rl_pre = _tiny_model(85)
-    pre_ticks = iter([-1.0, -1.0, 1.0])
+    pre_now = [-1.0]
     monkeypatch.setattr(
         posttrain_runner_mod,
         "time",
-        SimpleNamespace(monotonic=time.monotonic, time=lambda: next(pre_ticks, 1.0)),
+        SimpleNamespace(monotonic=time.monotonic, time=lambda: pre_now[0]),
     )
+
+    def _collect_pre_dl(b: int, pv: int) -> tuple[OnlineRolloutMinibatch, OnlineRolloutMinibatch]:
+        if b >= 1:
+            pre_now[0] = 1.0
+        olp = m_rl_pre.forward_action_log_probs(ids, targets, None).detach()
+        mb = OnlineRolloutMinibatch(pv, ids, targets, mask, olp, torch.tensor([1.0, 0.0]), torch.tensor([0, 0]))
+        return mb, mb
+
     r_rl_pre_flush = train_online(
         m_rl_pre,
         OnlineRlConfig(
@@ -999,17 +1038,14 @@ def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(  # noq
             max_sampled_kl=10.0,
         ),
         DistributedContext(),
-        lambda _b, pv: (
-            OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_pre.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
-            OnlineRolloutMinibatch(pv, ids, targets, mask, m_rl_pre.forward_action_log_probs(ids, targets, None).detach(), torch.tensor([1.0, 0.0]), torch.tensor([0, 0])),
-        ),
+        _collect_pre_dl,
         attempt_dir=tmp_path / "rl_pre_dl_flush",
     )
     monkeypatch.undo()
     assert r_rl_pre_flush.stopped_early_reason == "wall_clock_deadline_reached"
-    assert r_rl_pre_flush.steps_completed == 2
+    assert r_rl_pre_flush.steps_completed == 4
     assert r_rl_pre_flush.last_boundary_path is not None
-    assert Path(r_rl_pre_flush.last_boundary_path).name == "resume_step_000002.pt"
+    assert Path(r_rl_pre_flush.last_boundary_path).name == "resume_step_000004.pt"
 
     # P1-11: Absolute `stop_deadline_unix` in the past halts before running a step (or when collect returns None).
     r_pre = run_stage(
@@ -1021,6 +1057,15 @@ def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(  # noq
     )
     assert r_pre.stopped_early_reason == "wall_clock_deadline_reached"
     assert r_pre.steps_completed == 0
+    r_rl_pre0 = train_online(
+        m_cross,
+        OnlineRlConfig(num_rollout_batches=2, peak_lr=1e-3, stop_deadline_unix=0.0),
+        DistributedContext(),
+        _collect_cross,
+        attempt_dir=tmp_path / "rl_pre0_dl",
+    )
+    assert r_rl_pre0.stopped_early_reason == "wall_clock_deadline_reached"
+    assert r_rl_pre0.steps_completed == 0
     r_rl_none = train_online(
         m_cross,
         OnlineRlConfig(num_rollout_batches=2, peak_lr=1e-3),

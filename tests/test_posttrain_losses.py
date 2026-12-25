@@ -22,7 +22,7 @@ from aro.train.posttrain_losses import (
 def _tiny_fp64_model() -> AROLanguageModel:
     seed_all(101)
     cfg = AROLMConfig(
-        vocab_size=48,
+        vocab_size=53,
         max_seq_len=32,
         num_channels=4,
         spatial_dim=8,
@@ -111,11 +111,13 @@ def test_exact_reverse_kl_fp64_parity() -> None:  # noqa: PLR0914
     _, kl_self = model.forward_action_log_probs_and_kl(x, y, mask, ref_model=model, chunk_size=2)
     torch.testing.assert_close(kl_self, torch.zeros_like(kl_self), atol=1e-13, rtol=0.0)
 
-    # Checkpointed per-chunk KL retains ZERO vocab-sized (`vocab_size == 48`) tensors in autograd graph (#14)!
-    saved_shapes: list[tuple[int, ...]] = []
+    # Checkpointed per-chunk KL retains ZERO vocab-sized activation tensors in autograd graph (#14)!
+    param_ptrs = {t.data_ptr() for t in (*model.parameters(), *model.buffers(), *ref.parameters(), *ref.buffers())}
+    saved_vocab_activations: list[tuple[int, ...]] = []
 
     def _pack_hook(t: torch.Tensor) -> torch.Tensor:
-        saved_shapes.append(tuple(t.shape))
+        if t.ndim >= 2 and t.shape[-1] == model.cfg.vocab_size and t.data_ptr() not in param_ptrs:
+            saved_vocab_activations.append(tuple(t.shape))
         return t
 
     def _unpack_hook(t: torch.Tensor) -> torch.Tensor:
@@ -123,8 +125,7 @@ def test_exact_reverse_kl_fp64_parity() -> None:  # noqa: PLR0914
 
     with torch.autograd.graph.saved_tensors_hooks(_pack_hook, _unpack_hook):
         lp_c, kl_c = model.forward_action_log_probs_and_kl(x, y, mask, ref_model=ref, chunk_size=2)
-    vocab_sized = [sh for sh in saved_shapes if sh and sh[-1] == model.cfg.vocab_size and len(sh) >= 2 and sh[0] <= 2]
-    assert not vocab_sized
+    assert not saved_vocab_activations
     # Verify gradients of chunked KL match exact full-forward KL gradients to <= 1e-12!
     params = tuple(model.parameters())
     g_chunk = torch.autograd.grad((kl_c - lp_c).sum(), params)

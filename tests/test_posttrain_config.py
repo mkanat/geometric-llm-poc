@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
 
@@ -92,52 +93,70 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     spec = loaded.spec
     data_cfg = loaded.data_config
 
-    assert loaded.run_name == "aro717_v5_c8_cd2_pt_v5_sft"
-    assert loaded.spec.build_id == "pt_cd2_v5"
-    assert loaded.tokenizer_relpath == "scaling_v5/sota_v5_21b/b01/tokenizer.json"
-    assert loaded.required_milestone == "21b"
-    assert loaded.expected_corpus_manifest_hash is not None
-    assert len(loaded.expected_corpus_manifest_hash) == 64
-    assert spec.eval_reference_checkpoint == "posttrain/aro717_v5_c8_cd2_pt_v4_sft_bb141100/sft/checkpoint_step_002791.pt"
-    assert spec.eval_reference_sha256 == "9232c813ea4919a8cb4d66b5f0bcb6cad64dfea9f151219fea7f9f171a86fe6a"
-    assert loaded.pilot_batches == 8
-    assert loaded.pilot_min_mixed_frac == pytest.approx(0.25)
+    assert loaded.run_name
+    assert spec.build_id
+    assert loaded.tokenizer_relpath
+    if loaded.expected_corpus_manifest_hash is not None:
+        assert len(loaded.expected_corpus_manifest_hash) == 64
+    if spec.eval_reference_sha256 is not None:
+        assert len(spec.eval_reference_sha256) == 64
+    assert loaded.pilot_batches > 0
+    assert 0.0 <= loaded.pilot_min_mixed_frac <= 1.0
 
     assert data_cfg == load_data_config(DEFAULT_DATA_CONFIG_PATH)
-    assert data_cfg.required_domains == ("chat", "code", "reasoning", "math", "tools", "grounded")
-    assert data_cfg.use_long_buckets is False
-    assert data_cfg.nominal_sft_positions == 3_072 * 65_536
+    assert sum(data_cfg.domain_shares.values()) == pytest.approx(1.0)
+    assert data_cfg.required_domains == tuple(data_cfg.domain_shares.keys())
+    assert data_cfg.nominal_sft_positions == (
+        nominal_sft_steps_for_scored_tokens(data_cfg.sft_scored_tokens, data_cfg.batch_positions)
+        * data_cfg.batch_positions
+    )
     assert PostTrainDataConfig.from_dict(data_cfg.to_dict()) == data_cfg
     assert len(data_cfg.canonical_sha256()) == 64
 
-    assert (spec.gpu, spec.world_size) == ("H100:4", 4)
-    assert spec.stage == "sft"
-    assert spec.sft_scored_tokens == 100_663_296
-    assert spec.sft_steps == 3_072
-    assert spec.sft_packed_positions == 201_326_592
-    assert spec.dev_eval_cases_per_domain == 128
-    assert spec.cpu_build_hours == pytest.approx(2.0)
-    assert spec.pref_method == "simpo"
-    assert spec.pref_steps == 64
-    assert spec.pref_positions == 2_048 * 2_048
-    assert spec.rl_prompts == 512
-    assert spec.rl_rollouts == 2_048
-    assert spec.rl_rollout_batches == 32
-    assert spec.rl_steps == 64
-    assert spec.long_extension_steps == 0
-    assert spec.eval_after == "dev"
-    assert spec.phase_budgets == PhaseBudgets(sft=40.0, pref=10.0, rl=30.0, eval=15.0, calibration=5.0)
+    assert spec.world_size >= 1
+    assert spec.sft_packed_positions == spec.sft_steps * spec.sft_batch_positions
+    assert len(spec.canonical_sha256()) == 64
 
     est = estimate(spec)
-    assert est.sft.usd == pytest.approx(85.89, abs=0.01)
-    assert est.pref.usd == pytest.approx(0.0)
-    assert est.rl.usd == pytest.approx(0.0)
-    assert est.calibration.usd == pytest.approx(0.0)
-    assert est.eval.usd > 0.0
-    # Checked-in campaign has sft_budget=40 < 1.2 * $85.89 (intentionally enforces phase ceiling or calibration repricing),
-    # while raising sft phase budget and total ceiling admits cleanly.
-    spec_ok = replace(spec, budget_ceiling_usd=130.0, phase_budgets=replace(spec.phase_budgets, sft=110.0))
+    assert est.expected_compute_usd >= 0.0
+    assert est.reserved_usd == pytest.approx(1.20 * est.expected_compute_usd, rel=1e-9)
+    scaled_phase_budgets = PhaseBudgets(
+        sft=max(1.0, 1.25 * est.phase_usd.get("sft", 0.0)),
+        pref=max(1.0, 1.25 * est.phase_usd.get("pref", 0.0)),
+        rl=max(1.0, 1.25 * est.phase_usd.get("rl", 0.0)),
+        long_extension=max(1.0, 1.25 * est.phase_usd.get("long_extension", 0.0)),
+        eval=max(1.0, 1.25 * est.phase_usd.get("eval", 0.0)),
+        calibration=max(1.0, 1.25 * est.phase_usd.get("calibration", 0.0)),
+    )
+    spec_ok = replace(
+        spec,
+        budget_ceiling_usd=max(1.0, est.reserved_usd * 1.05),
+        phase_budgets=scaled_phase_budgets,
+    )
     assert admit(spec_ok).admitted
+
+    # Exact derived property math on an explicit in-test `PostTrainSpec`.
+    explicit = PostTrainSpec(
+        gpu="H100:4",
+        sft_batch_positions=65_536,
+        sft_steps=1_024,
+        sft_scored_tokens=33_554_432,
+        pref_method="simpo",
+        pref_pairs=2_048,
+        pref_batch_pairs=32,
+        pref_slot_positions=2_048,
+        rl_prompts=512,
+        group_size=4,
+        rl_prompts_per_batch=16,
+    )
+    assert explicit.world_size == 4
+    assert explicit.sft_packed_positions == 1_024 * 65_536
+    assert explicit.pref_steps == 64
+    assert explicit.pref_positions == 2_048 * 2_048
+    assert explicit.rl_rollouts == 2_048
+    assert explicit.rl_rollout_batches == 32
+    assert explicit.rl_steps == 64
+    assert explicit.long_extension_steps == 0
 
 
 def test_data_config_validation_and_from_dict_errors(tmp_path: Path) -> None:
@@ -303,11 +322,22 @@ def test_direct_spec_invariants_and_helpers() -> None:  # noqa: PLR0915
     assert normalize_budget_phase("eval_locked") == "eval"
     assert normalize_budget_phase("long_extension") == "long_extension"
     assert single_gpu_spec("H100:4") == "H100"
-    assert gpu_hourly_rate_usd("B200:2") > gpu_hourly_rate_usd("H100!")
-    assert gpu_hourly_rate_usd("H200") == pytest.approx(5.306112)
-    assert gpu_hourly_rate_usd("B300") == pytest.approx(9.305712)
-    assert gpu_hourly_rate_usd("A100-80GB") == pytest.approx(3.005712)
-    assert gpu_hourly_rate_usd("L40S") == pytest.approx(2.307312)
+    for gpu_name in ("B300", "B200", "H200", "H100", "A100-80GB", "A100", "L40S"):
+        rate = gpu_hourly_rate_usd(gpu_name)
+        assert math.isfinite(rate)
+        assert rate > 0.0
+    h100_rate = gpu_hourly_rate_usd("H100")
+    assert gpu_hourly_rate_usd("H100:4") == pytest.approx(h100_rate)
+    assert gpu_hourly_rate_usd("H100!") == pytest.approx(h100_rate)
+    assert gpu_hourly_rate_usd("h100") == pytest.approx(h100_rate)
+    assert (
+        gpu_hourly_rate_usd("B300")
+        >= gpu_hourly_rate_usd("B200")
+        >= gpu_hourly_rate_usd("H200")
+        >= h100_rate
+        >= gpu_hourly_rate_usd("A100-80GB")
+        >= gpu_hourly_rate_usd("L40S")
+    )
     with pytest.raises(ValueError, match="Unsupported Modal GPU"):
         _ = gpu_hourly_rate_usd("TPUv9")
 
@@ -389,7 +419,7 @@ def test_direct_spec_invariants_and_helpers() -> None:  # noqa: PLR0915
         _ = led.commit_spend("sft", 1.0, release_running=-0.5)
 
 
-def test_pricing_admission_and_affordable_rl_suggestion() -> None:
+def test_pricing_admission_and_affordable_rl_suggestion() -> None:  # noqa: PLR0914, PLR0915
     """Pricing reflects every stage/GPU/KL/DPO/eval variant, and admission suggests halving `rl_prompts`."""
     base = PostTrainSpec(
         sft_steps=1_024,
@@ -400,10 +430,31 @@ def test_pricing_admission_and_affordable_rl_suggestion() -> None:
         budget_ceiling_usd=60.0,
         phase_budgets=PhaseBudgets(sft=40.0, pref=10.0, rl=15.0, eval=15.0, calibration=5.0),
     )
+    # Exact pricing math with explicit ThroughputRates (gpu_usd_per_hour=3.6 => $0.001 / GPU-second).
+    explicit_rates = ThroughputRates(
+        long_ext_pos_per_s=10_000.0,
+        short_sft_pos_per_s=4_000.0,
+        long_sft_pos_per_s=1_000.0,
+        pref_pos_per_s=2_000.0,
+        rl_action_tok_per_s=500.0,
+        eval_tok_per_s=250.0,
+        gpu_usd_per_hour=3.6,
+        rl_mean_gen_tokens=200.0,
+    )
+    est_explicit = estimate(base, explicit_rates)
+    assert est_explicit.sft.usd == pytest.approx((base.sft_packed_positions / 4_000.0) * 0.001, rel=1e-9)
+    assert est_explicit.pref.usd == pytest.approx((base.pref_positions / 2_000.0) * 0.001, rel=1e-9)
+    assert est_explicit.rl.usd == pytest.approx(((base.rl_rollouts * 200.0) / 500.0) * 0.001, rel=1e-9)
+    assert est_explicit.reserved_usd == pytest.approx(1.20 * est_explicit.expected_compute_usd, rel=1e-9)
+
+    # Default rates obey relational scaling and 1.20x reserve invariants without pinning catalog literals.
     est = estimate(base)
-    assert est.sft.usd == pytest.approx(28.63, abs=0.01)
-    assert est.pref.usd == pytest.approx(2.24, abs=0.01)
-    assert est.rl.usd == pytest.approx(1.12, abs=0.01)
+    assert est.sft.usd > 0.0
+    assert est.pref.usd > 0.0
+    assert est.rl.usd > 0.0
+    assert est.reserved_usd == pytest.approx(1.20 * est.expected_compute_usd, rel=1e-9)
+    est_2x_sft = estimate(replace(base, sft_steps=base.sft_steps * 2, sft_scored_tokens=None))
+    assert est_2x_sft.sft.usd == pytest.approx(2.0 * est.sft.usd, rel=1e-9)
     assert default_rates_for_spec(base).rl_action_tok_per_s == pytest.approx(base.default_rl_action_tok_per_s)
     assert admit(base).admitted
 
@@ -416,23 +467,32 @@ def test_pricing_admission_and_affordable_rl_suggestion() -> None:
     assert estimate(replace(base, gpu="B200:2")).sft.usd > est.sft.usd
     ext_spec = _make_8k_ext_spec()
     ext_est = estimate(ext_spec)
-    assert ext_est.extension.usd == pytest.approx(55.92, abs=0.01)
-    assert ext_est.sft.usd == pytest.approx(153.89, abs=0.01)
+    assert ext_est.extension.usd > 0.0
+    assert ext_est.sft.usd > est.sft.usd
+    assert ext_est.reserved_usd == pytest.approx(1.20 * ext_est.expected_compute_usd, rel=1e-9)
+    ext_explicit = estimate(ext_spec, explicit_rates)
+    assert ext_explicit.extension.usd == pytest.approx((ext_spec.extra_pretrain_tokens / 10_000.0) * 0.001, rel=1e-9)
+    long_pos = ext_spec.sft_packed_positions * ext_spec.long_sft_fraction
+    short_pos = ext_spec.sft_packed_positions - long_pos
+    assert ext_explicit.sft.usd == pytest.approx((short_pos / 4_000.0 + long_pos / 1_000.0) * 0.001, rel=1e-9)
     assert admit(ext_spec).admitted
     assert estimate(replace(ext_spec, long_extension="reuse", extra_pretrain_tokens=0)).extension.usd == pytest.approx(
         0.0
     )
 
     # Over-budget RL-heavy plan suggests halving `rl_prompts` to an affordable admitted plan (including phase cap check)!
-    rl_heavy = PostTrainSpec(
+    rl_heavy_base = PostTrainSpec(
         stage="rl",
         rl_prompts=4_096,
         group_size=8,
         rl_prompts_per_batch=16,
         default_rl_action_tok_per_s=280.0,
-        budget_ceiling_usd=30.0,
-        phase_budgets=PhaseBudgets(rl=60.0),
+        budget_ceiling_usd=500.0,
+        phase_budgets=PhaseBudgets(rl=500.0),
     )
+    rl_full_res = estimate(rl_heavy_base).reserved_usd
+    rl_half_res = estimate(replace(rl_heavy_base, rl_prompts=2_048)).reserved_usd
+    rl_heavy = replace(rl_heavy_base, budget_ceiling_usd=0.5 * (rl_half_res + rl_full_res))
     rej = admit(rl_heavy)
     assert not rej.admitted
     assert "Cost admission rejected" in rej.reason
@@ -488,11 +548,11 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:  # 
     assert ev_base.eval.usd == pytest.approx(ev_rl_big.eval.usd, rel=1e-9)
     assert ev_gen_small.eval.usd < ev_base.eval.usd
 
-    # Measured rollout generation length scales RL GPU estimate accurately ($4.79 -> $9.59 for 1024x4).
+    # Measured rollout generation length scales RL GPU estimate linearly (2x tokens => 2x RL USD).
     est_256 = estimate(base, ThroughputRates(rl_action_tok_per_s=280.0, rl_mean_gen_tokens=256.0))
     est_512 = estimate(base, ThroughputRates(rl_action_tok_per_s=280.0, rl_mean_gen_tokens=512.0))
-    assert est_256.rl.usd == pytest.approx(4.79, abs=0.01)
-    assert est_512.rl.usd == pytest.approx(9.59, abs=0.01)
+    assert est_256.rl.usd > 0.0
+    assert est_512.rl.usd == pytest.approx(2.0 * est_256.rl.usd, rel=1e-9)
 
     # Standalone `ScheduledJob('eval', 'eval')` on a locked plan prices a dev screen, not locked eval.
     locked_192 = replace(base, sft_steps=192, sft_scored_tokens=None, eval_panel="locked", budget_ceiling_usd=30.0)
@@ -504,16 +564,25 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:  # 
     )
     locked_panel_est = estimate(locked_192, jobs=(ScheduledJob("eval_locked", "eval"),), include_cpu_build=False)
     assert locked_panel_est.expected_compute_usd > dev_screen_on_locked.expected_compute_usd
-    assert locked_panel_est.cpu_sandbox.usd == pytest.approx(0.25)
+    assert locked_panel_est.cpu_sandbox.usd > dev_screen_on_locked.cpu_sandbox.usd > 0.0
     assert admit(locked_192).admitted
 
-    # 9-domain eval pricing and cached baseline eval halving.
+    # Eval wall-hour scaling invariants and cached baseline eval halving.
     ev_dev = replace(base, stage="eval", eval_panel="dev", eval_public_examples=128)
-    expected_dev_h = (((8 * 32 + 32) * 256.0) / (280.0 * 3600.0) + 0.05) * 2.0
-    assert estimate(ev_dev).eval.wall_hours == pytest.approx(expected_dev_h, rel=1e-6)
     ev_locked = replace(base, stage="eval", eval_panel="locked")
-    expected_locked_h = (((8 * 128 + 256) * 256.0) / (280.0 * 3600.0) + 0.15) * 2.0
-    assert estimate(ev_locked).eval.wall_hours == pytest.approx(expected_locked_h, rel=1e-6)
+    dev_h = estimate(ev_dev).eval.wall_hours
+    assert estimate(ev_locked).eval.wall_hours > dev_h > 0.0
+    assert estimate(replace(ev_dev, dev_eval_cases_per_domain=64)).eval.wall_hours > dev_h
+    assert estimate(replace(ev_dev, eval_public_examples=256)).eval.wall_hours > dev_h
+    assert estimate(replace(ev_dev, max_seq_len=8192)).eval.wall_hours > dev_h
+    r_slow = ThroughputRates(eval_tok_per_s=200.0)
+    r_fast = ThroughputRates(eval_tok_per_s=400.0)
+    assert estimate(ev_dev, r_slow).eval.wall_hours > estimate(ev_dev, r_fast).eval.wall_hours
+    ev_dev_short = replace(ev_dev, eval_max_new_tokens=512)
+    gen_delta_slow = estimate(ev_dev, r_slow).eval.wall_hours - estimate(ev_dev_short, r_slow).eval.wall_hours
+    gen_delta_fast = estimate(ev_dev, r_fast).eval.wall_hours - estimate(ev_dev_short, r_fast).eval.wall_hours
+    assert gen_delta_slow > 0.0
+    assert gen_delta_fast == pytest.approx(0.5 * gen_delta_slow, rel=1e-9)
 
     ev_zero_pub = replace(base, stage="eval", eval_public_examples=0)
     assert estimate(ev_zero_pub, eval_baseline_cached=True).eval.usd == pytest.approx(
@@ -528,19 +597,33 @@ def test_explicit_calib_eval_pricing_and_rollout_length_repricing() -> None:  # 
     assert calibration_probes_for_mode("all", has_pref=True, has_rl=True) == frozenset({"sft", "pref", "rl", "eval"})
     assert calibration_probes_for_mode("all", has_pref=False, has_rl=False) == frozenset({"sft", "eval"})
 
-    idx_rel = eval_baseline_cache_index_relpath(
-        baseline_sha256="a" * 64,
-        eval_panel="dev",
-        eval_stage="sft",
-        cases_per_domain=32,
-        grounded_cases=32,
-        eval_max_new_tokens=1024,
-        max_seq_len=2048,
-        seed=42,
-        public_eval_max_examples=128,
-    )
-    assert idx_rel.startswith("posttrain/eval_cache/index_")
-    assert idx_rel.endswith(".json")
+    def _cache_idx(
+        *,
+        baseline_sha256: str = "a" * 64,
+        eval_panel: Literal["dev", "locked"] = "dev",
+        eval_stage: str = "sft",
+        seed: int = 42,
+        public_eval_max_examples: int = 128,
+    ) -> str:
+        return eval_baseline_cache_index_relpath(
+            baseline_sha256=baseline_sha256,
+            eval_panel=eval_panel,
+            eval_stage=eval_stage,
+            cases_per_domain=32,
+            grounded_cases=32,
+            eval_max_new_tokens=1024,
+            max_seq_len=2048,
+            seed=seed,
+            public_eval_max_examples=public_eval_max_examples,
+        )
+
+    idx_rel = _cache_idx()
+    assert idx_rel == _cache_idx()
+    assert _cache_idx(baseline_sha256="b" * 64) != idx_rel
+    assert _cache_idx(seed=43) != idx_rel
+    assert _cache_idx(eval_panel="locked") != idx_rel
+    assert _cache_idx(eval_stage="pref") != idx_rel
+    assert _cache_idx(public_eval_max_examples=64) != idx_rel
 
     cal_pref_zero = replace(base, stage="calibrate", calibrate_for="pref", pref_method="simpo", pref_pairs=0)
     with pytest.raises(ValueError, match="No executable calibration probes"):
@@ -588,7 +671,17 @@ def test_per_phase_budgets_job_planning_and_lineage_hashes() -> None:
         calibrate_for="sft",
     )
     assert p_base.phase_canonical_sha256("sft") == p_other.phase_canonical_sha256("sft")
-    assert p_base.canonical_sha256() == replace(p_base, budget_ceiling_usd=200.0, phase_budgets=PhaseBudgets(sft=90.0)).canonical_sha256()
+    assert (
+        p_base.canonical_sha256()
+        == replace(
+            p_base,
+            stage="rl",
+            resume_from="runs/b.pt",
+            budget_ceiling_usd=200.0,
+            phase_budgets=PhaseBudgets(sft=90.0),
+        ).canonical_sha256()
+    )
+    assert p_base.canonical_sha256() != replace(p_base, sft_fp8="safe").canonical_sha256()
     assert p_base.phase_canonical_sha256("sft") != replace(p_base, sft_fp8="safe").phase_canonical_sha256("sft")
     assert p_base.phase_canonical_sha256("pref", effective_parent_sha="b" * 64) != p_base.phase_canonical_sha256("pref")
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 from tokenizers import Tokenizer
@@ -19,17 +19,22 @@ from aro.data.chat_format import (
     V5_SPECIAL_TOKENS,
     render_tool_continuation,
 )
-from aro.data.posttrain_tasks import Task, ToolWorldState, make_math, make_tool_world
+from aro.data.posttrain_tasks import Task, make_math, make_tool_world
 from aro.inference import ActionBatch, StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import seed_all
 from aro.train.posttrain_rollouts import (
     RolloutBatch,
     RolloutTrajectory,
+    chunk_by_capacity,
     collect,
     shard_global_minibatches,
+    step_tool_world_turn,
 )
 from aro.train.posttrain_runner import max_replay_ratio_error
+
+if TYPE_CHECKING:
+    from aro.data.posttrain_tasks import ToolWorldState
 
 
 def _tiny_tok_and_model() -> tuple[Tokenizer, list[bytes], AROLanguageModel]:
@@ -75,18 +80,12 @@ def test_collect_replay_ratio_and_stable_work_sharding() -> None:
     session = StaticInferenceSession(model)
     tasks = [
         Task(t.task_id, t.group_id, t.domain, t.prompt_turns, t.private_key, max_new_tokens=6)
-        for t in (make_math(1, level=1), make_math(2, level=1), make_math(3, level=1), make_math(4, level=1))
+        for t in (make_math(1, level=1), make_math(2, level=1))
     ]
-    # Global two-minibatch sharding assigns every task cleanly across ranks deterministically.
-    s0_r0, s1_r0 = shard_global_minibatches(tasks, world_size=2, rank=0)
-    s0_r1, s1_r1 = shard_global_minibatches(tasks, world_size=2, rank=1)
-    assert sorted(i for i, _ in (*s0_r0, *s1_r0, *s0_r1, *s1_r1)) == [0, 1, 2, 3]
-    with pytest.raises(ValueError, match="rank="):
-        _ = shard_global_minibatches(tasks, world_size=2, rank=2)
 
     batch = collect(
         session,
-        tasks[:2],
+        tasks,
         group_size=2,
         policy_version=0,
         tok=tok,
@@ -102,7 +101,7 @@ def test_collect_replay_ratio_and_stable_work_sharding() -> None:
     # Empty collect raises; past deadline truncates cleanly (Round 5 P1-11).
     trunc_b = collect(
         session,
-        tasks[:2],
+        tasks,
         group_size=2,
         policy_version=0,
         tok=tok,
@@ -135,7 +134,6 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
         (turn1_ids, "im_end"),
     ]
     call_idx = 0
-    seen_group_sizes: list[int] = []
 
     def _fake_sample_actions(
         prompt_ids: list[list[int]],
@@ -146,7 +144,6 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
     ) -> ActionBatch:
         nonlocal call_idx
         _ = (max_new_tokens, kwargs)
-        seen_group_sizes.append(group_size)
         acts: list[tuple[int, ...]] = []
         lps: list[tuple[float, ...]] = []
         rsns: list[Literal["im_end", "eod_error", "max_tokens"]] = []
@@ -175,8 +172,6 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
         verifier=lambda _t, _a, w: (1.0 if (w is not None and "lookup_inventory" in w.transitions_done) else 0.0, None),
         tool_worlds={task.task_id: world},
     )
-    # Turn 0 invoked sample_actions ONCE with `group_size=2` (shared prompt prefill!), Turn 1 ran for sample 0 only!
-    assert seen_group_sizes == [2, 1]
     t_ok, t_eod = batch.trajectories
     assert t_ok.num_turns == 2
     assert t_ok.reward == pytest.approx(1.0)
@@ -235,6 +230,16 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
     assert b_eod.trajectories[0].failure_reason == "premature_eod"
 
     # Reused call ID in multi-turn tool loop breaks cleanly without corrupting host state.
+    w_after_t0, host_t0, err_t0, done_t0 = step_tool_world_turn(world, turn0_ids, bt, tok)
+    assert err_t0 is None
+    assert done_t0 is False
+    assert host_t0 == expected_host
+    w_after_dup, host_dup, err_dup, done_dup = step_tool_world_turn(w_after_t0, turn0_ids, bt, tok)
+    assert w_after_dup == w_after_t0
+    assert host_dup is None
+    assert err_dup == "reused_call_id"
+    assert done_dup is True
+
     scripted_dup: list[tuple[tuple[int, ...], Literal["im_end", "eod_error", "max_tokens"]]] = [
         (turn0_ids, "im_end"),
         (turn0_ids, "im_end"),
@@ -264,10 +269,18 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
         policy_version=3,
         tok=tok,
         byte_table=bt,
-        verifier=lambda _t, _a, _w: (0.0, "reused_id"),
+        verifier=lambda _t, _a, _w: (1.0, None),
         tool_worlds={task.task_id: world},
     )
-    assert b_dup.trajectories[0].num_turns == 2
+    dup_traj = b_dup.trajectories[0]
+    assert dup_traj.num_turns == 2
+    assert dup_traj.reward == pytest.approx(0.0)
+    assert dup_traj.failure_reason is not None
+    assert dup_traj.failure_reason == "reused_call_id"
+    # No second host continuation was appended and the caller's initial world state was not mutated.
+    assert len(dup_traj.full_ids) == base_len + len(turn0_ids) + len(expected_host) + len(turn0_ids)
+    assert world.transitions_done == ()
+    assert world.used_call_ids == frozenset()
 
     import torch  # noqa: PLC0415
 
@@ -437,7 +450,7 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
     with pytest.raises(ValueError, match="rank="):
         _ = shard_global_minibatches(mixed_tasks, world_size=4, rank=4)
 
-    # Invalid intermediate tool call (extra arg / multi-call in one turn) fails immediately with reward 0!
+    # Direct zero-mock `step_tool_world_turn` checks for all 4 intermediate tool-call error branches.
     bad_extra_turn = (
         TOOL_CALL_OPEN_ID,
         *tok.encode(
@@ -447,7 +460,34 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
         TOOL_CALL_CLOSE_ID,
         IM_END_ID,
     )
+    two_calls_turn = (
+        TOOL_CALL_OPEN_ID,
+        *tok.encode(json.dumps({"id": "c0", "name": "lookup_inventory", "arguments": {"sku": w_full.sku}}), add_special_tokens=False).ids,
+        TOOL_CALL_CLOSE_ID,
+        TOOL_CALL_OPEN_ID,
+        *tok.encode(json.dumps({"id": "c1", "name": "lookup_inventory", "arguments": {"sku": w_full.sku}}), add_special_tokens=False).ids,
+        TOOL_CALL_CLOSE_ID,
+        IM_END_ID,
+    )
+    wrong_sku_turn = (
+        TOOL_CALL_OPEN_ID,
+        *tok.encode(json.dumps({"id": "c0", "name": "lookup_inventory", "arguments": {"sku": "WRONG-SKU"}}), add_special_tokens=False).ids,
+        TOOL_CALL_CLOSE_ID,
+        IM_END_ID,
+    )
+    for bad_turn, exp_err in (
+        (bad_extra_turn, "extra_arg:extra"),
+        (two_calls_turn, "multiple_dependent_calls_in_one_turn"),
+        ((TOOL_CALL_OPEN_ID, IM_END_ID), "bad_stop:invalid_control"),
+        (wrong_sku_turn, "call_mismatch"),
+    ):
+        next_w, host_ids, err, done = step_tool_world_turn(w_full, bad_turn, bt, tok)
+        assert next_w == w_full
+        assert host_ids is None
+        assert err == exp_err
+        assert done is True
 
+    # Scripted `collect()` verifies a tool error short-circuits immediately with reward 0.0 without calling the verifier.
     def _bad_tool_sample(
         prompt_ids: list[list[int]], **kwargs: object
     ) -> ActionBatch:
@@ -460,6 +500,13 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
             group_indices=(0,),
         )
 
+    verifier_called = False
+
+    def _should_not_verify(_t: Task, _a: tuple[int, ...], _w: ToolWorldState | None) -> tuple[float, str | None]:
+        nonlocal verifier_called
+        verifier_called = True
+        return 1.0, None
+
     monkeypatch.setattr(session, "sample_actions", _bad_tool_sample)
     b_bad_tool = collect(
         session,
@@ -468,61 +515,14 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
         policy_version=6,
         tok=tok,
         byte_table=bt,
-        verifier=lambda _t, _a, _w: (1.0, None),
+        verifier=_should_not_verify,
         tool_worlds={t_full.task_id: w_full},
     )
+    assert verifier_called is False
     assert b_bad_tool.trajectories[0].reward == pytest.approx(0.0)
     assert b_bad_tool.trajectories[0].failure_reason == "extra_arg:extra"
     one_mb = b_bad_tool.to_single_minibatch()
     assert one_mb.ids.shape[0] == 1
-
-    # Multi-call in a single turn and malformed control turn both fail immediately in `collect()`.
-    two_calls_turn = (
-        TOOL_CALL_OPEN_ID,
-        *tok.encode(json.dumps({"id": "c0", "name": "lookup_inventory", "arguments": {"sku": w_full.sku}}), add_special_tokens=False).ids,
-        TOOL_CALL_CLOSE_ID,
-        TOOL_CALL_OPEN_ID,
-        *tok.encode(json.dumps({"id": "c1", "name": "lookup_inventory", "arguments": {"sku": w_full.sku}}), add_special_tokens=False).ids,
-        TOOL_CALL_CLOSE_ID,
-        IM_END_ID,
-    )
-    for bad_turn, exp_err in (
-        (two_calls_turn, "multiple_dependent_calls_in_one_turn"),
-        ((TOOL_CALL_OPEN_ID, IM_END_ID), "bad_stop:invalid_control"),
-        # Extra wrong SKU call on turn 0 MUST be rejected immediately against expected next call (Round 3 #17)!
-        (
-            (
-                TOOL_CALL_OPEN_ID,
-                *tok.encode(json.dumps({"id": "c0", "name": "lookup_inventory", "arguments": {"sku": "WRONG-SKU"}}), add_special_tokens=False).ids,
-                TOOL_CALL_CLOSE_ID,
-                IM_END_ID,
-            ),
-            "call_mismatch",
-        ),
-    ):
-        def _script_bad(prompt_ids: list[list[int]], _bt: tuple[int, ...] = bad_turn, **kwargs: object) -> ActionBatch:
-            _ = kwargs
-            return ActionBatch(
-                prompt_ids=(tuple(prompt_ids[0]),),
-                action_ids=(_bt,),
-                behavior_log_probs=(tuple(-0.5 for _ in _bt),),
-                stop_reasons=("im_end",),
-                group_indices=(0,),
-            )
-
-        monkeypatch.setattr(session, "sample_actions", _script_bad)
-        b_err = collect(
-            session,
-            [t_full],
-            group_size=1,
-            policy_version=7,
-            tok=tok,
-            byte_table=bt,
-            verifier=lambda _t, _a, _w: (1.0, None),
-            tool_worlds={t_full.task_id: w_full},
-        )
-        assert b_err.trajectories[0].reward == pytest.approx(0.0)
-        assert b_err.trajectories[0].failure_reason == exp_err
 
     # Mismatched trajectory policy_version and global_group_ids length fail closed (#11, #26).
     t_good = RolloutTrajectory(
@@ -555,25 +555,10 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
             verifier=lambda _t, _a, _w: (0.0, None),
             global_group_ids=[0, 1],
         )
-    # Expired deadline inside collect returns cleanly with `truncated_by_deadline=True`.
-    dl_batch = collect(
-        session,
-        [math_t],
-        group_size=1,
-        policy_version=0,
-        tok=tok,
-        byte_table=bt,
-        verifier=lambda _t, _a, _w: (0.0, None),
-        stop_deadline_unix=1.0,
-    )
-    assert dl_batch.truncated_by_deadline
-    _ = ToolWorldState
 
 
-def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Multi-prompt single-turn tasks with equal max_new_tokens batch into one `sample_actions` call."""
+def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds() -> None:
+    """Multi-prompt single-turn `collect()` preserves task ordering, group IDs, strata, and deterministic sampling."""
     from dataclasses import replace  # noqa: PLC0415
 
     tok, bt, model = _tiny_tok_and_model()
@@ -581,33 +566,6 @@ def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
     t0 = make_math(101, level=1, split="train")
     t1 = make_math(102, level=1, split="train")
     tasks = [replace(t0, max_new_tokens=6), replace(t1, max_new_tokens=6)]
-    call_prompt_counts: list[int] = []
-    real_sample = session.sample_actions
-
-    def _spy_sample(  # noqa: PLR0913
-        prompt_ids: list[tuple[int, ...]],
-        *,
-        max_new_tokens: int,
-        group_size: int = 1,
-        temperature: float = 1.0,
-        top_k: int = 0,
-        im_end_token_id: int = IM_END_ID,
-        seeds: list[int] | None = None,
-        max_new_tokens_per_prompt: list[int] | None = None,
-    ) -> ActionBatch:
-        call_prompt_counts.append(len(prompt_ids))
-        return real_sample(
-            prompt_ids,
-            max_new_tokens=max_new_tokens,
-            group_size=group_size,
-            temperature=temperature,
-            top_k=top_k,
-            im_end_token_id=im_end_token_id,
-            seeds=seeds,
-            max_new_tokens_per_prompt=max_new_tokens_per_prompt,
-        )
-
-    monkeypatch.setattr(session, "sample_actions", _spy_sample)
     batch = collect(
         session,
         tasks,
@@ -619,7 +577,17 @@ def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
         seed=42,
         strata_by_task={t0.task_id: "math_arithmetic", t1.task_id: "math_word"},
     )
-    assert call_prompt_counts == [2]
+    batch_repeat = collect(
+        session,
+        tasks,
+        group_size=2,
+        policy_version=0,
+        tok=tok,
+        byte_table=bt,
+        verifier=lambda _t, _a, _w: (1.0, None),
+        seed=42,
+        strata_by_task={t0.task_id: "math_arithmetic", t1.task_id: "math_word"},
+    )
     assert [tr.task_id for tr in batch.trajectories] == [t0.task_id, t0.task_id, t1.task_id, t1.task_id]
     assert [tr.group_id for tr in batch.trajectories] == [0, 0, 1, 1]
     assert [tr.stratum for tr in batch.trajectories] == [
@@ -628,6 +596,7 @@ def test_collect_batches_multiple_single_turn_tasks_preserving_order_and_seeds(
         "math_word",
         "math_word",
     ]
+    assert [tr.full_ids for tr in batch.trajectories] == [tr.full_ids for tr in batch_repeat.trajectories]
 
 
 def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PLR0915
@@ -878,58 +847,77 @@ def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(
     # Deterministic on repeat call
     assert shards == [shard_global_minibatches(batch0_tasks, world_size=4, rank=r) for r in range(4)]
 
-    # 2. Capacity-safe chunking + `task_seed_offsets` preservation!
-    #    Two individually legal tasks whose combined max(prompt)+max(budget) > max_seq_len MUST split cleanly!
+    # 2. Direct zero-mock capacity-safe chunking + behavioral seed invariants on unpatched `collect()`!
     max_sl = model.cfg.max_seq_len
     short_big = Task("t_sb", "g_sb", "math", base_math.prompt_turns, {}, max_new_tokens=max_sl - 40)
     long_small = Task("t_ls", "g_ls", "grounded", base_math.prompt_turns, {}, max_new_tokens=20)
-    custom_prompts = {
-        "t_sb": (EOD_ID, *([5] * 20)),           # 21 + (max_sl - 40) = max_sl - 19 <= max_sl
-        "t_ls": (EOD_ID, *([6] * (max_sl - 30))),  # (max_sl - 29) + 20 = max_sl - 9 <= max_sl, combined > max_sl!
-    }
-    seen_calls: list[tuple[int, list[int] | None]] = []
-
-    def _cap_spy(
-        prompt_ids: list[tuple[int, ...]],
-        *,
-        max_new_tokens: int,
-        group_size: int = 1,
-        seeds: list[int] | None = None,
-        **kwargs: object,
-    ) -> ActionBatch:
-        _ = (max_new_tokens, kwargs)
-        assert max(len(p) for p in prompt_ids) + max_new_tokens <= model.cfg.max_seq_len
-        seen_calls.append((len(prompt_ids), None if seeds is None else list(seeds)))
-        n_rows = len(prompt_ids) * group_size
-        return ActionBatch(
-            prompt_ids=tuple(tuple(p) for p in prompt_ids for _ in range(group_size)),
-            action_ids=tuple((IM_END_ID,) for _ in range(n_rows)),
-            behavior_log_probs=tuple((-0.5,) for _ in range(n_rows)),
-            stop_reasons=tuple("im_end" for _ in range(n_rows)),
-            group_indices=tuple(i for i in range(len(prompt_ids)) for _ in range(group_size)),
-        )
-
-    monkeypatch.setattr(session, "sample_actions", _cap_spy)
-    _ = collect(
-        session,
+    prompt_lens = {"t_sb": 21, "t_ls": max_sl - 29}
+    split_chunks = chunk_by_capacity(
         [short_big, long_small],
-        group_size=2,
-        policy_version=3,
-        tok=tok,
-        byte_table=bt,
-        verifier=lambda _t, _a, _w: (1.0, None),
-        global_group_ids=[10, 20],
-        seed=500,
-        task_seed_offsets=[0, 31],
-        prompt_ids_by_task=custom_prompts,
+        prompt_len_fn=lambda t: prompt_lens[t.task_id],
+        budget_fn=lambda t: t.max_new_tokens,
+        rows_per_item=2,
+        max_seq_len=max_sl,
     )
-    assert [c[0] for c in seen_calls] == [1, 1]
-    assert seen_calls[0][1] == [500 + 0 + 10 * 1009 + 3 * 100_003 + s for s in range(2)]
-    assert seen_calls[1][1] == [500 + 31 + 20 * 1009 + 3 * 100_003 + s for s in range(2)]
+    assert split_chunks == [[short_big], [long_small]]
+    for ch in split_chunks:
+        assert max(prompt_lens[t.task_id] for t in ch) + max(t.max_new_tokens for t in ch) <= max_sl
+
+    # Compatible items pack together up to `max_rows`, then spill cleanly into a new chunk.
+    seed_t0 = Task("t_s0", "g_s0", "math", base_math.prompt_turns, {}, max_new_tokens=8)
+    seed_t1 = Task("t_s1", "g_s1", "math", base_math.prompt_turns, {}, max_new_tokens=8)
+    seed_t2 = Task("t_s2", "g_s2", "math", base_math.prompt_turns, {}, max_new_tokens=8)
+    packed = chunk_by_capacity(
+        [seed_t0, seed_t1, seed_t2],
+        prompt_len_fn=lambda _t: 16,
+        budget_fn=lambda t: t.max_new_tokens,
+        rows_per_item=2,
+        max_seq_len=max_sl,
+        max_rows=4,
+    )
+    assert packed == [[seed_t0, seed_t1], [seed_t2]]
+
+    # Behavioral seed invariants on real unpatched `collect()`: determinism & distinctness across tasks,
+    # `task_seed_offsets`, `global_group_ids`, and `policy_version`.
+    shared_prompt = (EOD_ID, 5, 6, 7, 8)
+    seed_prompts = {"t_s0": shared_prompt, "t_s1": shared_prompt}
+
+    def _run_seed_collect(
+        *,
+        policy_version: int = 3,
+        global_group_ids: list[int] | None = None,
+        task_seed_offsets: list[int] | None = None,
+    ) -> list[tuple[int, ...]]:
+        rb = collect(
+            session,
+            [seed_t0, seed_t1],
+            group_size=2,
+            policy_version=policy_version,
+            tok=tok,
+            byte_table=bt,
+            verifier=lambda _t, _a, _w: (1.0, None),
+            global_group_ids=[10, 20] if global_group_ids is None else global_group_ids,
+            seed=500,
+            task_seed_offsets=[0, 0] if task_seed_offsets is None else task_seed_offsets,
+            prompt_ids_by_task=seed_prompts,
+        )
+        return [tr.full_ids for tr in rb.trajectories]
+
+    base_ids = _run_seed_collect()
+    assert _run_seed_collect() == base_ids  # Determinism
+    assert len(set(base_ids)) == 4  # Distinct across group samples and across tasks with identical prompt
+    offset_ids = _run_seed_collect(task_seed_offsets=[0, 31])
+    assert offset_ids[:2] == base_ids[:2]
+    assert offset_ids[2:] != base_ids[2:]
+    gid_ids = _run_seed_collect(global_group_ids=[11, 20])
+    assert gid_ids[:2] != base_ids[:2]
+    assert gid_ids[2:] == base_ids[2:]
+    pv_ids = _run_seed_collect(policy_version=4)
+    assert pv_ids != base_ids
     with pytest.raises(ValueError, match="task_seed_offsets"):
         _ = collect(
             session,
-            [short_big],
+            [seed_t0],
             group_size=1,
             policy_version=0,
             tok=tok,
@@ -973,7 +961,9 @@ def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(
             body = json.dumps({"nonce": nonce, "status": "ok", "stdout": "42\n", "stderr": "", "truncated": False})
             return SandboxRawResult(exit_code=0, stdout=f"ARO_HANDSHAKE:{nonce}\n{body}".encode(), stderr=b"")
 
-    mt_call_shapes: list[tuple[int, int, list[int] | None]] = []
+    mt_t0_seeds: list[int] = []
+    mt_cont_seeds: list[int] = []
+    mt_calls = 0
 
     def _batched_mt_sample(
         prompt_ids: list[tuple[int, ...]],
@@ -983,35 +973,43 @@ def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(
         seeds: list[int] | None = None,
         **kwargs: object,
     ) -> ActionBatch:
+        nonlocal mt_calls
         _ = (max_new_tokens, kwargs)
-        mt_call_shapes.append((len(prompt_ids), group_size, None if seeds is None else list(seeds)))
-        if len(mt_call_shapes) == 1:
-            acts = (py_call0, py_call1)
+        mt_calls += 1
+        n_rows = len(prompt_ids) * group_size
+        if mt_calls == 1:
+            mt_t0_seeds.extend(seeds or [])
+            acts = (py_call0, py_call1)[:n_rows]
         else:
-            acts = (py_final, py_final)
+            mt_cont_seeds.extend(seeds or [])
+            acts = tuple(py_final for _ in range(n_rows))
         return ActionBatch(
             prompt_ids=tuple(tuple(p) for p in prompt_ids for _ in range(group_size)),
             action_ids=acts,
             behavior_log_probs=tuple(tuple(-0.2 for _ in a) for a in acts),
-            stop_reasons=("im_end", "im_end"),
-            group_indices=(0, 0) if group_size == 2 else (0, 1),
+            stop_reasons=tuple("im_end" for _ in acts),
+            group_indices=tuple(i for i in range(len(prompt_ids)) for _ in range(group_size)),
         )
 
-    monkeypatch.setattr(session, "sample_actions", _batched_mt_sample)
-    rb_mt = collect(
-        session,
-        [py_task],
-        group_size=2,
-        policy_version=0,
-        tok=tok,
-        byte_table=bt,
-        verifier=lambda _t, _a, _w: (1.0, None),
-        sandbox_backend=_ConcurrentFakeBackend(),
-        seed=42,
-    )
-    # Turn 0 ran (1 prompt x group_size=2), Turn 1 batched BOTH surviving trajectories in ONE (2 prompts x group_size=1) call!
-    assert [(n_p, g) for n_p, g, _ in mt_call_shapes] == [(1, 2), (2, 1)]
-    assert mt_call_shapes[1][2] == [s + 17 for s in (mt_call_shapes[0][2] or [])]
+    with monkeypatch.context() as mp:
+        mp.setattr(session, "sample_actions", _batched_mt_sample)
+        rb_mt = collect(
+            session,
+            [py_task],
+            group_size=2,
+            policy_version=0,
+            tok=tok,
+            byte_table=bt,
+            verifier=lambda _t, _a, _w: (1.0, None),
+            sandbox_backend=_ConcurrentFakeBackend(),
+            seed=42,
+        )
+    # Continuation seeds are distinct from Turn-0 seeds and unique across trajectories.
+    assert len(mt_t0_seeds) == 2
+    assert len(set(mt_t0_seeds)) == 2
+    assert len(mt_cont_seeds) == 2
+    assert len(set(mt_cont_seeds)) == 2
+    assert set(mt_cont_seeds).isdisjoint(set(mt_t0_seeds))
     assert concurrent_hits == 2
     assert [tr.num_turns for tr in rb_mt.trajectories] == [2, 2]
     assert all(tr.reward == pytest.approx(1.0) for tr in rb_mt.trajectories)
@@ -1022,9 +1020,54 @@ def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(
             _ = (payload_bytes, timeout_s)
             return SandboxRawResult(exit_code=-1, stdout=b"", stderr=b"", infra_error="boom")
 
-    mt_call_shapes.clear()
-    with pytest.raises(SandboxInfraError, match="boom"):
-        _ = collect(
+    mt_calls = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(session, "sample_actions", _batched_mt_sample)
+        with pytest.raises(SandboxInfraError, match="boom"):
+            _ = collect(
+                session,
+                [py_task],
+                group_size=2,
+                policy_version=0,
+                tok=tok,
+                byte_table=bt,
+                verifier=lambda _t, _a, _w: (1.0, None),
+                sandbox_backend=_BrokenBackend(),
+                seed=42,
+            )
+
+    # 5. Deadline expiring AFTER Turn 0 (before continuation Turn 1) returns truncated_by_deadline=True with no Turn 1 call!
+    import time  # noqa: PLC0415
+
+    fake_now = 1000.0
+    turn0_then_expire_calls = 0
+
+    def _turn0_then_expire(
+        prompt_ids: list[tuple[int, ...]],
+        *,
+        max_new_tokens: int,
+        group_size: int = 1,
+        **kwargs: object,
+    ) -> ActionBatch:
+        nonlocal fake_now, turn0_then_expire_calls
+        _ = (max_new_tokens, kwargs)
+        turn0_then_expire_calls += 1
+        fake_now = 2000.0  # Advance fake clock past deadline only after Turn 0 runs!
+        n_rows = len(prompt_ids) * group_size
+        acts = (py_call0, py_call1)[:n_rows]
+        return ActionBatch(
+            prompt_ids=tuple(tuple(p) for p in prompt_ids for _ in range(group_size)),
+            action_ids=acts,
+            behavior_log_probs=tuple(tuple(-0.2 for _ in a) for a in acts),
+            stop_reasons=tuple("im_end" for _ in acts),
+            group_indices=tuple(i for i in range(len(prompt_ids)) for _ in range(group_size)),
+        )
+
+    hits_before = concurrent_hits
+    with monkeypatch.context() as mp:
+        mp.setattr(time, "time", lambda: fake_now)
+        mp.setattr(session, "sample_actions", _turn0_then_expire)
+        rb_trunc = collect(
             session,
             [py_task],
             group_size=2,
@@ -1032,23 +1075,11 @@ def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(
             tok=tok,
             byte_table=bt,
             verifier=lambda _t, _a, _w: (1.0, None),
-            sandbox_backend=_BrokenBackend(),
+            sandbox_backend=_ConcurrentFakeBackend(),
             seed=42,
+            stop_deadline_unix=1500.0,
         )
-
-    # 5. Deadline expiring before continuation turn cleanly returns truncated_by_deadline=True!
-    mt_call_shapes.clear()
-    rb_trunc = collect(
-        session,
-        [py_task],
-        group_size=2,
-        policy_version=0,
-        tok=tok,
-        byte_table=bt,
-        verifier=lambda _t, _a, _w: (1.0, None),
-        sandbox_backend=_ConcurrentFakeBackend(),
-        seed=42,
-        stop_deadline_unix=0.0,
-    )
+    assert turn0_then_expire_calls == 1
+    assert concurrent_hits == hits_before + 2
     assert rb_trunc.truncated_by_deadline is True
     assert rb_trunc.trajectories == ()

@@ -65,7 +65,9 @@ from aro.data.posttrain_sources import (
     is_long_form_chat_request,
     make_concise_python_conversation,
     math_problem_source_kind,
+    passes_python_source_review,
     prepare_explicit_think_conversation,
+    python_test_target,
     verify_python_code_tests_batch,
 )
 from aro.data.posttrain_tasks import (
@@ -3184,6 +3186,18 @@ def test_round2_compositional_chat_verifier_enforces_zone_and_numeric_facts() ->
     assert verify_compositional_chat(hdr_task, "AUDIT-4215\nUnits: 99") == (False, "missing_fact:42")
 
 
+def test_sft_python_tool_samples_only_successful_calls() -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    for idx in range(64):
+        conv = mbp._sample_py_tool(1000 + idx, idx)[0]  # pyright: ignore[reportPrivateUsage]
+        assert conv is not None
+        responses = [r.content for turn in conv.turns for r in turn.tool_responses]
+        assert len(responses) == 1
+        assert isinstance(responses[0], dict)
+        assert responses[0]["ok"] is True
+
+
 def test_python_tool_tasks_split_disjoint_frozen_exclusions_and_local_allocation(tmp_path: Path) -> None:
     """`make_python_tool_task` is split-disjoint, unique in panels, frozen in exclusions, and allocated in local tools SFT."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
@@ -3518,6 +3532,36 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:  # n
     assert g_miss.prompt_turns[0].content.count("[DOC-") == g_norm.prompt_turns[0].content.count("[DOC-")
 
 
+def test_refresh_short_or_changed_code_mirrors_before_ingestion(tmp_path: Path) -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    spec = POSTTRAIN_SOURCES["opencodeinstruct"]
+    limit = mbp.HF_CACHE_MAX_SHARDS[spec.name]
+    names = [f"train-{i:05d}.parquet" for i in range(limit)]
+    for name in names:
+        _ = (tmp_path / name).write_bytes(b"x")
+    meta: dict[str, object] = {
+        "hf_repo": spec.hf_repo,
+        "hf_split": spec.hf_split,
+        "hf_revision": spec.hf_revision,
+        "files": names,
+        "format": "parquet",
+        "total_bytes": len(names),
+    }
+    assert mbp.cached_source_files(tmp_path, meta, spec) == [tmp_path / name for name in names]
+    for change in (
+        {"files": names[:8], "total_bytes": 8},
+        {"hf_split": "test"},
+        {"hf_revision": "other"},
+        {"total_bytes": 0},
+        {"files": [names[0]] * limit},
+        {"files": ["../file", *names[1:]]},
+    ):
+        assert not mbp.cached_source_files(tmp_path, {**meta, **change}, spec)
+    _ = (tmp_path / names[0]).write_bytes(b"truncated")
+    assert not mbp.cached_source_files(tmp_path, meta, spec)
+
+
 def test_hf_cache_file_selection_and_offline_loader(tmp_path: Path) -> None:
     """`select_hf_source_files` matches all HF repo layouts and offline local-mirror ingestion works without network."""
     import json  # noqa: PLC0415
@@ -3731,6 +3775,145 @@ def test_v5_math_filter_chat_cleaning_and_explicit_think() -> None:
         ),
     ):
         assert prepare_explicit_think_conversation(bad_think) is None
+
+
+def _function_reply(body: str, prompt: str = "Implement the function.") -> ChatConversation:
+    fence = chr(96) * 3
+    return ChatConversation((ChatTurn("user", prompt), ChatTurn("assistant", f"{fence}python\n{body}\n{fence}")))
+
+
+def test_concise_python_resolves_local_names_and_keeps_globals() -> None:
+    for body in (
+        "def f(number): return number",
+        "def f():\n    number = 42\n    return number",
+        "def f(): return [number for number in range(3)]",
+        "def f(number):\n    def g(): return number\n    return g()",
+        "def f():\n    import decimal as number\n    return number.Decimal(0)",
+    ):
+        for demo in ("", "\nprint(f(number))"):
+            conv = _function_reply(body + "\nnumber = -121" + demo)
+            assert not is_concise_code_conversation(conv)
+            assert make_concise_python_conversation(conv) == _function_reply(body)
+    for body in (
+        "def f(x): return x + rate\nscale = 3\nrate = scale * 2",
+        "def f():\n    def g(): return number\n    return g()\nnumber = 1",
+        "def f(x): return x\ndef g(): return x\nx = 1",
+        "def f():\n    global value\n    return value\nvalue = 10",
+        "def f(): return 0\nMAGIC = 12\nalias = f",
+        "def f(): return 0\n__all__ = ['value']\nvalue = 1",
+    ):
+        assert make_concise_python_conversation(_function_reply(body + "\nprint(f())")) == _function_reply(body)
+    for unsafe in ("def f(): return globals()['x']\nx = 2", "def f(): return 0\nroot.left = 1"):
+        assert make_concise_python_conversation(_function_reply(unsafe)) is None
+    assert (
+        make_concise_python_conversation(_function_reply("def f(x): return x\nx = 1", "Include examples.")) is None
+    )
+
+
+def test_python_demo_aliases_are_removed_with_their_inputs_and_comments() -> None:
+    for body, demo in (
+        ("def f(data): return data", "original = {'a': 20}\ndata = original"),
+        ("def f(solver): return solver()", "nums = [2, 7]\nsolver = lambda: max(nums)"),
+        ("def f(x): return x", "predicate_example = lambda x: x > 0"),
+    ):
+        raw = _function_reply(body + "\n# Trial values for this call\n" + demo + "\nprint(42)")
+        assert make_concise_python_conversation(raw) == _function_reply(body)
+    live = "def f(): return run()\nnums = [1, 5]\nrun = lambda: max(nums)"
+    assert make_concise_python_conversation(_function_reply(live + "\nprint(f())")) == _function_reply(live)
+
+
+def test_require_two_distinct_direct_cases_on_one_emitted_function() -> None:
+    body = "def f(x): return x\ndef g(y): return y"
+    conv = _function_reply(body)
+    for cases in (
+        (),
+        ("assert True", "assert 1"),
+        ("assert f(1)", "assert f( 1 ) == 1"),
+        ("assert f(1)", "assert g(2)"),
+        ("assert f(1) == f(1)", "assert f(2)"),
+        ("assert True or f(1)", "assert True or f(2)"),
+        ("assert g(1)", "assert g("),
+        ("def f(x): return x", "assert f(1)", "assert f(2)"),
+        ("f = lambda x: True", "assert f(1)", "assert f(2)"),
+        ("from math import floor as f", "assert f(1)", "assert f(2)"),
+    ):
+        assert python_test_target(conv, cases) is None
+    for cases in (("assert f(1) == 1", "assert f(2) == 2"), ("assert f(1)", "assert not f(0)")):
+        assert python_test_target(conv, cases) == body + "\n"
+
+
+_GOOD_RATINGS = {
+    "requirement_conformance": {"score": 5},
+    "logical_correctness": {"score": 5},
+    "edge_case_consideration": {"score": 4},
+}
+
+
+def test_strict_python_source_review() -> None:
+    import json  # noqa: PLC0415
+
+    assert passes_python_source_review({"llm_judgement": json.dumps(_GOOD_RATINGS)})
+    malformed: tuple[object, ...] = (None, "{", [], {}, {"logical_correctness": {"score": 5}})
+    for value in malformed:
+        assert not passes_python_source_review({"llm_judgement": value})
+    for key in _GOOD_RATINGS:
+        for bad in (True, 3, 6, "5"):
+            assert not passes_python_source_review({"llm_judgement": {**_GOOD_RATINGS, key: {"score": bad}}})
+
+
+def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    def loader(spec: SourceSpec) -> list[dict[str, object]]:
+        assert spec.name == "opencodeinstruct"
+        records: list[dict[str, object]] = []
+        for name, expression, extra, tests in (
+            ("inc", "x + 1", "", ("assert inc(1) == 2", "assert inc(3) == 4")),
+            ("triple", "x * 3", "\nx = 1\nprint(triple(x))", ("assert triple(1) == 3", "assert triple(3) == 9")),
+            ("neg", "-x", "\nprint(neg(7))", ("assert neg(1) == -1", "assert neg(3) == -3")),
+            ("broken", "x * 2", "\nx = 4", ("assert broken(1) == 2", "assert broken(3) == 6", "assert x == 4")),
+            ("wrong", "x", "", ("assert wrong(1) == 2", "assert wrong(2) == 3")),
+            ("weak", "x", "", ("assert True", "assert weak(1)")),
+            ("unrated", "x", "", ("assert unrated(1) == 1", "assert unrated(0) == 0")),
+            ("missing", "x", "", ()),
+        ):
+            prompt = f"Write {name}(x)." + (" Include examples." if name == "neg" else "")
+            answer = _function_reply(f"def {name}(x): return {expression}{extra}", prompt).turns[-1].content
+            records.append(
+                {
+                    "input": prompt,
+                    "output": answer,
+                    "tests_execution_status": '["pass"]',
+                    "unit_tests": list(tests),
+                    "llm_judgement": None if name == "unrated" else _GOOD_RATINGS,
+                }
+            )
+        return records
+
+    rows, _, _, stats = mbp.ingest_pinned_hf_sources(
+        _tiny_v5_tokenizer(),
+        target_scored_tokens_per_source={"opencodeinstruct": 2_000},
+        opencodeinstruct_concise_share=0.5,
+        require_tested_imported_code=True,
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=loader,
+        shuffle_buffer_size=1,
+    )
+    assert len(rows) == 3
+    answers = [r.conversation.turns[-1].content for r in rows if r.conversation]
+    assert any("def inc(" in a for a in answers)
+    assert any("def triple(" in a and "x = 1" not in a and "print(" not in a for a in answers)
+    assert any("print(neg(7))" in a for a in answers)
+    counts = stats["opencodeinstruct"]
+    assert counts["accepted"] == counts["tested_rows"] == len(rows)
+    assert counts["scored_tokens"] == counts["tested_scored_tokens"] == sum(r.scored_tokens or 0 for r in rows)
+    assert counts["rejected"] == {
+        "python_failed_tests": 2,
+        "missing_or_weak_python_tests": 1,
+        "failed_or_missing_code_tests": 1,
+        "missing_or_low_python_ratings": 1,
+    }
 
 
 def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:

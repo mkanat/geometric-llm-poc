@@ -14,6 +14,7 @@ from aro.data.posttrain_quality import content_sha256, sft_rejection
 from aro.data.posttrain_tasks import (
     make_compositional_chat,
     make_contract_code,
+    make_python_tool_task,
     make_verified_if,
     verify_compositional_chat,
 )
@@ -120,6 +121,210 @@ def test_instruction_contracts() -> None:
         )
         == "system_format"
     )
+
+
+@pytest.mark.parametrize("source", ["smoltalk2_systemchats_nothink", "smoltalk2_system_think"])
+def test_system_instructions_apply_throughout_the_dialogue(source: str) -> None:
+    above_minimum = _chat("Report", "One. Two.", system="Your report should be longer than one sentence.")
+    assert sft_rejection(source, above_minimum) is None
+    for system, bad, good, issue in (
+        (
+            'Begin every sentence with the word "Today".',
+            "Today it rained. We stayed.",
+            "Today it rained. Today we stayed.",
+            "system_sentence_start",
+        ),
+        (
+            "Use two three-word sentences.",
+            "We left. They stayed.",
+            "We left early. They stayed home.",
+            "system_sentence_words",
+        ),
+        (
+            "Use 2 sentences. Each sentence has 2 words.",
+            "We stayed.",
+            "We stayed. They left.",
+            "system_sentence_words",
+        ),
+        (
+            "Answer in the form of detailed paragraphs.",
+            "- Item\n- Item",
+            "The trip went well.",
+            "system_paragraphs",
+        ),
+        (
+            "Provide one-word or short-phrase answers.",
+            "We bought a large bag of apples and a whole watermelon.",
+            "Fruit",
+            "system_not_brief",
+        ),
+        ("Always respond using exactly one word.", "Happy day", "Happy", "system_word_limit"),
+        ("Always respond with the word 'Go' and nothing else.", "Go now.", "Go", "system_exact_word"),
+        ("Use a maximum of two sentences.", "One. Two. Three.", "One. Two.", "system_sentence_limit"),
+        ("Answer in a single sentence format.", "Wait. Go.", "Go.", "system_sentence_limit"),
+        ("Respond with exactly two sentences.", "Go.", "Wait. Go.", "system_sentence_limit"),
+        ("Be helpful.", "Bring the .", "Bring the tent.", "system_missing_word"),
+    ):
+        valid = _chat("Report", good, system=system)
+        assert sft_rejection(source, valid) is None
+        later = ChatConversation((*valid.turns, ChatTurn("user", "Again"), ChatTurn("assistant", bad)))
+        assert sft_rejection(source, later) == issue
+
+
+def test_instructions_distinguish_leaked_answers_from_requested_copying() -> None:
+    source = "smoltalk_constraints"
+    answer = "The crew returned after loading the last shipment. " * 4
+    for length in (40, 100, len(answer)):
+        assert (
+            sft_rejection(source, _chat(f"Summarize the log.\n{answer[:length]}", answer[:length]))
+            == "prompt_contains_answer"
+        )
+    assert sft_rejection(source, _chat(f"Write a report.\n{answer[:100]}", answer)) == "prompt_contains_answer"
+    assert sft_rejection(source, _chat(f"Repeat the following text exactly.\n{answer}", answer)) is None
+    assert sft_rejection(source, _chat("Reply with Done.", "Done.")) is None
+    for prompt, bad, good, issue in (
+        ("The response must contain exactly 2 words.", "Hello!", "Good morning!", "instruction_count"),
+        ("The answer should contain less than 2 sentences.", "One. Two.", "One.", "instruction_count"),
+        ("The answer must contain at least 2 bullet points.", "* A", "* A\n- B", "instruction_count"),
+        ('The word "rain" should appear at least 2 times.', "Rain. Train.", "Rain. RAIN!", "instruction_count"),
+        ("Include a title, wrapped in double angular brackets.", "Title", "<<Title>>", "missing_bracketed_title"),
+        ("No capital letters are allowed.", "Ready", "ready", "instruction_lowercase"),
+        ('End your response with the exact phrase "Done".', "done", "Done", "wrong_exact_ending"),
+        (
+            'Finish your answer with this exact phrase [ender]. [ender] is "End".',
+            "Stop",
+            "End",
+            "wrong_exact_ending",
+        ),
+        (
+            "Each paragraph must contain exactly one word in all capital letters.",
+            "GO now.\n\nWait.",
+            "GO now.\n\nWAIT here.",
+            "paragraph_capitals",
+        ),
+        ("Write JSON.", '{"unclosed":1', '{"closed":1}', "invalid_json"),
+    ):
+        assert sft_rejection("smoltalk2_persona_if", _chat(prompt, bad)) == issue
+        assert sft_rejection("smoltalk2_persona_if", _chat(prompt, good)) is None
+
+
+def test_unprovided_context_and_actual_conversation_history() -> None:
+    turns = (ChatTurn("system", "Assist the user."), ChatTurn("user", "Find a library."))
+    reply = ChatTurn(
+        "assistant", "Here is a map.", think="In the previous conversation they were asking about flights."
+    )
+    source = "smoltalk2_system_think"
+    assert sft_rejection(source, ChatConversation((*turns, reply))) == "invented_conversation_history"
+    prior = (ChatTurn("user", "Flights?"), ChatTurn("assistant", "Where to?"))
+    assert sft_rejection(source, ChatConversation((turns[0], *prior, turns[1], reply))) is None
+    answer = "Article 1 discusses this. Article 2 examines that."
+    prompt = "Complete a literature review."
+    assert sft_rejection("smoltalk2_persona_if", _chat(prompt, answer)) == "unsourced_article_summaries"
+    supplied = prompt + " Article 1 on language. Article 2 on grammar."
+    assert sft_rejection("smoltalk2_persona_if", _chat(supplied, answer)) is None
+
+
+def test_exact_division_and_extractive_evidence() -> None:
+    for prompt, answer, bad in (
+        ("How far?", "Rate is 35.\n360 / 35 = 10.286", True),
+        ("How far?", "360 / 32 = 11.25", False),
+        ("How far?", "360 / 35 = 10.286 + x", False),
+        ("How far?", "x + 360 / 35 = 10.286", False),
+        ("Round to three decimal places.", "360 / 35 = 10.286", False),
+    ):
+        assert sft_rejection("openmathinstruct2", _chat(prompt, answer)) == ("inexact_division" if bad else None)
+    docs = "[DOC-01] Trees: Oak grew 100 feet.\n[DOC-02] Flowers: Rose grew 10 feet.\n\nQuestion: How tall?"
+    for answer, bad in (
+        ("10\nSources: DOC-01 (Trees)", True),
+        ("10\nSources: DOC-02 (Flowers)", False),
+        ("oak\nSources: DOC-99 (Trees)", True),
+        ('{"answer":"oak","evidence_ids":["DOC-01"]}', False),
+        ('{"answer":"Oak","evidence_ids":"DOC-01"}', True),
+        ('{"answer":"Rose","evidence_ids":["DOC-01"]}', True),
+        ('{"answer":"yes","evidence_ids":["DOC-02"]}', False),
+        ("{invalid}", True),
+    ):
+        assert sft_rejection("hotpotqa", _chat(docs, answer)) == ("answer_not_in_cited_documents" if bad else None)
+
+
+def test_chat_and_code_quality_checks() -> None:
+    problem = "A snail in a 10-foot well climbs 3 feet then slips down 2 feet each night. How long?"
+    source = "smoltalk2_magpie"
+    assert sft_rejection(source, _chat(problem, "It takes 10 days.")) == "incorrect_climb_time"
+    assert sft_rejection(source, _chat(problem, "It takes 8 days.")) is None
+    assert (
+        sft_rejection(source, _chat("Advice?\nFirst, take a deep breath.\nTo begin with, rest.", "Rest."))
+        == "merged_user_answer"
+    )
+    assert (
+        sft_rejection("smoltalk2_everyday", _chat("Rain?", "I can check the weather."))
+        == "unsupported_live_weather"
+    )
+    assert (
+        sft_rejection("smoltalk2_everyday", _chat("Rain?", "The forecast shows snow."))
+        == "unsupported_live_weather"
+    )
+    assert sft_rejection("smoltalk2_everyday", _chat("The forecast says snow.", "The forecast shows snow.")) is None
+    assert sft_rejection("smoltalk2_everyday", _chat("Rain?", "You can check the weather.")) is None
+    assert sft_rejection("smoltalk2_everyday", _chat("Rain?", "Bad \ufffd")) == "replacement_character"
+    fence = chr(96) * 3
+    for prompt, code, issue in (
+        ("Write code", "def f(x): return x\ndef f(x): return -x", "python_competing_definitions"),
+        ("Write code", "def f(x): return x\nx = 1", "python_unused_fixture"),
+        ("Write code", "def f(x): return x + rate\nrate = 1", None),
+        (
+            "Choose the larger number for ties. In ties choose the larger number.",
+            "def f(c): return c.most_common(1)",
+            "python_frequency_ties",
+        ),
+        ("JSON schema with bool and int.", "def f(x): return isinstance(x, int)", "python_bool_as_integer"),
+        ("JSON schema with bool and int.", "def f(x): return isinstance(x, int) and not isinstance(x, bool)", None),
+    ):
+        conv = _chat(prompt, f"Here is the function.\n{fence}python\n{code}\n{fence}")
+        assert sft_rejection("opencodeinstruct", conv) == issue
+        if issue == "python_competing_definitions":
+            assert sft_rejection(source, conv) == issue
+
+
+def test_sft_skips_deliberate_tool_failures_and_invented_inputs() -> None:
+    for debug in (True, False):
+        conv = make_python_tool_task(7, split="train", include_debug_turn=debug).reference_conversation
+        assert conv is not None
+        assert sft_rejection("local_python_tool", conv) == ("supervised_tool_failure" if debug else None)
+    decl = ToolDeclaration("sum", "Sum records", {"type": "object"})
+    for prompt, bad in (
+        ("Sum the records.", True),
+        ("Sum [[12, 23], [34, 45]].", False),
+        ("Sum mock data.", False),
+    ):
+        conv = ChatConversation(
+            (
+                ChatTurn("system", tools=(decl,)),
+                ChatTurn("user", prompt),
+                ChatTurn("assistant", tool_calls=(ToolCall("c0", "sum", {"records": [[12, 23], [34, 45]]}),)),
+            ),
+            call_only=True,
+        )
+        assert sft_rejection("synth_apigen", conv) == ("tool_invented_records" if bad else None)
+
+
+def test_local_instruction_context_and_paragraph_openers() -> None:
+    observed: set[str] = set()
+    for category, base in (("combo", 1_205_929), ("paragraphs", 1_302_258), ("keywords_case", 1_405_008)):
+        for seed in range(base, base + 260):
+            task = make_verified_if(seed, category=cast("VerifiedIFCategory", category))
+            assert task.reference_conversation is not None
+            user, assistant = task.reference_conversation.turns
+            answer = assistant.content.casefold()
+            if task.private_key["topic_id"] == "winter_trail":
+                observed.add("winter")
+                assert not re.search(r"\b(?:spring opening|midsummer|early summer)\b", user.content, re.IGNORECASE)
+            assert "polishing tarnished frets with fine masking tape" not in answer
+            assert "december" not in answer
+            if match := re.search(r'Paragraph (\d+) must start with the word "(\w+)"', user.content):
+                observed.add("opener")
+                assert assistant.content.split("\n\n")[int(match[1]) - 1].startswith(match[2] + ", ")
+    assert observed == {"opener", "winter"}
 
 
 def test_tool_schema_conflicts() -> None:

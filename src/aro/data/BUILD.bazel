@@ -105,6 +105,7 @@ py_library(
     deps = [
         ":chat_format",
         ":ifeval_verifier",
+        ":posttrain_sources",
     ],
 )
 

@@ -165,6 +165,37 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     assert explicit.long_extension_steps == 0
 
 
+def test_v7_sft_keeps_parent_and_budget_and_checks_imported_code() -> None:
+    previous = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH.with_name("campaign.json"))
+    loaded = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH)
+    assert previous.spec.build_id == "pt_cd2_v5"
+    cfg = loaded.data_config
+    assert loaded.spec.build_id == "pt_cd2_v7"
+    assert loaded.spec.parent_path == previous.spec.parent_path
+    assert loaded.spec.parent_sha256 == previous.spec.parent_sha256
+    assert cfg.sft_scored_tokens == previous.data_config.sft_scored_tokens
+    assert cfg.domain_shares == previous.data_config.domain_shares
+    assert sum(cfg.local_shares.values()) <= cfg.max_local_scored_share
+    assert cfg.require_tested_imported_code
+    assert loaded.spec.tested_code_config_sha256 == cfg.canonical_sha256()
+    assert previous.spec.tested_code_config_sha256 is None
+    without = replace(loaded.spec, tested_code_config_sha256=None)
+    assert without.canonical_sha256() != loaded.spec.canonical_sha256()
+    assert without.phase_canonical_sha256("sft") != loaded.spec.phase_canonical_sha256("sft")
+    assert without.phase_canonical_sha256("calibrate") != loaded.spec.phase_canonical_sha256("calibrate")
+    assert cfg.hf_source_shares["grounded"]["smoltalk2_table_gpt"] == 0
+    for domain, target in cfg.domain_shares.items():
+        assert sum(cfg.hf_source_shares[domain].values()) + cfg.local_shares.get(domain, 0) == pytest.approx(target)
+    assert PostTrainDataConfig.from_dict(cfg.to_dict()) == cfg
+    assert "require_tested_imported_code" not in previous.data_config.to_dict()
+    assert (
+        previous.data_config.canonical_sha256()
+        == "e98c6613ca00366a15aba497905d017d420cadcacfd38d3f7758f3aad02955a5"
+    )
+    with pytest.raises(ValueError, match="No executable test contract"):
+        _ = replace(previous.data_config, require_tested_imported_code=True)
+
+
 def test_data_config_validation_and_from_dict_errors(tmp_path: Path) -> None:
     """`PostTrainDataConfig` rejects every invalid size, share, unknown/missing key, and bad type."""
     base = load_data_config(DEFAULT_DATA_CONFIG_PATH)

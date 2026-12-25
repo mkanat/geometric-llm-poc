@@ -41,6 +41,7 @@ from aro.data.posttrain_data import (
     read_batch,
     read_pref_batch,
     read_pref_rows,
+    read_verified_code_config,
     scheduled_prefix_stats,
     verify_build_with_sha,
     verify_exclusion_payload,
@@ -347,11 +348,18 @@ def _validate_parent_and_build(
     )
 
     build_rel = payload.get("build_relpath")
+    expected_config = payload.get("tested_code_config_sha256")
     if not build_rel:
+        if expected_config is not None:
+            raise ValueError("A release is required to verify imported Python test coverage")
         return None, None, tok_path, tok_sha or ckpt_tok_sha, ckpt_corpus_sha, ""
     build_dir = _resolve_path(str(build_rel), data_root)
     # Fast digest + publication receipt check on workers (structural masks verified at immutable publication!).
     manifest, manifest_sha = verify_build_with_sha(build_dir, require_complete=True, verify_masks=False)
+    if expected_config is not None and (
+        manifest.build_id != build_dir.name or read_verified_code_config(build_dir, manifest) != expected_config
+    ):
+        raise ValueError("Worker cannot verify the release's imported Python test coverage")
     width = payload.get("pref_slot_positions")
     if width is not None and manifest.pref_pairs and int(str(width)) != manifest.pref_slot_len:
         raise ValueError(f"pref_slot_positions={width} != release width {manifest.pref_slot_len}")

@@ -4,7 +4,7 @@
 
 This is an implementation plan against `92be322`. The commands below are proposed interfaces. Prices are planning estimates. No 21B post-training result or quality ranking is available.
 
-For reviews of the implemented pipeline, see [the ARO review walkthroughs](#9-aro-review-walkthroughs).
+For the implemented pipeline, see the [v6 audit and v7 SFT rebuild](../../configs/posttrain/SFT_V6_CORPUS_AUDIT.md) and [ARO review walkthroughs](#9-aro-review-walkthroughs).
 
 ## 1. Spend and expected return
 
@@ -205,7 +205,7 @@ Use the walkthrough for the stage under review alongside the corresponding skill
 
 ### Supervised fine-tuning (`$sft-review`)
 
-See the [v5 corpus audit and rebuild checks](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) before reusing a data release or treating B01 capability results as independent post-SFT evidence. A new build needs a fresh ID and the current SFT build policy.
+Use [the v6 audit and v7 rebuild checks](../../configs/posttrain/SFT_V6_CORPUS_AUDIT.md) for the current recipe. The data builder and trainer default to [data_v7.json](../../configs/posttrain/data_v7.json) and [campaign_v7.json](../../configs/posttrain/campaign_v7.json). Preserve earlier releases and start a new attempt from the specified pretraining parent. The [v5 audit](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) explains which B01 capability results overlap with historical training data.
 
 Paths below are relative to the repository root. They are starting points for the ARO pipeline. Verify against the revision under review. The historical reports illustrate diagnostic methods and do not establish current defects.
 
@@ -224,7 +224,7 @@ Paths below are relative to the repository root. They are starting points for th
 
 ### Preference training (`$preference-review`)
 
-The default `campaign.json` still selects SFT with zero preference pairs. For the v5 SimPO follow-up, use [campaign_pref.json](../../configs/posttrain/campaign_pref.json). Preview it locally with
+The default `campaign_v7.json` selects SFT with zero preference pairs. For the v5 SimPO follow-up, use [campaign_pref.json](../../configs/posttrain/campaign_pref.json). Preview it locally with
 
 ```sh
 PYTHONPATH=src:. .venv/bin/python tools/modal_posttrain.py --config configs/posttrain/campaign_pref.json --dry-run
@@ -266,7 +266,7 @@ This is a worked audit plan for the repository at `fddc3c0`. Verify paths and va
 
 #### Reconcile the job
 
-The checked-in `configs/posttrain/campaign.json` selects SFT at this revision. A nonempty `rl.json` alone does not establish that RL ran. Inspect `tools/modal_posttrain.py`, the resolved plan in `src/aro/train/posttrain_config.py`, the worker payload and the attempt artifacts. Check the actual stage and parent after overrides. Distinguish a frozen `rl_pilot`, a calibration probe, an `rl` segment and a subsequent evaluation.
+The default `configs/posttrain/campaign_v7.json` selects SFT. A nonempty `rl.json` alone does not establish that RL ran. Inspect `tools/modal_posttrain.py`, the resolved plan in `src/aro/train/posttrain_config.py`, the worker payload and the attempt artifacts. Check the actual stage and parent after overrides. Distinguish a frozen `rl_pilot`, a calibration probe, an `rl` segment and a subsequent evaluation.
 
 For the RL settings in that example, the following arithmetic applies **if** the whole RL stage is selected without changes.
 

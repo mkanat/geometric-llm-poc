@@ -19,7 +19,14 @@ from tokenizers.trainers import BpeTrainer
 
 from aro.data.benchmark_registry import write_verified_posttrain_suite
 from aro.data.chat_format import V5_SPECIAL_TOKENS, ChatConversation, ChatTurn
-from aro.data.posttrain_data import BucketStats, PostTrainManifest, verify_build
+from aro.data.posttrain_data import (
+    SFT_BUILD_POLICY,
+    BucketStats,
+    PostTrainManifest,
+    build_receipt_digest,
+    read_verified_code_config,
+    verify_build,
+)
 from aro.data.scaling_corpus import sha256_file
 from aro.data.sota_corpus import BenchmarkFirewall, ExactDocDeduplicator
 from aro.data.v5_recipe import route_v5_group_split
@@ -258,11 +265,13 @@ class _StubReleaseProbe(LocalVolumeProbe):
         stub_build_id: str = "pt_cd2_v4",
         resolved_sft_steps: int | None = None,
         manifest_sha256: str = "",
+        tested_code_config_sha256: str | None = None,
     ) -> None:
         super().__init__(root)
         self._stub_build_id: str = stub_build_id
         self._resolved_sft_steps: int | None = resolved_sft_steps
         self._manifest_sha256: str = manifest_sha256
+        self._tested_code_config_sha256: str | None = tested_code_config_sha256
 
     @override
     def inspect_release(
@@ -309,6 +318,7 @@ class _StubReleaseProbe(LocalVolumeProbe):
             manifest=manifest,
             manifest_sha256=self._manifest_sha256,
             resolved_sft_steps=self._resolved_sft_steps if target_scored_tokens is not None else None,
+            tested_code_config_sha256=self._tested_code_config_sha256,
         )
 
 
@@ -576,6 +586,91 @@ def test_holdout_routes_intermediate_calls_and_text_as_complete_examples() -> No
     assert seen == {"clean", "first", "later", "text"}
 
 
+def test_v7_calibration_prices_the_resolved_schedule_only_for_the_matching_recipe(tmp_path: Path) -> None:
+    cfg = load_cli_config(build_arg_parser().parse_args(["--dry-run"]))
+    calibration = load_cli_config(build_arg_parser().parse_args(["--stage", "calibrate", "--dry-run"]))
+    spec = cfg.spec
+    assert spec.tested_code_config_sha256 == cfg.data_config.canonical_sha256()
+    assert calibration.run_name == cfg.run_name
+    assert calibration.spec.calibrate_for == "sft"
+    probe = _StubReleaseProbe(
+        tmp_path,
+        stub_build_id=spec.build_id,
+        resolved_sft_steps=4062,
+        tested_code_config_sha256=spec.tested_code_config_sha256,
+    )
+
+    def preview(plan: PostTrainSpec) -> dict[str, object]:
+        return execute_orchestration(plan, dry_run=True, run_name=cfg.run_name, volume_probe=probe)
+
+    assert preview(calibration.spec)["admitted"] is True
+    dry = preview(spec)
+    assert dry["admitted"] is False
+    assert "--stage calibrate" in str(dry["reason"])
+    assert cast("dict[str, object]", dry["plan"])["sft_steps"] == 4062
+    path = f"posttrain/{cfg.run_name}/calibration_receipt.json"
+    receipt: dict[str, object] = {
+        "gpu": spec.gpu,
+        "sft_fp8": spec.sft_fp8,
+        "max_seq_len": spec.max_seq_len,
+        "parent_sha256": spec.parent_sha256,
+        "build_id": spec.build_id,
+        "world_size": spec.world_size,
+        "batch_positions": spec.sft_batch_positions,
+        "lineage_sha256": calibration.spec.phase_canonical_sha256("calibrate"),
+        "probes_executed": ["sft"],
+        "short_sft_pos_per_s": 20_000.0,
+        "final_loss": 1.0,
+    }
+    probe.write_json(path, receipt)
+    assert preview(spec)["admitted"] is True
+    other = replace(spec, tested_code_config_sha256="a" * 64)
+    probe.write_json(path, {**receipt, "lineage_sha256": other.phase_canonical_sha256("calibrate")})
+    assert preview(spec)["admitted"] is False
+
+
+def test_tested_code_release_is_bound_to_the_verified_manifest_and_recipe(tmp_path: Path) -> None:
+    cfg_sha = load_data_config(DEFAULT_DATA_CONFIG_PATH).canonical_sha256()
+    probe = _StubReleaseProbe(tmp_path)
+    release = probe.inspect_release("posttrain/data/pt_cd2_v4")
+    assert release is not None
+    manifest = replace(
+        release.manifest,
+        domain_scored_tokens={"code": 63},
+        code_lang_scored_tokens={"python": 63},
+        scored_tokens_by_source={"opencodeinstruct": 60, "local_code": 3},
+        total_records=6,
+        local_records=1,
+    )
+    stats = {"accepted": 5, "scored_tokens": 60, "tested_rows": 5, "tested_scored_tokens": 60}
+    receipt = {
+        "build_id": manifest.build_id,
+        "seed": manifest.seed,
+        "sft_build_policy": SFT_BUILD_POLICY,
+        "manifest_digest": build_receipt_digest(manifest),
+        "data_config_sha256": cfg_sha,
+        "quarantine": {"opencodeinstruct": stats},
+    }
+    path = tmp_path / "build_receipt.json"
+    assert read_verified_code_config(tmp_path, manifest) is None
+    _ = path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert read_verified_code_config(tmp_path, manifest) == cfg_sha
+    assert read_verified_code_config(tmp_path, replace(manifest, tokenizer_sha256="0" * 64)) is None
+    for broken in (
+        *({**stats, key: stats[key] - 1} for key in stats),
+        {**stats, "tested_rows": 4, "accepted": 4},
+    ):
+        _ = path.write_text(json.dumps({**receipt, "quarantine": {"opencodeinstruct": broken}}), encoding="utf-8")
+        assert read_verified_code_config(tmp_path, manifest) is None
+    strict = _spec(stage="sft", tested_code_config_sha256=cfg_sha)
+    payload = build_stage_worker_payload(
+        "sft", strict, parent_path="runs/p.pt", parent_sha256="a" * 64, attempt_dir="a"
+    )
+    assert payload["tested_code_config_sha256"] == cfg_sha
+    with pytest.raises(ValueError, match="imported Python test coverage"):
+        _ = execute_orchestration(strict, dry_run=True, volume_probe=probe)
+
+
 def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -603,7 +698,8 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
         return real_publish(out_dir, verify=verify)
 
     monkeypatch.setattr("tools.modal_build_posttrain.publish_complete_marker", _wrapped_publish)
-    base_data_cfg = load_data_config(DEFAULT_DATA_CONFIG_PATH)
+    # These legacy row-count fixtures exercise Magicoder and preference pairs.
+    base_data_cfg = load_data_config(DEFAULT_DATA_CONFIG_PATH.with_name("data.json"))
     man, receipt = build_posttrain_release(
         data_cfg=base_data_cfg,
         build_id="pt_unit",
@@ -657,6 +753,14 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
         _ = build_posttrain_release(
             data_cfg=base_data_cfg, build_id="pt_unit", tokenizer_path=tok_path, out_root=tmp_path, is_fixture=True
         )
+    _ = rec_path.write_text(saved_rec_text + " ", encoding="utf-8")
+    with pytest.raises(ValueError, match="build_receipt_sha256"):
+        _ = verify_build(rec_path.parent, verify_masks=False)
+    # Older publication markers do not bind receipt bytes. Keep their policy check.
+    marker_path = rec_path.with_name("COMPLETE.json")
+    marker = cast("dict[str, object]", json.loads(marker_path.read_bytes()))
+    del marker["build_receipt_sha256"]
+    _ = marker_path.write_text(json.dumps(marker), encoding="utf-8")
     old_receipt = cast("dict[str, object]", json.loads(saved_rec_text))
     del old_receipt["sft_build_policy"]
     _ = rec_path.write_text(json.dumps(old_receipt), encoding="utf-8")

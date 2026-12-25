@@ -27,6 +27,7 @@ from aro.data.posttrain_data import (
     BucketStats,
     PostTrainManifest,
     plan_bucket_schedule,
+    read_verified_code_config,
     resolve_steps_for_scored_target,
     verify_build_with_sha,
     verify_exclusion_payload,
@@ -82,6 +83,7 @@ MAX_SFT_STEPS_PER_SEGMENT = 512
 MAX_PREF_STEPS_PER_SEGMENT = 128
 MAX_RL_BATCHES_PER_SEGMENT = 64
 
+_DEFAULT_CONFIG = str(DEFAULT_CAMPAIGN_CONFIG_PATH)
 app = modal.App("aro-posttrain")
 _gpu_image = mt.build_modal_image()
 _data_vol = modal.Volume.from_name(mt.DATA_VOLUME_NAME, create_if_missing=True, version=2)
@@ -131,6 +133,7 @@ class ReleaseInspection:
     manifest_sha256: str
     resolved_sft_steps: int | None = None
     sft_resolve_error: str | None = None
+    tested_code_config_sha256: str | None = None
 
 
 class VolumeProbe(Protocol):
@@ -261,6 +264,7 @@ def _inspect_release_local(  # noqa: PLR0913
     return ReleaseInspection(
         manifest=manifest,
         manifest_sha256=manifest_sha,
+        tested_code_config_sha256=read_verified_code_config(build_dir, manifest),
         resolved_sft_steps=resolved_steps,
         sft_resolve_error=resolve_err,
     )
@@ -357,6 +361,7 @@ class ModalVolumeProbe:  # pragma: no cover - live Modal CPU volume probe
         return ReleaseInspection(
             manifest=manifest,
             manifest_sha256=str(res["manifest_sha256"]),
+            tested_code_config_sha256=cast("str | None", res.get("tested_code_config_sha256")),
             resolved_sft_steps=None if resolved_raw is None else int(str(resolved_raw)),
             sft_resolve_error=None if err_raw is None else str(err_raw),
         )
@@ -443,6 +448,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
         "parent_sha256": parent_sha256,
         "attempt_relpath": attempt_dir,
         "build_relpath": f"posttrain/data/{plan.build_id}",
+        "tested_code_config_sha256": plan.tested_code_config_sha256,
         "tokenizer_path": f"{mt.REMOTE_DATA_MOUNT}/{tokenizer_relpath}",
         "expected_max_seq_len": plan.max_seq_len,
         "expected_corpus_manifest_hash": expected_corpus_manifest_hash,
@@ -2303,6 +2309,11 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     )
     release_manifest = None if release_info is None else release_info.manifest
     release_manifest_sha256 = None if release_info is None else release_info.manifest_sha256
+    if release_info is not None and plan.tested_code_config_sha256 is not None and (
+        release_info.manifest.build_id != plan.build_id
+        or release_info.tested_code_config_sha256 != plan.tested_code_config_sha256
+    ):
+        raise ValueError(f"Release {plan.build_id!r} lacks matching imported Python test coverage")
     if release_info is not None and want_sft_resolve:
         if release_info.sft_resolve_error is not None:
             if plan.stage in {"all", "sft"}:
@@ -2422,6 +2433,15 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         stage_remaining_fractions=remaining_fracs or None,
         eval_baseline_cached=admit_eval_cached,
     )
+    reason = decision.reason
+    if (
+        not decision.admitted and plan.stage == "sft" and plan.calibrate_for == "sft"
+        and cal_rates is None and plan.tested_code_config_sha256 is not None
+    ):
+        reason += (
+            " This estimate uses uncalibrated SFT rates. Check the published build with a Modal dry run."
+            " If needed, use --stage calibrate with the same campaign and run name, then repeat the dry run."
+        )
     summary: dict[str, object] = {
         "dry_run": dry_run,
         "attempt_id": attempt_id,
@@ -2432,7 +2452,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         "admitted": decision.admitted,
         "projected_total_usd": round(decision.projected_total_usd, 4),
         "phase_projected_usd": {k: round(v, 4) for k, v in decision.phase_projected_usd.items()},
-        "reason": decision.reason,
+        "reason": reason,
         "suggested_rl_prompts": None if decision.suggested_spec is None else decision.suggested_spec.rl_prompts,
         "volume_roles": {
             mt.REMOTE_DATA_MOUNT: {"volume": mt.DATA_VOLUME_NAME, "read_only": True},
@@ -2454,7 +2474,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         return summary
     if not decision.admitted:
         raise ValueError(
-            f"Budget admission failed: {decision.reason}"
+            f"Budget admission failed: {reason}"
             + (
                 f" (affordable suggestion: rl_prompts={decision.suggested_spec.rl_prompts})"
                 if decision.suggested_spec is not None
@@ -2844,6 +2864,7 @@ def _inspect_release_dir(
     return {
         "build_id": manifest.build_id,
         "manifest_sha256": insp.manifest_sha256,
+        "tested_code_config_sha256": insp.tested_code_config_sha256,
         "resolved_sft_steps": insp.resolved_sft_steps,
         "sft_resolve_error": insp.sft_resolve_error,
         "tokenizer_sha256": manifest.tokenizer_sha256,
@@ -3001,7 +3022,7 @@ def run_modal_posttrain_worker(  # pragma: no cover - Modal remote GPU dispatch
 
 @app.local_entrypoint()
 def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI entrypoint
-    config: str = "configs/posttrain/campaign.json",
+    config: str = _DEFAULT_CONFIG,
     stage: str | None = None,
     run_name: str | None = None,
     build_id: str | None = None,

@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from aro.data.posttrain_sources import PreferencePair
 
 _WS_NORM_RE = re.compile(r"\s+")
+# Bump when the same data recipe and seed can admit different demonstrations.
+SFT_BUILD_POLICY = "assistant-prefix-and-quality-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +174,66 @@ class PostTrainManifest:
     def local_scored_tokens(self) -> int:
         """Total scored tokens contributed by local sources."""
         return sum(v for s, v in self.scored_tokens_by_source.items() if _is_local_source(s))
+
+
+def build_receipt_digest(manifest: PostTrainManifest) -> str:
+    """Bind a build receipt to the verified manifest, including every shard digest."""
+    return hashlib.sha256(json.dumps(asdict(manifest), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def verified_code_config_sha256(manifest: PostTrainManifest, receipt: Mapping[str, object]) -> str | None:
+    """Return the recipe hash only when all imported code is accounted for by executed tests."""
+    if (
+        manifest.is_fixture
+        or receipt.get("sft_build_policy") != SFT_BUILD_POLICY
+        or receipt.get("build_id") != manifest.build_id
+        or receipt.get("seed") != manifest.seed
+        or receipt.get("manifest_digest") != build_receipt_digest(manifest)
+    ):
+        return None
+    counts = manifest.scored_tokens_by_source
+    imported = counts.get("opencodeinstruct", 0)
+    local = sum(counts.get(name, 0) for name in ("local_code", "local_code_broad", "local_code_contract"))
+    if imported + local != manifest.python_scored_tokens or manifest.python_scored_tokens != manifest.domain_scored_tokens.get("code", 0):
+        return None
+    config_sha = receipt.get("data_config_sha256")
+    if not isinstance(config_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", config_sha):
+        return None
+    return config_sha if _test_counts_match(manifest, receipt) else None
+
+
+def _test_counts_match(manifest: PostTrainManifest, receipt: Mapping[str, object]) -> bool:
+    """Check every imported source total so matching accepted/tested counters alone cannot hide lost rows."""
+    quarantine = receipt.get("quarantine")
+    if not isinstance(quarantine, dict):
+        return False
+    records = manifest.local_records
+    for source, tokens in manifest.scored_tokens_by_source.items():
+        if _is_local_source(source):
+            continue
+        raw = cast("dict[str, object]", quarantine).get(source)
+        if not isinstance(raw, dict):
+            return False
+        stats = cast("dict[str, object]", raw)
+        rows = stats.get("accepted")
+        if type(rows) is not int or not 0 < rows <= tokens or stats.get("scored_tokens") != tokens:
+            return False
+        if source == "opencodeinstruct" and (
+            type(stats.get("tested_rows")) is not int or stats.get("tested_rows") != rows
+            or type(stats.get("tested_scored_tokens")) is not int or stats.get("tested_scored_tokens") != tokens
+        ):
+            return False
+        records += rows
+    return records == manifest.total_records
+
+
+def read_verified_code_config(build_dir: Path, manifest: PostTrainManifest) -> str | None:
+    """Historical releases without test coverage remain available to their original campaigns."""
+    path = build_dir / "build_receipt.json"
+    if not path.is_file():
+        return None
+    receipt = cast("object", json.loads(path.read_text(encoding="utf-8")))
+    return verified_code_config_sha256(manifest, cast("dict[str, object]", receipt)) if isinstance(receipt, dict) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -984,21 +1046,22 @@ def _structural_verification_digest(manifest_sha: str, raw: dict[str, object]) -
 
 
 def publish_complete_marker(out_dir: Path, *, verify: bool = True) -> str:
-    """Write `COMPLETE.json` bound to `manifest.json` + shard digests (verifying masks unless already verified)."""
+    """Bind publication to the shards and to the build receipt whenever one is supplied."""
     if verify:
         _, raw, manifest_sha = _verify_build_raw(out_dir, require_complete=False, verify_masks=True)
     else:
         manifest_bytes = (out_dir / "manifest.json").read_bytes()
         raw = cast("dict[str, object]", json.loads(manifest_bytes.decode("utf-8")))
         manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-    return atomic_write_json(
-        out_dir / "COMPLETE.json",
-        {
-            "build_id": str(raw["build_id"]),
-            "manifest_sha256": manifest_sha,
-            "structural_verification_sha256": _structural_verification_digest(manifest_sha, raw),
-        },
-    )
+    marker = {
+        "build_id": str(raw["build_id"]),
+        "manifest_sha256": manifest_sha,
+        "structural_verification_sha256": _structural_verification_digest(manifest_sha, raw),
+    }
+    receipt = out_dir / "build_receipt.json"
+    if receipt.is_file():
+        marker["build_receipt_sha256"] = sha256_file(receipt)
+    return atomic_write_json(out_dir / "COMPLETE.json", marker)
 
 
 def _spans_from_header_hits(
@@ -1135,6 +1198,10 @@ def _verify_build_raw(  # noqa: PLR0912, PLR0914, PLR0915
         complete = cast("dict[str, object]", json.loads(complete_path.read_text(encoding="utf-8")))
         if man_sha != str(complete["manifest_sha256"]):
             raise ValueError("COMPLETE.json manifest_sha256 mismatch")
+        if "build_receipt_sha256" in complete:
+            receipt = path / "build_receipt.json"
+            if not receipt.is_file() or sha256_file(receipt) != complete["build_receipt_sha256"]:
+                raise ValueError("COMPLETE.json build_receipt_sha256 mismatch")
         if not verify_masks:
             # Fast worker-side verification requires a valid publication receipt bound to shard digests!
             exp_receipt = _structural_verification_digest(man_sha, raw)

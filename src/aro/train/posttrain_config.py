@@ -80,8 +80,8 @@ MODAL_GPU_WITH_CPU_MEM_USD_PER_HOUR: dict[str, float] = {
     "L40S": 2.307312,
 }
 
-DEFAULT_CAMPAIGN_CONFIG_PATH = Path("configs/posttrain/campaign.json")
-DEFAULT_DATA_CONFIG_PATH = Path("configs/posttrain/data.json")
+DEFAULT_CAMPAIGN_CONFIG_PATH = Path("configs/posttrain/campaign_v7.json")
+DEFAULT_DATA_CONFIG_PATH = Path("configs/posttrain/data_v7.json")
 
 
 def normalize_budget_phase(phase: str) -> BudgetPhase:
@@ -255,6 +255,7 @@ class PostTrainDataConfig:
     targeted_preference_version: int | None = None
     preference_parent_build_id: str | None = None
     preference_parent_manifest_sha256: str | None = None
+    require_tested_imported_code: bool = False
 
     def __post_init__(self) -> None:  # noqa: PLR0912
         """Validate all data-build sizes, buckets, caps, and domain/source share invariants."""
@@ -310,6 +311,10 @@ class PostTrainDataConfig:
                 raise ValueError(f"local_shares[{dom!r}] must be non-negative, got {w!r}")
         if self.local_python_tool_share > self.local_shares.get("tools", 0.0) + 1e-9:
             raise ValueError("local_python_tool_share cannot exceed local_shares['tools']")
+        if self.require_tested_imported_code:
+            for source, share in self.hf_source_shares.get("code", {}).items():
+                if share > 0 and source != "opencodeinstruct":
+                    raise ValueError(f"No executable test contract for imported code source {source!r}")
 
     @property
     def required_domains(self) -> tuple[str, ...]:
@@ -338,6 +343,8 @@ class PostTrainDataConfig:
     def to_dict(self) -> dict[str, object]:
         """Serialize into a JSON-compatible dictionary."""
         payload = asdict(self)
+        if not self.require_tested_imported_code:
+            del payload["require_tested_imported_code"]
         if not self.targeted_preferences:
             del payload["targeted_preferences"]  # Preserve historical data configuration hashes.
             del payload["targeted_preference_version"]
@@ -379,6 +386,7 @@ class PostTrainDataConfig:
             "local_python_tool_share",
         )
         optional = (
+            "require_tested_imported_code",
             "targeted_preferences", "targeted_preference_version",
             "preference_parent_build_id", "preference_parent_manifest_sha256",
         )
@@ -397,6 +405,9 @@ class PostTrainDataConfig:
         return cls(
             sft_scored_tokens=_require_int(raw, "sft_scored_tokens", "PostTrainDataConfig"),
             pref_pairs=_require_int(raw, "pref_pairs", "PostTrainDataConfig"),
+            require_tested_imported_code=parse_bool(
+                "PostTrainDataConfig.require_tested_imported_code", raw.get("require_tested_imported_code", False)
+            ),
             targeted_preferences=parse_bool("PostTrainDataConfig.targeted_preferences", raw.get("targeted_preferences", False)),
             targeted_preference_version=(
                 _require_int(raw, "targeted_preference_version", "PostTrainDataConfig")
@@ -570,6 +581,7 @@ class PostTrainSpec:
     calibrate_for: CalibrateForMode = "all"
     seed: int = 42
     build_id: str = "pt_cd2_v4"
+    tested_code_config_sha256: str | None = None
     parent_path: str | None = None
     parent_sha256: str | None = None
     resume_from: str | None = None
@@ -733,6 +745,8 @@ class PostTrainSpec:
     def canonical_sha256(self) -> str:
         """Return a stable SHA-256 over the campaign plan (excluding routing and spending ceilings)."""
         d = asdict(self)
+        if self.tested_code_config_sha256 is None:
+            del d["tested_code_config_sha256"]
         if not self.targeted_preferences:
             del d["targeted_preferences"]
         if self.stage != "rl_pilot":
@@ -763,6 +777,8 @@ class PostTrainSpec:
             "parent_path": self.parent_path,
             "parent_sha256": eff_parent_sha,
         }
+        if norm in {"sft", "calibration"} and self.tested_code_config_sha256 is not None:
+            payload["tested_code_config_sha256"] = self.tested_code_config_sha256
         if norm == "sft":
             payload.update(
                 {
@@ -974,6 +990,7 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         )
         milestone = parsed_milestone
     spec = PostTrainSpec(
+        tested_code_config_sha256=data_cfg.canonical_sha256() if data_cfg.require_tested_imported_code else None,
         stage=parse_choice("PostTrainCampaignConfig.stage", camp["stage"], POSTTRAIN_STAGES),
         gpu=_require_str(camp, "gpu", "PostTrainCampaignConfig"),
         max_seq_len=_require_int(camp, "max_seq_len", "PostTrainCampaignConfig"),

@@ -17,8 +17,10 @@ import re
 import shutil
 import signal
 import subprocess
+import symtable
 import sys
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -445,6 +447,9 @@ _BINARY_FRAC_EQ_RE = re.compile(
     + rf"\\frac\{{\s*({_SIGNED_INT_TOKEN_PAT})\s*\}}\{{\s*({_SIGNED_INT_TOKEN_PAT})\s*\}}\s*=\s*({_SIGNED_INT_TOKEN_PAT})"
     + r"(?=$|[\s;.!?$)\]}]|,(?!\d))"
 )
+_DECIMAL_DIVISION = re.compile(
+    r"(?<![\d.,/+-])\b(\d{1,10}) *(?:/|÷|\\div) *(\d{1,10}) *= *(\d{1,12})\.(\d{1,12})(?!\d|\.\d|\.\.|…|[%*/+])"
+)
 _X_MUL_PREFIX_RE = re.compile(r"(?:\d|[)\]}])\s+[xX]$")
 _X_MUL_SUFFIX_RE = re.compile(r"^[xX](?:\s|$)")
 _LEADING_MATH_CLOSE_RE = re.compile(r"^(?:\$\$|\$|\\\)|\\\])+")
@@ -549,6 +554,21 @@ def _is_standalone_eq_span(text: str, start: int, end: int, *, leading_negative:
 
 def _parse_int_tok(raw: str) -> int:
     return int(raw.replace(",", ""))
+
+
+def has_inexact_division(prompt: str, answer: str) -> bool:
+    """Check an isolated exact quotient by cross multiplication, skipping requested rounding."""
+    if re.search(r"\b(?:round\w*|nearest|approximat\w*|decimal places?)\b", prompt, re.IGNORECASE):
+        return False
+    for m in _DECIMAL_DIVISION.finditer(answer):
+        line = answer.rfind("\n", 0, m.start()) + 1
+        if not _is_standalone_eq_span(answer[line:], m.start() - line, m.end() - line)[0]:
+            continue
+        if re.search(r"\b(?:rounded|approximately|approx)\b", answer[max(0, m.start() - 40):m.end() + 40], re.IGNORECASE):
+            continue
+        if int(m[1]) * 10 ** len(m[4]) != int(m[2]) * int(m[3] + m[4]):
+            return True
+    return False
 
 
 def _has_contradictory_binary_equality(text: str) -> bool:
@@ -949,6 +969,30 @@ def _passes_opencodeinstruct_tests(row: Mapping[str, object]) -> bool:  # noqa: 
     return has_evidence
 
 
+def passes_python_source_review(row: Mapping[str, object]) -> bool:
+    """Use pinned OpenCodeInstruct ratings for screening, independently of execution.
+
+    Upstream tests can all pass despite a missed requirement or a broken boundary case.
+    Require full conformance and correctness scores, and at least 4/5 for edge cases.
+    """
+    ratings = row.get("llm_judgement")
+    if isinstance(ratings, str):
+        try:
+            ratings = cast("object", json.loads(ratings))
+        except (ValueError, RecursionError):
+            return False
+    if not isinstance(ratings, dict):
+        return False
+    for key, minimum in (("requirement_conformance", 5), ("logical_correctness", 5), ("edge_case_consideration", 4)):
+        detail = cast("dict[str, object]", ratings).get(key)
+        if not isinstance(detail, dict):
+            return False
+        score = cast("dict[str, object]", detail).get("score")
+        if type(score) is not int or not minimum <= score <= 5:
+            return False
+    return True
+
+
 _CONCISE_CODE_BLOAT_MARKERS: tuple[str, ...] = (
     ":param ",
     ":return",
@@ -1122,7 +1166,7 @@ def _is_print_call(node: ast.stmt) -> bool:
     )
 
 
-def _has_competing_duplicate_defs(tree: ast.Module) -> bool:
+def has_competing_duplicate_defs(tree: ast.Module) -> bool:
     """Return True if module defines duplicate or competing numbered defs (e.g. `foo` + `foo_2` or `foo_1` + `foo_2`)."""
     top_names = [
         node.name
@@ -1168,13 +1212,96 @@ def _assign_simple_target_names(stmt: ast.Assign | ast.AnnAssign) -> list[str] |
     return names
 
 
-def _strip_python_docstrings_and_demos(code: str) -> str | None:  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
+def _callable_or_alias(stmt: ast.Assign | ast.AnnAssign, names: list[str], locals_in_defs: set[str]) -> bool:
+    """Retain aliases unless the binding is a demo argument or explicitly marked as a sample."""
+    return isinstance(stmt.value, (ast.Lambda, ast.Name, ast.Attribute)) and not any(
+        name in locals_in_defs or name.endswith("_example") or name.startswith("example_") for name in names
+    )
+
+
+def _exported_names(tree: ast.Module) -> set[str] | None:
+    live: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and "__all__" in (_assign_simple_target_names(stmt) or ()):
+            if not isinstance(stmt.value, (ast.Tuple, ast.List)):
+                return None
+            live.update(e.value for e in stmt.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str))
+    return live
+
+
+def _unused_tail_assignments(tree: ast.Module, code: str, dropped: set[int]) -> set[int] | None:
+    """Trace module dependencies backward through the data after the last definition.
+
+    Python's compiler resolves shadowing, closures, imports and comprehensions.
+    A parameter read inside a function is not a read of a same-named demo variable.
+    Preserve exported constants, callable aliases and dependencies of retained data.
+    Return None when we cannot establish the scopes safely.
+    """
+    tail: list[tuple[int, ast.Assign | ast.AnnAssign]] = []
+    for idx in reversed(range(len(tree.body))):
+        if idx in dropped:
+            continue
+        stmt = tree.body[idx]
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            break
+        tail.append((idx, stmt))
+    if not tail or not any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) for s in tree.body):
+        return set()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            scopes = symtable.symtable(code, "<answer>", "exec").get_children()
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    live = _exported_names(tree)
+    if live is None:
+        return None
+    local_names: set[str] = set()
+    # A trailing demo lambda may itself reference other demo data. Follow those
+    # dependencies below only if its assignment survives.
+    first_tail_line = tail[-1][1].lineno
+    scopes = [scope for scope in scopes if scope.get_lineno() < first_tail_line]
+    while scopes:
+        scope = scopes.pop()
+        scopes.extend(scope.get_children())
+        live.update(sym.get_name() for sym in scope.get_symbols() if sym.is_global() and sym.is_referenced())
+        local_names.update(sym.get_name() for sym in scope.get_symbols() if sym.is_local())
+    if live.intersection({"globals", "eval", "exec"}):
+        return None
+    unused: set[int] = set()
+    for idx, stmt in tail:
+        names = _assign_simple_target_names(stmt)
+        if names is None:
+            # A mutation such as root.left = ... is not a detachable binding.
+            return None
+        if (
+            not live.intersection(names)
+            and not any(n.startswith("__") or (n.isupper() and n not in local_names) for n in names)
+            and stmt.value is not None
+            and not _callable_or_alias(stmt, names, local_names)
+            and not any(isinstance(node, ast.NamedExpr) for node in ast.walk(stmt))
+        ):
+            unused.add(idx)
+        else:
+            live.update(n.id for n in ast.walk(stmt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load))
+    return unused
+
+
+def has_unused_python_fixture(tree: ast.Module, code: str, prompt: str) -> bool:
+    """Identify an orphaned demo fixture even when the original print has already gone."""
+    if _DOC_OR_EXPLAIN_REQUEST_RE.search(prompt):
+        return False
+    unused = _unused_tail_assignments(tree, code, set())
+    return unused is None or bool(unused)
+
+
+def _strip_python_docstrings_and_demos(code: str) -> str | None:  # noqa: PLR0911, PLR0912, PLR0915
     """Strip unrequested docstrings and top-level demo/print/assert/main-guard statements while preserving behavior."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
         return None
-    if _uses_docstring_introspection(tree, code) or _has_competing_duplicate_defs(tree):
+    if _uses_docstring_introspection(tree, code) or has_competing_duplicate_defs(tree):
         return None
 
     lines = _PY_LINE_SPLIT_RE.split(code)
@@ -1182,15 +1309,11 @@ def _strip_python_docstrings_and_demos(code: str) -> str | None:  # noqa: PLR091
 
     first_def_idx: int | None = None
     defined_names: set[str] = set()
-    referenced_in_defs: set[str] = set()
     for idx, stmt in enumerate(tree.body):
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if first_def_idx is None:
                 first_def_idx = idx
             defined_names.add(stmt.name)
-            for sub in ast.walk(stmt):
-                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                    referenced_in_defs.add(sub.id)
     if first_def_idx is None:
         return None
 
@@ -1214,32 +1337,19 @@ def _strip_python_docstrings_and_demos(code: str) -> str | None:  # noqa: PLR091
             continue
         return None
 
-    # Drop trailing unreferenced demo fixture assignments (e.g. `arr = [1, 2]; print(solve(arr))`).
-    if drop_stmt_idxs or any(
-        _EXAMPLE_COMMENT_RE.search(ln) is not None
-        for ln_idx, ln in enumerate(lines)
-        if ln_idx not in drop_lines
-    ):
-        for idx in range(len(tree.body) - 1, first_def_idx, -1):
-            if idx in drop_stmt_idxs:
-                continue
-            stmt = tree.body[idx]
-            if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-                break
-            names = _assign_simple_target_names(stmt)
-            val = stmt.value
-            if (
-                names is None
-                or any(n in referenced_in_defs for n in names)
-                or isinstance(val, ast.Lambda)
-                or (isinstance(val, ast.Name) and val.id in defined_names)
-            ):
-                break
-            drop_stmt_idxs.add(idx)
+    unused = _unused_tail_assignments(tree, code, drop_stmt_idxs)
+    if unused is None:
+        return None
+    drop_stmt_idxs.update(unused)
 
     for idx in drop_stmt_idxs:
         if not _safe_drop_node_lines(tree.body[idx], lines, drop_lines, allow_trailing_comment=True):
             return None
+
+    # If a demo suffix was removed, its standalone comments belong to it.
+    if len(tree.body) - 1 in drop_stmt_idxs:
+        last = next(stmt for idx, stmt in reversed(list(enumerate(tree.body))) if idx not in drop_stmt_idxs)
+        lines = lines[:last.end_lineno or last.lineno]
 
     kept_lines: list[str] = []
     blank_run = 0
@@ -1272,7 +1382,8 @@ def _python_body_is_clean_concise(body: str) -> bool:
         tree = ast.parse(body)
     except SyntaxError:
         return False
-    if _has_competing_duplicate_defs(tree):
+    unused = _unused_tail_assignments(tree, body, set())
+    if has_competing_duplicate_defs(tree) or unused is None or unused:
         return False
     for stmt in tree.body:
         if isinstance(stmt, ast.Assert) or _is_main_guard(stmt) or _is_print_call(stmt):
@@ -1371,6 +1482,71 @@ def extract_row_unit_tests(row: Mapping[str, object]) -> tuple[str, ...]:
         ]
         return tuple(out)
     return ()
+
+
+def _tested_function_call(expr: ast.expr) -> ast.Call | None:
+    """Look for a direct assertion on a result, including common numeric and iterator wrappers."""
+    if isinstance(expr, ast.Compare) and len(expr.comparators) == 1:
+        if any(isinstance(node, ast.Call) for node in ast.walk(expr.comparators[0])):
+            return None
+        expr = expr.left
+    elif isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        expr = expr.operand
+    if (
+        isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.args
+        and expr.func.id in {"list", "tuple", "set", "abs", "round", "sorted", "len"}
+    ):
+        expr = expr.args[0]
+    return expr if isinstance(expr, ast.Call) else None
+
+
+def _test_rebinds_function(suite: ast.Module, functions: set[str]) -> bool:
+    """Test setup may prepare inputs but must not supply a replacement implementation."""
+    for node in ast.walk(suite):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in functions:
+            return True
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and node.id in functions:
+            return True
+        if isinstance(node, ast.alias) and (node.name == "*" or (node.asname or node.name.split(".")[0]) in functions):
+            return True
+    return False
+
+
+def _has_distinct_tests(code: str, tests: Sequence[str]) -> bool:
+    calls: dict[str, set[str]] = {}
+    tree = ast.parse(code)
+    if has_competing_duplicate_defs(tree):
+        return False
+    functions = {s.name for s in tree.body if isinstance(s, ast.FunctionDef)}
+    for test in tests:
+        suite = ast.parse(test.strip())
+        if _test_rebinds_function(suite, functions):
+            return False
+        for stmt in suite.body:
+            if not isinstance(stmt, ast.Assert):
+                continue
+            call = _tested_function_call(stmt.test)
+            if call and isinstance(call.func, ast.Name) and call.func.id in functions:
+                calls.setdefault(call.func.id, set()).add(ast.dump(call))
+    return any(len(cases) >= 2 for cases in calls.values())
+
+
+def python_test_target(conv: ChatConversation, tests: Sequence[str]) -> str | None:
+    """Require two distinct direct cases on a function in the one emitted Python block.
+
+    A passing status or a vacuous assertion alone says nothing about the actual
+    function. Compile and execute only in the existing isolated batch runner.
+    """
+    blocks = list(_CODE_FENCE_RE.finditer(conv.turns[-1].content))
+    if len(blocks) != 1 or _LANG_ALIASES.get(blocks[0][1].casefold()) != "python":
+        return None
+    code = blocks[0][2]
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            return code if _has_distinct_tests(code, tests) else None
+    except (SyntaxError, ValueError, RecursionError):
+        return None
 
 
 _BATCH_TEST_RUNNER_SRC = """
@@ -2008,13 +2184,18 @@ __all__ = [
     "adapt_pair",
     "build_validated_preference_pair",
     "extract_row_unit_tests",
+    "has_competing_duplicate_defs",
+    "has_inexact_division",
+    "has_unused_python_fixture",
     "extract_terminal_math",
     "has_unrequested_repetition",
     "is_concise_code_conversation",
     "is_long_form_chat_request",
     "make_concise_python_conversation",
     "math_problem_source_kind",
+    "passes_python_source_review",
     "prepare_explicit_think_conversation",
+    "python_test_target",
     "strip_outer_math_delims",
     "verify_python_code_tests_batch",
 ]

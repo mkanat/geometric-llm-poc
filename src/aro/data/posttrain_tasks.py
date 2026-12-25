@@ -3751,30 +3751,12 @@ _IF_END_PHRASES: tuple[str, ...] = (
     "Thank you for keeping standards high.",
 )
 _IF_OPENERS: tuple[str, ...] = (
-    "First",
-    "Second",
-    "Meanwhile",
-    "Next",
-    "Overall",
     "Notably",
-    "Clearly",
-    "Finally",
-    "Beyond",
-    "Inside",
     "Additionally",
     "Importantly",
-    "Practically",
-    "Regularly",
-    "Carefully",
-    "Steadily",
-    "Beforehand",
-    "Throughout",
-    "Gradually",
-    "Consistently",
+    "Furthermore",
+    "Also",
     "Specifically",
-    "Ultimately",
-    "Routine",
-    "Consistent",
 )
 _IF_ORGS: tuple[str, ...] = (
     "Alder Creek Collective",
@@ -3983,16 +3965,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         noun_phrase="neighborhood botanical garden",
         sentences=(
             "Volunteers water raised vegetable beds early each morning before sunlight warms the soil.",
-            "Compost bins turn kitchen scraps and dry autumn leaves into dark fertile humus.",
-            "Cedar mulch around perennial shrubs reduces evaporation during hot summer afternoons.",
+            "Compost bins turn kitchen scraps and dry leaves into a useful soil amendment.",
+            "Mulch around perennial shrubs helps retain moisture between watering days.",
             "Pathway gravel drains heavy rain away from delicate root systems along every border.",
             "Native milkweed and lavender beds attract pollinators throughout the growing season.",
             "Label stakes mark planting dates and watering intervals for rotating weekend caretakers.",
             "Rain barrels beside the tool shed capture roof runoff for hand watering seedlings.",
-            "Pruning shears stay sharp and sanitized so fruit branches heal cleanly after winter.",
+            "Clean sharp pruning shears make neat cuts on small branches.",
             "Seasonal seed swaps let nearby residents share hardy herbs and heirloom tomatoes.",
             "Shade cloth stretches over leafy greens when temperatures climb above ninety degrees.",
-            "Soil tests every spring guide balanced mineral amendments without synthetic sprays.",
+            "Soil tests can guide the choice and quantity of amendments for each bed.",
             "Benches near the pond give visitors a quiet spot to sketch blooming irises.",
         ),
         alt_sentences=(
@@ -4003,16 +3985,16 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         ),
         deep_sentences=(
             "Checking drip emitter pressure weekly catches clogged nozzles before tender lettuce rows wilt overnight.",
-            "Rotating nightshade crops across separate raised frames slows soilborne blight buildup across consecutive summers.",
+            "Rotating crops between beds can limit the spread of soilborne diseases.",
             "Rinsing muddy hand trowels before hanging them inside the shed stops rust from pitting steel blades.",
-            "Recording first frost dates in a shared binder helps new growers time garlic planting accurately.",
+            "Recording sowing dates in a shared binder helps new growers plan successive plantings.",
             "Edging turf borders neatly along gravel paths keeps creeping grass from invading herb beds.",
-            "Deadheading faded perennial blooms channels root energy into steady late summer flowering displays.",
-            "Storing bulk potting bark under breathable tarps prevents sour mold growth after autumn downpours.",
+            "Removing spent flowers encourages some plants to produce a second flush of blooms.",
+            "Storing potting bark under cover keeps the stockpile from getting soaked during storms.",
             "Mapping sunny and shaded microclimates guides where heat loving peppers and cool ferns thrive best.",
             "Sifting finished compost through quarter inch wire screens yields fine topdressing for fragile seedlings.",
             "Securing climbing bean trellises with sturdy twine prevents gusty afternoon winds from snapping vines.",
-            "Flushing garden hoses and draining brass splitters before winter freezes keeps spigot threads intact.",
+            "Inspecting hoses and checking connections helps volunteers locate small leaks.",
             "Posting clear harvest signs shows visitors which ripe herbs are ready for community kitchen baskets.",
             "Checking perimeter rabbit fencing after heavy storms seals small gaps before young sprouts disappear.",
             "Pairing experienced plot stewards with new neighbors builds steady weekend attendance all year.",
@@ -4044,7 +4026,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Worn chains get replaced before stretched links skip gears on steep downtown hills.",
             "Solar panels mounted on station kiosks power electronic locks without grid trenching.",
             "Rebalancing vans move extra bicycles from downhill commuter hubs back to residential ridges.",
-            "Sealed hub gears protect shifting mechanisms from winter road salt and gritty rain.",
+            "Sealed hub gears help protect shifting mechanisms from grit on wet roads.",
             "Reflective sidewalls and steady hub dynamos keep evening riders visible at intersections.",
             "Diagnostic logs flag sticky latches so repair crews swap faulty docks within hours.",
             "Puncture resistant casings cut roadside flat repairs across busy commercial corridors.",
@@ -4064,12 +4046,12 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Cleaning magnetic lock pins with dry lint free rags resolves stubborn dock release faults quickly.",
             "Checking seatpost quick release clamps keeps saddles from slipping downward during bumpy rides.",
             "Tracking battery voltage on station solar controllers flags shaded kiosks needing seasonal panel tilts.",
-            "Lubricating internal gear cables each autumn prevents sluggish shifting when frosty mornings arrive.",
+            "A quick check for frayed cables can explain sluggish shifting.",
             "Tightening front basket struts stops cargo racks from rattling loudly across brick downtown streets.",
             "Swapping scuffed grip sleeves improves wet weather handling for daily rail station commuters.",
             "Auditing dock occupancy patterns every Friday guides weekend rebalancing vans toward busy park trails.",
             "Truing minor wheel wobbles early prevents broken spokes and uneven rim wear across older frames.",
-            "Washing road grime from chainrings during weekly depot sweeps doubles drivetrain service intervals.",
+            "Cleaning road grime off the chainrings makes wear on individual teeth easier to spot.",
             "Inspecting kickstand springs keeps parked bikes upright inside cramped repair staging bays.",
             "Logging replacement tube batches helps fleet managers spot weak valve stems across suppliers.",
             "Verifying bright rear tail LEDs stay lit while paused at red signals boosts evening rider confidence.",
@@ -4118,15 +4100,15 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Storing sliced bread in linen bags preserves crisp crust better than sealed containers.",
         ),
         deep_sentences=(
-            "Checking starter float readiness at peak dome ensures vigorous rise throughout bulk fermentation.",
-            "Warming mixing water slightly on chilly winter mornings keeps dough near seventy eight degrees.",
+            "Marking the starting level on the jar makes it easy to track how far the starter rises.",
+            "Checking the dough temperature after mixing helps the baker plan the first rise.",
             "Dissolving fine sea salt evenly during the second fold strengthens gluten without slowing wild yeast.",
             "Watching dough volume rise by fifty percent beats relying rigidly on fixed kitchen timer alarms.",
             "Using a bench scraper with brisk confident strokes builds taut skins without dusting excessive flour.",
             "Chilling shaped loaves for twelve to sixteen hours gives blistered golden crusts after baking.",
             "Sliding parchment slings into hot cast iron kettles lowers raw dough safely without burning knuckles.",
             "Tossing two ice cubes under parchment edges creates quick steam bursts for open airy ears.",
-            "Checking internal loaf temperatures near two hundred eight degrees confirms gums are fully set.",
+            "Letting loaves cool before slicing gives the crumb time to set.",
             "Resting finished boules for two full hours prevents gummy slices when serrated knives cut inside.",
             "Refreshing reserve starter jars weekly keeps lively acidity balanced between infrequent bakes.",
             "Blending ten percent toasted whole wheat adds warm caramel notes without weighing down open crumb.",
@@ -4156,7 +4138,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         subject="observing coastal tidepools safely at low tide",
         noun_phrase="coastal tidepool field outing",
         sentences=(
-            "Checking official tide charts ensures walkers arrive an hour before the lowest waterline.",
+            "Checking local tide predictions helps walkers plan their visit around low water.",
             "Sturdy grippy footwear protects ankles on slick kelp beds and sharp barnacle ledges.",
             "Watching incoming ocean swells prevents surprise sneaker waves from trapping shoreline visitors.",
             "Stepping on bare rock instead of mussel clusters avoids crushing fragile intertidal habitats.",
@@ -4231,10 +4213,10 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Beginners often see more detail through binoculars than through shaky overmagnified scopes.",
             "Local astronomy clubs host open star parties where newcomers test mounts before buying gear.",
             "Atmospheric steadiness matters more for planetary sharpness than sheer aperture diameter alone.",
-            "Short observing lists of five bright targets keep cool autumn sessions relaxed and rewarding.",
+            "Short observing lists of five bright targets keep the session manageable for beginners.",
         ),
         deep_sentences=(
-            "Tightening tripod spreader trays locks metal legs rigidly so light breezes never jitter planetary views.",
+            "Securing the tripod spreader helps reduce vibration in a light breeze.",
             "Confirming diagonal mirror thumbscrews are snug prevents heavy glass eyepieces from slipping onto lawns.",
             "Using an adjustable observing stool lets viewers stay steady enough to catch faint cloud detail.",
             "Focusing carefully on a bright neighboring star before slewing to dim galaxies sharpens faint cores.",
@@ -4337,9 +4319,9 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Fine stainless mesh over overflow pipes keeps mosquitoes out of stored rainwater.",
             "Elevated spigots let watering cans fill quickly under steady gravity pressure.",
             "Overflow channels direct excess storm water safely away from house foundations.",
-            "Seasonal downspout flushing removes roof grit before autumn rains arrive in earnest.",
+            "Regular downspout inspections reveal clogs before they block the flow of water.",
             "Gravity drip hoses linked to cistern valves hydrate ornamental beds slowly and evenly.",
-            "Draining exposed pipes ahead of hard freezes prevents cracked brass valves in winter.",
+            "A map of exposed pipes helps the team trace the source of a leak.",
             "Simple sight gauges mounted along tank walls show remaining storage volume at a glance.",
             "Connecting twin barrels with bottom balance pipes doubles capacity across narrow side yards.",
         ),
@@ -4361,7 +4343,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Testing hose bib clearance above garden wheelbarrows guarantees comfortable bucket filling without crouching.",
             "Flushing bottom sediment ports once yearly clears fine roof grit before it clogs irrigation emitters.",
             "Verifying local setback codes ensures cistern placement respects property lines and utility easements.",
-            "Keeping spare rubber washers inside the garden shed makes quick leak fixes effortless in summer.",
+            "Keeping spare washers in the shed makes minor repairs easier.",
             "Recording monthly water meter drops lets homeowners quantify real outdoor irrigation savings accurately.",
             "Disconnecting diverter hoses during peak pollen weeks keeps yellow pine dust out of storage tanks.",
         ),
@@ -4391,14 +4373,14 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Fresh phosphor bronze strings restore bright harmonic sustain across all six courses.",
             "Winding strings neatly downward around tuning posts stabilizes pitch during heavy strumming.",
             "Checking neck relief with a capo and feeler gauge reveals whether truss rod adjustment helps.",
-            "Quarter turn wrench movements adjust bow safely without stressing glued fingerboard joints.",
-            "Conditioning dry rosewood fretboards lightly with mineral oil prevents seasonal edge cracks.",
+            "A technician can assess neck relief before deciding whether to adjust the truss rod.",
+            "Inspecting the edges of the fretboard for cracks helps identify damage early.",
             "Measuring string height at the twelfth fret balances comfortable fretting with clean resonance.",
-            "Filing nut slots carefully keeps open chords in tune without introducing first fret buzz.",
-            "Polishing tarnished frets with fine masking tape makes string bends feel silky smooth.",
-            "Case humidifiers hold spruce soundboards near forty five percent relative humidity in winter.",
+            "A nut slot cut too deep can make an open string buzz against the first fret.",
+            "Masking tape protects the fretboard while a suitable fret polish removes tarnish from the metal frets.",
+            "A hygrometer in the case helps track humidity changes around the guitar.",
             "Snug bridge pins seat ball ends firmly against the internal maple bridge plate.",
-            "Wiping strings with a dry microfiber cloth after practice doubles usable string life.",
+            "Wiping strings with a dry microfiber cloth after practice removes sweat and debris.",
             "Stretching fresh strings gently upward settles wrap coils so tuning locks in quickly.",
         ),
         alt_sentences=(
@@ -4419,8 +4401,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Testing every single fret across all six strings quickly locates isolated high frets causing buzz.",
             "Checking pickup battery clips before swapping strings avoids unstringing again during gig prep.",
             "Cleaning sticky sweat residue off glossy neck backs restores effortless left hand position shifts.",
-            "Verifying soundhole hygrometers against salt calibration packs keeps winter moisture alerts accurate.",
-            "Replacing cracked plastic bridge pins with dense bone or ebony upgrades seating reliability cleanly.",
+            "Checking the hygrometer against a calibration pack helps detect inaccurate readings.",
+            "Replacement bridge pins need to match the taper of the existing holes.",
             "Giving adjusted wooden necks twenty four hours to settle yields reliable final action measurements.",
         ),
         placeholders=(
@@ -4475,7 +4457,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Applying lip balm and wind barrier salve protects cheeks from raw gusts above treeline.",
             "Choosing waterproof gaiters over ankle cuffs stops wet slush from trickling inside hiking socks.",
             "Keeping hot ginger tea in vacuum flasks boosts morale and core warmth during ridge breaks.",
-            "Preloading offline topographic tiles guarantees crisp navigation even in deep mountain shadow zones.",
+            "Offline maps let hikers check the route even when mobile data is unavailable.",
             "Inspecting headlamp lock switches prevents accidental battery drain inside crowded outer pack pockets.",
             "Monitoring toe and fingertip sensation regularly catches mild frostnip before numbness sets in.",
             "Spacing snack breaks every forty five minutes maintains steady heat production on crisp ascents.",
@@ -4515,7 +4497,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Donation drives accept sturdy hand tools while declining unsafe frayed corded machines.",
             "Repair volunteers host monthly clinics to sharpen mower blades and tighten loose handles.",
             "Clear late reminder emails encourage prompt returns without harsh punitive fines.",
-            "Seasonal shelves highlight pruning loppers in spring and snow shovels before cold snaps.",
+            "Shelves near the counter give members a clear view of tools in high demand.",
         ),
         alt_sentences=(
             "Shared neighborhood workshops save apartment dwellers precious closet space and redundant purchases.",
@@ -4570,9 +4552,9 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Daily telemetry summaries compare solar generation against neighborhood evening demand curves.",
             "Manual transfer switches give utility lineworkers clear physical isolation during street repairs.",
             "Keeping reserve state of charge above twenty percent extends battery cycle longevity significantly.",
-            "Annual connector checks confirm rooftop conduits remain weatherproof after summer heat.",
+            "Annual inspections by a qualified technician can reveal damage to rooftop conduits.",
             "Community dashboards explain peak tariff hours so families run laundry during sunny windows.",
-            "Surge protectors guard inverter boards against nearby summer lightning transients.",
+            "The maintenance record identifies which surge protectors have been inspected.",
             "Routine black start drills confirm backup circuits energize smoothly within seconds.",
         ),
         alt_sentences=(
@@ -4583,11 +4565,11 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         ),
         deep_sentences=(
             "Verifying balanced charge across battery modules prevents single weak cells from throttling total output.",
-            "Cleaning dusty intake filters on hybrid inverters improves cooling efficiency during hot August peaks.",
+            "Checking the inverter maintenance schedule helps the team plan filter inspections.",
             "Documenting breaker panel schedules inside weatherproof sleeves helps emergency responders isolate feeders safely.",
             "Monitoring round trip storage efficiency flags rising resistance inside aging busbar lugs early.",
-            "Testing automated alert texts before storm season guarantees on call operators receive outage warnings.",
-            "Washing bird droppings and spring pollen off low tilt arrays restores lost midday harvest quickly.",
+            "A test alert helps the team check whether messages reach the duty operator.",
+            "A record of debris on the panels can help explain a drop in output.",
             "Checking ground fault protection logs monthly keeps rooftop string circuits safe after windstorms.",
             "Coordinating heavy pump schedules around sunny afternoon surpluses lowers evening battery cycling wear.",
             "Maintaining spare DC fuses and torque wrenches inside the control shed speeds rapid fault recovery.",
@@ -4628,13 +4610,13 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Checking soil moisture with a fingertip stops overwatering on cool cloudy weeks.",
             "Mint thrives in its own separate pot because vigorous runners crowd slower neighbors.",
             "Harvesting upper stem tips encourages bushy branching across chives and oregano.",
-            "Pebble trays beneath saucers raise gentle humidity around plants during dry winter heating.",
+            "Emptying excess water from saucers helps keep roots from sitting in standing water.",
             "Diluted organic liquid fertilizer once monthly replenishes nutrients washed from small pots.",
             "Inspecting leaf undersides early catches tiny aphids before populations spread indoors.",
-            "Keeping foliage slightly back from frosty windowpanes protects leaves during cold nights.",
+            "Leaving space between the glass and the leaves helps protect tender foliage.",
         ),
         alt_sentences=(
-            "Compact LED clip lamps easily rescue dim north apartments during short December days.",
+            "A small grow light can supplement natural light on a dim windowsill.",
             "Starting with nursery seedlings skips slow indoor germination for woody herbs like rosemary.",
             "Grouping thirsty basil away from dry loving sage makes weekly watering routines simpler.",
             "Fresh homegrown snips cut food waste compared with buying oversized grocery bunches.",
@@ -4643,9 +4625,9 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Snipping woody thyme stems just above healthy leaf nodes encourages dense compact kitchen growth.",
             "Leaving at least two thirds of foliage intact during harvest keeps small potted plants vigorous.",
             "Flushing mineral salt crust from terracotta rims every two months protects tender root tips.",
-            "Using room temperature tap water avoids shocking tropical basil roots during chilly January mornings.",
+            "Checking the soil before watering helps avoid soaking an already damp pot.",
             "Spacing pots slightly apart allows gentle air circulation that discourages powdery mildew indoors.",
-            "Wiping dusty glass panes inside and out noticeably boosts usable winter light across sills.",
+            "Wiping dust off the window lets more light reach the leaves.",
             "Rooting healthy rosemary or oregano cuttings in clean jars refreshes leggy mature pots cheaply.",
             "Choosing wide shallow bowls suits spreading creeping thyme far better than narrow deep cups.",
             "Checking saucers ten minutes after watering ensures standing puddles never drown delicate roots.",
@@ -4653,7 +4635,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Starting flat leaf parsley in taller pots accommodates its deep taproot without cramped curling.",
             "Placing cork trivets underneath damp clay saucers protects painted wood sills from moisture rings.",
             "Labeling sowing dates on wooden craft sticks reminds cooks when fast cilantro needs replanting.",
-            "Moving sensitive basil back during bitter polar nights prevents blackened frost damaged leaves.",
+            "Keeping basil away from drafts helps protect the leaves from sudden temperature changes.",
         ),
         placeholders=(
             "Place terracotta pots along the [window_side] kitchen sill.",
@@ -4661,7 +4643,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Fill clean containers with [soil_mix] and coarse perlite.",
             "Test soil dampness every [water_day] before adding water.",
             "Care calendar maintained by [grower_name] tracks feedings.",
-            "Supplement winter daylight to reach [light_hours] hours daily.",
+            "Provide [light_hours] hours of light daily.",
             "Repot crowded rootballs into [pot_size] inch planters.",
         ),
         json_fields={
@@ -4743,7 +4725,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Comparing barometric pressure readings against nearby airport reports anchors local sea level offsets.",
             "Inspecting spider webs inside rain funnels monthly prevents clogged drainage tips.",
             "Grass ground cover below sensors avoids artificial heat spikes radiating off dark asphalt.",
-            "Backup lithium batteries keep wireless transmitters logging overnight through winter storms.",
+            "Backup batteries help keep wireless transmitters running during power interruptions.",
             "Checking solar radiation vents after hailstorms confirms plastic louvers stayed intact.",
             "Archiving minute data locally preserves clean graphs even when home internet drops out.",
             "Replacing bearings inside spinning wind cups restores responsiveness to light morning breezes.",
@@ -4759,17 +4741,17 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Pouring a measured syringe of water slowly through tipping buckets checks exact hundredth inch counts.",
             "Orienting wind vanes squarely toward true geographic north rather than magnetic north eliminates directional bias.",
             "Checking console clock synchronization keeps five minute observation timestamps aligned with regional networks.",
-            "Wiping fine dust from small photovoltaic charging strips maximizes winter battery voltage across cloudy weeks.",
+            "Cleaning dust from the charging panel helps it collect more sunlight.",
             "Inspecting hygrometer filter membranes annually prevents salt spray or pollen from slowing humidity tracking.",
             "Securing guy wires cleanly around tall aluminum masts dampens wobble that skews peak gust readings.",
             "Comparing dawn minimum temperatures against an ice water bath verifies thermometer zero point stability.",
             "Checking coaxial and sensor cables for squirrel chew marks prevents mysterious midday data dropouts.",
             "Elevating radiation shields roughly five feet above mowed turf matches standard climatology siting rules.",
             "Recording station elevation accurately from topographic benchmarks anchors local sea level pressure math.",
-            "Tightening stainless hose clamps after winter gales keeps crossarms level through spring squall lines.",
+            "Checking the station after strong winds can reveal loose clamps and tilted sensors.",
             "Installing bird spikes gently around funnel rims stops perching sparrows from fouling rain sensors.",
             "Backing up console memory cards each quarter protects multi year precipitation records from corruption.",
-            "Flagging temporary snow cover around bucket funnels keeps meltwater spikes from mimicking warm rain.",
+            "Flagging debris in the funnel helps explain unexpected changes in the rainfall record.",
         ),
         placeholders=(
             "Calibration log for weather station [station_name] updates monthly.",
@@ -4810,7 +4792,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         alt_sentences=(
             "Waterfront commuters value ferries for predictable schedules immune to highway gridlock.",
             "Clear deck signage reduces confusion for first time weekend visitors carrying bulky luggage.",
-            "Covered waiting shelters make winter crossings far more inviting for regular riders.",
+            "Covered waiting shelters give riders a place to stay dry when it rains.",
             "Integrated transit cards simplify transferring directly from ferry docks onto local buses.",
         ),
         deep_sentences=(
@@ -4854,10 +4836,10 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         sentences=(
             "Harvesting fully ripened pods during dry weather ensures strong embryo viability.",
             "Drying cleaned seeds on labeled coffee filters prevents mold inside airtight jars.",
-            "Silica desiccant packets inside glass containers absorb stray moisture during humid summers.",
+            "Silica gel packets in sealed containers absorb residual moisture around the seeds.",
             "Recording harvest year and garden location keeps regional adaptation lineages transparent.",
             "Cool dark pantry shelves preserve germination rates far better than warm sunny counters.",
-            "Testing ten sample seeds on damp paper towels checks viability each late winter.",
+            "Testing ten seeds on damp paper towels gives a rough estimate of germination.",
             "Keeping open pollinated squash varieties spaced apart prevents unintended cross pollination.",
             "Envelopes stamped with sowing depth and spacing help beginner borrowers succeed quickly.",
             "Returning fresh seed from thriving plants replenishes rare varieties for future neighbors.",
@@ -4869,7 +4851,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Local seed libraries protect flavor diversity rarely found inside commercial garden centers.",
             "Simple crops like peas and lettuce make ideal starter varieties for first time savers.",
             "Clear germination test dates keep community drawers trustworthy from year to year.",
-            "Autumn harvest workshops pair experienced savers with curious neighbors learning wet fermentation.",
+            "Seed cleaning workshops pair experienced savers with neighbors learning to process new harvests.",
         ),
         deep_sentences=(
             "Fermenting tomato pulp in labeled glass jars dissolves gelatinous coats and kills surface pathogens.",
@@ -4880,20 +4862,20 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Weighing thousand seed samples quickly estimates packet counts without tedious hand counting.",
             "Recording days to maturity beside regional flavor notes helps short season gardeners pick winners.",
             "Cleaning winnowing trays thoroughly between varieties stops stray lettuce seeds from contaminating lots.",
-            "Auditing older seed envelopes each February retires low vigor stock before spring checkout rushes.",
+            "Reviewing the dates on older envelopes helps identify lots that need another germination test.",
             "Using glassine inner liners protects oily herb seeds from sticking inside ordinary paper packets.",
             "Tracking isolation distances on grower intake forms strengthens genetic purity across rare corn lines.",
             "Sharing simple blossom bagging guides equips home volunteers to save true to type peppers.",
             "Rotating fresh silica gel beads through a warm oven restores crisp drying capacity cheaply.",
-            "Hosting spring checkout mornings builds lively conversation around regional culinary heritage crops.",
+            "Hosting seed exchanges gives neighbors a chance to compare notes on local varieties.",
         ),
         placeholders=(
             "Catalog entries for [archive_name] follow standard harvest tags.",
             "Verify dry weight and germination rate for [cultivar_id].",
-            "Seed lot contributed by [grower_name] after autumn curing.",
+            "Seed lot contributed by [grower_name] after drying.",
             "Stamp [harvest_year] clearly across every paper packet.",
             "Store sealed glass jars inside cabinet [jar_location].",
-            "Winter paper towel test measured [germ_pct] percent sprouting.",
+            "A damp paper towel test showed [germ_pct] percent germination.",
             "Print planting depth of [sow_depth] inches on checkout cards.",
         ),
         json_fields={
@@ -4920,7 +4902,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Ash thwarts and woven cane seats add crisp rigidity along the central cockpit beam.",
             "Three thin coats of marine enamel protect outer hulls against rocky river landings.",
             "Checking stem tips carefully catches hidden rot where rainwater often lingers.",
-            "Storing finished canoes upside down on padded racks prevents hull twist over winter.",
+            "Supporting stored canoes on padded racks helps prevent hull distortion.",
             "Labeling removed brass hardware in small jars simplifies accurate reassembly months later.",
         ),
         alt_sentences=(
@@ -4985,7 +4967,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Pure beeswax burns brighter and slower than paraffin while requiring zero artificial fragrance.",
             "Dedicated thrift shop pots keep sticky wax residue completely away from everyday cooking pans.",
             "Natural white bloom appears gradually on pure beeswax and buffs away effortlessly with cloth.",
-            "Small batch dipping sessions make pleasant winter afternoon crafts for patient small groups.",
+            "Small batches give each participant time to practice dipping at a steady pace.",
         ),
         deep_sentences=(
             "Tying small brass washers to bottom wick ends keeps slender tapers hanging plumb during early passes.",
@@ -5050,7 +5032,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Aligning crew shift relief points with major interchange hubs eliminates mid route staffing delays.",
             "Publishing stringline distance time charts lets dispatchers spot tight junction conflicts at a glance.",
             "Reserving midday layover sidings near central terminals lets extra rush hour trains deploy smoothly.",
-            "Coordinating seasonal leaf fall adhesion schedules prevents slippery autumn rails from eroding reliability.",
+            "Scheduling extra time for track maintenance helps accommodate reported problems with rail adhesion.",
             "Integrating bicycle car placement diagrams onto digital screens speeds smooth boarding for cyclists.",
             "Testing fallback shuttle plans before weekend track closures keeps regular commuters informed early.",
             "Balancing express overtaking loops prevents slow local trains from sitting idly at suburban platforms.",
@@ -5100,11 +5082,11 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         alt_sentences=(
             "Local drop off hubs slash collection truck mileage by processing organics within walking distance.",
             "Consistent carbon supply from nearby woodshops matters more than fancy rotating tumblers.",
-            "Visible finished compost giveaway days keep volunteers motivated throughout cold winter months.",
+            "Sharing finished compost with volunteers shows the value of their work.",
             "Simple volunteer shift rosters prevent burnout by sharing weekly pile turning across teams.",
         ),
         deep_sentences=(
-            "Aerating compacted bottom corners with sturdy pitchforks revives sluggish heating after heavy spring rains.",
+            "Turning compacted material at the bottom of the pile helps restore airflow after heavy rain.",
             "Keeping dedicated wash stations stocked with scrub brushes helps members rinse collection buckets cleanly.",
             "Capping every freshly added food bucket with four inches of dry sawdust locks away fruit fly scents.",
             "Checking curing bay temperatures confirms mature piles have cooled near ambient air before screening.",
@@ -5113,7 +5095,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Logging moisture adjustments alongside weekly probe charts trains new captains to read microbial balance.",
             "Installing durable hinged lids on intake bins shields food scraps from raccoons and urban crows.",
             "Testing finished humus with quick radish seed jars confirms compost is mature and plant safe.",
-            "Maintaining clear pathway mulch around turning zones prevents muddy ruts during soggy autumn shifts.",
+            "Mulch on paths around the bins helps reduce mud in wet weather.",
             "Posting monthly diversion totals on neighborhood bulletin boards celebrates collective waste reduction wins.",
             "Checking thermometer calibration in boiling water twice yearly keeps pathogen reduction records trustworthy.",
             "Swapping worn cotton work gloves regularly protects volunteer hands while handling rough wood chips.",
@@ -5156,13 +5138,13 @@ def _pick_present_keywords(response: str, rng: random.Random, count: int) -> lis
     return rng.sample(words, min(count, len(words)))
 
 
-def _sample_if_context(rng: random.Random) -> _IFContext:
-    """Sample a rich, natural operational context orthogonal to `_IF_TOPICS`."""
+def _sample_if_context(topic: _IFTopic, rng: random.Random) -> _IFContext:
+    """Choose a compatible season for winter outings and use year-round advice elsewhere."""
     return _IFContext(
         org=rng.choice(_IF_ORGS),
         city=rng.choice(_IF_CITIES),
         audience=rng.choice(_IF_AUDIENCES),
-        season=rng.choice(_IF_SEASONS),
+        season=rng.choice(("winter preparation", "midwinter") if topic.topic_id == "winter_trail" else _IF_SEASONS),
         framing=rng.choice(_IF_FRAMINGS),
         focus=rng.choice(tuple(_IF_FOCUS_ACTIONS)),
     )
@@ -5177,6 +5159,8 @@ def _if_topic_sentences(topic: _IFTopic, ctx: _IFContext, rng: random.Random) ->
     """Start with the requested intervention before adding background facts."""
     body_pool = [*topic.sentences, *topic.alt_sentences, *topic.deep_sentences]
     rng.shuffle(body_pool)
+    if ctx.focus == "seasonal handoffs":
+        body_pool[0] = f"Give the incoming team at {ctx.org} a dated list of unfinished tasks and their owners."
     return [_if_action(topic, ctx), *body_pool]
 
 
@@ -5202,49 +5186,50 @@ def _if_prompt_opening(
 ) -> str:
     """Render one varied, natural prompt opening reflecting `topic`, `ctx`, and requested length tier."""
     if tier == "long":
-        adj = rng.choice(("comprehensive full length", "in depth comprehensive", "thorough long form", "complete detailed"))
+        adj = rng.choice(("comprehensive", "in-depth", "thorough", "detailed"))
     elif tier == "medium":
-        adj = rng.choice(("detailed", "thorough", "extended", "well rounded"))
+        adj = rng.choice(("detailed", "thorough", "extended", "well-rounded"))
     else:
         adj = rng.choice(("concise", "practical", "clear", "focused"))
+    article = "an" if adj[0] in "aeiou" else "a"
     tpl = rng.randrange(8)
     if tpl == 0:
         return (
-            f"Write a {adj} {ctx.framing} on {topic.subject} for {ctx.audience} at {ctx.org} in {ctx.city} "
+            f"Write {article} {adj} {ctx.framing} on {topic.subject} for {ctx.audience} at {ctx.org} in {ctx.city} "
             f"ahead of {ctx.season}, emphasizing {ctx.focus}."
         )
     if tpl == 1:
         return (
-            f"Prepare a {adj} {ctx.framing} covering {topic.subject} tailored to {ctx.audience} with {ctx.org} "
+            f"Prepare {article} {adj} {ctx.framing} covering {topic.subject} tailored to {ctx.audience} with {ctx.org} "
             f"({ctx.city}, {ctx.season}) focusing on {ctx.focus}."
         )
     if tpl == 2:
         return (
-            f"Draft a {adj} {ctx.framing} for {ctx.org} in {ctx.city} helping {ctx.audience} handle {ctx.focus} "
+            f"Draft {article} {adj} {ctx.framing} for {ctx.org} in {ctx.city} helping {ctx.audience} handle {ctx.focus} "
             f"when {topic.subject} during {ctx.season}."
         )
     if tpl == 3:
         return (
-            f"Create a {adj} {ctx.framing} about {topic.subject} aimed at {ctx.audience} supporting {ctx.org} "
+            f"Create {article} {adj} {ctx.framing} about {topic.subject} aimed at {ctx.audience} supporting {ctx.org} "
             f"in {ctx.city} for {ctx.season}, highlighting {ctx.focus}."
         )
     if tpl == 4:
         return (
-            f"For {ctx.org} ({ctx.city}), compose a {adj} {ctx.framing} guiding {ctx.audience} on {topic.subject} "
+            f"For {ctx.org} ({ctx.city}), compose {article} {adj} {ctx.framing} guiding {ctx.audience} on {topic.subject} "
             f"with attention to {ctx.focus} this {ctx.season}."
         )
     if tpl == 5:
         return (
-            f"As {ctx.season} approaches in {ctx.city}, write a {adj} {ctx.framing} for {ctx.audience} at {ctx.org} "
-            f"explaining {topic.subject} and {ctx.focus}."
+            f"As {ctx.season} approaches in {ctx.city}, write {article} {adj} {ctx.framing} for {ctx.audience} at {ctx.org} "
+            f"about {topic.subject} with an emphasis on {ctx.focus}."
         )
     if tpl == 6:
         return (
-            f"Outline a {adj} {ctx.framing} on {ctx.focus} for the {topic.noun_phrase} at {ctx.org} in {ctx.city}, "
+            f"Outline {article} {adj} {ctx.framing} on {ctx.focus} for the {topic.noun_phrase} at {ctx.org} in {ctx.city}, "
             f"written for {ctx.audience} during {ctx.season}."
         )
     return (
-        f"Produce a {adj} {ctx.framing} addressing {topic.subject} for {ctx.org} in {ctx.city} so {ctx.audience} "
+        f"Produce {article} {adj} {ctx.framing} addressing {topic.subject} for {ctx.org} in {ctx.city} so {ctx.audience} "
         f"can manage {ctx.focus} throughout {ctx.season}."
     )
 
@@ -5424,7 +5409,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
 ) -> tuple[str, str, list[tuple[str, dict[str, JsonValue]]], str, int, str]:
     """Build `(prompt, response, checks, canon, max_new_tokens, topic_id)` for one verified IF category."""
     topic = rng.choice(_IF_TOPICS)
-    ctx = _sample_if_context(rng)
+    ctx = _sample_if_context(topic, rng)
     tier, max_toks = _pick_if_length_tier(rng)
     sents = _if_topic_sentences(topic, ctx, rng)
     opening = _if_prompt_opening(topic, ctx, tier, rng)
@@ -5544,9 +5529,12 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             return prompt, response, checks, canon, max_toks, topic.topic_id
 
         nth = rng.randint(1, num_p)
-        opener = rng.choice(_IF_OPENERS)
+        opener = "First" if nth == 1 else rng.choice(_IF_OPENERS)
         target_para = paras[nth - 1]
-        paras[nth - 1] = f"{opener} {target_para[0].lower()}{target_para[1:]}"
+        # Topic sentences begin with a common word or an acronym.
+        if not target_para.split()[0].isupper():
+            target_para = target_para[0].lower() + target_para[1:]
+        paras[nth - 1] = f"{opener}, {target_para}"
         response = "\n\n".join(paras)
         instructions.append(
             f"{opening} Write exactly {num_p} paragraphs separated by blank lines. "
@@ -5564,6 +5552,7 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                 response,
                 instructions,
                 checks,
+                allow_no_comma=False,
                 allow_word_bound=True,
                 allow_sent_bound=True,
                 allow_letter_freq=True,

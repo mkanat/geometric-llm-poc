@@ -363,6 +363,19 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
     )
     save_model_checkpoint(ckpt_p, parent_m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
     base_sha = sha256_file(ckpt_p)
+    for path in (None, build_rel):
+        with pytest.raises(ValueError, match="imported Python test coverage"):
+            _ = posttrain_worker._validate_parent_and_build(  # pyright: ignore[reportPrivateUsage]
+                {
+                    "enforce_c8_contract": False,
+                    "allow_fixture": True,
+                    "build_relpath": path,
+                    "tested_code_config_sha256": data_cfg.canonical_sha256(),
+                },
+                parent_m,
+                {},
+                data_r,
+            )
     frozen = posttrain_worker._load_build_exclusions(  # pyright: ignore[reportPrivateUsage]
         data_r / build_rel, manifest=chain_manifest, expected_seed=42, min_cases_per_domain=8,
     )

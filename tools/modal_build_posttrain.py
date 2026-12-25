@@ -58,8 +58,10 @@ from aro.data.chat_format import (
     render_training_record,
 )
 from aro.data.posttrain_data import (
+    SFT_BUILD_POLICY,
     PostTrainBuildRecipe,
     PostTrainRow,
+    build_receipt_digest,
     build_shards,
     index_sft_users,
     load_bucket_metas,
@@ -70,6 +72,7 @@ from aro.data.posttrain_data import (
     publish_complete_marker,
     resolve_steps_for_scored_target,
     scheduled_prefix_stats,
+    verified_code_config_sha256,
     verify_build,
     verify_build_with_sha,
     verify_exclusion_payload,
@@ -99,7 +102,9 @@ from aro.data.posttrain_sources import (
     is_long_form_chat_request,
     make_concise_python_conversation,
     math_problem_source_kind,
+    passes_python_source_review,
     prepare_explicit_think_conversation,
+    python_test_target,
     verify_python_code_tests_batch,
 )
 from aro.data.posttrain_tasks import (
@@ -132,6 +137,7 @@ from aro.data.v5_recipe import route_v5_group_split
 from aro.data.v5_stage_helpers import conv_firewall_text
 from aro.train import modal_train as mt
 from aro.train.posttrain_config import (
+    DEFAULT_DATA_CONFIG_PATH,
     PostTrainDataConfig,
     load_data_config,
 )
@@ -164,14 +170,12 @@ type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
 
 # Modal 4 physical CPU cores ($0.04716/core-h) + 16 GiB RAM ($0.007992/GiB-h).
 CPU_USD_PER_HOUR = 0.316512
-# Bump whenever changing the examples admitted by a build with the same config and seed.
-_SFT_BUILD_POLICY = "assistant-prefix-and-quality-v1"
 MIN_PRODUCTION_UTILIZATION = 0.90
 DEFAULT_V5_FIREWALL_RELPATH = "scaling_v5/sota_v5_21b/b01/firewall_bin"
 DEFAULT_HF_CACHE_RELPATH = "posttrain/hf_cache"
 HF_CACHE_MAX_SHARDS: dict[str, int] = {
-    # Giant multi-million-row repos: 8 shards (~625K OpenCodeInstruct / ~85K OpenThoughts3 rows) gives >10x full-scale headroom.
-    "opencodeinstruct": 8,
+    # Tested Python now fills the imported code budget. Preserve deterministic shard order.
+    "opencodeinstruct": 20,
     "openthoughts3": 8,
 }
 _HF_META_JSON_NAMES: frozenset[str] = frozenset(
@@ -212,6 +216,7 @@ EXPANDED_BROAD_CODE_SEED_OFFSET = 500_000
 EXPANDED_COMP_CHAT_SEED_OFFSET = 600_000
 EXPANDED_PYTHON_TOOL_SEED_OFFSET = 700_000
 
+_DEFAULT_CONFIG = str(DEFAULT_DATA_CONFIG_PATH)
 app = modal.App("aro-posttrain-build")
 _cpu_image = (
     modal.Image.debian_slim(python_version="3.15")
@@ -319,6 +324,32 @@ def _cached_hf_split_matches(meta: Mapping[str, object], spec: SourceSpec) -> bo
     return isinstance(raw_split, str) and raw_split.strip() == spec.hf_split
 
 
+def cached_source_files(root: Path, meta: Mapping[str, object], spec: SourceSpec) -> list[Path]:
+    """Reuse only an intact mirror of the pinned source with a sufficient shard budget."""
+    if (
+        not _cached_hf_split_matches(meta, spec)
+        or meta.get("hf_repo") != spec.hf_repo
+        or meta.get("hf_revision") != spec.hf_revision
+        or meta.get("hf_config") != spec.hf_config
+        or str(meta.get("format")) not in {"parquet", "json"}
+    ):
+        return []
+    files = meta.get("files")
+    if not isinstance(files, list) or not files:
+        return []
+    paths: list[Path] = []
+    for name in cast("list[object]", files):
+        if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts:
+            return []
+        paths.append(root / name)
+    limit = HF_CACHE_MAX_SHARDS.get(spec.name)
+    if limit is not None and len(paths) < limit and (spec.name == "opencodeinstruct" or meta.get("max_shards") != limit):
+        return []
+    if len(set(paths)) != len(paths) or not all(p.is_file() for p in paths):
+        return []
+    return paths if sum(p.stat().st_size for p in paths) == meta.get("total_bytes") else []
+
+
 def _make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
     """Return a `DatasetLoader` reading completed local volume mirrors offline-first, else live HF."""
     if hf_cache_dir is None:
@@ -329,12 +360,9 @@ def _make_cached_hf_loader(hf_cache_dir: Path | None) -> DatasetLoader:
         marker = src_dir / "COMPLETE.json"
         if marker.is_file():
             meta = cast("dict[str, object]", json.loads(marker.read_text(encoding="utf-8")))
-            if _cached_hf_split_matches(meta, spec):
-                fmt = str(meta["format"])
-                rel_files = [str(f) for f in cast("list[object]", meta["files"])]
-                local_files = [src_dir / f for f in rel_files]
-                if local_files and all(p.is_file() for p in local_files):
-                    return _iter_local_cached_rows(fmt, local_files)
+            local_files = cached_source_files(src_dir, meta, spec)
+            if local_files:
+                return _iter_local_cached_rows(str(meta["format"]), local_files)
         return _load_hf_stream(spec)
 
     return _loader
@@ -1567,7 +1595,10 @@ def _make_contract_code_sampler(style: ContractCodeStyle) -> _LocalSampler:
 
 
 def _sample_py_tool(draw_seed: int, draw_idx: int) -> _LocalSample:
-    return _task_sample(make_python_tool_task(draw_seed, split="train", stratum_idx=draw_idx), "local_python_tool")
+    # Every assistant action is scored. Keep deliberately failed calls in recovery
+    # evaluations, never in a demonstration the model is trained to imitate.
+    task = make_python_tool_task(draw_seed, split="train", stratum_idx=draw_idx, include_debug_turn=False)
+    return _task_sample(task, "local_python_tool")
 
 
 def _make_warehouse_tool_sampler(tok: Tokenizer, *, use_long: bool, is_easy: bool) -> _LocalSampler:
@@ -2185,6 +2216,8 @@ class _PendingOciRewrite:
     concise_body: Sequence[int]
     concise_mask: Sequence[bool] | bytes
     concise_scored: int
+    is_concise: bool
+    allow_fallback: bool
 
 
 @dataclass(slots=True)
@@ -2195,9 +2228,11 @@ class _StandardSourceCounts:
     kept_non_py: int = 0
     kept_concise_py: int = 0
     kept_py_for_concise: int = 0
+    tested_rows: int = 0
+    tested_scored: int = 0
 
 
-def _flush_oci_rewrite_batch(  # noqa: PLR0913
+def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
     pending: list[_PendingOciRewrite],
     *,
     source_name: str,
@@ -2214,7 +2249,7 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0913
     rows: list[PostTrainRow],
     counts: _StandardSourceCounts,
 ) -> None:
-    """Verify buffered rewritten Python rows in isolated per-item processes; fall back only within explanatory quota."""
+    """Test the emitted Python, including unchanged and explanatory rows in strict builds."""
     if not pending:
         return
     verdicts = verify_python_code_tests_batch([(p.rewritten_code, p.tests) for p in pending])
@@ -2227,6 +2262,9 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0913
             counter.reject("excluded_or_duplicate")
             continue
         if passed:
+            if not item.is_concise and counts.kept_py_for_concise - counts.kept_concise_py >= non_concise_py_limit:
+                counter.reject("non_concise_quota_full")
+                continue
             sft_fps.add(item.user_fp)
             rows.append(
                 PostTrainRow(
@@ -2240,19 +2278,24 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0913
                     assistant_action_mask=item.concise_mask,
                     user_fp=item.user_fp,
                     is_closed_tool_loop=False,
-                    is_concise_code=True,
+                    is_concise_code=item.is_concise,
                     scored_tokens=item.concise_scored,
                 )
             )
             counts.kept += 1
             counts.kept_scored += item.concise_scored
             counts.kept_py_for_concise += item.concise_scored
-            counts.kept_concise_py += item.concise_scored
+            if item.is_concise:
+                counts.kept_concise_py += item.concise_scored
+            counts.tested_rows += 1
+            counts.tested_scored += item.concise_scored
             if split_magicoder:
                 counts.kept_py += item.concise_scored
             continue
 
-        counter.reject("concise_rewrite_failed_tests")
+        counter.reject("python_failed_tests" if not item.allow_fallback else "concise_rewrite_failed_tests")
+        if not item.allow_fallback:
+            continue
         if (counts.kept_py_for_concise - counts.kept_concise_py) >= non_concise_py_limit:
             continue
         # Fall back to original ONLY inside the non-concise explanatory quota (firewall/public_filter already verified).
@@ -2335,13 +2378,16 @@ _SELF_COUNTING_ADAPTERS: frozenset[str] = frozenset(
 )
 
 
-def _try_make_pending_oci_rewrite(  # noqa: PLR0913
+def _try_make_pending_oci_rewrite(  # noqa: PLR0911, PLR0913
     *,
     idx: int,
     name: str,
     conv: ChatConversation,
     concise_cand: ChatConversation,
     row_tests: tuple[str, ...],
+    require_tests: bool,
+    is_concise: bool,
+    allow_fallback: bool,
     user_fp: str,
     tok: Tokenizer,
     max_sft_bucket: int | None,
@@ -2353,6 +2399,13 @@ def _try_make_pending_oci_rewrite(  # noqa: PLR0913
     if issue := sft_rejection(name, concise_cand):
         counter.reject(issue)
         return None
+    if require_tests:
+        code = python_test_target(concise_cand, row_tests)
+        if code is None:
+            counter.reject("missing_or_weak_python_tests")
+            return None
+    else:
+        code = concise_cand.turns[-1].content.removeprefix("```python\n").removesuffix("\n```")
     c_checked = _render_and_check_bucket(tok, concise_cand, max_sft_bucket, counter)
     if c_checked is None:
         return None
@@ -2373,7 +2426,9 @@ def _try_make_pending_oci_rewrite(  # noqa: PLR0913
         idx=idx,
         orig_conv=conv,
         concise_conv=concise_cand,
-        rewritten_code=concise_cand.turns[-1].content.removeprefix("```python\n").removesuffix("\n```"),
+        rewritten_code=code,
+        is_concise=is_concise,
+        allow_fallback=allow_fallback,
         tests=row_tests,
         user_fp=user_fp,
         concise_body=array("H", c_rendered.record.body_ids),
@@ -2446,6 +2501,7 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     py_limit: int,
     non_py_limit: int,
     opencodeinstruct_concise_share: float,
+    require_tested_imported_code: bool,
     max_sft_bucket: int | None,
     firewall: BenchmarkFirewall | None,
     public_filter: PublicBenchmarkContaminationFilter | None,
@@ -2468,6 +2524,10 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     is_direct_chat = name in _DIRECT_CHAT_SMOLTALK_SOURCES
     is_sys_think = name == "smoltalk2_system_think"
     concise_source = name in {"opencodeinstruct", "magicoder_oss"}
+    seen_questions: set[str] = set()
+    require_tests = require_tested_imported_code and spec.domain == "code"
+    if require_tests and (not use_scored_budget or name != "opencodeinstruct"):
+        raise ValueError(f"Tested code requires scored OpenCodeInstruct ingestion, got {name!r}")
 
     for idx, raw_row in enumerate(stream):
         if use_scored_budget:
@@ -2495,22 +2555,44 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if prechecked is None:
             continue
         conv, final_conv, code_lang, converted, user_fp = prechecked
-        if issue := sft_rejection(name, final_conv):
+        if require_tests and not passes_python_source_review(raw_row):
+            counter.reject("missing_or_low_python_ratings")
+            continue
+        # A synthetic dialogue can splice a popular exercise into otherwise
+        # unrelated conversations. The whole-dialogue fingerprint misses it.
+        questions = {
+            normalize_fingerprint(t.content)
+            for t in final_conv.turns
+            if name == "smoltalk2_magpie" and t.role == "user" and len(t.content.strip()) >= 100
+        }
+        if not seen_questions.isdisjoint(questions):
+            counter.reject("duplicate_user_turn")
+            continue
+        issue = sft_rejection(name, final_conv)
+        must_clean = issue == "python_unused_fixture" and use_scored_budget and concise_source and code_lang == "python"
+        if issue and not must_clean:
             counter.reject(issue)
             continue
         is_concise: bool | None = None
 
         if spec.domain == "code" and code_lang == "python":
             is_concise = is_concise_code_conversation(conv)
-            if not is_concise and use_scored_budget and opencodeinstruct_concise_share > 0.0 and concise_source:
+            can_rewrite = not is_concise and use_scored_budget and opencodeinstruct_concise_share > 0.0 and concise_source
+            if require_tests or must_clean or can_rewrite:
                 non_concise_full = (counts.kept_py_for_concise - counts.kept_concise_py) >= non_concise_py_limit
                 want_concise = (
                     non_concise_full
                     or counts.kept_py_for_concise == 0
                     or (counts.kept_concise_py / float(counts.kept_py_for_concise)) < opencodeinstruct_concise_share
                 )
-                row_tests = extract_row_unit_tests(raw_row) if want_concise else ()
-                concise_cand = make_concise_python_conversation(conv) if row_tests else None
+                row_tests = extract_row_unit_tests(raw_row) if (require_tests or must_clean or want_concise) else ()
+                rewrite = must_clean or (want_concise and not is_concise)
+                concise_cand = make_concise_python_conversation(conv) if rewrite and row_tests else None
+                if must_clean and concise_cand is None:
+                    counter.reject("python_unused_fixture")
+                    continue
+                if require_tests and concise_cand is None and (is_concise or not non_concise_full):
+                    concise_cand = conv
                 if concise_cand is not None:
                     pending_item = _try_make_pending_oci_rewrite(
                         idx=idx,
@@ -2518,6 +2600,9 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         conv=conv,
                         concise_cand=concise_cand,
                         row_tests=row_tests,
+                        require_tests=require_tests,
+                        is_concise=is_concise or concise_cand is not conv,
+                        allow_fallback=not (require_tests or must_clean),
                         user_fp=user_fp,
                         tok=tok,
                         max_sft_bucket=max_sft_bucket,
@@ -2616,6 +2701,7 @@ def _ingest_standard_hf_source(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             )
         )
         sft_fps.add(user_fp)
+        seen_questions.update(questions)
         counts.kept += 1
         if rendered is not None:
             counts.kept_scored += row_scored
@@ -2657,6 +2743,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     magicoder_python_target: int | None = None,
     magicoder_non_python_target: int | None = None,
     opencodeinstruct_concise_share: float = 0.40,
+    require_tested_imported_code: bool = False,
     max_sft_bucket: int | None = None,
     target_pref_pairs: int,
     pref_slot_len: int = 2048,
@@ -2736,6 +2823,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             loader(spec), seed=seed, tag=name, buffer_size=shuffle_buffer_size
         )
 
+        src_counts: _StandardSourceCounts | None = None
         if use_scored_budget and name == "openmathinstruct2":
             om_rows, kept_scored, openmath_src_tokens = _ingest_openmath_scored(
                 tok,
@@ -2763,6 +2851,7 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 py_limit=py_limit,
                 non_py_limit=non_py_limit,
                 opencodeinstruct_concise_share=opencodeinstruct_concise_share,
+                require_tested_imported_code=require_tested_imported_code,
                 max_sft_bucket=max_sft_bucket,
                 firewall=firewall,
                 public_filter=public_filter,
@@ -2814,6 +2903,11 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 )
             if name == "opencodeinstruct" and opencodeinstruct_concise_share > 0.0:
                 q_entry["concise_scored_tokens"] = kept_concise_py
+            if name == "opencodeinstruct" and require_tested_imported_code:
+                if src_counts is None or src_counts.tested_rows != kept or src_counts.tested_scored != kept_scored:
+                    raise ValueError("Imported code bypassed Python verification")
+                q_entry["tested_rows"] = src_counts.tested_rows
+                q_entry["tested_scored_tokens"] = src_counts.tested_scored
             if split_magicoder:
                 q_entry["python_scored_tokens"] = kept_py
                 q_entry["non_python_scored_tokens"] = kept_non_py
@@ -3017,6 +3111,8 @@ def validate_production_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 f"Production build {manifest.build_id!r} closed tool-loop share {closed_share:.3f} "
                 + f"< required {data_cfg.min_closed_tool_loop_share:.2f}"
             )
+    if data_cfg.require_tested_imported_code and manifest.python_scored_tokens != manifest.domain_scored_tokens.get("code", 0):
+        raise ValueError("Tested-code release contains non-Python or unclassified code tokens")
     # Enforce realized concise Python share when Python scored tokens are tracked in scored builds.
     if enforce_domain_shares and manifest.python_scored_tokens > 0:
         concise_py_share = manifest.concise_python_scored_tokens / float(manifest.python_scored_tokens)
@@ -3128,6 +3224,17 @@ def _verify_exclusion_artifact(out_dir: Path, manifest: PostTrainManifest) -> No
     _ = verify_exclusion_payload(raw, manifest)
 
 
+def _require_code_test_coverage(
+    manifest: PostTrainManifest, data_cfg: PostTrainDataConfig, receipt: Mapping[str, object],
+) -> None:
+    if (
+        not manifest.is_fixture
+        and data_cfg.require_tested_imported_code
+        and verified_code_config_sha256(manifest, receipt) != data_cfg.canonical_sha256()
+    ):
+        raise ValueError("Imported Python test coverage does not reconcile with packed code")
+
+
 def _verify_reused_release(  # noqa: PLR0913
     out_dir: Path,
     *,
@@ -3164,10 +3271,11 @@ def _verify_reused_release(  # noqa: PLR0913
             f"Existing build {verified.build_id!r} has data_config_sha256={old_rec.get('data_config_sha256')!r}, "
             + f"seed={old_rec.get('seed')!r}; requested data_config_sha256={expected_cfg_sha!r}, seed={seed}"
         )
-    if old_rec.get("sft_build_policy") != _SFT_BUILD_POLICY:
+    if old_rec.get("sft_build_policy") != SFT_BUILD_POLICY:
         raise ValueError(
             f"Existing build {verified.build_id!r} predates the current SFT build policy. Use a new build ID."
         )
+    _require_code_test_coverage(verified, data_cfg, old_rec)
     if data_cfg.targeted_preferences:
         parent = cast("dict[str, object] | None", old_rec.get("preference_parent"))
         if not isinstance(parent, dict) or (
@@ -3320,7 +3428,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         )
         receipt: dict[str, object] = {
             "build_id": build_id,
-            "sft_build_policy": _SFT_BUILD_POLICY,
+            "sft_build_policy": SFT_BUILD_POLICY,
             "data_config_sha256": data_cfg_sha,
             "seed": seed,
             "is_fixture": is_fixture,
@@ -3420,6 +3528,8 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     filtered_extra_rows: list[PostTrainRow] = []
     extra_rejected = QuarantineCounter()
     for row in extra_rows:
+        if data_cfg.require_tested_imported_code and row.domain == "code" and not is_fixture:
+            raise ValueError("Extra code rows lack verified tests")
         if row.conversation is None:
             if not is_fixture:
                 raise ValueError("Production extra rows require a conversation for SFT screening")
@@ -3518,6 +3628,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 magicoder_python_target=mag_py_target,
                 magicoder_non_python_target=mag_non_py_target,
                 opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
+                require_tested_imported_code=data_cfg.require_tested_imported_code,
                 max_sft_bucket=max_bucket,
                 target_pref_pairs=hf_pref_pairs,
                 firewall=fw,
@@ -3567,6 +3678,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 tok,
                 target_rows_per_source=hf_rows_per_source,
                 opencodeinstruct_concise_share=data_cfg.opencodeinstruct_concise_share,
+                require_tested_imported_code=data_cfg.require_tested_imported_code,
                 target_pref_pairs=hf_pref_pairs,
                 firewall=fw,
                 public_filter=pub_filter,
@@ -3717,7 +3829,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     elapsed_s = time.perf_counter() - t0
     receipt = {
         "build_id": build_id,
-        "sft_build_policy": _SFT_BUILD_POLICY,
+        "sft_build_policy": SFT_BUILD_POLICY,
         "data_config_sha256": data_cfg_sha,
         "seed": seed,
         "is_fixture": is_fixture,
@@ -3726,9 +3838,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "reused": False,
         "elapsed_s": round(elapsed_s, 3),
         "cost_usd": round((elapsed_s / 3600.0) * CPU_USD_PER_HOUR, 4),
-        "manifest_digest": hashlib.sha256(
-            json.dumps(asdict(staged), sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest(),
+        "manifest_digest": build_receipt_digest(staged),
         "sft_scored_tokens_target": target_scored_req,
         "sft_scored_tokens_actual": tot_scored,
         "pref_pairs_target": target_pairs_total,
@@ -3762,6 +3872,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "shortfalls": shortfalls,
         "scheduled_prefix": sched_prefix_summary,
     }
+    _require_code_test_coverage(staged, data_cfg, receipt)
     _ = atomic_write_json(out_dir / "build_receipt.json", receipt)
     _ = publish_complete_marker(out_dir, verify=False)
     return staged, receipt
@@ -3798,7 +3909,7 @@ def run_modal_cache_hf(  # noqa: PLR0914  # pragma: no cover - Modal remote HF m
         marker = src_dir / "COMPLETE.json"
         if marker.is_file() and not force:
             existing = cast("dict[str, object]", json.loads(marker.read_text(encoding="utf-8")))
-            if _cached_hf_split_matches(existing, spec):
+            if cached_source_files(src_dir, existing, spec):
                 results[name] = {
                     "cached": True,
                     "reused": True,
@@ -3840,6 +3951,7 @@ def run_modal_cache_hf(  # noqa: PLR0914  # pragma: no cover - Modal remote HF m
                 "hf_revision": spec.hf_revision,
                 "format": fmt,
                 "files": chosen,
+                "max_shards": HF_CACHE_MAX_SHARDS.get(name),
                 "total_bytes": total_bytes,
             },
         )
@@ -3870,7 +3982,8 @@ def run_modal_cache_hf(  # noqa: PLR0914  # pragma: no cover - Modal remote HF m
     image=_cpu_image,
     cpu=4.0,
     memory=16384,
-    timeout=7200,
+    # The v6 build used 6,650 s before the wider code mirror and all-row execution.
+    timeout=14_400,
     retries=0,
     min_containers=0,
     scaledown_window=2,
@@ -3924,8 +4037,8 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
 
 @app.local_entrypoint()
 def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
-    config: str = "configs/posttrain/data.json",
-    build_id: str = "pt_cd2_v5",
+    config: str = _DEFAULT_CONFIG,
+    build_id: str = "pt_cd2_v7",
     seed: int = 42,
     fixture: bool = False,  # noqa: FBT001, FBT002
     cache_hf: bool = False,  # noqa: FBT001, FBT002
@@ -3937,6 +4050,14 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
         print(json.dumps(cache_res, indent=2, sort_keys=True))  # noqa: T201
         return
     data_cfg = load_data_config(Path(config))
+    if (
+        not fixture
+        and data_cfg.require_tested_imported_code
+        and data_cfg.hf_source_shares.get("code", {}).get("opencodeinstruct")
+    ):
+        # A v6 mirror may contain only eight shards. Check/extend it before the
+        # builder mounts the data volume read-only and starts the expensive scan.
+        _ = run_modal_cache_hf.remote(source_names=["opencodeinstruct"], force=force_cache)
     res = run_modal_build.remote(
         data_cfg.to_dict(),
         build_id,

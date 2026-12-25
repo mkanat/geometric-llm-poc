@@ -3,8 +3,10 @@ filegroup(
     srcs = [
         "campaign.json",
         "campaign_pref.json",
+        "campaign_v7.json",
         "data.json",
         "data_pref.json",
+        "data_v7.json",
         "eval.json",
         "eval_pref.json",
         "pref.json",

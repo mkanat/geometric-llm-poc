@@ -222,6 +222,11 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - [Audit and rebuild checks](../../configs/posttrain/SFT_V5_CORPUS_AUDIT.md) cover all 773,628 packed records. Thirty complete B01 Hermes call-only records appear inside scheduled SFT conversations. Exclude these from claims of independent post-SFT evaluation.
 - Replay of the new build policy blocked those 30 targets. Preserve v5 and its preference parent. Verify a separately versioned release before claiming a data improvement. This review ran no training and made no change to the scaling scoreboard.
 
+## SFT v6 corpus review and v7 repair (2026-12-25, offline)
+
+- [Audit and rebuild checks](../../configs/posttrain/SFT_V6_CORPUS_AUDIT.md) reproduce zero complete held-out matches over 788,044 v6 demonstrations and 57,960 held-out examples. The original blind review still found 59 failures in 280 examples, with two more in the diagnostic sample. Keep the interrupted v6 attempt out of the training lineage.
+- Replaying the revised policy accounts for all 61 confirmed failures. Preserve the v5 preference parent and evaluate any fresh SFT from the cooled 21B checkpoint. Corpus checks alone establish no model or scaling gain.
+
 ## 3. Structural Dead Ends vs. Single-Scale Negative Screens
 
 ### Structural Dead Ends (Do Not Re-Run Without Fixing the Root Mechanism)

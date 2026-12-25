@@ -215,7 +215,7 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
         for _ in range(2):
             res = self._run_attempt_bounded(app, img, payload_bytes, timeout_s)
             transient_startup_blip = res.infra_error is not None or (
-                res.exit_code == -1 and not res.stdout
+                res.exit_code in {-1, -9, 137} and not res.stdout
             )
             if not transient_startup_blip:
                 return res

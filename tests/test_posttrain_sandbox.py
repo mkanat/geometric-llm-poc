@@ -372,3 +372,26 @@ def test_round4_execute_python_script_stderr_separation_and_main_module() -> Non
     )
     assert main_mod.ok is True
     assert main_mod.stdout == "42\n"
+
+
+def test_modal_sandbox_retries_pre_handshake_sigkill_blip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ModalSandboxBackend retries a transient pre-handshake exit=137 container kill before returning."""
+    from aro.train.posttrain_sandbox import ModalSandboxBackend  # noqa: PLC0415
+
+    backend = ModalSandboxBackend()
+    monkeypatch.setattr(backend, "_ensure_app_and_img", lambda: (object(), object()))
+    attempts = [
+        SandboxRawResult(exit_code=137, stdout=b"", stderr=b"Killed"),
+        SandboxRawResult(exit_code=0, stdout=b"ARO_HANDSHAKE:abc\n{}", stderr=b""),
+    ]
+    calls = 0
+
+    def _fake_attempt(_app: object, _img: object, _payload: bytes, _timeout: float) -> SandboxRawResult:
+        nonlocal calls
+        calls += 1
+        return attempts.pop(0)
+
+    monkeypatch.setattr(backend, "_run_attempt_bounded", _fake_attempt)
+    res = backend.run(b"{}", timeout_s=3.0)
+    assert calls == 2
+    assert res.exit_code == 0

@@ -4,6 +4,8 @@
 
 This is an implementation plan against `92be322`. The commands below are proposed interfaces. Prices are planning estimates. No 21B post-training result or quality ranking is available.
 
+For reviews of the implemented pipeline, see [the ARO review walkthroughs](#9-aro-review-walkthroughs).
+
 ## 1. Spend and expected return
 
 | Preset | Lite | Standard | Max |
@@ -189,3 +191,100 @@ bazelisk coverage --combined_report=lcov //...
 ```
 
 Require exact EOD isolation, FP64 parity ≤1e−12, strict FP32 probability/log-probability errors ≤2e−5/1e−4, five-transform Sim(N) error ≤1e−4 and unchanged training trajectories under telemetry. Confirm actual peak VRAM, graph stability, old-policy replay and cost on trained weights at each supported length. Keep failed optimizations off the release path.
+
+## 9. ARO review walkthroughs
+
+The [post-training skills](https://github.com/mkanat/post-training-skills) provide general checks. Install them once per user from any directory with the following command.
+
+```sh
+npx skills add mkanat/post-training-skills --global --agent codex --skill sft-review preference-review rlvr-review
+```
+
+Use the walkthrough for the stage under review alongside the corresponding skill. Paths start at the repository root. Check the actual worker payload and artifacts before applying a historical default or interpreting an older result.
+
+### Supervised fine-tuning (`$sft-review`)
+
+Paths below are relative to the repository root. They are starting points for the ARO pipeline. Verify against the revision under review. The historical reports illustrate diagnostic methods and do not establish current defects.
+
+1. **Resolve the experiment.** Read applicable instructions, including `src/aro/AGENTS.md` for ARO work. Compare `configs/posttrain/` with `src/aro/train/posttrain_config.py`, the launch payload and `_run_sft_stage` in `src/aro/train/posttrain_worker.py`. Trace parent, manifest, tokenizer, world size, step plan, long-bucket share, fixture wrapping, segment limits and resume state.
+2. **Follow one action.** Inspect `tools/modal_build_posttrain.py`, `src/aro/data/posttrain_sources.py`, `posttrain_tasks.py` and `chat_format.py`. Compare `render_training_record` and `render_generation_prefix` with context added by the caller. Include a tool observation and final answer. Verify exactly which control tokens are generated.
+3. **Reconcile counts.** In `src/aro/data/posttrain_data.py`, follow `pack_windows`, serialized storage, `read_batch`, `plan_bucket_schedule` and `scheduled_prefix_stats`. A length L window stores L+1 IDs. The target mask follows the one-token shift. Trace EOD isolation into the model. Distinguish all packed targets, scheduled prefix, consumed positions and successfully stepped scored targets.
+4. **Check the update.** Follow `run_stage` in `src/aro/train/posttrain_runner.py` into `forward_action_log_probs`, `masked_nll` in `posttrain_losses.py` and `step_update`. The SFT path expects selected log probabilities. The reducer sums gradients and divides by the global count before clipping. Applying another world-size correction here would change the update. Verify the active implementation.
+5. **Check outcomes.** Compare development tasks in `src/aro/train/posttrain_eval.py` with `posttrain_public_eval.py`, the parser and `posttrain_sandbox.py`. Check prediction IDs, historical versus current scorer, visible output, stop and release gate. Inspect relevant `tests/test_posttrain_*.py` and their Bazel targets, including worker and public evaluation tests.
+6. **Select regression checks.** For example, for a scoring-only change start with `bazelisk test //tests:test_posttrain_public_eval`. For target accounting include data, losses, runner and worker targets. Check current target names and follow applicable repository validation instructions. A local fixture cannot certify a production GPU path.
+
+#### Three historical examples worth replaying
+
+- [SFT diagnosis](../../configs/posttrain/SFT_DIAGNOSIS.md) describes a missing EOD in development prompts. Compare parent and candidate under the corrected context. This defect alone could not explain a regression on a separate public path.
+- [v4 failure analysis](../../configs/posttrain/SFT_V4_FAILURE_REPORT.md) reports 128 correct tool calls across 32 warehouse cases. Correct intermediate actions did not guarantee correct arithmetic in the final answer. Score the stages independently before changing tool supervision.
+- [v5 failure analysis](../../configs/posttrain/SFT_V5_FAILURE_REPORT.md) reports 100,663,296 requested, 100,675,063 scheduled and 100,701,602 packed scored tokens. It also records a loose IFEval comparison of 235 versus 224 passes that became 215 versus 224 under common scoring. Inspect both exposure and scorer identity before attributing a delta to model quality.
+
+### Preference training (`$preference-review`)
+
+This section describes the ARO code and configuration at commit `8c306bf`. Use paths as starting points and follow live callers. Design notes, defaults and effective jobs can diverge. Verify each point against the artifacts of the run under review.
+
+| Start at repository root | What to reconcile |
+|---|---|
+| `src/aro/AGENTS.md`, `src/aro/POST_TRAINING.md`, `src/aro/SCALING.md` | Local precision, run controls, data firewall, objective, observability and promotion criteria. Check the current campaign and evidence before treating a design option as implemented |
+| `configs/posttrain/{campaign,data,pref,eval}.json`, `src/aro/train/posttrain_config.py`, `tools/modal_posttrain.py` | Stage selection, `pref_method` to `pref_mode`, step count, batch pairs, slot width, budget, parent and overrides. Check build capacity separately from scheduled pairs. At the inspected revision, campaign stage is SFT, data requests zero pref pairs and pref.json specifies 2,048. Reading pref.json alone misidentifies the job |
+| `tools/modal_build_posttrain.py`, `src/aro/data/posttrain_sources.py` and `posttrain_data.py` | Follow `adapt_pair`, local generation, `build_validated_preference_pair`, split exclusions, `pack_preference_pair` and `read_pref_batch`. Check actual scheduled mixture, final assistant masks, EOD boundaries and wrapped indices. `_read_pref_rows_checked` already shifts both masks with the labels |
+| `src/aro/train/posttrain_worker.py` and `posttrain_runner.py` | Follow `_run_pref_stage`, `_build_or_load_dpo_ref_cache`, `ReferenceCacheHeader`, cache verification and runner reduction. Confirm reference identity at stage entry and resume, per-rank slicing and global denominator |
+| `src/aro/train/posttrain_losses.py` | Inspect `PairLossConfig`, `PairScores`, `ReferencePairScores`, `pair_loss` and `LossTerms`. Defaults here use absolute SimPO γ=0.5, β=2 for SimPO and dpo-mean, 0.1 for dpo, and chosen anchor λ=0.1. Trace whether a requested override actually reaches construction |
+| `src/aro/train/posttrain_eval.py` and `build_eval_panel_and_tasks` in the worker | `_score_branch_mean_lp` takes full IDs plus prompt length. Check the actual prefix and stop span. `_eval_one_case` uses strict chosen mean > rejected mean. Training SimPO win rate uses that direction while its margin includes γ. DPO training wins are reference-relative. The worker builds Python golden-vs-mutated pairs. Check mutation validity, shared template families, and coverage before generalizing to chat or other domains |
+| `src/aro/train/posttrain_state.py` | Inspect `save_boundary`, `resume_boundary`, RNG, lineage, recovery forks and the distinction between inference and resume artifacts |
+| `src/aro/train/posttrain_{rollouts,rewards}.py` and worker paths when relevant | Separate downstream RL from pref. Verify selected parent, private keys, behavior snapshot, group rewards, action mask, step budget and independent verifier |
+| `tests/BUILD.bazel` and `tests/test_posttrain_*.py` | Start with losses, data, runner, worker, eval, config and CLI. Include public eval, rewards, sandbox, rollouts and affected builder or distribution tests when relevant. Check the actual target graph |
+
+For a quick local CPU check when the project environment is available, run from the repository root.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest tests/test_posttrain_losses.py tests/test_posttrain_runner.py tests/test_posttrain_eval.py
+```
+
+For ARO changes follow the repository’s Bazel, typing and coverage guidance. For example, target `bazelisk test //tests:test_posttrain_losses //tests:test_posttrain_data //tests:test_posttrain_runner //tests:test_posttrain_worker //tests:test_posttrain_eval` as appropriate. Worker tests can require local sockets. Distinguish a sandbox or toolchain failure from a failed assertion. These checks do not launch a campaign or establish GPU, remote-volume or production-quality parity.
+
+### Reinforcement learning with verifiable rewards (`$rlvr-review`)
+
+This is a worked audit plan for the repository at `fddc3c0`. Verify paths and values at the revision under review. These are code observations and test ideas, not findings about a particular run.
+
+#### Reconcile the job
+
+The checked-in `configs/posttrain/campaign.json` selects SFT at this revision. A nonempty `rl.json` alone does not establish that RL ran. Inspect `tools/modal_posttrain.py`, the resolved plan in `src/aro/train/posttrain_config.py`, the worker payload and the attempt artifacts. Check the actual stage and parent after overrides. Distinguish a frozen `rl_pilot`, a calibration probe, an `rl` segment and a subsequent evaluation.
+
+For the RL settings in that example, the following arithmetic applies **if** the whole RL stage is selected without changes.
+
+| Quantity | Expected before interruption or skips |
+|---|---|
+| 512 prompts, 16 per collection, 4 draws per prompt | 32 collections, 64 trajectories per collection, 2,048 trajectories overall |
+| Two global minibatches per collection | 64 update opportunities. At 4 ranks each minibatch has 2 groups per rank. |
+| 1,024 action budget and 32 global responses per minibatch | Fixed Dr. GRPO denominator 32,768 per full update, even if generation ends early |
+| 8 pilot batches and minimum mixed fraction .25 | 128 pilot groups. At least 32 mixed groups for the aggregate gate, with complete untruncated collection |
+| `kl_coeff = 0` | No reference penalty. The old-to-current diagnostic can still trigger a guard. |
+
+Check that the groups actually exist. A pilot reports strata while its gate uses the overall unrounded mixed fraction. A passing pilot can conceal zero signal on a domain. Inspect `_run_rl_pilot_stage` and compare stop reasons, failure counts, truncation, seed, task strata and exclusions with `_run_rl_stage`. The pilot exercises sampling and scoring without proving the backward or restore path.
+
+#### Follow a trajectory
+
+Trace verification through `src/aro/train/posttrain_rewards.py`, `posttrain_sandbox.py` and `posttrain_child.py`. Inspect `src/aro/train/distributed.py` for reduction semantics. At the inspected revision Dr. GRPO uses centered rewards and a denominator of response count times action budget. GRPO uses population standardization and per-response action means. The sum reducer divides by the global count including constant groups. Check full-group advantages before slicing microbatches. Distinguish the logged sampled old-to-current divergence from the optional exact current-to-reference KL.
+
+1. Under `src/aro/train/`, start in `posttrain_worker.py` at `_make_rl_task_batch`, `_collect_rl_batch` and `_collect_rl_pair`. Check the global task index, exclusions, group uniqueness within a collection and the assignment from `posttrain_rollouts.shard_global_minibatches`. Include the batch index when aggregating pilot group IDs across collections.
+2. Follow `src/aro/inference.py` sampling through `posttrain_rollouts.collect`. For a tool trajectory, verify each model span and host append. Confirm that verification futures rejoin the original task and sample. Check deadline cancellation before calling the result complete.
+3. In `score_task_ids`, vary the stop reason while holding content fixed. This path requires `im_end`. Exercise math format and think requirements, grounding evidence, Python tool completion, warehouse transitions, code fence ambiguity and sandbox infrastructure errors. Compare the corresponding evaluation wrapper independently. Public protocols may legitimately differ.
+4. Inspect `RolloutTrajectory` then `_pack_trajectories`. Assert that original IDs, flags and behavior scores have equal length before any broadcasting. Verify that targets, flags and scores all use the same one-token offset. Compare selected scores from `src/aro/models/aro_lm.py` with a full forward and a direct gather.
+5. Follow `posttrain_runner.train_online`. Test corrupting **only the second** minibatch's version or old scores. The pair validation should catch incompatible data before the first update. Separately test the divergence guard on the second minibatch after the first step. The two checks answer different questions.
+6. In `posttrain_losses.py` check the actual `PolicyLossConfig` built by the worker. A supported loss mode in a helper need not be selectable through the launcher. Probe fixed-budget versus per-response weighting, a zero-signal rank and positive reference KL. Inspect `step_update` and the custom sum reducer before applying any framework-specific scaling advice.
+7. Follow boundary publication and restoration in `posttrain_state.py`. Compare rollback, skipped-step counters, guard history, learning-rate scale, pointer resolution across attempts and the stage-entry reference when resuming from a later actor. Reconcile charged time across failed attempts.
+8. Trace evaluation from `build_eval_panel_and_tasks` through `_merge_sharded_eval_reports`, `posttrain_eval.promotion_report` and the launcher. Compare the public path in `posttrain_public_eval.py` and `tools/modal_posttrain_public_eval.py`. Verify cache identity, expected panel membership, grouped pairing, baseline identity, transcripts and gate reasons.
+
+#### Local verification
+
+From the repo root with the project environment installed, these are useful starting points. Select the affected tests and inspect any external dependencies before extending the run.
+
+```bash
+PYTHONPATH=src:. .venv/bin/python -m pytest tests/test_posttrain_losses.py tests/test_posttrain_rollouts.py tests/test_posttrain_runner.py
+PYTHONPATH=src:. .venv/bin/python -m pytest tests/test_posttrain_rewards.py tests/test_posttrain_sandbox.py tests/test_posttrain_data.py
+PYTHONPATH=src:. .venv/bin/python -m pytest tests/test_posttrain_eval.py tests/test_posttrain_public_eval.py
+PYTHONPATH=src:. .venv/bin/python -m pytest tests/test_posttrain_config.py tests/test_posttrain_cli.py tests/test_posttrain_worker.py
+```
+
+Worker tests include local socket-based distributed checks. A socket permission error before the first collective leaves this behavior untested. Check `tests/BUILD.bazel` for the corresponding Bazel targets and dependency declarations when changing tests. Local CPU results do not validate the production GPU image, real isolation backend, actual campaign artifacts or locked panel.

@@ -11,6 +11,10 @@
 - **Scaling methodology & mandatory observability:** Follow `src/aro/SCALING.md` for all scaling, adaptation, and evaluation runs (independent axes, WSD cooldowns, copied body weights for $N$-sweeps, fair GPT matching, 3-tier evals, fail-fast gates, and the §5 observability standard). Before launching a training, adaptation, or evaluation campaign, validate its telemetry, applicable observables, probe manifests, numerical qualification checks, and failure-recovery path (no shared telemetry-schema module exists; `aro.telemetry` only provides exact-BPB accounting and uncapped perplexity); reconcile telemetry against checkpoint lineage and scored-target accounting before accepting results for promotion, and preserve failed attempts and diagnostic reproductions separately.
 - **Institutional memory & Codex continuity:** Keep `src/aro/EXPERIMENT_LEDGER.md` updated after every completed experimental stage (active validated gains, deferred/confounded wins queued for re-test, confirmed dead ends, and running scaling-frontier scoreboard vs `GPT`). Read `src/aro/EXPERIMENT_LEDGER.md` after context compaction and pass it as context in every Codex strategy/design consultation so neither agents nor stateless Codex runs drop prior gains.
 
+## Post-training reviews
+
+For SFT, preference training or RLVR reviews, see the [ARO review walkthroughs](POST_TRAINING.md#9-aro-review-walkthroughs) for the local code paths, stage-specific checks, test commands and global skill installation instructions.
+
 ## Bazel
 
 The repository uses Bazel 9 (via `bazelisk`) with Bzlmod (`MODULE.bazel`; no `WORKSPACE`).

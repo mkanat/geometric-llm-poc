@@ -92,8 +92,10 @@ def test_collect_replay_ratio_and_stable_work_sharding() -> None:
         byte_table=bt,
         verifier=lambda _t, act, _w: (1.0 if len(act) > 0 else 0.0, None),
         seed=13,
+        cumulative_action_budget=3,
     )
     assert len(batch.trajectories) == 4
+    assert all(sum(t.action_mask) <= 3 for t in batch.trajectories)
     mb = batch.to_single_minibatch()
     assert mb.policy_version == 0
     assert max_replay_ratio_error(model, mb) < 1e-4
@@ -608,7 +610,7 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
     from aro.data.chat_format import ToolCall, canonical_json, encode_literal  # noqa: PLC0415
     from aro.data.posttrain_tasks import make_python_tool_task  # noqa: PLC0415
     from aro.train.posttrain_rewards import verify_math  # noqa: PLC0415
-    from aro.train.posttrain_rollouts import step_python_tool_turn  # noqa: PLC0415
+    from aro.train.posttrain_rollouts import PythonToolState, step_python_tool_turn  # noqa: PLC0415
     from aro.train.posttrain_sandbox import (  # noqa: PLC0415
         SandboxInfraError,
         SandboxRawResult,
@@ -635,7 +637,7 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
 
     # 1. Direct `step_python_tool_turn` error paths + infra error propagation.
     bad_stop_out = step_python_tool_turn(
-        _turn_ids("no end")[:-1], bt, tok, backend=backend, used_call_ids=set()
+        _turn_ids("no end")[:-1], bt, tok, backend=backend, state=PythonToolState(expected_ans)
     )
     assert bad_stop_out[1] is not None
     assert bad_stop_out[1].startswith("bad_stop:")
@@ -644,22 +646,22 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
         ToolCall(id="c1", name="run_python", arguments={"code": "print(1)"}),
         ToolCall(id="c2", name="run_python", arguments={"code": "print(2)"}),
     )
-    assert step_python_tool_turn(_turn_ids(calls=two_calls), bt, tok, backend=backend, used_call_ids=set())[1] == (
+    assert step_python_tool_turn(_turn_ids(calls=two_calls), bt, tok, backend=backend, state=PythonToolState(expected_ans))[1] == (
         "multiple_python_calls_in_one_turn"
     )
     assert step_python_tool_turn(
-        _turn_ids(calls=(golden_call,)), bt, tok, backend=backend, used_call_ids=set(), allow_tool_calls=False
+        _turn_ids(calls=(golden_call,)), bt, tok, backend=backend, state=PythonToolState(expected_ans), allow_tool_calls=False
     )[1] == "max_python_tool_turns_exceeded"
     bad_schema = ToolCall(id="c3", name="wrong_tool", arguments={"code": "print(1)"})
     assert step_python_tool_turn(
-        _turn_ids(calls=(bad_schema,)), bt, tok, backend=backend, used_call_ids=set()
+        _turn_ids(calls=(bad_schema,)), bt, tok, backend=backend, state=PythonToolState(expected_ans)
     )[1] == "undeclared_tool:wrong_tool"
     assert step_python_tool_turn(
-        _turn_ids(calls=(golden_call,)), bt, tok, backend=backend, used_call_ids={golden_call.id}
+        _turn_ids(calls=(golden_call,)), bt, tok, backend=backend, state=PythonToolState(expected_ans, {golden_call.id})
     )[1] == "reused_call_id"
     bad_args = ToolCall(id="c4", name="run_python", arguments={"src": "print(1)"})
     assert step_python_tool_turn(
-        _turn_ids(calls=(bad_args,)), bt, tok, backend=backend, used_call_ids=set()
+        _turn_ids(calls=(bad_args,)), bt, tok, backend=backend, state=PythonToolState(expected_ans)
     )[1] == "invalid_python_tool_args"
 
     class _InfraFailBackend:
@@ -670,7 +672,7 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
 
     with pytest.raises(SandboxInfraError, match="run_python sandbox failure"):
         _ = step_python_tool_turn(
-            _turn_ids(calls=(golden_call,)), bt, tok, backend=_InfraFailBackend(), used_call_ids=set()
+            _turn_ids(calls=(golden_call,)), bt, tok, backend=_InfraFailBackend(), state=PythonToolState(expected_ans)
         )
 
     # 2. Missing `sandbox_backend` for python_repl task raises ValueError.
@@ -765,11 +767,26 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
     assert rb.trajectories[1].reward == pytest.approx(0.0)
     assert rb.trajectories[1].failure_reason == "missing_python_tool_call"
 
+    # The correct final answer alone cannot rescue failed or unrelated computations.
+    scripted_followups = scripted_followups[-1:]
+    for call in (
+        buggy_call,
+        replace(golden_call, arguments={"code": "print(0)"}),
+        replace(golden_call, arguments={"code": f"print({expected_ans})\nraise ValueError()"}),
+    ):
+        call_idx = 0
+        scripted_turn0 = [_turn_ids(calls=(call,))]
+        rejected = collect(
+            session, [py_task], group_size=1, policy_version=0, tok=tok, byte_table=bt,
+            verifier=_verify_py, sandbox_backend=backend,
+        )
+        assert rejected.trajectories[0].reward == pytest.approx(0.0)
+
     # 4. Unpaired UTF-16 surrogates, `__main__`, and `sys.exit(0)` flow cleanly through `step_python_tool_turn`!
     surr_call = ToolCall(id="c_surr", name="run_python", arguments={"code": 'raise ValueError("\\ud800")\n'})
     surr_used: set[str] = set()
     surr_host, surr_err, surr_done = step_python_tool_turn(
-        _turn_ids(calls=(surr_call,)), bt, tok, backend=backend, used_call_ids=surr_used
+        _turn_ids(calls=(surr_call,)), bt, tok, backend=backend, state=PythonToolState(expected_ans, surr_used)
     )
     assert surr_host is not None
     assert surr_err is None
@@ -784,7 +801,7 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
     )
     exit0_used: set[str] = set()
     exit0_host, exit0_err, exit0_done = step_python_tool_turn(
-        _turn_ids(calls=(exit0_call,)), bt, tok, backend=backend, used_call_ids=exit0_used
+        _turn_ids(calls=(exit0_call,)), bt, tok, backend=backend, state=PythonToolState("42", exit0_used)
     )
     assert exit0_host is not None
     assert exit0_err is None
@@ -958,7 +975,7 @@ def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(
             _ = barrier_ev.wait()
             with hit_lock:
                 concurrent_hits += 1
-            body = json.dumps({"nonce": nonce, "status": "ok", "stdout": "42\n", "stderr": "", "truncated": False})
+            body = json.dumps({"nonce": nonce, "status": "ok", "stdout": str(py_task.private_key["expected_answer"]), "stderr": "", "truncated": False})
             return SandboxRawResult(exit_code=0, stdout=f"ARO_HANDSHAKE:{nonce}\n{body}".encode(), stderr=b"")
 
     mt_t0_seeds: list[int] = []
@@ -1083,3 +1100,16 @@ def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(
     assert concurrent_hits == hits_before + 2
     assert rb_trunc.truncated_by_deadline is True
     assert rb_trunc.trajectories == ()
+
+
+@pytest.mark.parametrize("short_mask", [True, False])
+def test_misaligned_action_metadata_cannot_broadcast_over_prompt(*, short_mask: bool) -> None:
+    trajectory = RolloutTrajectory(
+        task_id="math", group_id=0, domain="math", policy_version=0,
+        full_ids=(EOD_ID, 40, 41, IM_END_ID),
+        action_mask=(False, True) if short_mask else (False, False, True, True),
+        behavior_log_probs=(0.0, 0.0, -1.0, -2.0) if short_mask else (0.0, -1.0),
+        reward=1.0, stop_reason="im_end", failure_reason=None, num_turns=1,
+    )
+    with pytest.raises(ValueError, match="align"):
+        _ = RolloutBatch(0, (trajectory,)).to_single_minibatch()

@@ -92,7 +92,7 @@ def _execute_python_raw(  # pragma: no cover - subprocess child execution
     return {"status": "ok", "outputs": outputs, "invoked_cases": len(outputs)}
 
 
-def _execute_python_script_raw(code: str) -> dict[str, object]:  # pragma: no cover - subprocess child execution
+def _execute_python_script_raw(code: str, *, require_completion: bool) -> dict[str, object]:  # pragma: no cover - subprocess child execution
     """Execute a standalone Python script in a fresh registered `__main__` module and return status/error receipt."""
     try:
         compiled = compile(code, "<script>", "exec")
@@ -103,7 +103,7 @@ def _execute_python_script_raw(code: str) -> dict[str, object]:  # pragma: no co
     try:
         exec(compiled, main_mod.__dict__, main_mod.__dict__)  # noqa: S102
     except SystemExit as exc:
-        if exc.code is None or exc.code == 0:
+        if not require_completion and (exc.code is None or exc.code == 0):
             return {"status": "ok"}
         return {"status": "runtime_error", "error": _clean_utf8(f"SystemExit: {exc.code}")}
     except Exception as exc:  # noqa: BLE001
@@ -155,7 +155,7 @@ def _dispatch_request(  # pragma: no cover - subprocess child dispatch
     if lang != "python":
         return {"status": "unsupported_language", "error": f"language={lang!r}", "invoked_cases": 0}
     if mode == "exec_script":
-        return _execute_python_script_raw(str(req["code"]))
+        return _execute_python_script_raw(str(req["code"]), require_completion=bool(req.get("require_completion")))
     return _execute_python_raw(
         str(req["code"]),
         str(req["function_name"]),

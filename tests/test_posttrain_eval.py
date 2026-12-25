@@ -1311,3 +1311,29 @@ def test_frozen_roster_rejects_shared_omissions() -> None:
     short = replace(parent, cases=(a,))
     with pytest.raises(ValueError, match="roster"):
         _ = promotion_report("pref", short, short)
+
+
+@pytest.mark.parametrize(("metric", "value"), [
+    ("raw_bpb", float("nan")), ("raw_bpb", float("inf")), ("raw_bpb", -0.1),
+    ("public_macro", float("nan")), ("public_macro", float("inf")), ("public_macro", 1.1),
+])
+def test_invalid_regression_metrics_block_promotion(metric: str, value: float) -> None:
+    parent, child = _passing_rl_pair(panel_kind="dev")
+    assert promotion_report("rl", parent, child, n_resamples=200).promote
+
+    def invalid(report: StageEvalReport) -> StageEvalReport:
+        return replace(report, raw_bpb=value) if metric == "raw_bpb" else replace(report, public_macro=value)
+
+    for p, c in ((parent, invalid(child)), (invalid(parent), child)):
+        verdict = promotion_report("rl", p, c, n_resamples=200)
+        assert not verdict.promote
+        assert not verdict.confirmed_claim
+
+
+def test_nan_cannot_confirm_locked_rl_gain() -> None:
+    parent, child = _passing_rl_pair()
+    assert promotion_report("rl", parent, child).confirmed_claim
+    for invalid in (replace(child, public_macro=float("nan")), replace(child, raw_bpb=float("nan"))):
+        verdict = promotion_report("rl", parent, invalid)
+        assert not verdict.promote
+        assert not verdict.confirmed_claim

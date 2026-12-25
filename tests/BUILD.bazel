@@ -328,6 +328,7 @@ py_test(
 py_test(
     name = "test_posttrain_eval",
     size = "small",
+    timeout = "moderate",
     srcs = ["test_posttrain_eval.py"],
     deps = [
         "//src/aro:nn_utils",
@@ -368,6 +369,7 @@ py_test(
     srcs = ["test_posttrain_public_eval.py"],
     deps = [
         ":test_posttrain_data",
+        "//src/aro:inference",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:ifeval_verifier",
@@ -461,6 +463,7 @@ py_test(
 py_test(
     name = "test_posttrain_worker",
     size = "small",
+    timeout = "moderate",
     srcs = ["test_posttrain_worker.py"],
     data = ["//configs/posttrain:posttrain_configs"],
     deps = [

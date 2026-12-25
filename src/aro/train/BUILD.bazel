@@ -107,6 +107,7 @@ py_library(
         "//tools:__pkg__",
     ],
     deps = [
+        ":posttrain_rollouts",
         ":posttrain_sandbox",
         "//src/aro:inference",
         "//src/aro:kernels",

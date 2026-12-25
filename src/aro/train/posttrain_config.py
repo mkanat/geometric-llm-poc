@@ -29,7 +29,7 @@ from aro.train.sota_717m import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-type PostTrainStage = Literal["calibrate", "long_extension", "sft", "pref", "rl", "eval", "all"]
+type PostTrainStage = Literal["rl_pilot", "calibrate", "long_extension", "sft", "pref", "rl", "eval", "all"]
 type LongExtensionMode = Literal["off", "run", "reuse"]
 type PrefMethod = Literal["simpo", "dpo", "dpo-mean", "off"]
 type EvalPanelKind = Literal["dev", "locked"]
@@ -37,10 +37,11 @@ type EvalAfterMode = Literal["off", "dev", "locked"]
 type SftFp8Mode = Literal["safe", "off"]
 type CalibrateForMode = Literal["all", "sft", "pref", "rl", "eval"]
 type BudgetPhase = Literal["sft", "pref", "rl", "long_extension", "eval", "calibration"]
-type ScheduledJobKind = Literal["calibrate", "long_extension", "sft", "pref", "rl", "eval", "eval_locked"]
+type ScheduledJobKind = Literal["rl_pilot", "calibrate", "long_extension", "sft", "pref", "rl", "eval", "eval_locked"]
 type RequiredMilestone = Literal["21b", "long_extension"]
 
 POSTTRAIN_STAGES: tuple[PostTrainStage, ...] = (
+    "rl_pilot",
     "calibrate",
     "long_extension",
     "sft",
@@ -95,7 +96,7 @@ def normalize_budget_phase(phase: str) -> BudgetPhase:
         return "sft"
     if phase == "pref":
         return "pref"
-    if phase == "rl":
+    if phase in {"rl", "rl_pilot"}:
         return "rl"
     raise ValueError(f"Unknown budget phase {phase!r}; expected one of {PHASE_BUDGET_FIELDS}")
 
@@ -538,6 +539,8 @@ class PostTrainSpec:
     pref_pairs: int = 2_048
     pref_batch_pairs: int = DEFAULT_PREF_BATCH_PAIRS
     pref_slot_positions: int = DEFAULT_PREF_SLOT_POSITIONS
+    pilot_batches: int = 14
+    pilot_min_mixed_frac: float = 0.25
     rl_prompts: int = 512
     group_size: int = 4
     rl_prompts_per_batch: int = DEFAULT_RL_PROMPTS_PER_BATCH
@@ -592,6 +595,11 @@ class PostTrainSpec:
     def pref_positions(self) -> int:
         """Total preference training positions including both branches."""
         return self.pref_pairs * self.pref_slot_positions
+
+    @property
+    def dev_public_examples(self) -> int:
+        """Public examples per dev task, with zero selecting the full task."""
+        return DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES if self.eval_public_examples is None else self.eval_public_examples
 
     @property
     def rl_rollouts(self) -> int:
@@ -656,6 +664,10 @@ class PostTrainSpec:
         if self.group_size < 2:
             raise ValueError(f"group_size must be >= 2 for relative advantages, got {self.group_size}")
         min_div = DEFAULT_RL_MINIBATCHES_PER_ROLLOUT * self.world_size
+        if self.pilot_batches <= 0:
+            raise ValueError("pilot_batches must be positive")
+        if not 0 <= self.pilot_min_mixed_frac <= 1:
+            raise ValueError("pilot_min_mixed_frac must lie in [0, 1]")
         if self.rl_prompts_per_batch <= 0 or self.rl_prompts_per_batch % min_div != 0:
             raise ValueError(
                 f"rl_prompts_per_batch={self.rl_prompts_per_batch} must be a positive multiple of "
@@ -675,7 +687,7 @@ class PostTrainSpec:
             raise ValueError(f"dev_eval_cases_per_domain must be positive, got {self.dev_eval_cases_per_domain}")
         if self.eval_public_examples is not None and self.eval_public_examples < 0:
             raise ValueError(f"eval_public_examples must be non-negative, got {self.eval_public_examples}")
-        if self.stage in {"calibrate", "eval"} and self.eval_after != "off":
+        if self.stage in {"calibrate", "eval", "rl_pilot"} and self.eval_after != "off":
             raise ValueError(f"eval_after={self.eval_after!r} cannot be combined with stage={self.stage!r}")
         if self.eval_reference_sha256 is not None and not _is_hex_sha256(self.eval_reference_sha256):
             raise ValueError(
@@ -723,6 +735,8 @@ class PostTrainSpec:
         d = asdict(self)
         if not self.targeted_preferences:
             del d["targeted_preferences"]
+        if self.stage != "rl_pilot":
+            del d["pilot_batches"], d["pilot_min_mixed_frac"]
         for key in (
             "resume_from",
             "stage",
@@ -848,8 +862,6 @@ class LoadedPostTrainConfig:
     expected_corpus_manifest_hash: str | None
     tokenizer_relpath: str
     required_milestone: RequiredMilestone | None
-    pilot_batches: int
-    pilot_min_mixed_frac: float
 
 
 def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa: PLR0914
@@ -980,6 +992,8 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         pref_pairs=_require_int(pref_raw, "pairs", "PrefConfig"),
         pref_batch_pairs=_require_int(pref_raw, "batch_pairs", "PrefConfig"),
         pref_slot_positions=_require_int(pref_raw, "slot_positions", "PrefConfig"),
+        pilot_batches=_require_int(rl_raw, "pilot_batches", "RlConfig"),
+        pilot_min_mixed_frac=_require_float(rl_raw, "pilot_min_mixed_frac", "RlConfig"),
         rl_prompts=_require_int(rl_raw, "prompts", "RlConfig"),
         group_size=_require_int(rl_raw, "group_size", "RlConfig"),
         rl_prompts_per_batch=_require_int(rl_raw, "prompts_per_batch", "RlConfig"),
@@ -1012,12 +1026,6 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         parent_path=_optional_str(camp, "parent_path", "PostTrainCampaignConfig"),
         parent_sha256=None if parent_sha_raw is None else parent_sha_raw.lower(),
     )
-    pilot_batches = _require_int(rl_raw, "pilot_batches", "RlConfig")
-    pilot_min_mixed_frac = _require_float(rl_raw, "pilot_min_mixed_frac", "RlConfig")
-    if pilot_batches <= 0:
-        raise ValueError(f"RlConfig.pilot_batches must be positive, got {pilot_batches}")
-    if not math.isfinite(pilot_min_mixed_frac) or not 0.0 <= pilot_min_mixed_frac <= 1.0:
-        raise ValueError(f"RlConfig.pilot_min_mixed_frac must lie in [0, 1], got {pilot_min_mixed_frac!r}")
     return LoadedPostTrainConfig(
         spec=spec,
         data_config=data_cfg,
@@ -1027,8 +1035,6 @@ def load_posttrain_config(campaign_path: Path) -> LoadedPostTrainConfig:  # noqa
         ),
         tokenizer_relpath=_require_str(camp, "tokenizer_relpath", "PostTrainCampaignConfig"),
         required_milestone=milestone,
-        pilot_batches=pilot_batches,
-        pilot_min_mixed_frac=pilot_min_mixed_frac,
     )
 
 
@@ -1225,6 +1231,8 @@ def planned_jobs(  # noqa: PLR0912
 ) -> tuple[ScheduledJob, ...]:
     """Return the exact ordered jobs selected by `plan`, skipping disabled and zero-sized phases."""
     jobs: list[ScheduledJob] = []
+    if plan.stage == "rl_pilot":
+        return (ScheduledJob("rl_pilot", "rl"),)
     if plan.stage == "calibrate":
         return (ScheduledJob("calibrate", "calibration"),)
     if plan.stage == "eval":
@@ -1290,7 +1298,7 @@ def calibration_probes_for_mode(
     return frozenset(out)
 
 
-EVAL_BASELINE_CACHE_VERSION = "eod_chat_v4_pref_roster"
+EVAL_BASELINE_CACHE_VERSION = "eod_chat_v6_verified_tools"
 
 
 def eval_baseline_cache_index_relpath(  # noqa: PLR0913
@@ -1367,9 +1375,7 @@ def _eval_job_hours_and_sandbox(
     else:
         cases_per_domain = plan.dev_eval_cases_per_domain
         grounded_cases = cases_per_domain
-        eff_pub = (
-            DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES if plan.eval_public_examples is None else plan.eval_public_examples
-        )
+        eff_pub = plan.dev_public_examples
         pub_h = (0.15 if eff_pub == 0 else 0.05 * (float(eff_pub) / float(DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES))) * seq_mult
         sandbox_usd = DEV_EVAL_SANDBOX_USD
     # 8 per-domain buckets (math, code, tools, python_tool, chat, preference, code_broad, chat_broad) + grounding = 9 domains.
@@ -1437,11 +1443,16 @@ def estimate(  # noqa: PLR0913, PLR0914, PLR0915
             if plan.pref_method in {"dpo", "dpo-mean"}:
                 p_h *= 4.0 / 3.0
             pref_h += p_h
-        elif job.kind == "rl":
-            rl_f = _frac("rl")
+        elif job.kind in {"rl", "rl_pilot"}:
+            rl_f = _frac(job.kind)
+            rollouts = (
+                plan.pilot_batches * plan.rl_prompts_per_batch * plan.group_size
+                if job.kind == "rl_pilot"
+                else plan.rl_rollouts
+            )
             eff_rl_mean_gen = float(plan.rl_mean_gen_tokens) if r.rl_mean_gen_tokens is None else r.rl_mean_gen_tokens
-            r_h = (plan.rl_rollouts * eff_rl_mean_gen * rl_f) / (r.rl_action_tok_per_s * plan.world_size * 3600.0)
-            if plan.rl_kl_coeff > 0.0:
+            r_h = (rollouts * eff_rl_mean_gen * rl_f) / (r.rl_action_tok_per_s * plan.world_size * 3600.0)
+            if job.kind == "rl" and plan.rl_kl_coeff > 0.0:
                 r_h *= 1.15
             rl_h += r_h
             rl_sandbox_usd += (

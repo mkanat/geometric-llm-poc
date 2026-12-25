@@ -1231,3 +1231,22 @@ def test_unchanged_dpo_reference_is_an_exact_tie(tmp_path: Path, mode: PrefLossM
     row = cast("dict[str, dict[str, float]]", json.loads((tmp_path / "telemetry.jsonl").read_text(encoding="utf-8")))
     assert row["metrics"]["win_rate"] == pytest.approx(0.0, abs=0)
     assert row["metrics"]["margin"] == pytest.approx(0.0, abs=0)
+
+
+def test_rl_resume_rejects_changed_recipe_before_collecting(tmp_path: Path) -> None:
+    model = _tiny_model()
+    first = train_online(
+        model, OnlineRlConfig(num_rollout_batches=2, input_sha256="original"),
+        DistributedContext(), lambda _batch, _version: None, attempt_dir=tmp_path / "original",
+    )
+    assert first.last_boundary_path
+
+    def collect(_batch: int, _version: int) -> None:
+        pytest.fail("collected rollouts with an incompatible recipe")
+
+    with pytest.raises(ValueError, match="input_sha256"):
+        _ = train_online(
+            model, OnlineRlConfig(num_rollout_batches=2, input_sha256="changed"),
+            DistributedContext(), collect, attempt_dir=tmp_path / "changed",
+            resume_from=Path(first.last_boundary_path),
+        )

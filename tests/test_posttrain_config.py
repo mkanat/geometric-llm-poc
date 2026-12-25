@@ -106,8 +106,8 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
         assert len(loaded.expected_corpus_manifest_hash) == 64
     if spec.eval_reference_sha256 is not None:
         assert len(spec.eval_reference_sha256) == 64
-    assert loaded.pilot_batches > 0
-    assert 0.0 <= loaded.pilot_min_mixed_frac <= 1.0
+    assert spec.pilot_batches > 0
+    assert 0.0 <= spec.pilot_min_mixed_frac <= 1.0
 
     assert data_cfg == load_data_config(DEFAULT_DATA_CONFIG_PATH)
     assert sum(data_cfg.domain_shares.values()) == pytest.approx(1.0)

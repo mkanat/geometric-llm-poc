@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import builtins
 import math
+import operator
 import re
 import time
 from collections.abc import Mapping
@@ -36,6 +37,7 @@ from aro.data.scaling_corpus import token_id_byte_table
 from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.kernels import aro_runtime_mode
 from aro.nn_utils import highest_precision_scope, module_device
+from aro.train.posttrain_rollouts import chunk_by_capacity
 from aro.train.posttrain_sandbox import (
     WALL_TIMEOUT_SECONDS,
     SandboxInfraError,
@@ -55,7 +57,7 @@ if TYPE_CHECKING:
 type JsonObject = dict[str, object]
 type Gsm8kExtractionSource = Literal["boxed", "hashes", "fallback", "none"]
 
-PUBLIC_EVAL_SCORER_VERSION = "v4"
+PUBLIC_EVAL_SCORER_VERSION = "v5"
 PUBLIC_GATE_EXPECTED_COUNTS: dict[str, int] = {
     "ifeval": 541,
     "gsm8k": 1319,
@@ -478,7 +480,7 @@ def _run_code_scripts(
 
     def _exec_one(item: tuple[int, str]) -> tuple[int, bool, str | None, str | None]:
         idx, src = item
-        res = execute_python_script(src, backend=backend, timeout_s=timeout_s)
+        res = execute_python_script(src, backend=backend, timeout_s=timeout_s, require_completion=True)
         if res.infra_error:
             raise SandboxInfraError(f"Code eval sandbox infra error on item {idx}: {res.error}")
         if res.ok:
@@ -526,8 +528,14 @@ def _batched_greedy_generate(
         indexed.append((idx, pref, min(max_new_tokens, avail)))
     indexed.sort(key=lambda item: len(item[1]))
 
-    for start in range(0, len(indexed), batch_size):
-        chunk = indexed[start : start + batch_size]
+    for chunk in chunk_by_capacity(
+        indexed,
+        prompt_len_fn=lambda item: len(item[1]),
+        budget_fn=operator.itemgetter(2),
+        rows_per_item=1,
+        max_seq_len=max_seq_len,
+        max_rows=batch_size,
+    ):
         prefs = [item[1] for item in chunk]
         budgets = [item[2] for item in chunk]
         cap = max(budgets)

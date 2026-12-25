@@ -1048,3 +1048,34 @@ def test_humaneval_helper_namespace_isolation_rejects_shadowing() -> None:
         "```"
     )
     assert _run_he(he33_prompt, "sort_third", he33_canon, he33_test)
+
+
+@pytest.mark.parametrize("body", ["raise SystemExit(0)", "raise SystemExit", "return a - b", "return a + b"])
+def test_code_pass_requires_completed_checks(body: str) -> None:
+    candidate = f"def add(a, b):\n    {body}\n"
+    he = assemble_humaneval_script(
+        "def add(a, b):\n", "add", candidate, "def check(candidate):\n    assert candidate(2, 3) == 5\n"
+    )
+    mbpp = assemble_mbpp_script("", candidate, ["assert add(2, 3) == 5"])
+    outcomes = pe._run_code_scripts(  # pyright: ignore[reportPrivateUsage]
+        [(0, *he), (1, *mbpp)], backend=SubprocessSandboxBackend()
+    )
+    assert [outcomes[i][0] for i in range(2)] == [body == "return a + b"] * 2
+
+
+def test_mixed_context_budgets_match_serial_decoding() -> None:
+    from aro.inference import StaticInferenceSession  # noqa: PLC0415
+
+    model = AROLanguageModel(AROLMConfig(
+        vocab_size=64, max_seq_len=32, spatial_dim=4, emergent_frame_dim=4,
+        num_channels=4, n_heads=2, n_layers=1, scalar_dim=16, eod_token_id=0,
+    ))
+    session = StaticInferenceSession(model.eval())
+    prompts = [(0, *([39] * 27)), (0, *([38] * 19)), (0, *([37] * 23))]
+
+    def generate(size: int) -> tuple[list[tuple[int, ...]], list[str]]:
+        return pe._batched_greedy_generate(  # pyright: ignore[reportPrivateUsage]
+            session, prompts, max_new_tokens=10, max_seq_len=32, batch_size=size
+        )
+
+    assert generate(3) == generate(1)

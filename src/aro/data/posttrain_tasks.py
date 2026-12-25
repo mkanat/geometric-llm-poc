@@ -2406,6 +2406,17 @@ def verify_compositional_chat(task: Task, text: str) -> tuple[bool, str | None]:
         if re.search(rf"(?i)(?<!\w){re.escape(fact_tok)}(?!\w)", cleaned) is None:
             return False, f"missing_fact:{fact_tok}"
 
+    if "units" in constraints:
+        units = constraints["units"]
+        if not re.search(
+            rf"\b(?:units?(?: count)?(?: is| are| of)?\s*[:=]?\s*{units}\b|{units}\s+units?\b)", cleaned, re.I
+        ):
+            return False, "wrong_unit_count"
+    if "latency_ms" in constraints and not re.search(
+        rf"\b{constraints['latency_ms']}\s*(?:ms|milliseconds?)\b", cleaned, re.I
+    ):
+        return False, "wrong_latency"
+
     for key, exp_fact in cast("dict[str, object]", constraints.get("kv_expected_facts", {})).items():
         if isinstance(exp_fact, str) and (
             re.search(rf"(?i)(?<!\w){re.escape(exp_fact)}(?!\w)", kv_values.get(key, "")) is None
@@ -2977,6 +2988,12 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             if require_all or re.search(rf"(?i)(?<!\w){re.escape(val)}(?!\w)", golden) is not None
         )
     )
+
+    if constraints.get("list_kind") != "kv":
+        if require_all or "Units count" in golden:
+            constraints["units"] = units
+        if require_all or "Latency is" in golden:
+            constraints["latency_ms"] = latency
 
     canon = f"comp_chat:{split}:{family_name}:{header}:{subject}:{owner}:{units}:{latency}"
     asst_turn = ChatTurn(role="assistant", content=golden)
@@ -10066,7 +10083,7 @@ def make_python_tool_task(  # noqa: PLR0914
     sys_turn = ChatTurn(
         role="system",
         content=(
-            "You may call the `run_python` tool to execute Python 3 code in an isolated sandbox and inspect stdout, "
+            "Use `run_python` to execute Python 3 code in an isolated sandbox. Print the resulting integer on its own final line, "
             "then write the final answer inside \\boxed{...}."
         ),
         tools=(PYTHON_TOOL_DECLARATION,),

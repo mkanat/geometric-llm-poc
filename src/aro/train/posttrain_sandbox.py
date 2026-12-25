@@ -383,10 +383,11 @@ def execute_python_script(
     *,
     backend: SandboxBackend,
     timeout_s: float = WALL_TIMEOUT_SECONDS,
+    require_completion: bool = False,
 ) -> PythonScriptResult:
     """Execute one untrusted Python script inside `backend` and return captured stdout or error."""
     rec_map, status, err_detail, is_infra = _run_child_receipt(
-        {"mode": "exec_script", "language": "python", "code": code},
+        {"mode": "exec_script", "language": "python", "code": code, "require_completion": require_completion},
         backend,
         timeout_s,
     )

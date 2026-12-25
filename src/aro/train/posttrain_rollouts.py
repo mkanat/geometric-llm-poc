@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PYTHON_TOOL_MAX_TURNS",
+    "PythonToolState",
     "RolloutBatch",
     "RolloutTrajectory",
     "chunk_by_capacity",
@@ -94,6 +95,8 @@ def _pack_trajectories(
             raise ValueError(
                 f"Trajectory policy_version {traj.policy_version} != expected {policy_version}"
             )
+        if not len(traj.full_ids) == len(traj.action_mask) == len(traj.behavior_log_probs):
+            raise ValueError("Trajectory tokens, action mask and behavior log probabilities must align")
         if len(traj.full_ids) < 2:
             raise ValueError("Each trajectory must have at least 2 tokens")
     max_seq = max(len(t.full_ids) for t in trajs)
@@ -247,13 +250,22 @@ def step_tool_world_turn(
     return next_world, render_tool_continuation(tok, tool_turn), None, False
 
 
+@dataclass(slots=True)
+class PythonToolState:
+    """Track calls and evidence of a successful calculation for one trajectory."""
+
+    expected_answer: str
+    used_call_ids: set[str] = field(default_factory=set)
+    verified: bool = False
+
+
 def step_python_tool_turn(  # noqa: PLR0911, PLR0913
     turn_ids: tuple[int, ...],
     byte_table: Sequence[bytes],
     tok: Tokenizer,
     *,
     backend: SandboxBackend,
-    used_call_ids: set[str],
+    state: PythonToolState,
     allow_tool_calls: bool = True,
 ) -> tuple[tuple[int, ...] | None, str | None, bool]:
     """Validate and execute one `run_python` tool call turn in `backend`.
@@ -265,13 +277,17 @@ def step_python_tool_turn(  # noqa: PLR0911, PLR0913
     if p.stop_reason != "im_end":
         return None, f"bad_stop:{p.stop_reason}", True
     if not p.tool_calls:
+        if not state.used_call_ids:
+            return None, "missing_python_tool_call", True
+        if not state.verified:
+            return None, "unverified_python_result", True
         return None, None, True
     if not allow_tool_calls:
         return None, "max_python_tool_turns_exceeded", True
     if len(p.tool_calls) != 1:
         return None, "multiple_python_calls_in_one_turn", True
     (call,) = p.tool_calls
-    if call.id in used_call_ids:
+    if call.id in state.used_call_ids:
         return None, "reused_call_id", True
     if call.name != PYTHON_TOOL_DECLARATION.name:
         return None, f"undeclared_tool:{call.name}", True
@@ -280,7 +296,9 @@ def step_python_tool_turn(  # noqa: PLR0911, PLR0913
     res = execute_python_script(call.arguments["code"], backend=backend)
     if res.infra_error:
         raise SandboxInfraError(f"run_python sandbox failure: {res.error}")
-    used_call_ids.add(call.id)
+    state.used_call_ids.add(call.id)
+    if res.ok and not res.truncated and res.stdout.rstrip().rpartition("\n")[2].strip() == state.expected_answer:
+        state.verified = True
     tool_turn = ChatTurn(
         role="tool",
         content="",
@@ -323,9 +341,8 @@ class _LiveMultiTurn:
     sample_idx: int
     task: Task
     group_id: int
-    is_python_tool: bool
+    python_state: PythonToolState | None
     world_state: ToolWorldState | None
-    used_py_call_ids: set[str]
     hist_ids: list[int]
     hist_mask: list[bool]
     hist_lps: list[float]
@@ -344,8 +361,6 @@ class _LiveMultiTurn:
             preset = (0.0, "premature_eod")
         elif self.tool_err is not None:
             preset = (0.0, self.tool_err)
-        elif self.is_python_tool and not self.used_py_call_ids:
-            preset = (0.0, "missing_python_tool_call")
         return _PendingTrajectory(
             task=self.task,
             group_id=self.group_id,
@@ -427,7 +442,7 @@ def _step_multiturn_round(  # noqa: PLR0913
     world_steps: dict[int, tuple[tuple[int, ...] | None, str | None, bool]] = {}
     for idx, live in enumerate(active):
         allow_more = live.turns_taken < live.eff_max_turns
-        if live.is_python_tool:
+        if live.python_state is not None:
             assert sandbox_backend is not None  # noqa: S101
             py_futs[idx] = pool.submit(
                 step_python_tool_turn,
@@ -435,7 +450,7 @@ def _step_multiturn_round(  # noqa: PLR0913
                 byte_table,
                 tok,
                 backend=sandbox_backend,
-                used_call_ids=live.used_py_call_ids,
+                state=live.python_state,
                 allow_tool_calls=allow_more,
             )
         else:
@@ -591,10 +606,13 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
     # 1. Batch capacity-compatible single-turn tasks and submit verification immediately so
     #    single-turn code sandboxes overlap with multi-turn GPU rollouts!
+    def single_budget(task: Task) -> int:
+        return task.max_new_tokens if cumulative_action_budget is None else min(task.max_new_tokens, cumulative_action_budget)
+
     single_chunks = chunk_by_capacity(
         single_items,
         prompt_len_fn=lambda it: len(it[3]),
-        budget_fn=lambda it: it[1].max_new_tokens,
+        budget_fn=lambda it: single_budget(it[1]),
         rows_per_item=group_size,
         max_seq_len=max_seq_len,
     )
@@ -604,7 +622,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         batch = _call_sample_actions(
             session,
             [it[3] for it in chunk],
-            [it[1].max_new_tokens for it in chunk],
+            [single_budget(it[1]) for it in chunk],
             group_size=group_size,
             seeds=[s for it in chunk for s in it[4]],
         )
@@ -721,9 +739,8 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     sample_idx=s_idx,
                     task=task,
                     group_id=g_idx,
-                    is_python_tool=is_python_tool,
+                    python_state=PythonToolState(str(task.private_key["expected_answer"])) if is_python_tool else None,
                     world_state=world_init,
-                    used_py_call_ids=set(),
                     hist_ids=[*base_prompt, *act0],
                     hist_mask=[*([False] * len(base_prompt)), *([True] * len(act0))],
                     hist_lps=[*([0.0] * len(base_prompt)), *lps0],

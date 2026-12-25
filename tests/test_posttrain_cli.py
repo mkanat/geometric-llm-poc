@@ -1680,7 +1680,7 @@ def test_calibration_receipt_repricing_and_single_field_invalidation(tmp_path: P
             )
 
 
-def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noqa: PLR0914
+def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:
     """Regression coverage for P0-2, P0-4, P1-3, P1-4, P1-8 from Codex double-check."""
     from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
@@ -1774,15 +1774,13 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:  # noq
     assert stage_order == ["calibrate", "sft", "eval", "pref", "eval", "rl", "eval"]
     assert res_lite["final_parent"] == "runs/rl.pt"
 
-    # P1-8: Eval payload sets `public_eval_max_examples=128` for dev and `0` for locked!
-    dev_ev = build_stage_worker_payload(
-        "eval", lite_plan, parent_path="runs/sft.pt", parent_sha256="a" * 64, attempt_dir="a", eval_panel_override="dev"
-    )
-    lk_ev = build_stage_worker_payload(
-        "eval", lite_plan, parent_path="runs/sft.pt", parent_sha256="a" * 64, attempt_dir="a", eval_panel_override="locked"
-    )
-    assert dev_ev["public_eval_max_examples"] == 128
-    assert lk_ev["public_eval_max_examples"] == 0
+    for cap, expected_dev in ((None, 128), (17, 17)):
+        for panel, expected in (("dev", expected_dev), ("locked", 0)):
+            payload = build_stage_worker_payload(
+                "eval", replace(lite_plan, eval_public_examples=cap),
+                parent_path="runs/sft.pt", parent_sha256="a" * 64, attempt_dir="a", eval_panel_override=panel,
+            )
+            assert payload["public_eval_max_examples"] == expected
 
     # P0-4 + P1-3 + P1-4: Frozen exclusions cover 256/256 locked grounding prompts,
     # and locked math panel has 128 distinct canonical problems all present in frozen exclusions!
@@ -3555,3 +3553,53 @@ def test_preference_width_admission(tmp_path: Path) -> None:
             probe=probe,
             release_rel="pt_cd2_v4",
         )
+
+
+def test_pilot_dry_run_is_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    config = _write_temp_campaign_config(tmp_path)
+    monkeypatch.setattr(mp_mod, "run_modal_posttrain_worker", None)
+    monkeypatch.setattr(mp_mod, "ModalVolumeProbe", None)
+    mp_mod.modal_main(config=str(config), stage="rl_pilot", dry_run=True)
+    summary = cast("dict[str, object]", json.loads(capsys.readouterr().out))
+    assert summary["dry_run"]
+    assert cast("dict[str, float]", summary["phase_projected_usd"])["rl"] > 0
+    jobs = cast("list[dict[str, str]]", summary["scheduled_jobs"])
+    assert [job["kind"] for job in jobs] == ["rl_pilot"]
+
+
+def test_pilot_charges_rl_budget_and_preserves_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _write_temp_campaign_config(tmp_path)
+    args = build_arg_parser().parse_args(["--config", str(config), "--stage", "rl_pilot"])
+    plan = load_cli_config(args).spec
+    probe = _StubReleaseProbe(tmp_path)
+    ledger_path = tmp_path / "ledger.json"
+    dispatched: list[str] = []
+
+    def run_worker(payload: dict[str, object], *, world_size: int) -> dict[str, object]:
+        dispatched.append(str(payload["stage"]))
+        assert world_size == plan.world_size
+        assert load_ledger(ledger_path).phase_running("rl") > 0
+        assert payload["num_rollout_batches"] == plan.pilot_batches
+        assert payload["min_mixed_frac"] == plan.pilot_min_mixed_frac
+        assert float(str(payload["stop_deadline_unix"])) > time.time()
+        return {"spend_usd": 9.0, "sandbox_spend_usd": 1.0, "gate_passed": True}
+
+    def worker_options(**_options: object) -> SimpleNamespace:
+        return SimpleNamespace(remote=run_worker)
+
+    monkeypatch.setattr(mp_mod.run_modal_posttrain_worker, "with_options", worker_options)
+
+    def run(spec: PostTrainSpec) -> dict[str, object]:
+        return execute_orchestration(
+            spec, dry_run=False, run_name="pilot", volume_probe=probe, ledger_path=ledger_path,
+        )
+
+    result = run(plan)
+    assert result["final_parent"] == plan.parent_path
+    assert load_ledger(ledger_path).phase_spent("rl") == pytest.approx(10.0)
+    assert load_ledger(ledger_path).running_usd == 0
+    with pytest.raises(ValueError, match="Budget admission"):
+        _ = run(replace(plan, phase_budgets=PhaseBudgets(rl=10.0)))
+    with pytest.raises(ValueError, match="Budget admission"):
+        _ = run(replace(plan, budget_ceiling_usd=10.0))
+    assert dispatched == ["rl_pilot"]

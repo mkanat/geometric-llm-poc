@@ -116,6 +116,7 @@ from aro.train.posttrain_rewards import (
 )
 from aro.train.posttrain_rollouts import (
     PYTHON_TOOL_MAX_TURNS,
+    PythonToolState,
     RolloutBatch,
     collect,
     shard_global_minibatches,
@@ -851,7 +852,7 @@ def _load_build_exclusions(
     )
 
 
-RL_RECIPE_VERSION = "v4"
+RL_RECIPE_VERSION = "v5"
 type _RlSlotKind = Literal[
     "code_basic",
     "chat_broad",
@@ -980,8 +981,12 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t_g.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
-                    safe_ans = max(64, min(max_new_tokens, model_max_seq_len - prompt_len - 16))
-                    cand = replace(t_g, max_new_tokens=min(safe_ans, max(96, max_new_tokens // 2)))
+                    safe_ans = min(
+                        max_new_tokens,
+                        max(96, max_new_tokens // 2),
+                        max(64, model_max_seq_len - prompt_len - 16),
+                    )
+                    cand = replace(t_g, max_new_tokens=safe_ans)
                 else:
                     cand = t_g
             elif kind == "python_tool":
@@ -989,10 +994,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t_py.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
-                    safe_py = max(
-                        64,
-                        min(max_new_tokens, 256, (model_max_seq_len - prompt_len - 256) // 4),
-                    )
+                    safe_py = min(max_new_tokens, 256, max(64, (model_max_seq_len - prompt_len - 256) // 4))
                     cand = replace(t_py, max_new_tokens=safe_py)
                 else:
                     cand = t_py
@@ -1018,13 +1020,10 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     prompt_len = len(cand_prefix) + 1
                     # Intermediate tool calls emit ~40 tokens; reserve 64 call + 96 host tokens per call so final arithmetic has generous budget.
                     tool_turn_reserve = t_turns * (64 + 96)
-                    safe_turn = max(
-                        64,
-                        min(
-                            max_new_tokens,
-                            max(512, t.max_new_tokens),
-                            model_max_seq_len - prompt_len - tool_turn_reserve,
-                        ),
+                    safe_turn = min(
+                        max_new_tokens,
+                        max(512, t.max_new_tokens),
+                        max(64, model_max_seq_len - prompt_len - tool_turn_reserve),
                     )
                     cand = replace(t, max_new_tokens=safe_turn)
                 else:
@@ -2217,24 +2216,19 @@ def _load_corpus_raw_and_long_eval(  # noqa: PLR0912, PLR0914, PLR0915
     long_docs_path = eval_dir / "long_docs.json"
     if long_docs_path.is_file() and max_seq_len >= 2048:
         raw_ld = cast("list[dict[str, object]]", json.loads(long_docs_path.read_text(encoding="utf-8")))
-        eff_ctx = max_seq_len
-        need_len = eff_ctx + 1
-        eligible = [
-            tuple(int(x) for x in tids[:need_len])
-            for row in raw_ld
-            if len(tids := cast("list[int]", row.get("token_ids", []))) >= need_len
+        # Assign documents before context filtering so fallback cannot move one between panels.
+        docs = [
+            tids for row in raw_ld
+            if len(tids := cast("list[int]", row["token_ids"])) >= 2049
         ]
-        min_needed = 96 if panel_kind == "locked" else 2
-        if eff_ctx > 2048 and len(eligible) < min_needed:
+        locked = panel_kind == "locked"
+        pool = docs[32:] if locked else docs[:32]
+        eff_ctx = max_seq_len
+        eligible = [doc for doc in pool if len(doc) > eff_ctx]
+        if len(eligible) < (64 if locked else 2):
             eff_ctx = 2048
-            need_len = eff_ctx + 1
-            eligible = [
-                tuple(int(x) for x in tids[:need_len])
-                for row in raw_ld
-                if len(tids := cast("list[int]", row.get("token_ids", []))) >= need_len
-            ]
-        # Disjoint dev (0..31) and locked (32..95) slices give locked promotion 64 fresh long windows!
-        long_docs = eligible[32:96] if panel_kind == "locked" else eligible[:32]
+            eligible = pool
+        long_docs = [tuple(doc[: eff_ctx + 1]) for doc in eligible[:64]]
         if len(long_docs) >= 2:
             if eff_ctx >= 8192:
                 long_lens = (2048, 4096, 8192)
@@ -3108,6 +3102,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     enforce_c8 = bool(payload.get("enforce_c8_contract", True))
     allow_fixture = bool(payload.get("allow_fixture"))
     require_locked_evidence = panel_kind == "locked" and not allow_fixture
+    public_limit = 0 if panel_kind == "locked" else int(str(payload.get("public_eval_max_examples", 0)))
     raw_backend = _resolve_sandbox_backend(
         str(payload.get("sandbox_backend", "modal")),
         allow_subprocess=not enforce_c8,
@@ -3187,7 +3182,10 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         preference_answers: list[dict[str, object]] | None = None,
     ) -> StageEvalReport:
         active_worlds: dict[str, ToolWorldState] = dict(world_map)
-        active_py_calls: dict[str, set[str]] = {}
+        python_states = {
+            case.case_id: PythonToolState(str(task_map[case.case_id].private_key["expected_answer"]))
+            for case in panel.cases if case.domain == "python_tool"
+        }
         failed_tool_reasons: dict[str, str] = {}
         local_chat_transcripts: dict[str, dict[str, object]] = {}
         local_answers: dict[str, dict[str, object]] = {}
@@ -3198,19 +3196,14 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             case: EvalCase, turn_ids: tuple[int, ...], turn_idx: int
         ) -> tuple[tuple[int, ...] | None, bool]:
             if case.domain == "python_tool":
-                with tool_state_lock:
-                    used_ids = active_py_calls.setdefault(case.case_id, set())
                 host_ids, err, done = step_python_tool_turn(
                     turn_ids,
                     bt,
                     tok,
                     backend=metered_backend,
-                    used_call_ids=used_ids,
+                    state=python_states[case.case_id],
                     allow_tool_calls=(turn_idx < PYTHON_TOOL_MAX_TURNS),
                 )
-                if err is None and (done or host_ids is None) and not used_ids:
-                    with tool_state_lock:
-                        failed_tool_reasons[case.case_id] = "missing_python_tool_call"
             else:
                 with tool_state_lock:
                     cur_w = active_worlds[case.case_id]
@@ -3265,7 +3258,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 mdl,
                 tok,
                 cache_dir=pub_cache_dir,
-                max_examples=int(str(payload.get("public_eval_max_examples", 0))),
+                max_examples=public_limit,
                 require_complete=require_locked_evidence,
                 details_out=pub_details,
                 stop_deadline_unix=stop_deadline_unix,
@@ -3404,7 +3397,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 "cache_version": EVAL_BASELINE_CACHE_VERSION,
                 "baseline_sha256": sha_key,
                 "panel_sha256": panel_sha,
-                "public_eval_max_examples": int(str(payload.get("public_eval_max_examples", 0))),
+                "public_eval_max_examples": public_limit,
                 "eval_stage": eval_stage_name,
                 "baseline_public_macro": public_macro_override,
             }
@@ -3471,7 +3464,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     eval_max_new_tokens=max_new_tokens,
                     max_seq_len=model.cfg.max_seq_len,
                     seed=seed,
-                    public_eval_max_examples=int(str(payload.get("public_eval_max_examples", 0))),
+                    public_eval_max_examples=public_limit,
                 )
                 _ = atomic_write_json(
                     output_root / idx_rel,

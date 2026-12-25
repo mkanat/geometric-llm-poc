@@ -1648,7 +1648,7 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             include_expanded=False,
         )
     _ = (eval_sub / "long_docs.json").write_text(
-        json.dumps([{"token_ids": [1] * 8200} for _ in range(96)]),
+        json.dumps([{"token_ids": [32 + i] * (2049 if i < 32 else 8200)} for i in range(96)]),
         encoding="utf-8",
     )
     p_lk8, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
@@ -1666,6 +1666,13 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     )
     assert len(p_lk8.long_docs) == 64
     assert p_lk8.long_context_lens == (2048, 4096, 8192)
+    dev8, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok, panel_id="dev_8k", panel_kind="dev", cases_per_domain=1, seed=42,
+        max_new_tokens=8, grounded_budget=256, model_max_seq_len=8192,
+        tokenizer_path=tok_fake, include_expanded=False,
+    )
+    assert len(dev8.long_docs) == 32
+    assert {doc[0] for doc in dev8.long_docs}.isdisjoint(doc[0] for doc in p_lk8.long_docs)
 
     # End-to-end locked eval fail-closed checks for missing, incomplete, and tampered public eval caches.
     m_2k = AROLanguageModel(
@@ -2999,8 +3006,9 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
         _ = run_with_report(reference_report_path="does_not_exist.json", attempt_relpath="att_ref_missing")
 
 
-def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0915
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", ["reused_call_id", "unverified_python_result"])
+def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0914, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     """`python_tool` eval surfaces exact `step_python_tool_turn` errors in `failure_reason` and `domain_diagnostics`."""
     from tokenizers import Tokenizer  # noqa: PLC0415
@@ -3054,7 +3062,7 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
     ckpt_sha = sha256_file(ckpt_p)
 
     # Identify exact `python_tool` prompt prefix for the 1-case dev panel so scripted turns hit only `python_tool`.
-    panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+    panel, tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
         tok,
         panel_id="aro_eval_dev_42",
         panel_kind="dev",
@@ -3064,16 +3072,20 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
         grounded_budget=256,
         model_max_seq_len=2048,
     )
-    py_prefix = list(next(c.prompt_ids for c in panel.cases if c.domain == "python_tool"))
+    python_case = next(c for c in panel.cases if c.domain == "python_tool")
+    py_prefix = list(python_case.prompt_ids)
 
     def _py_call(call_id: str, args: dict[str, object]) -> tuple[int, ...]:
         js = json.dumps({"id": call_id, "name": "run_python", "arguments": args})
         return (TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID)
 
-    # End-to-end propagation check: Turn 0 executes `run_python`, Turn 1 reuses call ID `"c0"`,
-    # and the exact `step_python_tool_turn` error surfaces in `report` and `domain_diagnostics`.
-    scripted_turns = [_py_call("c0", {"code": "print(1)"}), _py_call("c0", {"code": "print(2)"})]
-    expected_reason = "invalid_intermediate_tool_call:reused_call_id"
+    if failure == "reused_call_id":
+        scripted_turns = [_py_call("c0", {"code": "print(1)"}), _py_call("c0", {"code": "print(2)"})]
+    else:
+        answer = tasks[python_case.case_id].private_key["expected_answer"]
+        final = (*tok.encode(rf"\boxed{{{answer}}}", add_special_tokens=False).ids, IM_END_ID)
+        scripted_turns = [_py_call("c0", {"code": "raise ValueError()"}), final]
+    expected_reason = f"invalid_intermediate_tool_call:{failure}"
     turn_cursor = 0
 
     def _scripted_sample(
@@ -3159,6 +3171,10 @@ def test_rl_task_batch_python_tool_covers_all_eight_families() -> None:
         ),
     )
     tok.encode_special_tokens = True
+    capped, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
+        tok, batch_idx=0, prompts_per_batch=16, seed=42, grounded_budget=256, max_new_tokens=8,
+    )
+    assert all(0 < t.max_new_tokens <= 8 for t in capped)
     fams: Counter[str] = Counter()
     for batch_idx in range(8):
         tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]

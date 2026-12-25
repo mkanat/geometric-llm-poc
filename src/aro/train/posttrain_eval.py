@@ -1133,7 +1133,9 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         )
 
     public_delta: float | None = None
-    if parent.public_macro is not None and child.public_macro is not None:
+    if any(v is not None and not 0 <= v <= 1 for v in (parent.public_macro, child.public_macro)):
+        reasons.append("public_macro must be in [0, 1]")
+    elif parent.public_macro is not None and child.public_macro is not None:
         public_delta = child.public_macro - parent.public_macro
         if public_delta < -MAX_PUBLIC_MACRO_REGRESSION - 1e-12:
             reasons.append(
@@ -1143,7 +1145,9 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         reasons.append("locked promotion requires public_macro on both parent and child")
 
     raw_bpb_rel: float | None = None
-    if parent.raw_bpb is not None and child.raw_bpb is not None and parent.raw_bpb > 0.0:
+    if any(v is not None and (not math.isfinite(v) or v <= 0) for v in (parent.raw_bpb, child.raw_bpb)):
+        reasons.append("raw_bpb must be finite and positive")
+    elif parent.raw_bpb is not None and child.raw_bpb is not None:
         raw_bpb_rel = (child.raw_bpb - parent.raw_bpb) / parent.raw_bpb
         if raw_bpb_rel > MAX_RAW_BPB_REL_RISE + 1e-12:
             reasons.append(

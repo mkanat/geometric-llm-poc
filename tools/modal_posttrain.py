@@ -36,12 +36,12 @@ from aro.data.scaling_corpus import atomic_write_json, sha256_file
 from aro.train import modal_train as mt
 from aro.train.posttrain_config import (
     DEFAULT_CAMPAIGN_CONFIG_PATH,
-    DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES,
     DEFAULT_SHUTDOWN_MARGIN_SECONDS,
     DEV_EVAL_SANDBOX_USD,
     LOCKED_EVAL_CASES_PER_DOMAIN,
     LOCKED_EVAL_SANDBOX_USD,
     LOCKED_GROUNDED_EVAL_CASES,
+    POSTTRAIN_STAGES,
     BudgetLedger,
     ScheduledJob,
     ThroughputRates,
@@ -427,7 +427,7 @@ def build_stage_worker_payload(  # noqa: PLR0913
     calibration_receipt_relpath: str | None = None,
 ) -> dict[str, object]:
     """Translate a resolved `PostTrainSpec` + stage name into a `posttrain_worker` payload."""
-    if stage not in {"sft", "calibrate", "pref", "rl", "eval"}:
+    if stage not in {"sft", "calibrate", "pref", "rl", "rl_pilot", "eval"}:
         raise ValueError(f"Unsupported post-training stage {stage!r}")
     eval_gpu = single_gpu_spec(plan.gpu) if stage == "eval" else plan.gpu
     eff_deadline_unix = time.time() + float(stop_deadline_s) if stop_deadline_s is not None else None
@@ -513,28 +513,29 @@ def build_stage_worker_payload(  # noqa: PLR0913
                 "save_every": min(32, max(1, plan.pref_steps)),
             }
         )
-    elif stage == "rl":
+    elif stage in {"rl", "rl_pilot"}:
         base.update(
             {
-                "num_rollout_batches": plan.rl_rollout_batches,
-                "segment_end_batch": plan.rl_rollout_batches if segment_end is None else segment_end,
                 "prompts_per_batch": plan.rl_prompts_per_batch,
                 "group_size": plan.group_size,
                 "max_new_tokens": plan.rl_max_new_tokens,
-                "kl_coeff": plan.rl_kl_coeff,
-                "peak_lr": plan.rl_lr,
                 "sandbox_backend": "modal",
             }
         )
+        if stage == "rl_pilot":
+            base.update(num_rollout_batches=plan.pilot_batches, min_mixed_frac=plan.pilot_min_mixed_frac)
+        else:
+            base.update(
+                num_rollout_batches=plan.rl_rollout_batches,
+                segment_end_batch=plan.rl_rollout_batches if segment_end is None else segment_end,
+                kl_coeff=plan.rl_kl_coeff,
+                peak_lr=plan.rl_lr,
+            )
     else:
         eff_panel = eval_panel_override or plan.eval_panel
         is_locked = eff_panel == "locked"
         eval_cases = LOCKED_EVAL_CASES_PER_DOMAIN if is_locked else plan.dev_eval_cases_per_domain
-        pub_examples = (
-            (0 if is_locked else DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES)
-            if plan.eval_public_examples is None
-            else plan.eval_public_examples
-        )
+        pub_examples = 0 if is_locked else plan.dev_public_examples
         eff_eval_stage = eval_stage or ("pref" if plan.targeted_preferences else "sft")
         is_sft_eval = eff_eval_stage == "sft"
         base.update(
@@ -652,7 +653,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     _ = p.add_argument("--config", type=Path, default=DEFAULT_CAMPAIGN_CONFIG_PATH)
     _ = p.add_argument(
         "--stage",
-        choices=("calibrate", "long_extension", "sft", "pref", "rl", "eval", "all"),
+        choices=POSTTRAIN_STAGES,
         default=None,
     )
     _ = p.add_argument("--run-name", default=None)
@@ -687,7 +688,7 @@ def _apply_runtime_overrides(  # noqa: PLR0913
     spec = loaded.spec
     eff_stage = spec.stage if stage is None else cast("PostTrainStage", stage)
     eff_eval_after: EvalAfterMode = (
-        ("off" if eff_stage in {"calibrate", "eval"} else spec.eval_after)
+        ("off" if eff_stage in {"calibrate", "eval", "rl_pilot"} else spec.eval_after)
         if eval_after is None
         else cast("EvalAfterMode", eval_after)
     )
@@ -943,11 +944,7 @@ def _is_eval_baseline_cached(  # noqa: PLR0913
         is_locked = eval_panel == "locked"
         cases_per_domain = LOCKED_EVAL_CASES_PER_DOMAIN if is_locked else plan.dev_eval_cases_per_domain
         grounded_cases = LOCKED_GROUNDED_EVAL_CASES if is_locked else cases_per_domain
-        pub_examples = (
-            (0 if is_locked else DEFAULT_DEV_PUBLIC_EVAL_EXAMPLES)
-            if plan.eval_public_examples is None
-            else plan.eval_public_examples
-        )
+        pub_examples = 0 if is_locked else plan.dev_public_examples
         idx_rel = eval_baseline_cache_index_relpath(
             baseline_sha256=baseline_sha256,
             eval_panel=eval_panel,
@@ -1287,7 +1284,7 @@ def _run_bounded_stage(  # noqa: PLR0911, PLR0913, PLR0914, PLR0915
     eff_gpu = single_gpu_spec(plan.gpu) if stage == "eval" else plan.gpu
     eff_world = 1 if stage == "eval" else plan.world_size
 
-    if stage in {"calibrate", "eval"}:
+    if stage in {"calibrate", "eval", "rl_pilot"}:
         eval_sandbox = (
             (LOCKED_EVAL_SANDBOX_USD if eff_eval_panel == "locked" else DEV_EVAL_SANDBOX_USD)
             if stage == "eval"
@@ -1941,7 +1938,7 @@ def _build_remaining_jobs(  # noqa: PLR0912, PLR0913
     has_remaining_train = False
 
     for job in base_jobs:
-        if job.kind == "calibrate":
+        if job.kind in {"calibrate", "rl_pilot"}:
             remaining.append(job)
             continue
         if job.kind in {"long_extension", "sft", "pref", "rl"}:
@@ -2180,7 +2177,7 @@ def _qualify_release_capacity(
 ) -> None:
     """Validate release existence, frozen exclusions, and stage capacities before GPU admission."""
     need_jobs = [
-        j.kind for j in remaining_jobs if j.kind in {"sft", "pref", "rl", "eval", "eval_locked", "calibrate"}
+        j.kind for j in remaining_jobs if j.kind in {"sft", "pref", "rl", "rl_pilot", "eval", "eval_locked", "calibrate"}
     ]
     if not need_jobs:
         return
@@ -2283,7 +2280,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     manifest_rel = f"posttrain/{run_name}/campaign_manifest.json"
     prior_campaign = (
         probe.read_json(manifest_rel)
-        if (read_remote_state or plan.resume_from is not None)
+        if plan.stage != "rl_pilot" and (read_remote_state or plan.resume_from is not None)
         else None
     )
     is_offline_local_dry_run = dry_run and not use_remote_probe and volume_probe is None
@@ -2516,7 +2513,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         "locked_baseline_sha256": ptrs.locked_baseline_sha,
         "locked_verdict": ptrs.locked_verdict,
     }
-    if persist_campaign and plan.stage != "eval":
+    if persist_campaign and plan.stage not in {"eval", "rl_pilot"}:
         probe.write_json(manifest_rel, campaign_state)
 
     def _finish(
@@ -2548,28 +2545,28 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         job = remaining_jobs[idx]
         downstream = remaining_jobs[idx + 1 :]
 
-        # 1. Calibration (standalone or auto-calibrate in `--stage all`)
-        if job.kind == "calibrate":
-            cal_out, ledger, cal_halt = _run_bounded_stage(
-                "calibrate",
+        # 1. Calibration and frozen-policy pilots each run in a single bounded segment.
+        if job.kind in {"calibrate", "rl_pilot"}:
+            result, ledger, halt = _run_bounded_stage(
+                job.kind,
                 plan,
                 exec_impl=exec_impl,
                 parent_path=ptrs.active_parent,
                 parent_sha256=ptrs.active_parent_sha,
-                attempt_dir=f"posttrain/{attempt_id}/calibrate",
+                attempt_dir=f"posttrain/{attempt_id}/{job.kind}",
                 ledger=ledger,
                 ledger_path=ledger_path,
                 initial_resume=None,
                 probe=probe,
                 downstream_jobs=downstream,
-                rates=None,
+                rates=cal_rates,
                 volume_ledger_relpath=vol_ledger_rel,
                 downstream_eval_cached=admit_eval_cached,
                 downstream_remaining_fracs=remaining_fracs or None,
             )
-            stage_outputs["calibrate"] = cal_out
-            if cal_halt is not None:
-                return _finish(cal_halt)
+            stage_outputs[job.kind] = result
+            if halt is not None:
+                return _finish(halt)
             if plan.stage == "all":
                 cal_rates = _load_calibration_rates(
                     plan, probe, run_name, effective_parent_sha=ptrs.active_parent_sha
@@ -3002,44 +2999,6 @@ def run_modal_posttrain_worker(  # pragma: no cover - Modal remote GPU dispatch
     return out
 
 
-def build_rl_pilot_payload(  # noqa: PLR0913
-    *,
-    parent_checkpoint: str,
-    parent_sha256: str,
-    build_id: str,
-    run_name: str,
-    num_rollout_batches: int = 14,
-    prompts_per_batch: int = 16,
-    group_size: int = 4,
-    max_new_tokens: int = 1024,
-    min_mixed_frac: float = 0.25,
-    seed: int = 42,
-    expected_max_seq_len: int = 2048,
-    expected_corpus_manifest_hash: str | None = None,
-    tokenizer_relpath: str = "scaling_v5/sota_v5_21b/b01/tokenizer.json",
-    gpu: str = "H100:4",
-) -> dict[str, object]:
-    """Construct the worker payload for a zero-update frozen-policy RL sampling pilot."""
-    return {
-        "stage": "rl_pilot",
-        "parent_checkpoint": parent_checkpoint,
-        "parent_sha256": parent_sha256,
-        "attempt_relpath": f"posttrain/{run_name}/rl_pilot",
-        "build_relpath": f"posttrain/data/{build_id}",
-        "tokenizer_path": f"{mt.REMOTE_DATA_MOUNT}/{tokenizer_relpath}",
-        "expected_max_seq_len": expected_max_seq_len,
-        "expected_corpus_manifest_hash": expected_corpus_manifest_hash,
-        "seed": seed,
-        "num_rollout_batches": num_rollout_batches,
-        "prompts_per_batch": prompts_per_batch,
-        "group_size": group_size,
-        "max_new_tokens": max_new_tokens,
-        "min_mixed_frac": min_mixed_frac,
-        "sandbox_backend": "modal",
-        "gpu": gpu,
-    }
-
-
 @app.local_entrypoint()
 def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI entrypoint
     config: str = "configs/posttrain/campaign.json",
@@ -3060,39 +3019,6 @@ def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI 
 ) -> None:
     """Typed Modal local entrypoint invoked by `modal run tools/modal_posttrain.py ...`."""
     loaded = load_posttrain_config(Path(config))
-    if stage == "rl_pilot":
-        loaded = _apply_runtime_overrides(
-            loaded,
-            run_name=run_name,
-            build_id=build_id,
-            parent=parent,
-            parent_sha256=parent_sha256,
-        )
-        plan = loaded.spec
-        if not plan.parent_path or not plan.parent_sha256:
-            raise ValueError("--stage rl_pilot requires parent_path and parent_sha256")
-        pilot_payload = build_rl_pilot_payload(
-            parent_checkpoint=plan.parent_path,
-            parent_sha256=plan.parent_sha256,
-            build_id=plan.build_id,
-            run_name=loaded.run_name,
-            num_rollout_batches=loaded.pilot_batches,
-            prompts_per_batch=plan.rl_prompts_per_batch,
-            group_size=plan.group_size,
-            max_new_tokens=plan.rl_max_new_tokens,
-            min_mixed_frac=loaded.pilot_min_mixed_frac,
-            seed=plan.seed,
-            expected_max_seq_len=plan.max_seq_len,
-            expected_corpus_manifest_hash=loaded.expected_corpus_manifest_hash,
-            tokenizer_relpath=loaded.tokenizer_relpath,
-            gpu=plan.gpu,
-        )
-        res_p = run_modal_posttrain_worker.with_options(
-            gpu=plan.gpu,
-            timeout=SEGMENT_TIMEOUT_SECONDS,
-        ).remote(pilot_payload, world_size=plan.world_size)
-        print(json.dumps(res_p, indent=2, sort_keys=True))  # noqa: T201
-        return
     loaded = _apply_runtime_overrides(
         loaded,
         stage=stage,
@@ -3110,7 +3036,7 @@ def modal_main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local CLI 
         run_name=loaded.run_name,
         ledger_path=None if ledger_path is None else Path(ledger_path),
         build_receipt_path=None if build_receipt_path is None else Path(build_receipt_path),
-        use_remote_probe=True,
+        use_remote_probe=not dry_run or loaded.spec.stage != "rl_pilot",
         baseline_path=baseline,
         baseline_sha256=baseline_sha256,
         eval_stage_override=eval_stage,

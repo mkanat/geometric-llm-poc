@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from typing import TYPE_CHECKING, cast
 
-lazy import pytest
+import pytest
 
 from aro.data.chat_format import ChatConversation, ChatTurn, ToolCall, ToolDeclaration
 from aro.data.posttrain_quality import content_sha256, sft_rejection
@@ -20,7 +20,7 @@ from aro.data.posttrain_tasks import (
 
 if TYPE_CHECKING:
     from aro.data.chat_format import JsonValue
-    from aro.data.posttrain_tasks import VerifiedIFCategory
+    from aro.data.posttrain_tasks import TaskSplit, VerifiedIFCategory
 
 
 def _chat(prompt: str, answer: str, *, system: str = "") -> ChatConversation:
@@ -189,6 +189,26 @@ def test_short_rewrites_preserve_quantities_and_reject_omissions() -> None:
                 task, answer.replace("146 ms", "100 ms")
             )[0]
     assert seen.issuperset({1, 2, 3, 4, 5, 6})
+
+
+@pytest.mark.parametrize("split", ["train", "dev", "locked"])
+def test_chat_quantities_stay_attached_to_their_units(split: TaskSplit) -> None:
+    for seed in range(100):
+        task = make_compositional_chat(seed, split=split)
+        assert task.reference_conversation
+        answer = task.reference_conversation.turns[-1].content
+        count = re.search(r"Units? count is (\d+)", answer)
+        delay = re.search(r"[Ll]atency is (\d+) ms", answer)
+        if count and delay and count[1] != delay[1]:
+            break
+    else:
+        pytest.fail("No rewrite with two distinct quantities")
+    paraphrase = answer.replace(count[0], f"{count[1]} units").replace(delay[0], f"{delay[1]} milliseconds")
+    assert verify_compositional_chat(task, paraphrase)[0]
+    swapped = answer.replace(count[0], f"{delay[1]} units").replace(delay[0], f"{count[1]} milliseconds")
+    assert not verify_compositional_chat(task, swapped)[0]
+    wrong_duration = answer.replace(delay[0], f"Latency is {delay[1]} seconds")
+    assert not verify_compositional_chat(task, wrong_duration)[0]
 
 
 def test_requested_focus_is_demonstrated_in_the_response() -> None:

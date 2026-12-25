@@ -1024,6 +1024,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             opt,
             dev=dev,
             expected_stage="rl",
+            expected_input_sha256=cfg.input_sha256 or None,
             expected_lineage_sha256=cfg.lineage_sha256 or None,
             expected_parent_sha256=cfg.parent_sha256 or None,
             rank=ctx.rank,
@@ -1341,7 +1342,8 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             barrier(ctx)
             if last_good_boundary.is_file():
                 restored = resume_boundary(
-                    last_good_boundary, model, opt, dev=dev, expected_stage="rl", rank=ctx.rank
+                    last_good_boundary, model, opt, dev=dev, expected_stage="rl", rank=ctx.rank,
+                    expected_input_sha256=cfg.input_sha256 or None,
                 )
                 fork_snap = replace(restored, lr_scale=fork_scale)
                 restored_rng = _gather_per_rank_rng(ctx, dev)

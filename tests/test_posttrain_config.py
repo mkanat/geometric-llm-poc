@@ -87,6 +87,12 @@ def _make_8k_ext_spec(**overrides: object) -> PostTrainSpec:
     return replace(base, **overrides)  # type: ignore[arg-type]
 
 
+def test_reference_report_requires_checkpoint_identity() -> None:
+    with pytest.raises(ValueError, match="eval_reference_sha256"):
+        _ = _make_8k_ext_spec(eval_reference_report_path="reference.json")
+    _ = _make_8k_ext_spec(eval_reference_report_path="reference.json", eval_reference_sha256="a" * 64)
+
+
 def test_checked_in_configs_load_validate_and_admit() -> None:
     """Checked-in `configs/posttrain/*.json` files parse cleanly, match invariants, and admit."""
     loaded = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH)

@@ -2822,59 +2822,56 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
     assert float(str(ref_delta_rc["delta"])) == pytest.approx(0.0)
 
     # 3. Passing `reference_report_path` compares against that frozen reference report and populates `reference_primary_delta`.
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, out2 = posttrain_worker.run_worker_payload(
-        {
-            "stage": "eval",
-            "eval_stage": "sft",
-            "eval_panel": "dev",
-            "eval_cases_per_domain": 1,
-            "eval_max_new_tokens": 4,
-            "parent_checkpoint": str(ckpt_p),
-            "parent_sha256": ckpt_sha,
-            "baseline_checkpoint": str(ckpt_p),
-            "baseline_sha256": ckpt_sha,
-            "reference_report_path": str(out1["baseline_report_path"]),
-            "tokenizer_path": str(tok_path),
-            "bootstrap_resamples": 100,
-            "sandbox_backend": "subprocess",
-            "attempt_relpath": "att_ref_compare",
-            "enforce_c8_contract": False,
-        },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
-    )
+    ref_payload: dict[str, object] = {
+        "stage": "eval",
+        "eval_stage": "sft",
+        "eval_panel": "dev",
+        "eval_cases_per_domain": 1,
+        "eval_max_new_tokens": 4,
+        "parent_checkpoint": str(ckpt_p),
+        "parent_sha256": ckpt_sha,
+        "baseline_checkpoint": str(ckpt_p),
+        "baseline_sha256": ckpt_sha,
+        "reference_report_path": str(out1["baseline_report_path"]),
+        "tokenizer_path": str(tok_path),
+        "bootstrap_resamples": 100,
+        "sandbox_backend": "subprocess",
+        "attempt_relpath": "att_ref_compare",
+        "enforce_c8_contract": False,
+        "reference_sha256": ckpt_sha,
+    }
+
+    def run_with_report(**overrides: object) -> dict[str, object]:
+        monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+        _, result = posttrain_worker.run_worker_payload(
+            {**ref_payload, **overrides}, data_root=tmp_path, output_root=tmp_path, device_type="cpu"
+        )
+        return result
+
+    out2 = run_with_report()
     promo2 = cast("dict[str, object]", out2["promotion"])
     assert out2["promoted"] is False
     ref_delta2 = cast("dict[str, object]", promo2["reference_primary_delta"])
     assert float(str(ref_delta2["delta"])) == pytest.approx(0.0)
 
-    # 4. Missing `reference_report_path` fails closed with ValueError.
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+    # A matching wrapper cannot vouch for a different checkpoint in the scored report.
+    wrapped = tmp_path / "wrapped.json"
+    _ = wrapped.write_text(json.dumps(out1), encoding="utf-8")
+    _ = run_with_report(reference_report_path=str(wrapped), attempt_relpath="att_wrapped")
+    with pytest.raises(ValueError, match="reference_sha256"):
+        _ = run_with_report(reference_sha256=None, attempt_relpath="att_unpinned")
+    with pytest.raises(ValueError, match="checkpoint_sha256"):
+        _ = run_with_report(reference_sha256="b" * 64, attempt_relpath="att_wrong_sha")
+    with pytest.raises(ValueError, match="same frozen panel"):
+        _ = run_with_report(eval_max_new_tokens=5, attempt_relpath="att_wrong_budget")
+    inner = cast("dict[str, object]", out1["report"])
+    _ = wrapped.write_text(
+        json.dumps({**out1, "report": {**inner, "checkpoint_sha256": "b" * 64}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="checkpoint_sha256"):
+        _ = run_with_report(reference_report_path=str(wrapped), attempt_relpath="att_wrong_nested_sha")
     with pytest.raises(ValueError, match="Missing required reference_report_path"):
-        _ = posttrain_worker.run_worker_payload(
-            {
-                "stage": "eval",
-                "eval_stage": "sft",
-                "eval_panel": "dev",
-                "eval_cases_per_domain": 1,
-                "eval_max_new_tokens": 4,
-                "parent_checkpoint": str(ckpt_p),
-                "parent_sha256": ckpt_sha,
-                "baseline_checkpoint": str(ckpt_p),
-                "baseline_sha256": ckpt_sha,
-                "reference_report_path": "does_not_exist.json",
-                "tokenizer_path": str(tok_path),
-                "bootstrap_resamples": 100,
-                "sandbox_backend": "subprocess",
-                "attempt_relpath": "att_ref_missing",
-                "enforce_c8_contract": False,
-            },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
-        )
+        _ = run_with_report(reference_report_path="does_not_exist.json", attempt_relpath="att_ref_missing")
 
 
 def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0915

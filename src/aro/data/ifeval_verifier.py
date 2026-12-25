@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -71,7 +72,7 @@ def count_sentences(text: str) -> int:
     return max(1, len(parts))
 
 
-def _detect_language_match(text: str, lang: str) -> bool:  # noqa: PLR0911
+def _detect_language_match(text: str, lang: str, *, historical: bool = False) -> bool:  # noqa: PLR0911
     """Deterministic script + function-word language matcher for all 21 IFEval non-English languages + English."""
     target = lang.strip().lower()
     stripped = text.strip()
@@ -97,13 +98,23 @@ def _detect_language_match(text: str, lang: str) -> bool:  # noqa: PLR0911
             return len(words & _RU_MARKERS) >= len(words & _BG_MARKERS)
         return True
 
+    if target == "vi" and not historical:
+        stripped = unicodedata.normalize("NFC", stripped)
     words = [m.group(0).lower() for m in WORD_RE.finditer(stripped)]
     if not words:
         return False
     if target == "vi":
-        has_vi_diacritics = any(ord(ch) > 0x0100 for ch in stripped if ch.isalpha())
         hits = sum(1 for w in words if w in _LATIN_LANG_MARKERS["vi"])
-        return has_vi_diacritics or hits >= 2
+        if historical:
+            return hits >= 2 or any(ord(ch) > 0x0100 for ch in stripped if ch.isalpha())
+        # U+1EA0 through U+1EF9 are Vietnamese vowels with tone marks.
+        letters = [ch for ch in stripped.lower() if ch.isalpha()]
+        if not letters or any(not unicodedata.name(ch, "").startswith("LATIN ") for ch in letters):
+            return False
+        hits += sum(1 for w in words if w in {"xin", "chào", "cảm", "ơn"})
+        if sum(1 for w in words if w in _LATIN_LANG_MARKERS["en"]) > hits:
+            return False
+        return hits >= 2 or any(ch in "ăđơư" or "\u1ea0" <= ch <= "\u1ef9" for ch in letters)
     if target in _LATIN_LANG_MARKERS:
         target_hits = sum(1 for w in words if w in _LATIN_LANG_MARKERS[target])
         en_hits = sum(1 for w in words if w in _LATIN_LANG_MARKERS["en"])
@@ -114,7 +125,7 @@ def _detect_language_match(text: str, lang: str) -> bool:  # noqa: PLR0911
 
 
 def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
-    response: str, instruction_id: str, kwargs: Mapping[str, object]
+    response: str, instruction_id: str, kwargs: Mapping[str, object], *, historical: bool = False
 ) -> bool:
     """Verify one official Google IFEval instruction deterministically."""
     text = response.strip()
@@ -213,7 +224,7 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         )
 
     if instruction_id == "language:response_language":
-        return _detect_language_match(response, str(kwargs.get("language", "en")))
+        return _detect_language_match(response, str(kwargs.get("language", "en")), historical=historical)
 
     if instruction_id == "length_constraints:nth_paragraph_first_word":
         num_p = int(str(kwargs.get("num_paragraphs", 1)))

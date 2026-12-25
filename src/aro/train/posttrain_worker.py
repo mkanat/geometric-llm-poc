@@ -2600,6 +2600,19 @@ def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
     )
 
 
+def _load_reference_report(path: Path, expected_sha: object) -> StageEvalReport:
+    """Bind the scored report to the requested checkpoint before running a comparison."""
+    if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise ValueError("reference_report_path requires a valid reference_sha256")
+    if not path.is_file():
+        raise ValueError(f"Missing required reference_report_path at {path}")
+    raw = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
+    report = cast("dict[str, object]", raw.get("report", raw))
+    if report.get("checkpoint_sha256") != expected_sha or raw.get("checkpoint_sha256", expected_sha) != expected_sha:
+        raise ValueError(f"Reference report checkpoint_sha256 does not match reference_sha256 at {path}")
+    return _stage_eval_report_from_dict(report)
+
+
 def _rate_bucket(cases: Sequence[EvalCaseResult]) -> dict[str, object]:
     total = len(cases)
     passed = sum(1 for c in cases if c.passed)
@@ -2876,6 +2889,14 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         require_locked_corpus=require_locked_evidence,
     )
     panel_sha = panel.sha256()
+    ref_rep_raw = payload.get("reference_report_path")
+    ref_report = None
+    if ref_rep_raw and payload.get("baseline_checkpoint"):
+        ref_report = _load_reference_report(
+            _resolve_path(str(ref_rep_raw), output_root), payload.get("reference_sha256")
+        )
+        if ref_report.panel_sha256 != panel_sha:
+            raise ValueError("Reference and child reports must come from the exact same frozen panel")
     pub_cache_dir = (
         _resolve_path(str(payload["public_eval_cache_dir"]), data_root)
         if payload.get("public_eval_cache_dir")
@@ -3168,8 +3189,6 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 _ = atomic_write_json(attempt_dir / "eval_report.json", out)
             return out
 
-        ref_report: StageEvalReport | None = None
-        ref_rep_raw = payload.get("reference_report_path")
         ref_ckpt_raw = payload.get("reference_checkpoint")
         if not ref_rep_raw and ref_ckpt_raw:
             ref_report, ref_cache_hit, ref_trunc = _eval_or_load_cached_checkpoint_report(
@@ -3202,18 +3221,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     )
             elif bool(payload.get("is_initial_base_comparison")):
                 orig_base_report = parent_report
-            if ref_rep_raw:
-                ref_p = _resolve_path(str(ref_rep_raw), output_root)
-                if not ref_p.is_file():
-                    raise ValueError(f"Missing required reference_report_path at {ref_p}")
-                raw_ref = cast("dict[str, object]", json.loads(ref_p.read_text(encoding="utf-8")))
-                ref_payload = (
-                    cast("dict[str, object]", raw_ref["report"])
-                    if isinstance(raw_ref.get("report"), dict)
-                    else raw_ref
-                )
-                ref_report = _stage_eval_report_from_dict(ref_payload)
-            elif ref_report is not None:
+            if ref_report is not None and not ref_rep_raw:
                 ref_rep_file = attempt_dir / "reference_report.json"
                 _ = atomic_write_json(ref_rep_file, asdict(ref_report))
                 out["reference_report_path"] = str(ref_rep_file)

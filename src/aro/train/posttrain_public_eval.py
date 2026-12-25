@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 type JsonObject = dict[str, object]
 type Gsm8kExtractionSource = Literal["boxed", "hashes", "fallback", "none"]
 
-PUBLIC_EVAL_SCORER_VERSION = "v3"
+PUBLIC_EVAL_SCORER_VERSION = "v4"
 PUBLIC_GATE_EXPECTED_COUNTS: dict[str, int] = {
     "ifeval": 541,
     "gsm8k": 1319,
@@ -81,7 +81,7 @@ _ARITY_MISMATCH_RE = re.compile(
     re.IGNORECASE,
 )
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
-_BOXED_RE = re.compile(r"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}")
+_BOXED_RE = re.compile(r"\\boxed\s*\{([^{}]*)\}")
 _HASH_ANS_RE = re.compile(r"####\s*([^\n]+)")
 _NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 _STRICT_DECIMAL_RE = re.compile(r"^[-+]?\d+(?:\.\d+)?$")
@@ -123,7 +123,7 @@ def score_ifeval_item_v1_historical(
 ) -> tuple[bool, list[bool]]:
     """Compute legacy v1 strict IFEval score (without the v2 nonempty-response gate) for delta tracking."""
     v1_insts = [
-        check_ifeval_instruction(response, iid, kw)
+        check_ifeval_instruction(response, iid, kw, historical=True)
         for iid, kw in zip(instruction_id_list, kwargs_list, strict=True)
     ]
     return all(v1_insts), v1_insts
@@ -179,28 +179,34 @@ def extract_gsm8k_answer_with_source(
     response: str,
 ) -> tuple[Decimal | None, Gsm8kExtractionSource]:
     r"""Extract numeric answer and provenance (`boxed`, `hashes`, `fallback`, or `none`)."""
-    boxed = [m.group(1) for m in _BOXED_RE.finditer(response)]
-    if boxed:
-        nums = [m.group(0) for m in _NUM_RE.finditer(boxed[-1])]
-        if nums:
-            return _parse_decimal(nums[-1]), "boxed"
-    hash_m = [m.group(1) for m in _HASH_ANS_RE.finditer(response)]
-    if hash_m:
-        nums = [m.group(0) for m in _NUM_RE.finditer(hash_m[-1])]
-        if nums:
-            return _parse_decimal(nums[-1]), "hashes"
-    nums = [m.group(0) for m in _NUM_RE.finditer(response)]
-    if nums:
-        return _parse_decimal(nums[-1]), "fallback"
-    return None, "none"
+    # An explicit answer is authoritative. Never rescue a malformed one with a
+    # number from the reasoning, an earlier box, or a fraction denominator.
+    if r"\boxed" in response:
+        value = extract_gsm8k_strict_boxed(response)
+        return (value, "boxed") if value is not None else (None, "none")
+    if "####" in response:
+        payload = response.rpartition("####")[2].strip().partition("\n")[0]
+        value = _parse_full_decimal(payload)
+        return (value, "hashes") if value is not None else (None, "none")
+    numbers = list(_NUM_RE.finditer(response))
+    if not numbers:
+        return None, "none"
+    last = numbers[-1]
+    prefix = response[: last.start()].rstrip()
+    if prefix.endswith("/") or re.search(r"\\[dt]?frac\s*\{[^{}]*\}\s*\{$", prefix):
+        return None, "none"
+    return _parse_decimal(last.group()), "fallback"
 
 
 def extract_gsm8k_strict_boxed(response: str) -> Decimal | None:
     r"""Extract a full signed decimal from the last `\boxed{...}` payload, rejecting partial parses."""
-    boxed = [m.group(1) for m in _BOXED_RE.finditer(response)]
-    if not boxed:
-        return None
-    cleaned = boxed[-1].strip()
+    start = response.rfind(r"\boxed")
+    match = _BOXED_RE.match(response, start) if start >= 0 else None
+    return _parse_full_decimal(match.group(1)) if match else None
+
+
+def _parse_full_decimal(payload: str) -> Decimal | None:
+    cleaned = payload.strip()
     if cleaned.endswith("."):
         cleaned = cleaned[:-1].strip()
     if cleaned.endswith("%"):
@@ -658,7 +664,7 @@ def _eval_ifeval_task(  # noqa: PLR0913, PLR0914
         iids = [str(x) for x in cast("Sequence[object]", row["instruction_id_list"])]
         kws = [cast("Mapping[str, object]", x) for x in cast("Sequence[object]", row["kwargs"])]
         sp, si, lp, li = score_ifeval_item(parsed.content, iids, kws)
-        v1_sp = sp if has_text else score_ifeval_item_v1_historical(parsed.content, iids, kws)[0]
+        v1_sp = score_ifeval_item_v1_historical(parsed.content, iids, kws)[0]
         s_prompt_ok += int(sp)
         l_prompt_ok += int(lp)
         v1_s_prompt_ok += int(v1_sp)
@@ -762,6 +768,8 @@ def _eval_gsm8k_task(  # noqa: PLR0913, PLR0914
                 parsed_stop=parsed.stop_reason,
                 has_tool_calls=bool(parsed.tool_calls),
             )
+            if reason == "no_visible_number" and _NUM_RE.search(parsed.content):
+                reason = "invalid_numeric_answer"
             key = f"{stop_r}/{reason}"
             failed_by_reason[key] = failed_by_reason.get(key, 0) + 1
             ok = False

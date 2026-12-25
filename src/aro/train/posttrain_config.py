@@ -639,6 +639,8 @@ class PostTrainSpec:
             )
         if self.eval_reference_checkpoint is not None and self.eval_reference_sha256 is None:
             raise ValueError("eval_reference_checkpoint requires explicit eval_reference_sha256")
+        if self.eval_reference_report_path is not None and self.eval_reference_sha256 is None:
+            raise ValueError("eval_reference_report_path requires explicit eval_reference_sha256")
 
     def __post_init__(self) -> None:
         """Validate all post-training stage counts, divisibility, and budget invariants."""

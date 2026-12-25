@@ -309,9 +309,37 @@ def test_gsm8k_humaneval_mbpp_verifiers_and_cache_integrity(tmp_path: Path) -> N
         _ = load_verified_posttrain_suite(tmp_path, "gsm8k")
 
 
+def test_vietnamese_language_requires_linguistic_evidence() -> None:
+    ids = ["language:response_language"]
+    kwargs = [{"language": "vi"}]
+    for wrong in ("Vietnamese: 我们没有自己的流程。", "Привет мир", "Bonjour à tous", "This is the word Việt"):
+        assert score_ifeval_item(wrong, ids, kwargs) == (False, [False], False, [False])
+    assert score_ifeval_item_v1_historical("我们没有自己的流程。", ids, kwargs) == (True, [True])
+    for valid in ("Xin chào!", "Tie\u0302\u0301ng Vie\u0323\u0302t", "Được rồi."):
+        assert score_ifeval_item(valid, ids, kwargs) == (True, [True], True, [True])
+
+
+def test_gsm8k_rejects_partial_numeric_answers() -> None:
+    for response in (
+        r"\boxed{10/3}",
+        r"\boxed{1/5}",
+        r"\boxed{\frac{1}{2}}",
+        r"\boxed{2 + 3}",
+        r"\boxed{3} then \boxed{1/3",
+        r"\boxed{1,2}",
+        "#### 10/3",
+        "Answer: 1 / 5",
+        r"Answer: \frac{1}{2}",
+    ):
+        assert extract_gsm8k_answer_with_source(response) == (None, "none")
+    assert extract_gsm8k_answer_with_source(r"1/2 = \boxed{0.5}") == (Decimal("0.5"), "boxed")
+    assert extract_gsm8k_answer_with_source("1/5 = 0.2") == (Decimal("0.2"), "fallback")
+    assert extract_gsm8k_answer_with_source("#### $1,000.") == (Decimal(1000), "hashes")
+
+
 def test_gsm8k_strict_boxed_and_ifeval_v1_historical() -> None:
     r"""Strict boxed rejects partial expressions like `\boxed{1/2}`; historical v1 IFEval tracks empty-pass delta."""
-    assert extract_gsm8k_answer_with_source(r"\boxed{1/2}") == (Decimal(2), "boxed")
+    assert extract_gsm8k_answer_with_source(r"\boxed{1/2}") == (None, "none")
     assert extract_gsm8k_strict_boxed(r"\boxed{1/2}") is None
     assert extract_gsm8k_strict_boxed(r"\boxed{2 + 3}") is None
     assert extract_gsm8k_strict_boxed(r"\boxed{2 apples}") is None
@@ -714,17 +742,19 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
     assert int(str(ifev_preds[1]["visible_tokens"])) == 0
     assert ifev_preds[2]["tail_hit"] is True
 
-    # 2. GSM8K diagnostics (`\boxed{1/2}` with gold=2 counts in historical `acc` but NOT `clean_stop_boxed_acc`)
+    # 2. A fraction denominator cannot earn credit in either GSM8K metric.
     gsm = results["gsm8k"]
     assert gsm["scorer_version"] == PUBLIC_EVAL_SCORER_VERSION
-    assert gsm["acc"] == pytest.approx(4.0 / 5.0)
+    assert gsm["acc"] == pytest.approx(3.0 / 5.0)
     assert gsm["clean_stop_boxed_acc"] == pytest.approx(1.0 / 5.0)
-    assert gsm["extraction_source_counts"] == {"boxed": 2, "hashes": 1, "fallback": 1, "none": 1}
+    assert gsm["extraction_source_counts"] == {"boxed": 1, "hashes": 1, "fallback": 1, "none": 2}
+    assert gsm["extraction_fail_counts"] == {"im_end/no_visible_number": 1, "im_end/invalid_numeric_answer": 1}
     assert gsm["tail_hit_rate"] == pytest.approx(1.0 / 5.0)
     assert float(str(gsm["mean_hidden_tokens"])) > 0.0
     assert float(str(gsm["mean_visible_tokens"])) > 0.0
     gsm_preds = [p for p in preds if p["task"] == "gsm8k"]
-    assert gsm_preds[4]["passed"] is True
+    assert gsm_preds[4]["passed"] is False
+    assert gsm_preds[4]["pred"] is None
     assert gsm_preds[4]["clean_stop_boxed"] is False
     assert gsm_preds[4]["strict_boxed_pred"] is None
 
@@ -853,10 +883,10 @@ def test_evaluate_public_release_gate() -> None:
         "reasons": [],
     }
 
-    # Top-level report & checkpoint SHA binding rules (each isolated, including legacy v2 rejection).
+    # Top-level report & checkpoint SHA binding rules (each isolated, including legacy v3 rejection).
     _assert_rejected(_v5_target_report(), expected_sha="")
     _assert_rejected(_v5_target_report(), expected_sha="b" * 64)
-    for top_key, bad_val in (("ok", False), ("scorer_version", "v2"), ("max_examples", 20)):
+    for top_key, bad_val in (("ok", False), ("scorer_version", "v3"), ("max_examples", 20)):
         rep = _v5_target_report()
         rep[top_key] = bad_val
         _assert_rejected(rep)
@@ -873,7 +903,7 @@ def test_evaluate_public_release_gate() -> None:
         rep = _v5_target_report()
         del _results(rep)[suite_name]
         _assert_rejected(rep)
-        for field, bad_val in (("n", 20), ("scorer_version", "v2")):
+        for field, bad_val in (("n", 20), ("scorer_version", "v3")):
             rep = _v5_target_report()
             _results(rep)[suite_name][field] = bad_val
             _assert_rejected(rep)

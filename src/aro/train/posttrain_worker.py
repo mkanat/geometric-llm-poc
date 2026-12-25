@@ -946,7 +946,7 @@ def _make_rl_task_batch(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 else:
                     cand = t_g
             elif kind == "python_tool":
-                t_py = make_python_tool_task(cur_seed, split="train")
+                t_py = make_python_tool_task(cur_seed, split="train", stratum_idx=occ)
                 if compute_max_new_tokens:
                     cand_prefix = render_generation_prefix(tok, t_py.prompt_turns)
                     prompt_len = len(cand_prefix) + 1
@@ -2006,15 +2006,21 @@ def _verify_eval_case(  # noqa: PLR0913
     sandbox_backend: SandboxBackend,
     world: ToolWorldState | None = None,
     tool_failed: bool = False,
+    tool_failure_reason: str | None = None,
 ) -> VerificationVerdict:
     parsed_any = parse_assistant_turn_ids(gen_ids, bt)
     valid_stop = parsed_any.stop_reason == "im_end"
-    if tool_failed:
+    if tool_failed or tool_failure_reason is not None:
+        reason = (
+            f"invalid_intermediate_tool_call:{tool_failure_reason}"
+            if tool_failure_reason
+            else "invalid_intermediate_tool_call"
+        )
         return VerificationVerdict(
             passed=False,
             score=0.0,
             valid_stop=valid_stop,
-            failure_reason="invalid_intermediate_tool_call",
+            failure_reason=reason,
         )
     if case.case_id in task_map:
         task_obj = task_map[case.case_id]
@@ -2705,6 +2711,11 @@ def _summarize_eval_domain_diagnostics(report: StageEvalReport) -> dict[str, obj
             **_rate_bucket(code_broad_cases),
             "failure_reasons": _failure_reason_counts(code_broad_cases),
         }
+    if py_tool_cases := by_dom.get("python_tool"):
+        out["python_tool"] = {
+            **_rate_bucket(py_tool_cases),
+            "failure_reasons": _failure_reason_counts(py_tool_cases),
+        }
     return out
 
 
@@ -2805,7 +2816,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     ) -> StageEvalReport:
         active_worlds: dict[str, ToolWorldState] = dict(world_map)
         active_py_calls: dict[str, set[str]] = {}
-        failed_tool_cases: set[str] = set()
+        failed_tool_reasons: dict[str, str] = {}
         tool_state_lock = threading.Lock()
         use_eval_compile = bool(payload.get("use_compile", dev.type == "cuda"))
 
@@ -2825,7 +2836,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 )
                 if err is None and (done or host_ids is None) and not used_ids:
                     with tool_state_lock:
-                        failed_tool_cases.add(case.case_id)
+                        failed_tool_reasons[case.case_id] = "missing_python_tool_call"
             else:
                 with tool_state_lock:
                     cur_w = active_worlds[case.case_id]
@@ -2836,7 +2847,10 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             if err is not None:
                 if not err.startswith("bad_stop:"):
                     with tool_state_lock:
-                        failed_tool_cases.add(case.case_id)
+                        # Keep exact `"invalid_intermediate_tool_call"` for warehouse `tools` because
+                        # `posttrain_eval.is_tools_chain_ok` checks exact membership; retain exact
+                        # `step_python_tool_turn` error detail for `python_tool` diagnostics.
+                        failed_tool_reasons[case.case_id] = err if case.domain == "python_tool" else ""
                 return None, True
             if done or host_ids is None:
                 return None, True
@@ -2845,7 +2859,7 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         def _verify(case: EvalCase, gen_ids: tuple[int, ...]) -> VerificationVerdict:
             with tool_state_lock:
                 cur_world = active_worlds.get(case.case_id)
-                tool_failed = case.case_id in failed_tool_cases
+                tool_err = failed_tool_reasons.get(case.case_id)
             return _verify_eval_case(
                 case,
                 gen_ids,
@@ -2854,7 +2868,8 @@ def _run_eval_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 bt=bt,
                 sandbox_backend=metered_backend,
                 world=cur_world,
-                tool_failed=tool_failed,
+                tool_failed=tool_err is not None,
+                tool_failure_reason=tool_err or None,
             )
 
         pub_details = {} if pub_details_out is None else pub_details_out

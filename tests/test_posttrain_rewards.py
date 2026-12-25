@@ -14,11 +14,16 @@ from tokenizers.trainers import BpeTrainer
 from aro.data.chat_format import (
     EOD_ID,
     IM_END_ID,
+    THINK_CLOSE_ID,
+    THINK_OPEN_ID,
     TOOL_CALL_CLOSE_ID,
     TOOL_CALL_OPEN_ID,
     V5_SPECIAL_TOKENS,
+    ChatConversation,
+    ChatTurn,
     ToolDeclaration,
     parse_assistant_turn_ids,
+    render_training_record,
 )
 from aro.train.posttrain_rewards import (
     compare_cases,
@@ -239,6 +244,59 @@ def test_verify_grounded_and_compare_cases() -> None:
     assert compare_cases([1, [2, 3], {"a": True}], [1, [2, 3], {"a": True}]).passed
     assert compare_cases([1], [1, 2]).failure_reason == "case_count_mismatch"
     assert compare_cases([1], [True]).failure_reason == "case_mismatch:0"
+
+
+def test_grounded_missing_abstention_with_think_roundtrip() -> None:
+    """Rendered-token round-trip accepts `<think>` + empty-evidence abstention and rejects non-empty evidence."""
+    tok, bt = _tiny_tok()
+    think_trace = (
+        "Target: Solstice, Boston.\n"
+        "Assignment: DOC-11. Units: DOC-19, 10.\n"
+        "Price: DOC-17, Meridian, Portland. Mismatch.\n"
+        "No active price for Solstice at Boston."
+    )
+
+    def _roundtrip(content: str) -> tuple[tuple[int, ...], str | None, str, str]:
+        conv = ChatConversation(
+            (
+                ChatTurn("user", "Compute total for Solstice at Boston."),
+                ChatTurn("assistant", content=content, think=think_trace),
+            )
+        )
+        rec = render_training_record(tok, conv)
+        start, end = rec.assistant_spans[-1]
+        asst_ids = rec.record.body_ids[start:end]
+        parsed = parse_assistant_turn_ids(asst_ids, bt)
+        return asst_ids, parsed.think, parsed.content, parsed.stop_reason
+
+    ok_ids, ok_think, ok_content, ok_stop = _roundtrip('{"answer":"INSUFFICIENT_EVIDENCE","evidence_ids":[]}')
+    assert ok_ids[0] == THINK_OPEN_ID
+    assert THINK_CLOSE_ID in ok_ids
+    assert ok_ids[-1] == IM_END_ID
+    assert ok_stop == "im_end"
+    assert ok_think == think_trace
+    ok_verdict = verify_grounded(
+        ok_content,
+        expected_answer="INSUFFICIENT_EVIDENCE",
+        expected_evidence_ids=[],
+        insufficient=True,
+    )
+    assert ok_verdict.passed is True
+    assert ok_verdict.reward == pytest.approx(1.0)
+    assert ok_verdict.failure_reason is None
+
+    _, bad_think, bad_content, bad_stop = _roundtrip('{"answer":"INSUFFICIENT_EVIDENCE","evidence_ids":["DOC-11"]}')
+    assert bad_stop == "im_end"
+    assert bad_think == think_trace
+    bad_verdict = verify_grounded(
+        bad_content,
+        expected_answer="INSUFFICIENT_EVIDENCE",
+        expected_evidence_ids=[],
+        insufficient=True,
+    )
+    assert bad_verdict.passed is False
+    assert bad_verdict.reward == pytest.approx(0.0)
+    assert bad_verdict.failure_reason == "failed_abstention"
 
 
 def test_verify_math_answer_format_and_delimiters() -> None:
@@ -630,10 +688,13 @@ def test_primitive_math_word_problems_grounded_and_tool_world_traces() -> None: 
         assert gt.max_new_tokens == 384
         assert gt.reference_conversation is not None
         g_turn = gt.reference_conversation.turns[-1]
+        assert g_turn.think is not None
+        assert "Target:" in g_turn.think
         if var == "missing":
-            assert g_turn.think is None
+            assert "Mismatch." in g_turn.think
+            assert "No active price" in g_turn.think
         else:
-            assert g_turn.think is not None
+            assert "Match." in g_turn.think
             assert _assert_trace_equalities_valid(g_turn.think) >= 1
         assert verify_grounded(
             g_turn.content,

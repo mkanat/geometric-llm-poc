@@ -3,7 +3,7 @@
 Lives inside `aro.train` so Modal GPU images mounting `aro` always ship both the broker and the
 standalone child runner source without relying on external `tools/` mounts. Security isolation relies
 on fresh disposable networkless `nobody` containers (`block_network=True`, hard 1 CPU / 512 MiB
-limits, no secrets/mounts/ports/GPU, 3s wall / 10s outer TTL, 64 KiB output cap) and keeping private
+limits, no secrets/mounts/ports/GPU, 3s wall / 30s outer TTL, 64 KiB output cap) and keeping private
 expected outputs strictly broker-side. The child redirects candidate stdout/stderr into `cap_fd` and
 emits a startup handshake line so startup/interpreter infrastructure failures (such as exit 127) are
 classified as `infra_error=True` rather than candidate failures (not cryptographic authentication
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 MAX_STREAM_BYTES = 65_536
 WALL_TIMEOUT_SECONDS = 3.0
-SANDBOX_OUTER_TTL_SECONDS = 10
+SANDBOX_OUTER_TTL_SECONDS = 30
 HANDSHAKE_PREFIX = "ARO_HANDSHAKE:"
 CHILD_RUNNER_PATH = Path(__file__).with_name("posttrain_child.py")
 CHILD_RUNNER_SOURCE = CHILD_RUNNER_PATH.read_text(encoding="utf-8")
@@ -114,8 +114,10 @@ class SubprocessSandboxBackend:
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        # Child enforces `timeout_s` via SIGALRM; give outer kill-switch startup headroom.
+        outer_timeout_s = timeout_s + 2.0
         try:
-            stdout, stderr = proc.communicate(input=payload_bytes, timeout=timeout_s)
+            stdout, stderr = proc.communicate(input=payload_bytes, timeout=outer_timeout_s)
             return SandboxRawResult(
                 exit_code=int(proc.returncode),
                 stdout=stdout[: MAX_STREAM_BYTES + 256],
@@ -224,8 +226,8 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
     def _exec_in_sandbox(
         self, sb: modal.Sandbox, payload_bytes: bytes, timeout_s: float
     ) -> SandboxRawResult:
-        # Child enforces `timeout_s` via SIGALRM; add 2s headroom for Modal `su` + Python startup handshake.
-        exec_timeout = max(5, min(SANDBOX_OUTER_TTL_SECONDS, math.ceil(timeout_s) + 2))
+        # Child enforces `timeout_s` via SIGALRM; add 9s headroom (min 12s) for Modal `su` + Python startup handshake.
+        exec_timeout = max(12, min(SANDBOX_OUTER_TTL_SECONDS, math.ceil(timeout_s) + 9))
         proc = sb.exec(*build_modal_exec_command(self._child_src), timeout=exec_timeout, text=False)
         proc.stdin.write(payload_bytes)
         proc.stdin.write_eof()
@@ -281,7 +283,10 @@ def _run_child_receipt(  # noqa: PLR0911
     """Execute one child request and validate the startup handshake, limits, exit status, and JSON receipt."""
     nonce = secrets.token_hex(16)
     handshake_line = f"{HANDSHAKE_PREFIX}{nonce}\n".encode()
-    req_bytes = json.dumps({**req_payload, "nonce": nonce}, allow_nan=False).encode("utf-8")
+    req_bytes = json.dumps(
+        {**req_payload, "nonce": nonce, "timeout_s": float(timeout_s)},
+        allow_nan=False,
+    ).encode("utf-8")
     raw = backend.run(req_bytes, timeout_s=timeout_s)
     if raw.infra_error is not None:
         return None, "infra_error", raw.infra_error, True

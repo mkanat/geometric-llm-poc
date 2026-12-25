@@ -3389,7 +3389,7 @@ def test_round3_string_transform_buggy_always_raises_type_error() -> None:
     assert saw_two_fail
 
 
-def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
+def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:  # noqa: PLR0914, PLR0915
     """Only explicitly requested math traces are hidden. Structured JSON tasks retain separate work."""
     from aro.data.posttrain_tasks import (  # noqa: PLC0415
         make_grounded,
@@ -3473,7 +3473,10 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:
     g_miss = make_grounded(300, tok, 256, variant="missing", split="train")
     g_norm = make_grounded(300, tok, 256, variant="normal", split="train")
     assert g_miss.reference_conversation is not None
-    assert g_miss.reference_conversation.turns[-1].think is None
+    miss_think = g_miss.reference_conversation.turns[-1].think
+    assert miss_think is not None
+    assert "Mismatch." in miss_think
+    assert "No active price for " in miss_think
     assert g_miss.prompt_turns[0].content.count("[DOC-") == g_norm.prompt_turns[0].content.count("[DOC-")
 
 
@@ -3870,8 +3873,9 @@ def test_v5_hf_cache_split_check_and_local_deficit_allocation(  # noqa: PLR0914,
         alloc_stats_out=alloc_stats,
     )
     assert chat_tok >= 10_000
-    assert {r.source for r in chat_rows} == {"local_chat", "local_if"}
+    assert {r.source for r in chat_rows} == {"local_chat", "local_format_chat", "local_if"}
     chat_strata = cast("dict[str, int]", cast("dict[str, object]", alloc_stats["chat"])["strata_tokens"])
+    assert chat_strata["format_only_chat"] > 0
     assert all(chat_strata[f"if:{cat}"] > 0 for cat, _ in mbp._VERIFIED_IF_STRATA)  # pyright: ignore[reportPrivateUsage]
 
     math_rows, math_tok = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
@@ -4658,7 +4662,7 @@ def test_codex_v5_p1_5_grounded_record_cap_and_no_silent_cross_bucket_rollover( 
     _, _ = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
         tok,
         domain="chat",
-        target_scored_tokens=6_000,
+        target_scored_tokens=10_000,
         seed=42,
         max_bucket=2048,
         use_long=False,
@@ -4681,7 +4685,7 @@ def test_codex_v5_p1_5_grounded_record_cap_and_no_silent_cross_bucket_rollover( 
         _ = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
             tok,
             domain="chat",
-            target_scored_tokens=6_000,
+            target_scored_tokens=10_000,
             seed=42,
             max_bucket=2048,
             use_long=False,
@@ -5038,3 +5042,297 @@ def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_s
             target_scored_req=None,
             quarantine_stats={"openmathinstruct2": {"scored_tokens": 500, "gsm_derived_token_share": 0.50}},
         )
+
+
+def test_v5_pilot1_codex_data_fixes() -> None:  # noqa: PLR0912, PLR0914, PLR0915
+    """Verify all 5 Codex Pilot #1 fixes: symmetric grounding, prefix comp_chat, format_only_chat, math L2, broad_code & pytool."""
+    import contextlib  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    import json  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    from collections import Counter  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+    from aro.data.posttrain_tasks import (  # noqa: PLC0415
+        make_format_only_chat,
+        make_python_tool_task,
+    )
+    from aro.train.posttrain_rewards import verify_grounded  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    bt = _byte_table(tok)
+    data_cfg = _default_data_cfg()
+
+    # 1. P0.1: Symmetric grounded evidence-check traces + rendered round-trip verify_grounded + missing_token_share.
+    for g_var in ("normal", "swapped", "reordered", "missing"):
+        g_task = make_grounded(77, tok, 256, variant=g_var, split="train")
+        assert g_task.reference_conversation is not None
+        asst = g_task.reference_conversation.turns[-1]
+        assert asst.think is not None
+        lines = asst.think.splitlines()
+        assert lines[0].startswith("Target: ")
+        assert lines[1].startswith("Assignment: DOC-")
+        assert ". Units: DOC-" in lines[1]
+        assert lines[2].startswith("Price: DOC-")
+        prompt_text = g_task.prompt_turns[0].content
+        doc_map = {
+            m.group(1): m.group(2)
+            for m in re.finditer(r"\[(DOC-\d+)\] ([^\n]+)", prompt_text)
+        }
+        assign_m = re.search(r"Assignment: (DOC-\d+)\. Units: (DOC-\d+), (\d+)\.", lines[1])
+        price_m = re.search(r"Price: (DOC-\d+), ", lines[2])
+        assert assign_m is not None
+        assert price_m is not None
+        assert "is assigned to lead" in doc_map[assign_m.group(1)]
+        assert f"authorized {assign_m.group(3)} units" in doc_map[assign_m.group(2)]
+        assert "Current unit cost for Project" in doc_map[price_m.group(1)]
+        if g_var == "missing":
+            assert lines[2].endswith(" Mismatch.")
+            assert lines[3].startswith("No active price for ")
+            assert json.loads(asst.content) == {"answer": "INSUFFICIENT_EVIDENCE", "evidence_ids": []}
+        else:
+            assert lines[2].endswith(" Match.")
+            assert f"= {g_task.private_key['answer']}." in asst.think
+
+        # Rendered-token round-trip through parse_assistant_turn_ids -> verify_grounded.
+        rec = render_training_record(tok, g_task.reference_conversation)
+        s_i, e_i = rec.assistant_spans[-1]
+        parsed = parse_assistant_turn_ids(rec.record.body_ids[s_i:e_i], bt)
+        assert parsed.stop_reason == "im_end"
+        assert parsed.think == asst.think
+        outcome = verify_grounded(
+            parsed.content,
+            expected_answer=g_task.private_key["answer"],
+            expected_evidence_ids=[str(x) for x in cast("list[object]", g_task.private_key["evidence_ids"])],
+            insufficient=bool(g_task.private_key["insufficient"]),
+        )
+        assert outcome.passed, f"Grounded round-trip failed for {g_var}: {outcome.failure_reason}"
+
+    bad_abst = verify_grounded(
+        '{"answer":"INSUFFICIENT_EVIDENCE","evidence_ids":["DOC-10"]}',
+        expected_answer="INSUFFICIENT_EVIDENCE",
+        expected_evidence_ids=[],
+        insufficient=True,
+    )
+    assert not bad_abst.passed
+    assert bad_abst.failure_reason == "failed_abstention"
+
+    grd_stats: dict[str, object] = {}
+    _, _ = mbp._build_local_allocated_rows(  # pyright: ignore[reportPrivateUsage]
+        tok,
+        domain="grounded",
+        target_scored_tokens=6_000,
+        seed=42,
+        max_bucket=2048,
+        use_long=False,
+        firewall=None,
+        excluded_fingerprints=frozenset(),
+        seen_sft_fps=set(),
+        data_cfg=data_cfg,
+        alloc_stats_out=grd_stats,
+        fail_on_stratum_exhaustion=True,
+    )
+    g_info = cast("dict[str, object]", grd_stats["grounded"])
+    assert "missing_record_share" in g_info
+    assert "missing_token_share" in g_info
+    assert float(str(g_info["missing_token_share"])) > 0.08
+    # Local grounded preference pairs survive matching think-mode validation for BOTH missing & answerable variants!
+    g_pairs = [
+        mbp._make_local_pref_candidate("grounded", idx, seed=42, tok=tok, pref_slot_len=2048)  # pyright: ignore[reportPrivateUsage]
+        for idx in range(8)
+    ]
+    assert all(p is not None for p in g_pairs)
+
+    # 2. P0.2: Deterministic prefix fact selection for underspecified train compositional chat lists & paragraphs.
+    checked_prefix_fams: set[str] = set()
+    for s in range(120):
+        t = make_compositional_chat(seed=500 + s, split="train")
+        fam = str(t.private_key["family"])
+        assert t.reference_conversation is not None
+        golden = t.reference_conversation.turns[-1].content
+        ok, err = verify_compositional_chat(t, golden)
+        assert ok, f"comp_chat train failed: {err}"
+        if fam in {"train_header_bullets", "train_header_numbered", "train_bare_bullets", "train_single_para_2_3"}:
+            checked_prefix_fams.add(fam)
+            facts_lines = t.prompt_turns[0].content.split("\n\n", 1)[0].splitlines()
+            subj = facts_lines[1].split(": ", 1)[1]
+            owner = facts_lines[2].split(": ", 1)[1]
+            zone = facts_lines[3].split(": ", 1)[1]
+            units_s = facts_lines[4].split(": ", 1)[1]
+            lat_s = facts_lines[5].split(": ", 1)[1]
+            status = facts_lines[6].split(": ", 1)[1]
+            expected_clauses = [
+                f"Subject {subj} has status {status}",
+                f"Owner is {owner}",
+                f"Zone is {zone}",
+                f"Units count is {units_s}",
+                f"Latency is {lat_s}",
+            ]
+            c = cast("dict[str, object]", t.private_key["constraints"])
+            if fam == "train_single_para_2_3":
+                n_s = int(str(c["exact_sentences"]))
+                assert golden == " ".join(f"{cl}." for cl in expected_clauses[:n_s])
+            else:
+                start_l = int(str(c["list_start_line"]))
+                n_it = int(str(c["list_count"]))
+                body = golden.splitlines()[start_l:]
+                assert len(body) == n_it
+                for idx, (ln, cl) in enumerate(zip(body, expected_clauses[:n_it], strict=True)):
+                    assert ln.endswith(cl), f"fam={fam} line {idx}: {ln!r} did not end with {cl!r}"
+    assert checked_prefix_fams == {
+        "train_header_bullets",
+        "train_header_numbered",
+        "train_bare_bullets",
+        "train_single_para_2_3",
+    }
+
+    # 3. P0.3: Short format-only chat family (no Facts, counts 1..5, diverse markers/headers, anti-leakage) + 20/10/70 chat strata.
+    fc_counts: Counter[int] = Counter()
+    fc_markers: Counter[str] = Counter()
+    fc_has_hdr: set[bool] = set()
+    for s in range(300):
+        ft = make_format_only_chat(s, split="train")
+        assert ft.domain == "chat"
+        assert ft.reference_conversation is not None
+        pr = ft.prompt_turns[0].content
+        gd = ft.reference_conversation.turns[-1].content
+        assert "facts:" not in pr.lower()
+        assert "summary-" not in pr.lower()
+        assert "summary-" not in gd.lower()
+        assert "deprecated" not in pr.lower()
+        assert "deprecated" not in gd.lower()
+        ok, err = verify_compositional_chat(ft, gd)
+        assert ok, f"format_only_chat failed verify: {err}"
+        c = cast("dict[str, object]", ft.private_key["constraints"])
+        fc_counts[int(str(c["list_count"]))] += 1
+        fc_markers[str(c.get("bullet_prefix", "numbered"))] += 1
+        fc_has_hdr.add("first_line" in c)
+    assert set(fc_counts.keys()) == {1, 2, 3, 4, 5}
+    assert set(fc_markers.keys()) == {"- ", "* ", "+ ", "• ", "numbered"}
+    assert fc_has_hdr == {True, False}
+
+    chat_strata, _ = mbp._build_local_domain_strata("chat", data_cfg, tok=tok, use_long=False)  # pyright: ignore[reportPrivateUsage]
+    chat_w = {s.key: s.weight for s in chat_strata}
+    assert chat_w["comp_chat"] == pytest.approx(0.20)
+    assert chat_w["format_only_chat"] == pytest.approx(0.10)
+    assert sum(w for k, w in chat_w.items() if k.startswith("if:")) == pytest.approx(0.70)
+
+    # 4. P1.4: Labeled math_l2 traces (equal + unequal denominators) and rebalanced local math strata.
+    saw_eq = False
+    saw_neq = False
+    for s in range(250):
+        mt = make_math(s, level=2, request_think=True, split="train", difficulty="c3")
+        assert mt.reference_conversation is not None
+        th = mt.reference_conversation.turns[-1].think
+        assert th is not None
+        if "(same denominator " in th:
+            saw_eq = True
+            assert "Numerator: " in th
+            assert "Fraction: " in th
+        else:
+            saw_neq = True
+            for lbl in (
+                "Fractions: ",
+                "Cross 1: ",
+                "Cross 1 result: ",
+                "Cross 2: ",
+                "Cross 2 result: ",
+                "Denominator: ",
+                "Denominator result: ",
+                "Numerator: ",
+                "Fraction: ",
+            ):
+                assert lbl in th
+        if saw_eq and saw_neq:
+            break
+    assert saw_eq
+    assert saw_neq
+
+    math_strata, _ = mbp._build_local_domain_strata("math", data_cfg, tok=tok, use_long=False)  # pyright: ignore[reportPrivateUsage]
+    assert sum(s.weight for s in math_strata if s.key.startswith("prim:")) == pytest.approx(4.0 / 18.0)
+    assert sum(s.weight for s in math_strata if s.key.startswith("math:l1:")) == pytest.approx(2.4 / 18.0)
+    assert sum(s.weight for s in math_strata if s.key.startswith("math:l2:")) == pytest.approx(2.8 / 18.0)
+    assert sum(s.weight for s in math_strata if s.key.startswith("math:l3:")) == pytest.approx(1.8 / 18.0)
+    assert sum(s.weight for s in math_strata if s.key.startswith("word:")) == pytest.approx(7.0 / 18.0)
+
+    # 5. P1.5a: broad_code simpler+expanded mix & python_tool 18% debug rate + uniform stratification.
+    saw_topk_min_only = False
+    saw_topk_bounded = False
+    saw_rle_simple = False
+    saw_sdd_simple = False
+    merge_dirs: Counter[str] = Counter()
+    for s in range(120):
+        for fam in (1, 3, 7, 16):
+            bt = make_broad_code(s, split="train", family=fam)
+            pr = bt.prompt_turns[0].content
+            fn = str(bt.private_key["function_name"])
+            ns_g: dict[str, object] = {}
+            ns_w: dict[str, object] = {}
+            exec(str(bt.private_key["golden_solution"]), ns_g)  # noqa: S102
+            exec(str(bt.private_key["wrong_mutation"]), ns_w)  # noqa: S102
+            g_fn = cast("Callable[..., object]", ns_g[fn])
+            w_fn = cast("Callable[..., object]", ns_w[fn])
+            diffs = 0
+            for case in cast("list[dict[str, object]]", bt.private_key["cases"]):
+                args = cast("list[object]", case["args"])
+                assert g_fn(*args) == case["expected"]
+                if w_fn(*args) != case["expected"]:
+                    diffs += 1
+            assert diffs >= 1
+            if fam == 3 and "shorter than" in pr:
+                saw_topk_min_only = True
+            if fam == 3 and "of length `[" in pr:
+                saw_topk_bounded = True
+            if fam == 1 and "lowercasing" not in pr and ("`<char>" in pr or "`<count>" in pr):
+                saw_rle_simple = True
+            if fam == 7:
+                merge_dirs["asc" if "ascending" in pr else "desc"] += 1
+            if fam == 16 and "decimal digit sum is divisible by" in pr:
+                saw_sdd_simple = True
+    assert saw_topk_min_only
+    assert saw_topk_bounded
+    assert saw_rle_simple
+    assert saw_sdd_simple
+    assert merge_dirs["asc"] >= 35
+    assert merge_dirs["desc"] >= 35
+
+    pt_fams: Counter[str] = Counter()
+    pt_keeps: Counter[str] = Counter()
+    pt_dbg_subs: Counter[str] = Counter()
+    pt_dbg_cnt = 0
+    pt_two_fail = 0
+    for s in range(320):
+        pt = make_python_tool_task(s * 7 + 3, split="train", stratum_idx=s)
+        fam = str(pt.private_key["family"])
+        pt_fams[fam] += 1
+        code = str(pt.private_key["reference_code"])
+        buf = io.StringIO()
+        ns_py: dict[str, object] = {}
+        with contextlib.redirect_stdout(buf):
+            exec(code, ns_py, ns_py)  # noqa: S102
+        assert buf.getvalue().strip() == str(pt.private_key["expected_answer"])
+        if bool(pt.private_key["has_debug_turn"]):
+            pt_dbg_cnt += 1
+            assert pt.reference_conversation is not None
+            if len(pt.reference_conversation.turns) == 9:
+                pt_two_fail += 1
+        if fam == "string_transform":
+            for ks in ("aeiou", "abcdefghijklm", "nopqrstuvwxyz", "rstlne"):
+                if f"set('{ks}')" in code:
+                    pt_keeps[ks] += 1
+        if fam == "debug_snippet_py":
+            u_pr = pt.prompt_turns[1].content
+            if "skips the lower endpoint" in u_pr:
+                pt_dbg_subs["lower"] += 1
+            elif "adds `i` instead of `i * i`" in u_pr:
+                pt_dbg_subs["wrong_term"] += 1
+            elif "i * i" in u_pr:
+                pt_dbg_subs["upper_sq"] += 1
+            else:
+                pt_dbg_subs["upper_lin"] += 1
+    assert len(pt_fams) == 8
+    assert all(v == 40 for v in pt_fams.values())
+    assert pt_keeps == {"aeiou": 10, "abcdefghijklm": 10, "nopqrstuvwxyz": 10, "rstlne": 10}
+    assert pt_dbg_subs == {"upper_sq": 10, "upper_lin": 10, "lower": 10, "wrong_term": 10}
+    assert 0.10 <= pt_dbg_cnt / 320.0 <= 0.25
+    assert pt_two_fail >= 5

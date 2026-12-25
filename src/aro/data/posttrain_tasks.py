@@ -468,19 +468,29 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         if d1 == d2:
             num, den = n1 + n2, d1
             think_body = (
+                f"Fractions: {n1}/{d1} + {n2}/{d2} (same denominator {d1})\n"
+                f"Numerator: {n1} + {n2}\n"
                 f"{render_add_steps(n1, n2)}\n"
-                f"{n1}/{d1} + {n2}/{d2} = {num}/{den}\n"
+                f"Fraction: {num}/{den}\n"
                 f"{render_reduce_fraction_steps(num, den)}"
             )
         else:
             c1, c2 = n1 * d2, n2 * d1
             num, den = c1 + c2, d1 * d2
             think_body = (
+                f"Fractions: {n1}/{d1} + {n2}/{d2}\n"
+                f"Cross 1: {n1} * {d2}\n"
                 f"{render_mul_steps(n1, d2)}\n"
+                f"Cross 1 result: {c1}\n"
+                f"Cross 2: {n2} * {d1}\n"
                 f"{render_mul_steps(n2, d1)}\n"
+                f"Cross 2 result: {c2}\n"
+                f"Denominator: {d1} * {d2}\n"
                 f"{render_mul_steps(d1, d2)}\n"
+                f"Denominator result: {den}\n"
+                f"Numerator: {c1} + {c2}\n"
                 f"{render_add_steps(c1, c2)}\n"
-                f"{n1}/{d1} + {n2}/{d2} = {num}/{den}\n"
+                f"Fraction: {num}/{den}\n"
                 f"{render_reduce_fraction_steps(num, den)}"
             )
         sol_text = f"The reduced value is \\boxed{{{answer_str}}}."
@@ -1730,6 +1740,8 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         f"Legacy memo: Project {project} previously listed {distractor_lead} at hub {city_b} "
         + f"with deprecated unit cost {foil_cost} credits (superseded).",
     )
+    other_proj = ""
+    other_city = ""
     if variant == "missing":
         other_proj = rng.choice([p for p in _GROUNDED_PROJECTS if p != project])
         other_city = rng.choice([c for c in _GROUNDED_CITIES if c not in {city_a, city_b}])
@@ -1790,13 +1802,28 @@ def make_grounded(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         {"answer": expected_answer, "evidence_ids": expected_evidence},
         separators=(",", ":"),
     )
+    tag_to_label = {tag: doc_labels[i] for i, (tag, _) in enumerate(docs)}
+    assign_id = tag_to_label["fact_assign"]
+    order_id = tag_to_label["fact_order"]
     user_turn = ChatTurn(role="user", content=prompt_body)
     if insufficient:
-        asst_turn = ChatTurn(role="assistant", content=ref_json)
+        unrelated_id = tag_to_label["unrelated_price"]
+        g_think = (
+            f"Target: {project}, {city_a}.\n"
+            f"Assignment: {assign_id}. Units: {order_id}, {units}.\n"
+            f"Price: {unrelated_id}, {other_proj}, {other_city}. Mismatch.\n"
+            f"No active price for {project} at {city_a}."
+        )
     else:
-        ev_str = ", ".join(str(x) for x in evidence_ids)
-        g_think = f"{ev_str} establish {units} units at {active_cost} each.\n{render_mul_steps(units, active_cost)}."
-        asst_turn = ChatTurn(role="assistant", content=ref_json, think=g_think)
+        price_id = tag_to_label["fact_price"]
+        g_think = (
+            f"Target: {project}, {city_a}.\n"
+            f"Assignment: {assign_id}. Units: {order_id}, {units}.\n"
+            f"Price: {price_id}, {project}, {city_a}. Match.\n"
+            f"{units} units at {active_cost} each.\n"
+            f"{render_mul_steps(units, active_cost)}."
+        )
+    asst_turn = ChatTurn(role="assistant", content=ref_json, think=g_think)
     return Task(
         task_id=f"grounded_{split}_{seed}_{budget}_{variant}",
         group_id=f"grounded_{split}_{seed}_{budget}",
@@ -2493,8 +2520,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     if family_name == "train_header_bullets":
         n_items = rng.randint(2, 5)
         marker = rng.choice(("- ", "* ", "+ ", "• "))
-        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_items - 1)]
-        rng.shuffle(chosen_clauses)
+        chosen_clauses = fact_clauses[:n_items]
         body_lines = _format_list_lines("bullet", chosen_clauses, bullet_prefix=marker)
         golden = "\n".join([header, *body_lines])
         prompt_text = (
@@ -2517,8 +2543,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         }
     elif family_name == "train_header_numbered":
         n_items = rng.randint(2, 5)
-        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_items - 1)]
-        rng.shuffle(chosen_clauses)
+        chosen_clauses = fact_clauses[:n_items]
         body_lines = _format_list_lines("numbered", chosen_clauses)
         golden = "\n".join([header, *body_lines])
         prompt_text = (
@@ -2621,8 +2646,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
     elif family_name == "train_bare_bullets":
         n_items = rng.randint(2, 5)
         marker = rng.choice(("- ", "* ", "+ ", "• "))
-        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_items - 1)]
-        rng.shuffle(chosen_clauses)
+        chosen_clauses = fact_clauses[:n_items]
         golden = "\n".join(_format_list_lines("bullet", chosen_clauses, bullet_prefix=marker))
         prompt_text = (
             f"{facts_block}\n\n"
@@ -2642,8 +2666,7 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         }
     elif family_name == "train_single_para_2_3":
         n_sents = rng.randint(2, 3)
-        chosen_clauses = [fact_clauses[0], *rng.sample(fact_clauses[1:], n_sents - 1)]
-        rng.shuffle(chosen_clauses)
+        chosen_clauses = fact_clauses[:n_sents]
         sents = [f"{c}." for c in chosen_clauses]
         golden = " ".join(sents)
         prompt_text = (
@@ -2956,6 +2979,660 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
         max_new_tokens=192,
         reference_conversation=ChatConversation(turns=(*prompt_turns, asst_turn)),
     )
+
+
+# ---------------------------------------------------------------------------
+# Format-only unconstrained-content Chat generator (no Facts block, 1..5 items)
+# ---------------------------------------------------------------------------
+
+_FMT_CHAT_HEADER_PREFIXES: tuple[str, ...] = (
+    "NOTE",
+    "BRIEF",
+    "MEMO",
+    "UPDATE",
+    "LOG",
+    "SYNC",
+    "ALERT",
+    "HANDOFF",
+    "PLAN",
+    "DISPATCH",
+)
+_FMT_CHAT_HEADER_SUBCODES: tuple[str, ...] = ("OPS", "ENG", "QA", "REL", "SRE", "DEV", "SYS", "CORE")
+_FMT_CHAT_MARKERS: tuple[str, ...] = ("- ", "* ", "+ ", "• ", "numbered")
+_FMT_CHAT_FORBIDDEN_WORDS: tuple[str, ...] = (
+    "obsolete",
+    "legacy",
+    "urgent",
+    "broken",
+    "manual",
+    "pending",
+    "unknown",
+    "draft",
+    "temporary",
+    "skipped",
+    "archived",
+    "retired",
+    "fragile",
+    "silent",
+    "frozen",
+    "random",
+    "hidden",
+    "cached",
+    "unverified",
+    "delayed",
+    "stalled",
+    "redundant",
+    "tentative",
+    "partial",
+    "blocked",
+    "expired",
+    "abandoned",
+    "deferred",
+)
+_FMT_CHAT_SUBJECTS: tuple[str, ...] = (
+    "checkout API",
+    "search index",
+    "mobile app",
+    "warehouse scanner",
+    "billing pipeline",
+    "staging cluster",
+    "onboarding portal",
+    "analytics dashboard",
+    "backup job",
+    "print queue",
+    "build farm",
+    "auth gateway",
+    "support inbox",
+    "inventory sync",
+    "telemetry feed",
+    "cache tier",
+    "field tablets",
+    "dispatch board",
+    "sensor fleet",
+    "packaging line",
+    "schedule planner",
+    "alert router",
+    "docs portal",
+    "report exporter",
+)
+_FMT_CHAT_TEAMS: tuple[str, ...] = (
+    "platform team",
+    "QA group",
+    "operations desk",
+    "release crew",
+    "infra squad",
+    "support team",
+    "core engineering group",
+    "site reliability team",
+    "product ops team",
+    "data platform group",
+    "field engineering team",
+    "backend squad",
+)
+_FMT_CHAT_WINDOWS: tuple[str, ...] = (
+    "morning shift",
+    "afternoon rollout",
+    "evening window",
+    "Friday release",
+    "weekly review",
+    "Monday launch",
+    "current sprint",
+    "overnight cycle",
+    "client demo",
+    "midday check",
+    "upcoming patch",
+    "next maintenance slot",
+)
+_FMT_CHAT_AUDIENCES: tuple[str, ...] = (
+    "for the team channel",
+    "for incoming teammates",
+    "for the engineering group",
+    "for operations staff",
+    "for the sprint board",
+    "for today's sync",
+    "for the release log",
+    "for quick reference",
+)
+_FMT_CHAT_CATEGORIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "status_update",
+        (
+            "a brief team update",
+            "a concise progress update",
+            "a quick operational update",
+            "a compact project update",
+        ),
+        (
+            "Core checks for the {subj} passed during the {win}.",
+            "Error rates across the {subj} stayed within normal thresholds.",
+            "The {team} finished reviewing open telemetry charts for the {subj}.",
+            "Throughput on the {subj} recovered cleanly after the config adjustment.",
+            "No customer-facing alerts fired for the {subj} since the previous check.",
+            "Capacity headroom for the {subj} remains comfortable ahead of the {win}.",
+            "Automated smoke tests for the {subj} completed on schedule.",
+            "Traffic routing to the {subj} balanced evenly across active nodes.",
+            "Recent log metrics from the {subj} show steady response times.",
+            "The {team} confirmed that rollout scripts for the {subj} are ready.",
+            "Dashboard alerts for the {subj} cleared with zero follow-up tickets.",
+            "Queue depth on the {subj} held steady throughout the {win}.",
+        ),
+        (
+            "Service health checks across active clusters stayed green all morning.",
+            "Deployment verification completed on time with zero rollback triggers.",
+            "Response times remained steady throughout peak traffic hours.",
+            "The build pipeline finished nightly integration suites cleanly.",
+            "Incoming support volume stayed below forecast for the current cycle.",
+            "Database replica lag remained well inside target operating limits.",
+            "Capacity alerts cleared automatically after worker scaling completed.",
+            "Cross-team sign-off wrapped up ahead of the afternoon release window.",
+            "Monitoring dashboards show normal memory usage across worker pools.",
+            "Scheduled maintenance scripts ran cleanly without disrupting users.",
+            "Priority bug fixes merged into the main branch before code freeze.",
+            "Log ingestion rates stayed balanced with comfortable disk headroom.",
+        ),
+    ),
+    (
+        "shift_handoff",
+        (
+            "a shift handoff",
+            "an on-call handoff",
+            "a brief desk handoff",
+            "a concise shift turnover",
+        ),
+        (
+            "Monitor queue latency on the {subj} during the first hour of the {win}.",
+            "The {team} rotated credentials for the {subj} and verified clean logins.",
+            "Keep an eye on worker CPU for the {subj} while batch exports run.",
+            "Escalation contacts for the {subj} are posted in the {team} channel.",
+            "Health probes for the {subj} passed after the midday restart.",
+            "Confirm that nightly snapshots for the {subj} finish before the {win}.",
+            "No active pages remain open for the {subj} heading into the next shift.",
+            "Log rotation for the {subj} completed cleanly on every primary host.",
+            "Review the traffic graph for the {subj} once regional load ramps up.",
+            "Notify the {team} if retry counts on the {subj} climb above baseline.",
+            "Failover drills for the {subj} succeeded without dropping requests.",
+            "Disk usage on the {subj} dropped to normal levels after cleanup.",
+        ),
+        (
+            "Overnight batch jobs finished cleanly before morning traffic ramped up.",
+            "Watch worker memory graphs closely during the midday traffic peak.",
+            "Primary alert channels are quiet with no active incidents to carry over.",
+            "Certificate renewal checks passed across edge gateways earlier today.",
+            "Escalate any sustained error spikes directly to the platform on-call lead.",
+            "Replica synchronization caught up fully after the scheduled index rebuild.",
+            "Verify that the afternoon backup sweep logs a clean completion stamp.",
+            "Recent config updates rolled out smoothly across every production host.",
+            "Keep an eye on third-party webhook latency over the next two hours.",
+            "Storage headroom returned to comfortable levels after routine log pruning.",
+            "Runbook links for the billing queue were refreshed for quick lookup.",
+            "No follow-up tickets require immediate action at the start of the shift.",
+        ),
+    ),
+    (
+        "reminder",
+        (
+            "a quick reminder list",
+            "a set of team reminders",
+            "brief action reminders",
+            "a compact reminder note",
+        ),
+        (
+            "Confirm access permissions for the {subj} ahead of the {win}.",
+            "Share updated rollout timelines for the {subj} with the {team}.",
+            "Double-check alert thresholds on the {subj} before traffic increases.",
+            "Post test sign-off links for the {subj} in the project channel.",
+            "Verify rollback steps for the {subj} prior to the {win}.",
+            "Clean up old dashboard tabs for the {subj} once metrics settle.",
+            "Sync with the {team} on ownership schedules for the {subj}.",
+            "Review quota headroom on the {subj} before adding new tenants.",
+            "Check that staging mirrors for the {subj} match production configs.",
+            "Update contact tags for the {subj} in the team directory.",
+            "Schedule a brief retro with the {team} after the {subj} launch.",
+            "Verify log retention settings on the {subj} meet policy targets.",
+        ),
+        (
+            "Submit weekly project milestones before the Thursday afternoon cutoff.",
+            "Verify staging test results before tagging the next release candidate.",
+            "Update the on-call rotation calendar ahead of next month's schedule.",
+            "Share demo slides with the group at least one hour before the review.",
+            "Close resolved issues in the tracker so sprint counts stay accurate.",
+            "Confirm travel and remote-work coverage with your backup contact.",
+            "Review open pull requests assigned to you before end of day.",
+            "Back up local configuration profiles prior to the workstation upgrade.",
+            "Check license renewal dates for shared developer tooling this week.",
+            "Post brief launch notes in the announcements channel once live.",
+            "Confirm meeting agendas early so participants arrive prepared.",
+            "Refresh team documentation whenever deployment flags change.",
+        ),
+    ),
+    (
+        "checklist",
+        (
+            "a short checklist",
+            "a pre-flight checklist",
+            "a quick verification checklist",
+            "a compact inspection checklist",
+        ),
+        (
+            "Confirm clean unit and integration test runs for the {subj}.",
+            "Verify configuration flags for the {subj} match the {win} plan.",
+            "Check that rollback artifacts for the {subj} are stored and reachable.",
+            "Ensure the {team} has live dashboard access for the {subj}.",
+            "Validate rate limits and timeouts on the {subj} under sample load.",
+            "Confirm database migrations tied to the {subj} apply cleanly.",
+            "Check alert routing rules for the {subj} send pings to the right room.",
+            "Verify disk and memory headroom on hosts running the {subj}.",
+            "Confirm API schema compatibility between the {subj} and callers.",
+            "Run a quick canary check on the {subj} before widening traffic.",
+            "Verify audit logging captures key state changes in the {subj}.",
+            "Sign off with the {team} once post-deploy checks for the {subj} pass.",
+        ),
+        (
+            "Verify that automated build and test suites are completely green.",
+            "Confirm environment variables match the target deployment tier.",
+            "Check that rollback images are tagged and accessible from every zone.",
+            "Validate alert routing so critical pages reach the active responder.",
+            "Confirm database schema migrations run cleanly on staging snapshots.",
+            "Review CPU, memory, and disk headroom across every worker node.",
+            "Run a live canary request and inspect structured log output.",
+            "Confirm upstream clients support the current response contract.",
+            "Verify TLS certificates have ample validity before going live.",
+            "Check dashboard panels for fresh metrics right after rollout.",
+            "Confirm change tickets include owner names and rollback triggers.",
+            "Record final sign-off timestamps once smoke tests finish.",
+        ),
+    ),
+    (
+        "recommendation",
+        (
+            "practical recommendations",
+            "a concise recommendation list",
+            "brief engineering recommendations",
+            "a short set of suggestions",
+        ),
+        (
+            "Add structured timing logs to the {subj} to isolate slow queries faster.",
+            "Automate canary validation for the {subj} ahead of each {win}.",
+            "Split read and write queues on the {subj} to smooth burst traffic.",
+            "Have the {team} document common recovery steps for the {subj}.",
+            "Set tighter connection timeouts on the {subj} to prevent thread buildup.",
+            "Run weekly load drills on the {subj} using realistic request mixes.",
+            "Consolidate duplicate alert rules for the {subj} to reduce noise.",
+            "Expose queue depth metrics from the {subj} on the main {team} board.",
+            "Add schema validation at the {subj} boundary to catch bad payloads early.",
+            "Schedule automatic index maintenance for the {subj} during quiet hours.",
+            "Batch outbound retries from the {subj} with jittered backoff.",
+            "Keep dependency versions pinned cleanly for the {subj} build image.",
+        ),
+        (
+            "Automate repetitive verification checks so releases require fewer clicks.",
+            "Add clear timeout defaults to every outbound network client.",
+            "Group noisy low-priority alerts into a single daily digest.",
+            "Keep runbooks short and link each alert directly to its recovery page.",
+            "Measure tail latency alongside averages when tuning service pools.",
+            "Pin build dependencies so CI results stay reproducible across runs.",
+            "Use small incremental rollouts to limit blast radius during launches.",
+            "Rotate service credentials automatically on a predictable cadence.",
+            "Capture structured request IDs in logs to speed up cross-service tracing.",
+            "Schedule brief weekly triage sessions to keep technical debt manageable.",
+            "Run periodic failover tests to verify backup paths actually work.",
+            "Trim unused feature flags regularly to keep branching logic simple.",
+        ),
+    ),
+    (
+        "shift_note",
+        (
+            "brief shift notes",
+            "a concise operations log",
+            "short floor notes",
+            "a compact watch note",
+        ),
+        (
+            "Started the {win} watch with all {subj} monitors reporting healthy.",
+            "Cleared two routine capacity notices on the {subj} after autoscaling.",
+            "Coordinated with the {team} to test backup failover for the {subj}.",
+            "Observed normal throughput on the {subj} across the full window.",
+            "Completed scheduled log verification on the {subj} without issues.",
+            "Confirmed replica health for the {subj} stayed synchronized all shift.",
+            "Verified incoming webhook streams into the {subj} processed on time.",
+            "Updated shift metrics for the {subj} on the {team} tracking sheet.",
+            "Checked worker pool utilization on the {subj} after batch completion.",
+            "No escalations were needed for the {subj} throughout the watch.",
+            "Confirmed clean restart behavior for the {subj} during staging drills.",
+            "Handed over steady {subj} dashboards to the incoming shift team.",
+        ),
+        (
+            "Opened the shift with core monitors green and queues clear.",
+            "Completed routine backup verification across every regional cluster.",
+            "Traffic rose smoothly at midday with zero latency threshold breaches.",
+            "Verified that worker autoscaling added capacity cleanly under load.",
+            "Closed two informational tickets after confirming healthy retry recovery.",
+            "Confirmed log shippers stayed current across production hosts.",
+            "Reviewed overnight maintenance summaries with the incoming lead.",
+            "Checked storage margins and confirmed ample free space on primary volumes.",
+            "Tested alert delivery channels and verified immediate notification.",
+            "Wrapped up the watch with clean graphs and zero open escalations.",
+            "Documented minor tuning tweaks in the shared operations notebook.",
+            "Verified that scheduled cleanup tasks completed inside their window.",
+        ),
+    ),
+    (
+        "release_notes",
+        (
+            "compact release notes",
+            "a short changelog",
+            "brief patch highlights",
+            "concise release highlights",
+        ),
+        (
+            "Improved query latency across the {subj} under heavy concurrent load.",
+            "Fixed an edge-case retry bug in the {subj} request handler.",
+            "Added clearer validation errors to the {subj} configuration loader.",
+            "Reduced memory overhead in the {subj} background worker pool.",
+            "Updated telemetry dashboards for the {subj} requested by the {team}.",
+            "Streamlined startup initialization for the {subj} for the {win}.",
+            "Hardened timeout handling when the {subj} calls upstream services.",
+            "Added export filters to the {subj} reporting endpoint.",
+            "Improved batch throughput on the {subj} by pooling connections.",
+            "Resolved a formatting glitch in {subj} audit summaries.",
+            "Tightened input parsing rules across the {subj} public API.",
+            "Expanded health-check detail emitted by the {subj} status route.",
+        ),
+        (
+            "Reduced startup time by streamlining configuration initialization.",
+            "Fixed a pagination edge case when filtering empty result sets.",
+            "Improved connection pooling to cut tail latency under peak traffic.",
+            "Added clearer error messages for malformed request payloads.",
+            "Lowered worker memory footprint during large batch exports.",
+            "Updated dashboard charts to display per-region throughput cleanly.",
+            "Resolved a timezone rounding issue in weekly summary reports.",
+            "Hardened retry logic with jittered backoff on transient timeouts.",
+            "Added keyboard shortcuts to speed up common table navigation tasks.",
+            "Improved CSV export escaping for fields containing embedded commas.",
+            "Tightened permission checks on administrative configuration endpoints.",
+            "Expanded health endpoints to report queue depth and worker readiness.",
+        ),
+    ),
+    (
+        "standup",
+        (
+            "daily standup notes",
+            "a brief standup note",
+            "concise standup points",
+            "a short daily sync note",
+        ),
+        (
+            "Finished implementing rate-limit tests for the {subj} yesterday.",
+            "Pairing with the {team} today to tune {subj} worker concurrency.",
+            "Preparing rollout verification scripts for the {subj} ahead of the {win}.",
+            "Reviewed pull requests covering retry metrics in the {subj}.",
+            "Cleaning up staging fixtures for the {subj} before afternoon testing.",
+            "Benchmarking query plans on the {subj} with fresh sample data.",
+            "Updating onboarding docs for the {subj} based on recent feedback.",
+            "Checking canary telemetry on the {subj} after yesterday's merge.",
+            "Coordinating schema rollout timing for the {subj} with the {team}.",
+            "Adding unit coverage for boundary inputs in the {subj} parser.",
+            "Wrapping up dashboard cleanup for the {subj} before the demo.",
+            "Investigating minor log verbosity spikes in the {subj} worker logs.",
+        ),
+        (
+            "Merged the parser cleanup branch and verified CI checks passed.",
+            "Focusing today on integration tests for the new export endpoint.",
+            "Reviewed two teammate pull requests before this morning's sync.",
+            "Finishing dashboard metric tags ahead of Friday's sprint demo.",
+            "Pairing with platform engineers to tune connection pool limits.",
+            "Updating developer setup instructions after the recent tooling bump.",
+            "Profiling memory usage on large input batches this afternoon.",
+            "Ready for code review by mid-afternoon with zero open blockers.",
+            "Triaged incoming QA feedback and scheduled fixes for this sprint.",
+            "Validating staging migration scripts before requesting final approval.",
+            "Documenting API error codes for partner teams integrating next week.",
+            "Wrapping up unit tests for edge-case date formatting behavior.",
+        ),
+    ),
+)
+
+
+def _format_only_header(rng: random.Random) -> str:
+    """Sample a varied header identifier strictly excluding `SUMMARY-`."""
+    prefix = rng.choice(_FMT_CHAT_HEADER_PREFIXES)
+    style = rng.randrange(20)
+    if style < 13:
+        width = rng.randrange(3)
+        if width == 0:
+            num = rng.randint(1000, 9999)
+        elif width == 1:
+            num = rng.randint(10_000, 99_999)
+        else:
+            num = rng.randint(1_000_000, 9_999_999)
+        return f"{prefix}-{num}"
+    if style < 17:
+        sub = rng.choice(_FMT_CHAT_HEADER_SUBCODES)
+        num = rng.randint(1000, 99_999)
+        return f"{prefix}-{sub}-{num}"
+    num = rng.randint(1000, 999_999)
+    return f"[{prefix}-{num}]"
+
+
+def _format_only_prompt(  # noqa: PLR0913
+    rng: random.Random,
+    *,
+    req_noun: str,
+    topic_clause: str,
+    header: str | None,
+    n_items: int,
+    marker: str,
+    forb_words: Sequence[str],
+) -> str:
+    """Render diverse format-only prompts strictly avoiding the eval `SUMMARY-`/`deprecated` template."""
+    is_num = marker == "numbered"
+    if is_num:
+        list_desc = (
+            rng.choice(("a single numbered line `1. `", "exactly 1 numbered line starting with `1. `"))
+            if n_items == 1
+            else rng.choice(
+                (
+                    f"a numbered list `1. ` through `{n_items}. `",
+                    f"exactly {n_items} numbered lines (`1. ` to `{n_items}. `)",
+                )
+            )
+        )
+    else:
+        list_desc = (
+            rng.choice(("exactly 1 bullet line", "a single bullet line", "1 bullet item"))
+            if n_items == 1
+            else rng.choice((f"exactly {n_items} bullet lines", f"{n_items} bullet items", f"exactly {n_items} bullets"))
+        )
+
+    if len(forb_words) == 1:
+        fw = forb_words[0]
+        forb_sent = rng.choice(
+            (
+                f"Avoid the word `{fw}`.",
+                f"Do not include `{fw}`.",
+                f"Never write `{fw}`.",
+                f"Omit the word `{fw}`.",
+                f"Exclude `{fw}` anywhere in your reply.",
+            )
+        )
+    else:
+        fw1, fw2 = forb_words[0], forb_words[1]
+        forb_sent = rng.choice(
+            (
+                f"Avoid both `{fw1}` and `{fw2}`.",
+                f"Do not include `{fw1}` or `{fw2}`.",
+                f"Omit `{fw1}` and `{fw2}` from your response.",
+            )
+        )
+
+    if header is not None:
+        if is_num:
+            tmpl = rng.randrange(3)
+            if tmpl == 0:
+                return (
+                    f"Compose {req_noun}{topic_clause} with `{header}` alone on line 1, "
+                    f"immediately followed by {list_desc} (no blank lines or extra commentary). {forb_sent}"
+                )
+            if tmpl == 1:
+                return (
+                    f"Put `{header}` on line 1 and directly follow it with {list_desc} "
+                    f"for {req_noun}{topic_clause} (no blank lines). {forb_sent}"
+                )
+            return (
+                f"Create {req_noun}{topic_clause}: line 1 must be `{header}`, then {list_desc} "
+                f"starting on line 2 with zero blank lines. {forb_sent}"
+            )
+        tmpl = rng.randrange(4)
+        if tmpl == 0:
+            return (
+                f"Compose {req_noun}{topic_clause}. Place `{header}` alone on line 1, then immediately add "
+                f"{list_desc} prefixed with `{marker}` (no blank lines, no extra prose). {forb_sent}"
+            )
+        if tmpl == 1:
+            return (
+                f"Put `{header}` on the first line, immediately followed by {list_desc} using `{marker}` "
+                f"for {req_noun}{topic_clause}. Keep the output strictly to those lines. {forb_sent}"
+            )
+        if tmpl == 2:
+            return (
+                f"Draft {req_noun}{topic_clause} with `{header}` as line 1 and {list_desc} beginning with `{marker}` "
+                f"right below it (zero blank lines). {forb_sent}"
+            )
+        return (
+            f"Format {req_noun}{topic_clause}: line 1 must be `{header}`, directly followed by {list_desc} "
+            f"prefixed with `{marker}` and nothing else. {forb_sent}"
+        )
+
+    if is_num:
+        tmpl = rng.randrange(2)
+        if tmpl == 0:
+            return (
+                f"Output ONLY {list_desc} for {req_noun}{topic_clause}, starting directly on line 1 "
+                f"with no header or blank lines. {forb_sent}"
+            )
+        return (
+            f"Provide {req_noun}{topic_clause} using only {list_desc} "
+            f"(no heading, no intro, no blank lines). {forb_sent}"
+        )
+    tmpl = rng.randrange(3)
+    if tmpl == 0:
+        return (
+            f"Give {req_noun}{topic_clause} as ONLY {list_desc} starting with `{marker}` "
+            f"(no header, no blank lines, no intro). {forb_sent}"
+        )
+    if tmpl == 1:
+        return (
+            f"List {list_desc} prefixed with `{marker}` for {req_noun}{topic_clause}, "
+            f"starting directly on line 1 with no title or extra lines. {forb_sent}"
+        )
+    return (
+        f"Respond with {list_desc} using `{marker}` for {req_noun}{topic_clause} "
+        f"(omit any title or blank lines). {forb_sent}"
+    )
+
+
+def make_format_only_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # noqa: PLR0912, PLR0914, PLR0915
+    """Generate a self-verified short format-only chat task with no Facts block (1..5 items)."""
+    rng = _rng_for(f"format_only_chat_{split}", seed)
+    cat_name = ""
+    header: str | None = None
+    n_items = 1
+    marker = "- "
+    forb_words: list[str] = []
+    prompt_text = ""
+    golden = ""
+    canon = ""
+
+    for _ in range(128):
+        cat_name, nouns, topic_templates, open_pool = rng.choice(_FMT_CHAT_CATEGORIES)
+        req_noun = rng.choice(nouns)
+        n_items = rng.randint(1, 5)
+        marker = rng.choice(_FMT_CHAT_MARKERS)
+        has_header = rng.random() < 0.75
+        header = _format_only_header(rng) if has_header else None
+        n_forb = 2 if rng.random() < 0.15 else 1
+        forb_words = rng.sample(_FMT_CHAT_FORBIDDEN_WORDS, n_forb)
+
+        use_topic = rng.random() < 0.65
+        if use_topic:
+            subj = rng.choice(_FMT_CHAT_SUBJECTS)
+            team = rng.choice(_FMT_CHAT_TEAMS)
+            win = rng.choice(_FMT_CHAT_WINDOWS)
+            topic_style = rng.randrange(3)
+            if topic_style == 0:
+                topic_clause = f" about the {subj} for the {win}"
+            elif topic_style == 1:
+                topic_clause = f" covering the {subj} for the {team}"
+            else:
+                topic_clause = f" for the {subj} ahead of the {win}"
+            raw_candidates = [tpl.format(subj=subj, team=team, win=win) for tpl in topic_templates]
+        else:
+            topic_clause = f" {rng.choice(_FMT_CHAT_AUDIENCES)}" if rng.random() < 0.5 else ""
+            raw_candidates = list(open_pool)
+
+        eligible = [
+            ln
+            for ln in raw_candidates
+            if all(fw.lower() not in ln.lower() for fw in forb_words)
+        ]
+        if len(eligible) < n_items:
+            continue
+        chosen_items = rng.sample(eligible, n_items)
+        list_lines = (
+            _format_list_lines("numbered", chosen_items)
+            if marker == "numbered"
+            else _format_list_lines("bullet", chosen_items, bullet_prefix=marker)
+        )
+        golden = "\n".join([header, *list_lines]) if header is not None else "\n".join(list_lines)
+        prompt_text = _format_only_prompt(
+            rng,
+            req_noun=req_noun,
+            topic_clause=topic_clause,
+            header=header,
+            n_items=n_items,
+            marker=marker,
+            forb_words=forb_words,
+        )
+        p_digest = hashlib.blake2b(prompt_text.encode("utf-8"), digest_size=8).hexdigest()
+        canon = f"format_only_chat:{cat_name}:{p_digest}"
+        if _split_bucket(canon) == split:
+            break
+    else:  # pragma: no cover - unreachable with 128 draws
+        raise RuntimeError(f"Failed to generate format-only chat task for split={split!r}, seed={seed}")
+
+    expected_lines = (1 if header is not None else 0) + n_items
+    constraints: dict[str, JsonValue] = {
+        "no_blank_lines": True,
+        "exact_lines": expected_lines,
+        "list_kind": "numbered" if marker == "numbered" else "bullet",
+        "list_start_line": 1 if header is not None else 0,
+        "list_count": n_items,
+        "forbidden_words": list(forb_words),
+    }
+    if header is not None:
+        constraints["first_line"] = header
+    if marker != "numbered":
+        constraints["bullet_prefix"] = marker
+
+    user_turn = ChatTurn(role="user", content=prompt_text)
+    asst_turn = ChatTurn(role="assistant", content=golden)
+    task = Task(
+        task_id=f"format_only_chat_{split}_{seed}",
+        group_id=canon,
+        domain="chat",
+        prompt_turns=(user_turn,),
+        private_key={
+            "family": f"format_only_{cat_name}",
+            "constraints": constraints,
+            "canonical_key": canon,
+        },
+        max_new_tokens=192,
+        reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
+    )
+    ok, err = verify_compositional_chat(task, golden)
+    if not ok:
+        raise ValueError(f"format_only_chat failed verify_compositional_chat: {err}")
+    return task
 
 
 # ---------------------------------------------------------------------------
@@ -5767,13 +6444,427 @@ def _build_broad_code_fam17_expanded(
     return "boundary_loops", fn_name, prompt, golden, wrong, cases
 
 
+def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
+    family: int,
+    p1: int,
+    p2: int,
+    rng: random.Random,
+) -> tuple[str, str, str, str, str, list[JsonValue]]:
+    """Simpler train-only parameterizations (~30% of broad Python train draws) bridging eval coverage."""
+    if family == 1:
+        # Simple unwrapped, un-case-folded run encodings (directly strengthening compress_runs).
+        min_run = 2 + (p1 % 8)
+        delim = ("", ":", "-", "_", "|", "/", "#", "@", ".", "=")[p2 % 10]
+        count_first = (p2 // 10) % 2 == 1
+        join_sep = ("", "", " ", ",", ";")[(p1 // 8) % 5]
+        fn_name = ("compress_runs", "compress_runs", "encode_runs")[(p2 // 20) % 3]
+        param = ("s", "text")[(p2 // 60) % 2]
+        core_desc = f"<count>{delim}<char>" if count_first else f"<char>{delim}<count>"
+        fmt_desc = f"`{core_desc}`"
+        fmt_py = (
+            f"f'{{n}}{delim}{{{param}[i]}}'"
+            if count_first
+            else f"f'{{{param}[i]}}{delim}{{n}}'"
+        )
+        sep_desc = f" joined by `{join_sep}`" if join_sep else ""
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: str) -> str` that groups consecutive identical characters, "
+            f"encodes any maximal run of length >= {min_run} as {fmt_desc} while leaving shorter runs unchanged, "
+            f"and returns all pieces{sep_desc}."
+        )
+        golden = (
+            f"def {fn_name}({param}: str) -> str:\n"
+            f"    if not {param}:\n"
+            f"        return ''\n"
+            f"    out: list[str] = []\n"
+            f"    i = 0\n"
+            f"    while i < len({param}):\n"
+            f"        j = i + 1\n"
+            f"        while j < len({param}) and {param}[j] == {param}[i]:\n"
+            f"            j += 1\n"
+            f"        n = j - i\n"
+            f"        out.append({fmt_py} if n >= {min_run} else {param}[i:j])\n"
+            f"        i = j\n"
+            f"    return {join_sep!r}.join(out)\n"
+        )
+        wrong = golden.replace(f"n >= {min_run}", f"n > {min_run}")
+
+        def _s1(s: str) -> str:
+            out: list[str] = []
+            i = 0
+            while i < len(s):
+                j = i + 1
+                while j < len(s) and s[j] == s[i]:
+                    j += 1
+                n = j - i
+                piece = (
+                    (f"{n}{delim}{s[i]}" if count_first else f"{s[i]}{delim}{n}")
+                    if n >= min_run
+                    else s[i:j]
+                )
+                out.append(piece)
+                i = j
+            return join_sep.join(out)
+
+        inputs = ["", "a", "a" * min_run + "b" + "c" * (min_run + 1), "x" * (min_run - 1) + "y" * min_run]
+        cases = [_jcase([s], _s1(s)) for s in inputs]
+        return "strings", fn_name, prompt, golden, wrong, cases
+
+    if family == 2:
+        cat, fn, pr, g_src, w_src, cs = _build_broad_code_family(2, p1, p2, rng, expanded=False)
+        thresh = -25 + (p1 % 80)
+        if thresh == 0:
+            cs = [*cs, _jcase([cast("JsonValue", [["z", 0]])], {"z": 0})]
+        return cat, fn, pr, g_src, w_src, cs
+
+    if family == 3:
+        # Min-only length filter for top_k_words (no upper length bound).
+        k_val = 1 + (p1 % 10)
+        min_wlen = 1 + ((p1 // 10) % 7)
+        min_freq = 1 + (p2 % 5)
+        exclude_ch = "qxzjvwykbfpgcdh"[(p2 // 5) % 15]
+        fn_name = ("top_k_words", "top_k_words", "most_frequent_words")[(p1 // 70) % 3]
+        param = ("words", "tokens")[(p2 // 75) % 2]
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[str]) -> list[str]` that lowercases words, "
+            f"ignores words shorter than {min_wlen} or containing `{exclude_ch}`, keeps words appearing "
+            f"at least {min_freq} times, and returns up to {k_val} words by descending frequency then alphabetically."
+        )
+        golden = (
+            f"def {fn_name}({param}: list[str]) -> list[str]:\n"
+            f"    counts: dict[str, int] = {{}}\n"
+            f"    for w in {param}:\n"
+            f"        lw = w.lower()\n"
+            f"        if len(lw) >= {min_wlen} and '{exclude_ch}' not in lw:\n"
+            f"            counts[lw] = counts.get(lw, 0) + 1\n"
+            f"    ranked = sorted(((w, c) for w, c in counts.items() if c >= {min_freq}), key=lambda kv: (-kv[1], kv[0]))\n"
+            f"    return [w for w, _ in ranked[:{k_val}]]\n"
+        )
+        wrong = golden.replace(f"len(lw) >= {min_wlen}", f"len(lw) > {min_wlen}")
+
+        def _s3(ws: list[str]) -> list[str]:
+            counts: dict[str, int] = {}
+            for w in ws:
+                lw = w.lower()
+                if len(lw) >= min_wlen and exclude_ch not in lw:
+                    counts[lw] = counts.get(lw, 0) + 1
+            ranked = sorted(((w, c) for w, c in counts.items() if c >= min_freq), key=lambda kv: (-kv[1], kv[0]))
+            return [w for w, _ in ranked[:k_val]]
+
+        ex_w = "a" * min_wlen
+        long_ok = "m" * (min_wlen + 1)
+        banned_w = exclude_ch + "m" * min_wlen
+        word_cases = [
+            [],
+            [ex_w] * (min_freq + 2) + [long_ok] * min_freq + [banned_w] * (min_freq + 3),
+            [ex_w.upper()] * min_freq + ["m" * (min_wlen + 2)] * (min_freq + 1) + ["n" * (min_wlen + 1)] * min_freq,
+        ]
+        cases = [_jcase([cast("JsonValue", ws)], cast("JsonValue", _s3(ws))) for ws in word_cases]
+        return "dicts", fn_name, prompt, golden, wrong, cases
+
+    if family == 7:
+        return _build_broad_code_family(7, 0 if p1 % 6 == 0 else p1, p2, rng, expanded=False)
+
+    if family == 12:
+        # Simple min-only RLE pairs without case folding, max_run, or count scaling.
+        min_run = 1 + (p1 % 10)
+        count_first = (p1 // 10) % 2 == 1
+        fn_name = ("rle_runs", "encode_runs")[p2 % 2]
+        param = ("s", "text", "data", "seq")[(p2 // 2) % 4]
+        pair_expr = "[cnt, cur]" if count_first else "[cur, cnt]"
+        pair_desc = "`[count, char]`" if count_first else "`[char, count]`"
+        golden = (
+            f"def {fn_name}({param}: str) -> list[list[object]]:\n"
+            f"    if not {param}:\n"
+            f"        return []\n"
+            f"    out: list[list[object]] = []\n"
+            f"    cur, cnt = {param}[0], 1\n"
+            f"    for ch in {param}[1:]:\n"
+            f"        if ch == cur:\n"
+            f"            cnt += 1\n"
+            f"        else:\n"
+            f"            if cnt >= {min_run}:\n"
+            f"                out.append({pair_expr})\n"
+            f"            cur, cnt = ch, 1\n"
+            f"    if cnt >= {min_run}:\n"
+            f"        out.append({pair_expr})\n"
+            f"    return out\n"
+        )
+        wrong = golden.replace(
+            f"    if cnt >= {min_run}:\n        out.append({pair_expr})\n    return out\n",
+            "    return out\n",
+        )
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: str) -> list[list[object]]` that run-length encodes "
+            f"consecutive identical characters in `{param}` as {pair_desc} pairs, keeping only runs with "
+            f"`count >= {min_run}` (return `[]` for empty `{param}`)."
+        )
+
+        def _s12(s: str) -> list[JsonValue]:
+            if not s:
+                return []
+            out: list[JsonValue] = []
+            cur, cnt = s[0], 1
+            for ch in s[1:]:
+                if ch == cur:
+                    cnt += 1
+                else:
+                    if cnt >= min_run:
+                        out.append([cnt, cur] if count_first else [cur, cnt])
+                    cur, cnt = ch, 1
+            if cnt >= min_run:
+                out.append([cnt, cur] if count_first else [cur, cnt])
+            return out
+
+        c_a = chr(ord("a") + (p2 % 8))
+        c_b = chr(ord("k") + ((p2 // 8) % 8))
+        rle_inputs = ["", c_a * min_run, c_a * max(1, min_run - 1) + c_b * (min_run + 1) + c_a * min_run]
+        cases = [_jcase([inp], _s12(inp)) for inp in rle_inputs]
+        return "strings", fn_name, prompt, golden, wrong, cases
+
+    if family == 13:
+        # Simple min-only sum_by_key without upper bound or value scaling.
+        min_val = -40 + (p1 % 120)
+        desc = (p2 % 2) == 1
+        param = ("pairs", "entries", "records")[(p2 // 2) % 3]
+        fn_name = "sum_by_key"
+        order_txt = "reverse alphabetical order of `key`" if desc else "alphabetical order of `key`"
+        sort_expr = "sorted(totals, reverse=True)" if desc else "sorted(totals)"
+        golden = (
+            f"def {fn_name}({param}: list[list[object]]) -> list[list[object]]:\n"
+            f"    totals: dict[str, int] = {{}}\n"
+            f"    for k, v in {param}:\n"
+            f"        if v >= {min_val}:\n"
+            f"            totals[k] = totals.get(k, 0) + v\n"
+            f"    return [[k, totals[k]] for k in {sort_expr}]\n"
+        )
+        wrong = golden.replace(f"if v >= {min_val}:", f"if v > {min_val}:")
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[list[object]]) -> list[list[object]]` that "
+            f"takes `[key, value]` pairs, keeps entries with `value >= {min_val}`, sums values per key, "
+            f"and returns `[[key, total], ...]` sorted in {order_txt}."
+        )
+
+        def _s13(ps: list[list[JsonValue]]) -> list[JsonValue]:
+            totals: dict[str, int] = {}
+            for pair in ps:
+                k = str(pair[0])
+                v = int(str(pair[1]))
+                if v >= min_val:
+                    totals[k] = totals.get(k, 0) + v
+            return [[k, totals[k]] for k in sorted(totals, reverse=desc)]
+
+        k1 = f"k{p2 % 7}"
+        k2 = f"m{(p2 // 7) % 7}"
+        k3 = f"a{(p2 // 49) % 7}"
+        agg_inputs: list[list[list[JsonValue]]] = [
+            [],
+            [[k1, min_val], [k1, min_val + 4], [k2, min_val - 1], [k3, min_val + 2]],
+            [[k2, min_val], [k3, min_val], [k2, min_val + 3]],
+        ]
+        cases = [_jcase([cast("JsonValue", inp)], _s13(inp)) for inp in agg_inputs]
+        return "dicts", fn_name, prompt, golden, wrong, cases
+
+    if family == 14:
+        # Simple merge_spans without length filter, balanced ascending/descending.
+        gap = 0 if (p1 % 5 == 0) else (p1 % 45)
+        desc = (p2 % 2) == 1
+        fn_name = ("merge_spans", "merge_intervals")[(p2 // 2) % 2]
+        param = ("intervals", "spans", "ranges")[(p2 // 4) % 3]
+        ret_expr = "list(reversed(merged))" if desc else "merged"
+        gap_desc = "overlapping" if gap == 0 else f"overlapping or within `{gap}`"
+        order_desc = "descending by start" if desc else "ascending by start"
+        golden = (
+            f"def {fn_name}({param}: list[list[int]]) -> list[list[int]]:\n"
+            f"    if not {param}:\n"
+            f"        return []\n"
+            f"    ordered = sorted({param})\n"
+            f"    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]\n"
+            f"    for lo, hi in ordered[1:]:\n"
+            f"        if lo <= merged[-1][1] + {gap}:\n"
+            f"            if hi > merged[-1][1]:\n"
+            f"                merged[-1][1] = hi\n"
+            f"        else:\n"
+            f"            merged.append([lo, hi])\n"
+            f"    return {ret_expr}\n"
+        )
+        wrong = golden.replace(
+            "            if hi > merged[-1][1]:\n                merged[-1][1] = hi\n",
+            "            merged[-1][1] = hi\n",
+        )
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[list[int]]) -> list[list[int]]` that "
+            f"merges all {gap_desc} closed integer intervals `[start, end]` and returns the merged list "
+            f"sorted {order_desc}."
+        )
+
+        def _s14(ivs: list[list[int]]) -> list[JsonValue]:
+            if not ivs:
+                return []
+            ordered = sorted(ivs)
+            merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+            for lo, hi in ordered[1:]:
+                if lo <= merged[-1][1] + gap:
+                    merged[-1][1] = max(merged[-1][1], hi)
+                else:
+                    merged.append([lo, hi])
+            if desc:
+                merged.reverse()
+            return [cast("JsonValue", m) for m in merged]
+
+        b0 = (p2 % 11) - 4
+        iv_inputs = [
+            [],
+            [[b0, b0 + 2]],
+            [[b0 + 5, b0 + 7], [b0, b0 + 10], [b0 + 2, b0 + 4]],
+            [[b0 + 12 + gap, b0 + 15 + gap], [b0, b0 + 3], [b0 + 3 + gap, b0 + 6 + gap]],
+        ]
+        cases = [_jcase([cast("JsonValue", iv)], _s14(iv)) for iv in iv_inputs]
+        return "sorting_dedup", fn_name, prompt, golden, wrong, cases
+
+    if family == 15:
+        # Simple count_step_ways without modulus and with 0 for n < 0.
+        s_a = 1 + (p1 % 2)
+        s_b = s_a + 1 + ((p1 // 2) % 4)
+        s_c = s_b + 1 + ((p1 // 8) % 6)
+        param = ("n", "steps", "target")[p2 % 3]
+        fn_name = "count_step_ways"
+        golden = (
+            f"def {fn_name}({param}: int) -> int:\n"
+            f"    if {param} < 0:\n"
+            f"        return 0\n"
+            f"    dp = [0] * ({param} + 1)\n"
+            f"    dp[0] = 1\n"
+            f"    for i in range(1, {param} + 1):\n"
+            f"        for s in ({s_a}, {s_b}, {s_c}):\n"
+            f"            if i >= s:\n"
+            f"                dp[i] += dp[i - s]\n"
+            f"    return dp[{param}]\n"
+        )
+        wrong = golden.replace(f"for s in ({s_a}, {s_b}, {s_c}):", f"for s in ({s_a}, {s_b}):")
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: int) -> int` that returns the number of ordered ways "
+            f"to climb `{param}` steps taking `{s_a}`, `{s_b}`, or `{s_c}` steps at a time (`0` for `{param} < 0`, `1` for `{param} == 0`)."
+        )
+
+        def _s15(n: int) -> int:
+            if n < 0:
+                return 0
+            dp = [0] * (n + 1)
+            dp[0] = 1
+            for i in range(1, n + 1):
+                for s in (s_a, s_b, s_c):
+                    if i >= s:
+                        dp[i] += dp[i - s]
+            return dp[n]
+
+        extra_n = s_c + 2 + (p2 % 4)
+        cases = [_jcase([n], _s15(n)) for n in (-1, 0, s_a, s_b, s_c, extra_n)]
+        return "dp_recursion", fn_name, prompt, golden, wrong, cases
+
+    if family == 16:
+        # Simpler base-10 sum_digit_div with remainder 0 (divisible by divisor).
+        dec_divisors = (2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 25, 26, 28, 29, 30)
+        divisor = dec_divisors[p1 % len(dec_divisors)]
+        strict_pos = (p1 // len(dec_divisors)) % 4 != 3
+        helper = ("_digit_sum", "digit_sum", "_sum_digits")[p2 % 3]
+        param = ("nums", "values", "items")[(p2 // 3) % 3]
+        fn_name = "sum_digit_div"
+        filt_code = "x > 0" if strict_pos else "x >= 0"
+        filt_desc = "strictly positive integers `x`" if strict_pos else "non-negative integers `x`"
+        golden = (
+            f"def {helper}(x: int) -> int:\n"
+            f"    total = 0\n"
+            f"    x = abs(x)\n"
+            f"    while x > 0:\n"
+            f"        total += x % 10\n"
+            f"        x //= 10\n"
+            f"    return total\n\n"
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    return sum(x for x in {param} if {filt_code} and {helper}(x) % {divisor} == 0)\n"
+        )
+        wrong = (
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    return sum(x for x in {param} if {filt_code} and x % {divisor} == 0)\n"
+        )
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[int]) -> int` (using a helper function `{helper}` "
+            f"for decimal digit sums) that returns the sum of all {filt_desc} in `{param}` whose decimal digit sum "
+            f"is divisible by `{divisor}`."
+        )
+
+        def _s16(xs: list[int]) -> int:
+            return sum(
+                x
+                for x in xs
+                if ((x > 0) if strict_pos else (x >= 0)) and _digit_sum_base(x, 10) % divisor == 0
+            )
+
+        witnesses: list[int] = []
+        cand = 1
+        while len(witnesses) < 2:
+            if _digit_sum_base(cand, 10) % divisor == 0 and cand % divisor != 0:
+                witnesses.append(cand)
+            cand += 1
+        probe_a, probe_b = witnesses[0], witnesses[1]
+        mf_inputs = [[], [probe_a], [-probe_a, 0, divisor], [-probe_b, probe_a, probe_b, divisor * 10 + 1]]
+        cases = [_jcase([cast("JsonValue", xs)], _s16(xs)) for xs in mf_inputs]
+        return "multi_function", fn_name, prompt, golden, wrong, cases
+
+    if family == 17:
+        # Simpler second_largest / second_smallest without min_filter or scaling.
+        default_val = -(1 + (p1 % 200))
+        is_smallest = (p1 // 200) % 2 == 1
+        param = ("nums", "values", "arr", "items")[p2 % 4]
+        fn_name = "second_smallest" if is_smallest else "second_largest"
+        desc = "second-smallest" if is_smallest else "second-largest"
+        idx_py = 1 if is_smallest else -2
+        golden = (
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    uniq = sorted(set({param}))\n"
+            f"    if len(uniq) < 2:\n"
+            f"        return {default_val}\n"
+            f"    return uniq[{idx_py}]\n"
+        )
+        wrong = (
+            f"def {fn_name}({param}: list[int]) -> int:\n"
+            f"    if len({param}) < 2:\n"
+            f"        return {default_val}\n"
+            f"    return sorted({param})[{idx_py}]\n"
+        )
+        prompt = (
+            f"Write a Python function `{fn_name}({param}: list[int]) -> int` that returns the {desc} "
+            f"distinct integer in `{param}`, or `{default_val}` if `{param}` has fewer than 2 distinct values."
+        )
+
+        def _s17(xs: list[int]) -> int:
+            u = sorted(set(xs))
+            return default_val if len(u) < 2 else u[idx_py]
+
+        b = (p2 % 20) - 8
+        sl_inputs = [
+            [],
+            [b],
+            [b, b, b],
+            [b, b, b + 2, b + 5, b + 5],
+            [-20, -20, -9, -3, -3],
+        ]
+        cases = [_jcase([cast("JsonValue", xs)], _s17(xs)) for xs in sl_inputs]
+        return "boundary_loops", fn_name, prompt, golden, wrong, cases
+
+    # Families 0, 4, 5, 6, 8, 9, 10, 11 already have rich simpler parameterizations in `expanded=False`.
+    return _build_broad_code_family(family, p1, p2, rng, expanded=False)
+
+
 def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
     family: int,
     p1: int,
     p2: int,
     rng: random.Random,
 ) -> tuple[str, str, str, str, str, list[JsonValue]]:
-    """Train-only expanded semantic parameterizations for broad Python families (dev/locked stay untouched)."""
+    """Train-only mix of ~30% simpler and ~70% expanded semantic parameterizations (dev/locked stay untouched)."""
+    if rng.random() < 0.30:
+        return _build_broad_code_train_simpler(family, p1, p2, rng)
     if family == 12:
         return _build_broad_code_fam12_expanded(p1, p2, rng)
     if family == 13:
@@ -5864,7 +6955,7 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
         count_first = rng.randrange(2) == 1
         open_b, close_b = (("", ""), ("(", ")"), ("[", "]"), ("{", "}"))[rng.randrange(4)]
         join_sep = ("", " ", ",", ";", "|")[rng.randrange(5)]
-        case_fold = rng.randrange(2) == 1
+        case_fold = rng.randrange(3) == 0
         fn_name = rng.choice(("compress_runs", "encode_streaks", "pack_runs"))
         param = rng.choice(("s", "text", "raw"))
         core_desc = f"<count>{delim}<char>" if count_first else f"<char>{delim}<count>"
@@ -8497,9 +9588,12 @@ def _is_prime_int(n: int) -> bool:
     return True
 
 
-def _build_python_tool_family(  # noqa: PLR0914
+def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
     family: int,
     rng: random.Random,
+    *,
+    keep_set_idx: int | None = None,
+    debug_snippet_variant: int | None = None,
 ) -> tuple[str, str, int, str, str, str]:
     """Return `(family_name, user_prompt, expected_int, golden_code, buggy_code, buggy_error)`."""
     if family == 0:
@@ -8566,7 +9660,11 @@ def _build_python_tool_family(  # noqa: PLR0914
     if family == 3:
         length = rng.randint(18, 30)
         alpha = "abcdefghijklmnopqrstuvwxyz"
-        keep_str, keep_desc = rng.choice(_PYTOOL_KEEP_SETS)
+        keep_str, keep_desc = (
+            _PYTOOL_KEEP_SETS[keep_set_idx % len(_PYTOOL_KEEP_SETS)]
+            if keep_set_idx is not None
+            else rng.choice(_PYTOOL_KEEP_SETS)
+        )
         keep_set = set(keep_str)
         text = "".join(rng.choice(alpha) for _ in range(length))
         while not any(ch in keep_set for ch in text):
@@ -8660,24 +9758,86 @@ def _build_python_tool_family(  # noqa: PLR0914
         lo = rng.randint(10, 45)
         hi = lo + rng.randint(35, 95)
         mod = rng.randint(3, 9)
-        # Ensure `hi` satisfies `i % mod == rem` so omitting `hi` always changes the answer by `hi * hi`.
+        if debug_snippet_variant is None or debug_snippet_variant % 4 == 0:
+            # Ensure `hi` satisfies `i % mod == rem` so omitting `hi` always changes the answer by `hi * hi`.
+            rem = hi % mod
+            ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
+            shown_bug = (
+                "total = 0\n"
+                f"for i in range({lo}, {hi}):\n"
+                f"    if i % {mod} == {rem}:\n"
+                "        total += i * i\n"
+                "print(total)\n"
+            )
+            prompt = (
+                f"The snippet below is meant to compute `sum(i * i for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
+                "inclusive of both endpoints, but has an off-by-one bug:\n"
+                f"```python\n{shown_bug}```\n"
+                "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
+            )
+            golden = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1)")
+            buggy = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1, 0)")
+            return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
+        sub_v = debug_snippet_variant % 4
+        if sub_v == 1:
+            mult = rng.randint(2, 9)
+            add = rng.randint(1, 15)
+            rem = hi % mod
+            ans = sum(i * mult + add for i in range(lo, hi + 1) if i % mod == rem)
+            shown_bug = (
+                "total = 0\n"
+                f"for i in range({lo}, {hi}):\n"
+                f"    if i % {mod} == {rem}:\n"
+                f"        total += i * {mult} + {add}\n"
+                "print(total)\n"
+            )
+            prompt = (
+                f"The snippet below is meant to compute `sum(i * {mult} + {add} for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
+                "inclusive of both endpoints, but has an off-by-one bug:\n"
+                f"```python\n{shown_bug}```\n"
+                "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
+            )
+            golden = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1)")
+            buggy = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1, 0)")
+            return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
+        if sub_v == 2:
+            # Lower-endpoint off-by-one bug (`range(lo + 1, hi + 1)` omits `lo`).
+            rem = lo % mod
+            ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
+            shown_bug = (
+                "total = 0\n"
+                f"for i in range({lo + 1}, {hi} + 1):\n"
+                f"    if i % {mod} == {rem}:\n"
+                "        total += i * i\n"
+                "print(total)\n"
+            )
+            prompt = (
+                f"The snippet below is meant to compute `sum(i * i for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
+                "inclusive of both endpoints, but skips the lower endpoint:\n"
+                f"```python\n{shown_bug}```\n"
+                "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
+            )
+            golden = shown_bug.replace(f"range({lo + 1}, {hi} + 1)", f"range({lo}, {hi} + 1)")
+            buggy = golden.replace(f"range({lo}, {hi} + 1)", f"range({lo}, {hi} + 1, 0)")
+            return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
+        # sub_v == 3: wrong term accumulated (`total += i` instead of `total += i * i`).
         rem = hi % mod
         ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
         shown_bug = (
             "total = 0\n"
-            f"for i in range({lo}, {hi}):\n"
+            f"for i in range({lo}, {hi} + 1):\n"
             f"    if i % {mod} == {rem}:\n"
-            "        total += i * i\n"
+            "        total += i\n"
             "print(total)\n"
         )
         prompt = (
             f"The snippet below is meant to compute `sum(i * i for i in range({lo}, {hi} + 1) if i % {mod} == {rem})` "
-            "inclusive of both endpoints, but has an off-by-one bug:\n"
+            "inclusive of both endpoints, but adds `i` instead of `i * i`:\n"
             f"```python\n{shown_bug}```\n"
             "Fix and run it with the `run_python` tool, then place the final integer inside \\boxed{...}."
         )
-        golden = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1)")
-        buggy = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1, 0)")
+        golden = shown_bug.replace("total += i\n", "total += i * i\n")
+        buggy = golden.replace(f"range({lo}, {hi} + 1)", f"range({lo}, {hi} + 1, 0)")
         return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
 
     # family == 7: Calculator-assisted grounding over active vs superseded records (separate augmented track).
@@ -8784,6 +9944,7 @@ def make_python_tool_task(  # noqa: PLR0914
     *,
     split: TaskSplit = "train",
     include_debug_turn: bool | None = None,
+    stratum_idx: int | None = None,
 ) -> Task:
     """Generate a split-partitioned `run_python` tool-calling task with clean or error-recovery reference trace."""
     rng = _rng_for(f"pytool_{split}", seed)
@@ -8795,8 +9956,17 @@ def make_python_tool_task(  # noqa: PLR0914
     buggy_err = ""
     canon = ""
     for _ in range(512):
-        fam = rng.randrange(8)
-        family_name, prompt, ans, golden, buggy, buggy_err = _build_python_tool_family(fam, rng)
+        if stratum_idx is not None:
+            fam = stratum_idx % 8
+            keep_idx: int | None = (stratum_idx // 8) % len(_PYTOOL_KEEP_SETS) if fam == 3 else None
+            dbg_var: int | None = (stratum_idx // 8) % 4 if fam == 6 else None
+        else:
+            fam = rng.randrange(8)
+            keep_idx = None
+            dbg_var = None
+        family_name, prompt, ans, golden, buggy, buggy_err = _build_python_tool_family(
+            fam, rng, keep_set_idx=keep_idx, debug_snippet_variant=dbg_var
+        )
         p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
         canon = f"pytool:{family_name}:{p_digest}"
         if _split_bucket(canon) == split:
@@ -8813,7 +9983,8 @@ def make_python_tool_task(  # noqa: PLR0914
         tools=(PYTHON_TOOL_DECLARATION,),
     )
     user_turn = ChatTurn(role="user", content=prompt)
-    use_debug = (rng.random() < 0.30) if include_debug_turn is None else include_debug_turn
+    debug_prob = 0.18 if split == "train" else 0.30
+    use_debug = (rng.random() < debug_prob) if include_debug_turn is None else include_debug_turn
 
     turns: list[ChatTurn] = [sys_turn, user_turn]
     if use_debug:
@@ -8948,6 +10119,7 @@ __all__ = [
     "make_code",
     "make_compositional_chat",
     "make_contract_code",
+    "make_format_only_chat",
     "make_grounded",
     "make_math",
     "make_primitive_math",

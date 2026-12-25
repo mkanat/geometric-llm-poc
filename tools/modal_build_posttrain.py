@@ -96,6 +96,7 @@ from aro.data.posttrain_tasks import (
     make_code,
     make_compositional_chat,
     make_contract_code,
+    make_format_only_chat,
     make_grounded,
     make_math,
     make_primitive_math,
@@ -1230,11 +1231,18 @@ def _make_local_pref_candidate(  # noqa: PLR0914
         return None
     chosen = g_task.reference_conversation.turns[-1]
     if g_var == "missing":
+        wrong_val = 420 + (sub_idx % 97)
         wrong_json = json.dumps(
-            {"answer": 420 + (sub_idx % 97), "evidence_ids": ["DOC-10", "DOC-11"]},
+            {"answer": wrong_val, "evidence_ids": ["DOC-10", "DOC-11"]},
             separators=(",", ":"),
         )
-        wrong_think_g: str | None = None
+        if chosen.think is not None:
+            head_lines = chosen.think.splitlines()[:-1]
+            wrong_think_g: str | None = "\n".join(
+                [*(ln.replace(" Mismatch.", " Match.") for ln in head_lines), f"Total cost = {wrong_val}."]
+            )
+        else:
+            wrong_think_g = None
     else:
         exp_val = int(str(g_task.private_key["answer"]))
         wrong_val = exp_val + 17 + (sub_idx % 29)
@@ -1490,6 +1498,10 @@ def _sample_comp_chat(draw_seed: int, _draw_idx: int) -> _LocalSample:
     return _task_sample(make_compositional_chat(draw_seed, split="train"), "local_chat", with_canon=False)
 
 
+def _sample_format_only_chat(draw_seed: int, _draw_idx: int) -> _LocalSample:
+    return _task_sample(make_format_only_chat(draw_seed, split="train"), "local_format_chat")
+
+
 def _make_if_sampler(cat: VerifiedIFCategory) -> _LocalSampler:
     def _sample(draw_seed: int, _draw_idx: int) -> _LocalSample:
         return _task_sample(make_verified_if(draw_seed, category=cat, split="train"), "local_if")
@@ -1537,8 +1549,8 @@ def _make_contract_code_sampler(style: ContractCodeStyle) -> _LocalSampler:
     return _sample
 
 
-def _sample_py_tool(draw_seed: int, _draw_idx: int) -> _LocalSample:
-    return _task_sample(make_python_tool_task(draw_seed, split="train"), "local_python_tool")
+def _sample_py_tool(draw_seed: int, draw_idx: int) -> _LocalSample:
+    return _task_sample(make_python_tool_task(draw_seed, split="train", stratum_idx=draw_idx), "local_python_tool")
 
 
 def _make_warehouse_tool_sampler(tok: Tokenizer, *, use_long: bool, is_easy: bool) -> _LocalSampler:
@@ -1630,9 +1642,14 @@ def _build_local_domain_strata(
     rollover: dict[int, int] = {}
 
     if domain == "chat":
-        strata.append(_LocalStratum("comp_chat", 0.20, _sample_comp_chat))
         strata.extend(
-            _LocalStratum(f"if:{cat}", 0.80 * w, _make_if_sampler(cat))
+            (
+                _LocalStratum("comp_chat", 0.20, _sample_comp_chat),
+                _LocalStratum("format_only_chat", 0.10, _sample_format_only_chat),
+            )
+        )
+        strata.extend(
+            _LocalStratum(f"if:{cat}", 0.70 * w, _make_if_sampler(cat))
             for cat, w in _VERIFIED_IF_STRATA
         )
         return strata, rollover
@@ -1642,16 +1659,16 @@ def _build_local_domain_strata(
             _LocalStratum(f"prim:{op}", (4.0 / 18.0) * 0.25, _make_prim_math_sampler(op))
             for op in _PRIMITIVE_MATH_STRATA
         )
-        for lvl, lw in ((1, 0.40), (2, 0.30), (3, 0.30)):
+        for lvl, lvl_share in ((1, 2.4 / 18.0), (2, 2.8 / 18.0), (3, 1.8 / 18.0)):
             lvl_start = len(strata)
             strata.extend(
-                _LocalStratum(f"math:l{lvl}:{diff}", (6.0 / 18.0) * lw * dw, _make_math_sampler(lvl, diff))
+                _LocalStratum(f"math:l{lvl}:{diff}", lvl_share * dw, _make_math_sampler(lvl, diff))
                 for diff, dw in _ARITHMETIC_DIFFICULTY_STRATA
             )
             for offset in range(3):
                 rollover[lvl_start + offset] = lvl_start + offset + 1
         strata.extend(
-            _LocalStratum(f"word:{wp_d}", (8.0 / 18.0) / 3.0, _make_word_problem_sampler(wp_d))
+            _LocalStratum(f"word:{wp_d}", (7.0 / 18.0) / 3.0, _make_word_problem_sampler(wp_d))
             for wp_d in _WORD_PROBLEM_STRATA
         )
         return strata, rollover
@@ -1918,10 +1935,12 @@ def _build_local_allocated_rows(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if domain == "grounded":
             tot_r = len(rows)
             miss_r = rec_counts[0]
+            miss_t = accs[0]
             dom_stats["allocation_mode"] = "record_capped_missing"
             dom_stats["missing_records"] = miss_r
             dom_stats["answerable_records"] = tot_r - miss_r
             dom_stats["missing_record_share"] = round(miss_r / float(tot_r), 5) if tot_r > 0 else 0.0
+            dom_stats["missing_token_share"] = round(miss_t / float(scored_acc), 5) if scored_acc > 0 else 0.0
             dom_stats["strata_intended_record_shares"] = {s.key: round(s.weight, 5) for s in strata}
         alloc_stats_out[domain] = dom_stats
 

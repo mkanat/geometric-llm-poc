@@ -2694,3 +2694,227 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
             output_root=tmp_path,
             device_type="cpu",
         )
+
+
+def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0914, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`python_tool` eval surfaces exact `step_python_tool_turn` errors in `failure_reason` and `domain_diagnostics`."""
+    from tokenizers import Tokenizer  # noqa: PLC0415
+    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
+    from tokenizers.models import BPE  # noqa: PLC0415
+    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
+    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
+
+    from aro.data.chat_format import (  # noqa: PLC0415
+        IM_END_ID,
+        TOOL_CALL_CLOSE_ID,
+        TOOL_CALL_OPEN_ID,
+        V5_SPECIAL_TOKENS,
+    )
+    from aro.inference import ActionBatch, StaticInferenceSession  # noqa: PLC0415
+    from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+    from aro.train.posttrain_eval import EvalCase  # noqa: PLC0415
+    from aro.train.posttrain_sandbox import SubprocessSandboxBackend  # noqa: PLC0415
+    from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
+
+    tok = Tokenizer(BPE(unk_token=None))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
+    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
+    tok.train_from_iterator(
+        ['{"id":"c0","name":"run_python","arguments":{"code":"print(1)"}}', r"\boxed{1}"],
+        trainer=BpeTrainer(
+            vocab_size=320,
+            min_frequency=1,
+            special_tokens=list(V5_SPECIAL_TOKENS),
+            initial_alphabet=ByteLevel.alphabet(),
+        ),
+    )
+    tok.encode_special_tokens = True
+    tok_path = tmp_path / "tok.json"
+    tok.save(str(tok_path))
+    bt = [tok.decode([i], skip_special_tokens=False).encode("utf-8") for i in range(tok.get_vocab_size())]
+
+    # Direct `_verify_eval_case` unit checks for detailed vs bare tool failure reasons.
+    ans_ids = (*tok.encode(r"\boxed{1}", add_special_tokens=False).ids, IM_END_ID)
+    v_detail = posttrain_worker._verify_eval_case(  # pyright: ignore[reportPrivateUsage]
+        EvalCase("py0", "g0", "python_tool", (0, 4), max_new_tokens=16),
+        ans_ids,
+        task_map={},
+        chat_constraints={},
+        bt=bt,
+        sandbox_backend=SubprocessSandboxBackend(),
+        tool_failed=True,
+        tool_failure_reason="reused_call_id",
+    )
+    assert v_detail.passed is False
+    assert v_detail.failure_reason == "invalid_intermediate_tool_call:reused_call_id"
+
+    ckpt_p = tmp_path / "base.pt"
+    m = AROLanguageModel(
+        AROLMConfig(
+            vocab_size=tok.get_vocab_size(),
+            max_seq_len=2048,
+            num_channels=4,
+            spatial_dim=8,
+            emergent_frame_dim=8,
+            n_layers=1,
+            n_heads=2,
+            scalar_dim=16,
+            eod_token_id=0,
+        )
+    )
+    save_model_checkpoint(ckpt_p, m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
+    ckpt_sha = sha256_file(ckpt_p)
+
+    # Identify exact `python_tool` prompt prefix for the 1-case dev panel so scripted turns hit only `python_tool`.
+    panel, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
+        tok,
+        panel_id="aro_eval_dev_42",
+        panel_kind="dev",
+        cases_per_domain=1,
+        seed=42,
+        max_new_tokens=128,
+        grounded_budget=256,
+        model_max_seq_len=2048,
+    )
+    py_prefix = list(next(c.prompt_ids for c in panel.cases if c.domain == "python_tool"))
+
+    def _py_call(call_id: str, args: dict[str, object]) -> tuple[int, ...]:
+        js = json.dumps({"id": call_id, "name": "run_python", "arguments": args})
+        return (TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID)
+
+    scenarios: tuple[tuple[str, list[tuple[int, ...]], str], ...] = (
+        (
+            "reused_id",
+            [_py_call("c0", {"code": "print(1)"}), _py_call("c0", {"code": "print(2)"})],
+            "invalid_intermediate_tool_call:reused_call_id",
+        ),
+        (
+            "bad_args",
+            [_py_call("c0", {"wrong": 1})],
+            "invalid_intermediate_tool_call:invalid_python_tool_args",
+        ),
+        (
+            "max_turns",
+            [
+                _py_call("c0", {"code": "print(1)"}),
+                _py_call("c1", {"code": "print(2)"}),
+                _py_call("c2", {"code": "print(3)"}),
+                _py_call("c3", {"code": "print(4)"}),
+            ],
+            "invalid_intermediate_tool_call:max_python_tool_turns_exceeded",
+        ),
+        (
+            "missing_call",
+            [ans_ids],
+            "invalid_intermediate_tool_call:missing_python_tool_call",
+        ),
+    )
+
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+
+    for tag, scripted_turns, expected_reason in scenarios:
+        turn_cursor = 0
+
+        def _scripted_sample(
+            self: StaticInferenceSession,
+            prompt_ids: list[list[int]],
+            _seq: list[tuple[int, ...]] = scripted_turns,
+            _pfx: list[int] = py_prefix,
+            **_kwargs: object,
+        ) -> ActionBatch:
+            nonlocal turn_cursor
+            _ = self
+            acts: list[tuple[int, ...]] = []
+            for p_row in prompt_ids:
+                if [int(t) for t in p_row[: len(_pfx)]] == _pfx and turn_cursor < len(_seq):
+                    acts.append(_seq[turn_cursor])
+                    turn_cursor += 1
+                else:
+                    acts.append((IM_END_ID,))
+            return ActionBatch(
+                prompt_ids=tuple(tuple(int(t) for t in p) for p in prompt_ids),
+                action_ids=tuple(acts),
+                behavior_log_probs=tuple(tuple(0.0 for _ in a) for a in acts),
+                stop_reasons=tuple("im_end" for _ in acts),
+                group_indices=tuple(range(len(acts))),
+            )
+
+        monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+        with monkeypatch.context() as mp:
+            mp.setattr(StaticInferenceSession, "sample_actions", _scripted_sample)
+            _, ev_out = posttrain_worker.run_worker_payload(
+                {
+                    "stage": "eval",
+                    "eval_stage": "sft",
+                    "eval_panel": "dev",
+                    "eval_cases_per_domain": 1,
+                    "eval_max_new_tokens": 128,
+                    "parent_checkpoint": str(ckpt_p),
+                    "parent_sha256": ckpt_sha,
+                    "tokenizer_path": str(tok_path),
+                    "bootstrap_resamples": 100,
+                    "sandbox_backend": "subprocess",
+                    "attempt_relpath": f"att_py_diag_{tag}",
+                    "enforce_c8_contract": False,
+                },
+                data_root=tmp_path,
+                output_root=tmp_path,
+                device_type="cpu",
+            )
+        assert turn_cursor == len(scripted_turns)
+        rep_cases = cast("list[dict[str, object]]", cast("dict[str, object]", ev_out["report"])["cases"])
+        py_case = next(c for c in rep_cases if c["domain"] == "python_tool")
+        assert py_case["passed"] is False
+        assert py_case["failure_reason"] == expected_reason
+        py_diag = cast("dict[str, object]", cast("dict[str, object]", ev_out["domain_diagnostics"])["python_tool"])
+        assert py_diag["failure_reasons"] == {expected_reason: 1}
+
+
+def test_rl_task_batch_python_tool_covers_all_eight_families() -> None:
+    """`_make_rl_task_batch` stratifies `python_tool` via `occ` so all 8 families appear uniformly."""
+    from collections import Counter  # noqa: PLC0415
+
+    from tokenizers import Tokenizer  # noqa: PLC0415
+    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
+    from tokenizers.models import BPE  # noqa: PLC0415
+    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
+    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
+
+    from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    tok = Tokenizer(BPE(unk_token=None))
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
+    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
+    tok.train_from_iterator(
+        ["system user assistant tool run_python Project Aurora DOC-01 SKU-100"],
+        trainer=BpeTrainer(
+            vocab_size=256,
+            min_frequency=1,
+            special_tokens=list(V5_SPECIAL_TOKENS),
+            initial_alphabet=ByteLevel.alphabet(),
+        ),
+    )
+    tok.encode_special_tokens = True
+    fams: Counter[str] = Counter()
+    for batch_idx in range(8):
+        tasks, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
+            tok,
+            batch_idx=batch_idx,
+            prompts_per_batch=16,
+            seed=42,
+            grounded_budget=256,
+            max_new_tokens=256,
+            compute_max_new_tokens=False,
+        )
+        for t in tasks:
+            if t.private_key.get("tool_kind") == "python_repl":
+                fams[str(t.private_key["family"])] += 1
+    assert len(fams) == 8
+    assert all(cnt == 4 for cnt in fams.values())

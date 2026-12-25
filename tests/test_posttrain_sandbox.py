@@ -13,6 +13,7 @@ from aro.train.posttrain_sandbox import (
     CHILD_RUNNER_SOURCE,
     HANDSHAKE_PREFIX,
     MAX_STREAM_BYTES,
+    SANDBOX_OUTER_TTL_SECONDS,
     SandboxInfraError,
     SandboxJob,
     SandboxRawResult,
@@ -395,3 +396,112 @@ def test_modal_sandbox_retries_pre_handshake_sigkill_blip(monkeypatch: pytest.Mo
     res = backend.run(b"{}", timeout_s=3.0)
     assert calls == 2
     assert res.exit_code == 0
+
+
+def test_child_sigalrm_wall_timer_and_modal_ttl_headroom() -> None:
+    """Child SIGALRM wall timer fires inside `try/except Exception`, maps to non-infra timeout, and Modal TTL headroom is widened."""
+    from aro.train.posttrain_sandbox import ModalSandboxBackend  # noqa: PLC0415
+
+    assert SANDBOX_OUTER_TTL_SECONDS == 30
+    assert issubclass(posttrain_child._WallTimeoutError, BaseException)  # pyright: ignore[reportPrivateUsage]
+    assert not issubclass(posttrain_child._WallTimeoutError, Exception)  # pyright: ignore[reportPrivateUsage]
+
+    # Broker forwards requested `timeout_s` into the trusted child payload.
+    fake = _FakeBackend([(SandboxRawResult(0, b'{"status":"ok","nonce":"__NONCE__","invoked_cases":1,"outputs":[1]}', b""), True)])
+    v_ok = verify_one(SandboxJob("j_to", "python", "def solve(x): return x", "solve", ((1,),), (1,)), fake, timeout_s=1.75)
+    assert v_ok.passed is True
+    sent = cast("dict[str, object]", json.loads(fake.payloads[0].decode("utf-8")))
+    assert sent["timeout_s"] == pytest.approx(1.75)
+
+    # ModalSandboxBackend._exec_in_sandbox uses `max(12, min(30, ceil(timeout_s) + 9))`.
+    seen_timeouts: list[int] = []
+
+    class _FakeStdin:
+        def write(self, data: bytes) -> None:
+            _ = data
+
+        def write_eof(self) -> None:
+            return None
+
+        def drain(self) -> None:
+            return None
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin: _FakeStdin = _FakeStdin()
+            self.stdout: list[bytes] = [b"ARO_HANDSHAKE:x\n{}"]
+            self.stderr: list[bytes] = []
+
+        def wait(self) -> int:
+            return 0
+
+    class _FakeModalSb:
+        def exec(self, *args: object, timeout: int, text: bool) -> _FakeProc:
+            _ = (args, text)
+            seen_timeouts.append(timeout)
+            return _FakeProc()
+
+        def terminate(self) -> None:
+            return None
+
+    modal_sb = ModalSandboxBackend()
+    _ = modal_sb._exec_in_sandbox(_FakeModalSb(), b"{}", 3.0)  # pyright: ignore[reportArgumentType, reportPrivateUsage]
+    _ = modal_sb._exec_in_sandbox(_FakeModalSb(), b"{}", 25.0)  # pyright: ignore[reportArgumentType, reportPrivateUsage]
+    assert seen_timeouts == [12, 30]
+
+    # Real child runner: `SIGALRM` fires cleanly even inside `try: time.sleep(5) except Exception: pass`!
+    backend = SubprocessSandboxBackend()
+    sleep_catch_code = (
+        "import time\n"
+        "def solve(x):\n"
+        "    if x > 0:\n"
+        "        try:\n"
+        "            time.sleep(5.0)\n"
+        "        except Exception:\n"
+        "            return 999\n"
+        "    return x\n"
+    )
+    raw = backend.run(
+        json.dumps(
+            {
+                "nonce": "n_alrm",
+                "language": "python",
+                "code": sleep_catch_code,
+                "function_name": "solve",
+                "case_args": [[0], [1]],
+                "timeout_s": 0.2,
+            }
+        ).encode("utf-8"),
+        timeout_s=3.0,
+    )
+    assert raw.exit_code == 0
+    assert raw.timed_out is False
+    lines = raw.stdout.decode("utf-8").splitlines()
+    assert lines[0] == f"{HANDSHAKE_PREFIX}n_alrm"
+    assert json.loads(lines[1]) == {
+        "status": "timeout",
+        "error": "wall_timeout",
+        "invoked_cases": 1,
+        "nonce": "n_alrm",
+    }
+
+    # End-to-end `verify_one` and `execute_python_script` map child wall timeout to `timeout` with `infra_error=False`.
+    verdict = verify_one(
+        SandboxJob("catch_sleep", "python", sleep_catch_code, "solve", ((1,),), (999,)),
+        backend,
+        timeout_s=0.2,
+    )
+    assert verdict.passed is False
+    assert verdict.status == "timeout"
+    assert verdict.failure_reason == "wall_timeout"
+    assert verdict.infra_error is False
+
+    script_res = execute_python_script(
+        'import time\ntry:\n    time.sleep(5.0)\nexcept Exception:\n    pass\nprint("escaped")\n',
+        backend=backend,
+        timeout_s=0.2,
+    )
+    assert script_res.ok is False
+    assert script_res.error == "wall_timeout"
+    assert script_res.infra_error is False
+    assert "escaped" not in script_res.stdout

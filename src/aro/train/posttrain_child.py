@@ -26,6 +26,14 @@ FSIZE_LIMIT_BYTES = 1_048_576
 STRICT_AS_BYTES = 256 * 1024 * 1024
 
 
+class _WallTimeoutError(BaseException):
+    """Raised on `SIGALRM` so candidate `except Exception:` blocks cannot suppress wall timeouts."""
+
+
+def _handle_wall_timeout(_signum: int, _frame: types.FrameType | None) -> None:  # pragma: no cover - SIGALRM handler
+    raise _WallTimeoutError
+
+
 def apply_resource_limits(*, strict_container_limits: bool = False) -> None:  # pragma: no cover - subprocess child limits
     """Apply strict POSIX CPU, open-file, file-size, and optional container AS/NPROC caps."""
     _ = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
@@ -69,15 +77,18 @@ def _execute_python_raw(  # pragma: no cover - subprocess child execution
         }
 
     outputs: list[object] = []
-    for idx, args in enumerate(case_args):
-        try:
-            outputs.append(fn_obj(*args))
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "status": "runtime_error",
-                "error": _clean_utf8(f"case {idx}: {type(exc).__name__}: {exc}"),
-                "invoked_cases": len(outputs),
-            }
+    try:
+        for idx, args in enumerate(case_args):
+            try:
+                outputs.append(fn_obj(*args))
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "status": "runtime_error",
+                    "error": _clean_utf8(f"case {idx}: {type(exc).__name__}: {exc}"),
+                    "invoked_cases": len(outputs),
+                }
+    except _WallTimeoutError:
+        return {"status": "timeout", "error": "wall_timeout", "invoked_cases": len(outputs)}
     return {"status": "ok", "outputs": outputs, "invoked_cases": len(outputs)}
 
 
@@ -137,10 +148,24 @@ def _encode_receipt(result: dict[str, object], captured_bytes: int, nonce: str) 
     return encoded
 
 
+def _dispatch_request(  # pragma: no cover - subprocess child dispatch
+    req: dict[str, object], mode: str
+) -> dict[str, object]:
+    lang = str(req.get("language", "python"))
+    if lang != "python":
+        return {"status": "unsupported_language", "error": f"language={lang!r}", "invoked_cases": 0}
+    if mode == "exec_script":
+        return _execute_python_script_raw(str(req["code"]))
+    return _execute_python_raw(
+        str(req["code"]),
+        str(req["function_name"]),
+        cast("list[list[object]]", req["case_args"]),
+    )
+
+
 def main() -> int:  # pragma: no cover - subprocess child entrypoint
     """Read one JSON job from stdin, apply limits, emit handshake, capture candidate I/O, and write receipt."""
-    strict_limits = "--strict-limits" in sys.argv[1:]
-    apply_resource_limits(strict_container_limits=strict_limits)
+    apply_resource_limits(strict_container_limits="--strict-limits" in sys.argv[1:])
     raw = sys.stdin.buffer.read(MAX_OUTPUT_BYTES + 1)
     if len(raw) > MAX_OUTPUT_BYTES:
         _ = sys.stdout.write(json.dumps({"status": "input_overflow", "error": "stdin too large"}))
@@ -155,22 +180,21 @@ def main() -> int:  # pragma: no cover - subprocess child entrypoint
     cap_err_fd = _open_capture_fd("aro_candidate_err", 2)
 
     _write_all(receipt_fd, f"ARO_HANDSHAKE:{nonce}\n".encode())
-    lang = str(req.get("language", "python"))
     mode = str(req.get("mode", "call_function"))
-    if lang != "python":
-        result: dict[str, object] = {
-            "status": "unsupported_language",
-            "error": f"language={lang!r}",
-            "invoked_cases": 0,
-        }
-    elif mode == "exec_script":
-        result = _execute_python_script_raw(str(req["code"]))
-    else:
-        result = _execute_python_raw(
-            str(req["code"]),
-            str(req["function_name"]),
-            cast("list[list[object]]", req["case_args"]),
-        )
+    raw_timeout = req.get("timeout_s")
+    wall_timeout_s = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else None
+    result: dict[str, object]
+    try:
+        if wall_timeout_s is not None:
+            _ = signal.signal(signal.SIGALRM, _handle_wall_timeout)
+            _ = signal.setitimer(signal.ITIMER_REAL, wall_timeout_s)
+        result = _dispatch_request(req, mode)
+    except _WallTimeoutError:
+        result = {"status": "timeout", "error": "wall_timeout", "invoked_cases": 0}
+    finally:
+        if wall_timeout_s is not None:
+            _ = signal.setitimer(signal.ITIMER_REAL, 0.0)
+            _ = signal.signal(signal.SIGALRM, signal.SIG_DFL)
 
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(OSError, ValueError):

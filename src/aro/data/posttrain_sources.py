@@ -1674,7 +1674,12 @@ def _sample_assertions(prompt: str, fn: ast.FunctionDef) -> tuple[str, ...]:
     return tuple(dict.fromkeys(assertions))
 
 
-_CLOCK_READ = re.compile(r"\b(?:datetime\.(?:now|utcnow|today)|date\.today|time\.(?:time|time_ns|monotonic|perf_counter))\s*\(")
+_UNSEEDED_INPUT = re.compile(
+    r"\b(?:datetime\.(?:now|utcnow|today)|date\.today|time\.(?:time|monotonic|perf_counter)(?:_ns)?"
+    + r"|SystemRandom|urandom|getrandom|uuid[14]|secrets\.\w+)\s*\("
+    + r"|\b(?:from\s+secrets\s+import|import\s+secrets)\b"
+    + r"|\b(?:Random|random\.seed)\s*\(\s*(?:None\s*)?\)"
+)
 
 
 def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
@@ -1685,9 +1690,8 @@ def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str,
     if len(blocks) != 1 or _LANG_ALIASES.get(blocks[0][1].casefold()) != "python":
         return None
     code = blocks[0][2]
-    # Equality at a time boundary and the uniqueness of successive timestamps
-    # depend on clock resolution even when both random seeds are fixed.
-    if _CLOCK_READ.search(code) or any(_CLOCK_READ.search(test) for test in tests):
+    # Seeding random cannot control the clock or OS entropy in a program or its assertions.
+    if _UNSEEDED_INPUT.search(code) or any(_UNSEEDED_INPUT.search(test) for test in tests):
         return None
     try:
         with warnings.catch_warnings():

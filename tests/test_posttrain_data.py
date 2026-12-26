@@ -3953,6 +3953,20 @@ def test_code_tests_use_fixed_dates_instead_of_reading_the_clock() -> None:
     assert python_test_plan(fixed, (*cases, "assert age(date.today()) == 0")) is None
 
 
+def test_imported_python_cannot_draw_fresh_randomness_during_admission() -> None:
+    cases = ("assert choose([1, 2]) in (1, 2)", "assert choose([3, 4]) in (3, 4)")
+    seeded = _function_reply("import random\ndef choose(xs): return random.choice(xs)")
+    assert python_test_plan(seeded, cases) is not None
+    for program in (
+        "import secrets\ndef choose(xs): return secrets.choice(xs)",
+        "from secrets import choice\ndef choose(xs): return choice(xs)",
+        "import random\ndef choose(xs): return random.SystemRandom().choice(xs)",
+        "import random\ndef choose(xs): return random.Random().choice(xs)",
+    ):
+        assert python_test_plan(_function_reply(program), cases) is None
+    assert python_test_plan(seeded, ("import secrets", *cases, "assert secrets.randbelow(2) == 0")) is None
+
+
 def test_require_two_distinct_direct_cases_on_one_emitted_function() -> None:
     body = "def f(x): return x\ndef g(y): return y"
     conv = _function_reply(body)

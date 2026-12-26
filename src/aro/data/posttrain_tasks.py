@@ -3361,12 +3361,12 @@ _FMT_CHAT_CATEGORIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[s
             "Added clearer validation errors to the {subj} configuration loader.",
             "Reduced memory overhead in the {subj} background worker pool.",
             "Updated telemetry dashboards for the {subj} requested by the {team}.",
-            "Streamlined startup initialization for the {subj} for the {win}.",
+            "Improved startup time for the {subj} during the {win}.",
             "Hardened timeout handling when the {subj} calls upstream services.",
             "Added export filters to the {subj} reporting endpoint.",
             "Improved batch throughput on the {subj} by pooling connections.",
             "Resolved a formatting glitch in {subj} audit summaries.",
-            "Tightened input parsing rules across the {subj} public API.",
+            "Tightened input validation for requests to the {subj}.",
             "Expanded health-check detail emitted by the {subj} status route.",
         ),
         (
@@ -3826,7 +3826,7 @@ _IF_AUDIENCES: tuple[str, ...] = (
     "incoming staff",
     "workshop attendees",
     "site supervisors",
-    "first time participants",
+    "first-time participants",
     "local organizers",
     "returning helpers",
 )
@@ -3870,7 +3870,7 @@ _IF_FOCUS_ACTIONS: dict[str, tuple[str, str]] = {
         "Add a daily reminder to {correction} if {problem}.",
     ),
     "preventive checks": (
-        "Check whether {problem} before you begin and if so {correction}.",
+        "Check whether {problem} and if so {correction} before proceeding.",
         "Make it a standing rule to {correction} if {problem}.",
     ),
     "incident reporting": (
@@ -3882,7 +3882,7 @@ _IF_FOCUS_ACTIONS: dict[str, tuple[str, str]] = {
         "Give the next season's lead written instructions to {correction} if {problem}.",
     ),
     "quality verification": (
-        "Check for this defect before signing off and {correction} if {problem}.",
+        "Before signing off check whether {problem} and if so {correction}.",
         "Withhold signoff and {correction} if {problem}.",
     ),
     "common troubleshooting": (
@@ -3973,12 +3973,12 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Rain barrels beside the tool shed capture roof runoff for hand watering seedlings.",
             "Clean sharp pruning shears make neat cuts on small branches.",
             "Seasonal seed swaps let nearby residents share hardy herbs and heirloom tomatoes.",
-            "Shade cloth stretches over leafy greens when temperatures climb above ninety degrees.",
+            "Stretch shade cloth over leafy greens during hot spells.",
             "Soil tests can guide the choice and quantity of amendments for each bed.",
             "Benches near the pond give visitors a quiet spot to sketch blooming irises.",
         ),
         alt_sentences=(
-            "Urban planners view small gardens primarily as cooling pockets that lower block temperatures.",
+            "Shade trees can keep garden paths cooler on hot days.",
             "Shared plots cut neighborhood stormwater surges by letting rain soak into deep loam.",
             "Local schools use garden beds as outdoor laboratories for measuring plant growth rates.",
             "Modest municipal grants cover fencing lumber and durable hoses for several seasons.",
@@ -4077,8 +4077,8 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         topic_id="sourdough_schedule",
         problem="the starter has not risen by Saturday morning",
         correction="delay mixing and move the planned Sunday bake back accordingly",
-        subject="planning a weekend sourdough baking schedule",
-        noun_phrase="weekend sourdough baking schedule",
+        subject="baking sourdough over a weekend",
+        noun_phrase="weekend sourdough bake",
         sentences=(
             "Feeding the starter with equal weights of warm water and flour wakes active yeast.",
             "Autolyse rests flour and water together so gluten strands hydrate before salt arrives.",
@@ -4095,7 +4095,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
         ),
         alt_sentences=(
             "Busy home bakers often prefer chill schedules that pause dough overnight in the refrigerator.",
-            "Digital kitchen scales eliminate cup measurement drift across humid and dry seasons.",
+            "Weigh flour and water for a more consistent dough between batches.",
             "Simpler country loaves with modest hydration forgive minor shaping mistakes effortlessly.",
             "Storing sliced bread in linen bags preserves crisp crust better than sealed containers.",
         ),
@@ -4107,7 +4107,7 @@ _IF_TOPICS: tuple[_IFTopic, ...] = (
             "Using a bench scraper with brisk confident strokes builds taut skins without dusting excessive flour.",
             "Chilling shaped loaves for twelve to sixteen hours gives blistered golden crusts after baking.",
             "Sliding parchment slings into hot cast iron kettles lowers raw dough safely without burning knuckles.",
-            "Tossing two ice cubes under parchment edges creates quick steam bursts for open airy ears.",
+            "Keep the lid on the Dutch oven for the first part of the bake to trap steam.",
             "Letting loaves cool before slicing gives the crumb time to set.",
             "Resting finished boules for two full hours prevents gummy slices when serrated knives cut inside.",
             "Refreshing reserve starter jars weekly keeps lively acidity balanced between infrequent bakes.",
@@ -5159,7 +5159,10 @@ def _if_topic_sentences(topic: _IFTopic, ctx: _IFContext, rng: random.Random) ->
     """Start with the requested intervention before adding background facts."""
     body_pool = [*topic.sentences, *topic.alt_sentences, *topic.deep_sentences]
     rng.shuffle(body_pool)
-    if ctx.focus == "seasonal handoffs":
+    if topic.topic_id == "sourdough_schedule":
+        body_pool[0] = "Mix on Saturday once the starter is active and shape the dough after bulk fermentation."
+        body_pool[1] = "Proof the shaped loaf in the refrigerator overnight and bake on Sunday morning."
+    elif ctx.focus == "seasonal handoffs":
         body_pool[0] = f"Give the incoming team at {ctx.org} a dated list of unfinished tasks and their owners."
     return [_if_action(topic, ctx), *body_pool]
 
@@ -5191,46 +5194,49 @@ def _if_prompt_opening(
         adj = rng.choice(("detailed", "thorough", "extended", "well-rounded"))
     else:
         adj = rng.choice(("concise", "practical", "clear", "focused"))
+    if ctx.framing in {"practical overview", "quick reference"}:
+        adj = "clear" if tier == "short" else "well-organized"
     article = "an" if adj[0] in "aeiou" else "a"
+    when = f"the {ctx.season}" if "quarter" in ctx.season or ctx.season.endswith(("opening", "transition")) else ctx.season
     tpl = rng.randrange(8)
     if tpl == 0:
         return (
             f"Write {article} {adj} {ctx.framing} on {topic.subject} for {ctx.audience} at {ctx.org} in {ctx.city} "
-            f"ahead of {ctx.season}, emphasizing {ctx.focus}."
+            f"ahead of {when}. Include a tip on {ctx.focus}."
         )
     if tpl == 1:
         return (
             f"Prepare {article} {adj} {ctx.framing} covering {topic.subject} tailored to {ctx.audience} with {ctx.org} "
-            f"({ctx.city}, {ctx.season}) focusing on {ctx.focus}."
+            f"({ctx.city}, {when}). Include advice on {ctx.focus}."
         )
     if tpl == 2:
         return (
-            f"Draft {article} {adj} {ctx.framing} for {ctx.org} in {ctx.city} helping {ctx.audience} handle {ctx.focus} "
-            f"when {topic.subject} during {ctx.season}."
+            f"Draft {article} {adj} {ctx.framing} for {ctx.audience} at {ctx.org} in {ctx.city} about "
+            f"{topic.subject} during {when}. Include a practical example of {ctx.focus}."
         )
     if tpl == 3:
         return (
             f"Create {article} {adj} {ctx.framing} about {topic.subject} aimed at {ctx.audience} supporting {ctx.org} "
-            f"in {ctx.city} for {ctx.season}, highlighting {ctx.focus}."
+            f"in {ctx.city} for {when}. Give a tip on {ctx.focus}."
         )
     if tpl == 4:
         return (
             f"For {ctx.org} ({ctx.city}), compose {article} {adj} {ctx.framing} guiding {ctx.audience} on {topic.subject} "
-            f"with attention to {ctx.focus} this {ctx.season}."
+            f"during {when}. Include a recommendation for {ctx.focus}."
         )
     if tpl == 5:
         return (
-            f"As {ctx.season} approaches in {ctx.city}, write {article} {adj} {ctx.framing} for {ctx.audience} at {ctx.org} "
-            f"about {topic.subject} with an emphasis on {ctx.focus}."
+            f"As {when} approaches in {ctx.city}, write {article} {adj} {ctx.framing} for {ctx.audience} at {ctx.org} "
+            f"about {topic.subject}. Include a specific tip on {ctx.focus}."
         )
     if tpl == 6:
         return (
-            f"Outline {article} {adj} {ctx.framing} on {ctx.focus} for the {topic.noun_phrase} at {ctx.org} in {ctx.city}, "
-            f"written for {ctx.audience} during {ctx.season}."
+            f"Outline {article} {adj} {ctx.framing} about {topic.subject} at {ctx.org} in {ctx.city}, "
+            f"written for {ctx.audience} during {when}. Include guidance on {ctx.focus}."
         )
     return (
-        f"Produce {article} {adj} {ctx.framing} addressing {topic.subject} for {ctx.org} in {ctx.city} so {ctx.audience} "
-        f"can manage {ctx.focus} throughout {ctx.season}."
+        f"Produce {article} {adj} {ctx.framing} about {topic.subject} for {ctx.audience} at {ctx.org} in {ctx.city} "
+        f"during {when}. Give a concrete suggestion for {ctx.focus}."
     )
 
 
@@ -5717,11 +5723,11 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             elif tier == "medium":
                 n_ph = rng.randint(6, 9)
                 chosen_ph = ph_rows[:n_ph]
-                extra_sents = sents[:12]
+                extra_sents = sents[1:13]
             else:
                 n_ph = rng.randint(8, len(ph_rows))
                 chosen_ph = ph_rows[:n_ph]
-                extra_sents = sents[:20]
+                extra_sents = sents[1:21]
 
             use_bullets = add_combo and rng.random() < 0.6
             if use_bullets:
@@ -5802,6 +5808,9 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             chunk = max(2, n_tot // n_bul)
             body_lines: list[str] = []
             use_ph = add_combo and rng.random() < 0.45
+            if use_ph:
+                # The lead placeholder already contains the focus action.
+                sents = sents[1:]
             for i in range(n_bul):
                 seg = " ".join(sents[i * chunk : (i + 1) * chunk])
                 if use_ph and i < len(ph_rows):
@@ -5914,18 +5923,17 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
         elif tier == "long":
             payload["operational_notes"] = list(sents[1:15])
             payload["seasonal_checks"] = list(sents[15:25])
-        fenced = bool(rng.getrandbits(1))
         raw_json = json.dumps(payload, indent=2)
         if add_combo and rng.random() < 0.45:
             raw_json = raw_json.lower()
-            response = f"```json\n{raw_json}\n```" if fenced else raw_json
+            response = raw_json
             instructions.append(
                 f"{opening} Respond strictly in valid JSON format with no extra prose, using only lowercase letters."
             )
             checks.append(("detectable_format:json_format", {}))
             checks.append(("change_case:english_lowercase", {}))
         else:
-            response = f"```json\n{raw_json}\n```" if fenced else raw_json
+            response = raw_json
             instructions.append(
                 f"{opening} Respond strictly in valid JSON format with no preamble or commentary."
             )
@@ -6259,7 +6267,6 @@ def _build_broad_code_fam14_expanded(
     fn_name = ("merge_spans", "coalesce_ranges", "combine_spans")[(p2 // 2) % 3]
     param = ("intervals", "spans", "ranges")[(p2 // 6) % 3]
     ret_expr = "list(reversed(out))" if desc else "out"
-    gap_desc = f"overlapping or within `{gap}`" if gap > 0 else "overlapping"
     order_desc = "descending by start" if desc else "ascending by start"
     golden = (
         f"def {fn_name}({param}: list[list[int]]) -> list[list[int]]:\n"
@@ -6282,8 +6289,9 @@ def _build_broad_code_fam14_expanded(
     )
     prompt = (
         f"Write a Python function `{fn_name}({param}: list[list[int]]) -> list[list[int]]` that "
-        f"merges all {gap_desc} closed integer intervals `[start, end]`, keeps merged spans with "
-        f"`{min_len} <= end - start <= {max_len}`, and returns them sorted {order_desc}."
+        f"sorts closed integer intervals `[start, end]` by start. Merge the next interval into the current "
+        f"span whenever `next_start <= current_end + {gap}`. Keep merged spans with "
+        f"`{min_len} <= end - start <= {max_len}` and return them sorted {order_desc}."
     )
 
     def _ref(ivs: list[list[int]]) -> list[JsonValue]:
@@ -6761,7 +6769,6 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         fn_name = ("merge_spans", "merge_intervals")[(p2 // 2) % 2]
         param = ("intervals", "spans", "ranges")[(p2 // 4) % 3]
         ret_expr = "list(reversed(merged))" if desc else "merged"
-        gap_desc = "overlapping" if gap == 0 else f"overlapping or within `{gap}`"
         order_desc = "descending by start" if desc else "ascending by start"
         golden = (
             f"def {fn_name}({param}: list[list[int]]) -> list[list[int]]:\n"
@@ -6783,8 +6790,8 @@ def _build_broad_code_train_simpler(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         )
         prompt = (
             f"Write a Python function `{fn_name}({param}: list[list[int]]) -> list[list[int]]` that "
-            f"merges all {gap_desc} closed integer intervals `[start, end]` and returns the merged list "
-            f"sorted {order_desc}."
+            f"sorts closed integer intervals `[start, end]` by start. Merge the next interval into the current "
+            f"span whenever `next_start <= current_end + {gap}`. Return the merged spans sorted {order_desc}."
         )
 
         def _s14(ivs: list[list[int]]) -> list[JsonValue]:
@@ -6976,7 +6983,9 @@ def _build_broad_code_train_expanded(  # noqa: PLR0911, PLR0912, PLR0914, PLR091
         dedupe = rng.randrange(2) == 1
         fn_name = rng.choice(("filter_words", "select_words", "matching_words"))
         param = rng.choice(("text", "sentence", "raw"))
-        order_txt = "sorted alphabetically" if sort_out else "in order of first appearance"
+        order_txt = "sorted alphabetically" if sort_out else "in input order"
+        if not dedupe:
+            order_txt += " including repeated matches"
         uniq_txt = "unique " if dedupe else ""
         cond_py = (
             f"w.startswith('{letter}')"
@@ -9079,16 +9088,29 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
         ord_txt = "ascending count then alphabetically" if count_asc else "descending count then alphabetically"
         key_expr = "(kv[1], kv[0])" if count_asc else "(-kv[1], kv[0])"
         norm_expr = "x.strip('.,!?').lower()" if (strip_p and case_fold) else ("x.strip('.,!?')" if strip_p else ("x.lower()" if case_fold else "x"))
-        prose = (
+        # Preserve the existing split assignment when clarifying the rendered contract.
+        split_prose = (
             f"Write a Python function `{fn_name}({sig_args}) -> list[str]` using `collections.Counter` to normalize "
             f"each string in `{p_it}`{norm_txt}, keep strings of length `>= {min_wlen}` appearing at least "
             f"`{p_mc}` times, sort by {ord_txt}, and return up to `{max_out}` results."
         )
-        doc = f"Normalize {p_it}{norm_txt}, keep len >= {min_wlen} with count >= {p_mc}, sort by {ord_txt}, cap at {max_out}."
+        if norm_steps:
+            transform = "Strip leading and trailing `.,!?`" if strip_p else "Lowercase each string"
+            if strip_p and case_fold:
+                transform += " then lowercase each string"
+            cleaning = f"[w for x in {p_it} if len(w := {norm_expr}) >= {min_wlen}]"
+        else:
+            transform = "Use each string unchanged, including case and punctuation"
+            cleaning = f"[x for x in {p_it} if len(x) >= {min_wlen}]"
+        doc = (
+            f"{transform}. Count strings of length >= {min_wlen} in {p_it}. Return distinct strings with "
+            f"count >= {p_mc}, sorted by {ord_txt}, limited to the first {max_out}."
+        )
+        prose = f"Write a Python function `{fn_name}({sig_args}) -> list[str]` using `collections.Counter`. {doc}"
         golden = (
             "from collections import Counter\n\n"
             f"def {fn_name}({sig_args}) -> list[str]:\n"
-            f"    cleaned = [w for x in {p_it} if len(w := {norm_expr}) >= {min_wlen}]\n"
+            f"    cleaned = {cleaning}\n"
             "    counts = Counter(cleaned)\n"
             f"    ranked = sorted(((k, v) for k, v in counts.items() if v >= {p_mc}), key=lambda kv: {key_expr})\n"
             f"    return [k for k, _ in ranked[:{max_out}]]\n"
@@ -9109,11 +9131,12 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
         mc_v = rng.randint(2, 3)
         raw_7: list[tuple[list[str], int]] = [
             ([], mc_v),
-            ([f"{w_pool[0]}!", w_pool[0].upper(), w_pool[1], w_pool[1], "a"], 2),
+            (["!Spruce?"] * 2 + ["spruce", "a"], 2),
+            (["spruce", "SPRUCE", "spruce!", "a"], 2),
             ([w_pool[0]] * mc_v + [w_pool[1]] * (mc_v + 1) + [w_pool[2]] * mc_v + [w_pool[3]], mc_v),
         ]
         cases = [_jcase([cast("JsonValue", ws), mc], cast("JsonValue", _f7(ws, mc))) for ws, mc in raw_7]
-        return "counter_freq_filter", fn_name, "from collections import Counter", sig_args, "list[str]", prose, doc, golden, cases, _contract_canon(7, fn_name, sig_args, prose)
+        return "counter_freq_filter", fn_name, "from collections import Counter", sig_args, "list[str]", prose, doc, golden, cases, _contract_canon(7, fn_name, sig_args, split_prose)
 
     if fam == 8:
         # `from collections import defaultdict`: group normalized words by first/last char or length with range and ordering.
@@ -9282,7 +9305,11 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
             return tot
 
         arr = [min_elem - 3, *[rng.randint(min_elem, min_elem + 12) for _ in range(5)]]
-        tgt_v = sum(arr[1 : 1 + r_size])
+        # Ensure the three examples shown to the model include a positive case,
+        # even for strict comparisons combined with a divisibility condition.
+        if mod_check:
+            arr[r_size] += -sum(arr[1 : 1 + r_size]) % mod_check
+        tgt_v = sum(arr[1 : 1 + r_size]) + {"<": 1, ">": -1}.get(op_s, 0)
         raw_10: list[tuple[list[int], int]] = [([], tgt_v), (arr[: r_size - 1], tgt_v), (arr, tgt_v), (arr, tgt_v + 2)]
         cases = [_jcase([cast("JsonValue", xs), t], _f10(xs, t)) for xs, t in raw_10]
         return "itertools_pair_target", fn_name, "from itertools import combinations", sig_args, "int", prose, doc, golden, cases, _contract_canon(10, fn_name, sig_args, prose)

@@ -10,6 +10,7 @@ import ast
 import hashlib
 import json
 import re
+import string
 import unicodedata
 import warnings
 from typing import TYPE_CHECKING, cast
@@ -50,10 +51,25 @@ _ECHO_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _CAPS = re.compile(rf"\beach paragraph (?:must|should) (?:have|contain|include) exactly ({_NUMBER}) words? in all capital letters\b", re.IGNORECASE)
-_LIMIT = re.compile(r"\b(?:response|answer) (?:should|must) contain (exactly|at least|less than) (\d{1,4}) (words?|sentences?|bullet points?)\b", re.IGNORECASE)
-_WORD_FREQUENCY = re.compile(
-    r"""the word ["“]([\w-]+)["”] should appear (exactly|at least|less than) (\d{1,4}) times?\b""", re.IGNORECASE
+_RELATION = r"(?:exactly|at least|at most|less than|fewer than|no (?:more|longer) than|more than|up to)"
+_LIMIT = re.compile(
+    r"\b(response|answer|email|essay|letter|proposal|report|story|poem|output|(?:each|every|last|final|first) paragraph) "
+    + r"(?:(?:that |which )?(?:is |has |contains |(?:should|must|needs to|has to) (?:contain|be|have|include) ))"
+    + rf"({_RELATION}) ({_NUMBER}) (words?|sentences?|bullet points?|paragraphs?)\b"
+    + r"(?! (?:in (?:each|every|all capital)|per |of (?:each|every)))",
+    re.IGNORECASE,
 )
+_WORD_FREQUENCY = re.compile(
+    r"""\b(?P<unit>word|keyword|letter) ["“']([\w-]+)["”'] (?:should appear |must appear |appears? )?"""
+    + rf"({_RELATION}) (?:(once|twice)|({_NUMBER}) times?)\b( in (?:each|every) paragraph)?",
+    re.IGNORECASE,
+)
+_RAW_JSON = re.compile(
+    r"\b(?:(?:entire|whole) (?:response|answer|output) (?:is |must be |should be )(?:formatted )?(?:in |as )?"
+    + r"|(?:return|respond with|output|provide) (?:only|strictly) )(?:valid |raw )?json\b",
+    re.IGNORECASE,
+)
+_PARAGRAPH_BREAK = re.compile(r"\n(?:[ \t]*\n|[ \t]*\*{3,}[ \t]*\n)+")
 _ENDER = re.compile(
     r"""(?:finish|end) your (?:response|answer) with (?:this|the) exact phrase\s*(?:\[([^\]\n]+)\]|["“]([^"”\n]+)["”])""",
     re.IGNORECASE,
@@ -138,6 +154,10 @@ _REVIEWED: dict[str, str] = {
     "83e6b452896c091c3f38c61aeee7d5b1d1818e7bc5062b84f5ef55ec3d658d57": "reviewed_wrong_fact",
     "89ba374728f1090d2f7a1472d673c9d985b5a3be292a419215f587bc69215d01": "reviewed_wrong_fact",
     "8c0af7d2f8687e208ce5965ebc64b60af6d80c918b9627da8e7f0822905ad1bc": "reviewed_wrong_fact",
+    # V7 trial. A correct numerical result can follow from an unsupported
+    # capacity assumption or a false premise about an animal.
+    "131858ed41666433a3bb44141620a1412a200744a4211886e74ca7e27eb73331": "reviewed_ungrounded_claim",
+    "4e3a8e59245f5cc3a8a3026645e4ff1beb1627dc435d13234692f67e7dd9e599": "reviewed_wrong_fact",
 }
 
 
@@ -201,7 +221,32 @@ def _tool_issue(value: JsonValue, schema: JsonValue) -> str | None:  # noqa: PLR
     return None
 
 
-def _summary_issue(system: str, answer: str) -> str | None:
+_APPROX = re.compile(r"\b(?:around|about|approximately|roughly|nearly|almost|close to|over|at least|up to|more than|less than)\s+(\d+(?:,\d{3})*(?:\.\d+)?)\b")
+_TIME_SENSITIVE = re.compile(
+    r"\b(?:next|upcoming|latest|current|today.s)\b.{0,60}\b(?:game|match|event|season|price|rate|forecast|standings|score)\b"
+)
+
+
+def _rewrite_issue(prompt: str, answer: str) -> str | None:
+    """Look for unambiguous shifts in quantities when rewriting the tone or length."""
+    source, result = prompt.casefold(), answer.casefold()
+    qualified = {m[1] for m in _APPROX.finditer(result)}
+    for match in _APPROX.finditer(source):
+        amount = match[1]
+        if amount not in qualified and re.search(rf"(?<![\w.]){re.escape(amount)}(?!\w|\.\d)", result):
+            return "rewrite_quantity_qualifier"
+    for match in re.finditer(r"\b(?:numerous|countless|many|dozens of) ([a-z]{3,})\b", source):
+        if re.search(rf"\b(?:a few|a couple of|one or two) {match[1]}\b", result):
+            return "rewrite_smaller_quantity"
+    if (
+        re.search(r"\byour (?:lack of|failure to|unwillingness to)\b", source)
+        and re.search(r"\b(?:sure|certain|know) you (?:have too|did too|worked hard|tried your best)\b", result)
+    ):
+        return "rewrite_reversed_criticism"
+    return None
+
+
+def _summary_issue(system: str, prompt: str, answer: str) -> str | None:
     if "up to three sentences" in system and count_sentences(answer) > 3:
         return "summary_sentence_limit"
     if "in one very short sentence" in system and count_sentences(answer) > 1:
@@ -211,6 +256,20 @@ def _summary_issue(system: str, answer: str) -> str | None:
     ):
         # Skip acronyms like IT. Ambiguous names and quotations are quarantined, not relabelled.
         return "summary_pronoun"
+    # This source is short email extraction. Prefer examples with lexical
+    # support for new technical terms, names, quantities and dates. A synonym
+    # can also trigger this conservative filter, so never auto-correct it.
+    if len(prompt.split()) >= 20:
+        source = prompt.casefold()
+        for match in re.finditer(r"\b\w{2,}\b", answer):
+            token = match[0]
+            if (
+                (token.isdecimal() or (token.istitle() and not answer.startswith(token)))
+                and token.casefold() not in source
+            ):
+                return "summary_unanchored_detail"
+            if len(token) >= 10 and token.casefold()[:6] not in source:
+                return "summary_novel_term"
     return None
 
 
@@ -265,41 +324,87 @@ def _system_issue(system: str, answer: str) -> str | None:  # noqa: PLR0911
 
 
 def _out_of_range(size: int, relation: str, target: int) -> bool:
-    return (
-        (relation == "exactly" and size != target)
-        or (relation == "at least" and size < target)
-        or (relation == "less than" and size >= target)
-    )
+    if relation == "exactly":
+        return size != target
+    if relation == "at least":
+        return size < target
+    if relation == "more than":
+        return size <= target
+    if relation in {"less than", "fewer than"}:
+        return size >= target
+    return size > target
+
+
+def _parts(answer: str, scope: str) -> list[str]:
+    if not scope.endswith("paragraph"):
+        return [answer]
+    parts = _PARAGRAPH_BREAK.split(answer.strip())
+    if scope.startswith(("last", "final")):
+        return parts[-1:]
+    if scope.startswith("first"):
+        return parts[:1]
+    return parts
+
+
+def _count_unit(answer: str, unit: str) -> int:
+    if unit.startswith("word"):
+        return len(answer.split())
+    if unit.startswith("sentence"):
+        return count_sentences(answer)
+    if unit.startswith("paragraph"):
+        return len(_parts(answer, "each paragraph"))
+    return len(re.findall(r"^[ \t]*[-*+][ \t]+\S", answer, re.MULTILINE))
 
 
 def _violates_limit(prompt: str, answer: str) -> bool:
     for match in _LIMIT.finditer(prompt.casefold()):
-        relation, count, unit = match[1], match[2], match[3]
-        if unit.startswith("word"):
-            size = len(answer.split())
-        elif unit.startswith("sentence"):
-            size = count_sentences(answer)
-        else:
-            size = len(re.findall(r"^[ \t]*[-*+][ \t]+\S", answer, re.MULTILINE))
-        if _out_of_range(size, relation, int(count)):
+        scope, relation, count, unit = match[1], match[2], match[3], match[4]
+        if any(_out_of_range(_count_unit(part, unit), relation, _number(count)) for part in _parts(answer, scope)):
             return True
-    for match in _WORD_FREQUENCY.finditer(prompt):
-        word, relation, count = match[1], match[2], match[3]
-        size = len(re.findall(rf"(?<!\w){re.escape(word)}(?!\w)", answer, re.IGNORECASE))
-        if _out_of_range(size, relation.casefold(), int(count)):
-            return True
+    for match in _WORD_FREQUENCY.finditer(prompt.casefold()):
+        unit, word, relation, times, number, where = match.groups()
+        count = (1 if times == "once" else 2) if times else _number(number)
+        literal = re.escape(word) if unit == "letter" else rf"(?<!\w){re.escape(word)}(?!\w)"
+        for part in _parts(answer, where or ""):
+            if _out_of_range(len(re.findall(literal, part, re.IGNORECASE)), relation, count):
+                return True
     return False
 
 
-def _invalid_json_answer(stripped: str) -> bool:
-    blocks = [m[1] for m in re.finditer(r"\x60{3}json\s*(.*?)\x60{3}", stripped, re.IGNORECASE | re.DOTALL)]
+def _not_a_json_constant(value: str) -> None:
+    raise ValueError(value)
+
+
+def _invalid_json_answer(stripped: str, *, raw: bool) -> bool:
+    blocks = [] if raw else [m[1] for m in re.finditer(r"\x60{3}json\s*(.*?)\x60{3}", stripped, re.IGNORECASE | re.DOTALL)]
     for block in blocks or [stripped]:
-        if block.startswith(("{", "[")):
+        if raw or blocks or block.startswith(("{", "[")):
             try:
-                _ = cast("object", json.loads(block))
+                _ = cast("object", json.loads(block, parse_constant=_not_a_json_constant))
             except (ValueError, RecursionError):
                 return True
     return False
+
+
+def _missing_if_constraint(prompt: str, answer: str) -> str | None:
+    lower = prompt.casefold()
+    repeat = re.search(r"\brepeat the constraint that ([^.!?\n]+)", lower)
+    if repeat and repeat[1].strip() not in answer.casefold() and "constraint" not in answer.casefold():
+        return "missing_repeated_constraint"
+    if (
+        "do not include any commas" in lower
+        and "paragraph" in lower
+        and "punctuation" not in lower
+        and len(answer.split()) >= 40
+        and not re.search(r"[.!?\u3002\uff01\uff1f]", answer)
+    ):
+        return "unpunctuated_paragraphs"
+    if not re.search(r"https?://|\[doc-|provided (?:text|data|article|report)", lower) and re.search(
+        r"\b(?:latest available data|most recent statistics|top \d+ (?:most popular|.+? by (?:users?|audience|revenue)))\b"
+        + r"|\bmatches\b.{0,140}\bdate of (?:each|the) match\b", lower,
+    ):
+        return "unverified_ranking_or_event"
+    return None
 
 
 def _instruction_issue(prompt: str, answer: str) -> str | None:  # noqa: PLR0911
@@ -329,13 +434,13 @@ def _instruction_issue(prompt: str, answer: str) -> str | None:  # noqa: PLR0911
             for body in re.split(r"\n\s*\n", bodies.strip()) if body.strip()
         ):
             return "paragraph_capitals"
-    if "json" in prompt.casefold() and _invalid_json_answer(stripped):
+    if "json" in prompt.casefold() and _invalid_json_answer(stripped, raw=bool(_RAW_JSON.search(prompt))):
         return "invalid_json"
     if _violates_limit(prompt, answer):
         return "instruction_count"
     if "no capital letters are allowed" in prompt.casefold() and any(c.isupper() for c in answer):
         return "instruction_lowercase"
-    return None
+    return _missing_if_constraint(prompt, answer)
 
 
 def _sql_issue(answer: str) -> str | None:
@@ -351,6 +456,72 @@ def _sql_issue(answer: str) -> str | None:
         return "sql_bare_aggregate"
     if _UNQUOTED_RELATION.search(re.sub(r"""'[^']*'|"[^"]*"|`[^`]*`""", "?", sql)):
         return "sql_unquoted_table"
+    return None
+
+
+_PRINT_REQUEST = re.compile(
+    r"(?:\boutput(?: format)?\s*:?\**\s*:?\s*(?:-\s*)?(?:the (?:function|program) (?:must|should) )?print\b"
+    + r"|\bprint (?:the )?(?:answer|result|output) (?:to|on) (?:stdout|the console))"
+)
+_NO_CONVERSIONS = re.compile(
+    r"\b(?:without|avoid|(?:do|must|should) not) (?:using |use |utilize |utilizing )?(?:any )?built[- ]in (?:type )?conversion functions?\b"
+)
+_CONVERSIONS = frozenset({"int", "str", "float", "bool", "bytes", "bin", "hex", "oct", "ord", "chr", "format"})
+
+
+def _contradictory_email_sample(prompt: str) -> bool:
+    """Check the task's explicit domain alphabet, independent of real email conventions."""
+    if "list of valid email" not in prompt or not re.search(
+        r"(?:domain|after the [^\n]{0,6}@)[^\n]{0,100}\bonly (?:contains?|allows?) "
+        + r"alphanumeric characters and (?:dots|periods)\b[^,\n]*(?:\n|$)", prompt,
+    ):
+        return False
+    outputs = re.finditer(r"sample output *\d*:?\**\s*\x60{3}[^\n]*\n([^\x60]+)\x60{3}", prompt)
+    return any(re.search(r"@[\w.]*[-_][\w.-]*\.", example[1]) for example in outputs)
+
+
+def _contradictory_character_sample(prompt: str) -> bool:
+    if "duplicate characters" in prompt and re.search(r"\breturn \x60?true\x60? if [^.\n]{0,80}contains (?:any )?duplicate characters", prompt):
+        for sample in re.finditer(
+            r"\bsample input *(\d*):?\**\s*\x60{3}\s*([a-z]+)\s*\x60{3}\s*\**sample output *\1:?\**\s*\x60{3}\s*(true|false)\s*\x60{3}",
+            prompt,
+        ):
+            if (len(set(sample[2])) < len(sample[2])) != (sample[3] == "true"):
+                return True
+    return False
+
+
+def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | None:
+    """Check requirements outside the function's upstream return-value tests."""
+    if _contradictory_email_sample(prompt) or _contradictory_character_sample(prompt):
+        return "python_contradictory_sample"
+    if _PRINT_REQUEST.search(prompt) and not any(
+        isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Name) and node.func.id == "print")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "write" and "stdout" in code)
+        )
+        for node in ast.walk(tree)
+    ):
+        return "python_missing_print"
+    if _NO_CONVERSIONS.search(prompt) and any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CONVERSIONS
+        for node in ast.walk(tree)
+    ):
+        return "python_forbidden_conversion"
+    if (
+        "ipv4" in prompt and ".isdigit()" in code and "int(" in code
+        and not any(term in code for term in (".isascii()", ".isdecimal()", "except", "re.", string.digits))
+    ):
+        # Superscript digits pass isdigit() and raise ValueError on conversion.
+        return "python_digit_validation"
+    if (
+        all(term in prompt for term in ("flatten", "dictionar", "nested"))
+        and not re.search(r"\b(?:non[- ]?empty|no empty) (?:strings|keys)", prompt)
+        and (prefix := re.search(r"""\b((?:parent|prefix|path)(?:_key)?)\s*=\s*['"]{2}""", code))
+        and re.search(rf"\bif {prefix[1]} else\b", code)
+    ):
+        # A valid empty key is confused with the root of the mapping.
+        return "python_empty_key"
     return None
 
 
@@ -373,7 +544,19 @@ def _python_issue(prompt: str, answer: str, *, chat: bool = False, allow_prose: 
             return "python_competing_definitions"
         if chat:
             continue
+        if block.group() == answer.strip():
+            # A tested copy of the example implementation can still ignore the question.
+            if "def " in code and code.strip() in prompt and not _ECHO_REQUEST.search(prompt):
+                return "prompt_contains_answer"
+            if re.search(
+                r"\b(?:(?:categorize|classify) (?:the |this )?(?:provided |given |following )?(?:python )?code\b"
+                + r"|identify (?:which|the) sorting algorithm\b|determine its category from the (?:provided |following )?options\b)",
+                prompt, re.IGNORECASE,
+            ):
+                return "python_missing_classification"
         lower = prompt.casefold()
+        if issue := _python_contract_issue(lower, code, tree):
+            return issue
         if ".most_common(" in code and re.search(
             r"(?:same frequency|equal frequenc\w+|ties?).{0,110}\b(?:larger|smaller|higher|lower) (?:value|number|integer)",
             lower,
@@ -479,9 +662,124 @@ def _unsupported_extraction(prompt: str, answer: str) -> bool:
     )
 
 
+_REFUSAL = re.compile(
+    r"\bi (?:can(?:not|'t)|am (?:unable|not able) to)|\bi'm (?:unable|not able) to", re.IGNORECASE
+)
+_EXTERNAL_ACTION = re.compile(
+    r"\bi(?: can| will|'ll|'ve| have| just) (?:also |now |already |successfully )?"
+    + r"(?:send|sent|set|schedule[ds]?|book(?:ed)?|cancel(?:led|ed)?)\b[^.!?\n]{0,48}"
+    + r"\b(?:reminder|invitation|invite|meeting|appointment|email|reservation|flight)\b"
+)
+
+
+def _unsupported_service(system: str, prompt: str, answer: str) -> bool:
+    if re.search(r"\b(?:role[- ]?play|pretend|simulate|fictional|draft|dialogue|story)\b", system + " " + prompt):
+        return False
+    return bool(
+        _EXTERNAL_ACTION.search(answer)
+        or re.search(r"\bi can (?:communicate|translate|respond|speak) in (?:over |more than )?\d+ languages\b", answer)
+        or (_TIME_SENSITIVE.search(prompt) and re.search(r"\b20\d{2}\b", answer) and not re.search(r"\b20\d{2}\b", prompt))
+    )
+
+
+def _dialogue_issue(conv: ChatConversation, system: str) -> str | None:
+    """Screen repeated unhelpful deflections and unsupported real-world actions."""
+    prompt = ""
+    refused = False
+    for turn in conv.turns:
+        body = turn.content.casefold().replace("\u2019", "'")
+        if turn.role == "user":
+            prompt = body
+        if turn.role != "assistant":
+            continue
+        if not conv.turns[0].tools and _unsupported_service(system, prompt, body):
+            return "unverified_service"
+        if "factory reset" in body and not re.search(r"\b(?:reset|password|locked out|erase|wipe)\b", prompt):
+            return "unrequested_destructive_action"
+        if re.search(r"\b(?:i was asking (?:for|about)|that's not what i asked)\b", prompt) and "misunderst" in body:
+            return "corrected_misunderstanding"
+        refusal = len(body.split()) < 90 and bool(_REFUSAL.search(body))
+        if refusal and refused:
+            return "repeated_refusal"
+        refused = refusal
+    return None
+
+
+def _magpie_issue(conv: ChatConversation) -> str | None:
+    """Prioritize creative writing and planning over unverified technical lectures."""
+    if _wrong_climb_time(conv):
+        return "incorrect_climb_time"
+    prompts = [t.content for t in conv.turns if t.role == "user"]
+    if len(prompts) < 2:
+        return None
+    # These are selection criteria. They do not assert that a filtered
+    # explanation is false. Keep the separate, tested code and math sources.
+    if not re.search(
+        r"\b(?:story|novel|fiction|fantasy|character|plot|dialogue|poem|creative|brainstorm|ideas|"
+        + r"writing|rewrite|edit|revise|proofread|draft|compose|plan|planning|organize|suggestions)\b"
+        + r"|\bwrite (?:an? |my |me )?(?:letter|email|speech|scene|essay|script)\b",
+        prompts[0], re.IGNORECASE,
+    ):
+        return "outside_writing_and_planning_mix"
+    if any(
+        re.search(
+            r"\x60{3}|\b(?:statistics|probability|dataset|data set|code snippet|algorithm|equation|"
+            + r"diagnosis|medical advice|explosives?|ied|detonator)\b", t.content, re.IGNORECASE,
+        )
+        for t in conv.turns
+    ):
+        return "unverified_technical_dialogue"
+    return None
+
+
+def _result_below_minimum(conv: ChatConversation) -> bool:
+    """Reject a simulated search result that contradicts an explicit minimum rating."""
+    limits: dict[str, float] = {}
+    rating_tools: set[str] = set()
+    for decl in conv.turns[0].tools:
+        props = decl.parameters.get("properties")
+        rating = props.get("rating") if isinstance(props, dict) else None
+        if isinstance(rating, dict) and "minimum rating" in str(rating.get("description")).casefold():
+            rating_tools.add(decl.name)
+    for turn in conv.turns:
+        for call in turn.tool_calls:
+            minimum = call.arguments.get("rating")
+            if call.name in rating_tools and isinstance(minimum, (int, float)):
+                limits[call.id] = minimum
+        for result in turn.tool_responses:
+            if result.id not in limits or not isinstance(result.content, dict):
+                continue
+            for records in result.content.values():
+                if not isinstance(records, list):
+                    continue
+                for row in records:
+                    score = row.get("rating") if isinstance(row, dict) else None
+                    if isinstance(score, (int, float)) and score < limits[result.id]:
+                        return True
+    return False
+
+
+def _math_issue(prompt: str, answer: str) -> str | None:
+    """Keep unsolved problems with enough context for a text-only student."""
+    if re.search(r"(?im)^[ \t*]*(?:(?:the )?(?:final )?answer|solution):[\s*]*[^\s*]", prompt):
+        return "math_supplied_solution"
+    # Restating the question at the start of a derivation is common. Require
+    # a substantial shared passage covering most of the actual demonstration.
+    if len(answer) >= 100 and answer[:max(100, (2 * len(answer) + 2) // 3)] in prompt:
+        return "prompt_contains_answer"
+    if not any(tag in prompt for tag in ("[asy]", r"\begin{tikzpicture}", r"\begin{picture}")) and re.search(
+        r"\b(?:(?:in|from|refer to) the (?:diagram|figure)\b|(?:figure|diagram|graph) (?:shown|above|below)\b)",
+        prompt, re.IGNORECASE,
+    ):
+        return "math_missing_figure"
+    return "inexact_division" if has_inexact_division(prompt, answer) else None
+
+
 def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | None:  # noqa: PLR0911
     if source == "smoltalk2_summarize":
-        return _summary_issue(system, answer)
+        return _summary_issue(system, prompt, answer)
+    if source == "smoltalk2_rewrite":
+        return _rewrite_issue(prompt, answer)
     if source in {"smoltalk2_systemchats_nothink", "smoltalk2_system_think"}:
         return _system_issue(system, answer)
     if source in {"smoltalk_constraints", "smoltalk2_persona_if"}:
@@ -489,6 +787,8 @@ def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | N
     if source == "smoltalk2_magpie":
         if _merged_user_answer(prompt):
             return "merged_user_answer"
+        if len(answer.strip()) >= 80 and answer.strip() in prompt and not _ECHO_REQUEST.search(prompt):
+            return "prompt_contains_answer"
         return _python_issue(prompt, answer, chat=True)
     if source == "smoltalk2_everyday" and re.search(
         r"\bi (?:can|will|could) (?:also )?(?:check|get|look up|provide)\b[^.!?\n]{0,60}\b(?:weather|forecast)\b"
@@ -498,8 +798,8 @@ def _answer_issue(source: str, system: str, prompt: str, answer: str) -> str | N
         answer, re.IGNORECASE,
     ) and not re.search(r"\b(?:the forecast (?:says|shows|predicts)|pretend|role[- ]?play)\b", prompt, re.IGNORECASE):
         return "unsupported_live_weather"
-    if source == "openmathinstruct2" and has_inexact_division(prompt, answer):
-        return "inexact_division"
+    if source == "openmathinstruct2":
+        return _math_issue(prompt, answer)
     if source == "hotpotqa" and _unsupported_extraction(prompt, answer):
         return "answer_not_in_cited_documents"
     if source == "smoltalk2_table_gpt" and '"SQL": "<SQL code>"' in prompt:
@@ -514,8 +814,12 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
     first = conv.turns[0]
     system = first.content.strip().casefold().rstrip(".") if first.role == "system" else ""
     schemas = {decl.name: decl.parameters for decl in first.tools}
-    if source == "smoltalk2_magpie" and _wrong_climb_time(conv):
-        return "incorrect_climb_time"
+    if source == "smoltalk2_magpie" and (issue := _magpie_issue(conv)):
+        return issue
+    if source in {"smoltalk2_system_think", "smoltalk2_systemchats_nothink"} and (issue := _dialogue_issue(conv, system)):
+        return issue
+    if source == "smoltalk2_hermes" and _result_below_minimum(conv):
+        return "tool_result_below_minimum"
     if source == "smoltalk2_system_think" and len(conv.turns) >= 3:
         # Check only the first response. Later turns really do have a history.
         prior = first.content + "\n" + conv.turns[1].content
@@ -523,7 +827,7 @@ def sft_rejection(source: str, conv: ChatConversation) -> str | None:  # noqa: P
             first.role == "system" and conv.turns[1].role == "user" and conv.turns[2].role == "assistant"
             and not re.search(r"previous|earlier|last time|chat history|assistant:|you (?:said|mentioned)", prior, re.IGNORECASE)
             and re.search(
-                r"\bprevious (?:messages?|conversation)\b.{0,80}\b(?:they were|the user (?:asked|was)|where i|i (?:said|mentioned))\b",
+                r"\bprevious (?:messages?|conversation|interaction|exchange)\b.{0,80}\b(?:was about|they were|the user (?:asked|was)|where i|i (?:said|mentioned))\b",
                 conv.turns[2].think or "", re.IGNORECASE | re.DOTALL,
             )
         ):

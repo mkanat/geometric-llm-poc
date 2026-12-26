@@ -227,6 +227,12 @@ Canonical, compact record of every validated architectural/training gain, deferr
 - [Audit and rebuild checks](../../configs/posttrain/SFT_V6_CORPUS_AUDIT.md) reproduce zero complete held-out matches over 788,044 v6 demonstrations and 57,960 held-out examples. The original blind review still found 59 failures in 280 examples, with two more in the diagnostic sample. Keep the interrupted v6 attempt out of the training lineage.
 - Replaying the revised policy accounts for all 61 confirmed failures. Preserve the v5 preference parent and evaluate any fresh SFT from the cooled 21B checkpoint. Corpus checks alone establish no model or scaling gain.
 
+## SFT v7 candidate review (2026-12-26, offline)
+
+- The first full trial packed 848,411 records. Its independent checks covered 516,578 records with zero failed properties. Blind review found 34 failures and 14 uncertainties in 250 rows, plus six failures in 16 diagnostic examples. The estimates overlap those of v6. No improvement has been established.
+- The [revised build and audit](../../configs/posttrain/SFT_V6_CORPUS_AUDIT.md) remove or regenerate all 40 confirmed failures from that trial. They also screen shared B01 requests, assistant text and tool calls across different histories. A complete-example check alone missed these matches in 1,931 trial conversations. Treat this trial as a regression set. It was never published or trained.
+- Two smaller builds disagreed on admission for a shuffle and an unordered set intersection. After fixing example order and controlling Python random and hash seeds, two 13,367-record trials reproduced all token, mask, metadata and exclusion files byte for byte. Use the new policy for a fresh full validation. No paid job ran.
+
 ## 3. Structural Dead Ends vs. Single-Scale Negative Screens
 
 ### Structural Dead Ends (Do Not Re-Run Without Fixing the Root Mechanism)

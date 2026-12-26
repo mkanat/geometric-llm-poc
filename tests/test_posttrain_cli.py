@@ -630,7 +630,10 @@ def test_v7_calibration_prices_the_resolved_schedule_only_for_the_matching_recip
 
 
 def test_tested_code_release_is_bound_to_the_verified_manifest_and_recipe(tmp_path: Path) -> None:
-    cfg_sha = load_data_config(DEFAULT_DATA_CONFIG_PATH).canonical_sha256()
+    from tools import modal_build_posttrain as builder  # noqa: PLC0415
+
+    cfg = load_data_config(DEFAULT_DATA_CONFIG_PATH)
+    cfg_sha = cfg.canonical_sha256()
     probe = _StubReleaseProbe(tmp_path)
     release = probe.inspect_release("posttrain/data/pt_cd2_v4")
     assert release is not None
@@ -642,13 +645,18 @@ def test_tested_code_release_is_bound_to_the_verified_manifest_and_recipe(tmp_pa
         total_records=6,
         local_records=1,
     )
-    stats = {"accepted": 5, "scored_tokens": 60, "tested_rows": 5, "tested_scored_tokens": 60}
+    stats = {
+        "accepted": 5, "scored_tokens": 60, "tested_rows": 5, "tested_scored_tokens": 60,
+        "prompt_tested_rows": 2, "prompt_assertions": 2, "distinct_solutions": 5, "max_solution_repeats": 1,
+    }
     receipt = {
         "build_id": manifest.build_id,
         "seed": manifest.seed,
         "sft_build_policy": SFT_BUILD_POLICY,
         "manifest_digest": build_receipt_digest(manifest),
         "data_config_sha256": cfg_sha,
+        "public_contamination": {"capability_panel_sha256": cfg.capability_panel_sha256},
+        "decoded_shard_public_clearance": {"checked_sft_records": 6, "hits": 0},
         "quarantine": {"opencodeinstruct": stats},
     }
     path = tmp_path / "build_receipt.json"
@@ -656,9 +664,19 @@ def test_tested_code_release_is_bound_to_the_verified_manifest_and_recipe(tmp_pa
     _ = path.write_text(json.dumps(receipt), encoding="utf-8")
     assert read_verified_code_config(tmp_path, manifest) == cfg_sha
     assert read_verified_code_config(tmp_path, replace(manifest, tokenizer_sha256="0" * 64)) is None
+    builder._require_admission_receipt(manifest, cfg, receipt)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match="capability panel"):
+        builder._require_admission_receipt(manifest, cfg, {**receipt, "public_contamination": {}})  # pyright: ignore[reportPrivateUsage]
+    for clearance in ({}, {"checked_sft_records": 5, "hits": 0}, {"checked_sft_records": 6, "hits": 1}):
+        _ = path.write_text(json.dumps({**receipt, "decoded_shard_public_clearance": clearance}), encoding="utf-8")
+        assert read_verified_code_config(tmp_path, manifest) is None
     for broken in (
-        *({**stats, key: stats[key] - 1} for key in stats),
+        *({k: v for k, v in stats.items() if k != key} for key in stats),
+        *({**stats, key: stats[key] - 1} for key in stats if key != "prompt_tested_rows"),
         {**stats, "tested_rows": 4, "accepted": 4},
+        {**stats, "prompt_tested_rows": 0},
+        {**stats, "distinct_solutions": 1, "max_solution_repeats": 5},
+        {**stats, "max_solution_repeats": 2},
     ):
         _ = path.write_text(json.dumps({**receipt, "quarantine": {"opencodeinstruct": broken}}), encoding="utf-8")
         assert read_verified_code_config(tmp_path, manifest) is None

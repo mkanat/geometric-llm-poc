@@ -8,6 +8,10 @@
   "local_seed_offset": 0,
   "tokenizer_relpath": "scaling_v5/sota_v5_21b/b01/tokenizer.json",
   "firewall_relpath": "scaling_v5/sota_v5_21b/b01/firewall_bin",
+  "capability_panel_sha256": {
+    "dev_capability.jsonl": "96b19c148ec24c97d62fcec5dd2c0f848813cb491323e8fb68970d7763628542",
+    "final_capability.jsonl": "7d344e642bb4a346faf1a312ff371a44e9db70c3b7fdece883d41f817b082099"
+  },
   "share_tolerance": 0.01,
   "max_local_scored_share": 0.38,
   "max_local_record_share": 0.65,

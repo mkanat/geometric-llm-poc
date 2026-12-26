@@ -256,6 +256,7 @@ class PostTrainDataConfig:
     preference_parent_build_id: str | None = None
     preference_parent_manifest_sha256: str | None = None
     require_tested_imported_code: bool = False
+    capability_panel_sha256: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:  # noqa: PLR0912
         """Validate all data-build sizes, buckets, caps, and domain/source share invariants."""
@@ -266,6 +267,12 @@ class PostTrainDataConfig:
         if self.targeted_preference_version != (2 if self.targeted_preferences else None):
             raise ValueError("Targeted preferences require targeted_preference_version 2 and a fresh build")
         self._validate_preference_parent()
+        if self.capability_panel_sha256 and (
+            set(self.capability_panel_sha256) != {"dev_capability.jsonl", "final_capability.jsonl"}
+            or not all(_is_hex_sha256(v) for v in self.capability_panel_sha256.values())
+            or len(set(self.capability_panel_sha256.values())) != 2
+        ):
+            raise ValueError("Pin the distinct dev and final capability panels by SHA-256")
         if self.pref_pairs < 0:
             raise ValueError(f"pref_pairs must be non-negative, got {self.pref_pairs}")
         if self.max_seq_len not in {2048, 4096, 8192}:
@@ -345,6 +352,8 @@ class PostTrainDataConfig:
         payload = asdict(self)
         if not self.require_tested_imported_code:
             del payload["require_tested_imported_code"]
+        if not self.capability_panel_sha256:
+            del payload["capability_panel_sha256"]
         if not self.targeted_preferences:
             del payload["targeted_preferences"]  # Preserve historical data configuration hashes.
             del payload["targeted_preference_version"]
@@ -387,6 +396,7 @@ class PostTrainDataConfig:
         )
         optional = (
             "require_tested_imported_code",
+            "capability_panel_sha256",
             "targeted_preferences", "targeted_preference_version",
             "preference_parent_build_id", "preference_parent_manifest_sha256",
         )
@@ -394,6 +404,10 @@ class PostTrainDataConfig:
         missing = [k for k in known if k not in raw]
         if missing:
             raise ValueError(f"Missing required PostTrainDataConfig keys: {missing}")
+        panels = raw.get("capability_panel_sha256", {})
+        if not isinstance(panels, dict):
+            raise TypeError("PostTrainDataConfig.capability_panel_sha256 must be a mapping")
+        pins = cast("dict[str, object]", panels)
         hf_raw = raw["hf_source_shares"]
         if not isinstance(hf_raw, dict):
             raise TypeError("PostTrainDataConfig.hf_source_shares must be a mapping")
@@ -405,6 +419,7 @@ class PostTrainDataConfig:
         return cls(
             sft_scored_tokens=_require_int(raw, "sft_scored_tokens", "PostTrainDataConfig"),
             pref_pairs=_require_int(raw, "pref_pairs", "PostTrainDataConfig"),
+            capability_panel_sha256={k: _require_str(pins, k, "capability_panel_sha256") for k in pins},
             require_tested_imported_code=parse_bool(
                 "PostTrainDataConfig.require_tested_imported_code", raw.get("require_tested_imported_code", False)
             ),

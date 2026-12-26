@@ -45,7 +45,8 @@ if TYPE_CHECKING:
 
 _WS_NORM_RE = re.compile(r"\s+")
 # Bump when the same data recipe and seed can admit different demonstrations.
-SFT_BUILD_POLICY = "assistant-prefix-and-quality-v2"
+SFT_BUILD_POLICY = "assistant-prefix-and-quality-v6"
+MAX_IDENTICAL_TESTED_SOLUTIONS = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,9 +183,13 @@ def build_receipt_digest(manifest: PostTrainManifest) -> str:
 
 
 def verified_code_config_sha256(manifest: PostTrainManifest, receipt: Mapping[str, object]) -> str | None:
-    """Return the recipe hash only when all imported code is accounted for by executed tests."""
+    """Require complete shard clearance and execution coverage for a strict campaign."""
+    clearance = receipt.get("decoded_shard_public_clearance")
     if (
         manifest.is_fixture
+        or not isinstance(clearance, dict)
+        or cast("dict[str, object]", clearance).get("checked_sft_records") != manifest.total_records
+        or cast("dict[str, object]", clearance).get("hits") != 0
         or receipt.get("sft_build_policy") != SFT_BUILD_POLICY
         or receipt.get("build_id") != manifest.build_id
         or receipt.get("seed") != manifest.seed
@@ -200,6 +205,24 @@ def verified_code_config_sha256(manifest: PostTrainManifest, receipt: Mapping[st
     if not isinstance(config_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", config_sha):
         return None
     return config_sha if _test_counts_match(manifest, receipt) else None
+
+
+def _python_coverage_matches(stats: Mapping[str, object], rows: int, tokens: int) -> bool:
+    """Reject missing or impossible sample-test or repetition counts in a strict receipt."""
+    prompt_rows = stats.get("prompt_tested_rows")
+    assertions = stats.get("prompt_assertions")
+    distinct = stats.get("distinct_solutions")
+    maximum = stats.get("max_solution_repeats")
+    if type(prompt_rows) is not int or type(assertions) is not int or type(distinct) is not int or type(maximum) is not int:
+        return False
+    if not (0 <= prompt_rows <= rows and assertions >= prompt_rows and bool(prompt_rows) == bool(assertions)):
+        return False
+    if not (1 <= maximum <= MAX_IDENTICAL_TESTED_SOLUTIONS and distinct + maximum - 1 <= rows <= distinct * maximum):
+        return False
+    return (
+        type(stats.get("tested_rows")) is int and stats.get("tested_rows") == rows
+        and type(stats.get("tested_scored_tokens")) is int and stats.get("tested_scored_tokens") == tokens
+    )
 
 
 def _test_counts_match(manifest: PostTrainManifest, receipt: Mapping[str, object]) -> bool:
@@ -218,10 +241,7 @@ def _test_counts_match(manifest: PostTrainManifest, receipt: Mapping[str, object
         rows = stats.get("accepted")
         if type(rows) is not int or not 0 < rows <= tokens or stats.get("scored_tokens") != tokens:
             return False
-        if source == "opencodeinstruct" and (
-            type(stats.get("tested_rows")) is not int or stats.get("tested_rows") != rows
-            or type(stats.get("tested_scored_tokens")) is not int or stats.get("tested_scored_tokens") != tokens
-        ):
+        if source == "opencodeinstruct" and not _python_coverage_matches(stats, rows, tokens):
             return False
         records += rows
     return records == manifest.total_records

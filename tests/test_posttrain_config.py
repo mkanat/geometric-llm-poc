@@ -177,6 +177,18 @@ def test_v7_sft_keeps_parent_and_budget_and_checks_imported_code() -> None:
     assert cfg.domain_shares == previous.data_config.domain_shares
     assert sum(cfg.local_shares.values()) <= cfg.max_local_scored_share
     assert cfg.require_tested_imported_code
+    assert set(cfg.capability_panel_sha256) == {"dev_capability.jsonl", "final_capability.jsonl"}
+    assert "capability_panel_sha256" not in previous.data_config.to_dict()
+    no_pins = replace(cfg, capability_panel_sha256={})
+    assert no_pins.canonical_sha256() != cfg.canonical_sha256()
+    for pins in (
+        {"dev_capability.jsonl": "0" * 64},
+        {"dev_capability.jsonl": "0" * 64, "final_capability.jsonl": "0" * 64},
+        {**cfg.capability_panel_sha256, "dev_capability.jsonl": "x"},
+        {**cfg.capability_panel_sha256, "../other": "0" * 64},
+    ):
+        with pytest.raises(ValueError, match="capability panels"):
+            _ = replace(cfg, capability_panel_sha256=pins)
     assert loaded.spec.tested_code_config_sha256 == cfg.canonical_sha256()
     assert previous.spec.tested_code_config_sha256 is None
     without = replace(loaded.spec, tested_code_config_sha256=None)

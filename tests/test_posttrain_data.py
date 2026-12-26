@@ -50,6 +50,7 @@ from aro.data.posttrain_data import (
     verify_build,
 )
 from aro.data.posttrain_sources import (
+    EXPLICIT_THINK_CUE,
     POSTTRAIN_SOURCES,
     QuarantineCounter,
     SourceSpec,
@@ -67,7 +68,7 @@ from aro.data.posttrain_sources import (
     math_problem_source_kind,
     passes_python_source_review,
     prepare_explicit_think_conversation,
-    python_test_target,
+    python_test_plan,
     verify_python_code_tests_batch,
 )
 from aro.data.posttrain_tasks import (
@@ -3193,9 +3194,8 @@ def test_sft_python_tool_samples_only_successful_calls() -> None:
         conv = mbp._sample_py_tool(1000 + idx, idx)[0]  # pyright: ignore[reportPrivateUsage]
         assert conv is not None
         responses = [r.content for turn in conv.turns for r in turn.tool_responses]
-        assert len(responses) == 1
-        assert isinstance(responses[0], dict)
-        assert responses[0]["ok"] is True
+        assert responses
+        assert all(isinstance(result, dict) and result["ok"] is True for result in responses)
 
 
 def test_python_tool_tasks_split_disjoint_frozen_exclusions_and_local_allocation(tmp_path: Path) -> None:
@@ -3822,6 +3822,110 @@ def test_python_demo_aliases_are_removed_with_their_inputs_and_comments() -> Non
     assert make_concise_python_conversation(_function_reply(live + "\nprint(f())")) == _function_reply(live)
 
 
+def test_orphaned_demos_and_strings_in_concise_answers() -> None:
+    body = "def f(x): return x"
+    for tail in (
+        "# Testing",
+        "# Sample dictionary to test the function",
+        "# print(f(7))",
+        "# Expected output: 3",
+        "N = 3\nprint(f(N))",
+        "increment = lambda n: n + 1\nprint(f(increment))",
+    ):
+        incoming = _function_reply(f"{body}\n\n{tail}")
+        assert not is_concise_code_conversation(incoming)
+        assert make_concise_python_conversation(incoming) == _function_reply(body)
+    for code in (
+        "def f():\n    return 'first\\\n# Test\\\nlast'",
+        "def f():\n    return 'first\\\n# Example\\\nlast'",
+        "def f(x): return x\n# The caller owns the returned object.",
+    ):
+        expected = _function_reply(code)
+        assert make_concise_python_conversation(expected) == expected
+    # The pre-existing concise gate conservatively excludes triple quotes.
+    triple = _function_reply("def f():\n    return '''first\n# Example\nlast'''")
+    assert make_concise_python_conversation(triple) is None
+    exported = "def f(x): return x\n__all__ = ['N']\nN = 3"
+    assert make_concise_python_conversation(_function_reply(exported + "\nprint(f(N))")) == _function_reply(exported)
+
+
+def _prompt_example(inputs: str, outputs: str) -> str:
+    return f"Sample Input:\n```python\n{inputs}\n```\nSample Output:\n```\n{outputs}\n```"
+
+
+def _test_program(body: str, prompt: str, tests: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    plan = python_test_plan(_function_reply(body, prompt), tests)
+    assert plan is not None
+    code, examples = plan
+    return code, (*tests, *examples)
+
+
+@pytest.mark.parametrize("prompt", [
+    _prompt_example("y = 5\nx = 1", "-4"),
+    _prompt_example("diff(9, 2)\ndiff(1, 5)", "7\n-4"),
+    "- Input: `diff(1, 5)`\n  Output: `-4`",
+    "- `diff(1, 5)` should return `-4`.",
+])
+def test_prompt_examples_distinguish_signed_from_absolute_difference(prompt: str) -> None:
+    # Both solutions pass the upstream tests. Only the prompt exercises x < y.
+    suite = ("assert diff(3, 1) == 2", "assert diff(6, 1) == 5")
+    signed = "def diff(x, y): return x - y"
+    absolute = "def diff(x, y): return abs(x - y)"
+    programs = [_test_program(body, prompt, suite) for body in (signed, absolute)]
+    assert verify_python_code_tests_batch(programs) == [True, False]
+
+
+def test_prompt_examples_check_nested_literals_and_boolean_outputs() -> None:
+    container = _prompt_example("{'alpha': [True, None]}", "[\nTrue, None\n]")
+    suite = ("assert f({'alpha': [1]}) == [1]", "assert f({'alpha': []}) == []")
+    names = "Given a string.\n" + _prompt_example("1bad\n_ok", "False\nTrue")
+    identifiers = ("assert f('ok')", "assert not f('1')")
+    programs = [
+        _test_program("def f(x): return x['alpha']", container, suite),
+        _test_program("def f(x): return x['alpha'][:1]", container, suite),
+        _test_program("def f(s): return s.isidentifier()", names, identifiers),
+        _test_program("def f(s): return s.isalpha()", names, identifiers),
+        _test_program("def f(s): return int(s.isidentifier())", names, identifiers),
+    ]
+    assert verify_python_code_tests_batch(programs) == [True, False, True, False, False]
+
+
+def test_ambiguous_examples_and_prompt_expressions_do_not_become_executable_tests() -> None:
+    suite = ("assert f(1) == 1", "assert f(2) == 2")
+    body = "def f(x): return {1: 1, 2: 2}[x]"
+    prompts = [
+        _prompt_example("unknown(5)", "0"),
+        _prompt_example("f(unknown())", "0"),
+        _prompt_example("1", "print(1)"),
+        _prompt_example("z = 4", "5"),
+        _prompt_example("x = 4\nother()", "5"),
+        _prompt_example("7", "7\n8"),
+        _prompt_example("1", "1.5"),
+        _prompt_example("4", "..."),
+    ]
+    for ambiguous in ("Choose randomly.", "The answer may vary.", "Return in any order."):
+        prompts.append(ambiguous + "\n" + _prompt_example("5", "4"))
+    programs = [_test_program(body, prompt, suite) for prompt in prompts]
+    # The same example is binding when unambiguous. It calls f outside its supported inputs.
+    programs.append(_test_program(body, _prompt_example("5", "4"), suite))
+    assert verify_python_code_tests_batch(programs) == [True] * len(prompts) + [False]
+
+
+def test_unordered_sample_output_is_one_valid_ordering() -> None:
+    suite = ("assert f([]) == []", "assert f([1]) == [1]")
+    example = _prompt_example("[1, 2]", "[1, 2]")
+    body = "def f(items): return items[::-1]"
+    programs = [
+        _test_program(body, instruction + "\n" + example, suite)
+        for instruction in (
+            "The order of elements in the resulting list does not matter.",
+            "The order is not guaranteed.",
+            "Keep the original order of the elements.",
+        )
+    ]
+    assert verify_python_code_tests_batch(programs) == [True, True, False]
+
+
 def test_require_two_distinct_direct_cases_on_one_emitted_function() -> None:
     body = "def f(x): return x\ndef g(y): return y"
     conv = _function_reply(body)
@@ -3837,9 +3941,9 @@ def test_require_two_distinct_direct_cases_on_one_emitted_function() -> None:
         ("f = lambda x: True", "assert f(1)", "assert f(2)"),
         ("from math import floor as f", "assert f(1)", "assert f(2)"),
     ):
-        assert python_test_target(conv, cases) is None
+        assert python_test_plan(conv, cases) is None
     for cases in (("assert f(1) == 1", "assert f(2) == 2"), ("assert f(1)", "assert not f(0)")):
-        assert python_test_target(conv, cases) == body + "\n"
+        assert python_test_plan(conv, cases) is not None
 
 
 _GOOD_RATINGS = {
@@ -3914,6 +4018,45 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
         "failed_or_missing_code_tests": 1,
         "missing_or_low_python_ratings": 1,
     }
+
+
+def test_strict_ingest_checks_prompt_samples_and_caps_duplicate_solutions() -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    def loader(_spec: SourceSpec) -> list[dict[str, object]]:
+        result: list[dict[str, object]] = []
+        for i in range(6):
+            # All six answers pass the upstream suite, but the first prompt
+            # contradicts the implementation and cannot consume a repeat slot.
+            prompt = f"Write the identity function, request {i}.\nSample Input:\n```\n5\n```\nSample Output:\n```\n{4 if i == 0 else 5}\n```"
+            body = "def same(x): return x" + ("\n# Testing" if i % 2 else "")
+            result.append({
+                "input": prompt, "output": _function_reply(body).turns[-1].content,
+                "tests_execution_status": '["pass"]',
+                "unit_tests": ["assert same(0) == 0", "assert same(1) == 1"],
+                "llm_judgement": _GOOD_RATINGS,
+            })
+        return result
+
+    rows, _, _, stats = mbp.ingest_pinned_hf_sources(
+        _tiny_v5_tokenizer(),
+        target_scored_tokens_per_source={"opencodeinstruct": 2_000},
+        opencodeinstruct_concise_share=1.0,
+        require_tested_imported_code=True,
+        max_sft_bucket=2048,
+        target_pref_pairs=0,
+        loader=loader,
+        shuffle_buffer_size=1,
+    )
+    counts = stats["opencodeinstruct"]
+    assert len(rows) == counts["prompt_tested_rows"] == counts["prompt_assertions"] == 4
+    assert counts["distinct_solutions"] == 1
+    assert counts["max_solution_repeats"] == 4
+    assert counts["rejected"] == {"python_failed_tests": 1, "repeated_python_solution": 1}
+    for row in rows:
+        assert row.conversation
+        assert "request 0." not in row.conversation.turns[0].content
+        assert "# Testing" not in row.conversation.turns[-1].content
 
 
 def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:
@@ -4046,6 +4189,24 @@ def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:
     assert verdicts == [True, False, False, True]
 
 
+def test_randomized_programs_replay_each_draw_from_the_requested_seed() -> None:
+    import random  # noqa: PLC0415
+
+    program = "import random\ndef draw(): return random.random()"
+    draw = random.Random(81).random()  # noqa: S311
+    checks = [f"assert draw() == {draw!r}"]
+    batch = [(program, checks), (program, checks)]
+    assert verify_python_code_tests_batch(batch, seed=81) == [True, True]
+    assert verify_python_code_tests_batch(batch, seed=82) == [False, False]
+
+
+def test_batch_deadline_does_not_label_correct_programs_as_failures() -> None:
+    programs = [("def twice(n): return n + n", ["assert twice(3) == 6"])]
+    with pytest.raises(TimeoutError):
+        _ = verify_python_code_tests_batch(programs, timeout_s=0)
+    assert verify_python_code_tests_batch(programs) == [True]
+
+
 def test_v5_hf_cache_split_check_and_local_deficit_allocation(tmp_path: Path) -> None:
     """Verify HF split file filtering and local domain source coverage through public `build_posttrain_release`."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
@@ -4145,6 +4306,64 @@ def test_quality_quarantine_replenishes_from_later_rows() -> None:
     assert all(r.conversation is None for r in rows)
     assert counts["magicoder_oss"]["accepted"] == 2
     assert cast("dict[str, int]", counts["magicoder_oss"]["rejected"])["python_syntax"] >= 2
+
+
+def test_pinned_capability_turns_survive_history_and_call_id_changes(tmp_path: Path) -> None:
+    """Reject individual shared turns before packing and on independent shard readback."""
+    import hashlib  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    table = token_id_byte_table(tok)
+    request = "Please look up the latest price of this specific part."
+    answer = "The only matching part costs twelve dollars. Delivery to your region takes ten business days."
+
+    def example(prompt: str, reply: str, part: int, call_id: str) -> ChatConversation:
+        decl = ToolDeclaration("lookup", f"Look up an item {call_id}.", {"type": "object"})
+        return ChatConversation(
+            turns=(
+                ChatTurn("system", f"Inventory assistant {call_id}.", tools=(decl,)),
+                ChatTurn("user", prompt),
+                ChatTurn("assistant", tool_calls=(ToolCall(call_id, "lookup", {"sku": part}),)),
+                ChatTurn("tool", tool_responses=(ToolResponse(call_id, "lookup", {"value": 12}),)),
+                ChatTurn("assistant", reply, think="Review this result."),
+            )
+        )
+
+    pins: dict[str, str] = {}
+    for split, conv in (
+        ("dev", example(request, answer, 3, "c0")),
+        ("final", example("Hi", "Hi there!", 4, "c1")),
+    ):
+        path = tmp_path / f"{split}_capability.jsonl"
+        body = render_training_record(tok, conv).record.body_ids
+        row = json.dumps({"kind": "tool_loop", "body_ids": body})
+        _ = path.write_text(row + '\n{"kind":"fim_psm","body_ids":[4]}\n')
+        pins[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    guard = mbp.PublicBenchmarkContaminationFilter()
+    guard.index_capability_panels(tmp_path, pins, tok)
+    assert guard.summary()["capability_panel_sha256"] == pins
+    for candidate, reason in (
+        (example(request.upper() + EXPLICIT_THINK_CUE, "Other", 8, "d"), "dev_capability:held_user"),
+        (example("Find this.", answer, 8, "e"), "dev_capability:held_assistant"),
+        (example("Find this.", "Other", 4, "new"), "final_capability:held_tool_call"),
+        (example("Hi", "Hi there!", 5, "c1"), None),
+    ):
+        expected = f"{reason}:1" if reason else None
+        assert guard.check_conversation(candidate) == expected
+        ids = render_training_record(tok, candidate).record.body_ids
+        hit = mbp._check_decoded_record_tokens(ids, table, guard)  # pyright: ignore[reportPrivateUsage]
+        assert (f"{hit[0]}:{hit[2]}:{hit[1]}" if hit else None) == expected
+    assert guard.total_rejected == 3
+    _ = (tmp_path / "final_capability.jsonl").write_bytes(b"")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        guard.index_capability_panels(tmp_path, pins, tok)
+    assert guard.match_text(request) is not None
+    pins["final_capability.jsonl"] = hashlib.sha256(b"").hexdigest()
+    with pytest.raises(ValueError, match="No indexable turns"):
+        guard.index_capability_panels(tmp_path, pins, tok)
 
 
 def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewall(  # noqa: PLR0914, PLR0915

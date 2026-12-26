@@ -55,9 +55,11 @@ from aro.data.chat_format import (
     adapt_openthoughts_row,
     adapt_smoltalk2_row,
     adapt_synth_apigen_row,
+    canonical_json,
     render_training_record,
 )
 from aro.data.posttrain_data import (
+    MAX_IDENTICAL_TESTED_SOLUTIONS,
     SFT_BUILD_POLICY,
     PostTrainBuildRecipe,
     PostTrainRow,
@@ -87,6 +89,7 @@ from aro.data.posttrain_preferences import (
 )
 from aro.data.posttrain_quality import sft_rejection
 from aro.data.posttrain_sources import (
+    EXPLICIT_THINK_CUE,
     POSTTRAIN_SOURCES,
     QuarantineCounter,
     SourceSpec,
@@ -104,7 +107,7 @@ from aro.data.posttrain_sources import (
     math_problem_source_kind,
     passes_python_source_review,
     prepare_explicit_think_conversation,
-    python_test_target,
+    python_test_plan,
     verify_python_code_tests_batch,
 )
 from aro.data.posttrain_tasks import (
@@ -175,7 +178,7 @@ DEFAULT_V5_FIREWALL_RELPATH = "scaling_v5/sota_v5_21b/b01/firewall_bin"
 DEFAULT_HF_CACHE_RELPATH = "posttrain/hf_cache"
 HF_CACHE_MAX_SHARDS: dict[str, int] = {
     # Tested Python now fills the imported code budget. Preserve deterministic shard order.
-    "opencodeinstruct": 20,
+    "opencodeinstruct": 32,
     "openthoughts3": 8,
 }
 _HF_META_JSON_NAMES: frozenset[str] = frozenset(
@@ -498,13 +501,73 @@ def _collect_json_strings(val: object, out: list[str]) -> None:
 
 
 _MIN_PROMPT_SUBSTR_CHARS = 20
+_NORMALIZED_THINK_SUFFIX = EXPLICIT_THINK_CUE.lower()
+
+
+def _call_key(text: str) -> str | None:
+    """Ignore transport IDs, retain the exact tool name and all typed arguments."""
+    if not text.startswith("{") or '"arguments"' not in text or '"name"' not in text:
+        return None
+    try:
+        obj = cast("object", json.loads(text))
+        if isinstance(obj, dict):
+            call = cast("dict[str, object]", obj)
+            name, args = call.get("name"), call.get("arguments")
+            if isinstance(name, str) and isinstance(args, dict) and args:
+                return canonical_json([name, cast("dict[str, object]", args)])
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return None
+
+
+def _capability_spans(ids: Sequence[int], byte_table: Sequence[bytes]) -> Iterator[tuple[str, str]]:
+    """Index complete turns independently of the surrounding history and tool declarations."""
+    start = 0
+    for pos, token in enumerate(ids):
+        if token not in _DECODE_SPLIT_SPECIAL_IDS:
+            continue
+        marker = ids[start - 1] if start else None
+        if pos > start and marker in {IM_START_ID, THINK_CLOSE_ID, THINK_OPEN_ID, TOOL_CALL_OPEN_ID}:
+            text = b"".join(byte_table[t] for t in ids[start:pos]).decode("utf-8")
+            if marker == TOOL_CALL_OPEN_ID:
+                if (call := _call_key(text)) is not None:
+                    yield "tool_call", call
+            else:
+                role = "assistant"
+                if marker == IM_START_ID:
+                    role, _, text = text.partition("\n")
+                norm = _norm_public_text(text).removesuffix(_NORMALIZED_THINK_SUFFIX)
+                # Avoid excluding ordinary short greetings, acknowledgements and numeric answers.
+                if (role == "user" and len(norm) >= 24) or (role == "assistant" and len(norm) >= 80):
+                    yield role, norm
+        start = pos + 1
+
+
+def _capability_rows(payload: bytes, filename: str, vocab: int) -> Iterator[tuple[str, list[int]]]:
+    for line_no, line in enumerate(payload.splitlines(), 1):
+        row = cast("object", json.loads(line))
+        if not isinstance(row, dict):
+            raise TypeError(f"Invalid capability example in {filename}:{line_no}")
+        record = cast("dict[str, object]", row)
+        if record.get("kind") == "fim_psm":
+            continue  # Code completion examples have no chat turns.
+        ids = record.get("body_ids")
+        if not isinstance(ids, list) or any(type(t) is not int or not 0 <= t < vocab for t in cast("list[object]", ids)):
+            raise ValueError(f"Invalid capability tokens in {filename}:{line_no}")
+        tokens = cast("list[int]", ids)
+        if not tokens or tokens[0] != IM_START_ID or tokens[-1] != IM_END_ID:
+            raise ValueError(f"Incomplete capability example in {filename}:{line_no}")
+        yield str(line_no), tokens
 
 
 @dataclass(slots=True)
 class PublicBenchmarkContaminationFilter:
-    """Fast multi-layer contamination firewall over offline pinned IFEval, GSM8K, HumanEval, and MBPP suites."""
+    """Screen against the four public suites and optional pinned capability panels."""
 
     suite_meta: dict[str, dict[str, object]] = field(default_factory=dict)
+    capability_panel_sha256: dict[str, str] = field(default_factory=dict)
+    _capability_text: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    _capability_calls: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     _exact_texts: dict[str, tuple[str, str]] = field(default_factory=dict)
     _math_sigs: dict[str, tuple[str, str]] = field(default_factory=dict)
     _ast_fps: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -521,6 +584,28 @@ class PublicBenchmarkContaminationFilter:
     rejected_by_reason: dict[str, int] = field(default_factory=dict)
     rejected_by_source: dict[str, int] = field(default_factory=dict)
     rejected_samples: list[dict[str, str]] = field(default_factory=list)
+
+    def index_capability_panels(self, directory: Path, pins: Mapping[str, str], tok: Tokenizer) -> None:
+        """Require both original panels and bind the exact bytes checked to the build receipt."""
+        if set(pins) != {"dev_capability.jsonl", "final_capability.jsonl"} or len(set(pins.values())) != 2:
+            raise ValueError("Expected distinct dev and final capability panels")
+        byte_table = token_id_byte_table(tok)
+        texts: dict[str, tuple[str, str, str]] = {}
+        calls: dict[str, tuple[str, str, str]] = {}
+        for filename, digest in sorted(pins.items()):
+            payload = (directory / filename).read_bytes()
+            if hashlib.sha256(payload).hexdigest() != digest:
+                raise ValueError(f"Capability panel SHA-256 mismatch for {filename}")
+            found = False
+            for item, ids in _capability_rows(payload, filename, len(byte_table)):
+                for role, key in _capability_spans(ids, byte_table):
+                    found = True
+                    target = calls if role == "tool_call" else texts
+                    _ = target.setdefault(key, (Path(filename).stem, item, f"held_{role}"))
+            if not found:
+                raise ValueError(f"No indexable turns in capability panel {filename}")
+        self._capability_text, self._capability_calls = texts, calls
+        self.capability_panel_sha256 = dict(pins)
 
     def _index_text(
         self,
@@ -683,6 +768,12 @@ class PublicBenchmarkContaminationFilter:
         norm = _norm_public_text(text)
         if not norm:
             return None
+        if self.capability_panel_sha256:
+            held = self._capability_text.get(norm.removesuffix(_NORMALIZED_THINK_SUFFIX))
+            if held is None and (key := _call_key(text.strip())) is not None:
+                held = self._capability_calls.get(key)
+            if held is not None:
+                return held
         if len(norm) >= 12:
             exact = self._exact_texts.get(norm)
             if exact is not None:
@@ -756,6 +847,7 @@ class PublicBenchmarkContaminationFilter:
                     asst_parts.append(t.content)
                     yield t.content, True, ("def " in t.content or "```" in t.content)
                 for tc in t.tool_calls:
+                    yield canonical_json(tc.to_wire_dict()), False, False
                     arg_strs: list[str] = []
                     _collect_json_strings(tc.arguments, arg_strs)
                     for s in arg_strs:
@@ -843,6 +935,7 @@ class PublicBenchmarkContaminationFilter:
         """Return structured contamination accounting for `build_receipt.json`."""
         return {
             "suites": dict(self.suite_meta),
+            "capability_panel_sha256": dict(self.capability_panel_sha256),
             "total_checked": self.total_checked,
             "total_rejected": self.total_rejected,
             "rejected_by_task": dict(sorted(self.rejected_by_task.items())),
@@ -2218,6 +2311,8 @@ class _PendingOciRewrite:
     concise_scored: int
     is_concise: bool
     allow_fallback: bool
+    solution_digest: bytes | None
+    prompt_assertions: int
 
 
 @dataclass(slots=True)
@@ -2230,6 +2325,42 @@ class _StandardSourceCounts:
     kept_py_for_concise: int = 0
     tested_rows: int = 0
     tested_scored: int = 0
+    solution_counts: Counter[bytes] = field(default_factory=Counter)
+    prompt_tested_rows: int = 0
+    prompt_assertions: int = 0
+
+    def accept_solution(self, item: _PendingOciRewrite) -> bool:
+        """Count distinct tested Python bodies only when accepting a row."""
+        if item.solution_digest is None:
+            return True
+        if self.solution_counts[item.solution_digest] >= MAX_IDENTICAL_TESTED_SOLUTIONS:
+            return False
+        self.solution_counts[item.solution_digest] += 1
+        self.prompt_tested_rows += int(item.prompt_assertions > 0)
+        self.prompt_assertions += item.prompt_assertions
+        return True
+
+
+@app.function(
+    image=_cpu_image,
+    cpu=4.0,
+    memory=3072,
+    timeout=60,
+    max_containers=1,
+    min_containers=0,
+    scaledown_window=2,
+    retries=0,
+    block_network=True,
+    restrict_modal_access=True,
+    allow_pickle=False,
+)
+def run_python_tests(programs: list[str], suites: list[list[str]]) -> list[bool]:
+    """Keep imported Python and tests off the builder's credentials and mounted volumes."""
+    batch = list(zip(programs, suites, strict=True))
+    # Vary hash iteration and pseudorandom choices without making admission depend on process startup.
+    first = verify_python_code_tests_batch(batch, seed=42)
+    second = verify_python_code_tests_batch(batch, seed=43)
+    return [a and b for a, b in zip(first, second, strict=True)]
 
 
 def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
@@ -2252,7 +2383,8 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
     """Test the emitted Python, including unchanged and explanatory rows in strict builds."""
     if not pending:
         return
-    verdicts = verify_python_code_tests_batch([(p.rewritten_code, p.tests) for p in pending])
+    run = run_python_tests.local if modal.is_local() else run_python_tests.remote
+    verdicts = run([p.rewritten_code for p in pending], [list(p.tests) for p in pending])
     for item, passed in zip(pending, verdicts, strict=True):
         if split_magicoder and counts.kept_py >= py_limit:
             break
@@ -2264,6 +2396,9 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
         if passed:
             if not item.is_concise and counts.kept_py_for_concise - counts.kept_concise_py >= non_concise_py_limit:
                 counter.reject("non_concise_quota_full")
+                continue
+            if not counts.accept_solution(item):
+                counter.reject("repeated_python_solution")
                 continue
             sft_fps.add(item.user_fp)
             rows.append(
@@ -2399,11 +2534,13 @@ def _try_make_pending_oci_rewrite(  # noqa: PLR0911, PLR0913
     if issue := sft_rejection(name, concise_cand):
         counter.reject(issue)
         return None
+    extra_tests: tuple[str, ...] = ()
     if require_tests:
-        code = python_test_target(concise_cand, row_tests)
-        if code is None:
+        plan = python_test_plan(concise_cand, row_tests)
+        if plan is None:
             counter.reject("missing_or_weak_python_tests")
             return None
+        code, extra_tests = plan
     else:
         code = concise_cand.turns[-1].content.removeprefix("```python\n").removesuffix("\n```")
     c_checked = _render_and_check_bucket(tok, concise_cand, max_sft_bucket, counter)
@@ -2429,7 +2566,9 @@ def _try_make_pending_oci_rewrite(  # noqa: PLR0911, PLR0913
         rewritten_code=code,
         is_concise=is_concise,
         allow_fallback=allow_fallback,
-        tests=row_tests,
+        tests=(*row_tests, *extra_tests),
+        solution_digest=hashlib.sha256(code.strip().encode()).digest() if require_tests else None,
+        prompt_assertions=len(extra_tests),
         user_fp=user_fp,
         concise_body=array("H", c_rendered.record.body_ids),
         concise_mask=bytes(c_rendered.assistant_action_mask),
@@ -2908,6 +3047,10 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     raise ValueError("Imported code bypassed Python verification")
                 q_entry["tested_rows"] = src_counts.tested_rows
                 q_entry["tested_scored_tokens"] = src_counts.tested_scored
+                q_entry["prompt_tested_rows"] = src_counts.prompt_tested_rows
+                q_entry["prompt_assertions"] = src_counts.prompt_assertions
+                q_entry["distinct_solutions"] = len(src_counts.solution_counts)
+                q_entry["max_solution_repeats"] = max(src_counts.solution_counts.values(), default=0)
             if split_magicoder:
                 q_entry["python_scored_tokens"] = kept_py
                 q_entry["non_python_scored_tokens"] = kept_non_py
@@ -3224,9 +3367,16 @@ def _verify_exclusion_artifact(out_dir: Path, manifest: PostTrainManifest) -> No
     _ = verify_exclusion_payload(raw, manifest)
 
 
-def _require_code_test_coverage(
+def _require_admission_receipt(
     manifest: PostTrainManifest, data_cfg: PostTrainDataConfig, receipt: Mapping[str, object],
 ) -> None:
+    if not manifest.is_fixture and data_cfg.capability_panel_sha256:
+        summary = receipt.get("public_contamination")
+        if (
+            not isinstance(summary, dict)
+            or cast("dict[str, object]", summary).get("capability_panel_sha256") != data_cfg.capability_panel_sha256
+        ):
+            raise ValueError("Missing or mismatched capability panel hashes in build receipt")
     if (
         not manifest.is_fixture
         and data_cfg.require_tested_imported_code
@@ -3275,7 +3425,7 @@ def _verify_reused_release(  # noqa: PLR0913
         raise ValueError(
             f"Existing build {verified.build_id!r} predates the current SFT build policy. Use a new build ID."
         )
-    _require_code_test_coverage(verified, data_cfg, old_rec)
+    _require_admission_receipt(verified, data_cfg, old_rec)
     if data_cfg.targeted_preferences:
         parent = cast("dict[str, object] | None", old_rec.get("preference_parent"))
         if not isinstance(parent, dict) or (
@@ -3332,6 +3482,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     extra_rows: Sequence[PostTrainRow] = (),
     benchmark_firewall_dir: Path | None = None,
     public_eval_cache_dir: Path | None = None,
+    capability_eval_dir: Path | None = None,
     preference_parent_dir: Path | None = None,
     require_firewall: bool = False,
     seed: int = 42,
@@ -3457,6 +3608,10 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         pub_filter: PublicBenchmarkContaminationFilter | None = (
             PublicBenchmarkContaminationFilter.from_cache_dir(public_eval_cache_dir)
         )
+        if data_cfg.capability_panel_sha256:
+            pub_filter.index_capability_panels(
+                capability_eval_dir or tokenizer_path.parent / "eval", data_cfg.capability_panel_sha256, tok
+            )
     elif public_eval_cache_dir is not None:
         pub_filter = PublicBenchmarkContaminationFilter.from_cache_dir(public_eval_cache_dir)
     else:
@@ -3872,7 +4027,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "shortfalls": shortfalls,
         "scheduled_prefix": sched_prefix_summary,
     }
-    _require_code_test_coverage(staged, data_cfg, receipt)
+    _require_admission_receipt(staged, data_cfg, receipt)
     _ = atomic_write_json(out_dir / "build_receipt.json", receipt)
     _ = publish_complete_marker(out_dir, verify=False)
     return staged, receipt

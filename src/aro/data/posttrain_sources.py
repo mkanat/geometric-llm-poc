@@ -767,7 +767,7 @@ _THINK_CUE_PRESENT_RE = re.compile(
     r"(?:\bthink\s+block\b|<think>|\bthink\s+carefully\s+inside\b)",
     re.IGNORECASE,
 )
-_EXPLICIT_THINK_CUE = " Think carefully inside a think block before giving your final answer."
+EXPLICIT_THINK_CUE = " Think carefully inside a think block before giving your final answer."
 _REPEAT_CHUNK_MIN = 40
 _REPEAT_ANCHOR_LEN = 20
 _REPEAT_MAX_PERIOD = 4_096
@@ -879,7 +879,7 @@ def prepare_explicit_think_conversation(conv: ChatConversation) -> ChatConversat
     turns_out = list(conv.turns)
     turns_out[first_user_idx] = ChatTurn(
         role="user",
-        content=u0.content.rstrip() + _EXPLICIT_THINK_CUE,
+        content=u0.content.rstrip() + EXPLICIT_THINK_CUE,
     )
     return ChatConversation(turns=tuple(turns_out), call_only=conv.call_only)
 
@@ -1026,6 +1026,13 @@ _DEMO_COMMENT_LINE_RE = re.compile(
     r"^\s*#\s*(?:example(?:\s+usage)?|usage(?:\s+example)?|sample\s+(?:usage|input|output)"
     + r"|test(?:\s+cases?|\s+the\s+function|\s+code)?|driver\s+code|output\s*:)\b.*$",
     re.IGNORECASE,
+)
+# A detached demonstration can survive an upstream rewrite as comments
+# without any corresponding print, test or sample data.
+_DEMO_TAIL_RE = re.compile(
+    r"^\s*#\s*(?:examples?|testing|tests?|sample|usage|driver|output|expected output"
+    + r"|print\b|call the function|function call|given (?:list|input)|.*\bto test the function)\b",
+    re.IGNORECASE | re.MULTILINE,
 )
 _NUMBERED_DEF_SUFFIX_RE = re.compile(r"(?:_?v|_)?\d+$")
 _UNSAFE_TOP_CALL_NAMES: frozenset[str] = frozenset(
@@ -1268,6 +1275,12 @@ def _unused_tail_assignments(tree: ast.Module, code: str, dropped: set[int]) -> 
         local_names.update(sym.get_name() for sym in scope.get_symbols() if sym.is_local())
     if live.intersection({"globals", "eval", "exec"}):
         return None
+    demo_inputs = {
+        node.id
+        for idx in dropped
+        for node in ast.walk(tree.body[idx])
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
     unused: set[int] = set()
     for idx, stmt in tail:
         names = _assign_simple_target_names(stmt)
@@ -1276,9 +1289,9 @@ def _unused_tail_assignments(tree: ast.Module, code: str, dropped: set[int]) -> 
             return None
         if (
             not live.intersection(names)
-            and not any(n.startswith("__") or (n.isupper() and n not in local_names) for n in names)
+            and not any(n.startswith("__") or (n.isupper() and n not in local_names | demo_inputs) for n in names)
             and stmt.value is not None
-            and not _callable_or_alias(stmt, names, local_names)
+            and not _callable_or_alias(stmt, names, local_names | demo_inputs)
             and not any(isinstance(node, ast.NamedExpr) for node in ast.walk(stmt))
         ):
             unused.add(idx)
@@ -1287,12 +1300,20 @@ def _unused_tail_assignments(tree: ast.Module, code: str, dropped: set[int]) -> 
     return unused
 
 
+def _has_demo_tail(tree: ast.Module, code: str) -> bool:
+    if not tree.body:
+        return False
+    last = tree.body[-1]
+    suffix = _PY_LINE_SPLIT_RE.split(code)[last.end_lineno or last.lineno :]
+    return _DEMO_TAIL_RE.search("\n".join(suffix)) is not None
+
+
 def has_unused_python_fixture(tree: ast.Module, code: str, prompt: str) -> bool:
     """Identify an orphaned demo fixture even when the original print has already gone."""
     if _DOC_OR_EXPLAIN_REQUEST_RE.search(prompt):
         return False
     unused = _unused_tail_assignments(tree, code, set())
-    return unused is None or bool(unused)
+    return unused is None or bool(unused) or _has_demo_tail(tree, code)
 
 
 def _strip_python_docstrings_and_demos(code: str) -> str | None:  # noqa: PLR0911, PLR0912, PLR0915
@@ -1347,14 +1368,28 @@ def _strip_python_docstrings_and_demos(code: str) -> str | None:  # noqa: PLR091
             return None
 
     # If a demo suffix was removed, its standalone comments belong to it.
-    if len(tree.body) - 1 in drop_stmt_idxs:
+    if len(tree.body) - 1 in drop_stmt_idxs or _has_demo_tail(tree, code):
         last = next(stmt for idx, stmt in reversed(list(enumerate(tree.body))) if idx not in drop_stmt_idxs)
         lines = lines[:last.end_lineno or last.lineno]
 
+    # A line starting with '#' inside a multiline literal is program data.
+    literal_lines = {
+        i
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Constant, ast.JoinedStr)) and node.end_lineno
+        if node.end_lineno > node.lineno
+        for i in range(node.lineno - 1, node.end_lineno)
+    }
     kept_lines: list[str] = []
     blank_run = 0
     for ln_idx, ln in enumerate(lines):
-        if ln_idx in drop_lines or _DEMO_COMMENT_LINE_RE.match(ln) is not None:
+        if ln_idx in drop_lines:
+            continue
+        if ln_idx in literal_lines:
+            kept_lines.append(ln)
+            blank_run = 0
+            continue
+        if _DEMO_COMMENT_LINE_RE.match(ln) is not None:
             continue
         trimmed = ln.rstrip()
         if not trimmed:
@@ -1383,7 +1418,7 @@ def _python_body_is_clean_concise(body: str) -> bool:
     except SyntaxError:
         return False
     unused = _unused_tail_assignments(tree, body, set())
-    if has_competing_duplicate_defs(tree) or unused is None or unused:
+    if has_competing_duplicate_defs(tree) or unused is None or unused or _has_demo_tail(tree, body):
         return False
     for stmt in tree.body:
         if isinstance(stmt, ast.Assert) or _is_main_guard(stmt) or _is_print_call(stmt):
@@ -1512,31 +1547,132 @@ def _test_rebinds_function(suite: ast.Module, functions: set[str]) -> bool:
     return False
 
 
-def _has_distinct_tests(code: str, tests: Sequence[str]) -> bool:
+def _tested_functions(code: str, tests: Sequence[str]) -> list[ast.FunctionDef]:
     calls: dict[str, set[str]] = {}
     tree = ast.parse(code)
     if has_competing_duplicate_defs(tree):
-        return False
+        return []
     functions = {s.name for s in tree.body if isinstance(s, ast.FunctionDef)}
     for test in tests:
         suite = ast.parse(test.strip())
         if _test_rebinds_function(suite, functions):
-            return False
+            return []
         for stmt in suite.body:
             if not isinstance(stmt, ast.Assert):
                 continue
             call = _tested_function_call(stmt.test)
             if call and isinstance(call.func, ast.Name) and call.func.id in functions:
                 calls.setdefault(call.func.id, set()).add(ast.dump(call))
-    return any(len(cases) >= 2 for cases in calls.values())
+    return [s for s in tree.body if isinstance(s, ast.FunctionDef) and len(calls.get(s.name, ())) >= 2]
 
 
-def python_test_target(conv: ChatConversation, tests: Sequence[str]) -> str | None:
-    """Require two distinct direct cases on a function in the one emitted Python block.
+_SAMPLE_PAIR = re.compile(
+    r"\bSample Input[ \t]*(\d*):?\**\s*\x60{3}(?:python3?|py|text|plaintext)?[ \t]*\r?\n"
+    + r"([^\x60]{1,2048})\x60{3}\s*\**Sample Output[ \t]*\1:?\**\s*"
+    + r"\x60{3}(?:python3?|py|text|plaintext)?[ \t]*\r?\n([^\x60]{1,2048})\x60{3}",
+    re.IGNORECASE,
+)
 
-    A passing status or a vacuous assertion alone says nothing about the actual
-    function. Compile and execute only in the existing isolated batch runner.
-    """
+
+_INLINE_SAMPLE = re.compile(
+    r"(?im)^[ \t*-]*(?:sample )?input\**:\**[ \t]*\x60([^\n\x60]{1,2048})\x60[ \t]*\r?\n"
+    + r"[ \t*-]*(?:sample )?output\**:\**[ \t]*\x60([^\n\x60]{1,2048})\x60[ \t.]*$"
+)
+_INLINE_CALL = re.compile(
+    r"(?im)^[ \t*-]*\x60(\w+\([^\n\x60]{0,2048}\))\x60 should return \x60([^\n\x60]{1,2048})\x60[ \t.]*$"
+)
+
+
+_VARIABLE_RESULT = re.compile(
+    r"\b(?:random(?:ly|ized)?|shuffl(?:e|ed|ing)|current (?:date|time)|may vary"
+    + r"|order\b[^.!?\n]{0,64}\b(?:does not matter|doesn't matter|is (?:irrelevant|unimportant|not (?:important|guaranteed)))"
+    + r"|any (?:order|valid|one of)|no particular order|possible (?:answer|output|solution))\b",
+    re.IGNORECASE,
+)
+
+
+def _literal_node(tree: ast.AST) -> str | None:
+    """Re-serialize only literal data. Exclude calls, expressions, sets and approximate numbers."""
+    try:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Call, ast.Name, ast.Set)) or (
+                isinstance(node, ast.Constant) and (isinstance(node.value, (float, complex)) or node.value is Ellipsis)
+            ):
+                return None
+        return repr(cast("object", ast.literal_eval(tree)))
+    except (ValueError, SyntaxError, TypeError, RecursionError):
+        return None
+
+
+def _literal_sample(value: str) -> str | None:
+    text = value.strip()
+    try:
+        return _literal_node(ast.parse(text, mode="eval"))
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+
+
+def _sample_arguments(raw: str, fn: ast.FunctionDef, names: tuple[str, ...], *, expects_string: bool) -> str | None:
+    """Recognize a direct example call, a complete named literal mapping, or one literal."""
+    raw = raw.strip()
+    if expects_string and len(names) == 1 and re.fullmatch(r"[A-Za-z0-9_]+", raw) and raw not in {"True", "False", "None"}:
+        return repr(raw)
+    try:
+        suite = ast.parse(raw)
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+    values: list[ast.expr] = []
+    if len(suite.body) == 1 and isinstance(suite.body[0], ast.Expr):
+        node = suite.body[0].value
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == fn.name and not node.keywords:
+                values = node.args
+        elif len(names) == 1:
+            arg = _literal_node(node)
+            if arg is not None and (not expects_string or arg.startswith(("'", '"'))):
+                return arg
+    elif len(suite.body) == len(names):
+        named: dict[str, ast.expr] = {}
+        for stmt in suite.body:
+            if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                return None
+            named[stmt.targets[0].id] = stmt.value
+        if set(named) == set(names):
+            values = [named[name] for name in names]
+    if len(values) != len(names):
+        return None
+    literals = [_literal_node(v) for v in values]
+    return None if None in literals else ", ".join(v for v in literals if v is not None)
+
+
+def _sample_assertions(prompt: str, fn: ast.FunctionDef) -> tuple[str, ...]:
+    """Cross-check explicit examples only when the complete input and output are clear."""
+    args = fn.args
+    names = tuple(arg.arg for arg in args.posonlyargs + args.args)
+    if not names or args.kwonlyargs or args.vararg or args.kwarg or _VARIABLE_RESULT.search(prompt):
+        return ()
+    expects_string = bool(re.search(r"\b(?:a single|given a|input is a) string\b", prompt, re.IGNORECASE))
+    assertions: list[str] = []
+    for pattern in (_SAMPLE_PAIR, _INLINE_SAMPLE, _INLINE_CALL):
+        for pair in pattern.finditer(prompt):
+            raw_in, raw_out = pair.groups()[-2:]
+            inputs, outputs = raw_in.strip().splitlines(), raw_out.strip().splitlines()
+            cases = zip(inputs, outputs, strict=True) if len(inputs) == len(outputs) else [(raw_in, raw_out)]
+            for raw_arg, raw_value in cases:
+                expected = _literal_sample(raw_value)
+                if expected is None:
+                    continue
+                arg = _sample_arguments(raw_arg, fn, names, expects_string=expects_string)
+                if arg is not None:
+                    operator = "is" if expected in {"True", "False", "None"} else "=="
+                    assertions.append(f"assert {fn.name}({arg}) {operator} {expected}")
+    return tuple(dict.fromkeys(assertions))
+
+
+def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
+    """Require two distinct upstream assertions on one defined function before adding prompt examples."""
+    if len(conv.turns) < 2 or conv.turns[-2].role != "user" or conv.turns[-1].role != "assistant":
+        return None
     blocks = list(_CODE_FENCE_RE.finditer(conv.turns[-1].content))
     if len(blocks) != 1 or _LANG_ALIASES.get(blocks[0][1].casefold()) != "python":
         return None
@@ -1544,13 +1680,20 @@ def python_test_target(conv: ChatConversation, tests: Sequence[str]) -> str | No
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
-            return code if _has_distinct_tests(code, tests) else None
+            targets = _tested_functions(code, tests)
+            if not targets:
+                return None
+            prompt = conv.turns[-2].content
+            extra = _sample_assertions(prompt, targets[0]) if len(targets) == 1 else ()
+            return code, extra
     except (SyntaxError, ValueError, RecursionError):
         return None
 
 
 _BATCH_TEST_RUNNER_SRC = """
-import contextlib, json, os, pwd, resource, select, signal, sys, time
+import contextlib, json, os, pwd, random, resource, select, signal, sys, time
+
+seed = int(os.environ.pop("PYTHONHASHSEED"))
 
 PASS_EXIT = 42
 PER_ITEM_TIMEOUT_S = 1.0
@@ -1585,6 +1728,7 @@ def _run_child(code, tests, close_fds):
         with contextlib.suppress(OSError):
             os.close(fd)
     os.environ.clear()
+    random.seed(seed)
     if nobody_uid is not None and nobody_gid is not None:
         try:
             os.setgroups([])
@@ -1717,8 +1861,9 @@ def verify_python_code_tests_batch(
     items: Sequence[tuple[str, Sequence[str]]],
     *,
     timeout_s: float = 30.0,
+    seed: int = 42,
 ) -> list[bool]:
-    """Execute each `(code, tests)` candidate in its own forked, rlimited, env-free, devnull-isolated process."""
+    """Return per-program verdicts. A failure of the batch runner leaves the verdicts unknown."""
     if not items:
         return []
     payload = json.dumps(
@@ -1728,22 +1873,21 @@ def verify_python_code_tests_batch(
     work_dir = tempfile.mkdtemp(prefix="aro_code_verify_")
     try:
         os.chmod(work_dir, 0o555)
+        # -I would ignore PYTHONHASHSEED. Keep the safe path, omit site packages
+        # and pass only the seed to make string-set iteration repeatable.
         proc = subprocess.Popen(  # noqa: S603
-            [sys.executable, "-I", "-S", "-c", _BATCH_TEST_RUNNER_SRC],
+            [sys.executable, "-P", "-s", "-S", "-c", _BATCH_TEST_RUNNER_SRC],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=work_dir,
-            env={},
+            env={"PYTHONHASHSEED": str(seed)},
             start_new_session=True,
             close_fds=True,
         )
-        timed_out = False
-        stdout = b""
         try:
             stdout, _ = proc.communicate(input=payload, timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        except subprocess.TimeoutExpired as exc:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(proc.pid, signal.SIGTERM)
             with contextlib.suppress(subprocess.TimeoutExpired):
@@ -1753,19 +1897,18 @@ def verify_python_code_tests_batch(
                     os.killpg(proc.pid, signal.SIGKILL)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     _ = proc.communicate(timeout=2)
+            raise TimeoutError(f"Python verification batch exceeded {timeout_s}s") from exc
     finally:
         with contextlib.suppress(OSError):
             os.chmod(work_dir, 0o700)
         shutil.rmtree(work_dir, ignore_errors=True)
 
-    if not timed_out and proc.returncode == 0:
-        try:
-            parsed = cast("object", json.loads(stdout.decode("utf-8")))
-        except (UnicodeDecodeError, ValueError):
-            parsed = None
-        if isinstance(parsed, list) and len(cast("list[object]", parsed)) == len(items):
-            return [bool(v) for v in cast("list[object]", parsed)]
-    return [False] * len(items)
+    if proc.returncode:
+        raise RuntimeError(f"Python verification batch failed with status {proc.returncode}")
+    verdicts = cast("list[object]", json.loads(stdout))
+    if len(verdicts) != len(items) or not all(isinstance(v, bool) for v in verdicts):
+        raise ValueError("Expected one verdict per Python program")
+    return cast("list[bool]", verdicts)
 
 
 def adapt_code(  # noqa: PLR0911
@@ -2171,6 +2314,7 @@ def adapt_pair(  # noqa: PLR0911, PLR0913
 
 
 __all__ = [
+    "EXPLICIT_THINK_CUE",
     "POSTTRAIN_SOURCES",
     "MathProblemSourceKind",
     "PostTrainDomain",
@@ -2195,7 +2339,7 @@ __all__ = [
     "math_problem_source_kind",
     "passes_python_source_review",
     "prepare_explicit_think_conversation",
-    "python_test_target",
+    "python_test_plan",
     "strip_outer_math_delims",
     "verify_python_code_tests_batch",
 ]

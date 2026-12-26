@@ -165,7 +165,6 @@ def save_boundary(  # noqa: PLR0913
     per_rank_rng_states: dict[str, dict[str, object]],
     runs_root: Path | None,
     resume_filename: str | None = None,
-    extra_payload: dict[str, object] | None = None,
 ) -> SavedBoundary:
     """Atomically write both a full resumable boundary checkpoint (with per-rank RNG) and an inference checkpoint."""
     attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -178,8 +177,6 @@ def save_boundary(  # noqa: PLR0913
         "optimizer_state": opt.state_dict(),
         "per_rank_rng_states": per_rank_rng_states,
     }
-    if extra_payload:
-        payload.update(extra_payload)
     write_checkpoint(resume_path, payload)
     _write_infer_checkpoint(infer_path, model_cpu, model, snapshot)
     resume_sha, infer_sha = _write_boundary_meta_sidecar(resume_path, infer_path, snapshot)

@@ -1347,11 +1347,6 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         per_rank_rng_states=restored_rng,
                         runs_root=runs_root,
                         resume_filename=recovery_name,
-                        extra_payload={
-                            "rl_recovery_fork": True,
-                            "failed_step": failed_step,
-                            "source_clean_boundary": str(last_good_boundary),
-                        },
                     )
                     last_boundary = saved_rec.resume_path
                     last_infer = saved_rec.infer_path

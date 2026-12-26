@@ -1012,7 +1012,6 @@ def test_round5_cross_attempt_rl_rollback_half_lr_fork_and_unix_deadline(  # noq
     assert float(str(cast("dict[str, object]", rec_meta["snapshot"])["lr_scale"])) == pytest.approx(0.5)
 
     rec_raw = cast("dict[str, object]", torch.load(resolved_resume, map_location="cpu", weights_only=True))
-    assert rec_raw["rl_recovery_fork"] is True
     assert float(str(cast("dict[str, object]", rec_raw["snapshot"])["lr_scale"])) == pytest.approx(0.5)
     assert float(str(cast("dict[str, object]", latest["snapshot"])["lr_scale"])) == pytest.approx(0.5)
 

@@ -356,10 +356,11 @@ def _validate_parent_and_build(
     build_dir = _resolve_path(str(build_rel), data_root)
     # Fast digest + publication receipt check on workers (structural masks verified at immutable publication!).
     manifest, manifest_sha = verify_build_with_sha(build_dir, require_complete=True, verify_masks=False)
-    if expected_config is not None and (
-        manifest.build_id != build_dir.name or read_verified_code_config(build_dir, manifest) != expected_config
-    ):
-        raise ValueError("Worker cannot verify the release's imported Python test coverage")
+    if expected_config is not None:
+        if manifest.seed != int(str(payload.get("seed", 42))):
+            raise ValueError(f"Release seed {manifest.seed} differs from the campaign seed")
+        if manifest.build_id != build_dir.name or read_verified_code_config(build_dir, manifest) != expected_config:
+            raise ValueError("Worker cannot verify the release's imported Python test coverage")
     width = payload.get("pref_slot_positions")
     if width is not None and manifest.pref_pairs and int(str(width)) != manifest.pref_slot_len:
         raise ValueError(f"pref_slot_positions={width} != release width {manifest.pref_slot_len}")

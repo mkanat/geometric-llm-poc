@@ -3002,6 +3002,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
     base_man, base_rec = mbp.build_posttrain_release(
         data_cfg=reuse_cfg,
         build_id="pt_reuse_guard",
+        cache_elapsed_s=3600,
         tokenizer_path=tok_file,
         out_root=tmp_path,
         public_eval_cache_dir=pub_cache_reuse,
@@ -3014,6 +3015,8 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
         enforce_domain_shares=False,
     )
     assert base_rec["reused"] is False
+    billed_hours = 1 + float(str(base_rec["elapsed_s"])) / 3600
+    assert base_rec["cost_usd"] == pytest.approx(0.316512 * billed_hours, abs=0.0001)
     assert base_rec["data_config_sha256"] == reuse_cfg.canonical_sha256()
     assert base_man.pref_pairs == 0
 
@@ -3532,14 +3535,24 @@ def test_option_b_scratchpad_traces_for_math_tools_and_grounding() -> None:  # n
     assert g_miss.prompt_turns[0].content.count("[DOC-") == g_norm.prompt_turns[0].content.count("[DOC-")
 
 
+def test_separate_python_worker_costs_extra_while_builder_waits() -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    # One hour each for the 16 GiB cache and builder, plus half an hour of 3 GiB verification.
+    assert mbp.build_cost_usd(3600, 3600, 1800) == pytest.approx(0.7393)
+
+
 def test_refresh_short_or_changed_code_mirrors_before_ingestion(tmp_path: Path) -> None:
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
 
     spec = POSTTRAIN_SOURCES["opencodeinstruct"]
     limit = mbp.HF_CACHE_MAX_SHARDS[spec.name]
+    mirror = tmp_path / "cache"
+    mirror.mkdir()
+    _ = (tmp_path / "file").write_bytes(b"x")
     names = [f"train-{i:05d}.parquet" for i in range(limit)]
     for name in names:
-        _ = (tmp_path / name).write_bytes(b"x")
+        _ = (mirror / name).write_bytes(b"x")
     meta: dict[str, object] = {
         "hf_repo": spec.hf_repo,
         "hf_split": spec.hf_split,
@@ -3548,7 +3561,7 @@ def test_refresh_short_or_changed_code_mirrors_before_ingestion(tmp_path: Path) 
         "format": "parquet",
         "total_bytes": len(names),
     }
-    assert mbp.cached_source_files(tmp_path, meta, spec) == [tmp_path / name for name in names]
+    assert mbp.cached_source_files(mirror, meta, spec) == [mirror / name for name in names]
     for change in (
         {"files": names[:8], "total_bytes": 8},
         {"hf_split": "test"},
@@ -3557,9 +3570,9 @@ def test_refresh_short_or_changed_code_mirrors_before_ingestion(tmp_path: Path) 
         {"files": [names[0]] * limit},
         {"files": ["../file", *names[1:]]},
     ):
-        assert not mbp.cached_source_files(tmp_path, {**meta, **change}, spec)
-    _ = (tmp_path / names[0]).write_bytes(b"truncated")
-    assert not mbp.cached_source_files(tmp_path, meta, spec)
+        assert not mbp.cached_source_files(mirror, {**meta, **change}, spec)
+    _ = (mirror / names[0]).write_bytes(b"truncated")
+    assert not mbp.cached_source_files(mirror, meta, spec)
 
 
 def test_hf_cache_file_selection_and_offline_loader(tmp_path: Path) -> None:
@@ -3842,9 +3855,6 @@ def test_orphaned_demos_and_strings_in_concise_answers() -> None:
     ):
         expected = _function_reply(code)
         assert make_concise_python_conversation(expected) == expected
-    # The pre-existing concise gate conservatively excludes triple quotes.
-    triple = _function_reply("def f():\n    return '''first\n# Example\nlast'''")
-    assert make_concise_python_conversation(triple) is None
     exported = "def f(x): return x\n__all__ = ['N']\nN = 3"
     assert make_concise_python_conversation(_function_reply(exported + "\nprint(f(N))")) == _function_reply(exported)
 
@@ -3945,7 +3955,7 @@ def test_require_two_distinct_direct_cases_on_one_emitted_function() -> None:
         ("assert f(1)", "assert g(2)"),
         ("assert f(1) == f(1)", "assert f(2)"),
         ("assert True or f(1)", "assert True or f(2)"),
-        ("assert g(1)", "assert g("),
+        ("assert g(1)", "assert g(2)", "assert g("),
         ("def f(x): return x", "assert f(1)", "assert f(2)"),
         ("f = lambda x: True", "assert f(1)", "assert f(2)"),
         ("from math import floor as f", "assert f(1)", "assert f(2)"),
@@ -3969,8 +3979,8 @@ def test_strict_python_source_review() -> None:
     malformed: tuple[object, ...] = (None, "{", [], {}, {"logical_correctness": {"score": 5}})
     for value in malformed:
         assert not passes_python_source_review({"llm_judgement": value})
-    for key in _GOOD_RATINGS:
-        for bad in (True, 3, 6, "5"):
+    for key, rating in _GOOD_RATINGS.items():
+        for bad in (True, rating["score"] - 1, 6, "5"):
             assert not passes_python_source_review({"llm_judgement": {**_GOOD_RATINGS, key: {"score": bad}}})
 
 

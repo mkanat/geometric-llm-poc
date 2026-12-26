@@ -208,6 +208,16 @@ def test_v7_sft_keeps_parent_and_budget_and_checks_imported_code() -> None:
         _ = replace(previous.data_config, require_tested_imported_code=True)
 
 
+def test_sft_recipe_distinguishes_source_priority_but_ignores_panel_key_order() -> None:
+    cfg = load_posttrain_config(DEFAULT_CAMPAIGN_CONFIG_PATH).data_config
+    sources = cfg.hf_source_shares
+    reversed_tools = dict(reversed(sources["tools"].items()))
+    other = replace(cfg, hf_source_shares={**sources, "tools": reversed_tools})
+    assert other.canonical_sha256() != cfg.canonical_sha256()
+    same = replace(cfg, capability_panel_sha256=dict(reversed(cfg.capability_panel_sha256.items())))
+    assert same.canonical_sha256() == cfg.canonical_sha256()
+
+
 def test_data_config_validation_and_from_dict_errors(tmp_path: Path) -> None:
     """`PostTrainDataConfig` rejects every invalid size, share, unknown/missing key, and bad type."""
     base = load_data_config(DEFAULT_DATA_CONFIG_PATH)

@@ -2309,11 +2309,14 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
     )
     release_manifest = None if release_info is None else release_info.manifest
     release_manifest_sha256 = None if release_info is None else release_info.manifest_sha256
-    if release_info is not None and plan.tested_code_config_sha256 is not None and (
-        release_info.manifest.build_id != plan.build_id
-        or release_info.tested_code_config_sha256 != plan.tested_code_config_sha256
-    ):
-        raise ValueError(f"Release {plan.build_id!r} lacks matching imported Python test coverage")
+    if release_info is not None and plan.tested_code_config_sha256 is not None:
+        if release_info.manifest.seed != plan.seed:
+            raise ValueError(f"Release seed {release_info.manifest.seed} != campaign seed {plan.seed}")
+        if (
+            release_info.manifest.build_id != plan.build_id
+            or release_info.tested_code_config_sha256 != plan.tested_code_config_sha256
+        ):
+            raise ValueError(f"Release {plan.build_id!r} lacks matching imported Python test coverage")
     if release_info is not None and want_sft_resolve:
         if release_info.sft_resolve_error is not None:
             if plan.stage in {"all", "sft"}:

@@ -171,8 +171,9 @@ if TYPE_CHECKING:
 
 type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
 
-# Modal 4 physical CPU cores ($0.04716/core-h) + 16 GiB RAM ($0.007992/GiB-h).
-CPU_USD_PER_HOUR = 0.316512
+# https://modal.com/pricing (4 physical cores, 16 GiB for build/cache and 3 GiB for tests).
+CPU_USD_PER_HOUR = 4 * 0.04716 + 16 * 0.007992
+VERIFIER_USD_PER_HOUR = 4 * 0.04716 + 3 * 0.007992
 MIN_PRODUCTION_UTILIZATION = 0.90
 DEFAULT_V5_FIREWALL_RELPATH = "scaling_v5/sota_v5_21b/b01/firewall_bin"
 DEFAULT_HF_CACHE_RELPATH = "posttrain/hf_cache"
@@ -2339,6 +2340,7 @@ class _StandardSourceCounts:
     kept_py_for_concise: int = 0
     tested_rows: int = 0
     tested_scored: int = 0
+    verifier_elapsed_s: float = 0.0
     solution_counts: Counter[bytes] = field(default_factory=Counter)
     prompt_tested_rows: int = 0
     prompt_assertions: int = 0
@@ -2368,13 +2370,14 @@ class _StandardSourceCounts:
     restrict_modal_access=True,
     allow_pickle=False,
 )
-def run_python_tests(programs: list[str], suites: list[list[str]]) -> list[bool]:
+def run_python_tests(programs: list[str], suites: list[list[str]]) -> tuple[list[bool], float]:
     """Keep imported Python and tests off the builder's credentials and mounted volumes."""
+    start = time.perf_counter()
     batch = list(zip(programs, suites, strict=True))
     # Vary hash iteration and pseudorandom choices without making admission depend on process startup.
     first = verify_python_code_tests_batch(batch, seed=42)
     second = verify_python_code_tests_batch(batch, seed=43)
-    return [a and b for a, b in zip(first, second, strict=True)]
+    return [a and b for a, b in zip(first, second, strict=True)], time.perf_counter() - start
 
 
 def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
@@ -2398,11 +2401,10 @@ def _flush_oci_rewrite_batch(  # noqa: PLR0912, PLR0913
     if not pending:
         return
     run = run_python_tests.local if modal.is_local() else run_python_tests.remote
-    verdicts = run([p.rewritten_code for p in pending], [list(p.tests) for p in pending])
+    verdicts, elapsed_s = run([p.rewritten_code for p in pending], [list(p.tests) for p in pending])
+    counts.verifier_elapsed_s += elapsed_s
     for item, passed in zip(pending, verdicts, strict=True):
-        if split_magicoder and counts.kept_py >= py_limit:
-            break
-        if not split_magicoder and counts.kept_scored >= eff_limit:
+        if (split_magicoder and counts.kept_py >= py_limit) or (not split_magicoder and counts.kept_scored >= eff_limit):
             break
         if item.user_fp in sft_fps:
             counter.reject("excluded_or_duplicate")
@@ -3045,6 +3047,8 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         if kept > 0:
             consumed_revs[name] = spec.hf_revision
         q_entry: dict[str, object] = {"accepted": kept, "rejected": dict(counter.reasons)}
+        if src_counts is not None and src_counts.verifier_elapsed_s:
+            q_entry["verifier_elapsed_s"] = round(src_counts.verifier_elapsed_s, 3)
         if use_scored_budget:
             q_entry["scored_tokens"] = kept_scored
             if openmath_src_tokens is not None:
@@ -3487,6 +3491,11 @@ def _verify_reused_release(  # noqa: PLR0913
     return verified
 
 
+def build_cost_usd(builder_s: float, cache_s: float, verifier_s: float) -> float:
+    """Estimate compute for the builder, its cache preflight and the concurrent test worker."""
+    return round(((builder_s + cache_s) * CPU_USD_PER_HOUR + verifier_s * VERIFIER_USD_PER_HOUR) / 3600, 4)
+
+
 def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     *,
     data_cfg: PostTrainDataConfig,
@@ -3515,6 +3524,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     enforce_domain_shares: bool | None = None,
     shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
     pre_publish_hook: Callable[[], None] | None = None,
+    cache_elapsed_s: float = 0.0,
 ) -> tuple[PostTrainManifest, dict[str, object]]:
     """Build, verify staged shards, write `build_receipt.json`, and publish `COMPLETE.json` strictly LAST."""
     t0 = time.perf_counter()
@@ -3591,6 +3601,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             batch_positions=eff_batch_pos,
             enforce_domain_shares=check_shares,
         )
+        elapsed_s = time.perf_counter() - t0
         receipt: dict[str, object] = {
             "build_id": build_id,
             "sft_build_policy": SFT_BUILD_POLICY,
@@ -3599,8 +3610,9 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             "is_fixture": is_fixture,
             "tokenizer_sha256": tok_sha,
             "reused": True,
-            "elapsed_s": 0.0,
-            "cost_usd": 0.0,
+            "elapsed_s": round(elapsed_s, 3),
+            "cache_elapsed_s": cache_elapsed_s,
+            "cost_usd": build_cost_usd(elapsed_s, cache_elapsed_s, 0.0),
             "source_revisions": {},
         }
         return verified, receipt
@@ -3996,6 +4008,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         else None
     )
     elapsed_s = time.perf_counter() - t0
+    verifier_s = sum(float(str(stats.get("verifier_elapsed_s", 0))) for stats in quarantine_stats.values())
     receipt = {
         "build_id": build_id,
         "sft_build_policy": SFT_BUILD_POLICY,
@@ -4006,7 +4019,9 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         "tokenizer_sha256": tok_sha,
         "reused": False,
         "elapsed_s": round(elapsed_s, 3),
-        "cost_usd": round((elapsed_s / 3600.0) * CPU_USD_PER_HOUR, 4),
+        "cache_elapsed_s": cache_elapsed_s,
+        "verifier_elapsed_s": verifier_s,
+        "cost_usd": build_cost_usd(elapsed_s, cache_elapsed_s, verifier_s),
         "manifest_digest": build_receipt_digest(staged),
         "sft_scored_tokens_target": target_scored_req,
         "sft_scored_tokens_actual": tot_scored,
@@ -4167,6 +4182,7 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
     build_id: str,
     seed: int = 42,
     is_fixture: bool = False,  # noqa: FBT001, FBT002
+    cache_elapsed_s: float = 0.0,
 ) -> dict[str, object]:
     """Execute CPU-only post-training build on Modal with reload-before-check and two-phase commit -> reload -> verify -> complete."""
     _data_vol.reload()
@@ -4199,6 +4215,7 @@ def run_modal_build(  # pragma: no cover - Modal remote entrypoint
         is_fixture=is_fixture,
         hf_loader=_make_cached_hf_loader(hf_cache_dir),
         pre_publish_hook=_commit_and_reload,
+        cache_elapsed_s=cache_elapsed_s,
     )
     _runs_vol.commit()
     return {"manifest": asdict(manifest), "receipt": receipt}
@@ -4219,6 +4236,7 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
         print(json.dumps(cache_res, indent=2, sort_keys=True))  # noqa: T201
         return
     data_cfg = load_data_config(Path(config))
+    cache_elapsed_s = 0.0
     if (
         not fixture
         and data_cfg.require_tested_imported_code
@@ -4226,11 +4244,13 @@ def main(  # noqa: PLR0913, PLR0917  # pragma: no cover - Modal local entrypoint
     ):
         # A v6 mirror may contain only eight shards. Check/extend it before the
         # builder mounts the data volume read-only and starts the expensive scan.
-        _ = run_modal_cache_hf.remote(source_names=["opencodeinstruct"], force=force_cache)
+        cache_res = run_modal_cache_hf.remote(source_names=["opencodeinstruct"], force=force_cache)
+        cache_elapsed_s = float(str(cache_res["elapsed_s"]))
     res = run_modal_build.remote(
         data_cfg.to_dict(),
         build_id,
         seed,
         fixture,
+        cache_elapsed_s=cache_elapsed_s,
     )
     print(json.dumps(res, indent=2, sort_keys=True))  # noqa: T201

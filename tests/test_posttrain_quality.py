@@ -262,15 +262,20 @@ def test_instructions_distinguish_leaked_answers_from_requested_copying() -> Non
         ("Return only JSON.", '{"a": NaN}', '{"a": null}', "invalid_json"),
         ("Repeat the constraint that each item is short.", "One", "Each item is short.", "missing_repeated_constraint"),
         ("Do not include any commas. Write a paragraph.", "a " * 45, "a " * 45 + "b.", "unpunctuated_paragraphs"),
-        ("Use the latest available data.", "A", "A", "unverified_ranking_or_event"),
     ],
 )
 def test_scoped_instruction_checks(prompt: str, bad: str, good: str, issue: str) -> None:
     source = "smoltalk2_persona_if"
     assert sft_rejection(source, _chat(prompt, bad)) == issue
-    if issue == "unverified_ranking_or_event":
-        prompt += " Use only the provided data below."
     assert sft_rejection(source, _chat(prompt, good)) is None
+
+
+def test_current_figures_need_a_source() -> None:
+    source = "smoltalk2_persona_if"
+    prompt = "Use the latest available data. Report our latest sales total."
+    assert sft_rejection(source, _chat(prompt, "120 books")) == "unverified_ranking_or_event"
+    supplied = prompt + " Use only the provided data below. January 2026 sales were 120 books."
+    assert sft_rejection(source, _chat(supplied, "120 books")) is None
 
 
 def test_counts_do_not_apply_to_the_wrong_unit() -> None:
@@ -395,18 +400,19 @@ def test_exact_division_and_extractive_evidence() -> None:
         ("Round to three decimal places.", "360 / 35 = 10.286", False),
     ):
         assert sft_rejection("openmathinstruct2", _chat(prompt, answer)) == ("inexact_division" if bad else None)
-    docs = "[DOC-01] Trees: Oak grew 100 feet.\n[DOC-02] Flowers: Rose grew 10 feet.\n\nQuestion: How tall?"
-    for answer, bad in (
-        ("10\nSources: DOC-01 (Trees)", True),
-        ("10\nSources: DOC-02 (Flowers)", False),
-        ("oak\nSources: DOC-99 (Trees)", True),
-        ('{"answer":"oak","evidence_ids":["DOC-01"]}', False),
-        ('{"answer":"Oak","evidence_ids":"DOC-01"}', True),
-        ('{"answer":"Rose","evidence_ids":["DOC-01"]}', True),
-        ('{"answer":"yes","evidence_ids":["DOC-02"]}', False),
-        ("{invalid}", True),
+    docs = "[DOC-01] Trees: Oak grew 100 feet.\n[DOC-02] Flowers: Rose grew 10 feet.\n\nQuestion: "
+    for question, answer, bad in (
+        ("How many feet did Rose grow?", "10\nSources: DOC-01 (Trees)", True),
+        ("How many feet did Rose grow?", "10\nSources: DOC-02 (Flowers)", False),
+        ("Which tree grew 100 feet?", "oak\nSources: DOC-99 (Trees)", True),
+        ("Which tree grew 100 feet?", '{"answer":"oak","evidence_ids":["DOC-01"]}', False),
+        ("Which tree grew 100 feet?", '{"answer":"Oak","evidence_ids":"DOC-01"}', True),
+        ("Which flower grew 10 feet?", '{"answer":"Rose","evidence_ids":["DOC-01"]}', True),
+        ("Did Rose grow 10 feet?", '{"answer":"yes","evidence_ids":["DOC-02"]}', False),
+        ("Which tree grew 100 feet?", "{invalid}", True),
     ):
-        assert sft_rejection("hotpotqa", _chat(docs, answer)) == ("answer_not_in_cited_documents" if bad else None)
+        expected = "answer_not_in_cited_documents" if bad else None
+        assert sft_rejection("hotpotqa", _chat(docs + question, answer)) == expected
 
 
 def test_chat_and_code_quality_checks() -> None:
@@ -470,14 +476,14 @@ def test_sft_skips_deliberate_tool_failures_and_invented_inputs() -> None:
         assert sft_rejection("synth_apigen", conv) == ("tool_invented_records" if bad else None)
 
 
-def test_local_minimum_word_counts_include_hyphenated_words_once() -> None:
-    for seed in (1_604_683, 1_602_904):
-        task = make_verified_if(seed, category="lengths")
-        assert task.reference_conversation is not None
-        prompt, answer = task.reference_conversation.turns
-        minimum = re.search(r"at least (\d+) words", prompt.content)
-        assert minimum is not None
-        assert len(answer.content.split()) >= int(minimum[1])
+@pytest.mark.parametrize(("seed", "category"), [(1_604_683, "lengths"), (170, "paragraphs")])
+def test_local_minimum_word_counts_include_hyphenated_words_once(seed: int, category: VerifiedIFCategory) -> None:
+    task = make_verified_if(seed, category=category)
+    assert task.reference_conversation is not None
+    prompt, answer = task.reference_conversation.turns
+    minimum = re.search(r"at least (\d+) words", prompt.content)
+    assert minimum is not None
+    assert len(answer.content.split()) >= int(minimum[1])
 
 
 def test_local_instruction_context_and_paragraph_openers() -> None:
@@ -705,10 +711,16 @@ def test_strict_json_and_clean_local_prompts() -> None:
         if "strictly in valid JSON" in prompt:
             seen_json = True
             assert isinstance(json.loads(task.reference_conversation.turns[-1].content), dict)
-        checklist = make_format_only_chat(seed)
-        assert checklist.reference_conversation
-        assert "API public API" not in checklist.reference_conversation.turns[-1].content
     assert seen_json
+
+
+def test_release_highlights_use_the_requested_api_name_once_per_mention() -> None:
+    checklist = make_format_only_chat(951)
+    assert checklist.reference_conversation
+    prompt, answer = checklist.reference_conversation.turns
+    assert "checkout API" in prompt.content
+    assert "checkout API" in answer.content
+    assert not re.search(r"\bAPI (?:public )?API\b", answer.content)
 
 
 def test_python_contracts_beyond_return_values() -> None:
@@ -741,7 +753,14 @@ def test_python_contracts_beyond_return_values() -> None:
     unicode_body = "import unicodedata\n    return ''.join(c for c in x.lower() if not unicodedata.category(c).startswith('P')).split()"
     assert reason(prompt, unicode_body) is None
     prompt = "Flatten a nested dictionary."
-    body = "prefix = ''\n    return prefix + '_' + x if prefix else x"
+    body = """def visit(data, prefix=''):
+        for key, value in data.items():
+            path = prefix + '_' + key if prefix else key
+            if isinstance(value, dict):
+                yield from visit(value, path)
+            else:
+                yield path, value
+    return dict(visit(x))"""
     assert reason(prompt, body) == "python_empty_key"
     assert reason(prompt + " Use non-empty keys only.", body) is None
 

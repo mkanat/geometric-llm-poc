@@ -604,6 +604,8 @@ def test_v7_calibration_prices_the_resolved_schedule_only_for_the_matching_recip
         return execute_orchestration(plan, dry_run=True, run_name=cfg.run_name, volume_probe=probe)
 
     assert preview(calibration.spec)["admitted"] is True
+    with pytest.raises(ValueError, match="seed"):
+        _ = preview(replace(calibration.spec, seed=calibration.spec.seed + 1))
     dry = preview(spec)
     assert dry["admitted"] is False
     assert "--stage calibrate" in str(dry["reason"])

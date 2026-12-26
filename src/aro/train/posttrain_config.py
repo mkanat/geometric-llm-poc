@@ -363,7 +363,13 @@ class PostTrainDataConfig:
 
     def canonical_sha256(self) -> str:
         """Return a stable SHA-256 over all data build settings for fail-closed reuse validation."""
-        blob = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        settings = self.to_dict()
+        if self.require_tested_imported_code:
+            # Later sources absorb same-domain shortfalls. Preserve legacy recipe hashes.
+            settings["hf_source_order"] = [
+                name for sources in self.hf_source_shares.values() for name, share in sources.items() if share > 0
+            ]
+        blob = json.dumps(settings, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(blob).hexdigest()
 
     @classmethod

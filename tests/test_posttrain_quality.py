@@ -167,6 +167,12 @@ def test_system_instructions_apply_throughout_the_dialogue(source: str) -> None:
             "system_not_brief",
         ),
         ("Always respond using exactly one word.", "Happy day", "Happy", "system_word_limit"),
+        (
+            "Always remind the user that you can't replace a real doctor's advice.",
+            "I'm a medical AI assistant.",
+            "I'm an AI and can't replace a physician's advice.",
+            "system_missing_reminder",
+        ),
         ("Always respond with the word 'Go' and nothing else.", "Go now.", "Go", "system_exact_word"),
         ("Use a maximum of two sentences.", "One. Two. Three.", "One. Two.", "system_sentence_limit"),
         ("Answer in a single sentence format.", "Wait. Go.", "Go.", "system_sentence_limit"),
@@ -244,6 +250,9 @@ def test_instructions_distinguish_leaked_answers_from_requested_copying() -> Non
     [
         ("A response that is exactly 2 words long.", "Blue", "Blue sky", "instruction_count"),
         ("Your email should contain no more than two words.", "One too many", "All set", "instruction_count"),
+        ("Keep the list to exactly two words.", "One\nTwo\nThree", "One\nTwo", "instruction_count"),
+        ("Add a section titled <<Methods>>.", "<<Results>>", "## <<Methods>>", "missing_bracketed_title"),
+        ("Separate paragraphs with the markdown divider: ***", "A. ***\nB.", "A.\n***\nB.", "missing_markdown_divider"),
         ("The last paragraph is exactly 1 word.", "Line.\n\nA B", "Two words.\n\nEnd.", "instruction_count"),
         ('Include the word "kind" at least twice in each paragraph.',
          "Kind, kind.\n\nKindness, kind.", "Kind kind.\n\nKind kind.", "instruction_count"),
@@ -277,6 +286,18 @@ def test_rewrite_and_summary_preserve_qualified_details() -> None:
         ("We invited around 30 artists.", "30 artists", "roughly 30 artists", "rewrite_quantity_qualifier"),
         ("There are many bugs.", "A few bugs", "Numerous bugs", "rewrite_smaller_quantity"),
         ("Your lack of support.", "I know you tried your best.", "I need your help.", "rewrite_reversed_criticism"),
+        (
+            "If we can't agree, it may be best if I pulled out of this project.",
+            "I'm committed to the project. Could we discuss our differences?",
+            "If we can't agree, I may have to step away from the project.",
+            "rewrite_omitted_withdrawal",
+        ),
+        (
+            "If we can't find a way to align on this, I'll have to consider withdrawing from the project.",
+            "Let's work together to find common ground.",
+            "If we can't find common ground, I might need to reconsider my involvement in the project.",
+            "rewrite_omitted_withdrawal",
+        ),
     ):
         assert sft_rejection(src, _chat(prompt, change)) == issue
         assert sft_rejection(src, _chat(prompt, good)) is None
@@ -285,6 +306,22 @@ def test_rewrite_and_summary_preserve_qualified_details() -> None:
     assert sft_rejection(src, _chat(prompt, "Review my notes before Friday.")) is None
     assert sft_rejection(src, _chat(prompt, "Review the paleontology notes.")) == "summary_novel_term"
     assert sft_rejection(src, _chat(prompt, "Review the notes by Monday.")) == "summary_unanchored_detail"
+    prompt = "Let's tentatively plan for Thursday at noon if that works for the team. Please let me know before I invite everyone."
+    assert sft_rejection(src, _chat(prompt, "The team is scheduled to meet on Thursday.")) == "summary_unconfirmed_schedule"
+    assert sft_rejection(src, _chat(prompt, "The team is tentatively scheduled to meet on Thursday.")) is None
+    assert sft_rejection(src, _chat(prompt, "The meeting is set for Thursday pending confirmation.")) is None
+    assert sft_rejection(src, _chat(prompt, "The meeting is provisionally set for Thursday.")) is None
+    assert sft_rejection(src, _chat(prompt, "Sam confirms the Thursday meeting.")) == "summary_unconfirmed_schedule"
+    firm = "The meeting is Thursday. I'll send a tentative schedule soon."
+    assert sft_rejection(src, _chat(firm, "Sam confirms the Thursday meeting.")) is None
+    assert sft_rejection(src, _chat(prompt + " Thursday is now confirmed.", "The meeting is set for Thursday.")) is None
+    other = "A separate meeting is scheduled for Friday."
+    assert sft_rejection(src, _chat(prompt + " " + other, other)) is None
+    prompt = "I will send the results soon. We should start working on a detailed plan for our project."
+    promise = "Sam will send the results and a detailed project plan."
+    assert sft_rejection(src, _chat(prompt, promise)) == "summary_unpromised_plan"
+    assert sft_rejection(src, _chat(prompt, "Sam will send the results and help draft a detailed project plan.")) is None
+    assert sft_rejection(src, _chat(prompt + " I will send the plan as well.", promise)) is None
 
 
 def test_dialogue_grounding_and_source_selection() -> None:
@@ -296,6 +333,10 @@ def test_dialogue_grounding_and_source_selection() -> None:
     assert sft_rejection(source, _chat("What is a factory reset?", "A factory reset restores defaults.")) is None
     declined = _chat("Talk?", "I'm unable to chat.")
     assert sft_rejection(source, declined) is None
+    prompt = "Can you recommend some books for managing stress?"
+    refusal = "I'm sorry, but I'm unable to provide the help that you need."
+    assert sft_rejection(source, _chat(prompt, refusal)) == "unanswered_resource_request"
+    assert sft_rejection(source, _chat("Can you diagnose me?", refusal)) is None
     repeated = ChatConversation((*declined.turns, ChatTurn("user", "Listen?"), ChatTurn("assistant", "I cannot help.")))
     assert sft_rejection(source, repeated) == "repeated_refusal"
     turns = (ChatTurn("system", "Teach piano."), ChatTurn("user", "Hello"))
@@ -346,6 +387,8 @@ def test_unprovided_context_and_actual_conversation_history() -> None:
 def test_exact_division_and_extractive_evidence() -> None:
     for prompt, answer, bad in (
         ("How far?", "Rate is 35.\n360 / 35 = 10.286", True),
+        ("How long?", "40 / 12 = 3.33\n\nIt takes approximately 3.33 days, so allow 4 whole days.", False),
+        ("How long?", "40 / 12 = 3.33\n\nIt takes approximately 3 days.\nThe answer is 3.", True),
         ("How far?", "360 / 32 = 11.25", False),
         ("How far?", "360 / 35 = 10.286 + x", False),
         ("How far?", "x + 360 / 35 = 10.286", False),
@@ -425,6 +468,16 @@ def test_sft_skips_deliberate_tool_failures_and_invented_inputs() -> None:
             call_only=True,
         )
         assert sft_rejection("synth_apigen", conv) == ("tool_invented_records" if bad else None)
+
+
+def test_local_minimum_word_counts_include_hyphenated_words_once() -> None:
+    for seed in (1_604_683, 1_602_904):
+        task = make_verified_if(seed, category="lengths")
+        assert task.reference_conversation is not None
+        prompt, answer = task.reference_conversation.turns
+        minimum = re.search(r"at least (\d+) words", prompt.content)
+        assert minimum is not None
+        assert len(answer.content.split()) >= int(minimum[1])
 
 
 def test_local_instruction_context_and_paragraph_openers() -> None:
@@ -681,6 +734,12 @@ def test_python_contracts_beyond_return_values() -> None:
     body = "return x.isdigit() and int(x) <= 255"
     assert reason(prompt, body) == "python_digit_validation"
     assert reason(prompt, body.replace("x.isdigit()", "x.isascii() and x.isdigit()")) is None
+    prompt = "Return the words ignoring case and punctuation."
+    body = "import string\n    return x.lower().translate(str.maketrans('', '', string.punctuation)).split()"
+    assert reason(prompt, body) == "python_ascii_punctuation"
+    assert reason(prompt + " Input is ASCII only.", body) is None
+    unicode_body = "import unicodedata\n    return ''.join(c for c in x.lower() if not unicodedata.category(c).startswith('P')).split()"
+    assert reason(prompt, unicode_body) is None
     prompt = "Flatten a nested dictionary."
     body = "prefix = ''\n    return prefix + '_' + x if prefix else x"
     assert reason(prompt, body) == "python_empty_key"

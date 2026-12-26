@@ -564,7 +564,11 @@ def has_inexact_division(prompt: str, answer: str) -> bool:
         line = answer.rfind("\n", 0, m.start()) + 1
         if not _is_standalone_eq_span(answer[line:], m.start() - line, m.end() - line)[0]:
             continue
-        if re.search(r"\b(?:rounded|approximately|approx)\b", answer[max(0, m.start() - 40):m.end() + 40], re.IGNORECASE):
+        # A later paragraph can round a different result, leaving this equality exact.
+        nearby = answer[max(line, m.start() - 40):m.end() + 40].partition("\n")[0]
+        if re.search(r"\b(?:rounded|approximately|approx)\b", nearby, re.IGNORECASE) or re.search(
+            rf"\bapproximately {m[3]}\.{m[4]}\b", answer[m.end():m.end() + 100], re.IGNORECASE,
+        ):
             continue
         if int(m[1]) * 10 ** len(m[4]) != int(m[2]) * int(m[3] + m[4]):
             return True
@@ -1669,6 +1673,9 @@ def _sample_assertions(prompt: str, fn: ast.FunctionDef) -> tuple[str, ...]:
     return tuple(dict.fromkeys(assertions))
 
 
+_CLOCK_READ = re.compile(r"\b(?:datetime\.(?:now|utcnow|today)|date\.today|time\.(?:time|time_ns|monotonic|perf_counter))\s*\(")
+
+
 def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
     """Require two distinct upstream assertions on one defined function before adding prompt examples."""
     if len(conv.turns) < 2 or conv.turns[-2].role != "user" or conv.turns[-1].role != "assistant":
@@ -1677,6 +1684,10 @@ def python_test_plan(conv: ChatConversation, tests: Sequence[str]) -> tuple[str,
     if len(blocks) != 1 or _LANG_ALIASES.get(blocks[0][1].casefold()) != "python":
         return None
     code = blocks[0][2]
+    # Equality at a time boundary and the uniqueness of successive timestamps
+    # depend on clock resolution even when both random seeds are fixed.
+    if _CLOCK_READ.search(code) or any(_CLOCK_READ.search(test) for test in tests):
+        return None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
@@ -1753,6 +1764,18 @@ def _run_child(code, tests, close_fds):
         os._exit(124)
     signal.signal(signal.SIGALRM, _on_alarm)
     signal.setitimer(signal.ITIMER_REAL, PER_ITEM_TIMEOUT_S)
+    # Reject large Python workloads by work done, before host load can
+    # decide whether they happen to fit the wall-clock deadline.
+    remaining = 1_000_000
+    def count_line(_code, _line):
+        nonlocal remaining
+        remaining -= 1
+        if remaining == 0:
+            os._exit(124)
+    monitor = sys.monitoring
+    monitor.use_tool_id(monitor.PROFILER_ID, "test budget")
+    monitor.register_callback(monitor.PROFILER_ID, monitor.events.LINE, count_line)
+    monitor.set_events(monitor.PROFILER_ID, monitor.events.LINE)
     ok = False
     try:
         ns = {"__name__": "__aro_test__"}

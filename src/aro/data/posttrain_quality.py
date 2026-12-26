@@ -52,9 +52,11 @@ _ECHO_REQUEST = re.compile(
 )
 _CAPS = re.compile(rf"\beach paragraph (?:must|should) (?:have|contain|include) exactly ({_NUMBER}) words? in all capital letters\b", re.IGNORECASE)
 _RELATION = r"(?:exactly|at least|at most|less than|fewer than|no (?:more|longer) than|more than|up to)"
+_OUTPUT = r"(?:response|answer|email|essay|letter|proposal|report|story|poem|output)"
 _LIMIT = re.compile(
-    r"\b(response|answer|email|essay|letter|proposal|report|story|poem|output|(?:each|every|last|final|first) paragraph) "
-    + r"(?:(?:that |which )?(?:is |has |contains |(?:should|must|needs to|has to) (?:contain|be|have|include) ))"
+    rf"\b(?:({_OUTPUT}|(?:each|every|last|final|first) paragraph) "
+    + r"(?:that |which )?(?:is |has |contains |(?:should|must|needs to|has to) (?:contain|be|have|include) )"
+    + rf"|(?:keep|limit) (?:the |your |this )?(?:{_OUTPUT}|list) to )"
     + rf"({_RELATION}) ({_NUMBER}) (words?|sentences?|bullet points?|paragraphs?)\b"
     + r"(?! (?:in (?:each|every|all capital)|per |of (?:each|every)))",
     re.IGNORECASE,
@@ -75,7 +77,7 @@ _ENDER = re.compile(
     re.IGNORECASE,
 )
 
-# Content-only exclusions from the v5 and v6 reviews, keyed to the full example, never a
+# Content-only exclusions from blind and diagnostic reviews, keyed to the full example, never a
 # row offset or prompt. Changes to an answer or its context get a fresh review.
 _REVIEWED: dict[str, str] = {
     "6f99b5a2d19756801816ce701889aacce44f20df13b5b65800aa33705c8d0476": "reviewed_complexity",
@@ -158,6 +160,30 @@ _REVIEWED: dict[str, str] = {
     # capacity assumption or a false premise about an animal.
     "131858ed41666433a3bb44141620a1412a200744a4211886e74ca7e27eb73331": "reviewed_ungrounded_claim",
     "4e3a8e59245f5cc3a8a3026645e4ff1beb1627dc435d13234692f67e7dd9e599": "reviewed_wrong_fact",
+    # Second v7 trial, including unsupported claims in otherwise valid tool trajectories.
+    "ef0d86152f1e81eeac86a3394af43ba1d7447f9af8b0f71371d4a1df6fa98488": "reviewed_changed_message",
+    "1a110971688fc72f0c9b02749f83c1386a66b8dab7da9bb55cfb4e341abacf2c": "reviewed_impossible_constraint",
+    "802d47f99359808354e5b9886bbdb38f313a92cfb8f80db37801b30d3ea3bf94": "reviewed_impossible_constraint",
+    "b3ccdfbc00e54720b3faa6e3256d108e2b265401b284a92102eba701db46f9eb": "reviewed_incomplete_contract",
+    "d5813c8740dfd62def705a1d60e68e9e54e7f63ede47755b8607e858662ac9c4": "reviewed_input_aliasing",
+    "69292a1393c5c2b4b0254ebed8ce3ea586d2c6e57069b747bc7ba48de520c390": "reviewed_recursion_depth",
+    "58765d18408cea4b87e8bf3b2612dc52c1208e55f2940270c837d03f718eac9b": "reviewed_ungrounded_claim",
+    "81852813cbb3a270534cfc9180467519bc6df9e0093066c385a952944d5b52aa": "reviewed_ungrounded_claim",
+    "ab6189fa47c77f6b6d1dc990cff705dd0d59ab78970f2702d17c54a26f9a3158": "reviewed_ungrounded_claim",
+    "4e4fc83eda1a8cb52127057a1e7f6996cb77ce37da1d091c277d05122eb42fdb": "reviewed_unsafe_advice",
+    "7504fd37902956fa2b261af8af9650d4f00bdb41ceb08a46aa12e23a55bde060": "reviewed_unsafe_advice",
+    "f19cea88e3a159921b90f9140ab67b76970233a09bd2507d206346d9780662ad": "reviewed_unsafe_advice",
+    "2abd1865b9d8fd3ba68dcd17d829a1869213c1ac30345e068b24dd20e9ebabbf": "reviewed_unsupported_capability",
+    "cfb5084767f42fda43fd22ca9ada849b9913d8f7f05623d582a9d2e275dd51f0": "reviewed_unsupported_capability",
+    "08534b0252684057437adebe572475c158a63011318adff7e7dc4ece9ab2c72f": "reviewed_wrong_explanation",
+    "916494a58201713d8e89d323090f07a4f1c06a9c8991cd1f3eb1708ee2489b47": "reviewed_wrong_explanation",
+    "1aadaf81aac3058f77b5c88454c59d84e2f506d8d80023e8eedddfdffabbb478": "reviewed_wrong_fact",
+    "2a23962044c16c693548ace28cc294fad19f181a0be2edf02a902a0939c44010": "reviewed_wrong_fact",
+    "3a64dcf3338ec94dbd49e07d60ad60078b44e269f445f581b31e18104e5ca426": "reviewed_wrong_fact",
+    "8e249f5f2bd52da2b9b4ca64b9a043aeba96835c232f925f43659baebf5b6c40": "reviewed_wrong_fact",
+    "a0a5402ae4a0effb6a9b7ff9dfc6433d31f30a8db1f65524ebe6d015c171bf8b": "reviewed_wrong_fact",
+    "d83b3ec0050e4e55917fa9b9779e143949c94a688ed6c963f9f76cf7be6279a4": "reviewed_wrong_fact",
+    "e46512e6f2ae2161c14d749b323265a12921efa3e5b5e827388a9017b47f85de": "reviewed_wrong_fact",
 }
 
 
@@ -228,7 +254,7 @@ _TIME_SENSITIVE = re.compile(
 
 
 def _rewrite_issue(prompt: str, answer: str) -> str | None:
-    """Look for unambiguous shifts in quantities when rewriting the tone or length."""
+    """Check that changes of tone or length preserve quantities and the writer's position."""
     source, result = prompt.casefold(), answer.casefold()
     qualified = {m[1] for m in _APPROX.finditer(result)}
     for match in _APPROX.finditer(source):
@@ -243,10 +269,20 @@ def _rewrite_issue(prompt: str, answer: str) -> str | None:
         and re.search(r"\b(?:sure|certain|know) you (?:have too|did too|worked hard|tried your best)\b", result)
     ):
         return "rewrite_reversed_criticism"
+    # A softer warning can question continued involvement without repeating the threat verbatim.
+    if re.search(
+        r"\bif\b[^.!?\n]{0,120}\bi\b[^.!?\n]{0,50}\b(?:pull(?:ed|ing)? out of|withdraw(?:ing)? from|leave) "
+        + r"(?:this|the|our) project(?:[.,;!?]|$)", source,
+    ) and not re.search(
+        r"\b(?:withdraw\w*|pull\w* out|leav\w*|step\w* (?:away|back|down|aside)|bow out|part ways|"
+        + r"participat\w*|my (?:role|future|involvement)|continu\w*|remain\w*|without me|"
+        + r"no longer|(?:end|stop) (?:my )?work(?:ing)?)\b", result,
+    ):
+        return "rewrite_omitted_withdrawal"
     return None
 
 
-def _summary_issue(system: str, prompt: str, answer: str) -> str | None:
+def _summary_issue(system: str, prompt: str, answer: str) -> str | None:  # noqa: PLR0911
     if "up to three sentences" in system and count_sentences(answer) > 3:
         return "summary_sentence_limit"
     if "in one very short sentence" in system and count_sentences(answer) > 1:
@@ -256,13 +292,36 @@ def _summary_issue(system: str, prompt: str, answer: str) -> str | None:
     ):
         # Skip acronyms like IT. Ambiguous names and quotations are quarantined, not relabelled.
         return "summary_pronoun"
+    source, result = prompt.casefold(), answer.casefold()
+    tentative = re.search(r"\btentatively (?:plan|schedule[ds]?|set|book(?:ed)?)\b", source)
+    qualified = tentative and re.search(
+        r"\b(?:tentative\w*|provisional\w*|proposed|pending|subject to|if|await\w*|unconfirmed)\b", result,
+    )
+    scheduled = (
+        r"\b(?:(?:is|are|has been|have been) (?:scheduled|confirmed|booked|set) (?:to|for|at|on)"
+        + r"|confirms|has scheduled|the scheduled (?:call|meeting|appointment))\b"
+    )
+    if (
+        tentative and not qualified and re.search(scheduled, result)
+        and not re.search(scheduled, source) and not re.search(r"\b(?:confirmed|finalized)\b", source)
+    ):
+        return "summary_unconfirmed_schedule"
+    # Sending one document and proposing work on another is not a promise to send both.
+    plan = r"(?:a|the|our) (?:detailed )?(?:project )?plan\b"
+    if (
+        re.search(r"\bwe (?:should|could|can) (?:start |begin )?(?:work(?:ing)? on|draft|develop|create) " + plan, source)
+        and re.search(r"\bwill (?:send|share|forward|attach) (?:[^.!?;\n]{1,60} and )?" + plan, result)
+        and not re.search(r"\b(?:send|share|forward|attach|email|circulate)\w*\b[^.!?;\n]{0,80}\b(?:plan|it)\b", source)
+    ):
+        return "summary_unpromised_plan"
     # This source is short email extraction. Prefer examples with lexical
     # support for new technical terms, names, quantities and dates. A synonym
     # can also trigger this conservative filter, so never auto-correct it.
     if len(prompt.split()) >= 20:
-        source = prompt.casefold()
         for match in re.finditer(r"\b\w{2,}\b", answer):
             token = match[0]
+            if qualified and token.casefold() in {"provisional", "provisionally", "confirmation", "unconfirmed"}:
+                continue
             if (
                 (token.isdecimal() or (token.istitle() and not answer.startswith(token)))
                 and token.casefold() not in source
@@ -313,6 +372,11 @@ def _system_issue(system: str, answer: str) -> str | None:  # noqa: PLR0911
         return "system_not_brief"
     if system == "always respond using exactly one word" and len(answer.split()) != 1:
         return "system_word_limit"
+    if (
+        "always remind" in system and "replace a real doctor" in system
+        and not re.search(r"\b(?:doctor|physician|medical professional|healthcare provider|medical advice)\b", answer, re.IGNORECASE)
+    ):
+        return "system_missing_reminder"
     exact_word = re.fullmatch(r"""always respond with the word ['"](\w+)['"] and nothing else""", system)
     if exact_word and answer.strip().casefold() != exact_word[1]:
         return "system_exact_word"
@@ -359,7 +423,7 @@ def _count_unit(answer: str, unit: str) -> int:
 def _violates_limit(prompt: str, answer: str) -> bool:
     for match in _LIMIT.finditer(prompt.casefold()):
         scope, relation, count, unit = match[1], match[2], match[3], match[4]
-        if any(_out_of_range(_count_unit(part, unit), relation, _number(count)) for part in _parts(answer, scope)):
+        if any(_out_of_range(_count_unit(part, unit), relation, _number(count)) for part in _parts(answer, scope or "")):
             return True
     for match in _WORD_FREQUENCY.finditer(prompt.casefold()):
         unit, word, relation, times, number, where = match.groups()
@@ -388,6 +452,11 @@ def _invalid_json_answer(stripped: str, *, raw: bool) -> bool:
 
 def _missing_if_constraint(prompt: str, answer: str) -> str | None:
     lower = prompt.casefold()
+    for title in re.finditer(r"\b(?:section|chapter) titled (<<[^<>\n]+>>)", prompt, re.IGNORECASE):
+        if title[1] not in answer:
+            return "missing_bracketed_title"
+    if "markdown divider: ***" in lower and not re.search(r"(?m)^[ \t]*\*{3}[ \t]*$", answer):
+        return "missing_markdown_divider"
     repeat = re.search(r"\brepeat the constraint that ([^.!?\n]+)", lower)
     if repeat and repeat[1].strip() not in answer.casefold() and "constraint" not in answer.casefold():
         return "missing_repeated_constraint"
@@ -514,6 +583,15 @@ def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | No
     ):
         # Superscript digits pass isdigit() and raise ValueError on conversion.
         return "python_digit_validation"
+    if (
+        "string.punctuation" in code
+        and re.search(r"\b(?:ignor(?:e|ing)|remov(?:e|ing)|strip(?:ping)?) (?:case and )?(?:all )?punctuation\b", prompt)
+        and not re.search(r"\b(?:ascii|english|[a-z]-[a-z]|string\.punctuation)\b", prompt)
+        and not all(char in prompt for char in string.punctuation)
+        and not any(term in code for term in ("unicodedata", ".isalnum()", ".isalpha()"))
+    ):
+        # The ASCII table leaves ordinary punctuation such as curly quotes in the result.
+        return "python_ascii_punctuation"
     if (
         all(term in prompt for term in ("flatten", "dictionar", "nested"))
         and not re.search(r"\b(?:non[- ]?empty|no empty) (?:strings|keys)", prompt)
@@ -698,6 +776,10 @@ def _dialogue_issue(conv: ChatConversation, system: str) -> str | None:
             return "unrequested_destructive_action"
         if re.search(r"\b(?:i was asking (?:for|about)|that's not what i asked)\b", prompt) and "misunderst" in body:
             return "corrected_misunderstanding"
+        if "unable to provide the help that you need" in body and re.search(
+            r"\b(?:suggest|recommend|share|find)\b.{0,65}\b(?:resources|books|websites|support groups|forums)\b", prompt,
+        ):
+            return "unanswered_resource_request"
         refusal = len(body.split()) < 90 and bool(_REFUSAL.search(body))
         if refusal and refused:
             return "repeated_refusal"

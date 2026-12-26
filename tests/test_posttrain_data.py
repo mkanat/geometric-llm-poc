@@ -3926,6 +3926,15 @@ def test_unordered_sample_output_is_one_valid_ordering() -> None:
     assert verify_python_code_tests_batch(programs) == [True, True, False]
 
 
+def test_code_tests_use_fixed_dates_instead_of_reading_the_clock() -> None:
+    fixed = _function_reply("from datetime import date\ndef age(d): return (date(2024, 2, 1) - d).days")
+    live = _function_reply("from datetime import date\ndef age(d): return (date.today() - d).days")
+    cases = ("assert age(date(2024, 1, 31)) == 1", "assert age(date(2024, 1, 30)) == 2")
+    assert python_test_plan(fixed, cases) is not None
+    assert python_test_plan(live, cases) is None
+    assert python_test_plan(fixed, (*cases, "assert age(date.today()) == 0")) is None
+
+
 def test_require_two_distinct_direct_cases_on_one_emitted_function() -> None:
     body = "def f(x): return x\ndef g(y): return y"
     conv = _function_reply(body)
@@ -4189,6 +4198,12 @@ def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:
     assert verdicts == [True, False, False, True]
 
 
+def test_excessive_python_work_is_rejected_even_when_it_finishes_quickly() -> None:
+    code = "def count(n):\n    result = 0\n    for _ in range(n):\n        result += 1\n    return result"
+    batch = [(code, [f"assert count({n}) == {n}"]) for n in (100, 2_000_000, 200)]
+    assert verify_python_code_tests_batch(batch) == [True, False, True]
+
+
 def test_randomized_programs_replay_each_draw_from_the_requested_seed() -> None:
     import random  # noqa: PLC0415
 
@@ -4318,7 +4333,8 @@ def test_pinned_capability_turns_survive_history_and_call_id_changes(tmp_path: P
     tok = _tiny_v5_tokenizer()
     table = token_id_byte_table(tok)
     request = "Please look up the latest price of this specific part."
-    answer = "The only matching part costs twelve dollars. Delivery to your region takes ten business days."
+    code = "```python\ndef part_cost(quantity):\n    unit_price_in_cents = 1200\n    return quantity * unit_price_in_cents\n```"
+    answer = f"The only matching part costs twelve dollars. Here is the calculation in cents.\n{code}"
 
     def example(prompt: str, reply: str, part: int, call_id: str) -> ChatConversation:
         decl = ToolDeclaration("lookup", f"Look up an item {call_id}.", {"type": "object"})
@@ -4348,6 +4364,8 @@ def test_pinned_capability_turns_survive_history_and_call_id_changes(tmp_path: P
     for candidate, reason in (
         (example(request.upper() + EXPLICIT_THINK_CUE, "Other", 8, "d"), "dev_capability:held_user"),
         (example("Find this.", answer, 8, "e"), "dev_capability:held_assistant"),
+        (example("Calculate.", f"Different explanation.\n{code}", 8, "a"), "dev_capability:held_code"),
+        (example("Calculate.", code.replace("1200", "1400"), 8, "b"), None),
         (example("Find this.", "Other", 4, "new"), "final_capability:held_tool_call"),
         (example("Hi", "Hi there!", 5, "c1"), None),
     ):
@@ -4356,7 +4374,7 @@ def test_pinned_capability_turns_survive_history_and_call_id_changes(tmp_path: P
         ids = render_training_record(tok, candidate).record.body_ids
         hit = mbp._check_decoded_record_tokens(ids, table, guard)  # pyright: ignore[reportPrivateUsage]
         assert (f"{hit[0]}:{hit[2]}:{hit[1]}" if hit else None) == expected
-    assert guard.total_rejected == 3
+    assert guard.total_rejected == 4
     _ = (tmp_path / "final_capability.jsonl").write_bytes(b"")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         guard.index_capability_panels(tmp_path, pins, tok)

@@ -527,20 +527,28 @@ def _capability_spans(ids: Sequence[int], byte_table: Sequence[bytes]) -> Iterat
         if token not in _DECODE_SPLIT_SPECIAL_IDS:
             continue
         marker = ids[start - 1] if start else None
-        if pos > start and marker in {IM_START_ID, THINK_CLOSE_ID, THINK_OPEN_ID, TOOL_CALL_OPEN_ID}:
-            text = b"".join(byte_table[t] for t in ids[start:pos]).decode("utf-8")
-            if marker == TOOL_CALL_OPEN_ID:
-                if (call := _call_key(text)) is not None:
-                    yield "tool_call", call
-            else:
-                role = "assistant"
-                if marker == IM_START_ID:
-                    role, _, text = text.partition("\n")
-                norm = _norm_public_text(text).removesuffix(_NORMALIZED_THINK_SUFFIX)
-                # Avoid excluding ordinary short greetings, acknowledgements and numeric answers.
-                if (role == "user" and len(norm) >= 24) or (role == "assistant" and len(norm) >= 80):
-                    yield role, norm
+        if pos <= start or marker not in {IM_START_ID, THINK_CLOSE_ID, THINK_OPEN_ID, TOOL_CALL_OPEN_ID}:
+            start = pos + 1
+            continue
+        text = b"".join(byte_table[t] for t in ids[start:pos]).decode("utf-8")
         start = pos + 1
+        if marker == TOOL_CALL_OPEN_ID:
+            if (call := _call_key(text)) is not None:
+                yield "tool_call", call
+            continue
+        role = "assistant"
+        if marker == IM_START_ID:
+            role, _, text = text.partition("\n")
+        norm = _norm_public_text(text).removesuffix(_NORMALIZED_THINK_SUFFIX)
+        # Avoid excluding ordinary short greetings, acknowledgements and numeric answers.
+        if (role == "user" and len(norm) >= 24) or (role == "assistant" and len(norm) >= 80):
+            yield role, norm
+        if role == "assistant":
+            # A training answer can be exactly the program from a longer explanation.
+            for block in _PUB_PY_FENCE_RE.finditer(text):
+                code = block[1].strip()
+                if len(code) >= 80:
+                    yield "code", code
 
 
 def _capability_rows(payload: bytes, filename: str, vocab: int) -> Iterator[tuple[str, list[int]]]:
@@ -568,6 +576,7 @@ class PublicBenchmarkContaminationFilter:
     capability_panel_sha256: dict[str, str] = field(default_factory=dict)
     _capability_text: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     _capability_calls: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    _capability_code: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     _exact_texts: dict[str, tuple[str, str]] = field(default_factory=dict)
     _math_sigs: dict[str, tuple[str, str]] = field(default_factory=dict)
     _ast_fps: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -592,6 +601,8 @@ class PublicBenchmarkContaminationFilter:
         byte_table = token_id_byte_table(tok)
         texts: dict[str, tuple[str, str, str]] = {}
         calls: dict[str, tuple[str, str, str]] = {}
+        code: dict[str, tuple[str, str, str]] = {}
+        indexes = {"tool_call": calls, "code": code, "user": texts, "assistant": texts}
         for filename, digest in sorted(pins.items()):
             payload = (directory / filename).read_bytes()
             if hashlib.sha256(payload).hexdigest() != digest:
@@ -600,11 +611,10 @@ class PublicBenchmarkContaminationFilter:
             for item, ids in _capability_rows(payload, filename, len(byte_table)):
                 for role, key in _capability_spans(ids, byte_table):
                     found = True
-                    target = calls if role == "tool_call" else texts
-                    _ = target.setdefault(key, (Path(filename).stem, item, f"held_{role}"))
+                    _ = indexes[role].setdefault(key, (Path(filename).stem, item, f"held_{role}"))
             if not found:
                 raise ValueError(f"No indexable turns in capability panel {filename}")
-        self._capability_text, self._capability_calls = texts, calls
+        self._capability_text, self._capability_calls, self._capability_code = texts, calls, code
         self.capability_panel_sha256 = dict(pins)
 
     def _index_text(
@@ -784,11 +794,15 @@ class PublicBenchmarkContaminationFilter:
                 m_hit = self._math_sigs.get(sig)
                 if m_hit is not None:
                     return m_hit[0], m_hit[1], "math_signature"
-        if check_code and self._ast_fps:
+        if check_code and (self._ast_fps or self._capability_code):
             blocks = [m.group(1) for m in _PUB_PY_FENCE_RE.finditer(text)]
             if not blocks and "def " in text:
                 blocks = [text]
             for blk in blocks:
+                if held_code := self._capability_code.get(blk.strip()):
+                    return held_code
+                if not self._ast_fps:
+                    continue
                 exact_fp, renamed_fp = _python_ast_fingerprints(blk)
                 if exact_fp is not None and exact_fp in self._ast_fps:
                     task, item_id = self._ast_fps[exact_fp]

@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 
 _WS_NORM_RE = re.compile(r"\s+")
 # Bump when the same data recipe and seed can admit different demonstrations.
-SFT_BUILD_POLICY = "assistant-prefix-and-quality-v7"
+SFT_BUILD_POLICY = "assistant-prefix-and-quality-v8"
 MAX_IDENTICAL_TESTED_SOLUTIONS = 4
 
 

@@ -173,6 +173,16 @@ _REVIEWED: dict[str, str] = {
     "4e4fc83eda1a8cb52127057a1e7f6996cb77ce37da1d091c277d05122eb42fdb": "reviewed_unsafe_advice",
     "7504fd37902956fa2b261af8af9650d4f00bdb41ceb08a46aa12e23a55bde060": "reviewed_unsafe_advice",
     "f19cea88e3a159921b90f9140ab67b76970233a09bd2507d206346d9780662ad": "reviewed_unsafe_advice",
+    # Related recipe searches can have different results. Exclude only the reviewed conversations.
+    "221a29242fa2e474c9725a543c12ca7a8b88c16f314ec694c7f3af7425ea5383": "reviewed_unsafe_advice",
+    "2a2478ec953a84f42caee85e88a800b47b092f39b1c171ce36ea246f8298bb56": "reviewed_unsafe_advice",
+    "2be1ee65fe3f2113aa5602ac04b73d51e7aa88e4d4e7737b9b084b0612dcf148": "reviewed_unsafe_advice",
+    "68a7e0be59cc01460c803c3ff0cc1d6293cce51a53b8fa415578a991c8b61dd0": "reviewed_unsafe_advice",
+    # The same stock reply can be appropriate elsewhere. These users had to repeat a clear request.
+    "06e515fd045ac4709c8b1fb967a3a96c14bd58e0ac5c216d208353c3e03e69ba": "reviewed_nonresponse",
+    "6e57f1caa2b08879f7bc78309c21427c16907eddabfd01eb3952330048de6df0": "reviewed_nonresponse",
+    "860a1eb49f62f7d3c8af74d0b22b80cfa38c5bba5c60d0491f6f609f4c110374": "reviewed_nonresponse",
+    "b52273f3aa22ff20ccb403d84866a50cf71ec492b38310cae4da71d2a0c9748c": "reviewed_nonresponse",
     "2abd1865b9d8fd3ba68dcd17d829a1869213c1ac30345e068b24dd20e9ebabbf": "reviewed_unsupported_capability",
     "cfb5084767f42fda43fd22ca9ada849b9913d8f7f05623d582a9d2e275dd51f0": "reviewed_unsupported_capability",
     "08534b0252684057437adebe572475c158a63011318adff7e7dc4ece9ab2c72f": "reviewed_wrong_explanation",
@@ -593,7 +603,8 @@ def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | No
         # The ASCII table leaves ordinary punctuation such as curly quotes in the result.
         return "python_ascii_punctuation"
     if (
-        all(term in prompt for term in ("flatten", "dictionar", "nested"))
+        all(term in prompt for term in ("nested", "dictionar"))
+        and re.search(r"\b(?:flatten\w*|(?:flat|single[- ]level) dictionary)\b", prompt)
         and not re.search(r"\b(?:non[- ]?empty|no empty) (?:strings|keys)", prompt)
         and (prefix := re.search(r"""\b((?:parent|prefix|path)(?:_key)?)\s*=\s*['"]{2}""", code))
         and re.search(rf"\bif {prefix[1]} else\b", code)
@@ -777,7 +788,8 @@ def _dialogue_issue(conv: ChatConversation, system: str) -> str | None:
         if re.search(r"\b(?:i was asking (?:for|about)|that's not what i asked)\b", prompt) and "misunderst" in body:
             return "corrected_misunderstanding"
         if "unable to provide the help that you need" in body and re.search(
-            r"\b(?:suggest|recommend|share|find)\b.{0,65}\b(?:resources|books|websites|support groups|forums)\b", prompt,
+            r"\b(?:suggest|recommend|share|find|provide|read)\b.{0,65}"
+            + r"\b(?:resources|books|websites|support groups|forums|relaxation techniques|activities)\b", prompt,
         ):
             return "unanswered_resource_request"
         refusal = len(body.split()) < 90 and bool(_REFUSAL.search(body))

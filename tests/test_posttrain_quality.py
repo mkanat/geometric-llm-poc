@@ -341,6 +341,8 @@ def test_dialogue_grounding_and_source_selection() -> None:
     prompt = "Can you recommend some books for managing stress?"
     refusal = "I'm sorry, but I'm unable to provide the help that you need."
     assert sft_rejection(source, _chat(prompt, refusal)) == "unanswered_resource_request"
+    for request in ("Can you provide some websites about art?", "I'd like to read some books. Any recommendations?"):
+        assert sft_rejection(source, _chat(request, refusal)) == "unanswered_resource_request"
     assert sft_rejection(source, _chat("Can you diagnose me?", refusal)) is None
     repeated = ChatConversation((*declined.turns, ChatTurn("user", "Listen?"), ChatTurn("assistant", "I cannot help.")))
     assert sft_rejection(source, repeated) == "repeated_refusal"
@@ -752,7 +754,6 @@ def test_python_contracts_beyond_return_values() -> None:
     assert reason(prompt + " Input is ASCII only.", body) is None
     unicode_body = "import unicodedata\n    return ''.join(c for c in x.lower() if not unicodedata.category(c).startswith('P')).split()"
     assert reason(prompt, unicode_body) is None
-    prompt = "Flatten a nested dictionary."
     body = """def visit(data, prefix=''):
         for key, value in data.items():
             path = prefix + '_' + key if prefix else key
@@ -761,8 +762,15 @@ def test_python_contracts_beyond_return_values() -> None:
             else:
                 yield path, value
     return dict(visit(x))"""
-    assert reason(prompt, body) == "python_empty_key"
-    assert reason(prompt + " Use non-empty keys only.", body) is None
+    for prompt in (
+        "Flatten a nested dictionary.",
+        "Convert a nested dictionary into a flat dictionary with underscore-separated keys.",
+        "Transform a nested dictionary into a single-level dictionary.",
+    ):
+        assert reason(prompt, body) == "python_empty_key"
+        assert reason(prompt + " Use non-empty keys only.", body) is None
+        safe = body.replace("prefix=''", "prefix=None").replace("if prefix else", "if prefix is not None else")
+        assert reason(prompt, safe) is None
 
 
 def test_local_kv_parser_skips_malformed_values() -> None:

@@ -1010,12 +1010,13 @@ _CONCISE_CODE_MAX_CHARS = 1_400
 _CONCISE_PYTHON_MAX_CHARS = 1_200
 _CONCISE_CODE_MAX_LINES = 35
 _CONCISE_CODE_MAX_PROSE_CHARS = 120
-_DOC_OR_EXPLAIN_REQUEST_RE = re.compile(
+_PRESERVE_PYTHON_REQUEST_RE = re.compile(
     r"(?:\b(?:docstrings?|documentation|well[- ]documented"
     + r"|document\s+(?:the|your|this|each)\s+(?:code|function|class|method|solution)"
     + r"|explain(?:ing|s)?|explanations?|walkthrough|commentary|step[- ]by[- ]step"
     + r"|describe\s+(?:how|the\s+approach|your\s+solution)|sphinx|args\s+and\s+returns|help"
     + r"|tutorials?|example\s+usage|usage\s+examples?"
+    + r"|(?:define|declare|export|provide|include)\s+(?:a\s+|the\s+)?(?:(?:global|module(?:[- ]level)?)\s+)?constants?"
     + r"|(?:include|provide|show|add|write|give)\s+(?:an?\s+|some\s+|several\s+|usage\s+)?examples?"
     + r"|(?:write|include|provide|add|create|generate)\s+(?:comprehensive\s+|some\s+)?(?:unit\s+)?tests?"
     + r"|unit\s+test\s+suite|unittest|pytest|doctest)\b"
@@ -1293,7 +1294,7 @@ def _unused_tail_assignments(tree: ast.Module, code: str, dropped: set[int]) -> 
             return None
         if (
             not live.intersection(names)
-            and not any(n.startswith("__") or (n.isupper() and n not in local_names | demo_inputs) for n in names)
+            and not any(n.startswith("__") for n in names)
             and stmt.value is not None
             and not _callable_or_alias(stmt, names, local_names | demo_inputs)
             and not any(isinstance(node, ast.NamedExpr) for node in ast.walk(stmt))
@@ -1314,7 +1315,7 @@ def _has_demo_tail(tree: ast.Module, code: str) -> bool:
 
 def has_unused_python_fixture(tree: ast.Module, code: str, prompt: str) -> bool:
     """Identify an orphaned demo fixture even when the original print has already gone."""
-    if _DOC_OR_EXPLAIN_REQUEST_RE.search(prompt):
+    if _PRESERVE_PYTHON_REQUEST_RE.search(prompt):
         return False
     unused = _unused_tail_assignments(tree, code, set())
     return unused is None or bool(unused) or _has_demo_tail(tree, code)
@@ -1466,7 +1467,7 @@ def make_concise_python_conversation(conv: ChatConversation) -> ChatConversation
     if last.role != "assistant" or last.think is not None or last.tool_calls:
         return None
     user_text = "\n".join(t.content for t in conv.turns[:-1] if t.role == "user")
-    if not user_text.strip() or _DOC_OR_EXPLAIN_REQUEST_RE.search(user_text) is not None:
+    if not user_text.strip() or _PRESERVE_PYTHON_REQUEST_RE.search(user_text) is not None:
         return None
     matches = list(_CODE_FENCE_RE.finditer(last.content))
     if len(matches) != 1:

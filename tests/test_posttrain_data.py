@@ -3812,7 +3812,7 @@ def test_concise_python_resolves_local_names_and_keeps_globals() -> None:
         "def f():\n    def g(): return number\n    return g()\nnumber = 1",
         "def f(x): return x\ndef g(): return x\nx = 1",
         "def f():\n    global value\n    return value\nvalue = 10",
-        "def f(): return 0\nMAGIC = 12\nalias = f",
+        "def f(): return MAGIC\nMAGIC = 12\nalias = f",
         "def f(): return 0\n__all__ = ['value']\nvalue = 1",
     ):
         assert make_concise_python_conversation(_function_reply(body + "\nprint(f())")) == _function_reply(body)
@@ -3821,6 +3821,14 @@ def test_concise_python_resolves_local_names_and_keeps_globals() -> None:
     assert (
         make_concise_python_conversation(_function_reply("def f(x): return x\nx = 1", "Include examples.")) is None
     )
+
+
+def test_concise_python_drops_unreferenced_uppercase_sample_inputs() -> None:
+    body = "def shared(left, right): return left & right"
+    for prompt in ("Implement shared.", "Implement shared without using any global variables."):
+        demo = _function_reply(body + "\nA = {1, 2}\nB = {2, 3}", prompt)
+        assert not is_concise_code_conversation(demo)
+        assert make_concise_python_conversation(demo) == _function_reply(body, prompt)
 
 
 def test_python_demo_aliases_are_removed_with_their_inputs_and_comments() -> None:
@@ -3994,6 +4002,7 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
             ("inc", "x + 1", "", ("assert inc(1) == 2", "assert inc(3) == 4")),
             ("triple", "x * 3", "\nx = 1\nprint(triple(x))", ("assert triple(1) == 3", "assert triple(3) == 9")),
             ("neg", "-x", "\nprint(neg(7))", ("assert neg(1) == -1", "assert neg(3) == -3")),
+            ("scale", "x * 2", "\nDEFAULT = 0", ("assert scale(1) == 2", "assert scale(3) == 6", "assert DEFAULT == 0")),
             ("broken", "x * 2", "\nx = 4", ("assert broken(1) == 2", "assert broken(3) == 6", "assert x == 4")),
             ("wrong", "x", "", ("assert wrong(1) == 2", "assert wrong(2) == 3")),
             ("weak", "x", "", ("assert True", "assert weak(1)")),
@@ -4001,6 +4010,8 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
             ("missing", "x", "", ()),
         ):
             prompt = f"Write {name}(x)." + (" Include examples." if name == "neg" else "")
+            if name == "scale":
+                prompt += " Define a module constant DEFAULT equal to zero."
             answer = _function_reply(f"def {name}(x): return {expression}{extra}", prompt).turns[-1].content
             records.append(
                 {
@@ -4023,11 +4034,12 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
         loader=loader,
         shuffle_buffer_size=1,
     )
-    assert len(rows) == 3
+    assert len(rows) == 4
     answers = [r.conversation.turns[-1].content for r in rows if r.conversation]
     assert any("def inc(" in a for a in answers)
     assert any("def triple(" in a and "x = 1" not in a and "print(" not in a for a in answers)
     assert any("print(neg(7))" in a for a in answers)
+    assert any("def scale(" in a and "DEFAULT" in a for a in answers)
     counts = stats["opencodeinstruct"]
     assert counts["accepted"] == counts["tested_rows"] == len(rows)
     assert counts["scored_tokens"] == counts["tested_scored_tokens"] == sum(r.scored_tokens or 0 for r in rows)

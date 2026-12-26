@@ -26,10 +26,7 @@ py_library(
     srcs = ["_triton_geom.py"],
     imports = [".."],
     visibility = ["//tests:__pkg__"],
-    deps = [
-        ":_triton_ops",
-        "@pypi//torch",
-    ],
+    deps = ["@pypi//torch"],
 )
 
 py_library(

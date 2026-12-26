@@ -209,11 +209,6 @@ _E4M3_MAX = 448.0
 _MIN_SCALE = 1e-12
 
 
-def get_hopper_fp8_mode() -> FP8Mode:
-    """Return the active Hopper FP8 mode (`'off'` or `'safe'`)."""
-    return _FP8_MODE.get()
-
-
 def hopper_fp8_safe_enabled() -> bool:
     """Return whether safe scalar-FFN FP8 is active."""
     return _FP8_MODE.get() == "safe"
@@ -222,8 +217,6 @@ def hopper_fp8_safe_enabled() -> bool:
 @contextmanager
 def hopper_fp8_mode(mode: FP8Mode = "safe") -> Generator[None]:
     """Activate selective Hopper FP8 (`'off'` or `'safe'`) within a `with` scope."""
-    if mode not in {"off", "safe"}:
-        raise ValueError(f"Unknown hopper_fp8_mode: {mode!r}")
     token = _FP8_MODE.set(mode)
     try:
         yield

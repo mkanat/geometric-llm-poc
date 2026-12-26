@@ -7,11 +7,6 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from tokenizers import Tokenizer
-from tokenizers.decoders import ByteLevel as ByteLevelDecoder
-from tokenizers.models import BPE
-from tokenizers.pre_tokenizers import ByteLevel
-from tokenizers.trainers import BpeTrainer
 
 from aro.data.benchmark_registry import (
     POSTTRAIN_BENCHMARK_SPECS_BY_TASK,
@@ -26,7 +21,6 @@ from aro.data.chat_format import (
     THINK_OPEN_ID,
     TOOL_CALL_CLOSE_ID,
     TOOL_CALL_OPEN_ID,
-    V5_SPECIAL_TOKENS,
     parse_assistant_turn_ids,
 )
 from aro.data.ifeval_verifier import check_ifeval_instruction
@@ -44,36 +38,26 @@ from aro.train.posttrain_public_eval import (
     extract_python_candidate,
     parse_gsm8k_gold,
     score_ifeval_item,
-    score_ifeval_item_v1_historical,
 )
 from aro.train.posttrain_sandbox import (
     SandboxInfraError,
     SandboxRawResult,
     SubprocessSandboxBackend,
 )
+from tests.tiny_tokenizer import train_tiny_tokenizer
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from tokenizers import Tokenizer
+
 
 def _tiny_v5_tokenizer() -> Tokenizer:
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    trainer = BpeTrainer(
-        vocab_size=384,
-        min_frequency=1,
-        special_tokens=list(V5_SPECIAL_TOKENS),
-        initial_alphabet=ByteLevel.alphabet(),
-    )
-    corpus = [
+    return train_tiny_tokenizer([
         "system\nuser\nassistant\ntool\nCompute 12 * 7 - 5. Write the final answer inside \\boxed{79}.",
         "def add(a: int, b: int) -> int:\n    return a + b\n",
         "Hello world. Same line here. Answer: \\boxed{5}",
-    ]
-    tok.train_from_iterator(corpus, trainer=trainer)
-    tok.encode_special_tokens = True
-    return tok
+    ])
 
 
 def test_posttrain_benchmark_registry_preserves_v5_sha_and_pins_four_suites(tmp_path: Path) -> None:
@@ -270,30 +254,30 @@ def test_gsm8k_humaneval_mbpp_verifiers_and_cache_integrity(tmp_path: Path) -> N
     assert extract_gsm8k_answer_with_source("Total is 99.") == (Decimal(99), "fallback")
     assert extract_gsm8k_answer_with_source("No numbers here.") == (None, "none")
 
-    assert extract_python_candidate("```python\nx = 1\n```") == "x = 1\n"
-    assert extract_python_candidate("x = 2") == "x = 2"
+    assert extract_python_candidate("```python\nx = 1\n```") == ("x = 1\n", True)
+    assert extract_python_candidate("x = 2") == ("x = 2", False)
 
     he_prompt = "from typing import List\n\ndef add(a: int, b: int) -> int:\n    '''Add.'''\n"
     he_test = "def check(candidate):\n    assert candidate(2, 3) == 5\n"
-    sc_full, err_full = assemble_humaneval_script(
-        he_prompt, "add", "```python\ndef add(a, b):\n    return a + b\n```", he_test
+    sc_full, err_full, _ = assemble_humaneval_script(
+        he_prompt, "add", "def add(a, b):\n    return a + b\n", he_test
     )
     assert err_full is None
     assert sc_full is not None
     assert "from typing import List" in sc_full
-    sc_body, err_body = assemble_humaneval_script(he_prompt, "add", "return a + b", he_test)
+    sc_body, err_body, _ = assemble_humaneval_script(he_prompt, "add", "return a + b", he_test)
     assert err_body is None
     assert sc_body is not None
     assert "    return a + b" in sc_body
-    assert assemble_humaneval_script(he_prompt, "add", "   ", he_test) == (None, "extraction_error")
-    assert assemble_humaneval_script(he_prompt, "add", "def add(:\n", he_test) == (None, "syntax_error")
+    assert assemble_humaneval_script(he_prompt, "add", "   ", he_test) == (None, "extraction_error", None)
+    assert assemble_humaneval_script(he_prompt, "add", "def add(:\n", he_test) == (None, "syntax_error", None)
 
-    mb_sc, mb_err = assemble_mbpp_script("BIAS = 1", "def inc(x): return x + BIAS", ["assert inc(2) == 3"])
+    mb_sc, mb_err, _ = assemble_mbpp_script("BIAS = 1", "def inc(x): return x + BIAS", ["assert inc(2) == 3"])
     assert mb_err is None
     assert mb_sc is not None
     assert "BIAS = 1" in mb_sc
-    assert assemble_mbpp_script("", "  ", ["assert True"]) == (None, "extraction_error")
-    assert assemble_mbpp_script("", "def bad(:", ["assert True"]) == (None, "syntax_error")
+    assert assemble_mbpp_script("", "  ", ["assert True"]) == (None, "extraction_error", None)
+    assert assemble_mbpp_script("", "def bad(:", ["assert True"]) == (None, "syntax_error", None)
 
     # Verified offline cache write / load / corruption rejection / missing-file failure.
     with pytest.raises(FileNotFoundError, match="Missing offline"):
@@ -314,7 +298,6 @@ def test_vietnamese_language_requires_linguistic_evidence() -> None:
     kwargs = [{"language": "vi"}]
     for wrong in ("Vietnamese: 我们没有自己的流程。", "Привет мир", "Bonjour à tous", "This is the word Việt"):
         assert score_ifeval_item(wrong, ids, kwargs) == (False, [False], False, [False])
-    assert score_ifeval_item_v1_historical("我们没有自己的流程。", ids, kwargs) == (True, [True])
     for valid in ("Xin chào!", "Tie\u0302\u0301ng Vie\u0323\u0302t", "Được rồi."):
         assert score_ifeval_item(valid, ids, kwargs) == (True, [True], True, [True])
 
@@ -337,8 +320,8 @@ def test_gsm8k_rejects_partial_numeric_answers() -> None:
     assert extract_gsm8k_answer_with_source("#### $1,000.") == (Decimal(1000), "hashes")
 
 
-def test_gsm8k_strict_boxed_and_ifeval_v1_historical() -> None:
-    r"""Strict boxed rejects partial expressions like `\boxed{1/2}`; historical v1 IFEval tracks empty-pass delta."""
+def test_gsm8k_strict_boxed() -> None:
+    r"""Strict boxed rejects partial expressions like `\boxed{1/2}`."""
     assert extract_gsm8k_answer_with_source(r"\boxed{1/2}") == (None, "none")
     assert extract_gsm8k_strict_boxed(r"\boxed{1/2}") is None
     assert extract_gsm8k_strict_boxed(r"\boxed{2 + 3}") is None
@@ -353,12 +336,6 @@ def test_gsm8k_strict_boxed_and_ifeval_v1_historical() -> None:
     assert extract_gsm8k_strict_boxed(r"\boxed{75%.}") == Decimal(75)
     assert extract_gsm8k_strict_boxed(r"\boxed{+3.5}") == Decimal("3.5")
     assert extract_gsm8k_strict_boxed(r"First \boxed{1/2}, then \boxed{2.}") == Decimal(2)
-
-    v1_empty_ok, v1_empty_insts = score_ifeval_item_v1_historical(
-        "", ["keywords:forbidden_words"], [{"forbidden_words": ["bad"]}]
-    )
-    assert v1_empty_ok is True
-    assert v1_empty_insts == [True]
 
 
 def test_evaluate_posttrain_public_suite_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -720,11 +697,10 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
     )
     assert preds is not None
 
-    # 1. IFEval diagnostics (v2 nonempty strict + historical v1 strict side-by-side)
+    # 1. IFEval diagnostics (nonempty strict)
     ifev = results["ifeval"]
     assert ifev["scorer_version"] == PUBLIC_EVAL_SCORER_VERSION
     assert ifev["prompt_level_strict_acc"] == pytest.approx(2.0 / 3.0)
-    assert ifev["historical_v1_strict_acc"] == pytest.approx(1.0)
     assert ifev["clean_stop_strict_acc"] == pytest.approx(1.0 / 3.0)
     assert ifev["empty_response_rate"] == pytest.approx(1.0 / 3.0)
     assert ifev["tail_hit_rate"] == pytest.approx(1.0 / 3.0)
@@ -737,7 +713,6 @@ def test_public_eval_diagnostics_and_code_error_taxonomy(  # noqa: PLR0914, PLR0
     ifev_preds = [p for p in preds if p["task"] == "ifeval"]
     assert ifev_preds[0]["strict_insts"] == [True]
     assert ifev_preds[1]["strict_insts"] == [False]
-    assert ifev_preds[1]["historical_v1_strict_prompt"] is True
     assert int(str(ifev_preds[1]["hidden_tokens"])) > 0
     assert int(str(ifev_preds[1]["visible_tokens"])) == 0
     assert ifev_preds[2]["tail_hit"] is True
@@ -951,7 +926,7 @@ def test_humaneval_helper_namespace_isolation_rejects_shadowing() -> None:
     backend = SubprocessSandboxBackend()
 
     def _run_he(prompt: str, entry_point: str, response: str, test_src: str) -> bool:
-        script, err = assemble_humaneval_script(prompt, entry_point, response, test_src)
+        script, err, _ = assemble_humaneval_script(prompt, entry_point, extract_python_candidate(response)[0], test_src)
         assert err is None
         assert script is not None
         return execute_python_script(script, backend=backend).ok
@@ -1058,7 +1033,7 @@ def test_code_pass_requires_completed_checks(body: str) -> None:
     )
     mbpp = assemble_mbpp_script("", candidate, ["assert add(2, 3) == 5"])
     outcomes = pe._run_code_scripts(  # pyright: ignore[reportPrivateUsage]
-        [(0, *he), (1, *mbpp)], backend=SubprocessSandboxBackend()
+        [(0, *he[:2]), (1, *mbpp[:2])], backend=SubprocessSandboxBackend()
     )
     assert [outcomes[i][0] for i in range(2)] == [body == "return a + b"] * 2
 

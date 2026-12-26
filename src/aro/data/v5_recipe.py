@@ -45,7 +45,7 @@ from aro.data.v5_packer import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     from numpy.typing import NDArray
@@ -247,8 +247,8 @@ class V5CorpusPreset:
     long_eval_tokens: int
     tokenizer_fit_bytes: int
     local_tool_loop_count: int
-    ext_updates_per_block: int | None = None
-    long_ext_updates_per_block: int | None = None
+    ext_updates_per_block: int
+    long_ext_updates_per_block: int
     raw_holdout_bucket_size: int = 50  # out of 10,000 per eval bucket (0.5% in prod, 5% in smoke)
     cap_holdout_bucket_size: int = 200  # out of 10,000 per eval bucket (2% in prod, 10% in smoke)
     seed: int = V5_SEED
@@ -306,12 +306,8 @@ class V5CorpusPreset:
         if phase == "main":
             return self.updates_per_block
         if phase == "extension":
-            return self.ext_updates_per_block if self.ext_updates_per_block is not None else self.updates_per_block
-        return (
-            self.long_ext_updates_per_block
-            if self.long_ext_updates_per_block is not None
-            else self.updates_per_block
-        )
+            return self.ext_updates_per_block
+        return self.long_ext_updates_per_block
 
     def phase_num_blocks(self, phase: V5PhaseName) -> int:
         ups = self.phase_updates(phase)
@@ -473,13 +469,12 @@ def plan_feasible_phase_quotas(  # noqa: PLR0912, PLR0914, PLR0915
     min_long_raw_fulfillment: float = 0.80,
     closed_tool_loop_supply_by_source: Mapping[str, int] | None = None,
     min_record_len_by_source: Mapping[str, int] | None = None,
-    pre_multiplied_sources: Collection[str] | None = None,
     min_closed_tool_loop_len_by_source: Mapping[str, int] | None = None,
 ) -> FeasibleQuotaPlan:
     """Compute a frozen feasible quota plan from actual post-filter unique supply.
 
     Enforces:
-      - Caps every source at `max_cluster_uses(src) * supply_by_source[src]`.
+      - Caps every source at `supply_by_source[src]` (atomic supplies already count replay).
       - Drops tiny sub-record quotas (`req < min_record_len_by_source[src]`) cleanly into shortfall.
       - Reassigns capability shortfalls within the same capability class first.
       - Reassigns long-context raw shortfalls (`long_fineweb`, `long_dclm`, `pg19`, `long_code`)
@@ -489,17 +484,7 @@ def plan_feasible_phase_quotas(  # noqa: PLR0912, PLR0914, PLR0915
       - Requires strictly positive `kind == "tool_loop"` closed-loop tool supply.
     """
     requested = allocate_integer_quotas(total_targets, ppm_by_source)
-    pre_mult: frozenset[str] = (
-        frozenset(pre_multiplied_sources) if pre_multiplied_sources is not None else frozenset()
-    )
-    cap_by_src = {
-        src: (
-            max(0, supply_by_source.get(src, 0))
-            if src in pre_mult
-            else max_cluster_uses(src) * max(0, supply_by_source.get(src, 0))
-        )
-        for src in requested
-    }
+    cap_by_src = {src: supply_by_source.get(src, 0) for src in requested}
     feasible: dict[str, int] = {}
     shortfalls_by_class: dict[str, int] = {}
     long_raw_shortfall = 0
@@ -597,11 +582,7 @@ def plan_feasible_phase_quotas(  # noqa: PLR0912, PLR0914, PLR0915
         closed_tool_targets = 0
         for src in V5_CLOSED_TOOL_LOOP_SOURCES:
             feas_s = feasible.get(src, 0)
-            loop_cap = (
-                max(0, closed_tool_loop_supply_by_source.get(src, 0))
-                if src in pre_mult
-                else max_cluster_uses(src) * max(0, closed_tool_loop_supply_by_source.get(src, 0))
-            )
+            loop_cap = closed_tool_loop_supply_by_source.get(src, 0)
             min_loop = (
                 0
                 if min_closed_tool_loop_len_by_source is None
@@ -997,22 +978,16 @@ def write_v5_capability_eval_panel(
 def write_v5_root_manifest(
     output_dir: Path,
     manifest_fields: Mapping[str, object],
-    *,
-    write_complete_marker: bool = True,
-) -> tuple[str, str]:
-    """Write `manifest.json` (and optionally `COMPLETE.json`) bound by a canonical content root.
+) -> str:
+    """Write `manifest.json` bound by a canonical content root and return that root.
 
-    For certified publication (`P0-13`), call with `write_complete_marker=False`, run a fresh
+    For certified publication (`P0-13`), run a fresh
     `verify_corpus_manifest(..., verify_train=True, require_complete=False)` readback, and then
     call `write_v5_complete_marker(...)` LAST.
     """
-    clean_fields = {k: v for k, v in manifest_fields.items() if k != "manifest_root_sha256"}
-    root_sha = stable_pack_digest(clean_fields)
-    full_manifest = {**clean_fields, "manifest_root_sha256": root_sha}
-    _ = atomic_write_json(output_dir / "manifest.json", full_manifest)
-    if write_complete_marker:
-        _ = write_v5_complete_marker(output_dir, clean_fields, root_sha)
-    return root_sha, str(output_dir / "manifest.json")
+    root_sha = stable_pack_digest(dict(manifest_fields))
+    _ = atomic_write_json(output_dir / "manifest.json", {**manifest_fields, "manifest_root_sha256": root_sha})
+    return root_sha
 
 
 def write_v5_complete_marker(

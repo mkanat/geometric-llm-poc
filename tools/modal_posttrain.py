@@ -2951,12 +2951,11 @@ def run_modal_long_extension_segment(  # pragma: no cover - Modal remote GPU dis
 ) -> dict[str, object]:
     """Run one protected `717M c8` `long_extension` segment registered directly on `aro-posttrain`."""
     _runs_vol.reload()
-    out = mt.run_modal_scaling_segment.local(
+    out = mt.run_scaling_segment_payload(
         spec_payload,
         data_root=mt.REMOTE_DATA_MOUNT,
         output_root=mt.REMOTE_RUNS_MOUNT,
         device="cuda",
-        commit_volume=False,
     )
     _runs_vol.commit()
     if bool(out.get("completed", False)):

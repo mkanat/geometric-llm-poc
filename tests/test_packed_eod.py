@@ -140,11 +140,7 @@ def test_long_packed_fast_isolation(length: int) -> None:
     [
         ("float_targets", "one integer target"),
         ("short_targets", "one integer target"),
-        ("narrow_vocab", "matching feature widths"),
-        ("missing_norm", "one norm per vocabulary entry"),
         ("empty_points", "nonempty points"),
-        ("vector_gamma", "scalar scale and sharpness"),
-        ("fp64_vocab", "share dtype and device"),
     ],
 )
 def test_panel_vocab_nll_rejects_malformed_inputs(change: str, message: str) -> None:
@@ -161,14 +157,10 @@ def test_panel_vocab_nll_rejects_malformed_inputs(change: str, message: str) -> 
     bad: dict[str, dict[str, Tensor]] = {
         "float_targets": {"targets": torch.tensor([0.0, 9.0, 4.0])},
         "short_targets": {"targets": torch.tensor([0, 9])},
-        "narrow_vocab": {"vocab": vocab[:, :3], "norms": vocab[:, :3].square().sum(1)},
-        "missing_norm": {"norms": vocab.square().sum(1)[:-1]},
         "empty_points": {
             "points": points[:0],
             "targets": torch.zeros(0, dtype=torch.long),
         },
-        "vector_gamma": {"gamma": torch.tensor([4.0, 4.0])},
-        "fp64_vocab": {"vocab": vocab.double()},
     }
     args |= bad[change]
     with pytest.raises(ValueError, match=message):

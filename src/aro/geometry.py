@@ -28,12 +28,6 @@ _GRAPH_PINNED_KEYS: set[tuple[object, ...]] = set()
 _MAX_STATIC_CACHE_ENTRIES = 1024
 
 
-def clear_static_geometry_cache() -> None:
-    """Drop shared static geometry buffers, except any a captured CUDA graph may still read."""
-    for key in [k for k in _STATIC_GEOM_CACHE if k not in _GRAPH_PINNED_KEYS]:
-        del _STATIC_GEOM_CACHE[key]
-
-
 def _canonical_device(device: torch.device) -> torch.device:
     dev_idx = cast("int | None", device.index)
     if device.type == "cuda" and dev_idx is None and torch.cuda.is_available():
@@ -302,24 +296,6 @@ def measure_embedding_geometry(
     if prev_emb is not None:
         out.update(_embedding_step_deltas(mu, rel, prev_emb))
     return out
-
-
-def rms_scale_from_mean_d2(
-    mean_d2: Tensor,
-    *,
-    ref_scale: Tensor | None = None,
-    ref_weight: float | None = None,
-) -> Tensor:
-    """Compute Sim(N)-equivariant RMS scale `sqrt(mean_d2 + ref_weight * ref_scale^2)`."""
-    out = mean_d2.unsqueeze(-1)
-    if ref_scale is not None:
-        if ref_weight is None:
-            raise ValueError("ref_weight is required when ref_scale is provided")
-        ref_d2 = (ref_scale.to(out.dtype) ** 2) * ref_weight
-        while ref_d2.ndim < out.ndim:
-            ref_d2 = ref_d2.unsqueeze(-1)
-        out = torch.add(out, ref_d2)
-    return safe_sqrt(out)
 
 
 class _SavedTensorCtx(Protocol):

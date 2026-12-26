@@ -34,7 +34,7 @@ def _handle_wall_timeout(_signum: int, _frame: types.FrameType | None) -> None: 
     raise _WallTimeoutError
 
 
-def apply_resource_limits(*, strict_container_limits: bool = False) -> None:  # pragma: no cover - subprocess child limits
+def apply_resource_limits(*, strict_container_limits: bool) -> None:  # pragma: no cover - subprocess child limits
     """Apply strict POSIX CPU, open-file, file-size, and optional container AS/NPROC caps."""
     _ = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_CPU, (CPU_LIMIT_SECONDS, CPU_LIMIT_SECONDS))
@@ -181,20 +181,17 @@ def main() -> int:  # pragma: no cover - subprocess child entrypoint
 
     _write_all(receipt_fd, f"ARO_HANDSHAKE:{nonce}\n".encode())
     mode = str(req.get("mode", "call_function"))
-    raw_timeout = req.get("timeout_s")
-    wall_timeout_s = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else None
+    wall_timeout_s = cast("float", req["timeout_s"])
     result: dict[str, object]
     try:
-        if wall_timeout_s is not None:
-            _ = signal.signal(signal.SIGALRM, _handle_wall_timeout)
-            _ = signal.setitimer(signal.ITIMER_REAL, wall_timeout_s)
+        _ = signal.signal(signal.SIGALRM, _handle_wall_timeout)
+        _ = signal.setitimer(signal.ITIMER_REAL, wall_timeout_s)
         result = _dispatch_request(req, mode)
     except _WallTimeoutError:
         result = {"status": "timeout", "error": "wall_timeout", "invoked_cases": 0}
     finally:
-        if wall_timeout_s is not None:
-            _ = signal.setitimer(signal.ITIMER_REAL, 0.0)
-            _ = signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        _ = signal.setitimer(signal.ITIMER_REAL, 0.0)
+        _ = signal.signal(signal.SIGALRM, signal.SIG_DFL)
 
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(OSError, ValueError):

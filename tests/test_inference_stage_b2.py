@@ -180,38 +180,6 @@ def test_stage_b2_static_session_log_prob_and_roundtrip(tmp_path: Path) -> None:
     assert float((loaded_lps - true_lps[:, -4:]).abs().max().item()) <= 1e-12
 
 
-def test_stage_b2_compiled_static_session_parity() -> None:
-    """Verify compiled backbone and decode step parity for separate-QK Arm C."""
-    seed_all(912)
-    cfg = _make_stage_b2_static_configs()["sep_qk_alt"]
-    model = AROLanguageModel(cfg).eval()
-    ids = torch.tensor([[2, 5, 5, 9, 1, 7, 3, 8]])
-    ref_probs, ref_lps = _eager_probs_and_lps(model, ids)
-    sess = StaticInferenceSession(model)
-    sess.compile_backbone_for_eval()
-    assert (
-        float(
-            (sess.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])
-            .abs()
-            .max()
-            .item()
-        )
-        <= 1e-5
-    )
-    p_pre, st = sess.prefill(ids[:, :4], max_capacity=8)
-    assert float((p_pre - ref_probs[:, 3]).abs().max().item()) <= 1e-6
-    for t in range(4, 8):
-        assert (
-            float(
-                (sess.decode_step_probs(ids[:, t : t + 1], st) - ref_probs[:, t])
-                .abs()
-                .max()
-                .item()
-            )
-            <= 5e-6
-        )
-
-
 def test_static_session_small_batch_and_short_seq_strict_parity() -> None:
     """Verify strict FP32 parity across singleton/incomplete batches (B=1,2,3) and short seq_len<4."""
     seed_all(915)
@@ -418,8 +386,6 @@ def test_compile_decode_layers_and_per_prompt_token_limits() -> None:  # noqa: P
     )
     model = AROLanguageModel(cfg).eval()
     compiled_layers = compile_decode_layers(model)
-    with pytest.raises(ValueError, match="compiled decode layers"):
-        _ = StaticInferenceSession(model, compiled_decode_layers=compiled_layers[:1])
 
     eager_sess = StaticInferenceSession(model)
     comp_sess = StaticInferenceSession(model, compiled_decode_layers=compiled_layers)

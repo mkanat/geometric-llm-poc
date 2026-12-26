@@ -2553,8 +2553,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             atomic=True,
         ):
             blocked_content.add(cand.content_digest)
-            if cand.rendered_digest is not None:
-                blocked_rendered.add(cand.rendered_digest)
+            blocked_rendered.add(cand.rendered_digest)
             lbl = cand.record.label_len
             if lbl <= 512:
                 m_recs.append(cand.record)
@@ -2570,8 +2569,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
     #    (`NEW-P0-1`, `P0-1`, `P0-3`, `P1-E`, `P1-F`), freezing exact feasible plans & filler caps, then
     #    materializing binaries and asserting bit-exact `doc_order_sha256` + placement parity!
     filler_sources = {k: _raw_dirs(k) for k in ("fineweb", "dclm", "cosmopedia", "finemath")}
-    web_dedup_sources = frozenset({"fineweb", "dclm", "cosmopedia", "finemath"})
-    cap_source_set = frozenset(V5_SOURCE_CAPABILITY_CLASS)
     is_smoke = preset.preset_name == "smoke_v5"
     ext_max_raw = preset.max_placeable_raw_label_len("extension", is_pg19=False)
     ext_max_pg19 = preset.max_placeable_raw_label_len("extension", is_pg19=True)
@@ -2691,7 +2688,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             max_label_len=min(seq_len, 1024),
             per_len_cap=16 if is_smoke else 120,
             max_labels_by_source=filler_max_labels,
-            dedup_group_sources=web_dedup_sources,
             group_by_parent_id_out=filler_grp_map,
         )
         atomic_budgets = {s: int(plan_targets.get(s, 0)) for s in atomic_pools}
@@ -2750,7 +2746,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
                 seq_len=seq_len,
                 atomic_by_update=block_atomic,
                 raw_stream=mixer,
-                filler_records=filler_pool,
+                filler_pool=filler_pool,
                 byte_lengths=byte_lengths,
                 tokenizer_sha256=tok_rep.tokenizer_sha256,
                 byte_table_sha256=tok_rep.byte_table_sha256,
@@ -2758,7 +2754,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
                 provenance=f"v5_{preset.preset_name}_{phase_name}",
                 deduplication="global_cluster_dedup+mmap_firewall_v1",
                 previous_manifest_sha256=prev_sha,
-                eod_id=EOD_ID,
                 pending_raw=pending_raw,
                 on_commit=_on_record_commit,
                 seen_atomic_parents=seen_atomic_parents,
@@ -2830,7 +2825,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         comp_check["schedule_report"] = asdict(sched_rep)
         comp_check["filler_committed_by_source"] = dict(mixer.filler_committed_by_source)
         placements_by_phase[phase_name] = all_placements
-        _ = release_unused_filler(
+        release_unused_filler(
             filler_pool,
             run_blocked_content,
             blocked_groups=run_blocked_groups,
@@ -2880,7 +2875,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         min_class_fulfillment=0.50 if is_smoke else 0.80,
         closed_tool_loop_supply_by_source=ext_loop_cap,
         min_record_len_by_source=_min_rec_lens(ext_atomic),
-        pre_multiplied_sources=cap_source_set,
         min_closed_tool_loop_len_by_source=ext_loop_min,
     )
     mat_e_meta: dict[int, tuple[bytes, bytes, bool]] = {}
@@ -2939,7 +2933,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             min_class_fulfillment=0.50 if is_smoke else 0.80,
             closed_tool_loop_supply_by_source=le_loop_cap,
             min_record_len_by_source=_min_rec_lens(le_pools),
-            pre_multiplied_sources=cap_source_set,
             min_closed_tool_loop_len_by_source=le_loop_min,
         )
         mat_le_meta: dict[int, tuple[bytes, bytes, bool]] = {}
@@ -2988,7 +2981,6 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
         min_class_fulfillment=0.50 if is_smoke else 0.80,
         closed_tool_loop_supply_by_source=main_loop_cap,
         min_record_len_by_source=_min_rec_lens(main_atomic),
-        pre_multiplied_sources=cap_source_set,
         min_closed_tool_loop_len_by_source=main_loop_min,
     )
     mat_m_meta: dict[int, tuple[bytes, bytes, bool]] = {}
@@ -3081,7 +3073,7 @@ def stage4_plan_and_pack(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
 
     # 8. Write manifest WITHOUT COMPLETE.json, commit + reload, verify binaries,
     #    then publish COMPLETE.json LAST and clean up staging/.
-    root_sha, _ = write_v5_root_manifest(out_dir, manifest_fields, write_complete_marker=False)
+    root_sha = write_v5_root_manifest(out_dir, manifest_fields)
     _data_vol.commit()
     _data_vol.reload()
 
@@ -4022,8 +4014,7 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
                 if first_ex is not None and rendered_token_ids_digest(first_ex) in frozen_tokens:
                     continue
             blocked_content.add(cand.content_digest)
-            if cand.rendered_digest is not None:
-                blocked_rendered.add(cand.rendered_digest)
+            blocked_rendered.add(cand.rendered_digest)
             recs.append(cand.record)
         ext_atomic[cap_src] = recs
 
@@ -4150,7 +4141,6 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
     )
     loop_min = {src: min(r.label_len for r in recs) for src, recs in loop_pools.items() if recs}
     min_rec_lens = {src: min(r.label_len for r in recs) for src, recs in eligible_atomic.items() if recs}
-    cap_source_set = frozenset(V5_SOURCE_CAPABILITY_CLASS)
     ext_plan = plan_feasible_phase_quotas(
         "extension",
         preset.ext_targets,
@@ -4163,7 +4153,6 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
         min_class_fulfillment=0.50 if is_smoke else 0.80,
         closed_tool_loop_supply_by_source=loop_cap,
         min_record_len_by_source=min_rec_lens,
-        pre_multiplied_sources=cap_source_set,
         min_closed_tool_loop_len_by_source=loop_min,
     )
 
@@ -4179,7 +4168,6 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
         max_label_len=min(preset.ext_seq_len, 1024),
         per_len_cap=16 if is_smoke else 120,
         max_labels_by_source=ext_filler_caps,
-        dedup_group_sources=web_dedup_sources,
         group_by_parent_id_out=filler_grp_map,
     )
     atomic_budgets = {s: int(ext_plan.feasible_targets.get(s, 0)) for s in ext_atomic}
@@ -4282,7 +4270,7 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
             seq_len=preset.ext_seq_len,
             atomic_by_update=block_atomic,
             raw_stream=mixer,
-            filler_records=filler_pool,
+            filler_pool=filler_pool,
             byte_lengths=byte_lengths,
             tokenizer_sha256=tok_sha,
             byte_table_sha256=bt_sha,
@@ -4290,7 +4278,6 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
             provenance=f"v5_{preset.preset_name}_cooldown_v2_extension",
             deduplication="global_cluster_dedup+mmap_firewall_v1+frozen_eval_excl",
             previous_manifest_sha256=prev_sha,
-            eod_id=EOD_ID,
             pending_raw=pending_raw,
             on_commit=_on_commit,
             seen_atomic_parents=seen_atomic_parents,
@@ -4318,7 +4305,7 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
         close_fn = getattr(it, "close", None)
         if callable(close_fn):
             _ = close_fn()
-    _ = release_unused_filler(
+    release_unused_filler(
         filler_pool, blocked_content, blocked_groups=blocked_groups, group_by_parent_id=filler_grp_map
     )
 
@@ -4459,7 +4446,7 @@ def stage4_pack_cooldown_v2(  # noqa: PLR0912, PLR0914, PLR0915
 
     # 7. Write manifest WITHOUT COMPLETE.json, commit + reload, verify extension binaries,
     #    then publish COMPLETE.json LAST and remove staging/.
-    root_sha, _ = write_v5_root_manifest(out_dir, manifest_fields, write_complete_marker=False)
+    root_sha = write_v5_root_manifest(out_dir, manifest_fields)
     if root_sha == parent_root:
         raise RuntimeError("Cooldown V2 child manifest_root_sha256 collided with parent root")
     _data_vol.commit()

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
 
+from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import seed_all
 from aro.train.posttrain_eval import (
@@ -21,6 +22,9 @@ from aro.train.posttrain_eval import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from aro.inference import ActionBatch
     from aro.train.posttrain_eval import EvalDomain
 
 _GROUNDING_VARS: tuple[str, ...] = ("normal", "swapped", "missing", "reordered")
@@ -116,7 +120,7 @@ def test_evaluate_stage_exact_denominators_and_long_context() -> None:
     assert set(rep.long_context_corrupted_nll) == {8, 12}
 
     bad_panel = EvalPanel("bad", "dev", (), raw_windows=((1, 2),), raw_window_utf8_bytes=())
-    with pytest.raises(ValueError, match="raw_window_utf8_bytes"):
+    with pytest.raises(ValueError, match="shorter"):
         _ = evaluate_stage(model, bad_panel, _verifier, stage="sft", checkpoint_sha256="a" * 64)
     short_panel = EvalPanel("short", "dev", (), raw_windows=((1,),), raw_window_utf8_bytes=(2,))
     with pytest.raises(ValueError, match="at least 2 tokens"):
@@ -356,7 +360,7 @@ def test_paired_delta_and_promotion_success() -> None:  # noqa: PLR0914, PLR0915
     parent, base_good_sft = _passing_sft_pair(panel_kind="locked")
     good_sft = replace(base_good_sft, public_macro=0.595, raw_bpb=0.91)
     promo = promotion_report(
-        "sft", parent, good_sft, base=parent, reference_report=parent, n_resamples=10_000, seed=7
+        "sft", parent, good_sft, reference_report=parent, n_resamples=10_000, seed=7
     )
     assert promo.promote is True
     assert promo.confirmed_claim is True
@@ -365,11 +369,9 @@ def test_paired_delta_and_promotion_success() -> None:  # noqa: PLR0914, PLR0915
     assert promo.domain_deltas["grounding_answerable"].n_groups == 128
     assert promo.domain_deltas["tools"].n_groups == 128
     assert promo.primary_delta.delta == pytest.approx(1.0)
-    assert promo.cumulative_vs_base["chat"] == pytest.approx(1.0)
-    assert promo.cumulative_vs_base["raw_bpb_rel"] == pytest.approx((0.91 - 0.90) / 0.90)
 
     # Single-fault: omitting reference_report on SFT flips promote True -> False.
-    no_ref_promo = promotion_report("sft", parent, good_sft, base=parent, n_resamples=10_000, seed=7)
+    no_ref_promo = promotion_report("sft", parent, good_sft, n_resamples=10_000, seed=7)
     assert no_ref_promo.promote is False
     assert no_ref_promo.confirmed_claim is False
 
@@ -555,7 +557,7 @@ def test_promotion_rejection_and_mismatch_guards() -> None:
         _ = promotion_report("pref", no_ground, no_ground, n_resamples=200)
 
 
-def test_eval_edge_cases() -> None:  # noqa: PLR0914
+def test_eval_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0914, PLR0915
     """Subset/group mismatches, missing RL domains, optional metrics, locked quotas, and minimal eval panels."""
     parent = _make_report(
         "base",
@@ -668,19 +670,29 @@ def test_eval_edge_cases() -> None:  # noqa: PLR0914
                 chosen_ids=(0, 4, 5, 6, 7),
                 rejected_ids=(0, 4, 5, 8, 9),
             ),
-            EvalCase("t0", "g2", "tools", (0, 4, 5), max_new_tokens=6, stop_token_ids=tuple(range(64)), max_turns=3),
+            EvalCase("t0", "g2", "tools", (0, 4, 5), max_new_tokens=6, max_turns=3),
         ),
     )
 
-    def _tool_resp(_c: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[tuple[int, ...] | None, bool]:
+    def _tool_resp(_c: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[int, ...] | None:
         tool_turns_seen.append(turn_idx)
-        return ((10, 11), turn_idx >= 1)
+        return (10, 11) if turn_idx < 1 else None
 
     def _mixed_verify(c: EvalCase, g: tuple[int, ...]) -> VerificationVerdict:
         if c.domain == "tools":
             verified_tool_ids.append(g)
         return VerificationVerdict(passed=True, score=1.0, valid_stop=True)
 
+    # Decode one token per turn so the second tool turn is reached within the token budget.
+    real_sample = StaticInferenceSession.sample_actions
+
+    def _one_token_turns(
+        session: StaticInferenceSession, prompt_ids: Sequence[Sequence[int]], **kwargs: object
+    ) -> ActionBatch:
+        _ = kwargs
+        return real_sample(session, prompt_ids, max_new_tokens=1, temperature=0.0)
+
+    monkeypatch.setattr(StaticInferenceSession, "sample_actions", _one_token_turns)
     min_rep = evaluate_stage(
         model,
         mixed_panel,
@@ -733,16 +745,16 @@ def test_eval_short_preference_and_exhausted_tool_budget() -> None:  # noqa: PLR
 
     responder_calls: list[int] = []
 
-    def _record_resp(_c: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[tuple[int, ...] | None, bool]:
+    def _record_resp(_c: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[int, ...] | None:
         responder_calls.append(turn_idx)
-        return ((10,), False)
+        return (10,)
 
     short_tool = evaluate_stage(
         model,
         EvalPanel(
             "short_t",
             "dev",
-            (EvalCase("t1", "g1", "tools", (0, 4, 5), max_new_tokens=1, stop_token_ids=tuple(range(64)), max_turns=3),),
+            (EvalCase("t1", "g1", "tools", (0, 4, 5), max_new_tokens=1, max_turns=3),),
         ),
         _ok_verify,
         stage="sft",
@@ -1017,10 +1029,10 @@ def test_compiled_and_batched_multiturn_eval_parity() -> None:
     comp_out: dict[str, tuple[int, ...]] = {}
     lock = threading.Lock()
 
-    def _resp(case: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[tuple[int, ...] | None, bool]:
+    def _resp(case: EvalCase, _ids: tuple[int, ...], turn_idx: int) -> tuple[int, ...] | None:
         if turn_idx == 0 and case.case_id in {"t0", "t1", "p0"}:
-            return ((11, 12), False)
-        return (None, True)
+            return (11, 12)
+        return None
 
     def _ver_eager(case: EvalCase, gen_ids: tuple[int, ...]) -> VerificationVerdict:
         with lock:
@@ -1214,7 +1226,6 @@ def test_p1_9_sft_promotion_dev_completeness_math_levels_tools_chain_and_referen
         "sft",
         locked_parent,
         locked_v5_child,
-        base=locked_parent,
         reference_report=locked_v4_ref,
         n_resamples=10_000,
         seed=7,

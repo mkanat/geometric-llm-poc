@@ -175,7 +175,6 @@ type DatasetLoader = Callable[[SourceSpec], Iterable[Mapping[str, object]]]
 CPU_USD_PER_HOUR = 4 * 0.04716 + 16 * 0.007992
 VERIFIER_USD_PER_HOUR = 4 * 0.04716 + 3 * 0.007992
 MIN_PRODUCTION_UTILIZATION = 0.90
-DEFAULT_V5_FIREWALL_RELPATH = "scaling_v5/sota_v5_21b/b01/firewall_bin"
 DEFAULT_HF_CACHE_RELPATH = "posttrain/hf_cache"
 HF_CACHE_MAX_SHARDS: dict[str, int] = {
     # Tested Python now fills the imported code budget. Preserve deterministic shard order.
@@ -587,7 +586,6 @@ class PublicBenchmarkContaminationFilter:
     _prompt_entries: list[tuple[str, str, str, str, tuple[str, ...]]] = field(default_factory=list)
     _prompt_trigram_index: dict[tuple[str, str, str], list[int]] = field(default_factory=dict)
     _prompt_fallback_idxs: list[int] = field(default_factory=list)
-    _prompt_index_dirty: bool = False
     total_checked: int = 0
     total_rejected: int = 0
     rejected_by_task: dict[str, int] = field(default_factory=dict)
@@ -639,7 +637,6 @@ class PublicBenchmarkContaminationFilter:
             w_tuple = tuple(words)
             w_norm = " ".join(w_tuple)
             self._prompt_entries.append((task, item_id, norm, w_norm, w_tuple))
-            self._prompt_index_dirty = True
         if len(words) >= 5:
             ngrams = frozenset(tuple(words[i : i + 5]) for i in range(len(words) - 4))
             if len(ngrams) >= 3:
@@ -649,12 +646,8 @@ class PublicBenchmarkContaminationFilter:
                 for ng in ngrams:
                     self._ngram_index.setdefault(ng, []).append(doc_idx)
 
-    def _ensure_prompt_index(self) -> None:
+    def _build_prompt_index(self) -> None:
         """Build rarest-3-word-shingle inverted index over all indexed reference prompts for O(words) lookup."""
-        if not self._prompt_index_dirty:
-            return
-        self._prompt_trigram_index.clear()
-        self._prompt_fallback_idxs.clear()
         df: Counter[tuple[str, str, str]] = Counter()
         for _task, _item_id, _norm, _w_norm, w_tuple in self._prompt_entries:
             if len(w_tuple) >= 3:
@@ -670,7 +663,6 @@ class PublicBenchmarkContaminationFilter:
                 self._prompt_trigram_index.setdefault(rarest, []).append(p_idx)
             else:
                 self._prompt_fallback_idxs.append(p_idx)
-        self._prompt_index_dirty = False
 
     def _index_code(self, task: str, item_id: str, code: str) -> None:
         exact_fp, renamed_fp = _python_ast_fingerprints(code)
@@ -718,17 +710,10 @@ class PublicBenchmarkContaminationFilter:
                 self._index_text(task, item_id, setup)
 
     @classmethod
-    def from_cache_dir(
-        cls,
-        cache_dir: Path,
-        *,
-        tasks: Sequence[str] = POSTTRAIN_PUBLIC_TASKS,
-    ) -> PublicBenchmarkContaminationFilter:
+    def from_cache_dir(cls, cache_dir: Path) -> PublicBenchmarkContaminationFilter:
         """Load, revision/SHA-256 verify, and index ALL pinned public benchmark JSON files from `cache_dir`."""
-        if not tasks:
-            raise ValueError("PublicBenchmarkContaminationFilter requires at least one pinned benchmark task")
         filt = cls()
-        for task in tasks:
+        for task in POSTTRAIN_PUBLIC_TASKS:
             items, actual_sha = load_verified_posttrain_suite(cache_dir, task)
             filt.suite_meta[task] = {
                 "hf_revision": POSTTRAIN_BENCHMARK_SPECS_BY_TASK[task].hf_revision,
@@ -737,14 +722,11 @@ class PublicBenchmarkContaminationFilter:
             }
             for idx, item in enumerate(items):
                 filt._index_suite_item(task, idx, item)
-        filt._ensure_prompt_index()
+        filt._build_prompt_index()
         return filt
 
     def _match_prompt_substring(self, norm: str, words: Sequence[str]) -> tuple[str, str, str] | None:
         """Check word-boundary normalized substring containment using the rarest-3-word shingle index."""
-        if not self._prompt_entries:
-            return None
-        self._ensure_prompt_index()
         cand_padded: str | None = None
         if self._prompt_trigram_index and len(words) >= 3:
             for i in range(len(words) - 2):
@@ -867,9 +849,7 @@ class PublicBenchmarkContaminationFilter:
                     _collect_json_strings(tc.arguments, arg_strs)
                     for s in arg_strs:
                         yield s, True, ("def " in s or "```" in s)
-            elif t.role == "tool":
-                if t.content:
-                    yield t.content, True, ("def " in t.content or "```" in t.content)
+            else:
                 for tr in t.tool_responses:
                     resp_txt = (
                         tr.content
@@ -1286,7 +1266,6 @@ def _make_local_tools_pref_candidate(
         chosen,
         ChatTurn(role="assistant", content=wrong_json, think=chosen.think),
         source="local_verified_tools",
-        score_gap=4.0,
         tok=tok,
         max_slot_len=pref_slot_len,
     )
@@ -1311,7 +1290,6 @@ def _make_local_pref_candidate(  # noqa: PLR0914
             ChatTurn(role="assistant", content=f"```{c_lang}\n{c_gold}```"),
             ChatTurn(role="assistant", content=f"```{c_lang}\n{c_wrong}```"),
             source="local_verified_code",
-            score_gap=4.0,
             tok=tok,
             max_slot_len=pref_slot_len,
         )
@@ -1339,7 +1317,6 @@ def _make_local_pref_candidate(  # noqa: PLR0914
             chosen,
             ChatTurn(role="assistant", content=wrong_content, think=wrong_think),
             source="local_verified_math",
-            score_gap=4.0,
             tok=tok,
             max_slot_len=pref_slot_len,
         )
@@ -1381,7 +1358,6 @@ def _make_local_pref_candidate(  # noqa: PLR0914
         chosen,
         ChatTurn(role="assistant", content=wrong_json, think=wrong_think_g),
         source="local_verified_grounded",
-        score_gap=4.0,
         tok=tok,
         max_slot_len=pref_slot_len,
     )
@@ -2908,8 +2884,6 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     seen_sft_prompt_fps: set[str] | None = None,
     seen_pair_fps: set[str] | None = None,
     loader: DatasetLoader = _load_hf_stream,
-    ultrafeedback_share: float = 0.50,
-    orca_share: float = 0.25,
     seed: int = 42,
     shuffle_buffer_size: int = DEFAULT_HF_SHUFFLE_BUFFER,
     shortfalls_out: dict[str, int] | None = None,
@@ -3079,8 +3053,8 @@ def ingest_pinned_hf_sources(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     # Collect post-dedup packable preference survivors ONLY when `target_pref_pairs > 0`.
     if target_pref_pairs > 0:
         pref_targets: tuple[tuple[str, int], ...] = (
-            ("ultrafeedback", round(target_pref_pairs * ultrafeedback_share)),
-            ("orca_dpo", round(target_pref_pairs * orca_share)),
+            ("ultrafeedback", round(target_pref_pairs * 0.50)),
+            ("orca_dpo", round(target_pref_pairs * 0.25)),
         )
         for p_name, p_limit in pref_targets:
             if p_limit <= 0:
@@ -3509,7 +3483,6 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     preference_parent_dir: Path | None = None,
     require_firewall: bool = False,
     seed: int = 42,
-    local_seed_offset: int | None = None,
     local_count_per_domain: int | None = None,
     is_fixture: bool = False,
     include_long_buckets: bool | None = None,
@@ -3531,7 +3504,6 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     tok = load_verified_tokenizer(tokenizer_path)
     tok_sha = sha256_file(tokenizer_path)
     data_cfg_sha = data_cfg.canonical_sha256()
-    eff_local_seed_offset = data_cfg.local_seed_offset if local_seed_offset is None else local_seed_offset
     target_pairs_total = (
         pref_pairs
         if pref_pairs is not None
@@ -3679,7 +3651,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
     use_scored_sft = not is_fixture and hf_rows_per_source is None and (hf_loader is not None or not extra_rows)
 
-    local_seed = seed + eff_local_seed_offset
+    local_seed = seed + data_cfg.local_seed_offset
     seed_count_per_domain = (
         0
         if use_scored_sft and local_count_per_domain is None
@@ -3925,7 +3897,6 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         out_dir,
         pairs=all_pairs,
         tokenizer_sha256=tok_sha,
-        publish_complete=False,
         is_fixture=is_fixture,
     )
     all_rows.clear()
@@ -4058,7 +4029,7 @@ def build_posttrain_release(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     }
     _require_admission_receipt(staged, data_cfg, receipt)
     _ = atomic_write_json(out_dir / "build_receipt.json", receipt)
-    _ = publish_complete_marker(out_dir, verify=False)
+    _ = publish_complete_marker(out_dir)
     return staged, receipt
 
 

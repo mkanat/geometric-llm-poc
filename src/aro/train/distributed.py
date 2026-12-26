@@ -126,6 +126,7 @@ class CoalescedGradAllReducer:
         """Partition `params` into per-dtype buckets and allocate two reusable scratch buffers per dtype."""
         if bucket_bytes < 4:
             raise ValueError(f"bucket_bytes must be >= 4, got {bucket_bytes}")
+        self._params: tuple[torch.nn.Parameter, ...] = tuple(params)
         self._device: torch.device = device
         self._static_all_present: bool = static_all_present
         self._buckets: list[tuple[torch.dtype, int, list[tuple[int, int, int]]]] = []
@@ -213,12 +214,9 @@ class CoalescedGradAllReducer:
             _ = torch._foreach_copy_(dsts, srcs)  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
 
     @torch.no_grad()
-    def allreduce_sum_(  # noqa: PLR0912, PLR0914, PLR0915
-        self,
-        params: Sequence[torch.nn.Parameter],
-        ctx: DistributedContext,
-    ) -> None:
-        """Sum all parameter gradients across ranks in parameter dtype and write back in place."""
+    def allreduce_sum_(self, ctx: DistributedContext) -> None:  # noqa: PLR0912, PLR0914, PLR0915
+        """Sum the constructor's parameter gradients across ranks in parameter dtype and write back in place."""
+        params = self._params
         if not ctx.is_distributed or not params:
             return
         work_present: dist.Work | None = None
@@ -297,8 +295,6 @@ class CoalescedGradAllReducer:
 
 def assign_muon_param_owners(params: Sequence[Tensor], world_size: int) -> list[int]:
     """Deterministically assign whole 2D Muon matrices across ranks by NS5 GEMM FLOP cost."""
-    if world_size <= 1:
-        return [0] * len(params)
     items: list[tuple[int, int, int]] = []
     for idx, p in enumerate(params):
         h, w = int(p.shape[0]), int(p.shape[1])
@@ -395,8 +391,7 @@ class Zero1MuonSharder:
     @torch.no_grad()
     def all_gather_deltas_(self) -> None:
         """All-gather owner-computed BF16 Muon deltas across all ranks."""
-        if self._max_owner_numel > 0:
-            _ = dist.all_gather_into_tensor(self._recv_bf16, self._send_bf16)
+        _ = dist.all_gather_into_tensor(self._recv_bf16, self._send_bf16)
 
     @torch.no_grad()
     def apply_gathered_deltas_(self) -> None:

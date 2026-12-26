@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
@@ -21,18 +22,121 @@ from aro.data.scaling_corpus import (
     token_utf8_byte_lengths,
 )
 from aro.data.v5_packer import (
+    LengthIndexedFillerPool,
     PackableRecord,
+    ProportionalRawMixer,
+    _fill_raw_gap,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
     pack_v5_block,
     write_v5_blocks_manifest,
 )
 from aro.data.v5_recipe import (
     write_v5_capability_eval_panel,
+    write_v5_complete_marker,
     write_v5_raw_eval_split,
     write_v5_root_manifest,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
+
+    from numpy.typing import NDArray
+
+    from aro.data.v5_packer import PackedBlockResult
+
+
+def raw_mixer(records: Iterable[PackableRecord]) -> ProportionalRawMixer:
+    """Wrap raw test records in the production mixer, targeting each source's full supply."""
+    by_src: dict[str, list[PackableRecord]] = {}
+    for rec in records:
+        by_src.setdefault(rec.source, []).append(rec)
+    if not by_src:
+        return ProportionalRawMixer({"empty": 1}, {"empty": iter(())})
+    return ProportionalRawMixer(
+        {src: sum(r.label_len for r in recs) for src, recs in by_src.items()},
+        {src: iter(recs) for src, recs in by_src.items()},
+    )
+
+
+def filler_pool(records: Iterable[PackableRecord] | LengthIndexedFillerPool) -> LengthIndexedFillerPool:
+    """Return `records` as a production filler pool."""
+    return records if isinstance(records, LengthIndexedFillerPool) else LengthIndexedFillerPool(records)
+
+
+def pack_block(  # noqa: PLR0913
+    *,
+    root_dir: Path,
+    subdir: str,
+    block_id: int,
+    updates: int,
+    streams: int,
+    seq_len: int,
+    atomic_by_update: Mapping[int, Sequence[PackableRecord]],
+    raw_stream: Iterable[PackableRecord] | ProportionalRawMixer,
+    filler_records: Iterable[PackableRecord] | LengthIndexedFillerPool,
+    byte_lengths: NDArray[np.uint16],
+    tokenizer_sha256: str,
+    byte_table_sha256: str,
+    source_revision: str,
+    provenance: str,
+    deduplication: str,
+    previous_manifest_sha256: str | None = None,
+    pending_raw: deque[PackableRecord] | None = None,
+    on_commit: Callable[[PackableRecord], None] | None = None,
+    seen_atomic_parents: set[tuple[str, str]] | None = None,
+) -> PackedBlockResult:
+    """Call `pack_v5_block` with production input types built from plain test records."""
+    mixer = raw_stream if isinstance(raw_stream, ProportionalRawMixer) else raw_mixer(raw_stream)
+    return pack_v5_block(
+        root_dir=root_dir,
+        subdir=subdir,
+        block_id=block_id,
+        updates=updates,
+        streams=streams,
+        seq_len=seq_len,
+        atomic_by_update=atomic_by_update,
+        raw_stream=mixer,
+        filler_pool=filler_pool(filler_records),
+        byte_lengths=byte_lengths,
+        tokenizer_sha256=tokenizer_sha256,
+        byte_table_sha256=byte_table_sha256,
+        source_revision=source_revision,
+        provenance=provenance,
+        deduplication=deduplication,
+        previous_manifest_sha256=previous_manifest_sha256,
+        pending_raw=deque() if pending_raw is None else pending_raw,
+        on_commit=mixer.record_committed if on_commit is None else on_commit,
+        seen_atomic_parents=set() if seen_atomic_parents is None else seen_atomic_parents,
+    )
+
+
+def fill_gap(  # noqa: PLR0913, PLR0917
+    buf: NDArray[np.uint16],
+    pos: int,
+    gap: int,
+    deferred: deque[PackableRecord],
+    raw: Iterable[PackableRecord] | ProportionalRawMixer | None,
+    pool: LengthIndexedFillerPool,
+    targets_by_source: dict[str, int],
+    *,
+    seq_len: int,
+    on_commit: Callable[[PackableRecord], None] | None = None,
+) -> tuple[int, int]:
+    """Call `_fill_raw_gap` for one gap starting at `pos` with production input types."""
+    mixer = raw if isinstance(raw, ProportionalRawMixer) else raw_mixer(raw or ())
+    return _fill_raw_gap(
+        buf,
+        pos,
+        gap,
+        deferred,
+        mixer,
+        pool,
+        targets_by_source,
+        seq_len=seq_len,
+        on_commit=mixer.record_committed if on_commit is None else on_commit,
+        update_source_targets=[{} for _ in range(gap // seq_len + 1)],
+        stream_start=pos,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +179,8 @@ def write_tiny_corpus(
     return corpus
 
 
-def _train_tiny_v5_tokenizer(vocab_size: int) -> Tokenizer:
+def train_tiny_v5_tokenizer(vocab_size: int) -> Tokenizer:
+    """Train a tokenizer with the v5 pre-tokenizer and special tokens on a few seed lines."""
     if vocab_size < len(V5_SPECIAL_TOKENS) + 16:
         raise ValueError(f"vocab_size must be >= {len(V5_SPECIAL_TOKENS) + 16}, got {vocab_size}")
     tok = Tokenizer(models.BPE())
@@ -130,7 +235,7 @@ def write_tiny_v5_corpus(  # noqa: PLR0913, PLR0914
         )
 
     corpus_dir.mkdir(parents=True, exist_ok=True)
-    tok = _train_tiny_v5_tokenizer(vocab_size)
+    tok = train_tiny_v5_tokenizer(vocab_size)
     actual_vocab = int(tok.get_vocab_size())
     tok_path = corpus_dir / "tokenizer.json"
     tok.save(str(tok_path))
@@ -138,7 +243,7 @@ def write_tiny_v5_corpus(  # noqa: PLR0913, PLR0914
 
     special_count = len(V5_SPECIAL_TOKENS)
     blens = np.asarray(
-        token_utf8_byte_lengths(tok, special_ids=set(range(special_count))),
+        token_utf8_byte_lengths(tok),
         dtype="<u2",
     )
     bt_path = corpus_dir / "token_byte_lengths.bin"
@@ -164,7 +269,7 @@ def write_tiny_v5_corpus(  # noqa: PLR0913, PLR0914
             )
             for i in range(n_docs)
         ]
-        blk = pack_v5_block(
+        blk = pack_block(
             root_dir=corpus_dir,
             subdir=subdir,
             block_id=0,
@@ -252,5 +357,5 @@ def write_tiny_v5_corpus(  # noqa: PLR0913, PLR0914
             corpus_dir / "eval" / "final_capability.jsonl", [("magpie", "p1", cap_rec)]
         )
 
-    _ = write_v5_root_manifest(corpus_dir, manifest_fields, write_complete_marker=True)
+    _ = write_v5_complete_marker(corpus_dir, manifest_fields, write_v5_root_manifest(corpus_dir, manifest_fields))
     return corpus_dir

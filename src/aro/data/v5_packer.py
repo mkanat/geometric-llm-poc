@@ -142,32 +142,29 @@ def verify_atomic_block_invariants(
     streams: int,
     seq_len: int,
     placements: Sequence[AtomicPlacement],
-    eod_id: int = EOD_ID,
 ) -> None:
     """Assert every v5 shard and atomic placement invariant on the materialized uint16 array."""
     expected_targets = updates * streams * seq_len
     if len(block_ids) != expected_targets + 1:
         raise ValueError(f"Expected {expected_targets + 1} stored IDs, got {len(block_ids)}")
     view = memoryview(np.ascontiguousarray(block_ids, dtype="<u2")).cast("B").cast("H")
-    if view[0] != eod_id:
-        raise ValueError(f"Block must start with EOD seed {eod_id}, got {view[0]}")
-    if view[-1] != eod_id:
-        raise ValueError(f"Block must end on real EOD {eod_id}, got {view[-1]}")
+    if view[0] != EOD_ID:
+        raise ValueError(f"Block must start with EOD seed {EOD_ID}, got {view[0]}")
     stride = updates * seq_len
     for s in range(streams):
         stream_end = (s + 1) * stride
-        if view[stream_end] != eod_id:
-            raise ValueError(f"Stream {s} must end on EOD {eod_id} at index {stream_end}")
+        if view[stream_end] != EOD_ID:
+            raise ValueError(f"Stream {s} must end on EOD {EOD_ID} at index {stream_end}")
     for pl in placements:
         p = pl.global_label_pos
         d = pl.label_len
         if p < 1 or p + d - 1 > expected_targets:
             raise ValueError(f"Placement {pl} out of block bounds")
-        if view[p - 1] != eod_id:
+        if view[p - 1] != EOD_ID:
             raise ValueError(
                 f"Placement {pl} not preceded by EOD at index {p - 1} (got {view[p - 1]})"
             )
-        if view[p + d - 1] != eod_id:
+        if view[p + d - 1] != EOD_ID:
             raise ValueError(
                 f"Placement {pl} does not end on EOD at index {p + d - 1} "
                 + f"(got {view[p + d - 1]})"
@@ -193,10 +190,6 @@ class LengthIndexedFillerPool:
 
     def add(self, rec: PackableRecord) -> None:
         """Add one non-atomic raw record to its exact label-length bucket."""
-        if rec.atomic:
-            raise ValueError("Filler pool must contain raw non-atomic documents only")
-        if rec.label_len <= 1:
-            return
         self._by_len.setdefault(rec.label_len, deque()).append(rec)
         self.total_docs += 1
 
@@ -204,12 +197,6 @@ class LengthIndexedFillerPool:
         """Add multiple non-atomic raw records to the pool."""
         for rec in records:
             self.add(rec)
-
-    def release(self, records: Sequence[PackableRecord]) -> None:
-        """Return previously reserved records to the front of their buckets on rollback."""
-        for rec in reversed(records):
-            self._by_len.setdefault(rec.label_len, deque()).appendleft(rec)
-            self.total_docs += 1
 
     def available_lengths(self) -> list[int]:
         """Return sorted lengths with at least one remaining real raw document."""
@@ -332,14 +319,9 @@ class ProportionalRawMixer:
         *,
         allow_exhaustion_tolerance: float = 0.02,
     ) -> None:
-        self.target_by_source: dict[str, int] = {
-            k: int(v) for k, v in target_by_source.items() if int(v) > 0
-        }
+        self.target_by_source: dict[str, int] = {k: v for k, v in target_by_source.items() if v > 0}
         if not self.target_by_source:
             raise ValueError("ProportionalRawMixer requires at least one positive source target")
-        missing = [k for k in self.target_by_source if k not in iterators]
-        if missing:
-            raise ValueError(f"ProportionalRawMixer missing iterators for sources: {missing}")
         self._iterators: dict[str, Iterator[PackableRecord]] = dict(iterators)
         self._buf: dict[str, list[PackableRecord]] = {k: [] for k in self.target_by_source}
         self._iter_done: set[str] = set()
@@ -347,7 +329,7 @@ class ProportionalRawMixer:
         self.committed_by_source: dict[str, int] = dict.fromkeys(self.target_by_source, 0)
         self.filler_committed_by_source: dict[str, int] = {}
         self._in_flight_by_source: dict[str, int] = dict.fromkeys(self.target_by_source, 0)
-        self._in_flight_records: dict[int, tuple[str, int]] = {}
+        self._in_flight_ids: set[int] = set()
         self._exhausted: set[str] = set()
         self.allow_exhaustion_tolerance = allow_exhaustion_tolerance
 
@@ -355,11 +337,10 @@ class ProportionalRawMixer:
         """Charge an actually written raw or filler record by exact document identity."""
         if rec.atomic:
             return
-        in_flight = self._in_flight_records.pop(id(rec), None)
-        if in_flight is not None:
-            orig_src, orig_len = in_flight
-            self._in_flight_by_source[orig_src] = max(0, self._in_flight_by_source[orig_src] - orig_len)
-            self.committed_by_source[orig_src] += rec.label_len
+        if id(rec) in self._in_flight_ids:
+            self._in_flight_ids.remove(id(rec))
+            self._in_flight_by_source[rec.source] -= rec.label_len
+            self.committed_by_source[rec.source] += rec.label_len
             return
         # Filler record (not yielded as an in-flight raw doc): track separately without touching in-flight.
         self.filler_committed_by_source[rec.source] = (
@@ -370,10 +351,9 @@ class ProportionalRawMixer:
 
     def release_unconsumed(self, rec: PackableRecord) -> None:
         """Release a previously yielded in-flight raw record that was NOT committed to a block."""
-        in_flight = self._in_flight_records.pop(id(rec), None)
-        if in_flight is not None:
-            orig_src, orig_len = in_flight
-            self._in_flight_by_source[orig_src] = max(0, self._in_flight_by_source[orig_src] - orig_len)
+        if id(rec) in self._in_flight_ids:
+            self._in_flight_ids.remove(id(rec))
+            self._in_flight_by_source[rec.source] -= rec.label_len
 
     def verify_final_exhaustion(self) -> None:
         """Enforce exhaustion tolerance after all in-flight records are committed or released."""
@@ -403,7 +383,7 @@ class ProportionalRawMixer:
         if not self._buf[src] and src in self._iter_done:
             self._exhausted.add(src)
         self._in_flight_by_source[src] += rec.label_len
-        self._in_flight_records[id(rec)] = (src, rec.label_len)
+        self._in_flight_ids.add(id(rec))
         return rec
 
     def _priority_key(self, src: str) -> tuple[int, float, int, str]:
@@ -445,30 +425,15 @@ class ProportionalRawMixer:
             if not exhausted_any:
                 return None
 
-    def __iter__(self) -> Iterator[PackableRecord]:
-        return self
-
-    def __next__(self) -> PackableRecord:
-        while True:
-            active = [k for k in self.target_by_source if k not in self._exhausted]
-            if not active:
-                raise StopIteration
-            best = min(active, key=self._priority_key)
-            if not self._buf[best] and self._pull_into_buf(best) is None:
-                continue
-            return self._take_buffered(best, 0)
-
 
 def _record_update_source_span(
-    update_source_targets: list[dict[str, int]] | None,
+    update_source_targets: list[dict[str, int]],
     stream_start: int,
     pos: int,
     label_len: int,
     seq_len: int,
     source: str,
 ) -> None:
-    if update_source_targets is None:
-        return
     rel_start = pos - stream_start
     rel_end = rel_start + label_len
     u_first = rel_start // seq_len
@@ -488,24 +453,18 @@ def _append_record(  # noqa: PLR0913
     rec: PackableRecord,
     targets_by_source: dict[str, int],
     *,
-    eod_id: int = EOD_ID,
-    on_commit: Callable[[PackableRecord], None] | None = None,
-    update_source_targets: list[dict[str, int]] | None = None,
-    stream_start: int = 1,
-    seq_len: int = 1,
+    on_commit: Callable[[PackableRecord], None],
+    update_source_targets: list[dict[str, int]],
+    stream_start: int,
+    seq_len: int,
 ) -> int:
-    body = rec.body_ids
-    n_body = len(body)
+    n_body = len(rec.body_ids)
     label_len = n_body + 1
-    if isinstance(body, np.ndarray):
-        buf[pos : pos + n_body] = body
-    else:
-        buf[pos : pos + n_body] = np.asarray(body, dtype="<u2")
-    buf[pos + n_body] = eod_id
+    buf[pos : pos + n_body] = rec.body_ids
+    buf[pos + n_body] = EOD_ID
     targets_by_source[rec.source] = targets_by_source.get(rec.source, 0) + label_len
     _record_update_source_span(update_source_targets, stream_start, pos, label_len, seq_len, rec.source)
-    if on_commit is not None:
-        on_commit(rec)
+    on_commit(rec)
     return pos + label_len
 
 
@@ -590,16 +549,14 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     pos: int,
     gap: int,
     raw_iter: deque[PackableRecord],
-    raw_stream: Iterator[PackableRecord] | None,
-    raw_exhausted: list[bool],
+    raw_stream: ProportionalRawMixer,
     filler_pool: LengthIndexedFillerPool,
     targets_by_source: dict[str, int],
     *,
     seq_len: int,
-    eod_id: int = EOD_ID,
-    on_commit: Callable[[PackableRecord], None] | None = None,
-    update_source_targets: list[dict[str, int]] | None = None,
-    stream_start: int = 1,
+    on_commit: Callable[[PackableRecord], None],
+    update_source_targets: list[dict[str, int]],
+    stream_start: int,
 ) -> tuple[int, int]:
     """Fill an exact `gap`-label raw span with zero truncation, returning `(new_pos, docs_written)`.
 
@@ -619,7 +576,6 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             pos,
             rec,
             targets_by_source,
-            eod_id=eod_id,
             on_commit=on_commit,
             update_source_targets=update_source_targets,
             stream_start=stream_start,
@@ -628,20 +584,8 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         rem -= rec.label_len
         docs_written += 1
 
-    def _pull_fresh() -> PackableRecord | None:
-        if raw_stream is not None and not raw_exhausted[0]:
-            nxt = next(raw_stream, None)
-            if nxt is None:
-                raw_exhausted[0] = True
-                return None
-            if nxt.atomic:
-                raise ValueError("Raw stream yielded an atomic structured record")
-            return nxt
-        return None
-
     close_margin = min(seq_len, 512) if filler_pool.total_docs > 0 else seq_len
     tail_threshold = min(2 * seq_len, 1_024) if filler_pool.total_docs > 0 else 2 * seq_len
-    max_oversized = 8 if filler_pool.total_docs > 0 else 32
 
     # 1a. Drain deferred raw records largest-fitting-first while `rem > tail_threshold` so
     #     deferred long documents (e.g. PG-19) are placed before smaller docs fragment the gap.
@@ -649,8 +593,6 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         best_i = -1
         best_len = -1
         for i, rec in enumerate(raw_iter):
-            if rec.atomic:
-                raise ValueError("Raw stream yielded an atomic structured record")
             if rec.label_len == rem:
                 best_i = i
                 best_len = rec.label_len
@@ -665,31 +607,11 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         _write_one(rec)
 
     # 1b. Pull directly from fresh `raw_stream` (NEVER spinning on deferred oversized records).
-    if isinstance(raw_stream, ProportionalRawMixer):
-        while rem > tail_threshold:
-            rec = raw_stream.next_fitting(rem - close_margin, exact_rem=rem)
-            if rec is None:
-                break
-            _write_one(rec)
-    else:
-        consecutive_oversized = 0
-        while rem > tail_threshold:
-            if filler_pool.total_docs > 0 and len(raw_iter) >= 16 and consecutive_oversized >= 4:
-                break
-            rec = _pull_fresh()
-            if rec is None:
-                break
-            if rec.label_len <= rem - close_margin:
-                _write_one(rec)
-                consecutive_oversized = 0
-            elif rec.label_len == rem:
-                _write_one(rec)
-                break
-            else:
-                raw_iter.append(rec)
-                consecutive_oversized += 1
-                if consecutive_oversized >= max_oversized:
-                    break
+    while rem > tail_threshold:
+        rec = raw_stream.next_fitting(rem - close_margin, exact_rem=rem)
+        if rec is None:
+            break
+        _write_one(rec)
 
     # 2. If `rem` is still large (e.g. raw stream exhausted), greedily shrink using filler docs
     #    drawn from the deepest buckets so no length bucket is starved of exact-close candidates.
@@ -719,11 +641,7 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         for wave_target_fit in wave_targets:
             fitting_count = sum(1 for r in raw_iter if r.label_len <= rem)
             while fitting_count < wave_target_fit and fresh_pulled < max_fresh_pulls:
-                nxt = (
-                    raw_stream.next_fitting(rem, exact_rem=rem)
-                    if isinstance(raw_stream, ProportionalRawMixer)
-                    else _pull_fresh()
-                )
+                nxt = raw_stream.next_fitting(rem, exact_rem=rem)
                 if nxt is None:
                     break
                 raw_iter.append(nxt)
@@ -736,7 +654,7 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             # Scan newest-first and oldest-first windows so newly pulled fitting docs are ALWAYS tested!
             all_fit_idxs = [i for i, r in enumerate(all_pending) if r.label_len <= rem]
             if not all_fit_idxs:
-                if raw_exhausted[0] or fresh_pulled >= max_fresh_pulls:
+                if fresh_pulled >= max_fresh_pulls:
                     break
                 continue
             # Check direct single-record exact match across ALL fitting candidates first (O(N)).
@@ -767,7 +685,7 @@ def _fill_raw_gap(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 for rec in picked:
                     _write_one(rec)
                 break
-            if raw_exhausted[0] or fresh_pulled >= max_fresh_pulls:
+            if fresh_pulled >= max_fresh_pulls:
                 break
 
     # 4. Exact close of the remaining `rem` labels using real filler documents.
@@ -788,19 +706,18 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     streams: int,
     seq_len: int,
     atomic_by_update: Mapping[int, Sequence[PackableRecord]],
-    raw_stream: Iterable[PackableRecord],
-    filler_records: Iterable[PackableRecord] | LengthIndexedFillerPool,
+    raw_stream: ProportionalRawMixer,
+    filler_pool: LengthIndexedFillerPool,
     byte_lengths: NDArray[np.uint16],
     tokenizer_sha256: str,
     byte_table_sha256: str,
     source_revision: str,
     provenance: str,
     deduplication: str,
-    previous_manifest_sha256: str | None = None,
-    eod_id: int = EOD_ID,
-    pending_raw: deque[PackableRecord] | None = None,
-    on_commit: Callable[[PackableRecord], None] | None = None,
-    seen_atomic_parents: set[tuple[str, str]] | None = None,
+    previous_manifest_sha256: str | None,
+    pending_raw: deque[PackableRecord],
+    on_commit: Callable[[PackableRecord], None],
+    seen_atomic_parents: set[tuple[str, str]],
 ) -> PackedBlockResult:
     """Pack one exact v5 `StridedBlockReader` shard with atomic structured placement.
 
@@ -811,11 +728,6 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     """
     if updates <= 0 or streams <= 0 or seq_len <= 0:
         raise ValueError("updates, streams, and seq_len must be positive")
-    filler_pool = (
-        filler_records
-        if isinstance(filler_records, LengthIndexedFillerPool)
-        else LengthIndexedFillerPool(filler_records)
-    )
 
     # 1. Bin-pack atomic records per update into `seq_len`-bounded bundles so short structured
     #    records share streams tightly, leaving the remaining streams uninterrupted for long raw docs.
@@ -864,7 +776,6 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     last_partial_update: list[int] = [-2 for _ in range(streams)]
     reserved_between: dict[tuple[int, int], list[PackableRecord]] = {}
     reserved_tail: dict[int, list[PackableRecord]] = {}
-    all_reserved: list[PackableRecord] = []
     # When bundles exceed stream count, pack them into the tight 2x non-adjacent lane bound
     # (`<= streams // 2`) so the remaining streams stay uninterrupted for long raw docs.
     total_bundles = sum(len(b) for b in bundled_by_update.values())
@@ -880,100 +791,87 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     overflow_streams = tuple(range(pref_streams, streams))
     rr_cursor = 0
 
-    try:
-        for u_idx, bundles in bundled_by_update.items():
-            for bundle in bundles:
-                bundle_len = sum(r.label_len for r in bundle)
-                is_last_update = u_idx == updates - 1
-                tail_gap = seq_len - bundle_len
-                tail_closers: list[PackableRecord] | None = None
-                if is_last_update and tail_gap > 0:
-                    tail_closers = filler_pool.reserve_exact(tail_gap)
-                    if tail_closers is None:
-                        raise RuntimeError(
-                            f"Last-update partial atomic record {bundle[0].parent_id} (tail_gap={tail_gap}) "
-                            + "cannot be closed cleanly by filler pool; schedule on an earlier update"
-                        )
-                    all_reserved.extend(tail_closers)
-
-                pref_order = [
-                    (rr_cursor + offset) % pref_streams for offset in range(pref_streams)
-                ]
-                lane_groups = (
-                    (pref_order, list(overflow_streams))
-                    if total_bundles > streams
-                    else (pref_order + list(overflow_streams),)
-                )
-                chosen_s: int | None = None
-                for lane_group in lane_groups:
-                    for s in lane_group:
-                        if u_idx in stream_reservations[s]:
-                            continue
-                        if last_partial_update[s] == u_idx - 1:
-                            continue
-                        chosen_s = s
-                        break
-                    if chosen_s is not None:
-                        break
-                    # Fallback: prefer adjacent slot with smallest filler gap inside this lane group.
-                    adj_cands: list[tuple[int, int, int]] = []
-                    for order_i, s in enumerate(lane_group):
-                        if u_idx in stream_reservations[s]:
-                            continue
-                        prev_bundle = stream_reservations[s].get(u_idx - 1)
-                        adj_g = (
-                            (seq_len - sum(r.label_len for r in prev_bundle))
-                            if prev_bundle is not None
-                            else 0
-                        )
-                        adj_cands.append((adj_g, order_i, s))
-                    adj_cands.sort()
-                    for adj_gap, _, s in adj_cands:
-                        if 0 < adj_gap <= 1_024:
-                            closers = filler_pool.reserve_exact(adj_gap)
-                            if closers is None:
-                                continue
-                            reserved_between[(s, u_idx)] = closers
-                            all_reserved.extend(closers)
-                        elif adj_gap > 1_024 and not filler_pool.can_exact_fill(adj_gap):
-                            continue
-                        chosen_s = s
-                        break
-                    if chosen_s is not None:
-                        break
-                if chosen_s is None:
+    for u_idx, bundles in bundled_by_update.items():
+        for bundle in bundles:
+            bundle_len = sum(r.label_len for r in bundle)
+            is_last_update = u_idx == updates - 1
+            tail_gap = seq_len - bundle_len
+            tail_closers: list[PackableRecord] | None = None
+            if is_last_update and tail_gap > 0:
+                tail_closers = filler_pool.reserve_exact(tail_gap)
+                if tail_closers is None:
                     raise RuntimeError(
-                        f"Unable to place atomic record {bundle[0].parent_id} at update {u_idx} without gap conflict"
+                        f"Last-update partial atomic record {bundle[0].parent_id} (tail_gap={tail_gap}) "
+                        + "cannot be closed cleanly by filler pool; schedule on an earlier update"
                     )
-                if chosen_s < pref_streams:
-                    rr_cursor = (chosen_s + 1) % pref_streams
-                stream_reservations[chosen_s][u_idx] = bundle
-                if tail_closers is not None:
-                    reserved_tail[chosen_s] = tail_closers
-                if bundle_len < seq_len:
-                    last_partial_update[chosen_s] = u_idx
-    except Exception:
-        if all_reserved:
-            filler_pool.release(all_reserved)
-        raise
+
+            pref_order = [
+                (rr_cursor + offset) % pref_streams for offset in range(pref_streams)
+            ]
+            lane_groups = (
+                (pref_order, list(overflow_streams))
+                if total_bundles > streams
+                else (pref_order + list(overflow_streams),)
+            )
+            chosen_s: int | None = None
+            for lane_group in lane_groups:
+                for s in lane_group:
+                    if u_idx in stream_reservations[s]:
+                        continue
+                    if last_partial_update[s] == u_idx - 1:
+                        continue
+                    chosen_s = s
+                    break
+                if chosen_s is not None:
+                    break
+                # Fallback: prefer adjacent slot with smallest filler gap inside this lane group.
+                adj_cands: list[tuple[int, int, int]] = []
+                for order_i, s in enumerate(lane_group):
+                    if u_idx in stream_reservations[s]:
+                        continue
+                    prev_bundle = stream_reservations[s].get(u_idx - 1)
+                    adj_g = (
+                        (seq_len - sum(r.label_len for r in prev_bundle))
+                        if prev_bundle is not None
+                        else 0
+                    )
+                    adj_cands.append((adj_g, order_i, s))
+                adj_cands.sort()
+                for adj_gap, _, s in adj_cands:
+                    if 0 < adj_gap <= 1_024:
+                        closers = filler_pool.reserve_exact(adj_gap)
+                        if closers is None:
+                            continue
+                        reserved_between[(s, u_idx)] = closers
+                    elif adj_gap > 1_024 and not filler_pool.can_exact_fill(adj_gap):
+                        continue
+                    chosen_s = s
+                    break
+                if chosen_s is not None:
+                    break
+            if chosen_s is None:
+                raise RuntimeError(
+                    f"Unable to place atomic record {bundle[0].parent_id} at update {u_idx} without gap conflict"
+                )
+            if chosen_s < pref_streams:
+                rr_cursor = (chosen_s + 1) % pref_streams
+            stream_reservations[chosen_s][u_idx] = bundle
+            if tail_closers is not None:
+                reserved_tail[chosen_s] = tail_closers
+            if bundle_len < seq_len:
+                last_partial_update[chosen_s] = u_idx
 
     # 2. Transpose into disk order `(stream, update, offset)` with unscored seed `0` at index 0.
     scored_targets = updates * streams * seq_len
     stored_ids = scored_targets + 1
     buf: NDArray[np.uint16] = np.empty(stored_ids, dtype="<u2")
-    buf[0] = eod_id
+    buf[0] = EOD_ID
     targets_by_source: dict[str, int] = {}
     update_source_targets: list[dict[str, int]] = [{} for _ in range(updates)]
     placements: list[AtomicPlacement] = []
-    raw_iter_obj = iter(raw_stream)
-    raw_buf: deque[PackableRecord] = pending_raw if pending_raw is not None else deque()
-    raw_exhausted = [False]
     stride = updates * seq_len
     total_docs = 0
     replay_targets = 0
-    local_seen_parents: set[tuple[str, str]] = (
-        seen_atomic_parents if seen_atomic_parents is not None else set()
-    )
 
     for s in range(streams):
         stream_start = 1 + s * stride
@@ -991,7 +889,6 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                             pos,
                             frec,
                             targets_by_source,
-                            eod_id=eod_id,
                             on_commit=on_commit,
                             update_source_targets=update_source_targets,
                             stream_start=stream_start,
@@ -1003,13 +900,11 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         buf,
                         pos,
                         gap,
-                        raw_buf,
-                        raw_iter_obj,
-                        raw_exhausted,
+                        pending_raw,
+                        raw_stream,
                         filler_pool,
                         targets_by_source,
                         seq_len=seq_len,
-                        eod_id=eod_id,
                         on_commit=on_commit,
                         update_source_targets=update_source_targets,
                         stream_start=stream_start,
@@ -1035,7 +930,6 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     pos,
                     rec,
                     targets_by_source,
-                    eod_id=eod_id,
                     on_commit=on_commit,
                     update_source_targets=update_source_targets,
                     stream_start=stream_start,
@@ -1053,7 +947,6 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         pos,
                         frec,
                         targets_by_source,
-                        eod_id=eod_id,
                         on_commit=on_commit,
                         update_source_targets=update_source_targets,
                         stream_start=stream_start,
@@ -1065,13 +958,11 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     buf,
                     pos,
                     tail_gap,
-                    raw_buf,
-                    raw_iter_obj,
-                    raw_exhausted,
+                    pending_raw,
+                    raw_stream,
                     filler_pool,
                     targets_by_source,
                     seq_len=seq_len,
-                    eod_id=eod_id,
                     on_commit=on_commit,
                     update_source_targets=update_source_targets,
                     stream_start=stream_start,
@@ -1084,11 +975,11 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     replay_by_u = [0] * updates
     for pl in sorted(placements, key=lambda p: (p.update_idx, p.stream_idx)):
         parent_key = (pl.source, pl.parent_id)
-        if parent_key in local_seen_parents:
+        if parent_key in seen_atomic_parents:
             replay_by_u[pl.update_idx] += pl.label_len
             replay_targets += pl.label_len
         else:
-            local_seen_parents.add(parent_key)
+            seen_atomic_parents.add(parent_key)
 
     # 3. Verify and materialize binary shard.
     rel = f"{subdir}/train-{block_id:05d}.bin"
@@ -1098,7 +989,6 @@ def pack_v5_block(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         streams=streams,
         seq_len=seq_len,
         placements=placements,
-        eod_id=eod_id,
     )
     (root_dir / subdir).mkdir(parents=True, exist_ok=True)
     out_path = root_dir / rel
@@ -1274,10 +1164,7 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
                 f"No safe non-boundary update available for partial atomic record {rec.parent_id} "
                 + f"(total_updates={total_updates}, updates_per_block={updates_per_block})"
             )
-        if lo >= n_c:
-            return None
-        avail_span = n_c - lo
-        start = lo + max(0, min(avail_span - 1, ideal_offset))
+        start = lo + ideal_offset
         pos = free.find(start)
         if pos >= n_c:
             pos = free.find(lo)
@@ -1300,13 +1187,9 @@ def schedule_atomic_updates_with_report(  # noqa: PLR0912, PLR0913, PLR0914, PLR
         if not recs:
             continue
         max_uses = 1 if max_uses_by_source is None else max_uses_by_source.get(src, 1)
-        if max_uses not in {1, 2}:
-            raise ValueError(f"max_uses for {src} must be 1 or 2, got {max_uses}")
         if budget_by_source is not None:
             # Absent or zero budget means ZERO placements (NEVER unrestricted!).
             src_budget: int | None = int(budget_by_source.get(src, 0))
-            if src_budget < 0:
-                raise ValueError(f"Negative atomic budget {src_budget} for source {src!r}")
             if src_budget == 0:
                 continue
         else:
@@ -1469,8 +1352,6 @@ def compute_schedulable_atomic_capacity(
     When `joint=True`, all sources compete simultaneously for the phase's shared `(update, stream)`
     slots under `budget_by_source` (if provided).
     """
-    if not records_by_source:
-        return {}
     if joint:
         ledger_copy = dict(global_parent_uses) if global_parent_uses is not None else None
         _sched, rep = schedule_atomic_updates_with_report(
@@ -1490,15 +1371,7 @@ def compute_schedulable_atomic_capacity(
     out: dict[str, int] = {}
     for src in sorted(records_by_source.keys()):
         recs = records_by_source[src]
-        if not recs:
-            out[src] = 0
-            continue
         ledger_copy = dict(global_parent_uses) if global_parent_uses is not None else None
-        max_map = (
-            {src: max_uses_by_source[src]}
-            if max_uses_by_source is not None and src in max_uses_by_source
-            else None
-        )
         src_bud = (
             {src: budget_by_source[src]}
             if budget_by_source is not None and src in budget_by_source
@@ -1511,7 +1384,7 @@ def compute_schedulable_atomic_capacity(
             updates_per_block=updates_per_block,
             seq_len=seq_len,
             budget_by_source=src_bud,
-            max_uses_by_source=max_map,
+            max_uses_by_source=max_uses_by_source,
             global_parent_uses=ledger_copy,
             seed=seed,
             saturate_on_overflow=True,

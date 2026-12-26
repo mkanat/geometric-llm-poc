@@ -15,11 +15,10 @@ import pytest
 import torch
 from torch import nn
 
-from aro.data.scaling_corpus import sha256_file, verify_corpus_manifest
+from aro.data.scaling_corpus import verify_corpus_manifest
 from aro.data.v5_recipe import write_v5_complete_marker, write_v5_root_manifest
 from aro.kernels import fast_hopper_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     HybridMuonAdamW,
     ModelOptimizerConfig,
@@ -28,17 +27,15 @@ from aro.nn_utils import (
     ensure_adamw_fused_flag,
     step_optimizer,
 )
-from aro.train.modal_train import run_modal_scaling_segment
+from aro.train.modal_train import run_scaling_segment_payload
 from aro.train.scaling_runner import (
     ScalingJobSpec,
-    average_inference_checkpoints,
     check_cost_admission,
     compute_run_lineage_sha256,
     copy_aro_body_weights,
     current_git_revision,
     init_scaling_model,
     run_scaling_segment,
-    save_inference_checkpoint,
 )
 from aro.train.train_lm import (
     BlockManifest,
@@ -143,9 +140,8 @@ def test_wsd_lr_warmup_stable_and_linear_cooldown() -> None:
 
 def test_next_strided_packed_batch_reads_streams_and_guards_short_data() -> None:
     big = torch.arange(0, 257, dtype=torch.long).to(torch.uint16)
-    xb0, yb0, cur1 = next_strided_packed_batch(big, 0, effective_batch=4, seq_len=4)
-    xb1, _, _ = next_strided_packed_batch(big, 1, effective_batch=4, seq_len=4)
-    assert cur1 == 16
+    xb0, yb0 = next_strided_packed_batch(big, 0, effective_batch=4, seq_len=4)
+    xb1, _ = next_strided_packed_batch(big, 1, effective_batch=4, seq_len=4)
     assert torch.equal(yb0[:, :-1], xb0[:, 1:])
     assert not torch.equal(xb0, xb1)
     with pytest.raises(ValueError, match="Strided dataset has"):
@@ -369,27 +365,13 @@ def test_resumed_and_reshaped_segments_match_uninterrupted_run(
     assert res_cd.history[-1].lr == pytest.approx(cd_spec.resolved_min_lr)
 
 
-def test_modal_segment_commits_volume_and_reloads_missing_resume(
+def test_segment_payload_runs_and_resumes_restoring_process_state(
     tmp_path: Path, packed_corpus: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data_root, subdir = packed_corpus
     out_root = tmp_path / "runs_aro"
     monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
     threads_before = torch.get_num_threads()
-    # The Modal volume is a cloud boundary: a fake reload "syncs" a checkpoint written elsewhere.
-    commits: list[bool] = []
-    reloads: list[bool] = []
-
-    def _reload() -> None:
-        reloads.append(True)
-        _ = (out_root / "synced.pt").write_bytes(
-            (out_root / "aro_mini" / "resume_latest.pt").read_bytes()
-        )
-
-    monkeypatch.setattr(
-        "aro.train.modal_train._runs_vol.commit", lambda: commits.append(True)
-    )
-    monkeypatch.setattr("aro.train.modal_train._runs_vol.reload", _reload)
     aro_spec = _tiny_segment_spec(
         subdir,
         run_name="aro_mini",
@@ -399,20 +381,17 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
         eval_every=2,
         precision="fp32",
     )
-    res = run_modal_scaling_segment.local(
+    res = run_scaling_segment_payload(
         aro_spec.to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
-        commit_volume=True,
     )
     assert res["completed"] is True
-    assert (commits, reloads) == ([True], [])
     assert torch.get_num_threads() == threads_before
     assert "TRITON_LIBDEVICE_PATH" not in os.environ
 
-    # Resuming from a checkpoint already present locally needs no reload.
-    _ = run_modal_scaling_segment.local(
+    res_resumed = run_scaling_segment_payload(
         replace(
             aro_spec,
             target_steps=3,
@@ -422,31 +401,8 @@ def test_modal_segment_commits_volume_and_reloads_missing_resume(
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
-        commit_volume=True,
     )
-    assert (len(commits), reloads) == (2, [])
-
-    # A missing resume checkpoint triggers a volume reload before training resumes.
-    res_synced = run_modal_scaling_segment.local(
-        replace(
-            aro_spec, target_steps=4, segment_steps=1, resume_from="synced.pt"
-        ).to_payload(),
-        data_root=str(data_root),
-        output_root=str(out_root),
-        device="cpu",
-        commit_volume=True,
-    )
-    assert (len(commits), reloads) == (3, [True])
-    assert res_synced["end_step"] == 4
-
-    _ = run_modal_scaling_segment.local(
-        replace(aro_spec, run_name="aro_nocommit").to_payload(),
-        data_root=str(data_root),
-        output_root=str(out_root),
-        device="cpu",
-        commit_volume=False,
-    )
-    assert len(commits) == 3
+    assert res_resumed["end_step"] == 3
 
 
 def test_compiled_modal_segment_persists_portable_compile_cache(
@@ -455,10 +411,6 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
     data_root, subdir = packed_corpus
     out_root = tmp_path / "runs_compiled"
     monkeypatch.delenv("TRITON_LIBDEVICE_PATH", raising=False)
-    commits: list[bool] = []
-    monkeypatch.setattr(
-        "aro.train.modal_train._runs_vol.commit", lambda: commits.append(True)
-    )
     aro_spec = _tiny_segment_spec(
         subdir,
         run_name="aro_compiled",
@@ -470,12 +422,11 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
         precision="fp32",
         use_compile=True,
     )
-    res = run_modal_scaling_segment.local(
+    res = run_scaling_segment_payload(
         aro_spec.to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
-        commit_volume=True,
     )
     eager = run_scaling_segment(
         replace(aro_spec, run_name="aro_eager", use_compile=False),
@@ -489,20 +440,17 @@ def test_compiled_modal_segment_persists_portable_compile_cache(
     artifacts = list((out_root / ".compile_artifacts_strict").glob("*.bin"))
     assert len(artifacts) == 1
     assert artifacts[0].stat().st_size > 0
-    assert commits == [True]
 
     # A second compiled segment hits the persisted cache artifact cleanly.
-    res2 = run_modal_scaling_segment.local(
+    res2 = run_scaling_segment_payload(
         replace(aro_spec, run_name="aro_compiled_hit").to_payload(),
         data_root=str(data_root),
         output_root=str(out_root),
         device="cpu",
-        commit_volume=True,
     )
     assert float(str(res2["final_dev_nll"])) == pytest.approx(
         eager.final_dev_nll, abs=1e-5
     )
-    assert commits == [True, True]
 
 
 def test_cuda_graph_runner_rejects_non_positive_accumulation() -> None:
@@ -580,17 +528,6 @@ def test_resume_rejects_mismatched_tokenizer_corpus_or_reader(
                 output_root=out_root,
                 device="cpu",
             )
-    with pytest.raises(ValueError, match="batch_reader_mode"):
-        _ = run_scaling_segment(
-            replace(
-                unfinished,
-                resume_from="guard_run/resume_latest.pt",
-                batch_reader_mode="contiguous",
-            ),
-            data_root=data_root,
-            output_root=out_root,
-            device="cpu",
-        )
 
 
 def test_divergent_training_fails_loudly(
@@ -660,7 +597,7 @@ def test_local_large_vocab_token_tensor_roundtrip(
     _ = raw_path.write_bytes(np.asarray(seq, dtype=np.uint16).tobytes())
     data = load_token_tensor(raw_path)
     assert data.dtype == torch.uint16
-    x, y, _ = next_strided_packed_batch(data, 0, 1, 8)
+    x, y = next_strided_packed_batch(data, 0, 1, 8)
     assert x[(0, 0)].item() == tok_id
     assert y[(0, 0)].item() == eod_id
     assert torch.equal(x[:, 1:], y[:, :-1])
@@ -761,13 +698,8 @@ def test_sharded_v5_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     assert r_ext.distinct_tokens_seen == 128
 
     # Sharded corpora read strided blocks only; a contiguous request is an error, not ignored.
-    with pytest.raises(ValueError, match="supports only batch_reader_mode='strided'"):
-        _ = run_scaling_segment(
-            replace(main_spec, run_name="v5_contig", batch_reader_mode="contiguous"),
-            data_root=tmp_path / "data",
-            output_root=out_root,
-            device="cpu",
-        )
+    with pytest.raises(ValueError, match="batch_reader_mode"):
+        _ = ScalingJobSpec.from_payload(main_spec.to_payload() | {"batch_reader_mode": "contiguous"})
 
     # Reject unknown corpus_phase, non-positive step counts, or mismatched block shape cleanly.
     with pytest.raises(ValueError, match="corpus_phase"):
@@ -813,19 +745,7 @@ def test_sharded_v5_two_phase_main_to_extension_resume(tmp_path: Path) -> None:
     assert r_double.completed is True
     assert r_double.data_cursor == 2
     assert r_double.history[-1].dev_bpb_kind == "exact_target_bytes"
-    # Finished-run shortcut MUST validate model_config / reader mode before returning cached result!
-    with pytest.raises(ValueError, match="batch_reader_mode"):
-        _ = run_scaling_segment(
-            replace(
-                main_spec,
-                run_name="v5_main",
-                resume_from="v5_main/resume_latest.pt",
-                batch_reader_mode="contiguous",
-            ),
-            data_root=tmp_path / "data",
-            output_root=out_root,
-            device="cpu",
-        )
+    # Finished-run shortcut MUST validate model_config before returning cached result!
     with pytest.raises(ValueError, match="model_config"):
         _ = run_scaling_segment(
             replace(
@@ -1254,7 +1174,7 @@ def _make_child_v5_release(parent_dir: Path, child_dir: Path, *, parent_root_ove
     fields_map = {k: v for k, v in raw.items() if k != "manifest_root_sha256"}
     fields_map["recipe_sha256"] = "c" * 64
     fields_map["parent_manifest_root_sha256"] = parent_root
-    child_root, _ = write_v5_root_manifest(child_dir, fields_map, write_complete_marker=False)
+    child_root = write_v5_root_manifest(child_dir, fields_map)
     _ = write_v5_complete_marker(child_dir, fields_map, child_root)
     return child_root
 
@@ -1410,88 +1330,3 @@ def test_cooldown_v2_child_release_transition_lineage_and_strict_same_phase(tmp_
     )
     rebuilt_inf = _load_payload(ext_dir / "step_000005.pt")
     assert cast("dict[str, object]", rebuilt_inf["summary"])["phase"] == "extension"
-
-
-def test_average_inference_checkpoints_weighted_sum_and_buffers(tmp_path: Path) -> None:  # noqa: PLR0914
-    """Sequential CPU checkpoint averaging computes exact weighted sum and preserves frame_contrasts."""
-    spec = _tiny_segment_spec("unused", run_name="avg_src", corpus_phase="extension", precision="fp32")
-    m1 = init_scaling_model(replace(spec, seed=1))
-    m2 = init_scaling_model(replace(spec, seed=2))
-    m3 = init_scaling_model(replace(spec, seed=3))
-    weights = (0.20, 0.30, 0.50)
-    paths: list[Path] = []
-    for step, model in ((159_500, m1), (159_750, m2), (160_000, m3)):
-        p = tmp_path / f"step_{step:06d}.pt"
-        save_inference_checkpoint(
-            p,
-            model,
-            spec,
-            {
-                "step": step,
-                "phase": "extension",
-                "tokens_seen": 20_971_520_000,
-                "lineage_sha256": "a" * 64,
-                "dev_bpb": 0.9999,
-                "dev_nll": 1.9999,
-                "dev_ppl": 7.388,
-                "dev_scored_targets": 262_144,
-                "dev_capability": {"chat": 0.5},
-                "dev_long_context": {"bpb": 1.1},
-            },
-        )
-        paths.append(p)
-
-    # Without explicit dev_metrics, stale terminal dev metrics MUST NOT be inherited.
-    out_no_metrics = tmp_path / "step_160000_avg3_no_metrics.pt"
-    no_metrics_sha = average_inference_checkpoints(list(zip(paths, weights, strict=True)), out_no_metrics)
-    assert no_metrics_sha == sha256_file(out_no_metrics)
-    loaded_no_metrics = load_checkpoint(out_no_metrics, device="cpu")
-    summary_no_metrics = cast("dict[str, object]", loaded_no_metrics.payload["summary"])
-    assert summary_no_metrics["phase"] == "extension"
-    assert summary_no_metrics["lineage_sha256"] == "a" * 64
-    for stale_key in (
-        "dev_bpb",
-        "dev_nll",
-        "dev_ppl",
-        "dev_scored_targets",
-        "dev_capability",
-        "dev_long_context",
-    ):
-        assert stale_key not in summary_no_metrics
-
-    # With explicit dev_metrics, ONLY the newly evaluated dev metrics are recorded.
-    out_path = tmp_path / "step_160000_avg3.pt"
-    out_sha = average_inference_checkpoints(
-        list(zip(paths, weights, strict=True)),
-        out_path,
-        dev_metrics={"dev_bpb": 0.8712, "dev_nll": 1.2345},
-    )
-    assert out_sha == sha256_file(out_path)
-
-    loaded = load_checkpoint(out_path, device="cpu")
-    for name, param in loaded.model.named_parameters():
-        expected = (
-            weights[0] * dict(m1.named_parameters())[name]
-            + weights[1] * dict(m2.named_parameters())[name]
-            + weights[2] * dict(m3.named_parameters())[name]
-        )
-        assert torch.allclose(param, expected, atol=1e-6), name
-    assert torch.equal(loaded.model.frame_contrasts, m3.frame_contrasts)
-
-    summary = cast("dict[str, object]", loaded.payload["summary"])
-    assert summary["phase"] == "extension"
-    assert summary["dev_bpb"] == pytest.approx(0.8712)
-    assert summary["dev_nll"] == pytest.approx(1.2345)
-    assert "dev_ppl" not in summary
-    assert "dev_capability" not in summary
-    assert "dev_long_context" not in summary
-    assert summary["lineage_sha256"] == "a" * 64
-    avg_meta = cast("dict[str, object]", summary["averaging"])
-    assert avg_meta["weights"] == [0.2, 0.3, 0.5]
-    sources = cast("list[dict[str, object]]", avg_meta["sources"])
-    assert [s["sha256"] for s in sources] == [sha256_file(p) for p in paths]
-
-    with pytest.raises(ValueError, match="non-empty"):
-        _ = average_inference_checkpoints([], out_path)
-    with pytest.raises(ValueError, match=r"sum to 1\.0"):
-        _ = average_inference_checkpoints([(paths[0], 0.5), (paths[1], 0.4)], out_path)

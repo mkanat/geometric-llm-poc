@@ -18,10 +18,13 @@ import torch.distributed as dist
 from aro.data.scaling_corpus import sha256_file
 from aro.models.aro_lm import AROLMConfig
 from aro.train.distributed import CoalescedGradAllReducer, DistributedContext
+from tests.tiny_release import build_release
+from tests.tiny_tokenizer import train_tiny_tokenizer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from aro.data.posttrain_sources import PreferencePair
     from aro.train.posttrain_losses import LossTerms
 
 
@@ -29,6 +32,22 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(cast("tuple[str, int]", s.getsockname())[1])
+
+
+def _set_single_rank_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in (("MASTER_ADDR", "127.0.0.1"), ("RANK", "0"), ("WORLD_SIZE", "1"), ("LOCAL_RANK", "0")):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
+
+
+def _run_payload(
+    payload: dict[str, object], root: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[bool, dict[str, object]]:
+    """Run one worker payload in-process as a single CPU rank with `root` as both data and output root."""
+    from aro.train import posttrain_worker  # noqa: PLC0415
+
+    _set_single_rank_env(monkeypatch)
+    return posttrain_worker.run_worker_payload(payload, data_root=root, output_root=root, device_type="cpu")
 
 
 def _c8_lineage_only_validator() -> Callable[..., None]:
@@ -303,34 +322,15 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real builder -> worker -> promoted checkpoint CPU chain across calibrate, sft, pref(dpo), rl, and eval."""
-    from tokenizers import Tokenizer  # noqa: PLC0415
-    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
-    from tokenizers.models import BPE  # noqa: PLC0415
-    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
-    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
-
-    from aro.data.chat_format import EOD_ID, V5_SPECIAL_TOKENS  # noqa: PLC0415
+    from aro.data.chat_format import EOD_ID  # noqa: PLC0415
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
     from aro.train.posttrain_config import load_data_config  # noqa: PLC0415
     from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
     from tools.modal_build_posttrain import build_posttrain_release  # noqa: PLC0415
 
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"],
-        trainer=BpeTrainer(
-            vocab_size=384,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
+    tok = train_tiny_tokenizer(["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"])
     tok_path = tmp_path / "tok.json"
-    tok.encode_special_tokens = True
     tok.save(str(tok_path))
 
     # 1. Build verified fixture release via the real builder!
@@ -383,7 +383,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
         _ = posttrain_worker.targeted_preference_cases(tok, "dev", 42, 8, exclusions=frozenset())
     panel, pref_tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
         tok, panel_id="pref", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8,
-        grounded_budget=256, targeted_preferences=True, preference_exclusions=frozen,
+        targeted_preferences=True, preference_exclusions=frozen,
     )
     expected = [c.case_id for c in panel.cases if c.domain == "preference"]
     assert len(expected) == 8
@@ -408,11 +408,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
         spec_p = tmp_path / f"{name}_spec.json"
         res_p = tmp_path / f"{name}_res.json"
         _ = spec_p.write_text(json.dumps(spec_dict), encoding="utf-8")
-        monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-        monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-        monkeypatch.setenv("RANK", "0")
-        monkeypatch.setenv("WORLD_SIZE", "1")
-        monkeypatch.setenv("LOCAL_RANK", "0")
+        _set_single_rank_env(monkeypatch)
         posttrain_worker.main(
             [
                 "--spec",
@@ -535,7 +531,6 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
                 "parent_checkpoint": str(sft_res["checkpoint"]),
                 "parent_sha256": str(sft_res["checkpoint_sha256"]),
                 "build_relpath": build_rel,
-                "tokenizer_sha256": sha256_file(tok_path),
                 "pref_mode": "dpo-mean",
                 "batch_pairs": 2,
                 "total_steps": 1,
@@ -617,10 +612,10 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
     from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
 
     dev_panel, dev_tasks, _, dev_chat = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="dev_test", panel_kind="dev", cases_per_domain=2, seed=42, max_new_tokens=8, grounded_budget=256
+        tok, panel_id="dev_test", panel_kind="dev", cases_per_domain=2, seed=42, max_new_tokens=8
     )
     locked_panel, locked_tasks, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="locked_test", panel_kind="locked", cases_per_domain=2, seed=42, max_new_tokens=8, grounded_budget=256
+        tok, panel_id="locked_test", panel_kind="locked", cases_per_domain=2, seed=42, max_new_tokens=8
     )
     assert "code" in {c.domain for c in dev_panel.cases}
     assert "code" in {c.domain for c in locked_panel.cases}
@@ -642,7 +637,6 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
         cases_per_domain=2,
         seed=42,
         max_new_tokens=8,
-        grounded_budget=256,
         train_prompt_fingerprints=planted_fp,
     )
     assert contam_panel.contamination_hits >= 1
@@ -775,7 +769,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
     from aro.inference import ActionBatch, StaticInferenceSession  # noqa: PLC0415
 
     dev_p_e, _, dev_worlds_e, dev_chat_e = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="dev", panel_kind="dev", cases_per_domain=4, seed=42, max_new_tokens=512, grounded_budget=256
+        tok, panel_id="dev", panel_kind="dev", cases_per_domain=4, seed=42, max_new_tokens=512
     )
     tool_cases_e = [c for c in dev_p_e.cases if c.domain == "tools"]
     pass_tool_case, fail_tool_case = tool_cases_e[0], tool_cases_e[1]
@@ -893,17 +887,14 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
         assert rep_cases_by_id[c_id]["passed"] is exp_ok
 
     # Production contract guards: missing parent_sha256, fixture rejection, and invalid stage all fail closed!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="parent_sha256"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {"stage": "sft", "parent_checkpoint": str(ckpt_p)},
-            data_root=data_r,
-            output_root=data_r,
-            device_type="cpu",
+            data_r,
+            monkeypatch,
         )
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="Refusing fixture build"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "sft",
                 "parent_checkpoint": str(ckpt_p),
@@ -911,13 +902,11 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
                 "build_relpath": build_rel,
                 "enforce_c8_contract": False,
             },
-            data_root=data_r,
-            output_root=data_r,
-            device_type="cpu",
+            data_r,
+            monkeypatch,
         )
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="Unsupported posttrain_worker stage"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "invalid",
                 "parent_checkpoint": str(ckpt_p),
@@ -925,11 +914,12 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
                 "attempt_relpath": "att_bad",
                 "enforce_c8_contract": False,
             },
-            data_root=data_r,
-            output_root=data_r,
-            device_type="cpu",
+            data_r,
+            monkeypatch,
         )
     # Cover remaining worker contract guards: c8 contract failure, wrong EOD, tok SHA mismatch, missing args.
+    other_tok = tmp_path / "other_tok.json"
+    _ = other_tok.write_text("{}", encoding="utf-8")
     for bad_payload, err_pat in (
         (
             {"stage": "sft", "parent_checkpoint": str(ckpt_p), "parent_sha256": base_sha, "enforce_c8_contract": True},
@@ -941,7 +931,7 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
                 "parent_checkpoint": str(ckpt_p),
                 "parent_sha256": base_sha,
                 "build_relpath": build_rel,
-                "tokenizer_sha256": "0" * 64,
+                "tokenizer_path": str(other_tok),
                 "enforce_c8_contract": False,
                 "allow_fixture": True,
             },
@@ -1026,10 +1016,9 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
             "batch_pairs",
         ),
     ):
-        monkeypatch.setenv("MASTER_PORT", str(_free_port()))
         with pytest.raises(ValueError, match=err_pat):
-            _ = posttrain_worker.run_worker_payload(
-                cast("dict[str, object]", bad_payload), data_root=data_r, output_root=data_r, device_type="cpu"
+            _ = _run_payload(
+                cast("dict[str, object]", bad_payload), data_r, monkeypatch
             )
     # Production worker rejects local subprocess sandbox AND verifies checkpoint `tokenizer_hash` lineage (Round 3 #5, #7)!
     prod_lineage_p = data_r / "prod_lineage.pt"
@@ -1041,11 +1030,10 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
         training_seq_len=2048,
         summary={"tokenizer_hash": sha256_file(tok_path), "corpus_manifest_hash": "a" * 64},
     )
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with monkeypatch.context() as mp:
         mp.setattr(posttrain_worker, "validate_v5_c8_parent_contract", _c8_lineage_only_validator())
         with pytest.raises(ValueError, match="forbids local 'subprocess'"):
-            _ = posttrain_worker.run_worker_payload(
+            _ = _run_payload(
                 {
                     "stage": "eval",
                     "parent_checkpoint": str(prod_lineage_p),
@@ -1055,9 +1043,8 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
                     "attempt_relpath": "att_prod_subproc",
                     "enforce_c8_contract": True,
                 },
-                data_root=data_r,
-                output_root=data_r,
-                device_type="cpu",
+                data_r,
+                monkeypatch,
             )
     bad_tok_p = data_r / "bad_tok.pt"
     save_model_checkpoint(
@@ -1068,9 +1055,8 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
         training_seq_len=2048,
         summary={"tokenizer_hash": "1" * 64, "corpus_manifest_hash": "2" * 64},
     )
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="tokenizer_sha256"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "sft",
                 "parent_checkpoint": str(bad_tok_p),
@@ -1078,14 +1064,12 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
                 "tokenizer_path": str(tok_path),
                 "enforce_c8_contract": False,
             },
-            data_root=data_r,
-            output_root=data_r,
-            device_type="cpu",
+            data_r,
+            monkeypatch,
         )
     # Build manifest tokenizer_sha256 mismatch against checkpoint tokenizer_hash fails closed even without tokenizer_path.
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="checkpoint"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "sft",
                 "parent_checkpoint": str(bad_tok_p),
@@ -1094,9 +1078,8 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
                 "allow_fixture": True,
                 "enforce_c8_contract": False,
             },
-            data_root=data_r,
-            output_root=data_r,
-            device_type="cpu",
+            data_r,
+            monkeypatch,
         )
 
     bad_eod_p = data_r / "bad_eod.pt"
@@ -1104,18 +1087,16 @@ def test_posttrain_worker_end_to_end_cpu_chain(  # noqa: PLR0912, PLR0914, PLR09
         AROLMConfig(vocab_size=tok.get_vocab_size(), max_seq_len=64, num_channels=4, spatial_dim=8, emergent_frame_dim=8, n_layers=1, n_heads=2, scalar_dim=16, eod_token_id=None)
     )
     save_model_checkpoint(bad_eod_p, bad_eod_m, model_kind="aro", precision="fp32", training_seq_len=64, summary={})
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="eod_token_id"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "sft",
                 "parent_checkpoint": str(bad_eod_p),
                 "parent_sha256": sha256_file(bad_eod_p),
                 "enforce_c8_contract": False,
             },
-            data_root=data_r,
-            output_root=data_r,
-            device_type="cpu",
+            data_r,
+            monkeypatch,
         )
 
 
@@ -1124,11 +1105,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
 ) -> None:
     """Verify 50/25/25 8K RL task distribution, real corpus raw/long eval loading, cached public macro, and 2-rank eval."""
     import numpy as np  # noqa: PLC0415
-    from tokenizers import Tokenizer  # noqa: PLC0415
-    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
-    from tokenizers.models import BPE  # noqa: PLC0415
-    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
-    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
 
     from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
     from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
@@ -1140,19 +1116,7 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     eval_dir = corpus_dir / "eval"
     eval_dir.mkdir(parents=True)
     tok_path = corpus_dir / "tokenizer.json"
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ["system user assistant tool Compute 12 * 7 - 5 \\boxed{79} Project Aurora DOC-01 SKU-100"],
-        trainer=BpeTrainer(
-            vocab_size=384,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
+    tok = train_tiny_tokenizer(["system user assistant tool Compute 12 * 7 - 5 \\boxed{79} Project Aurora DOC-01 SKU-100"])
     tok.save(str(tok_path))
     tok_sha = sha256_file(tok_path)
 
@@ -1175,7 +1139,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         cases_per_domain=1,
         seed=42,
         max_new_tokens=8,
-        grounded_budget=256,
         model_max_seq_len=2048,
         tokenizer_path=tok_path,
         include_expanded=False,
@@ -1194,7 +1157,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         cases_per_domain=1,
         seed=42,
         max_new_tokens=8,
-        grounded_budget=256,
         model_max_seq_len=2048,
         tokenizer_path=tok_path,
         require_locked_corpus=True,
@@ -1211,7 +1173,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         cases_per_domain=1,
         seed=42,
         max_new_tokens=8,
-        grounded_budget=256,
         model_max_seq_len=8192,
         tokenizer_path=tok_path,
         require_locked_corpus=True,
@@ -1221,14 +1182,14 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     assert p_8k_fb.long_context_lens == (1024, 2048)
 
     # 2. Cached public benchmark fixture (LAMBADA + PIQA + BoolQ + WikiText-103) scored end-to-end below.
-    from aro.train.public_eval import stable_digest as pub_stable_digest  # noqa: PLC0415
+    from aro.data.benchmark_registry import stable_json_sha256  # noqa: PLC0415
 
     pub_cache = tmp_path / "pub_cache"
     pub_cache.mkdir()
 
     def _write_pub_cache(task_name: str, items: list[dict[str, object]]) -> None:
         _ = (pub_cache / f"{task_name}.json").write_text(
-            json.dumps({"task": task_name, "sha256": pub_stable_digest(items), "items": items}),
+            json.dumps({"task": task_name, "sha256": stable_json_sha256(items), "items": items}),
             encoding="utf-8",
         )
 
@@ -1271,7 +1232,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         seed=42,
         batch_idx=0,
         prompts_per_batch=16,
-        grounded_budget=256,
         max_new_tokens=512,
         model_max_seq_len=8192,
         prompt_ids_out=rl_prompts,
@@ -1300,7 +1260,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             seed=42,
             batch_idx=sub_b,
             prompts_per_batch=4,
-            grounded_budget=256,
             max_new_tokens=512,
             model_max_seq_len=8192,
             strata_out=sub_strata,
@@ -1348,7 +1307,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             seed=42,
             batch_idx=b_i,
             prompts_per_batch=16,
-            grounded_budget=256,
             max_new_tokens=512,
             model_max_seq_len=8192,
             prompt_ids_out=bt_prompts,
@@ -1373,7 +1331,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         seed=42,
         batch_idx=0,
         prompts_per_batch=4,
-        grounded_budget=256,
         max_new_tokens=512,
         model_max_seq_len=2048,
         excluded_fingerprints=frozenset({first_fp}),
@@ -1473,7 +1430,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         cases_per_domain=2,
         seed=42,
         max_new_tokens=4,
-        grounded_budget=256,
         model_max_seq_len=64,
         tokenizer_path=tok_path,
     )
@@ -1487,13 +1443,8 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     assert pub_det["wikitext103_bpb"] is not None
 
     # Verify comparative eval fails closed on mismatched baseline corpus lineage AND explicit/manifest corpus hashes.
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setenv("LOCAL_RANK", "0")
     with pytest.raises(ValueError, match="corpus_manifest_hash"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "eval",
                 "eval_stage": "sft",
@@ -1509,14 +1460,12 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
                 "attempt_relpath": "att_eval_bad_base",
                 "enforce_c8_contract": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
     # Explicit `expected_corpus_manifest_hash` mismatch fails closed on parent checkpoint!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="corpus_manifest_hash"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "eval",
                 "eval_stage": "sft",
@@ -1527,27 +1476,25 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
                 "attempt_relpath": "att_bad_corpus_exp",
                 "enforce_c8_contract": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
 
     # Round 5 P1-3: 8K grounding eval panel preserves matched short (256) AND long (4096, 7168) context budgets!
     p_8k, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
-        tok, panel_id="ext_8k", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8, grounded_budget=256, model_max_seq_len=8192
+        tok, panel_id="ext_8k", panel_kind="dev", cases_per_domain=8, seed=42, max_new_tokens=8, model_max_seq_len=8192
     )
     g_budgets = {c.context_budget for c in p_8k.cases if c.domain == "grounding"}
     assert g_budgets == {256, 4096, 7168}
 
     # P0-3: Production corpus hash enforcement via `run_worker_payload` reads canonical `manifest_root_sha256`
-    # from v5 `manifest.json` (and falls back to `sha256_file(manifest.json)` on legacy manifests).
+    # from v5 `manifest.json`.
     corpus_man = corpus_dir / "manifest.json"
     _ = corpus_man.write_text('{"manifest_root_sha256":"' + ("9" * 64) + '","schema":"sota_v5"}', encoding="utf-8")
     with monkeypatch.context() as mp:
         mp.setattr(posttrain_worker, "validate_v5_c8_parent_contract", _c8_lineage_only_validator())
-        monkeypatch.setenv("MASTER_PORT", str(_free_port()))
         with pytest.raises(ValueError, match="999999999999"):
-            _ = posttrain_worker.run_worker_payload(
+            _ = _run_payload(
                 {
                     "stage": "eval",
                     "parent_checkpoint": str(ckpt_p),
@@ -1556,26 +1503,8 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
                     "attempt_relpath": "att_c8_man_root",
                     "enforce_c8_contract": True,
                 },
-                data_root=tmp_path,
-                output_root=tmp_path,
-                device_type="cpu",
-            )
-        _ = corpus_man.write_text('{"v":1}', encoding="utf-8")
-        legacy_man_sha = sha256_file(corpus_man)
-        monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-        with pytest.raises(ValueError, match=legacy_man_sha[:12]):
-            _ = posttrain_worker.run_worker_payload(
-                {
-                    "stage": "eval",
-                    "parent_checkpoint": str(ckpt_p),
-                    "parent_sha256": ckpt_sha,
-                    "tokenizer_path": str(tok_path),
-                    "attempt_relpath": "att_c8_man_legacy",
-                    "enforce_c8_contract": True,
-                },
-                data_root=tmp_path,
-                output_root=tmp_path,
-                device_type="cpu",
+                tmp_path,
+                monkeypatch,
             )
     corpus_man.unlink()
 
@@ -1590,7 +1519,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             cases_per_domain=1,
             seed=42,
             max_new_tokens=8,
-            grounded_budget=256,
             model_max_seq_len=2048,
             tokenizer_path=None,
             require_locked_corpus=True,
@@ -1604,7 +1532,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             cases_per_domain=1,
             seed=42,
             max_new_tokens=8,
-            grounded_budget=256,
             model_max_seq_len=2048,
             tokenizer_path=tok_fake,
             require_locked_corpus=True,
@@ -1621,7 +1548,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             cases_per_domain=1,
             seed=42,
             max_new_tokens=8,
-            grounded_budget=256,
             model_max_seq_len=2048,
             tokenizer_path=tok_fake,
             require_locked_corpus=True,
@@ -1636,7 +1562,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             cases_per_domain=1,
             seed=42,
             max_new_tokens=8,
-            grounded_budget=256,
             model_max_seq_len=2048,
             tokenizer_path=tok_fake,
             require_locked_corpus=True,
@@ -1654,7 +1579,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             cases_per_domain=1,
             seed=42,
             max_new_tokens=8,
-            grounded_budget=256,
             model_max_seq_len=2048,
             tokenizer_path=tok_fake,
             require_locked_corpus=True,
@@ -1671,7 +1595,6 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         cases_per_domain=1,
         seed=42,
         max_new_tokens=8,
-        grounded_budget=256,
         model_max_seq_len=8192,
         tokenizer_path=tok_fake,
         require_locked_corpus=True,
@@ -1681,7 +1604,7 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
     assert p_lk8.long_context_lens == (2048, 4096, 8192)
     dev8, _, _, _ = posttrain_worker.build_eval_panel_and_tasks(
         tok, panel_id="dev_8k", panel_kind="dev", cases_per_domain=1, seed=42,
-        max_new_tokens=8, grounded_budget=256, model_max_seq_len=8192,
+        max_new_tokens=8, model_max_seq_len=8192,
         tokenizer_path=tok_fake, include_expanded=False,
     )
     assert len(dev8.long_docs) == 32
@@ -1723,9 +1646,8 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         (pub_cache, "missing required cached public benchmark"),
         (tamper_dir, "Corrupt or unverified"),
     ):
-        monkeypatch.setenv("MASTER_PORT", str(_free_port()))
         with pytest.raises(ValueError, match=err_pat):
-            _ = posttrain_worker.run_worker_payload(
+            _ = _run_payload(
                 {
                     "stage": "eval",
                     "eval_stage": "sft",
@@ -1741,13 +1663,11 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
                     "attempt_relpath": "att_locked_cache_fail",
                     "enforce_c8_contract": False,
                 },
-                data_root=tmp_path,
-                output_root=tmp_path,
-                device_type="cpu",
+                tmp_path,
+                monkeypatch,
             )
 
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, exp_eval_out = posttrain_worker.run_worker_payload(
+    _, exp_eval_out = _run_payload(
         {
             "stage": "eval",
             "eval_stage": "sft",
@@ -1762,19 +1682,18 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             "eval_max_new_tokens": 4,
             "stop_deadline_unix": 1.0,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert exp_eval_out.get("stopped_early_reason") == "wall_clock_deadline_reached"
     assert cast("dict[str, object]", exp_eval_out["public_eval_details"]).get("scored_tasks") == []
 
     # P1-7: Truncated calibration propagates `truncated_by_deadline` + `wall_clock_deadline_reached` WITHOUT publishing receipt!
     from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
-    from aro.data.posttrain_data import PostTrainBuildRecipe, PostTrainRow, build_shards  # noqa: PLC0415
+    from aro.data.posttrain_data import PostTrainBuildRecipe, PostTrainRow  # noqa: PLC0415
 
     cal_bdir = tmp_path / "cal_trunc_build"
-    _ = build_shards(
+    _ = build_release(
         [
             PostTrainRow(
                 "rc0",
@@ -1791,8 +1710,7 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
         is_fixture=True,
     )
     cal_rec_rel = "posttrain/cal_trunc/calibration_receipt.json"
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, cal_trunc_out = posttrain_worker.run_worker_payload(
+    _, cal_trunc_out = _run_payload(
         {
             "stage": "calibrate",
             "parent_checkpoint": str(ckpt_p),
@@ -1808,101 +1726,28 @@ def test_posttrain_worker_long_rl_public_eval_and_sharded_eval(  # noqa: PLR0914
             "allow_fixture": True,
             "stop_deadline_unix": 1.0,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert cal_trunc_out.get("truncated_by_deadline") is True
     assert cal_trunc_out.get("stopped_early_reason") == "wall_clock_deadline_reached"
     assert not (tmp_path / cal_rec_rel).exists()
 
-    # Verify `base_report_path` reload observably drives `promotion["cumulative_vs_base"]`!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, base_rep_out = posttrain_worker.run_worker_payload(
-        {
-            "stage": "eval",
-            "eval_stage": "sft",
-            "parent_checkpoint": str(ckpt_p),
-            "baseline_checkpoint": str(ckpt_p),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "base_rep_eval",
-            "enforce_c8_contract": False,
-            "eval_cases_per_domain": 1,
-            "eval_max_new_tokens": 4,
-            "bootstrap_resamples": 100,
-            "is_initial_base_comparison": True,
-        },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
-    )
-    base_rep_path = Path(str(base_rep_out["baseline_report_path"]))
-    assert base_rep_path.is_file()
-    cum1 = cast("dict[str, float]", cast("dict[str, object]", base_rep_out["promotion"])["cumulative_vs_base"])
-    assert "math" in cum1
-    assert cum1["math"] == pytest.approx(0.0)
-    shifted_base = cast("dict[str, object]", json.loads(base_rep_path.read_text(encoding="utf-8")))
-    shifted_doms = cast("dict[str, dict[str, object]]", shifted_base["domains"])
-    shifted_doms["math"]["mean_score"] = float(str(shifted_doms["math"]["mean_score"])) + 0.25
-    shifted_base_path = tmp_path / "shifted_base_report.json"
-    _ = shifted_base_path.write_text(json.dumps(shifted_base), encoding="utf-8")
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, base_rep_out2 = posttrain_worker.run_worker_payload(
-        {
-            "stage": "eval",
-            "eval_stage": "sft",
-            "parent_checkpoint": str(ckpt_p),
-            "baseline_checkpoint": str(ckpt_p),
-            "tokenizer_path": str(tok_path),
-            "attempt_relpath": "base_rep_eval2",
-            "enforce_c8_contract": False,
-            "eval_cases_per_domain": 1,
-            "eval_max_new_tokens": 4,
-            "bootstrap_resamples": 100,
-            "base_report_path": str(shifted_base_path),
-        },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
-    )
-    cum2 = cast("dict[str, float]", cast("dict[str, object]", base_rep_out2["promotion"])["cumulative_vs_base"])
-    assert {"math", "code", "grounding", "tools"} <= set(cum2)
-    assert cum2["math"] == pytest.approx(-0.25)
-
 
 def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0914, PLR0915
     """Codex SFT v2 P1 #3, #6, #8, #9: worker scored-token guard, sidecar, unique broad code panel, and exact calibration probes."""
-    from tokenizers import Tokenizer  # noqa: PLC0415
-    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
-    from tokenizers.models import BPE  # noqa: PLC0415
-    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
-    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
-
-    from aro.data.chat_format import V5_SPECIAL_TOKENS, ChatConversation, ChatTurn  # noqa: PLC0415
+    from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
     from aro.data.posttrain_data import (  # noqa: PLC0415
         PostTrainBuildRecipe,
         PostTrainRow,
-        build_shards,
     )
-    from aro.data.posttrain_sources import PreferencePair  # noqa: PLC0415
+    from aro.data.posttrain_sources import build_validated_preference_pair  # noqa: PLC0415
     from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
     from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ["system user assistant def solve(x): return x + 1 Compute value explain step by step carefully ok"],
-        trainer=BpeTrainer(
-            vocab_size=384,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
+    tok = train_tiny_tokenizer(["system user assistant def solve(x): return x + 1 Compute value explain step by step carefully ok"])
     tok_path = tmp_path / "tok.json"
     tok.save(str(tok_path))
     tok_sha = sha256_file(tok_path)
@@ -1917,7 +1762,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             cases_per_domain=n_cases,
             seed=42,
             max_new_tokens=16,
-            grounded_budget=256,
             model_max_seq_len=2048,
         )
         bc_cases = [c for c in panel.cases if c.domain == "code_broad"]
@@ -1940,20 +1784,12 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     pairs: list[PreferencePair] = []
     for i in range(8):
         pt = (ChatTurn("user", f"Pref prompt {i}"),)
-        ct = ChatTurn("assistant", f"Good answer {i} step by step")
-        rt = ChatTurn("assistant", f"Bad {i}")
-        pairs.append(
-            PreferencePair(
-                f"p{i}",
-                "upstream",
-                pt,
-                ct,
-                rt,
-                ChatConversation((*pt, ct)),
-                ChatConversation((*pt, rt)),
-            )
-        )
-    _ = build_shards(
+        ct = ChatTurn("assistant", f"Good {i} ok")
+        rt = ChatTurn("assistant", f"Bad {i} ok")
+        pair = build_validated_preference_pair(pt, ct, rt, source="upstream", tok=tok)
+        assert pair is not None
+        pairs.append(pair)
+    _ = build_release(
         rows,
         PostTrainBuildRecipe("pt_nonfix", buckets=(64,), batch_positions=64, min_utilization=0.3),
         tok,
@@ -1988,15 +1824,9 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     )
     ckpt_sha = sha256_file(ckpt_p)
 
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setenv("LOCAL_RANK", "0")
-
     # P1 #3: Undertrained SFT target on non-fixture build raises `ValueError`!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="SFT undertrained scored-token target"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "sft",
                 "parent_checkpoint": str(ckpt_p),
@@ -2011,14 +1841,12 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
                 "enforce_c8_contract": False,
                 "allow_fixture": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
 
     # P1 #3 + #6: Met SFT target succeeds and writes low-RAM `<resume_stem>.meta.json` sidecar!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, sft_ok = posttrain_worker.run_worker_payload(
+    _, sft_ok = _run_payload(
         {
             "stage": "sft",
             "parent_checkpoint": str(ckpt_p),
@@ -2033,9 +1861,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             "enforce_c8_contract": False,
             "allow_fixture": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     bound_p = Path(str(sft_ok["last_boundary_path"]))
     sidecar_p = bound_p.with_suffix(".meta.json")
@@ -2049,8 +1876,7 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     assert int(str(sc_snap["step"])) == 1
 
     # P1 #9: `calibrate_for="sft"` runs ONLY SFT probe (NO eval, NO rl, NO pref) and records full workload + parent identity!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, cal_sft = posttrain_worker.run_worker_payload(
+    _, cal_sft = _run_payload(
         {
             "stage": "calibrate",
             "calibrate_for": "sft",
@@ -2071,9 +1897,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             "enforce_c8_contract": False,
             "allow_fixture": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert cal_sft["probes_executed"] == ["sft"]
     assert cal_sft["parent_sha256"] == ckpt_sha
@@ -2089,8 +1914,7 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "pref_pos_per_s" not in cal_sft
 
     # P1 #9: `calibrate_for="pref"` runs real preference microbatch timing, and `pref_pairs=0` skips pref probe!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, cal_pref = posttrain_worker.run_worker_payload(
+    _, cal_pref = _run_payload(
         {
             "stage": "calibrate",
             "calibrate_for": "pref",
@@ -2109,9 +1933,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             "enforce_c8_contract": False,
             "allow_fixture": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert cal_pref["probes_executed"] == ["pref"]
     assert cal_pref["build_id"] == "pt_nonfix"
@@ -2121,9 +1944,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "short_sft_pos_per_s" not in cal_pref
     assert "eval_tok_per_s" not in cal_pref
 
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="No executable calibration probes"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "calibrate",
                 "calibrate_for": "pref",
@@ -2143,15 +1965,13 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
                 "enforce_c8_contract": False,
                 "allow_fixture": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
 
     # Round-3: Intermediate `save_every=1` boundaries ALL get `.meta.json` and `latest_boundary.json` SHAs
     # and are read by `LocalVolumeProbe` WITHOUT invoking `torch.load`!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, sft_mid = posttrain_worker.run_worker_payload(
+    _, sft_mid = _run_payload(
         {
             "stage": "sft",
             "parent_checkpoint": str(ckpt_p),
@@ -2166,9 +1986,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             "enforce_c8_contract": False,
             "allow_fixture": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert sft_mid["steps_completed"] == 2
     att_se = tmp_path / "att_sft_save_every"
@@ -2202,8 +2021,7 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(torch, "load", orig_torch_load)
 
     # Round-3: Calibration receipt records explicit `"gpu"`, `steps_completed`, and `consumed_tokens` cleanly!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, cal_h200 = posttrain_worker.run_worker_payload(
+    _, cal_h200 = _run_payload(
         {
             "stage": "calibrate",
             "gpu": "H200",
@@ -2223,9 +2041,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             "enforce_c8_contract": False,
             "allow_fixture": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert cal_h200["gpu"] == "H200"
     assert cal_h200["steps_completed"] == 2
@@ -2247,9 +2064,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     comp_json["manifest_sha256"] = sha256_file(bdir / "manifest.json")
     _ = (bdir / "COMPLETE.json").write_text(json.dumps(comp_json), encoding="utf-8")
 
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match=r"eval_exclusions\.json seed 42 != requested eval seed 43"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "eval",
                 "eval_stage": "sft",
@@ -2265,20 +2081,18 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
                 "enforce_c8_contract": False,
                 "allow_fixture": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
 
     # Round-4: Frozen `eval_exclusions.json` with `cases_per_domain=128` rejects non-fixture eval requesting 160!
     _ = (bdir / "eval_exclusions.json").write_text(
         json.dumps({"seed": 42, "cases_per_domain": 128, "fingerprints": excl_fps}), encoding="utf-8"
     )
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(
         ValueError, match=r"eval_exclusions\.json froze 128 cases_per_domain < requested eval cases_per_domain=160"
     ):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "eval",
                 "eval_stage": "sft",
@@ -2294,14 +2108,12 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
                 "enforce_c8_contract": False,
                 "allow_fixture": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
 
     # Round-4: SFT timing honors gradient accumulation (`batch_positions=128`, `timed_iters=4` -> 2 opt steps & 2x tokens)!
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, cal_accum = posttrain_worker.run_worker_payload(
+    _, cal_accum = _run_payload(
         {
             "stage": "calibrate",
             "calibrate_for": "sft",
@@ -2320,9 +2132,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             "enforce_c8_contract": False,
             "allow_fixture": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert cal_accum["steps_completed"] == 2
     assert int(str(cal_accum["consumed_tokens"])) == 2 * cal_h200_tokens
@@ -2341,8 +2152,7 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         summary={"tokenizer_hash": tok_sha, "corpus_manifest_hash": "a" * 64},
     )
     nan_receipt_rel = "posttrain/cal_nan_fail/calibration_receipt.json"
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, cal_nan = posttrain_worker.run_worker_payload(
+    _, cal_nan = _run_payload(
         {
             "stage": "calibrate",
             "calibrate_for": "sft",
@@ -2360,9 +2170,8 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
             "enforce_c8_contract": False,
             "allow_fixture": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert cal_nan["stopped_early_reason"] == "calibration_sft_probe_failed"
     assert cal_nan["calibration_failed"] is True
@@ -2377,31 +2186,12 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
     import json  # noqa: PLC0415
     import threading  # noqa: PLC0415
 
-    from tokenizers import Tokenizer  # noqa: PLC0415
-    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
-    from tokenizers.models import BPE  # noqa: PLC0415
-    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
-    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
-
-    from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
     from aro.data.scaling_corpus import sha256_file  # noqa: PLC0415
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
     from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"],
-        trainer=BpeTrainer(
-            vocab_size=384,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
+    tok = train_tiny_tokenizer(["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"])
     tok_path = tmp_path / "tok.json"
     tok.save(str(tok_path))
     tok_sha = sha256_file(tok_path)
@@ -2429,12 +2219,7 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
     )
     ckpt_sha = sha256_file(ckpt_p)
 
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    ok, res = posttrain_worker.run_worker_payload(
+    ok, res = _run_payload(
         {
             "stage": "rl_pilot",
             "parent_checkpoint": str(ckpt_p),
@@ -2449,9 +2234,8 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
             "sandbox_backend": "subprocess",
             "enforce_c8_contract": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert ok is True
     assert res["stage"] == "rl_pilot"
@@ -2481,10 +2265,9 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
             return (1.0, None)
         return (1.0, None) if n == 0 else (0.0, "wrong_answer")
 
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with monkeypatch.context() as mp:
         mp.setattr(posttrain_worker, "score_task_ids", _stub_score)
-        ok_m, res_m = posttrain_worker.run_worker_payload(
+        ok_m, res_m = _run_payload(
             {
                 "stage": "rl_pilot",
                 "parent_checkpoint": str(ckpt_p),
@@ -2499,17 +2282,15 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
                 "sandbox_backend": "subprocess",
                 "enforce_c8_contract": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
     assert ok_m is True
     assert int(str(res_m["total_mixed"])) == 1
     assert res_m["gate_passed"] is True
 
     # Exercise immediate deadline truncation cleanly.
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    ok_d, res_d = posttrain_worker.run_worker_payload(
+    ok_d, res_d = _run_payload(
         {
             "stage": "rl_pilot",
             "parent_checkpoint": str(ckpt_p),
@@ -2524,18 +2305,16 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
             "sandbox_backend": "subprocess",
             "enforce_c8_contract": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert ok_d is True
     assert res_d["stopped_early_reason"] == "wall_clock_deadline_reached"
     assert res_d["gate_passed"] is False
 
     # Missing tokenizer fails fast.
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with pytest.raises(ValueError, match="RL pilot stage requires tokenizer_path"):
-        _ = posttrain_worker.run_worker_payload(
+        _ = _run_payload(
             {
                 "stage": "rl_pilot",
                 "parent_checkpoint": str(ckpt_p),
@@ -2543,9 +2322,8 @@ def test_rl_pilot_stage_and_payload(  # noqa: PLR0914, PLR0915
                 "attempt_relpath": "att_rl_pilot_notok",
                 "enforce_c8_contract": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
 
 
@@ -2553,36 +2331,17 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Public `stage='eval'` populates accurate math-level, grounding-variant, tool-chain, and KV diagnostics."""
-    from tokenizers import Tokenizer  # noqa: PLC0415
-    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
-    from tokenizers.models import BPE  # noqa: PLC0415
-    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
-    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
-
     from aro.data.chat_format import (  # noqa: PLC0415
         IM_END_ID,
         TOOL_CALL_CLOSE_ID,
         TOOL_CALL_OPEN_ID,
-        V5_SPECIAL_TOKENS,
     )
     from aro.inference import ActionBatch, StaticInferenceSession  # noqa: PLC0415
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
     from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"],
-        trainer=BpeTrainer(
-            vocab_size=384,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
+    tok = train_tiny_tokenizer(["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"])
     tok_path = tmp_path / "tok.json"
     tok.save(str(tok_path))
 
@@ -2611,7 +2370,6 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
         cases_per_domain=3,
         seed=42,
         max_new_tokens=512,
-        grounded_budget=256,
         grounded_cases=10,
         model_max_seq_len=2048,
     )
@@ -2729,14 +2487,9 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
             group_indices=tuple(range(len(acts))),
         )
 
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with monkeypatch.context() as mp:
         mp.setattr(StaticInferenceSession, "sample_actions", _diag_sample)
-        _, ev_out = posttrain_worker.run_worker_payload(
+        _, ev_out = _run_payload(
             {
                 "stage": "eval",
                 "eval_stage": "sft",
@@ -2752,9 +2505,8 @@ def test_eval_domain_diagnostics_summary(  # noqa: PLR0912, PLR0914, PLR0915
                 "attempt_relpath": "att_diag_summary",
                 "enforce_c8_contract": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
 
     diag = cast("dict[str, object]", ev_out["domain_diagnostics"])
@@ -2826,31 +2578,11 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Public `stage='eval'` wires `reference_report_path`/`reference_checkpoint` and uses a generous default budget."""
-    from tokenizers import Tokenizer  # noqa: PLC0415
-    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
-    from tokenizers.models import BPE  # noqa: PLC0415
-    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
-    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
-
-    from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.nn_utils import seed_all  # noqa: PLC0415
-    from aro.train import posttrain_worker  # noqa: PLC0415
     from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"],
-        trainer=BpeTrainer(
-            vocab_size=384,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
+    tok = train_tiny_tokenizer(["Compute 1+1=2 \\boxed{2} def solve(x): return x Project Aurora DOC-01 user assistant Yes No"])
     tok_path = tmp_path / "tok.json"
     tok.save(str(tok_path))
 
@@ -2872,14 +2604,8 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
     save_model_checkpoint(ckpt_p, m, model_kind="aro", precision="fp32", training_seq_len=2048, summary={})
     ckpt_sha = sha256_file(ckpt_p)
 
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-
     # 1. Real unmocked inference omitting `eval_max_new_tokens` uses a generous default budget (> 32 tokens).
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, out_default = posttrain_worker.run_worker_payload(
+    _, out_default = _run_payload(
         {
             "stage": "eval",
             "eval_stage": "sft",
@@ -2893,16 +2619,14 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
             "attempt_relpath": "att_default_budget",
             "enforce_c8_contract": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     default_cases = cast("list[dict[str, object]]", cast("dict[str, object]", out_default["report"])["cases"])
     assert max(int(str(c["output_tokens"])) for c in default_cases) > 32
 
     # 1b. Omitting reference on SFT comparative eval rejects promotion with `reference_primary_delta=None`.
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, out1 = posttrain_worker.run_worker_payload(
+    _, out1 = _run_payload(
         {
             "stage": "eval",
             "eval_stage": "sft",
@@ -2919,9 +2643,8 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
             "attempt_relpath": "att_no_ref",
             "enforce_c8_contract": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     promo1 = cast("dict[str, object]", out1["promotion"])
     assert out1["promoted"] is False
@@ -2930,8 +2653,7 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
     assert len(cast("list[object]", promo1["reasons"])) > 0
 
     # 2. Passing `reference_checkpoint` reuses verified cache, persists `reference_report.json`, and populates delta.
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-    _, out_ref_ckpt = posttrain_worker.run_worker_payload(
+    _, out_ref_ckpt = _run_payload(
         {
             "stage": "eval",
             "eval_stage": "sft",
@@ -2950,9 +2672,8 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
             "attempt_relpath": "att_ref_ckpt",
             "enforce_c8_contract": False,
         },
-        data_root=tmp_path,
-        output_root=tmp_path,
-        device_type="cpu",
+        tmp_path,
+        monkeypatch,
     )
     assert out_ref_ckpt["baseline_cache_hit"] is True
     assert out_ref_ckpt["reference_cache_hit"] is True
@@ -2983,9 +2704,8 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
     }
 
     def run_with_report(**overrides: object) -> dict[str, object]:
-        monkeypatch.setenv("MASTER_PORT", str(_free_port()))
-        _, result = posttrain_worker.run_worker_payload(
-            {**ref_payload, **overrides}, data_root=tmp_path, output_root=tmp_path, device_type="cpu"
+        _, result = _run_payload(
+            {**ref_payload, **overrides}, tmp_path, monkeypatch
         )
         return result
 
@@ -3020,40 +2740,21 @@ def test_eval_stage_reference_report_path_and_generous_default_budget(  # noqa: 
 
 
 @pytest.mark.parametrize("failure", ["reused_call_id", "unverified_python_result"])
-def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0914, PLR0915
+def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0914
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     """`python_tool` eval surfaces exact `step_python_tool_turn` errors in `failure_reason` and `domain_diagnostics`."""
-    from tokenizers import Tokenizer  # noqa: PLC0415
-    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
-    from tokenizers.models import BPE  # noqa: PLC0415
-    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
-    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
-
     from aro.data.chat_format import (  # noqa: PLC0415
         IM_END_ID,
         TOOL_CALL_CLOSE_ID,
         TOOL_CALL_OPEN_ID,
-        V5_SPECIAL_TOKENS,
     )
     from aro.inference import ActionBatch, StaticInferenceSession  # noqa: PLC0415
     from aro.models.aro_lm import AROLanguageModel  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
     from aro.train.train_lm import save_model_checkpoint  # noqa: PLC0415
 
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ['{"id":"c0","name":"run_python","arguments":{"code":"print(1)"}}', r"\boxed{1}"],
-        trainer=BpeTrainer(
-            vocab_size=320,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
+    tok = train_tiny_tokenizer(['{"id":"c0","name":"run_python","arguments":{"code":"print(1)"}}', r"\boxed{1}"], vocab_size=320)
     tok_path = tmp_path / "tok.json"
     tok.save(str(tok_path))
 
@@ -3082,7 +2783,6 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
         cases_per_domain=1,
         seed=42,
         max_new_tokens=128,
-        grounded_budget=256,
         model_max_seq_len=2048,
     )
     python_case = next(c for c in panel.cases if c.domain == "python_tool")
@@ -3123,14 +2823,9 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
             group_indices=tuple(range(len(acts))),
         )
 
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-    monkeypatch.setenv("MASTER_PORT", str(_free_port()))
     with monkeypatch.context() as mp:
         mp.setattr(StaticInferenceSession, "sample_actions", _scripted_sample)
-        _, ev_out = posttrain_worker.run_worker_payload(
+        _, ev_out = _run_payload(
             {
                 "stage": "eval",
                 "eval_stage": "sft",
@@ -3145,9 +2840,8 @@ def test_python_tool_failure_diagnostics_surface_exact_step_error(  # noqa: PLR0
                 "attempt_relpath": "att_py_diag_reused_id",
                 "enforce_c8_contract": False,
             },
-            data_root=tmp_path,
-            output_root=tmp_path,
-            device_type="cpu",
+            tmp_path,
+            monkeypatch,
         )
     assert turn_cursor == len(scripted_turns)
     rep_cases = cast("list[dict[str, object]]", cast("dict[str, object]", ev_out["report"])["cases"])
@@ -3162,30 +2856,11 @@ def test_rl_task_batch_python_tool_covers_all_eight_families() -> None:
     """`_make_rl_task_batch` stratifies `python_tool` so all 8 families appear uniformly."""
     from collections import Counter  # noqa: PLC0415
 
-    from tokenizers import Tokenizer  # noqa: PLC0415
-    from tokenizers.decoders import ByteLevel as ByteLevelDecoder  # noqa: PLC0415
-    from tokenizers.models import BPE  # noqa: PLC0415
-    from tokenizers.pre_tokenizers import ByteLevel  # noqa: PLC0415
-    from tokenizers.trainers import BpeTrainer  # noqa: PLC0415
-
-    from aro.data.chat_format import V5_SPECIAL_TOKENS  # noqa: PLC0415
     from aro.train import posttrain_worker  # noqa: PLC0415
 
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ["system user assistant tool run_python Project Aurora DOC-01 SKU-100"],
-        trainer=BpeTrainer(
-            vocab_size=256,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
+    tok = train_tiny_tokenizer(["system user assistant tool run_python Project Aurora DOC-01 SKU-100"], vocab_size=256)
     capped, _ = posttrain_worker._make_rl_task_batch(  # pyright: ignore[reportPrivateUsage]
-        tok, batch_idx=0, prompts_per_batch=16, seed=42, grounded_budget=256, max_new_tokens=8,
+        tok, batch_idx=0, prompts_per_batch=16, seed=42, max_new_tokens=8,
     )
     assert all(0 < t.max_new_tokens <= 8 for t in capped)
     fams: Counter[str] = Counter()
@@ -3195,7 +2870,6 @@ def test_rl_task_batch_python_tool_covers_all_eight_families() -> None:
             batch_idx=batch_idx,
             prompts_per_batch=16,
             seed=42,
-            grounded_budget=256,
             max_new_tokens=256,
         )
         for t in tasks:

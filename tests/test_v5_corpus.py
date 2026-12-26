@@ -12,6 +12,8 @@ import pytest
 import torch
 from tokenizers import Tokenizer
 
+from tests.tiny_corpus import pack_block
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -69,7 +71,6 @@ from aro.data.v5_packer import (
     PackableRecord,
     ProportionalRawMixer,
     allocate_integer_quotas,
-    pack_v5_block,
     schedule_atomic_updates_with_report,
     stable_pack_digest,
     verify_atomic_block_invariants,
@@ -95,6 +96,7 @@ from aro.data.v5_recipe import (
     verify_cooldown_v2_tail_composition,
     verify_packed_phase_composition,
     write_v5_capability_eval_panel,
+    write_v5_complete_marker,
     write_v5_raw_eval_split,
     write_v5_root_manifest,
 )
@@ -187,7 +189,7 @@ def test_canonical_json_and_bounded_ast_parser() -> None:
         with pytest.raises(ValueError, match=pat):
             _ = safe_parse_json_or_py_literal(bad)
     with pytest.raises(ValueError, match="byte limit"):
-        _ = safe_parse_json_or_py_literal('"' + "a" * 200 + '"', max_bytes=64)
+        _ = safe_parse_json_or_py_literal('"' + "a" * 131_072 + '"')
     with pytest.raises(ValueError, match="Non-finite"):
         _ = canonical_json({"x": float("inf")})
     with pytest.raises(ValueError, match="Unsupported value"):
@@ -501,7 +503,7 @@ def test_v5_packer_exact_shard_math_and_atomic_strided_reader(tmp_path: Path) ->
         for j in range(12)
     ]
 
-    res = pack_v5_block(
+    res = pack_block(
         root_dir=tmp_path,
         subdir="main",
         block_id=0,
@@ -681,13 +683,13 @@ def test_v5_recipe_quotas_routing_eval_writers_and_root_manifest(tmp_path: Path)
         )
     # Preset validation edge checks.
     with pytest.raises(ValueError, match="vocab_size"):
-        _ = V5CorpusPreset("bad", 1024, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10)
+        _ = V5CorpusPreset("bad", 1024, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
     with pytest.raises(ValueError, match="update_tokens"):
-        _ = V5CorpusPreset("bad", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 1024, 100, 100, 1, 10, 1000, 10)
+        _ = V5CorpusPreset("bad", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 1024, 100, 100, 1, 10, 1000, 10, 8, 8)
     with pytest.raises(ValueError, match="positive"):
-        _ = V5CorpusPreset("bad", 49_152, 0, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10)
+        _ = V5CorpusPreset("bad", 49_152, 0, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
     with pytest.raises(ValueError, match="divisible"):
-        _ = V5CorpusPreset("bad", 49_152, 8, 4, 2, 8, 500, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10)
+        _ = V5CorpusPreset("bad", 49_152, 8, 4, 2, 8, 500, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
     with pytest.raises(ValueError, match="min_labels"):
         _ = write_v5_raw_eval_split(tmp_path / "x.bin", [], min_labels=0, byte_lengths=np.zeros(64, dtype=np.uint16))
 
@@ -723,13 +725,12 @@ def test_v5_recipe_quotas_routing_eval_writers_and_root_manifest(tmp_path: Path)
         tmp_path / "eval" / "dev_capability.jsonl", [("magpie", "p0", rec)]
     )
     assert cap_meta["count"] == 1
-    root_sha, m_path = write_v5_root_manifest(
-        tmp_path,
-        {"recipe_sha256": smoke.recipe_sha256(), "tokenizer_sha256": "a" * 64},
-    )
+    root_fields: dict[str, object] = {"recipe_sha256": smoke.recipe_sha256(), "tokenizer_sha256": "a" * 64}
+    root_sha = write_v5_root_manifest(tmp_path, root_fields)
+    _ = write_v5_complete_marker(tmp_path, root_fields, root_sha)
     assert len(root_sha) == 64
     assert (tmp_path / "COMPLETE.json").is_file()
-    assert m_path.endswith("manifest.json")
+    assert (tmp_path / "manifest.json").is_file()
 
 
 def test_v5_long_eval_quotas_use_long_capable_sources_only() -> None:
@@ -768,7 +769,6 @@ def test_v5_atomic_capacity_donates_shortfall_without_starving_other_classes() -
         V5_EXT_PPM,
         ext_supply,
         min_class_fulfillment=0.80,
-        pre_multiplied_sources=frozenset(ext_pools),
     )
     assert ext_plan.feasible_targets["smolagents"] == 0
     assert ext_plan.class_fulfillment["tools"] >= 0.80
@@ -794,7 +794,6 @@ def test_v5_atomic_capacity_donates_shortfall_without_starving_other_classes() -
         V5_LONG_EXT_PPM,
         le_supply,
         min_class_fulfillment=0.50,
-        pre_multiplied_sources=frozenset(le_pools),
     )
     assert le_plan.class_fulfillment["chat"] >= 0.50
     assert le_plan.class_fulfillment["tools"] >= 0.50
@@ -878,7 +877,7 @@ def test_v5_extension_packing_preserves_long_raw_and_pg19_mix(tmp_path: Path) ->
     )
     blens = np.full(128, 2, dtype="<u2")
     blens[:32] = 0
-    res = pack_v5_block(
+    res = pack_block(
         root_dir=tmp_path,
         subdir="ext_real",
         block_id=0,
@@ -973,7 +972,7 @@ def test_v5_long_extension_packing_fills_adjacent_atomic_gaps_with_long_raw(tmp_
     )
     blens = np.full(128, 2, dtype="<u2")
     blens[:32] = 0
-    res = pack_v5_block(
+    res = pack_block(
         root_dir=tmp_path,
         subdir="le_real",
         block_id=0,
@@ -998,7 +997,7 @@ def test_v5_long_extension_packing_fills_adjacent_atomic_gaps_with_long_raw(tmp_
 
     # Without closable filler, adjacent partial gap > 1024 fails cleanly during reservation.
     with pytest.raises(RuntimeError, match="without gap conflict"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path,
             subdir="le_fail",
             block_id=0,
@@ -1059,6 +1058,7 @@ def test_v5_staged_iterator_close_releases_tokens_mmap_fd(tmp_path: Path) -> Non
     np.full(n_docs, doc_len, dtype="<u4").tofile(sdir / "lengths.u32")
     _ = (sdir / "digests.bin").write_bytes(b"".join(i.to_bytes(16, "big") for i in range(n_docs)))
     _ = (sdir / "group_digests.bin").write_bytes(b"".join((100 + i).to_bytes(16, "big") for i in range(n_docs)))
+    _ = (sdir / "rendered_digests.bin").write_bytes(b"".join((200 + i).to_bytes(16, "big") for i in range(n_docs)))
     _ = (sdir / "splits.u8").write_bytes(bytes([SPLIT_TO_U8["train"]] * n_docs))
     _ = (sdir / "kinds.u8").write_bytes(bytes([KIND_TO_U8["raw"]] * n_docs))
 
@@ -1068,6 +1068,9 @@ def test_v5_staged_iterator_close_releases_tokens_mmap_fd(tmp_path: Path) -> Non
         blocked_content=set(),
         blocked_groups=set(),
         record_meta_out={},
+        blocked_rendered=set(),
+        reserved_content=set(),
+        reserved_groups=set(),
     )
     _ = next(it)
     _ = next(it)
@@ -1173,7 +1176,7 @@ def test_v5_packer_bundles_short_atomic_records_and_preserves_long_raw_share(tmp
     ]
     blens = np.full(128, 3, dtype=np.uint16)
     blens[:32] = 0
-    res = pack_v5_block(
+    res = pack_block(
         root_dir=tmp_path,
         subdir="extension",
         block_id=0,
@@ -1368,6 +1371,7 @@ def test_cooldown_v2_p0_1_parent_firewall_index_and_main_blocks_verification(tmp
     from aro.data.sota_corpus import BenchmarkFirewall  # noqa: PLC0415
     from aro.data.v5_recipe import (  # noqa: PLC0415
         write_v5_capability_eval_panel,
+        write_v5_complete_marker,
         write_v5_raw_eval_split,
         write_v5_root_manifest,
     )
@@ -1393,7 +1397,7 @@ def test_cooldown_v2_p0_1_parent_firewall_index_and_main_blocks_verification(tmp
     assert root_fw_sha != nested_fw_sha
 
     raw_docs_m = [PackableRecord("fineweb", f"m{i}", tuple([40] * 63), atomic=False) for i in range(64)]
-    main_res = pack_v5_block(
+    main_res = pack_block(
         root_dir=parent_dir,
         subdir="main",
         block_id=0,
@@ -1413,7 +1417,7 @@ def test_cooldown_v2_p0_1_parent_firewall_index_and_main_blocks_verification(tmp
     main_blocks_sha = write_v5_blocks_manifest(parent_dir, "main", [main_res])
 
     raw_docs_e = [PackableRecord("long_fineweb", f"e{i}", tuple([41] * 63), atomic=False) for i in range(64)]
-    ext_res = pack_v5_block(
+    ext_res = pack_block(
         root_dir=parent_dir,
         subdir="extension",
         block_id=0,
@@ -1449,42 +1453,40 @@ def test_cooldown_v2_p0_1_parent_firewall_index_and_main_blocks_verification(tmp
         [asdict(LongDocumentRecord(0, 8, 16, (40,) * 8))],
     )
 
-    _ = write_v5_root_manifest(
-        parent_dir,
-        {
-            "schema": "sota_v5",
-            "preset_name": "smoke_v5",
-            "seed": V5_SEED,
-            "recipe_sha256": "1" * 64,
-            "tokenizer_sha256": tok_sha,
-            "byte_table_sha256": bt_sha,
-            "firewall_index_sha256": root_fw_sha,
-            "eod_token_id": EOD_ID,
-            "vocab_size": tok.get_vocab_size(),
-            "main_blocks_sha256": main_blocks_sha,
-            "extension_blocks_sha256": ext_blocks_sha,
-            "main_tokens": main_res.scored_targets,
-            "extension_tokens": ext_res.scored_targets,
-            "extension_utf8_bytes": ext_res.record.utf8_bytes,
-            "long_eval_docs": 1,
-            "long_docs_sha256": long_docs_sha,
-            "dev_stats": {
-                "filename": dev_stats.filename,
-                "num_tokens": dev_stats.num_tokens,
-                "num_utf8_bytes": dev_stats.num_utf8_bytes,
-                "num_docs": dev_stats.num_docs,
-                "sha256": dev_stats.sha256,
-            },
-            "final_stats": {
-                "filename": fin_stats.filename,
-                "num_tokens": fin_stats.num_tokens,
-                "num_utf8_bytes": fin_stats.num_utf8_bytes,
-                "num_docs": fin_stats.num_docs,
-                "sha256": fin_stats.sha256,
-            },
+    parent_fields: dict[str, object] = {
+        "schema": "sota_v5",
+        "preset_name": "smoke_v5",
+        "seed": V5_SEED,
+        "recipe_sha256": "1" * 64,
+        "tokenizer_sha256": tok_sha,
+        "byte_table_sha256": bt_sha,
+        "firewall_index_sha256": root_fw_sha,
+        "eod_token_id": EOD_ID,
+        "vocab_size": tok.get_vocab_size(),
+        "main_blocks_sha256": main_blocks_sha,
+        "extension_blocks_sha256": ext_blocks_sha,
+        "main_tokens": main_res.scored_targets,
+        "extension_tokens": ext_res.scored_targets,
+        "extension_utf8_bytes": ext_res.record.utf8_bytes,
+        "long_eval_docs": 1,
+        "long_docs_sha256": long_docs_sha,
+        "dev_stats": {
+            "filename": dev_stats.filename,
+            "num_tokens": dev_stats.num_tokens,
+            "num_utf8_bytes": dev_stats.num_utf8_bytes,
+            "num_docs": dev_stats.num_docs,
+            "sha256": dev_stats.sha256,
         },
-        write_complete_marker=True,
-    )
+        "final_stats": {
+            "filename": fin_stats.filename,
+            "num_tokens": fin_stats.num_tokens,
+            "num_utf8_bytes": fin_stats.num_utf8_bytes,
+            "num_docs": fin_stats.num_docs,
+            "sha256": fin_stats.sha256,
+        },
+    }
+    parent_root = write_v5_root_manifest(parent_dir, parent_fields)
+    _ = write_v5_complete_marker(parent_dir, parent_fields, parent_root)
 
     # Must succeed even though parent_dir/firewall_bin/firewall_index.json has a different SHA-256!
     parent_raw, verified_fw_path, verified_main_sha = _verify_cd2_parent_artifacts(parent_dir)
@@ -1772,7 +1774,7 @@ def test_cooldown_v2_p1_1_historical_main_exposure_reconstruction_and_caps(tmp_p
         for j in range(4)
     ]
     raw_docs = [PackableRecord("fineweb", f"r_{i}", tuple([50] * 63), atomic=False) for i in range(64)]
-    main_res = pack_v5_block(
+    main_res = pack_block(
         root_dir=parent_dir,
         subdir="main",
         block_id=0,
@@ -1854,7 +1856,7 @@ def test_cooldown_v2_p1_1_historical_main_exposure_reconstruction_and_caps(tmp_p
         for j in range(6)
     ]
     v2_raw = [PackableRecord("fineweb", f"vr_{i}", tuple([51] * 63), atomic=False) for i in range(256)]
-    ext_res = pack_v5_block(
+    ext_res = pack_block(
         root_dir=v2_dir,
         subdir="extension",
         block_id=0,
@@ -1921,7 +1923,7 @@ def test_cooldown_v2_p1_1_fim_parent_alias_reconstruction(tmp_path: Path) -> Non
     assert b01_fim.body_ids != cd2_fim.body_ids
 
     fim_parent_dir = tmp_path / "parent_fim"
-    fim_main_res = pack_v5_block(
+    fim_main_res = pack_block(
         root_dir=fim_parent_dir,
         subdir="main",
         block_id=0,

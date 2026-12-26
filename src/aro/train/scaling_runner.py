@@ -40,7 +40,6 @@ from aro.geometry import (
 )
 from aro.kernels import aro_runtime_mode, fast_hopper_mode, hopper_fp8_mode
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
-from aro.models.checkpoint import load_checkpoint
 from aro.nn_utils import (
     HybridMuonAdamW,
     ModelOptimizerConfig,
@@ -97,7 +96,7 @@ if TYPE_CHECKING:
     from aro.train.train_lm import CooldownCurve
 
 type BpbAccountingKind = Literal["exact_target_bytes", "split_ratio_estimate"]
-type BatchReaderMode = Literal["contiguous", "strided"]
+type BatchReaderMode = Literal["strided"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +215,7 @@ class ScalingJobSpec:
             emb_seed=opt_int("emb_seed"),
             body_seed=opt_int("body_seed"),
             batch_reader_mode=parse_choice(
-                "batch_reader_mode", raw.get("batch_reader_mode", "strided"), ("contiguous", "strided")
+                "batch_reader_mode", raw.get("batch_reader_mode", "strided"), ("strided",)
             ),
             freeze_embeddings=parse_bool("freeze_embeddings", raw.get("freeze_embeddings", False)),
             resume_from=str(resume_raw) if resume_raw is not None else None,
@@ -403,93 +402,6 @@ def save_inference_checkpoint(
     )
 
 
-def average_inference_checkpoints(  # noqa: PLR0914
-    paths_and_weights: Sequence[tuple[Path, float]],
-    out_path: Path,
-    *,
-    dev_metrics: dict[str, object] | None = None,
-) -> str:
-    """Sequentially average inference checkpoints on CPU, preserving terminal fixed buffers.
-
-    Loads the terminal checkpoint as the base model (retaining fixed buffers such as
-    `frame_contrasts` unchanged), streams each source checkpoint on CPU via `mmap=True` to
-    accumulate the weighted parameter sum, records source hashes/weights and `"phase"` in
-    `summary`, and returns the SHA-256 hex digest of `out_path`.
-    """
-    if not paths_and_weights:
-        raise ValueError("paths_and_weights must be non-empty")
-    weight_sum = sum(w for _, w in paths_and_weights)
-    if any(not math.isfinite(w) or w <= 0.0 for _, w in paths_and_weights) or not math.isclose(
-        weight_sum, 1.0, rel_tol=0.0, abs_tol=1e-6
-    ):
-        raise ValueError(f"Averaging weights must be positive and sum to 1.0, got sum={weight_sum}")
-
-    terminal_path, _ = paths_and_weights[-1]
-    terminal_loaded = load_checkpoint(terminal_path, device="cpu")
-    averaged_model = terminal_loaded.model
-    terminal_payload = terminal_loaded.payload
-    model_kind: ModelKind = parse_choice("model_kind", terminal_payload["model_kind"], MODEL_KINDS)
-    model_cfg_raw = dict(cast("dict[str, object]", terminal_payload["model_cfg"]))
-    precision = terminal_payload.get("precision")
-    training_seq_len = terminal_payload.get("training_seq_len")
-    terminal_summary = dict(cast("dict[str, object]", terminal_payload.get("summary", {})))
-    del terminal_loaded, terminal_payload
-
-    named_params = tuple(averaged_model.named_parameters())
-    sources: list[dict[str, object]] = []
-    for idx, (ckpt_path, weight) in enumerate(paths_and_weights):
-        ckpt_sha = sha256_file(ckpt_path)
-        raw = cast(
-            "dict[str, object]",
-            torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True),
-        )
-        if raw.get("model_cfg") != model_cfg_raw:
-            raise ValueError(f"Checkpoint {ckpt_path} model_cfg differs from terminal checkpoint")
-        state = cast("dict[str, Tensor]", raw["state_dict"])
-        summary = cast("dict[str, object]", raw.get("summary", {}))
-        sources.append(
-            {
-                "path": ckpt_path.name,
-                "sha256": ckpt_sha,
-                "weight": float(weight),
-                "step": summary.get("step"),
-            }
-        )
-        with torch.no_grad():
-            for name, param in named_params:
-                src_t = state[name]
-                if idx == 0:
-                    _ = param.copy_(src_t)
-                    _ = param.mul_(float(weight))
-                else:
-                    _ = param.add_(src_t, alpha=float(weight))
-        del raw, state
-
-    base_summary = {
-        k: v
-        for k, v in terminal_summary.items()
-        if not k.startswith("dev_") and not k.startswith("final_dev_")
-    }
-    out_summary: dict[str, object] = {
-        **base_summary,
-        "phase": str(terminal_summary.get("phase") or "extension"),
-        "averaging": {
-            "method": "weighted_parameter_average",
-            "sources": sources,
-            "weights": [float(w) for _, w in paths_and_weights],
-        },
-    }
-    if dev_metrics is not None:
-        out_summary.update(dev_metrics)
-    extra_meta: dict[str, object] = {"summary": out_summary}
-    if precision is not None:
-        extra_meta["precision"] = precision
-    if training_seq_len is not None:
-        extra_meta["training_seq_len"] = training_seq_len
-    save_model_checkpoint(out_path, averaged_model, model_kind=model_kind, **extra_meta)
-    return sha256_file(out_path)
-
-
 def compute_run_lineage_sha256(spec: ScalingJobSpec, manifest: PackedCorpusManifest) -> str:
     """Compute canonical SHA-256 over ALL immutable training, trajectory, eval, and corpus semantics."""
     payload: dict[str, object] = {
@@ -560,76 +472,51 @@ def _compute_probe_manifest_sha256(
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-@dataclass(frozen=True, slots=True)
-class _ResumeSnapshot:
-    """Full state saved for exact resumable WSD segments, phase transitions, and cooldown forks."""
-
-    model: AROLanguageModel
-    opt: torch.optim.Optimizer
-    spec: ScalingJobSpec
-    manifest: PackedCorpusManifest
-    lineage_sha256: str
-    global_step: int
-    tokens_seen: int
-    distinct_tokens_seen: int
-    data_cursor: int
-    history: list[TierALogEntry]
-    dev: torch.device
-    parent_checkpoint_sha256: str | None = None
-    phase_origin_checkpoint_sha256: str | None = None
-    attempt_id: str = ""
-    cumulative_clipped_steps: int = 0
-    nonfinite_events: int = 0
-    optimizer_state_override: dict[str, object] | None = None
-
-
 def _save_resume_checkpoint(
     path: Path,
-    snap: _ResumeSnapshot,
+    rt: SegmentRuntime,
+    spec: ScalingJobSpec,
+    st: _SegmentLoopState,
+    optimizer_state_override: dict[str, object] | None,
 ) -> None:
-    cuda_rng = (
-        torch.cuda.get_rng_state(snap.dev).cpu()
-        if snap.dev.type == "cuda"
-        else None
-    )
+    """Save full state for exact resumable WSD segments, phase transitions, and cooldown forks."""
+    cuda_rng = torch.cuda.get_rng_state(rt.dev).cpu() if rt.dev.type == "cuda" else None
     opt_state = (
-        snap.optimizer_state_override
-        if snap.optimizer_state_override is not None
-        else snap.opt.state_dict()
+        optimizer_state_override if optimizer_state_override is not None else rt.opt.state_dict()
     )
     payload: dict[str, object] = {
-        "model_state": cpu_state_dict(snap.model),
+        "model_state": cpu_state_dict(rt.model),
         "optimizer_state": opt_state,
-        "global_step": snap.global_step,
-        "tokens_seen": snap.tokens_seen,
-        "distinct_tokens_seen": snap.distinct_tokens_seen,
+        "global_step": st.global_step,
+        "tokens_seen": st.tokens_seen,
+        "distinct_tokens_seen": st.distinct_tokens,
         "schedule_state": {
-            "peak_lr": snap.spec.peak_lr,
-            "min_lr": snap.spec.resolved_min_lr,
-            "warmup_steps": snap.spec.warmup_steps,
-            "cooldown_start_step": snap.spec.cooldown_start_step,
-            "cooldown_steps": snap.spec.cooldown_steps,
-            "cooldown_curve": snap.spec.cooldown_curve,
+            "peak_lr": spec.peak_lr,
+            "min_lr": spec.resolved_min_lr,
+            "warmup_steps": spec.warmup_steps,
+            "cooldown_start_step": spec.cooldown_start_step,
+            "cooldown_steps": spec.cooldown_steps,
+            "cooldown_curve": spec.cooldown_curve,
         },
-        "data_cursor": snap.data_cursor,
-        "batch_reader_mode": snap.spec.batch_reader_mode,
-        "data_order_seed": snap.manifest.seed,
+        "data_cursor": st.data_cursor,
+        "batch_reader_mode": spec.batch_reader_mode,
+        "data_order_seed": rt.manifest.seed,
         "python_rng_state": random.getstate(),
         "torch_cpu_rng_state": torch.get_rng_state(),
         "torch_cuda_rng_state": cuda_rng,
-        "model_config": asdict(snap.model.cfg),
-        "training_config": snap.spec.to_payload(),
-        "tokenizer_hash": snap.manifest.tokenizer_sha256,
-        "corpus_manifest_hash": snap.manifest.train.sha256,
-        "lineage_sha256": snap.lineage_sha256,
-        "parent_checkpoint_sha256": snap.parent_checkpoint_sha256,
-        "phase_origin_checkpoint_sha256": snap.phase_origin_checkpoint_sha256,
-        "attempt_id": snap.attempt_id,
+        "model_config": asdict(rt.model.cfg),
+        "training_config": spec.to_payload(),
+        "tokenizer_hash": rt.manifest.tokenizer_sha256,
+        "corpus_manifest_hash": rt.manifest.train.sha256,
+        "lineage_sha256": rt.lineage_sha256,
+        "parent_checkpoint_sha256": st.parent_checkpoint_sha256,
+        "phase_origin_checkpoint_sha256": st.phase_origin_checkpoint_sha256,
+        "attempt_id": st.attempt_id,
         "code_revision": current_git_revision(),
-        "precision": snap.spec.precision,
-        "cumulative_clipped_steps": snap.cumulative_clipped_steps,
-        "nonfinite_events": snap.nonfinite_events,
-        "history": [asdict(h) for h in snap.history],
+        "precision": spec.precision,
+        "cumulative_clipped_steps": st.telemetry_counters["cumulative_clipped_steps"],
+        "nonfinite_events": st.telemetry_counters["nonfinite_events"],
+        "history": [asdict(h) for h in st.history],
     }
     write_checkpoint(path, payload)
 
@@ -747,7 +634,6 @@ def _validate_resume_lineage(  # noqa: PLR0912, PLR0914, PLR0915
     )
     allow_cooldown_override = is_main_to_extension and not saved_already_cooled
     locked_fields: tuple[str, ...] = (
-        "batch_reader_mode",
         "optimizer_mode",
         "precision",
         "fp8_mode",
@@ -931,11 +817,10 @@ def capture_production_graph(  # noqa: PLR0913
     opt: torch.optim.Optimizer,
     dev: torch.device,
     *,
-    local_grad_accum_steps: int | None = None,
+    local_grad_accum_steps: int,
 ) -> CudaGraphStepRunner | None:
     """Capture the production CUDA Graph step (`None` when graphs are off or not on CUDA)."""
     if spec.use_cuda_graph and dev.type == "cuda":
-        accum = spec.grad_accum_steps if local_grad_accum_steps is None else local_grad_accum_steps
         sample_ids = torch.zeros((spec.microbatch_size, spec.seq_len), dtype=torch.long, device=dev)
         pack_ctx = model.packed_qkv_for_capture() if spec.fast_hopper else nullcontext()
         with pack_ctx:
@@ -943,7 +828,7 @@ def capture_production_graph(  # noqa: PLR0913
                 loss_fn,
                 opt,
                 (sample_ids, sample_ids),
-                grad_accum_steps=accum,
+                grad_accum_steps=local_grad_accum_steps,
                 loss_scale=1.0 / float(spec.grad_accum_steps),
             )
     return None
@@ -954,11 +839,6 @@ def _open_sharded_corpus(
     manifest: PackedCorpusManifest,
     spec: ScalingJobSpec,
 ) -> tuple[StridedBlockReader, list[int]]:
-    if spec.batch_reader_mode != "strided":
-        raise ValueError(
-            f"Sharded corpus {spec.corpus_subdir!r} supports only batch_reader_mode='strided', "
-            + f"got {spec.batch_reader_mode!r}"
-        )
     raw_blocks = cast(
         "list[dict[str, object]]",
         json.loads((corpus_dir / manifest.train.filename).read_text(encoding="utf-8")),
@@ -1167,7 +1047,7 @@ def execute_step_update(
             loss_scale=1.0 / float(spec.grad_accum_steps),
         )
     if rt.grad_reducer is not None:
-        rt.grad_reducer.allreduce_sum_(rt.trainable_params, ctx)
+        rt.grad_reducer.allreduce_sum_(ctx)
         loss_t = allreduce_sum_tensor_(loss_t.detach().clone(), ctx)
     can_replay_update = (
         rt.graph_runner is not None
@@ -1227,8 +1107,6 @@ class _SegmentLoopState:
     attempt_id: str = ""
     parent_checkpoint_sha256: str | None = None
     phase_origin_checkpoint_sha256: str | None = None
-    cumulative_clipped_steps: int = 0
-    nonfinite_events: int = 0
 
 
 def _measure_module_grad_norms(model: AROLanguageModel) -> dict[str, float]:
@@ -1263,17 +1141,13 @@ def _sync_interval_telemetry(
     train_loss = float(loss_t.item())
     grad_norm = float(grad_norm_t.item())
     if bool(st.nonfinite_any_t.item()) or not math.isfinite(train_loss) or not math.isfinite(grad_norm):
-        st.nonfinite_events += 1
-        st.telemetry_counters["nonfinite_events"] = st.nonfinite_events
-        st.telemetry_counters["cumulative_clipped_steps"] = st.cumulative_clipped_steps
+        st.telemetry_counters["nonfinite_events"] += 1
         raise RuntimeError(
             f"Non-finite training state at step {st.global_step}: "
             + f"loss={train_loss}, grad_norm={grad_norm}"
         )
     clipped_interval = int(st.clipped_steps_t.item())
-    st.cumulative_clipped_steps += clipped_interval
-    st.telemetry_counters["cumulative_clipped_steps"] = st.cumulative_clipped_steps
-    st.telemetry_counters["nonfinite_events"] = st.nonfinite_events
+    st.telemetry_counters["cumulative_clipped_steps"] += clipped_interval
     max_gn_interval = float(st.max_grad_norm_t.item())
     _ = st.clipped_steps_t.zero_()
     _ = st.max_grad_norm_t.zero_()
@@ -1304,9 +1178,7 @@ def dev_eval_shape(spec: ScalingJobSpec) -> tuple[int, int]:
     return total // eval_mb, eval_mb
 
 
-def _eval_dev_reference(
-    rt: SegmentRuntime, spec: ScalingJobSpec
-) -> tuple[float, float, BpbAccountingKind, int, int]:
+def _eval_dev_reference(rt: SegmentRuntime, spec: ScalingJobSpec) -> tuple[float, float, int, int]:
     """Evaluate exact masked target-byte dev NLL and BPB in strict FP32."""
     eval_n_batches, eval_batch_size = dev_eval_shape(spec)
     ctx = rt.dist_ctx
@@ -1314,7 +1186,6 @@ def _eval_dev_reference(
     def _reduce_sum(t: Tensor) -> Tensor:
         return allreduce_sum_tensor_(t, ctx)
 
-    reduce_fn: Callable[[Tensor], Tensor] | None = _reduce_sum if ctx.is_distributed else None
     with highest_precision_scope(), aro_runtime_mode("reference"):
         m = exact_masked_text_bpb(
             rt.model,
@@ -1327,9 +1198,9 @@ def _eval_dev_reference(
             max_eval_tokens=2048,
             rank=ctx.rank,
             world_size=ctx.world_size,
-            reduce_fn=reduce_fn,
+            reduce_fn=_reduce_sum,
         )
-        return m.mean_nll, m.bpb, "exact_target_bytes", m.scored_targets, m.scored_utf8_bytes
+        return m.mean_nll, m.bpb, m.scored_targets, m.scored_utf8_bytes
 
 
 def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
@@ -1340,8 +1211,8 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
     step_metrics: tuple[Tensor, Tensor, float, int, int, float, int],
     *,
     is_milestone: bool,
-    save_resume: bool = True,
-) -> tuple[float, int]:
+    save_resume: bool,
+) -> float:
     loss_t, grad_norm_t, lr_now, eod_count, steps_since_eval, last_eval_t, end_target = step_metrics
     st.nonfinite_any_t = allreduce_any_bool_(st.nonfinite_any_t, rt.dist_ctx)
     train_loss, grad_norm, clipped_interval, max_gn_interval = _sync_interval_telemetry(
@@ -1353,7 +1224,6 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
     (
         st.dev_nll,
         st.dev_bpb,
-        bpb_kind,
         st.dev_scored_targets,
         st.dev_scored_utf8_bytes,
     ) = _eval_dev_reference(rt, spec)
@@ -1376,7 +1246,7 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
         grad_clipped=grad_norm > spec.grad_clip,
         clipped_steps_interval=clipped_interval,
         max_grad_norm_interval=max_gn_interval,
-        dev_bpb_kind=bpb_kind,
+        dev_bpb_kind="exact_target_bytes",
         dev_scored_targets=st.dev_scored_targets,
         dev_scored_utf8_bytes=st.dev_scored_utf8_bytes,
         dev_nll_sum=st.dev_nll * float(st.dev_scored_targets),
@@ -1398,8 +1268,8 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
             "grad_norm": round(entry.grad_norm, 6),
             "max_grad_norm_interval": round(entry.max_grad_norm_interval, 6),
             "clipped_steps_interval": entry.clipped_steps_interval,
-            "cumulative_clipped_steps": st.cumulative_clipped_steps,
-            "nonfinite_events": st.nonfinite_events,
+            "cumulative_clipped_steps": st.telemetry_counters["cumulative_clipped_steps"],
+            "nonfinite_events": st.telemetry_counters["nonfinite_events"],
             "dev_nll": round(entry.dev_nll, 6),
             "dev_bpb": round(entry.dev_bpb, 6),
             "dev_ppl": round(entry.dev_ppl, 4),
@@ -1418,7 +1288,6 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
         )
         _ = sys.stdout.flush()
     last_eval_t = time.perf_counter()
-    steps_since_eval = 0
 
     if is_milestone:
         ms_path = run_dir / f"step_{st.global_step:06d}.pt"
@@ -1433,28 +1302,7 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
             # Always publish the full resumable checkpoint BEFORE the inference checkpoint so
             # preemption can never leave an inference milestone without a resumable parent.
             if save_resume:
-                _save_resume_checkpoint(
-                    res_ms_path,
-                    _ResumeSnapshot(
-                        model=rt.model,
-                        opt=rt.opt,
-                        spec=spec,
-                        manifest=rt.manifest,
-                        lineage_sha256=rt.lineage_sha256,
-                        global_step=st.global_step,
-                        tokens_seen=st.tokens_seen,
-                        distinct_tokens_seen=st.distinct_tokens,
-                        data_cursor=st.data_cursor,
-                        history=st.history,
-                        dev=rt.dev,
-                        parent_checkpoint_sha256=st.parent_checkpoint_sha256,
-                        phase_origin_checkpoint_sha256=st.phase_origin_checkpoint_sha256,
-                        attempt_id=st.attempt_id,
-                        cumulative_clipped_steps=st.cumulative_clipped_steps,
-                        nonfinite_events=st.nonfinite_events,
-                        optimizer_state_override=opt_sd,
-                    ),
-                )
+                _save_resume_checkpoint(res_ms_path, rt, spec, st, opt_sd)
             save_inference_checkpoint(
                 ms_path,
                 rt.model,
@@ -1477,7 +1325,7 @@ def _maybe_log_and_checkpoint(  # noqa: PLR0913, PLR0914
         if st.global_step != end_target:
             barrier(rt.dist_ctx)
         st.saved_milestones.append(str(ms_path))
-    return last_eval_t, steps_since_eval
+    return last_eval_t
 
 
 def _write_run_telemetry_json(  # noqa: PLR0913
@@ -1645,7 +1493,7 @@ def _finalize_segment_result(  # noqa: PLR0914
             "fast_hopper": spec.fast_hopper,
             "fp8_mode": spec.fp8_mode,
             "applicability": "applicable" if (spec.fast_hopper and spec.fp8_mode != "off") else "inapplicable",
-            "nonfinite_events": st.nonfinite_events,
+            "nonfinite_events": st.telemetry_counters["nonfinite_events"],
         },
         geometry_diagnostics={
             "applicability": "applicable",
@@ -1673,8 +1521,8 @@ def _finalize_segment_result(  # noqa: PLR0914
             run_dir,
             spec=spec,
             result=result,
-            cumulative_clipped_steps=st.cumulative_clipped_steps,
-            nonfinite_events=st.nonfinite_events,
+            cumulative_clipped_steps=st.telemetry_counters["cumulative_clipped_steps"],
+            nonfinite_events=st.telemetry_counters["nonfinite_events"],
             module_grad_norms=_measure_module_grad_norms(rt.model),
             optimizer_components=opt_components,
         )
@@ -1802,20 +1650,25 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
     cum_clipped = int(str(ckpt_raw.get("cumulative_clipped_steps", 0)))
     cum_nonfinite = int(str(ckpt_raw.get("nonfinite_events", 0)))
     lineage_sha256 = compute_run_lineage_sha256(spec, manifest)
-    known_valid: set[Path] = set()
-    known_invalid: set[Path] = set()
 
-    def _json_matches_step(path: Path, *, is_telemetry: bool = False) -> bool:
-        if not path.is_file():
-            return False
+    def _telemetry_matches_step(path: Path) -> bool:
         try:
             doc = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
-            if is_telemetry:
-                counters = cast("dict[str, object]", doc.get("counters", {}))
-                return doc.get("status") == "completed" and int(str(counters.get("end_step", -1))) == resumed_step
-            return bool(doc.get("completed")) and int(str(doc.get("end_step", -1))) == resumed_step
+            counters = cast("dict[str, object]", doc.get("counters", {}))
+            return doc.get("status") == "completed" and int(str(counters.get("end_step", -1))) == resumed_step
         except (OSError, ValueError, TypeError, KeyError):
             return False
+
+    def _try_load_result(path: Path) -> ScalingSegmentResult | None:
+        try:
+            parsed = _parse_segment_result_dict(
+                cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return parsed if parsed.end_step == resumed_step and parsed.completed else None
+
+    stored = {p: _try_load_result(p) for p in (imm_res_path, latest_res_path)}
 
     def _publish(res: ScalingSegmentResult) -> ScalingSegmentResult:
         if ckpt_path.parent.resolve() != run_dir.resolve():
@@ -1833,12 +1686,10 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
             lineage_sha256=lineage_sha256,
         )
         payload = asdict(res)
-        for res_path in (imm_res_path, latest_res_path):
-            if res_path not in known_valid and (
-                res_path in known_invalid or not _json_matches_step(res_path)
-            ):
+        for res_path, prev in stored.items():
+            if prev is None:
                 _ = atomic_write_json(res_path, payload)
-        if not _json_matches_step(run_dir / "telemetry.json", is_telemetry=True):
+        if not _telemetry_matches_step(run_dir / "telemetry.json"):
             _write_run_telemetry_json(
                 run_dir,
                 spec=spec,
@@ -1849,21 +1700,9 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
         _atomic_link_or_copy(imm_ckpt_path, run_dir / "resume_latest.pt")
         return res
 
-    def _try_load_result(path: Path) -> ScalingSegmentResult | None:
-        try:
-            return _parse_segment_result_dict(
-                cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
-            )
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-
-    for cand_path in (imm_res_path, latest_res_path):
-        if cand_path.is_file():
-            parsed = _try_load_result(cand_path)
-            if parsed is not None and parsed.end_step == resumed_step and parsed.completed:
-                known_valid.add(cand_path)
-                return _publish(parsed)
-        known_invalid.add(cand_path)
+    for parsed in stored.values():
+        if parsed is not None:
+            return _publish(parsed)
 
     hist_raw = cast("list[dict[str, object]]", ckpt_raw.get("history", []))
     ckpt_history = tuple(_parse_tier_a_entry(h) for h in hist_raw)
@@ -1875,8 +1714,8 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
     last_h = ckpt_history[-1]
     model_state = cast("dict[str, Tensor]", ckpt_raw["model_state"])
     num_params = sum(int(t.numel()) for t in model_state.values())
-    emb_t = model_state.get("token_emb")
-    emb_params = int(emb_t.numel()) if emb_t is not None else 0
+    emb_t = model_state["token_emb"]
+    emb_params = int(emb_t.numel())
     bt_sha = sha256_file(corpus_dir / "token_byte_lengths.bin")
     saved_tc = cast("dict[str, object]", ckpt_raw.get("training_config", {}))
     saved_world_size = int(str(saved_tc.get("world_size", 1)))
@@ -1886,7 +1725,7 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
         gpu_requested=spec.gpu,
         gpu_actual="recovered_from_checkpoint",
         precision=spec.precision,
-        actual_dtype=str(emb_t.dtype) if emb_t is not None else "torch.float32",
+        actual_dtype=str(emb_t.dtype),
         tf32_matmul_enabled=False,
         num_params=num_params,
         num_embedding_params=emb_params,
@@ -1927,22 +1766,14 @@ def replay_prefix_sums_from_blocks(blocks: Sequence[Mapping[str, object]]) -> li
     for blk in blocks:
         streams = int(str(blk["streams"]))
         seq_len = int(str(blk["seq_len"]))
-        scored = int(str(blk.get("scored_targets", int(str(blk["token_count"])) - 1)))
-        n_u = max(0, scored // (streams * seq_len))
-        if n_u == 0:
-            continue
-        rbu_raw = blk.get("replay_by_update")
-        if isinstance(rbu_raw, dict):
-            rbu = {int(str(k)): int(str(v)) for k, v in cast("dict[object, object]", rbu_raw).items()}
-            for u in range(n_u):
-                cum += rbu.get(u, 0)
-                prefix.append(cum)
-        else:
-            blk_rep = int(str(blk.get("replay_targets", 0)))
-            for u in range(n_u):
-                if u == n_u - 1:
-                    cum += blk_rep
-                prefix.append(cum)
+        n_u = int(str(blk["scored_targets"])) // (streams * seq_len)
+        rbu = {
+            int(str(k)): int(str(v))
+            for k, v in cast("dict[object, object]", blk["replay_by_update"]).items()
+        }
+        for u in range(n_u):
+            cum += rbu.get(u, 0)
+            prefix.append(cum)
     return prefix
 
 
@@ -1993,12 +1824,10 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
                 st.distinct_tokens,
                 st.data_cursor,
                 st.history,
-                st.cumulative_clipped_steps,
-                st.nonfinite_events,
+                telemetry_counters["cumulative_clipped_steps"],
+                telemetry_counters["nonfinite_events"],
             ) = _restore_resume_state(preloaded_ckpt, rt)
             preloaded_ckpt = None
-            telemetry_counters["cumulative_clipped_steps"] = st.cumulative_clipped_steps
-            telemetry_counters["nonfinite_events"] = st.nonfinite_events
             if spec.reset_data_cursor:
                 st.data_cursor = 0
         step_tracker[0] = st.global_step
@@ -2060,7 +1889,7 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
             st.nonfinite_any_t |= (~torch.isfinite(loss_t)) | (~torch.isfinite(grad_norm_t))
             steps_since_eval += 1
             if is_eval_step:
-                last_eval_t, steps_since_eval = _maybe_log_and_checkpoint(
+                last_eval_t = _maybe_log_and_checkpoint(
                     rt,
                     spec,
                     st,
@@ -2069,6 +1898,7 @@ def _run_segment_body(  # noqa: PLR0913, PLR0914, PLR0915
                     is_milestone=is_milestone,
                     save_resume=is_full_milestone,
                 )
+                steps_since_eval = 0
 
         return _finalize_segment_result(
             rt,

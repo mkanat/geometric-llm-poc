@@ -15,23 +15,13 @@ Triton itself is imported conditionally behind `try: import triton` so CPU-only 
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 
 from aro._triton_ops import (
     _flash_norms,  # pyright: ignore[reportPrivateUsage]
-    audit_triton_ast_for_transcendentals,
     normalize_attention_starts,
-)
-
-PURE_FORWARD_TRITON_ATTN_KERNEL_NAMES: tuple[str, ...] = (
-    "_tiled_query_stop",
-    "_tiled_pair_terms",
-    "_tiled_pair_weights",
-    "_tiled_flash_fwd_kernel",
 )
 
 if TYPE_CHECKING:
@@ -1486,21 +1476,3 @@ def launch_tiled_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
     g_role = partial.sum(dim=(0, 2)) + 2.0 * g_rsq[:, None] * r_pos
     gb, gg, gt, gl = (t.clone() for t in params[2:].sum(dim=(1, 3)).unbind())
     return g_u_c, g_role, g_scale, g_sq, g_sk, g_sv, g_v_vec, gb, gg, gt, gl
-
-
-def audit_tiled_attn_kernel_sources() -> dict[str, tuple[str, ...]]:
-    """Audit AST of all pure-forward tiled attention Triton kernels for prohibited transcendentals."""
-    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-    funcs = {
-        node.name: node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name in PURE_FORWARD_TRITON_ATTN_KERNEL_NAMES
-    }
-    violations: dict[str, tuple[str, ...]] = {}
-    for name in PURE_FORWARD_TRITON_ATTN_KERNEL_NAMES:
-        fn_node = funcs.get(name)
-        if fn_node is None:  # pragma: no cover
-            violations[name] = ("missing_kernel_definition",)
-            continue
-        violations[name] = audit_triton_ast_for_transcendentals(fn_node)
-    return violations

@@ -12,7 +12,6 @@ from aro.geometry import (
     build_emergent_spatial_frame,
     cached_causal_mask,
     cached_eye_bool,
-    clear_static_geometry_cache,
     measure_embedding_geometry,
     prewarm_static_geometry_cache,
     zero_sum_contrast_matrix,
@@ -124,7 +123,7 @@ def test_static_geometry_cache_evicts_only_its_oldest_buffers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dev = torch.device("cpu")
-    clear_static_geometry_cache()
+    monkeypatch.setattr(geometry, "_STATIC_GEOM_CACHE", {})
     monkeypatch.setattr(geometry, "_MAX_STATIC_CACHE_ENTRIES", 16)
     prewarm_static_geometry_cache(8, dev, torch.float32)
     entries = [cached_eye_bool(length, dev) for length in range(1, 31)]

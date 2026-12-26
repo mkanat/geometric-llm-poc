@@ -55,7 +55,7 @@ def test_train_sota_byte_bpe_lossless_digits_and_unicode(tmp_path: Path) -> None
         assert blens_list[idx] == 0
     sample = "Exact UTF-8 byte count \U00040000 42!\n"
     ids = tok.encode(sample, add_special_tokens=False).ids
-    assert exact_token_bytes([*ids, 0], blens) == len(sample.encode("utf-8"))
+    assert exact_token_bytes(np.asarray([*ids, 0], dtype=np.uint16), blens) == len(sample.encode("utf-8"))
 
 
 def test_benchmark_firewall_ngram_and_short_question_matching() -> None:
@@ -115,7 +115,7 @@ def test_from_dict_roundtrips_and_validation_edges(tmp_path: Path) -> None:
     )
     assert SotaTokenizerReport.from_dict(asdict(tok_rep)) == tok_rep
     blens = np.frombuffer((tmp_path / "token_byte_lengths.bin").read_bytes(), dtype=np.uint16)
-    assert exact_token_bytes([], blens) == 0
+    assert exact_token_bytes(np.asarray([], dtype=np.uint16), blens) == 0
 
     rec = SotaShardRecord(
         block_id=0,

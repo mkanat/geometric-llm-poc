@@ -37,7 +37,6 @@ from aro.train.posttrain_losses import (
     PairLossConfig,
     PairScores,
     PolicyLossConfig,
-    ReferencePairScores,
     advantages,
     masked_nll,
     pair_loss,
@@ -49,7 +48,6 @@ from aro.train.posttrain_state import (
     record_interval,
     resume_boundary,
     save_boundary,
-    save_recovery_fork_record,
 )
 from aro.train.train_lm import WsdSchedule, wsd_lr
 
@@ -119,9 +117,9 @@ class ReferenceScoreCache:
         blob = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
-    def slice_batch(self, indices: Sequence[int], device: torch.device, dtype: torch.dtype) -> ReferencePairScores:
-        """Materialize a `ReferencePairScores` tensor batch for `indices`."""
-        return ReferencePairScores(
+    def slice_batch(self, indices: Sequence[int], device: torch.device, dtype: torch.dtype) -> PairScores:
+        """Materialize the reference scores for `indices` as tensors."""
+        return PairScores(
             chosen_sum=torch.tensor([self.chosen_sums[i] for i in indices], device=device, dtype=dtype),
             chosen_count=torch.tensor([float(self.chosen_counts[i]) for i in indices], device=device, dtype=dtype),
             rejected_sum=torch.tensor([self.rejected_sums[i] for i in indices], device=device, dtype=dtype),
@@ -138,8 +136,6 @@ def build_posttrain_optimizer(  # noqa: PLR0913
     radial_lr_scale: float = 1.0,
     res_alpha_lr_scale: float = 1.0,
     role_pairs_lr_scale: float = 1.0,
-    betas: tuple[float, float] = (0.9, 0.95),
-    use_fused: bool = False,
 ) -> torch.optim.AdamW:
     """Build fresh AdamW with separate decay, embedding, res_alpha, role_pairs, radial-metric, and no-decay groups."""
     decay_params: list[torch.nn.Parameter] = []
@@ -178,7 +174,7 @@ def build_posttrain_optimizer(  # noqa: PLR0913
         for g_name, g_params, wd, scale in candidates
         if g_params
     ]
-    return build_adamw_groups(groups, betas=betas, weight_decay=0.0, use_fused=use_fused)
+    return build_adamw_groups(groups, betas=(0.9, 0.95), weight_decay=0.0, use_fused=False)
 
 
 def set_optimizer_lr(opt: torch.optim.Optimizer, base_lr: float) -> None:
@@ -290,17 +286,17 @@ def verify_reference_cache(cache: ReferenceScoreCache, expected: ReferenceCacheH
         )
 
 
+def all_gather_objects[T](local: T, ctx: DistributedContext) -> list[T]:
+    """Return every rank's `local` object in rank order."""
+    if ctx.world_size == 1:
+        return [local]
+    gathered: list[T | None] = [None] * ctx.world_size
+    dist.all_gather_object(gathered, local)
+    return cast("list[T]", gathered)
+
+
 def _gather_per_rank_rng(ctx: DistributedContext, dev: torch.device) -> dict[str, dict[str, object]]:
-    local_rng = capture_local_rng_state(dev)
-    if ctx.world_size <= 1 or not dist.is_initialized():
-        return {str(ctx.rank): local_rng}
-    gathered: list[dict[str, object] | None] = [None] * ctx.world_size
-    dist.all_gather_object(gathered, local_rng)
-    return {
-        str(r): item
-        for r, item in enumerate(gathered)
-        if item is not None
-    }
+    return {str(r): rng for r, rng in enumerate(all_gather_objects(capture_local_rng_state(dev), ctx))}
 
 
 def _overflow_safe_grad_norm(grads: Sequence[Tensor]) -> tuple[float, bool]:
@@ -467,7 +463,7 @@ def step_update(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915, PLR0917
             metrics=global_metrics,
         )
 
-    reducer.allreduce_sum_(active_params, ctx)
+    reducer.allreduce_sum_(ctx)
     grads = [p.grad for p in active_params if p.grad is not None]
     if grads:
         with torch.no_grad():
@@ -523,7 +519,7 @@ class StageRunConfig:
     lineage_sha256: str = ""
     tokenizer_sha256: str = ""
     corpus_sha256: str = ""
-    pair_cfg: PairLossConfig | None = None
+    pair_cfg: PairLossConfig = field(default_factory=PairLossConfig)
     stop_deadline_unix: float | None = None
     checkpoint_interval_s: float = 600.0
     hourly_usd_rate: float = 0.0
@@ -548,7 +544,7 @@ class StageRunResult:
     recommended_lr_scale: float = 1.0
 
 
-def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
+def run_stage(  # noqa: PLR0913, PLR0914, PLR0915
     model: AROLanguageModel,
     cfg: StageRunConfig,
     ctx: DistributedContext,
@@ -557,12 +553,9 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     attempt_dir: Path,
     resume_from: Path | None = None,
     ref_cache: ReferenceScoreCache | None = None,
-    expected_ref_header: ReferenceCacheHeader | None = None,
     runs_root: Path | None = None,
 ) -> StageRunResult:
     """Run resumable SFT or Preference stage with WSD LR, global-denominator steps, and boundary saves."""
-    if ref_cache is not None and expected_ref_header is not None:
-        verify_reference_cache(ref_cache, expected_ref_header)
     dev = module_device(model)
     params = [p for p in model.parameters() if p.requires_grad]
     reducer = CoalescedGradAllReducer(params, dev)
@@ -611,16 +604,15 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
         x, y, c_mask, r_mask, pair_idxs = cast(
             "tuple[Tensor, Tensor, Tensor, Tensor, Sequence[int]]", mb
         )
-        pair_cfg = cfg.pair_cfg or PairLossConfig()
         cm, rm = c_mask.to(dev), r_mask.to(dev)
         lp = preference_log_probs(
-            model, x.to(dev), y.to(dev), cm, rm, mode=pair_cfg.mode, chunk_size=cfg.chunk_size
+            model, x.to(dev), y.to(dev), cm, rm, mode=cfg.pair_cfg.mode, chunk_size=cfg.chunk_size
         )
         if ref_cache is not None:
             lp = lp.to(torch.float64)
         scores = _pair_scores(lp, cm, rm)
         ref_scores = None if ref_cache is None else ref_cache.slice_batch(pair_idxs, dev, lp.dtype)
-        terms = pair_loss(scores, ref_scores, pair_cfg)
+        terms = pair_loss(scores, ref_scores, cfg.pair_cfg)
         terms.metrics["consumed_tokens"] = float(x.numel())
         return terms
 
@@ -739,7 +731,6 @@ def run_stage(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     model,
                     opt,
                     snap_out,
-                    dev=dev,
                     per_rank_rng_states=per_rank_rng,
                     runs_root=runs_root,
                 )
@@ -857,7 +848,7 @@ def _validate_rollout_pair_before_update(  # noqa: PLR0913
     expected_policy_version: int,
     max_replay_ratio_err: float,
     chunk_size: int,
-    replay_microbatch_size: int = 2,
+    replay_microbatch_size: int,
 ) -> float:
     """Validate BOTH minibatches' policy version, finite scores, and microbatched frozen replay ratio before stepping."""
     worst_err = 0.0
@@ -967,13 +958,7 @@ def _global_rollout_batch_stats(
     ctx: DistributedContext,
 ) -> tuple[list[bool], dict[str, dict[str, float | int]], dict[str, dict[str, float | int]]]:
     """Gather all per-group RL summaries in ONE barrier and derive mixed flags, domain stats, and stratum stats."""
-    local = _local_group_rollout_summaries(mbs)
-    if ctx.world_size > 1 and dist.is_initialized():
-        gathered: list[list[_GroupRolloutSummary] | None] = [None] * ctx.world_size
-        dist.all_gather_object(gathered, local)
-        all_groups = [item for part in gathered if part is not None for item in part]
-    else:
-        all_groups = local
+    all_groups = [g for part in all_gather_objects(_local_group_rollout_summaries(mbs), ctx) for g in part]
     all_groups.sort(key=operator.itemgetter(0))
     batch_flags = [g[3] for g in all_groups]
     domain_stats = _aggregate_group_stats(all_groups, use_strata=False)
@@ -1081,7 +1066,6 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 model,
                 opt,
                 init_snap,
-                dev=dev,
                 per_rank_rng_states=init_rng,
                 runs_root=runs_root,
             )
@@ -1141,7 +1125,6 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                 model,
                 opt,
                 snap_out,
-                dev=dev,
                 per_rank_rng_states=per_rank_rng,
                 runs_root=runs_root,
             )
@@ -1361,7 +1344,6 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                         model,
                         opt,
                         fork_snap,
-                        dev=dev,
                         per_rank_rng_states=restored_rng,
                         runs_root=runs_root,
                         resume_filename=recovery_name,
@@ -1374,7 +1356,7 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     last_boundary = saved_rec.resume_path
                     last_infer = saved_rec.infer_path
                     last_infer_sha = saved_rec.infer_sha256
-                    # Preserve failed attempt record and record half-LR recovery fork metadata!
+                    # Preserve the failed attempt record.
                     fail_dir = attempt_dir / "failed_attempts"
                     fail_dir.mkdir(parents=True, exist_ok=True)
                     _ = (fail_dir / f"divergent_step_{failed_step:06d}.json").write_text(
@@ -1393,15 +1375,6 @@ def train_online(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                             indent=2,
                         ),
                         encoding="utf-8",
-                    )
-                    _ = save_recovery_fork_record(
-                        attempt_dir,
-                        clean_boundary_path=saved_rec.resume_path,
-                        failed_step=failed_step,
-                        recommended_lr=cfg.peak_lr * fork_scale,
-                        lr_scale_applied=fork_scale,
-                        reason=stopped_reason,
-                        runs_root=runs_root,
                     )
             barrier(ctx)
             break

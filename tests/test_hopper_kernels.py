@@ -21,7 +21,6 @@ from aro.kernels import (
     aro_runtime_mode,
     can_use_flash_alg_attn_shapes,
     flash_alg_attn_mode,
-    fused_causal_prefix_rms_scale,
     fused_flash_alg_attention,
     geom_block_fusion_mode,
     get_triton_launch_counts,
@@ -42,7 +41,16 @@ from aro.nn_utils import (
     step_optimizer,
 )
 from aro.train.train_lm import CudaGraphStepRunner
-from tests.invariant_checks import channel_pairwise_dist_sq, pairwise_rms_scale_oracle
+from tests.invariant_checks import (
+    anchored_prefix_rms_scale,
+    channel_pairwise_dist_sq,
+    pairwise_rms_scale_oracle,
+    ref_anchor_project_uv_bwd,
+    ref_anchor_project_uv_fwd,
+    ref_channel_proj_bwd,
+    ref_channel_proj_fwd,
+    ref_combine_spatial_out_fwd,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -149,7 +157,7 @@ def test_causal_prefix_rms_scale_parity_and_sim_invariance(  # noqa: PLR0914
 
     # Pure-PyTorch / unified O(L) reference path.
     u_lin = u_ref.detach().clone().requires_grad_()
-    s_lin = fused_causal_prefix_rms_scale(u_lin, ref_scale=ref_scale, ref_weight=1e-3)
+    s_lin = anchored_prefix_rms_scale(u_lin, ref_scale=ref_scale)
     (g_lin,) = torch.autograd.grad(s_lin, u_lin, grad_out)
     torch.testing.assert_close(s_lin, s_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(g_lin, g_ref, rtol=1e-4, atol=1e-4)
@@ -161,7 +169,7 @@ def test_causal_prefix_rms_scale_parity_and_sim_invariance(  # noqa: PLR0914
     ref64 = torch.tensor(1.75, dtype=torch.float64)
 
     def _prefix_scale_fn(t: Tensor) -> Tensor:
-        return fused_causal_prefix_rms_scale(t, ref_scale=ref64, ref_weight=1e-3)
+        return anchored_prefix_rms_scale(t, ref_scale=ref64)
 
     assert torch.autograd.gradcheck(_prefix_scale_fn, (u64,))
 
@@ -174,17 +182,15 @@ def test_causal_prefix_rms_scale_parity_and_sim_invariance(  # noqa: PLR0914
     ).to(dev)
     lam = 19.5
     shift = torch.randn(1, 1, 1, 1, dim, device=dev) * 250.0
-    s_base = fused_causal_prefix_rms_scale(u_base, ref_scale=ref_scale, ref_weight=1e-3)
+    s_base = anchored_prefix_rms_scale(u_base, ref_scale=ref_scale)
     u_sim = (u_base * lam) @ rot.T + shift
-    s_sim = fused_causal_prefix_rms_scale(u_sim, ref_scale=ref_scale * lam, ref_weight=1e-3)
+    s_sim = anchored_prefix_rms_scale(u_sim, ref_scale=ref_scale * lam)
     torch.testing.assert_close(s_sim, s_base * lam, rtol=1e-4, atol=1e-4)
 
     if _CUDA_TRITON:
         u_tri = u_ref.detach().clone().requires_grad_()
         with aro_runtime_mode("stage2b"):
-            s_tri = fused_causal_prefix_rms_scale(
-                u_tri, ref_scale=ref_scale, ref_weight=1e-3
-            )
+            s_tri = anchored_prefix_rms_scale(u_tri, ref_scale=ref_scale)
             (g_tri,) = torch.autograd.grad(s_tri, u_tri, grad_out)
         torch.testing.assert_close(s_tri, s_ref.detach(), rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(g_tri, g_ref, rtol=1e-4, atol=1e-4)
@@ -202,8 +208,6 @@ def test_fused_geom_equiv_block_parity_and_sim_invariance(  # noqa: PLR0914
     cfg = AROLayerConfig(
         num_channels=num_ch,
         n_heads=2,
-        head_channels=max(1, num_ch // 2),
-        hidden_channels=2 * num_ch,
         scalar_dim=scalar_dim,
         scalar_mult=2,
     )
@@ -288,7 +292,6 @@ def test_flash_alg_attn_parity_ties_and_sim_invariance(  # noqa: PLR0914, PLR091
     cfg = AROLayerConfig(
         num_channels=num_ch,
         n_heads=n_heads,
-        head_channels=num_ch // n_heads,
         scalar_dim=scalar_dim,
         attn_log2_power=4,
         scalar_metric_head_dim=metric_dim,
@@ -617,7 +620,7 @@ def test_causal_prefix_backward_no_future_outlier_cancellation() -> None:
         dtype=torch.float32,
         requires_grad=True,
     )
-    sc = fused_causal_prefix_rms_scale(u)
+    sc = anchored_prefix_rms_scale(u, ref_scale=u.new_zeros(()))
     (g_ref,) = torch.autograd.grad((sc * sc)[(0, 1, 0)], u)
     expected = torch.tensor(
         [[[[-1.0]], [[1.0]], [[0.0]]]], device=dev, dtype=torch.float32
@@ -633,8 +636,6 @@ def test_geom_block_collinear_boundary_and_degenerate_translated_sim(  # noqa: P
     cfg = AROLayerConfig(
         num_channels=4,
         n_heads=2,
-        head_channels=2,
-        hidden_channels=8,
         scalar_dim=32,
         scalar_mult=2,
     )
@@ -839,7 +840,8 @@ def test_fake_custom_op_strides_are_contiguous_for_permuted_inputs() -> None:
 def test_fast_hopper_parallel_prefix_and_restore(length: int) -> None:
     seed_all(length)
     u = (torch.randn(1, 2, length, 2, 8) + 1000).requires_grad_()
-    ref = fused_causal_prefix_rms_scale(u)
+    no_ref = u.new_zeros(())
+    ref = anchored_prefix_rms_scale(u, ref_scale=no_ref)
     grad = torch.randn_like(ref)
     (expected,) = torch.autograd.grad(ref, u, grad)
     precision = torch.get_float32_matmul_precision()
@@ -848,7 +850,7 @@ def test_fast_hopper_parallel_prefix_and_restore(length: int) -> None:
         assert torch.get_float32_matmul_precision() == precision
         assert not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
         assert os.environ["TRITON_DEFAULT_FP_FUSION"] == "1"
-        actual = fused_causal_prefix_rms_scale(u)
+        actual = anchored_prefix_rms_scale(u, ref_scale=no_ref)
         (back,) = torch.autograd.grad(actual, u, grad)
         torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(back, expected, rtol=1e-4, atol=2e-5)
@@ -1293,14 +1295,12 @@ def test_fast_hopper_geom_block_generalized_shapes(  # noqa: PLR0914, PLR0915
     shape: tuple[int, int, int],
 ) -> None:
     """Fused mixed Hopper geometric FFN supports (8,16,64), (6,12,128), and (4,8,128)."""
-    num_ch, hid_ch, dim = shape
+    num_ch, _, dim = shape
     seed_all(404 + num_ch * 17 + dim)
     dev = _triton_device()
     cfg = AROLayerConfig(
         num_channels=num_ch,
         n_heads=2,
-        head_channels=max(1, num_ch // 2),
-        hidden_channels=hid_ch,
         scalar_dim=32,
         scalar_mult=2,
     )
@@ -1385,15 +1385,13 @@ def test_fast_hopper_geom_block_tails_and_collinearity(  # noqa: PLR0914
     shape: tuple[int, int, int],
 ) -> None:
     """Cover collinearity (w2=+/-w1), zero u/k, backward tails (1,3,5,17), and noncontiguous inputs."""
-    num_ch, hid_ch, dim = shape
+    num_ch, _, dim = shape
     seed_all(909 + num_ch * 13 + dim)
     dev = _triton_device()
     for n_tok in (1, 3, 5, 17):
         cfg = AROLayerConfig(
             num_channels=num_ch,
             n_heads=2,
-            head_channels=max(1, num_ch // 2),
-            hidden_channels=hid_ch,
             scalar_dim=32,
             scalar_mult=2,
         )
@@ -1447,14 +1445,12 @@ def test_fast_hopper_geom_block_mixed_sim_equivariance(  # noqa: PLR0914
     shape: tuple[int, int, int],
 ) -> None:
     """Mixed-precision Sim(N) equivariance on well-conditioned points (rot+refl+scale+shift)."""
-    num_ch, hid_ch, dim = shape
+    num_ch, _, dim = shape
     seed_all(955 + num_ch * 13 + dim)
     dev = _triton_device()
     cfg_s = AROLayerConfig(
         num_channels=num_ch,
         n_heads=2,
-        head_channels=max(1, num_ch // 2),
-        hidden_channels=hid_ch,
         scalar_dim=32,
         scalar_mult=2,
     )
@@ -1726,23 +1722,23 @@ def test_triton_geom_launchers_and_opcheck_noncontiguous() -> None:  # noqa: PLR
     assert not w_nc.is_contiguous()
 
     y_tri = _triton_geom.launch_channel_proj_fwd(w_nc, x_nc)
-    y_ref = _triton_geom.ref_channel_proj_fwd(w_nc, x_nc)
+    y_ref = ref_channel_proj_fwd(w_nc, x_nc)
     torch.testing.assert_close(y_tri, y_ref, rtol=1e-4, atol=1e-4)
     gy = torch.randn_like(y_tri)
     gw_t, gx_t = _triton_geom.launch_channel_proj_bwd(w_nc, x_nc, gy)
-    gw_r, gx_r = _triton_geom.ref_channel_proj_bwd(w_nc, x_nc, gy)
+    gw_r, gx_r = ref_channel_proj_bwd(w_nc, x_nc, gy)
     torch.testing.assert_close(gw_t, gw_r, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(gx_t, gx_r, rtol=1e-4, atol=1e-4)
 
     pos = torch.arange(seq_len, device=dev)
     starts = torch.where(pos < 31, 0, 31).unsqueeze(0).expand(bsz, seq_len).contiguous()
     u_t, v_t = _triton_geom.launch_anchor_project_uv_fwd(x_nc, starts, w_nc, 2, 2, 4, 1)
-    u_r, v_r = _triton_geom.ref_anchor_project_uv_fwd(x_nc, starts, w_nc, 2, 2, 4, 1)
+    u_r, v_r = ref_anchor_project_uv_fwd(x_nc, starts, w_nc, 2, 2, 4, 1)
     torch.testing.assert_close(u_t, u_r, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(v_t, v_r, rtol=1e-4, atol=1e-4)
     gu, gv = torch.randn_like(u_t), torch.randn_like(v_t)
     gx_ut, gw_ut = _triton_geom.launch_anchor_project_uv_bwd(x_nc, starts, w_nc, gu, gv)
-    gx_ur, gw_ur = _triton_geom.ref_anchor_project_uv_bwd(x_nc, starts, w_nc, gu, gv)
+    gx_ur, gw_ur = ref_anchor_project_uv_bwd(x_nc, starts, w_nc, gu, gv)
     torch.testing.assert_close(gx_ut, gx_ur, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(gw_ut, gw_ur, rtol=1e-4, atol=1e-4)
 
@@ -1750,7 +1746,7 @@ def test_triton_geom_launchers_and_opcheck_noncontiguous() -> None:  # noqa: PLR
     w_out = torch.randn(c_in, 4, device=dev)
     alpha = torch.tensor(0.5, device=dev)
     xo_t = _triton_geom.launch_combine_spatial_out_fwd(x_nc, v_agg_nc, w_out, alpha)
-    xo_r = _triton_geom.ref_combine_spatial_out_fwd(x_nc, v_agg_nc, w_out, alpha)
+    xo_r = ref_combine_spatial_out_fwd(x_nc, v_agg_nc, w_out, alpha)
     torch.testing.assert_close(xo_t, xo_r, rtol=1e-4, atol=1e-4)
 
     opcheck_fn = cast("Callable[..., object]", torch.library.opcheck)

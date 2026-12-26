@@ -183,11 +183,11 @@ def _exec_convert(value: float, from_u: str, to_u: str) -> dict[str, JsonValue]:
 
 
 def _exec_inventory(sku: str) -> dict[str, JsonValue]:
-    item = _INVENTORY.get(sku.upper())
+    item = _INVENTORY.get(sku)
     if item is None:
         return {"error": f"unknown sku {sku}"}
     return {
-        "sku": sku.upper(),
+        "sku": sku,
         "name": item.name,
         "stock": item.stock,
         "unit_price": item.unit_price,
@@ -578,8 +578,6 @@ def _make_recoverable_error(rng: random.Random, idx: int) -> LocalToolExample:
 
 def generate_local_tool_loops(*, seed: int = 42, count: int = 2_000) -> Iterator[LocalToolExample]:
     """Yield `count` deterministic verified tool-loop fixtures with 70/15/10/5 category shares."""
-    if count <= 0:
-        return
     rng = random.Random(seed)  # noqa: S311
     for idx in range(count):
         bucket = idx % 20

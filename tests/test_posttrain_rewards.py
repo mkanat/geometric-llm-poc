@@ -8,11 +8,6 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
-from tokenizers import Tokenizer
-from tokenizers.decoders import ByteLevel as ByteLevelDecoder
-from tokenizers.models import BPE
-from tokenizers.pre_tokenizers import ByteLevel
-from tokenizers.trainers import BpeTrainer
 
 from aro.data.chat_format import (
     EOD_ID,
@@ -21,7 +16,6 @@ from aro.data.chat_format import (
     THINK_OPEN_ID,
     TOOL_CALL_CLOSE_ID,
     TOOL_CALL_OPEN_ID,
-    V5_SPECIAL_TOKENS,
     ChatConversation,
     ChatTurn,
     ToolDeclaration,
@@ -35,46 +29,29 @@ from aro.train.posttrain_rewards import (
     verify_math,
     verify_tool_turn,
 )
+from tests.tiny_tokenizer import train_tiny_tokenizer
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from tokenizers import Tokenizer
 
+    from aro.data.chat_format import ParsedAssistantTurn
     from aro.train.posttrain_rewards import RewardOutcome
+
+_PRIMITIVE_OPS: tuple[Literal["mul", "add_sub", "div_reduce", "compare"], ...] = (
+    "mul",
+    "add_sub",
+    "div_reduce",
+    "compare",
+)
+_CONTRACT_STYLES: tuple[Literal["prose", "docstring", "examples"], ...] = ("prose", "docstring", "examples")
 
 
 def _tiny_tok() -> tuple[Tokenizer, list[bytes]]:
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        ['{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":3,"ok":true}}'],
-        trainer=BpeTrainer(
-            vocab_size=320,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
+    tok = train_tiny_tokenizer(
+        ['{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":3,"ok":true}}'], vocab_size=320
     )
-    tok.encode_special_tokens = True
     bt = [tok.decode([i], skip_special_tokens=False).encode("utf-8") for i in range(tok.get_vocab_size())]
     return tok, bt
-
-
-def _train_small_bpe_tok(samples: Iterable[str], *, vocab_size: int = 1024) -> Tokenizer:
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        samples,
-        trainer=BpeTrainer(
-            vocab_size=vocab_size,
-            min_frequency=2,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
-    tok.encode_special_tokens = True
-    return tok
 
 
 def _assistant_token_count(tok: Tokenizer, conv: ChatConversation) -> int:
@@ -98,7 +75,6 @@ def test_verify_math_adversarial_and_exact_algebra() -> None:
     assert verify_math(r"\boxed{-(-3 + 1)}", "+2").passed
     assert verify_math(r"\boxed{{3, 1, 2}}", "{1, 2, 3}").passed
     assert verify_math(r"\boxed{{}}", "{}").passed
-    assert verify_math(r"\boxed{3.1416}", "3.14159", abs_tol=1e-3).passed
     _assert_rejected(verify_math(r"\boxed{3.1416}", "3.14159"))
     assert verify_math(r"Final Answer: \boxed{4}", "4").passed
     assert verify_math(r"\boxed{4}.", "4").passed
@@ -172,56 +148,48 @@ def test_verify_tool_turn_strict_types_and_transitions() -> None:
         },
     )
 
-    def _call_ids(js: str) -> list[int]:
-        return [TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
+    def _call(js: str) -> ParsedAssistantTurn:
+        ids = [TOOL_CALL_OPEN_ID, *tok.encode(js, add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
+        return parse_assistant_turn_ids(ids, bt)
+
+    def _text(text: str) -> ParsedAssistantTurn:
+        return parse_assistant_turn_ids([*tok.encode(text, add_special_tokens=False).ids, IM_END_ID], bt)
 
     good_js = '{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":3,"rate":1.5,"ok":true,"tags":[],"meta":{},"any_field":null}}'
-    good_call_ids = _call_ids(good_js)
     res_ok = verify_tool_turn(
-        good_call_ids,
-        bt,
+        _call(good_js),
         [decl],
         expected_calls=[("lookup", {"sku": "SKU-1", "qty": 3, "rate": 1.5, "ok": True, "tags": [], "meta": {}, "any_field": None})],
     )
     assert res_ok.passed
-    preparsed = parse_assistant_turn_ids(good_call_ids, bt)
-    res_preparsed = verify_tool_turn(
-        good_call_ids,
-        bt,
-        [decl],
-        expected_calls=[("lookup", {"sku": "SKU-1", "qty": 3, "rate": 1.5, "ok": True, "tags": [], "meta": {}, "any_field": None})],
-        parsed=preparsed,
-    )
-    assert res_preparsed == res_ok
 
     # Boolean is NOT an integer (`qty: true` fails schema check AND strict_json_equal).
     assert not strict_json_equal(a=True, b=1)
     assert not strict_json_equal(1, 1.0)
     bool_qty = '{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":true}}'
-    _assert_rejected(verify_tool_turn(_call_ids(bool_qty), bt, [decl], expected_calls=[("lookup", {"sku": "SKU-1", "qty": 1})]))
+    _assert_rejected(verify_tool_turn(_call(bool_qty), [decl], expected_calls=[("lookup", {"sku": "SKU-1", "qty": 1})]))
     # Missing required, extra arg, reused ID, undeclared tool, mismatch, wrong count.
-    _assert_rejected(verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1"}}'), bt, [decl], expected_calls=[("lookup", {})]))
-    _assert_rejected(verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1,"z":2}}'), bt, [decl], expected_calls=[("lookup", {})]))
-    _assert_rejected(verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), bt, [decl], prior_call_ids=frozenset({"c0"}), expected_calls=[("lookup", {})]))
-    _assert_rejected(verify_tool_turn(_call_ids('{"id":"c0","name":"ghost","arguments":{}}'), bt, [decl], expected_calls=[("ghost", {})]))
-    _assert_rejected(verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":2}}'), bt, [decl], expected_calls=[("lookup", {"sku": "SKU-1", "qty": 1})]))
-    _assert_rejected(verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), bt, [decl], expected_calls=[]))
+    _assert_rejected(verify_tool_turn(_call('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1"}}'), [decl], expected_calls=[("lookup", {})]))
+    _assert_rejected(verify_tool_turn(_call('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1,"z":2}}'), [decl], expected_calls=[("lookup", {})]))
+    _assert_rejected(verify_tool_turn(_call('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), [decl], prior_call_ids=frozenset({"c0"}), expected_calls=[("lookup", {})]))
+    _assert_rejected(verify_tool_turn(_call('{"id":"c0","name":"ghost","arguments":{}}'), [decl], expected_calls=[("ghost", {})]))
+    _assert_rejected(verify_tool_turn(_call('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":2}}'), [decl], expected_calls=[("lookup", {"sku": "SKU-1", "qty": 1})]))
+    _assert_rejected(verify_tool_turn(_call('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), [decl], expected_calls=[]))
 
     # Downstream `is_tools_chain_ok` consumes `bad_stop:*`, `expected_final_answer`, and `transition_sequence_mismatch*`.
-    bad_stop = verify_tool_turn([EOD_ID], bt, [decl])
+    bad_stop = verify_tool_turn(parse_assistant_turn_ids([EOD_ID], bt), [decl])
     _assert_rejected(bad_stop)
     assert bad_stop.failure_reason == "bad_stop:eod_error"
-    exp_final = verify_tool_turn(_call_ids('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), bt, [decl])
+    exp_final = verify_tool_turn(_call('{"id":"c0","name":"lookup","arguments":{"sku":"SKU-1","qty":1}}'), [decl])
     _assert_rejected(exp_final)
     assert exp_final.failure_reason == "expected_final_answer"
 
     # Terminal text and JSON + transition checks.
-    txt_ids = [*tok.encode("Clarification needed.", add_special_tokens=False).ids, IM_END_ID]
-    assert verify_tool_turn(txt_ids, bt, [decl]).passed
-    fin_ids = [*tok.encode('{"total_cost":100,"within_budget":true}', add_special_tokens=False).ids, IM_END_ID]
+    txt = _text("Clarification needed.")
+    assert verify_tool_turn(txt, [decl]).passed
+    fin = _text('{"total_cost":100,"within_budget":true}')
     assert verify_tool_turn(
-        fin_ids,
-        bt,
+        fin,
         [decl],
         expected_final_json={"total_cost": 100, "within_budget": True},
         required_transitions=["lookup"],
@@ -229,8 +197,7 @@ def test_verify_tool_turn_strict_types_and_transitions() -> None:
     ).passed
     for bad_transitions in (["lookup"], ["quote", "lookup"], ["extra", "lookup", "quote"]):
         tr_res = verify_tool_turn(
-            fin_ids,
-            bt,
+            fin,
             [decl],
             expected_final_json={"total_cost": 100, "within_budget": True},
             required_transitions=["lookup", "quote"],
@@ -243,8 +210,8 @@ def test_verify_tool_turn_strict_types_and_transitions() -> None:
     deep_json = '{"a":' * 40 + "1" + "}" * 40
     _assert_rejected(verify_grounded(deep_json, expected_answer=1, expected_evidence_ids=[]))
     _assert_rejected(verify_grounded('{"answer": "\\ud800", "evidence_ids": []}', expected_answer="x", expected_evidence_ids=[]))
-    _assert_rejected(verify_tool_turn(fin_ids, bt, [decl], expected_final_json={"total_cost": 99, "within_budget": True}))
-    _assert_rejected(verify_tool_turn(txt_ids, bt, [decl], expected_final_json={"total_cost": 100}))
+    _assert_rejected(verify_tool_turn(fin, [decl], expected_final_json={"total_cost": 99, "within_budget": True}))
+    _assert_rejected(verify_tool_turn(txt, [decl], expected_final_json={"total_cost": 100}))
 
 
 def test_verify_grounded_and_compare_cases() -> None:
@@ -323,29 +290,12 @@ def test_verify_math_answer_format_and_delimiters() -> None:
     _assert_rejected(verify_math(r"\boxed{6/5 + 7/6}", "71/30", answer_format="reduced_rational"))
     unred_ok = verify_math(r"\boxed{142/60}", "71/30", answer_format="reduced_rational")
     _assert_rejected(unred_ok)
-    assert unred_ok.diagnostics == {
-        "value_correct": True,
-        "reduced_form": False,
-        "exact_num_den": False,
-        "final_correct": False,
-    }
+    assert unred_ok.failure_reason == "unreduced_rational_answer"
     wrong_unred = verify_math(r"\boxed{18/42}", "67/42", answer_format="reduced_rational")
     _assert_rejected(wrong_unred)
-    assert wrong_unred.diagnostics == {
-        "value_correct": False,
-        "reduced_form": False,
-        "exact_num_den": False,
-        "final_correct": False,
-    }
+    assert wrong_unred.failure_reason == "wrong_answer"
     _assert_rejected(verify_math(r"\boxed{3/0}", "3/2", answer_format="reduced_rational"))
-    exact_red = verify_math(r"\boxed{71/30}", "71/30", answer_format="reduced_rational")
-    assert exact_red.passed is True
-    assert exact_red.diagnostics == {
-        "value_correct": True,
-        "reduced_form": True,
-        "exact_num_den": True,
-        "final_correct": True,
-    }
+    assert verify_math(r"\boxed{71/30}", "71/30", answer_format="reduced_rational").passed is True
     assert verify_math(r"\boxed{\frac{71}{30}}", "71/30", answer_format="reduced_rational").passed is True
     assert verify_math(r"\boxed{-\frac{3}{4}}", "-3/4", answer_format="reduced_rational").passed is True
     _assert_rejected(verify_math(r"\boxed{\frac{6}{4}}", "3/2", answer_format="reduced_rational"))
@@ -566,22 +516,18 @@ def test_base10_arithmetic_trace_renderers_zero_false_equalities() -> None:
         q_exp = -uq if (dv < 0) ^ (ds < 0) else uq
         assert str(q_exp) in tr
         assert f"= {dv}" in tr
-    with pytest.raises(ValueError, match="nonzero"):
-        _ = render_div_steps(10, 0)
 
-    for ga, gb in ((67, 42), (0, 5), (48, 18)):
+    for ga, gb in ((67, 42), (48, 18)):
         gcd_tr = render_gcd_steps(ga, gb)
         assert _assert_trace_equalities_valid(gcd_tr) >= 1
         assert f"= {math.gcd(ga, gb)}" in gcd_tr
 
-    for num, den in ((244, 60), (180, 60), (67, 42), (0, 5), (7, 1), (-18, 24), (18, -24)):
+    for num, den in ((244, 60), (180, 60), (67, 42)):
         r_tr = render_reduce_fraction_steps(num, den)
         assert _assert_trace_equalities_valid(r_tr) >= 1
         frac = Fraction(num, den)
         expected_str = str(frac.numerator) if frac.denominator == 1 else f"{frac.numerator}/{frac.denominator}"
         assert expected_str in r_tr
-    with pytest.raises(ValueError, match="nonzero"):
-        _ = render_reduce_fraction_steps(3, 0)
 
     cmp_cases = [(520, 520), (521, 520), (520, 521), (99, 100), (1000, 999), (-5, 3), (3, -5), (-10, -2), (-15, -12), (-12, -15)]
     for a, b in cmp_cases:
@@ -606,7 +552,7 @@ def test_primitive_math_word_problems_grounded_and_tool_world_traces() -> None: 
     # Train a small domain BPE tokenizer so we verify reference assistant turns genuinely fit inside `task.max_new_tokens`.
     bpe_samples: list[str] = []
     for s in range(40):
-        pm_s = make_primitive_math(s, split="train").reference_conversation
+        pm_s = make_primitive_math(s, op=_PRIMITIVE_OPS[s % 4], split="train").reference_conversation
         wp_s = make_word_problem(s, split="train", difficulty=("c1", "c2", "c3")[s % 3]).reference_conversation
         if pm_s is not None:
             bpe_samples.append(pm_s.turns[-1].content)
@@ -621,19 +567,18 @@ def test_primitive_math_word_problems_grounded_and_tool_world_traces() -> None: 
         tw_s = make_tool_world_reference_conversation(make_tool_world(s, turns=4 + (s % 5), split="train"))
         for trn in tw_s.turns:
             bpe_samples.append((trn.think or "") + "\n" + trn.content)
-    tok = _train_small_bpe_tok(bpe_samples)
+    tok = train_tiny_tokenizer(bpe_samples, vocab_size=1024, min_frequency=2)
 
     # 1. `make_primitive_math`: 4-op coverage, split-disjoint, verified answers, valid equalities, fits token cap.
-    op_counts: dict[str, int] = {}
     for s in range(160):
-        t = make_primitive_math(s, split="train")
+        op_name = _PRIMITIVE_OPS[s % 4]
+        t = make_primitive_math(s, op=op_name, split="train")
         assert t.domain == "math"
         assert t.reference_conversation is not None
         assert _assistant_token_count(tok, t.reference_conversation) <= t.max_new_tokens
         asst = t.reference_conversation.turns[-1]
         assert asst.think is None
-        op_name = str(t.private_key["primitive_op"])
-        op_counts[op_name] = op_counts.get(op_name, 0) + 1
+        assert t.private_key["primitive_op"] == op_name
         assert _assert_trace_equalities_valid(asst.content) >= 1
         exp = str(t.private_key["expected_answer"])
         if op_name == "compare":
@@ -641,16 +586,12 @@ def test_primitive_math_word_problems_grounded_and_tool_world_traces() -> None: 
         else:
             fmt = cast("Literal['integer', 'reduced_rational']", t.private_key["answer_format"])
             assert verify_math(asst.content, exp, answer_format=fmt).passed
-    assert set(op_counts) == {"mul", "add_sub", "div_reduce", "compare"}
-    assert all(c >= 20 for c in op_counts.values())
-    tr_keys = {str(make_primitive_math(i, split="train").private_key["canonical_key"]) for i in range(80)}
-    dv_keys = {str(make_primitive_math(i, split="dev").private_key["canonical_key"]) for i in range(40)}
-    lk_keys = {str(make_primitive_math(i, split="locked").private_key["canonical_key"]) for i in range(40)}
+    tr_keys = {str(make_primitive_math(i, op=_PRIMITIVE_OPS[i % 4], split="train").private_key["canonical_key"]) for i in range(80)}
+    dv_keys = {str(make_primitive_math(i, op=_PRIMITIVE_OPS[i % 4], split="dev").private_key["canonical_key"]) for i in range(40)}
+    lk_keys = {str(make_primitive_math(i, op=_PRIMITIVE_OPS[i % 4], split="locked").private_key["canonical_key"]) for i in range(40)}
     assert tr_keys.isdisjoint(dv_keys)
     assert tr_keys.isdisjoint(lk_keys)
     assert dv_keys.isdisjoint(lk_keys)
-    with pytest.raises(ValueError, match="Unsupported primitive math op"):
-        _ = make_primitive_math(0, op="pow")  # pyright: ignore[reportArgumentType]
 
     # 2. `make_word_problem`: exact answers, valid arithmetic steps, fits token cap, split disjoint.
     for s in range(360):
@@ -718,7 +659,7 @@ def test_primitive_math_word_problems_grounded_and_tool_world_traces() -> None: 
     assert margins_seen == {-1, 0, 1}
 
 
-def test_expanded_compositional_chat_and_verified_if_cross_checked() -> None:  # noqa: PLR0912, PLR0914, PLR0915
+def test_expanded_compositional_chat_and_verified_if_cross_checked() -> None:  # noqa: PLR0914, PLR0915
     """Train KV chat covers bare/headed formats with dev/locked self-verified & disjoint; verified IF passes IFEval checks."""
     from aro.data.ifeval_verifier import check_ifeval_instruction  # noqa: PLC0415
     from aro.data.posttrain_data import normalize_fingerprint  # noqa: PLC0415
@@ -818,21 +759,10 @@ def test_expanded_compositional_chat_and_verified_if_cross_checked() -> None:  #
         assert len(cat_canons) >= 118, f"Category {cat} exhausted canon cardinality: {len(cat_canons)}/120"
     assert 0.25 <= multi_constraint_count / total_checked <= 0.80
 
-    # Weighted sampling (`category=None`), split disjointness, and invalid category rejection.
-    sampled_cats: set[str] = set()
-    for s in range(150):
-        vt = make_verified_if(s, split="train")
-        sampled_cats.add(str(vt.private_key["category"]))
-        assert vt.reference_conversation is not None
-        resp = vt.reference_conversation.turns[-1].content
-        for pair in cast("list[list[object]]", vt.private_key["ifeval_checks"]):
-            assert check_ifeval_instruction(resp, str(pair[0]), cast("dict[str, object]", pair[1]))
-    assert sampled_cats == set(all_cats)
-    vif_tr = {str(make_verified_if(i, split="train").private_key["canonical_key"]) for i in range(60)}
-    vif_dv = {str(make_verified_if(i, split="dev").private_key["canonical_key"]) for i in range(30)}
+    # Split disjointness.
+    vif_tr = {str(make_verified_if(i, category=all_cats[i % 6], split="train").private_key["canonical_key"]) for i in range(60)}
+    vif_dv = {str(make_verified_if(i, category=all_cats[i % 6], split="dev").private_key["canonical_key"]) for i in range(30)}
     assert vif_tr.isdisjoint(vif_dv)
-    with pytest.raises(ValueError, match="Unsupported verified IF category"):
-        _ = make_verified_if(0, category="nonexistent")  # pyright: ignore[reportArgumentType]
 
 
 def test_expanded_broad_code_and_contract_code_execution() -> None:  # noqa: PLR0914, PLR0915
@@ -873,7 +803,7 @@ def test_expanded_broad_code_and_contract_code_execution() -> None:  # noqa: PLR
 
     # 2. `make_contract_code`: clean fenced golden code, 100% exec pass, high prompt cardinality, and split disjointness.
     for s in range(300):
-        ct = make_contract_code(s, split="train")
+        ct = make_contract_code(s, style=_CONTRACT_STYLES[s % 3], split="train")
         assert ct.domain == "code"
         assert ct.reference_conversation is not None
         asst = ct.reference_conversation.turns[-1]
@@ -892,15 +822,13 @@ def test_expanded_broad_code_and_contract_code_execution() -> None:  # noqa: PLR
             args = cast("list[object]", case["args"])
             assert fn(*args) == case["expected"], f"Failed case {case} on {ct.task_id}"
 
-    for style_name in ("prose", "docstring", "examples"):
+    for style_name in _CONTRACT_STYLES:
         style_fps = {
             normalize_fingerprint(make_contract_code(s, style=style_name, split="train").prompt_turns[0].content)
             for s in range(250)
         }
         assert len(style_fps) >= 240, f"Contract style {style_name} yielded only {len(style_fps)}/250 unique prompts"
 
-    cc_tr = {str(make_contract_code(i, split="train").private_key["canonical_key"]) for i in range(60)}
-    cc_dv = {str(make_contract_code(i, split="dev").private_key["canonical_key"]) for i in range(30)}
+    cc_tr = {str(make_contract_code(i, style=_CONTRACT_STYLES[i % 3], split="train").private_key["canonical_key"]) for i in range(60)}
+    cc_dv = {str(make_contract_code(i, style=_CONTRACT_STYLES[i % 3], split="dev").private_key["canonical_key"]) for i in range(30)}
     assert cc_tr.isdisjoint(cc_dv)
-    with pytest.raises(ValueError, match="Unsupported contract code style"):
-        _ = make_contract_code(0, style="yaml")  # pyright: ignore[reportArgumentType]

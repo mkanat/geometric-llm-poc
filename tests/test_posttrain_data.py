@@ -7,11 +7,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
-from tokenizers import Tokenizer
-from tokenizers.decoders import ByteLevel as ByteLevelDecoder
-from tokenizers.models import BPE
-from tokenizers.pre_tokenizers import ByteLevel
-from tokenizers.trainers import BpeTrainer
 
 from aro.data.benchmark_registry import write_verified_posttrain_suite
 from aro.data.chat_format import (
@@ -22,7 +17,6 @@ from aro.data.chat_format import (
     THINK_OPEN_ID,
     TOOL_CALL_CLOSE_ID,
     TOOL_CALL_OPEN_ID,
-    V5_SPECIAL_TOKENS,
     ChatConversation,
     ChatTurn,
     ToolCall,
@@ -40,7 +34,6 @@ from aro.data.posttrain_data import (
     build_shards,
     normalize_fingerprint,
     pack_preference_pair,
-    pack_windows,
     plan_bucket_schedule,
     publish_complete_marker,
     read_batch,
@@ -85,9 +78,13 @@ from aro.data.posttrain_tasks import (
 )
 from aro.data.scaling_corpus import token_id_byte_table
 from aro.train.posttrain_config import load_data_config
+from tests.tiny_release import build_release
+from tests.tiny_tokenizer import train_tiny_tokenizer
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    from tokenizers import Tokenizer
 
     from aro.data.chat_format import JsonValue
     from aro.train.posttrain_config import PostTrainDataConfig
@@ -100,24 +97,38 @@ def _default_data_cfg() -> PostTrainDataConfig:
 
 
 def _tiny_v5_tokenizer() -> Tokenizer:
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    trainer = BpeTrainer(
-        vocab_size=384,
-        min_frequency=1,
-        special_tokens=list(V5_SPECIAL_TOKENS),
-        initial_alphabet=ByteLevel.alphabet(),
-    )
-    corpus = [
+    return train_tiny_tokenizer([
         "system\nuser\nassistant\ntool\nCompute 12 * 7 - 5. Write the final answer inside \\boxed{79}.",
         "Project Aurora is assigned to lead Nadia Okafor at hub Seattle. DOC-01 DOC-02",
         "def solve(nums: list[int]) -> int: return sum(x for x in nums if x > 3)",
         '{"id":"c0","name":"lookup_inventory","arguments":{"sku":"SKU-101"}}',
-    ]
-    tok.train_from_iterator(corpus, trainer=trainer)
-    tok.encode_special_tokens = True
-    return tok
+    ])
+
+
+def _pair_row(prompt: str, chosen: str, rejected: str, **scores: float) -> dict[str, object]:
+    """One single-turn preference row in the UltraFeedback/Orca message-list schema."""
+    return {
+        "chosen": [{"role": "user", "content": prompt}, {"role": "assistant", "content": chosen}],
+        "rejected": [{"role": "user", "content": prompt}, {"role": "assistant", "content": rejected}],
+        **scores,
+    }
+
+
+def _rehash_pref(build_dir: Path, slot_len: int) -> None:
+    """Rebind the manifest and COMPLETE.json to edited preference shards, so only semantic checks can reject them."""
+    import hashlib  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    mp = build_dir / "manifest.json"
+    m_obj = cast("dict[str, object]", json.loads(mp.read_text(encoding="utf-8")))
+    p_dir = build_dir / f"pref_L{slot_len}"
+    for key, name in (("ids", "ids.bin"), ("chosen_mask", "chosen_mask.bin"), ("rejected_mask", "rejected_mask.bin"), ("meta", "meta.jsonl")):
+        m_obj[f"pref_{key}_sha256"] = hashlib.sha256((p_dir / name).read_bytes()).hexdigest()
+    _ = mp.write_text(json.dumps(m_obj), encoding="utf-8")
+    _ = (build_dir / "COMPLETE.json").write_text(
+        json.dumps({"build_id": str(m_obj["build_id"]), "manifest_sha256": hashlib.sha256(mp.read_bytes()).hexdigest()}),
+        encoding="utf-8",
+    )
 
 
 def _byte_table(tok: Tokenizer) -> list[bytes]:
@@ -286,37 +297,36 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
     py_res = adapt_code({"problem": "Sum", "solution": "```python\ndef f(): return 1\n```"}, counter=cc)
     assert py_res is not None
     assert py_res[1] == "python"
-    sql_res = adapt_code({"input": "Select", "output": "SELECT 1;", "language": "sql"}, counter=cc)
+    sql_res = adapt_code({"input": "Select", "output": "SELECT 1;", "lang": "sql"}, counter=cc)
     assert sql_res is not None
     assert sql_res[1] == "sql"
     # OpenCodeInstruct requires passing Python test evidence (Round 3 #13)!
     assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "average_test_score": 0.0}, source_name="opencodeinstruct", counter=cc) is None
     assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "average_test_score": True}, source_name="opencodeinstruct", counter=cc) is None
     assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "average_test_score": "bad"}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": []}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": ["fail"]}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [{"passed": False}]}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": []}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": ["fail"]}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [{"passed": False}]}, source_name="opencodeinstruct", counter=cc) is None
     # Round 4 P2-2: failed status dicts & out-of-range test scores MUST be rejected!
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [{"status": "failed"}]}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [{"unknown_key": "ok"}]}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [{"passed": True, "status": "failed"}]}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [{"result": False}]}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [{"verdict": 123}]}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [["nested"]]}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [True, 1, {"result": True}]}, source_name="opencodeinstruct", counter=cc) is not None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [{"status": "failed"}]}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [{"unknown_key": "ok"}]}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [{"passed": True, "status": "failed"}]}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [{"result": False}]}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [{"verdict": 123}]}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [["nested"]]}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [True, 1, {"result": True}]}, source_name="opencodeinstruct", counter=cc) is not None
     assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "average_test_score": 2.5}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "test_results": [{"status": "passed"}]}, source_name="opencodeinstruct", counter=cc) is not None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_list": [], "average_test_score": 1.0}, source_name="opencodeinstruct", counter=cc) is None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "tests_execution_status": [{"status": "passed"}]}, source_name="opencodeinstruct", counter=cc) is not None
     assert adapt_code({"input": "f", "output": "```javascript\nfunction f(){return 1}\n```", "average_test_score": 1.0}, source_name="opencodeinstruct", counter=cc) is None
     assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```"}, source_name="opencodeinstruct", counter=cc) is None
-    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "average_test_score": 1.0, "test_results": ["pass"]}, source_name="opencodeinstruct", counter=cc) is not None
+    assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "average_test_score": 1.0, "tests_execution_status": ["pass"]}, source_name="opencodeinstruct", counter=cc) is not None
     assert adapt_code({"problem": "Sum", "solution": "plain text"}, counter=cc) is None
     assert adapt_code({"problem": "", "solution": "x"}, counter=cc) is None
 
     pc = QuarantineCounter()
+    tok_p = _tiny_v5_tokenizer()
     uf = adapt_pair(
         {
-            "pair_id": "uf1",
             "score_chosen": 5.0,
             "score_rejected": 2.0,
             "chosen": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello there!"}],
@@ -327,6 +337,9 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
     )
     assert uf is not None
     assert uf.score_gap == pytest.approx(3.0)
+    # The preference-review skill recovers source IDs without a tokenizer, then packs the pair.
+    assert uf.chosen_body_ids is None
+    assert pack_preference_pair(uf, tok_p, slot_len=64) is not None
     # UltraFeedback without scores MUST be rejected (Finding #24), and generated pair IDs are deterministic SHA-256!
     assert (
         adapt_pair(
@@ -335,24 +348,17 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
                 "rejected": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Bad!"}],
             },
             source="ultrafeedback",
+            tok=tok_p,
             counter=pc,
         )
         is None
     )
-    orca = adapt_pair(
-        {"system": "Helpful", "question": "2+2?", "chosen": "Four.", "rejected": "Five."},
-        source="orca",
-        counter=pc,
-    )
-    orca_again = adapt_pair(
-        {"system": "Helpful", "question": "2+2?", "chosen": "Four.", "rejected": "Five."},
-        source="orca",
-    )
+    orca = adapt_pair(_pair_row("2+2?", "Four.", "Five."), source="orca", tok=tok_p, counter=pc)
+    orca_again = adapt_pair(_pair_row("2+2?", "Four.", "Five."), source="orca", tok=tok_p)
     assert orca is not None
     assert orca_again is not None
     assert orca.pair_id == orca_again.pair_id
-    # Token-length ratio includes think content when `tok` is supplied.
-    tok_p = _tiny_v5_tokenizer()
+    # Token-length ratio includes think content.
     assert (
         adapt_pair(
             {
@@ -370,13 +376,13 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
         )
         is None
     )
-    assert adapt_pair({"score_chosen": float("nan"), "score_rejected": 1.0, "question": "q", "chosen": "a", "rejected": "b"}, source="ultrafeedback", counter=pc) is None
-    assert adapt_pair({"score_chosen": 3.0, "score_rejected": 2.0, "question": "q", "chosen": "a", "rejected": "b"}, counter=pc) is None
-    assert adapt_pair({"question": "q", "chosen": "same", "rejected": "same"}, counter=pc) is None
-    assert adapt_pair({"question": "q", "chosen": "x" * 100, "rejected": "y"}, counter=pc) is None
-    assert adapt_pair({"chosen": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "1"}], "rejected": [{"role": "user", "content": "B"}, {"role": "assistant", "content": "2"}]}, counter=pc) is None
-    assert adapt_pair({"chosen": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "<think>t</think>1"}], "rejected": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "2"}]}, counter=pc) is None
-    assert adapt_pair({"bad": 1}, counter=pc) is None
+    assert adapt_pair(_pair_row("q", "a", "b", score_chosen=float("nan"), score_rejected=1.0), source="ultrafeedback", tok=tok_p, counter=pc) is None
+    assert adapt_pair(_pair_row("q", "a", "b", score_chosen=3.0, score_rejected=2.0), tok=tok_p, counter=pc) is None
+    assert adapt_pair(_pair_row("q", "same", "same"), tok=tok_p, counter=pc) is None
+    assert adapt_pair(_pair_row("q", "x" * 100, "y"), tok=tok_p, counter=pc) is None
+    assert adapt_pair({"chosen": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "1"}], "rejected": [{"role": "user", "content": "B"}, {"role": "assistant", "content": "2"}]}, tok=tok_p, counter=pc) is None
+    assert adapt_pair({"chosen": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "<think>t</think>1"}], "rejected": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "2"}]}, tok=tok_p, counter=pc) is None
+    assert adapt_pair({"bad": 1}, tok=tok_p, counter=pc) is None
 
 
 def test_task_generators_and_tool_world_simulator() -> None:  # noqa: PLR0914, PLR0915
@@ -449,8 +455,6 @@ def test_task_generators_and_tool_world_simulator() -> None:  # noqa: PLR0914, P
     w8 = make_tool_world(seed=78, turns=8, split="locked", tok=tok, context_budget=4096)
     c8 = make_tool_world_reference_conversation(w8)
     assert sum(1 for t in c8.turns if t.role == "assistant" and t.tool_calls) == 8
-    with pytest.raises(ValueError, match="Unsupported code language"):
-        _ = make_code(0, language="cobol")
 
     g_norm = make_grounded(7, tok, 512, variant="normal")
     g_swap = make_grounded(7, tok, 512, variant="swapped")
@@ -494,24 +498,6 @@ def test_task_generators_and_tool_world_simulator() -> None:  # noqa: PLR0914, P
         "check_warehouse_backup",
         "quote_shipment",
     ]
-    # Error branches and duplicate call ID rejection.
-    w4_err, err_t = advance(
-        w4,
-        [
-            ToolCall("c4", "lookup_inventory", {"sku": "BAD"}),
-            ToolCall("c5", "check_warehouse", {"warehouse": "BAD"}),
-            ToolCall("c6", "quote_shipment", {"warehouse": "BAD", "quantity": 1}),
-            ToolCall("c7", "quote_shipment", {"warehouse": w0.backup_warehouse, "quantity": True}),
-            ToolCall("c8", "nope", {}),
-        ],
-    )
-    assert len(err_t.tool_responses) == 5
-    assert all(isinstance(resp.content, dict) and "error" in resp.content for resp in err_t.tool_responses)
-    assert w4_err.transitions_done == w4.transitions_done
-    with pytest.raises(ValueError, match="Reused tool call id"):
-        _ = advance(w1, [ToolCall("c0", "lookup_inventory", {"sku": w0.sku})])
-    with pytest.raises(ValueError, match="at least one"):
-        _ = advance(w0, [])
     with pytest.raises(ValueError, match="turns"):
         _ = make_tool_world(0, turns=2)
 
@@ -532,13 +518,13 @@ def test_packing_shard_build_verify_and_corruption_detection(tmp_path: Path) -> 
     huge_conv = ChatConversation(turns=(ChatTurn("user", "word " * 800), ChatTurn("assistant", "ok")))
     rows.append(PostTrainRow("over", "g_over", "chat", "local", huge_conv))
 
-    pair = adapt_pair({"pair_id": "p0", "question": "2+2?", "chosen": "The answer is 4.", "rejected": "The answer is 5."}, source="local")
+    pair = adapt_pair(_pair_row("2+2?", "The answer is 4.", "The answer is 5."), source="local", tok=tok)
     assert pair is not None
     recipe = PostTrainBuildRecipe(build_id="pt_test", buckets=(256, 512), firewall_fingerprints=frozenset({fw_fp}))
     out_a = tmp_path / "build_a"
     out_b = tmp_path / "build_b"
-    man_a = build_shards(rows, recipe, tok, out_a, pairs=[pair], pref_slot_len=256)
-    man_b = build_shards(rows, recipe, tok, out_b, pairs=[pair], pref_slot_len=256)
+    man_a = build_release(rows, recipe, tok, out_a, pairs=[pair], pref_slot_len=256)
+    man_b = build_release(rows, recipe, tok, out_b, pairs=[pair], pref_slot_len=256)
     assert man_a == man_b
     assert man_a.dropped_duplicates == 1
     assert man_a.dropped_firewall == 1
@@ -605,12 +591,13 @@ def test_packing_shard_build_verify_and_corruption_detection(tmp_path: Path) -> 
         out_fw,
         pairs=[pair, pair],
         pref_slot_len=256,
-        publish_complete=False,
+        tokenizer_sha256="0" * 64,
     )
     assert man_fw.dropped_firewall == 1
     assert man_fw.pref_pairs == 1
     assert not (out_fw / "COMPLETE.json").exists()
     assert verify_build(out_fw, require_complete=False) == man_fw
+    _ = (out_fw / "build_receipt.json").write_text("{}", encoding="utf-8")
     _ = publish_complete_marker(out_fw)
     assert verify_build(out_fw, require_complete=True) == man_fw
 
@@ -622,16 +609,7 @@ def test_packing_shard_build_verify_and_corruption_detection(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="Incomplete"):
         _ = verify_build(out_b)
 
-    # Edge checks on pack_windows & pack_preference_pair.
     assert pack_preference_pair(pair, tok, slot_len=8) is None
-    with pytest.raises(ValueError, match="Bucket length"):
-        _ = pack_windows([], 2)
-    with pytest.raises(ValueError, match="raw EOD"):
-        _ = pack_windows([("bad", "chat", (10, EOD_ID, 11), (False, False, True))], 32)
-    with pytest.raises(ValueError, match="mismatch"):
-        _ = pack_windows([("bad", "chat", (10, 11), (False,))], 32)
-    with pytest.raises(ValueError, match="exceeds"):
-        _ = pack_windows([("bad", "chat", (10,) * 20, (True,) * 20)], 16)
 
 
 def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
@@ -641,27 +619,27 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     assert g_long.prompt_turns[0].content.count("[DOC-") >= 5
     # Grounding foil price is independent (NOT base_cost + 111!) and doc IDs are randomized (Round 3 #10).
     assert g_long.private_key["evidence_ids"] != ["DOC-01", "DOC-02", "DOC-03"]
-    assert adapt_pair({"chosen": [{"role": "bad", "content": "x"}], "rejected": [{"role": "user", "content": "y"}]}) is None
+    assert adapt_pair({"chosen": [{"role": "bad", "content": "x"}], "rejected": [{"role": "user", "content": "y"}]}, tok=tok) is None
     assert adapt_code({"problem": "x", "solution": "```unknown\nfoo\n```"}) is None
 
     t0 = make_math(seed=1, level=1, difficulty="c0")
     assert t0.reference_conversation is not None
     row = PostTrainRow("r0", "g0", "math", "local", t0.reference_conversation)
-    fw_pair = adapt_pair({"pair_id": "fw", "question": "Q", "chosen": "Good", "rejected": "Bad"})
-    big_pair = adapt_pair({"pair_id": "big", "question": "word " * 120, "chosen": "Good", "rejected": "Bad"})
-    ok_pair = adapt_pair({"pair_id": "ok", "question": "Ok?", "chosen": "Yes.", "rejected": "No."})
+    fw_pair = adapt_pair(_pair_row("Q", "Good", "Bad"), tok=tok)
+    big_pair = adapt_pair(_pair_row("word " * 120, "Good", "Bad"), tok=tok)
+    ok_pair = adapt_pair(_pair_row("Ok?", "Yes.", "No."), tok=tok)
     assert fw_pair is not None
     assert big_pair is not None
     assert ok_pair is not None
     fw_fp = normalize_fingerprint("Q\nGood\nBad")
 
     with pytest.raises(ValueError, match="non-empty"):
-        _ = build_shards([row], PostTrainBuildRecipe("b", buckets=()), tok, tmp_path / "empty_b")
+        _ = build_release([row], PostTrainBuildRecipe("b", buckets=()), tok, tmp_path / "empty_b")
     with pytest.raises(ValueError, match="utilization"):
-        _ = build_shards([row], PostTrainBuildRecipe("b", buckets=(512,), min_utilization=0.99), tok, tmp_path / "low_u")
+        _ = build_release([row], PostTrainBuildRecipe("b", buckets=(512,), min_utilization=0.99), tok, tmp_path / "low_u")
 
     out = tmp_path / "verify_checks"
-    man = build_shards(
+    man = build_release(
         [row],
         PostTrainBuildRecipe("b", buckets=(256,), firewall_fingerprints=frozenset({fw_fp})),
         tok,
@@ -707,7 +685,7 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     )
     assert mt_pair is not None
     mt_out = tmp_path / "mt_pref_verify"
-    mt_man = build_shards([row], PostTrainBuildRecipe("mt", buckets=(128,)), tok, mt_out, pairs=[mt_pair], pref_slot_len=256)
+    mt_man = build_release([row], PostTrainBuildRecipe("mt", buckets=(128,)), tok, mt_out, pairs=[mt_pair], pref_slot_len=256)
     assert mt_man.pref_pairs == 1
     assert verify_build(mt_out, require_complete=True, verify_masks=True) == mt_man
     assert verify_build(mt_out, require_complete=True, verify_masks=False) == mt_man
@@ -737,13 +715,9 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
 
     # Build without preference pairs and verify empty-window / semantic corruption guards.
     no_pref = tmp_path / "no_pref"
-    man_np = build_shards([row], PostTrainBuildRecipe("np", buckets=(256,)), tok, no_pref)
+    man_np = build_release([row], PostTrainBuildRecipe("np", buckets=(256,)), tok, no_pref)
     assert man_np.pref_pairs == 0
     assert verify_build(no_pref).pref_pairs == 0
-    assert pack_windows([], 16) == []
-    exact = pack_windows([("e0", "chat", (10, 11, 12), (False, True, True))], 4)
-    assert len(exact) == 1
-    assert exact[0].used_positions == 4
     empty_dir = tmp_path / "empty_bucket"
     (empty_dir / "sft_L16").mkdir(parents=True)
     _ = (empty_dir / "sft_L16" / "ids.bin").write_bytes(b"")
@@ -766,22 +740,7 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     import numpy as np  # noqa: PLC0415
 
     sem_dir = tmp_path / "pref_sem"
-    _ = build_shards([row], PostTrainBuildRecipe("s", buckets=(256,)), tok, sem_dir, pairs=[ok_pair], pref_slot_len=128)
-
-    def _rehash_pref() -> None:
-        mp = sem_dir / "manifest.json"
-        m_obj = cast("dict[str, object]", json.loads(mp.read_text(encoding="utf-8")))
-        p_d = sem_dir / "pref_L128"
-        m_obj["pref_ids_sha256"] = hashlib.sha256((p_d / "ids.bin").read_bytes()).hexdigest()
-        m_obj["pref_chosen_mask_sha256"] = hashlib.sha256((p_d / "chosen_mask.bin").read_bytes()).hexdigest()
-        m_obj["pref_rejected_mask_sha256"] = hashlib.sha256((p_d / "rejected_mask.bin").read_bytes()).hexdigest()
-        m_obj["pref_meta_sha256"] = hashlib.sha256((p_d / "meta.jsonl").read_bytes()).hexdigest()
-        _ = mp.write_text(json.dumps(m_obj), encoding="utf-8")
-        # Forge COMPLETE.json directly to test that `verify_build` catches corrupt masks even if COMPLETE.json is forged!
-        _ = (sem_dir / "COMPLETE.json").write_text(
-            json.dumps({"build_id": str(m_obj["build_id"]), "manifest_sha256": hashlib.sha256(mp.read_bytes()).hexdigest()}),
-            encoding="utf-8",
-        )
+    _ = build_release([row], PostTrainBuildRecipe("s", buckets=(256,)), tok, sem_dir, pairs=[ok_pair], pref_slot_len=128)
 
     p_dir = sem_dir / "pref_L128"
     orig_ids = (p_dir / "ids.bin").read_bytes()
@@ -791,7 +750,7 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
 
     # 1. Overlapping chosen/rejected masks rejected.
     _ = (p_dir / "rejected_mask.bin").write_bytes(orig_cm)
-    _rehash_pref()
+    _rehash_pref(sem_dir, 128)
     with pytest.raises(ValueError, match="overlap"):
         _ = verify_build(sem_dir)
     _ = (p_dir / "rejected_mask.bin").write_bytes(orig_rm)
@@ -800,25 +759,25 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     bad_ids = np.frombuffer(orig_ids, dtype="<u2").copy()
     bad_ids[0] = 5
     _ = (p_dir / "ids.bin").write_bytes(bad_ids.tobytes())
-    _rehash_pref()
+    _rehash_pref(sem_dir, 128)
     with pytest.raises(ValueError, match="leading EOD"):
         _ = verify_build(sem_dir)
     _ = (p_dir / "ids.bin").write_bytes(orig_ids)
 
     # 3. Zero scored tokens in branch rejected.
     _ = (p_dir / "chosen_mask.bin").write_bytes(bytes(len(orig_cm)))
-    _rehash_pref()
+    _rehash_pref(sem_dir, 128)
     with pytest.raises(ValueError, match="zero scored"):
         _ = verify_build(sem_dir)
     _ = (p_dir / "chosen_mask.bin").write_bytes(orig_cm)
 
     # 4. Meta row count mismatch rejected.
     _ = (p_dir / "meta.jsonl").write_text("{}\n{}\n", encoding="utf-8")
-    _rehash_pref()
+    _rehash_pref(sem_dir, 128)
     with pytest.raises(ValueError, match="row count"):
         _ = verify_build(sem_dir)
     _ = (p_dir / "meta.jsonl").write_bytes(orig_meta)
-    _rehash_pref()
+    _rehash_pref(sem_dir, 128)
     assert verify_build(sem_dir).pref_pairs == 1
 
     # SFT semantic guards: leading EOD missing, scored PAD/EOD, and scored count mismatch.
@@ -861,12 +820,12 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     # 5. Rehashed inverted preference masks (chosen <-> rejected swapped!) MUST fail `verify_build` (Round 3 #20)!
     _ = (p_dir / "chosen_mask.bin").write_bytes(orig_rm)
     _ = (p_dir / "rejected_mask.bin").write_bytes(orig_cm)
-    _rehash_pref()
+    _rehash_pref(sem_dir, 128)
     with pytest.raises(ValueError, match="inverted or misaligned"):
         _ = verify_build(sem_dir)
     _ = (p_dir / "chosen_mask.bin").write_bytes(orig_cm)
     _ = (p_dir / "rejected_mask.bin").write_bytes(orig_rm)
-    _rehash_pref()
+    _rehash_pref(sem_dir, 128)
     assert verify_build(sem_dir).pref_pairs == 1
 
     # 6. Rehashed SFT mask with 1 scored bit moved onto a header token MUST fail `verify_build` (Round 3 #20)!
@@ -885,9 +844,6 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
 
 def test_wire_assistant_mask_and_preference_layout_rejections(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
     """`verify_build` rejects forged preference shards with malformed wire layout, mismatched prompts, or unclosed turns."""
-    import hashlib  # noqa: PLC0415
-    import json  # noqa: PLC0415
-
     import numpy as np  # noqa: PLC0415
 
     tok = _tiny_v5_tokenizer()
@@ -915,24 +871,12 @@ def test_wire_assistant_mask_and_preference_layout_rejections(tmp_path: Path) ->
     assert mt_pair is not None
 
     pref_dir = tmp_path / "forged_pref"
-    man = build_shards([row], PostTrainBuildRecipe("fp", buckets=(256,)), tok, pref_dir, pairs=[mt_pair], pref_slot_len=256)
+    man = build_release([row], PostTrainBuildRecipe("fp", buckets=(256,)), tok, pref_dir, pairs=[mt_pair], pref_slot_len=256)
     assert man.pref_pairs == 1
     p_dir = pref_dir / "pref_L256"
     orig_ids = (p_dir / "ids.bin").read_bytes()
     orig_cm = (p_dir / "chosen_mask.bin").read_bytes()
     orig_rm = (p_dir / "rejected_mask.bin").read_bytes()
-
-    def _rehash_pref() -> None:
-        mp = pref_dir / "manifest.json"
-        m_obj = cast("dict[str, object]", json.loads(mp.read_text(encoding="utf-8")))
-        m_obj["pref_ids_sha256"] = hashlib.sha256((p_dir / "ids.bin").read_bytes()).hexdigest()
-        m_obj["pref_chosen_mask_sha256"] = hashlib.sha256((p_dir / "chosen_mask.bin").read_bytes()).hexdigest()
-        m_obj["pref_rejected_mask_sha256"] = hashlib.sha256((p_dir / "rejected_mask.bin").read_bytes()).hexdigest()
-        _ = mp.write_text(json.dumps(m_obj), encoding="utf-8")
-        _ = (pref_dir / "COMPLETE.json").write_text(
-            json.dumps({"build_id": str(m_obj["build_id"]), "manifest_sha256": hashlib.sha256(mp.read_bytes()).hexdigest()}),
-            encoding="utf-8",
-        )
 
     base_ids = np.frombuffer(orig_ids, dtype="<u2")
     base_list = cast("list[int]", base_ids.tolist())
@@ -949,7 +893,7 @@ def test_wire_assistant_mask_and_preference_layout_rejections(tmp_path: Path) ->
     bad_trail = base_ids.copy()
     bad_trail[sep2 + 1] = 99
     _ = (p_dir / "ids.bin").write_bytes(bad_trail.tobytes())
-    _rehash_pref()
+    _rehash_pref(pref_dir, 256)
     with pytest.raises(ValueError, match="non-PAD"):
         _ = verify_build(pref_dir)
     _ = (p_dir / "ids.bin").write_bytes(orig_ids)
@@ -959,7 +903,7 @@ def test_wire_assistant_mask_and_preference_layout_rejections(tmp_path: Path) ->
     bad_end = base_rm.copy()
     bad_end[r_active[-1]] = 0
     _ = (p_dir / "rejected_mask.bin").write_bytes(np.packbits(bad_end, bitorder="little").tobytes())
-    _rehash_pref()
+    _rehash_pref(pref_dir, 256)
     with pytest.raises(ValueError, match="IM_END_ID"):
         _ = verify_build(pref_dir)
     _ = (p_dir / "rejected_mask.bin").write_bytes(orig_rm)
@@ -968,7 +912,7 @@ def test_wire_assistant_mask_and_preference_layout_rejections(tmp_path: Path) ->
     diff_prompt = base_ids.copy()
     diff_prompt[sep1 + 2] = 77 if base_list[sep1 + 2] != 77 else 78
     _ = (p_dir / "ids.bin").write_bytes(diff_prompt.tobytes())
-    _rehash_pref()
+    _rehash_pref(pref_dir, 256)
     with pytest.raises(ValueError, match="different prompt prefixes"):
         _ = verify_build(pref_dir)
     _ = (p_dir / "ids.bin").write_bytes(orig_ids)
@@ -989,7 +933,7 @@ def test_wire_assistant_mask_and_preference_layout_rejections(tmp_path: Path) ->
     unclosed[sep1 + 1 + first_im_end_rel] = PAD_ID
     assert np.array_equal(unclosed[1:c_start], unclosed[sep1 + 1 : r_start])
     _ = (p_dir / "ids.bin").write_bytes(unclosed.tobytes())
-    _rehash_pref()
+    _rehash_pref(pref_dir, 256)
     with pytest.raises(ValueError, match="unclosed assistant turn"):
         _ = verify_build(pref_dir)
     _ = (p_dir / "ids.bin").write_bytes(orig_ids)
@@ -1003,12 +947,12 @@ def test_wire_assistant_mask_and_preference_layout_rejections(tmp_path: Path) ->
         if tuple(base_list[pos : pos + hdr_len]) == hdr:
             no_hdr[pos] = 88
     _ = (p_dir / "ids.bin").write_bytes(no_hdr.tobytes())
-    _rehash_pref()
+    _rehash_pref(pref_dir, 256)
     with pytest.raises(ValueError, match="missing wire assistant turn"):
         _ = verify_build(pref_dir)
     _ = (p_dir / "ids.bin").write_bytes(orig_ids)
 
-    _rehash_pref()
+    _rehash_pref(pref_dir, 256)
     assert verify_build(pref_dir).pref_pairs == 1
 
 
@@ -1223,7 +1167,7 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     # Single-render overlength rejection in adapt_pair(..., tok=tok, max_slot_len=...) works cleanly.
     assert (
         adapt_pair(
-            {"question": "word " * 100, "chosen": "ok", "rejected": "no"},
+            _pair_row("word " * 100, "ok", "no"),
             source="orca_dpo",
             tok=tok,
             max_slot_len=64,
@@ -1278,8 +1222,9 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         for i in range(8)
         if (
             p := adapt_pair(
-                {"question": f"UF {i}?", "chosen": f"Good UF {i}.", "rejected": f"Bad UF {i}.", "score_chosen": 5.0, "score_rejected": 1.0},
+                _pair_row(f"UF {i}?", f"Good UF {i}.", f"Bad UF {i}.", score_chosen=5.0, score_rejected=1.0),
                 source="ultrafeedback",
+                tok=tok,
             )
         )
         is not None
@@ -1289,8 +1234,9 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         for i in range(4)
         if (
             p := adapt_pair(
-                {"question": f"Orca {i}?", "chosen": f"Good Orca {i}.", "rejected": f"Bad Orca {i}."},
+                _pair_row(f"Orca {i}?", f"Good Orca {i}.", f"Bad Orca {i}."),
                 source="orca_dpo",
+                tok=tok,
             )
         )
         is not None
@@ -1435,13 +1381,13 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             ]
         if spec.name in {"ultrafeedback", "orca_dpo"}:
             return [
-                {
-                    "question": f"Compare {spec.name} topic {i}?",
-                    "chosen": f"Thorough accurate explanation {i} for {spec.name}.",
-                    "rejected": f"Incomplete weak explanation {i} for {spec.name}.",
-                    "score_chosen": 5.0,
-                    "score_rejected": 1.0,
-                }
+                _pair_row(
+                    f"Compare {spec.name} topic {i}?",
+                    f"Thorough accurate explanation {i} for {spec.name}.",
+                    f"Incomplete weak explanation {i} for {spec.name}.",
+                    score_chosen=5.0,
+                    score_rejected=1.0,
+                )
                 for i in range(64)
             ]
         return []
@@ -2151,7 +2097,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
         batch_positions=2048,  # 4 windows per update
         balance_block_updates=4,
     )
-    man = build_shards(rows, recipe, tok, out_dir)
+    man = build_release(rows, recipe, tok, out_dir)
     assert verify_build(out_dir) == man
     assert man.total_records == 160
     assert man.local_records == 0
@@ -2220,7 +2166,7 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
             )
         )
         mb_rows.append(PostTrainRow(f"l_{i}", f"gl_{i}", "grounded", "hf_grounded", c_long))
-    mb_man = build_shards(
+    mb_man = build_release(
         mb_rows,
         PostTrainBuildRecipe("pt_mb", buckets=(2048, 4096), batch_positions=4096, balance_block_updates=2),
         tok,
@@ -2506,7 +2452,7 @@ def test_resolve_steps_for_scored_target_edge_cases(tmp_path: Path) -> None:
         for i in range(6)
     ]
     b_dir = tmp_path / "b_edge"
-    man = build_shards(
+    man = build_release(
         rows,
         PostTrainBuildRecipe("b_edge", buckets=(512,), batch_positions=1024),
         tok,
@@ -2831,7 +2777,7 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
     from array import array  # noqa: PLC0415
 
     with pytest.raises(ValueError, match="Compact PostTrainRow"):
-        _ = build_shards(
+        _ = build_release(
             [PostTrainRow("bad_compact", "g0", "chat", "hf", conversation=None)],
             PostTrainBuildRecipe("pt_bad_compact", buckets=(128,)),
             tok,
@@ -2861,7 +2807,7 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
         assistant_action_mask=bytes(1 if m else 0 for m in c_rec.assistant_action_mask),
         user_fp=normalize_fingerprint("Blocked compact"),
     )
-    man_compact = build_shards(
+    man_compact = build_release(
         [compact_ok, compact_fw],
         PostTrainBuildRecipe(
             "pt_compact",
@@ -4007,6 +3953,8 @@ def test_strict_python_source_review() -> None:
 
 
 def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -> None:
+    import json  # noqa: PLC0415
+
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
 
     def loader(spec: SourceSpec) -> list[dict[str, object]]:
@@ -4032,7 +3980,7 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
                     "input": prompt,
                     "output": answer,
                     "tests_execution_status": '["pass"]',
-                    "unit_tests": list(tests),
+                    "unit_tests": json.dumps(tests),
                     "llm_judgement": None if name == "unrated" else _GOOD_RATINGS,
                 }
             )
@@ -4059,8 +4007,7 @@ def test_strict_python_ingestion_tests_final_code_and_never_reverts_failures() -
     assert counts["scored_tokens"] == counts["tested_scored_tokens"] == sum(r.scored_tokens or 0 for r in rows)
     assert counts["rejected"] == {
         "python_failed_tests": 2,
-        "missing_or_weak_python_tests": 1,
-        "failed_or_missing_code_tests": 1,
+        "missing_or_weak_python_tests": 2,
         "missing_or_low_python_ratings": 1,
     }
 
@@ -4217,7 +4164,7 @@ def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:
         "assert f(1) == 2",
         "assert f(2) == 3",
     )
-    assert extract_row_unit_tests({"tests_list": ["assert g(0) == 0"]}) == ("assert g(0) == 0",)
+    assert extract_row_unit_tests({"unit_tests": ["assert g(0) == 0"]}) == ("assert g(0) == 0",)
     assert extract_row_unit_tests({"unit_tests": "assert h(3) == 9"}) == ("assert h(3) == 9",)
     assert extract_row_unit_tests({"unit_tests": "not valid json"}) == ()
 
@@ -5613,7 +5560,7 @@ def test_targeted_preference_mixture_and_splits(tmp_path: Path) -> None:  # noqa
         ChatTurn("system", "Setup"), ChatTurn("user", "First"), ChatTurn("assistant", "Response"),
         ChatTurn("user", duplicate), ChatTurn("assistant", "Answer"),
     ))
-    manifest = build_shards(
+    manifest = build_release(
         [PostTrainRow("p", "p", "chat", "local", conv)], PostTrainBuildRecipe("parent"), tok, tmp_path / "parent",
     )
     prior = index_sft_users(tmp_path / "parent", manifest, tok)

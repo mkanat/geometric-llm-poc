@@ -40,6 +40,7 @@ from aro.data.benchmark_registry import (
     format_hellaswag_prompt,
     format_piqa_prompt,
     format_sciq_prompt,
+    stable_json_sha256,
     validate_benchmark_rows,
 )
 from aro.data.scaling_corpus import (
@@ -64,6 +65,9 @@ if TYPE_CHECKING:
     from aro.models.aro_lm import AROLanguageModel
 
 type JsonObject = dict[str, object]
+
+# The installed preference-review skill imports this name from here.
+stable_digest = stable_json_sha256
 
 
 def _wall_time() -> float:
@@ -106,8 +110,8 @@ def corrupt_oldest_half(docs: Sequence[Sequence[int]], context_len: int) -> list
     return out
 
 
-def _target_nll_sums(lp: Tensor, targets: Tensor, *, require_fp32: bool) -> NDArray[np.float64]:
-    if require_fp32 and lp.dtype != torch.float32:
+def _target_nll_sums(lp: Tensor, targets: Tensor) -> NDArray[np.float64]:
+    if lp.dtype != torch.float32:
         raise ValueError(f"expected FP32 log-probs, got {lp.dtype}")
     nll = -lp.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1).to(torch.float64)
     return nll.sum(dim=-1).cpu().numpy()
@@ -115,14 +119,12 @@ def _target_nll_sums(lp: Tensor, targets: Tensor, *, require_fp32: bool) -> NDAr
 
 @torch.no_grad()
 def score_long_context(  # noqa: PLR0913
-    model: AROLanguageModel,
+    session: StaticInferenceSession,
     docs: Sequence[Sequence[int]],
     context_lens: Sequence[int],
     target_window: int,
     *,
-    session: StaticInferenceSession | None = None,
     corrupt: bool = False,
-    require_fp32: bool = False,
     batch_size: int = 8,
     stop_deadline_unix: float | None = None,
     truncated_out: list[bool] | None = None,
@@ -130,10 +132,6 @@ def score_long_context(  # noqa: PLR0913
     """Score every doc's identical final `target_window` targets at each length in `context_lens`."""
     if not docs:
         raise ValueError("docs must be non-empty")
-    if corrupt and len(docs) < 2:
-        raise ValueError(
-            f"Oldest-half corruption needs >= 2 documents (a distinct donor), got {len(docs)}"
-        )
     max_len = max(context_lens)
     if not 1 <= target_window <= min(context_lens):
         raise ValueError(f"target_window must be in 1..{min(context_lens)}, got {target_window}")
@@ -141,7 +139,7 @@ def score_long_context(  # noqa: PLR0913
         raise ValueError(
             f"Every document needs >= {max_len + 1} tokens for context length {max_len}"
         )
-    dev = module_device(model)
+    dev = session.emb.device
 
     def _score_windows(windows: Sequence[Sequence[int]]) -> NDArray[np.float64] | None:
         chunks: list[NDArray[np.float64]] = []
@@ -152,12 +150,8 @@ def score_long_context(  # noqa: PLR0913
                 return None
             seqs = torch.tensor(windows[b0 : b0 + batch_size], dtype=torch.long, device=dev)
             inputs, targets = seqs[:, :-1], seqs[:, -target_window:]
-            lp = (
-                session.forward_tail_log_probs(inputs, n_tail=target_window)
-                if session is not None
-                else lm_log_probs(model, inputs)[:, -target_window:, :]
-            )
-            chunks.append(_target_nll_sums(lp, targets, require_fp32=require_fp32))
+            lp = session.forward_tail_log_probs(inputs, n_tail=target_window)
+            chunks.append(_target_nll_sums(lp, targets))
         return np.concatenate(chunks)
 
     out: list[LongContextScores] = []
@@ -233,14 +227,6 @@ class _PreparedSpan:
     orig_idx: int
     full_ids: list[int]
     start: int
-
-
-def stable_digest(obj: object) -> str:
-    """Compute a deterministic SHA-256 digest of a JSON-serializable payload."""
-    encoded = json.dumps(
-        obj, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def encode_continuation_span(
@@ -684,12 +670,10 @@ def _evaluate_long_ids(  # noqa: PLR0913
     total_bytes = sum(byte_lengths[i] for span in eligible for i in span[-tail_tokens:])
     truncated_flags: list[bool] = []
     scored = score_long_context(
-        model,
+        StaticInferenceSession(model),
         eligible,
         input_lens,
         tail_tokens,
-        session=StaticInferenceSession(model),
-        require_fp32=True,
         stop_deadline_unix=stop_deadline_unix,
         truncated_out=truncated_flags,
     )
@@ -884,8 +868,6 @@ class _CapabilityKindStats:
 def evaluate_capability_panel(  # noqa: PLR0914, PLR0915
     model: AROLanguageModel,
     records: Sequence[JsonObject],
-    *,
-    eod_id: int = 0,
 ) -> JsonObject:
     """Score a v5 `eval/{dev,final}_capability.jsonl` panel in strict FP32 with exact masks.
 
@@ -898,6 +880,7 @@ def evaluate_capability_panel(  # noqa: PLR0914, PLR0915
     _ = model.eval()
     dev = module_device(model)
     max_len = model.cfg.max_seq_len
+    eod_id = model.cfg.eod_token_id or 0
     by_kind: dict[str, _CapabilityKindStats] = {}
     tot_ctrl_nll = 0.0
     tot_ctrl_cnt = 0
@@ -960,7 +943,7 @@ def evaluate_capability_panel(  # noqa: PLR0914, PLR0915
     finally:
         _ = model.train(was_training)
 
-    if scored_records == 0 or tot_ctrl_cnt == 0 or tot_pay_cnt == 0:
+    if tot_pay_cnt == 0:
         raise ValueError(
             f"Capability panel had zero scorable tokens (scored={scored_records}/{len(records)}, "
             + f"skipped_overlength={skipped_overlength}, max_len={max_len}, "
@@ -1012,7 +995,7 @@ def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], s
             "dict[str, object]", json.loads(path.read_text(encoding="utf-8"))
         )
         cached_items = cast("list[JsonObject]", payload["items"])
-        sha = stable_digest(cached_items)
+        sha = stable_json_sha256(cached_items)
         if payload["task"] != task or not cached_items or sha != str(payload["sha256"]):
             msg = f"corrupt cached benchmark {task}"
             raise ValueError(msg)
@@ -1026,7 +1009,7 @@ def _load_or_cache_task(task: str, cache_dir: Path) -> tuple[list[JsonObject], s
     if not items:
         msg = f"empty dataset for {task}"
         raise ValueError(msg)
-    sha = stable_digest(items)
+    sha = stable_json_sha256(items)
     _ = atomic_write_json(path, {"task": task, "sha256": sha, "items": items})
     runs_vol.commit()
     return items, sha
@@ -1054,14 +1037,13 @@ def _require_cuda() -> torch.device:
     return torch.device("cuda")
 
 
-def _score_single_task(  # noqa: PLR0913
+def _score_single_task(
     model: AROLanguageModel,
     tok: Tokenizer,
     task: str,
     items: Sequence[JsonObject],
     *,
     predictions_out: list[JsonObject] | None = None,
-    stop_deadline_unix: float | None = None,
 ) -> JsonObject:
     if task == "lambada_openai":
         lambada_exs = [
@@ -1072,7 +1054,6 @@ def _score_single_task(  # noqa: PLR0913
             tok,
             lambada_exs,
             predictions_out=predictions_out,
-            stop_deadline_unix=stop_deadline_unix,
         )
     if task == "pg19":
         docs = (cast("list[int]", r["token_ids"]) for r in items)
@@ -1084,7 +1065,6 @@ def _score_single_task(  # noqa: PLR0913
             32,
             task="pg19",
             predictions_out=predictions_out,
-            stop_deadline_unix=stop_deadline_unix,
         )
     if task == "wikitext103":
         texts = [str(r["text"]) for r in items]
@@ -1096,7 +1076,6 @@ def _score_single_task(  # noqa: PLR0913
             tail_tokens=32,
             task="wikitext103",
             predictions_out=predictions_out,
-            stop_deadline_unix=stop_deadline_unix,
         )
     choice_exs = [
         ChoiceExample(
@@ -1113,7 +1092,6 @@ def _score_single_task(  # noqa: PLR0913
         choice_exs,
         task=task,
         predictions_out=predictions_out,
-        stop_deadline_unix=stop_deadline_unix,
     )
 
 
@@ -1126,12 +1104,9 @@ def _load_verified_tokenizer(
 ) -> tuple[Tokenizer, str]:
     tok_path = Path(mt.REMOTE_DATA_MOUNT) / tokenizer_rel
     tok_sha = hashlib.sha256(tok_path.read_bytes()).hexdigest()
-    if expected_sha256 is not None and tok_sha != expected_sha256.lower():
-        raise ValueError(
-            f"Tokenizer SHA-256 mismatch for {tok_path}: {tok_sha} != {expected_sha256.lower()}"
-        )
     tok = load_verified_tokenizer(
         tok_path,
+        expected_sha256=expected_sha256,
         expected_vocab_size=expected_vocab,
         expected_eod_id=expected_eod_id,
     )
@@ -1191,12 +1166,7 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
         for task in cast("list[str]", request["tasks"]):
             t_task = time.monotonic()
             if task == "pg19":
-                pg19_rel = (
-                    str(request["pg19_path"])
-                    if "pg19_path" in request
-                    else str(Path(tokenizer_rel).parent / "eval/pg19_eval.json")
-                )
-                items, sha = load_pg19_eval(Path(mt.REMOTE_DATA_MOUNT) / pg19_rel, tok_sha)
+                items, sha = load_pg19_eval(tok_path_abs.parent / "eval/pg19_eval.json", tok_sha)
             elif task in {"dev_capability", "final_capability"}:
                 cap_path = tok_path_abs.parent / "eval" / f"{task}.jsonl"
                 cap_bytes = cap_path.read_bytes()
@@ -1204,9 +1174,7 @@ def run_public_eval_remote(request: JsonObject) -> JsonObject:  # noqa: PLR0914 
                 cap_rows = [cast("JsonObject", json.loads(ln)) for ln in raw_lines]
                 task_shas[task] = hashlib.sha256(cap_bytes).hexdigest()
                 subset = cap_rows[:max_examples] if max_examples > 0 else cap_rows
-                results[task] = evaluate_capability_panel(
-                    model, subset, eod_id=model.cfg.eod_token_id or 0
-                )
+                results[task] = evaluate_capability_panel(model, subset)
                 results[task]["elapsed_s"] = round(time.monotonic() - t_task, 2)
                 continue
             else:

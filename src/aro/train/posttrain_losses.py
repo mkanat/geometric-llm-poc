@@ -46,17 +46,7 @@ class PairLossConfig:
 
 @dataclass(frozen=True, slots=True)
 class PairScores:
-    """Differentiable per-pair summed log-probs and action token counts."""
-
-    chosen_sum: torch.Tensor
-    chosen_count: torch.Tensor
-    rejected_sum: torch.Tensor
-    rejected_count: torch.Tensor
-
-
-@dataclass(frozen=True, slots=True)
-class ReferencePairScores:
-    """Cached frozen reference summed log-probs and counts for DPO / dpo-mean."""
+    """Per-pair summed log-probs and action token counts, either live or from the frozen reference."""
 
     chosen_sum: torch.Tensor
     chosen_count: torch.Tensor
@@ -92,18 +82,17 @@ def masked_nll(lp: torch.Tensor) -> LossTerms:
     count = torch.tensor(n_val, device=lp.device, dtype=lp.dtype)
     numerator = -lp.sum()
     num_val = float(numerator.detach().item())
-    mean_nll = num_val / n_val if n_val > 0.0 else 0.0
     return LossTerms(
         numerator=numerator,
         count=count,
         has_signal=n_val > 0.0,
-        metrics={"masked_nll": mean_nll, "nll_sum": num_val, "scored_tokens": n_val},
+        metrics={"nll_sum": num_val, "scored_tokens": n_val},
     )
 
 
 def pair_loss(  # noqa: PLR0914
     scores: PairScores,
-    ref: ReferencePairScores | None,
+    ref: PairScores | None,
     cfg: PairLossConfig,
 ) -> LossTerms:
     """Compute SimPO, standard DPO, or length-normalized DPO pair loss with optional chosen anchor."""
@@ -125,7 +114,7 @@ def pair_loss(  # noqa: PLR0914
         margin = beta * (u_c - u_r) - cfg.simpo_gamma
     else:
         if ref is None:
-            raise ValueError(f"Preference mode {cfg.mode!r} requires cached ReferencePairScores")
+            raise ValueError(f"Preference mode {cfg.mode!r} requires cached reference scores")
         if cfg.mode == "dpo":
             margin = beta * (
                 (scores.chosen_sum - scores.rejected_sum)
@@ -140,26 +129,15 @@ def pair_loss(  # noqa: PLR0914
     numerator = per_pair.sum()
     count = torch.tensor(float(n_pairs), device=numerator.device, dtype=dtype)
     with torch.no_grad():
-        c_nll_sum = float((-u_c).sum().item())
-        r_nll_sum = float((-u_r).sum().item())
-        margin_sum = float(margin.sum().item())
         wins = (u_c > u_r) if cfg.mode == "simpo" else (margin > 0.0)
-        win_sum = float(wins.to(torch.float64).sum().item())
-        len_bias_sum = float((c_cnt - r_cnt).sum().item())
-        scored_toks = float((c_cnt + r_cnt).sum().item())
         metrics = {
-            "chosen_nll": c_nll_sum / float(n_pairs),
-            "rejected_nll": r_nll_sum / float(n_pairs),
-            "margin": margin_sum / float(n_pairs),
-            "win_rate": win_sum / float(n_pairs),
-            "length_bias": len_bias_sum / float(n_pairs),
-            "chosen_nll_sum": c_nll_sum,
-            "rejected_nll_sum": r_nll_sum,
-            "margin_sum": margin_sum,
-            "win_sum": win_sum,
-            "length_bias_sum": len_bias_sum,
+            "chosen_nll_sum": float((-u_c).sum().item()),
+            "rejected_nll_sum": float((-u_r).sum().item()),
+            "margin_sum": float(margin.sum().item()),
+            "win_sum": float(wins.to(torch.float64).sum().item()),
+            "length_bias_sum": float((c_cnt - r_cnt).sum().item()),
             "pair_count": float(n_pairs),
-            "scored_tokens": scored_toks,
+            "scored_tokens": float((c_cnt + r_cnt).sum().item()),
         }
     return LossTerms(numerator=numerator, count=count, has_signal=True, metrics=metrics)
 
@@ -169,7 +147,6 @@ def advantages(
     group_ids: torch.Tensor,
     *,
     mode: RlLossMode = "dr_grpo",
-    eps: float = 1.0e-6,
 ) -> torch.Tensor:
     """Compute group-relative advantages; constant-reward groups yield exact zero."""
     r = reward.to(torch.float64)
@@ -182,7 +159,7 @@ def advantages(
         if mode == "grpo":
             std = centered.square().mean().sqrt()
             if float(std.item()) > 0.0:
-                adv[sel] = centered / (std + eps)
+                adv[sel] = centered / (std + 1.0e-6)
         else:
             adv[sel] = centered
     return adv.to(reward.dtype)
@@ -204,12 +181,7 @@ def selected_policy_loss(  # noqa: PLR0913, PLR0914, PLR0917
     clipped = torch.clamp(ratio, cfg.clip_low, cfg.clip_high)
     surr = torch.minimum(ratio * sel_adv, clipped * sel_adv)
 
-    if sel_kl is not None and cfg.kl_coeff > 0.0:
-        objective = surr - cfg.kl_coeff * sel_kl.to(sel_lp.dtype)
-        has_kl = True
-    else:
-        objective = surr
-        has_kl = False
+    objective = surr if sel_kl is None else surr - cfg.kl_coeff * sel_kl.to(sel_lp.dtype)
 
     if cfg.mode == "dr_grpo":
         numerator = -objective.sum()
@@ -225,28 +197,15 @@ def selected_policy_loss(  # noqa: PLR0913, PLR0914, PLR0917
     count = torch.tensor(denom, device=sel_lp.device, dtype=sel_lp.dtype)
     with torch.no_grad():
         total_actions = float(sel_lp.numel())
-        active_adv = bool((adv.abs() > 0.0).any().item()) and total_actions > 0.0
-        has_signal = active_adv or (has_kl and total_actions > 0.0)
-        if total_actions > 0.0:
-            is_clipped = (ratio < cfg.clip_low) | (ratio > cfg.clip_high)
-            clipped_actions = float(is_clipped.sum().item())
-            kl_sum = float((-log_ratio.detach()).sum().item())
-            clip_frac = clipped_actions / total_actions
-            sampled_kl = kl_sum / total_actions
-        else:
-            clipped_actions = 0.0
-            kl_sum = 0.0
-            clip_frac = 0.0
-            sampled_kl = 0.0
+        has_signal = total_actions > 0.0 and (sel_kl is not None or bool(adv.ne(0.0).any().item()))
+        is_clipped = (ratio < cfg.clip_low) | (ratio > cfg.clip_high)
     return LossTerms(
         numerator=numerator,
         count=count,
         has_signal=has_signal,
         metrics={
-            "clip_frac": clip_frac,
-            "sampled_kl": sampled_kl,
-            "clipped_actions": clipped_actions,
-            "kl_sum": kl_sum,
+            "clipped_actions": float(is_clipped.sum().item()),
+            "kl_sum": float((-log_ratio.detach()).sum().item()),
             "action_tokens": total_actions,
         },
     )

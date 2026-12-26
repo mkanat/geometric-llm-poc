@@ -182,35 +182,6 @@ def test_generate_growing_rolling_and_eager_parity(variant: str) -> None:
     assert torch.isfinite(grad_roll).all()
 
 
-def test_compiled_backbone_and_compiled_decode_parity() -> None:
-    seed_all(404)
-    cfg = replace(_make_variant_configs()["arm_c"], n_layers=1)
-    model = AROLanguageModel(cfg).eval()
-    ids = torch.tensor([[2, 6, 1, 9, 4, 11, 3, 8]])
-
-    with torch.no_grad():
-        ref_probs = model.forward_pure_probs(ids)
-        ref_lps = lm_log_probs(model, ids)
-
-    session = StaticInferenceSession(model)
-    session.compile_backbone_for_eval()
-    assert (
-        float(
-            (session.forward_tail_log_probs(ids, n_tail=3) - ref_lps[:, -3:])
-            .abs()
-            .max()
-            .item()
-        )
-        <= 1e-5
-    )
-
-    probs, state = session.prefill(ids[:, :4], max_capacity=8)
-    assert float((probs - ref_probs[:, 3]).abs().max().item()) <= 1e-6
-    for t in range(4, 8):
-        step_p = session.decode_step_probs(ids[:, t : t + 1], state)
-        assert float((step_p - ref_probs[:, t]).abs().max().item()) <= 1e-6
-
-
 def test_pure_forward_op_audit() -> None:
     seed_all(505)
     cfg = _make_variant_configs()["arm_c"]

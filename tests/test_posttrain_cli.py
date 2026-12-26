@@ -11,14 +11,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, override
 
 import pytest
-from tokenizers import Tokenizer
-from tokenizers.decoders import ByteLevel as ByteLevelDecoder
-from tokenizers.models import BPE
-from tokenizers.pre_tokenizers import ByteLevel
-from tokenizers.trainers import BpeTrainer
 
 from aro.data.benchmark_registry import write_verified_posttrain_suite
-from aro.data.chat_format import V5_SPECIAL_TOKENS, ChatConversation, ChatTurn
+from aro.data.chat_format import ChatConversation, ChatTurn
 from aro.data.posttrain_data import (
     SFT_BUILD_POLICY,
     BucketStats,
@@ -42,6 +37,8 @@ from aro.train.posttrain_config import (
     gpu_hourly_rate_usd,
     load_data_config,
 )
+from tests.tiny_release import build_release
+from tests.tiny_tokenizer import train_tiny_tokenizer
 from tools import modal_posttrain as mp_mod
 from tools.modal_build_posttrain import (
     build_posttrain_release,
@@ -362,22 +359,11 @@ def _write_verified_mock_public_cache(cache_dir: Path) -> Path:
 
 
 def _write_tiny_tokenizer(path: Path) -> Path:
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
-        [
-            "Compute 12 * 7 - 5 \\boxed{79} def solve(nums: list[int]) -> int: Project Aurora DOC-01 user assistant",
-            "Explain topic clearly step by step and verify every single number carefully.",
-            "lookup_inventory check_warehouse quote_shipment warehouse quantity total_cost within_budget properties required string integer object description backup primary offline credits shipment inventory availability",
-        ],
-        trainer=BpeTrainer(
-            vocab_size=640,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
-    )
+    tok = train_tiny_tokenizer([
+        "Compute 12 * 7 - 5 \\boxed{79} def solve(nums: list[int]) -> int: Project Aurora DOC-01 user assistant",
+        "Explain topic clearly step by step and verify every single number carefully.",
+        "lookup_inventory check_warehouse quote_shipment warehouse quantity total_cost within_budget properties required string integer object description backup primary offline credits shipment inventory availability",
+    ], vocab_size=640)
     tok.save(str(path))
     return path
 
@@ -710,12 +696,12 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
 
     from aro.data.posttrain_data import publish_complete_marker as real_publish  # noqa: PLC0415
 
-    def _wrapped_publish(out_dir: Path, *, verify: bool = True) -> str:
+    def _wrapped_publish(out_dir: Path) -> str:
         nonlocal receipt_before_complete
         receipt_before_complete = (
             (out_dir / "build_receipt.json").is_file() and not (out_dir / "COMPLETE.json").is_file()
         )
-        return real_publish(out_dir, verify=verify)
+        return real_publish(out_dir)
 
     monkeypatch.setattr("tools.modal_build_posttrain.publish_complete_marker", _wrapped_publish)
     # These legacy row-count fixtures exercise Magicoder and preference pairs.
@@ -909,25 +895,23 @@ def test_modal_build_fixture_and_production_two_phase_gates(  # noqa: PLR0914, P
                 for i in range(20)
             ]
         if spec.name in {"ultrafeedback", "orca_dpo"}:
-            overlong = {
-                "question": "word " * 1200,
-                "chosen": "Detailed long answer " * 400,
-                "rejected": "Weak long answer " * 400,
-                "score_chosen": 5.0,
-                "score_rejected": 2.0,
-            }
+            overlong = ("word " * 1200, "Detailed long answer " * 400, "Weak long answer " * 400)
+            compared = [
+                (
+                    f"Compare option {spec.name} {i}?",
+                    f"Detailed answer {i} for {spec.name} with clear steps.",
+                    f"Weak answer {i} for {spec.name} missing steps.",
+                )
+                for i in range(8)
+            ]
             return [
-                overlong,
-                *[
-                    {
-                        "question": f"Compare option {spec.name} {i}?",
-                        "chosen": f"Detailed answer {i} for {spec.name} with clear steps.",
-                        "rejected": f"Weak answer {i} for {spec.name} missing steps.",
-                        "score_chosen": 5.0,
-                        "score_rejected": 2.0,
-                    }
-                    for i in range(8)
-                ],
+                {
+                    "chosen": [{"role": "user", "content": prompt}, {"role": "assistant", "content": chosen}],
+                    "rejected": [{"role": "user", "content": prompt}, {"role": "assistant", "content": rejected}],
+                    "score_chosen": 5.0,
+                    "score_rejected": 2.0,
+                }
+                for prompt, chosen, rejected in (overlong, *compared)
             ]
         return []
 
@@ -1920,7 +1904,6 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:
         cases_per_domain=128,
         seed=42,
         max_new_tokens=32,
-        grounded_budget=256,
         model_max_seq_len=2048,
     )
     lk_grounded = [lk_tasks[c.case_id] for c in lk_panel.cases if c.domain == "grounding"]
@@ -2290,7 +2273,6 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     from aro.data.posttrain_data import (  # noqa: PLC0415
         PostTrainBuildRecipe,
         PostTrainRow,
-        build_shards,
         resolve_steps_for_scored_target,
     )
     from aro.data.scaling_corpus import load_verified_tokenizer  # noqa: PLC0415
@@ -2318,7 +2300,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
         )
         for i in range(96)
     ]
-    man = build_shards(
+    man = build_release(
         rows,
         PostTrainBuildRecipe("pt_exact", buckets=(2048,), batch_positions=4096, min_utilization=0.5),
         tok,
@@ -2936,7 +2918,6 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     from aro.data.posttrain_data import (  # noqa: PLC0415
         PostTrainBuildRecipe,
         PostTrainRow,
-        build_shards,
         resolve_steps_for_scored_target,
     )
     from aro.data.scaling_corpus import load_verified_tokenizer  # noqa: PLC0415
@@ -3010,7 +2991,7 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         )
         for i in range(60)
     ]
-    man_r3 = build_shards(
+    man_r3 = build_release(
         rows,
         PostTrainBuildRecipe("pt_r3", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
         tok,
@@ -3132,7 +3113,6 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     from aro.data.posttrain_data import (  # noqa: PLC0415
         PostTrainBuildRecipe,
         PostTrainRow,
-        build_shards,
     )
     from aro.data.scaling_corpus import load_verified_tokenizer  # noqa: PLC0415
     from aro.train.sota_717m import (  # noqa: PLC0415
@@ -3163,7 +3143,7 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         )
         for i in range(60)
     ]
-    man_r4 = build_shards(
+    man_r4 = build_release(
         rows,
         PostTrainBuildRecipe("pt_r4", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
         tok,
@@ -3362,7 +3342,7 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
     import torch  # noqa: PLC0415
 
     from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
-    from aro.data.posttrain_data import PostTrainBuildRecipe, PostTrainRow, build_shards  # noqa: PLC0415
+    from aro.data.posttrain_data import PostTrainBuildRecipe, PostTrainRow  # noqa: PLC0415
     from aro.data.scaling_corpus import (  # noqa: PLC0415
         atomic_write_json,
         load_verified_tokenizer,
@@ -3390,7 +3370,7 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
         )
         for i in range(40)
     ]
-    _ = build_shards(
+    _ = build_release(
         rows,
         PostTrainBuildRecipe("pt_r5_rel", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
         tok,
@@ -3401,7 +3381,7 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
     )
     _ = atomic_write_json(rel_dir / "eval_exclusions.json", {"seed": 42, "cases_per_domain": 4, "fingerprints": []})
     fix_dir = vol_r5 / "posttrain" / "data" / "pt_r5_fixture"
-    _ = build_shards(
+    _ = build_release(
         rows,
         PostTrainBuildRecipe("pt_r5_fixture", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
         tok,
@@ -3519,7 +3499,7 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
 
     # 7. Round 6: Missing or SHA-mismatched `eval_exclusions.json` fails closed BEFORE training admission!
     bad_excl_dir = vol_r5 / "posttrain" / "data" / "pt_r6_bad_excl"
-    _ = build_shards(
+    _ = build_release(
         rows,
         PostTrainBuildRecipe(
             "pt_r6_bad_excl",

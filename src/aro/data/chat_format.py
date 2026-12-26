@@ -137,17 +137,12 @@ def canonical_json(value: object) -> str:
     return _dumps_canonical_validated(value)
 
 
-def safe_parse_json_or_py_literal(
-    raw: str,
-    *,
-    allow_python_literal: bool = True,
-    max_bytes: int = _MAX_LITERAL_BYTES,
-) -> JsonValue:
+def safe_parse_json_or_py_literal(raw: str) -> JsonValue:
     """Parse strict JSON first, falling back to `ast.literal_eval` for Python-formatted literals."""
     stripped = raw.strip()
     if not stripped:
         raise ValueError("Empty structured payload")
-    if len(stripped.encode("utf-8")) > max_bytes:
+    if len(stripped.encode("utf-8")) > _MAX_LITERAL_BYTES:
         raise ValueError("Structured payload exceeds byte limit")
     try:
         parsed = cast(
@@ -162,8 +157,7 @@ def safe_parse_json_or_py_literal(
         _validate_json_value(parsed)
         return cast("JsonValue", parsed)
     except ValueError:
-        if not allow_python_literal:
-            raise
+        pass
     try:
         lit = cast("object", ast.literal_eval(stripped))
     except (SyntaxError, ValueError, TypeError) as exc:
@@ -172,13 +166,8 @@ def safe_parse_json_or_py_literal(
     return cast("JsonValue", lit)
 
 
-def encode_literal(
-    tok: Tokenizer,
-    text: str,
-    *,
-    num_special_tokens: int = NUM_V5_SPECIAL_TOKENS,
-) -> tuple[int, ...]:
-    """Encode literal text strictly as ordinary token IDs (`>= num_special_tokens`)."""
+def encode_literal(tok: Tokenizer, text: str) -> tuple[int, ...]:
+    """Encode literal text strictly as ordinary token IDs (`>= NUM_V5_SPECIAL_TOKENS`)."""
     if not tok.encode_special_tokens:
         raise ValueError(
             "Tokenizer has encode_special_tokens=False; load via load_verified_tokenizer()"
@@ -187,9 +176,9 @@ def encode_literal(
         return ()
     ids = tok.encode(text, add_special_tokens=False).ids
     for tid in ids:
-        if tid < num_special_tokens:
+        if tid < NUM_V5_SPECIAL_TOKENS:
             raise ValueError(
-                f"Literal encoding leaked control token ID {tid} (< {num_special_tokens})"
+                f"Literal encoding leaked control token ID {tid} (< {NUM_V5_SPECIAL_TOKENS})"
             )
     return tuple(ids)
 
@@ -439,42 +428,6 @@ def _render_turn(
     return ids, ctrl, asst, span
 
 
-def _render_turn_ids(tok: Tokenizer, turn: ChatTurn) -> list[int]:
-    ids: list[int] = [IM_START_ID, *encode_literal(tok, f"{turn.role}\n")]
-    if turn.role == "system":
-        if turn.content:
-            ids.extend(encode_literal(tok, turn.content))
-        if turn.tools:
-            if turn.content:
-                ids.extend(encode_literal(tok, "\n"))
-            ids.append(TOOLS_OPEN_ID)
-            ids.extend(
-                encode_literal(tok, _dumps_canonical_validated([t.to_wire_dict() for t in turn.tools]))
-            )
-            ids.append(TOOLS_CLOSE_ID)
-    elif turn.role == "user":
-        ids.extend(encode_literal(tok, turn.content))
-    elif turn.role == "assistant":
-        if turn.think is not None:
-            ids.append(THINK_OPEN_ID)
-            ids.extend(encode_literal(tok, turn.think))
-            ids.append(THINK_CLOSE_ID)
-        if turn.tool_calls:
-            for call in turn.tool_calls:
-                ids.append(TOOL_CALL_OPEN_ID)
-                ids.extend(encode_literal(tok, _dumps_canonical_validated(call.to_wire_dict())))
-                ids.append(TOOL_CALL_CLOSE_ID)
-        else:
-            ids.extend(encode_literal(tok, turn.content))
-    else:
-        for resp in turn.tool_responses:
-            ids.append(TOOL_RESP_OPEN_ID)
-            ids.extend(encode_literal(tok, _dumps_canonical_validated(resp.to_wire_dict())))
-            ids.append(TOOL_RESP_CLOSE_ID)
-    ids.append(IM_END_ID)
-    return ids
-
-
 def classify_conversation(conv: ChatConversation) -> StructuredKind:
     """Assign an exclusive v5 capability class to a validated conversation."""
     if conv.call_only:
@@ -526,25 +479,7 @@ def render_training_record(tok: Tokenizer, conv: ChatConversation) -> TrainingRe
 
 def render_conversation(tok: Tokenizer, conv: ChatConversation) -> EncodedStructuredRecord:
     """Render `conv` into exact token IDs (without closing EOD) and exact role/control masks."""
-    sep = encode_literal(tok, "\n")
-    all_ids: list[int] = []
-    all_ctrl: list[bool] = []
-    all_asst: list[bool] = []
-    for idx, turn in enumerate(conv.turns):
-        if idx > 0:
-            all_ids.extend(sep)
-            all_ctrl.extend([False] * len(sep))
-            all_asst.extend([False] * len(sep))
-        t_ids, t_ctrl, t_asst, _ = _render_turn(tok, turn)
-        all_ids.extend(t_ids)
-        all_ctrl.extend(t_ctrl)
-        all_asst.extend(t_asst)
-    return EncodedStructuredRecord(
-        body_ids=tuple(all_ids),
-        control_mask=tuple(all_ctrl),
-        assistant_payload_mask=tuple(all_asst),
-        kind=classify_conversation(conv),
-    )
+    return render_training_record(tok, conv).record
 
 
 def render_tool_continuation(tok: Tokenizer, turn: ChatTurn) -> tuple[int, ...]:
@@ -552,7 +487,7 @@ def render_tool_continuation(tok: Tokenizer, turn: ChatTurn) -> tuple[int, ...]:
     if turn.role != "tool":
         raise ValueError(f"render_tool_continuation requires role='tool', got {turn.role!r}")
     sep = encode_literal(tok, "\n")
-    t_ids = _render_turn_ids(tok, turn)
+    t_ids = _render_turn(tok, turn)[0]
     return (*sep, *t_ids, *sep, IM_START_ID, *encode_literal(tok, "assistant\n"))
 
 
@@ -565,7 +500,7 @@ def render_generation_prefix(tok: Tokenizer, turns: Sequence[ChatTurn]) -> tuple
     for idx, turn in enumerate(turns):
         if idx > 0:
             out.extend(sep)
-        out.extend(_render_turn_ids(tok, turn))
+        out.extend(_render_turn(tok, turn)[0])
     out.extend(sep)
     out.append(IM_START_ID)
     out.extend(encode_literal(tok, "assistant\n"))
@@ -733,6 +668,11 @@ def _hash_u64(key: str, seed: int, attempt: int) -> int:
     return int.from_bytes(digest, "little")
 
 
+_FIM_MIN_SIDE_TOKENS = 16
+_FIM_MIN_MIDDLE_TOKENS = 8
+_FIM_MAX_ATTEMPTS = 8
+
+
 def build_psm_fim_example(
     tok: Tokenizer,
     code_text: str,
@@ -740,9 +680,6 @@ def build_psm_fim_example(
     *,
     min_total_labels: int = 128,
     max_total_labels: int = 512,
-    min_side_tokens: int = 16,
-    min_middle_tokens: int = 8,
-    max_attempts: int = 8,
     seed: int = 42,
 ) -> EncodedStructuredRecord | None:
     """Build one PSM FIM example `[4] T(P) [5] T(S) [6] T(M)` (packer adds `[0]`).
@@ -751,17 +688,15 @@ def build_psm_fim_example(
     boundaries), validates exact byte roundtrip `P + M + S == excerpt`, and returns `None` if no
     valid cut lands in `[min_total_labels, max_total_labels]`.
     """
-    if not code_text or "\x00" in code_text:
-        return None
     n_chars = len(code_text)
-    if n_chars < 64:
+    if n_chars < 64 or "\x00" in code_text:
         return None
 
     # Vary target excerpt length per attempt so both dense (2 chars/tok) and verbose (5 chars/tok)
     # Python files cleanly land inside `[min_total_labels, max_total_labels]`.
     min_excerpt_chars = max(64, min_total_labels * 2)
     max_excerpt_chars = max(min_excerpt_chars + 64, max_total_labels * 4)
-    for attempt in range(max_attempts):
+    for attempt in range(_FIM_MAX_ATTEMPTS):
         h0 = _hash_u64(f"{parent_key}:window", seed, attempt)
         span_chars = min_excerpt_chars + (h0 % (max_excerpt_chars - min_excerpt_chars + 1))
         if n_chars <= span_chars:
@@ -804,7 +739,7 @@ def build_psm_fim_example(
         p_ids = encode_literal(tok, prefix)
         s_ids = encode_literal(tok, suffix)
         m_ids = encode_literal(tok, middle)
-        if len(p_ids) < min_side_tokens or len(s_ids) < min_side_tokens or len(m_ids) < min_middle_tokens:
+        if min(len(p_ids), len(s_ids)) < _FIM_MIN_SIDE_TOKENS or len(m_ids) < _FIM_MIN_MIDDLE_TOKENS:
             continue
         # 4 controls: FIM_PREFIX, FIM_SUFFIX, FIM_MIDDLE, plus closing EOD appended by packer.
         total_labels = len(p_ids) + len(s_ids) + len(m_ids) + 4

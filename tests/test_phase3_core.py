@@ -227,7 +227,7 @@ def test_strided_manifest_blocks_and_validation(tmp_path: Path) -> None:
     for i in range(10):
         block_id, local = (0, i) if i < 6 else (1, i - 6)
         assert extended.locate(i) == (block_id, local)
-        x, y, _ = next_strided_packed_batch(data[block_id], local, 4, 4)
+        x, y = next_strided_packed_batch(data[block_id], local, 4, 4)
         xb, yb = reader.batch(i)
         assert torch.equal(x, xb)
         assert torch.equal(y, yb)
@@ -307,7 +307,7 @@ def test_graph_step_runner_accepts_non_contiguous_host_batches() -> None:
     sample = torch.zeros((3, 8), dtype=torch.long, device=dev)
     runner = CudaGraphStepRunner(loss, torch.optim.AdamW([p]), (sample, sample))
     for step in (0, 1):
-        xb, yb, _ = next_strided_packed_batch(torch.arange(100), step, 3, 8)
+        xb, yb = next_strided_packed_batch(torch.arange(100), step, 3, 8)
         assert not xb.is_contiguous()
         out = runner.forward_backward(xb, yb)
         expected = float(xb.sum() - yb.sum())

@@ -491,10 +491,9 @@ class PhaseBudgets:
             if val is not None and (not math.isfinite(val) or val <= 0.0):
                 raise ValueError(f"PhaseBudgets.{name} must be finite and positive, got {val!r}")
 
-    def for_phase(self, phase: str) -> float | None:
+    def for_phase(self, phase: BudgetPhase) -> float | None:
         """Return the configured USD ceiling for `phase` (or `None` if unset)."""
-        key = normalize_budget_phase(phase)
-        return cast("float | None", getattr(self, key))
+        return cast("float | None", getattr(self, phase))
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> PhaseBudgets:
@@ -648,11 +647,6 @@ class PostTrainSpec:
     def rl_steps(self) -> int:
         """Total RL optimizer updates (`2 * rl_rollout_batches`)."""
         return self.rl_rollout_batches * DEFAULT_RL_MINIBATCHES_PER_ROLLOUT
-
-    @property
-    def long_extension_steps(self) -> int:
-        """Total optimizer updates in the `long_extension` phase at `DEFAULT_LONG_EXT_GLOBAL_BATCH`."""
-        return self.extra_pretrain_tokens // DEFAULT_LONG_EXT_GLOBAL_BATCH
 
     def _validate_extension_and_sft(self) -> None:
         if self.max_seq_len not in {2048, 4096, 8192}:
@@ -867,7 +861,7 @@ class PostTrainSpec:
                 }
             )
         elif norm == "calibration":
-            if self.pref_method != "off" and self.pref_pairs:
+            if self.pref_pairs:
                 payload["pref_slot_positions"] = self.pref_slot_positions
             payload.update(
                 {
@@ -1100,7 +1094,7 @@ class CostEstimate:
     expected_compute_usd: float
     reserved_usd: float
     budget_ceiling_usd: float
-    phase_usd: dict[str, float] = field(default_factory=dict)
+    phase_usd: dict[BudgetPhase, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1144,21 +1138,20 @@ class BudgetLedger:
         """Total non-reversible spend including data build receipts."""
         return self.spent_usd + self.build_receipt_usd
 
-    def phase_spent(self, phase: str) -> float:
+    def phase_spent(self, phase: BudgetPhase) -> float:
         """Return actual spend committed to `phase`."""
-        return self.spent_by_phase.get(normalize_budget_phase(phase), 0.0)
+        return self.spent_by_phase.get(phase, 0.0)
 
-    def phase_running(self, phase: str) -> float:
+    def phase_running(self, phase: BudgetPhase) -> float:
         """Return authorized in-flight liability currently reserved for `phase`."""
-        return self.running_by_phase.get(normalize_budget_phase(phase), 0.0)
+        return self.running_by_phase.get(phase, 0.0)
 
-    def add_running(self, phase: str, delta: float) -> BudgetLedger:
+    def add_running(self, phase: BudgetPhase, delta: float) -> BudgetLedger:
         """Return a new ledger with `delta` USD reserved as in-flight liability for `phase`."""
         if not math.isfinite(delta) or delta < 0.0:
             raise ValueError(f"add_running delta must be finite and non-negative, got {delta!r}")
-        key = normalize_budget_phase(phase)
         next_running = dict(self.running_by_phase)
-        next_running[key] = next_running.get(key, 0.0) + delta
+        next_running[phase] = next_running.get(phase, 0.0) + delta
         return BudgetLedger(
             spent_usd=self.spent_usd,
             running_usd=self.running_usd + delta,
@@ -1167,7 +1160,7 @@ class BudgetLedger:
             running_by_phase=next_running,
         )
 
-    def commit_spend(self, phase: str, spend: float, release_running: float = 0.0) -> BudgetLedger:
+    def commit_spend(self, phase: BudgetPhase, spend: float, release_running: float = 0.0) -> BudgetLedger:
         """Return a new ledger recording `spend` for `phase` and releasing `release_running`."""
         if not math.isfinite(spend) or spend < 0.0:
             raise ValueError(f"commit_spend spend must be finite and non-negative, got {spend!r}")
@@ -1175,15 +1168,14 @@ class BudgetLedger:
             raise ValueError(
                 f"commit_spend release_running must be finite and non-negative, got {release_running!r}"
             )
-        key = normalize_budget_phase(phase)
         next_spent = dict(self.spent_by_phase)
-        next_spent[key] = next_spent.get(key, 0.0) + spend
+        next_spent[phase] = next_spent.get(phase, 0.0) + spend
         next_running = dict(self.running_by_phase)
-        rem_phase = max(0.0, next_running.get(key, 0.0) - release_running)
+        rem_phase = max(0.0, next_running.get(phase, 0.0) - release_running)
         if rem_phase > 0.0:
-            next_running[key] = rem_phase
+            next_running[phase] = rem_phase
         else:
-            _ = next_running.pop(key, None)
+            _ = next_running.pop(phase, None)
         return BudgetLedger(
             spent_usd=self.spent_usd + spend,
             running_usd=max(0.0, self.running_usd - release_running),
@@ -1247,7 +1239,7 @@ class AdmissionResult:
     projected_total_usd: float
     reason: str
     suggested_spec: PostTrainSpec | None = None
-    phase_projected_usd: dict[str, float] = field(default_factory=dict)
+    phase_projected_usd: dict[BudgetPhase, float] = field(default_factory=dict)
 
 
 def _is_hex_sha256(val: str) -> bool:
@@ -1278,7 +1270,7 @@ def planned_jobs(  # noqa: PLR0912
         return (ScheduledJob(kind, "eval"),)
 
     if plan.stage == "all":
-        if plan.long_extension == "run" and plan.extra_pretrain_tokens > 0:
+        if plan.long_extension == "run":
             jobs.extend(
                 (ScheduledJob("long_extension", "long_extension"), ScheduledJob("eval", "eval", eval_stage="long_extension"))
             )
@@ -1288,7 +1280,7 @@ def planned_jobs(  # noqa: PLR0912
         if plan.sft_steps > 0:
             jobs.extend((ScheduledJob("sft", "sft"), ScheduledJob("eval", "eval", eval_stage="sft")))
             has_posttrain_stage = True
-        if plan.pref_method != "off" and plan.pref_steps > 0:
+        if plan.pref_steps > 0:
             jobs.extend((ScheduledJob("pref", "pref"), ScheduledJob("eval", "eval", eval_stage="pref")))
             has_posttrain_stage = True
         if plan.rl_rollout_batches > 0:
@@ -1298,11 +1290,11 @@ def planned_jobs(  # noqa: PLR0912
             jobs.append(ScheduledJob("eval_locked", "eval"))
         return tuple(jobs)
 
-    if plan.stage == "long_extension" and plan.long_extension == "run" and plan.extra_pretrain_tokens > 0:
+    if plan.stage == "long_extension":
         jobs.append(ScheduledJob("long_extension", "long_extension"))
     elif plan.stage == "sft" and plan.sft_steps > 0:
         jobs.append(ScheduledJob("sft", "sft"))
-    elif plan.stage == "pref" and plan.pref_method != "off" and plan.pref_steps > 0:
+    elif plan.stage == "pref" and plan.pref_steps > 0:
         jobs.append(ScheduledJob("pref", "pref"))
     elif plan.stage == "rl" and plan.rl_rollout_batches > 0:
         jobs.append(ScheduledJob("rl", "rl"))
@@ -1376,7 +1368,7 @@ def _calibration_job_hours_and_sandbox(plan: PostTrainSpec) -> tuple[float, floa
     """Estimate cluster wall hours and sandbox USD for requested `calibrate_for` probes."""
     probes = calibration_probes_for_mode(
         plan.calibrate_for,
-        has_pref=(plan.pref_method != "off" and plan.pref_pairs > 0),
+        has_pref=plan.pref_pairs > 0,
         has_rl=(plan.rl_rollouts > 0),
     )
     if not probes:
@@ -1434,7 +1426,6 @@ def estimate(  # noqa: PLR0913, PLR0914, PLR0915
     *,
     jobs: Sequence[ScheduledJob] | None = None,
     include_cpu_build: bool = True,
-    include_calibrate: bool | None = None,
     stage_remaining_fractions: Mapping[str, float] | None = None,
     eval_baseline_cached: bool = False,
 ) -> CostEstimate:
@@ -1449,8 +1440,7 @@ def estimate(  # noqa: PLR0913, PLR0914, PLR0915
     if jobs is not None:
         active_jobs = tuple(jobs)
     else:
-        eff_include_cal = (plan.stage == "all") if include_calibrate is None else include_calibrate
-        active_jobs = planned_jobs(plan, include_calibrate=eff_include_cal)
+        active_jobs = planned_jobs(plan, include_calibrate=True)
     run_cpu_build = plan.stage == "all" and include_cpu_build
 
     ext_h = 0.0
@@ -1537,16 +1527,17 @@ def estimate(  # noqa: PLR0913, PLR0914, PLR0915
     total_cpu_sandbox_usd = cpu_build_usd + rl_sandbox_usd + calib_sandbox_usd + eval_sandbox_usd
     cpu_est = StageCostEstimate("cpu_sandbox", cpu_build_h, total_cpu_sandbox_usd)
 
-    phase_usd: dict[str, float] = {
+    phase_costs: tuple[tuple[BudgetPhase, float], ...] = (
+        ("long_extension", ext_est.usd),
+        ("sft", sft_est.usd),
+        ("pref", pref_est.usd),
+        ("rl", rl_est.usd + rl_sandbox_usd),
+        ("eval", eval_est.usd + eval_sandbox_usd),
+        ("calibration", calib_est.usd + calib_sandbox_usd),
+    )
+    phase_usd: dict[BudgetPhase, float] = {
         p_name: p_cost
-        for p_name, p_cost in (
-            ("long_extension", ext_est.usd),
-            ("sft", sft_est.usd),
-            ("pref", pref_est.usd),
-            ("rl", rl_est.usd + rl_sandbox_usd),
-            ("eval", eval_est.usd + eval_sandbox_usd),
-            ("calibration", calib_est.usd + calib_sandbox_usd),
-        )
+        for p_name, p_cost in phase_costs
         if p_cost > 0.0
     }
 
@@ -1576,10 +1567,7 @@ def _suggest_affordable_plan(
     """Suggest halving RL prompts if that brings the plan within budget without dropping a domain."""
     if plan.rl_prompts <= plan.rl_prompts_per_batch:
         return None
-    half_prompts = max(
-        plan.rl_prompts_per_batch,
-        ((plan.rl_prompts // 2) // plan.rl_prompts_per_batch) * plan.rl_prompts_per_batch,
-    )
+    half_prompts = ((plan.rl_prompts // 2) // plan.rl_prompts_per_batch) * plan.rl_prompts_per_batch
     cand = replace(plan, rl_prompts=half_prompts)
     est = estimate(cand, rates, include_cpu_build=ledger.build_receipt_usd <= 0.0)
     if ledger.total_committed_usd + ledger.running_usd + est.reserved_usd > plan.budget_ceiling_usd:
@@ -1613,7 +1601,7 @@ def admit(  # noqa: PLR0913
         eval_baseline_cached=eval_baseline_cached,
     )
     projected = led.total_committed_usd + led.running_usd + est.reserved_usd
-    phase_projected: dict[str, float] = {}
+    phase_projected: dict[BudgetPhase, float] = {}
     phase_failure: str | None = None
     for p_name, p_est in est.phase_usd.items():
         p_spent = led.phase_spent(p_name)
@@ -1674,10 +1662,6 @@ def resolve_long_extension_spec(
     when `plan.extra_pretrain_tokens != DEFAULT_LONG_EXT_TOKENS`. Always requires real saved
     `resume_training_config` loaded from the completed `extension` or partial `long_extension` checkpoint.
     """
-    if plan.long_extension != "run":
-        raise ValueError(f"resolve_long_extension_spec requires long_extension='run', got {plan.long_extension!r}")
-    if not plan.extension_resume:
-        raise ValueError("long_extension='run' requires extension_resume pointing to the completed extension checkpoint")
     if resume_training_config is None:
         raise ValueError(
             "long_extension requires real saved training_config loaded from the extension resume checkpoint"

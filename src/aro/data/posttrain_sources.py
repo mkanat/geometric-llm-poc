@@ -903,7 +903,7 @@ _PASS_STRINGS: frozenset[str] = frozenset({"pass", "passed", "true", "ok", "succ
 
 
 def _is_passing_test_entry(item: object) -> bool:  # noqa: PLR0911
-    """Explicit allowlist for passing OpenCodeInstruct test_results entries."""
+    """Explicit allowlist for passing OpenCodeInstruct `tests_execution_status` entries."""
     if isinstance(item, bool):
         return item is True
     if isinstance(item, (int, float)):
@@ -933,11 +933,9 @@ def _is_passing_test_entry(item: object) -> bool:  # noqa: PLR0911
     return False
 
 
-def _passes_opencodeinstruct_tests(row: Mapping[str, object]) -> bool:  # noqa: PLR0911, PLR0912
+def _passes_opencodeinstruct_tests(row: Mapping[str, object]) -> bool:  # noqa: PLR0911
     """Require explicit allowlisted passing unit-test evidence for OpenCodeInstruct rows."""
     score_raw = row.get("average_test_score")
-    tests_raw = row.get("tests_list") if "tests_list" in row else row.get("unit_tests")
-    results_raw = row.get("test_results") if "test_results" in row else row.get("execution_results")
     status_raw = row.get("tests_execution_status")
     has_evidence = False
     if score_raw is not None:
@@ -948,12 +946,6 @@ def _passes_opencodeinstruct_tests(row: Mapping[str, object]) -> bool:  # noqa: 
         except ValueError:
             return False
         if score_f != 1.0:  # noqa: RUF069
-            return False
-        has_evidence = True
-    if results_raw is not None:
-        if not isinstance(results_raw, list) or not results_raw:
-            return False
-        if not all(_is_passing_test_entry(item) for item in cast("list[object]", results_raw)):
             return False
         has_evidence = True
     if status_raw is not None:
@@ -968,8 +960,6 @@ def _passes_opencodeinstruct_tests(row: Mapping[str, object]) -> bool:  # noqa: 
         if not all(_is_passing_test_entry(item) for item in cast("list[object]", parsed_status)):
             return False
         has_evidence = True
-    if isinstance(tests_raw, list) and not tests_raw:
-        return False
     return has_evidence
 
 
@@ -1493,8 +1483,8 @@ def make_concise_python_conversation(conv: ChatConversation) -> ChatConversation
 
 
 def extract_row_unit_tests(row: Mapping[str, object]) -> tuple[str, ...]:
-    """Extract executable Python unit-test strings from `unit_tests` or `tests_list` (JSON or Python list)."""
-    raw = row.get("unit_tests") if "unit_tests" in row else row.get("tests_list")
+    """Extract executable Python unit-test strings from `unit_tests` (JSON or Python list)."""
+    raw = row.get("unit_tests")
     if raw is None:
         return ()
     parsed: object = raw
@@ -1839,9 +1829,6 @@ while next_idx < n_items or active:
                 pfd = os.pidfd_open(pid, 0)
         active[pid] = (cur_idx, time.monotonic() + PER_ITEM_TIMEOUT_S + 0.15, pfd)
 
-    if not active:
-        break
-
     reaped_any = False
     while active:
         try:
@@ -1948,7 +1935,7 @@ def adapt_code(  # noqa: PLR0911
     """Adapt a Magicoder OSS (`problem`/`solution`) or OpenCodeInstruct (`input`/`output`) row."""
     prompt = row.get("problem") if "problem" in row else row.get("input")
     solution = row.get("solution") if "solution" in row else row.get("output")
-    hint_raw = row.get("lang") if "lang" in row else row.get("language")
+    hint_raw = row.get("lang")
     hint = hint_raw if isinstance(hint_raw, str) else None
     if (
         not isinstance(prompt, str)
@@ -1962,18 +1949,8 @@ def adapt_code(  # noqa: PLR0911
     if lang is None:
         _reject(counter, "unverified_language")
         return None
-    has_test_fields = any(
-        k in row
-        for k in (
-            "average_test_score",
-            "test_results",
-            "execution_results",
-            "tests_execution_status",
-            "tests_list",
-        )
-    )
-    if source_name == "opencodeinstruct" or has_test_fields:
-        if source_name == "opencodeinstruct" and lang != "python":
+    if source_name == "opencodeinstruct":
+        if lang != "python":
             _reject(counter, "non_python_opencodeinstruct")
             return None
         if not _passes_opencodeinstruct_tests(row):
@@ -2152,33 +2129,6 @@ def adapt_hotpotqa(  # noqa: PLR0911, PLR0912, PLR0914
     )
 
 
-def _extract_string_pair_turns(
-    row: Mapping[str, object],
-) -> tuple[tuple[ChatTurn, ...], ChatTurn, ChatTurn] | None:
-    chosen_raw = row.get("chosen")
-    rejected_raw = row.get("rejected")
-    question = row.get("question")
-    if (
-        isinstance(question, str)
-        and question.strip()
-        and isinstance(chosen_raw, str)
-        and isinstance(rejected_raw, str)
-        and chosen_raw.strip()
-        and rejected_raw.strip()
-    ):
-        sys_raw = row.get("system")
-        prefix: list[ChatTurn] = []
-        if isinstance(sys_raw, str) and sys_raw.strip():
-            prefix.append(ChatTurn(role="system", content=sys_raw.strip()))
-        prefix.append(ChatTurn(role="user", content=question.strip()))
-        return (
-            tuple(prefix),
-            ChatTurn(role="assistant", content=chosen_raw.strip()),
-            ChatTurn(role="assistant", content=rejected_raw.strip()),
-        )
-    return None
-
-
 def _stable_pair_id(source: str, c_conv: ChatConversation, r_conv: ChatConversation) -> str:
     payload = {
         "source": source,
@@ -2192,20 +2142,17 @@ def _stable_pair_id(source: str, c_conv: ChatConversation, r_conv: ChatConversat
     return f"{source}:{h16}"
 
 
-def build_validated_preference_pair(  # noqa: PLR0911, PLR0913
+def build_validated_preference_pair(  # noqa: PLR0913
     prompt_turns: tuple[ChatTurn, ...],
     chosen_turn: ChatTurn,
     rejected_turn: ChatTurn,
     *,
     source: str,
     score_gap: float | None = None,
-    pair_id: str | None = None,
     max_length_ratio: float = 2.0,
     tok: Tokenizer | None = None,
     max_slot_len: int | None = None,
     counter: QuarantineCounter | None = None,
-    chosen_conversation: ChatConversation | None = None,
-    rejected_conversation: ChatConversation | None = None,
 ) -> PreferencePair | None:
     """Validate and optionally pre-render a preference pair once (length ratio + optional slot-length cap)."""
     if chosen_turn == rejected_turn or chosen_turn.tool_calls or rejected_turn.tool_calls:
@@ -2214,16 +2161,8 @@ def build_validated_preference_pair(  # noqa: PLR0911, PLR0913
     if (chosen_turn.think is None) != (rejected_turn.think is None):
         _reject(counter, "think_mode_mismatch")
         return None
-    c_conv = (
-        chosen_conversation
-        if chosen_conversation is not None
-        else ChatConversation(turns=(*prompt_turns, chosen_turn))
-    )
-    r_conv = (
-        rejected_conversation
-        if rejected_conversation is not None
-        else ChatConversation(turns=(*prompt_turns, rejected_turn))
-    )
+    c_conv = ChatConversation(turns=(*prompt_turns, chosen_turn))
+    r_conv = ChatConversation(turns=(*prompt_turns, rejected_turn))
     c_body: tuple[int, ...] | None = None
     c_span: tuple[int, int] | None = None
     r_body: tuple[int, ...] | None = None
@@ -2238,23 +2177,17 @@ def build_validated_preference_pair(  # noqa: PLR0911, PLR0913
         if max_slot_len is not None and 1 + len(c_body) + 1 + len(r_body) + 1 > max_slot_len + 1:
             _reject(counter, "overlength_pair")
             return None
-        c_len = max(1, c_span[1] - c_span[0])
-        r_len = max(1, r_span[1] - r_span[0])
+        c_len = c_span[1] - c_span[0]
+        r_len = r_span[1] - r_span[0]
     else:
-        c_len = max(1, len(chosen_turn.content) + len(chosen_turn.think or ""))
-        r_len = max(1, len(rejected_turn.content) + len(rejected_turn.think or ""))
-    ratio = max(c_len / r_len, r_len / c_len)
-    if ratio > max_length_ratio:
+        c_len = len(chosen_turn.content) + len(chosen_turn.think or "")
+        r_len = len(rejected_turn.content) + len(rejected_turn.think or "")
+    if max(c_len / r_len, r_len / c_len) > max_length_ratio:
         _reject(counter, "length_ratio_exceeded")
         return None
     _accept(counter)
-    resolved_pid = (
-        pair_id
-        if pair_id is not None and pair_id.strip()
-        else _stable_pair_id(source, c_conv, r_conv)
-    )
     return PreferencePair(
-        pair_id=resolved_pid,
+        pair_id=_stable_pair_id(source, c_conv, r_conv),
         source=source,
         prompt_turns=prompt_turns,
         chosen_turn=chosen_turn,
@@ -2279,7 +2212,7 @@ def adapt_pair(  # noqa: PLR0911, PLR0913
     max_slot_len: int | None = None,
     counter: QuarantineCounter | None = None,
 ) -> PreferencePair | None:
-    """Adapt UltraFeedback/Orca/local preference rows with strict score, think, and token-length checks."""
+    """Adapt UltraFeedback/Orca preference rows with strict score, think, and token-length checks."""
     score_c = row.get("score_chosen")
     score_r = row.get("score_rejected")
     has_scores = (
@@ -2303,41 +2236,24 @@ def adapt_pair(  # noqa: PLR0911, PLR0913
             _reject(counter, "score_gap_too_small")
             return None
 
-    chosen_raw = row.get("chosen")
-    rejected_raw = row.get("rejected")
-    if isinstance(chosen_raw, list) and isinstance(rejected_raw, list):
-        c_conv = adapt_smoltalk2_row({"messages": cast("list[object]", chosen_raw)})
-        r_conv = adapt_smoltalk2_row({"messages": cast("list[object]", rejected_raw)})
-        if c_conv is None or r_conv is None:
-            _reject(counter, "invalid_pair_schema")
-            return None
-        if c_conv.turns[:-1] != r_conv.turns[:-1]:
-            _reject(counter, "prompt_mismatch")
-            return None
-        prompt_turns, chosen_turn, rejected_turn = c_conv.turns[:-1], c_conv.turns[-1], r_conv.turns[-1]
-    else:
-        extracted = _extract_string_pair_turns(row)
-        if extracted is None:
-            _reject(counter, "invalid_pair_schema")
-            return None
-        prompt_turns, chosen_turn, rejected_turn = extracted
-        c_conv = None
-        r_conv = None
-    raw_pid = row.get("pair_id")
-    pid = str(raw_pid) if raw_pid is not None and str(raw_pid).strip() else None
+    c_conv = adapt_smoltalk2_row({"messages": row.get("chosen")})
+    r_conv = adapt_smoltalk2_row({"messages": row.get("rejected")})
+    if c_conv is None or r_conv is None:
+        _reject(counter, "invalid_pair_schema")
+        return None
+    if c_conv.turns[:-1] != r_conv.turns[:-1]:
+        _reject(counter, "prompt_mismatch")
+        return None
     return build_validated_preference_pair(
-        prompt_turns,
-        chosen_turn,
-        rejected_turn,
+        c_conv.turns[:-1],
+        c_conv.turns[-1],
+        r_conv.turns[-1],
         source=source,
         score_gap=score_gap,
-        pair_id=pid,
         max_length_ratio=max_length_ratio,
         tok=tok,
         max_slot_len=max_slot_len,
         counter=counter,
-        chosen_conversation=c_conv,
-        rejected_conversation=r_conv,
     )
 
 

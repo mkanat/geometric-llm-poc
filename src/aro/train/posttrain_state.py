@@ -94,32 +94,6 @@ def _publish_authoritative_boundary(  # noqa: PLR0913
     )
 
 
-def save_recovery_fork_record(  # noqa: PLR0913
-    attempt_dir: Path,
-    *,
-    clean_boundary_path: Path,
-    failed_step: int,
-    recommended_lr: float,
-    reason: str,
-    lr_scale_applied: float = 0.5,
-    runs_root: Path | None = None,
-) -> Path:
-    """Persist the prescribed half-LR recovery fork metadata after an RL divergence rollback."""
-    out_path = attempt_dir / "recovery_fork.json"
-    _ = atomic_write_json(
-        out_path,
-        {
-            "clean_boundary_path": _resolvable_pointer(clean_boundary_path, attempt_dir, runs_root),
-            "path_base": "runs_root" if runs_root is not None else "attempt_dir",
-            "failed_step": failed_step,
-            "recommended_lr": recommended_lr,
-            "lr_scale_applied": lr_scale_applied,
-            "reason": reason,
-        },
-    )
-    return out_path
-
-
 @dataclass(frozen=True, slots=True)
 class SavedBoundary:
     """Paths and SHA-256 digests returned by `save_boundary`."""
@@ -188,9 +162,8 @@ def save_boundary(  # noqa: PLR0913
     opt: torch.optim.Optimizer,
     snapshot: BoundarySnapshot,
     *,
-    dev: torch.device,
-    per_rank_rng_states: dict[str, dict[str, object]] | None = None,
-    runs_root: Path | None = None,
+    per_rank_rng_states: dict[str, dict[str, object]],
+    runs_root: Path | None,
     resume_filename: str | None = None,
     extra_payload: dict[str, object] | None = None,
 ) -> SavedBoundary:
@@ -198,17 +171,12 @@ def save_boundary(  # noqa: PLR0913
     attempt_dir.mkdir(parents=True, exist_ok=True)
     resume_path = attempt_dir / (resume_filename or f"resume_step_{snapshot.step:06d}.pt")
     infer_path = attempt_dir / f"checkpoint_step_{snapshot.step:06d}.pt"
-    rng_states = (
-        per_rank_rng_states
-        if per_rank_rng_states is not None
-        else {"0": capture_local_rng_state(dev)}
-    )
     model_cpu = cpu_state_dict(model)
     payload: dict[str, object] = {
         "snapshot": asdict(snapshot),
         "model_state": model_cpu,
         "optimizer_state": opt.state_dict(),
-        "per_rank_rng_states": rng_states,
+        "per_rank_rng_states": per_rank_rng_states,
     }
     if extra_payload:
         payload.update(extra_payload)

@@ -39,7 +39,6 @@ from aro.kernels import aro_runtime_mode
 from aro.nn_utils import highest_precision_scope, module_device
 from aro.train.posttrain_rollouts import chunk_by_capacity
 from aro.train.posttrain_sandbox import (
-    WALL_TIMEOUT_SECONDS,
     SandboxInfraError,
     execute_python_script,
 )
@@ -116,19 +115,6 @@ def _ifeval_loose_variants(response: str) -> tuple[str, ...]:
             if v_no_stars.strip():
                 out.append(v_no_stars)
     return tuple(out)
-
-
-def score_ifeval_item_v1_historical(
-    response: str,
-    instruction_id_list: Sequence[str],
-    kwargs_list: Sequence[Mapping[str, object]],
-) -> tuple[bool, list[bool]]:
-    """Compute legacy v1 strict IFEval score (without the v2 nonempty-response gate) for delta tracking."""
-    v1_insts = [
-        check_ifeval_instruction(response, iid, kw, historical=True)
-        for iid, kw in zip(instruction_id_list, kwargs_list, strict=True)
-    ]
-    return all(v1_insts), v1_insts
 
 
 def score_ifeval_item(
@@ -229,10 +215,7 @@ def _parse_full_decimal(payload: str) -> Decimal | None:
     cleaned = f"{sign}{cleaned}"
     if not _STRICT_DECIMAL_RE.match(cleaned):
         return None
-    try:
-        return Decimal(cleaned)
-    except InvalidOperation:  # pragma: no cover - regex already guarantees a valid signed decimal
-        return None
+    return Decimal(cleaned)
 
 
 # ---------------------------------------------------------------------------
@@ -255,21 +238,18 @@ def _parse_ast_or_none(source: str) -> ast.Module | None:
         return None
 
 
-def _extract_python_candidate_with_fence(response: str) -> tuple[str, bool]:
+def extract_python_candidate(response: str) -> tuple[str, bool]:
+    """Return the fenced Python snippet and `True`, or the raw response text and `False`."""
     m = _CODE_FENCE_RE.search(response)
     if m is not None:
         return m.group(1), True
     return response, False
 
 
-def extract_python_candidate(response: str) -> str:
-    """Extract the Python snippet from fenced markdown or fall back to raw response text."""
-    return _extract_python_candidate_with_fence(response)[0]
-
-
-def _assemble_humaneval_from_cand(
+def assemble_humaneval_script(
     prompt: str, entry_point: str, cand: str, test_src: str
 ) -> tuple[str | None, str | None, _ParsedCode | None]:
+    """Assemble an executable HumanEval test script, handling full function or indented body completions."""
     if not cand.strip():
         return None, "extraction_error", None
     def_match = re.search(rf"^def\s+{re.escape(entry_point)}\b", prompt, re.MULTILINE)
@@ -319,19 +299,10 @@ def _assemble_humaneval_from_cand(
     )
 
 
-def assemble_humaneval_script(
-    prompt: str, entry_point: str, response: str, test_src: str
-) -> tuple[str | None, str | None]:
-    """Assemble an executable HumanEval test script, handling full function or indented body completions."""
-    script, err, _ = _assemble_humaneval_from_cand(
-        prompt, entry_point, extract_python_candidate(response), test_src
-    )
-    return script, err
-
-
-def _assemble_mbpp_from_cand(
+def assemble_mbpp_script(
     test_setup_code: str, cand: str, test_list: Sequence[str]
 ) -> tuple[str | None, str | None, _ParsedCode | None]:
+    """Assemble an executable MBPP test script with AST syntax pre-check."""
     if not cand.strip():
         return None, "extraction_error", None
     setup = f"{test_setup_code}\n" if test_setup_code.strip() else ""
@@ -350,16 +321,6 @@ def _assemble_mbpp_from_cand(
             tests_start_line=prefix.count("\n") + 1,
         ),
     )
-
-
-def assemble_mbpp_script(
-    test_setup_code: str, response: str, test_list: Sequence[str]
-) -> tuple[str | None, str | None]:
-    """Assemble an executable MBPP test script with AST syntax pre-check."""
-    script, err, _ = _assemble_mbpp_from_cand(
-        test_setup_code, extract_python_candidate(response), test_list
-    )
-    return script, err
 
 
 def _has_tail_hit(text: str) -> bool:
@@ -465,22 +426,18 @@ def _run_code_scripts(
     scripts: Sequence[tuple[int, str | None, str | None]],
     *,
     backend: SandboxBackend,
-    max_workers: int = 8,
-    timeout_s: float = WALL_TIMEOUT_SECONDS,
 ) -> dict[int, tuple[bool, str | None, str | None]]:
     outcomes: dict[int, tuple[bool, str | None, str | None]] = {}
     runnable: list[tuple[int, str]] = []
     for idx, script, pre_err in scripts:
         if script is None:
-            outcomes[idx] = (False, pre_err or "extraction_error", None)
+            outcomes[idx] = (False, pre_err, None)
         else:
             runnable.append((idx, script))
-    if not runnable:
-        return outcomes
 
     def _exec_one(item: tuple[int, str]) -> tuple[int, bool, str | None, str | None]:
         idx, src = item
-        res = execute_python_script(src, backend=backend, timeout_s=timeout_s, require_completion=True)
+        res = execute_python_script(src, backend=backend, require_completion=True)
         if res.infra_error:
             raise SandboxInfraError(f"Code eval sandbox infra error on item {idx}: {res.error}")
         if res.ok:
@@ -491,15 +448,9 @@ def _run_code_scripts(
             return idx, False, "timeout", raw_err
         return idx, False, "runtime_or_assertion_error", raw_err
 
-    workers = min(max_workers, len(runnable))
-    if workers <= 1:
-        for item in runnable:
-            idx, ok, err, raw_err = _exec_one(item)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for idx, ok, err, raw_err in pool.map(_exec_one, runnable):
             outcomes[idx] = (ok, err, raw_err)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for idx, ok, err, raw_err in pool.map(_exec_one, runnable):
-                outcomes[idx] = (ok, err, raw_err)
     return outcomes
 
 
@@ -538,12 +489,10 @@ def _batched_greedy_generate(
     ):
         prefs = [item[1] for item in chunk]
         budgets = [item[2] for item in chunk]
-        cap = max(budgets)
-        per_prompt = budgets if len(set(budgets)) > 1 else None
         batch_out = session.sample_actions(
             prefs,
-            max_new_tokens=cap,
-            max_new_tokens_per_prompt=per_prompt,
+            max_new_tokens=max(budgets),
+            max_new_tokens_per_prompt=budgets,
             temperature=0.0,
         )
         for (orig_idx, _, _), act_ids, stop_r in zip(
@@ -654,7 +603,6 @@ def _eval_ifeval_task(  # noqa: PLR0913, PLR0914
     telemetry = _TurnTelemetry()
     s_prompt_ok = 0
     l_prompt_ok = 0
-    v1_s_prompt_ok = 0
     s_inst_ok = 0
     l_inst_ok = 0
     inst_total = 0
@@ -672,10 +620,8 @@ def _eval_ifeval_task(  # noqa: PLR0913, PLR0914
         iids = [str(x) for x in cast("Sequence[object]", row["instruction_id_list"])]
         kws = [cast("Mapping[str, object]", x) for x in cast("Sequence[object]", row["kwargs"])]
         sp, si, lp, li = score_ifeval_item(parsed.content, iids, kws)
-        v1_sp = score_ifeval_item_v1_historical(parsed.content, iids, kws)[0]
         s_prompt_ok += int(sp)
         l_prompt_ok += int(lp)
-        v1_s_prompt_ok += int(v1_sp)
         clean_stop_strict_ok += int(sp and stop_r == "im_end")
         s_inst_ok += sum(int(x) for x in si)
         l_inst_ok += sum(int(x) for x in li)
@@ -690,7 +636,6 @@ def _eval_ifeval_task(  # noqa: PLR0913, PLR0914
                     "index": idx,
                     "key": row.get("key"),
                     "strict_prompt": sp,
-                    "historical_v1_strict_prompt": v1_sp,
                     "loose_prompt": lp,
                     "strict_insts": si,
                     **shared_pred,
@@ -709,7 +654,6 @@ def _eval_ifeval_task(  # noqa: PLR0913, PLR0914
         "n": n_items,
         "n_instructions": inst_total,
         "prompt_level_strict_acc": s_prompt_ok / float(n_items),
-        "historical_v1_strict_acc": v1_s_prompt_ok / float(n_items),
         "inst_level_strict_acc": s_inst_ok / float(max(1, inst_total)),
         "prompt_level_loose_acc": l_prompt_ok / float(n_items),
         "inst_level_loose_acc": l_inst_ok / float(max(1, inst_total)),
@@ -784,8 +728,8 @@ def _eval_gsm8k_task(  # noqa: PLR0913, PLR0914
         else:
             ok = pred == gold
         correct += int(ok)
-        strict_boxed = extract_gsm8k_strict_boxed(parsed.content)
-        clean_boxed_ok = strict_boxed is not None and strict_boxed == gold and stop_r == "im_end"
+        boxed = pred_src == "boxed"
+        clean_boxed_ok = ok and boxed and stop_r == "im_end"
         clean_stop_boxed_ok += int(clean_boxed_ok)
         if preds_all is not None:
             preds_all.append(
@@ -796,7 +740,7 @@ def _eval_gsm8k_task(  # noqa: PLR0913, PLR0914
                     "clean_stop_boxed": clean_boxed_ok,
                     "gold": str(gold),
                     "pred": None if pred is None else str(pred),
-                    "strict_boxed_pred": None if strict_boxed is None else str(strict_boxed),
+                    "strict_boxed_pred": str(pred) if boxed else None,
                     "extraction_source": pred_src,
                     **shared_pred,
                 }
@@ -837,14 +781,14 @@ def _classify_code_failure(  # noqa: PLR0911, PLR0913
         if unclosed_body is not None:
             if task == "openai_humaneval":
                 compiles = (
-                    _assemble_humaneval_from_cand(
+                    assemble_humaneval_script(
                         str(row["prompt"]), str(row["entry_point"]), unclosed_body, str(row["test"])
                     )[0]
                     is not None
                 )
             else:
                 compiles = (
-                    _assemble_mbpp_from_cand(
+                    assemble_mbpp_script(
                         str(row.get("test_setup_code", "")),
                         unclosed_body,
                         cast("Sequence[str]", row["test_list"]),
@@ -912,16 +856,16 @@ def _eval_code_task(  # noqa: PLR0913, PLR0914
         tot_toks += len(gids)
         valid_stops += int(stop_r == "im_end")
         resp_text = parse_assistant_turn_ids(gids, bt).content
-        cand, has_closed = _extract_python_candidate_with_fence(resp_text)
+        cand, has_closed = extract_python_candidate(resp_text)
         if task == "openai_humaneval":
-            sc, pre_err, pcode = _assemble_humaneval_from_cand(
+            sc, pre_err, pcode = assemble_humaneval_script(
                 str(row["prompt"]),
                 str(row["entry_point"]),
                 cand,
                 str(row["test"]),
             )
         else:
-            sc, pre_err, pcode = _assemble_mbpp_from_cand(
+            sc, pre_err, pcode = assemble_mbpp_script(
                 str(row.get("test_setup_code", "")),
                 cand,
                 cast("Sequence[str]", row["test_list"]),
@@ -960,7 +904,7 @@ def _eval_code_task(  # noqa: PLR0913, PLR0914
         detailed_cat: str | None = None
         exc_name: str | None = None
         if not ok and err_cat is not None:
-            err_counts[err_cat] = err_counts.get(err_cat, 0) + 1
+            err_counts[err_cat] += 1
             detailed_cat, exc_name, prefix_compiles = _classify_code_failure(
                 task=task,
                 row=row,
@@ -971,7 +915,7 @@ def _eval_code_task(  # noqa: PLR0913, PLR0914
                 err_cat=err_cat,
                 raw_err=raw_err,
             )
-            detailed_err_counts[detailed_cat] = detailed_err_counts.get(detailed_cat, 0) + 1
+            detailed_err_counts[detailed_cat] += 1
             if exc_name is not None:
                 exception_counts[exc_name] = exception_counts.get(exc_name, 0) + 1
             unclosed_fence_prefix_compiles += int(prefix_compiles)

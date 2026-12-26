@@ -28,13 +28,16 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from tests.tiny_corpus import fill_gap, pack_block, train_tiny_v5_tokenizer
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from tokenizers import Tokenizer
 
 import numpy as np
 import pytest
 import torch
-from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 
 from aro.data.benchmark_registry import (
     BENCHMARK_SPECS_BY_TASK,
@@ -49,7 +52,6 @@ from aro.data.benchmark_registry import (
 )
 from aro.data.chat_format import (
     EOD_ID,
-    V5_PRETOKENIZER_REGEX,
     V5_SPECIAL_TOKENS,
     ChatConversation,
     ChatTurn,
@@ -82,7 +84,6 @@ from aro.data.v5_packer import (
     PackableRecord,
     ProportionalRawMixer,
     compute_schedulable_atomic_capacity,
-    pack_v5_block,
     schedule_atomic_updates_with_report,
     write_v5_blocks_manifest,
 )
@@ -146,34 +147,6 @@ from aro.train.sota_717m import (
 from aro.train.train_lm import exact_masked_text_bpb
 
 
-def _mini_v5_tokenizer(vocab_size: int = 384) -> Tokenizer:
-    tok = Tokenizer(models.BPE())
-    tok.pre_tokenizer = pre_tokenizers.Sequence(
-        [
-            pre_tokenizers.Split(Regex(V5_PRETOKENIZER_REGEX), behavior="isolated"),
-            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-        ]
-    )
-    tok.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size,
-        min_frequency=1,
-        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-        special_tokens=list(V5_SPECIAL_TOKENS),
-    )
-    tok.train_from_iterator(
-        [
-            "The quick brown fox jumps over the lazy dog 0123456789.",
-            '{"id":"c0","name":"add","arguments":{"a":1,"b":2}}',
-            "def fib(n: int) -> int:\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n",
-        ]
-        * 4,
-        trainer=trainer,
-    )
-    tok.encode_special_tokens = True
-    return tok
-
-
 def _write_staged_shard(
     sdir: Path,
     docs: list[tuple[list[int], bytes, bytes, str, str]],
@@ -184,6 +157,7 @@ def _write_staged_shard(
         (sdir / "lengths.u32").open("wb") as fl,
         (sdir / "digests.bin").open("wb") as fd,
         (sdir / "group_digests.bin").open("wb") as fg,
+        (sdir / "rendered_digests.bin").open("wb") as fr,
         (sdir / "splits.u8").open("wb") as fs,
         (sdir / "kinds.u8").open("wb") as fk,
     ):
@@ -193,6 +167,7 @@ def _write_staged_shard(
             _ = fl.write(np.asarray([len(arr)], dtype="<u4").tobytes())
             _ = fd.write(d_dig)
             _ = fg.write(g_dig)
+            _ = fr.write(d_dig)
             _ = fs.write(bytes([SPLIT_TO_U8[sp]]))
             _ = fk.write(bytes([KIND_TO_U8[kd]]))
 
@@ -268,6 +243,8 @@ def test_p0_06_exact_17_doc_non_destructive_filler_reproduction(tmp_path: Path) 
         min_label_len=65,
         max_label_len=200,
         per_len_cap=2,
+        max_labels_by_source={"fineweb": 10**9},
+        group_by_parent_id_out={},
     )
     assert pool.total_docs == 2
     assert reserved["fineweb"] == 200
@@ -316,7 +293,7 @@ def test_p0_13_stage_receipt_and_fail_closed_exact_vocab(tmp_path: Path) -> None
 
 
 def test_p0_08_internal_block_boundary_and_transactional_contention(tmp_path: Path) -> None:
-    """Codex P0-08: internal block boundaries and transactional 2-stream filler contention."""
+    """Codex P0-08: internal block boundaries and 2-stream filler contention."""
     recs = [PackableRecord("chat", f"p{i}", (40,) * 499, atomic=True, kind="chat") for i in range(36)]
     sched, rep = schedule_atomic_updates_with_report(
         {"chat": recs},
@@ -331,7 +308,7 @@ def test_p0_08_internal_block_boundary_and_transactional_contention(tmp_path: Pa
     assert rep.total_unique_labels == 36 * 500
     assert rep.total_replay_labels == 0
 
-    # Transactional 2-stream adjacent contention with only ONE closing filler record of len=65!
+    # 2-stream adjacent contention with only ONE closing filler record of len=65!
     blens = np.full(128, 2, dtype=np.uint16)
     blens[:32] = 0
     one_filler = LengthIndexedFillerPool([PackableRecord("raw", "f0", (50,) * 64, atomic=False)])
@@ -339,7 +316,7 @@ def test_p0_08_internal_block_boundary_and_transactional_contention(tmp_path: Pa
     # update 1 ALSO requests BOTH streams -> needs TWO 65-label closers, only ONE exists!
     p_recs = [PackableRecord("c", f"a{i}", (40,) * 62, atomic=True, kind="chat") for i in range(4)]
     with pytest.raises(RuntimeError, match="Unable to place atomic record"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path,
             subdir="main",
             block_id=0,
@@ -356,8 +333,6 @@ def test_p0_08_internal_block_boundary_and_transactional_contention(tmp_path: Pa
             provenance="p",
             deduplication="d",
         )
-    # Transactional rollback MUST have restored the reserved filler record back to the pool!
-    assert one_filler.total_docs == 1
 
 
 def test_p0_09_p0_10_p0_11_exact_raw_gap_proportional_mixer_and_budget_exact_replay(tmp_path: Path) -> None:  # noqa: PLR0914
@@ -366,7 +341,7 @@ def test_p0_09_p0_10_p0_11_exact_raw_gap_proportional_mixer_and_budget_exact_rep
     blens[:32] = 0
     # 1. Exact 512-label raw doc closes gap=512 with EMPTY filler pool, and records exact num_docs=4!
     raw_docs = [PackableRecord("fw", f"r{i}", (40,) * 511, atomic=False) for i in range(4)]
-    res = pack_v5_block(
+    res = pack_block(
         root_dir=tmp_path,
         subdir="main",
         block_id=0,
@@ -395,7 +370,8 @@ def test_p0_09_p0_10_p0_11_exact_raw_gap_proportional_mixer_and_budget_exact_rep
     iters: dict[str, Iterator[PackableRecord]] = {k: _make_raw_iter(k) for k in targets}
     mixer = ProportionalRawMixer(targets, iters)
     for step in range(1, 1_001):
-        rec = next(mixer)
+        rec = mixer.next_fitting(10**9)
+        assert rec is not None
         mixer.record_committed(rec)
         if step in {100, 500, 1_000}:
             committed_total = sum(mixer.committed_by_source.values())
@@ -408,13 +384,13 @@ def test_p0_09_p0_10_p0_11_exact_raw_gap_proportional_mixer_and_budget_exact_rep
         {"fw": 10_000, "dclm": 10_000},
         {"fw": iter([PackableRecord("fw", "x0", (40,) * 99, atomic=False)]), "dclm": iter([PackableRecord("dclm", "y0", (40,) * 99, atomic=False)])},
     )
-    _ = list(short_mixer)
+    for _ in range(2):
+        assert short_mixer.next_fitting(10**9) is not None
+    assert short_mixer.next_fitting(10**9) is None
     with pytest.raises(RuntimeError, match="exhausted prematurely"):
         short_mixer.verify_final_exhaustion()
     with pytest.raises(ValueError, match="at least one positive"):
         _ = ProportionalRawMixer({"fw": 0}, {})
-    with pytest.raises(ValueError, match="missing iterators"):
-        _ = ProportionalRawMixer({"fw": 100}, {})
 
     # 3. Budget-exact Pass 1 + Pass 2 replay: abundant source does NOT overshoot to 1.75x,
     #    scarce source replays ONLY up to its remaining deficit, tiny budget (< record len) takes 0.
@@ -444,7 +420,7 @@ def test_p0_09_p0_10_p0_11_exact_raw_gap_proportional_mixer_and_budget_exact_rep
         {"fw": iter(PackableRecord("fw", f"s{i}", (40,) * 127, atomic=False) for i in range(1000))},
     )
     for b_id in range(80):
-        sim_res = pack_v5_block(
+        sim_res = pack_block(
             root_dir=tmp_path,
             subdir="sim",
             block_id=b_id,
@@ -511,7 +487,7 @@ def test_p0_07_long_raw_gate_and_tool_loop_kind_gate() -> None:
 
 def _build_certified_tiny_v5_release(root: Path) -> tuple[str, Tokenizer]:  # noqa: PLR0914
     root.mkdir(parents=True, exist_ok=True)
-    tok = _mini_v5_tokenizer(384)
+    tok = train_tiny_v5_tokenizer(384)
     tok_path = root / "tokenizer.json"
     tok.save(str(tok_path))
     tok_sha = sha256_file(tok_path)
@@ -525,13 +501,13 @@ def _build_certified_tiny_v5_release(root: Path) -> tuple[str, Tokenizer]:  # no
     def _pack_two(subdir: str, seq_len: int) -> tuple[list[object], str, int, int]:
         raw0 = [PackableRecord("fineweb", f"{subdir}_0_{i}", (40 + i,) * (seq_len - 1), atomic=False) for i in range(4)]
         raw1 = [PackableRecord("fineweb", f"{subdir}_1_{i}", (50 + i,) * (seq_len - 1), atomic=False) for i in range(4)]
-        b0 = pack_v5_block(
+        b0 = pack_block(
             root_dir=root, subdir=subdir, block_id=0, updates=2, streams=2, seq_len=seq_len,
             atomic_by_update={}, raw_stream=raw0, filler_records=[], byte_lengths=blens,
             tokenizer_sha256=tok_sha, byte_table_sha256=bt_sha, source_revision=recipe_sha,
             provenance="test", deduplication="test", previous_manifest_sha256=None,
         )
-        b1 = pack_v5_block(
+        b1 = pack_block(
             root_dir=root, subdir=subdir, block_id=1, updates=2, streams=2, seq_len=seq_len,
             atomic_by_update={}, raw_stream=raw1, filler_records=[], byte_lengths=blens,
             tokenizer_sha256=tok_sha, byte_table_sha256=bt_sha, source_revision=recipe_sha,
@@ -573,7 +549,7 @@ def _build_certified_tiny_v5_release(root: Path) -> tuple[str, Tokenizer]:  # no
         "long_eval_docs": 1,
         "long_docs_sha256": long_sha,
     }
-    root_sha, _ = write_v5_root_manifest(root, fields, write_complete_marker=False)
+    root_sha = write_v5_root_manifest(root, fields)
     _ = write_v5_complete_marker(root, fields, root_sha)
     return root_sha, tok
 
@@ -901,7 +877,7 @@ def test_p1_07_tool_supervision_validation_rejects_corruption() -> None:
     assert adapt_smoltalk2_row(null_final, translate_smolagents_final_answer=True) is None
 
     # 5. Truncated assistant turn (missing im_end) returns empty tool_calls!
-    tok = _mini_v5_tokenizer(384)
+    tok = train_tiny_v5_tokenizer(384)
     conv = adapted
     rec = render_conversation(tok, conv)
     # Locate first assistant turn (3rd <|im_start|>: system=0, user=1, assistant=2) and truncate!
@@ -909,7 +885,7 @@ def test_p1_07_tool_supervision_validation_rejects_corruption() -> None:
     starts = [i for i, tid in enumerate(rec.body_ids) if tid == im_start]
     pos = starts[2]
     truncated = rec.body_ids[pos + 1 : pos + 12]
-    btable = token_id_byte_table(tok, special_ids=set(range(len(V5_SPECIAL_TOKENS))))
+    btable = token_id_byte_table(tok)
     parsed = parse_assistant_turn_ids(truncated, btable)
     assert parsed.stop_reason != "im_end"
     assert parsed.tool_calls == ()
@@ -1008,16 +984,21 @@ def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: P
     _write_staged_shard(sdir, docs)
     bc: set[bytes] = set()
     bg: set[bytes] = set()
-    pool, _ = build_non_destructive_filler_pool({"fw": [sdir]}, blocked_content=bc, blocked_groups=bg, min_label_len=65, max_label_len=150, per_len_cap=1)
+    pool, _ = build_non_destructive_filler_pool(
+        {"fw": [sdir]}, blocked_content=bc, blocked_groups=bg, min_label_len=65, max_label_len=150, per_len_cap=1,
+        max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
+    )
     assert pool.total_docs == 1
     _ = pool.pop_exact(100)
     # Trigger dynamic _refill callback!
     refilled = pool.pop_exact(100)
     assert len(refilled) == 1
     meta_rf: dict[int, tuple[bytes, bytes, bool]] = {}
-    committed = list(iter_staged_uncommitted([sdir], "fw", blocked_content=bc, blocked_groups=bg, record_meta_out=meta_rf, min_label_len=65, max_label_len=150))
+    rc_rf: set[bytes] = set()
+    rg_rf: set[bytes] = set()
+    committed = list(iter_staged_uncommitted([sdir], "fw", blocked_content=bc, blocked_groups=bg, record_meta_out=meta_rf, blocked_rendered=set(), reserved_content=rc_rf, reserved_groups=rg_rf, min_label_len=65, max_label_len=150))
     for rec_rf in committed:
-        commit_staged_record(rec_rf, meta_rf, bc, bg)
+        commit_staged_record(rec_rf, meta_rf, bc, bg, reserved_content=rc_rf, reserved_groups=rg_rf)
     assert len(committed) == 4
     assert load_valid_stage_receipt(tmp_path / "missing.json", expected_build_spec_sha256="x", base_dir=tmp_path) is None
     f_out = tmp_path / "a.txt"
@@ -1069,11 +1050,6 @@ def test_loop2_branch_coverage_registry_helpers_recipe_and_schedules(tmp_path: P
         _ = resolve_717m_preset("unknown_preset")
     with pytest.raises(ValueError, match="Unsupported arch"):
         _ = resolve_717m_preset("717m_7b", arch_override="c99")
-    arch_c6, sched_smoke = resolve_717m_preset("717m_smoke")
-    with pytest.raises(ValueError, match="divisible by microbatch_tokens"):
-        _ = make_717m_phase_spec(arch_c6, sched_smoke, run_name="r", corpus_subdir="s/b/01", phase="main", microbatch_tokens=10_000)
-    with pytest.raises(ValueError, match="divisible by seq_len"):
-        _ = make_717m_phase_spec(arch_c6, sched_smoke, run_name="r", corpus_subdir="s/b/01", phase="extension", microbatch_tokens=1024)
 
     # 5. public_eval capability panel errors + v5 tokenizer provenance requirement.
     cfg_t = AROLMConfig(
@@ -1156,7 +1132,7 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     at0 = PackableRecord("chat", "same_p", (45,) * 7, atomic=True, kind="chat")  # label_len=8, tail_gap=8
     filler_p.add(PackableRecord("fw", "tail8", (43,) * 7, atomic=False))
     filler_p.add(PackableRecord("fw", "mid8", (44,) * 7, atomic=False))
-    res_p = pack_v5_block(
+    res_p = pack_block(
         root_dir=tmp_path,
         subdir="p_cov",
         block_id=0,
@@ -1193,7 +1169,7 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     # 3. v5_stage_helpers: empty/non-existent shards, want_kind/min/max filtering, group blocking.
     empty_sdir = tmp_path / "empty_s"
     empty_sdir.mkdir()
-    assert list(iter_staged_candidates([empty_sdir], "fw", blocked_content=set())) == []
+    assert list(iter_staged_candidates([empty_sdir], "fw", blocked_content=set(), want_split="train")) == []
     assert census_staged_predicate([empty_sdir], blocked_content=set(), blocked_groups=set()) == (0, 0)
     empty_held = collect_held_out_summary([empty_sdir])
     assert (empty_held.held_content, empty_held.held_groups) == (set(), set())
@@ -1202,8 +1178,8 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     g1 = hashlib.blake2b(b"g1", digest_size=16).digest()
     d2 = hashlib.blake2b(b"f2", digest_size=16).digest()
     _write_staged_shard(sdir2, [([40] * 10, d1, g1, "train", "raw"), ([41] * 100, d2, d2, "train", "fim_psm")])
-    assert list(iter_staged_candidates([sdir2], "fw", blocked_content=set(), blocked_groups={g1}, want_kind="raw")) == []
-    assert list(iter_staged_candidates([sdir2], "fw", blocked_content=set(), min_label_len=50, max_label_len=80)) == []
+    assert list(iter_staged_candidates([sdir2], "fw", blocked_content=set(), blocked_groups={g1}, want_split="train", want_kind="raw")) == []
+    assert list(iter_staged_candidates([sdir2], "fw", blocked_content=set(), want_split="train", min_label_len=50, max_label_len=80)) == []
     assert census_staged_predicate([sdir2], blocked_content=set(), blocked_groups={g1}, min_label_len=5, max_label_len=50) == (0, 0)
 
     # 4. sota_corpus BenchmarkFirewall incremental finalize + duplicate n-gram deduplication + empty input.
@@ -1219,11 +1195,11 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
 
     # 5. v5_recipe preset error branches + verify_packed_phase_composition long-raw failure + happy path!
     with pytest.raises(ValueError, match="long_ext_updates"):
-        _ = V5CorpusPreset("b", 49_152, 8, 4, -1, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10)
+        _ = V5CorpusPreset("b", 49_152, 8, 4, -1, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
     with pytest.raises(ValueError, match="raw_holdout_bucket_size"):
-        _ = V5CorpusPreset("b", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, raw_holdout_bucket_size=4000)
+        _ = V5CorpusPreset("b", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8, raw_holdout_bucket_size=4000)
     with pytest.raises(ValueError, match="cap_holdout_bucket_size"):
-        _ = V5CorpusPreset("b", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, cap_holdout_bucket_size=6000)
+        _ = V5CorpusPreset("b", 49_152, 8, 4, 2, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8, cap_holdout_bucket_size=6000)
     rich_ext = dict.fromkeys(V5_EXT_PPM, 10_000_000)
     ext_plan = plan_feasible_phase_quotas("extension", 1_000_000, V5_EXT_PPM, rich_ext)
     ext_pls = [
@@ -1284,24 +1260,23 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
         PackableRecord("fw", "se_big", (41,) * 20, atomic=False),
         PackableRecord("fw", "se_fit", (42,) * 15, atomic=False),
     ]
-    res_ex = pack_v5_block(
+    res_ex = pack_block(
         root_dir=tmp_path, subdir="ex_cov", block_id=0, updates=1, streams=2, seq_len=16,
         atomic_by_update={}, raw_stream=stream_exact, filler_records=[],
         byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
         source_revision="r", provenance="p", deduplication="d", pending_raw=pend_exact,
     )
     assert res_ex.scored_targets == 32
-    # ProportionalRawMixer StopIteration when all sources finish within tolerance + atomic ignored in record_committed.
+    # ProportionalRawMixer returns None when all sources finish within tolerance + atomic ignored in record_committed.
     done_mixer = ProportionalRawMixer(
         {"fw": 10},
         {"fw": iter([PackableRecord("fw", "d0", (40,) * 9, atomic=False)])},
     )
-    assert iter(done_mixer) is done_mixer
-    r0 = next(done_mixer)
+    r0 = done_mixer.next_fitting(10**9)
+    assert r0 is not None
     done_mixer.record_committed(r0)
     done_mixer.record_committed(PackableRecord("chat", "a0", (40,) * 5, atomic=True, kind="chat"))
-    with pytest.raises(StopIteration):
-        _ = next(done_mixer)
+    assert done_mixer.next_fitting(10**9) is None
     # schedule_atomic_updates_with_report budget=0 skip & min_sep too large for pass 2.
     _, rep_zero = schedule_atomic_updates_with_report(
         {"chat": [PackableRecord("chat", "z0", (40,) * 9, atomic=True, kind="chat")]},
@@ -1319,7 +1294,7 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     le_raw = [PackableRecord("fineweb", f"le_{i}", (60 + i,) * 15, atomic=False) for i in range(4)]
     blens384 = np.full(384, 2, dtype="<u2")
     blens384[:32] = 0
-    le_b0 = pack_v5_block(
+    le_b0 = pack_block(
         root_dir=rel_full, subdir="long_extension", block_id=0, updates=2, streams=2, seq_len=16,
         atomic_by_update={}, raw_stream=le_raw, filler_records=[], byte_lengths=blens384,
         tokenizer_sha256=str(m_raw["tokenizer_sha256"]), byte_table_sha256=str(m_raw["byte_table_sha256"]),
@@ -1331,14 +1306,15 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     m_raw["long_extension_blocks_sha256"] = le_sha
     m_raw["long_extension_tokens"] = le_b0.scored_targets
     m_raw["long_extension_utf8_bytes"] = le_b0.record.utf8_bytes
-    r_sha2, _ = write_v5_root_manifest(rel_full, m_raw, write_complete_marker=False)
+    _ = m_raw.pop("manifest_root_sha256")
+    r_sha2 = write_v5_root_manifest(rel_full, m_raw)
     _ = write_v5_complete_marker(rel_full, m_raw, r_sha2)
     m_le = verify_corpus_manifest(rel_full, phase="long_extension", verify_train=True)
     assert m_le.train.num_tokens == le_b0.scored_targets
 
     # 8c. chat_format P1-07: duplicate call IDs rejected by parse_assistant_turn_ids!
-    tok_v5 = _mini_v5_tokenizer(384)
-    btable = token_id_byte_table(tok_v5, special_ids=set(range(len(V5_SPECIAL_TOKENS))))
+    tok_v5 = train_tiny_v5_tokenizer(384)
+    btable = token_id_byte_table(tok_v5)
     tc_s = V5_SPECIAL_TOKENS.index("<|tool_call|>")
     tc_e = V5_SPECIAL_TOKENS.index("<|/tool_call|>")
     im_e = V5_SPECIAL_TOKENS.index("<|im_end|>")
@@ -1401,27 +1377,23 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
             data_root=d_sr, output_root=o_sr, device="cpu",
         )
 
-    # 8f. v5_packer: filler-shrink path when raw stream is empty + gap > 2*seq_len, and atomic in raw_stream error.
+    # 8f. v5_packer: filler-shrink path when raw stream is empty + gap > 2*seq_len.
     fp_shrink = LengthIndexedFillerPool([PackableRecord("fw", f"sh{i}", (40,) * 15, atomic=False) for i in range(6)])
-    res_sh = pack_v5_block(
+    res_sh = pack_block(
         root_dir=tmp_path, subdir="sh_cov", block_id=0, updates=4, streams=1, seq_len=16,
         atomic_by_update={}, raw_stream=[], filler_records=fp_shrink,
         byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
         source_revision="r", provenance="p", deduplication="d",
     )
     assert res_sh.scored_targets == 64
-    with pytest.raises(ValueError, match="atomic structured record"):
-        _ = pack_v5_block(
-            root_dir=tmp_path, subdir="sh_err", block_id=0, updates=4, streams=1, seq_len=16,
-            atomic_by_update={}, raw_stream=[PackableRecord("c", "a0", (40,) * 10, atomic=True, kind="chat")],
-            filler_records=[], byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
-            source_revision="r", provenance="p", deduplication="d",
-        )
     # 8g. scaling_corpus: multibyte UTF-8 stratum clip & empty refill fallback.
     mb_trim, mb_used = collect_exact_utf8_byte_prefix(["café world"], 5)
     assert mb_used <= 5
     assert mb_trim == ["café"]
-    fp_empty_rf, _ = build_non_destructive_filler_pool({"fw": [empty_sdir]}, blocked_content=set(), blocked_groups=set())
+    fp_empty_rf, _ = build_non_destructive_filler_pool(
+        {"fw": [empty_sdir]}, blocked_content=set(), blocked_groups=set(),
+        max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
+    )
     assert fp_empty_rf.reserve_exact(100) is None
 
     # 8h. sota_corpus: BenchmarkFirewall duplicate short/math/code + 3-word anchor miss.
@@ -1445,7 +1417,7 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
         PackableRecord("fw", "ok1", (42,) * 15, atomic=False),
         PackableRecord("fw", "ok2", (43,) * 15, atomic=False),
     ]
-    res_peek = pack_v5_block(
+    res_peek = pack_block(
         root_dir=tmp_path, subdir="pk_cov", block_id=0, updates=3, streams=1, seq_len=16,
         atomic_by_update={}, raw_stream=raw_mix_peek, filler_records=[],
         byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
@@ -1454,7 +1426,7 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     assert res_peek.scored_targets == 48
     # v5_packer: filler_pool exact match via raw+filler closure (rem_after fillable by filler).
     fp_cl = LengthIndexedFillerPool([PackableRecord("fw", "cl6", (44,) * 5, atomic=False)])
-    res_cl = pack_v5_block(
+    res_cl = pack_block(
         root_dir=tmp_path, subdir="cl_cov", block_id=0, updates=1, streams=1, seq_len=16,
         atomic_by_update={}, raw_stream=[PackableRecord("fw", "r10", (45,) * 9, atomic=False)],
         filler_records=fp_cl, byte_lengths=blens, tokenizer_sha256="a" * 64,
@@ -1501,14 +1473,14 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     # v5_packer: raw_stream exact match during rem > 2*seq_len AND 8+ oversized rotation break.
     ov_recs = [PackableRecord("fw", f"ov{i}", (40,) * 60, atomic=False) for i in range(9)]
     fp_ov = LengthIndexedFillerPool([PackableRecord("fw", f"fo{i}", (41,) * 15, atomic=False) for i in range(6)])
-    res_ov = pack_v5_block(
+    res_ov = pack_block(
         root_dir=tmp_path, subdir="ov_cov", block_id=0, updates=3, streams=1, seq_len=16,
         atomic_by_update={}, raw_stream=ov_recs, filler_records=fp_ov,
         byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
         source_revision="r", provenance="p", deduplication="d",
     )
     assert res_ov.scored_targets == 48
-    res_exact_big = pack_v5_block(
+    res_exact_big = pack_block(
         root_dir=tmp_path, subdir="eb_cov", block_id=0, updates=3, streams=1, seq_len=16,
         atomic_by_update={}, raw_stream=[PackableRecord("fw", "ex48", (42,) * 47, atomic=False)],
         filler_records=[], byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
@@ -1539,6 +1511,7 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     fp_cap, _ = build_non_destructive_filler_pool(
         {"fw": [sdir_cap]}, blocked_content=set(), blocked_groups=set(),
         min_label_len=65, max_label_len=150, per_len_cap=10, max_docs_per_source=1,
+        max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
     )
     assert fp_cap.total_docs == 1
     # scaling_runner: v5 corpus with mismatched token_byte_lengths.bin length rejected in prepare_segment_runtime!
@@ -1557,16 +1530,9 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
         phase="main", target_updates_override=100,
     )
     assert sw_spec.milestone_steps == (100,)
-    # Cover v5_packer: raw_stream peek hitting filler_pool exhaust + atomic in raw_stream peek + 0-gap fast return!
-    with pytest.raises(ValueError, match="atomic structured record"):
-        _ = pack_v5_block(
-            root_dir=tmp_path, subdir="pk_at", block_id=0, updates=1, streams=1, seq_len=16,
-            atomic_by_update={}, raw_stream=[PackableRecord("c", "a1", (40,) * 5, atomic=True, kind="chat")],
-            filler_records=[], byte_lengths=blens, tokenizer_sha256="a" * 64,
-            byte_table_sha256="b" * 64, source_revision="r", provenance="p", deduplication="d",
-        )
+    # Cover v5_packer: raw_stream peek hitting filler_pool exhaust!
     with pytest.raises(RuntimeError, match="No exact filler partition"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path, subdir="pk_nf", block_id=0, updates=1, streams=1, seq_len=16,
             atomic_by_update={}, raw_stream=[PackableRecord("fw", "b20", (40,) * 20, atomic=False)],
             filler_records=[], byte_lengths=blens, tokenizer_sha256="a" * 64,
@@ -1584,14 +1550,11 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     rich_le2 = dict.fromkeys(V5_LONG_EXT_PPM, 10_000_000)
     le_short = plan_feasible_phase_quotas("long_extension", 1_000_000, V5_LONG_EXT_PPM, {**rich_le2, "openthoughts": 50_000})
     assert sum(le_short.feasible_targets.values()) == 1_000_000
-    # Cover v5_stage_helpers: iter_staged_candidates & census_staged_predicate with want_split & length filters!
+    # Cover v5_stage_helpers: iter_staged_candidates with want_split filters!
     sdir_nogrp = tmp_path / "nogrp"
     _write_staged_shard(sdir_nogrp, [([40] * 10, hashlib.blake2b(b"ng0", digest_size=16).digest(), hashlib.blake2b(b"ng0", digest_size=16).digest(), "dev", "raw")])
     assert len(list(iter_staged_candidates([sdir_nogrp], "fw", blocked_content=set(), want_split="train"))) == 0
     assert len(list(iter_staged_candidates([sdir_nogrp], "fw", blocked_content=set(), want_split="dev"))) == 1
-    assert census_staged_predicate([sdir_nogrp], blocked_content=set(), blocked_groups=set(), want_split="dev") == (11, 1)
-    assert census_staged_predicate([sdir_nogrp], blocked_content=set(), blocked_groups=set(), want_split="dev", min_label_len=20) == (0, 0)
-    assert census_staged_predicate([sdir_nogrp], blocked_content=set(), blocked_groups=set(), want_split="dev", max_label_len=5) == (0, 0)
     # Cover v5_stage_helpers: early stop when target_distinct buckets all reach per_len_cap (line 273).
     sdir_full = tmp_path / "full_s"
     _write_staged_shard(
@@ -1601,6 +1564,7 @@ def test_loop2_extra_branch_coverage_v5_verification_packer_and_helpers(  # noqa
     fp_early, _ = build_non_destructive_filler_pool(
         {"fw": [sdir_full]}, blocked_content=set(), blocked_groups=set(),
         min_label_len=11, max_label_len=11, per_len_cap=1, max_docs_per_source=100,
+        max_labels_by_source={"fw": 10**9}, group_by_parent_id_out={},
     )
     assert fp_early.total_docs == 1
     # Cover v5_recipe: zero-request capability class skip (lines 488, 581) + missing fineweb/dclm redirect error (line 527).
@@ -1742,7 +1706,7 @@ def test_loop3_p0_c_p0_e_p0_f_p1_d_packer_scheduler_and_replay(tmp_path: Path) -
     oversized = [PackableRecord("fw", "huge", (40,) * 20_000, atomic=False)]
     fitting = [PackableRecord("fw", f"fit{i}", (41,) * 511, atomic=False) for i in range(64)]
     filler = [PackableRecord("filler_src", f"fl{i}", (42,) * 511, atomic=False) for i in range(64)]
-    res = pack_v5_block(
+    res = pack_block(
         root_dir=tmp_path, subdir="p0e_ov", block_id=0, updates=4, streams=4, seq_len=512,
         atomic_by_update={}, raw_stream=oversized + fitting, filler_records=filler,
         byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
@@ -1760,7 +1724,7 @@ def test_loop3_p0_c_p0_e_p0_f_p1_d_packer_scheduler_and_replay(tmp_path: Path) -
         PackableRecord("fw", "m1", (40,) * 127, atomic=False),
         PackableRecord("fw", "m2", (40,) * 255, atomic=False),
     ]
-    res_m = pack_v5_block(
+    res_m = pack_block(
         root_dir=tmp_path, subdir="p0e_multi", block_id=0, updates=1, streams=1, seq_len=512,
         atomic_by_update={}, raw_stream=raw_multi, filler_records=[],
         byte_lengths=blens, tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64,
@@ -1944,33 +1908,31 @@ def test_loop3_branch_coverage_all_new_guards(tmp_path: Path, monkeypatch: pytes
     assert load_valid_stage_receipt(rec_p, expected_build_spec_sha256="s", base_dir=tmp_path, expected_upstream_hashes={"tok": "xyz"}) is None
     blocked_c = {d0}
     fp_u = LengthIndexedFillerPool([PackableRecord("fw", d0.hex(), (40,) * 9, atomic=False)])
-    assert release_unused_filler(fp_u, blocked_c) == 1
+    release_unused_filler(fp_u, blocked_c, blocked_groups=set(), group_by_parent_id={})
     assert d0 not in blocked_c
     sdir_url = tmp_path / "url_dedup"
     _write_staged_shard(sdir_url, [([40] * 10, d0, g0, "train", "raw"), ([41] * 10, d1, g0, "train", "raw")])
     bc_u: set[bytes] = set()
     bg_u: set[bytes] = set()
     meta_url: dict[int, tuple[bytes, bytes, bool]] = {}
-    got_u = list(iter_staged_uncommitted([sdir_url], "fw", blocked_content=bc_u, blocked_groups=bg_u, record_meta_out=meta_url, dedup_group_on_commit=True))
+    rc_url: set[bytes] = set()
+    rg_url: set[bytes] = set()
+    got_u = list(iter_staged_uncommitted([sdir_url], "fw", blocked_content=bc_u, blocked_groups=bg_u, record_meta_out=meta_url, blocked_rendered=set(), reserved_content=rc_url, reserved_groups=rg_url, dedup_group_on_commit=True))
     for rec_u in got_u:
-        commit_staged_record(rec_u, meta_url, bc_u, bg_u)
+        commit_staged_record(rec_u, meta_url, bc_u, bg_u, reserved_content=rc_url, reserved_groups=rg_url)
     assert len(got_u) == 1
     assert g0 in bg_u
 
-    # 3. v5_packer: mixer filler accounting, negative budget, _NextFreeSlot wrap + overflow.
+    # 3. v5_packer: mixer filler accounting, _NextFreeSlot wrap + overflow.
     m_rec = PackableRecord("fineweb", "p1", (40,) * 99, atomic=False)
     f_rec = PackableRecord("fineweb", "f1", (41,) * 49, atomic=False)
     mixer = ProportionalRawMixer({"fineweb": 200}, {"fineweb": iter([m_rec])})
-    got_m = next(mixer)
+    got_m = mixer.next_fitting(10**9)
+    assert got_m is not None
     mixer.record_committed(got_m)
     mixer.record_committed(f_rec)
     assert mixer.committed_by_source["fineweb"] == 150
     assert mixer.filler_committed_by_source["fineweb"] == 50
-    with pytest.raises(ValueError, match="Negative atomic budget"):
-        _ = schedule_atomic_updates_with_report(
-            {"chat": [PackableRecord("chat", "p", (40,) * 5, atomic=True, kind="chat")]},
-            total_updates=4, streams=1, budget_by_source={"chat": -1},
-        )
     with pytest.raises(RuntimeError, match="Atomic schedule overflow"):
         _ = schedule_atomic_updates_with_report(
             {"chat": [PackableRecord("chat", f"p{i}", (40,) * 5, atomic=True, kind="chat") for i in range(5)]},
@@ -1983,7 +1945,7 @@ def test_loop3_branch_coverage_all_new_guards(tmp_path: Path, monkeypatch: pytes
     assert prod.phase_num_blocks("long_extension") == 2
     assert prod.phase_streams("long_extension") == 8
     assert prod.phase_targets("main") == prod.main_targets
-    no_le = V5CorpusPreset("x", 49_152, 8, 4, 0, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10)
+    no_le = V5CorpusPreset("x", 49_152, 8, 4, 0, 8, 512, 2048, 8192, 65_536, 100, 100, 1, 10, 1000, 10, 8, 8)
     assert no_le.phase_num_blocks("long_extension") == 0
     no_fim_plan = plan_feasible_phase_quotas("main", 10_000, {"fineweb": 800_000, "dclm": 100_000, "local_loops": 100_000}, {"fineweb": 50_000, "dclm": 50_000, "local_loops": 50_000})
     with pytest.raises(ValueError, match="negative target count"):
@@ -2071,7 +2033,6 @@ def test_loop3_extra_branch_coverage_resume_and_packer(tmp_path: Path) -> None: 
     from aro.data.v5_packer import (  # noqa: PLC0415
         LengthIndexedFillerPool,
         PackableRecord,
-        _fill_raw_gap,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
         schedule_atomic_updates_with_report,
     )
     from aro.models.aro_lm import AROLMConfig  # noqa: PLC0415
@@ -2133,26 +2094,21 @@ def test_loop3_extra_branch_coverage_resume_and_packer(tmp_path: Path) -> None: 
     with pytest.raises(ValueError, match="parent step mismatch"):
         _ = _validate_resume_lineage(good_raw_done, sp_ext_bad_step, man_lin, cfg_a)
 
-    # v5_packer: _fill_raw_gap rem==0, deferred atomic check, exact deferred match, oversized break + filler shrink
+    # v5_packer: _fill_raw_gap rem==0, exact deferred match, oversized break + filler shrink
     buf = np.zeros(512, dtype=np.uint16)
-    pos0, dw0 = _fill_raw_gap(buf, 0, 0, deque(), None, [True], LengthIndexedFillerPool([]), {}, seq_len=16)
+    pos0, dw0 = fill_gap(buf, 0, 0, deque(), None, LengthIndexedFillerPool([]), {}, seq_len=16)
     assert pos0 == 0
     assert dw0 == 0
-    with pytest.raises(ValueError, match="atomic structured"):
-        _ = _fill_raw_gap(
-            buf, 0, 64, deque([PackableRecord("fw", "a", (40,) * 5, atomic=True)]),
-            None, [True], LengthIndexedFillerPool([]), {}, seq_len=16,
-        )
-    pos1, dw1 = _fill_raw_gap(
+    pos1, dw1 = fill_gap(
         buf, 0, 48, deque([PackableRecord("fw", "e", (40,) * 47, atomic=False)]),
-        None, [True], LengthIndexedFillerPool([]), {}, seq_len=16,
+        None, LengthIndexedFillerPool([]), {}, seq_len=16,
     )
     assert pos1 == 48
     assert dw1 == 1
     oversized = [PackableRecord("fw", f"o{i}", (40,) * 50, atomic=False) for i in range(34)]
     fp_big = LengthIndexedFillerPool([PackableRecord("fw", f"f{i}", (41,) * 15, atomic=False) for i in range(6)])
-    pos2, dw2 = _fill_raw_gap(
-        buf, 0, 64, deque(), iter(oversized), [False], fp_big, {}, seq_len=16,
+    pos2, dw2 = fill_gap(
+        buf, 0, 64, deque(), iter(oversized), fp_big, {}, seq_len=16,
     )
     assert pos2 == 64
     assert dw2 == 4
@@ -2172,7 +2128,6 @@ def test_loop3_extra_branch_coverage_resume_and_packer(tmp_path: Path) -> None: 
 def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
     """Reproduce Codex Loop #3 P0-1, P0-2, P0-3, P0-4, P1-A, P1-E, P1-F counterexamples."""
     from aro.data.v5_packer import (  # noqa: PLC0415
-        _fill_raw_gap,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
         _find_hybrid_raw_plus_filler_indices,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -2201,7 +2156,6 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
         max_label_len=4096,
         per_len_cap=200,
         max_labels_by_source={"fineweb": cap_reserve, "empty_src": 0},
-        dedup_group_sources={"fineweb"},
         group_by_parent_id_out=grp_map,
     )
     assert res_sp["empty_src"] == 0
@@ -2215,8 +2169,9 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
     assert len(pool_sp.pop_exact(517)) == 1
     with pytest.raises(RuntimeError, match="No exact filler partition"):
         _ = pool_sp.pop_exact(561)
-    released = release_unused_filler(pool_sp, bc_sp, blocked_groups=bg_sp, group_by_parent_id=grp_map)
-    assert released > 0
+    blocked_before = len(bc_sp)
+    release_unused_filler(pool_sp, bc_sp, blocked_groups=bg_sp, group_by_parent_id=grp_map)
+    assert len(bc_sp) < blocked_before
     assert len(bg_sp) < len(grp_map)
 
     # ------------------------------------------------------------------
@@ -2227,8 +2182,8 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
     buf_p02 = np.zeros(1024, dtype=np.uint16)
     deferred_32 = deque(PackableRecord("fw", f"def_{i}", (40,) * 1024, atomic=False) for i in range(32))
     fresh_512 = iter([PackableRecord("fw", "fresh_fit", (41,) * 511, atomic=False)])
-    pos_f, dw_f = _fill_raw_gap(
-        buf_p02, 0, 512, deferred_32, fresh_512, [False], LengthIndexedFillerPool([]), {}, seq_len=512
+    pos_f, dw_f = fill_gap(
+        buf_p02, 0, 512, deferred_32, fresh_512, LengthIndexedFillerPool([]), {}, seq_len=512
     )
     assert pos_f == 512
     assert dw_f == 1
@@ -2244,7 +2199,7 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
     assert h_idx == [0, 1]
     hyb_q = deque(hyb_cands)
     hyb_pool = LengthIndexedFillerPool([PackableRecord("fw", "fl112", (42,) * 111, atomic=False)])
-    pos_h, dw_h = _fill_raw_gap(buf_p02, 0, 512, hyb_q, None, [True], hyb_pool, {}, seq_len=512)
+    pos_h, dw_h = fill_gap(buf_p02, 0, 512, hyb_q, None, hyb_pool, {}, seq_len=512)
     assert pos_h == 512
     assert dw_h == 3
 
@@ -2260,7 +2215,7 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
         }
         mix_sm = ProportionalRawMixer(src_targets, raw_iters, allow_exhaustion_tolerance=0.05)
         pend_sm: deque[PackableRecord] = deque()
-        dry_res = pack_v5_block(
+        dry_res = pack_block(
             root_dir=tmp_path / phase_lbl,
             subdir="long_extension" if sl_cnt == 8192 else "extension",
             block_id=0,
@@ -2292,9 +2247,9 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
         {"fw": 100},
         {"fw": iter([PackableRecord("fw", "x0", (40,) * 99, atomic=False)])},
     )
-    rec_x0 = next(short_mix)
-    with pytest.raises(StopIteration):
-        _ = next(short_mix)
+    rec_x0 = short_mix.next_fitting(10**9)
+    assert rec_x0 is not None
+    assert short_mix.next_fitting(10**9) is None
     short_mix.release_unconsumed(rec_x0)
     with pytest.raises(RuntimeError, match="exhausted"):
         short_mix.verify_final_exhaustion()
@@ -2320,17 +2275,20 @@ def test_loop4_p0_1_through_p0_4_packer_stage_and_isolation(tmp_path: Path) -> N
     bc_u: set[bytes] = set()
     bg_u: set[bytes] = set()
     meta_u: dict[int, tuple[bytes, bytes, bool]] = {}
+    rc_u: set[bytes] = set()
+    rg_u: set[bytes] = set()
     yielded_u = list(
         iter_staged_uncommitted(
             [unc_dir], "fw", blocked_content=bc_u, blocked_groups=bg_u,
-            record_meta_out=meta_u, dedup_group_on_commit=True,
+            record_meta_out=meta_u, blocked_rendered=set(), reserved_content=rc_u, reserved_groups=rg_u,
+            dedup_group_on_commit=True,
         )
     )
     assert len(yielded_u) == 2
     assert bc_u == set()
     assert bg_u == set()
-    commit_staged_record(yielded_u[0], meta_u, bc_u, bg_u)
-    commit_staged_record(yielded_u[0], meta_u, bc_u, bg_u)  # idempotent on already-popped id
+    commit_staged_record(yielded_u[0], meta_u, bc_u, bg_u, reserved_content=rc_u, reserved_groups=rg_u)
+    commit_staged_record(yielded_u[0], meta_u, bc_u, bg_u, reserved_content=rc_u, reserved_groups=rg_u)  # idempotent on already-popped id
     assert d_a in bc_u
     assert g_ab in bg_u
     assert d_c not in bc_u  # Unconsumed second doc remains free for next phase!
@@ -2606,7 +2564,7 @@ def test_loop4_functional_regressions(tmp_path: Path) -> None:  # noqa: PLR0914,
     if not torch.cuda.is_available():
         with pytest.raises(RuntimeError, match="CUDA GPU required"):
             _ = _require_cuda()
-    tok_c = _mini_v5_tokenizer(384)
+    tok_c = train_tiny_v5_tokenizer(384)
     assert "acc" in _score_single_task(m_ev6, tok_c, "lambada_openai", [{"prompt": "hello world", "target": " test"}])
 
     # 6. Packer, recipe, and manifest edges.
@@ -2671,7 +2629,6 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     """Functional regressions: joint atomic saturation, zero-cap refill, wave-2 gap closure, shared ledger, nonfinite telemetry."""
     from aro.data.sota_corpus import accept_code_document  # noqa: PLC0415
     from aro.data.v5_packer import (  # noqa: PLC0415
-        _fill_raw_gap,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
         _find_exact_raw_subset_indices,  # noqa: PLC2701  # pyright: ignore[reportPrivateUsage]
         compute_schedulable_atomic_capacity,
     )
@@ -2714,13 +2671,12 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     )
     assert cap_budgeted["local_loops"] == 3_000
 
-    # 2. Pre-multiplied sources & closed-loop min len in quota planning (`P1-E`).
+    # 2. Atomic supply caps & closed-loop min len in quota planning (`P1-E`).
     p_no_dbl = plan_feasible_phase_quotas(
         "long_extension",
         total_targets=262_144,
         ppm_by_source={"long_fineweb": 530_000, "long_dclm": 400_000, "hermes": 35_000, "local_loops": 35_000},
         supply_by_source={"long_fineweb": 500_000, "long_dclm": 500_000, "hermes": 8_400, "local_loops": 8_400},
-        pre_multiplied_sources={"hermes", "local_loops"},
         min_record_len_by_source={"hermes": 300, "local_loops": 300},
         closed_tool_loop_supply_by_source={"hermes": 8_400, "local_loops": 8_400},
         min_closed_tool_loop_len_by_source={"hermes": 300, "local_loops": 300},
@@ -2756,6 +2712,7 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
         max_label_len=512,
         per_len_cap=10,
         max_labels_by_source={"fineweb": 0},
+        group_by_parent_id_out={},
     )
     assert z_res["fineweb"] == 0
     with pytest.raises(RuntimeError, match="No exact filler partition"):
@@ -2770,24 +2727,18 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     mixer_p02 = ProportionalRawMixer({"fineweb": 512}, {"fineweb": iter(raw_pair)}, allow_exhaustion_tolerance=0.05)
     filler_p02 = LengthIndexedFillerPool([PackableRecord("fineweb", "f112", (42,) * 111, atomic=False)])
     committed_p02: dict[str, int] = {}
-    pos_p02, dw_p02 = _fill_raw_gap(
-        np.zeros(512, dtype=np.uint16), 0, 512, deque(), mixer_p02, [False], filler_p02, committed_p02, seq_len=512,
+    pos_p02, dw_p02 = fill_gap(
+        np.zeros(512, dtype=np.uint16), 0, 512, deque(), mixer_p02, filler_p02, committed_p02, seq_len=512,
         on_commit=mixer_p02.record_committed,
     )
     assert (pos_p02, dw_p02, committed_p02["fineweb"]) == (512, 3, 512)
     mixer_p02.verify_final_exhaustion()
 
-    fresh_32_over = iter(
-        [PackableRecord("fw", f"ov_{i}", (40,) * 1024, atomic=False) for i in range(32)]
-        + [PackableRecord("fw", "exact_512", (41,) * 511, atomic=False)]
-    )
-    assert _fill_raw_gap(np.zeros(512, dtype=np.uint16), 0, 512, deque(), fresh_32_over, [False], LengthIndexedFillerPool([]), {}, seq_len=512) == (512, 1)
-
     wave2_stream = iter(
         [PackableRecord("fw", f"w300_{i}", (40,) * 299, atomic=False) for i in range(33)]
         + [PackableRecord("fw", "w256_a", (41,) * 255, atomic=False), PackableRecord("fw", "w256_b", (41,) * 255, atomic=False)]
     )
-    assert _fill_raw_gap(np.zeros(512, dtype=np.uint16), 0, 512, deque(), wave2_stream, [False], LengthIndexedFillerPool([]), {}, seq_len=512) == (512, 2)
+    assert fill_gap(np.zeros(512, dtype=np.uint16), 0, 512, deque(), wave2_stream, LengthIndexedFillerPool([]), {}, seq_len=512) == (512, 2)
 
     r5 = PackableRecord("fw", "r5", (40,) * 4, atomic=False)
     r10 = PackableRecord("fw", "r10", (40,) * 9, atomic=False)
@@ -2806,9 +2757,9 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     with pytest.raises(RuntimeError, match="No exact filler partition"):
         _ = LengthIndexedFillerPool([], refill_fn=lambda _g: []).pop_exact(128)
     with pytest.raises(RuntimeError, match="No exact filler partition"):
-        _ = _fill_raw_gap(np.zeros(48, dtype=np.uint16), 0, 48, deque(), None, [True], LengthIndexedFillerPool([]), {}, seq_len=16)
+        _ = fill_gap(np.zeros(48, dtype=np.uint16), 0, 48, deque(), None, LengthIndexedFillerPool([]), {}, seq_len=16)
     with pytest.raises(RuntimeError, match="No exact filler partition"):
-        _ = _fill_raw_gap(np.zeros(48, dtype=np.uint16), 0, 48, deque(), None, [True], LengthIndexedFillerPool([PackableRecord("fw", "big_f", (40,) * 39, atomic=False)]), {}, seq_len=16)
+        _ = fill_gap(np.zeros(48, dtype=np.uint16), 0, 48, deque(), None, LengthIndexedFillerPool([PackableRecord("fw", "big_f", (40,) * 39, atomic=False)]), {}, seq_len=16)
     refilled_once = [False]
 
     def _refill_pair(_g: int) -> list[PackableRecord]:
@@ -2833,11 +2784,11 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     rg_s: set[bytes] = set()
     meta_s: dict[int, tuple[bytes, bytes, bool]] = {}
     it_fw = iter_staged_uncommitted(
-        [fw_sdir], "fineweb", blocked_content=bc_s, blocked_groups=bg_s,
+        [fw_sdir], "fineweb", blocked_content=bc_s, blocked_groups=bg_s, blocked_rendered=set(),
         reserved_content=rc_s, reserved_groups=rg_s, dedup_group_on_commit=True, record_meta_out=meta_s,
     )
     it_dclm = iter_staged_uncommitted(
-        [dclm_sdir], "dclm", blocked_content=bc_s, blocked_groups=bg_s,
+        [dclm_sdir], "dclm", blocked_content=bc_s, blocked_groups=bg_s, blocked_rendered=set(),
         reserved_content=rc_s, reserved_groups=rg_s, dedup_group_on_commit=True, record_meta_out=meta_s,
     )
     rec_fw = next(it_fw)
@@ -2845,7 +2796,7 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     release_uncommitted_record(rec_fw, record_meta=meta_s, reserved_content=rc_s, reserved_groups=rg_s)
     assert dup_c not in rc_s
     rec_fw2 = next(iter_staged_uncommitted(
-        [fw_sdir], "fineweb", blocked_content=bc_s, blocked_groups=bg_s,
+        [fw_sdir], "fineweb", blocked_content=bc_s, blocked_groups=bg_s, blocked_rendered=set(),
         reserved_content=rc_s, reserved_groups=rg_s, dedup_group_on_commit=True, record_meta_out=meta_s,
     ))
     commit_staged_record(rec_fw2, blocked_content=bc_s, blocked_groups=bg_s, record_meta=meta_s, reserved_content=rc_s, reserved_groups=rg_s)
@@ -2856,7 +2807,7 @@ def test_loop5_functional_data_and_runner_regressions(  # noqa: PLR0914, PLR0915
     fw_rd = tmp_path / "fw_p04"
     _write_staged_shard(fw_rd, [(body_dup, hashlib.blake2b(b"other_c", digest_size=16).digest(), hashlib.blake2b(b"other_g", digest_size=16).digest(), "train", "raw")])
     _ = (fw_rd / "rendered_digests.bin").write_bytes(r_dig)
-    assert list(iter_staged_uncommitted([fw_rd], "fineweb", blocked_content=set(), blocked_groups=set(), blocked_rendered={r_dig}, record_meta_out={})) == []
+    assert list(iter_staged_uncommitted([fw_rd], "fineweb", blocked_content=set(), blocked_groups=set(), blocked_rendered={r_dig}, reserved_content=set(), reserved_groups=set(), record_meta_out={})) == []
     rem_rd, _ = census_staged_predicate([fw_rd], blocked_content=set(), blocked_groups=set(), blocked_rendered={r_dig})
     assert rem_rd == 0
     r_sdir = tmp_path / "rend_stage"
@@ -3104,7 +3055,7 @@ def test_cooldown_v2_scheduler_residual_replay_uniform_tail_and_packed_accountin
     for b_id in range(n_blks):
         u_lo = b_id * u_per_blk
         blk_atom = {u - u_lo: recs for u, recs in full_sched.items() if u_lo <= u < u_lo + u_per_blk}
-        res = pack_v5_block(
+        res = pack_block(
             root_dir=tmp_path / "cd2_pack",
             subdir="extension",
             block_id=b_id,

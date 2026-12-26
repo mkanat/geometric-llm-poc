@@ -219,7 +219,6 @@ def make_717m_phase_spec(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
     adamw_lr_scale: float = 1.0,
     gpu: str = "H100!",
     global_batch_tokens: int = V5_READER_UPDATE_TOKENS,
-    microbatch_tokens: int = DEFAULT_MICROBATCH_TOKENS,
     segment_steps_override: int = 0,
     resume_from: str | None = None,
     reset_data_cursor: bool = False,
@@ -247,28 +246,22 @@ def make_717m_phase_spec(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
             f"global_batch_tokens ({global_batch_tokens}) must be a positive multiple of "
             + f"{V5_READER_UPDATE_TOKENS} (v5 block update size)"
         )
-    if microbatch_tokens <= 0 or global_batch_tokens % microbatch_tokens != 0:
-        raise ValueError(
-            f"global_batch_tokens ({global_batch_tokens}) must be divisible by microbatch_tokens ({microbatch_tokens})"
-        )
     if phase == "main":
         seq_len = 512
     elif phase == "extension":
         seq_len = 2048
     else:
         seq_len = 8192
-    if microbatch_tokens % seq_len != 0:
-        raise ValueError(f"microbatch_tokens ({microbatch_tokens}) must be divisible by seq_len ({seq_len})")
 
     reads_per_step = global_batch_tokens // V5_READER_UPDATE_TOKENS
-    grad_accum = global_batch_tokens // microbatch_tokens
+    grad_accum = global_batch_tokens // DEFAULT_MICROBATCH_TOKENS
     world_size = parse_modal_gpu_count(gpu)
     if grad_accum % world_size != 0:
         raise ValueError(
-            f"grad_accum={grad_accum} (global_batch_tokens={global_batch_tokens} // microbatch_tokens={microbatch_tokens}) "
+            f"grad_accum={grad_accum} (global_batch_tokens={global_batch_tokens} // microbatch_tokens={DEFAULT_MICROBATCH_TOKENS}) "
             + f"must be divisible by world_size={world_size} (gpu={gpu!r})"
         )
-    microbatch = microbatch_tokens // seq_len
+    microbatch = DEFAULT_MICROBATCH_TOKENS // seq_len
     lr = peak_lr if peak_lr > 0.0 else sched.peak_lr
 
     main_steps = _div_exact(
@@ -301,16 +294,16 @@ def make_717m_phase_spec(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
 
     target_updates = target_steps * reads_per_step
     warmup_updates_eff = min(sched.warmup_updates, max(reads_per_step, target_updates // 5))
-    warmup_steps = max(1, _div_exact(warmup_updates_eff, reads_per_step, "warmup_updates"))
+    warmup_steps = _div_exact(warmup_updates_eff, reads_per_step, "warmup_updates")
     seg_steps = (
         segment_steps_override
         if segment_steps_override > 0
-        else max(1, _div_exact(sched.segment_updates, reads_per_step, "segment_updates"))
+        else _div_exact(sched.segment_updates, reads_per_step, "segment_updates")
     )
     eval_gran = max(reads_per_step, 2) if target_updates >= 8 else reads_per_step
     eval_cap = max(reads_per_step, (target_updates // 4 // eval_gran) * eval_gran)
     eval_every_updates_eff = min(sched.eval_every_updates, eval_cap)
-    eval_every = max(1, _div_exact(eval_every_updates_eff, reads_per_step, "eval_every_updates"))
+    eval_every = _div_exact(eval_every_updates_eff, reads_per_step, "eval_every_updates")
 
     if phase == "main" and cooldown_updates_override > 0:
         cooldown_steps = _div_exact(cooldown_updates_override, reads_per_step, "cooldown_updates_override")

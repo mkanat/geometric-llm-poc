@@ -63,7 +63,7 @@ class RolloutTrajectory:
     task_id: str
     group_id: int
     domain: str
-    policy_version: int
+    stratum: str
     full_ids: tuple[int, ...]
     action_mask: tuple[bool, ...]
     behavior_log_probs: tuple[float, ...]
@@ -71,7 +71,6 @@ class RolloutTrajectory:
     stop_reason: str
     failure_reason: str | None
     num_turns: int
-    stratum: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,14 +90,8 @@ def _pack_trajectories(
     trajs: Sequence[RolloutTrajectory], policy_version: int
 ) -> OnlineRolloutMinibatch:
     for traj in trajs:
-        if traj.policy_version != policy_version:
-            raise ValueError(
-                f"Trajectory policy_version {traj.policy_version} != expected {policy_version}"
-            )
         if not len(traj.full_ids) == len(traj.action_mask) == len(traj.behavior_log_probs):
             raise ValueError("Trajectory tokens, action mask and behavior log probabilities must align")
-        if len(traj.full_ids) < 2:
-            raise ValueError("Each trajectory must have at least 2 tokens")
     max_seq = max(len(t.full_ids) for t in trajs)
     seq_len = max_seq - 1
     bsz = len(trajs)
@@ -128,7 +121,7 @@ def _pack_trajectories(
         rewards=rewards_t,
         group_ids=gids_t,
         domains=tuple(t.domain for t in trajs),
-        strata=tuple(t.stratum or t.domain for t in trajs),
+        strata=tuple(t.stratum for t in trajs),
     )
 
 
@@ -221,33 +214,31 @@ def step_tool_world_turn(
     tok: Tokenizer,
     *,
     allow_tool_calls: bool = True,
-) -> tuple[ToolWorldState, tuple[int, ...] | None, str | None, bool]:
+) -> tuple[ToolWorldState, tuple[int, ...] | None, str | None]:
     """Validate one assistant tool turn against `world_state` and advance it cleanly.
 
-    Returns `(next_world_state, host_continuation_ids, error_reason, is_done)`.
+    Returns `(next_world_state, host_continuation_ids, error_reason)`; `None` IDs end the trajectory.
     """
     p = parse_assistant_turn_ids(turn_ids, byte_table)
     if p.stop_reason != "im_end":
-        return world_state, None, f"bad_stop:{p.stop_reason}", True
+        return world_state, None, f"bad_stop:{p.stop_reason}"
     if not p.tool_calls or not allow_tool_calls:
-        return world_state, None, None, True
+        return world_state, None, None
     if len(p.tool_calls) > 1:
-        return world_state, None, "multiple_dependent_calls_in_one_turn", True
+        return world_state, None, "multiple_dependent_calls_in_one_turn"
     exp_next = expected_next_call(world_state)
     if exp_next is None:
-        return world_state, None, "unexpected_extra_tool_call", True
+        return world_state, None, "unexpected_extra_tool_call"
     schema_v = verify_tool_turn(
-        turn_ids,
-        byte_table,
+        p,
         world_state.tools,
         prior_call_ids=world_state.used_call_ids,
         expected_calls=[exp_next],
-        parsed=p,
     )
     if not schema_v.passed:
-        return world_state, None, schema_v.failure_reason or "invalid_tool_call", True
+        return world_state, None, schema_v.failure_reason
     next_world, tool_turn = advance(world_state, p.tool_calls)
-    return next_world, render_tool_continuation(tok, tool_turn), None, False
+    return next_world, render_tool_continuation(tok, tool_turn), None
 
 
 @dataclass(slots=True)
@@ -267,32 +258,32 @@ def step_python_tool_turn(  # noqa: PLR0911, PLR0913
     backend: SandboxBackend,
     state: PythonToolState,
     allow_tool_calls: bool = True,
-) -> tuple[tuple[int, ...] | None, str | None, bool]:
+) -> tuple[tuple[int, ...] | None, str | None]:
     """Validate and execute one `run_python` tool call turn in `backend`.
 
-    Returns `(host_continuation_ids, error_reason, is_done)`.
+    Returns `(host_continuation_ids, error_reason)`; `None` IDs end the trajectory.
     Raises `SandboxInfraError` if sandbox infrastructure fails.
     """
     p = parse_assistant_turn_ids(turn_ids, byte_table)
     if p.stop_reason != "im_end":
-        return None, f"bad_stop:{p.stop_reason}", True
+        return None, f"bad_stop:{p.stop_reason}"
     if not p.tool_calls:
         if not state.used_call_ids:
-            return None, "missing_python_tool_call", True
+            return None, "missing_python_tool_call"
         if not state.verified:
-            return None, "unverified_python_result", True
-        return None, None, True
+            return None, "unverified_python_result"
+        return None, None
     if not allow_tool_calls:
-        return None, "max_python_tool_turns_exceeded", True
+        return None, "max_python_tool_turns_exceeded"
     if len(p.tool_calls) != 1:
-        return None, "multiple_python_calls_in_one_turn", True
+        return None, "multiple_python_calls_in_one_turn"
     (call,) = p.tool_calls
     if call.id in state.used_call_ids:
-        return None, "reused_call_id", True
+        return None, "reused_call_id"
     if call.name != PYTHON_TOOL_DECLARATION.name:
-        return None, f"undeclared_tool:{call.name}", True
+        return None, f"undeclared_tool:{call.name}"
     if set(call.arguments.keys()) != {"code"} or not isinstance(call.arguments["code"], str):
-        return None, "invalid_python_tool_args", True
+        return None, "invalid_python_tool_args"
     res = execute_python_script(call.arguments["code"], backend=backend)
     if res.infra_error:
         raise SandboxInfraError(f"run_python sandbox failure: {res.error}")
@@ -315,7 +306,7 @@ def step_python_tool_turn(  # noqa: PLR0911, PLR0913
             ),
         ),
     )
-    return render_tool_continuation(tok, tool_turn), None, False
+    return render_tool_continuation(tok, tool_turn), None
 
 
 @dataclass(slots=True)
@@ -414,7 +405,6 @@ def _call_sample_actions(
     group_size: int,
     seeds: Sequence[int],
 ) -> ActionBatch:
-    per_prompt = None if len(set(budgets)) == 1 else budgets
     return session.sample_actions(
         prompts,
         max_new_tokens=max(budgets),
@@ -423,7 +413,7 @@ def _call_sample_actions(
         top_k=0,
         im_end_token_id=IM_END_ID,
         seeds=seeds,
-        max_new_tokens_per_prompt=per_prompt,
+        max_new_tokens_per_prompt=budgets,
     )
 
 
@@ -438,8 +428,8 @@ def _step_multiturn_round(  # noqa: PLR0913
     finalize_fn: Callable[[_LiveMultiTurn], None],
 ) -> list[tuple[_LiveMultiTurn, int]]:
     """Step all active multi-turn environments (parallel `run_python` sandboxes) and return surviving `(live, budget)`."""
-    py_futs: dict[int, Future[tuple[tuple[int, ...] | None, str | None, bool]]] = {}
-    world_steps: dict[int, tuple[tuple[int, ...] | None, str | None, bool]] = {}
+    py_futs: dict[int, Future[tuple[tuple[int, ...] | None, str | None]]] = {}
+    world_steps: dict[int, tuple[tuple[int, ...] | None, str | None]] = {}
     for idx, live in enumerate(active):
         allow_more = live.turns_taken < live.eff_max_turns
         if live.python_state is not None:
@@ -455,7 +445,7 @@ def _step_multiturn_round(  # noqa: PLR0913
             )
         else:
             assert live.world_state is not None  # noqa: S101
-            next_world, h_ids, err, done_flag = step_tool_world_turn(
+            next_world, h_ids, err = step_tool_world_turn(
                 live.world_state,
                 live.last_act,
                 byte_table,
@@ -463,13 +453,13 @@ def _step_multiturn_round(  # noqa: PLR0913
                 allow_tool_calls=allow_more,
             )
             live.world_state = next_world
-            world_steps[idx] = (h_ids, err, done_flag)
+            world_steps[idx] = (h_ids, err)
 
     next_round: list[tuple[_LiveMultiTurn, int]] = []
     for idx, live in enumerate(active):
-        host_ids, tool_err, done = py_futs[idx].result() if idx in py_futs else world_steps[idx]
+        host_ids, tool_err = py_futs[idx].result() if idx in py_futs else world_steps[idx]
         live.tool_err = tool_err
-        if done or host_ids is None or len(live.hist_ids) + len(host_ids) >= max_seq_len:
+        if host_ids is None or len(live.hist_ids) + len(host_ids) >= max_seq_len:
             finalize_fn(live)
             continue
         live.hist_ids.extend(host_ids)
@@ -783,7 +773,7 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     task_id=pend.task.task_id,
                     group_id=pend.group_id,
                     domain=pend.task.domain,
-                    policy_version=policy_version,
+                    stratum=pend.task.domain if strata_by_task is None else strata_by_task[pend.task.task_id],
                     full_ids=pend.full_ids,
                     action_mask=pend.action_mask,
                     behavior_log_probs=pend.behavior_log_probs,
@@ -791,11 +781,6 @@ def _collect_in_pool(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
                     stop_reason=pend.stop_reason,
                     failure_reason=fail_r,
                     num_turns=pend.num_turns,
-                    stratum=(
-                        strata_by_task[pend.task.task_id]
-                        if (strata_by_task is not None and pend.task.task_id in strata_by_task)
-                        else pend.task.domain
-                    ),
                 )
             )
     return RolloutBatch(policy_version=policy_version, trajectories=tuple(trajectories_list))

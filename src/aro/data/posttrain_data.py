@@ -91,8 +91,8 @@ class PackedWindow:
     domains: tuple[str, ...]
     used_positions: int
     scored_tokens: int
-    sources: tuple[str, ...] = ()
-    record_scored_tokens: tuple[int, ...] = ()
+    sources: tuple[str, ...]
+    record_scored_tokens: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,24 +392,11 @@ def _read_mask_rows(mask_path: Path, row_len: int, row_idxs: Sequence[int]) -> N
 
 def _pack_items_bfd(items: Sequence[_PackItem], length: int) -> list[PackedWindow]:  # noqa: PLR0914
     """Pack `_PackItem` records into EOD-isolated `length + 1` windows via O(N log M) Best-Fit Decreasing."""
-    if length < 4:
-        raise ValueError(f"Bucket length must be >= 4, got {length}")
     row_len = length + 1
-    validated: list[tuple[int, int, _PackItem]] = []
-    for orig_idx, item in enumerate(items):
-        if len(item.body_ids) != len(item.action_mask):
-            raise ValueError(f"Record {item.row_id!r} body/mask length mismatch")
-        if EOD_ID in item.body_ids:
-            raise ValueError(f"Record {item.row_id!r} contains raw EOD token inside body")
-        needed = len(item.body_ids) + 1  # body + closing EOD
-        if needed + 1 > row_len:
-            raise ValueError(f"Record {item.row_id!r} length {needed + 1} exceeds bucket row_len={row_len}")
-        validated.append((needed, orig_idx, item))
-
-    validated.sort(key=lambda entry: (-entry[0], entry[1]))
     open_bins: list[tuple[list[int], list[bool], list[str], list[str], list[str], list[int], int]] = []
     rem_index: list[tuple[int, int]] = []  # sorted (remaining_capacity, bin_idx)
-    for needed, _idx, item in validated:
+    for item in sorted(items, key=lambda it: -len(it.body_ids)):
+        needed = len(item.body_ids) + 1  # body + closing EOD
         pos = bisect_left(rem_index, (needed, -1))
         if pos >= len(rem_index):
             cur_ids = [EOD_ID, *item.body_ids, EOD_ID]
@@ -457,34 +444,11 @@ def _pack_items_bfd(items: Sequence[_PackItem], length: int) -> list[PackedWindo
     return windows
 
 
-def pack_windows(
-    records: Sequence[tuple[str, str, tuple[int, ...], tuple[bool, ...]]],
-    length: int,
-) -> list[PackedWindow]:
-    """Pack `(row_id, domain, body_ids, action_mask)` into EOD-isolated windows via Best-Fit Decreasing.
-
-    Each output window has exact length `length + 1` so `x = ids[:-1]`, `y = ids[1:]`,
-    `m = action_mask[1:]`. Never splits a record across windows and minimizes padding waste.
-    """
-    items = [
-        _PackItem(
-            row_id=row_id,
-            domain=domain,
-            source="",
-            body_ids=body_ids,
-            action_mask=action_mask,
-            scored_tokens=sum(1 for m in action_mask if m),
-        )
-        for row_id, domain, body_ids, action_mask in records
-    ]
-    return _pack_items_bfd(items, length)
-
-
 def pack_preference_pair(
     pair: PreferencePair,
     tok: Tokenizer,
     *,
-    slot_len: int = 2048,
+    slot_len: int,
 ) -> PackedPrefSlot | None:
     """Pack one preference pair atomically into `[0, chosen, 0, rejected, 0, ..., PAD]` of length `slot_len + 1`."""
     if (
@@ -711,7 +675,7 @@ def _pack_and_write_bucket_balanced(  # noqa: PLR0913, PLR0914, PLR0915
     with ids_tmp.open("wb") as f_ids, mask_tmp.open("wb") as f_mask, meta_tmp.open("wb") as f_meta:
         for order_i, blk_i in enumerate(block_order):
             blk_items = blocks[blk_i]
-            packed = _pack_items_bfd(blk_items, b_len) if blk_items else []
+            packed = _pack_items_bfd(blk_items, b_len)
             pool = [*carry_wins, *packed]
             is_last = order_i == len(block_order) - 1
             if not is_last and win_per_upd > 1:
@@ -798,20 +762,14 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
     *,
     pairs: Sequence[PreferencePair] = (),
     pref_slot_len: int = 2048,
-    tokenizer_sha256: str | None = None,
-    publish_complete: bool = True,
+    tokenizer_sha256: str,
     is_fixture: bool = False,
 ) -> PostTrainManifest:
-    """Build deterministic EOD-isolated SFT & preference shards, optionally publishing `COMPLETE.json`."""
+    """Build deterministic EOD-isolated SFT & preference shards without publishing `COMPLETE.json`."""
     sorted_buckets = tuple(sorted(recipe.buckets))
     if not sorted_buckets:
         raise ValueError("PostTrainBuildRecipe.buckets must be non-empty")
     out_dir.mkdir(parents=True, exist_ok=True)
-    tok_sha = (
-        tokenizer_sha256
-        if tokenizer_sha256 is not None
-        else hashlib.sha256(tok.to_str().encode("utf-8")).hexdigest()
-    )
 
     seen_prompt_fps: set[str] = set()
     unique_groups: set[str] = set()
@@ -866,12 +824,7 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
             continue
         seen_prompt_fps.add(user_fp)
         unique_groups.add(row.group_id)
-        if row.scored_tokens is not None:
-            row_scored = row.scored_tokens
-        elif isinstance(asst_mask, (bytes, bytearray)):
-            row_scored = asst_mask.count(1)
-        else:
-            row_scored = sum(1 for m in asst_mask if m)
+        row_scored = row.scored_tokens if row.scored_tokens is not None else sum(asst_mask)
         bucket_records[chosen_bucket].append(
             _PackItem(
                 row_id=row.row_id,
@@ -987,7 +940,7 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
     ).hexdigest()
     manifest = PostTrainManifest(
         build_id=recipe.build_id,
-        tokenizer_sha256=tok_sha,
+        tokenizer_sha256=tokenizer_sha256,
         buckets=bucket_stats,
         domain_scored_tokens=domain_scored,
         unique_groups=len(unique_groups),
@@ -1016,38 +969,10 @@ def build_shards(  # noqa: PLR0912, PLR0914, PLR0915
         concise_python_scored_tokens=concise_python_scored,
     )
     payload: dict[str, object] = {
-        "build_id": manifest.build_id,
-        "tokenizer_sha256": manifest.tokenizer_sha256,
+        **asdict(manifest),
         "buckets": {str(k): asdict(v) for k, v in manifest.buckets.items()},
-        "domain_scored_tokens": manifest.domain_scored_tokens,
-        "unique_groups": manifest.unique_groups,
-        "dropped_duplicates": manifest.dropped_duplicates,
-        "dropped_firewall": manifest.dropped_firewall,
-        "dropped_overlength": manifest.dropped_overlength,
-        "pref_pairs": manifest.pref_pairs,
-        "pref_slot_len": manifest.pref_slot_len,
-        "pref_ids_sha256": manifest.pref_ids_sha256,
-        "pref_chosen_mask_sha256": manifest.pref_chosen_mask_sha256,
-        "pref_rejected_mask_sha256": manifest.pref_rejected_mask_sha256,
-        "pref_meta_sha256": manifest.pref_meta_sha256,
-        "is_fixture": manifest.is_fixture,
-        "assistant_header_ids": list(manifest.assistant_header_ids),
-        "seed": manifest.seed,
-        "exclusion_sha256": manifest.exclusion_sha256,
-        "exclusion_cases_per_domain": manifest.exclusion_cases_per_domain,
-        "code_lang_scored_tokens": manifest.code_lang_scored_tokens,
-        "tools_closed_scored_tokens": manifest.tools_closed_scored_tokens,
-        "tools_total_scored_tokens": manifest.tools_total_scored_tokens,
-        "pref_source_counts": manifest.pref_source_counts,
-        "scored_tokens_by_source": manifest.scored_tokens_by_source,
-        "local_records": manifest.local_records,
-        "total_records": manifest.total_records,
-        "think_scored_tokens": manifest.think_scored_tokens,
-        "concise_python_scored_tokens": manifest.concise_python_scored_tokens,
     }
     _ = atomic_write_json(out_dir / "manifest.json", payload)
-    if publish_complete:
-        _ = publish_complete_marker(out_dir)
     return manifest
 
 
@@ -1065,22 +990,17 @@ def _structural_verification_digest(manifest_sha: str, raw: dict[str, object]) -
     ).hexdigest()
 
 
-def publish_complete_marker(out_dir: Path, *, verify: bool = True) -> str:
-    """Bind publication to the shards and to the build receipt whenever one is supplied."""
-    if verify:
-        _, raw, manifest_sha = _verify_build_raw(out_dir, require_complete=False, verify_masks=True)
-    else:
-        manifest_bytes = (out_dir / "manifest.json").read_bytes()
-        raw = cast("dict[str, object]", json.loads(manifest_bytes.decode("utf-8")))
-        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+def publish_complete_marker(out_dir: Path) -> str:
+    """Bind publication of an already verified build to its shards and to the build receipt."""
+    manifest_bytes = (out_dir / "manifest.json").read_bytes()
+    raw = cast("dict[str, object]", json.loads(manifest_bytes.decode("utf-8")))
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     marker = {
         "build_id": str(raw["build_id"]),
         "manifest_sha256": manifest_sha,
         "structural_verification_sha256": _structural_verification_digest(manifest_sha, raw),
+        "build_receipt_sha256": sha256_file(out_dir / "build_receipt.json"),
     }
-    receipt = out_dir / "build_receipt.json"
-    if receipt.is_file():
-        marker["build_receipt_sha256"] = sha256_file(receipt)
     return atomic_write_json(out_dir / "COMPLETE.json", marker)
 
 
@@ -1200,13 +1120,13 @@ def _verify_preference_wire_layout_t(
         raise ValueError("Preference branch masks do not match wire-derived assistant spans")
 
 
-def _verify_build_raw(  # noqa: PLR0912, PLR0914, PLR0915
+def verify_build_with_sha(  # noqa: PLR0912, PLR0914, PLR0915
     path: Path,
     *,
     require_complete: bool = True,
     verify_masks: bool = True,
-) -> tuple[PostTrainManifest, dict[str, object], str]:
-    """Certify digests, publication receipt, EOD boundaries, and (when `verify_masks`) wire masks; return `(manifest, raw, manifest_sha)`."""
+) -> tuple[PostTrainManifest, str]:
+    """Certify digests, publication receipt, EOD boundaries, and (when `verify_masks`) wire masks; return `(manifest, manifest_sha)`."""
     complete_path = path / "COMPLETE.json"
     manifest_path = path / "manifest.json"
     if not manifest_path.is_file() or (require_complete and not complete_path.is_file()):
@@ -1388,19 +1308,6 @@ def _verify_build_raw(  # noqa: PLR0912, PLR0914, PLR0915
         total_records=int(str(raw["total_records"])),
         think_scored_tokens=int(str(raw["think_scored_tokens"])),
         concise_python_scored_tokens=int(str(raw["concise_python_scored_tokens"])),
-    )
-    return manifest, raw, man_sha
-
-
-def verify_build_with_sha(
-    path: Path,
-    *,
-    require_complete: bool = True,
-    verify_masks: bool = True,
-) -> tuple[PostTrainManifest, str]:
-    """Certify digests, publication receipt, EOD boundaries, and (when `verify_masks`) wire masks; return `(manifest, manifest_sha)`."""
-    manifest, _, man_sha = _verify_build_raw(
-        path, require_complete=require_complete, verify_masks=verify_masks
     )
     return manifest, man_sha
 

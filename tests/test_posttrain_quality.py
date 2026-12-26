@@ -787,7 +787,7 @@ def test_local_kv_parser_skips_malformed_values() -> None:
     assert count("a=word;b=9") == 1
     checked = 0
     for seed in range(300):
-        task = make_contract_code(seed)
+        task = make_contract_code(seed, style=("prose", "docstring", "examples")[seed % 3])
         if task.private_key["family"] != "kv_string_parse":
             continue
         checked += 1

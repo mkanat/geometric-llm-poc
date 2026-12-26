@@ -78,8 +78,6 @@ class AROLayerConfig:
 
     num_channels: int = 6
     n_heads: int = 4
-    head_channels: int | None = None
-    hidden_channels: int | None = None
     scalar_dim: int = 768
     scalar_mult: int = 4
     scalar_ffn_hidden_dim: int | None = None
@@ -105,17 +103,13 @@ class AROLayerConfig:
             )
 
     @property
-    def resolved_head_channels(self) -> int:
+    def head_channels(self) -> int:
         """Channels per metric attention head."""
-        if self.head_channels is not None:
-            return self.head_channels
         return max(1, self.num_channels // self.n_heads)
 
     @property
-    def resolved_hidden_channels(self) -> int:
+    def hidden_channels(self) -> int:
         """Hidden vector channels in the geometric equivariant block."""
-        if self.hidden_channels is not None:
-            return self.hidden_channels
         return 2 * self.num_channels
 
     @property
@@ -314,7 +308,7 @@ class MetricGapAttention(nn.Module):
         self.cfg = cfg
         self.num_ch = cfg.num_channels
         self.n_heads = cfg.n_heads
-        self.head_ch = cfg.resolved_head_channels
+        self.head_ch = cfg.head_channels
         self.n_metric_heads = self.n_heads // 2
         self.metric_head_ch = 2 * self.head_ch
 
@@ -383,12 +377,11 @@ class MetricGapAttention(nn.Module):
         s_out = self.scalar_branch.update_from_precomputed(s, s_agg_heads, stats)
         return x_out, s_out
 
-    def project_uv(self, x_rel: Tensor, *, w_uv: Tensor | None = None) -> tuple[Tensor, Tensor]:
+    def project_uv(self, x_rel: Tensor, *, w_uv: Tensor) -> tuple[Tensor, Tensor]:
         """Project anchored points `x_rel` to `(u: (B, H_m, L, C_m, N), v: (B, L, H, C_h, N))`."""
         batch, seq_len, _, dim = x_rel.shape
         m_total = self.n_metric_heads * self.metric_head_ch
-        w = torch.cat([self.w_proj, self.w_v], dim=0) if w_uv is None else w_uv
-        uv = apply_channel_matrix(w, x_rel)
+        uv = apply_channel_matrix(w_uv, x_rel)
         u_raw, v_ch = torch.split(uv, [m_total, self.n_heads * self.head_ch], dim=2)
         u = u_raw.view(batch, seq_len, self.n_metric_heads, self.metric_head_ch, dim).permute(
             0, 2, 1, 3, 4
@@ -583,7 +576,6 @@ class MetricGapAttention(nn.Module):
             ref_scale=head_ref,
             ref_weight=REF_SCALE_WEIGHT,
             starts=eff_starts,
-            already_anchored=True,
         )
         beta_1d, gamma_t_1d, tau_1d, lam_s_1d = self.head_params(work_dtype)
 
@@ -737,7 +729,7 @@ class GeometricEquivariantBlock(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.num_ch = cfg.num_channels
-        self.hid_ch = cfg.resolved_hidden_channels
+        self.hid_ch = cfg.hidden_channels
 
         scale_in = 1.0 / math.sqrt(self.num_ch)
         self.w1 = nn.Parameter(torch.randn(self.hid_ch, self.num_ch) * scale_in)

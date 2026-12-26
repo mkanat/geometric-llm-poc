@@ -29,7 +29,6 @@ from aro._hopper_fp8 import (
     fp8_rational_ffn,
     hopper_fp8_safe_enabled,
 )
-from aro._hopper_fp8 import get_hopper_fp8_mode as get_hopper_fp8_mode  # noqa: PLC0414
 from aro._hopper_fp8 import hopper_fp8_mode as hopper_fp8_mode  # noqa: PLC0414
 from aro._triton_attn import (
     launch_tiled_flash_alg_attn_bwd,
@@ -66,8 +65,8 @@ from aro.geometry import (
     anchor_to_starts,
     cached_eye_bool,
     rational_sigmoid,
-    rms_scale_from_mean_d2,
     safe_div,
+    safe_sqrt,
     work_float_dtype,
 )
 
@@ -696,19 +695,14 @@ def panel_vocab_nll(  # noqa: PLR0913
 
     Without autograd (`torch.no_grad` or no input requiring grad) only the loss is computed.
     """
-    if targets.shape != points.shape[:-1] or targets.dtype not in _INT_TARGET_DTYPES:
-        raise ValueError("Expected one integer target per prediction")
-    if vocab.ndim != 2 or points.ndim < 2 or vocab.shape[1] != points.shape[-1]:
-        raise ValueError("Vocabulary and points must have matching feature widths")
-    if norms.shape != (vocab.shape[0],) or not vocab.numel() or not points.numel():
-        raise ValueError("Expected nonempty points and one norm per vocabulary entry")
-    if targets.device != points.device or den.numel() != 1 or gamma.numel() != 1:
-        raise ValueError("Expected colocated targets and scalar scale and sharpness")
-    if any(
-        t.device != points.device or t.dtype != points.dtype
-        for t in (vocab, norms, den, gamma)
+    if (
+        targets.shape != points.shape[:-1]
+        or targets.dtype not in _INT_TARGET_DTYPES
+        or targets.device != points.device
     ):
-        raise ValueError("Readout tensors must share dtype and device")
+        raise ValueError("Expected one integer target per prediction, on the same device")
+    if not points.numel():
+        raise ValueError("Expected nonempty points")
     args = (
         points.flatten(0, -2).contiguous(),
         vocab.contiguous(),
@@ -725,29 +719,19 @@ def panel_vocab_nll(  # noqa: PLR0913
 
 
 def fused_causal_prefix_rms_scale(
-    u: Tensor,
-    *,
-    ref_scale: Tensor | None = None,
-    ref_weight: float | None = None,
-    starts: Tensor | None = None,
-    already_anchored: bool = False,
+    u: Tensor, *, ref_scale: Tensor, ref_weight: float, starts: Tensor
 ) -> Tensor:
-    """Compute exact O(L) causal Sim(N)-equivariant RMS pairwise scale via document-mean scan."""
-    work_dtype = work_float_dtype(u.dtype)
-    if u.numel() == 0:
-        mean_d2 = u.new_empty(u.shape[:-2], dtype=work_dtype)
-        return rms_scale_from_mean_d2(mean_d2, ref_scale=ref_scale, ref_weight=ref_weight)
-    u_flat = u.flatten(-2).to(work_dtype)
-    eff_starts = (
-        torch.zeros((u_flat.shape[0], u_flat.shape[-2]), device=u.device, dtype=torch.long)
-        if starts is None
-        else starts
-    )
-    y = u_flat if already_anchored else u_flat - anchor_to_starts(u_flat, eff_starts, time_dim=u_flat.ndim - 2)
-    mean = document_mean(y, eff_starts)
-    second = document_mean(y.square().sum(-1, keepdim=True), eff_starts)
+    """Compute exact O(L) causal Sim(N)-equivariant RMS pairwise scale via document-mean scan.
+
+    `u` holds points already anchored to their document start. Returns
+    `sqrt(mean_d2 + ref_weight * ref_scale^2)`.
+    """
+    y = u.flatten(-2).to(work_float_dtype(u.dtype))
+    mean = document_mean(y, starts)
+    second = document_mean(y.square().sum(-1, keepdim=True), starts)
     variance = (second.squeeze(-1) - mean.square().sum(-1)).clamp_min(0.0)
-    return rms_scale_from_mean_d2(2.0 * variance, ref_scale=ref_scale, ref_weight=ref_weight)
+    ref_d2 = (ref_scale.to(y.dtype) ** 2) * ref_weight
+    return safe_sqrt(torch.add((2.0 * variance).unsqueeze(-1), ref_d2))
 
 
 def _impl_geom_equiv_block_fwd(  # noqa: PLR0913, PLR0917 # pragma: no cover
@@ -983,36 +967,6 @@ def can_use_geom_block_fusion(x: Tensor, *, num_ch: int, hid_ch: int, dim_n: int
     )
 
 
-def _geom_block_shapes_valid(  # pragma: no cover
-    x: Tensor,
-    vc: Tensor,
-    weights: tuple[Tensor, Tensor, Tensor],
-    gates: tuple[Tensor, Tensor, Tensor, Tensor],
-) -> bool:
-    if x.ndim != 4 or vc.shape != x.shape:
-        return False
-    _, _, num_ch, dim_n = x.shape
-    w1, w2, w3 = weights
-    g1_w, g1_b, g2_w, res_alpha = gates
-    if w1.ndim != 2:
-        return False
-    hid_ch = int(w1.shape[0])
-    if not can_use_geom_block_fusion(x, num_ch=num_ch, hid_ch=hid_ch, dim_n=dim_n):
-        return False
-    shapes_ok = (
-        w1.shape == (hid_ch, num_ch)
-        and w2.shape == (hid_ch, num_ch)
-        and w3.shape == (num_ch, hid_ch)
-    )
-    gates_ok = (
-        g1_w.shape == (hid_ch,)
-        and g1_b.shape == (hid_ch,)
-        and g2_w.shape == (hid_ch,)
-        and res_alpha.numel() == 1
-    )
-    return shapes_ok and gates_ok
-
-
 def try_fused_geom_equiv_block(  # noqa: PLR0914
     x: Tensor,
     vc: Tensor,
@@ -1021,19 +975,12 @@ def try_fused_geom_equiv_block(  # noqa: PLR0914
     dg: tuple[Tensor, Tensor],
 ) -> tuple[Tensor, Tensor, Tensor] | None:
     """Run fused register-resident Triton `GeometricEquivariantBlock` when eligible on Stage 2b CUDA."""
-    if not _geom_block_shapes_valid(x, vc, weights, gates):
-        return None
-    w1, w2, w3 = weights  # pragma: no cover
-    g1_w, g1_b, g2_w, res_alpha = gates  # pragma: no cover
-    dg1, dg2 = dg  # pragma: no cover
-    bsz, seq_len, num_ch, dim_n = x.shape  # pragma: no cover
-    hid_ch = int(w1.shape[0])  # pragma: no cover
-    if not all(  # pragma: no cover
-        t.is_cuda and t.device == x.device and t.dtype == torch.float32
-        for t in (vc, w1, w2, w3, g1_w, g1_b, g2_w, res_alpha, dg1, dg2)
-    ):
-        return None
-    if dg1.shape != (bsz, seq_len, hid_ch) or dg2.shape != (bsz, seq_len, hid_ch):  # pragma: no cover
+    w1, w2, w3 = weights
+    g1_w, g1_b, g2_w, res_alpha = gates
+    dg1, dg2 = dg
+    bsz, seq_len, num_ch, dim_n = x.shape
+    hid_ch = int(w1.shape[0])
+    if not can_use_geom_block_fusion(x, num_ch=num_ch, hid_ch=hid_ch, dim_n=dim_n):
         return None
     mixed = fast_hopper_enabled()  # pragma: no cover
     x_out_3d, cos_2d, nu_2d = _OP_GEOM_BLOCK_FWD(  # pragma: no cover

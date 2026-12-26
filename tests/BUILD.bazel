@@ -13,6 +13,8 @@ py_library(
     name = "invariant_checks",
     srcs = ["invariant_checks.py"],
     deps = [
+        "//src/aro:geometry",
+        "//src/aro:kernels",
         "//src/aro/models:aro_lm",
         "@pypi//torch",
     ],
@@ -265,6 +267,8 @@ py_test(
     srcs = ["test_posttrain_cli.py"],
     data = ["//configs/posttrain:posttrain_configs"],
     deps = [
+        ":tiny_release",
+        ":tiny_tokenizer",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
@@ -282,7 +286,6 @@ py_test(
         "//tools:modal_build_posttrain",
         "//tools:modal_posttrain",
         "@pypi//pytest",
-        "@pypi//tokenizers",
         "@pypi//torch",
     ],
 )
@@ -305,6 +308,8 @@ py_test(
     srcs = ["test_posttrain_data.py"],
     data = ["//configs/posttrain:posttrain_configs"],
     deps = [
+        ":tiny_release",
+        ":tiny_tokenizer",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
@@ -331,6 +336,7 @@ py_test(
     timeout = "moderate",
     srcs = ["test_posttrain_eval.py"],
     deps = [
+        "//src/aro:inference",
         "//src/aro:nn_utils",
         "//src/aro/models:aro_lm",
         "//src/aro/train:posttrain_eval",
@@ -368,7 +374,7 @@ py_test(
     size = "small",
     srcs = ["test_posttrain_public_eval.py"],
     deps = [
-        ":test_posttrain_data",
+        ":tiny_tokenizer",
         "//src/aro:inference",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
@@ -399,6 +405,7 @@ py_test(
     size = "small",
     srcs = ["test_posttrain_rewards.py"],
     deps = [
+        ":tiny_tokenizer",
         "//src/aro/data:chat_format",
         "//src/aro/data:ifeval_verifier",
         "//src/aro/data:posttrain_data",
@@ -415,6 +422,7 @@ py_test(
     size = "small",
     srcs = ["test_posttrain_rollouts.py"],
     deps = [
+        ":tiny_tokenizer",
         "//src/aro:inference",
         "//src/aro:nn_utils",
         "//src/aro/data:chat_format",
@@ -467,8 +475,11 @@ py_test(
     srcs = ["test_posttrain_worker.py"],
     data = ["//configs/posttrain:posttrain_configs"],
     deps = [
+        ":tiny_release",
+        ":tiny_tokenizer",
         "//src/aro:inference",
         "//src/aro:nn_utils",
+        "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:posttrain_data",
         "//src/aro/data:posttrain_sources",
@@ -482,13 +493,11 @@ py_test(
         "//src/aro/train:posttrain_runner",
         "//src/aro/train:posttrain_sandbox",
         "//src/aro/train:posttrain_worker",
-        "//src/aro/train:public_eval",
         "//src/aro/train:train_lm",
         "//tools:modal_build_posttrain",
         "//tools:modal_posttrain",
         "@pypi//numpy",
         "@pypi//pytest",
-        "@pypi//tokenizers",
         "@pypi//torch",
     ],
 )
@@ -498,6 +507,8 @@ py_test(
     size = "small",
     srcs = ["test_public_eval.py"],
     deps = [
+        "//src/aro:inference",
+        "//src/aro/data:benchmark_registry",
         "//src/aro/models:aro_lm",
         "//src/aro/train:posttrain_worker",
         "//src/aro/train:public_eval",
@@ -556,7 +567,6 @@ py_test(
         "//src/aro:nn_utils",
         "//src/aro/data:scaling_corpus",
         "//src/aro/models:aro_lm",
-        "//src/aro/models:checkpoint",
         "//src/aro/train:modal_train",
         "//src/aro/train:scaling_runner",
         "//src/aro/train:sota_717m",
@@ -612,6 +622,7 @@ py_test(
     size = "small",
     srcs = ["test_v5_corpus.py"],
     deps = [
+        ":tiny_corpus",
         "//src/aro:inference",
         "//src/aro/data:chat_format",
         "//src/aro/data:local_tool_fixtures",
@@ -635,6 +646,7 @@ py_test(
     size = "small",
     srcs = ["test_v5_edges.py"],
     deps = [
+        ":tiny_corpus",
         "//src/aro/data:chat_format",
         "//src/aro/data:local_tool_fixtures",
         "//src/aro/data:scaling_corpus",
@@ -651,6 +663,7 @@ py_test(
     size = "small",
     srcs = ["test_v5_loop2_gates.py"],
     deps = [
+        ":tiny_corpus",
         "//src/aro/data:benchmark_registry",
         "//src/aro/data:chat_format",
         "//src/aro/data:local_tool_fixtures",
@@ -686,6 +699,25 @@ py_library(
         "//src/aro/data:v5_packer",
         "//src/aro/data:v5_recipe",
         "@pypi//numpy",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "tiny_release",
+    srcs = ["tiny_release.py"],
+    deps = [
+        "//src/aro/data:posttrain_data",
+        "//src/aro/data:posttrain_sources",
+        "@pypi//tokenizers",
+    ],
+)
+
+py_library(
+    name = "tiny_tokenizer",
+    srcs = ["tiny_tokenizer.py"],
+    deps = [
+        "//src/aro/data:chat_format",
         "@pypi//tokenizers",
     ],
 )
@@ -738,6 +770,8 @@ pyright_test(
         ":test_v5_loop2_gates",
         ":tests",
         ":tiny_corpus",
+        ":tiny_release",
+        ":tiny_tokenizer",
     ],
 )
 

@@ -72,7 +72,7 @@ def count_sentences(text: str) -> int:
     return max(1, len(parts))
 
 
-def _detect_language_match(text: str, lang: str, *, historical: bool = False) -> bool:  # noqa: PLR0911
+def _detect_language_match(text: str, lang: str) -> bool:  # noqa: PLR0911
     """Deterministic script + function-word language matcher for all 21 IFEval non-English languages + English."""
     target = lang.strip().lower()
     stripped = text.strip()
@@ -98,15 +98,13 @@ def _detect_language_match(text: str, lang: str, *, historical: bool = False) ->
             return len(words & _RU_MARKERS) >= len(words & _BG_MARKERS)
         return True
 
-    if target == "vi" and not historical:
+    if target == "vi":
         stripped = unicodedata.normalize("NFC", stripped)
     words = [m.group(0).lower() for m in WORD_RE.finditer(stripped)]
     if not words:
         return False
     if target == "vi":
         hits = sum(1 for w in words if w in _LATIN_LANG_MARKERS["vi"])
-        if historical:
-            return hits >= 2 or any(ord(ch) > 0x0100 for ch in stripped if ch.isalpha())
         # U+1EA0 through U+1EF9 are Vietnamese vowels with tone marks.
         letters = [ch for ch in stripped.lower() if ch.isalpha()]
         if not letters or any(not unicodedata.name(ch, "").startswith("LATIN ") for ch in letters):
@@ -125,7 +123,7 @@ def _detect_language_match(text: str, lang: str, *, historical: bool = False) ->
 
 
 def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
-    response: str, instruction_id: str, kwargs: Mapping[str, object], *, historical: bool = False
+    response: str, instruction_id: str, kwargs: Mapping[str, object]
 ) -> bool:
     """Verify one official Google IFEval instruction deterministically."""
     text = response.strip()
@@ -224,7 +222,7 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         )
 
     if instruction_id == "language:response_language":
-        return _detect_language_match(response, str(kwargs.get("language", "en")), historical=historical)
+        return _detect_language_match(response, str(kwargs.get("language", "en")))
 
     if instruction_id == "length_constraints:nth_paragraph_first_word":
         num_p = int(str(kwargs.get("num_paragraphs", 1)))
@@ -257,7 +255,7 @@ def check_ifeval_instruction(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
 
     if instruction_id == "startend:end_checker":
         end_phrase = str(kwargs.get("end_phrase", "")).strip().lower()
-        cleaned = text.strip().strip('"').strip().lower()
+        cleaned = text.strip('"').strip().lower()
         return bool(end_phrase) and cleaned.endswith(end_phrase)
 
     if instruction_id == "startend:quotation":

@@ -12,6 +12,8 @@ import pytest
 import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 
+from aro.data.benchmark_registry import stable_json_sha256
+from aro.inference import StaticInferenceSession
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.train import public_eval as pe
 
@@ -265,6 +267,7 @@ def test_long_lm_texts_score_matched_tail_targets(model: AROLanguageModel) -> No
 
 
 def test_select_corrupt_and_score_long_context(model: AROLanguageModel) -> None:
+    session = StaticInferenceSession(model)
     docs = [[1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14], [15, 16]]
     selected = pe.select_long_docs(docs, num_tokens=7, max_docs=1)
     assert len(selected) == 1
@@ -274,17 +277,17 @@ def test_select_corrupt_and_score_long_context(model: AROLanguageModel) -> None:
     corrupted = pe.corrupt_oldest_half(docs[:2], context_len=6)
     assert corrupted[0][:3] == docs[1][:3]
     assert corrupted[0][3:] == docs[0][3:]
-    scores = pe.score_long_context(model, docs[:2], (4, 6), 2, corrupt=True, require_fp32=True)
+    scores = pe.score_long_context(session, docs[:2], (4, 6), 2, corrupt=True)
     assert len(scores) == 2
     assert all(s.corrupted is not None for s in scores)
     with pytest.raises(ValueError, match="non-empty"):
-        _ = pe.score_long_context(model, [], (4,), 2)
+        _ = pe.score_long_context(session, [], (4,), 2)
     with pytest.raises(ValueError, match=">= 2 documents"):
-        _ = pe.score_long_context(model, [docs[0]], (4,), 2, corrupt=True)
+        _ = pe.score_long_context(session, [docs[0]], (4,), 2, corrupt=True)
     with pytest.raises(ValueError, match="target_window"):
-        _ = pe.score_long_context(model, docs[:2], (4,), 5)
+        _ = pe.score_long_context(session, docs[:2], (4,), 5)
     with pytest.raises(ValueError, match="Every document"):
-        _ = pe.score_long_context(model, docs, (4,), 2)
+        _ = pe.score_long_context(session, docs, (4,), 2)
 
 
 def test_long_lm_texts_require_fp32_log_probs(model: AROLanguageModel) -> None:
@@ -483,7 +486,7 @@ def test_task_cache_commits_once_and_detects_corruption(
     for _ in range(2):
         assert _load_or_cache_task("wikitext103", tmp_path) == (
             items,
-            pe.stable_digest(items),
+            stable_json_sha256(items),
         )
     assert len(commits) == 1
     _ = path.write_text(commits[0].replace("book", "bad"))
@@ -618,10 +621,10 @@ def test_p1_4_intra_task_public_eval_deadline_stops_after_first_batch(
     real_nll_sums = pe._target_nll_sums  # pyright: ignore[reportPrivateUsage]
 
     def _counting_nll_sums(
-        lp: torch.Tensor, targets: torch.Tensor, *, require_fp32: bool
+        lp: torch.Tensor, targets: torch.Tensor
     ) -> object:
         lm_batches[0] += 1
-        res = real_nll_sums(lp, targets, require_fp32=require_fp32)
+        res = real_nll_sums(lp, targets)
         now[0] = deadline + 1.0
         return res
 
@@ -669,7 +672,7 @@ def test_p1_4_worker_cached_public_macro_intra_task_deadline(
         for i in range(40)
     ]
     _ = (tmp_path / "hellaswag.json").write_text(
-        json.dumps({"task": "hellaswag", "sha256": pe.stable_digest(hs_items), "items": hs_items}),
+        json.dumps({"task": "hellaswag", "sha256": stable_json_sha256(hs_items), "items": hs_items}),
         encoding="utf-8",
     )
     boolq_items = [
@@ -677,7 +680,7 @@ def test_p1_4_worker_cached_public_macro_intra_task_deadline(
         for i in range(4)
     ]
     _ = (tmp_path / "boolq.json").write_text(
-        json.dumps({"task": "boolq", "sha256": pe.stable_digest(boolq_items), "items": boolq_items}),
+        json.dumps({"task": "boolq", "sha256": stable_json_sha256(boolq_items), "items": boolq_items}),
         encoding="utf-8",
     )
     details: dict[str, object] = {}

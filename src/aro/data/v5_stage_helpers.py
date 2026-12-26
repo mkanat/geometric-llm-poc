@@ -28,14 +28,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 SPLIT_TO_U8: dict[str, int] = {"train": 0, "dev": 1, "final": 2, "long": 3}
-KIND_TO_U8: dict[str, int] = {
-    "raw": 0,
-    "chat": 1,
-    "reasoning": 2,
-    "tool_loop": 3,
-    "tool_call_only": 4,
-    "fim_psm": 5,
-}
 U8_TO_KIND: tuple[Literal["raw", "chat", "reasoning", "tool_loop", "tool_call_only", "fim_psm"], ...] = (
     "raw",
     "chat",
@@ -44,6 +36,7 @@ U8_TO_KIND: tuple[Literal["raw", "chat", "reasoning", "tool_loop", "tool_call_on
     "tool_call_only",
     "fim_psm",
 )
+KIND_TO_U8: dict[str, int] = {kind: code for code, kind in enumerate(U8_TO_KIND)}
 
 
 def extract_fineweb_row(row: Mapping[str, object]) -> tuple[str, str | None] | None:
@@ -140,7 +133,7 @@ class StagedCandidate:
     record: PackableRecord
     content_digest: bytes
     group_digest: bytes
-    rendered_digest: bytes | None = None
+    rendered_digest: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +156,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
     blocked_content: set[bytes],
     blocked_groups: set[bytes] | None = None,
     blocked_rendered: set[bytes] | None = None,
-    want_split: str | None = None,
+    want_split: str,
     min_label_len: int = 2,
     max_label_len: int | None = None,
     want_kind: str | None = None,
@@ -177,7 +170,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
     Closes each memory-mapped shard explicitly in a `finally:` block so no open mmap handles
     survive across Modal volume commits/reloads.
     """
-    want_split_u8 = SPLIT_TO_U8[want_split] if want_split is not None else None
+    want_split_u8 = SPLIT_TO_U8[want_split]
     want_kind_u8 = KIND_TO_U8[want_kind] if want_kind is not None else None
     for s_idx in range(start_shard, len(stage_dirs)):
         sdir = stage_dirs[s_idx]
@@ -191,8 +184,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
         lengths = cast("list[int]", lengths_arr.tolist())
         digests = (sdir / "digests.bin").read_bytes()
         groups = (sdir / "group_digests.bin").read_bytes()
-        rend_file = sdir / "rendered_digests.bin"
-        rendered = rend_file.read_bytes() if (rend_file.is_file() and rend_file.stat().st_size > 0) else None
+        rendered = (sdir / "rendered_digests.bin").read_bytes()
         splits = (sdir / "splits.u8").read_bytes()
         kinds = (sdir / "kinds.u8").read_bytes()
         tokens_mm = np.memmap(sdir / "tokens.u16", dtype="<u2", mode="r")
@@ -206,7 +198,7 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
                 if cursor_out is not None:
                     cursor_out[0] = s_idx
                     cursor_out[1] = idx + 1
-                if want_split_u8 is not None and splits[idx] != want_split_u8:
+                if splits[idx] != want_split_u8:
                     continue
                 k_code = kinds[idx]
                 if want_kind_u8 is not None and k_code != want_kind_u8:
@@ -222,8 +214,8 @@ def iter_staged_candidates(  # noqa: PLR0912, PLR0913, PLR0914
                 g_digest = groups[dig_off : dig_off + 16]
                 if blocked_groups is not None and g_digest in blocked_groups:
                     continue
-                r_digest = rendered[dig_off : dig_off + 16] if rendered is not None else None
-                if blocked_rendered and r_digest is not None and r_digest in blocked_rendered:
+                r_digest = rendered[dig_off : dig_off + 16]
+                if blocked_rendered and r_digest in blocked_rendered:
                     continue
                 yield StagedCandidate(
                     record=PackableRecord(
@@ -261,28 +253,24 @@ def collect_held_out_summary(stage_dirs: Sequence[Path]) -> HeldOutDigestSummary
             splits = splits_f.read_bytes()
             digests = (sdir / "digests.bin").read_bytes()
             groups = (sdir / "group_digests.bin").read_bytes()
-            rend_f = sdir / "rendered_digests.bin"
-            rendered = rend_f.read_bytes() if (rend_f.is_file() and rend_f.stat().st_size > 0) else None
+            rendered = (sdir / "rendered_digests.bin").read_bytes()
             for idx, sp_code in enumerate(splits):
                 if sp_code == 0:
                     continue
                 off = idx * 16
-                c_b = digests[off : off + 16]
-                held_content.add(c_b)
-                staged_eval_content.add(c_b)
+                staged_eval_content.add(digests[off : off + 16])
                 g_b = groups[off : off + 16]
                 held_groups.add(g_b)
                 if sp_code == 1:
                     dev_eval_groups.add(g_b)
                 elif sp_code == 2:
                     final_eval_groups.add(g_b)
-                if rendered is not None:
-                    r_b = rendered[off : off + 16]
-                    held_rendered.add(r_b)
-                    staged_eval_rendered.add(r_b)
+                staged_eval_rendered.add(rendered[off : off + 16])
         held_content.update(load_digest_set(sdir / "overflow_held_content.bin"))
         held_groups.update(load_digest_set(sdir / "overflow_held_groups.bin"))
         held_rendered.update(load_digest_set(sdir / "overflow_held_rendered.bin"))
+    held_content |= staged_eval_content
+    held_rendered |= staged_eval_rendered
     return HeldOutDigestSummary(
         held_content=held_content,
         held_groups=held_groups,
@@ -333,19 +321,15 @@ def release_unused_filler(
     pool: LengthIndexedFillerPool,
     blocked_content: set[bytes],
     *,
-    blocked_groups: set[bytes] | None = None,
-    group_by_parent_id: Mapping[str, bytes] | None = None,
-) -> int:
+    blocked_groups: set[bytes],
+    group_by_parent_id: Mapping[str, bytes],
+) -> None:
     """Drain unused filler records from `pool` and unblock their content & group digests."""
-    unused = pool.drain_unused()
-    for rec in unused:
-        if len(rec.parent_id) == 32:
-            blocked_content.discard(bytes.fromhex(rec.parent_id))
-        if blocked_groups is not None and group_by_parent_id is not None:
-            g_b = group_by_parent_id.get(rec.parent_id)
-            if g_b is not None:
-                blocked_groups.discard(g_b)
-    return len(unused)
+    for rec in pool.drain_unused():
+        blocked_content.discard(bytes.fromhex(rec.parent_id))
+        g_b = group_by_parent_id.get(rec.parent_id)
+        if g_b is not None:
+            blocked_groups.discard(g_b)
 
 
 def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
@@ -358,19 +342,15 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
     max_label_len: int = 512,
     per_len_cap: int = 200,
     max_docs_per_source: int = 500_000,
-    max_labels_by_source: Mapping[str, int] | None = None,
-    dedup_group_sources: Collection[str] | None = None,
-    group_by_parent_id_out: dict[str, bytes] | None = None,
+    max_labels_by_source: Mapping[str, int],
+    group_by_parent_id_out: dict[str, bytes],
 ) -> tuple[LengthIndexedFillerPool, dict[str, int]]:
     """Reserve real raw filler docs WITHOUT consuming skipped/over-cap records.
 
-    Respects optional per-source `max_labels_by_source` surplus caps (`P0-1`) and applies
-    matching URL-group blocking for `dedup_group_sources` (`P0-3`). Commits digests ONLY when
-    a record is actually retained in the returned `LengthIndexedFillerPool`.
+    Respects per-source `max_labels_by_source` surplus caps (`P0-1`) and applies matching
+    URL-group blocking (`P0-3`). Commits digests ONLY when a record is actually retained in
+    the returned `LengthIndexedFillerPool`.
     """
-    dedup_set: frozenset[str] = (
-        frozenset(dedup_group_sources) if dedup_group_sources is not None else frozenset()
-    )
     counts: dict[int, int] = {}
     full_buckets = 0
     retained: list[PackableRecord] = []
@@ -378,14 +358,9 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
     target_distinct = max_label_len - min_label_len + 1
 
     for raw_src, sdirs in stage_dirs_by_source.items():
-        src_cap = (
-            None
-            if max_labels_by_source is None
-            else max(0, int(max_labels_by_source.get(raw_src, 0)))
-        )
-        if src_cap is not None and src_cap == 0:
+        src_cap = max_labels_by_source.get(raw_src, 0)
+        if src_cap == 0:
             continue
-        use_grp_dedup = raw_src in dedup_set
         scanned = 0
         for cand in iter_staged_candidates(
             sdirs,
@@ -401,17 +376,16 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
         ):
             scanned += 1
             k = cand.record.label_len
-            if src_cap is not None and reserved_by_source[raw_src] + k > src_cap:
+            if reserved_by_source[raw_src] + k > src_cap:
                 if scanned >= max_docs_per_source:
                     break
                 continue
             if counts.get(k, 0) < per_len_cap:
                 # Commit ONLY when actually kept!
                 blocked_content.add(cand.content_digest)
-                if use_grp_dedup and cand.group_digest != cand.content_digest:
+                if cand.group_digest != cand.content_digest:
                     blocked_groups.add(cand.group_digest)
-                    if group_by_parent_id_out is not None:
-                        group_by_parent_id_out[cand.record.parent_id] = cand.group_digest
+                    group_by_parent_id_out[cand.record.parent_id] = cand.group_digest
                 retained.append(cand.record)
                 new_cnt = counts.get(k, 0) + 1
                 counts[k] = new_cnt
@@ -420,7 +394,7 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
                 reserved_by_source[raw_src] += k
             if scanned >= max_docs_per_source:
                 break
-            if src_cap is not None and reserved_by_source[raw_src] >= src_cap:
+            if reserved_by_source[raw_src] >= src_cap:
                 break
             if full_buckets >= target_distinct:
                 break
@@ -434,14 +408,9 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
             cur = refill_cursors[raw_src]
             if cur[0] >= len(sdirs):
                 continue
-            src_cap = (
-                None
-                if max_labels_by_source is None
-                else max(0, int(max_labels_by_source.get(raw_src, 0)))
-            )
-            if src_cap is not None and reserved_by_source[raw_src] >= src_cap:
+            src_cap = max_labels_by_source.get(raw_src, 0)
+            if reserved_by_source[raw_src] >= src_cap:
                 continue
-            use_grp_dedup = raw_src in dedup_set
             for cand in iter_staged_candidates(
                 sdirs,
                 raw_src,
@@ -458,20 +427,19 @@ def build_non_destructive_filler_pool(  # noqa: PLR0912, PLR0913, PLR0914
                 cursor_out=cur,
             ):
                 k = cand.record.label_len
-                if src_cap is not None and reserved_by_source[raw_src] + k > src_cap:
+                if reserved_by_source[raw_src] + k > src_cap:
                     continue
                 if k == needed_gap or bucket_added.get(k, 0) < 16:
                     blocked_content.add(cand.content_digest)
-                    if use_grp_dedup and cand.group_digest != cand.content_digest:
+                    if cand.group_digest != cand.content_digest:
                         blocked_groups.add(cand.group_digest)
-                        if group_by_parent_id_out is not None:
-                            group_by_parent_id_out[cand.record.parent_id] = cand.group_digest
+                        group_by_parent_id_out[cand.record.parent_id] = cand.group_digest
                     added.append(cand.record)
                     reserved_by_source[raw_src] += k
                     bucket_added[k] = bucket_added.get(k, 0) + 1
                     if k == needed_gap or len(added) >= 2_048:
                         return added
-                    if src_cap is not None and reserved_by_source[raw_src] >= src_cap:
+                    if reserved_by_source[raw_src] >= src_cap:
                         break
         return added
 
@@ -487,8 +455,6 @@ def census_staged_predicate(  # noqa: PLR0912, PLR0913, PLR0914
     seen_out: set[bytes] | None = None,
     seen_groups_out: set[bytes] | None = None,
     dedup_group: bool = False,
-    want_split: str = "train",
-    want_kind: str = "raw",
     min_label_len: int = 2,
     max_label_len: int | None = None,
 ) -> tuple[int, int]:
@@ -497,8 +463,8 @@ def census_staged_predicate(  # noqa: PLR0912, PLR0913, PLR0914
     local_seen_groups: set[bytes] = seen_groups_out if seen_groups_out is not None else set()
     total_labels = 0
     total_docs = 0
-    want_split_u8 = SPLIT_TO_U8[want_split]
-    want_kind_u8 = KIND_TO_U8[want_kind]
+    want_split_u8 = SPLIT_TO_U8["train"]
+    want_kind_u8 = KIND_TO_U8["raw"]
     for sdir in stage_dirs:
         len_file = sdir / "lengths.u32"
         if not len_file.is_file() or len_file.stat().st_size == 0:
@@ -506,8 +472,7 @@ def census_staged_predicate(  # noqa: PLR0912, PLR0913, PLR0914
         lengths = cast("list[int]", np.fromfile(len_file, dtype="<u4").tolist())
         digests = (sdir / "digests.bin").read_bytes()
         groups = (sdir / "group_digests.bin").read_bytes()
-        rend_file = sdir / "rendered_digests.bin"
-        rendered = rend_file.read_bytes() if (blocked_rendered and rend_file.is_file()) else None
+        rendered = (sdir / "rendered_digests.bin").read_bytes()
         splits = (sdir / "splits.u8").read_bytes()
         kinds = (sdir / "kinds.u8").read_bytes()
         for idx, doc_len in enumerate(lengths):
@@ -520,11 +485,10 @@ def census_staged_predicate(  # noqa: PLR0912, PLR0913, PLR0914
                 continue
             d_digest = digests[idx * 16 : (idx + 1) * 16]
             g_digest = groups[idx * 16 : (idx + 1) * 16]
-            r_digest = rendered[idx * 16 : (idx + 1) * 16] if rendered is not None else None
             if (
                 d_digest in blocked_content
                 or g_digest in blocked_groups
-                or (blocked_rendered and r_digest is not None and r_digest in blocked_rendered)
+                or (blocked_rendered and rendered[idx * 16 : (idx + 1) * 16] in blocked_rendered)
                 or d_digest in local_seen
                 or (dedup_group and g_digest != d_digest and g_digest in local_seen_groups)
             ):
@@ -603,49 +567,43 @@ def iter_staged_uncommitted(  # noqa: PLR0913
     blocked_content: set[bytes],
     blocked_groups: set[bytes],
     record_meta_out: dict[int, tuple[bytes, bytes, bool]],
-    blocked_rendered: set[bytes] | None = None,
-    reserved_content: set[bytes] | None = None,
-    reserved_groups: set[bytes] | None = None,
-    want_split: str = "train",
-    want_kind: str = "raw",
+    blocked_rendered: set[bytes],
+    reserved_content: set[bytes],
+    reserved_groups: set[bytes],
     min_label_len: int = 2,
     max_label_len: int | None = None,
-    atomic: bool = False,
     dedup_group_on_commit: bool = False,
 ) -> Generator[PackableRecord]:
     """Yield staged records WITHOUT blocking until `commit_staged_record` runs on actual write (`P0-3`).
 
-    Uses an optional SHARED `reserved_content`/`reserved_groups` ledger across concurrent source
+    Uses a SHARED `reserved_content`/`reserved_groups` ledger across concurrent source
     iterators so two sources (e.g. FineWeb and DCLM) can NEVER prefetch duplicate content or group
     digests simultaneously before either commits.
     """
-    yielded_content: set[bytes] = reserved_content if reserved_content is not None else set()
-    yielded_groups: set[bytes] = reserved_groups if reserved_groups is not None else set()
     cands = iter_staged_candidates(
         stage_dirs,
         source_name,
         blocked_content=blocked_content,
         blocked_groups=blocked_groups,
         blocked_rendered=blocked_rendered,
-        want_split=want_split,
-        want_kind=want_kind,
+        want_split="train",
+        want_kind="raw",
         min_label_len=min_label_len,
         max_label_len=max_label_len,
-        atomic=atomic,
     )
     try:
         for cand in cands:
-            if cand.content_digest in yielded_content:
+            if cand.content_digest in reserved_content:
                 continue
             if (
                 dedup_group_on_commit
                 and cand.group_digest != cand.content_digest
-                and cand.group_digest in yielded_groups
+                and cand.group_digest in reserved_groups
             ):
                 continue
-            yielded_content.add(cand.content_digest)
+            reserved_content.add(cand.content_digest)
             if dedup_group_on_commit and cand.group_digest != cand.content_digest:
-                yielded_groups.add(cand.group_digest)
+                reserved_groups.add(cand.group_digest)
             record_meta_out[id(cand.record)] = (
                 cand.content_digest,
                 cand.group_digest,
@@ -659,17 +617,16 @@ def iter_staged_uncommitted(  # noqa: PLR0913
 def release_uncommitted_record(
     rec: PackableRecord,
     record_meta: dict[int, tuple[bytes, bytes, bool]],
-    reserved_content: set[bytes] | None = None,
-    reserved_groups: set[bytes] | None = None,
+    reserved_content: set[bytes],
+    reserved_groups: set[bytes],
 ) -> None:
     """Release an unconsumed prefetched record from the shared reservation ledger (`P0-3`)."""
     meta = record_meta.pop(id(rec), None)
     if meta is None:
         return
     c_dig, g_dig, dedup_grp = meta
-    if reserved_content is not None:
-        reserved_content.discard(c_dig)
-    if dedup_grp and reserved_groups is not None and g_dig != c_dig:
+    reserved_content.discard(c_dig)
+    if dedup_grp and g_dig != c_dig:
         reserved_groups.discard(g_dig)
 
 
@@ -679,17 +636,16 @@ def commit_staged_record(
     blocked_content: set[bytes],
     blocked_groups: set[bytes],
     *,
-    reserved_content: set[bytes] | None = None,
-    reserved_groups: set[bytes] | None = None,
+    reserved_content: set[bytes],
+    reserved_groups: set[bytes],
 ) -> None:
     """Commit a staged record's content/group digest into `blocked_*`."""
     meta = record_meta.pop(id(rec), None)
     if meta is None:
         return
     c_dig, g_dig, dedup_grp = meta
-    if reserved_content is not None:
-        reserved_content.discard(c_dig)
-    if dedup_grp and reserved_groups is not None and g_dig != c_dig:
+    reserved_content.discard(c_dig)
+    if dedup_grp and g_dig != c_dig:
         reserved_groups.discard(g_dig)
     blocked_content.add(c_dig)
     if dedup_grp and g_dig != c_dig:

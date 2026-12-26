@@ -37,7 +37,7 @@ def next_strided_packed_batch(
     step_idx: int,
     effective_batch: int,
     seq_len: int,
-) -> tuple[Tensor, Tensor, int]:
+) -> tuple[Tensor, Tensor]:
     """Read `effective_batch` independent strided streams (`i * stride + step_idx * seq_len`)."""
     total = data.shape[0]
     stride = ((total - 1) // effective_batch // seq_len) * seq_len
@@ -54,11 +54,7 @@ def next_strided_packed_batch(
         (stride, 1),
         storage_offset=base_offset + offset,
     ).to(torch.long)
-    return (
-        windows[:, :-1],
-        windows[:, 1:],
-        (step_idx + 1) * effective_batch * seq_len,
-    )
+    return windows[:, :-1], windows[:, 1:]
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,23 +170,18 @@ def load_block_manifest(blocks_json: Path) -> BlockManifest:
 class StridedBlockReader:
     """Verify each binary once on first use and never derive stride across block boundaries."""
 
-    def __init__(
-        self,
-        root: Path,
-        manifest: BlockManifest,
-        *,
-        max_mapped_blocks: int = 2,
-    ) -> None:
+    _MAX_MAPPED_BLOCKS: int = 2
+
+    def __init__(self, root: Path, manifest: BlockManifest) -> None:
         """Open a lazy reader rooted at the corpus directory."""
         self.root: Path = root
         self.manifest: BlockManifest = manifest
-        self._max_mapped_blocks: int = max(1, max_mapped_blocks)
         self._mapped: dict[int, Tensor] = {}
 
     def _tokens(self, block_id: int) -> Tensor:
         block = self.manifest.blocks[block_id]
         if block_id not in self._mapped:
-            if len(self._mapped) >= self._max_mapped_blocks:
+            if len(self._mapped) >= self._MAX_MAPPED_BLOCKS:
                 del self._mapped[next(iter(self._mapped))]
             path = self.root / block.filename
             if path.stat().st_size != torch.uint16.itemsize * block.token_count:
@@ -206,10 +197,8 @@ class StridedBlockReader:
 
     def batch(self, global_update: int) -> tuple[Tensor, Tensor]:
         """Read inputs and shifted targets from the verified block."""
-        block_id, local = self.manifest.locate(global_update)
-        block = self.manifest.blocks[block_id]
-        xb, yb, _ = next_strided_packed_batch(self._tokens(block_id), local, block.streams, block.seq_len)
-        return xb, yb
+        block_id, _ = self.manifest.locate(global_update)
+        return self.batch_slice(global_update, 0, self.manifest.blocks[block_id].streams)
 
     def batch_slice(
         self, global_update: int, first_row: int, row_count: int
@@ -250,7 +239,7 @@ class WsdSchedule:
 def wsd_lr(step: int, sched: WsdSchedule) -> float:
     """Compute Warmup-Stable-Decay learning rate (linear warmup, constant stable, linear or 1-sqrt cooldown)."""
     if step < sched.warmup_steps:
-        return sched.peak_lr * float(step + 1) / float(max(1, sched.warmup_steps))
+        return sched.peak_lr * float(step + 1) / float(sched.warmup_steps)
     if (
         sched.cooldown_start_step is None
         or step < sched.cooldown_start_step
@@ -371,8 +360,6 @@ def exact_masked_text_bpb(  # noqa: PLR0913, PLR0914
             raise ValueError("No scorable raw text targets found in eval subset")
         mean_nll = total_nll / float(total_targets)
         bpb = total_nll / (math.log(2.0) * float(total_bytes))
-        if not (math.isfinite(mean_nll) and math.isfinite(bpb)):
-            raise RuntimeError(f"Non-finite dev metrics: mean_nll={mean_nll}, bpb={bpb}")
         return MaskedTextEvalMetrics(
             mean_nll=mean_nll,
             bpb=bpb,

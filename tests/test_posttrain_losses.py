@@ -14,7 +14,6 @@ from aro.train.posttrain_losses import (
     PairLossConfig,
     PairScores,
     PolicyLossConfig,
-    ReferencePairScores,
     advantages,
     masked_nll,
     pair_loss,
@@ -168,7 +167,7 @@ def test_masked_nll_and_preference_losses() -> None:  # noqa: PLR0914
     c_cnt = torch.tensor([4.0, 6.0], dtype=torch.float64)
     r_cnt = torch.tensor([4.0, 5.0], dtype=torch.float64)
     scores = PairScores(c_sum, c_cnt, r_sum, r_cnt)
-    ref = ReferencePairScores(
+    ref = PairScores(
         torch.tensor([-5.0, -7.0], dtype=torch.float64),
         c_cnt,
         torch.tensor([-7.0, -9.0], dtype=torch.float64),
@@ -178,7 +177,7 @@ def test_masked_nll_and_preference_losses() -> None:  # noqa: PLR0914
     simpo = pair_loss(scores, None, PairLossConfig(mode="simpo", anchor_lambda=0.1))
     simpo_no_anchor = pair_loss(scores, None, PairLossConfig(mode="simpo", anchor_lambda=0.0))
     assert float(simpo.numerator.item()) > float(simpo_no_anchor.numerator.item())  # -lambda * u_c > 0 since u_c < 0
-    assert simpo.metrics["win_rate"] == pytest.approx(1.0)
+    assert simpo.metrics["win_sum"] == pytest.approx(2.0)
 
     swapped = pair_loss(
         PairScores(r_sum, r_cnt, c_sum, c_cnt), None, PairLossConfig(mode="simpo", anchor_lambda=0.0)
@@ -188,8 +187,8 @@ def test_masked_nll_and_preference_losses() -> None:  # noqa: PLR0914
     ident = pair_loss(
         PairScores(c_sum, c_cnt, c_sum, c_cnt), None, PairLossConfig(mode="simpo", anchor_lambda=0.0)
     )
-    assert ident.metrics["margin"] == pytest.approx(-0.5)
-    assert ident.metrics["win_rate"] == pytest.approx(0.0)
+    assert ident.metrics["margin_sum"] == pytest.approx(-1.0)
+    assert ident.metrics["win_sum"] == pytest.approx(0.0)
 
     # Round 5 P2-2: SimPO win_rate uses unshifted `(u_c > u_r)` matching eval preference accuracy while keeping gamma in loss!
     small_edge = pair_loss(
@@ -202,8 +201,8 @@ def test_masked_nll_and_preference_losses() -> None:  # noqa: PLR0914
         None,
         PairLossConfig(mode="simpo", beta=2.0, simpo_gamma=0.5, anchor_lambda=0.0),
     )
-    assert small_edge.metrics["margin"] == pytest.approx(-0.3)
-    assert small_edge.metrics["win_rate"] == pytest.approx(1.0)
+    assert small_edge.metrics["margin_sum"] == pytest.approx(-0.3)
+    assert small_edge.metrics["win_sum"] == pytest.approx(1.0)
 
     dpo_sum = pair_loss(scores, ref, PairLossConfig(mode="dpo", anchor_lambda=0.0))
     dpo_mean = pair_loss(scores, ref, PairLossConfig(mode="dpo-mean", anchor_lambda=0.0))
@@ -212,7 +211,7 @@ def test_masked_nll_and_preference_losses() -> None:  # noqa: PLR0914
     # Empty batch and error guards.
     z = torch.zeros(0, dtype=torch.float64)
     assert pair_loss(PairScores(z, z, z, z), None, PairLossConfig()).has_signal is False
-    with pytest.raises(ValueError, match="ReferencePairScores"):
+    with pytest.raises(ValueError, match="reference scores"):
         _ = pair_loss(scores, None, PairLossConfig(mode="dpo"))
     with pytest.raises(ValueError, match="strictly positive"):
         _ = pair_loss(PairScores(c_sum, torch.zeros_like(c_cnt), r_sum, r_cnt), None, PairLossConfig())
@@ -257,7 +256,7 @@ def test_advantages_and_policy_loss_clipping_and_fixed_h() -> None:  # noqa: PLR
     out = selected_policy_loss(lp[mask], old_lp[mask], adv, mask, None, cfg_dr)
     assert out.has_signal is True
     assert float(out.count.item()) == pytest.approx(20.0)  # B * H = 2 * 10
-    assert out.metrics["clip_frac"] == pytest.approx(2.0 / 3.0)
+    assert out.metrics["clipped_actions"] == pytest.approx(2.0)
     # Clipped positive (1.2*1.0) + unclipped (1.0*1.0) + clipped negative (0.8*-1.0) = 1.4 -> num = -1.4
     assert float(out.numerator.item()) == pytest.approx(-1.4)
 
@@ -312,9 +311,9 @@ def test_unequal_length_preference_oracle(mode: PrefLossMode, z: float, scale: f
     rejected = torch.tensor([-2.0], dtype=torch.float64, requires_grad=True)
     nc, nr = torch.tensor([3]), torch.tensor([1])
     scores = PairScores(chosen, nc, rejected, nr)
-    ref = ReferencePairScores(torch.tensor([-4.5]), nc, torch.tensor([-1.0]), nr)
+    ref = PairScores(torch.tensor([-4.5]), nc, torch.tensor([-1.0]), nr)
     result = pair_loss(scores, None if mode == "simpo" else ref, PairLossConfig(mode=mode, anchor_lambda=anchor))
-    assert result.metrics["margin"] == pytest.approx(z, abs=1e-12)
+    assert result.metrics["margin_sum"] == pytest.approx(z, abs=1e-12)
     assert result.numerator.item() == pytest.approx(math.log1p(math.exp(-z)) + anchor, abs=1e-12)
     backward_loss(result.numerator)
     q = scale / (1.0 + math.exp(z))

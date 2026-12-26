@@ -185,7 +185,7 @@ def _read_benchmark_batch(  # noqa: PLR0913
                 f"Benchmark batch shape mismatch: expected ({batch}, {length}), got {tuple(xb_out.shape)}"
             )
         return xb_out, yb_out
-    xb, yb, _ = next_strided_packed_batch(data, step_idx, batch, length)
+    xb, yb = next_strided_packed_batch(data, step_idx, batch, length)
     return xb, yb
 
 

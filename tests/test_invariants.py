@@ -9,7 +9,6 @@ import torch
 from aro.geometry import (
     bipolar_pair_dist_sq,
     build_emergent_spatial_frame,
-    clear_static_geometry_cache,
     document_starts,
     frame_role_axes,
     measure_embedding_geometry,
@@ -20,11 +19,14 @@ from aro.geometry import (
     time_ruler_matrix,
     zero_sum_contrast_matrix,
 )
-from aro.kernels import fused_causal_prefix_rms_scale
 from aro.layers import AROLayer, AROLayerConfig
 from aro.models.aro_lm import AROLanguageModel, AROLMConfig
 from aro.nn_utils import backward_loss, seed_all
-from tests.invariant_checks import channel_pairwise_dist_sq, pairwise_rms_scale_oracle
+from tests.invariant_checks import (
+    anchored_prefix_rms_scale,
+    channel_pairwise_dist_sq,
+    pairwise_rms_scale_oracle,
+)
 
 
 @pytest.mark.parametrize("spatial_dim", [2, 3, 17])
@@ -33,8 +35,6 @@ def test_aro_layer_sim_equivariance_arbitrary_n(spatial_dim: int) -> None:
     cfg = AROLayerConfig(
         num_channels=8,
         n_heads=4,
-        head_channels=2,
-        hidden_channels=12,
         scalar_dim=16,
     )
     layers = [AROLayer(cfg).double() for _ in range(2)]
@@ -328,15 +328,11 @@ def test_geometry_safe_ops_prefix_scale_and_diagnostics() -> None:
         ref = pairwise_rms_scale_oracle(
             d2, ref_scale=torch.tensor(1.5, dtype=torch.float64), ref_weight=1e-3
         )
-        got = fused_causal_prefix_rms_scale(
-            u, ref_scale=torch.tensor(1.5, dtype=torch.float64), ref_weight=1e-3
-        )
+        got = anchored_prefix_rms_scale(u, ref_scale=torch.tensor(1.5, dtype=torch.float64))
         torch.testing.assert_close(got, ref, rtol=1e-12, atol=1e-12)
 
         def _scale_fn(t: torch.Tensor) -> torch.Tensor:
-            return fused_causal_prefix_rms_scale(
-                t, ref_scale=torch.tensor(1.5, dtype=torch.float64), ref_weight=1e-3
-            )
+            return anchored_prefix_rms_scale(t, ref_scale=torch.tensor(1.5, dtype=torch.float64))
 
         assert torch.autograd.gradcheck(_scale_fn, (u,))
 
@@ -354,7 +350,6 @@ def test_geometry_safe_ops_prefix_scale_and_diagnostics() -> None:
     assert g_zero["centroid_norm_ratio"] == pytest.approx(0.0)
     assert g_zero["cov_eff_rank"] == pytest.approx(0.0)
 
-    clear_static_geometry_cache()
     prewarm_static_geometry_cache(8, torch.device("cpu"), torch.float32)
 
 

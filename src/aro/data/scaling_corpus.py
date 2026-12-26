@@ -246,23 +246,13 @@ def byte_level_unicode_to_byte() -> dict[str, int]:
     return {chr(cp): byte_val for byte_val, cp in zip(raw_bytes, codepoints, strict=True)}
 
 
-def token_id_byte_table(
-    tokenizer: Tokenizer,
-    *,
-    special_ids: set[int] | None = None,
-) -> tuple[bytes, ...]:
+def token_id_byte_table(tokenizer: Tokenizer) -> tuple[bytes, ...]:
     """Map every token ID `0..V-1` to its exact raw UTF-8 byte sequence (`b''` for special IDs)."""
     u2b = byte_level_unicode_to_byte()
     v_size = int(tokenizer.get_vocab_size())
-    spec: set[int] = (
-        set(special_ids)
-        if special_ids is not None
-        else {
-            int(tid)
-            for tid, added in tokenizer.get_added_tokens_decoder().items()
-            if added.special
-        }
-    )
+    spec: set[int] = {
+        int(tid) for tid, added in tokenizer.get_added_tokens_decoder().items() if added.special
+    }
     eod_id = tokenizer.token_to_id(EOD_MARKER)
     if eod_id is not None:
         spec.add(int(eod_id))
@@ -276,13 +266,9 @@ def token_id_byte_table(
     return tuple(table)
 
 
-def token_utf8_byte_lengths(
-    tokenizer: Tokenizer,
-    *,
-    special_ids: set[int] | None = None,
-) -> tuple[int, ...]:
+def token_utf8_byte_lengths(tokenizer: Tokenizer) -> tuple[int, ...]:
     """Return exact UTF-8 byte length for each token ID (`0` for boundary special tokens)."""
-    return tuple(len(raw) for raw in token_id_byte_table(tokenizer, special_ids=special_ids))
+    return tuple(len(raw) for raw in token_id_byte_table(tokenizer))
 
 
 def decode_token_ids_to_bytes(ids: Sequence[int], byte_table: Sequence[bytes]) -> bytes:

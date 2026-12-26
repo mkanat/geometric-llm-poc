@@ -27,7 +27,7 @@ from urllib.parse import urlsplit, urlunsplit
 import numpy as np
 from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from aro.data.chat_format import V5_PRETOKENIZER_REGEX, V5_SPECIAL_TOKENS
+from aro.data.chat_format import EOD_ID, V5_PRETOKENIZER_REGEX, V5_SPECIAL_TOKENS
 from aro.data.scaling_corpus import (
     atomic_write_json,
     collect_exact_utf8_byte_prefix,
@@ -43,8 +43,6 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
-type TokenBuffer = Sequence[int] | NDArray[np.uint16]
-
 
 class _RustAhoCorasick(Protocol):
     def __init__(self, patterns: Sequence[str]) -> None: ...
@@ -54,8 +52,6 @@ class _RustAhoCorasick(Protocol):
     ) -> list[tuple[int, int, int]]: ...
 
 
-SOTA_VOCAB_SIZE = 49_152
-SOTA_EOD_TOKEN_ID = 0
 _WS_RE = re.compile(r"\s+")
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _MATH_TOKEN_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?|[a-zA-Z]+|[+\-*/=^()<>]")
@@ -940,7 +936,7 @@ def train_sota_byte_bpe(
     texts: Iterable[str],
     output_dir: Path,
     *,
-    vocab_size: int = SOTA_VOCAB_SIZE,
+    vocab_size: int,
     max_utf8_bytes: int = 500_000_000,
     special_tokens: tuple[str, ...] = V5_SPECIAL_TOKENS,
     require_exact_vocab: bool = False,
@@ -977,10 +973,10 @@ def train_sota_byte_bpe(
         loaded = load_verified_tokenizer(
             tok_tmp,
             expected_vocab_size=vocab_size if require_exact_vocab else None,
-            expected_eod_id=SOTA_EOD_TOKEN_ID,
+            expected_eod_id=EOD_ID,
             expected_special_tokens=special_tokens,
         )
-        byte_table = token_id_byte_table(loaded, special_ids=set(range(len(special_tokens))))
+        byte_table = token_id_byte_table(loaded)
         byte_lengths_list = [len(b) for b in byte_table]
         checked_probes = _verify_sota_tokenizer_properties(
             loaded, special_tokens, byte_table, byte_lengths_list
@@ -1002,7 +998,7 @@ def train_sota_byte_bpe(
         byte_table_path=str(byte_table_path),
         byte_table_sha256=hashlib.sha256(byte_raw).hexdigest(),
         vocab_size=len(byte_table),
-        eod_token_id=SOTA_EOD_TOKEN_ID,
+        eod_token_id=EOD_ID,
         special_tokens=special_tokens,
         fit_utf8_bytes=used_bytes,
         fit_docs=len(selected),
@@ -1014,13 +1010,9 @@ def train_sota_byte_bpe(
     return report
 
 
-def exact_token_bytes(token_ids: TokenBuffer, byte_lengths: NDArray[np.uint16]) -> int:
+def exact_token_bytes(token_ids: NDArray[np.uint16], byte_lengths: NDArray[np.uint16]) -> int:
     """Compute exact UTF-8 byte length of `token_ids` using the per-token byte-length table."""
-    if len(token_ids) == 0:
-        return 0
-    arr = token_ids if isinstance(token_ids, np.ndarray) else np.asarray(token_ids, dtype=np.int64)
-    total = np.sum(byte_lengths[arr], dtype=np.int64)
-    return int(total)
+    return int(np.sum(byte_lengths[token_ids], dtype=np.int64))
 
 
 @dataclass(frozen=True, slots=True)

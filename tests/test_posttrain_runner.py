@@ -370,7 +370,6 @@ def test_preference_dpo_cache_and_stale_rejection(tmp_path: Path) -> None:
         lambda _s, _r: [(x, y, cm, rm, [0])],
         attempt_dir=tmp_path / "dpo",
         ref_cache=cache,
-        expected_ref_header=header,
     )
     assert res.steps_completed == 3
     assert len(res.losses) == 3
@@ -745,8 +744,6 @@ def test_train_online_rl_kl_policy_version_and_divergence_guard(  # noqa: PLR091
     assert str(latest_meta["resume_path"]).startswith("recovery_step_000000_from_")
     assert cast("dict[str, object]", latest_meta["snapshot"])["bad_second_mb_streak"] == 0
     assert float(str(cast("dict[str, object]", latest_meta["snapshot"])["lr_scale"])) == pytest.approx(0.5)
-    rec_fork = cast("dict[str, object]", json.loads((xseg_dir / "recovery_fork.json").read_text(encoding="utf-8")))
-    assert float(str(rec_fork["recommended_lr"])) == pytest.approx(2.5e-1)
     assert any((xseg_dir / "failed_attempts").glob("divergent_step_*.json"))
 
     # Corrupt or missing persisted `last_good_boundary_path` on mid-streak resume fails closed!
@@ -1225,7 +1222,7 @@ def test_unchanged_dpo_reference_is_an_exact_tie(tmp_path: Path, mode: PrefLossM
     res = run_stage(
         model, StageRunConfig(stage="pref", total_steps=1, peak_lr=1e-5, pair_cfg=PairLossConfig(mode=mode, anchor_lambda=0)),
         DistributedContext(), lambda _s, _r: [(x[order], y[order], cm[order], rm[order], order)],
-        attempt_dir=tmp_path, ref_cache=cache, expected_ref_header=header,
+        attempt_dir=tmp_path, ref_cache=cache,
     )
     assert res.final_loss == pytest.approx(math.log(2), abs=1e-13)
     row = cast("dict[str, dict[str, float]]", json.loads((tmp_path / "telemetry.jsonl").read_text(encoding="utf-8")))

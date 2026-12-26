@@ -38,13 +38,26 @@ from aro.nn_utils import (
     step_optimizer,
 )
 from tests.invariant_checks import (
+    PURE_FORWARD_TRITON_ATTN_KERNEL_NAMES,
+    PURE_FORWARD_TRITON_KERNEL_NAMES,
+    PURE_GEOM_TRITON_KERNEL_NAMES,
+    anchored_prefix_rms_scale,
     audit_pure_forward_ops,
+    audit_triton_ast_for_transcendentals,
+    audit_triton_kernel_sources,
     channel_pairwise_dist_sq,
     pairwise_rms_scale_oracle,
+    ref_anchor_project_uv_bwd,
+    ref_anchor_project_uv_fwd,
+    ref_channel_proj_bwd,
+    ref_channel_proj_fwd,
+    ref_combine_spatial_out_bwd,
+    ref_combine_spatial_out_fwd,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import ModuleType
 
 
 def test_fused_causal_prefix_rms_scale_matches_reference_and_document_starts() -> None:
@@ -53,26 +66,16 @@ def test_fused_causal_prefix_rms_scale_matches_reference_and_document_starts() -
     ref = pairwise_rms_scale_oracle(
         channel_pairwise_dist_sq(u), ref_scale=torch.tensor(1.2), ref_weight=1e-3
     )
-    got = kernels.fused_causal_prefix_rms_scale(u, ref_scale=torch.tensor(1.2), ref_weight=1e-3)
+    got = anchored_prefix_rms_scale(u, ref_scale=torch.tensor(1.2))
     torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-6)
     with kernels.fast_hopper_mode():
-        got_hopper = kernels.fused_causal_prefix_rms_scale(
-            u, ref_scale=torch.tensor(1.2), ref_weight=1e-3
-        )
+        got_hopper = anchored_prefix_rms_scale(u, ref_scale=torch.tensor(1.2))
     torch.testing.assert_close(got_hopper, ref, rtol=1e-5, atol=1e-6)
-
-    # Empty batch falls back cleanly.
-    empty = kernels.fused_causal_prefix_rms_scale(
-        u[:0], ref_scale=torch.tensor(1.2), ref_weight=1e-3
-    )
-    assert empty.shape == (0, 2, 6, 1)
 
     # Document-isolated prefix scale matches single-document scale on each segment.
     starts = torch.tensor([[0, 0, 0, 3, 4, 4], [0, 1, 1, 1, 4, 4]], dtype=torch.long)
     u_local = u - u.gather(2, starts[:, None, :, None, None].expand_as(u))
-    doc_scale = kernels.fused_causal_prefix_rms_scale(
-        u_local, ref_scale=torch.tensor(1.2), ref_weight=1e-3, starts=starts
-    )
+    doc_scale = anchored_prefix_rms_scale(u_local, ref_scale=torch.tensor(1.2), starts=starts)
     seg_ref = pairwise_rms_scale_oracle(
         channel_pairwise_dist_sq(u_local[0:1, :, 4:6]),
         ref_scale=torch.tensor(1.2),
@@ -98,10 +101,19 @@ def test_runtime_mode_and_kernel_toggles_restore_previous_state() -> None:
     assert kernels.get_geom_block_fusion() is False
 
 
-def test_stage2b_pure_forward_kernels_contain_no_transcendentals() -> None:
-    violations = _triton_ops.audit_triton_kernel_sources()
-    assert violations
-    assert all(v == () for v in violations.values())
+@pytest.mark.parametrize(
+    ("module", "kernel_names"),
+    [
+        (_triton_ops, PURE_FORWARD_TRITON_KERNEL_NAMES),
+        (_triton_geom, PURE_GEOM_TRITON_KERNEL_NAMES),
+        (_triton_attn, PURE_FORWARD_TRITON_ATTN_KERNEL_NAMES),
+    ],
+)
+def test_pure_forward_kernels_contain_no_transcendentals(
+    module: ModuleType, kernel_names: tuple[str, ...]
+) -> None:
+    violations = audit_triton_kernel_sources(module, kernel_names)
+    assert all(v == () for v in violations.values()), violations
 
 
 @pytest.mark.parametrize(
@@ -123,7 +135,7 @@ def test_stage2b_pure_forward_kernels_contain_no_transcendentals() -> None:
 def test_transcendental_audit_walks_full_call_chains(
     source: str, expected: tuple[str, ...]
 ) -> None:
-    assert _triton_ops.audit_triton_ast_for_transcendentals(ast.parse(source)) == expected
+    assert audit_triton_ast_for_transcendentals(ast.parse(source)) == expected
 
 
 def test_rational_swiglu_packed_matches_fp64_oracle() -> None:  # noqa: PLR0914
@@ -519,27 +531,8 @@ def test_panel_vocab_nll_parity_and_gradcheck() -> None:
     )
 
 
-def test_panel_vocab_nll_validation_and_fast_hopper_cpu() -> None:
+def test_panel_vocab_nll_fast_hopper_cpu() -> None:
     seed_all(104)
-    p2 = torch.randn((6, 8), dtype=torch.float64)
-    v2 = torch.randn((10, 8), dtype=torch.float64)
-    n2 = (v2**2).sum(dim=-1)
-    d2 = torch.tensor(2.5, dtype=torch.float64)
-    g2 = torch.tensor(6.0, dtype=torch.float64)
-    t2 = torch.tensor([0, 3, 7, 2, 5, 9], dtype=torch.long)
-    with pytest.raises(ValueError, match="integer target"):
-        _ = kernels.panel_vocab_nll(p2, v2, n2, d2, targets=t2.float(), gamma=g2, log2_power=5)
-    with pytest.raises(ValueError, match="matching feature widths"):
-        _ = kernels.panel_vocab_nll(p2[:, :4], v2, n2, d2, targets=t2, gamma=g2, log2_power=5)
-    with pytest.raises(ValueError, match="one norm per vocabulary"):
-        _ = kernels.panel_vocab_nll(p2, v2, n2[:4], d2, targets=t2, gamma=g2, log2_power=5)
-    with pytest.raises(ValueError, match="scalar scale and sharpness"):
-        _ = kernels.panel_vocab_nll(
-            p2, v2, n2, torch.ones(2, dtype=torch.float64), targets=t2, gamma=g2, log2_power=5
-        )
-    with pytest.raises(ValueError, match="share dtype and device"):
-        _ = kernels.panel_vocab_nll(p2, v2.float(), n2, d2, targets=t2, gamma=g2, log2_power=5)
-
     # Native BF16 CPU path triggers when fast_hopper_mode is active and vocab >= 8192 aligned.
     p_big = torch.randn(4, 64, requires_grad=True)
     v_big = torch.randn(8192, 64, requires_grad=True)
@@ -655,15 +648,6 @@ def test_triton_launch_counts_reset_to_zero() -> None:
     assert kernels.triton_kernels_available() is _triton_ops.triton_available()
 
 
-def test_new_triton_kernel_audits_have_zero_transcendentals() -> None:
-    geom_violations = _triton_geom.audit_triton_geom_kernel_sources()
-    attn_violations = _triton_attn.audit_tiled_attn_kernel_sources()
-    assert geom_violations
-    assert attn_violations
-    assert all(not v for v in geom_violations.values()), geom_violations
-    assert all(not v for v in attn_violations.values()), attn_violations
-
-
 def test_triton_geom_predicates_and_references_match_autograd() -> None:  # noqa: PLR0914
     seed_all(105)
     b, seq, c_in, dim = 2, 17, 6, 32
@@ -677,16 +661,16 @@ def test_triton_geom_predicates_and_references_match_autograd() -> None:  # noqa
     assert _triton_geom.can_use_anchor_project_uv_triton(x, w, 2, 2, 4, 1)
     assert not _triton_geom.can_use_anchor_project_uv_triton(x, w[0], 2, 2, 4, 1)
 
-    y_ref = _triton_geom.ref_channel_proj_fwd(w, x)
+    y_ref = ref_channel_proj_fwd(w, x)
     gy = torch.randn_like(y_ref)
-    gw_ref, gx_ref = _triton_geom.ref_channel_proj_bwd(w, x, gy)
+    gw_ref, gx_ref = ref_channel_proj_bwd(w, x, gy)
     gw_auto, gx_auto = torch.autograd.grad((y_ref * gy).sum(), (w, x))
     torch.testing.assert_close(gw_ref, gw_auto, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(gx_ref, gx_auto, rtol=1e-5, atol=1e-5)
 
-    u_ref, v_ref = _triton_geom.ref_anchor_project_uv_fwd(x, starts, w, 2, 2, 4, 1)
+    u_ref, v_ref = ref_anchor_project_uv_fwd(x, starts, w, 2, 2, 4, 1)
     gu, gv = torch.randn_like(u_ref), torch.randn_like(v_ref)
-    gx_uv, gw_uv = _triton_geom.ref_anchor_project_uv_bwd(x, starts, w, gu, gv)
+    gx_uv, gw_uv = ref_anchor_project_uv_bwd(x, starts, w, gu, gv)
     gx_uv_a, gw_uv_a = torch.autograd.grad((u_ref * gu).sum() + (v_ref * gv).sum(), (x, w))
     torch.testing.assert_close(gx_uv, gx_uv_a, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(gw_uv, gw_uv_a, rtol=1e-5, atol=1e-5)
@@ -697,9 +681,9 @@ def test_triton_geom_predicates_and_references_match_autograd() -> None:  # noqa
     assert _triton_geom.can_use_combine_spatial_out_triton(x, v_agg, w_out)
     assert not _triton_geom.can_use_combine_spatial_out_triton(x, v_agg[0], w_out)
     assert not _triton_geom.can_use_combine_spatial_out_triton(x, v_agg[..., :-1], w_out)
-    xo = _triton_geom.ref_combine_spatial_out_fwd(x, v_agg, w_out, alpha)
+    xo = ref_combine_spatial_out_fwd(x, v_agg, w_out, alpha)
     gxo = torch.randn_like(xo)
-    gv_o, gw_o, ga_o = _triton_geom.ref_combine_spatial_out_bwd(v_agg, w_out, alpha, gxo)
+    gv_o, gw_o, ga_o = ref_combine_spatial_out_bwd(v_agg, w_out, alpha, gxo)
     gv_a, gw_a, ga_a = torch.autograd.grad((xo * gxo).sum(), (v_agg, w_out, alpha))
     torch.testing.assert_close(gv_o, gv_a, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(gw_o, gw_a, rtol=1e-5, atol=1e-5)
@@ -707,16 +691,10 @@ def test_triton_geom_predicates_and_references_match_autograd() -> None:  # noqa
 
 
 def test_hopper_fp8_mode_scoping_and_cpu_quantize() -> None:
-    assert kernels.get_hopper_fp8_mode() == "off"
     assert not _hopper_fp8.hopper_fp8_safe_enabled()
     with kernels.hopper_fp8_mode("safe"):
-        assert kernels.get_hopper_fp8_mode() == "safe"
         assert _hopper_fp8.hopper_fp8_safe_enabled()
-    assert kernels.get_hopper_fp8_mode() == "off"
-    with pytest.raises(ValueError, match="Unknown hopper_fp8_mode"), kernels.hopper_fp8_mode(
-        "invalid"  # pyright: ignore[reportArgumentType]
-    ):
-        pass
+    assert not _hopper_fp8.hopper_fp8_safe_enabled()
     assert _hopper_fp8.fp8_gemm_shapes_aligned(32, 64, 128)
     assert not _hopper_fp8.fp8_gemm_shapes_aligned(32, 64, 776)
     assert not _hopper_fp8.can_use_fp8_gemm(32, 32, 32, torch.device("cpu"))

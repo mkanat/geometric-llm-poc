@@ -5,18 +5,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 import pytest
-from tokenizers import Tokenizer
-from tokenizers.decoders import ByteLevel as ByteLevelDecoder
-from tokenizers.models import BPE
-from tokenizers.pre_tokenizers import ByteLevel
-from tokenizers.trainers import BpeTrainer
 
 from aro.data.chat_format import (
     EOD_ID,
     IM_END_ID,
     TOOL_CALL_CLOSE_ID,
     TOOL_CALL_OPEN_ID,
-    V5_SPECIAL_TOKENS,
+    parse_assistant_turn_ids,
     render_tool_continuation,
 )
 from aro.data.posttrain_tasks import Task, make_math, make_tool_world
@@ -32,29 +27,23 @@ from aro.train.posttrain_rollouts import (
     step_tool_world_turn,
 )
 from aro.train.posttrain_runner import max_replay_ratio_error
+from tests.tiny_tokenizer import train_tiny_tokenizer
 
 if TYPE_CHECKING:
+    from tokenizers import Tokenizer
+
     from aro.data.posttrain_tasks import ToolWorldState
 
 
 def _tiny_tok_and_model() -> tuple[Tokenizer, list[bytes], AROLanguageModel]:
-    tok = Tokenizer(BPE(unk_token=None))
-    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
-    tok.decoder = ByteLevelDecoder()  # type: ignore[assignment]
-    tok.train_from_iterator(
+    tok = train_tiny_tokenizer(
         [
             "system\nuser\nassistant\ntool\nCompute 12 * 7 - 5. Write the final answer inside \\boxed{79}.",
             '{"id":"c0","name":"lookup_inventory","arguments":{"sku":"SKU-101"}}',
             "Order units of SKU backup warehouse shipment quote total_cost within_budget",
         ],
-        trainer=BpeTrainer(
-            vocab_size=320,
-            min_frequency=1,
-            special_tokens=list(V5_SPECIAL_TOKENS),
-            initial_alphabet=ByteLevel.alphabet(),
-        ),
+        vocab_size=320,
     )
-    tok.encode_special_tokens = True
     bt = [tok.decode([i], skip_special_tokens=False).encode("utf-8") for i in range(tok.get_vocab_size())]
     seed_all(404)
     cfg = AROLMConfig(
@@ -232,15 +221,13 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
     assert b_eod.trajectories[0].failure_reason == "premature_eod"
 
     # Reused call ID in multi-turn tool loop breaks cleanly without corrupting host state.
-    w_after_t0, host_t0, err_t0, done_t0 = step_tool_world_turn(world, turn0_ids, bt, tok)
+    w_after_t0, host_t0, err_t0 = step_tool_world_turn(world, turn0_ids, bt, tok)
     assert err_t0 is None
-    assert done_t0 is False
     assert host_t0 == expected_host
-    w_after_dup, host_dup, err_dup, done_dup = step_tool_world_turn(w_after_t0, turn0_ids, bt, tok)
+    w_after_dup, host_dup, err_dup = step_tool_world_turn(w_after_t0, turn0_ids, bt, tok)
     assert w_after_dup == w_after_t0
     assert host_dup is None
     assert err_dup == "reused_call_id"
-    assert done_dup is True
 
     scripted_dup: list[tuple[tuple[int, ...], Literal["im_end", "eod_error", "max_tokens"]]] = [
         (turn0_ids, "im_end"),
@@ -403,8 +390,7 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
         verifier=lambda _t, a_ids, w: (
             (
                 v := verify_tool_turn(
-                    a_ids,
-                    bt,
+                    parse_assistant_turn_ids(a_ids, bt),
                     w.tools if w is not None else (),
                     expected_final_json={
                         "total_cost": w_full.expected_final_total,
@@ -483,11 +469,10 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
         ((TOOL_CALL_OPEN_ID, IM_END_ID), "bad_stop:invalid_control"),
         (wrong_sku_turn, "call_mismatch"),
     ):
-        next_w, host_ids, err, done = step_tool_world_turn(w_full, bad_turn, bt, tok)
+        next_w, host_ids, err = step_tool_world_turn(w_full, bad_turn, bt, tok)
         assert next_w == w_full
         assert host_ids is None
         assert err == exp_err
-        assert done is True
 
     # Scripted `collect()` verifies a tool error short-circuits immediately with reward 0.0 without calling the verifier.
     def _bad_tool_sample(
@@ -526,26 +511,7 @@ def test_multiturn_raw_tool_append_and_host_token_masking(monkeypatch: pytest.Mo
     one_mb = b_bad_tool.to_single_minibatch()
     assert one_mb.ids.shape[0] == 1
 
-    # Mismatched trajectory policy_version and global_group_ids length fail closed (#11, #26).
-    t_good = RolloutTrajectory(
-        task_id="t0", group_id=0, domain="math", policy_version=0,
-        full_ids=(0, 5, 2), action_mask=(False, True, True), behavior_log_probs=(0.0, -1.0, -1.0),
-        reward=1.0, stop_reason="im_end", failure_reason=None, num_turns=1,
-    )
-    t_bad_pv = RolloutTrajectory(
-        task_id="t1", group_id=1, domain="math", policy_version=9,
-        full_ids=(0, 5, 2), action_mask=(False, True, True), behavior_log_probs=(0.0, -1.0, -1.0),
-        reward=0.0, stop_reason="im_end", failure_reason=None, num_turns=1,
-    )
-    with pytest.raises(ValueError, match="policy_version"):
-        _ = RolloutBatch(0, (t_good, t_bad_pv)).to_single_minibatch()
-    t_short = RolloutTrajectory(
-        task_id="t1", group_id=1, domain="math", policy_version=0,
-        full_ids=(0,), action_mask=(False,), behavior_log_probs=(0.0,),
-        reward=0.0, stop_reason="im_end", failure_reason=None, num_turns=1,
-    )
-    with pytest.raises(ValueError, match="at least 2 tokens"):
-        _ = RolloutBatch(0, (t_good, t_short)).to_single_minibatch()
+    # Mismatched `global_group_ids` length fails closed (#11).
     with pytest.raises(ValueError, match="global_group_ids"):
         _ = collect(
             session,
@@ -738,8 +704,6 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
     monkeypatch.setattr(session, "sample_actions", _fake_sample)
 
     def _verify_py(t: Task, act_ids: tuple[int, ...], _w: ToolWorldState | None) -> tuple[float, str | None]:
-        from aro.data.chat_format import parse_assistant_turn_ids  # noqa: PLC0415
-
         parsed = parse_assistant_turn_ids(act_ids, bt)
         out = verify_math(parsed.content, str(t.private_key["expected_answer"]), answer_format="integer")
         return out.reward, out.failure_reason
@@ -785,12 +749,11 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
     # 4. Unpaired UTF-16 surrogates, `__main__`, and `sys.exit(0)` flow cleanly through `step_python_tool_turn`!
     surr_call = ToolCall(id="c_surr", name="run_python", arguments={"code": 'raise ValueError("\\ud800")\n'})
     surr_used: set[str] = set()
-    surr_host, surr_err, surr_done = step_python_tool_turn(
+    surr_host, surr_err = step_python_tool_turn(
         _turn_ids(calls=(surr_call,)), bt, tok, backend=backend, state=PythonToolState(expected_ans, surr_used)
     )
     assert surr_host is not None
     assert surr_err is None
-    assert surr_done is False
     assert surr_call.id in surr_used
     assert "ValueError" in tok.decode(list(surr_host), skip_special_tokens=False)
 
@@ -800,12 +763,11 @@ def test_python_tool_rollout_execution_recovery_and_guards(  # noqa: PLR0914, PL
         arguments={"code": 'import sys\nif __name__ == "__main__":\n    print(42)\n    sys.exit(0)\n'},
     )
     exit0_used: set[str] = set()
-    exit0_host, exit0_err, exit0_done = step_python_tool_turn(
+    exit0_host, exit0_err = step_python_tool_turn(
         _turn_ids(calls=(exit0_call,)), bt, tok, backend=backend, state=PythonToolState("42", exit0_used)
     )
     assert exit0_host is not None
     assert exit0_err is None
-    assert exit0_done is False
     assert exit0_call.id in exit0_used
     decoded_exit0 = tok.decode(list(exit0_host), skip_special_tokens=False)
     assert '"ok":true' in decoded_exit0
@@ -1105,7 +1067,7 @@ def test_balanced_sharding_capacity_chunking_batched_multiturn_and_seed_offsets(
 @pytest.mark.parametrize("short_mask", [True, False])
 def test_misaligned_action_metadata_cannot_broadcast_over_prompt(*, short_mask: bool) -> None:
     trajectory = RolloutTrajectory(
-        task_id="math", group_id=0, domain="math", policy_version=0,
+        task_id="math", group_id=0, domain="math", stratum="math",
         full_ids=(EOD_ID, 40, 41, IM_END_ID),
         action_mask=(False, True) if short_mask else (False, False, True, True),
         behavior_log_probs=(0.0, 0.0, -1.0, -2.0) if short_mask else (0.0, -1.0),

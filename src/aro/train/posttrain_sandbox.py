@@ -176,7 +176,7 @@ class ModalSandboxBackend:  # pragma: no cover - live Modal cloud sandbox execut
     ) -> SandboxRawResult:
         import modal  # noqa: PLC0415
 
-        attempt_timeout_s = max(20.0, float(SANDBOX_OUTER_TTL_SECONDS) + 15.0)
+        attempt_timeout_s = SANDBOX_OUTER_TTL_SECONDS + 15.0
         done_evt = threading.Event()
         res_box: list[SandboxRawResult] = []
         sb_box: list[modal.Sandbox | None] = [None]
@@ -413,7 +413,7 @@ def execute_python_script(
     )
 
 
-def qualify_sandbox_backend(backend: SandboxBackend, *, timeout_s: float = WALL_TIMEOUT_SECONDS) -> None:
+def qualify_sandbox_backend(backend: SandboxBackend) -> None:
     """Qualify a sandbox backend with known-good and known-wrong probes before admitting GPU rollouts."""
     probes = (
         SandboxJob(
@@ -433,7 +433,7 @@ def qualify_sandbox_backend(backend: SandboxBackend, *, timeout_s: float = WALL_
             (6,),
         ),
     )
-    verdicts = verify_batch(probes, backend, max_concurrency=1, timeout_s=timeout_s)
+    verdicts = verify_batch(probes, backend, max_concurrency=1)
     if any(v.infra_error for v in verdicts):
         reasons = [v.failure_reason for v in verdicts if v.infra_error]
         raise SandboxInfraError(f"Sandbox qualification failed with infra errors: {reasons}")

@@ -162,7 +162,6 @@ def test_checked_in_configs_load_validate_and_admit() -> None:
     assert explicit.rl_rollouts == 2_048
     assert explicit.rl_rollout_batches == 32
     assert explicit.rl_steps == 64
-    assert explicit.long_extension_steps == 0
 
 
 def test_v7_sft_keeps_parent_and_budget_and_checks_imported_code() -> None:
@@ -411,7 +410,6 @@ def test_direct_spec_invariants_and_helpers() -> None:  # noqa: PLR0915
     ext_reuse = replace(ext_run, long_extension="reuse", extra_pretrain_tokens=0)
     pref_off = replace(base, pref_method="off", pref_pairs=0)
     assert pref_off.pref_steps == 0
-    assert ext_run.long_extension_steps == 4_000
 
     checks: list[tuple[str, dict[str, object], PostTrainSpec]] = [
         ("max_seq_len", {"max_seq_len": 1024}, base),
@@ -455,7 +453,7 @@ def test_direct_spec_invariants_and_helpers() -> None:  # noqa: PLR0915
     with pytest.raises(ValueError, match=r"PhaseBudgets\.sft"):
         _ = PhaseBudgets(sft=-1.0)
     with pytest.raises(ValueError, match="Unknown budget phase"):
-        _ = BudgetLedger().phase_spent("bogus")
+        _ = normalize_budget_phase("bogus")
     with pytest.raises(ValueError, match="BudgetLedger"):
         _ = BudgetLedger(spent_usd=-1.0)
     with pytest.raises(ValueError, match="spent_by_phase"):
@@ -768,7 +766,7 @@ def test_per_phase_budgets_job_planning_and_lineage_hashes() -> None:
     zero_plan = PostTrainSpec(stage="all", sft_steps=0, sft_scored_tokens=0, pref_method="off", pref_pairs=0, rl_prompts=0)
     assert planned_jobs(zero_plan) == ()
     assert planned_jobs(replace(zero_plan, stage="rl")) == ()
-    assert estimate(zero_plan, include_cpu_build=False, include_calibrate=False).expected_compute_usd == pytest.approx(0.0)
+    assert estimate(zero_plan, jobs=planned_jobs(zero_plan), include_cpu_build=False).expected_compute_usd == pytest.approx(0.0)
 
 
 def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0915
@@ -831,12 +829,6 @@ def test_long_extension_resolves_c8_and_parent_contract() -> None:  # noqa: PLR0
     assert resumed_le.reset_data_cursor is False
 
     # Error branches of `resolve_long_extension_spec`.
-    with pytest.raises(ValueError, match="long_extension='run'"):
-        _ = resolve_long_extension_spec(PostTrainSpec(), run_name="bad", resume_training_config=None)
-    with pytest.raises(ValueError, match="extension_resume"):
-        _ = resolve_long_extension_spec(
-            replace(plan, extension_resume=None), run_name="bad", resume_training_config=None
-        )
     with pytest.raises(ValueError, match="real saved training_config"):
         _ = resolve_long_extension_spec(plan, run_name="need_cfg", resume_training_config=None)
     with pytest.raises(ValueError, match="incomplete"):

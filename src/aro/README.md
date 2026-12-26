@@ -12,7 +12,7 @@ Every geometric layer operates on anonymous multi-channel point clouds $X \in \m
 
 1. **Full-Capacity Paired-Bipolar & Multi-Shell Metric-Gap Attention (`src/aro/layers.py`, §§3–9, 13–14, 18–20):**
    - Paired bipolar vector role heads $(2k, 2k+1)$ share full-bandwidth $2 \cdot C_h$-channel geometric subspaces with opposite poles $(+r_k, -r_k)$, computed via the exact Lean Part 11 single-GEMM identity $\|U_j - (U_i \pm r_k)\|_F^2 = \|U_j - U_i\|_F^2 + \|r_k\|_F^2 \pm 2(\langle U_i, r_k\rangle - \langle U_j, r_k\rangle)$ (`bipolarHeadDistSq_expansion`), preserving exact twin reversal $d_{2k+1}(i,j) = d_{2k}(j,i)$ with zero channel compression.
-   - Coupled with full `n_heads` symmetric scalar metric subspaces, a full **3-bump Gaussian RBF + linear `RadialGapKernel`** (§13 multi-shell gap attention), strictly causal prefix RMS pairwise distance normalization (§10 + §22), and an orthogonal 1D straight time ruler product metric ($\sqrt{D_{\text{sem}}^2 + (\gamma \bar{D} \log(1 + |i-j|))^2}$).
+   - Coupled with full `n_heads` symmetric scalar metric subspaces, the §13 nearest-distance algebraic gap kernel (`AlgebraicGapKernel`), strictly causal prefix RMS pairwise distance normalization (§10 + §22), and a rational subquadratic 1D time ruler ($D_{\text{sem}}^2 + (\gamma \bar{D} |i-j|)^2 / (1 + |i-j|/\tau)$).
 2. **Flat & Round Vector-Neuron Geometric Blocks (`src/aro/layers.py`, §§22–23):**
    - **Zero LayerNorm on geometry** (no fixed-radius hypersphere curvature) and **zero coordinate-wise MLP activations** (no privileged $L_1/L_4$ basis axes).
    - Exact $O(N)$-equivariant and positive-1-homogeneous cosine-gated Vector-Neuron updates (`vnGateBounded`), coupled with a strictly $\text{Sim}(N)$-invariant scalar stream.
@@ -20,16 +20,14 @@ Every geometric layer operates on anonymous multi-channel point clouds $X \in \m
    - **Spatial reference frame vs. learned concepts:** Following §§20–21 of the paper, *only* the spatial coordinate axes $Q(E) \in \mathbb{R}^{N \times N}$ are perpendicularized via Modified Gram–Schmidt over zero-sum contrasts of the existing anonymous vocabulary points $E$.
    - Task and semantic concepts (`token_emb`, the paired bipolar role axes `w_role_pairs`) are **completely unconstrained**—independent concepts (soup vs. forests) freely discover near-perpendicular angles from data, while correlated concepts (soup vs. stew) freely learn their true acute tilt.
    - Relative to $(Q(E), \sigma_{\text{coord}}(E), \mu_{\text{vocab}}(E))$, the Observer measures exact $\text{Sim}(N)$-invariant relational coordinates $\langle x - \mu, q_m \rangle / \sigma$ and places predicted next-token points across the full $\mathbb{R}^{C \times N}$ metric space (`spatialFrameReadout`).
-4. **Axiom Energy & Order Relaxation (`src/aro/observer.py`, §§16–18):**
-   - §17 Non-Coincidence energy (`non_coincidence_energy`) and a bipolar ordering energy whose gradient relaxation (`relax_bipolar_ordering`) detects global ordering contradictions (`aro check-order`).
-5. **Weight-Tied Euclidean Nearest-Point Readout (`src/aro/models/aro_lm.py`, §§2, 22–23):**
+4. **Weight-Tied Euclidean Nearest-Point Readout (`src/aro/models/aro_lm.py`, §§2, 22–23):**
    - Predicts the geometric position of the next concept point and scores every vocabulary token by scale-normalized negative squared Euclidean distance (`squaredMetricReadout`), making the entire end-to-end language model distribution strictly $\text{Sim}(N)$-invariant.
 
 ---
 
 ## Formal Verification (Lean 4)
 
-Every mathematical component implemented in PyTorch is formally verified with **0 errors, 0 warnings, and 0 `sorry`s** in [`lean/AxiomaticAI.lean`](lean/AxiomaticAI.lean) (Lean `v4.36.0` + Mathlib, Parts 1–11, ~1,980 lines):
+Every mathematical component implemented in PyTorch is formally verified with **0 errors, 0 warnings, and 0 `sorry`s** in [`lean/AxiomaticAI.lean`](lean/AxiomaticAI.lean) (Lean `v4.36.0` + Mathlib):
 
 - **Parts 1–4:** Metric-Gap Attention symmetry, triangle inequality, space-time product metric triangle inequality, pure gap-dependence of softmax, exact $\text{Sim}(E)$-equivariance of arbitrary-depth `aroStack`, exact **§23 Roundness Bisector Unbiasedness** (`aroStack_bisector_unbiased`), **§22 Flatness Distance-Ratio Scale Invariance**, exact bipolar reversibility (`bipolar_reversal_exact`), transitivity, directed-cycle impossibility, perpendicular vs. tilted axis interference, and betweenness energy soundness.
 - **Part 5:** Bounded norm ratio, `vnGateBounded`, and dual-stream geometric invariants (`geomRelNorm`, `geomAdjCos`) under $\text{Sim}(E)$.
@@ -45,7 +43,7 @@ Every mathematical component implemented in PyTorch is formally verified with **
 
 ### Track 1: Controlled Axiom Stress-Test Suite (ARO-R v0.2 vs. Matched Transformer)
 
-Saved in [`results/benchmark_results.json`](results/benchmark_results.json) and visualized in [`results/track1_benchmarks.svg`](results/track1_benchmarks.svg):
+Saved in [`results/benchmark_results.json`](../../results/benchmark_results.json) and visualized in [`results/track1_benchmarks.svg`](../../results/track1_benchmarks.svg):
 
 | Benchmark | Dimension | ARO-R v0.2 (Free Concept Angles) | Baseline (Transformer / Bilinear / MLP) |
 | --- | :---: | --- | --- |
@@ -59,7 +57,7 @@ Saved in [`results/benchmark_results.json`](results/benchmark_results.json) and 
 
 ### Track 2: Real Natural-Language Modeling on TinyStories (ARO-LM v0.4 vs. Matched GPT)
 
-Trained on **6.14M tokens** (`1,500` steps, `batch_size=32`, `seq_len=128`, 4,096 BPE vocab from 80 MB TinyStories train / 4 MB val) using AVX-512 BF16 + `torch.compile`. Results saved in [`results/aro_lm_summary.json`](results/aro_lm_summary.json), [`results/gpt_lm_summary.json`](results/gpt_lm_summary.json), [`results/track2b_reasoning.json`](results/track2b_reasoning.json), [`results/aro_observation_report.txt`](results/aro_observation_report.txt), and [`results/track2_lm_curves.svg`](results/track2_lm_curves.svg):
+Trained on **6.14M tokens** (`1,500` steps, `batch_size=32`, `seq_len=128`, 4,096 BPE vocab from 80 MB TinyStories train / 4 MB val) using AVX-512 BF16 + `torch.compile`. Results saved in [`results/aro_lm_summary.json`](../../results/aro_lm_summary.json), [`results/gpt_lm_summary.json`](../../results/gpt_lm_summary.json), [`results/track2b_reasoning.json`](../../results/track2b_reasoning.json), [`results/aro_observation_report.txt`](../../results/aro_observation_report.txt), and [`results/track2_lm_curves.svg`](../../results/track2_lm_curves.svg):
 
 | Metric | ARO-LM v0.1 | ARO-LM v0.2 | ARO-LM v0.3 | **ARO-LM v0.4 (Full Cap.)** | Matched GPT (RoPE + SwiGLU) |
 | --- | --- | --- | --- | --- | --- |
@@ -73,7 +71,7 @@ Trained on **6.14M tokens** (`1,500` steps, `batch_size=32`, `seq_len=128`, 4,09
 
 ### Track 2B: Observable Natural-Language Reasoning & Length Extrapolation (evaluator removed after `69aaffc`)
 
-Evaluating the trained `L = 128` checkpoints head-to-head with baked-in per-item geometric observation reports for **both right and wrong answers** (`top_k = 5`, full traces saved in [`results/track2b_reasoning.json`](results/track2b_reasoning.json) and [`results/aro_observation_report.txt`](results/aro_observation_report.txt)):
+Evaluating the trained `L = 128` checkpoints head-to-head with baked-in per-item geometric observation reports for **both right and wrong answers** (`top_k = 5`, full traces saved in [`results/track2b_reasoning.json`](../../results/track2b_reasoning.json) and [`results/aro_observation_report.txt`](../../results/aro_observation_report.txt)):
 
 | Evaluation | **ARO-LM v0.4 (`5.88M`)** | Matched GPT (`5.93M`) |
 | --- | --- | --- |
@@ -108,10 +106,7 @@ Concept Triangles in R^8 x 24ch (normalized by vocab RMS scale):
 
 ### Mixed-precision training on H100 and H200
 
-Keep the model in FP32 with `projection_precision="fp32"`. For the pure
-algebraic stack, select algebraic attention and gates, separate scalar Q/K,
-the rational subquadratic time ruler, rational SiLU and algebraic gap readout.
-Use the training context around optimizer construction, compilation, capture
+Keep the model in FP32. Use the training context around optimizer construction, compilation, capture
 and updates. The example assumes an initialized CUDA model and CUDA batches.
 
 ```python
@@ -129,89 +124,24 @@ with fast_hopper_mode():
 ```
 
 Use `optimizer_mode="adamw"` for native fused CUDA AdamW. The context changes
-process-wide TF32 and compiler settings, then restores them on exit. Run strict
+process-wide BF16-reduction and compiler settings, then restores them on exit. Run strict
 Sim(N) checks outside this context with highest precision enabled and the
 model in evaluation mode. BF16 coordinate rounding can change log probabilities
 under rotation. Rebuild captured graphs when switching precision.
 
-### Packed pretraining with a local tokenizer
-
-Pass an iterable of document strings and a local Hugging Face `tokenizer.json`
-to the packer. It disables padding, truncation and automatic special-token
-insertion. Set `eod_marker` to the separator in your vocabulary if it differs
-from `<|endoftext|>`. The packer rejects an embedded separator.
-
-```python
-from pathlib import Path
-
-from aro.data.scaling_corpus import PackedCorpusConfig, pack_document_corpus
-
-manifest = pack_document_corpus(documents, PackedCorpusConfig(
-    output_dir=Path("data/packed"), corpus_name="packed",
-    tokenizer_path=Path("data/smollm2/tokenizer.json"), seq_len=2048,
-))
-model_cfg.update(
-    vocab_size=manifest.vocab_size, eod_token_id=manifest.eod_token_id,
-    max_seq_len=2048, readout_mode="alg_gap",
-)
-```
-
-Use this configuration with the flat ARO model and set the training job's
-`seq_len` to 2048. The manifest records the highest token ID plus one, including
-added tokens. The loader reads uint16 through ID 65,535 and uint32 above it.
-Old manifests default to uint16.
+### Packed documents
 
 `eod_token_id=None` keeps ordinary causal behavior. With isolation enabled,
 the separator occupies its own segment and predicts the next document's
-first token. The first content token starts a fresh prefix. The flat stack
-supports optional unordered witness memory. Recursive and stateful witness
-configurations reject isolation, and generation bypasses the static cache.
+first token. The first content token starts a fresh prefix.
 
 Use `model.forward_loss` for bounded-memory training. For V > 4,096 in
 Stage 2b, the algebraic loss computes first derivatives panel by panel.
-The Hopper path uses TF32x3 products and FP32 accumulators. Full probability
+The Hopper path uses BF16 products and FP32 accumulators. Full probability
 and log-probability APIs still return all vocabulary entries, so use small
 evaluation batches for those APIs.
 
-### 1. Interactive CLI & Workspace Inspector
+### Quality gates
 
-```bash
-# Generate text from the trained 5.8M ARO-LM checkpoint
-.venv/bin/aro-cli generate \
-  --checkpoint checkpoints/aro_lm.pt \
-  --tokenizer data/tokenizer.json \
-  --prompt "Once upon a time, a little girl named Lily" \
-  --max-tokens 48
-
-# Inspect live Euclidean workspace distances, gaps, and Non-Coincidence energy
-.venv/bin/aro-cli inspect \
-  --checkpoint checkpoints/aro_lm.pt \
-  --tokenizer data/tokenizer.json \
-  --prompt "Once upon a time, a little girl named Lily"
-
-# Measure any concept triangle (A, B, C) in the trained R^8 Euclidean space
-.venv/bin/aro-cli triangle \
-  --checkpoint checkpoints/aro_lm.pt \
-  --tokenizer data/tokenizer.json \
-  --a " mom" --b " dad" --c " tree"
-
-# Run the Observer consistency relaxer to infer transitive order or detect cycles
-.venv/bin/aro-cli check-order --edges "Alice<Bob,Bob<Carol,Carol<Dave" --dim 12
-.venv/bin/aro-cli check-order --edges "Alice<Bob,Bob<Zed,Zed<Alice" --dim 12
-```
-
-### 2. Quality Gates (Ruff, Basedpyright, 100% Branch Coverage, Lean 4)
-
-```bash
-# Maximally strict Ruff lint (ALL + preview + define2 rules)
-.venv/bin/ruff check src tests
-
-# Maximum-strictness basedpyright (typeCheckingMode = "all", Python 3.15)
-.venv/bin/basedpyright src tests
-
-# Pytest with 100% full statement & branch coverage enforcement
-.venv/bin/pytest --cov=aro --cov-branch --cov-report=term-missing
-
-# Formal Lean 4 verification
-cd lean && lake build
-```
+Build, lint, type-check, test and coverage commands are in [`AGENTS.md`](AGENTS.md#bazel). Check the Lean proofs with
+`cd src/aro/lean && lake build`.

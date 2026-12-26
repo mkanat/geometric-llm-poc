@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, cast
 
-from aro.data.chat_format import parse_assistant_turn_ids
 from aro.data.posttrain_sources import extract_terminal_math, strip_outer_math_delims
 
 if TYPE_CHECKING:
@@ -32,7 +31,7 @@ _MAX_COEFF_BITS = 256
 
 _COMMA_NUM_RE = re.compile(r"\d+(?:,\d+)+")
 _VALID_THOUSANDS_RE = re.compile(r"^\d{1,3}(?:,\d{3})+$")
-_TOKEN_RE = re.compile(r"\s*(?:(\d+(?:\.\d+)?)|([a-zA-Z])|([+\-*/^()]))")
+_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)|([a-zA-Z])|([+\-*/^()])")
 _SOLVED_INT_RE = re.compile(r"^[+-]?\d+$")
 _SOLVED_FRAC_RE = re.compile(r"^([+-]?\d+)\s*/\s*(\d+)$")
 
@@ -44,7 +43,6 @@ class RewardOutcome:
     passed: bool
     reward: float
     failure_reason: str | None = None
-    diagnostics: dict[str, bool] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -67,7 +65,7 @@ def _poly_clean(p: _Poly) -> _Poly:
 def _poly_add(a: _Poly, b: _Poly, sign: int = 1) -> _Poly:
     out = dict(a)
     for deg, coeff in b.items():
-        out[deg] = _check_coeff_bounds(out.get(deg, Fraction(0)) + sign * coeff)
+        out[deg] = out.get(deg, Fraction(0)) + sign * coeff
     return _poly_clean(out)
 
 
@@ -303,24 +301,23 @@ def _parse_single_poly(expr: str) -> tuple[str | None, _Poly]:
 def _check_required_answer_format(  # noqa: PLR0911, PLR0912
     extracted: str,
     answer_format: Literal["expression", "integer", "reduced_rational"],
-) -> tuple[tuple[str | None, _Poly] | None, str | None, tuple[int, int] | None, bool]:
-    """Validate required answer syntax, returning `(poly_val, syntax_err, raw_num_den, is_reduced)`."""
+) -> tuple[tuple[str | None, _Poly] | None, str | None, bool]:
+    """Validate required answer syntax, returning `(poly_val, syntax_err, is_reduced)`."""
     if answer_format == "expression":
-        return None, None, None, True
+        return None, None, True
     s = strip_outer_math_delims(extracted).rstrip(".")
     if any(tok in s for tok in ("$", "\\(", "\\)", "\\[", "\\]")):
-        return None, "invalid_embedded_math_delimiter", None, False
+        return None, "invalid_embedded_math_delimiter", False
     try:
         s = _strip_valid_thousands_commas(s)
     except ValueError as exc:
-        return None, str(exc), None, False
+        return None, str(exc), False
     if _SOLVED_INT_RE.match(s):
         if len(s.lstrip("+-")) > _MAX_INT_DIGITS:
-            return None, "integer_magnitude_exceeded", None, False
-        n_int = int(s)
-        return (None, _poly_clean({0: Fraction(n_int)})), None, (n_int, 1), True
+            return None, "integer_magnitude_exceeded", False
+        return (None, _poly_clean({0: Fraction(int(s))})), None, True
     if answer_format == "integer":
-        return None, "unsolved_integer_answer", None, False
+        return None, "unsolved_integer_answer", False
     # Rational: either `p/q` or `\\frac{p}{q}` (optional leading sign); check reduction after value equivalence.
     frac_s = s
     sign_prefix = ""
@@ -334,42 +331,41 @@ def _check_required_answer_format(  # noqa: PLR0911, PLR0912
             den_rest = rest[after_num:].lstrip()
             den_s, after_den = _extract_brace_group(den_rest, 0)
         except ValueError:
-            return None, "unsolved_rational_answer", None, False
+            return None, "unsolved_rational_answer", False
         if den_rest[after_den:].strip():
-            return None, "unsolved_rational_answer", None, False
+            return None, "unsolved_rational_answer", False
         num_s = sign_prefix + num_s.strip()
         den_s = den_s.strip()
         if not (_SOLVED_INT_RE.match(num_s) and _SOLVED_INT_RE.match(den_s)):
-            return None, "unsolved_rational_answer", None, False
+            return None, "unsolved_rational_answer", False
     else:
         m = _SOLVED_FRAC_RE.match(s)
         if m is None:
-            return None, "unsolved_rational_answer", None, False
+            return None, "unsolved_rational_answer", False
         num_s, den_s = m.group(1), m.group(2)
     if len(num_s.lstrip("+-")) > _MAX_INT_DIGITS or len(den_s.lstrip("+-")) > _MAX_INT_DIGITS:
-        return None, "integer_magnitude_exceeded", None, False
+        return None, "integer_magnitude_exceeded", False
     num_i = int(num_s)
     den_i = int(den_s)
     if den_i <= 0:
-        return None, "unsolved_rational_answer", None, False
+        return None, "unsolved_rational_answer", False
     is_reduced = den_i > 1 and math.gcd(abs(num_i), den_i) == 1
-    return (None, _poly_clean({0: Fraction(num_i, den_i)})), None, (num_i, den_i), is_reduced
+    return (None, _poly_clean({0: Fraction(num_i, den_i)})), None, is_reduced
 
 
-def verify_math(  # noqa: PLR0911, PLR0913, PLR0914
+def verify_math(  # noqa: PLR0911
     text: str,
     expected_answer: str,
     *,
     require_think: bool = False,
     valid_think: bool = False,
-    abs_tol: float | None = None,
     answer_format: Literal["expression", "integer", "reduced_rational"] = "expression",
 ) -> RewardOutcome:
     """Deterministically verify a terminal math answer via bounded exact rational/polynomial/set parsing."""
     extracted, err = extract_terminal_math(text)
     if err is not None or extracted is None:
         return RewardOutcome(passed=False, reward=0.0, failure_reason=err)
-    parsed_fmt, fmt_err, raw_nd, is_reduced = _check_required_answer_format(extracted, answer_format)
+    parsed_fmt, fmt_err, is_reduced = _check_required_answer_format(extracted, answer_format)
     if fmt_err is not None:
         return RewardOutcome(passed=False, reward=0.0, failure_reason=fmt_err)
     try:
@@ -384,40 +380,13 @@ def verify_math(  # noqa: PLR0911, PLR0913, PLR0914
     if got_kind != exp_kind:
         return RewardOutcome(passed=False, reward=0.0, failure_reason="answer_kind_mismatch")
 
-    matched = got_val == exp_val
-    if not matched and abs_tol is not None and got_kind == "poly":
-        g_var, g_poly = cast("tuple[str | None, _Poly]", got_val)
-        e_var, e_poly = cast("tuple[str | None, _Poly]", exp_val)
-        g_const = _poly_as_const(g_poly) if g_var is None else None
-        e_const = _poly_as_const(e_poly) if e_var is None else None
-        if g_const is not None and e_const is not None:
-            matched = math.isclose(float(g_const), float(e_const), rel_tol=0.0, abs_tol=abs_tol)
-
-    diags: dict[str, bool] | None = None
-    if answer_format == "reduced_rational" and got_kind == "poly":
-        _, e_poly_r = cast("tuple[str | None, _Poly]", exp_val)
-        e_const_r = _poly_as_const(e_poly_r)
-        exact_nd = (
-            raw_nd is not None
-            and e_const_r is not None
-            and raw_nd == (e_const_r.numerator, e_const_r.denominator)
-        )
-        diags = {
-            "value_correct": matched,
-            "reduced_form": is_reduced,
-            "exact_num_den": exact_nd,
-            "final_correct": matched and is_reduced,
-        }
-    if not matched:
-        return RewardOutcome(passed=False, reward=0.0, failure_reason="wrong_answer", diagnostics=diags)
+    if got_val != exp_val:
+        return RewardOutcome(passed=False, reward=0.0, failure_reason="wrong_answer")
     if answer_format == "reduced_rational" and not is_reduced:
-        return RewardOutcome(
-            passed=False, reward=0.0, failure_reason="unreduced_rational_answer", diagnostics=diags
-        )
+        return RewardOutcome(passed=False, reward=0.0, failure_reason="unreduced_rational_answer")
     return RewardOutcome(
         passed=True,
         reward=(0.95 + (0.05 if valid_think else 0.0)) if require_think else 1.0,
-        diagnostics=diags,
     )
 
 
@@ -519,8 +488,7 @@ def _parse_unique_json_object(raw: str) -> dict[str, JsonValue] | None:
 
 
 def verify_tool_turn(  # noqa: PLR0911, PLR0912, PLR0913
-    generated_ids: Sequence[int],
-    byte_table: Sequence[bytes],
+    parsed: ParsedAssistantTurn,
     declared_tools: Sequence[ToolDeclaration],
     *,
     prior_call_ids: frozenset[str] | None = None,
@@ -528,11 +496,8 @@ def verify_tool_turn(  # noqa: PLR0911, PLR0912, PLR0913
     expected_final_json: Mapping[str, JsonValue] | None = None,
     required_transitions: Sequence[str] = (),
     completed_transitions: Sequence[str] = (),
-    parsed: ParsedAssistantTurn | None = None,
 ) -> RewardOutcome:
-    """Strictly verify one generated assistant tool or terminal turn from exact integer IDs."""
-    if parsed is None:
-        parsed = parse_assistant_turn_ids(generated_ids, byte_table)
+    """Strictly verify one parsed assistant tool or terminal turn."""
     if parsed.stop_reason != "im_end":
         return RewardOutcome(passed=False, reward=0.0, failure_reason=f"bad_stop:{parsed.stop_reason}")
 

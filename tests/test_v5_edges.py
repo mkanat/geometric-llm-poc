@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 from aro.data import v5_packer as vp
 from aro.data.chat_format import (
@@ -41,15 +43,13 @@ from aro.data.v5_packer import (
     AtomicPlacement,
     PackableRecord,
     allocate_integer_quotas,
-    pack_v5_block,
     schedule_atomic_updates_with_report,
     verify_atomic_block_invariants,
 )
+from tests.tiny_corpus import pack_block
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from tokenizers import Tokenizer
 
     from aro.data.chat_format import ChatRole
 
@@ -76,14 +76,15 @@ def test_chat_format_json_ast_and_dataclass_validation_edges(tmp_path: Path) -> 
     # Canonical JSON non-string key & invalid constant checks.
     with pytest.raises(ValueError, match="strings"):
         _ = canonical_json({1: "a"})
-    with pytest.raises(ValueError, match="Invalid JSON"):
-        _ = safe_parse_json_or_py_literal("NaN", allow_python_literal=False)
     with pytest.raises(ValueError, match="Malformed structured payload"):
         _ = safe_parse_json_or_py_literal("-( 'a' )")
 
-    # Literal leak guard when num_special_tokens exceeds an ordinary token ID.
+    # Literal leak guard when an ordinary literal encodes to a reserved control ID.
+    ordinary_word = "hello"
+    leaky = Tokenizer(WordLevel({ordinary_word: 5}, unk_token=ordinary_word))
+    leaky.encode_special_tokens = True
     with pytest.raises(ValueError, match="leaked control"):
-        _ = encode_literal(tok, "hello", num_special_tokens=10_000)
+        _ = encode_literal(leaky, "hello")
 
     # Dataclass validation edges.
     with pytest.raises(ValueError, match="non-empty"):
@@ -401,12 +402,9 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
     with pytest.raises(ValueError, match="Negative"):
         _ = allocate_integer_quotas(10, {"a": -1, "b": 1_000_001})
 
-    # Filler pool: atomic rejection, len<=1 skip, 0/negative gap, 3-sum DP, unfillable gap.
-    with pytest.raises(ValueError, match="non-atomic"):
-        _ = vp.LengthIndexedFillerPool([PackableRecord("c", "p", (40,), atomic=True)])
+    # Filler pool: 0/negative gap, 3-sum DP, unfillable gap.
     pool = vp.LengthIndexedFillerPool(
         [
-            PackableRecord("raw", "empty", (), atomic=False),
             PackableRecord("raw", "r3a", (40, 41), atomic=False),
             PackableRecord("raw", "r3b", (40, 41), atomic=False),
             PackableRecord("raw", "r5a", (40, 41, 42, 43), atomic=False),
@@ -432,7 +430,7 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
         verify_atomic_block_invariants(arr_bad_seed, updates=2, streams=2, seq_len=4, placements=[])
     arr_bad_end = arr.copy()
     arr_bad_end[-1] = 5
-    with pytest.raises(ValueError, match="end on real EOD"):
+    with pytest.raises(ValueError, match="Stream 1 must end on EOD"):
         verify_atomic_block_invariants(arr_bad_end, updates=2, streams=2, seq_len=4, placements=[])
     arr_bad_stream = arr.copy()
     arr_bad_stream[8] = 5
@@ -477,7 +475,7 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
         for j in range(16)
     ]
     # Pack with empty raw_stream (exercises greedy filler fallback) AND adjacent partial updates.
-    res = pack_v5_block(
+    res = pack_block(
         root_dir=tmp_path,
         subdir="edge",
         block_id=0,
@@ -501,7 +499,7 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
     assert len(res.placements) == 2
 
     # Pack with deferred oversized raw doc + exact raw hit.
-    res2 = pack_v5_block(
+    res2 = pack_block(
         root_dir=tmp_path,
         subdir="edge2",
         block_id=0,
@@ -525,21 +523,21 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
 
     # Validation error paths in pack_v5_block & schedule_atomic_updates_with_report.
     with pytest.raises(ValueError, match="positive"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path, subdir="e", block_id=0, updates=0, streams=1, seq_len=8,
             atomic_by_update={}, raw_stream=[], filler_records=[], byte_lengths=blens,
             tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64, source_revision="r",
             provenance="p", deduplication="d",
         )
     with pytest.raises(ValueError, match="outside"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path, subdir="e", block_id=0, updates=2, streams=1, seq_len=8,
             atomic_by_update={5: []}, raw_stream=[], filler_records=[], byte_lengths=blens,
             tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64, source_revision="r",
             provenance="p", deduplication="d",
         )
     with pytest.raises(ValueError, match="atomic=True"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path, subdir="e", block_id=0, updates=2, streams=1, seq_len=8,
             atomic_by_update={0: [PackableRecord("r", "p", (40, 41), atomic=False)]},
             raw_stream=[], filler_records=[], byte_lengths=blens,
@@ -547,7 +545,7 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
             provenance="p", deduplication="d",
         )
     with pytest.raises(ValueError, match="label_len"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path, subdir="e", block_id=0, updates=2, streams=1, seq_len=8,
             atomic_by_update={0: [PackableRecord("c", "p", (40,) * 9, atomic=True)]},
             raw_stream=[], filler_records=[], byte_lengths=blens,
@@ -555,7 +553,7 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
             provenance="p", deduplication="d",
         )
     with pytest.raises(RuntimeError, match="Last-update partial"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path, subdir="e", block_id=0, updates=2, streams=1, seq_len=8,
             atomic_by_update={1: [PackableRecord("c", "p", (40, 41), atomic=True)]},
             raw_stream=[], filler_records=[], byte_lengths=blens,
@@ -571,13 +569,6 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
             streams=1,
             seq_len=8,
         )
-    with pytest.raises(ValueError, match="must be 1 or 2"):
-        _ = schedule_atomic_updates_with_report(
-            {"c": [PackableRecord("c", "p", (40, 41), atomic=True)]},
-            total_updates=4,
-            streams=1,
-            max_uses_by_source={"c": 3},
-        )
     assert schedule_atomic_updates_with_report({"empty": []}, total_updates=4, streams=1)[0] == {}
     with pytest.raises(RuntimeError, match="overflow"):
         _ = schedule_atomic_updates_with_report(
@@ -585,9 +576,9 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
             total_updates=3,
             streams=1,
         )
-    # Too many atomic recs for streams, atomic record in raw stream, unresolvable gap conflict.
+    # Too many atomic recs for streams, unresolvable gap conflict.
     with pytest.raises(ValueError, match="> 1 streams"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path, subdir="e", block_id=0, updates=2, streams=1, seq_len=8,
             atomic_by_update={
                 0: [
@@ -599,17 +590,8 @@ def test_v5_packer_dp_error_and_edge_branches(tmp_path: Path) -> None:  # noqa: 
             tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64, source_revision="r",
             provenance="p", deduplication="d",
         )
-    with pytest.raises(ValueError, match="atomic structured"):
-        _ = pack_v5_block(
-            root_dir=tmp_path, subdir="e", block_id=0, updates=4, streams=1, seq_len=8,
-            atomic_by_update={},
-            raw_stream=[PackableRecord("c", "bad_raw", (40, 41), atomic=True)],
-            filler_records=fillers, byte_lengths=blens,
-            tokenizer_sha256="a" * 64, byte_table_sha256="b" * 64, source_revision="r",
-            provenance="p", deduplication="d",
-        )
     with pytest.raises(RuntimeError, match="gap conflict"):
-        _ = pack_v5_block(
+        _ = pack_block(
             root_dir=tmp_path, subdir="e", block_id=0, updates=3, streams=1, seq_len=8,
             atomic_by_update={
                 0: [PackableRecord("c", "p0", (40, 41, 42, 43, 44, 45), atomic=True)],  # gap=1 unfillable

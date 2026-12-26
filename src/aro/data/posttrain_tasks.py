@@ -103,9 +103,7 @@ def _pow10(exp: int) -> int:
 
 
 def _is_pow10(n: int) -> bool:
-    """Return True iff `n` is a positive integer power of ten (`1, 10, 100, ...`)."""
-    if n <= 0:
-        return False
+    """Return True iff positive `n` is a power of ten (`1, 10, 100, ...`)."""
     s = str(n)
     return s[0] == "1" and all(ch == "0" for ch in s[1:])
 
@@ -265,8 +263,6 @@ def render_mul_steps(a: int, b: int) -> str:
 
 def render_div_steps(dividend: int, divisor: int) -> str:
     """Render signed/unsigned base-10 long division showing quotient, remainder, and check equation."""
-    if divisor == 0:
-        raise ValueError("divisor must be nonzero")
     if dividend == 0:
         return f"0 / {_fmt_rhs(divisor)} = 0 (check: {divisor} * 0 + 0 = 0)"
     ua, ub = abs(dividend), abs(divisor)
@@ -298,31 +294,20 @@ def render_div_steps(dividend: int, divisor: int) -> str:
 
 
 def render_gcd_steps(a: int, b: int) -> str:
-    """Render Euclidean-algorithm remainder steps until 0."""
-    x, y = abs(a), abs(b)
-    if x == 0 or y == 0:
-        return f"gcd({x}, {y}) = {x or y}"
-    hi, lo = (x, y) if x >= y else (y, x)
+    """Render Euclidean-algorithm remainder steps until 0 for positive `a` and `b`."""
+    hi, lo = (a, b) if a >= b else (b, a)
     steps: list[str] = []
     while lo > 0:
         q, rem = divmod(hi, lo)
         steps.append(f"{hi} = {lo} * {q} + {rem}")
         hi, lo = lo, rem
-    return f"Euclidean: {'; '.join(steps)} -> gcd({x}, {y}) = {hi}"
+    return f"Euclidean: {'; '.join(steps)} -> gcd({a}, {b}) = {hi}"
 
 
 def render_reduce_fraction_steps(num: int, den: int) -> str:
-    """Render Euclidean GCD and exact division steps to reduce `num/den` to lowest terms."""
-    if den == 0:
-        raise ValueError("denominator must be nonzero")
-    if den < 0:
-        num, den = -num, -den
-    if num == 0:
-        return f"0/{den} = 0"
-    if den == 1:
-        return f"{num}/1 = {num}"
-    g = math.gcd(abs(num), den)
-    lines: list[str] = [render_gcd_steps(abs(num), den)]
+    """Render Euclidean GCD and exact division steps to reduce positive `num/den` to lowest terms."""
+    g = math.gcd(num, den)
+    lines: list[str] = [render_gcd_steps(num, den)]
     if g == 1:
         lines.append(f"{num}/{den} is already reduced.")
     else:
@@ -502,7 +487,7 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
             a = rng.randint(a_lo, a_hi)
             x = rng.randint(x_lo, x_hi)
             b = rng.randint(b_lo, b_hi)
-            g_lin = math.gcd(a, abs(b))
+            g_lin = math.gcd(a, b)
             canon = f"math3:{a // g_lin}:{b // g_lin}:{x}"
             if _split_bucket(canon) == split:
                 break
@@ -547,9 +532,6 @@ def make_math(  # noqa: PLR0912, PLR0914, PLR0915
         max_new_tokens=640 if level == 2 else 384,
         reference_conversation=ChatConversation(turns=(user_turn, asst_turn)),
     )
-
-
-_PRIMITIVE_MATH_OPS: tuple[PrimitiveMathOp, ...] = ("mul", "add_sub", "div_reduce", "compare")
 
 
 def _sample_primitive_mul(rng: random.Random) -> tuple[str, str, str, str]:
@@ -709,14 +691,11 @@ def _sample_primitive_compare(rng: random.Random) -> tuple[str, str, str, str]:
 def make_primitive_math(
     seed: int,
     *,
-    op: PrimitiveMathOp | None = None,
+    op: PrimitiveMathOp,
     split: TaskSplit = "train",
 ) -> Task:
     """Generate a split-partitioned primitive base-10 arithmetic task (`mul`, `add_sub`, `div_reduce`, `compare`)."""
-    if op is not None and op not in _PRIMITIVE_MATH_OPS:
-        raise ValueError(f"Unsupported primitive math op {op!r}; expected {_PRIMITIVE_MATH_OPS}")
-    rng = _rng_for(f"prim_math_{op or 'any'}_{split}", seed)
-    chosen_op: PrimitiveMathOp = _PRIMITIVE_MATH_OPS[rng.randrange(len(_PRIMITIVE_MATH_OPS))] if op is None else op
+    rng = _rng_for(f"prim_math_{op}_{split}", seed)
 
     prompt = ""
     trace = ""
@@ -724,13 +703,13 @@ def make_primitive_math(
     canon = ""
     answer_format: Literal["integer", "reduced_rational", "boolean"] = "integer"
     for _ in range(256):
-        if chosen_op == "mul":
+        if op == "mul":
             prompt, trace, answer_str, canon = _sample_primitive_mul(rng)
             answer_format = "integer"
-        elif chosen_op == "add_sub":
+        elif op == "add_sub":
             prompt, trace, answer_str, canon = _sample_primitive_add_sub(rng)
             answer_format = "integer"
-        elif chosen_op == "div_reduce":
+        elif op == "div_reduce":
             prompt, trace, answer_str, canon, answer_format = _sample_primitive_div_reduce(rng)
         else:
             prompt, trace, answer_str, canon = _sample_primitive_compare(rng)
@@ -740,13 +719,13 @@ def make_primitive_math(
 
     final_line = (
         f"The answer is \\boxed{{{answer_str}}}."
-        if chosen_op == "compare"
+        if op == "compare"
         else f"The result is \\boxed{{{answer_str}}}."
     )
     user_turn = ChatTurn(role="user", content=prompt)
     asst_turn = ChatTurn(role="assistant", content=f"{trace}\n{final_line}")
     return Task(
-        task_id=f"prim_math_{chosen_op}_{split}_{seed}",
+        task_id=f"prim_math_{op}_{split}_{seed}",
         group_id=canon,
         domain="math",
         prompt_turns=(user_turn,),
@@ -755,7 +734,7 @@ def make_primitive_math(
             "answer_format": answer_format,
             "canonical_key": canon,
             "math_kind": "primitive",
-            "primitive_op": chosen_op,
+            "primitive_op": op,
             "require_think": False,
         },
         max_new_tokens=384,
@@ -1587,10 +1566,7 @@ def make_code(  # noqa: PLR0912, PLR0914
     split: TaskSplit = "train",
 ) -> Task:
     """Generate a split-partitioned pure-function coding task with pretested non-equivalent mutation."""
-    lang = language.lower()
-    if lang not in _CODE_LANG_HEADERS:
-        raise ValueError(f"Unsupported code language {language!r}; expected {sorted(_CODE_LANG_HEADERS)}")
-    rng = _rng_for(f"code_{lang}_{split}", seed)
+    rng = _rng_for(f"code_{language}_{split}", seed)
     canon = ""
     golden = ""
     wrong = ""
@@ -1608,34 +1584,34 @@ def make_code(  # noqa: PLR0912, PLR0914
             continue
         if variant == 4 and k - aux == 0:
             continue
-        if variant == 5 and (k == 0 or k % aux == 0):
+        if variant == 5 and k % aux == 0:
             continue
         # Canonicalize equivalent integer predicates to inclusive integer bounds BEFORE split routing!
         lo_incl = k if flip_op else k + 1
         if variant in {0, 2}:
             hi_incl = (k + aux - 1) if flip_op else (k + aux)
-            canon = f"{lang}:v{variant}:{lo_incl}:{hi_incl}"
+            canon = f"{language}:v{variant}:{lo_incl}:{hi_incl}"
         else:
-            canon = f"{lang}:v{variant}:{lo_incl}:{aux}"
+            canon = f"{language}:v{variant}:{lo_incl}:{aux}"
         if _split_bucket(canon) != split:
             continue
         golden, wrong, prompt, raw_inputs, g_fn = _build_code_variant(
-            lang, variant, k, aux, flip_op, rng
+            language, variant, k, aux, flip_op, rng
         )
         cases = [{"args": [list(a)], "expected": g_fn(a)} for a in raw_inputs]
         break
-    if not cases:  # pragma: no cover - unreachable with 512 draws
-        raise RuntimeError(f"Failed to generate verified non-equivalent {lang} code task")
+    else:  # pragma: no cover - unreachable with 512 draws
+        raise RuntimeError(f"Failed to generate verified non-equivalent {language} code task")
 
     user_turn = ChatTurn(role="user", content=prompt)
-    asst_turn = ChatTurn(role="assistant", content=f"```{lang}\n{golden}```")
+    asst_turn = ChatTurn(role="assistant", content=f"```{language}\n{golden}```")
     return Task(
-        task_id=f"code_{lang}_{split}_{seed}",
-        group_id=f"code_{lang}_{split}_{seed}",
+        task_id=f"code_{language}_{split}_{seed}",
+        group_id=f"code_{language}_{split}_{seed}",
         domain="code",
         prompt_turns=(user_turn,),
         private_key={
-            "language": lang,
+            "language": language,
             "function_name": "solve",
             "cases": cases,
             "golden_solution": golden,
@@ -2120,15 +2096,9 @@ def make_tool_world(  # noqa: PLR0913, PLR0914
     )
 
 
-def _exec_single_tool(  # noqa: PLR0911
-    world: ToolWorldState,
-    call: ToolCall,
-    transitions: list[str],
-) -> JsonValue:
+def _exec_single_tool(world: ToolWorldState, call: ToolCall, transitions: list[str]) -> JsonValue:
+    """Answer one call already checked against `expected_next_call`."""
     if call.name == "lookup_inventory":
-        sku = call.arguments.get("sku")
-        if sku != world.sku:
-            return {"error": f"unknown sku {sku!r}"}
         transitions.append("lookup_inventory")
         resp: dict[str, JsonValue] = {
             "sku": world.sku,
@@ -2141,7 +2111,7 @@ def _exec_single_tool(  # noqa: PLR0911
             resp["fallback_chain"] = [world.primary_warehouse, *world.offline_warehouses, world.backup_warehouse]
         return resp
     if call.name == "check_warehouse":
-        wh = call.arguments.get("warehouse")
+        wh = call.arguments["warehouse"]
         if wh == world.primary_warehouse:
             transitions.append("check_warehouse_primary")
             nxt = world.offline_warehouses[0] if world.offline_warehouses else world.backup_warehouse
@@ -2155,56 +2125,37 @@ def _exec_single_tool(  # noqa: PLR0911
                     else world.backup_warehouse
                 )
                 return {"warehouse": wh, "status": "offline", "error": "warehouse_capacity", "next_fallback": nxt}
-        if wh == world.backup_warehouse:
-            transitions.append("check_warehouse_backup")
-            return {"warehouse": wh, "status": "online", "handling_fee": world.backup_handling_fee}
-        return {"error": f"unknown warehouse {wh!r}"}
+        transitions.append("check_warehouse_backup")
+        return {"warehouse": wh, "status": "online", "handling_fee": world.backup_handling_fee}
     if call.name == "check_tariff":
-        sku = call.arguments.get("sku")
-        wh = call.arguments.get("warehouse")
-        if sku != world.sku or wh != world.backup_warehouse:
-            return {"error": f"invalid tariff lookup sku={sku!r} warehouse={wh!r}"}
         transitions.append("check_tariff")
-        return {"sku": sku, "warehouse": wh, "tariff_fee": world.tariff_fee}
+        return {"sku": world.sku, "warehouse": world.backup_warehouse, "tariff_fee": world.tariff_fee}
     if call.name == "quote_shipment":
-        wh = call.arguments.get("warehouse")
-        qty = call.arguments.get("quantity")
-        if wh != world.backup_warehouse:
-            return {"error": f"warehouse {wh!r} unavailable for shipment"}
-        if isinstance(qty, bool) or not isinstance(qty, int) or qty != world.quantity:
-            return {"error": f"invalid quantity {qty!r}"}
         transitions.append("quote_shipment")
         return {
-            "warehouse": wh,
-            "quantity": qty,
-            "shipping_cost": qty * world.shipping_per_unit,
+            "warehouse": world.backup_warehouse,
+            "quantity": world.quantity,
+            "shipping_cost": world.quantity * world.shipping_per_unit,
             "handling_fee": world.backup_handling_fee,
         }
-    if call.name == "verify_carrier":
-        wh = call.arguments.get("warehouse")
-        qty = call.arguments.get("quantity")
-        if wh != world.backup_warehouse:
-            return {"error": f"carrier unavailable for warehouse {wh!r}"}
-        if isinstance(qty, bool) or not isinstance(qty, int) or qty != world.quantity:
-            return {"error": f"invalid quantity {qty!r}"}
-        transitions.append("verify_carrier")
-        return {"warehouse": wh, "quantity": qty, "carrier_status": "available", "carrier_fee": world.carrier_fee}
-    return {"error": f"undeclared tool {call.name!r}"}
+    transitions.append("verify_carrier")
+    return {
+        "warehouse": world.backup_warehouse,
+        "quantity": world.quantity,
+        "carrier_status": "available",
+        "carrier_fee": world.carrier_fee,
+    }
 
 
 def advance(
     world: ToolWorldState,
     calls: Sequence[ToolCall],
 ) -> tuple[ToolWorldState, ChatTurn]:
-    """Execute typed local tool calls in order, binding responses to exact call IDs."""
-    if not calls:
-        raise ValueError("advance requires at least one ToolCall")
+    """Execute expected tool calls with unused IDs in order, binding responses to exact call IDs."""
     transitions = list(world.transitions_done)
     used_ids = set(world.used_call_ids)
     responses: list[ToolResponse] = []
     for call in calls:
-        if call.id in used_ids:
-            raise ValueError(f"Reused tool call id {call.id!r}")
         used_ids.add(call.id)
         payload = _exec_single_tool(world, call, transitions)
         responses.append(ToolResponse(id=call.id, name=call.name, content=payload))
@@ -2820,11 +2771,10 @@ def make_compositional_chat(seed: int, *, split: TaskSplit = "train") -> Task:  
             ("Zone", region, region),
             ("Status", req_word, req_word),
         ]
-        n_items = 4
-        chosen_kv = kv_rows[:n_items]
-        keys = [k for k, _, _ in chosen_kv]
-        vals = [v for _, v, _ in chosen_kv]
-        kv_expected_facts = {k: fact for k, _, fact in chosen_kv}
+        n_items = len(kv_rows)
+        keys = [k for k, _, _ in kv_rows]
+        vals = [v for _, v, _ in kv_rows]
+        kv_expected_facts = {k: fact for k, _, fact in kv_rows}
         golden = "\n".join(_format_list_lines("kv", vals, kv_keys=keys))
         keys_str = ", ".join(f"`{k}: `" for k in keys)
         prompt_text = (
@@ -3670,14 +3620,6 @@ def make_format_only_chat(seed: int, *, split: TaskSplit = "train") -> Task:  # 
 # Self-verified Instruction-Following generator (6 IFEval-compatible buckets)
 # ---------------------------------------------------------------------------
 
-_VERIFIED_IF_CATEGORIES: tuple[VerifiedIFCategory, ...] = (
-    "combo",
-    "paragraphs",
-    "keywords_case",
-    "placeholders_lists",
-    "lengths",
-    "format_endings",
-)
 _IF_FORBIDDEN_POOL: tuple[str, ...] = (
     "obsolete",
     "luxury",
@@ -5285,24 +5227,21 @@ def _maybe_append_if_combos(  # noqa: PLR0912, PLR0913, PLR0917
     allow_highlights: bool = False,
 ) -> str:
     """Attach 1-2 compatible secondary constraints safely (text mutations before observational counts)."""
-    existing_ids = {iid for iid, _ in checks}
     pool: list[str] = []
-    if allow_no_comma and "punctuation:no_comma" not in existing_ids:
+    if allow_no_comma:
         pool.append("no_comma")
-    if allow_highlights and "detectable_format:number_highlighted_sections" not in existing_ids:
+    if allow_highlights:
         pool.append("highlights")
-    if allow_forb and "keywords:forbidden_words" not in existing_ids:
+    if allow_forb:
         pool.append("forb")
-    if allow_exist and "keywords:existence" not in existing_ids:
+    if allow_exist:
         pool.append("exist")
-    if allow_word_bound and "length_constraints:number_words" not in existing_ids:
+    if allow_word_bound:
         pool.append("words")
-    if allow_sent_bound and "length_constraints:number_sentences" not in existing_ids:
+    if allow_sent_bound:
         pool.append("sents")
-    if allow_letter_freq and "keywords:letter_frequency" not in existing_ids:
+    if allow_letter_freq:
         pool.append("letter")
-    if not pool:
-        return response
 
     n_extra = min(len(pool), rng.choice((1, 1, 2)))
     chosen = rng.sample(pool, n_extra)
@@ -5734,16 +5673,15 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
             if use_bullets:
                 b_mark = rng.choice(("* ", "- "))
                 intro = f"Reusable checklist for the {topic.noun_phrase} at {ctx.org} ({ctx.city}):"
+                n_bul = len(chosen_ph)
                 if extra_sents:
                     # Pair placeholder bullets with concise same-topic guidance sentences per bullet so exact bullet count matches!
-                    n_bul = len(chosen_ph)
                     per_b = max(1, len(extra_sents) // n_bul)
                     body_lines = [
                         f"{b_mark}{chosen_ph[i]} {' '.join(extra_sents[i * per_b : (i + 1) * per_b])}".strip()
                         for i in range(n_bul)
                     ]
                 else:
-                    n_bul = len(chosen_ph)
                     body_lines = [f"{b_mark}{line}" for line in chosen_ph]
                 response = "\n".join([intro, *body_lines])
                 instructions.append(
@@ -5814,19 +5752,18 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
                 sents = sents[1:]
             for i in range(n_bul):
                 seg = " ".join(sents[i * chunk : (i + 1) * chunk])
-                if use_ph and i < len(ph_rows):
+                if use_ph:
                     body_lines.append(f"{b_mark}{ph_rows[i]} {seg}".strip())
                 else:
                     body_lines.append(f"{b_mark}{seg}".strip())
             response = "\n".join([intro, *body_lines])
             if use_ph:
-                n_ph_req = min(n_bul, len(ph_rows))
                 instructions.append(
                     f"{opening} Organize the guide into exactly {n_bul} markdown bullet points starting with "
-                    + f"`{b_mark}` and include at least {n_ph_req} bracketed placeholders."
+                    + f"`{b_mark}` and include at least {n_bul} bracketed placeholders."
                 )
                 checks.append(("detectable_format:number_bullet_lists", {"num_bullets": n_bul}))
-                checks.append(("detectable_content:number_placeholders", {"num_placeholders": n_ph_req}))
+                checks.append(("detectable_content:number_placeholders", {"num_placeholders": n_bul}))
             else:
                 instructions.append(
                     f"{opening} Organize the guide into exactly {n_bul} detailed markdown bullet points starting with `{b_mark}`."
@@ -6059,29 +5996,11 @@ def _build_verified_if_sample(  # noqa: PLR0912, PLR0914, PLR0915
 def make_verified_if(
     seed: int,
     *,
-    category: VerifiedIFCategory | None = None,
+    category: VerifiedIFCategory,
     split: TaskSplit = "train",
 ) -> Task:
     """Generate a split-partitioned, self-verified IFEval-compatible chat task with zero hidden think blocks."""
-    if category is not None and category not in _VERIFIED_IF_CATEGORIES:
-        raise ValueError(f"Unsupported verified IF category {category!r}; expected {_VERIFIED_IF_CATEGORIES}")
-    rng = _rng_for(f"verified_if_{category or 'any'}_{split}", seed)
-    if category is None:
-        roll = rng.randrange(100)
-        if roll < 20:
-            chosen_cat: VerifiedIFCategory = "combo"
-        elif roll < 40:
-            chosen_cat = "paragraphs"
-        elif roll < 60:
-            chosen_cat = "keywords_case"
-        elif roll < 75:
-            chosen_cat = "placeholders_lists"
-        elif roll < 90:
-            chosen_cat = "lengths"
-        else:
-            chosen_cat = "format_endings"
-    else:
-        chosen_cat = category
+    rng = _rng_for(f"verified_if_{category}_{split}", seed)
 
     prompt = ""
     response = ""
@@ -6090,7 +6009,7 @@ def make_verified_if(
     max_toks = 512
     topic_id = ""
     for _ in range(256):
-        prompt, response, checks, canon, max_toks, topic_id = _build_verified_if_sample(chosen_cat, rng)
+        prompt, response, checks, canon, max_toks, topic_id = _build_verified_if_sample(category, rng)
         if _split_bucket(canon) == split:
             break
     else:
@@ -6104,12 +6023,12 @@ def make_verified_if(
     asst_turn = ChatTurn(role="assistant", content=response)
     ifeval_checks: list[JsonValue] = [[iid, kw] for iid, kw in checks]
     return Task(
-        task_id=f"verified_if_{chosen_cat}_{split}_{seed}",
+        task_id=f"verified_if_{category}_{split}_{seed}",
         group_id=canon,
         domain="chat",
         prompt_turns=(user_turn,),
         private_key={
-            "category": chosen_cat,
+            "category": category,
             "topic_id": topic_id,
             "ifeval_checks": ifeval_checks,
             "canonical_key": canon,
@@ -8474,11 +8393,9 @@ def make_broad_code(
         )
         p_digest = hashlib.blake2b(prompt.encode("utf-8"), digest_size=8).hexdigest()
         canon = f"broad_code:{category}:{fn_name}:{p_digest}"
-        if _split_bucket(canon) != split:
-            cases = []
-            continue
-        break
-    if not cases:  # pragma: no cover - unreachable with 512 draws
+        if _split_bucket(canon) == split:
+            break
+    else:  # pragma: no cover - unreachable with 512 draws
         raise RuntimeError(f"Failed to generate broad Python code task for split={split!r}, seed={seed}")
 
     user_turn = ChatTurn(role="user", content=prompt)
@@ -8505,9 +8422,6 @@ def make_broad_code(
 # ---------------------------------------------------------------------------
 # Contract-driven Python Code generator (prose / HumanEval-docstring / MBPP-asserts)
 # ---------------------------------------------------------------------------
-
-_CONTRACT_CODE_STYLES: tuple[ContractCodeStyle, ...] = ("prose", "docstring", "examples")
-
 
 def _format_contract_prompt(  # noqa: PLR0913
     style: ContractCodeStyle,
@@ -9579,23 +9493,11 @@ def _build_contract_code_family_b(  # noqa: PLR0912, PLR0914, PLR0915
 def make_contract_code(  # noqa: PLR0914
     seed: int,
     *,
-    style: ContractCodeStyle | None = None,
+    style: ContractCodeStyle,
     split: TaskSplit = "train",
 ) -> Task:
-    """Generate a contract-driven Python coding task mixing prose (40%), HumanEval docstring (30%), and MBPP asserts (30%)."""
-    if style is not None and style not in _CONTRACT_CODE_STYLES:
-        raise ValueError(f"Unsupported contract code style {style!r}; expected {_CONTRACT_CODE_STYLES}")
-    rng = _rng_for(f"contract_code_{style or 'any'}_{split}", seed)
-    if style is None:
-        roll = rng.randrange(10)
-        if roll < 4:
-            chosen_style: ContractCodeStyle = "prose"
-        elif roll < 7:
-            chosen_style = "docstring"
-        else:
-            chosen_style = "examples"
-    else:
-        chosen_style = style
+    """Generate a contract-driven Python coding task as prose, a HumanEval docstring, or MBPP asserts."""
+    rng = _rng_for(f"contract_code_{style}_{split}", seed)
 
     family_name = ""
     fn_name = ""
@@ -9627,7 +9529,7 @@ def make_contract_code(  # noqa: PLR0914
         raise RuntimeError(f"No contract code example routed to {split} for seed={seed}")
 
     prompt = _format_contract_prompt(
-        chosen_style,
+        style,
         fn_name=fn_name,
         imports_src=imports_src,
         sig_args=sig_args,
@@ -9639,14 +9541,14 @@ def make_contract_code(  # noqa: PLR0914
     user_turn = ChatTurn(role="user", content=prompt)
     asst_turn = ChatTurn(role="assistant", content=f"```python\n{golden}```")
     return Task(
-        task_id=f"contract_code_{family_name}_{chosen_style}_{split}_{seed}",
+        task_id=f"contract_code_{family_name}_{style}_{split}_{seed}",
         group_id=canon,
         domain="code",
         prompt_turns=(user_turn,),
         private_key={
             "language": "python",
             "code_kind": "contract",
-            "style": chosen_style,
+            "style": style,
             "family": family_name,
             "function_name": fn_name,
             "cases": cases,
@@ -9784,7 +9686,7 @@ def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
         length = rng.randint(18, 30)
         alpha = "abcdefghijklmnopqrstuvwxyz"
         keep_str, keep_desc = (
-            _PYTOOL_KEEP_SETS[keep_set_idx % len(_PYTOOL_KEEP_SETS)]
+            _PYTOOL_KEEP_SETS[keep_set_idx]
             if keep_set_idx is not None
             else rng.choice(_PYTOOL_KEEP_SETS)
         )
@@ -9881,7 +9783,7 @@ def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
         lo = rng.randint(10, 45)
         hi = lo + rng.randint(35, 95)
         mod = rng.randint(3, 9)
-        if debug_snippet_variant is None or debug_snippet_variant % 4 == 0:
+        if not debug_snippet_variant:
             # Ensure `hi` satisfies `i % mod == rem` so omitting `hi` always changes the answer by `hi * hi`.
             rem = hi % mod
             ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
@@ -9901,8 +9803,7 @@ def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
             golden = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1)")
             buggy = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1, 0)")
             return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
-        sub_v = debug_snippet_variant % 4
-        if sub_v == 1:
+        if debug_snippet_variant == 1:
             mult = rng.randint(2, 9)
             add = rng.randint(1, 15)
             rem = hi % mod
@@ -9923,7 +9824,7 @@ def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
             golden = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1)")
             buggy = shown_bug.replace(f"range({lo}, {hi})", f"range({lo}, {hi} + 1, 0)")
             return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
-        if sub_v == 2:
+        if debug_snippet_variant == 2:
             # Lower-endpoint off-by-one bug (`range(lo + 1, hi + 1)` omits `lo`).
             rem = lo % mod
             ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
@@ -9943,7 +9844,7 @@ def _build_python_tool_family(  # noqa: PLR0912, PLR0914, PLR0915
             golden = shown_bug.replace(f"range({lo + 1}, {hi} + 1)", f"range({lo}, {hi} + 1)")
             buggy = golden.replace(f"range({lo}, {hi} + 1)", f"range({lo}, {hi} + 1, 0)")
             return "debug_snippet_py", prompt, ans, golden, buggy, "ValueError: range() arg 3 must not be zero"
-        # sub_v == 3: wrong term accumulated (`total += i` instead of `total += i * i`).
+        # debug_snippet_variant == 3: wrong term accumulated (`total += i` instead of `total += i * i`).
         rem = hi % mod
         ans = sum(i * i for i in range(lo, hi + 1) if i % mod == rem)
         shown_bug = (
@@ -10000,14 +9901,9 @@ _PYTOOL_NAME_TYPOS: tuple[str, ...] = ("totl", "res_val", "out_sum", "subtotal",
 
 
 def _syntax_bug_for_script(code: str) -> tuple[str, str]:
-    """Strip one closing parenthesis on the last `print(...)` line to produce a realistic SyntaxError."""
-    lines = code.splitlines()
-    for idx in range(len(lines) - 1, -1, -1):
-        if "print(" in lines[idx] and lines[idx].rstrip().endswith(")"):
-            broken = lines[idx].rstrip()[:-1]
-            patched = [*lines[:idx], broken, *lines[idx + 1 :]]
-            return "\n".join(patched) + "\n", f"SyntaxError: '(' was never closed (<script>, line {idx + 1})"
-    return code + "(\n", f"SyntaxError: '(' was never closed (<script>, line {len(lines) + 1})"
+    """Drop the closing parenthesis of the final `print(...)` line to produce a realistic SyntaxError."""
+    line = code.count("\n")
+    return code.removesuffix(")\n") + "\n", f"SyntaxError: '(' was never closed (<script>, line {line})"
 
 
 def _family_error_diagnosis(family_name: str, err: str) -> str:

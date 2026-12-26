@@ -317,8 +317,6 @@ class HybridMuonAdamW(torch.optim.Optimizer):
         adamw_groups: Sequence[dict[str, object]],
         *,
         muon_momentum: float = 0.95,
-        muon_nesterov: bool = True,
-        muon_ns_steps: int = 5,
         adamw_betas: tuple[float, float] = (0.9, 0.999),
         adamw_weight_decay: float = 0.05,
         use_fused_adamw: bool = True,
@@ -333,8 +331,8 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             torch.optim.Muon(
                 nonempty_muon,
                 momentum=muon_momentum,
-                nesterov=muon_nesterov,
-                ns_steps=muon_ns_steps,
+                nesterov=True,
+                ns_steps=5,
                 adjust_lr_fn="match_rms_adamw",
             )
             if nonempty_muon
@@ -433,17 +431,12 @@ def _build_muon_adamw_optimizer(
     emb_wd: float,
 ) -> HybridMuonAdamW:
     muon_wd = oc.weight_decay if oc.muon_weight_decay is None else oc.muon_weight_decay
-    muon_groups: list[dict[str, object]] = (
-        [{"params": muon_params, "lr": oc.lr, "weight_decay": muon_wd}] if muon_params else []
-    )
-    adam_groups: list[dict[str, object]] = []
-    if emb_params:
-        adam_groups.append({"params": emb_params, "lr": oc.lr, "weight_decay": emb_wd})
-    if other_params:
-        adam_groups.append({"params": other_params, "lr": oc.lr, "weight_decay": oc.weight_decay})
     return HybridMuonAdamW(
-        muon_groups,
-        adam_groups,
+        [{"params": muon_params, "lr": oc.lr, "weight_decay": muon_wd}],
+        [
+            {"params": emb_params, "lr": oc.lr, "weight_decay": emb_wd},
+            {"params": other_params, "lr": oc.lr, "weight_decay": oc.weight_decay},
+        ],
         muon_momentum=oc.muon_momentum,
         adamw_betas=oc.betas,
         adamw_weight_decay=oc.weight_decay,

@@ -17,10 +17,11 @@ from typing import TYPE_CHECKING, Literal, cast
 import numpy as np
 import torch
 
+from aro.data.benchmark_registry import stable_json_sha256
 from aro.inference import StaticInferenceSession, compile_decode_layers
 from aro.nn_utils import highest_precision_scope, module_device
 from aro.train.posttrain_rollouts import chunk_by_capacity
-from aro.train.public_eval import score_long_context, stable_digest
+from aro.train.public_eval import score_long_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -150,7 +151,7 @@ class EvalPanel:
             "long_context_lens": list(self.long_context_lens),
             "long_target_window": self.long_target_window,
         }
-        return stable_digest(payload)
+        return stable_json_sha256(payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,7 +241,7 @@ class PairedDelta:
 
 @dataclass(frozen=True, slots=True)
 class PromotionReport:
-    """Structured promotion decision comparing `child` against `parent` (and optional `base`)."""
+    """Structured promotion decision comparing `child` against `parent`."""
 
     stage: StageName
     primary_metric: str
@@ -248,7 +249,6 @@ class PromotionReport:
     domain_deltas: dict[str, PairedDelta]
     public_macro_delta: float | None
     raw_bpb_rel_change: float | None
-    cumulative_vs_base: dict[str, float]
     promote: bool
     confirmed_claim: bool
     reasons: tuple[str, ...]
@@ -306,8 +306,6 @@ def _score_raw_windows_fp64(
 ) -> tuple[float, int, int, float]:
     if not windows:
         return 0.0, 0, 0, 0.0
-    if len(windows) != len(utf8_bytes):
-        raise ValueError("raw_window_utf8_bytes length must match raw_windows")
     dev = module_device(model)
     nll_sum = 0.0
     total_targets = 0
@@ -331,8 +329,6 @@ def _score_branch_sum_lp(
     full_ids: Sequence[int],
     dev: torch.device,
 ) -> float:
-    if len(full_ids) <= prompt_len or prompt_len < 1:
-        raise ValueError("Preference branch must extend non-empty prompt_ids")
     ids = torch.tensor([full_ids[:-1]], dtype=torch.long, device=dev)
     targets = torch.tensor([full_ids[1:]], dtype=torch.long, device=dev)
     nll = model.forward_token_nll(ids, targets).to(torch.float64)[0]
@@ -379,55 +375,15 @@ def _kv_stop_id(case: EvalCase, eod_id: int | None, max_seq_len: int) -> int | N
     return non_eod[0] if len(non_eod) == 1 else None
 
 
-def _eval_one_case(  # noqa: PLR0913, PLR0917
+def _eval_one_case(
     model: AROLanguageModel,
     session: StaticInferenceSession,
     case: EvalCase,
     verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
     dev: torch.device,
-    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]]
-    | None,
 ) -> EvalCaseResult:
     if case.chosen_ids is not None and case.rejected_ids is not None:
         return score_preference_case(model, case, dev)
-    if case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1:
-        running = list(case.prompt_ids)
-        total_out_tokens = 0
-        last_turn_ids: tuple[int, ...] = ()
-        remaining = case.max_new_tokens
-        for turn_idx in range(case.max_turns):
-            if remaining <= 0:
-                break
-            prompt_t = torch.tensor([running], dtype=torch.long, device=dev)
-            full_out = session.generate(
-                prompt_t,
-                max_new_tokens=remaining,
-                temperature=0.0,
-                top_k=0,
-                stop_token_ids=case.stop_token_ids,
-            )
-            turn_slice = full_out[0, len(running) :].cpu()
-            turn_ids = tuple(cast("list[int]", turn_slice.tolist()))
-            running.extend(turn_ids)
-            total_out_tokens += len(turn_ids)
-            last_turn_ids = turn_ids
-            remaining -= len(turn_ids)
-            host_ids, done = tool_responder(case, turn_ids, turn_idx)
-            if done or host_ids is None:
-                break
-            running.extend(host_ids)
-        verdict = verifier(case, last_turn_ids)
-        return EvalCaseResult(
-            case_id=case.case_id,
-            group_id=case.group_id,
-            domain=case.domain,
-            passed=verdict.passed,
-            score=float(verdict.score),
-            valid_stop=verdict.valid_stop,
-            output_tokens=total_out_tokens,
-            failure_reason=verdict.failure_reason,
-            context_budget=case.context_budget,
-        )
     prompt_t = torch.tensor([case.prompt_ids], dtype=torch.long, device=dev)
     full_out = session.generate(
         prompt_t,
@@ -470,7 +426,7 @@ def _eval_multiturn_batched(  # noqa: PLR0913
     max_seq_len: int,
     eval_batch_size: int,
     pool: ThreadPoolExecutor,
-    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]],
+    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[int, ...] | None],
     verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
     verify_futs: dict[int, tuple[EvalCase, int, Future[VerificationVerdict]]],
     stop_deadline_unix: float | None,
@@ -506,11 +462,10 @@ def _eval_multiturn_batched(  # noqa: PLR0913
                 return True
             prompts = [live.running for live, _ in chunk]
             budgets = [bud for _, bud in chunk]
-            per_prompt = None if len(set(budgets)) == 1 else budgets
             act_batch = session.sample_actions(
                 prompts,
                 max_new_tokens=max(budgets),
-                max_new_tokens_per_prompt=per_prompt,
+                max_new_tokens_per_prompt=budgets,
                 group_size=1,
                 temperature=0.0,
                 top_k=0,
@@ -527,8 +482,8 @@ def _eval_multiturn_batched(  # noqa: PLR0913
         resp_futs = [pool.submit(tool_responder, live.case, live.last_turn, turn_idx) for live in stepped]
         next_active: list[_LiveEvalToolCase] = []
         for live, fut in zip(stepped, resp_futs, strict=True):
-            host_ids, done = fut.result()
-            if done or host_ids is None:
+            host_ids = fut.result()
+            if host_ids is None:
                 verify_futs[live.c_idx] = (live.case, live.total_out, pool.submit(verifier, live.case, live.last_turn))
             else:
                 live.running.extend(host_ids)
@@ -546,7 +501,7 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
     dev: torch.device,
     pool: ThreadPoolExecutor,
     verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
-    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]] | None,
+    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[int, ...] | None] | None,
     stop_deadline_unix: float | None,
 ) -> tuple[dict[int, EvalCaseResult], dict[str, int], bool]:
     results_by_idx: dict[int, EvalCaseResult] = {}
@@ -565,12 +520,8 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
         is_pref = case.chosen_ids is not None and case.rejected_ids is not None
         is_multi_tool = case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1
         if is_multi_tool:
-            non_eod = [t for t in case.stop_token_ids if t != eod_id] if eod_id is not None else []
-            kv_im_end = non_eod[0] if len(non_eod) == 1 else None
-            if kv_im_end is not None and case.max_new_tokens > 0 and len(case.prompt_ids) < max_seq_len:
-                multi_tool_groups.setdefault(kv_im_end, []).append((c_idx, case))
-            else:
-                serial_cases.append((c_idx, case))
+            (kv_im_end,) = (t for t in case.stop_token_ids if t != eod_id)
+            multi_tool_groups.setdefault(kv_im_end, []).append((c_idx, case))
             continue
         im_end_id = None if is_pref else _kv_stop_id(case, eod_id, max_seq_len)
         if im_end_id is not None:
@@ -615,7 +566,7 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
     for c_idx, case in serial_cases:
         if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
             return results_by_idx, excluded_by_domain, True
-        results_by_idx[c_idx] = _eval_one_case(model, session, case, verifier, dev, tool_responder)
+        results_by_idx[c_idx] = _eval_one_case(model, session, case, verifier, dev)
 
     for c_idx, (case, out_len, fut) in verify_futs.items():
         verdict = fut.result()
@@ -641,7 +592,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
     stage: str,
     checkpoint_sha256: str,
     public_macro: float | None = None,
-    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[tuple[int, ...] | None, bool]]
+    tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[int, ...] | None]
     | None = None,
     stop_deadline_unix: float | None = None,
     panel_sha256: str | None = None,
@@ -687,13 +638,11 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
                 else:
                     lc_trunc: list[bool] = []
                     lc_scores = score_long_context(
-                        model,
+                        session,
                         panel.long_docs,
                         panel.long_context_lens,
                         panel.long_target_window,
-                        session=session,
                         corrupt=len(panel.long_docs) >= 2,
-                        require_fp32=True,
                         stop_deadline_unix=stop_deadline_unix,
                         truncated_out=lc_trunc,
                     )
@@ -845,8 +794,6 @@ def _pair_cases_by_cell(
         if not report.truncated_by_deadline and sum(dm.eligible for dm in report.domains.values()) != len(report.cases):
             raise ValueError("Evaluation roster disagrees with eligible case count")
     shared_ids = sorted(p_map)
-    if not shared_ids:
-        return {}
 
     p_by_cell: dict[str, dict[str, list[float]]] = {}
     c_by_cell: dict[str, dict[str, list[float]]] = {}
@@ -1061,7 +1008,6 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     parent: StageEvalReport,
     child: StageEvalReport,
     *,
-    base: StageEvalReport | None = None,
     reference_report: StageEvalReport | None = None,
     require_reference: bool | None = None,
     n_resamples: int = 10_000,
@@ -1199,21 +1145,6 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
     promote = len(reasons) == 0
     confirmed_claim = promote and positive_ci and ref_positive_ci and not child.exploratory
 
-    cum_vs_base: dict[str, float] = {}
-    if base is not None:
-        for dom in sorted(set(parent.domains) & set(child.domains)):
-            if dom in base.domains and base.domains[dom].eligible > 0 and child.domains[dom].eligible > 0:
-                cum_vs_base[dom] = child.domains[dom].mean_score - base.domains[dom].mean_score
-        if base.public_macro is not None and child.public_macro is not None:
-            cum_vs_base["public_macro"] = child.public_macro - base.public_macro
-        if (
-            base.raw_bpb is not None
-            and child.raw_bpb is not None
-            and math.isfinite(base.raw_bpb)
-            and base.raw_bpb > 0.0
-        ):
-            cum_vs_base["raw_bpb_rel"] = (child.raw_bpb - base.raw_bpb) / base.raw_bpb
-
     return PromotionReport(
         stage=stage,
         primary_metric=primary_metric,
@@ -1221,7 +1152,6 @@ def promotion_report(  # noqa: PLR0912, PLR0913, PLR0915
         domain_deltas=domain_deltas,
         public_macro_delta=public_delta,
         raw_bpb_rel_change=raw_bpb_rel,
-        cumulative_vs_base=cum_vs_base,
         promote=promote,
         confirmed_claim=confirmed_claim,
         reasons=tuple(reasons),

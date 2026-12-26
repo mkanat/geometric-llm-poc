@@ -389,7 +389,6 @@ class StaticInferenceSession:
     readout_gamma: Tensor
     eod_token_id: int | None
     _param_versions: tuple[tuple[int, int, torch.device, torch.dtype], ...]
-    _compiled_layers: tuple[Callable[..., tuple[Tensor, Tensor]], ...] | None
     _compiled_decode_layers: (
         tuple[
             Callable[
@@ -435,10 +434,6 @@ class StaticInferenceSession:
             raise RuntimeError(
                 "StaticInferenceSession requires strict reference mode; exit fast_hopper_mode() first"
             )
-        if compiled_decode_layers is not None and len(compiled_decode_layers) != len(model.aro_layers):
-            raise ValueError(
-                f"Expected {len(model.aro_layers)} compiled decode layers, got {len(compiled_decode_layers)}"
-            )
         self.model = model
         self._param_versions = model.param_versions()
         self.eod_token_id = model.cfg.eod_token_id
@@ -458,7 +453,6 @@ class StaticInferenceSession:
             self.frame.q_axes * self.frame.coord_scale.to(self.frame.q_axes.dtype)
         ).to(self.model_dtype)
         self.readout_gamma = alg_positive(model.log_gamma.detach().to(self.work_dtype))
-        self._compiled_layers = None
         self._compiled_decode_layers = (
             None if compiled_decode_layers is None else tuple(compiled_decode_layers)
         )
@@ -483,26 +477,13 @@ class StaticInferenceSession:
                 + "session is stale — build a new StaticInferenceSession for the updated weights"
             )
 
-    def compile_backbone_for_eval(self) -> None:
-        """Compile each backbone layer independently for fast long-context evaluation."""
-        self._verify_model_unmodified()
-        self._compiled_layers = tuple(
-            cast("Callable[..., tuple[Tensor, Tensor]]", torch.compile(layer.forward))
-            for layer in self.model.aro_layers
-        )
-
     def _run_backbone_full(
         self, token_ids: Tensor, starts: Tensor | None
     ) -> tuple[Tensor, Tensor]:
         x = self.emb[token_ids]
         s = self.init_scalar_table[token_ids]
-        layer_fns = (
-            self._compiled_layers
-            if self._compiled_layers is not None
-            else tuple(layer.forward for layer in self.model.aro_layers)
-        )
-        for layer_fn, cache in zip(layer_fns, self.layer_static, strict=True):
-            x, s = layer_fn(
+        for layer, cache in zip(self.model.aro_layers, self.layer_static, strict=True):
+            x, s = layer.forward(
                 x,
                 s,
                 ref_scale=self.frame.vocab_scale,
@@ -1021,6 +1002,54 @@ class StaticInferenceSession:
             generator=generator,
         )
 
+    def _generate(  # noqa: PLR0913
+        self,
+        prompt_ids: Tensor,
+        next_points: Callable[[Tensor, int], Tensor],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+        top_k: int,
+        generator: torch.Generator | None,
+        forbidden_token_ids: Sequence[int] | None,
+        stop_token_ids: Sequence[int] | None,
+    ) -> Tensor:
+        """Sample tokens after `prompt_ids`, where `next_points(out, end)` predicts from `out[:, :end]`."""
+        self._verify_model_unmodified()
+        with torch.inference_mode():
+            bsz, prompt_len = prompt_ids.shape
+            dev = prompt_ids.device
+            out = torch.empty((bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=dev)
+            out[:, :prompt_len] = prompt_ids
+            forbidden_idx = (
+                torch.tensor(list(forbidden_token_ids), device=dev, dtype=torch.long)
+                if forbidden_token_ids
+                else None
+            )
+            stop_set = (
+                torch.tensor(list(stop_token_ids), device=dev, dtype=prompt_ids.dtype)
+                if stop_token_ids
+                else None
+            )
+            finished = torch.zeros((bsz, 1), dtype=torch.bool, device=dev)
+            out_len = prompt_len
+            while out_len < prompt_len + max_new_tokens:
+                next_tok = self._sample_from_points(
+                    next_points(out, out_len),
+                    temperature=temperature,
+                    top_k=top_k,
+                    generator=generator,
+                    forbidden_idx=forbidden_idx,
+                )
+                if stop_set is not None:
+                    next_tok = torch.where(finished, out[:, out_len - 1 : out_len], next_tok)
+                    finished |= (next_tok.unsqueeze(-1) == stop_set).any(dim=-1)
+                out[:, out_len : out_len + 1] = next_tok
+                out_len += 1
+                if stop_set is not None and bool(finished.all()):
+                    break
+        return out[:, :out_len].clone()
+
     def generate(  # noqa: PLR0913
         self,
         prompt_ids: Tensor,
@@ -1037,49 +1066,25 @@ class StaticInferenceSession:
         When `stop_token_ids` is provided, tracks per-row stop state and stops early once every
         row has emitted a stop token (holding stopped rows on their stop token).
         """
-        self._verify_model_unmodified()
-        with torch.inference_mode():
-            bsz, prompt_len = prompt_ids.shape
-            out = torch.empty(
-                (bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=prompt_ids.device
-            )
-            out[:, :prompt_len] = prompt_ids
-            forbidden_idx = (
-                torch.tensor(list(forbidden_token_ids), device=prompt_ids.device, dtype=torch.long)
-                if forbidden_token_ids
-                else None
-            )
-            stop_set = (
-                torch.tensor(list(stop_token_ids), device=prompt_ids.device, dtype=prompt_ids.dtype)
-                if stop_token_ids
-                else None
-            )
-            finished = torch.zeros((bsz, 1), dtype=torch.bool, device=prompt_ids.device)
-            generated_steps = 0
-            if max_new_tokens > 0:
-                pts, state = self._prefill_points_unchecked(
-                    prompt_ids, max_capacity=prompt_len + max_new_tokens
-                )
-                for step in range(max_new_tokens):
-                    next_tok = self._sample_from_points(
-                        pts,
-                        temperature=temperature,
-                        top_k=top_k,
-                        generator=generator,
-                        forbidden_idx=forbidden_idx,
-                    )
-                    if stop_set is not None:
-                        prev_stop = out[:, prompt_len + step - 1 : prompt_len + step] if step > 0 else next_tok
-                        next_tok = torch.where(finished, prev_stop, next_tok)
-                        hit_stop = (next_tok.unsqueeze(-1) == stop_set).any(dim=-1)
-                        finished |= hit_stop
-                    out[:, prompt_len + step : prompt_len + step + 1] = next_tok
-                    generated_steps = step + 1
-                    if stop_set is not None and bool(finished.all()):
-                        break
-                    if step + 1 < max_new_tokens:
-                        pts = self._decode_step_unchecked(next_tok, state)
-        return out[:, : prompt_len + generated_steps].clone()
+        state: IncrementalDecodeState | None = None
+
+        def next_points(out: Tensor, end: int) -> Tensor:
+            nonlocal state
+            if state is None:
+                pts, state = self._prefill_points_unchecked(prompt_ids, max_capacity=out.shape[1])
+                return pts
+            return self._decode_step_unchecked(out[:, end - 1 : end], state)
+
+        return self._generate(
+            prompt_ids,
+            next_points,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            generator=generator,
+            forbidden_token_ids=forbidden_token_ids,
+            stop_token_ids=stop_token_ids,
+        )
 
     def generate_rolling(  # noqa: PLR0913
         self,
@@ -1093,47 +1098,21 @@ class StaticInferenceSession:
         stop_token_ids: Sequence[int] | None = None,
     ) -> Tensor:
         """Autoregressively generate tokens under exact rolling `max_seq_len` selected-row readout."""
-        self._verify_model_unmodified()
-        with torch.inference_mode():
-            bsz, prompt_len = prompt_ids.shape
-            out = torch.empty(
-                (bsz, prompt_len + max_new_tokens), dtype=prompt_ids.dtype, device=prompt_ids.device
-            )
-            out[:, :prompt_len] = prompt_ids
-            max_win = self.model.cfg.max_seq_len
-            forbidden_idx = (
-                torch.tensor(list(forbidden_token_ids), device=prompt_ids.device, dtype=torch.long)
-                if forbidden_token_ids
-                else None
-            )
-            stop_set = (
-                torch.tensor(list(stop_token_ids), device=prompt_ids.device, dtype=prompt_ids.dtype)
-                if stop_token_ids
-                else None
-            )
-            finished = torch.zeros((bsz, 1), dtype=torch.bool, device=prompt_ids.device)
-            generated_steps = 0
-            for step in range(max_new_tokens):
-                end = prompt_len + step
-                ctx = out[:, max(0, end - max_win) : end]
-                pts = self._forward_tail_points_unchecked(ctx, n_tail=1)
-                next_tok = self._sample_from_points(
-                    pts,
-                    temperature=temperature,
-                    top_k=top_k,
-                    generator=generator,
-                    forbidden_idx=forbidden_idx,
-                )
-                if stop_set is not None:
-                    prev_stop = out[:, end - 1 : end] if step > 0 else next_tok
-                    next_tok = torch.where(finished, prev_stop, next_tok)
-                    hit_stop = (next_tok.unsqueeze(-1) == stop_set).any(dim=-1)
-                    finished |= hit_stop
-                out[:, end : end + 1] = next_tok
-                generated_steps = step + 1
-                if stop_set is not None and bool(finished.all()):
-                    break
-        return out[:, : prompt_len + generated_steps].clone()
+        max_win = self.model.cfg.max_seq_len
+
+        def next_points(out: Tensor, end: int) -> Tensor:
+            return self._forward_tail_points_unchecked(out[:, max(0, end - max_win) : end], n_tail=1)
+
+        return self._generate(
+            prompt_ids,
+            next_points,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_k=top_k,
+            generator=generator,
+            forbidden_token_ids=forbidden_token_ids,
+            stop_token_ids=stop_token_ids,
+        )
 
     def _left_fill_eod_prompts(self, prompts: Sequence[Sequence[int]]) -> Tensor:
         if not prompts:

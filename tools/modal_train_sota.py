@@ -248,29 +248,16 @@ def run_sota_segment(
             spec_payload = resumed
     if launch_id is not None and _read_launch_id(run_dir) is None:
         _write_launch_id(run_dir, launch_id)
-    world_size = int(str(spec_payload.get("world_size", 1)))
     try:
-        if world_size > 1:
-            out = mt.launch_torchrun_worker(
-                "aro.train.distributed_worker",
-                spec_payload,
-                world_size=world_size,
-                data_root=mt.REMOTE_DATA_MOUNT,
-                output_root=mt.REMOTE_RUNS_MOUNT,
-                device_type="cuda",
-            )
-        else:
-            out = mt.run_modal_scaling_segment.local(
-                spec_payload,
-                data_root=mt.REMOTE_DATA_MOUNT,
-                output_root=mt.REMOTE_RUNS_MOUNT,
-                device="cuda",
-                commit_volume=False,
-            )
+        return mt.run_scaling_segment_payload(
+            spec_payload,
+            data_root=mt.REMOTE_DATA_MOUNT,
+            output_root=mt.REMOTE_RUNS_MOUNT,
+            device="cuda",
+        )
     finally:
         # Always commit volume even on failure so immutable failure receipts persist.
         _runs_vol.commit()
-    return out
 
 
 def _run_phase_loop(  # noqa: PLR0914

@@ -5,7 +5,8 @@ Provides:
     used by `tools/modal_train_sota.py`, `tools/modal_benchmark.py`, and
     `src/aro/train/public_eval.py`.
   - Portable Inductor/Triton compile cache & `libdevice.10.bc` pinning helpers.
-  - `run_modal_scaling_segment` for executing one resumable WSD training segment.
+  - `run_scaling_segment_payload` for executing one resumable WSD training segment inside a
+    caller's Modal container.
 """
 
 from __future__ import annotations
@@ -41,7 +42,6 @@ REMOTE_RUNS_MOUNT = "/runs"
 DEFAULT_MODAL_GPU = "H100!"
 DEFAULT_CPU_CORES = 4.0
 DEFAULT_MEMORY_GIB = 16.0
-DEFAULT_MAX_CONTAINERS = 5
 COMPILE_CACHE_DIR = "/tmp/aro-compile"  # noqa: S108
 
 
@@ -131,7 +131,8 @@ def _compiled_code_fingerprint() -> str:
     return h.hexdigest()[:16]
 
 
-def _spec_compile_workload_tag(spec: ScalingJobSpec) -> str:
+def spec_compile_workload_tag(spec: ScalingJobSpec) -> str:
+    """Build the portable compile-cache workload tag (code fingerprint, `fp8_mode`, local GA) of `spec`."""
     local_accum = spec.grad_accum_steps // max(1, spec.world_size)
     cfg_sig = hashlib.sha256(
         json.dumps(
@@ -150,16 +151,6 @@ def _spec_compile_workload_tag(spec: ScalingJobSpec) -> str:
         ).encode("utf-8")
     ).hexdigest()[:12]
     return f"seg_{cfg_sig}"
-
-
-def compile_cache_key_for_spec(
-    spec: ScalingJobSpec,
-    dev: torch.device,
-    *,
-    libdevice_sha: str = "none",
-) -> str:
-    """Compute the portable compile-cache key for `spec` (including code fingerprint, `fp8_mode`, and local GA)."""
-    return portable_compile_cache_key(_spec_compile_workload_tag(spec), dev, libdevice_sha=libdevice_sha)
 
 
 def save_portable_compile_cache(artifact_dir: Path, cache_key: str) -> dict[str, object]:
@@ -213,7 +204,10 @@ def posttrain_compile_workload_tag(  # noqa: PLR0913
     bucket_lens: Sequence[int],
     microbatch_tokens: int,
 ) -> str:
-    """Build a deterministic portable compile-cache workload tag for compiled post-training stages."""
+    """Build a deterministic portable compile-cache workload tag for compiled post-training stages.
+
+    `bucket_lens` must already be sorted and unique.
+    """
     cfg_sig = hashlib.sha256(
         json.dumps(
             {
@@ -221,7 +215,7 @@ def posttrain_compile_workload_tag(  # noqa: PLR0913
                 "cfg": model_cfg,
                 "dtype": dtype,
                 "fp8": fp8,
-                "bucket_lens": sorted(set(bucket_lens)),
+                "bucket_lens": list(bucket_lens),
                 "microbatch_tokens": microbatch_tokens,
                 "code_sha": _compiled_code_fingerprint(),
             },
@@ -268,7 +262,7 @@ def portable_compile_cache_scope(
     """Configure Triton libdevice, restore portable compile cache if present, and export on miss."""
     dev = resolve_device(device) if spec.use_compile else torch.device("cpu")
     with portable_compile_cache_scope_for_tag(
-        _spec_compile_workload_tag(spec),
+        spec_compile_workload_tag(spec),
         use_compile=spec.use_compile,
         output_root=output_root,
         dev=dev,
@@ -294,12 +288,6 @@ def build_modal_image(extra_pip: Sequence[str] = ()) -> modal.Image:
         )
         .add_local_python_source("aro")
     )
-
-
-app = modal.App("aro-train")
-_image = build_modal_image()
-_data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True, version=2)
-_runs_vol = modal.Volume.from_name(RUNS_VOLUME_NAME, create_if_missing=True, version=2)
 
 
 def launch_torchrun_worker(  # noqa: PLR0913
@@ -355,47 +343,24 @@ def launch_torchrun_worker(  # noqa: PLR0913
         return cast("dict[str, object]", json.loads(res_path.read_text(encoding="utf-8")))
 
 
-@app.function(
-    image=_image,
-    gpu=DEFAULT_MODAL_GPU,
-    cpu=DEFAULT_CPU_CORES,
-    memory=int(DEFAULT_MEMORY_GIB * 1024),
-    timeout=2100,
-    retries=0,
-    scaledown_window=2,
-    min_containers=0,
-    max_containers=DEFAULT_MAX_CONTAINERS,
-    volumes={
-        REMOTE_DATA_MOUNT: _data_vol.with_mount_options(read_only=True),
-        REMOTE_RUNS_MOUNT: _runs_vol,
-    },
-)
-def run_modal_scaling_segment(
+def run_scaling_segment_payload(
     spec_payload: dict[str, object],
     *,
     data_root: str = REMOTE_DATA_MOUNT,
     output_root: str = REMOTE_RUNS_MOUNT,
     device: str = "auto",
-    commit_volume: bool = True,
 ) -> dict[str, object]:
-    """Execute one resumable WSD scaling segment on Modal and commit checkpoints to `aro-runs`."""
+    """Execute one resumable WSD scaling segment (via `torchrun` when `world_size > 1`) and return its result."""
     spec = ScalingJobSpec.from_payload(spec_payload)
     prev_libdevice = os.environ.get("TRITON_LIBDEVICE_PATH")
     try:
-        if (
-            commit_volume
-            and spec.resume_from is not None
-            and not (Path(output_root) / spec.resume_from).exists()
-        ):
-            _ = gc.collect()
-            _runs_vol.reload()
         if spec.world_size > 1:
             dev_type = (
                 "cuda"
                 if (device.startswith("cuda") or (device == "auto" and torch.cuda.is_available()))
                 else "cpu"
             )
-            out = launch_torchrun_worker(
+            return launch_torchrun_worker(
                 "aro.train.distributed_worker",
                 spec_payload,
                 world_size=spec.world_size,
@@ -403,15 +368,10 @@ def run_modal_scaling_segment(
                 output_root=output_root,
                 device_type=dev_type,
             )
-            if commit_volume:
-                _runs_vol.commit()
-            return out
         with portable_compile_cache_scope(spec, Path(output_root), device):
             result = run_scaling_segment(
                 spec, data_root=Path(data_root), output_root=Path(output_root), device=device
             )
-        if commit_volume:
-            _runs_vol.commit()
         return asdict(result)
     finally:
         if prev_libdevice is None:

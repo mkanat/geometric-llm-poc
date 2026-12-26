@@ -165,8 +165,6 @@ class AROLMConfig:
         base = AROLayerConfig(
             num_channels=self.num_channels,
             n_heads=self.n_heads,
-            head_channels=max(1, self.num_channels // self.n_heads),
-            hidden_channels=2 * self.num_channels,
             scalar_dim=self.scalar_dim,
             scalar_mult=self.scalar_mult,
             residual_scale=0.5 / math.sqrt(max(1, self.n_layers)),
@@ -829,14 +827,6 @@ class AROLanguageModel(nn.Module):
         pred_pts, frame = self._forward_points(token_ids)
         batch, seq_len = token_ids.shape
         t_chunk = max(1, max_chunk_tokens // max(1, batch))
-        if seq_len <= t_chunk:
-            d2_hat = self.normalized_vocab_dist_sq(pred_pts, frame)
-            return -alg_gap_target_log_probs(
-                d2_hat,
-                targets,
-                self._readout_gamma(d2_hat.dtype),
-                log2_power=self.cfg.readout_log2_power,
-            )
         out_chunks: list[Tensor] = []
         for t0 in range(0, seq_len, t_chunk):
             t1 = min(seq_len, t0 + t_chunk)

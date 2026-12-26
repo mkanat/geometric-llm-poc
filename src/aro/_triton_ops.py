@@ -10,39 +10,11 @@ environments (including local unit tests and typechecking) have zero Triton depe
 
 from __future__ import annotations
 
-import ast
 import ctypes
 import os
-import re
-from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import torch
-
-PURE_FORWARD_TRITON_KERNEL_NAMES: tuple[str, ...] = (
-    "_segment_combine",
-    "_segment_scan_kernel",
-    "_readout_mm_kernel",
-    "_readout_mm_pack_kernel",
-    "_readout_mm_bf16_kernel",
-    "_rational_horner",
-    "_rational_swiglu_packed_fwd_kernel",
-    "_geom_channel_inputs",
-    "_geom_equiv_block_fwd_kernel",
-    "_hopper_query_stop",
-    "_hopper_gram_kernel",
-    "_hopper_apply_kernel",
-    "_hopper_rows_tiled_kernel",
-    "_hopper_dot_acc",
-    "_flash_norms_kernel",
-)
-# Transcendental math, matched on the last name of any call chain (`tl.exp`, `tl.math.exp2`,
-# `libdevice.expf`, `tl.extra.cuda.libdevice.fast_logf`, a bare imported `exp`, ...).
-_PROHIBITED_TRITON_OP = re.compile(
-    r"(?:fast_)?(?:exp|exp2|exp10|expm1|log|log2|log10|log1p|logb|pow|"
-    + r"sin|cos|tan|sinpi|cospi|sinh|cosh|tanh|asin|acos|atan|atan2|asinh|acosh|atanh|"
-    + r"sigmoid|softmax|erf|erfc|erfinv|erfcinv|lgamma|tgamma)f?"
-)
 
 if TYPE_CHECKING:  # noqa: PLR1702
     from collections.abc import Callable
@@ -2102,49 +2074,3 @@ def launch_flash_alg_attn_bwd(  # noqa: PLR0914 # pragma: no cover
 def triton_available() -> bool:
     """Return whether Triton GPU kernels are available in this runtime."""
     return TRITON_AVAILABLE
-
-
-def _dotted_name(node: ast.expr) -> str | None:
-    """Return `a.b.c` for a pure name/attribute chain, else None."""
-    parts: list[str] = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if not isinstance(node, ast.Name):
-        return None
-    parts.append(node.id)
-    return ".".join(reversed(parts))
-
-
-def audit_triton_ast_for_transcendentals(tree: ast.AST) -> tuple[str, ...]:
-    """Return sorted prohibited transcendental calls (full dotted names) found in AST `tree`."""
-    found: set[str] = set()
-    for sub in ast.walk(tree):
-        # Any reference `<chain>.exp` (called or aliased), or a call of a bare imported `exp`.
-        if isinstance(sub, ast.Attribute) and _PROHIBITED_TRITON_OP.fullmatch(sub.attr):
-            found.add(_dotted_name(sub) or f"<expr>.{sub.attr}")
-        elif (
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Name)
-            and _PROHIBITED_TRITON_OP.fullmatch(sub.func.id)
-        ):
-            found.add(sub.func.id)
-    return tuple(sorted(found))
-
-
-def audit_triton_kernel_sources() -> dict[str, tuple[str, ...]]:
-    """Audit AST of all pure-forward Triton kernels for prohibited transcendental calls."""
-    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-    funcs = {
-        node.name: node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name in PURE_FORWARD_TRITON_KERNEL_NAMES
-    }
-    violations: dict[str, tuple[str, ...]] = {}
-    for name in PURE_FORWARD_TRITON_KERNEL_NAMES:
-        fn_node = funcs.get(name)
-        if fn_node is None:  # pragma: no cover
-            violations[name] = ("missing_kernel_definition",)
-            continue
-        violations[name] = audit_triton_ast_for_transcendentals(fn_node)
-    return violations

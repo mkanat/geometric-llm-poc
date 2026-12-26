@@ -29,7 +29,7 @@ from aro.train.distributed import (
     assign_muon_param_owners,
     parse_modal_gpu_count,
 )
-from aro.train.modal_train import compile_cache_key_for_spec
+from aro.train.modal_train import spec_compile_workload_tag
 from aro.train.scaling_runner import ScalingJobSpec, run_scaling_segment
 from aro.train.sota_717m import make_717m_phase_spec, resolve_717m_preset
 from aro.train.train_lm import StridedBlock, WsdSchedule, is_wsd_constant_lr_step
@@ -94,6 +94,7 @@ def _make_tiny_sharded_corpus(data_root: Path, subdir: str = "tiny_dist_v5") -> 
                 "previous_manifest_sha256": None,
                 "token_count": blk.token_count,
                 "scored_targets": 12 * 4 * 16,
+                "replay_by_update": cast("dict[str, int]", {}),
                 "streams": blk.streams,
                 "seq_len": blk.seq_len,
                 "reader_version": blk.reader_version,
@@ -287,10 +288,9 @@ def test_parse_gpu_count_and_717m_multi_gpu_specs() -> None:
             arch, sched, run_name="bad8", corpus_subdir="scaling_v5/sota_v5_21b/b01", phase="main", gpu="H100!:8"
         )
 
-    dev = torch.device("cpu")
-    k1 = compile_cache_key_for_spec(spec_1, dev)
-    k4 = compile_cache_key_for_spec(spec_4, dev)
-    k4_fp8 = compile_cache_key_for_spec(spec_4_fp8, dev)
+    k1 = spec_compile_workload_tag(spec_1)
+    k4 = spec_compile_workload_tag(spec_4)
+    k4_fp8 = spec_compile_workload_tag(spec_4_fp8)
     assert k1 != k4
     assert k4 != k4_fp8
 
@@ -313,7 +313,7 @@ def test_coalesced_grad_reducer_multi_bucket_validation() -> None:
     p0.grad = torch.ones(4)
     reducer = CoalescedGradAllReducer([p0, p1], torch.device("cpu"), bucket_bytes=16)
     assert reducer.num_buckets == 2
-    reducer.allreduce_sum_([p0, p1], DistributedContext())  # world_size=1 no-op
+    reducer.allreduce_sum_(DistributedContext())  # world_size=1 no-op
     assert torch.equal(p0.grad, torch.ones(4))
     with pytest.raises(ValueError, match="bucket_bytes"):
         _ = CoalescedGradAllReducer([p0], torch.device("cpu"), bucket_bytes=2)
@@ -566,9 +566,7 @@ def test_distributed_collectives_and_runner_in_process(  # noqa: PLR0914, PLR091
         p2.grad = torch.arange(6, dtype=torch.float32).reshape(3, 2).t()
         assert not p2.grad.is_contiguous()
         grad_ptr = p0.grad.data_ptr()
-        CoalescedGradAllReducer([p0, p1, p2], torch.device("cpu"), bucket_bytes=16).allreduce_sum_(
-            [p0, p1, p2], ctx2
-        )
+        CoalescedGradAllReducer([p0, p1, p2], torch.device("cpu"), bucket_bytes=16).allreduce_sum_(ctx2)
         assert p0.grad.data_ptr() == grad_ptr
         assert torch.allclose(p0.grad, torch.full((4,), 6.0))
         assert p1.grad is None
@@ -580,9 +578,7 @@ def test_distributed_collectives_and_runner_in_process(  # noqa: PLR0914, PLR091
         d0.grad = torch.full((4,), 3.5, dtype=torch.float64)
         d1.grad = None
         d0_ptr = d0.grad.data_ptr()
-        CoalescedGradAllReducer([d0, d1], torch.device("cpu"), bucket_bytes=128).allreduce_sum_(
-            [d0, d1], ctx2
-        )
+        CoalescedGradAllReducer([d0, d1], torch.device("cpu"), bucket_bytes=128).allreduce_sum_(ctx2)
         assert d0.grad.data_ptr() == d0_ptr
         assert d0.grad.dtype == torch.float64
         assert torch.allclose(d0.grad, torch.full((4,), 3.5, dtype=torch.float64))
@@ -595,7 +591,7 @@ def test_distributed_collectives_and_runner_in_process(  # noqa: PLR0914, PLR091
             mb_params, torch.device("cpu"), bucket_bytes=32, static_all_present=True
         )
         assert mb_reducer.num_buckets == 3
-        mb_reducer.allreduce_sum_(mb_params, ctx2)
+        mb_reducer.allreduce_sum_(ctx2)
         for i, p in enumerate(mb_params):
             assert p.grad is not None
             assert torch.allclose(p.grad, torch.full((2, 2), float(i + 1)))
@@ -789,7 +785,7 @@ def test_resume_rejects_batch_or_hyperparam_drift_and_recovers_artifacts(tmp_pat
 def test_modal_dispatch_and_nested_resume_selector(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`run_modal_scaling_segment` dispatches world_size>1 via torchrun with virtual local rank."""
+    """`run_scaling_segment_payload` dispatches world_size>1 via torchrun with virtual local rank."""
     from aro.train import modal_train as mt  # noqa: PLC0415
 
     captured_cmd: list[str] = []
@@ -804,12 +800,11 @@ def test_modal_dispatch_and_nested_resume_selector(
 
     monkeypatch.setattr("aro.train.modal_train.subprocess.run", _fake_run)
     spec = _tiny_aro_spec("modal_dispatch", world_size=4, target_steps=2, segment_steps=2)
-    out = mt.run_modal_scaling_segment.local(
+    out = mt.run_scaling_segment_payload(
         spec.to_payload(),
         data_root=str(tmp_path / "data"),
         output_root=str(tmp_path / "runs"),
         device="cuda:0",
-        commit_volume=False,
     )
     assert out["world_size"] == 4
     assert "--virtual-local-rank" in captured_cmd
@@ -844,7 +839,7 @@ def _asymmetric_grad_worker(rank: int, port: int, out_dir: str) -> None:
         # 32 bytes = 8 FP32 elems -> p_single, p_zero, p_unused are true singletons; packed_a+b share one bucket.
         reducer = CoalescedGradAllReducer(params, torch.device("cpu"), bucket_bytes=32)
         assert reducer.num_buckets == 4
-        reducer.allreduce_sum_(params, ctx)
+        reducer.allreduce_sum_(ctx)
         assert p_single.grad is not None
         assert p_zero.grad is not None
         assert p_packed_a.grad is not None

@@ -23,26 +23,13 @@ and static typechecking) have zero Triton dependency. Every kernel is strictly t
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import torch
 
-from aro._triton_ops import audit_triton_ast_for_transcendentals
-
 MAX_GEOM_CHANNELS = 16
 MAX_GEOM_DIM = 256
 
-PURE_GEOM_TRITON_KERNEL_NAMES: tuple[str, ...] = (
-    "_channel_proj_fwd_kernel",
-    "_channel_proj_bwd_kernel",
-    "_anchor_project_uv_fwd_kernel",
-    "_anchor_project_uv_bwd_kernel",
-    "_anchor_carry_apply_kernel",
-    "_combine_spatial_out_fwd_kernel",
-    "_combine_spatial_out_bwd_kernel",
-)
 
 if TYPE_CHECKING:  # noqa: PLR1702
     from collections.abc import Callable
@@ -953,145 +940,3 @@ def launch_combine_spatial_out_bwd(  # noqa: PLR0914 # pragma: no cover
     g_w_out = res_alpha * raw_gw
     g_res_alpha = (w_c * raw_gw).sum()
     return g_v_agg, g_w_out, g_res_alpha
-
-
-def audit_triton_geom_kernel_sources() -> dict[str, tuple[str, ...]]:
-    """Audit AST of all Triton kernels in `_triton_geom.py` for prohibited transcendental calls."""
-    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-    funcs = {
-        node.name: node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name in PURE_GEOM_TRITON_KERNEL_NAMES
-    }
-    violations: dict[str, tuple[str, ...]] = {}
-    for name in PURE_GEOM_TRITON_KERNEL_NAMES:
-        fn_node = funcs.get(name)
-        if fn_node is None:  # pragma: no cover
-            violations[name] = ("missing_kernel_definition",)
-            continue
-        violations[name] = audit_triton_ast_for_transcendentals(fn_node)
-    return violations
-
-
-# ---------------------------------------------------------------------------
-# Pure-PyTorch exact mathematical references (for CPU/GPU parity tests)
-# ---------------------------------------------------------------------------
-
-
-def ref_channel_proj_fwd(weight: Tensor, x: Tensor) -> Tensor:
-    """Pure-PyTorch reference for `launch_channel_proj_fwd`."""
-    c_out, c_in = weight.shape
-    dim_n = x.shape[-1]
-    out = torch.matmul(weight, x.reshape(-1, c_in, dim_n))
-    return out.reshape(*x.shape[:-2], c_out, dim_n)
-
-
-def ref_channel_proj_bwd(weight: Tensor, x: Tensor, grad_out: Tensor) -> tuple[Tensor, Tensor]:
-    """Pure-PyTorch reference for `launch_channel_proj_bwd`, returning `(g_w, g_x)`."""
-    c_out, c_in = weight.shape
-    dim_n = x.shape[-1]
-    x_3d = x.reshape(-1, c_in, dim_n)
-    go_3d = grad_out.reshape(-1, c_out, dim_n)
-    g_w = torch.einsum("tcd,tid->ci", go_3d, x_3d)
-    g_x = torch.matmul(weight.transpose(0, 1), go_3d).reshape_as(x)
-    return g_w, g_x
-
-
-def ref_anchor_project_uv_fwd(  # noqa: PLR0913, PLR0917
-    x: Tensor,
-    starts: Tensor,
-    w_uv: Tensor,
-    n_metric_heads: int,
-    metric_head_ch: int,
-    n_heads: int,
-    head_ch: int,
-) -> tuple[Tensor, Tensor]:
-    """Pure-PyTorch reference for `launch_anchor_project_uv_fwd`."""
-    batch, seq_len, _, dim_n = x.shape
-    anchor = x.gather(1, starts[:, :, None, None].expand_as(x))
-    x_rel = x - anchor
-    uv = ref_channel_proj_fwd(w_uv, x_rel)
-    m_total = n_metric_heads * metric_head_ch
-    v_total = n_heads * head_ch
-    u_raw, v_raw = torch.split(uv, [m_total, v_total], dim=2)
-    u_flat = (
-        u_raw.view(batch, seq_len, n_metric_heads, metric_head_ch, dim_n)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(batch, n_metric_heads, seq_len, metric_head_ch * dim_n)
-    )
-    v_flat = (
-        v_raw.view(batch, seq_len, n_heads, head_ch, dim_n)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(batch, n_heads, seq_len, head_ch * dim_n)
-    )
-    return u_flat, v_flat
-
-
-def ref_anchor_project_uv_bwd(
-    x: Tensor,
-    starts: Tensor,
-    w_uv: Tensor,
-    g_u_flat: Tensor,
-    g_v_flat: Tensor,
-) -> tuple[Tensor, Tensor]:
-    """Pure-PyTorch reference for `launch_anchor_project_uv_bwd`, returning `(g_x, g_w_uv)`."""
-    batch, seq_len, _, dim_n = x.shape
-    x_rel = x - x.gather(1, starts[:, :, None, None].expand_as(x))
-    g_u_ch = (
-        g_u_flat.view(batch, g_u_flat.shape[1], seq_len, g_u_flat.shape[3] // dim_n, dim_n)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(batch, seq_len, -1, dim_n)
-    )
-    g_v_ch = (
-        g_v_flat.view(batch, g_v_flat.shape[1], seq_len, g_v_flat.shape[3] // dim_n, dim_n)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(batch, seq_len, -1, dim_n)
-    )
-    g_w_uv, g_x_rel = ref_channel_proj_bwd(w_uv, x_rel, torch.cat([g_u_ch, g_v_ch], dim=2))
-    g_x = g_x_rel.clone()
-    _ = g_x.scatter_add_(1, starts[:, :, None, None].expand_as(g_x_rel), -g_x_rel)
-    return g_x, g_w_uv
-
-
-def ref_combine_spatial_out_fwd(
-    x: Tensor,
-    v_agg_flat: Tensor,
-    w_out: Tensor,
-    res_alpha: Tensor,
-) -> Tensor:
-    """Pure-PyTorch reference for `launch_combine_spatial_out_fwd`."""
-    batch, seq_len, _, dim_n = x.shape
-    n_heads = v_agg_flat.shape[1]
-    head_ch = v_agg_flat.shape[3] // dim_n
-    agg = (
-        v_agg_flat.view(batch, n_heads, seq_len, head_ch, dim_n)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(batch, seq_len, n_heads * head_ch, dim_n)
-    )
-    return x + res_alpha.reshape(()) * ref_channel_proj_fwd(w_out, agg)
-
-
-def ref_combine_spatial_out_bwd(
-    v_agg_flat: Tensor,
-    w_out: Tensor,
-    res_alpha: Tensor,
-    g_x_out: Tensor,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Pure-PyTorch reference for `launch_combine_spatial_out_bwd`."""
-    batch, seq_len, _, dim_n = g_x_out.shape
-    n_heads = v_agg_flat.shape[1]
-    head_ch = v_agg_flat.shape[3] // dim_n
-    agg = (
-        v_agg_flat.view(batch, n_heads, seq_len, head_ch, dim_n)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(batch, seq_len, n_heads * head_ch, dim_n)
-    )
-    raw_gw, g_agg_unscaled = ref_channel_proj_bwd(w_out, agg, g_x_out)
-    alpha = res_alpha.reshape(())
-    g_v_agg_flat = (
-        (alpha * g_agg_unscaled)
-        .view(batch, seq_len, n_heads, head_ch, dim_n)
-        .permute(0, 2, 1, 3, 4)
-        .reshape_as(v_agg_flat)
-    )
-    return g_v_agg_flat, alpha * raw_gw, (w_out * raw_gw).sum()

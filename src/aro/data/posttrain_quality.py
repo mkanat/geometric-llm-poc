@@ -603,8 +603,13 @@ def _python_contract_issue(prompt: str, code: str, tree: ast.Module) -> str | No
         # The ASCII table leaves ordinary punctuation such as curly quotes in the result.
         return "python_ascii_punctuation"
     if (
-        all(term in prompt for term in ("nested", "dictionar"))
-        and re.search(r"\b(?:flatten\w*|(?:flat|single[- ]level) dictionary)\b", prompt)
+        (
+            re.search(r"\bdef flatten_(?:dict|json)\w*\(", code)
+            or (
+                ("dict" in prompt or "json" in prompt)
+                and re.search(r"\b(?:flatten\w*|(?:flat|single[- ]level) dictionary)\b", prompt)
+            )
+        )
         and not re.search(r"\b(?:non[- ]?empty|no empty) (?:strings|keys)", prompt)
         and (prefix := re.search(r"""\b((?:parent|prefix|path)(?:_key)?)\s*=\s*['"]{2}""", code))
         and re.search(rf"\bif {prefix[1]} else\b", code)

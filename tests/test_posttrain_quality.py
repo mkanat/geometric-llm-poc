@@ -766,11 +766,15 @@ def test_python_contracts_beyond_return_values() -> None:
         "Flatten a nested dictionary.",
         "Convert a nested dictionary into a flat dictionary with underscore-separated keys.",
         "Transform a nested dictionary into a single-level dictionary.",
+        "Write a function that flattens this dictionary. Values may themselves be dictionaries.",
+        "Convert a JSON object to a single-level dictionary.",
     ):
         assert reason(prompt, body) == "python_empty_key"
         assert reason(prompt + " Use non-empty keys only.", body) is None
         safe = body.replace("prefix=''", "prefix=None").replace("if prefix else", "if prefix is not None else")
         assert reason(prompt, safe) is None
+    named = body.replace("visit", "flatten_dict")
+    assert reason("Join keys with underscores at every depth.", named) == "python_empty_key"
 
 
 def test_local_kv_parser_skips_malformed_values() -> None:

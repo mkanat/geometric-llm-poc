@@ -2055,10 +2055,11 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
     excl_fps = ["fp_a", "fp_b"]
     excl_sha = hashlib.sha256("\n".join(sorted(excl_fps)).encode("utf-8")).hexdigest()
     _ = (bdir / "eval_exclusions.json").write_text(
-        json.dumps({"seed": 42, "fingerprints": excl_fps}), encoding="utf-8"
+        json.dumps({"seed": 42, "cases_per_domain": 128, "fingerprints": excl_fps}), encoding="utf-8"
     )
     man_json = cast("dict[str, object]", json.loads((bdir / "manifest.json").read_text(encoding="utf-8")))
     man_json["exclusion_sha256"] = excl_sha
+    man_json["exclusion_cases_per_domain"] = 128
     _ = (bdir / "manifest.json").write_text(json.dumps(man_json), encoding="utf-8")
     comp_json = cast("dict[str, object]", json.loads((bdir / "COMPLETE.json").read_text(encoding="utf-8")))
     comp_json["manifest_sha256"] = sha256_file(bdir / "manifest.json")
@@ -2086,9 +2087,6 @@ def test_codex_sft_v2_worker_p1_fixes(tmp_path: Path, monkeypatch: pytest.Monkey
         )
 
     # Round-4: Frozen `eval_exclusions.json` with `cases_per_domain=128` rejects non-fixture eval requesting 160!
-    _ = (bdir / "eval_exclusions.json").write_text(
-        json.dumps({"seed": 42, "cases_per_domain": 128, "fingerprints": excl_fps}), encoding="utf-8"
-    )
     with pytest.raises(
         ValueError, match=r"eval_exclusions\.json froze 128 cases_per_domain < requested eval cases_per_domain=160"
     ):

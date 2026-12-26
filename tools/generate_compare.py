@@ -1,7 +1,7 @@
-"""Generate matched multi-paragraph side-by-side completions from ARO 3B and OLMo 3 3B locally on CPU.
+"""Generate matched multi-paragraph side-by-side completions from ARO 717M 21B and OLMo 3 3B locally on CPU.
 
 Reuses `LocalAROGenerator` and `LocalOLMo3Generator` from `tools/eval_explorer.py` (zero HF
-dependencies, zero cloud cost) and saves `results/public_evals/generations.json`.
+dependencies, zero cloud cost) and saves `results/public_evals/generations_21b_vs_olmo3.json`.
 
 Usage:
   uv run python tools/generate_compare.py
@@ -27,10 +27,11 @@ if str(_REPO_ROOT) not in sys.path:
 
 from tools.eval_explorer import LocalAROGenerator, LocalOLMo3Generator  # noqa: E402
 
-_DEFAULT_ARO_CKPT = _REPO_ROOT / "tmp/aro_3b_cooled.pt"
+_DEFAULT_ARO_CKPT = _REPO_ROOT / "tmp/aro_717m_cd2_21b_cooled.pt"
 _DEFAULT_OLMO3_CKPT = _REPO_ROOT / "tmp/olmo3_3b_cooled.pt"
 _DEFAULT_TOKENIZER = _REPO_ROOT / "tmp/sota_v4_tokenizer.json"
-_DEFAULT_OUT = _REPO_ROOT / "results/public_evals/generations.json"
+_DEFAULT_ARO_TOKENIZER = _REPO_ROOT / "tmp/sota_v5_tokenizer.json"
+_DEFAULT_OUT = _REPO_ROOT / "results/public_evals/generations_21b_vs_olmo3.json"
 
 _PROMPTS: tuple[dict[str, str], ...] = (
     {
@@ -203,7 +204,7 @@ def main() -> None:  # noqa: PLR0914
     _ = parser.add_argument("--aro-checkpoint", type=Path, default=_DEFAULT_ARO_CKPT)
     _ = parser.add_argument("--olmo3-checkpoint", type=Path, default=_DEFAULT_OLMO3_CKPT)
     _ = parser.add_argument("--tokenizer", type=Path, default=_DEFAULT_TOKENIZER)
-    _ = parser.add_argument("--aro-tokenizer", type=Path, default=None)
+    _ = parser.add_argument("--aro-tokenizer", type=Path, default=_DEFAULT_ARO_TOKENIZER)
     _ = parser.add_argument("--olmo3-tokenizer", type=Path, default=None)
     _ = parser.add_argument("--out", type=Path, default=_DEFAULT_OUT)
     _ = parser.add_argument("--max-new-tokens", type=int, default=160)
@@ -214,7 +215,7 @@ def main() -> None:  # noqa: PLR0914
     aro_ckpt = cast("Path", args.aro_checkpoint)
     olmo_ckpt = cast("Path", args.olmo3_checkpoint)
     tok_path = cast("Path", args.tokenizer)
-    aro_tok = cast("Path | None", args.aro_tokenizer) or tok_path
+    aro_tok = cast("Path", args.aro_tokenizer)
     olmo_tok = cast("Path | None", args.olmo3_tokenizer) or tok_path
     out_path = cast("Path", args.out)
     max_new = cast("int", args.max_new_tokens)

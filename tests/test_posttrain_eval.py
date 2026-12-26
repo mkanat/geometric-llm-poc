@@ -69,7 +69,7 @@ def _tiny_model() -> AROLanguageModel:
 
 
 def test_evaluate_stage_exact_denominators_and_long_context() -> None:
-    """`evaluate_stage` runs greedy FP32 eval, tracks exclusions, raw BPB, and long context."""
+    """`evaluate_stage` runs greedy FP32 eval, counts scored cases, raw BPB, and long context."""
     model = _tiny_model()
     _ = model.train()
     panel = EvalPanel(
@@ -78,9 +78,7 @@ def test_evaluate_stage_exact_denominators_and_long_context() -> None:
         cases=(
             EvalCase("m1", "g1", "math", (0, 5, 6, 7), max_new_tokens=4),
             EvalCase("m2", "g1", "math", (0, 8, 9, 10), max_new_tokens=4),
-            EvalCase("m_skip", "g2", "math", (0, 11, 12), max_new_tokens=4, eligible=False),
             EvalCase("c1", "g3", "chat", (0, 13, 14), max_new_tokens=3),
-            EvalCase("c_empty_skip", "g4", "code", (0, 15, 16), max_new_tokens=3, eligible=False),
         ),
         raw_windows=((0, 5, 6, 7, 8, 9), (0, 10, 11, 12, 13, 14)),
         raw_window_utf8_bytes=(10, 12),
@@ -105,11 +103,9 @@ def test_evaluate_stage_exact_denominators_and_long_context() -> None:
     assert model.training
     assert rep.exploratory is True
     assert rep.domains["math"].eligible == 2
-    assert rep.domains["math"].excluded == 1
     assert rep.domains["math"].passed == 1
     assert rep.domains["math"].pass_rate == pytest.approx(0.5)
-    assert rep.domains["code"].eligible == 0
-    assert rep.domains["code"].excluded == 1
+    assert set(rep.domains) == {"math", "chat"}
     assert rep.raw_scored_targets == 10
     assert rep.raw_scored_utf8_bytes == 22
     assert rep.raw_bpb is not None
@@ -168,7 +164,6 @@ def _make_report(  # noqa: PLR0913
         domains[dom] = DomainMetrics(
             domain=dom,
             eligible=n,
-            excluded=0,
             passed=passed,
             pass_rate=passed / n,
             mean_score=sum(scores) / n,
@@ -319,8 +314,8 @@ def _passing_long_ext_pair(  # noqa: PLR0913
     total = n_short + n_long
     p_passed = sum(1 for c in p_cases if c.passed)
     c_passed = sum(1 for c in c_cases if c.passed)
-    p_dom = DomainMetrics("grounding", total, 0, p_passed, p_passed / total, p_passed / total, 1.0, 8.0)
-    c_dom = DomainMetrics("grounding", total, 0, c_passed, c_passed / total, c_passed / total, 1.0, 8.0)
+    p_dom = DomainMetrics("grounding", total, p_passed, p_passed / total, p_passed / total, 1.0, 8.0)
+    c_dom = DomainMetrics("grounding", total, c_passed, c_passed / total, c_passed / total, 1.0, 8.0)
     raw_targets = 131_072 if panel_kind == "locked" else 1000
     long_docs = 64 if panel_kind == "locked" else 0
     p_rep = StageEvalReport(
@@ -567,7 +562,7 @@ def test_eval_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0
         "sft",
         {"chat": [1.0] * 10, "math": [0.5] * 20, "grounding": [0.5] * 20, "tools": [0.5] * 20},
     )
-    with pytest.raises(ValueError, match="different eligible subsets"):
+    with pytest.raises(ValueError, match="different case subsets"):
         _ = promotion_report("sft", parent, subset_child, n_resamples=200)
     bad_group_cases = tuple(
         EvalCaseResult(
@@ -778,7 +773,7 @@ def test_eval_short_preference_and_exhausted_tool_budget() -> None:  # noqa: PLR
 
     ext_mism_c = replace(
         ext_c,
-        domains={**ext_c.domains, "chat": DomainMetrics("chat", 0, 1, 0, 0.0, 0.0, 0.0, 0.0)},
+        domains={**ext_c.domains, "chat": DomainMetrics("chat", 0, 0, 0.0, 0.0, 0.0, 0.0)},
     )
     assert promotion_report("long_extension", ext_p, ext_mism_c, n_resamples=10_000, seed=7).promote is False
 
@@ -1001,7 +996,7 @@ def test_sft_promotion_engineering_floors_reject_weak_or_broken_stops() -> None:
     # Single-fault: low valid_stop_rate (< 0.95) on generative domains (`chat` and `code`) flips promote True -> False.
     for dom_name, bad_stop in (("chat", 0.92), ("code", 0.0)):
         bad_domains = dict(full_pass.domains)
-        bad_domains[dom_name] = DomainMetrics(dom_name, 32, 0, 32, 1.0, 1.0, bad_stop, 16.0)
+        bad_domains[dom_name] = DomainMetrics(dom_name, 32, 32, 1.0, 1.0, bad_stop, 16.0)
         low_stop_child = replace(full_pass, domains=bad_domains)
         r_stop = promotion_report("sft", base_zero, low_stop_child, reference_report=base_zero, n_resamples=200)
         assert r_stop.promote is False

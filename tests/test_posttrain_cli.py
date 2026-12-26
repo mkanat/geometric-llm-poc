@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, override
@@ -37,6 +38,7 @@ from aro.train.posttrain_config import (
     gpu_hourly_rate_usd,
     load_data_config,
 )
+from aro.train.posttrain_state import BoundarySnapshot
 from tests.tiny_release import build_release
 from tests.tiny_tokenizer import train_tiny_tokenizer
 from tools import modal_posttrain as mp_mod
@@ -116,6 +118,95 @@ def _ext_8k_spec(**overrides: object) -> PostTrainSpec:
     if eff.get("pref_method") == "off" and "pref_pairs" not in eff:
         eff["pref_pairs"] = 0
     return replace(base, **eff)  # type: ignore[arg-type]
+
+
+def _snapshot(  # noqa: PLR0913
+    stage: str,
+    step: int,
+    *,
+    scored_tokens: int = 0,
+    lineage_sha256: str = "",
+    parent_sha256: str = "",
+    input_sha256: str = "",
+) -> dict[str, object]:
+    """Build the boundary snapshot mapping that a boundary and its sidecar record."""
+    return asdict(
+        BoundarySnapshot(
+            stage=stage,
+            step=step,
+            policy_version=0,
+            data_cursor=step,
+            consumed_tokens=0,
+            scored_tokens=scored_tokens,
+            spend_usd=0.0,
+            parent_sha256=parent_sha256,
+            input_sha256=input_sha256,
+            lineage_sha256=lineage_sha256,
+        )
+    )
+
+
+def _write_boundary(
+    resume_path: Path,
+    snapshot: Mapping[str, object],
+    *,
+    resume_bytes: bytes | None = None,
+    infer_bytes: bytes = b"infer",
+    infer_sha256: str | None = None,
+) -> Path:
+    """Write a boundary, its inference checkpoint and its `.meta.json` sidecar; return the inference path."""
+    import torch  # noqa: PLC0415
+
+    infer_path = resume_path.with_name(f"checkpoint_step_{int(str(snapshot['step'])):06d}.pt")
+    if resume_bytes is None:
+        torch.save({"snapshot": snapshot}, resume_path)
+    else:
+        _ = resume_path.write_bytes(resume_bytes)
+    _ = infer_path.write_bytes(infer_bytes)
+    _ = resume_path.with_suffix(".meta.json").write_text(
+        json.dumps(
+            {
+                "resume_filename": resume_path.name,
+                "resume_sha256": sha256_file(resume_path),
+                "infer_checkpoint": infer_path.name,
+                "infer_sha256": infer_sha256 or sha256_file(infer_path),
+                "snapshot": snapshot,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return infer_path
+
+
+def _campaign_manifest(
+    plan: PostTrainSpec,
+    run_name: str,
+    *,
+    accepted_parent: str,
+    accepted_parent_sha256: str,
+    **overrides: object,
+) -> dict[str, object]:
+    """Build a campaign manifest with every key that `execute_orchestration` persists."""
+    return {
+        "run_name": run_name,
+        "attempt_id": f"{run_name}_00000000",
+        "plan_sha256": plan.canonical_sha256(),
+        "initial_parent": plan.parent_path,
+        "accepted_parent": accepted_parent,
+        "accepted_parent_sha256": accepted_parent_sha256,
+        "dev_parent": accepted_parent,
+        "dev_parent_sha256": accepted_parent_sha256,
+        "candidate_checkpoint": None,
+        "candidate_checkpoint_sha256": None,
+        "completed_stages": [],
+        "stage_verdicts": {},
+        "pending_eval": None,
+        "pending_locked_eval": None,
+        "locked_baseline": None,
+        "locked_baseline_sha256": None,
+        "locked_verdict": None,
+        **overrides,
+    }
 
 
 def _write_temp_campaign_config(
@@ -271,6 +362,12 @@ class _StubReleaseProbe(LocalVolumeProbe):
         self._tested_code_config_sha256: str | None = tested_code_config_sha256
 
     @override
+    def read_json(self, rel_or_abs_path: str) -> dict[str, object] | None:
+        if rel_or_abs_path == f"posttrain/data/{self._stub_build_id}/eval_exclusions.json":
+            return {"seed": 42, "cases_per_domain": 128, "fingerprints": []}
+        return super().read_json(rel_or_abs_path)
+
+    @override
     def inspect_release(
         self,
         build_relpath: str,
@@ -310,6 +407,8 @@ class _StubReleaseProbe(LocalVolumeProbe):
             pref_ids_sha256="",
             pref_chosen_mask_sha256="",
             pref_rejected_mask_sha256="",
+            exclusion_sha256=hashlib.sha256(b"").hexdigest(),
+            exclusion_cases_per_domain=128,
         )
         return ReleaseInspection(
             manifest=manifest,
@@ -477,6 +576,7 @@ class _FakeExecutor:
                     "lineage_sha256": plan.phase_canonical_sha256("calibrate", effective_parent_sha=parent_sha256),
                     "probes_executed": ["sft", "rl", "eval"],
                     "final_loss": 2.5,
+                    "truncated_by_deadline": False,
                     "short_sft_pos_per_s": 4000.0,
                     "long_sft_pos_per_s": 1000.0,
                     "rl_action_tok_per_s": 300.0,
@@ -609,6 +709,7 @@ def test_v7_calibration_prices_the_resolved_schedule_only_for_the_matching_recip
         "probes_executed": ["sft"],
         "short_sft_pos_per_s": 20_000.0,
         "final_loss": 1.0,
+        "truncated_by_deadline": False,
     }
     probe.write_json(path, receipt)
     assert preview(spec)["admitted"] is True
@@ -1154,15 +1255,14 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     # but remaining-work admission succeeds AND dispatches pref/rl from `runs/sft_promoted.pt`!
     probe.write_json(
         "posttrain/res_camp/campaign_manifest.json",
-        {
-            "run_name": "res_camp",
-            "plan_sha256": plan_res_all.canonical_sha256(),
-            "accepted_parent": "runs/sft_promoted.pt",
-            "accepted_parent_sha256": "c" * 64,
-            "completed_stages": ["sft"],
-            "stage_verdicts": {"sft": "promoted"},
-            "pending_eval": None,
-        },
+        _campaign_manifest(
+            plan_res_all,
+            "res_camp",
+            accepted_parent="runs/sft_promoted.pt",
+            accepted_parent_sha256="c" * 64,
+            completed_stages=["sft"],
+            stage_verdicts={"sft": "promoted"},
+        ),
     )
     res_led = tmp_path / "res_led.json"
     save_ledger(res_led, BudgetLedger(spent_usd=30.0))
@@ -1170,7 +1270,7 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
 
     fake_pref_res = probe_root / "runs" / "fake_pref_res.pt"
     fake_pref_res.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"snapshot": {"stage": "pref", "step": 0, "data_cursor": 0}}, fake_pref_res)
+    _ = _write_boundary(fake_pref_res, _snapshot("pref", 0))
     fake_res_camp = _FakeExecutor(pref_promoted=True, rl_promoted=True)
     res_camp_out = execute_orchestration(
         replace(plan_res_all, resume_from="runs/fake_pref_res.pt"),
@@ -1200,10 +1300,9 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
     assert load_ledger(ledger_fail).running_usd > 0.0
 
     # Real late resume at step 128 on 129-step SFT executes ONLY step 128->129, NEVER replaying 0..128 (Round 3 #3)!
-    import torch  # noqa: PLC0415
 
     late_ckpt = tmp_path / "resume_step_000128.pt"
-    torch.save({"snapshot": {"stage": "sft", "step": 128, "data_cursor": 128}}, late_ckpt)
+    _ = _write_boundary(late_ckpt, _snapshot("sft", 128))
     plan_late = _spec(
         stage="sft",
         sft_steps=129,
@@ -1278,7 +1377,7 @@ def test_modal_posttrain_cli_dry_run_budget_exhaustion_extension_gate_and_modal_
         peak_lr=0.008,
     )
     ext_resume_ckpt = tmp_path / "resume_160k.pt"
-    torch.save({"step": 160_000, "training_config": ext_base_spec.to_payload()}, ext_resume_ckpt)
+    torch.save({"global_step": 160_000, "training_config": ext_base_spec.to_payload()}, ext_resume_ckpt)
     plan_max = _ext_8k_spec(
         parent_path="runs/base_21b.pt",
         extension_resume=str(ext_resume_ckpt),
@@ -1426,8 +1525,6 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Round 5 P0-2, P0-3, P1-1, P1-7, P1-8, P1-10, P1-11 regression tests."""
-    import torch  # noqa: PLC0415
-
     # P0-2 (1): Locked rejection durably reverts `campaign_manifest.json` so restart returns baseline (NOT rejected RL!).
     probe_rej = _StubReleaseProbe(tmp_path / "p_rej")
     plan_lk = _spec(
@@ -1454,27 +1551,25 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     probe_pend = _StubReleaseProbe(tmp_path / "p_pend")
     probe_pend.write_json(
         "posttrain/lk_pend/campaign_manifest.json",
-        {
-            "run_name": "lk_pend",
-            "plan_sha256": plan_lk.canonical_sha256(),
-            "accepted_parent": "runs/sft.pt",
-            "accepted_parent_sha256": "c" * 64,
-            "dev_parent": "runs/rl.pt",
-            "dev_parent_sha256": "f" * 64,
-            "completed_stages": ["pref", "rl", "sft"],
-            "stage_verdicts": {"sft": "promoted", "pref": "promoted", "rl": "promoted"},
-            "pending_eval": None,
-            "pending_locked_eval": {
+        _campaign_manifest(
+            plan_lk,
+            "lk_pend",
+            accepted_parent="runs/sft.pt",
+            accepted_parent_sha256="c" * 64,
+            dev_parent="runs/rl.pt",
+            dev_parent_sha256="f" * 64,
+            completed_stages=["pref", "rl", "sft"],
+            stage_verdicts={"sft": "promoted", "pref": "promoted", "rl": "promoted"},
+            pending_locked_eval={
                 "stage": "rl",
                 "candidate": "runs/rl.pt",
                 "candidate_sha256": "f" * 64,
                 "baseline": "runs/sft.pt",
                 "baseline_sha256": "c" * 64,
             },
-            "locked_baseline": "runs/sft.pt",
-            "locked_baseline_sha256": "c" * 64,
-            "locked_verdict": None,
-        },
+            locked_baseline="runs/sft.pt",
+            locked_baseline_sha256="c" * 64,
+        ),
     )
     fake_pend = _FakeExecutor(rl_promoted=True)
     res_pend = execute_orchestration(plan_lk, dry_run=False, run_name="lk_pend", executor=fake_pend, volume_probe=probe_pend)
@@ -1494,14 +1589,13 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     )
     probe_ext.write_json(
         "posttrain/ext_pend/campaign_manifest.json",
-        {
-            "run_name": "ext_pend",
-            "plan_sha256": plan_max_p.canonical_sha256(),
-            "accepted_parent": "runs/base.pt",
-            "accepted_parent_sha256": "a" * 64,
-            "completed_stages": [],
-            "pending_eval": {"stage": "long_extension", "candidate": "runs/ext_8k.pt", "candidate_sha256": "b" * 64, "eval_panel": "dev"},
-        },
+        _campaign_manifest(
+            plan_max_p,
+            "ext_pend",
+            accepted_parent="runs/base.pt",
+            accepted_parent_sha256="a" * 64,
+            pending_eval={"stage": "long_extension", "candidate": "runs/ext_8k.pt", "candidate_sha256": "b" * 64, "baseline": "runs/base.pt", "baseline_sha256": "a" * 64, "eval_panel": "dev"},
+        ),
     )
     fake_ext_pend = _FakeExecutor(ext_promoted=False)
     res_ext_pend = execute_orchestration(plan_max_p, dry_run=False, run_name="ext_pend", executor=fake_ext_pend, volume_probe=probe_ext)
@@ -1579,7 +1673,7 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
     local_stale = tmp_path / "stale_ledger.json"
     save_ledger(local_stale, BudgetLedger(spent_usd=1.0))
     probe_led = LocalVolumeProbe(tmp_path / "vol_led")
-    probe_led.write_json("posttrain/c1/campaign_ledger.json", {"spent_usd": 42.0, "running_usd": 3.0, "build_receipt_usd": 1.5})
+    probe_led.write_json("posttrain/c1/campaign_ledger.json", asdict(BudgetLedger(spent_usd=42.0, running_usd=3.0, build_receipt_usd=1.5)))
     loaded_led = load_ledger(local_stale, probe=probe_led, volume_ledger_relpath="posttrain/c1/campaign_ledger.json")
     assert loaded_led.spent_usd == pytest.approx(42.0)
     assert loaded_led.running_usd == pytest.approx(3.0)
@@ -1616,27 +1710,8 @@ def test_round5_orchestrator_locked_restart_spend_resume_calibration_and_deadlin
         budget_ceiling_usd=50.0,
     )
     res_ckpt = b_dir / "resume_step_000002.pt"
-    inf_ckpt = b_dir / "checkpoint_step_000002.pt"
-    done_snap: dict[str, object] = {
-        "stage": "sft",
-        "step": 2,
-        "data_cursor": 2,
-        "scored_tokens": 128,
-        "lineage_sha256": plan_done.phase_canonical_sha256("sft"),
-    }
-    torch.save({"snapshot": done_snap}, res_ckpt)
-    torch.save({"summary": {"step": 2}}, inf_ckpt)
-    _ = res_ckpt.with_suffix(".meta.json").write_text(
-        json.dumps(
-            {
-                "resume_filename": res_ckpt.name,
-                "resume_sha256": sha256_file(res_ckpt),
-                "infer_checkpoint": inf_ckpt.name,
-                "infer_sha256": sha256_file(inf_ckpt),
-                "snapshot": done_snap,
-            }
-        ),
-        encoding="utf-8",
+    inf_ckpt = _write_boundary(
+        res_ckpt, _snapshot("sft", 2, scored_tokens=128, lineage_sha256=plan_done.phase_canonical_sha256("sft"))
     )
     plan_done_res = replace(plan_done, resume_from=str(res_ckpt))
     fake_done = _FakeExecutor(rl_promoted=False)
@@ -1759,26 +1834,20 @@ def test_calibration_receipt_repricing_and_single_field_invalidation(tmp_path: P
         ("final_loss", 0.0),
         ("final_loss", -1.0),
         ("gpu", "H200"),
-        ("gpu", None),
         ("sft_fp8", "safe"),
         ("max_seq_len", 8192),
         ("parent_sha256", "b" * 64),
         ("parent_sha256", ""),
-        ("parent_sha256", None),
         ("build_id", "wrong_build"),
         ("world_size", 1),
         ("batch_positions", 32_768),
         ("lineage_sha256", "0" * 64),
-        ("lineage_sha256", None),
         ("probes_executed", "sft"),
         ("probes_executed", []),
     )
     for idx, (field_name, bad_val) in enumerate(invalid_mutations):
         mut = dict(valid_receipt)
-        if bad_val is None:
-            del mut[field_name]
-        else:
-            mut[field_name] = bad_val
+        mut[field_name] = bad_val
         run_tag = f"cal_bad_{idx}"
         probe.write_json(f"posttrain/{run_tag}/calibration_receipt.json", mut)
         got = _stage_usds(run_tag)
@@ -1855,12 +1924,12 @@ def test_codex_doublecheck_p0_and_p1_regressions(tmp_path: Path) -> None:
                         "lineage_sha256": plan.phase_canonical_sha256("calibrate", effective_parent_sha=parent_sha256),
                         "probes_executed": ["sft", "pref", "rl", "eval"],
                         "final_loss": 2.5,
+                        "truncated_by_deadline": False,
                         "short_sft_pos_per_s": 3000.0,
                         "long_sft_pos_per_s": 800.0,
                         "pref_pos_per_s": 2400.0,
                         "rl_action_tok_per_s": 280.0,
                         "observed_mean_gen_tokens": 256.0,
-                        "truncated_by_deadline": False,
                     },
                 )
             return out
@@ -1928,23 +1997,24 @@ def test_pending_eval_resume_does_not_double_count_stage_or_eval(tmp_path: Path)
     )
     probe.write_json(
         "posttrain/pend_sft/campaign_manifest.json",
-        {
-            "run_name": "pend_sft",
-            "plan_sha256": plan.canonical_sha256(),
-            "accepted_parent": "runs/base.pt",
-            "accepted_parent_sha256": "a" * 64,
-            "completed_stages": [],
-            "pending_eval": {
+        _campaign_manifest(
+            plan,
+            "pend_sft",
+            accepted_parent="runs/base.pt",
+            accepted_parent_sha256="a" * 64,
+            pending_eval={
                 "stage": "sft",
                 "candidate": "runs/sft_192.pt",
                 "candidate_sha256": "b" * 64,
+                "baseline": "runs/base.pt",
+                "baseline_sha256": "a" * 64,
                 "eval_panel": "dev",
             },
-        },
+        ),
     )
     probe.write_json(
         "posttrain/pend_sft/campaign_ledger.json",
-        {"spent_usd": 4.65, "running_usd": 0.0, "build_receipt_usd": 0.12},
+        asdict(BudgetLedger(spent_usd=4.65, build_receipt_usd=0.12)),
     )
 
     class _RealisticLiteExec(_FakeExecutor):
@@ -2171,19 +2241,20 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
     probe_pend_sft = _StubReleaseProbe(tmp_path / "pend_sft_rej")
     probe_pend_sft.write_json(
         "posttrain/sft_rej_pend/campaign_manifest.json",
-        {
-            "run_name": "sft_rej_pend",
-            "plan_sha256": plan_all_small.canonical_sha256(),
-            "accepted_parent": "runs/base.pt",
-            "accepted_parent_sha256": parent_sha,
-            "completed_stages": [],
-            "pending_eval": {
+        _campaign_manifest(
+            plan_all_small,
+            "sft_rej_pend",
+            accepted_parent="runs/base.pt",
+            accepted_parent_sha256=parent_sha,
+            pending_eval={
                 "stage": "sft",
                 "candidate": "runs/sft.pt",
                 "candidate_sha256": "c" * 64,
+                "baseline": "runs/base.pt",
+                "baseline_sha256": parent_sha,
                 "eval_panel": "dev",
             },
-        },
+        ),
     )
     fake_pend_rej = _FakeExecutor(sft_promoted=False, pref_promoted=True, rl_promoted=True)
     res_pend_rej = execute_orchestration(
@@ -2246,7 +2317,7 @@ def test_ws1_standalone_sft_eval_after_rejected_sft_halt_phase_budgets_and_cli( 
         global_batch_tokens=131_072,
         peak_lr=0.008,
     )
-    _torch_ext.save({"step": 160_000, "training_config": ext_only_base.to_payload()}, ext_only_ckpt)
+    _torch_ext.save({"global_step": 160_000, "training_config": ext_only_base.to_payload()}, ext_only_ckpt)
     plan_ext_only = _ext_8k_spec(
         stage="long_extension",
         gpu="H100:8",
@@ -2302,7 +2373,13 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     ]
     man = build_release(
         rows,
-        PostTrainBuildRecipe("pt_exact", buckets=(2048,), batch_positions=4096, min_utilization=0.5),
+        PostTrainBuildRecipe(
+            "pt_exact",
+            buckets=(2048,),
+            batch_positions=4096,
+            min_utilization=0.5,
+            exclusion_cases_per_domain=128,
+        ),
         tok,
         build_dir,
         tokenizer_sha256=sha256_file(tok_path),
@@ -2393,20 +2470,20 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     )
     probe_sa.write_json(
         "posttrain/sa_pend/campaign_manifest.json",
-        {
-            "run_name": "sa_pend",
-            "plan_sha256": plan_sa.canonical_sha256(),
-            "accepted_parent": "runs/base.pt",
-            "accepted_parent_sha256": parent_sha,
-            "completed_stages": [],
-            "stage_verdicts": {},
-            "pending_eval": {
+        _campaign_manifest(
+            plan_sa,
+            "sa_pend",
+            accepted_parent="runs/base.pt",
+            accepted_parent_sha256=parent_sha,
+            pending_eval={
                 "stage": "sft",
                 "candidate": "runs/sft_cand.pt",
                 "candidate_sha256": "c" * 64,
+                "baseline": "runs/base.pt",
+                "baseline_sha256": parent_sha,
                 "eval_panel": "dev",
             },
-        },
+        ),
     )
     fake_sa_rec = _FakeExecutor(sft_promoted=False)
     res_sa_rec = execute_orchestration(
@@ -2437,19 +2514,20 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     plan_sa_lk = _spec(stage="sft", eval_after="locked", sft_steps=4, parent_path="runs/base.pt", parent_sha256=parent_sha)
     probe_sa_lk.write_json(
         "posttrain/sa_lk/campaign_manifest.json",
-        {
-            "run_name": "sa_lk",
-            "plan_sha256": plan_sa_lk.canonical_sha256(),
-            "accepted_parent": "runs/base.pt",
-            "accepted_parent_sha256": parent_sha,
-            "completed_stages": [],
-            "pending_eval": {
+        _campaign_manifest(
+            plan_sa_lk,
+            "sa_lk",
+            accepted_parent="runs/base.pt",
+            accepted_parent_sha256=parent_sha,
+            pending_eval={
                 "stage": "sft",
                 "candidate": "runs/sft_cand.pt",
                 "candidate_sha256": "c" * 64,
+                "baseline": "runs/base.pt",
+                "baseline_sha256": parent_sha,
                 "eval_panel": "locked",
             },
-        },
+        ),
     )
     dry_sa_lk = execute_orchestration(plan_sa_lk, dry_run=True, run_name="sa_lk", volume_probe=probe_sa_lk)
     assert [cast("dict[str, object]", j)["kind"] for j in cast("list[object]", dry_sa_lk["scheduled_jobs"])] == [
@@ -2510,11 +2588,6 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     b_dir = tmp_path / "bound_lin"
     b_dir.mkdir()
     res_p = b_dir / "resume_step_000002.pt"
-    inf_p = b_dir / "checkpoint_step_000002.pt"
-    _ = res_p.write_bytes(b"not-even-a-torch-pickle")
-    _ = inf_p.write_bytes(b"fake-infer-weights")
-    res_sha = sha256_file(res_p)
-    inf_sha = sha256_file(inf_p)
     good_par = "2" * 64
     good_inp = "3" * 64
     probe_lin = _StubReleaseProbe(b_dir, manifest_sha256=good_inp)
@@ -2527,23 +2600,9 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     )
     good_lin = plan_bound.phase_canonical_sha256("sft")
 
-    def _write_meta(snap_dict: Mapping[str, object], *, infer_sha_val: str = inf_sha) -> None:
-        _ = res_p.with_suffix(".meta.json").write_text(
-            json.dumps(
-                {
-                    "resume_filename": res_p.name,
-                    "resume_sha256": res_sha,
-                    "infer_checkpoint": inf_p.name,
-                    "infer_sha256": infer_sha_val,
-                    "snapshot": snap_dict,
-                }
-            ),
-            encoding="utf-8",
-        )
-
-    _write_meta(
-        {"stage": "sft", "step": 2, "data_cursor": 2, "lineage_sha256": good_lin, "parent_sha256": good_par, "input_sha256": good_inp}
-    )
+    good_snap = _snapshot("sft", 2, lineage_sha256=good_lin, parent_sha256=good_par, input_sha256=good_inp)
+    inf_p = _write_boundary(res_p, good_snap, resume_bytes=b"not-even-a-torch-pickle")
+    inf_sha = sha256_file(inf_p)
 
     def _forbid_torch_load(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("torch.load must NOT be called when sidecar metadata exists")
@@ -2561,11 +2620,11 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
     assert rec_out["candidate_checkpoint_sha256"] == inf_sha
 
     for bad_snap, err_pat in (
-        ({"stage": "sft", "step": 2, "lineage_sha256": "", "parent_sha256": good_par, "input_sha256": good_inp}, "lineage"),
-        ({"stage": "sft", "step": 2, "lineage_sha256": good_lin, "parent_sha256": "9" * 64, "input_sha256": good_inp}, "parent_sha256"),
-        ({"stage": "sft", "step": 2, "lineage_sha256": good_lin, "parent_sha256": good_par, "input_sha256": "8" * 64}, "input_sha256"),
+        ({**good_snap, "lineage_sha256": ""}, "lineage"),
+        ({**good_snap, "parent_sha256": "9" * 64}, "parent_sha256"),
+        ({**good_snap, "input_sha256": "8" * 64}, "input_sha256"),
     ):
-        _write_meta(bad_snap)
+        _ = _write_boundary(res_p, bad_snap)
         with pytest.raises(ValueError, match=err_pat):
             _ = execute_orchestration(
                 plan_bound,
@@ -2573,10 +2632,7 @@ def test_codex_sft_v2_orchestrator_p1_fixes(  # noqa: PLR0914, PLR0915
                 executor=fake_bound,
                 volume_probe=probe_lin,
             )
-    _write_meta(
-        {"stage": "sft", "step": 2, "lineage_sha256": good_lin, "parent_sha256": good_par, "input_sha256": good_inp},
-        infer_sha_val="0" * 64,
-    )
+    _ = _write_boundary(res_p, good_snap, infer_sha256="0" * 64)
     with pytest.raises(ValueError, match="inference SHA"):
         _ = execute_orchestration(
             plan_bound,
@@ -2672,8 +2728,6 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Round-2 P1 fixes: fail-closed missing release, boundary integrity, calibration binding, affirmative verdict, cached downstream."""
-    import torch  # noqa: PLC0415
-
     from aro.train.posttrain_config import (  # noqa: PLC0415
         eval_baseline_cache_index_relpath,
     )
@@ -2733,15 +2787,14 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     )
     forbid_probe.write_json(
         "posttrain/sft_done_skip/campaign_manifest.json",
-        {
-            "run_name": "sft_done_skip",
-            "plan_sha256": p_all_done.canonical_sha256(),
-            "accepted_parent": "runs/sft_ok.pt",
-            "accepted_parent_sha256": "c" * 64,
-            "completed_stages": ["sft"],
-            "stage_verdicts": {"sft": "promoted"},
-            "pending_eval": None,
-        },
+        _campaign_manifest(
+            p_all_done,
+            "sft_done_skip",
+            accepted_parent="runs/sft_ok.pt",
+            accepted_parent_sha256="c" * 64,
+            completed_stages=["sft"],
+            stage_verdicts={"sft": "promoted"},
+        ),
     )
     with pytest.raises(ValueError, match="Release 'pt_missing' not found"):
         _ = execute_orchestration(p_all_done, dry_run=True, run_name="sft_done_skip", volume_probe=forbid_probe)
@@ -2766,32 +2819,15 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     plan_b_exact = replace(plan_b_short, sft_scored_tokens=999)
 
     def _write_r2_boundary(plan_target: PostTrainSpec) -> str:
-        snap_short: dict[str, object] = {
-            "stage": "sft",
-            "step": 4,
-            "data_cursor": 4,
-            "scored_tokens": 999,
-            "lineage_sha256": plan_target.phase_canonical_sha256("sft"),
-            "parent_sha256": good_par,
-            "input_sha256": good_inp,
-        }
-        torch.save({"snapshot": snap_short}, res_p)
-        _ = inf_p.write_bytes(b"real-infer-weights")
-        r_sha = sha256_file(res_p)
-        i_sha = sha256_file(inf_p)
-        _ = res_p.with_suffix(".meta.json").write_text(
-            json.dumps(
-                {
-                    "resume_filename": res_p.name,
-                    "resume_sha256": r_sha,
-                    "infer_checkpoint": inf_p.name,
-                    "infer_sha256": i_sha,
-                    "snapshot": snap_short,
-                }
-            ),
-            encoding="utf-8",
+        snap_short = _snapshot(
+            "sft",
+            4,
+            scored_tokens=999,
+            lineage_sha256=plan_target.phase_canonical_sha256("sft"),
+            parent_sha256=good_par,
+            input_sha256=good_inp,
         )
-        return i_sha
+        return sha256_file(_write_boundary(res_p, snap_short))
 
     fake_r2_bound = _FakeExecutor()
     _ = _write_r2_boundary(plan_b_short)
@@ -2808,26 +2844,24 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     # Removing sidecar and substituting sibling inference checkpoint MUST FAIL!
     res_p.with_suffix(".meta.json").unlink()
     _ = inf_p.write_bytes(b"substituted-sibling-checkpoint")
-    with pytest.raises(ValueError, match="verified resume_sha256"):
+    with pytest.raises(ValueError, match="not found or unreadable"):
         _ = execute_orchestration(plan_b_exact, dry_run=False, executor=fake_r2_bound, volume_probe=probe_b)
     assert fake_r2_bound.calls == []
 
-    # 3. P1 #5: Legacy/partial manifest with `completed_stages=["sft"]` WITHOUT affirmative `"promoted"` verdict HALTS with `sft_not_promoted`!
+    # 3. P1 #5: Manifest with `completed_stages=["sft"]` WITHOUT affirmative `"promoted"` verdict HALTS with `sft_not_promoted`!
     probe_verdict = LocalVolumeProbe(tmp_path / "r2_verdict")
     p_all_v = _spec(
         stage="all", sft_steps=4, pref_pairs=128, rl_prompts=32, parent_path="runs/base.pt", parent_sha256=parent_sha
     )
     probe_verdict.write_json(
         "posttrain/no_verdict/campaign_manifest.json",
-        {
-            "run_name": "no_verdict",
-            "plan_sha256": p_all_v.canonical_sha256(),
-            "accepted_parent": "runs/base.pt",
-            "accepted_parent_sha256": parent_sha,
-            "completed_stages": ["sft"],
-            "stage_verdicts": {},
-            "pending_eval": None,
-        },
+        _campaign_manifest(
+            p_all_v,
+            "no_verdict",
+            accepted_parent="runs/base.pt",
+            accepted_parent_sha256=parent_sha,
+            completed_stages=["sft"],
+        ),
     )
     fake_no_v = _FakeExecutor(pref_promoted=True, rl_promoted=True)
     res_no_v = execute_orchestration(
@@ -2860,7 +2894,7 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
     # Clear the injected running reservation from the crashed test run and resume WITHOUT passing baseline args!
     probe_pb.write_json(
         "posttrain/pb_run/campaign_ledger.json",
-        {"spent_usd": 0.5, "running_usd": 0.0, "build_receipt_usd": 0.0},
+        asdict(BudgetLedger(spent_usd=0.5)),
     )
     fake_res_pb = _FakeExecutor(sft_promoted=True)
     res_pb = execute_orchestration(
@@ -2913,8 +2947,6 @@ def test_codex_round2_p1_orchestrator_fixes(  # noqa: PLR0914, PLR0915
 
 def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
     """Round-3 fixes: exact step check, calibration lineage/gpu binding, later-stage resume identity, and all 4 release-capacity rejections."""
-    import torch  # noqa: PLC0415
-
     from aro.data.posttrain_data import (  # noqa: PLC0415
         PostTrainBuildRecipe,
         PostTrainRow,
@@ -2930,7 +2962,6 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     b_dir = tmp_path / "r3_exact_step"
     b_dir.mkdir()
     res_p = b_dir / "resume_step_000003.pt"
-    inf_p = b_dir / "checkpoint_step_000003.pt"
     par_sha = "2" * 64
     inp_sha = "3" * 64
     plan_exact2 = _spec(
@@ -2940,28 +2971,16 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
         parent_sha256=par_sha,
         resume_from=str(res_p),
     )
-    snap3: dict[str, object] = {
-        "stage": "sft",
-        "step": 3,
-        "data_cursor": 3,
-        "scored_tokens": 500,
-        "lineage_sha256": plan_exact2.phase_canonical_sha256("sft"),
-        "parent_sha256": par_sha,
-        "input_sha256": inp_sha,
-    }
-    torch.save({"snapshot": snap3}, res_p)
-    _ = inf_p.write_bytes(b"infer-3")
-    _ = res_p.with_suffix(".meta.json").write_text(
-        json.dumps(
-            {
-                "resume_filename": res_p.name,
-                "resume_sha256": sha256_file(res_p),
-                "infer_checkpoint": inf_p.name,
-                "infer_sha256": sha256_file(inf_p),
-                "snapshot": snap3,
-            }
+    _ = _write_boundary(
+        res_p,
+        _snapshot(
+            "sft",
+            3,
+            scored_tokens=500,
+            lineage_sha256=plan_exact2.phase_canonical_sha256("sft"),
+            parent_sha256=par_sha,
+            input_sha256=inp_sha,
         ),
-        encoding="utf-8",
     )
     fake_r3_exact = _FakeExecutor()
     with pytest.raises(ValueError, match="progress 3 != expected 2"):
@@ -2993,7 +3012,13 @@ def test_codex_round3_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     ]
     man_r3 = build_release(
         rows,
-        PostTrainBuildRecipe("pt_r3", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
+        PostTrainBuildRecipe(
+            "pt_r3",
+            buckets=(2048,),
+            batch_positions=2048,
+            min_utilization=0.5,
+            exclusion_cases_per_domain=128,
+        ),
         tok,
         rel_dir,
         pairs=(),
@@ -3145,7 +3170,13 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
     ]
     man_r4 = build_release(
         rows,
-        PostTrainBuildRecipe("pt_r4", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
+        PostTrainBuildRecipe(
+            "pt_r4",
+            buckets=(2048,),
+            batch_positions=2048,
+            min_utilization=0.5,
+            exclusion_cases_per_domain=128,
+        ),
         tok,
         rel_dir,
         pairs=(),
@@ -3244,11 +3275,16 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
                     pref_ids_sha256="",
                     pref_chosen_mask_sha256="",
                     pref_rejected_mask_sha256="",
+                    exclusion_sha256=hashlib.sha256(b"").hexdigest(),
+                    exclusion_cases_per_domain=128,
                 ),
                 manifest_sha256="",
             )
 
     probe_6w = _SixWindowProbe(tmp_path / "vol_6w")
+    probe_6w.write_json(
+        "posttrain/data/pt_6win/eval_exclusions.json", {"seed": 42, "cases_per_domain": 128, "fingerprints": []}
+    )
     cal_6w_plan = _spec(
         stage="calibrate",
         calibrate_for="sft",
@@ -3337,10 +3373,6 @@ def test_codex_round4_orchestrator_fixes(tmp_path: Path) -> None:  # noqa: PLR09
 
 def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_order(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
     """Round 5 fixes: fixture/exclusion pre-admission checks, incompatible-stage resume rejection, chained partial ext, 8K cal order."""
-    from dataclasses import asdict  # noqa: PLC0415
-
-    import torch  # noqa: PLC0415
-
     from aro.data.chat_format import ChatConversation, ChatTurn  # noqa: PLC0415
     from aro.data.posttrain_data import PostTrainBuildRecipe, PostTrainRow  # noqa: PLC0415
     from aro.data.scaling_corpus import (  # noqa: PLC0415
@@ -3349,7 +3381,6 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
         sha256_file,
     )
     from aro.train.posttrain_config import planned_jobs  # noqa: PLC0415
-    from aro.train.posttrain_state import BoundarySnapshot  # noqa: PLC0415
 
     tok_path = _write_tiny_tokenizer(tmp_path / "tok.json")
     tok = load_verified_tokenizer(tok_path)
@@ -3372,7 +3403,13 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
     ]
     _ = build_release(
         rows,
-        PostTrainBuildRecipe("pt_r5_rel", buckets=(2048,), batch_positions=2048, min_utilization=0.5),
+        PostTrainBuildRecipe(
+            "pt_r5_rel",
+            buckets=(2048,),
+            batch_positions=2048,
+            min_utilization=0.5,
+            exclusion_cases_per_domain=4,
+        ),
         tok,
         rel_dir,
         pairs=(),
@@ -3396,13 +3433,22 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
 
     # 1. Fixture release fails BEFORE touching campaign_manifest.json!
     sft_manifest_rel = "posttrain/r5_camp/campaign_manifest.json"
-    probe_r5.write_json(sft_manifest_rel, {"stage_verdicts": {"sft": "promoted"}, "active_parent": "runs/sft.pt"})
     bad_fix_rl = _spec(
         stage="rl",
         build_id="pt_r5_fixture",
         parent_path="runs/base.pt",
         parent_sha256=parent_sha,
         budget_ceiling_usd=300.0,
+    )
+    probe_r5.write_json(
+        sft_manifest_rel,
+        _campaign_manifest(
+            bad_fix_rl,
+            "r5_camp",
+            accepted_parent="runs/sft.pt",
+            accepted_parent_sha256="c" * 64,
+            stage_verdicts={"sft": "promoted"},
+        ),
     )
     with pytest.raises(ValueError, match="Refusing fixture release 'pt_r5_fixture'"):
         _ = execute_orchestration(
@@ -3432,21 +3478,7 @@ def test_round5_release_exclusions_eval_panel_resume_stage_and_8k_calibration_or
     # 3. Explicit --resume from incompatible stage (RL boundary passed to SFT, or SFT boundary passed to RL) fails closed!
     rl_ckpt = vol_r5 / "posttrain" / "att" / "rl_resume.pt"
     rl_ckpt.parent.mkdir(parents=True, exist_ok=True)
-    snap_rl = BoundarySnapshot(
-        stage="rl",
-        step=2,
-        policy_version=1,
-        data_cursor=1,
-        consumed_tokens=100,
-        scored_tokens=50,
-        spend_usd=0.1,
-        parent_sha256=parent_sha,
-        input_sha256="i",
-        lineage_sha256="l",
-        tokenizer_sha256="t",
-        corpus_sha256="c",
-    )
-    torch.save({"snapshot": asdict(snap_rl)}, rl_ckpt)
+    _ = _write_boundary(rl_ckpt, _snapshot("rl", 2, parent_sha256=parent_sha))
     sft_with_rl_res = _spec(
         stage="sft",
         build_id="pt_r5_rel",
@@ -3647,7 +3679,7 @@ def test_preference_width_admission(tmp_path: Path) -> None:
             (ScheduledJob("pref", "pref"),),
             replace(release.manifest, pref_pairs=2048),
             probe=probe,
-            release_rel="pt_cd2_v4",
+            release_rel="posttrain/data/pt_cd2_v4",
         )
     with pytest.raises(ValueError, match="pref_slot_positions"):
         mp_mod._qualify_release_capacity(  # pyright: ignore[reportPrivateUsage]
@@ -3655,7 +3687,7 @@ def test_preference_width_admission(tmp_path: Path) -> None:
             (ScheduledJob("pref", "pref"),),
             release.manifest,
             probe=probe,
-            release_rel="pt_cd2_v4",
+            release_rel="posttrain/data/pt_cd2_v4",
         )
 
 

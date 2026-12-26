@@ -297,7 +297,7 @@ def load_verified_posttrain_suite(cache_dir: Path, task: str) -> tuple[list[dict
         raw.get("task") != task
         or raw.get("hf_revision") != spec.hf_revision
         or actual_sha != str(raw.get("sha256", ""))
-        or ("count" in raw and raw.get("count") != len(items))
+        or raw.get("count") != len(items)
     ):
         raise ValueError(
             f"Corrupt or mismatched offline eval cache for {task!r} at {path} "

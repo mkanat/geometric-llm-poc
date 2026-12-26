@@ -376,11 +376,6 @@ def test_packed_qkv_capture_trains_bit_identically() -> None:
         assert torch.equal(value, reference[name])
 
 
-def test_projection_precision_rejects_unknown_modes() -> None:
-    with pytest.raises(ValueError, match="projection_precision"):
-        _ = AROLMConfig.from_dict({"vocab_size": 32, "projection_precision": "bf16_b"})
-
-
 def test_selective_bf16_fp32_mm_and_backward() -> None:
     seed_all(22)
     x = torch.randn(7, 13, requires_grad=True)

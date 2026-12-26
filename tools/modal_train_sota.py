@@ -74,11 +74,9 @@ def _read_ckpt_meta(path: Path) -> tuple[int, str, str | None] | None:
             "dict[str, object]",
             torch.load(path, map_location="cpu", weights_only=True, mmap=True),
         )
-        step = int(str(raw.get("global_step", -1)))
-        if step < 0:
-            return None
-        origin = raw.get("phase_origin_checkpoint_sha256")
-        return step, str(raw.get("lineage_sha256", "")), (None if origin is None else str(origin))
+        step = int(str(raw["global_step"]))
+        origin = raw["phase_origin_checkpoint_sha256"]
+        return step, str(raw["lineage_sha256"]), (None if origin is None else str(origin))
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, EOFError, pickle.UnpicklingError, zipfile.BadZipFile):
         return None
 

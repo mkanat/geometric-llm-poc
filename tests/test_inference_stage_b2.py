@@ -122,8 +122,8 @@ def test_stage_b2_static_session_matrix_parity_fp64_and_fp32(name: str) -> None:
     assert measure_sim_invariance_breakdown(m32, ids, seed=31).max_error <= 1e-4
 
 
-def test_stage_b2_full_prefill_parity_and_retired_rejections() -> None:
-    """Verify full-length separate-QK prefill parity and explicit retired-architecture rejections."""
+def test_stage_b2_full_prefill_parity() -> None:
+    """Verify full-length separate-QK prefill parity."""
     seed_all(909)
     cfgs = _make_stage_b2_static_configs()
     ids = torch.tensor([[2, 5, 5, 9, 1, 7, 3, 8, 4, 6, 2, 11]])
@@ -133,15 +133,6 @@ def test_stage_b2_full_prefill_parity_and_retired_rejections() -> None:
     ref_qk, _ = _eager_probs_and_lps(m_qk, ids)
     p_ok, _ = sess_qk.prefill(ids, max_capacity=ids.shape[1])
     assert float((p_ok - ref_qk[:, -1]).abs().max().item()) <= 1e-12
-
-    base_d = asdict(cfgs["default"])
-    for override in (
-        {"use_gram_ffn": True},
-        {"use_recursive_mediator": True},
-        {"use_witness": True},
-    ):
-        with pytest.raises(ValueError, match="Retired AROLMConfig key"):
-            _ = AROLMConfig.from_dict({**base_d, **override})
 
 
 def test_stage_b2_static_session_log_prob_and_roundtrip(tmp_path: Path) -> None:

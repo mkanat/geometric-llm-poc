@@ -2076,10 +2076,6 @@ def test_loop3_extra_branch_coverage_resume_and_packer(tmp_path: Path) -> None: 
         "data_cursor": 2,
     }
     assert _validate_resume_lineage(good_raw, sp_base, man_lin, cfg_a) == 2
-    with pytest.raises(ValueError, match="missing model_config"):
-        _ = _validate_resume_lineage({**good_raw, "model_config": None}, sp_base, man_lin, cfg_a)
-    with pytest.raises(ValueError, match="missing training_config"):
-        _ = _validate_resume_lineage({**good_raw, "training_config": None}, sp_base, man_lin, cfg_a)
     good_raw_done = {**good_raw, "global_step": 4, "tokens_seen": 256, "distinct_tokens_seen": 256, "data_cursor": 4}
     sp_ext_bad_ph = ScalingJobSpec.from_payload({
         **sp_base.to_payload(), "corpus_phase": "extension", "reset_data_cursor": True,

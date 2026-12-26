@@ -1,7 +1,7 @@
 """Post-training evaluation, paired cluster bootstrap, and stage promotion gates (`POST_TRAINING.md` §6).
 
 Enforces strict FP32 greedy unconstrained evaluation under `highest_precision_scope`, exact
-denominator accounting, matched eligible subsets, group-paired 10,000-resample bootstrap CIs
+denominator accounting, matched case subsets, group-paired 10,000-resample bootstrap CIs
 (keeping changed-fact twins together), contamination rejection, and stage promotion rules.
 """
 
@@ -99,7 +99,6 @@ class EvalCase:
     prompt_ids: tuple[int, ...]
     max_new_tokens: int
     stop_token_ids: tuple[int, ...] = (2, 0)
-    eligible: bool = True
     chosen_ids: tuple[int, ...] | None = None
     rejected_ids: tuple[int, ...] | None = None
     max_turns: int = 1
@@ -136,7 +135,6 @@ class EvalPanel:
                     "prompt_ids": list(c.prompt_ids),
                     "max_new_tokens": c.max_new_tokens,
                     "stop_token_ids": list(c.stop_token_ids),
-                    "eligible": c.eligible,
                     "chosen_ids": None if c.chosen_ids is None else list(c.chosen_ids),
                     "rejected_ids": None if c.rejected_ids is None else list(c.rejected_ids),
                     "max_turns": c.max_turns,
@@ -167,7 +165,7 @@ class VerificationVerdict:
 
 @dataclass(frozen=True, slots=True)
 class EvalCaseResult:
-    """Scored result for one eligible evaluation case."""
+    """Scored result for one evaluation case."""
 
     case_id: str
     group_id: str
@@ -187,8 +185,7 @@ class DomainMetrics:
     """Exact aggregate metrics for one evaluation domain."""
 
     domain: str
-    eligible: int
-    excluded: int
+    eligible: int  # Number of scored cases.
     passed: int
     pass_rate: float
     mean_score: float
@@ -271,26 +268,13 @@ def is_tools_chain_ok(case: EvalCaseResult) -> bool:
 def summarize_domain(
     domain: str,
     results: Sequence[EvalCaseResult],
-    excluded: int,
 ) -> DomainMetrics:
-    """Compute exact aggregate metrics for one evaluation domain."""
+    """Compute exact aggregate metrics for one evaluation domain with at least one scored case."""
     n = len(results)
-    if n == 0:
-        return DomainMetrics(
-            domain=domain,
-            eligible=0,
-            excluded=excluded,
-            passed=0,
-            pass_rate=0.0,
-            mean_score=0.0,
-            valid_stop_rate=0.0,
-            mean_output_tokens=0.0,
-        )
     passed = sum(1 for r in results if r.passed)
     return DomainMetrics(
         domain=domain,
         eligible=n,
-        excluded=excluded,
         passed=passed,
         pass_rate=passed / float(n),
         mean_score=sum(r.score for r in results) / float(n),
@@ -493,7 +477,7 @@ def _eval_multiturn_batched(  # noqa: PLR0913
     return False
 
 
-def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
+def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913
     model: AROLanguageModel,
     session: StaticInferenceSession,
     panel: EvalPanel,
@@ -503,9 +487,8 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
     verifier: Callable[[EvalCase, tuple[int, ...]], VerificationVerdict],
     tool_responder: Callable[[EvalCase, tuple[int, ...], int], tuple[int, ...] | None] | None,
     stop_deadline_unix: float | None,
-) -> tuple[dict[int, EvalCaseResult], dict[str, int], bool]:
+) -> tuple[dict[int, EvalCaseResult], bool]:
     results_by_idx: dict[int, EvalCaseResult] = {}
-    excluded_by_domain: dict[str, int] = {}
     verify_futs: dict[int, tuple[EvalCase, int, Future[VerificationVerdict]]] = {}
     eod_id = model.cfg.eod_token_id
     max_seq_len = model.cfg.max_seq_len
@@ -514,9 +497,6 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
     serial_cases: list[tuple[int, EvalCase]] = []
 
     for c_idx, case in enumerate(panel.cases):
-        if not case.eligible:
-            excluded_by_domain[case.domain] = excluded_by_domain.get(case.domain, 0) + 1
-            continue
         is_pref = case.chosen_ids is not None and case.rejected_ids is not None
         is_multi_tool = case.domain in {"tools", "python_tool"} and tool_responder is not None and case.max_turns > 1
         if is_multi_tool:
@@ -533,7 +513,7 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
     for (m_tok, im_end_id), grp in kv_groups.items():
         for off in range(0, len(grp), eval_batch_size):
             if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-                return results_by_idx, excluded_by_domain, True
+                return results_by_idx, True
             chunk = grp[off : off + eval_batch_size]
             act_batch = session.sample_actions(
                 [c.prompt_ids for _, c in chunk],
@@ -561,11 +541,11 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
                 verify_futs=verify_futs,
                 stop_deadline_unix=stop_deadline_unix,
             ):
-                return results_by_idx, excluded_by_domain, True
+                return results_by_idx, True
 
     for c_idx, case in serial_cases:
         if stop_deadline_unix is not None and time.time() >= stop_deadline_unix:
-            return results_by_idx, excluded_by_domain, True
+            return results_by_idx, True
         results_by_idx[c_idx] = _eval_one_case(model, session, case, verifier, dev)
 
     for c_idx, (case, out_len, fut) in verify_futs.items():
@@ -581,7 +561,7 @@ def _evaluate_cases_in_pool(  # noqa: PLR0912, PLR0913, PLR0914
             failure_reason=verdict.failure_reason,
             context_budget=case.context_budget,
         )
-    return results_by_idx, excluded_by_domain, False
+    return results_by_idx, False
 
 
 def evaluate_stage(  # noqa: PLR0913, PLR0914
@@ -602,7 +582,6 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
     was_training = model.training
     dev = module_device(model)
     results_by_idx: dict[int, EvalCaseResult] = {}
-    excluded_by_domain: dict[str, int] = {}
     truncated = False
     raw_nll_sum = 0.0
     raw_targets = 0
@@ -617,7 +596,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
         try:
             compiled_decode = compile_decode_layers(model) if use_compile else None
             session = StaticInferenceSession(model, compiled_decode_layers=compiled_decode)
-            results_by_idx, excluded_by_domain, truncated = _evaluate_cases_in_pool(
+            results_by_idx, truncated = _evaluate_cases_in_pool(
                 model,
                 session,
                 panel,
@@ -668,11 +647,7 @@ def evaluate_stage(  # noqa: PLR0913, PLR0914
     by_domain: dict[str, list[EvalCaseResult]] = {}
     for res in results:
         by_domain.setdefault(res.domain, []).append(res)
-    all_domains = sorted(set(by_domain) | set(excluded_by_domain))
-    domain_metrics = {
-        dom: summarize_domain(dom, by_domain.get(dom, ()), excluded_by_domain.get(dom, 0))
-        for dom in all_domains
-    }
+    domain_metrics = {dom: summarize_domain(dom, by_domain[dom]) for dom in sorted(by_domain)}
     return StageEvalReport(
         stage=stage,
         checkpoint_sha256=checkpoint_sha256,
@@ -751,24 +726,19 @@ def _index_cases_strict(cases: Sequence[EvalCaseResult]) -> dict[str, EvalCaseRe
 
 
 def validate_eval_roster(panel: EvalPanel, report: StageEvalReport) -> None:
-    """Require one result per eligible case, with the original grouping and exclusions."""
+    """Require one result per case, with the original grouping."""
     if report.panel_id != panel.panel_id or report.panel_kind != panel.panel_kind:
         raise ValueError("Evaluation roster belongs to a different panel")
     expected = {c.case_id: c for c in panel.cases}
     if len(expected) != len(panel.cases):
         raise ValueError("Duplicate case_id in frozen evaluation panel")
     actual = _index_cases_strict(report.cases)
-    eligible = {k for k, c in expected.items() if c.eligible}
-    missing = eligible - actual.keys()
-    extra = actual.keys() - eligible
+    missing = expected.keys() - actual.keys()
+    extra = actual.keys() - expected.keys()
     if extra or (missing and not report.truncated_by_deadline):
         raise ValueError(f"Evaluation roster mismatch: {len(missing)} missing, {len(extra)} unexpected")
     groups: dict[str, list[EvalCaseResult]] = {}
-    excluded: dict[str, int] = {}
     for case in panel.cases:
-        if not case.eligible:
-            excluded[case.domain] = excluded.get(case.domain, 0) + 1
-            continue
         row = actual.get(case.case_id)
         if row is None:
             continue
@@ -776,8 +746,7 @@ def validate_eval_roster(panel: EvalPanel, report: StageEvalReport) -> None:
             raise ValueError(f"Evaluation roster metadata mismatch on {case.case_id}")
         groups.setdefault(case.domain, []).append(row)
     if not report.truncated_by_deadline and report.domains != {
-        dom: summarize_domain(dom, groups.get(dom, ()), excluded.get(dom, 0))
-        for dom in groups.keys() | excluded.keys()
+        dom: summarize_domain(dom, rows) for dom, rows in groups.items()
     }:
         raise ValueError("Evaluation roster and domain summaries disagree")
 
@@ -789,10 +758,10 @@ def _pair_cases_by_cell(
     p_map = _index_cases_strict(parent.cases)
     c_map = _index_cases_strict(child.cases)
     if p_map.keys() != c_map.keys():
-        raise ValueError("Parent and child scored different eligible subsets")
+        raise ValueError("Parent and child scored different case subsets")
     for report in (parent, child):
         if not report.truncated_by_deadline and sum(dm.eligible for dm in report.domains.values()) != len(report.cases):
-            raise ValueError("Evaluation roster disagrees with eligible case count")
+            raise ValueError("Evaluation roster disagrees with scored case count")
     shared_ids = sorted(p_map)
 
     p_by_cell: dict[str, dict[str, list[float]]] = {}
@@ -911,7 +880,7 @@ def _check_sft_promotion_floors(  # noqa: PLR0912
     missing_sft_doms = [
         d
         for d in SFT_REQUIRED_DOMAINS
-        if (dm := child.domains.get(d)) is None or dm.eligible <= 0 or d not in domain_deltas
+        if d not in child.domains or d not in domain_deltas
     ]
     if missing_sft_doms:
         reasons.append(f"{child.panel_kind} SFT promotion missing required domains: {missing_sft_doms}")
@@ -931,7 +900,7 @@ def _check_sft_promotion_floors(  # noqa: PLR0912
                 f"sft {dom_name!r} pass_rate {cell_delta.child_mean:.4f} < required {min_pass:.2f}"
             )
     for dom_name, dm in sorted(child.domains.items()):
-        if dom_name == "preference" or dm.eligible <= 0:
+        if dom_name == "preference":
             continue
         if dm.valid_stop_rate + 1e-12 < SFT_MIN_VALID_STOP_RATE:
             reasons.append(

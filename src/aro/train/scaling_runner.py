@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     from aro.spec_parsing import ModelKind
     from aro.train.train_lm import CooldownCurve
 
-type BpbAccountingKind = Literal["exact_target_bytes", "split_ratio_estimate"]
+type BpbAccountingKind = Literal["exact_target_bytes"]
 type BatchReaderMode = Literal["strided"]
 
 
@@ -175,76 +175,76 @@ class ScalingJobSpec:
         reject_unknown_keys("ScalingJobSpec", raw, (f.name for f in fields(ScalingJobSpec)))
 
         def opt_int(key: str) -> int | None:
-            val = raw.get(key)
+            val = raw[key]
             return None if val is None else int(str(val))
 
-        min_lr_raw = raw.get("min_lr")
-        emb_wd_raw = raw.get("emb_weight_decay")
-        resume_raw = raw.get("resume_from")
+        min_lr_raw = raw["min_lr"]
+        emb_wd_raw = raw["emb_weight_decay"]
+        resume_raw = raw["resume_from"]
         return ScalingJobSpec(
             run_name=str(raw["run_name"]),
             model_kind=parse_choice("model_kind", raw["model_kind"], MODEL_KINDS),
             model_cfg=dict(cast("dict[str, object]", raw["model_cfg"])),
             corpus_subdir=str(raw["corpus_subdir"]),
-            target_steps=int(str(raw.get("target_steps", 1500))),
-            segment_steps=int(str(raw.get("segment_steps", 1500))),
-            microbatch_size=int(str(raw.get("microbatch_size", 32))),
-            grad_accum_steps=int(str(raw.get("grad_accum_steps", 1))),
-            seq_len=int(str(raw.get("seq_len", 128))),
-            peak_lr=float(str(raw.get("peak_lr", 3e-3))),
+            target_steps=int(str(raw["target_steps"])),
+            segment_steps=int(str(raw["segment_steps"])),
+            microbatch_size=int(str(raw["microbatch_size"])),
+            grad_accum_steps=int(str(raw["grad_accum_steps"])),
+            seq_len=int(str(raw["seq_len"])),
+            peak_lr=float(str(raw["peak_lr"])),
             min_lr=float(str(min_lr_raw)) if min_lr_raw is not None else None,
-            warmup_steps=int(str(raw.get("warmup_steps", 100))),
+            warmup_steps=int(str(raw["warmup_steps"])),
             cooldown_start_step=opt_int("cooldown_start_step"),
-            cooldown_steps=int(str(raw.get("cooldown_steps", 0))),
+            cooldown_steps=int(str(raw["cooldown_steps"])),
             cooldown_curve=parse_choice(
                 "cooldown_curve",
                 raw.get("cooldown_curve", "linear"),
                 ("linear", "one_minus_sqrt"),
             ),
-            weight_decay=float(str(raw.get("weight_decay", 0.05))),
+            weight_decay=float(str(raw["weight_decay"])),
             emb_weight_decay=float(str(emb_wd_raw)) if emb_wd_raw is not None else None,
             optimizer_mode=parse_choice(
                 "optimizer_mode",
-                raw.get("optimizer_mode", "adamw"),
+                raw["optimizer_mode"],
                 ("adamw", "muon_adamw"),
             ),
-            beta2=float(str(raw.get("beta2", 0.999))),
-            grad_clip=float(str(raw.get("grad_clip", 1.0))),
-            precision=parse_choice("precision", raw.get("precision", "fp32"), ("fp64", "fp32")),
-            seed=int(str(raw.get("seed", 42))),
+            beta2=float(str(raw["beta2"])),
+            grad_clip=float(str(raw["grad_clip"])),
+            precision=parse_choice("precision", raw["precision"], ("fp64", "fp32")),
+            seed=int(str(raw["seed"])),
             emb_seed=opt_int("emb_seed"),
             body_seed=opt_int("body_seed"),
             batch_reader_mode=parse_choice(
-                "batch_reader_mode", raw.get("batch_reader_mode", "strided"), ("strided",)
+                "batch_reader_mode", raw["batch_reader_mode"], ("strided",)
             ),
-            freeze_embeddings=parse_bool("freeze_embeddings", raw.get("freeze_embeddings", False)),
+            freeze_embeddings=parse_bool("freeze_embeddings", raw["freeze_embeddings"]),
             resume_from=str(resume_raw) if resume_raw is not None else None,
             milestone_steps=tuple(
-                int(str(x)) for x in cast("list[object]", raw.get("milestone_steps", []))
+                int(str(x)) for x in cast("list[object]", raw["milestone_steps"])
             ),
             extra_milestone_steps=tuple(
                 int(str(x)) for x in cast("list[object]", raw.get("extra_milestone_steps", []))
             ),
-            eval_every=int(str(raw.get("eval_every", 250))),
-            eval_batches=int(str(raw.get("eval_batches", 8))),
-            use_cuda_graph=parse_bool("use_cuda_graph", raw.get("use_cuda_graph", True)),
-            use_compile=parse_bool("use_compile", raw.get("use_compile", False)),
-            gpu=str(raw.get("gpu", "L40S")),
+            eval_every=int(str(raw["eval_every"])),
+            eval_batches=int(str(raw["eval_batches"])),
+            use_cuda_graph=parse_bool("use_cuda_graph", raw["use_cuda_graph"]),
+            use_compile=parse_bool("use_compile", raw["use_compile"]),
+            gpu=str(raw["gpu"]),
             corpus_phase=parse_choice(
                 "corpus_phase",
-                raw.get("corpus_phase", "auto"),
+                raw["corpus_phase"],
                 ("auto", "main", "extension", "long_extension"),
             ),
-            reset_data_cursor=parse_bool("reset_data_cursor", raw.get("reset_data_cursor", False)),
-            fast_hopper=parse_bool("fast_hopper", raw.get("fast_hopper", False)),
-            fp8_mode=parse_choice("fp8_mode", raw.get("fp8_mode", "off"), ("off", "safe")),
-            adamw_lr_scale=float(str(raw.get("adamw_lr_scale", 1.0))),
+            reset_data_cursor=parse_bool("reset_data_cursor", raw["reset_data_cursor"]),
+            fast_hopper=parse_bool("fast_hopper", raw["fast_hopper"]),
+            fp8_mode=parse_choice("fp8_mode", raw["fp8_mode"], ("off", "safe")),
+            adamw_lr_scale=float(str(raw["adamw_lr_scale"])),
             eval_tokens=opt_int("eval_tokens"),
             expected_parent_step=opt_int("expected_parent_step"),
             expected_parent_phase=(
-                None if raw.get("expected_parent_phase") is None else str(raw["expected_parent_phase"])
+                None if raw["expected_parent_phase"] is None else str(raw["expected_parent_phase"])
             ),
-            world_size=int(str(raw.get("world_size", 1))),
+            world_size=int(str(raw["world_size"])),
         )
 
 
@@ -266,7 +266,7 @@ class TierALogEntry:
     grad_clipped: bool = False
     clipped_steps_interval: int = 0
     max_grad_norm_interval: float = 0.0
-    dev_bpb_kind: BpbAccountingKind = "split_ratio_estimate"
+    dev_bpb_kind: BpbAccountingKind = "exact_target_bytes"
     dev_scored_targets: int = 0
     dev_scored_utf8_bytes: int = 0
     dev_nll_sum: float = 0.0
@@ -522,7 +522,7 @@ def _save_resume_checkpoint(
 
 
 def _parse_tier_a_entry(h: dict[str, object]) -> TierALogEntry:
-    opt_lrs_raw = h.get("optimizer_group_lrs")
+    opt_lrs_raw = h["optimizer_group_lrs"]
     opt_lrs = (
         {str(k): float(str(v)) for k, v in cast("dict[str, object]", opt_lrs_raw).items()}
         if isinstance(opt_lrs_raw, dict)
@@ -539,17 +539,17 @@ def _parse_tier_a_entry(h: dict[str, object]) -> TierALogEntry:
         dev_ppl=float(str(h["dev_ppl"])),
         dev_bpb=float(str(h["dev_bpb"])),
         tokens_per_sec=float(str(h["tokens_per_sec"])),
-        eod_count=int(str(h.get("eod_count", 0))),
-        grad_clipped=parse_bool("grad_clipped", h.get("grad_clipped", False)),
-        clipped_steps_interval=int(str(h.get("clipped_steps_interval", 0))),
-        max_grad_norm_interval=float(str(h.get("max_grad_norm_interval", 0.0))),
+        eod_count=int(str(h["eod_count"])),
+        grad_clipped=parse_bool("grad_clipped", h["grad_clipped"]),
+        clipped_steps_interval=int(str(h["clipped_steps_interval"])),
+        max_grad_norm_interval=float(str(h["max_grad_norm_interval"])),
         dev_bpb_kind=cast(
             "BpbAccountingKind",
-            str(h.get("dev_bpb_kind", "split_ratio_estimate")),
+            str(h["dev_bpb_kind"]),
         ),
-        dev_scored_targets=int(str(h.get("dev_scored_targets", 0))),
-        dev_scored_utf8_bytes=int(str(h.get("dev_scored_utf8_bytes", 0))),
-        dev_nll_sum=float(str(h.get("dev_nll_sum", 0.0))),
+        dev_scored_targets=int(str(h["dev_scored_targets"])),
+        dev_scored_utf8_bytes=int(str(h["dev_scored_utf8_bytes"])),
+        dev_nll_sum=float(str(h["dev_nll_sum"])),
         optimizer_group_lrs=opt_lrs,
     )
 
@@ -580,7 +580,7 @@ def _model_cfg_compatible_for_transition(
     )
 
 
-def _validate_resume_lineage(  # noqa: PLR0912, PLR0914, PLR0915
+def _validate_resume_lineage(  # noqa: PLR0912, PLR0914
     raw: dict[str, object],
     spec: ScalingJobSpec,
     manifest: PackedCorpusManifest,
@@ -590,15 +590,9 @@ def _validate_resume_lineage(  # noqa: PLR0912, PLR0914, PLR0915
     if str(raw["tokenizer_hash"]) != manifest.tokenizer_sha256:
         raise ValueError("Resume checkpoint tokenizer_hash does not match corpus manifest")
 
-    saved_model_cfg = raw.get("model_config")
-    if saved_model_cfg is None or not isinstance(saved_model_cfg, dict):
-        raise ValueError("Resume checkpoint missing model_config")
-    restored_cfg = AROLMConfig.from_dict(cast("dict[str, object]", saved_model_cfg))
+    restored_cfg = AROLMConfig.from_dict(cast("dict[str, object]", raw["model_config"]))
 
-    saved_tc_raw = raw.get("training_config")
-    if saved_tc_raw is None or not isinstance(saved_tc_raw, dict):
-        raise ValueError("Resume checkpoint missing training_config")
-    saved_spec = ScalingJobSpec.from_payload(cast("dict[str, object]", saved_tc_raw))
+    saved_spec = ScalingJobSpec.from_payload(cast("dict[str, object]", raw["training_config"]))
 
     saved_phase = saved_spec.corpus_phase
     is_phase_transition = saved_phase != spec.corpus_phase
@@ -717,13 +711,13 @@ def _restore_resume_state(
     ensure_adamw_fused_flag(rt.opt, expected_fused=rt.expected_fused)
     random.setstate(cast("tuple[object, ...]", raw["python_rng_state"]))
     torch.set_rng_state(cast("Tensor", raw["torch_cpu_rng_state"]))
-    cuda_rng = raw.get("torch_cuda_rng_state")
+    cuda_rng = raw["torch_cuda_rng_state"]
     if rt.dev.type == "cuda" and isinstance(cuda_rng, torch.Tensor):
         torch.cuda.set_rng_state(cuda_rng, device=rt.dev)
-    hist_raw = cast("list[dict[str, object]]", raw.get("history", []))
+    hist_raw = cast("list[dict[str, object]]", raw["history"])
     history = [_parse_tier_a_entry(h) for h in hist_raw]
-    cum_clipped = int(str(raw.get("cumulative_clipped_steps", 0)))
-    cum_nonfinite = int(str(raw.get("nonfinite_events", 0)))
+    cum_clipped = int(str(raw["cumulative_clipped_steps"]))
+    cum_nonfinite = int(str(raw["nonfinite_events"]))
     return (
         resumed_step,
         int(str(raw["tokens_seen"])),
@@ -1339,12 +1333,8 @@ def _write_run_telemetry_json(  # noqa: PLR0913
     optimizer_components: dict[str, object] | None = None,
 ) -> None:
     """Atomically write the §5 observability contract to `<run_dir>/telemetry.json` (`P1-K`)."""
-    last_entry = result.history[-1] if result.history else None
-    eff_upd = (
-        round(last_entry.lr * min(last_entry.grad_norm, spec.grad_clip), 8)
-        if last_entry is not None
-        else None
-    )
+    last_entry = result.history[-1]
+    eff_upd = round(last_entry.lr * min(last_entry.grad_norm, spec.grad_clip), 8)
     telemetry_doc: dict[str, object] = {
         "schema_version": "aro_scaling_v2",
         "status": "completed" if result.completed else "in_progress",
@@ -1379,26 +1369,26 @@ def _write_run_telemetry_json(  # noqa: PLR0913
             "optimization": "applicable",
             "fp8_precision": "applicable" if (spec.fast_hopper and spec.fp8_mode != "off") else "inapplicable",
             "aro_geometry": "applicable",
-            "dev_bpb_exact": "applicable" if (last_entry is not None and last_entry.dev_bpb_kind == "exact_target_bytes") else "inapplicable",
+            "dev_bpb_exact": "applicable" if last_entry.dev_bpb_kind == "exact_target_bytes" else "inapplicable",
         },
         "dev_eval": {
             "dev_nll": result.final_dev_nll,
-            "dev_nll_sum": last_entry.dev_nll_sum if last_entry is not None else result.final_dev_nll * float(result.dev_scored_targets),
+            "dev_nll_sum": last_entry.dev_nll_sum,
             "dev_ppl": result.final_dev_ppl,
             "dev_bpb": result.final_dev_bpb,
-            "dev_bpb_kind": last_entry.dev_bpb_kind if last_entry is not None else "split_ratio_estimate",
+            "dev_bpb_kind": last_entry.dev_bpb_kind,
             "dev_scored_targets": result.dev_scored_targets,
             "dev_scored_utf8_bytes": result.dev_scored_utf8_bytes,
         },
         "optimization": {
             "optimizer_mode": spec.optimizer_mode,
-            "optimizer_group_lrs": last_entry.optimizer_group_lrs if last_entry is not None else None,
+            "optimizer_group_lrs": last_entry.optimizer_group_lrs,
             "optimizer_components": optimizer_components,
-            "last_grad_norm": last_entry.grad_norm if last_entry is not None else None,
+            "last_grad_norm": last_entry.grad_norm,
             "clipped_grad_step_proxy": eff_upd,
             "module_grad_norms": module_grad_norms,
-            "last_max_grad_norm_interval": last_entry.max_grad_norm_interval if last_entry is not None else None,
-            "last_clipped_steps_interval": last_entry.clipped_steps_interval if last_entry is not None else 0,
+            "last_max_grad_norm_interval": last_entry.max_grad_norm_interval,
+            "last_clipped_steps_interval": last_entry.clipped_steps_interval,
         },
         "precision_diagnostics": result.precision_diagnostics,
         "geometry_diagnostics": result.geometry_diagnostics,
@@ -1546,8 +1536,8 @@ def _peek_and_validate_resume_step(
 
 
 def _parse_segment_result_dict(raw: dict[str, object]) -> ScalingSegmentResult:
-    emb_raw = cast("dict[str, object] | None", raw.get("emb_geometry"))
-    parent_raw = raw.get("parent_checkpoint_sha256")
+    emb_raw = cast("dict[str, object] | None", raw["emb_geometry"])
+    parent_raw = raw["parent_checkpoint_sha256"]
     return ScalingSegmentResult(
         run_name=str(raw["run_name"]),
         model_kind=parse_choice("model_kind", raw["model_kind"], MODEL_KINDS),
@@ -1579,17 +1569,17 @@ def _parse_segment_result_dict(raw: dict[str, object]) -> ScalingSegmentResult:
             for h in cast("list[object]", raw["history"])
         ),
         emb_geometry=None if emb_raw is None else {k: float(str(v)) for k, v in emb_raw.items()},
-        attempt_id=str(raw.get("attempt_id", "")),
-        lineage_sha256=str(raw.get("lineage_sha256", "")),
-        fp8_mode=str(raw.get("fp8_mode", "off")),
-        dev_scored_targets=int(str(raw.get("dev_scored_targets", 0))),
-        dev_scored_utf8_bytes=int(str(raw.get("dev_scored_utf8_bytes", 0))),
+        attempt_id=str(raw["attempt_id"]),
+        lineage_sha256=str(raw["lineage_sha256"]),
+        fp8_mode=str(raw["fp8_mode"]),
+        dev_scored_targets=int(str(raw["dev_scored_targets"])),
+        dev_scored_utf8_bytes=int(str(raw["dev_scored_utf8_bytes"])),
         parent_checkpoint_sha256=None if parent_raw is None else str(parent_raw),
-        telemetry_schema_version=str(raw.get("telemetry_schema_version", "aro_scaling_v2")),
-        probe_manifest_sha256=str(raw.get("probe_manifest_sha256", "")),
-        precision_diagnostics=cast("dict[str, object] | None", raw.get("precision_diagnostics")),
-        geometry_diagnostics=cast("dict[str, object] | None", raw.get("geometry_diagnostics")),
-        world_size=int(str(raw.get("world_size", 1))),
+        telemetry_schema_version=str(raw["telemetry_schema_version"]),
+        probe_manifest_sha256=str(raw["probe_manifest_sha256"]),
+        precision_diagnostics=cast("dict[str, object] | None", raw["precision_diagnostics"]),
+        geometry_diagnostics=cast("dict[str, object] | None", raw["geometry_diagnostics"]),
+        world_size=int(str(raw["world_size"])),
     )
 
 
@@ -1606,8 +1596,7 @@ def _ensure_inference_checkpoint_from_resume(  # noqa: PLR0913
     ms_path = run_dir / f"step_{resumed_step:06d}.pt"
     if ms_path.is_file():
         return
-    hist_raw = cast("list[dict[str, object]]", ckpt_raw.get("history", []))
-    last_h = _parse_tier_a_entry(hist_raw[-1]) if hist_raw else None
+    last_h = _parse_tier_a_entry(cast("list[dict[str, object]]", ckpt_raw["history"])[-1])
     write_checkpoint(
         ms_path,
         {
@@ -1621,14 +1610,14 @@ def _ensure_inference_checkpoint_from_resume(  # noqa: PLR0913
                 "phase": spec.corpus_phase,
                 "tokens_seen": int(str(ckpt_raw["tokens_seen"])),
                 "distinct_tokens_seen": int(str(ckpt_raw["distinct_tokens_seen"])),
-                "dev_nll": last_h.dev_nll if last_h is not None else 0.0,
-                "dev_bpb": last_h.dev_bpb if last_h is not None else 0.0,
-                "dev_scored_targets": last_h.dev_scored_targets if last_h is not None else 0,
-                "dev_scored_utf8_bytes": last_h.dev_scored_utf8_bytes if last_h is not None else 0,
+                "dev_nll": last_h.dev_nll,
+                "dev_bpb": last_h.dev_bpb,
+                "dev_scored_targets": last_h.dev_scored_targets,
+                "dev_scored_utf8_bytes": last_h.dev_scored_utf8_bytes,
                 "tokenizer_hash": manifest.tokenizer_sha256,
                 "corpus_manifest_hash": manifest.train.sha256,
                 "lineage_sha256": lineage_sha256,
-                "attempt_id": str(ckpt_raw.get("attempt_id", "")),
+                "attempt_id": str(ckpt_raw["attempt_id"]),
             },
         },
     )
@@ -1647,8 +1636,8 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
     imm_res_path = run_dir / f"segment_result_step_{resumed_step:06d}.json"
     latest_res_path = run_dir / "segment_result.json"
     imm_ckpt_path = run_dir / f"resume_step_{resumed_step:06d}.pt"
-    cum_clipped = int(str(ckpt_raw.get("cumulative_clipped_steps", 0)))
-    cum_nonfinite = int(str(ckpt_raw.get("nonfinite_events", 0)))
+    cum_clipped = int(str(ckpt_raw["cumulative_clipped_steps"]))
+    cum_nonfinite = int(str(ckpt_raw["nonfinite_events"]))
     lineage_sha256 = compute_run_lineage_sha256(spec, manifest)
 
     def _telemetry_matches_step(path: Path) -> bool:
@@ -1704,7 +1693,7 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
         if parsed is not None:
             return _publish(parsed)
 
-    hist_raw = cast("list[dict[str, object]]", ckpt_raw.get("history", []))
+    hist_raw = cast("list[dict[str, object]]", ckpt_raw["history"])
     ckpt_history = tuple(_parse_tier_a_entry(h) for h in hist_raw)
     if not ckpt_history or ckpt_history[-1].step != resumed_step:
         raise ValueError(
@@ -1717,8 +1706,8 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
     emb_t = model_state["token_emb"]
     emb_params = int(emb_t.numel())
     bt_sha = sha256_file(corpus_dir / "token_byte_lengths.bin")
-    saved_tc = cast("dict[str, object]", ckpt_raw.get("training_config", {}))
-    saved_world_size = int(str(saved_tc.get("world_size", 1)))
+    saved_tc = cast("dict[str, object]", ckpt_raw["training_config"])
+    saved_world_size = int(str(saved_tc["world_size"]))
     recovered = ScalingSegmentResult(
         run_name=spec.run_name,
         model_kind=spec.model_kind,
@@ -1747,12 +1736,12 @@ def _load_finished_segment_result(  # noqa: PLR0913, PLR0914
         saved_milestones=(),
         history=ckpt_history,
         emb_geometry=None,
-        attempt_id=str(ckpt_raw.get("attempt_id", "")),
+        attempt_id=str(ckpt_raw["attempt_id"]),
         lineage_sha256=lineage_sha256,
         fp8_mode=spec.fp8_mode,
         dev_scored_targets=last_h.dev_scored_targets,
         dev_scored_utf8_bytes=last_h.dev_scored_utf8_bytes,
-        parent_checkpoint_sha256=cast("str | None", ckpt_raw.get("parent_checkpoint_sha256")),
+        parent_checkpoint_sha256=cast("str | None", ckpt_raw["parent_checkpoint_sha256"]),
         probe_manifest_sha256=_compute_probe_manifest_sha256(spec, manifest, dev_byte_table_sha256=bt_sha),
         world_size=saved_world_size,
     )
@@ -1970,7 +1959,7 @@ def _execute_scaling_segment_inner(  # noqa: PLR0913
         parent_sha = sha256_file(ckpt_path) if dist_ctx.is_primary else None
         parent_sha_holder[0] = parent_sha
         is_cross_run_origin = spec.reset_data_cursor or not same_run_dir
-        saved_origin = ckpt_raw.get("phase_origin_checkpoint_sha256")
+        saved_origin = ckpt_raw["phase_origin_checkpoint_sha256"]
         phase_origin_sha = (
             parent_sha
             if is_cross_run_origin

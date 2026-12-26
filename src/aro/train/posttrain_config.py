@@ -1328,7 +1328,7 @@ def calibration_probes_for_mode(
     return frozenset(out)
 
 
-EVAL_BASELINE_CACHE_VERSION = "eod_chat_v6_verified_tools"
+EVAL_BASELINE_CACHE_VERSION = "eod_chat_v7_all_cases_scored"
 
 
 def eval_baseline_cache_index_relpath(  # noqa: PLR0913

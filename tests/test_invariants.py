@@ -131,7 +131,7 @@ def test_aro_layer_config_validation(kwargs: dict[str, int], match: str) -> None
         _ = AROLayerConfig(**kwargs)
 
 
-def test_frame_contrast_rounding_and_config_compatibility() -> None:
+def test_frame_contrast_rounding_and_config_parsing() -> None:
     cfg = AROLMConfig(
         vocab_size=4096,
         spatial_dim=64,
@@ -142,12 +142,6 @@ def test_frame_contrast_rounding_and_config_compatibility() -> None:
     )
     raw = asdict(cfg)
     assert AROLMConfig.from_dict(raw) == cfg
-    # Retired keys with inert Arm C values still load cleanly; non-inert values fail.
-    assert AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": False, "use_witness": False}) == cfg
-    with pytest.raises(ValueError, match="legacy_frame_sqrt"):
-        _ = AROLMConfig.from_dict({**raw, "legacy_frame_sqrt": True})
-    with pytest.raises(ValueError, match="use_witness"):
-        _ = AROLMConfig.from_dict({**raw, "use_witness": True})
     with pytest.raises(ValueError, match="Missing required"):
         _ = AROLMConfig.from_dict({"spatial_dim": 8})
     with pytest.raises(TypeError, match="integer"):

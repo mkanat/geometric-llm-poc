@@ -35,30 +35,17 @@ def _coerce(name: str, hint: object, val: object) -> object:
     raise TypeError(f"Unsupported annotation for {name}: {hint!r}")
 
 
-def config_from_dict[C](
-    cls: type[C],
-    raw: Mapping[str, object],
-    *,
-    retired: Mapping[str, object] | None = None,
-) -> C:
+def config_from_dict[C](cls: type[C], raw: Mapping[str, object]) -> C:
     """Build dataclass `cls` from `raw`, validating every value against its annotation.
 
-    Missing keys take the dataclass default. Unknown keys and retired keys with unsupported
-    values raise `ValueError`; values of the wrong type raise `TypeError`. `retired` maps
-    removed keys to the only value they may still hold, so archived configs that left a
-    retired feature off still load.
+    Missing keys take the dataclass default. Unknown keys raise `ValueError`; values of the
+    wrong type raise `TypeError`.
     """
-    retired = retired or {}
     hints = cast("dict[str, object]", get_type_hints(cls))
     cls_fields = {f.name: f for f in fields(cls)}  # pyright: ignore[reportArgumentType]
-    unknown = sorted(set(raw) - set(cls_fields) - set(retired))
+    unknown = sorted(set(raw) - set(cls_fields))
     if unknown:
         raise ValueError(f"Unknown {cls.__name__} keys: {unknown}")
-    for key, inert in retired.items():
-        if key in raw and raw[key] != inert:
-            raise ValueError(
-                f"Retired {cls.__name__} key {key}={raw[key]!r} is no longer supported"
-            )
     kwargs: dict[str, object] = {}
     for name, fld in cls_fields.items():
         if name in raw:

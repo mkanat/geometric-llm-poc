@@ -42,7 +42,6 @@ type JsonObject = dict[str, object]
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_RESULTS_DIR = _REPO_ROOT / "results/public_evals"
-_DEFAULT_ARO_CKPT = _REPO_ROOT / "tmp/aro_3b_cooled.pt"
 _DEFAULT_ARO717_CKPT = _REPO_ROOT / "tmp/aro_717m_7b_cooled.pt"
 _DEFAULT_ARO717_21B_CKPT = _REPO_ROOT / "tmp/aro_717m_cd2_21b_cooled.pt"
 _DEFAULT_OLMO3_CKPT = _REPO_ROOT / "tmp/olmo3_3b_cooled.pt"
@@ -816,7 +815,6 @@ def _parse_generate_request(raw: dict[str, object]) -> _GenerateRequest:
 class _PlaygroundGenerators:
     aro717_21b: LocalAROGenerator
     aro717: LocalAROGenerator
-    aro: LocalAROGenerator
     olmo: LocalOLMo3Generator
 
 
@@ -832,7 +830,7 @@ def _run_generate_request(raw: dict[str, object], gens: _PlaygroundGenerators) -
             seed=req.seed,
             chat_mode=req.chat_mode,
         )
-    if req.which in {"aro717", "aro717_21b_vs_7b", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
+    if req.which in {"aro717", "aro717_21b_vs_7b", "aro717_vs_olmo3", "all"}:
         out_res["aro717"] = gens.aro717.generate(
             req.prompt,
             max_new_tokens=req.max_new_tokens,
@@ -841,15 +839,7 @@ def _run_generate_request(raw: dict[str, object], gens: _PlaygroundGenerators) -
             seed=req.seed,
             chat_mode=req.chat_mode,
         )
-    if req.which in {"aro", "both", "aro717_vs_aro", "all"}:
-        out_res["aro"] = gens.aro.generate(
-            req.prompt,
-            max_new_tokens=req.max_new_tokens,
-            temperature=req.temperature,
-            top_k=req.top_k,
-            seed=req.seed,
-        )
-    if req.which in {"olmo3", "both", "aro717_21b_vs_olmo3", "aro717_vs_olmo3", "all"}:
+    if req.which in {"olmo3", "aro717_21b_vs_olmo3", "aro717_vs_olmo3", "all"}:
         out_res["olmo3"] = gens.olmo.generate(
             req.prompt,
             max_new_tokens=req.max_new_tokens,
@@ -877,7 +867,7 @@ def _iter_stream_generate_request(raw: dict[str, object], gens: _PlaygroundGener
                 ),
             )
         )
-    if req.which in {"aro717", "aro717_21b_vs_7b", "aro717_vs_aro", "aro717_vs_olmo3", "all"}:
+    if req.which in {"aro717", "aro717_21b_vs_7b", "aro717_vs_olmo3", "all"}:
         targets.append(
             (
                 "aro717",
@@ -891,20 +881,7 @@ def _iter_stream_generate_request(raw: dict[str, object], gens: _PlaygroundGener
                 ),
             )
         )
-    if req.which in {"aro", "both", "aro717_vs_aro", "all"}:
-        targets.append(
-            (
-                "aro",
-                gens.aro.stream_generate(
-                    req.prompt,
-                    max_new_tokens=req.max_new_tokens,
-                    temperature=req.temperature,
-                    top_k=req.top_k,
-                    seed=req.seed,
-                ),
-            )
-        )
-    if req.which in {"olmo3", "both", "aro717_21b_vs_olmo3", "aro717_vs_olmo3", "all"}:
+    if req.which in {"olmo3", "aro717_21b_vs_olmo3", "aro717_vs_olmo3", "all"}:
         targets.append(
             (
                 "olmo3",
@@ -972,7 +949,6 @@ def _make_handler(
                         "audit_tags": list(AUDIT_TAGS),
                         "playground_aro717_21b_available": gens.aro717_21b.available,
                         "playground_aro717_available": gens.aro717.available,
-                        "playground_aro_available": gens.aro.available,
                         "playground_olmo3_available": gens.olmo.available,
                     }
                 )
@@ -1059,7 +1035,6 @@ def main() -> None:
     _ = parser.add_argument("--results-dir", type=Path, default=_DEFAULT_RESULTS_DIR)
     _ = parser.add_argument("--aro717-21b-checkpoint", type=Path, default=_DEFAULT_ARO717_21B_CKPT)
     _ = parser.add_argument("--aro717-checkpoint", type=Path, default=_DEFAULT_ARO717_CKPT)
-    _ = parser.add_argument("--aro-checkpoint", type=Path, default=_DEFAULT_ARO_CKPT)
     _ = parser.add_argument("--olmo3-checkpoint", type=Path, default=_DEFAULT_OLMO3_CKPT)
     _ = parser.add_argument("--tokenizer", type=Path, default=_DEFAULT_TOKENIZER)
     _ = parser.add_argument("--v5-tokenizer", type=Path, default=_DEFAULT_V5_TOKENIZER)
@@ -1077,7 +1052,6 @@ def main() -> None:
     gens = _PlaygroundGenerators(
         aro717_21b=LocalAROGenerator(cast("Path", args.aro717_21b_checkpoint), cast("Path", args.v5_tokenizer)),
         aro717=LocalAROGenerator(cast("Path", args.aro717_checkpoint), cast("Path", args.v5_tokenizer)),
-        aro=LocalAROGenerator(cast("Path", args.aro_checkpoint), cast("Path", args.tokenizer)),
         olmo=LocalOLMo3Generator(cast("Path", args.olmo3_checkpoint), cast("Path", args.tokenizer)),
     )
     host = cast("str", args.host)
@@ -1089,7 +1063,6 @@ def main() -> None:
         f"[eval_explorer] Loaded {len(store.run_ids)} run(s): {', '.join(store.run_ids)}\n"
         + f"[eval_explorer] Live CPU playground: ARO717-21B={'ready' if gens.aro717_21b.available else 'unavailable'}, "
         + f"ARO717-7B={'ready' if gens.aro717.available else 'unavailable'}, "
-        + f"ARO150={'ready' if gens.aro.available else 'unavailable'}, "
         + f"OLMo3={'ready' if gens.olmo.available else 'unavailable'}\n"
         + f"[eval_explorer] Serving at {url} (Ctrl-C to stop)\n"
     )

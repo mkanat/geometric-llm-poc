@@ -79,26 +79,19 @@ def test_open_stream_loads(tmp_path: Path) -> None:
         assert isinstance(load_checkpoint(stream).model, AROLanguageModel)
 
 
-def test_unknown_config_value_or_key_is_rejected(tmp_path: Path) -> None:
+def test_unknown_config_key_is_rejected(tmp_path: Path) -> None:
     model = _model()
-    for override, match in (
-        ({"attn_kernel": "exp_rbff"}, "attn_kernel"),
-        ({"gate_mode": "sigmoid"}, "gate_mode"),
-        ({"projection_precision": "bf16_b"}, "projection_precision"),
-        ({"time_ruler_mode": "cubic"}, "time_ruler_mode"),
-        ({"readout_mod": "alg_gap"}, "Unknown AROLMConfig keys"),
-    ):
-        path = tmp_path / "bad.pt"
-        torch.save(
-            {
-                "model_kind": "aro",
-                "model_cfg": {**asdict(model.cfg), **override},
-                "state_dict": model.state_dict(),
-            },
-            path,
-        )
-        with pytest.raises(ValueError, match=match):
-            _ = load_checkpoint(path)
+    path = tmp_path / "bad.pt"
+    torch.save(
+        {
+            "model_kind": "aro",
+            "model_cfg": {**asdict(model.cfg), "readout_mod": "alg_gap"},
+            "state_dict": model.state_dict(),
+        },
+        path,
+    )
+    with pytest.raises(ValueError, match="Unknown AROLMConfig keys"):
+        _ = load_checkpoint(path)
 
 
 def test_kind_is_checked_and_required(tmp_path: Path) -> None:
@@ -160,32 +153,6 @@ def test_aro_config_type_checks_values() -> None:
     assert cfg.eod_token_id is None
 
 
-def test_aro_config_accepts_retired_features_only_when_off() -> None:
-    archived: dict[str, object] = {
-        "vocab_size": 256,
-        "dropout": 0.0,
-        "time_ruler_mode": "rational_subquad",
-        "use_bipolar_roles": True,
-        "use_spatial_frame": True,
-        "attn_kernel": "algebraic",
-        "attn_weight_norm": "algebraic",
-        "gate_mode": "algebraic",
-        "scalar_ffn_activation": "rational_silu",
-        "readout_mode": "alg_gap",
-        "use_witness": False,
-        "use_recursive_mediator": False,
-        "recursive_ctx_center": None,
-        "emergent_frame_method": "qr",
-    }
-    assert AROLMConfig.from_dict(archived) == AROLMConfig(vocab_size=256)
-    with pytest.raises(
-        ValueError, match="Retired AROLMConfig key recursive_ctx_center"
-    ):
-        _ = AROLMConfig.from_dict({**archived, "recursive_ctx_center": 1.0})
-    with pytest.raises(ValueError, match="Retired AROLMConfig key use_witness"):
-        _ = AROLMConfig.from_dict({**archived, "use_witness": True})
-
-
 def test_config_from_dict_coerces_supported_types_and_rejects_bad_types() -> None:
     @dataclass(frozen=True)
     class _Sample:
@@ -222,12 +189,6 @@ def test_config_from_dict_coerces_supported_types_and_rejects_bad_types() -> Non
         ({"scalar_ffn_hidden_dims": [8, 0]}, "scalar_ffn_hidden_dim must be positive"),
         ({"scalar_metric_head_dims": [4, 0]}, "scalar_metric_head_dim must be positive"),
         ({"vocab_size": 8}, "must exceed the emergent frame dimension"),
-        ({"midpoint_refinement": True}, "Retired AROLMConfig key midpoint_refinement"),
-        ({"attn_weight_norm": "softmax"}, "Retired AROLMConfig key attn_weight_norm"),
-        (
-            {"use_recursive_mediator": True},
-            "Retired AROLMConfig key use_recursive_mediator",
-        ),
     ],
 )
 def test_unbuildable_aro_configs_fail_at_parse_time(

@@ -43,6 +43,6 @@ def build_release(  # noqa: PLR0913
         is_fixture=is_fixture,
     )
     assert verify_build(out_dir, require_complete=False) == manifest
-    _ = (out_dir / "build_receipt.json").write_text("{}", encoding="utf-8")
+    _ = (out_dir / "build_receipt.json").write_text('{"cost_usd": 0.0}', encoding="utf-8")
     _ = publish_complete_marker(out_dir)
     return manifest

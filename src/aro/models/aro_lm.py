@@ -61,52 +61,6 @@ if TYPE_CHECKING:
     from aro.geometry import EmergentSpatialFrame
     from aro.inference import StaticInferenceSession
 
-# Retired config knobs serialized by historical production checkpoints (must match fixed value).
-_RETIRED_CONFIG_KEYS: dict[str, object] = {
-    "dropout": 0.0,
-    "time_ruler_mode": "rational_subquad",
-    "use_bipolar_roles": True,
-    "use_spatial_frame": True,
-    "attn_kernel": "algebraic",
-    "attn_weight_norm": "algebraic",
-    "gate_mode": "algebraic",
-    "scalar_ffn_activation": "rational_silu",
-    "readout_mode": "alg_gap",
-    "readout_norm_bias_lambda": 0.0,
-    "untie_output_emb": False,
-    "scalar_separate_qk": True,
-    "scalar_qk_rmsnorm": False,
-    "scalar_metric_mode": "dist_sq",
-    "midpoint_refinement": False,
-    "midpoint_eta": 0.5,
-    "use_witness": False,
-    "witness_hops": 2,
-    "witness_heads": 2,
-    "witness_match_channels": 16,
-    "witness_window": 4,
-    "witness_memory_mode": "unordered",
-    "witness_anchor_only_window": False,
-    "use_recursive_mediator": False,
-    "recursive_rounds": 3,
-    "recursive_hops": 2,
-    "recursive_channels": 24,
-    "recursive_struct_heads": 4,
-    "recursive_use_addr_pointers": False,
-    "recursive_learned_boundary": False,
-    "recursive_evidence_gate": False,
-    "recursive_use_contextual_struct": False,
-    "recursive_adaptive_halt": False,
-    "recursive_use_relation_match": True,
-    "recursive_ctx_norm": False,
-    "recursive_ctx_center": None,
-    "recursive_ctx_rms": None,
-    "emergent_frame_method": "qr",
-    "use_gram_ffn": False,
-    "gram_hidden_dim": 128,
-    "projection_precision": "fp32",
-    "legacy_frame_sqrt": False,
-}
-
 
 def _checkpoint_preserving_ctx[T](fn: Callable[..., T], *args: object) -> T:
     """Run non-reentrant checkpoint preserving Python ContextVars (e.g., Hopper/FP8 mode) across autograd worker threads."""
@@ -198,7 +152,7 @@ class AROLMConfig:
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> AROLMConfig:
         """Construct a validated `AROLMConfig` from a serialized dictionary."""
-        return config_from_dict(cls, raw, retired=_RETIRED_CONFIG_KEYS)
+        return config_from_dict(cls, raw)
 
 
 @final

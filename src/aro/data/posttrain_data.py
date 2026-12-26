@@ -1145,7 +1145,7 @@ def verify_build_with_sha(  # noqa: PLR0912, PLR0914, PLR0915
         if not verify_masks:
             # Fast worker-side verification requires a valid publication receipt bound to shard digests!
             exp_receipt = _structural_verification_digest(man_sha, raw)
-            if str(complete.get("structural_verification_sha256", "")) != exp_receipt:
+            if complete["structural_verification_sha256"] != exp_receipt:
                 verify_masks = True
 
     asst_hdr = tuple(int(str(x)) for x in cast("list[object]", raw["assistant_header_ids"]))
@@ -1314,37 +1314,29 @@ def verify_build_with_sha(  # noqa: PLR0912, PLR0914, PLR0915
 
 def verify_exclusion_payload(
     raw: Mapping[str, object],
-    manifest: PostTrainManifest | None,
+    manifest: PostTrainManifest,
     *,
     expected_seed: int | None = None,
     min_cases_per_domain: int | None = None,
 ) -> frozenset[str]:
     """Verify `eval_exclusions.json` fingerprints, seed, and panel size against manifest identity and eval config."""
-    fps = frozenset(str(x) for x in cast("list[object]", raw.get("fingerprints", [])))
-    expected_sha = manifest.exclusion_sha256 if manifest is not None else ""
-    if expected_sha:
-        actual_sha = hashlib.sha256("\n".join(sorted(fps)).encode("utf-8")).hexdigest()
-        if actual_sha != expected_sha:
-            raise ValueError(
-                f"eval_exclusions.json SHA-256 mismatch: got {actual_sha[:12]}, expected {expected_sha[:12]}"
-            )
-    raw_seed = raw.get("seed")
-    excl_seed = None if raw_seed is None else int(str(raw_seed))
-    if manifest is not None and expected_sha and excl_seed != manifest.seed:
+    fps = frozenset(str(x) for x in cast("list[object]", raw["fingerprints"]))
+    actual_sha = hashlib.sha256("\n".join(sorted(fps)).encode("utf-8")).hexdigest()
+    if actual_sha != manifest.exclusion_sha256:
+        raise ValueError(
+            f"eval_exclusions.json SHA-256 mismatch: got {actual_sha[:12]}, expected {manifest.exclusion_sha256[:12]}"
+        )
+    excl_seed = int(str(raw["seed"]))
+    if excl_seed != manifest.seed:
         raise ValueError(f"eval_exclusions.json seed {excl_seed} != manifest seed {manifest.seed}")
-    if expected_seed is not None and excl_seed is not None and excl_seed != expected_seed:
+    if expected_seed is not None and excl_seed != expected_seed:
         raise ValueError(f"eval_exclusions.json seed {excl_seed} != requested eval seed {expected_seed}")
-    raw_cases = raw.get("cases_per_domain")
-    excl_cases = None if raw_cases is None else int(str(raw_cases))
-    if (
-        manifest is not None
-        and manifest.exclusion_cases_per_domain is not None
-        and excl_cases != manifest.exclusion_cases_per_domain
-    ):
+    excl_cases = int(str(raw["cases_per_domain"]))
+    if excl_cases != manifest.exclusion_cases_per_domain:
         raise ValueError(
             f"eval_exclusions.json cases_per_domain {excl_cases} != manifest {manifest.exclusion_cases_per_domain}"
         )
-    if min_cases_per_domain is not None and excl_cases is not None and excl_cases < min_cases_per_domain:
+    if min_cases_per_domain is not None and excl_cases < min_cases_per_domain:
         raise ValueError(
             f"eval_exclusions.json froze {excl_cases} cases_per_domain < requested eval cases_per_domain={min_cases_per_domain}"
         )

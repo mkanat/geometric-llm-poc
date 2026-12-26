@@ -794,16 +794,13 @@ def _load_build_exclusions(
     expected_seed: int | None = None,
     min_cases_per_domain: int | None = None,
 ) -> frozenset[str]:
-    expected_sha = manifest.exclusion_sha256 if manifest is not None else ""
-    if build_dir is None:
-        if expected_sha:
-            raise ValueError("Build manifest specifies exclusion_sha256 but build_dir is missing")
+    if build_dir is None or manifest is None:
         return frozenset()
     p = build_dir / "eval_exclusions.json"
     if not p.is_file():
-        if expected_sha:
-            raise ValueError(f"Missing required eval_exclusions.json at {p} (expected SHA {expected_sha[:12]})")
-        return frozenset()
+        raise ValueError(
+            f"Missing required eval_exclusions.json at {p} (expected SHA {manifest.exclusion_sha256[:12]})"
+        )
     raw = cast("dict[str, object]", json.loads(p.read_text(encoding="utf-8")))
     return verify_exclusion_payload(
         raw,
@@ -2539,22 +2536,14 @@ def _merge_sharded_eval_reports(  # noqa: PLR0913
 ) -> StageEvalReport:
     """Reassemble rank-sharded `StageEvalReport`s into one exact canonical report matching `full_panel`."""
     all_cases: list[EvalCaseResult] = []
-    excluded_by_domain: dict[str, int] = {}
     for rep in shard_reports:
         all_cases.extend(rep.cases)
-        for d, dm in rep.domains.items():
-            if dm.excluded > 0:
-                excluded_by_domain[d] = excluded_by_domain.get(d, 0) + dm.excluded
     order = {c.case_id: idx for idx, c in enumerate(full_panel.cases)}
     all_cases.sort(key=lambda r: order[r.case_id])
     by_domain: dict[str, list[EvalCaseResult]] = {}
     for res in all_cases:
         by_domain.setdefault(res.domain, []).append(res)
-    all_domains = sorted(set(by_domain) | set(excluded_by_domain))
-    domain_metrics = {
-        dom: summarize_domain(dom, by_domain.get(dom, ()), excluded_by_domain.get(dom, 0))
-        for dom in all_domains
-    }
+    domain_metrics = {dom: summarize_domain(dom, by_domain[dom]) for dom in sorted(by_domain)}
     primary_rep = shard_reports[0]
     merged = StageEvalReport(
         stage=stage,
@@ -2585,7 +2574,6 @@ def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
         k: DomainMetrics(
             domain=str(v["domain"]),
             eligible=int(str(v["eligible"])),
-            excluded=int(str(v["excluded"])),
             passed=int(str(v["passed"])),
             pass_rate=float(str(v["pass_rate"])),
             mean_score=float(str(v["mean_score"])),
@@ -2603,15 +2591,15 @@ def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
             score=float(str(c["score"])),
             valid_stop=bool(c["valid_stop"]),
             output_tokens=int(str(c["output_tokens"])),
-            failure_reason=None if c.get("failure_reason") is None else str(c["failure_reason"]),
-            context_budget=int(str(c.get("context_budget", 0))),
+            failure_reason=None if c["failure_reason"] is None else str(c["failure_reason"]),
+            context_budget=int(str(c["context_budget"])),
             chosen_sum=None if c.get("chosen_sum") is None else float(str(c["chosen_sum"])),
             rejected_sum=None if c.get("rejected_sum") is None else float(str(c["rejected_sum"])),
         )
         for c in cast("list[dict[str, object]]", raw["cases"])
     )
-    lc_i_raw = raw.get("long_context_intact_nll")
-    lc_c_raw = raw.get("long_context_corrupted_nll")
+    lc_i_raw = raw["long_context_intact_nll"]
+    lc_c_raw = raw["long_context_corrupted_nll"]
     return StageEvalReport(
         stage=str(raw["stage"]),
         checkpoint_sha256=str(raw["checkpoint_sha256"]),
@@ -2620,24 +2608,24 @@ def _stage_eval_report_from_dict(raw: dict[str, object]) -> StageEvalReport:
         panel_kind=cast("Literal['dev', 'locked']", str(raw["panel_kind"])),
         domains=domains,
         cases=cases,
-        public_macro=None if raw.get("public_macro") is None else float(str(raw["public_macro"])),
-        raw_bpb=None if raw.get("raw_bpb") is None else float(str(raw["raw_bpb"])),
-        raw_nll_sum=float(str(raw.get("raw_nll_sum", 0.0))),
-        raw_scored_targets=int(str(raw.get("raw_scored_targets", 0))),
-        raw_scored_utf8_bytes=int(str(raw.get("raw_scored_utf8_bytes", 0))),
+        public_macro=None if raw["public_macro"] is None else float(str(raw["public_macro"])),
+        raw_bpb=None if raw["raw_bpb"] is None else float(str(raw["raw_bpb"])),
+        raw_nll_sum=float(str(raw["raw_nll_sum"])),
+        raw_scored_targets=int(str(raw["raw_scored_targets"])),
+        raw_scored_utf8_bytes=int(str(raw["raw_scored_utf8_bytes"])),
         long_context_intact_nll=(
             None
-            if not isinstance(lc_i_raw, dict)
+            if lc_i_raw is None
             else {int(str(k)): float(str(v)) for k, v in cast("dict[object, object]", lc_i_raw).items()}
         ),
         long_context_corrupted_nll=(
             None
-            if not isinstance(lc_c_raw, dict)
+            if lc_c_raw is None
             else {int(str(k)): float(str(v)) for k, v in cast("dict[object, object]", lc_c_raw).items()}
         ),
-        long_context_doc_count=int(str(raw.get("long_context_doc_count", 0))),
-        contamination_hits=int(str(raw.get("contamination_hits", 0))),
-        truncated_by_deadline=bool(raw.get("truncated_by_deadline")),
+        long_context_doc_count=int(str(raw["long_context_doc_count"])),
+        contamination_hits=int(str(raw["contamination_hits"])),
+        truncated_by_deadline=bool(raw["truncated_by_deadline"]),
     )
 
 
@@ -2876,7 +2864,7 @@ def _write_dev_preference_evidence(  # noqa: PLR0913, PLR0917
         raise ValueError("Preference exports require a complete dev report")
     by_id = {r.case_id: r for r in report.cases}
     captured = {str(r["case_id"]): r for r in records}
-    ranks = [c for c in panel.cases if c.domain == "preference" and c.eligible]
+    ranks = [c for c in panel.cases if c.domain == "preference"]
     if len(captured) != len(records) or set(captured) != {f"{c.case_id}_generation" for c in ranks}:
         raise ValueError("Incomplete preference generation evidence")
     roster: list[dict[str, object]] = []

@@ -367,47 +367,32 @@ class ModalVolumeProbe:  # pragma: no cover - live Modal CPU volume probe
         )
 
 
-def _build_verified_boundary_meta(
-    raw: dict[str, object],
-    actual_sha: str,
-) -> dict[str, object]:
-    snap = cast("dict[str, object]", raw["snapshot"])
-    out: dict[str, object] = {
-        "sha256": actual_sha,
-        "resume_sha256": actual_sha,
-        "snapshot": snap,
-    }
-    infer_name = str(raw.get("infer_checkpoint") or "")
-    if infer_name:
-        out["infer_checkpoint"] = infer_name
-    eff_infer_sha = str(raw.get("infer_sha256") or "")
-    if eff_infer_sha:
-        out["infer_sha256"] = eff_infer_sha
-    return out
-
-
 def _extract_checkpoint_meta_file(path: Path) -> dict[str, object]:
+    """Read a post-training boundary's sidecar, or a scaling-runner checkpoint, which has no sidecar."""
     actual_sha = sha256_file(path)
     sidecar = path.with_suffix(".meta.json")
     if sidecar.is_file():
         raw_sc = cast("dict[str, object]", json.loads(sidecar.read_text(encoding="utf-8")))
-        sc_sha = str(raw_sc.get("resume_sha256") or "")
-        if not sc_sha or sc_sha != actual_sha:
+        sc_sha = str(raw_sc["resume_sha256"])
+        if sc_sha != actual_sha:
             raise ValueError(
                 f"Resume metadata sidecar SHA-256 mismatch for {path}: sidecar={sc_sha[:12]!r} != file={actual_sha[:12]!r}"
             )
-        if isinstance(raw_sc.get("snapshot"), dict):
-            return _build_verified_boundary_meta(raw_sc, actual_sha)
+        return {
+            "sha256": actual_sha,
+            "resume_sha256": actual_sha,
+            "snapshot": raw_sc["snapshot"],
+            "infer_checkpoint": raw_sc["infer_checkpoint"],
+            "infer_sha256": raw_sc["infer_sha256"],
+        }
     import torch  # noqa: PLC0415
 
     raw = cast("dict[str, object]", torch.load(path, map_location="cpu", weights_only=True))
     out: dict[str, object] = {"sha256": actual_sha}
-    for key in ("snapshot", "training_config", "summary"):
-        if isinstance(raw.get(key), dict):
-            out[key] = cast("dict[str, object]", raw[key])
-    step_raw = raw.get("step") if raw.get("step") is not None else raw.get("global_step")
-    if step_raw is not None:
-        out["step"] = int(str(step_raw))
+    if isinstance(raw.get("training_config"), dict):
+        out["training_config"] = raw["training_config"]
+    if raw.get("global_step") is not None:
+        out["step"] = int(str(raw["global_step"]))
     return out
 
 
@@ -733,18 +718,16 @@ def load_cli_config(ns: argparse.Namespace) -> LoadedPostTrainConfig:
 
 
 def _parse_phase_map(raw: object) -> dict[str, float]:
-    if not isinstance(raw, dict):
-        return {}
     return {str(k): float(str(v)) for k, v in cast("dict[object, object]", raw).items()}
 
 
 def _ledger_from_raw(raw: dict[str, object]) -> BudgetLedger:
     return BudgetLedger(
-        spent_usd=float(str(raw.get("spent_usd", 0.0))),
-        running_usd=float(str(raw.get("running_usd", 0.0))),
-        build_receipt_usd=float(str(raw.get("build_receipt_usd", 0.0))),
-        spent_by_phase=_parse_phase_map(raw.get("spent_by_phase")),
-        running_by_phase=_parse_phase_map(raw.get("running_by_phase")),
+        spent_usd=float(str(raw["spent_usd"])),
+        running_usd=float(str(raw["running_usd"])),
+        build_receipt_usd=float(str(raw["build_receipt_usd"])),
+        spent_by_phase=_parse_phase_map(raw["spent_by_phase"]),
+        running_by_phase=_parse_phase_map(raw["running_by_phase"]),
     )
 
 
@@ -789,7 +772,7 @@ def load_ledger(
     elif probe is not None and build_id:
         rec = probe.read_json(f"posttrain/data/{build_id}/build_receipt.json")
     if rec is not None:
-        build_usd = max(build_usd, float(str(rec.get("cost_usd", 0.0))))
+        build_usd = max(build_usd, float(str(rec["cost_usd"])))
     return base_led.with_build_receipt(build_usd)
 
 
@@ -849,45 +832,38 @@ def _load_calibration_rates(  # noqa: PLR0911, PLR0912, PLR0914
     rec = probe.read_json(f"posttrain/{run_name}/calibration_receipt.json")
     if (
         rec is None
-        or bool(rec.get("truncated_by_deadline"))
+        or bool(rec["truncated_by_deadline"])
         or bool(rec.get("stopped_early_reason"))
         or bool(rec.get("calibration_failed"))
     ):
         return None
-    rec_gpu = rec.get("gpu")
-    if rec_gpu is None or str(rec_gpu) != plan.gpu:
+    if str(rec["gpu"]) != plan.gpu:
         return None
-    rec_fp8 = rec.get("sft_fp8")
-    if rec_fp8 is None or str(rec_fp8) != plan.sft_fp8:
+    if str(rec["sft_fp8"]) != plan.sft_fp8:
         return None
-    rec_seq = rec.get("max_seq_len")
-    if rec_seq is None or int(str(rec_seq)) != plan.max_seq_len:
+    if int(str(rec["max_seq_len"])) != plan.max_seq_len:
         return None
     eff_parent_sha = plan.parent_sha256 if effective_parent_sha is None else effective_parent_sha
-    rec_parent = str(rec.get("parent_sha256") or "")
+    rec_parent = str(rec["parent_sha256"])
     if not rec_parent or (eff_parent_sha and rec_parent != eff_parent_sha):
         return None
-    rec_build = rec.get("build_id")
-    if rec_build is None or str(rec_build) != plan.build_id:
+    if str(rec["build_id"]) != plan.build_id:
         return None
-    rec_ws = rec.get("world_size")
-    if rec_ws is None or int(str(rec_ws)) != plan.world_size:
+    if int(str(rec["world_size"])) != plan.world_size:
         return None
-    rec_batch = rec.get("batch_positions")
-    if rec_batch is None or int(str(rec_batch)) != plan.sft_batch_positions:
+    if int(str(rec["batch_positions"])) != plan.sft_batch_positions:
         return None
     expected_lineage = plan.phase_canonical_sha256("calibrate", effective_parent_sha=eff_parent_sha)
-    rec_lineage = str(rec.get("lineage_sha256") or "")
-    if not rec_lineage or rec_lineage != expected_lineage:
+    if str(rec["lineage_sha256"]) != expected_lineage:
         return None
-    raw_probes = rec.get("probes_executed")
+    raw_probes = rec["probes_executed"]
     if not isinstance(raw_probes, list):
         return None
     probes_exec = {str(p) for p in cast("list[object]", raw_probes)}
     if not probes_exec:
         return None
     if "sft" in probes_exec:
-        sft_loss = float(str(rec.get("final_loss", 0.0)))
+        sft_loss = float(str(rec["final_loss"]))
         if not math.isfinite(sft_loss) or sft_loss <= 0.0:
             return None
     base = default_rates_for_spec(plan)
@@ -964,13 +940,11 @@ def _is_eval_baseline_cached(  # noqa: PLR0913
         )
         idx_raw = probe.read_json(idx_rel)
         if (
-            isinstance(idx_raw, dict)
-            and not bool(idx_raw.get("truncated_by_deadline"))
-            and str(idx_raw.get("baseline_sha256") or "") == baseline_sha256
+            idx_raw is not None
+            and not bool(idx_raw["truncated_by_deadline"])
+            and idx_raw["baseline_sha256"] == baseline_sha256
         ):
-            cache_key = str(idx_raw.get("cache_key") or "")
-            if cache_key:
-                cached = probe.read_json(f"posttrain/eval_cache/{cache_key}.json") is not None
+            cached = probe.read_json(f"posttrain/eval_cache/{idx_raw['cache_key']}.json") is not None
     if cache is not None:
         cache[key] = cached
     return cached
@@ -998,11 +972,7 @@ def _extract_resume_snapshot_cursor(
     if not meta or not isinstance(meta.get("snapshot"), dict):
         return None, 0, 0
     snap = cast("dict[str, object]", meta["snapshot"])
-    return (
-        str(snap.get("stage") or ""),
-        int(str(snap.get("step", 0))),
-        int(str(snap.get("data_cursor", snap.get("step", 0)))),
-    )
+    return str(snap["stage"]), int(str(snap["step"])), int(str(snap["data_cursor"]))
 
 
 def _load_extension_resume_meta(
@@ -1019,7 +989,7 @@ def _load_extension_resume_meta(
     return (tc if isinstance(tc, dict) else None), step
 
 
-def _recover_completed_boundary_checkpoint(  # noqa: PLR0912, PLR0913, PLR0914
+def _recover_completed_boundary_checkpoint(  # noqa: PLR0913
     stage: str,
     resume_cursor: str,
     *,
@@ -1035,50 +1005,39 @@ def _recover_completed_boundary_checkpoint(  # noqa: PLR0912, PLR0913, PLR0914
     meta = initial_resume_meta if initial_resume_meta is not None else probe.read_checkpoint_meta(resume_cursor)
     if not meta or not isinstance(meta.get("snapshot"), dict):
         raise ValueError(f"Completed boundary resume missing readable snapshot metadata at {resume_cursor}")
-    actual_resume_sha = str(meta.get("sha256") or "") or (probe.file_sha256(resume_cursor) or "")
-    meta_resume_sha = str(meta.get("resume_sha256") or "")
-    if not meta_resume_sha or not actual_resume_sha or meta_resume_sha != actual_resume_sha:
-        raise ValueError(
-            f"Completed boundary recovery requires verified resume_sha256 at {resume_cursor}"
-        )
     snap = cast("dict[str, object]", meta["snapshot"])
-    snap_stage = str(snap.get("stage") or "")
+    snap_stage = str(snap["stage"])
     if snap_stage != stage:
         raise ValueError(f"Completed boundary stage {snap_stage!r} != expected {stage!r}")
-    snap_lin = str(snap.get("lineage_sha256") or "")
-    if not snap_lin or snap_lin != expected_lineage_sha:
+    snap_lin = str(snap["lineage_sha256"])
+    if snap_lin != expected_lineage_sha:
         raise ValueError(f"Completed boundary lineage {snap_lin[:12]!r} != phase {expected_lineage_sha[:12]!r}")
-    snap_parent = str(snap.get("parent_sha256") or "")
+    snap_parent = str(snap["parent_sha256"])
     if expected_parent_sha is not None and snap_parent != expected_parent_sha:
         raise ValueError(
             f"Completed boundary parent_sha256 {snap_parent[:12]!r} != expected {expected_parent_sha[:12]!r}"
         )
-    snap_input = str(snap.get("input_sha256") or "")
+    snap_input = str(snap["input_sha256"])
     if expected_input_sha is not None and snap_input != expected_input_sha:
         raise ValueError(
             f"Completed boundary input_sha256 {snap_input[:12]!r} != expected {expected_input_sha[:12]!r}"
         )
-    snap_step = int(str(snap.get("step", 0)))
+    snap_step = int(str(snap["step"]))
     if expected_steps is not None:
-        done_units = int(str(snap.get("data_cursor", snap_step))) if stage == "rl" else snap_step
+        done_units = int(str(snap["data_cursor"])) if stage == "rl" else snap_step
         if done_units != expected_steps:
             raise ValueError(
                 f"Completed boundary {stage} progress {done_units} != expected {expected_steps}"
             )
     if min_scored_tokens is not None:
-        snap_scored = snap.get("scored_tokens")
-        if snap_scored is None:
-            raise ValueError(
-                f"Completed boundary missing realized scored_tokens at {resume_cursor} (required >= {min_scored_tokens})"
-            )
-        realized_scored = int(str(snap_scored))
+        realized_scored = int(str(snap["scored_tokens"]))
         if realized_scored < min_scored_tokens:
             raise ValueError(
                 f"Completed boundary undertrained scored-token target: realized={realized_scored} < requested={min_scored_tokens}"
             )
     expected_infer_name = f"checkpoint_step_{snap_step:06d}.pt"
-    meta_infer_name = str(meta.get("infer_checkpoint") or "")
-    if meta_infer_name and Path(meta_infer_name).name != expected_infer_name:
+    meta_infer_name = str(meta["infer_checkpoint"])
+    if Path(meta_infer_name).name != expected_infer_name:
         raise ValueError(
             f"Completed boundary infer_checkpoint {meta_infer_name!r} != expected {expected_infer_name!r}"
         )
@@ -1086,9 +1045,7 @@ def _recover_completed_boundary_checkpoint(  # noqa: PLR0912, PLR0913, PLR0914
     infer_sha = probe.file_sha256(infer_path)
     if not infer_sha:
         raise ValueError(f"Completed boundary inference checkpoint missing at {infer_path}")
-    expected_infer_sha = str(meta.get("infer_sha256") or "")
-    if not expected_infer_sha:
-        raise ValueError(f"Completed boundary recovery requires verified infer_sha256 at {resume_cursor}")
+    expected_infer_sha = str(meta["infer_sha256"])
     if infer_sha != expected_infer_sha:
         raise ValueError(
             f"Completed boundary inference SHA {infer_sha[:12]} != sidecar {expected_infer_sha[:12]}"
@@ -1781,11 +1738,11 @@ def _run_pending_dev_eval(  # noqa: PLR0913
     """Resume an interrupted pending promotion evaluation before starting new training."""
     p_stage = str(pending_eval_info["stage"])
     p_cand = str(pending_eval_info["candidate"])
-    p_sha = None if not pending_eval_info.get("candidate_sha256") else str(pending_eval_info["candidate_sha256"])
-    p_panel = str(pending_eval_info.get("eval_panel", "dev"))
-    p_base = None if not pending_eval_info.get("baseline") else str(pending_eval_info["baseline"])
+    p_sha = None if not pending_eval_info["candidate_sha256"] else str(pending_eval_info["candidate_sha256"])
+    p_panel = str(pending_eval_info["eval_panel"])
+    p_base = None if not pending_eval_info["baseline"] else str(pending_eval_info["baseline"])
     p_base_sha = (
-        None if not pending_eval_info.get("baseline_sha256") else str(pending_eval_info["baseline_sha256"])
+        None if not pending_eval_info["baseline_sha256"] else str(pending_eval_info["baseline_sha256"])
     )
     ptrs.candidate_checkpoint = p_cand
     ptrs.candidate_checkpoint_sha256 = p_sha
@@ -1848,9 +1805,9 @@ def _run_final_locked_eval(  # noqa: PLR0913
     """Execute the durable final locked release comparison and persist promote/revert verdict."""
     l_stage = str(pending["stage"])
     l_cand = str(pending["candidate"])
-    l_cand_sha = None if not pending.get("candidate_sha256") else str(pending["candidate_sha256"])
+    l_cand_sha = None if not pending["candidate_sha256"] else str(pending["candidate_sha256"])
     l_base = str(pending["baseline"])
-    l_base_sha = None if not pending.get("baseline_sha256") else str(pending["baseline_sha256"])
+    l_base_sha = None if not pending["baseline_sha256"] else str(pending["baseline_sha256"])
     locked_out, ledger, locked_halt = _run_bounded_stage(
         "eval",
         plan,
@@ -1927,12 +1884,12 @@ def _build_remaining_jobs(  # noqa: PLR0912, PLR0913
             return [], {}, "sft_not_promoted"
 
     base_jobs = list(planned_jobs(plan, include_calibrate=include_calibrate))
-    pending_stage = None if pending_eval_info is None else str(pending_eval_info.get("stage", ""))
+    pending_stage = None if pending_eval_info is None else str(pending_eval_info["stage"])
     remaining: list[ScheduledJob] = []
     remaining_fracs: dict[str, float] = {}
 
     if pending_eval_info is not None and plan.stage in {"all", pending_stage}:
-        p_panel = str(pending_eval_info.get("eval_panel", "dev"))
+        p_panel = str(pending_eval_info["eval_panel"])
         remaining.append(
             ScheduledJob("eval_locked" if p_panel == "locked" else "eval", "eval", eval_stage=pending_stage)
         )
@@ -2021,41 +1978,22 @@ def _extract_prior_campaign_state(
     locked_baseline: str | None = None
     locked_baseline_sha: str | None = None
     locked_verdict: str | None = None
-    if prior_campaign is not None and str(prior_campaign.get("plan_sha256", "")) == plan_sha:
-        completed_stages = {str(s) for s in cast("list[object]", prior_campaign.get("completed_stages", []))}
-        if isinstance(prior_campaign.get("stage_verdicts"), dict):
-            stage_verdicts = {
-                str(k): str(v)
-                for k, v in cast("dict[object, object]", prior_campaign["stage_verdicts"]).items()
-            }
-        if prior_campaign.get("accepted_parent"):
-            accepted_parent = str(prior_campaign["accepted_parent"])
-        if prior_campaign.get("accepted_parent_sha256"):
-            accepted_parent_sha = str(prior_campaign["accepted_parent_sha256"])
-        dev_parent = (
-            str(prior_campaign.get("dev_parent") or accepted_parent)
-            if (prior_campaign.get("dev_parent") or accepted_parent)
-            else None
-        )
-        dev_parent_sha = (
-            str(prior_campaign["dev_parent_sha256"])
-            if prior_campaign.get("dev_parent_sha256")
-            else accepted_parent_sha
-        )
-        if prior_campaign.get("candidate_checkpoint"):
-            candidate_checkpoint = str(prior_campaign["candidate_checkpoint"])
-        if prior_campaign.get("candidate_checkpoint_sha256"):
-            candidate_checkpoint_sha256 = str(prior_campaign["candidate_checkpoint_sha256"])
-        if isinstance(prior_campaign.get("pending_eval"), dict):
-            pending_eval_info = cast("dict[str, object]", prior_campaign["pending_eval"])
-        if isinstance(prior_campaign.get("pending_locked_eval"), dict):
-            pending_locked_eval = cast("dict[str, object]", prior_campaign["pending_locked_eval"])
-        if prior_campaign.get("locked_baseline"):
-            locked_baseline = str(prior_campaign["locked_baseline"])
-        if prior_campaign.get("locked_baseline_sha256"):
-            locked_baseline_sha = str(prior_campaign["locked_baseline_sha256"])
-        if prior_campaign.get("locked_verdict"):
-            locked_verdict = str(prior_campaign["locked_verdict"])
+    if prior_campaign is not None and prior_campaign["plan_sha256"] == plan_sha:
+        completed_stages = {str(s) for s in cast("list[object]", prior_campaign["completed_stages"])}
+        stage_verdicts = {
+            str(k): str(v) for k, v in cast("dict[object, object]", prior_campaign["stage_verdicts"]).items()
+        }
+        accepted_parent = cast("str | None", prior_campaign["accepted_parent"])
+        accepted_parent_sha = cast("str | None", prior_campaign["accepted_parent_sha256"])
+        dev_parent = cast("str | None", prior_campaign["dev_parent"])
+        dev_parent_sha = cast("str | None", prior_campaign["dev_parent_sha256"])
+        candidate_checkpoint = cast("str | None", prior_campaign["candidate_checkpoint"])
+        candidate_checkpoint_sha256 = cast("str | None", prior_campaign["candidate_checkpoint_sha256"])
+        pending_eval_info = cast("dict[str, object] | None", prior_campaign["pending_eval"])
+        pending_locked_eval = cast("dict[str, object] | None", prior_campaign["pending_locked_eval"])
+        locked_baseline = cast("str | None", prior_campaign["locked_baseline"])
+        locked_baseline_sha = cast("str | None", prior_campaign["locked_baseline_sha256"])
+        locked_verdict = cast("str | None", prior_campaign["locked_verdict"])
     return _PriorCampaignState(
         completed_stages=completed_stages,
         stage_verdicts=stage_verdicts,
@@ -2096,10 +2034,10 @@ def _compute_admit_eval_cached(  # noqa: PLR0913
     ev_panel: EvalPanelKind = "locked" if ev_j.kind == "eval_locked" else "dev"
     if ev_j.kind == "eval_locked" and pending_locked_eval is not None:
         ev_b_sha = locked_baseline_sha
-        ev_st = str(pending_locked_eval.get("stage") or "sft")
-    elif pending_eval_info is not None and pending_eval_info.get("baseline_sha256"):
+        ev_st = str(pending_locked_eval["stage"])
+    elif pending_eval_info is not None and pending_eval_info["baseline_sha256"]:
         ev_b_sha = str(pending_eval_info["baseline_sha256"])
-        ev_st = ev_j.eval_stage or str(pending_eval_info.get("stage") or "sft")
+        ev_st = ev_j.eval_stage or str(pending_eval_info["stage"])
     elif plan.stage == "eval":
         ev_b_sha = baseline_sha256
         ev_st = eval_stage_override or "sft"
@@ -2150,13 +2088,11 @@ def _verify_release_exclusions(
 ) -> None:
     eval_jobs = [j for j in remaining_jobs if j.kind in {"eval", "eval_locked"}]
     excl_raw = probe.read_json(f"{release_rel}/eval_exclusions.json")
-    expected_sha = release_manifest.exclusion_sha256
     if excl_raw is None:
-        if expected_sha:
-            raise ValueError(
-                f"Release {plan.build_id!r} missing required eval_exclusions.json (expected SHA {expected_sha[:12]})"
-            )
-        return
+        raise ValueError(
+            f"Release {plan.build_id!r} missing required eval_exclusions.json "
+            + f"(expected SHA {release_manifest.exclusion_sha256[:12]})"
+        )
     req_eval_cases = (
         max(
             LOCKED_EVAL_CASES_PER_DOMAIN if j.kind == "eval_locked" else plan.dev_eval_cases_per_domain
@@ -2360,7 +2296,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
         and not (plan.resume_from is not None and res_stage)
     )
     pending_posttrain_eval = (
-        pending_eval_info is not None and str(pending_eval_info.get("stage", "")) in {"sft", "pref", "rl"}
+        pending_eval_info is not None and str(pending_eval_info["stage"]) in {"sft", "pref", "rl"}
     )
     is_fresh_for_cal = (
         not ({"sft", "pref", "rl"} & completed_stages)
@@ -2613,7 +2549,7 @@ def execute_orchestration(  # noqa: PLR0911, PLR0912, PLR0913, PLR0914, PLR0915
             pending_eval_info is not None
             and idx == 0
             and job.kind in {"eval", "eval_locked"}
-            and job.eval_stage == str(pending_eval_info.get("stage", ""))
+            and job.eval_stage == str(pending_eval_info["stage"])
         ):
             ledger, eval_halt = _run_pending_dev_eval(
                 pending_eval_info,

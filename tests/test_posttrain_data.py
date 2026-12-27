@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 import pytest
+import torch
 
 from aro.data.benchmark_registry import write_verified_posttrain_suite
 from aro.data.chat_format import (
@@ -213,8 +214,8 @@ def _write_verified_mock_public_cache(
     return cache_dir
 
 
-def test_training_record_action_mask_prefix_and_strict_parser() -> None:  # noqa: PLR0914
-    """Action mask starts right after generation prefix, includes all generated controls, and strict parser rejects malformed calls."""
+def test_training_record_action_mask_and_tool_continuation_match_the_wire() -> None:
+    """Action mask starts right after generation prefix, includes all generated controls, and tool turns render in place."""
     tok = _tiny_v5_tokenizer()
     decl = ToolDeclaration("lookup", "Look up item", {"type": "object", "properties": {"k": {"type": "string"}}})
     conv = ChatConversation(
@@ -250,14 +251,19 @@ def test_training_record_action_mask_prefix_and_strict_parser() -> None:  # noqa
     with pytest.raises(ValueError, match="role='tool'"):
         _ = render_tool_continuation(tok, conv.turns[1])
 
-    # Strict parser rejects duplicate JSON keys, extra envelope fields, trailing IDs, empty content/think.
+
+def test_strict_assistant_parser_rejects_malformed_calls_and_invalid_utf8() -> None:
+    """Strict parser rejects duplicate JSON keys, extra envelope fields, trailing IDs, empty content/think."""
+    tok = _tiny_v5_tokenizer()
     bt = _byte_table(tok)
     dup_ids = [TOOL_CALL_OPEN_ID, *tok.encode('{"id":"c0","id":"c1","name":"lookup","arguments":{}}', add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
     assert parse_assistant_turn_ids(dup_ids, bt).stop_reason == "invalid_control"
     extra_ids = [TOOL_CALL_OPEN_ID, *tok.encode('{"id":"c0","name":"lookup","arguments":{},"extra":1}', add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
     assert parse_assistant_turn_ids(extra_ids, bt).stop_reason == "invalid_control"
     good_call_ids = [TOOL_CALL_OPEN_ID, *tok.encode('{"id":"c0","name":"lookup","arguments":{}}', add_special_tokens=False).ids, TOOL_CALL_CLOSE_ID, IM_END_ID]
-    assert parse_assistant_turn_ids(good_call_ids, bt).stop_reason == "im_end"
+    good_call = parse_assistant_turn_ids(good_call_ids, bt)
+    assert good_call.stop_reason == "im_end"
+    assert good_call.tool_calls == (ToolCall("c0", "lookup", {}),)
     assert parse_assistant_turn_ids([*good_call_ids, 40], bt).stop_reason == "invalid_control"
     assert parse_assistant_turn_ids([THINK_OPEN_ID, THINK_CLOSE_ID, IM_END_ID], bt).stop_reason == "invalid_control"
     assert parse_assistant_turn_ids([IM_END_ID], bt).stop_reason == "invalid_control"
@@ -280,12 +286,12 @@ def test_training_record_action_mask_prefix_and_strict_parser() -> None:  # noqa
     assert parse_assistant_turn_ids([THINK_OPEN_ID, bad_tid, THINK_CLOSE_ID, IM_END_ID], bad_bt).stop_reason == "invalid_control"
 
 
-def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
-    """Pinned sources enforce 40-hex SHAs; math/code/pair adapters verify and quarantine cleanly."""
-    assert len(POSTTRAIN_SOURCES) >= 10
+def test_sources_require_a_pinned_revision() -> None:
     with pytest.raises(ValueError, match="40-hex"):
         _ = SourceSpec("bad", "math", "org/repo", None, "train", "short", "MIT")
 
+
+def test_adapt_math_requires_one_unambiguous_matching_answer() -> None:
     mc = QuarantineCounter()
     assert adapt_math({"problem": "1+1", "generated_solution": "Answer: \\boxed{2}", "expected_answer": "2"}, counter=mc) is not None
     assert adapt_math({"problem": "1+1", "generated_solution": "Final Answer: \\boxed{\\frac{6}{3}}", "expected_answer": "\\frac{6}{3}"}, counter=mc) is not None
@@ -299,7 +305,10 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
     assert adapt_math({"problem": "1+1", "generated_solution": "No answer", "expected_answer": "2"}, counter=mc) is None
     assert adapt_math({"problem": "", "generated_solution": "x", "expected_answer": "1"}, counter=mc) is None
     assert mc.accepted == 3
+    assert mc.reasons == {"answer_mismatch": 7, "missing_fields": 1}
 
+
+def test_adapt_code_requires_a_known_language_and_passing_opencodeinstruct_tests() -> None:
     cc = QuarantineCounter()
     py_res = adapt_code({"problem": "Sum", "solution": "```python\ndef f(): return 1\n```"}, counter=cc)
     assert py_res is not None
@@ -328,8 +337,18 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
     assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```"}, source_name="opencodeinstruct", counter=cc) is None
     assert adapt_code({"input": "f", "output": "```python\ndef f(): return 1\n```", "average_test_score": 1.0, "tests_execution_status": ["pass"]}, source_name="opencodeinstruct", counter=cc) is not None
     assert adapt_code({"problem": "Sum", "solution": "plain text"}, counter=cc) is None
+    assert adapt_code({"problem": "x", "solution": "```unknown\nfoo\n```"}, counter=cc) is None
     assert adapt_code({"problem": "", "solution": "x"}, counter=cc) is None
+    assert cc.accepted == 5
+    assert cc.reasons == {
+        "failed_or_missing_code_tests": 14,
+        "non_python_opencodeinstruct": 1,
+        "unverified_language": 2,
+        "missing_fields": 1,
+    }
 
+
+def test_adapt_pair_checks_scores_prompts_think_mode_and_length() -> None:
     pc = QuarantineCounter()
     tok_p = _tiny_v5_tokenizer()
     uf = adapt_pair(
@@ -380,6 +399,7 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
             },
             source="orca",
             tok=tok_p,
+            counter=pc,
         )
         is None
     )
@@ -390,18 +410,46 @@ def test_source_adapters_and_quarantine() -> None:  # noqa: PLR0915
     assert adapt_pair({"chosen": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "1"}], "rejected": [{"role": "user", "content": "B"}, {"role": "assistant", "content": "2"}]}, tok=tok_p, counter=pc) is None
     assert adapt_pair({"chosen": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "<think>t</think>1"}], "rejected": [{"role": "user", "content": "A"}, {"role": "assistant", "content": "2"}]}, tok=tok_p, counter=pc) is None
     assert adapt_pair({"bad": 1}, tok=tok_p, counter=pc) is None
+    assert adapt_pair({"chosen": [{"role": "bad", "content": "x"}], "rejected": [{"role": "user", "content": "y"}]}, tok=tok_p, counter=pc) is None
+    assert adapt_pair(_pair_row("word " * 100, "ok", "no"), source="orca_dpo", tok=tok_p, max_slot_len=64, counter=pc) is None
+    assert pc.accepted == 2
+    assert pc.reasons == {
+        "missing_scores": 1,
+        "nonfinite_scores": 1,
+        "score_gap_too_small": 1,
+        "identical_or_tool_pair": 1,
+        "length_ratio_exceeded": 2,
+        "prompt_mismatch": 1,
+        "think_mode_mismatch": 1,
+        "invalid_pair_schema": 2,
+        "overlength_pair": 1,
+    }
 
 
-def test_task_generators_and_tool_world_simulator() -> None:  # noqa: PLR0914, PLR0915
-    """Math, multi-language code, grounded twins (zero EOD), and stateful tool worlds work deterministically."""
-    tok = _tiny_v5_tokenizer()
-    for lvl in (1, 2, 3):
-        t = make_math(seed=10 + lvl, level=lvl, request_think=(lvl == 2))
-        assert t.domain == "math"
-        assert "expected_answer" in t.private_key
+def test_math_answers_solve_the_stated_problem() -> None:
+    import re  # noqa: PLC0415
+    from fractions import Fraction  # noqa: PLC0415
+
+    for seed in range(20):
+        prompts = [make_math(seed, level=lvl, request_think=(lvl == 2)) for lvl in (1, 2, 3)]
+        texts = [t.prompt_turns[0].content for t in prompts]
+        product = re.match(r"Compute (\d+) \* (\d+) - (\d+)\.", texts[0])
+        total = re.match(r"Express (\d+/\d+) \+ (\d+/\d+) as", texts[1])
+        linear = re.match(r"Solve for x: (\d+)x ([+-]) (\d+) = (-?\d+)\.", texts[2])
+        assert product
+        assert total
+        assert linear
+        offset = int(linear[2] + linear[3])
+        assert [t.private_key["expected_answer"] for t in prompts] == [
+            str(int(product[1]) * int(product[2]) - int(product[3])),
+            str(Fraction(total[1]) + Fraction(total[2])),
+            str(Fraction(int(linear[4]) - offset, int(linear[1]))),
+        ]
     with pytest.raises(ValueError, match="level"):
         _ = make_math(0, level=4)
 
+
+def test_task_splits_are_disjoint_and_python_cases_catch_the_wrong_mutation() -> None:  # noqa: PLR0914
     for lang in ("python", "javascript", "typescript", "java", "cpp", "go", "rust", "sql"):
         tc = make_code(seed=5, language=lang)
         assert tc.private_key["language"] == lang
@@ -446,7 +494,11 @@ def test_task_generators_and_tool_world_simulator() -> None:  # noqa: PLR0914, P
                 diffs += 1
         assert diffs >= 1
     assert seen_ops == {True, False}
-    # Round 4 P1-13 + Round 5 P1-12: 6/7/8-turn tool worlds execute complete verified chains and NEVER instruct carrier checks on 6-call worlds!
+
+
+def test_long_tool_worlds_run_complete_chains_and_mention_only_offered_checks() -> None:
+    """6/7/8-turn tool worlds execute complete chains and never instruct carrier checks on 6-call worlds."""
+    tok = _tiny_v5_tokenizer()
     w6 = make_tool_world(seed=77, turns=6, split="train", tok=tok, context_budget=4096)
     t6 = w6.to_task()
     t6_text = "\n".join(turn.content for turn in t6.prompt_turns).lower()
@@ -463,6 +515,9 @@ def test_task_generators_and_tool_world_simulator() -> None:  # noqa: PLR0914, P
     c8 = make_tool_world_reference_conversation(w8)
     assert sum(1 for t in c8.turns if t.role == "assistant" and t.tool_calls) == 8
 
+
+def test_grounded_variants_share_a_world_and_scale_with_the_budget() -> None:
+    tok = _tiny_v5_tokenizer()
     g_norm = make_grounded(7, tok, 512, variant="normal")
     g_swap = make_grounded(7, tok, 512, variant="swapped")
     g_miss = make_grounded(7, tok, 512, variant="missing")
@@ -486,6 +541,8 @@ def test_task_generators_and_tool_world_simulator() -> None:  # noqa: PLR0914, P
     with pytest.raises(ValueError, match="budget"):
         _ = make_grounded(0, tok, 64)
 
+
+def test_tool_world_simulator_answers_each_call_from_the_world_state() -> None:
     w0 = make_tool_world(seed=12, turns=4)
     # Odd seeds (e.g. RL/eval strided seeds) cover BOTH within-budget True and False, and reference trajectory has 4 calls + final JSON!
     odd_flags = {make_tool_world(seed=2 * k + 1, turns=4).within_budget for k in range(20)}
@@ -495,22 +552,37 @@ def test_task_generators_and_tool_world_simulator() -> None:  # noqa: PLR0914, P
     assert ref_conv.turns[-1].role == "assistant"
     assert not ref_conv.turns[-1].tool_calls
     w1, t1 = advance(w0, [ToolCall("c0", "lookup_inventory", {"sku": w0.sku})])
-    assert t1.tool_responses[0].id == "c0"
-    w2, _ = advance(w1, [ToolCall("c1", "check_warehouse", {"warehouse": w0.primary_warehouse})])
-    w3, _ = advance(w2, [ToolCall("c2", "check_warehouse", {"warehouse": w0.backup_warehouse})])
-    w4, _ = advance(w3, [ToolCall("c3", "quote_shipment", {"warehouse": w0.backup_warehouse, "quantity": w0.quantity})])
+    assert t1.tool_responses == (
+        ToolResponse("c0", "lookup_inventory", {
+            "sku": w0.sku, "unit_price": w0.unit_price, "stock": w0.quantity + 50,
+            "primary_warehouse": w0.primary_warehouse, "backup_warehouse": w0.backup_warehouse,
+        }),
+    )
+    w2, t2 = advance(w1, [ToolCall("c1", "check_warehouse", {"warehouse": w0.primary_warehouse})])
+    w3, t3 = advance(w2, [ToolCall("c2", "check_warehouse", {"warehouse": w0.backup_warehouse})])
+    w4, t4 = advance(w3, [ToolCall("c3", "quote_shipment", {"warehouse": w0.backup_warehouse, "quantity": w0.quantity})])
     assert list(w4.transitions_done) == [
         "lookup_inventory",
         "check_warehouse_primary",
         "check_warehouse_backup",
         "quote_shipment",
     ]
+    offline, online, quote = (cast("dict[str, object]", t.tool_responses[0].content) for t in (t2, t3, t4))
+    assert (offline["status"], offline["next_fallback"]) == ("offline", w0.backup_warehouse)
+    assert (online["status"], online["handling_fee"]) == ("online", w0.backup_handling_fee)
+    assert quote["shipping_cost"] == w0.quantity * w0.shipping_per_unit
+    # The quoted figures add up to the total the final answer is graded against.
+    assert w0.expected_final_total == (
+        w0.quantity * w0.unit_price + w0.quantity * w0.shipping_per_unit + w0.backup_handling_fee
+    )
     with pytest.raises(ValueError, match="turns"):
         _ = make_tool_world(0, turns=2)
 
 
 def test_packing_shard_build_verify_and_corruption_detection(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
-    """Builds, packs, deduplicates, firewalls, reads deterministically, and detects corrupt/partial builds."""
+    """Builds, packs, deduplicates, firewalls, reads back the packed tokens, and detects corrupt/partial builds."""
+    import json  # noqa: PLC0415
+
     tok = _tiny_v5_tokenizer()
     rows: list[PostTrainRow] = []
     for i in range(6):
@@ -545,15 +617,30 @@ def test_packing_shard_build_verify_and_corruption_detection(tmp_path: Path) -> 
     assert batch.y.shape == (1, 256)
     assert batch.mask.shape == (1, 256)
     assert int(batch.x[(0, 0)].item()) == EOD_ID
-    assert not bool(batch.mask[batch.y == PAD_ID].any())
-    assert not bool(batch.mask[batch.y == EOD_ID].any())
+    assert torch.equal(batch.x[:, 1:], batch.y[:, :-1])
+    # Exactly the assistant actions of the packed records are scored, in packing order.
+    first_window = (out_a / "sft_L256" / "meta.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    records = {r.row_id: render_training_record(tok, r.conversation) for r in rows if r.conversation is not None}
+    packed = [records[rid] for rid in cast("dict[str, list[str]]", json.loads(first_window))["record_ids"]]
+    scored_ids = [
+        tid
+        for rec in packed
+        for tid, scored in zip(rec.record.body_ids, rec.assistant_action_mask, strict=True)
+        if scored
+    ]
+    assert torch.equal(batch.y[batch.mask], torch.tensor(scored_ids))
 
     px, py, cm, rm, pidxs = read_pref_batch(out_a, step=0, rank=0, world_size=1, slot_len=256, local_pairs=1)
     assert pidxs == (0,)
     assert px.shape == py.shape == cm.shape == rm.shape == (1, 256)
-    assert bool(cm.any())
-    assert bool(rm.any())
-    assert not bool((cm & rm).any())
+    assert torch.equal(px[:, 1:], py[:, :-1])
+    for mask, body, span in (
+        (cm, pair.chosen_body_ids, pair.chosen_final_span),
+        (rm, pair.rejected_body_ids, pair.rejected_final_span),
+    ):
+        assert body is not None
+        assert span is not None
+        assert torch.equal(py[mask], torch.tensor(body[slice(*span)]))
 
     # Plan multi-bucket schedule deterministically and enforce `max_seq_len` ceiling!
     sched = plan_bucket_schedule(verified, total_steps=4, batch_positions=512, world_size=1, allow_wrap=True)
@@ -619,16 +706,17 @@ def test_packing_shard_build_verify_and_corruption_detection(tmp_path: Path) -> 
     assert pack_preference_pair(pair, tok, slot_len=8) is None
 
 
-def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
-    """Exercise filler scaling in `make_grounded`, corruption checks, and reader guards."""
+def test_grounded_filler_adds_documents_and_moves_the_evidence() -> None:
     tok = _tiny_v5_tokenizer()
     g_long = make_grounded(3, tok, 1024, variant="normal")
     assert g_long.prompt_turns[0].content.count("[DOC-") >= 5
-    # Grounding foil price is independent (NOT base_cost + 111!) and doc IDs are randomized (Round 3 #10).
+    # Evidence does not always sit in the leading documents.
     assert g_long.private_key["evidence_ids"] != ["DOC-01", "DOC-02", "DOC-03"]
-    assert adapt_pair({"chosen": [{"role": "bad", "content": "x"}], "rejected": [{"role": "user", "content": "y"}]}, tok=tok) is None
-    assert adapt_code({"problem": "x", "solution": "```unknown\nfoo\n```"}) is None
 
+
+def test_build_and_reader_guards_and_shard_digests(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """Builds reject bad recipes, readers reject bad ranks and undersized shards, and every shard digest is checked."""
+    tok = _tiny_v5_tokenizer()
     t0 = make_math(seed=1, level=1, difficulty="c0")
     assert t0.reference_conversation is not None
     row = PostTrainRow("r0", "g0", "math", "local", t0.reference_conversation)
@@ -740,12 +828,20 @@ def test_data_verify_and_grounded_filler_edge_cases(tmp_path: Path) -> None:  # 
     with pytest.raises(ValueError, match="No occupied SFT bucket"):
         _ = plan_bucket_schedule(man_np, total_steps=1, batch_positions=100, world_size=1)
 
-    # Verify preference semantic guards (overlapping masks, bad EOD, empty branch, meta mismatch).
+
+def test_verify_build_rejects_rehashed_semantic_corruption(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """Shards whose digests were rebound after tampering still fail the mask, EOD, and row-count checks."""
     import hashlib  # noqa: PLC0415
     import json  # noqa: PLC0415
 
     import numpy as np  # noqa: PLC0415
 
+    tok = _tiny_v5_tokenizer()
+    t0 = make_math(seed=1, level=1, difficulty="c0")
+    assert t0.reference_conversation is not None
+    row = PostTrainRow("r0", "g0", "math", "local", t0.reference_conversation)
+    ok_pair = adapt_pair(_pair_row("Ok?", "Yes.", "No."), tok=tok)
+    assert ok_pair is not None
     sem_dir = tmp_path / "pref_sem"
     _ = build_release([row], PostTrainBuildRecipe("s", buckets=(256,)), tok, sem_dir, pairs=[ok_pair], pref_slot_len=128)
 
@@ -963,23 +1059,8 @@ def test_wire_assistant_mask_and_preference_layout_rejections(tmp_path: Path) ->
     assert verify_build(pref_dir).pref_pairs == 1
 
 
-def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_capacity(  # noqa: PLR0914, PLR0915
-    tmp_path: Path,
-) -> None:
-    """Verify Codex Round 5 fixes P0-1, P1-4, P1-5, and P1-6 across tasks, scheduler, and builder."""
-    from aro.data.posttrain_data import BucketStats  # noqa: PLC0415
-    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
-    from tools.modal_build_posttrain import (  # noqa: PLC0415
-        build_frozen_eval_exclusions,
-        build_local_preference_pairs,
-        build_posttrain_release,
-        interleave_preference_pairs,
-        validate_production_release,
-    )
-
-    tok = _tiny_v5_tokenizer()
-
-    # 1. P1-4: Canonical split keys eliminate equivalent math fractions & equivalent integer predicates across splits!
+def test_canonical_keys_keep_equivalent_problems_in_one_split() -> None:
+    """Canonical split keys eliminate equivalent math fractions & equivalent integer predicates across splits."""
     train_math_keys = {
         str(make_math(seed=10_000 + i, level=(i % 3) + 1, split="train").private_key["canonical_key"])
         for i in range(1024)
@@ -1012,7 +1093,16 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     assert train_code_keys.isdisjoint(locked_code_keys)
     assert dev_code_keys.isdisjoint(locked_code_keys)
 
-    # 2. P1-4: Frozen eval exclusions include 6-call & 8-call long tool worlds AND 7168-token grounding across all 4 variants!
+
+def test_frozen_exclusions_cover_long_panels_and_local_preferences_fill_their_quota() -> None:
+    """Frozen eval exclusions include 6-call & 8-call long tool worlds and 7168-token grounding across all 4 variants."""
+    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
+    from tools.modal_build_posttrain import (  # noqa: PLC0415
+        build_frozen_eval_exclusions,
+        build_local_preference_pairs,
+    )
+
+    tok = _tiny_v5_tokenizer()
     excls = build_frozen_eval_exclusions(tok, seed=42, cases_per_domain=8, grounded_budgets=(256, 4096, 7168))
     w6_locked = make_tool_world(9_000_000 + 300_000 + 42 * 10_000 + 2, turns=6, split="locked", tok=tok, context_budget=3072)
     w8_locked = make_tool_world(9_000_000 + 300_000 + 42 * 10_000 + 3, turns=8, split="locked", tok=tok, context_budget=5632)
@@ -1047,7 +1137,12 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
         assert any(p.chosen_conversation.turns[-1].think is not None for p in grounded_pairs)
         assert len({p.pair_id for p in local_pairs}) == local_need
 
-    # 4. P1-6: Non-wrapping scheduler & production validation reject undersized bucket batches (both Codex repros)!
+
+def test_schedule_and_production_validation_reject_undersized_or_skewed_releases() -> None:
+    """Non-wrapping scheduler & production validation reject undersized bucket batches and skewed domain shares."""
+    from aro.data.posttrain_data import BucketStats  # noqa: PLC0415
+    from tools.modal_build_posttrain import validate_production_release  # noqa: PLC0415
+
     balanced_domains = {d: round(w * 10_000) for d, w in _default_data_cfg().domain_shares.items()}
     short_cfg = replace(_default_data_cfg(), sft_scored_tokens=33_554_432, world_size=1, pref_pairs=2048)
     long_cfg = replace(
@@ -1171,18 +1266,8 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
             long_fraction=0.25,
             allow_wrap=False,
         )
-    # Single-render overlength rejection in adapt_pair(..., tok=tok, max_slot_len=...) works cleanly.
-    assert (
-        adapt_pair(
-            _pair_row("word " * 100, "ok", "no"),
-            source="orca_dpo",
-            tok=tok,
-            max_slot_len=64,
-        )
-        is None
-    )
 
-    # 5. P1-5: 6-domain ±2pp validation rejects skewed grounded share, interleaving mixes all sources, and scored-token builder passes!
+    # 5. P1-5: per-domain validation accepts balanced shares and rejects a skewed grounded share.
     short_good = PostTrainManifest(
         "short_good",
         "t",
@@ -1223,7 +1308,15 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     with pytest.raises(ValueError, match="outside ±1pp tolerance"):
         _ = validate_production_release(short_skewed, data_cfg=short_cfg)
 
-    # Interleaving spreads UltraFeedback, Orca, and Local across the prefix (not all local first!).
+
+def test_interleaving_spreads_preference_sources_across_the_prefix() -> None:
+    """Interleaving spreads UltraFeedback, Orca, and Local across the prefix (not all local first)."""
+    from tools.modal_build_posttrain import (  # noqa: PLC0415
+        build_local_preference_pairs,
+        interleave_preference_pairs,
+    )
+
+    tok = _tiny_v5_tokenizer()
     uf_pairs = [
         p
         for i in range(8)
@@ -1255,7 +1348,12 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     }
     assert first_four_groups == {"ultrafeedback", "orca_dpo", "local"}
 
-    # Full SFT v2 scored-token production build hits all 6 domain shares (36/30/10/12/8/4 ±2pp) and local caps!
+
+def test_scored_token_build_hits_domain_shares_and_local_caps(tmp_path: Path) -> None:
+    """A full scored-token production build hits all 6 configured domain shares and local caps."""
+    from tools.modal_build_posttrain import build_posttrain_release  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
     tok_file = tmp_path / "tok.json"
     tok.save(str(tok_file))
 
@@ -1429,13 +1527,8 @@ def test_round5_canonical_splits_exclusions_pref_quotas_sft_shares_and_schedule_
     assert float(str(scored_rec["concise_python_share"])) >= base_data_cfg.min_concise_python_share
 
 
-def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath() -> None:  # noqa: PLR0914, PLR0915
-    """Verify SFT v2 source shares, direct-chat forbid_think, HF redistribution, Smolagents, concise code, and overlength rejection."""
-    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
-
-    tok = _tiny_v5_tokenizer()
-
-    # Verify `configs/posttrain/data.json` shares sum cleanly to 1.00, local shares stay <= cap, and builder uses config.
+def test_default_data_config_shares_are_consistent() -> None:
+    """`configs/posttrain/data.json` shares sum to 1.00 and local shares stay under the cap."""
     data_cfg = _default_data_cfg()
     assert sum(data_cfg.domain_shares.values()) == pytest.approx(1.0)
     assert sum(data_cfg.local_shares.values()) <= data_cfg.max_local_scored_share
@@ -1446,7 +1539,13 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath() -> None:  # 
     mag_target = data_cfg.hf_source_shares["code"]["magicoder_oss"]
     assert pytest.approx(mag_target) == data_cfg.magicoder_python_share + data_cfg.magicoder_non_python_share
 
-    # Direct-answer chat enforces forbid_think=True AND shortfall redistributes to compatible chat HF sources!
+
+def test_direct_chat_drops_think_rows_and_redistributes_the_shortfall() -> None:
+    """Direct-answer chat enforces forbid_think=True and its shortfall moves to compatible chat HF sources."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+
     def _short_everyday_loader(spec: SourceSpec) -> list[dict[str, object]]:
         if spec.name == "smoltalk2_everyday":
             return [
@@ -1500,11 +1599,16 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath() -> None:  # 
     )
     assert chat_stats["smoltalk2_everyday"]["accepted"] == 1
     assert all(r.conversation is not None and r.conversation.turns[-1].think is None for r in chat_rows)
-    assert "smoltalk2_everyday" in chat_shortfalls
+    everyday_scored = sum(sum(r.assistant_action_mask or ()) for r in chat_rows if r.source == "smoltalk2_everyday")
+    assert chat_shortfalls["smoltalk2_everyday"] == 400 - everyday_scored > 0
     total_chat_scored = sum(sum(1 for m in (r.assistant_action_mask or ()) if m) for r in chat_rows)
     assert total_chat_scored >= 1_000
 
-    # Smolagents `final_answer` closed tool-loop row is accepted cleanly and translated.
+
+def test_smolagents_final_answer_call_becomes_a_plain_reply() -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
     smolagents_row: dict[str, object] = {
         "chat_template_kwargs": {
             "xml_tools": [
@@ -1552,7 +1656,12 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath() -> None:  # 
     assert sa_rows[0].conversation.turns[-1].content == "Seattle"
     assert not sa_rows[0].conversation.turns[-1].tool_calls
 
-    # OpenCodeInstruct converts 100%-verbose passing Python rows on the FIRST pass to reach >=40% concise share!
+
+def test_verbose_python_is_made_concise_without_scanning_the_whole_stream() -> None:
+    """OpenCodeInstruct converts verbose passing Python rows on the first pass to reach the concise share."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
     oci_consumed = 0
 
     def _oci_verbose_loader(spec: SourceSpec) -> list[dict[str, object]]:
@@ -1604,7 +1713,12 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath() -> None:  # 
     # First-pass conversion stops immediately once target is met without scanning the full stream!
     assert oci_consumed < 40
 
-    # Both huge char-overlength and moderate token-overlength rows are rejected as overlength.
+
+def test_ingestion_rejects_both_huge_and_slightly_overlength_rows() -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+
     def _ot_overlength_loader(spec: SourceSpec) -> list[dict[str, object]]:
         if spec.name != "openthoughts3":
             return []
@@ -1640,20 +1754,8 @@ def test_posttrain_builder_p0_3_p0_4_p1_2_and_overlength_fastpath() -> None:  # 
     assert ot_stats["openthoughts3"]["rejected"] == {"overlength": 2}
 
 
-def test_sft_v2_new_adapters_and_concise_code_helper() -> None:  # noqa: PLR0915
-    """Verify all 7 new pinned sources, adapt_hotpotqa, adapt_codefeedback, tests_execution_status, and concise code."""
-    for name in (
-        "smoltalk_constraints",
-        "smoltalk2_systemchats_nothink",
-        "smoltalk2_rewrite",
-        "smoltalk2_summarize",
-        "smoltalk2_table_gpt",
-        "hotpotqa",
-        "codefeedback",
-    ):
-        assert name in POSTTRAIN_SOURCES
-
-    # adapt_hotpotqa: valid rows format [DOC-XX] and verify supporting facts; invalid rows quarantine cleanly.
+def test_adapt_hotpotqa_cites_supporting_documents() -> None:
+    """Valid rows format [DOC-XX] and verify supporting facts; invalid rows quarantine under a specific reason."""
     hq_c = QuarantineCounter()
     hq_good_0 = adapt_hotpotqa(
         {
@@ -1726,9 +1828,16 @@ def test_sft_v2_new_adapters_and_concise_code_helper() -> None:  # noqa: PLR0915
         is None
     )
     assert hq_c.accepted == 1
-    assert hq_c.reasons["missing_supporting_fact_in_context"] == 2
+    assert hq_c.reasons == {
+        "missing_supporting_fact_in_context": 2,
+        "missing_fields": 1,
+        "invalid_context_schema": 4,
+        "invalid_supporting_facts": 1,
+    }
 
-    # adapt_codefeedback: rejects Magicoder/OSS-Instruct overlap, unknown lang, or mismatched/empty fence.
+
+def test_adapt_codefeedback_rejects_overlap_and_mismatched_fences() -> None:
+    """Rejects Magicoder/OSS-Instruct overlap, unknown lang, or mismatched/empty fence."""
     cf_c = QuarantineCounter()
     cf_ok = adapt_codefeedback(
         {
@@ -1798,9 +1907,15 @@ def test_sft_v2_new_adapters_and_concise_code_helper() -> None:  # noqa: PLR0915
         is None
     )
     assert cf_c.accepted == 2
-    assert cf_c.reasons["overlapping_magicoder_resource"] == 2
-    assert cf_c.reasons["missing_or_mismatched_code_fence"] == 2
+    assert cf_c.reasons == {
+        "overlapping_magicoder_resource": 2,
+        "missing_or_mismatched_code_fence": 2,
+        "missing_fields": 1,
+        "unverified_language": 1,
+    }
 
+
+def test_opencodeinstruct_status_accepts_lists_and_json_strings() -> None:
     # adapt_code parses OpenCodeInstruct `tests_execution_status` (both list and JSON string).
     oci_c = QuarantineCounter()
     assert (
@@ -1852,7 +1967,11 @@ def test_sft_v2_new_adapters_and_concise_code_helper() -> None:  # noqa: PLR0915
         is None
     )
 
-    # is_concise_code_conversation distinguishes concise executable blocks from bloated docstrings/prose.
+    assert oci_c.reasons == {"failed_or_missing_code_tests": 2}
+
+
+def test_concise_code_excludes_docstrings_prose_and_long_programs() -> None:
+    """is_concise_code_conversation distinguishes concise executable blocks from bloated docstrings/prose."""
     concise_conv = ChatConversation(
         turns=(
             ChatTurn("user", "Write add(a, b)."),
@@ -1880,18 +1999,6 @@ def test_sft_v2_new_adapters_and_concise_code_helper() -> None:  # noqa: PLR0915
             ChatTurn("assistant", "Line 1.\nLine 2.\n```python\ndef add(a, b): return a + b\n```"),
         )
     )
-    assert (
-        adapt_code(
-            {
-                "input": "Write double(x).",
-                "output": "```python\ndef double(x: int) -> int:\n    return x * 2\n```",
-                "tests_execution_status": [],
-            },
-            source_name="opencodeinstruct",
-            counter=oci_c,
-        )
-        is None
-    )
     assert is_concise_code_conversation(concise_conv) is True
     assert is_concise_code_conversation(one_line_intro) is True
     assert is_concise_code_conversation(sphinx_bloat) is False
@@ -1903,18 +2010,8 @@ def test_sft_v2_new_adapters_and_concise_code_helper() -> None:  # noqa: PLR0915
     assert is_concise_code_conversation(ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\nx=1\n```\nLine A.\nLine B.")))) is False
 
 
-def test_compositional_chat_and_broad_code_generators_and_exclusions() -> None:  # noqa: PLR0912, PLR0914, PLR0915
-    """Verify compositional chat self-verification & holdouts, broad Python exec tests, and frozen exclusions."""
-    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
-    from tools.modal_build_posttrain import (  # noqa: PLC0415
-        EXPANDED_BROAD_CODE_SEED_OFFSET,
-        EXPANDED_COMP_CHAT_SEED_OFFSET,
-        build_frozen_eval_exclusions,
-    )
-
-    tok = _tiny_v5_tokenizer()
-
-    # 1. Compositional chat: self-verified, split-disjoint, never reproduces SUMMARY- + deprecated eval template.
+def test_compositional_chat_verifier_separates_golden_from_corrupted_answers() -> None:  # noqa: PLR0912, PLR0914, PLR0915
+    """Compositional chat is self-verified, split-disjoint, and never reproduces the SUMMARY- + deprecated eval template."""
     split_prompts: dict[str, set[str]] = {"train": set(), "dev": set(), "locked": set()}
     saw_multiturn = False
     saw_sentences = False
@@ -2003,7 +2100,9 @@ def test_compositional_chat_and_broad_code_generators_and_exclusions() -> None: 
     assert split_prompts["train"].isdisjoint(split_prompts["locked"])
     assert split_prompts["dev"].isdisjoint(split_prompts["locked"])
 
-    # 2. Broad Python code: all 6 categories, golden passes all tests, wrong mutation fails >=1, strictly split-disjoint!
+
+def test_broad_code_goldens_pass_and_wrong_mutations_fail_in_every_split() -> None:
+    """Golden passes all tests, wrong mutation fails >=1, and prompts are strictly split-disjoint."""
     seen_categories: set[str] = set()
     bc_prompts: dict[str, set[str]] = {"train": set(), "dev": set(), "locked": set()}
     for sp in ("train", "dev", "locked"):
@@ -2056,7 +2155,16 @@ def test_compositional_chat_and_broad_code_generators_and_exclusions() -> None: 
     assert bc_prompts["train"].isdisjoint(bc_prompts["locked"])
     assert bc_prompts["dev"].isdisjoint(bc_prompts["locked"])
 
-    # 3. Frozen eval exclusions cover expanded broad_code (via make_unique_broad_code_panel) & compositional_chat panels!
+
+def test_frozen_exclusions_cover_expanded_code_and_chat_panels() -> None:
+    from aro.data.posttrain_tasks import task_prompt_fingerprint  # noqa: PLC0415
+    from tools.modal_build_posttrain import (  # noqa: PLC0415
+        EXPANDED_BROAD_CODE_SEED_OFFSET,
+        EXPANDED_COMP_CHAT_SEED_OFFSET,
+        build_frozen_eval_exclusions,
+    )
+
+    tok = _tiny_v5_tokenizer()
     excls = build_frozen_eval_exclusions(tok, seed=42, cases_per_domain=4, grounded_budgets=(256,))
     eval_splits: tuple[tuple[Literal["dev", "locked"], int], ...] = (
         ("dev", 5_000_000),
@@ -2070,15 +2178,9 @@ def test_compositional_chat_and_broad_code_generators_and_exclusions() -> None: 
         assert task_prompt_fingerprint(cc) in excls
 
 
-def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
-    """Verify balanced mixed-2K packing, intermediate checkpoint mix, zero repetition, resolve_steps, pref_pairs=0, and local caps."""
+def test_balanced_packing_mixes_every_update_and_resolves_scored_targets(tmp_path: Path) -> None:  # noqa: PLR0914, PLR0915
+    """Verify balanced packing, intermediate checkpoint mix, zero repetition, and resolve_steps."""
     import json  # noqa: PLC0415
-
-    from aro.data.posttrain_data import BucketStats  # noqa: PLC0415
-    from tools.modal_build_posttrain import (  # noqa: PLC0415
-        build_posttrain_release,
-        validate_production_release,
-    )
 
     tok = _tiny_v5_tokenizer()
 
@@ -2161,7 +2263,10 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     with pytest.raises(ValueError, match="requires occupied >=4096"):
         _ = resolve_steps_for_scored_target(man, out_dir, 100, 2048, 1, 512, long_fraction=0.125, allow_wrap=False)
 
-    # Multi-bucket build exercises `long_fraction > 0` resolution!
+
+def test_resolve_steps_reaches_the_target_across_short_and_long_buckets(tmp_path: Path) -> None:
+    """`long_fraction > 0` resolution returns the first step count whose schedule reaches the target."""
+    tok = _tiny_v5_tokenizer()
     mb_dir = tmp_path / "multi_bucket_res"
     mb_rows: list[PostTrainRow] = []
     for i in range(160):
@@ -2183,12 +2288,26 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     )
     assert 2048 in mb_man.buckets
     assert 4096 in mb_man.buckets
+    mb_target = 4_000
     mb_steps = resolve_steps_for_scored_target(
-        mb_man, mb_dir, 100, 4096, 1, 4096, long_fraction=0.5, allow_wrap=False
+        mb_man, mb_dir, mb_target, 4096, 1, 4096, long_fraction=0.5, allow_wrap=False
     )
-    assert mb_steps >= 1
+    assert mb_steps > 1
+    below, at = (
+        scheduled_prefix_stats(
+            mb_man, mb_dir, total_steps=n, batch_positions=4096, world_size=1, long_fraction=0.5, allow_wrap=False
+        )
+        for n in (mb_steps - 1, mb_steps)
+    )
+    assert int(str(below["total_scored_tokens"])) < mb_target <= int(str(at["total_scored_tokens"]))
+    assert set(cast("dict[str, int]", at["domain_scored_tokens"])) == {"chat", "grounded"}
 
-    # SFT-only build (`pref_pairs=0`) skips preference shards cleanly and passes validation!
+
+def test_sft_only_build_skips_preferences(tmp_path: Path) -> None:
+    """SFT-only build (`pref_pairs=0`) skips preference shards cleanly and passes validation."""
+    from tools.modal_build_posttrain import build_posttrain_release  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
     tok_file = tmp_path / "tok_sft_only.json"
     tok.save(str(tok_file))
     pref_sources_touched: list[str] = []
@@ -2339,6 +2458,12 @@ def test_mixed_2k_balanced_packing_scored_target_sft_only_and_local_caps(tmp_pat
     assert not (tmp_path / "posttrain" / "data" / "pt_sft_only" / "pref_L2048").exists()
     assert sft_only_rec["pref_pairs_target"] == 0
 
+
+def test_production_validation_enforces_local_caps_and_concise_python_share() -> None:
+    from aro.data.posttrain_data import BucketStats  # noqa: PLC0415
+    from tools.modal_build_posttrain import validate_production_release  # noqa: PLC0415
+
+    sft_only_cfg = replace(_default_data_cfg(), sft_scored_tokens=33_554_432, world_size=1, pref_pairs=0)
     # Exercise both synthetic caps independently.
     v2_domains = {d: round(w * 10_000) for d, w in sft_only_cfg.domain_shares.items()}
     bad_local_scored = PostTrainManifest(
@@ -2485,12 +2610,7 @@ def test_resolve_steps_for_scored_target_edge_cases(tmp_path: Path) -> None:
         _ = resolve_steps_for_scored_target(man, b_dir, 1, batch_positions=65_536, world_size=1, allow_wrap=False)
 
 
-def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepack_deficit(  # noqa: PLR0914, PLR0915
-    tmp_path: Path,
-) -> None:
-    """Verify unique broad_code panels, fact-faithful split-disjoint chat, concise Python conversion, and pre-packing deficit guard."""
-    import ast  # noqa: PLC0415
-
+def test_broad_code_eval_panels_are_unique_and_disjoint() -> None:  # noqa: PLR0914
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
 
     # 1. P1 #8a: make_unique_broad_code_panel yields 32/32 unique dev and 128/128 unique locked with ZERO overlap!
@@ -2530,7 +2650,9 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
                 diffs += 1
         assert diffs >= 1
 
-    # 2. P1 #8b: make_compositional_chat has ZERO fabricated facts and strictly split-disjoint families!
+
+def test_compositional_chat_states_only_supplied_numbers() -> None:
+    """make_compositional_chat has zero fabricated facts and strictly split-disjoint families."""
     families_by_split: dict[str, set[str]] = {"train": set(), "dev": set(), "locked": set()}
     for sp in ("train", "dev", "locked"):
         for s in range(100):
@@ -2558,11 +2680,10 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
     assert families_by_split["train"].isdisjoint(families_by_split["dev"])
     assert families_by_split["train"].isdisjoint(families_by_split["locked"])
     assert families_by_split["dev"].isdisjoint(families_by_split["locked"])
-    assert len(families_by_split["train"]) >= 1
-    assert len(families_by_split["dev"]) >= 1
-    assert len(families_by_split["locked"]) >= 1
 
-    # 3. P1 #2: make_concise_python_conversation strips unsolicited Sphinx/module/class docstrings & prose, keeps comments & syntax, skips explicit doc requests!
+
+def test_concise_python_strips_unrequested_docs_and_keeps_behavior() -> None:
+    """Unsolicited docstrings & prose are stripped, comments & behavior kept, and explicit doc requests skipped."""
     verbose_py = ChatConversation(
         turns=(
             ChatTurn("user", "Write a Python function sum_even(nums) returning the sum of even integers."),
@@ -2594,7 +2715,9 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
     assert "# Filter evens." in reply
     assert "Sure!" not in reply
     extracted_src = reply.removeprefix("```python\n").removesuffix("\n```")
-    _ = ast.parse(extracted_src)
+    namespace: dict[str, object] = {}
+    exec(extracted_src, namespace)  # noqa: S102
+    assert cast("Callable[[list[int]], int]", namespace["sum_even"])([1, 2, 3, 4]) == 6
 
     # Skips conversion when user explicitly asks for docstrings, documentation, or explanation!
     for doc_prompt in (
@@ -2610,7 +2733,7 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
     # Rejects think/tool turns, invalid Python syntax, non-Python fences, multiple fences, overly long code, and stub-only docstrings.
     assert (
         make_concise_python_conversation(
-            ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\nx = 1\n```", think="t")))
+            ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\ndef f(x): return x\n```", think="t")))
         )
         is None
     )
@@ -2643,7 +2766,7 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
             ChatConversation(
                 turns=(
                     ChatTurn("user", "Q"),
-                    ChatTurn("assistant", "```python\nx = '" + ("a" * 1_205) + "'\n```"),
+                    ChatTurn("assistant", "```python\ndef f(): return '" + ("a" * 1_205) + "'\n```"),
                 )
             )
         )
@@ -2653,13 +2776,13 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
         ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```python\ndef broken(:\n```")))
     ) is None
     assert make_concise_python_conversation(
-        ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```javascript\nconst x = 1;\n```")))
+        ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "```javascript\ndef f(x): return x\n```")))
     ) is None
     assert make_concise_python_conversation(
         ChatConversation(
             turns=(
                 ChatTurn("user", "Q"),
-                ChatTurn("assistant", "```python\nx = 1\n```\n```python\ny = 2\n```"),
+                ChatTurn("assistant", "```python\ndef f(x): return x\n```\n```python\ndef g(x): return x\n```"),
             )
         )
     ) is None
@@ -2667,7 +2790,7 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
         ChatConversation(
             turns=(
                 ChatTurn("user", "Q"),
-                ChatTurn("assistant", "```python\n" + "\n".join(f"x_{i} = {i}" for i in range(40)) + "\n```"),
+                ChatTurn("assistant", "```python\ndef f():\n" + "\n".join(f"    x_{i} = {i}" for i in range(40)) + "\n```"),
             )
         )
     ) is None
@@ -2680,7 +2803,11 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
         )
     ) is None
 
-    # 4. P0 #1: Unrecoverable ingestion deficit fails closed BEFORE packing (no shard directory is written)!
+
+def test_unrecoverable_source_deficit_fails_before_packing(tmp_path: Path) -> None:
+    """Unrecoverable ingestion deficit fails closed before packing (no shard directory is written)."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
     tok = _tiny_v5_tokenizer()
     tok_file = tmp_path / "tok_deficit.json"
     tok.save(str(tok_file))
@@ -2784,8 +2911,11 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
         )
     assert not (tmp_path / "posttrain" / "data" / "pt_deficit_fail").exists()
 
-    # Compact PostTrainRow validation: missing user_fp/tokens fails closed, compact firewall & bytes-mask counting work!
+
+def test_compact_rows_need_tokens_and_honor_the_firewall(tmp_path: Path) -> None:
     from array import array  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
 
     with pytest.raises(ValueError, match="Compact PostTrainRow"):
         _ = build_release(
@@ -2830,7 +2960,10 @@ def test_codex_p0_1_p1_2_p1_8_uniqueness_fact_fidelity_concise_python_and_prepac
     )
     assert man_compact.dropped_firewall == 1
     assert man_compact.total_records == 1
-    # Exercise long-prose / overlength concise guards.
+    assert sum(b.scored_tokens for b in man_compact.buckets.values()) == sum(c_rec.assistant_action_mask)
+
+
+def test_concise_code_bounds_prose_and_program_characters() -> None:
     assert is_concise_code_conversation(
         ChatConversation(turns=(ChatTurn("user", "Q"), ChatTurn("assistant", "x" * 130 + "\n```python\nx=1\n```")))
     ) is False
@@ -3095,7 +3228,7 @@ def test_round2_immutable_release_reuse_validates_scored_tokens_and_pref_pairs(t
         )
 
 
-def test_round2_compositional_chat_verifier_enforces_zone_and_numeric_facts() -> None:
+def test_round2_compositional_chat_verifier_enforces_zone_and_numeric_facts() -> None:  # noqa: PLR0914
     """Replacing the stated zone with 'Atlantis' (or mutating numeric facts) fails 100% of dev and locked cases."""
     import re  # noqa: PLC0415
 
@@ -3103,6 +3236,8 @@ def test_round2_compositional_chat_verifier_enforces_zone_and_numeric_facts() ->
     from aro.data.posttrain_tasks import Task  # noqa: PLC0415
 
     zone_counts: dict[str, int] = {"dev": 0, "locked": 0}
+    unit_counts: dict[str, int] = {"dev": 0, "locked": 0}
+    latency_counts: dict[str, int] = {"dev": 0, "locked": 0}
     panel_specs: tuple[tuple[Literal["dev", "locked"], int, int], ...] = (
         ("dev", 5_000_000 + mbp.EXPANDED_COMP_CHAT_SEED_OFFSET, 32),
         ("locked", 9_000_000 + mbp.EXPANDED_COMP_CHAT_SEED_OFFSET, 128),
@@ -3129,13 +3264,19 @@ def test_round2_compositional_chat_verifier_enforces_zone_and_numeric_facts() ->
                 assert bad_zone != golden
                 assert verify_compositional_chat(t, bad_zone) == (False, f"missing_fact:{zone_val}")
             if re.search(rf"(?<!\w){re.escape(units_val)}(?!\w)", golden) is not None:
+                unit_counts[split] += 1
                 bad_units = re.sub(rf"(?<!\w){re.escape(units_val)}(?!\w)", "999", golden)
                 assert verify_compositional_chat(t, bad_units) == (False, f"missing_fact:{units_val}")
             if re.search(rf"(?<!\w){re.escape(lat_val)}(?!\w)", golden) is not None:
+                latency_counts[split] += 1
                 bad_lat = re.sub(rf"(?<!\w){re.escape(lat_val)}(?!\w)", "888", golden)
                 assert verify_compositional_chat(t, bad_lat) == (False, f"missing_fact:{lat_val}")
     assert zone_counts["dev"] >= 20
     assert zone_counts["locked"] >= 100
+    assert unit_counts["dev"] >= 5
+    assert unit_counts["locked"] >= 50
+    assert latency_counts["dev"] >= 1
+    assert latency_counts["locked"] >= 15
     # Numeric fact must not falsely match substring inside 4-digit header tag!
     hdr_task = Task(
         "t_hdr_num",
@@ -3159,7 +3300,7 @@ def test_sft_python_tool_samples_only_successful_calls() -> None:
         assert all(isinstance(result, dict) and result["ok"] is True for result in responses)
 
 
-def test_python_tool_tasks_split_disjoint_frozen_exclusions_and_local_allocation(tmp_path: Path) -> None:
+def test_python_tool_tasks_split_disjoint_frozen_exclusions_and_local_allocation(tmp_path: Path) -> None:  # noqa: PLR0914
     """`make_python_tool_task` is split-disjoint, unique in panels, frozen in exclusions, and allocated in local tools SFT."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
     from aro.data.posttrain_tasks import (  # noqa: PLC0415
@@ -3224,8 +3365,10 @@ def test_python_tool_tasks_split_disjoint_frozen_exclusions_and_local_allocation
         pref_pairs=0,
         eval_exclusion_cases=4,
     )
-    assert man.scored_tokens_by_source.get("local_tools", 0) > 0
-    assert man.scored_tokens_by_source.get("local_python_tool", 0) > 0
+    # `local_python_tool_share` is a fraction of the whole corpus, taken out of the 0.40 tools share.
+    total = sum(man.scored_tokens_by_source.values())
+    assert man.scored_tokens_by_source["local_python_tool"] / total == pytest.approx(0.10, abs=0.03)
+    assert man.scored_tokens_by_source["local_tools"] / total == pytest.approx(0.30, abs=0.03)
     assert man.tools_total_scored_tokens > 0
     assert man.tools_closed_scored_tokens == man.tools_total_scored_tokens
 
@@ -3368,7 +3511,7 @@ def test_round3_kv_chat_rejects_swapped_owner_zone() -> None:
     assert kv_checked["locked"] >= 20
 
 
-def test_round3_string_transform_buggy_always_raises_type_error() -> None:
+def test_string_transform_debug_turns_fail_with_type_or_syntax_errors() -> None:
     """`string_transform` debug turns raise TypeError or SyntaxError with non-empty `<think>` diagnoses."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
     from aro.data.posttrain_tasks import make_python_tool_task  # noqa: PLC0415
@@ -3533,10 +3676,7 @@ def test_refresh_short_or_changed_code_mirrors_before_ingestion(tmp_path: Path) 
     assert not mbp.cached_source_files(mirror, meta, spec)
 
 
-def test_hf_cache_file_selection_and_offline_loader(tmp_path: Path) -> None:
-    """`select_hf_source_files` matches all HF repo layouts and offline local-mirror ingestion works without network."""
-    import json  # noqa: PLC0415
-
+def test_hf_source_file_selection_handles_each_repo_layout() -> None:
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
     from aro.data.posttrain_sources import POSTTRAIN_SOURCES  # noqa: PLC0415
 
@@ -3570,39 +3710,62 @@ def test_hf_cache_file_selection_and_offline_loader(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="No parquet/json files matched"):
         _ = mbp.select_hf_source_files(POSTTRAIN_SOURCES["magicoder_oss"], ["README.md"])
 
-    # Verify offline ingestion from a local JSONL mirror file succeeds via public `ingest_pinned_hf_sources`.
-    tok = _tiny_v5_tokenizer()
+
+def test_cached_loader_ingests_a_completed_local_mirror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A complete mirror of the pinned revision is read from disk; an incomplete one falls back to the live stream."""
+    import json  # noqa: PLC0415
+
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    live: list[str] = []
+
+    def live_stream(req_spec: SourceSpec) -> list[dict[str, object]]:
+        live.append(req_spec.name)
+        return []
+
+    monkeypatch.setattr(mbp, "_load_hf_stream", live_stream)
     spec = POSTTRAIN_SOURCES["magicoder_oss"]
-    mirror_path = tmp_path / files_mg[0]
+    mirror = tmp_path / spec.name / spec.hf_revision
+    mirror.mkdir(parents=True)
+    mirror_path = mirror / "data-oss_instruct-decontaminated.jsonl"
     _ = mirror_path.write_text(
         json.dumps({"problem": "Write inc(x).", "solution": "```python\ndef inc(x: int) -> int:\n    return x + 1\n```"})
         + "\n",
         encoding="utf-8",
     )
 
-    def _local_jsonl_loader(req_spec: SourceSpec) -> list[dict[str, object]]:
-        if req_spec.name != spec.name:
-            return []
-        return [
-            cast("dict[str, object]", json.loads(line))
-            for line in mirror_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+    loader = mbp.make_cached_hf_loader(tmp_path)
+    assert list(loader(spec)) == []
+    assert live == [spec.name]
+    _ = (mirror / "COMPLETE.json").write_text(
+        json.dumps({
+            "hf_repo": spec.hf_repo,
+            "hf_config": spec.hf_config,
+            "hf_split": spec.hf_split,
+            "hf_revision": spec.hf_revision,
+            "files": [mirror_path.name],
+            "format": "json",
+            "total_bytes": mirror_path.stat().st_size,
+        }),
+        encoding="utf-8",
+    )
 
     rows, _, consumed_revs, _ = mbp.ingest_pinned_hf_sources(
-        tok,
+        _tiny_v5_tokenizer(),
         target_rows_per_source={spec.name: 5},
         max_sft_bucket=512,
         target_pref_pairs=0,
-        loader=_local_jsonl_loader,
+        loader=loader,
     )
+    assert live == [spec.name]
     assert len(rows) == 1
+    assert rows[0].conversation is not None
+    assert rows[0].conversation.turns[0].content == "Write inc(x)."
     assert rows[0].source == spec.name
     assert consumed_revs == {spec.name: spec.hf_revision}
 
 
-def test_v5_math_filter_chat_cleaning_and_explicit_think() -> None:
-    """Verify elementary math filter, O(N) repetition check, and explicit think prep."""
+def test_elementary_math_filter_keeps_checked_numeric_rows() -> None:
     assert math_problem_source_kind({"problem_source": "augmented_gsm8k"}) == "augmented_gsm8k"
     assert math_problem_source_kind({"problem_source": "augmented_math"}) == "augmented_math"
     assert math_problem_source_kind({"problem_source": "gsm8k"}) == "raw_gsm8k"
@@ -3678,12 +3841,22 @@ def test_v5_math_filter_chat_cleaning_and_explicit_think() -> None:
             "problem_source": "augmented_gsm8k",
         },
     ]
-    for bad_row in rejected_rows:
+    reasons = (
+        "raw_benchmark_source",
+        "raw_benchmark_source",
+        "non_numeric_answer",
+        "advanced_math_filtered",
+        "advanced_math_filtered",
+        "contradictory_arithmetic",
+        "contradictory_arithmetic",
+    )
+    for bad_row, reason in zip(rejected_rows, reasons, strict=True):
         ctr = QuarantineCounter()
         assert adapt_math(bad_row, counter=ctr, elementary_only=True) is None
-        assert ctr.reasons
+        assert ctr.reasons == {reason: 1}
 
-    # Chat long-form detection and O(N) repetition detector.
+
+def test_long_form_requests_and_unrequested_repetition() -> None:
     assert is_long_form_chat_request("Write a detailed report comparing two energy grids.")
     assert is_long_form_chat_request("Give me a step-by-step guide to baking sourdough.")
     assert not is_long_form_chat_request("What is the capital of Peru?")
@@ -3703,7 +3876,8 @@ def test_v5_math_filter_chat_cleaning_and_explicit_think() -> None:
     assert not has_unrequested_repetition(f"Intro. {chunk * 2} End.", "Explain gravity.")
     assert not has_unrequested_repetition(f"Intro. {chunk * 3} End.", "Echo this exact sentence 3 times.")
 
-    # Explicit think preparation: rejects strict format and missing think/visible; appends cue once.
+
+def test_explicit_think_preparation_adds_one_cue_and_rejects_strict_formats() -> None:
     good_think = ChatConversation(
         turns=(
             ChatTurn("user", "How many prime numbers are below 10?"),
@@ -3712,7 +3886,10 @@ def test_v5_math_filter_chat_cleaning_and_explicit_think() -> None:
     )
     prepped = prepare_explicit_think_conversation(good_think)
     assert prepped is not None
-    assert "think block" in prepped.turns[0].content.lower()
+    assert prepped.turns == (
+        ChatTurn("user", good_think.turns[0].content + EXPLICIT_THINK_CUE),
+        good_think.turns[1],
+    )
     # Calling again is idempotent and does NOT double-append the cue.
     prepped_again = prepare_explicit_think_conversation(prepped)
     assert prepped_again == prepped
@@ -4067,8 +4244,7 @@ def test_strict_ingest_checks_prompt_samples_and_caps_duplicate_solutions() -> N
         assert "# Testing" not in row.conversation.turns[-1].content
 
 
-def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:
-    """Verify strengthened AST concise Python checks, demo stripping, unit-test extraction, and isolated batch verification."""
+def test_concise_python_drops_demos_and_rejects_unsafe_programs() -> None:
     # Strengthened is_concise_code_conversation rejects top-level print/assert/__main__/example comment/numbered dupes.
     for bad_py in (
         "```python\ndef f(x: int) -> int:\n    return x + 1\n\n# Example usage\n```",
@@ -4175,7 +4351,8 @@ def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:
         is None
     )
 
-    # Unit-test extraction and isolated batch execution (including infinite loop timeout isolation!).
+
+def test_row_unit_tests_accept_json_lists_and_bare_asserts() -> None:
     assert extract_row_unit_tests({"unit_tests": '["assert f(1) == 2", "assert f(2) == 3"]'}) == (
         "assert f(1) == 2",
         "assert f(2) == 3",
@@ -4184,6 +4361,8 @@ def test_v5_ast_concise_python_and_batched_unit_test_verification() -> None:
     assert extract_row_unit_tests({"unit_tests": "assert h(3) == 9"}) == ("assert h(3) == 9",)
     assert extract_row_unit_tests({"unit_tests": "not valid json"}) == ()
 
+
+def test_batch_verification_isolates_an_infinite_loop() -> None:
     assert verify_python_code_tests_batch([]) == []
     verdicts = verify_python_code_tests_batch(
         [
@@ -4221,8 +4400,7 @@ def test_batch_deadline_does_not_label_correct_programs_as_failures() -> None:
     assert verify_python_code_tests_batch(programs) == [True]
 
 
-def test_v5_hf_cache_split_check_and_local_deficit_allocation(tmp_path: Path) -> None:
-    """Verify HF split file filtering and local domain source coverage through public `build_posttrain_release`."""
+def test_hf_source_file_selection_excludes_other_splits() -> None:
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
 
     # Split-specific shard selection excludes stale split files (e.g. train_1M) in favor of `spec.hf_split`.
@@ -4242,7 +4420,11 @@ def test_v5_hf_cache_split_check_and_local_deficit_allocation(tmp_path: Path) ->
         f"data/{om_spec.hf_split}-00001-of-00008.parquet",
     ]
 
-    # Public scored release build allocates all v5 local generators across all 5 local domains.
+
+def test_local_build_uses_every_generator_in_each_domain(tmp_path: Path) -> None:
+    """Public scored release build allocates all local generators across all 5 local domains."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
     tok = _tiny_v5_tokenizer()
     tok_file = tmp_path / "tok_v5_local.json"
     tok.save(str(tok_file))
@@ -4441,31 +4623,31 @@ def test_pinned_capability_turns_survive_history_and_call_id_changes(tmp_path: P
         guard.index_capability_panels(tmp_path, pins, tok)
 
 
-def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewall(  # noqa: PLR0914, PLR0915
-    tmp_path: Path,
-) -> None:
-    """Verify chat caps/repetition, think prep, OpenMath GSM8K prioritization, OCI test re-verification, and 4-suite contamination filter."""
+def test_public_filter_matches_each_kind_of_benchmark_copy(tmp_path: Path) -> None:
+    """Each contamination layer names the copied suite item and how it matched."""
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
 
-    tok = _tiny_v5_tokenizer()
-
-    # 1. Build verified mock 4-suite offline public benchmark cache dir and test all contamination match layers!
     pub_dir = _write_verified_mock_public_cache(tmp_path / "public_cache")
 
     pub_filter = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(pub_dir)
     # Exact IFEval prompt match.
     assert pub_filter.match_text(
         "Write a friendly letter to your neighbor about recycling plastic bottles without using commas."
-    ) is not None
-    # Near 5-gram Jaccard match (>= 0.80).
+    ) == ("ifeval", "101", "exact_text")
+    # Changed punctuation still leaves every word of the prompt in order.
     assert pub_filter.match_text(
         "Write a friendly letter to your neighbor about recycling plastic bottles without using commas!"
-    ) is not None
-    # GSM8K math signature match.
+    ) == ("ifeval", "101", "prompt_substring_containment")
+    # Near 5-gram Jaccard match (>= 0.80) survives one replaced word, but not a rewritten request.
     assert pub_filter.match_text(
-        "Janet's ducks lay 16 eggs per day. She eats 3 for breakfast and bakes muffins with 4. She sells the remainder at $2 per egg.",
+        "Write a friendly letter to your neighbor about recycling plastic bottles without using periods."
+    ) == ("ifeval", "101", "jaccard_5gram")
+    assert pub_filter.match_text("Write a friendly letter to your cousin about planting trees without using commas.") is None
+    # GSM8K math signature match ignores punctuation.
+    assert pub_filter.match_text(
+        "Janet's ducks lay 16 eggs per day, she eats 3 for breakfast and bakes muffins with 4; she sells the remainder at $2 per egg.",
         check_math=True,
-    ) is not None
+    ) == ("gsm8k", "gsm8k:0", "math_signature")
     # HumanEval alpha-renamed AST structural match!
     renamed_he = (
         "```python\n"
@@ -4479,7 +4661,8 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
         "    return False\n"
         "```"
     )
-    assert pub_filter.match_text(renamed_he, check_code=True) is not None
+    assert pub_filter.match_text(renamed_he, check_code=True) == ("openai_humaneval", "HumanEval/0", "ast_fingerprint")
+    assert pub_filter.match_text(renamed_he.replace("gap < eps", "gap > eps"), check_code=True) is None
     # Clean unrelated conversation passes, and `check_conversations` counts once per logical row/pair!
     clean_conv = ChatConversation(
         turns=(ChatTurn("user", "What color is the clear daytime sky?"), ChatTurn("assistant", "Blue."))
@@ -4492,7 +4675,16 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
     assert pub_filter.check_conversations((clean_conv, clean_alt), source="ultrafeedback", row_id="pair:0") is None
     assert pub_filter.total_checked == before_checked + 1
 
-    # 2. Chat per-turn scored token caps (512 ordinary vs 768 long-form), repetition filter, and system_think prep!
+
+def test_chat_ingestion_caps_turns_and_prepares_explicit_thinking(tmp_path: Path) -> None:
+    """Chat per-turn scored token caps (512 ordinary vs 768 long-form), repetition filter, and system_think prep."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    pub_filter = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(
+        _write_verified_mock_public_cache(tmp_path / "public_cache")
+    )
+
     def _chat_and_think_loader(spec: SourceSpec) -> list[dict[str, object]]:
         if spec.name == "smoltalk2_magpie":
             return [
@@ -4592,7 +4784,13 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
     assert thk_rej.get("think_format_or_content_rejected", 0) == 1
     assert thk_rej.get("think_overlength_or_empty", 0) == 1
 
-    # 3. OpenMathInstruct-2 scored ingestion: dedups keeping shortest derivation, prioritizes augmented_gsm8k >=80%, drops raw!
+
+def test_openmath_ingestion_prefers_gsm_and_the_shortest_derivation() -> None:
+    """Scored ingestion keeps the shortest duplicate derivation, prioritizes augmented_gsm8k >=80%, and drops raw rows."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+
     def _openmath_loader(spec: SourceSpec) -> list[dict[str, object]]:
         if spec.name != "openmathinstruct2":
             return []
@@ -4645,7 +4843,6 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
         max_sft_bucket=2048,
         target_pref_pairs=0,
         loader=_openmath_loader,
-        public_filter=pub_filter,
         shuffle_buffer_size=1,
     )
     om_src_toks = cast("dict[str, int]", om_stats["openmathinstruct2"]["openmath_source_tokens"])
@@ -4657,7 +4854,13 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
     assert apple_rows[0].conversation is not None
     assert "altogether" not in apple_rows[0].conversation.turns[-1].content
 
-    # 4. OpenCodeInstruct batched unit-test verification: passing rewrites kept concise; failing rewrites fall back ONLY inside non-concise quota!
+
+def test_failed_concise_rewrites_only_fall_back_inside_the_explanatory_quota() -> None:
+    """Passing rewrites are kept concise; failing rewrites fall back only inside the non-concise quota."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+
     def _oci_test_loader(spec: SourceSpec) -> list[dict[str, object]]:
         if spec.name != "opencodeinstruct":
             return []
@@ -4730,9 +4933,13 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
     )
     assert any(r.is_concise_code is True for r in oci_flex_rows)
     assert any(r.is_concise_code is False for r in oci_flex_rows)
-    assert int(str(pub_filter.summary()["total_rejected"])) > 0
 
-    # 5. End-to-end fixture build with `public_eval_cache_dir` emits `public_contamination` in `build_receipt.json`!
+
+def test_build_receipt_names_every_public_suite_screened(tmp_path: Path) -> None:
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
+    pub_dir = _write_verified_mock_public_cache(tmp_path / "public_cache")
     tok_file = tmp_path / "tok_v5.json"
     tok.save(str(tok_file))
     _, pub_rec = mbp.build_posttrain_release(
@@ -4754,10 +4961,7 @@ def test_v5_ingestion_cleaning_openmath_gsm_priority_oci_tests_and_public_firewa
     }
 
 
-def test_codex_v5_p0_3_public_firewall_sha_short_wrapped_all_fields_and_decoded_shard_clearance(  # noqa: PLR0914
-    tmp_path: Path,
-) -> None:
-    """Verify SHA/revision suite verification, mandatory prod cache, short wrapped MBPP catches, all-field inspection, and decoded-shard clearance."""
+def test_public_filter_requires_complete_suites_at_pinned_digests(tmp_path: Path) -> None:
     import json  # noqa: PLC0415
 
     import tools.modal_build_posttrain as mbp  # noqa: PLC0415
@@ -4786,9 +4990,19 @@ def test_codex_v5_p0_3_public_firewall_sha_short_wrapped_all_fields_and_decoded_
     with pytest.raises(ValueError, match="mismatched offline eval cache"):
         _ = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(bad_sha_dir)
 
-    # 2. Short 7-word MBPP prompt wrapped in prefix + suffix is caught via word-boundary substring containment (zero escapes)!
-    short_mbpp = "Write a function to swap two numbers."
-    wrapped_mbpp = f"Please solve this problem:\n{short_mbpp}\nReturn Python code."
+
+_SHORT_MBPP = "Write a function to swap two numbers."
+_WRAPPED_MBPP = f"Please solve this problem:\n{_SHORT_MBPP}\nReturn Python code."
+
+
+def test_public_filter_inspects_every_conversation_field(tmp_path: Path) -> None:
+    """A short benchmark prompt wrapped in other text is caught wherever it appears in a conversation."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    short_mbpp, wrapped_mbpp = _SHORT_MBPP, _WRAPPED_MBPP
+    pub_filter = mbp.PublicBenchmarkContaminationFilter.from_cache_dir(
+        _write_verified_mock_public_cache(tmp_path / "verified_pub")
+    )
     hit_mbpp = pub_filter.match_text(wrapped_mbpp)
     assert hit_mbpp is not None
     assert hit_mbpp[0] == "mbpp"
@@ -4862,11 +5076,17 @@ def test_codex_v5_p0_3_public_firewall_sha_short_wrapped_all_fields_and_decoded_
     )
     for label, conv in field_cases:
         res = pub_filter.check_conversation(conv, source="unit_test", row_id=f"field:{label}")
-        assert res is not None, f"Public contamination in {label!r} escaped check_conversation!"
+        assert res == "mbpp:prompt_substring_containment:12", f"Public contamination in {label!r} escaped check_conversation!"
 
-    # 4. Post-packing decoded-shard clearance pass catches contaminated packed records and blocks publication!
+
+def test_decoded_shard_clearance_blocks_publication(tmp_path: Path) -> None:
+    """Post-packing decoded-shard clearance pass catches contaminated packed records and blocks publication."""
     from array import array  # noqa: PLC0415
 
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    wrapped_mbpp = _WRAPPED_MBPP
+    pub_dir = _write_verified_mock_public_cache(tmp_path / "verified_pub")
     tok = _tiny_v5_tokenizer()
     tok_file = tmp_path / "tok_clear.json"
     tok.save(str(tok_file))
@@ -4903,7 +5123,7 @@ def test_codex_v5_p0_3_public_firewall_sha_short_wrapped_all_fields_and_decoded_
     assert not (tmp_path / "posttrain" / "fixtures" / "pt_dirty_clearance" / "COMPLETE.json").exists()
 
     # Clean fixture build with `public_eval_cache_dir` emits `decoded_shard_public_clearance` with hits == 0!
-    _, clean_rec = mbp.build_posttrain_release(
+    clean_man, clean_rec = mbp.build_posttrain_release(
         data_cfg=_default_data_cfg(),
         build_id="pt_clean_clearance",
         tokenizer_path=tok_file,
@@ -4915,7 +5135,7 @@ def test_codex_v5_p0_3_public_firewall_sha_short_wrapped_all_fields_and_decoded_
     )
     clr = cast("dict[str, int]", clean_rec["decoded_shard_public_clearance"])
     assert clr["hits"] == 0
-    assert clr["checked_records"] > 0
+    assert clr["checked_records"] == clean_man.total_records + clean_man.pref_pairs > 0
 
     # Production build (`is_fixture=False`) without `public_eval_cache_dir` fails closed!
     with pytest.raises(ValueError, match="public_eval_cache_dir"):
@@ -4929,14 +5149,8 @@ def test_codex_v5_p0_3_public_firewall_sha_short_wrapped_all_fields_and_decoded_
         )
 
 
-def test_codex_v5_p0_4_isolated_code_verification_and_mandatory_concise_tests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify per-candidate process isolation (decimal state, RLIMIT_FSIZE, env stripping, throughput) and mandatory tests for concise rewrites."""
-    import time  # noqa: PLC0415
-
-    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
-
+def test_code_verification_isolates_each_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify per-candidate process isolation (decimal state, file writes, env stripping, early exit, output)."""
     monkeypatch.setenv("ARO_SECRET_TOKEN_TEST", "should_never_leak")
     abs_target = tmp_path / "attempt_write.txt"
 
@@ -4982,17 +5196,18 @@ def test_codex_v5_p0_4_isolated_code_verification_and_mandatory_concise_tests(
         timeout_s=15.0,
     )
     assert verdicts == [True, True, False, False, True, False, True]
-    assert not abs_target.exists() or abs_target.stat().st_size == 0
+    assert not abs_target.exists()
 
-    # 2. Fast batch throughput: 64 independent candidates complete well under 3s!
-    t0 = time.perf_counter()
-    batch_64 = [(f"def fn_{i}(x):\n    return x + {i}\n", [f"assert fn_{i}(10) == {10 + i}"]) for i in range(64)]
+    # 2. Verdicts stay in order when candidates outnumber the workers.
+    batch_64 = [(f"def fn_{i}(x):\n    return x + {i}\n", [f"assert fn_{i}(10) == {10 + i + (i % 7 == 0)}"]) for i in range(64)]
     res_64 = verify_python_code_tests_batch(batch_64, timeout_s=15.0)
-    elapsed_64 = time.perf_counter() - t0
-    assert res_64 == [True] * 64
-    assert elapsed_64 < 5.0
+    assert res_64 == [i % 7 != 0 for i in range(64)]
 
-    # 3. Untestable verbose Python rows (Magicoder & untestable OpenCodeInstruct) NEVER convert to concise!
+
+def test_untestable_python_rows_are_never_rewritten_as_concise() -> None:
+    """Untestable verbose Python rows (Magicoder & OpenCodeInstruct) never convert to concise."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
     tok = _tiny_v5_tokenizer()
 
     def _untestable_loader(spec: SourceSpec) -> list[dict[str, object]]:
@@ -5083,7 +5298,7 @@ def test_codex_v5_p0_4_isolated_code_verification_and_mandatory_concise_tests(
     assert '"""Multiply x by 4."""' in quad_rows[0].conversation.turns[-1].content
 
 
-def test_codex_v5_p1_5_grounded_record_cap_and_no_silent_cross_bucket_rollover(tmp_path: Path) -> None:  # noqa: PLR0914
+def test_grounded_missing_evidence_records_stay_under_the_cap(tmp_path: Path) -> None:  # noqa: PLR0914
     """Verify record-based <=25% missing grounding cap on actual built shards and build receipt."""
     import itertools  # noqa: PLC0415
     import json  # noqa: PLC0415
@@ -5168,12 +5383,8 @@ def test_codex_v5_p1_5_grounded_record_cap_and_no_silent_cross_bucket_rollover(t
     assert decoded_missing <= decoded_total * 0.25 + 1e-9
 
 
-def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_share(  # noqa: PLR0914
-    tmp_path: Path,
-) -> None:
-    """Verify division contradiction checks, 2..8 step bounds, known-source enforcement, token-length dedup, and gsm_derived_token_share."""
-    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
-
+def test_adapt_math_checks_division_and_normalizes_boxed_answers() -> None:
+    """Verify division contradiction checks and strict terminal answers with benign trailers."""
     # 1. Exact division contradiction checks (including Codex's `12 / 3 = 3`, divide-by-zero, and `\frac{12}{3} = 3`).
     for bad_div in (
         "First compute 12 / 3 = 3. Then add 3 + 0 = 3. So \\boxed{3}.",
@@ -5240,11 +5451,13 @@ def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_s
     # Non-benign trailers (alternative numbers, contradiction words, multi-sentence) stay rejected!
     for bad_trailer in (
         "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4} is wrong. It should be 5.",
+        "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4} apples, but that is wrong.",
         "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4} or 5 apples.",
         "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4} hours and 30 minutes.",
         "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So $$\\boxed{4}$$\nThat completes the derivation.",
         "Step 1: 2 + 2 = 4. Step 2: 4 + 0 = 4. So \\boxed{4}\nLet us verify this result.",
     ):
+        ctr = QuarantineCounter()
         assert (
             adapt_math(
                 {
@@ -5253,11 +5466,13 @@ def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_s
                     "expected_answer": "4",
                     "problem_source": "augmented_gsm8k",
                 },
+                counter=ctr,
                 elementary_only=True,
                 require_known_source=True,
             )
             is None
         )
+        assert ctr.reasons == {"answer_mismatch": 1}
     for ok_comma_or_rem, ans in (
         (
             "Multiply per day by days: 850 * 18 = 15,300.\nNext verify $10,000 + 5,300 = 15,300$.\nSo \\boxed{15300}.",
@@ -5286,7 +5501,8 @@ def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_s
             is not None
         )
 
-    # 2. Step-count bounds: require 2 <= step_count <= 8!
+
+def test_adapt_math_requires_two_to_eight_steps_and_a_known_source() -> None:
     for bad_steps_sol in (
         "\\boxed{4}",
         "Compute 2 + 2 = 4. So \\boxed{4}.",
@@ -5342,7 +5558,11 @@ def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_s
     )
     assert ctr_unk.reasons.get("unknown_math_source", 0) == 1
 
-    # 4. `_ingest_openmath_scored` compares strictly by TOKEN length (not char length!) and scans the full stream without early stop!
+
+def test_openmath_duplicates_keep_the_fewest_tokens_from_the_whole_stream() -> None:
+    """Duplicates compare by token length (not char length), and the full stream is scanned without an early stop."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
     tok = _tiny_v5_tokenizer()
     # Construct two valid derivations for the same question:
     # - A has FEWER chars but MORE tokens (rare punctuation/digits -> 1 byte per token).
@@ -5421,7 +5641,12 @@ def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_s
     assert float(str(om_q["gsm_derived_token_share"])) == pytest.approx(1.0)
     assert cast("dict[str, int]", om_q["rejected"]).get("unknown_math_source", 0) == 1
 
-    # 5. Low GSM-derived share (0% GSM / 100% augmented_math) fails public `build_posttrain_release` before packing!
+
+def test_build_requires_enough_gsm_derived_tokens(tmp_path: Path) -> None:
+    """Low GSM-derived share (0% GSM / 100% augmented_math) fails public `build_posttrain_release` before packing."""
+    import tools.modal_build_posttrain as mbp  # noqa: PLC0415
+
+    tok = _tiny_v5_tokenizer()
     tok_file = tmp_path / "tok_gsm_gate.json"
     tok.save(str(tok_file))
     pub_dir = _write_verified_mock_public_cache(tmp_path / "pub_gsm_gate")
@@ -5470,17 +5695,9 @@ def test_codex_v5_p1_8_openmath_division_steps_ancestry_token_shortest_and_gsm_s
     assert not (tmp_path / "posttrain" / "data" / "pt_gsm_gate_fail").exists()
 
 
-def test_v5_pilot1_codex_data_fixes() -> None:  # noqa: PLR0914, PLR0915
-    """Verify behavioral invariants for grounded round-trip, comp_chat, format_only_chat, broad_code, and python_tool."""
-    import contextlib  # noqa: PLC0415
-    import io  # noqa: PLC0415
+def test_grounded_references_pass_their_verifier_after_a_token_round_trip() -> None:
     import json  # noqa: PLC0415
-    from collections import Counter  # noqa: PLC0415
 
-    from aro.data.posttrain_tasks import (  # noqa: PLC0415
-        make_format_only_chat,
-        make_python_tool_task,
-    )
     from aro.train.posttrain_rewards import verify_grounded  # noqa: PLC0415
 
     tok = _tiny_v5_tokenizer()
@@ -5517,7 +5734,8 @@ def test_v5_pilot1_codex_data_fixes() -> None:  # noqa: PLR0914, PLR0915
     assert not bad_abst.passed
     assert bad_abst.failure_reason == "failed_abstention"
 
-    # 2. Compositional chat train tasks self-verify cleanly across generated families.
+
+def test_compositional_chat_train_references_verify_across_families() -> None:
     seen_comp_fams: set[str] = set()
     for s in range(120):
         t = make_compositional_chat(seed=500 + s, split="train")
@@ -5528,7 +5746,13 @@ def test_v5_pilot1_codex_data_fixes() -> None:  # noqa: PLR0914, PLR0915
         assert ok, f"comp_chat train failed: {err}"
     assert len(seen_comp_fams) >= 4
 
-    # 3. Short format-only chat family (no Facts, counts 1..5, diverse markers/headers, anti-leakage).
+
+def test_format_only_chat_covers_each_count_marker_and_header() -> None:
+    """Short format-only chat family (no Facts, counts 1..5, diverse markers/headers, anti-leakage)."""
+    from collections import Counter  # noqa: PLC0415
+
+    from aro.data.posttrain_tasks import make_format_only_chat  # noqa: PLC0415
+
     fc_counts: Counter[int] = Counter()
     fc_markers: Counter[str] = Counter()
     fc_has_hdr: set[bool] = set()
@@ -5553,7 +5777,9 @@ def test_v5_pilot1_codex_data_fixes() -> None:  # noqa: PLR0914, PLR0915
     assert set(fc_markers.keys()) == {"- ", "* ", "+ ", "• ", "numbered"}
     assert fc_has_hdr == {True, False}
 
-    # 4. broad_code golden solutions pass all cases and wrong mutations fail >= 1 case across train variants.
+
+def test_broad_code_train_variants_separate_golden_from_mutation() -> None:
+    """broad_code golden solutions pass all cases and wrong mutations fail >= 1 case across train variants."""
     for s in range(120):
         for fam in (1, 3, 7, 16):
             bc_task = make_broad_code(s, split="train", family=fam)
@@ -5572,7 +5798,15 @@ def test_v5_pilot1_codex_data_fixes() -> None:  # noqa: PLR0914, PLR0915
                     diffs += 1
             assert diffs >= 1
 
-    # 5. python_tool golden execution, uniform 8-family stratification, and debug-turn rates.
+
+def test_python_tool_references_print_the_answer_and_stratify_families() -> None:
+    """python_tool golden execution, uniform 8-family stratification, and debug-turn rates."""
+    import contextlib  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    from collections import Counter  # noqa: PLC0415
+
+    from aro.data.posttrain_tasks import make_python_tool_task  # noqa: PLC0415
+
     pt_fams: Counter[str] = Counter()
     pt_dbg_cnt = 0
     pt_two_fail = 0

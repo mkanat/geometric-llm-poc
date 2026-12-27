@@ -1612,7 +1612,7 @@ lemma softmax_sum_one {n : ℕ} (hn : 0 < n) (s : Fin n → ℝ) :
     exact Finset.sum_pos (fun k _ => Real.exp_pos _) hne
   exact div_self hpos.ne'
 
-/-- Constructive witness spawning (`ObserverWorkspace._spawn_witness`, §§10, 13.5). -/
+/-- Constructive witness spawning (§§10, 13.5). -/
 noncomputable def spawnWitness {n C : ℕ} (beta : ℝ) (X : Workspace n C E) : ChannelPoint C E :=
   fun c => ∑ j : Fin n, softmax (fun k => beta * witnessCentroidNormDist X k) j • X j c
 
